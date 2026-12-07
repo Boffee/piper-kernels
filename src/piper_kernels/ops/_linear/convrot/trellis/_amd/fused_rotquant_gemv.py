@@ -8,7 +8,7 @@ memory latency while preserving bit-exact ``ConvRotInt8`` parity.
 """
 
 # Gluon JIT kernels and constexpr signatures are not fully modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0912, PLR0913, PLR0915, PLR0917
+# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 # pyright: reportReturnType=false
@@ -19,7 +19,6 @@ import torch
 import triton
 from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
-from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
 from triton.language.extra import libdevice
 
@@ -30,12 +29,15 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights.trellis._amd.gemv_int8 import (
-    gluon_decode_row_groups,
-    gluon_step_bits_v2_2,
-)
-from piper_kernels.weights.trellis._amd.isa import gluon_dot4_i32_i8
+from piper_kernels.weights.trellis._amd.gemv_int8 import gluon_step_bits_v2_2
 
+from ._trellis256_b64 import (
+    compile_rdna4_lds_gluon_kernel,
+    decode_lds_half,
+    load_b64_evict,
+    load_bscales_u32_4,
+    load_row_meta_2d,
+)
 from .policy import Rdna4FusedRotQuantGemvSchedule
 
 
@@ -200,89 +202,6 @@ def _pack8_i8_to_u64(v0, v1, v2, v3, v4, v5, v6, v7, x_scale):
 
 
 @gluon.jit
-def _load_block_b64_2d(bs_u32_ptr, blk_word_2d, lane_off_2d):
-    """Coalesced 64-bit Trellis block load covering all 2..6 bpw ``block_size=256`` rates."""
-    pair_ptr = (bs_u32_ptr + blk_word_2d + lane_off_2d).to(gl.pointer_type(gl.uint64))
-    w01 = gl.load(pair_ptr, eviction_policy="evict_first")
-    return w01.to(gl.uint32), (w01 >> 32).to(gl.uint32)
-
-
-@gluon.jit
-def _prefetch_3_blocks(bs_u32_ptr, row_w_2d, wpb64_2d, lane_off):
-    """Prefetch the first 3 Trellis blocks for one row (valid for all ``num_groups >= 4``)."""
-    we0, wo0 = _load_block_b64_2d(bs_u32_ptr, row_w_2d, lane_off)
-    we1, wo1 = _load_block_b64_2d(bs_u32_ptr, row_w_2d + wpb64_2d, lane_off)
-    we2, wo2 = _load_block_b64_2d(bs_u32_ptr, row_w_2d + 2 * wpb64_2d, lane_off)
-    return we0, wo0, we1, wo1, we2, wo2
-
-
-@gluon.jit
-def _load_bscales_vec(bscale_u8_ptr, row_idx_1d, blocks_per_row: gl.constexpr):
-    """Bulk-load 4, 8, or 16 uint8 block scales for one row as 1..4 uint32 words."""
-    p_u32 = bscale_u8_ptr.to(gl.pointer_type(gl.uint32))
-    n_u32: gl.constexpr = blocks_per_row // 4
-    base = row_idx_1d.to(gl.int64) * n_u32
-    w0 = gl.load(p_u32 + base)
-    w1 = gl.load(p_u32 + base + 1) if n_u32 >= 2 else w0
-    w2 = gl.load(p_u32 + base + 2) if n_u32 >= 3 else w0
-    w3 = gl.load(p_u32 + base + 3) if n_u32 >= 4 else w0
-    return w0, w1, w2, w3
-
-
-@gluon.jit
-def _extract_u8_k(w0, w1, w2, w3, kb: gl.constexpr):
-    w = w0 if kb < 4 else (w1 if kb < 8 else (w2 if kb < 12 else w3))
-    sh: gl.constexpr = (kb % 4) * 8
-    return ((w >> sh) & 0xFF).to(gl.uint8)
-
-
-@gluon.jit
-def _fence_i32(acc):
-    """Zero-instruction scheduling barrier bounding VGPR live ranges across K-blocks."""
-    return gl.inline_asm_elementwise(
-        asm="; fence",
-        constraints="=v,0",
-        args=[acc],
-        dtype=gl.int32,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@gluon.jit
-def _load_row_meta(
-    row_offsets_ptr,
-    base_off,
-    n_idx,
-    out_features,
-    t_2d,
-    z_i32,
-    z_i64,
-    num_groups: gl.constexpr,
-):
-    """Load slice-invariant per-warp row metadata with empty-row memory-safety clamping."""
-    n_valid = n_idx < out_features
-    n_safe = gl.minimum(n_idx, out_features - 1)
-    row_off = gl.load(row_offsets_ptr + n_safe).to(gl.int64)
-    row_next = gl.load(row_offsets_ptr + n_safe + 1).to(gl.int64)
-    rel_off = row_off - base_off
-    width_bytes = (row_next - row_off).to(gl.int32)
-    ne_1d = (rel_off >= 0) & (width_bytes > 0) & n_valid
-    # Clamp invalid/empty rows to stream word 0 with stride 0 so speculative loads stay in-bounds.
-    row_base_w = gl.where(ne_1d, (gl.maximum(rel_off, 0) * num_groups) >> 2, 0)
-    eff_sb_1d = gl.minimum(gl.maximum(width_bytes, 0) * 8, 128 * 12) // 128
-    wpb_1d = gl.where(ne_1d, (width_bytes >> 2).to(gl.int32), 0)
-
-    wpb_2d = wpb_1d[:, None] + z_i32
-    wpb64_2d = wpb_2d.to(gl.int64)
-    sb_2d = eff_sb_1d[:, None] + z_i32
-    row_w_2d = row_base_w[:, None] + z_i64
-    max_w = gl.maximum(wpb_2d - 1, 0)
-    lane_off = gl.minimum(t_2d << 1, (max_w >> 1) << 1)
-    return n_valid, n_safe, ne_1d, wpb_2d, wpb64_2d, sb_2d, row_w_2d, lane_off
-
-
-@gluon.jit
 def _row_scale_slice(all_wm, t_1d, start: gl.constexpr, end: gl.constexpr):
     """Reduce warp-max slice ``[start, end)`` into a clamped HIP INT8 row scale."""
     in_slice = (t_1d < end) if start == 0 else ((t_1d >= start) & (t_1d < end))
@@ -374,17 +293,21 @@ def trellis_fused_rotquant_gemv_kernel(
     w_2d = w_ids[:, None] + z_i32
     t_2d = gl.arange(0, 32, layout=t_layout)[None, :] + z_i32
     bs_u32_ptr = bs_u8_ptr.to(gl.pointer_type(gl.uint32))
+    bscale_u32_ptr = bscale_u8_ptr.to(gl.pointer_type(gl.uint32))
     base_off = gl.load(row_offsets_ptr).to(gl.int64)
+    n_u32_sc: gl.constexpr = num_groups // 4
 
     # Kick off row 0 cold-DRAM weight & block-scale loads before Phase 1 so memory
     # latency overlaps with in-register ConvRot H4(256) and quantization.
-    _, n0_safe, _, _, r0_wpb64_2d, _, r0_rw_2d, r0_loff = _load_row_meta(
+    _, n0_safe, _, _, r0_wpb64_2d, _, r0_base = load_row_meta_2d(
         row_offsets_ptr, base_off, cta_row0 + w_ids, out_features, t_2d, z_i32, z_i64, num_groups
     )
-    r0_bs0, r0_bs1, r0_bs2, r0_bs3 = _load_bscales_vec(bscale_u8_ptr, n0_safe, num_groups)
-    r0_we0, r0_wo0, r0_we1, r0_wo1, r0_we2, r0_wo2 = _prefetch_3_blocks(
-        bs_u32_ptr, r0_rw_2d, r0_wpb64_2d, r0_loff
+    r0_bs0, r0_bs1, r0_bs2, r0_bs3 = load_bscales_u32_4(
+        bscale_u32_ptr, n0_safe * n_u32_sc, n_u32_sc
     )
+    r0_w0 = load_b64_evict(bs_u32_ptr, r0_base)
+    r0_w1 = load_b64_evict(bs_u32_ptr, r0_base + r0_wpb64_2d)
+    r0_w2 = load_b64_evict(bs_u32_ptr, r0_base + 2 * r0_wpb64_2d)
 
     # Phase 1: Register-only wave32 ConvRot H4(256) + INT8 quant into compact LDS.
     smem_lay_2d: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
@@ -422,7 +345,7 @@ def trellis_fused_rotquant_gemv_kernel(
     # Phase 2: Each warp decodes rows_per_warp independent output rows reading x_q from LDS.
     out_stride = out_features.to(gl.int64)
     for r in range(rows_per_warp):
-        n_valid, n_safe, ne_1d, wpb_2d, wpb64_2d, sb_2d, row_w_2d, lane_off = _load_row_meta(
+        n_valid, n_safe, ne_1d, wpb_2d, wpb64_2d, sb_2d, rbase = load_row_meta_2d(
             row_offsets_ptr,
             base_off,
             cta_row0 + r * nw + w_ids,
@@ -434,12 +357,12 @@ def trellis_fused_rotquant_gemv_kernel(
         )
         if r == 0:
             bs0, bs1, bs2, bs3 = r0_bs0, r0_bs1, r0_bs2, r0_bs3
-            we0, wo0, we1, wo1, we2, wo2 = r0_we0, r0_wo0, r0_we1, r0_wo1, r0_we2, r0_wo2
+            w0, w1, w2 = r0_w0, r0_w1, r0_w2
         else:
-            bs0, bs1, bs2, bs3 = _load_bscales_vec(bscale_u8_ptr, n_safe, num_groups)
-            we0, wo0, we1, wo1, we2, wo2 = _prefetch_3_blocks(
-                bs_u32_ptr, row_w_2d, wpb64_2d, lane_off
-            )
+            bs0, bs1, bs2, bs3 = load_bscales_u32_4(bscale_u32_ptr, n_safe * n_u32_sc, n_u32_sc)
+            w0 = load_b64_evict(bs_u32_ptr, rbase)
+            w1 = load_b64_evict(bs_u32_ptr, rbase + wpb64_2d)
+            w2 = load_b64_evict(bs_u32_ptr, rbase + 2 * wpb64_2d)
 
         le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(
             t_2d * 4, sb_2d, wpb_2d, 256, True, False
@@ -447,61 +370,25 @@ def trellis_fused_rotquant_gemv_kernel(
         le_b, lo_b, odd_b, r0_b, d1_b = gluon_step_bits_v2_2(
             t_2d * 4 + 2, sb_2d, wpb_2d, 256, True, False
         )
-        acc0 = gl.zeros((nw, 32), dtype=gl.int32, layout=acc_layout)
-        acc1 = gl.zeros((nw, 32), dtype=gl.int32, layout=acc_layout)
-        acc2 = gl.zeros((nw, 32), dtype=gl.int32, layout=acc_layout)
-        acc3 = gl.zeros((nw, 32), dtype=gl.int32, layout=acc_layout)
-
-        for kb in gl.static_range(num_groups):
-            we_n, wo_n = we0, wo0
-            if kb + 3 < num_groups:
-                we_n, wo_n = _load_block_b64_2d(
-                    bs_u32_ptr, row_w_2d + (kb + 3) * wpb64_2d, lane_off
-                )
-            sc_k = _extract_u8_k(bs0, bs1, bs2, bs3, kb)[:, None] + z_u8
-            p0a, p0b = gluon_decode_row_groups(
-                we0, wo0, sc_k,
-                le_a, lo_a, odd_a, r0_a, d1_a, d1_a, d1_a,
-                le_b, lo_b, odd_b, r0_b, d1_b,
-                True, False, False,
-            )  # fmt: skip
-            x0 = smem_xq.slice(kb, 1, dim=0).load(acc_layout) + z_u64
-            acc0 = gluon_dot4_i32_i8(p0a, x0.to(gl.uint32), acc0)
-            acc0 = gluon_dot4_i32_i8(p0b, (x0 >> 32).to(gl.uint32), acc0)
-            if block_m >= 2:
-                x1 = smem_xq.slice(num_groups + kb, 1, dim=0).load(acc_layout) + z_u64
-                acc1 = gluon_dot4_i32_i8(p0a, x1.to(gl.uint32), acc1)
-                acc1 = gluon_dot4_i32_i8(p0b, (x1 >> 32).to(gl.uint32), acc1)
-            if block_m >= 3:
-                x2 = smem_xq.slice(2 * num_groups + kb, 1, dim=0).load(acc_layout) + z_u64
-                acc2 = gluon_dot4_i32_i8(p0a, x2.to(gl.uint32), acc2)
-                acc2 = gluon_dot4_i32_i8(p0b, (x2 >> 32).to(gl.uint32), acc2)
-            if block_m >= 4:
-                x3 = smem_xq.slice(3 * num_groups + kb, 1, dim=0).load(acc_layout) + z_u64
-                acc3 = gluon_dot4_i32_i8(p0a, x3.to(gl.uint32), acc3)
-                acc3 = gluon_dot4_i32_i8(p0b, (x3 >> 32).to(gl.uint32), acc3)
-            if ((kb + 1) % 4 == 0) and kb < num_groups - 1:
-                acc0 = _fence_i32(acc0)
-                if block_m >= 2:
-                    acc1 = _fence_i32(acc1)
-                if block_m >= 3:
-                    acc2 = _fence_i32(acc2)
-                if block_m >= 4:
-                    acc3 = _fence_i32(acc3)
-            we0, wo0 = we1, wo1
-            we1, wo1 = we2, wo2
-            we2, wo2 = we_n, wo_n
+        acc0, acc1, acc2, acc3 = z_i32, z_i32, z_i32, z_i32
+        w0, w1, w2, acc0, acc1, acc2, acc3 = decode_lds_half(
+            bs_u32_ptr, rbase, wpb64_2d, smem_xq,
+            w0, w1, w2, bs0, bs1, bs2, bs3,
+            le_a, lo_a, odd_a, r0_a, d1_a,
+            le_b, lo_b, odd_b, r0_b, d1_b,
+            acc0, acc1, acc2, acc3, z_u8, z_u64,
+            acc_layout, num_groups, 0, num_groups, num_groups, block_m, 4,
+        )  # fmt: skip
 
         rs0 = gl.load(rscale_ptr + n_safe)
         bias_val = gl.load(bias_ptr + n_safe).to(gl.float32) if has_bias else gl.zeros_like(rs0)
-        n_safe_64 = n_safe.to(gl.int64)
         for mi in gl.static_range(block_m):
             acc = acc0 if mi == 0 else acc1 if mi == 1 else acc2 if mi == 2 else acc3
             xs = xs0 if mi == 0 else xs1 if mi == 1 else xs2 if mi == 2 else xs3
             tot = gl.where(ne_1d, gl.sum(acc, axis=1), 0)
             val = (tot.to(gl.float32) * xs) * rs0 + bias_val
             gl.store(
-                out_ptr + mi * out_stride + n_safe_64,
+                out_ptr + mi * out_stride + n_safe,
                 val.to(out_ptr.dtype.element_ty),
                 mask=n_valid & (mi < rows),
             )
@@ -578,24 +465,13 @@ def compile_fused_rotquant_gemv(
         "nw": schedule.num_warps,
         "has_bias": bias_dtype is not None,
     }
-    attrs = {
-        (trellis_fused_rotquant_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    options: dict[str, object] = {
-        "num_warps": schedule.num_warps,
-        **lds_only_fence_options(True),
-    }
-    return compile_fn(
-        GluonASTSource(
-            trellis_fused_rotquant_gemv_kernel,
-            signature,
-            constexprs=constexprs,
-            attrs=attrs,
-        ),
+    return compile_rdna4_lds_gluon_kernel(
+        trellis_fused_rotquant_gemv_kernel,
         target,
-        options,
+        signature,
+        constexprs,
+        num_warps=schedule.num_warps,
+        compile_fn=compile_fn,
     )
 
 

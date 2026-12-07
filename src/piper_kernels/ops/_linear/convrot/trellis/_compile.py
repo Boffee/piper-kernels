@@ -39,8 +39,10 @@ def _compile_amd_kernels(  # noqa: PLR0913
         select_fused_rotquant_gemv_schedule,
         select_gluon_w8a8_schedule,
         select_int8_gemv_schedule,
+        select_multiwarp_gemv_schedule,
     )
 
+    blocks_per_row = input_features // block_size
     int8_gemv_schedule = select_int8_gemv_schedule(
         accel,
         num_sms,
@@ -50,7 +52,29 @@ def _compile_amd_kernels(  # noqa: PLR0913
         block_size=block_size,
         input_dtype=input_dtype,
     )
+    multiwarp_schedule = select_multiwarp_gemv_schedule(
+        accel,
+        num_sms,
+        rows,
+        out_features=out_features,
+        in_features=input_features,
+        block_size=block_size,
+        input_dtype=input_dtype,
+        is_multi=num_projs > 1,
+    )
     if num_projs > 1:
+        if multiwarp_schedule is not None:
+            from ._amd.gemv_multiwarp import compile_int8_multi_lds_gemv  # noqa: PLC0415
+
+            compiled["gemv_int8_multi_lds"] = compile_int8_multi_lds_gemv(
+                target,
+                num_projs=num_projs,
+                schedule=multiwarp_schedule,
+                blocks_per_row=blocks_per_row,
+                input_dtype=input_dtype,
+                bias_dtype=bias_dtype,
+                compile_fn=compile_fn,
+            )
         if int8_gemv_schedule is not None and int8_gemv_schedule.split_k == 1:
             from ._amd.gemv_int8 import compile_int8_multi_gemv  # noqa: PLC0415
 
@@ -61,10 +85,21 @@ def _compile_amd_kernels(  # noqa: PLR0913
                 block_size=block_size,
                 input_dtype=input_dtype,
                 bias_dtype=bias_dtype,
-                fast_bpr2=(input_features // block_size) == 2,
+                fast_bpr2=blocks_per_row == 2,
                 compile_fn=compile_fn,
             )
         return
+    if multiwarp_schedule is not None:
+        from ._amd.gemv_multiwarp import compile_int8_multiwarp_gemv  # noqa: PLC0415
+
+        compiled["gemv_int8_multiwarp"] = compile_int8_multiwarp_gemv(
+            target,
+            schedule=multiwarp_schedule,
+            blocks_per_row=blocks_per_row,
+            input_dtype=input_dtype,
+            bias_dtype=bias_dtype,
+            compile_fn=compile_fn,
+        )
     if int8_gemv_schedule is not None:
         from ._amd.gemv_int8 import compile_int8_gemv  # noqa: PLC0415
 
