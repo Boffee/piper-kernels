@@ -234,27 +234,29 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Portable FP32 attention oracle over dequantized ``TrellisKVPagePool`` + optional live tail.
 
-    Supports dense paged decode, 4-token micro-block sparse decode (physical or logical via
-    ``page_table``, shared ``[B, K]`` / ``[B, Hkv, K]`` or per-query ``[B, Q, K]`` /
-    ``[B, Hkv, Q, K]`` with optional logical-position ``query_offset`` causal/window masking),
-    causal/sliding windows, and learned attention ``sinks``.
+    Uses token-major ``query`` / ``output`` ``[B, Q, Hq, D]``, ``lse`` ``[B, Q, Hq]``, and
+    optional ``tail_key`` / ``tail_value`` ``[B, T, Hkv, D]``. Supports dense paged decode,
+    4-token micro-block sparse decode (physical or logical via ``page_table``, shared
+    ``[B, K]`` / ``[B, Hkv, K]`` or per-query ``[B, Q, K]`` / ``[B, Q, Hkv, K]`` with optional
+    logical-position ``query_offset`` causal/window masking), causal/sliding windows, and
+    learned attention ``sinks``.
     """
     dev = query.device
-    batch, q_heads, seq_q, head_dim = query.shape
+    batch, seq_q, q_heads, head_dim = query.shape
     kv_heads = int(pool.kv_heads)
     page_tokens = int(pool.page_tokens)
     num_pool_pages = int(pool.num_pages)
     gqa = q_heads // kv_heads
     resolved_scale = (head_dim**-0.5) if scale is None else float(scale)
 
-    out = torch.zeros((batch, q_heads, seq_q, head_dim), dtype=torch.float32, device=dev)
-    lse = torch.full((batch, q_heads, seq_q), -float("inf"), dtype=torch.float32, device=dev)
+    out = torch.zeros((batch, seq_q, q_heads, head_dim), dtype=torch.float32, device=dev)
+    lse = torch.full((batch, seq_q, q_heads), -float("inf"), dtype=torch.float32, device=dev)
     if batch == 0:
         return out.to(query.dtype), lse
 
     k_pool, v_pool = decode_trellis_kv_pool(pool)
     has_tail = tail_key is not None and tail_value is not None and tail_len is not None
-    tail_cap = int(tail_key.shape[2]) if has_tail and tail_key is not None else 0
+    tail_cap = int(tail_key.shape[1]) if has_tail and tail_key is not None else 0
     blks4_per_page = page_tokens // TRELLIS_KV_SPARSE_BLOCK_TOKENS
     max_pages = int(page_table.shape[1]) if page_table is not None else num_pool_pages
     is_sparse = block_indices is not None
@@ -286,7 +288,7 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
         for h_kv in range(kv_heads):
             hq_start = h_kv * gqa
             hq_end = hq_start + gqa
-            q_grp = q_f[b, hq_start:hq_end]  # [G, seq_q, D]
+            q_grp = q_f[b, :, hq_start:hq_end].transpose(0, 1)  # [G, seq_q, D]
 
             if sparse_per_query:
                 assert block_indices is not None
@@ -299,7 +301,7 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
 
                     active_blks = max(0, min(int(num_blocks[b, q_i].item()), max_blks))
                     row_blks = (
-                        block_indices[b, h_kv, q_i, :active_blks]
+                        block_indices[b, q_i, h_kv, :active_blks]
                         if sparse_per_head
                         else block_indices[b, q_i, :active_blks]
                     )
@@ -330,13 +332,13 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                         tail_ok = _window_mask_exact(
                             t_idx, active_tail - seq_q, q_i, window_left, eff_wr
                         )
-                        k_parts.append(tail_key[b, h_kv, :active_tail].to(torch.float32))
-                        v_parts.append(tail_value[b, h_kv, :active_tail].to(torch.float32))
+                        k_parts.append(tail_key[b, :active_tail, h_kv].to(torch.float32))
+                        v_parts.append(tail_value[b, :active_tail, h_kv].to(torch.float32))
                         valid_parts.append(tail_ok)
 
                     if not k_parts:
                         if sinks_f is not None:
-                            lse[b, hq_start:hq_end, q_i] = sinks_f[hq_start:hq_end]
+                            lse[b, q_i, hq_start:hq_end] = sinks_f[hq_start:hq_end]
                         continue
 
                     k_all = torch.cat(k_parts, dim=0)
@@ -365,8 +367,8 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                         o_tok, lse_tok = _apply_sink_to_lse(
                             o_tok, lse_tok, sinks_f[hq_start:hq_end, None]
                         )
-                    out[b, hq_start:hq_end, q_i] = o_tok[:, 0]
-                    lse[b, hq_start:hq_end, q_i] = lse_tok[:, 0]
+                    out[b, q_i, hq_start:hq_end] = o_tok[:, 0]
+                    lse[b, q_i, hq_start:hq_end] = lse_tok[:, 0]
                 continue
 
             k_parts = []
@@ -429,13 +431,13 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                     valid_parts.append(v_mask)
 
             if active_tail > 0 and tail_key is not None and tail_value is not None:
-                k_parts.append(tail_key[b, h_kv, :active_tail].to(torch.float32))
-                v_parts.append(tail_value[b, h_kv, :active_tail].to(torch.float32))
+                k_parts.append(tail_key[b, :active_tail, h_kv].to(torch.float32))
+                v_parts.append(tail_value[b, :active_tail, h_kv].to(torch.float32))
                 valid_parts.append(torch.ones((active_tail,), dtype=torch.bool, device=dev))
 
             if not k_parts:
                 if sinks_f is not None:
-                    lse[b, hq_start:hq_end] = sinks_f[hq_start:hq_end, None].expand(gqa, seq_q)
+                    lse[b, :, hq_start:hq_end] = sinks_f[None, hq_start:hq_end].expand(seq_q, gqa)
                 continue
 
             k_all = torch.cat(k_parts, dim=0)  # [total_kv, D]
@@ -496,8 +498,8 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
             if sinks_f is not None:
                 o_grp, lse_grp = _apply_sink_to_lse(o_grp, lse_grp, sinks_f[hq_start:hq_end, None])
 
-            out[b, hq_start:hq_end] = o_grp
-            lse[b, hq_start:hq_end] = lse_grp
+            out[b, :, hq_start:hq_end] = o_grp.transpose(0, 1)
+            lse[b, :, hq_start:hq_end] = lse_grp.transpose(0, 1)
 
     return out.to(query.dtype), lse
 

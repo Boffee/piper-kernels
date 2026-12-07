@@ -203,10 +203,10 @@ def _validate_freeze_kv_input(
         dtype=_SUPPORTED_KEY_DTYPES,
         dtype_label="float16 or bfloat16",
         ndim=4,
-        ndim_desc=f"shape [num_new, kv_heads, {tokens_per_slot}, head_dim]",
+        ndim_desc=f"shape [num_new, {tokens_per_slot}, kv_heads, head_dim]",
         last_dim_contiguous=True,
     )
-    expected_shape = (num_new, kv_heads, tokens_per_slot, head_dim)
+    expected_shape = (num_new, tokens_per_slot, kv_heads, head_dim)
     if tuple(tensor.shape) != expected_shape:
         raise ValueError(f"{name} must have shape {expected_shape}, got {tuple(tensor.shape)}")
 
@@ -235,7 +235,7 @@ def _validate_freeze_common(
     _require_tensors((("key", key), ("value", value), (ids_name, slot_ids)))
     if key.ndim != 4:
         raise ValueError(
-            f"key must have shape [num_new, kv_heads, {tokens_per_slot}, head_dim], "
+            f"key must have shape [num_new, {tokens_per_slot}, kv_heads, head_dim], "
             f"got {tuple(key.shape)}"
         )
 
@@ -283,11 +283,11 @@ def _validate_decode_query(
         dtype=_SUPPORTED_KEY_DTYPES,
         dtype_label="float16 or bfloat16",
         ndim=4,
-        ndim_desc="4 dims [batch, q_heads, seq_q, head_dim]",
+        ndim_desc="4 dims [batch, seq_q, q_heads, head_dim]",
         last_dim_contiguous=True,
     )
 
-    batch, q_heads, seq_q, q_head_dim = query.shape
+    batch, seq_q, q_heads, q_head_dim = query.shape
     if batch < 0:
         raise ValueError(f"query batch must be >= 0, got {batch}")
     if q_heads < 1 or q_heads % kv_heads != 0:
@@ -318,10 +318,10 @@ def _validate_decode_tail_kv(
         dtype=dtype,
         dtype_label=f"query dtype ({dtype})",
         ndim=4,
-        ndim_desc="4 dims [batch, kv_heads, tail_cap, head_dim]",
+        ndim_desc="4 dims [batch, tail_cap, kv_heads, head_dim]",
         last_dim_contiguous=True,
     )
-    if tensor.shape[0] != batch or tensor.shape[1] != kv_heads or tensor.shape[3] != head_dim:
+    if tensor.shape[0] != batch or tensor.shape[2] != kv_heads or tensor.shape[3] != head_dim:
         raise ValueError(
             f"{name} must have batch={batch}, kv_heads={kv_heads}, head_dim={head_dim}, "
             f"got {tuple(tensor.shape)}"
@@ -360,9 +360,9 @@ def _validate_decode_tail(
             kv_heads=kv_heads,
             head_dim=head_dim,
         )
-    if tail_value.shape[2] != tail_key.shape[2]:
+    if tail_value.shape[1] != tail_key.shape[1]:
         raise ValueError(
-            f"tail_value length ({tail_value.shape[2]}) must match tail_key ({tail_key.shape[2]})"
+            f"tail_value length ({tail_value.shape[1]}) must match tail_key ({tail_key.shape[1]})"
         )
     _require_tensor(tail_len, name="tail_len")
     _validate_int32_1d(tail_len, name="tail_len", device=device, length=batch)

@@ -113,7 +113,7 @@ def _wht_inreg_rows(x, ROWS: tl.constexpr, D: tl.constexpr):
 
 @triton.jit
 def _rht_uncentered_pack_kernel(
-    raw_ptr,  # [num_new_pages, kv_heads, page_tokens, D] fp16/bf16 (strided outer dims)
+    raw_ptr,  # [num_new_pages, page_tokens, kv_heads, D] fp16/bf16 (strided outer dims)
     page_ids_ptr,  # [num_new_pages] int32
     x_rot_t_ptr,  # [cdiv(total_tokens, 64), D, 64] fp16 (RMS-normalized in [-sqrt(D), sqrt(D)])
     x_rms_ptr,  # [cdiv(total_tokens, 8) * 8] fp32 (per-token rotated RMS scale)
@@ -209,7 +209,7 @@ def _rht_uncentered_pack_kernel(
 
 @triton.jit
 def _prep_query_int8_kernel(
-    q_ptr,  # [B, Hq, seq_q, D] fp16/bf16 (strided outer dims)
+    q_ptr,  # [B, seq_q, Hq, D] fp16/bf16 (strided outer dims)
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8 contiguous
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 contiguous (pre-scaled by sm_scale * LOG2E)
     q_sb,
@@ -279,9 +279,9 @@ def _prep_query_int8_kernel(
 
 @triton.jit
 def _live_tail_attn_kernel(
-    q_ptr,  # [B, Hq, seq_q, D] fp16/bf16
-    tk_ptr,  # [B, Hkv, tail_cap, D] fp16/bf16
-    tv_ptr,  # [B, Hkv, tail_cap, D] fp16/bf16
+    q_ptr,  # [B, seq_q, Hq, D] fp16/bf16
+    tk_ptr,  # [B, tail_cap, Hkv, D] fp16/bf16
+    tv_ptr,  # [B, tail_cap, Hkv, D] fp16/bf16
     tail_len_ptr,  # [B] int32
     tail_out_ptr,  # [B, H_eff, tail_split_k, M_pad_tail, D] fp32
     tail_lse_ptr,  # [B, H_eff, tail_split_k, M_pad_tail] fp32 (base-2 log)
@@ -525,10 +525,10 @@ def _split_kv_reduce_stage1_kernel(
     """Parallel-S stage-1 LSE reduction across SMs for high split_k and small ``B * Hq * Q``."""
     pid = tl.program_id(0).to(tl.int64)
     chunk_id = tl.program_id(1).to(tl.int64)
-    sq = pid % seq_q
-    bhq = pid // seq_q
-    b = bhq // Hq
-    hq = bhq % Hq
+    hq = pid % Hq
+    bsq = pid // Hq
+    b = bsq // seq_q
+    sq = bsq % seq_q
     bh_f, m_f = _resolve_frozen_row_coords(
         b, hq, sq, Hkv, seq_q, GQA, PACK_GQA, FROZEN_PER_QUERY, M_PAD_PER_Q, FROZEN_GROUP_Q
     )
@@ -572,10 +572,10 @@ def _split_kv_reduce_unrotate_kernel(
 ):
     """Fused Split-KV reduction, inverse signed RHT, live-tail LSE merge, and optional sinks."""
     pid = tl.program_id(0).to(tl.int64)
-    sq = pid % seq_q
-    bhq = pid // seq_q
-    b = bhq // Hq
-    hq = bhq % Hq
+    hq = pid % Hq
+    bsq = pid // Hq
+    b = bsq // seq_q
+    sq = bsq % seq_q
     if PACK_GQA:
         h_eff_t = hq // GQA
         g_t = hq % GQA
@@ -707,7 +707,7 @@ def _tok_win_mask_i32(
 
 @triton.jit
 def _build_sparse_block_union_kernel(
-    bt_ptr,  # [B, (Hkv,) (seq_q,) max_blocks] int32
+    bt_ptr,  # [B, (seq_q,) (Hkv,) max_blocks] int32
     nb_ptr,  # [B, (seq_q,)] int32
     q_offsets_ptr,  # [B] int32 (used when HAS_Q_OFFSETS)
     out_blk_ptr,  # [B, (Hkv,) n_groups, u_cap] int32
