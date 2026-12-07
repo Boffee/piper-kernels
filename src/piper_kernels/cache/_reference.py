@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 
 from ._cache import SlotCache, TieredSlab
+from ._validation import S3_FIFO_META_LEN, s3_fifo_ring_layout
 
 
 def _copy_slab_1way(slab: TieredSlab, host_idx: int, dev_slot: int) -> None:
@@ -36,6 +39,24 @@ def _swap_slab_exclusive(slab: TieredSlab, host_idx: int, dev_slot: int) -> None
     old_dev = d_view.detach().cpu().clone()
     d_view.copy_(h_view)
     h_view.copy_(old_dev)
+
+
+def _put_slab_row(slab: TieredSlab, src_row: torch.Tensor, host_idx: int, dev_slot: int) -> None:
+    nbytes = slab.resolved_slot_bytes
+    row = src_row[:nbytes]
+    if dev_slot >= 0:
+        if slab.device_offsets is not None:
+            d_off = int(slab.device_offsets[dev_slot].item())
+            slab.device[d_off : d_off + nbytes].copy_(row)
+        else:
+            slab.device[dev_slot, :nbytes].copy_(row)
+    if host_idx >= 0:
+        row_cpu = row.detach().cpu()
+        if slab.host_offsets is not None:
+            h_off = int(slab.host_offsets[host_idx].item())
+            slab.host[h_off : h_off + nbytes].copy_(row_cpu)
+        else:
+            slab.host[host_idx, :nbytes].copy_(row_cpu)
 
 
 def _clear_scratch_list(
@@ -145,7 +166,11 @@ def cache_fetch_reference_(
     decay: float = 0.99,
     hysteresis: float = 1.05,
 ) -> torch.Tensor:
-    """Reference implementation of ``cache_fetch_`` for ``policy='ewma'``."""
+    """Reference implementation of ``cache_fetch_`` for ``ewma`` and ``s3_fifo``."""
+    if cache.policy == "s3_fifo":
+        return _s3_fifo_fetch_reference_(
+            requested_ids, cache, promote=promote, max_promote=max_promote
+        )
     item_to_slot, item_to_host, slot_to_item, scratch_items, ewma, hit_count, step = (
         cache.directory_tensors()
     )
@@ -280,4 +305,289 @@ def cache_rebalance_reference_(
     scratch_items.copy_(torch.tensor(scr, dtype=torch.int32, device=dev))
 
 
-__all__ = ["cache_fetch_reference_", "cache_rebalance_reference_"]
+class _S3RefState:
+    """Mutable host mirror of packed S3-FIFO state for exact bit-for-bit oracle parity."""
+
+    def __init__(self, cache: SlotCache) -> None:
+        (
+            self.item_to_slot_t,
+            self.item_to_host_t,
+            self.slot_to_item_t,
+            self.scratch_items_t,
+            self.step_t,
+            self.state_t,
+            self.flags_t,
+            self.stamp_t,
+        ) = cache.directory_tensors()
+        self.cache = cache
+        self.i2s: list[int] = self.item_to_slot_t.detach().cpu().tolist()
+        self.i2h: list[int] = self.item_to_host_t.detach().cpu().tolist()
+        self.s2i: list[int] = self.slot_to_item_t.detach().cpu().tolist()
+        self.scr: list[int] = self.scratch_items_t.detach().cpu().tolist()
+        self.state: list[int] = self.state_t.detach().cpu().tolist()
+        self.flags: list[int] = self.flags_t.detach().cpu().tolist()
+        self.stamp: list[int] = self.stamp_t.detach().cpu().tolist()
+        self.small_cap, self.main_cap, self.ghost_cap, rings_len = s3_fifo_ring_layout(
+            cache.num_resident
+        )
+        self.free_off = S3_FIFO_META_LEN
+        self.small_off = self.free_off + cache.num_resident
+        self.main_off = self.small_off + self.small_cap
+        self.ghost_off = self.small_off + cache.num_resident
+        self.gpos_off = self.free_off + rings_len
+        self.main_all_pinned = False
+        self.step_t.add_(1)
+        self.cur_step = int(self.step_t.item())
+        _clear_scratch_list(
+            self.i2s,
+            self.scr,
+            n_items=cache.num_items,
+            base_scratch_slot=cache.slot_base + cache.num_resident,
+        )
+
+    def _ring_push(self, val: int, off: int, cap: int, mb: int) -> None:
+        self.state[off + self.state[mb + 1]] = val
+        self.state[mb + 1] = (self.state[mb + 1] + 1) % cap
+        self.state[mb + 2] += 1
+
+    def _ring_pop(self, off: int, cap: int, mb: int) -> int:
+        val = self.state[off + self.state[mb]]
+        self.state[mb] = (self.state[mb] + 1) % cap
+        self.state[mb + 2] -= 1
+        return val
+
+    def ghost_push(self, item_e: int) -> None:
+        if self.ghost_cap <= 0:
+            return
+        old_pos = self.state[self.gpos_off + item_e]
+        if 0 <= old_pos < self.ghost_cap:
+            self.state[self.ghost_off + old_pos] = -1
+        if self.state[8] >= self.ghost_cap:
+            g_head = self.state[6]
+            ev_g = self._ring_pop(self.ghost_off, self.ghost_cap, 6)
+            if 0 <= ev_g < self.cache.num_items and self.state[self.gpos_off + ev_g] == g_head:
+                self.state[self.gpos_off + ev_g] = -1
+        g_tail = self.state[7]
+        self._ring_push(item_e, self.ghost_off, self.ghost_cap, 6)
+        self.state[self.gpos_off + item_e] = g_tail
+
+    def evict_main(self) -> int:
+        if self.main_all_pinned or self.main_cap <= 0 or self.state[5] <= 0:
+            return -1
+        m_len0 = self.state[5]
+        pinned_run = 0
+        for _ in range(4 * m_len0):
+            if pinned_run >= m_len0:
+                break
+            v = self._ring_pop(self.main_off, self.main_cap, 3)
+            if self.stamp[v] == self.cur_step:
+                self._ring_push(v, self.main_off, self.main_cap, 3)
+                pinned_run += 1
+            else:
+                pinned_run = 0
+                if self.flags[v] > 0:
+                    self.flags[v] -= 1
+                    self._ring_push(v, self.main_off, self.main_cap, 3)
+                else:
+                    return v
+        self.main_all_pinned = True
+        return -1
+
+    def evict_small(self) -> tuple[int, bool]:
+        if self.small_cap <= 0:
+            return -1, False
+        for _ in range(self.state[2]):
+            v = self._ring_pop(self.small_off, self.small_cap, 0)
+            if self.stamp[v] == self.cur_step:
+                self._ring_push(v, self.small_off, self.small_cap, 0)
+            elif self.flags[v] == 0:
+                return v, True
+            else:
+                mv = self.evict_main()
+                if mv >= 0:
+                    self.flags[v] = 0
+                    self._ring_push(v, self.main_off, self.main_cap, 3)
+                    return mv, False
+                self._ring_push(v, self.small_off, self.small_cap, 0)
+        return -1, False
+
+    def _admit_warmup(self, want_main: bool) -> int:
+        self.state[9] -= 1
+        v = self.state[self.free_off + self.state[9]]
+        if want_main and self.main_cap > 0:
+            if self.state[5] < self.main_cap:
+                self._ring_push(v, self.main_off, self.main_cap, 3)
+            else:
+                self._ring_push(v, self.small_off, self.small_cap, 0)
+        elif self.small_cap > 0:
+            if self.state[2] < self.small_cap:
+                self._ring_push(v, self.small_off, self.small_cap, 0)
+            else:
+                old_s = self._ring_pop(self.small_off, self.small_cap, 0)
+                self.flags[old_s] = 0
+                self._ring_push(old_s, self.main_off, self.main_cap, 3)
+                self._ring_push(v, self.small_off, self.small_cap, 0)
+        else:
+            self._ring_push(v, self.main_off, self.main_cap, 3)
+        return v
+
+    def _admit_evict(self, *, prefer_main: bool) -> tuple[int, bool]:
+        order = (True, False) if prefer_main else (False, True)
+        for use_main in order:
+            if use_main and self.main_cap > 0:
+                v = self.evict_main()
+                if v >= 0:
+                    self._ring_push(v, self.main_off, self.main_cap, 3)
+                    return v, False
+            elif not use_main and self.small_cap > 0:
+                v, rec_g = self.evict_small()
+                if v >= 0:
+                    self._ring_push(v, self.small_off, self.small_cap, 0)
+                    return v, rec_g
+        return -1, False
+
+    def admit_slot(self, want_main: bool) -> tuple[int, bool]:
+        if self.state[9] > 0:
+            return self._admit_warmup(want_main), False
+        return self._admit_evict(prefer_main=want_main)
+
+    def commit_admit(self, e: int, *, transfer_from_host: bool) -> int:
+        g_pos = self.state[self.gpos_off + e]
+        want_main = 0 <= g_pos < self.ghost_cap
+        v, rec_g = self.admit_slot(want_main)
+        if v < 0:
+            return -1
+        if want_main:
+            self.state[self.ghost_off + g_pos] = -1
+            self.state[self.gpos_off + e] = -1
+        occ_v = self.s2i[v]
+        if occ_v >= 0 and rec_g:
+            self.ghost_push(occ_v)
+        if transfer_from_host:
+            _apply_promote_to_slot(
+                self.cache,
+                challenger=e,
+                target_slot=v,
+                i2s=self.i2s,
+                i2h=self.i2h,
+                s2i=self.s2i,
+            )
+        else:
+            if occ_v >= 0:
+                self.i2s[occ_v] = -1
+            self.s2i[v] = e
+            self.i2s[e] = self.cache.slot_base + v
+        self.flags[v] = 0
+        self.stamp[v] = self.cur_step
+        return v
+
+    def flush(self) -> None:
+        dev = self.cache.device
+        self.item_to_slot_t.copy_(torch.tensor(self.i2s, dtype=torch.int32, device=dev))
+        self.item_to_host_t.copy_(torch.tensor(self.i2h, dtype=torch.int32, device=dev))
+        self.slot_to_item_t.copy_(torch.tensor(self.s2i, dtype=torch.int32, device=dev))
+        self.scratch_items_t.copy_(torch.tensor(self.scr, dtype=torch.int32, device=dev))
+        self.state_t.copy_(torch.tensor(self.state, dtype=torch.int32, device=dev))
+        self.flags_t.copy_(torch.tensor(self.flags, dtype=torch.uint8, device=dev))
+        self.stamp_t.copy_(torch.tensor(self.stamp, dtype=torch.int64, device=dev))
+
+
+def _s3_fifo_fetch_reference_(
+    requested_ids: torch.Tensor,
+    cache: SlotCache,
+    *,
+    promote: bool = True,
+    max_promote: int | None = None,
+) -> torch.Tensor:
+    st = _S3RefState(cache)
+    req_flat = requested_ids.detach().cpu().reshape(-1).tolist()
+    slot_lo = cache.slot_base
+    slot_hi = slot_lo + cache.num_resident
+    seen_miss: set[int] = set()
+    misses: list[int] = []
+
+    for raw_e in req_flat:
+        e = int(raw_e)
+        if not (0 <= e < cache.num_items):
+            continue
+        cur_slot = st.i2s[e]
+        if slot_lo <= cur_slot < slot_hi:
+            local_v = cur_slot - slot_lo
+            if st.stamp[local_v] != st.cur_step:
+                st.stamp[local_v] = st.cur_step
+                st.flags[local_v] = min(st.flags[local_v] + 1, 3)
+        elif 0 <= st.i2h[e] < cache.num_host_slots and e not in seen_miss:
+            seen_miss.add(e)
+            misses.append(e)
+
+    eff_max = len(misses) if max_promote is None else min(len(misses), max_promote)
+    promotes_done = 0
+    scratch_used = 0
+    for e in misses:
+        promoted = False
+        if (
+            promote
+            and cache.num_resident > 0
+            and promotes_done < eff_max
+            and st.commit_admit(e, transfer_from_host=True) >= 0
+        ):
+            promotes_done += 1
+            promoted = True
+        if not promoted and scratch_used < cache.num_scratch:
+            local_s = cache.num_resident + scratch_used
+            for slab in cache.slabs:
+                _copy_slab_1way(slab, st.i2h[e], local_s)
+            st.scr[scratch_used] = e
+            st.i2s[e] = cache.slot_base + local_s
+            scratch_used += 1
+
+    st.flush()
+    out_flat = [st.i2s[int(e)] if 0 <= int(e) < cache.num_items else -1 for e in req_flat]
+    return torch.tensor(out_flat, dtype=torch.int32, device=cache.device).view(requested_ids.shape)
+
+
+def cache_put_reference_(
+    item_ids: torch.Tensor,
+    cache: SlotCache,
+    sources: Sequence[torch.Tensor],
+    *,
+    admit: bool = True,
+) -> torch.Tensor:
+    """Reference implementation of ``cache_put_`` for ``s3_fifo`` + ``inclusive``."""
+    st = _S3RefState(cache)
+    ids_flat = item_ids.detach().cpu().reshape(-1).tolist()
+    slot_lo = cache.slot_base
+    slot_hi = slot_lo + cache.num_resident
+
+    seen: set[int] = set()
+    dedup: list[tuple[int, int]] = []
+    for i in range(len(ids_flat) - 1, -1, -1):
+        e = int(ids_flat[i])
+        if 0 <= e < cache.num_items and e not in seen:
+            seen.add(e)
+            dedup.append((e, i))
+            cur_slot = st.i2s[e]
+            if slot_lo <= cur_slot < slot_hi:
+                st.stamp[cur_slot - slot_lo] = st.cur_step
+
+    for e, src_i in reversed(dedup):
+        h_idx = st.i2h[e]
+        h_valid = 0 <= h_idx < cache.num_host_slots
+        cur_slot = st.i2s[e]
+        target_v = -1
+        if slot_lo <= cur_slot < slot_hi:
+            target_v = cur_slot - slot_lo
+            st.stamp[target_v] = st.cur_step
+        elif admit and cache.num_resident > 0 and h_valid:
+            target_v = st.commit_admit(e, transfer_from_host=False)
+
+        if target_v >= 0 or h_valid:
+            for slab, src in zip(cache.slabs, sources, strict=True):
+                _put_slab_row(slab, src[src_i], h_idx if h_valid else -1, target_v)
+
+    st.flush()
+    out_flat = [st.i2s[int(e)] if 0 <= int(e) < cache.num_items else -1 for e in ids_flat]
+    return torch.tensor(out_flat, dtype=torch.int32, device=cache.device).view(item_ids.shape)
+
+
+__all__ = ["cache_fetch_reference_", "cache_put_reference_", "cache_rebalance_reference_"]

@@ -7,6 +7,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.cache`: added `policy="s3_fifo"` (O(K) Small/Main/Ghost GPU directory with
+  2-bit saturating frequencies and per-step active pinning), `cache_put_` (single-pass
+  write-through from GPU staging sources to VRAM and pinned host RAM for `inclusive` caches),
+  and [docs/cache.md](docs/cache.md).
 - `piper_kernels.cache`: added Layer 1 pinned-host <-> device fixed-slot cache domain with
   `TieredSlab`, `SlotCache`, `slot_cache_storage_specs`, `cache_fetch_`, and `cache_rebalance_`
   (`policy="ewma"`, `mode="exclusive"` in-place full-duplex UVA swaps and `mode="inclusive"`

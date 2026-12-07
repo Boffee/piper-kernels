@@ -42,7 +42,7 @@ without Inductor FX passes.
 | `ops/` | `prepare_input`, `linear_*`, `ffn`, `moe_ffn`, `moe_router`, `conv3d`, `rms_norm`, `hc_gate_mix`, `hc_prepare`, `mhc_prepare`, `mhc_combine`, `causal_conv1d`, `gated_delta_net`, `softplus_decay_gates` | `_linear/convrot/int8/` and `_moe/` carry legacy debt; Hyper-Connections ops live in `_hyper_connections/` (keep `_recurrent/` focused on recurrent/sequence ops). |
 | `weights/` | `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `QuantizedWeight`, sharding, `weights.trellis` codec | Generic `from_hp` encoding lives here; calibration capture and model planners live outside this repo. |
 | `collectives/` | Single-node (2–4 GPU) Triton collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `barrier`) over `CollectiveMailbox` | Self-contained Layer 1 domain (depends only on Layer 0). |
-| `cache/` | GPU-driven pinned-host ↔ device fixed-slot caches (`SlotCache`, `TieredSlab`, `slot_cache_storage_specs`, `cache_fetch_`, `cache_rebalance_`) | Self-contained Layer 1 domain (depends only on Layer 0). |
+| `cache/` | GPU-driven pinned-host ↔ device fixed-slot caches (`SlotCache`, `TieredSlab`, `slot_cache_storage_specs`, `cache_fetch_`, `cache_put_`, `cache_rebalance_`) | Self-contained Layer 1 domain (depends only on Layer 0). |
 | Layer 0 (`_*`) | Triton runtime/targets & collective primitives, SymFloat-safe `_validation.py`, residual add, generalized RMSNorm, input activations, stochastic rounding | Put shared boundary helpers and cross-feature `@triton.jit` fusion primitives here. |
 
 ## Task guides (open only what you need)

@@ -25,6 +25,7 @@ from piper_kernels._validation import (
 
 INT32_MAX = (1 << 31) - 1
 SLOT_BYTES_ALIGNMENT = 4
+S3_FIFO_META_LEN = 10
 _SUPPORTED_AMD_ARCHITECTURES: tuple[str, ...] = GFX120X_ARCHITECTURES
 
 
@@ -214,6 +215,28 @@ def validate_directory_tensor(
     return checked
 
 
+def s3_fifo_ring_layout(num_resident: int) -> tuple[int, int, int, int]:
+    """Return ``(small_cap, main_cap, ghost_cap, rings_len)`` for ``policy='s3_fifo'``.
+
+    ``s3_state`` packs ``[meta(10) | Free(R) | Small(S) | Main(M) | Ghost(G) | ghost_pos(N)]``
+    into one flat ``int32`` buffer so ``free_top + s_len + m_len == num_resident`` holds.
+    """
+    if num_resident <= 0:
+        return 0, 0, 0, 0
+    if num_resident == 1:
+        return 0, 1, 0, 2
+    small_cap = max(1, num_resident // 10)
+    main_cap = num_resident - small_cap
+    ghost_cap = main_cap
+    return small_cap, main_cap, ghost_cap, 2 * num_resident + ghost_cap
+
+
+def s3_fifo_state_len(num_items: int, num_resident: int) -> int:
+    """Return packed ``s3_state`` ``int32`` length for ``(num_items, num_resident)``."""
+    _, _, _, rings_len = s3_fifo_ring_layout(num_resident)
+    return S3_FIFO_META_LEN + rings_len + num_items
+
+
 def validate_slot_range_int32(slot_base: int, num_dev_slots: int) -> None:
     """Ensure ``slot_base + num_dev_slots - 1`` fits in signed 32-bit slot indices."""
     validate_int_in_range(slot_base, name="slot_base", minimum=0, maximum=INT32_MAX)
@@ -321,6 +344,7 @@ def validate_hysteresis(hysteresis: float) -> float:
 
 __all__ = [
     "INT32_MAX",
+    "S3_FIFO_META_LEN",
     "SLOT_BYTES_ALIGNMENT",
     "is_fake_or_compiling",
     "reject_autograd",
@@ -329,6 +353,8 @@ __all__ = [
     "require_positive_aligned_bytes",
     "require_strided",
     "require_supported_device",
+    "s3_fifo_ring_layout",
+    "s3_fifo_state_len",
     "validate_cache_storage_disjoint",
     "validate_decay",
     "validate_directory_tensor",

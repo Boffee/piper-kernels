@@ -100,6 +100,7 @@ workload; see [attention](docs/attention.md) for input and backend support.
 |---|---|
 | Choose and use dense, KV-decode, or sparse Piper attention | [Attention](docs/attention.md) |
 | Construct, load, run, update, or shard quantized weights; run fused operators | [Weights and quantized operators](docs/weights.md) |
+| Offload MoE experts or paged KV blocks between pinned host RAM and VRAM | [GPU slot caches](docs/cache.md) |
 | Understand implementation boundaries, extend kernels, or run checks | [Development](docs/development.md) |
 | Set up CUDA/ROCm environments, caches, and regressions | [Environments](docs/environments.md) |
 | Measure performance and quality, tune, or inspect generated kernels | [Benchmarks](benchmarks/README.md) |

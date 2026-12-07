@@ -3,9 +3,10 @@
 Module map:
 - ``_cache.py``: Caller-owned ``TieredSlab`` and ``SlotCache`` storage containers and specs.
 - ``_validation.py``: Compile-safe metadata, alignment, pinning, target, and overlap checks.
-- ``_transport.py``: Policy-agnostic GPU Triton UVA byte-slab movers (1-way gather and swap).
+- ``_transport.py``: Policy-agnostic GPU Triton UVA byte-slab movers (gather, swap, and put).
 - ``_ewma.py``: Single-launch GPU Triton EWMA fetch and rebalance directory kernels.
-- ``_ops.py``: Public ``cache_fetch_`` / ``cache_rebalance_`` APIs, ``custom_op``s, and fakes.
+- ``_s3_fifo.py``: Single-launch O(K) GPU Triton S3-FIFO (Small/Main/Ghost) fetch and put kernels.
+- ``_ops.py``: Public ``cache_fetch_`` / ``cache_put_`` / ``cache_rebalance_`` APIs, ops, and fakes.
 - ``_reference.py``: Pure-PyTorch reference oracles for parity testing.
 """
 
@@ -19,7 +20,7 @@ from ._cache import (
     TieredSlab,
     slot_cache_storage_specs,
 )
-from ._ops import cache_fetch_, cache_rebalance_
+from ._ops import cache_fetch_, cache_put_, cache_rebalance_
 
 __all__ = [
     "CacheMode",
@@ -28,6 +29,7 @@ __all__ = [
     "SlotCacheSpecs",
     "TieredSlab",
     "cache_fetch_",
+    "cache_put_",
     "cache_rebalance_",
     "slot_cache_storage_specs",
 ]

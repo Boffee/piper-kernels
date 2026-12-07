@@ -161,6 +161,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "SlotCacheSpecs",
         "TieredSlab",
         "cache_fetch_",
+        "cache_put_",
         "cache_rebalance_",
         "slot_cache_storage_specs",
     ]
@@ -239,6 +240,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "all_reduce",
         "barrier",
         "cache_fetch_",
+        "cache_put_",
         "cache_rebalance_",
         "slot_cache_storage_specs",
         "compile_options",

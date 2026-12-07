@@ -114,4 +114,101 @@ def launch_uva_transfer(
         )
 
 
-__all__ = ["launch_uva_transfer", "select_transfer_geometry"]
+@triton.jit
+def _uva_put_u32_kernel(
+    src_ptr,
+    host_ptr,
+    dev_ptr,
+    host_offsets_ptr,
+    dev_offsets_ptr,
+    copy_src_ids_ptr,
+    copy_host_ids_ptr,
+    copy_dev_slots_ptr,
+    num_copies_ptr,
+    words_per_slot,
+    src_stride_words,
+    host_stride_words,
+    dev_stride_words,
+    tiles_per_item,
+    HAS_HOST_OFFSETS: tl.constexpr,
+    HAS_DEV_OFFSETS: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    """Single-pass write-through: load ``src[src_id]`` once and tee to device and pinned host."""
+    pid = tl.program_id(0)
+    item = pid // tiles_per_item
+    if item >= tl.load(num_copies_ptr):
+        return
+
+    tile = pid % tiles_per_item
+    s_id = tl.load(copy_src_ids_ptr + item).to(tl.int64)
+    h_id = tl.load(copy_host_ids_ptr + item).to(tl.int64)
+    v_id = tl.load(copy_dev_slots_ptr + item).to(tl.int64)
+
+    offs = tile.to(tl.int64) * BLOCK_W + tl.arange(0, BLOCK_W).to(tl.int64)
+    mask = offs < words_per_slot
+    src_addr = src_ptr.to(tl.pointer_type(tl.uint32)) + (s_id * src_stride_words) + offs
+    val = tl.load(src_addr, mask=mask, other=0)
+
+    if v_id >= 0:
+        v_word_base = (
+            (tl.load(dev_offsets_ptr + v_id) >> 2) if HAS_DEV_OFFSETS else (v_id * dev_stride_words)
+        )
+        v_addr = dev_ptr.to(tl.pointer_type(tl.uint32)) + v_word_base + offs
+        tl.store(v_addr, val, mask=mask)
+
+    if h_id >= 0:
+        h_word_base = (
+            (tl.load(host_offsets_ptr + h_id) >> 2)
+            if HAS_HOST_OFFSETS
+            else (h_id * host_stride_words)
+        )
+        h_addr = host_ptr.to(tl.pointer_type(tl.uint32)) + h_word_base + offs
+        tl.store(h_addr, val, mask=mask)
+
+
+def launch_uva_put(
+    *,
+    src: torch.Tensor,
+    host: torch.Tensor,
+    device: torch.Tensor,
+    host_offsets: torch.Tensor | None,
+    device_offsets: torch.Tensor | None,
+    slot_bytes: int,
+    src_row_stride_bytes: int,
+    host_row_stride_bytes: int,
+    device_row_stride_bytes: int,
+    copy_src_ids: torch.Tensor,
+    copy_host_ids: torch.Tensor,
+    copy_dev_slots: torch.Tensor,
+    num_copies: torch.Tensor,
+    max_copies: int,
+) -> None:
+    """Launch ``_uva_put_u32_kernel`` over a static ``max_copies`` grid."""
+    if max_copies <= 0:
+        return
+    block_w, tiles_per_item, num_warps = select_transfer_geometry(slot_bytes)
+    with device_context(device.device):
+        _uva_put_u32_kernel[(max_copies * tiles_per_item,)](
+            src,
+            host,
+            device,
+            host_offsets if host_offsets is not None else num_copies,
+            device_offsets if device_offsets is not None else num_copies,
+            copy_src_ids,
+            copy_host_ids,
+            copy_dev_slots,
+            num_copies,
+            slot_bytes // 4,
+            src_row_stride_bytes // 4,
+            host_row_stride_bytes // 4,
+            device_row_stride_bytes // 4,
+            tiles_per_item,
+            HAS_HOST_OFFSETS=host_offsets is not None,
+            HAS_DEV_OFFSETS=device_offsets is not None,
+            BLOCK_W=block_w,
+            num_warps=num_warps,
+        )
+
+
+__all__ = ["launch_uva_put", "launch_uva_transfer", "select_transfer_geometry"]
