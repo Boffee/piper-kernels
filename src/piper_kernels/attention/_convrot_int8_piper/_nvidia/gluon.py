@@ -238,7 +238,6 @@ def _value_kernel(
     mean_ptr,
     value_ptr,
     multiplier_ptr,
-    log_ptr,
     logical_sequence_length,
     row_block_offset,
     storage_tiles,
@@ -281,8 +280,6 @@ def _value_kernel(
     mean_floor = gl.max(gl.abs(chunk_mean), axis=0) * _GL_VALUE_MEAN_SCALE_FLOOR
     value_scale = gl.maximum(residual_scale, mean_floor)
     quantized = fragments.round_to_int8(value / value_scale[:, :, None])
-    # NVIDIA attention reads FP16-rounded log scales.
-    log_scale = gl.log2(value_scale).to(gl.float16).to(gl.float32)
 
     storage_rows = storage_tiles * _GL_TILE_ROWS
     fragments.store_value_codes(
@@ -299,10 +296,8 @@ def _value_kernel(
     if mask_rows:
         in_storage = (tile_offsets < storage_tiles)[:, None]
         gl.store(multiplier_ptr + metadata, multiplier, mask=in_storage)
-        gl.store(log_ptr + metadata, log_scale, mask=in_storage)
     else:
         gl.store(multiplier_ptr + metadata, multiplier)
-        gl.store(log_ptr + metadata, log_scale)
 
 
 def default_execution_plan(
@@ -455,9 +450,9 @@ def _project_value_gluon(
     out: ValueOutput,
     execution_plan: NvidiaExecutionPlan,
 ) -> None:
-    """Fill transposed per-token V1024-centered INT8 values, multipliers, logs, and means."""
+    """Fill transposed per-token V1024-centered INT8 values, multipliers, and means."""
     del is_causal
-    value, multiplier, log_scale, mean = out
+    value, multiplier, mean = out
     batch, heads, head_dim, storage_length = value.shape
     sequence_length = input_qdata.shape[1]
     if batch == 0:
@@ -489,7 +484,6 @@ def _project_value_gluon(
                 mean,
                 value,
                 multiplier,
-                log_scale,
                 sequence_length,
                 row_block_offset,
                 storage_length // _TILE_ROWS,

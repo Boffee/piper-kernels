@@ -1,127 +1,56 @@
 """NVIDIA execution planning for dense Piper Attention.
 
-Scheduling and backend boundaries:
-- Full query tiles and a ragged final tile share one launch. Full tiles use
-  unmasked access; the tail uses masked Q pointer loads and output stores, even
-  when full tiles use descriptors. Optimized causal traversal starts with the
-  longest prefixes. Quantization and statistics use separate preparation launches.
-- SM12x uses Triton (``attention_kernel="triton"``). Its execution plan
-  chooses descriptor loads, tiling, pipeline stages, and causal ordering from
-  host metadata. Descriptor setup must be amortized by traversal work; rectangular
-  attention uses actual K length. The causal descriptor D64 schedule interleaves
-  heads across query-tile groups and bounds ragged-kernel registers to preserve
-  occupancy regardless of output layout, while D128 splits PV into two FP32 D64
-  accumulators.
-- Exact SM89 uses the Gluon kernel (``attention_kernel="gluon_async_copy"``),
-  staging Q/K/V and per-key V multipliers through ``cp.async`` commit groups. It
-  retains per-thread Q/K scales, derives the V log-scale bound, computes per-chunk
-  ``k_bias`` in FP32 directly from SMEM Q and ``key_center``, and masks the final K
-  tile plus the causal diagonal when needed. D64 quantizes Q in the prologue; D128
-  uses a smaller query tile and a register cap to retain occupancy. Ragged lengths
-  reuse one compiled kernel. Q quantized by a fused producer skips the prologue;
-  Q128 tiles zero-fill rows past Q64-padded storage, and producer K scales and V
-  multipliers span K64-padded storage.
-- Capability checks belong to ``PiperAttentionExecutionPlan``; offline tuning
-  (``benchmarks/tune_piper_attention.py``) can compare implementations without
-  changing production dispatch.
+Every supported NVIDIA target (SM8x and SM12x) runs the ``cp.async`` Gluon
+kernel with per-thread Q/K scales, derived V log-scale bounds, per-chunk FP32
+``k_bias`` computed directly from SMEM Q and ``key_center``, and packed UINT8
+probability conversion. Ragged lengths reuse one compiled kernel.
+
+- D64 gives each warp 32 query rows (``block_m=128``) and quantizes
+  floating-point Q in the kernel prologue. On SM12x, windowed D64 uses
+  ``block_m=64`` to eliminate register spills and halve window-boundary work;
+  on SM8x, pre-quantized causal D64 uses ``block_m=64`` to trim diagonal work.
+- D128 gives each warp 16 query rows (``block_m=64``) and keeps separate Q
+  preparation. SM8x applies a 232-register cap to retain two CTAs per SM; SM12x
+  runs uncapped to avoid windowed spills while still fitting two CTAs per SM.
 """
 
 from dataclasses import asdict, dataclass
-from typing import Literal
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._scheduling import (
-    BLOCK_M_VALUES,
-    LOOP_NUM_STAGES_VALUES,
-    NUM_STAGES_VALUES,
-    NUM_WARPS_VALUES,
-)
 
 from .._validation import WindowMode, resolve_window_mode
 
-ATTENTION_KERNELS = ("triton", "gluon_async_copy")
+BLOCK_M_VALUES = (64, 128)
 
 
 @dataclass(frozen=True, slots=True)
 class PiperAttentionExecutionPlan:
-    """Host-side specialization and launch choices for one Piper invocation.
-
-    ``attention_kernel`` names the implementation independently of the target.
-    ``max_registers`` and ``fuse_query_quantization`` apply only to ``gluon_async_copy``.
-    """
+    """Host-side launch choices for NVIDIA dense Piper Attention."""
 
     block_m: int
-    grouped_qk: bool
-    split_pv_head_dim: bool
-    use_tensor_descriptors: bool
-    derive_value_log_bound: bool = False
-    optimize_causal_traversal: bool = False
-    num_warps: int = 4
-    num_stages: int = 3
-    loop_num_stages: int | None = None
-    loop_licm: bool = False
-    use_packed_probability_conversion: bool = False
-    output_ctas_per_sm: int = 0
-    query_group_size: int = 0
-    ragged_maxnreg: int | None = None
-    attention_kernel: Literal["triton", "gluon_async_copy"] = "triton"
     max_registers: int | None = None
     fuse_query_quantization: bool = False
+    output_ctas_per_sm: int = 0
 
     def __post_init__(self) -> None:
-        if self.attention_kernel not in ATTENTION_KERNELS:
-            raise ValueError("Piper Attention kernel must be triton or gluon_async_copy")
         if self.block_m not in BLOCK_M_VALUES:
             raise ValueError("Piper Attention block_m must be 64 or 128")
-        if self.num_warps not in NUM_WARPS_VALUES:
-            raise ValueError("Piper Attention num_warps must be 2, 4, or 8")
-        if self.num_stages not in NUM_STAGES_VALUES:
-            raise ValueError("Piper Attention num_stages must be 1, 2, 3, or 4")
-        if self.loop_num_stages not in LOOP_NUM_STAGES_VALUES:
-            raise ValueError("Piper Attention loop_num_stages must be None, 1, 2, 3, or 4")
+        if self.max_registers is not None and (
+            isinstance(self.max_registers, bool)
+            or not isinstance(self.max_registers, int)
+            or not 64 <= self.max_registers <= 255
+        ):
+            raise ValueError("Piper Attention max_registers must be None or an integer in 64..255")
+        if (
+            isinstance(self.output_ctas_per_sm, bool)
+            or not isinstance(self.output_ctas_per_sm, int)
+            or self.output_ctas_per_sm < 0
+        ):
+            raise ValueError("Piper Attention output_ctas_per_sm must be a nonnegative integer")
 
     def as_dict(self) -> dict[str, object]:
         """Return execution choices as serializable benchmark metadata."""
         return asdict(self)
-
-    def validate_kernel(self) -> None:
-        """Check implementation capabilities before preparation or tuner execution.
-
-        Tuning may construct unsupported combinations; validate them here so
-        the tuner can report those candidates without aborting the whole search.
-        """
-        if self.attention_kernel == "triton":
-            if self.fuse_query_quantization:
-                raise ValueError("fused query quantization requires the Gluon kernel")
-            if self.max_registers is not None:
-                raise ValueError("a register cap requires the Gluon kernel")
-            return
-        if (
-            self.num_warps != 4
-            or self.num_stages != 1
-            or self.grouped_qk
-            or self.split_pv_head_dim
-            or self.use_tensor_descriptors
-            or not self.derive_value_log_bound
-            or not self.use_packed_probability_conversion
-            or self.optimize_causal_traversal
-            or self.loop_num_stages is not None
-            or self.loop_licm
-            or self.query_group_size
-            or self.ragged_maxnreg is not None
-        ):
-            raise ValueError(
-                "the Gluon kernel requires Q64 or Q128 tiles on four warps, per-thread Q/K scales, "
-                "an unsplit PV product, pointer loads, a derived V log bound, and packed "
-                "probability codes, with no Triton loop or CTA-scheduling controls"
-            )
-
-
-_SM120_CAUSAL_DESCRIPTOR_MIN_QUERY_LENGTH = 1024
-# D64 needs enough K traversal to amortize descriptor setup in the public
-# floating-input path. Sixty-four full K64 tiles clear the measured crossover
-# even for a single query tile/head; the rule also covers rectangular attention.
-_SM120_D64_DESCRIPTOR_MIN_KEY_TILES = 64
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
@@ -134,144 +63,32 @@ def supports_quantized_query(target: AcceleratorTarget) -> bool:
     return target.is_cuda_capability(12) or target.is_cuda_capability(8, 9)
 
 
-def groups_qk_scales(target: AcceleratorTarget) -> bool:
-    """Return whether every plan for target reads Q32/K64 group scales.
-
-    Otherwise Q/K scales are per thread, stored per row and key. The choice
-    depends on the target alone, so external Q/K producers can match it.
-    """
-    return target.is_cuda_capability(12)
-
-
-def _generic_execution_plan(
-    target: AcceleratorTarget,
-    *,
-    head_dim: int,
-    is_causal: bool = False,
-    window_mode: WindowMode | None = None,
-) -> PiperAttentionExecutionPlan:
-    """Build capability-based defaults before exact-target tuning is applied."""
-    resolved_mode = resolve_window_mode(is_causal, window_mode)
-    grouped_qk = groups_qk_scales(target)
-    unbounded = resolved_mode == "none"
-    split_pv_head_dim = target.is_cuda_capability(12) and unbounded and head_dim == 128
-    block_m = 64 if not unbounded or split_pv_head_dim else 128
-    use_tensor_descriptors = target.is_cuda_capability(12) and block_m == 128 and head_dim == 128
-    return PiperAttentionExecutionPlan(
-        block_m=block_m,
-        grouped_qk=grouped_qk,
-        split_pv_head_dim=split_pv_head_dim,
-        use_tensor_descriptors=use_tensor_descriptors,
-        num_stages=2 if use_tensor_descriptors else 3,
-    )
-
-
-def _sm89_execution_plan(
-    *,
-    head_dim: int,
-    window_mode: Literal["none", "causal", "windowed"],
-    quantized_query: bool,
-) -> PiperAttentionExecutionPlan:
-    """Build the exact-SM89 plan measured on an RTX 4070 Ti SUPER.
-
-    Every mode runs the ``cp.async`` Gluon kernel with per-thread Q/K scales:
-    SM120's grouped scales raise the error against exact attention by 7-12% here.
-    D64 gives each warp 32 query rows and quantizes floating-point Q in the kernel
-    prologue. Already quantized causal D64 Q runs 16 rows per warp instead, which
-    trims diagonal work by 0.5-8%. D128 gives each warp 16 rows under a register
-    cap that fits two CTAs per SM; there the prologue would cost more than the Q
-    preparation pass it replaces.
-    """
-    wide = head_dim == 128
-    causal_mode = window_mode == "causal"
-    return PiperAttentionExecutionPlan(
-        block_m=64 if wide or (causal_mode and quantized_query) else 128,
-        grouped_qk=False,
-        split_pv_head_dim=False,
-        use_tensor_descriptors=False,
-        derive_value_log_bound=True,
-        num_stages=1,
-        use_packed_probability_conversion=True,
-        attention_kernel="gluon_async_copy",
-        max_registers=232 if wide else None,
-        fuse_query_quantization=not wide and not quantized_query,
-    )
-
-
-def _sm120_execution_plan(
-    *,
-    head_dim: int,
-    window_mode: Literal["none", "causal", "windowed"],
-    query_length: int,
-    key_length: int,
-) -> PiperAttentionExecutionPlan:
-    """Build the loop, probability, and value-metadata plan measured on exact SM120."""
-    causal_mode = window_mode == "causal"
-    unbounded = window_mode == "none"
-    split_pv_head_dim = head_dim == 128
-    # Short calls retain pointer loads where descriptor setup dominates.
-    use_tensor_descriptors = (
-        key_length // 64 >= _SM120_D64_DESCRIPTOR_MIN_KEY_TILES
-        if head_dim == 64
-        else unbounded or query_length >= _SM120_CAUSAL_DESCRIPTOR_MIN_QUERY_LENGTH
-    )
-    block_m = 64 if not unbounded else 128
-    causal_d64_descriptors = causal_mode and head_dim == 64 and use_tensor_descriptors
-    # Packed conversion wins for D64 and non-causal D128. The D128 causal
-    # specialization is neutral to slightly slower and retains stock lowering.
-    return PiperAttentionExecutionPlan(
-        block_m=block_m,
-        grouped_qk=True,
-        split_pv_head_dim=split_pv_head_dim,
-        use_tensor_descriptors=use_tensor_descriptors,
-        num_stages=2 if use_tensor_descriptors and unbounded else 3,
-        derive_value_log_bound=unbounded,
-        optimize_causal_traversal=causal_mode,
-        # The combined full/tail kernel benefits from loop-invariant motion
-        # for causal D64. Aligned grids retain their measured original loop.
-        loop_licm=causal_mode and head_dim == 64 and query_length % block_m != 0,
-        use_packed_probability_conversion=not (causal_mode and head_dim == 128),
-        # Measured Q128/four-warp noncausal kernels fit two CTAs per SM.
-        # Zero leaves output chunk planning independent of device occupancy.
-        output_ctas_per_sm=0 if not unbounded else 2,
-        # Interleave heads within small groups of causal query tiles to spread
-        # their different prefix lengths across the GPU for all output layouts.
-        query_group_size=8 if causal_d64_descriptors else 0,
-        # Three four-warp CTAs fit in 64K registers at 168 registers/thread.
-        # Constrain only the ragged causal D64 variant that otherwise drops to
-        # two CTAs; even a nonbinding cap can change the aligned kernel's code.
-        ragged_maxnreg=168 if causal_d64_descriptors else None,
-    )
-
-
 def select_execution_plan(
     target: AcceleratorTarget,
     *,
     head_dim: int,
-    is_causal: bool,
-    query_length: int,
-    key_length: int | None = None,
+    is_causal: bool = False,
     quantized_query: bool = False,
     window_mode: WindowMode | None = None,
 ) -> PiperAttentionExecutionPlan:
-    """Combine capability defaults with measured policy; omitted K length means self-attention.
+    """Select the NVIDIA Gluon launch plan from target, head width, and window mode.
 
-    ``quantized_query`` selects a plan for Q that a producer already quantized.
+    ``quantized_query`` selects a plan for Q that a fused producer already quantized.
     """
     resolved_mode = resolve_window_mode(is_causal, window_mode)
-    if target.is_cuda_capability(8, 9):
-        return _sm89_execution_plan(
-            head_dim=head_dim, window_mode=resolved_mode, quantized_query=quantized_query
-        )
+    wide = head_dim == 128
     if target.is_sm12x:
-        return _sm120_execution_plan(
-            head_dim=head_dim,
-            window_mode=resolved_mode,
-            query_length=query_length,
-            key_length=query_length if key_length is None else key_length,
+        return PiperAttentionExecutionPlan(
+            block_m=64 if wide or resolved_mode == "windowed" else 128,
+            max_registers=None,
+            fuse_query_quantization=not wide and not quantized_query,
+            # Measured four-warp noncausal kernels fit two CTAs per SM on SM12x.
+            # Zero leaves output chunk planning independent of device occupancy.
+            output_ctas_per_sm=2 if resolved_mode == "none" else 0,
         )
-    return _generic_execution_plan(
-        target,
-        head_dim=head_dim,
-        window_mode=resolved_mode,
+    return PiperAttentionExecutionPlan(
+        block_m=64 if wide or (resolved_mode == "causal" and quantized_query) else 128,
+        max_registers=232 if wide else None,
+        fuse_query_quantization=not wide and not quantized_query,
+        output_ctas_per_sm=0,
     )

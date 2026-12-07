@@ -57,7 +57,6 @@ from piper_kernels.attention._kernels.piper.gluon import (
     fold_attention_sink_log2,
     max_propagate_nan,
 )
-from piper_kernels.attention._validation import validate_attention_sinks
 
 from .. import _quantization
 from .._validation import (
@@ -66,9 +65,7 @@ from .._validation import (
     PreparedQuery,
     normalize_window_bounds,
     resolve_attention_outputs,
-    resolve_query_window,
-    validate_lse_buffer,
-    validate_output_buffer,
+    validate_attention_launch,
     validate_query_offset,
 )
 
@@ -687,15 +684,13 @@ def prepare_value(
     value: torch.Tensor,
     *,
     storage_length: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Center V per 1024-token chunk, quantize per token, and pack RDNA4 WMMA tiles."""
     return _quantization.prepare_chunk_centered_value(
         value,
         storage_key_length=storage_length,
-        store_log_scale=False,
         scale_storage_length=storage_length,
         pack_wmma=True,
-        log_scale_dtype=torch.float32,
     )
 
 
@@ -717,7 +712,7 @@ def prepare_context(
             storage_key_length=key_storage,
             use_amd_gluon=True,
         )
-        packed_value, multiplier, log_scale, value_mean = prepare_value(
+        packed_value, multiplier, value_mean = prepare_value(
             value,
             storage_length=key_storage,
         )
@@ -727,7 +722,6 @@ def prepare_context(
         key_scale=key_scale,
         key_center=key_center,
         value_scale_multiplier=multiplier,
-        value_log_scale=log_scale,
         value_mean=value_mean,
         key_length=key.shape[2],
         is_causal=is_causal,
@@ -855,35 +849,17 @@ def launch_attention_into(
     sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fill a caller-owned output for an aligned window of prepared Q."""
-    batch, heads, query_length, head_dim = query.shape
-    rows = resolve_query_window(
-        query_length,
+    rows = validate_attention_launch(
+        context,
+        query,
+        output,
+        block_rows=64,
         query_start=query_start,
         query_rows=query_rows,
-        global_row_offset=query.global_row_offset,
-        block_rows=64,
-        key_length=context.key_length,
-        is_causal=context.is_causal,
+        lse=lse,
+        sinks=sinks,
     )
-    validate_output_buffer(
-        output,
-        shape=(batch, heads, rows, head_dim),
-        dtype=query.dtype,
-        device=query.data.device,
-    )
-    if lse is not None:
-        validate_lse_buffer(
-            lse,
-            shape=(batch, heads, rows),
-            device=query.data.device,
-        )
-    validate_attention_sinks(
-        "Piper Attention",
-        sinks,
-        heads=heads,
-        device=query.data.device,
-    )
-    if batch == 0:
+    if query.shape[0] == 0:
         return output
     return _launch_window_into(
         context,

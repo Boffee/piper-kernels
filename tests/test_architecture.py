@@ -111,7 +111,6 @@ _SHARED_INTERNAL_TOOLBOXES = frozenset(
         "piper_kernels._triton",
         "piper_kernels._validation",
         "piper_kernels.attention._kernels",
-        "piper_kernels.attention._scheduling",
         "piper_kernels.attention._validation",
         "piper_kernels.weights._convrot",
         "piper_kernels.weights._dispatch",
@@ -178,18 +177,17 @@ _TRITON_ALWAYS_COMPILE_ALLOWLIST = frozenset({"tests/_nvidia_resources.py"})
 # Legacy private piper_kernels imports in benchmarks/ (lower/delete on cleanup).
 _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "benchmarks/bench_recurrent.py": 1,
-    "benchmarks/lib/attention_tuning.py": 4,
     "benchmarks/lib/sparse_piper.py": 1,
     "benchmarks/lib/suite_attention.py": 8,
     "benchmarks/lib/suite_pipeline.py": 5,
     "benchmarks/lib/suite_weights.py": 4,
     "benchmarks/tune_convrot_int8_linear.py": 3,
-    "benchmarks/tune_piper_attention.py": 4,
+    "benchmarks/tune_piper_attention.py": 3,
 }
 
 # Legacy private-plumbing imports in tests/ (exempting *.reference and _triton.targets).
 _MAX_TEST_PRIVATE_IMPORT_FILES = 103
-_MAX_TEST_PRIVATE_IMPORTS = 339
+_MAX_TEST_PRIVATE_IMPORTS = 337
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
 _MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 12

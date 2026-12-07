@@ -3,7 +3,7 @@
 Numerical boundaries:
 - Dense V has an FP32 scale per token (sparse V has one per K64 tile), so a full
   sparse route list does not reproduce dense quantization. Q/K scale granularity is
-  backend-specific (Q32/K64 groups on SM12x and RDNA4; per-thread scales on SM89).
+  backend-specific (per-thread scales on NVIDIA SM8x/SM12x; Q32/K64 groups on RDNA4).
 - Both K and V are centered independently per 1024-token chunk (``K1024 + V1024``)
   in FP32 for both non-causal and causal attention without sequence-wide reductions:
   per-chunk K bias is computed in FP32 inside each attention kernel from quantized Q
@@ -188,7 +188,6 @@ def _quantize_value_k1024_body(
     value_base,
     out_base,
     scale_multiplier_base,
-    log_scale_base,
     value_mean_base,
     chunk,
     key_length,
@@ -197,7 +196,6 @@ def _quantize_value_k1024_body(
     stride_vn,
     stride_od,
     stride_ok,
-    store_log_scale: tl.constexpr,
     head_dim: tl.constexpr,
 ):
     chunk_start = chunk * _TL_CENTER_CHUNK
@@ -238,8 +236,6 @@ def _quantize_value_k1024_body(
         codes, scales = quantize_value_rows(centered, scale_floor)
         meta_mask = rows < meta_storage_length
         tl.store(scale_multiplier_base + rows, scales * _P_UINT8_RANGE, mask=meta_mask)
-        if store_log_scale:
-            tl.store(log_scale_base + rows, tl.log2(scales), mask=meta_mask)
         tl.store(
             out_base + offsets_d[:, None] * stride_od + rows[None, :] * stride_ok,
             tl.trans(codes),
@@ -262,7 +258,6 @@ def _quantize_value_k1024_kernel(
     value_ptr,
     output_ptr,
     scale_multiplier_ptr,
-    log_scale_ptr,
     value_mean_ptr,
     key_length,
     storage_key_length,
@@ -278,7 +273,6 @@ def _quantize_value_k1024_kernel(
     stride_mh,
     stride_cb,
     stride_ch,
-    store_log_scale: tl.constexpr,
     head_dim: tl.constexpr,
 ):
     """Center and quantize one V1024 chunk per CTA without partial workspace."""
@@ -290,7 +284,6 @@ def _quantize_value_k1024_kernel(
         value_ptr + batch * stride_vb + head * stride_vh,
         output_ptr + batch * stride_ob + head * stride_oh,
         scale_multiplier_ptr + meta_offset,
-        log_scale_ptr + meta_offset,
         value_mean_ptr + batch * stride_cb + head * stride_ch,
         chunk,
         key_length,
@@ -299,7 +292,6 @@ def _quantize_value_k1024_kernel(
         stride_vn,
         stride_od,
         stride_ok,
-        store_log_scale=store_log_scale,
         head_dim=head_dim,
     )
 
@@ -385,14 +377,10 @@ def prepare_chunk_centered_value(
     value: torch.Tensor,
     *,
     storage_key_length: int,
-    store_log_scale: bool,
     scale_storage_length: int | None = None,
-    log_scale_dtype: torch.dtype = torch.float16,
     pack_wmma: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize V1024-centered values in one pass without sequence-wide reductions."""
-    if pack_wmma and store_log_scale:
-        raise ValueError("RDNA4 WMMA value preparation does not materialize value_log_scale")
     batch, heads, key_length, head_dim = value.shape
     chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
     meta_length = key_length if scale_storage_length is None else scale_storage_length
@@ -405,16 +393,11 @@ def prepare_chunk_centered_value(
     value_scale_multiplier = torch.empty(
         (batch, heads, meta_length), device=value.device, dtype=torch.float32
     )
-    value_log_scale = (
-        torch.empty((batch, heads, meta_length), device=value.device, dtype=log_scale_dtype)
-        if store_log_scale
-        else torch.empty((1,), device=value.device, dtype=log_scale_dtype)
-    )
     value_mean = torch.empty(
         (batch, heads, chunk_count, head_dim), device=value.device, dtype=torch.float32
     )
     if batch == 0 or heads == 0 or chunk_count == 0:
-        return value_int8, value_scale_multiplier, value_log_scale, value_mean
+        return value_int8, value_scale_multiplier, value_mean
 
     value_strides = (
         0 if batch <= 1 else value.stride(0),
@@ -440,14 +423,13 @@ def prepare_chunk_centered_value(
             meta_storage_length=meta_length,
             value_strides=value_strides,
         )
-        return value_int8, value_scale_multiplier, value_log_scale, value_mean
+        return value_int8, value_scale_multiplier, value_mean
 
     with device_context(value.device):
         _quantize_value_k1024_kernel[(chunk_count, heads, batch)](
             value,
             value_int8,
             value_scale_multiplier,
-            value_log_scale,
             value_mean,
             key_length,
             storage_key_length,
@@ -456,8 +438,7 @@ def prepare_chunk_centered_value(
             value_int8.stride(2),
             value_int8.stride(3),
             *value_strides[5:],
-            store_log_scale=store_log_scale,
             head_dim=head_dim,
             num_warps=4,
         )
-    return value_int8, value_scale_multiplier, value_log_scale, value_mean
+    return value_int8, value_scale_multiplier, value_mean

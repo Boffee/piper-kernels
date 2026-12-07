@@ -47,7 +47,6 @@ def _new_outputs(input_qdata: torch.Tensor, shape: tuple[int, int, int, int]) ->
     return (
         input_qdata.new_empty((batch, heads, head_dim, storage)),
         input_qdata.new_empty((batch, heads, storage), dtype=torch.float32),
-        input_qdata.new_empty((batch, heads, storage), dtype=torch.float32),
         input_qdata.new_empty((batch, heads, chunks, head_dim), dtype=torch.float32),
     )
 
@@ -62,12 +61,12 @@ def _project_value_op(
     *,
     head_dim: int,
     is_causal: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return native V1024-centered V codes, multipliers/logs, and chunk means.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return native V1024-centered V codes, multipliers, and chunk means.
 
     Storage is K64 padded. On RDNA4, codes use the packed WMMA tile order in
-    the same allocation shape. NVIDIA log scales retain FP16 rounding. Both causal
-    and non-causal paths center each 1024-token chunk without global reductions.
+    the same allocation shape. Both causal and non-causal paths center each
+    1024-token chunk without global reductions.
     """
     shape = _validate_inputs(
         input_qdata, input_scale, weight_qdata, weight_scale, bias, head_dim, is_causal
@@ -92,7 +91,7 @@ def _project_value_op_fake(
     *,
     head_dim: int,
     is_causal: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     shape = _validate_inputs(
         input_qdata, input_scale, weight_qdata, weight_scale, bias, head_dim, is_causal
     )

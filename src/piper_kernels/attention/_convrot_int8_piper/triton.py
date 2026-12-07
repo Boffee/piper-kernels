@@ -235,7 +235,6 @@ def _project_value_kernel(
     mean_ptr,
     value_ptr,
     multiplier_ptr,
-    log_ptr,
     bias_ptr,
     sequence_length,
     storage_length,
@@ -309,10 +308,6 @@ def _project_value_kernel(
     tl.store(value_ptr + offsets, codes, head_offsets[:, None, None] < heads)
     metadata = batch_heads[:, None] * storage_length + rows[None, :]
     tl.store(multiplier_ptr + metadata, scales * 255.0, head_offsets[:, None] < heads)
-    logs = tl.log2(scales)
-    if not packed_amd:
-        logs = logs.to(tl.float16).to(tl.float32)
-    tl.store(log_ptr + metadata, logs, head_offsets[:, None] < heads)
 
 
 def project_query(
@@ -468,7 +463,7 @@ def project_value(
 ) -> None:
     """Project directly into dense V1024-centered per-token V for causal and non-causal paths."""
     del is_causal  # Both causal and non-causal dense Piper center each 1024-token chunk.
-    value, multiplier, log_scale, mean = out
+    value, multiplier, mean = out
     batch, heads, head_dim, storage = value.shape
     sequence = input_qdata.shape[1]
     with device_context(input_qdata.device):
@@ -498,7 +493,6 @@ def project_value(
                 mean,
                 value,
                 multiplier,
-                log_scale,
                 bias,
                 sequence,
                 storage,

@@ -32,16 +32,14 @@ sequence-wide reductions. Prepared storage has these contracts:
 - Q: contiguous Q64-padded INT8 storage and FP32 scales incorporating the
   softmax scale and `log2(e)`.
 - K: K64-padded INT8 storage, FP32 scales, and FP32 K1024 rotated chunk centers.
-- V: K64-padded storage with FP32 per-token multipliers/log scales and FP32 V1024
+- V: K64-padded storage with FP32 per-token multipliers and FP32 V1024
   chunk means; codes are transposed on NVIDIA and packed WMMA tiles on RDNA4.
-  NVIDIA log scales retain their FP16 rounding.
 
-Q/K scales use the granularity the target's attention kernels read: Q32 and K64
-group scales on SM120 and RDNA4, and on SM89, as in its native dense attention,
-per-thread groups stored as one scale per Q row and K key. Dispatch selects the
-granularity for the device; the K producer op takes it as `qk_quantization`
-(`per_warp` or `per_thread`), and the attention boundary reads it from the scale
-shapes.
+Q/K scales use the granularity the target's attention kernels read: per-thread
+groups stored as one scale per Q row and K key on NVIDIA (SM89/SM120), and Q32
+and K64 group scales on RDNA4. Dispatch selects the granularity for the device;
+the K producer op takes it as `qk_quantization` (`per_warp` or `per_thread`),
+and the attention boundary reads it from the scale shapes.
 
 The surviving dense custom ops are `convrot_int8_piper_project_key`,
 `convrot_int8_piper_project_value`, `convrot_int8_piper_projected_query_attention_output`,

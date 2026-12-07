@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+from piper_kernels.attention._validation import validate_attention_sinks
 
 if TYPE_CHECKING:
     from ._nvidia.policy import PiperAttentionExecutionPlan
@@ -18,22 +20,19 @@ type WindowMode = Literal["none", "causal", "windowed"]
 class PreparedContext:
     """Reusable K/V operands shared by NVIDIA and AMD dense Piper backends.
 
-    ``key`` and ``value`` hold tensors (or NVIDIA ``TensorDescriptor`` objects
-    when ``execution_plan.use_tensor_descriptors`` is enabled). ``execution_plan``
-    is set for NVIDIA contexts and ``None`` for AMD RDNA4 contexts.
+    ``execution_plan`` is set for NVIDIA contexts and ``None`` for AMD RDNA4
+    contexts.
     """
 
-    key: Any
-    value: Any
+    key: torch.Tensor
+    value: torch.Tensor
     key_scale: torch.Tensor
     key_center: torch.Tensor
     value_scale_multiplier: torch.Tensor
-    value_log_scale: torch.Tensor
     value_mean: torch.Tensor
     key_length: int
     is_causal: bool
     execution_plan: PiperAttentionExecutionPlan | None = None
-    padded_kv: bool = False
     window_left: int | None = None
     window_right: int | None = None
 
@@ -44,14 +43,13 @@ class PreparedQuery:
 
     With fused query quantization, ``data`` is floating-point Q, ``scale`` is
     ``None``, and ``softmax_scale`` is applied when the kernel quantizes each
-    tile. ``descriptor`` holds an optional NVIDIA ``TensorDescriptor``.
+    tile.
     """
 
     data: torch.Tensor
     scale: torch.Tensor | None
     shape: tuple[int, int, int, int]
     dtype: torch.dtype
-    descriptor: Any = None
     global_row_offset: int = 0
     softmax_scale: float = 0.0
 
@@ -208,3 +206,46 @@ def validate_lse_buffer(
         shape,
         "Piper Attention lse must use nonoverlapping storage",
     )
+
+
+def validate_attention_launch(
+    context: PreparedContext,
+    query: PreparedQuery,
+    output: torch.Tensor,
+    *,
+    block_rows: int,
+    query_start: int = 0,
+    query_rows: int | None = None,
+    lse: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+) -> int:
+    """Validate launch window, output/LSE buffers, and sinks before entering a GPU context."""
+    batch, heads, query_length, head_dim = query.shape
+    rows = resolve_query_window(
+        query_length,
+        query_start=query_start,
+        query_rows=query_rows,
+        global_row_offset=query.global_row_offset,
+        block_rows=block_rows,
+        key_length=context.key_length,
+        is_causal=context.is_causal,
+    )
+    validate_output_buffer(
+        output,
+        shape=(batch, heads, rows, head_dim),
+        dtype=query.dtype,
+        device=query.data.device,
+    )
+    if lse is not None:
+        validate_lse_buffer(
+            lse,
+            shape=(batch, heads, rows),
+            device=query.data.device,
+        )
+    validate_attention_sinks(
+        "Piper Attention",
+        sinks,
+        heads=heads,
+        device=query.data.device,
+    )
+    return rows

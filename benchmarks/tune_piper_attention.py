@@ -28,9 +28,9 @@ from lib.quality import measure_quality
 from lib.reporting import output_target
 from lib.tuning import (
     TuningPhase,
-    UnsupportedTuningCandidateError,
     boolean_tuning_axis,
     meets_minimum_sqnr,
+    parse_optional_integer,
     phase_operation,
     report_tuning_run,
     tune_candidates,
@@ -39,40 +39,34 @@ from lib.tuning import (
 )
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper._nvidia import triton as piper_attention_backend
-from piper_kernels.attention._piper._nvidia.policy import (
-    ATTENTION_KERNELS,
-    PiperAttentionExecutionPlan,
-)
+from piper_kernels.attention._piper._nvidia import gluon_async_copy as piper_attention_backend
+from piper_kernels.attention._piper._nvidia.policy import PiperAttentionExecutionPlan
 
 
 def _validate_args(arguments: argparse.Namespace) -> None:
-    """Validate shared attention controls and Piper-only causal traversal."""
+    """Validate shared attention controls and Gluon register limits."""
     validate_attention_tuning_arguments(arguments)
-    if not arguments.causal and arguments.optimize_causal_traversal is True:
-        raise SystemExit("optimized causal traversal requires causal attention")
+    if arguments.max_registers is not None:
+        for limit in arguments.max_registers:
+            if limit is not None and not 64 <= limit <= 255:
+                raise SystemExit("--max-registers entries must be 0 (uncapped) or in 64..255")
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    add_attention_tuning_arguments(parser, include_reverse_causal_blocks=False)
+    add_attention_tuning_arguments(parser)
     parser.add_argument(
-        "--derive-value-log-bound",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="derive the V log-scale bound from its FP32 multiplier; omitted retains production",
-    )
-    parser.add_argument(
-        "--optimize-causal-traversal",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="use reverse CTA order with an unmasked prefix and masked boundary",
-    )
-    parser.add_argument(
-        "--attention-kernel",
-        choices=ATTENTION_KERNELS,
+        "--max-registers",
+        type=parse_optional_integer,
+        metavar="N",
         nargs="+",
-        help="attention implementations to compare; omitted retains production",
+        help="register cap per thread (64..255); 0 leaves registers uncapped",
+    )
+    parser.add_argument(
+        "--fuse-query-quantization",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="quantize floating-point Q in the kernel prologue; omitted retains production",
     )
     return apply_case(parser.parse_args(argv), argv, attention=True)
 
@@ -84,80 +78,28 @@ def _candidate_plans(
     """Build an explicit bounded search around production policy."""
     axes = (
         tuning_axis(args.block_m, production_plan.block_m),
-        tuning_axis(args.num_warps, production_plan.num_warps),
-        tuning_axis(args.num_stages, production_plan.num_stages),
+        tuning_axis(args.max_registers, production_plan.max_registers),
         boolean_tuning_axis(
-            args.use_tensor_descriptors,
-            production_plan.use_tensor_descriptors,
+            args.fuse_query_quantization,
+            production_plan.fuse_query_quantization,
         ),
-        tuning_axis(args.loop_num_stages, production_plan.loop_num_stages),
-        boolean_tuning_axis(args.loop_licm, production_plan.loop_licm),
-        boolean_tuning_axis(
-            args.use_packed_probability_conversion,
-            production_plan.use_packed_probability_conversion,
-        ),
-        boolean_tuning_axis(
-            args.derive_value_log_bound,
-            production_plan.derive_value_log_bound,
-        ),
-        boolean_tuning_axis(
-            args.optimize_causal_traversal,
-            production_plan.optimize_causal_traversal,
-        ),
-        tuning_axis(args.attention_kernel, production_plan.attention_kernel),
     )
     validate_tuning_candidate_count(axes, args.max_candidates)
     return tuple(
         replace(
             production_plan,
             block_m=block_m,
-            num_warps=num_warps,
-            num_stages=num_stages,
-            use_tensor_descriptors=use_tensor_descriptors,
-            loop_num_stages=loop_num_stages,
-            loop_licm=loop_licm,
-            use_packed_probability_conversion=use_packed_probability_conversion,
-            derive_value_log_bound=derive_value_log_bound,
-            optimize_causal_traversal=optimize_causal_traversal,
-            attention_kernel=attention_kernel,
-            # The register cap and in-kernel Q quantization exist only in the Gluon kernel.
-            max_registers=(
-                production_plan.max_registers if attention_kernel == "gluon_async_copy" else None
-            ),
-            fuse_query_quantization=(
-                production_plan.fuse_query_quantization and attention_kernel == "gluon_async_copy"
-            ),
+            max_registers=max_registers,
+            fuse_query_quantization=fuse_query_quantization,
         )
-        for (
-            block_m,
-            num_warps,
-            num_stages,
-            use_tensor_descriptors,
-            loop_num_stages,
-            loop_licm,
-            use_packed_probability_conversion,
-            derive_value_log_bound,
-            optimize_causal_traversal,
-            attention_kernel,
-        ) in product(*axes)
+        for (block_m, max_registers, fuse_query_quantization) in product(*axes)
     )
 
 
 def _plan_name(plan: PiperAttentionExecutionPlan) -> str:
-    load_path = "descriptor" if plan.use_tensor_descriptors else "pointer"
-    loop_stages = plan.loop_num_stages if plan.loop_num_stages is not None else "default"
-    licm = "licm" if plan.loop_licm else "no-licm"
-    probability_conversion = "packed-p" if plan.use_packed_probability_conversion else "stock-p"
-    value_metadata = "derived-vlog" if plan.derive_value_log_bound else "stored-vlog"
-    causal_traversal = "optimized-causal" if plan.optimize_causal_traversal else "monolithic"
-    kernel = ""
-    if plan.attention_kernel == "gluon_async_copy":
-        kernel = "gluon-" if plan.max_registers is None else f"gluon-regs{plan.max_registers}-"
-    return (
-        f"{kernel}{load_path}-m{plan.block_m}-w{plan.num_warps}-s{plan.num_stages}-"
-        f"loop{loop_stages}-{licm}-{probability_conversion}-{value_metadata}-"
-        f"{causal_traversal}"
-    )
+    registers = "" if plan.max_registers is None else f"regs{plan.max_registers}-"
+    query_mode = "fused-q" if plan.fuse_query_quantization else "prep-q"
+    return f"gluon-{registers}m{plan.block_m}-{query_mode}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,8 +111,8 @@ class _AttentionBackend[PreparedT]:
 
 
 _DEFAULT_BACKEND = _AttentionBackend(
-    prepare=piper_attention_backend._prepare_piper_attention,
-    launch=piper_attention_backend._launch_piper_attention,
+    prepare=piper_attention_backend.prepare_attention,
+    launch=piper_attention_backend.launch_attention,
 )
 
 
@@ -179,7 +121,6 @@ def _make_candidate[PreparedT](
     inputs: AttentionInputs,
     *,
     config: AttentionConfig,
-    target: AcceleratorTarget,
     phase: TuningPhase = TuningPhase.PREPARED_EXECUTION,
     backend: _AttentionBackend[PreparedT] | None = None,
 ) -> Implementation[Operation[torch.Tensor]]:
@@ -188,15 +129,6 @@ def _make_candidate[PreparedT](
     scale = config.scale if config.scale is not None else query.shape[-1] ** -0.5
 
     def build_operation() -> Operation[torch.Tensor]:
-        if plan.use_tensor_descriptors and not target.is_cuda_capability(12):
-            raise UnsupportedTuningCandidateError(
-                "the tensor-descriptor candidate currently targets SM12x"
-            )
-        try:
-            plan.validate_kernel()
-        except ValueError as error:
-            raise UnsupportedTuningCandidateError(str(error)) from error
-
         def bind[T](selected: _AttentionBackend[T]) -> Operation[torch.Tensor]:
             prepare_kwargs: dict[str, object] = {"execution_plan": plan}
             if config.window_left is not None:
@@ -262,7 +194,7 @@ def _main(argv: Sequence[str] | None = None) -> None:
         window_right=window_right,
     )
     inputs = make_attention_inputs(shape, config=config, device=device)
-    query, key, _ = inputs
+    query, _, _ = inputs
     window_mode = (
         "windowed"
         if (window_left is not None or (not args.causal and window_right not in (None, 0)))
@@ -272,7 +204,6 @@ def _main(argv: Sequence[str] | None = None) -> None:
         query,
         args.causal,
         target=target,
-        key_length=key.shape[2],
         window_mode=window_mode,
     )
     candidates = tuple(
@@ -280,7 +211,6 @@ def _main(argv: Sequence[str] | None = None) -> None:
             plan,
             inputs,
             config=config,
-            target=target,
             phase=args.phase,
         )
         for plan in _candidate_plans(args, production_plan)

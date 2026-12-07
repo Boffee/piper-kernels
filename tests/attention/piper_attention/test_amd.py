@@ -448,7 +448,6 @@ def test_prepare_context_edge_layouts_and_values(
         assert value.data_ptr() % 16 != 0
 
     context = amd_gluon.prepare_context(key.transpose(1, 2), value.transpose(1, 2), is_causal=False)
-    assert context.value_log_scale.numel() == 1
     assert torch.count_nonzero(context.key[:, :, length:]) == 0
 
     scale = head_dim**-0.5

@@ -388,8 +388,8 @@ def _compile_dense_kernel(architecture, operation, variant, *, input_features, u
     assert compiled.metadata.shared <= 99 * 1024 // 2
     assert spill_stores <= PROJECTION_SPILL_STORE_BUDGET_BYTES
     truncations = [line for line in compiled.asm["ttgir"].splitlines() if "arith.truncf" in line]
-    # K rounds its transformed rows to BF16 for the centered encoder; V rounds log scales to FP16.
-    assert bool(truncations) is (operation != "query")
+    # K rounds its transformed rows to BF16 for the centered encoder; Q and V stay FP32.
+    assert bool(truncations) is (operation == "key")
     if operation == "key":
         assert all("f32" in line and "bf16" in line for line in truncations)
 
