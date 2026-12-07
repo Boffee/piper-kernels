@@ -179,7 +179,7 @@ def slot_cache_storage_specs(
             "scratch_items": ((n_scr,), torch.int32),
             "step": ((1,), torch.int64),
             "s3_state": ((s3_fifo_state_len(n_items, n_res),), torch.int32),
-            "s3_flags": ((n_res + n_items,), torch.uint8),
+            "s3_flags": ((n_items,), torch.uint8),
             "s3_stamp": ((n_res,), torch.int64),
         }
     return SlotCacheSpecs(
@@ -321,6 +321,7 @@ def _init_s3_fifo_state(
         0,
         0,
         len(free_slots),
+        0,
     ]
     s3_state[:S3_FIFO_META_LEN].copy_(torch.tensor(meta, dtype=torch.int32, device=dev))
 
@@ -345,9 +346,7 @@ def _allocate_directory_tensors(
     else:
         s_len = s3_fifo_state_len(specs.num_items, specs.num_resident)
         tensors["s3_state"] = torch.full((s_len,), -1, dtype=torch.int32, device=dev)
-        tensors["s3_flags"] = torch.zeros(
-            (specs.num_resident + specs.num_items,), dtype=torch.uint8, device=dev
-        )
+        tensors["s3_flags"] = torch.zeros((specs.num_items,), dtype=torch.uint8, device=dev)
         tensors["s3_stamp"] = torch.zeros((specs.num_resident,), dtype=torch.int64, device=dev)
     return tensors
 
@@ -643,6 +642,8 @@ class SlotCache:
             num_items=self.num_items,
             base_slot=self.slot_base + self.num_resident,
         )
+        if self.policy == "s3_fifo":
+            self._policy_tensors[0][10:11].zero_()
         if self.mode == "inclusive":
             _clear_slot_owners(
                 self.item_to_slot,

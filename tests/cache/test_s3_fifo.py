@@ -105,9 +105,13 @@ def _verify_s3_invariants(cache: SlotCache, truth: torch.Tensor) -> None:
     i2s = cache.item_to_slot.cpu().tolist()
     i2h = cache.item_to_host.cpu().tolist()
     s2i = cache.directory_tensors()[2].cpu().tolist()
-    meta = cache.directory_tensors()[5][:10].cpu().tolist()
-    s_len, m_len, free_top = meta[2], meta[5], meta[9]
+    meta = cache.directory_tensors()[5][:11].cpu().tolist()
+    s_len, m_len, free_top, scr_used = meta[2], meta[5], meta[9], meta[10]
     assert s_len + m_len + free_top == cache.num_resident
+    scr_items = cache.directory_tensors()[3].cpu().tolist()
+    assert 0 <= scr_used <= cache.num_scratch
+    assert all(x >= 0 for x in scr_items[:scr_used])
+    assert all(x == -1 for x in scr_items[scr_used:])
 
     n_res = cache.num_resident
     dev = cache.slabs[0].device.cpu()
@@ -136,8 +140,8 @@ def test_s3_fifo_storage_specs_and_meta_fake_tracing() -> None:
         specs = slot_cache_storage_specs(
             num_items=32, num_resident=n_res, num_scratch=2, mode="inclusive", policy="s3_fifo"
         )
-        assert specs.tensors["s3_state"] == ((10 + exp_rings + 32,), torch.int32)
-        assert specs.tensors["s3_flags"] == ((n_res + 32,), torch.uint8)
+        assert specs.tensors["s3_state"] == ((11 + exp_rings + 32,), torch.int32)
+        assert specs.tensors["s3_flags"] == ((32,), torch.uint8)
         assert specs.tensors["s3_stamp"] == ((n_res,), torch.int64)
 
     # Meta-device fetch + put tracing.
@@ -1042,3 +1046,276 @@ def test_gpu_s3_fifo_compiled_reset_restores_full_capacity() -> None:
         assert (gpu_c.item_to_slot[12:22] >= 0).all()
         _assert_s3_equal(gpu_c, ref_c)
         _verify_s3_invariants(gpu_c, truth)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_s3_fifo_multitile_dups_and_ghost_hazards() -> None:
+    """Test K > BLOCK multi-tile fetch/put, >256-miss 2-byte dedup, and mid-batch Ghost hazards."""
+    dev = torch.device("cuda:0")
+
+    # 1. Multi-tile fetch (K=1200 > BLOCK=512) with cross-tile duplicates, >256 unique misses in
+    #    a single tile (2-byte dedup), sentinels, and both inclusive/exclusive modes.
+    for mode in ("inclusive", "exclusive"):
+        gpu_c, ref_c, truth = _make_s3_pair(
+            num_items=1600,
+            num_resident=400,
+            num_scratch=64,
+            slot_bytes=64,
+            mode=mode,
+            prepopulate=True,
+            device=dev,
+            seed=901 if mode == "inclusive" else 902,
+        )
+        # Tile 0: 320 unique misses (>256 -> 2-byte dedup) + 192 hits; Tile 1+2: cross-tile dups!
+        tile0 = torch.cat(
+            [
+                torch.arange(400, 720, dtype=torch.int32),
+                torch.arange(0, 192, dtype=torch.int32),
+            ]
+        )
+        tile1 = torch.cat(
+            [
+                torch.arange(400, 500, dtype=torch.int32),  # dup misses from tile 0
+                torch.arange(720, 900, dtype=torch.int32),  # new misses
+                torch.arange(720, 760, dtype=torch.int32),  # within-tile dup misses
+                torch.arange(0, 100, dtype=torch.int32),  # dup hits from tile 0
+                torch.full((92,), -1, dtype=torch.int32),  # sentinels
+            ]
+        )
+        tile2 = torch.cat(
+            [
+                torch.arange(900, 1020, dtype=torch.int32),
+                torch.tensor([720, 720, 1605, -5], dtype=torch.int32),
+                torch.arange(10, 62, dtype=torch.int32),
+            ]
+        )
+        req = torch.cat([tile0, tile1, tile2]).to(dev)
+        out_g = cache_fetch_(req, gpu_c)
+        out_r = cache_fetch_reference_(req, ref_c)
+        assert torch.equal(out_g, out_r)
+        _assert_s3_equal(gpu_c, ref_c)
+        _verify_s3_invariants(gpu_c, truth)
+
+    # 2. Explicit Ghost eviction hazard mid-batch: oldest Ghost entry appears after cold Small
+    #    misses in the SAME fetch call, so it gets evicted from Ghost before its turn!
+    gpu_g, ref_g, truth_g = _make_s3_pair(
+        num_items=128,
+        num_resident=20,
+        num_scratch=8,
+        slot_bytes=64,
+        mode="inclusive",
+        prepopulate=True,
+        device=dev,
+        seed=903,
+    )
+    # R=20 -> small_cap=2, main_cap=18, ghost_cap=18. Stream 20 cold misses to fill Ghost.
+    for item_id in range(20, 40):
+        r1 = torch.tensor([item_id], dtype=torch.int32, device=dev)
+        assert torch.equal(cache_fetch_(r1, gpu_g), cache_fetch_reference_(r1, ref_g))
+    state_cpu = gpu_g.directory_tensors()[5].cpu().tolist()
+    g_head, g_len = state_cpu[6], state_cpu[8]
+    assert g_len == 18
+    ghost_off = 11 + 2 * 20
+    oldest_g = state_cpu[ghost_off + g_head]
+    second_g = state_cpu[ghost_off + ((g_head + 1) % 18)]
+    # Batch: cold misses push into full Ghost first, evicting oldest_g & second_g before they run!
+    req_haz = torch.tensor([50, 51, oldest_g, 52, second_g, 53], dtype=torch.int32, device=dev)
+    assert torch.equal(cache_fetch_(req_haz, gpu_g), cache_fetch_reference_(req_haz, ref_g))
+    _assert_s3_equal(gpu_g, ref_g)
+    _verify_s3_invariants(gpu_g, truth_g)
+
+    # 3. Multi-tile cache_put_ (num_put=1300 > BLOCK=512) with warmup->steady transition,
+    #    cross-tile last-write-wins duplicates, and packed freq preservation on resident hits.
+    gpu_p, ref_p, _ = _make_s3_pair(
+        num_items=1600,
+        num_resident=300,
+        num_scratch=16,
+        slot_bytes=64,
+        mode="inclusive",
+        prepopulate=False,
+        device=dev,
+        seed=904,
+    )
+    gen = torch.Generator(device="cpu").manual_seed(905)
+    # Warm up 100 items and bump their packed freq > 0 before bulk multi-tile put!
+    warm_ids = torch.arange(0, 100, dtype=torch.int32, device=dev)
+    warm_src = torch.randint(0, 256, (100, 64), dtype=torch.uint8, generator=gen).to(dev)
+    assert torch.equal(
+        cache_put_(warm_ids, gpu_p, (warm_src,)),
+        cache_put_reference_(warm_ids, ref_p, (warm_src,)),
+    )
+    for _ in range(2):
+        assert torch.equal(
+            cache_fetch_(warm_ids[:40], gpu_p), cache_fetch_reference_(warm_ids[:40], ref_p)
+        )
+    # Bulk put crosses free_top->0 boundary, touches already-resident warm items, and has
+    # cross-tile + within-tile duplicates (last-write-wins).
+    put_ids = torch.cat(
+        [
+            torch.arange(0, 600, dtype=torch.int32),  # tile 0 + start of tile 1
+            torch.arange(600, 1050, dtype=torch.int32),
+            torch.arange(0, 50, dtype=torch.int32),  # cross-tile overwrites of tile 0!
+            torch.tensor([700, 700, -1, 1700, 10, 10], dtype=torch.int32),  # within-tile dups
+            torch.arange(1050, 1244, dtype=torch.int32),
+        ]
+    ).to(dev)
+    put_src = torch.randint(0, 256, (put_ids.numel(), 64), dtype=torch.uint8, generator=gen).to(dev)
+    og_p = cache_put_(put_ids, gpu_p, (put_src,), admit=True)
+    or_p = cache_put_reference_(put_ids, ref_p, (put_src,), admit=True)
+    assert torch.equal(og_p, or_p)
+    _assert_s3_equal(gpu_p, ref_p)
+    # Verify already-resident warm item 0 preserved non-zero freq (low 2 bits of packed s3_stamp).
+    s0 = int(gpu_p.item_to_slot[0].item())
+    assert s0 >= 0
+    assert (int(gpu_p.directory_tensors()[7][s0].item()) & 3) == 2
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_s3_fifo_main_fast_forward_and_partial_pin_rollback() -> None:
+    """Exercise Main CLOCK min_f fast-forward (freq=1,2,3) and partial-revolution pin rollback."""
+    dev = torch.device("cuda:0")
+
+    # 1. All Main slots saturated at freq = 1, 2, 3 (tests rem_f = 0, 1, 2 fast-forward passes).
+    for target_freq in (1, 2, 3):
+        gpu_c, ref_c, truth = _make_s3_pair(
+            num_items=200,
+            num_resident=80,
+            num_scratch=16,
+            slot_bytes=64,
+            mode="inclusive",
+            prepopulate=True,
+            device=dev,
+            seed=910 + target_freq,
+        )
+        # Warm ALL 80 resident slots (Small + Main) to target_freq via target_freq hit steps.
+        all_res = torch.arange(80, dtype=torch.int32, device=dev)
+        for _ in range(target_freq):
+            assert torch.equal(cache_fetch_(all_res, gpu_c), cache_fetch_reference_(all_res, ref_c))
+        # Fetch 25 misses (triggers Small warm promotions -> Main CLOCK fast-forward).
+        misses = torch.arange(80, 105, dtype=torch.int32, device=dev)
+        assert torch.equal(cache_fetch_(misses, gpu_c), cache_fetch_reference_(misses, ref_c))
+        _assert_s3_equal(gpu_c, ref_c)
+        _verify_s3_invariants(gpu_c, truth)
+
+    # 2. Partial Main revolution followed by main_all_pinned rollback (pending_m_restore).
+    #    Main has 9 slots (0..8), Small has 1 slot (9). Put 10 and 11 into Ghost, leave ONLY
+    #    Main slot 0 unpinned (freq=0) while pinning Main slots 1..8 and Small slot 9, then
+    #    request both Ghost hits [10, 11] in ONE batch: miss 10 takes Main slot 0 (and pins it),
+    #    miss 11 discovers all Main pinned and must restore m_head to 1 bit-for-bit!
+    gpu_r, ref_r, truth_r = _make_s3_pair(
+        num_items=32,
+        num_resident=10,
+        num_scratch=4,
+        slot_bytes=64,
+        mode="inclusive",
+        prepopulate=True,
+        device=dev,
+        seed=920,
+    )
+    # Push 9, 10 into Ghost by streaming cold misses 10, 11, 12 through Small (cap=1).
+    for mid in (10, 11, 12):
+        rm = torch.tensor([mid], dtype=torch.int32, device=dev)
+        assert torch.equal(cache_fetch_(rm, gpu_r), cache_fetch_reference_(rm, ref_r))
+    # Now Small holds 12, Main holds 0..8 (all freq=0), Ghost holds [9, 10, 11].
+    # Pin Main 1..8 and Small 12, leaving ONLY Main slot 0 unpinned; request Ghost hits 10 & 11!
+    req_rb = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 12, 10, 11], dtype=torch.int32, device=dev)
+    assert torch.equal(cache_fetch_(req_rb, gpu_r), cache_fetch_reference_(req_rb, ref_r))
+    _assert_s3_equal(gpu_r, ref_r)
+    _verify_s3_invariants(gpu_r, truth_r)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_s3_fifo_scratch_used_lifecycle_across_hits_put_and_reset() -> None:
+    """Verify s3_state[10] (scratch_used) stays exact across spill, 0-miss hit, put([-1]), reset."""
+    dev = torch.device("cuda:0")
+    gpu_c, ref_c, truth = _make_s3_pair(
+        num_items=32,
+        num_resident=8,
+        num_scratch=6,
+        slot_bytes=64,
+        mode="inclusive",
+        prepopulate=True,
+        device=dev,
+        seed=930,
+    )
+    # 1. Spill 4 items into scratch.
+    req_spill = torch.arange(12, dtype=torch.int32, device=dev)
+    assert torch.equal(cache_fetch_(req_spill, gpu_c), cache_fetch_reference_(req_spill, ref_c))
+    assert int(gpu_c.directory_tensors()[5][10].item()) == 4
+    _assert_s3_equal(gpu_c, ref_c)
+    _verify_s3_invariants(gpu_c, truth)
+
+    # 2. Consecutive 100% hits: first clears 4 scratch slots on zero-miss fast exit; second skips!
+    req_hit = torch.arange(8, dtype=torch.int32, device=dev)
+    for _ in range(2):
+        assert torch.equal(cache_fetch_(req_hit, gpu_c), cache_fetch_reference_(req_hit, ref_c))
+        assert int(gpu_c.directory_tensors()[5][10].item()) == 0
+        _assert_s3_equal(gpu_c, ref_c)
+        _verify_s3_invariants(gpu_c, truth)
+
+    # 3. Spill again, then cache_put_([-1]) no-op must clear scratch and reset s3_state[10] = 0.
+    assert torch.equal(cache_fetch_(req_spill, gpu_c), cache_fetch_reference_(req_spill, ref_c))
+    assert int(gpu_c.directory_tensors()[5][10].item()) == 4
+    noop_id = torch.tensor([-1], dtype=torch.int32, device=dev)
+    noop_src = torch.zeros((1, 64), dtype=torch.uint8, device=dev)
+    assert torch.equal(
+        cache_put_(noop_id, gpu_c, (noop_src,)),
+        cache_put_reference_(noop_id, ref_c, (noop_src,)),
+    )
+    assert int(gpu_c.directory_tensors()[5][10].item()) == 0
+    _assert_s3_equal(gpu_c, ref_c)
+    _verify_s3_invariants(gpu_c, truth)
+
+    # 4. Exclusive mode: spill to scratch, then reset_() must clear scratch and zero s3_state[10].
+    exc_g, exc_r, _ = _make_s3_pair(
+        num_items=24,
+        num_resident=8,
+        num_scratch=4,
+        slot_bytes=64,
+        mode="exclusive",
+        prepopulate=True,
+        device=dev,
+        seed=931,
+    )
+    assert torch.equal(cache_fetch_(req_spill, exc_g), cache_fetch_reference_(req_spill, exc_r))
+    assert int(exc_g.directory_tensors()[5][10].item()) == 4
+    exc_g.reset_()
+    exc_r.reset_()
+    assert int(exc_g.directory_tensors()[5][10].item()) == 0
+    _assert_s3_equal(exc_g, exc_r)
+
+
+@pytest.mark.gpu
+@_GPU
+@pytest.mark.parametrize("res_frac", [0.18, 0.50, 0.94])
+def test_gpu_s3_fifo_large_k512_residency_regimes_parity(res_frac: float) -> None:
+    """Bit-for-bit parity at K=512 across 18%/50%/94% residency (small_exhausted + hot Main)."""
+    dev = torch.device("cuda:0")
+    num_items = 4096
+    num_resident = int(num_items * res_frac)
+    num_scratch = 513
+    gpu_c, ref_c, truth = _make_s3_pair(
+        num_items=num_items,
+        num_resident=num_resident,
+        num_scratch=num_scratch,
+        slot_bytes=64,
+        mode="inclusive",
+        prepopulate=True,
+        device=dev,
+        seed=940 + num_resident,
+    )
+    gen = torch.Generator(device="cpu").manual_seed(950 + num_resident)
+    for step in range(8):
+        if step == 4:
+            # Saturate all packed frequencies to 3 (max) and force a hot-Main CLOCK fast-forward.
+            gpu_c.directory_tensors()[7].bitwise_or_(3)
+            ref_c.directory_tensors()[7].bitwise_or_(3)
+        req = torch.randperm(num_items, generator=gen)[:512].to(device=dev, dtype=torch.int32)
+        out_g = cache_fetch_(req, gpu_c)
+        out_r = cache_fetch_reference_(req, ref_c)
+        assert torch.equal(out_g, out_r)
+        _assert_s3_equal(gpu_c, ref_c)
+    _verify_s3_invariants(gpu_c, truth)

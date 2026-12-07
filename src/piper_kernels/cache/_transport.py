@@ -10,7 +10,9 @@ import torch
 import triton
 import triton.language as tl
 
+from piper_kernels._triton.primitives import gdc_wait
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import AcceleratorTarget
 
 
 @triton.jit
@@ -31,10 +33,12 @@ def _uva_transfer_u32_kernel(
     HAS_DEV_OFFSETS: tl.constexpr,
     ALLOW_SWAP: tl.constexpr,
     BLOCK_W: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Copy or full-duplex swap ``num_copies`` fixed-size slots between pinned host and device."""
     pid = tl.program_id(0)
     item = pid // tiles_per_item
+    gdc_wait(USE_PDL)
     if item >= tl.load(num_copies_ptr):
         return
 
@@ -87,11 +91,14 @@ def launch_uva_transfer(
     num_copies: torch.Tensor,
     max_copies: int,
     allow_swap: bool,
+    use_pdl: bool = False,
 ) -> None:
     """Launch ``_uva_transfer_u32_kernel`` over a static ``max_copies`` grid."""
     if max_copies <= 0:
         return
     block_w, tiles_per_item, num_warps = select_transfer_geometry(slot_bytes)
+    eff_pdl = bool(use_pdl and AcceleratorTarget.from_device(device.device).supports_pdl)
+    pdl_opts: dict[str, object] = {"launch_pdl": True} if eff_pdl else {}
     with device_context(device.device):
         _uva_transfer_u32_kernel[(max_copies * tiles_per_item,)](
             host,
@@ -110,7 +117,9 @@ def launch_uva_transfer(
             HAS_DEV_OFFSETS=device_offsets is not None,
             ALLOW_SWAP=allow_swap,
             BLOCK_W=block_w,
+            USE_PDL=eff_pdl,
             num_warps=num_warps,
+            **pdl_opts,
         )
 
 
@@ -133,10 +142,12 @@ def _uva_put_u32_kernel(
     HAS_HOST_OFFSETS: tl.constexpr,
     HAS_DEV_OFFSETS: tl.constexpr,
     BLOCK_W: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Single-pass write-through: load ``src[src_id]`` once and tee to device and pinned host."""
     pid = tl.program_id(0)
     item = pid // tiles_per_item
+    gdc_wait(USE_PDL)
     if item >= tl.load(num_copies_ptr):
         return
 
@@ -183,11 +194,14 @@ def launch_uva_put(
     copy_dev_slots: torch.Tensor,
     num_copies: torch.Tensor,
     max_copies: int,
+    use_pdl: bool = False,
 ) -> None:
     """Launch ``_uva_put_u32_kernel`` over a static ``max_copies`` grid."""
     if max_copies <= 0:
         return
     block_w, tiles_per_item, num_warps = select_transfer_geometry(slot_bytes)
+    eff_pdl = bool(use_pdl and AcceleratorTarget.from_device(device.device).supports_pdl)
+    pdl_opts: dict[str, object] = {"launch_pdl": True} if eff_pdl else {}
     with device_context(device.device):
         _uva_put_u32_kernel[(max_copies * tiles_per_item,)](
             src,
@@ -207,7 +221,9 @@ def launch_uva_put(
             HAS_HOST_OFFSETS=host_offsets is not None,
             HAS_DEV_OFFSETS=device_offsets is not None,
             BLOCK_W=block_w,
+            USE_PDL=eff_pdl,
             num_warps=num_warps,
+            **pdl_opts,
         )
 
 

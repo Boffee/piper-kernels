@@ -25,7 +25,7 @@ from piper_kernels._validation import (
 
 INT32_MAX = (1 << 31) - 1
 SLOT_BYTES_ALIGNMENT = 4
-S3_FIFO_META_LEN = 10
+S3_FIFO_META_LEN = 11
 _SUPPORTED_AMD_ARCHITECTURES: tuple[str, ...] = GFX120X_ARCHITECTURES
 
 
@@ -218,8 +218,9 @@ def validate_directory_tensor(
 def s3_fifo_ring_layout(num_resident: int) -> tuple[int, int, int, int]:
     """Return ``(small_cap, main_cap, ghost_cap, rings_len)`` for ``policy='s3_fifo'``.
 
-    ``s3_state`` packs ``[meta(10) | Free(R) | Small(S) | Main(M) | Ghost(G) | ghost_pos(N)]``
-    into one flat ``int32`` buffer so ``free_top + s_len + m_len == num_resident`` holds.
+    ``s3_state`` packs ``[meta(11) | Free(R) | Small(S) | Main(M) | Ghost(G) | ghost_pos(N)]``
+    into one flat ``int32`` buffer so ``free_top + s_len + m_len == num_resident`` holds and
+    ``meta[10]`` tracks active ``scratch_used`` for O(1) empty-scratch skips.
     """
     if num_resident <= 0:
         return 0, 0, 0, 0

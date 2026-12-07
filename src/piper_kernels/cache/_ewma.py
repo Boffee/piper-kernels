@@ -14,24 +14,14 @@ from piper_kernels._triton.runtime import device_context
 
 
 @triton.jit
-def _clear_scratch_slots(
-    item_to_slot_ptr, scratch_items_ptr, num_items, num_resident, num_scratch, slot_base
-):
-    slot_base_i64 = tl.cast(slot_base, tl.int64)
-    j = 0
-    while j < num_scratch:
-        prev = tl.load(scratch_items_ptr + j)
-        in_b = (prev >= 0) & (prev < num_items)
-        cur = tl.load(item_to_slot_ptr + tl.where(in_b, prev, 0), mask=in_b, other=-1)
-        if in_b & (cur.to(tl.int64) == (slot_base_i64 + num_resident + j)):
-            tl.store(item_to_slot_ptr + prev, -1)
-        tl.store(scratch_items_ptr + j, -1)
-        j += 1
-
-
-@triton.jit
 def _write_out_slots(
-    ids_ptr, item_to_slot_ptr, out_slots_ptr, num_ids, num_items, BLOCK: tl.constexpr
+    ids_ptr,
+    item_to_slot_ptr,
+    out_slots_ptr,
+    num_ids,
+    num_items,
+    BLOCK: tl.constexpr,
+    CM: tl.constexpr = "",
 ):
     """Map ``ids_ptr[0..num_ids)`` to ``item_to_slot`` (64-bit bounds check, ``-1`` if invalid)."""
     offs = tl.arange(0, BLOCK)
@@ -42,7 +32,7 @@ def _write_out_slots(
         raw_e = tl.load(ids_ptr + q_idx, mask=in_q, other=-1).to(tl.int64)
         valid = in_q & (raw_e >= 0) & (raw_e < num_items)
         e_i32 = tl.where(valid, raw_e, 0).to(tl.int32)
-        slot = tl.load(item_to_slot_ptr + e_i32, mask=valid, other=-1)
+        slot = tl.load(item_to_slot_ptr + e_i32, mask=valid, other=-1, cache_modifier=CM)
         tl.store(out_slots_ptr + q_idx, tl.where(valid, slot, -1), mask=in_q)
         q_base += BLOCK
 
