@@ -20,6 +20,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights`, `piper_kernels.ops`: added an NVIDIA SM80+ warp32 `shfl.sync.bfly.b32`
+  ConvRot H4 rotation helper (`weights/_convrot/_nvidia/triton.py`) using a 5-round direct
+  butterfly (36 shuffles, zero rotation SMEM, zero register spills across `sm_80..sm_121`,
+  bit-exact IEEE-754 parity), unified under `use_warp32` across `rotate_quantize_rows_kernel`,
+  `rms_norm_rotate_quantize_rows_kernel`, `rotate_quantize_split_k_kernel`, and
+  `rotate_quantize_streaming_rows_kernel` (#543).
 - `piper_kernels.ops`: tuned the NVIDIA `SM12x` `M=1` `moe_router` Split-K policy to widen
   `block_k` (`1024` for 16-bit weights, `512` for FP32 weights) and pair `block_n=2` experts per
   CTA on piggybacked single shared-expert gates when `split_k == 2` and `num_experts >= num_sms`

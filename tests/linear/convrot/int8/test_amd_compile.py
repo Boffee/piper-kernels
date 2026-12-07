@@ -213,7 +213,7 @@ def test_amd_activated_preparation_compiles(
         "is_clamped": parameterized,
         "has_affine": parameterized,
         "rows": None,
-        "use_amd_wave32": False,
+        "use_warp32": False,
         **({} if static else {"static_scale_ptr": None}),
     }
     source = ASTSource(
@@ -305,7 +305,7 @@ def _assert_amd_split_k_compiles_without_spills(
         "has_static_scale": static,
         "is_clamped": is_clamped,
         "has_affine": has_affine,
-        "use_amd_wave32": True,
+        "use_warp32": True,
     }
     compiled = triton.compile(
         ASTSource(kernels_weights.rotate_quantize_split_k_kernel, signature, constexprs=constexprs),
@@ -396,7 +396,7 @@ def _assert_amd_streaming_rows_compiles_without_spills(
                 "up_first": up_first,
                 "is_clamped": is_clamped,
                 "has_affine": has_affine,
-                "use_amd_wave32": True,
+                "use_warp32": True,
             },
         ),
         target=GPUTarget("hip", architecture, 32),
@@ -894,7 +894,7 @@ def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
             "up_first": False,
             "is_clamped": False,
             "has_affine": False,
-            "use_amd_wave32": True,
+            "use_warp32": True,
         },
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
     )
@@ -1020,7 +1020,7 @@ def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
         "reciprocal_scale": True,
         "all_row_contiguous": True,
         "gate_broadcast_width": 1,
-        "use_amd_wave32": True,
+        "use_warp32": True,
         **flags,
     }
     source = ASTSource(

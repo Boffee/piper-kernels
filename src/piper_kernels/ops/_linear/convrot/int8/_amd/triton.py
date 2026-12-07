@@ -87,7 +87,7 @@ def fused_rotate_quantize_input(
     if use_amd_wave32:
         block0, block1, block2 = pow2_k, 0, 0
         fold_norm = False
-        launch_warps = convrot_backend.rdna4_wave32_num_warps(block0)
+        launch_warps = convrot_backend.warp32_num_warps(block0)
         grid_x = convrot_backend.rdna4_wave32_grid_x(m, launch_warps)
         rows_arg: int | None = m
         compiler_options = amd_compiler_workarounds.lds_only_fence_options(True)
@@ -121,7 +121,7 @@ def fused_rotate_quantize_input(
             up_first=spec.up_first,
             **spec.swiglu_kernel_kwargs(),
             rows=rows_arg,
-            use_amd_wave32=use_amd_wave32,
+            use_warp32=use_amd_wave32,
             num_warps=launch_warps,
             **compiler_options,
         )

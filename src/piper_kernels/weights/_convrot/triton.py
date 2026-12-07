@@ -15,12 +15,17 @@ import triton.language as tl
 
 from piper_kernels._input_activations.triton import gelu_tanh, swiglu
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._amd.triton import (
     rdna4_wave32_grid_x,
     rdna4_wave32_num_warps,
     rotate_hadamard_wave32,
     supports_rdna4_wave32_rotation,
+)
+from ._nvidia.triton import (
+    rotate_hadamard_warp32,
+    supports_nvidia_warp32_rotation,
 )
 
 
@@ -62,11 +67,14 @@ def rotate_hadamard_groups(
     block_size: tl.constexpr,
     group_size: tl.constexpr,
     normalize: tl.constexpr = False,
-    use_amd_wave32: tl.constexpr = False,
+    use_warp32: tl.constexpr = False,
+    accelerator_backend: tl.constexpr = "cuda",
 ):
     """Apply every H4 factor within independent ConvRot groups."""
-    if use_amd_wave32:
-        return rotate_hadamard_wave32(values, block_size, group_size, normalize)
+    if use_warp32:
+        if accelerator_backend == "hip":
+            return rotate_hadamard_wave32(values, block_size, group_size, normalize)
+        return rotate_hadamard_warp32(values, block_size, group_size, normalize)
     values = rotate_hadamard_stage(values, block_size, tl.constexpr(1), normalize)
     values = rotate_hadamard_stage(values, block_size, tl.constexpr(4), normalize)
     if group_size >= 64:
@@ -96,7 +104,7 @@ def load_activated_rotated_chunk(
     up_bias=0.0,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
-    use_amd_wave32: tl.constexpr = False,
+    use_warp32: tl.constexpr = False,
 ):
     """Load, optionally activate, and rotate one group-aligned row slice."""
     offsets = chunk_start + chunk_offsets
@@ -141,7 +149,8 @@ def load_activated_rotated_chunk(
         chunk_size,
         group_size,
         normalize=normalize_per_stage,
-        use_amd_wave32=use_amd_wave32,
+        use_warp32=use_warp32,
+        accelerator_backend=accelerator_backend,
     )
     if not normalize_per_stage:
         values *= inverse_sqrt_group
@@ -190,13 +199,31 @@ def rotate_input(
         )
 
 
+def supports_warp32_rotation(
+    target: AcceleratorTarget,
+    block_size: int,
+    group_size: int,
+) -> bool:
+    """Return whether ``block_size`` can use in-warp 32-lane ConvRot on ``target``."""
+    return supports_nvidia_warp32_rotation(
+        target, block_size, group_size
+    ) or supports_rdna4_wave32_rotation(target, block_size, group_size)
+
+
+def warp32_num_warps(block_size: int) -> int:
+    """Return concrete ``block_size // 256`` warps (literal ints for Dynamo tracing)."""
+    return rdna4_wave32_num_warps(block_size)
+
+
 __all__ = [
     "load_activated_rotated_chunk",
     "rdna4_wave32_grid_x",
-    "rdna4_wave32_num_warps",
     "rotate_groups_kernel",
     "rotate_hadamard_groups",
     "rotate_hadamard_stage",
     "rotate_input",
+    "supports_nvidia_warp32_rotation",
     "supports_rdna4_wave32_rotation",
+    "supports_warp32_rotation",
+    "warp32_num_warps",
 ]
