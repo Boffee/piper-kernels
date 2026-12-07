@@ -75,7 +75,7 @@ def select_radix_schedule(
     max_chunk_rows: int,
     k_blocks: int,
     top_k: int,
-    num_cus: int,
+    num_sms: int,
     q_chunk: int = 1,
 ) -> SparseIndexerRadixSchedule:
     """Resolve zero-spill AMD RDNA4 radix and fused decode score schedules.
@@ -92,7 +92,8 @@ def select_radix_schedule(
     _ = target
     # ROCm reports WGP count in multi_processor_count on RDNA4 (2 CUs per WGP; e.g., 32 WGPs
     # = 64 CUs on RX 9070 XT). Scale by 2x so single-row decode saturates all CUs.
-    eff_cus = max(32, num_cus * 2)
+    eff_cus = max(32, num_sms * 2)
+    rows = max(1, max_chunk_rows)
     single_tile = k_blocks <= SINGLE_TILE_MAX_K
     single_cta_bn = resolve_single_cta_block_n(k_blocks)
 
@@ -100,19 +101,30 @@ def select_radix_schedule(
     block_n = 2048
     num_splits = 1
     if use_parallel:
-        by_k = k_blocks // block_n
         if max_chunk_rows <= 1:
             split_cap = min(64, eff_cus)
         elif max_chunk_rows <= 4:
-            split_cap = min(32, max(8, eff_cus // max_chunk_rows))
+            split_cap = min(32, max(8, eff_cus // rows))
         else:
-            split_cap = min(16, max(4, eff_cus // max_chunk_rows))
-        num_splits = min(split_cap, by_k)
+            split_cap = min(16, max(4, eff_cus // rows))
+        num_splits = min(split_cap, k_blocks // block_n)
 
+    is_parallel = num_splits >= 2
     can_fuse_q1 = q_chunk == 1 and max_chunk_rows <= 16
-    per_row_cu_cap = min(64, max(1, eff_cus // max(1, max_chunk_rows)))
+    per_row_cu_cap = min(64, max(1, eff_cus // rows))
 
-    if num_splits < 2:
+    if is_parallel:
+        mem_cap = _CAND_WORKSPACE_MAX_BYTES // (8 * rows)
+        cand_cap = min(k_blocks, max(2 * top_k, min(max(16384, 8 * top_k), mem_cap)))
+        fused_bk = 128
+        # At <=128K (K<=32768), 32 splits avoids hist_buf atomic contention; >=256K uses all 64 CUs.
+        long_cap = (
+            min(32, per_row_cu_cap)
+            if (max_chunk_rows == 1 and k_blocks <= 32768)
+            else per_row_cu_cap
+        )
+        fused_splits = min(long_cap, max(1, ((k_blocks + 127) // 128) // 2)) if can_fuse_q1 else 0
+    else:
         cand_cap = resolve_single_cta_cand_cap(
             max_chunk_rows, k_blocks, top_k, max_bytes=_CAND_WORKSPACE_MAX_BYTES
         )
@@ -120,43 +132,10 @@ def select_radix_schedule(
         fused_splits = (
             min(per_row_cu_cap, max(1, (k_blocks + fused_bk - 1) // fused_bk)) if can_fuse_q1 else 0
         )
-        return SparseIndexerRadixSchedule(
-            use_parallel_hist=False,
-            num_splits=1,
-            cand_cap=cand_cap,
-            block_n=block_n,
-            finalize_block_n=1024,
-            finalize_reg_cap=2048,
-            hist_warps=4,
-            filter_warps=4,
-            finalize_warps=8,
-            single_cta_block_n=single_cta_bn,
-            single_cta_reg_cap=2048,
-            single_cta_warps=8,
-            hist_bits=10,
-            fused_score_hist_splits=fused_splits,
-            fused_score_hist_max_h=16 if fused_splits > 0 else 0,
-            fused_score_hist_block_k=fused_bk,
-        )
-
-    mem_cap = _CAND_WORKSPACE_MAX_BYTES // (8 * max(1, max_chunk_rows))
-    desired_cap = max(16384, 8 * top_k)
-    cand_cap = min(k_blocks, max(2 * top_k, min(desired_cap, mem_cap)))
-
-    fused_splits = 0
-    if can_fuse_q1:
-        num_k_tiles = (k_blocks + 127) // 128
-        # At <=128K (K<=32768), 32 splits avoids hist_buf atomic contention; >=256K uses all 64 CUs.
-        long_cap = (
-            min(32, per_row_cu_cap)
-            if (max_chunk_rows == 1 and k_blocks <= 32768)
-            else per_row_cu_cap
-        )
-        fused_splits = min(long_cap, max(1, num_k_tiles // 2))
 
     return SparseIndexerRadixSchedule(
-        use_parallel_hist=True,
-        num_splits=num_splits,
+        use_parallel_hist=is_parallel,
+        num_splits=num_splits if is_parallel else 1,
         cand_cap=cand_cap,
         block_n=block_n,
         finalize_block_n=1024,
@@ -170,7 +149,7 @@ def select_radix_schedule(
         hist_bits=10,
         fused_score_hist_splits=fused_splits,
         fused_score_hist_max_h=16 if fused_splits > 0 else 0,
-        fused_score_hist_block_k=128,
+        fused_score_hist_block_k=fused_bk,
     )
 
 

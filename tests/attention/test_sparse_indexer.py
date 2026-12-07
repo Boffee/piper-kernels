@@ -2077,9 +2077,9 @@ def test_sparse_indexer_topk_d256_short_medium_long_and_batched_decode_parity() 
 
 @pytest.mark.gpu
 @_REQUIRE_GPU
-@pytest.mark.parametrize("k_blocks", [4096, 16384])
+@pytest.mark.parametrize("k_blocks", [4096, 8192, 16384])
 def test_sparse_indexer_topk_d256_tie_determinism_and_graph_replay(k_blocks: int) -> None:
-    """Verify exact tie determinism and CUDA/HIP Graph replay at K=4096 (8-bit) and K=16384."""
+    """Verify exact tie determinism and CUDA/HIP Graph replay at K=4096/8192 (8-bit) and K=16384."""
     dev = torch.device("cuda:0")
     top_k = 512
     q_tie = torch.ones((1, 1, 4, 256), device=dev, dtype=torch.bfloat16)
@@ -2173,3 +2173,152 @@ def test_sparse_indexer_topk_preserves_counts_at_26bit_boundary() -> None:
         ).view(1, 1, top_k)
         assert int(cnt2.item()) == top_k
         assert torch.equal(ids2, expected2)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_dsa_11bit_pdl_and_graph_replay() -> None:
+    """Verify exact parity and CUDA/HIP Graph replay on the 11-bit DSA top_k=2048 PDL path."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9606)
+
+    k_blocks, top_k = 16384, 2048
+    q_int = torch.randint(-64, 65, (1, 1, 64, 128), device=dev, generator=gen)
+    q_int[..., 0] = 127
+    k_i8 = torch.randint(-64, 65, (1, k_blocks, 128), device=dev, generator=gen).to(torch.int8)
+    k_sc = torch.ones((1, k_blocks), device=dev, dtype=torch.float32)
+    w_dsa = torch.rand((1, 1, 64), device=dev, dtype=torch.float32, generator=gen) + 0.1
+
+    with torch.inference_mode():
+        got_ids, got_cnt = sparse_indexer_topk(
+            q_int.to(torch.bfloat16),
+            k_i8,
+            top_k,
+            head_weights=w_dsa,
+            k_group=1,
+            scale=1.0,
+            is_causal=True,
+            query_offset=k_blocks - 1,
+            key_scales=k_sc,
+        )
+    ref_ids, ref_cnt = sparse_indexer_topk_reference(
+        q_int.to(torch.float32),
+        k_i8.to(torch.float32),
+        top_k,
+        head_weights=w_dsa,
+        k_group=1,
+        scale=1.0,
+        is_causal=True,
+        query_offset=k_blocks - 1,
+    )
+    assert torch.equal(got_cnt, ref_cnt)
+    assert torch.equal(got_ids, ref_ids)
+
+    ids_buf = torch.empty((1, 1, top_k), dtype=torch.int32, device=dev)
+    cnt_buf = torch.empty((1, 1), dtype=torch.int32, device=dev)
+    g_q = torch.randn((1, 1, 64, 128), device=dev, dtype=torch.bfloat16, generator=gen)
+    with torch.inference_mode():
+        w_ids, w_cnt = sparse_indexer_topk(
+            g_q,
+            k_i8,
+            top_k,
+            head_weights=w_dsa,
+            k_group=1,
+            is_causal=True,
+            query_offset=k_blocks - 1,
+            key_scales=k_sc,
+        )
+        ids_buf.copy_(w_ids)
+        cnt_buf.copy_(w_cnt)
+        torch.cuda.synchronize()
+
+        dsa_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(dsa_graph):
+            c_ids, c_cnt = sparse_indexer_topk(
+                g_q,
+                k_i8,
+                top_k,
+                head_weights=w_dsa,
+                k_group=1,
+                is_causal=True,
+                query_offset=k_blocks - 1,
+                key_scales=k_sc,
+            )
+            ids_buf.copy_(c_ids)
+            cnt_buf.copy_(c_cnt)
+
+        for _ in range(3):
+            g_q.normal_(generator=gen)
+            dsa_graph.replay()
+            torch.cuda.synchronize()
+            e_ids, e_cnt = sparse_indexer_topk(
+                g_q,
+                k_i8,
+                top_k,
+                head_weights=w_dsa,
+                k_group=1,
+                is_causal=True,
+                query_offset=k_blocks - 1,
+                key_scales=k_sc,
+            )
+            assert torch.equal(ids_buf, e_ids)
+            assert torch.equal(cnt_buf, e_cnt)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_mtp_m4_pdl_parity() -> None:
+    """Verify exact parity on non-fused MTP M=4 PDL chains (INT8 & BF16, K=8192 & 16384)."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9607)
+    top_k = 512
+
+    for k_blocks in (8192, 16384):
+        qm_int = torch.randint(-64, 65, (1, 4, 4, 256), device=dev, generator=gen)
+        qm_int[..., 0] = 127
+        km_i8 = torch.randint(-64, 65, (1, k_blocks, 256), device=dev, generator=gen).to(torch.int8)
+        km_sc = torch.ones((1, k_blocks), device=dev, dtype=torch.float32)
+        wm = torch.rand((1, 4, 4), device=dev, dtype=torch.float32, generator=gen) + 0.1
+        q_off = k_blocks * 4 - 4
+
+        with torch.inference_mode():
+            m_ids, m_cnt = sparse_indexer_topk(
+                qm_int.to(torch.bfloat16),
+                km_i8,
+                top_k,
+                head_weights=wm,
+                k_group=4,
+                scale=1.0,
+                is_causal=True,
+                query_offset=q_off,
+                key_scales=km_sc,
+            )
+        rm_ids, rm_cnt = sparse_indexer_topk_reference(
+            qm_int.to(torch.float32),
+            km_i8.to(torch.float32),
+            top_k,
+            head_weights=wm,
+            k_group=4,
+            scale=1.0,
+            is_causal=True,
+            query_offset=q_off,
+        )
+        assert torch.equal(m_cnt, rm_cnt)
+        assert torch.equal(m_ids, rm_ids)
+
+    # Exercise BF16 key non-fused parallel PDL path at K_blocks=16384.
+    k_blocks_bf = 16384
+    q_bf = torch.randn((1, 4, 4, 128), device=dev, dtype=torch.bfloat16, generator=gen)
+    k_bf = torch.randn((1, k_blocks_bf, 128), device=dev, dtype=torch.bfloat16, generator=gen)
+    w_bf = torch.rand((1, 4, 4), device=dev, dtype=torch.float32, generator=gen) + 0.1
+    q_off_bf = k_blocks_bf * 4 - 4
+    with torch.inference_mode():
+        b_ids, b_cnt = sparse_indexer_topk(
+            q_bf, k_bf, top_k, head_weights=w_bf, k_group=4, is_causal=True, query_offset=q_off_bf
+        )
+    rb_ids, rb_cnt = sparse_indexer_topk_reference(
+        q_bf, k_bf, top_k, head_weights=w_bf, k_group=4, is_causal=True, query_offset=q_off_bf
+    )
+    _assert_topk_close(
+        b_ids, b_cnt, rb_ids, rb_cnt, query=q_bf, key=k_bf, head_weights=w_bf, tol=5e-2
+    )

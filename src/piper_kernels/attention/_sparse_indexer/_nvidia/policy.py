@@ -143,109 +143,83 @@ def select_radix_schedule(
     num_sms: int,
     q_chunk: int = 1,
 ) -> SparseIndexerRadixSchedule:
-    """Resolve zero-spill SM80+ radix and fused decode score schedules."""
-    _ = target
-    # 10-bit (1024-bin) histograms stay 0-spill across SM80/86/89/120/121 at BLOCK_N=2048,
-    # halve histogram SMEM (4 KiB vs 8 KiB) for higher occupancy, and beat 11-bit across
-    # Qwen4 and DSA decode/MTP/prefill shapes. For K_blocks <= 4096, single-tile 4x8-bit
-    # in-register radix eliminates candidate workspace and extra u_buf scans (0B spills).
-    single_cta_bn = resolve_single_cta_block_n(k_blocks)
-    single_cta_warps = 8 if (k_blocks <= SINGLE_TILE_MAX_K and single_cta_bn > 2048) else 4
+    """Resolve zero-spill SM80+ radix, fused decode score, and SM100+ PDL schedules."""
+    # 10-bit (1024-bin) histograms stay 0-spill across SM80/86/89/120/121 and minimize
+    # SMEM/atomics for top_k <= 512 (Qwen4/FlashNext); top_k > 512 (DSA top_k=2048) uses
+    # 11-bit (2048-bin) to keep candidate counts inside Stage 3's in-register REG_CAP=4096.
+    # For small-row decode/MTP (rows <= 8) up to K_blocks <= 8192 (32K ctx at k_group=4),
+    # single-tile 4x8-bit in-register radix at 16 warps (0B spills across SM80-121) replaces
+    # the 4-op parallel pipeline with 2 kernels and zero scratch.
+    small_rows = max_chunk_rows <= 8
+    rows = max(1, max_chunk_rows)
+    single_tile_max_k = 8192 if small_rows else SINGLE_TILE_MAX_K
+    single_cta_bn = resolve_single_cta_block_n(k_blocks, max_single_tile_k=single_tile_max_k)
+    single_tile_8bit = k_blocks <= single_cta_bn
+    single_cta_warps = (
+        16
+        if (single_tile_8bit and single_cta_bn >= 8192)
+        else (8 if (single_tile_8bit and single_cta_bn > 2048) else 4)
+    )
     eff_sms = max(32, num_sms)
 
-    # Use parallel global 10-bit histogram + compact + in-register Stage 3 when:
-    # - top_k fits in Stage 3's in-register tl.sort (<= 2048, covering Qwen4=512 & DSA=2048)
-    # - Small-Q decode/MTP (rows <= 8) with K_blocks >= 8192 (eliminates 1-SM cliff at 32K/64K
-    #   and enables fused score+inline-Q-quant+hist to drop 2 kernel launches), OR
-    # - Mid-Q rows < eff_sms with K_blocks >= 32768 (e.g. 1M prefill Q_chunk=64), OR
-    # - K_blocks >= 131072 (DSA 128K prefill) where multi-CTA filtering saturates bandwidth.
-    use_parallel_hist = top_k <= PARALLEL_HIST_MAX_TOP_K and (
-        (max_chunk_rows <= 8 and k_blocks >= 8192)
+    use_parallel = top_k <= PARALLEL_HIST_MAX_TOP_K and (
+        (small_rows and k_blocks >= 16384)
         or (max_chunk_rows < eff_sms and k_blocks >= 32768)
         or k_blocks >= 131072
     )
-
+    block_n = 1024 if (small_rows and k_blocks <= 65536) else 2048
     num_splits = 1
-    if use_parallel_hist:
-        by_k = k_blocks // 2048
-        if max_chunk_rows <= 1:
-            split_cap = 128
-        elif max_chunk_rows <= 8:
-            split_cap = 64
-        else:
-            split_cap = 16
-        rows = max(1, max_chunk_rows)
+    if use_parallel:
+        split_cap = 128 if max_chunk_rows <= 1 else (64 if small_rows else 16)
         target_ctas = max(128, eff_sms * 6)
         by_sms = max(2, (target_ctas + rows - 1) // rows)
-        num_splits = min(split_cap, by_k, by_sms)
+        num_splits = min(split_cap, k_blocks // block_n, by_sms)
 
-    # Stage 3 finalize config: 0-spill across SM80/86/89/120/121.
-    # For top_k > 512 (e.g. DSA top_k=2048), REG_CAP=4096 at 8 warps captures 99%+ of
-    # signed rows in one register load with 0B spills on SM80-121.
-    fin_reg_cap = 4096 if top_k > 512 else 2048
-    fin_warps = 8 if top_k > 512 else 4
+    is_parallel = num_splits >= 2
+    can_fuse_q1 = q_chunk == 1 and small_rows
+    num_k_tiles = (k_blocks + 127) // 128
 
-    # Fused INT8 decode score + inline Q quant (+ Pass-0 hist when parallel): Q=1 only (covers
-    # both B=1 and batched B>1 decode where each batch row has its own K; multi-row MTP uses
-    # BLOCK_Q>=4 to share K across queries). Verified 0B spills across SM80-121 for H<=64, D<=256.
-    can_fuse_q1 = q_chunk == 1 and max_chunk_rows <= 8
-
-    if num_splits < 2:
+    if is_parallel:
+        mem_cap = _CAND_WORKSPACE_MAX_BYTES // (8 * rows)
+        cand_cap = min(k_blocks, max(2 * top_k, min(max(16384, 16 * top_k), mem_cap)))
+        # Target ~2 full SM waves (e.g. 340 CTAs on 170-SM RTX 5090), dividing tiles cleanly
+        # so 64K-1M saturate GDDR7 while batched B>1 avoids excess histogram atomic contention.
+        total_target = eff_sms * 2
+        tiles_per_cta = max(1, (num_k_tiles * rows + total_target - 1) // total_target)
+        fused_splits = (
+            min(512, max(1, (num_k_tiles + tiles_per_cta - 1) // tiles_per_cta))
+            if can_fuse_q1
+            else 0
+        )
+    else:
         cand_cap = resolve_single_cta_cand_cap(
-            max_chunk_rows, k_blocks, top_k, max_bytes=_CAND_WORKSPACE_MAX_BYTES
+            max_chunk_rows,
+            k_blocks,
+            top_k,
+            max_bytes=_CAND_WORKSPACE_MAX_BYTES,
+            max_single_tile_k=single_tile_max_k,
         )
-        fused_splits = 0
-        if can_fuse_q1:
-            num_k_tiles = (k_blocks + 127) // 128
-            per_row_cap = min(128, max(1, eff_sms // max(1, max_chunk_rows)))
-            fused_splits = min(per_row_cap, max(1, num_k_tiles))
-        return SparseIndexerRadixSchedule(
-            use_parallel_hist=False,
-            num_splits=1,
-            cand_cap=cand_cap,
-            block_n=2048,
-            finalize_block_n=2048,
-            finalize_reg_cap=fin_reg_cap,
-            hist_warps=8,
-            filter_warps=4,
-            finalize_warps=fin_warps,
-            single_cta_block_n=single_cta_bn,
-            single_cta_reg_cap=2048,
-            single_cta_warps=single_cta_warps,
-            hist_bits=10,
-            fused_score_hist_splits=fused_splits,
-            fused_score_hist_max_h=64 if fused_splits > 0 else 0,
-            fused_score_hist_block_k=128,
-        )
-
-    mem_cap = _CAND_WORKSPACE_MAX_BYTES // (8 * max(1, max_chunk_rows))
-    desired_cap = max(16384, 16 * top_k)
-    cand_cap = min(k_blocks, max(2 * top_k, min(desired_cap, mem_cap)))
-
-    fused_splits = 0
-    if can_fuse_q1:
-        num_k_tiles = (k_blocks + 127) // 128
-        tiles_per_cta = 2 if k_blocks <= 32768 else 4
-        per_row_cap = min(256, max(1, (eff_sms * 4) // max(1, max_chunk_rows)))
-        fused_splits = min(per_row_cap, max(1, num_k_tiles // tiles_per_cta))
+        per_row_cap = min(128, max(1, eff_sms // rows))
+        fused_splits = min(per_row_cap, max(1, num_k_tiles)) if can_fuse_q1 else 0
 
     return SparseIndexerRadixSchedule(
-        use_parallel_hist=True,
-        num_splits=num_splits,
+        use_parallel_hist=is_parallel,
+        num_splits=num_splits if is_parallel else 1,
         cand_cap=cand_cap,
-        block_n=2048,
+        block_n=block_n,
         finalize_block_n=2048,
-        finalize_reg_cap=fin_reg_cap,
+        finalize_reg_cap=4096 if (top_k > 512 or (small_rows and k_blocks >= 32768)) else 2048,
         hist_warps=8,
-        filter_warps=4,
-        finalize_warps=fin_warps,
+        filter_warps=8 if small_rows else 4,
+        finalize_warps=8 if (top_k > 512 or small_rows) else 4,
         single_cta_block_n=single_cta_bn,
         single_cta_reg_cap=2048,
         single_cta_warps=single_cta_warps,
-        hist_bits=10,
+        hist_bits=11 if (is_parallel and top_k > 512) else 10,
         fused_score_hist_splits=fused_splits,
         fused_score_hist_max_h=64 if fused_splits > 0 else 0,
         fused_score_hist_block_k=128,
+        use_pdl=target.supports_pdl and small_rows,
     )
 
 

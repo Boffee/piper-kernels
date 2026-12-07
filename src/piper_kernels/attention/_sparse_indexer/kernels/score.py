@@ -9,6 +9,8 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
+
 from ._common import _as_i64, _load_row_bounds, _round_symmetric_i8, _row_visibility_bounds
 
 _SORTABLE_ZERO_U32 = tl.constexpr(0x80000000)
@@ -45,6 +47,7 @@ def _sparse_indexer_quantize_q_int8_kernel(
     scale,
     HAS_WEIGHTS: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Symmetric per-(b, q, h) INT8 quantization of query with folded dot scale & head weight."""
     pid_qh = tl.program_id(0)
@@ -76,6 +79,7 @@ def _sparse_indexer_quantize_q_int8_kernel(
         )
         q_eff_sc = q_eff_sc * w_val
     tl.store(q_eff_sc_ptr + b_i64 * stride_qsb + q_i64 * stride_qsq + h_i64, q_eff_sc)
+    gdc_launch_dependents(USE_PDL)
 
 
 @triton.jit
@@ -111,6 +115,12 @@ def _vectorized_need_q(
 
     vis_q = tl.maximum(b_end_q - b_start_q, 0)
     return q_mask0 & (vis_q > top_k) & (k_tile_start < b_end_q) & (k_tile_end > b_start_q)
+
+
+@triton.jit
+def _load_masked_2d(ptrs, m0, m1, EXACT_1: tl.constexpr, IS_INT8: tl.constexpr):
+    """Load a 2-D tile with mask ``m0`` (or ``m0 & m1`` when ``not EXACT_1``)."""
+    return tl.load(ptrs, mask=m0 if EXACT_1 else (m0 & m1), other=0 if IS_INT8 else 0.0)
 
 
 @triton.jit
@@ -158,6 +168,8 @@ def _sparse_indexer_score_kernel(
     BLOCK_K: tl.constexpr,
     BLOCK_D: tl.constexpr,
     Q_SUBS: tl.constexpr = 1,
+    WAIT_Q_PDL: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
 ):
     """Score one ``[Q_SUBS * BLOCK_Q, BLOCK_K]`` tile (float or W8A8 INT8) into sortable uint32."""
     if SWAP_GRID:
@@ -190,6 +202,7 @@ def _sparse_indexer_score_kernel(
     k_tile_start = (pid_k * BLOCK_K).to(tl.int64)
     k_tile_end = tl.minimum(k_tile_start + BLOCK_K, avail)
     if k_tile_start >= avail:
+        gdc_launch_dependents(USE_PDL)
         return
 
     k_offs0 = k_tile_start + tl.arange(0, BLOCK_K).to(tl.int64)
@@ -208,6 +221,7 @@ def _sparse_indexer_score_kernel(
         # load k_tile and k_sc once, then sweep Q_SUBS consecutive BLOCK_Q sub-tiles.
         q_group_start = pid_q * (Q_SUBS * BLOCK_Q)
         if q_group_start >= Q_chunk:
+            gdc_launch_dependents(USE_PDL)
             return
         q_group_last = tl.minimum(q_group_start + Q_SUBS * BLOCK_Q - 1, Q_chunk - 1)
         b_start_first, b_end_first, _, _ = _row_visibility_bounds(
@@ -221,6 +235,7 @@ def _sparse_indexer_score_kernel(
             | (k_tile_end <= b_start_first)
             | ((b_end_last - b_start_first) <= top_k)
         ):
+            gdc_launch_dependents(USE_PDL)
             return
         all_in_window = (
             (k_tile_end <= b_end_first)
@@ -231,17 +246,14 @@ def _sparse_indexer_score_kernel(
         d_offs = tl.arange(0, BLOCK_D)
         d_mask = d_offs < D_idx
         k_ptrs = k_base + k_offs0[None, :] * stride_kk + d_offs[:, None]
-        if EXACT_D:
-            k_tile = tl.load(k_ptrs, mask=k_mask[None, :], other=0 if IS_INT8 else 0.0)
-        else:
-            k_tile = tl.load(
-                k_ptrs, mask=d_mask[:, None] & k_mask[None, :], other=0 if IS_INT8 else 0.0
-            )
+        k_tile = _load_masked_2d(k_ptrs, k_mask[None, :], d_mask[:, None], EXACT_D, IS_INT8)
         if IS_INT8:
             k_sc = tl.load(k_sc_ptr + b_i64 * stride_ksb + k_offs0, mask=k_mask, other=0.0).to(
                 tl.float32
             )
 
+        # Wait for quantize_q_int8 after cold K tile prefetch has issued.
+        gdc_wait(WAIT_Q_PDL)
         for qs in range(Q_SUBS):
             q_sub_base = q_group_start + qs * BLOCK_Q
             q_local0 = q_sub_base + tl.arange(0, BLOCK_Q)
@@ -257,14 +269,7 @@ def _sparse_indexer_score_kernel(
                 + m_h.to(tl.int64)[:, None] * stride_qh
                 + d_offs[None, :]
             )
-            if EXACT_D:
-                q_tile = tl.load(q_ptrs, mask=qh_mask[:, None], other=0 if IS_INT8 else 0.0)
-            else:
-                q_tile = tl.load(
-                    q_ptrs,
-                    mask=qh_mask[:, None] & d_mask[None, :],
-                    other=0 if IS_INT8 else 0.0,
-                )
+            q_tile = _load_masked_2d(q_ptrs, qh_mask[:, None], d_mask[None, :], EXACT_D, IS_INT8)
 
             if IS_INT8:
                 acc = tl.dot(q_tile, k_tile, out_dtype=tl.int32)
@@ -275,9 +280,9 @@ def _sparse_indexer_score_kernel(
 
             pos = tl.maximum(acc, 0).to(tl.float32) if IS_INT8 else tl.maximum(acc * scale, 0.0)
             acc_3d = tl.reshape(pos, (BLOCK_Q, BLOCK_H, BLOCK_K))
+            h_local = tl.arange(0, BLOCK_H)
+            h_valid = h_local < H_idx
             if HAS_WEIGHTS:
-                h_local = tl.arange(0, BLOCK_H)
-                h_valid = h_local < H_idx
                 q_global_w = (q_start + q_local0).to(tl.int64)
                 w_ptrs = (
                     w_ptr
@@ -286,12 +291,9 @@ def _sparse_indexer_score_kernel(
                     + h_local.to(tl.int64)[None, :] * stride_wh
                 )
                 w_mask = q_mask0[:, None] if EXACT_H else (q_mask0[:, None] & h_valid[None, :])
-                w_val = tl.load(w_ptrs, mask=w_mask, other=0.0).to(tl.float32)
-                acc_3d = acc_3d * w_val[:, :, None]
+                acc_3d = acc_3d * tl.load(w_ptrs, mask=w_mask, other=0.0).to(tl.float32)[:, :, None]
             elif not EXACT_H:
-                h_valid = tl.arange(0, BLOCK_H) < H_idx
                 acc_3d = tl.where(h_valid[None, :, None], acc_3d, 0.0)
-
             row_score = tl.sum(acc_3d, axis=1)
             if IS_INT8:
                 row_score = row_score * k_sc[None, :]
@@ -321,6 +323,7 @@ def _sparse_indexer_score_kernel(
                 + k_offs0[None, :]
             )
             tl.store(u_ptrs, u_val, mask=need_q[:, None] & k_mask[None, :])
+        gdc_launch_dependents(USE_PDL)
         return
 
     q_local0 = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)
@@ -340,12 +343,16 @@ def _sparse_indexer_score_kernel(
         BLOCK_Q=BLOCK_Q,
     )
     if tl.sum(need_q.to(tl.int32), axis=0) == 0:
+        gdc_launch_dependents(USE_PDL)
         return
 
     q_row_local = pid_q * BLOCK_Q + m_q
     q_row_mask = q_row_local < Q_chunk
     q_row_global = (q_start + q_row_local).to(tl.int64)
 
+    gdc_wait(WAIT_Q_PDL)
+    q_global_w = (q_start + q_local0).to(tl.int64)
+    w_row_base = w_ptr + b_i64 * stride_wb + q_global_w[:, None] * stride_wq
     if SINGLE_H_CHUNK:
         qh_mask = q_row_mask if EXACT_H else (q_row_mask & (m_h < H_idx))
         acc = tl.zeros((M, BLOCK_K), dtype=tl.int32 if IS_INT8 else tl.float32)
@@ -358,19 +365,9 @@ def _sparse_indexer_score_kernel(
                 + m_h.to(tl.int64)[:, None] * stride_qh
                 + d_offs[None, :]
             )
-            if EXACT_D:
-                q_tile = tl.load(q_ptrs, mask=qh_mask[:, None], other=0 if IS_INT8 else 0.0)
-            else:
-                q_tile = tl.load(
-                    q_ptrs, mask=qh_mask[:, None] & d_mask[None, :], other=0 if IS_INT8 else 0.0
-                )
             k_ptrs = k_base + k_offs0[None, :] * stride_kk + d_offs[:, None]
-            if EXACT_D:
-                k_tile = tl.load(k_ptrs, mask=k_mask[None, :], other=0 if IS_INT8 else 0.0)
-            else:
-                k_tile = tl.load(
-                    k_ptrs, mask=d_mask[:, None] & k_mask[None, :], other=0 if IS_INT8 else 0.0
-                )
+            q_tile = _load_masked_2d(q_ptrs, qh_mask[:, None], d_mask[None, :], EXACT_D, IS_INT8)
+            k_tile = _load_masked_2d(k_ptrs, k_mask[None, :], d_mask[:, None], EXACT_D, IS_INT8)
             if IS_INT8:
                 acc = tl.dot(q_tile, k_tile, acc, out_dtype=tl.int32)
             elif USE_IEEE_DOT:
@@ -380,23 +377,13 @@ def _sparse_indexer_score_kernel(
 
         pos = tl.maximum(acc, 0).to(tl.float32) if IS_INT8 else tl.maximum(acc * scale, 0.0)
         acc_3d = tl.reshape(pos, (BLOCK_Q, BLOCK_H, BLOCK_K))
+        h_local = tl.arange(0, BLOCK_H)
+        h_valid = h_local < H_idx
         if HAS_WEIGHTS:
-            h_local = tl.arange(0, BLOCK_H)
-            h_valid = h_local < H_idx
-            q_local_w = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)
-            q_mask_w = q_local_w < Q_chunk
-            q_global_w = (q_start + q_local_w).to(tl.int64)
-            w_ptrs = (
-                w_ptr
-                + b_i64 * stride_wb
-                + q_global_w[:, None] * stride_wq
-                + h_local.to(tl.int64)[None, :] * stride_wh
-            )
-            w_mask = q_mask_w[:, None] if EXACT_H else (q_mask_w[:, None] & h_valid[None, :])
-            w_val = tl.load(w_ptrs, mask=w_mask, other=0.0).to(tl.float32)
-            acc_3d = acc_3d * w_val[:, :, None]
+            w_ptrs = w_row_base + h_local.to(tl.int64)[None, :] * stride_wh
+            w_mask = q_mask0[:, None] if EXACT_H else (q_mask0[:, None] & h_valid[None, :])
+            acc_3d = acc_3d * tl.load(w_ptrs, mask=w_mask, other=0.0).to(tl.float32)[:, :, None]
         elif not EXACT_H:
-            h_valid = tl.arange(0, BLOCK_H) < H_idx
             acc_3d = tl.where(h_valid[None, :, None], acc_3d, 0.0)
         row_score = tl.sum(acc_3d, axis=1)
     else:
@@ -414,19 +401,11 @@ def _sparse_indexer_score_kernel(
                     + h_idx.to(tl.int64)[:, None] * stride_qh
                     + d_offs[None, :]
                 )
-                if EXACT_D:
-                    q_tile = tl.load(q_ptrs, mask=qh_mask[:, None], other=0 if IS_INT8 else 0.0)
-                else:
-                    q_tile = tl.load(
-                        q_ptrs, mask=qh_mask[:, None] & d_mask[None, :], other=0 if IS_INT8 else 0.0
-                    )
                 k_ptrs = k_base + k_offs0[None, :] * stride_kk + d_offs[:, None]
-                if EXACT_D:
-                    k_tile = tl.load(k_ptrs, mask=k_mask[None, :], other=0 if IS_INT8 else 0.0)
-                else:
-                    k_tile = tl.load(
-                        k_ptrs, mask=d_mask[:, None] & k_mask[None, :], other=0 if IS_INT8 else 0.0
-                    )
+                q_tile = _load_masked_2d(
+                    q_ptrs, qh_mask[:, None], d_mask[None, :], EXACT_D, IS_INT8
+                )
+                k_tile = _load_masked_2d(k_ptrs, k_mask[None, :], d_mask[:, None], EXACT_D, IS_INT8)
                 if IS_INT8:
                     acc = tl.dot(q_tile, k_tile, acc, out_dtype=tl.int32)
                 elif USE_IEEE_DOT:
@@ -436,26 +415,16 @@ def _sparse_indexer_score_kernel(
 
             pos = tl.maximum(acc, 0).to(tl.float32) if IS_INT8 else tl.maximum(acc * scale, 0.0)
             acc_3d = tl.reshape(pos, (BLOCK_Q, BLOCK_H, BLOCK_K))
-
             h_local = h0 + tl.arange(0, BLOCK_H)
             h_valid = h_local < H_idx
             if HAS_WEIGHTS:
-                q_local_w = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)
-                q_mask_w = q_local_w < Q_chunk
-                q_global_w = (q_start + q_local_w).to(tl.int64)
-                w_ptrs = (
-                    w_ptr
-                    + b_i64 * stride_wb
-                    + q_global_w[:, None] * stride_wq
-                    + h_local.to(tl.int64)[None, :] * stride_wh
-                )
-                w_val = tl.load(w_ptrs, mask=q_mask_w[:, None] & h_valid[None, :], other=0.0).to(
+                w_ptrs = w_row_base + h_local.to(tl.int64)[None, :] * stride_wh
+                w_val = tl.load(w_ptrs, mask=q_mask0[:, None] & h_valid[None, :], other=0.0).to(
                     tl.float32
                 )
                 acc_3d = acc_3d * w_val[:, :, None]
             else:
                 acc_3d = tl.where(h_valid[None, :, None], acc_3d, 0.0)
-
             row_score += tl.sum(acc_3d, axis=1)
 
     if IS_INT8:
@@ -465,10 +434,11 @@ def _sparse_indexer_score_kernel(
         row_score = row_score * k_sc[None, :]
 
     u_val = _fp32_to_sortable_u32(row_score)
-    q_local_st = (pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)).to(tl.int64)
-    store_mask = need_q[:, None] & k_mask[None, :]
-    u_ptrs = u_ptr + b_i64 * stride_ub + q_local_st[:, None] * stride_uq + k_offs0[None, :]
-    tl.store(u_ptrs, u_val, mask=store_mask)
+    u_ptrs = (
+        u_ptr + b_i64 * stride_ub + q_local0.to(tl.int64)[:, None] * stride_uq + k_offs0[None, :]
+    )
+    tl.store(u_ptrs, u_val, mask=need_q[:, None] & k_mask[None, :])
+    gdc_launch_dependents(USE_PDL)
 
 
 @triton.jit
@@ -559,6 +529,8 @@ def _sparse_indexer_score_hist_kernel(
     D_CHUNKS: tl.constexpr = 1,
     COMPUTE_HIST: tl.constexpr = True,
     HIST_BLOCK: tl.constexpr = 1024,
+    WAIT_ZERO_PDL: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
 ):
     """Fused INT8 decode scoring + inline Q quant + optional post-loop Pass-0 histogram.
 
@@ -593,6 +565,8 @@ def _sparse_indexer_score_hist_kernel(
         HAS_NUM_KEY_BLOCKS=HAS_NUM_KEY_BLOCKS,
     )
     if visible_i64 <= top_k:
+        gdc_wait(WAIT_ZERO_PDL)
+        gdc_launch_dependents(USE_PDL)
         return
 
     b_start = b_start_i64.to(tl.int32)
@@ -603,6 +577,8 @@ def _sparse_indexer_score_hist_kernel(
     t_start = split_id * tiles_per_split
     t_end = tl.minimum(t_start + tiles_per_split, num_tiles)
     if t_start >= t_end:
+        gdc_wait(WAIT_ZERO_PDL)
+        gdc_launch_dependents(USE_PDL)
         return
 
     h_offs = tl.arange(0, BLOCK_H)
@@ -732,9 +708,13 @@ def _sparse_indexer_score_hist_kernel(
             hist += tl.histogram(digit, NUM_BINS, mask=in_h)
             zero_cnt += tl.sum((in_h & (u_c == _SORTABLE_ZERO_U32)).to(tl.int32), axis=0)
 
+        # Wait for the overlapped zero-hist kernel only right before atomic accumulation.
+        gdc_wait(WAIT_ZERO_PDL)
         row_id = b_i64 * Q_chunk + q_loc_i64
         row_h = hist_ptr + row_id * stride_hist_row
         bins = tl.arange(0, NUM_BINS)
         tl.atomic_add(row_h + bins, hist, mask=hist != 0)
         if zero_cnt != 0:
             tl.atomic_add(row_h + NUM_BINS, zero_cnt)
+
+    gdc_launch_dependents(USE_PDL)
