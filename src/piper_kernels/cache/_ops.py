@@ -166,11 +166,7 @@ def _validate_cache_inputs(
     n_host: int | None = None
     for i in range(n_slabs):
         raw_sb = slot_bytes[i]
-        sb = (
-            raw_sb
-            if (isinstance(raw_sb, torch.SymInt) or torch.compiler.is_compiling())
-            else (None if raw_sb <= 0 else raw_sb)
-        )
+        sb = raw_sb if isinstance(raw_sb, torch.SymInt) else (None if raw_sb <= 0 else raw_sb)
         h_t, ho_t, nh, hb, hs = validate_slab_side(
             hosts[i],
             host_offsets[i],

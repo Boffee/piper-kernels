@@ -190,6 +190,42 @@ def test_s3_fifo_storage_specs_and_meta_fake_tracing() -> None:
         assert out_p.shape == (2,)
         assert out_p.device.type == "cuda"
 
+        # SlotCache.empty (default + explicit Python sequence) and reset_() under FakeTensorMode.
+        h_big = torch.empty((8192, 64), dtype=torch.uint8, device="cpu")
+        d_big = torch.empty((4096, 64), dtype=torch.uint8, device="cuda:0")
+        empty_f = SlotCache.empty(
+            slabs=(TieredSlab(host=h_big, device=d_big),),
+            num_items=8192,
+            num_resident=4096,
+            mode="inclusive",
+            policy="s3_fifo",
+        )
+        empty_f.reset_scores_()
+        empty_f.reset_()
+        pop_f = SlotCache.empty(
+            slabs=(TieredSlab(host=h_f, device=d_f),),
+            num_items=16,
+            num_resident=8,
+            num_scratch=2,
+            mode="inclusive",
+            policy="s3_fifo",
+            initial_resident_items=[0, 1, 2],
+            initial_host_items=list(range(16)),
+        )
+        assert pop_f.num_resident == 8
+        with pytest.raises(ValueError, match="CUDA/ROCm GPU or meta"):
+            TieredSlab(host=h_f, device=torch.empty((10, 64), dtype=torch.uint8, device="cpu"))
+        with pytest.raises(ValueError, match="concrete tensor or Python sequence"):
+            SlotCache.empty(
+                slabs=(TieredSlab(host=h_f, device=d_f),),
+                num_items=16,
+                num_resident=8,
+                num_scratch=2,
+                mode="inclusive",
+                policy="s3_fifo",
+                initial_resident_items=torch.empty((4,), dtype=torch.int32, device="cuda:0"),
+            )
+
 
 def test_s3_fifo_policy_and_mode_validation_on_meta() -> None:
     """Validate policy/mode mismatches and source checks before any mutation."""
@@ -937,3 +973,68 @@ def test_gpu_s3_fifo_all_pinned_main_with_warm_small_short_circuits() -> None:
     _assert_s3_equal(gpu_d, ref_d)
     assert (put_gpu_d[:231] >= 0).all()
     assert (put_gpu_d[231:] == -1).all()
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_s3_fifo_compiled_reset_restores_full_capacity() -> None:
+    """Compiled reset_() and reset_scores_() must match eager S3-FIFO state bit-for-bit."""
+    dev = torch.device("cuda:0")
+    gpu_c, ref_c, truth = _make_s3_pair(
+        num_items=32,
+        num_resident=10,
+        num_scratch=2,
+        slot_bytes=64,
+        mode="inclusive",
+        prepopulate=True,
+        device=dev,
+        seed=808,
+    )
+    # Touch items so Small/Main frequencies, stamps, and ghost are all populated.
+    init_req = torch.tensor([0, 1, 9, 10, 11], dtype=torch.int32, device=dev)
+    assert torch.equal(cache_fetch_(init_req, gpu_c), cache_fetch_reference_(init_req, ref_c))
+    _assert_s3_equal(gpu_c, ref_c)
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def compiled_reset_scores() -> None:
+        gpu_c.reset_scores_()
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def compiled_reset() -> None:
+        gpu_c.reset_()
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def compiled_raw_fetch_inferred_width(req: torch.Tensor) -> torch.Tensor:
+        return torch.ops.piper_kernels.cache_s3_fifo_fetch_.default(
+            req,
+            [gpu_c.slabs[0].host],
+            [gpu_c.slabs[0].device],
+            [None],
+            [None],
+            [0],
+            *gpu_c.directory_tensors(),
+            gpu_c.slot_base,
+            True,
+            -1,
+            False,
+        )
+
+    with torch.inference_mode():
+        compiled_reset_scores()
+        ref_c.reset_scores_()
+        _assert_s3_equal(gpu_c, ref_c)
+
+        compiled_reset()
+        ref_c.reset_()
+        _assert_s3_equal(gpu_c, ref_c)
+        assert int(gpu_c.directory_tensors()[5][9].item()) == 10  # all 10 slots back in Free
+
+        # 10 sequential single-item cold fetches must fill all 10 resident slots (no stuck Main).
+        for item_id in range(12, 22):
+            req = torch.tensor([item_id], dtype=torch.int32, device=dev)
+            out_g = compiled_raw_fetch_inferred_width(req)
+            out_r = cache_fetch_reference_(req, ref_c)
+            assert torch.equal(out_g, out_r)
+        assert (gpu_c.item_to_slot[12:22] >= 0).all()
+        _assert_s3_equal(gpu_c, ref_c)
+        _verify_s3_invariants(gpu_c, truth)

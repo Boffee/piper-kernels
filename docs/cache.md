@@ -32,7 +32,7 @@ Exported from `piper_kernels.cache` (not re-exported at top-level `piper_kernels
 | Mode / Policy | Best for | Behavior |
 |---|---|---|
 | `mode="exclusive"`, `policy="ewma"` | **MoE experts** (`N <= 512`, tight VRAM slot budgets) | Each item exists in exactly one place (VRAM **or** host RAM). Promotions perform in-place full-duplex UVA register swaps (`host[h] <-> device[v]`); EWMA scores + `hysteresis` + scratch slots prevent swap thrashing and support `cache_rebalance_`. |
-| `mode="inclusive"`, `policy="s3_fifo"` | **Paged / sparse KV caches** (`N = 4K–100K+` blocks) | Pinned host RAM holds a full backing copy (`item_to_host[id]`); VRAM caches a hot subset with free evictions (0 PCIe write-back). Fixed 10% Small / 90% Main / 90% Ghost rings with 2-bit CLOCK frequencies run in strictly `O(num_requested + num_scratch)` independent of `num_items` and `num_resident`. |
+| `mode="inclusive"`, `policy="s3_fifo"` | **Paged / sparse KV caches** (`N = 4K–100K+` blocks) | Pinned host RAM holds a full backing copy (`item_to_host[id]`); VRAM caches a hot subset with free evictions (0 PCIe write-back). Fixed 10% Small / 90% Main / 90% Ghost rings with 2-bit CLOCK frequencies run in amortized `O(num_requested + num_scratch)` independent of `num_items` (at most one bounded resident-queue pass per step when heavily hot or pinned). |
 
 `mode="inclusive"` with `policy="ewma"` and `mode="exclusive"` with `policy="s3_fifo"` are
 also supported by `cache_fetch_`. `cache_put_` requires `mode="inclusive"` and
