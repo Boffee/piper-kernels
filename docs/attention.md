@@ -15,6 +15,7 @@ oracles, not runtime fallbacks).
 | `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, learned `sinks`, output `attn_gate`, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, sequence, heads, features]` | FP16, BF16 |
 | `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, seq_q, q_heads, features]`; paged pool (`4`/`16`/`32`/`64` tok/page) + optional `[batch, tail_cap, kv_heads, features]` | FP16, BF16 |
+| `prepare_attention_qkv` | Fused single-launch pre-attention QK-Norm, full/partial split-half RoPE, and flat/paged KV-cache scatter (`2 <= D <= 1024`) | `[batch, seq_len, heads, head_dim]` (outer dims may be strided) | FP16, BF16, FP32 |
 | `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets (with optional `sinks`) | `[batch, sequence, heads, features]` | FP16, BF16, FP32 |
 
 Dense `piper_attention` and `SparsePiperAttention` require head dimensions of 64 or
@@ -413,6 +414,89 @@ Key contracts:
   `FakeTensorMode` tracing, `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP
   Graph capture.
 
+## Pre-attention QK-Norm, RoPE & KV-cache scatter
+
+`prepare_attention_qkv` (exported from `piper_kernels.attention`) fuses strided Q/K/V
+unpacking (such as packed QKV or interleaved `[Q, gate]` projections), optional per-head
+FP32 RMSNorm, full or partial split-half RoPE, and optional flat or paged KV-cache scatter
+into a single GPU launch:
+
+```python
+import torch
+from piper_kernels.attention import prepare_attention_qkv
+
+device = torch.device("cuda")
+q_gate = torch.randn(1, 1, 16, 2, 256, device=device, dtype=torch.bfloat16)
+q = q_gate[:, :, :, 0, :]  # zero-copy strided slice
+k = torch.randn(1, 1, 2, 256, device=device, dtype=torch.bfloat16)
+v = torch.randn(1, 1, 2, 256, device=device, dtype=torch.bfloat16)
+qw = torch.zeros(256, device=device, dtype=torch.bfloat16)
+kw = torch.zeros(256, device=device, dtype=torch.bfloat16)
+cos = torch.ones(4096, 64, device=device, dtype=torch.float32)
+sin = torch.zeros(4096, 64, device=device, dtype=torch.float32)
+positions = torch.tensor([[42]], device=device, dtype=torch.int32)
+tail_k = torch.zeros(1, 64, 2, 256, device=device, dtype=torch.bfloat16)
+tail_v = torch.zeros(1, 64, 2, 256, device=device, dtype=torch.bfloat16)
+slot_indices = torch.tensor([[10]], device=device, dtype=torch.int32)
+
+with torch.inference_mode():
+    # Decode: returns contiguous q_out and scatters K/V into the live tail buffer.
+    q_ready = prepare_attention_qkv(
+        q,
+        k,
+        cos=cos,
+        sin=sin,
+        value=v,
+        q_norm_weight=qw,
+        k_norm_weight=kw,
+        norm_weight_offset=1.0,
+        positions=positions,
+        k_cache=tail_k,
+        v_cache=tail_v,
+        slot_indices=slot_indices,
+    )
+```
+
+Key contracts:
+
+- **Inputs & Q-only mode:** Accepts strided 4-D token-major `query`
+  (`[batch, seq_len, q_heads, head_dim]`, `float16`/`bfloat16`/`float32`,
+  `2 <= head_dim <= 1024`), optional `key` (`[batch, seq_len, kv_heads, head_dim]`,
+  matching `query.dtype`), and optional `value` (matching `key`'s shape and dtype). Last
+  feature dimensions must be contiguous; outer dimensions may be strided. Omit `key` for
+  Q-only norm + RoPE (such as cross-attention or sparse-indexer queries).
+- **Optional QK-Norm:** Supply 1-D `q_norm_weight` and/or `k_norm_weight` (`[head_dim]`,
+  `float16`/`bfloat16`/`float32`), `norm_eps` (positive finite float, default `1e-6`),
+  and `norm_weight_offset` (`0.0` for standard `w` scaling; `1.0` for zero-centered
+  `1 + w` scaling).
+- **Split-half RoPE:** Supply matching `cos` and `sin` (`float16`/`bfloat16`/`float32`,
+  even `rope_dim` in `[2, head_dim]`); channels `[rope_dim:head_dim]` pass through
+  unrotated:
+  - Per-token mode (`positions=None`): 2-D `[seq_len, rope_dim]` or 3-D
+    `[1 or batch, seq_len, rope_dim]` (supports mRoPE and dynamic tables).
+  - Table-lookup mode (`positions` provided): 2-D `[max_pos, rope_dim]` indexed by
+    `int32`/`int64` `positions` (`[seq_len]` or `[1 or batch, seq_len]`), fusing the table
+    gather into the same launch. Out-of-bounds or negative positions apply identity
+    rotation with zero host readbacks.
+- **Flat/ring & paged KV scatter:** Pass `k_cache` (plus optional `v_cache` matching
+  `k_cache`'s shape and dtype, paired with `value`) and `int32`/`int64` `slot_indices`:
+  - Flat/tail mode (`paged=False`, default): `[batch, cache_cap, kv_heads, head_dim]`
+    (strided outer dims allowed, e.g. `[batch, kv_heads, cache_cap, head_dim].transpose(1, 2)`),
+    with `slot_indices` of shape `[seq_len]` or `[1 or batch, seq_len]`.
+  - Paged mode (`paged=True`): `[num_pages, page_tokens, kv_heads, head_dim]` (`page_tokens >= 1`)
+    addressed by flat slot `page = slot // page_tokens`, `offset = slot % page_tokens`
+    (`slot_indices` shape `[batch, seq_len]` when `batch != 1`).
+  - Mutated caches must have non-overlapping, non-broadcast strides and disjoint storage
+    from each other and from all read inputs. Out-of-bounds or negative `slot_indices` are
+    safe no-ops (leaving untouched slots unchanged); valid slots within one call must be
+    distinct.
+- **Outputs & targets:** Always returns contiguous `q_out` (`[batch, seq_len, q_heads, head_dim]`).
+  Pass `return_k=True` (required when `key` is provided without `k_cache`) to return
+  `(q_out, k_out)`. Inference-only on NVIDIA SM8x/SM12x (with SM12x PDL on small decode
+  batches) and AMD RDNA4 (`gfx1200`/`gfx1201`), raising `ValueError` on CPU or unsupported
+  GPUs before mutating caches; supports `meta` / CUDA `FakeTensorMode`,
+  `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP Graph capture.
+
 ## Projected attention
 
 `projected_attention` (exported from `piper_kernels` and `piper_kernels.attention`) runs a
@@ -506,8 +590,8 @@ Key contracts:
   attention-to-output projection, optional `head_slices` K/V slicing, and fused residual
   epilogues—eagerly and under `torch.compile(fullgraph=True, dynamic=True)`.
 - **Modular KV-cached LLM decode:** Keep stateful KV-cached attention modular with
-  `prepare_input`, `linear_projections`, `freeze_trellis_kv_pages_`, and
-  `trellis_attention_decode`.
+  `prepare_input`, `linear_projections`, `prepare_attention_qkv`,
+  `freeze_trellis_kv_pages_`, and `trellis_attention_decode`.
 
 ## Compilation
 

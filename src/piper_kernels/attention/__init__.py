@@ -5,6 +5,7 @@ from __future__ import annotations
 from ._ops import ProjectedAttentionBackend, projected_attention
 from ._piper._lse_merge import merge_attention_lse
 from ._piper.dispatch import piper_attention
+from ._qkv_prepare import prepare_attention_qkv
 from ._sparse_indexer import (
     SparseIndexerKeyCache,
     sparse_indexer_topk,
@@ -27,6 +28,7 @@ __all__ = [
     "freeze_trellis_kv_pages_",
     "merge_attention_lse",
     "piper_attention",
+    "prepare_attention_qkv",
     "projected_attention",
     "sparse_indexer_topk",
     "sparse_piper_coarse_residual",
