@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from ..policy import HcPrepareInt8M1AmdSchedule, HcPrepareM1Schedule, HcPrepareTcSchedule
+from ..policy import HcPrepareInt8M1Schedule, HcPrepareM1Schedule, HcPrepareTcSchedule
 
 
 def _next_pow2(n: int) -> int:
@@ -110,51 +110,38 @@ def select_hc_prepare_tc_schedule(
     )
 
 
-def select_hc_prepare_int8_m1_amd_schedule(
+def select_hc_prepare_int8_m1_schedule(
     target: AcceleratorTarget,
     *,
     num_streams: int,
     hidden_dim: int,
     rank: int,
-) -> HcPrepareInt8M1AmdSchedule:
+) -> HcPrepareInt8M1Schedule:
     """Select AMD RDNA4 2-kernel zero-LDS ``M=1`` ConvRot INT8 ``hc_prepare`` schedule."""
     del target
     flat_dim = num_streams * hidden_dim
-    if flat_dim >= 4096:
-        down_block_k = 2048
-    elif flat_dim >= 1024:
-        down_block_k = 1024
-    elif flat_dim >= 512:
-        down_block_k = 512
-    else:
-        down_block_k = 256
-    down_num_warps = down_block_k // 256
-    if rank >= 256 and flat_dim >= 4096:
-        down_block_n = 4
-    elif rank >= 128 and flat_dim >= 1024:
-        down_block_n = 2
-    else:
-        down_block_n = 1
-
+    down_block_k = (
+        2048
+        if flat_dim >= 4096
+        else (1024 if flat_dim >= 1024 else (512 if flat_dim >= 512 else 256))
+    )
+    down_block_n = (
+        4
+        if (rank >= 256 and flat_dim >= 4096)
+        else (2 if (rank >= 128 and flat_dim >= 1024) else 1)
+    )
     up_block_r = min(1024, max(256, _next_pow2(rank)))
-    up_num_warps = up_block_r // 256
     block_g = _next_pow2(num_streams)
-    up_stream_loop = block_g > 4
-    if up_stream_loop:
-        up_block_h = 4 if hidden_dim >= 128 else 2
-    elif up_block_r == 256 and hidden_dim >= 512:
-        up_block_h = 8
-    else:
-        up_block_h = 4 if hidden_dim >= 128 else 2
+    target_gh = 32 if (up_block_r == 256 and hidden_dim >= 512) else 16
+    up_block_h = max(1, min(16, target_gh // block_g))
 
-    return HcPrepareInt8M1AmdSchedule(
+    return HcPrepareInt8M1Schedule(
         down_block_n=down_block_n,
         down_block_k=down_block_k,
-        down_num_warps=down_num_warps,
+        down_num_warps=down_block_k // 256,
         up_block_h=up_block_h,
-        up_block_r=up_block_r,
-        up_num_warps=up_num_warps,
-        up_stream_loop=up_stream_loop,
+        up_block_r_u32=up_block_r // 4,
+        up_num_warps=up_block_r // 256,
     )
 
 
@@ -216,7 +203,7 @@ def select_hc_prepare_int8_tc_schedule(
 
 
 __all__ = [
-    "select_hc_prepare_int8_m1_amd_schedule",
+    "select_hc_prepare_int8_m1_schedule",
     "select_hc_prepare_int8_tc_schedule",
     "select_hc_prepare_m1_schedule",
     "select_hc_prepare_tc_schedule",

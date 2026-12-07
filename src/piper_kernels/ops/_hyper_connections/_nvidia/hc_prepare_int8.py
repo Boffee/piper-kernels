@@ -14,17 +14,11 @@ prefetches cold ``up_weight`` streams in parallel with the bottleneck reduction.
 
 from __future__ import annotations
 
-import torch
 import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import gdc_wait
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._triton.warp32 import rotate_hadamard_warp32
-from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
-
-_MAX_M1_RANK = 1024
-_MAX_M1_STREAMS = 8
 
 
 @triton.jit
@@ -306,48 +300,7 @@ def hc_up_mix_int8_m1_kernel(
     )
 
 
-def _weights_4b_aligned(*tensors: torch.Tensor) -> bool:
-    if torch.compiler.is_compiling():
-        return all(
-            not isinstance(offset := t.storage_offset(), torch.SymInt) and offset % 4 == 0
-            for t in tensors
-        )
-    return all(t.data_ptr() % 4 == 0 for t in tensors)
-
-
-def can_launch_hc_prepare_int8_m1_nvidia(
-    target: AcceleratorTarget,
-    x: torch.Tensor,
-    down_weight: ConvRotInt8Tensor,
-    up_weight: ConvRotInt8Tensor,
-    *,
-    inject_weight: torch.Tensor | None,
-) -> bool:
-    """Return whether NVIDIA SM80+ ``M=1`` ConvRot INT8 fused ``hc_prepare`` can run."""
-    if not (target.is_nvidia_cuda and target.cuda_capability_at_least(8)):
-        return False
-    num_streams, hidden_dim = x.shape[-2], x.shape[-1]
-    rank = down_weight.shape[0]
-    if (
-        isinstance(num_streams, torch.SymInt)
-        or isinstance(hidden_dim, torch.SymInt)
-        or isinstance(rank, torch.SymInt)
-    ):
-        return False
-    if not (
-        1 <= num_streams <= _MAX_M1_STREAMS
-        and 0 < rank <= _MAX_M1_RANK
-        and hidden_dim > 0
-        and _weights_4b_aligned(down_weight.qdata, up_weight.qdata)
-    ):
-        return False
-    if isinstance(inject_weight, ConvRotInt8Tensor):
-        return _weights_4b_aligned(inject_weight.qdata)
-    return inject_weight is None or inject_weight.stride(1) == 1
-
-
 __all__ = [
-    "can_launch_hc_prepare_int8_m1_nvidia",
     "hc_down_int8_m1_kernel",
     "hc_up_mix_int8_m1_kernel",
 ]

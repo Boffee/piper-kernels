@@ -36,7 +36,6 @@ from .kernels.hc_prepare_int8 import (
     hc_up_mix_int8_tc_kernel,
 )
 from .policy import (
-    select_hc_prepare_int8_m1_amd_schedule,
     select_hc_prepare_int8_m1_schedule,
     select_hc_prepare_int8_tc_schedule,
     select_hc_prepare_m1_schedule,
@@ -670,7 +669,6 @@ __all__ = [
     "mhc_prepare_triton",
     "mhc_rms_proj_kernel",
     "mhc_sinkhorn_kernel",
-    "select_hc_prepare_int8_m1_amd_schedule",
     "select_hc_prepare_int8_m1_schedule",
     "select_hc_prepare_int8_tc_schedule",
     "select_hc_prepare_m1_schedule",

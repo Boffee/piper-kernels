@@ -44,33 +44,20 @@ class HcPrepareTcSchedule:
 
 @dataclass(frozen=True, slots=True)
 class HcPrepareInt8M1Schedule:
-    """Launch schedule for the 3-kernel NVIDIA ``M=1`` ConvRot INT8 ``hc_prepare`` path."""
+    """Launch schedule for NVIDIA (3-kernel) and AMD RDNA4 (2-kernel) ``M=1`` INT8 paths."""
 
-    active_split_k: int
-    reduce_split_k: int
     down_block_n: int
     down_block_k: int
     down_num_warps: int
-    down_one_shot: bool
-    reduce_block_r: int
-    reduce_num_warps: int
     up_block_h: int
     up_block_r_u32: int
     up_num_warps: int
-    use_pdl: bool
-
-
-@dataclass(frozen=True, slots=True)
-class HcPrepareInt8M1AmdSchedule:
-    """Launch schedule for the 2-kernel AMD RDNA4 ``M=1`` ConvRot INT8 ``hc_prepare`` path."""
-
-    down_block_n: int
-    down_block_k: int
-    down_num_warps: int
-    up_block_h: int
-    up_block_r: int
-    up_num_warps: int
-    up_stream_loop: bool
+    active_split_k: int = 1
+    reduce_split_k: int = 1
+    down_one_shot: bool = False
+    reduce_block_r: int = 0
+    reduce_num_warps: int = 0
+    use_pdl: bool = False
 
 
 def select_hc_prepare_m1_schedule(
@@ -130,28 +117,12 @@ def select_hc_prepare_int8_m1_schedule(
     hidden_dim: int,
     rank: int,
 ) -> HcPrepareInt8M1Schedule:
-    """Select NVIDIA ``M=1`` ConvRot INT8 ``hc_prepare`` schedule."""
-    from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
-
-    return nvidia_policy.select_hc_prepare_int8_m1_schedule(
-        target,
-        num_streams=num_streams,
-        hidden_dim=hidden_dim,
-        rank=rank,
-    )
-
-
-def select_hc_prepare_int8_m1_amd_schedule(
-    target: AcceleratorTarget,
-    *,
-    num_streams: int,
-    hidden_dim: int,
-    rank: int,
-) -> HcPrepareInt8M1AmdSchedule:
-    """Select AMD RDNA4 ``M=1`` ConvRot INT8 ``hc_prepare`` schedule."""
-    from ._amd import policy as amd_policy  # noqa: PLC0415
-
-    return amd_policy.select_hc_prepare_int8_m1_amd_schedule(
+    """Dispatch ``M=1`` ConvRot INT8 ``hc_prepare`` schedule selection to the vendor policy."""
+    if target.is_amd_hip:
+        from ._amd import policy as vendor_policy  # noqa: PLC0415
+    else:
+        from ._nvidia import policy as vendor_policy  # noqa: PLC0415
+    return vendor_policy.select_hc_prepare_int8_m1_schedule(
         target,
         num_streams=num_streams,
         hidden_dim=hidden_dim,
@@ -186,11 +157,9 @@ def select_hc_prepare_int8_tc_schedule(
 
 
 __all__ = [
-    "HcPrepareInt8M1AmdSchedule",
     "HcPrepareInt8M1Schedule",
     "HcPrepareM1Schedule",
     "HcPrepareTcSchedule",
-    "select_hc_prepare_int8_m1_amd_schedule",
     "select_hc_prepare_int8_m1_schedule",
     "select_hc_prepare_int8_tc_schedule",
     "select_hc_prepare_m1_schedule",

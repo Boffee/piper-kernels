@@ -1855,13 +1855,13 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
 
 
 @pytest.mark.parametrize(
-    ("num_streams", "hidden_dim", "rank", "inject_mode", "group_size", "k_aligned"),
+    ("num_streams", "hidden_dim", "rank", "inject_mode", "group_size"),
     [
-        pytest.param(4, 2048, 256, 1, 64, True, id="qwen4-35b-dense-inj"),
-        pytest.param(4, 2560, 256, 2, 64, True, id="qwen4-27b-int8-inj"),
-        pytest.param(4, 2048, 512, 0, 256, True, id="wide-r512-gs256"),
-        pytest.param(8, 2048, 256, 1, 64, True, id="g8-stream-loop"),
-        pytest.param(4, 300, 1024, 0, 16, False, id="unaligned-k-r1024"),
+        pytest.param(4, 2048, 256, 1, 64, id="qwen4-35b-dense-inj"),
+        pytest.param(4, 2560, 256, 2, 64, id="qwen4-27b-int8-inj"),
+        pytest.param(4, 2048, 512, 0, 256, id="wide-r512-gs256"),
+        pytest.param(8, 2048, 256, 1, 64, id="g8-packed"),
+        pytest.param(8, 300, 1024, 0, 16, id="g8-r1024-gs16"),
     ],
 )
 @pytest.mark.parametrize(
@@ -1876,10 +1876,9 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
     rank: int,
     inject_mode: int,
     group_size: int,
-    k_aligned: bool,
 ) -> None:
     accel = AcceleratorTarget.from_compiler_target(target)
-    sched = hc_triton.select_hc_prepare_int8_m1_amd_schedule(
+    sched = hc_triton.select_hc_prepare_int8_m1_schedule(
         accel, num_streams=num_streams, hidden_dim=hidden_dim, rank=rank
     )
     hip_opts = rocm_lds_only_fence_options()
@@ -1916,7 +1915,6 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
             "inv_sqrt_g": inv_sqrt_g,
             "block_n": sched.down_block_n,
             "block_k": sched.down_block_k,
-            "k_aligned": k_aligned,
         },
     )
     asm_down = _assert_zero_spills(
@@ -1950,9 +1948,8 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
             "has_static_scale": False,
             "group_size": group_size,
             "inv_sqrt_g": inv_sqrt_g,
-            "block_r": sched.up_block_r,
+            "block_r": sched.up_block_r_u32 * 4,
             "block_h": sched.up_block_h,
-            "stream_loop": sched.up_stream_loop,
         },
     )
     asm_up = _assert_zero_spills(
@@ -2180,7 +2177,7 @@ def test_hc_prepare_int8_policy_schedules() -> None:
     )
     assert (tc_sm120_m32.block_m, tc_sm120_m32.up_block_h, tc_sm120_m32.up_num_warps) == (32, 8, 4)
 
-    m1_amd_8192 = hc_triton.select_hc_prepare_int8_m1_amd_schedule(
+    m1_amd_8192 = hc_triton.select_hc_prepare_int8_m1_schedule(
         gfx1201, num_streams=4, hidden_dim=2048, rank=256
     )
     assert (
@@ -2188,20 +2185,14 @@ def test_hc_prepare_int8_policy_schedules() -> None:
         m1_amd_8192.down_block_k,
         m1_amd_8192.down_num_warps,
         m1_amd_8192.up_block_h,
-        m1_amd_8192.up_block_r,
+        m1_amd_8192.up_block_r_u32,
         m1_amd_8192.up_num_warps,
-        m1_amd_8192.up_stream_loop,
-    ) == (4, 2048, 8, 8, 256, 1, False)
+    ) == (4, 2048, 8, 8, 64, 1)
 
-    m1_amd_g8 = hc_triton.select_hc_prepare_int8_m1_amd_schedule(
+    m1_amd_g8 = hc_triton.select_hc_prepare_int8_m1_schedule(
         gfx1201, num_streams=8, hidden_dim=2048, rank=512
     )
-    assert (
-        m1_amd_g8.up_block_r,
-        m1_amd_g8.up_num_warps,
-        m1_amd_g8.up_block_h,
-        m1_amd_g8.up_stream_loop,
-    ) == (512, 2, 4, True)
+    assert (m1_amd_g8.up_block_r_u32, m1_amd_g8.up_num_warps, m1_amd_g8.up_block_h) == (128, 2, 2)
 
     tc_amd_m16 = hc_triton.select_hc_prepare_int8_tc_schedule(
         gfx1201, num_sms=32, total_rows=16, num_streams=4, hidden_dim=2048, rank=256, n_down=260
