@@ -25,9 +25,13 @@ def next_power_of_2(n: int) -> int:
     return 1 << (n - 1).bit_length()
 
 
-def resolve_single_cta_block_n(k_blocks: int) -> int:
-    """Return ``BLOCK_N`` for 1-CTA radix (full row up to ``SINGLE_TILE_MAX_K``, else 2048)."""
-    if k_blocks <= SINGLE_TILE_MAX_K:
+def resolve_single_cta_block_n(
+    k_blocks: int,
+    *,
+    max_single_tile_k: int = SINGLE_TILE_MAX_K,
+) -> int:
+    """Return ``BLOCK_N`` for 1-CTA radix (full row up to ``max_single_tile_k``, else 2048)."""
+    if k_blocks <= max_single_tile_k:
         return max(256, next_power_of_2(k_blocks))
     return 2048
 
@@ -38,9 +42,10 @@ def resolve_single_cta_cand_cap(
     top_k: int,
     *,
     max_bytes: int,
+    max_single_tile_k: int = SINGLE_TILE_MAX_K,
 ) -> int:
     """Resolve bounded per-row candidate capacity for 2-pass 1-CTA radix (0 when single-tile)."""
-    if k_blocks <= SINGLE_TILE_MAX_K:
+    if k_blocks <= max_single_tile_k:
         return 0
     mem_cap = max_bytes // (8 * max(1, max_chunk_rows))
     desired_cap = max(4096, 4 * top_k)
@@ -95,6 +100,7 @@ class SparseIndexerRadixSchedule:
     fused_score_hist_splits: int = 0
     fused_score_hist_max_h: int = 0
     fused_score_hist_block_k: int = 128
+    use_pdl: bool = False
 
 
 def select_portable_score_schedule(
@@ -137,31 +143,18 @@ def select_portable_radix_schedule(
     num_splits = 1
     if use_parallel:
         by_rows = max(1, 32 // max_chunk_rows)
-        by_k = k_blocks // 2048
-        num_splits = min(32, by_rows, by_k)
-    if num_splits < 2:
-        cand_cap = resolve_single_cta_cand_cap(
+        num_splits = min(32, by_rows, k_blocks // 2048)
+    is_parallel = num_splits >= 2
+    cand_cap = (
+        min(k_blocks, max(8192, 4 * top_k))
+        if is_parallel
+        else resolve_single_cta_cand_cap(
             max_chunk_rows, k_blocks, top_k, max_bytes=_PORTABLE_CAND_WORKSPACE_MAX_BYTES
         )
-        return SparseIndexerRadixSchedule(
-            use_parallel_hist=False,
-            num_splits=1,
-            cand_cap=cand_cap,
-            block_n=2048,
-            finalize_block_n=1024,
-            finalize_reg_cap=1024,
-            hist_warps=4,
-            filter_warps=4,
-            finalize_warps=4,
-            single_cta_block_n=single_cta_bn,
-            single_cta_reg_cap=2048,
-            single_cta_warps=8,
-            hist_bits=10,
-        )
-    cand_cap = min(k_blocks, max(8192, 4 * top_k))
+    )
     return SparseIndexerRadixSchedule(
-        use_parallel_hist=True,
-        num_splits=num_splits,
+        use_parallel_hist=is_parallel,
+        num_splits=num_splits if is_parallel else 1,
         cand_cap=cand_cap,
         block_n=2048,
         finalize_block_n=1024,

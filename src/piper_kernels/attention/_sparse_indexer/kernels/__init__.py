@@ -19,6 +19,7 @@ from .radix import (
     _sparse_indexer_radix_finalize_kernel,
     _sparse_indexer_radix_hist_kernel,
     _sparse_indexer_short_fill_kernel,
+    _sparse_indexer_zero_hist_kernel,
     hist_workspace_stride,
 )
 from .score import (
@@ -39,5 +40,6 @@ __all__ = [
     "_sparse_indexer_score_hist_kernel",
     "_sparse_indexer_score_kernel",
     "_sparse_indexer_short_fill_kernel",
+    "_sparse_indexer_zero_hist_kernel",
     "hist_workspace_stride",
 ]
