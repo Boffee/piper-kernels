@@ -1211,3 +1211,107 @@ def test_gpu_m1_busy_stream_init_and_inference_mode_graph() -> None:
     torch.cuda.synchronize()
     assert torch.equal(ids_inf, ref_ids)
     torch.testing.assert_close(wts_inf, ref_wts, atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+@pytest.mark.parametrize(
+    ("num_experts", "hidden_size", "top_k", "weight_dtype", "scoring", "has_corr", "has_sg1"),
+    [
+        pytest.param(256, 2048, 8, torch.bfloat16, "softmax", False, True, id="e256-h2048-sg1"),
+        pytest.param(256, 2048, 8, torch.float32, "softmax", False, True, id="e256-h2048-fp32-sg1"),
+        pytest.param(256, 4096, 8, torch.bfloat16, "softmax", False, True, id="e256-h4096-sg1"),
+        pytest.param(255, 3072, 8, torch.bfloat16, "softmax", False, True, id="odd-e255-h3072-sg1"),
+        pytest.param(175, 2050, 6, torch.float32, "softmax", False, True, id="odd-e175-h2050-fp32"),
+        pytest.param(512, 2048, 10, torch.bfloat16, "softmax", False, True, id="e512-h2048-sg1"),
+        pytest.param(256, 7168, 8, torch.bfloat16, "sigmoid", True, False, id="e256-h7168-sig"),
+    ],
+)
+def test_gpu_m1_wide_k_and_paired_shared_gate_regimes(
+    num_experts: int,
+    hidden_size: int,
+    top_k: int,
+    weight_dtype: torch.dtype,
+    scoring: MoERouterScoring,
+    has_corr: bool,
+    has_sg1: bool,
+) -> None:
+    """Verify M=1 Split-K parity and single-kernel launch across wide-K and paired-N regimes."""
+    device = torch.device("cuda")
+    x, w = _make_well_conditioned_inputs(
+        1,
+        num_experts,
+        hidden_size,
+        input_dtype=torch.bfloat16,
+        weight_dtype=weight_dtype,
+        seed=1300 + num_experts + hidden_size,
+        device=device,
+    )
+    g = torch.Generator(device="cpu").manual_seed(1400 + num_experts)
+    sw = (
+        (torch.randn(1, hidden_size, generator=g) * (hidden_size**-0.5)).to(
+            device=device, dtype=torch.bfloat16
+        )
+        if has_sg1
+        else None
+    )
+    corr = (
+        (torch.randn(num_experts, generator=g) * 0.1).to(device=device, dtype=torch.float32)
+        if has_corr
+        else None
+    )
+    # Warm up compilation, then verify a single Split-K kernel launch and reference parity.
+    moe_router(x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw)
+    torch.cuda.synchronize()
+    with _capture_triton_launches() as launched:
+        ids, wts = moe_router(
+            x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw
+        )
+        torch.cuda.synchronize()
+    assert launched == ["_moe_router_m1_splitk_kernel"]
+
+    ref_ids, ref_wts = moe_router_reference(
+        x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw
+    )
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(wts, ref_wts, atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_m1_paired_shared_gate_torch_compile_dynamic() -> None:
+    """Verify fullgraph dynamic torch.compile across odd-E paired M=1 and multi-token decode."""
+    device = torch.device("cuda")
+    num_experts, hidden_size, top_k = 255, 2048, 8
+    _, w = _make_well_conditioned_inputs(
+        1,
+        num_experts,
+        hidden_size,
+        input_dtype=torch.bfloat16,
+        weight_dtype=torch.bfloat16,
+        seed=1501,
+        device=device,
+    )
+    g = torch.Generator(device="cpu").manual_seed(1502)
+    sw = (torch.randn(1, hidden_size, generator=g) * (hidden_size**-0.5)).to(
+        device=device, dtype=torch.bfloat16
+    )
+
+    def fn(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return moe_router(x, w, top_k=top_k, shared_gate_weight=sw)
+
+    compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+    for m in (1, 4):
+        x, _ = _make_well_conditioned_inputs(
+            m,
+            num_experts,
+            hidden_size,
+            input_dtype=torch.bfloat16,
+            weight_dtype=torch.bfloat16,
+            seed=1510 + m,
+            device=device,
+        )
+        ids, wts = compiled(x)
+        ref_ids, ref_wts = moe_router_reference(x, w, top_k=top_k, shared_gate_weight=sw)
+        assert torch.equal(ids, ref_ids)
+        torch.testing.assert_close(wts, ref_wts, atol=2e-4, rtol=2e-4)
