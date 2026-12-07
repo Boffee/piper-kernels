@@ -30,6 +30,24 @@ def _clear_scratch_slots(
 
 
 @triton.jit
+def _write_out_slots(
+    ids_ptr, item_to_slot_ptr, out_slots_ptr, num_ids, num_items, BLOCK: tl.constexpr
+):
+    """Map ``ids_ptr[0..num_ids)`` to ``item_to_slot`` (64-bit bounds check, ``-1`` if invalid)."""
+    offs = tl.arange(0, BLOCK)
+    q_base = 0
+    while q_base < num_ids:
+        q_idx = q_base + offs
+        in_q = q_idx < num_ids
+        raw_e = tl.load(ids_ptr + q_idx, mask=in_q, other=-1).to(tl.int64)
+        valid = in_q & (raw_e >= 0) & (raw_e < num_items)
+        e_i32 = tl.where(valid, raw_e, 0).to(tl.int32)
+        slot = tl.load(item_to_slot_ptr + e_i32, mask=valid, other=-1)
+        tl.store(out_slots_ptr + q_idx, tl.where(valid, slot, -1), mask=in_q)
+        q_base += BLOCK
+
+
+@triton.jit
 def _find_min_victim_slot(
     slot_to_item_ptr, ewma_ptr, pinned_slots_ptr, num_resident, BLOCK: tl.constexpr
 ):
@@ -252,16 +270,9 @@ def _ewma_fetch_kernel(
     tl.store(num_copies_ptr, total_copies)
 
     # 4. Write resolved output slots.
-    q_base = 0
-    while q_base < num_requested:
-        q_idx = q_base + offs
-        in_q = q_idx < num_requested
-        raw_e = tl.load(requested_ids_ptr + q_idx, mask=in_q, other=-1).to(tl.int64)
-        valid = in_q & (raw_e >= 0) & (raw_e < num_items)
-        e_i32 = tl.where(valid, raw_e, 0).to(tl.int32)
-        slot = tl.load(item_to_slot_ptr + e_i32, mask=valid, other=-1)
-        tl.store(out_slots_ptr + q_idx, tl.where(valid, slot, -1), mask=in_q)
-        q_base += BLOCK
+    _write_out_slots(
+        requested_ids_ptr, item_to_slot_ptr, out_slots_ptr, num_requested, num_items, BLOCK
+    )
 
 
 @triton.jit
