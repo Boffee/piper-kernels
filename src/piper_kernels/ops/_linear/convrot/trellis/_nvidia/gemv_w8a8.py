@@ -36,26 +36,119 @@ def _store_w8a8_row(
     m_idx: gl.constexpr,
     m,
     n,
-    rn,
-    n_mask,
+    out_rn,
+    out_n_mask,
     pid_k,
     x_scale_ptr,
     r_sc,
     bias_val,
     out_ptr,
+    rows_per_warp: gl.constexpr,
+    warps_k: gl.constexpr,
+    red_layout: gl.constexpr,
     is_splitk: gl.constexpr,
     has_bias: gl.constexpr,
 ):
     acc_1d = gl.sum(acc_2d, axis=1)
+    if warps_k > 1:
+        acc_red = gl.convert_layout(gl.reshape(acc_1d, (warps_k, rows_per_warp)), red_layout)
+        acc_out = gl.sum(acc_red, axis=0)
+    else:
+        acc_out = acc_1d
     if is_splitk:
-        partial_base = (pid_k.to(gl.int64) * m + m_idx) * n + rn.to(gl.int64)
-        gl.store(out_ptr + partial_base, acc_1d, mask=n_mask)
+        partial_base = (pid_k.to(gl.int64) * m + m_idx) * n + out_rn.to(gl.int64)
+        gl.store(out_ptr + partial_base, acc_out, mask=out_n_mask)
     else:
         a_sc = gl.load(x_scale_ptr + m_idx)
-        row_scaled = acc_1d.to(gl.float32) * a_sc
+        row_scaled = acc_out.to(gl.float32) * a_sc
         out = gl.fma(row_scaled, r_sc, bias_val) if has_bias else (row_scaled * r_sc)
-        out_row = gl.full((), m_idx, gl.int64) * n + rn.to(gl.int64)
-        gl.store(out_ptr + out_row, out.to(out_ptr.dtype.element_ty), mask=n_mask)
+        out_row = gl.full((), m_idx, gl.int64) * n + out_rn.to(gl.int64)
+        gl.store(out_ptr + out_row, out.to(out_ptr.dtype.element_ty), mask=out_n_mask)
+
+
+@gluon.jit
+def _accumulate_w8a8_warps_k(
+    acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+    bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+    row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32,
+    eff_step_bits, zero_b,
+    warp_id, b_start, b_end, k_u32_stride,
+    block_size: gl.constexpr,
+    block_m: gl.constexpr,
+    warps_k: gl.constexpr,
+    use_unified_bs256: gl.constexpr,
+    has_rem: gl.constexpr,
+):  # fmt: skip
+    """Partition ``[b_start, b_end)`` contiguously across ``warps_k`` warps inside one CTA."""
+    block_u32: gl.constexpr = block_size // 4
+    cta_blks = b_end - b_start
+    q = cta_blks // warps_k
+    z32 = gl.full((), 0, gl.int32)
+    if has_rem:
+        rem = cta_blks % warps_k
+        s_start = gl.where(q > 0, 0, 1)
+        s_end = gl.where(rem != 0, 2, 1)
+        for s in range(s_start, s_end):
+            is_main = s == 0
+            w_active = (warp_id >= 0) if is_main else (warp_id < rem)
+            blk_off = (
+                b_start + warp_id * q
+                if is_main
+                else (b_start + warps_k * q + gl.where(w_active, warp_id, 0))
+            )
+            n_blks = q if is_main else gl.full((), 1, gl.int32)
+            s1d = row_safe_1d & w_active
+            s2d = s1d[:, None]
+            wb_s = gl.where(s2d, row_wb + blk_off[:, None] * wpb, 0)
+            wpb_s = gl.where(s2d, wpb, 0)
+            bscale_s = row_bscale_base + gl.where(s1d, blk_off.to(gl.int64), 0)
+            x_base = (gl.where(w_active, blk_off, 0).to(gl.int64) * block_u32)[:, None]
+            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = dp4a_w8a8_gemv_accumulate(
+                acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+                bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+                bscale_s, wb_s, wpb_s, s1d, s2d, g_u32,
+                eff_step_bits, zero_b,
+                x_base,
+                x_base + k_u32_stride,
+                x_base + 2 * k_u32_stride,
+                x_base + 3 * k_u32_stride,
+                x_base + 4 * k_u32_stride,
+                x_base + 5 * k_u32_stride,
+                x_base + 6 * k_u32_stride,
+                x_base + 7 * k_u32_stride,
+                z32, n_blks,
+                block_size=block_size,
+                block_m=block_m,
+                single_warp=False,
+                unified_bs256=use_unified_bs256,
+                ping_pong_bs256=use_unified_bs256,
+            )  # fmt: skip
+        return acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7
+
+    blk_off = b_start + warp_id * q
+    wb_s = gl.where(row_safe_2d, row_wb + blk_off[:, None] * wpb, 0)
+    bscale_s = row_bscale_base + gl.where(row_safe_1d, blk_off.to(gl.int64), 0)
+    x_base = (blk_off.to(gl.int64) * block_u32)[:, None]
+    return dp4a_w8a8_gemv_accumulate(
+        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+        bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+        bscale_s, wb_s, wpb, row_safe_1d, row_safe_2d, g_u32,
+        eff_step_bits, zero_b,
+        x_base,
+        x_base + k_u32_stride,
+        x_base + 2 * k_u32_stride,
+        x_base + 3 * k_u32_stride,
+        x_base + 4 * k_u32_stride,
+        x_base + 5 * k_u32_stride,
+        x_base + 6 * k_u32_stride,
+        x_base + 7 * k_u32_stride,
+        z32, q,
+        block_size=block_size,
+        block_m=block_m,
+        single_warp=False,
+        unified_bs256=use_unified_bs256,
+        ping_pong_bs256=use_unified_bs256,
+    )  # fmt: skip
 
 
 @gluon.jit
@@ -84,38 +177,49 @@ def _run_w8a8_gemv_tile(
     num_warps_cfg: gl.constexpr,
     has_bias: gl.constexpr,
     is_splitk: gl.constexpr,
+    warps_k: gl.constexpr = 1,
+    has_rem: gl.constexpr = False,
 ):
-    """Shared SM80+ zero-SMEM ``dp4a`` W8A8 tile accumulate and epilogue store."""
+    """Shared SM80+ Gluon ``dp4a`` W8A8 tile accumulate (with optional intra-CTA ``warps_k``)."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
     gl.static_assert(block_k == 128)
     gl.static_assert((block_m >= 1) & (block_m <= 8))
+    gl.static_assert((warps_k == 1) | (num_warps_cfg == warps_k))
 
     block_u32: gl.constexpr = block_size // 4
     k_u32: gl.constexpr = 32
-    block_n: gl.constexpr = rows_per_warp * num_warps_cfg
+    total_rows_cta: gl.constexpr = rows_per_warp * num_warps_cfg
+    block_n: gl.constexpr = rows_per_warp if warps_k > 1 else total_rows_cta
+    use_unified_bs256: gl.constexpr = (block_size == 256) and (num_warps_cfg > 1)
 
     b_layout: gl.constexpr = gl.BlockedLayout(
         [rows_per_warp, 1], [1, k_u32], [num_warps_cfg, 1], [1, 0]
     )
+    red_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, k_u32], [num_warps_cfg, 1], [1, 0])
+    row_layout: gl.constexpr = gl.SliceLayout(1, b_layout)
+    out_layout: gl.constexpr = gl.SliceLayout(0, red_layout) if warps_k > 1 else row_layout
     g_u32 = gl.arange(0, k_u32, layout=gl.SliceLayout(0, b_layout))
 
-    acc0 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout)
-    acc1 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout) if block_m >= 2 else acc0
-    acc2 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout) if block_m >= 3 else acc0
-    acc3 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout) if block_m >= 4 else acc0
-    acc4 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout) if block_m >= 5 else acc0
-    acc5 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout) if block_m >= 6 else acc0
-    acc6 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout) if block_m >= 7 else acc0
-    acc7 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout) if block_m >= 8 else acc0
+    acc0 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout)
+    acc1 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 2 else acc0
+    acc2 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 3 else acc0
+    acc3 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 4 else acc0
+    acc4 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 5 else acc0
+    acc5 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 6 else acc0
+    acc6 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 7 else acc0
+    acc7 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 8 else acc0
 
-    rn = local_pid_n * block_n + gl.arange(0, block_n, layout=gl.SliceLayout(1, b_layout))
+    flat_id = gl.arange(0, total_rows_cta, layout=row_layout)
+    warp_id = flat_id // rows_per_warp
+    local_r = flat_id % rows_per_warp if warps_k > 1 else flat_id
+    rn = local_pid_n * block_n + local_r
     n_mask = rn < n
 
     if b_start < b_end:
         rn_safe = gl.minimum(rn, n - 1)
         bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32))
         row_bscale_base = rn_safe.to(gl.int64) * blocks_per_row
-        zero_b = gl.zeros([block_n, k_u32], gl.uint32, layout=b_layout)
+        zero_b = gl.zeros([total_rows_cta, k_u32], gl.uint32, layout=b_layout)
         k_u32_stride = blocks_per_row.to(gl.int64) * block_u32
 
         eff_step_bits, row_safe_1d, row_safe_2d, row_wb, wpb = gluon_decode_row_bounds(
@@ -127,28 +231,46 @@ def _run_w8a8_gemv_tile(
             block_size=block_size,
         )
 
-        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = dp4a_w8a8_gemv_accumulate(
-            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
-            bs_u32_ptr, b_scale_ptr, x_u32_ptr,
-            row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32,
-            eff_step_bits, zero_b,
-            0, k_u32_stride, 2 * k_u32_stride, 3 * k_u32_stride,
-            4 * k_u32_stride, 5 * k_u32_stride, 6 * k_u32_stride, 7 * k_u32_stride,
-            b_start, b_end,
-            block_size=block_size,
-            block_m=block_m,
-            single_warp=(num_warps_cfg == 1),
-        )  # fmt: skip
+        if warps_k == 1:
+            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = dp4a_w8a8_gemv_accumulate(
+                acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+                bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+                row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32,
+                eff_step_bits, zero_b,
+                0, k_u32_stride, 2 * k_u32_stride, 3 * k_u32_stride,
+                4 * k_u32_stride, 5 * k_u32_stride, 6 * k_u32_stride, 7 * k_u32_stride,
+                b_start, b_end,
+                block_size=block_size,
+                block_m=block_m,
+                single_warp=(num_warps_cfg == 1),
+                unified_bs256=use_unified_bs256,
+                ping_pong_bs256=use_unified_bs256,
+            )  # fmt: skip
+        else:
+            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _accumulate_w8a8_warps_k(
+                acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+                bs_u32_ptr, b_scale_ptr, x_u32_ptr,
+                row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32,
+                eff_step_bits, zero_b,
+                warp_id, b_start, b_end, k_u32_stride,
+                block_size=block_size,
+                block_m=block_m,
+                warps_k=warps_k,
+                use_unified_bs256=use_unified_bs256,
+                has_rem=has_rem,
+            )  # fmt: skip
 
+    out_rn = local_pid_n * block_n + gl.arange(0, block_n, layout=out_layout) if warps_k > 1 else rn
+    out_n_mask = out_rn < n
     r_sc = (
-        gl.full([block_n], 1.0, gl.float32, layout=gl.SliceLayout(1, b_layout))
+        gl.full([block_n], 1.0, gl.float32, layout=out_layout)
         if is_splitk
-        else gl.load(r_scale_ptr + rn, mask=n_mask, other=0.0).to(gl.float32)
+        else gl.load(r_scale_ptr + out_rn, mask=out_n_mask, other=0.0).to(gl.float32)
     )
     bias_val = (
-        gl.load(bias_ptr + rn, mask=n_mask & has_bias_active, other=0.0).to(gl.float32)
+        gl.load(bias_ptr + out_rn, mask=out_n_mask & has_bias_active, other=0.0).to(gl.float32)
         if (has_bias and not is_splitk)
-        else gl.zeros([block_n], gl.float32, layout=gl.SliceLayout(1, b_layout))
+        else gl.zeros([block_n], gl.float32, layout=out_layout)
     )
     for mi in gl.static_range(block_m):
         acc_i = (
@@ -156,8 +278,8 @@ def _run_w8a8_gemv_tile(
             acc4 if mi == 4 else acc5 if mi == 5 else acc6 if mi == 6 else acc7
         )  # fmt: skip
         _store_w8a8_row(
-            acc_i, mi, m, n, rn, n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr,
-            is_splitk, has_bias,
+            acc_i, mi, m, n, out_rn, out_n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr,
+            rows_per_warp, warps_k, red_layout, is_splitk, has_bias,
         )  # fmt: skip
 
 
@@ -191,8 +313,10 @@ def trellis_dp4a_w8a8_gemv_kernel(
     num_warps_cfg: gl.constexpr,
     has_bias: gl.constexpr,
     is_splitk: gl.constexpr,
+    warps_k: gl.constexpr = 1,
+    has_rem: gl.constexpr = False,
 ):
-    """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for Trellis v4."""
+    """Fused SM80+ Gluon ``dp4a`` W8A8 Split-K / intra-CTA ``warps_k`` GEMV for Trellis v4."""
     pid_n = gl.program_id(0)
     pid_k = gl.program_id(1) if is_splitk else 0
     b_per_split = (blocks_per_row + split_k - 1) // split_k if is_splitk else blocks_per_row
@@ -223,7 +347,19 @@ def trellis_dp4a_w8a8_gemv_kernel(
         num_warps_cfg=num_warps_cfg,
         has_bias=has_bias,
         is_splitk=is_splitk,
+        warps_k=warps_k,
+        has_rem=has_rem,
     )
+
+
+def gemv_has_rem(blocks_per_row: int, split_k: int, warps_k: int) -> bool:
+    """Return True when intra-CTA ``warps_k`` splits need the remainder block pass."""
+    if warps_k <= 1:
+        return False
+    if split_k <= 1:
+        return blocks_per_row % warps_k != 0
+    b_per_split = triton.cdiv(blocks_per_row, split_k)
+    return (b_per_split % warps_k != 0) or (blocks_per_row % warps_k != 0)
 
 
 def launch_w8a8_gemv(
@@ -239,7 +375,7 @@ def launch_w8a8_gemv(
     block_size: int,
     schedule: NvidiaW8A8GemvSchedule,
 ) -> bool:
-    """Launch SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV when aligned; return False to fall back."""
+    """Launch SM80+ Gluon ``dp4a`` W8A8 GEMV when aligned; return False to fall back."""
     if (
         input_qdata.data_ptr() % 4 != 0
         or bitstreams.data_ptr() % 4 != 0
@@ -254,6 +390,7 @@ def launch_w8a8_gemv(
 
     is_splitk = schedule.split_k > 1
     has_bias = bias is not None
+    has_rem = gemv_has_rem(blocks_per_row, schedule.split_k, schedule.warps_k)
     bias_arg = bias if bias is not None else output
     n_tiles = triton.cdiv(n, schedule.block_n)
     grid: tuple[int, ...] = (n_tiles, schedule.split_k) if is_splitk else (n_tiles,)
@@ -289,6 +426,8 @@ def launch_w8a8_gemv(
             num_warps_cfg=schedule.num_warps,
             has_bias=False if is_splitk else has_bias,
             is_splitk=is_splitk,
+            warps_k=schedule.warps_k,
+            has_rem=has_rem,
             **launch_opts,
         )
         if partial is not None:
@@ -313,9 +452,10 @@ def compile_w8a8_gemv(
     block_size: int,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
+    has_rem: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV kernel offline."""
+    """Compile the SM80+ Gluon ``dp4a`` W8A8 GEMV kernel offline."""
     if input_dtype not in TRITON_FLOAT_POINTER_TYPES:
         raise ValueError(f"Unsupported SM80+ W8A8 GEMV input dtype: {input_dtype}")
     if bias_dtype is not None and bias_dtype not in TRITON_FLOAT_POINTER_TYPES:
@@ -348,6 +488,8 @@ def compile_w8a8_gemv(
         "num_warps_cfg": schedule.num_warps,
         "has_bias": False if is_splitk else has_bias,
         "is_splitk": is_splitk,
+        "warps_k": schedule.warps_k,
+        "has_rem": has_rem if schedule.warps_k > 1 else False,
     }
     attrs = {
         (trellis_dp4a_w8a8_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
@@ -524,10 +666,13 @@ def trellis_dp4a_w8a8_multi_gemv_kernel(
     rows_per_warp: gl.constexpr,
     num_warps_cfg: gl.constexpr,
     bias_mask: gl.constexpr,
+    warps_k: gl.constexpr = 1,
+    has_rem: gl.constexpr = False,
 ):
-    """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV across 2..4 sibling Trellis weights."""
+    """Fused SM80+ Gluon ``dp4a`` W8A8 GEMV across 2..4 sibling Trellis weights."""
     gl.static_assert((num_projs >= 2) & (num_projs <= 4))
-    block_n: gl.constexpr = rows_per_warp * num_warps_cfg
+    gl.static_assert((warps_k == 1) | (num_warps_cfg == warps_k))
+    block_n: gl.constexpr = rows_per_warp if warps_k > 1 else rows_per_warp * num_warps_cfg
 
     (
         local_pid_n,
@@ -603,6 +748,8 @@ def trellis_dp4a_w8a8_multi_gemv_kernel(
         num_warps_cfg=num_warps_cfg,
         has_bias=(bias_mask != 0),
         is_splitk=False,
+        warps_k=warps_k,
+        has_rem=has_rem,
     )
 
 
@@ -626,7 +773,7 @@ def launch_w8a8_multi_gemv(
     *,
     schedule: NvidiaW8A8GemvSchedule,
 ) -> bool:
-    """Launch SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV across 2..4 aligned siblings."""
+    """Launch SM80+ Gluon ``dp4a`` W8A8 GEMV across 2..4 aligned siblings."""
     if (
         schedule.split_k != 1
         or input_qdata.data_ptr() % 4 != 0
@@ -636,6 +783,7 @@ def launch_w8a8_multi_gemv(
     ):
         return False
 
+    has_rem = gemv_has_rem(slots.blocks_per_row, 1, schedule.warps_k)
     total_tiles = sum(triton.cdiv(n, schedule.block_n) for n in slots.ns[: slots.num_projs])
     launch_opts = gluon_w8a8_launch_opts(
         schedule.num_warps,
@@ -669,6 +817,8 @@ def launch_w8a8_multi_gemv(
             rows_per_warp=schedule.rows_per_warp,
             num_warps_cfg=schedule.num_warps,
             bias_mask=slots.bias_mask,
+            warps_k=schedule.warps_k,
+            has_rem=has_rem,
             **launch_opts,
         )
     return True
@@ -682,6 +832,7 @@ def compile_w8a8_multi_gemv(
     block_size: int,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
+    has_rem: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ multi-projection Gluon ``dp4a`` W8A8 GEMV kernel offline."""
@@ -711,6 +862,8 @@ def compile_w8a8_multi_gemv(
         "rows_per_warp": schedule.rows_per_warp,
         "num_warps_cfg": schedule.num_warps,
         "bias_mask": bias_mask,
+        "warps_k": schedule.warps_k,
+        "has_rem": has_rem if schedule.warps_k > 1 else False,
     }
     attrs = {
         (trellis_dp4a_w8a8_multi_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
@@ -736,6 +889,7 @@ def compile_w8a8_multi_gemv(
 __all__ = [
     "compile_w8a8_gemv",
     "compile_w8a8_multi_gemv",
+    "gemv_has_rem",
     "launch_w8a8_gemv",
     "launch_w8a8_multi_gemv",
     "trellis_dp4a_w8a8_gemv_kernel",
