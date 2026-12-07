@@ -22,6 +22,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from .policy import next_power_of_2, select_schedule
 
+_MAX_GRID_Y = 65535
 _CACHED_TARGETS: dict[int, AcceleratorTarget] = {}
 
 
@@ -85,6 +86,7 @@ def _run_qk_head_tokens(
     page_tokens_i64,
     norm_eps,
     norm_weight_offset,
+    tokens_per_cta,
     stride_src_b,
     stride_src_s,
     stride_src_h,
@@ -107,7 +109,7 @@ def _run_qk_head_tokens(
     PAGED: tl.constexpr,
     HALF_ROPE_PAD: tl.constexpr,
     PASS_PAD: tl.constexpr,
-    TOKENS_PER_CTA: tl.constexpr,
+    SINGLE_TOKEN: tl.constexpr,
 ):
     """Apply optional RMSNorm + split-half RoPE + optional scatter for one Q or K head."""
     head_dim_i64 = _as_i64(head_dim)
@@ -115,16 +117,15 @@ def _run_qk_head_tokens(
     out_dtype = out_ptr.dtype.element_ty if WRITE_OUT else cache_ptr.dtype.element_ty
 
     half_rope = rope_dim // 2
-    r_offs = tl.arange(0, HALF_ROPE_PAD)
-    r_mask = r_offs < half_rope
-    r_lo = r_offs.to(tl.int64)
-    r_hi = (half_rope + r_offs).to(tl.int64)
+    r_lo = tl.arange(0, HALF_ROPE_PAD)
+    r_mask = r_lo < half_rope
+    r_hi = half_rope + r_lo
 
     if HAS_PASS:
         pass_len = head_dim - rope_dim
         p_offs = tl.arange(0, PASS_PAD)
         p_mask = p_offs < pass_len
-        p_d = (rope_dim + p_offs).to(tl.int64)
+        p_d = rope_dim + p_offs
 
     if HAS_NORM:
         w_lo = (
@@ -139,86 +140,84 @@ def _run_qk_head_tokens(
                 + norm_weight_offset
             )
 
-    for t in tl.static_range(TOKENS_PER_CTA):
+    n_iters = 1 if SINGLE_TOKEN else tl.minimum(tokens_per_cta, total_tokens - tok_base)
+    for t in tl.range(0, n_iters, loop_unroll_factor=1):
         tok_idx = tok_base + t
-        if tok_idx < total_tokens:
-            b_i64 = _as_i64(tok_idx // seq_len)
-            s_i64 = _as_i64(tok_idx % seq_len)
+        b_i64 = _as_i64(tok_idx // seq_len)
+        s_i64 = _as_i64(tok_idx % seq_len)
 
-            if WRITE_CACHE:
-                valid_slot, c_idx0, c_idx1 = _resolve_cache_slot(
-                    slot_ptr,
-                    b_i64,
-                    s_i64,
-                    stride_slotb,
-                    stride_slots,
-                    total_cache_slots_i64,
-                    page_tokens_i64,
-                    PAGED=PAGED,
-                )
+        if WRITE_CACHE:
+            valid_slot, c_idx0, c_idx1 = _resolve_cache_slot(
+                slot_ptr,
+                b_i64,
+                s_i64,
+                stride_slotb,
+                stride_slots,
+                total_cache_slots_i64,
+                page_tokens_i64,
+                PAGED=PAGED,
+            )
+        else:
+            valid_slot = False
+            c_idx0 = _as_i64(0)
+            c_idx1 = _as_i64(0)
+
+        need_work = True if WRITE_OUT else valid_slot
+        if need_work:
+            src_base = src_ptr + b_i64 * stride_src_b + s_i64 * stride_src_s + h_i64 * stride_src_h
+            x_lo = tl.load(src_base + r_lo, mask=r_mask, other=0.0).to(tl.float32)
+            x_hi = tl.load(src_base + r_hi, mask=r_mask, other=0.0).to(tl.float32)
+            if HAS_PASS:
+                x_pass = tl.load(src_base + p_d, mask=p_mask, other=0.0).to(tl.float32)
+
+            if HAS_NORM:
+                sq = tl.sum(x_lo * x_lo + x_hi * x_hi, axis=0)
+                if HAS_PASS:
+                    sq += tl.sum(x_pass * x_pass, axis=0)
+                inv_rms = tl.rsqrt(sq * inv_head_dim + norm_eps)
+                x_lo = (x_lo * inv_rms) * w_lo
+                x_hi = (x_hi * inv_rms) * w_hi
+                if HAS_PASS:
+                    x_pass = (x_pass * inv_rms) * w_pass
+
+            if USE_POSITIONS:
+                pos = tl.load(pos_ptr + b_i64 * stride_pb + s_i64 * stride_ps).to(tl.int64)
+                valid_pos = (pos >= 0) & (pos < max_pos_i64)
+                safe_pos = tl.where(valid_pos, pos, 0)
+                c_base = cos_ptr + safe_pos * stride_cs
+                s_base = sin_ptr + safe_pos * stride_ss
+                cs_mask = r_mask & valid_pos
             else:
-                valid_slot = False
-                c_idx0 = _as_i64(0)
-                c_idx1 = _as_i64(0)
+                c_base = cos_ptr + b_i64 * stride_cb + s_i64 * stride_cs
+                s_base = sin_ptr + b_i64 * stride_sb + s_i64 * stride_ss
+                cs_mask = r_mask
 
-            need_work = True if WRITE_OUT else valid_slot
-            if need_work:
-                src_base = (
-                    src_ptr + b_i64 * stride_src_b + s_i64 * stride_src_s + h_i64 * stride_src_h
-                )
-                x_lo = tl.load(src_base + r_lo, mask=r_mask, other=0.0).to(tl.float32)
-                x_hi = tl.load(src_base + r_hi, mask=r_mask, other=0.0).to(tl.float32)
+            c_lo = tl.load(c_base + r_lo, mask=cs_mask, other=1.0).to(tl.float32)
+            c_hi = tl.load(c_base + r_hi, mask=cs_mask, other=1.0).to(tl.float32)
+            s_lo = tl.load(s_base + r_lo, mask=cs_mask, other=0.0).to(tl.float32)
+            s_hi = tl.load(s_base + r_hi, mask=cs_mask, other=0.0).to(tl.float32)
+
+            out_lo = (x_lo * c_lo - x_hi * s_lo).to(out_dtype)
+            out_hi = (x_hi * c_hi + x_lo * s_hi).to(out_dtype)
+            if HAS_PASS:
+                out_pass = x_pass.to(out_dtype)
+
+            if WRITE_OUT:
+                out_base = out_ptr + (_as_i64(tok_idx) * out_heads_i64 + h_i64) * head_dim_i64
+                tl.store(out_base + r_lo, out_lo, mask=r_mask)
+                tl.store(out_base + r_hi, out_hi, mask=r_mask)
                 if HAS_PASS:
-                    x_pass = tl.load(src_base + p_d, mask=p_mask, other=0.0).to(tl.float32)
+                    tl.store(out_base + p_d, out_pass, mask=p_mask)
 
-                if HAS_NORM:
-                    sq = tl.sum(tl.where(r_mask, x_lo * x_lo + x_hi * x_hi, 0.0), axis=0)
+            if WRITE_CACHE:  # noqa: SIM102 - keep constexpr guard outer for Triton
+                if valid_slot:
+                    cache_base = (
+                        cache_ptr + c_idx0 * stride_c0 + c_idx1 * stride_c1 + h_i64 * stride_c2
+                    )
+                    tl.store(cache_base + r_lo, out_lo, mask=r_mask)
+                    tl.store(cache_base + r_hi, out_hi, mask=r_mask)
                     if HAS_PASS:
-                        sq += tl.sum(tl.where(p_mask, x_pass * x_pass, 0.0), axis=0)
-                    inv_rms = tl.rsqrt(sq * inv_head_dim + norm_eps)
-                    x_lo = (x_lo * inv_rms) * w_lo
-                    x_hi = (x_hi * inv_rms) * w_hi
-                    if HAS_PASS:
-                        x_pass = (x_pass * inv_rms) * w_pass
-
-                if USE_POSITIONS:
-                    pos = tl.load(pos_ptr + b_i64 * stride_pb + s_i64 * stride_ps).to(tl.int64)
-                    valid_pos = (pos >= 0) & (pos < max_pos_i64)
-                    safe_pos = tl.where(valid_pos, pos, 0)
-                    c_base = cos_ptr + safe_pos * stride_cs
-                    s_base = sin_ptr + safe_pos * stride_ss
-                    cs_mask = r_mask & valid_pos
-                else:
-                    c_base = cos_ptr + b_i64 * stride_cb + s_i64 * stride_cs
-                    s_base = sin_ptr + b_i64 * stride_sb + s_i64 * stride_ss
-                    cs_mask = r_mask
-
-                c_lo = tl.load(c_base + r_lo, mask=cs_mask, other=1.0).to(tl.float32)
-                c_hi = tl.load(c_base + r_hi, mask=cs_mask, other=1.0).to(tl.float32)
-                s_lo = tl.load(s_base + r_lo, mask=cs_mask, other=0.0).to(tl.float32)
-                s_hi = tl.load(s_base + r_hi, mask=cs_mask, other=0.0).to(tl.float32)
-
-                out_lo = (x_lo * c_lo - x_hi * s_lo).to(out_dtype)
-                out_hi = (x_hi * c_hi + x_lo * s_hi).to(out_dtype)
-                if HAS_PASS:
-                    out_pass = x_pass.to(out_dtype)
-
-                if WRITE_OUT:
-                    out_base = out_ptr + (_as_i64(tok_idx) * out_heads_i64 + h_i64) * head_dim_i64
-                    tl.store(out_base + r_lo, out_lo, mask=r_mask)
-                    tl.store(out_base + r_hi, out_hi, mask=r_mask)
-                    if HAS_PASS:
-                        tl.store(out_base + p_d, out_pass, mask=p_mask)
-
-                if WRITE_CACHE:  # noqa: SIM102 - keep constexpr guard outer for Triton
-                    if valid_slot:
-                        cache_base = (
-                            cache_ptr + c_idx0 * stride_c0 + c_idx1 * stride_c1 + h_i64 * stride_c2
-                        )
-                        tl.store(cache_base + r_lo, out_lo, mask=r_mask)
-                        tl.store(cache_base + r_hi, out_hi, mask=r_mask)
-                        if HAS_PASS:
-                            tl.store(cache_base + p_d, out_pass, mask=p_mask)
+                        tl.store(cache_base + p_d, out_pass, mask=p_mask)
 
 
 @triton.jit(
@@ -227,34 +226,14 @@ def _run_qk_head_tokens(
         "total_tokens",
         "num_q_heads",
         "num_kv_heads",
-        "head_dim",
-        "rope_dim",
         "max_pos",
         "total_cache_slots",
         "page_tokens",
         "norm_eps",
         "norm_weight_offset",
-        "stride_qb",
-        "stride_qs",
-        "stride_qh",
-        "stride_kb",
-        "stride_ks",
-        "stride_kh",
-        "stride_vb",
-        "stride_vs",
-        "stride_vh",
-        "stride_cb",
-        "stride_cs",
-        "stride_sb",
-        "stride_ss",
+        "tokens_per_cta",
         "stride_pb",
         "stride_ps",
-        "stride_kc0",
-        "stride_kc1",
-        "stride_kc2",
-        "stride_vc0",
-        "stride_vc1",
-        "stride_vc2",
         "stride_slotb",
         "stride_slots",
     ]
@@ -284,6 +263,7 @@ def _prepare_attention_qkv_kernel(
     page_tokens,
     norm_eps,
     norm_weight_offset,
+    tokens_per_cta,
     stride_qb,
     stride_qs,
     stride_qh,
@@ -319,13 +299,14 @@ def _prepare_attention_qkv_kernel(
     BLOCK_D: tl.constexpr,
     HALF_ROPE_PAD: tl.constexpr,
     PASS_PAD: tl.constexpr,
-    TOKENS_PER_CTA: tl.constexpr,
+    SINGLE_TOKEN: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
     """Single-launch QK-Norm + split-half RoPE + flat/paged KV-cache scatter kernel."""
-    pid_tok = tl.program_id(0)
-    pid_h = tl.program_id(1)
-    tok_base = pid_tok * TOKENS_PER_CTA
+    # Head-first (pid_0 = head, pid_1 = token) streams contiguous heads per token on [B, S, H, D].
+    pid_h = tl.program_id(0)
+    pid_tok = tl.program_id(1)
+    tok_base = pid_tok if SINGLE_TOKEN else pid_tok * tokens_per_cta
     max_pos_i64 = _as_i64(max_pos)
     total_cache_slots_i64 = _as_i64(total_cache_slots)
     page_tokens_i64 = _as_i64(page_tokens)
@@ -357,6 +338,7 @@ def _prepare_attention_qkv_kernel(
             page_tokens_i64,
             norm_eps,
             norm_weight_offset,
+            tokens_per_cta,
             stride_qb,
             stride_qs,
             stride_qh,
@@ -379,7 +361,7 @@ def _prepare_attention_qkv_kernel(
             PAGED=False,
             HALF_ROPE_PAD=HALF_ROPE_PAD,
             PASS_PAD=PASS_PAD,
-            TOKENS_PER_CTA=TOKENS_PER_CTA,
+            SINGLE_TOKEN=SINGLE_TOKEN,
         )
     elif HAS_KEY:
         if pid_h < num_q_heads + num_kv_heads:
@@ -404,6 +386,7 @@ def _prepare_attention_qkv_kernel(
                 page_tokens_i64,
                 norm_eps,
                 norm_weight_offset,
+                tokens_per_cta,
                 stride_kb,
                 stride_ks,
                 stride_kh,
@@ -426,42 +409,38 @@ def _prepare_attention_qkv_kernel(
                 PAGED=PAGED,
                 HALF_ROPE_PAD=HALF_ROPE_PAD,
                 PASS_PAD=PASS_PAD,
-                TOKENS_PER_CTA=TOKENS_PER_CTA,
+                SINGLE_TOKEN=SINGLE_TOKEN,
             )
         elif HAS_VALUE_CACHE:
             kv_h = _as_i64(pid_h - num_q_heads - num_kv_heads)
             d_offs = tl.arange(0, BLOCK_D)
             d_mask = d_offs < head_dim
-            d_i64 = d_offs.to(tl.int64)
 
-            for t in tl.static_range(TOKENS_PER_CTA):
+            n_iters = 1 if SINGLE_TOKEN else tl.minimum(tokens_per_cta, total_tokens - tok_base)
+            for t in tl.range(0, n_iters, loop_unroll_factor=1):
                 tok_idx = tok_base + t
-                if tok_idx < total_tokens:
-                    b_i64 = _as_i64(tok_idx // seq_len)
-                    s_i64 = _as_i64(tok_idx % seq_len)
-                    valid_slot, c_idx0, c_idx1 = _resolve_cache_slot(
-                        slot_ptr,
-                        b_i64,
-                        s_i64,
-                        stride_slotb,
-                        stride_slots,
-                        total_cache_slots_i64,
-                        page_tokens_i64,
-                        PAGED=PAGED,
+                b_i64 = _as_i64(tok_idx // seq_len)
+                s_i64 = _as_i64(tok_idx % seq_len)
+                valid_slot, c_idx0, c_idx1 = _resolve_cache_slot(
+                    slot_ptr,
+                    b_i64,
+                    s_i64,
+                    stride_slotb,
+                    stride_slots,
+                    total_cache_slots_i64,
+                    page_tokens_i64,
+                    PAGED=PAGED,
+                )
+                if valid_slot:
+                    v_src = v_ptr + b_i64 * stride_vb + s_i64 * stride_vs + kv_h * stride_vh
+                    v_dst = (
+                        v_cache_ptr + c_idx0 * stride_vc0 + c_idx1 * stride_vc1 + kv_h * stride_vc2
                     )
-                    if valid_slot:
-                        v_src = v_ptr + b_i64 * stride_vb + s_i64 * stride_vs + kv_h * stride_vh
-                        v_dst = (
-                            v_cache_ptr
-                            + c_idx0 * stride_vc0
-                            + c_idx1 * stride_vc1
-                            + kv_h * stride_vc2
-                        )
-                        tl.store(
-                            v_dst + d_i64,
-                            tl.load(v_src + d_i64, mask=d_mask, other=0.0),
-                            mask=d_mask,
-                        )
+                    tl.store(
+                        v_dst + d_offs,
+                        tl.load(v_src + d_offs, mask=d_mask, other=0.0),
+                        mask=d_mask,
+                    )
 
 
 def _batch_seq_strides(tensor: torch.Tensor) -> tuple[int, int]:
@@ -540,26 +519,37 @@ def launch_prepare_attention_qkv(
     if k_cache is not None and slot_indices is not None:
         page_tokens = k_cache.shape[1] if paged else 1
         total_cache_slots = k_cache.shape[0] * page_tokens if paged else k_cache.shape[1]
-        stride_kc0, stride_kc1, stride_kc2 = k_cache.stride(0), k_cache.stride(1), k_cache.stride(2)
+        stride_kc0 = 0 if (not paged and batch == 1) else k_cache.stride(0)
+        stride_kc1, stride_kc2 = k_cache.stride(1), k_cache.stride(2)
         stride_slotb, stride_slots = _batch_seq_strides(slot_indices)
     else:
         page_tokens = 1
         total_cache_slots = 0
         stride_kc0 = stride_kc1 = stride_kc2 = stride_slotb = stride_slots = 0
 
+    stride_qb = 0 if batch == 1 else query.stride(0)
     stride_kb, stride_ks, stride_kh = (
-        (key.stride(0), key.stride(1), key.stride(2)) if key is not None else (0, 0, 0)
+        (0 if batch == 1 else key.stride(0), key.stride(1), key.stride(2))
+        if key is not None
+        else (0, 0, 0)
     )
     stride_vb, stride_vs, stride_vh = (
-        (value.stride(0), value.stride(1), value.stride(2)) if value is not None else (0, 0, 0)
+        (0 if batch == 1 else value.stride(0), value.stride(1), value.stride(2))
+        if value is not None
+        else (0, 0, 0)
     )
     stride_vc0, stride_vc1, stride_vc2 = (
-        (v_cache.stride(0), v_cache.stride(1), v_cache.stride(2))
+        (
+            0 if (not paged and batch == 1) else v_cache.stride(0),
+            v_cache.stride(1),
+            v_cache.stride(2),
+        )
         if v_cache is not None
         else (0, 0, 0)
     )
 
-    grid = (triton.cdiv(total_tokens, sched.tokens_per_cta), total_heads)
+    tokens_per_cta = max(sched.tokens_per_cta, triton.cdiv(total_tokens, _MAX_GRID_Y))
+    grid = (total_heads, triton.cdiv(total_tokens, tokens_per_cta))
     pdl_opts: dict[str, object] = {"launch_pdl": True} if sched.use_pdl else {}
 
     with device_context(device):
@@ -588,7 +578,8 @@ def launch_prepare_attention_qkv(
             page_tokens,
             float(norm_eps),
             float(norm_weight_offset),
-            query.stride(0),
+            tokens_per_cta,
+            stride_qb,
             query.stride(1),
             query.stride(2),
             stride_kb,
@@ -623,7 +614,7 @@ def launch_prepare_attention_qkv(
             BLOCK_D=next_power_of_2(head_dim),
             HALF_ROPE_PAD=max(2, next_power_of_2(rope_dim // 2)),
             PASS_PAD=next_power_of_2(head_dim - rope_dim) if has_pass else 1,
-            TOKENS_PER_CTA=sched.tokens_per_cta,
+            SINGLE_TOKEN=(tokens_per_cta == 1),
             USE_PDL=sched.use_pdl,
             num_warps=sched.num_warps,
             **pdl_opts,

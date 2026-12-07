@@ -508,7 +508,7 @@ def _make_parity_caches(
             ),
             id="nonpow2-d192-r64-fp32",
         ),
-        # Large prefill exercising tokens_per_cta > 1 (cache-free return_k=True)
+        # Large prefill exercising multi-token CTA loop on NVIDIA (cache-free return_k=True)
         pytest.param(
             _ParityCase(
                 2,
@@ -528,6 +528,25 @@ def _make_parity_caches(
                 has_cache=False,
             ),
             id="prefill-512-tokens-per-cta",
+        ),
+        # Paged D=128 prefill exercising multi-token CTA loop + V scatter on NVIDIA
+        pytest.param(
+            _ParityCase(
+                1, 256, 32, 8, 128, 128, torch.bfloat16, 0.0, True, True, True, True, True, False
+            ),
+            id="prefill-256-d128-paged",
+        ),
+        # Maximum head_dim=1024 with partial RoPE=256 and paged KV
+        pytest.param(
+            _ParityCase(
+                1, 3, 4, 2, 1024, 256, torch.bfloat16, 1.0, True, True, True, True, True, True
+            ),
+            id="max-d1024-r256-paged",
+        ),
+        # Non-multiple-of-16 head_dim=10, rope_dim=6 (unspecialized alignment path)
+        pytest.param(
+            _ParityCase(2, 5, 4, 2, 10, 6, torch.bfloat16, 1.0, True, True, True, True, True, True),
+            id="unaligned-d10-r6-paged",
         ),
         # Minimum head_dim=2, rope_dim=2 corner
         pytest.param(
@@ -1054,3 +1073,125 @@ def test_gpu_integration_with_trellis_attention_decode() -> None:
             )
             assert attn_out.shape == (1, 1, 16, 256)
             assert torch.isfinite(attn_out).all()
+
+
+@_REQUIRE_GPU
+@pytest.mark.gpu
+def test_gpu_paged_page_tokens_variants_and_long_seq_grid_cap() -> None:
+    """Verify page_tokens=1/3/16 and seq_len > 65535 grid capping."""
+    device = torch.device("cuda")
+    torch.manual_seed(101)
+
+    with torch.inference_mode():
+        # Exercise page_tokens=1, 3 (non-pow2), and 16
+        batch, seq_len, q_heads, kv_heads, head_dim, rope_dim = 2, 7, 4, 2, 64, 32
+        q = torch.randn(batch, seq_len, q_heads, head_dim, dtype=torch.bfloat16, device=device)
+        k = torch.randn(batch, seq_len, kv_heads, head_dim, dtype=torch.bfloat16, device=device)
+        v = torch.randn_like(k)
+        qw = torch.randn(head_dim, dtype=torch.bfloat16, device=device) * 0.25
+        kw = torch.randn(head_dim, dtype=torch.bfloat16, device=device) * 0.25
+        cos, sin = _make_cos_sin((64, rope_dim), dtype=torch.float32, device=device, seed=102)
+        pos = torch.arange(batch * seq_len, device=device, dtype=torch.int32).reshape(
+            batch, seq_len
+        )
+
+        for page_tokens in (1, 3, 16):
+            num_pages = math.ceil((batch * seq_len * 2 + 4) / page_tokens) + 2
+            k_cache = torch.full(
+                (num_pages, page_tokens, kv_heads, head_dim),
+                9.5,
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            v_cache = torch.full_like(k_cache, -6.5)
+            k_ref, v_ref = k_cache.clone(), v_cache.clone()
+            slots = (
+                torch.arange(batch * seq_len, device=device, dtype=torch.int32) * 2 + 1
+            ).reshape(batch, seq_len)
+            slots[0, 2] = -1
+            slots[1, 5] = num_pages * page_tokens + 3
+
+            q_out = prepare_attention_qkv(
+                q,
+                k,
+                cos=cos,
+                sin=sin,
+                value=v,
+                q_norm_weight=qw,
+                k_norm_weight=kw,
+                norm_weight_offset=1.0,
+                positions=pos,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                slot_indices=slots,
+                paged=True,
+            )
+            q_ref = prepare_attention_qkv_reference(
+                q,
+                k,
+                cos=cos,
+                sin=sin,
+                value=v,
+                q_norm_weight=qw,
+                k_norm_weight=kw,
+                norm_weight_offset=1.0,
+                positions=pos,
+                k_cache=k_ref,
+                v_cache=v_ref,
+                slot_indices=slots,
+                paged=True,
+            )
+            torch.testing.assert_close(q_out, q_ref, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(k_cache, k_ref, atol=2e-2, rtol=2e-2)
+            assert torch.equal(v_cache, v_ref)
+
+        # Exercise seq_len > 65535 (CUDA/HIP gridDim.y cap) -> forces multi-token runtime loop
+        long_s = 65540
+        q_long = torch.randn(1, long_s, 2, 64, dtype=torch.bfloat16, device=device)
+        k_long = torch.randn(1, long_s, 1, 64, dtype=torch.bfloat16, device=device)
+        v_long = torch.randn_like(k_long)
+        cos_l, sin_l = _make_cos_sin((128, 32), dtype=torch.float32, device=device, seed=103)
+        pos_l = (torch.arange(long_s, device=device, dtype=torch.int32) % 128).unsqueeze(0)
+        k_cache_l = torch.zeros(1, long_s, 1, 64, dtype=torch.bfloat16, device=device)
+        v_cache_l = torch.zeros_like(k_cache_l)
+        slots_l = torch.arange(long_s, device=device, dtype=torch.int32).unsqueeze(0)
+
+        q_long_out = prepare_attention_qkv(
+            q_long,
+            k_long,
+            cos=cos_l,
+            sin=sin_l,
+            value=v_long,
+            q_norm_weight=qw,
+            k_norm_weight=kw,
+            norm_weight_offset=1.0,
+            positions=pos_l,
+            k_cache=k_cache_l,
+            v_cache=v_cache_l,
+            slot_indices=slots_l,
+        )
+        # Spot-check start, around 65535 boundary, and tail against reference
+        for sl in (slice(0, 16), slice(65530, 65540)):
+            k_sub_ref = torch.zeros(1, 16, 1, 64, dtype=torch.bfloat16, device=device)
+            v_sub_ref = torch.zeros_like(k_sub_ref)
+            sub_len = sl.stop - sl.start
+            sub_slots = torch.arange(sub_len, device=device, dtype=torch.int32).unsqueeze(0)
+            q_sub_ref = prepare_attention_qkv_reference(
+                q_long[:, sl],
+                k_long[:, sl],
+                cos=cos_l,
+                sin=sin_l,
+                value=v_long[:, sl],
+                q_norm_weight=qw,
+                k_norm_weight=kw,
+                norm_weight_offset=1.0,
+                positions=pos_l[:, sl],
+                k_cache=k_sub_ref,
+                v_cache=v_sub_ref,
+                slot_indices=sub_slots,
+            )
+            torch.testing.assert_close(q_long_out[:, sl], q_sub_ref, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(
+                k_cache_l[:, sl], k_sub_ref[:, :sub_len], atol=2e-2, rtol=2e-2
+            )
+            assert torch.equal(v_cache_l[:, sl], v_sub_ref[:, :sub_len])
