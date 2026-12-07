@@ -761,13 +761,13 @@ def test_gpu_trellis_kv_page_pool_offload_end_to_end(page_tokens: int) -> None:
         # Freeze all 12 pages one by one (exceeds VRAM resident=4, spills into pinned host RAM).
         for p in range(num_pages):
             k_page = torch.randn(
-                (1, kv_heads, page_tokens, head_dim),
+                (1, page_tokens, kv_heads, head_dim),
                 device=dev,
                 dtype=torch.bfloat16,
                 generator=gen,
             )
             v_page = torch.randn(
-                (1, kv_heads, page_tokens, head_dim),
+                (1, page_tokens, kv_heads, head_dim),
                 device=dev,
                 dtype=torch.bfloat16,
                 generator=gen,
@@ -789,7 +789,7 @@ def test_gpu_trellis_kv_page_pool_offload_end_to_end(page_tokens: int) -> None:
         cpu_gen = torch.Generator(device="cpu").manual_seed(999)
         for _ in range(8):
             q = torch.randn(
-                (1, q_heads, 1, head_dim), device=dev, dtype=torch.bfloat16, generator=gen
+                (1, 1, q_heads, head_dim), device=dev, dtype=torch.bfloat16, generator=gen
             )
             active_pages = torch.randperm(num_pages, generator=cpu_gen)[:5].to(
                 device=dev, dtype=torch.int32

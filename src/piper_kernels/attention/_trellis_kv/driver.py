@@ -176,7 +176,7 @@ def _encode_side(
     is_value: bool,
     plan: EncoderPlan,
 ) -> None:
-    num_new_pages, kv_heads, page_tokens, head_dim = raw.shape
+    num_new_pages, page_tokens, kv_heads, head_dim = raw.shape
     num_pool_pages = bitstreams.shape[0]
     dev = raw.device
 
@@ -203,8 +203,8 @@ def _encode_side(
             x_rms,
             w_pairs,
             _stride_if(raw, 0, num_new_pages > 1),
-            _stride_if(raw, 1, kv_heads > 1),
-            raw.stride(2),
+            _stride_if(raw, 2, kv_heads > 1),
+            raw.stride(1),
             total_tokens,
             num_pool_pages,
             kv_heads,
@@ -416,11 +416,11 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
     dev = query.device
     planner = _resolve_attention_planner(dev) if plan_attention is None else plan_attention
 
-    batch, q_heads, seq_q, head_dim = query.shape
+    batch, seq_q, q_heads, head_dim = query.shape
     num_pool_pages, kv_heads, page_tokens, _ = key_bitstreams.shape
 
-    final_out = torch.empty((batch, q_heads, seq_q, head_dim), dtype=query.dtype, device=dev)
-    final_lse = torch.empty((batch, q_heads, seq_q), dtype=torch.float32, device=dev)
+    final_out = torch.empty((batch, seq_q, q_heads, head_dim), dtype=query.dtype, device=dev)
+    final_lse = torch.empty((batch, seq_q, q_heads), dtype=torch.float32, device=dev)
     if batch == 0:
         return final_out, final_lse
 
@@ -433,7 +433,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
     )
     max_pages = int(page_table.shape[1]) if page_table is not None else num_pool_pages
     max_blocks = int(block_indices.shape[-1]) if block_indices is not None else 0
-    tail_cap = int(tail_key.shape[2]) if tail_key is not None else 0
+    tail_cap = int(tail_key.shape[1]) if tail_key is not None else 0
 
     has_frozen = (num_pool_pages > 0) and (max_pages > 0) and (not is_sparse or max_blocks > 0)
     has_tail = (
@@ -445,7 +445,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
         final_out.zero_()
         if sinks is not None:
             final_lse.copy_(
-                sinks.to(torch.float32).view(1, q_heads, 1).expand(batch, q_heads, seq_q)
+                sinks.to(torch.float32).view(1, 1, q_heads).expand(batch, seq_q, q_heads)
             )
         else:
             final_lse.fill_(-float("inf"))
@@ -603,8 +603,8 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 q_int8,
                 q_scale,
                 _stride_if(query, 0, batch > 1),
-                _stride_if(query, 1, q_heads > 1),
-                _stride_if(query, 2, seq_q > 1),
+                _stride_if(query, 2, q_heads > 1),
+                _stride_if(query, 1, seq_q > 1),
                 q_heads,
                 kv_heads,
                 seq_q,
@@ -632,10 +632,14 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 union_mask=dummy_i32,
                 union_cnt=dummy_i32,
                 bt_s0=_stride_if(block_indices, 0, batch > 1),
-                bt_s1=_stride_if(block_indices, 1, sparse_per_head and kv_heads > 1),
+                bt_s1=_stride_if(
+                    block_indices,
+                    2 if sparse_per_query_routes else 1,
+                    sparse_per_head and kv_heads > 1,
+                ),
                 bt_sq=_stride_if(
                     block_indices,
-                    2 if sparse_per_head else 1,
+                    1,
                     sparse_per_query_routes and seq_q > 1,
                 ),
                 nb_sb=_stride_if(num_blocks, 0, batch > 1),
@@ -787,14 +791,14 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 tail_out,
                 tail_lse,
                 _stride_if(query, 0, batch > 1),
-                _stride_if(query, 1, q_heads > 1),
-                _stride_if(query, 2, seq_q > 1),
+                _stride_if(query, 2, q_heads > 1),
+                _stride_if(query, 1, seq_q > 1),
                 _stride_if(tail_key, 0, batch > 1),
-                _stride_if(tail_key, 1, kv_heads > 1),
-                _stride_if(tail_key, 2, tail_cap > 1),
+                _stride_if(tail_key, 2, kv_heads > 1),
+                _stride_if(tail_key, 1, tail_cap > 1),
                 _stride_if(tail_value, 0, batch > 1),
-                _stride_if(tail_value, 1, kv_heads > 1),
-                _stride_if(tail_value, 2, tail_cap > 1),
+                _stride_if(tail_value, 2, kv_heads > 1),
+                _stride_if(tail_value, 1, tail_cap > 1),
                 seq_q,
                 tail_cap,
                 m_pad_tail,

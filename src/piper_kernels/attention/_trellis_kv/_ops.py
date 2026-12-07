@@ -94,7 +94,7 @@ def _validate_trellis_freeze_before_mutating(
     _require_tensors((("key", key), ("value", value), ("page_ids", page_ids)))
     if key.ndim != 4:
         raise ValueError(
-            f"key must have shape [num_new, kv_heads, page_tokens, head_dim], "
+            f"key must have shape [num_new, page_tokens, kv_heads, head_dim], "
             f"got {tuple(key.shape)}"
         )
     head_dim = key.shape[-1]
@@ -255,7 +255,7 @@ def freeze_trellis_kv_pages_(
     """Quantize and scatter finalized KV pages into ``TrellisKVPagePool`` slots.
 
     Args:
-        key: Unquantized keys of shape ``[num_new, kv_heads, page_tokens, head_dim]`` in
+        key: Unquantized keys of shape ``[num_new, page_tokens, kv_heads, head_dim]`` in
             ``float16`` or ``bfloat16`` on ``pool.device`` with contiguous head dimension.
         value: Unquantized values matching ``key`` in shape, dtype, and device.
         pool: Target ``TrellisKVPagePool`` whose four buffers are updated in place.
@@ -374,17 +374,17 @@ def _validate_sparse_blocks(  # noqa: PLR0912
         elif block_indices.ndim == 4:
             if (
                 block_indices.shape[0] != batch
-                or block_indices.shape[1] != kv_heads
-                or block_indices.shape[2] != seq_q
+                or block_indices.shape[1] != seq_q
+                or block_indices.shape[2] != kv_heads
             ):
                 raise ValueError(
                     "4-D per-query block_indices must have shape "
-                    f"[{batch}, {kv_heads}, {seq_q}, max_blocks], got {tuple(block_indices.shape)}"
+                    f"[{batch}, {seq_q}, {kv_heads}, max_blocks], got {tuple(block_indices.shape)}"
                 )
         else:
             raise ValueError(
                 "block_indices with 2-D num_blocks must have 3 dims [batch, seq_q, max_blocks] or "
-                f"4 dims [batch, kv_heads, seq_q, max_blocks], got {tuple(block_indices.shape)}"
+                f"4 dims [batch, seq_q, kv_heads, max_blocks], got {tuple(block_indices.shape)}"
             )
     else:
         raise ValueError(
@@ -441,7 +441,7 @@ def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
     _require_tensor(query, name="query")
     if query.ndim != 4:
         raise ValueError(
-            f"query must have 4 dims [batch, q_heads, seq_q, head_dim], got {tuple(query.shape)}"
+            f"query must have 4 dims [batch, seq_q, q_heads, head_dim], got {tuple(query.shape)}"
         )
     head_dim = query.shape[-1]
     _, kv_heads, _, key_bpw, value_bpw = _validate_trellis_pool_tensors(
@@ -454,7 +454,7 @@ def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
     )
     device = key_bitstreams.device
     batch = _validate_decode_query(query, device=device, kv_heads=kv_heads, head_dim=head_dim)
-    seq_q = query.shape[2]
+    seq_q = query.shape[1]
     _validate_page_table(page_table, device=device, batch=batch)
     _validate_sparse_blocks(
         block_indices,
@@ -483,7 +483,7 @@ def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
         kv_heads=kv_heads,
         head_dim=head_dim,
     )
-    _validate_sinks(sinks, device=device, q_heads=query.shape[1])
+    _validate_sinks(sinks, device=device, q_heads=query.shape[2])
 
     resolved_scale = (
         float(query.shape[-1]) ** -0.5
@@ -920,15 +920,17 @@ def trellis_attention_decode(  # noqa: PLR0913
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Attend grouped queries against a ``TrellisKVPagePool`` (dense paged or 4-token sparse).
 
-    Supports dense paged decode (via ``page_table`` and ``num_pages``), 4-token micro-block
-    sparse decode (shared-across-queries via ``block_indices`` ``[B, K]`` / ``[B, Hkv, K]``
-    and ``num_blocks`` ``[B]``, or per-query via ``block_indices`` ``[B, Q, K]`` /
-    ``[B, Hkv, Q, K]`` and ``num_blocks`` ``[B, Q]``, addressed physically when
+    Expects token-major ``query`` ``[B, Q, Hq, D]`` and returns ``output`` ``[B, Q, Hq, D]``
+    (plus natural-log FP32 ``lse`` ``[B, Q, Hq]`` when ``return_lse=True``). Supports dense
+    paged decode (via ``page_table`` and ``num_pages``), 4-token micro-block sparse decode
+    (shared-across-queries via ``block_indices`` ``[B, K]`` / ``[B, Hkv, K]`` and
+    ``num_blocks`` ``[B]``, or per-query via ``block_indices`` ``[B, Q, K]`` /
+    ``[B, Q, Hkv, K]`` and ``num_blocks`` ``[B, Q]``, addressed physically when
     ``page_table is None`` or logically through ``page_table``), optional logical-position
     ``query_offset`` (``int`` or ``int32[B]``) for causal/window masking inside selected
-    sparse blocks, an optional unfrozen BF16/FP16 live tail (``tail_key``, ``tail_value``,
-    ``tail_len``), causal/sliding windows, learned attention ``sinks`` (``[q_heads]``), and
-    natural-log FP32 ``lse`` output (``return_lse=True``).
+    sparse blocks, an optional unfrozen token-major BF16/FP16 live tail (``tail_key`` /
+    ``tail_value`` ``[B, T, Hkv, D]``, ``tail_len`` ``[B]``), causal/sliding windows, and
+    learned attention ``sinks`` (``[Hq]``).
     """
     if not isinstance(pool, TrellisKVPagePool):
         raise TypeError(f"pool must be a TrellisKVPagePool, got {type(pool).__name__}")

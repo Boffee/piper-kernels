@@ -14,7 +14,7 @@ oracles, not runtime fallbacks).
 |---|---|---|---|
 | `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, learned `sinks`, output `attn_gate`, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, heads, sequence, features]` | FP16, BF16 |
-| `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, q_heads, seq_q, features]`; paged pool (`4`/`16`/`32`/`64` tok/page) + optional `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
+| `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, seq_q, q_heads, features]`; paged pool (`4`/`16`/`32`/`64` tok/page) + optional `[batch, tail_cap, kv_heads, features]` | FP16, BF16 |
 | `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets (with optional `sinks`) | `[batch, heads, sequence, features]` | FP16, BF16, FP32 |
 
 Dense `piper_attention` and `SparsePiperAttention` require head dimensions of 64 or
@@ -226,12 +226,12 @@ pool = TrellisKVPagePool.empty(
 
 with torch.inference_mode():
     freeze_trellis_kv_pages_(
-        torch.randn(4, 4, 64, 256, device=device, dtype=torch.bfloat16),
-        torch.randn(4, 4, 64, 256, device=device, dtype=torch.bfloat16),
+        torch.randn(4, 64, 4, 256, device=device, dtype=torch.bfloat16),
+        torch.randn(4, 64, 4, 256, device=device, dtype=torch.bfloat16),
         pool,
         torch.tensor([0, 3, 5, 7], device=device, dtype=torch.int32),
     )
-    query = torch.randn(1, 24, 1, 256, device=device, dtype=torch.bfloat16)
+    query = torch.randn(1, 1, 24, 256, device=device, dtype=torch.bfloat16)
     page_table = torch.tensor([[0, 3, 5, 7]], device=device, dtype=torch.int32)
     num_pages = torch.tensor([4], device=device, dtype=torch.int32)
 
@@ -269,23 +269,27 @@ Pool and operator contract:
   byte steps (`stride(0) >= page_elements`), and pairwise disjoint per-page byte spans
   (enabling shared arena views).
 - **Page freezing:** `freeze_trellis_kv_pages_(key, value, pool, page_ids)` quantizes
-  non-overlapping `[num_new, kv_heads, page_tokens, head_dim]` (`float16`/`bfloat16`)
+  non-overlapping `[num_new, page_tokens, kv_heads, head_dim]` (`float16`/`bfloat16`)
   pages directly into contiguous `int32` `page_ids` (`[num_new]`) with zero host
   readbacks. Entries `< 0` or `>= pool.num_pages`, `num_new == 0`, and
   `pool.num_pages == 0` are safe no-ops leaving untouched pages unchanged; valid
   `page_ids` within a single call must be distinct.
-- **Dense paged & 4-token sparse decode:** `trellis_attention_decode` supports two modes:
+- **Dense paged & 4-token sparse decode:** `trellis_attention_decode` expects token-major
+  `query` (`[batch, seq_q, q_heads, head_dim]`) and returns `output`
+  (`[batch, seq_q, q_heads, head_dim]`, plus FP32 natural-log `lse`
+  `[batch, seq_q, q_heads]` when `return_lse=True`). It supports two modes:
   - **Dense paged (`block_indices=None`):** Requires contiguous 1-D `int32` `num_pages`
     (`[batch]`) and optional 2-D `int32` `page_table` (`[batch, max_pages]`, or `None` for
     direct `0..num_pages-1` addressing). Causal and sliding-window bounds
     (`is_causal`, `window_left`, `window_right`) apply across frozen pages and the
-    optional live BF16/FP16 tail (`tail_key`, `tail_value`, `tail_len`).
+    optional live BF16/FP16 tail (`tail_key`, `tail_value` `[batch, tail_cap, kv_heads, head_dim]`,
+    `tail_len`).
   - **4-token sparse (`block_indices` and `num_blocks` provided together):** Selects
     4-token micro-blocks in either shared-across-queries mode (`num_blocks` 1-D `[batch]`,
     `block_indices` 2-D `[batch, max_blocks]` or 3-D `[batch, kv_heads, max_blocks]`) or
     per-query routing mode (`num_blocks` 2-D `[batch, seq_q]` with contiguous last dim,
     `block_indices` 3-D `[batch, seq_q, max_blocks]` — matching `sparse_indexer_topk`
-    directly — or 4-D `[batch, kv_heads, seq_q, max_blocks]`). The rank of `num_blocks`
+    directly — or 4-D `[batch, seq_q, kv_heads, max_blocks]`). The rank of `num_blocks`
     unambiguously distinguishes `[batch, kv_heads, max_blocks]` from
     `[batch, seq_q, max_blocks]` even when `seq_q == kv_heads`. All `block_indices` and
     `num_blocks` must be `int32` with contiguous last dim; `num_blocks` is clamped to
@@ -308,8 +312,8 @@ Pool and operator contract:
   `merge_attention_lse(outputs, lses, sinks=...)`: it accepts strided `outputs` sharing
   dtype in `{float16, bfloat16, float32, float64}`, matching-device `lses` whose per-wave
   dtypes may vary independently within that set, and optional same-rank broadcastable
-  `sinks` (matching `outputs[0].shape[:-1]` via size-1 axes, e.g. `[1, H, 1]` for
-  `[B, H, Q]`, folded once into the final merge step). It returns `merged_out` in
+  `sinks` (matching `outputs[0].shape[:-1]` via size-1 axes, e.g. `[1, 1, H]` for
+  `[B, Q, H]`, folded once into the final merge step). It returns `merged_out` in
   `outputs[0].dtype` and `merged_lse` in `float64` whenever any input uses `float64`
   (else `float32`), masks exact `-inf` waves/sinks, propagates `NaN` (`+inf` LSE or sink
   yields `NaN`), and executes a single-launch fused Triton kernel on GPU for `1..8` waves
