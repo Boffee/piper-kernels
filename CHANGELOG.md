@@ -7,6 +7,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: tuned the NVIDIA `SM8x` `M=1` `moe_router` Split-K policy to widen
+  `block_k` (`1024` for 16-bit weights, `512` for FP32 weights), launch a dedicated shared-gate
+  CTA instead of piggybacking onto CTA 0, and keep low-register `block_n=1` up to `10` CTAs/SM
+  while limiting Split-K to `num_experts < 2 * num_sms` (#543).
 - `piper_kernels.attention`: **Breaking:** switched `TrellisKVPagePool` to a guard-free circular
   tail-biting `V=1, L=11` format (removing `key_seeds` and `value_seeds` to shrink pool storage
   from 6 to 4 tensors across `trellis_kv_storage_specs`, `TrellisKVPagePool.from_tensors`, and
