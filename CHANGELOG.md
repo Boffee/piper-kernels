@@ -20,6 +20,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: tuned the NVIDIA `SM12x` `M=1` `moe_router` Split-K policy to widen
+  `block_k` (`1024` for 16-bit weights, `512` for FP32 weights) and pair `block_n=2` experts per
+  CTA on piggybacked single shared-expert gates when `split_k == 2` and `num_experts >= num_sms`
+  (#543).
 - `piper_kernels.ops`: added a zero-SMEM NVIDIA SM80+ `M=1` ConvRot Trellis `moe_ffn` fused
   `up_proj` + SwiGLU Gluon `dp4a` kernel (`trellis_moe_dp4a_w8a8_up_swiglu_kernel`) pairing
   variable-row `gate` and `up` rows per warp (`4` warps/CTA, 3-D CUDA grid, bit-exact ConvRot

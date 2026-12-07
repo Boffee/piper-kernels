@@ -40,7 +40,11 @@ def select_moe_router_m1_schedule(
 ) -> MoERouterM1Schedule:
     """Select per-target single-kernel Split-K ``M=1`` ``moe_router`` schedule."""
     is_hip = target.is_amd_hip
-    max_block_k = (512 if is_fp32_weight else 1024) if is_hip else (256 if is_fp32_weight else 512)
+    max_block_k = (
+        (512 if is_fp32_weight else 1024)
+        if (is_hip or target.is_sm12x)
+        else (256 if is_fp32_weight else 512)
+    )
     block_k = min(max_block_k, max(64, _next_pow2(hidden_size)))
     block_e = max(16, _next_pow2(num_experts))
     num_warps = 8 if block_e >= 2048 else 4
@@ -79,6 +83,10 @@ def select_moe_router_m1_schedule(
             block_n = 1
             raw_sk = max(1, (target_ctas + num_experts - 1) // max(1, num_experts))
             split_k = _floor_pow2(min(8, raw_sk, max_k_splits))
+            if target.is_sm12x and piggyback_single_sg and split_k == 2 and num_experts >= eff_sms:
+                # Pairing 2 experts/CTA avoids overflowing SM12x's 3-wave target on E=256+1sg
+                # while halving finishing-counter atomic contention and input-vector reads.
+                block_n = 2
 
     return MoERouterM1Schedule(
         block_n=block_n,
