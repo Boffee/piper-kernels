@@ -124,41 +124,29 @@ def _h4_lane_stage4(
 
 
 @triton.jit
-def rotate_hadamard_warp32(
-    values,
-    block_size: tl.constexpr,
+def rotate_hadamard_warp32_8reg(
+    v0,
+    v1,
+    v2,
+    v3,
+    v4,
+    v5,
+    v6,
+    v7,
+    lane,
     group_size: tl.constexpr,
     normalize: tl.constexpr = False,
     accelerator_backend: tl.constexpr = "",
 ):
-    """Apply grouped ConvRot H4 in-register across 32-lane warps/waves (8 contiguous floats/lane).
-
-    Precondition: launched with ``num_warps == block_size // 256`` on NVIDIA
-    SM80+ (``"cuda"``) or AMD RDNA4 wave32 (``"hip"``).
-    """
+    """Apply grouped ConvRot H4(16|64|256) on 8 contiguous floats/lane (0 B LDS)."""
     tl.static_assert(
         accelerator_backend == "cuda" or accelerator_backend == "hip",  # noqa: PLR1714
-        "rotate_hadamard_warp32 requires accelerator_backend 'cuda' or 'hip'",
+        "rotate_hadamard_warp32_8reg requires accelerator_backend 'cuda' or 'hip'",
     )
     tl.static_assert(
         group_size == 16 or group_size == 64 or group_size == 256,  # noqa: PLR1714
-        "rotate_hadamard_warp32 requires group_size in (16, 64, 256)",
+        "rotate_hadamard_warp32_8reg requires group_size in (16, 64, 256)",
     )
-    tl.static_assert(
-        256 <= block_size <= 4096 and (block_size & (block_size - 1)) == 0,
-        "rotate_hadamard_warp32 requires power-of-2 block_size in [256, 4096]",
-    )
-
-    n_threads: tl.constexpr = tl.constexpr(block_size // 8)
-    lane = tl.arange(0, n_threads) & 31
-
-    ev, od = tl.split(tl.reshape(values, (n_threads, 4, 2)))
-    e04, e26 = tl.split(tl.reshape(ev, (n_threads, 2, 2)))
-    o15, o37 = tl.split(tl.reshape(od, (n_threads, 2, 2)))
-    v0, v4 = tl.split(e04)
-    v2, v6 = tl.split(e26)
-    v1, v5 = tl.split(o15)
-    v3, v7 = tl.split(o37)
 
     # Stage 0 (stride=1): pure in-register H4 on (v0..v3) and (v4..v7).
     v0, v1, v2, v3 = _h4_quartet(v0, v1, v2, v3, normalize)
@@ -188,6 +176,42 @@ def rotate_hadamard_warp32(
         v4, v5, v6, v7 = _h4_lane_stage4(
             v4, v5, v6, v7, lane, t0, 8, 16, normalize, accelerator_backend
         )
+
+    return v0, v1, v2, v3, v4, v5, v6, v7
+
+
+@triton.jit
+def rotate_hadamard_warp32(
+    values,
+    block_size: tl.constexpr,
+    group_size: tl.constexpr,
+    normalize: tl.constexpr = False,
+    accelerator_backend: tl.constexpr = "",
+):
+    """Apply grouped ConvRot H4 in-register across 32-lane warps/waves (8 contiguous floats/lane).
+
+    Precondition: launched with ``num_warps == block_size // 256`` on NVIDIA
+    SM80+ (``"cuda"``) or AMD RDNA4 wave32 (``"hip"``).
+    """
+    tl.static_assert(
+        256 <= block_size <= 4096 and (block_size & (block_size - 1)) == 0,
+        "rotate_hadamard_warp32 requires power-of-2 block_size in [256, 4096]",
+    )
+
+    n_threads: tl.constexpr = tl.constexpr(block_size // 8)
+    lane = tl.arange(0, n_threads) & 31
+
+    ev, od = tl.split(tl.reshape(values, (n_threads, 4, 2)))
+    e04, e26 = tl.split(tl.reshape(ev, (n_threads, 2, 2)))
+    o15, o37 = tl.split(tl.reshape(od, (n_threads, 2, 2)))
+    v0, v4 = tl.split(e04)
+    v2, v6 = tl.split(e26)
+    v1, v5 = tl.split(o15)
+    v3, v7 = tl.split(o37)
+
+    v0, v1, v2, v3, v4, v5, v6, v7 = rotate_hadamard_warp32_8reg(
+        v0, v1, v2, v3, v4, v5, v6, v7, lane, group_size, normalize, accelerator_backend
+    )
 
     j_ev = tl.reshape(tl.join(tl.join(v0, v4), tl.join(v2, v6)), (n_threads, 4))
     j_od = tl.reshape(tl.join(tl.join(v1, v5), tl.join(v3, v7)), (n_threads, 4))
@@ -323,6 +347,7 @@ def warp32_launch_config(
 
 __all__ = [
     "rotate_hadamard_warp32",
+    "rotate_hadamard_warp32_8reg",
     "rotate_hadamard_warp32_strided",
     "supports_warp32_rotation",
     "warp32_launch_config",

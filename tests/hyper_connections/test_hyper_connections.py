@@ -10,13 +10,14 @@ from collections.abc import Callable
 import pytest
 import torch
 import triton
+from _accelerators import rocm_fences_only_lds, rocm_lds_only_fence_options
 from _nvidia_resources import compile_with_spill_stores
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.ops import hc_gate_mix, hc_prepare, mhc_combine, mhc_prepare
 from piper_kernels.ops._hyper_connections import triton as hc_triton
 from piper_kernels.ops._hyper_connections.reference import (
@@ -33,6 +34,8 @@ hc_up_mix_m1_kernel = hc_triton.hc_up_mix_m1_kernel
 hc_down_tc_kernel = hc_triton.hc_down_tc_kernel
 hc_reduce_act_kernel = hc_triton.hc_reduce_act_kernel
 hc_up_mix_packed_tc_kernel = hc_triton.hc_up_mix_packed_tc_kernel
+hc_down_int8_m1_amd_kernel = hc_triton.hc_down_int8_m1_amd_kernel
+hc_up_mix_int8_m1_amd_kernel = hc_triton.hc_up_mix_int8_m1_amd_kernel
 hc_down_int8_m1_kernel = hc_triton.hc_down_int8_m1_kernel
 hc_up_mix_int8_m1_kernel = hc_triton.hc_up_mix_int8_m1_kernel
 hc_prep_int8_rows_kernel = hc_triton.hc_prep_int8_rows_kernel
@@ -67,10 +70,14 @@ def _assert_zero_spills(
     *,
     num_warps: int,
     num_stages: int | None = None,
-) -> None:
+    extra_options: dict[str, object] | None = None,
+    forbid_global_inv: bool = False,
+) -> str:
     opts: dict[str, object] = {"num_warps": num_warps}
     if num_stages is not None:
         opts["num_stages"] = num_stages
+    if extra_options:
+        opts.update(extra_options)
     if target.backend == "hip":
         compiled = triton.compile(source, target=target, options=opts)
         assert compiled.asm["hsaco"]
@@ -81,10 +88,14 @@ def _assert_zero_spills(
         assert int(vgpr_spills.group(1)) == 0
         assert priv_size is not None
         assert int(priv_size.group(1)) == 0
-        return
+        if forbid_global_inv:
+            assert "global_inv" not in amdgcn
+        return amdgcn
     compiled, spills = compile_with_spill_stores(source, target=target, options=opts)
-    assert compiled.asm["ptx"]
+    ptx = compiled.asm["ptx"]
+    assert ptx
     assert spills == 0
+    return ptx
 
 
 def _record_triton_launches[T](fn: Callable[[], T]) -> tuple[T, list[str]]:
@@ -1843,6 +1854,119 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
     assert ("griddepcontrol" in comp_up.asm["ptx"]) is expect_pdl
 
 
+@pytest.mark.parametrize(
+    ("num_streams", "hidden_dim", "rank", "inject_mode", "group_size", "k_aligned"),
+    [
+        pytest.param(4, 2048, 256, 1, 64, True, id="qwen4-35b-dense-inj"),
+        pytest.param(4, 2560, 256, 2, 64, True, id="qwen4-27b-int8-inj"),
+        pytest.param(4, 2048, 512, 0, 256, True, id="wide-r512-gs256"),
+        pytest.param(8, 2048, 256, 1, 64, True, id="g8-stream-loop"),
+        pytest.param(4, 300, 1024, 0, 16, False, id="unaligned-k-r1024"),
+    ],
+)
+@pytest.mark.parametrize(
+    "target",
+    [pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in GFX120X_ARCHITECTURES],
+    ids=lambda t: f"{t.backend}-{t.arch}",
+)
+def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
+    target: GPUTarget,
+    num_streams: int,
+    hidden_dim: int,
+    rank: int,
+    inject_mode: int,
+    group_size: int,
+    k_aligned: bool,
+) -> None:
+    accel = AcceleratorTarget.from_compiler_target(target)
+    sched = hc_triton.select_hc_prepare_int8_m1_amd_schedule(
+        accel, num_streams=num_streams, hidden_dim=hidden_dim, rank=rank
+    )
+    hip_opts = rocm_lds_only_fence_options()
+    check_no_global_inv = rocm_fences_only_lds()
+    block_g = 1 << (num_streams - 1).bit_length() if num_streams > 1 else 1
+    inv_sqrt_g = group_size**-0.5
+
+    src_down = ASTSource(
+        fn=hc_down_int8_m1_amd_kernel,
+        signature={
+            "x_ptr": "*bf16",
+            "wq_i64_ptr": "*i64",
+            "ws_ptr": "*fp32",
+            "act_scale_ptr": "*fp32",
+            "winj_dense_ptr": "*bf16",
+            "winj_q_i64_ptr": "*i64",
+            "winj_s_ptr": "*fp32",
+            "h_act_ptr": "*fp32",
+            "down_bias_ptr": "*bf16",
+            "inj_bias_ptr": "*bf16",
+            "inj_out_ptr": "*bf16",
+            "flat_dim": "i32",
+            "rank": "i32",
+            "n_down": "i32",
+            "sw_inj_row": "i32",
+        },
+        constexprs={
+            "inject_mode": inject_mode,
+            "has_static_scale": False,
+            "use_silu": True,
+            "has_down_bias": True,
+            "has_inj_bias": inject_mode != 0,
+            "group_size": group_size,
+            "inv_sqrt_g": inv_sqrt_g,
+            "block_n": sched.down_block_n,
+            "block_k": sched.down_block_k,
+            "k_aligned": k_aligned,
+        },
+    )
+    asm_down = _assert_zero_spills(
+        src_down,
+        target,
+        num_warps=sched.down_num_warps,
+        num_stages=1,
+        extra_options=hip_opts,
+        forbid_global_inv=check_no_global_inv,
+    )
+    assert "v_dot4_i32_i8" in asm_down
+    assert "global_load_b64" in asm_down
+
+    src_up = ASTSource(
+        fn=hc_up_mix_int8_m1_amd_kernel,
+        signature={
+            "h_act_ptr": "*fp32",
+            "up_act_scale_ptr": "*fp32",
+            "wq_i64_ptr": "*i64",
+            "ws_ptr": "*fp32",
+            "ub_ptr": "*bf16",
+            "x_ptr": "*bf16",
+            "out_ptr": "*bf16",
+            "rank": "i32",
+            "hidden_dim": "i32",
+        },
+        constexprs={
+            "num_streams": num_streams,
+            "block_g": block_g,
+            "has_ub": True,
+            "has_static_scale": False,
+            "group_size": group_size,
+            "inv_sqrt_g": inv_sqrt_g,
+            "block_r": sched.up_block_r,
+            "block_h": sched.up_block_h,
+            "stream_loop": sched.up_stream_loop,
+        },
+    )
+    asm_up = _assert_zero_spills(
+        src_up,
+        target,
+        num_warps=sched.up_num_warps,
+        num_stages=1,
+        extra_options=hip_opts,
+        forbid_global_inv=check_no_global_inv,
+    )
+    assert "v_dot4_i32_i8" in asm_up
+    assert "global_load_b64" in asm_up
+
+
 @pytest.mark.parametrize("total_rows", [16, 32], ids=["m16", "m32"])
 @pytest.mark.parametrize(
     "target",
@@ -1868,6 +1992,8 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
         n_down=260,
     )
 
+    hip_opts = rocm_lds_only_fence_options() if accel.is_amd_hip else {}
+    check_no_global_inv = accel.is_amd_hip and rocm_fences_only_lds()
     src_prep = ASTSource(
         fn=hc_prep_int8_rows_kernel,
         signature={
@@ -1881,7 +2007,7 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
         constexprs={
             "block0": 4096,
             "block1": 4096,
-            "block2": 0,
+            "block2": 4096 if (accel.is_amd_hip and total_rows == 32) else 0,
             "group_size": 64,
             "inv_sqrt_g": 0.125,
             "has_static_scale": False,
@@ -1890,7 +2016,13 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "use_pdl": sched.use_pdl,
         },
     )
-    _assert_zero_spills(src_prep, target, num_warps=16)
+    _assert_zero_spills(
+        src_prep,
+        target,
+        num_warps=16,
+        extra_options=hip_opts,
+        forbid_global_inv=check_no_global_inv,
+    )
 
     src_down = ASTSource(
         fn=hc_down_int8_tc_kernel,
@@ -1921,7 +2053,12 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
         },
     )
     _assert_zero_spills(
-        src_down, target, num_warps=sched.down_num_warps, num_stages=sched.down_num_stages
+        src_down,
+        target,
+        num_warps=sched.down_num_warps,
+        num_stages=sched.down_num_stages,
+        extra_options=hip_opts,
+        forbid_global_inv=check_no_global_inv,
     )
 
     src_red = ASTSource(
@@ -1956,7 +2093,12 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
         },
     )
     _assert_zero_spills(
-        src_red, target, num_warps=sched.reduce_num_warps, num_stages=1 if accel.is_amd_hip else 2
+        src_red,
+        target,
+        num_warps=sched.reduce_num_warps,
+        num_stages=1 if accel.is_amd_hip else 2,
+        extra_options=hip_opts,
+        forbid_global_inv=check_no_global_inv,
     )
 
     src_up = ASTSource(
@@ -1986,7 +2128,12 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
         },
     )
     _assert_zero_spills(
-        src_up, target, num_warps=sched.up_num_warps, num_stages=sched.up_num_stages
+        src_up,
+        target,
+        num_warps=sched.up_num_warps,
+        num_stages=sched.up_num_stages,
+        extra_options=hip_opts,
+        forbid_global_inv=check_no_global_inv,
     )
 
 
@@ -2033,10 +2180,51 @@ def test_hc_prepare_int8_policy_schedules() -> None:
     )
     assert (tc_sm120_m32.block_m, tc_sm120_m32.up_block_h, tc_sm120_m32.up_num_warps) == (32, 8, 4)
 
-    tc_amd = hc_triton.select_hc_prepare_int8_tc_schedule(
+    m1_amd_8192 = hc_triton.select_hc_prepare_int8_m1_amd_schedule(
+        gfx1201, num_streams=4, hidden_dim=2048, rank=256
+    )
+    assert (
+        m1_amd_8192.down_block_n,
+        m1_amd_8192.down_block_k,
+        m1_amd_8192.down_num_warps,
+        m1_amd_8192.up_block_h,
+        m1_amd_8192.up_block_r,
+        m1_amd_8192.up_num_warps,
+        m1_amd_8192.up_stream_loop,
+    ) == (4, 2048, 8, 8, 256, 1, False)
+
+    m1_amd_g8 = hc_triton.select_hc_prepare_int8_m1_amd_schedule(
+        gfx1201, num_streams=8, hidden_dim=2048, rank=512
+    )
+    assert (
+        m1_amd_g8.up_block_r,
+        m1_amd_g8.up_num_warps,
+        m1_amd_g8.up_block_h,
+        m1_amd_g8.up_stream_loop,
+    ) == (512, 2, 4, True)
+
+    tc_amd_m16 = hc_triton.select_hc_prepare_int8_tc_schedule(
         gfx1201, num_sms=32, total_rows=16, num_streams=4, hidden_dim=2048, rank=256, n_down=260
     )
-    assert (tc_amd.down_num_stages, tc_amd.up_num_stages, tc_amd.use_pdl) == (1, 1, False)
+    assert (
+        tc_amd_m16.max_fused_rows,
+        tc_amd_m16.down_block_n,
+        tc_amd_m16.down_block_k,
+        tc_amd_m16.up_block_r,
+        tc_amd_m16.down_num_stages,
+        tc_amd_m16.up_num_stages,
+        tc_amd_m16.use_pdl,
+    ) == (128, 16, 256, 256, 1, 1, False)
+
+    tc_amd_m64 = hc_triton.select_hc_prepare_int8_tc_schedule(
+        gfx1201, num_sms=32, total_rows=64, num_streams=4, hidden_dim=2048, rank=256, n_down=260
+    )
+    assert (
+        tc_amd_m64.block_m,
+        tc_amd_m64.down_block_n,
+        tc_amd_m64.down_block_k,
+        tc_amd_m64.up_block_r,
+    ) == (32, 32, 256, 128)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -2079,6 +2267,18 @@ def test_hc_prepare_int8_policy_schedules() -> None:
             True,
             "silu",
             id="m1-wide-r512-gs256",
+        ),
+        pytest.param(
+            1,
+            4,
+            256,
+            1024,
+            torch.bfloat16,
+            (64, 256),
+            "int8",
+            True,
+            "silu",
+            id="m1-max-r1024-gs256",
         ),
         pytest.param(
             1, 4, 256, 64, torch.bfloat16, (64, 16), "none", True, "none", id="m1-mixed-gs-none"
@@ -2189,7 +2389,18 @@ def test_hc_prepare_convrot_int8_parity_and_launch_paths(
             "hc_reduce_rot_quant_kernel",
             "hc_up_mix_int8_m1_kernel",
         ]
-    elif rows <= (128 if target.is_nvidia_cuda else 32) and (rows > 1 or not target.is_nvidia_cuda):
+    elif rows == 1 and target.is_hip_architecture(*GFX120X_ARCHITECTURES):
+        assert launches == [
+            "hc_down_int8_m1_amd_kernel",
+            "hc_up_mix_int8_m1_amd_kernel",
+        ]
+    elif rows <= 128 and (
+        rows > 1
+        or not (
+            (target.is_nvidia_cuda and target.cuda_capability_at_least(8))
+            or target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+        )
+    ):
         assert launches[:4] == [
             "hc_prep_int8_rows_kernel",
             "hc_down_int8_tc_kernel",
@@ -2590,21 +2801,25 @@ def test_hc_prepare_convrot_int8_edge_cases_strided_unaligned_fp16_and_m1_autoca
     torch.testing.assert_close(o_nu, ref_o, rtol=rtol, atol=atol)
     torch.testing.assert_close(i_nu, ref_i, rtol=rtol, atol=atol)
 
-    # 2. Unaligned storage_offset=1 ConvRotInt8Tensor at M=1 works under eager AND torch.compile.
-    buf_d = torch.empty((rank * flat_dim + 1,), device=device, dtype=torch.int8)
-    buf_d[1:].copy_(wd.qdata.reshape(-1))
-    wd_unaligned = ConvRotInt8Tensor.from_quantized(
-        buf_d[1:].view(rank, flat_dim), wd.scale, group_size=64, logical_dtype=torch.bfloat16
-    )
+    # 2. Unaligned storage_offset={1, 4} ConvRotInt8Tensor at M=1 works under eager & compile.
     x1 = torch.randn(1, num_streams, hidden_dim, device=device, dtype=torch.bfloat16) * 0.5
-    torch.compiler.reset()
-    compiled_m1 = torch.compile(hc_prepare, fullgraph=True, dynamic=False)
-    with torch.inference_mode():
-        o_eager = hc_prepare(x1, wd_unaligned, wu)
-        o_comp = compiled_m1(x1, wd_unaligned, wu)
-        ref_u = hc_prepare_reference(x1, wd_unaligned, wu)
-    torch.testing.assert_close(o_eager, ref_u, rtol=rtol, atol=atol)
-    torch.testing.assert_close(o_comp, ref_u, rtol=rtol, atol=atol)
+    for offset in (1, 4):
+        buf_d = torch.empty((rank * flat_dim + offset,), device=device, dtype=torch.int8)
+        buf_d[offset:].copy_(wd.qdata.reshape(-1))
+        wd_unaligned = ConvRotInt8Tensor.from_quantized(
+            buf_d[offset:].view(rank, flat_dim),
+            wd.scale,
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+        )
+        torch.compiler.reset()
+        compiled_m1 = torch.compile(hc_prepare, fullgraph=True, dynamic=False)
+        with torch.inference_mode():
+            o_eager = hc_prepare(x1, wd_unaligned, wu)
+            o_comp = compiled_m1(x1, wd_unaligned, wu)
+            ref_u = hc_prepare_reference(x1, wd_unaligned, wu)
+        torch.testing.assert_close(o_eager, ref_u, rtol=rtol, atol=atol)
+        torch.testing.assert_close(o_comp, ref_u, rtol=rtol, atol=atol)
 
     # 3. M=1 external ConvRotInt8 inject (mismatched group_size) ignores ambient FP16 autocast.
     wi_mis = ConvRotInt8Tensor.from_hp(

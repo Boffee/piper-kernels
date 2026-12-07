@@ -60,6 +60,19 @@ class HcPrepareInt8M1Schedule:
     use_pdl: bool
 
 
+@dataclass(frozen=True, slots=True)
+class HcPrepareInt8M1AmdSchedule:
+    """Launch schedule for the 2-kernel AMD RDNA4 ``M=1`` ConvRot INT8 ``hc_prepare`` path."""
+
+    down_block_n: int
+    down_block_k: int
+    down_num_warps: int
+    up_block_h: int
+    up_block_r: int
+    up_num_warps: int
+    up_stream_loop: bool
+
+
 def select_hc_prepare_m1_schedule(
     target: AcceleratorTarget,
     *,
@@ -128,6 +141,24 @@ def select_hc_prepare_int8_m1_schedule(
     )
 
 
+def select_hc_prepare_int8_m1_amd_schedule(
+    target: AcceleratorTarget,
+    *,
+    num_streams: int,
+    hidden_dim: int,
+    rank: int,
+) -> HcPrepareInt8M1AmdSchedule:
+    """Select AMD RDNA4 ``M=1`` ConvRot INT8 ``hc_prepare`` schedule."""
+    from ._amd import policy as amd_policy  # noqa: PLC0415
+
+    return amd_policy.select_hc_prepare_int8_m1_amd_schedule(
+        target,
+        num_streams=num_streams,
+        hidden_dim=hidden_dim,
+        rank=rank,
+    )
+
+
 def select_hc_prepare_int8_tc_schedule(
     target: AcceleratorTarget,
     *,
@@ -155,9 +186,11 @@ def select_hc_prepare_int8_tc_schedule(
 
 
 __all__ = [
+    "HcPrepareInt8M1AmdSchedule",
     "HcPrepareInt8M1Schedule",
     "HcPrepareM1Schedule",
     "HcPrepareTcSchedule",
+    "select_hc_prepare_int8_m1_amd_schedule",
     "select_hc_prepare_int8_m1_schedule",
     "select_hc_prepare_int8_tc_schedule",
     "select_hc_prepare_m1_schedule",

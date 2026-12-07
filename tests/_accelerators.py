@@ -180,19 +180,24 @@ def uint8_int8_mma_available() -> bool:
     )
 
 
+def rocm_lds_only_fence_options() -> dict[str, object]:
+    """Return LDS-only barrier fence launch options when active on this ROCm build."""
+    if not _ROCM_BUILD:
+        return {}
+    from piper_kernels._triton import (  # noqa: PLC0415 - keep tests._accelerators importable without Triton
+        amd_compiler_workarounds,
+    )
+
+    return amd_compiler_workarounds.lds_only_fence_options(True)
+
+
 def rocm_fences_only_lds() -> bool:
     """Return whether opted-in RDNA kernels compile here with LDS-only barrier fences.
 
     The LLIR rewrite runs only on ROCm builds whose Triton fences global memory at
     LDS barriers; elsewhere opted-in kernels compile with Triton's own fences.
     """
-    if not _ROCM_BUILD:
-        return False
-    from piper_kernels._triton import (  # noqa: PLC0415 - keep tests._accelerators importable without Triton
-        amd_compiler_workarounds,
-    )
-
-    return bool(amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS)
+    return bool(rocm_lds_only_fence_options())
 
 
 def mock_cuda_target(
