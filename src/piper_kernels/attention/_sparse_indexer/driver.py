@@ -30,6 +30,7 @@ from .kernels import (
     hist_workspace_stride,
 )
 from .policy import (
+    SINGLE_TILE_MAX_K,
     next_power_of_2,
     select_portable_radix_schedule,
     select_portable_score_schedule,
@@ -176,6 +177,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
             k_blocks=k_blocks,
             top_k=top_k,
             num_sms=_device_sm_count(dev_idx),
+            q_chunk=q_chunk_size,
         )
     elif use_amd_policy:
         radix_sched = _amd_policy.select_radix_schedule(
@@ -184,6 +186,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
             k_blocks=k_blocks,
             top_k=top_k,
             num_cus=_device_sm_count(dev_idx),
+            q_chunk=q_chunk_size,
         )
     else:
         radix_sched = select_portable_radix_schedule(max_chunk_rows, k_blocks, top_k)
@@ -208,15 +211,14 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
     top_k_pad = max(16, next_power_of_2(top_k))
     clear_hist = seq_q > q_chunk_size
 
-    # Fused INT8 decode score + inline Q quant + SMEM-aggregated Pass-0 histogram.
-    use_fused_score_hist = (
+    # Fused INT8 decode score + inline Q quant (+ post-loop Pass-0 hist when parallel).
+    use_fused_score = (
         is_int8_keys
-        and radix_sched.use_parallel_hist
         and radix_sched.fused_score_hist_splits > 0
-        and hist_buf is not None
         and h_idx <= radix_sched.fused_score_hist_max_h
-        and d_idx <= 128
+        and d_idx <= 256
     )
+    use_fused_hist = use_fused_score and radix_sched.use_parallel_hist
 
     score_q = query
     score_w = w_buf
@@ -224,14 +226,14 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
     score_has_weights = has_weights
     k_sc_buf = key_scales if key_scales is not None else query
     stride_ksb = key_scales.stride(0) if key_scales is not None else 0
-    if is_int8_keys and not use_fused_score_hist:
+    if is_int8_keys and not use_fused_score:
         score_q = torch.empty((batch, seq_q, h_idx, d_idx), dtype=torch.int8, device=device)
         score_w = torch.empty((batch, seq_q, h_idx), dtype=torch.float32, device=device)
         score_swb, score_swq, score_swh = score_w.stride(0), score_w.stride(1), score_w.stride(2)
         score_has_weights = True
 
     with device_context(device):
-        if is_int8_keys and not use_fused_score_hist:
+        if is_int8_keys and not use_fused_score:
             q_quant_bd = max(16, next_power_of_2(d_idx))
             _sparse_indexer_quantize_q_int8_kernel[(seq_q * h_idx, batch)](
                 query,
@@ -261,9 +263,17 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
             cur_q = min(q_chunk_size, seq_q - q_start)
             cur_rows = batch * cur_q
 
-            if use_fused_score_hist and hist_buf is not None:
+            if use_fused_score:
                 fused_bh = max(16, next_power_of_2(h_idx))
-                fused_bd = max(32, next_power_of_2(d_idx))
+                fused_d_chunks = 1 if d_idx <= 128 else 4
+                fused_bd = max(32, next_power_of_2(d_idx)) if fused_d_chunks == 1 else 64
+                fused_bk = radix_sched.fused_score_hist_block_k
+                # Zero-spill schedule across SM80-121 & gfx120x: D<=128 uses 4w/2s;
+                # D>128 (4x64 chunks) uses 4w/1s at BK=64 and 8w/1s at BK=128.
+                fused_warps = 8 if (fused_d_chunks > 1 and fused_bk > 64) else 4
+                fused_stages = 1 if fused_d_chunks > 1 else 2
+                h_arg = hist_buf if hist_buf is not None else out_counts
+                h_stride = hist_buf.stride(0) if hist_buf is not None else 0
                 _sparse_indexer_score_hist_kernel[
                     (radix_sched.fused_score_hist_splits, cur_q, batch)
                 ](
@@ -274,7 +284,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     q_off_buf,
                     nkb_buf,
                     u_buf,
-                    hist_buf,
+                    h_arg,
                     query.stride(0),
                     query.stride(1),
                     query.stride(2),
@@ -286,7 +296,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     stride_wh,
                     u_buf.stride(0),
                     u_buf.stride(1),
-                    hist_buf.stride(0),
+                    h_stride,
                     q_start,
                     query_offset_scalar,
                     cur_q,
@@ -303,13 +313,16 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     HAS_Q_OFFSETS=has_q_off,
                     HAS_NUM_KEY_BLOCKS=has_nkb,
                     EXACT_H=h_idx == fused_bh,
-                    EXACT_D=d_idx == fused_bd,
+                    EXACT_D=d_idx == fused_bd * fused_d_chunks,
                     HIST_BITS=radix_sched.hist_bits,
                     BLOCK_H=fused_bh,
-                    BLOCK_K=radix_sched.fused_score_hist_block_k,
+                    BLOCK_K=fused_bk,
                     BLOCK_D=fused_bd,
-                    num_warps=4,
-                    num_stages=2,
+                    D_CHUNKS=fused_d_chunks,
+                    COMPUTE_HIST=use_fused_hist,
+                    HIST_BLOCK=1024,
+                    num_warps=fused_warps,
+                    num_stages=fused_stages,
                 )
             else:
                 q_subs = score_sched.q_subs if (is_int8_keys and d_idx <= block_d) else 1
@@ -374,7 +387,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                 and cand_u is not None
                 and cand_ids is not None
             ):
-                if not use_fused_score_hist:
+                if not use_fused_hist:
                     _sparse_indexer_radix_hist_kernel[(radix_sched.num_splits, cur_rows)](
                         u_buf,
                         q_off_buf,
@@ -499,6 +512,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     HIST_BITS=radix_sched.hist_bits,
                     BLOCK_N=radix_sched.single_cta_block_n,
                     REG_CAP=radix_sched.single_cta_reg_cap,
+                    SINGLE_TILE_8BIT=k_blocks <= SINGLE_TILE_MAX_K,
                     num_warps=radix_sched.single_cta_warps,
                 )
 

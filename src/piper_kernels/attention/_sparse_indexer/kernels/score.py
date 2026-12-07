@@ -472,6 +472,48 @@ def _sparse_indexer_score_kernel(
 
 
 @triton.jit
+def _load_q_chunk_f32(
+    q_p0,
+    d_offs,
+    h_mask,
+    D_idx,
+    OFFSET: tl.constexpr,
+    EXACT_H: tl.constexpr,
+    EXACT_D: tl.constexpr,
+):
+    """Load one ``[BLOCK_H, BLOCK_D]`` query slice at ``OFFSET`` cast to FP32."""
+    ptrs = q_p0 + OFFSET if OFFSET > 0 else q_p0
+    if EXACT_H and EXACT_D:
+        return tl.load(ptrs).to(tl.float32)
+    d_valid = (d_offs + OFFSET) < D_idx if OFFSET > 0 else d_offs < D_idx
+    mask = (
+        h_mask[:, None]
+        if (EXACT_D and not EXACT_H)
+        else (
+            d_valid[None, :] if (EXACT_H and not EXACT_D) else (h_mask[:, None] & d_valid[None, :])
+        )
+    )
+    return tl.load(ptrs, mask=mask, other=0.0).to(tl.float32)
+
+
+@triton.jit
+def _load_k_chunk_i8(
+    k_col,
+    d_offs,
+    in_b,
+    D_idx,
+    OFFSET: tl.constexpr,
+    EXACT_D: tl.constexpr,
+):
+    """Load one ``[BLOCK_D, BLOCK_K]`` INT8 key slice at ``OFFSET``."""
+    d_idx = d_offs + OFFSET if OFFSET > 0 else d_offs
+    ptrs = k_col + d_idx[:, None]
+    if EXACT_D:
+        return tl.load(ptrs, mask=in_b[None, :], other=0)
+    return tl.load(ptrs, mask=(d_idx[:, None] < D_idx) & in_b[None, :], other=0)
+
+
+@triton.jit
 def _sparse_indexer_score_hist_kernel(
     q_ptr,  # [B, Q, H, D] float (inline quantized to int8)
     k_ptr,  # [B, K_blocks, D] int8
@@ -480,7 +522,7 @@ def _sparse_indexer_score_hist_kernel(
     q_offsets_ptr,  # [B] int32 or dummy
     num_key_blocks_ptr,  # [B] int32 or dummy
     u_ptr,  # [B, Q_chunk, K_blocks] uint32
-    hist_ptr,  # [B * Q_chunk, 2^HIST_BITS + 2] int32 (bins + zero_cnt + cursor)
+    hist_ptr,  # [B * Q_chunk, 2^HIST_BITS + 2] int32 (or dummy when not COMPUTE_HIST)
     stride_qb,
     stride_qq,
     stride_qh,
@@ -514,12 +556,17 @@ def _sparse_indexer_score_hist_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    D_CHUNKS: tl.constexpr = 1,
+    COMPUTE_HIST: tl.constexpr = True,
+    HIST_BLOCK: tl.constexpr = 1024,
 ):
-    """Fused INT8 decode scoring + inline Q quant + SMEM-aggregated Pass-0 histogram.
+    """Fused INT8 decode scoring + inline Q quant + optional post-loop Pass-0 histogram.
 
-    Grid: ``(num_splits, Q_chunk, batch)``. Each CTA scores one query row over its K-tile split
-    (loading and INT8-quantizing Q once), writes ``u_buf``, accumulates a local ``HIST_BITS``
-    histogram in shared memory, and atomically flushes non-zero bins into ``hist_ptr``.
+    Grid: ``(num_splits, Q_chunk, batch)``. Each CTA loads and INT8-quantizes Q once
+    (supporting both ``D_CHUNKS=1`` for ``D <= 128`` and ``D_CHUNKS=4, BLOCK_D=64`` for
+    ``128 < D <= 256``), streams its K-tile split into ``u_buf``, and when ``COMPUTE_HIST``
+    is true reloads its split's freshly written ``u_buf`` slice via ``.cg`` in ``HIST_BLOCK``
+    chunks so ``tl.histogram`` runs outside the WMMA/MMA dot loop (8-16x fewer LDS passes).
     """
     NUM_BINS: tl.constexpr = 1 << HIST_BITS
     TOP_SHIFT: tl.constexpr = 32 - HIST_BITS
@@ -561,24 +608,57 @@ def _sparse_indexer_score_hist_kernel(
     h_offs = tl.arange(0, BLOCK_H)
     h_mask = h_offs < H_idx
     d_offs = tl.arange(0, BLOCK_D)
-    d_mask = d_offs < D_idx
 
-    q_base = q_ptr + b_i64 * stride_qb + q_glob_i64 * stride_qq
-    k_base = k_ptr + b_i64 * stride_kb
-    q_ptrs = q_base + h_offs.to(tl.int64)[:, None] * stride_qh + d_offs[None, :]
-    q_load_mask = (
-        h_mask[:, None]
-        if (EXACT_D and not EXACT_H)
-        else (d_mask[None, :] if (EXACT_H and not EXACT_D) else (h_mask[:, None] & d_mask[None, :]))
+    q_base = (
+        q_ptr
+        + b_i64 * stride_qb
+        + q_glob_i64 * stride_qq
+        + h_offs.to(tl.int64)[:, None] * stride_qh
     )
+    k_base = k_ptr + b_i64 * stride_kb
+    q_p0 = q_base + d_offs[None, :]
 
-    if EXACT_H and EXACT_D:
-        q_f = tl.load(q_ptrs).to(tl.float32)
+    if D_CHUNKS == 1:
+        q_f = _load_q_chunk_f32(
+            q_p0, d_offs, h_mask, D_idx, OFFSET=0, EXACT_H=EXACT_H, EXACT_D=EXACT_D
+        )
+        amax = tl.max(tl.abs(q_f), axis=1)
+        inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
+        qt0 = _round_symmetric_i8(q_f * inv_sc[:, None])
     else:
-        q_f = tl.load(q_ptrs, mask=q_load_mask, other=0.0).to(tl.float32)
-    amax = tl.max(tl.abs(q_f), axis=1)
-    inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
-    q_tile = _round_symmetric_i8(q_f * inv_sc[:, None])
+        # Four BLOCK_D=64 chunks (128 < D <= 256): stream one FP32 chunk at a time for amax
+        # then quantize into four compact INT8 register tiles (zero spills across all targets).
+        amax = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for c in tl.static_range(3):
+            qf = _load_q_chunk_f32(
+                q_p0, d_offs, h_mask, D_idx, OFFSET=c * BLOCK_D, EXACT_H=EXACT_H, EXACT_D=EXACT_D
+            )
+            amax = tl.maximum(amax, tl.max(tl.abs(qf), axis=1))
+        qf3 = _load_q_chunk_f32(
+            q_p0, d_offs, h_mask, D_idx, OFFSET=3 * BLOCK_D, EXACT_H=EXACT_H, EXACT_D=EXACT_D
+        )
+        amax = tl.maximum(amax, tl.max(tl.abs(qf3), axis=1))
+        inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
+        qt3 = _round_symmetric_i8(qf3 * inv_sc[:, None])
+        qt0 = _round_symmetric_i8(
+            _load_q_chunk_f32(
+                q_p0, d_offs, h_mask, D_idx, OFFSET=0, EXACT_H=EXACT_H, EXACT_D=EXACT_D
+            )
+            * inv_sc[:, None]
+        )
+        qt1 = _round_symmetric_i8(
+            _load_q_chunk_f32(
+                q_p0, d_offs, h_mask, D_idx, OFFSET=BLOCK_D, EXACT_H=EXACT_H, EXACT_D=EXACT_D
+            )
+            * inv_sc[:, None]
+        )
+        qt2 = _round_symmetric_i8(
+            _load_q_chunk_f32(
+                q_p0, d_offs, h_mask, D_idx, OFFSET=2 * BLOCK_D, EXACT_H=EXACT_H, EXACT_D=EXACT_D
+            )
+            * inv_sc[:, None]
+        )
+
     q_sc = (amax / 127.0) * scale
     if HAS_WEIGHTS:
         w_ptrs = (
@@ -594,33 +674,67 @@ def _sparse_indexer_score_hist_kernel(
         q_sc = tl.where(h_mask, q_sc, 0.0)
 
     row_u = u_ptr + b_i64 * stride_ub + q_loc_i64 * stride_uq
-    hist = tl.zeros((NUM_BINS,), dtype=tl.int32)
-    zero_cnt = tl.zeros((), dtype=tl.int32)
 
     for t in range(t_start, t_end):
-        k_offs0 = (aligned_start + t * BLOCK_K + tl.arange(0, BLOCK_K)).to(tl.int64)
-        in_b = (k_offs0 >= b_start) & (k_offs0 < b_end)
-        k_ptrs = k_base + k_offs0[None, :] * stride_kk + d_offs[:, None]
-        if EXACT_D:
-            k_tile = tl.load(k_ptrs, mask=in_b[None, :], other=0)
+        k_offs32 = aligned_start + t * BLOCK_K + tl.arange(0, BLOCK_K)
+        in_b = (k_offs32 >= b_start) & (k_offs32 < b_end)
+        k_offs0 = k_offs32.to(tl.int64)
+        k_col = k_base + k_offs0[None, :] * stride_kk
+        if D_CHUNKS == 1:
+            k_tile = _load_k_chunk_i8(k_col, d_offs, in_b, D_idx, OFFSET=0, EXACT_D=EXACT_D)
+            acc = tl.dot(qt0, k_tile, out_dtype=tl.int32)
         else:
-            k_tile = tl.load(k_ptrs, mask=d_mask[:, None] & in_b[None, :], other=0)
-        acc = tl.dot(q_tile, k_tile, out_dtype=tl.int32)
+            acc = tl.dot(
+                qt0,
+                _load_k_chunk_i8(k_col, d_offs, in_b, D_idx, OFFSET=0, EXACT_D=EXACT_D),
+                out_dtype=tl.int32,
+            )
+            acc = tl.dot(
+                qt1,
+                _load_k_chunk_i8(k_col, d_offs, in_b, D_idx, OFFSET=BLOCK_D, EXACT_D=EXACT_D),
+                acc,
+                out_dtype=tl.int32,
+            )
+            acc = tl.dot(
+                qt2,
+                _load_k_chunk_i8(k_col, d_offs, in_b, D_idx, OFFSET=2 * BLOCK_D, EXACT_D=EXACT_D),
+                acc,
+                out_dtype=tl.int32,
+            )
+            acc = tl.dot(
+                qt3,
+                _load_k_chunk_i8(k_col, d_offs, in_b, D_idx, OFFSET=3 * BLOCK_D, EXACT_D=EXACT_D),
+                acc,
+                out_dtype=tl.int32,
+            )
+
         pos = tl.maximum(acc, 0).to(tl.float32) * q_sc[:, None]
         row_score = tl.sum(pos, axis=0)
         k_sc = tl.load(k_sc_ptr + b_i64 * stride_ksb + k_offs0, mask=in_b, other=0.0).to(tl.float32)
-        row_score = row_score * k_sc
+        u_val = _fp32_to_sortable_u32(row_score * k_sc)
+        if COMPUTE_HIST:
+            # Store at L2/WGP-L1 scope so the post-loop reload sees every wave's writes cleanly.
+            tl.store(row_u + k_offs0, u_val, mask=in_b, cache_modifier=".cg")
+        else:
+            tl.store(row_u + k_offs0, u_val, mask=in_b)
 
-        u_val = _fp32_to_sortable_u32(row_score)
-        tl.store(row_u + k_offs0, u_val, mask=in_b)
+    if COMPUTE_HIST:
+        tl.debug_barrier()
+        k_lo = tl.maximum(aligned_start + t_start * BLOCK_K, b_start)
+        k_hi = tl.minimum(aligned_start + t_end * BLOCK_K, b_end)
+        hist = tl.zeros((NUM_BINS,), dtype=tl.int32)
+        zero_cnt = tl.zeros((), dtype=tl.int32)
+        for k0 in range(k_lo, k_hi, HIST_BLOCK):
+            idx = (k0 + tl.arange(0, HIST_BLOCK)).to(tl.int64)
+            in_h = idx < k_hi
+            u_c = tl.load(row_u + idx, mask=in_h, other=0, cache_modifier=".cg")
+            digit = (u_c >> TOP_SHIFT).to(tl.int32)
+            hist += tl.histogram(digit, NUM_BINS, mask=in_h)
+            zero_cnt += tl.sum((in_h & (u_c == _SORTABLE_ZERO_U32)).to(tl.int32), axis=0)
 
-        digit = (u_val >> TOP_SHIFT).to(tl.int32)
-        hist += tl.histogram(digit, NUM_BINS, mask=in_b)
-        zero_cnt += tl.sum((in_b & (u_val == _SORTABLE_ZERO_U32)).to(tl.int32), axis=0)
-
-    row_id = b_i64 * Q_chunk + q_loc_i64
-    row_h = hist_ptr + row_id * stride_hist_row
-    bins = tl.arange(0, NUM_BINS)
-    tl.atomic_add(row_h + bins, hist, mask=hist != 0)
-    if zero_cnt != 0:
-        tl.atomic_add(row_h + NUM_BINS, zero_cnt)
+        row_id = b_i64 * Q_chunk + q_loc_i64
+        row_h = hist_ptr + row_id * stride_hist_row
+        bins = tl.arange(0, NUM_BINS)
+        tl.atomic_add(row_h + bins, hist, mask=hist != 0)
+        if zero_cnt != 0:
+            tl.atomic_add(row_h + NUM_BINS, zero_cnt)

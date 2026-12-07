@@ -1999,3 +1999,177 @@ def test_sparse_indexer_topk_2pass_1cta_all_branches_determinism() -> None:
         assert torch.equal(w_ts[:, r : r + 1], ref_ts)
         assert torch.equal(w_tl[:, r : r + 1], ref_tl)
         assert torch.equal(w_ids[:, r : r + 1], ref_ids)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_d256_short_medium_long_and_batched_decode_parity() -> None:
+    """Verify exact INT8 parity across D>128 (D=192/256), single-tile 8-bit, and batched M=1."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9404)
+
+    for batch, seq_q, h_idx, d_idx, k_blocks, top_k, k_group, use_w, win_l in [
+        # Short single-tile 8-bit (K<=4096) with D=256 and non-pow2 D=192 + signed weights + window
+        (1, 1, 4, 256, 1024, 512, 4, False, None),
+        (1, 1, 16, 256, 2048, 512, 4, True, 4096),
+        (2, 1, 6, 192, 4096, 512, 4, True, 8192),
+        # Medium parallel (32K & 64K, batched B=4 M=1, exact & non-pow2 D>128)
+        (1, 1, 4, 256, 8192, 512, 4, False, None),
+        (4, 1, 16, 256, 16384, 512, 4, True, 32768),
+        (2, 1, 5, 192, 16384, 256, 4, True, None),
+        # Long 3-kernel parallel D=256 (128K context, H=4 and H=16, batched M=1)
+        (2, 1, 16, 256, 32768, 512, 4, False, 65536),
+    ]:
+        q_int = torch.randint(-64, 65, (batch, seq_q, h_idx, d_idx), device=dev, generator=gen)
+        q_int[..., 0] = 127
+        q_f = q_int.to(torch.float32)
+        q_bf = q_int.to(torch.bfloat16)
+        k_i8 = torch.randint(-64, 65, (batch, k_blocks, d_idx), device=dev, generator=gen).to(
+            torch.int8
+        )
+        k_sc = torch.ones((batch, k_blocks), device=dev, dtype=torch.float32)
+        w = (
+            torch.randint(-3, 4, (batch, seq_q, h_idx), device=dev, generator=gen).to(torch.float32)
+            if use_w
+            else None
+        )
+        # Mix a short row (visible <= top_k) with full rows whenever batch > 1.
+        if batch >= 2:
+            nkb_vals = [top_k // 2] + [k_blocks - 3 - b for b in range(1, batch)]
+            nkb = torch.tensor(nkb_vals, dtype=torch.int32, device=dev)
+        else:
+            nkb = torch.tensor([k_blocks - 3], dtype=torch.int32, device=dev)
+        q_off = torch.full((batch,), k_blocks * k_group - seq_q, dtype=torch.int32, device=dev)
+
+        with torch.inference_mode():
+            got_ids, got_cnt, got_ts, got_tl = sparse_indexer_topk(
+                q_bf,
+                k_i8,
+                top_k,
+                head_weights=w,
+                k_group=k_group,
+                scale=1.0,
+                is_causal=True,
+                window_left=win_l,
+                query_offset=q_off,
+                num_key_blocks=nkb,
+                return_open_tail=True,
+                key_scales=k_sc,
+            )
+        ref_ids, ref_cnt, ref_ts, ref_tl = sparse_indexer_topk_reference(
+            q_f,
+            k_i8.to(torch.float32),
+            top_k,
+            head_weights=w,
+            k_group=k_group,
+            scale=1.0,
+            is_causal=True,
+            window_left=win_l,
+            query_offset=q_off,
+            num_key_blocks=nkb,
+            return_open_tail=True,
+        )
+        assert torch.equal(got_cnt, ref_cnt)
+        assert torch.equal(got_ts, ref_ts)
+        assert torch.equal(got_tl, ref_tl)
+        assert torch.equal(got_ids, ref_ids)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+@pytest.mark.parametrize("k_blocks", [4096, 16384])
+def test_sparse_indexer_topk_d256_tie_determinism_and_graph_replay(k_blocks: int) -> None:
+    """Verify exact tie determinism and CUDA/HIP Graph replay at K=4096 (8-bit) and K=16384."""
+    dev = torch.device("cuda:0")
+    top_k = 512
+    q_tie = torch.ones((1, 1, 4, 256), device=dev, dtype=torch.bfloat16)
+    k_sc = torch.ones((1, k_blocks), device=dev, dtype=torch.float32)
+
+    # 1. All-zero ties + sparse spikes.
+    k_zero = torch.full((1, k_blocks, 256), -127, device=dev, dtype=torch.int8)
+    k_zero[0, [17, 1024, k_blocks - 9]] = 127
+    # 2. Exact boundary (exactly top_k blocks high, rest zero).
+    k_exact = torch.full((1, k_blocks, 256), -127, device=dev, dtype=torch.int8)
+    step = k_blocks // (top_k + 4)
+    chosen = torch.arange(3, 3 + top_k * step, step, device=dev)
+    k_exact[0, chosen] = 127
+    # 3. Massive positive non-zero ties (exceeds cand_cap at K=16384, exercises 8-bit ties at 4096).
+    k_mass = torch.full((1, k_blocks, 256), 40, device=dev, dtype=torch.int8)
+    k_mass[0, [5, 700, k_blocks - 11]] = 120
+
+    for k_case in (k_zero, k_exact, k_mass):
+        with torch.inference_mode():
+            g_ids, g_cnt = sparse_indexer_topk(
+                q_tie, k_case, top_k, is_causal=False, scale=1.0, key_scales=k_sc
+            )
+        r_ids, r_cnt = sparse_indexer_topk_reference(
+            q_tie.to(torch.float32), k_case.to(torch.float32), top_k, is_causal=False, scale=1.0
+        )
+        assert torch.equal(g_cnt, r_cnt)
+        assert torch.equal(g_ids, r_ids)
+
+    # 4. Graph replay across changing queries on the D=256 fused short/medium decode paths.
+    gen = torch.Generator(device=dev).manual_seed(9505 + k_blocks)
+    g_q = torch.randn((1, 1, 4, 256), device=dev, dtype=torch.bfloat16, generator=gen)
+    g_k = torch.randint(-127, 128, (1, k_blocks, 256), device=dev, dtype=torch.int8, generator=gen)
+    g_ks = torch.rand((1, k_blocks), device=dev, dtype=torch.float32, generator=gen) + 0.01
+    g_ids_buf = torch.empty((1, 1, top_k), dtype=torch.int32, device=dev)
+    g_cnt_buf = torch.empty((1, 1), dtype=torch.int32, device=dev)
+    q_off = k_blocks * 4 - 1
+
+    with torch.inference_mode():
+        w_ids, w_cnt = sparse_indexer_topk(
+            g_q, g_k, top_k, k_group=4, is_causal=True, query_offset=q_off, key_scales=g_ks
+        )
+        g_ids_buf.copy_(w_ids)
+        g_cnt_buf.copy_(w_cnt)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            c_ids, c_cnt = sparse_indexer_topk(
+                g_q, g_k, top_k, k_group=4, is_causal=True, query_offset=q_off, key_scales=g_ks
+            )
+            g_ids_buf.copy_(c_ids)
+            g_cnt_buf.copy_(c_cnt)
+
+        for _ in range(4):
+            g_q.normal_(generator=gen)
+            graph.replay()
+            torch.cuda.synchronize()
+            e_ids, e_cnt = sparse_indexer_topk(
+                g_q, g_k, top_k, k_group=4, is_causal=True, query_offset=q_off, key_scales=g_ks
+            )
+            assert torch.equal(g_ids_buf, e_ids)
+            assert torch.equal(g_cnt_buf, e_cnt)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_preserves_counts_at_26bit_boundary() -> None:
+    """Verify radix histogram selection preserves full int32 counts at K_blocks = 2**26."""
+    dev = torch.device("cuda:0")
+    k_blocks = 1 << 26
+    top_k = 512
+    q = torch.ones((1, 1, 1, 1), dtype=torch.bfloat16, device=dev)
+    k = torch.ones((1, k_blocks, 1), dtype=torch.int8, device=dev)
+    k_sc = torch.ones((1, k_blocks), dtype=torch.float32, device=dev)
+
+    with torch.inference_mode():
+        # Uniform positive scores: single winning bin has count == 2**26 (overflows 26-bit packing).
+        ids, cnt = sparse_indexer_topk(q, k, top_k, is_causal=False, scale=1.0, key_scales=k_sc)
+        expected = torch.arange(top_k, dtype=torch.int32, device=dev).view(1, 1, top_k)
+        assert int(cnt.item()) == top_k
+        assert torch.equal(ids, expected)
+
+        # 100 strict winners at the end + (2**26 - 100) ties at the start (overflow + ties).
+        k_sc[0, k_blocks - 100 :] = 2.0
+        ids2, cnt2 = sparse_indexer_topk(q, k, top_k, is_causal=False, scale=1.0, key_scales=k_sc)
+        expected2 = torch.cat(
+            [
+                torch.arange(top_k - 100, dtype=torch.int32, device=dev),
+                torch.arange(k_blocks - 100, k_blocks, dtype=torch.int32, device=dev),
+            ]
+        ).view(1, 1, top_k)
+        assert int(cnt2.item()) == top_k
+        assert torch.equal(ids2, expected2)
