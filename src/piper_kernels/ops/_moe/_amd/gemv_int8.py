@@ -15,6 +15,7 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
@@ -30,7 +31,11 @@ from piper_kernels.weights.trellis._amd.gemv_int8 import (
 from piper_kernels.weights.trellis._amd.isa import gluon_dot4_i32_i8
 
 from .._gluon_common import (
+    LOGICAL_DTYPE_KINDS,
+    MAX_GRID_Y,
     _gluon_resolve_slot,
+    _gluon_round_logical_dtype,
+    _gluon_swiglu,
     _gluon_unpack_2d_tile_pid,
     _load_tile_lane,
     compile_gluon_kernel,
@@ -39,8 +44,10 @@ from .._gluon_common import (
 from .._routing_triton import ChunkRouting, moe_2d_tile_grid
 from .policy import (
     FUSED_DOWN_COOP_WARPS_K,
+    FUSED_UP_SWIGLU_WARPS,
     Rdna4MoeInt8GemvSchedule,
     resolve_trellis_down_fused_coop_grid_n,
+    resolve_trellis_up_swiglu_grid_n,
     use_trellis_down_fused_coop,
 )
 
@@ -871,6 +878,331 @@ def trellis_moe_int8_dot4_down_fused_coop_kernel(
     )  # fmt: skip
 
 
+@gluon.jit
+def _fence_i32(acc):
+    """Zero-instruction scheduling barrier bounding VGPR live ranges across K-blocks."""
+    return gl.inline_asm_elementwise(
+        asm="; fence",
+        constraints="=v,0",
+        args=[acc],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _load_bscales_u32(bscale_u32_ptr, row_u32_base, bpr: gl.constexpr):
+    """Bulk-load ``bpr in (4, 8, 12, 16)`` uint8 block scales as 1..4 uint32 words."""
+    n_u32: gl.constexpr = bpr // 4
+    w0 = gl.load(bscale_u32_ptr + row_u32_base)
+    w1 = gl.load(bscale_u32_ptr + row_u32_base + 1) if n_u32 >= 2 else w0
+    w2 = gl.load(bscale_u32_ptr + row_u32_base + 2) if n_u32 >= 3 else w0
+    w3 = gl.load(bscale_u32_ptr + row_u32_base + 3) if n_u32 >= 4 else w0
+    return w0, w1, w2, w3
+
+
+@gluon.jit
+def _extract_bscale_u8(w0, w1, w2, w3, kb: gl.constexpr):
+    w = w0 if kb < 4 else (w1 if kb < 8 else (w2 if kb < 12 else w3))
+    sh: gl.constexpr = (kb % 4) * 8
+    return ((w >> sh) & 0xFF).to(gl.uint8)
+
+
+@gluon.jit
+def _load_b64_evict(bs_u32, off):
+    return gl.load((bs_u32 + off).to(gl.pointer_type(gl.uint64)), eviction_policy="evict_first")
+
+
+@gluon.jit
+def _prep_up_row(
+    row_offsets_ptr, sob, row_safe, boff, sbase, valid, bpr: gl.constexpr, t_2d, z_i32, z_i64
+):
+    off = gl.load(row_offsets_ptr + sob + row_safe).to(gl.int64)
+    off_n = gl.load(row_offsets_ptr + sob + row_safe + 1).to(gl.int64)
+    ne, rw, wpb, sb, loff = _prep_b64_row_2d(
+        off, off_n, boff, sbase, valid, bpr, t_2d, z_i32, z_i64
+    )
+    return ne, rw + loff, wpb, wpb.to(gl.int64), sb
+
+
+@gluon.jit
+def _decode_pipelined_row(
+    bs_u32,
+    smem_xq,
+    base,
+    wpb,
+    wpb64,
+    sb,
+    w0,
+    w1,
+    w2,
+    ne,
+    t_2d,
+    z_i32,
+    z_u8,
+    z_u64,
+    bs_words,
+    bpr: gl.constexpr,
+    has_next_row: gl.constexpr,
+    bscale_u32=None,
+    row_offsets_ptr=None,
+    sob=None,
+    next_row_safe=None,
+    boff=None,
+    sbase=None,
+    row_ok=None,
+    bs_slot=None,
+    z_i64=None,
+):
+    """Decode one ``bpr``-block row with 3-block-ahead prefetch and optional next-row handoff."""
+    acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+    le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(t_2d * 4, sb, wpb, 256, True, False)
+    le_b, lo_b, odd_b, r0_b, d1_b = gluon_step_bits_v2_2(t_2d * 4 + 2, sb, wpb, 256, True, False)
+    acc = z_i32
+    lead_end: gl.constexpr = bpr - 3
+    for kb in gl.static_range(lead_end):
+        wn = _load_b64_evict(bs_u32, base + (kb + 3) * wpb64)
+        x64 = smem_xq.slice(kb, 1, dim=0).load(acc_layout) + z_u64
+        sc = (
+            _extract_bscale_u8(bs_words[0], bs_words[1], bs_words[2], bs_words[3], kb)[:, None]
+            + z_u8
+        )
+        acc = _fence_i32(
+            _decode_b64_1blk_dot4(
+                w0, sc, x64, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b, acc
+            )
+        )
+        w0, w1, w2 = w1, w2, wn
+
+    if has_next_row:
+        ne1, base1, wpb1, wpb1_64, sb1 = _prep_up_row(
+            row_offsets_ptr, sob, next_row_safe, boff, sbase, row_ok, bpr, t_2d, z_i32, z_i64
+        )
+        bs1 = _load_bscales_u32(bscale_u32, (bs_slot + next_row_safe * bpr) >> 2, bpr)
+    else:
+        ne1, base1, wpb1, wpb1_64, sb1 = ne, base, wpb, wpb64, sb
+        bs1 = bs_words
+
+    for kb_t in gl.static_range(lead_end, bpr):
+        wn = _load_b64_evict(bs_u32, base1 + (kb_t - lead_end) * wpb1_64) if has_next_row else w0
+        x64 = smem_xq.slice(kb_t, 1, dim=0).load(acc_layout) + z_u64
+        sc = (
+            _extract_bscale_u8(bs_words[0], bs_words[1], bs_words[2], bs_words[3], kb_t)[:, None]
+            + z_u8
+        )
+        acc = _decode_b64_1blk_dot4(
+            w0, sc, x64, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b, acc
+        )
+        if kb_t < bpr - 1:
+            acc = _fence_i32(acc)
+        w0, w1, w2 = w1, w2, wn
+    return gl.where(ne, gl.sum(acc, axis=1), 0), w0, w1, w2, ne1, base1, wpb1, wpb1_64, sb1, bs1
+
+
+@gluon.jit(
+    do_not_specialize=[
+        "inter_size",
+        "bscale_slot_stride",
+        "rscale_slot_stride",
+        "roff_slot_stride",
+        "num_experts",
+        "num_slots",
+        "num_pairs",
+        "top_k",
+        "gate_bound",
+        "up_bound",
+        "gate_alpha",
+        "up_bias",
+    ]
+)
+def trellis_moe_int8_dot4_up_swiglu_kernel(
+    xq_u32_ptr,
+    x_scale_ptr,
+    bitstreams_ptr,
+    block_scales_ptr,
+    row_scale_ptr,
+    row_offsets_ptr,
+    slot_offsets_ptr,
+    topk_ids_ptr,
+    expert_to_slot_ptr,
+    output_ptr,
+    inter_size,
+    bscale_slot_stride,
+    rscale_slot_stride,
+    roff_slot_stride,
+    num_experts,
+    num_slots,
+    num_pairs,
+    top_k,
+    gate_bound,
+    up_bound,
+    gate_alpha,
+    up_bias,
+    bpr: gl.constexpr,
+    has_slot_map: gl.constexpr,
+    up_first: gl.constexpr = False,
+    is_clamped: gl.constexpr = False,
+    has_affine: gl.constexpr = False,
+    logical_dtype_kind: gl.constexpr = "bf16",
+):
+    """Fused 4-warp RDNA4 ``bs=256`` Trellis ``up_proj`` + SwiGLU (variable-row native).
+
+    Caches ``x_q`` in compact LDS (``1..4 KiB``) so ``ds_load_b64`` separates activation loads
+    from ``s_wait_loadcnt``, keeping a 3-block-ahead cold-DRAM weight pipeline continuously in
+    flight across ``gate -> up`` with deferred ``up`` metadata for ``<= 64`` VGPRs (32 waves/CU).
+    """
+    gl.static_assert((bpr == 4) | (bpr == 8) | (bpr == 12) | (bpr == 16))
+    pid_n = gl.program_id(0)
+    if pid_n * 4 >= inter_size:
+        return
+    pair = gl.program_id(1) + gl.program_id(2) * gl.num_programs(1)
+    if pair >= num_pairs:
+        return
+    slot = _gluon_resolve_slot(
+        topk_ids_ptr, expert_to_slot_ptr, pair, num_experts, num_slots, has_slot_map
+    )
+    if slot < 0:
+        return
+
+    acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+    w_layout: gl.constexpr = gl.SliceLayout(1, acc_layout)
+    _, t_2d, z_i32, z_i64, z_u8 = _coop_basis()
+    z_u64 = gl.zeros((4, 32), dtype=gl.uint64, layout=acc_layout)
+    w_ids = gl.arange(0, 4, layout=w_layout)
+    w_2d = w_ids[:, None] + z_i32
+
+    col = pid_n * 4 + w_ids
+    col_ok = col < inter_size
+    col_safe = gl.minimum(col, inter_size - 1).to(gl.int64)
+    up_safe = col_safe + inter_size.to(gl.int64)
+
+    sob = slot * roff_slot_stride
+    raw_sb = gl.load(slot_offsets_ptr + slot).to(gl.int64)
+    boff = gl.load(row_offsets_ptr + sob).to(gl.int64)
+    vbase = (raw_sb >= 0) & ((raw_sb & 3) == 0)
+    sbase = gl.where(vbase, raw_sb, 0)
+    bs_u32 = bitstreams_ptr.to(gl.pointer_type(gl.uint32))
+    xq_u64 = xq_u32_ptr.to(gl.pointer_type(gl.uint64))
+    bscale_u32 = block_scales_ptr.to(gl.pointer_type(gl.uint32))
+
+    # Kick off first-row metadata + 3-block cold-DRAM weight prefetch before LDS barrier.
+    ne0, base0, wpb0, wpb0_64, sb0 = _prep_up_row(
+        row_offsets_ptr, sob, col_safe, boff, sbase, vbase & col_ok, bpr, t_2d, z_i32, z_i64
+    )
+    w0 = _load_b64_evict(bs_u32, base0)
+    w1 = _load_b64_evict(bs_u32, base0 + wpb0_64)
+    w2 = _load_b64_evict(bs_u32, base0 + 2 * wpb0_64)
+
+    smem_bpr: gl.constexpr = 4 if bpr == 4 else (8 if bpr == 8 else 16)
+    smem_lay: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    smem_xq = gl.allocate_shared_memory(gl.uint64, [smem_bpr, 32], smem_lay)
+    token_idx = (pair // top_k).to(gl.int64)
+    xq_row_u64 = xq_u64 + token_idx * (bpr * 32)
+    for xp in gl.static_range(bpr // 4):
+        xb = (xp * 4 + w_2d).to(gl.int64)
+        smem_xq.slice(xp * 4, 4, dim=0).store(gl.load(xq_row_u64 + xb * 32 + t_2d.to(gl.int64)))
+
+    bs_slot = slot * bscale_slot_stride
+    bs0 = _load_bscales_u32(bscale_u32, (bs_slot + col_safe * bpr) >> 2, bpr)
+    gl.barrier()
+
+    sum0, w0, w1, w2, ne1, base1, wpb1, wpb1_64, sb1, bs1 = _decode_pipelined_row(
+        bs_u32, smem_xq, base0, wpb0, wpb0_64, sb0, w0, w1, w2, ne0,
+        t_2d, z_i32, z_u8, z_u64, bs0, bpr, True,
+        bscale_u32, row_offsets_ptr, sob, up_safe, boff, sbase, vbase & col_ok, bs_slot, z_i64,
+    )  # fmt: skip
+    sum1, _, _, _, _, _, _, _, _, _ = _decode_pipelined_row(
+        bs_u32, smem_xq, base1, wpb1, wpb1_64, sb1, w0, w1, w2, ne1,
+        t_2d, z_i32, z_u8, z_u64, bs1, bpr, False,
+    )  # fmt: skip
+
+    xs = gl.load(x_scale_ptr + token_idx).to(gl.float32)
+    rs0 = gl.load(row_scale_ptr + slot * rscale_slot_stride + col_safe).to(gl.float32)
+    rs1 = gl.load(row_scale_ptr + slot * rscale_slot_stride + up_safe).to(gl.float32)
+    v0 = _gluon_round_logical_dtype((sum0.to(gl.float32) * xs) * rs0, logical_dtype_kind)
+    v1 = _gluon_round_logical_dtype((sum1.to(gl.float32) * xs) * rs1, logical_dtype_kind)
+
+    up_val = v0 if up_first else v1
+    gate_val = v1 if up_first else v0
+    act = _gluon_swiglu(
+        up_val, gate_val, gate_bound, up_bound, gate_alpha, up_bias, is_clamped, has_affine
+    )
+    gl.store(
+        output_ptr + pair.to(gl.int64) * inter_size.to(gl.int64) + col_safe,
+        act.to(output_ptr.dtype.element_ty),
+        mask=col_ok,
+    )
+
+
+def launch_trellis_int8_up_swiglu(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    qdata: torch.Tensor,
+    block_scales: torch.Tensor,
+    row_scale: torch.Tensor,
+    row_offsets: torch.Tensor,
+    slot_offsets: torch.Tensor,
+    routing: ChunkRouting,
+    output: torch.Tensor,
+    *,
+    inter_size: int,
+    num_slots: int,
+    logical_dtype: torch.dtype,
+    activation: ActivationSpec,
+) -> None:
+    """Launch fused 4-warp RDNA4 ``bs=256`` Trellis ``up_proj`` + SwiGLU."""
+    if inter_size <= 0 or routing.num_pairs <= 0 or num_slots <= 0:
+        return
+    blocks_per_row = block_scales.shape[2]
+    if not x_q.is_contiguous() or x_q.data_ptr() % 8 != 0:
+        x_q = x_q.clone(memory_format=torch.contiguous_format)
+    if (
+        block_scales.stride(2) != 1
+        or block_scales.stride(1) != blocks_per_row
+        or block_scales.stride(0) % 4 != 0
+        or block_scales.data_ptr() % 4 != 0
+    ):
+        block_scales = block_scales.contiguous()
+    grid_y = min(routing.num_pairs, MAX_GRID_Y)
+    grid_z = triton.cdiv(routing.num_pairs, grid_y)
+    grid_n = resolve_trellis_up_swiglu_grid_n(inter_size, grid_y * grid_z)
+    fence_opts = lds_only_fence_options(True)
+    with device_context(x_q.device):
+        trellis_moe_int8_dot4_up_swiglu_kernel[(grid_n, grid_y, grid_z)](
+            x_q.view(torch.uint32),
+            x_scale.reshape(-1),
+            qdata,
+            block_scales,
+            row_scale,
+            row_offsets,
+            slot_offsets,
+            routing.topk_ids_flat,
+            routing.expert_to_slot,
+            output,
+            inter_size,
+            block_scales.stride(0),
+            row_scale.stride(0),
+            row_offsets.stride(0),
+            routing.num_experts,
+            num_slots,
+            routing.num_pairs,
+            routing.top_k,
+            activation.gate_bound_value,
+            activation.up_bound_value,
+            activation.gate_alpha_value,
+            activation.up_bias_value,
+            bpr=blocks_per_row,
+            has_slot_map=routing.has_slot_map,
+            up_first=activation.up_first,
+            is_clamped=activation.is_clamped,
+            has_affine=activation.has_affine,
+            logical_dtype_kind=LOGICAL_DTYPE_KINDS[logical_dtype],
+            num_warps=FUSED_UP_SWIGLU_WARPS,
+            **fence_opts,
+        )
+
+
 def launch_trellis_int8_proj(
     x_q: torch.Tensor,
     x_scale: torch.Tensor,
@@ -1163,13 +1495,47 @@ def compile_moe_int8_down_fused_coop(
     )
 
 
+def compile_moe_int8_up_swiglu(
+    target: GPUTarget,
+    *,
+    bpr: int,
+    logical_dtype: torch.dtype,
+    has_slot_map: bool,
+    activation: ActivationSpec,
+    compile_fn: TritonCompileFn = default_triton_compile,
+) -> triton.compiler.CompiledKernel:
+    """Compile the fused 4-warp RDNA4 ``bs=256`` Trellis ``up_proj`` + SwiGLU kernel offline."""
+    return compile_gluon_kernel(
+        trellis_moe_int8_dot4_up_swiglu_kernel,
+        target,
+        constexprs={
+            "bpr": bpr,
+            "has_slot_map": has_slot_map,
+            "up_first": activation.up_first,
+            "is_clamped": activation.is_clamped,
+            "has_affine": activation.has_affine,
+            "logical_dtype_kind": LOGICAL_DTYPE_KINDS[logical_dtype],
+        },
+        overrides={
+            "expert_to_slot_ptr": opt_ptr(has_slot_map, "*i64"),
+            "output_ptr": "*fp32",
+        },
+        options=lds_only_fence_options(True),
+        num_warps=FUSED_UP_SWIGLU_WARPS,
+        compile_fn=compile_fn,
+    )
+
+
 __all__ = [
     "compile_moe_int8_down_fused",
     "compile_moe_int8_down_fused_coop",
     "compile_moe_int8_gemv",
+    "compile_moe_int8_up_swiglu",
     "launch_trellis_int8_down_fused",
     "launch_trellis_int8_proj",
+    "launch_trellis_int8_up_swiglu",
     "trellis_moe_int8_dot4_down_fused_coop_kernel",
     "trellis_moe_int8_dot4_down_fused_kernel",
     "trellis_moe_int8_dot4_gemv_kernel",
+    "trellis_moe_int8_dot4_up_swiglu_kernel",
 ]

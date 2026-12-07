@@ -181,6 +181,7 @@ def _load_activate_rotate_tile(
     accelerator_backend: tl.constexpr,
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
+    use_warp32: tl.constexpr = False,
 ):
     """Load intermediates, apply parameterized ``activation_fn``, and optional ConvRot."""
     inter_i64 = intermediate_size.to(tl.int64)
@@ -216,7 +217,14 @@ def _load_activate_rotate_tile(
         ).to(tl.float32)
     vals = tl.where(k_valid, vals, 0.0)
     if group_size > 0:
-        vals = rotate_hadamard_groups(vals, block_k, group_size, normalize=True)
+        vals = rotate_hadamard_groups(
+            vals,
+            block_k,
+            group_size,
+            normalize=True,
+            use_warp32=use_warp32,
+            accelerator_backend=accelerator_backend,
+        )
     return vals
 
 

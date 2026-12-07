@@ -17,7 +17,6 @@ import triton
 from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import (
-    GFX120X_ARCHITECTURES,
     AcceleratorTarget,
     rdna4_int8_accumulator_seed,
 )
@@ -464,8 +463,7 @@ def _run_w8a8_chunk(
         activation=act_spec,
         has_slot_map=routing.has_slot_map,
         use_compact_map=False,
-        accelerator_backend=ctx.target.backend,
-        lds_only_fences=ctx.target.is_hip_architecture(*GFX120X_ARCHITECTURES),
+        target=ctx.target,
     )
     del mid
     if launch_fused_down is not None:
@@ -754,8 +752,7 @@ def _run_int8_prefill_chunk(
             activation=ctx.activation,
             has_slot_map=False,
             use_compact_map=True,
-            accelerator_backend=ctx.target.backend,
-            lds_only_fences=ctx.target.is_hip_architecture(*GFX120X_ARCHITECTURES),
+            target=ctx.target,
         )
         return act_q, act_s
 
@@ -1172,6 +1169,31 @@ def _build_trellis_w8a8_launchers(
                 schedule=amd_down if per_expert_input else amd_up,
             )
 
+        def _launch_fused_up(
+            x_q: torch.Tensor,
+            x_s: torch.Tensor,
+            routing: ChunkRouting,
+            output: torch.Tensor,
+        ) -> None:
+            proj = w.trellis_proj(is_down=False)
+            assert proj is not None
+            assert w.gate_up_scale is not None
+            _amd_gemv_int8.launch_trellis_int8_up_swiglu(
+                x_q,
+                x_s,
+                w.gate_up_qdata,
+                proj.block_scales,
+                w.gate_up_scale,
+                proj.row_offsets,
+                proj.slot_offsets,
+                routing,
+                output,
+                inter_size=ctx.intermediate_size,
+                num_slots=ctx.num_slots,
+                logical_dtype=logical_dtype,
+                activation=ctx.activation,
+            )
+
         def _launch_fused_down(
             act_q: torch.Tensor,
             act_s: torch.Tensor,
@@ -1200,11 +1222,22 @@ def _build_trellis_w8a8_launchers(
                 schedule=amd_down,
             )
 
+        use_amd_fused_up = (
+            decode_plan.use_fused_up_swiglu
+            and w.gate_up_qdata.data_ptr() % 8 == 0
+            and w.gate_up_qdata.numel() >= 8
+        )
+        up_n_tiles = (
+            triton.cdiv(ctx.intermediate_size, _amd_policy.FUSED_UP_SWIGLU_WARPS)
+            * _amd_policy.FUSED_UP_SWIGLU_WARPS
+            if use_amd_fused_up
+            else triton.cdiv(ctx.gate_up_out, amd_up.block_n)
+        )
         return _TrellisW8A8Launchers(
             launch_proj=_launch_step,
-            fused_up_cb=None,
+            fused_up_cb=_launch_fused_up if use_amd_fused_up else None,
             fused_down_cb=_launch_fused_down if decode_plan.use_fused_down else None,
-            up_n_tiles=triton.cdiv(ctx.gate_up_out, amd_up.block_n),
+            up_n_tiles=up_n_tiles,
             down_cta_n=amd_down.block_n,
         )
 
