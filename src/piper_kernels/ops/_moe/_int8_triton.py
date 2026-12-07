@@ -14,7 +14,11 @@ import triton.language as tl
 
 from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton import amd_compiler_workarounds
-from piper_kernels._triton.primitives import swizzle_grouped_pid
+from piper_kernels._triton.primitives import (
+    gdc_launch_dependents,
+    gdc_wait,
+    swizzle_grouped_pid,
+)
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8.triton import _accumulate_int8_tile
@@ -68,6 +72,8 @@ def int8_moe_activate_quant_kernel(
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
     use_warp32: tl.constexpr = False,
+    pdl_wait: tl.constexpr = False,
+    pdl_launch_dependents: tl.constexpr = False,
 ):
     """Apply MoE activation (with optional bounds), ConvRot Hadamard rotation, and INT8 quant."""
     pair = tl.program_id(0).to(tl.int64)
@@ -98,6 +104,9 @@ def int8_moe_activate_quant_kernel(
                     tl.full((), -1.0, tl.float32),
                 )
         return
+
+    gdc_wait(pdl_wait)
+    gdc_launch_dependents(pdl_launch_dependents)
 
     reciprocal_scale: tl.constexpr = accelerator_backend == "hip"
     aligned_inter = (
@@ -330,6 +339,8 @@ def launch_int8_activate_quant(
     has_slot_map: bool,
     use_compact_map: bool,
     target: AcceleratorTarget,
+    pdl_wait: bool = False,
+    pdl_launch_dependents: bool = False,
 ) -> None:
     num_pairs = mid.shape[0]
     if num_pairs == 0:
@@ -398,6 +409,7 @@ def launch_int8_activate_quant(
             )
             return
 
+        pdl_opts: dict[str, object] = {"launch_pdl": True} if pdl_wait else {}
         int8_moe_activate_quant_kernel[(cfg.grid_x,)](
             mid,
             routing_ids,
@@ -427,8 +439,11 @@ def launch_int8_activate_quant(
             is_clamped=activation.is_clamped,
             has_affine=activation.has_affine,
             use_warp32=cfg.use_warp32,
+            pdl_wait=pdl_wait,
+            pdl_launch_dependents=pdl_launch_dependents,
             num_warps=cfg.num_warps,
             **cfg.fence_opts,
+            **pdl_opts,
         )
 
 

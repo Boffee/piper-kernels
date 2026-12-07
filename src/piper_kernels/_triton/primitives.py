@@ -1,7 +1,7 @@
 """Shared format-independent Triton primitives and compiler defaults."""
 
 # Triton's JIT DSL types are not fully represented in its Python typing surface.
-# pyright: reportAttributeAccessIssue=false
+# pyright: reportArgumentType=false, reportAttributeAccessIssue=false
 
 from __future__ import annotations
 
@@ -61,10 +61,27 @@ def swizzle_grouped_pid(pid, max_tiles, num_pid_n, group_m: tl.constexpr):
     return tile_idx, pid_n
 
 
+@triton.jit
+def gdc_wait(enabled: tl.constexpr):
+    """Wait for the primary PDL grid's global writes to become visible when enabled."""
+    if enabled:
+        tl.extra.cuda.gdc_wait()
+
+
+@triton.jit
+def gdc_launch_dependents(enabled: tl.constexpr, max_grid_x: tl.constexpr = 0):
+    """Trigger launch of dependent PDL grids when enabled (and within optional grid cap)."""
+    if enabled:  # noqa: SIM102 - keep constexpr guard outer so disabled emits zero IR
+        if max_grid_x <= 0 or tl.num_programs(0) <= max_grid_x:
+            tl.extra.cuda.gdc_launch_dependents()
+
+
 __all__ = [
     "TRITON_FLOAT_POINTER_TYPES",
     "TritonCompileFn",
     "default_triton_compile",
+    "gdc_launch_dependents",
+    "gdc_wait",
     "splitk_tile_bounds",
     "swizzle_grouped_pid",
 ]

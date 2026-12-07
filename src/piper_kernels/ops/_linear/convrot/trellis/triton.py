@@ -206,6 +206,7 @@ def _try_launch_nvidia_fused_w8a8(
             output,
             block_size=block_size,
             schedule=gemv_schedule,
+            use_pdl=target.supports_pdl,
         )
 
     nvidia_schedule = nvidia_policy.select_gluon_w8a8_schedule(
@@ -794,7 +795,11 @@ def _try_launch_fused_multi_w8a8(
         nv_sched is not None
         and nv_sched.split_k == 1
         and nvidia_gemv_w8a8.launch_w8a8_multi_gemv(
-            input_qdata, input_scale, slots, schedule=nv_sched
+            input_qdata,
+            input_scale,
+            slots,
+            schedule=nv_sched,
+            use_pdl=target.supports_pdl,
         )
     )
 

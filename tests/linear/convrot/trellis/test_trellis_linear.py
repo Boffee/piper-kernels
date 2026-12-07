@@ -1286,6 +1286,10 @@ def test_trellis_multi_gemv_compiles_without_spills(
     )
     expected_key = "gemv_int8_multi" if target.backend == "hip" else "gemv_w8a8_multi"
     assert expected_key in kernels
+    if target.backend == "cuda":
+        assert ("griddepcontrol.wait" in kernels[expected_key].asm["ptx"]) is (
+            int(target.arch) >= 100
+        )
 
 
 @pytest.mark.parametrize(
@@ -1886,6 +1890,7 @@ def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
     assert "prmt.b32" in ptx
     assert "cvt.rni.s32.f32" not in ptx
     assert "shf.r.wrap.b32" in ptx
+    assert ("griddepcontrol.wait" in ptx) is (arch >= 100)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
@@ -3570,6 +3575,22 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
         assert "trellis_dp4a_w8a8_multi_gemv_kernel" in multi_launched
         for out_actual, w_i, b_i in zip(outs, ws, bs_list, strict=True):
             assert torch.equal(out_actual, linear_prepared(prep, w_i, bias=b_i))
+
+        # Capture fused RMSNorm prepare_input -> multi_gemv inside a CUDA Graph (exercises PDL).
+        nw_multi = torch.randn(in_f, dtype=torch.bfloat16, device="cuda") * 0.5 + 1.0
+        static_xm = x_multi.clone()
+        _ = linear_projections(static_xm, specs, norm_weight=nw_multi)
+        torch.cuda.synchronize()
+        mg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(mg):
+            cg_outs = linear_projections(static_xm, specs, norm_weight=nw_multi)
+        torch.manual_seed(1070 + in_f + sum(ns))
+        static_xm.copy_(torch.randn(1, in_f, dtype=torch.bfloat16, device="cuda") * 0.05)
+        mg.replay()
+        torch.cuda.synchronize()
+        ref_prep = prepare_input(static_xm, ws[0], norm_weight=nw_multi)
+        for cg_out, w_i, b_i in zip(cg_outs, ws, bs_list, strict=True):
+            assert torch.equal(cg_out, linear_prepared(ref_prep, w_i, bias=b_i))
 
 
 @pytest.mark.gpu

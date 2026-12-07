@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
+from triton.experimental.gluon.language import _core as gl_core
 
 from .._layout import (
     BLOCK_SCALE_MASK,
@@ -316,8 +317,24 @@ def ptx_dp4a_s32(a_u32, b_u32, c_i32):
     )
 
 
+@gl_core.builtin
+def gl_gdc_wait(_semantic=None):
+    """Wait for the primary PDL grid's global writes to become visible."""
+    assert _semantic is not None
+    _semantic.grid_dependency_wait()
+
+
+@gl_core.builtin
+def gl_gdc_launch_dependents(_semantic=None):
+    """Trigger launch of dependent PDL grids on NVIDIA SM90+/SM100+ GPUs."""
+    assert _semantic is not None
+    _semantic.grid_dependency_launch_dependents()
+
+
 __all__ = [
     "dp4a_signed_byte_sum_i32",
+    "gl_gdc_launch_dependents",
+    "gl_gdc_wait",
     "gluon_decode_row_bounds",
     "gluon_load_bs_word",
     "gluon_pack_subtile_meta_v2_shfl",

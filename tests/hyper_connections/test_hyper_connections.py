@@ -60,10 +60,13 @@ def _assert_zero_spills(
     *,
     num_warps: int,
     num_stages: int | None = None,
-) -> None:
+    launch_pdl: bool = False,
+) -> str:
     opts: dict[str, object] = {"num_warps": num_warps}
     if num_stages is not None:
         opts["num_stages"] = num_stages
+    if launch_pdl:
+        opts["launch_pdl"] = True
     if target.backend == "hip":
         compiled = triton.compile(source, target=target, options=opts)
         assert compiled.asm["hsaco"]
@@ -74,10 +77,12 @@ def _assert_zero_spills(
         assert int(vgpr_spills.group(1)) == 0
         assert priv_size is not None
         assert int(priv_size.group(1)) == 0
-        return
+        return amdgcn
     compiled, spills = compile_with_spill_stores(source, target=target, options=opts)
-    assert compiled.asm["ptx"]
+    ptx = compiled.asm["ptx"]
+    assert ptx
     assert spills == 0
+    return ptx
 
 
 def _record_triton_launches[T](fn: Callable[[], T]) -> tuple[T, list[str]]:
@@ -928,6 +933,7 @@ def test_hc_prepare_kernels_compile_zero_spills(
     _assert_zero_spills(src_dn_m1, target, num_warps=dn_m1_warps, num_stages=stages)
 
     # 2. hc_up_mix_m1_kernel
+    up_pdl = AcceleratorTarget.from_compiler_target(target).supports_pdl and r_fits
     src_up_m1 = ASTSource(
         fn=hc_up_mix_m1_kernel,
         signature={
@@ -956,9 +962,14 @@ def test_hc_prepare_kernels_compile_zero_spills(
             "r_fits": r_fits,
             "block_h": bh_m1,
             "block_r": 256,
+            "pdl_wait": up_pdl,
         },
     )
-    _assert_zero_spills(src_up_m1, target, num_warps=4, num_stages=stages)
+    up_asm = _assert_zero_spills(
+        src_up_m1, target, num_warps=4, num_stages=stages, launch_pdl=up_pdl
+    )
+    if target.backend == "cuda":
+        assert ("griddepcontrol.wait" in up_asm) is up_pdl
 
     # 3. hc_down_tc_kernel
     tc_block_ms = (16, 32) if is_hip else (16,)

@@ -114,6 +114,11 @@ class AcceleratorTarget:
         return self.is_cuda_capability(12)
 
     @property
+    def supports_pdl(self) -> bool:
+        """Return whether this target supports Blackwell SM100+ Programmatic Dependent Launch."""
+        return self.cuda_capability_at_least(10)
+
+    @property
     def supports_uint8_int8_mma(self) -> bool:
         """Return whether Piper Attention's NVIDIA UINT8-by-INT8 MMAv2 lowering is supported."""
         # The packaged compiler hook rewrites the m16n8k32 MMAv2 lowering used by
