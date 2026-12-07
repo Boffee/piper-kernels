@@ -24,6 +24,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.cache`: made `policy="ewma"` scratch slots a persistent inclusive EWMA-evicted
+  cache across `cache_fetch_` and `cache_rebalance_` (delivering zero-PCIe hits on bursty
+  unpromoted items, pinning active scratch hits, and freeing scratch slots when promoted to
+  resident without changing directory schemas or `exclusive` 1-copy invariants).
 - `piper_kernels.ops`: added intra-CTA Split-K (`warps_k` in `{2, 4, 8, 16}` as an exact
   power-of-2 divisor of `blocks_per_row` with exact `int32` cross-warp SMEM reduction) and SM12x
   medium-N `warps_n=2` (`maxnreg=64`) scheduling to the NVIDIA SM80+ variable-row Trellis W8A8

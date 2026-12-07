@@ -122,7 +122,7 @@ def _ewma_fetch_kernel(
     hit_count_ptr,
     step_ptr,
     seen_miss_ptr,
-    pinned_slots_ptr,
+    pinned_dev_ptr,
     miss_buf_ptr,
     copy_host_ids_ptr,
     copy_dev_slots_ptr,
@@ -143,15 +143,13 @@ def _ewma_fetch_kernel(
     IS_EXCLUSIVE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Fused single-warp EWMA fetch: prepare, decay, score, plan copies, and map ``out_slots``."""
+    """Fused single-warp EWMA fetch with persistent inclusive scratch and ``out_slots`` mapping."""
     offs = tl.arange(0, BLOCK)
     zeros_u8 = tl.zeros((BLOCK,), dtype=tl.uint8)
+    num_dev = num_resident + num_scratch
 
-    # 1. Advance step, clear prior scratch mappings, decay EWMA, and zero scratch flags.
+    # 1. Advance step, decay EWMA, and zero per-step dedup/pinning scratchpads.
     tl.store(step_ptr, tl.load(step_ptr) + 1)
-    _clear_scratch_slots(
-        item_to_slot_ptr, scratch_items_ptr, num_items, num_resident, num_scratch, slot_base
-    )
     base = 0
     while base < num_items:
         idx = base + offs
@@ -160,49 +158,54 @@ def _ewma_fetch_kernel(
         if DO_DECAY:
             tl.store(ewma_ptr + idx, tl.load(ewma_ptr + idx, mask=m, other=0.0) * decay, mask=m)
         base += BLOCK
-    s_base = 0
-    while s_base < num_resident:
-        s_idx = s_base + offs
-        tl.store(pinned_slots_ptr + s_idx, zeros_u8, mask=s_idx < num_resident)
-        s_base += BLOCK
+    d_base = 0
+    while d_base < num_dev:
+        d_idx = d_base + offs
+        tl.store(pinned_dev_ptr + d_idx, zeros_u8, mask=d_idx < num_dev)
+        d_base += BLOCK
+    tl.debug_barrier()
 
-    # 2. Score active items belonging to this tier, pin resident hits, collect unique misses.
+    # 2. Score active items in this tier, pin resident/scratch hits, and collect unique candidates.
+    can_promote = 1 if PROMOTE else 0
+    if (num_resident <= 0) | (max_promote <= 0):
+        can_promote = 0
+    can_scratch = 1 if num_scratch > 0 else 0
     slot_base_i64 = tl.cast(slot_base, tl.int64)
     res_end_i64 = slot_base_i64 + num_resident
+    scr_end_i64 = res_end_i64 + num_scratch
     num_misses = 0
     i = 0
     while i < num_requested:
         raw_e = tl.load(requested_ids_ptr + i).to(tl.int64)
         if (raw_e >= 0) & (raw_e < num_items):
             e = raw_e.to(tl.int32)
-            cur_slot = tl.load(item_to_slot_ptr + e)
-            cur_slot_i64 = cur_slot.to(tl.int64)
-            if (cur_slot_i64 >= slot_base_i64) & (cur_slot_i64 < res_end_i64):
+            cur_slot_i64 = tl.load(item_to_slot_ptr + e).to(tl.int64)
+            is_dev = (cur_slot_i64 >= slot_base_i64) & (cur_slot_i64 < scr_end_i64)
+            is_scr = (cur_slot_i64 >= res_end_i64) & (cur_slot_i64 < scr_end_i64)
+            h_idx = tl.load(item_to_host_ptr + e)
+            h_valid = (h_idx >= 0) & (h_idx < num_host_slots)
+            if is_dev | h_valid:
                 tl.store(hit_count_ptr + e, tl.load(hit_count_ptr + e) + 1)
                 tl.store(ewma_ptr + e, tl.load(ewma_ptr + e) + 1.0)
-                tl.store(pinned_slots_ptr + (cur_slot_i64 - slot_base_i64).to(tl.int32), 1)
-            else:
-                h_idx = tl.load(item_to_host_ptr + e)
-                if (h_idx >= 0) & (h_idx < num_host_slots):
-                    tl.store(hit_count_ptr + e, tl.load(hit_count_ptr + e) + 1)
-                    tl.store(ewma_ptr + e, tl.load(ewma_ptr + e) + 1.0)
-                    if tl.load(seen_miss_ptr + e) == 0:
-                        tl.store(seen_miss_ptr + e, 1)
-                        tl.store(miss_buf_ptr + num_misses, e)
-                        num_misses += 1
+                if is_dev:
+                    tl.store(pinned_dev_ptr + (cur_slot_i64 - slot_base_i64).to(tl.int32), 1)
+                need_cand = (
+                    ((~is_dev) & ((can_promote != 0) | (can_scratch != 0)))
+                    | (is_scr & (can_promote != 0))
+                ) & h_valid
+                if need_cand & (tl.load(seen_miss_ptr + e) == 0):
+                    tl.store(seen_miss_ptr + e, 1)
+                    tl.store(miss_buf_ptr + num_misses, e)
+                    num_misses += 1
+        tl.debug_barrier()
         i += 1
 
-    # 3. Promote highest-EWMA misses (or park unpromoted misses in transient scratch slots).
+    # 3. Promote highest-EWMA candidates or place unpromoted host misses into inclusive scratch.
     total_copies = 0
     promotes_done = 0
-    scratch_used = 0
-    can_promote = 1 if PROMOTE else 0
-    if (num_resident <= 0) | (max_promote <= 0):
-        can_promote = 0
-
     neg_inf = float("-inf")
     step_idx = 0
-    while step_idx < num_misses:
+    while (step_idx < num_misses) & ((can_promote != 0) | (can_scratch != 0)):
         best_m_idx = -1
         best_e = -1
         best_e_score = neg_inf
@@ -222,15 +225,21 @@ def _ewma_fetch_kernel(
         else:
             tl.store(miss_buf_ptr + best_m_idx, -1)
             h_idx = tl.load(item_to_host_ptr + best_e)
+            cur_e_slot_i64 = tl.load(item_to_slot_ptr + best_e).to(tl.int64)
+            in_scratch = (cur_e_slot_i64 >= res_end_i64) & (cur_e_slot_i64 < scr_end_i64)
             promoted = 0
 
-            if (can_promote != 0) & (promotes_done < max_promote):
+            if can_promote != 0:
                 best_v, best_v_score = _find_min_victim_slot(
-                    slot_to_item_ptr, ewma_ptr, pinned_slots_ptr, num_resident, BLOCK
+                    slot_to_item_ptr, ewma_ptr, pinned_dev_ptr, num_resident, BLOCK
                 )
                 if best_v >= 0:
                     occ_v = tl.load(slot_to_item_ptr + best_v)
                     if (occ_v < 0) | (best_e_score > (best_v_score * hysteresis)):
+                        if in_scratch:
+                            old_scr_j = (cur_e_slot_i64 - res_end_i64).to(tl.int32)
+                            tl.store(scratch_items_ptr + old_scr_j, -1)
+                            tl.store(pinned_dev_ptr + num_resident + old_scr_j, 0)
                         _commit_promote_slot(
                             best_e,
                             h_idx,
@@ -241,7 +250,7 @@ def _ewma_fetch_kernel(
                             item_to_slot_ptr,
                             item_to_host_ptr,
                             slot_to_item_ptr,
-                            pinned_slots_ptr,
+                            pinned_dev_ptr,
                             copy_host_ids_ptr,
                             copy_dev_slots_ptr,
                             copy_is_swap_ptr,
@@ -249,25 +258,44 @@ def _ewma_fetch_kernel(
                         )
                         total_copies += 1
                         promotes_done += 1
+                        if promotes_done >= max_promote:
+                            can_promote = 0
                         promoted = 1
                     else:
                         can_promote = 0
                 else:
                     can_promote = 0
 
-            if (promoted == 0) & (scratch_used < num_scratch):
-                local_s = num_resident + scratch_used
-                tl.store(scratch_items_ptr + scratch_used, best_e)
-                tl.store(item_to_slot_ptr + best_e, slot_base + local_s)
-                tl.store(copy_host_ids_ptr + total_copies, h_idx)
-                tl.store(copy_dev_slots_ptr + total_copies, local_s)
-                tl.store(copy_is_swap_ptr + total_copies, 0)
-                total_copies += 1
-                scratch_used += 1
+            if (promoted == 0) & (~in_scratch) & (can_scratch != 0):
+                best_scr, _ = _find_min_victim_slot(
+                    scratch_items_ptr, ewma_ptr, pinned_dev_ptr + num_resident, num_scratch, BLOCK
+                )
+                if best_scr >= 0:
+                    occ_scr = tl.load(scratch_items_ptr + best_scr)
+                    occ_valid = (occ_scr >= 0) & (occ_scr < num_items)
+                    occ_cur = tl.load(
+                        item_to_slot_ptr + tl.where(occ_valid, occ_scr, 0),
+                        mask=occ_valid,
+                        other=-1,
+                    )
+                    if occ_valid & (occ_cur.to(tl.int64) == (res_end_i64 + best_scr)):
+                        tl.store(item_to_slot_ptr + occ_scr, -1)
+                    local_s = num_resident + best_scr
+                    tl.store(pinned_dev_ptr + local_s, 1)
+                    tl.store(scratch_items_ptr + best_scr, best_e)
+                    tl.store(item_to_slot_ptr + best_e, slot_base + local_s)
+                    tl.store(copy_host_ids_ptr + total_copies, h_idx)
+                    tl.store(copy_dev_slots_ptr + total_copies, local_s)
+                    tl.store(copy_is_swap_ptr + total_copies, 0)
+                    total_copies += 1
+                else:
+                    can_scratch = 0
 
             step_idx += 1
+        tl.debug_barrier()
 
     tl.store(num_copies_ptr, total_copies)
+    tl.debug_barrier()
 
     # 4. Write resolved output slots.
     _write_out_slots(
@@ -298,12 +326,9 @@ def _ewma_rebalance_kernel(
     IS_EXCLUSIVE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Fused single-warp EWMA rebalance: clear scratch, pair top offloaded vs. coldest victims."""
+    """Fused single-warp EWMA rebalance: pair top offloaded vs. coldest victims, keeping scratch."""
     offs = tl.arange(0, BLOCK)
     zeros_u8 = tl.zeros((BLOCK,), dtype=tl.uint8)
-    _clear_scratch_slots(
-        item_to_slot_ptr, scratch_items_ptr, num_items, num_resident, num_scratch, slot_base
-    )
     base = 0
     while base < num_items:
         idx = base + offs
@@ -314,9 +339,11 @@ def _ewma_rebalance_kernel(
         s_idx = s_base + offs
         tl.store(touched_slots_ptr + s_idx, zeros_u8, mask=s_idx < num_resident)
         s_base += BLOCK
+    tl.debug_barrier()
 
     slot_base_i64 = tl.cast(slot_base, tl.int64)
     res_end_i64 = slot_base_i64 + num_resident
+    scr_end_i64 = res_end_i64 + num_scratch
     neg_inf = float("-inf")
     total_copies = 0
     k = 0
@@ -358,6 +385,11 @@ def _ewma_rebalance_kernel(
                     done = 1
                 else:
                     h_idx = tl.load(item_to_host_ptr + best_e)
+                    cur_e_slot_i64 = tl.load(item_to_slot_ptr + best_e).to(tl.int64)
+                    if (cur_e_slot_i64 >= res_end_i64) & (cur_e_slot_i64 < scr_end_i64):
+                        tl.store(
+                            scratch_items_ptr + (cur_e_slot_i64 - res_end_i64).to(tl.int32), -1
+                        )
                     tl.store(touched_items_ptr + best_e, 1)
                     if occ_v >= 0:
                         tl.store(touched_items_ptr + occ_v, 1)
@@ -379,6 +411,7 @@ def _ewma_rebalance_kernel(
                     )
                     total_copies += 1
                     k += 1
+        tl.debug_barrier()
 
     tl.store(num_copies_ptr, total_copies)
 
@@ -412,7 +445,7 @@ def launch_ewma_fetch_plan(
     max_copies = min(num_req, eff_max_promote + num_scratch)
 
     seen_miss = torch.empty((max(1, num_items),), dtype=torch.uint8, device=dev)
-    pinned_slots = torch.empty((max(1, num_resident),), dtype=torch.uint8, device=dev)
+    pinned_dev = torch.empty((max(1, num_resident + num_scratch),), dtype=torch.uint8, device=dev)
     miss_buf = torch.empty((max(1, num_req),), dtype=torch.int32, device=dev)
     copy_host_ids = torch.empty((max(1, max_copies),), dtype=torch.int32, device=dev)
     copy_dev_slots = torch.empty((max(1, max_copies),), dtype=torch.int32, device=dev)
@@ -431,7 +464,7 @@ def launch_ewma_fetch_plan(
             hit_count,
             step,
             seen_miss,
-            pinned_slots,
+            pinned_dev,
             miss_buf,
             copy_host_ids,
             copy_dev_slots,
