@@ -70,24 +70,22 @@ def _store_tile_meta_m1(st_m1, st_um, half, k_sc_tok, v_sc_tok, um_or_vb, v_wmax
 @gluon.jit
 def _load_b128_pair_k4(
     tok_bs,
-    seed_addr,
     w_kp,
     half,
     pair_i: gl.constexpr,
     N_W_KP: gl.constexpr,
     N_KP_PER_WARP: gl.constexpr,
 ):
-    """Load 2 kps of 4-bpw bitstream via ONE global_load_b128 + 1 masked overlap/seed load."""
+    """Load 2 kps of 4-bpw bitstream via ONE global_load_b128 + 1 masked overlap/wrap load."""
     kp0_w = (w_kp * N_KP_PER_WARP + pair_i * 2) * 4
     r0, r1, r2, r3 = _gload_b128_u32x4(tok_bs, kp0_w + half * 4)
     if pair_i == (N_KP_PER_WARP // 2) - 1:
-        is_last_half = (w_kp == (N_W_KP - 1)) & (half == 1)
-        need_next = (half == 1) & (~is_last_half)
-        wn = gl.where(
-            is_last_half,
-            gl.load(seed_addr, mask=is_last_half, other=0).to(gl.uint32),
-            gl.load(tok_bs + kp0_w + 8, mask=need_next, other=0),
-        )
+        if N_W_KP == 1:
+            wn = gl.load(tok_bs, mask=half == 1, other=0)
+        else:
+            is_last_half = (w_kp == (N_W_KP - 1)) & (half == 1)
+            wrap_off = gl.where(is_last_half, 0, kp0_w + 8)
+            wn = gl.load(tok_bs + wrap_off, mask=half == 1, other=0)
     else:
         wn = gl.load(tok_bs + kp0_w + 8, mask=half == 1, other=0)
     return r0, r1, r2, r3, wn
@@ -185,12 +183,10 @@ def _qk_pass_m1(
 @gluon.jit
 def _stage_k_generic_m1(
     k_tok_bs,
-    k_seed_addr,
     k_st_split,
     w_kp,
     half,
     half_u,
-    last_wkp_h1,
     N_W_KP: gl.constexpr,
     N_KP_PER_WARP: gl.constexpr,
     K_BPW: gl.constexpr,
@@ -203,12 +199,11 @@ def _stage_k_generic_m1(
     s_p1,
 ):
     """Cooperatively decode and stage K slices into LDS for generic (non-b128) rates."""
-    k_seed_w = gl.load(k_seed_addr, mask=last_wkp_h1, other=0).to(gl.uint32)
     for loc in gl.static_range(N_KP_PER_WARP):
         kp_i = w_kp * N_KP_PER_WARP + loc
         last_m = (w_kp == (N_W_KP - 1)) if ((loc == N_KP_PER_WARP - 1) and N_W_KP > 1) else None
         kp0, kp1, kp2, kp3 = _load_decode_16elems_tokmajor(
-            k_tok_bs, half, half_u, k_seed_w, kp_i, loc == N_KP_PER_WARP - 1,
+            k_tok_bs, half, half_u, kp_i, loc == N_KP_PER_WARP - 1,
             K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
             LAST_LANE_MASK=last_m,
         )  # fmt: skip
@@ -221,12 +216,10 @@ def _stage_k_generic_m1(
 @gluon.jit
 def _stage_v_generic_m1(
     v_tok_bs,
-    v_seed_addr,
     v_st_split,
     w_kp,
     half,
     half_u,
-    last_wkp_h1,
     t_word,
     sel_tr1,
     sel_tr2,
@@ -243,12 +236,11 @@ def _stage_v_generic_m1(
     s_p1,
 ):
     """Cooperatively decode, 4x4 transpose, and stage V slices into LDS for generic rates."""
-    v_seed_w = gl.load(v_seed_addr, mask=last_wkp_h1, other=0).to(gl.uint32)
     for loc in gl.static_range(N_KP_PER_WARP):
         kp_v = w_kp * N_KP_PER_WARP + loc
         last_m = (w_kp == (N_W_KP - 1)) if ((loc == N_KP_PER_WARP - 1) and N_W_KP > 1) else None
         va0, va1, va2, va3 = _load_decode_16elems_tokmajor(
-            v_tok_bs, half, half_u, v_seed_w, kp_v, loc == N_KP_PER_WARP - 1,
+            v_tok_bs, half, half_u, kp_v, loc == N_KP_PER_WARP - 1,
             V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
             LAST_LANE_MASK=last_m,
         )  # fmt: skip
@@ -298,7 +290,7 @@ def _prefetch_sparse_pt(
     """Resolve logical page and issue page-table load for a prefetched sparse block."""
     blk_ok = in_blks & (raw_blk4 >= 0)
     blk_nn = gl.where(blk_ok, raw_blk4, 0)
-    logical_p = blk_nn >> LOG2_B4
+    logical_p = blk_nn if LOG2_B4 == 0 else (blk_nn >> LOG2_B4)
     lp_ok = blk_ok & (logical_p < max_pages)
     raw_page = gl.load(pt_row + gl.minimum(logical_p, pg_lim).to(gl.int64) * pt_sp).to(gl.int32)
     return blk_nn, lp_ok, raw_page
@@ -331,10 +323,8 @@ def _trellis_prefill_m1_rdna4_kernel(
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32
-    k_seed_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] uint16
     k_scale_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] fp32
     v_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, V_WPB] uint32
-    v_seed_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] uint16
     v_scale_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] fp32
     page_table_ptr,  # [B, max_pages] int32 (dummy when not HAS_PAGE_TABLE)
     num_pages_ptr,  # [B] int32
@@ -347,10 +337,8 @@ def _trellis_prefill_m1_rdna4_kernel(
     out_rot_ptr,  # [B, H_eff, split_k, M_pad, D] fp32
     lse_ptr,  # [B, H_eff, split_k, M_pad] fp32 (base-2 log)
     k_bs_s0,
-    k_sd_s0,
     k_sc_s0,
     v_bs_s0,
-    v_sd_s0,
     v_sc_s0,
     pt_sb,
     pt_sp,
@@ -406,7 +394,9 @@ def _trellis_prefill_m1_rdna4_kernel(
     V_WPB: gl.constexpr = (V_BPW * HEAD_DIM) // 32
     N_KPAIRS: gl.constexpr = HEAD_DIM // 32
     BLKS4_PER_PAGE: gl.constexpr = PAGE_TOK // 4
-    LOG2_PT: gl.constexpr = 4 if PAGE_TOK == 16 else (5 if PAGE_TOK == 32 else 6)
+    LOG2_PT: gl.constexpr = (
+        2 if PAGE_TOK == 4 else (4 if PAGE_TOK == 16 else (5 if PAGE_TOK == 32 else 6))
+    )
     LOG2_B4: gl.constexpr = LOG2_PT - 2
 
     N_W_KP: gl.constexpr = NUM_WARPS // 4
@@ -597,7 +587,11 @@ def _trellis_prefill_m1_rdna4_kernel(
             )
             tok_valid = lp_ok & (raw_page >= 0) & (raw_page < num_pool_pages)
             page_id = gl.where(tok_valid, raw_page, 0)
-            tok_in_page = gl.where(tok_valid, ((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | t4, 0)
+            tok_in_page = gl.where(
+                tok_valid,
+                t4 if BLKS4_PER_PAGE == 1 else (((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | t4),
+                0,
+            )
         else:
             tok_valid = gl.zeros([THREADS], gl.int1, layout)
             page_id = gl.zeros([THREADS], gl.int32, layout)
@@ -616,7 +610,6 @@ def _trellis_prefill_m1_rdna4_kernel(
         page_id64 = page_id.to(gl.int64)
         tok_in_p64 = tok_in_page.to(gl.int64)
         k_tok_bs = k_bs_ptr + page_id64 * k_bs_s0 + h_k_bs_off + tok_in_p64 * K_WPB
-        k_seed_addr = k_seed_ptr + page_id64 * k_sd_s0 + h_meta_off + tok_in_p64
 
         k_sc_tok = gl.load(
             k_scale_ptr + page_id64 * k_sc_s0 + h_meta_off + tok_in_p64,
@@ -645,7 +638,6 @@ def _trellis_prefill_m1_rdna4_kernel(
             if (HAS_UNION_MASK and MASK_WORDS == 2)
             else (st_m1 + _UM_LDS_OFF)
         )
-        last_wkp_h1 = (half == 1) if N_W_KP == 1 else ((w_kp == (N_W_KP - 1)) & (half == 1))
 
         # Stage 1: Cooperative K (+ V together when DISJOINT_KV: <=2 kps/warp -> 2 barriers/tile).
         if DISJOINT_KV:
@@ -653,14 +645,13 @@ def _trellis_prefill_m1_rdna4_kernel(
                 t4, g4, half, warp_k_base + V_LDS_OFF
             )
             v_tok_bs = v_bs_ptr + page_id64 * v_bs_s0 + h_v_bs_off + tok_in_p64 * V_WPB
-            v_seed_addr = v_seed_ptr + page_id64 * v_sd_s0 + h_meta_off + tok_in_p64
             if USE_B128_K4 and USE_B128_V4:
                 # Hot path (D=256 bm=256, D=128 bm=128, K4V4): issue K+V b128 together before wait!
                 kr0, kr1, kr2, kr3, k_wn = _load_b128_pair_k4(
-                    k_tok_bs, k_seed_addr, w_kp, half, 0, N_W_KP, N_KP_PER_WARP
+                    k_tok_bs, w_kp, half, 0, N_W_KP, N_KP_PER_WARP
                 )
                 vr0, vr1, vr2, vr3, v_wn = _load_b128_pair_k4(
-                    v_tok_bs, v_seed_addr, w_kp, half, 0, N_W_KP, N_KP_PER_WARP
+                    v_tok_bs, w_kp, half, 0, N_W_KP, N_KP_PER_WARP
                 )
                 kp00, kp01, kp02, kp03, kp10, kp11, kp12, kp13 = _decode_k_pair_k4(
                     kr0, kr1, kr2, kr3, k_wn, half, L_BITS,
@@ -688,19 +679,19 @@ def _trellis_prefill_m1_rdna4_kernel(
                     _barrier_wait()
                 _store_tile_meta_m1(st_m1, st_um, half, k_sc_tok, v_sc_tok, um_or_vb, v_wmax)
                 _stage_k_generic_m1(
-                    k_tok_bs, k_seed_addr, k_st_split, w_kp, half, half_u, last_wkp_h1,
+                    k_tok_bs, k_st_split, w_kp, half, half_u,
                     N_W_KP, N_KP_PER_WARP, K_BPW, L_BITS,
                     s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
                 )  # fmt: skip
                 _stage_v_generic_m1(
-                    v_tok_bs, v_seed_addr, v_st_split, w_kp, half, half_u, last_wkp_h1,
+                    v_tok_bs, v_st_split, w_kp, half, half_u,
                     t_word, sel_tr1, sel_tr2, False, N_W_KP, N_KP_PER_WARP, V_BPW, L_BITS,
                     s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
                 )  # fmt: skip
         elif USE_B128_K4:
             for pair_i in gl.static_range(N_KP_PAIRS):
                 kr0, kr1, kr2, kr3, k_wn = _load_b128_pair_k4(
-                    k_tok_bs, k_seed_addr, w_kp, half, pair_i, N_W_KP, N_KP_PER_WARP
+                    k_tok_bs, w_kp, half, pair_i, N_W_KP, N_KP_PER_WARP
                 )
                 kp00, kp01, kp02, kp03, kp10, kp11, kp12, kp13 = _decode_k_pair_k4(
                     kr0, kr1, kr2, kr3, k_wn, half, L_BITS,
@@ -725,7 +716,7 @@ def _trellis_prefill_m1_rdna4_kernel(
                 _barrier_wait()
             _store_tile_meta_m1(st_m1, st_um, half, k_sc_tok, v_sc_tok, um_or_vb, v_wmax)
             _stage_k_generic_m1(
-                k_tok_bs, k_seed_addr, k_st_split, w_kp, half, half_u, last_wkp_h1,
+                k_tok_bs, k_st_split, w_kp, half, half_u,
                 N_W_KP, N_KP_PER_WARP, K_BPW, L_BITS,
                 s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
             )  # fmt: skip
@@ -820,11 +811,10 @@ def _trellis_prefill_m1_rdna4_kernel(
             vp_id64 = page_id.to(gl.int64)
             vt_in64 = tok_in_page.to(gl.int64)
             v_tok_bs = v_bs_ptr + vp_id64 * v_bs_s0 + h_v_bs_off + vt_in64 * V_WPB
-            v_seed_addr = v_seed_ptr + vp_id64 * v_sd_s0 + h_meta_off + vt_in64
             if USE_B128_V4:
                 for pair_i in gl.static_range(N_KP_PAIRS):
                     vr0, vr1, vr2, vr3, v_wn = _load_b128_pair_k4(
-                        v_tok_bs, v_seed_addr, w_kp, half, pair_i, N_W_KP, N_KP_PER_WARP
+                        v_tok_bs, w_kp, half, pair_i, N_W_KP, N_KP_PER_WARP
                     )
                     va0, va1, va2, va3, vb0, vb1, vb2, vb3 = _decode_transpose_v_pair_k4(
                         vr0, vr1, vr2, vr3, v_wn, half, sel_tr1, sel_tr2,
@@ -839,7 +829,7 @@ def _trellis_prefill_m1_rdna4_kernel(
                     _sched_barrier()
             else:
                 _stage_v_generic_m1(
-                    v_tok_bs, v_seed_addr, v_st_split, w_kp, half, half_u, last_wkp_h1,
+                    v_tok_bs, v_st_split, w_kp, half, half_u,
                     t_word, sel_tr1, sel_tr2, True, N_W_KP, N_KP_PER_WARP, V_BPW, L_BITS,
                     s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
                 )  # fmt: skip
@@ -902,7 +892,11 @@ def _trellis_prefill_m1_rdna4_kernel(
         if FAST_PREFETCH:
             tok_valid = lp_ok & (raw_page >= 0) & (raw_page < num_pool_pages)
             page_id = gl.where(tok_valid, raw_page, 0)
-            tok_in_page = gl.where(tok_valid, ((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | t4, 0)
+            tok_in_page = gl.where(
+                tok_valid,
+                t4 if BLKS4_PER_PAGE == 1 else (((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | t4),
+                0,
+            )
 
     has_work = running_denom > 0.0
     inv_den = gl.where(has_work, 1.0 / gl.maximum(running_denom, 1e-30), 0.0)

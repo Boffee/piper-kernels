@@ -49,10 +49,8 @@ def _trellis_prefill_m1_nvidia_kernel(
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32
-    k_seed_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] uint16
     k_scale_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] fp32
     v_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, V_WPB] uint32
-    v_seed_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] uint16
     v_scale_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] fp32
     page_table_ptr,  # [B, max_pages] int32 (dummy when not HAS_PAGE_TABLE)
     num_pages_ptr,  # [B] int32
@@ -65,10 +63,8 @@ def _trellis_prefill_m1_nvidia_kernel(
     out_rot_ptr,  # [B, H_eff, split_k, M_pad, D] fp32
     lse_ptr,  # [B, H_eff, split_k, M_pad] fp32 (base-2 log)
     k_bs_s0,
-    k_sd_s0,
     k_sc_s0,
     v_bs_s0,
-    v_sd_s0,
     v_sc_s0,
     pt_sb,
     pt_sp,
@@ -227,8 +223,8 @@ def _trellis_prefill_m1_nvidia_kernel(
     )  # fmt: skip
     tbl = (active_items, num_pool_pages, max_pages, pt_row, pt_sp, bt_row, um_row)
     kv_ptrs = (
-        k_scale_ptr, v_scale_ptr, k_seed_ptr, v_seed_ptr, k_bs_ptr, v_bs_ptr,
-        k_sc_s0, v_sc_s0, k_sd_s0, v_sd_s0, k_bs_s0, v_bs_s0,
+        k_scale_ptr, v_scale_ptr, k_bs_ptr, v_bs_ptr,
+        k_sc_s0, v_sc_s0, k_bs_s0, v_bs_s0,
     )  # fmt: skip
     k_ldm_addr = _m1_k_ldm_base(smem_addr, d_half, lane, zero_i32, SPLIT_D)
     if N_STAGE_PASSES == 1:
@@ -257,8 +253,8 @@ def _trellis_prefill_m1_nvidia_kernel(
         else:
             cur_val, cur_um = zero_i32 != 0, zero_u32
             cur_ks, cur_vs = zero_f32, zero_f32
-            cur_kb = _zero_burst_le4(zero_u32, K_BPW)
-            cur_vb = _zero_burst_le4(zero_u32, V_BPW)
+            cur_kb = _zero_burst_le4(zero_u32, K_BPW, IS_D256)
+            cur_vb = _zero_burst_le4(zero_u32, V_BPW, IS_D256)
 
     for tile_idx in range(t_start, t_end):
         if PREFETCH_NEXT:
@@ -268,9 +264,11 @@ def _trellis_prefill_m1_nvidia_kernel(
                 meta_addr, IS_D256, HAS_UNION_MASK, MASK_WORDS,
             )  # fmt: skip
             if N_STAGE_PASSES == 1:
-                _m1_decode_store_k_16b_smem(_unpack_burst_le4(cur_kb, K_BPW), tid4, k_st, K_BPW)
+                _m1_decode_store_k_16b_smem(
+                    _unpack_burst_le4(cur_kb, K_BPW, IS_D256), tid4, k_st, K_BPW, IS_D256
+                )
                 _m1_decode_transpose_store_v_smem(
-                    _unpack_burst_le4(cur_vb, V_BPW), tid4, g_lo_s, v_st, V_BPW
+                    _unpack_burst_le4(cur_vb, V_BPW, IS_D256), tid4, g_lo_s, v_st, V_BPW, IS_D256
                 )
             else:
                 # 4-step pipelined 2-pass Stage 1 keeps cur_vb & p1_vb disjoint (-5 regs).
@@ -279,7 +277,9 @@ def _trellis_prefill_m1_nvidia_kernel(
                     IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
                     HAS_UNION_MASK, MASK_WORDS,
                 )  # fmt: skip
-                _m1_decode_store_k_16b_smem(_unpack_burst_le4(cur_kb, K_BPW), tid4, k_st, K_BPW)
+                _m1_decode_store_k_16b_smem(
+                    _unpack_burst_le4(cur_kb, K_BPW, IS_D256), tid4, k_st, K_BPW, IS_D256
+                )
                 is_last_d_s = d_half_st == 1
                 h_kv64_s = h_kv.to(gl.int64)
                 h_meta_s = h_kv64_s * PAGE_TOK
@@ -288,18 +288,20 @@ def _trellis_prefill_m1_nvidia_kernel(
                     tid4, IS_D256, PAGE_TOK, K_WPB, K_BPW,
                 )  # fmt: skip
                 _m1_decode_transpose_store_v_smem(
-                    _unpack_burst_le4(cur_vb, V_BPW), tid4, g_lo_s, v_st, V_BPW
+                    _unpack_burst_le4(cur_vb, V_BPW, IS_D256), tid4, g_lo_s, v_st, V_BPW, IS_D256
                 )
                 p1_vb = _m1_load_v_burst(
-                    p1_p64, p1_t64, p1_val, h_kv64_s, h_meta_s, kv_ptrs, d_half_st, is_last_d_s,
+                    p1_p64, p1_t64, h_kv64_s, kv_ptrs, d_half_st, is_last_d_s,
                     tid4, IS_D256, PAGE_TOK, V_WPB, V_BPW,
                 )  # fmt: skip
                 _m1_store_stage_meta(
                     tok_w_base + 32, p1_val, p1_um, p1_ks, p1_vs, d_half_st, lane, tid4,
                     meta_addr, IS_D256, HAS_UNION_MASK, MASK_WORDS,
                 )  # fmt: skip
-                _m1_decode_store_k_16b_smem(p1_kb, tid4, k_st + _M1_SUB_BYTES, K_BPW)
-                _m1_decode_transpose_store_v_smem(p1_vb, tid4, g_lo_s, v_st + _M1_SUB_BYTES, V_BPW)
+                _m1_decode_store_k_16b_smem(p1_kb, tid4, k_st + _M1_SUB_BYTES, K_BPW, IS_D256)
+                _m1_decode_transpose_store_v_smem(
+                    p1_vb, tid4, g_lo_s, v_st + _M1_SUB_BYTES, V_BPW, IS_D256
+                )
         elif N_STAGE_PASSES == 1:
             _m1_stage_8tok_pass(
                 tile_idx, tok_w_base, tbl, sp_win, h_kv, kv_ptrs, d_half_st, lane, tid4,

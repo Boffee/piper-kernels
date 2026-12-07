@@ -695,29 +695,23 @@ def test_gpu_s3_fifo_cuda_graph_capture_and_replay_with_noop_commits() -> None:
 
 @pytest.mark.gpu
 @_GPU
-def test_gpu_trellis_kv_page_pool_offload_end_to_end() -> None:
+@pytest.mark.parametrize("page_tokens", [4, 16])
+def test_gpu_trellis_kv_page_pool_offload_end_to_end(page_tokens: int) -> None:
     """End-to-end paged TrellisKVPagePool backed by inclusive S3-FIFO SlotCache."""
     dev = torch.device("cuda:0")
-    kv_heads, q_heads, head_dim, page_tokens = 4, 16, 128, 16
-    num_pages, num_res, num_scr = 12, 4, 2
+    kv_heads, q_heads, head_dim, num_pages, num_res, num_scr = 4, 16, 128, 12, 4, 2
     specs = trellis_kv_storage_specs(
         1, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4
     )
-    field_order = (
-        "key_bitstreams",
-        "key_seeds",
-        "key_scale",
-        "value_bitstreams",
-        "value_seeds",
-        "value_scale",
-    )
+    field_order = tuple(specs.keys())
     offsets: list[int] = []
-    cur = 0
+    page_bytes = 0
     for name in field_order:
         shape, dtype = specs[name]
-        offsets.append(cur)
-        cur = _align16(cur + int(torch.empty(shape, dtype=dtype).numel()) * dtype.itemsize)
-    page_bytes = cur
+        offsets.append(page_bytes)
+        page_bytes = _align16(
+            page_bytes + int(torch.empty(shape, dtype=dtype).numel()) * dtype.itemsize
+        )
 
     def _wrap_pool(slab_2d: torch.Tensor) -> TrellisKVPagePool:
         n_slots = slab_2d.shape[0]
@@ -803,19 +797,29 @@ def test_gpu_trellis_kv_page_pool_offload_end_to_end() -> None:
             phys_slots = cache_fetch_(active_pages, kv_cache)
             assert (phys_slots >= 0).all()
 
-            out_cached = trellis_attention_decode(
-                q,
-                vram_pool,
-                phys_slots.unsqueeze(0),
-                torch.tensor([5], dtype=torch.int32, device=dev),
-            )
-            out_full = trellis_attention_decode(
-                q,
-                full_pool,
-                active_pages.unsqueeze(0),
-                torch.tensor([5], dtype=torch.int32, device=dev),
-            )
+            n_active = torch.tensor([5], dtype=torch.int32, device=dev)
+            out_cached = trellis_attention_decode(q, vram_pool, phys_slots.unsqueeze(0), n_active)
+            out_full = trellis_attention_decode(q, full_pool, active_pages.unsqueeze(0), n_active)
             torch.testing.assert_close(out_cached, out_full, rtol=0.0, atol=0.0)
+            if page_tokens == 4:
+                torch.testing.assert_close(
+                    trellis_attention_decode(
+                        q,
+                        vram_pool,
+                        None,
+                        block_indices=phys_slots.unsqueeze(0),
+                        num_blocks=n_active,
+                    ),
+                    trellis_attention_decode(
+                        q,
+                        full_pool,
+                        None,
+                        block_indices=active_pages.unsqueeze(0),
+                        num_blocks=n_active,
+                    ),
+                    rtol=0.0,
+                    atol=0.0,
+                )
 
 
 @pytest.mark.gpu

@@ -44,19 +44,6 @@ def get_v1_l11_codebook_h2(device: torch.device) -> torch.Tensor:
         return q_h2.to(device=device)
 
 
-def compute_viterbi_slice_ctas(
-    num_ctas: int, head_dim: int, cap: int, bpw: int, l2_budget_mb: int
-) -> int:
-    """Slice Viterbi backpointers to fit the L2 cache budget (aligned to 8 CTAs = 64 tokens)."""
-    bp_bytes = 2 if bpw == 2 else (4 if bpw <= 4 else 8)
-    bytes_per_cta = head_dim * cap * bp_bytes
-    if num_ctas * bytes_per_cta <= l2_budget_mb * 1024 * 1024:
-        return num_ctas
-    max_ctas = (l2_budget_mb * 1024 * 1024) // bytes_per_cta
-    max_ctas = max(512, (max_ctas // 8) * 8)
-    return min(num_ctas, max_ctas)
-
-
 @triton.jit
 def _signed_hadamard_signs(d, D: tl.constexpr):
     """Deterministic SHA-256('piper-kernels/signed-hadamard/v1') sign vector for D=128 or D=256."""
@@ -129,11 +116,12 @@ def _rht_uncentered_pack_kernel(
     raw_ptr,  # [num_new_pages, kv_heads, page_tokens, D] fp16/bf16 (strided outer dims)
     page_ids_ptr,  # [num_new_pages] int32
     x_rot_t_ptr,  # [cdiv(total_tokens, 64), D, 64] fp16 (RMS-normalized in [-sqrt(D), sqrt(D)])
-    x_rms_ptr,  # [total_tokens] fp32 (per-token rotated RMS scale)
-    w_pairs_ptr,  # [total_tokens // 8, D + 1, 4] uint32 (reversed half2 target pairs)
+    x_rms_ptr,  # [cdiv(total_tokens, 8) * 8] fp32 (per-token rotated RMS scale)
+    w_pairs_ptr,  # [cdiv(total_tokens, 8), D, 4] uint32 (reversed half2 target pairs)
     raw_s0,
     raw_s1,
     raw_s2,
+    total_tokens,
     num_pool_pages,
     kv_heads,
     PAGE_TOK: tl.constexpr,
@@ -144,20 +132,44 @@ def _rht_uncentered_pack_kernel(
     """Single-pass uncentered signed RHT + RMS-normalized staging + reversed half2 packing."""
     cta = tl.program_id(0).to(tl.int64)
     tok_base = cta * 8
-    page_local = tok_base // (kv_heads * PAGE_TOK)
-    rem = tok_base % (kv_heads * PAGE_TOK)
-    h_kv = rem // PAGE_TOK
-    tok_in_page = rem % PAGE_TOK
-
-    dst_page = tl.load(page_ids_ptr + page_local).to(tl.int32)
-    if (dst_page < 0) | (dst_page >= num_pool_pages):
-        return
-
     d = tl.arange(0, D)
     signs_v = _signed_hadamard_signs(d, D)
-    base = page_local * raw_s0 + h_kv * raw_s1
-    tok_offs = (tok_in_page + tl.arange(0, 8)[:, None]).to(tl.int64) * raw_s2 + d[None, :]
-    x = tl.load(raw_ptr + base + tok_offs).to(tl.float32) * signs_v[None, :]
+    if PAGE_TOK >= 8:
+        page_local = tok_base // (kv_heads * PAGE_TOK)
+        rem = tok_base % (kv_heads * PAGE_TOK)
+        h_kv = rem // PAGE_TOK
+        tok_in_page = rem % PAGE_TOK
+
+        dst_page = tl.load(page_ids_ptr + page_local).to(tl.int32)
+        if (dst_page < 0) | (dst_page >= num_pool_pages):
+            return
+
+        base = page_local * raw_s0 + h_kv * raw_s1
+        tok_offs = (tok_in_page + tl.arange(0, 8)[:, None]).to(tl.int64) * raw_s2 + d[None, :]
+        x = tl.load(raw_ptr + base + tok_offs).to(tl.float32) * signs_v[None, :]
+    else:
+        tok_g = tok_base + tl.arange(0, 8).to(tl.int64)
+        in_tok = tok_g < total_tokens
+        safe_tok = tl.where(in_tok, tok_g, 0)
+        page_local = safe_tok // (kv_heads * PAGE_TOK)
+        rem = safe_tok % (kv_heads * PAGE_TOK)
+        h_kv = rem // PAGE_TOK
+        tok_in_page = rem % PAGE_TOK
+
+        dst_page = tl.load(page_ids_ptr + page_local, mask=in_tok, other=-1).to(tl.int32)
+        valid_tok = in_tok & (dst_page >= 0) & (dst_page < num_pool_pages)
+        if tl.sum(valid_tok.to(tl.int32), axis=0) == 0:
+            return
+
+        tok_base_offs = page_local * raw_s0 + h_kv * raw_s1 + tok_in_page * raw_s2
+        x = (
+            tl.load(
+                raw_ptr + tok_base_offs[:, None] + d[None, :],
+                mask=valid_tok[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            * signs_v[None, :]
+        )
     x = _wht_inreg_rows(x, 8, D)
 
     x_max = tl.max(tl.abs(x), axis=1)
@@ -190,7 +202,7 @@ def _rht_uncentered_pack_kernel(
     h2 = tl.trans(lo | (hi << 16), (1, 0))
     t_rev = (D - 1) - d
     tl.store(
-        w_pairs_ptr + (cta * (D + 1) + t_rev[:, None]) * 4 + tl.arange(0, 4)[None, :],
+        w_pairs_ptr + (cta * D + t_rev[:, None]) * 4 + tl.arange(0, 4)[None, :],
         h2,
     )
 
@@ -884,130 +896,3 @@ def _build_sparse_block_union_kernel(
         gm_i32 = grp_mask.to(tl.int32)
         for j in tl.static_range(4):
             tl.store(out_mask_ptr + m_base + j, gm_i32, mask=do_store)
-
-
-@triton.jit
-def _v1_traceback_scatter_paged_kernel(
-    x_rot_t_ptr,  # [cdiv(total_tokens, 64), D, 64] fp16 (RMS-normalized 64-tok groups)
-    x_rms_ptr,  # [total_tokens] fp32 (per-token rotated RMS scale)
-    bp_ptr,  # slice-local BP
-    end_j_ptr,  # [total_tokens] uint16
-    page_ids_ptr,  # [num_new_pages] int32
-    bs_out_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK, WPB] uint32 (strided dim 0)
-    seed_out_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK] uint16 (strided dim 0)
-    scale_out_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK] fp32 (strided dim 0)
-    bs_s0,
-    sd_s0,
-    sc_s0,
-    grp_offset,
-    cur_ctas,
-    total_tokens,
-    num_pool_pages,
-    kv_heads,
-    PAGE_TOK: tl.constexpr,
-    T: tl.constexpr,
-    L: tl.constexpr,
-    K: tl.constexpr,
-    CAP: tl.constexpr,
-    WPB: tl.constexpr,
-    INV_SCALE: tl.constexpr,
-    IS_VALUE: tl.constexpr,
-):
-    """64-thread coalesced traceback scattering directly into token-major paged pool slots."""
-    local_grp = tl.program_id(0).to(tl.int64)
-    global_grp = local_grp + grp_offset
-    lane = tl.arange(0, 64)
-    lane64 = lane.to(tl.int64)
-
-    local_tok = local_grp * 64 + lane64
-    global_tok = global_grp * 64 + lane64
-    in_bounds = (global_tok < total_tokens) & ((local_tok >> 3) < cur_ctas)
-    safe_global_tok = tl.where(in_bounds, global_tok, 0)
-    safe_local_cta = tl.where(in_bounds, local_tok >> 3, 0)
-
-    page_local = safe_global_tok // (kv_heads * PAGE_TOK)
-    rem = safe_global_tok % (kv_heads * PAGE_TOK)
-    h_kv = rem // PAGE_TOK
-    tok_in_page = rem % PAGE_TOK
-
-    dst_page = tl.load(page_ids_ptr + page_local, mask=in_bounds, other=-1).to(tl.int32)
-    valid = in_bounds & (dst_page >= 0) & (dst_page < num_pool_pages)
-    if tl.sum(valid.to(tl.int32), axis=0) == 0:
-        return
-    dst_page64 = tl.where(valid, dst_page, 0).to(tl.int64)
-
-    sub = (lane & 7).to(tl.int32)
-    j = tl.load(end_j_ptr + safe_global_tok, mask=valid, other=0).to(tl.int32)
-
-    M: tl.constexpr = L - K
-    BP_MODE: tl.constexpr = 0 if K == 2 else (1 if K <= 4 else 2)
-    K_MASK: tl.constexpr = (1 << K) - 1
-    bp_step_stride: tl.constexpr = CAP * (2 if BP_MODE == 2 else 1)
-    bp_cta_base = safe_local_cta * (T * bp_step_stride)
-    sub_shift2 = (sub * 2).to(tl.uint32)
-    sub_shift4 = (sub * 4).to(tl.uint32)
-    sub_word = (sub >> 2).to(tl.int64)
-    sub_shift8 = ((sub & 3) * 8).to(tl.uint32)
-
-    x_grp_base = global_grp * (T * 64) + lane64
-    bs_tok_base = dst_page64 * bs_s0 + h_kv * (PAGE_TOK * WPB) + tok_in_page * WPB
-
-    word_acc = tl.zeros((64,), dtype=tl.uint32)
-    xq = tl.zeros((64,), dtype=tl.float32)
-    qq = tl.zeros((64,), dtype=tl.float32)
-    bit_pos = 0
-    word_idx = 0
-
-    for elem in range(T):
-        t_fwd = T - 1 - elem
-        if BP_MODE == 0:
-            bp_w = tl.load(bp_ptr + bp_cta_base + t_fwd * CAP + j.to(tl.int64)).to(tl.uint32)
-            a = ((bp_w >> sub_shift2) & 0x3).to(tl.int32)
-        elif BP_MODE == 1:
-            bp_w = tl.load(bp_ptr + bp_cta_base + t_fwd * CAP + j.to(tl.int64))
-            a = ((bp_w >> sub_shift4) & 0xF).to(tl.int32)
-        else:
-            bp_w = tl.load(bp_ptr + bp_cta_base + (t_fwd * CAP + j.to(tl.int64)) * 2 + sub_word)
-            a = ((bp_w >> sub_shift8) & 0xFF).to(tl.int32)
-
-        st = (a << M) | j
-        h0 = st.to(tl.uint32) * 0x009E3779
-        bsum = tl.inline_asm_elementwise(
-            "v_sad_u8 $0, $1, 0, 0;",
-            "=v,v",
-            [h0],
-            dtype=tl.uint32,
-            is_pure=True,
-            pack=1,
-        )
-        q_int = ((bsum.to(tl.int32) - 510) * 63 + 128) >> 8
-        q_val = q_int.to(tl.float32) * INV_SCALE
-
-        x_val = tl.load(x_rot_t_ptr + x_grp_base + elem * 64, mask=in_bounds, other=0.0).to(
-            tl.float32
-        )
-        xq += x_val * q_val
-        qq += q_val * q_val
-
-        sym = (st & K_MASK).to(tl.uint32)
-        word_acc = word_acc | (sym << bit_pos)
-        next_bp = bit_pos + K
-        if next_bp >= 32:
-            tl.store(bs_out_ptr + bs_tok_base + word_idx, word_acc, mask=valid)
-            word_idx += 1
-            rem_b = next_bp - 32
-            word_acc = sym >> (K - rem_b) if rem_b > 0 else tl.zeros((64,), dtype=tl.uint32)
-            bit_pos = rem_b
-        else:
-            bit_pos = next_bp
-
-        j = st >> K
-
-    sd_off = dst_page64 * sd_s0 + h_kv * PAGE_TOK + tok_in_page
-    sc_off = dst_page64 * sc_s0 + h_kv * PAGE_TOK + tok_in_page
-    tl.store(seed_out_ptr + sd_off, j.to(tl.uint16), mask=valid)
-    rms = tl.load(x_rms_ptr + safe_global_tok, mask=valid, other=0.0)
-    scale_eff = ((xq / tl.maximum(qq, 1e-8)) * INV_SCALE) * rms
-    if IS_VALUE:
-        scale_eff = tl.maximum(scale_eff, 0.0)
-    tl.store(scale_out_ptr + sc_off, scale_eff, mask=valid)

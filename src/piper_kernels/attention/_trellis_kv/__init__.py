@@ -7,7 +7,7 @@ Module map:
 - ``driver.py``: shared host orchestration (chunking, scratch buffers, windows, live tail,
   Split-KV reduction) and NVIDIA/AMD backend routing.
 - ``_overlap.py``: aliasing / storage-overlap guards shared with ``_ops.py``.
-- ``triton.py``: vendor-neutral Triton helpers (query prep, traceback, live tail, Split-KV reduce).
+- ``triton.py``: vendor-neutral Triton helpers (RHT pack, query prep, live tail, Split-KV reduce).
 - ``reference.py``: PyTorch reference encoder and paged/sparse attention oracle.
 - ``_nvidia/``: NVIDIA SM8x/SM12x Gluon encoder and attention backend.
 - ``_amd/``: AMD RDNA4 Gluon encoder and attention backend.

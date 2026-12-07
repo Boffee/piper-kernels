@@ -5,6 +5,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Changed
+
+- `piper_kernels.attention`: **Breaking:** switched `TrellisKVPagePool` to a guard-free circular
+  tail-biting `V=1, L=11` format (removing `key_seeds` and `value_seeds` to shrink pool storage
+  from 6 to 4 tensors across `trellis_kv_storage_specs`, `TrellisKVPagePool.from_tensors`, and
+  custom-op schemas), added `page_tokens=4` support alongside `{16, 32, 64}` across dense/sparse
+  decode, prefill, S3-FIFO offload, and encoder kernels, and fused paged traceback + scale scatter
+  directly into the persistent RDNA4 Gluon Viterbi encoder (removing the separate traceback
+  kernel and unfused driver path; zero register spills across `sm_80..sm_121` and
+  `gfx1200`/`gfx1201`).
+
 ## [0.10.0rc3] - 2026-12-06
 
 Third release candidate for `0.10.0` adding the GPU-driven `piper_kernels.cache` offload domain

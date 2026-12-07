@@ -261,15 +261,11 @@ def _sum_qk4_from_smem(own_addr, partner_addr, off_bytes: gl.constexpr):
 
 @gluon.jit
 def _m1_load_kv_burst(
-    seed_ptr,
     bs_ptr,
-    sd_s0,
     bs_s0,
     p64,
     t64,
     h_kv64,
-    h_meta_off,
-    val_w,
     d_half,
     is_last_d,
     tid4,
@@ -278,8 +274,7 @@ def _m1_load_kv_burst(
     WPB: gl.constexpr,
     BPW: gl.constexpr,
 ):
-    """Issue coalesced seed + 128-dim K or V quad-burst global loads for 8 tokens."""
-    sd_w = gl.load(seed_ptr + p64 * sd_s0 + h_meta_off + t64, mask=val_w, other=0).to(gl.uint32)
+    """Issue coalesced 128-dim K or V quad-burst global loads for 8 tokens."""
     bs_half = (
         bs_ptr
         + p64 * bs_s0
@@ -287,7 +282,7 @@ def _m1_load_kv_burst(
         + t64 * WPB
         + (d_half.to(gl.int64) * (4 * BPW) if SPLIT_D else 0)
     )
-    return load_128d_local_burst(bs_half, tid4, sd_w, is_last_d, SPLIT_D, BPW)
+    return load_128d_local_burst(bs_half, tid4, is_last_d, SPLIT_D, BPW)
 
 
 @gluon.jit
@@ -308,14 +303,14 @@ def _m1_load_k_and_scales(
 ):
     """Load K/V per-token scales and K quad-burst, returning ``(p64, t64, ks, vs, k_burst)``."""
     (
-        k_scale_ptr, v_scale_ptr, k_seed_ptr, _v_seed_ptr, k_bs_ptr, _v_bs_ptr,
-        k_sc_s0, v_sc_s0, k_sd_s0, _v_sd_s0, k_bs_s0, _v_bs_s0,
+        k_scale_ptr, v_scale_ptr, k_bs_ptr, _v_bs_ptr,
+        k_sc_s0, v_sc_s0, k_bs_s0, _v_bs_s0,
     ) = kv_ptrs  # fmt: skip
     p64, t64 = pid_w.to(gl.int64), tip_w.to(gl.int64)
     ks_w = gl.load(k_scale_ptr + p64 * k_sc_s0 + h_meta_off + t64, mask=val_w, other=0.0)
     vs_w = gl.load(v_scale_ptr + p64 * v_sc_s0 + h_meta_off + t64, mask=val_w, other=0.0)
     k_burst = _m1_load_kv_burst(
-        k_seed_ptr, k_bs_ptr, k_sd_s0, k_bs_s0, p64, t64, h_kv64, h_meta_off, val_w,
+        k_bs_ptr, k_bs_s0, p64, t64, h_kv64,
         d_half, is_last_d, tid4, SPLIT_D, PAGE_TOK, K_WPB, K_BPW,
     )  # fmt: skip
     return p64, t64, ks_w, vs_w, k_burst
@@ -325,9 +320,7 @@ def _m1_load_k_and_scales(
 def _m1_load_v_burst(
     p64,
     t64,
-    val_w,
     h_kv64,
-    h_meta_off,
     kv_ptrs,
     d_half,
     is_last_d,
@@ -337,21 +330,21 @@ def _m1_load_v_burst(
     V_WPB: gl.constexpr,
     V_BPW: gl.constexpr,
 ):
-    """Load V seed + quad-burst from ``kv_ptrs`` for 8 tokens."""
+    """Load V quad-burst from ``kv_ptrs`` for 8 tokens."""
     (
-        _k_sc, _v_sc, _k_sd, v_seed_ptr, _k_bs, v_bs_ptr,
-        _k_scs, _v_scs, _k_sds, v_sd_s0, _k_bss, v_bs_s0,
+        _k_sc, _v_sc, _k_bs, v_bs_ptr,
+        _k_scs, _v_scs, _k_bss, v_bs_s0,
     ) = kv_ptrs  # fmt: skip
     return _m1_load_kv_burst(
-        v_seed_ptr, v_bs_ptr, v_sd_s0, v_bs_s0, p64, t64, h_kv64, h_meta_off, val_w,
+        v_bs_ptr, v_bs_s0, p64, t64, h_kv64,
         d_half, is_last_d, tid4, SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
     )  # fmt: skip
 
 
 @gluon.jit
-def _m1_decode_store_k_16b_smem(burst, tid4, k_st, BPW: gl.constexpr):
+def _m1_decode_store_k_16b_smem(burst, tid4, k_st, BPW: gl.constexpr, SPLIT_D: gl.constexpr):
     """Decode all 4 kpairs of K locally and ``STS.128`` 16B-XOR-swizzled for ``ldmatrix.x4``."""
-    w_ov = decode_local_overlap_word(burst[0], burst[6], tid4)
+    w_ov = decode_local_overlap_word(burst[0], burst[6], tid4, SPLIT_D)
     d0, d1 = decode_local_pair(burst, w_ov, 0, BPW)
     d2, d3 = decode_local_pair(burst, w_ov, 1, BPW)
     sts_v4_u32(k_st, d0, d1, d2, d3, 0)
@@ -363,11 +356,13 @@ def _m1_decode_store_k_16b_smem(burst, tid4, k_st, BPW: gl.constexpr):
 
 
 @gluon.jit
-def _m1_decode_transpose_store_v_smem(burst, tid4, g_lo, v_st, BPW: gl.constexpr):
+def _m1_decode_transpose_store_v_smem(
+    burst, tid4, g_lo, v_st, BPW: gl.constexpr, SPLIT_D: gl.constexpr
+):
     """Decode 4 kpairs of V locally, 4x4-byte transpose, and store dim-major for ``ldmatrix``."""
     sel_tr1 = gl.where((g_lo & 1) == 0, 0x6240, 0x3715).to(gl.uint32)
     sel_tr2 = gl.where(g_lo < 2, 0x5410, 0x3276).to(gl.uint32)
-    w_ov = decode_local_overlap_word(burst[0], burst[6], tid4)
+    w_ov = decode_local_overlap_word(burst[0], burst[6], tid4, SPLIT_D)
     v_st1 = v_st ^ 16
     for pair_i in gl.static_range(4):
         d0, d1 = decode_local_pair(burst, w_ov, pair_i, BPW)
@@ -377,50 +372,23 @@ def _m1_decode_transpose_store_v_smem(burst, tid4, g_lo, v_st, BPW: gl.constexpr
 
 
 @gluon.jit
-def _pack_burst_le4(burst, BPW: gl.constexpr):
+def _pack_burst_le4(burst, BPW: gl.constexpr, SPLIT_D: gl.constexpr):
     """Strip unused alias slots from a ``BPW <= 5`` burst before carrying across phis."""
-    w0, w1, w2, w3, w4, _w5, w_end = burst
-    if BPW == 2:
-        packed = (w0, w1, w_end)
-    elif BPW == 3:
-        packed = (w0, w1, w2, w_end)
-    elif BPW == 4:
-        packed = (w0, w1, w2, w3, w_end)
-    else:
-        packed = (w0, w1, w2, w3, w4, w_end)
-    return packed
+    return burst[:BPW] + ((burst[6],) if SPLIT_D else ())
 
 
 @gluon.jit
-def _unpack_burst_le4(packed, BPW: gl.constexpr):
+def _unpack_burst_le4(packed, BPW: gl.constexpr, SPLIT_D: gl.constexpr):
     """Restore the 7-tuple burst layout expected by K/V decode helpers."""
-    if BPW == 2:
-        w0, w1, w_end = packed
-        burst = (w0, w1, w0, w0, w0, w0, w_end)
-    elif BPW == 3:
-        w0, w1, w2, w_end = packed
-        burst = (w0, w1, w2, w0, w0, w0, w_end)
-    elif BPW == 4:
-        w0, w1, w2, w3, w_end = packed
-        burst = (w0, w1, w2, w3, w0, w0, w_end)
-    else:
-        w0, w1, w2, w3, w4, w_end = packed
-        burst = (w0, w1, w2, w3, w4, w0, w_end)
-    return burst
+    w0 = packed[0]
+    w_end = packed[BPW] if SPLIT_D else w0
+    return packed[:BPW] + (w0,) * (6 - BPW) + (w_end,)
 
 
 @gluon.jit
-def _zero_burst_le4(zero_u32, BPW: gl.constexpr):
+def _zero_burst_le4(zero_u32, BPW: gl.constexpr, SPLIT_D: gl.constexpr):
     """Return a zero-initialized packed burst matching ``_pack_burst_le4``."""
-    if BPW == 2:
-        packed = (zero_u32, zero_u32, zero_u32)
-    elif BPW == 3:
-        packed = (zero_u32, zero_u32, zero_u32, zero_u32)
-    elif BPW == 4:
-        packed = (zero_u32, zero_u32, zero_u32, zero_u32, zero_u32)
-    else:
-        packed = (zero_u32, zero_u32, zero_u32, zero_u32, zero_u32, zero_u32)
-    return packed
+    return (zero_u32,) * (BPW + (1 if SPLIT_D else 0))
 
 
 @gluon.jit
@@ -482,7 +450,7 @@ def _m1_prefetch_kv_payload(
     V_BPW: gl.constexpr,
     SPLIT_D: gl.constexpr,
 ):
-    """Hop 2: issue coalesced K/V scale, seed, and bitstream burst global loads for ``BPW <= 4``."""
+    """Hop 2: issue coalesced K/V scale and bitstream burst global loads for ``BPW <= 4``."""
     is_last_d = d_half == 1
     h_kv64 = h_kv.to(gl.int64)
     h_meta_off = h_kv64 * PAGE_TOK
@@ -491,10 +459,15 @@ def _m1_prefetch_kv_payload(
         SPLIT_D, PAGE_TOK, K_WPB, K_BPW,
     )  # fmt: skip
     v_burst = _m1_load_v_burst(
-        p64, t64, val_w, h_kv64, h_meta_off, kv_ptrs, d_half, is_last_d, tid4,
+        p64, t64, h_kv64, kv_ptrs, d_half, is_last_d, tid4,
         SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
     )  # fmt: skip
-    return ks_w, vs_w, _pack_burst_le4(k_burst, K_BPW), _pack_burst_le4(v_burst, V_BPW)
+    return (
+        ks_w,
+        vs_w,
+        _pack_burst_le4(k_burst, K_BPW, SPLIT_D),
+        _pack_burst_le4(v_burst, V_BPW, SPLIT_D),
+    )
 
 
 @gluon.jit
@@ -605,20 +578,20 @@ def _m1_stage_8tok_pass(
     )  # fmt: skip
     if OVERLAP_V_LOAD:
         v_burst = _m1_load_v_burst(
-            p64, t64, val_w, h_kv64, h_meta_off, kv_ptrs, d_half, is_last_d, tid4,
+            p64, t64, h_kv64, kv_ptrs, d_half, is_last_d, tid4,
             SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
         )  # fmt: skip
     _m1_store_stage_meta(
         tok_w, val_w, raw_um_w, ks_w, vs_w, d_half, lane, tid4, meta_addr,
         SPLIT_D, HAS_UNION_MASK, MASK_WORDS,
     )  # fmt: skip
-    _m1_decode_store_k_16b_smem(k_burst, tid4, k_st, K_BPW)
+    _m1_decode_store_k_16b_smem(k_burst, tid4, k_st, K_BPW, SPLIT_D)
     if not OVERLAP_V_LOAD:
         v_burst = _m1_load_v_burst(
-            p64, t64, val_w, h_kv64, h_meta_off, kv_ptrs, d_half, is_last_d, tid4,
+            p64, t64, h_kv64, kv_ptrs, d_half, is_last_d, tid4,
             SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
         )  # fmt: skip
-    _m1_decode_transpose_store_v_smem(v_burst, tid4, g_lo, v_st, V_BPW)
+    _m1_decode_transpose_store_v_smem(v_burst, tid4, g_lo, v_st, V_BPW, SPLIT_D)
     sched_barrier()
 
 

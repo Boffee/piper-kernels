@@ -87,8 +87,8 @@ def _m1_ws_produce_full_d256_tile(
     false_v = zero_i32 == 1
     true_v = zero_i32 == 0
     (
-        _k_sc, _v_sc, k_seed_ptr, _v_sd, k_bs_ptr, _v_bs,
-        _k_scs, _v_scs, k_sd_s0, _v_sds, k_bs_s0, _v_bss,
+        _k_sc, _v_sc, k_bs_ptr, _v_bs,
+        _k_scs, _v_scs, k_bs_s0, _v_bss,
     ) = kv_ptrs  # fmt: skip
     p0_pid, p0_tip, p0_val, p0_um = _m1_prefetch_tok_meta(
         tile_idx, tok_w0, tbl, sp_win, zero_u32, PAGE_TOK,
@@ -100,12 +100,12 @@ def _m1_ws_produce_full_d256_tile(
         True, PAGE_TOK, K_WPB, K_BPW,
     )  # fmt: skip
     p0_vb0 = _m1_load_v_burst(
-        p0_p64, p0_t64, p0_val, h_kv64, h_meta_off, kv_ptrs, zero_i32, false_v, tid4,
+        p0_p64, p0_t64, h_kv64, kv_ptrs, zero_i32, false_v, tid4,
         True, PAGE_TOK, V_WPB, V_BPW,
     )  # fmt: skip
     p0_kb1 = _m1_load_kv_burst(
-        k_seed_ptr, k_bs_ptr, k_sd_s0, k_bs_s0, p0_p64, p0_t64, h_kv64, h_meta_off,
-        p0_val, one_i32, true_v, tid4, True, PAGE_TOK, K_WPB, K_BPW,
+        k_bs_ptr, k_bs_s0, p0_p64, p0_t64, h_kv64,
+        one_i32, true_v, tid4, True, PAGE_TOK, K_WPB, K_BPW,
     )  # fmt: skip
     p1_pid, p1_tip, p1_val, p1_um = _m1_prefetch_tok_meta(
         tile_idx, tok_w1, tbl, sp_win, zero_u32, PAGE_TOK,
@@ -118,39 +118,41 @@ def _m1_ws_produce_full_d256_tile(
         tok_w0, p0_val, p0_um, p0_ks, p0_vs, zero_i32, lane, tid4, meta_addr,
         False, HAS_UNION_MASK, MASK_WORDS,
     )  # fmt: skip
-    _m1_decode_store_k_16b_smem(p0_kb0, tid4, k_st0 + stage_off, K_BPW)
-    _m1_decode_transpose_store_v_smem(p0_vb0, tid4, g_lo, v_st0 + stage_off, V_BPW)
+    _m1_decode_store_k_16b_smem(p0_kb0, tid4, k_st0 + stage_off, K_BPW, True)
+    _m1_decode_transpose_store_v_smem(p0_vb0, tid4, g_lo, v_st0 + stage_off, V_BPW, True)
     p0_vb1 = _m1_load_v_burst(
-        p0_p64, p0_t64, p0_val, h_kv64, h_meta_off, kv_ptrs, one_i32, true_v, tid4,
+        p0_p64, p0_t64, h_kv64, kv_ptrs, one_i32, true_v, tid4,
         True, PAGE_TOK, V_WPB, V_BPW,
     )  # fmt: skip
-    _m1_decode_store_k_16b_smem(p0_kb1, tid4, k_st0 + stage_off + 8192, K_BPW)
+    _m1_decode_store_k_16b_smem(p0_kb1, tid4, k_st0 + stage_off + 8192, K_BPW, True)
     p1_p64, p1_t64, p1_ks, p1_vs, p1_kb0 = _m1_load_k_and_scales(
         p1_pid, p1_tip, p1_val, h_kv64, h_meta_off, kv_ptrs, zero_i32, false_v, tid4,
         True, PAGE_TOK, K_WPB, K_BPW,
     )  # fmt: skip
-    _m1_decode_transpose_store_v_smem(p0_vb1, tid4, g_lo, v_st0 + stage_off + 8192, V_BPW)
+    _m1_decode_transpose_store_v_smem(p0_vb1, tid4, g_lo, v_st0 + stage_off + 8192, V_BPW, True)
     p1_vb0 = _m1_load_v_burst(
-        p1_p64, p1_t64, p1_val, h_kv64, h_meta_off, kv_ptrs, zero_i32, false_v, tid4,
+        p1_p64, p1_t64, h_kv64, kv_ptrs, zero_i32, false_v, tid4,
         True, PAGE_TOK, V_WPB, V_BPW,
     )  # fmt: skip
     _m1_store_stage_meta(
         tok_w1, p1_val, p1_um, p1_ks, p1_vs, zero_i32, lane, tid4, meta_addr,
         False, HAS_UNION_MASK, MASK_WORDS,
     )  # fmt: skip
-    _m1_decode_store_k_16b_smem(p1_kb0, tid4, k_st0 + stage_off + _M1_SUB_BYTES, K_BPW)
+    _m1_decode_store_k_16b_smem(p1_kb0, tid4, k_st0 + stage_off + _M1_SUB_BYTES, K_BPW, True)
     p1_kb1 = _m1_load_kv_burst(
-        k_seed_ptr, k_bs_ptr, k_sd_s0, k_bs_s0, p1_p64, p1_t64, h_kv64, h_meta_off,
-        p1_val, one_i32, true_v, tid4, True, PAGE_TOK, K_WPB, K_BPW,
+        k_bs_ptr, k_bs_s0, p1_p64, p1_t64, h_kv64,
+        one_i32, true_v, tid4, True, PAGE_TOK, K_WPB, K_BPW,
     )  # fmt: skip
-    _m1_decode_transpose_store_v_smem(p1_vb0, tid4, g_lo, v_st0 + stage_off + _M1_SUB_BYTES, V_BPW)
+    _m1_decode_transpose_store_v_smem(
+        p1_vb0, tid4, g_lo, v_st0 + stage_off + _M1_SUB_BYTES, V_BPW, True
+    )
     p1_vb1 = _m1_load_v_burst(
-        p1_p64, p1_t64, p1_val, h_kv64, h_meta_off, kv_ptrs, one_i32, true_v, tid4,
+        p1_p64, p1_t64, h_kv64, kv_ptrs, one_i32, true_v, tid4,
         True, PAGE_TOK, V_WPB, V_BPW,
     )  # fmt: skip
-    _m1_decode_store_k_16b_smem(p1_kb1, tid4, k_st0 + stage_off + _M1_SUB_BYTES + 8192, K_BPW)
+    _m1_decode_store_k_16b_smem(p1_kb1, tid4, k_st0 + stage_off + _M1_SUB_BYTES + 8192, K_BPW, True)
     _m1_decode_transpose_store_v_smem(
-        p1_vb1, tid4, g_lo, v_st0 + stage_off + _M1_SUB_BYTES + 8192, V_BPW
+        p1_vb1, tid4, g_lo, v_st0 + stage_off + _M1_SUB_BYTES + 8192, V_BPW, True
     )
 
 
@@ -178,14 +180,10 @@ def _m1_ws_producer(
     window_right,
     k_scale_ptr,
     v_scale_ptr,
-    k_seed_ptr,
-    v_seed_ptr,
     k_bs_ptr,
     v_bs_ptr,
     k_sc_s0,
     v_sc_s0,
-    k_sd_s0,
-    v_sd_s0,
     k_bs_s0,
     v_bs_s0,
     BLOCK_M: gl.constexpr,
@@ -242,8 +240,8 @@ def _m1_ws_producer(
     )  # fmt: skip
     tbl = (active_items, num_pool_pages, max_pages, pt_row, pt_sp, bt_row, um_row)
     kv_ptrs = (
-        k_scale_ptr, v_scale_ptr, k_seed_ptr, v_seed_ptr, k_bs_ptr, v_bs_ptr,
-        k_sc_s0, v_sc_s0, k_sd_s0, v_sd_s0, k_bs_s0, v_bs_s0,
+        k_scale_ptr, v_scale_ptr, k_bs_ptr, v_bs_ptr,
+        k_sc_s0, v_sc_s0, k_bs_s0, v_bs_s0,
     )  # fmt: skip
 
     kv_addr = shared_address(kv_smem)
@@ -290,7 +288,7 @@ def _m1_ws_producer(
                 SPLIT_D, PAGE_TOK, K_WPB, K_BPW,
             )  # fmt: skip
             p0_vb = _m1_load_v_burst(
-                p0_p64, p0_t64, p0_val, h_kv64, h_meta_off, kv_ptrs, d_half, is_last_d, tid4,
+                p0_p64, p0_t64, h_kv64, kv_ptrs, d_half, is_last_d, tid4,
                 SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
             )  # fmt: skip
 
@@ -301,7 +299,7 @@ def _m1_ws_producer(
                     SPLIT_D, PAGE_TOK, K_WPB, K_BPW,
                 )  # fmt: skip
                 p1_vb = _m1_load_v_burst(
-                    p1_p64, p1_t64, p1_val, h_kv64, h_meta_off, kv_ptrs, d_half, is_last_d, tid4,
+                    p1_p64, p1_t64, h_kv64, kv_ptrs, d_half, is_last_d, tid4,
                     SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
                 )  # fmt: skip
                 if it >= N_STAGES:
@@ -310,8 +308,10 @@ def _m1_ws_producer(
                     tok_w0, p0_val, p0_um, p0_ks, p0_vs, d_half, lane, tid4, meta_addr,
                     SPLIT_D, HAS_UNION_MASK, MASK_WORDS,
                 )  # fmt: skip
-                _m1_decode_store_k_16b_smem(p0_kb, tid4, k_st0 + stage_off, K_BPW)
-                _m1_decode_transpose_store_v_smem(p0_vb, tid4, g_lo, v_st0 + stage_off, V_BPW)
+                _m1_decode_store_k_16b_smem(p0_kb, tid4, k_st0 + stage_off, K_BPW, SPLIT_D)
+                _m1_decode_transpose_store_v_smem(
+                    p0_vb, tid4, g_lo, v_st0 + stage_off, V_BPW, SPLIT_D
+                )
             else:
                 if it >= N_STAGES:
                     mbarrier.wait(empty_bar.index(slot), phase ^ 1)
@@ -319,14 +319,16 @@ def _m1_ws_producer(
                     tok_w0, p0_val, p0_um, p0_ks, p0_vs, d_half, lane, tid4, meta_addr,
                     SPLIT_D, HAS_UNION_MASK, MASK_WORDS,
                 )  # fmt: skip
-                _m1_decode_store_k_16b_smem(p0_kb, tid4, k_st0 + stage_off, K_BPW)
+                _m1_decode_store_k_16b_smem(p0_kb, tid4, k_st0 + stage_off, K_BPW, SPLIT_D)
                 p1_p64, p1_t64, p1_ks, p1_vs, p1_kb = _m1_load_k_and_scales(
                     p1_pid, p1_tip, p1_val, h_kv64, h_meta_off, kv_ptrs, d_half, is_last_d, tid4,
                     SPLIT_D, PAGE_TOK, K_WPB, K_BPW,
                 )  # fmt: skip
-                _m1_decode_transpose_store_v_smem(p0_vb, tid4, g_lo, v_st0 + stage_off, V_BPW)
+                _m1_decode_transpose_store_v_smem(
+                    p0_vb, tid4, g_lo, v_st0 + stage_off, V_BPW, SPLIT_D
+                )
                 p1_vb = _m1_load_v_burst(
-                    p1_p64, p1_t64, p1_val, h_kv64, h_meta_off, kv_ptrs, d_half, is_last_d, tid4,
+                    p1_p64, p1_t64, h_kv64, kv_ptrs, d_half, is_last_d, tid4,
                     SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
                 )  # fmt: skip
 
@@ -334,9 +336,11 @@ def _m1_ws_producer(
                 tok_w1, p1_val, p1_um, p1_ks, p1_vs, d_half, lane, tid4, meta_addr,
                 SPLIT_D, HAS_UNION_MASK, MASK_WORDS,
             )  # fmt: skip
-            _m1_decode_store_k_16b_smem(p1_kb, tid4, k_st0 + stage_off + _M1_SUB_BYTES, K_BPW)
+            _m1_decode_store_k_16b_smem(
+                p1_kb, tid4, k_st0 + stage_off + _M1_SUB_BYTES, K_BPW, SPLIT_D
+            )
             _m1_decode_transpose_store_v_smem(
-                p1_vb, tid4, g_lo, v_st0 + stage_off + _M1_SUB_BYTES, V_BPW
+                p1_vb, tid4, g_lo, v_st0 + stage_off + _M1_SUB_BYTES, V_BPW, SPLIT_D
             )
 
         mbarrier.arrive(full_bar.index(slot), count=1)
@@ -514,10 +518,8 @@ def _trellis_prefill_m1_ws_sm12x_nvidia_kernel(
     q_int8_ptr,
     q_scale_ptr,
     k_bs_ptr,
-    k_seed_ptr,
     k_scale_ptr,
     v_bs_ptr,
-    v_seed_ptr,
     v_scale_ptr,
     page_table_ptr,
     num_pages_ptr,
@@ -530,10 +532,8 @@ def _trellis_prefill_m1_ws_sm12x_nvidia_kernel(
     out_rot_ptr,
     lse_ptr,
     k_bs_s0,
-    k_sd_s0,
     k_sc_s0,
     v_bs_s0,
-    v_sd_s0,
     v_sc_s0,
     pt_sb,
     pt_sp,
@@ -682,8 +682,8 @@ def _trellis_prefill_m1_ws_sm12x_nvidia_kernel(
                     t_start, t_end, active_items, num_pool_pages, max_pages,
                     pt_row, pt_sp, bt_row, um_row, b, q_idx, h_kv,
                     q_offsets_ptr, q_offset_scalar, window_left, window_right,
-                    k_scale_ptr, v_scale_ptr, k_seed_ptr, v_seed_ptr, k_bs_ptr, v_bs_ptr,
-                    k_sc_s0, v_sc_s0, k_sd_s0, v_sd_s0, k_bs_s0, v_bs_s0,
+                    k_scale_ptr, v_scale_ptr, k_bs_ptr, v_bs_ptr,
+                    k_sc_s0, v_sc_s0, k_bs_s0, v_bs_s0,
                     BLOCK_M, HEAD_DIM, PAGE_TOK, K_BPW, V_BPW, IS_SPARSE_BLK4, HAS_PAGE_TABLE,
                     HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, SPARSE_GROUP_Q,
                 ),

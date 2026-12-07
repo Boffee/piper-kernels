@@ -2,7 +2,7 @@
 
 Module map:
 - ``policy.py``: Triton-free RDNA4 target support and decode/Split-KV/sparse-union schedules.
-- ``encoder.py``: RDNA4 Viterbi forward Gluon kernel and encoder plan builder.
+- ``encoder.py``: RDNA4 fused circular Viterbi + paged traceback Gluon kernel and plan builder.
 - ``attention_helpers.py``: Shared RDNA4 Gluon ISA, codebook decode, transpose, and VOPD helpers.
 - ``decode_kernel.py``: RDNA4 MODE 0 (Split-N 4-warp) decode/MTP/overflow-fallback kernel.
 - ``prefill_kernel.py``: RDNA4 MODE 1 (cooperative multi-warp) prefill kernel.
