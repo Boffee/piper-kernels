@@ -1218,12 +1218,15 @@ def test_gpu_m1_busy_stream_init_and_inference_mode_graph() -> None:
 @pytest.mark.parametrize(
     ("num_experts", "hidden_size", "top_k", "weight_dtype", "scoring", "has_corr", "has_sg1"),
     [
+        pytest.param(64, 2048, 8, torch.bfloat16, "softmax", False, True, id="e64-h2048-sg1"),
         pytest.param(256, 2048, 8, torch.bfloat16, "softmax", False, True, id="e256-h2048-sg1"),
         pytest.param(256, 2048, 8, torch.float32, "softmax", False, True, id="e256-h2048-fp32-sg1"),
         pytest.param(256, 4096, 8, torch.bfloat16, "softmax", False, True, id="e256-h4096-sg1"),
         pytest.param(255, 3072, 8, torch.bfloat16, "softmax", False, True, id="odd-e255-h3072-sg1"),
         pytest.param(175, 2050, 6, torch.float32, "softmax", False, True, id="odd-e175-h2050-fp32"),
         pytest.param(512, 2048, 10, torch.bfloat16, "softmax", False, True, id="e512-h2048-sg1"),
+        pytest.param(1024, 2048, 8, torch.bfloat16, "softmax", False, True, id="e1024-h2048-sg1"),
+        pytest.param(2048, 2048, 16, torch.bfloat16, "softmax", False, True, id="e2048-h2048-sg1"),
         pytest.param(256, 7168, 8, torch.bfloat16, "sigmoid", True, False, id="e256-h7168-sig"),
     ],
 )
