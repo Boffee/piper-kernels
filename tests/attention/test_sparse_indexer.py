@@ -2142,3 +2142,34 @@ def test_sparse_indexer_topk_d256_tie_determinism_and_graph_replay(k_blocks: int
             )
             assert torch.equal(g_ids_buf, e_ids)
             assert torch.equal(g_cnt_buf, e_cnt)
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+def test_sparse_indexer_topk_preserves_counts_at_26bit_boundary() -> None:
+    """Verify radix histogram selection preserves full int32 counts at K_blocks = 2**26."""
+    dev = torch.device("cuda:0")
+    k_blocks = 1 << 26
+    top_k = 512
+    q = torch.ones((1, 1, 1, 1), dtype=torch.bfloat16, device=dev)
+    k = torch.ones((1, k_blocks, 1), dtype=torch.int8, device=dev)
+    k_sc = torch.ones((1, k_blocks), dtype=torch.float32, device=dev)
+
+    with torch.inference_mode():
+        # Uniform positive scores: single winning bin has count == 2**26 (overflows 26-bit packing).
+        ids, cnt = sparse_indexer_topk(q, k, top_k, is_causal=False, scale=1.0, key_scales=k_sc)
+        expected = torch.arange(top_k, dtype=torch.int32, device=dev).view(1, 1, top_k)
+        assert int(cnt.item()) == top_k
+        assert torch.equal(ids, expected)
+
+        # 100 strict winners at the end + (2**26 - 100) ties at the start (overflow + ties).
+        k_sc[0, k_blocks - 100 :] = 2.0
+        ids2, cnt2 = sparse_indexer_topk(q, k, top_k, is_causal=False, scale=1.0, key_scales=k_sc)
+        expected2 = torch.cat(
+            [
+                torch.arange(top_k - 100, dtype=torch.int32, device=dev),
+                torch.arange(k_blocks - 100, k_blocks, dtype=torch.int32, device=dev),
+            ]
+        ).view(1, 1, top_k)
+        assert int(cnt2.item()) == top_k
+        assert torch.equal(ids2, expected2)

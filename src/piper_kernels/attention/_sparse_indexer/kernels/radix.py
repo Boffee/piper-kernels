@@ -23,9 +23,8 @@ def hist_workspace_stride(hist_bits: int) -> int:
 def _select_histogram_bin(hist, remaining_k, NUM_BINS: tl.constexpr, total=None):
     """Return ``(win_bin, count_above, win_count)`` for the bin containing ``remaining_k``.
 
-    Packs the unique winning lane's ``(win_bin, suffix_excl, hist)`` into one ``uint64``
-    reduction (12 + 26 + 26 bits, exact up to 67,108,863 elements per row) to cut CTA
-    barriers from 5 to 2 (or 3 when ``total`` is omitted).
+    Packs ``(win_bin, suffix_excl)`` into one ``uint64`` reduction (32 + 32 bits, exact for all
+    ``int32`` counts) alongside a single ``int32`` reduction for ``win_count``.
     """
     bins = tl.arange(0, NUM_BINS)
     csum = tl.cumsum(hist, axis=0)
@@ -33,11 +32,11 @@ def _select_histogram_bin(hist, remaining_k, NUM_BINS: tl.constexpr, total=None)
     suffix_excl = tot - csum
     suffix_incl = suffix_excl + hist
     is_win = (suffix_excl < remaining_k) & (suffix_incl >= remaining_k)
-    packed = bins.to(tl.uint64) | (suffix_excl.to(tl.uint64) << 12) | (hist.to(tl.uint64) << 38)
+    packed = bins.to(tl.uint64) | (suffix_excl.to(tl.uint64) << 32)
     res = tl.sum(tl.where(is_win, packed, tl.zeros((), dtype=tl.uint64)), axis=0)
-    win_bin = (res & 0xFFF).to(tl.int32)
-    count_above = ((res >> 12) & 0x3FFFFFF).to(tl.int32)
-    win_count = ((res >> 38) & 0x3FFFFFF).to(tl.int32)
+    win_bin = (res & 0xFFFFFFFF).to(tl.int32)
+    count_above = (res >> 32).to(tl.int32)
+    win_count = tl.sum(tl.where(is_win, hist, 0), axis=0)
     return win_bin, count_above, win_count
 
 
