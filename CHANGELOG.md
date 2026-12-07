@@ -7,6 +7,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.cache`: batch-vectorized `policy="s3_fifo"` `cache_fetch_` and `cache_put_`
+  GPU kernels across hit pinning, zero-sort duplicate detection, closed-form warmup, full-ring
+  Small/Main/Ghost batch admission/eviction, and CLOCK `min_f` fast-forward; packed
+  `(stamp << 2) | freq` into `s3_stamp` (shrinking opaque `s3_flags` to `(num_items,)` and
+  tracking `scratch_used` in `s3_state[10]` for O(1) empty-scratch skips), enabled SM100+ PDL
+  into UVA transport, and added RDNA4 `.cg` intra-CTA coherency with zero register spills across
+  SM120 and `gfx1201` (#572).
 - `piper_kernels.ops`: tuned the NVIDIA `SM8x` `M=1` `moe_router` Split-K policy to widen
   `block_k` (`1024` for 16-bit weights, `512` for FP32 weights), launch a dedicated shared-gate
   CTA instead of piggybacking onto CTA 0, and keep low-register `block_n=1` up to `10` CTAs/SM

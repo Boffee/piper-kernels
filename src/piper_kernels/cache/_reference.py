@@ -65,8 +65,11 @@ def _clear_scratch_list(
     *,
     n_items: int,
     base_scratch_slot: int,
+    count: int | None = None,
 ) -> None:
-    for j, prev in enumerate(scr):
+    limit = len(scr) if count is None else min(max(count, 0), len(scr))
+    for j in range(limit):
+        prev = scr[j]
         if 0 <= prev < n_items and i2s[prev] == base_scratch_slot + j:
             i2s[prev] = -1
         scr[j] = -1
@@ -388,7 +391,9 @@ class _S3RefState:
             self.scr,
             n_items=cache.num_items,
             base_scratch_slot=cache.slot_base + cache.num_resident,
+            count=self.state[10],
         )
+        self.state[10] = 0
 
     def _ring_push(self, val: int, off: int, cap: int, mb: int) -> None:
         self.state[off + self.state[mb + 1]] = val
@@ -425,13 +430,13 @@ class _S3RefState:
             if pinned_run >= m_len0:
                 break
             v = self._ring_pop(self.main_off, self.main_cap, 3)
-            if self.stamp[v] == self.cur_step:
+            if (self.stamp[v] >> 2) == self.cur_step:
                 self._ring_push(v, self.main_off, self.main_cap, 3)
                 pinned_run += 1
             else:
                 pinned_run = 0
-                if self.flags[v] > 0:
-                    self.flags[v] -= 1
+                if (self.stamp[v] & 3) > 0:
+                    self.stamp[v] -= 1
                     self._ring_push(v, self.main_off, self.main_cap, 3)
                 else:
                     return v
@@ -443,14 +448,14 @@ class _S3RefState:
             return -1, False
         for _ in range(self.state[2]):
             v = self._ring_pop(self.small_off, self.small_cap, 0)
-            if self.stamp[v] == self.cur_step:
+            if (self.stamp[v] >> 2) == self.cur_step:
                 self._ring_push(v, self.small_off, self.small_cap, 0)
-            elif self.flags[v] == 0:
+            elif (self.stamp[v] & 3) == 0:
                 return v, True
             else:
                 mv = self.evict_main()
                 if mv >= 0:
-                    self.flags[v] = 0
+                    self.stamp[v] &= ~3
                     self._ring_push(v, self.main_off, self.main_cap, 3)
                     return mv, False
                 self._ring_push(v, self.small_off, self.small_cap, 0)
@@ -469,7 +474,7 @@ class _S3RefState:
                 self._ring_push(v, self.small_off, self.small_cap, 0)
             else:
                 old_s = self._ring_pop(self.small_off, self.small_cap, 0)
-                self.flags[old_s] = 0
+                self.stamp[old_s] &= ~3
                 self._ring_push(old_s, self.main_off, self.main_cap, 3)
                 self._ring_push(v, self.small_off, self.small_cap, 0)
         else:
@@ -522,8 +527,7 @@ class _S3RefState:
                 self.i2s[occ_v] = -1
             self.s2i[v] = e
             self.i2s[e] = self.cache.slot_base + v
-        self.flags[v] = 0
-        self.stamp[v] = self.cur_step
+        self.stamp[v] = self.cur_step << 2
         return v
 
     def flush(self) -> None:
@@ -558,9 +562,8 @@ def _s3_fifo_fetch_reference_(
         cur_slot = st.i2s[e]
         if slot_lo <= cur_slot < slot_hi:
             local_v = cur_slot - slot_lo
-            if st.stamp[local_v] != st.cur_step:
-                st.stamp[local_v] = st.cur_step
-                st.flags[local_v] = min(st.flags[local_v] + 1, 3)
+            if (st.stamp[local_v] >> 2) != st.cur_step:
+                st.stamp[local_v] = (st.cur_step << 2) | min((st.stamp[local_v] & 3) + 1, 3)
         elif 0 <= st.i2h[e] < cache.num_host_slots and e not in seen_miss:
             seen_miss.add(e)
             misses.append(e)
@@ -586,6 +589,7 @@ def _s3_fifo_fetch_reference_(
             st.i2s[e] = cache.slot_base + local_s
             scratch_used += 1
 
+    st.state[10] = scratch_used
     st.flush()
     out_flat = [st.i2s[int(e)] if 0 <= int(e) < cache.num_items else -1 for e in req_flat]
     return torch.tensor(out_flat, dtype=torch.int32, device=cache.device).view(requested_ids.shape)
@@ -613,7 +617,8 @@ def cache_put_reference_(
             dedup.append((e, i))
             cur_slot = st.i2s[e]
             if slot_lo <= cur_slot < slot_hi:
-                st.stamp[cur_slot - slot_lo] = st.cur_step
+                local_v = cur_slot - slot_lo
+                st.stamp[local_v] = (st.cur_step << 2) | (st.stamp[local_v] & 3)
 
     for e, src_i in reversed(dedup):
         h_idx = st.i2h[e]
@@ -622,7 +627,7 @@ def cache_put_reference_(
         target_v = -1
         if slot_lo <= cur_slot < slot_hi:
             target_v = cur_slot - slot_lo
-            st.stamp[target_v] = st.cur_step
+            st.stamp[target_v] = (st.cur_step << 2) | (st.stamp[target_v] & 3)
         elif admit and cache.num_resident > 0 and h_valid:
             target_v = st.commit_admit(e, transfer_from_host=False)
 

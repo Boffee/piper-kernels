@@ -252,7 +252,7 @@ def _s3_policy_specs(
 ) -> Callable[[int, int], tuple[tuple[str, torch.Tensor, torch.dtype, tuple[int, ...], bool], ...]]:
     return lambda n_items, n_res: (
         ("s3_state", s3_state, torch.int32, (s3_fifo_state_len(n_items, n_res),), True),
-        ("s3_flags", s3_flags, torch.uint8, (n_res + n_items,), True),
+        ("s3_flags", s3_flags, torch.uint8, (n_items,), True),
         ("s3_stamp", s3_stamp, torch.int64, (n_res,), True),
     )
 
@@ -265,8 +265,10 @@ def _transfer_slabs(
     num_copies: torch.Tensor,
     max_copies: int,
     is_exclusive: bool,
+    *,
+    use_pdl: bool = False,
 ) -> None:
-    for s in slabs:
+    for idx, s in enumerate(slabs):
         launch_uva_transfer(
             host=s.host,
             device=s.device,
@@ -281,6 +283,7 @@ def _transfer_slabs(
             num_copies=num_copies,
             max_copies=max_copies,
             allow_swap=is_exclusive,
+            use_pdl=use_pdl and idx == 0,
         )
 
 
@@ -618,8 +621,11 @@ def _cache_s3_fifo_fetch_op(
         promote=promote,
         max_promote=eff_max,
         is_exclusive=is_exclusive,
+        use_pdl=True,
     )
-    _transfer_slabs(slabs, copy_h, copy_v, copy_swap, num_copies, max_copies, is_exclusive)
+    _transfer_slabs(
+        slabs, copy_h, copy_v, copy_swap, num_copies, max_copies, is_exclusive, use_pdl=True
+    )
     return out_flat.view(requested_ids.shape)
 
 
@@ -745,8 +751,9 @@ def _cache_s3_fifo_put_op(
         num_host_slots=n_host,
         slot_base=slot_base,
         admit=admit,
+        use_pdl=True,
     )
-    for s, (src_t, src_stride) in zip(slabs, src_specs, strict=True):
+    for idx, (s, (src_t, src_stride)) in enumerate(zip(slabs, src_specs, strict=True)):
         launch_uva_put(
             src=src_t,
             host=s.host,
@@ -762,6 +769,7 @@ def _cache_s3_fifo_put_op(
             copy_dev_slots=copy_v,
             num_copies=num_copies,
             max_copies=max_copies,
+            use_pdl=idx == 0,
         )
     return out_flat.view(item_ids.shape)
 
