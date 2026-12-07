@@ -13,6 +13,8 @@ import torch
 
 # Maximum top_k handled by Stage 3 in-register tl.sort on compacted candidates.
 PARALLEL_HIST_MAX_TOP_K = 2048
+# Maximum K_blocks handled by single-tile 4x8-bit in-register radix (zero candidate workspace).
+SINGLE_TILE_MAX_K = 4096
 _PORTABLE_CAND_WORKSPACE_MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -23,6 +25,13 @@ def next_power_of_2(n: int) -> int:
     return 1 << (n - 1).bit_length()
 
 
+def resolve_single_cta_block_n(k_blocks: int) -> int:
+    """Return ``BLOCK_N`` for 1-CTA radix (full row up to ``SINGLE_TILE_MAX_K``, else 2048)."""
+    if k_blocks <= SINGLE_TILE_MAX_K:
+        return max(256, next_power_of_2(k_blocks))
+    return 2048
+
+
 def resolve_single_cta_cand_cap(
     max_chunk_rows: int,
     k_blocks: int,
@@ -31,7 +40,7 @@ def resolve_single_cta_cand_cap(
     max_bytes: int,
 ) -> int:
     """Resolve bounded per-row candidate capacity for 2-pass 1-CTA radix (0 when single-tile)."""
-    if k_blocks <= 2048:
+    if k_blocks <= SINGLE_TILE_MAX_K:
         return 0
     mem_cap = max_bytes // (8 * max(1, max_chunk_rows))
     desired_cap = max(4096, 4 * top_k)
@@ -123,7 +132,7 @@ def select_portable_radix_schedule(
     top_k: int,
 ) -> SparseIndexerRadixSchedule:
     """Select portable radix schedule defaults (validated across CUDA and ROCm)."""
-    single_cta_bn = min(2048, max(256, next_power_of_2(k_blocks)))
+    single_cta_bn = resolve_single_cta_block_n(k_blocks)
     use_parallel = top_k <= PARALLEL_HIST_MAX_TOP_K and max_chunk_rows <= 16 and k_blocks >= 8192
     num_splits = 1
     if use_parallel:
@@ -169,10 +178,12 @@ def select_portable_radix_schedule(
 
 __all__ = [
     "PARALLEL_HIST_MAX_TOP_K",
+    "SINGLE_TILE_MAX_K",
     "SparseIndexerRadixSchedule",
     "SparseIndexerScoreSchedule",
     "next_power_of_2",
     "resolve_qh_tiling",
+    "resolve_single_cta_block_n",
     "resolve_single_cta_cand_cap",
     "select_portable_radix_schedule",
     "select_portable_score_schedule",

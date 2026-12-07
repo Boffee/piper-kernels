@@ -20,17 +20,24 @@ def hist_workspace_stride(hist_bits: int) -> int:
 
 
 @triton.jit
-def _select_histogram_bin(hist, remaining_k, NUM_BINS: tl.constexpr):
-    """Return ``(win_bin, count_above, win_count)`` for the bin containing ``remaining_k``."""
+def _select_histogram_bin(hist, remaining_k, NUM_BINS: tl.constexpr, total=None):
+    """Return ``(win_bin, count_above, win_count)`` for the bin containing ``remaining_k``.
+
+    Packs the unique winning lane's ``(win_bin, suffix_excl, hist)`` into one ``uint64``
+    reduction (12 + 26 + 26 bits, exact up to 67,108,863 elements per row) to cut CTA
+    barriers from 5 to 2 (or 3 when ``total`` is omitted).
+    """
     bins = tl.arange(0, NUM_BINS)
     csum = tl.cumsum(hist, axis=0)
-    total = tl.sum(hist, axis=0)
-    suffix_excl = total - csum
+    tot = tl.sum(hist, axis=0) if total is None else total
+    suffix_excl = tot - csum
     suffix_incl = suffix_excl + hist
     is_win = (suffix_excl < remaining_k) & (suffix_incl >= remaining_k)
-    win_bin = tl.sum(tl.where(is_win, bins, 0), axis=0)
-    count_above = tl.sum(tl.where(is_win, suffix_excl, 0), axis=0)
-    win_count = tl.sum(tl.where(is_win, hist, 0), axis=0)
+    packed = bins.to(tl.uint64) | (suffix_excl.to(tl.uint64) << 12) | (hist.to(tl.uint64) << 38)
+    res = tl.sum(tl.where(is_win, packed, tl.zeros((), dtype=tl.uint64)), axis=0)
+    win_bin = (res & 0xFFF).to(tl.int32)
+    count_above = ((res >> 12) & 0x3FFFFFF).to(tl.int32)
+    win_count = ((res >> 38) & 0x3FFFFFF).to(tl.int32)
     return win_bin, count_above, win_count
 
 
@@ -106,17 +113,21 @@ def _inreg_select_tail_bits(
     prefix_mask = tl.full((), (1 << HIST_BITS) - 1, dtype=tl.uint32) << TOP_SHIFT
     remaining_k = (top_k - n_greater0).to(tl.int32)
     n_gt_total = n_greater0.to(tl.int32)
-    done = tl.where(win_count0 == remaining_k, 1, 0).to(tl.int32)
+    cur_total = win_count0.to(tl.int32)
+    done = tl.where(cur_total == remaining_k, 1, 0).to(tl.int32)
 
     if done == 0:
         active = in_b & ((u & prefix_mask) == prefix)
         shist0 = tl.histogram(((u >> 14) & B0_MASK).to(tl.int32), B0_BINS, mask=active)
-        wb0, ca0, wc0 = _select_histogram_bin(shist0, remaining_k, NUM_BINS=B0_BINS)
+        wb0, ca0, wc0 = _select_histogram_bin(
+            shist0, remaining_k, NUM_BINS=B0_BINS, total=cur_total
+        )
         prefix = prefix | (wb0.to(tl.uint32) << 14)
         prefix_mask = prefix_mask | (tl.full((), B0_MASK, tl.uint32) << 14)
         n_gt_total += ca0
         remaining_k -= ca0
-        if wc0 == remaining_k:
+        cur_total = wc0
+        if cur_total == remaining_k:
             done = 1
 
     for p in tl.static_range(2):
@@ -124,12 +135,41 @@ def _inreg_select_tail_bits(
         if done == 0:
             active = in_b & ((u & prefix_mask) == prefix)
             shist = tl.histogram(((u >> shift) & 0x7F).to(tl.int32), 128, mask=active)
-            wb, ca, wc = _select_histogram_bin(shist, remaining_k, NUM_BINS=128)
+            wb, ca, wc = _select_histogram_bin(shist, remaining_k, NUM_BINS=128, total=cur_total)
             prefix = prefix | (wb.to(tl.uint32) << shift)
             prefix_mask = prefix_mask | (tl.full((), 0x7F, tl.uint32) << shift)
             n_gt_total += ca
             remaining_k -= ca
-            if wc == remaining_k:
+            cur_total = wc
+            if cur_total == remaining_k:
+                done = 1
+
+    tie_budget = tl.where(done != 0, 0, top_k - n_gt_total).to(tl.int32)
+    return prefix, tie_budget, done
+
+
+@triton.jit
+def _inreg_select_8bit_4pass(u, in_b, visible, top_k):
+    """Resolve all 32 bits purely in registers via 4 x 8-bit (256-bin, 1 KiB LDS) passes."""
+    prefix = tl.zeros((), dtype=tl.uint32)
+    prefix_mask = tl.zeros((), dtype=tl.uint32)
+    remaining_k = top_k.to(tl.int32)
+    n_gt_total = tl.zeros((), dtype=tl.int32)
+    cur_total = visible.to(tl.int32)
+    done = tl.zeros((), dtype=tl.int32)
+
+    for p in tl.static_range(4):
+        shift = 24 - 8 * p
+        if done == 0:
+            active = in_b if p == 0 else (in_b & ((u & prefix_mask) == prefix))
+            shist = tl.histogram(((u >> shift) & 0xFF).to(tl.int32), 256, mask=active)
+            wb, ca, wc = _select_histogram_bin(shist, remaining_k, NUM_BINS=256, total=cur_total)
+            prefix = prefix | (wb.to(tl.uint32) << shift)
+            prefix_mask = prefix_mask | (tl.full((), 0xFF, tl.uint32) << shift)
+            n_gt_total += ca
+            remaining_k -= ca
+            cur_total = wc
+            if cur_total == remaining_k:
                 done = 1
 
     tie_budget = tl.where(done != 0, 0, top_k - n_gt_total).to(tl.int32)
@@ -183,7 +223,8 @@ def _radix_select_tail_bits(
     prefix_mask = tl.full((), (1 << HIST_BITS) - 1, dtype=tl.uint32) << TOP_SHIFT
     remaining_k = (top_k - n_greater0).to(tl.int32)
     n_gt_total = n_greater0.to(tl.int32)
-    done = tl.where(win_count0 == remaining_k, 1, 0).to(tl.int32)
+    cur_total = win_count0.to(tl.int32)
+    done = tl.where(cur_total == remaining_k, 1, 0).to(tl.int32)
 
     aligned_start = (b_start // BLOCK_N) * BLOCK_N
     span = b_end - aligned_start
@@ -197,12 +238,15 @@ def _radix_select_tail_bits(
             active = in_b & ((u & prefix_mask) == prefix)
             digit = ((u >> 14) & B0_MASK).to(tl.int32)
             shist0 += tl.histogram(digit, B0_BINS, mask=active)
-        wb0, ca0, wc0 = _select_histogram_bin(shist0, remaining_k, NUM_BINS=B0_BINS)
+        wb0, ca0, wc0 = _select_histogram_bin(
+            shist0, remaining_k, NUM_BINS=B0_BINS, total=cur_total
+        )
         prefix = prefix | (wb0.to(tl.uint32) << 14)
         prefix_mask = prefix_mask | (tl.full((), B0_MASK, tl.uint32) << 14)
         n_gt_total += ca0
         remaining_k -= ca0
-        if wc0 == remaining_k:
+        cur_total = wc0
+        if cur_total == remaining_k:
             done = 1
 
     for p in tl.static_range(2):
@@ -216,12 +260,13 @@ def _radix_select_tail_bits(
                 active = in_b & ((u & prefix_mask) == prefix)
                 digit = ((u >> shift) & 0x7F).to(tl.int32)
                 shist += tl.histogram(digit, 128, mask=active)
-            wb, ca, wc = _select_histogram_bin(shist, remaining_k, NUM_BINS=128)
+            wb, ca, wc = _select_histogram_bin(shist, remaining_k, NUM_BINS=128, total=cur_total)
             prefix = prefix | (wb.to(tl.uint32) << shift)
             prefix_mask = prefix_mask | (tl.full((), 0x7F, tl.uint32) << shift)
             n_gt_total += ca
             remaining_k -= ca
-            if wc == remaining_k:
+            cur_total = wc
+            if cur_total == remaining_k:
                 done = 1
 
     tie_budget = tl.where(done != 0, 0, top_k - n_gt_total).to(tl.int32)
@@ -327,6 +372,34 @@ def _sparse_indexer_short_fill_kernel(
 
 
 @triton.jit
+def _radix_1cta_single_tile_8bit(
+    row_u,
+    row_out,
+    aligned_start,
+    b_start,
+    b_end,
+    visible,
+    K_blocks,
+    top_k,
+    BLOCK_N: tl.constexpr,
+):
+    """Load one full row (``K_blocks <= BLOCK_N``) once and emit top-k via 4x8-bit passes."""
+    idx = tl.multiple_of(aligned_start + tl.arange(0, BLOCK_N), 4)
+    u = tl.load(row_u + idx, mask=idx < K_blocks, other=0)
+    in_b = (idx >= b_start) & (idx < b_end)
+    threshold, tie_budget, done = _inreg_select_8bit_4pass(u, in_b, visible, top_k)
+    if done != 0:
+        take = in_b & (u >= threshold)
+    else:
+        is_gt = in_b & (u > threshold)
+        is_eq = in_b & (u == threshold)
+        eq_rank = tl.cumsum(is_eq.to(tl.int32), axis=0)
+        take = is_gt | (is_eq & (eq_rank <= tie_budget))
+    out_slot = tl.cumsum(take.to(tl.int32), axis=0) - 1
+    tl.store(row_out + out_slot, idx.to(tl.int32), mask=take & (out_slot < top_k))
+
+
+@triton.jit
 def _sparse_indexer_radix_1cta_kernel(
     u_ptr,  # [B, Q_chunk, K_blocks] uint32
     cand_u_ptr,  # [B * Q_chunk, cand_cap] uint32 (or dummy when cand_cap == 0)
@@ -359,13 +432,15 @@ def _sparse_indexer_radix_1cta_kernel(
     HIST_BITS: tl.constexpr,
     BLOCK_N: tl.constexpr,
     REG_CAP: tl.constexpr,
+    SINGLE_TILE_8BIT: tl.constexpr = False,
 ):
-    """Single-CTA per-row 2-pass deterministic radix top-k (ascending compaction + in-reg tail).
+    """Single-CTA per-row deterministic radix top-k (single-tile 8-bit or 2-pass 10-bit).
 
-    Pass 0 builds a ``HIST_BITS``-bit histogram over ``row_u[b_start:b_end]``. Pass 1 compacts
-    surviving ``(u >> TOP_SHIFT) >= win_bin`` entries in strictly ascending ``k_idx`` order so
-    tail-bit resolution and deterministic tie-breaking run directly on the tiny candidate set
-    without an ID tie-break pass or final ``tl.sort``.
+    - When ``SINGLE_TILE_8BIT`` is true (``K_blocks <= BLOCK_N``), loads the entire row once
+      into registers and resolves top-k via 4x8-bit (1 KiB LDS) passes with zero workspace.
+    - Otherwise, Pass 0 builds a ``HIST_BITS``-bit histogram over ``row_u[b_start:b_end]``
+      and Pass 1 compacts surviving ``(u >> TOP_SHIFT) >= win_bin`` entries in ascending
+      ``k_idx`` order so tail-bit resolution and tie-breaking need no ID pass or ``tl.sort``.
     """
     NUM_BINS: tl.constexpr = 1 << HIST_BITS
     TOP_SHIFT: tl.constexpr = 32 - HIST_BITS
@@ -414,9 +489,15 @@ def _sparse_indexer_radix_1cta_kernel(
 
     tl.store(out_counts_ptr + c_off, top_k)
     row_u = u_ptr + b_i64 * stride_ub + q_loc_i64 * stride_uq
+    aligned_start = (b_start // BLOCK_N) * BLOCK_N
+
+    if SINGLE_TILE_8BIT:
+        _radix_1cta_single_tile_8bit(
+            row_u, row_out, aligned_start, b_start, b_end, visible, K_blocks, top_k, BLOCK_N=BLOCK_N
+        )
+        return
 
     # Pass 0: top HIST_BITS histogram over [b_start, b_end) with 16-byte aligned loads.
-    aligned_start = (b_start // BLOCK_N) * BLOCK_N
     span = b_end - aligned_start
     hist0 = tl.zeros((NUM_BINS,), dtype=tl.int32)
     zero_cnt = tl.zeros((), dtype=tl.int32)
@@ -428,7 +509,9 @@ def _sparse_indexer_radix_1cta_kernel(
         hist0 += tl.histogram(digit, NUM_BINS, mask=in_b)
         zero_cnt += tl.sum((in_b & (u == _SORTABLE_ZERO_U32)).to(tl.int32), axis=0)
 
-    win_bin, n_greater, win_count = _select_histogram_bin(hist0, top_k, NUM_BINS=NUM_BINS)
+    win_bin, n_greater, win_count = _select_histogram_bin(
+        hist0, top_k, NUM_BINS=NUM_BINS, total=visible
+    )
     n_cands = n_greater + win_count
     win_u32 = win_bin.to(tl.uint32)
 
@@ -703,7 +786,9 @@ def _sparse_indexer_radix_filter_kernel(
 
     row_h = hist_ptr + row.to(tl.int64) * stride_hist_row
     hist = tl.load(row_h + tl.arange(0, NUM_BINS))
-    win_bin, n_greater, win_count = _select_histogram_bin(hist, top_k, NUM_BINS=NUM_BINS)
+    win_bin, n_greater, win_count = _select_histogram_bin(
+        hist, top_k, NUM_BINS=NUM_BINS, total=visible
+    )
 
     # Overflow guard: if surviving candidates exceed cand_cap, Stage 3 falls back directly to u_buf.
     if n_greater + win_count > cand_cap:
@@ -833,7 +918,9 @@ def _sparse_indexer_radix_finalize_kernel(
         tl.store(row_h + NUM_BINS, tl.zeros((), dtype=tl.int32))
         tl.store(row_h + NUM_BINS + 1, tl.zeros((), dtype=tl.int32))
 
-    win_bin, n_greater, win_count = _select_histogram_bin(hist, top_k, NUM_BINS=NUM_BINS)
+    win_bin, n_greater, win_count = _select_histogram_bin(
+        hist, top_k, NUM_BINS=NUM_BINS, total=visible
+    )
     n_cands = n_greater + win_count
 
     if n_cands <= cand_cap:

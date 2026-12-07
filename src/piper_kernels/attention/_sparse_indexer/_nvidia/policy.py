@@ -14,10 +14,12 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from ..policy import (
     PARALLEL_HIST_MAX_TOP_K,
+    SINGLE_TILE_MAX_K,
     SparseIndexerRadixSchedule,
     SparseIndexerScoreSchedule,
     next_power_of_2,
     resolve_qh_tiling,
+    resolve_single_cta_block_n,
     resolve_single_cta_cand_cap,
 )
 
@@ -139,13 +141,16 @@ def select_radix_schedule(
     k_blocks: int,
     top_k: int,
     num_sms: int,
+    q_chunk: int = 1,
 ) -> SparseIndexerRadixSchedule:
-    """Resolve zero-spill SM80+ 10-bit radix schedule (parallel vs 2-pass 1-CTA)."""
+    """Resolve zero-spill SM80+ radix and fused decode score schedules."""
     _ = target
     # 10-bit (1024-bin) histograms stay 0-spill across SM80/86/89/120/121 at BLOCK_N=2048,
     # halve histogram SMEM (4 KiB vs 8 KiB) for higher occupancy, and beat 11-bit across
-    # Qwen4 and DSA decode/MTP/prefill shapes.
-    single_cta_bn = min(2048, max(256, next_power_of_2(k_blocks)))
+    # Qwen4 and DSA decode/MTP/prefill shapes. For K_blocks <= 4096, single-tile 4x8-bit
+    # in-register radix eliminates candidate workspace and extra u_buf scans (0B spills).
+    single_cta_bn = resolve_single_cta_block_n(k_blocks)
+    single_cta_warps = 8 if (k_blocks <= SINGLE_TILE_MAX_K and single_cta_bn > 2048) else 4
     eff_sms = max(32, num_sms)
 
     # Use parallel global 10-bit histogram + compact + in-register Stage 3 when:
@@ -180,10 +185,20 @@ def select_radix_schedule(
     fin_reg_cap = 4096 if top_k > 512 else 2048
     fin_warps = 8 if top_k > 512 else 4
 
+    # Fused INT8 decode score + inline Q quant (+ Pass-0 hist when parallel): Q=1 only (covers
+    # both B=1 and batched B>1 decode where each batch row has its own K; multi-row MTP uses
+    # BLOCK_Q>=4 to share K across queries). Verified 0B spills across SM80-121 for H<=64, D<=256.
+    can_fuse_q1 = q_chunk == 1 and max_chunk_rows <= 8
+
     if num_splits < 2:
         cand_cap = resolve_single_cta_cand_cap(
             max_chunk_rows, k_blocks, top_k, max_bytes=_CAND_WORKSPACE_MAX_BYTES
         )
+        fused_splits = 0
+        if can_fuse_q1:
+            num_k_tiles = (k_blocks + 127) // 128
+            per_row_cap = min(128, max(1, eff_sms // max(1, max_chunk_rows)))
+            fused_splits = min(per_row_cap, max(1, num_k_tiles))
         return SparseIndexerRadixSchedule(
             use_parallel_hist=False,
             num_splits=1,
@@ -196,21 +211,23 @@ def select_radix_schedule(
             finalize_warps=fin_warps,
             single_cta_block_n=single_cta_bn,
             single_cta_reg_cap=2048,
-            single_cta_warps=4,
+            single_cta_warps=single_cta_warps,
             hist_bits=10,
+            fused_score_hist_splits=fused_splits,
+            fused_score_hist_max_h=64 if fused_splits > 0 else 0,
+            fused_score_hist_block_k=128,
         )
 
     mem_cap = _CAND_WORKSPACE_MAX_BYTES // (8 * max(1, max_chunk_rows))
     desired_cap = max(16384, 16 * top_k)
     cand_cap = min(k_blocks, max(2 * top_k, min(desired_cap, mem_cap)))
 
-    # Fused INT8 decode score + inline Q quant + SMEM-aggregated 10-bit Pass-0 hist (Q=1 only,
-    # where BLOCK_Q=1 reads K once; multi-row MTP uses BLOCK_Q>=4 to share K across queries).
     fused_splits = 0
-    if max_chunk_rows == 1:
+    if can_fuse_q1:
         num_k_tiles = (k_blocks + 127) // 128
         tiles_per_cta = 2 if k_blocks <= 32768 else 4
-        fused_splits = min(256, max(1, num_k_tiles // tiles_per_cta))
+        per_row_cap = min(256, max(1, (eff_sms * 4) // max(1, max_chunk_rows)))
+        fused_splits = min(per_row_cap, max(1, num_k_tiles // tiles_per_cta))
 
     return SparseIndexerRadixSchedule(
         use_parallel_hist=True,
@@ -224,10 +241,10 @@ def select_radix_schedule(
         finalize_warps=fin_warps,
         single_cta_block_n=single_cta_bn,
         single_cta_reg_cap=2048,
-        single_cta_warps=4,
+        single_cta_warps=single_cta_warps,
         hist_bits=10,
         fused_score_hist_splits=fused_splits,
-        fused_score_hist_max_h=64,
+        fused_score_hist_max_h=64 if fused_splits > 0 else 0,
         fused_score_hist_block_k=128,
     )
 

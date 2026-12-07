@@ -14,10 +14,12 @@ from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarg
 
 from ..policy import (
     PARALLEL_HIST_MAX_TOP_K,
+    SINGLE_TILE_MAX_K,
     SparseIndexerRadixSchedule,
     SparseIndexerScoreSchedule,
     next_power_of_2,
     resolve_qh_tiling,
+    resolve_single_cta_block_n,
     resolve_single_cta_cand_cap,
 )
 
@@ -74,23 +76,27 @@ def select_radix_schedule(
     k_blocks: int,
     top_k: int,
     num_cus: int,
+    q_chunk: int = 1,
 ) -> SparseIndexerRadixSchedule:
-    """Resolve zero-spill AMD RDNA4 10-bit radix schedule (parallel vs 2-pass 1-CTA).
+    """Resolve zero-spill AMD RDNA4 radix and fused decode score schedules.
 
-    On RDNA4 (``gfx1200``/``gfx1201``), 10-bit (1024-bin) LDS histograms stay 0-VGPR/0-SGPR
-    spill across both single-CTA 2-pass compaction (``BLOCK_N=2048, REG_CAP=2048, 8 warps``)
-    and parallel Stage 3 finalize (``BLOCK_N=1024, REG_CAP=1024, 4 warps``).
-    - Small contexts (``K_blocks < 32768``) and high-row prefill (``rows > 16``) use
-      single-CTA 2-pass 10-bit radix (cutting full ``u_buf`` scans from 5 passes to 2).
-    - Long-context decode / MTP (``K_blocks >= 32768``, ``rows <= 16``, ``top_k <= 2048``)
-      uses parallel 10-bit histogram + filter + in-register finalize, with fused decode
-      ``score+inline_q+hist`` enabled for ``H <= 16`` at ``BLOCK_K=64`` (0 VGPR/SGPR spills).
+    Matches the unified 3-regime layout used on NVIDIA:
+    - Short contexts (``K_blocks <= 4096``, up to 16K ctx at ``k_group=4``): 1-load
+      in-register 4x8-bit radix (``BLOCK_N <= 4096, 8 warps``) with zero workspace;
+      ``Q=1`` INT8 decode fuses inline Q quant into multi-CU scoring (2 kernels).
+    - Medium/long decode & MTP (``K_blocks >= 8192``, ``rows <= 16``, ``top_k <= 2048``):
+      parallel 10-bit filter + in-register finalize (``REG_CAP=2048, 8 warps``, 0 spills),
+      with fused ``score+hist`` for ``Q=1`` INT8 (``H <= 16, D <= 256``).
+    - High-row prefill (``rows > 16``): 2-pass 1-CTA 10-bit radix.
     """
     _ = target
-    single_cta_bn = min(2048, max(256, next_power_of_2(k_blocks)))
-    eff_cus = max(32, num_cus)
+    # ROCm reports WGP count in multi_processor_count on RDNA4 (2 CUs per WGP; e.g., 32 WGPs
+    # = 64 CUs on RX 9070 XT). Scale by 2x so single-row decode saturates all CUs.
+    eff_cus = max(32, num_cus * 2)
+    single_tile = k_blocks <= SINGLE_TILE_MAX_K
+    single_cta_bn = resolve_single_cta_block_n(k_blocks)
 
-    use_parallel = top_k <= PARALLEL_HIST_MAX_TOP_K and max_chunk_rows <= 16 and k_blocks >= 32768
+    use_parallel = top_k <= PARALLEL_HIST_MAX_TOP_K and max_chunk_rows <= 16 and k_blocks >= 8192
     block_n = 2048
     num_splits = 1
     if use_parallel:
@@ -103,9 +109,16 @@ def select_radix_schedule(
             split_cap = min(16, max(4, eff_cus // max_chunk_rows))
         num_splits = min(split_cap, by_k)
 
+    can_fuse_q1 = q_chunk == 1 and max_chunk_rows <= 16
+    per_row_cu_cap = min(64, max(1, eff_cus // max(1, max_chunk_rows)))
+
     if num_splits < 2:
         cand_cap = resolve_single_cta_cand_cap(
             max_chunk_rows, k_blocks, top_k, max_bytes=_CAND_WORKSPACE_MAX_BYTES
+        )
+        fused_bk = 64 if single_tile else 128
+        fused_splits = (
+            min(per_row_cu_cap, max(1, (k_blocks + fused_bk - 1) // fused_bk)) if can_fuse_q1 else 0
         )
         return SparseIndexerRadixSchedule(
             use_parallel_hist=False,
@@ -113,14 +126,17 @@ def select_radix_schedule(
             cand_cap=cand_cap,
             block_n=block_n,
             finalize_block_n=1024,
-            finalize_reg_cap=1024,
+            finalize_reg_cap=2048,
             hist_warps=4,
             filter_warps=4,
-            finalize_warps=4,
+            finalize_warps=8,
             single_cta_block_n=single_cta_bn,
             single_cta_reg_cap=2048,
             single_cta_warps=8,
             hist_bits=10,
+            fused_score_hist_splits=fused_splits,
+            fused_score_hist_max_h=16 if fused_splits > 0 else 0,
+            fused_score_hist_block_k=fused_bk,
         )
 
     mem_cap = _CAND_WORKSPACE_MAX_BYTES // (8 * max(1, max_chunk_rows))
@@ -128,9 +144,15 @@ def select_radix_schedule(
     cand_cap = min(k_blocks, max(2 * top_k, min(desired_cap, mem_cap)))
 
     fused_splits = 0
-    if max_chunk_rows == 1:
-        num_k_tiles = (k_blocks + 63) // 64
-        fused_splits = min(64, eff_cus, max(1, num_k_tiles // 4))
+    if can_fuse_q1:
+        num_k_tiles = (k_blocks + 127) // 128
+        # At <=128K (K<=32768), 32 splits avoids hist_buf atomic contention; >=256K uses all 64 CUs.
+        long_cap = (
+            min(32, per_row_cu_cap)
+            if (max_chunk_rows == 1 and k_blocks <= 32768)
+            else per_row_cu_cap
+        )
+        fused_splits = min(long_cap, max(1, num_k_tiles // 2))
 
     return SparseIndexerRadixSchedule(
         use_parallel_hist=True,
@@ -138,17 +160,17 @@ def select_radix_schedule(
         cand_cap=cand_cap,
         block_n=block_n,
         finalize_block_n=1024,
-        finalize_reg_cap=1024,
+        finalize_reg_cap=2048,
         hist_warps=4,
         filter_warps=4,
-        finalize_warps=4,
+        finalize_warps=8,
         single_cta_block_n=single_cta_bn,
         single_cta_reg_cap=2048,
         single_cta_warps=8,
         hist_bits=10,
         fused_score_hist_splits=fused_splits,
-        fused_score_hist_max_h=16,
-        fused_score_hist_block_k=64,
+        fused_score_hist_max_h=16 if fused_splits > 0 else 0,
+        fused_score_hist_block_k=128,
     )
 
 
