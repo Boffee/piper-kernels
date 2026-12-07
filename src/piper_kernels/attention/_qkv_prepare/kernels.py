@@ -108,7 +108,6 @@ def _run_qk_head_tokens(
     HALF_ROPE_PAD: tl.constexpr,
     PASS_PAD: tl.constexpr,
     TOKENS_PER_CTA: tl.constexpr,
-    USE_PDL: tl.constexpr,
 ):
     """Apply optional RMSNorm + split-half RoPE + optional scatter for one Q or K head."""
     head_dim_i64 = _as_i64(head_dim)
@@ -139,9 +138,6 @@ def _run_qk_head_tokens(
                 tl.load(norm_w_ptr + p_d, mask=p_mask, other=0.0).to(tl.float32)
                 + norm_weight_offset
             )
-
-    gdc_wait(USE_PDL)
-    gdc_launch_dependents(USE_PDL)
 
     for t in tl.static_range(TOKENS_PER_CTA):
         tok_idx = tok_base + t
@@ -334,6 +330,11 @@ def _prepare_attention_qkv_kernel(
     total_cache_slots_i64 = _as_i64(total_cache_slots)
     page_tokens_i64 = _as_i64(page_tokens)
 
+    # Wait for any preceding PDL producer before issuing any global loads (including
+    # norm weights, which are not required by the public contract to be static).
+    gdc_wait(USE_PDL)
+    gdc_launch_dependents(USE_PDL)
+
     if pid_h < num_q_heads:
         _run_qk_head_tokens(
             q_ptr,
@@ -379,7 +380,6 @@ def _prepare_attention_qkv_kernel(
             HALF_ROPE_PAD=HALF_ROPE_PAD,
             PASS_PAD=PASS_PAD,
             TOKENS_PER_CTA=TOKENS_PER_CTA,
-            USE_PDL=USE_PDL,
         )
     elif HAS_KEY:
         if pid_h < num_q_heads + num_kv_heads:
@@ -427,16 +427,12 @@ def _prepare_attention_qkv_kernel(
                 HALF_ROPE_PAD=HALF_ROPE_PAD,
                 PASS_PAD=PASS_PAD,
                 TOKENS_PER_CTA=TOKENS_PER_CTA,
-                USE_PDL=USE_PDL,
             )
         elif HAS_VALUE_CACHE:
             kv_h = _as_i64(pid_h - num_q_heads - num_kv_heads)
             d_offs = tl.arange(0, BLOCK_D)
             d_mask = d_offs < head_dim
             d_i64 = d_offs.to(tl.int64)
-
-            gdc_wait(USE_PDL)
-            gdc_launch_dependents(USE_PDL)
 
             for t in tl.static_range(TOKENS_PER_CTA):
                 tok_idx = tok_base + t
