@@ -11,6 +11,11 @@ from typing import Any, cast
 import torch
 from triton import knobs as triton_knobs
 
+from piper_kernels.attention import (
+    TrellisKVPagePool,
+    freeze_trellis_kv_pages_,
+    trellis_attention_decode,
+)
 from piper_kernels.ops import (
     MoERouterScoring,
     causal_conv1d,
@@ -1140,11 +1145,234 @@ def _bench_gdn_conv(
         del cw_pool, cb_pool, state_pool, cs_shift_pool, cs_ring_pool, unfused_fns, fused_fns
 
 
+@dataclass(frozen=True, slots=True)
+class _TrellisDecodeEpilogueCase:
+    label: str
+    batch: int = 1
+    seq_q: int = 1
+    q_heads: int = 16
+    kv_heads: int = 2
+    head_dim: int = 256
+    out_features: int = 2048
+    num_blocks: int = 512
+    tail_len: int = 8
+    group_size: int = 256
+    gate_scalar: bool = False
+
+
+_TRELLIS_DECODE_CASES: tuple[_TrellisDecodeEpilogueCase, ...] = (
+    _TrellisDecodeEpilogueCase("QSA H16/2 D256 K256+t8 +gate -> o_proj[2048]", num_blocks=256),
+    _TrellisDecodeEpilogueCase("QSA H16/2 D256 K512+t8 +gate -> o_proj[2048]"),
+    _TrellisDecodeEpilogueCase("QSA H16/2 D256 K512+t8 +sgate -> o_proj[2048]", gate_scalar=True),
+    _TrellisDecodeEpilogueCase("QSA B4 H16/2 D256 K512+t8 +gate -> o_proj", batch=4),
+    _TrellisDecodeEpilogueCase("QSA H16/2 D128 K512+t8 +gate -> o_proj[2048]", head_dim=128),
+)
+
+
+def _build_cold_trellis_kv_pools(
+    num_pages: int,
+    page_tokens: int,
+    kv_heads: int,
+    head_dim: int,
+    pool_size: int,
+    *,
+    device: torch.device,
+) -> list[TrellisKVPagePool]:
+    raw_k = torch.randn(
+        (num_pages, page_tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device
+    )
+    base_pool = TrellisKVPagePool.empty(
+        num_pages,
+        kv_heads,
+        head_dim,
+        page_tokens=page_tokens,
+        key_bpw=4,
+        value_bpw=4,
+        device=device,
+    )
+    freeze_trellis_kv_pages_(
+        raw_k,
+        torch.randn_like(raw_k),
+        base_pool,
+        torch.arange(num_pages, dtype=torch.int32, device=device),
+    )
+    return [base_pool] + [
+        TrellisKVPagePool.from_tensors(
+            base_pool.key_bitstreams.clone(),
+            base_pool.key_scale.clone(),
+            base_pool.value_bitstreams.clone(),
+            base_pool.value_scale.clone(),
+            head_dim=head_dim,
+        )
+        for _ in range(pool_size - 1)
+    ]
+
+
+def _bench_trellis_decode_case(
+    device: torch.device,
+    case: _TrellisDecodeEpilogueCase,
+    idx: int,
+    *,
+    cudagraph: bool,
+    cold: bool,
+    target_pool_bytes: int,
+    iters: int,
+) -> None:
+    page_tokens, o_proj_bpbs = 16, (128, 128, 128, 160)  # Qwen4 4.25 bpw variable-row o_proj
+    in_features = case.q_heads * case.head_dim
+    num_pages = max(16, (case.num_blocks + 3) // 4)
+    kv_bytes = case.num_blocks * 4 * case.kv_heads * (case.head_dim // 2 + 4) * 2
+    w_base, o_w_bytes = _make_cold_trellis_2d(
+        case.out_features,
+        in_features,
+        bpbs=o_proj_bpbs,
+        block_size=case.group_size,
+        device=device,
+        seed=9100 + idx,
+    )
+    total_bytes = kv_bytes + o_w_bytes
+    pool_size = (
+        min(128, max(1, (target_pool_bytes + total_bytes - 1) // total_bytes)) if cold else 1
+    )
+
+    q = torch.randn(
+        (case.batch, case.seq_q, case.q_heads, case.head_dim), dtype=torch.bfloat16, device=device
+    )
+    gate = torch.randn(
+        (case.batch, case.seq_q, case.q_heads, 1 if case.gate_scalar else case.head_dim),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    tk = torch.randn(
+        (case.batch, max(16, case.tail_len), case.kv_heads, case.head_dim),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    pt = (
+        torch.arange(num_pages, dtype=torch.int32, device=device)
+        .expand(case.batch, -1)
+        .contiguous()
+    )
+    common_kw: dict[str, Any] = {
+        "block_indices": torch.arange(case.num_blocks, dtype=torch.int32, device=device)
+        .expand(case.batch, -1)
+        .contiguous(),
+        "num_blocks": torch.full((case.batch,), case.num_blocks, dtype=torch.int32, device=device),
+        "tail_key": tk,
+        "tail_value": torch.randn_like(tk),
+        "tail_len": torch.full((case.batch,), case.tail_len, dtype=torch.int32, device=device),
+        "sinks": torch.zeros((case.q_heads,), dtype=torch.float32, device=device),
+    }
+    kv_pools = _build_cold_trellis_kv_pools(
+        num_pages, page_tokens, case.kv_heads, case.head_dim, pool_size, device=device
+    )
+    w_pools = [w_base] + [
+        _make_cold_trellis_2d(
+            case.out_features,
+            in_features,
+            bpbs=o_proj_bpbs,
+            block_size=case.group_size,
+            device=device,
+            seed=9100 + idx * 64 + s,
+        )[0]
+        for s in range(1, pool_size)
+    ]
+    gate_flat = (
+        gate.squeeze(-1) if case.gate_scalar else gate.reshape(case.batch, case.seq_q, in_features)
+    )
+
+    def _make_pair(
+        kp: TrellisKVPagePool, ow: ConvRotTrellisTensor
+    ) -> tuple[Callable[[], object], Callable[[], object]]:
+        def _unfused() -> object:
+            out = trellis_attention_decode(q, kp, pt, **common_kw)
+            prep = prepare_input(
+                out.reshape(case.batch, case.seq_q, in_features),
+                ow,
+                input_gate=gate_flat,
+                input_gate_type="sigmoid",
+            )
+            return linear_prepared(prep, ow)
+
+        def _fused() -> object:
+            prep = trellis_attention_decode(q, kp, pt, **common_kw, attn_gate=gate, prepare_for=ow)
+            return linear_prepared(prep, ow)
+
+        return _unfused, _fused
+
+    pairs = [_make_pair(kv_pools[s], w_pools[s]) for s in range(pool_size)]
+    unfused_fns = [p[0] for p in pairs]
+    fused_fns = [p[1] for p in pairs]
+
+    with torch.inference_mode():
+        unfused_fns[0]()
+        fused_fns[0]()
+        torch.cuda.synchronize()
+        with _capture_triton_launches() as unf_launched:
+            unfused_fns[0]()
+            torch.cuda.synchronize()
+        with _capture_triton_launches() as fus_launched:
+            fused_fns[0]()
+            torch.cuda.synchronize()
+        _stabilize_gpu_clocks(device)
+        unf_us = _bench_pool_us(unfused_fns, warmup=4, iters=iters, cudagraph=cudagraph)
+        fus_us = _bench_pool_us(fused_fns, warmup=4, iters=iters, cudagraph=cudagraph)
+
+    bw_gbs = total_bytes / (fus_us * 1e-6) / 1e9
+    kernel_summary = f"{len(fus_launched)}x [{', '.join(fus_launched)}] (vs {len(unf_launched)}x)"
+    print(
+        f"{case.label:46s} {pool_size:4d} {total_bytes / _MIB:6.2f}MB "
+        f"{unf_us:8.2f} {fus_us:8.2f} {unf_us / fus_us:5.2f}x {bw_gbs:7.1f}  {kernel_summary}"
+    )
+
+
+def _bench_trellis_decode_epilogue(
+    device: torch.device,
+    *,
+    cudagraph: bool,
+    cold: bool,
+    cache_mult: float,
+    iters: int,
+) -> None:
+    """Benchmark unfused vs fused trellis_attention_decode(attn_gate, prepare_for) + o_proj."""
+    l2_bytes = _last_level_cache_bytes(device)
+    target_pool_bytes = int(l2_bytes * cache_mult) if cold else 0
+    mode = "CUDA/HIP Graph" if cudagraph else "Eager"
+    cache_desc = f"Cold DRAM (~{target_pool_bytes / _MIB:.0f} MiB pool)" if cold else "Warm cache"
+    print(
+        f"\n=== trellis_attention_decode + attn_gate + prepare_for -> o_proj "
+        f"({mode}, {cache_desc}) ==="
+    )
+    print(
+        f"{'Case':46s} {'Pool':>4s} {'Bytes':>8s} {'Unfused':>8s} {'Fused':>8s} "
+        f"{'Speedup':>7s} {'GB/s':>7s}  Kernels"
+    )
+    print("-" * 124)
+    for idx, case in enumerate(_TRELLIS_DECODE_CASES):
+        _bench_trellis_decode_case(
+            device,
+            case,
+            idx,
+            cudagraph=cudagraph,
+            cold=cold,
+            target_pool_bytes=target_pool_bytes,
+            iters=iters,
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--op",
-        choices=("all", "moe_router", "moe_trellis", "prepare_input", "linear_trellis", "gdn_conv"),
+        choices=(
+            "all",
+            "moe_router",
+            "moe_trellis",
+            "prepare_input",
+            "linear_trellis",
+            "gdn_conv",
+            "trellis_decode",
+        ),
         default="all",
         help="operator subset to benchmark",
     )
@@ -1198,6 +1426,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.op in ("all", "gdn_conv"):
         _bench_gdn_conv(
+            device,
+            cudagraph=args.cudagraph,
+            cold=not args.warm,
+            cache_mult=args.cache_mult,
+            iters=args.iters,
+        )
+    if args.op in ("all", "trellis_decode"):
+        _bench_trellis_decode_epilogue(
             device,
             cudagraph=args.cudagraph,
             cold=not args.warm,

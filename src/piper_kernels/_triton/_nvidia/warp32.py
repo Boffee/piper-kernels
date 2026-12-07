@@ -1,4 +1,4 @@
-"""NVIDIA SM80+ warp32 ``shfl.sync.bfly.b32`` ISA primitive for ConvRot."""
+"""NVIDIA SM80+ warp32 ``shfl.sync.bfly.b32`` ISA primitive."""
 
 # Triton's inline-asm helpers lack complete type stubs.
 # pyright: reportArgumentType=false, reportCallIssue=false, reportInvalidTypeForm=false
@@ -25,3 +25,6 @@ def shfl_bfly4_f32(v0, v1, v2, v3, xor_mask: tl.constexpr):
         is_pure=True,
         pack=1,
     )
+
+
+__all__ = ["shfl_bfly4_f32"]

@@ -9,7 +9,6 @@ import torch
 import triton
 import triton.language as tl
 from torch.fx.experimental.symbolic_shapes import statically_known_true
-from triton.language.extra import libdevice
 
 from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._stochastic_quantization.triton import stochastic_round_to_int
@@ -21,7 +20,12 @@ from piper_kernels._triton._collectives import (
     _launch_kernel,
     _tile_offs,
 )
-from piper_kernels._triton.primitives import gdc_launch_dependents
+from piper_kernels._triton.primitives import (
+    gdc_launch_dependents,
+    int8_scale_from_max,
+    normalize_for_int8,
+    round_to_int8,
+)
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.weights._convrot import triton as convrot_backend
@@ -48,32 +52,6 @@ _shares_storage: Callable[[torch.Tensor, torch.Tensor], bool] = torch._C._is_ali
 def _supports_fused_addmm(target: AcceleratorTarget) -> bool:
     """NVIDIA SM80+ (BF16/TF32x3 dots) and AMD RDNA4 (IEEE FP32 dots) share one fused merge."""
     return target.cuda_capability_at_least(8) or target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-
-
-@triton.jit
-def int8_scale_from_max(absolute_max, reciprocal_scale: tl.constexpr = False):
-    """Construct an unclamped scale with the backend's scalar-division lowering.
-
-    HIP PyTorch divides by a scalar using a rounded FP32 reciprocal. Request
-    that explicitly on HIP; retain the established CUDA expression by default.
-    """
-    if reciprocal_scale:
-        return absolute_max * (1.0 / 127.0)
-    return absolute_max / 127.0
-
-
-@triton.jit
-def normalize_for_int8(values, scale):
-    """Normalize in FP32 without rounding the scale or quotient."""
-    return values.to(tl.float32) / scale
-
-
-@triton.jit
-def round_to_int8(scaled, accelerator_backend: tl.constexpr):
-    """Saturate and round once to nearest-even INT8 using the target's conversion."""
-    if accelerator_backend == "cuda":
-        return libdevice.float2int_rn(tl.clamp(scaled, -128.0, 127.0)).to(tl.int8)  # pyright: ignore[reportAttributeAccessIssue]
-    return tl.clamp(libdevice.rint(scaled), -128.0, 127.0).to(tl.int8)
 
 
 @triton.jit

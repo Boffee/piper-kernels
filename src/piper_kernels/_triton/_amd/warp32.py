@@ -1,4 +1,4 @@
-"""AMD RDNA4 wave32 ``ds_bpermute_b32`` ISA primitive and grid helper for ConvRot."""
+"""AMD RDNA4 wave32 ``ds_bpermute_b32`` ISA primitive and grid helper."""
 
 # Triton's inline-asm helpers lack complete type stubs.
 # pyright: reportArgumentType=false, reportCallIssue=false, reportInvalidTypeForm=false
@@ -34,3 +34,6 @@ def rdna4_wave32_grid_x(rows: int | torch.SymInt, num_warps: int) -> int | torch
     """Dodge gfx1201 exact multiples of 2048 waves with a branchless SymInt-safe grid."""
     step = 2048 // num_warps
     return rows + (step - 1 - (rows % step)) // (step - 1)
+
+
+__all__ = ["bperm_bfly4_f32", "rdna4_wave32_grid_x"]
