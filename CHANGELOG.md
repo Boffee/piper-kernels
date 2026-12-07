@@ -20,10 +20,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
-- `piper_kernels.weights`, `piper_kernels.ops`: added an NVIDIA SM80+ warp32 `shfl.sync.bfly.b32`
-  ConvRot H4 rotation helper (`weights/_convrot/_nvidia/triton.py`) using a 5-round direct
-  butterfly (36 shuffles, zero rotation SMEM, zero register spills across `sm_80..sm_121`,
-  bit-exact IEEE-754 parity), unified under `use_warp32` across `rotate_quantize_rows_kernel`,
+- `piper_kernels.weights`, `piper_kernels.ops`: added NVIDIA SM80+ warp32 `shfl.sync.bfly.b32`
+  ConvRot rotation and unified NVIDIA (`_nvidia/triton.py`) and AMD RDNA4 (`_amd/triton.py`) onto
+  one shared 5-round direct H4 butterfly (`weights/_convrot/_warp32_triton.py`, 36 shuffles, zero
+  rotation SMEM/LDS, zero register spills across `sm_80..sm_121` and `gfx1200`/`gfx1201`,
+  bit-exact IEEE-754 parity) across `rotate_quantize_rows_kernel`,
   `rms_norm_rotate_quantize_rows_kernel`, `rotate_quantize_split_k_kernel`, and
   `rotate_quantize_streaming_rows_kernel` (#543).
 - `piper_kernels.ops`: tuned the NVIDIA `SM12x` `M=1` `moe_router` Split-K policy to widen

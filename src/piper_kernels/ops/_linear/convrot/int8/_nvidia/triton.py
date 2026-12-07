@@ -91,8 +91,9 @@ def fused_rotate_quantize_input(
     if fused_chunks is None:
         raise ValueError(f"fused preparation does not support row width {k}")
     chunk_count, chunk_size = fused_chunks
-    use_warp32 = convrot_backend.supports_nvidia_warp32_rotation(target, chunk_size, group_size)
-    launch_warps = convrot_backend.warp32_num_warps(chunk_size) if use_warp32 else num_warps
+    use_warp32, launch_warps, _, _ = convrot_backend.warp32_launch_config(
+        target, m, chunk_size, group_size, default_num_warps=num_warps
+    )
     with device_context(input.device):
         rotate_quantize_rows_kernel[(m,)](
             input,

@@ -21,7 +21,6 @@ from piper_kernels._triton._collectives import (
     _launch_kernel,
     _tile_offs,
 )
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.weights._convrot import triton as convrot_backend
@@ -653,8 +652,9 @@ def split_rotate_quantize_input(
     num_tiles = triton.cdiv(k, _SPLIT_K_BLOCK_K)
     has_static = input_scale is not None
     act_kwargs = act.swiglu_kernel_kwargs()
-    split_warp32 = convrot_backend.supports_warp32_rotation(resolved, _SPLIT_K_BLOCK_K, group_size)
-    split_opts = lds_only_fence_options(True) if (split_warp32 and resolved.is_amd_hip) else {}
+    split_warp32, _, _, split_opts = convrot_backend.warp32_launch_config(
+        resolved, m, _SPLIT_K_BLOCK_K, group_size, default_num_warps=_SPLIT_K_NUM_WARPS
+    )
     with device_context(input.device):
         if has_static:
             rotate_quantize_split_k_kernel[(m, num_tiles)](
@@ -681,11 +681,12 @@ def split_rotate_quantize_input(
             return
 
         if m >= streaming_min_rows:
-            stream_warp32 = convrot_backend.supports_warp32_rotation(
-                resolved, _STREAMING_K_BLOCK_K, group_size
-            )
-            stream_opts = (
-                lds_only_fence_options(True) if (stream_warp32 and resolved.is_amd_hip) else {}
+            stream_warp32, _, _, stream_opts = convrot_backend.warp32_launch_config(
+                resolved,
+                m,
+                _STREAMING_K_BLOCK_K,
+                group_size,
+                default_num_warps=_STREAMING_K_NUM_WARPS,
             )
             rotate_quantize_streaming_rows_kernel[(m,)](
                 input,
@@ -1706,16 +1707,9 @@ def rms_norm_rotate_quantize_input(
     )
 
     tile_elems = block_g * block_k if grouped_in_row else block_k
-    use_warp32 = convrot_backend.supports_warp32_rotation(resolved, tile_elems, group_size)
-    if use_warp32:
-        num_warps = convrot_backend.warp32_num_warps(tile_elems)
-        grid_x: int | torch.SymInt = (
-            convrot_backend.rdna4_wave32_grid_x(rows, num_warps) if resolved.is_amd_hip else rows
-        )
-        compiler_options = lds_only_fence_options(True) if resolved.is_amd_hip else {}
-    else:
-        grid_x = rows
-        compiler_options = {}
+    use_warp32, num_warps, grid_x, compiler_options = convrot_backend.warp32_launch_config(
+        resolved, rows, tile_elems, group_size, default_num_warps=num_warps
+    )
 
     with device_context(input_2d.device):
         rms_norm_rotate_quantize_rows_kernel[(grid_x,)](
