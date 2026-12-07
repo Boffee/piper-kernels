@@ -109,9 +109,13 @@ with torch.inference_mode():
   cache only scores, pins, and mutates items owned by its tier.
 - **Invalid/sentinel IDs & active pinning:** `requested_ids` and `item_ids` accept `int32`
   or `int64` GPU tensors of any shape. Entries `< 0` or `>= num_items` (checked in 64-bit
-  before narrowing) are GPU-side no-ops returning `-1`. All resident items requested in a
-  step are pinned against eviction during that step; misses that cannot be promoted spill
-  into transient `num_scratch` slots (cleared at the start of the next call).
+  before narrowing) are GPU-side no-ops returning `-1`. All active hits in a step are
+  pinned against eviction during that step; unpromoted misses spill into `num_scratch`
+  slots. For `policy="ewma"`, scratch slots act as a persistent inclusive EWMA cache
+  across `cache_fetch_` and `cache_rebalance_` (delivering zero-PCIe hits on bursty
+  repeats while keeping the backing copy in pinned host RAM); for `policy="s3_fifo"`,
+  `Small` already provides cross-step caching and scratch slots are transient (cleared at
+  the start of the next call).
 - **Write-through coherence (`cache_put_`):** `sources` must contain one 2-D GPU `uint8`
   tensor `[item_ids.numel(), slot_bytes]` per slab (disjoint from cache storage). Duplicate
   valid IDs within a single call use last-write-wins with zero write races. When
@@ -119,7 +123,7 @@ with torch.inference_mode():
   VRAM never goes stale.
 - **Lifecycle resets:** `cache.reset_scores_()` clears policy metadata (EWMA scores/hits
   or S3-FIFO frequencies/ghost) while preserving current residency. `cache.reset_()`
-  additionally clears transient scratch mappings and, in `inclusive` mode, resets resident
+  additionally clears scratch mappings and, in `inclusive` mode, resets resident
   mappings and S3-FIFO queues.
 - **Safety:** Every op validates dtypes, devices, alignment, pinning, non-aliasing, and
   target support before mutating caller-owned storage, rejects autograd and

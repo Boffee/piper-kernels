@@ -120,7 +120,9 @@ def _assert_exclusive_1copy_invariant(cache: SlotCache, truth: torch.Tensor) -> 
     n_res = cache.num_resident
     base = cache.slot_base
     seen_dev: set[int] = set()
+    seen_scr: set[int] = set()
     seen_host: set[int] = set()
+    scr_items = cache.directory_tensors()[3].cpu().tolist()
     for e in range(cache.num_items):
         s = i2s[e]
         h = i2h[e]
@@ -138,7 +140,14 @@ def _assert_exclusive_1copy_invariant(cache: SlotCache, truth: torch.Tensor) -> 
             seen_host.add(h)
             assert torch.equal(slab.host[h], truth[e])
             if in_scr:
+                scr_j = s - (base + n_res)
+                assert scr_j not in seen_scr, f"duplicate scratch slot {scr_j}"
+                seen_scr.add(scr_j)
+                assert scr_items[scr_j] == e, f"scratch_items[{scr_j}]={scr_items[scr_j]} != {e}"
                 assert torch.equal(dev_cpu[s - base], truth[e])
+    for scr_j, occ in enumerate(scr_items):
+        if occ >= 0:
+            assert scr_j in seen_scr, f"stale scratch_items[{scr_j}]={occ}"
 
 
 # ---------------------------------------------------------------------------
@@ -293,8 +302,8 @@ def test_gpu_ewma_fetch_parity_and_invariants(mode: CacheMode, prepopulate: bool
 
 @pytest.mark.gpu
 @_GPU
-def test_gpu_active_resident_pinning_and_scratch_cleanup() -> None:
-    """Active resident hits must never be evicted by misses in the same step."""
+def test_gpu_active_resident_pinning_and_persistent_scratch() -> None:
+    """Active resident hits stay pinned; EWMA scratch persists across steps until evicted/reset."""
     dev = torch.device("cuda:0")
     gpu_cache, ref_cache, truth = _make_paired_caches(
         num_items=4,
@@ -320,13 +329,19 @@ def test_gpu_active_resident_pinning_and_scratch_cleanup() -> None:
         _assert_caches_equal(gpu_cache, ref_cache)
         _assert_exclusive_1copy_invariant(gpu_cache, truth)
 
+        # Item 2 stays warm in inclusive scratch slot 2 on the next fetch of [0].
         req_next = torch.tensor([0], dtype=torch.int32, device=dev)
         out_g2 = cache_fetch_(req_next, gpu_cache, promote=True)
         out_r2 = cache_fetch_reference_(req_next, ref_cache, promote=True)
         assert torch.equal(out_g2, out_r2)
-        assert int(gpu_cache.item_to_slot[2].item()) == -1
+        assert int(gpu_cache.item_to_slot[2].item()) == 2
         _assert_caches_equal(gpu_cache, ref_cache)
         _assert_exclusive_1copy_invariant(gpu_cache, truth)
+
+        # Explicit reset_() clears persistent scratch mappings.
+        gpu_cache.reset_()
+        assert int(gpu_cache.item_to_slot[2].item()) == -1
+        assert gpu_cache.directory_tensors()[3].cpu().tolist() == [-1, -1]
 
 
 def _build_two_tier_pair(
@@ -1367,3 +1382,120 @@ def test_gpu_slot_base_at_int32_max_endpoint_fetch_and_rebalance() -> None:
     assert int(gpu_cache.item_to_slot[2].item()) == slot_base
     assert torch.equal(gpu_cache.slabs[0].device[0].cpu(), truth[2])
     assert torch.equal(gpu_cache.slabs[0].device[1].cpu(), truth[1])
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_ewma_persistent_inclusive_scratch_hits_eviction_and_promotion() -> None:
+    """Verify zero-PCIe scratch hits, EWMA eviction/pinning, promotion, rebalance, and R=0."""
+    dev = torch.device("cuda:0")
+    gpu_c, ref_c, truth = _make_paired_caches(
+        num_items=6,
+        num_resident=2,
+        num_scratch=2,
+        slot_bytes=128,
+        mode="exclusive",
+        prepopulate=True,
+        device=dev,
+        seed=515,
+    )
+    with torch.inference_mode():
+        # 1. Warm item 2 into scratch slot 0, then hit it again with ZERO PCIe copies.
+        req2 = torch.tensor([2], dtype=torch.int32, device=dev)
+        assert torch.equal(
+            cache_fetch_(req2, gpu_c, promote=False),
+            cache_fetch_reference_(req2, ref_c, promote=False),
+        )
+        assert int(gpu_c.item_to_slot[2].item()) == 2
+        # Temporarily poison host bytes of item 2; a true zero-PCIe scratch hit must not copy it!
+        h2 = int(gpu_c.item_to_host[2].item())
+        saved_h2 = gpu_c.slabs[0].host[h2].clone()
+        gpu_c.slabs[0].host[h2].fill_(0xEE)
+        try:
+            assert torch.equal(
+                cache_fetch_(req2, gpu_c, promote=False),
+                cache_fetch_reference_(req2, ref_c, promote=False),
+            )
+            assert torch.equal(gpu_c.slabs[0].device[2].cpu(), truth[2])
+        finally:
+            gpu_c.slabs[0].host[h2].copy_(saved_h2)
+        _assert_caches_equal(gpu_c, ref_c)
+        _assert_exclusive_1copy_invariant(gpu_c, truth)
+
+        # 2. Fill scratch slot 1 with colder item 3, then miss item 4 -> evicts colder 3, keeps 2.
+        for item_id in (3, 4):
+            req = torch.tensor([item_id], dtype=torch.int32, device=dev)
+            assert torch.equal(
+                cache_fetch_(req, gpu_c, promote=False),
+                cache_fetch_reference_(req, ref_c, promote=False),
+            )
+        assert int(gpu_c.item_to_slot[2].item()) == 2
+        assert int(gpu_c.item_to_slot[3].item()) == -1
+        assert int(gpu_c.item_to_slot[4].item()) == 3
+        _assert_caches_equal(gpu_c, ref_c)
+        _assert_exclusive_1copy_invariant(gpu_c, truth)
+
+        # 3. Pin colder scratch hit 4 while missing 5 -> must evict unpinned 2 instead of pinned 4!
+        req_45 = torch.tensor([4, 5], dtype=torch.int32, device=dev)
+        assert torch.equal(
+            cache_fetch_(req_45, gpu_c, promote=False),
+            cache_fetch_reference_(req_45, ref_c, promote=False),
+        )
+        assert int(gpu_c.item_to_slot[4].item()) == 3
+        assert int(gpu_c.item_to_slot[5].item()) == 2
+        assert int(gpu_c.item_to_slot[2].item()) == -1
+        _assert_caches_equal(gpu_c, ref_c)
+        _assert_exclusive_1copy_invariant(gpu_c, truth)
+
+        # 4. Promote hot scratch item 4 to resident in fetch AND reuse its freed scratch slot for 2.
+        req_42 = torch.tensor([4, 4, 2], dtype=torch.int32, device=dev)
+        assert torch.equal(
+            cache_fetch_(req_42, gpu_c, promote=True, max_promote=1, hysteresis=1.0),
+            cache_fetch_reference_(req_42, ref_c, promote=True, max_promote=1, hysteresis=1.0),
+        )
+        assert int(gpu_c.item_to_slot[4].item()) < 2  # promoted to resident
+        assert int(gpu_c.item_to_slot[2].item()) == 3  # reused freed scratch slot 1!
+        assert int(gpu_c.item_to_slot[5].item()) == 2  # scratch slot 0 preserved
+        _assert_caches_equal(gpu_c, ref_c)
+        _assert_exclusive_1copy_invariant(gpu_c, truth)
+
+        # 5. Rebalance promotes hot scratch item 5 to resident while keeping item 2 in scratch.
+        req5_boost = torch.tensor([5, 5, 5], dtype=torch.int32, device=dev)
+        cache_fetch_(req5_boost, gpu_c, promote=False)
+        cache_fetch_reference_(req5_boost, ref_c, promote=False)
+        cache_rebalance_(gpu_c, max_swaps=1, hysteresis=1.0)
+        cache_rebalance_reference_(ref_c, max_swaps=1, hysteresis=1.0)
+        assert int(gpu_c.item_to_slot[5].item()) < 2  # promoted from scratch slot 0 to resident
+        assert int(gpu_c.directory_tensors()[3][0].item()) == -1  # old scratch slot cleared
+        assert int(gpu_c.item_to_slot[2].item()) == 3  # untouched scratch slot 1 stays warm!
+        _assert_caches_equal(gpu_c, ref_c)
+        _assert_exclusive_1copy_invariant(gpu_c, truth)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_ewma_pure_scratch_and_poisoned_allocator() -> None:
+    """Verify R=0 pure-scratch EWMA and N=1 fetch under poisoned recycled VRAM."""
+    dev = torch.device("cuda:0")
+    # Poison the caching allocator with non-zero bytes so any unbarriered scalar store/load
+    # lane divergence on N=1 (num_requested=1) triggers immediately.
+    poison = torch.full((1024 * 1024,), 0x77, dtype=torch.uint8, device=dev)
+    del poison
+    torch.cuda.synchronize()
+
+    g0, r0, truth0 = _make_paired_caches(
+        num_items=6,
+        num_resident=0,
+        num_scratch=2,
+        slot_bytes=64,
+        mode="exclusive",
+        prepopulate=False,
+        device=dev,
+        seed=516,
+    )
+    with torch.inference_mode():
+        for seq in ([0], [0, 1], [0], [2], [0, 3], [3, 3]):
+            req = torch.tensor(seq, dtype=torch.int64, device=dev)
+            assert torch.equal(cache_fetch_(req, g0), cache_fetch_reference_(req, r0))
+            _assert_caches_equal(g0, r0)
+            _assert_exclusive_1copy_invariant(g0, truth0)

@@ -128,33 +128,62 @@ def _score_active_requests(
     i2h: list[int],
     ew_list: list[float],
     hits: list[int],
-) -> tuple[set[int], list[int]]:
-    pinned: set[int] = set()
+    can_promote: bool,
+) -> tuple[set[int], set[int], list[int]]:
+    pinned_res: set[int] = set()
+    pinned_scr: set[int] = set()
     seen_miss: set[int] = set()
-    unique_misses: list[int] = []
-    n_items = cache.num_items
-    n_res = cache.num_resident
-    n_host = cache.num_host_slots
+    unique_cands: list[int] = []
     slot_base = cache.slot_base
+    res_end = slot_base + cache.num_resident
+    scr_end = res_end + cache.num_scratch
     for raw_e in req_flat:
         e = int(raw_e)
-        if not (0 <= e < n_items):
+        if not (0 <= e < cache.num_items):
             continue
         cur_slot = i2s[e]
-        is_res = slot_base <= cur_slot < slot_base + n_res
-        is_host_miss = (not is_res) and (0 <= i2h[e] < n_host)
+        is_res = slot_base <= cur_slot < res_end
+        is_scr = res_end <= cur_slot < scr_end
+        h_valid = 0 <= i2h[e] < cache.num_host_slots
+        if not (is_res or is_scr or h_valid):
+            continue
+        hits[e] += 1
+        ew_list[e] = float(torch.tensor(ew_list[e], dtype=torch.float32).item() + 1.0)
         if is_res:
-            hits[e] += 1
-            ew_list[e] = float(torch.tensor(ew_list[e], dtype=torch.float32).item() + 1.0)
-            pinned.add(cur_slot - slot_base)
-        elif is_host_miss:
-            hits[e] += 1
-            ew_list[e] = float(torch.tensor(ew_list[e], dtype=torch.float32).item() + 1.0)
-            if e not in seen_miss:
-                seen_miss.add(e)
-                unique_misses.append(e)
-    unique_misses.sort(key=lambda e: (-ew_list[e], e))
-    return pinned, unique_misses
+            pinned_res.add(cur_slot - slot_base)
+        elif is_scr:
+            pinned_scr.add(cur_slot - res_end)
+        need_cand = ((not (is_res or is_scr)) or (is_scr and can_promote)) and h_valid
+        if need_cand and e not in seen_miss:
+            seen_miss.add(e)
+            unique_cands.append(e)
+    unique_cands.sort(key=lambda e: (-ew_list[e], e))
+    return pinned_res, pinned_scr, unique_cands
+
+
+def _place_in_scratch(
+    cache: SlotCache,
+    *,
+    item: int,
+    i2s: list[int],
+    i2h: list[int],
+    scr: list[int],
+    ew_list: list[float],
+    pinned_scr: set[int],
+) -> None:
+    best_scr, _ = _find_min_victim(scr, ew_list, pinned_scr)
+    if best_scr < 0:
+        return
+    res_end = cache.slot_base + cache.num_resident
+    occ_scr = scr[best_scr]
+    if 0 <= occ_scr < cache.num_items and i2s[occ_scr] == res_end + best_scr:
+        i2s[occ_scr] = -1
+    local_s = cache.num_resident + best_scr
+    for slab in cache.slabs:
+        _copy_slab_1way(slab, i2h[item], local_s)
+    pinned_scr.add(best_scr)
+    scr[best_scr] = item
+    i2s[item] = res_end + best_scr
 
 
 def cache_fetch_reference_(
@@ -183,30 +212,43 @@ def cache_fetch_reference_(
     hits = hit_count.detach().cpu().tolist()
     req_flat = requested_ids.detach().cpu().reshape(-1).tolist()
 
-    _clear_scratch_list(
-        i2s, scr, n_items=cache.num_items, base_scratch_slot=cache.slot_base + cache.num_resident
-    )
     step.add_(1)
     if decay != 1.0:
         ew = ew * float(decay)
     ew_list = ew.tolist()
 
-    pinned, unique_misses = _score_active_requests(
-        req_flat, cache=cache, i2s=i2s, i2h=i2h, ew_list=ew_list, hits=hits
+    can_promote_init = (
+        promote and cache.num_resident > 0 and (max_promote is None or max_promote > 0)
     )
-    eff_max = len(unique_misses) if max_promote is None else min(len(unique_misses), max_promote)
+    pinned_res, pinned_scr, unique_cands = _score_active_requests(
+        req_flat,
+        cache=cache,
+        i2s=i2s,
+        i2h=i2h,
+        ew_list=ew_list,
+        hits=hits,
+        can_promote=can_promote_init,
+    )
+    eff_max = len(unique_cands) if max_promote is None else min(len(unique_cands), max_promote)
     promotes_done = 0
-    scratch_used = 0
-    can_promote_more = promote and cache.num_resident > 0 and eff_max > 0
+    can_promote_more = can_promote_init and eff_max > 0
+    res_end = cache.slot_base + cache.num_resident
+    scr_end = res_end + cache.num_scratch
 
-    for e in unique_misses:
+    for e in unique_cands:
+        cur_s = i2s[e]
+        in_scr = res_end <= cur_s < scr_end
         promoted = False
         if can_promote_more and promotes_done < eff_max:
-            best_slot, best_score = _find_min_victim(s2i, ew_list, pinned)
+            best_slot, best_score = _find_min_victim(s2i, ew_list, pinned_res)
             if best_slot >= 0 and (
                 s2i[best_slot] < 0 or ew_list[e] > best_score * float(hysteresis)
             ):
-                pinned.add(best_slot)
+                if in_scr:
+                    old_j = cur_s - res_end
+                    scr[old_j] = -1
+                    pinned_scr.discard(old_j)
+                pinned_res.add(best_slot)
                 _apply_promote_to_slot(
                     cache, challenger=e, target_slot=best_slot, i2s=i2s, i2h=i2h, s2i=s2i
                 )
@@ -215,13 +257,16 @@ def cache_fetch_reference_(
             else:
                 can_promote_more = False
 
-        if not promoted and scratch_used < cache.num_scratch:
-            local_s = cache.num_resident + scratch_used
-            for slab in cache.slabs:
-                _copy_slab_1way(slab, i2h[e], local_s)
-            scr[scratch_used] = e
-            i2s[e] = cache.slot_base + local_s
-            scratch_used += 1
+        if not promoted and not in_scr and cache.num_scratch > 0:
+            _place_in_scratch(
+                cache,
+                item=e,
+                i2s=i2s,
+                i2h=i2h,
+                scr=scr,
+                ew_list=ew_list,
+                pinned_scr=pinned_scr,
+            )
 
     item_to_slot.copy_(torch.tensor(i2s, dtype=torch.int32, device=dev))
     item_to_host.copy_(torch.tensor(i2h, dtype=torch.int32, device=dev))
@@ -272,10 +317,8 @@ def cache_rebalance_reference_(
     scr = scratch_items.detach().cpu().tolist()
     ew_list = ewma.detach().cpu().tolist()
 
-    _clear_scratch_list(
-        i2s, scr, n_items=cache.num_items, base_scratch_slot=cache.slot_base + cache.num_resident
-    )
-
+    res_end = cache.slot_base + cache.num_resident
+    scr_end = res_end + cache.num_scratch
     touched_items: set[int] = set()
     touched_slots: set[int] = set()
     limit = cache.num_resident if max_swaps is None else min(cache.num_resident, max_swaps)
@@ -291,6 +334,8 @@ def cache_rebalance_reference_(
         occ = s2i[best_s]
         if occ >= 0 and not (best_e_score > best_s_score * float(hysteresis)):
             break
+        if res_end <= i2s[best_e] < scr_end:
+            scr[i2s[best_e] - res_end] = -1
         touched_slots.add(best_s)
         touched_items.add(best_e)
         if occ >= 0:
