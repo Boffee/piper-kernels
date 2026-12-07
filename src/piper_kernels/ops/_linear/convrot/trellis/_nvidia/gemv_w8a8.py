@@ -21,6 +21,7 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
 from piper_kernels.weights.trellis._nvidia.isa import gluon_decode_row_bounds
@@ -93,6 +94,7 @@ def _run_w8a8_gemv_tile(
     has_bias: gl.constexpr,
     is_splitk: gl.constexpr,
     warps_k: gl.constexpr = 1,
+    pdl_wait: gl.constexpr = False,
 ):
     """Shared SM80+ Gluon ``dp4a`` W8A8 tile accumulate (with optional intra-CTA ``warps_k``)."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
@@ -174,6 +176,7 @@ def _run_w8a8_gemv_tile(
             single_warp=(num_warps_cfg == 1),
             unified_bs256=use_unified_bs256,
             ping_pong_bs256=use_unified_bs256,
+            pdl_wait=pdl_wait,
         )  # fmt: skip
 
     out_rn = local_pid_n * block_n + gl.arange(0, block_n, layout=out_layout) if warps_k > 1 else rn
@@ -230,6 +233,7 @@ def trellis_dp4a_w8a8_gemv_kernel(
     has_bias: gl.constexpr,
     is_splitk: gl.constexpr,
     warps_k: gl.constexpr = 1,
+    pdl_wait: gl.constexpr = False,
 ):
     """Fused SM80+ Gluon ``dp4a`` W8A8 Split-K / intra-CTA ``warps_k`` GEMV for Trellis v4."""
     pid_n = gl.program_id(0)
@@ -265,6 +269,7 @@ def trellis_dp4a_w8a8_gemv_kernel(
         has_bias=has_bias,
         is_splitk=is_splitk,
         warps_k=warps_k,
+        pdl_wait=pdl_wait,
     )
 
 
@@ -280,6 +285,7 @@ def launch_w8a8_gemv(
     *,
     block_size: int,
     schedule: NvidiaW8A8GemvSchedule,
+    use_pdl: bool = False,
 ) -> bool:
     """Launch SM80+ Gluon ``dp4a`` W8A8 GEMV when aligned; return False to fall back."""
     n, blocks_per_row = block_scales.shape
@@ -303,6 +309,7 @@ def launch_w8a8_gemv(
     launch_opts = gluon_w8a8_launch_opts(
         schedule.num_warps,
         schedule.maxnreg if (is_splitk or not has_bias) else None,
+        launch_pdl=use_pdl,
     )
 
     with device_context(input_qdata.device):
@@ -333,6 +340,7 @@ def launch_w8a8_gemv(
             has_bias=False if is_splitk else has_bias,
             is_splitk=is_splitk,
             warps_k=schedule.warps_k,
+            pdl_wait=use_pdl,
             **launch_opts,
         )
         if partial is not None:
@@ -367,6 +375,7 @@ def compile_w8a8_gemv(
 
     is_splitk = schedule.split_k > 1
     has_bias = bias_dtype is not None
+    use_pdl = AcceleratorTarget.from_compiler_target(target).supports_pdl
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
     signature: dict[str, str] = {
@@ -393,6 +402,7 @@ def compile_w8a8_gemv(
         "has_bias": False if is_splitk else has_bias,
         "is_splitk": is_splitk,
         "warps_k": schedule.warps_k,
+        "pdl_wait": use_pdl,
     }
     attrs = {
         (trellis_dp4a_w8a8_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
@@ -402,6 +412,7 @@ def compile_w8a8_gemv(
     compile_opts = gluon_w8a8_launch_opts(
         schedule.num_warps,
         schedule.maxnreg if (is_splitk or not has_bias) else None,
+        launch_pdl=use_pdl,
     )
     return compile_fn(
         GluonASTSource(
@@ -570,6 +581,7 @@ def trellis_dp4a_w8a8_multi_gemv_kernel(
     num_warps_cfg: gl.constexpr,
     bias_mask: gl.constexpr,
     warps_k: gl.constexpr = 1,
+    pdl_wait: gl.constexpr = False,
 ):
     """Fused SM80+ Gluon ``dp4a`` W8A8 GEMV across 2..4 sibling Trellis weights."""
     gl.static_assert((num_projs >= 2) & (num_projs <= 4))
@@ -651,6 +663,7 @@ def trellis_dp4a_w8a8_multi_gemv_kernel(
         has_bias=(bias_mask != 0),
         is_splitk=False,
         warps_k=warps_k,
+        pdl_wait=pdl_wait,
     )
 
 
@@ -673,6 +686,7 @@ def launch_w8a8_multi_gemv(
     slots: TrellisMultiGemvSlots,
     *,
     schedule: NvidiaW8A8GemvSchedule,
+    use_pdl: bool = False,
 ) -> bool:
     """Launch SM80+ Gluon ``dp4a`` W8A8 GEMV across 2..4 aligned siblings."""
     if (
@@ -689,6 +703,7 @@ def launch_w8a8_multi_gemv(
     launch_opts = gluon_w8a8_launch_opts(
         schedule.num_warps,
         _multi_gemv_maxnreg(schedule, slots.block_size, slots.bias_mask),
+        launch_pdl=use_pdl,
     )
     proj_args = [
         arg
@@ -719,6 +734,7 @@ def launch_w8a8_multi_gemv(
             num_warps_cfg=schedule.num_warps,
             bias_mask=slots.bias_mask,
             warps_k=schedule.warps_k,
+            pdl_wait=use_pdl,
             **launch_opts,
         )
     return True
@@ -735,6 +751,7 @@ def compile_w8a8_multi_gemv(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ multi-projection Gluon ``dp4a`` W8A8 GEMV kernel offline."""
+    use_pdl = AcceleratorTarget.from_compiler_target(target).supports_pdl
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
     bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
@@ -762,6 +779,7 @@ def compile_w8a8_multi_gemv(
         "num_warps_cfg": schedule.num_warps,
         "bias_mask": bias_mask,
         "warps_k": schedule.warps_k,
+        "pdl_wait": use_pdl,
     }
     attrs = {
         (trellis_dp4a_w8a8_multi_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
@@ -771,6 +789,7 @@ def compile_w8a8_multi_gemv(
     compile_opts = gluon_w8a8_launch_opts(
         schedule.num_warps,
         _multi_gemv_maxnreg(schedule, block_size, bias_mask),
+        launch_pdl=use_pdl,
     )
     return compile_fn(
         GluonASTSource(

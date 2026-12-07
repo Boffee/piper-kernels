@@ -1127,6 +1127,8 @@ def _build_trellis_w8a8_launchers(
     ctx: _MoERunContext,
     decode_plan: _policy.TrellisW8A8DecodePlan,
     logical_dtype: torch.dtype,
+    *,
+    up_pdl_wait: bool = False,
 ) -> _TrellisW8A8Launchers:
     w = ctx.weights
     batched = decode_plan.batched
@@ -1305,6 +1307,8 @@ def _build_trellis_w8a8_launchers(
             logical_dtype=logical_dtype,
             activation=ctx.activation,
             schedule=nv_up,
+            pdl_wait=up_pdl_wait,
+            pdl_launch_dependents=ctx.target.supports_pdl,
         )
 
     def _launch_nv_fused_down(
@@ -1333,6 +1337,7 @@ def _build_trellis_w8a8_launchers(
             num_slots=ctx.num_slots,
             accumulate=ctx.accumulate,
             schedule=nv_down,
+            pdl_wait=ctx.target.supports_pdl,
         )
 
     # Fused SwiGLU launches 4 warps/CTA (1 pair/warp); pass warp-equivalent tile count to Split-K.
@@ -1388,7 +1393,12 @@ def _dispatch_trellis_moe(
         assert w.gate_up_block_scales is not None
         assert w.down_block_scales is not None
         decode_plan = plan.decode_plan
-        launchers = _build_trellis_w8a8_launchers(ctx, decode_plan, out_2d.dtype)
+        # Only overlap up_swiglu with internal prepare_input; when prepared_input is supplied,
+        # moe_router may immediately precede up_swiglu and write topk_ids.
+        up_pdl_wait = ctx.target.supports_pdl and prepared_data is None and input_2d.shape[0] == 1
+        launchers = _build_trellis_w8a8_launchers(
+            ctx, decode_plan, out_2d.dtype, up_pdl_wait=up_pdl_wait
+        )
         _dispatch_w8a8_gemv_chunks(
             ctx,
             input_2d,

@@ -214,6 +214,7 @@ def test_amd_activated_preparation_compiles(
         "has_affine": parameterized,
         "rows": None,
         "use_warp32": False,
+        "pdl_launch_dependents": False,
         **({} if static else {"static_scale_ptr": None}),
     }
     source = ASTSource(
@@ -895,6 +896,7 @@ def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
             "is_clamped": False,
             "has_affine": False,
             "use_warp32": True,
+            "pdl_launch_dependents": False,
         },
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
     )
@@ -1021,6 +1023,7 @@ def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
         "all_row_contiguous": True,
         "gate_broadcast_width": 1,
         "use_warp32": True,
+        "pdl_launch_dependents": False,
         **flags,
     }
     source = ASTSource(

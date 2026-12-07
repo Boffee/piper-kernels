@@ -21,6 +21,7 @@ from piper_kernels._triton._collectives import (
     _launch_kernel,
     _tile_offs,
 )
+from piper_kernels._triton.primitives import gdc_launch_dependents
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.weights._convrot import triton as convrot_backend
@@ -182,6 +183,7 @@ def rotate_quantize_rows_kernel(
     has_affine: tl.constexpr = False,
     rows=None,
     use_warp32: tl.constexpr = False,
+    pdl_launch_dependents: tl.constexpr = False,
 ):
     """Rotate and quantize a row held as one, two, or three group-aligned chunks.
 
@@ -191,6 +193,7 @@ def rotate_quantize_rows_kernel(
     power-of-two group normalization factor is applied once to the stored row
     scale instead of every rotated value.
     """
+    gdc_launch_dependents(pdl_launch_dependents, 8)
     row = tl.program_id(0)
     if rows is not None:  # noqa: SIM102 - keep constexpr guard outer so None emits zero branch
         if row >= rows:
@@ -1191,8 +1194,10 @@ def rms_norm_rotate_quantize_rows_kernel(
     all_row_contiguous: tl.constexpr = False,
     gate_broadcast_width: tl.constexpr = 1,
     use_warp32: tl.constexpr = False,
+    pdl_launch_dependents: tl.constexpr = False,
 ):
     """Fuse optional in-place residual add, RMSNorm, input gate, ConvRot, and INT8 quantize."""
+    gdc_launch_dependents(pdl_launch_dependents, 8)
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
@@ -1710,6 +1715,7 @@ def rms_norm_rotate_quantize_input(
     use_warp32, num_warps, grid_x, compiler_options = convrot_backend.warp32_launch_config(
         resolved, rows, tile_elems, group_size, default_num_warps=num_warps
     )
+    pdl_launch_dependents = resolved.supports_pdl
 
     with device_context(input_2d.device):
         rms_norm_rotate_quantize_rows_kernel[(grid_x,)](
@@ -1752,6 +1758,7 @@ def rms_norm_rotate_quantize_input(
             all_row_contiguous=all_row_contiguous,
             gate_broadcast_width=gate_broadcast_width,
             use_warp32=use_warp32,
+            pdl_launch_dependents=pdl_launch_dependents,
             num_warps=num_warps,
             **compiler_options,
         )

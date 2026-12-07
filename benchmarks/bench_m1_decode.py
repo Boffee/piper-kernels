@@ -325,6 +325,7 @@ class _MoeTrellisCase:
     routed_bpbs: tuple[int, ...]
     shared_bpb: int
     block_size: int = 256
+    prepared: bool = True
 
 
 _MOE_TRELLIS_CASES: tuple[_MoeTrellisCase, ...] = (
@@ -335,6 +336,15 @@ _MOE_TRELLIS_CASES: tuple[_MoeTrellisCase, ...] = (
         9,
         (80, 96, 112, 128, 144, 160, 176),
         192,
+    ),
+    _MoeTrellisCase(
+        "var_qwen4 H2048 I512 k9 full (prep+moe)",
+        2048,
+        512,
+        9,
+        (80, 96, 112, 128, 144, 160, 176),
+        192,
+        prepared=False,
     ),
     _MoeTrellisCase(
         "var_qwen4 H2048 I512 k8 routed",
@@ -359,6 +369,15 @@ _MOE_TRELLIS_CASES: tuple[_MoeTrellisCase, ...] = (
         9,
         (80, 96, 112, 128, 144, 160, 176),
         192,
+    ),
+    _MoeTrellisCase(
+        "var_qwen4 H2048 I256 k9 full (TP=2)",
+        2048,
+        256,
+        9,
+        (80, 96, 112, 128, 144, 160, 176),
+        192,
+        prepared=False,
     ),
     _MoeTrellisCase(
         "unif4 H2048 I512 k9 (128B)",
@@ -487,7 +506,7 @@ def _bench_moe_trellis(
             seed=200 + idx,
         )
         x = torch.randn(1, case.hidden_size, device=device, dtype=torch.bfloat16) * 0.25
-        prep = prepare_input(x, w_up)
+        prep = prepare_input(x, w_up) if case.prepared else None
         out = torch.empty_like(x)
         wts = torch.full((1, case.top_k), 1.0 / case.top_k, device=device, dtype=torch.bfloat16)
         id_sets = [
@@ -688,6 +707,7 @@ class _LinearTrellisCase:
     bpbs: tuple[int, ...] = (64, 128, 128, 128, 128, 128, 192, 192)
     rows: int = 1
     block_size: int = 256
+    with_norm: bool = False
 
 
 _LINEAR_TRELLIS_CASES: tuple[_LinearTrellisCase, ...] = (
@@ -711,6 +731,13 @@ _LINEAR_TRELLIS_CASES: tuple[_LinearTrellisCase, ...] = (
     _LinearTrellisCase("proj var GDN in [4096,4096,2048]x2048", (4096, 4096, 2048), 2048),
     _LinearTrellisCase("proj var QKV+g [4096,4096,512,512]x2048", (4096, 4096, 512, 512), 2048),
     _LinearTrellisCase("proj var Dual [2048,2048]x4096", (2048, 2048), 4096),
+    _LinearTrellisCase("norm+lin var 2048x4096 (o_proj/out)", (2048,), 4096, with_norm=True),
+    _LinearTrellisCase(
+        "norm+proj var QSA QKV [4096,512,512]x2048", (4096, 512, 512), 2048, with_norm=True
+    ),
+    _LinearTrellisCase(
+        "norm+proj var GDN in [4096,4096,2048]x2048", (4096, 4096, 2048), 2048, with_norm=True
+    ),
 )
 
 
@@ -807,15 +834,33 @@ def _bench_linear_trellis(
         ]
 
         x = torch.randn((case.rows, case.in_features), device=device, dtype=torch.bfloat16) * 0.25
-        if len(case.out_features) == 1:
-            prep = prepare_input(x, ws0[0])
+        nw = (
+            torch.randn((case.in_features,), device=device, dtype=torch.bfloat16) * 0.1 + 1.0
+            if case.with_norm
+            else None
+        )
+        if case.with_norm and len(case.out_features) == 1:
             fns: list[Callable[[], object]] = [
+                (
+                    lambda inp=x, w=w_pool[s if cold else 0][0], nw_=nw: linear_prepared(
+                        prepare_input(inp, w, norm_weight=nw_), w
+                    )
+                )
+                for s in range(pool_size)
+            ]
+        elif len(case.out_features) == 1:
+            prep = prepare_input(x, ws0[0])
+            fns = [
                 (lambda p=prep, w=w_pool[s if cold else 0][0]: linear_prepared(p, w))
                 for s in range(pool_size)
             ]
         else:
             fns = [
-                (lambda inp=x, ws=w_pool[s if cold else 0]: linear_projections(inp, ws))
+                (
+                    lambda inp=x, ws=w_pool[s if cold else 0], nw_=nw: linear_projections(
+                        inp, ws, norm_weight=nw_
+                    )
+                )
                 for s in range(pool_size)
             ]
 

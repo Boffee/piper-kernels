@@ -209,6 +209,7 @@ def _compile_int8_activate_quant(
                 "has_slot_map": eff_slot_map,
                 "use_compact_map": use_compact_map,
                 "use_warp32": act_cfg.use_warp32,
+                "use_pdl": act_cfg.use_pdl,
             },
             overrides={
                 "mid_ptr": "*fp32" if pre_activated else cfg.out_ty,

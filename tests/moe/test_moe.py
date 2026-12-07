@@ -33,6 +33,7 @@ from piper_kernels.ops import (
     MoEActivation,
     PreparedInput,
     moe_ffn,
+    moe_router,
     prepare_input,
 )
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
@@ -11694,6 +11695,15 @@ def test_nvidia_m1_fused_up_swiglu_schedule_and_offline_zero_spills() -> None:
                 assert up_k.asm.get("cubin")
                 assert spills_up[up_k.hash] == 0
                 _assert_sm12x_trellis_w8a8_gemv_ptx(up_k, allow_scalar_shared=False)
+                expect_pdl = arch >= 100
+                assert ("griddepcontrol.wait" in up_k.asm["ptx"]) is expect_pdl
+                assert ("griddepcontrol.launch_dependents" in up_k.asm["ptx"]) is expect_pdl
+                act_k = compiled["int8_activate_quant"]
+                assert ("griddepcontrol.wait" in act_k.asm["ptx"]) is expect_pdl
+                assert ("griddepcontrol.launch_dependents" in act_k.asm["ptx"]) is expect_pdl
+                dn_k = compiled["trellis_w8a8_gemv_down_fused"]
+                assert spills_up[dn_k.hash] == 0
+                assert ("griddepcontrol.wait" in dn_k.asm["ptx"]) is expect_pdl
 
             # Non-swiglu (gelu_tanh) stays on the unfused up_proj kernel.
             compiled_gelu = moe_triton.compile_moe_kernels(
@@ -11977,6 +11987,69 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_up_swiglu_variable_row() -> None:
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out_v, expected_v)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
+def test_gpu_sm80_plus_trellis_w8a8_m1_pdl_and_router_graph() -> None:
+    """Verify M=1 MoE PDL CUDA Graph replay (full prep->up->act->down & router->prepared)."""
+    device = torch.device("cuda")
+    torch.manual_seed(11200)
+    w_var = _make_trellis_moe_weights(
+        12,
+        512,
+        512,
+        group_size=64,
+        activation_fn="swiglu",
+        dtype=torch.bfloat16,
+        device=device,
+        seed=11201,
+        up_block_size=256,
+        down_block_size=256,
+        code_bits=6.0,
+    )
+    w_var_i8 = _decode_trellis_moe_weights_to_int8(w_var)
+    x_v = torch.randn((1, 512), device=device, dtype=torch.bfloat16) * 0.25
+    ids_v = torch.arange(9, device=device, dtype=torch.int64).unsqueeze(0)
+    wts_v = torch.full((1, 9), 1.0 / 9.0, device=device, dtype=torch.bfloat16)
+
+    # Full internal PDL chain (prepare_input -> up_swiglu -> act_quant -> down_fused).
+    static_x_full = x_v.clone()
+    out_full = torch.empty_like(x_v)
+    _call_moe(static_x_full, w_var, ids_v, wts_v, out=out_full)
+    torch.cuda.synchronize()
+    graph_full = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_full):
+        _call_moe(static_x_full, w_var, ids_v, wts_v, out=out_full)
+    for replay_seed in (11210, 11211):
+        torch.manual_seed(replay_seed)
+        static_x_full.copy_(torch.randn_like(x_v) * 0.25)
+        out_full.zero_()
+        graph_full.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out_full, _call_moe(static_x_full, w_var_i8, ids_v, wts_v))
+
+    # Race-safety: moe_router writes topk_ids immediately before moe_ffn(prepared_input=...).
+    router_w = torch.randn((12, 512), device=device, dtype=torch.bfloat16) * 0.1
+    static_x_r = x_v.clone()
+    out_r = torch.empty_like(x_v)
+    r_ids0, r_wts0 = moe_router(static_x_r, router_w, top_k=9, renormalize=True)
+    prep0 = _prep_moe(static_x_r, w_var)
+    _call_moe(static_x_r, w_var, r_ids0, r_wts0, out=out_r, prepared_input=prep0)
+    torch.cuda.synchronize()
+    graph_router = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_router):
+        prep_r = _prep_moe(static_x_r, w_var)
+        r_ids, r_wts = moe_router(static_x_r, router_w, top_k=9, renormalize=True)
+        _call_moe(static_x_r, w_var, r_ids, r_wts, out=out_r, prepared_input=prep_r)
+    for replay_seed in (11220, 11221, 11222):
+        torch.manual_seed(replay_seed)
+        static_x_r.copy_(torch.randn_like(x_v) * 0.25)
+        out_r.zero_()
+        graph_router.replay()
+        torch.cuda.synchronize()
+        exp_ids, exp_wts = moe_router(static_x_r, router_w, top_k=9, renormalize=True)
+        assert torch.equal(out_r, _call_moe(static_x_r, w_var_i8, exp_ids, exp_wts))
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")

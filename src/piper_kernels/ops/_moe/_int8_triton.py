@@ -14,7 +14,11 @@ import triton.language as tl
 
 from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton import amd_compiler_workarounds
-from piper_kernels._triton.primitives import swizzle_grouped_pid
+from piper_kernels._triton.primitives import (
+    gdc_launch_dependents,
+    gdc_wait,
+    swizzle_grouped_pid,
+)
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8.triton import _accumulate_int8_tile
@@ -68,6 +72,7 @@ def int8_moe_activate_quant_kernel(
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
     use_warp32: tl.constexpr = False,
+    use_pdl: tl.constexpr = False,
 ):
     """Apply MoE activation (with optional bounds), ConvRot Hadamard rotation, and INT8 quant."""
     pair = tl.program_id(0).to(tl.int64)
@@ -98,6 +103,9 @@ def int8_moe_activate_quant_kernel(
                     tl.full((), -1.0, tl.float32),
                 )
         return
+
+    gdc_wait(use_pdl)
+    gdc_launch_dependents(use_pdl, 32)
 
     reciprocal_scale: tl.constexpr = accelerator_backend == "hip"
     aligned_inter = (
@@ -272,6 +280,7 @@ class Int8ActivateConfig:
     grid_x: int | torch.SymInt
     split_i: bool
     use_warp32: bool
+    use_pdl: bool
     fence_opts: dict[str, object]
 
 
@@ -297,6 +306,7 @@ def resolve_int8_activate_config(
         if target.is_amd_hip and group_size > 0
         else (False, num_warps, num_pairs, {})
     )
+    use_pdl = target.supports_pdl and (not use_compact_map) and (not split_i)
     fence_opts = (
         warp32_opts
         if warp32_opts
@@ -304,6 +314,8 @@ def resolve_int8_activate_config(
             target.is_hip_architecture(*GFX120X_ARCHITECTURES)
         )
     )
+    if use_pdl:
+        fence_opts = {**fence_opts, "launch_pdl": True}
     return Int8ActivateConfig(
         single_tile=single_tile,
         block_k=block_k,
@@ -311,6 +323,7 @@ def resolve_int8_activate_config(
         grid_x=grid_x,
         split_i=split_i,
         use_warp32=use_warp32,
+        use_pdl=use_pdl,
         fence_opts=fence_opts,
     )
 
@@ -427,6 +440,7 @@ def launch_int8_activate_quant(
             is_clamped=activation.is_clamped,
             has_affine=activation.has_affine,
             use_warp32=cfg.use_warp32,
+            use_pdl=cfg.use_pdl,
             num_warps=cfg.num_warps,
             **cfg.fence_opts,
         )

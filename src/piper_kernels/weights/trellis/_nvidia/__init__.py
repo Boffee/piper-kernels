@@ -14,11 +14,18 @@ def gluon_w8a8_maxnreg(target: AcceleratorTarget, block_size: int) -> int | None
     )
 
 
-def gluon_w8a8_launch_opts(num_warps: int, maxnreg: int | None = None) -> dict[str, int]:
-    """Return Triton/Gluon launch or compiler options with optional ``maxnreg`` cap."""
-    opts: dict[str, int] = {"num_warps": num_warps}
+def gluon_w8a8_launch_opts(
+    num_warps: int,
+    maxnreg: int | None = None,
+    *,
+    launch_pdl: bool = False,
+) -> dict[str, int | bool]:
+    """Return Triton/Gluon launch or compiler options with optional ``maxnreg`` and PDL."""
+    opts: dict[str, int | bool] = {"num_warps": num_warps}
     if maxnreg is not None:
         opts["maxnreg"] = maxnreg
+    if launch_pdl:
+        opts["launch_pdl"] = True
     return opts
 
 

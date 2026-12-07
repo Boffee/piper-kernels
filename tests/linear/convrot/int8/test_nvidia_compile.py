@@ -54,6 +54,7 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
             "has_affine": False,
             "rows": None,
             "use_warp32": False,
+            "pdl_launch_dependents": architecture >= 100,
             **({} if static else {"static_scale_ptr": None}),
         },
     )
@@ -63,6 +64,7 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
         options={"num_warps": plan.fused_num_warps},
     )
     assert compiled.asm["cubin"]
+    assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (architecture >= 100)
 
     if static:
         assert "tt.reduce" not in compiled.asm["ttir"]
@@ -1346,6 +1348,7 @@ def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
             "has_affine": False,
             "rows": None,
             "use_warp32": True,
+            "pdl_launch_dependents": architecture >= 100,
         },
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
     )
@@ -1356,6 +1359,7 @@ def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
     )
     assert compiled.asm["cubin"]
     assert "shfl.sync.bfly.b32" in compiled.asm["ptx"]
+    assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (architecture >= 100)
     assert "sizePerThread = [1], threadsPerWarp = [32]" in compiled.asm["ttgir"]
     assert compiled.metadata.shared <= 64
     assert spills == 0
@@ -1465,6 +1469,7 @@ def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_sm
         "all_row_contiguous": True,
         "gate_broadcast_width": 1,
         "use_warp32": True,
+        "pdl_launch_dependents": architecture >= 100,
         **flags,
     }
     source = ASTSource(
@@ -1502,6 +1507,7 @@ def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_sm
     )
     assert compiled.asm["cubin"]
     assert "shfl.sync.bfly.b32" in compiled.asm["ptx"]
+    assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (architecture >= 100)
     assert "sizePerThread = [1], threadsPerWarp = [32]" in compiled.asm["ttgir"]
     assert compiled.metadata.shared <= 64
     assert spills == 0

@@ -2523,6 +2523,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "all_row_contiguous": not has_rms_norm,
         "gate_broadcast_width": gate_broadcast_width,
         "use_warp32": False,
+        "pdl_launch_dependents": gpu_target.backend == "cuda" and int(gpu_target.arch) >= 100,
     }
     source = ASTSource(int8_triton.rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs)
     if gpu_target.backend == "hip":
@@ -2540,6 +2541,9 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         source, target=gpu_target, options={"num_warps": num_warps}
     )
     assert compiled.asm["ptx"]
+    assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (
+        int(gpu_target.arch) >= 100
+    )
     assert spills == 0
 
 
@@ -2608,6 +2612,7 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
         "all_row_contiguous": True,
         "gate_broadcast_width": 1,
         "use_warp32": False,
+        "pdl_launch_dependents": gpu_target.backend == "cuda" and int(gpu_target.arch) >= 100,
     }
     # Inductor dynamic=True marks pointer alignment only, omitting divisibility on SymInt widths.
     dynamic_attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 14)}

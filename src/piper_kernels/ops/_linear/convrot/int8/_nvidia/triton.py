@@ -94,6 +94,7 @@ def fused_rotate_quantize_input(
     use_warp32, launch_warps, _, _ = convrot_backend.warp32_launch_config(
         target, m, chunk_size, group_size, default_num_warps=num_warps
     )
+    pdl_launch_dependents = target.supports_pdl
     with device_context(input.device):
         rotate_quantize_rows_kernel[(m,)](
             input,
@@ -111,6 +112,7 @@ def fused_rotate_quantize_input(
             up_first=spec.up_first,
             **spec.swiglu_kernel_kwargs(),
             use_warp32=use_warp32,
+            pdl_launch_dependents=pdl_launch_dependents,
             num_warps=launch_warps,
         )
 

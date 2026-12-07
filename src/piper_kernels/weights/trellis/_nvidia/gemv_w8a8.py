@@ -11,6 +11,8 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.primitives import gluon_gdc_wait
+
 from .isa import (
     gluon_load_bs_word,
     gluon_pack_subtile_meta_v2_shfl,
@@ -129,6 +131,7 @@ def _loop_whole_2stage(
     b_start, b_end,
     block_size: gl.constexpr,
     block_m: gl.constexpr,
+    pdl_wait: gl.constexpr = False,
 ):  # fmt: skip
     """Two-stage whole-block GEMV loop for ``block_size == 128`` or ``256`` (``wpb <= 32``)."""
     is_bs256: gl.constexpr = block_size == 256
@@ -155,6 +158,7 @@ def _loop_whole_2stage(
     if n_blks == 1:
         w0 = _load_bs_word(bs_u32_ptr, wi0, True, False)
         s0 = gl.load(b_scale_ptr + row_bscale_base + b_start)
+        gluon_gdc_wait(pdl_wait)
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _step_whole_2stage(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, w0, s0, wi0, b_start,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base,
@@ -168,6 +172,7 @@ def _loop_whole_2stage(
         s0 = gl.load(b_scale_ptr + row_bscale_base + b_start)
         w1 = _load_bs_word(bs_u32_ptr, wi, True, False)
         s1 = gl.load(b_scale_ptr + row_bscale_base + b_start + 1)
+        gluon_gdc_wait(pdl_wait)
 
         for blk in range(b_start, b_end - 3, 2):
             wi = wi + wpb
@@ -220,6 +225,7 @@ def _loop_bs256_sub2(
     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
     b_start, b_end,
     block_m: gl.constexpr,
+    pdl_wait: gl.constexpr = False,
 ):  # fmt: skip
     """Two-subtile ``block_size == 256`` loop (covers rates up to 6.0 bpw / ``wpb <= 48``)."""
     meta0 = gl.where(
@@ -241,6 +247,7 @@ def _loop_bs256_sub2(
     b_sc_u8 = gl.load(b_scale_ptr + row_bscale_base + b_start)
     w_cur = _load_bs_word(bs_u32_ptr, w_idx0, True, False)
     w_nxt = _load_bs_word(bs_u32_ptr, w_idx1, True, False)
+    gluon_gdc_wait(pdl_wait)
 
     for blk in range(b_start, b_end - 1):
         nb = blk + 1
@@ -363,6 +370,7 @@ def _loop_bs256_unified_2stage(
     b_start, b_end,
     block_m: gl.constexpr,
     ping_pong: gl.constexpr = False,
+    pdl_wait: gl.constexpr = False,
 ):  # fmt: skip
     """Per-row predicated 2-stage ``bs=256`` loop avoiding CTA-wide ``gl.max(wpb)`` barriers."""
     # Keep masked loads on the compact 1-step path (down_fused) to hold SM12x maxnreg=64 at 0
@@ -388,6 +396,7 @@ def _loop_bs256_unified_2stage(
     w0a = _load_bs_word(bs_u32_ptr, wi0, row_safe_2d if masked_loads else True, masked_loads)
     w0b = _load_bs_word(bs_u32_ptr, wi1, need_sub1, True)
     if b_end - b_start == 1:
+        gluon_gdc_wait(pdl_wait)
         return _step_bs256_unified(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
             w0a, w0b, s0, wi0, wi1, b_start,
@@ -402,6 +411,7 @@ def _loop_bs256_unified_2stage(
     s1 = _load_bscale(b_scale_ptr, row_bscale_base + b_start + 1, row_safe_1d, masked_loads)
     w1a = _load_bs_word(bs_u32_ptr, wi0, row_safe_2d if masked_loads else True, masked_loads)
     w1b = _load_bs_word(bs_u32_ptr, wi1, need_sub1, True)
+    gluon_gdc_wait(pdl_wait)
     if ping_pong:
         for blk in range(b_start, b_end - 3, 2):
             wi0, wi1 = wi0 + wpb, wi1 + wpb
@@ -490,6 +500,7 @@ def _loop_bs256(
     single_warp: gl.constexpr,
     unified_bs256: gl.constexpr = False,
     ping_pong_bs256: gl.constexpr = False,
+    pdl_wait: gl.constexpr = False,
 ):  # fmt: skip
     """Dispatch ``bs=256`` to unified 2-stage, whole-block 2-stage (``wpb <= 32``), or sub2."""
     if unified_bs256:
@@ -499,7 +510,7 @@ def _loop_bs256(
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
             g_u32, step_bits, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            b_start, b_end, block_m, ping_pong_bs256,
+            b_start, b_end, block_m, ping_pong_bs256, pdl_wait,
         )  # fmt: skip
     if single_warp:
         if gl.max(wpb) <= 32:
@@ -509,7 +520,7 @@ def _loop_bs256(
                 row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
                 g_u32, step_bits, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-                b_start, b_end, 256, block_m,
+                b_start, b_end, 256, block_m, pdl_wait,
             )  # fmt: skip
         else:
             res = _loop_bs256_sub2(
@@ -518,7 +529,7 @@ def _loop_bs256(
                 row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
                 g_u32, step_bits, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-                b_start, b_end, block_m,
+                b_start, b_end, block_m, pdl_wait,
             )  # fmt: skip
     else:
         res = _loop_bs256_sub2(
@@ -527,7 +538,7 @@ def _loop_bs256(
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
             g_u32, step_bits, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            b_start, b_end, block_m,
+            b_start, b_end, block_m, pdl_wait,
         )  # fmt: skip
     return res
 
@@ -581,6 +592,7 @@ def _loop_bs64(
     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
     b_start, b_end,
     block_m: gl.constexpr,
+    pdl_wait: gl.constexpr = False,
 ):  # fmt: skip
     """Two-stage half-warp pair ``block_size == 64`` GEMV loop (4 blocks in flight)."""
     half = g_u32 >> 4
@@ -603,6 +615,7 @@ def _loop_bs64(
             other=0,
         )
         w0 = _load_bs_word(bs_u32_ptr, wi0, m0[None, :], True)
+        gluon_gdc_wait(pdl_wait)
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _step_bs64(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
             w0, s0, wi0, b_start, b_end, m0,
@@ -623,6 +636,7 @@ def _loop_bs64(
             other=0,
         )
         w1 = _load_bs_word(bs_u32_ptr, wi, m1[None, :], True)
+        gluon_gdc_wait(pdl_wait)
 
         for p in range(0, n_pairs - 3, 2):
             blk0 = b_start + 2 * p
@@ -686,6 +700,7 @@ def dp4a_w8a8_gemv_accumulate(
     single_warp: gl.constexpr = True,
     unified_bs256: gl.constexpr = False,
     ping_pong_bs256: gl.constexpr = False,
+    pdl_wait: gl.constexpr = False,
 ):  # fmt: skip
     """Run SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV loop for ``block_size`` in 64/128/256."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
@@ -696,7 +711,7 @@ def dp4a_w8a8_gemv_accumulate(
             row_bscale_base, row_wb, wpb, row_safe_2d,
             g_u32, step_bits, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            b_start, b_end, block_m,
+            b_start, b_end, block_m, pdl_wait,
         )  # fmt: skip
     elif block_size == 128:
         res = _loop_whole_2stage(
@@ -705,7 +720,7 @@ def dp4a_w8a8_gemv_accumulate(
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
             g_u32, step_bits, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            b_start, b_end, 128, block_m,
+            b_start, b_end, 128, block_m, pdl_wait,
         )  # fmt: skip
     else:
         res = _loop_bs256(
@@ -714,7 +729,7 @@ def dp4a_w8a8_gemv_accumulate(
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
             g_u32, step_bits, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            b_start, b_end, block_m, single_warp, unified_bs256, ping_pong_bs256,
+            b_start, b_end, block_m, single_warp, unified_bs256, ping_pong_bs256, pdl_wait,
         )  # fmt: skip
     return res
 
