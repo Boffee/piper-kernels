@@ -262,7 +262,7 @@ def reference_sparse_piper_attention(  # noqa: PLR0913, PLR0915
     """Evaluate the selected quantized Sparse Piper algorithm in PyTorch.
 
     Expects token-major ``[batch, sequence, heads, head_dim]`` Q/K/V tensors and
-    returns ``output`` preserving ``query``'s shape and stride order.
+    returns contiguous token-major ``[batch, sequence, heads, head_dim]`` output.
     This matches the native algorithmic contract: grouped INT8 Q/K centered per
     K64 tile with 2-term INT8 rotated midpoints, V64 tile-centered and tile-scaled
     INT8 V with BF16 tile means, paired K128 recurrence, UINT8 probabilities,

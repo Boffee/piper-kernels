@@ -1562,3 +1562,58 @@ def test_nvidia_safe_softmax_clamps_tiny_value_scale_without_overflow() -> None:
     assert torch.isfinite(out).all()
     assert torch.isfinite(lse).all()
     assert (out == 0.0).all()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not exact_sm120_available(), reason="requires exact SM120 policy")
+@pytest.mark.parametrize(
+    ("query_rows", "key_rows", "head_dim", "is_causal"),
+    [
+        (128, 129, 128, False),
+        (4096, 4096, 64, True),
+        (4097, 4097, 64, True),
+    ],
+)
+def test_sm120_bhsd_and_bshd_outputs_share_vectorized_kernel(
+    query_rows: int,
+    key_rows: int,
+    head_dim: int,
+    is_causal: bool,
+) -> None:
+    torch.manual_seed(1500 + query_rows + head_dim)
+    heads = 2
+    query = torch.randn((1, heads, query_rows, head_dim), device="cuda", dtype=torch.bfloat16)
+    key = torch.randn((1, heads, key_rows, head_dim), device="cuda", dtype=torch.bfloat16)
+    value = torch.randn((1, heads, key_rows, head_dim), device="cuda", dtype=torch.bfloat16)
+    plan = default_execution_plan(query, is_causal, key_length=key_rows)
+    out_bhsd = torch.empty((1, heads, query_rows, head_dim), device="cuda", dtype=torch.bfloat16)
+    out_bshd = torch.empty((1, query_rows, heads, head_dim), device="cuda", dtype=torch.bfloat16)
+    launched_functions: list[int] = []
+
+    def record_attention_kernel(metadata: object) -> None:
+        info = metadata.get()
+        if info["name"] == "_piper_attention_kernel":
+            launched_functions.append(info["function"])
+
+    with torch.no_grad():
+        ctx = _backend._prepare_piper_context(key, value, is_causal=is_causal, execution_plan=plan)
+        pq = _backend._prepare_piper_query(query, head_dim**-0.5, execution_plan=plan)
+        triton.knobs.runtime.launch_enter_hook.add(record_attention_kernel)
+        try:
+            _backend._launch_piper_attention_into(ctx, pq, out_bhsd)
+            _backend._launch_piper_attention_into(ctx, pq, out_bshd.transpose(1, 2))
+        finally:
+            triton.knobs.runtime.launch_enter_hook.remove(record_attention_kernel)
+        kernel_cache = _backend._piper_attention_kernel.device_caches[torch.cuda.current_device()][
+            0
+        ]
+        ptx_by_function = {
+            compiled.function: compiled.asm["ptx"] for compiled in kernel_cache.values()
+        }
+
+    assert len(launched_functions) == 2
+    assert launched_functions[0] == launched_functions[1]
+    ptx = ptx_by_function[launched_functions[0]]
+    assert "st.global.v4.b32" in ptx
+    assert "st.global.b16" not in ptx
+    torch.testing.assert_close(out_bshd, out_bhsd.transpose(1, 2), atol=0, rtol=0)

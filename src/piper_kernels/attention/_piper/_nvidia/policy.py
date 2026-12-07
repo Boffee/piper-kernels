@@ -8,10 +8,10 @@ Scheduling and backend boundaries:
 - SM12x uses Triton (``attention_kernel="triton"``). Its execution plan
   chooses descriptor loads, tiling, pipeline stages, and causal ordering from
   host metadata. Descriptor setup must be amortized by traversal work; rectangular
-  attention uses actual K length. Output strides matter for fused output buffers:
-  the causal strided D64 schedule interleaves heads across query-tile groups and
-  bounds ragged-kernel registers to preserve occupancy, while D128 splits PV into
-  two FP32 D64 accumulators.
+  attention uses actual K length. The causal descriptor D64 schedule interleaves
+  heads across query-tile groups and bounds ragged-kernel registers to preserve
+  occupancy regardless of output layout, while D128 splits PV into two FP32 D64
+  accumulators.
 - Exact SM89 uses the Gluon kernel (``attention_kernel="gluon_async_copy"``),
   staging Q/K/V and per-key V multipliers through ``cp.async`` commit groups. It
   retains per-thread Q/K scales, derives the V log-scale bound, computes per-chunk
@@ -61,10 +61,9 @@ class PiperAttentionExecutionPlan:
     loop_num_stages: int | None = None
     loop_licm: bool = False
     use_packed_probability_conversion: bool = False
-    retain_query_tail_for_strided_output: bool = False
     output_ctas_per_sm: int = 0
-    strided_output_query_group: int = 0
-    ragged_strided_output_maxnreg: int | None = None
+    query_group_size: int = 0
+    ragged_maxnreg: int | None = None
     attention_kernel: Literal["triton", "gluon_async_copy"] = "triton"
     max_registers: int | None = None
     fuse_query_quantization: bool = False
@@ -108,14 +107,13 @@ class PiperAttentionExecutionPlan:
             or self.optimize_causal_traversal
             or self.loop_num_stages is not None
             or self.loop_licm
-            or self.retain_query_tail_for_strided_output
-            or self.strided_output_query_group
-            or self.ragged_strided_output_maxnreg is not None
+            or self.query_group_size
+            or self.ragged_maxnreg is not None
         ):
             raise ValueError(
                 "the Gluon kernel requires Q64 or Q128 tiles on four warps, per-thread Q/K scales, "
                 "an unsplit PV product, pointer loads, a derived V log bound, and packed "
-                "probability codes, with no Triton loop or strided-output controls"
+                "probability codes, with no Triton loop or CTA-scheduling controls"
             )
 
 
@@ -218,7 +216,7 @@ def _sm120_execution_plan(
         else unbounded or query_length >= _SM120_CAUSAL_DESCRIPTOR_MIN_QUERY_LENGTH
     )
     block_m = 64 if not unbounded else 128
-    strided_causal_d64 = causal_mode and head_dim == 64 and use_tensor_descriptors
+    causal_d64_descriptors = causal_mode and head_dim == 64 and use_tensor_descriptors
     # Packed conversion wins for D64 and non-causal D128. The D128 causal
     # specialization is neutral to slightly slower and retains stock lowering.
     return PiperAttentionExecutionPlan(
@@ -233,20 +231,16 @@ def _sm120_execution_plan(
         # for causal D64. Aligned grids retain their measured original loop.
         loop_licm=causal_mode and head_dim == 64 and query_length % block_m != 0,
         use_packed_probability_conversion=not (causal_mode and head_dim == 128),
-        # On SM120, retaining the CTA-uniform query-tail branch improves the
-        # strided D128 kernel with masked K tails. Aligned K keeps its own winner.
-        retain_query_tail_for_strided_output=unbounded and head_dim == 128,
         # Measured Q128/four-warp noncausal kernels fit two CTAs per SM.
         # Zero leaves output chunk planning independent of device occupancy.
         output_ctas_per_sm=0 if not unbounded else 2,
         # Interleave heads within small groups of causal query tiles to spread
-        # their different prefix lengths across the GPU. Contiguous output
-        # retains its measured original ordering.
-        strided_output_query_group=8 if strided_causal_d64 else 0,
+        # their different prefix lengths across the GPU for all output layouts.
+        query_group_size=8 if causal_d64_descriptors else 0,
         # Three four-warp CTAs fit in 64K registers at 168 registers/thread.
-        # Constrain only the ragged strided variant that otherwise drops to
+        # Constrain only the ragged causal D64 variant that otherwise drops to
         # two CTAs; even a nonbinding cap can change the aligned kernel's code.
-        ragged_strided_output_maxnreg=168 if strided_causal_d64 else None,
+        ragged_maxnreg=168 if causal_d64_descriptors else None,
     )
 
 

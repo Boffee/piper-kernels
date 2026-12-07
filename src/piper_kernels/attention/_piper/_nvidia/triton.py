@@ -1581,20 +1581,14 @@ def _launch_triton_window_into(
         context.is_causal, context.window_left, context.window_right
     )
     use_query_tensor_descriptor = query.descriptor is not None
-    contiguous_output = output.is_contiguous()
     aligned_output = (
         (output.shape[0] == 1 or output.stride(0) % 8 == 0)
         and (output.shape[1] == 1 or output.stride(1) % 8 == 0)
         and output.stride(2) % 8 == 0
     )
-    retain_query_tail = (
-        plan.retain_query_tail_for_strided_output
-        and not contiguous_output
-        and context.key_length % _BLOCK_N != 0
-    )
-    aligned_queries = rows % plan.block_m == 0 and not retain_query_tail
+    aligned_queries = rows % plan.block_m == 0
     query_tiles = triton.cdiv(rows, plan.block_m)
-    query_group_size = plan.strided_output_query_group if not contiguous_output else 0
+    query_group_size = plan.query_group_size
     if heads == 1 or query_tiles <= query_group_size:
         query_group_size = 0  # The grouped mapping would be the identity.
     with device_context(query.data.device):
@@ -1654,11 +1648,7 @@ def _launch_triton_window_into(
             has_sink=sinks is not None,
             num_warps=plan.num_warps,
             num_stages=plan.num_stages,
-            maxnreg=(
-                plan.ragged_strided_output_maxnreg
-                if not contiguous_output and not aligned_queries
-                else None
-            ),
+            maxnreg=plan.ragged_maxnreg if not aligned_queries else None,
         )
     return output
 
