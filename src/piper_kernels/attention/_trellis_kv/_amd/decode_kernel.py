@@ -105,10 +105,8 @@ def _trellis_decode_m0_rdna4_kernel(
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32
-    k_seed_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] uint16
     k_scale_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] fp32
     v_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, V_WPB] uint32
-    v_seed_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] uint16
     v_scale_ptr,  # [num_pool_pages, Hkv, PAGE_TOK] fp32
     page_table_ptr,  # [B, max_pages] int32 (dummy when not HAS_PAGE_TABLE)
     num_pages_ptr,  # [B] int32
@@ -121,10 +119,8 @@ def _trellis_decode_m0_rdna4_kernel(
     out_rot_ptr,  # [B, H_eff, split_k, M_out, D] fp32 (M_out=M_pad if IS_FALLBACK_M0 else compact)
     lse_ptr,  # [B, H_eff, split_k, M_out] fp32 (base-2 log)
     k_bs_s0,
-    k_sd_s0,
     k_sc_s0,
     v_bs_s0,
-    v_sd_s0,
     v_sc_s0,
     pt_sb,
     pt_sp,
@@ -177,7 +173,9 @@ def _trellis_decode_m0_rdna4_kernel(
     N_KPAIRS: gl.constexpr = HEAD_DIM // 32
     N_VHALVES: gl.constexpr = 1 if HEAD_DIM == 128 else 2
     BLKS4_PER_PAGE: gl.constexpr = PAGE_TOK // 4
-    LOG2_PT: gl.constexpr = 4 if PAGE_TOK == 16 else (5 if PAGE_TOK == 32 else 6)
+    LOG2_PT: gl.constexpr = (
+        2 if PAGE_TOK == 4 else (4 if PAGE_TOK == 16 else (5 if PAGE_TOK == 32 else 6))
+    )
     LOG2_B4: gl.constexpr = LOG2_PT - 2
 
     m_block = gl.program_id(0).to(gl.int64)
@@ -337,14 +335,11 @@ def _trellis_decode_m0_rdna4_kernel(
         inv_v_max = gl.where(v_wmax > 0.0, 255.0 / gl.maximum(v_wmax, 1e-30), 0.0)
         v_ts = v_wmax * (1.0 / 255.0)
 
-        k_seed_u32 = gl.load(k_seed_ptr + page_id64 * k_sd_s0 + h_meta_off + tok_in_p64).to(
-            gl.uint32
-        )
         k_tok_bs = k_bs_ptr + page_id64 * k_bs_s0 + h_k_bs_off + tok_in_p64 * K_WPB
         qk_acc = None
         for kp in gl.static_range(N_KPAIRS):
             kp0, kp1, kp2, kp3 = _load_decode_16elems_tokmajor(
-                k_tok_bs, half, half_u, k_seed_u32, kp, kp == N_KPAIRS - 1, K_BPW, L_BITS,
+                k_tok_bs, half, half_u, kp, kp == N_KPAIRS - 1, K_BPW, L_BITS,
                 s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
             )  # fmt: skip
             if Q_IN_REG:
@@ -382,12 +377,11 @@ def _trellis_decode_m0_rdna4_kernel(
         t_word, sel_tr1, sel_tr2, _, v_st_split = _v_transpose_coords(t4, g4, half, warp_lds_base)
         vp_id64 = page_id.to(gl.int64)
         vt_in64 = tok_in_page.to(gl.int64)
-        v_seed_u32 = gl.load(v_seed_ptr + vp_id64 * v_sd_s0 + h_meta_off + vt_in64).to(gl.uint32)
         v_tok_bs = v_bs_ptr + vp_id64 * v_bs_s0 + h_v_bs_off + vt_in64 * V_WPB
         for vh in gl.static_range(N_VHALVES):
             for kl in gl.static_range(4):
                 vp0, vp1, vp2, vp3 = _load_decode_16elems_tokmajor(
-                    v_tok_bs, half, half_u, v_seed_u32, vh * 4 + kl,
+                    v_tok_bs, half, half_u, vh * 4 + kl,
                     (vh * 4 + kl) == N_KPAIRS - 1, V_BPW, L_BITS,
                     s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
                 )  # fmt: skip

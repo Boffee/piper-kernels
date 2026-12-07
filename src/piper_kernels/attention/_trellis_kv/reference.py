@@ -40,13 +40,12 @@ def _inverse_signed_rht(rotated: torch.Tensor, signs: torch.Tensor) -> torch.Ten
 
 def _decode_side(
     bitstreams: torch.Tensor,
-    seeds: torch.Tensor,
     scales: torch.Tensor,
     *,
     bpw: int,
     head_dim: int,
 ) -> torch.Tensor:
-    """Dequantize one uncentered token-major Trellis KV side into ``[pages, Hkv, page_tok, D]``."""
+    """Dequantize one circular token-major Trellis KV side into ``[pages, Hkv, page_tok, D]``."""
     num_pages, kv_heads, page_tokens, wpb = bitstreams.shape
     dev = bitstreams.device
     total_tokens = num_pages * kv_heads * page_tokens
@@ -56,16 +55,14 @@ def _decode_side(
         )
 
     bs_row = bitstreams.reshape(total_tokens, wpb).to(torch.int64) & 0xFFFFFFFF
-    seed_row = seeds.reshape(total_tokens, 1).to(torch.int64) & 0xFFFF
-    words_ext = torch.cat((bs_row, seed_row, torch.zeros_like(seed_row)), dim=1)
 
     l_mask = (1 << TRELLIS_KV_STATE_BITS) - 1
     elem_idx = torch.arange(head_dim, device=dev, dtype=torch.int64)
     bit_pos = elem_idx * bpw
     word_idx = bit_pos >> 5
     bit_off = bit_pos & 31
-    w0 = words_ext[:, word_idx]
-    w1 = words_ext[:, word_idx + 1]
+    w0 = bs_row[:, word_idx]
+    w1 = bs_row[:, (word_idx + 1) % wpb]
     win = ((w0 >> bit_off) | (w1 << (32 - bit_off))) & l_mask
 
     h0 = (win * TRELLIS_KV_CODE_HASH_MULTIPLIER) & 0xFFFFFFFF
@@ -83,14 +80,12 @@ def decode_trellis_kv_pool(pool: TrellisKVPagePool) -> tuple[torch.Tensor, torch
     head_dim = int(pool.head_dim)
     key = _decode_side(
         pool.key_bitstreams,
-        pool.key_seeds,
         pool.key_scale,
         bpw=int(pool.key_bpw),
         head_dim=head_dim,
     )
     value = _decode_side(
         pool.value_bitstreams,
-        pool.value_seeds,
         pool.value_scale,
         bpw=int(pool.value_bpw),
         head_dim=head_dim,

@@ -24,9 +24,12 @@ _SUPPORTED_KEY_DTYPES = (torch.float16, torch.bfloat16)
 TRELLIS_KV_STATE_BITS = 11
 TRELLIS_KV_SUPPORTED_HEAD_DIMS = (128, 256)
 TRELLIS_KV_SUPPORTED_BPW = (2, 3, 4, 5, 6)
-TRELLIS_KV_SUPPORTED_PAGE_TOKENS = (16, 32, 64)
+TRELLIS_KV_SUPPORTED_PAGE_TOKENS = (4, 16, 32, 64)
 TRELLIS_KV_DEFAULT_PAGE_TOKENS = 64
 TRELLIS_KV_SPARSE_BLOCK_TOKENS = 4
+
+# Rate-adaptive 2-sided QTIP Algorithm 4 wrap-overlap spans (even, <= D // 2) for circular L=11.
+TRELLIS_KV_CIRCULAR_OVERLAP_SPANS: dict[int, int] = {2: 20, 3: 16, 4: 16, 5: 12, 6: 12}
 
 # Trellis V=1 L=11 Fix8+Rnd codebook constants (shared across encode, decode, and reference).
 TRELLIS_KV_CODE_HASH_MULTIPLIER = 0x009E3779
@@ -49,10 +52,8 @@ SIGNED_HADAMARD_MASK_256 = (
 
 _TRELLIS_POOL_FIELD_NAMES = (
     "key_bitstreams",
-    "key_seeds",
     "key_scale",
     "value_bitstreams",
-    "value_seeds",
     "value_scale",
 )
 
@@ -430,12 +431,12 @@ def trellis_kv_storage_specs(
         num_pages: Number of fixed-size KV pages (``>= 0``).
         kv_heads: Number of KV heads per page (``>= 1``).
         head_dim: Head feature width (``128`` or ``256``).
-        page_tokens: Tokens stored per page (``16``, ``32``, or ``64``; default ``64``).
+        page_tokens: Tokens stored per page (``4``, ``16``, ``32``, or ``64``; default ``64``).
         key_bpw: Key Trellis rate in bits per weight (``2..6``; default ``4``).
         value_bpw: Value Trellis rate in bits per weight (``2..6``; default ``4``).
 
     Returns:
-        Mapping from the 6 ``TrellisKVPagePool`` field names to ``(shape, dtype)`` tuples.
+        Mapping from the 4 ``TrellisKVPagePool`` field names to ``(shape, dtype)`` tuples.
     """
     _require_int(num_pages, name="num_pages", minimum=0)
     _require_int(kv_heads, name="kv_heads", minimum=1)
@@ -445,10 +446,8 @@ def trellis_kv_storage_specs(
     value_wpb = (value_bpw * head_dim) // 32
     return {
         "key_bitstreams": ((num_pages, kv_heads, page_tokens, key_wpb), torch.uint32),
-        "key_seeds": ((num_pages, kv_heads, page_tokens), torch.uint16),
         "key_scale": ((num_pages, kv_heads, page_tokens), torch.float32),
         "value_bitstreams": ((num_pages, kv_heads, page_tokens, value_wpb), torch.uint32),
-        "value_seeds": ((num_pages, kv_heads, page_tokens), torch.uint16),
         "value_scale": ((num_pages, kv_heads, page_tokens), torch.float32),
     }
 
@@ -474,16 +473,14 @@ def _infer_bpw(words_per_block: _SymInt, head_dim: _SymInt, *, name: str) -> _Sy
 
 def _validate_trellis_pool_tensors(  # noqa: PLR0912
     key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
     key_scale: torch.Tensor,
     value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
     value_scale: torch.Tensor,
     *,
     head_dim: _SymInt,
     check_disjoint: bool = True,
 ) -> tuple[_SymInt, _SymInt, _SymInt, _SymInt, _SymInt]:
-    """Validate all 6 Trellis KV page-pool tensors.
+    """Validate all 4 circular Trellis KV page-pool tensors.
 
     Returns ``(num_pages, kv_heads, page_tokens, key_bpw, value_bpw)``.
     """
@@ -494,10 +491,8 @@ def _validate_trellis_pool_tensors(  # noqa: PLR0912
 
     tensors = (
         ("key_bitstreams", key_bitstreams),
-        ("key_seeds", key_seeds),
         ("key_scale", key_scale),
         ("value_bitstreams", value_bitstreams),
-        ("value_seeds", value_seeds),
         ("value_scale", value_scale),
     )
     _require_tensors(tensors)
@@ -511,10 +506,8 @@ def _validate_trellis_pool_tensors(  # noqa: PLR0912
 
     expected_dtypes = (
         ("key_bitstreams", key_bitstreams, torch.uint32),
-        ("key_seeds", key_seeds, torch.uint16),
         ("key_scale", key_scale, torch.float32),
         ("value_bitstreams", value_bitstreams, torch.uint32),
-        ("value_seeds", value_seeds, torch.uint16),
         ("value_scale", value_scale, torch.float32),
     )
     for name, tensor, expected_dtype in expected_dtypes:
@@ -546,10 +539,8 @@ def _validate_trellis_pool_tensors(  # noqa: PLR0912
     value_bpw = _infer_bpw(value_wpb, head_dim, name="value_bitstreams")
 
     expected_shapes = (
-        ("key_seeds", key_seeds, (num_pages, kv_heads, page_tokens)),
         ("key_scale", key_scale, (num_pages, kv_heads, page_tokens)),
         ("value_bitstreams", value_bitstreams, (num_pages, kv_heads, page_tokens, value_wpb)),
-        ("value_seeds", value_seeds, (num_pages, kv_heads, page_tokens)),
         ("value_scale", value_scale, (num_pages, kv_heads, page_tokens)),
     )
     for name, tensor, expected in expected_shapes:
@@ -573,38 +564,32 @@ def _validate_trellis_pool_tensors(  # noqa: PLR0912
 
 @dataclass(frozen=True, slots=True)
 class TrellisKVPagePool:
-    """Uncentered token-major paged Trellis V=1 L=11 KV pool (2-6 bpw, D=128/256).
+    """Uncentered circular tail-biting token-major paged Trellis V=1 L=11 KV pool (2-6 bpw).
 
-    Each page holds ``page_tokens`` (``16``, ``32``, or ``64``) independently encoded
-    tokens per KV head with zero cross-page or chunk-mean coupling:
+    Each page holds ``page_tokens`` (``4``, ``16``, ``32``, or ``64``) independently encoded
+    guard-free circular tokens per KV head with zero cross-page or chunk-mean coupling:
     - ``key_bitstreams``: ``[num_pages, kv_heads, page_tokens, key_wpb]`` (``uint32``).
-    - ``key_seeds``: ``[num_pages, kv_heads, page_tokens]`` (``uint16``).
     - ``key_scale``: ``[num_pages, kv_heads, page_tokens]`` (``float32``).
     - ``value_bitstreams``: ``[num_pages, kv_heads, page_tokens, value_wpb]`` (``uint32``).
-    - ``value_seeds``: ``[num_pages, kv_heads, page_tokens]`` (``uint16``).
     - ``value_scale``: ``[num_pages, kv_heads, page_tokens]`` (``float32``).
     - ``head_dim``: Feature width per head (``128`` or ``256``).
 
-    Token-major packing (``[page_tokens, WPB]``) puts every 4-token sparse micro-block
+    Token-major packing (``[page_tokens, WPB]``) puts every 4-token page / sparse micro-block
     into contiguous 128-byte-aligned cache lines at ``D=256`` across all ``2..6 bpw``
-    rates while maintaining full coalescing for dense paged decode.
+    rates while keeping all 4 buffers 16-byte aligned for every ``kv_heads >= 1``.
     """
 
     key_bitstreams: torch.Tensor
-    key_seeds: torch.Tensor
     key_scale: torch.Tensor
     value_bitstreams: torch.Tensor
-    value_seeds: torch.Tensor
     value_scale: torch.Tensor
     head_dim: int
 
     def __post_init__(self) -> None:
         _validate_trellis_pool_tensors(
             self.key_bitstreams,
-            self.key_seeds,
             self.key_scale,
             self.value_bitstreams,
-            self.value_seeds,
             self.value_scale,
             head_dim=self.head_dim,
         )
@@ -621,7 +606,7 @@ class TrellisKVPagePool:
 
     @property
     def page_tokens(self) -> _SymInt:
-        """Number of tokens stored per page (16, 32, or 64)."""
+        """Number of tokens stored per page (4, 16, 32, or 64)."""
         return self.key_bitstreams.shape[2]
 
     @property
@@ -646,16 +631,12 @@ class TrellisKVPagePool:
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
     ]:
-        """Return the 6 underlying pool tensors in canonical custom-op order."""
+        """Return the 4 underlying pool tensors in canonical custom-op order."""
         return (
             self.key_bitstreams,
-            self.key_seeds,
             self.key_scale,
             self.value_bitstreams,
-            self.value_seeds,
             self.value_scale,
         )
 
@@ -684,10 +665,8 @@ class TrellisKVPagePool:
     def from_tensors(
         cls,
         key_bitstreams: torch.Tensor,
-        key_seeds: torch.Tensor,
         key_scale: torch.Tensor,
         value_bitstreams: torch.Tensor,
-        value_seeds: torch.Tensor,
         value_scale: torch.Tensor,
         *,
         head_dim: int,
@@ -695,10 +674,8 @@ class TrellisKVPagePool:
         """Wrap and validate pre-allocated persistent Trellis KV page buffers without copying."""
         return cls(
             key_bitstreams=key_bitstreams,
-            key_seeds=key_seeds,
             key_scale=key_scale,
             value_bitstreams=value_bitstreams,
-            value_seeds=value_seeds,
             value_scale=value_scale,
             head_dim=head_dim,
         )
@@ -733,11 +710,6 @@ class TrellisKVPagePool:
                 device=resolved_device,
                 dtype=specs["key_bitstreams"][1],
             ),
-            key_seeds=torch.empty(
-                specs["key_seeds"][0],
-                device=resolved_device,
-                dtype=specs["key_seeds"][1],
-            ),
             key_scale=torch.empty(
                 specs["key_scale"][0],
                 device=resolved_device,
@@ -747,11 +719,6 @@ class TrellisKVPagePool:
                 specs["value_bitstreams"][0],
                 device=resolved_device,
                 dtype=specs["value_bitstreams"][1],
-            ),
-            value_seeds=torch.empty(
-                specs["value_seeds"][0],
-                device=resolved_device,
-                dtype=specs["value_seeds"][1],
             ),
             value_scale=torch.empty(
                 specs["value_scale"][0],
@@ -764,6 +731,7 @@ class TrellisKVPagePool:
 
 __all__ = [
     "SIGNED_HADAMARD_MASK_256",
+    "TRELLIS_KV_CIRCULAR_OVERLAP_SPANS",
     "TRELLIS_KV_CODE_DIVISOR",
     "TRELLIS_KV_CODE_HASH_MULTIPLIER",
     "TRELLIS_KV_CODE_OFFSET",

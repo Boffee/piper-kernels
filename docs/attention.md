@@ -14,7 +14,7 @@ oracles, not runtime fallbacks).
 |---|---|---|---|
 | `projected_attention` | Full stateless attention block (Q/K/V/O projections, optional QK-Norm, RoPE, dense/sparse attention, learned `sinks`, output `attn_gate`, bounded query chunking, head slicing, residual update) | `[batch, sequence, features]` | FP16, BF16 (FP32/FP64 with `attention="sdpa"`) |
 | `piper_attention` | Every query attends all keys, or causal / sliding-window attention (with optional `sinks`) is needed | `[batch, heads, sequence, features]` | FP16, BF16 |
-| `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, q_heads, seq_q, features]`; paged pool (`16`/`32`/`64` tok/page) + optional `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
+| `trellis_attention_decode` | Dense paged or 4-token micro-block sparse decoding against a `TrellisKVPagePool` (`2..6 bpw`, `D=128/256`, optional live tail & learned `sinks`) | Query `[batch, q_heads, seq_q, features]`; paged pool (`4`/`16`/`32`/`64` tok/page) + optional `[batch, kv_heads, tail_cap, features]` | FP16, BF16 |
 | `SparsePiperAttention` | The model supplies a block layout and per-head sparse budgets (with optional `sinks`) | `[batch, heads, sequence, features]` | FP16, BF16, FP32 |
 
 Dense `piper_attention` and `SparsePiperAttention` require head dimensions of 64 or
@@ -199,7 +199,7 @@ casting, so outputs can differ slightly from standalone addition.
 ## Paged & 4-token sparse Trellis KV pool (`TrellisKVPagePool`)
 
 For higher KV compression (`2..6 bpw`, independently configurable via `key_bpw` and
-`value_bpw`), fine-grained paged KV management (`page_tokens` in `{16, 32, 64}`),
+`value_bpw`), fine-grained paged KV management (`page_tokens` in `{4, 16, 32, 64}`),
 4-token micro-block sparse decoding, learned attention `sinks`, and wider heads
 (`head_dim` in `{128, 256}`), use `TrellisKVPagePool`, `trellis_kv_storage_specs`,
 `freeze_trellis_kv_pages_`, and `trellis_attention_decode` (exported from
@@ -256,19 +256,18 @@ with torch.inference_mode():
 
 Pool and operator contract:
 
-- **Uncentered token-major storage:** Uses a fixed `V=1, L=11` token-major layout in the
-  deterministic signed-Hadamard rotated basis with zero chunk-mean or cross-page coupling,
-  backing 6 disjoint per-page tensors (sized via `trellis_kv_storage_specs` /
-  `TrellisKVPagePool.storage_specs` and wrapped zero-copy via
-  `TrellisKVPagePool.from_tensors(..., head_dim=head_dim)`): `key_bitstreams`
-  (`[num_pages, kv_heads, page_tokens, key_wpb]` `uint32`), `key_seeds`
-  (`[num_pages, kv_heads, page_tokens]` `uint16`), `key_scale`
+- **Uncentered circular token-major storage:** Uses a guard-free circular tail-biting
+  `V=1, L=11` token-major layout in the deterministic signed-Hadamard rotated basis with
+  zero chunk-mean, seed-buffer, or cross-page coupling, backing 4 disjoint per-page
+  tensors (sized via `trellis_kv_storage_specs` / `TrellisKVPagePool.storage_specs` and
+  wrapped zero-copy via `TrellisKVPagePool.from_tensors(..., head_dim=head_dim)`):
+  `key_bitstreams` (`[num_pages, kv_heads, page_tokens, key_wpb]` `uint32`), `key_scale`
   (`[num_pages, kv_heads, page_tokens]` `float32`), and matching `value_bitstreams`,
-  `value_seeds`, `value_scale`, where `*_wpb = (*_bpw * head_dim) // 32` and
-  `page_tokens` is `16`, `32`, or `64` (default `64`). Every pool tensor must be dense
-  row-major within each page, with 16-byte-aligned base pointers, storage offsets, and
-  multi-page `stride(0)` byte steps (`stride(0) >= page_elements`), and pairwise disjoint
-  per-page byte spans (enabling shared arena views).
+  `value_scale`, where `*_wpb = (*_bpw * head_dim) // 32` and `page_tokens` is `4`, `16`,
+  `32`, or `64` (default `64`). Every pool tensor must be dense row-major within each
+  page, with 16-byte-aligned base pointers, storage offsets, and multi-page `stride(0)`
+  byte steps (`stride(0) >= page_elements`), and pairwise disjoint per-page byte spans
+  (enabling shared arena views).
 - **Page freezing:** `freeze_trellis_kv_pages_(key, value, pool, page_ids)` quantizes
   non-overlapping `[num_new, kv_heads, page_tokens, head_dim]` (`float16`/`bfloat16`)
   pages directly into contiguous `int32` `page_ids` (`[num_new]`) with zero host

@@ -74,7 +74,6 @@ def _signed_hadamard_inverse(values: torch.Tensor) -> torch.Tensor:
 
 def _decode_trellis_side(
     bitstreams: torch.Tensor,
-    seeds: torch.Tensor,
     scales: torch.Tensor,
     *,
     bpw: int,
@@ -89,13 +88,17 @@ def _decode_trellis_side(
             device=bitstreams.device,
         )
     bs_row = bitstreams.reshape(total_tokens, wpb).to(torch.int64) & 0xFFFFFFFF
-    seeds_row = seeds.reshape(total_tokens, 1).to(torch.int64) & 0xFFFF
-    bs_ext = torch.cat([bs_row, seeds_row, torch.zeros_like(seeds_row)], dim=1)
     elem = torch.arange(head_dim, device=bitstreams.device, dtype=torch.int64)
     bit_off = elem * bpw
     wi = bit_off >> 5
     rel = bit_off & 31
-    win = (bs_ext[:, wi] >> rel[None, :]) | (bs_ext[:, wi + 1] << (32 - rel[None, :]))
+    w0 = bs_row[:, wi]
+    w1 = bs_row[:, (wi + 1) % wpb]
+    win = torch.where(
+        rel[None, :] == 0,
+        w0,
+        (w0 >> rel[None, :]) | (w1 << (32 - rel[None, :])),
+    )
     states = win & ((1 << _STATE_BITS) - 1)
     h0 = (states * 0x009E3779) & 0xFFFFFFFF
     n0 = (h0 & 255) + ((h0 >> 8) & 255) + ((h0 >> 16) & 255) + (h0 >> 24) - 510
@@ -109,14 +112,12 @@ def _decode_trellis_pool_ref(pool: TrellisKVPagePool) -> tuple[torch.Tensor, tor
     head_dim = int(pool.head_dim)
     k = _decode_trellis_side(
         pool.key_bitstreams,
-        pool.key_seeds,
         pool.key_scale,
         bpw=int(pool.key_bpw),
         head_dim=head_dim,
     )
     v = _decode_trellis_side(
         pool.value_bitstreams,
-        pool.value_seeds,
         pool.value_scale,
         bpw=int(pool.value_bpw),
         head_dim=head_dim,
@@ -455,7 +456,7 @@ def _make_strided_pool(
 # CPU / Meta / FakeTensor / Validation Contract Tests
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("head_dim", [128, 256])
-@pytest.mark.parametrize("page_tokens", [16, 32, 64])
+@pytest.mark.parametrize("page_tokens", [4, 16, 32, 64])
 @pytest.mark.parametrize("key_bpw", [2, 3, 4, 5, 6])
 @pytest.mark.parametrize("value_bpw", [2, 4, 6])
 def test_trellis_pool_storage_specs_and_construction(
@@ -467,17 +468,21 @@ def test_trellis_pool_storage_specs_and_construction(
     assert specs == TrellisKVPagePool.storage_specs(
         3, 2, head_dim, page_tokens=page_tokens, key_bpw=key_bpw, value_bpw=value_bpw
     )
+    assert tuple(specs.keys()) == (
+        "key_bitstreams",
+        "key_scale",
+        "value_bitstreams",
+        "value_scale",
+    )
     assert specs["key_bitstreams"] == (
         (3, 2, page_tokens, (key_bpw * head_dim) // 32),
         torch.uint32,
     )
-    assert specs["key_seeds"] == ((3, 2, page_tokens), torch.uint16)
     assert specs["key_scale"] == ((3, 2, page_tokens), torch.float32)
     assert specs["value_bitstreams"] == (
         (3, 2, page_tokens, (value_bpw * head_dim) // 32),
         torch.uint32,
     )
-    assert specs["value_seeds"] == ((3, 2, page_tokens), torch.uint16)
     assert specs["value_scale"] == ((3, 2, page_tokens), torch.float32)
 
     pool = TrellisKVPagePool.empty(
@@ -489,6 +494,7 @@ def test_trellis_pool_storage_specs_and_construction(
         value_bpw=value_bpw,
         device="cpu",
     )
+    assert len(pool.buffers()) == 4
     assert pool.num_pages == 3
     assert pool.kv_heads == 2
     assert pool.page_tokens == page_tokens
@@ -505,9 +511,14 @@ def test_trellis_pool_strided_and_validation_errors() -> None:
     assert pool.key_bpw == 4
     assert pool.value_bpw == 3
 
+    # page_tokens=4 with kv_heads=1 remains naturally 16-byte aligned across all 4 buffers.
+    pool4, _ = _make_strided_pool(3, 1, 128, page_tokens=4, key_bpw=4, value_bpw=3, device="cpu")
+    assert pool4.page_tokens == 4
+    assert pool4.kv_heads == 1
+
     with pytest.raises(ValueError, match="head_dim must be one of 128, 256"):
         trellis_kv_storage_specs(2, 2, 64)
-    with pytest.raises(ValueError, match="page_tokens must be one of 16, 32, 64"):
+    with pytest.raises(ValueError, match="page_tokens must be one of 4, 16, 32, 64"):
         trellis_kv_storage_specs(2, 2, 128, page_tokens=128)
     with pytest.raises(ValueError, match="key_bpw"):
         trellis_kv_storage_specs(2, 2, 128, key_bpw=1)
@@ -529,7 +540,7 @@ def test_trellis_pool_strided_and_validation_errors() -> None:
 
     # Overlapping pool tensors
     overlap_bufs = list(base.buffers())
-    overlap_bufs[3] = base.key_bitstreams
+    overlap_bufs[2] = base.key_bitstreams
     with pytest.raises(ValueError, match="must not overlap"):
         TrellisKVPagePool.from_tensors(*overlap_bufs, head_dim=128)
 
@@ -733,6 +744,23 @@ def test_trellis_meta_and_fake_tensor_tracing() -> None:
         assert out_sf.shape == (sym_b, 8, sym_sq, 128)
         assert lse_sf.shape == (sym_b, 8, sym_sq)
 
+        # page_tokens=4 symbolic tracing (physical sparse without page_table)
+        pool4_fake = TrellisKVPagePool.empty(
+            8, 2, 128, page_tokens=4, key_bpw=4, value_bpw=4, device="cuda"
+        )
+        k4_fake = torch.empty(1, 2, 4, 128, device="cuda", dtype=torch.bfloat16)
+        freeze_trellis_kv_pages_(
+            k4_fake,
+            torch.empty_like(k4_fake),
+            pool4_fake,
+            torch.empty(1, device="cuda", dtype=torch.int32),
+        )
+        out4_fake, lse4_fake = trellis_attention_decode(
+            q_fake, pool4_fake, block_indices=bi_fake, num_blocks=nb_fake, return_lse=True
+        )
+        assert out4_fake.shape == (sym_b, 8, sym_sq, 128)
+        assert lse4_fake.shape == (sym_b, 8, sym_sq)
+
 
 # ---------------------------------------------------------------------------
 # GPU Hardware Tests (NVIDIA SM8x/SM12x and AMD RDNA4)
@@ -793,12 +821,12 @@ def test_trellis_freeze_and_decode_accuracy_all_rates(
 
 @pytest.mark.gpu
 @_REQUIRE_TRELLIS_KV_GPU
-@pytest.mark.parametrize("page_tokens", [16, 32, 64])
+@pytest.mark.parametrize("page_tokens", [4, 16, 32, 64])
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_trellis_page_sizes_and_sub_64_token_batches(page_tokens: int, head_dim: int) -> None:
-    """Verify page_tokens={16, 32, 64}, non-multiple-of-64 freeze batches, and partial tiles."""
+    """Verify page_tokens={4, 16, 32, 64}, sub-group freeze batches, and partial tiles."""
     dev = torch.device("cuda")
-    # Single page of 16 tokens with kv_heads=1 exercises < 64 token tail masking in encoder!
+    # Single page with kv_heads=1 exercises sub-group (< 8 tokens for page_tokens=4) tail masking!
     pool1 = TrellisKVPagePool.empty(
         3, 1, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
     )
@@ -807,6 +835,8 @@ def test_trellis_page_sizes_and_sub_64_token_batches(page_tokens: int, head_dim:
         1, 1, page_tokens, head_dim, device=dev, dtype=torch.bfloat16, seed=101
     )
     freeze_trellis_kv_pages_(rk1, rv1, pool1, torch.tensor([2], dtype=torch.int32, device=dev))
+    assert torch.isnan(pool1.key_scale[:2]).all()
+    assert torch.isnan(pool1.value_scale[:2]).all()
     q1 = _make_peaky_query(rk1, 1, 3, 1, seed=102)
     pt1 = torch.tensor([[2]], dtype=torch.int32, device=dev)
     np1 = torch.tensor([1], dtype=torch.int32, device=dev)
@@ -815,7 +845,7 @@ def test_trellis_page_sizes_and_sub_64_token_batches(page_tokens: int, head_dim:
     assert _cosine_sim(out1, ref1) >= 0.9998
     assert (lse1 - rlse1).abs().max().item() <= 0.05
 
-    # Multi-page non-64-aligned active token count (e.g., 5 pages * 16 = 80 tokens)
+    # Multi-page non-64-aligned active token count (e.g., 5 pages * 4 = 20 tokens)
     kv_heads, q_heads = 2, 6
     pool = TrellisKVPagePool.empty(
         12, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
@@ -843,8 +873,10 @@ def test_trellis_page_sizes_and_sub_64_token_batches(page_tokens: int, head_dim:
     ("head_dim", "kv_heads", "q_heads", "page_tokens"),
     [
         (256, 2, 24, 64),  # Qwen 3.8/4 QSA (G=12, D=256)
+        (256, 2, 24, 4),  # 4-token micro-page (1 sparse block/page, D=256)
         (128, 8, 24, 32),  # Inkling 2 Mini (G=3, D=128)
         (128, 2, 8, 16),  # Small pages (16 tok = 4 blocks/page)
+        (128, 2, 8, 4),  # 4-token micro-page (1 sparse block/page, D=128)
     ],
 )
 @pytest.mark.parametrize("use_page_table", [False, True])
@@ -1955,12 +1987,15 @@ def test_trellis_per_query_sparse_and_query_offset_rejections(dev_name: str) -> 
 @pytest.mark.parametrize(
     ("head_dim", "page_tokens", "kv_heads", "gqa", "seq_q", "per_head"),
     [
+        (128, 4, 2, 6, 4, False),  # MODE 0, D=128, page_tokens=4, 3-D per-query
         (128, 16, 2, 6, 4, False),  # MODE 0, D=128, 3-D per-query
         (128, 32, 2, 8, 5, True),  # MODE 0, D=128, 4-D per-head per-query
+        (256, 4, 2, 6, 4, True),  # MODE 0, D=256, page_tokens=4, 4-D per-head per-query
         (256, 64, 2, 12, 4, False),  # FlashNext MTP Q=4 (MODE 0)
         (256, 64, 2, 8, 17, False),  # Qwen4-35B chunked prefill Q=17 (MODE 0)
         (256, 16, 2, 6, 3, True),  # Qwen4-27B 4-D per-head per-query
         (256, 64, 1, 24, 3, False),  # MODE 1 (GQA > 16), per-query sparse
+        (128, 4, 1, 24, 3, True),  # MODE 1 D=128, page_tokens=4, 4-D per-query
         (128, 16, 1, 24, 3, True),  # MODE 1 D=128 (GQA > 16), 4-D per-query
     ],
 )
@@ -3612,3 +3647,133 @@ def test_trellis_m0_compact_high_split_k_two_stage_reduce_and_compile(head_dim: 
             torch.testing.assert_close(lse_c, lse_e, atol=0.0, rtol=0.0)
     assert counter.frame_count == 1
     assert counter.op_count >= 1
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_circular_seam_flatness(head_dim: int) -> None:
+    """Verify circular tail-biting seam flatness across 2..6 bpw on page_tokens=4."""
+    dev = torch.device("cuda")
+    kv_heads, page_tokens = 1, 4
+
+    def _signed_hadamard_forward(values: torch.Tensor) -> torch.Tensor:
+        offsets = torch.arange(head_dim, device=values.device)
+        word_index = offsets // 32
+        selected = torch.full_like(word_index, _SIGNED_HADAMARD_MASK_256[0], dtype=torch.int64)
+        for idx in range(1, head_dim // 32):
+            selected = torch.where(word_index == idx, _SIGNED_HADAMARD_MASK_256[idx], selected)
+        signs = (2 * ((selected >> (offsets % 32)) & 1) - 1).to(torch.float32)
+        out = values.to(torch.float32) * signs
+        step = 1
+        while step < head_dim:
+            grouped = out.reshape(*out.shape[:-1], -1, 2, step)
+            low, high = grouped.unbind(dim=-2)
+            out = torch.stack((low + high, low - high), dim=-2).flatten(-3)
+            step *= 2
+        return out * (1.0 / math.sqrt(head_dim))
+
+    seam_idx = torch.tensor(
+        [0, 1, 2, 3, head_dim - 4, head_dim - 3, head_dim - 2, head_dim - 1],
+        device=dev,
+        dtype=torch.long,
+    )
+    raw_k, raw_v = _make_structured_kv(
+        16, kv_heads, page_tokens, head_dim, device=dev, dtype=torch.bfloat16, seed=9501 + head_dim
+    )
+    raw_k_rot = _signed_hadamard_forward(raw_k)
+    pids_all = torch.arange(16, dtype=torch.int32, device=dev)
+    for bpw in (2, 3, 4, 5, 6):
+        pool_bpw = TrellisKVPagePool.empty(
+            16, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=bpw, value_bpw=bpw, device=dev
+        )
+        freeze_trellis_kv_pages_(raw_k, raw_v, pool_bpw, pids_all)
+        k_dec, _ = _decode_trellis_pool_ref(pool_bpw)
+        k_dec_rot = _signed_hadamard_forward(k_dec)
+        err_sq = (k_dec_rot - raw_k_rot).square()
+        seam_mse = err_sq[..., seam_idx].mean().item()
+        interior_mse = err_sq[..., 16 : head_dim - 16].mean().item()
+        assert seam_mse <= 1.35 * interior_mse, (
+            f"D={head_dim} bpw={bpw} circular seam MSE spike: "
+            f"seam={seam_mse:.6f} vs interior={interior_mse:.6f}"
+        )
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_page_tokens_4_oob_compile_and_graph(head_dim: int) -> None:
+    """Verify page_tokens=4 OOB page_id masking, fullgraph dynamic compile, and graph capture."""
+    dev = torch.device("cuda")
+    kv_heads, q_heads, page_tokens = 1, 4, 4
+
+    # Out-of-range/negative page_ids masking on odd 4-token batch (total_tokens=12, not mult of 8)
+    pool = TrellisKVPagePool.empty(
+        6, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+    )
+    _fill_poison(pool)
+    rk3, rv3 = _make_structured_kv(
+        3, kv_heads, page_tokens, head_dim, device=dev, dtype=torch.bfloat16, seed=9510 + head_dim
+    )
+    pids_oob = torch.tensor([-1, 4, 99], dtype=torch.int32, device=dev)
+    freeze_trellis_kv_pages_(rk3, rv3, pool, pids_oob)
+    for untouched in (0, 1, 2, 3, 5):
+        assert torch.isnan(pool.key_scale[untouched]).all()
+        assert torch.isnan(pool.value_scale[untouched]).all()
+    assert torch.isfinite(pool.key_scale[4]).all()
+    assert torch.isfinite(pool.value_scale[4]).all()
+
+    # torch.compile(fullgraph=True, dynamic=True) + CUDA/HIP Graph capture on page_tokens=4
+    rk_g, rv_g = _make_structured_kv(
+        5, kv_heads, page_tokens, head_dim, device=dev, dtype=torch.bfloat16, seed=9520 + head_dim
+    )
+    pids_g = torch.tensor([0, 2, 3, 4, 5], dtype=torch.int32, device=dev)
+    bi_g = torch.tensor([[5, 2, 0, 4, 3]], dtype=torch.int32, device=dev)
+    nb_g = torch.tensor([5], dtype=torch.int32, device=dev)
+    q1 = _make_peaky_query(rk_g, 1, q_heads, 3, seed=9530 + head_dim)
+    q2 = _make_peaky_query(rk_g, 1, q_heads, 7, seed=9531 + head_dim)
+
+    counter_p4 = CompileCounterWithBackend("eager")
+
+    def _p4_step(
+        k_in: torch.Tensor,
+        v_in: torch.Tensor,
+        pids_in: torch.Tensor,
+        q_in: torch.Tensor,
+        bi_in: torch.Tensor,
+        nb_in: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        freeze_trellis_kv_pages_(k_in, v_in, pool, pids_in)
+        return trellis_attention_decode(
+            q_in, pool, None, block_indices=bi_in, num_blocks=nb_in, return_lse=True
+        )
+
+    compiled_p4 = torch.compile(_p4_step, fullgraph=True, dynamic=True, backend=counter_p4)
+    out_c1, lse_c1 = compiled_p4(rk_g, rv_g, pids_g, q1, bi_g, nb_g)
+    out_c2, lse_c2 = compiled_p4(rk_g, rv_g, pids_g, q2, bi_g, nb_g)
+    assert counter_p4.frame_count == 1
+    ref_c2, rlse_c2 = _trellis_attention_ref(q2, pool, None, block_indices=bi_g, num_blocks=nb_g)
+    assert _cosine_sim(out_c2, ref_c2) >= 0.9998
+    assert (lse_c2 - rlse_c2).abs().max().item() <= 0.05
+    assert torch.isfinite(out_c1).all()
+    assert torch.isfinite(lse_c1).all()
+
+    # Graph capture & replay with mutated num_blocks (page_table=None direct physical addressing)
+    q_graph = _make_peaky_query(rk_g, 1, q_heads, 1, seed=9540 + head_dim)
+    _ = trellis_attention_decode(
+        q_graph, pool, None, block_indices=bi_g, num_blocks=nb_g, return_lse=True
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_g, lse_g = trellis_attention_decode(
+            q_graph, pool, None, block_indices=bi_g, num_blocks=nb_g, return_lse=True
+        )
+    nb_g.fill_(3)
+    graph.replay()
+    torch.cuda.synchronize()
+    ref_g, rlse_g = trellis_attention_decode(
+        q_graph, pool, None, block_indices=bi_g, num_blocks=nb_g, return_lse=True
+    )
+    assert torch.equal(out_g, ref_g)
+    assert torch.equal(lse_g, rlse_g)

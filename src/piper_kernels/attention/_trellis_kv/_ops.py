@@ -84,10 +84,8 @@ def _validate_trellis_freeze_before_mutating(
     key: torch.Tensor,
     value: torch.Tensor,
     key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
     key_scale: torch.Tensor,
     value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
     value_scale: torch.Tensor,
     page_ids: torch.Tensor,
     *,
@@ -102,10 +100,8 @@ def _validate_trellis_freeze_before_mutating(
     head_dim = key.shape[-1]
     _, kv_heads, page_tokens, key_bpw, value_bpw = _validate_trellis_pool_tensors(
         key_bitstreams,
-        key_seeds,
         key_scale,
         value_bitstreams,
-        value_seeds,
         value_scale,
         head_dim=head_dim,
     )
@@ -117,10 +113,8 @@ def _validate_trellis_freeze_before_mutating(
         pool_field_names=_TRELLIS_POOL_FIELD_NAMES,
         pool_tensors=(
             key_bitstreams,
-            key_seeds,
             key_scale,
             value_bitstreams,
-            value_seeds,
             value_scale,
         ),
         device=device,
@@ -145,10 +139,8 @@ def _validate_trellis_freeze_before_mutating(
     "piper_kernels::trellis_kv_freeze_pages_",
     mutates_args=(
         "key_bitstreams",
-        "key_seeds",
         "key_scale",
         "value_bitstreams",
-        "value_seeds",
         "value_scale",
     ),
 )
@@ -156,10 +148,8 @@ def _trellis_kv_freeze_pages_op(
     key: torch.Tensor,
     value: torch.Tensor,
     key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
     key_scale: torch.Tensor,
     value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
     value_scale: torch.Tensor,
     page_ids: torch.Tensor,
 ) -> None:
@@ -167,10 +157,8 @@ def _trellis_kv_freeze_pages_op(
         key,
         value,
         key_bitstreams,
-        key_seeds,
         key_scale,
         value_bitstreams,
-        value_seeds,
         value_scale,
         page_ids,
     )
@@ -192,10 +180,8 @@ def _trellis_kv_freeze_pages_op(
         value,
         page_ids,
         key_bitstreams,
-        key_seeds,
         key_scale,
         value_bitstreams,
-        value_seeds,
         value_scale,
         key_bpw=int(key_bpw),
         value_bpw=int(value_bpw),
@@ -207,10 +193,8 @@ def _trellis_kv_freeze_pages_fake(
     key: torch.Tensor,
     value: torch.Tensor,
     key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
     key_scale: torch.Tensor,
     value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
     value_scale: torch.Tensor,
     page_ids: torch.Tensor,
 ) -> None:
@@ -218,10 +202,8 @@ def _trellis_kv_freeze_pages_fake(
         key,
         value,
         key_bitstreams,
-        key_seeds,
         key_scale,
         value_bitstreams,
-        value_seeds,
         value_scale,
         page_ids,
     )
@@ -234,10 +216,8 @@ def _trellis_kv_freeze_pages_autograd(
     key: torch.Tensor,
     value: torch.Tensor,
     key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
     key_scale: torch.Tensor,
     value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
     value_scale: torch.Tensor,
     page_ids: torch.Tensor,
 ) -> None:
@@ -245,10 +225,8 @@ def _trellis_kv_freeze_pages_autograd(
         key,
         value,
         key_bitstreams,
-        key_seeds,
         key_scale,
         value_bitstreams,
-        value_seeds,
         value_scale,
         page_ids,
     )
@@ -280,7 +258,7 @@ def freeze_trellis_kv_pages_(
         key: Unquantized keys of shape ``[num_new, kv_heads, page_tokens, head_dim]`` in
             ``float16`` or ``bfloat16`` on ``pool.device`` with contiguous head dimension.
         value: Unquantized values matching ``key`` in shape, dtype, and device.
-        pool: Target ``TrellisKVPagePool`` whose six buffers are updated in place.
+        pool: Target ``TrellisKVPagePool`` whose four buffers are updated in place.
         page_ids: Contiguous 1-D ``int32`` destination page indices of shape ``[num_new]``
             on ``pool.device``. Entries ``< 0`` or ``>= pool.num_pages`` are safe no-ops;
             valid entries within a single call must be distinct.
@@ -439,10 +417,8 @@ def _validate_sinks(
 def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
     key_scale: torch.Tensor,
     value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
     value_scale: torch.Tensor,
     page_table: torch.Tensor | None,
     num_pages: torch.Tensor | None,
@@ -470,10 +446,8 @@ def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
     head_dim = query.shape[-1]
     _, kv_heads, _, key_bpw, value_bpw = _validate_trellis_pool_tensors(
         key_bitstreams,
-        key_seeds,
         key_scale,
         value_bitstreams,
-        value_seeds,
         value_scale,
         head_dim=head_dim,
         check_disjoint=False,
@@ -575,10 +549,8 @@ def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
 def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
     key_scale: torch.Tensor,
     value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
     value_scale: torch.Tensor,
     page_table: torch.Tensor | None = None,
     num_pages: torch.Tensor | None = None,
@@ -599,10 +571,8 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
     all_tensors = (
         query,
         key_bitstreams,
-        key_seeds,
         key_scale,
         value_bitstreams,
-        value_seeds,
         value_scale,
         page_table,
         num_pages,
@@ -630,10 +600,8 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
         key_bpw, value_bpw, resolved_scale = _validate_trellis_decode_inputs(
             query,
             key_bitstreams,
-            key_seeds,
             key_scale,
             value_bitstreams,
-            value_seeds,
             value_scale,
             page_table,
             num_pages,
@@ -660,10 +628,8 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
     return run_trellis_kv_attention_driver(
         query,
         key_bitstreams,
-        key_seeds,
         key_scale,
         value_bitstreams,
-        value_seeds,
         value_scale,
         page_table,
         num_pages,
@@ -689,10 +655,8 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
 def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
     key_scale: torch.Tensor,
     value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
     value_scale: torch.Tensor,
     page_table: torch.Tensor | None = None,
     num_pages: torch.Tensor | None = None,
@@ -715,10 +679,8 @@ def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
         for t in (
             query,
             key_bitstreams,
-            key_seeds,
             key_scale,
             value_bitstreams,
-            value_seeds,
             value_scale,
             page_table,
             num_pages,
@@ -736,10 +698,8 @@ def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
     _validate_trellis_decode_inputs(
         query,
         key_bitstreams,
-        key_seeds,
         key_scale,
         value_bitstreams,
-        value_seeds,
         value_scale,
         page_table,
         num_pages,
@@ -768,10 +728,8 @@ def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
 def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
     key_scale: torch.Tensor,
     value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
     value_scale: torch.Tensor,
     page_table: torch.Tensor | None = None,
     num_pages: torch.Tensor | None = None,
@@ -794,10 +752,8 @@ def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
         for t in (
             query,
             key_bitstreams,
-            key_seeds,
             key_scale,
             value_bitstreams,
-            value_seeds,
             value_scale,
             page_table,
             num_pages,
@@ -818,10 +774,8 @@ def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
             return torch.ops.piper_kernels.trellis_attention_decode.default(
                 query,
                 key_bitstreams,
-                key_seeds,
                 key_scale,
                 value_bitstreams,
-                value_seeds,
                 value_scale,
                 page_table,
                 num_pages,
@@ -846,10 +800,8 @@ def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
             return torch.ops.piper_kernels.trellis_attention_decode.default(
                 query,
                 key_bitstreams,
-                key_seeds,
                 key_scale,
                 value_bitstreams,
-                value_seeds,
                 value_scale,
                 page_table,
                 num_pages,

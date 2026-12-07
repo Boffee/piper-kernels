@@ -18,6 +18,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import _compile
 from piper_kernels.attention._piper._amd import gluon as amd_gluon
 from piper_kernels.attention._trellis_kv import _amd as _trellis_amd
+from piper_kernels.attention._trellis_kv import _pool as _trellis_pool
 from piper_kernels.attention._trellis_kv import triton as _trellis_triton
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
@@ -272,10 +273,8 @@ _TRELLIS_M0_AMD_SIG: dict[str, str] = {
     "q_int8_ptr": "*i8",
     "q_scale_ptr": "*fp32",
     "k_bs_ptr": "*u32",
-    "k_seed_ptr": "*u16",
     "k_scale_ptr": "*fp32",
     "v_bs_ptr": "*u32",
-    "v_seed_ptr": "*u16",
     "v_scale_ptr": "*fp32",
     "page_table_ptr": "*i32",
     "num_pages_ptr": "*i32",
@@ -288,10 +287,8 @@ _TRELLIS_M0_AMD_SIG: dict[str, str] = {
     "out_rot_ptr": "*fp32",
     "lse_ptr": "*fp32",
     "k_bs_s0": "i64",
-    "k_sd_s0": "i64",
     "k_sc_s0": "i64",
     "v_bs_s0": "i64",
-    "v_sd_s0": "i64",
     "v_sc_s0": "i64",
     "pt_sb": "i64",
     "pt_sp": "i64",
@@ -314,7 +311,7 @@ _TRELLIS_M0_AMD_SIG: dict[str, str] = {
     "H_eff": "i32",
     "n_union_groups": "i32",
 }
-_TRELLIS_M0_AMD_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(18)}
+_TRELLIS_M0_AMD_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(16)}
 
 
 def _compile_trellis_m0_amd(
@@ -327,6 +324,8 @@ def _compile_trellis_m0_amd(
     per_query: bool,
     windowed: bool,
     is_fallback: bool = False,
+    page_tokens: int = 64,
+    has_page_table: bool = True,
 ):
     return triton.compile(
         GluonASTSource(
@@ -335,7 +334,7 @@ def _compile_trellis_m0_amd(
             constexprs={
                 "GQA": 8,
                 "PACK_GQA": True,
-                "HAS_PAGE_TABLE": True,
+                "HAS_PAGE_TABLE": has_page_table,
                 "IS_SPARSE_BLK4": sparse,
                 "SPARSE_PER_HEAD": sparse,
                 "SPARSE_PER_QUERY": per_query,
@@ -345,7 +344,7 @@ def _compile_trellis_m0_amd(
                 "HAS_TAIL_LEN": windowed,
                 "BLOCK_M": 16,
                 "HEAD_DIM": head_dim,
-                "PAGE_TOK": 64,
+                "PAGE_TOK": page_tokens,
                 "K_BPW": k_bpw,
                 "V_BPW": v_bpw,
                 "L_BITS": 11,
@@ -366,15 +365,27 @@ def _compile_trellis_m0_amd(
 
 
 @pytest.mark.parametrize(
-    ("head_dim", "k_bpw", "v_bpw", "sparse", "per_query", "windowed", "is_fallback"),
+    (
+        "head_dim",
+        "k_bpw",
+        "v_bpw",
+        "sparse",
+        "per_query",
+        "windowed",
+        "is_fallback",
+        "page_tokens",
+        "has_page_table",
+    ),
     [
-        pytest.param(128, 4, 4, False, False, False, False, id="m0_d128_k4_dense"),
-        pytest.param(128, 6, 6, False, False, True, False, id="m0_d128_k6_win"),
-        pytest.param(128, 4, 4, True, True, False, False, id="m0_d128_k4_sparse_pq"),
-        pytest.param(256, 4, 4, False, False, False, False, id="m0_d256_k4_dense"),
-        pytest.param(256, 6, 6, False, False, True, False, id="m0_d256_k6_win"),
-        pytest.param(256, 4, 4, True, True, True, False, id="m0_d256_k4_sparse_pq_win"),
-        pytest.param(256, 6, 6, True, True, True, True, id="m0_d256_k6_fallback_win"),
+        pytest.param(128, 4, 4, False, False, False, False, 64, True, id="m0_d128_k4_dense"),
+        pytest.param(128, 4, 4, True, False, False, False, 4, False, id="m0_d128_k4_pt4_nopt"),
+        pytest.param(128, 6, 6, False, False, True, False, 64, True, id="m0_d128_k6_win"),
+        pytest.param(128, 4, 4, True, True, False, False, 64, True, id="m0_d128_k4_sparse_pq"),
+        pytest.param(256, 4, 4, False, False, False, False, 64, True, id="m0_d256_k4_dense"),
+        pytest.param(256, 4, 4, True, False, False, False, 4, False, id="m0_d256_k4_pt4_nopt"),
+        pytest.param(256, 6, 6, False, False, True, False, 64, True, id="m0_d256_k6_win"),
+        pytest.param(256, 4, 4, True, True, True, False, 64, True, id="m0_d256_k4_sparse_pq_win"),
+        pytest.param(256, 6, 6, True, True, True, True, 64, True, id="m0_d256_k6_fallback_win"),
     ],
 )
 def test_trellis_kv_amd_decode_m0_compile_zero_spills(
@@ -385,6 +396,8 @@ def test_trellis_kv_amd_decode_m0_compile_zero_spills(
     per_query: bool,
     windowed: bool,
     is_fallback: bool,
+    page_tokens: int,
+    has_page_table: bool,
 ) -> None:
     compiled = _compile_trellis_m0_amd(
         "gfx1201",
@@ -395,6 +408,8 @@ def test_trellis_kv_amd_decode_m0_compile_zero_spills(
         per_query=per_query,
         windowed=windowed,
         is_fallback=is_fallback,
+        page_tokens=page_tokens,
+        has_page_table=has_page_table,
     )
     _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True)
 
@@ -603,3 +618,89 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation() -> None:
         options={"num_warps": 8},
     )
     _assert_zero_spills_amdgcn(compiled_red, check_sgpr_spills=True, check_global_inv=False)
+
+
+def _compile_trellis_encoder_amd(
+    architecture: str,
+    *,
+    head_dim: int,
+    bpw: int,
+    page_tokens: int,
+):
+    l_bits = _trellis_pool.TRELLIS_KV_STATE_BITS
+    m_bits = l_bits - bpw
+    cap = 1 << m_bits
+    threads = _trellis_amd.encoder._v1_threads(cap)
+    sig = {
+        "w_pairs_u64_ptr": "*u64",
+        "q0_h2_ptr": "*u32",
+        "bp_ptr": "*u16" if bpw == 2 else "*u32",
+        "x_rot_t_ptr": "*fp16",
+        "x_rms_ptr": "*fp32",
+        "page_ids_ptr": "*i32",
+        "bs_out_ptr": "*u32",
+        "scale_out_ptr": "*fp32",
+        "bs_s0": "i64",
+        "sc_s0": "i64",
+        "num_groups": "i32",
+        "total_tokens": "i32",
+        "grid_slots": "i32",
+        "num_pool_pages": "i32",
+        "kv_heads": "i32",
+    }
+    return triton.compile(
+        GluonASTSource(
+            _trellis_amd.encoder._v1_viterbi_encode_paged_rdna4_kernel,
+            sig,
+            constexprs={
+                "PAGE_TOK": page_tokens,
+                "T": head_dim,
+                "L": l_bits,
+                "K": bpw,
+                "CAP": cap,
+                "NA": 1 << bpw,
+                "SPAN": _trellis_pool.TRELLIS_KV_CIRCULAR_OVERLAP_SPANS[bpw],
+                "WPB": (bpw * head_dim) // 32,
+                "INV_SCALE": _trellis_pool.TRELLIS_KV_INV_CODE_SCALE,
+                "IS_VALUE": False,
+                "THREADS": threads,
+                "STATES_PER_TH": cap // threads,
+                "USE_READLANE": (m_bits < bpw) and (cap == 32),
+            },
+            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(8)},
+        ),
+        target=GPUTarget("hip", architecture, 32),
+        options={
+            "num_warps": threads // 32,
+            **amd_compiler_workarounds.lds_only_fence_options(True),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "bpw", "page_tokens"),
+    [
+        (128, 2, 64),
+        (128, 3, 64),
+        (128, 4, 64),
+        (128, 4, 4),
+        (128, 5, 64),
+        (128, 6, 64),
+        (256, 2, 64),
+        (256, 4, 64),
+        (256, 4, 4),
+        (256, 6, 64),
+    ],
+)
+def test_trellis_kv_amd_viterbi_encoder_zero_spills(
+    head_dim: int, bpw: int, page_tokens: int
+) -> None:
+    compiled = _compile_trellis_encoder_amd(
+        "gfx1201", head_dim=head_dim, bpw=bpw, page_tokens=page_tokens
+    )
+    _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)
+
+
+def test_trellis_kv_amd_viterbi_encoder_gfx1200_smoke() -> None:
+    compiled = _compile_trellis_encoder_amd("gfx1200", head_dim=256, bpw=4, page_tokens=4)
+    _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)

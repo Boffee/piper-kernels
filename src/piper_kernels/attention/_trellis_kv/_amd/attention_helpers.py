@@ -422,16 +422,15 @@ def _decode_k4_16_dot4(r0, r1, r2, L: gl.constexpr, s_mask, s_mul, s_3f, s_m3200
 
 
 @gluon.jit
-def _load_overlap_or_seed(
+def _load_overlap_circular(
     tok_bs_ptr,
     word_off,
     half,
-    seed_u32,
     IS_LAST: gl.constexpr,
     HALF1_ONLY: gl.constexpr,
     LAST_LANE_MASK=None,
 ):
-    """Load the trailing overlap bitstream word or substitute ``seed_u32`` on the final slice."""
+    """Load the trailing overlap bitstream word, wrapping to word 0 on the final slice."""
     if not IS_LAST:
         out = (
             gl.load(tok_bs_ptr + word_off, mask=half == 1, other=0)
@@ -440,15 +439,16 @@ def _load_overlap_or_seed(
         )
     elif LAST_LANE_MASK is None:
         if HALF1_ONLY:
-            out = gl.where(half == 1, seed_u32, 0)
+            out = gl.load(tok_bs_ptr, mask=half == 1, other=0)
         else:
-            out = gl.where(
-                half == 1, seed_u32, gl.load(tok_bs_ptr + word_off, mask=half == 0, other=0)
-            )
+            out = gl.load(tok_bs_ptr + gl.where(half == 1, 0, word_off))
     else:
-        use_seed = (half == 1) & LAST_LANE_MASK
-        need_ld = ((half == 1) & (~LAST_LANE_MASK)) if HALF1_ONLY else (~use_seed)
-        out = gl.where(use_seed, seed_u32, gl.load(tok_bs_ptr + word_off, mask=need_ld, other=0))
+        wrap_off = gl.where((half == 1) & LAST_LANE_MASK, 0, word_off)
+        out = (
+            gl.load(tok_bs_ptr + wrap_off, mask=half == 1, other=0)
+            if HALF1_ONLY
+            else gl.load(tok_bs_ptr + wrap_off)
+        )
     return out
 
 
@@ -457,7 +457,6 @@ def _load_decode_16elems_tokmajor(
     tok_bs_ptr,
     half,
     half_u,
-    seed_u32,
     k_pair,
     IS_LAST: gl.constexpr,
     K: gl.constexpr,
@@ -474,9 +473,7 @@ def _load_decode_16elems_tokmajor(
     if K == 2:
         wb = k_pair * 2 + half
         r0 = gl.load(tok_bs_ptr + wb)
-        r1 = _load_overlap_or_seed(
-            tok_bs_ptr, wb + 1, half, seed_u32, IS_LAST, False, LAST_LANE_MASK
-        )
+        r1 = _load_overlap_circular(tok_bs_ptr, wb + 1, half, IS_LAST, False, LAST_LANE_MASK)
         p0, p1 = _decode_8w_from_win(r0, 2, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
         p2, p3 = _decode_8w_from_win(
             _alignbit(r1, r0, 16), 2, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
@@ -486,9 +483,7 @@ def _load_decode_16elems_tokmajor(
         wb = k_pair * 3 + half
         r0 = gl.load(tok_bs_ptr + wb)
         r1 = gl.load(tok_bs_ptr + wb + 1)
-        r2 = _load_overlap_or_seed(
-            tok_bs_ptr, wb + 2, half, seed_u32, IS_LAST, True, LAST_LANE_MASK
-        )
+        r2 = _load_overlap_circular(tok_bs_ptr, wb + 2, half, IS_LAST, True, LAST_LANE_MASK)
         sh0 = half_u << 4
         win0 = _alignbit(r1, r0, sh0)
         win1 = _alignbit(gl.where(half == 0, r1, r2), gl.where(half == 0, r0, r1), 24 - sh0)
@@ -499,18 +494,14 @@ def _load_decode_16elems_tokmajor(
         wb = k_pair * 4 + half * 2
         r0 = gl.load(tok_bs_ptr + wb)
         r1 = gl.load(tok_bs_ptr + wb + 1)
-        r2 = _load_overlap_or_seed(
-            tok_bs_ptr, wb + 2, half, seed_u32, IS_LAST, False, LAST_LANE_MASK
-        )
+        r2 = _load_overlap_circular(tok_bs_ptr, wb + 2, half, IS_LAST, False, LAST_LANE_MASK)
         return _decode_k4_16_dot4(r0, r1, r2, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
     elif K == 5:
         wb = k_pair * 5 + half * 2
         r0 = gl.load(tok_bs_ptr + wb)
         r1 = gl.load(tok_bs_ptr + wb + 1)
         r2 = gl.load(tok_bs_ptr + wb + 2)
-        r3 = _load_overlap_or_seed(
-            tok_bs_ptr, wb + 3, half, seed_u32, IS_LAST, True, LAST_LANE_MASK
-        )
+        r3 = _load_overlap_circular(tok_bs_ptr, wb + 3, half, IS_LAST, True, LAST_LANE_MASK)
         sh0 = half_u << 4
         return (
             _decode_4w_from_win(
@@ -547,9 +538,7 @@ def _load_decode_16elems_tokmajor(
         r0 = gl.load(tok_bs_ptr + wb)
         r1 = gl.load(tok_bs_ptr + wb + 1)
         r2 = gl.load(tok_bs_ptr + wb + 2)
-        r3 = _load_overlap_or_seed(
-            tok_bs_ptr, wb + 3, half, seed_u32, IS_LAST, False, LAST_LANE_MASK
-        )
+        r3 = _load_overlap_circular(tok_bs_ptr, wb + 3, half, IS_LAST, False, LAST_LANE_MASK)
         return (
             _decode_4w_from_win(r0, 6, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1),
             _decode_4w_from_win(
@@ -1113,7 +1102,7 @@ def _resolve_tile_tokens_rdna4(
             raw_um = gl.load(
                 um_row + gl.where(in_blks, um_word_idx, 0).to(gl.int64), mask=in_blks, other=0
             ).to(gl.uint32)
-        logical_p = blk_nn >> LOG2_B4
+        logical_p = blk_nn if LOG2_B4 == 0 else (blk_nn >> LOG2_B4)
         if HAS_PAGE_TABLE:
             lp_ok = blk_ok & (logical_p < max_pages)
             raw_page = gl.load(
@@ -1126,7 +1115,13 @@ def _resolve_tile_tokens_rdna4(
             raw_page = logical_p
             tok_valid = blk_ok & (raw_page < num_pool_pages)
         page_id = gl.where(tok_valid, raw_page, 0)
-        tok_in_page = gl.where(tok_valid, ((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | tok_in_blk4, 0)
+        tok_in_page = gl.where(
+            tok_valid,
+            tok_in_blk4
+            if BLKS4_PER_PAGE == 1
+            else (((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | tok_in_blk4),
+            0,
+        )
     else:
         tok_abs = tile_idx * 64 + w_tok * 16 + lane16
         in_seq = tok_abs < active_items

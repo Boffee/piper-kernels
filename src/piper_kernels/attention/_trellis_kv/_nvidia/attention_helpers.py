@@ -111,7 +111,9 @@ def _resolve_tok8(
     HAS_WIN_RIGHT: gl.constexpr = False,
 ):
     """Resolve compact int32 ``(page_id, tok_in_page, tok_valid)`` for one token per ``gid``."""
-    LOG2_PT: gl.constexpr = 4 if PAGE_TOK == 16 else (5 if PAGE_TOK == 32 else 6)
+    LOG2_PT: gl.constexpr = (
+        2 if PAGE_TOK == 4 else (4 if PAGE_TOK == 16 else (5 if PAGE_TOK == 32 else 6))
+    )
     LOG2_B4: gl.constexpr = LOG2_PT - 2
     if IS_SPARSE_BLK4:
         blk4_slot = tile_idx * TILE_BLKS4 + (tok_in_tile >> 2)
@@ -131,7 +133,7 @@ def _resolve_tok8(
                 blk_ok = blk_ok & (
                     (blk_nn < sp_blk_hi) | ((blk_nn == sp_blk_hi) & (tok_in_blk4 <= sp_rem_hi))
                 )
-        logical_p = blk_nn >> LOG2_B4
+        logical_p = blk_nn if LOG2_B4 == 0 else (blk_nn >> LOG2_B4)
         if HAS_PAGE_TABLE:
             lp_ok = blk_ok & (logical_p < max_pages)
             raw_page = gl.load(
@@ -144,7 +146,13 @@ def _resolve_tok8(
             raw_page = logical_p
             tok_valid = blk_ok & (raw_page < num_pool_pages)
         page_id = gl.where(tok_valid, raw_page, 0)
-        tok_in_page = gl.where(tok_valid, ((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | tok_in_blk4, 0)
+        tok_in_page = gl.where(
+            tok_valid,
+            tok_in_blk4
+            if BLKS4_PER_PAGE == 1
+            else (((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | tok_in_blk4),
+            0,
+        )
     else:
         tok_abs = tile_idx * TILE_TOK + tok_in_tile
         in_seq = tok_abs < active_items

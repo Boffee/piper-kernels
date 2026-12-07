@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -17,9 +17,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._overlap import _SymInt
 from ._pool import (
-    TRELLIS_KV_INV_CODE_SCALE,
     TRELLIS_KV_SPARSE_BLOCK_TOKENS,
-    TRELLIS_KV_STATE_BITS,
     supports_nvidia_trellis_kv,
     supports_rdna4_trellis_kv,
 )
@@ -31,8 +29,6 @@ from .triton import (
     _rht_uncentered_pack_kernel,
     _split_kv_reduce_stage1_kernel,
     _split_kv_reduce_unrotate_kernel,
-    _v1_traceback_scatter_paged_kernel,
-    compute_viterbi_slice_ctas,
     get_v1_l11_codebook_h2,
     scale_mult_for_bpw,
 )
@@ -61,14 +57,10 @@ def _stride_if(tensor: torch.Tensor | None, dim: int, active: bool) -> int:
 
 @dataclass(frozen=True, slots=True)
 class EncoderPlan:
-    """Backend-specific Viterbi tuning and forward-kernel launch config."""
+    """Backend-specific Viterbi tuning and fused encoder launcher."""
 
-    l2_budget_mb: int
     rht_num_warps: int
-    traceback_num_warps: int = 2
-    viterbi_kernel: Any = None
-    viterbi_kwargs: dict[str, object] = field(default_factory=dict)
-    run_fused: Callable[..., None] | None = None
+    run_fused: Callable[..., None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,7 +170,6 @@ def _encode_side(
     raw: torch.Tensor,
     page_ids: torch.Tensor,
     bitstreams: torch.Tensor,
-    seeds: torch.Tensor,
     scales: torch.Tensor,
     *,
     bpw: int,
@@ -190,23 +181,18 @@ def _encode_side(
     dev = raw.device
 
     total_tokens = num_new_pages * kv_heads * page_tokens
-    l_bits = TRELLIS_KV_STATE_BITS
-    m_bits = l_bits - bpw
-    cap = 1 << m_bits
-    na = 1 << bpw
-    wpb = (bpw * head_dim) // 32
-    num_ctas = total_tokens // 8
+    num_ctas = triton.cdiv(total_tokens, 8)
+    padded_tokens = num_ctas * 8
     num_grps64 = (total_tokens + 63) // 64
     scale_mult = scale_mult_for_bpw(bpw)
     q0_h2 = get_v1_l11_codebook_h2(dev)
 
     x_rot_t = torch.empty((num_grps64, head_dim, 64), dtype=torch.float16, device=dev)
-    x_rms = torch.zeros((total_tokens,), dtype=torch.float32, device=dev)
-    w_pairs = torch.zeros((num_ctas, head_dim + 1, 4), dtype=torch.uint32, device=dev)
+    x_rms = torch.zeros((padded_tokens,), dtype=torch.float32, device=dev)
+    w_pairs = torch.zeros((num_ctas, head_dim, 4), dtype=torch.uint32, device=dev)
     w_pairs_u64 = w_pairs.view(torch.uint64)
 
     bs_s0 = _stride_if(bitstreams, 0, num_pool_pages > 1)
-    sd_s0 = _stride_if(seeds, 0, num_pool_pages > 1)
     sc_s0 = _stride_if(scales, 0, num_pool_pages > 1)
 
     with device_context(dev):
@@ -219,6 +205,7 @@ def _encode_side(
             _stride_if(raw, 0, num_new_pages > 1),
             _stride_if(raw, 1, kv_heads > 1),
             raw.stride(2),
+            total_tokens,
             num_pool_pages,
             kv_heads,
             PAGE_TOK=page_tokens,
@@ -227,89 +214,33 @@ def _encode_side(
             SCALE_MULT=scale_mult,
             num_warps=plan.rht_num_warps,
         )
-        if plan.run_fused is not None:
-            plan.run_fused(
-                w_pairs_u64=w_pairs_u64,
-                q0_h2=q0_h2,
-                x_rot_t=x_rot_t,
-                x_rms=x_rms,
-                page_ids=page_ids,
-                bitstreams=bitstreams,
-                seeds=seeds,
-                scales=scales,
-                bs_s0=bs_s0,
-                sd_s0=sd_s0,
-                sc_s0=sc_s0,
-                num_groups=num_ctas,
-                num_pool_pages=num_pool_pages,
-                kv_heads=kv_heads,
-                page_tokens=page_tokens,
-                head_dim=head_dim,
-                is_value=is_value,
-            )
-            return
-
-        slice_ctas = compute_viterbi_slice_ctas(
-            num_ctas, head_dim, cap, bpw, l2_budget_mb=plan.l2_budget_mb
+        plan.run_fused(
+            w_pairs_u64=w_pairs_u64,
+            q0_h2=q0_h2,
+            x_rot_t=x_rot_t,
+            x_rms=x_rms,
+            page_ids=page_ids,
+            bitstreams=bitstreams,
+            scales=scales,
+            bs_s0=bs_s0,
+            sc_s0=sc_s0,
+            num_groups=num_ctas,
+            total_tokens=total_tokens,
+            num_pool_pages=num_pool_pages,
+            kv_heads=kv_heads,
+            page_tokens=page_tokens,
+            head_dim=head_dim,
+            is_value=is_value,
         )
-        bp_dtype = torch.uint16 if bpw == 2 else torch.uint32
-        bp_words = 2 if bpw > 4 else 1
-        end_j = torch.empty((total_tokens,), dtype=torch.uint16, device=dev)
-        bp = torch.empty((slice_ctas, head_dim, cap * bp_words), dtype=bp_dtype, device=dev)
-        for cta0 in range(0, num_ctas, slice_ctas):
-            cur_ctas = min(slice_ctas, num_ctas - cta0)
-            cur_grps = (cur_ctas + 7) // 8
-            plan.viterbi_kernel[(cur_ctas,)](
-                w_pairs_u64,
-                q0_h2,
-                bp,
-                end_j,
-                cta0,
-                T=head_dim,
-                L=l_bits,
-                K=bpw,
-                CAP=cap,
-                NA=na,
-                **plan.viterbi_kwargs,
-            )
-            _v1_traceback_scatter_paged_kernel[(cur_grps,)](
-                x_rot_t,
-                x_rms,
-                bp,
-                end_j,
-                page_ids,
-                bitstreams,
-                seeds,
-                scales,
-                bs_s0,
-                sd_s0,
-                sc_s0,
-                cta0 // 8,
-                cur_ctas,
-                total_tokens,
-                num_pool_pages,
-                kv_heads,
-                PAGE_TOK=page_tokens,
-                T=head_dim,
-                L=l_bits,
-                K=bpw,
-                CAP=cap,
-                WPB=wpb,
-                INV_SCALE=TRELLIS_KV_INV_CODE_SCALE,
-                IS_VALUE=is_value,
-                num_warps=plan.traceback_num_warps,
-            )
 
 
-def freeze_trellis_kv_pages_driver(  # noqa: PLR0913
+def freeze_trellis_kv_pages_driver(
     key: torch.Tensor,
     value: torch.Tensor,
     page_ids: torch.Tensor,
     key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
     key_scale: torch.Tensor,
     value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
     value_scale: torch.Tensor,
     *,
     key_bpw: int,
@@ -322,7 +253,6 @@ def freeze_trellis_kv_pages_driver(  # noqa: PLR0913
         key,
         page_ids,
         key_bitstreams,
-        key_seeds,
         key_scale,
         bpw=key_bpw,
         is_value=False,
@@ -332,7 +262,6 @@ def freeze_trellis_kv_pages_driver(  # noqa: PLR0913
         value,
         page_ids,
         value_bitstreams,
-        value_seeds,
         value_scale,
         bpw=value_bpw,
         is_value=True,
@@ -460,10 +389,8 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
 def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
-    key_seeds: torch.Tensor,
     key_scale: torch.Tensor,
     value_bitstreams: torch.Tensor,
-    value_seeds: torch.Tensor,
     value_scale: torch.Tensor,
     page_table: torch.Tensor | None,
     num_pages: torch.Tensor | None,
@@ -747,10 +674,8 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 )
 
             k_bs_s0 = _stride_if(key_bitstreams, 0, num_pool_pages > 1)
-            k_sd_s0 = _stride_if(key_seeds, 0, num_pool_pages > 1)
             k_sc_s0 = _stride_if(key_scale, 0, num_pool_pages > 1)
             v_bs_s0 = _stride_if(value_bitstreams, 0, num_pool_pages > 1)
-            v_sd_s0 = _stride_if(value_seeds, 0, num_pool_pages > 1)
             v_sc_s0 = _stride_if(value_scale, 0, num_pool_pages > 1)
 
             passes: list[tuple[AttentionPlan, bool]] = [(plan, False)]
@@ -767,10 +692,8 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                     q_int8,
                     q_scale,
                     key_bitstreams,
-                    key_seeds,
                     key_scale,
                     value_bitstreams,
-                    value_seeds,
                     value_scale,
                     pt_arg,
                     np_arg,
@@ -783,10 +706,8 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                     out_rot,
                     lse,
                     k_bs_s0,
-                    k_sd_s0,
                     k_sc_s0,
                     v_bs_s0,
-                    v_sd_s0,
                     v_sc_s0,
                     pt_sb,
                     pt_sp,
