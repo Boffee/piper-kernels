@@ -504,6 +504,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
                 "FROZEN_PER_QUERY": False,
                 "M_PAD_PER_Q": 1,
                 "FROZEN_GROUP_Q": 1,
+                "PDL_LAUNCH_DEPENDENTS": False,
             },
             attrs=stage1_attrs,
         ),
@@ -533,6 +534,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
         "gate_sq": "i64",
         "gate_sh": "i64",
         "gate_sd": "i64",
+        "grp_amax_ptr": "*fp32",
     }
     reduce_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(7)}
     for frozen_per_query, m_pad_per_q, frozen_group_q, frozen_flat, block_s, nw, has_gate in (
@@ -564,6 +566,11 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
                     "HAS_GATE": has_gate,
                     "GATE_IS_SCALAR": False,
                     "GATE_CONTIG_D": True,
+                    "CONVROT_H4_GROUPS": 0,
+                    "WRITE_AMAX": False,
+                    "PDL_WAIT": False,
+                    "PDL_LAUNCH_DEPENDENTS": False,
+                    "PDL_MAX_GRID_X": 0,
                 },
                 attrs=reduce_attrs,
             ),
@@ -688,6 +695,7 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation() -> None:
         "gate_sq": "i64",
         "gate_sh": "i64",
         "gate_sd": "i64",
+        "grp_amax_ptr": "*fp32",
     }
     compiled_red = triton.compile(
         ASTSource(
@@ -708,6 +716,11 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation() -> None:
                 "HAS_GATE": True,
                 "GATE_IS_SCALAR": False,
                 "GATE_CONTIG_D": True,
+                "CONVROT_H4_GROUPS": 0,
+                "WRITE_AMAX": False,
+                "PDL_WAIT": False,
+                "PDL_LAUNCH_DEPENDENTS": False,
+                "PDL_MAX_GRID_X": 0,
             },
             attrs={(idx,): [["tt.divisibility", 16]] for idx in range(7)},
         ),

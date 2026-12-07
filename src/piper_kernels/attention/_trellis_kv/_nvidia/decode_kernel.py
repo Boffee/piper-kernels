@@ -10,6 +10,11 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.primitives import (
+    gluon_gdc_launch_dependents,
+    gluon_gdc_wait,
+)
+
 from .attention_helpers import (
     _ID_SHARED,
     _compute_sparse_window_bounds,
@@ -340,6 +345,8 @@ def _trellis_decode_m0_nvidia_kernel(
     SPARSE_GROUP_Q: gl.constexpr = 1,
     IS_FALLBACK_M0: gl.constexpr = False,
     FALLBACK_M_PAD: gl.constexpr = 1,
+    PDL_WAIT: gl.constexpr = False,
+    PDL_LAUNCH_DEPENDENTS: gl.constexpr = False,
 ):
     """MODE 0 decode kernel: Split-N (D=128) and Split-D (D=256) with 8 KB SMEM footprint."""
     _ = (union_mask_ptr, nb_sh, HAS_UNION_MASK)
@@ -415,6 +422,8 @@ def _trellis_decode_m0_nvidia_kernel(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
         HAS_SPARSE_WINDOW and (not STREAM_SPARSE_WIN), HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
+    gluon_gdc_wait(PDL_WAIT)
+    gluon_gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS)
     q_scale0 = zero_f32 if STREAM_Q_SCALE else gl.load(q_scale_ptr + bh_row0)
     q_scale1 = zero_f32 if STREAM_Q_SCALE else gl.load(q_scale_ptr + bh_row0 + 8)
 

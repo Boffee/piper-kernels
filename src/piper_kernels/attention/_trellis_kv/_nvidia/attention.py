@@ -78,6 +78,7 @@ def plan_attention_nvidia(
             kwargs=select_nvidia_sparse_union_hash_kwargs,
         ),
         reduce_stage1_max_rows=num_sms // 2,
+        supports_decode_pdl=target.supports_pdl and (schedule.mode == 0),
     )
 
 
