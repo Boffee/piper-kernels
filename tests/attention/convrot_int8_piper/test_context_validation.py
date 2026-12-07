@@ -39,12 +39,11 @@ def _native_inputs(*, batch=2, device="cpu"):
     ks = torch.empty(batch, 2, 2, device=device)
     kc = torch.empty(batch, 2, 1, 64, device=device)
     v = torch.empty(batch, 2, 64, 128, device=device, dtype=torch.int8)
-    mult, logs, mean = (
-        torch.empty(batch, 2, 128, device=device),
+    mult, mean = (
         torch.empty(batch, 2, 128, device=device),
         torch.empty(batch, 2, 1, 64, device=device),
     )
-    return [q, qs, k, ks, kc, v, mult, logs, mean, 65, 97, False, torch.bfloat16]
+    return [q, qs, k, ks, kc, v, mult, mean, 65, 97, False, torch.bfloat16]
 
 
 @pytest.mark.parametrize(
@@ -94,12 +93,12 @@ def test_value_rejects_bad_metadata_without_tensor_operations(invalid):
 
 def _validate_native_context(operands):
     dispatch.validate_quantized_context(
-        *operands[2:9],
-        query_shape=(operands[0].shape[0], operands[0].shape[1], operands[9], operands[0].shape[3]),
+        *operands[2:8],
+        query_shape=(operands[0].shape[0], operands[0].shape[1], operands[8], operands[0].shape[3]),
         query_device=operands[0].device,
-        key_length=operands[10],
-        is_causal=operands[11],
-        output_dtype=operands[12],
+        key_length=operands[9],
+        is_causal=operands[10],
+        output_dtype=operands[11],
     )
 
 
@@ -112,7 +111,6 @@ def _validate_native_context(operands):
         "key_center_shape",
         "value_shape",
         "mult_dtype",
-        "log_shape",
         "mean_shape",
         "stride",
         "device",
@@ -136,20 +134,18 @@ def test_quantized_context_rejects_bad_metadata_without_tensor_operations(invali
         operands[5] = operands[5].transpose(2, 3).contiguous()
     elif invalid == "mult_dtype":
         operands[6] = operands[6].half()
-    elif invalid == "log_shape":
-        operands[7] = torch.empty(1)
     elif invalid == "mean_shape":
-        operands[8] = torch.empty(1)
+        operands[7] = torch.empty(1)
     elif invalid == "stride":
         operands[6] = torch.empty(2, 2, 256)[..., ::2]
     elif invalid == "device":
         operands[3] = operands[3].to("meta")
     elif invalid == "length":
-        operands[10] = 0
+        operands[9] = 0
     elif invalid == "causal":
-        operands[11] = True
+        operands[10] = True
     elif invalid == "output_dtype":
-        operands[12] = torch.float32
+        operands[11] = torch.float32
     elif invalid == "grad":
         operands[6].requires_grad_()
     with _MetadataOnly(), pytest.raises((ValueError, TypeError, RuntimeError)):
@@ -159,7 +155,7 @@ def test_quantized_context_rejects_bad_metadata_without_tensor_operations(invali
 @pytest.mark.parametrize("number", [0.0, -1.0, float("nan"), float("inf")])
 def test_tensor_contents_remain_caller_preconditions(number):
     operands = _native_inputs()
-    for index in (1, 3, 4, 6, 7, 8):
+    for index in (1, 3, 4, 6, 7):
         operands[index].fill_(number)
     with _MetadataOnly():
         _validate_native_context(operands)
@@ -185,7 +181,7 @@ def test_fake_outputs_only_and_empty_execution_skips_target(monkeypatch, batch):
             assert prepared_key[0].shape == (batch, 2, 128, 64)
             assert prepared_key[2].shape == (batch, 2, 1, 64)
             assert prepared_value[0].shape == (batch, 2, 64, 128)
-            assert prepared_value[3].shape == (batch, 2, 1, 64)
+            assert prepared_value[2].shape == (batch, 2, 1, 64)
         if batch == 0:
             with torch.no_grad():
                 assert (

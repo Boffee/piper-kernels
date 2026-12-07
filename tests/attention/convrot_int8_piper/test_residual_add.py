@@ -10,12 +10,12 @@ from .test_output import _arguments
 from .test_query import _NATIVE
 
 _ = output
-_OUTPUT_DTYPE_INDEX = 19
+_OUTPUT_DTYPE_INDEX = 18
 
 
 def _residual_operands(arguments, device):
     batch, sequence = arguments[0].shape[:2]
-    output_features = arguments[20].shape[0]
+    output_features = arguments[19].shape[0]
     dtype = arguments[_OUTPUT_DTYPE_INDEX]
     torch.manual_seed(911)
     base = torch.randn(batch, sequence, output_features, device=device, dtype=dtype)
@@ -92,7 +92,7 @@ def test_residual_add_validates_attention_operands_from_metadata():
     # Causal attention needs equal query and key lengths; these keys are 17 rows longer.
     with FakeTensorMode():
         arguments = list(_arguments(sequence=65, device="cuda:0"))
-        arguments[18] = True
+        arguments[17] = True
         base, gate, gate_indices = _residual_operands(arguments, "cuda:0")
         with pytest.raises(ValueError, match="square causal attention"):
             torch.ops.piper_kernels.convrot_int8_piper_projected_query_attention_residual_add_.default(

@@ -7,7 +7,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels import piper_attention
 from piper_kernels.attention._piper import _quantization as piper_quantization
-from piper_kernels.attention._piper._nvidia import triton as piper_attention_backend
+from piper_kernels.attention._piper._nvidia import gluon_async_copy as piper_attention_backend
 
 
 def _inputs(device: str = "cpu") -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -61,7 +61,7 @@ def test_native_mixed_int8_hook_uses_query_device_before_preprocessing(
     )
 
     with pytest.raises(PreprocessingReachedError):
-        piper_attention_backend._prepare_piper_attention(
+        piper_attention_backend.prepare_attention(
             query,
             key,
             value,

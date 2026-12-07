@@ -1,12 +1,9 @@
 """K1024 and V1024 centering and dense per-token V remain intact under projection fusion."""
 
-from dataclasses import replace
-
 import pytest
 import torch
 from _accelerators import forbid_device_probes
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels import piper_attention
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -18,8 +15,8 @@ from piper_kernels.attention._convrot_int8_piper import (
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as quantization
 from piper_kernels.attention._piper import _quantization as piper_quantization
 from piper_kernels.attention._piper import _quantized_dispatch as dispatch
+from piper_kernels.attention._piper._nvidia import gluon_async_copy as nvidia
 from piper_kernels.attention._piper._nvidia import policy
-from piper_kernels.attention._piper._nvidia import triton as nvidia
 
 from .test_query import _NATIVE, _operands, _qk_quantization
 
@@ -105,13 +102,11 @@ def test_key_storage_preserves_values_above_fp16_range():
 def test_value_uses_per_token_scales_and_correct_centering(head_dim, sequence, causal):
     operands = _operands("cuda", sequence=sequence, head_dim=head_dim)
     bias = torch.randn(3 * head_dim, device="cuda")
-    codes, multipliers, logs, mean = (
-        torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
-            *operands[:4],
-            bias,
-            head_dim=head_dim,
-            is_causal=causal,
-        )
+    codes, multipliers, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
+        *operands[:4],
+        bias,
+        head_dim=head_dim,
+        is_causal=causal,
     )
     reference = _projected(operands, bias, head_dim).transpose(1, 2).float()
     chunk_count = (sequence + 1023) // 1024
@@ -147,10 +142,6 @@ def test_value_uses_per_token_scales_and_correct_centering(head_dim, sequence, c
             codes[:, :, :, :sequence].transpose(2, 3).int() - expected_codes.int()
         ).abs().max() <= 1
     torch.testing.assert_close(multipliers[:, :, :sequence], scales * 255, atol=2e-5, rtol=3e-5)
-    expected_logs = (multipliers[:, :, :sequence] / 255).log2()
-    if torch.version.hip is None:
-        expected_logs = expected_logs.half().float()
-    torch.testing.assert_close(logs[:, :, :sequence], expected_logs, atol=0.002, rtol=1e-5)
     assert torch.count_nonzero(codes[:, :, :, sequence:]) == 0
 
 
@@ -165,11 +156,8 @@ def test_causal_value_does_not_reduce_or_depend_on_future_rows():
     second = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
         *operands[:4], head_dim=64, is_causal=True
     )
-    for index in (1, 2):
-        torch.testing.assert_close(
-            first[index][:, :, :1024], second[index][:, :, :1024], atol=0, rtol=0
-        )
-    torch.testing.assert_close(first[3][:, :, :1], second[3][:, :, :1], atol=0, rtol=0)
+    torch.testing.assert_close(first[1][:, :, :1024], second[1][:, :, :1024], atol=0, rtol=0)
+    torch.testing.assert_close(first[2][:, :, :1], second[2][:, :, :1], atol=0, rtol=0)
 
 
 @pytest.mark.gpu
@@ -193,34 +181,18 @@ def test_padded_quantized_boundary_matches_native_dense(head_dim, causal, dtype,
     if not dispatch.supports_quantized_query(target):
         pytest.skip("requires native quantized-Q Piper")
     grouped = dispatch.select_qk_quantization(target) == "per_warp"
-    plan = policy.select_execution_plan(
-        target, head_dim=head_dim, is_causal=causal, query_length=sequence
-    )
-    if plan.attention_kernel == "triton":
-        # Pointer loads and stored V logs match the native contract's storage.
-        plan = replace(plan, use_tensor_descriptors=False, derive_value_log_bound=False)
-    context = nvidia._prepare_piper_context(k, v, is_causal=causal, execution_plan=plan)
-    assert isinstance(context.key, torch.Tensor)
-    assert isinstance(context.value, torch.Tensor)
+    plan = policy.select_execution_plan(target, head_dim=head_dim, is_causal=causal)
+    context = nvidia.prepare_context(k, v, is_causal=causal, execution_plan=plan)
     qdata, qs = quantization.prepare_query(
         q, head_dim**-0.5, grouped=grouped, storage_query_length=(sequence + 63) // 64 * 64
     )
-    padding = (-k.shape[2]) % 64
-    storage = k.shape[2] + padding
-    logs = (
-        torch.zeros((2, 2, storage), device="cuda")
-        if plan.derive_value_log_bound
-        else F.pad(context.value_log_scale.float(), (0, padding))
-    )
     quantized_context = dispatch.prepare_quantized_context(
-        F.pad(context.key, (0, 0, 0, storage - context.key.shape[2])),
-        context.key_scale if grouped else F.pad(context.key_scale, (0, padding)),
+        context.key,
+        context.key_scale,
         context.key_center,
-        F.pad(context.value, (0, storage - context.value.shape[3])),
-        F.pad(context.value_scale_multiplier, (0, padding)),
-        logs,
+        context.value,
+        context.value_scale_multiplier,
         context.value_mean,
-        query_length=sequence,
         key_length=k.shape[2],
         is_causal=causal,
     )
@@ -242,7 +214,7 @@ def test_context_fake_paths_do_not_probe_hardware(monkeypatch, batch):
         k, ks, kc = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
             *operands, 1e-6, head_dim=64, qk_quantization="per_warp"
         )
-        v, mult, logs, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
+        v, mult, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
             *operands[:4], head_dim=64, is_causal=True
         )
         dispatch.validate_quantized_context(
@@ -251,7 +223,6 @@ def test_context_fake_paths_do_not_probe_hardware(monkeypatch, batch):
             kc,
             v,
             mult,
-            logs,
             mean,
             query_shape=(batch, 6, 65, 64),
             query_device=k.device,
@@ -270,7 +241,7 @@ def test_zero_projection_retains_usable_scales_and_opcheck(causal):
     k, ks, kc = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
         *operands, 1e-6, head_dim=64, qk_quantization="per_warp"
     )
-    v, mult, logs, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
+    v, mult, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
         *operands[:4], head_dim=64, is_causal=causal
     )
     assert torch.count_nonzero(k) == 0
@@ -279,7 +250,6 @@ def test_zero_projection_retains_usable_scales_and_opcheck(causal):
     assert torch.count_nonzero(mean) == 0
     assert (ks > 0).all()
     assert (mult > 0).all()
-    assert torch.isfinite(logs).all()
     torch.library.opcheck(
         torch.ops.piper_kernels.convrot_int8_piper_project_key.default,
         (*operands, 1e-6),
@@ -326,7 +296,7 @@ def test_value_bounds_large_constant_chunk_scale(input_features, constant_value)
     weight_scale = torch.ones((2 * 128, 1), device="cuda", dtype=torch.float32)
     bias = torch.full((2 * 128,), constant_value, device="cuda", dtype=torch.bfloat16)
 
-    v, multipliers, logs, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
+    v, multipliers, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
         input_qdata,
         input_scale,
         weight_qdata,
@@ -339,7 +309,6 @@ def test_value_bounds_large_constant_chunk_scale(input_features, constant_value)
     assert not bool(v.any())
     torch.testing.assert_close(mean, torch.full_like(mean, constant_value), atol=0, rtol=0)
     assert bool((multipliers >= abs(constant_value) * (2.0**-80) * 255.0).all())
-    assert torch.isfinite(logs).all()
     if torch.version.hip is None and torch.cuda.get_device_capability(v.device) in (
         (8, 9),
         (12, 0),
@@ -362,9 +331,7 @@ def test_value_bounds_large_constant_chunk_scale(input_features, constant_value)
             k_center,
             v,
             multipliers,
-            logs,
             mean,
-            query_length=1088,
             key_length=1088,
             is_causal=False,
         )

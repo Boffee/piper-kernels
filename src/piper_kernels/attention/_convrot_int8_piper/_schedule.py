@@ -74,9 +74,7 @@ def select_query_chunk_rows(
     target = AcceleratorTarget.from_device(device)
     if not target.is_nvidia_cuda:
         return balanced
-    plan = select_execution_plan(
-        target, head_dim=head_dim, is_causal=is_causal, query_length=sequence
-    )
+    plan = select_execution_plan(target, head_dim=head_dim, is_causal=is_causal)
     if not plan.output_ctas_per_sm:
         return balanced
     multiprocessors = torch.cuda.get_device_properties(device).multi_processor_count

@@ -119,7 +119,6 @@ def _store_value_half(
     mean_ptr,
     value_base_ptr,
     multiplier_ptr,
-    log_ptr,
     batch_head_index,
     tile_index,
     storage_tiles,
@@ -179,7 +178,6 @@ def _store_value_half(
         )
 
     gl.store(multiplier_ptr + meta_offsets, value_scale * fragments.GL_P_UINT8_RANGE)
-    gl.store(log_ptr + meta_offsets, gl.log2(value_scale))
     fragments.store_amd_wmma_value_codes(
         value_base_ptr, value_codes, tile_index, storage_tiles, head_dim
     )
@@ -367,7 +365,6 @@ def _value_kernel(
     mean_ptr,
     value_ptr,
     multiplier_ptr,
-    log_ptr,
     logical_sequence_length,
     row_block_offset,
     storage_tiles,
@@ -410,7 +407,6 @@ def _value_kernel(
         mean_ptr,
         value_base_ptr,
         multiplier_ptr,
-        log_ptr,
         batch_head_index,
         tile_top,
         storage_tiles,
@@ -431,7 +427,6 @@ def _value_kernel(
             mean_ptr,
             value_base_ptr,
             multiplier_ptr,
-            log_ptr,
             batch_head_index,
             tile_bot,
             storage_tiles,
@@ -660,7 +655,7 @@ def project_value(
     execution_plan: ProjectionExecutionPlan | None = None,
 ) -> None:
     """Project V1024-centered AMD-WMMA values using RDNA4 Gluon when supported, else Triton."""
-    value, multiplier, log_scale, mean = out
+    value, multiplier, mean = out
     batch, heads, head_dim, storage_length = value.shape
     plan, gluon_plan = fragments.resolve_execution_plan(
         amd_policy.select_execution_plan,
@@ -711,7 +706,6 @@ def project_value(
                 mean,
                 value,
                 multiplier,
-                log_scale,
                 sequence_length,
                 row_block_offset,
                 storage_length // amd_policy.TILE_ROWS,

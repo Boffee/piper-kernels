@@ -6,7 +6,7 @@ import torch
 
 type QueryOutput = tuple[torch.Tensor, torch.Tensor]
 type KeyOutput = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-type ValueOutput = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+type ValueOutput = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 class ProjectionBackend(Protocol):
@@ -17,7 +17,7 @@ class ProjectionBackend(Protocol):
     rows, with FP32 scales per Q32/K64 group or per row as ``out`` is sized; see
     ``count_query_scales`` and ``count_key_scales``. K also emits FP32 K1024
     rotated chunk centers ``[B, H, C, D]``. V uses target-native codes and
-    per-token FP32 multipliers/logs, plus FP32 V1024 chunk means ``[B, H, C, D]``.
+    per-token FP32 multipliers, plus FP32 V1024 chunk means ``[B, H, C, D]``.
     """
 
     def project_query(  # noqa: PLR0913

@@ -81,19 +81,18 @@ def _reference(args, head_dim):
     )
     ensure_convrot_int8_linear_ops()
     context = dispatch.prepare_quantized_context(
-        *args[10:17],
-        query_length=args[0].shape[1],
-        key_length=args[17],
-        is_causal=args[18],
+        *args[10:16],
+        key_length=args[16],
+        is_causal=args[17],
     )
     attended = torch.empty(
         (args[0].shape[0], q.shape[1], args[0].shape[1], head_dim),
         device=q.device,
-        dtype=args[19],
+        dtype=args[18],
     )
     dispatch.launch_quantized_attention_into(context, q, qs, attended)
     rows = attended.transpose(1, 2).reshape(args[0].shape[0], args[0].shape[1], -1)
-    return torch.ops.piper_kernels.convrot_int8_linear.default(rows, *args[20:24], None, args[24])
+    return torch.ops.piper_kernels.convrot_int8_linear.default(rows, *args[19:23], None, args[23])
 
 
 def _assert_output_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
@@ -279,7 +278,7 @@ def test_dense_output_custom_ops_pass_opcheck_with_attn_gate(gate_last_dim):
         base = torch.randn(batch, sequence, 80, device="cuda", dtype=torch.bfloat16)
         gate = torch.full((2, 80), 0.5, device="cuda", dtype=torch.bfloat16)
         gate_indices = torch.zeros(batch * sequence, device="cuda", dtype=torch.int64)
-        res_args = (base, gate, gate_indices, False, *args[:19], *args[20:])
+        res_args = (base, gate, gate_indices, False, *args[:18], *args[19:])
         res_res = torch.library.opcheck(
             output._projected_query_attention_residual_add_op,
             res_args,

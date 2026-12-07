@@ -186,7 +186,7 @@ def _assert_key_matches_reference(
 
 
 def _assert_value_matches_reference(
-    actual: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    actual: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     operands,
     head_dim: int,
 ) -> None:
@@ -197,7 +197,7 @@ def _assert_value_matches_reference(
     if bias is not None:
         projected += bias.double()
     reference = projected.reshape(batch, sequence, heads, head_dim).transpose(1, 2)
-    codes, multipliers, logs, means = actual
+    codes, multipliers, means = actual
     chunk_count = (sequence + 1023) // 1024
     for chunk in range(chunk_count):
         start, end = chunk * 1024, min((chunk + 1) * 1024, sequence)
@@ -217,9 +217,6 @@ def _assert_value_matches_reference(
         assert (unpacked.short() - expected_codes.short()).abs().max() <= 1
     torch.testing.assert_close(
         multipliers[:, :, :sequence].double(), scales * 255.0, rtol=3e-5, atol=2e-5
-    )
-    torch.testing.assert_close(
-        logs[:, :, :sequence], (multipliers[:, :, :sequence] / 255.0).log2(), rtol=1e-5, atol=1e-5
     )
     assert torch.count_nonzero(unpacked_all[:, :, sequence:]) == 0
 
@@ -370,7 +367,6 @@ def test_rdna4_gluon_h3_production_shapes_match_fp64_sample_heads(width, heads, 
                 v[0][:, head : head + 1],
                 v[1][:, head : head + 1],
                 v[2][:, head : head + 1],
-                v[3][:, head : head + 1],
             ),
             sub_ops,
             head_dim,
@@ -595,13 +591,13 @@ def test_rdna4_gluon_zero_input_without_bias_keeps_finite_scales_and_zero_codes(
     k_codes, k_scales, k_centers = _PROJECT_KEY_OP(
         x, xs, w, ws, norm, cos, sin, 1e-6, bias, head_dim=head_dim, qk_quantization="per_warp"
     )
-    v_codes, v_multipliers, v_logs, v_means = _PROJECT_VALUE_OP(
+    v_codes, v_multipliers, v_means = _PROJECT_VALUE_OP(
         x, xs, w, ws, bias, head_dim=head_dim, is_causal=False
     )
     assert torch.count_nonzero(q_codes) == 0
     assert torch.count_nonzero(k_codes) == 0
     assert torch.count_nonzero(v_codes) == 0
-    for tensor in (q_scales, k_scales, k_centers, v_multipliers, v_logs, v_means):
+    for tensor in (q_scales, k_scales, k_centers, v_multipliers, v_means):
         assert torch.isfinite(tensor).all()
     valid_q_groups = (sequence + 31) // 32
     expected_q_scale = 1e-7 * head_dim**-0.5 * math.log2(math.e)

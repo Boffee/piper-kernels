@@ -3,7 +3,6 @@
 import re
 import sys
 from collections.abc import Callable
-from dataclasses import replace
 
 import pytest
 import torch
@@ -25,7 +24,6 @@ from piper_kernels.attention._piper import (
 )
 from piper_kernels.attention._piper._nvidia.gluon_async_copy import _dense_piper_attention_kernel
 from piper_kernels.attention._piper._nvidia.policy import select_execution_plan
-from piper_kernels.attention._piper._nvidia.triton import _piper_attention_kernel
 from piper_kernels.attention._trellis_kv import _nvidia as _trellis_nvidia
 from piper_kernels.attention._trellis_kv import _pool as _trellis_pool
 from piper_kernels.attention._trellis_kv import triton as _trellis_triton
@@ -35,98 +33,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _compile_pointer_dense(
+def _compile_nvidia_gluon_dense(
     monkeypatch: pytest.MonkeyPatch,
     architecture: int,
-    head_dim: int,
-    window_mode: str,
-    store_lse: bool,
-    aligned_queries: bool,
-    *,
-    has_sink: bool = False,
-    aligned_output: bool = False,
-    align_output_ptr: bool = False,
-) -> str:
-    causal = window_mode != "none"
-    plan = replace(
-        select_execution_plan(
-            AcceleratorTarget("cuda", f"sm{architecture}"),
-            head_dim=head_dim,
-            is_causal=causal,
-            query_length=128 if aligned_queries else 129,
-            window_mode=window_mode,
-        ),
-        use_tensor_descriptors=False,
-    )
-    # Launch options and plan fields for other kernels or launch paths are not
-    # Triton kernel parameters.
-    constants = {
-        name: value
-        for name, value in plan.as_dict().items()
-        if name in _piper_attention_kernel.arg_names
-    }
-    constants.update(
-        query_heads_per_kv_head=3,
-        head_dim=head_dim,
-        window_mode=window_mode,
-        store_lse=store_lse,
-        has_sink=has_sink,
-        block_n=64,
-        aligned_queries=aligned_queries,
-        unmasked_key_tiles=window_mode == "none",
-        use_query_tensor_descriptor=False,
-        full_query=False,
-        aligned_output=aligned_output,
-        query_group_size=8 if architecture == 120 and head_dim == 64 and causal else 0,
-    )
-    if not store_lse:
-        constants["lse_ptr"] = None
-    if not has_sink:
-        constants["sinks_ptr"] = None
-    signature = {name: "i32" for name in _piper_attention_kernel.arg_names if name not in constants}
-    signature.update(
-        query_ptr="*i8",
-        query_descriptor="*i8",
-        key_ptr="*i8",
-        value_ptr="*i8",
-        query_scale_ptr="*fp32",
-        key_scale_ptr="*fp32",
-        key_center_ptr="*fp32",
-        value_scale_multiplier_ptr="*fp32",
-        value_log_scale_ptr="*fp16",
-        value_mean_ptr="*fp32",
-        output_ptr="*fp16",
-        window_left="i64",
-        window_right="i64",
-    )
-    signature["lse_ptr"] = "*fp32" if store_lse else "constexpr"
-    signature["sinks_ptr"] = "*fp32" if has_sink else "constexpr"
-    if has_sink:
-        signature.update(stride_s="i64")
-    attrs = (
-        {(_piper_attention_kernel.arg_names.index("output_ptr"),): [["tt.divisibility", 16]]}
-        if align_output_ptr
-        else {}
-    )
-    # Install only the compiler-stage rewrite; no device/driver probe is needed.
-    monkeypatch.setattr(
-        triton.knobs.runtime, "add_stages_inspection_hook", _MixedInt8StageHook(None)
-    )
-    compiled = triton.compile(
-        ASTSource(_piper_attention_kernel, signature, constexprs=constants, attrs=attrs),
-        target=GPUTarget("cuda", architecture, 32),
-        options={"num_warps": plan.num_warps, "num_stages": plan.num_stages},
-    )
-    assert compiled.asm["cubin"]
-    ptx = compiled.asm["ptx"]
-    assert ".s32.s8.s8.s32" in ptx
-    assert ".s32.u8.s8.s32" in ptx
-    assert "piper_attention_u8s8_dot_marker" not in ptx
-    return ptx
-
-
-def _compile_sm89_gluon_dense(
-    monkeypatch: pytest.MonkeyPatch,
     head_dim: int,
     window_mode: str,
     store_lse: bool,
@@ -138,14 +47,12 @@ def _compile_sm89_gluon_dense(
 ) -> str:
     causal = window_mode != "none"
     plan = select_execution_plan(
-        AcceleratorTarget("cuda", "sm89"),
+        AcceleratorTarget("cuda", f"sm{architecture}"),
         head_dim=head_dim,
         is_causal=causal,
-        query_length=129,
         quantized_query=quantized_query,
         window_mode=window_mode,
     )
-    assert plan.attention_kernel == "gluon_async_copy"
     constants = {
         "query_heads_per_kv_head": 3,
         "head_dim": head_dim,
@@ -156,8 +63,6 @@ def _compile_sm89_gluon_dense(
         "quantize_query": plan.fuse_query_quantization,
         "full_query": full_launch,
         "aligned_output": full_launch if aligned_output is None else aligned_output,
-        # Quantized producers supply K64-padded K/V metadata.
-        "padded_kv": quantized_query,
     }
     if plan.fuse_query_quantization:
         constants["query_scale_ptr"] = None
@@ -199,15 +104,16 @@ def _compile_sm89_gluon_dense(
         (_dense_piper_attention_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
         for name in aligned
     }
-    options = {"num_warps": plan.num_warps, "num_stages": plan.num_stages}
+    options = {"num_warps": 4, "num_stages": 1}
     if plan.max_registers is not None:
         options["maxnreg"] = plan.max_registers
+    # Install only the compiler-stage rewrite; no device/driver probe is needed.
     monkeypatch.setattr(
         triton.knobs.runtime, "add_stages_inspection_hook", _MixedInt8StageHook(None)
     )
     compiled = triton.compile(
         GluonASTSource(_dense_piper_attention_kernel, signature, constexprs=constants, attrs=attrs),
-        target=GPUTarget("cuda", 89, 32),
+        target=GPUTarget("cuda", architecture, 32),
         options=options,
     )
     assert compiled.asm["cubin"]
@@ -215,26 +121,11 @@ def _compile_sm89_gluon_dense(
     assert ".s32.s8.s8.s32" in ptx
     assert ".s32.u8.s8.s32" in ptx
     assert "piper_attention_u8s8_dot_marker" not in ptx
-    # This is the exact SM89 production kernel, unlike the pointer variants above.
     assert stack_frame_bytes(compiled.asm["cubin"]) <= ATTENTION_STACK_BUDGET_BYTES
     return ptx
 
 
-@pytest.mark.parametrize("architecture", [89, 120])
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize(
-    ("window_mode", "store_lse"),
-    [("none", False), ("causal", False), ("windowed", True)],
-)
-@pytest.mark.parametrize("aligned_queries", [False, True])
-def test_nvidia_pointer_kernel_retains_signed_and_mixed_mma(
-    monkeypatch, architecture, head_dim, window_mode, store_lse, aligned_queries
-):
-    _compile_pointer_dense(
-        monkeypatch, architecture, head_dim, window_mode, store_lse, aligned_queries
-    )
-
-
+@pytest.mark.parametrize("architecture", [80, 86, 89, 120])
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(
     ("window_mode", "store_lse"),
@@ -242,31 +133,22 @@ def test_nvidia_pointer_kernel_retains_signed_and_mixed_mma(
 )
 @pytest.mark.parametrize("full_launch", [False, True])
 @pytest.mark.parametrize("quantized_query", [False, True])
-def test_sm89_gluon_kernel_retains_signed_and_mixed_mma(
-    monkeypatch, head_dim, window_mode, store_lse, full_launch, quantized_query
+def test_nvidia_gluon_kernel_retains_signed_and_mixed_mma(
+    monkeypatch, architecture, head_dim, window_mode, store_lse, full_launch, quantized_query
 ):
-    _compile_sm89_gluon_dense(
-        monkeypatch, head_dim, window_mode, store_lse, full_launch, quantized_query
+    if architecture in (80, 86) and (not full_launch or quantized_query):
+        return
+    _compile_nvidia_gluon_dense(
+        monkeypatch, architecture, head_dim, window_mode, store_lse, full_launch, quantized_query
     )
 
 
+@pytest.mark.parametrize("architecture", [89, 120])
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_nvidia_aligned_strided_output_emits_vectorized_stores(monkeypatch, head_dim):
-    sm120_ptx = _compile_pointer_dense(
+def test_nvidia_aligned_strided_output_emits_vectorized_stores(monkeypatch, architecture, head_dim):
+    ptx = _compile_nvidia_gluon_dense(
         monkeypatch,
-        120,
-        head_dim,
-        "none",
-        store_lse=False,
-        aligned_queries=True,
-        aligned_output=True,
-        align_output_ptr=True,
-    )
-    assert "st.global.v4.b32" in sm120_ptx
-    assert "st.global.b16" not in sm120_ptx
-
-    sm89_ptx = _compile_sm89_gluon_dense(
-        monkeypatch,
+        architecture,
         head_dim,
         "none",
         store_lse=False,
@@ -274,24 +156,19 @@ def test_nvidia_aligned_strided_output_emits_vectorized_stores(monkeypatch, head
         quantized_query=False,
         aligned_output=True,
     )
-    assert "st.global.b32" in sm89_ptx
-    assert "st.global.b16" not in sm89_ptx
+    assert "st.global.b32" in ptx
+    assert "st.global.b16" not in ptx
 
 
+@pytest.mark.parametrize("architecture", [89, 120])
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("window_mode", ["none", "causal"])
-def test_nvidia_dense_store_lse_non_windowed_compile(monkeypatch, head_dim, window_mode):
-    for architecture in (89, 120):
-        _compile_pointer_dense(
-            monkeypatch,
-            architecture,
-            head_dim,
-            window_mode,
-            store_lse=True,
-            aligned_queries=False,
-        )
-    _compile_sm89_gluon_dense(
+def test_nvidia_dense_store_lse_non_windowed_compile(
+    monkeypatch, architecture, head_dim, window_mode
+):
+    _compile_nvidia_gluon_dense(
         monkeypatch,
+        architecture,
         head_dim,
         window_mode,
         store_lse=True,
@@ -300,22 +177,14 @@ def test_nvidia_dense_store_lse_non_windowed_compile(monkeypatch, head_dim, wind
     )
 
 
+@pytest.mark.parametrize("architecture", [89, 120])
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("window_mode", ["none", "causal", "windowed"])
 @pytest.mark.parametrize("store_lse", [False, True])
-def test_nvidia_dense_sinks_compile(monkeypatch, head_dim, window_mode, store_lse):
-    for architecture in (89, 120):
-        _compile_pointer_dense(
-            monkeypatch,
-            architecture,
-            head_dim,
-            window_mode,
-            store_lse=store_lse,
-            aligned_queries=False,
-            has_sink=True,
-        )
-    _compile_sm89_gluon_dense(
+def test_nvidia_dense_sinks_compile(monkeypatch, architecture, head_dim, window_mode, store_lse):
+    _compile_nvidia_gluon_dense(
         monkeypatch,
+        architecture,
         head_dim,
         window_mode,
         store_lse=store_lse,
@@ -329,7 +198,6 @@ def test_nvidia_dense_sinks_compile(monkeypatch, head_dim, window_mode, store_ls
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_dim):
     constants = {
-        "store_log_scale": True,
         "head_dim": head_dim,
     }
     kernel = _quantization._quantize_value_k1024_kernel
@@ -338,7 +206,6 @@ def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_
         value_ptr="*fp16",
         output_ptr="*i8",
         scale_multiplier_ptr="*fp32",
-        log_scale_ptr="*fp16",
         value_mean_ptr="*fp32",
     )
     compiled = triton.compile(

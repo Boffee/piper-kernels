@@ -16,25 +16,24 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import
 
 from . import _backend
 from ._amd import gluon as amd_backend
+from ._nvidia import gluon_async_copy as nvidia_backend
 from ._nvidia import policy as nvidia_policy
-from ._nvidia import triton as nvidia_backend
 from ._validation import PreparedContext, PreparedQuery
 
 
 def supports_quantized_query(target: AcceleratorTarget) -> bool:
-    """Require native dense attention: SM12x or RDNA4 Q32/K64 groups, or SM89 per-thread scales."""
+    """Require native dense attention: NVIDIA SM89/SM12x per-thread or RDNA4 Q32/K64 groups."""
     return nvidia_policy.supports_quantized_query(target) or _backend.supports_amd_target(target)
 
 
 def select_qk_quantization(target: AcceleratorTarget) -> QKQuantizationGranularity:
     """Return the Q/K scale granularity that quantized operands must use on target.
 
-    ``per_warp`` stores FP32 scales per Q32/K64 group; ``per_thread`` stores the
-    scale of each row's per-thread group for every Q row and K key.
+    ``per_thread`` stores the scale of each row's per-thread group for every Q row
+    and K key (used on NVIDIA); ``per_warp`` stores FP32 scales per Q32/K64 group
+    (used on AMD RDNA4).
     """
-    if target.is_nvidia_cuda and not nvidia_policy.groups_qk_scales(target):
-        return "per_thread"
-    return "per_warp"
+    return "per_thread" if target.is_nvidia_cuda else "per_warp"
 
 
 def _require_granularity(
@@ -66,7 +65,6 @@ def validate_quantized_context(  # noqa: PLR0913
     key_center: torch.Tensor,
     value: torch.Tensor,
     multiplier: torch.Tensor,
-    log_scale: torch.Tensor,
     value_mean: torch.Tensor,
     *,
     query_shape: tuple[int, int, int, int],
@@ -101,13 +99,12 @@ def validate_quantized_context(  # noqa: PLR0913
         (key_center, (batch, kv_heads, key_chunks, head_dim), torch.float32),
         (value, (batch, kv_heads, head_dim, storage), torch.int8),
         (multiplier, (batch, kv_heads, storage), torch.float32),
-        (log_scale, (batch, kv_heads, storage), torch.float32),
         (value_mean, (batch, kv_heads, key_chunks, head_dim), torch.float32),
     )
     for tensor, expected_shape, dtype in expected:
         if tensor.shape != expected_shape or tensor.dtype is not dtype:
             raise ValueError("quantized Piper K/V metadata must match the padded native contract")
-    for tensor in (key, key_scale, key_center, value, multiplier, log_scale, value_mean):
+    for tensor in (key, key_scale, key_center, value, multiplier, value_mean):
         if tensor.device != query_device:
             raise ValueError("quantized Piper operands must share a device")
         if not _is_contiguous_strided(tensor):
@@ -125,10 +122,8 @@ def prepare_quantized_context(
     key_center: torch.Tensor,
     value: torch.Tensor,
     multiplier: torch.Tensor,
-    log_scale: torch.Tensor,
     value_mean: torch.Tensor,
     *,
-    query_length: int,
     key_length: int,
     is_causal: bool,
 ) -> QuantizedContext:
@@ -142,31 +137,20 @@ def prepare_quantized_context(
             target,
             head_dim=key.shape[-1],
             is_causal=is_causal,
-            query_length=query_length,
-            key_length=key_length,
             quantized_query=True,
         )
         with runtime.device_context(key.device):
             mixed_int8.install_uint8_int8_dot_hook()
-            key_argument, value_argument = (
-                nvidia_backend._make_key_value_descriptors(
-                    key, value, split_pv_head_dim=plan.split_pv_head_dim
-                )
-                if plan.use_tensor_descriptors
-                else (key, value)
-            )
         return PreparedContext(
-            key=key_argument,
-            value=value_argument,
+            key=key,
+            value=value,
             key_scale=key_scale,
             key_center=key_center,
             value_scale_multiplier=multiplier,
-            value_log_scale=log_scale,
             value_mean=value_mean,
             key_length=key_length,
             is_causal=is_causal,
             execution_plan=plan,
-            padded_kv=True,
         )
     return PreparedContext(
         key=key,
@@ -174,7 +158,6 @@ def prepare_quantized_context(
         key_scale=key_scale,
         key_center=key_center,
         value_scale_multiplier=multiplier,
-        value_log_scale=log_scale,
         value_mean=value_mean,
         key_length=key_length,
         is_causal=is_causal,
@@ -192,28 +175,13 @@ def launch_quantized_attention_into(
 ) -> torch.Tensor:
     """Consume local Q storage and fill a validated BHSD output window."""
     batch, heads, rows, head_dim = output.shape
-    shape = (batch, heads, rows, head_dim)
-    if context.execution_plan is not None:
-        plan = context.execution_plan
-        descriptor = (
-            nvidia_backend._make_query_descriptor(query, plan.block_m)
-            if plan.use_tensor_descriptors and plan.block_m == 128
-            else None
-        )
-        prepared = PreparedQuery(
-            data=query,
-            scale=query_scale,
-            descriptor=descriptor,
-            shape=shape,
-            dtype=output.dtype,
-            global_row_offset=global_row_offset,
-        )
-        return nvidia_backend._launch_piper_attention_into(context, prepared, output, sinks=sinks)
     prepared = PreparedQuery(
         data=query,
         scale=query_scale,
-        shape=shape,
+        shape=(batch, heads, rows, head_dim),
         dtype=output.dtype,
         global_row_offset=global_row_offset,
     )
+    if context.execution_plan is not None:
+        return nvidia_backend.launch_attention_into(context, prepared, output, sinks=sinks)
     return amd_backend.launch_attention_into(context, prepared, output, sinks=sinks)

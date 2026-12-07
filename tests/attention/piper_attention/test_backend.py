@@ -22,7 +22,7 @@ from piper_kernels.attention._piper import (
     _validation,
 )
 from piper_kernels.attention._piper._amd import gluon as _amd_gluon
-from piper_kernels.attention._piper._nvidia import triton as _nvidia_triton
+from piper_kernels.attention._piper._nvidia import gluon_async_copy as _nvidia_gluon
 
 
 class _CustomOpRecorder(TorchDispatchMode):
@@ -157,9 +157,9 @@ def test_direct_custom_op_rejects_cpu_and_unsupported_gpu(monkeypatch):
 def _fake_prepared_operands(*, block_m: int | None, query_length: int = 193, key_length: int = 257):
     plan = None
     if block_m is not None:
-        assert _nvidia_triton is not None
+        assert _nvidia_gluon is not None
         probe = torch.empty((2, 6, query_length, 64), device="cuda:0", dtype=torch.bfloat16)
-        plan = replace(_nvidia_triton.default_execution_plan(probe, False), block_m=block_m)
+        plan = replace(_nvidia_gluon.default_execution_plan(probe, False), block_m=block_m)
     key_tiles = (key_length + 63) // 64
     query_scales = (query_length + 31) // 32
     context = _validation.PreparedContext(
@@ -168,7 +168,6 @@ def _fake_prepared_operands(*, block_m: int | None, query_length: int = 193, key
         key_scale=torch.empty((2, 2, key_tiles * 16), device="cuda:0", dtype=torch.float32),
         key_center=torch.empty((2, 2, key_tiles, 64), device="cuda:0", dtype=torch.float32),
         value_scale_multiplier=torch.empty((2, 2, key_tiles), device="cuda:0", dtype=torch.float32),
-        value_log_scale=torch.empty(0, device="cuda:0", dtype=torch.float32),
         value_mean=torch.empty((2, 2, key_tiles, 64), device="cuda:0", dtype=torch.bfloat16),
         key_length=key_length,
         is_causal=False,
@@ -292,7 +291,7 @@ def test_output_and_lse_buffer_validation_uses_fake_metadata(monkeypatch, invali
 )
 @pytest.mark.parametrize("target_kind", ["nvidia", "amd"])
 def test_prepared_window_output_and_origin_rejected_before_device_entry(monkeypatch, target_kind):
-    assert _nvidia_triton is not None
+    assert _nvidia_gluon is not None
     assert _amd_gluon is not None
     mock_cuda_target(monkeypatch, (12, 0))
     with FakeTensorMode():
@@ -308,7 +307,7 @@ def test_prepared_window_output_and_origin_rejected_before_device_entry(monkeypa
     monkeypatch.setattr(torch.cuda, "device", guard)
     with forbid_triton_driver("invalid prepared call must not touch Triton"):
         launch_fn = (
-            _nvidia_triton._launch_piper_attention_into
+            _nvidia_gluon.launch_attention_into
             if target_kind == "nvidia"
             else _amd_gluon.launch_attention_into
         )
@@ -321,7 +320,7 @@ def test_prepared_window_output_and_origin_rejected_before_device_entry(monkeypa
         if target_kind == "nvidia":
             assert context.execution_plan is not None
             with pytest.raises(ValueError, match="global_row_offset"):
-                _nvidia_triton._prepare_piper_query(
+                _nvidia_gluon.prepare_query(
                     floating_query,
                     0.125,
                     execution_plan=context.execution_plan,

@@ -41,7 +41,6 @@ class DenseOutputOperands:
     key_center: torch.Tensor
     value: torch.Tensor
     multiplier: torch.Tensor
-    log_scale: torch.Tensor
     value_mean: torch.Tensor
     key_length: int
     is_causal: bool
@@ -78,7 +77,6 @@ class DenseOutputOperands:
             self.key_center,
             self.value,
             self.multiplier,
-            self.log_scale,
             self.value_mean,
             query_shape=shape,
             query_device=self.input_qdata.device,
@@ -148,7 +146,7 @@ class DenseOutputOperands:
         capacity: int,
     ) -> Callable[[int, int, torch.Tensor], None]:
         """Prepare native projection/attention state and reusable Q scratch for chunked launches."""
-        batch, heads, sequence, head_dim = query_shape
+        batch, heads, _sequence, head_dim = query_shape
         backend = _backend.require_projection_backend(self.input_qdata, head_dim=head_dim)
         context = attention.prepare_quantized_context(
             self.key,
@@ -156,9 +154,7 @@ class DenseOutputOperands:
             self.key_center,
             self.value,
             self.multiplier,
-            self.log_scale,
             self.value_mean,
-            query_length=sequence,
             key_length=self.key_length,
             is_causal=self.is_causal,
         )
@@ -304,7 +300,6 @@ def _projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
     key_center: torch.Tensor,
     value: torch.Tensor,
     multiplier: torch.Tensor,
-    log_scale: torch.Tensor,
     value_mean: torch.Tensor,
     key_length: int,
     is_causal: bool,
@@ -337,7 +332,6 @@ def _projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
         key_center,
         value,
         multiplier,
-        log_scale,
         value_mean,
         key_length,
         is_causal,
@@ -375,7 +369,6 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
     key_center: torch.Tensor,
     value: torch.Tensor,
     multiplier: torch.Tensor,
-    log_scale: torch.Tensor,
     value_mean: torch.Tensor,
     key_length: int,
     is_causal: bool,
@@ -407,7 +400,6 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
         key_center,
         value,
         multiplier,
-        log_scale,
         value_mean,
         key_length,
         is_causal,
@@ -451,7 +443,6 @@ def _projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
     key_center: torch.Tensor,
     value: torch.Tensor,
     multiplier: torch.Tensor,
-    log_scale: torch.Tensor,
     value_mean: torch.Tensor,
     key_length: int,
     is_causal: bool,
@@ -488,7 +479,6 @@ def _projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
         key_center,
         value,
         multiplier,
-        log_scale,
         value_mean,
         key_length,
         is_causal,
@@ -532,7 +522,6 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
     key_center: torch.Tensor,
     value: torch.Tensor,
     multiplier: torch.Tensor,
-    log_scale: torch.Tensor,
     value_mean: torch.Tensor,
     key_length: int,
     is_causal: bool,
@@ -563,7 +552,6 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
         key_center,
         value,
         multiplier,
-        log_scale,
         value_mean,
         key_length,
         is_causal,

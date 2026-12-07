@@ -309,7 +309,7 @@ def _run_dense_slices(
             head_dim=plan.head_dim,
             qk_quantization=qk_quant,
         )
-        val_q, val_m, val_l, val_mean = dense_value._project_value_op(
+        val_q, val_m, val_mean = dense_value._project_value_op(
             fast.v_in[0],
             fast.v_in[1],
             vw_q,
@@ -338,7 +338,6 @@ def _run_dense_slices(
             key_c,
             val_q,
             val_m,
-            val_l,
             val_mean,
             key_length,
             plan.is_causal,
@@ -352,7 +351,7 @@ def _run_dense_slices(
             sinks=sinks_slice,
             attn_gate=attn_gate_slice,
         )
-        del key_q, key_s, key_c, val_q, val_m, val_l, val_mean
+        del key_q, key_s, key_c, val_q, val_m, val_mean
     return base_target
 
 
@@ -437,7 +436,7 @@ def try_run_dense(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | N
             head_dim=plan.head_dim,
             qk_quantization=qk_quant,
         )
-        val_q, val_m, val_l, val_mean = dense_value._project_value_op(
+        val_q, val_m, val_mean = dense_value._project_value_op(
             fast.v_in[0],
             fast.v_in[1],
             w.v.qdata,
@@ -462,7 +461,6 @@ def try_run_dense(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | N
             key_c,
             val_q,
             val_m,
-            val_l,
             val_mean,
             cast(int, plan.kv_source.shape[1]),
             plan.is_causal,
