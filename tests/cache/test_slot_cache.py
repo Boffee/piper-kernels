@@ -1315,3 +1315,55 @@ def test_gpu_initial_int64_tensor_ids_validate_before_narrowing() -> None:
     )
     assert int(cache.item_to_slot[0].item()) == -1
     assert int(cache.item_to_slot[1].item()) == 1
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_slot_base_at_int32_max_endpoint_fetch_and_rebalance() -> None:
+    """Resident slots ending at exact INT32_MAX must pin, score, fetch, and rebalance cleanly."""
+    dev = torch.device("cuda:0")
+    int32_max = (1 << 31) - 1
+    slot_base = int32_max - 1  # resident slots are [INT32_MAX - 1, INT32_MAX]
+    truth = _make_item_payload(4, 32, seed=202)
+
+    def _build() -> SlotCache:
+        h = truth[2:].clone().pin_memory()
+        d = truth[:2].clone().to(dev)
+        return SlotCache.empty(
+            slabs=(TieredSlab(host=h, device=d),),
+            num_items=4,
+            num_resident=2,
+            num_scratch=0,
+            mode="exclusive",
+            slot_base=slot_base,
+            initial_resident_items=[0, 1],
+            initial_host_items=[2, 3],
+        )
+
+    gpu_cache = _build()
+    ref_cache = _build()
+
+    # Step 1: request both resident items (0, 1) and offloaded item 2 in one fetch.
+    # Both resident slots must be recognized & pinned so neither is evicted by item 2.
+    req1 = torch.tensor([0, 1, 2], dtype=torch.int64, device=dev)
+    out_g1 = cache_fetch_(req1, gpu_cache, promote=True, max_promote=2, decay=0.9, hysteresis=1.0)
+    out_r1 = cache_fetch_reference_(
+        req1, ref_cache, promote=True, max_promote=2, decay=0.9, hysteresis=1.0
+    )
+    assert torch.equal(out_g1, out_r1)
+    assert out_g1.cpu().tolist() == [slot_base, int32_max, -1]
+    _assert_caches_equal(gpu_cache, ref_cache)
+
+    # Step 2: boost item 2 and rebalance; item 1 (at INT32_MAX) must stay recognized as resident
+    # and item 2 should swap with the colder resident item.
+    req2 = torch.tensor([2, 2, 1], dtype=torch.int64, device=dev)
+    out_g2 = cache_fetch_(req2, gpu_cache, promote=False, decay=0.9, hysteresis=1.0)
+    out_r2 = cache_fetch_reference_(req2, ref_cache, promote=False, decay=0.9, hysteresis=1.0)
+    assert torch.equal(out_g2, out_r2)
+    cache_rebalance_(gpu_cache, max_swaps=1, hysteresis=1.0)
+    cache_rebalance_reference_(ref_cache, max_swaps=1, hysteresis=1.0)
+    _assert_caches_equal(gpu_cache, ref_cache)
+    assert int(gpu_cache.item_to_slot[1].item()) == int32_max
+    assert int(gpu_cache.item_to_slot[2].item()) == slot_base
+    assert torch.equal(gpu_cache.slabs[0].device[0].cpu(), truth[2])
+    assert torch.equal(gpu_cache.slabs[0].device[1].cpu(), truth[1])

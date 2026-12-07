@@ -17,12 +17,13 @@ from piper_kernels._triton.runtime import device_context
 def _clear_scratch_slots(
     item_to_slot_ptr, scratch_items_ptr, num_items, num_resident, num_scratch, slot_base
 ):
+    slot_base_i64 = tl.cast(slot_base, tl.int64)
     j = 0
     while j < num_scratch:
         prev = tl.load(scratch_items_ptr + j)
         in_b = (prev >= 0) & (prev < num_items)
         cur = tl.load(item_to_slot_ptr + tl.where(in_b, prev, 0), mask=in_b, other=-1)
-        if in_b & (cur == (slot_base + num_resident + j)):
+        if in_b & (cur.to(tl.int64) == (slot_base_i64 + num_resident + j)):
             tl.store(item_to_slot_ptr + prev, -1)
         tl.store(scratch_items_ptr + j, -1)
         j += 1
@@ -148,6 +149,8 @@ def _ewma_fetch_kernel(
         s_base += BLOCK
 
     # 2. Score active items belonging to this tier, pin resident hits, collect unique misses.
+    slot_base_i64 = tl.cast(slot_base, tl.int64)
+    res_end_i64 = slot_base_i64 + num_resident
     num_misses = 0
     i = 0
     while i < num_requested:
@@ -155,10 +158,11 @@ def _ewma_fetch_kernel(
         if (raw_e >= 0) & (raw_e < num_items):
             e = raw_e.to(tl.int32)
             cur_slot = tl.load(item_to_slot_ptr + e)
-            if (cur_slot >= slot_base) & (cur_slot < (slot_base + num_resident)):
+            cur_slot_i64 = cur_slot.to(tl.int64)
+            if (cur_slot_i64 >= slot_base_i64) & (cur_slot_i64 < res_end_i64):
                 tl.store(hit_count_ptr + e, tl.load(hit_count_ptr + e) + 1)
                 tl.store(ewma_ptr + e, tl.load(ewma_ptr + e) + 1.0)
-                tl.store(pinned_slots_ptr + (cur_slot - slot_base), 1)
+                tl.store(pinned_slots_ptr + (cur_slot_i64 - slot_base_i64).to(tl.int32), 1)
             else:
                 h_idx = tl.load(item_to_host_ptr + e)
                 if (h_idx >= 0) & (h_idx < num_host_slots):
@@ -300,6 +304,8 @@ def _ewma_rebalance_kernel(
         tl.store(touched_slots_ptr + s_idx, zeros_u8, mask=s_idx < num_resident)
         s_base += BLOCK
 
+    slot_base_i64 = tl.cast(slot_base, tl.int64)
+    res_end_i64 = slot_base_i64 + num_resident
     neg_inf = float("-inf")
     total_copies = 0
     k = 0
@@ -314,7 +320,8 @@ def _ewma_rebalance_kernel(
             in_n = n_idx < num_items
             touched = tl.load(touched_items_ptr + n_idx, mask=in_n, other=1)
             cur_s = tl.load(item_to_slot_ptr + n_idx, mask=in_n, other=-1)
-            is_res = (cur_s >= slot_base) & (cur_s < (slot_base + num_resident))
+            cur_s_i64 = cur_s.to(tl.int64)
+            is_res = (cur_s_i64 >= slot_base_i64) & (cur_s_i64 < res_end_i64)
             h_idx = tl.load(item_to_host_ptr + n_idx, mask=in_n, other=-1)
             elig = in_n & (touched == 0) & (~is_res) & (h_idx >= 0) & (h_idx < num_host_slots)
             ew = tl.load(ewma_ptr + n_idx, mask=elig, other=neg_inf)
