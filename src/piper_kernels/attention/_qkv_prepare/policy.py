@@ -31,22 +31,11 @@ def resolve_num_warps(head_dim: int) -> int:
     return 4
 
 
-def resolve_tokens_per_cta(*, total_tokens: int, total_heads: int, target_ctas: int) -> int:
-    """Choose ``tokens_per_cta`` to amortize norm-weight loads without underfilling GPUs."""
-    if total_tokens <= 16 or total_heads <= 0:
-        return 1
-    for tpc, min_tok in ((8, 256), (4, 64), (2, 32)):
-        if total_tokens >= min_tok and (total_tokens // tpc) * total_heads >= target_ctas:
-            return tpc
-    return 1
-
-
 @dataclass(frozen=True, slots=True)
 class QKVPrepareSchedule:
     """Resolved launch schedule for ``_prepare_attention_qkv_kernel``."""
 
     num_warps: int
-    tokens_per_cta: int
     use_pdl: bool = False
 
 
@@ -59,36 +48,22 @@ def select_schedule(
     target: AcceleratorTarget,
     *,
     total_tokens: int,
-    total_heads: int,
     head_dim: int,
-    num_sms: int = 0,
 ) -> QKVPrepareSchedule:
     """Select the accelerator-specific execution schedule for ``target``."""
     if nvidia_policy.supports_target(target):
         return nvidia_policy.select_schedule(
             target,
             total_tokens=total_tokens,
-            total_heads=total_heads,
             head_dim=head_dim,
-            num_sms=num_sms,
         )
     if amd_policy.supports_target(target):
         return amd_policy.select_schedule(
             target,
             total_tokens=total_tokens,
-            total_heads=total_heads,
             head_dim=head_dim,
-            num_sms=num_sms,
         )
-    return QKVPrepareSchedule(
-        num_warps=resolve_num_warps(head_dim),
-        tokens_per_cta=resolve_tokens_per_cta(
-            total_tokens=total_tokens,
-            total_heads=total_heads,
-            target_ctas=max(64, num_sms * 4),
-        ),
-        use_pdl=False,
-    )
+    return QKVPrepareSchedule(num_warps=resolve_num_warps(head_dim), use_pdl=False)
 
 
 __all__ = [
@@ -96,7 +71,6 @@ __all__ = [
     "QKVPrepareSchedule",
     "next_power_of_2",
     "resolve_num_warps",
-    "resolve_tokens_per_cta",
     "select_schedule",
     "supports_target",
 ]

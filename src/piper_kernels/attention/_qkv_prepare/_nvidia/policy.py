@@ -21,24 +21,13 @@ def select_schedule(
     target: AcceleratorTarget,
     *,
     total_tokens: int,
-    total_heads: int,
     head_dim: int,
-    num_sms: int = 0,
 ) -> QKVPrepareSchedule:
-    """Resolve warp count, token grouping, and SM12x PDL policy for NVIDIA GPUs."""
-    from ..policy import (  # noqa: PLC0415
-        QKVPrepareSchedule,
-        resolve_num_warps,
-        resolve_tokens_per_cta,
-    )
+    """Resolve warp count and SM12x PDL policy for NVIDIA GPUs."""
+    from ..policy import QKVPrepareSchedule, resolve_num_warps  # noqa: PLC0415
 
     return QKVPrepareSchedule(
         num_warps=resolve_num_warps(head_dim),
-        tokens_per_cta=resolve_tokens_per_cta(
-            total_tokens=total_tokens,
-            total_heads=total_heads,
-            target_ctas=max(128, num_sms * 4),
-        ),
         use_pdl=target.supports_pdl and 0 < total_tokens <= _PDL_MAX_TOKENS,
     )
 

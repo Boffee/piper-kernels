@@ -19,29 +19,13 @@ def select_schedule(
     target: AcceleratorTarget,
     *,
     total_tokens: int,
-    total_heads: int,
     head_dim: int,
-    num_sms: int = 0,
 ) -> QKVPrepareSchedule:
-    """Resolve wave32 warp count and token grouping for AMD RDNA4 GPUs."""
-    from ..policy import (  # noqa: PLC0415
-        QKVPrepareSchedule,
-        resolve_num_warps,
-        resolve_tokens_per_cta,
-    )
+    """Resolve wave32 warp count for AMD RDNA4 GPUs."""
+    from ..policy import QKVPrepareSchedule, resolve_num_warps  # noqa: PLC0415
 
-    _ = target
-    # ROCm reports WGP count in multi_processor_count on RDNA4 (2 CUs per WGP).
-    eff_cus = max(32, num_sms * 2)
-    return QKVPrepareSchedule(
-        num_warps=resolve_num_warps(head_dim),
-        tokens_per_cta=resolve_tokens_per_cta(
-            total_tokens=total_tokens,
-            total_heads=total_heads,
-            target_ctas=eff_cus * 4,
-        ),
-        use_pdl=False,
-    )
+    _ = (target, total_tokens)
+    return QKVPrepareSchedule(num_warps=resolve_num_warps(head_dim), use_pdl=False)
 
 
 __all__ = ["select_schedule", "supports_target"]
