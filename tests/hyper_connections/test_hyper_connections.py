@@ -2217,6 +2217,11 @@ def test_hc_prepare_int8_policy_schedules() -> None:
         tc_amd_m64.up_block_r,
     ) == (32, 32, 256, 128)
 
+    tc_amd_r80 = hc_triton.select_hc_prepare_int8_tc_schedule(
+        gfx1201, num_sms=32, total_rows=32, num_streams=4, hidden_dim=256, rank=80, n_down=84
+    )
+    assert (tc_amd_r80.block_m, tc_amd_r80.down_block_n) == (32, 16)
+
 
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(
@@ -2287,6 +2292,18 @@ def test_hc_prepare_int8_policy_schedules() -> None:
         ),
         pytest.param(
             32, 4, 512, 128, torch.float16, (64, 64), "int8", True, "silu", id="m32-fp16-qinj"
+        ),
+        pytest.param(
+            32,
+            4,
+            256,
+            80,
+            torch.bfloat16,
+            (64, 16),
+            "dense",
+            True,
+            "silu",
+            id="m32-rank80-dense-inj",
         ),
         pytest.param(
             64, 4, 512, 128, torch.bfloat16, (64, 64), "dense", False, "none", id="m64-bf16-tc"

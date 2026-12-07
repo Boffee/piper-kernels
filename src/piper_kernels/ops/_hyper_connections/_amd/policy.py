@@ -159,7 +159,8 @@ def select_hc_prepare_int8_tc_schedule(
     del target
     flat_dim = num_streams * hidden_dim
     block_m = 32 if (total_rows is not None and total_rows > 16) else 16
-    block_n = 32 if (block_m > 16 and n_down >= 64) else 16
+    # hc_down_int8_tc_kernel handles dense inject only for whole tiles starting at >= rank.
+    block_n = 32 if (block_m > 16 and rank >= 64 and rank % 32 == 0) else 16
     block_k = 256 if flat_dim >= 512 else 64
     max_k_splits = max(1, (flat_dim + block_k - 1) // block_k)
 
