@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ..policy import HcPrepareM1Schedule, HcPrepareTcSchedule
@@ -110,7 +112,38 @@ def select_hc_prepare_tc_schedule(
     )
 
 
+def select_hc_prepare_int8_tc_schedule(
+    target: AcceleratorTarget,
+    *,
+    num_sms: int,
+    total_rows: int | None,
+    num_streams: int,
+    hidden_dim: int,
+    rank: int,
+    n_down: int,
+) -> HcPrepareTcSchedule:
+    """Select AMD RDNA4 small-batch ConvRot INT8 WMMA ``hc_prepare`` schedule."""
+    base = select_hc_prepare_tc_schedule(
+        target,
+        num_sms=num_sms,
+        total_rows=total_rows,
+        num_streams=num_streams,
+        hidden_dim=hidden_dim,
+        rank=rank,
+        n_down=n_down,
+    )
+    return replace(
+        base,
+        down_num_warps=4,
+        reduce_block_n=min(1024, max(16, _next_pow2(rank))),
+        up_block_r=min(64, max(32, _next_pow2(rank))),
+        up_num_warps=4,
+        use_pdl=False,
+    )
+
+
 __all__ = [
+    "select_hc_prepare_int8_tc_schedule",
     "select_hc_prepare_m1_schedule",
     "select_hc_prepare_tc_schedule",
 ]

@@ -13,7 +13,18 @@ from typing import Literal, overload
 import torch
 from torch.nn import functional as F  # noqa: N812
 
+from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
+from piper_kernels.weights._dispatch import QuantizedWeight
+
 type HCActivation = Literal["silu", "none"]
+
+
+def _weight_as_fp32(weight: torch.Tensor) -> torch.Tensor:
+    if isinstance(weight, ConvRotInt8Tensor):
+        return weight.dequantize(output_dtype=torch.float32)
+    if isinstance(weight, QuantizedWeight):
+        return weight.dequantize().to(torch.float32)
+    return weight.to(torch.float32)
 
 
 def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
@@ -104,12 +115,12 @@ def hc_prepare_reference(
         x_f32 = x.to(torch.float32)
         x_flat = x_f32.reshape(*leading, flat_dim)
 
-        h_low = torch.matmul(x_flat, down_weight.to(torch.float32).transpose(-1, -2))
+        h_low = torch.matmul(x_flat, _weight_as_fp32(down_weight).transpose(-1, -2))
         if down_bias is not None:
             h_low = h_low + down_bias.to(torch.float32)
         if activation == "silu":
             h_low = F.silu(h_low)
-        gate = torch.matmul(h_low, up_weight.to(torch.float32).transpose(-1, -2))
+        gate = torch.matmul(h_low, _weight_as_fp32(up_weight).transpose(-1, -2))
         if up_bias is not None:
             gate = gate + up_bias.to(torch.float32)
         gate_view = gate.reshape(*leading, num_streams, hidden_dim)
@@ -118,7 +129,7 @@ def hc_prepare_reference(
         if inject_weight is None:
             return branch_in
 
-        inject_logits = torch.matmul(x_flat, inject_weight.to(torch.float32).transpose(-1, -2))
+        inject_logits = torch.matmul(x_flat, _weight_as_fp32(inject_weight).transpose(-1, -2))
         if inject_bias is not None:
             inject_logits = inject_logits + inject_bias.to(torch.float32)
         return branch_in, inject_logits.to(x.dtype)

@@ -8,9 +8,11 @@ import torch
 from torch._guards import detect_fake_mode
 
 from piper_kernels._triton import runtime
+from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from . import triton as hc_triton
 from .kernels import hc_prepare as hc_prepare_kernels
+from .kernels import hc_prepare_int8 as hc_prepare_int8_kernels
 from .reference import (
     HCActivation,
     hc_gate_mix_reference,
@@ -91,6 +93,107 @@ def hc_gate_mix(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     return hc_gate_mix_reference(gate, x)
 
 
+def _collect_quant_check_tensors(
+    x: torch.Tensor,
+    down_weight: ConvRotInt8Tensor,
+    up_weight: ConvRotInt8Tensor,
+    *,
+    down_bias: torch.Tensor | None,
+    up_bias: torch.Tensor | None,
+    inject_weight: torch.Tensor | None,
+    inject_bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, ...]:
+    tensors: list[torch.Tensor] = [
+        x,
+        down_weight.qdata,
+        down_weight.scale,
+        up_weight.qdata,
+        up_weight.scale,
+    ]
+    for scale in (down_weight.act_per_tensor_scale, up_weight.act_per_tensor_scale):
+        if scale is not None:
+            tensors.append(scale)
+    if isinstance(inject_weight, ConvRotInt8Tensor):
+        tensors.extend((inject_weight.qdata, inject_weight.scale))
+        if inject_weight.act_per_tensor_scale is not None:
+            tensors.append(inject_weight.act_per_tensor_scale)
+    elif inject_weight is not None:
+        tensors.append(inject_weight)
+    tensors.extend(b for b in (down_bias, up_bias, inject_bias) if b is not None)
+    return tuple(tensors)
+
+
+def _hc_gate_mix_safe(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    if hc_triton.can_launch_hc_gate_mix(gate, x):
+        return hc_triton.hc_gate_mix_triton(gate, x)
+    return hc_gate_mix_reference(gate, x)
+
+
+def _hc_prepare_convrot_int8(
+    x: torch.Tensor,
+    down_weight: ConvRotInt8Tensor,
+    up_weight: ConvRotInt8Tensor,
+    *,
+    down_bias: torch.Tensor | None,
+    up_bias: torch.Tensor | None,
+    inject_weight: torch.Tensor | None,
+    inject_bias: torch.Tensor | None,
+    use_silu: bool,
+    activation: HCActivation,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    leading = x.shape[:-2]
+    num_streams, hidden_dim = x.shape[-2], x.shape[-1]
+    if x.device.type == "meta" or x.numel() == 0:
+        branch_empty = torch.empty((*leading, hidden_dim), dtype=x.dtype, device=x.device)
+        if inject_weight is None:
+            return branch_empty
+        return (
+            branch_empty,
+            torch.empty((*leading, num_streams), dtype=x.dtype, device=x.device),
+        )
+    all_tensors = _collect_quant_check_tensors(
+        x,
+        down_weight,
+        up_weight,
+        down_bias=down_bias,
+        up_bias=up_bias,
+        inject_weight=inject_weight,
+        inject_bias=inject_bias,
+    )
+    is_compiling, can_triton = _check_runtime_mode(
+        x.device, all_tensors, op_name="hc_prepare", needs_grad=False
+    )
+    if can_triton:
+        if is_compiling:
+            x = torch.resolve_neg(torch.resolve_conj(x))
+            down_bias = _resolve_neg_conj(down_bias)
+            up_bias = _resolve_neg_conj(up_bias)
+            inject_bias = _resolve_neg_conj(inject_bias)
+            if inject_weight is not None and not isinstance(inject_weight, ConvRotInt8Tensor):
+                inject_weight = torch.resolve_neg(torch.resolve_conj(inject_weight))
+        return hc_prepare_int8_kernels.hc_prepare_int8_triton(
+            x,
+            down_weight,
+            up_weight,
+            down_bias=down_bias,
+            up_bias=up_bias,
+            inject_weight=inject_weight,
+            inject_bias=inject_bias,
+            use_silu=use_silu,
+            gate_mix_fn=_hc_gate_mix_safe,
+        )
+    return hc_prepare_reference(
+        x,
+        down_weight,
+        up_weight,
+        down_bias=down_bias,
+        up_bias=up_bias,
+        inject_weight=inject_weight,
+        inject_bias=inject_bias,
+        activation=activation,
+    )
+
+
 @overload
 def hc_prepare(
     x: torch.Tensor,
@@ -157,14 +260,18 @@ def hc_prepare(
         x: Grouped-normalized multi-stream activations ``[..., num_streams, hidden_dim]``
             in ``float16``, ``bfloat16``, or ``float32``.
         down_weight: Low-rank down-projection weight ``[rank, num_streams * hidden_dim]``
-            matching ``x.dtype`` or in ``float32``.
+            matching ``x.dtype`` or in ``float32``, or a 2-D untransposed
+            :class:`~piper_kernels.weights.ConvRotInt8Tensor` with logical dtype ``x.dtype``.
         up_weight: Low-rank up-projection weight ``[num_streams * hidden_dim, rank]``
-            matching ``x.dtype`` or in ``float32``.
+            matching ``down_weight``'s format (dense matching ``x.dtype`` / ``float32``,
+            or :class:`~piper_kernels.weights.ConvRotInt8Tensor` with logical dtype ``x.dtype``).
         down_bias: Optional additive bias ``[rank]`` matching ``x.dtype`` or ``float32``.
         up_bias: Optional additive bias ``[num_streams * hidden_dim]`` matching ``x.dtype``
             or ``float32``.
         inject_weight: Optional residual-write gate weight
-            ``[num_streams, num_streams * hidden_dim]`` matching ``x.dtype`` or ``float32``.
+            ``[num_streams, num_streams * hidden_dim]`` matching ``x.dtype`` or ``float32``
+            (or a :class:`~piper_kernels.weights.ConvRotInt8Tensor` when ``down_weight`` and
+            ``up_weight`` are :class:`~piper_kernels.weights.ConvRotInt8Tensor`).
         inject_bias: Optional additive bias ``[num_streams]`` for ``inject_weight``
             (requires ``inject_weight``).
         activation: Bottleneck activation applied after ``down_weight`` (``"silu"`` or
@@ -188,8 +295,22 @@ def hc_prepare(
     if x.device.type not in ("cuda", "meta"):
         raise ValueError(f"hc_prepare requires a supported CUDA or ROCm GPU, got {x.device}")
 
+    if isinstance(down_weight, ConvRotInt8Tensor) and isinstance(up_weight, ConvRotInt8Tensor):
+        return _hc_prepare_convrot_int8(
+            x,
+            down_weight,
+            up_weight,
+            down_bias=down_bias,
+            up_bias=up_bias,
+            inject_weight=inject_weight,
+            inject_bias=inject_bias,
+            use_silu=use_silu,
+            activation=activation,
+        )
+
     leading = x.shape[:-2]
     num_streams, hidden_dim = x.shape[-2], x.shape[-1]
+
     all_tensors = tuple(
         t
         for t in (x, down_weight, up_weight, down_bias, up_bias, inject_weight, inject_bias)
@@ -233,7 +354,7 @@ def hc_prepare(
             inject_weight=inject_weight,
             inject_bias=inject_bias,
             use_silu=use_silu,
-            gate_mix_fn=hc_triton.hc_gate_mix_triton,
+            gate_mix_fn=_hc_gate_mix_safe,
         )
     return hc_prepare_reference(
         x,
