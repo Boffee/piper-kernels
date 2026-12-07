@@ -24,6 +24,8 @@ def _uva_transfer_u32_kernel(
     copy_host_ids_ptr,
     copy_dev_slots_ptr,
     copy_is_swap_ptr,
+    copy_tier_ids_ptr,
+    tier_bytes_ptr,
     num_copies_ptr,
     words_per_slot,
     host_stride_words,
@@ -31,11 +33,12 @@ def _uva_transfer_u32_kernel(
     tiles_per_item,
     HAS_HOST_OFFSETS: tl.constexpr,
     HAS_DEV_OFFSETS: tl.constexpr,
+    HAS_TIER_BYTES: tl.constexpr,
     ALLOW_SWAP: tl.constexpr,
     BLOCK_W: tl.constexpr,
     USE_PDL: tl.constexpr = False,
 ):
-    """Copy or full-duplex swap ``num_copies`` fixed-size slots between pinned host and device."""
+    """Copy or full-duplex swap ``num_copies`` slots between pinned host and device."""
     pid = tl.program_id(0)
     item = pid // tiles_per_item
     gdc_wait(USE_PDL)
@@ -43,6 +46,15 @@ def _uva_transfer_u32_kernel(
         return
 
     tile = pid % tiles_per_item
+    if HAS_TIER_BYTES:
+        t_id = tl.load(copy_tier_ids_ptr + item).to(tl.int64)
+        item_words = (tl.load(tier_bytes_ptr + t_id) >> 2).to(tl.int64)
+    else:
+        item_words = tl.cast(words_per_slot, tl.int64)
+    tile_base = tile.to(tl.int64) * BLOCK_W
+    if tile_base >= item_words:
+        return
+
     h_id = tl.load(copy_host_ids_ptr + item).to(tl.int64)
     v_id = tl.load(copy_dev_slots_ptr + item).to(tl.int64)
     h_word_base = (
@@ -52,8 +64,8 @@ def _uva_transfer_u32_kernel(
         (tl.load(dev_offsets_ptr + v_id) >> 2) if HAS_DEV_OFFSETS else (v_id * dev_stride_words)
     )
 
-    offs = tile.to(tl.int64) * BLOCK_W + tl.arange(0, BLOCK_W).to(tl.int64)
-    mask = offs < words_per_slot
+    offs = tile_base + tl.arange(0, BLOCK_W).to(tl.int64)
+    mask = offs < item_words
     h_addr = host_ptr.to(tl.pointer_type(tl.uint32)) + h_word_base + offs
     v_addr = dev_ptr.to(tl.pointer_type(tl.uint32)) + v_word_base + offs
 
@@ -87,16 +99,20 @@ def launch_uva_transfer(
     device_row_stride_bytes: int,
     copy_host_ids: torch.Tensor,
     copy_dev_slots: torch.Tensor,
-    copy_is_swap: torch.Tensor,
+    copy_is_swap: torch.Tensor | None,
     num_copies: torch.Tensor,
     max_copies: int,
     allow_swap: bool,
+    copy_tier_ids: torch.Tensor | None = None,
+    tier_bytes: torch.Tensor | None = None,
     use_pdl: bool = False,
 ) -> None:
     """Launch ``_uva_transfer_u32_kernel`` over a static ``max_copies`` grid."""
     if max_copies <= 0:
         return
     block_w, tiles_per_item, num_warps = select_transfer_geometry(slot_bytes)
+    has_tier_bytes = copy_tier_ids is not None and tier_bytes is not None
+    eff_allow_swap = bool(allow_swap and copy_is_swap is not None)
     eff_pdl = bool(use_pdl and AcceleratorTarget.from_device(device.device).supports_pdl)
     pdl_opts: dict[str, object] = {"launch_pdl": True} if eff_pdl else {}
     with device_context(device.device):
@@ -107,7 +123,9 @@ def launch_uva_transfer(
             device_offsets if device_offsets is not None else num_copies,
             copy_host_ids,
             copy_dev_slots,
-            copy_is_swap,
+            copy_is_swap if copy_is_swap is not None else num_copies,
+            copy_tier_ids if copy_tier_ids is not None else num_copies,
+            tier_bytes if tier_bytes is not None else num_copies,
             num_copies,
             slot_bytes // 4,
             host_row_stride_bytes // 4,
@@ -115,7 +133,8 @@ def launch_uva_transfer(
             tiles_per_item,
             HAS_HOST_OFFSETS=host_offsets is not None,
             HAS_DEV_OFFSETS=device_offsets is not None,
-            ALLOW_SWAP=allow_swap,
+            HAS_TIER_BYTES=has_tier_bytes,
+            ALLOW_SWAP=eff_allow_swap,
             BLOCK_W=block_w,
             USE_PDL=eff_pdl,
             num_warps=num_warps,

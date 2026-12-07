@@ -7,11 +7,44 @@ from collections.abc import Sequence
 import torch
 
 from ._cache import SlotCache, TieredSlab
+from ._ops import WavePlan
 from ._validation import S3_FIFO_META_LEN, s3_fifo_ring_layout
 
 
-def _copy_slab_1way(slab: TieredSlab, host_idx: int, dev_slot: int) -> None:
-    nbytes = slab.resolved_slot_bytes
+def _tier_ranges(cache: SlotCache) -> list[tuple[int, int, int, int]]:
+    """Return ``[(host_lo, host_hi, res_lo, res_hi), ...]`` for each tier in ``cache``."""
+    ranges: list[tuple[int, int, int, int]] = []
+    h_cur = 0
+    r_cur = 0
+    for rc, hc in zip(cache.tier_resident_counts, cache.tier_host_counts, strict=True):
+        ranges.append((h_cur, h_cur + hc, r_cur, r_cur + rc))
+        h_cur += hc
+        r_cur += rc
+    return ranges
+
+
+def _tier_for_host(cache: SlotCache, host_idx: int) -> tuple[int, int, int]:
+    """Return ``(tier_id, res_lo, res_hi)`` for host slot ``host_idx``."""
+    h_cur = 0
+    r_cur = 0
+    for t, (rc, hc) in enumerate(
+        zip(cache.tier_resident_counts, cache.tier_host_counts, strict=True)
+    ):
+        if host_idx < h_cur + hc:
+            return t, r_cur, r_cur + rc
+        h_cur += hc
+        r_cur += rc
+    return 0, 0, cache.num_resident
+
+
+def _slab_copy_bytes(slab: TieredSlab, tier_id: int) -> int:
+    if slab.tier_slot_bytes is not None:
+        return slab.tier_slot_bytes[tier_id]
+    return slab.resolved_slot_bytes
+
+
+def _copy_slab_1way(slab: TieredSlab, host_idx: int, dev_slot: int, *, tier_id: int = 0) -> None:
+    nbytes = _slab_copy_bytes(slab, tier_id)
     if slab.host_offsets is not None:
         h_off = int(slab.host_offsets[host_idx].item())
         src = slab.host[h_off : h_off + nbytes]
@@ -24,8 +57,10 @@ def _copy_slab_1way(slab: TieredSlab, host_idx: int, dev_slot: int) -> None:
         slab.device[dev_slot, :nbytes].copy_(src)
 
 
-def _swap_slab_exclusive(slab: TieredSlab, host_idx: int, dev_slot: int) -> None:
-    nbytes = slab.resolved_slot_bytes
+def _swap_slab_exclusive(
+    slab: TieredSlab, host_idx: int, dev_slot: int, *, tier_id: int = 0
+) -> None:
+    nbytes = _slab_copy_bytes(slab, tier_id)
     if slab.host_offsets is not None:
         h_off = int(slab.host_offsets[host_idx].item())
         h_view = slab.host[h_off : h_off + nbytes]
@@ -79,10 +114,15 @@ def _find_min_victim(
     s2i: list[int],
     ew_list: list[float],
     pinned: set[int],
+    *,
+    lo: int = 0,
+    hi: int | None = None,
 ) -> tuple[int, float]:
     best_slot = -1
     best_score = float("inf")
-    for s, occ in enumerate(s2i):
+    end = len(s2i) if hi is None else hi
+    for s in range(lo, end):
+        occ = s2i[s]
         if s in pinned:
             continue
         sc = float("-inf") if occ < 0 else ew_list[occ]
@@ -100,25 +140,26 @@ def _apply_promote_to_slot(
     i2s: list[int],
     i2h: list[int],
     s2i: list[int],
+    tier_id: int = 0,
 ) -> None:
     h_idx = i2h[challenger]
     occ = s2i[target_slot]
     is_exclusive = cache.mode == "exclusive"
     if occ < 0:
         for slab in cache.slabs:
-            _copy_slab_1way(slab, h_idx, target_slot)
+            _copy_slab_1way(slab, h_idx, target_slot, tier_id=tier_id)
         if is_exclusive:
             i2h[challenger] = -1
     else:
         i2s[occ] = -1
         if is_exclusive:
             for slab in cache.slabs:
-                _swap_slab_exclusive(slab, h_idx, target_slot)
+                _swap_slab_exclusive(slab, h_idx, target_slot, tier_id=tier_id)
             i2h[occ] = h_idx
             i2h[challenger] = -1
         else:
             for slab in cache.slabs:
-                _copy_slab_1way(slab, h_idx, target_slot)
+                _copy_slab_1way(slab, h_idx, target_slot, tier_id=tier_id)
     s2i[target_slot] = challenger
     i2s[challenger] = cache.slot_base + target_slot
 
@@ -173,6 +214,7 @@ def _place_in_scratch(
     scr: list[int],
     ew_list: list[float],
     pinned_scr: set[int],
+    tier_id: int = 0,
 ) -> None:
     best_scr, _ = _find_min_victim(scr, ew_list, pinned_scr)
     if best_scr < 0:
@@ -183,7 +225,7 @@ def _place_in_scratch(
         i2s[occ_scr] = -1
     local_s = cache.num_resident + best_scr
     for slab in cache.slabs:
-        _copy_slab_1way(slab, i2h[item], local_s)
+        _copy_slab_1way(slab, i2h[item], local_s, tier_id=tier_id)
     pinned_scr.add(best_scr)
     scr[best_scr] = item
     i2s[item] = res_end + best_scr
@@ -238,12 +280,16 @@ def cache_fetch_reference_(
     res_end = cache.slot_base + cache.num_resident
     scr_end = res_end + cache.num_scratch
 
+    multi_tier = cache._tier_table is not None
     for e in unique_cands:
         cur_s = i2s[e]
         in_scr = res_end <= cur_s < scr_end
+        t_id, res_lo, res_hi = (
+            _tier_for_host(cache, i2h[e]) if multi_tier else (0, 0, cache.num_resident)
+        )
         promoted = False
         if can_promote_more and promotes_done < eff_max:
-            best_slot, best_score = _find_min_victim(s2i, ew_list, pinned_res)
+            best_slot, best_score = _find_min_victim(s2i, ew_list, pinned_res, lo=res_lo, hi=res_hi)
             if best_slot >= 0 and (
                 s2i[best_slot] < 0 or ew_list[e] > best_score * float(hysteresis)
             ):
@@ -253,11 +299,17 @@ def cache_fetch_reference_(
                     pinned_scr.discard(old_j)
                 pinned_res.add(best_slot)
                 _apply_promote_to_slot(
-                    cache, challenger=e, target_slot=best_slot, i2s=i2s, i2h=i2h, s2i=s2i
+                    cache,
+                    challenger=e,
+                    target_slot=best_slot,
+                    i2s=i2s,
+                    i2h=i2h,
+                    s2i=s2i,
+                    tier_id=t_id,
                 )
                 promotes_done += 1
                 promoted = True
-            else:
+            elif not multi_tier:
                 can_promote_more = False
 
         if not promoted and not in_scr and cache.num_scratch > 0:
@@ -269,6 +321,7 @@ def cache_fetch_reference_(
                 scr=scr,
                 ew_list=ew_list,
                 pinned_scr=pinned_scr,
+                tier_id=t_id,
             )
 
     item_to_slot.copy_(torch.tensor(i2s, dtype=torch.int32, device=dev))
@@ -289,15 +342,18 @@ def _find_max_offloaded(
     i2h: list[int],
     ew_list: list[float],
     touched_items: set[int],
+    h_lo: int = 0,
+    h_hi: int | None = None,
 ) -> tuple[int, float]:
     best_e = -1
     best_score = float("-inf")
     slot_lo = cache.slot_base
     slot_hi = slot_lo + cache.num_resident
+    end_h = cache.num_host_slots if h_hi is None else h_hi
     for e in range(cache.num_items):
         if e in touched_items or (slot_lo <= i2s[e] < slot_hi):
             continue
-        if 0 <= i2h[e] < cache.num_host_slots and ew_list[e] > best_score:
+        if h_lo <= i2h[e] < end_h and ew_list[e] > best_score:
             best_score = ew_list[e]
             best_e = e
     return best_e, best_score
@@ -325,18 +381,42 @@ def cache_rebalance_reference_(
     touched_items: set[int] = set()
     touched_slots: set[int] = set()
     limit = cache.num_resident if max_swaps is None else min(cache.num_resident, max_swaps)
+    ranges = _tier_ranges(cache)
     for _ in range(limit):
-        best_e, best_e_score = _find_max_offloaded(
-            cache, i2s=i2s, i2h=i2h, ew_list=ew_list, touched_items=touched_items
-        )
+        best_e = -1
+        best_e_score = float("-inf")
+        best_s = -1
+        best_t = 0
+        for t, (h_lo, h_hi, r_lo, r_hi) in enumerate(ranges):
+            if h_lo >= h_hi or r_lo >= r_hi:
+                continue
+            cand_s, cand_s_score = _find_min_victim(s2i, ew_list, touched_slots, lo=r_lo, hi=r_hi)
+            if cand_s < 0:
+                continue
+            cand_e, cand_e_score = _find_max_offloaded(
+                cache,
+                i2s=i2s,
+                i2h=i2h,
+                ew_list=ew_list,
+                touched_items=touched_items,
+                h_lo=h_lo,
+                h_hi=h_hi,
+            )
+            if cand_e < 0:
+                continue
+            occ = s2i[cand_s]
+            if occ >= 0 and not (cand_e_score > cand_s_score * float(hysteresis)):
+                continue
+            if cand_e_score > best_e_score or (
+                cand_e_score == best_e_score and (best_e < 0 or cand_e < best_e)
+            ):
+                best_e = cand_e
+                best_e_score = cand_e_score
+                best_s = cand_s
+                best_t = t
         if best_e < 0:
             break
-        best_s, best_s_score = _find_min_victim(s2i, ew_list, touched_slots)
-        if best_s < 0:
-            break
         occ = s2i[best_s]
-        if occ >= 0 and not (best_e_score > best_s_score * float(hysteresis)):
-            break
         if res_end <= i2s[best_e] < scr_end:
             scr[i2s[best_e] - res_end] = -1
         touched_slots.add(best_s)
@@ -344,7 +424,13 @@ def cache_rebalance_reference_(
         if occ >= 0:
             touched_items.add(occ)
         _apply_promote_to_slot(
-            cache, challenger=best_e, target_slot=best_s, i2s=i2s, i2h=i2h, s2i=s2i
+            cache,
+            challenger=best_e,
+            target_slot=best_s,
+            i2s=i2s,
+            i2h=i2h,
+            s2i=s2i,
+            tier_id=best_t,
         )
 
     item_to_slot.copy_(torch.tensor(i2s, dtype=torch.int32, device=dev))
@@ -640,4 +726,121 @@ def cache_put_reference_(
     return torch.tensor(out_flat, dtype=torch.int32, device=cache.device).view(item_ids.shape)
 
 
-__all__ = ["cache_fetch_reference_", "cache_put_reference_", "cache_rebalance_reference_"]
+def cache_plan_waves_reference_(
+    requested_ids: torch.Tensor,
+    cache: SlotCache,
+    *,
+    update_stats: bool = True,
+    decay: float = 0.99,
+) -> WavePlan:
+    """Reference implementation of ``cache_plan_waves_``."""
+    dev = cache.device
+    i2s = cache.item_to_slot.detach().cpu().tolist()
+    i2h = cache.item_to_host.detach().cpu().tolist()
+    req_flat = requested_ids.detach().cpu().reshape(-1).tolist()
+
+    counts = [0] * cache.num_items
+    for raw_e in req_flat:
+        e = int(raw_e)
+        if 0 <= e < cache.num_items:
+            counts[e] += 1
+
+    slot_lo = cache.slot_base
+    slot_hi = slot_lo + cache.num_resident + cache.num_scratch
+    if update_stats:
+        ewma_t, hit_count_t = cache._policy_tensors
+        cache._step.add_(1)
+        ew = ewma_t.detach().cpu().to(torch.float32)
+        if decay != 1.0:
+            ew = ew * float(decay)
+        ew_list = ew.tolist()
+        hits = hit_count_t.detach().cpu().tolist()
+        for e in range(cache.num_items):
+            is_dev = slot_lo <= i2s[e] < slot_hi
+            h_valid = 0 <= i2h[e] < cache.num_host_slots
+            if (is_dev or h_valid) and counts[e] > 0:
+                hits[e] += counts[e]
+                ew_list[e] = float(
+                    torch.tensor(ew_list[e], dtype=torch.float32).item()
+                    + torch.tensor(float(counts[e]), dtype=torch.float32).item()
+                )
+        ewma_t.copy_(torch.tensor(ew_list, dtype=torch.float32, device=dev))
+        hit_count_t.copy_(torch.tensor(hits, dtype=torch.int64, device=dev))
+
+    misses = [
+        e
+        for e in range(cache.num_items)
+        if counts[e] > 0 and i2s[e] < 0 and 0 <= i2h[e] < cache.num_host_slots
+    ]
+    padded = misses + [-1] * (cache.num_items - len(misses))
+    return WavePlan(
+        miss_items=torch.tensor(padded, dtype=torch.int32, device=dev),
+        num_misses=torch.tensor([len(misses)], dtype=torch.int32, device=dev),
+    )
+
+
+def cache_stage_wave_reference_(
+    plan: WavePlan,
+    cache: SlotCache,
+    wave: int,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Reference implementation of ``cache_stage_wave_``."""
+    dev = cache.device
+    wave_list = [-1] * cache.num_items
+    total = max(0, min(int(plan.num_misses.detach().cpu().item()), cache.num_items))
+    start = wave * cache.num_scratch
+    if start >= total:
+        res_t = torch.tensor(wave_list, dtype=torch.int32, device=dev)
+        if out is not None:
+            out.copy_(res_t)
+            return out
+        return res_t
+
+    i2s = cache.item_to_slot.detach().cpu().tolist()
+    i2h = cache.item_to_host.detach().cpu().tolist()
+    scr = cache._scratch_items.detach().cpu().tolist()
+    miss_list = plan.miss_items.detach().cpu().tolist()
+    _clear_scratch_list(
+        i2s,
+        scr,
+        n_items=cache.num_items,
+        base_scratch_slot=cache.slot_base + cache.num_resident,
+    )
+
+    multi_tier = cache._tier_table is not None
+    count = min(total - start, cache.num_scratch)
+    staged = 0
+    for j in range(count):
+        e = int(miss_list[start + j])
+        if not (0 <= e < cache.num_items):
+            continue
+        h_idx = i2h[e]
+        if 0 <= h_idx < cache.num_host_slots and i2s[e] < 0:
+            t_id = _tier_for_host(cache, h_idx)[0] if multi_tier else 0
+            local_s = cache.num_resident + staged
+            global_s = cache.slot_base + local_s
+            for slab in cache.slabs:
+                _copy_slab_1way(slab, h_idx, local_s, tier_id=t_id)
+            scr[staged] = e
+            i2s[e] = global_s
+            wave_list[e] = global_s
+            staged += 1
+
+    cache.item_to_slot.copy_(torch.tensor(i2s, dtype=torch.int32, device=dev))
+    cache._scratch_items.copy_(torch.tensor(scr, dtype=torch.int32, device=dev))
+    res_t = torch.tensor(wave_list, dtype=torch.int32, device=dev)
+    if out is not None:
+        out.copy_(res_t)
+        return out
+    return res_t
+
+
+__all__ = [
+    "cache_fetch_reference_",
+    "cache_plan_waves_reference_",
+    "cache_put_reference_",
+    "cache_rebalance_reference_",
+    "cache_stage_wave_reference_",
+]

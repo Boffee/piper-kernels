@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, cast
 
 import torch
@@ -22,6 +22,8 @@ from ._validation import (
     validate_directory_tensor,
     validate_slab_side,
     validate_slot_range_int32,
+    validate_tier_counts,
+    validate_tier_slot_bytes,
 )
 
 CacheMode = Literal["exclusive", "inclusive"]
@@ -53,25 +55,45 @@ S3_FIFO_DIRECTORY_FIELDS: tuple[str, ...] = (
 
 @dataclass(frozen=True, slots=True)
 class TieredSlab:
-    """One paired ``(pinned host, device)`` byte slab for fixed-size slot transport."""
+    """Paired ``(pinned host, device)`` byte slab for uniform or multi-tier slot transport."""
 
     host: torch.Tensor
     device: torch.Tensor
     host_offsets: torch.Tensor | None = None
     device_offsets: torch.Tensor | None = None
     slot_bytes: int | None = None
+    tier_slot_bytes: tuple[int, ...] | None = None
+    _tier_bytes_gpu: torch.Tensor | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         tensors = (self.host, self.device, self.host_offsets, self.device_offsets)
         fake = is_fake_or_compiling(tensors)
         reject_autograd(*tensors, operator="TieredSlab")
+        resolved_tiers: tuple[int, ...] | None = None
+        inferred_slot_bytes = self.slot_bytes
+        if self.tier_slot_bytes is not None:
+            resolved_tiers = validate_tier_slot_bytes(
+                self.tier_slot_bytes, name="TieredSlab.tier_slot_bytes"
+            )
+            object.__setattr__(self, "tier_slot_bytes", resolved_tiers)
+            max_tier_bytes = max(resolved_tiers)
+            if inferred_slot_bytes is None:
+                if self.host_offsets is not None or self.device_offsets is not None:
+                    inferred_slot_bytes = max_tier_bytes
+            elif max_tier_bytes > inferred_slot_bytes:
+                raise ValueError(
+                    f"TieredSlab max(tier_slot_bytes) ({max_tier_bytes}) exceeds "
+                    f"slot_bytes ({inferred_slot_bytes})"
+                )
         _, _, _, host_bytes, _ = validate_slab_side(
             self.host,
             self.host_offsets,
             name="TieredSlab.host",
             expected_device_type="cpu",
             expected_device=None,
-            slot_bytes=self.slot_bytes,
+            slot_bytes=inferred_slot_bytes,
             expected_slots=None,
             require_pinned=True,
             check_mutable=False,
@@ -86,7 +108,7 @@ class TieredSlab:
             name="TieredSlab.device",
             expected_device_type=dev.type,
             expected_device=dev,
-            slot_bytes=host_bytes if self.slot_bytes is None else self.slot_bytes,
+            slot_bytes=host_bytes if inferred_slot_bytes is None else inferred_slot_bytes,
             expected_slots=None,
             require_pinned=False,
             check_mutable=False,
@@ -96,6 +118,11 @@ class TieredSlab:
             raise ValueError(
                 f"TieredSlab host slot_bytes ({host_bytes}) must match device ({dev_bytes})"
             )
+        if resolved_tiers is not None and max(resolved_tiers) > dev_bytes:
+            raise ValueError(
+                f"TieredSlab max(tier_slot_bytes) ({max(resolved_tiers)}) exceeds "
+                f"resolved slot_bytes ({dev_bytes})"
+            )
         if self.host_offsets is not None and self.host_offsets.device != dev:
             raise ValueError(
                 f"TieredSlab.host_offsets must reside on {dev}, got {self.host_offsets.device}"
@@ -104,10 +131,22 @@ class TieredSlab:
             raise ValueError(
                 f"TieredSlab.device_offsets must reside on {dev}, got {self.device_offsets.device}"
             )
+        if resolved_tiers is not None:
+            tier_t = (
+                torch.empty((len(resolved_tiers),), dtype=torch.int32, device=dev)
+                if (fake or dev.type == "meta")
+                else torch.tensor(resolved_tiers, dtype=torch.int32, device=dev)
+            )
+            object.__setattr__(self, "_tier_bytes_gpu", tier_t)
 
     @property
     def resolved_slot_bytes(self) -> int:
-        return self.slot_bytes if self.slot_bytes is not None else int(self.device.shape[1])
+        if self.slot_bytes is not None:
+            return self.slot_bytes
+        if self.host_offsets is not None or self.device_offsets is not None:
+            assert self.tier_slot_bytes is not None
+            return max(self.tier_slot_bytes)
+        return int(self.device.shape[1])
 
     @property
     def num_host_slots(self) -> int:
@@ -414,6 +453,36 @@ def _populate_initial_mappings(
         )
 
 
+def _build_tier_table(
+    res_counts: tuple[int, ...],
+    host_counts: tuple[int, ...],
+    *,
+    device: torch.device,
+    is_fake: bool,
+    force: bool = False,
+) -> torch.Tensor | None:
+    """Build static ``int32 [4, T]`` tier lookup ``[host_lo, host_hi, res_lo, res_hi]``."""
+    num_tiers = len(res_counts)
+    if num_tiers <= 1 and not force:
+        return None
+    if is_fake or device.type == "meta":
+        return torch.empty((4, num_tiers), dtype=torch.int32, device=device)
+    h_lo: list[int] = []
+    h_hi: list[int] = []
+    r_lo: list[int] = []
+    r_hi: list[int] = []
+    h_cur = 0
+    r_cur = 0
+    for rc, hc in zip(res_counts, host_counts, strict=True):
+        h_lo.append(h_cur)
+        h_cur += hc
+        h_hi.append(h_cur)
+        r_lo.append(r_cur)
+        r_cur += rc
+        r_hi.append(r_cur)
+    return torch.tensor([h_lo, h_hi, r_lo, r_hi], dtype=torch.int32, device=device)
+
+
 @dataclass(frozen=True, slots=True)
 class SlotCache:
     """Caller-owned pinned-host <-> device slot cache handle.
@@ -436,10 +505,17 @@ class SlotCache:
     _scratch_items: torch.Tensor
     _step: torch.Tensor
     _policy_tensors: tuple[torch.Tensor, ...]
+    tier_resident_counts: tuple[int, ...] = ()
+    tier_host_counts: tuple[int, ...] = ()
+    _tier_table: torch.Tensor | None = None
 
     @property
     def device(self) -> torch.device:
         return self.item_to_slot.device
+
+    @property
+    def num_tiers(self) -> int:
+        return len(self.tier_resident_counts)
 
     @classmethod
     def storage_specs(
@@ -471,6 +547,8 @@ class SlotCache:
         mode: CacheMode = "exclusive",
         policy: CachePolicy = "ewma",
         slot_base: int = 0,
+        tier_resident_counts: Sequence[int] | None = None,
+        tier_host_counts: Sequence[int] | None = None,
     ) -> SlotCache:
         """Validate and wrap caller-owned directory tensors zero-copy around ``slabs``."""
         specs = slot_cache_storage_specs(
@@ -495,6 +573,14 @@ class SlotCache:
         slab_tuple = tuple(slabs)
         device = tensors["item_to_slot"].device
         n_host = slab_tuple[0].num_host_slots
+        res_counts, host_counts = validate_tier_counts(
+            tier_resident_counts,
+            tier_host_counts,
+            num_resident=specs.num_resident,
+            num_host_slots=n_host,
+            policy=specs.policy,
+        )
+        num_tiers = len(res_counts)
         for idx, slab in enumerate(slab_tuple):
             if not isinstance(slab, TieredSlab):
                 raise TypeError(f"slabs[{idx}] must be a TieredSlab")
@@ -504,6 +590,11 @@ class SlotCache:
                 raise ValueError(f"slabs[{idx}] device slot count must equal {num_dev_slots}")
             if slab.num_host_slots != n_host:
                 raise ValueError(f"slabs[{idx}] host slot count must match slabs[0] ({n_host})")
+            if slab.tier_slot_bytes is not None and len(slab.tier_slot_bytes) != num_tiers:
+                raise ValueError(
+                    f"slabs[{idx}].tier_slot_bytes length ({len(slab.tier_slot_bytes)}) "
+                    f"must match tier count ({num_tiers})"
+                )
 
         all_t = (
             *tensors.values(),
@@ -545,6 +636,13 @@ class SlotCache:
             if specs.policy == "ewma"
             else (tensors["s3_state"], tensors["s3_flags"], tensors["s3_stamp"])
         )
+        tier_table = _build_tier_table(
+            res_counts,
+            host_counts,
+            device=device,
+            is_fake=fake,
+            force=any(s.tier_slot_bytes is not None for s in slab_tuple),
+        )
         return cls(
             slabs=slab_tuple,
             num_items=specs.num_items,
@@ -560,10 +658,13 @@ class SlotCache:
             _scratch_items=tensors["scratch_items"],
             _step=tensors["step"],
             _policy_tensors=policy_tensors,
+            tier_resident_counts=res_counts,
+            tier_host_counts=host_counts,
+            _tier_table=tier_table,
         )
 
     @classmethod
-    def empty(
+    def empty(  # noqa: PLR0913 - mirrors SlotCache constructor and initial-placement kwargs
         cls,
         *,
         slabs: Sequence[TieredSlab],
@@ -576,6 +677,8 @@ class SlotCache:
         item_to_slot: torch.Tensor | None = None,
         initial_resident_items: Sequence[int] | torch.Tensor | None = None,
         initial_host_items: Sequence[int] | torch.Tensor | None = None,
+        tier_resident_counts: Sequence[int] | None = None,
+        tier_host_counts: Sequence[int] | None = None,
     ) -> SlotCache:
         """Allocate and initialize GPU directory state for ``slabs``."""
         specs = slot_cache_storage_specs(
@@ -611,11 +714,24 @@ class SlotCache:
             mode=specs.mode,
             policy=specs.policy,
             slot_base=slot_base,
+            tier_resident_counts=tier_resident_counts,
+            tier_host_counts=tier_host_counts,
         )
         if dev.type == "meta":
             return cache
         _populate_initial_mappings(cache, initial_resident_items, initial_host_items)
         return cache
+
+    def clear_scratch_(self) -> None:
+        """Clear scratch slot mappings while keeping resident slots and policy scores intact."""
+        _clear_slot_owners(
+            self.item_to_slot,
+            self._scratch_items,
+            num_items=self.num_items,
+            base_slot=self.slot_base + self.num_resident,
+        )
+        if self.policy == "s3_fifo":
+            self._policy_tensors[0][10:11].zero_()
 
     def reset_scores_(self) -> None:
         """Reset policy metadata (EWMA scores or S3-FIFO freqs/ghost) while keeping residency."""
@@ -636,14 +752,7 @@ class SlotCache:
     def reset_(self) -> None:
         """Reset scores and clear transient scratch (plus resident slots in ``inclusive`` mode)."""
         self.reset_scores_()
-        _clear_slot_owners(
-            self.item_to_slot,
-            self._scratch_items,
-            num_items=self.num_items,
-            base_slot=self.slot_base + self.num_resident,
-        )
-        if self.policy == "s3_fifo":
-            self._policy_tensors[0][10:11].zero_()
+        self.clear_scratch_()
         if self.mode == "inclusive":
             _clear_slot_owners(
                 self.item_to_slot,
