@@ -528,6 +528,17 @@ def test_prepare_for_validation_and_reference() -> None:
     assert prep_e.scale is not None
     assert prep_e.scale.shape == (0,)
 
+    # Non-empty 3-D dense prepare_for in reference must own an independent contiguous snapshot.
+    dense_3d_cpu = torch.randn(4, 32, 64, generator=g, dtype=torch.bfloat16) * 0.1
+    x_mut = x_cpu.clone()
+    _, _, prep_d_ref = moe_router_reference(x_mut, w_cpu, top_k=2, prepare_for=dense_3d_cpu)
+    assert prep_d_ref.format == "dense"
+    assert prep_d_ref.scale is None
+    assert prep_d_ref.data.is_contiguous()
+    assert prep_d_ref.data.data_ptr() != x_mut.data_ptr()
+    x_mut.zero_()
+    assert torch.equal(prep_d_ref.data, x_cpu)
+
 
 # ---------------------------------------------------------------------------
 # GPU parity, layout, autocast, opcheck, torch.compile, and CUDA Graph tests
@@ -1770,6 +1781,33 @@ def test_gpu_prepare_for_edge_cases_static_scale_strided_and_overflow() -> None:
         assert prep_lg.scale is not None
         assert exp_prep_lg.scale is not None
         torch.testing.assert_close(prep_lg.scale, exp_prep_lg.scale, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_prepare_for_preserves_fp32_range() -> None:
+    """Verify near-FLT_MAX BF16/FP32 activations stay finite across SIMT, TC, and Stage-2 prep."""
+    device = torch.device("cuda")
+    torch.manual_seed(1960)
+    for hi_dtype in (torch.bfloat16, torch.float32):
+        w_zero = torch.zeros(32, 256, device=device, dtype=hi_dtype)
+        for gs in (16, 64, 256):
+            q_hi = ConvRotInt8Tensor.from_hp(
+                torch.randn(2, 16, 256, device=device, dtype=hi_dtype) * 0.05, group_size=gs
+            )
+            for m_hi in (1, 4, 72):
+                x_hi = torch.full((m_hi, 256), 1e38, device=device, dtype=hi_dtype)
+                ids_hi, wts_hi, prep_hi = moe_router(x_hi, w_zero, top_k=4, prepare_for=q_hi)
+                ref_ids_hi, ref_wts_hi, ref_prep_hi = moe_router_reference(
+                    x_hi, w_zero, top_k=4, prepare_for=q_hi
+                )
+                assert torch.equal(ids_hi, ref_ids_hi)
+                torch.testing.assert_close(wts_hi, ref_wts_hi, atol=1e-5, rtol=1e-5)
+                assert prep_hi.scale is not None
+                assert ref_prep_hi.scale is not None
+                assert bool(torch.isfinite(prep_hi.scale).all())
+                assert torch.equal(prep_hi.data, ref_prep_hi.data)
+                torch.testing.assert_close(prep_hi.scale, ref_prep_hi.scale, atol=0.0, rtol=1e-6)
 
 
 @pytest.mark.gpu
