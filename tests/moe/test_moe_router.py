@@ -12,12 +12,13 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from triton import knobs as triton_knobs
 
-from piper_kernels import ffn, moe_ffn, moe_router
-from piper_kernels.ops import MoERouterScoring, rms_norm
+from piper_kernels import ffn, linear, moe_ffn, moe_router, prepare_input
+from piper_kernels.ops import MoERouterScoring, PreparedActivation, rms_norm
 from piper_kernels.ops._moe_router.reference import (
     moe_router_reference,
     moe_router_topk_reference,
 )
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 
 @contextmanager
@@ -193,13 +194,15 @@ def test_meta_and_faketensor_contracts() -> None:
     assert wts_m.dtype is torch.float32
     assert wts_m.shape == (2, 5, 4)
 
-    ids_op, wts_op = torch.ops.piper_kernels.moe_router.default(
+    ids_op, wts_op, q_op, sc_op = torch.ops.piper_kernels.moe_router.default(
         x_meta, w_meta, 4, b_meta, "sigmoid", True, c_meta, 2.0
     )
     assert ids_op.shape == (2, 5, 4)
     assert ids_op.dtype is torch.int32
     assert wts_op.shape == (2, 5, 4)
     assert wts_op.dtype is torch.float32
+    assert q_op.shape == (0,)
+    assert sc_op.shape == (0,)
 
     sw_meta = torch.empty((1, 64), dtype=torch.bfloat16, device="meta")
     ids_ms, wts_ms = moe_router(
@@ -211,11 +214,13 @@ def test_meta_and_faketensor_contracts() -> None:
     )
     assert ids_ms.shape == (2, 5, 7)
     assert wts_ms.shape == (2, 5, 7)
-    ids_ops, wts_ops = torch.ops.piper_kernels.moe_router.default(
+    ids_ops, wts_ops, q_ops, sc_ops = torch.ops.piper_kernels.moe_router.default(
         x_meta, w_meta, 4, None, "softmax", True, None, 1.0, None, sw_meta
     )
     assert ids_ops.shape == (2, 5, 5)
     assert wts_ops.shape == (2, 5, 5)
+    assert q_ops.shape == (0,)
+    assert sc_ops.shape == (0,)
 
     # FakeTensorMode on cuda with symbolic leading dimension (no GPU driver required).
     shape_env = ShapeEnv()
@@ -236,6 +241,47 @@ def test_meta_and_faketensor_contracts() -> None:
         )
         assert ids_fs.shape == (sym_m, 6)
         assert wts_fs.shape == (sym_m, 6)
+
+
+def test_prepare_for_meta_and_faketensor_contracts() -> None:
+    x_meta = torch.empty((2, 5, 64), dtype=torch.bfloat16, device="meta")
+    w_meta = torch.empty((32, 64), dtype=torch.float32, device="meta")
+    sw_meta = torch.empty((1, 64), dtype=torch.bfloat16, device="meta")
+
+    ids_ops, wts_ops, q_ops, sc_ops = torch.ops.piper_kernels.moe_router.default(
+        x_meta, w_meta, 4, None, "softmax", True, None, 1.0, None, sw_meta, 64, None
+    )
+    assert ids_ops.shape == (2, 5, 5)
+    assert wts_ops.shape == (2, 5, 5)
+    assert q_ops.shape == (2, 5, 64)
+    assert q_ops.dtype is torch.int8
+    assert sc_ops.shape == (2, 5)
+    assert sc_ops.dtype is torch.float32
+
+    dense_3d_meta = torch.empty((4, 16, 64), dtype=torch.bfloat16, device="meta")
+    ids_md, wts_md, prep_md = moe_router(x_meta, w_meta, top_k=4, prepare_for=dense_3d_meta)
+    assert ids_md.shape == (2, 5, 4)
+    assert wts_md.shape == (2, 5, 4)
+    assert isinstance(prep_md, PreparedActivation)
+    assert prep_md.format == "dense"
+    assert prep_md.data.shape == (2, 5, 64)
+
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        sym_m = shape_env.create_unbacked_symint()
+        torch._check(sym_m >= 1)
+        x_fake = torch.empty((sym_m, 64), dtype=torch.bfloat16, device="cuda")
+        w_fake = torch.empty((16, 64), dtype=torch.float32, device="cuda")
+        sw_fake = torch.empty((1, 64), dtype=torch.bfloat16, device="cuda")
+        ids_fp, wts_fp, q_fp, sc_fp = torch.ops.piper_kernels.moe_router.default(
+            x_fake, w_fake, 4, None, "softmax", True, None, 1.0, None, sw_fake, 64, None
+        )
+        assert ids_fp.shape == (sym_m, 5)
+        assert wts_fp.shape == (sym_m, 5)
+        assert q_fp.shape == (sym_m, 64)
+        assert q_fp.dtype is torch.int8
+        assert sc_fp.shape == (sym_m,)
+        assert sc_fp.dtype is torch.float32
 
 
 def test_device_and_autograd_error_contracts() -> None:
@@ -371,6 +417,116 @@ def test_shared_expert_validation() -> None:
             num_shared_experts=3,
             shared_gate_weight=torch.empty((2, 16), dtype=torch.bfloat16, device="meta"),
         )
+
+
+def test_prepare_for_validation_and_reference() -> None:
+    x_m = torch.empty((4, 64), dtype=torch.bfloat16, device="meta")
+    w_m = torch.empty((8, 64), dtype=torch.bfloat16, device="meta")
+
+    with pytest.raises(TypeError, match=r"prepare_for must be a torch\.Tensor"):
+        moe_router(x_m, w_m, top_k=2, prepare_for="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r"2-D .* or 3-D"):
+        moe_router(
+            x_m,
+            w_m,
+            top_k=2,
+            prepare_for=torch.empty((64,), dtype=torch.bfloat16, device="meta"),
+        )
+    with pytest.raises(ValueError, match="3-D prepare_for weight requires input"):
+        moe_router(
+            torch.empty((64,), dtype=torch.bfloat16, device="meta"),
+            w_m,
+            top_k=2,
+            prepare_for=torch.empty((4, 32, 64), dtype=torch.bfloat16, device="meta"),
+        )
+    with pytest.raises(ValueError, match="prepare_for weight must be on"):
+        moe_router(
+            x_m,
+            w_m,
+            top_k=2,
+            prepare_for=torch.empty((4, 32, 64), dtype=torch.bfloat16, device="cpu"),
+        )
+    with pytest.raises(ValueError, match="prepare_for weight dtype"):
+        moe_router(
+            x_m,
+            w_m,
+            top_k=2,
+            prepare_for=torch.empty((4, 32, 64), dtype=torch.float16, device="meta"),
+        )
+    with pytest.raises(ValueError, match="prepare_for weight hidden_size"):
+        moe_router(
+            x_m,
+            w_m,
+            top_k=2,
+            prepare_for=torch.empty((4, 32, 32), dtype=torch.bfloat16, device="meta"),
+        )
+    non_contig_3d = torch.empty((4, 64, 32), dtype=torch.bfloat16, device="meta").transpose(1, 2)
+    with pytest.raises(ValueError, match="contiguous per expert slot"):
+        moe_router(x_m, w_m, top_k=2, prepare_for=non_contig_3d)
+    with pytest.raises(RuntimeError, match="autograd"):
+        moe_router(
+            x_m,
+            w_m,
+            top_k=2,
+            prepare_for=torch.empty(
+                (16, 64), dtype=torch.bfloat16, device="meta", requires_grad=True
+            ),
+        )
+    with pytest.raises(ValueError, match="convrot_input_scale requires convrot_group_size"):
+        torch.ops.piper_kernels.moe_router.default(
+            x_m,
+            w_m,
+            2,
+            None,
+            "softmax",
+            True,
+            None,
+            1.0,
+            None,
+            None,
+            0,
+            torch.empty((), dtype=torch.float32, device="meta"),
+        )
+    with pytest.raises(ValueError, match="divisible by convrot_group_size"):
+        torch.ops.piper_kernels.moe_router.default(
+            torch.empty((4, 48), dtype=torch.bfloat16, device="meta"),
+            torch.empty((8, 48), dtype=torch.bfloat16, device="meta"),
+            2,
+            None,
+            "softmax",
+            True,
+            None,
+            1.0,
+            None,
+            None,
+            64,
+            None,
+        )
+
+    # Portable CPU reference with 3-D ConvRotInt8Tensor & 2-D static scale & empty input.
+    g = torch.Generator().manual_seed(17)
+    x_cpu = torch.randn(3, 64, generator=g, dtype=torch.bfloat16)
+    w_cpu = torch.randn(8, 64, generator=g, dtype=torch.bfloat16) * 0.1
+    q3_cpu = ConvRotInt8Tensor.from_hp(
+        torch.randn(4, 32, 64, generator=g, dtype=torch.bfloat16) * 0.1, group_size=64
+    )
+    ids_r, wts_r, prep_r = moe_router_reference(x_cpu, w_cpu, top_k=2, prepare_for=q3_cpu)
+    assert ids_r.shape == (3, 2)
+    assert wts_r.shape == (3, 2)
+    assert prep_r.format == "convrot_int8"
+    assert prep_r.data.shape == (3, 64)
+    assert prep_r.data.dtype is torch.int8
+    assert prep_r.scale is not None
+    assert prep_r.scale.shape == (3,)
+
+    ids_e, wts_e, prep_e = moe_router_reference(
+        torch.empty(0, 64, dtype=torch.bfloat16), w_cpu, top_k=2, prepare_for=q3_cpu
+    )
+    assert ids_e.shape == (0, 2)
+    assert wts_e.shape == (0, 2)
+    assert prep_e.data.shape == (0, 64)
+    assert prep_e.scale is not None
+    assert prep_e.scale.shape == (0,)
 
 
 # ---------------------------------------------------------------------------
@@ -613,6 +769,13 @@ def test_gpu_opcheck() -> None:
         sw = torch.randn(1, 64, device=device, dtype=torch.bfloat16) * 0.1
         torch.library.opcheck(op, (x, w, 4, None, "softmax", True, None, 1.0, 2, None))
         torch.library.opcheck(op, (x, w, 4, bias, "sigmoid", True, corr, 2.0, 2, sw))
+        # Also verify opcheck with ConvRot activation preparation (dynamic & static scale).
+        w_bf16 = w.to(torch.bfloat16)
+        static_sc = torch.tensor(0.05, device=device, dtype=torch.float32)
+        torch.library.opcheck(op, (x, w_bf16, 4, None, "softmax", True, None, 1.0, 1, sw, 64, None))
+        torch.library.opcheck(
+            op, (x, w_bf16, 4, bias, "sigmoid", True, corr, 2.0, 1, sw, 16, static_sc)
+        )
 
 
 @pytest.mark.gpu
@@ -1450,3 +1613,369 @@ def test_gpu_small_batch_pdl_chained_graph_replay(
         )
         assert torch.equal(ids_out, ref_ids)
         torch.testing.assert_close(wts_out, ref_wts, atol=2e-4, rtol=2e-4)
+
+
+# ---------------------------------------------------------------------------
+# Piggybacked ConvRot INT8 activation preparation (prepare_for=) tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+@pytest.mark.parametrize("m", [0, 1, 4, 32, 128], ids=["m0", "m1", "m4", "m32", "m128"])
+@pytest.mark.parametrize(
+    ("hidden_size", "group_size"),
+    [
+        pytest.param(256, 16, id="h256-g16-1chunk"),
+        pytest.param(2048, 256, id="h2048-g256-2chunk"),
+        pytest.param(3072, 256, id="h3072-g256-3chunk-nonpow2"),
+        pytest.param(4096, 256, id="h4096-g256-4chunk"),
+        pytest.param(7168, 256, id="h7168-g256-7chunk"),
+    ],
+)
+def test_gpu_prepare_for_parity_and_launches(m: int, hidden_size: int, group_size: int) -> None:
+    """Verify bit-exact prepare_for parity vs prepare_input and zero extra Triton launches."""
+    device = torch.device("cuda")
+    num_experts, top_k = 64, 4
+    x, w = _make_well_conditioned_inputs(
+        m,
+        num_experts,
+        hidden_size,
+        input_dtype=torch.bfloat16,
+        weight_dtype=torch.bfloat16,
+        seed=1800 + m + hidden_size,
+        device=device,
+    )
+    g = torch.Generator(device="cpu").manual_seed(1850 + hidden_size)
+    sw = (torch.randn(1, hidden_size, generator=g) * (hidden_size**-0.5)).to(
+        device=device, dtype=torch.bfloat16
+    )
+    hp_gate_up = (torch.randn(4, 32, hidden_size, generator=g) * 0.05).to(
+        device=device, dtype=torch.bfloat16
+    )
+    q_gate_up = ConvRotInt8Tensor.from_hp(hp_gate_up, group_size=group_size)
+
+    # Warm up compilation, then capture launches for quantized prepare_for.
+    _ = moe_router(x, w, top_k=top_k, shared_gate_weight=sw, prepare_for=q_gate_up)
+    torch.cuda.synchronize()
+    with _capture_triton_launches() as launched:
+        ids, wts, prep = moe_router(x, w, top_k=top_k, shared_gate_weight=sw, prepare_for=q_gate_up)
+        torch.cuda.synchronize()
+
+    ref_ids, ref_wts, ref_prep = moe_router_reference(
+        x, w, top_k=top_k, shared_gate_weight=sw, prepare_for=q_gate_up
+    )
+    assert ids.shape == ref_ids.shape
+    assert wts.shape == ref_wts.shape
+    assert prep.format == "convrot_int8"
+    assert prep.group_size == group_size
+    assert prep.data.shape == (m, hidden_size)
+    assert prep.scale is not None
+    assert prep.scale.shape == (m,)
+    if m > 0:
+        expected_prep = prepare_input(x, q_gate_up)
+        assert torch.equal(ids, ref_ids)
+        torch.testing.assert_close(wts, ref_wts, atol=2e-4, rtol=2e-4)
+        assert torch.equal(prep.data, expected_prep.data)
+        assert expected_prep.scale is not None
+        torch.testing.assert_close(prep.scale, expected_prep.scale, atol=0.0, rtol=0.0)
+        assert ref_prep.scale is not None
+        torch.testing.assert_close(prep.scale, ref_prep.scale, atol=1e-5, rtol=1e-5)
+        if m == 1:
+            assert launched == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
+        elif m <= 64:
+            assert launched == ["_moe_router_splitk_tc_kernel", "_moe_router_reduce_topk_kernel"]
+        else:
+            assert launched == ["_moe_router_reduce_topk_kernel"]
+
+    # Dense 3-D prepare_for returns format="dense" with zero extra rotation.
+    ids_d, wts_d, prep_d = moe_router(
+        x, w, top_k=top_k, shared_gate_weight=sw, prepare_for=hp_gate_up
+    )
+    assert prep_d.format == "dense"
+    assert prep_d.scale is None
+    assert prep_d.group_size == 0
+    if m > 0:
+        assert torch.equal(ids_d, ids)
+        assert torch.equal(wts_d, wts)
+        assert torch.equal(prep_d.data, x.contiguous())
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_prepare_for_edge_cases_static_scale_strided_and_overflow() -> None:
+    """Verify static scale, 1-D/3-D inputs, FP32 router weights, strided-K, E=2048, and overflow."""
+    device = torch.device("cuda")
+    torch.manual_seed(1901)
+
+    # 1. 2-D ConvRotInt8Tensor with static act_per_tensor_scale on 1-D [H] and 3-D [B, T, H] inputs.
+    w_router = torch.randn(32, 256, device=device, dtype=torch.float32) * 0.1
+    static_scale = torch.tensor(0.08, device=device, dtype=torch.float32)
+    w_2d_static = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, 256, device=device, dtype=torch.bfloat16) * 0.05,
+        group_size=64,
+        act_per_tensor_scale=static_scale,
+    )
+    for shape in ((256,), (2, 3, 256), (72, 256)):
+        x_t = torch.randn(*shape, device=device, dtype=torch.bfloat16)
+        ids_t, wts_t, prep_t = moe_router(x_t, w_router, top_k=4, prepare_for=w_2d_static)
+        ref_ids_t, ref_wts_t = moe_router_reference(x_t, w_router, top_k=4)
+        exp_prep_t = prepare_input(x_t, w_2d_static)
+        assert torch.equal(ids_t, ref_ids_t)
+        torch.testing.assert_close(wts_t, ref_wts_t, atol=2e-4, rtol=2e-4)
+        assert prep_t.input_scale_source is static_scale
+        assert torch.equal(prep_t.data, exp_prep_t.data)
+        assert prep_t.scale is not None
+        assert exp_prep_t.scale is not None
+        torch.testing.assert_close(prep_t.scale, exp_prep_t.scale, atol=0.0, rtol=0.0)
+
+    # 2. Strided-K (stride(1) == 2) across SIMT (M=1), TC (M=4), and BLAS (M=72).
+    w_bf16 = torch.randn(32, 128, device=device, dtype=torch.bfloat16) * 0.1
+    q_3d = ConvRotInt8Tensor.from_hp(
+        torch.randn(4, 32, 128, device=device, dtype=torch.bfloat16) * 0.05, group_size=64
+    )
+    for m in (1, 4, 72):
+        x_strided = torch.randn(m, 260, device=device, dtype=torch.bfloat16)[:, 1:257:2]
+        assert x_strided.stride(1) == 2
+        ids_s, wts_s, prep_s = moe_router(x_strided, w_bf16, top_k=4, prepare_for=q_3d)
+        exp_prep_s = prepare_input(x_strided, q_3d)
+        ref_ids_s, ref_wts_s = moe_router_reference(x_strided, w_bf16, top_k=4)
+        assert torch.equal(ids_s, ref_ids_s)
+        torch.testing.assert_close(wts_s, ref_wts_s, atol=2e-4, rtol=2e-4)
+        assert torch.equal(prep_s.data, exp_prep_s.data)
+        assert prep_s.scale is not None
+        assert exp_prep_s.scale is not None
+        torch.testing.assert_close(prep_s.scale, exp_prep_s.scale, atol=0.0, rtol=0.0)
+
+    # 3. E=2048 (Stage-2 num_warps=8, prep_block_size=2048) on BLAS (M=72) & E=2500 overflow.
+    for e_cnt, m_cnt in ((2048, 72), (2500, 4)):
+        x_lg, w_lg = _make_well_conditioned_inputs(
+            m_cnt,
+            e_cnt,
+            256,
+            input_dtype=torch.bfloat16,
+            weight_dtype=torch.bfloat16,
+            seed=1950 + e_cnt,
+            device=device,
+        )
+        q_lg = ConvRotInt8Tensor.from_hp(
+            torch.randn(2, 32, 256, device=device, dtype=torch.bfloat16) * 0.05, group_size=256
+        )
+        ids_lg, wts_lg, prep_lg = moe_router(x_lg, w_lg, top_k=8, prepare_for=q_lg)
+        exp_prep_lg = prepare_input(x_lg, q_lg)
+        ref_ids_lg, ref_wts_lg = moe_router_reference(x_lg, w_lg, top_k=8)
+        assert torch.equal(ids_lg, ref_ids_lg)
+        torch.testing.assert_close(wts_lg, ref_wts_lg, atol=2e-4, rtol=2e-4)
+        assert torch.equal(prep_lg.data, exp_prep_lg.data)
+        assert prep_lg.scale is not None
+        assert exp_prep_lg.scale is not None
+        torch.testing.assert_close(prep_lg.scale, exp_prep_lg.scale, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_prepare_for_wide_hidden_fallback() -> None:
+    """Verify hidden_size > 8192 uses the split_rotate_quantize fallback cleanly."""
+    device = torch.device("cuda")
+    torch.manual_seed(1975)
+    static_scale = torch.tensor(0.08, device=device, dtype=torch.float32)
+    w_wide = torch.randn(32, 9216, device=device, dtype=torch.bfloat16) * 0.05
+    q_wide_dyn = ConvRotInt8Tensor.from_hp(
+        torch.randn(2, 32, 9216, device=device, dtype=torch.bfloat16) * 0.05, group_size=256
+    )
+    q_wide_stat = ConvRotInt8Tensor.from_hp(
+        torch.randn(32, 9216, device=device, dtype=torch.bfloat16) * 0.05,
+        group_size=256,
+        act_per_tensor_scale=static_scale,
+    )
+    for m_wide, q_wide in ((4, q_wide_dyn), (72, q_wide_stat)):
+        x_wide = torch.randn(m_wide, 9216, device=device, dtype=torch.bfloat16)
+        ids_w, wts_w, prep_w = moe_router(x_wide, w_wide, top_k=4, prepare_for=q_wide)
+        exp_prep_w = prepare_input(x_wide, q_wide)
+        ref_ids_w, ref_wts_w = moe_router_reference(x_wide, w_wide, top_k=4)
+        assert torch.equal(ids_w, ref_ids_w)
+        torch.testing.assert_close(wts_w, ref_wts_w, atol=2e-4, rtol=2e-4)
+        assert torch.equal(prep_w.data, exp_prep_w.data)
+        assert prep_w.scale is not None
+        assert exp_prep_w.scale is not None
+        torch.testing.assert_close(prep_w.scale, exp_prep_w.scale, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_prepare_for_composes_with_moe_ffn_and_linear() -> None:
+    """Verify moe_router(..., prepare_for=) feeds ConvRotInt8/Trellis moe_ffn & linear directly."""
+    device = torch.device("cuda")
+    torch.manual_seed(2001)
+    m, num_experts, hidden_size, inter_size, top_k = 4, 8, 256, 256, 2
+    x = torch.randn(m, hidden_size, device=device, dtype=torch.bfloat16)
+    w_router = torch.randn(num_experts, hidden_size, device=device, dtype=torch.bfloat16) * 0.1
+    sw = torch.randn(1, hidden_size, device=device, dtype=torch.bfloat16) * 0.1
+    hp_gu = (
+        torch.randn(
+            num_experts + 1, inter_size * 2, hidden_size, device=device, dtype=torch.bfloat16
+        )
+        * 0.05
+    )
+    hp_dn = (
+        torch.randn(num_experts + 1, hidden_size, inter_size, device=device, dtype=torch.bfloat16)
+        * 0.05
+    )
+
+    def _make_synthetic_trellis_3d(out_features: int, in_features: int) -> ConvRotTrellisTensor:
+        num_slots = num_experts + 1
+        blocks = in_features // 256
+        bpb = 128  # 4 bits/weight * 256 / 8
+        row_offsets = (
+            torch.arange(out_features + 1, dtype=torch.int32, device=device)
+            .mul(bpb)
+            .unsqueeze(0)
+            .expand(num_slots, out_features + 1)
+            .contiguous()
+        )
+        slot_bytes = out_features * bpb * blocks
+        slot_offsets = torch.arange(num_slots, dtype=torch.int64, device=device) * slot_bytes
+        return ConvRotTrellisTensor.from_quantized(
+            torch.randint(0, 256, (num_slots * slot_bytes,), dtype=torch.uint8, device=device),
+            torch.randint(
+                1, 120, (num_slots, out_features, blocks), dtype=torch.uint8, device=device
+            ),
+            torch.full((num_slots, out_features, 1), 0.005, dtype=torch.float32, device=device),
+            row_offsets,
+            slot_offsets=slot_offsets,
+            block_size=256,
+            group_size=256,
+            logical_dtype=torch.bfloat16,
+        )
+
+    for gu_q, dn_q in (
+        (
+            ConvRotInt8Tensor.from_hp(hp_gu, group_size=256),
+            ConvRotInt8Tensor.from_hp(hp_dn, group_size=256),
+        ),
+        (
+            _make_synthetic_trellis_3d(inter_size * 2, hidden_size),
+            _make_synthetic_trellis_3d(hidden_size, inter_size),
+        ),
+    ):
+        ids_fused, wts_fused, prep_fused = moe_router(
+            x, w_router, top_k=top_k, shared_gate_weight=sw, prepare_for=gu_q
+        )
+        out_fused = moe_ffn(prep_fused, gu_q, dn_q, ids_fused, wts_fused)
+
+        ids_sep, wts_sep = moe_router(x, w_router, top_k=top_k, shared_gate_weight=sw)
+        prep_sep = prepare_input(x, gu_q)
+        out_sep = moe_ffn(prep_sep, gu_q, dn_q, ids_sep, wts_sep)
+        assert torch.equal(out_fused, out_sep)
+
+    # 2-D sibling projection via linear(prepared_x, w_2d).
+    w_2d = ConvRotInt8Tensor.from_hp(
+        torch.randn(128, hidden_size, device=device, dtype=torch.bfloat16) * 0.05, group_size=256
+    )
+    _, _, prep_2d = moe_router(x, w_router, top_k=top_k, prepare_for=w_2d)
+    assert torch.equal(linear(prep_2d, w_2d), linear(prepare_input(x, w_2d), w_2d))
+
+    # 3-D dense prepare_for owns an independent contiguous snapshot for out=x safety in moe_ffn.
+    _, _, prep_dense_3d = moe_router(x, w_router, top_k=top_k, prepare_for=hp_gu)
+    assert prep_dense_3d.format == "dense"
+    assert prep_dense_3d.scale is None
+    assert prep_dense_3d.data.is_contiguous()
+    assert prep_dense_3d.data.data_ptr() != x.data_ptr()
+    assert torch.equal(prep_dense_3d.data, x)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_prepare_for_compile_and_pdl_graph_replay() -> None:
+    """Verify dynamic fullgraph compile and rms_norm -> moe_router(prepare_for=) graph replay."""
+    device = torch.device("cuda")
+    num_experts, hidden_size, top_k = 64, 2048, 4
+    _, w = _make_well_conditioned_inputs(
+        1,
+        num_experts,
+        hidden_size,
+        input_dtype=torch.bfloat16,
+        weight_dtype=torch.bfloat16,
+        seed=2101,
+        device=device,
+    )
+    g = torch.Generator(device="cpu").manual_seed(2102)
+    sw = (torch.randn(1, hidden_size, generator=g) * (hidden_size**-0.5)).to(
+        device=device, dtype=torch.bfloat16
+    )
+    norm_w = (torch.randn(hidden_size, generator=g) * 0.2 + 1.0).to(
+        device=device, dtype=torch.bfloat16
+    )
+    q_gu = ConvRotInt8Tensor.from_hp(
+        (torch.randn(2, 32, hidden_size, generator=g) * 0.05).to(
+            device=device, dtype=torch.bfloat16
+        ),
+        group_size=256,
+    )
+
+    def compiled_fn(
+        x: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ids, wts, prep = moe_router(x, w, top_k=top_k, shared_gate_weight=sw, prepare_for=q_gu)
+        assert prep.scale is not None
+        return ids, wts, prep.data, prep.scale
+
+    compiled = torch.compile(compiled_fn, fullgraph=True, dynamic=True)
+    for m in (1, 4, 16, 64, 128):
+        xm, _ = _make_well_conditioned_inputs(
+            m,
+            num_experts,
+            hidden_size,
+            input_dtype=torch.bfloat16,
+            weight_dtype=torch.bfloat16,
+            seed=2110 + m,
+            device=device,
+        )
+        ids_c, wts_c, q_c, sc_c = compiled(xm)
+        ref_ids_c, ref_wts_c = moe_router_reference(xm, w, top_k=top_k, shared_gate_weight=sw)
+        exp_prep_c = prepare_input(xm, q_gu)
+        assert torch.equal(ids_c, ref_ids_c)
+        torch.testing.assert_close(wts_c, ref_wts_c, atol=2e-4, rtol=2e-4)
+        assert torch.equal(q_c, exp_prep_c.data)
+        assert exp_prep_c.scale is not None
+        torch.testing.assert_close(sc_c, exp_prep_c.scale, atol=0.0, rtol=0.0)
+
+    # CUDA/HIP Graph replay: rms_norm -> moe_router(..., prepare_for=q_gu) across M=1 and M=6.
+    for m in (1, 6):
+        x_buf = torch.randn(m, hidden_size, device=device, dtype=torch.bfloat16)
+
+        def chain(inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, PreparedActivation]:
+            normed = rms_norm(inp, norm_w, eps=1e-6)
+            return moe_router(normed, w, top_k=top_k, shared_gate_weight=sw, prepare_for=q_gu)
+
+        _ = chain(x_buf)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            ids_g, wts_g, prep_g = chain(x_buf)
+        torch.cuda.synchronize()
+
+        for step in range(6):
+            x_step, _ = _make_well_conditioned_inputs(
+                m,
+                num_experts,
+                hidden_size,
+                input_dtype=torch.bfloat16,
+                weight_dtype=torch.bfloat16,
+                seed=2200 + step * 13 + m,
+                device=device,
+            )
+            x_buf.copy_(x_step)
+            graph.replay()
+            torch.cuda.synchronize()
+            normed_ref = rms_norm(x_step, norm_w, eps=1e-6)
+            ref_ids_g, ref_wts_g = moe_router_reference(
+                normed_ref, w, top_k=top_k, shared_gate_weight=sw
+            )
+            exp_prep_g = prepare_input(normed_ref, q_gu)
+            assert torch.equal(ids_g, ref_ids_g)
+            torch.testing.assert_close(wts_g, ref_wts_g, atol=2e-4, rtol=2e-4)
+            assert torch.equal(prep_g.data, exp_prep_g.data)
+            assert prep_g.scale is not None
+            assert exp_prep_g.scale is not None
+            torch.testing.assert_close(prep_g.scale, exp_prep_g.scale, atol=0.0, rtol=0.0)

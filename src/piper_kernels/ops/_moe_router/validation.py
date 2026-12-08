@@ -10,7 +10,12 @@ from typing import Literal, cast
 
 import torch
 
-from piper_kernels._validation import require_strided, validate_finite_float
+from piper_kernels._validation import reject_autograd, require_strided, validate_finite_float
+from piper_kernels.weights._convrot._rotation import validate_group_size
+from piper_kernels.weights._convrot.int8._quantization import validate_activation_scale
+from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
+from piper_kernels.weights._dispatch import QuantizedWeight, is_slot_contiguous
 
 type MoERouterScoring = Literal["softmax", "sigmoid"]
 
@@ -238,10 +243,112 @@ def validate_moe_router(
     return resolved_scoring, resolved_scale, cast(int, resolved_shared)
 
 
+def validate_moe_router_convrot_prep(
+    convrot_group_size: int | torch.SymInt,
+    convrot_input_scale: torch.Tensor | None,
+    *,
+    hidden_size: int | torch.SymInt,
+    device: torch.device,
+) -> int:
+    """Validate low-level ConvRot activation preparation args for ``piper_kernels::moe_router``."""
+    if isinstance(convrot_group_size, bool) or not isinstance(
+        convrot_group_size, (int, torch.SymInt)
+    ):
+        raise TypeError(
+            "moe_router convrot_group_size must be an integer, "
+            f"got {type(convrot_group_size).__name__}"
+        )
+    if convrot_group_size == 0:
+        if convrot_input_scale is not None:
+            raise ValueError("moe_router convrot_input_scale requires convrot_group_size > 0")
+        return 0
+    resolved_group_size = validate_group_size(int(convrot_group_size))
+    if isinstance(hidden_size, torch.SymInt):
+        torch._check(
+            hidden_size % resolved_group_size == 0,
+            lambda: (
+                f"moe_router hidden_size must be divisible by convrot_group_size "
+                f"({resolved_group_size})"
+            ),
+        )
+    elif hidden_size % resolved_group_size != 0:
+        raise ValueError(
+            f"moe_router hidden_size ({hidden_size}) must be divisible by "
+            f"convrot_group_size ({resolved_group_size})"
+        )
+    if convrot_input_scale is not None:
+        validate_activation_scale(convrot_input_scale, device)
+    return resolved_group_size
+
+
+def validate_moe_router_prepare_for(
+    prepare_for: torch.Tensor,
+    *,
+    input: torch.Tensor,  # noqa: A002 - match linear/moe_ffn terminology
+) -> tuple[int, torch.Tensor | None]:
+    """Validate optional 2-D/3-D ``prepare_for`` weight and return ``(group_size, input_scale)``."""
+    if not isinstance(prepare_for, torch.Tensor):
+        raise TypeError(
+            "moe_router prepare_for must be a torch.Tensor or None, "
+            f"got {type(prepare_for).__name__}"
+        )
+    if prepare_for.ndim not in (2, 3):
+        raise ValueError(
+            "moe_router prepare_for weight must be 2-D [out, hidden_size] or "
+            f"3-D [num_slots, out, hidden_size], got {tuple(prepare_for.shape)}"
+        )
+    if prepare_for.ndim == 3 and input.ndim < 2:
+        raise ValueError(
+            "moe_router 3-D prepare_for weight requires input with at least 2 dims "
+            f"[..., hidden_size], got {tuple(input.shape)}"
+        )
+    if prepare_for.device != input.device:
+        raise ValueError(
+            f"moe_router prepare_for weight must be on {input.device}, got {prepare_for.device}"
+        )
+    if prepare_for.dtype is not input.dtype:
+        raise ValueError(
+            f"moe_router prepare_for weight dtype ({prepare_for.dtype}) "
+            f"must match input dtype ({input.dtype})"
+        )
+    _check_equal_dim(
+        prepare_for.shape[-1],
+        input.shape[-1],
+        "moe_router prepare_for weight hidden_size must match input.shape[-1]",
+    )
+    if isinstance(prepare_for, QuantizedWeight):
+        if not isinstance(prepare_for, (ConvRotInt8Tensor, ConvRotTrellisTensor)):
+            raise TypeError(
+                "moe_router prepare_for does not support quantized weight type "
+                f"{type(prepare_for).__name__}"
+            )
+        prepare_for._validate_storage_for_export()
+        if isinstance(prepare_for, ConvRotInt8Tensor):
+            reject_autograd(
+                prepare_for.scale,
+                prepare_for.act_per_tensor_scale,
+                operator="moe_router",
+            )
+            return int(prepare_for.group_size), prepare_for.act_per_tensor_scale
+        reject_autograd(
+            prepare_for.scale,
+            prepare_for.block_scales,
+            operator="moe_router",
+        )
+        return int(prepare_for.group_size), None
+    require_strided(prepare_for, name="prepare_for")
+    if prepare_for.ndim == 3 and not is_slot_contiguous(prepare_for):
+        raise ValueError("moe_router 3-D prepare_for weight must be contiguous per expert slot")
+    reject_autograd(prepare_for, operator="moe_router")
+    return 0, None
+
+
 __all__ = [
     "SUPPORTED_DTYPES",
     "SUPPORTED_SCORING",
     "MoERouterScoring",
     "validate_moe_router",
+    "validate_moe_router_convrot_prep",
+    "validate_moe_router_prepare_for",
     "validate_moe_router_scoring",
 ]

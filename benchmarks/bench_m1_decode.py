@@ -222,8 +222,26 @@ def _make_router_call(
     bias: torch.Tensor | None,
     corr: torch.Tensor | None,
     case: _RouterCase,
+    *,
+    prepare_for: torch.Tensor | None = None,
+    unfused_prepare_for: torch.Tensor | None = None,
 ) -> Callable[[], object]:
     num_shared = case.num_shared if case.num_shared > 0 else None
+    if unfused_prepare_for is not None:
+        return lambda: (
+            moe_router(
+                x,
+                w,
+                top_k=case.top_k,
+                bias=bias,
+                scoring=case.scoring,
+                renormalize=True,
+                correction_bias=corr,
+                num_shared_experts=num_shared,
+                shared_gate_weight=sw,
+            ),
+            prepare_input(x, unfused_prepare_for),
+        )
     return lambda: moe_router(
         x,
         w,
@@ -234,6 +252,7 @@ def _make_router_call(
         correction_bias=corr,
         num_shared_experts=num_shared,
         shared_gate_weight=sw,
+        prepare_for=prepare_for,
     )
 
 
@@ -245,18 +264,26 @@ def _bench_moe_router(
     cold: bool,
     cache_mult: float,
     iters: int,
+    with_prepare_for: bool = False,
 ) -> None:
     llc_bytes = _last_level_cache_bytes(device)
     target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
     mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
+    tag = "moe_router + prepare_for" if with_prepare_for else "moe_router"
     print(
-        f"\n=== moe_router M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
+        f"\n=== {tag} M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
         f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
     )
-    print(
-        f"{'Workload':44s} {'Pool':>4s} {'Bytes/call':>10s} "
-        f"{'us':>8s} {'GB/s':>8s}  {'Launched kernels'}"
-    )
+    if with_prepare_for:
+        print(
+            f"{'Workload':44s} {'Pool':>4s} {'Unfused':>8s} {'Fused':>8s} {'Speedup':>8s}  "
+            f"{'Fused launched kernels'}"
+        )
+    else:
+        print(
+            f"{'Workload':44s} {'Pool':>4s} {'Bytes/call':>10s} "
+            f"{'us':>8s} {'GB/s':>8s}  {'Launched kernels'}"
+        )
 
     for case in _ROUTER_CASES:
         sg_rows = case.num_shared if case.has_shared_gate else 0
@@ -295,6 +322,14 @@ def _bench_moe_router(
             if case.has_corr
             else None
         )
+        prep_weight = (
+            ConvRotInt8Tensor.from_hp(
+                torch.randn(1, 256, case.hidden_size, device=device, dtype=case.x_dtype) * 0.05,
+                group_size=256,
+            )
+            if with_prepare_for
+            else None
+        )
 
         fns = [
             _make_router_call(
@@ -304,6 +339,7 @@ def _bench_moe_router(
                 bias,
                 corr,
                 case,
+                prepare_for=prep_weight,
             )
             for idx in range(pool_size)
         ]
@@ -317,13 +353,36 @@ def _bench_moe_router(
             _stabilize_gpu_clocks(device)
             us = _bench_pool_us(fns, warmup=4, iters=iters, cudagraph=cudagraph)
 
-        bw_gbs = total_bytes / (us * 1e-6) / 1e9
-        kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
-        print(
-            f"{case.label:44s} {pool_size:4d} {total_bytes / _MIB:8.2f}MB "
-            f"{us:8.2f} {bw_gbs:8.1f}  {kernel_summary}"
-        )
-        del w_pool, sw_pool, fns
+            if with_prepare_for and prep_weight is not None:
+                unfused_fns = [
+                    _make_router_call(
+                        x,
+                        w_pool[idx if cold else 0],
+                        None if sw_pool is None else sw_pool[idx if cold else 0],
+                        bias,
+                        corr,
+                        case,
+                        unfused_prepare_for=prep_weight,
+                    )
+                    for idx in range(pool_size)
+                ]
+                unfused_fns[0]()
+                torch.cuda.synchronize()
+                us_unfused = _bench_pool_us(unfused_fns, warmup=4, iters=iters, cudagraph=cudagraph)
+                kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
+                print(
+                    f"{case.label:44s} {pool_size:4d} {us_unfused:8.2f} {us:8.2f} "
+                    f"{us_unfused / us:7.2f}x  {kernel_summary}"
+                )
+                del unfused_fns
+            else:
+                bw_gbs = total_bytes / (us * 1e-6) / 1e9
+                kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
+                print(
+                    f"{case.label:44s} {pool_size:4d} {total_bytes / _MIB:8.2f}MB "
+                    f"{us:8.2f} {bw_gbs:8.1f}  {kernel_summary}"
+                )
+        del w_pool, sw_pool, fns, prep_weight
 
 
 @dataclass(frozen=True, slots=True)
@@ -1660,6 +1719,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=(
             "all",
             "moe_router",
+            "moe_router_prep",
             "moe_trellis",
             "prepare_input",
             "linear_trellis",
@@ -1701,6 +1761,16 @@ def main(argv: list[str] | None = None) -> int:
                 cold=not args.warm,
                 cache_mult=args.cache_mult,
                 iters=args.iters,
+            )
+        if args.op == "moe_router_prep":
+            _bench_moe_router(
+                device,
+                tokens=tokens,
+                cudagraph=args.cudagraph,
+                cold=not args.warm,
+                cache_mult=args.cache_mult,
+                iters=args.iters,
+                with_prepare_for=True,
             )
         if args.op in ("all", "moe_trellis"):
             _bench_moe_trellis(

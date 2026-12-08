@@ -15,8 +15,8 @@ to hardware 32-lane warp/wave lanes.
 """
 
 # Triton's constexpr annotations reject the Python literals its JIT accepts, and
-# its inline-asm helpers lack complete type stubs.
-# pyright: reportArgumentType=false, reportCallIssue=false, reportInvalidTypeForm=false
+# its inline-asm / tl.static_range helpers lack complete type stubs.
+# pyright: reportArgumentType=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportInvalidTypeForm=false
 
 from __future__ import annotations
 
@@ -32,11 +32,14 @@ from ._amd.warp32 import (
 )
 from ._nvidia.warp32 import dp4a_s32_nvidia, pack4_i8_u32_nvidia, shfl_bfly4_f32
 from .amd_compiler_workarounds import lds_only_fence_options
+from .primitives import int8_scale_from_max, normalize_for_int8, round_to_int8
 from .targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
 _WARP32_GROUP_SIZES = (16, 64, 256)
 _WARP32_BLOCK_ELEMS = 256
 _MAX_WARP32_BLOCK_ELEMS = 4096
+_MAX_WARP32_ROW_CHUNKS = 8
+_MAX_WARP32_ROW_WIDTH = 8192
 
 
 @triton.jit
@@ -314,6 +317,181 @@ def rotate_hadamard_warp32_strided(
     return v0, v1, v2, v3, v4, v5, v6, v7
 
 
+@triton.jit
+def _load_rot_chunk_warp32(
+    x_row_ptr,
+    chunk_idx: tl.constexpr,
+    hidden_size,
+    stride_xk,
+    group_size: tl.constexpr,
+    block_size: tl.constexpr,
+    normalize: tl.constexpr,
+    k_contiguous: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+):
+    """Load one masked ``block_size`` chunk of ``x[row]`` and apply warp32 ConvRot H4."""
+    k_idx = chunk_idx * block_size + tl.arange(0, block_size)
+    k_off = k_idx if k_contiguous else k_idx.to(tl.int64) * stride_xk
+    vals = tl.load(x_row_ptr + k_off, mask=k_idx < hidden_size, other=0.0).to(tl.float32)
+    return rotate_hadamard_warp32(vals, block_size, group_size, normalize, accelerator_backend)
+
+
+@triton.jit
+def _store_quant_chunk_warp32(
+    q_row_ptr,
+    chunk_idx: tl.constexpr,
+    hidden_size,
+    rot,
+    scale,
+    block_size: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+):
+    """Quantize one rotated ``block_size`` chunk to INT8 and store to ``q_row_ptr``."""
+    k_idx = chunk_idx * block_size + tl.arange(0, block_size)
+    tl.store(
+        q_row_ptr + k_idx,
+        round_to_int8(normalize_for_int8(rot, scale), accelerator_backend),
+        mask=k_idx < hidden_size,
+    )
+
+
+@triton.jit
+def _quant_chunks_warp32_rec(
+    x_row_ptr,
+    q_row_ptr,
+    hidden_size,
+    stride_xk,
+    row_max,
+    chunk_idx: tl.constexpr,
+    num_chunks: tl.constexpr,
+    group_size: tl.constexpr,
+    inv_sqrt_group: tl.constexpr,
+    block_size: tl.constexpr,
+    k_contiguous: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+):
+    """Recursively rotate ``num_chunks`` in registers, compute row scale, and store INT8."""
+    rot = _load_rot_chunk_warp32(
+        x_row_ptr,
+        chunk_idx,
+        hidden_size,
+        stride_xk,
+        group_size=group_size,
+        block_size=block_size,
+        normalize=False,
+        k_contiguous=k_contiguous,
+        accelerator_backend=accelerator_backend,
+    )
+    row_max = tl.maximum(row_max, tl.max(tl.abs(rot), axis=0))
+    if chunk_idx + 1 < num_chunks:
+        q_scale = _quant_chunks_warp32_rec(
+            x_row_ptr,
+            q_row_ptr,
+            hidden_size,
+            stride_xk,
+            row_max,
+            chunk_idx + 1,
+            num_chunks,
+            group_size,
+            inv_sqrt_group,
+            block_size,
+            k_contiguous,
+            accelerator_backend,
+        )
+    else:
+        q_scale = tl.maximum(
+            int8_scale_from_max(row_max, accelerator_backend == "hip"),
+            1e-30 / inv_sqrt_group,
+        )
+    _store_quant_chunk_warp32(
+        q_row_ptr,
+        chunk_idx,
+        hidden_size,
+        rot,
+        q_scale,
+        block_size=block_size,
+        accelerator_backend=accelerator_backend,
+    )
+    return q_scale
+
+
+@triton.jit
+def convrot_quantize_row_warp32(
+    x_ptr,
+    q_ptr,
+    scale_ptr,
+    static_scale_ptr,
+    row,
+    hidden_size,
+    stride_xm,
+    stride_xk,
+    group_size: tl.constexpr,
+    block_size: tl.constexpr,
+    num_chunks: tl.constexpr,
+    has_static_scale: tl.constexpr,
+    k_contiguous: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+):
+    """Rotate and quantize one global row ``[hidden_size]`` in a single warp32 register pass.
+
+    Bit-exact with ``prepare_input`` (0 B rotation LDS, zero runtime loops). Precondition:
+    launched with ``num_warps == block_size // 256`` and ``1 <= num_chunks <= 8`` covering
+    ``hidden_size <= num_chunks * block_size`` (validated via :func:`warp32_row_chunks`).
+    """
+    tl.static_assert(
+        1 <= num_chunks <= 8,
+        "convrot_quantize_row_warp32 requires 1 <= num_chunks <= 8",
+    )
+    inv_sqrt_group: tl.constexpr = (
+        tl.constexpr(0.25)
+        if group_size == 16
+        else (tl.constexpr(0.125) if group_size == 64 else tl.constexpr(0.0625))
+    )
+    x_row_ptr = x_ptr + row * stride_xm
+    q_row_ptr = q_ptr + row * tl.cast(hidden_size, tl.int64)
+    if has_static_scale:
+        scale = tl.load(static_scale_ptr).to(tl.float32)
+        for chunk_idx in tl.static_range(0, num_chunks):
+            rot = _load_rot_chunk_warp32(
+                x_row_ptr,
+                chunk_idx,
+                hidden_size,
+                stride_xk,
+                group_size=group_size,
+                block_size=block_size,
+                normalize=True,
+                k_contiguous=k_contiguous,
+                accelerator_backend=accelerator_backend,
+            )
+            _store_quant_chunk_warp32(
+                q_row_ptr,
+                chunk_idx,
+                hidden_size,
+                rot,
+                scale,
+                block_size=block_size,
+                accelerator_backend=accelerator_backend,
+            )
+        tl.store(scale_ptr + row, scale)
+        return
+
+    q_scale = _quant_chunks_warp32_rec(
+        x_row_ptr,
+        q_row_ptr,
+        hidden_size,
+        stride_xk,
+        tl.full((), 0.0, dtype=tl.float32),
+        0,
+        num_chunks,
+        group_size,
+        inv_sqrt_group,
+        block_size,
+        k_contiguous,
+        accelerator_backend,
+    )
+    tl.store(scale_ptr + row, q_scale * inv_sqrt_group)
+
+
 def supports_warp32_rotation(
     target: AcceleratorTarget,
     block_size: int,
@@ -329,6 +507,25 @@ def supports_warp32_rotation(
         and _WARP32_BLOCK_ELEMS <= block_size <= _MAX_WARP32_BLOCK_ELEMS
         and (block_size & (block_size - 1)) == 0
     )
+
+
+def warp32_row_chunks(
+    target: AcceleratorTarget,
+    hidden_size: int,
+    num_warps: int,
+    group_size: int,
+) -> int:
+    """Return single-pass chunk count ``1..8`` for :func:`convrot_quantize_row_warp32`, or ``0``."""
+    block_size = num_warps * _WARP32_BLOCK_ELEMS
+    if (
+        group_size <= 0
+        or hidden_size <= 0
+        or hidden_size > _MAX_WARP32_ROW_WIDTH
+        or not supports_warp32_rotation(target, block_size, group_size)
+    ):
+        return 0
+    chunks = (hidden_size + block_size - 1) // block_size
+    return chunks if chunks <= _MAX_WARP32_ROW_CHUNKS else 0
 
 
 def warp32_num_warps(block_size: int) -> int:
@@ -367,6 +564,7 @@ def warp32_launch_config(
 
 
 __all__ = [
+    "convrot_quantize_row_warp32",
     "dot4_i8_s32",
     "pack4_i8_u32",
     "rdna4_wave32_grid_x",
@@ -376,5 +574,6 @@ __all__ = [
     "supports_warp32_rotation",
     "warp32_launch_config",
     "warp32_num_warps",
+    "warp32_row_chunks",
     "warp_bfly4_f32",
 ]

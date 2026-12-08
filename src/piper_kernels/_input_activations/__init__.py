@@ -63,6 +63,20 @@ def input_activation_width(activation_fn: str | None) -> int:
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedActivation:
+    """Reusable prepared activation snapshot shared across linear, FFN, MoE, and attention ops."""
+
+    format: Literal["dense", "convrot_int8"]
+    data: torch.Tensor
+    logical_dtype: torch.dtype
+    leading_shape: tuple[int | torch.SymInt, ...]
+    in_features: int | torch.SymInt
+    scale: torch.Tensor | None = None
+    group_size: int = 0
+    input_scale_source: torch.Tensor | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ActivationSpec:
     """Normalized activation configuration shared across linear, FFN, and MoE."""
 
@@ -248,6 +262,7 @@ __all__ = [
     "GELU_TANH_SCALE_COEFFICIENT",
     "ActivationSpec",
     "InputActivation",
+    "PreparedActivation",
     "apply_activation_spec",
     "apply_input_activation",
     "input_activation_width",

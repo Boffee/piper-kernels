@@ -33,9 +33,19 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait, splitk_tile_bounds
+from piper_kernels._triton.primitives import (
+    gdc_launch_dependents,
+    gdc_wait,
+    splitk_tile_bounds,
+)
 from piper_kernels._triton.runtime import device_context, device_sm_count
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.warp32 import (
+    convrot_quantize_row_warp32,
+    rdna4_wave32_grid_x,
+    warp32_row_chunks,
+)
+from piper_kernels.weights._convrot.int8.triton import split_rotate_quantize_input
 
 from .policy import (
     select_moe_router_splitk_schedule,
@@ -268,13 +278,56 @@ def _tc_k_step(
 
 
 @triton.jit
+def _stage1_prep_row(
+    x_ptr,
+    q_ptr,
+    scale_ptr,
+    static_scale_ptr,
+    row,
+    hidden_size,
+    stride_xm,
+    stride_xk,
+    group_size: tl.constexpr,
+    prep_block_size: tl.constexpr,
+    prep_chunks: tl.constexpr,
+    has_static_scale: tl.constexpr,
+    k_contiguous: tl.constexpr,
+    use_pdl: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+):
+    """Run one Stage-1 piggybacked ConvRot INT8 prep CTA with PDL wait/signal framing."""
+    gdc_wait(use_pdl)
+    convrot_quantize_row_warp32(
+        x_ptr,
+        q_ptr,
+        scale_ptr,
+        static_scale_ptr,
+        row,
+        hidden_size,
+        stride_xm,
+        stride_xk,
+        group_size=group_size,
+        block_size=prep_block_size,
+        num_chunks=prep_chunks,
+        has_static_scale=has_static_scale,
+        k_contiguous=k_contiguous,
+        accelerator_backend=accelerator_backend,
+    )
+    gdc_launch_dependents(use_pdl)
+
+
+@triton.jit
 def _moe_router_splitk_tc_kernel(
     x_ptr,
     w_ptr,
     partials_ptr,
+    q_ptr,
+    scale_ptr,
+    static_scale_ptr,
     rows,
     num_experts,
     hidden_size,
+    num_e_tiles,
     stride_xm,
     stride_xk,
     stride_we,
@@ -286,11 +339,43 @@ def _moe_router_splitk_tc_kernel(
     k_contiguous: tl.constexpr,
     k_aligned: tl.constexpr,
     use_pdl: tl.constexpr,
+    group_size: tl.constexpr,
+    prep_block_size: tl.constexpr,
+    prep_chunks: tl.constexpr,
+    has_static_scale: tl.constexpr,
+    accelerator_backend: tl.constexpr,
 ):
-    """Stage-1 routed-only Split-K TC/WMMA router logit projection."""
-    pid_n = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    pid_m = tl.program_id(2)
+    """Stage-1 routed-only Split-K TC/WMMA projection with optional piggybacked ConvRot prep."""
+    if prep_chunks > 0:
+        pid = tl.program_id(0)
+        if pid < rows:
+            _stage1_prep_row(
+                x_ptr,
+                q_ptr,
+                scale_ptr,
+                static_scale_ptr,
+                pid.to(tl.int64),
+                hidden_size,
+                stride_xm,
+                stride_xk,
+                group_size=group_size,
+                prep_block_size=prep_block_size,
+                prep_chunks=prep_chunks,
+                has_static_scale=has_static_scale,
+                k_contiguous=k_contiguous,
+                use_pdl=use_pdl,
+                accelerator_backend=accelerator_backend,
+            )
+            return
+        gpid = pid - rows
+        pid_n = gpid % num_e_tiles
+        rem = gpid // num_e_tiles
+        pid_k = rem % split_k
+        pid_m = rem // split_k
+    else:
+        pid_n = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        pid_m = tl.program_id(2)
 
     offs_m = pid_m * block_m + tl.arange(0, block_m)
     mask_m = offs_m < rows
@@ -354,6 +439,41 @@ def _moe_router_splitk_tc_kernel(
 
 
 @triton.jit
+def _simt_k_step(
+    x_row_ptrs,
+    w_row_ptr,
+    acc,
+    kt,
+    mask_m,
+    hidden_size,
+    stride_xk,
+    stride_wk,
+    block_k: tl.constexpr,
+    k_contiguous: tl.constexpr,
+    k_aligned: tl.constexpr,
+    wait_pdl: tl.constexpr,
+):
+    """Accumulate one exact-FP32 SIMT K-tile, prefetching weights before optional PDL wait."""
+    offs_k = kt * block_k + tl.arange(0, block_k)
+    k_i64 = offs_k.to(tl.int64)
+    k_w = k_i64 if k_contiguous else k_i64 * stride_wk
+    if k_aligned:
+        w_vec = tl.load(w_row_ptr + k_w, eviction_policy="evict_first").to(tl.float32)
+    else:
+        w_vec = tl.load(
+            w_row_ptr + k_w,
+            mask=offs_k < hidden_size,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+    gdc_wait(wait_pdl)
+    k_x = k_i64 if k_contiguous else k_i64 * stride_xk
+    x_mask = mask_m[:, None] if k_aligned else (mask_m[:, None] & (offs_k < hidden_size)[None, :])
+    x_tile = tl.load(x_row_ptrs + k_x[None, :], mask=x_mask, other=0.0).to(tl.float32)
+    return acc + tl.sum(x_tile * w_vec[None, :], axis=1)
+
+
+@triton.jit
 def _simt_k_slice(
     x_ptr,
     w_row_ptr,
@@ -368,31 +488,44 @@ def _simt_k_slice(
     block_m: tl.constexpr,
     block_k: tl.constexpr,
     k_contiguous: tl.constexpr,
+    k_aligned: tl.constexpr,
     use_pdl: tl.constexpr,
 ):
     """Accumulate exact FP32 dot product for one weight row across ``block_m`` tokens."""
     acc = tl.zeros((block_m,), dtype=tl.float32)
     x_row_ptrs = x_ptr + offs_m[:, None].to(tl.int64) * stride_xm
-    for kt in range(k_tile_start, k_tile_end):
-        offs_k = kt * block_k + tl.arange(0, block_k)
-        mask_k = offs_k < hidden_size
-        k_i64 = offs_k.to(tl.int64)
-        k_w = k_i64 if k_contiguous else k_i64 * stride_wk
-        w_vec = tl.load(
-            w_row_ptr + k_w,
-            mask=mask_k,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        if use_pdl and kt == k_tile_start:
-            gdc_wait(True)
-        k_x = k_i64 if k_contiguous else k_i64 * stride_xk
-        x_tile = tl.load(
-            x_row_ptrs + k_x[None, :],
-            mask=mask_m[:, None] & mask_k[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        acc += tl.sum(x_tile * w_vec[None, :], axis=1)
+    loop_start = k_tile_start
+    if use_pdl and k_tile_start < k_tile_end:
+        acc = _simt_k_step(
+            x_row_ptrs,
+            w_row_ptr,
+            acc,
+            k_tile_start,
+            mask_m,
+            hidden_size,
+            stride_xk,
+            stride_wk,
+            block_k=block_k,
+            k_contiguous=k_contiguous,
+            k_aligned=k_aligned,
+            wait_pdl=True,
+        )
+        loop_start = k_tile_start + 1
+    for kt in range(loop_start, k_tile_end):
+        acc = _simt_k_step(
+            x_row_ptrs,
+            w_row_ptr,
+            acc,
+            kt,
+            mask_m,
+            hidden_size,
+            stride_xk,
+            stride_wk,
+            block_k=block_k,
+            k_contiguous=k_contiguous,
+            k_aligned=k_aligned,
+            wait_pdl=False,
+        )
     return acc
 
 
@@ -402,6 +535,9 @@ def _moe_router_splitk_simt_kernel(
     w_ptr,
     sw_ptr,
     partials_ptr,
+    q_ptr,
+    scale_ptr,
+    static_scale_ptr,
     rows,
     num_experts,
     total_cols,
@@ -417,12 +553,45 @@ def _moe_router_splitk_simt_kernel(
     block_k: tl.constexpr,
     has_shared_gate: tl.constexpr,
     k_contiguous: tl.constexpr,
+    k_aligned: tl.constexpr,
     use_pdl: tl.constexpr,
+    group_size: tl.constexpr,
+    prep_block_size: tl.constexpr,
+    prep_chunks: tl.constexpr,
+    has_static_scale: tl.constexpr,
+    accelerator_backend: tl.constexpr,
 ):
-    """Stage-1 exact FP32 Split-K SIMT router (and optional shared-gate) projection."""
-    e_idx = tl.program_id(0).to(tl.int64)
-    pid_k = tl.program_id(1)
-    pid_m = tl.program_id(2)
+    """Stage-1 exact FP32 Split-K SIMT projection with optional piggybacked ConvRot prep."""
+    if prep_chunks > 0:
+        pid = tl.program_id(0)
+        if pid < rows:
+            _stage1_prep_row(
+                x_ptr,
+                q_ptr,
+                scale_ptr,
+                static_scale_ptr,
+                pid.to(tl.int64),
+                hidden_size,
+                stride_xm,
+                stride_xk,
+                group_size=group_size,
+                prep_block_size=prep_block_size,
+                prep_chunks=prep_chunks,
+                has_static_scale=has_static_scale,
+                k_contiguous=k_contiguous,
+                use_pdl=use_pdl,
+                accelerator_backend=accelerator_backend,
+            )
+            return
+        gpid = pid - rows
+        e_idx = tl.cast(gpid % total_cols, tl.int64)
+        rem = gpid // total_cols
+        pid_k = rem % split_k
+        pid_m = rem // split_k
+    else:
+        e_idx = tl.program_id(0).to(tl.int64)
+        pid_k = tl.program_id(1)
+        pid_m = tl.program_id(2)
 
     offs_m = pid_m * block_m + tl.arange(0, block_m)
     mask_m = offs_m < rows
@@ -445,6 +614,7 @@ def _moe_router_splitk_simt_kernel(
             block_m=block_m,
             block_k=block_k,
             k_contiguous=k_contiguous,
+            k_aligned=k_aligned,
             use_pdl=use_pdl,
         )
     else:
@@ -462,6 +632,7 @@ def _moe_router_splitk_simt_kernel(
             block_m=block_m,
             block_k=block_k,
             k_contiguous=k_contiguous,
+            k_aligned=k_aligned,
             use_pdl=use_pdl,
         )
 
@@ -483,6 +654,9 @@ def _moe_router_reduce_topk_kernel(
     corr_ptr,
     ids_ptr,
     weights_ptr,
+    q_ptr,
+    scale_ptr,
+    static_scale_ptr,
     rows,
     num_experts,
     hidden_size,
@@ -509,8 +683,13 @@ def _moe_router_reduce_topk_kernel(
     sg_mode: tl.constexpr,
     sg_k_contiguous: tl.constexpr,
     use_pdl: tl.constexpr,
+    group_size: tl.constexpr,
+    prep_block_size: tl.constexpr,
+    prep_chunks: tl.constexpr,
+    has_static_scale: tl.constexpr,
+    accelerator_backend: tl.constexpr,
 ):
-    """Stage-2 fused Split-K reduction, FP32 scoring, ``tl.topk``, and shared-expert append."""
+    """Stage-2 fused Split-K reduction, FP32 scoring, ``tl.topk``, shared experts, and prep."""
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
@@ -518,12 +697,10 @@ def _moe_router_reduce_topk_kernel(
     stride_psk = tl.cast(num_experts + num_shared_gates if sg_mode == 1 else num_experts, tl.int64)
     row_out_off = row * tl.cast(top_k + num_shared_experts, tl.int64)
     row_partials_ptr = partials_ptr + row * (split_k * stride_psk)
-    row_ids_ptr = ids_ptr + row_out_off
-    row_weights_ptr = weights_ptr + row_out_off
+    row_ids_ptr, row_weights_ptr = ids_ptr + row_out_off, weights_ptr + row_out_off
 
     offs_e = tl.arange(0, block_e)
-    offs_e_i64 = offs_e.to(tl.int64)
-    mask_e = offs_e < num_experts
+    offs_e_i64, mask_e = offs_e.to(tl.int64), offs_e < num_experts
     offs_k_out = tl.arange(0, block_k_out)
     mask_k_out = offs_k_out < top_k
 
@@ -545,8 +722,7 @@ def _moe_router_reduce_topk_kernel(
         )
     z = tl.where(mask_e, z, -float("inf"))
 
-    z_max = tl.full((), 0.0, dtype=tl.float32)
-    sum_exp = tl.full((), 1.0, dtype=tl.float32)
+    z_max, sum_exp = tl.full((), 0.0, dtype=tl.float32), tl.full((), 1.0, dtype=tl.float32)
     if has_corr:
         corr_vec = tl.load(corr_ptr + offs_e_i64 * stride_c, mask=mask_e, other=0.0).to(tl.float32)
         if is_sigmoid:
@@ -588,7 +764,7 @@ def _moe_router_reduce_topk_kernel(
     tl.store(row_ids_ptr + offs_k_out.to(tl.int64), out_ids, mask=mask_k_out)
     tl.store(row_weights_ptr + offs_k_out.to(tl.int64), out_vals, mask=mask_k_out)
 
-    # All block_e registers are now dead; compute/store shared experts with 0 register spills.
+    # All block_e registers are now dead; run shared-expert & ConvRot prep with 0 register spills.
     if has_shared:
         _store_shared_experts(
             row_partials_ptr,
@@ -613,6 +789,23 @@ def _moe_router_reduce_topk_kernel(
             sg_mode=sg_mode,
             sg_k_contiguous=sg_k_contiguous,
         )
+    if prep_chunks > 0:
+        convrot_quantize_row_warp32(
+            x_ptr,
+            q_ptr,
+            scale_ptr,
+            static_scale_ptr,
+            row,
+            hidden_size,
+            stride_xm,
+            stride_xk,
+            group_size=group_size,
+            block_size=prep_block_size,
+            num_chunks=prep_chunks,
+            has_static_scale=has_static_scale,
+            k_contiguous=sg_k_contiguous,
+            accelerator_backend=accelerator_backend,
+        )
 
 
 def _flatten_input_2d(tensor: torch.Tensor) -> torch.Tensor:
@@ -621,6 +814,52 @@ def _flatten_input_2d(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.ndim == 2:
         return tensor
     return tensor.reshape(-1, tensor.shape[-1])
+
+
+def _prep_launch_args(
+    partials: torch.Tensor,
+    *,
+    prep_qdata: torch.Tensor | None,
+    prep_scale: torch.Tensor | None,
+    convrot_group_size: int,
+    convrot_input_scale: torch.Tensor | None,
+    hidden_size: int,
+    num_warps: int,
+    target: AcceleratorTarget,
+) -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, object]]:
+    """Resolve ``(prep_chunks, q_arg, sc_arg, st_arg, kwargs)`` for L0 warp32 row prep."""
+    prep_chunks = (
+        warp32_row_chunks(target, hidden_size, num_warps, convrot_group_size)
+        if (prep_qdata is not None and prep_scale is not None)
+        else 0
+    )
+    if prep_chunks == 0 or prep_qdata is None or prep_scale is None:
+        return (
+            0,
+            partials,
+            partials,
+            partials,
+            {
+                "group_size": 256,
+                "prep_block_size": 1024,
+                "prep_chunks": 0,
+                "has_static_scale": False,
+                "accelerator_backend": "cuda",
+            },
+        )
+    return (
+        prep_chunks,
+        prep_qdata,
+        prep_scale,
+        prep_scale if convrot_input_scale is None else convrot_input_scale,
+        {
+            "group_size": convrot_group_size,
+            "prep_block_size": num_warps * 256,
+            "prep_chunks": prep_chunks,
+            "has_static_scale": convrot_input_scale is not None,
+            "accelerator_backend": target.backend,
+        },
+    )
 
 
 def _project_logits_blas(
@@ -653,7 +892,12 @@ def _launch_router_stage2_topk(
     scaling_factor: float,
     use_pdl: bool,
     fence_opts: dict[str, object],
-) -> tuple[torch.Tensor, torch.Tensor]:
+    target: AcceleratorTarget,
+    prep_qdata: torch.Tensor | None = None,
+    prep_scale: torch.Tensor | None = None,
+    convrot_group_size: int = 0,
+    convrot_input_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
     """Launch Stage-2 reduction + ``tl.topk`` over contiguous ``(rows, split_k, cols)`` partials."""
     rows, split_k, _ = partials.shape
     hidden_size = x_2d.shape[1]
@@ -672,29 +916,44 @@ def _launch_router_stage2_topk(
     else:
         sg_mode = _SG_MODE_FUSED
 
+    prep_chunks, q_arg, sc_arg, st_arg, prep_kwargs = _prep_launch_args(
+        partials,
+        prep_qdata=prep_qdata,
+        prep_scale=prep_scale,
+        convrot_group_size=convrot_group_size,
+        convrot_input_scale=convrot_input_scale,
+        hidden_size=hidden_size,
+        num_warps=sched.num_warps,
+        target=target,
+    )
+    need_x = sg_mode == _SG_MODE_FUSED or prep_chunks > 0
+    x_arg = x_2d if need_x else partials
+    stride_xm, stride_xk = (x_2d.stride(0), x_2d.stride(1)) if need_x else (0, 0)
     if sg_mode == _SG_MODE_FUSED and shared_gate_weight is not None:
-        x_arg = x_2d
         sw_arg = shared_gate_weight
-        stride_xm, stride_xk = x_2d.stride(0), x_2d.stride(1)
         stride_swe, stride_swk = shared_gate_weight.stride(0), shared_gate_weight.stride(1)
-        sg_k_contiguous = stride_xk == 1 and stride_swk == 1
         block_sg_k = min(1024, max(64, triton.next_power_of_2(hidden_size)))
     else:
-        # Pass partials (fp32) as unused placeholders so sg_mode != 2 avoids extra JIT variants.
-        x_arg = partials
         sw_arg = partials
-        stride_xm = stride_xk = stride_swe = stride_swk = 0
-        sg_k_contiguous = True
+        stride_swe = stride_swk = 0
         block_sg_k = 64
+    sg_k_contiguous = (
+        (stride_xk == 1 and (sg_mode != _SG_MODE_FUSED or stride_swk == 1)) if need_x else True
+    )
 
     bias_arg = partials if bias is None else bias
     corr_arg = partials if correction_bias is None else correction_bias
     stride_b = 0 if bias is None else bias.stride(0)
     stride_c = 0 if correction_bias is None else correction_bias.stride(0)
     pdl_opts = {"launch_pdl": True} if use_pdl else {}
+    grid_x = (
+        rdna4_wave32_grid_x(rows, sched.num_warps)
+        if (prep_chunks > 0 and target.is_hip_architecture(*GFX120X_ARCHITECTURES))
+        else rows
+    )
 
     with device_context(device):
-        _moe_router_reduce_topk_kernel[(rows,)](
+        _moe_router_reduce_topk_kernel[(grid_x,)](
             partials,
             x_arg,
             sw_arg,
@@ -702,6 +961,9 @@ def _launch_router_stage2_topk(
             corr_arg,
             topk_ids,
             topk_weights,
+            q_arg,
+            sc_arg,
+            st_arg,
             rows,
             num_experts,
             hidden_size,
@@ -728,11 +990,12 @@ def _launch_router_stage2_topk(
             sg_mode=sg_mode,
             sg_k_contiguous=sg_k_contiguous,
             use_pdl=use_pdl,
+            **prep_kwargs,
             num_warps=sched.num_warps,  # pyright: ignore[reportCallIssue]
             **pdl_opts,
             **fence_opts,
         )
-    return topk_ids, topk_weights
+    return topk_ids, topk_weights, prep_chunks > 0
 
 
 def _launch_router_splitk(
@@ -750,7 +1013,11 @@ def _launch_router_splitk(
     num_shared_experts: int,
     shared_gate_weight: torch.Tensor | None,
     fence_opts: dict[str, object],
-) -> tuple[torch.Tensor, torch.Tensor]:
+    prep_qdata: torch.Tensor | None = None,
+    prep_scale: torch.Tensor | None = None,
+    convrot_group_size: int = 0,
+    convrot_input_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
     """Launch 2-stage Split-K TC/WMMA or SIMT projection + fused Stage-2 reduction & top-k."""
     device = x_2d.device
     rows, hidden_size = x_2d.shape
@@ -775,24 +1042,41 @@ def _launch_router_splitk(
     )
     use_pdl = target.supports_pdl
     pdl_opts = {"launch_pdl": True} if use_pdl else {}
+    total_cols = num_experts if sched.mode == "tc" else num_experts + num_shared_gates
+    partials = torch.empty((rows, sched.split_k, total_cols), dtype=torch.float32, device=device)
+    prep_chunks, q_arg, sc_arg, st_arg, prep_kwargs = _prep_launch_args(
+        partials,
+        prep_qdata=prep_qdata,
+        prep_scale=prep_scale,
+        convrot_group_size=convrot_group_size,
+        convrot_input_scale=convrot_input_scale,
+        hidden_size=hidden_size,
+        num_warps=sched.num_warps,
+        target=target,
+    )
+    num_m_tiles = triton.cdiv(rows, sched.block_m)
+    k_aligned = hidden_size % sched.block_k == 0
+
     if sched.mode == "tc":
-        partials = torch.empty(
-            (rows, sched.split_k, num_experts), dtype=torch.float32, device=device
-        )
         k_contiguous = x_2d.stride(1) == 1 and weight.stride(1) == 1
+        num_e_tiles = triton.cdiv(num_experts, sched.block_n)
         grid = (
-            triton.cdiv(num_experts, sched.block_n),
-            sched.split_k,
-            triton.cdiv(rows, sched.block_m),
+            (num_e_tiles * sched.split_k * num_m_tiles + rows,)
+            if prep_chunks > 0
+            else (num_e_tiles, sched.split_k, num_m_tiles)
         )
         with device_context(device):
             _moe_router_splitk_tc_kernel[grid](
                 x_2d,
                 weight,
                 partials,
+                q_arg,
+                sc_arg,
+                st_arg,
                 rows,
                 num_experts,
                 hidden_size,
+                num_e_tiles,
                 x_2d.stride(0),
                 x_2d.stride(1),
                 weight.stride(0),
@@ -802,18 +1086,15 @@ def _launch_router_splitk(
                 block_n=sched.block_n,
                 block_k=sched.block_k,
                 k_contiguous=k_contiguous,
-                k_aligned=(hidden_size % sched.block_k == 0),
+                k_aligned=k_aligned,
                 use_pdl=use_pdl,
+                **prep_kwargs,
                 num_warps=sched.num_warps,  # pyright: ignore[reportCallIssue]
                 num_stages=sched.num_stages,  # pyright: ignore[reportCallIssue]
                 **pdl_opts,
                 **fence_opts,
             )
     else:
-        total_cols = num_experts + num_shared_gates
-        partials = torch.empty(
-            (rows, sched.split_k, total_cols), dtype=torch.float32, device=device
-        )
         sw_arg = weight if shared_gate_weight is None else shared_gate_weight
         stride_swe = 0 if shared_gate_weight is None else shared_gate_weight.stride(0)
         stride_swk = 0 if shared_gate_weight is None else shared_gate_weight.stride(1)
@@ -822,13 +1103,20 @@ def _launch_router_splitk(
             and weight.stride(1) == 1
             and (not has_shared_gate or stride_swk == 1)
         )
-        grid = (total_cols, sched.split_k, triton.cdiv(rows, sched.block_m))
+        grid = (
+            (total_cols * sched.split_k * num_m_tiles + rows,)
+            if prep_chunks > 0
+            else (total_cols, sched.split_k, num_m_tiles)
+        )
         with device_context(device):
             _moe_router_splitk_simt_kernel[grid](
                 x_2d,
                 weight,
                 sw_arg,
                 partials,
+                q_arg,
+                sc_arg,
+                st_arg,
                 rows,
                 num_experts,
                 total_cols,
@@ -844,14 +1132,16 @@ def _launch_router_splitk(
                 block_k=sched.block_k,
                 has_shared_gate=has_shared_gate,
                 k_contiguous=k_contiguous,
+                k_aligned=k_aligned,
                 use_pdl=use_pdl,
+                **prep_kwargs,
                 num_warps=sched.num_warps,  # pyright: ignore[reportCallIssue]
                 num_stages=sched.num_stages,  # pyright: ignore[reportCallIssue]
                 **pdl_opts,
                 **fence_opts,
             )
 
-    return _launch_router_stage2_topk(
+    ids_2d, weights_2d, _ = _launch_router_stage2_topk(
         partials,
         x_2d=x_2d,
         shared_gate_weight=shared_gate_weight,
@@ -866,7 +1156,9 @@ def _launch_router_splitk(
         scaling_factor=scaling_factor,
         use_pdl=use_pdl,
         fence_opts=fence_opts,
+        target=target,
     )
+    return ids_2d, weights_2d, prep_chunks > 0
 
 
 def moe_router_gpu(
@@ -881,16 +1173,40 @@ def moe_router_gpu(
     scaling_factor: float = 1.0,
     num_shared_experts: int = 0,
     shared_gate_weight: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Execute fused MoE routing on a CUDA or ROCm GPU."""
+    convrot_group_size: int = 0,
+    convrot_input_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Execute fused MoE routing (and optional ConvRot INT8 activation prep) on GPU."""
     leading = input.shape[:-1]
+    hidden_size = input.shape[-1]
     device = input.device
     rows = math.prod(leading)
     total_k = top_k + num_shared_experts
+    if convrot_group_size > 0:
+        prep_qdata = torch.empty((rows, hidden_size), dtype=torch.int8, device=device)
+        prep_scale = torch.empty((rows,), dtype=torch.float32, device=device)
+    else:
+        prep_qdata = torch.empty((0,), dtype=torch.int8, device=device)
+        prep_scale = torch.empty((0,), dtype=torch.float32, device=device)
+
+    def _finish(
+        ids_2d: torch.Tensor, weights_2d: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ids_out = ids_2d.view(*leading, total_k)
+        wts_out = weights_2d.view(*leading, total_k)
+        if convrot_group_size > 0:
+            return (
+                ids_out,
+                wts_out,
+                prep_qdata.view(*leading, hidden_size),
+                prep_scale.view(leading),
+            )
+        return ids_out, wts_out, prep_qdata, prep_scale
+
     if rows == 0:
-        return (
-            torch.empty((*leading, total_k), dtype=torch.int32, device=device),
-            torch.empty((*leading, total_k), dtype=torch.float32, device=device),
+        return _finish(
+            torch.empty((0, total_k), dtype=torch.int32, device=device),
+            torch.empty((0, total_k), dtype=torch.float32, device=device),
         )
 
     num_experts = weight.shape[0]
@@ -901,8 +1217,9 @@ def moe_router_gpu(
         and top_k <= _TRITON_MAX_TOP_K
         and num_shared_experts <= _TRITON_MAX_SHARED
     )
-    is_rdna4 = target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-    fence_opts = lds_only_fence_options(is_rdna4)
+    fence_opts = lds_only_fence_options(target.is_hip_architecture(*GFX120X_ARCHITECTURES))
+    q_arg = prep_qdata if convrot_group_size > 0 else None
+    sc_arg = prep_scale if convrot_group_size > 0 else None
 
     # 1. Decode & small-batch fast path: 2-stage Split-K SIMT (M=1 / FP32) or TC/WMMA (M=2..64).
     use_tc = (
@@ -910,7 +1227,7 @@ def moe_router_gpu(
     )
     splitk_limit = _TC_SPLITK_MAX_ROWS if use_tc else _SIMT_SPLITK_MAX_ROWS
     if fits_triton_topk and rows <= splitk_limit:
-        ids_2d, weights_2d = _launch_router_splitk(
+        ids_2d, weights_2d, prep_done = _launch_router_splitk(
             x_2d,
             weight,
             target=target,
@@ -924,48 +1241,66 @@ def moe_router_gpu(
             num_shared_experts=num_shared_experts,
             shared_gate_weight=shared_gate_weight,
             fence_opts=fence_opts,
+            prep_qdata=q_arg,
+            prep_scale=sc_arg,
+            convrot_group_size=convrot_group_size,
+            convrot_input_scale=convrot_input_scale,
         )
-        return ids_2d.view(*leading, total_k), weights_2d.view(*leading, total_k)
+    else:
+        # 2. Large-batch prefill / overflow bounds: exact FP32 BLAS + Stage-2 top-k (or reference).
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            logits, x_f32 = _project_logits_blas(x_2d, None, weight)
+            if not fits_triton_topk:
+                shared_logits = (
+                    None
+                    if shared_gate_weight is None
+                    else _project_logits_blas(x_2d, x_f32, shared_gate_weight)[0]
+                )
+                ids_2d, weights_2d = moe_router_topk_reference(
+                    logits,
+                    top_k=top_k,
+                    bias=bias,
+                    scoring=scoring,
+                    renormalize=renormalize,
+                    correction_bias=correction_bias,
+                    scaling_factor=scaling_factor,
+                    num_shared_experts=num_shared_experts,
+                    shared_logits=shared_logits,
+                )
+                prep_done = False
+            else:
+                ids_2d, weights_2d, prep_done = _launch_router_stage2_topk(
+                    logits.contiguous().unsqueeze(1),
+                    x_2d=x_2d,
+                    shared_gate_weight=shared_gate_weight,
+                    sg_from_partials=False,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    num_shared_experts=num_shared_experts,
+                    bias=bias,
+                    scoring=scoring,
+                    renormalize=renormalize,
+                    correction_bias=correction_bias,
+                    scaling_factor=scaling_factor,
+                    use_pdl=False,
+                    fence_opts=fence_opts,
+                    target=target,
+                    prep_qdata=q_arg,
+                    prep_scale=sc_arg,
+                    convrot_group_size=convrot_group_size,
+                    convrot_input_scale=convrot_input_scale,
+                )
 
-    # 2. Large-batch prefill / overflow bounds: exact FP32 BLAS + Stage-2 top-k (or reference).
-    with torch.amp.autocast(device_type=device.type, enabled=False):
-        logits, x_f32 = _project_logits_blas(x_2d, None, weight)
-        if not fits_triton_topk:
-            shared_logits = (
-                None
-                if shared_gate_weight is None
-                else _project_logits_blas(x_2d, x_f32, shared_gate_weight)[0]
-            )
-            ids_2d, weights_2d = moe_router_topk_reference(
-                logits,
-                top_k=top_k,
-                bias=bias,
-                scoring=scoring,
-                renormalize=renormalize,
-                correction_bias=correction_bias,
-                scaling_factor=scaling_factor,
-                num_shared_experts=num_shared_experts,
-                shared_logits=shared_logits,
-            )
-            return ids_2d.view(*leading, total_k), weights_2d.view(*leading, total_k)
-
-    ids_2d, weights_2d = _launch_router_stage2_topk(
-        logits.contiguous().unsqueeze(1),
-        x_2d=x_2d,
-        shared_gate_weight=shared_gate_weight,
-        sg_from_partials=False,
-        num_experts=num_experts,
-        top_k=top_k,
-        num_shared_experts=num_shared_experts,
-        bias=bias,
-        scoring=scoring,
-        renormalize=renormalize,
-        correction_bias=correction_bias,
-        scaling_factor=scaling_factor,
-        use_pdl=False,
-        fence_opts=fence_opts,
-    )
-    return ids_2d.view(*leading, total_k), weights_2d.view(*leading, total_k)
+    if convrot_group_size > 0 and not prep_done:
+        split_rotate_quantize_input(
+            x_2d.contiguous(),
+            prep_qdata,
+            prep_scale,
+            convrot_group_size,
+            input_scale=convrot_input_scale,
+            target=target,
+        )
+    return _finish(ids_2d, weights_2d)
 
 
 __all__ = [
