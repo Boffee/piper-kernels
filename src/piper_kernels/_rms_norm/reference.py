@@ -18,7 +18,7 @@ def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
     return nullcontext()
 
 
-def _apply_residual_combine_reference(
+def apply_residual_combine_reference(
     x: torch.Tensor,
     residual: torch.Tensor,
     *,
@@ -27,6 +27,7 @@ def _apply_residual_combine_reference(
     residual_aux: torch.Tensor | None,
     residual_aux_gate: torch.Tensor | None,
 ) -> torch.Tensor:
+    """In-place FP32-accumulated residual combine returning the rounded stream tensor as FP32."""
     delta_f32 = x.to(torch.float32)
     if residual_aux is not None:
         aux_f32 = residual_aux.to(torch.float32)
@@ -74,7 +75,7 @@ def rms_norm_reference(  # noqa: PLR0913
             return out.to(x.dtype)
 
         if residual is not None:
-            x_f32 = _apply_residual_combine_reference(
+            x_f32 = apply_residual_combine_reference(
                 x,
                 residual,
                 residual_scale=residual_scale,
@@ -102,5 +103,6 @@ def rms_norm_reference(  # noqa: PLR0913
 __all__ = [
     "NormGateType",
     "ResidualScaleMode",
+    "apply_residual_combine_reference",
     "rms_norm_reference",
 ]

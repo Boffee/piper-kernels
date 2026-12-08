@@ -533,15 +533,20 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `piper_kernels.ops.hc_gate_mix(gate, x)` computes FP32-accumulated
   `(sigmoid(gate) * x).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
   flattened `[..., G * H]` gates), and
-  `piper_kernels.ops.hc_prepare(x, down_weight, up_weight, *, down_bias=None, up_bias=None, inject_weight=None, inject_bias=None, activation="silu")`
-  fuses the low-rank bottleneck projection (`[R, G * H]` -> optional SiLU -> `[G * H, R]`),
-  `sigmoid` gating, stream mean reduction, and optional residual write-gate projection
-  (`inject_weight: [G, G * H]`) without materializing the `[..., G * H]` gate buffer on
-  decode and small-batch paths (returning `branch_in` or `(branch_in, inject_logits)` when
-  `inject_weight` is provided). Both `down_weight` and `up_weight` may be dense tensors
-  (matching `x.dtype` or `float32`) or both 2-D untransposed `ConvRotInt8Tensor` weights with
-  logical dtype matching `x.dtype` (in quantized mode, `inject_weight` may be `None`, dense, or
-  `ConvRotInt8Tensor`; autograd is rejected). For Manifold-Constrained Hyper-Connections (mHC),
+  `piper_kernels.ops.hc_prepare(x, down_weight, up_weight, *, down_bias=None, up_bias=None, inject_weight=None, inject_bias=None, activation="silu", residual=None, residual_scale=None, residual_scale_mode="identity", residual_aux=None, residual_aux_gate=None, norm_weight=None, norm_eps=None, norm_weight_offset=None)`
+  optionally fuses the same in-place stream `residual` combine (`residual_scale`,
+  `residual_scale_mode` in `{"identity", "hc_sigmoid"}`, `residual_aux`, `residual_aux_gate`)
+  and per-stream `RMSNorm` (`norm_weight` 1-D `[H]` or grouped 2-D `[G, H]`, `norm_eps`,
+  `norm_weight_offset`) prologue as `rms_norm` into the low-rank bottleneck projection
+  (`[R, G * H]` -> optional SiLU -> `[G * H, R]`), `sigmoid` gating, stream mean reduction,
+  and optional residual write-gate projection (`inject_weight: [G, G * H]`) without
+  materializing the `[..., G * H]` gate buffer on decode and small-batch paths (returning
+  `branch_in` or `(branch_in, inject_logits)` when `inject_weight` is provided). Both
+  `down_weight` and `up_weight` may be dense tensors (matching `x.dtype` or `float32`) or both
+  standard 2-D untransposed `ConvRotInt8Tensor` weights with logical dtype matching `x.dtype`
+  (in quantized mode, `inject_weight` may be `None`, dense, or `ConvRotInt8Tensor`; autograd
+  is rejected, and `residual` is inference-only across all modes and never mutated if validation
+  or device checks fail). For Manifold-Constrained Hyper-Connections (mHC),
   `piper_kernels.ops.mhc_prepare(x, weight, bias=None, ...)` fuses flat `RMSNorm(G * H)`,
   routing projection `[G * (G + 2), G * H]` (with any static `norm_weight` and `alpha_*`
   folded into `weight` once at load time), Sinkhorn-Knopp doubly-stochastic normalization on

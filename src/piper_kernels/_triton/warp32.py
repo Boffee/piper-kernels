@@ -24,14 +24,35 @@ import torch
 import triton
 import triton.language as tl
 
-from ._amd.warp32 import bperm_bfly4_f32, rdna4_wave32_grid_x
-from ._nvidia.warp32 import shfl_bfly4_f32
+from ._amd.warp32 import (
+    bperm_bfly4_f32,
+    dot4_i8_s32_amd,
+    pack4_i8_u32_amd,
+    rdna4_wave32_grid_x,
+)
+from ._nvidia.warp32 import dp4a_s32_nvidia, pack4_i8_u32_nvidia, shfl_bfly4_f32
 from .amd_compiler_workarounds import lds_only_fence_options
 from .targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
 _WARP32_GROUP_SIZES = (16, 64, 256)
 _WARP32_BLOCK_ELEMS = 256
 _MAX_WARP32_BLOCK_ELEMS = 4096
+
+
+@triton.jit
+def pack4_i8_u32(v0, v1, v2, v3, inv_scale, accelerator_backend: tl.constexpr):
+    """Scale, round-nearest-even, saturate to ``[-128, 127]``, and pack 4 INT8s into u32."""
+    if accelerator_backend == "hip":
+        return pack4_i8_u32_amd(v0, v1, v2, v3, inv_scale)
+    return pack4_i8_u32_nvidia(v0, v1, v2, v3, inv_scale)
+
+
+@triton.jit
+def dot4_i8_s32(a_u32, b_u32, acc_i32, accelerator_backend: tl.constexpr):
+    """Accumulate signed 4xINT8 dot product via ``dp4a.s32.s32`` or ``v_dot4_i32_i8``."""
+    if accelerator_backend == "hip":
+        return dot4_i8_s32_amd(a_u32, b_u32, acc_i32)
+    return dp4a_s32_nvidia(a_u32, b_u32, acc_i32)
 
 
 @triton.jit
@@ -346,6 +367,9 @@ def warp32_launch_config(
 
 
 __all__ = [
+    "dot4_i8_s32",
+    "pack4_i8_u32",
+    "rdna4_wave32_grid_x",
     "rotate_hadamard_warp32",
     "rotate_hadamard_warp32_8reg",
     "rotate_hadamard_warp32_strided",

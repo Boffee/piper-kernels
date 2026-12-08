@@ -18,47 +18,7 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import gdc_wait
-from piper_kernels._triton.warp32 import rotate_hadamard_warp32
-
-
-@triton.jit
-def _pack4_i8_u32(v0, v1, v2, v3, inv_scale):
-    """Scale, saturate to ``[-128, 127]``, round-to-nearest-even, and pack 4 INT8s into u32."""
-    return tl.inline_asm_elementwise(
-        """
-        {
-            .reg .f32 f0, f1, f2, f3;
-            .reg .s32 i0, i1, i2, i3;
-            .reg .u32 lo, hi;
-            mul.f32 f0, $1, $5; mul.f32 f1, $2, $5; mul.f32 f2, $3, $5; mul.f32 f3, $4, $5;
-            max.f32 f0, f0, -128.0; min.f32 f0, f0, 127.0;
-            max.f32 f1, f1, -128.0; min.f32 f1, f1, 127.0;
-            max.f32 f2, f2, -128.0; min.f32 f2, f2, 127.0;
-            max.f32 f3, f3, -128.0; min.f32 f3, f3, 127.0;
-            cvt.rni.s32.f32 i0, f0; cvt.rni.s32.f32 i1, f1;
-            cvt.rni.s32.f32 i2, f2; cvt.rni.s32.f32 i3, f3;
-            prmt.b32 lo, i0, i1, 0x0040; prmt.b32 hi, i2, i3, 0x0040;
-            prmt.b32 $0, lo, hi, 0x5410;
-        }
-        """,
-        "=r,f,f,f,f,f",
-        [v0, v1, v2, v3, inv_scale],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
-def _dp4a_s32(a_u32, b_u32, c_i32):
-    return tl.inline_asm_elementwise(
-        "dp4a.s32.s32 $0, $1, $2, $3;",
-        "=r,r,r,r",
-        [a_u32, b_u32, c_i32],
-        dtype=tl.int32,
-        is_pure=True,
-        pack=1,
-    )
+from piper_kernels._triton.warp32 import dot4_i8_s32, pack4_i8_u32, rotate_hadamard_warp32
 
 
 @triton.jit
@@ -99,8 +59,9 @@ def _down_int8_chunk(
     ev, od = tl.split(tl.reshape(rot, (block_k_u32, 2, 2)))
     v0, v2 = tl.split(ev)
     v1, v3 = tl.split(od)
-    xq_u32 = _pack4_i8_u32(v0, v1, v2, v3, inv_s)
-    return tl.sum(_dp4a_s32(wv, xq_u32[None, :] + z_u32, z_i32), axis=1).to(tl.float32) * xs
+    xq_u32 = pack4_i8_u32(v0, v1, v2, v3, inv_s, "cuda")
+    acc = tl.sum(dot4_i8_s32(wv, xq_u32[None, :] + z_u32, z_i32, "cuda"), axis=1)
+    return acc.to(tl.float32) * xs
 
 
 @triton.jit
@@ -272,7 +233,7 @@ def hc_up_mix_int8_m1_kernel(
 
     hs = tl.load(hs_ptr)
     hq0 = tl.load(hq_u32_ptr + offs_r0, mask=rm0, other=0)[None, :] + z_u32
-    acc = _dp4a_s32(w0, hq0, z_i32)
+    acc = dot4_i8_s32(w0, hq0, z_i32, "cuda")
     if not r_fits:
         for r0 in range(block_r_u32, rank_u32, block_r_u32):
             offs_r = r0 + tl.arange(0, block_r_u32)
@@ -284,7 +245,7 @@ def hc_up_mix_int8_m1_kernel(
                 eviction_policy="evict_first",
             )
             hq = tl.load(hq_u32_ptr + offs_r, mask=rm, other=0)[None, :] + z_u32
-            acc = _dp4a_s32(wg, hq, acc)
+            acc = dot4_i8_s32(wg, hq, acc, "cuda")
 
     gate = tl.sum(acc, axis=1).to(tl.float32) * (hs * ws)
     if has_ub:

@@ -1461,6 +1461,110 @@ def _make_cold_convrot_int8_2d(
     return weight, out_features * in_features + out_features * 4
 
 
+def _make_hc_prepare_callables(
+    case: _HcPrepareCase,
+    *,
+    device: torch.device,
+    tokens: int,
+    cold: bool,
+    pool_size: int,
+) -> tuple[
+    list[Callable[[], object]],
+    list[Callable[[], object]],
+    list[Callable[[], object]],
+    tuple[object, ...],
+]:
+    flat = case.num_streams * case.hidden_size
+    alloc_count = pool_size if cold else 1
+    wd_pool = [
+        _make_cold_convrot_int8_2d(case.rank, flat, group_size=case.group_size, device=device)[0]
+        for _ in range(alloc_count)
+    ]
+    wu_pool = [
+        _make_cold_convrot_int8_2d(flat, case.rank, group_size=case.group_size, device=device)[0]
+        for _ in range(alloc_count)
+    ]
+    wi_pool = [
+        torch.randn((case.num_streams, flat), device=device, dtype=torch.bfloat16) * 0.02
+        for _ in range(alloc_count)
+    ]
+    nw_pool = [
+        torch.ones((case.num_streams, case.hidden_size), device=device, dtype=torch.bfloat16)
+        for _ in range(alloc_count)
+    ]
+    streams_pool = [
+        torch.randn(
+            (tokens, case.num_streams, case.hidden_size), device=device, dtype=torch.bfloat16
+        )
+        * 0.25
+        for _ in range(alloc_count)
+    ]
+    x_normed = (
+        torch.randn(
+            (tokens, case.num_streams, case.hidden_size), device=device, dtype=torch.bfloat16
+        )
+        * 0.25
+    )
+    # Keep branch update tiny so repeated in-place CUDA graph replays stay finite.
+    branch_out = torch.randn((tokens, case.hidden_size), device=device, dtype=torch.bfloat16) * 1e-3
+    inj_prev = torch.zeros((tokens, case.num_streams), device=device, dtype=torch.bfloat16)
+
+    def _make_hc_only(
+        wd: ConvRotInt8Tensor, wu: ConvRotInt8Tensor, wi: torch.Tensor
+    ) -> Callable[[], object]:
+        return lambda: hc_prepare(x_normed, wd, wu, inject_weight=wi)
+
+    def _make_two_op(
+        st: torch.Tensor,
+        nw: torch.Tensor,
+        wd: ConvRotInt8Tensor,
+        wu: ConvRotInt8Tensor,
+        wi: torch.Tensor,
+    ) -> Callable[[], object]:
+        def _call() -> object:
+            normed = rms_norm(
+                branch_out,
+                nw,
+                residual=st,
+                residual_scale=inj_prev,
+                residual_scale_mode="hc_sigmoid",
+                eps=1e-6,
+            )
+            return hc_prepare(normed, wd, wu, inject_weight=wi)
+
+        return _call
+
+    def _make_fused(
+        st: torch.Tensor,
+        nw: torch.Tensor,
+        wd: ConvRotInt8Tensor,
+        wu: ConvRotInt8Tensor,
+        wi: torch.Tensor,
+    ) -> Callable[[], object]:
+        return lambda: hc_prepare(
+            branch_out,
+            wd,
+            wu,
+            inject_weight=wi,
+            residual=st,
+            residual_scale=inj_prev,
+            residual_scale_mode="hc_sigmoid",
+            norm_weight=nw,
+            norm_eps=1e-6,
+        )
+
+    slots = [s if cold else 0 for s in range(pool_size)]
+    hc_fns = [_make_hc_only(wd_pool[i], wu_pool[i], wi_pool[i]) for i in slots]
+    two_op_fns = [
+        _make_two_op(streams_pool[i], nw_pool[i], wd_pool[i], wu_pool[i], wi_pool[i]) for i in slots
+    ]
+    fused_fns = [
+        _make_fused(streams_pool[i], nw_pool[i], wd_pool[i], wu_pool[i], wi_pool[i]) for i in slots
+    ]
+    keepalive = (wd_pool, wu_pool, wi_pool, nw_pool, streams_pool, x_normed, branch_out, inj_prev)
+    return hc_fns, two_op_fns, fused_fns, keepalive
+
+
 def _bench_hc_prepare(
     device: torch.device,
     *,
@@ -1470,7 +1574,7 @@ def _bench_hc_prepare(
     cache_mult: float,
     iters: int,
 ) -> None:
-    """Benchmark cold-DRAM ConvRotInt8 hc_prepare and 2-op rms_norm(residual)+hc_prepare (#579)."""
+    """Benchmark cold-DRAM ConvRotInt8 hc_prepare, 2-op rms_norm+hc, and 1-op fused (#579)."""
     llc_bytes = _last_level_cache_bytes(device)
     target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
     mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
@@ -1480,7 +1584,7 @@ def _bench_hc_prepare(
     )
     print(
         f"{'Workload':34s} {'Pool':>4s} {'Bytes':>8s} "
-        f"{'HC us':>8s} {'GB/s':>7s} {'R+N+HC':>8s}  {'HC kernels'}"
+        f"{'HC us':>8s} {'GB/s':>7s} {'2-op us':>8s} {'1-op us':>8s}  {'Kernels'}"
     )
 
     for case in _HC_PREPARE_CASES:
@@ -1494,103 +1598,14 @@ def _bench_hc_prepare(
         pool_size = (
             max(8, (target_pool_bytes + per_slot_bytes - 1) // per_slot_bytes) if cold else 16
         )
-        alloc_count = pool_size if cold else 1
-
-        wd_pool = [
-            _make_cold_convrot_int8_2d(case.rank, flat, group_size=case.group_size, device=device)[
-                0
-            ]
-            for _ in range(alloc_count)
-        ]
-        wu_pool = [
-            _make_cold_convrot_int8_2d(flat, case.rank, group_size=case.group_size, device=device)[
-                0
-            ]
-            for _ in range(alloc_count)
-        ]
-        wi_pool = [
-            torch.randn((case.num_streams, flat), device=device, dtype=torch.bfloat16) * 0.02
-            for _ in range(alloc_count)
-        ]
-        nw_pool = [
-            torch.ones((case.num_streams, case.hidden_size), device=device, dtype=torch.bfloat16)
-            for _ in range(alloc_count)
-        ]
-        streams_pool = [
-            torch.randn(
-                (tokens, case.num_streams, case.hidden_size), device=device, dtype=torch.bfloat16
-            )
-            * 0.25
-            for _ in range(alloc_count)
-        ]
-        x_normed = (
-            torch.randn(
-                (tokens, case.num_streams, case.hidden_size), device=device, dtype=torch.bfloat16
-            )
-            * 0.25
+        hc_fns, two_op_fns, fused_fns, keepalive = _make_hc_prepare_callables(
+            case, device=device, tokens=tokens, cold=cold, pool_size=pool_size
         )
-        # Keep branch update tiny so repeated in-place CUDA graph replays stay finite.
-        branch_out = (
-            torch.randn((tokens, case.hidden_size), device=device, dtype=torch.bfloat16) * 1e-3
-        )
-        inj_prev = torch.zeros((tokens, case.num_streams), device=device, dtype=torch.bfloat16)
-
-        def _make_hc_only(
-            x_: torch.Tensor,
-            wd: ConvRotInt8Tensor,
-            wu: ConvRotInt8Tensor,
-            wi: torch.Tensor,
-        ) -> Callable[[], object]:
-            return lambda: hc_prepare(x_, wd, wu, inject_weight=wi)
-
-        hc_fns = [
-            _make_hc_only(
-                x_normed,
-                wd_pool[s if cold else 0],
-                wu_pool[s if cold else 0],
-                wi_pool[s if cold else 0],
-            )
-            for s in range(pool_size)
-        ]
-
-        def _make_res_norm_hc(
-            br: torch.Tensor,
-            inj: torch.Tensor,
-            st: torch.Tensor,
-            nw: torch.Tensor,
-            wd: ConvRotInt8Tensor,
-            wu: ConvRotInt8Tensor,
-            wi: torch.Tensor,
-        ) -> Callable[[], object]:
-            def _call() -> object:
-                normed = rms_norm(
-                    br,
-                    nw,
-                    residual=st,
-                    residual_scale=inj,
-                    residual_scale_mode="hc_sigmoid",
-                    eps=1e-6,
-                )
-                return hc_prepare(normed, wd, wu, inject_weight=wi)
-
-            return _call
-
-        two_op_fns = [
-            _make_res_norm_hc(
-                branch_out,
-                inj_prev,
-                streams_pool[s if cold else 0],
-                nw_pool[s if cold else 0],
-                wd_pool[s if cold else 0],
-                wu_pool[s if cold else 0],
-                wi_pool[s if cold else 0],
-            )
-            for s in range(pool_size)
-        ]
 
         with torch.inference_mode():
             hc_fns[0]()
             two_op_fns[0]()
+            fused_fns[0]()
             torch.cuda.synchronize()
             with _capture_triton_launches() as hc_launched:
                 hc_fns[0]()
@@ -1598,19 +1613,25 @@ def _bench_hc_prepare(
             with _capture_triton_launches() as two_op_launched:
                 two_op_fns[0]()
                 torch.cuda.synchronize()
+            with _capture_triton_launches() as fused_launched:
+                fused_fns[0]()
+                torch.cuda.synchronize()
             _stabilize_gpu_clocks(device)
             hc_us = _bench_pool_us(hc_fns, warmup=4, iters=iters, cudagraph=cudagraph)
             two_op_us = _bench_pool_us(two_op_fns, warmup=4, iters=iters, cudagraph=cudagraph)
+            fused_us = _bench_pool_us(fused_fns, warmup=4, iters=iters, cudagraph=cudagraph)
 
         bw_gbs = hc_bytes / (hc_us * 1e-6) / 1e9
+        fused_names = ", ".join(fused_launched)
         kernel_summary = (
-            f"{len(hc_launched)}x [{', '.join(hc_launched)}] (R+N+HC: {len(two_op_launched)}x)"
+            f"HC {len(hc_launched)}x [{', '.join(hc_launched)}] | "
+            f"2-op {len(two_op_launched)}x | 1-op {len(fused_launched)}x [{fused_names}]"
         )
         print(
             f"{case.label:34s} {pool_size:4d} {hc_bytes / _MIB:6.2f}MB "
-            f"{hc_us:8.2f} {bw_gbs:7.1f} {two_op_us:8.2f}  {kernel_summary}"
+            f"{hc_us:8.2f} {bw_gbs:7.1f} {two_op_us:8.2f} {fused_us:8.2f}  {kernel_summary}"
         )
-        del wd_pool, wu_pool, wi_pool, nw_pool, streams_pool, hc_fns, two_op_fns
+        del hc_fns, two_op_fns, fused_fns, keepalive
 
 
 def _parse_tokens(raw: str) -> tuple[int, ...]:

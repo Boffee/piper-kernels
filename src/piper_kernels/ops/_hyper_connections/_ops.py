@@ -7,6 +7,8 @@ from typing import overload
 import torch
 from torch._guards import detect_fake_mode
 
+from piper_kernels._rms_norm import ResidualScaleMode, rms_norm_impl
+from piper_kernels._rms_norm.reference import apply_residual_combine_reference
 from piper_kernels._triton import runtime
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
@@ -21,6 +23,7 @@ from .reference import (
     mhc_prepare_reference,
 )
 from .validation import (
+    HcPrepareSpec,
     validate_hc_gate_mix,
     validate_hc_prepare,
     validate_mhc_combine,
@@ -93,7 +96,7 @@ def hc_gate_mix(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     return hc_gate_mix_reference(gate, x)
 
 
-def _collect_quant_check_tensors(
+def _collect_quant_check_tensors(  # noqa: PLR0913
     x: torch.Tensor,
     down_weight: ConvRotInt8Tensor,
     up_weight: ConvRotInt8Tensor,
@@ -102,6 +105,11 @@ def _collect_quant_check_tensors(
     up_bias: torch.Tensor | None,
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
+    residual: torch.Tensor | None,
+    residual_scale: torch.Tensor | None,
+    residual_aux: torch.Tensor | None,
+    residual_aux_gate: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
 ) -> tuple[torch.Tensor, ...]:
     tensors: list[torch.Tensor] = [
         x,
@@ -119,8 +127,59 @@ def _collect_quant_check_tensors(
             tensors.append(inject_weight.act_per_tensor_scale)
     elif inject_weight is not None:
         tensors.append(inject_weight)
-    tensors.extend(b for b in (down_bias, up_bias, inject_bias) if b is not None)
+    tensors.extend(
+        t
+        for t in (
+            down_bias,
+            up_bias,
+            inject_bias,
+            residual,
+            residual_scale,
+            residual_aux,
+            residual_aux_gate,
+            norm_weight,
+        )
+        if t is not None
+    )
     return tuple(tensors)
+
+
+def _apply_hc_prologue_standalone(
+    x: torch.Tensor,
+    *,
+    spec: HcPrepareSpec,
+    residual: torch.Tensor | None,
+    residual_scale: torch.Tensor | None,
+    residual_scale_mode: ResidualScaleMode,
+    residual_aux: torch.Tensor | None,
+    residual_aux_gate: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+) -> torch.Tensor:
+    """Materialize ``residual`` / ``rms_norm`` prologue outside fused ConvRot INT8 Stage 1."""
+    if spec.has_norm:
+        return rms_norm_impl(
+            x,
+            norm_weight,
+            eps=spec.norm_eps,
+            weight_offset=spec.norm_weight_offset,
+            residual=residual,
+            residual_scale=residual_scale,
+            residual_scale_mode=residual_scale_mode,
+            residual_aux=residual_aux,
+            residual_aux_gate=residual_aux_gate,
+        )
+    assert residual is not None
+    if residual.device.type == "meta" or residual.numel() == 0:
+        return residual
+    apply_residual_combine_reference(
+        x,
+        residual,
+        residual_scale=residual_scale,
+        residual_scale_mode=residual_scale_mode,
+        residual_aux=residual_aux,
+        residual_aux_gate=residual_aux_gate,
+    )
+    return residual
 
 
 def _hc_gate_mix_safe(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
@@ -129,7 +188,7 @@ def _hc_gate_mix_safe(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     return hc_gate_mix_reference(gate, x)
 
 
-def _hc_prepare_convrot_int8(
+def _hc_prepare_convrot_int8(  # noqa: PLR0913
     x: torch.Tensor,
     down_weight: ConvRotInt8Tensor,
     up_weight: ConvRotInt8Tensor,
@@ -138,12 +197,19 @@ def _hc_prepare_convrot_int8(
     up_bias: torch.Tensor | None,
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
-    use_silu: bool,
+    spec: HcPrepareSpec,
     activation: HCActivation,
+    residual: torch.Tensor | None,
+    residual_scale: torch.Tensor | None,
+    residual_scale_mode: ResidualScaleMode,
+    residual_aux: torch.Tensor | None,
+    residual_aux_gate: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    leading = x.shape[:-2]
-    num_streams, hidden_dim = x.shape[-2], x.shape[-1]
-    if x.device.type == "meta" or x.numel() == 0:
+    stream_source = residual if (residual is not None and residual_scale is not None) else x
+    leading = stream_source.shape[:-2]
+    num_streams, hidden_dim = stream_source.shape[-2], stream_source.shape[-1]
+    if stream_source.device.type == "meta" or stream_source.numel() == 0:
         branch_empty = torch.empty((*leading, hidden_dim), dtype=x.dtype, device=x.device)
         if inject_weight is None:
             return branch_empty
@@ -159,6 +225,11 @@ def _hc_prepare_convrot_int8(
         up_bias=up_bias,
         inject_weight=inject_weight,
         inject_bias=inject_bias,
+        residual=residual,
+        residual_scale=residual_scale,
+        residual_aux=residual_aux,
+        residual_aux_gate=residual_aux_gate,
+        norm_weight=norm_weight,
     )
     is_compiling, can_triton = _check_runtime_mode(
         x.device, all_tensors, op_name="hc_prepare", needs_grad=False
@@ -169,6 +240,10 @@ def _hc_prepare_convrot_int8(
             down_bias = _resolve_neg_conj(down_bias)
             up_bias = _resolve_neg_conj(up_bias)
             inject_bias = _resolve_neg_conj(inject_bias)
+            residual_scale = _resolve_neg_conj(residual_scale)
+            residual_aux = _resolve_neg_conj(residual_aux)
+            residual_aux_gate = _resolve_neg_conj(residual_aux_gate)
+            norm_weight = _resolve_neg_conj(norm_weight)
             if inject_weight is not None and not isinstance(inject_weight, ConvRotInt8Tensor):
                 inject_weight = torch.resolve_neg(torch.resolve_conj(inject_weight))
         return hc_prepare_int8_kernels.hc_prepare_int8_triton(
@@ -179,8 +254,27 @@ def _hc_prepare_convrot_int8(
             up_bias=up_bias,
             inject_weight=inject_weight,
             inject_bias=inject_bias,
-            use_silu=use_silu,
+            use_silu=spec.use_silu,
             gate_mix_fn=_hc_gate_mix_safe,
+            residual=residual,
+            residual_scale=residual_scale,
+            residual_scale_mode=residual_scale_mode,
+            residual_aux=residual_aux,
+            residual_aux_gate=residual_aux_gate,
+            norm_weight=norm_weight,
+            has_norm=spec.has_norm,
+            norm_eps=spec.norm_eps,
+            norm_weight_offset=spec.norm_weight_offset,
+            standalone_prologue_fn=lambda: _apply_hc_prologue_standalone(
+                x,
+                spec=spec,
+                residual=residual,
+                residual_scale=residual_scale,
+                residual_scale_mode=residual_scale_mode,
+                residual_aux=residual_aux,
+                residual_aux_gate=residual_aux_gate,
+                norm_weight=norm_weight,
+            ),
         )
     return hc_prepare_reference(
         x,
@@ -191,6 +285,14 @@ def _hc_prepare_convrot_int8(
         inject_weight=inject_weight,
         inject_bias=inject_bias,
         activation=activation,
+        residual=residual,
+        residual_scale=residual_scale,
+        residual_scale_mode=residual_scale_mode,
+        residual_aux=residual_aux,
+        residual_aux_gate=residual_aux_gate,
+        norm_weight=norm_weight,
+        norm_eps=spec.norm_eps if spec.has_norm else None,
+        norm_weight_offset=spec.norm_weight_offset if spec.has_norm else None,
     )
 
 
@@ -205,6 +307,14 @@ def hc_prepare(
     inject_weight: None = None,
     inject_bias: None = None,
     activation: HCActivation = "silu",
+    residual: torch.Tensor | None = None,
+    residual_scale: torch.Tensor | None = None,
+    residual_scale_mode: ResidualScaleMode = "identity",
+    residual_aux: torch.Tensor | None = None,
+    residual_aux_gate: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float | None = None,
+    norm_weight_offset: float | None = None,
 ) -> torch.Tensor: ...
 
 
@@ -219,6 +329,14 @@ def hc_prepare(
     inject_weight: torch.Tensor,
     inject_bias: torch.Tensor | None = None,
     activation: HCActivation = "silu",
+    residual: torch.Tensor | None = None,
+    residual_scale: torch.Tensor | None = None,
+    residual_scale_mode: ResidualScaleMode = "identity",
+    residual_aux: torch.Tensor | None = None,
+    residual_aux_gate: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float | None = None,
+    norm_weight_offset: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -233,10 +351,18 @@ def hc_prepare(
     inject_weight: torch.Tensor | None = None,
     inject_bias: torch.Tensor | None = None,
     activation: HCActivation = "silu",
+    residual: torch.Tensor | None = None,
+    residual_scale: torch.Tensor | None = None,
+    residual_scale_mode: ResidualScaleMode = "identity",
+    residual_aux: torch.Tensor | None = None,
+    residual_aux_gate: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float | None = None,
+    norm_weight_offset: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
 
 
-def hc_prepare(
+def hc_prepare(  # noqa: PLR0913
     x: torch.Tensor,
     down_weight: torch.Tensor,
     up_weight: torch.Tensor,
@@ -246,19 +372,31 @@ def hc_prepare(
     inject_weight: torch.Tensor | None = None,
     inject_bias: torch.Tensor | None = None,
     activation: HCActivation = "silu",
+    residual: torch.Tensor | None = None,
+    residual_scale: torch.Tensor | None = None,
+    residual_scale_mode: ResidualScaleMode = "identity",
+    residual_aux: torch.Tensor | None = None,
+    residual_aux_gate: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float | None = None,
+    norm_weight_offset: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Compute fused low-rank gated Hyper-Connections stream mixing (and optional write gates).
 
-    Given grouped-normalized multi-stream activations ``x`` of shape ``[..., G, H]``,
+    Given multi-stream activations ``x`` of shape ``[..., G, H]`` (or previous branch
+    outputs ``[..., H]`` together with in-place multi-stream ``residual`` ``[..., G, H]``
+    and ``residual_scale`` ``[..., G]``), optionally updates ``residual`` in place and
+    applies per-stream RMSNorm (matching :func:`~piper_kernels.ops.rms_norm`), then
     computes ``gate = act(x_flat @ down_weight^T + down_bias) @ up_weight^T + up_bias``
-    and collapses streams via ``(sigmoid(gate) * x).mean(dim=-2)`` without materializing
-    the ``[..., G * H]`` gate tensor on decode and small-batch paths. When
+    and collapses streams via ``(sigmoid(gate) * x_streams).mean(dim=-2)`` without
+    materializing the ``[..., G * H]`` gate tensor on decode and small-batch paths. When
     ``inject_weight`` is provided, fuses ``x_flat @ inject_weight^T + inject_bias`` into
     the down-projection pass and returns ``(branch_in, inject_logits)``.
 
     Args:
-        x: Grouped-normalized multi-stream activations ``[..., num_streams, hidden_dim]``
-            in ``float16``, ``bfloat16``, or ``float32``.
+        x: Multi-stream activations ``[..., num_streams, hidden_dim]``, or branch outputs
+            ``[..., hidden_dim]`` when ``residual_scale`` is provided (broadcast across
+            streams), in ``float16``, ``bfloat16``, or ``float32``.
         down_weight: Low-rank down-projection weight ``[rank, num_streams * hidden_dim]``
             matching ``x.dtype`` or in ``float32``, or a 2-D untransposed
             :class:`~piper_kernels.weights.ConvRotInt8Tensor` with logical dtype ``x.dtype``.
@@ -276,13 +414,29 @@ def hc_prepare(
             (requires ``inject_weight``).
         activation: Bottleneck activation applied after ``down_weight`` (``"silu"`` or
             ``"none"``, default ``"silu"``).
+        residual: Optional in-place multi-stream residual buffer ``[..., num_streams, hidden_dim]``
+            matching ``x.dtype`` and ``x.device`` (inference-only; updated in place before
+            normalization and stream mixing).
+        residual_scale: Optional per-stream residual write scale ``[..., num_streams]``
+            (requires ``residual``; broadcasts ``x`` ``[..., hidden_dim]`` across streams).
+        residual_scale_mode: ``"identity"`` (default) or ``"hc_sigmoid"``
+            (``2 * sigmoid(residual_scale / num_streams)``).
+        residual_aux: Optional auxiliary branch delta matching ``x`` shape (requires ``residual``).
+        residual_aux_gate: Optional scalar gate ``[...]`` or ``[..., 1]`` applied as
+            ``sigmoid(residual_aux_gate) * residual_aux`` (requires ``residual_aux``).
+        norm_weight: Optional 1-D ``[hidden_dim]`` or 2-D ``[num_streams, hidden_dim]``
+            RMSNorm weight applied per stream before down/up/mix.
+        norm_eps: Optional non-negative finite RMSNorm epsilon (enables RMSNorm; defaults
+            to ``1e-6`` when any ``norm_*`` option is provided).
+        norm_weight_offset: Optional additive offset added to ``norm_weight``
+            (e.g. ``1.0`` for zero-centered RMSNorm; requires ``norm_weight``).
 
     Returns:
         ``branch_in`` of shape ``[..., hidden_dim]`` in ``x.dtype`` when ``inject_weight``
         is ``None``, or ``(branch_in, inject_logits)`` with ``inject_logits`` of shape
         ``[..., num_streams]`` in ``x.dtype`` when ``inject_weight`` is provided.
     """
-    use_silu = validate_hc_prepare(
+    spec = validate_hc_prepare(
         x,
         down_weight,
         up_weight,
@@ -291,6 +445,14 @@ def hc_prepare(
         inject_weight=inject_weight,
         inject_bias=inject_bias,
         activation=activation,
+        residual=residual,
+        residual_scale=residual_scale,
+        residual_scale_mode=residual_scale_mode,
+        residual_aux=residual_aux,
+        residual_aux_gate=residual_aux_gate,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        norm_weight_offset=norm_weight_offset,
     )
     if x.device.type not in ("cuda", "meta"):
         raise ValueError(f"hc_prepare requires a supported CUDA or ROCm GPU, got {x.device}")
@@ -304,20 +466,40 @@ def hc_prepare(
             up_bias=up_bias,
             inject_weight=inject_weight,
             inject_bias=inject_bias,
-            use_silu=use_silu,
+            spec=spec,
             activation=activation,
+            residual=residual,
+            residual_scale=residual_scale,
+            residual_scale_mode=residual_scale_mode,
+            residual_aux=residual_aux,
+            residual_aux_gate=residual_aux_gate,
+            norm_weight=norm_weight,
         )
 
-    leading = x.shape[:-2]
-    num_streams, hidden_dim = x.shape[-2], x.shape[-1]
+    stream_source = residual if (residual is not None and residual_scale is not None) else x
+    leading = stream_source.shape[:-2]
+    num_streams, hidden_dim = stream_source.shape[-2], stream_source.shape[-1]
 
     all_tensors = tuple(
         t
-        for t in (x, down_weight, up_weight, down_bias, up_bias, inject_weight, inject_bias)
+        for t in (
+            x,
+            down_weight,
+            up_weight,
+            down_bias,
+            up_bias,
+            inject_weight,
+            inject_bias,
+            residual,
+            residual_scale,
+            residual_aux,
+            residual_aux_gate,
+            norm_weight,
+        )
         if t is not None
     )
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
-    if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
+    if (stream_source.device.type == "meta" or stream_source.numel() == 0) and not needs_grad:
         branch_empty = torch.empty((*leading, hidden_dim), dtype=x.dtype, device=x.device)
         if inject_weight is None:
             return branch_empty
@@ -328,8 +510,21 @@ def hc_prepare(
     is_compiling, can_triton = _check_runtime_mode(
         x.device, all_tensors, op_name="hc_prepare", needs_grad=needs_grad
     )
+    if spec.has_prologue and can_triton:
+        x_streams = _apply_hc_prologue_standalone(
+            x,
+            spec=spec,
+            residual=residual,
+            residual_scale=residual_scale,
+            residual_scale_mode=residual_scale_mode,
+            residual_aux=residual_aux,
+            residual_aux_gate=residual_aux_gate,
+            norm_weight=norm_weight,
+        )
+    else:
+        x_streams = x
     if can_triton and hc_prepare_kernels.can_launch_hc_prepare(
-        x,
+        x_streams,
         down_weight,
         up_weight,
         down_bias=down_bias,
@@ -338,7 +533,7 @@ def hc_prepare(
         inject_bias=inject_bias,
     ):
         if is_compiling:
-            x = torch.resolve_neg(torch.resolve_conj(x))
+            x_streams = torch.resolve_neg(torch.resolve_conj(x_streams))
             down_weight = torch.resolve_neg(torch.resolve_conj(down_weight))
             up_weight = torch.resolve_neg(torch.resolve_conj(up_weight))
             down_bias = _resolve_neg_conj(down_bias)
@@ -346,15 +541,27 @@ def hc_prepare(
             inject_weight = _resolve_neg_conj(inject_weight)
             inject_bias = _resolve_neg_conj(inject_bias)
         return hc_prepare_kernels.hc_prepare_triton(
-            x,
+            x_streams,
             down_weight,
             up_weight,
             down_bias=down_bias,
             up_bias=up_bias,
             inject_weight=inject_weight,
             inject_bias=inject_bias,
-            use_silu=use_silu,
+            use_silu=spec.use_silu,
             gate_mix_fn=_hc_gate_mix_safe,
+        )
+    if spec.has_prologue and can_triton:
+        # Prologue already ran above; run the remaining hc_prepare math on x_streams.
+        return hc_prepare_reference(
+            x_streams,
+            down_weight,
+            up_weight,
+            down_bias=down_bias,
+            up_bias=up_bias,
+            inject_weight=inject_weight,
+            inject_bias=inject_bias,
+            activation=activation,
         )
     return hc_prepare_reference(
         x,
@@ -365,6 +572,14 @@ def hc_prepare(
         inject_weight=inject_weight,
         inject_bias=inject_bias,
         activation=activation,
+        residual=residual,
+        residual_scale=residual_scale,
+        residual_scale_mode=residual_scale_mode,
+        residual_aux=residual_aux,
+        residual_aux_gate=residual_aux_gate,
+        norm_weight=norm_weight,
+        norm_eps=spec.norm_eps if spec.has_norm else None,
+        norm_weight_offset=spec.norm_weight_offset if spec.has_norm else None,
     )
 
 
