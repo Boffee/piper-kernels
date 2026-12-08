@@ -1,6 +1,6 @@
 """RDNA4 multi-warp prepared Trellis v4 W8A8 GEMV (intra-CTA Split-K & LDS ``x_q``).
 
-Accelerates ``linear_prepared`` and ``linear_projections`` on RDNA4 (``gfx1200``/``gfx1201``)
+Accelerates ``linear`` and ``linear_projections`` on RDNA4 (``gfx1200``/``gfx1201``)
 for ``block_size == 256`` and ``M = 1..4`` while preserving bit-exact ``ConvRotInt8`` parity:
 
 - **Intra-CTA Split-K** (``trellis_int8_dot4_splitk_gemv_kernel``): launches 1 output row

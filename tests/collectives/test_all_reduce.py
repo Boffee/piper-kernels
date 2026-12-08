@@ -18,7 +18,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels import linear_prepared, linear_projections, prepare_input
+from piper_kernels import linear, linear_projections, prepare_input
 from piper_kernels.collectives import (
     CollectiveMailbox,
     CollectiveTransport,
@@ -1136,9 +1136,10 @@ def _verify_live_fused_post_warmup(
     ar_outs: list[torch.Tensor | None] = [None, None]
     prep_y: list[torch.Tensor | None] = [None, None]
 
-    # Warm up non-collective linear_prepared / GEMM once before measuring collective hooks.
+    # Warm up non-collective linear / GEMM once before measuring collective hooks.
     with torch.inference_mode():
         _ = linear_projections(xs[0], [w_dense, w1, w2])
+        _ = linear(prepare_input(xs[0], w1), w1)
 
     compiles = 0
     loads = 0
@@ -1175,7 +1176,7 @@ def _verify_live_fused_post_warmup(
                 mailbox=mailboxes[r],
                 collective_timeout_ns=3_000_000_000,
             )
-            prep_y[r] = linear_prepared(prep, w1)
+            prep_y[r] = linear(prep, w1)
             linear_projections(
                 xs[r],
                 [w1, w2],

@@ -1,7 +1,7 @@
 """Portable PyTorch reference for offload-friendly quantized MoE FFNs."""
 
 # Custom-op aligned signature mirrors the flat tensor arguments passed from _ops.py.
-# ruff: noqa: PLR0913, PLR0917
+# ruff: noqa: PLR0913
 
 from __future__ import annotations
 
@@ -13,15 +13,12 @@ import torch
 
 from piper_kernels._input_activations import (
     ActivationSpec,
-    InputActivation,
     apply_activation_spec,
     validate_activation_spec,
 )
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_ref
 from piper_kernels.weights._convrot._rotation import rotate_groups
 from piper_kernels.weights.trellis._reference import decode_variable_rows_reference
-
-type MoEActivation = InputActivation
 
 
 def is_gated_activation(activation_fn: str) -> bool:
@@ -104,7 +101,6 @@ def _make_slot_evaluator(
     down_scale: torch.Tensor | None,
     *,
     logical_dtype: torch.dtype,
-    prepared_data: torch.Tensor | None,
     prepared_scale: torch.Tensor | None,
     group_size: int,
     activation: ActivationSpec,
@@ -126,13 +122,8 @@ def _make_slot_evaluator(
         assert down_row_offsets is not None
         assert gate_up_slot_offsets is not None
         assert down_slot_offsets is not None
-        if prepared_data is not None:
-            if prepared_scale is None:
-                raise ValueError("ConvRot Trellis prepared_data requires prepared_scale")
-            active_2d = (
-                prepared_data.reshape(rows, hidden_size).float()
-                * prepared_scale.reshape(rows, 1).float()
-            )
+        if prepared_scale is not None:
+            active_2d = input_2d.float() * prepared_scale.reshape(rows, 1).float()
         else:
             active_2d = rotate_groups(input_2d.float(), group_size)
 
@@ -165,13 +156,12 @@ def _make_slot_evaluator(
         return eval_trellis
 
     if gate_up_qdata.is_floating_point():
-        active_2d = input_2d if prepared_data is None else prepared_data.reshape(rows, hidden_size)
 
         def eval_unquantized(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
             up_w = torch.index_select(gate_up_qdata, 0, safe_slot_1d).squeeze(0)
             down_w = torch.index_select(down_qdata, 0, safe_slot_1d).squeeze(0)
             mid = torch.nn.functional.linear(
-                active_2d[row_index : row_index + 1].float(), up_w.float()
+                input_2d[row_index : row_index + 1].float(), up_w.float()
             )
             activated = apply_activation_spec(mid, activation).to(logical_dtype)
             return torch.nn.functional.linear(activated.float(), down_w.float())
@@ -181,12 +171,10 @@ def _make_slot_evaluator(
     assert gate_up_scale is not None
     assert down_scale is not None
 
-    if prepared_data is None:
+    if prepared_scale is None:
         input_q_2d, input_s_1d = int8_ref.prepare_input(input_2d, group_size)
     else:
-        if prepared_scale is None:
-            raise ValueError("ConvRot INT8 prepared_data requires prepared_scale")
-        input_q_2d = prepared_data.reshape(rows, hidden_size)
+        input_q_2d = input_2d.reshape(rows, hidden_size)
         input_s_1d = prepared_scale.reshape(rows)
 
     def eval_int8(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
@@ -223,7 +211,6 @@ def moe_ffn_reference(
     down_qdata: torch.Tensor,
     down_scale: torch.Tensor | None,
     expert_to_slot: torch.Tensor | None = None,
-    prepared_data: torch.Tensor | None = None,
     prepared_scale: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     *,
@@ -243,6 +230,7 @@ def moe_ffn_reference(
     up_bound: float | None = None,
     gate_alpha: float | None = None,
     up_bias: float | None = None,
+    logical_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Run an independent PyTorch reference across routed expert slots."""
     act = validate_moe_activation(
@@ -256,8 +244,9 @@ def moe_ffn_reference(
     rows = math.prod(input.shape[:-1])
     hidden_size = input.shape[-1]
     top_k = topk_ids.shape[-1]
+    out_dtype = input.dtype if logical_dtype is None else logical_dtype
     num_slots = down_block_scales.shape[0] if down_block_scales is not None else down_qdata.shape[0]
-    result = torch.zeros_like(input, memory_format=torch.contiguous_format) if out is None else out
+    result = torch.zeros(input.shape, device=input.device, dtype=out_dtype) if out is None else out
     out_2d = result.view(rows, hidden_size) if rows else result.reshape(0, hidden_size)
 
     num_experts = num_slots if expert_to_slot is None else expert_to_slot.shape[0]
@@ -273,8 +262,7 @@ def moe_ffn_reference(
             gate_up_scale,
             down_qdata,
             down_scale,
-            logical_dtype=input.dtype,
-            prepared_data=prepared_data,
+            logical_dtype=out_dtype,
             prepared_scale=prepared_scale,
             group_size=group_size,
             activation=act,
@@ -309,10 +297,10 @@ def moe_ffn_reference(
                 had_hit = had_hit | is_hit
 
             if accumulate:
-                updated = (out_2d[row_index].float() + accumulated).to(input.dtype)
+                updated = (out_2d[row_index].float() + accumulated).to(out_dtype)
                 out_2d[row_index].copy_(torch.where(had_hit, updated, out_2d[row_index]))
             else:
-                out_2d[row_index].copy_(accumulated.to(input.dtype))
+                out_2d[row_index].copy_(accumulated.to(out_dtype))
     return result
 
 

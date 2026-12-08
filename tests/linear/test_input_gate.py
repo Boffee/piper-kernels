@@ -11,7 +11,7 @@ import triton
 from _accelerators import convrot_int8_w8a8_available
 from torch.nn import functional
 
-from piper_kernels import linear_prepared, linear_projections, prepare_input
+from piper_kernels import linear, linear_projections, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 _REQUIRES_INT8_LINEAR = pytest.mark.skipif(
@@ -196,7 +196,7 @@ def test_dense_cpu_input_gate_parity_extremes_and_gradcheck(
     g = torch.randn(2, 5, gate_cols, dtype=torch.float64) * 2.0
 
     prep = prepare_input(x, w1, input_gate=g, input_gate_type=gate_type)
-    y1 = linear_prepared(prep, w1, b1)
+    y1 = linear(prep, w1, b1)
     y1_proj, y2_proj = linear_projections(
         x, [(w1, b1), w2], input_gate=g, input_gate_type=gate_type
     )
@@ -280,14 +280,14 @@ def test_gpu_convrot_int8_fused_input_gate_parity_and_launch(
         triton.knobs.runtime.launch_enter_hook.add(hook)
         try:
             prep_fused = prepare_input(x, w, input_gate=gate, input_gate_type=gate_type)
-            out_fused = linear_prepared(prep_fused, w, b)
+            out_fused = linear(prep_fused, w, b)
             torch.cuda.synchronize()
         finally:
             triton.knobs.runtime.launch_enter_hook.remove(hook)
 
         assert any("rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
         gated_ref = _reference_gate(x, gate, gate_type)
-        out_ref = linear_prepared(prepare_input(gated_ref, w), w, b)
+        out_ref = linear(prepare_input(gated_ref, w), w, b)
         (out_proj,) = linear_projections(x, [(w, b)], input_gate=gate, input_gate_type=gate_type)
 
     tol = 3e-2 if gate_type == "sigmoid" else 8e-2
@@ -329,14 +329,14 @@ def test_gpu_qsa_decode_trellis_int8_parity_and_stacked() -> None:
         assert prep_trellis.scale is not None
         assert prep_int8.scale is not None
         assert torch.equal(prep_trellis.scale, prep_int8.scale)
-        # End-to-end Trellis linear_projections matches prepare_input + linear_prepared.
+        # End-to-end Trellis linear_projections matches prepare_input + linear.
         (out_trellis_e2e,) = linear_projections(x_dec, [w_trellis], input_gate=gate_dec)
-        out_trellis_ref = linear_prepared(prep_trellis, w_trellis)
+        out_trellis_ref = linear(prep_trellis, w_trellis)
         torch.testing.assert_close(out_trellis_e2e, out_trellis_ref, atol=0.0, rtol=0.0)
 
         # 1-D decode vector [K] + 1-D per-head gate [H] fuses cleanly on GPU.
         (out_1d_gpu,) = linear_projections(x_dec[0, 0], [w_i8], input_gate=gate_dec[0, 0, :24])
-        exp_1d_gpu = linear_prepared(
+        exp_1d_gpu = linear(
             prepare_input(_reference_gate(x_dec[0, 0], gate_dec[0, 0, :24], "sigmoid"), w_i8), w_i8
         )
         torch.testing.assert_close(out_1d_gpu, exp_1d_gpu, atol=2e-2, rtol=2e-2)
@@ -373,9 +373,7 @@ def test_gpu_input_gate_static_residual_wide_and_fallback() -> None:
         gs[0, 0] = -math.inf
         gs[0, 1] = math.inf
         (out_static,) = linear_projections(xs, [w_static], input_gate=gs)
-        exp_static = linear_prepared(
-            prepare_input(_reference_gate(xs, gs, "sigmoid"), w_static), w_static
-        )
+        exp_static = linear(prepare_input(_reference_gate(xs, gs, "sigmoid"), w_static), w_static)
         torch.testing.assert_close(out_static, exp_static, atol=2e-2, rtol=2e-2)
 
         w_dense = torch.randn(128, 512, device="cuda", dtype=torch.bfloat16) * 0.05
@@ -387,7 +385,7 @@ def test_gpu_input_gate_static_residual_wide_and_fallback() -> None:
         gated_res = _reference_gate(res_exp, gs, "sigmoid")
         torch.testing.assert_close(y_d, functional.linear(gated_res, w_dense), atol=1e-2, rtol=1e-2)
         torch.testing.assert_close(
-            y_q, linear_prepared(prepare_input(gated_res, w_dyn), w_dyn), atol=2e-2, rtol=2e-2
+            y_q, linear(prepare_input(gated_res, w_dyn), w_dyn), atol=2e-2, rtol=2e-2
         )
 
         k_wide = 9216
@@ -396,14 +394,12 @@ def test_gpu_input_gate_static_residual_wide_and_fallback() -> None:
         ww_hp = torch.randn(128, k_wide, device="cuda", dtype=torch.bfloat16) * 0.02
         ww = ConvRotInt8Tensor.from_hp(ww_hp, group_size=64)
         (out_wide,) = linear_projections(xw, [ww], input_gate=gw)
-        exp_wide = linear_prepared(prepare_input(_reference_gate(xw, gw, "sigmoid"), ww), ww)
+        exp_wide = linear(prepare_input(_reference_gate(xw, gw, "sigmoid"), ww), ww)
         torch.testing.assert_close(out_wide, exp_wide, atol=3e-2, rtol=3e-2)
 
         g_non2d = torch.randn(8, 2, 512, device="cuda", dtype=torch.bfloat16).transpose(0, 1)
         (out_fb,) = linear_projections(xs, [w_dyn], input_gate=g_non2d)
-        exp_fb = linear_prepared(
-            prepare_input(_reference_gate(xs, g_non2d, "sigmoid"), w_dyn), w_dyn
-        )
+        exp_fb = linear(prepare_input(_reference_gate(xs, g_non2d, "sigmoid"), w_dyn), w_dyn)
         torch.testing.assert_close(out_fb, exp_fb, atol=2e-2, rtol=2e-2)
 
 

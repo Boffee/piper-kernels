@@ -787,7 +787,6 @@ def _run_int8_prefill_chunk(
 
 def _prepare_int8_input_gpu(
     input_2d: torch.Tensor,
-    prepared_data: torch.Tensor | None,
     prepared_scale: torch.Tensor | None,
     group_size: int,
     *,
@@ -795,13 +794,8 @@ def _prepare_int8_input_gpu(
     int8_backend: LinearBackend,
     up_prep_plan: LinearExecutionPlan | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if prepared_data is not None:
-        assert prepared_scale is not None
-        rows, hidden_size = input_2d.shape
-        return (
-            prepared_data.reshape(rows, hidden_size).contiguous(),
-            prepared_scale.reshape(rows).contiguous(),
-        )
+    if prepared_scale is not None:
+        return input_2d.contiguous(), prepared_scale.reshape(input_2d.shape[0]).contiguous()
     assert up_prep_plan is not None
     return int8_backend.prepare_input_with_plan(
         input_2d.contiguous(),
@@ -818,7 +812,6 @@ def _dispatch_int8_prefill_chunks(
     input_2d: torch.Tensor,
     ids_2d: torch.Tensor,
     weights_2d: torch.Tensor,
-    prepared_data: torch.Tensor | None,
     prepared_scale: torch.Tensor | None,
     out_2d: torch.Tensor,
     *,
@@ -826,18 +819,16 @@ def _dispatch_int8_prefill_chunks(
     chunk_rows: int,
 ) -> None:
     rows = input_2d.shape[0]
-    prep_q_full = None if prepared_data is None else prepared_data.reshape(rows, ctx.hidden_size)
     prep_s_full = None if prepared_scale is None else prepared_scale.reshape(rows)
     up_prep_plan = (
         None
-        if prepared_data is not None
+        if prepared_scale is not None
         else int8_backend.policy.select_execution_plan(ctx.target, in_features=ctx.hidden_size)
     )
     for start in range(0, rows, chunk_rows):
         end = min(start + chunk_rows, rows)
         inp_q_chunk, inp_s_chunk = _prepare_int8_input_gpu(
             input_2d[start:end],
-            None if prep_q_full is None else prep_q_full[start:end],
             None if prep_s_full is None else prep_s_full[start:end],
             ctx.weights.group_size,
             target=ctx.target,
@@ -876,7 +867,6 @@ def _dispatch_w8a8_gemv_chunks(
     input_2d: torch.Tensor,
     ids_2d: torch.Tensor,
     weights_2d: torch.Tensor,
-    prepared_data: torch.Tensor | None,
     prepared_scale: torch.Tensor | None,
     out_2d: torch.Tensor,
     *,
@@ -905,12 +895,11 @@ def _dispatch_w8a8_gemv_chunks(
     down_n_tiles, down_k_iters, down_tile_bytes = down_geom
     up_prep_plan = (
         None
-        if prepared_data is not None
+        if prepared_scale is not None
         else int8_backend.policy.select_execution_plan(ctx.target, in_features=ctx.hidden_size)
     )
     inp_q_2d, inp_s_1d = _prepare_int8_input_gpu(
         input_2d,
-        prepared_data,
         prepared_scale,
         ctx.weights.group_size,
         target=ctx.target,
@@ -1037,7 +1026,6 @@ def _dispatch_int8_moe(
     input_2d: torch.Tensor,
     ids_2d: torch.Tensor,
     weights_2d: torch.Tensor,
-    prepared_data: torch.Tensor | None,
     prepared_scale: torch.Tensor | None,
     out_2d: torch.Tensor,
 ) -> None:
@@ -1075,7 +1063,6 @@ def _dispatch_int8_moe(
             input_2d,
             ids_2d,
             weights_2d,
-            prepared_data,
             prepared_scale,
             out_2d,
             int8_backend=int8_backend,
@@ -1101,7 +1088,6 @@ def _dispatch_int8_moe(
         input_2d,
         ids_2d,
         weights_2d,
-        prepared_data,
         prepared_scale,
         out_2d,
         int8_backend=int8_backend,
@@ -1364,7 +1350,6 @@ def _dispatch_trellis_moe(
     input_2d: torch.Tensor,
     ids_2d: torch.Tensor,
     weights_2d: torch.Tensor,
-    prepared_data: torch.Tensor | None,
     prepared_scale: torch.Tensor | None,
     out_2d: torch.Tensor,
 ) -> None:
@@ -1393,9 +1378,9 @@ def _dispatch_trellis_moe(
         assert w.gate_up_block_scales is not None
         assert w.down_block_scales is not None
         decode_plan = plan.decode_plan
-        # Only overlap up_swiglu with internal prepare_input; when prepared_input is supplied,
+        # Only overlap up_swiglu with internal prepare_input; when prepared input is supplied,
         # moe_router may immediately precede up_swiglu and write topk_ids.
-        up_pdl_wait = ctx.target.supports_pdl and prepared_data is None and input_2d.shape[0] == 1
+        up_pdl_wait = ctx.target.supports_pdl and prepared_scale is None and input_2d.shape[0] == 1
         launchers = _build_trellis_w8a8_launchers(
             ctx, decode_plan, out_2d.dtype, up_pdl_wait=up_pdl_wait
         )
@@ -1404,7 +1389,6 @@ def _dispatch_trellis_moe(
             input_2d,
             ids_2d,
             weights_2d,
-            prepared_data,
             prepared_scale,
             out_2d,
             int8_backend=int8_backend,
@@ -1431,7 +1415,6 @@ def _dispatch_trellis_moe(
         input_2d,
         ids_2d,
         weights_2d,
-        prepared_data,
         prepared_scale,
         out_2d,
         int8_backend=int8_backend,
@@ -1512,7 +1495,6 @@ def _dispatch_unquantized_moe(
     input_2d: torch.Tensor,
     ids_2d: torch.Tensor,
     weights_2d: torch.Tensor,
-    prepared_data: torch.Tensor | None,
     out_2d: torch.Tensor,
 ) -> None:
     bytes_per_pair = _schedule.prefill_bytes_per_pair(
@@ -1524,12 +1506,11 @@ def _dispatch_unquantized_moe(
     )
     rows = input_2d.shape[0]
     chunk_rows = _schedule.select_prefill_chunk_rows(rows, ids_2d.shape[1], bytes_per_pair)
-    source = input_2d if prepared_data is None else prepared_data.reshape(rows, ctx.hidden_size)
     for start in range(0, rows, chunk_rows):
         end = min(start + chunk_rows, rows)
         _run_unquantized_chunk(
             ctx,
-            source[start:end].contiguous(),
+            input_2d[start:end].contiguous(),
             ids_2d[start:end],
             weights_2d[start:end],
             out_2d[start:end],
@@ -1547,8 +1528,9 @@ def run_moe_ffn(
     rows = math.prod(inp.shape[:-1])
     hidden_size = inp.shape[-1]
     top_k = ops.topk_ids.shape[-1]
+    out_dtype = inp.dtype if ops.logical_dtype is None else ops.logical_dtype
     result = (
-        torch.empty_like(inp, memory_format=torch.contiguous_format) if ops.out is None else ops.out
+        torch.empty(inp.shape, device=inp.device, dtype=out_dtype) if ops.out is None else ops.out
     )
     out_2d = result.view(rows, hidden_size)
     input_2d = inp.reshape(rows, hidden_size)
@@ -1578,89 +1560,15 @@ def run_moe_ffn(
         activation=w.activation,
     )
     if w.gate_up_block_scales is not None:
-        _dispatch_trellis_moe(
-            ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, ops.prepared_scale, out_2d
-        )
+        _dispatch_trellis_moe(ctx, input_2d, ids_2d, weights_2d, ops.prepared_scale, out_2d)
     elif w.gate_up_qdata.is_floating_point():
-        _dispatch_unquantized_moe(ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, out_2d)
+        _dispatch_unquantized_moe(ctx, input_2d, ids_2d, weights_2d, out_2d)
     else:
-        _dispatch_int8_moe(
-            ctx, input_2d, ids_2d, weights_2d, ops.prepared_data, ops.prepared_scale, out_2d
-        )
+        _dispatch_int8_moe(ctx, input_2d, ids_2d, weights_2d, ops.prepared_scale, out_2d)
     return result
-
-
-def moe_ffn(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    gate_up_qdata: torch.Tensor,
-    gate_up_scale: torch.Tensor | None,
-    down_qdata: torch.Tensor,
-    down_scale: torch.Tensor | None,
-    expert_to_slot: torch.Tensor | None = None,
-    prepared_data: torch.Tensor | None = None,
-    prepared_scale: torch.Tensor | None = None,
-    out: torch.Tensor | None = None,
-    *,
-    target: AcceleratorTarget | None = None,
-    accumulate: bool = False,
-    group_size: int = 0,
-    activation_fn: str = "swiglu",
-    up_first: bool = False,
-    active_slots_hint: int = 0,
-    gate_up_block_scales: torch.Tensor | None = None,
-    down_block_scales: torch.Tensor | None = None,
-    gate_up_row_offsets: torch.Tensor | None = None,
-    down_row_offsets: torch.Tensor | None = None,
-    gate_up_slot_offsets: torch.Tensor | None = None,
-    down_slot_offsets: torch.Tensor | None = None,
-    gate_up_block_size: int = 0,
-    down_block_size: int = 0,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
-) -> torch.Tensor:
-    """Thin flat-argument wrapper around ``run_moe_ffn``."""
-    return run_moe_ffn(
-        _ops._MoEOperands(
-            input,
-            topk_ids,
-            topk_weights,
-            _ops._MoEWeightStorage(
-                gate_up_qdata,
-                gate_up_scale,
-                down_qdata,
-                down_scale,
-                group_size,
-                activation_fn,
-                up_first,
-                gate_up_block_scales,
-                down_block_scales,
-                gate_up_row_offsets,
-                down_row_offsets,
-                gate_up_slot_offsets,
-                down_slot_offsets,
-                gate_up_block_size,
-                down_block_size,
-                gate_bound,
-                up_bound,
-                gate_alpha,
-                up_bias,
-            ),
-            expert_to_slot,
-            prepared_data,
-            prepared_scale,
-            out,
-            accumulate,
-            active_slots_hint,
-        ),
-        target=target,
-    )
 
 
 __all__ = [
     "compile_moe_kernels",
-    "moe_ffn",
+    "run_moe_ffn",
 ]

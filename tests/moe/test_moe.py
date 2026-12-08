@@ -30,8 +30,7 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import LazyDict
 
 from piper_kernels.ops import (
-    MoEActivation,
-    PreparedInput,
+    PreparedActivation,
     moe_ffn,
     moe_router,
     prepare_input,
@@ -49,7 +48,7 @@ MoEFormat = Literal[
     "convrot_int8",
     "convrot_trellis",
 ]
-ActivationKind = MoEActivation
+ActivationKind = Literal["gelu_tanh", "swiglu"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,7 +312,7 @@ class _MoEFixture:
 
 
 def _call_moe(
-    x: torch.Tensor,
+    x: torch.Tensor | PreparedActivation,
     weights: _MoEFixture,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -335,7 +334,7 @@ def _call_moe(
     )
 
 
-def _prep_moe(x: torch.Tensor, weights: _MoEFixture, **kwargs: Any) -> PreparedInput:
+def _prep_moe(x: torch.Tensor, weights: _MoEFixture, **kwargs: Any) -> PreparedActivation:
     return prepare_input(x, weights.gate_up, **kwargs)
 
 
@@ -673,18 +672,15 @@ def _reference_for_weights(
     topk_weights: torch.Tensor,
     *,
     expert_to_slot: torch.Tensor | None = None,
-    prepared_input: PreparedInput | None = None,
+    prepared: PreparedActivation | None = None,
     out: torch.Tensor | None = None,
     accumulate: bool = False,
 ) -> torch.Tensor:
-    prepared_data = None if prepared_input is None else prepared_input.data.cpu()
-    prepared_scale = (
-        None
-        if (prepared_input is None or prepared_input.scale is None)
-        else prepared_input.scale.cpu()
-    )
+    ref_input = x.cpu() if prepared is None else prepared.data.cpu()
+    prepared_scale = None if (prepared is None or prepared.scale is None) else prepared.scale.cpu()
+    logical_dtype = None if prepared is None else prepared.logical_dtype
     return moe_reference.moe_ffn_reference(
-        x.cpu(),
+        ref_input,
         topk_ids.cpu(),
         topk_weights.cpu(),
         weights.gate_up_qdata.cpu(),
@@ -692,7 +688,6 @@ def _reference_for_weights(
         weights.down_qdata.cpu(),
         None if weights.down_scale is None else weights.down_scale.cpu(),
         None if expert_to_slot is None else expert_to_slot.cpu(),
-        prepared_data,
         prepared_scale,
         None if out is None else out.detach().cpu().clone(),
         accumulate=accumulate,
@@ -723,6 +718,7 @@ def _reference_for_weights(
         up_bound=weights.up_bound,
         gate_alpha=weights.gate_alpha,
         up_bias=weights.up_bias,
+        logical_dtype=logical_dtype,
     )
 
 
@@ -959,7 +955,7 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
 
     prep_data = torch.zeros((1, 128), dtype=torch.int8)
     prep_scale = torch.ones((1,), dtype=torch.float32)
-    bad_dtype_prep = PreparedInput(
+    bad_dtype_prep = PreparedActivation(
         format="convrot_int8",
         data=prep_data.to(torch.float32),
         scale=prep_scale,
@@ -968,7 +964,7 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
         in_features=128,
         group_size=weights.group_size,
     )
-    bad_noncontig_prep = PreparedInput(
+    bad_noncontig_prep = PreparedActivation(
         format="convrot_int8",
         data=torch.zeros((1, 256), dtype=torch.int8)[:, ::2],
         scale=prep_scale,
@@ -977,7 +973,7 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
         in_features=128,
         group_size=weights.group_size,
     )
-    bad_missing_scale = PreparedInput(
+    bad_missing_scale = PreparedActivation(
         format="convrot_int8",
         data=prep_data,
         scale=None,
@@ -987,20 +983,18 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
         group_size=weights.group_size,
     )
     for bad_prep in (bad_dtype_prep, bad_noncontig_prep, bad_missing_scale):
-        with pytest.raises(ValueError, match="prepared_input"):
+        with pytest.raises(ValueError, match="PreparedActivation"):
             _call_moe(
-                x,
+                bad_prep,
                 weights,
                 topk_ids,
                 topk_weights,
                 out=out,
                 accumulate=True,
-                prepared_input=bad_prep,
             )
         assert torch.equal(out.view(torch.uint16), before_bits)
 
-    x_fp16 = torch.randn((1, 128), dtype=torch.float16)
-    bad_fp16_prep = PreparedInput(
+    bad_fp16_prep = PreparedActivation(
         format="dense",
         data=torch.zeros((1, 128), dtype=torch.float16),
         scale=None,
@@ -1009,13 +1003,12 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
         in_features=128,
         group_size=0,
     )
-    with pytest.raises(ValueError, match="prepared_input"):
+    with pytest.raises(ValueError, match="PreparedActivation"):
         _call_moe(
-            x_fp16,
+            bad_fp16_prep,
             trellis_weights,
             topk_ids,
             topk_weights.to(torch.float16),
-            prepared_input=bad_fp16_prep,
         )
 
     with torch.enable_grad():
@@ -1039,11 +1032,7 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
             )
         with pytest.raises(RuntimeError, match="autograd"):
             _call_moe(
-                x_fp16,
-                trellis_weights,
-                topk_ids,
-                topk_weights.to(torch.float16),
-                prepared_input=PreparedInput(
+                PreparedActivation(
                     format="convrot_int8",
                     data=torch.zeros((1, 128), dtype=torch.int8),
                     scale=torch.ones((1,), dtype=torch.float32, requires_grad=True),
@@ -1052,6 +1041,9 @@ def test_validation_errors_leave_caller_out_untouched() -> None:
                     in_features=128,
                     group_size=64,
                 ),
+                trellis_weights,
+                topk_ids,
+                topk_weights.to(torch.float16),
             )
         with pytest.raises(RuntimeError, match="gradients"):
             _call_moe(
@@ -1286,57 +1278,51 @@ def test_gpu_two_wave_prepared_input_accumulation_formats(
     wave2_map = torch.tensor([-1, -1, -1, 2, -1, 3], device="cuda", dtype=torch.int64)
 
     prepared = _prep_moe(x, weights)
-    expected = _call_moe(
-        x, weights, topk_ids, topk_weights, expert_to_slot=full_map, prepared_input=prepared
-    )
+    expected = _call_moe(prepared, weights, topk_ids, topk_weights, expert_to_slot=full_map)
 
     acc = torch.empty_like(x)
     _call_moe(
-        x,
+        prepared,
         weights,
         topk_ids,
         topk_weights,
         expert_to_slot=wave1_map,
         out=acc,
         accumulate=False,
-        prepared_input=prepared,
     )
     _call_moe(
-        x,
+        prepared,
         weights,
         topk_ids,
         topk_weights,
         expert_to_slot=wave2_map,
         out=acc,
         accumulate=True,
-        prepared_input=prepared,
     )
     rtol = 1e-2
     atol = 1e-2
     torch.testing.assert_close(acc, expected, rtol=rtol, atol=atol)
 
-    # PreparedInput owns an independent snapshot even when wave 1 writes out=x.
+    # PreparedActivation owns an independent snapshot even when wave 1 writes out=x.
     x_inout = x.clone()
     prepared_inout = _prep_moe(x_inout, weights)
     _call_moe(
-        x_inout,
+        prepared_inout,
         weights,
         topk_ids,
         topk_weights,
         expert_to_slot=wave1_map,
         out=x_inout,
         accumulate=False,
-        prepared_input=prepared_inout,
     )
     _call_moe(
-        x_inout,
+        prepared_inout,
         weights,
         topk_ids,
         topk_weights,
         expert_to_slot=wave2_map,
         out=x_inout,
         accumulate=True,
-        prepared_input=prepared_inout,
     )
     torch.testing.assert_close(x_inout, expected, rtol=rtol, atol=atol)
 
@@ -1550,9 +1536,9 @@ def test_gpu_noncontiguous_inputs_and_aliasing_guards() -> None:
     prep_shift = _prep_moe(x_prep_shift, w_tr)
     out_prep_shift = buf_prep[1:]
     expected_prep_shift = _reference_for_weights(
-        x_prep_shift, w_tr, ids3, wts3, prepared_input=prep_shift
+        x_prep_shift, w_tr, ids3, wts3, prepared=prep_shift
     )
-    _call_moe(x_prep_shift, w_tr, ids3, wts3, out=out_prep_shift, prepared_input=prep_shift)
+    _call_moe(prep_shift, w_tr, ids3, wts3, out=out_prep_shift)
     _assert_matches_reference(
         out_prep_shift, expected_prep_shift, weight_format="convrot_trellis", dtype=torch.float32
     )
@@ -1567,7 +1553,7 @@ def test_gpu_noncontiguous_inputs_and_aliasing_guards() -> None:
         wts_alias_buf, expected_alias, weight_format="convrot_trellis", dtype=torch.float32
     )
 
-    # Exact M=1 in-place out is input stays valid (including with PreparedInput).
+    # Exact M=1 in-place out is input stays valid (including with PreparedActivation).
     x_inplace = x1.clone()
     expected_m1_inplace = _reference_for_weights(x_inplace, w_tr, ids1, wts3[:1])
     assert _call_moe(x_inplace, w_tr, ids1, wts3[:1], out=x_inplace) is x_inplace
@@ -1579,12 +1565,11 @@ def test_gpu_noncontiguous_inputs_and_aliasing_guards() -> None:
     prep_inplace = _prep_moe(x_alias_prep, w_tr)
     assert (
         _call_moe(
-            x_alias_prep,
+            prep_inplace,
             w_tr,
             ids1,
             wts3[:1],
             out=x_alias_prep,
-            prepared_input=prep_inplace,
         )
         is x_alias_prep
     )
@@ -1647,11 +1632,7 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
     )
     with torch.enable_grad(), pytest.raises(ValueError, match="scale must be None"):
         _call_moe(
-            x,
-            unquant_w,
-            ids,
-            wts,
-            prepared_input=PreparedInput(
+            PreparedActivation(
                 format="dense",
                 data=torch.zeros((1, 64), dtype=torch.float16),
                 scale=torch.ones((1,), dtype=torch.float32, requires_grad=True),
@@ -1660,6 +1641,9 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
                 in_features=64,
                 group_size=0,
             ),
+            unquant_w,
+            ids,
+            wts,
         )
     with pytest.raises(ValueError, match="scale must be None"):
         torch.ops.piper_kernels.moe_ffn(
@@ -1800,12 +1784,12 @@ def test_gpu_autocast_and_bf16_rounding_parity() -> None:
         assert prep_autocast.data.dtype is (
             torch.int8 if prep_autocast.format == "convrot_int8" else torch.float32
         )
-        out_autocast = _call_moe(x, weights, ids, wts, prepared_input=prep_autocast)
+        out_autocast = _call_moe(prep_autocast, weights, ids, wts)
         assert out_autocast.dtype is torch.float16
         assert torch.equal(out_autocast, _call_moe(x, weights, ids, wts))
 
         prep_int8_ac = _prep_moe(x_ac, w_int8_ac)
-        out_int8_ac = _call_moe(x_ac, w_int8_ac, ids_ac, wts_ac, prepared_input=prep_int8_ac)
+        out_int8_ac = _call_moe(prep_int8_ac, w_int8_ac, ids_ac, wts_ac)
         assert torch.equal(out_int8_ac, _call_moe(x_ac, w_int8_ac, ids_ac, wts_ac))
 
     # BF16 ConvRot Trellis prepared vs unprepared parity on a rounding-sensitive group-16 vector.
@@ -1827,7 +1811,7 @@ def test_gpu_autocast_and_bf16_rounding_parity() -> None:
         torch.int8 if prep_bf16.format == "convrot_int8" else torch.float32
     )
     assert torch.equal(
-        _call_moe(x_round, w_bf16, ids, wts.to(torch.bfloat16), prepared_input=prep_bf16),
+        _call_moe(prep_bf16, w_bf16, ids, wts.to(torch.bfloat16)),
         _call_moe(x_round, w_bf16, ids, wts.to(torch.bfloat16)),
     )
 
@@ -1892,7 +1876,7 @@ def test_faketensor_cuda_prepare_and_moe_ffn_all_formats() -> None:
                 down_block_size=w_fmt.down_block_size,
             )
             fprep = _prep_moe(fx, fake_w)
-            fout = _call_moe(fx, fake_w, fids, fwts, prepared_input=fprep)
+            fout = _call_moe(fprep, fake_w, fids, fwts)
             assert fout.shape == (1, 64)
             assert fout.dtype is torch.bfloat16
             assert fout.device.type == "cuda"
@@ -1924,10 +1908,10 @@ import torch
 torch.cuda.get_device_capability = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
 torch.cuda.get_device_properties = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
 
-from piper_kernels.ops import PreparedInput, moe_ffn, prepare_input
+from piper_kernels.ops import PreparedActivation, moe_ffn, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
-assert PreparedInput.__name__ == "PreparedInput"
+assert PreparedActivation.__name__ == "PreparedActivation"
 torch.manual_seed(7)
 gate_up_hp = torch.randn((3, 256, 128), dtype=torch.bfloat16) * 0.1
 down_hp = torch.randn((3, 128, 128), dtype=torch.bfloat16) * 0.1
@@ -2175,7 +2159,7 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
 
     # Prepared input validation & leaving caller out untouched.
     for bad_prep in (
-        PreparedInput(
+        PreparedActivation(
             format="convrot_int8",
             data=torch.zeros((1, 128), dtype=torch.int8),
             scale=None,
@@ -2184,7 +2168,7 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
             in_features=128,
             group_size=64,
         ),
-        PreparedInput(
+        PreparedActivation(
             format="convrot_int8",
             data=torch.zeros((1, 128), dtype=torch.float32),
             scale=torch.ones((1,), dtype=torch.float32),
@@ -2193,7 +2177,7 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
             in_features=128,
             group_size=64,
         ),
-        PreparedInput(
+        PreparedActivation(
             format="dense",
             data=torch.zeros((1, 128), dtype=torch.bfloat16),
             scale=None,
@@ -2202,7 +2186,7 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
             in_features=128,
             group_size=0,
         ),
-        PreparedInput(
+        PreparedActivation(
             format="convrot_int8",
             data=torch.zeros((1, 128), dtype=torch.int8),
             scale=torch.ones((1,), dtype=torch.float32),
@@ -2212,12 +2196,12 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
             group_size=16,
         ),
     ):
-        with pytest.raises(ValueError, match=r"(prepared_input|scale must be None)"):
-            _call_moe(x, weights, ids, wts, out=out, accumulate=True, prepared_input=bad_prep)
+        with pytest.raises(ValueError, match=r"(PreparedActivation|scale must be None)"):
+            _call_moe(bad_prep, weights, ids, wts, out=out, accumulate=True)
         assert torch.equal(out, before)
 
-    # Valid INT8 prepared_input is accepted by ConvRot Trellis reference execution.
-    valid_int8_prep = PreparedInput(
+    # Valid INT8 PreparedActivation is accepted by ConvRot Trellis reference execution.
+    valid_int8_prep = PreparedActivation(
         format="convrot_int8",
         data=torch.zeros((1, 128), dtype=torch.int8),
         scale=torch.ones((1,), dtype=torch.float32),
@@ -2226,7 +2210,7 @@ def test_cpu_trellis_aliasing_and_autograd_guards() -> None:
         in_features=128,
         group_size=64,
     )
-    int8_prep_out = _reference_for_weights(x, weights, ids, wts, prepared_input=valid_int8_prep)
+    int8_prep_out = _reference_for_weights(x, weights, ids, wts, prepared=valid_int8_prep)
     assert torch.equal(int8_prep_out, torch.zeros_like(x))
 
     # Autograd guard on scale.
@@ -2343,14 +2327,13 @@ def test_gpu_trellis_prepared_waves_and_misses() -> None:
         x, w, ids, wts, expert_to_slot=slot_map, out=out, accumulate=True
     )
     _call_moe(
-        x,
+        prep,
         w,
         ids,
         wts,
         expert_to_slot=slot_map,
         out=out,
         accumulate=True,
-        prepared_input=prep,
     )
     _assert_matches_reference(out, expected, weight_format="convrot_trellis", dtype=torch.bfloat16)
 
@@ -2392,7 +2375,7 @@ def test_trellis_faketensor_and_meta_dispatch() -> None:
             down_block_size=128,
         )
         fprep = _prep_moe(fx, fake_w)
-        fout = _call_moe(fx, fake_w, fids, fwts, prepared_input=fprep)
+        fout = _call_moe(fprep, fake_w, fids, fwts)
         assert fout.shape == (2, 128)
         assert fout.dtype is torch.bfloat16
 
@@ -2772,52 +2755,48 @@ def test_gpu_two_wave_prepared_input_accumulation() -> None:
     wave2_map = torch.tensor([-1, -1, -1, 2, -1, 3], device="cuda", dtype=torch.int64)
 
     prepared = _prep_moe(x, weights)
-    expected = _call_moe(x, weights, ids, wts, expert_to_slot=full_map, prepared_input=prepared)
+    expected = _call_moe(prepared, weights, ids, wts, expert_to_slot=full_map)
     acc = torch.empty_like(x)
     _call_moe(
-        x,
+        prepared,
         weights,
         ids,
         wts,
         expert_to_slot=wave1_map,
         out=acc,
         accumulate=False,
-        prepared_input=prepared,
     )
     _call_moe(
-        x,
+        prepared,
         weights,
         ids,
         wts,
         expert_to_slot=wave2_map,
         out=acc,
         accumulate=True,
-        prepared_input=prepared,
     )
     torch.testing.assert_close(acc, expected, rtol=1e-2, atol=1e-2)
 
-    # PreparedInput owns an independent snapshot even when wave 1 writes out=x.
+    # PreparedActivation owns an independent snapshot even when wave 1 writes out=x.
     x_inout = x.clone()
     prepared_inout = _prep_moe(x_inout, weights)
     _call_moe(
-        x_inout,
+        prepared_inout,
         weights,
         ids,
         wts,
         expert_to_slot=wave1_map,
         out=x_inout,
         accumulate=False,
-        prepared_input=prepared_inout,
     )
     _call_moe(
-        x_inout,
+        prepared_inout,
         weights,
         ids,
         wts,
         expert_to_slot=wave2_map,
         out=x_inout,
         accumulate=True,
-        prepared_input=prepared_inout,
     )
     torch.testing.assert_close(x_inout, expected, rtol=1e-2, atol=1e-2)
 
@@ -2936,7 +2915,7 @@ def test_gpu_faketensor_prepare_and_ffn(weight_format: MoEFormat, group_size: in
         fids = torch.empty((1, 2), device="cuda", dtype=torch.int64)
         fwts = torch.empty((1, 2), device="cuda", dtype=torch.bfloat16)
         fprep = _prep_moe(fx, weights)
-        fout = _call_moe(fx, weights, fids, fwts, prepared_input=fprep)
+        fout = _call_moe(fprep, weights, fids, fwts)
         assert fout.shape == (1, 128)
         assert fout.dtype is torch.bfloat16
         assert fout.device.type == "cuda"
@@ -2985,7 +2964,7 @@ def test_gpu_torch_compile_fullgraph(weight_format: MoEFormat, group_size: int) 
 
     def run_prepared(inp: torch.Tensor, r_ids: torch.Tensor, r_wts: torch.Tensor) -> torch.Tensor:
         prep = _prep_moe(inp, weights)
-        return _call_moe(inp, weights, r_ids, r_wts, expert_to_slot=slot_map, prepared_input=prep)
+        return _call_moe(prep, weights, r_ids, r_wts, expert_to_slot=slot_map)
 
     def run_inplace(
         inp: torch.Tensor, r_ids: torch.Tensor, r_wts: torch.Tensor, out_buf: torch.Tensor
@@ -3155,7 +3134,7 @@ def test_gpu_numerical_overflow_zero_scale_and_bf16_parity() -> None:
     prep_wide = _prep_moe(x_wide, w_wide)
     assert prep_wide.scale is not None
     assert torch.isfinite(prep_wide.scale).all()
-    actual_wide = _call_moe(x_wide, w_wide, wide_ids, wide_wts, prepared_input=prep_wide)
+    actual_wide = _call_moe(prep_wide, w_wide, wide_ids, wide_wts)
     expected_wide = _reference_for_weights(x_wide, w_wide, wide_ids, wide_wts)
     assert torch.isfinite(actual_wide).all()
     assert float(actual_wide.abs().max()) > 0.0
@@ -3288,7 +3267,7 @@ def test_gpu_noncurrent_device_preserves_caller_device() -> None:
         prepared = _prep_moe(x, weights)
         assert torch.cuda.current_device() == 0
         assert prepared.data.device == target_device
-        actual = _call_moe(x, weights, ids, wts, prepared_input=prepared)
+        actual = _call_moe(prepared, weights, ids, wts)
         assert torch.cuda.current_device() == 0
         assert actual.device == target_device
         expected = _reference_for_weights(x, weights, ids, wts)
@@ -3476,29 +3455,25 @@ def test_gpu_small_batch_matches_reference() -> None:
     wave1 = torch.tensor([3, -1, 1, -1, -1, -1], device="cuda", dtype=torch.int64)
     wave2 = torch.tensor([-1, -1, -1, -1, 0, 2], device="cuda", dtype=torch.int64)
     prep = _prep_moe(x_wave, weights)
-    expected_full = _call_moe(
-        x_wave, weights, ids_wave, wts_wave, expert_to_slot=slot_map, prepared_input=prep
-    )
+    expected_full = _call_moe(prep, weights, ids_wave, wts_wave, expert_to_slot=slot_map)
     out_wave = x_wave.clone()
     _call_moe(
-        out_wave,
+        prep,
         weights,
         ids_wave,
         wts_wave,
         expert_to_slot=wave1,
         out=out_wave,
         accumulate=False,
-        prepared_input=prep,
     )
     _call_moe(
-        out_wave,
+        prep,
         weights,
         ids_wave,
         wts_wave,
         expert_to_slot=wave2,
         out=out_wave,
         accumulate=True,
-        prepared_input=prep,
     )
     rtol = 1e-2 if weight_format != "convrot_int8" else 2e-2
     atol = 1e-2 if weight_format != "convrot_int8" else 2e-2
@@ -3917,14 +3892,13 @@ def test_gpu_small_batch_compile_dynamic() -> None:
     ) -> torch.Tensor:
         prep = _prep_moe(inp, weights)
         return _call_moe(
-            inp,
+            prep,
             weights,
             r_ids,
             r_wts,
             expert_to_slot=slot_map,
             out=out_buf,
             accumulate=True,
-            prepared_input=prep,
             active_slots_hint=hint,
         )
 
@@ -4007,7 +3981,7 @@ def test_gpu_small_batch_noncurrent_device() -> None:
         prepared = _prep_moe(x_d1, w_d1)
         assert torch.cuda.current_device() == 0
         assert prepared.data.device == target_device
-        actual = _call_moe(x_d1, w_d1, ids_d1, wts_d1, prepared_input=prepared)
+        actual = _call_moe(prepared, w_d1, ids_d1, wts_d1)
         assert torch.cuda.current_device() == 0
         assert actual.device == target_device
         expected = _reference_for_weights(x_d1, w_d1, ids_d1, wts_d1)
@@ -4298,30 +4272,28 @@ def test_gpu_prefill_skew_tails_waves_and_launches() -> None:
         ids_mix,
         wts_mix,
         expert_to_slot=slot_w1,
-        prepared_input=prep,
+        prepared=prep,
         out=exp_w0,
         accumulate=True,
     )
     _call_moe(
-        x_wave,
+        prep,
         w,
         ids_mix,
         wts_mix,
         expert_to_slot=slot_w0,
         out=x_wave,
         accumulate=True,
-        prepared_input=prep,
     )
     assert (
         _call_moe(
-            x_wave,
+            prep,
             w,
             ids_mix,
             wts_mix,
             expert_to_slot=slot_w1,
             out=x_wave,
             accumulate=True,
-            prepared_input=prep,
         )
         is x_wave
     )
@@ -4531,14 +4503,13 @@ def test_gpu_prefill_compile_dynamic_all_regimes() -> None:
     ) -> torch.Tensor:
         prep = _prep_moe(inp, weights)
         return _call_moe(
-            inp,
+            prep,
             weights,
             r_ids,
             r_wts,
             expert_to_slot=slot_map,
             out=out_buf,
             accumulate=True,
-            prepared_input=prep,
             active_slots_hint=hint,
         )
 
@@ -4594,7 +4565,7 @@ def test_gpu_prefill_noncurrent_device() -> None:
         prepared = _prep_moe(x_d1, w_d1)
         assert torch.cuda.current_device() == 0
         assert prepared.data.device == target_device
-        actual = _call_moe(x_d1, w_d1, ids_d1, wts_d1, prepared_input=prepared)
+        actual = _call_moe(prepared, w_d1, ids_d1, wts_d1)
         assert torch.cuda.current_device() == 0
         assert actual.device == target_device
         expected = _reference_for_weights(x_d1, w_d1, ids_d1, wts_d1)
@@ -5416,14 +5387,13 @@ def test_gpu_trellis_m1_and_batched_parity(
     acc_before = acc.clone()
     for wave in (wave1, wave2):
         _call_moe(
-            x,
+            prep,
             weights,
             topk_ids,
             topk_weights,
             expert_to_slot=wave,
             out=acc,
             accumulate=True,
-            prepared_input=prep,
         )
     _assert_trellis_decode_matches_oracle(
         acc,
@@ -5624,47 +5594,43 @@ def test_gpu_trellis_prefill_parity_and_multichunk(
     out_acc = torch.full_like(x, 0.75)
     oracle_acc = out_acc.clone()
     _call_moe(
-        x,
+        prep,
         weights,
         topk_ids,
         topk_weights,
         expert_to_slot=wave1,
         out=out_acc,
         accumulate=True,
-        prepared_input=prep,
     )
     _call_moe(
-        x,
+        prep,
         weights,
         topk_ids,
         topk_weights,
         expert_to_slot=wave2,
         out=out_acc,
         accumulate=True,
-        prepared_input=prep,
     )
     if _INT8_MOE_GPU_AVAILABLE:
         int8_oracle = _decode_trellis_moe_weights_to_int8(weights)
         prep_i8 = _prep_moe(x, int8_oracle)
         _call_moe(
-            x,
+            prep_i8,
             int8_oracle,
             topk_ids,
             topk_weights,
             expert_to_slot=wave1,
             out=oracle_acc,
             accumulate=True,
-            prepared_input=prep_i8,
         )
         _call_moe(
-            x,
+            prep_i8,
             int8_oracle,
             topk_ids,
             topk_weights,
             expert_to_slot=wave2,
             out=oracle_acc,
             accumulate=True,
-            prepared_input=prep_i8,
         )
         torch.testing.assert_close(out_acc, oracle_acc, rtol=1e-4, atol=1e-4)
     else:
@@ -5730,13 +5696,12 @@ def test_gpu_trellis_prefill_edge_cases() -> None:
     prep = _prep_moe(x, weights)
     alias_out = x.clone()
     _call_moe(
-        alias_out,
+        prep,
         weights,
         ids_i32,
         wts,
         expert_to_slot=map_i32,
         out=alias_out,
-        prepared_input=prep,
     )
     torch.testing.assert_close(alias_out, direct, rtol=1e-5, atol=1e-5)
 
@@ -6045,7 +6010,7 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
                 assert prep.scale.dtype is torch.float32
             actual, launches = _record_triton_launches(
                 lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(
-                    x, w, ids, wts, prepared_input=prep
+                    prep if prep is not None else x, w, ids, wts
                 )
             )
             if rows == 1:
@@ -6268,7 +6233,7 @@ def test_gpu_rdna4_sparse_decode_compile_dynamic() -> None:
                 )
 
 
-def _assert_trellis_int8_prepared(prep: PreparedInput, rows: int, hidden: int) -> None:
+def _assert_trellis_int8_prepared(prep: PreparedActivation, rows: int, hidden: int) -> None:
     assert prep.format == "convrot_int8"
     assert prep.data.shape == (rows, hidden)
     assert prep.data.dtype is torch.int8
@@ -6380,7 +6345,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
                 _assert_trellis_int8_prepared(prep, rows, hidden)
             actual, launches = _record_triton_launches(
                 lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(
-                    x, w, ids, wts, prepared_input=prep
+                    prep if prep is not None else x, w, ids, wts
                 )
             )
             if rows == 1:
@@ -6441,9 +6406,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
             prep = _prep_moe(x, w)
             _assert_trellis_int8_prepared(prep, rows, hidden)
             actual_prep, prep_launches = _record_triton_launches(
-                lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(
-                    x, w, ids, wts, prepared_input=prep
-                )
+                lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(prep, w, ids, wts)
             )
             assert sum("trellis_moe_gluon_w8a8_kernel" in name for name in prep_launches) == 2
             assert not any("rotate" in name or "quantize_rows" in name for name in prep_launches)
@@ -6566,7 +6529,7 @@ def test_gpu_sm120_trellis_w8a8_cuda_graph_shifted_offsets_and_fallback() -> Non
         _assert_trellis_int8_prepared(prep_fb, rows, 256)
         out_fb_prep, launches_fb_prep = _record_triton_launches(
             lambda x_fb=x_fb, ids_fb=ids_fb, wts_fb=wts_fb, prep_fb=prep_fb: _call_moe(
-                x_fb, w_32, ids_fb, wts_fb, prepared_input=prep_fb
+                prep_fb, w_32, ids_fb, wts_fb
             )
         )
         assert not any("rotate" in name or "quantize_rows" in name for name in launches_fb_prep)
@@ -6662,14 +6625,13 @@ def test_gpu_trellis_compile_dynamic_all_regimes() -> None:
     ) -> torch.Tensor:
         prep = _prep_moe(inp, weights)
         return _call_moe(
-            inp,
+            prep,
             weights,
             r_ids,
             r_wts,
             expert_to_slot=slot_map,
             out=out_buf,
             accumulate=True,
-            prepared_input=prep,
         )
 
     torch._dynamo.reset()
@@ -7881,7 +7843,7 @@ def test_gpu_swiglu_clamped_parity_all_formats_and_regimes(
 
     # Verify prepare_input reuse matches direct execution.
     prep = _prep_moe(x, weights)
-    actual_prep = _call_moe(x, weights, ids, wts, prepared_input=prep)
+    actual_prep = _call_moe(prep, weights, ids, wts)
     torch.testing.assert_close(actual_prep, actual, rtol=1e-3, atol=1e-3)
 
 
@@ -8152,6 +8114,33 @@ def _assert_moe_custom_ops_pass_opcheck(device: str) -> None:
             {**kwargs, "accumulate": True},
         )
         assert set(res_inplace.values()) == {"SUCCESS"}
+
+    prep_int8 = _prep_moe(x, w)
+    assert prep_int8.scale is not None
+    prep_base = (
+        prep_int8.data,
+        ids,
+        wts,
+        w.gate_up_qdata,
+        w.gate_up_scale,
+        w.down_qdata,
+        w.down_scale,
+    )
+    prep_kwargs = {
+        **full_kwargs,
+        "prepared_scale": prep_int8.scale,
+        "logical_dtype": x.dtype,
+    }
+    res_prep = torch.library.opcheck(
+        torch.ops.piper_kernels.moe_ffn.default, prep_base, prep_kwargs
+    )
+    assert set(res_prep.values()) == {"SUCCESS"}
+    res_prep_in = torch.library.opcheck(
+        torch.ops.piper_kernels.moe_ffn_.default,
+        (*prep_base, torch.zeros_like(x)),
+        {**prep_kwargs, "accumulate": True},
+    )
+    assert set(res_prep_in.values()) == {"SUCCESS"}
 
 
 @pytest.mark.gpu
@@ -8771,11 +8760,10 @@ def test_unquantized_moe_meta_and_fake_tensor_tracing() -> None:
     assert meta_prep.scale is None
     assert meta_prep.data.device.type == "meta"
     meta_out = _call_moe(
-        meta_x,
+        meta_prep,
         meta_slab,
         torch.empty((3, 2), device="meta", dtype=torch.int64),
         torch.empty((3, 2), device="meta", dtype=torch.bfloat16),
-        prepared_input=meta_prep,
     )
     assert meta_out.shape == meta_x.shape
     assert meta_out.device.type == "meta"
@@ -8957,22 +8945,20 @@ def test_gpu_unquantized_moe_correctness_and_features(dtype: torch.dtype) -> Non
     ids2 = torch.tensor([[3, 5]], device=device, dtype=torch.int64)
     wts2 = torch.tensor([[0.7, 0.3]], device=device, dtype=dtype)
     _call_moe(
-        norm_out,
+        prepared,
         w_slab,
         ids1,
         wts1,
         expert_to_slot=slot_map,
-        prepared_input=prepared,
         out=norm_out,
         accumulate=True,
     )
     _call_moe(
-        norm_out,
+        prepared,
         w_slab,
         ids2,
         wts2,
         expert_to_slot=slot_map,
-        prepared_input=prepared,
         out=norm_out,
         accumulate=True,
     )
@@ -9175,12 +9161,11 @@ def test_gpu_vectorized_weighted_reduce_topk_edge_cases(weight_format: MoEFormat
             init = torch.randn((rows, hidden), device=device, dtype=dtype)
             out = init.clone()
             _call_moe(
-                x,
+                prepared,
                 weights,
                 ids,
                 wts_with_nan,
                 expert_to_slot=slot_map,
-                prepared_input=prepared,
                 out=out,
                 accumulate=True,
             )
@@ -9199,12 +9184,11 @@ def test_gpu_vectorized_weighted_reduce_topk_edge_cases(weight_format: MoEFormat
             miss_ids = torch.full((rows, top_k), 1, device=device, dtype=torch.int64)
             sentinel = torch.full((rows, hidden), -0.0, device=device, dtype=dtype)
             _call_moe(
-                x,
+                prepared,
                 weights,
                 miss_ids,
                 torch.full((rows, top_k), float("nan"), device=device, dtype=dtype),
                 expert_to_slot=slot_map,
-                prepared_input=prepared,
                 out=sentinel,
                 accumulate=True,
             )
@@ -9458,7 +9442,7 @@ def test_gpu_trellis_var1d_aligned_and_batched_single_warp() -> None:
                 torch.randn((rows, top_k), device=device, dtype=torch.float32), dim=-1
             ).to(dtype)
             prepared = _prep_moe(x, weights)
-            out = _call_moe(x, weights, ids, wts, prepared_input=prepared)
+            out = _call_moe(prepared, weights, ids, wts)
             ref = _reference_for_weights(x, weights, ids, wts).to(device)
             _assert_matches_reference(out, ref, weight_format="convrot_trellis", dtype=dtype)
 
@@ -9494,11 +9478,11 @@ def test_gpu_trellis_var1d_aligned_and_batched_single_warp() -> None:
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        _call_moe(x4, weights_graph, ids4, wts4, out=out_graph, prepared_input=prep4)
+        _call_moe(prep4, weights_graph, ids4, wts4, out=out_graph)
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        _call_moe(x4, weights_graph, ids4, wts4, out=out_graph, prepared_input=prep4)
+        _call_moe(prep4, weights_graph, ids4, wts4, out=out_graph)
     out_graph.zero_()
     graph.replay()
     torch.cuda.synchronize()
@@ -9506,7 +9490,7 @@ def test_gpu_trellis_var1d_aligned_and_batched_single_warp() -> None:
 
     if sm80_plus_available():
         _, launches = _record_triton_launches(
-            lambda: _call_moe(x4, weights_graph, ids4, wts4, out=out_graph, prepared_input=prep4)
+            lambda: _call_moe(prep4, weights_graph, ids4, wts4, out=out_graph)
         )
         assert launches == [
             "moe_bucket_tokens_kernel",
@@ -9667,11 +9651,11 @@ def _assert_trellis_cuda_graph_replay(
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        _call_moe(x_buf, weights, ids_buf, wts_buf, out=out_g, prepared_input=prep)
+        _call_moe(prep, weights, ids_buf, wts_buf, out=out_g)
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        _call_moe(x_buf, weights, ids_buf, wts_buf, out=out_g, prepared_input=prep)
+        _call_moe(prep, weights, ids_buf, wts_buf, out=out_g)
     x_buf.copy_(torch.randn_like(x_buf) * 0.25)
     prep_new = _prep_moe(x_buf, weights)
     prep.data.copy_(prep_new.data)
@@ -10418,7 +10402,7 @@ def test_gpu_parameterized_swiglu_moe_parity_all_formats_and_regimes(
 
     prep = _prep_moe(x, base_weights)
     torch.testing.assert_close(
-        _call_moe(x, base_weights, ids, wts, prepared_input=prep),
+        _call_moe(prep, base_weights, ids, wts),
         actual_gpt_oss,
         rtol=1e-3,
         atol=1e-3,
@@ -10512,7 +10496,6 @@ def test_gpu_parameterized_swiglu_moe_magi2_shape_compile_opcheck_and_graph() ->
         w_m2.gate_up_scale,
         w_m2.down_qdata,
         w_m2.down_scale,
-        None,
         None,
         None,
         64,
@@ -10931,9 +10914,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_contracts() -> None:
         )
 
         actual, launches = _record_triton_launches(
-            lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(
-                x, w, ids, wts, prepared_input=prep
-            )
+            lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(prep, w, ids, wts)
         )
         assert launches == [
             "trellis_moe_dp4a_w8a8_up_swiglu_kernel",
@@ -10953,14 +10934,13 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_contracts() -> None:
         base = torch.randn((1, hidden), device=device, dtype=dtype) * 0.5
         out_acc = base.clone()
         _call_moe(
-            x,
+            prep,
             w,
             mixed_ids,
             wts,
             expert_to_slot=slot_map,
             out=out_acc,
             accumulate=True,
-            prepared_input=prep,
         )
         ref_acc = base.to(torch.float32) + _reference_for_weights(
             x, w_i8, mixed_ids, wts, expert_to_slot=slot_map
@@ -10972,28 +10952,26 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_contracts() -> None:
         miss_ids = torch.zeros_like(ids)
         sentinel = torch.full((1, hidden), -0.0, device=device, dtype=dtype)
         _call_moe(
-            x,
+            prep,
             w,
             miss_ids,
             wts,
             expert_to_slot=slot_map,
             out=sentinel,
             accumulate=True,
-            prepared_input=prep,
         )
         assert torch.equal(
             sentinel.view(torch.uint8), torch.full_like(sentinel, -0.0).view(torch.uint8)
         )
         out_zero = torch.ones((1, hidden), device=device, dtype=dtype)
         _call_moe(
-            x,
+            prep,
             w,
             miss_ids,
             wts,
             expert_to_slot=slot_map,
             out=out_zero,
             accumulate=False,
-            prepared_input=prep,
         )
         assert torch.all(out_zero == 0)
 
@@ -11085,7 +11063,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_strided_compile_and_graph() ->
     graph = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):
-        _call_moe(x_s, w_full, ids_k8, wts_k8, out=out_g, accumulate=True, prepared_input=prep_g)
+        _call_moe(prep_g, w_full, ids_k8, wts_k8, out=out_g, accumulate=True)
     out_g.copy_(base_g)
     graph.replay()
     torch.cuda.synchronize()
@@ -11141,9 +11119,7 @@ def test_gpu_sm80_plus_trellis_w8a8_mtp_batched_adaptive_tiles() -> None:
                 ("disjoint", ids_disjoint),
             ):
                 actual, launches = _record_triton_launches(
-                    lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(
-                        x, w, ids, wts, prepared_input=prep
-                    )
+                    lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(prep, w, ids, wts)
                 )
                 assert sum("trellis_moe_dp4a_w8a8_gemv_kernel" in n for n in launches) >= 2
                 assert torch.equal(actual, _call_moe(x, w_i8, ids, wts)), (
@@ -11167,7 +11143,7 @@ def test_gpu_sm80_plus_trellis_w8a8_mtp_batched_adaptive_tiles() -> None:
             graph = torch.cuda.CUDAGraph()
             torch.cuda.synchronize()
             with torch.cuda.graph(graph):
-                _call_moe(x4, w, ids4, wts4, out=out4, prepared_input=prep4)
+                _call_moe(prep4, w, ids4, wts4, out=out4)
             out4.zero_()
             graph.replay()
             torch.cuda.synchronize()
@@ -11216,7 +11192,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_variable_row_tail_coop() -> No
             ).to(dtype)
             actual, launches = _record_triton_launches(
                 lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(
-                    x, w, ids, wts, prepared_input=prep
+                    prep if prep is not None else x, w, ids, wts
                 )
             )
             assert launches == [
@@ -11266,14 +11242,13 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_variable_row_tail_coop() -> No
         base = torch.randn((1, 512), device=device, dtype=dtype) * 0.5
         out_acc = base.clone()
         _call_moe(
-            x_q4,
+            prep_q4,
             w_q4,
             mixed_ids,
             wts,
             expert_to_slot=slot_map,
             out=out_acc,
             accumulate=True,
-            prepared_input=prep_q4,
         )
         ref_acc = base.to(torch.float32) + _reference_for_weights(
             x_q4, w_q4_i8, mixed_ids, wts, expert_to_slot=slot_map
@@ -11286,28 +11261,26 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_variable_row_tail_coop() -> No
         miss_ids = torch.zeros_like(ids)
         sentinel = torch.full((1, 512), -0.0, device=device, dtype=dtype)
         _call_moe(
-            x_q4,
+            prep_q4,
             w_q4,
             miss_ids,
             wts,
             expert_to_slot=slot_map,
             out=sentinel,
             accumulate=True,
-            prepared_input=prep_q4,
         )
         assert torch.equal(
             sentinel.view(torch.uint8), torch.full_like(sentinel, -0.0).view(torch.uint8)
         )
         out_zero = torch.ones((1, 512), device=device, dtype=dtype)
         _call_moe(
-            x_q4,
+            prep_q4,
             w_q4,
             miss_ids,
             wts,
             expert_to_slot=slot_map,
             out=out_zero,
             accumulate=False,
-            prepared_input=prep_q4,
         )
         assert torch.all(out_zero == 0)
 
@@ -11320,7 +11293,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_variable_row_tail_coop() -> No
         graph = torch.cuda.CUDAGraph()
         torch.cuda.synchronize()
         with torch.cuda.graph(graph):
-            _call_moe(x_q4, w_q4, ids, wts, out=out_g, accumulate=True, prepared_input=prep_q4)
+            _call_moe(prep_q4, w_q4, ids, wts, out=out_g, accumulate=True)
         out_g.copy_(base)
         graph.replay()
         torch.cuda.synchronize()
@@ -11462,7 +11435,7 @@ def test_gpu_rdna4_trellis_m1_fused_down_coop_shapes() -> None:
             ).to(dtype)
             actual, launches = _record_triton_launches(
                 lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(
-                    x, w, ids, wts, prepared_input=prep
+                    prep if prep is not None else x, w, ids, wts
                 )
             )
             expected_up = (
@@ -11569,14 +11542,13 @@ def test_gpu_rdna4_trellis_m1_fused_down_coop_edges_and_compile() -> None:
         out_acc = base2.clone()
         _, launches_acc = _record_triton_launches(
             lambda x2=x2, ids2=ids2, wts2=wts2, out_acc=out_acc, prep2=prep2: _call_moe(
-                x2,
+                prep2,
                 w_q4,
                 ids2,
                 wts2,
                 expert_to_slot=slot_map,
                 out=out_acc,
                 accumulate=True,
-                prepared_input=prep2,
             )
         )
         assert "trellis_moe_int8_dot4_down_fused_coop_kernel" in launches_acc
@@ -11613,9 +11585,7 @@ def test_gpu_rdna4_trellis_m1_fused_down_coop_edges_and_compile() -> None:
         graph = torch.cuda.CUDAGraph()
         torch.cuda.synchronize()
         with torch.cuda.graph(graph):
-            _call_moe(
-                x2[:1], w_q4, ids1, wts2[:1], out=out_g, accumulate=True, prepared_input=prep1
-            )
+            _call_moe(prep1, w_q4, ids1, wts2[:1], out=out_g, accumulate=True)
         out_g.copy_(base2[1:2])
         graph.replay()
         torch.cuda.synchronize()
@@ -11816,12 +11786,11 @@ def _assert_nvidia_up_swiglu_strided_and_misses(device: torch.device) -> None:
     prep_strided = _prep_moe(x, w_strided)
     actual, launches = _record_triton_launches(
         lambda: _call_moe(
-            x,
+            prep_strided,
             w_strided,
             ids,
             wts,
             expert_to_slot=slot_map,
-            prepared_input=prep_strided,
         )
     )
     assert launches == [
@@ -11899,9 +11868,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_up_swiglu_variable_row() -> None:
         )
 
         actual, launches = _record_triton_launches(
-            lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(
-                x, w, ids, wts, prepared_input=prep
-            )
+            lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(prep, w, ids, wts)
         )
         assert launches == [
             "trellis_moe_dp4a_w8a8_up_swiglu_kernel",
@@ -11940,9 +11907,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_up_swiglu_variable_row() -> None:
     ids_g = torch.tensor([[0, 3, 5, 7]], device=device, dtype=torch.int64)
     wts_g = torch.full((1, 4), 0.25, device=device, dtype=torch.bfloat16)
     prep_g = _prep_moe(x_g, w_gelu)
-    actual_g, launches_g = _record_triton_launches(
-        lambda: _call_moe(x_g, w_gelu, ids_g, wts_g, prepared_input=prep_g)
-    )
+    actual_g, launches_g = _record_triton_launches(lambda: _call_moe(prep_g, w_gelu, ids_g, wts_g))
     assert launches_g == [
         "trellis_moe_dp4a_w8a8_gemv_kernel",
         "int8_moe_activate_quant_kernel",
@@ -11982,7 +11947,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_up_swiglu_variable_row() -> None:
     graph = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):
-        _call_moe(x_v, w_var, ids_v, wts_v, out=out_v, prepared_input=prep_v)
+        _call_moe(prep_v, w_var, ids_v, wts_v, out=out_v)
     out_v.zero_()
     graph.replay()
     torch.cuda.synchronize()
@@ -12029,19 +11994,19 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_pdl_and_router_graph() -> None:
         torch.cuda.synchronize()
         assert torch.equal(out_full, _call_moe(static_x_full, w_var_i8, ids_v, wts_v))
 
-    # Race-safety: moe_router writes topk_ids immediately before moe_ffn(prepared_input=...).
+    # Race-safety: moe_router writes topk_ids immediately before moe_ffn(PreparedActivation, ...).
     router_w = torch.randn((12, 512), device=device, dtype=torch.bfloat16) * 0.1
     static_x_r = x_v.clone()
     out_r = torch.empty_like(x_v)
     r_ids0, r_wts0 = moe_router(static_x_r, router_w, top_k=9, renormalize=True)
     prep0 = _prep_moe(static_x_r, w_var)
-    _call_moe(static_x_r, w_var, r_ids0, r_wts0, out=out_r, prepared_input=prep0)
+    _call_moe(prep0, w_var, r_ids0, r_wts0, out=out_r)
     torch.cuda.synchronize()
     graph_router = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph_router):
         prep_r = _prep_moe(static_x_r, w_var)
         r_ids, r_wts = moe_router(static_x_r, router_w, top_k=9, renormalize=True)
-        _call_moe(static_x_r, w_var, r_ids, r_wts, out=out_r, prepared_input=prep_r)
+        _call_moe(prep_r, w_var, r_ids, r_wts, out=out_r)
     for replay_seed in (11220, 11221, 11222):
         torch.manual_seed(replay_seed)
         static_x_r.copy_(torch.randn_like(x_v) * 0.25)
@@ -12237,7 +12202,7 @@ def _assert_rdna4_up_swiglu_strided_and_4b(device: torch.device) -> None:
     wts = torch.tensor([[0.25, 0.15, 0.2, 0.1, 0.15, 0.15]], device=device, dtype=torch.bfloat16)
     prep = _prep_moe(x, w_strided)
     actual, launches = _record_triton_launches(
-        lambda: _call_moe(x, w_strided, ids, wts, expert_to_slot=slot_map, prepared_input=prep)
+        lambda: _call_moe(prep, w_strided, ids, wts, expert_to_slot=slot_map)
     )
     assert launches == [
         "trellis_moe_int8_dot4_up_swiglu_kernel",
@@ -12339,7 +12304,7 @@ def _assert_rdna4_up_swiglu_compile_and_graph(device: torch.device) -> None:
     graph = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):
-        _call_moe(x_v, w_var, ids_v, wts_v, out=out_v, prepared_input=prep_v)
+        _call_moe(prep_v, w_var, ids_v, wts_v, out=out_v)
     out_v.zero_()
     graph.replay()
     torch.cuda.synchronize()
@@ -12411,9 +12376,7 @@ def test_gpu_rdna4_trellis_fused_up_swiglu_variable_row() -> None:
         ).to(dtype)
 
         actual, launches = _record_triton_launches(
-            lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(
-                x, w, ids, wts, prepared_input=prep
-            )
+            lambda x=x, w=w, ids=ids, wts=wts, prep=prep: _call_moe(prep, w, ids, wts)
         )
         expected_down = (
             "trellis_moe_int8_dot4_down_fused_coop_kernel"
@@ -12459,9 +12422,7 @@ def test_gpu_rdna4_trellis_fused_up_swiglu_variable_row() -> None:
     ids_g = torch.tensor([[0, 2, 5, 7, 8, 9]], device=device, dtype=torch.int64)
     wts_g = torch.full((1, 6), 1.0 / 6.0, device=device, dtype=torch.bfloat16)
     prep_g = _prep_moe(x_g, w_gelu)
-    actual_g, launches_g = _record_triton_launches(
-        lambda: _call_moe(x_g, w_gelu, ids_g, wts_g, prepared_input=prep_g)
-    )
+    actual_g, launches_g = _record_triton_launches(lambda: _call_moe(prep_g, w_gelu, ids_g, wts_g))
     assert launches_g == [
         "trellis_moe_int8_dot4_gemv_kernel",
         "int8_moe_activate_quant_kernel",
@@ -12494,9 +12455,7 @@ def test_gpu_rdna4_trellis_fused_up_swiglu_variable_row() -> None:
     ids_a = torch.tensor([[0, 2, 5, 7]], device=device, dtype=torch.int64)
     wts_a = torch.full((1, 4), 0.25, device=device, dtype=torch.bfloat16)
     prep_a = _prep_moe(x_a, w_asym)
-    actual_a, launches_a = _record_triton_launches(
-        lambda: _call_moe(x_a, w_asym, ids_a, wts_a, prepared_input=prep_a)
-    )
+    actual_a, launches_a = _record_triton_launches(lambda: _call_moe(prep_a, w_asym, ids_a, wts_a))
     assert launches_a == [
         "trellis_moe_int8_dot4_up_swiglu_kernel",
         "int8_moe_activate_quant_kernel",

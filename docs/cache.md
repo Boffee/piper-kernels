@@ -89,7 +89,7 @@ with torch.inference_mode():
 
     # Wave 0: all currently resident (and warm scratch) experts
     moe_ffn(
-        hidden_states,
+        prepared,
         gate_up_weight,
         down_weight,
         topk_ids,
@@ -97,7 +97,6 @@ with torch.inference_mode():
         expert_to_slot=cache.item_to_slot,
         out=out,
         accumulate=False,
-        prepared_input=prepared,
     )
 
     # Waves 1..W: stream remaining active misses in batches of `cache.num_scratch`
@@ -107,7 +106,7 @@ with torch.inference_mode():
     for w in range(num_waves):
         cache_stage_wave_(plan, cache, w, out=wave_map)
         moe_ffn(
-            hidden_states,
+            prepared,
             gate_up_weight,
             down_weight,
             topk_ids,
@@ -115,7 +114,6 @@ with torch.inference_mode():
             expert_to_slot=wave_map,
             out=out,
             accumulate=True,
-            prepared_input=prepared,
         )
 ```
 

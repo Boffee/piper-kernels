@@ -23,7 +23,7 @@ from piper_kernels.attention import (
     update_sparse_indexer_keys_,
 )
 from piper_kernels.attention._trellis_kv.reference import trellis_kv_attention_reference
-from piper_kernels.ops import PreparedInput, linear_prepared, prepare_input
+from piper_kernels.ops import PreparedActivation, linear, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 _SPARSE_BLOCK_TOKENS = 4
@@ -3816,7 +3816,7 @@ def test_trellis_decode_gate_and_prepare_for_meta() -> None:
     prep_d, lse_d = trellis_attention_decode(
         mq, mpool, None, mnp, attn_gate=mgate_scalar, prepare_for=mdense_w, return_lse=True
     )
-    assert isinstance(prep_d, PreparedInput)
+    assert isinstance(prep_d, PreparedActivation)
     assert prep_d.format == "dense"
     assert prep_d.data.shape == (2, 3, 8 * 256)
     assert prep_d.data.dtype is torch.bfloat16
@@ -3827,7 +3827,7 @@ def test_trellis_decode_gate_and_prepare_for_meta() -> None:
     prep_q = trellis_attention_decode(
         mq, mpool, None, mnp, attn_gate=mgate_full, prepare_for=mint8_w
     )
-    assert isinstance(prep_q, PreparedInput)
+    assert isinstance(prep_q, PreparedActivation)
     assert prep_q.format == "convrot_int8"
     assert prep_q.data.shape == (2, 3, 8 * 256)
     assert prep_q.data.dtype is torch.int8
@@ -3839,7 +3839,7 @@ def test_trellis_decode_gate_and_prepare_for_meta() -> None:
     prep_s, lse_s = trellis_attention_decode(
         mq, mpool, None, mnp, prepare_for=mint8_static_w, return_lse=True
     )
-    assert isinstance(prep_s, PreparedInput)
+    assert isinstance(prep_s, PreparedActivation)
     assert prep_s.format == "convrot_int8"
     assert prep_s.group_size == 64
     assert prep_s.input_scale_source is mstatic_scale
@@ -3964,8 +3964,8 @@ def _make_sparse_inputs(
 
 
 def _assert_convrot_prep_parity(
-    prep_fused: PreparedInput,
-    prep_ref: PreparedInput,
+    prep_fused: PreparedActivation,
+    prep_ref: PreparedActivation,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
     *,
@@ -3982,12 +3982,7 @@ def _assert_convrot_prep_parity(
             .item()
         )
         assert max_s_rel <= 1e-2
-    assert (
-        _cosine_sim(
-            linear_prepared(prep_fused, weight, bias), linear_prepared(prep_ref, weight, bias)
-        )
-        >= 0.9998
-    )
+    assert _cosine_sim(linear(prep_fused, weight, bias), linear(prep_ref, weight, bias)) >= 0.9998
 
 
 def _make_gate_for_mode(
@@ -4062,7 +4057,7 @@ def test_trellis_decode_fused_gate_and_prepare_for_parity(
         prep_fused, lse_fused = trellis_attention_decode(
             q, pool, pt, npages, **tail_kw, prepare_for=o_w, return_lse=True
         )
-        assert isinstance(prep_fused, PreparedInput)
+        assert isinstance(prep_fused, PreparedActivation)
         assert prep_fused.format == "convrot_int8"
         assert prep_fused.data.shape == (batch, seq_q, in_features)
         assert prep_fused.scale is not None
@@ -4141,7 +4136,7 @@ def test_trellis_decode_prepare_for_weight_and_kv_edge_cases() -> None:
             prep_dense.data, out_fp.reshape(2, 4, in_features), atol=0, rtol=0
         )
         torch.testing.assert_close(
-            linear_prepared(prep_dense, w_hp),
+            linear(prep_dense, w_hp),
             torch.nn.functional.linear(out_fp.reshape(2, 4, in_features), w_hp),
             atol=0,
             rtol=0,
@@ -4296,7 +4291,7 @@ def test_trellis_decode_prepare_for_compile_and_graph() -> None:
                 prepare_for=o_w_dyn,
                 return_lse=True,
             )
-            return linear_prepared(prep, o_w_dyn), lse_out
+            return linear(prep, o_w_dyn), lse_out
 
         compiled = torch.compile(_decode_and_proj, fullgraph=True, dynamic=True, backend=counter)
         c1 = _make_sparse_inputs(rk, 8, 3, 5, 16, 256, device=dev, seed=9710)
@@ -4336,7 +4331,7 @@ def test_trellis_decode_prepare_for_compile_and_graph() -> None:
                 prepare_for=o_w_dyn,
                 return_lse=True,
             )
-            return linear_prepared(prep_t, o_w_dyn), lse_t
+            return linear(prep_t, o_w_dyn), lse_t
 
         _ = _decode_tail_and_proj()
         torch.cuda.synchronize()

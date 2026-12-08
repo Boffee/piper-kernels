@@ -533,7 +533,7 @@ def test_dense_prepared_input_and_fp32_bias_cpu() -> None:
     prep = prepare_input(x, qw)
     cos, sin = _make_rope(8, 8)
     actual = projected_attention(
-        x,
+        prep,
         qw,
         kw,
         vw,
@@ -544,7 +544,6 @@ def test_dense_prepared_input_and_fp32_bias_cpu() -> None:
         cos=cos,
         sin=sin,
         attention="sdpa",
-        prepared_input=prep,
     )
     expected = projected_attention(
         x,
@@ -837,8 +836,8 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
         )
     assert torch.equal(out_sentinel, torch.full_like(x_sp, 7.0))
 
-    # Bad prepared_input type/shape
-    with pytest.raises(TypeError, match="PreparedInput"):
+    # Retired prepared_input kwarg and bad PreparedActivation shape/dtype
+    with pytest.raises(TypeError):
         projected_attention(
             x,
             qw,
@@ -847,19 +846,29 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
             ow,
             head_dim=8,
             attention="sdpa",
-            prepared_input=x,  # type: ignore[arg-type]
+            prepared_input=x,  # type: ignore[call-arg]
         )
-    bad_prep = prepare_input(torch.randn(1, 8, 32), qw)
-    with pytest.raises(ValueError, match="prepared_input"):
+    bad_prep = prepare_input(torch.randn(1, 8, 32, dtype=torch.bfloat16), qw.to(torch.bfloat16))
+    with pytest.raises(ValueError, match="dtype"):
         projected_attention(
-            x,
+            bad_prep,
             qw,
             kw,
             vw,
             ow,
             head_dim=8,
             attention="sdpa",
-            prepared_input=bad_prep,
+        )
+    bad_rank_prep = prepare_input(torch.randn(8, 32), qw)
+    with pytest.raises(ValueError, match="3-D"):
+        projected_attention(
+            bad_rank_prep,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=8,
+            attention="sdpa",
         )
 
 
@@ -1059,7 +1068,7 @@ def test_gpu_convrot_int8_dense_cross_attn_head_slices_and_residuals() -> None:
     assert actual.data_ptr() == ptr_before
     torch.testing.assert_close(actual, expected, rtol=8e-2, atol=8e-2)
 
-    # 2) Aliasing safety: residual=x, out=x with broadcast [B, 1, H] gate + prepared_input
+    # 2) Aliasing safety: residual=x, out=x with broadcast [B, 1, H] gate + PreparedActivation
     norm_w = torch.randn(dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     prep = prepare_input(x, qw, norm_weight=norm_w, norm_eps=1e-5)
     b1h_gate = torch.randn(b, 1, dim, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -1087,7 +1096,7 @@ def test_gpu_convrot_int8_dense_cross_attn_head_slices_and_residuals() -> None:
     alias_buf = x.clone()
     alias_ptr = alias_buf.data_ptr()
     actual_alias = projected_attention(
-        alias_buf,
+        prep,
         qw,
         kw,
         vw,
@@ -1106,7 +1115,6 @@ def test_gpu_convrot_int8_dense_cross_attn_head_slices_and_residuals() -> None:
         residual=alias_buf,
         residual_gate=b1h_gate,
         out=alias_buf,
-        prepared_input=prep,
     )
     assert actual_alias is alias_buf
     assert actual_alias.data_ptr() == alias_ptr
@@ -2650,3 +2658,51 @@ def test_gpu_torch_compile_dynamic_auto_chunk_rows_varying_batch_and_seq(
         assert compile_count == warmup_compiles
     finally:
         torch._dynamo.reset()
+
+
+@_gpu
+@pytest.mark.gpu
+def test_gpu_prepared_trellis_general_batches_qkv_projections() -> None:
+    """Verify prepared self-attention batches Trellis Q/K/V into one multi-projection launch."""
+    from triton import knobs as triton_knobs  # noqa: PLC0415
+
+    torch.manual_seed(611)
+    b, s, dim, head_dim = 1, 2, 256, 64
+    x = torch.randn(b, s, dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    qw_hp, kw_hp, vw_hp, ow_hp, _, _, _, _ = _make_dense_weights(
+        dim, 4, 4, head_dim, dim, device="cuda", dtype=torch.bfloat16, seed=613
+    )
+    qw, kw, vw, ow = (
+        ConvRotTrellisTensor.from_hp(w, block_size=64, group_size=64, code_bits=4)
+        for w in (qw_hp, kw_hp, vw_hp, ow_hp)
+    )
+    prep = prepare_input(x, qw)
+
+    with torch.inference_mode():
+        # Warm up both paths before recording kernel launches.
+        expected = projected_attention(x, qw, kw, vw, ow, head_dim=head_dim, attention="sdpa")
+        actual = projected_attention(prep, qw, kw, vw, ow, head_dim=head_dim, attention="sdpa")
+        torch.cuda.synchronize()
+        assert torch.equal(actual, expected)
+
+        launched: list[str] = []
+        prev_hook = triton_knobs.runtime.launch_enter_hook
+
+        def _hook(meta: object) -> None:
+            get_fn = getattr(meta, "get", None)
+            if callable(get_fn):
+                data = get_fn()
+                if isinstance(data, dict) and "name" in data:
+                    launched.append(str(data["name"]))
+
+        triton_knobs.runtime.launch_enter_hook = _hook
+        try:
+            actual2 = projected_attention(prep, qw, kw, vw, ow, head_dim=head_dim, attention="sdpa")
+            torch.cuda.synchronize()
+        finally:
+            triton_knobs.runtime.launch_enter_hook = prev_hook
+
+    assert torch.equal(actual2, expected)
+    # 1 batched multi-projection QKV kernel + 1 o_proj prep + 1 o_proj linear (no separate Q/K/V).
+    assert sum("multi" in name for name in launched) == 1, launched
+    assert sum("rotate_quantize" in name for name in launched) == 1, launched

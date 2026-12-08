@@ -11,7 +11,7 @@ import torch
 
 from piper_kernels._validation import validate_positive_finite_float
 from piper_kernels.attention._validation import validate_attention_gate
-from piper_kernels.ops import PreparedInput
+from piper_kernels.ops import PreparedActivation
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights._convrot._rotation import validate_group_size
 from piper_kernels.weights._convrot.int8._quantization import validate_activation_scale
@@ -1052,7 +1052,7 @@ def trellis_attention_decode(
     active_pages_hint: int = 0,
     query_offset: int | torch.Tensor | None = None,
     prepare_for: torch.Tensor,
-) -> PreparedInput: ...
+) -> PreparedActivation: ...
 
 
 @overload
@@ -1077,7 +1077,7 @@ def trellis_attention_decode(
     active_pages_hint: int = 0,
     query_offset: int | torch.Tensor | None = None,
     prepare_for: torch.Tensor,
-) -> tuple[PreparedInput, torch.Tensor]: ...
+) -> tuple[PreparedActivation, torch.Tensor]: ...
 
 
 @overload
@@ -1102,7 +1102,7 @@ def trellis_attention_decode(
     active_pages_hint: int = 0,
     query_offset: int | torch.Tensor | None = None,
     prepare_for: torch.Tensor | None = None,
-) -> torch.Tensor | PreparedInput | tuple[torch.Tensor | PreparedInput, torch.Tensor]: ...
+) -> torch.Tensor | PreparedActivation | tuple[torch.Tensor | PreparedActivation, torch.Tensor]: ...
 
 
 def trellis_attention_decode(  # noqa: PLR0913
@@ -1126,7 +1126,7 @@ def trellis_attention_decode(  # noqa: PLR0913
     active_pages_hint: int = 0,
     query_offset: int | torch.Tensor | None = None,
     prepare_for: torch.Tensor | None = None,
-) -> torch.Tensor | PreparedInput | tuple[torch.Tensor | PreparedInput, torch.Tensor]:
+) -> torch.Tensor | PreparedActivation | tuple[torch.Tensor | PreparedActivation, torch.Tensor]:
     """Attend grouped queries against a ``TrellisKVPagePool`` (dense paged or 4-token sparse).
 
     Expects token-major ``query`` ``[B, Q, Hq, D]`` and returns ``output`` ``[B, Q, Hq, D]``
@@ -1145,8 +1145,9 @@ def trellis_attention_decode(  # noqa: PLR0913
     When ``prepare_for`` is given a 2-D output projection weight (``ConvRotInt8Tensor``,
     ``ConvRotTrellisTensor``, or dense floating-point ``[out_features, Hq * D]`` matching
     ``query.dtype`` and ``query.device``), fuses ConvRot INT8 rotation/quantization directly
-    into the Split-KV reduction epilogue and returns a :class:`~piper_kernels.ops.PreparedInput`
-    ready for :func:`~piper_kernels.ops.linear_prepared` (or ``(prepared, lse)`` when
+    into the Split-KV reduction epilogue and returns a
+    :class:`~piper_kernels.ops.PreparedActivation` ready for
+    :func:`~piper_kernels.ops.linear` (or ``(prepared, lse)`` when
     ``return_lse=True``).
     """
     if not isinstance(pool, TrellisKVPagePool):
@@ -1278,12 +1279,12 @@ def trellis_attention_decode(  # noqa: PLR0913
             convrot_group_size,
             convrot_input_scale,
         )
-    result: torch.Tensor | PreparedInput
+    result: torch.Tensor | PreparedActivation
     if prepare_for is not None:
         leading_shape = (query.shape[0], query.shape[1])
         in_features = query.shape[2] * query.shape[3]
         if convrot_group_size > 0:
-            result = PreparedInput(
+            result = PreparedActivation(
                 format="convrot_int8",
                 data=output,
                 logical_dtype=query.dtype,
@@ -1294,7 +1295,7 @@ def trellis_attention_decode(  # noqa: PLR0913
                 input_scale_source=convrot_input_scale,
             )
         else:
-            result = PreparedInput(
+            result = PreparedActivation(
                 format="dense",
                 data=output.reshape(query.shape[0], query.shape[1], in_features),
                 logical_dtype=query.dtype,

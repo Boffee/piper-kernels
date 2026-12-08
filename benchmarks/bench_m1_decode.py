@@ -1,4 +1,4 @@
-"""Cold-DRAM ``--cudagraph`` benchmarks for M=1 decode operators (tracking issue #543)."""
+"""Cold-DRAM ``--cudagraph`` benchmarks for M=1..16 decode & speculative verify ops (#543, #579)."""
 
 from __future__ import annotations
 
@@ -20,11 +20,13 @@ from piper_kernels.ops import (
     MoERouterScoring,
     causal_conv1d,
     gated_delta_net,
-    linear_prepared,
+    hc_prepare,
+    linear,
     linear_projections,
     moe_ffn,
     moe_router,
     prepare_input,
+    rms_norm,
 )
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
@@ -238,6 +240,7 @@ def _make_router_call(
 def _bench_moe_router(
     device: torch.device,
     *,
+    tokens: int = 1,
     cudagraph: bool,
     cold: bool,
     cache_mult: float,
@@ -247,7 +250,7 @@ def _bench_moe_router(
     target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
     mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
     print(
-        f"\n=== moe_router M=1 ({mode}, LLC={llc_bytes // _MIB} MiB, "
+        f"\n=== moe_router M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
         f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
     )
     print(
@@ -258,17 +261,17 @@ def _bench_moe_router(
     for case in _ROUTER_CASES:
         sg_rows = case.num_shared if case.has_shared_gate else 0
         w_bytes = (case.num_experts + sg_rows) * case.hidden_size * case.w_dtype.itemsize
-        x_bytes = case.hidden_size * case.x_dtype.itemsize
+        x_bytes = tokens * case.hidden_size * case.x_dtype.itemsize
         extra_bytes = (case.num_experts * 4 if case.has_bias else 0) + (
             case.num_experts * 4 if case.has_corr else 0
         )
-        out_bytes = (case.top_k + case.num_shared) * 8
+        out_bytes = tokens * (case.top_k + case.num_shared) * 8
         total_bytes = w_bytes + x_bytes + extra_bytes + out_bytes
         pool_size = max(1, (target_pool_bytes + w_bytes - 1) // w_bytes) if cold else 16
         alloc_count = pool_size if cold else 1
         scale = case.hidden_size**-0.5
 
-        x = torch.randn(1, case.hidden_size, device=device, dtype=case.x_dtype)
+        x = torch.randn(tokens, case.hidden_size, device=device, dtype=case.x_dtype)
         w_pool = [
             torch.randn(case.num_experts, case.hidden_size, device=device, dtype=case.w_dtype)
             * scale
@@ -456,6 +459,7 @@ def _make_cold_trellis_3d(
 def _bench_moe_trellis(
     device: torch.device,
     *,
+    tokens: int = 1,
     cudagraph: bool,
     cold: bool,
     cache_mult: float,
@@ -465,7 +469,7 @@ def _bench_moe_trellis(
     target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
     mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
     print(
-        f"\n=== moe_ffn Trellis M=1 ({mode}, LLC={llc_bytes // _MIB} MiB, "
+        f"\n=== moe_ffn Trellis M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
         f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
     )
     print(
@@ -476,18 +480,20 @@ def _bench_moe_trellis(
     for idx, case in enumerate(_MOE_TRELLIS_CASES):
         has_shared = case.top_k == 9
         routed_k = 8 if has_shared else case.top_k
+        unique_routed = tokens * routed_k
         avg_bpb = sum(case.routed_bpbs) / len(case.routed_bpbs)
         est_call_bytes = int(
-            case.top_k
+            (unique_routed + (1 if has_shared else 0))
             * (2 * case.inter_size * case.hidden_size + case.hidden_size * case.inter_size)
             * (avg_bpb / case.block_size)
         )
+        min_sets = 16 if tokens == 1 else 6
         n_sets = (
-            max(16, (target_pool_bytes + est_call_bytes - 1) // max(1, est_call_bytes))
+            max(min_sets, (target_pool_bytes + est_call_bytes - 1) // max(1, est_call_bytes))
             if cold
             else 16
         )
-        n_routed = max(routed_k, n_sets * routed_k)
+        n_routed = max(unique_routed, n_sets * unique_routed)
         n_shared = n_sets if has_shared else 1
 
         w_up, up_r, up_s = _make_cold_trellis_3d(
@@ -512,15 +518,22 @@ def _bench_moe_trellis(
             device=device,
             seed=200 + idx,
         )
-        x = torch.randn(1, case.hidden_size, device=device, dtype=torch.bfloat16) * 0.25
+        x = torch.randn(tokens, case.hidden_size, device=device, dtype=torch.bfloat16) * 0.25
         prep = prepare_input(x, w_up) if case.prepared else None
+        inp = prep if prep is not None else x
         out = torch.empty_like(x)
-        wts = torch.full((1, case.top_k), 1.0 / case.top_k, device=device, dtype=torch.bfloat16)
+        wts = torch.full(
+            (tokens, case.top_k), 1.0 / case.top_k, device=device, dtype=torch.bfloat16
+        )
         id_sets = [
             torch.tensor(
                 [
-                    [((s if cold else 0) * routed_k + j) % n_routed for j in range(routed_k)]
+                    [
+                        ((s if cold else 0) * unique_routed + t * routed_k + j) % n_routed
+                        for j in range(routed_k)
+                    ]
                     + ([n_routed + (s if cold else 0)] if has_shared else [])
+                    for t in range(tokens)
                 ],
                 device=device,
                 dtype=torch.int32,
@@ -529,13 +542,13 @@ def _bench_moe_trellis(
         ]
         fns: list[Callable[[], object]] = [
             (
-                lambda x=x, w_up=w_up, w_dn=w_dn, ids=ids, wts=wts, out=out, prep=prep: moe_ffn(
-                    x, w_up, w_dn, ids, wts, out=out, prepared_input=prep
+                lambda inp=inp, w_up=w_up, w_dn=w_dn, ids=ids, wts=wts, out=out: moe_ffn(
+                    inp, w_up, w_dn, ids, wts, out=out
                 )
             )
             for ids in id_sets
         ]
-        total_bytes = routed_k * (up_r + dn_r) + ((up_s + dn_s) if has_shared else 0)
+        total_bytes = unique_routed * (up_r + dn_r) + ((up_s + dn_s) if has_shared else 0)
 
         with torch.inference_mode():
             fns[0]()
@@ -615,6 +628,7 @@ _PREPARE_INPUT_CASES: tuple[_PrepareInputCase, ...] = (
 def _bench_prepare_input(
     device: torch.device,
     *,
+    tokens: int = 1,
     cudagraph: bool,
     cold: bool,
     cache_mult: float,
@@ -624,7 +638,7 @@ def _bench_prepare_input(
     target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
     mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
     print(
-        f"\n=== prepare_input decode ({mode}, LLC={llc_bytes // _MIB} MiB, "
+        f"\n=== prepare_input decode M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
         f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
     )
     print(
@@ -633,6 +647,8 @@ def _bench_prepare_input(
     )
 
     for case in _PREPARE_INPUT_CASES:
+        rows = case.rows * tokens
+        label = case.label.replace(f"M={case.rows}", f"M={rows}", 1)
         w = ConvRotInt8Tensor.from_quantized(
             torch.zeros(64, case.width, device=device, dtype=torch.int8),
             torch.ones(64, device=device, dtype=torch.float32),
@@ -641,21 +657,21 @@ def _bench_prepare_input(
         )
         elem_bytes = 2
         bytes_per_call = (
-            case.rows * case.width * elem_bytes  # x read
-            + case.rows * case.width  # q_out write
-            + case.rows * 4  # scale write
-            + (2 * case.rows * case.width * elem_bytes if case.has_residual else 0)
+            rows * case.width * elem_bytes  # x read
+            + rows * case.width  # q_out write
+            + rows * 4  # scale write
+            + (2 * rows * case.width * elem_bytes if case.has_residual else 0)
             + (case.width * elem_bytes if case.has_norm else 0)
-            + (case.rows * case.width * elem_bytes if case.has_norm_out else 0)
-            + (case.rows * case.width * elem_bytes if case.gate_type is not None else 0)
+            + (rows * case.width * elem_bytes if case.has_norm_out else 0)
+            + (rows * case.width * elem_bytes if case.gate_type is not None else 0)
         )
         pool_len = (
             32 if not cold else max(32, min(256, target_pool_bytes // max(bytes_per_call, 1)))
         )
         x_shape = (
-            (case.rows, case.width // case.group_dim, case.group_dim)
+            (rows, case.width // case.group_dim, case.group_dim)
             if case.group_dim is not None
-            else (case.rows, case.width)
+            else (rows, case.width)
         )
         nw_shape = (
             (case.width // case.group_dim, case.group_dim)
@@ -701,7 +717,7 @@ def _bench_prepare_input(
         bw_gbs = bytes_per_call / (us * 1e-6) / 1e9
         kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
         print(
-            f"{case.label:44s} {pool_len:4d} {bytes_per_call / 1024:8.1f}KB "
+            f"{label:44s} {pool_len:4d} {bytes_per_call / 1024:8.1f}KB "
             f"{us:8.2f} {bw_gbs:8.1f}  {kernel_summary}"
         )
 
@@ -792,6 +808,7 @@ def _make_cold_trellis_2d(
 def _bench_linear_trellis(
     device: torch.device,
     *,
+    tokens: int = 1,
     cudagraph: bool,
     cold: bool,
     cache_mult: float,
@@ -801,7 +818,7 @@ def _bench_linear_trellis(
     target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
     mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
     print(
-        f"\n=== linear_trellis M=1 ({mode}, LLC={llc_bytes // _MIB} MiB, "
+        f"\n=== linear_trellis M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
         f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
     )
     print(
@@ -840,7 +857,8 @@ def _bench_linear_trellis(
             for s in range(1, alloc_count)
         ]
 
-        x = torch.randn((case.rows, case.in_features), device=device, dtype=torch.bfloat16) * 0.25
+        rows = case.rows * tokens
+        x = torch.randn((rows, case.in_features), device=device, dtype=torch.bfloat16) * 0.25
         nw = (
             torch.randn((case.in_features,), device=device, dtype=torch.bfloat16) * 0.1 + 1.0
             if case.with_norm
@@ -849,7 +867,7 @@ def _bench_linear_trellis(
         if case.with_norm and len(case.out_features) == 1:
             fns: list[Callable[[], object]] = [
                 (
-                    lambda inp=x, w=w_pool[s if cold else 0][0], nw_=nw: linear_prepared(
+                    lambda inp=x, w=w_pool[s if cold else 0][0], nw_=nw: linear(
                         prepare_input(inp, w, norm_weight=nw_), w
                     )
                 )
@@ -858,7 +876,7 @@ def _bench_linear_trellis(
         elif len(case.out_features) == 1:
             prep = prepare_input(x, ws0[0])
             fns = [
-                (lambda p=prep, w=w_pool[s if cold else 0][0]: linear_prepared(p, w))
+                (lambda p=prep, w=w_pool[s if cold else 0][0]: linear(p, w))
                 for s in range(pool_size)
             ]
         else:
@@ -902,6 +920,7 @@ class _GdnConvCase:
     kernel_size: int = 4
     ring_size: int = 4
     with_norm: bool = False
+    commit: bool = True
 
 
 _GDN_CONV_CASES: tuple[_GdnConvCase, ...] = (
@@ -912,6 +931,45 @@ _GDN_CONV_CASES: tuple[_GdnConvCase, ...] = (
     _GdnConvCase("Qwen4-35B M=4 16->32 d128 k4 +norm", 1, 4, 16, 32, 128, 128, 4, 4, True),
     _GdnConvCase("Qwen4-35B B=4 M=1 16->32 d128 k4 +norm", 4, 1, 16, 32, 128, 128, 4, 4, True),
 )
+
+
+def _gdn_conv_cases_for_tokens(tokens: int) -> tuple[_GdnConvCase, ...]:
+    if tokens == 1:
+        return _GDN_CONV_CASES
+    return (
+        _GdnConvCase(
+            f"Qwen4-35B M={tokens} 16->32 d128 k4 +norm", 1, tokens, 16, 32, 128, 128, 4, 4, True
+        ),
+        _GdnConvCase(
+            f"Qwen4-35B M={tokens} 16->32 d128 k4 +norm ro",
+            1,
+            tokens,
+            16,
+            32,
+            128,
+            128,
+            4,
+            4,
+            True,
+            commit=False,
+        ),
+        _GdnConvCase(
+            f"Qwen4 M={tokens} 16->48 d128 k4 +norm", 1, tokens, 16, 48, 128, 128, 4, 4, True
+        ),
+        _GdnConvCase(
+            f"Qwen4 M={tokens} 16->48 d128 k4 +norm ro",
+            1,
+            tokens,
+            16,
+            48,
+            128,
+            128,
+            4,
+            4,
+            True,
+            commit=False,
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -974,7 +1032,7 @@ def _make_gdn_unfused_call(
     norm_eps = 1e-6 if case.with_norm else None
 
     def _call() -> torch.Tensor:
-        y = causal_conv1d(inp.qkv, cw, cb, conv_state=cs, commit=True)
+        y = causal_conv1d(inp.qkv, cw, cb, conv_state=cs, commit=case.commit)
         q = y[:, :, :qk_dim].view(case.batch, case.seq_len, case.h_k, case.d_k)
         k = y[:, :, qk_dim : 2 * qk_dim].view(case.batch, case.seq_len, case.h_k, case.d_k)
         v = y[:, :, 2 * qk_dim :].view(case.batch, case.seq_len, case.h_v, case.d_v)
@@ -990,7 +1048,7 @@ def _make_gdn_unfused_call(
             norm_eps=norm_eps,
             norm_gate=inp.z,
             state=state,
-            commit=True,
+            commit=case.commit,
         )
 
     return _call
@@ -1020,7 +1078,7 @@ def _make_gdn_fused_call(
         conv_bias=cb,
         conv_state=cs_ring,
         conv_state_pos=inp.cpos,
-        commit=True,
+        commit=inp.case.commit,
     )
 
 
@@ -1031,14 +1089,16 @@ def _gdn_conv_traffic_bytes(case: _GdnConvCase) -> tuple[int, int]:
     c_dim = 2 * qk_dim + v_dim
     state_len = case.kernel_size - 1
     state_bytes = case.batch * case.h_v * case.d_k * case.d_v * 4
-    conv_rw_bytes = case.batch * (state_len + min(case.seq_len, state_len)) * c_dim * 2
+    state_rw_mult = 2 if case.commit else 1
+    conv_rw_rows = state_len + (min(case.seq_len, state_len) if case.commit else 0)
+    conv_rw_bytes = case.batch * conv_rw_rows * c_dim * 2
     conv_w_bytes = (c_dim * case.kernel_size + c_dim) * 2
     io_bytes = (
         case.batch * case.seq_len * (c_dim + v_dim + (v_dim if case.with_norm else 0)) * 2
         + (case.d_v * 2 if case.with_norm else 0)
         + (case.batch * case.seq_len * case.h_v * 2 + case.h_v * 2) * 4
     )
-    total_bytes = 2 * state_bytes + conv_rw_bytes + conv_w_bytes + io_bytes
+    total_bytes = state_rw_mult * state_bytes + conv_rw_bytes + conv_w_bytes + io_bytes
     per_slot_bytes = state_bytes + case.batch * case.ring_size * c_dim * 2 + conv_w_bytes
     return total_bytes, per_slot_bytes
 
@@ -1046,6 +1106,7 @@ def _gdn_conv_traffic_bytes(case: _GdnConvCase) -> tuple[int, int]:
 def _bench_gdn_conv(
     device: torch.device,
     *,
+    tokens: int = 1,
     cudagraph: bool,
     cold: bool,
     cache_mult: float,
@@ -1055,15 +1116,15 @@ def _bench_gdn_conv(
     target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
     mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
     print(
-        f"\n=== gdn_conv decode ({mode}, LLC={llc_bytes // _MIB} MiB, "
+        f"\n=== gdn_conv decode M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
         f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
     )
     print(
-        f"{'Workload':40s} {'Pool':>4s} {'Bytes':>8s} "
+        f"{'Workload':44s} {'Pool':>4s} {'Bytes':>8s} "
         f"{'Unf us':>8s} {'Fus us':>8s} {'Spd':>6s} {'GB/s':>7s}  {'Fused kernels'}"
     )
 
-    for case in _GDN_CONV_CASES:
+    for case in _gdn_conv_cases_for_tokens(tokens):
         c_dim = 2 * case.h_k * case.d_k + case.h_v * case.d_v
         state_len = case.kernel_size - 1
         total_bytes, per_slot_bytes = _gdn_conv_traffic_bytes(case)
@@ -1139,7 +1200,7 @@ def _bench_gdn_conv(
             f"{len(fus_launched)}x [{', '.join(fus_launched)}] (vs {len(unf_launched)}x)"
         )
         print(
-            f"{case.label:40s} {pool_size:4d} {total_bytes / _MIB:6.2f}MB "
+            f"{case.label:44s} {pool_size:4d} {total_bytes / _MIB:6.2f}MB "
             f"{unf_us:8.2f} {fus_us:8.2f} {speedup:5.2f}x {bw_gbs:7.1f}  {kernel_summary}"
         )
         del cw_pool, cb_pool, state_pool, cs_shift_pool, cs_ring_pool, unfused_fns, fused_fns
@@ -1213,12 +1274,15 @@ def _bench_trellis_decode_case(
     case: _TrellisDecodeEpilogueCase,
     idx: int,
     *,
+    tokens: int = 1,
     cudagraph: bool,
     cold: bool,
     target_pool_bytes: int,
     iters: int,
 ) -> None:
     page_tokens, o_proj_bpbs = 16, (128, 128, 128, 160)  # Qwen4 4.25 bpw variable-row o_proj
+    seq_q = case.seq_q * tokens
+    label = case.label if tokens == 1 else f"Q={seq_q} {case.label}"
     in_features = case.q_heads * case.head_dim
     num_pages = max(16, (case.num_blocks + 3) // 4)
     kv_bytes = case.num_blocks * 4 * case.kv_heads * (case.head_dim // 2 + 4) * 2
@@ -1236,10 +1300,10 @@ def _bench_trellis_decode_case(
     )
 
     q = torch.randn(
-        (case.batch, case.seq_q, case.q_heads, case.head_dim), dtype=torch.bfloat16, device=device
+        (case.batch, seq_q, case.q_heads, case.head_dim), dtype=torch.bfloat16, device=device
     )
     gate = torch.randn(
-        (case.batch, case.seq_q, case.q_heads, 1 if case.gate_scalar else case.head_dim),
+        (case.batch, seq_q, case.q_heads, 1 if case.gate_scalar else case.head_dim),
         dtype=torch.bfloat16,
         device=device,
     )
@@ -1278,7 +1342,7 @@ def _bench_trellis_decode_case(
         for s in range(1, pool_size)
     ]
     gate_flat = (
-        gate.squeeze(-1) if case.gate_scalar else gate.reshape(case.batch, case.seq_q, in_features)
+        gate.squeeze(-1) if case.gate_scalar else gate.reshape(case.batch, seq_q, in_features)
     )
 
     def _make_pair(
@@ -1287,16 +1351,16 @@ def _bench_trellis_decode_case(
         def _unfused() -> object:
             out = trellis_attention_decode(q, kp, pt, **common_kw)
             prep = prepare_input(
-                out.reshape(case.batch, case.seq_q, in_features),
+                out.reshape(case.batch, seq_q, in_features),
                 ow,
                 input_gate=gate_flat,
                 input_gate_type="sigmoid",
             )
-            return linear_prepared(prep, ow)
+            return linear(prep, ow)
 
         def _fused() -> object:
             prep = trellis_attention_decode(q, kp, pt, **common_kw, attn_gate=gate, prepare_for=ow)
-            return linear_prepared(prep, ow)
+            return linear(prep, ow)
 
         return _unfused, _fused
 
@@ -1321,7 +1385,7 @@ def _bench_trellis_decode_case(
     bw_gbs = total_bytes / (fus_us * 1e-6) / 1e9
     kernel_summary = f"{len(fus_launched)}x [{', '.join(fus_launched)}] (vs {len(unf_launched)}x)"
     print(
-        f"{case.label:46s} {pool_size:4d} {total_bytes / _MIB:6.2f}MB "
+        f"{label:46s} {pool_size:4d} {total_bytes / _MIB:6.2f}MB "
         f"{unf_us:8.2f} {fus_us:8.2f} {unf_us / fus_us:5.2f}x {bw_gbs:7.1f}  {kernel_summary}"
     )
 
@@ -1329,6 +1393,7 @@ def _bench_trellis_decode_case(
 def _bench_trellis_decode_epilogue(
     device: torch.device,
     *,
+    tokens: int = 1,
     cudagraph: bool,
     cold: bool,
     cache_mult: float,
@@ -1340,7 +1405,7 @@ def _bench_trellis_decode_epilogue(
     mode = "CUDA/HIP Graph" if cudagraph else "Eager"
     cache_desc = f"Cold DRAM (~{target_pool_bytes / _MIB:.0f} MiB pool)" if cold else "Warm cache"
     print(
-        f"\n=== trellis_attention_decode + attn_gate + prepare_for -> o_proj "
+        f"\n=== trellis_attention_decode M={tokens} + attn_gate + prepare_for -> o_proj "
         f"({mode}, {cache_desc}) ==="
     )
     print(
@@ -1353,11 +1418,217 @@ def _bench_trellis_decode_epilogue(
             device,
             case,
             idx,
+            tokens=tokens,
             cudagraph=cudagraph,
             cold=cold,
             target_pool_bytes=target_pool_bytes,
             iters=iters,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _HcPrepareCase:
+    label: str
+    num_streams: int
+    hidden_size: int
+    rank: int
+    group_size: int = 256
+
+
+_HC_PREPARE_CASES: tuple[_HcPrepareCase, ...] = (
+    _HcPrepareCase("Qwen4 G4 H2048 R256 gs256 int8", 4, 2048, 256, 256),
+    _HcPrepareCase("Qwen4 G4 H2048 R256 gs64 int8", 4, 2048, 256, 64),
+    _HcPrepareCase("Qwen4 G4 H2560 R256 gs256 int8", 4, 2560, 256, 256),
+)
+
+
+def _make_cold_convrot_int8_2d(
+    out_features: int,
+    in_features: int,
+    *,
+    group_size: int,
+    device: torch.device,
+) -> tuple[ConvRotInt8Tensor, int]:
+    qdata = torch.randint(-120, 121, (out_features, in_features), device=device, dtype=torch.int8)
+    scale = torch.full((out_features,), 0.002, device=device, dtype=torch.float32)
+    weight = ConvRotInt8Tensor.from_quantized(
+        qdata,
+        scale,
+        group_size=group_size,
+        logical_dtype=torch.bfloat16,
+    )
+    return weight, out_features * in_features + out_features * 4
+
+
+def _bench_hc_prepare(
+    device: torch.device,
+    *,
+    tokens: int = 1,
+    cudagraph: bool,
+    cold: bool,
+    cache_mult: float,
+    iters: int,
+) -> None:
+    """Benchmark cold-DRAM ConvRotInt8 hc_prepare and 2-op rms_norm(residual)+hc_prepare (#579)."""
+    llc_bytes = _last_level_cache_bytes(device)
+    target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
+    mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
+    print(
+        f"\n=== hc_prepare ConvRotInt8 M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
+        f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
+    )
+    print(
+        f"{'Workload':34s} {'Pool':>4s} {'Bytes':>8s} "
+        f"{'HC us':>8s} {'GB/s':>7s} {'R+N+HC':>8s}  {'HC kernels'}"
+    )
+
+    for case in _HC_PREPARE_CASES:
+        flat = case.num_streams * case.hidden_size
+        w_dn_bytes = case.rank * flat + case.rank * 4
+        w_up_bytes = flat * case.rank + flat * 4
+        w_inj_bytes = case.num_streams * flat * 2
+        act_bytes = tokens * (flat + case.hidden_size + case.num_streams) * 2
+        hc_bytes = w_dn_bytes + w_up_bytes + w_inj_bytes + act_bytes
+        per_slot_bytes = w_dn_bytes + w_up_bytes + w_inj_bytes + flat * 2 + tokens * flat * 2
+        pool_size = (
+            max(8, (target_pool_bytes + per_slot_bytes - 1) // per_slot_bytes) if cold else 16
+        )
+        alloc_count = pool_size if cold else 1
+
+        wd_pool = [
+            _make_cold_convrot_int8_2d(case.rank, flat, group_size=case.group_size, device=device)[
+                0
+            ]
+            for _ in range(alloc_count)
+        ]
+        wu_pool = [
+            _make_cold_convrot_int8_2d(flat, case.rank, group_size=case.group_size, device=device)[
+                0
+            ]
+            for _ in range(alloc_count)
+        ]
+        wi_pool = [
+            torch.randn((case.num_streams, flat), device=device, dtype=torch.bfloat16) * 0.02
+            for _ in range(alloc_count)
+        ]
+        nw_pool = [
+            torch.ones((case.num_streams, case.hidden_size), device=device, dtype=torch.bfloat16)
+            for _ in range(alloc_count)
+        ]
+        streams_pool = [
+            torch.randn(
+                (tokens, case.num_streams, case.hidden_size), device=device, dtype=torch.bfloat16
+            )
+            * 0.25
+            for _ in range(alloc_count)
+        ]
+        x_normed = (
+            torch.randn(
+                (tokens, case.num_streams, case.hidden_size), device=device, dtype=torch.bfloat16
+            )
+            * 0.25
+        )
+        # Keep branch update tiny so repeated in-place CUDA graph replays stay finite.
+        branch_out = (
+            torch.randn((tokens, case.hidden_size), device=device, dtype=torch.bfloat16) * 1e-3
+        )
+        inj_prev = torch.zeros((tokens, case.num_streams), device=device, dtype=torch.bfloat16)
+
+        def _make_hc_only(
+            x_: torch.Tensor,
+            wd: ConvRotInt8Tensor,
+            wu: ConvRotInt8Tensor,
+            wi: torch.Tensor,
+        ) -> Callable[[], object]:
+            return lambda: hc_prepare(x_, wd, wu, inject_weight=wi)
+
+        hc_fns = [
+            _make_hc_only(
+                x_normed,
+                wd_pool[s if cold else 0],
+                wu_pool[s if cold else 0],
+                wi_pool[s if cold else 0],
+            )
+            for s in range(pool_size)
+        ]
+
+        def _make_res_norm_hc(
+            br: torch.Tensor,
+            inj: torch.Tensor,
+            st: torch.Tensor,
+            nw: torch.Tensor,
+            wd: ConvRotInt8Tensor,
+            wu: ConvRotInt8Tensor,
+            wi: torch.Tensor,
+        ) -> Callable[[], object]:
+            def _call() -> object:
+                normed = rms_norm(
+                    br,
+                    nw,
+                    residual=st,
+                    residual_scale=inj,
+                    residual_scale_mode="hc_sigmoid",
+                    eps=1e-6,
+                )
+                return hc_prepare(normed, wd, wu, inject_weight=wi)
+
+            return _call
+
+        two_op_fns = [
+            _make_res_norm_hc(
+                branch_out,
+                inj_prev,
+                streams_pool[s if cold else 0],
+                nw_pool[s if cold else 0],
+                wd_pool[s if cold else 0],
+                wu_pool[s if cold else 0],
+                wi_pool[s if cold else 0],
+            )
+            for s in range(pool_size)
+        ]
+
+        with torch.inference_mode():
+            hc_fns[0]()
+            two_op_fns[0]()
+            torch.cuda.synchronize()
+            with _capture_triton_launches() as hc_launched:
+                hc_fns[0]()
+                torch.cuda.synchronize()
+            with _capture_triton_launches() as two_op_launched:
+                two_op_fns[0]()
+                torch.cuda.synchronize()
+            _stabilize_gpu_clocks(device)
+            hc_us = _bench_pool_us(hc_fns, warmup=4, iters=iters, cudagraph=cudagraph)
+            two_op_us = _bench_pool_us(two_op_fns, warmup=4, iters=iters, cudagraph=cudagraph)
+
+        bw_gbs = hc_bytes / (hc_us * 1e-6) / 1e9
+        kernel_summary = (
+            f"{len(hc_launched)}x [{', '.join(hc_launched)}] (R+N+HC: {len(two_op_launched)}x)"
+        )
+        print(
+            f"{case.label:34s} {pool_size:4d} {hc_bytes / _MIB:6.2f}MB "
+            f"{hc_us:8.2f} {bw_gbs:7.1f} {two_op_us:8.2f}  {kernel_summary}"
+        )
+        del wd_pool, wu_pool, wi_pool, nw_pool, streams_pool, hc_fns, two_op_fns
+
+
+def _parse_tokens(raw: str) -> tuple[int, ...]:
+    values: list[int] = []
+    for part in raw.split(","):
+        stripped = part.strip()
+        if not stripped:
+            continue
+        try:
+            val = int(stripped)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid token count {stripped!r}") from exc
+        if val <= 0:
+            raise argparse.ArgumentTypeError(f"token count must be positive, got {val}")
+        if val not in values:
+            values.append(val)
+    if not values:
+        raise argparse.ArgumentTypeError("at least one positive token count is required")
+    return tuple(values)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1372,9 +1643,16 @@ def main(argv: list[str] | None = None) -> int:
             "linear_trellis",
             "gdn_conv",
             "trellis_decode",
+            "hc_prepare",
         ),
         default="all",
         help="operator subset to benchmark",
+    )
+    parser.add_argument(
+        "--tokens",
+        type=_parse_tokens,
+        default=(1,),
+        help="comma-separated token counts M to benchmark (e.g. '1,2,3,4,5,6'; default: '1')",
     )
     parser.add_argument("--cudagraph", action="store_true", help="replay inside a CUDA/HIP Graph")
     parser.add_argument("--warm", action="store_true", help="reuse one weight copy (warm cache)")
@@ -1392,54 +1670,70 @@ def main(argv: list[str] | None = None) -> int:
     device = torch.device("cuda", torch.cuda.current_device())
     _stabilize_gpu_clocks(device)
 
-    if args.op in ("all", "moe_router"):
-        _bench_moe_router(
-            device,
-            cudagraph=args.cudagraph,
-            cold=not args.warm,
-            cache_mult=args.cache_mult,
-            iters=args.iters,
-        )
-    if args.op in ("all", "moe_trellis"):
-        _bench_moe_trellis(
-            device,
-            cudagraph=args.cudagraph,
-            cold=not args.warm,
-            cache_mult=args.cache_mult,
-            iters=args.iters,
-        )
-    if args.op in ("all", "prepare_input"):
-        _bench_prepare_input(
-            device,
-            cudagraph=args.cudagraph,
-            cold=not args.warm,
-            cache_mult=args.cache_mult,
-            iters=args.iters,
-        )
-    if args.op in ("all", "linear_trellis"):
-        _bench_linear_trellis(
-            device,
-            cudagraph=args.cudagraph,
-            cold=not args.warm,
-            cache_mult=args.cache_mult,
-            iters=args.iters,
-        )
-    if args.op in ("all", "gdn_conv"):
-        _bench_gdn_conv(
-            device,
-            cudagraph=args.cudagraph,
-            cold=not args.warm,
-            cache_mult=args.cache_mult,
-            iters=args.iters,
-        )
-    if args.op in ("all", "trellis_decode"):
-        _bench_trellis_decode_epilogue(
-            device,
-            cudagraph=args.cudagraph,
-            cold=not args.warm,
-            cache_mult=args.cache_mult,
-            iters=args.iters,
-        )
+    for tokens in args.tokens:
+        if args.op in ("all", "moe_router"):
+            _bench_moe_router(
+                device,
+                tokens=tokens,
+                cudagraph=args.cudagraph,
+                cold=not args.warm,
+                cache_mult=args.cache_mult,
+                iters=args.iters,
+            )
+        if args.op in ("all", "moe_trellis"):
+            _bench_moe_trellis(
+                device,
+                tokens=tokens,
+                cudagraph=args.cudagraph,
+                cold=not args.warm,
+                cache_mult=args.cache_mult,
+                iters=args.iters,
+            )
+        if args.op in ("all", "prepare_input"):
+            _bench_prepare_input(
+                device,
+                tokens=tokens,
+                cudagraph=args.cudagraph,
+                cold=not args.warm,
+                cache_mult=args.cache_mult,
+                iters=args.iters,
+            )
+        if args.op in ("all", "linear_trellis"):
+            _bench_linear_trellis(
+                device,
+                tokens=tokens,
+                cudagraph=args.cudagraph,
+                cold=not args.warm,
+                cache_mult=args.cache_mult,
+                iters=args.iters,
+            )
+        if args.op in ("all", "gdn_conv"):
+            _bench_gdn_conv(
+                device,
+                tokens=tokens,
+                cudagraph=args.cudagraph,
+                cold=not args.warm,
+                cache_mult=args.cache_mult,
+                iters=args.iters,
+            )
+        if args.op in ("all", "trellis_decode"):
+            _bench_trellis_decode_epilogue(
+                device,
+                tokens=tokens,
+                cudagraph=args.cudagraph,
+                cold=not args.warm,
+                cache_mult=args.cache_mult,
+                iters=args.iters,
+            )
+        if args.op in ("all", "hc_prepare"):
+            _bench_hc_prepare(
+                device,
+                tokens=tokens,
+                cudagraph=args.cudagraph,
+                cold=not args.warm,
+                cache_mult=args.cache_mult,
+                iters=args.iters,
+            )
     return 0
 
 

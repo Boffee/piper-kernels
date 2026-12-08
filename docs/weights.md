@@ -76,7 +76,7 @@ activation scale. Numerical values are caller preconditions, not runtime scans;
 see the [validation contract](dev/writing-ops.md#validation-contract).
 
 For explicit activated linears, call `linear_projections` (or `prepare_input` +
-`linear_prepared`) from `piper_kernels` / `piper_kernels.ops`. Its
+`linear`) from `piper_kernels` / `piper_kernels.ops`. Its
 `activation_fn="gelu_tanh"` applies tanh-approximate GELU; `"swiglu"` consumes
 `[..., 2 * in_features]` ordered as `[gate | up]` by default (`up_first=False`)
 or `[up | gate]` when `up_first=True`, with optional FP32 parameters
@@ -242,7 +242,7 @@ down_weight = ConvRotInt8Tensor.from_hp(down_hp, group_size=64)
 with torch.inference_mode():
     prepared = prepare_input(hidden_states, gate_up_weight)  # reuse across waves/FFN/linear
     output = moe_ffn(
-        hidden_states,
+        prepared,
         gate_up_weight,
         down_weight,
         topk_ids,
@@ -252,7 +252,6 @@ with torch.inference_mode():
         expert_to_slot=expert_to_slot,  # negative or out-of-range slots skip cleanly on-device
         out=residual_out,
         accumulate=True,  # add weighted slot hits into caller-owned out; all-miss leaves out intact
-        prepared_input=prepared,
     )
 assert output is residual_out and output.shape == (1, hidden_size)
 assert torch.isfinite(output).all()
@@ -267,7 +266,7 @@ evaluate `(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` after optional
 `gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0` for GPT-OSS / MAGI-2; passing bounds
 or non-default `gate_alpha`/`up_bias` with `"gelu_tanh"` raises `ValueError`). `prepare_input` with
 a 3-D weight (`torch.Tensor`, `ConvRotInt8Tensor`, or `ConvRotTrellisTensor`) returns an independent
-`PreparedInput` snapshot safe to reuse across waves even when accumulating into `out=input`
+`PreparedActivation` snapshot safe to reuse across waves even when accumulating into `out=input`
 (storing an independent contiguous floating-point snapshot with `format="dense"` for plain 3-D
 floating-point weights and `(int8, float32)` rotated quantized activations with
 `format="convrot_int8"` for both 3-D `ConvRotInt8Tensor` and 3-D `ConvRotTrellisTensor` across
@@ -356,7 +355,7 @@ All operators work with `torch.compile` directly without custom Inductor
 compiler options:
 
 - **Shared linear preparation & fused activations**: call
-  `piper_kernels.{prepare_input, linear_prepared, linear_projections}`
+  `piper_kernels.{prepare_input, linear, linear_projections}`
   (canonically in `piper_kernels.ops`).
 - **Fused FFN & residual updates**: call `piper_kernels.ffn(..., residual=h, out=h)`.
 - **Fused attention & residual updates**: call
@@ -465,22 +464,22 @@ see [trellis format details](../src/piper_kernels/weights/trellis/README.md).
 When multiple sibling projections, dense FFNs, or routed MoE waves read the same activation
 (such as Q/K/V, gate/up, or router + shared expert + routed experts in an MoE block), use
 `prepare_input` (canonically in `piper_kernels.ops` and re-exported at top-level `piper_kernels`)
-to rotate and quantize the activation once and reuse the resulting `PreparedInput` across
+to rotate and quantize the activation once and reuse the resulting `PreparedActivation` across
 compatible weights:
 
 ```python
 from piper_kernels.ops import (
-    PreparedInput,
-    linear_prepared,
+    PreparedActivation,
+    linear,
     linear_projections,
     prepare_input,
 )
 
-# Explicit snapshot reuse across compatible siblings (and ffn / moe_ffn):
-prepared: PreparedInput = prepare_input(x, w_q)
-q = linear_prepared(prepared, w_q, b_q)
-k = linear_prepared(prepared, w_k, b_k)
-v = linear_prepared(prepared, w_v, b_v)
+# Explicit snapshot reuse across compatible siblings (and ffn / moe_ffn / projected_attention):
+prepared: PreparedActivation = prepare_input(x, w_q)
+q = linear(prepared, w_q, b_q)
+k = linear(prepared, w_k, b_k)
+v = linear(prepared, w_v, b_v)
 
 # Or run arbitrary homogeneous or mixed sibling weights in one call:
 q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
@@ -554,9 +553,9 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 - On NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`), 2-D and 3-D `ConvRotTrellisTensor`
   weights prepare the exact same dynamic rotated INT8 `(int8, float32)` snapshot
   (`format="convrot_int8"`) as dynamic 2-D and 3-D `ConvRotInt8Tensor` weights with matching
-  `group_size`. A single `prepare_input` call can be passed to `linear_prepared`,
-  `piper_kernels.ffn(..., prepared_input=prepared)`, and
-  `piper_kernels.moe_ffn(..., prepared_input=prepared)` with bit-exact parity. Quantized
+  `group_size`. A single `prepare_input` call can be passed directly as `input` to `linear`,
+  `linear_projections`, `piper_kernels.ffn`, `piper_kernels.moe_ffn`, and
+  `piper_kernels.projected_attention` with bit-exact parity. Quantized
   input preparation and fused `norm_*` options raise `ValueError` on CPU without mutating
   `residual`.
 - `linear_projections` validates all sibling operands up front, deduplicates preparation

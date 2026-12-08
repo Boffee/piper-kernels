@@ -10,6 +10,9 @@ import torch
 from piper_kernels._residual import (
     ResidualAdd,
     apply_optional_residual,
+    build_fused_residual,
+    can_use_fused_residual,
+    prepare_residual_target,
     validate_residual_add,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -25,13 +28,13 @@ from piper_kernels.attention._piper import _backend as dense_attn_backend
 from piper_kernels.attention._piper import _quantized_dispatch as dense_quantized_dispatch
 from piper_kernels.attention._sparse_piper import _backend as sparse_attn_backend
 from piper_kernels.attention._sparse_piper._contracts import slice_force_blocks_for_heads
+from piper_kernels.ops import PreparedActivation
 from piper_kernels.ops._linear.convrot.int8 import _backend as int8_linear_backend
 from piper_kernels.ops._linear.convrot.int8 import _ops as int8_linear_ops
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 
 if TYPE_CHECKING:
     from piper_kernels.attention._ops import _AttentionPlan
-    from piper_kernels.ops._linear._ops import PreparedInput
 
 _ACTIVATION_DTYPES = (torch.float16, torch.bfloat16)
 _FAST_NORM_AND_BIAS_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -51,29 +54,14 @@ class _FastInputs:
 
 def _can_use_fused_residual(plan: _AttentionPlan) -> bool:
     res = plan.residual
-    if (
-        res.residual is None
-        or res.out_aliases_operand
-        or (res.out is not None and not res.out.is_contiguous())
-    ):
-        return False
-    if res.gate is None:
-        return True
-    if res.gate.dtype is not res.residual.dtype:
-        return False
-    if res.gate_indices is not None:
-        return True
-    shape = tuple(res.gate.shape)
-    out_features = plan.out_features
-    if shape in ((out_features,), (1, out_features), (1, 1, out_features)):
-        return res.gate.stride(-1) == 1
-    return (
-        shape
-        in (
-            (plan.batch, 1, out_features),
-            (plan.batch, plan.seq_q, out_features),
-        )
-        and res.gate.is_contiguous()
+    return res.residual is not None and can_use_fused_residual(
+        leading_shape=(plan.batch, plan.seq_q),
+        out_features=plan.out_features,
+        residual=res.residual,
+        residual_gate=res.gate,
+        residual_gate_indices=res.gate_indices,
+        out=res.out,
+        out_aliases_operand=res.out_aliases_operand,
     )
 
 
@@ -83,56 +71,34 @@ def _build_fused_residual(
     *,
     force_unit: bool = False,
 ) -> ResidualAdd:
-    rows = cast(int, plan.batch * plan.seq_q)
-    out_features = plan.out_features
     res = plan.residual
-    if force_unit or res.gate is None:
-        gate = target.new_ones((1, out_features))
-        indices = torch.zeros((rows,), dtype=torch.int32, device=target.device)
-        return ResidualAdd(base=target, gate=gate, gate_indices=indices, python_indexing=False)
-    if res.gate_indices is not None:
-        return ResidualAdd(
-            base=target,
-            gate=res.gate,
-            gate_indices=res.gate_indices,
-            python_indexing=res.python_indexing,
-        )
-    shape = tuple(res.gate.shape)
-    if shape in ((out_features,), (1, out_features), (1, 1, out_features)):
-        gate = res.gate.reshape(1, out_features)
-        indices = torch.zeros((rows,), dtype=torch.int32, device=target.device)
-    elif shape == (plan.batch, 1, out_features):
-        gate = res.gate.reshape(cast(int, plan.batch), out_features)
-        indices = torch.arange(cast(int, plan.batch), dtype=torch.int32, device=target.device)
-        indices = indices.repeat_interleave(cast(int, plan.seq_q))
-    else:
-        gate = res.gate.reshape(rows, out_features)
-        indices = torch.arange(rows, dtype=torch.int32, device=target.device)
-    return ResidualAdd(base=target, gate=gate, gate_indices=indices, python_indexing=False)
-
-
-def _prepare_residual_target(residual: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
-    if out is residual:
-        return residual
-    if out is None:
-        return residual.clone(memory_format=torch.contiguous_format)
-    out.copy_(residual)
-    return out
+    fused = build_fused_residual(
+        target=target,
+        leading_shape=(plan.batch, plan.seq_q),
+        rows=cast(int, plan.batch * plan.seq_q),
+        out_features=plan.out_features,
+        residual_gate=res.gate,
+        residual_gate_indices=res.gate_indices,
+        python_indexing=res.python_indexing,
+        force_unit=force_unit,
+    )
+    assert fused is not None
+    return fused
 
 
 def _resolve_fused_residual(
-    input: torch.Tensor,  # noqa: A002
+    ref_tensor: torch.Tensor,
     plan: _AttentionPlan,
 ) -> tuple[torch.Tensor, ResidualAdd]:
     assert plan.residual.residual is not None
     if plan.residual.out is None:
         target = plan.residual.residual.clone(memory_format=torch.contiguous_format)
         fused_res = _build_fused_residual(target, plan)
-        validate_residual_add(input, fused_res, plan.out_features)
+        validate_residual_add(ref_tensor, fused_res, plan.out_features, dtype=plan.dtype)
         return target, fused_res
     fused_res = _build_fused_residual(plan.residual.out, plan)
-    validate_residual_add(input, fused_res, plan.out_features)
-    target = _prepare_residual_target(plan.residual.residual, plan.residual.out)
+    validate_residual_add(ref_tensor, fused_res, plan.out_features, dtype=plan.dtype)
+    target = prepare_residual_target(plan.residual.residual, plan.residual.out)
     return target, fused_res
 
 
@@ -151,13 +117,19 @@ type _Int8SourceCacheEntry = tuple[
 
 
 def _prepare_int8_source(
-    source: torch.Tensor,
+    source: torch.Tensor | PreparedActivation,
     weight: ConvRotInt8Tensor,
     *,
-    prepared_input: PreparedInput | None,
-    source_is_primary: bool,
     cache: list[_Int8SourceCacheEntry],
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if isinstance(source, PreparedActivation):
+        assert source.format == "convrot_int8"
+        assert source.scale is not None
+        b, s = source.leading_shape
+        return (
+            source.data.view(b, s, source.in_features),
+            source.scale.view(b, s),
+        )
     # Match entries by object identity (`is`) rather than `id(...)` dict keys so
     # TorchDynamo does not install per-activation ID_MATCH guards that recompile
     # on every newly allocated input tensor.
@@ -168,20 +140,6 @@ def _prepare_int8_source(
             and cached_scale is weight.act_per_tensor_scale
         ):
             return cached_pair
-    if (
-        source_is_primary
-        and prepared_input is not None
-        and prepared_input.format == "convrot_int8"
-        and prepared_input.group_size == weight.group_size
-        and prepared_input.input_scale_source is weight.act_per_tensor_scale
-        and prepared_input.scale is not None
-    ):
-        pair = (
-            prepared_input.data.view(source.shape[0], source.shape[1], source.shape[2]),
-            prepared_input.scale.view(source.shape[0], source.shape[1]),
-        )
-        cache.append((source, weight.group_size, weight.act_per_tensor_scale, pair))
-        return pair
     pair = int8_linear_ops.prepare_input(
         source.contiguous(),
         weight.group_size,
@@ -215,8 +173,8 @@ def _can_use_dense_fast_path(input: torch.Tensor, plan: _AttentionPlan) -> bool:
     ):
         return False
     if (
-        input.device.type != "cuda"
-        or input.dtype not in _ACTIVATION_DTYPES
+        plan.device.type != "cuda"
+        or plan.dtype not in _ACTIVATION_DTYPES
         or plan.head_dim not in (64, 128)
         or plan.window_left is not None
         or plan.window_right is not None
@@ -272,7 +230,7 @@ def _run_dense_slices(
     q_slice_rows = q_slice_heads * plan.head_dim
     kv_slice_rows = (plan.kv_heads // slices) * plan.head_dim
     slice_chunk_rows = None if resolved_chunk_rows is None else resolved_chunk_rows * slices
-    key_length = cast(int, plan.kv_source.shape[1])
+    key_length = cast(int, plan.seq_kv)
 
     for idx in range(slices):
         qs0, qs1 = idx * q_slice_rows, (idx + 1) * q_slice_rows
@@ -355,9 +313,13 @@ def _run_dense_slices(
     return base_target
 
 
-def try_run_dense(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | None:  # noqa: A002
+def try_run_dense(
+    input: torch.Tensor | PreparedActivation,  # noqa: A002
+    plan: _AttentionPlan,
+) -> torch.Tensor | None:
     """Execute the fused ConvRot INT8 dense fast path when eligible, else return ``None``."""
-    if not _can_use_dense_fast_path(input, plan):
+    ref_tensor = input.data if isinstance(input, PreparedActivation) else input
+    if not _can_use_dense_fast_path(ref_tensor, plan):
         return None
     w = plan.weights
     t = plan.transform
@@ -371,26 +333,12 @@ def try_run_dense(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | N
     assert t.k_sin is not None
 
     qk_quant = dense_quantized_dispatch.select_qk_quantization(
-        AcceleratorTarget.from_device(input.device)
+        AcceleratorTarget.from_device(ref_tensor.device)
     )
     prep_cache: list[_Int8SourceCacheEntry] = []
-    q_in = _prepare_int8_source(
-        input, w.q, prepared_input=plan.prepared_input, source_is_primary=True, cache=prep_cache
-    )
-    k_in = _prepare_int8_source(
-        plan.kv_source,
-        w.k,
-        prepared_input=plan.prepared_input,
-        source_is_primary=(plan.kv_source is input),
-        cache=prep_cache,
-    )
-    v_in = _prepare_int8_source(
-        plan.kv_source,
-        w.v,
-        prepared_input=plan.prepared_input,
-        source_is_primary=(plan.kv_source is input),
-        cache=prep_cache,
-    )
+    q_in = _prepare_int8_source(input, w.q, cache=prep_cache)
+    k_in = _prepare_int8_source(plan.kv_source, w.k, cache=prep_cache)
+    v_in = _prepare_int8_source(plan.kv_source, w.v, cache=prep_cache)
     cos_f32 = t.cos.to(dtype=torch.float32).contiguous()
     sin_f32 = t.sin.to(dtype=torch.float32).contiguous()
     k_cos_f32 = cos_f32 if t.k_cos is t.cos else t.k_cos.to(dtype=torch.float32).contiguous()
@@ -399,7 +347,7 @@ def try_run_dense(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | N
     resolved_chunk_rows = _resolve_chunk_rows(plan.chunk_rows, 128)
 
     if _can_use_fused_residual(plan):
-        target, fused_res = _resolve_fused_residual(input, plan)
+        target, fused_res = _resolve_fused_residual(ref_tensor, plan)
         return _run_dense_slices(
             plan,
             fast,
@@ -410,7 +358,9 @@ def try_run_dense(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | N
         )
 
     if plan.head_slices > 1:
-        zero_base = input.new_zeros((plan.batch, plan.seq_q, plan.out_features))
+        zero_base = torch.zeros(
+            (plan.batch, plan.seq_q, plan.out_features), device=plan.device, dtype=plan.dtype
+        )
         unit_res = _build_fused_residual(zero_base, plan, force_unit=True)
         proj = _run_dense_slices(
             plan,
@@ -462,9 +412,9 @@ def try_run_dense(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | N
             val_q,
             val_m,
             val_mean,
-            cast(int, plan.kv_source.shape[1]),
+            cast(int, plan.seq_kv),
             plan.is_causal,
-            input.dtype,
+            plan.dtype,
             w.o.qdata,
             w.o.scale,
             None if w.o_bias is None else w.o_bias.contiguous(),
@@ -501,8 +451,8 @@ def _can_use_sparse_fast_path(input: torch.Tensor, plan: _AttentionPlan) -> bool
     ):
         return False
     if (
-        input.device.type != "cuda"
-        or input.dtype not in _ACTIVATION_DTYPES
+        plan.device.type != "cuda"
+        or plan.dtype not in _ACTIVATION_DTYPES
         or plan.head_dim not in (64, 128)
         or (isinstance(plan.seq_q, int) and plan.seq_q < 64)
         or not (t.q_use_norm and t.k_use_norm)
@@ -709,9 +659,13 @@ def _run_sparse_slices(
     return base_target
 
 
-def try_run_sparse(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | None:  # noqa: A002
+def try_run_sparse(
+    input: torch.Tensor | PreparedActivation,  # noqa: A002
+    plan: _AttentionPlan,
+) -> torch.Tensor | None:
     """Execute the fused ConvRot INT8 sparse fast path when eligible, else return ``None``."""
-    if not _can_use_sparse_fast_path(input, plan):
+    ref_tensor = input.data if isinstance(input, PreparedActivation) else input
+    if not _can_use_sparse_fast_path(ref_tensor, plan):
         return None
     w = plan.weights
     t = plan.transform
@@ -726,27 +680,15 @@ def try_run_sparse(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | 
     assert t.cos is not None
     assert t.sin is not None
 
-    value_format = int(sparse_attn_backend.require_attention_backend(input).value_format)
+    value_format = int(sparse_attn_backend.require_attention_backend(ref_tensor).value_format)
     prep_cache: list[_Int8SourceCacheEntry] = []
-    q_in = _prepare_int8_source(
-        input, w.q, prepared_input=plan.prepared_input, source_is_primary=True, cache=prep_cache
-    )
-    k_in = _prepare_int8_source(
-        input, w.k, prepared_input=plan.prepared_input, source_is_primary=True, cache=prep_cache
-    )
-    v_in = _prepare_int8_source(
-        input, w.v, prepared_input=plan.prepared_input, source_is_primary=True, cache=prep_cache
-    )
+    q_in = _prepare_int8_source(input, w.q, cache=prep_cache)
+    k_in = _prepare_int8_source(input, w.k, cache=prep_cache)
+    v_in = _prepare_int8_source(input, w.v, cache=prep_cache)
     gate_in = (
         None
         if sp.coarse_gate_weight is None
-        else _prepare_int8_source(
-            input,
-            sp.coarse_gate_weight,
-            prepared_input=plan.prepared_input,
-            source_is_primary=True,
-            cache=prep_cache,
-        )
+        else _prepare_int8_source(input, sp.coarse_gate_weight, cache=prep_cache)
     )
     cos_f32 = t.cos.to(dtype=torch.float32).contiguous()
     sin_f32 = t.sin.to(dtype=torch.float32).contiguous()
@@ -754,7 +696,7 @@ def try_run_sparse(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | 
     resolved_chunk_rows = _resolve_chunk_rows(plan.chunk_rows, 64)
 
     if _can_use_fused_residual(plan):
-        target, fused_res = _resolve_fused_residual(input, plan)
+        target, fused_res = _resolve_fused_residual(ref_tensor, plan)
         return _run_sparse_slices(
             plan,
             fast,
@@ -765,7 +707,9 @@ def try_run_sparse(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | 
         )
 
     if plan.head_slices > 1:
-        zero_base = input.new_zeros((plan.batch, plan.seq_q, plan.out_features))
+        zero_base = torch.zeros(
+            (plan.batch, plan.seq_q, plan.out_features), device=plan.device, dtype=plan.dtype
+        )
         unit_res = _build_fused_residual(zero_base, plan, force_unit=True)
         proj = _run_sparse_slices(
             plan,
@@ -845,7 +789,7 @@ def try_run_sparse(input: torch.Tensor, plan: _AttentionPlan) -> torch.Tensor | 
             w.o.act_per_tensor_scale,
             sp.force_block_indices,
             sp.force_block_counts,
-            output_dtype=input.dtype,
+            output_dtype=plan.dtype,
             sinks=plan.sinks,
             attn_gate=plan.attn_gate,
         )

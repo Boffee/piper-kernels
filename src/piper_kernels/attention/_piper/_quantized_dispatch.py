@@ -113,9 +113,6 @@ def validate_quantized_context(  # noqa: PLR0913
             raise RuntimeError("quantized Piper Attention is an inference-only operator")
 
 
-type QuantizedContext = PreparedContext
-
-
 def prepare_quantized_context(
     key: torch.Tensor,
     key_scale: torch.Tensor,
@@ -126,7 +123,7 @@ def prepare_quantized_context(
     *,
     key_length: int,
     is_causal: bool,
-) -> QuantizedContext:
+) -> PreparedContext:
     """Wrap validated native K/V once for full or chunked query execution."""
     target = AcceleratorTarget.from_device(key.device)
     if not supports_quantized_query(target):
@@ -165,7 +162,7 @@ def prepare_quantized_context(
 
 
 def launch_quantized_attention_into(
-    context: QuantizedContext,
+    context: PreparedContext,
     query: torch.Tensor,
     query_scale: torch.Tensor,
     output: torch.Tensor,

@@ -28,7 +28,7 @@ from torch.nn import functional as F  # noqa: N812
 from torch.profiler import ProfilerActivity, profile
 from triton.backends.compiler import GPUTarget
 
-from piper_kernels import linear_prepared, linear_projections, prepare_input
+from piper_kernels import linear, linear_projections, prepare_input
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
 from piper_kernels.ops._linear.convrot.trellis._compile import compile_trellis_kernels
 from piper_kernels.ops._linear.convrot.trellis.triton import linear as triton_trellis_linear
@@ -3574,7 +3574,7 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
         )
         assert "trellis_dp4a_w8a8_multi_gemv_kernel" in multi_launched
         for out_actual, w_i, b_i in zip(outs, ws, bs_list, strict=True):
-            assert torch.equal(out_actual, linear_prepared(prep, w_i, bias=b_i))
+            assert torch.equal(out_actual, linear(prep, w_i, bias=b_i))
 
         # Capture fused RMSNorm prepare_input -> multi_gemv inside a CUDA Graph (exercises PDL).
         nw_multi = torch.randn(in_f, dtype=torch.bfloat16, device="cuda") * 0.5 + 1.0
@@ -3590,7 +3590,7 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
         torch.cuda.synchronize()
         ref_prep = prepare_input(static_xm, ws[0], norm_weight=nw_multi)
         for cg_out, w_i, b_i in zip(cg_outs, ws, bs_list, strict=True):
-            assert torch.equal(cg_out, linear_prepared(ref_prep, w_i, bias=b_i))
+            assert torch.equal(cg_out, linear(ref_prep, w_i, bias=b_i))
 
 
 @pytest.mark.gpu
@@ -4047,7 +4047,7 @@ def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
 
     monkeypatch.setattr(triton.runtime.JITFunction, "run", _recording_run)
     # K=2048 M=1 now takes the single-launch fused kernel on F.linear; exercise the
-    # prepared GEMV grid contract explicitly via linear_prepared there.
+    # prepared GEMV grid contract explicitly via linear(prepared, ...) there.
     use_prepared = (
         expected_kernel in ("trellis_int8_dot4_gemv_kernel", "trellis_int8_dot4_lds_gemv_kernel")
         and in_features
@@ -4060,7 +4060,7 @@ def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
     )
     if use_prepared:
         prepared = prepare_input(x, weight)
-        actual, launched = _record_triton_launches(lambda: linear_prepared(prepared, weight, bias))
+        actual, launched = _record_triton_launches(lambda: linear(prepared, weight, bias))
     else:
         actual, launched = _record_triton_launches(lambda: F.linear(x, weight, bias))
     assert expected_kernel in launched
@@ -4205,7 +4205,7 @@ def test_gpu_rdna4_fused_rotquant_gemv_bit_exact_parity(
     for bias in biases:
         actual, launched = _record_triton_launches(lambda b=bias: F.linear(x, weight, b))
         assert launched == ["trellis_fused_rotquant_gemv_kernel"], launched
-        expected_prep = linear_prepared(prepare_input(x, weight), weight, bias)
+        expected_prep = linear(prepare_input(x, weight), weight, bias)
         assert torch.equal(actual, expected_prep)
         expected_i8 = F.linear(x, decoded_int8, bias)
         if dtype is torch.float32:
@@ -4516,9 +4516,7 @@ def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
     else:
         resolved_kernel = "trellis_int8_dot4_gemv_kernel"
     for bias in biases:
-        actual, launched = _record_triton_launches(
-            lambda b=bias: linear_prepared(prepared, weight, b)
-        )
+        actual, launched = _record_triton_launches(lambda b=bias: linear(prepared, weight, b))
         assert launched == [resolved_kernel], launched
         expected_i8 = F.linear(x, decoded_int8, bias)
         if dtype is torch.float32:
@@ -4559,7 +4557,7 @@ def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
         prep = prepare_input(x, weight)
 
         full_out, full_launched = _record_triton_launches(
-            lambda p=prep, w=weight, b=bias: linear_prepared(p, w, b)
+            lambda p=prep, w=weight, b=bias: linear(p, w, b)
         )
         assert full_launched == [expected_kernel], full_launched
         assert torch.equal(full_out, F.linear(x, decoded_int8, bias))
@@ -4582,7 +4580,7 @@ def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
         sliced = ConvRotTrellisTensor.from_storage(sliced_slots, plan.metadata)
         assert int(sliced.row_offsets[0].item()) > 0
         sliced_out, sliced_launched = _record_triton_launches(
-            lambda p=prep, s=sliced, b=bias[sl_start:sl_end]: linear_prepared(p, s, b)
+            lambda p=prep, s=sliced, b=bias[sl_start:sl_end]: linear(p, s, b)
         )
         assert sliced_launched == [expected_kernel], sliced_launched
         assert torch.equal(sliced_out, F.linear(x, decoded_int8, bias)[:, sl_start:sl_end])
@@ -4613,9 +4611,9 @@ def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
     )
     x_mis = torch.randn(1, 4096, dtype=torch.bfloat16, device="cuda") * 0.1
     prep_mis = prepare_input(x_mis, w_mis)
-    mis_out, mis_launched = _record_triton_launches(lambda: linear_prepared(prep_mis, w_mis))
+    mis_out, mis_launched = _record_triton_launches(lambda: linear(prep_mis, w_mis))
     assert mis_launched == ["trellis_int8_dot4_gemv_kernel"], mis_launched
-    assert torch.equal(mis_out, linear_prepared(prep_mis, w_mis_base))
+    assert torch.equal(mis_out, linear(prep_mis, w_mis_base))
 
 
 @pytest.mark.gpu
@@ -4691,7 +4689,7 @@ def test_gpu_rdna4_multiwarp_multi_proj_compile_and_hip_graph() -> None:
     torch._dynamo.reset()
     counter = CompileCounterWithBackend("inductor")
     compiled_prep = torch.compile(
-        lambda t: linear_prepared(prepare_input(t, w_lds), w_lds, bias_lds),
+        lambda t: linear(prepare_input(t, w_lds), w_lds, bias_lds),
         backend=counter,
         fullgraph=True,
         dynamic=True,
@@ -4699,14 +4697,10 @@ def test_gpu_rdna4_multiwarp_multi_proj_compile_and_hip_graph() -> None:
     for rows in (2, 4, 8):
         x = torch.randn(rows, 4096, dtype=torch.bfloat16, device="cuda") * 0.1
         torch._dynamo.mark_dynamic(x, 0)
-        assert torch.equal(
-            compiled_prep(x), linear_prepared(prepare_input(x, w_lds), w_lds, bias_lds)
-        )
+        assert torch.equal(compiled_prep(x), linear(prepare_input(x, w_lds), w_lds, bias_lds))
     assert counter.frame_count == 1
     x1 = torch.randn(1, 4096, dtype=torch.bfloat16, device="cuda") * 0.1
-    assert torch.equal(
-        compiled_prep(x1), linear_prepared(prepare_input(x1, w_lds), w_lds, bias_lds)
-    )
+    assert torch.equal(compiled_prep(x1), linear(prepare_input(x1, w_lds), w_lds, bias_lds))
 
     # 4. HIP Graph capture and replay on Split-K (256x8192) and LDS (2048x4096).
     for w_g, bias_g, in_f in ((w_sk, None, 8192), (w_lds, bias_lds, 4096)):
@@ -4721,11 +4715,11 @@ def test_gpu_rdna4_multiwarp_multi_proj_compile_and_hip_graph() -> None:
         )
         static_x = torch.randn(1, in_f, dtype=torch.bfloat16, device="cuda") * 0.1
         static_out = torch.empty(1, w_g.shape[0], dtype=torch.bfloat16, device="cuda")
-        linear_prepared(prepare_input(static_x, w_g), w_g, bias_g)
+        linear(prepare_input(static_x, w_g), w_g, bias_g)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            static_out.copy_(linear_prepared(prepare_input(static_x, w_g), w_g, bias_g))
+            static_out.copy_(linear(prepare_input(static_x, w_g), w_g, bias_g))
         for step in range(2):
             torch.manual_seed(1770 + in_f + step)
             static_x.copy_(torch.randn(1, in_f, dtype=torch.bfloat16, device="cuda") * 0.1)

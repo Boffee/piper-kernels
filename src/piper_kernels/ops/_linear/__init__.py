@@ -2,18 +2,16 @@
 
 from ._ops import (
     LinearProjectionSpec,
-    PreparedInput,
-    PreparedInputFormat,
-    linear_prepared,
+    PreparedActivation,
+    linear,
     linear_projections,
     prepare_input,
 )
 
 __all__ = [
     "LinearProjectionSpec",
-    "PreparedInput",
-    "PreparedInputFormat",
-    "linear_prepared",
+    "PreparedActivation",
+    "linear",
     "linear_projections",
     "prepare_input",
 ]

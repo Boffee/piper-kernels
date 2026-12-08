@@ -22,7 +22,7 @@ from piper_kernels import (
     conv3d,
     ffn,
     gated_delta_net,
-    linear_prepared,
+    linear,
     linear_projections,
     moe_ffn,
     moe_router,
@@ -60,7 +60,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "conv3d",
         "ffn",
         "gated_delta_net",
-        "linear_prepared",
+        "linear",
         "linear_projections",
         "moe_ffn",
         "moe_router",
@@ -94,11 +94,9 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "ConvActivation",
         "HCActivation",
         "LinearProjectionSpec",
-        "MoEActivation",
         "MoERouterScoring",
         "NormGateType",
-        "PreparedInput",
-        "PreparedInputFormat",
+        "PreparedActivation",
         "ResidualScaleMode",
         "SpatialPaddingMode",
         "causal_conv1d",
@@ -107,7 +105,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "gated_delta_net",
         "hc_gate_mix",
         "hc_prepare",
-        "linear_prepared",
+        "linear",
         "linear_projections",
         "mhc_combine",
         "mhc_prepare",
@@ -185,7 +183,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         ("conv3d", conv3d),
         ("ffn", ffn),
         ("gated_delta_net", gated_delta_net),
-        ("linear_prepared", linear_prepared),
+        ("linear", linear),
         ("linear_projections", linear_projections),
         ("moe_ffn", moe_ffn),
         ("moe_router", moe_router),
@@ -231,7 +229,9 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "GgufTensor",
         "QuantizedWeight",
         "MoEWeights",
+        "PreparedActivation",
         "PreparedInput",
+        "linear_prepared",
         "HCActivation",
         "ResidualScaleMode",
         "hc_gate_mix",
@@ -279,7 +279,13 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "coarse_attention_residual",
     ):
         assert not hasattr(piper_kernels.attention, attr)
-    for attr in ("convrot_int8_linear", "convrot_trellis_linear"):
+    for attr in (
+        "convrot_int8_linear",
+        "convrot_trellis_linear",
+        "linear_prepared",
+        "PreparedInput",
+        "PreparedInputFormat",
+    ):
         assert not hasattr(piper_kernels.ops, attr)
 
 

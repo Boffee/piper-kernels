@@ -18,11 +18,18 @@ from piper_kernels._input_activations import (
     input_activation_width,
     validate_activation_spec,
 )
-from piper_kernels._residual import ResidualAdd, apply_residual_add, validate_residual_add
+from piper_kernels._residual import (
+    ResidualAdd,
+    apply_residual_add,
+    build_fused_residual,
+    can_use_fused_residual,
+    prepare_residual_target,
+    validate_residual_add,
+)
 from piper_kernels.ops._linear._ops import (
-    PreparedInput,
+    PreparedActivation,
     _validate_prepared_compatibility,
-    linear_prepared,
+    linear,
     prepare_input,
 )
 from piper_kernels.ops._linear.convrot.int8 import _backend as int8_backend
@@ -51,6 +58,7 @@ _GENERIC_CHUNK_GRANULARITY = 128
 class _ValidatedFfn:
     activation_spec: ActivationSpec
     input_dtype: torch.dtype
+    device: torch.device
     gu_dtype: torch.dtype
     down_dtype: torch.dtype
     gu_bias_dtype: torch.dtype | None
@@ -59,6 +67,7 @@ class _ValidatedFfn:
     rows: int | torch.SymInt
     out_features: int | torch.SymInt
     requires_grad: bool
+    is_meta_or_fake: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,16 +178,14 @@ def _is_aligned_inplace_pair(a: torch.Tensor, b: torch.Tensor) -> bool:
 def _protect_aliased_operands(
     out: torch.Tensor | None,
     *,
-    converted_input: torch.Tensor,
-    prepared_input: PreparedInput | None,
+    input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     gate_up_bias: torch.Tensor | None,
     down_bias: torch.Tensor | None,
     residual: torch.Tensor | None,
     residual_gate: torch.Tensor | None,
     residual_gate_indices: torch.Tensor | None,
 ) -> tuple[
-    torch.Tensor,
-    PreparedInput | None,
+    torch.Tensor | PreparedActivation,
     torch.Tensor | None,
     torch.Tensor | None,
     torch.Tensor | None,
@@ -188,8 +195,7 @@ def _protect_aliased_operands(
     """Clone any read operand whose storage would be clobbered by mutating ``out``."""
     if out is None:
         return (
-            converted_input,
-            prepared_input,
+            input,
             gate_up_bias,
             down_bias,
             residual,
@@ -198,19 +204,16 @@ def _protect_aliased_operands(
         )
 
     # When ``out`` is initialized from a separate ``residual`` before computing the FFN,
-    # any overlap between ``out`` and ``converted_input`` (including ``out is input``)
-    # would overwrite the input before the first projection reads it. When ``out`` is
-    # NOT pre-copied from a separate residual, identical contiguous row-aligned storage
+    # any overlap between ``out`` and ``input`` (including ``out is input``) would
+    # overwrite the input before the first projection reads it. When ``out`` is NOT
+    # pre-copied from a separate residual, identical contiguous row-aligned storage
     # (e.g. ``ffn(h, gu, down, residual=h, out=h)`` or ``ffn(h, gu, down, out=h)``) is
     # safe because each chunk reads rows ``[start:stop]`` before writing ``[start:stop]``.
+    protected_input = input
     pre_copies_residual = residual is not None and out is not residual
-    if _tensors_may_overlap(out, converted_input) and (
-        pre_copies_residual or not _is_aligned_inplace_pair(out, converted_input)
-    ):
-        converted_input = converted_input.clone(memory_format=torch.contiguous_format)
-    if prepared_input is not None:
-        prep_data = prepared_input.data
-        prep_scale = prepared_input.scale
+    if isinstance(protected_input, PreparedActivation):
+        prep_data = protected_input.data
+        prep_scale = protected_input.scale
         changed = False
         if _tensors_may_overlap(out, prep_data) and (
             pre_copies_residual or not _is_aligned_inplace_pair(out, prep_data)
@@ -221,11 +224,11 @@ def _protect_aliased_operands(
             prep_scale = prep_scale.clone(memory_format=torch.contiguous_format)
             changed = True
         if changed:
-            prepared_input = replace(
-                prepared_input,
-                data=prep_data,
-                scale=prep_scale,
-            )
+            protected_input = replace(protected_input, data=prep_data, scale=prep_scale)
+    elif _tensors_may_overlap(out, protected_input) and (
+        pre_copies_residual or not _is_aligned_inplace_pair(out, protected_input)
+    ):
+        protected_input = protected_input.clone(memory_format=torch.contiguous_format)
     if (
         residual is not None
         and out is not residual
@@ -242,8 +245,7 @@ def _protect_aliased_operands(
     if residual_gate_indices is not None and _tensors_may_overlap(out, residual_gate_indices):
         residual_gate_indices = residual_gate_indices.clone(memory_format=torch.contiguous_format)
     return (
-        converted_input,
-        prepared_input,
+        protected_input,
         gate_up_bias,
         down_bias,
         residual,
@@ -431,80 +433,11 @@ def _validate_quantized_weight_storage(
         return
 
 
-def _can_use_fused_residual(
-    *,
-    out: torch.Tensor | None,
-    leading_shape: tuple[int | torch.SymInt, ...],
-    out_features: int | torch.SymInt,
-    residual_gate: torch.Tensor | None,
-    residual_gate_indices: torch.Tensor | None,
-) -> bool:
-    if out is not None and not out.is_contiguous():
-        return False
-    if residual_gate is None or residual_gate_indices is not None:
-        return True
-    if tuple(residual_gate.shape) in ((out_features,), (1, out_features)):
-        return residual_gate.stride(-1) == 1
-    if tuple(residual_gate.shape) == (*leading_shape, out_features):
-        return residual_gate.is_contiguous()
-    return False
-
-
-def _prepare_residual_target(
-    residual: torch.Tensor,
-    out: torch.Tensor | None,
-) -> torch.Tensor:
-    if out is residual:
-        return residual
-    if out is None:
-        return residual.clone(memory_format=torch.contiguous_format)
-    out.copy_(residual)
-    return out
-
-
-def _build_fused_residual(
-    *,
-    target: torch.Tensor,
-    leading_shape: tuple[int | torch.SymInt, ...],
-    rows: int | torch.SymInt,
-    out_features: int | torch.SymInt,
-    residual_gate: torch.Tensor | None,
-    residual_gate_indices: torch.Tensor | None,
-    python_indexing: bool,
-) -> ResidualAdd | None:
-    """Construct a ``ResidualAdd`` when the residual matches the fused epilogue contract."""
-    if not target.is_contiguous():
-        return None
-    if residual_gate is None:
-        gate = target.new_ones((1, out_features))
-        indices = torch.zeros((rows,), dtype=torch.int32, device=target.device)
-        return ResidualAdd(base=target, gate=gate, gate_indices=indices, python_indexing=False)
-    if residual_gate_indices is not None:
-        return ResidualAdd(
-            base=target,
-            gate=residual_gate,
-            gate_indices=residual_gate_indices,
-            python_indexing=python_indexing,
-        )
-    if tuple(residual_gate.shape) in ((out_features,), (1, out_features)) and (
-        residual_gate.stride(-1) == 1
-    ):
-        gate = residual_gate.view(1, out_features)
-        indices = torch.zeros((rows,), dtype=torch.int32, device=target.device)
-        return ResidualAdd(base=target, gate=gate, gate_indices=indices, python_indexing=False)
-    if tuple(residual_gate.shape) == (*leading_shape, out_features) and (
-        residual_gate.is_contiguous()
-    ):
-        gate = residual_gate.view(rows, out_features)
-        indices = torch.arange(rows, dtype=torch.int32, device=target.device)
-        return ResidualAdd(base=target, gate=gate, gate_indices=indices, python_indexing=False)
-    return None
-
-
-def _run_chunked_fast_path(
+def _run_chunked_fast_path(  # noqa: PLR0913
     contiguous_input: torch.Tensor,
     ops: _ChunkedFastPath,
     *,
+    logical_dtype: torch.dtype,
     leading_shape: tuple[int | torch.SymInt, ...],
     rows: int | torch.SymInt,
     out_features: int | torch.SymInt,
@@ -518,16 +451,17 @@ def _run_chunked_fast_path(
     is_compiling = torch.compiler.is_compiling()
 
     if residual is not None:
-        if _can_use_fused_residual(
-            out=out,
+        if can_use_fused_residual(
             leading_shape=leading_shape,
             out_features=out_features,
+            residual=residual,
             residual_gate=residual_gate,
             residual_gate_indices=residual_gate_indices,
+            out=out,
         ):
             ops.validate()
-            target = _prepare_residual_target(residual, out)
-            fused_residual = _build_fused_residual(
+            target = prepare_residual_target(residual, out)
+            fused_residual = build_fused_residual(
                 target=target,
                 leading_shape=leading_shape,
                 rows=rows,
@@ -537,7 +471,9 @@ def _run_chunked_fast_path(
                 python_indexing=python_indexing,
             )
             assert fused_residual is not None
-            validate_residual_add(contiguous_input, fused_residual, out_features)
+            validate_residual_add(
+                contiguous_input, fused_residual, out_features, dtype=logical_dtype
+            )
             if is_compiling:
                 ops.run_compiled_update(target, fused_residual)
             else:
@@ -564,13 +500,14 @@ def _run_chunked_fast_path(
 
 
 def _run_convrot_int8_fast_path(  # noqa: PLR0913
-    converted_input: torch.Tensor,
+    input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     gate_up: ConvRotInt8Tensor,
     down: ConvRotInt8Tensor,
     gate_up_bias: torch.Tensor | None,
     down_bias: torch.Tensor | None,
     activation_spec: ActivationSpec,
     *,
+    logical_dtype: torch.dtype,
     leading_shape: tuple[int | torch.SymInt, ...],
     rows: int | torch.SymInt,
     out_features: int | torch.SymInt,
@@ -580,17 +517,20 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
     python_indexing: bool,
     out: torch.Tensor | None,
     chunk_rows: int | None,
-    prepared_input: PreparedInput | None,
 ) -> torch.Tensor:
     activation_fn = activation_spec.activation_fn
     assert activation_fn is not None
-    contiguous_input = converted_input.contiguous()
+    if isinstance(input, PreparedActivation):
+        assert input.scale is not None
+        contiguous_input = input.data.contiguous()
+        prepared_scale: torch.Tensor | None = input.scale
+        op_logical_dtype: torch.dtype | None = logical_dtype
+    else:
+        contiguous_input = input.contiguous()
+        prepared_scale = None
+        op_logical_dtype = None
     canonical_gu_bias = None if gate_up_bias is None else gate_up_bias.contiguous()
     canonical_down_bias = None if down_bias is None else down_bias.contiguous()
-    prepared_pair: tuple[torch.Tensor, torch.Tensor] | None = None
-    if prepared_input is not None:
-        assert prepared_input.scale is not None
-        prepared_pair = (prepared_input.data, prepared_input.scale)
     resolved_chunk_rows = (
         int8_ffn.default_chunk_rows(
             contiguous_input,
@@ -598,6 +538,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
             down.qdata,
             activation_fn,
             adds_residual=residual is not None,
+            logical_dtype=logical_dtype,
         )
         if chunk_rows is None
         else chunk_rows
@@ -616,20 +557,15 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
         down.group_size,
         down.act_per_tensor_scale,
     )
-    prepared_qdata = None if prepared_pair is None else prepared_pair[0]
-    prepared_scale = None if prepared_pair is None else prepared_pair[1]
     ops = _ChunkedFastPath(
-        validate=lambda: (
-            int8_ffn.validate_ffn(
-                contiguous_input,
-                gu_operands,
-                down_operands,
-                activation_spec,
-                resolved_chunk_rows,
-            ),
-            None
-            if prepared_pair is None
-            else int8_ffn._validate_prepared_input(contiguous_input, *prepared_pair),
+        validate=lambda: int8_ffn.validate_ffn(
+            contiguous_input,
+            gu_operands,
+            down_operands,
+            activation_spec,
+            resolved_chunk_rows,
+            prepared_scale=prepared_scale,
+            logical_dtype=logical_dtype,
         ),
         run_eager=lambda target_out, residual_add: int8_ffn.run_chunked_ffn(
             contiguous_input,
@@ -639,7 +575,8 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
             resolved_chunk_rows,
             residual_add=residual_add,
             out=target_out,
-            prepared_input=prepared_pair,
+            prepared_scale=prepared_scale,
+            logical_dtype=op_logical_dtype,
         ),
         run_compiled_plain=lambda: int8_ffn.convrot_int8_ffn_op(
             contiguous_input,
@@ -656,12 +593,12 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
             gate_up.act_per_tensor_scale,
             down.act_per_tensor_scale,
             activation_spec.up_first,
-            prepared_qdata,
             prepared_scale,
             activation_spec.gate_bound,
             activation_spec.up_bound,
             activation_spec.gate_alpha,
             activation_spec.up_bias,
+            op_logical_dtype,
         ),
         run_compiled_update=lambda target, fused: int8_ffn.convrot_int8_ffn_update_op(
             contiguous_input,
@@ -684,17 +621,18 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
             gate_up.act_per_tensor_scale,
             down.act_per_tensor_scale,
             activation_spec.up_first,
-            prepared_qdata,
             prepared_scale,
             activation_spec.gate_bound,
             activation_spec.up_bound,
             activation_spec.gate_alpha,
             activation_spec.up_bias,
+            op_logical_dtype,
         ),
     )
     return _run_chunked_fast_path(
         contiguous_input,
         ops,
+        logical_dtype=logical_dtype,
         leading_shape=leading_shape,
         rows=rows,
         out_features=out_features,
@@ -707,12 +645,12 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
 
 
 def _generic_default_chunk_rows(
-    input: torch.Tensor,  # noqa: A002
+    logical_dtype: torch.dtype,
     projection_features: int | torch.SymInt,
 ) -> int:
     if not isinstance(projection_features, int) or projection_features < 1:
         return 4_096
-    bytes_per_row = projection_features * input.element_size()
+    bytes_per_row = projection_features * logical_dtype.itemsize
     rows = _GENERIC_WORKSPACE_LIMIT_BYTES // max(bytes_per_row, 1)
     return max(
         _GENERIC_CHUNK_GRANULARITY,
@@ -720,44 +658,63 @@ def _generic_default_chunk_rows(
     )
 
 
-def _slice_prepared_input(
-    prepared: PreparedInput,
+def _flatten_ffn_input(
+    input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     rows: int,
+) -> torch.Tensor | PreparedActivation:
+    if not isinstance(input, PreparedActivation):
+        return input.reshape(rows, input.shape[-1])
+    if input.format == "dense":
+        return replace(
+            input,
+            data=input.data.reshape(rows, input.in_features),
+            leading_shape=(rows,),
+        )
+    assert input.format == "convrot_int8"
+    assert input.scale is not None
+    return replace(
+        input,
+        data=input.data.view(rows, input.in_features),
+        scale=input.scale.view(rows),
+        leading_shape=(rows,),
+    )
+
+
+def _slice_ffn_input(
+    flat_input: torch.Tensor | PreparedActivation,
     start: int,
     stop: int,
-) -> PreparedInput:
+) -> torch.Tensor | PreparedActivation:
+    if not isinstance(flat_input, PreparedActivation):
+        return flat_input[start:stop]
     chunk_len = stop - start
-    if prepared.format == "dense":
-        data_2d = prepared.data.reshape(rows, prepared.in_features)
-        return replace(prepared, data=data_2d[start:stop], leading_shape=(chunk_len,))
-    assert prepared.format == "convrot_int8"
-    assert prepared.scale is not None
-    data_2d = prepared.data.view(rows, prepared.in_features)
-    scale_1d = prepared.scale.view(rows)
+    if flat_input.format == "dense":
+        return replace(flat_input, data=flat_input.data[start:stop], leading_shape=(chunk_len,))
+    assert flat_input.scale is not None
     return replace(
-        prepared,
-        data=data_2d[start:stop],
-        scale=scale_1d[start:stop],
+        flat_input,
+        data=flat_input.data[start:stop],
+        scale=flat_input.scale[start:stop],
         leading_shape=(chunk_len,),
     )
 
 
 def _run_generic_ffn_slice(
-    input_slice: torch.Tensor,
+    input_slice: torch.Tensor | PreparedActivation,
     gate_up_weight: torch.Tensor,
     down_weight: torch.Tensor,
     gate_up_bias: torch.Tensor | None,
     down_bias: torch.Tensor | None,
     activation_spec: ActivationSpec,
-    *,
-    prepared_slice: PreparedInput | None = None,
 ) -> torch.Tensor:
     activation_fn = activation_spec.activation_fn
     assert activation_fn is not None
     if not isinstance(gate_up_weight, QuantizedWeight) and not isinstance(
         down_weight, QuantizedWeight
     ):
-        effective_input = input_slice if prepared_slice is None else prepared_slice.data
+        effective_input = (
+            input_slice.data if isinstance(input_slice, PreparedActivation) else input_slice
+        )
         return dense_ffn_slice(
             effective_input,
             gate_up_weight,
@@ -768,9 +725,11 @@ def _run_generic_ffn_slice(
         )
 
     prepared_in = (
-        prepare_input(input_slice, gate_up_weight) if prepared_slice is None else prepared_slice
+        input_slice
+        if isinstance(input_slice, PreparedActivation)
+        else prepare_input(input_slice, gate_up_weight)
     )
-    projected = linear_prepared(prepared_in, gate_up_weight, gate_up_bias)
+    projected = linear(prepared_in, gate_up_weight, gate_up_bias)
     prepared_act = prepare_input(
         projected,
         down_weight,
@@ -781,17 +740,19 @@ def _run_generic_ffn_slice(
         gate_alpha=activation_spec.gate_alpha,
         up_bias=activation_spec.up_bias,
     )
-    return linear_prepared(prepared_act, down_weight, down_bias)
+    return linear(prepared_act, down_weight, down_bias)
 
 
 def _run_generic_ffn(  # noqa: PLR0913
-    converted_input: torch.Tensor,
+    input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     gate_up_weight: torch.Tensor,
     down_weight: torch.Tensor,
     gate_up_bias: torch.Tensor | None,
     down_bias: torch.Tensor | None,
     activation_spec: ActivationSpec,
     *,
+    device: torch.device,
+    logical_dtype: torch.dtype,
     leading_shape: tuple[int | torch.SymInt, ...],
     rows: int | torch.SymInt,
     out_features: int | torch.SymInt,
@@ -802,27 +763,26 @@ def _run_generic_ffn(  # noqa: PLR0913
     out: torch.Tensor | None,
     chunk_rows: int | None,
     requires_grad: bool,
-    prepared_input: PreparedInput | None,
 ) -> torch.Tensor:
     is_compiling = torch.compiler.is_compiling()
-    default_chunk = _generic_default_chunk_rows(converted_input, gate_up_weight.shape[0])
+    default_chunk = _generic_default_chunk_rows(logical_dtype, gate_up_weight.shape[0])
     resolved_chunk = default_chunk if chunk_rows is None else chunk_rows
+    ref_tensor = input.data if isinstance(input, PreparedActivation) else input
     should_chunk = (
         isinstance(rows, int)
         and rows > resolved_chunk
-        and converted_input.device.type != "meta"
-        and not isinstance(converted_input, FakeTensor)
+        and device.type != "meta"
+        and not isinstance(ref_tensor, FakeTensor)
         and (not is_compiling or chunk_rows is not None)
     )
     if not should_chunk:
         projected = _run_generic_ffn_slice(
-            converted_input,
+            input,
             gate_up_weight,
             down_weight,
             gate_up_bias,
             down_bias,
             activation_spec,
-            prepared_slice=prepared_input,
         )
         return apply_residual(
             projected,
@@ -834,7 +794,7 @@ def _run_generic_ffn(  # noqa: PLR0913
         )
 
     assert isinstance(rows, int)
-    input_2d = converted_input.reshape(rows, converted_input.shape[-1])
+    flat_input = _flatten_ffn_input(input, rows)
     if requires_grad:
         residual_2d = None if residual is None else residual.reshape(rows, out_features)
         expanded_gate_2d = (
@@ -845,19 +805,13 @@ def _run_generic_ffn(  # noqa: PLR0913
         chunks: list[torch.Tensor] = []
         for start in range(0, rows, resolved_chunk):
             stop = min(start + resolved_chunk, rows)
-            chunk_prepared = (
-                None
-                if prepared_input is None
-                else _slice_prepared_input(prepared_input, rows, start, stop)
-            )
             chunk_out = _run_generic_ffn_slice(
-                input_2d[start:stop],
+                _slice_ffn_input(flat_input, start, stop),
                 gate_up_weight,
                 down_weight,
                 gate_up_bias,
                 down_bias,
                 activation_spec,
-                prepared_slice=chunk_prepared,
             )
             chunk_gate = (
                 residual_gate
@@ -882,11 +836,11 @@ def _run_generic_ffn(  # noqa: PLR0913
     if residual is not None:
         direct_out = out is not None and out.is_contiguous()
         target = (
-            _prepare_residual_target(residual, out)
+            prepare_residual_target(residual, out)
             if (out is None or direct_out)
             else residual.clone(memory_format=torch.contiguous_format)
         )
-        fused_residual = _build_fused_residual(
+        fused_residual = build_fused_residual(
             target=target,
             leading_shape=leading_shape,
             rows=rows,
@@ -898,19 +852,13 @@ def _run_generic_ffn(  # noqa: PLR0913
         if fused_residual is not None:
             for start in range(0, rows, resolved_chunk):
                 stop = min(start + resolved_chunk, rows)
-                chunk_prepared = (
-                    None
-                    if prepared_input is None
-                    else _slice_prepared_input(prepared_input, rows, start, stop)
-                )
                 chunk_out = _run_generic_ffn_slice(
-                    input_2d[start:stop],
+                    _slice_ffn_input(flat_input, start, stop),
                     gate_up_weight,
                     down_weight,
                     gate_up_bias,
                     down_bias,
                     activation_spec,
-                    prepared_slice=chunk_prepared,
                 )
                 apply_residual_add(chunk_out, fused_residual, start)
             return target if (out is None or direct_out) else _copy_into(target, out)
@@ -924,19 +872,13 @@ def _run_generic_ffn(  # noqa: PLR0913
         )
         for start in range(0, rows, resolved_chunk):
             stop = min(start + resolved_chunk, rows)
-            chunk_prepared = (
-                None
-                if prepared_input is None
-                else _slice_prepared_input(prepared_input, rows, start, stop)
-            )
             chunk_out = _run_generic_ffn_slice(
-                input_2d[start:stop],
+                _slice_ffn_input(flat_input, start, stop),
                 gate_up_weight,
                 down_weight,
                 gate_up_bias,
                 down_bias,
                 activation_spec,
-                prepared_slice=chunk_prepared,
             )
             chunk_gate = (
                 residual_gate
@@ -961,91 +903,39 @@ def _run_generic_ffn(  # noqa: PLR0913
         if out is not None and out.is_contiguous()
         else torch.empty(
             (*leading_shape, out_features),
-            device=converted_input.device,
-            dtype=converted_input.dtype,
+            device=device,
+            dtype=logical_dtype,
         )
     )
     output_2d = output.view(rows, out_features)
     for start in range(0, rows, resolved_chunk):
         stop = min(start + resolved_chunk, rows)
-        chunk_prepared = (
-            None
-            if prepared_input is None
-            else _slice_prepared_input(prepared_input, rows, start, stop)
-        )
         chunk_out = _run_generic_ffn_slice(
-            input_2d[start:stop],
+            _slice_ffn_input(flat_input, start, stop),
             gate_up_weight,
             down_weight,
             gate_up_bias,
             down_bias,
             activation_spec,
-            prepared_slice=chunk_prepared,
         )
         output_2d[start:stop].copy_(chunk_out)
     return output if (out is None or output is out) else _copy_into(output, out)
 
 
 def _can_use_convrot_int8_fast_path(
-    converted_input: torch.Tensor,
+    device_tensor: torch.Tensor,
     gate_up_weight: torch.Tensor,
     down_weight: torch.Tensor,
 ) -> bool:
     if not (_is_convrot_int8(gate_up_weight) and _is_convrot_int8(down_weight)):
         return False
-    if converted_input.device.type != "cuda":
+    if device_tensor.device.type != "cuda":
         return False
-    return int8_backend.select_linear_backend(converted_input) is not None
-
-
-def _validate_prepared_input(
-    prepared_input: PreparedInput | None,
-    *,
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
-    gate_up_weight: torch.Tensor,
-    leading_shape: tuple[int | torch.SymInt, ...],
-    in_features: int | torch.SymInt,
-    input_dtype: torch.dtype,
-) -> tuple[torch.Tensor | None, ...]:
-    if prepared_input is None:
-        return ()
-    if not isinstance(prepared_input, PreparedInput):
-        raise TypeError(
-            f"FFN prepared_input must be PreparedInput or None, got {type(prepared_input).__name__}"
-        )
-    prepared_tensors = (
-        prepared_input.data,
-        prepared_input.scale,
-    )
-    if any(_is_dtensor(tensor) for tensor in prepared_tensors):
-        raise TypeError(
-            "piper_kernels.ops.ffn expects plain local tensors; "
-            "unwrap distributed tensors before calling"
-        )
-    if prepared_input.data.device != input.device:
-        raise ValueError(
-            f"FFN prepared_input device {prepared_input.data.device} must match "
-            f"input device {input.device}"
-        )
-    if (
-        tuple(prepared_input.leading_shape) != leading_shape
-        or prepared_input.in_features != in_features
-    ):
-        prep_shape = (*prepared_input.leading_shape, prepared_input.in_features)
-        raise ValueError(
-            f"FFN prepared_input shape {prep_shape} does not match input shape {tuple(input.shape)}"
-        )
-    if prepared_input.logical_dtype is not input_dtype:
-        raise ValueError(
-            f"FFN prepared_input logical_dtype {prepared_input.logical_dtype} must match "
-            f"input dtype {input_dtype}"
-        )
-    _validate_prepared_compatibility(prepared_input, gate_up_weight)
-    return prepared_tensors
+    return int8_backend.select_linear_backend(device_tensor) is not None
 
 
 def _validate_quantized_ffn_device(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    device_tensor: torch.Tensor,
     gate_up_weight: torch.Tensor,
     down_weight: torch.Tensor,
 ) -> None:
@@ -1054,12 +944,17 @@ def _validate_quantized_ffn_device(
     )
     if not has_quantized_weight:
         return
-    if input.device.type not in ("cuda", "meta"):
-        raise ValueError(f"Quantized FFN requires a supported CUDA or ROCm GPU, got {input.device}")
+    if device_tensor.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"Quantized FFN requires a supported CUDA or ROCm GPU, got {device_tensor.device}"
+        )
     is_compiling = torch.compiler.is_compiling()
     if (
-        input.device.type == "cuda"
-        and (is_compiling or (not isinstance(input, FakeTensor) and detect_fake_mode() is None))
+        device_tensor.device.type == "cuda"
+        and (
+            is_compiling
+            or (not isinstance(device_tensor, FakeTensor) and detect_fake_mode() is None)
+        )
         and (
             _is_convrot_int8(gate_up_weight)
             or _is_convrot_int8(down_weight)
@@ -1067,11 +962,51 @@ def _validate_quantized_ffn_device(
             or _is_convrot_trellis(down_weight)
         )
     ):
-        int8_backend.require_linear_backend(input)
+        int8_backend.require_linear_backend(device_tensor)
+
+
+def _validate_ffn_input(
+    input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
+) -> tuple[
+    PreparedActivation | None,
+    torch.Tensor,
+    torch.device,
+    int | torch.SymInt,
+    tuple[int | torch.SymInt, ...],
+    bool,
+]:
+    if isinstance(input, PreparedActivation):
+        if input.data.ndim == 0 or not input.logical_dtype.is_floating_point:
+            raise ValueError("FFN input must be a non-scalar floating-point activation")
+        input_requires_grad = input.data.requires_grad or (
+            input.scale is not None and input.scale.requires_grad
+        )
+        return (
+            input,
+            input.data,
+            input.data.device,
+            input.in_features,
+            tuple(input.leading_shape),
+            input_requires_grad,
+        )
+    if not isinstance(input, torch.Tensor) or isinstance(input, QuantizedWeight):
+        raise TypeError("ffn requires a dense tensor or PreparedActivation input")
+    if input.ndim == 0 or not input.is_floating_point():
+        raise ValueError("FFN input must be a non-scalar floating-point tensor")
+    if input.layout is not torch.strided:
+        raise ValueError("FFN input must use strided layout")
+    return (
+        None,
+        input,
+        input.device,
+        input.shape[-1],
+        tuple(input.shape[:-1]),
+        input.requires_grad,
+    )
 
 
 def _validate_ffn(  # noqa: PLR0913
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     gate_up_weight: torch.Tensor,
     down_weight: torch.Tensor,
     *,
@@ -1089,12 +1024,16 @@ def _validate_ffn(  # noqa: PLR0913
     python_indexing: bool,
     out: torch.Tensor | None,
     chunk_rows: int | None,
-    prepared_input: PreparedInput | None,
 ) -> _ValidatedFfn:
+    input_tensors: tuple[torch.Tensor | None, ...] = (
+        (input.data, input.scale)
+        if isinstance(input, PreparedActivation)
+        else ((input,) if isinstance(input, torch.Tensor) else ())
+    )
     if any(
         _is_dtensor(tensor)
         for tensor in (
-            input,
+            *input_tensors,
             gate_up_weight,
             down_weight,
             gate_up_bias,
@@ -1109,12 +1048,15 @@ def _validate_ffn(  # noqa: PLR0913
             "piper_kernels.ops.ffn expects plain local tensors; "
             "unwrap distributed tensors before calling"
         )
-    if not isinstance(input, torch.Tensor) or isinstance(input, QuantizedWeight):
-        raise TypeError("ffn requires a dense tensor input")
-    if input.ndim == 0 or not input.is_floating_point():
-        raise ValueError("FFN input must be a non-scalar floating-point tensor")
-    if input.layout is not torch.strided:
-        raise ValueError("FFN input must use strided layout")
+    (
+        prepared,
+        device_tensor,
+        input_device,
+        input_in_features,
+        leading_shape,
+        input_requires_grad,
+    ) = _validate_ffn_input(input)
+
     activation_spec = validate_activation_spec(
         activation_fn,
         up_first=up_first,
@@ -1135,15 +1077,19 @@ def _validate_ffn(  # noqa: PLR0913
     gate_up_weight = _validate_supported_weight(gate_up_weight, "gate_up")
     down_weight = _validate_supported_weight(down_weight, "down")
 
-    autocast_dtype = _autocast_dtype(input)
-    input_dtype = _effective_dtype(input, input.device.type, autocast_dtype)
-    gu_dtype = _effective_dtype(gate_up_weight, input.device.type, autocast_dtype)
-    down_dtype = _effective_dtype(down_weight, input.device.type, autocast_dtype)
+    autocast_dtype = _autocast_dtype(device_tensor)
+    input_dtype = (
+        prepared.logical_dtype
+        if prepared is not None
+        else _effective_dtype(device_tensor, input_device.type, autocast_dtype)
+    )
+    gu_dtype = _effective_dtype(gate_up_weight, input_device.type, autocast_dtype)
+    down_dtype = _effective_dtype(down_weight, input_device.type, autocast_dtype)
 
-    if gate_up_weight.device != input.device or down_weight.device != input.device:
+    if gate_up_weight.device != input_device or down_weight.device != input_device:
         raise ValueError(
             "FFN input and weights must share a device, "
-            f"got {input.device}/{gate_up_weight.device}/{down_weight.device}"
+            f"got {input_device}/{gate_up_weight.device}/{down_weight.device}"
         )
     if gu_dtype is not input_dtype or down_dtype is not input_dtype:
         raise ValueError(
@@ -1155,23 +1101,25 @@ def _validate_ffn(  # noqa: PLR0913
     intermediate_features = down_weight.shape[1]
     out_features = down_weight.shape[0]
     activation_width = input_activation_width(parsed_activation)
-    if input.shape[-1] != in_features:
-        raise ValueError(f"FFN input has {input.shape[-1]} features, expected {in_features}")
+    if input_in_features != in_features:
+        raise ValueError(f"FFN input has {input_in_features} features, expected {in_features}")
     if gate_up_weight.shape[0] != activation_width * intermediate_features:
         raise ValueError(
             f"FFN {parsed_activation} gate_up_weight has {gate_up_weight.shape[0]} output "
             f"features, expected {activation_width * intermediate_features}"
         )
+    if prepared is not None:
+        _validate_prepared_compatibility(prepared, gate_up_weight)
 
     gu_bias_dtype = (
         None
         if gate_up_bias is None
-        else _effective_dtype(gate_up_bias, input.device.type, autocast_dtype)
+        else _effective_dtype(gate_up_bias, input_device.type, autocast_dtype)
     )
     down_bias_dtype = (
         None
         if down_bias is None
-        else _effective_dtype(down_bias, input.device.type, autocast_dtype)
+        else _effective_dtype(down_bias, input_device.type, autocast_dtype)
     )
     _validate_bias(
         gate_up_bias,
@@ -1188,13 +1136,12 @@ def _validate_ffn(  # noqa: PLR0913
         label="down",
     )
 
-    leading_shape = tuple(input.shape[:-1])
     rows = math.prod(leading_shape)
     _validate_residual_and_out(
         leading_shape=leading_shape,
         rows=rows,
         out_features=out_features,
-        device=input.device,
+        device=input_device,
         dtype=input_dtype,
         residual=residual,
         residual_gate=residual_gate,
@@ -1203,32 +1150,24 @@ def _validate_ffn(  # noqa: PLR0913
         out=out,
     )
     _validate_quantized_weight_storage(
-        input.device,
+        input_device,
         gate_up_weight,
         gate_up_bias,
         weight_dtype=gu_dtype,
-        input_requires_grad=input.requires_grad,
+        input_requires_grad=input_requires_grad,
     )
     _validate_quantized_weight_storage(
-        input.device,
+        input_device,
         down_weight,
         down_bias,
         weight_dtype=down_dtype,
-        input_requires_grad=input.requires_grad,
-    )
-    prepared_tensors = _validate_prepared_input(
-        prepared_input,
-        input=input,
-        gate_up_weight=gate_up_weight,
-        leading_shape=leading_shape,
-        in_features=in_features,
-        input_dtype=input_dtype,
+        input_requires_grad=input_requires_grad,
     )
 
     requires_grad = torch.is_grad_enabled() and any(
         tensor is not None and tensor.requires_grad
         for tensor in (
-            input,
+            *input_tensors,
             gate_up_weight,
             down_weight,
             gate_up_bias,
@@ -1236,7 +1175,6 @@ def _validate_ffn(  # noqa: PLR0913
             residual,
             residual_gate,
             out,
-            *prepared_tensors,
         )
     )
     if requires_grad and (
@@ -1245,11 +1183,15 @@ def _validate_ffn(  # noqa: PLR0913
         raise RuntimeError("Quantized FFN is inference-only and does not support autograd")
     if requires_grad and out is not None:
         raise RuntimeError("FFN with out= does not support autograd")
-    _validate_quantized_ffn_device(input, gate_up_weight, down_weight)
+    _validate_quantized_ffn_device(device_tensor, gate_up_weight, down_weight)
 
+    is_meta_or_fake = input_device.type == "meta" or (
+        not torch.compiler.is_compiling() and detect_fake_mode() is not None
+    )
     return _ValidatedFfn(
         activation_spec=activation_spec,
         input_dtype=input_dtype,
+        device=input_device,
         gu_dtype=gu_dtype,
         down_dtype=down_dtype,
         gu_bias_dtype=gu_bias_dtype,
@@ -1258,11 +1200,12 @@ def _validate_ffn(  # noqa: PLR0913
         rows=rows,
         out_features=out_features,
         requires_grad=requires_grad,
+        is_meta_or_fake=is_meta_or_fake,
     )
 
 
 def ffn(  # noqa: PLR0913
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     gate_up_weight: torch.Tensor,
     down_weight: torch.Tensor,
     *,
@@ -1280,9 +1223,13 @@ def ffn(  # noqa: PLR0913
     python_indexing: bool = True,
     out: torch.Tensor | None = None,
     chunk_rows: int | None = None,
-    prepared_input: PreparedInput | None = None,
 ) -> torch.Tensor:
     """Run a dense, quantized, or mixed-format feed-forward network with fused ``gate_up``.
+
+    ``input`` may be a dense floating-point tensor or a :class:`PreparedActivation`
+    (from ``piper_kernels.ops.prepare_input`` or a ``prepare_for=`` producer) matching
+    ``gate_up_weight``, enabling reuse of one prepared activation snapshot across sibling
+    projections, shared experts, and MoE waves.
 
     Supports dense floating-point weights (with autograd when ``out=None``),
     ``ConvRotInt8Tensor``, and ``ConvRotTrellisTensor``, including mixed
@@ -1299,10 +1246,6 @@ def ffn(  # noqa: PLR0913
     ``gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0`` for
     GPT-OSS / MAGI-2 SwiGLU). For ``activation_fn="gelu_tanh"``,
     ``gate_up_weight`` has shape ``[I, H]``.
-
-    Pass ``prepared_input`` (from ``piper_kernels.ops.prepare_input``) to reuse a
-    prepared input snapshot for ``gate_up_weight`` across sibling projections,
-    shared experts, and MoE waves.
 
     When ``residual`` is provided, returns ``residual + ffn(input)`` (or
     ``residual + residual_gate * ffn(input)``, optionally indexed per flattened row
@@ -1327,23 +1270,22 @@ def ffn(  # noqa: PLR0913
         python_indexing=python_indexing,
         out=out,
         chunk_rows=chunk_rows,
-        prepared_input=prepared_input,
     )
 
-    is_meta_or_standalone_fake = input.device.type == "meta" or (
-        not torch.compiler.is_compiling() and detect_fake_mode() is not None
-    )
     is_empty = (isinstance(spec.rows, int) and spec.rows == 0) or (
         isinstance(spec.out_features, int) and spec.out_features == 0
     )
-    if not spec.requires_grad and (is_meta_or_standalone_fake or is_empty):
+    if not spec.requires_grad and (spec.is_meta_or_fake or is_empty):
+        ref = input.data if isinstance(input, PreparedActivation) else input
         return (
             out
             if out is not None
-            else input.new_empty((*spec.leading_shape, spec.out_features), dtype=spec.input_dtype)
+            else ref.new_empty((*spec.leading_shape, spec.out_features), dtype=spec.input_dtype)
         )
 
-    converted_input = _cast_dtype(input, spec.input_dtype)
+    effective_input: torch.Tensor | PreparedActivation = (
+        input if isinstance(input, PreparedActivation) else _cast_dtype(input, spec.input_dtype)
+    )
     converted_gu = _cast_dtype(gate_up_weight, spec.gu_dtype)
     converted_down = _cast_dtype(down_weight, spec.down_dtype)
     converted_gu_bias = (
@@ -1364,8 +1306,7 @@ def ffn(  # noqa: PLR0913
     )
 
     (
-        converted_input,
-        prepared_input,
+        effective_input,
         converted_gu_bias,
         converted_down_bias,
         residual,
@@ -1373,8 +1314,7 @@ def ffn(  # noqa: PLR0913
         residual_gate_indices,
     ) = _protect_aliased_operands(
         out,
-        converted_input=converted_input,
-        prepared_input=prepared_input,
+        input=effective_input,
         gate_up_bias=converted_gu_bias,
         down_bias=converted_down_bias,
         residual=residual,
@@ -1382,16 +1322,20 @@ def ffn(  # noqa: PLR0913
         residual_gate_indices=residual_gate_indices,
     )
 
-    if _can_use_convrot_int8_fast_path(converted_input, converted_gu, converted_down):
+    device_tensor = (
+        effective_input.data if isinstance(effective_input, PreparedActivation) else effective_input
+    )
+    if _can_use_convrot_int8_fast_path(device_tensor, converted_gu, converted_down):
         assert _is_convrot_int8(converted_gu)
         assert _is_convrot_int8(converted_down)
         return _run_convrot_int8_fast_path(
-            converted_input,
+            effective_input,
             converted_gu,
             converted_down,
             converted_gu_bias,
             converted_down_bias,
             spec.activation_spec,
+            logical_dtype=spec.input_dtype,
             leading_shape=spec.leading_shape,
             rows=spec.rows,
             out_features=spec.out_features,
@@ -1401,16 +1345,17 @@ def ffn(  # noqa: PLR0913
             python_indexing=python_indexing,
             out=out,
             chunk_rows=chunk_rows,
-            prepared_input=prepared_input,
         )
 
     return _run_generic_ffn(
-        converted_input,
+        effective_input,
         converted_gu,
         converted_down,
         converted_gu_bias,
         converted_down_bias,
         spec.activation_spec,
+        device=spec.device,
+        logical_dtype=spec.input_dtype,
         leading_shape=spec.leading_shape,
         rows=spec.rows,
         out_features=spec.out_features,
@@ -1421,7 +1366,6 @@ def ffn(  # noqa: PLR0913
         out=out,
         chunk_rows=chunk_rows,
         requires_grad=spec.requires_grad,
-        prepared_input=prepared_input,
     )
 
 

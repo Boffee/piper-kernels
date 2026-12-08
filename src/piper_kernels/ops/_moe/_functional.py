@@ -6,14 +6,14 @@ import math
 
 import torch
 
-from piper_kernels._input_activations import ActivationSpec
-from piper_kernels.ops._linear._ops import PreparedInput
+from piper_kernels._input_activations import ActivationSpec, InputActivation
+from piper_kernels.ops._linear._ops import PreparedActivation
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from . import _ops
-from .reference import MoEActivation, validate_moe_activation
+from .reference import validate_moe_activation
 
 _SUPPORTED_LOGICAL_DTYPES = _ops._SUPPORTED_LOGICAL_DTYPES
 
@@ -22,7 +22,7 @@ def _extract_quantized_storage(
     gate_up_weight: ConvRotInt8Tensor | ConvRotTrellisTensor,
     down_weight: ConvRotInt8Tensor | ConvRotTrellisTensor,
     *,
-    activation_fn: MoEActivation,
+    activation_fn: InputActivation,
     act: ActivationSpec,
 ) -> tuple[_ops._MoEWeightStorage, torch.dtype, int, torch.device, str]:
     gate_up_weight._validate_storage_for_export()
@@ -90,7 +90,7 @@ def _extract_weight_storage(
     gate_up_weight: object,
     down_weight: object,
     *,
-    activation_fn: MoEActivation,
+    activation_fn: InputActivation,
     up_first: bool,
     gate_bound: float | None,
     up_bound: float | None,
@@ -161,90 +161,85 @@ def _extract_weight_storage(
     )
 
 
-def _unwrap_int8_prepared_input(
-    prepared_input: PreparedInput,
+def _unwrap_int8_prepared_activation(
+    prepared: PreparedActivation,
     *,
     expected_leading: tuple[int | torch.SymInt, ...],
     rows: int | torch.SymInt,
-    data_2d: torch.Tensor,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> torch.Tensor:
     if (
-        prepared_input.data.dtype is not torch.int8
-        or prepared_input.scale is None
-        or prepared_input.scale.dtype is not torch.float32
-        or prepared_input.scale.device != device
-        or prepared_input.scale.layout is not torch.strided
-        or not prepared_input.scale.is_contiguous()
-        or tuple(prepared_input.scale.shape) != expected_leading
+        prepared.data.dtype is not torch.int8
+        or prepared.scale is None
+        or prepared.scale.dtype is not torch.float32
+        or prepared.scale.device != device
+        or prepared.scale.layout is not torch.strided
+        or not prepared.scale.is_contiguous()
+        or tuple(prepared.scale.shape) != expected_leading
     ):
-        raise ValueError("MoE INT8 prepared_input requires contiguous int8 data and float32 scale")
-    return data_2d, prepared_input.scale.view(rows)
+        raise ValueError(
+            "MoE INT8 PreparedActivation requires contiguous int8 data and float32 scale"
+        )
+    return prepared.scale.view(rows)
 
 
-def _unwrap_prepared_input(
-    prepared_input: PreparedInput | None,
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
+def _unwrap_prepared_activation(
+    prepared: PreparedActivation,
     *,
     weight_format: str,
     logical_dtype: torch.dtype,
     hidden_size: int,
     device: torch.device,
     group_size: int,
-) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    if prepared_input is None:
-        return None, None
-    if not isinstance(prepared_input, PreparedInput):
-        raise TypeError(f"Expected PreparedInput or None, got {type(prepared_input).__name__}")
-    expected_leading = tuple(input.shape[:-1])
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.dtype | None]:
+    expected_leading = tuple(prepared.leading_shape)
     if (
-        tuple(prepared_input.leading_shape) != expected_leading
-        or prepared_input.in_features != hidden_size
-        or prepared_input.logical_dtype is not logical_dtype
-        or prepared_input.data.device != device
-        or prepared_input.input_scale_source is not None
+        len(expected_leading) < 1
+        or prepared.in_features != hidden_size
+        or prepared.logical_dtype is not logical_dtype
+        or prepared.data.device != device
+        or prepared.input_scale_source is not None
     ):
-        raise ValueError("MoE prepared_input does not match weights")
+        raise ValueError("MoE PreparedActivation does not match weights")
     expected_data_shape = (*expected_leading, hidden_size)
     if (
-        prepared_input.data.layout is not torch.strided
-        or not prepared_input.data.is_contiguous()
-        or tuple(prepared_input.data.shape) != expected_data_shape
+        prepared.data.layout is not torch.strided
+        or not prepared.data.is_contiguous()
+        or tuple(prepared.data.shape) != expected_data_shape
     ):
-        raise ValueError("MoE prepared_input data must be contiguous and match input shape")
+        raise ValueError("MoE PreparedActivation data must be contiguous and match shape")
     rows = math.prod(expected_leading)
-    data_2d = prepared_input.data.view(rows, hidden_size)
 
     if weight_format != "unquantized":
-        if prepared_input.format != "convrot_int8" or prepared_input.group_size != group_size:
-            raise ValueError("MoE prepared_input does not match weights")
-        return _unwrap_int8_prepared_input(
-            prepared_input,
+        if prepared.format != "convrot_int8" or prepared.group_size != group_size:
+            raise ValueError("MoE PreparedActivation does not match weights")
+        prep_scale = _unwrap_int8_prepared_activation(
+            prepared,
             expected_leading=expected_leading,
             rows=rows,
-            data_2d=data_2d,
             device=device,
         )
+        return prepared.data, prep_scale, logical_dtype
 
-    if prepared_input.format != "dense" or prepared_input.group_size != 0:
-        raise ValueError("MoE prepared_input does not match weights")
-    if prepared_input.scale is not None:
-        raise ValueError("MoE prepared_input scale must be None")
-    if prepared_input.data.dtype is not logical_dtype:
+    if prepared.format != "dense" or prepared.group_size != 0:
+        raise ValueError("MoE PreparedActivation does not match weights")
+    if prepared.scale is not None:
+        raise ValueError("MoE PreparedActivation scale must be None")
+    if prepared.data.dtype is not logical_dtype:
         raise ValueError(
-            f"MoE prepared_input data must be {logical_dtype}, got {prepared_input.data.dtype}"
+            f"MoE PreparedActivation data must be {logical_dtype}, got {prepared.data.dtype}"
         )
-    return data_2d, None
+    return prepared.data, None, None
 
 
 def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routing controls
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     gate_up_weight: torch.Tensor,
     down_weight: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
-    activation_fn: MoEActivation = "swiglu",
+    activation_fn: InputActivation = "swiglu",
     up_first: bool = False,
     gate_bound: float | None = None,
     up_bound: float | None = None,
@@ -253,13 +248,14 @@ def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routi
     expert_to_slot: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     accumulate: bool = False,
-    prepared_input: PreparedInput | None = None,
     active_slots_hint: int | None = None,
 ) -> torch.Tensor:
     """Execute a routed MoE FFN over 3-D unquantized or quantized slot weights.
 
-    ``gate_up_weight`` (``[num_slots, gate_up_out, H]``) and ``down_weight``
-    (``[num_slots, H, I]``) may be plain FP16/BF16/FP32 tensors, 3-D
+    ``input`` may be a dense floating-point tensor or a :class:`PreparedActivation`
+    (from ``piper_kernels.ops.prepare_input`` or a ``prepare_for=`` producer) matching
+    ``gate_up_weight``. ``gate_up_weight`` (``[num_slots, gate_up_out, H]``) and
+    ``down_weight`` (``[num_slots, H, I]``) may be plain FP16/BF16/FP32 tensors, 3-D
     :class:`~piper_kernels.weights.ConvRotInt8Tensor` weights, or 3-D
     :class:`~piper_kernels.weights.ConvRotTrellisTensor` weights (including
     zero-copy byte-slab or paged-arena views built via ``from_storage``).
@@ -279,20 +275,28 @@ def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routi
         gate_alpha=gate_alpha,
         up_bias=up_bias,
     )
-    if input.dtype is not logical_dtype:
-        raise ValueError(
-            f"MoE input dtype {input.dtype} must match weight logical_dtype {logical_dtype}"
+    if isinstance(input, PreparedActivation):
+        input_tensor, prepared_scale, op_logical_dtype = _unwrap_prepared_activation(
+            input,
+            weight_format=weight_format,
+            logical_dtype=logical_dtype,
+            hidden_size=hidden_size,
+            device=device,
+            group_size=storage.group_size,
         )
-
-    prepared_data, prepared_scale = _unwrap_prepared_input(
-        prepared_input,
-        input,
-        weight_format=weight_format,
-        logical_dtype=logical_dtype,
-        hidden_size=hidden_size,
-        device=device,
-        group_size=storage.group_size,
-    )
+    elif isinstance(input, torch.Tensor) and not isinstance(input, QuantizedWeight):
+        if input.dtype is not logical_dtype:
+            raise ValueError(
+                f"MoE input dtype {input.dtype} must match weight logical_dtype {logical_dtype}"
+            )
+        input_tensor = input
+        prepared_scale = None
+        op_logical_dtype = None
+    else:
+        raise TypeError(
+            f"MoE input must be a dense torch.Tensor or PreparedActivation, "
+            f"got {type(input).__name__}"
+        )
 
     if active_slots_hint is None:
         hint = 0
@@ -307,21 +311,20 @@ def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routi
 
     return _ops.dispatch_moe_ffn(
         _ops._MoEOperands(
-            input=input,
+            input=input_tensor,
             topk_ids=topk_ids,
             topk_weights=topk_weights,
             weights=storage,
             expert_to_slot=expert_to_slot,
-            prepared_data=prepared_data,
             prepared_scale=prepared_scale,
             out=out,
             accumulate=accumulate,
             active_slots_hint=hint,
+            logical_dtype=op_logical_dtype,
         )
     )
 
 
 __all__ = [
-    "MoEActivation",
     "moe_ffn",
 ]

@@ -16,7 +16,7 @@ import torch
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations import ActivationSpec, InputActivation
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import require_strided
@@ -70,7 +70,7 @@ class _MoEWeightStorage:
     @property
     def activation(self) -> ActivationSpec:
         return ActivationSpec(
-            activation_fn=cast(reference.MoEActivation, self.activation_fn),
+            activation_fn=cast(InputActivation, self.activation_fn),
             up_first=self.up_first,
             gate_bound=self.gate_bound,
             up_bound=self.up_bound,
@@ -126,7 +126,7 @@ class _MoEWeightStorage:
         )
 
 
-_OP_MID_DEFAULTS: tuple[object, ...] = (None, None, None)
+_OP_MID_DEFAULTS: tuple[object, ...] = (None, None)
 _OP_TAIL_DEFAULTS: tuple[object, ...] = (
     0,
     "swiglu",
@@ -144,6 +144,7 @@ _OP_TAIL_DEFAULTS: tuple[object, ...] = (
     None,
     None,
     None,
+    None,
 )
 
 
@@ -154,11 +155,11 @@ class _MoEOperands:
     topk_weights: torch.Tensor
     weights: _MoEWeightStorage
     expert_to_slot: torch.Tensor | None = None
-    prepared_data: torch.Tensor | None = None
     prepared_scale: torch.Tensor | None = None
     out: torch.Tensor | None = None
     accumulate: bool = False
     active_slots_hint: int = 0
+    logical_dtype: torch.dtype | None = None
 
     @classmethod
     def from_op_args(cls, *args: object, inplace: bool) -> _MoEOperands:
@@ -171,20 +172,20 @@ class _MoEOperands:
         req = 8 if inplace else 7
         a: Any = args + defaults[len(args) - req :]
         if inplace:
-            out, mid, acc, tail = a[7], a[8:11], a[11], a[12:]
+            out, mid, acc, tail = a[7], a[8:10], a[10], a[11:]
         else:
-            out, mid, acc, tail = None, a[7:10], False, a[10:]
+            out, mid, acc, tail = None, a[7:9], False, a[9:]
         return cls(
             input=a[0],
             topk_ids=a[1],
             topk_weights=a[2],
-            weights=_MoEWeightStorage(*a[3:7], *tail[:3], *tail[4:]),
+            weights=_MoEWeightStorage(*a[3:7], *tail[:3], *tail[4:16]),
             expert_to_slot=mid[0],
-            prepared_data=mid[1],
-            prepared_scale=mid[2],
+            prepared_scale=mid[1],
             out=out,
             accumulate=acc,
             active_slots_hint=tail[3],
+            logical_dtype=tail[16],
         )
 
     def op_args(self, *, inplace: bool) -> tuple[Any, ...]:
@@ -200,7 +201,6 @@ class _MoEOperands:
         )
         mid: tuple[Any, ...] = (
             self.expert_to_slot,
-            self.prepared_data,
             self.prepared_scale,
         )
         tail: tuple[Any, ...] = (
@@ -220,6 +220,7 @@ class _MoEOperands:
             w.up_bound,
             w.gate_alpha,
             w.up_bias,
+            self.logical_dtype,
         )
         if inplace:
             assert self.out is not None
@@ -236,7 +237,6 @@ class _MoEOperands:
                     self.topk_ids,
                     self.topk_weights,
                     self.expert_to_slot,
-                    self.prepared_data,
                     self.prepared_scale,
                     self.out,
                     *w.tensors(),
@@ -253,6 +253,7 @@ class _MoEOperands:
             w.up_bound,
             w.gate_alpha,
             w.up_bias,
+            self.logical_dtype,
         )
 
 
@@ -521,11 +522,27 @@ def _validate_op_operands(ops: _MoEOperands) -> tuple[_MoEWeightKind, int, int]:
     inp = ops.input
     if inp.ndim < 2 or inp.shape[-1] != hidden_size:
         raise ValueError(f"MoE input must have shape [..., {hidden_size}], got {tuple(inp.shape)}")
-    if inp.dtype not in _SUPPORTED_LOGICAL_DTYPES:
-        raise ValueError(f"MoE input must be fp16, bf16, or fp32, got {inp.dtype}")
-    if weight_format == "unquantized" and inp.dtype is not ops.weights.gate_up_qdata.dtype:
+    if ops.prepared_scale is not None:
+        if weight_format == "unquantized":
+            raise ValueError("MoE prepared_scale must be None for unquantized weights")
+        if inp.dtype is not torch.int8:
+            raise ValueError("MoE prepared_scale must be None unless input is contiguous int8")
+        if ops.logical_dtype not in _SUPPORTED_LOGICAL_DTYPES:
+            raise ValueError(
+                f"MoE logical_dtype must be fp16, bf16, or fp32, got {ops.logical_dtype}"
+            )
+        resolved_dtype = ops.logical_dtype
+    else:
+        if inp.dtype not in _SUPPORTED_LOGICAL_DTYPES:
+            raise ValueError(f"MoE input must be fp16, bf16, or fp32, got {inp.dtype}")
+        if ops.logical_dtype is not None and ops.logical_dtype is not inp.dtype:
+            raise ValueError(
+                f"MoE logical_dtype {ops.logical_dtype} must match input dtype {inp.dtype}"
+            )
+        resolved_dtype = inp.dtype
+    if weight_format == "unquantized" and resolved_dtype is not ops.weights.gate_up_qdata.dtype:
         raise ValueError(
-            f"MoE input dtype {inp.dtype} must match unquantized weight dtype "
+            f"MoE input dtype {resolved_dtype} must match unquantized weight dtype "
             f"{ops.weights.gate_up_qdata.dtype}"
         )
     if inp.device != weight_device:
@@ -533,6 +550,20 @@ def _validate_op_operands(ops: _MoEOperands) -> tuple[_MoEWeightKind, int, int]:
     if inp.layout is not torch.strided:
         raise ValueError("MoE input must use strided layout")
     rows = math.prod(inp.shape[:-1])
+    if ops.prepared_scale is not None:
+        if not inp.is_contiguous():
+            raise ValueError("MoE prepared int8 input must be contiguous")
+        if ops.prepared_scale.dtype is not torch.float32:
+            raise ValueError(
+                "ConvRot INT8 prepared activation requires contiguous [rows] float32 scale"
+            )
+        _require_strided_contiguous(
+            ops.prepared_scale, name="MoE prepared_scale", device=weight_device
+        )
+        if tuple(ops.prepared_scale.shape) != (rows,):
+            raise ValueError(
+                "ConvRot INT8 prepared activation requires contiguous [rows] float32 scale"
+            )
 
     if ops.topk_ids.shape[:-1] != inp.shape[:-1] or ops.topk_weights.shape != ops.topk_ids.shape:
         raise ValueError(
@@ -562,42 +593,11 @@ def _validate_op_operands(ops: _MoEOperands) -> tuple[_MoEWeightKind, int, int]:
         ):
             raise ValueError("MoE expert_to_slot must be strided on the weight device")
 
-    if ops.prepared_data is None:
-        if ops.prepared_scale is not None:
-            raise ValueError("MoE prepared_input scale must be None when prepared_data is None")
-    else:
-        _require_strided_contiguous(
-            ops.prepared_data, name="MoE prepared_input data", device=weight_device
-        )
-        if tuple(ops.prepared_data.shape) != (rows, hidden_size):
-            raise ValueError("MoE prepared_input does not match input shape")
-        if weight_format != "unquantized":
-            if ops.prepared_data.dtype is not torch.int8:
-                raise ValueError("ConvRot INT8 prepared_input data must be int8")
-            if ops.prepared_scale is None or ops.prepared_scale.dtype is not torch.float32:
-                raise ValueError(
-                    "ConvRot INT8 prepared_input requires contiguous [rows] float32 scale"
-                )
-            _require_strided_contiguous(
-                ops.prepared_scale, name="MoE prepared_input scale", device=weight_device
-            )
-            if tuple(ops.prepared_scale.shape) != (rows,):
-                raise ValueError(
-                    "ConvRot INT8 prepared_input requires contiguous [rows] float32 scale"
-                )
-        else:
-            if ops.prepared_scale is not None:
-                raise ValueError("MoE prepared_input scale must be None for unquantized weights")
-            if ops.prepared_data.dtype is not inp.dtype:
-                raise ValueError(
-                    f"MoE prepared_input data must be {inp.dtype}, got {ops.prepared_data.dtype}"
-                )
-
     out = ops.out
     if out is not None:
         if (
             out.shape != inp.shape
-            or out.dtype is not inp.dtype
+            or out.dtype is not resolved_dtype
             or out.device != weight_device
             or out.layout is not torch.strided
             or out.stride(-1) != 1
@@ -643,10 +643,8 @@ def _reject_autograd(ops: _MoEOperands) -> None:
         )
     ):
         raise RuntimeError("MoE weights do not support autograd")
-    if (ops.prepared_data is not None and ops.prepared_data.requires_grad) or (
-        ops.prepared_scale is not None and ops.prepared_scale.requires_grad
-    ):
-        raise RuntimeError("MoE prepared_input does not support autograd")
+    if ops.prepared_scale is not None and ops.prepared_scale.requires_grad:
+        raise RuntimeError("MoE prepared_scale does not support autograd")
     if ops.out is not None and ops.out.requires_grad:
         raise RuntimeError("MoE out tensor must not require gradients")
 
@@ -780,11 +778,12 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
     target = _require_gpu_target(ops.input.device, weight_format)
 
     out = ops.out
+    out_dtype = ops.input.dtype if ops.logical_dtype is None else ops.logical_dtype
     top_k = ops.topk_ids.shape[-1]
     num_experts = num_slots if ops.expert_to_slot is None else ops.expert_to_slot.shape[0]
     if rows == 0 or top_k == 0 or num_slots == 0 or num_experts == 0:
         if out is None:
-            return torch.zeros_like(ops.input, memory_format=torch.contiguous_format)
+            return torch.zeros(ops.input.shape, device=ops.input.device, dtype=out_dtype)
         if not ops.accumulate:
             out.zero_()
         return out
@@ -793,7 +792,6 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
     topk_weights = ops.topk_weights.resolve_neg().resolve_conj().contiguous()
     topk_ids = ops.topk_ids.contiguous()
     expert_to_slot = None if ops.expert_to_slot is None else ops.expert_to_slot.contiguous()
-    prepared_data = ops.prepared_data
     prepared_scale = ops.prepared_scale
 
     if out is not None and is_concrete:
@@ -803,11 +801,9 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
             topk_weights = topk_weights.clone()
         if expert_to_slot is not None and _tensors_overlap(out, expert_to_slot):
             expert_to_slot = expert_to_slot.clone()
-        if prepared_data is not None and _tensors_overlap(out, prepared_data):
-            prepared_data = prepared_data.clone()
         if prepared_scale is not None and _tensors_overlap(out, prepared_scale):
             prepared_scale = prepared_scale.clone()
-        if rows > 1 and _tensors_overlap(out, resolved_input):
+        if (rows > 1 or prepared_scale is not None) and _tensors_overlap(out, resolved_input):
             resolved_input = resolved_input.clone()
 
     from . import triton as moe_triton  # noqa: PLC0415
@@ -819,7 +815,6 @@ def _run_moe_ffn(ops: _MoEOperands) -> torch.Tensor:
             topk_ids=topk_ids,
             topk_weights=topk_weights,
             expert_to_slot=expert_to_slot,
-            prepared_data=prepared_data,
             prepared_scale=prepared_scale,
         ),
         target=target,
@@ -836,7 +831,6 @@ def moe_ffn(
     down_qdata: torch.Tensor,
     down_scale: torch.Tensor | None,
     expert_to_slot: torch.Tensor | None = None,
-    prepared_data: torch.Tensor | None = None,
     prepared_scale: torch.Tensor | None = None,
     group_size: int = 0,
     activation_fn: str = "swiglu",
@@ -854,6 +848,7 @@ def moe_ffn(
     up_bound: float | None = None,
     gate_alpha: float | None = None,
     up_bias: float | None = None,
+    logical_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Execute a slot-indirect unquantized or quantized MoE FFN and return a fresh output tensor."""
     return _run_moe_ffn(
@@ -883,11 +878,11 @@ def moe_ffn(
                 up_bias,
             ),
             expert_to_slot,
-            prepared_data,
             prepared_scale,
             None,
             False,
             active_slots_hint,
+            logical_dtype,
         )
     )
 
@@ -902,7 +897,8 @@ def _moe_ffn_fake(*args: object) -> torch.Tensor:
             f"MoE FFN ({weight_format}) requires a supported CUDA or ROCm GPU, "
             f"got {ops.input.device}"
         )
-    return torch.empty_like(ops.input, memory_format=torch.contiguous_format)
+    out_dtype = ops.input.dtype if ops.logical_dtype is None else ops.logical_dtype
+    return torch.empty(ops.input.shape, device=ops.input.device, dtype=out_dtype)
 
 
 @torch.library.custom_op("piper_kernels::moe_ffn_", mutates_args=("out",))
@@ -916,7 +912,6 @@ def moe_ffn_(
     down_scale: torch.Tensor | None,
     out: torch.Tensor,
     expert_to_slot: torch.Tensor | None = None,
-    prepared_data: torch.Tensor | None = None,
     prepared_scale: torch.Tensor | None = None,
     accumulate: bool = False,
     group_size: int = 0,
@@ -935,6 +930,7 @@ def moe_ffn_(
     up_bound: float | None = None,
     gate_alpha: float | None = None,
     up_bias: float | None = None,
+    logical_dtype: torch.dtype | None = None,
 ) -> None:
     """Execute a slot-indirect unquantized or quantized MoE FFN into caller-owned ``out``."""
     _run_moe_ffn(
@@ -964,11 +960,11 @@ def moe_ffn_(
                 up_bias,
             ),
             expert_to_slot,
-            prepared_data,
             prepared_scale,
             out,
             accumulate,
             active_slots_hint,
+            logical_dtype,
         )
     )
 
