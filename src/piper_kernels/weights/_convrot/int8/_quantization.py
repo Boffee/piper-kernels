@@ -183,9 +183,7 @@ def _same_act_scale(left: torch.Tensor, right: torch.Tensor) -> bool:
             left.storage_offset() == right.storage_offset()
             and left.untyped_storage()._cdata == right.untyped_storage()._cdata
         )
-    if left.data_ptr() == right.data_ptr():
-        return True
-    return left.device.type == "cpu" and bool(torch.equal(left, right))
+    return left.data_ptr() == right.data_ptr()
 
 
 def merge_act_per_tensor_scales(
@@ -193,7 +191,7 @@ def merge_act_per_tensor_scales(
     *,
     prefix: str,
 ) -> torch.Tensor | None:
-    """Validate matching validated ``act_per_tensor_scale`` scalars and clone once."""
+    """Validate shared optional ``act_per_tensor_scale`` storage and clone once."""
     first = scales[0]
     if first is None:
         if any(scale is not None for scale in scales[1:]):
@@ -208,8 +206,7 @@ def merge_act_per_tensor_scales(
             )
         if not _same_act_scale(first, scale):
             raise ValueError(
-                f"{prefix} cat requires matching act_per_tensor_scale across all weights "
-                "(non-CPU tensors must share storage to avoid device synchronization)"
+                f"{prefix} cat requires weights with act_per_tensor_scale to share storage"
             )
     return first.clone(memory_format=torch.contiguous_format)
 

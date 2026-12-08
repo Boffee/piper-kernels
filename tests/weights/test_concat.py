@@ -185,26 +185,25 @@ def test_int8_cat_default_dim_single_empty_and_shard_roundtrip() -> None:
 
 def test_int8_cat_act_per_tensor_scale_and_meta_fake_compile() -> None:
     scale_a = torch.tensor(0.25, dtype=torch.float32)
-    scale_b = torch.tensor(0.25, dtype=torch.float32)
+    scale_sep = torch.tensor(0.25, dtype=torch.float32)
     scale_diff = torch.tensor(0.5, dtype=torch.float32)
 
     w0 = _int8_weight(rows=8, act_per_tensor_scale=scale_a, seed=21)
     w1_shared = _int8_weight(rows=12, act_per_tensor_scale=scale_a, seed=22)
     w1_alias = _int8_weight(rows=12, act_per_tensor_scale=scale_a.view(()), seed=22)
-    w1_equal = _int8_weight(rows=12, act_per_tensor_scale=scale_b, seed=22)
+    w1_sep = _int8_weight(rows=12, act_per_tensor_scale=scale_sep, seed=22)
     w1_diff = _int8_weight(rows=12, act_per_tensor_scale=scale_diff, seed=22)
     w1_none = _int8_weight(rows=12, act_per_tensor_scale=None, seed=22)
 
-    for rhs in (w1_shared, w1_alias, w1_equal):
+    for rhs in (w1_shared, w1_alias):
         merged = torch.cat([w0, rhs], dim=0)
         _assert_owning_and_metadata(merged, [w0, rhs])
         assert merged.act_per_tensor_scale is not None
         torch.testing.assert_close(merged.act_per_tensor_scale, scale_a, rtol=0, atol=0)
 
-    with pytest.raises(ValueError, match="act_per_tensor_scale"):
-        torch.cat([w0, w1_diff], dim=0)
-    with pytest.raises(ValueError, match="act_per_tensor_scale"):
-        torch.cat([w0, w1_none], dim=0)
+    for bad_rhs in (w1_sep, w1_diff, w1_none):
+        with pytest.raises(ValueError, match="act_per_tensor_scale"):
+            torch.cat([w0, bad_rhs], dim=0)
 
     # Meta device & FakeTensorMode.
     m0 = w0.to("meta")
@@ -248,10 +247,11 @@ def test_int8_cat_act_per_tensor_scale_and_meta_fake_compile() -> None:
         rtol=0,
         atol=0,
     )
-    with pytest.raises(
-        (ValueError, torch._dynamo.exc.TorchRuntimeError), match="act_per_tensor_scale"
-    ):
-        compiled_cat(w0, w1_diff)
+    for bad_rhs in (w1_sep, w1_diff):
+        with pytest.raises(
+            (ValueError, torch._dynamo.exc.TorchRuntimeError), match="act_per_tensor_scale"
+        ):
+            compiled_cat(w0, bad_rhs)
 
 
 @pytest.mark.parametrize("dim", [0, -2])
@@ -313,7 +313,7 @@ def test_trellis_cat_mixed_bitrates_slack_and_nonzero_base(
 
 def test_trellis_cat_single_empty_roundtrip_and_act_scale() -> None:
     scale_a = torch.tensor(0.375, dtype=torch.float32)
-    scale_b = torch.tensor(0.375, dtype=torch.float32)
+    scale_sep = torch.tensor(0.375, dtype=torch.float32)
     scale_diff = torch.tensor(0.5, dtype=torch.float32)
 
     w = _trellis_weight(
@@ -340,7 +340,7 @@ def test_trellis_cat_single_empty_roundtrip_and_act_scale() -> None:
         rows=0,
         features=256,
         base_offset=8,
-        act_per_tensor_scale=scale_b,
+        act_per_tensor_scale=scale_a,
         seed=42,
     )
     for pair in ([empty, w], [w, empty]):
@@ -354,19 +354,25 @@ def test_trellis_cat_single_empty_roundtrip_and_act_scale() -> None:
     assert both_empty.row_offsets.tolist() == [0]
     assert both_empty.bitstreams.numel() == 0
 
-    s0 = shard_quantized_weight(w, dim=0, start=0, length=5)
-    s1 = shard_quantized_weight(w, dim=0, start=5, length=7)
+    w_dyn = _trellis_weight(
+        rows=12,
+        features=256,
+        widths=(16, 24, 32, 48),
+        extra_tail_bytes=24,
+        base_offset=16,
+        seed=41,
+    )
+    s0 = shard_quantized_weight(w_dyn, dim=0, start=0, length=5)
+    s1 = shard_quantized_weight(w_dyn, dim=0, start=5, length=7)
     rebuilt = torch.cat([s0, s1], dim=0)
-    assert rebuilt.act_per_tensor_scale is not None
-    torch.testing.assert_close(rebuilt.act_per_tensor_scale, scale_a, rtol=0, atol=0)
     torch.testing.assert_close(rebuilt.dequantize(torch.float32), ref, rtol=0, atol=0)
 
+    w_sep_scale = _trellis_weight(rows=4, features=256, act_per_tensor_scale=scale_sep, seed=43)
     w_diff_scale = _trellis_weight(rows=4, features=256, act_per_tensor_scale=scale_diff, seed=43)
     w_no_scale = _trellis_weight(rows=4, features=256, act_per_tensor_scale=None, seed=43)
-    with pytest.raises(ValueError, match="act_per_tensor_scale"):
-        torch.cat([w, w_diff_scale], dim=0)
-    with pytest.raises(ValueError, match="act_per_tensor_scale"):
-        torch.cat([w, w_no_scale], dim=0)
+    for bad_rhs in (w_sep_scale, w_diff_scale, w_no_scale):
+        with pytest.raises(ValueError, match="act_per_tensor_scale"):
+            torch.cat([w, bad_rhs], dim=0)
 
 
 def test_trellis_cat_meta_fake_compile_and_corrupt_storage() -> None:

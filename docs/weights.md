@@ -601,7 +601,7 @@ qkv_weight = torch.cat([w_q, w_k, w_v], dim=0)
   rebases `row_offsets` from `0`, and natively merges weights with different per-row bit-widths.
 - All inputs must share concrete subclass, `device`, logical `dtype`, `in_features`, quantization
   metadata (`group_size`, and Trellis `block_size`), and optional `act_per_tensor_scale` presence
-  and value (non-CPU static activation scales must share storage to avoid host synchronization).
+  and storage (matching `linear_projections`).
 - `dim=1`/`dim=-1`, `out=`, transposed or non-2-D weights, and cross-format or mixed
   dense/quantized lists raise `NotImplementedError`.
 - Both formats support `device="meta"` and standalone `FakeTensorMode`; `ConvRotInt8Tensor`
