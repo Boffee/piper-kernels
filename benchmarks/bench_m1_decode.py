@@ -515,6 +515,26 @@ def _make_cold_trellis_3d(
     return weight, routed_bytes, shared_bytes
 
 
+def _make_moe_id_set(
+    tokens: int,
+    routed_k: int,
+    *,
+    base_routed: int,
+    n_routed: int,
+    shared_slot: int | None,
+    overlap: float,
+) -> list[list[int]]:
+    """Build deterministic disjoint (``overlap=0``) or MTP-correlated routed expert IDs."""
+    step = max(0, routed_k - int(routed_k * overlap))
+    rows: list[list[int]] = []
+    for t in range(tokens):
+        row = [(base_routed + t * step + j) % n_routed for j in range(routed_k)]
+        if shared_slot is not None:
+            row.append(shared_slot)
+        rows.append(row)
+    return rows
+
+
 def _bench_moe_trellis(
     device: torch.device,
     *,
@@ -523,12 +543,14 @@ def _bench_moe_trellis(
     cold: bool,
     cache_mult: float,
     iters: int,
+    moe_overlap: float = 0.0,
 ) -> None:
     llc_bytes = _last_level_cache_bytes(device)
     target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
     mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
+    ov_str = f", overlap={moe_overlap:.0%}" if (tokens > 1 and moe_overlap > 0.0) else ""
     print(
-        f"\n=== moe_ffn Trellis M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
+        f"\n=== moe_ffn Trellis M={tokens} ({mode}{ov_str}, LLC={llc_bytes // _MIB} MiB, "
         f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
     )
     print(
@@ -539,7 +561,8 @@ def _bench_moe_trellis(
     for idx, case in enumerate(_MOE_TRELLIS_CASES):
         has_shared = case.top_k == 9
         routed_k = 8 if has_shared else case.top_k
-        unique_routed = tokens * routed_k
+        step = max(0, routed_k - int(routed_k * moe_overlap))
+        unique_routed = routed_k + max(0, tokens - 1) * step
         avg_bpb = sum(case.routed_bpbs) / len(case.routed_bpbs)
         est_call_bytes = int(
             (unique_routed + (1 if has_shared else 0))
@@ -586,14 +609,14 @@ def _bench_moe_trellis(
         )
         id_sets = [
             torch.tensor(
-                [
-                    [
-                        ((s if cold else 0) * unique_routed + t * routed_k + j) % n_routed
-                        for j in range(routed_k)
-                    ]
-                    + ([n_routed + (s if cold else 0)] if has_shared else [])
-                    for t in range(tokens)
-                ],
+                _make_moe_id_set(
+                    tokens,
+                    routed_k,
+                    base_routed=(s if cold else 0) * unique_routed,
+                    n_routed=n_routed,
+                    shared_slot=(n_routed + (s if cold else 0)) if has_shared else None,
+                    overlap=moe_overlap,
+                ),
                 device=device,
                 dtype=torch.int32,
             )
@@ -1764,6 +1787,12 @@ def main(argv: list[str] | None = None) -> int:
         default=3.0,
         help="cold weight pool size as a multiple of last-level cache (default: 3.0)",
     )
+    parser.add_argument(
+        "--moe-overlap",
+        type=float,
+        default=0.0,
+        help="routed expert overlap fraction across consecutive tokens in moe_trellis (0.0..1.0)",
+    )
     parser.add_argument("--iters", type=int, default=40, help="outer measurement iterations")
     args = parser.parse_args(argv)
 
@@ -1800,6 +1829,7 @@ def main(argv: list[str] | None = None) -> int:
                 cold=not args.warm,
                 cache_mult=args.cache_mult,
                 iters=args.iters,
+                moe_overlap=args.moe_overlap,
             )
         if args.op in ("all", "prepare_input"):
             _bench_prepare_input(

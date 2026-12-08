@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from piper_kernels._input_activations.triton import gelu_tanh, swiglu
+from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
 
 _CUDA_MAX_GRID_X = 0x7FFF_FFFF
@@ -94,6 +95,7 @@ def moe_bucket_tokens_kernel(
     block_p: tl.constexpr,
     block_m: tl.constexpr,
     has_slot_map: tl.constexpr,
+    use_pdl: tl.constexpr = False,
 ):
     """Group ``[0, num_pairs)`` hit assignments into fixed-width ``block_m`` slot tiles."""
     p_offs = tl.arange(0, block_p)
@@ -161,6 +163,7 @@ def moe_bucket_tokens_kernel(
             neg_one,
             mask=inactive_tile,
         )
+    gdc_launch_dependents(use_pdl)
 
 
 @triton.jit
@@ -399,6 +402,7 @@ def _weighted_reduce_vec_k(
     has_slot_map: tl.constexpr,
     use_compact_map: tl.constexpr,
     is_splitk: tl.constexpr,
+    use_pdl: tl.constexpr = False,
 ):
     """Vectorized 2-D weighted reduce over ``[vec_k_block, block_n]`` with parallel K loads."""
     zero_i64 = tl.full((), 0, tl.int64)
@@ -431,6 +435,14 @@ def _weighted_reduce_vec_k(
     row_offs = src_rows[:, None] * out_f_i64 + offs_n_i64[None, :]
 
     if is_int8:
+        # Prefetch independent activation and cold weight scales before waiting on down_proj.
+        in_scales = tl.load(input_scale_ptr + safe_hit_pair, mask=hits, other=0.0).to(tl.float32)
+        w_scales = tl.load(
+            weight_scale_ptr + safe_slots[:, None] * w_stride_i64 + offs_n_i64[None, :],
+            mask=mask_2d,
+            other=0.0,
+        ).to(tl.float32)
+        gdc_wait(use_pdl)
         if is_splitk:
             acc_i32 = tl.zeros((vec_k_block, block_n), dtype=tl.int32)
             for s_idx in range(split_k):
@@ -441,14 +453,9 @@ def _weighted_reduce_vec_k(
                 )
         else:
             acc_i32 = tl.load(partial_ptr + row_offs, mask=mask_2d, other=0)
-        in_scales = tl.load(input_scale_ptr + safe_hit_pair, mask=hits, other=0.0).to(tl.float32)
-        w_scales = tl.load(
-            weight_scale_ptr + safe_slots[:, None] * w_stride_i64 + offs_n_i64[None, :],
-            mask=mask_2d,
-            other=0.0,
-        ).to(tl.float32)
         expert_vals = acc_i32.to(tl.float32) * in_scales[:, None] * w_scales
     else:
+        gdc_wait(use_pdl)
         expert_vals = tl.load(partial_ptr + row_offs, mask=mask_2d, other=0.0).to(tl.float32)
     return tl.sum(expert_vals * router_weights[:, None], axis=0), had_hit
 
@@ -474,8 +481,10 @@ def _weighted_reduce_scalar_k(
     block_n: tl.constexpr,
     has_slot_map: tl.constexpr,
     use_compact_map: tl.constexpr,
+    use_pdl: tl.constexpr = False,
 ):
     """Scalar loop weighted reduce over ``range(top_k)`` for wide ``top_k``."""
+    gdc_wait(use_pdl)
     total = tl.zeros((block_n,), dtype=tl.float32)
     had_hit = tl.full((), 0, tl.int32)
     for k_idx in range(top_k):
@@ -545,6 +554,7 @@ def moe_m1_weighted_reduce_kernel(
     use_compact_map: tl.constexpr = False,
     vec_k_block: tl.constexpr = 0,
     is_splitk: tl.constexpr = False,
+    use_pdl: tl.constexpr = False,
 ):
     """Deterministically combine active expert ``down`` partials across ``(N, rows)``."""
     if use_compact_map:
@@ -588,6 +598,7 @@ def moe_m1_weighted_reduce_kernel(
             has_slot_map,
             use_compact_map,
             is_splitk,
+            use_pdl,
         )
     else:
         total, had_hit = _weighted_reduce_scalar_k(
@@ -610,6 +621,7 @@ def moe_m1_weighted_reduce_kernel(
             block_n,
             has_slot_map,
             use_compact_map,
+            use_pdl,
         )
 
     out_row_ptr = output_ptr + row_idx * out_row_stride.to(tl.int64) + offs_n_i64

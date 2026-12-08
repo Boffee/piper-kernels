@@ -106,7 +106,7 @@ def int8_moe_activate_quant_kernel(
         return
 
     gdc_wait(use_pdl)
-    gdc_launch_dependents(use_pdl, 32)
+    gdc_launch_dependents(use_pdl, 128)
 
     reciprocal_scale: tl.constexpr = accelerator_backend == "hip"
     aligned_inter = (
@@ -304,7 +304,7 @@ def resolve_int8_activate_config(
         convrot_backend.warp32_launch_config(
             target, num_pairs, block_k, group_size, default_num_warps=num_warps
         )
-        if target.is_amd_hip and group_size > 0
+        if group_size > 0
         else (False, num_warps, num_pairs, {})
     )
     use_pdl = target.supports_pdl and (not use_compact_map) and (not split_i)

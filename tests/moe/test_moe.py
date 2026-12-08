@@ -4585,18 +4585,11 @@ _TRELLIS_COMPILE_REGIMES = [
 ]
 
 
-def _assert_sm12x_trellis_w8a8_gemv_ptx(
-    kernel: triton.compiler.CompiledKernel,
-    *,
-    allow_scalar_shared: bool = False,
-) -> None:
+def _assert_sm12x_trellis_w8a8_gemv_ptx(kernel: triton.compiler.CompiledKernel) -> None:
     ptx = kernel.asm["ptx"]
-    if allow_scalar_shared:
-        assert kernel.metadata.shared <= 64
-    else:
-        assert kernel.metadata.shared == 0
-        assert ".shared" not in ptx
-        assert "bar.sync" not in ptx
+    assert kernel.metadata.shared == 0
+    assert ".shared" not in ptx
+    assert "bar.sync" not in ptx
     assert "shfl.sync.idx.b32" in ptx
     assert "dp4a.s32.s32" in ptx
     assert "dp4a.s32.u32" not in ptx
@@ -4675,20 +4668,11 @@ def _assert_sm12x_trellis_compiled_keys(
         assert fast_gluon.isdisjoint(compiled)
         assert ("int8_reduce" in compiled) is (split_k > 1)
         assert ("bucket" in compiled) is (regime == "batched")
-        allow_scalar_shared = (
-            (regime == "batched") and (block_size == 256) and (rows is None or rows >= 3)
-        )
-        _assert_sm12x_trellis_w8a8_gemv_ptx(
-            compiled[up_key],
-            allow_scalar_shared=allow_scalar_shared,
-        )
+        _assert_sm12x_trellis_w8a8_gemv_ptx(compiled[up_key])
         if expect_fused_down:
             _assert_sm12x_trellis_w8a8_down_fused_ptx(compiled["trellis_w8a8_gemv_down_fused"])
         else:
-            _assert_sm12x_trellis_w8a8_gemv_ptx(
-                compiled["trellis_w8a8_gemv_down"],
-                allow_scalar_shared=allow_scalar_shared,
-            )
+            _assert_sm12x_trellis_w8a8_gemv_ptx(compiled["trellis_w8a8_gemv_down"])
     else:
         assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled)
         assert (all_w8a8_gemv | fast_gluon).isdisjoint(compiled)
@@ -9200,18 +9184,12 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
     resolve_gluon = moe_triton._policy._nvidia_policy.resolve_trellis_gluon_w8a8_schedule
     from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
 
-    for arch, exp_mr in (
-        (80, None),
-        (86, None),
-        (89, None),
-        (120, 80),
-        (121, 80),
-    ):
+    for arch in (80, 86, 89, 90, 120, 121):
         gt = GPUTarget("cuda", arch, 32)
         target = from_compiler(gt)
         # Unbatched M=1: SM86 keeps 2 warps (16 CTAs/SM); SM89 uses 1 warp / 2 rows/warp
         # on bs=128/256; SM12x bs=256 uses 2 warps / 2 rows/warp (<=64 regs naturally, 0 spills,
-        # 48 warps/SM); SM80 and SM12x bs=128 use 1 warp / 4 rows/warp.
+        # 48 warps/SM); SM80/SM90 and SM12x bs=128 use 1 warp / 4 rows/warp.
         for block_size in (64, 128, 256):
             m1_sched = select_sched(
                 target,
@@ -9232,44 +9210,21 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
             )
             assert m1_sched.maxnreg is None
 
-        # Sparse batched (num_pairs <= expected_slots -> block_m=2): bs=256 uses 2w x 2rpw across
-        # SM80..SM121 (48-64 regs, 0 spills); SM80/SM12x bs=128 and sparse SM89 keep 1-warp CTAs.
-        for block_size in (128, 256):
-            for num_pairs in (8, 16, 32):
-                sparse_var = select_sched(
-                    target,
-                    batched=True,
-                    num_pairs=num_pairs,
-                    expected_slots=32,
-                    logical_dtype=torch.bfloat16,
-                    out_features=512,
-                    in_features=512,
-                    block_size=block_size,
-                )
-                assert sparse_var is not None
-                assert sparse_var.block_m == 2
-                is_bs256 = block_size == 256
-                exp_nw = (
-                    2
-                    if is_bs256
-                    else (4 if (arch == 86 or (arch == 89 and num_pairs * 2 >= 32)) else 1)
-                )
-                assert sparse_var.num_warps == exp_nw
-                assert sparse_var.rows_per_warp == (2 if is_bs256 else 4)
-                assert sparse_var.maxnreg == (
-                    exp_mr if (exp_nw == 1 and block_size == 128) else None
-                )
-
-        # Dense / MTP batched (block_m=4) and bs=64 remain 4-warp; bs=256 uses 2 rows/warp
-        # across SM80..SM121 (60-72 regs naturally, 0 spills, no maxnreg cap).
-        for kwargs in (
-            {"num_pairs": 33, "expected_slots": 32, "block_size": 256},
-            {"num_pairs": 64, "expected_slots": 32, "block_size": 128},
-            {"num_pairs": 16, "expected_slots": 32, "block_size": 64},
-            {"num_pairs": 16, "expected_slots": 128, "block_size": 256, "rows": 4},
+        # Unified batched schedule across all NVIDIA GPUs and bs=64/128/256:
+        # always 4 warps uncapped (2 rows/warp up_proj, 4 rows/warp down_proj),
+        # block_m=2 for sparse/M=2 and block_m=4 for dense/M>=3.
+        for kwargs, exp_bm in (
+            ({"num_pairs": 8, "expected_slots": 32, "block_size": 128}, 2),
+            ({"num_pairs": 16, "expected_slots": 32, "block_size": 256}, 2),
+            ({"num_pairs": 32, "expected_slots": 32, "block_size": 64}, 2),
+            ({"num_pairs": 16, "expected_slots": 128, "block_size": 256, "rows": 2}, 2),
+            ({"num_pairs": 33, "expected_slots": 32, "block_size": 256}, 4),
+            ({"num_pairs": 64, "expected_slots": 32, "block_size": 128}, 4),
+            ({"num_pairs": 16, "expected_slots": 128, "block_size": 64, "rows": 4}, 4),
+            ({"num_pairs": 16, "expected_slots": 128, "block_size": 256, "rows": 4}, 4),
         ):
             for is_down in (False, True):
-                other = select_sched(
+                batched_sched = select_sched(
                     target,
                     batched=True,
                     logical_dtype=torch.bfloat16,
@@ -9281,26 +9236,14 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
                     rows=kwargs.get("rows"),
                     is_down=is_down,
                 )
-                assert other is not None
-                assert other.num_warps == 4
-                assert other.rows_per_warp == (2 if kwargs["block_size"] == 256 else 4)
-                assert other.maxnreg is None
+                assert batched_sched is not None
+                assert batched_sched.block_m == exp_bm
+                assert batched_sched.num_warps == 4
+                assert batched_sched.rows_per_warp == (4 if is_down else 2)
+                assert batched_sched.maxnreg is None
 
-        # rows=2 stays on block_m=2 (single-warp on SM80/SM12x), whereas M=1 down caps SM80 bs=256.
+        # M=1 down caps SM80 bs=256 to 128 regs; other arches remain uncapped.
         for bs in (64, 128, 256):
-            m2 = select_sched(
-                target,
-                batched=True,
-                num_pairs=16,
-                expected_slots=128,
-                logical_dtype=torch.bfloat16,
-                out_features=512,
-                in_features=512,
-                block_size=bs,
-                rows=2,
-            )
-            assert m2 is not None
-            assert m2.block_m == 2
             m1_dn = select_sched(
                 target,
                 batched=False,
@@ -9324,21 +9267,45 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
                 exp_gluon_mr = 128 if (arch in (89, 120, 121) and bs == 256) else None
                 assert g_sched.maxnreg == exp_gluon_mr
 
-        # Offline zero-spill compilation for sparse batched Trellis (rows=4, K=4, slots=32).
-        for block_size in (128, 256):
-            compiled = _compile_nvidia_and_assert_clean(
-                gt,
-                weight_format="convrot_trellis",
-                logical_dtype=torch.bfloat16,
-                rows=4,
-                top_k=4,
-                num_slots=32,
-                hidden_size=512,
-                intermediate_size=512,
-                group_size=64,
-                block_size=block_size,
-            )
-            assert {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down", "bucket"}.issubset(compiled)
+        # Offline zero-spill, zero-SMEM, & 5-stage PDL audit for batched Trellis (bm=2 and bm=4).
+        expect_pdl = arch >= 100
+        for rows in (2, 4):
+            for block_size in (64, 128, 256):
+                compiled = _compile_nvidia_and_assert_clean(
+                    gt,
+                    weight_format="convrot_trellis",
+                    logical_dtype=torch.bfloat16,
+                    rows=rows,
+                    top_k=4,
+                    num_slots=32,
+                    hidden_size=512,
+                    intermediate_size=512,
+                    group_size=64,
+                    block_size=block_size,
+                )
+                assert {
+                    "bucket",
+                    "trellis_w8a8_gemv_up",
+                    "int8_activate_quant",
+                    "trellis_w8a8_gemv_down",
+                    "weighted_reduce",
+                }.issubset(compiled)
+                assert "trellis_w8a8_gemv_up_swiglu" not in compiled
+                assert "trellis_w8a8_gemv_down_fused" not in compiled
+                for proj_key in ("trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down"):
+                    _assert_sm12x_trellis_w8a8_gemv_ptx(compiled[proj_key])
+                    ptx = compiled[proj_key].asm["ptx"]
+                    assert ("griddepcontrol.wait" in ptx) is expect_pdl
+                    assert ("griddepcontrol.launch_dependents" in ptx) is expect_pdl
+                assert (
+                    "griddepcontrol.launch_dependents" in compiled["bucket"].asm["ptx"]
+                ) is expect_pdl
+                assert (
+                    "griddepcontrol.wait" in compiled["int8_activate_quant"].asm["ptx"]
+                ) is expect_pdl
+                assert (
+                    "griddepcontrol.wait" in compiled["weighted_reduce"].asm["ptx"]
+                ) is expect_pdl
 
 
 def _expected_fused_down_plan(arch: int, bs: int, top_k: int) -> tuple[bool, int, int | None]:
@@ -9551,7 +9518,7 @@ def test_gpu_moe_bucket_tokens_inline_neg_one_init_prepoisoned() -> None:
                 block_p=block_p,
                 block_m=block_m,
                 has_slot_map=False,
-                num_warps=4,
+                num_warps=moe_triton._schedule.select_bucket_num_warps(block_p),
             )
 
             by_slot: dict[int, list[int]] = {}
@@ -11670,7 +11637,7 @@ def test_nvidia_m1_fused_up_swiglu_schedule_and_offline_zero_spills() -> None:
                 up_k = compiled["trellis_w8a8_gemv_up_swiglu"]
                 assert up_k.asm.get("cubin")
                 assert spills_up[up_k.hash] == 0
-                _assert_sm12x_trellis_w8a8_gemv_ptx(up_k, allow_scalar_shared=False)
+                _assert_sm12x_trellis_w8a8_gemv_ptx(up_k)
                 expect_pdl = arch >= 100
                 assert ("griddepcontrol.wait" in up_k.asm["ptx"]) is expect_pdl
                 assert ("griddepcontrol.launch_dependents" in up_k.asm["ptx"]) is expect_pdl
@@ -11723,7 +11690,7 @@ def test_nvidia_m1_fused_up_swiglu_schedule_and_offline_zero_spills() -> None:
         ck = compiled_1d["trellis_w8a8_gemv_up_swiglu"]
         assert ck.asm.get("cubin")
         assert spills_1d[ck.hash] == 0
-        _assert_sm12x_trellis_w8a8_gemv_ptx(ck, allow_scalar_shared=False)
+        _assert_sm12x_trellis_w8a8_gemv_ptx(ck)
 
 
 def _assert_nvidia_up_swiglu_strided_and_misses(device: torch.device) -> None:
@@ -12175,6 +12142,204 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_pdl_and_router_graph() -> None:
         torch.cuda.synchronize()
         exp_ids, exp_wts = moe_router(static_x_r, router_w, top_k=9, renormalize=True)
         assert torch.equal(out_r, _call_moe(static_x_r, w_var_i8, exp_ids, exp_wts))
+
+
+def _assert_nvidia_batched_strided_and_misses(device: torch.device) -> None:
+    """Verify batched strided metadata views (has_slot_stride=True) and partial/all-miss rows."""
+    w_full = _make_trellis_moe_weights(
+        16,
+        768,
+        256,
+        group_size=64,
+        activation_fn="swiglu",
+        up_first=True,
+        dtype=torch.bfloat16,
+        device=device,
+        seed=11280,
+        up_block_size=256,
+        down_block_size=256,
+        code_bits=6.0,
+    )
+    gu_b, dn_b = w_full.gate_up, w_full.down
+    assert isinstance(gu_b, ConvRotTrellisTensor)
+    assert isinstance(dn_b, ConvRotTrellisTensor)
+    w_strided = _MoEFixture(
+        gate_up=ConvRotTrellisTensor.from_quantized(
+            gu_b.bitstreams,
+            gu_b.block_scales[::2],
+            gu_b.scale[::2],
+            gu_b.row_offsets[::2],
+            block_size=gu_b.block_size,
+            group_size=gu_b.group_size,
+            logical_dtype=gu_b.dtype,
+            slot_offsets=gu_b.slot_offsets[::2].contiguous(),
+        ),
+        down=ConvRotTrellisTensor.from_quantized(
+            dn_b.bitstreams,
+            dn_b.block_scales[::2],
+            dn_b.scale[::2],
+            dn_b.row_offsets[::2],
+            block_size=dn_b.block_size,
+            group_size=dn_b.group_size,
+            logical_dtype=dn_b.dtype,
+            slot_offsets=dn_b.slot_offsets[::2].contiguous(),
+        ),
+        activation_fn="swiglu",
+        up_first=True,
+    )
+    w_strided_i8 = _decode_trellis_moe_weights_to_int8(w_strided)
+    slot_map = torch.tensor([0, -1, 1, 2, -1, 3, 4, 5, 6, 7], device=device, dtype=torch.int64)
+    x_s = torch.randn((4, 768), device=device, dtype=torch.bfloat16) * 0.25
+    ids_s = torch.tensor(
+        [[0, 1, 2, 4], [0, 2, 3, 5], [0, 3, 6, 7], [1, 4, 1, 4]],
+        device=device,
+        dtype=torch.int64,
+    )
+    wts_s = torch.full((4, 4), 0.25, device=device, dtype=torch.bfloat16)
+    actual_s = _call_moe(x_s, w_strided, ids_s, wts_s, expert_to_slot=slot_map)
+    expected_s = _call_moe(x_s, w_strided_i8, ids_s, wts_s, expert_to_slot=slot_map)
+    assert torch.equal(actual_s, expected_s)
+    assert torch.equal(actual_s[3], torch.zeros_like(actual_s[3]))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
+def test_gpu_sm80_plus_trellis_w8a8_batched_pdl_router_graph_and_edge_cases() -> None:
+    """Verify batched M=2..6 2-vs-4 GEMV parity, strided/misses, compile, & PDL CUDA Graphs."""
+    device = torch.device("cuda")
+    torch.manual_seed(11250)
+
+    # 1. Mixed 1/2/3/4-token tile fills exercising both sides of the 2-vs-4 branch + v1/v3 masks,
+    #    across bs=64/128/256 and bf16/fp16/fp32, with bit-exact INT8 & reference parity.
+    for idx, (bs, hidden, inter, dtype) in enumerate(
+        (
+            (256, 512, 512, torch.bfloat16),
+            (128, 384, 256, torch.float16),
+            (64, 192, 128, torch.float32),
+        )
+    ):
+        w = _make_trellis_moe_weights(
+            20,
+            hidden,
+            inter,
+            group_size=64,
+            activation_fn="swiglu",
+            dtype=dtype,
+            device=device,
+            seed=11260 + idx,
+            up_block_size=bs,
+            down_block_size=bs,
+            code_bits=6.0,
+        )
+        w_i8 = _decode_trellis_moe_weights_to_int8(w)
+        # Rows=6 with explicit slot multiplicities: slot 0 -> 4 hits, slot 1 -> 3 hits,
+        # slot 2 -> 2 hits, slots 3..14 -> 1 hit each (exercises 1/2/3/4-token tiles in one call).
+        ids6 = torch.tensor(
+            [
+                [0, 1, 2, 3],
+                [0, 1, 2, 4],
+                [0, 1, 5, 6],
+                [0, 7, 8, 9],
+                [10, 11, 12, 13],
+                [14, 15, 16, 17],
+            ],
+            device=device,
+            dtype=torch.int64,
+        )
+        for rows in (2, 4, 6):
+            x = torch.randn((rows, hidden), device=device, dtype=dtype) * 0.25
+            ids = ids6[:rows]
+            wts = torch.softmax(
+                torch.randn((rows, 4), device=device, dtype=torch.float32), dim=-1
+            ).to(dtype)
+            prep = _prep_moe(x, w)
+            actual, launches = _record_triton_launches(
+                lambda prep=prep, w=w, ids=ids, wts=wts: _call_moe(prep, w, ids, wts)
+            )
+            assert launches == [
+                "moe_bucket_tokens_kernel",
+                "trellis_moe_dp4a_w8a8_gemv_kernel",
+                "int8_moe_activate_quant_kernel",
+                "trellis_moe_dp4a_w8a8_gemv_kernel",
+                "moe_m1_weighted_reduce_kernel",
+            ]
+            expected_i8 = _call_moe(x, w_i8, ids, wts)
+            assert torch.equal(actual, expected_i8), f"mismatch on bs={bs} dtype={dtype} M={rows}"
+            _assert_matches_reference(
+                actual,
+                _reference_for_weights(x, w_i8, ids, wts),
+                weight_format="convrot_trellis",
+                dtype=dtype,
+            )
+
+    # 2. Strided expert metadata (has_slot_stride=True), partial & all-miss routing.
+    _assert_nvidia_batched_strided_and_misses(device)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
+def test_gpu_sm80_plus_trellis_w8a8_batched_pdl_and_router_graph() -> None:
+    """Verify batched M=2..6 dynamic compile & 5-stage PDL CUDA Graphs (full & router->prepared)."""
+    device = torch.device("cuda")
+    torch.manual_seed(11289)
+    w_g = _make_trellis_moe_weights(
+        64,
+        512,
+        512,
+        group_size=64,
+        activation_fn="swiglu",
+        dtype=torch.bfloat16,
+        device=device,
+        seed=11290,
+        up_block_size=256,
+        down_block_size=256,
+        code_bits=6.0,
+    )
+    w_g_i8 = _decode_trellis_moe_weights_to_int8(w_g)
+    compiled_fn = torch.compile(
+        lambda a, i, wt: _call_moe(a, w_g, i, wt), fullgraph=True, dynamic=True
+    )
+    router_w = torch.randn((64, 512), device=device, dtype=torch.bfloat16) * 0.1
+    for rows in (2, 4, 6):
+        x_m = torch.randn((rows, 512), device=device, dtype=torch.bfloat16) * 0.25
+        r_ids0, r_wts0 = moe_router(x_m, router_w, top_k=9, renormalize=True)
+        assert torch.equal(compiled_fn(x_m, r_ids0, r_wts0), _call_moe(x_m, w_g_i8, r_ids0, r_wts0))
+
+        # Full internal 5-stage PDL CUDA Graph.
+        static_x = x_m.clone()
+        out_full = torch.empty_like(x_m)
+        _call_moe(static_x, w_g, r_ids0, r_wts0, out=out_full)
+        torch.cuda.synchronize()
+        graph_full = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph_full):
+            _call_moe(static_x, w_g, r_ids0, r_wts0, out=out_full)
+        for seed in (11300 + rows, 11310 + rows):
+            torch.manual_seed(seed)
+            static_x.copy_(torch.randn_like(x_m) * 0.25)
+            out_full.zero_()
+            graph_full.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out_full, _call_moe(static_x, w_g_i8, r_ids0, r_wts0))
+
+        # Race-safety: moe_router -> moe_ffn(PreparedActivation) inside CUDA Graph.
+        static_xr = x_m.clone()
+        out_r = torch.empty_like(x_m)
+        prep0 = _prep_moe(static_xr, w_g)
+        _call_moe(prep0, w_g, r_ids0, r_wts0, out=out_r)
+        torch.cuda.synchronize()
+        graph_router = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph_router):
+            prep_r = _prep_moe(static_xr, w_g)
+            r_ids, r_wts = moe_router(static_xr, router_w, top_k=9, renormalize=True)
+            _call_moe(prep_r, w_g, r_ids, r_wts, out=out_r)
+        for seed in (11320 + rows, 11330 + rows, 11340 + rows):
+            torch.manual_seed(seed)
+            static_xr.copy_(torch.randn_like(x_m) * 0.25)
+            out_r.zero_()
+            graph_router.replay()
+            torch.cuda.synchronize()
+            exp_ids, exp_wts = moe_router(static_xr, router_w, top_k=9, renormalize=True)
+            assert torch.equal(out_r, _call_moe(static_xr, w_g_i8, exp_ids, exp_wts))
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
