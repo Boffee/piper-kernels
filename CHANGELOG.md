@@ -5,27 +5,42 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.0rc4] - 2026-12-07
+
+Fourth release candidate for `0.10.0` adding multi-tier mixed-bitrate `SlotCache` and prefill wave
+streaming, fused `prepare_attention_qkv`, circular guard-free `TrellisKVPagePool` with
+`page_tokens=4` and fused decode gating/ConvRot handoff, token-major `[B, S, H, D]` attention
+unification, the unified `PreparedActivation` handoff API, and SM100+/SM12x PDL and AMD RDNA4
+kernel optimizations.
+
 ### Added
 
+- `piper_kernels.cache`: added multi-tier mixed-bitrate `SlotCache` (`tier_slot_bytes` on
+  `TieredSlab`, `item_tiers`, `tier_resident_counts`, and `tier_host_counts` for shared-scratch
+  EWMA caches) and prefill wave streaming (`WavePlan`, `cache_plan_waves_`, `cache_stage_wave_`,
+  and `SlotCache.clear_scratch_()`) so prefill can stream arbitrarily many missed experts through a
+  small fixed scratch pool without host syncs or directory churn (#582).
 - `piper_kernels.attention`: added `prepare_attention_qkv`, a single-launch cross-accelerator
   Triton operator fusing strided Q/K/V unpacking, optional per-head QK-Norm (`norm_weight_offset`
   for `w` and `1 + w`), full/partial split-half RoPE (per-token or fused `positions` table
   lookup), and optional flat/ring or paged KV-cache scatter across NVIDIA SM8x/SM12x (with
-  SM12x PDL on decode) and AMD RDNA4 (`gfx1200`/`gfx1201`).
+  SM12x PDL on decode and work-per-CTA prefill grouping) and AMD RDNA4 (`gfx1200`/`gfx1201`)
+  (#577, #578).
+- `piper_kernels.attention`: fused optional `attn_gate` and ConvRot `prepare_for` handoff directly
+  into `trellis_attention_decode` with SM12x PDL overlap and a parallel ConvRot epilogue (#576,
+  #581).
 
 ### Changed
 
-- `piper_kernels.cache`: batch-vectorized `policy="s3_fifo"` `cache_fetch_` and `cache_put_`
-  GPU kernels across hit pinning, zero-sort duplicate detection, closed-form warmup, full-ring
-  Small/Main/Ghost batch admission/eviction, and CLOCK `min_f` fast-forward; packed
-  `(stamp << 2) | freq` into `s3_stamp` (shrinking opaque `s3_flags` to `(num_items,)` and
-  tracking `scratch_used` in `s3_state[10]` for O(1) empty-scratch skips), enabled SM100+ PDL
-  into UVA transport, and added RDNA4 `.cg` intra-CTA coherency with zero register spills across
-  SM120 and `gfx1201` (#572).
-- `piper_kernels.ops`: tuned the NVIDIA `SM8x` `M=1` `moe_router` Split-K policy to widen
-  `block_k` (`1024` for 16-bit weights, `512` for FP32 weights), launch a dedicated shared-gate
-  CTA instead of piggybacking onto CTA 0, and keep low-register `block_n=1` up to `10` CTAs/SM
-  while limiting Split-K to `num_experts < 2 * num_sms` (#543).
+- `piper_kernels.ops`, `piper_kernels.attention`: **Breaking:** unified pre-prepared activation
+  handoff onto `PreparedActivation` (replacing `PreparedInput` / `PreparedInputFormat` /
+  `MoEActivation`, renaming `linear_prepared` to `linear`, and passing `PreparedActivation`
+  directly as the input tensor across `linear`, `linear_projections`, `ffn`, `moe_ffn`,
+  `conv3d`, and attention operators) (#583).
+- `piper_kernels.attention`: **Breaking:** unified `piper_attention`, `SparsePiperAttention`,
+  `sparse_piper_coarse_residual`, and `TrellisKVPagePool` active tensors onto token-major
+  `[B, S, H, D]` layout (retiring contiguous-output NVIDIA branches and vectorizing aligned strided
+  stores on SM89/SM120) (#570, #573).
 - `piper_kernels.attention`: **Breaking:** switched `TrellisKVPagePool` to a guard-free circular
   tail-biting `V=1, L=11` format (removing `key_seeds` and `value_seeds` to shrink pool storage
   from 6 to 4 tensors across `trellis_kv_storage_specs`, `TrellisKVPagePool.from_tensors`, and
@@ -33,7 +48,24 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   decode, prefill, S3-FIFO offload, and encoder kernels, and fused paged traceback + scale scatter
   directly into the persistent RDNA4 Gluon Viterbi encoder (removing the separate traceback
   kernel and unfused driver path; zero register spills across `sm_80..sm_121` and
-  `gfx1200`/`gfx1201`).
+  `gfx1200`/`gfx1201`) (#568).
+- `piper_kernels.attention`: unified all NVIDIA dense Piper Attention targets (SM8x/SM12x) onto the
+  `cp.async` Gluon kernel, retired `value_log_scale` storage/compute across dense Piper and
+  `convrot_int8_piper`, and clamped tiny-value-scale `exp2` overflow in `safe_softmax` (#575).
+- `piper_kernels.cache`: batch-vectorized `policy="s3_fifo"` `cache_fetch_` and `cache_put_`
+  GPU kernels across hit pinning, zero-sort duplicate detection, closed-form warmup, full-ring
+  Small/Main/Ghost batch admission/eviction, and CLOCK `min_f` fast-forward; packed
+  `(stamp << 2) | freq` into `s3_stamp` (shrinking opaque `s3_flags` to `(num_items,)` and
+  tracking `scratch_used` in `s3_state[10]` for O(1) empty-scratch skips), enabled SM100+ PDL
+  into UVA transport, and added RDNA4 `.cg` intra-CTA coherency with zero register spills across
+  SM120 and `gfx1201` (#572, #574).
+- `piper_kernels.ops`, `piper_kernels.attention`: enabled SM100+/SM12x native PDL across linear,
+  MoE decode, quantized ConvRot INT8 `hc_prepare` (with NVIDIA M=1 `dp4a`), and
+  `sparse_indexer_topk` (#564, #567, #571); fused `causal_conv1d` into M=1 `gated_delta_net`
+  decode (#565); added RDNA4 M=1 `v_dot4_i32_i8` and tuned WMMA for INT8 `hc_prepare` (#580);
+  optimized `sparse_indexer_topk` across 4K-1M decode, D=256, 32K single-tile radix, 11-bit DSA,
+  and unified single-launch compression for MTP and RoPE (#566, #571, #584); and tuned NVIDIA
+  `SM8x` `M=1` `moe_router` Split-K (`block_k=1024/512`, dedicated shared-gate CTA) (#569).
 
 ## [0.10.0rc3] - 2026-12-06
 
@@ -2500,7 +2532,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc3...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc4...HEAD
+[0.10.0rc4]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc3...v0.10.0rc4
 [0.10.0rc3]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc2...v0.10.0rc3
 [0.10.0rc2]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc1...v0.10.0rc2
 [0.10.0rc1]: https://github.com/Boffee/piper-kernels/compare/v0.9.0...v0.10.0rc1
