@@ -17,6 +17,7 @@ from torch.nn import functional as F  # noqa: N812
 from piper_kernels._input_activations import (
     ActivationSpec,
     InputActivation,
+    PreparedActivation,
     apply_activation_spec,
     input_activation_width,
     validate_activation_spec,
@@ -99,20 +100,6 @@ def _validate_stacked_prepare_weight(weight: torch.Tensor) -> None:
     require_strided(weight, name="MoE 3-D weight")
     if not is_slot_contiguous(weight):
         raise ValueError("MoE 3-D weight must be contiguous per expert slot")
-
-
-@dataclass(frozen=True, slots=True)
-class PreparedActivation:
-    """Reusable prepared activation snapshot shared across linear, FFN, MoE, and attention ops."""
-
-    format: Literal["dense", "convrot_int8"]
-    data: torch.Tensor
-    logical_dtype: torch.dtype
-    leading_shape: tuple[int | torch.SymInt, ...]
-    in_features: int | torch.SymInt
-    scale: torch.Tensor | None = None
-    group_size: int = 0
-    input_scale_source: torch.Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
