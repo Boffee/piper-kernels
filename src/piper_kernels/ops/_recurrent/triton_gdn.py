@@ -198,6 +198,8 @@ def _load_conv_shift(
     w_off = offs_c * stride_wc
     w_last = tl.load((cw_ptr + (kernel_size - 1) * stride_wk) + w_off, mask=c_mask, other=0.0)
     z = tl.zeros_like(w_last)
+    # Keep loop-carried history registers in activation dtype even when conv_weight is FP32.
+    z_h = z.to(cs_base.dtype.element_ty)
     w0 = tl.load(cw_ptr + w_off, mask=c_mask, other=0.0) if kernel_size >= 4 else z
     w1 = (
         tl.load((cw_ptr + (kernel_size - 3) * stride_wk) + w_off, mask=c_mask, other=0.0)
@@ -214,17 +216,17 @@ def _load_conv_shift(
         r0 = _ring_wrap(ring_pos - 3, ring_size, pow2_ring=pow2_ring)
         h0 = tl.load(cs_base + r0 * stride_cst + offs_c, mask=c_mask & c_valid, other=0.0)
     else:
-        h0 = z
+        h0 = z_h
     if has_conv_state and kernel_size >= 3:
         r1 = _ring_wrap(ring_pos - 2, ring_size, pow2_ring=pow2_ring)
         h1 = tl.load(cs_base + r1 * stride_cst + offs_c, mask=c_mask & c_valid, other=0.0)
     else:
-        h1 = z
+        h1 = z_h
     if has_conv_state and kernel_size >= 2:
         r2 = _ring_wrap(ring_pos - 1, ring_size, pow2_ring=pow2_ring)
         h2 = tl.load(cs_base + r2 * stride_cst + offs_c, mask=c_mask & c_valid, other=0.0)
     else:
-        h2 = z
+        h2 = z_h
     return w0, w1, w2, w_last, b, h0, h1, h2
 
 

@@ -2701,6 +2701,65 @@ def test_gdn_fused_conv_multi_step_read_only_overflow_and_edge_modes(device: str
 
 
 @pytest.mark.parametrize("device", _DEVICES)
+def test_gdn_fused_conv_fp32_weight_shiftreg_dtype_parity(device: str) -> None:
+    """BF16 QKV with FP32 conv weights keeps shift-register history in activation dtype."""
+    torch.manual_seed(1985)
+    batch, seq_len, h_k, h_v, d_k, d_v = 2, 4, 4, 8, 64, 64
+    c_dim = 2 * h_k * d_k + h_v * d_v
+    q, k, v, g, beta = _make_inputs(
+        batch, seq_len, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16
+    )
+    cw_fp32 = torch.randn(c_dim, 4, device=device, dtype=torch.float32) * 0.2
+    cb_fp32 = torch.randn(c_dim, device=device, dtype=torch.float32) * 0.05
+
+    with torch.inference_mode():
+        # Stateless K=4 (conv_state=None): all history registers start from activation-dtype zeros.
+        out_sl, launched_sl = _record_triton_launches(
+            lambda: gated_delta_net(q, k, v, g, beta, conv_weight=cw_fp32, conv_bias=cb_fp32)
+        )
+        assert launched_sl == ["gdn_recurrent_kernel"], launched_sl
+        ref_sl = gated_delta_net_reference(q, k, v, g, beta, conv_weight=cw_fp32, conv_bias=cb_fp32)
+        torch.testing.assert_close(out_sl, ref_sl, atol=2e-2, rtol=2e-2)
+
+        # Stateful K=3 (unused h0 slot must still initialize in activation dtype, not FP32).
+        cs8 = torch.randn(batch, 8, c_dim, device=device, dtype=torch.bfloat16) * 0.2
+        cs8_ref = cs8.clone()
+        st = torch.randn(batch, h_v, d_k, d_v, device=device, dtype=torch.float32) * 0.1
+        st_ref = st.clone()
+        pos = torch.tensor([5, 7], device=device, dtype=torch.int32)
+        out_k3, launched_k3 = _record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                state=st,
+                conv_weight=cw_fp32[:, :3],
+                conv_bias=cb_fp32,
+                conv_state=cs8,
+                conv_state_pos=pos,
+            )
+        )
+        assert launched_k3 == ["gdn_recurrent_kernel"], launched_k3
+        ref_k3 = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=st_ref,
+            conv_weight=cw_fp32[:, :3],
+            conv_bias=cb_fp32,
+            conv_state=cs8_ref,
+            conv_state_pos=pos,
+        )
+        torch.testing.assert_close(out_k3, ref_k3, atol=2e-2, rtol=2e-2)
+        assert torch.equal(cs8, cs8_ref)
+        torch.testing.assert_close(st, st_ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
 def test_gdn_fused_conv_opcheck_and_compile(device: str) -> None:
     torch.manual_seed(1999)
     h_k, h_v, d_k, d_v = 8, 16, 128, 128
