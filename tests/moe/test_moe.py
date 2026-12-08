@@ -9210,7 +9210,8 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
         gt = GPUTarget("cuda", arch, 32)
         target = from_compiler(gt)
         # Unbatched M=1: SM86 keeps 2 warps (16 CTAs/SM); SM89 uses 1 warp / 2 rows/warp
-        # on bs=128/256 (24 CTAs/SM, <=80 regs, 0 spills); SM80/SM12x use 1 warp / 4 rows/warp.
+        # on bs=128/256; SM12x bs=256 uses 2 warps / 2 rows/warp (<=64 regs naturally, 0 spills,
+        # 48 warps/SM); SM80 and SM12x bs=128 use 1 warp / 4 rows/warp.
         for block_size in (64, 128, 256):
             m1_sched = select_sched(
                 target,
@@ -9224,14 +9225,16 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
             )
             assert m1_sched is not None
             assert m1_sched.block_m == 1
-            assert m1_sched.num_warps == (2 if arch == 86 else 1)
-            assert m1_sched.rows_per_warp == (2 if (arch == 89 and block_size in (128, 256)) else 4)
-            assert m1_sched.maxnreg == (
-                80 if (arch in (120, 121) and block_size in (128, 256)) else None
+            is_multi_2rpw_bs256 = arch in (86, 120, 121) and block_size == 256
+            assert m1_sched.num_warps == (2 if (arch == 86 or is_multi_2rpw_bs256) else 1)
+            assert m1_sched.rows_per_warp == (
+                2 if ((arch == 89 and block_size in (128, 256)) or is_multi_2rpw_bs256) else 4
             )
+            assert m1_sched.maxnreg is None
 
-        # Sparse batched (num_pairs <= expected_slots -> block_m=2) bs=128/256 unlocks
-        # single-warp pipelining on SM80/SM12x, and on SM89 when num_pairs * 2 < expected_slots.
+        # Sparse batched (num_pairs <= expected_slots -> block_m=2): SM12x bs=256 uses
+        # 2 warps x 2 rows/warp (<=64 regs naturally, 0 spills); SM80/SM12x bs=128 and sparse
+        # SM89 keep single-warp CTAs.
         for block_size in (128, 256):
             for num_pairs in (8, 16, 32):
                 sparse_var = select_sched(
@@ -9246,12 +9249,20 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
                 )
                 assert sparse_var is not None
                 assert sparse_var.block_m == 2
-                exp_nw = 4 if (arch == 86 or (arch == 89 and num_pairs * 2 >= 32)) else 1
+                is_sm12x_bs256 = arch in (120, 121) and block_size == 256
+                exp_nw = (
+                    2
+                    if is_sm12x_bs256
+                    else (4 if (arch == 86 or (arch == 89 and num_pairs * 2 >= 32)) else 1)
+                )
                 assert sparse_var.num_warps == exp_nw
-                assert sparse_var.maxnreg == (exp_mr if exp_nw == 1 else None)
+                assert sparse_var.rows_per_warp == (2 if is_sm12x_bs256 else 4)
+                assert sparse_var.maxnreg == (
+                    exp_mr if (exp_nw == 1 and block_size == 128) else None
+                )
 
-        # Dense / MTP batched (block_m=4) and bs=64 remain 4-warp; bs=256 enables 2-way adaptive
-        # tile-fill dispatch, with SM12x maxnreg=96 on up and SM80 batched_whole2=True.
+        # Dense / MTP batched (block_m=4) and bs=64 remain 4-warp; SM12x bs=256 uses 2 rows/warp
+        # (~72 regs naturally, 0 spills, no maxnreg cap).
         for kwargs in (
             {"num_pairs": 33, "expected_slots": 32, "block_size": 256},
             {"num_pairs": 64, "expected_slots": 32, "block_size": 128},
@@ -9273,10 +9284,11 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
                 )
                 assert other is not None
                 assert other.num_warps == 4
-                is_bm4_bs256 = other.block_m == 4 and kwargs["block_size"] == 256
-                assert other.batched_whole2 is (is_bm4_bs256 and arch == 80)
-                exp_other_mr = 96 if (is_bm4_bs256 and arch in (120, 121) and not is_down) else None
-                assert other.maxnreg == exp_other_mr
+                is_bm4_sm12x_bs256 = (
+                    other.block_m == 4 and kwargs["block_size"] == 256 and arch in (120, 121)
+                )
+                assert other.rows_per_warp == (2 if is_bm4_sm12x_bs256 else 4)
+                assert other.maxnreg is None
 
         # rows=2 stays on block_m=2 (single-warp on SM80/SM12x), whereas M=1 down caps SM80 bs=256.
         for bs in (64, 128, 256):
@@ -9339,8 +9351,6 @@ def _expected_fused_down_plan(arch: int, bs: int, top_k: int) -> tuple[bool, int
         return (False, 2, None) if top_k == 2 else (True, 0, None)
     if rem in (1, 2):
         has_full = top_k >= 4
-        if arch in (120, 121) and bs == 256 and has_full:
-            return has_full, rem, 64
         if arch == 80 and bs == 256 and has_full:
             return has_full, rem, 128
         return has_full, rem, None

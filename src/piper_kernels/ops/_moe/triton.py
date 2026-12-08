@@ -1356,7 +1356,14 @@ def _dispatch_trellis_moe(
     w = ctx.weights
     int8_backend = int8_backend_mod.select_linear_backend_for_target(ctx.target)
     assert int8_backend is not None
-    min_bytes = 8 if ctx.target.is_amd_hip else 4
+    up_min_bytes = 8 if (ctx.target.is_amd_hip or w.gate_up_block_size == 256) else 4
+    down_min_bytes = 8 if (ctx.target.is_amd_hip or w.down_block_size == 256) else 4
+    up_x_aligned = (
+        prepared_scale is None
+        or ctx.target.is_amd_hip
+        or w.gate_up_block_size != 256
+        or input_2d.data_ptr() % 8 == 0
+    )
     plan = _policy.plan_trellis_moe_execution(
         ctx.target,
         rows=input_2d.shape[0],
@@ -1370,8 +1377,9 @@ def _dispatch_trellis_moe(
         up_block_size=w.gate_up_block_size,
         down_block_size=w.down_block_size,
         activation_fn=ctx.activation.activation_fn or "swiglu",
-        up_aligned=_is_trellis_qdata_u32_aligned(w.gate_up_qdata, min_bytes=min_bytes),
-        down_aligned=_is_trellis_qdata_u32_aligned(w.down_qdata, min_bytes=min_bytes),
+        up_aligned=_is_trellis_qdata_u32_aligned(w.gate_up_qdata, min_bytes=up_min_bytes)
+        and up_x_aligned,
+        down_aligned=_is_trellis_qdata_u32_aligned(w.down_qdata, min_bytes=down_min_bytes),
     )
     if plan.kind == "w8a8_decode":
         assert plan.decode_plan is not None

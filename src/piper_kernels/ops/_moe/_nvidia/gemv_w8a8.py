@@ -92,11 +92,12 @@ def _decode_trellis_slot(
     bpr_i64 = blocks_per_row.to(gl.int64)
     bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32))
 
+    min_slot_bytes: gl.constexpr = 8 if block_size == 256 else 4
     raw_slot_base = gl.load(slot_offsets_ptr + slot).to(gl.int64)
     valid_slot = (
         slot_ok
         & (raw_slot_base >= 0)
-        & (raw_slot_base < bitstreams_bytes)
+        & (raw_slot_base <= bitstreams_bytes - min_slot_bytes)
         & ((raw_slot_base & 3) == 0)
     )
     safe_slot_base = gl.where(valid_slot, raw_slot_base, 0)
@@ -251,7 +252,6 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
     write_raw_int32: gl.constexpr,
     bucket_block_m: gl.constexpr = _BATCH_BLOCK_M_GL,
     has_slot_stride: gl.constexpr = False,
-    batched_whole2: gl.constexpr = False,
 ):
     """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for ``m1`` and ``batched`` MoE."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
@@ -362,8 +362,8 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
             has_slot_stride=has_slot_stride,
             per_warp_slot=False,
         )
-        # 2-way uniform tile-fill dispatch runs block_m=1 whole-block 2-stage on 1-token tiles
-        # so M>=3 avoids splitting correlated/MTP experts without regressing disjoint routing.
+        # 2-way uniform tile-fill dispatch runs block_m=1 on 1-token tiles so M>=3 avoids
+        # splitting correlated/MTP experts without regressing disjoint routing.
         if use_adaptive_m1 and (not v1):
             acc0, _, _, _, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
                 acc0, acc0, acc0, acc0, acc0, acc0, acc0, acc0,
@@ -375,12 +375,9 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
                 b_start, b_end,
                 block_size=block_size,
                 block_m=1,
-                single_warp=(block_size == 256) or (num_warps_cfg == 1),
+                bs_align8=False,
             )  # fmt: skip
         else:
-            full_single_warp: gl.constexpr = (batched_whole2 if use_adaptive_m1 else False) or (
-                num_warps_cfg == 1
-            )
             acc0, acc1, acc2, acc3, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
                 acc0, acc1, acc2, acc3, acc0, acc0, acc0, acc0,
                 slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr,
@@ -391,7 +388,7 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
                 b_start, b_end,
                 block_size=block_size,
                 block_m=block_m,
-                single_warp=full_single_warp,
+                bs_align8=False,
             )  # fmt: skip
 
     rs = (
@@ -538,9 +535,7 @@ def trellis_moe_dp4a_w8a8_up_swiglu_kernel(
         z32, blocks_per_row,
         block_size=block_size,
         block_m=1,
-        single_warp=(block_size == 128),
-        unified_bs256=(block_size == 256),
-        ping_pong_bs256=(block_size == 256),
+        bs_align8=False,
         pdl_wait=pdl_wait,
     )  # fmt: skip
 
@@ -583,7 +578,6 @@ def _down_fused_pass_step(
     block_size: gl.constexpr,
     has_slot_map: gl.constexpr,
     has_slot_stride: gl.constexpr,
-    use_unified_bs256: gl.constexpr,
     has_blk_off: gl.constexpr,
     check_k_valid: gl.constexpr,
     n_rows: gl.constexpr,
@@ -631,8 +625,7 @@ def _down_fused_pass_step(
         z32, n_blks,
         block_size=block_size,
         block_m=1,
-        single_warp=True,
-        unified_bs256=use_unified_bs256,
+        bs_align8=False,
         pdl_wait=pdl_wait,
     )  # fmt: skip
 
@@ -701,10 +694,6 @@ def trellis_moe_dp4a_w8a8_down_fused_kernel(
     k_u32: gl.constexpr = 32
     total_rows_cta: gl.constexpr = warps_k * rows_per_warp
     use_coop_tail: gl.constexpr = tail_mode > 0
-    # When cooperative tail is active on bs=256, use the single per-row predicated unified 2-stage
-    # loop in both main and tail to stay within 64 regs with 0 spills on SM12x and avoid CTA-wide
-    # gl.max(wpb) barriers. Non-tail schedules (rem in {0, 3}) keep the shared dp4a_w8a8 loop.
-    use_unified_bs256: gl.constexpr = (block_size == 256) and use_coop_tail
 
     pid_n = gl.program_id(0)
     row_idx = gl.program_id(1).to(gl.int64)
@@ -743,7 +732,7 @@ def trellis_moe_dp4a_w8a8_down_fused_kernel(
                 bscale_slot_stride, rscale_slot_stride, roff_slot_stride,
                 num_experts, num_slots,
                 block_size=block_size, has_slot_map=has_slot_map,
-                has_slot_stride=has_slot_stride, use_unified_bs256=use_unified_bs256,
+                has_slot_stride=has_slot_stride,
                 has_blk_off=False, check_k_valid=not use_coop_tail,
                 n_rows=total_rows_cta, acc_layout=b_layout,
                 pdl_wait=pdl_wait,
@@ -775,7 +764,7 @@ def trellis_moe_dp4a_w8a8_down_fused_kernel(
                 bscale_slot_stride, rscale_slot_stride, roff_slot_stride,
                 num_experts, num_slots,
                 block_size=block_size, has_slot_map=has_slot_map,
-                has_slot_stride=has_slot_stride, use_unified_bs256=use_unified_bs256,
+                has_slot_stride=has_slot_stride,
                 has_blk_off=False, check_k_valid=False,
                 n_rows=warps_k, acc_layout=red_layout,
                 pdl_wait=tail_pdl_wait,
@@ -803,7 +792,7 @@ def trellis_moe_dp4a_w8a8_down_fused_kernel(
                     bscale_slot_stride, rscale_slot_stride, roff_slot_stride,
                     num_experts, num_slots,
                     block_size=block_size, has_slot_map=has_slot_map,
-                    has_slot_stride=has_slot_stride, use_unified_bs256=use_unified_bs256,
+                    has_slot_stride=has_slot_stride,
                     has_blk_off=True, check_k_valid=True,
                     n_rows=warps_k, acc_layout=red_layout,
                     pdl_wait=tail_pdl_wait,
@@ -917,7 +906,6 @@ def launch_trellis_w8a8_proj(
             write_raw_int32=write_raw_int32,
             bucket_block_m=bucket_block_m,
             has_slot_stride=has_slot_stride,
-            batched_whole2=schedule.batched_whole2,
             **launch_opts,
         )
 
@@ -943,7 +931,8 @@ def launch_trellis_w8a8_up_swiglu(
     pdl_launch_dependents: bool = False,
 ) -> None:
     """Launch fused M=1 zero-SMEM Gluon ``dp4a`` W8A8 Trellis ``up_proj`` + SwiGLU."""
-    if inter_size <= 0 or routing.top_k <= 0 or num_slots <= 0 or qdata.numel() < 4:
+    min_bs = 8 if block_size == 256 else 4
+    if inter_size <= 0 or routing.top_k <= 0 or num_slots <= 0 or qdata.numel() < min_bs:
         return
 
     blocks_per_row = block_scales.shape[2]
@@ -1018,7 +1007,8 @@ def launch_trellis_w8a8_down_fused(
     """Launch fused M=1 parallel-expert Gluon ``dp4a`` W8A8 Trellis ``down_proj`` + reduce."""
     if out_features <= 0 or output.shape[0] <= 0:
         return
-    if num_slots <= 0 or qdata.numel() < 4:
+    min_bs = 8 if block_size == 256 else 4
+    if num_slots <= 0 or qdata.numel() < min_bs:
         if not accumulate:
             output.zero_()
         return
@@ -1101,7 +1091,6 @@ def compile_moe_w8a8_gemv(
             "write_raw_int32": write_raw_int32,
             "bucket_block_m": bucket_block_m,
             "has_slot_stride": has_slot_stride,
-            "batched_whole2": schedule.batched_whole2,
         },
         overrides={
             "topk_ids_ptr": opt_ptr(not batched, "*i64"),
