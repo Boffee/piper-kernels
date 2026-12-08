@@ -913,7 +913,7 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
         with _capture_triton_launches() as launched:
             fn()
             torch.cuda.synchronize()
-        assert launched == ["_moe_router_m1_splitk_kernel"]
+        assert launched == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
 
     # Multi-token same-dtype BF16 uses 2-stage Split-K TC/WMMA + fused Stage-2 reduce/top-k.
     moe_router(x4, w, top_k=8, shared_gate_weight=sw1)
@@ -934,10 +934,10 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
 
     # Large-batch prefill falls back to BLAS + Stage-2 reduce/top-k (split_k=1).
     x128 = torch.randn(128, 2048, device=device, dtype=torch.bfloat16)
-    moe_router(x128, w, top_k=8)
+    moe_router(x128, w, top_k=8, shared_gate_weight=sw1)
     torch.cuda.synchronize()
     with _capture_triton_launches() as launched_m128:
-        moe_router(x128, w, top_k=8)
+        moe_router(x128, w, top_k=8, shared_gate_weight=sw1)
         torch.cuda.synchronize()
     assert launched_m128 == ["_moe_router_reduce_topk_kernel"]
 
@@ -1282,7 +1282,7 @@ def test_gpu_m1_wide_k_and_paired_shared_gate_regimes(
         if has_corr
         else None
     )
-    # Warm up compilation, then verify a single Split-K kernel launch and reference parity.
+    # Warm up compilation, then verify 2-stage Split-K SIMT + Stage-2 launch and reference parity.
     moe_router(x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw)
     torch.cuda.synchronize()
     with _capture_triton_launches() as launched:
@@ -1290,7 +1290,7 @@ def test_gpu_m1_wide_k_and_paired_shared_gate_regimes(
             x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw
         )
         torch.cuda.synchronize()
-    assert launched == ["_moe_router_m1_splitk_kernel"]
+    assert launched == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
 
     ref_ids, ref_wts = moe_router_reference(
         x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw

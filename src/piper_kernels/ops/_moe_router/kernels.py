@@ -1,25 +1,21 @@
 """Triton kernels and GPU launch orchestration for fused MoE routing.
 
-Selects between three paths so single-token decode, speculative verify / small-batch
+Selects between two paths so single-token decode, speculative verify / small-batch
 decode, and large-batch prefill all stay close to hardware limits:
 
-1. **Single-token decode (``M == 1`` within register-resident bounds):**
-   - A single Split-K Triton kernel (``_moe_router_m1_splitk_kernel``) computes
-     expert (and optional shared-gate) partial logits across a 2-D ``(N, K)``
-     grid, synchronizes via a device-scope atomic counter, and folds scoring,
-     exact FP32 ``tl.topk`` selection, renormalization, scaling, and optional
-     shared-expert appending directly into the finishing CTA.
-2. **Small-batch / speculative verify (``2 <= M <= 64`` low-precision or ``2 <= M <= 32`` FP32):**
+1. **Decode & small-batch (``M == 1`` SIMT, ``2 <= M <= 64`` low-precision TC/WMMA,
+   ``2 <= M <= 32`` FP32 / mixed-dtype SIMT):**
    - **Stage 1:** Split-K Tensor Core / RDNA4 WMMA GEMM (``_moe_router_splitk_tc_kernel``)
-     for same-dtype ``fp16``/``bf16`` weights or exact-FP32 Split-K SIMT GEMM
-     (``_moe_router_splitk_simt_kernel``) for ``fp32`` / mixed-dtype weights. On SM12x,
-     prefetches the first cold weight tile before ``gdc_wait`` and triggers Stage 2 via
-     PDL ``gdc_launch_dependents``.
-   - **Stage 2:** ``_moe_router_reduce_topk_kernel`` reduces Split-K partials in registers
-     and shares the exact same ``tl.topk`` / scoring / shared-expert helper as ``M == 1``.
-3. **Large-batch prefill (larger ``M`` or overflow bounds):**
-   - Exact FP32 BLAS ``torch.mm`` (with single-split SIMT for small shared gates) followed
-     by ``_moe_router_reduce_topk_kernel(split_k=1)`` or ``moe_router_topk_reference``.
+     for same-dtype ``fp16``/``bf16`` multi-token weights or exact-FP32 Split-K SIMT
+     (``_moe_router_splitk_simt_kernel``) for ``M == 1`` and ``fp32`` / mixed-dtype weights.
+     On SM12x, both prefetch the first cold weight tile before ``gdc_wait`` and signal
+     Stage 2 via PDL ``gdc_launch_dependents``.
+   - **Stage 2:** ``_moe_router_reduce_topk_kernel`` reduces Split-K partials in registers,
+     applies FP32 scoring, selects top-k via exact uint64 ``tl.topk``, renormalizes/scales,
+     and appends optional shared experts.
+2. **Large-batch prefill / overflow bounds:**
+   - Exact FP32 BLAS ``torch.mm`` for routed (and optional shared-gate) logits followed by
+     ``_moe_router_reduce_topk_kernel(split_k=1)`` or ``moe_router_topk_reference``.
 """
 
 # Triton JIT kernels use tl.constexpr / tl.static_range / tl.topk forms beyond static stubs.
@@ -28,9 +24,6 @@ decode, and large-batch prefill all stay close to hardware limits:
 from __future__ import annotations
 
 import math
-import threading
-from collections import OrderedDict
-from dataclasses import dataclass
 
 import torch
 import triton
@@ -42,43 +35,19 @@ from piper_kernels._triton.runtime import device_context, device_sm_count
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
 from .policy import (
-    select_moe_router_m1_schedule,
-    select_moe_router_small_batch_schedule,
+    select_moe_router_splitk_schedule,
     select_moe_router_topk_schedule,
 )
 from .reference import moe_router_topk_reference
 from .validation import MoERouterScoring
 
-# Small-batch crossovers where 2-stage Split-K TC/WMMA or SIMT beats BLAS + top-k.
+# Small-batch crossovers where 2-stage Split-K TC/WMMA or SIMT beats BLAS + Stage 2.
 _TC_SPLITK_MAX_ROWS = 64
 _SIMT_SPLITK_MAX_ROWS = 32
-_SHARED_GATE_TRITON_MAX_ROWS = 2048
-_SHARED_GATE_TRITON_MAX_GATES = 8
 # Register-resident top-k bounds verified zero-spill across SM80-SM121 and gfx1200/gfx1201.
 _TRITON_MAX_EXPERTS = 2048
 _TRITON_MAX_TOP_K = 64
 _TRITON_MAX_SHARED = 64
-
-# Eager streams each own a stream-initialized 1-element counter (FIFO-ordered, never shared).
-# Captured graphs draw permanently exclusive (non-wrapping) slots from a pre-zeroed slab once
-# its initialization event completes (polled strictly outside capture so capture performs zero
-# CUDA/HIP event queries and inference performs zero host readbacks or syncs).
-_GRAPH_COUNTER_SLAB_SIZE = 4096
-_MAX_EAGER_COUNTER_STREAMS = 256
-
-
-@dataclass
-class _GraphCounterSlab:
-    data: torch.Tensor
-    init_event: torch.cuda.Event | None
-    ready: bool = False
-    next_slot: int = 0
-
-
-_COUNTER_LOCK = threading.Lock()
-_EAGER_COUNTERS: dict[int, OrderedDict[tuple[int, int], torch.Tensor]] = {}
-_ACTIVE_GRAPH_SLABS: dict[int, _GraphCounterSlab] = {}
-_RETIRED_GRAPH_SLABS: dict[int, list[torch.Tensor]] = {}
 
 
 @triton.jit
@@ -126,7 +95,6 @@ def _sum_splitk_partials(
     stride_psk,
     stride_pe,
     split_k: tl.constexpr,
-    cache_modifier: tl.constexpr,
 ):
     """Sum ``split_k`` partial logits along ``col_idx`` for one token."""
     acc = tl.zeros(col_idx.shape, dtype=tl.float32)
@@ -136,7 +104,6 @@ def _sum_splitk_partials(
             row_partials_ptr + sk * stride_psk + col_off,
             mask=mask,
             other=0.0,
-            cache_modifier=cache_modifier,
         ).to(tl.float32)
     return acc
 
@@ -168,7 +135,6 @@ def _store_shared_experts(
     split_k: tl.constexpr,
     block_s: tl.constexpr,
     has_shared_gate: tl.constexpr,
-    partials_cache_modifier: tl.constexpr,
 ):
     """Append always-on shared-expert IDs and ungated or sigmoid-gated FP32 weights."""
     offs_s = tl.arange(0, block_s)
@@ -181,7 +147,6 @@ def _store_shared_experts(
             stride_spsk,
             stride_spe,
             split_k,
-            partials_cache_modifier,
         )
         shared_w = tl.sigmoid(sz)
     else:
@@ -192,208 +157,39 @@ def _store_shared_experts(
 
 
 @triton.jit
-def _finalize_router_topk(
-    row_partials_ptr,
-    row_shared_partials_ptr,
-    bias_ptr,
-    corr_ptr,
-    row_ids_ptr,
-    row_weights_ptr,
-    num_experts,
-    top_k,
-    num_shared_experts,
-    stride_psk,
-    stride_pe,
-    stride_spsk,
-    stride_spe,
-    stride_b,
-    stride_c,
-    scaling_factor,
-    split_k: tl.constexpr,
-    block_e: tl.constexpr,
-    block_k_out: tl.constexpr,
-    block_s: tl.constexpr,
-    is_sigmoid: tl.constexpr,
-    renormalize: tl.constexpr,
-    has_bias: tl.constexpr,
-    has_corr: tl.constexpr,
-    has_shared: tl.constexpr,
-    has_shared_gate: tl.constexpr,
-    partials_cache_modifier: tl.constexpr,
-    use_pdl_wait: tl.constexpr,
-):
-    """Reduce Split-K partials for one token and emit ``topk_ids`` / ``topk_weights``."""
-    offs_e = tl.arange(0, block_e)
-    offs_e_i64 = offs_e.to(tl.int64)
-    mask_e = offs_e < num_experts
-    offs_k_out = tl.arange(0, block_k_out)
-    mask_k_out = offs_k_out < top_k
-
-    # When PDL is active on SM12x, preload read-only bias while Stage 1 finishes,
-    # without ever holding bias, corr, and z live simultaneously (preserves 0-spill at E=2048).
-    bias_pre = (
-        tl.load(bias_ptr + offs_e_i64 * stride_b, mask=mask_e, other=0.0).to(tl.float32)
-        if (use_pdl_wait and has_bias)
-        else tl.zeros([block_e], dtype=tl.float32)
-    )
-    gdc_wait(use_pdl_wait)
-
-    z = _sum_splitk_partials(
-        row_partials_ptr,
-        offs_e_i64,
-        mask_e,
-        stride_psk,
-        stride_pe,
-        split_k,
-        partials_cache_modifier,
-    )
-    if has_bias:
-        z += (
-            bias_pre
-            if use_pdl_wait
-            else tl.load(bias_ptr + offs_e_i64 * stride_b, mask=mask_e, other=0.0).to(tl.float32)
-        )
-    z = tl.where(mask_e, z, -float("inf"))
-
-    z_max = tl.full((), 0.0, dtype=tl.float32)
-    sum_exp = tl.full((), 1.0, dtype=tl.float32)
-    if has_corr:
-        corr_vec = tl.load(corr_ptr + offs_e_i64 * stride_c, mask=mask_e, other=0.0).to(tl.float32)
-        if is_sigmoid:
-            scores = tl.where(mask_e, tl.sigmoid(z), 0.0)
-        else:
-            z_max = tl.max(z, axis=0)
-            exp_z = tl.where(mask_e, tl.exp(z - z_max), 0.0)
-            sum_exp = tl.sum(exp_z, axis=0)
-            scores = exp_z / sum_exp
-        sel = tl.where(mask_e, scores + corr_vec, -float("inf"))
-    elif is_sigmoid or renormalize:
-        # Monotonic sigmoid and renorm(topk(softmax(z))) == softmax(topk(z)) both
-        # select directly on raw logits, skipping full-E exp/sigmoid.
-        sel = z
-    else:
-        z_max = tl.max(z, axis=0)
-        exp_z = tl.where(mask_e, tl.exp(z - z_max), 0.0)
-        sel = exp_z / tl.sum(exp_z, axis=0)
-
-    out_ids, out_vals = _select_topk_u64(sel, mask_e, offs_e, block_k_out)
-    if has_corr:
-        safe_ids = tl.where(mask_k_out, out_ids, 0).to(tl.int64)
-        z_top = _sum_splitk_partials(
-            row_partials_ptr,
-            safe_ids,
-            mask_k_out,
-            stride_psk,
-            stride_pe,
-            split_k,
-            partials_cache_modifier,
-        )
-        if has_bias:
-            z_top += tl.load(bias_ptr + safe_ids * stride_b, mask=mask_k_out, other=0.0).to(
-                tl.float32
-            )
-        out_vals = tl.sigmoid(z_top) if is_sigmoid else tl.exp(z_top - z_max) / sum_exp
-    elif is_sigmoid:
-        out_vals = tl.sigmoid(out_vals)
-
-    out_vals = _normalize_topk_weights(
-        out_vals,
-        mask_k_out,
-        scaling_factor,
-        is_sigmoid=is_sigmoid,
-        renormalize=renormalize,
-        has_corr=has_corr,
-    )
-    offs_k_out_i64 = offs_k_out.to(tl.int64)
-    tl.store(row_ids_ptr + offs_k_out_i64, out_ids, mask=mask_k_out)
-    tl.store(row_weights_ptr + offs_k_out_i64, out_vals, mask=mask_k_out)
-
-    if has_shared:
-        _store_shared_experts(
-            row_shared_partials_ptr,
-            row_ids_ptr,
-            row_weights_ptr,
-            num_experts,
-            top_k,
-            num_shared_experts,
-            stride_spsk,
-            stride_spe,
-            split_k=split_k,
-            block_s=block_s,
-            has_shared_gate=has_shared_gate,
-            partials_cache_modifier=partials_cache_modifier,
-        )
-
-
-@triton.jit
-def _tc_k_slice(
-    x_ptr,
-    w_ptr,
-    offs_m,
+def _tc_k_step(
+    x_row_ptrs,
+    w_row_ptrs,
+    acc,
+    kt,
     mask_m,
-    offs_n,
     mask_n,
-    k_tile_start,
-    k_tile_end,
     hidden_size,
-    stride_xm,
     stride_xk,
-    stride_wn,
     stride_wk,
-    block_m: tl.constexpr,
-    block_n: tl.constexpr,
     block_k: tl.constexpr,
     k_contiguous: tl.constexpr,
-    use_pdl: tl.constexpr,
+    wait_pdl: tl.constexpr,
 ):
-    """Accumulate one ``[block_m, block_n]`` FP32 TC/WMMA tile over a K split."""
-    acc = tl.zeros((block_m, block_n), dtype=tl.float32)
-    if k_tile_start >= k_tile_end:
-        return acc
-    m_i64 = offs_m.to(tl.int64)
-    n_i64 = offs_n.to(tl.int64)
-    x_row_ptrs = x_ptr + m_i64[:, None] * stride_xm
-    w_row_ptrs = w_ptr + n_i64[:, None] * stride_wn
-
-    # Prefetch first cold weight tile before waiting on preceding PDL producer's x writes.
-    offs_k0 = k_tile_start * block_k + tl.arange(0, block_k)
-    mask_k0 = offs_k0 < hidden_size
-    k0_i64 = offs_k0.to(tl.int64)
-    k0_x = k0_i64 if k_contiguous else k0_i64 * stride_xk
-    k0_w = k0_i64 if k_contiguous else k0_i64 * stride_wk
-    w0 = tl.load(
-        w_row_ptrs + k0_w[None, :],
-        mask=mask_n[:, None] & mask_k0[None, :],
+    """Accumulate one ``[block_m, block_n]`` TC/WMMA K-tile, prefetching weights before PDL wait."""
+    offs_k = kt * block_k + tl.arange(0, block_k)
+    mask_k = offs_k < hidden_size
+    k_i64 = offs_k.to(tl.int64)
+    k_w = k_i64 if k_contiguous else k_i64 * stride_wk
+    w_tile = tl.load(
+        w_row_ptrs + k_w[None, :],
+        mask=mask_n[:, None] & mask_k[None, :],
         other=0.0,
         eviction_policy="evict_first",
     )
-    gdc_wait(use_pdl)
-    x0 = tl.load(
-        x_row_ptrs + k0_x[None, :],
-        mask=mask_m[:, None] & mask_k0[None, :],
+    gdc_wait(wait_pdl)
+    k_x = k_i64 if k_contiguous else k_i64 * stride_xk
+    x_tile = tl.load(
+        x_row_ptrs + k_x[None, :],
+        mask=mask_m[:, None] & mask_k[None, :],
         other=0.0,
     )
-    acc = tl.dot(x0, tl.trans(w0), acc=acc, out_dtype=tl.float32)
-
-    for kt in range(k_tile_start + 1, k_tile_end):
-        offs_k = kt * block_k + tl.arange(0, block_k)
-        mask_k = offs_k < hidden_size
-        k_i64 = offs_k.to(tl.int64)
-        k_x = k_i64 if k_contiguous else k_i64 * stride_xk
-        k_w = k_i64 if k_contiguous else k_i64 * stride_wk
-        x_tile = tl.load(
-            x_row_ptrs + k_x[None, :],
-            mask=mask_m[:, None] & mask_k[None, :],
-            other=0.0,
-        )
-        w_tile = tl.load(
-            w_row_ptrs + k_w[None, :],
-            mask=mask_n[:, None] & mask_k[None, :],
-            other=0.0,
-            eviction_policy="evict_first",
-        )
-        acc = tl.dot(x_tile, tl.trans(w_tile), acc=acc, out_dtype=tl.float32)
-    return acc
+    return tl.dot(x_tile, tl.trans(w_tile), acc=acc, out_dtype=tl.float32)
 
 
 @triton.jit
@@ -434,69 +230,63 @@ def _moe_router_splitk_tc_kernel(
     k_tile_start, k_tile_end = splitk_tile_bounds(total_k_tiles, pid_k, split_k)
     num_e_tiles = (num_experts + block_n - 1) // block_n
 
-    if has_shared_gate and pid_n >= num_e_tiles:
-        offs_s = (pid_n - num_e_tiles) * block_n + tl.arange(0, block_n)
-        mask_s = offs_s < num_shared_gates
-        acc = _tc_k_slice(
-            x_ptr,
-            sw_ptr,
-            offs_m,
-            mask_m,
-            offs_s,
-            mask_s,
+    # TC mode guarantees w_ptr and sw_ptr share dtype; fold shared-gate tiles without duplicating K.
+    is_sg = has_shared_gate and (pid_n >= num_e_tiles)
+    offs_n = (
+        (pid_n - num_e_tiles) * block_n + tl.arange(0, block_n)
+        if is_sg
+        else pid_n * block_n + tl.arange(0, block_n)
+    )
+    mask_n = offs_n < num_shared_gates if is_sg else offs_n < num_experts
+    out_cols = (num_experts + offs_n).to(tl.int64) if is_sg else offs_n.to(tl.int64)
+    w_row_ptrs = (
+        sw_ptr + offs_n[:, None].to(tl.int64) * stride_swe
+        if is_sg
+        else w_ptr + offs_n[:, None].to(tl.int64) * stride_we
+    )
+    stride_wk_cur = stride_swk if is_sg else stride_wk
+    x_row_ptrs = x_ptr + offs_m[:, None].to(tl.int64) * stride_xm
+
+    acc = tl.zeros((block_m, block_n), dtype=tl.float32)
+    if k_tile_start < k_tile_end:
+        # Peel only the first K-tile so PDL waits outside the pipelined loop body.
+        acc = _tc_k_step(
+            x_row_ptrs,
+            w_row_ptrs,
+            acc,
             k_tile_start,
-            k_tile_end,
+            mask_m,
+            mask_n,
             hidden_size,
-            stride_xm,
             stride_xk,
-            stride_swe,
-            stride_swk,
-            block_m=block_m,
-            block_n=block_n,
+            stride_wk_cur,
             block_k=block_k,
             k_contiguous=k_contiguous,
-            use_pdl=use_pdl,
+            wait_pdl=use_pdl,
         )
-        out_cols = (num_experts + offs_s).to(tl.int64)
-        out_ptrs = (
-            partials_ptr
-            + offs_m[:, None].to(tl.int64) * stride_pm
-            + pid_k.to(tl.int64) * stride_psk
-            + out_cols[None, :] * stride_pe
-        )
-        tl.store(out_ptrs, acc, mask=mask_m[:, None] & mask_s[None, :])
-        gdc_launch_dependents(use_pdl)
-        return
+        for kt in range(k_tile_start + 1, k_tile_end):
+            acc = _tc_k_step(
+                x_row_ptrs,
+                w_row_ptrs,
+                acc,
+                kt,
+                mask_m,
+                mask_n,
+                hidden_size,
+                stride_xk,
+                stride_wk_cur,
+                block_k=block_k,
+                k_contiguous=k_contiguous,
+                wait_pdl=False,
+            )
 
-    offs_e = pid_n * block_n + tl.arange(0, block_n)
-    mask_e = offs_e < num_experts
-    acc = _tc_k_slice(
-        x_ptr,
-        w_ptr,
-        offs_m,
-        mask_m,
-        offs_e,
-        mask_e,
-        k_tile_start,
-        k_tile_end,
-        hidden_size,
-        stride_xm,
-        stride_xk,
-        stride_we,
-        stride_wk,
-        block_m=block_m,
-        block_n=block_n,
-        block_k=block_k,
-        k_contiguous=k_contiguous,
-        use_pdl=use_pdl,
-    )
     out_ptrs = (
         partials_ptr
         + offs_m[:, None].to(tl.int64) * stride_pm
         + pid_k.to(tl.int64) * stride_psk
-        + offs_e[None, :].to(tl.int64) * stride_pe
+        + out_cols[None, :] * stride_pe
     )
-    tl.store(out_ptrs, acc, mask=mask_m[:, None] & mask_e[None, :])
+    tl.store(out_ptrs, acc, mask=mask_m[:, None] & mask_n[None, :])
     gdc_launch_dependents(use_pdl)
 
 
@@ -519,36 +309,11 @@ def _simt_k_slice(
 ):
     """Accumulate exact FP32 dot product for one weight row across ``block_m`` tokens."""
     acc = tl.zeros((block_m,), dtype=tl.float32)
-    if k_tile_start >= k_tile_end:
-        return acc
-    m_i64 = offs_m.to(tl.int64)
-    x_row_ptrs = x_ptr + m_i64[:, None] * stride_xm
-
-    # Prefetch first cold weight vector before waiting on preceding PDL producer's x writes.
-    offs_k0 = k_tile_start * block_k + tl.arange(0, block_k)
-    mask_k0 = offs_k0 < hidden_size
-    k0_i64 = offs_k0.to(tl.int64)
-    k0_x = k0_i64 if k_contiguous else k0_i64 * stride_xk
-    k0_w = k0_i64 if k_contiguous else k0_i64 * stride_wk
-    w0 = tl.load(
-        w_row_ptr + k0_w,
-        mask=mask_k0,
-        other=0.0,
-        eviction_policy="evict_first",
-    ).to(tl.float32)
-    gdc_wait(use_pdl)
-    x0 = tl.load(
-        x_row_ptrs + k0_x[None, :],
-        mask=mask_m[:, None] & mask_k0[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    acc += tl.sum(x0 * w0[None, :], axis=1)
-
-    for kt in range(k_tile_start + 1, k_tile_end):
+    x_row_ptrs = x_ptr + offs_m[:, None].to(tl.int64) * stride_xm
+    for kt in range(k_tile_start, k_tile_end):
         offs_k = kt * block_k + tl.arange(0, block_k)
         mask_k = offs_k < hidden_size
         k_i64 = offs_k.to(tl.int64)
-        k_x = k_i64 if k_contiguous else k_i64 * stride_xk
         k_w = k_i64 if k_contiguous else k_i64 * stride_wk
         w_vec = tl.load(
             w_row_ptr + k_w,
@@ -556,6 +321,9 @@ def _simt_k_slice(
             other=0.0,
             eviction_policy="evict_first",
         ).to(tl.float32)
+        if use_pdl and kt == k_tile_start:
+            gdc_wait(True)
+        k_x = k_i64 if k_contiguous else k_i64 * stride_xk
         x_tile = tl.load(
             x_row_ptrs + k_x[None, :],
             mask=mask_m[:, None] & mask_k[None, :],
@@ -600,51 +368,42 @@ def _moe_router_splitk_simt_kernel(
     total_k_tiles = (hidden_size + block_k - 1) // block_k
     k_tile_start, k_tile_end = splitk_tile_bounds(total_k_tiles, pid_k, split_k)
 
-    if has_shared_gate:  # noqa: SIM102 - keep constexpr outer so Triton DCEs branch
-        if e_idx >= num_experts:
-            s_idx = e_idx - num_experts
-            acc = _simt_k_slice(
-                x_ptr,
-                sw_ptr + s_idx * stride_swe,
-                offs_m,
-                mask_m,
-                k_tile_start,
-                k_tile_end,
-                hidden_size,
-                stride_xm,
-                stride_xk,
-                stride_swk,
-                block_m=block_m,
-                block_k=block_k,
-                k_contiguous=k_contiguous,
-                use_pdl=use_pdl,
-            )
-            out_ptrs = (
-                partials_ptr
-                + offs_m.to(tl.int64) * stride_pm
-                + pid_k.to(tl.int64) * stride_psk
-                + e_idx * stride_pe
-            )
-            tl.store(out_ptrs, acc, mask=mask_m)
-            gdc_launch_dependents(use_pdl)
-            return
+    # Keep w_ptr and sw_ptr branches distinct because SIMT supports mixed weight dtypes.
+    if has_shared_gate and e_idx >= num_experts:
+        acc = _simt_k_slice(
+            x_ptr,
+            sw_ptr + (e_idx - num_experts) * stride_swe,
+            offs_m,
+            mask_m,
+            k_tile_start,
+            k_tile_end,
+            hidden_size,
+            stride_xm,
+            stride_xk,
+            stride_swk,
+            block_m=block_m,
+            block_k=block_k,
+            k_contiguous=k_contiguous,
+            use_pdl=use_pdl,
+        )
+    else:
+        acc = _simt_k_slice(
+            x_ptr,
+            w_ptr + e_idx * stride_we,
+            offs_m,
+            mask_m,
+            k_tile_start,
+            k_tile_end,
+            hidden_size,
+            stride_xm,
+            stride_xk,
+            stride_wk,
+            block_m=block_m,
+            block_k=block_k,
+            k_contiguous=k_contiguous,
+            use_pdl=use_pdl,
+        )
 
-    acc = _simt_k_slice(
-        x_ptr,
-        w_ptr + e_idx * stride_we,
-        offs_m,
-        mask_m,
-        k_tile_start,
-        k_tile_end,
-        hidden_size,
-        stride_xm,
-        stride_xk,
-        stride_wk,
-        block_m=block_m,
-        block_k=block_k,
-        k_contiguous=k_contiguous,
-        use_pdl=use_pdl,
-    )
     out_ptrs = (
         partials_ptr
         + offs_m.to(tl.int64) * stride_pm
@@ -694,224 +453,96 @@ def _moe_router_reduce_topk_kernel(
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
-    _finalize_router_topk(
-        partials_ptr + row * stride_pm,
-        shared_partials_ptr + row * stride_spm,
-        bias_ptr,
-        corr_ptr,
-        ids_ptr + row * stride_id_m,
-        weights_ptr + row * stride_w_m,
-        num_experts,
-        top_k,
-        num_shared_experts,
-        stride_psk,
-        stride_pe,
-        stride_spsk,
-        stride_spe,
-        stride_b,
-        stride_c,
-        scaling_factor,
-        split_k=split_k,
-        block_e=block_e,
-        block_k_out=block_k_out,
-        block_s=block_s,
-        is_sigmoid=is_sigmoid,
-        renormalize=renormalize,
-        has_bias=has_bias,
-        has_corr=has_corr,
-        has_shared=has_shared,
-        has_shared_gate=has_shared_gate,
-        partials_cache_modifier="",
-        use_pdl_wait=use_pdl,
+
+    row_partials_ptr = partials_ptr + row * stride_pm
+    row_ids_ptr = ids_ptr + row * stride_id_m
+    row_weights_ptr = weights_ptr + row * stride_w_m
+
+    offs_e = tl.arange(0, block_e)
+    offs_e_i64 = offs_e.to(tl.int64)
+    mask_e = offs_e < num_experts
+    offs_k_out = tl.arange(0, block_k_out)
+    mask_k_out = offs_k_out < top_k
+
+    # Under SM12x PDL, preload read-only bias while Stage 1 finishes without ever holding
+    # bias, corr, and z live simultaneously (preserves 0-spill through E=2048, top_k=64).
+    bias_pre = (
+        tl.load(bias_ptr + offs_e_i64 * stride_b, mask=mask_e, other=0.0).to(tl.float32)
+        if (use_pdl and has_bias)
+        else tl.zeros([block_e], dtype=tl.float32)
     )
+    gdc_wait(use_pdl)
 
+    z = _sum_splitk_partials(row_partials_ptr, offs_e_i64, mask_e, stride_psk, stride_pe, split_k)
+    if has_bias:
+        z += (
+            bias_pre
+            if use_pdl
+            else tl.load(bias_ptr + offs_e_i64 * stride_b, mask=mask_e, other=0.0).to(tl.float32)
+        )
+    z = tl.where(mask_e, z, -float("inf"))
 
-@triton.jit
-def _gemv_m1_tile(
-    x_ptr,
-    w_row_ptrs,
-    sw_ptr,
-    n_mask,
-    k_start,
-    k_end,
-    hidden_size,
-    stride_xk,
-    stride_wk,
-    stride_swk,
-    do_sg,
-    block_n: tl.constexpr,
-    block_k: tl.constexpr,
-    k_contiguous: tl.constexpr,
-    piggyback_sg: tl.constexpr,
-):
-    """Accumulate ``block_n`` GEMV rows over ``[k_start, k_end)`` (plus optional 1 shared gate)."""
-    acc = tl.zeros((block_n, block_k), dtype=tl.float32)
-    acc_sg = tl.zeros((block_k,), dtype=tl.float32)
-    for k0 in range(k_start, k_end, block_k):
-        offs_k = k0 + tl.arange(0, block_k)
-        k_mask = offs_k < hidden_size
-        k_i64 = offs_k.to(tl.int64)
-        k_x = k_i64 if k_contiguous else k_i64 * stride_xk
-        k_w = k_i64 if k_contiguous else k_i64 * stride_wk
-        xv = tl.load(x_ptr + k_x, mask=k_mask, other=0.0).to(tl.float32)
-        wv = tl.load(
-            w_row_ptrs[:, None] + k_w[None, :],
-            mask=n_mask[:, None] & k_mask[None, :],
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        acc += wv * xv[None, :]
-        if piggyback_sg and do_sg:
-            k_sw = k_i64 if k_contiguous else k_i64 * stride_swk
-            swv = tl.load(sw_ptr + k_sw, mask=k_mask, other=0.0, eviction_policy="evict_first").to(
+    z_max = tl.full((), 0.0, dtype=tl.float32)
+    sum_exp = tl.full((), 1.0, dtype=tl.float32)
+    if has_corr:
+        corr_vec = tl.load(corr_ptr + offs_e_i64 * stride_c, mask=mask_e, other=0.0).to(tl.float32)
+        if is_sigmoid:
+            scores = tl.where(mask_e, tl.sigmoid(z), 0.0)
+        else:
+            z_max = tl.max(z, axis=0)
+            exp_z = tl.where(mask_e, tl.exp(z - z_max), 0.0)
+            sum_exp = tl.sum(exp_z, axis=0)
+            scores = exp_z / sum_exp
+        sel = tl.where(mask_e, scores + corr_vec, -float("inf"))
+    elif is_sigmoid or renormalize:
+        # Monotonic sigmoid and renorm(topk(softmax(z))) == softmax(topk(z)) both
+        # select directly on raw logits, skipping full-E exp/sigmoid.
+        sel = z
+    else:
+        z_max = tl.max(z, axis=0)
+        exp_z = tl.where(mask_e, tl.exp(z - z_max), 0.0)
+        sel = exp_z / tl.sum(exp_z, axis=0)
+
+    out_ids, out_vals = _select_topk_u64(sel, mask_e, offs_e, block_k_out)
+    if has_corr:
+        safe_ids = tl.where(mask_k_out, out_ids, 0).to(tl.int64)
+        z_top = _sum_splitk_partials(
+            row_partials_ptr, safe_ids, mask_k_out, stride_psk, stride_pe, split_k
+        )
+        if has_bias:
+            z_top += tl.load(bias_ptr + safe_ids * stride_b, mask=mask_k_out, other=0.0).to(
                 tl.float32
             )
-            acc_sg += swv * xv
-    sg_res = tl.sum(acc_sg, axis=0) if piggyback_sg else tl.full((), 0.0, dtype=tl.float32)
-    return tl.sum(acc, axis=1), sg_res
+        out_vals = tl.sigmoid(z_top) if is_sigmoid else tl.exp(z_top - z_max) / sum_exp
+    elif is_sigmoid:
+        out_vals = tl.sigmoid(out_vals)
 
-
-@triton.jit(do_not_specialize=["scaling_factor"])
-def _moe_router_m1_splitk_kernel(
-    x_ptr,
-    w_ptr,
-    sw_ptr,
-    bias_ptr,
-    corr_ptr,
-    partials_ptr,
-    counter_ptr,
-    ids_ptr,
-    weights_ptr,
-    num_experts,
-    hidden_size,
-    top_k,
-    num_shared_experts,
-    num_shared_gates,
-    stride_xk,
-    stride_we,
-    stride_wk,
-    stride_swe,
-    stride_swk,
-    stride_b,
-    stride_c,
-    scaling_factor,
-    split_k: tl.constexpr,
-    block_n: tl.constexpr,
-    block_k: tl.constexpr,
-    block_e: tl.constexpr,
-    block_k_out: tl.constexpr,
-    block_s: tl.constexpr,
-    is_sigmoid: tl.constexpr,
-    renormalize: tl.constexpr,
-    has_bias: tl.constexpr,
-    has_corr: tl.constexpr,
-    has_shared: tl.constexpr,
-    has_shared_gate: tl.constexpr,
-    piggyback_single_sg: tl.constexpr,
-    broadcast_shared: tl.constexpr,
-    k_contiguous: tl.constexpr,
-    partials_cache_modifier: tl.constexpr,
-):
-    """Single-kernel ``M=1`` Split-K router: GEMV + atomic finishing-CTA scoring & top-k."""
-    pid_n = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    num_e_tiles = (num_experts + block_n - 1) // block_n
-    total_cols = num_experts + num_shared_gates
-    total_ctas = tl.num_programs(0) * split_k
-
-    k_per_split = ((hidden_size + split_k - 1) // split_k + block_k - 1) // block_k * block_k
-    k_start = pid_k * k_per_split
-    k_end = tl.minimum(k_start + k_per_split, hidden_size)
-    offs_n_local = tl.arange(0, block_n)
-    partial_row_off = pid_k.to(tl.int64) * total_cols
-
-    if has_shared_gate and not piggyback_single_sg and pid_n >= num_e_tiles:
-        s_offs = (pid_n - num_e_tiles) * block_n + offs_n_local
-        n_mask = s_offs < num_shared_gates
-        res, _ = _gemv_m1_tile(
-            x_ptr,
-            sw_ptr + s_offs.to(tl.int64) * stride_swe,
-            sw_ptr,
-            n_mask,
-            k_start,
-            k_end,
-            hidden_size,
-            stride_xk,
-            stride_swk,
-            stride_swk,
-            False,
-            block_n=block_n,
-            block_k=block_k,
-            k_contiguous=k_contiguous,
-            piggyback_sg=False,
-        )
-        tl.store(
-            partials_ptr + partial_row_off + (num_experts + s_offs).to(tl.int64), res, mask=n_mask
-        )
-    else:
-        e_offs = pid_n * block_n + offs_n_local
-        n_mask = e_offs < num_experts
-        n_i64 = e_offs.to(tl.int64)
-        do_sg = pid_n == 0
-        res, sg_val = _gemv_m1_tile(
-            x_ptr,
-            w_ptr + n_i64 * stride_we,
-            sw_ptr,
-            n_mask,
-            k_start,
-            k_end,
-            hidden_size,
-            stride_xk,
-            stride_wk,
-            stride_swk,
-            do_sg,
-            block_n=block_n,
-            block_k=block_k,
-            k_contiguous=k_contiguous,
-            piggyback_sg=piggyback_single_sg,
-        )
-        tl.store(partials_ptr + partial_row_off + n_i64, res, mask=n_mask)
-        if piggyback_single_sg and do_sg:
-            tl.store(partials_ptr + partial_row_off + num_experts, sg_val)
-
-    # Device-scope finishing-CTA barrier: all prior partials stores happen-before the
-    # last CTA's acq_rel atomic (also orders intra-CTA warps when total_ctas == 1);
-    # reset counter back to 0 for graph replay / reuse.
-    done = tl.atomic_add(counter_ptr, 1, sem="acq_rel", scope="gpu")
-    if done != total_ctas - 1:
-        return
-    tl.atomic_store(counter_ptr, 0, sem="release", scope="gpu")
-
-    _finalize_router_topk(
-        partials_ptr,
-        partials_ptr + (num_experts if has_shared_gate else 0),
-        bias_ptr,
-        corr_ptr,
-        ids_ptr,
-        weights_ptr,
-        num_experts,
-        top_k,
-        num_shared_experts,
-        total_cols,
-        1,
-        total_cols,
-        0 if broadcast_shared else 1,
-        stride_b,
-        stride_c,
+    out_vals = _normalize_topk_weights(
+        out_vals,
+        mask_k_out,
         scaling_factor,
-        split_k=split_k,
-        block_e=block_e,
-        block_k_out=block_k_out,
-        block_s=block_s,
         is_sigmoid=is_sigmoid,
         renormalize=renormalize,
-        has_bias=has_bias,
         has_corr=has_corr,
-        has_shared=has_shared,
-        has_shared_gate=has_shared_gate,
-        partials_cache_modifier=partials_cache_modifier,
-        use_pdl_wait=False,
     )
+    offs_k_out_i64 = offs_k_out.to(tl.int64)
+    tl.store(row_ids_ptr + offs_k_out_i64, out_ids, mask=mask_k_out)
+    tl.store(row_weights_ptr + offs_k_out_i64, out_vals, mask=mask_k_out)
+
+    if has_shared:
+        _store_shared_experts(
+            shared_partials_ptr + row * stride_spm,
+            row_ids_ptr,
+            row_weights_ptr,
+            num_experts,
+            top_k,
+            num_shared_experts,
+            stride_spsk,
+            stride_spe,
+            split_k=split_k,
+            block_s=block_s,
+            has_shared_gate=has_shared_gate,
+        )
 
 
 def _flatten_input_2d(tensor: torch.Tensor) -> torch.Tensor:
@@ -936,52 +567,6 @@ def _project_logits_blas(
     return torch.mm(x_f32, w.T), x_f32
 
 
-def _launch_router_simt_single_split(
-    x_2d: torch.Tensor,
-    weight: torch.Tensor,
-    *,
-    is_rdna4: bool,
-    fence_opts: dict[str, object],
-) -> torch.Tensor:
-    """Compute exact FP32 logits for small-row weights (e.g., 1..8 shared gates) at large M."""
-    rows, hidden_size = x_2d.shape
-    num_rows = weight.shape[0]
-    logits = torch.empty((rows, num_rows), dtype=torch.float32, device=x_2d.device)
-    block_m = 16
-    max_block_k = 512 if is_rdna4 else 256
-    block_k = min(max_block_k, max(64, triton.next_power_of_2(hidden_size)))
-    k_contiguous = x_2d.stride(1) == 1 and weight.stride(1) == 1
-    with device_context(x_2d.device):
-        _moe_router_splitk_simt_kernel[(num_rows, 1, triton.cdiv(rows, block_m))](
-            x_2d,
-            weight,
-            weight,
-            logits,
-            rows,
-            num_rows,
-            hidden_size,
-            x_2d.stride(0),
-            x_2d.stride(1),
-            weight.stride(0),
-            weight.stride(1),
-            0,
-            0,
-            logits.stride(0),
-            0,
-            logits.stride(1),
-            split_k=1,
-            block_m=block_m,
-            block_k=block_k,
-            has_shared_gate=False,
-            k_contiguous=k_contiguous,
-            use_pdl=False,
-            num_warps=4,  # pyright: ignore[reportCallIssue]
-            num_stages=1 if is_rdna4 else 2,  # pyright: ignore[reportCallIssue]
-            **fence_opts,
-        )
-    return logits
-
-
 def _launch_router_stage2_topk(
     partials: torch.Tensor,
     shared_partials: torch.Tensor | None,
@@ -989,7 +574,6 @@ def _launch_router_stage2_topk(
     num_experts: int,
     top_k: int,
     num_shared_experts: int,
-    split_k: int,
     bias: torch.Tensor | None,
     scoring: MoERouterScoring,
     renormalize: bool,
@@ -998,7 +582,8 @@ def _launch_router_stage2_topk(
     use_pdl: bool,
     fence_opts: dict[str, object],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    rows = partials.shape[0]
+    """Launch Stage-2 reduction + ``tl.topk`` over 3-D ``(rows, split_k, cols)`` partials."""
+    rows, split_k, _ = partials.shape
     device = partials.device
     total_k = top_k + num_shared_experts
     topk_ids = torch.empty((rows, total_k), dtype=torch.int32, device=device)
@@ -1007,30 +592,14 @@ def _launch_router_stage2_topk(
 
     has_shared = num_shared_experts > 0
     has_shared_gate = shared_partials is not None
-    broadcast_shared = has_shared_gate and shared_partials.shape[-1] == 1
-
-    if partials.ndim == 3:
-        stride_pm, stride_psk, stride_pe = (
-            partials.stride(0),
-            partials.stride(1),
-            partials.stride(2),
-        )
-    else:
-        stride_pm, stride_psk, stride_pe = partials.stride(0), 0, partials.stride(1)
-
     if shared_partials is None:
         shared_arg = partials
         stride_spm, stride_spsk, stride_spe = 0, 0, 0
-    elif shared_partials.ndim == 3:
-        shared_arg = shared_partials
-        stride_spm = shared_partials.stride(0)
-        stride_spsk = shared_partials.stride(1)
-        stride_spe = 0 if broadcast_shared else shared_partials.stride(2)
     else:
         shared_arg = shared_partials
         stride_spm = shared_partials.stride(0)
-        stride_spsk = 0
-        stride_spe = 0 if broadcast_shared else shared_partials.stride(1)
+        stride_spsk = shared_partials.stride(1)
+        stride_spe = 0 if shared_partials.shape[-1] == 1 else shared_partials.stride(2)
 
     bias_arg = partials if bias is None else bias
     corr_arg = partials if correction_bias is None else correction_bias
@@ -1050,9 +619,9 @@ def _launch_router_stage2_topk(
             num_experts,
             top_k,
             num_shared_experts,
-            stride_pm,
-            stride_psk,
-            stride_pe,
+            partials.stride(0),
+            partials.stride(1),
+            partials.stride(2),
             stride_spm,
             stride_spsk,
             stride_spe,
@@ -1079,7 +648,7 @@ def _launch_router_stage2_topk(
     return topk_ids, topk_weights
 
 
-def _launch_router_small_batch(
+def _launch_router_splitk(
     x_2d: torch.Tensor,
     weight: torch.Tensor,
     *,
@@ -1095,21 +664,25 @@ def _launch_router_small_batch(
     shared_gate_weight: torch.Tensor | None,
     fence_opts: dict[str, object],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch 2-stage Split-K TC/WMMA or SIMT GEMM + fused Stage-2 reduction & top-k."""
+    """Launch 2-stage Split-K TC/WMMA or SIMT projection + fused Stage-2 reduction & top-k."""
     device = x_2d.device
     rows, hidden_size = x_2d.shape
     num_experts = weight.shape[0]
     has_shared_gate = shared_gate_weight is not None
     num_shared_gates = shared_gate_weight.shape[0] if shared_gate_weight is not None else 0
     total_cols = num_experts + num_shared_gates
+    is_fp32_weight = (weight.dtype is torch.float32) or (
+        shared_gate_weight is not None and shared_gate_weight.dtype is torch.float32
+    )
 
-    sched = select_moe_router_small_batch_schedule(
+    sched = select_moe_router_splitk_schedule(
         target,
         num_sms=device_sm_count(device),
         rows=rows,
         num_experts=num_experts,
         hidden_size=hidden_size,
         use_tc=use_tc,
+        is_fp32_weight=is_fp32_weight,
         num_shared_gates=num_shared_gates,
     )
     partials = torch.empty((rows, sched.split_k, total_cols), dtype=torch.float32, device=device)
@@ -1199,7 +772,6 @@ def _launch_router_small_batch(
         num_experts=num_experts,
         top_k=top_k,
         num_shared_experts=num_shared_experts,
-        split_k=sched.split_k,
         bias=bias,
         scoring=scoring,
         renormalize=renormalize,
@@ -1208,181 +780,6 @@ def _launch_router_small_batch(
         use_pdl=use_pdl,
         fence_opts=fence_opts,
     )
-
-
-def _alloc_graph_slab(device: torch.device) -> _GraphCounterSlab:
-    data = torch.zeros((_GRAPH_COUNTER_SLAB_SIZE,), dtype=torch.int32, device=device)
-    event = torch.cuda.Event()
-    event.record(torch.cuda.current_stream(device))
-    return _GraphCounterSlab(data=data, init_event=event)
-
-
-def _get_m1_counter(device: torch.device) -> torch.Tensor:
-    """Return a pre-zeroed 1-element int32 atomic counter without per-call memset launches.
-
-    Eager streams each own a dedicated stream-initialized counter (FIFO stream order
-    guarantees both initialization and sequential reuse with zero cross-stream sharing).
-    Captured graphs reserve permanently exclusive slots from a pre-zeroed slab once its
-    initialization event has been observed complete outside capture (zero host readbacks
-    and zero CUDA/HIP event queries during capture), falling back to a graph-local
-    zeroed counter otherwise.
-    """
-    with device_context(device):
-        dev_idx = torch.cuda.current_device()
-        if torch.cuda.is_current_stream_capturing():
-            with _COUNTER_LOCK:
-                slab = _ACTIVE_GRAPH_SLABS.get(dev_idx)
-                if slab is not None and slab.ready and slab.next_slot < _GRAPH_COUNTER_SLAB_SIZE:
-                    slot = slab.next_slot
-                    slab.next_slot += 1
-                    return slab.data[slot : slot + 1]
-            return torch.zeros((1,), dtype=torch.int32, device=device)
-
-        stream_id = int(torch.cuda.current_stream(device).cuda_stream)
-        stream_key = (stream_id, threading.get_ident() if stream_id == 0 else 0)
-        with _COUNTER_LOCK:
-            # Poll, retire, and replenish graph-capture reserve slabs strictly outside capture.
-            slab = _ACTIVE_GRAPH_SLABS.get(dev_idx)
-            if (
-                slab is not None
-                and not slab.ready
-                and slab.init_event is not None
-                and slab.init_event.query()
-            ):
-                slab.ready = True
-                slab.init_event = None
-            if slab is None or slab.next_slot >= _GRAPH_COUNTER_SLAB_SIZE:
-                if slab is not None:
-                    _RETIRED_GRAPH_SLABS.setdefault(dev_idx, []).append(slab.data)
-                _ACTIVE_GRAPH_SLABS[dev_idx] = _alloc_graph_slab(device)
-
-            stream_map = _EAGER_COUNTERS.setdefault(dev_idx, OrderedDict())
-            counter = stream_map.get(stream_key)
-            if counter is not None:
-                stream_map.move_to_end(stream_key)
-                return counter
-
-        counter = torch.zeros((1,), dtype=torch.int32, device=device)
-        with _COUNTER_LOCK:
-            stream_map = _EAGER_COUNTERS.setdefault(dev_idx, OrderedDict())
-            existing = stream_map.get(stream_key)
-            if existing is not None:
-                stream_map.move_to_end(stream_key)
-                return existing
-            stream_map[stream_key] = counter
-            if len(stream_map) > _MAX_EAGER_COUNTER_STREAMS:
-                stream_map.popitem(last=False)
-        return counter
-
-
-def _launch_router_m1_fused(
-    x_2d: torch.Tensor,
-    weight: torch.Tensor,
-    *,
-    target: AcceleratorTarget,
-    top_k: int,
-    bias: torch.Tensor | None,
-    scoring: MoERouterScoring,
-    renormalize: bool,
-    correction_bias: torch.Tensor | None,
-    scaling_factor: float,
-    num_shared_experts: int,
-    shared_gate_weight: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch the single-kernel Split-K ``M=1`` MoE router."""
-    device = x_2d.device
-    num_experts, hidden_size = weight.shape
-    has_shared = num_shared_experts > 0
-    has_shared_gate = shared_gate_weight is not None
-    num_shared_gates = shared_gate_weight.shape[0] if shared_gate_weight is not None else 0
-    broadcast_shared = has_shared_gate and num_shared_gates == 1 and num_shared_experts > 1
-    total_cols = num_experts + num_shared_gates
-    total_k = top_k + num_shared_experts
-
-    is_fp32_weight = (weight.dtype is torch.float32) or (
-        shared_gate_weight is not None and shared_gate_weight.dtype is torch.float32
-    )
-    sched = select_moe_router_m1_schedule(
-        target,
-        num_sms=device_sm_count(device),
-        num_experts=num_experts,
-        hidden_size=hidden_size,
-        is_fp32_weight=is_fp32_weight,
-        num_shared_gates=num_shared_gates,
-    )
-
-    num_e_tiles = triton.cdiv(num_experts, sched.block_n)
-    num_sg_tiles = (
-        0
-        if (not has_shared_gate or sched.piggyback_single_sg)
-        else triton.cdiv(num_shared_gates, sched.block_n)
-    )
-    total_n_tiles = num_e_tiles + num_sg_tiles
-
-    topk_sched = select_moe_router_topk_schedule(num_experts, top_k, num_shared_experts)
-    partials = torch.empty((sched.split_k, total_cols), dtype=torch.float32, device=device)
-    counter = _get_m1_counter(device)
-    topk_ids = torch.empty((1, total_k), dtype=torch.int32, device=device)
-    topk_weights = torch.empty((1, total_k), dtype=torch.float32, device=device)
-
-    sw_arg = weight if shared_gate_weight is None else shared_gate_weight
-    bias_arg = weight if bias is None else bias
-    corr_arg = weight if correction_bias is None else correction_bias
-
-    stride_xk = x_2d.stride(1)
-    stride_we = weight.stride(0)
-    stride_wk = weight.stride(1)
-    stride_swe = 0 if shared_gate_weight is None else shared_gate_weight.stride(0)
-    stride_swk = 0 if shared_gate_weight is None else shared_gate_weight.stride(1)
-    stride_b = 0 if bias is None else bias.stride(0)
-    stride_c = 0 if correction_bias is None else correction_bias.stride(0)
-    k_contiguous = stride_xk == 1 and stride_wk == 1 and (not has_shared_gate or stride_swk == 1)
-
-    with device_context(device):
-        _moe_router_m1_splitk_kernel[(total_n_tiles, sched.split_k)](
-            x_2d,
-            weight,
-            sw_arg,
-            bias_arg,
-            corr_arg,
-            partials,
-            counter,
-            topk_ids,
-            topk_weights,
-            num_experts,
-            hidden_size,
-            top_k,
-            num_shared_experts,
-            num_shared_gates,
-            stride_xk,
-            stride_we,
-            stride_wk,
-            stride_swe,
-            stride_swk,
-            stride_b,
-            stride_c,
-            float(scaling_factor),
-            split_k=sched.split_k,
-            block_n=sched.block_n,
-            block_k=sched.block_k,
-            block_e=topk_sched.block_e,
-            block_k_out=topk_sched.block_k,
-            block_s=topk_sched.block_s,
-            is_sigmoid=scoring == "sigmoid",
-            renormalize=renormalize,
-            has_bias=bias is not None,
-            has_corr=correction_bias is not None,
-            has_shared=has_shared,
-            has_shared_gate=has_shared_gate,
-            piggyback_single_sg=sched.piggyback_single_sg,
-            broadcast_shared=broadcast_shared,
-            k_contiguous=k_contiguous,
-            partials_cache_modifier="" if target.is_amd_hip else ".cg",
-            num_warps=sched.num_warps,  # pyright: ignore[reportCallIssue]
-            num_stages=sched.num_stages,  # pyright: ignore[reportCallIssue]
-        )
-
-    return topk_ids, topk_weights
 
 
 def moe_router_gpu(
@@ -1417,36 +814,19 @@ def moe_router_gpu(
         and top_k <= _TRITON_MAX_TOP_K
         and num_shared_experts <= _TRITON_MAX_SHARED
     )
-
-    # 1. Single-token decode fast path: 1 fused Split-K kernel with finishing-CTA top-k.
-    if rows == 1 and fits_triton_topk:
-        ids_2d, weights_2d = _launch_router_m1_fused(
-            x_2d,
-            weight,
-            target=target,
-            top_k=top_k,
-            bias=bias,
-            scoring=scoring,
-            renormalize=renormalize,
-            correction_bias=correction_bias,
-            scaling_factor=scaling_factor,
-            num_shared_experts=num_shared_experts,
-            shared_gate_weight=shared_gate_weight,
-        )
-        return ids_2d.view(*leading, total_k), weights_2d.view(*leading, total_k)
-
     is_rdna4 = target.is_hip_architecture(*GFX120X_ARCHITECTURES)
     fence_opts = lds_only_fence_options(is_rdna4)
 
-    # 2. Small-batch / speculative verify fast path: 2-stage Split-K TC/WMMA or SIMT + top-k.
+    # 1. Decode & small-batch fast path: 2-stage Split-K SIMT (M=1 / FP32) or TC (M=2..64 low-prec).
     use_tc = (
-        x_2d.dtype in (torch.float16, torch.bfloat16)
+        rows > 1
+        and x_2d.dtype in (torch.float16, torch.bfloat16)
         and weight.dtype is x_2d.dtype
         and (shared_gate_weight is None or shared_gate_weight.dtype is x_2d.dtype)
     )
-    small_batch_limit = _TC_SPLITK_MAX_ROWS if use_tc else _SIMT_SPLITK_MAX_ROWS
-    if fits_triton_topk and rows <= small_batch_limit:
-        ids_2d, weights_2d = _launch_router_small_batch(
+    splitk_limit = _TC_SPLITK_MAX_ROWS if use_tc else _SIMT_SPLITK_MAX_ROWS
+    if fits_triton_topk and rows <= splitk_limit:
+        ids_2d, weights_2d = _launch_router_splitk(
             x_2d,
             weight,
             target=target,
@@ -1463,20 +843,14 @@ def moe_router_gpu(
         )
         return ids_2d.view(*leading, total_k), weights_2d.view(*leading, total_k)
 
-    # 3. Large-batch prefill / overflow bounds: exact FP32 BLAS + Stage-2 top-k (or reference).
+    # 2. Large-batch prefill / overflow bounds: exact FP32 BLAS + Stage-2 top-k (or reference).
     with torch.amp.autocast(device_type=device.type, enabled=False):
         logits, x_f32 = _project_logits_blas(x_2d, None, weight)
-        if shared_gate_weight is None:
-            shared_logits = None
-        elif (
-            rows <= _SHARED_GATE_TRITON_MAX_ROWS
-            and shared_gate_weight.shape[0] <= _SHARED_GATE_TRITON_MAX_GATES
-        ):
-            shared_logits = _launch_router_simt_single_split(
-                x_2d, shared_gate_weight, is_rdna4=is_rdna4, fence_opts=fence_opts
-            )
-        else:
-            shared_logits = _project_logits_blas(x_2d, x_f32, shared_gate_weight)[0]
+        shared_logits = (
+            None
+            if shared_gate_weight is None
+            else _project_logits_blas(x_2d, x_f32, shared_gate_weight)[0]
+        )
 
     if not fits_triton_topk:
         ids_2d, weights_2d = moe_router_topk_reference(
@@ -1493,12 +867,11 @@ def moe_router_gpu(
         return ids_2d.view(*leading, total_k), weights_2d.view(*leading, total_k)
 
     ids_2d, weights_2d = _launch_router_stage2_topk(
-        logits,
-        shared_logits,
+        logits.unsqueeze(1),
+        None if shared_logits is None else shared_logits.unsqueeze(1),
         num_experts=num_experts,
         top_k=top_k,
         num_shared_experts=num_shared_experts,
-        split_k=1,
         bias=bias,
         scoring=scoring,
         renormalize=renormalize,
