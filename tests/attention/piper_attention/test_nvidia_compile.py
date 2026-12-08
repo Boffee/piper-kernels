@@ -582,25 +582,11 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         sched = _trellis_nvidia.policy.select_decode_schedule(
             acc_target, head_dim=head_dim, m_real=m_real
         )
-        for sparse_tail, sparse_pq, single_word in (
-            (False, False, False),
-            (True, False, True),
-            (True, True, True),
-            (True, False, False),
-            (True, True, False),
+        for sparse_tail, sparse_pq in (
+            (False, False),
+            (True, False),
+            (True, True),
         ):
-            t_stg = 1 if (sparse_tail and not single_word) else sched.tail_num_stages
-            t_nw = (
-                max(sched.tail_num_warps, 8)
-                if (
-                    sparse_tail
-                    and (not single_word)
-                    and sparse_pq
-                    and (head_dim == 256)
-                    and (sched.tail_block_m == 16)
-                )
-                else sched.tail_num_warps
-            )
             compiled, spills = compile_with_spill_stores(
                 ASTSource(
                     _trellis_triton._live_tail_attn_kernel,
@@ -616,12 +602,11 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
                         "SPARSE_TAIL": sparse_tail,
                         "SPARSE_PER_HEAD": sparse_tail,
                         "SPARSE_PER_QUERY": sparse_pq,
-                        "SINGLE_MASK_WORD": single_word,
                     },
                     attrs=tail_attrs,
                 ),
                 target=target,
-                options={"num_warps": t_nw, "num_stages": t_stg},
+                options={"num_warps": sched.tail_num_warps, "num_stages": sched.tail_num_stages},
             )
             assert compiled.asm["cubin"]
             assert spills == 0
@@ -658,7 +643,7 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
                     attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
                 ),
                 target=target,
-                options={"num_warps": 4},
+                options={"num_warps": 1},
             )
             assert compiled_tm.asm["cubin"]
             assert spills_tm == 0

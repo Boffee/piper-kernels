@@ -1318,6 +1318,7 @@ def _bench_trellis_decode_case(
         .contiguous()
     )
     common_kw: dict[str, Any] = {
+        "num_pages": torch.full((case.batch,), num_pages, dtype=torch.int32, device=device),
         "block_indices": torch.arange(case.num_blocks, dtype=torch.int32, device=device)
         .expand(case.batch, -1)
         .contiguous(),

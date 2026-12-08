@@ -204,7 +204,7 @@ def _sparse_tail_block_mask(
     eff_wr: int | None,
     dev: torch.device,
 ) -> torch.Tensor:
-    """Return bool mask over tail tokens ``0..active_tail-1`` for ``sparse_tail=True``."""
+    """Return bool mask over tail tokens ``0..active_tail-1`` under exact 4-token sparse tail."""
     t_idx = torch.arange(active_tail, device=dev, dtype=torch.int64)
     tail_blk_ids = frozen_blocks + (t_idx // TRELLIS_KV_SPARSE_BLOCK_TOKENS)
     if row_blks.numel() > 0:
@@ -212,14 +212,7 @@ def _sparse_tail_block_mask(
     else:
         in_sel = torch.zeros((active_tail,), dtype=torch.bool, device=dev)
 
-    if isinstance(q_offsets, int):
-        q_tail = (active_tail - seq_q) + q_offsets
-        eff_hi = min(q_tail + eff_wr, active_tail - 1) if eff_wr is not None else (active_tail - 1)
-        open_start = (
-            max(0, eff_hi + 1) // TRELLIS_KV_SPARSE_BLOCK_TOKENS
-        ) * TRELLIS_KV_SPARSE_BLOCK_TOKENS
-        return in_sel | (t_idx >= open_start)
-
+    q_list = (q_offsets,) if isinstance(q_offsets, int) else tuple(q_offsets)
     open_starts = [
         (
             max(
@@ -234,8 +227,10 @@ def _sparse_tail_block_mask(
             // TRELLIS_KV_SPARSE_BLOCK_TOKENS
         )
         * TRELLIS_KV_SPARSE_BLOCK_TOKENS
-        for qi in q_offsets
+        for qi in q_list
     ]
+    if isinstance(q_offsets, int):
+        return in_sel | (t_idx >= open_starts[0])
     open_t = torch.tensor(open_starts, dtype=torch.int64, device=dev)[:, None]
     return in_sel[None, :] | (t_idx[None, :] >= open_t)
 
@@ -278,7 +273,6 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
     window_left: int | None = None,
     window_right: int | None = None,
     query_offset: int | torch.Tensor | None = None,
-    sparse_tail: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Portable FP32 attention oracle over dequantized ``TrellisKVPagePool`` + optional live tail.
 
@@ -286,19 +280,15 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
     optional ``tail_key`` / ``tail_value`` ``[B, T, Hkv, D]``. Supports dense paged decode,
     4-token micro-block sparse decode (physical or logical via ``page_table``, shared
     ``[B, K]`` / ``[B, Hkv, K]`` or per-query ``[B, Q, K]`` / ``[B, Q, Hkv, K]`` with optional
-    logical-position ``query_offset`` causal/window masking and ``sparse_tail=True`` exact
-    tail 4-token block masking + open-group tail), causal/sliding windows, and learned
-    attention ``sinks``.
+    logical-position ``query_offset`` causal/window masking and exact 4-token sparse tail
+    masking + open-group tail whenever a live tail is passed in sparse mode), causal/sliding
+    windows, and learned attention ``sinks``.
     """
-    if sparse_tail:
-        if block_indices is None or num_blocks is None:
-            raise ValueError("sparse_tail=True requires sparse mode (block_indices and num_blocks)")
-        if num_pages is None:
-            raise ValueError(
-                "sparse_tail=True requires num_pages to define the frozen-page boundary"
-            )
-        if tail_key is None or tail_value is None or tail_len is None:
-            raise ValueError("sparse_tail=True requires tail_key, tail_value, and tail_len")
+    has_any_tail = tail_key is not None or tail_value is not None or tail_len is not None
+    if block_indices is not None and has_any_tail and num_pages is None:
+        raise ValueError(
+            "num_pages is required when combining sparse block_indices with a live tail"
+        )
     dev = query.device
     batch, seq_q, q_heads, head_dim = query.shape
     kv_heads = int(pool.kv_heads)
@@ -336,12 +326,9 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
             else 0
         )
         active_pages_b = (
-            max(0, min(int(num_pages[b].item()), max_pages))
-            if (num_pages is not None and (not is_sparse or sparse_tail))
-            else max_pages
+            max(0, min(int(num_pages[b].item()), max_pages)) if num_pages is not None else max_pages
         )
         frozen_blocks_b = active_pages_b * blks4_per_page
-        eff_max_pages = active_pages_b if sparse_tail else max_pages
         b_q_off: int | None = None
         if query_offset is not None:
             b_q_off = (
@@ -380,7 +367,7 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                             h_kv=h_kv,
                             head_dim=head_dim,
                             num_pool_pages=num_pool_pages,
-                            max_pages=eff_max_pages,
+                            max_pages=active_pages_b,
                             blks4_per_page=blks4_per_page,
                             dev=dev,
                         )
@@ -396,17 +383,15 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                         t_idx = torch.arange(active_tail, device=dev, dtype=torch.int64)
                         tail_ok = _window_mask_exact(
                             t_idx, active_tail - seq_q, q_i, window_left, eff_wr
+                        ) & _sparse_tail_block_mask(
+                            active_tail,
+                            seq_q,
+                            q_i,
+                            row_blks,
+                            frozen_blocks=frozen_blocks_b,
+                            eff_wr=eff_wr,
+                            dev=dev,
                         )
-                        if sparse_tail:
-                            tail_ok = tail_ok & _sparse_tail_block_mask(
-                                active_tail,
-                                seq_q,
-                                q_i,
-                                row_blks,
-                                frozen_blocks=frozen_blocks_b,
-                                eff_wr=eff_wr,
-                                dev=dev,
-                            )
                         k_parts.append(tail_key[b, :active_tail, h_kv].to(torch.float32))
                         v_parts.append(tail_value[b, :active_tail, h_kv].to(torch.float32))
                         valid_parts.append(tail_ok)
@@ -473,7 +458,7 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                         h_kv=h_kv,
                         head_dim=head_dim,
                         num_pool_pages=num_pool_pages,
-                        max_pages=eff_max_pages,
+                        max_pages=active_pages_b,
                         blks4_per_page=blks4_per_page,
                         dev=dev,
                     )
@@ -536,21 +521,19 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                     )
                     mask[:, :, :frozen_tokens] = mask[:, :, :frozen_tokens] & sp_ok[None, :, :]
                 if active_tail > 0:
+                    assert shared_row_blks is not None
                     tail_pos = torch.arange(active_tail, device=dev, dtype=torch.int64)
                     tail_ok = _window_mask_exact(
                         tail_pos, active_tail - seq_q, range(seq_q), window_left, eff_wr
+                    ) & _sparse_tail_block_mask(
+                        active_tail,
+                        seq_q,
+                        range(seq_q),
+                        shared_row_blks,
+                        frozen_blocks=frozen_blocks_b,
+                        eff_wr=eff_wr,
+                        dev=dev,
                     )
-                    if sparse_tail:
-                        assert shared_row_blks is not None
-                        tail_ok = tail_ok & _sparse_tail_block_mask(
-                            active_tail,
-                            seq_q,
-                            range(seq_q),
-                            shared_row_blks,
-                            frozen_blocks=frozen_blocks_b,
-                            eff_wr=eff_wr,
-                            dev=dev,
-                        )
                     mask[:, :, frozen_tokens:] = mask[:, :, frozen_tokens:] & tail_ok[None, :, :]
             else:
                 has_window = window_left is not None or window_right is not None

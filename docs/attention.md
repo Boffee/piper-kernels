@@ -294,18 +294,18 @@ Pool and operator contract:
     unambiguously distinguishes `[batch, kv_heads, max_blocks]` from
     `[batch, seq_q, max_blocks]` even when `seq_q == kv_heads`. All `block_indices` and
     `num_blocks` must be `int32` with contiguous last dim; `num_blocks` is clamped to
-    `[0, max_blocks]`. By default (`sparse_tail=False`), `num_pages` is optional and
-    ignored, and every live-tail token is attended within causal/window bounds. Passing
-    `sparse_tail=True` (requires sparse mode, contiguous 1-D `int32` `num_pages`, and live
-    tail `tail_key`/`tail_value`/`tail_len`) enables exact 4-token sparse masking across
-    both frozen pages and the live tail: frozen pages only attend blocks
-    `< active_pages * (page_tokens // 4)` (where `active_pages` is `num_pages[b]` clamped
-    to `[0, max_pages]`), complete 4-token blocks inside the live tail attend if and only
-    if their global block ID `frozen_blocks + (t // 4)` appears in `block_indices` (set
-    membership: duplicate tail block IDs attend each tail token at most once), and
-    trailing open-group (`0..3`-token) tail tokens remain unconditionally visible within
-    causal/window bounds—matching textbook QSA over compressed frozen+tail indexer keys
-    (`update_sparse_indexer_keys_` + `sparse_indexer_topk`). When `page_table is None`,
+    `[0, max_blocks]`. When there is no live tail, `num_pages` is optional; if supplied,
+    frozen pages only attend blocks `< active_pages * (page_tokens // 4)` (where
+    `active_pages` is `num_pages[b]` clamped to `[0, max_pages]`). Combining sparse mode
+    with a live tail (`tail_key`, `tail_value`, `tail_len`) requires contiguous 1-D
+    `int32` `num_pages` (`[batch]`) to define the frozen/tail boundary: frozen pages only
+    attend blocks `< active_pages * (page_tokens // 4)`, complete 4-token blocks inside
+    the live tail attend if and only if their global block ID `frozen_blocks + (t // 4)`
+    appears in `block_indices` (set membership: duplicate tail block IDs attend each tail
+    token at most once), and trailing open-group (`0..3`-token) tail tokens remain
+    unconditionally visible within causal/window bounds—matching textbook QSA over
+    compressed frozen+tail indexer keys (`update_sparse_indexer_keys_` +
+    `sparse_indexer_topk`). When `page_table is None`,
     block IDs address physical pool blocks `blk // (page_tokens // 4)`; when `page_table`
     is supplied, block IDs address logical blocks translated through `page_table`.
     Invalid/OOB block or page IDs are safely masked. By default (`query_offset=None`),

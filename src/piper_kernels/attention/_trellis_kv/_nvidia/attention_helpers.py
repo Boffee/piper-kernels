@@ -30,6 +30,22 @@ _ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 
 
 @gluon.jit
+def _resolve_eff_max_pages(
+    num_pages_ptr,
+    b,
+    max_pages,
+    IS_SPARSE_BLK4: gl.constexpr,
+    HAS_FROZEN_PAGE_CAP: gl.constexpr,
+):
+    """Clamp frozen logical page limit to ``num_pages[b]`` in sparse mode when capped."""
+    return (
+        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b.to(gl.int64)).to(gl.int32), max_pages))
+        if (IS_SPARSE_BLK4 and HAS_FROZEN_PAGE_CAP)
+        else max_pages
+    )
+
+
+@gluon.jit
 def _compute_sparse_window_bounds(
     b,
     q_idx,
@@ -779,6 +795,7 @@ __all__ = [
     "_online_softmax_row",
     "_pack_softmax_subtile",
     "_pv_update_128d",
+    "_resolve_eff_max_pages",
     "_resolve_tok8",
     "_scale_mask_qk4",
     "_softmax_pack_tile",

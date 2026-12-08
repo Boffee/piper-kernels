@@ -32,6 +32,7 @@ from .attention_helpers import (
     _online_softmax_update,
     _pack_f32x2,
     _pack_u32x2,
+    _resolve_eff_max_pages,
     _resolve_tile_tokens_rdna4,
     _scale_mask_8_vopd,
     _sched_barrier,
@@ -575,10 +576,8 @@ def _trellis_prefill_m1_rdna4_kernel(
         * MASK_WORDS
     )
 
-    eff_max_pages = (
-        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
-        if (IS_SPARSE_BLK4 and HAS_FROZEN_PAGE_CAP)
-        else max_pages
+    eff_max_pages = _resolve_eff_max_pages(
+        num_pages_ptr, b, max_pages, IS_SPARSE_BLK4, HAS_FROZEN_PAGE_CAP
     )
     blk_lim = gl.maximum(active_items - 1, 0)
     pg_lim = gl.maximum(eff_max_pages - 1, 0)

@@ -415,7 +415,6 @@ def _live_tail_attn_kernel(
     SPARSE_TAIL: tl.constexpr = False,
     SPARSE_PER_HEAD: tl.constexpr = False,
     SPARSE_PER_QUERY: tl.constexpr = False,
-    SINGLE_MASK_WORD: tl.constexpr = False,
 ):
     """Direct BF16/FP16 FlashAttention over live unfrozen tail with causal/window/sparse bounds."""
     m_block = tl.program_id(0).to(tl.int64)
@@ -492,15 +491,31 @@ def _live_tail_attn_kernel(
         TILE_BLKS: tl.constexpr = BLOCK_N // 4
         tl.static_assert(TILE_BLKS <= 32)
         tm_base = tail_mask_ptr + b * tm_sb + (h_kv * tm_sh if SPARSE_PER_HEAD else 0)
-        if SINGLE_MASK_WORD:
-            if SPARSE_PER_QUERY:
-                tm_word0 = tl.load(
-                    tm_base + tl.where(m_valid, q_idx, 0).to(tl.int64) * tm_sq,
-                    mask=m_valid,
-                    other=0,
-                ).to(tl.uint32)
-            else:
-                tm_word0 = tl.load(tm_base).to(tl.uint32)
+        blk0 = t_start * TILE_BLKS
+        w0 = blk0 >> 5
+        sh = (blk0 & 31).to(tl.uint32)
+        hi_sh = (32 - sh) & 31
+        has_work = t_start < t_end
+        if SPARSE_PER_QUERY:
+            tm_row = tm_base + tl.where(m_valid, q_idx, 0).to(tl.int64) * tm_sq
+            lo = tl.load(
+                tm_row + w0,
+                mask=m_valid & has_work & (w0 < mask_words),
+                other=0,
+            ).to(tl.uint32)
+            hi = tl.load(
+                tm_row + (w0 + 1),
+                mask=m_valid & has_work & (sh != 0) & ((w0 + 1) < mask_words),
+                other=0,
+            ).to(tl.uint32)
+        else:
+            lo = tl.load(tm_base + w0, mask=has_work & (w0 < mask_words), other=0).to(tl.uint32)
+            hi = tl.load(
+                tm_base + (w0 + 1),
+                mask=has_work & (sh != 0) & ((w0 + 1) < mask_words),
+                other=0,
+            ).to(tl.uint32)
+        tm_word = (lo >> sh) | tl.where(sh != 0, hi << hi_sh, 0)
 
     m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
     l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -528,29 +543,13 @@ def _live_tail_attn_kernel(
         if HAS_RIGHT:
             valid = valid & (n_offs[None, :] <= k_hi[:, None])
         if SPARSE_TAIL:
-            tile_blk0 = tile_idx * TILE_BLKS
-            bit_offs = ((tile_blk0 & 31) + (tl.arange(0, BLOCK_N) >> 2)).to(tl.uint32)
-            if SINGLE_MASK_WORD:
-                w_ok = tile_blk0 < 32
-                if SPARSE_PER_QUERY:
-                    in_sel_blk = w_ok & (((tm_word0[:, None] >> bit_offs[None, :]) & 1) != 0)
-                else:
-                    in_sel_blk = (w_ok & (((tm_word0 >> bit_offs) & 1) != 0))[None, :]
+            bit_offs = ((tile_idx - t_start) * TILE_BLKS + (tl.arange(0, BLOCK_N) >> 2)).to(
+                tl.uint32
+            )
+            if SPARSE_PER_QUERY:
+                in_sel_blk = ((tm_word[:, None] >> bit_offs[None, :]) & 1) != 0
             else:
-                w_idx = tile_blk0 >> 5
-                w_ok = w_idx < mask_words
-                if SPARSE_PER_QUERY:
-                    m_ok_t = m_offs < ((GQA * seq_q) if PACK_GQA else seq_q)
-                    q_t = (m_offs % seq_q) if PACK_GQA else m_offs
-                    tm_word = tl.load(
-                        tm_base + tl.where(m_ok_t, q_t, 0).to(tl.int64) * tm_sq + w_idx,
-                        mask=m_ok_t & w_ok,
-                        other=0,
-                    ).to(tl.uint32)
-                    in_sel_blk = ((tm_word[:, None] >> bit_offs[None, :]) & 1) != 0
-                else:
-                    tm_word = tl.load(tm_base + w_idx, mask=w_ok, other=0).to(tl.uint32)
-                    in_sel_blk = (((tm_word >> bit_offs) & 1) != 0)[None, :]
+                in_sel_blk = (((tm_word >> bit_offs) & 1) != 0)[None, :]
             if HAS_RIGHT:
                 eff_hi_p1 = tl.minimum(k_hi, active_tail - 1) + 1
                 in_open_tail = n_offs[None, :] >= (eff_hi_p1 & (-4))[:, None]

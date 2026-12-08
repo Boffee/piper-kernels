@@ -465,11 +465,10 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
         if cfg in seen_tail_cfgs:
             continue
         seen_tail_cfgs.add(cfg)
-        for sparse_tail, sparse_pq, single_word in (
-            (False, False, False),
-            (True, False, True),
-            (True, True, True),
-            (True, True, False),
+        for sparse_tail, sparse_pq in (
+            (False, False),
+            (True, False),
+            (True, True),
         ):
             compiled = triton.compile(
                 ASTSource(
@@ -486,7 +485,6 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
                         "SPARSE_TAIL": sparse_tail,
                         "SPARSE_PER_HEAD": sparse_tail,
                         "SPARSE_PER_QUERY": sparse_pq,
-                        "SINGLE_MASK_WORD": single_word,
                     },
                     attrs=tail_attrs,
                 ),
@@ -527,7 +525,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
                     attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
                 ),
                 target=target,
-                options={"num_warps": 4},
+                options={"num_warps": 1},
             )
             _assert_zero_spills_amdgcn(compiled_tm, check_sgpr_spills=True, check_global_inv=False)
 

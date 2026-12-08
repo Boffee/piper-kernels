@@ -15,6 +15,7 @@ from .attention_helpers import (
     _compute_sparse_window_bounds,
     _compute_tile_window_bounds,
     _epilogue_coords,
+    _resolve_eff_max_pages,
     _store_direct_epilogue,
 )
 from .isa import sched_barrier, shared_address
@@ -222,10 +223,8 @@ def _trellis_prefill_m1_nvidia_kernel(
         pt_sb, bt_s0, bt_s1, bt_sq,
         IS_SPARSE_BLK4, SPARSE_PER_HEAD, SPARSE_PER_QUERY, HAS_UNION_MASK, MASK_WORDS,
     )  # fmt: skip
-    eff_max_pages = (
-        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
-        if (IS_SPARSE_BLK4 and HAS_FROZEN_PAGE_CAP)
-        else max_pages
+    eff_max_pages = _resolve_eff_max_pages(
+        num_pages_ptr, b, max_pages, IS_SPARSE_BLK4, HAS_FROZEN_PAGE_CAP
     )
     tbl = (active_items, num_pool_pages, eff_max_pages, pt_row, pt_sp, bt_row, um_row)
     kv_ptrs = (

@@ -15,6 +15,7 @@ from .._sparse_union_gluon import (
     _compute_union_window_bounds,
     _count_valid_8keys,
     _load_union_item,
+    _resolve_union_max_valid_blk,
     _store_union_8slots,
 )
 from .attention_helpers import _ID_SHARED
@@ -244,11 +245,8 @@ def _build_sparse_union_hash_nvidia_kernel(
         q_offsets_ptr, b, q0, win_left, win_right, q_offset_scalar,
         HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
-    eff_max_valid_blk = (
-        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
-        * BLKS4_PER_PAGE
-        if HAS_FROZEN_PAGE_CAP
-        else max_valid_blk
+    eff_max_valid_blk = _resolve_union_max_valid_blk(
+        num_pages_ptr, b, max_pages, max_valid_blk, BLKS4_PER_PAGE, HAS_FROZEN_PAGE_CAP
     )
 
     SMEM_U32: gl.constexpr = HASH_CAP * 2

@@ -22,6 +22,7 @@ from .attention_helpers import (
     _epilogue_coords,
     _load_q_chunk,
     _pv_update_128d,
+    _resolve_eff_max_pages,
     _resolve_tok8,
     _scale_mask_qk4,
     _softmax_pack_tile,
@@ -454,10 +455,8 @@ def _trellis_decode_m0_nvidia_kernel(
     running_denom1 = zero_f32
 
     pt_row = page_table_ptr + b.to(gl.int64) * pt_sb
-    eff_max_pages = (
-        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
-        if (IS_SPARSE_BLK4 and HAS_FROZEN_PAGE_CAP)
-        else max_pages
+    eff_max_pages = _resolve_eff_max_pages(
+        num_pages_ptr, b, max_pages, IS_SPARSE_BLK4, HAS_FROZEN_PAGE_CAP
     )
     bt_row = (
         blk_table_ptr

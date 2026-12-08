@@ -31,6 +31,7 @@ from .attention_helpers import (
     _online_softmax_update,
     _pack_f32x2,
     _pack_u32x2,
+    _resolve_eff_max_pages,
     _resolve_tile_tokens_rdna4,
     _scale_mask_8_vopd,
     _swizzle_xor16_f32,
@@ -285,10 +286,8 @@ def _trellis_decode_m0_rdna4_kernel(
     h_v_bs_off = h_kv * (PAGE_TOK * V_WPB)
     h_meta_off = h_kv * PAGE_TOK
     pt_row = page_table_ptr + b * pt_sb
-    eff_max_pages = (
-        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
-        if (IS_SPARSE_BLK4 and HAS_FROZEN_PAGE_CAP)
-        else max_pages
+    eff_max_pages = _resolve_eff_max_pages(
+        num_pages_ptr, b, max_pages, IS_SPARSE_BLK4, HAS_FROZEN_PAGE_CAP
     )
     bt_row = (
         blk_table_ptr
