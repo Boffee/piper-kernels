@@ -8,6 +8,7 @@ import torch
 from piper_kernels.weights._convrot._rotation import validate_group_size
 from piper_kernels.weights._convrot.int8._quantization import (
     dequantize_weight,
+    merge_act_per_tensor_scales,
     quantize_weight,
     validate_activation_scale,
     validate_storage,
@@ -20,7 +21,6 @@ from piper_kernels.weights._dispatch import (
     SlotSpan,
     WeightCapabilities,
     is_slot_contiguous,
-    merge_act_per_tensor_scales,
     require_untransposed,
     strided_2d_slot_span,
     validate_col_slice_bounds,
@@ -303,7 +303,9 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
             qdata = torch.cat([w.qdata for w in typed], dim=0)
             scale = torch.cat([w.scale for w in typed], dim=0)
         tensors: dict[str, torch.Tensor] = {"qdata": qdata, "scale": scale}
-        act_scale = merge_act_per_tensor_scales(typed)
+        act_scale = merge_act_per_tensor_scales(
+            [w.act_per_tensor_scale for w in typed], prefix=cls.__name__
+        )
         if act_scale is not None:
             tensors["act_per_tensor_scale"] = act_scale
         return cast(Self, cls.__tensor_unflatten__(tensors, metadata, None, None))

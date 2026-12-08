@@ -9,9 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Self, cast
 
 import torch
-from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
-from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from piper_kernels._source_hash import package_source_digest
@@ -503,71 +501,6 @@ def _pin_memory_dispatch(
     )
 
 
-def _unwrap_functional(tensor: torch.Tensor) -> torch.Tensor:
-    while isinstance(tensor, FunctionalTensor):
-        tensor = tensor.elem
-    while torch._is_functional_tensor(tensor):
-        tensor = torch._from_functional_tensor(tensor)
-    return tensor
-
-
-def _same_act_scale_tensor(left: torch.Tensor, right: torch.Tensor) -> bool:
-    left = _unwrap_functional(left)
-    right = _unwrap_functional(right)
-    if left is right:
-        return True
-    if (
-        left.device == right.device
-        and left.dtype is right.dtype
-        and tuple(left.shape) == tuple(right.shape)
-        and left.stride() == right.stride()
-        and left.storage_offset() == right.storage_offset()
-    ):
-        if (
-            left.device.type == "meta"
-            or isinstance(left, FakeTensor)
-            or isinstance(right, FakeTensor)
-            or detect_fake_mode() is not None
-        ):
-            return left.untyped_storage()._cdata == right.untyped_storage()._cdata
-        if left.data_ptr() == right.data_ptr():
-            return True
-    if (
-        left.device.type == "cpu"
-        and right.device.type == "cpu"
-        and not isinstance(left, FakeTensor)
-        and not isinstance(right, FakeTensor)
-        and detect_fake_mode() is None
-    ):
-        return bool(torch.equal(left, right))
-    return False
-
-
-def merge_act_per_tensor_scales(weights: Sequence[QuantizedWeight]) -> torch.Tensor | None:
-    """Validate matching optional ``act_per_tensor_scale`` across ``weights`` and clone once."""
-    cls_name = type(weights[0]).__name__
-    scales = [
-        cast(torch.Tensor | None, getattr(weight, "act_per_tensor_scale", None))
-        for weight in weights
-    ]
-    if all(scale is None for scale in scales):
-        return None
-    if any(scale is None for scale in scales):
-        raise ValueError(
-            f"{cls_name} cat requires matching act_per_tensor_scale presence across all weights"
-        )
-    first = scales[0]
-    assert first is not None
-    for scale in scales[1:]:
-        assert scale is not None
-        if not _same_act_scale_tensor(first, scale):
-            raise ValueError(
-                f"{cls_name} cat requires matching act_per_tensor_scale across all weights "
-                "(non-CPU tensors must share storage to avoid device synchronization)"
-            )
-    return first.clone(memory_format=torch.contiguous_format)
-
-
 def _validate_cat_weights(
     cls: type[QuantizedWeight],
     weights: tuple[QuantizedWeight, ...],
@@ -577,7 +510,6 @@ def _validate_cat_weights(
     dtype = first.dtype
     in_features = first.shape[1]
     _, first_attrs = first.__tensor_flatten__()
-    first_meta = {k: v for k, v in first_attrs.items() if k != "transposed"}
     for weight in weights:
         weight._validate_storage_for_export()
         if weight.device != device:
@@ -594,11 +526,10 @@ def _validate_cat_weights(
                 f"got {weight.shape[1]}"
             )
         _, attrs = weight.__tensor_flatten__()
-        meta = {k: v for k, v in attrs.items() if k != "transposed"}
-        if meta != first_meta:
+        if attrs != first_attrs:
             raise ValueError(
                 f"{cls.__name__} cat requires matching quantization metadata: "
-                f"{first_meta} vs {meta}"
+                f"{first_attrs} vs {attrs}"
             )
 
 
@@ -1128,7 +1059,6 @@ __all__ = [
     "StridedSlotSpan",
     "WeightCapabilities",
     "is_slot_contiguous",
-    "merge_act_per_tensor_scales",
     "require_untransposed",
     "strided_2d_slot_span",
     "unsupported_operation_dispatch",

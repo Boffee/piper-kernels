@@ -1,8 +1,11 @@
 """Portable ConvRot INT8 weight quantization and storage validation."""
 
+from collections.abc import Sequence
+
 import torch
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.functional_tensor import FunctionalTensor
 
 from piper_kernels._stochastic_quantization import stochastic_round_to_int
 from piper_kernels.weights._convrot._rotation import rotate_groups, validate_group_size
@@ -156,6 +159,59 @@ def validate_activation_scale(
         raise ValueError(f"{prefix} activation scale must share the weight device")
     if scale.requires_grad:
         raise ValueError(f"{prefix} activation scale must not require gradients")
+
+
+def _unwrap_functional(tensor: torch.Tensor) -> torch.Tensor:
+    while isinstance(tensor, FunctionalTensor):
+        tensor = tensor.elem
+    while torch._is_functional_tensor(tensor):
+        tensor = torch._from_functional_tensor(tensor)
+    return tensor
+
+
+def _same_act_scale(left: torch.Tensor, right: torch.Tensor) -> bool:
+    left, right = _unwrap_functional(left), _unwrap_functional(right)
+    if left is right:
+        return True
+    if (
+        left.device.type == "meta"
+        or isinstance(left, FakeTensor)
+        or isinstance(right, FakeTensor)
+        or detect_fake_mode() is not None
+    ):
+        return bool(
+            left.storage_offset() == right.storage_offset()
+            and left.untyped_storage()._cdata == right.untyped_storage()._cdata
+        )
+    if left.data_ptr() == right.data_ptr():
+        return True
+    return left.device.type == "cpu" and bool(torch.equal(left, right))
+
+
+def merge_act_per_tensor_scales(
+    scales: Sequence[torch.Tensor | None],
+    *,
+    prefix: str,
+) -> torch.Tensor | None:
+    """Validate matching validated ``act_per_tensor_scale`` scalars and clone once."""
+    first = scales[0]
+    if first is None:
+        if any(scale is not None for scale in scales[1:]):
+            raise ValueError(
+                f"{prefix} cat requires matching act_per_tensor_scale presence across all weights"
+            )
+        return None
+    for scale in scales[1:]:
+        if scale is None:
+            raise ValueError(
+                f"{prefix} cat requires matching act_per_tensor_scale presence across all weights"
+            )
+        if not _same_act_scale(first, scale):
+            raise ValueError(
+                f"{prefix} cat requires matching act_per_tensor_scale across all weights "
+                "(non-CPU tensors must share storage to avoid device synchronization)"
+            )
+    return first.clone(memory_format=torch.contiguous_format)
 
 
 def dequantize_weight(

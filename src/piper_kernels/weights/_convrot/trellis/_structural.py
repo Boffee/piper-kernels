@@ -9,7 +9,7 @@ import torch
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels.weights._dispatch import merge_act_per_tensor_scales
+from piper_kernels.weights._convrot.int8._quantization import merge_act_per_tensor_scales
 
 if TYPE_CHECKING:
     from .tensor import ConvRotTrellisTensor
@@ -18,47 +18,27 @@ _GPU_GATHER_CHUNK_BYTES = 2 * 1024 * 1024
 _INT32_MAX = (1 << 31) - 1
 
 
-def _validate_trellis_row_offsets(
+def _read_row_offsets_cpu(
     row_offsets: torch.Tensor,
     *,
-    start: int | None = None,
-    length: int | None = None,
+    blocks_per_row: int,
+    bitstream_bytes: int,
+    end: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     from .tensor import validate_row_offsets_values  # noqa: PLC0415
 
-    if not isinstance(row_offsets, torch.Tensor):
-        raise TypeError(
-            f"ConvRot Trellis row_offsets must be a torch.Tensor, got {type(row_offsets).__name__}"
-        )
-    if row_offsets.layout is not torch.strided:
-        raise ValueError("ConvRot Trellis row_offsets must use strided layout")
-    if (
-        row_offsets.ndim != 1
-        or row_offsets.dtype is not torch.int32
-        or int(row_offsets.shape[0]) < 1
-    ):
-        raise ValueError(
-            "ConvRot Trellis row_offsets must be a non-empty 1-D int32 tensor, "
-            f"got {row_offsets.dtype} {tuple(row_offsets.shape)}"
-        )
-    num_rows = int(row_offsets.shape[0]) - 1
-    if (
-        start is not None
-        and length is not None
-        and (start < 0 or length <= 0 or start + length > num_rows)
-    ):
-        raise ValueError("row shard must be a nonempty partition within row_offsets")
     if row_offsets.device.type == "meta" or isinstance(row_offsets, FakeTensor):
         raise NotImplementedError(
             "ConvRot Trellis variable-row byte ranges require materialized row_offsets"
         )
-    source_offsets = (
-        row_offsets[: start + length + 1]
-        if start is not None and length is not None
-        else row_offsets
+    source = row_offsets[:end] if end is not None else row_offsets
+    offsets_cpu = source.detach().to(device="cpu", dtype=torch.int64)
+    widths_cpu = validate_row_offsets_values(
+        offsets_cpu,
+        block_size=None,
+        blocks_per_row=blocks_per_row,
+        bitstream_bytes=bitstream_bytes,
     )
-    offsets_cpu = source_offsets.detach().to(device="cpu", dtype=torch.int64)
-    widths_cpu = validate_row_offsets_values(offsets_cpu, block_size=None)
     return offsets_cpu, widths_cpu
 
 
@@ -167,14 +147,14 @@ def shard_trellis_weight(
             f"Trellis input-channel shards must align to block size {weight.block_size}"
         )
     _, metadata = weight.__tensor_flatten__()
-    block_start = start // weight.block_size
-    block_length = length // weight.block_size
     blocks_per_row = int(weight.block_scales.shape[1])
+    bitstream_bytes = int(weight.bitstreams.numel())
     if dim == 0:
-        offsets_cpu, _ = _validate_trellis_row_offsets(
+        offsets_cpu, _ = _read_row_offsets_cpu(
             weight.row_offsets,
-            start=start,
-            length=length,
+            blocks_per_row=blocks_per_row,
+            bitstream_bytes=bitstream_bytes,
+            end=start + length + 1,
         )
         byte_offset, byte_length = row_slice_byte_range(
             offsets_cpu,
@@ -182,12 +162,6 @@ def shard_trellis_weight(
             start=start,
             length=length,
         )
-        required_end = byte_offset + byte_length
-        if required_end > weight.bitstreams.numel():
-            raise ValueError(
-                "ConvRot Trellis variable-row bitstreams is shorter than row_offsets requires: "
-                f"need {required_end} bytes, got {weight.bitstreams.numel()}"
-            )
         bitstreams = weight.bitstreams.narrow(0, byte_offset, byte_length).clone(
             memory_format=torch.contiguous_format
         )
@@ -198,13 +172,13 @@ def shard_trellis_weight(
             torch.int32
         )
     else:
-        offsets_cpu, widths_cpu = _validate_trellis_row_offsets(weight.row_offsets)
-        total_required = int((offsets_cpu[-1] - offsets_cpu[0]).item()) * blocks_per_row
-        if total_required > weight.bitstreams.numel():
-            raise ValueError(
-                "ConvRot Trellis variable-row bitstreams is shorter than row_offsets requires: "
-                f"need {total_required} bytes, got {weight.bitstreams.numel()}"
-            )
+        _, widths_cpu = _read_row_offsets_cpu(
+            weight.row_offsets,
+            blocks_per_row=blocks_per_row,
+            bitstream_bytes=bitstream_bytes,
+        )
+        block_start = start // weight.block_size
+        block_length = length // weight.block_size
         bitstreams = _gather_variable_row_blocks(
             weight.bitstreams,
             widths_cpu,
@@ -214,12 +188,12 @@ def shard_trellis_weight(
         )
         block_scales = weight.block_scales.narrow(1, block_start, block_length)
         scale = weight.scale
-        row_offsets = weight.row_offsets
+        row_offsets = weight.row_offsets.clone(memory_format=torch.contiguous_format)
     tensors = {
         "bitstreams": bitstreams,
         "block_scales": block_scales.clone(memory_format=torch.contiguous_format),
         "scale": scale.clone(memory_format=torch.contiguous_format),
-        "row_offsets": row_offsets.clone(memory_format=torch.contiguous_format),
+        "row_offsets": row_offsets,
     }
     if weight.act_per_tensor_scale is not None:
         tensors["act_per_tensor_scale"] = weight.act_per_tensor_scale.clone(
@@ -237,12 +211,27 @@ def _cat_or_clone(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
     return torch.cat(list(tensors), dim=0)
 
 
+def _fetch_offsets_cpu(
+    weights: Sequence[ConvRotTrellisTensor],
+    device: torch.device,
+) -> list[torch.Tensor]:
+    if device.type == "cpu" or len(weights) == 1:
+        return [w.row_offsets.detach().to(device="cpu", dtype=torch.int64) for w in weights]
+    lengths = [int(w.row_offsets.shape[0]) for w in weights]
+    batched = (
+        torch.cat([w.row_offsets for w in weights], dim=0)
+        .detach()
+        .to(device="cpu", dtype=torch.int64)
+    )
+    return list(batched.split(lengths))
+
+
 def concat_trellis_rows(
     cls: type[ConvRotTrellisTensor],
     weights: Sequence[ConvRotTrellisTensor],
 ) -> ConvRotTrellisTensor:
     """Concatenate compatible 2-D untransposed ConvRot Trellis weights along ``dim=0``."""
-    from .tensor import validate_bitstream_alignment, validate_row_offsets_values  # noqa: PLC0415
+    from .tensor import validate_row_offsets_values  # noqa: PLC0415
 
     if torch.compiler.is_compiling():
         raise NotImplementedError(
@@ -253,7 +242,10 @@ def concat_trellis_rows(
     first = weights[0]
     device = first.device
     _, metadata = first.__tensor_flatten__()
-    act_scale = merge_act_per_tensor_scales(weights)
+    act_scale = merge_act_per_tensor_scales(
+        [w.act_per_tensor_scale for w in weights], prefix=cls.__name__
+    )
+    total_rows = sum(int(w.shape[0]) for w in weights)
 
     is_unmaterialized = (
         device.type == "meta"
@@ -261,18 +253,16 @@ def concat_trellis_rows(
         or any(isinstance(w.bitstreams, FakeTensor) for w in weights)
     )
     if is_unmaterialized:
-        total_rows = sum(int(w.shape[0]) for w in weights)
         bitstreams = _cat_or_clone([w.bitstreams for w in weights])
-        block_scales = _cat_or_clone([w.block_scales for w in weights])
-        scale = _cat_or_clone([w.scale for w in weights])
         row_offsets = first.row_offsets.new_empty((total_rows + 1,))
     else:
         blocks_per_row = int(first.block_scales.shape[1])
-        offsets_parts: list[torch.Tensor] = []
+        out_offsets = torch.empty((total_rows + 1,), dtype=torch.int32)
+        out_offsets[0] = 0
         bitstream_parts: list[torch.Tensor] = []
         running_offset = 0
-        for idx, weight in enumerate(weights):
-            offsets_cpu = weight.row_offsets.detach().to(device="cpu", dtype=torch.int64)
+        row_cursor = 0
+        for weight, offsets_cpu in zip(weights, _fetch_offsets_cpu(weights, device), strict=True):
             validate_row_offsets_values(
                 offsets_cpu,
                 block_size=None,
@@ -280,24 +270,29 @@ def concat_trellis_rows(
                 bitstream_bytes=int(weight.bitstreams.numel()),
             )
             base = int(offsets_cpu[0].item())
-            span_offsets = int(offsets_cpu[-1].item()) - base
-            if running_offset + span_offsets > _INT32_MAX:
+            span = int(offsets_cpu[-1].item()) - base
+            if running_offset + span > _INT32_MAX:
                 raise ValueError("ConvRot Trellis concatenated row_offsets exceed int32 range")
-            active_bytes = span_offsets * blocks_per_row
-            rebased = (offsets_cpu - base + running_offset).to(torch.int32)
-            offsets_parts.append(rebased if idx == 0 else rebased[1:])
-            bitstream_parts.append(weight.bitstreams.narrow(0, 0, active_bytes))
-            running_offset += span_offsets
+            rows = int(weight.shape[0])
+            if rows > 0:
+                out_offsets[row_cursor + 1 : row_cursor + rows + 1] = (
+                    offsets_cpu[1:] - base + running_offset
+                )
+            row_cursor += rows
+            running_offset += span
+            bitstream_parts.append(weight.bitstreams.narrow(0, 0, span * blocks_per_row))
+        total_bytes = running_offset * blocks_per_row
+        if total_bytes % 4 != 0:
+            raise ValueError(
+                f"ConvRot Trellis bitstreams byte length must be a multiple of 4, got {total_bytes}"
+            )
         bitstreams = _cat_or_clone(bitstream_parts)
-        validate_bitstream_alignment(bitstreams, prefix="ConvRot Trellis")
-        block_scales = _cat_or_clone([w.block_scales for w in weights])
-        scale = _cat_or_clone([w.scale for w in weights])
-        row_offsets = _cat_or_clone(offsets_parts).to(device=device)
+        row_offsets = out_offsets.to(device=device)
 
     tensors: dict[str, torch.Tensor] = {
         "bitstreams": bitstreams,
-        "block_scales": block_scales,
-        "scale": scale,
+        "block_scales": _cat_or_clone([w.block_scales for w in weights]),
+        "scale": _cat_or_clone([w.scale for w in weights]),
         "row_offsets": row_offsets,
     }
     if act_scale is not None:
