@@ -359,6 +359,24 @@ def test_multitier_validation() -> None:
             tier_resident_counts=(2, 2),
             tier_host_counts=(4, 4),
         )
+    with pytest.raises(ValueError, match="policy='ewma'"):
+        SlotCache.empty(
+            slabs=(
+                TieredSlab(
+                    host=h1,
+                    device=d1,
+                    host_offsets=ho,
+                    device_offsets=do,
+                    slot_bytes=128,
+                    tier_slot_bytes=(64,),
+                ),
+            ),
+            num_items=12,
+            num_resident=4,
+            num_scratch=2,
+            mode="inclusive",
+            policy="s3_fifo",
+        )
     slab_3tier = TieredSlab(
         host=h1, device=d1, host_offsets=ho, device_offsets=do, tier_slot_bytes=(32, 64, 128)
     )

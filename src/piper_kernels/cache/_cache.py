@@ -583,11 +583,16 @@ class SlotCache:
                 raise ValueError(f"slabs[{idx}] device slot count must equal {num_dev_slots}")
             if slab.num_host_slots != n_host:
                 raise ValueError(f"slabs[{idx}] host slot count must match slabs[0] ({n_host})")
-            if slab.tier_slot_bytes is not None and len(slab.tier_slot_bytes) != num_tiers:
-                raise ValueError(
-                    f"slabs[{idx}].tier_slot_bytes length ({len(slab.tier_slot_bytes)}) "
-                    f"must match tier count ({num_tiers})"
-                )
+            if slab.tier_slot_bytes is not None:
+                if specs.policy != "ewma":
+                    raise ValueError(
+                        f"slabs[{idx}].tier_slot_bytes requires policy='ewma', got {specs.policy!r}"
+                    )
+                if len(slab.tier_slot_bytes) != num_tiers:
+                    raise ValueError(
+                        f"slabs[{idx}].tier_slot_bytes length ({len(slab.tier_slot_bytes)}) "
+                        f"must match tier count ({num_tiers})"
+                    )
 
         all_t = (
             *tensors.values(),
