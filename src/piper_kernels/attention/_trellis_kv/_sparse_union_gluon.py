@@ -14,6 +14,24 @@ _EMPTY_HASH_KEY = gl.constexpr(0xFFFFFFFF)
 
 
 @gluon.jit
+def _resolve_union_max_valid_blk(
+    num_pages_ptr,
+    b,
+    max_pages,
+    max_valid_blk,
+    BLKS4_PER_PAGE: gl.constexpr,
+    HAS_FROZEN_PAGE_CAP: gl.constexpr,
+):
+    """Return effective upper bound on frozen 4-token block IDs for sparse union building."""
+    return (
+        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b.to(gl.int64)).to(gl.int32), max_pages))
+        * BLKS4_PER_PAGE
+        if HAS_FROZEN_PAGE_CAP
+        else max_valid_blk
+    )
+
+
+@gluon.jit
 def _compute_union_window_bounds(
     q_offsets_ptr,
     b,
@@ -204,6 +222,7 @@ __all__ = [
     "_compute_union_window_bounds",
     "_count_valid_8keys",
     "_load_union_item",
+    "_resolve_union_max_valid_blk",
     "_store_union_8slots",
     "_tok_win_mask_u32",
 ]

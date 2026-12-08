@@ -576,6 +576,10 @@ def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
         kv_heads=kv_heads,
         head_dim=head_dim,
     )
+    if block_indices is not None and tail_key is not None and num_pages is None:
+        raise ValueError(
+            "num_pages is required when combining sparse block_indices with a live tail"
+        )
     _validate_sinks(sinks, device=device, q_heads=query.shape[2])
     validate_attention_gate(
         "trellis_attention_decode",
@@ -1138,9 +1142,13 @@ def trellis_attention_decode(  # noqa: PLR0913
     ``page_table is None`` or logically through ``page_table``), optional logical-position
     ``query_offset`` (``int`` or ``int32[B]``) for causal/window masking inside selected
     sparse blocks, an optional unfrozen token-major BF16/FP16 live tail (``tail_key`` /
-    ``tail_value`` ``[B, T, Hkv, D]``, ``tail_len`` ``[B]``), causal/sliding windows,
-    learned attention ``sinks`` (``[Hq]``), and an optional post-sink sigmoid output gate
-    ``attn_gate`` (strided FP16/BF16/FP32 ``[B, Q, Hq, 1]`` or ``[B, Q, Hq, D]``).
+    ``tail_value`` ``[B, T, Hkv, D]``, ``tail_len`` ``[B]``; combining sparse mode with a
+    live tail requires ``num_pages`` so frozen pages only attend
+    ``block_id < active_pages * (page_tokens // 4)``, complete 4-token tail blocks attend
+    only when selected in ``block_indices``, and trailing open-group ``0..3`` tail tokens
+    remain visible within causal/window bounds), causal/sliding windows, learned attention
+    ``sinks`` (``[Hq]``), and an optional post-sink sigmoid output gate ``attn_gate``
+    (strided FP16/BF16/FP32 ``[B, Q, Hq, 1]`` or ``[B, Q, Hq, D]``).
 
     When ``prepare_for`` is given a 2-D output projection weight (``ConvRotInt8Tensor``,
     ``ConvRotTrellisTensor``, or dense floating-point ``[out_features, Hq * D]`` matching

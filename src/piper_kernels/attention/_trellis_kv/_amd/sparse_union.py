@@ -15,6 +15,7 @@ from .._sparse_union_gluon import (
     _compute_union_window_bounds,
     _count_valid_8keys,
     _load_union_item,
+    _resolve_union_max_valid_blk,
     _store_union_8slots,
 )
 from .attention_helpers import (
@@ -129,6 +130,8 @@ def _build_sparse_union_hash_rdna4_kernel(
     win_left,
     win_right,
     q_offset_scalar,
+    num_pages_ptr,
+    max_pages,
     G_Q: gl.constexpr,
     HASH_CAP: gl.constexpr,
     MASK_WORDS: gl.constexpr,
@@ -138,6 +141,8 @@ def _build_sparse_union_hash_rdna4_kernel(
     HAS_WIN_LEFT: gl.constexpr,
     HAS_WIN_RIGHT: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    BLKS4_PER_PAGE: gl.constexpr = 16,
+    HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
     """Build exact duplicate-preserving per-query block unions in 32 KB LDS on RDNA4.
 
@@ -164,6 +169,9 @@ def _build_sparse_union_hash_rdna4_kernel(
         q_offsets_ptr, b, q0, win_left, win_right, q_offset_scalar,
         HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
+    eff_max_valid_blk = _resolve_union_max_valid_blk(
+        num_pages_ptr, b, max_pages, max_valid_blk, BLKS4_PER_PAGE, HAS_FROZEN_PAGE_CAP
+    )
 
     SMEM_U32: gl.constexpr = HASH_CAP * 2
     smem = gl.allocate_shared_memory(gl.uint32, [SMEM_U32], _ID_SHARED)
@@ -196,7 +204,7 @@ def _build_sparse_union_hash_rdna4_kernel(
     for _ in range(n_iters):
         valid_u32, key, q_bit = _load_union_item(
             bt_bh_base, nb_b_base, bt_sq, nb_sq, q0, q_loc, slot, seq_q,
-            max_blocks, max_valid_blk, lo_b, hi_b, one_v, G_Q, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+            max_blocks, eff_max_valid_blk, lo_b, hi_b, one_v, G_Q, HAS_WIN_LEFT, HAS_WIN_RIGHT,
         )  # fmt: skip
         th_ovf = _hash_insert_rdna4(
             smem_addr, valid_u32, key, q_bit, th_ovf, HASH_CAP, MASK_LDS_OFF

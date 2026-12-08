@@ -30,6 +30,7 @@ from .attention_helpers import (
     _compute_sparse_window_bounds,
     _compute_tile_window_bounds,
     _epilogue_coords,
+    _resolve_eff_max_pages,
     _store_direct_epilogue,
 )
 from .isa import shared_address
@@ -575,6 +576,7 @@ def _trellis_prefill_m1_ws_sm12x_nvidia_kernel(
     SPARSE_GROUP_Q: gl.constexpr = 1,
     IS_FALLBACK_M0: gl.constexpr = False,
     FALLBACK_M_PAD: gl.constexpr = 1,
+    HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
     """SM12x warp-specialized MODE 1 prefill kernel (8w/12w D=128, 12w/16w D=256)."""
     _ = (union_cnt_ptr, n_union_groups, NUM_WARPS, IS_FALLBACK_M0, FALLBACK_M_PAD)
@@ -646,6 +648,9 @@ def _trellis_prefill_m1_ws_sm12x_nvidia_kernel(
         pt_sb, bt_s0, bt_s1, bt_sq,
         IS_SPARSE_BLK4, SPARSE_PER_HEAD, SPARSE_PER_QUERY, HAS_UNION_MASK, MASK_WORDS,
     )  # fmt: skip
+    eff_max_pages = _resolve_eff_max_pages(
+        num_pages_ptr, b, max_pages, IS_SPARSE_BLK4, HAS_FROZEN_PAGE_CAP
+    )
 
     kv_smem = gl.allocate_shared_memory(
         gl.uint32, [KV_ALLOC_STAGES * (STAGE_BYTES // 4)], _ID_SHARED
@@ -679,7 +684,7 @@ def _trellis_prefill_m1_ws_sm12x_nvidia_kernel(
                 _m1_ws_producer,
                 (
                     kv_smem, meta_smem, full_bar, empty_bar,
-                    t_start, t_end, active_items, num_pool_pages, max_pages,
+                    t_start, t_end, active_items, num_pool_pages, eff_max_pages,
                     pt_row, pt_sp, bt_row, um_row, b, q_idx, h_kv,
                     q_offsets_ptr, q_offset_scalar, window_left, window_right,
                     k_scale_ptr, v_scale_ptr, k_bs_ptr, v_bs_ptr,

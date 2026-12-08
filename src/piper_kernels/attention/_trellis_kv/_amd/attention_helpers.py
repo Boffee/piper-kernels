@@ -1113,7 +1113,7 @@ def _resolve_tile_tokens_rdna4(
             tok_valid = lp_ok & (raw_page >= 0) & (raw_page < num_pool_pages)
         else:
             raw_page = logical_p
-            tok_valid = blk_ok & (raw_page < num_pool_pages)
+            tok_valid = blk_ok & (raw_page < max_pages)
         page_id = gl.where(tok_valid, raw_page, 0)
         tok_in_page = gl.where(
             tok_valid,
@@ -1137,3 +1137,19 @@ def _resolve_tile_tokens_rdna4(
             page_id = gl.where(tok_valid, logical_p, 0)
         tok_in_page = gl.where(tok_valid, tok_abs & (PAGE_TOK - 1), 0)
     return tok_valid, page_id, tok_in_page, raw_um
+
+
+@gluon.jit
+def _resolve_eff_max_pages(
+    num_pages_ptr,
+    b,
+    max_pages,
+    IS_SPARSE_BLK4: gl.constexpr,
+    HAS_FROZEN_PAGE_CAP: gl.constexpr,
+):
+    """Clamp frozen logical page limit to ``num_pages[b]`` in sparse mode when capped."""
+    return (
+        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b.to(gl.int64)).to(gl.int32), max_pages))
+        if (IS_SPARSE_BLK4 and HAS_FROZEN_PAGE_CAP)
+        else max_pages
+    )

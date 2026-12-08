@@ -127,218 +127,6 @@ def _decode_trellis_pool_ref(pool: TrellisKVPagePool) -> tuple[torch.Tensor, tor
     return k, v
 
 
-def _trellis_attention_ref(  # noqa: PLR0912, PLR0913, PLR0915
-    query: torch.Tensor,
-    pool: TrellisKVPagePool,
-    page_table: torch.Tensor | None = None,
-    num_pages: torch.Tensor | None = None,
-    *,
-    block_indices: torch.Tensor | None = None,
-    num_blocks: torch.Tensor | None = None,
-    tail_key: torch.Tensor | None = None,
-    tail_value: torch.Tensor | None = None,
-    tail_len: torch.Tensor | None = None,
-    sinks: torch.Tensor | None = None,
-    scale: float | None = None,
-    is_causal: bool = True,
-    window_left: int | None = None,
-    window_right: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    dev = query.device
-    batch, seq_q, q_heads, head_dim = query.shape
-    kv_heads = int(pool.kv_heads)
-    page_tokens = int(pool.page_tokens)
-    num_pool_pages = int(pool.num_pages)
-    gqa = q_heads // kv_heads
-    sm_scale = (head_dim**-0.5) if scale is None else float(scale)
-
-    out = torch.zeros((batch, seq_q, q_heads, head_dim), dtype=torch.float32, device=dev)
-    lse = torch.full((batch, seq_q, q_heads), -float("inf"), dtype=torch.float32, device=dev)
-    if batch == 0:
-        return out.to(query.dtype), lse
-
-    k_pool, v_pool = _decode_trellis_pool_ref(pool)
-    has_tail = tail_key is not None and tail_value is not None and tail_len is not None
-    tail_cap = int(tail_key.shape[1]) if has_tail and tail_key is not None else 0
-    blks4_per_page = page_tokens // _SPARSE_BLOCK_TOKENS
-    max_pages = int(page_table.shape[1]) if page_table is not None else num_pool_pages
-    is_sparse = block_indices is not None
-
-    q_f = query.to(torch.float32)
-    sinks_f = sinks.to(torch.float32) if sinks is not None else None
-
-    for b in range(batch):
-        active_tail = (
-            max(0, min(int(tail_len[b].item()), tail_cap))
-            if has_tail and tail_len is not None
-            else 0
-        )
-        for h_kv in range(kv_heads):
-            k_parts: list[torch.Tensor] = []
-            v_parts: list[torch.Tensor] = []
-            valid_parts: list[torch.Tensor] = []
-
-            if is_sparse:
-                assert block_indices is not None
-                assert num_blocks is not None
-                max_blks = int(block_indices.shape[-1])
-                active_blks = max(0, min(int(num_blocks[b].item()), max_blks))
-                row_blks = (
-                    block_indices[b, h_kv, :active_blks]
-                    if block_indices.ndim == 3
-                    else block_indices[b, :active_blks]
-                )
-                if active_blks > 0:
-                    blk_ids = row_blks.to(torch.int64)
-                    if page_table is not None:
-                        if max_pages > 0:
-                            logical_p = blk_ids // blks4_per_page
-                            in_tbl = (blk_ids >= 0) & (logical_p < max_pages)
-                            safe_lp = torch.where(in_tbl, logical_p, 0)
-                            phys_p = page_table[b, safe_lp].to(torch.int64)
-                            valid_blk = in_tbl & (phys_p >= 0) & (phys_p < num_pool_pages)
-                        else:
-                            phys_p = torch.zeros_like(blk_ids)
-                            valid_blk = torch.zeros_like(blk_ids, dtype=torch.bool)
-                    else:
-                        phys_p = blk_ids // blks4_per_page
-                        valid_blk = (blk_ids >= 0) & (phys_p < num_pool_pages)
-                    safe_p = torch.where(valid_blk, phys_p, 0)
-                    b4_in_p = torch.where(valid_blk, blk_ids % blks4_per_page, 0)
-                    tok_offs = (
-                        b4_in_p[:, None] * _SPARSE_BLOCK_TOKENS
-                        + torch.arange(_SPARSE_BLOCK_TOKENS, device=dev, dtype=torch.int64)[None, :]
-                    )
-                    if num_pool_pages > 0:
-                        k_sel = k_pool[safe_p[:, None], h_kv, tok_offs].reshape(-1, head_dim)
-                        v_sel = v_pool[safe_p[:, None], h_kv, tok_offs].reshape(-1, head_dim)
-                    else:
-                        k_sel = torch.zeros(
-                            (active_blks * 4, head_dim), dtype=torch.float32, device=dev
-                        )
-                        v_sel = torch.zeros(
-                            (active_blks * 4, head_dim), dtype=torch.float32, device=dev
-                        )
-                    v_mask = valid_blk[:, None].expand(-1, _SPARSE_BLOCK_TOKENS).reshape(-1)
-                    k_parts.append(k_sel)
-                    v_parts.append(v_sel)
-                    valid_parts.append(v_mask)
-                frozen_tokens = active_blks * _SPARSE_BLOCK_TOKENS
-            else:
-                assert num_pages is not None
-                active_pages = max(0, min(int(num_pages[b].item()), max_pages))
-                frozen_tokens = active_pages * page_tokens
-                if active_pages > 0:
-                    if page_table is not None:
-                        phys_p = page_table[b, :active_pages].to(torch.int64)
-                    else:
-                        phys_p = torch.arange(active_pages, device=dev, dtype=torch.int64)
-                    valid_p = (phys_p >= 0) & (phys_p < num_pool_pages)
-                    safe_p = torch.where(valid_p, phys_p, 0)
-                    if num_pool_pages > 0:
-                        k_sel = k_pool[safe_p, h_kv].reshape(-1, head_dim)
-                        v_sel = v_pool[safe_p, h_kv].reshape(-1, head_dim)
-                    else:
-                        k_sel = torch.zeros(
-                            (frozen_tokens, head_dim), dtype=torch.float32, device=dev
-                        )
-                        v_sel = torch.zeros(
-                            (frozen_tokens, head_dim), dtype=torch.float32, device=dev
-                        )
-                    v_mask = valid_p[:, None].expand(-1, page_tokens).reshape(-1)
-                    k_parts.append(k_sel)
-                    v_parts.append(v_sel)
-                    valid_parts.append(v_mask)
-
-            if active_tail > 0 and tail_key is not None and tail_value is not None:
-                k_parts.append(tail_key[b, :active_tail, h_kv].to(torch.float32))
-                v_parts.append(tail_value[b, :active_tail, h_kv].to(torch.float32))
-                valid_parts.append(torch.ones((active_tail,), dtype=torch.bool, device=dev))
-
-            hq_start = h_kv * gqa
-            hq_end = hq_start + gqa
-            q_grp = q_f[b, :, hq_start:hq_end].transpose(0, 1)
-
-            if not k_parts:
-                if sinks_f is not None:
-                    lse[b, :, hq_start:hq_end] = sinks_f[None, hq_start:hq_end].expand(seq_q, gqa)
-                continue
-
-            k_all = torch.cat(k_parts, dim=0)
-            v_all = torch.cat(v_parts, dim=0)
-            valid_tok = torch.cat(valid_parts, dim=0)
-            k_all = torch.where(valid_tok[:, None], k_all, 0.0)
-            v_all = torch.where(valid_tok[:, None], v_all, 0.0)
-            total_kv = k_all.shape[0]
-
-            scores = torch.einsum("gsd,td->gst", q_grp, k_all) * sm_scale
-            mask = valid_tok[None, None, :].expand(gqa, seq_q, total_kv).clone()
-            q_idx = torch.arange(seq_q, device=dev, dtype=torch.int64)[:, None]
-            t_idx = torch.arange(total_kv, device=dev, dtype=torch.int64)[None, :]
-
-            if is_sparse:
-                if active_tail > 0:
-                    eff_wr = 0 if is_causal else window_right
-                    tail_pos = t_idx - frozen_tokens
-                    in_tail = t_idx >= frozen_tokens
-                    q_tail_pos = active_tail - seq_q + q_idx
-                    tail_ok = torch.ones_like(in_tail)
-                    if window_left is not None:
-                        tail_ok = tail_ok & (tail_pos >= q_tail_pos - window_left)
-                    if eff_wr is not None:
-                        tail_ok = tail_ok & (tail_pos <= q_tail_pos + eff_wr)
-                    mask = mask & (~in_tail | tail_ok)[None, :, :]
-            else:
-                has_window = window_left is not None or window_right is not None
-                if has_window:
-                    eff_wr = 0 if is_causal else window_right
-                    q_pos = (frozen_tokens + active_tail) - seq_q + q_idx
-                    win_ok = torch.ones((seq_q, total_kv), dtype=torch.bool, device=dev)
-                    if window_left is not None:
-                        win_ok = win_ok & (t_idx >= q_pos - window_left)
-                    if eff_wr is not None:
-                        win_ok = win_ok & (t_idx <= q_pos + eff_wr)
-                    mask = mask & win_ok[None, :, :]
-                elif is_causal and active_tail > 0:
-                    tail_pos = t_idx - frozen_tokens
-                    in_tail = t_idx >= frozen_tokens
-                    q_tail_pos = active_tail - seq_q + q_idx
-                    mask = mask & (~in_tail | (tail_pos <= q_tail_pos))[None, :, :]
-
-            scores = torch.where(mask, scores, -float("inf"))
-            max_s = scores.amax(dim=-1)
-            has_any = max_s > -float("inf")
-            safe_m = torch.where(has_any, max_s, 0.0)
-            exp_s = torch.where(mask, torch.exp(scores - safe_m.unsqueeze(-1)), 0.0)
-            denom = exp_s.sum(dim=-1)
-            o_grp = torch.einsum("gst,td->gsd", exp_s, v_all) / torch.where(
-                has_any, denom, 1.0
-            ).unsqueeze(-1)
-            o_grp = torch.where(has_any.unsqueeze(-1), o_grp, 0.0)
-            lse_grp = torch.where(
-                has_any, safe_m + torch.log(torch.clamp(denom, min=1e-30)), -float("inf")
-            )
-
-            if sinks_f is not None:
-                s_h = sinks_f[hq_start:hq_end, None]
-                m_s = torch.maximum(lse_grp, s_h)
-                safe_ms = torch.where(m_s > -float("inf"), m_s, 0.0)
-                w_out = torch.where(lse_grp > -float("inf"), torch.exp(lse_grp - safe_ms), 0.0)
-                w_sink = torch.where(s_h > -float("inf"), torch.exp(s_h - safe_ms), 0.0)
-                den_s = w_out + w_sink
-                o_grp = o_grp * torch.where(
-                    den_s > 0.0, w_out / torch.clamp(den_s, min=1e-30), 0.0
-                ).unsqueeze(-1)
-                lse_grp = torch.where(
-                    den_s > 0.0, safe_ms + torch.log(torch.clamp(den_s, min=1e-30)), -float("inf")
-                )
-
-            out[b, :, hq_start:hq_end] = o_grp.transpose(0, 1)
-            lse[b, :, hq_start:hq_end] = lse_grp.transpose(0, 1)
-
-    return out.to(query.dtype), lse
-
-
 def _sqnr_db(approx: torch.Tensor, ref: torch.Tensor) -> float:
     a = approx.to(torch.float32)
     r = ref.to(torch.float32)
@@ -813,7 +601,7 @@ def test_trellis_freeze_and_decode_accuracy_all_rates(
     for seq_q in (1, 8, 64):
         q = _make_peaky_query(raw_k, 1, q_heads, seq_q, seed=20 + seq_q)
         out, lse = trellis_attention_decode(q, pool, page_table, num_active, return_lse=True)
-        ref_out, ref_lse = _trellis_attention_ref(q, pool, page_table, num_active)
+        ref_out, ref_lse = trellis_kv_attention_reference(q, pool, page_table, num_active)
         assert torch.isfinite(out).all()
         assert torch.isfinite(lse).all()
         assert _cosine_sim(out, ref_out) >= 0.9999
@@ -843,7 +631,7 @@ def test_trellis_page_sizes_and_sub_64_token_batches(page_tokens: int, head_dim:
     pt1 = torch.tensor([[2]], dtype=torch.int32, device=dev)
     np1 = torch.tensor([1], dtype=torch.int32, device=dev)
     out1, lse1 = trellis_attention_decode(q1, pool1, pt1, np1, return_lse=True)
-    ref1, rlse1 = _trellis_attention_ref(q1, pool1, pt1, np1)
+    ref1, rlse1 = trellis_kv_attention_reference(q1, pool1, pt1, np1)
     assert _cosine_sim(out1, ref1) >= 0.9998
     assert (lse1 - rlse1).abs().max().item() <= 0.05
 
@@ -864,7 +652,7 @@ def test_trellis_page_sizes_and_sub_64_token_batches(page_tokens: int, head_dim:
     for seq_q in (1, 8):
         q = _make_peaky_query(rk, 2, q_heads, seq_q, seed=104 + seq_q)
         out, lse = trellis_attention_decode(q, pool, pt, npages, return_lse=True)
-        ref, rlse = _trellis_attention_ref(q, pool, pt, npages)
+        ref, rlse = trellis_kv_attention_reference(q, pool, pt, npages)
         assert _cosine_sim(out, ref) >= 0.9999
         assert (lse - rlse).abs().max().item() <= 0.05
 
@@ -946,8 +734,14 @@ def test_trellis_4tok_sparse_microblock_decode(
         pick = torch.randint(0, valid_pool_blks.numel(), bi_shape, generator=gen, device=dev)
         bi = valid_pool_blks[pick]
 
-    # Inject a few invalid / OOB block indices to test safe masking
+    # Inject a few invalid / OOB block indices + selected live-tail blocks
+    np_sparse = torch.full(
+        (batch,), 10 if use_page_table else num_pool_pages, dtype=torch.int32, device=dev
+    )
+    frozen_blks = int(np_sparse[0].item()) * blks4_per_page
     bi[..., 0] = -1
+    bi[..., 1] = frozen_blks + 1
+    bi[..., 2] = frozen_blks + 4
     bi[..., -1] = 999999
     num_blocks = torch.tensor([37, 13], dtype=torch.int32, device=dev)
 
@@ -965,6 +759,7 @@ def test_trellis_4tok_sparse_microblock_decode(
         q,
         pool,
         pt,
+        np_sparse,
         block_indices=bi,
         num_blocks=num_blocks,
         tail_key=tk,
@@ -974,10 +769,11 @@ def test_trellis_4tok_sparse_microblock_decode(
         is_causal=True,
         return_lse=True,
     )
-    ref_out, ref_lse = _trellis_attention_ref(
+    ref_out, ref_lse = trellis_kv_attention_reference(
         q,
         pool,
         pt,
+        np_sparse,
         block_indices=bi,
         num_blocks=num_blocks,
         tail_key=tk,
@@ -1023,7 +819,7 @@ def test_trellis_learned_attention_sinks_and_empty_visible(
     sinks_mod[-1] = -float("inf")
 
     out, lse = trellis_attention_decode(q, pool, pt, npages, sinks=sinks_mod, return_lse=True)
-    ref_out, ref_lse = _trellis_attention_ref(q, pool, pt, npages, sinks=sinks_mod)
+    ref_out, ref_lse = trellis_kv_attention_reference(q, pool, pt, npages, sinks=sinks_mod)
 
     assert _cosine_sim(out[0], ref_out[0]) >= 0.9998
     assert (lse[0] - ref_lse[0]).abs().max().item() <= 0.06
@@ -1104,7 +900,7 @@ def test_trellis_live_tail_and_lse_merge_equivalence(
         is_causal=is_causal,
         return_lse=True,
     )
-    ref_out, ref_lse = _trellis_attention_ref(
+    ref_out, ref_lse = trellis_kv_attention_reference(
         q,
         pool,
         page_table,
@@ -1200,7 +996,7 @@ def test_trellis_sliding_windows(
         window_right=window_right,
         return_lse=True,
     )
-    ref_out, ref_lse = _trellis_attention_ref(
+    ref_out, ref_lse = trellis_kv_attention_reference(
         q,
         pool,
         page_table,
@@ -1253,7 +1049,7 @@ def test_trellis_invalid_pages_empty_rows_and_strided_arena() -> None:
     out, lse = trellis_attention_decode(
         q, pool, page_table, num_pages, active_pages_hint=2, return_lse=True
     )
-    ref_out, ref_lse = _trellis_attention_ref(q, pool, page_table, num_pages)
+    ref_out, ref_lse = trellis_kv_attention_reference(q, pool, page_table, num_pages)
 
     assert _cosine_sim(out[0], ref_out[0]) >= 0.9999
     assert (lse[0] - ref_lse[0]).abs().max().item() <= 0.05
@@ -1327,6 +1123,7 @@ def test_trellis_compile_and_inference_mode() -> None:
         pages_in: torch.Tensor,
         q_in: torch.Tensor,
         pt_in: torch.Tensor,
+        np_in: torch.Tensor,
         bi_in: torch.Tensor,
         nb_in: torch.Tensor,
         tk_in: torch.Tensor,
@@ -1339,6 +1136,7 @@ def test_trellis_compile_and_inference_mode() -> None:
             q_in,
             pool_c,
             pt_in,
+            np_in,
             block_indices=bi_in,
             num_blocks=nb_in,
             tail_key=tk_in,
@@ -1352,6 +1150,7 @@ def test_trellis_compile_and_inference_mode() -> None:
     q_c1 = _make_peaky_query(raw_k2, 1, q_heads, 5, seed=64)
     q_c2 = _make_peaky_query(raw_k2, 1, q_heads, 9, seed=65)
     pt_c = torch.tensor([[0, 2, 5, 7]], dtype=torch.int32, device=dev)
+    np_c = torch.tensor([4], dtype=torch.int32, device=dev)
     bi_c = torch.arange(0, 32, 2, dtype=torch.int32, device=dev).unsqueeze(0)
     nb_c = torch.tensor([16], dtype=torch.int32, device=dev)
     tk_c = torch.randn((1, 32, kv_heads, head_dim), device=dev, dtype=torch.bfloat16)
@@ -1361,16 +1160,17 @@ def test_trellis_compile_and_inference_mode() -> None:
     pids_c = torch.tensor([0, 2, 5, 7], dtype=torch.int32, device=dev)
 
     out_c1, lse_c1 = compiled_step(
-        raw_k2, raw_v2, pids_c, q_c1, pt_c, bi_c, nb_c, tk_c, tv_c, tl_c, sinks_c
+        raw_k2, raw_v2, pids_c, q_c1, pt_c, np_c, bi_c, nb_c, tk_c, tv_c, tl_c, sinks_c
     )
     out_c2, lse_c2 = compiled_step(
-        raw_k2, raw_v2, pids_c, q_c2, pt_c, bi_c, nb_c, tk_c, tv_c, tl_c, sinks_c
+        raw_k2, raw_v2, pids_c, q_c2, pt_c, np_c, bi_c, nb_c, tk_c, tv_c, tl_c, sinks_c
     )
     assert counter.frame_count == 1
     ref_c2, ref_lse_c2 = trellis_attention_decode(
         q_c2,
         pool_c,
         pt_c,
+        np_c,
         block_indices=bi_c,
         num_blocks=nb_c,
         tail_key=tk_c,
@@ -1512,7 +1312,7 @@ def test_trellis_cuda_graph_and_opcheck() -> None:
             q_g,
             *pool_c.buffers(),
             pt_c,
-            None,
+            np_g,
             bi_g,
             nb_g,
             tk_c,
@@ -1545,7 +1345,7 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
     np_t = torch.tensor([2], dtype=torch.int32, device=dev)
     sinks = torch.randn((16,), device=dev, dtype=torch.float32)[::2]
     out, lse = trellis_attention_decode(q, pool, pt, np_t, sinks=sinks, return_lse=True)
-    ref, rlse = _trellis_attention_ref(q, pool, pt, np_t, sinks=sinks)
+    ref, rlse = trellis_kv_attention_reference(q, pool, pt, np_t, sinks=sinks)
     assert torch.isfinite(out).all()
     assert torch.isfinite(lse).all()
     assert torch.allclose(out.float(), ref.float(), atol=1e-4)
@@ -1567,7 +1367,7 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
     q_and_gate = torch.randn((1, 4, 8, 2, 128), device=dev, dtype=torch.bfloat16)
     q_interleaved = q_and_gate[..., 0, :]
     out2, lse2 = trellis_attention_decode(q_interleaved, pool, pt2, np_t, return_lse=True)
-    ref2, rlse2 = _trellis_attention_ref(q_interleaved, pool, pt2, np_t)
+    ref2, rlse2 = trellis_kv_attention_reference(q_interleaved, pool, pt2, np_t)
     assert _cosine_sim(out2, ref2) >= 0.9999
     assert (lse2 - rlse2).abs().max().item() <= 0.05
 
@@ -1578,7 +1378,7 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
     out_ep, lse_ep = trellis_attention_decode(
         q, pool, empty_pt, block_indices=bi_pos, num_blocks=nb_pos, sinks=sinks, return_lse=True
     )
-    ref_ep, rlse_ep = _trellis_attention_ref(
+    ref_ep, rlse_ep = trellis_kv_attention_reference(
         q, pool, empty_pt, block_indices=bi_pos, num_blocks=nb_pos, sinks=sinks
     )
     assert (out_ep == 0.0).all()
@@ -1588,10 +1388,12 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
     tk = torch.randn((1, 16, 2, 128), device=dev, dtype=torch.bfloat16)
     tv = torch.randn_like(tk)
     tl = torch.tensor([11], dtype=torch.int32, device=dev)
+    np_zero = torch.tensor([0], dtype=torch.int32, device=dev)
     out_ept, lse_ept = trellis_attention_decode(
         q,
         pool,
         empty_pt,
+        np_zero,
         block_indices=bi_pos,
         num_blocks=nb_pos,
         tail_key=tk,
@@ -1600,10 +1402,11 @@ def test_trellis_strided_inputs_all_zero_kv_and_sinks_guards() -> None:
         sinks=sinks,
         return_lse=True,
     )
-    ref_ept, rlse_ept = _trellis_attention_ref(
+    ref_ept, rlse_ept = trellis_kv_attention_reference(
         q,
         pool,
         empty_pt,
+        np_zero,
         block_indices=bi_pos,
         num_blocks=nb_pos,
         tail_key=tk,
@@ -1658,7 +1461,7 @@ def test_trellis_high_dynamic_range_fp16_and_bf16_freeze_decode() -> None:
     pt_hi = torch.tensor([[0]], dtype=torch.int32, device=dev)
     np_hi = torch.tensor([1], dtype=torch.int32, device=dev)
     out_hi, lse_hi = trellis_attention_decode(q_hi, pool_hi, pt_hi, np_hi, return_lse=True)
-    ref_hi, rlse_hi = _trellis_attention_ref(q_hi, pool_hi, pt_hi, np_hi)
+    ref_hi, rlse_hi = trellis_kv_attention_reference(q_hi, pool_hi, pt_hi, np_hi)
     assert torch.isfinite(out_hi).all()
     assert torch.isfinite(lse_hi).all()
     assert _cosine_sim(out_hi, ref_hi) >= 0.999
@@ -1690,7 +1493,7 @@ def test_trellis_multi_gpu_non_current_device_preserves_device_state() -> None:
         q, pool, pt, np_t, tail_key=tk, tail_value=tv, tail_len=tl, sinks=sinks, return_lse=True
     )
     assert torch.cuda.current_device() == 0
-    ref, rlse = _trellis_attention_ref(
+    ref, rlse = trellis_kv_attention_reference(
         q, pool, pt, np_t, tail_key=tk, tail_value=tv, tail_len=tl, sinks=sinks
     )
     assert _cosine_sim(out, ref) >= 0.9999
@@ -1739,7 +1542,7 @@ def test_trellis_invalid_ids_ignore_poisoned_page_zero() -> None:
             return_lse=True,
             **tail_kw,
         )
-        ref, rlse = _trellis_attention_ref(
+        ref, rlse = trellis_kv_attention_reference(
             q,
             pool,
             page_table,
@@ -1773,6 +1576,7 @@ def test_trellis_invalid_ids_ignore_poisoned_page_zero() -> None:
     )
     _assert_matches(
         torch.tensor([[-1, 1]], dtype=torch.int32, device=dev),
+        torch.tensor([2], dtype=torch.int32, device=dev),
         block_indices=torch.tensor([[0, 4, 5, -1, 99]], dtype=torch.int32, device=dev),
         num_blocks=torch.tensor([5], dtype=torch.int32, device=dev),
         with_tail=True,
@@ -2056,10 +1860,12 @@ def test_trellis_per_query_sparse_and_query_offset_accuracy(
     q_off_tensor = torch.tensor([total_blks * 4 - seq_q - 2, 10], dtype=torch.int32, device=dev)
 
     # 1. Tensor query_offset + causal + sliding window_left + live tail + sinks
+    np_sp = torch.full((batch,), num_pages, dtype=torch.int32, device=dev)
     out, lse = trellis_attention_decode(
         q,
         pool,
         pt,
+        np_sp,
         block_indices=bi,
         num_blocks=nb,
         tail_key=tk,
@@ -2075,6 +1881,7 @@ def test_trellis_per_query_sparse_and_query_offset_accuracy(
         q,
         pool,
         pt,
+        np_sp,
         block_indices=bi,
         num_blocks=nb,
         tail_key=tk,
@@ -2365,11 +2172,13 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
         tail_k = torch.randn((batch, 16, kv_heads, head_dim), device=dev, dtype=torch.bfloat16)
         tail_v = torch.randn_like(tail_k)
         tail_len = torch.tensor([4], dtype=torch.int32, device=dev)
+        np_pre = torch.tensor([4], dtype=torch.int32, device=dev)
         q_mtp = _make_peaky_query(k_pre, batch, q_heads, 4, seed=306)
         out_mtp, lse_mtp = trellis_attention_decode(
             q_mtp,
             pool,
             pt,
+            np_pre,
             block_indices=mtp_ids,
             num_blocks=mtp_cnts,
             tail_key=tail_k,
@@ -2382,6 +2191,7 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
             q_mtp,
             pool,
             pt,
+            np_pre,
             block_indices=mtp_ids,
             num_blocks=mtp_cnts,
             tail_key=tail_k,
@@ -2417,6 +2227,7 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
             q_dec,
             pool,
             pt,
+            np_pre,
             block_indices=dec_ids,
             num_blocks=dec_cnts,
             tail_key=tail_k,
@@ -2429,6 +2240,7 @@ def test_trellis_qwen4_qsa_end_to_end_prefill_mtp_and_decode() -> None:  # noqa:
             q_dec,
             pool,
             pt,
+            np_pre,
             block_indices=dec_ids,
             num_blocks=dec_cnts,
             tail_key=tail_k,
@@ -2462,6 +2274,7 @@ def test_trellis_per_query_sparse_compile_and_opcheck() -> None:
         tk = torch.randn((2, 16, 2, 256), device=dev, dtype=torch.bfloat16)
         tv = torch.randn_like(tk)
         tl = torch.tensor([7, 11], dtype=torch.int32, device=dev)
+        np_t = torch.full((2,), 8, dtype=torch.int32, device=dev)
         sinks = torch.randn((16,), device=dev, dtype=torch.float32)
 
         res_t = torch.library.opcheck(
@@ -2470,7 +2283,7 @@ def test_trellis_per_query_sparse_compile_and_opcheck() -> None:
                 q,
                 *pool.buffers(),
                 pt,
-                None,
+                np_t,
                 bi,
                 nb,
                 tk,
@@ -2527,6 +2340,7 @@ def test_trellis_per_query_sparse_compile_and_opcheck() -> None:
                 q_in,
                 pool,
                 pt,
+                np_t,
                 block_indices=bi_in,
                 num_blocks=nb_in,
                 tail_key=tk,
@@ -2544,6 +2358,7 @@ def test_trellis_per_query_sparse_compile_and_opcheck() -> None:
             q,
             pool,
             pt,
+            np_t,
             block_indices=bi,
             num_blocks=nb,
             tail_key=tk,
@@ -2564,6 +2379,7 @@ def test_trellis_per_query_sparse_compile_and_opcheck() -> None:
             q6,
             pool,
             pt,
+            np_t,
             block_indices=bi6,
             num_blocks=nb6,
             tail_key=tk,
@@ -2844,6 +2660,7 @@ def test_trellis_sparse_block_union_exact_parity_and_overflow_fallback(
     )
     tv = torch.randn_like(tk) if tk is not None else None
     tl = torch.tensor([11, 5], dtype=torch.int32, device=dev) if with_window else None
+    np_u = torch.full((batch,), num_pages, dtype=torch.int32, device=dev) if with_window else None
     sinks = (
         torch.linspace(-1.0, 0.5, q_heads, device=dev, dtype=torch.float32) if with_window else None
     )
@@ -2853,6 +2670,7 @@ def test_trellis_sparse_block_union_exact_parity_and_overflow_fallback(
             q,
             pool,
             pt,
+            np_u,
             block_indices=bi,
             num_blocks=nb,
             tail_key=tk,
@@ -2868,6 +2686,7 @@ def test_trellis_sparse_block_union_exact_parity_and_overflow_fallback(
             q,
             pool,
             pt,
+            np_u,
             block_indices=bi,
             num_blocks=nb,
             tail_key=tk,
@@ -3601,6 +3420,7 @@ def test_trellis_m0_compact_high_split_k_two_stage_reduce_and_compile(head_dim: 
             q_mtp,
             pool,
             pt,
+            np_t,
             block_indices=bi_mtp,
             num_blocks=nb_mtp,
             tail_key=tk,
@@ -3613,6 +3433,7 @@ def test_trellis_m0_compact_high_split_k_two_stage_reduce_and_compile(head_dim: 
             q_mtp,
             pool,
             pt,
+            np_t,
             block_indices=bi_mtp,
             num_blocks=nb_mtp,
             tail_key=tk,
@@ -3758,7 +3579,9 @@ def test_trellis_page_tokens_4_oob_compile_and_graph(head_dim: int) -> None:
     out_c1, lse_c1 = compiled_p4(rk_g, rv_g, pids_g, q1, bi_g, nb_g)
     out_c2, lse_c2 = compiled_p4(rk_g, rv_g, pids_g, q2, bi_g, nb_g)
     assert counter_p4.frame_count == 1
-    ref_c2, rlse_c2 = _trellis_attention_ref(q2, pool, None, block_indices=bi_g, num_blocks=nb_g)
+    ref_c2, rlse_c2 = trellis_kv_attention_reference(
+        q2, pool, None, block_indices=bi_g, num_blocks=nb_g
+    )
     assert _cosine_sim(out_c2, ref_c2) >= 0.9998
     assert (lse_c2 - rlse_c2).abs().max().item() <= 0.05
     assert torch.isfinite(out_c1).all()
@@ -4316,11 +4139,14 @@ def test_trellis_decode_prepare_for_compile_and_graph() -> None:
         tl_gr = torch.tensor([8], dtype=torch.int32, device=dev)
         sinks_gr = torch.randn((16,), dtype=torch.float32, device=dev) * 0.5
 
+        np_gr = torch.tensor([pt.shape[1]], dtype=torch.int32, device=dev)
+
         def _decode_tail_and_proj() -> tuple[torch.Tensor, torch.Tensor]:
             prep_t, lse_t = trellis_attention_decode(
                 q_gr,
                 pool,
                 pt[:1],
+                np_gr,
                 block_indices=bi_gr,
                 num_blocks=nb_gr,
                 tail_key=tk_gr,
@@ -4345,3 +4171,660 @@ def test_trellis_decode_prepare_for_compile_and_graph() -> None:
         y_gr_ref, lse_gr_ref = _decode_tail_and_proj()
         assert torch.equal(y_gr, y_gr_ref)
         assert torch.equal(lse_gr, lse_gr_ref)
+
+
+def test_trellis_sparse_tail_validation_and_meta() -> None:
+    """Validate canonical sparse+tail num_pages requirement and meta-device tracing."""
+    meta = torch.device("meta")
+    pool = TrellisKVPagePool.empty(4, 2, 128, page_tokens=64, key_bpw=4, value_bpw=4, device=meta)
+    q = torch.empty((2, 4, 8, 128), dtype=torch.bfloat16, device=meta)
+    pt = torch.empty((2, 4), dtype=torch.int32, device=meta)
+    np = torch.empty((2,), dtype=torch.int32, device=meta)
+    bi = torch.empty((2, 4, 16), dtype=torch.int32, device=meta)
+    nb = torch.empty((2, 4), dtype=torch.int32, device=meta)
+    tk = torch.empty((2, 64, 2, 128), dtype=torch.bfloat16, device=meta)
+    tv = torch.empty((2, 64, 2, 128), dtype=torch.bfloat16, device=meta)
+    tl = torch.empty((2,), dtype=torch.int32, device=meta)
+
+    with pytest.raises(ValueError, match="num_pages is required when combining sparse"):
+        trellis_attention_decode(
+            q,
+            pool,
+            pt,
+            None,
+            block_indices=bi,
+            num_blocks=nb,
+            tail_key=tk,
+            tail_value=tv,
+            tail_len=tl,
+        )
+
+    with pytest.raises(ValueError, match="num_pages is required when combining sparse"):
+        trellis_kv_attention_reference(
+            q,
+            pool,
+            pt,
+            None,
+            block_indices=bi,
+            num_blocks=nb,
+            tail_key=tk,
+            tail_value=tv,
+            tail_len=tl,
+        )
+
+    out, lse = trellis_attention_decode(
+        q,
+        pool,
+        pt,
+        np,
+        block_indices=bi,
+        num_blocks=nb,
+        tail_key=tk,
+        tail_value=tv,
+        tail_len=tl,
+        return_lse=True,
+    )
+    assert out.device.type == "meta"
+    assert out.shape == q.shape
+    assert out.dtype is q.dtype
+    assert lse.shape == (2, 4, 8)
+    assert lse.dtype is torch.float32
+
+    out_cap = trellis_attention_decode(q, pool, pt, np, block_indices=bi, num_blocks=nb)
+    assert out_cap.device.type == "meta"
+    assert out_cap.shape == q.shape
+
+
+def _build_sparse_tail_routes(
+    *,
+    batch: int,
+    kv_heads: int,
+    seq_q: int,
+    fb0: int,
+    tail_blks_max: int,
+    per_query: bool,
+    per_head: bool,
+    dev: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build unsorted sparse routes mixing frozen, selected tail, duplicate, and OOB block IDs."""
+    max_blocks = 14
+    last_tb = max(0, tail_blks_max - 1)
+    # Include blocks on both sides of the 32-block bitmask word boundary (25 & 33 when cap=160)
+    # while leaving block 32 unselected to validate the pre-loop funnel-shift straddle.
+    row0 = torch.tensor(
+        [
+            fb0 + 2,
+            1,
+            fb0 + 0,
+            fb0 + last_tb,
+            0,
+            fb0 + 2,
+            -1,
+            fb0 + tail_blks_max + 9,
+            2,
+            fb0 + 3,
+            fb0 + min(25, last_tb),
+            fb0 + min(33, last_tb),
+        ],
+        dtype=torch.int32,
+        device=dev,
+    )
+    row1 = torch.tensor(
+        [
+            last_tb,
+            0,
+            2,
+            2,
+            -3,
+            tail_blks_max + 5,
+            1,
+            3,
+            0,
+            -1,
+            min(25, last_tb),
+            min(33, last_tb),
+        ],
+        dtype=torch.int32,
+        device=dev,
+    )
+    n_row = row0.numel()
+    if per_query:
+        shape = (batch, seq_q, kv_heads, max_blocks) if per_head else (batch, seq_q, max_blocks)
+        bi = torch.full(shape, -1, dtype=torch.int32, device=dev)
+        for qi in range(seq_q):
+            r0, r1 = row0.roll(qi), row1.roll(qi)
+            if per_head:
+                bi[0, qi, 0, :n_row], bi[0, qi, 1, :n_row] = r0, r0.flip(0)
+                bi[1, qi, 0, :n_row], bi[1, qi, 1, :n_row] = r1, r1.flip(0)
+            else:
+                bi[0, qi, :n_row], bi[1, qi, :n_row] = r0, r1
+        nb = torch.full((batch, seq_q), n_row, dtype=torch.int32, device=dev)
+        if seq_q >= 2:
+            nb[1, 0] = 0
+        return bi, nb
+
+    shape = (batch, kv_heads, max_blocks) if per_head else (batch, max_blocks)
+    bi = torch.full(shape, -1, dtype=torch.int32, device=dev)
+    if per_head:
+        bi[0, 0, :n_row], bi[0, 1, :n_row] = row0, row0.flip(0)
+        bi[1, 0, :n_row], bi[1, 1, :n_row] = row1, row1.flip(0)
+    else:
+        bi[0, :n_row], bi[1, :n_row] = row0, row1
+    return bi, torch.tensor([n_row, n_row - 1], dtype=torch.int32, device=dev)
+
+
+def _flat_textbook_qsa_oracle(
+    q: torch.Tensor,
+    pool: TrellisKVPagePool,
+    tk: torch.Tensor,
+    tv: torch.Tensor,
+    block_indices: torch.Tensor,
+    num_blocks: torch.Tensor,
+    *,
+    active_pages: int,
+    active_tail: int,
+    q_off: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Flat FP32 textbook QSA oracle over concatenated dequantized frozen pages + BF16 tail."""
+    dev = q.device
+    batch, seq_q, q_heads, head_dim = q.shape
+    kv_heads = int(pool.kv_heads)
+    gqa = q_heads // kv_heads
+    frozen_tokens = active_pages * int(pool.page_tokens)
+    total_tokens = frozen_tokens + active_tail
+
+    k_pool_f, v_pool_f = _decode_trellis_pool_ref(pool)
+    k_frz = k_pool_f[:active_pages].permute(1, 0, 2, 3).reshape(kv_heads, frozen_tokens, head_dim)
+    v_frz = v_pool_f[:active_pages].permute(1, 0, 2, 3).reshape(kv_heads, frozen_tokens, head_dim)
+    k_flat = torch.cat((k_frz, tk[0, :active_tail].transpose(0, 1).to(torch.float32)), dim=1)
+    v_flat = torch.cat((v_frz, tv[0, :active_tail].transpose(0, 1).to(torch.float32)), dim=1)
+    scale = head_dim**-0.5
+
+    ref_out = torch.zeros((batch, seq_q, q_heads, head_dim), dtype=torch.float32, device=dev)
+    ref_lse = torch.full((batch, seq_q, q_heads), -float("inf"), dtype=torch.float32, device=dev)
+    pos_flat = torch.arange(total_tokens, device=dev, dtype=torch.int64)
+    blk_flat = pos_flat // _SPARSE_BLOCK_TOKENS
+    for qi in range(seq_q):
+        p_q = q_off + qi
+        open_start = ((p_q + 1) // _SPARSE_BLOCK_TOKENS) * _SPARSE_BLOCK_TOKENS
+        nb_i = int(num_blocks[0, qi].item())
+        sel_blks = block_indices[0, qi, :nb_i].to(torch.int64)
+        in_sel = (blk_flat[:, None] == sel_blks[None, :]).any(dim=-1)
+        tok_vis = (pos_flat <= p_q) & (in_sel | (pos_flat >= open_start))
+        for h_kv in range(kv_heads):
+            q_g = q[0, qi, h_kv * gqa : (h_kv + 1) * gqa].to(torch.float32)
+            sc = ((q_g @ k_flat[h_kv].T) * scale).masked_fill(~tok_vis[None, :], -float("inf"))
+            m = sc.amax(dim=-1)
+            ex = torch.exp(sc - m[:, None]).masked_fill(~tok_vis[None, :], 0.0)
+            den = ex.sum(dim=-1)
+            ref_out[0, qi, h_kv * gqa : (h_kv + 1) * gqa] = (ex @ v_flat[h_kv]) / den[:, None]
+            ref_lse[0, qi, h_kv * gqa : (h_kv + 1) * gqa] = m + torch.log(den)
+    return ref_out.to(q.dtype), ref_lse
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize(
+    ("head_dim", "page_tokens", "seq_q", "per_query", "per_head", "use_pt", "tail_cap", "causal"),
+    [
+        (128, 64, 1, False, False, True, 64, True),
+        (256, 64, 1, True, False, True, 64, True),
+        (256, 64, 4, True, False, True, 64, True),
+        (128, 16, 4, True, True, False, 64, True),
+        (256, 64, 20, True, False, True, 64, True),
+        (128, 64, 4, True, True, True, 160, True),
+        (256, 64, 4, True, False, True, 160, False),
+        (128, 64, 4, False, True, True, 3, True),
+    ],
+)
+def test_trellis_sparse_tail_exact_parity(
+    head_dim: int,
+    page_tokens: int,
+    seq_q: int,
+    per_query: bool,
+    per_head: bool,
+    use_pt: bool,
+    tail_cap: int,
+    causal: bool,
+) -> None:
+    """Verify exact sparse-tail parity, frozen-page capping, unsorted/dup routes, and open tail."""
+    dev = torch.device("cuda")
+    torch.manual_seed(9800 + head_dim + seq_q + tail_cap)
+    batch, kv_heads, gqa, pool_pages = 2, 2, 4, 8
+    q_heads = kv_heads * gqa
+    blks4_per_page = page_tokens // _SPARSE_BLOCK_TOKENS
+
+    pool = TrellisKVPagePool.empty(
+        pool_pages, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw, v_raw = _make_structured_kv(
+        pool_pages, kv_heads, page_tokens, head_dim, device=dev, dtype=torch.bfloat16, seed=9801
+    )
+    # Poison unfrozen pool pages (>= 3) with huge values so any missed frozen-page cap blows up.
+    k_raw[3:] = k_raw[3:] * 25.0 + 10.0
+    v_raw[3:] = -50.0
+    freeze_trellis_kv_pages_(
+        k_raw, v_raw, pool, torch.arange(pool_pages, dtype=torch.int32, device=dev)
+    )
+    pt = (
+        torch.arange(pool_pages, dtype=torch.int32, device=dev)
+        .unsqueeze(0)
+        .expand(batch, -1)
+        .contiguous()
+        if use_pt
+        else None
+    )
+    np = torch.tensor([3, 0], dtype=torch.int32, device=dev)
+    q = _make_peaky_query(k_raw[:3], batch, q_heads, seq_q, seed=9802)
+
+    tk = torch.randn((batch, tail_cap, kv_heads, head_dim), device=dev, dtype=torch.bfloat16) * 0.4
+    tv = torch.randn((batch, tail_cap, kv_heads, head_dim), device=dev, dtype=torch.bfloat16) * 0.4
+    if tail_cap >= 8:
+        tk[0, 4:8], tv[0, 4:8] = 20.0, -40.0
+        if tail_cap >= 136:
+            # Poison unselected tail block 32 (word 1, bit 0) right at the funnel-shift boundary.
+            tk[0, 128:132], tv[0, 128:132] = 20.0, -40.0
+        tl0 = min(
+            tail_cap,
+            (min(tail_cap, max(seq_q + 4, tail_cap - 5)) // 4) * 4 + min(3, tail_cap % 4 or 3),
+        )
+        tl1 = (min(tail_cap, max(seq_q + 4, tail_cap - 8)) // 4) * 4
+    else:
+        tl0, tl1 = min(tail_cap, max(seq_q, tail_cap - 1)), min(tail_cap, max(seq_q + 2, 1))
+    tl = torch.tensor([tl0, tl1], dtype=torch.int32, device=dev)
+
+    bi, nb = _build_sparse_tail_routes(
+        batch=batch,
+        kv_heads=kv_heads,
+        seq_q=seq_q,
+        fb0=3 * blks4_per_page,
+        tail_blks_max=max(1, tail_cap // 4),
+        per_query=per_query,
+        per_head=per_head,
+        dev=dev,
+    )
+    sinks = torch.linspace(-0.8, 0.4, q_heads, dtype=torch.float32, device=dev)
+    gate = torch.randn((batch, seq_q, q_heads, 1), dtype=torch.bfloat16, device=dev)
+    win_left = 96 if causal else None
+    win_right = None if causal else 200
+
+    with torch.inference_mode():
+        out, lse = trellis_attention_decode(
+            q,
+            pool,
+            pt,
+            np,
+            block_indices=bi,
+            num_blocks=nb,
+            tail_key=tk,
+            tail_value=tv,
+            tail_len=tl,
+            sinks=sinks,
+            attn_gate=gate,
+            is_causal=causal,
+            window_left=win_left,
+            window_right=win_right,
+            return_lse=True,
+        )
+        ref, rlse = trellis_kv_attention_reference(
+            q,
+            pool,
+            pt,
+            np,
+            block_indices=bi,
+            num_blocks=nb,
+            tail_key=tk,
+            tail_value=tv,
+            tail_len=tl,
+            sinks=sinks,
+            attn_gate=gate,
+            is_causal=causal,
+            window_left=win_left,
+            window_right=win_right,
+        )
+    _assert_sparse_parity(out, lse, ref, rlse)
+
+    if tail_cap == 64 and seq_q == 4 and per_query and not per_head:
+        # Also verify sparse + num_pages WITHOUT a live tail still caps frozen pages at num_pages.
+        with torch.inference_mode():
+            out_notail, lse_notail = trellis_attention_decode(
+                q,
+                pool,
+                pt,
+                np,
+                block_indices=bi,
+                num_blocks=nb,
+                sinks=sinks,
+                return_lse=True,
+            )
+            ref_notail, rlse_notail = trellis_kv_attention_reference(
+                q,
+                pool,
+                pt,
+                np,
+                block_indices=bi,
+                num_blocks=nb,
+                sinks=sinks,
+            )
+        _assert_sparse_parity(out_notail, lse_notail, ref_notail, rlse_notail)
+
+        bi_zero = torch.empty((batch, seq_q, 0), dtype=torch.int32, device=dev)
+        nb_zero = torch.zeros((batch, seq_q), dtype=torch.int32, device=dev)
+        with torch.inference_mode():
+            out_z, lse_z = trellis_attention_decode(
+                q,
+                pool,
+                pt,
+                np,
+                block_indices=bi_zero,
+                num_blocks=nb_zero,
+                tail_key=tk,
+                tail_value=tv,
+                tail_len=tl,
+                sinks=sinks,
+                is_causal=True,
+                return_lse=True,
+            )
+            ref_z, rlse_z = trellis_kv_attention_reference(
+                q,
+                pool,
+                pt,
+                np,
+                block_indices=bi_zero,
+                num_blocks=nb_zero,
+                tail_key=tk,
+                tail_value=tv,
+                tail_len=tl,
+                sinks=sinks,
+                is_causal=True,
+            )
+        _assert_sparse_parity(out_z, lse_z, ref_z, rlse_z)
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize(
+    ("seq_q", "active_tail", "commit"),
+    [(1, 39, True), (4, 39, False), (4, 36, False)],
+)
+def test_trellis_sparse_tail_end_to_end_textbook_qsa(
+    seq_q: int, active_tail: int, commit: bool
+) -> None:
+    """Prove update_sparse_indexer_keys_ + sparse_indexer_topk + sparse tail == textbook QSA."""
+    dev = torch.device("cuda")
+    torch.manual_seed(9850 + seq_q * 10 + active_tail)
+    batch, kv_heads, gqa, head_dim = 1, 2, 4, 128
+    q_heads = kv_heads * gqa
+    page_tokens, active_pages, pool_pages = 64, 3, 4
+    frozen_tokens = active_pages * page_tokens
+    total_tokens = frozen_tokens + active_tail
+    top_k, idx_heads, idx_dim, rope_dim = 12, 4, 64, 32
+
+    pool = TrellisKVPagePool.empty(
+        pool_pages, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw, v_raw = _make_structured_kv(
+        pool_pages, kv_heads, page_tokens, head_dim, device=dev, dtype=torch.bfloat16, seed=9851
+    )
+    k_raw[active_pages:], v_raw[active_pages:] = 15.0, -30.0
+    freeze_trellis_kv_pages_(
+        k_raw, v_raw, pool, torch.arange(pool_pages, dtype=torch.int32, device=dev)
+    )
+    pt = torch.arange(pool_pages, dtype=torch.int32, device=dev).unsqueeze(0).contiguous()
+    np = torch.tensor([active_pages], dtype=torch.int32, device=dev)
+    tk = torch.randn((batch, 64, kv_heads, head_dim), device=dev, dtype=torch.bfloat16) * 0.5
+    tv = torch.randn((batch, 64, kv_heads, head_dim), device=dev, dtype=torch.bfloat16) * 0.5
+    tl = torch.tensor([active_tail], dtype=torch.int32, device=dev)
+
+    # Populate SparseIndexerKeyCache across frozen + tail tokens (with commit=False MTP draft).
+    k_idx_all = torch.randn((batch, total_tokens, idx_dim), device=dev, dtype=torch.bfloat16) * 0.6
+    k_idx_all[:, frozen_tokens : frozen_tokens + 4] *= 3.0
+    k_idx_all[:, frozen_tokens + 16 : frozen_tokens + 20] *= 3.0
+    cos = (
+        torch.cos(torch.linspace(0.0, 2.0, total_tokens * rope_dim, device=dev))
+        .view(batch, total_tokens, rope_dim)
+        .to(torch.bfloat16)
+    )
+    sin = (
+        torch.sin(torch.linspace(0.0, 2.0, total_tokens * rope_dim, device=dev))
+        .view(batch, total_tokens, rope_dim)
+        .to(torch.bfloat16)
+    )
+    cache = SparseIndexerKeyCache.empty(
+        batch,
+        max_blocks=128,
+        head_dim=idx_dim,
+        k_group=4,
+        rope_dim=rope_dim,
+        dtype=torch.bfloat16,
+        device=dev,
+    )
+    committed_len = total_tokens if commit else (total_tokens - seq_q)
+    with torch.inference_mode():
+        num_blks_c = update_sparse_indexer_keys_(
+            k_idx_all[:, :committed_len],
+            cache,
+            cos=cos[:, :committed_len],
+            sin=sin[:, :committed_len],
+            commit=True,
+        )
+        if not commit:
+            num_blks_c = update_sparse_indexer_keys_(
+                k_idx_all[:, committed_len:],
+                cache,
+                cos=cos[:, committed_len:],
+                sin=sin[:, committed_len:],
+                commit=False,
+            )
+
+        q_idx = torch.randn((batch, seq_q, idx_heads, idx_dim), device=dev, dtype=torch.bfloat16)
+        q_off = total_tokens - seq_q
+        block_indices, num_blocks = sparse_indexer_topk(
+            q_idx,
+            cache.pooled_keys,
+            top_k,
+            k_group=4,
+            is_causal=True,
+            query_offset=q_off,
+            num_key_blocks=num_blks_c,
+            key_scales=cache.key_scales,
+        )
+        q = _make_peaky_query(k_raw[:active_pages], batch, q_heads, seq_q, seed=9852)
+        out_exact, lse_exact = trellis_attention_decode(
+            q,
+            pool,
+            pt,
+            np,
+            block_indices=block_indices,
+            num_blocks=num_blocks,
+            tail_key=tk,
+            tail_value=tv,
+            tail_len=tl,
+            is_causal=True,
+            return_lse=True,
+        )
+
+    ref_out, ref_lse = _flat_textbook_qsa_oracle(
+        q,
+        pool,
+        tk,
+        tv,
+        block_indices,
+        num_blocks,
+        active_pages=active_pages,
+        active_tail=active_tail,
+        q_off=q_off,
+    )
+    _assert_sparse_parity(out_exact, lse_exact, ref_out, ref_lse)
+
+    # Confirm top-k mixed frozen blocks, selected tail blocks, and excluded complete tail blocks.
+    frozen_blocks = active_pages * (page_tokens // _SPARSE_BLOCK_TOKENS)
+    total_tail_blks = active_tail // _SPARSE_BLOCK_TOKENS
+    last_sel = block_indices[0, -1, : int(num_blocks[0, -1].item())]
+    assert bool((last_sel < frozen_blocks).any().item())
+    in_tail = (last_sel >= frozen_blocks) & (last_sel < frozen_blocks + total_tail_blks)
+    assert 0 < int(in_tail.sum().item()) < total_tail_blks
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+def test_trellis_sparse_tail_opcheck_compile_and_graph() -> None:
+    """Verify opcheck, fullgraph dynamic torch.compile, and graph replay for sparse + live tail."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9880)
+    batch, kv_heads, gqa, head_dim, pool_pages = 2, 2, 4, 128, 8
+    q_heads = kv_heads * gqa
+    pool = TrellisKVPagePool.empty(
+        pool_pages, kv_heads, head_dim, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw, v_raw = _make_structured_kv(
+        pool_pages, kv_heads, 64, head_dim, device=dev, dtype=torch.bfloat16, seed=9881
+    )
+    freeze_trellis_kv_pages_(
+        k_raw, v_raw, pool, torch.arange(pool_pages, dtype=torch.int32, device=dev)
+    )
+    pt = torch.arange(pool_pages, dtype=torch.int32, device=dev).unsqueeze(0).expand(batch, -1)
+    pt = pt.contiguous()
+    np = torch.tensor([3, 2], dtype=torch.int32, device=dev)
+    tk = torch.randn((batch, 64, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+    tv = torch.randn((batch, 64, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+    tl = torch.tensor([27, 19], dtype=torch.int32, device=dev)
+    q4 = _make_peaky_query(k_raw[:3], batch, q_heads, 4, seed=9882)
+    bi4 = torch.randint(0, 60, (batch, 4, 16), dtype=torch.int32, device=dev)
+    nb4 = torch.full((batch, 4), 14, dtype=torch.int32, device=dev)
+
+    with torch.inference_mode():
+        res_op = torch.library.opcheck(
+            torch.ops.piper_kernels.trellis_attention_decode.default,
+            (
+                q4,
+                *pool.buffers(),
+                pt,
+                np,
+                bi4,
+                nb4,
+                tk,
+                tv,
+                tl,
+                None,
+                None,
+                True,
+                0,
+                -1,
+                -1,
+                None,
+                -1,
+                None,
+                0,
+                None,
+            ),
+            test_utils=_OPCHECK_UTILS,
+        )
+        assert set(res_op.values()) == {"SUCCESS"}
+
+        counter = CompileCounterWithBackend("inductor")
+
+        @torch.compile(backend=counter, fullgraph=True, dynamic=True)
+        def _compiled_sparse_tail(
+            q_in: torch.Tensor, bi_in: torch.Tensor, nb_in: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return trellis_attention_decode(
+                q_in,
+                pool,
+                pt,
+                np,
+                block_indices=bi_in,
+                num_blocks=nb_in,
+                tail_key=tk,
+                tail_value=tv,
+                tail_len=tl,
+                is_causal=True,
+                return_lse=True,
+            )
+
+        for seq_q_c in (3, 4, 6):
+            qc = _make_peaky_query(k_raw[:3], batch, q_heads, seq_q_c, seed=9885 + seq_q_c)
+            bic = torch.randint(0, 60, (batch, seq_q_c, 16), dtype=torch.int32, device=dev)
+            nbc = torch.full((batch, seq_q_c), 12, dtype=torch.int32, device=dev)
+            out_c, lse_c = _compiled_sparse_tail(qc, bic, nbc)
+            ref_c, rlse_c = trellis_kv_attention_reference(
+                qc,
+                pool,
+                pt,
+                np,
+                block_indices=bic,
+                num_blocks=nbc,
+                tail_key=tk,
+                tail_value=tv,
+                tail_len=tl,
+                is_causal=True,
+            )
+            _assert_sparse_parity(out_c, lse_c, ref_c, rlse_c)
+        assert counter.frame_count == 1
+
+        # CUDA/HIP Graph capture + multi-step replay mutating num_pages, tail_len, routes.
+        np_g = np.clone()
+        tl_g = tl.clone()
+        bi_g = bi4.clone()
+        nb_g = nb4.clone()
+        out_g = torch.empty_like(q4)
+        lse_g = torch.empty((batch, 4, q_heads), dtype=torch.float32, device=dev)
+
+        for _ in range(2):
+            trellis_attention_decode(
+                q4,
+                pool,
+                pt,
+                np_g,
+                block_indices=bi_g,
+                num_blocks=nb_g,
+                tail_key=tk,
+                tail_value=tv,
+                tail_len=tl_g,
+                is_causal=True,
+                return_lse=True,
+            )
+        torch.cuda.synchronize(dev)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            o_cap, l_cap = trellis_attention_decode(
+                q4,
+                pool,
+                pt,
+                np_g,
+                block_indices=bi_g,
+                num_blocks=nb_g,
+                tail_key=tk,
+                tail_value=tv,
+                tail_len=tl_g,
+                is_causal=True,
+                return_lse=True,
+            )
+            out_g.copy_(o_cap)
+            lse_g.copy_(l_cap)
+
+        for np_step, tl_step, nb_step in (
+            ([3, 2], [27, 19], 14),
+            ([5, 0], [15, 36], 10),
+            ([4, 6], [0, 7], 16),
+            ([2, 3], [0, 0], 12),
+        ):
+            np_g.copy_(torch.tensor(np_step, dtype=torch.int32, device=dev))
+            tl_g.copy_(torch.tensor(tl_step, dtype=torch.int32, device=dev))
+            bi_g.copy_(torch.randint(0, 100, bi_g.shape, dtype=torch.int32, device=dev))
+            nb_g.fill_(nb_step)
+            graph.replay()
+            torch.cuda.synchronize(dev)
+            ref_g, rlse_g = trellis_kv_attention_reference(
+                q4,
+                pool,
+                pt,
+                np_g,
+                block_indices=bi_g,
+                num_blocks=nb_g,
+                tail_key=tk,
+                tail_value=tv,
+                tail_len=tl_g,
+                is_causal=True,
+            )
+            _assert_sparse_parity(out_g, lse_g, ref_g, rlse_g)

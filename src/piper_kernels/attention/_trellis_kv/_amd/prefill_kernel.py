@@ -32,6 +32,7 @@ from .attention_helpers import (
     _online_softmax_update,
     _pack_f32x2,
     _pack_u32x2,
+    _resolve_eff_max_pages,
     _resolve_tile_tokens_rdna4,
     _scale_mask_8_vopd,
     _sched_barrier,
@@ -380,6 +381,7 @@ def _trellis_prefill_m1_rdna4_kernel(
     SPARSE_GROUP_Q: gl.constexpr = 1,
     IS_FALLBACK_M0: gl.constexpr = False,
     FALLBACK_M_PAD: gl.constexpr = 1,
+    HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
     """RDNA4 cooperative multi-warp prefill kernel (BLOCK_M = 64 / 128 / 256)."""
     HAS_WINDOW: gl.constexpr = (not IS_SPARSE_BLK4) and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
@@ -574,8 +576,11 @@ def _trellis_prefill_m1_rdna4_kernel(
         * MASK_WORDS
     )
 
+    eff_max_pages = _resolve_eff_max_pages(
+        num_pages_ptr, b, max_pages, IS_SPARSE_BLK4, HAS_FROZEN_PAGE_CAP
+    )
     blk_lim = gl.maximum(active_items - 1, 0)
-    pg_lim = gl.maximum(max_pages - 1, 0)
+    pg_lim = gl.maximum(eff_max_pages - 1, 0)
     if FAST_PREFETCH:
         if t_start < t_end:
             in_blks, raw_blk4, raw_um = _prefetch_sparse_bt_um(
@@ -583,7 +588,7 @@ def _trellis_prefill_m1_rdna4_kernel(
                 HAS_UNION_MASK, MASK_WORDS,
             )  # fmt: skip
             blk_nn, lp_ok, raw_page = _prefetch_sparse_pt(
-                in_blks, raw_blk4, max_pages, pg_lim, pt_row, pt_sp, LOG2_B4
+                in_blks, raw_blk4, eff_max_pages, pg_lim, pt_row, pt_sp, LOG2_B4
             )
             tok_valid = lp_ok & (raw_page >= 0) & (raw_page < num_pool_pages)
             page_id = gl.where(tok_valid, raw_page, 0)
@@ -601,7 +606,7 @@ def _trellis_prefill_m1_rdna4_kernel(
     for tile_idx in range(t_start, t_end):
         if not FAST_PREFETCH:
             tok_valid, page_id, tok_in_page, raw_um = _resolve_tile_tokens_rdna4(
-                tile_idx, w_tok, lane16, active_items, max_pages, num_pool_pages,
+                tile_idx, w_tok, lane16, active_items, eff_max_pages, num_pool_pages,
                 bt_row, pt_row, pt_sp, um_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
                 IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
                 HAS_UNION_MASK, MASK_WORDS, PAGE_TOK, LOG2_PT, LOG2_B4, BLKS4_PER_PAGE,
@@ -859,7 +864,7 @@ def _trellis_prefill_m1_rdna4_kernel(
                     _barrier_signal()
             if FAST_PREFETCH and (kp == PREF_PT_KP):
                 blk_nn, lp_ok, raw_page = _prefetch_sparse_pt(
-                    in_blks, raw_blk4, max_pages, pg_lim, pt_row, pt_sp, LOG2_B4
+                    in_blks, raw_blk4, eff_max_pages, pg_lim, pt_row, pt_sp, LOG2_B4
                 )
             pv0 = uint8_int8_wmma(p_u64_2, v2a, pv0, 0, biased_init=False)
             pv1 = uint8_int8_wmma(p_u64_2, v2b, pv1, 1, biased_init=False)

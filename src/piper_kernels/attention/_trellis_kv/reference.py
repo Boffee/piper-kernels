@@ -121,7 +121,7 @@ def _gather_sparse_blocks(  # noqa: PLR0913
             valid_blk = torch.zeros_like(blk_ids, dtype=torch.bool)
     else:
         phys_p = blk_ids // blks4_per_page
-        valid_blk = (blk_ids >= 0) & (phys_p < num_pool_pages)
+        valid_blk = (blk_ids >= 0) & (phys_p < min(max_pages, num_pool_pages))
     safe_p = torch.where(valid_blk, phys_p, 0)
     b4_in_p = torch.where(valid_blk, blk_ids % blks4_per_page, 0)
     sub_offs = torch.arange(TRELLIS_KV_SPARSE_BLOCK_TOKENS, device=dev, dtype=torch.int64)
@@ -194,6 +194,47 @@ def _window_mask_exact(
     return ok
 
 
+def _sparse_tail_block_mask(
+    active_tail: int,
+    seq_q: int,
+    q_offsets: range | int,
+    row_blks: torch.Tensor,
+    *,
+    frozen_blocks: int,
+    eff_wr: int | None,
+    dev: torch.device,
+) -> torch.Tensor:
+    """Return bool mask over tail tokens ``0..active_tail-1`` under exact 4-token sparse tail."""
+    t_idx = torch.arange(active_tail, device=dev, dtype=torch.int64)
+    tail_blk_ids = frozen_blocks + (t_idx // TRELLIS_KV_SPARSE_BLOCK_TOKENS)
+    if row_blks.numel() > 0:
+        in_sel = (tail_blk_ids[:, None] == row_blks.to(torch.int64)[None, :]).any(dim=-1)
+    else:
+        in_sel = torch.zeros((active_tail,), dtype=torch.bool, device=dev)
+
+    q_list = (q_offsets,) if isinstance(q_offsets, int) else tuple(q_offsets)
+    open_starts = [
+        (
+            max(
+                0,
+                (
+                    min((active_tail - seq_q) + qi + eff_wr, active_tail - 1)
+                    if eff_wr is not None
+                    else (active_tail - 1)
+                )
+                + 1,
+            )
+            // TRELLIS_KV_SPARSE_BLOCK_TOKENS
+        )
+        * TRELLIS_KV_SPARSE_BLOCK_TOKENS
+        for qi in q_list
+    ]
+    if isinstance(q_offsets, int):
+        return in_sel | (t_idx >= open_starts[0])
+    open_t = torch.tensor(open_starts, dtype=torch.int64, device=dev)[:, None]
+    return in_sel[None, :] | (t_idx[None, :] >= open_t)
+
+
 def _apply_sink_to_lse(
     o_grp: torch.Tensor,
     lse_grp: torch.Tensor,
@@ -239,9 +280,15 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
     optional ``tail_key`` / ``tail_value`` ``[B, T, Hkv, D]``. Supports dense paged decode,
     4-token micro-block sparse decode (physical or logical via ``page_table``, shared
     ``[B, K]`` / ``[B, Hkv, K]`` or per-query ``[B, Q, K]`` / ``[B, Q, Hkv, K]`` with optional
-    logical-position ``query_offset`` causal/window masking), causal/sliding windows, and
-    learned attention ``sinks``.
+    logical-position ``query_offset`` causal/window masking and exact 4-token sparse tail
+    masking + open-group tail whenever a live tail is passed in sparse mode), causal/sliding
+    windows, and learned attention ``sinks``.
     """
+    has_any_tail = tail_key is not None or tail_value is not None or tail_len is not None
+    if block_indices is not None and has_any_tail and num_pages is None:
+        raise ValueError(
+            "num_pages is required when combining sparse block_indices with a live tail"
+        )
     dev = query.device
     batch, seq_q, q_heads, head_dim = query.shape
     kv_heads = int(pool.kv_heads)
@@ -278,6 +325,10 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
             if has_tail and tail_len is not None
             else 0
         )
+        active_pages_b = (
+            max(0, min(int(num_pages[b].item()), max_pages)) if num_pages is not None else max_pages
+        )
+        frozen_blocks_b = active_pages_b * blks4_per_page
         b_q_off: int | None = None
         if query_offset is not None:
             b_q_off = (
@@ -316,7 +367,7 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                             h_kv=h_kv,
                             head_dim=head_dim,
                             num_pool_pages=num_pool_pages,
-                            max_pages=max_pages,
+                            max_pages=active_pages_b,
                             blks4_per_page=blks4_per_page,
                             dev=dev,
                         )
@@ -332,6 +383,14 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                         t_idx = torch.arange(active_tail, device=dev, dtype=torch.int64)
                         tail_ok = _window_mask_exact(
                             t_idx, active_tail - seq_q, q_i, window_left, eff_wr
+                        ) & _sparse_tail_block_mask(
+                            active_tail,
+                            seq_q,
+                            q_i,
+                            row_blks,
+                            frozen_blocks=frozen_blocks_b,
+                            eff_wr=eff_wr,
+                            dev=dev,
                         )
                         k_parts.append(tail_key[b, :active_tail, h_kv].to(torch.float32))
                         v_parts.append(tail_value[b, :active_tail, h_kv].to(torch.float32))
@@ -376,6 +435,7 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
             v_parts = []
             valid_parts = []
             sparse_tok_pos: torch.Tensor | None = None
+            shared_row_blks: torch.Tensor | None = None
 
             if is_sparse:
                 assert block_indices is not None
@@ -387,6 +447,7 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                     if sparse_per_head
                     else block_indices[b, :active_blks]
                 )
+                shared_row_blks = row_blks
                 if active_blks > 0:
                     k_sel, v_sel, v_mask, sparse_tok_pos = _gather_sparse_blocks(
                         k_pool,
@@ -397,7 +458,7 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                         h_kv=h_kv,
                         head_dim=head_dim,
                         num_pool_pages=num_pool_pages,
-                        max_pages=max_pages,
+                        max_pages=active_pages_b,
                         blks4_per_page=blks4_per_page,
                         dev=dev,
                     )
@@ -460,9 +521,18 @@ def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
                     )
                     mask[:, :, :frozen_tokens] = mask[:, :, :frozen_tokens] & sp_ok[None, :, :]
                 if active_tail > 0:
+                    assert shared_row_blks is not None
                     tail_pos = torch.arange(active_tail, device=dev, dtype=torch.int64)
                     tail_ok = _window_mask_exact(
                         tail_pos, active_tail - seq_q, range(seq_q), window_left, eff_wr
+                    ) & _sparse_tail_block_mask(
+                        active_tail,
+                        seq_q,
+                        range(seq_q),
+                        shared_row_blks,
+                        frozen_blocks=frozen_blocks_b,
+                        eff_wr=eff_wr,
+                        dev=dev,
                     )
                     mask[:, :, frozen_tokens:] = mask[:, :, frozen_tokens:] & tail_ok[None, :, :]
             else:
