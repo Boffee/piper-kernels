@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
@@ -25,6 +26,29 @@ class MoERouterM1Schedule:
     num_warps: int
     num_stages: int
     piggyback_single_sg: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MoERouterSmallBatchSchedule:
+    """Resolved 2-stage Split-K ``M >= 2`` MoE router Stage-1 launch configuration."""
+
+    mode: Literal["tc", "simt"]
+    block_m: int
+    block_n: int
+    block_k: int
+    split_k: int
+    num_warps: int
+    num_stages: int
+
+
+@dataclass(frozen=True, slots=True)
+class MoERouterTopKSchedule:
+    """Resolved register-resident Stage-2 scoring and ``tl.topk`` launch configuration."""
+
+    block_e: int
+    block_k: int
+    block_s: int
+    num_warps: int
 
 
 def _select_hip_grid(
@@ -149,7 +173,104 @@ def select_moe_router_m1_schedule(
     )
 
 
+def select_moe_router_small_batch_schedule(
+    target: AcceleratorTarget,
+    *,
+    num_sms: int,
+    rows: int,
+    num_experts: int,
+    hidden_size: int,
+    use_tc: bool,
+    num_shared_gates: int,
+) -> MoERouterSmallBatchSchedule:
+    """Select per-target Stage-1 Split-K TC/WMMA or SIMT schedule for ``M >= 2``."""
+    is_hip = target.is_amd_hip
+    if use_tc:
+        block_m = 16
+        block_k = 64 if (is_hip or hidden_size < 512) else 128
+        if is_hip:
+            block_n = 32 if num_experts >= 512 else 16
+            target_ctas = (num_sms if num_sms > 0 else 32) * 4
+        else:
+            # Keep E=256, H<=2048 at 1 wave on SM12x (9*16=144 CTAs) while giving
+            # wide-H (4096/7168) and smaller E (128/160) finer N parallelism.
+            block_n = (
+                32 if (num_experts >= 256 and (hidden_size <= 2048 or num_experts >= 512)) else 16
+            )
+            eff_sms = num_sms if num_sms > 0 else (170 if target.is_sm12x else 80)
+            target_ctas = eff_sms * 2
+        total_k_tiles = max(1, (hidden_size + block_k - 1) // block_k)
+        num_n_tiles = (num_experts + block_n - 1) // block_n + (
+            (num_shared_gates + block_n - 1) // block_n if num_shared_gates > 0 else 0
+        )
+        num_m_tiles = (rows + block_m - 1) // block_m
+        base_ctas = max(1, num_n_tiles * num_m_tiles)
+        max_sk = 8 if (is_hip or rows > 32) else 16
+        raw_sk = max(1, (target_ctas + base_ctas - 1) // base_ctas)
+        split_k = _floor_pow2(min(max_sk, raw_sk, total_k_tiles))
+        num_stages = 1 if (is_hip or total_k_tiles <= split_k) else 2
+        return MoERouterSmallBatchSchedule(
+            mode="tc",
+            block_m=block_m,
+            block_n=block_n,
+            block_k=block_k,
+            split_k=split_k,
+            num_warps=4,
+            num_stages=num_stages,
+        )
+
+    block_m = min(16, max(2, _next_pow2(rows)))
+    max_block_k = 512 if is_hip else 256
+    block_k = min(max_block_k, max(64, _next_pow2(hidden_size)))
+    total_k_tiles = max(1, (hidden_size + block_k - 1) // block_k)
+    total_cols = num_experts + num_shared_gates
+    num_m_tiles = (rows + block_m - 1) // block_m
+    base_ctas = max(1, total_cols * num_m_tiles)
+    if is_hip:
+        target_ctas = (num_sms if num_sms > 0 else 32) * 8
+    elif target.is_sm12x:
+        target_ctas = (num_sms if num_sms > 0 else 170) * 6
+    else:
+        target_ctas = (num_sms if num_sms > 0 else 80) * 4
+    max_sk = 8 if (hidden_size >= 4096 and rows <= 16) else (4 if rows <= 16 else 2)
+    raw_sk = max(1, (target_ctas + base_ctas - 1) // base_ctas)
+    split_k = _floor_pow2(min(max_sk, raw_sk, total_k_tiles))
+    num_stages = 1 if (is_hip or total_k_tiles <= split_k) else 2
+    return MoERouterSmallBatchSchedule(
+        mode="simt",
+        block_m=block_m,
+        block_n=1,
+        block_k=block_k,
+        split_k=split_k,
+        num_warps=4,
+        num_stages=num_stages,
+    )
+
+
+def select_moe_router_topk_schedule(
+    num_experts: int,
+    top_k: int,
+    num_shared_experts: int,
+) -> MoERouterTopKSchedule:
+    """Select register-resident Stage-2 scoring and ``tl.topk`` block sizes."""
+    block_e = max(16, _next_pow2(num_experts))
+    # Minimum block_k/block_s=2 avoids size-1 arange/vector edge cases when k == 1.
+    block_k = max(2, _next_pow2(top_k))
+    block_s = max(2, _next_pow2(max(1, num_shared_experts)))
+    num_warps = 8 if block_e >= 2048 else 4
+    return MoERouterTopKSchedule(
+        block_e=block_e,
+        block_k=block_k,
+        block_s=block_s,
+        num_warps=num_warps,
+    )
+
+
 __all__ = [
     "MoERouterM1Schedule",
+    "MoERouterSmallBatchSchedule",
+    "MoERouterTopKSchedule",
     "select_moe_router_m1_schedule",
+    "select_moe_router_small_batch_schedule",
+    "select_moe_router_topk_schedule",
 ]
