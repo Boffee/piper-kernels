@@ -31,9 +31,9 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels.ops import (
-    PreparedInput,
+    PreparedActivation,
     ffn,
-    linear_prepared,
+    linear,
     prepare_input,
 )
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
@@ -91,7 +91,7 @@ def _reference_ffn(  # noqa: PLR0913
         output = F.linear(activated.to(projected.dtype), down_weight, down_bias)
     else:
         prep_in = prepare_input(x, gate_up_weight)
-        projected = linear_prepared(prep_in, gate_up_weight, gate_up_bias)
+        projected = linear(prep_in, gate_up_weight, gate_up_bias)
         prep_act = prepare_input(
             projected,
             down_weight,
@@ -102,7 +102,7 @@ def _reference_ffn(  # noqa: PLR0913
             gate_alpha=gate_alpha,
             up_bias=up_bias,
         )
-        output = linear_prepared(prep_act, down_weight, down_bias)
+        output = linear(prep_act, down_weight, down_bias)
 
     if residual is None:
         return output
@@ -605,7 +605,7 @@ def test_validation_errors_and_no_mutation_on_failure() -> None:
     gu = _make_weight("convrot_int8", 128, 64, dtype=torch.bfloat16, device="cpu", seed=501)
     down = _make_weight("convrot_int8", 32, 64, dtype=torch.bfloat16, device="cpu", seed=502)
 
-    with pytest.raises(TypeError, match="dense tensor input"):
+    with pytest.raises(TypeError, match="dense tensor or PreparedActivation input"):
         ffn(gu, gu, down)
     with pytest.raises(ValueError, match="non-scalar floating-point"):
         ffn(torch.tensor(1.0, dtype=torch.bfloat16), gu, down)
@@ -1458,7 +1458,7 @@ def test_ffn_prepared_input_dense_cpu_matches_direct(activation_fn: str) -> None
     prep = prepare_input(x, gu)
 
     expected = ffn(x, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
-    actual = ffn(x, gu, down, activation_fn=activation_fn, prepared_input=prep)  # type: ignore[arg-type]
+    actual = ffn(prep, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
     assert torch.equal(actual, expected)
 
     expected_res = ffn(
@@ -1470,13 +1470,12 @@ def test_ffn_prepared_input_dense_cpu_matches_direct(activation_fn: str) -> None
         chunk_rows=2,
     )
     actual_res = ffn(
-        x,
+        prep,
         gu,
         down,
         activation_fn=activation_fn,  # type: ignore[arg-type]
         residual=res,
         chunk_rows=2,
-        prepared_input=prep,
     )
     assert torch.equal(actual_res, expected_res)
 
@@ -1512,7 +1511,7 @@ def test_ffn_prepared_input_quantized_gpu_matches_direct(
     with torch.no_grad():
         prep = prepare_input(x, gu)
         expected = ffn(x, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
-        actual = ffn(x, gu, down, activation_fn=activation_fn, prepared_input=prep)  # type: ignore[arg-type]
+        actual = ffn(prep, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
         assert torch.equal(actual, expected)
 
         expected_res = ffn(
@@ -1524,13 +1523,12 @@ def test_ffn_prepared_input_quantized_gpu_matches_direct(
             chunk_rows=2,
         )
         actual_res = ffn(
-            x,
+            prep,
             gu,
             down,
             activation_fn=activation_fn,  # type: ignore[arg-type]
             residual=res,
             chunk_rows=2,
-            prepared_input=prep,
         )
         assert torch.equal(actual_res, expected_res)
 
@@ -1544,14 +1542,14 @@ def test_ffn_prepared_input_dense_autograd_aliasing_meta_and_validation() -> Non
     prep = prepare_input(x, gu)
 
     out_direct = ffn(x, gu, down, chunk_rows=2)
-    out_prep = ffn(x, gu, down, chunk_rows=2, prepared_input=prep)
+    out_prep = ffn(prep, gu, down, chunk_rows=2)
     torch.testing.assert_close(out_prep, out_direct)
     grads_direct = torch.autograd.grad(out_direct.sum(), (x, gu, down), retain_graph=True)
     grads_prep = torch.autograd.grad(out_prep.sum(), (x, gu, down))
     for g_a, g_b in zip(grads_prep, grads_direct, strict=True):
         torch.testing.assert_close(g_a, g_b)
 
-    # Aliasing protection when out overlaps prepared_input storage.
+    # Aliasing protection when out overlaps PreparedActivation storage.
     buf = torch.randn(5, in_features, dtype=torch.bfloat16)
     gu_bf = gu.detach().to(torch.bfloat16)
     down_bf = down.detach().to(torch.bfloat16)
@@ -1559,9 +1557,7 @@ def test_ffn_prepared_input_dense_autograd_aliasing_meta_and_validation() -> Non
     out_shift = buf[1:]
     prep_shift = prepare_input(x_shift, gu_bf)
     expected_shift = ffn(x_shift.clone(), gu_bf, down_bf, chunk_rows=2)
-    actual_shift = ffn(
-        x_shift, gu_bf, down_bf, out=out_shift, chunk_rows=2, prepared_input=prep_shift
-    )
+    actual_shift = ffn(prep_shift, gu_bf, down_bf, out=out_shift, chunk_rows=2)
     assert actual_shift is out_shift
     assert torch.equal(actual_shift, expected_shift)
 
@@ -1582,7 +1578,7 @@ def test_ffn_prepared_input_dense_autograd_aliasing_meta_and_validation() -> Non
         group_size=16,
     )
     x_bf = torch.randn(3, in_features, dtype=torch.bfloat16)
-    prep_i8 = PreparedInput(
+    prep_i8 = PreparedActivation(
         format="convrot_int8",
         data=torch.zeros(3, in_features, dtype=torch.int8),
         logical_dtype=torch.bfloat16,
@@ -1591,37 +1587,40 @@ def test_ffn_prepared_input_dense_autograd_aliasing_meta_and_validation() -> Non
         scale=torch.ones(3, dtype=torch.float32),
         group_size=64,
     )
-    with pytest.raises(TypeError, match="PreparedInput"):
-        ffn(x_bf, w_i8, w_i8_down, prepared_input=x_bf)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="shape"):
+    with pytest.raises(TypeError):
+        ffn(x_bf, w_i8, w_i8_down, prepared_input=prep_i8)  # type: ignore[call-arg]
+    bad_width = PreparedActivation(
+        format="convrot_int8",
+        data=torch.zeros(3, in_features + 16, dtype=torch.int8),
+        logical_dtype=torch.bfloat16,
+        leading_shape=(3,),
+        in_features=in_features + 16,
+        scale=torch.ones(3, dtype=torch.float32),
+        group_size=64,
+    )
+    with pytest.raises(ValueError, match="features"):
+        ffn(bad_width, w_i8, w_i8_down)
+    with pytest.raises(ValueError, match="logical dtype"):
         ffn(
-            torch.randn(4, in_features, dtype=torch.bfloat16),
-            w_i8,
-            w_i8_down,
-            prepared_input=prep_i8,
-        )
-    with pytest.raises(ValueError, match="logical_dtype"):
-        ffn(
-            torch.randn(3, in_features, dtype=torch.float32),
+            prepare_input(x_bf, gu_bf),
             gu.detach().float(),
             down.detach().float(),
-            prepared_input=prepare_input(x_bf, gu_bf),
         )
     with pytest.raises(ValueError, match="incompatible"):
-        ffn(x_bf, w_i8_16, w_i8_down, prepared_input=prep_i8)
+        ffn(prep_i8, w_i8_16, w_i8_down)
 
-    # Meta and FakeTensorMode accept valid prepared_input and reject mismatched ones.
+    # Meta and FakeTensorMode accept valid PreparedActivation directly.
     x_meta = torch.empty((2, in_features), device="meta", dtype=torch.bfloat16)
     gu_meta = torch.empty((2 * inter_features, in_features), device="meta", dtype=torch.bfloat16)
     down_meta = torch.empty((out_features, inter_features), device="meta", dtype=torch.bfloat16)
     prep_meta = prepare_input(x_meta, gu_meta)
-    assert ffn(x_meta, gu_meta, down_meta, prepared_input=prep_meta).shape == (2, out_features)
+    assert ffn(prep_meta, gu_meta, down_meta).shape == (2, out_features)
     with FakeTensorMode():
         fx = torch.empty((2, in_features), dtype=torch.bfloat16)
         fgu = torch.empty((2 * inter_features, in_features), dtype=torch.bfloat16)
         fdown = torch.empty((out_features, inter_features), dtype=torch.bfloat16)
         fprep = prepare_input(fx, fgu)
-        assert ffn(fx, fgu, fdown, prepared_input=fprep).shape == (2, out_features)
+        assert ffn(fprep, fgu, fdown).shape == (2, out_features)
 
 
 @_int8_gpu
@@ -1661,12 +1660,11 @@ def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
     # Eager (chunked + unchunked + residual in-place) matches direct execution bit-for-bit.
     expected = ffn(x, gu, down, activation_fn=activation_fn, chunk_rows=4)  # type: ignore[arg-type]
     actual = ffn(
-        x,
+        prep,
         gu,
         down,
         activation_fn=activation_fn,  # type: ignore[arg-type]
         chunk_rows=4,
-        prepared_input=prep,
     )
     assert torch.equal(actual, expected)
 
@@ -1681,17 +1679,16 @@ def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
         out=res_direct,
     )
     ffn(
-        x,
+        prep,
         gu,
         down,
         activation_fn=activation_fn,  # type: ignore[arg-type]
         residual=res_prep,
         out=res_prep,
-        prepared_input=prep,
     )
     assert torch.equal(res_prep, res_direct)
 
-    # Confirm prepared_input eliminates the gate_up input preparation launch on GPU.
+    # Confirm PreparedActivation eliminates the gate_up input preparation launch on GPU.
     def _count_prep_launches(fn: Callable[[], torch.Tensor]) -> int:
         launched: list[str] = []
 
@@ -1710,20 +1707,20 @@ def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
 
     direct_preps = _count_prep_launches(lambda: ffn(x, gu, down, activation_fn=activation_fn))  # type: ignore[arg-type]
     reused_preps = _count_prep_launches(
-        lambda: ffn(x, gu, down, activation_fn=activation_fn, prepared_input=prep)  # type: ignore[arg-type]
+        lambda: ffn(prep, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
     )
     assert reused_preps == direct_preps - 1
 
-    # Fullgraph dynamic torch.compile with prepared_input for both plain and residual update ops.
+    # Fullgraph dynamic torch.compile with PreparedActivation for plain and residual update ops.
     @torch.compile(fullgraph=True, dynamic=True)
     def compiled_plain(inp: torch.Tensor) -> torch.Tensor:
         p = prepare_input(inp, gu)
-        return ffn(inp, gu, down, activation_fn=activation_fn, prepared_input=p)  # type: ignore[arg-type]
+        return ffn(p, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
 
     @torch.compile(fullgraph=True, dynamic=True)
     def compiled_res(inp: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
         p = prepare_input(inp, gu)
-        return ffn(inp, gu, down, activation_fn=activation_fn, residual=base, prepared_input=p)  # type: ignore[arg-type]
+        return ffn(p, gu, down, activation_fn=activation_fn, residual=base)  # type: ignore[arg-type]
 
     for rows in (3, 9):
         xi = torch.randn(rows, in_features, device=device, dtype=torch.bfloat16) * 0.25
@@ -2060,33 +2057,39 @@ def test_gpu_parameterized_swiglu_ffn_trellis_compile_opcheck_and_graph() -> Non
             )
         torch._dynamo.reset()
 
-        # opcheck on convrot_int8_ffn and convrot_int8_prepare_input with parameterized SwiGLU.
+        # opcheck on convrot_int8_ffn (raw & prepared) and convrot_int8_prepare_input.
         x_op = torch.randn(8, 256, device=device, dtype=dtype) * 2.0
-        torch.library.opcheck(
-            torch.ops.piper_kernels.convrot_int8_ffn,
-            (
-                x_op,
-                gu_i8.qdata,
-                gu_i8.scale,
-                None,
-                gu_i8.group_size,
-                down_i8.qdata,
-                down_i8.scale,
-                None,
-                down_i8.group_size,
-                "swiglu",
-                64,
-                None,
-                None,
-                False,
-                None,
-                None,
-                7.0,
-                7.0,
-                1.702,
-                1.0,
-            ),
-        )
+        prep_op = prepare_input(x_op, gu_i8)
+        assert prep_op.scale is not None
+        for op_inp, op_scale, op_dt in (
+            (x_op, None, None),
+            (prep_op.data, prep_op.scale, dtype),
+        ):
+            torch.library.opcheck(
+                torch.ops.piper_kernels.convrot_int8_ffn,
+                (
+                    op_inp,
+                    gu_i8.qdata,
+                    gu_i8.scale,
+                    None,
+                    gu_i8.group_size,
+                    down_i8.qdata,
+                    down_i8.scale,
+                    None,
+                    down_i8.group_size,
+                    "swiglu",
+                    64,
+                    None,
+                    None,
+                    False,
+                    op_scale,
+                    7.0,
+                    7.0,
+                    1.702,
+                    1.0,
+                    op_dt,
+                ),
+            )
         torch.library.opcheck(
             torch.ops.piper_kernels.convrot_int8_prepare_input,
             (

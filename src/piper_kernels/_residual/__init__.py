@@ -89,12 +89,16 @@ def validate_residual_add(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     residual_add: ResidualAdd,
     output_features: int | torch.SymInt,
+    *,
+    dtype: torch.dtype | None = None,
 ) -> None:
     """Validate update metadata for one row per leading position of ``input``.
 
-    ``input`` supplies the row shape, dtype, and device. Index values are caller
-    preconditions under the library validation contract.
+    ``input`` supplies the row shape and device (and logical dtype unless
+    ``dtype`` overrides it for an already-quantized input). Index values are
+    caller preconditions under the library validation contract.
     """
+    expected_dtype = input.dtype if dtype is None else dtype
     reusable = residual_add.reusable
     expected_shape = (*input.shape[:-1], output_features)
     for name, tensor in (
@@ -105,19 +109,19 @@ def validate_residual_add(
             continue
         if (
             tensor.shape != expected_shape
-            or tensor.dtype is not input.dtype
+            or tensor.dtype is not expected_dtype
             or tensor.device != input.device
             or tensor.layout is not torch.strided
             or not tensor.is_contiguous()
         ):
             raise ValueError(
                 f"residual add {name} must be a contiguous strided tensor "
-                f"with shape {expected_shape}, dtype {input.dtype}, and device {input.device}"
+                f"with shape {expected_shape}, dtype {expected_dtype}, and device {input.device}"
             )
     gates = (residual_add.gate, *(() if reusable is None else (reusable.gate,)))
     for gate in gates:
         if (
-            gate.dtype is not input.dtype
+            gate.dtype is not expected_dtype
             or gate.device != input.device
             or gate.layout is not torch.strided
             or gate.ndim != 2
@@ -128,7 +132,7 @@ def validate_residual_add(
             raise ValueError(
                 "residual add gates must be nonempty two-dimensional column-contiguous "
                 f"strided tensors with last dimension {output_features}, dtype "
-                f"{input.dtype}, and device {input.device}"
+                f"{expected_dtype}, and device {input.device}"
             )
     rows = math.prod(input.shape[:-1])
     gate_indices = residual_add.gate_indices
@@ -184,6 +188,115 @@ def apply_residual_add(
             total = total + reusable.gate.index_select(0, reusable_idx).float() * output.float()
         output.copy_(total.to(output.dtype))
     return output.view(projection.shape)
+
+
+def _is_unit_broadcast_gate(
+    shape: tuple[int | torch.SymInt, ...],
+    leading_ndim: int,
+    out_features: int | torch.SymInt,
+) -> bool:
+    return bool(
+        1 <= len(shape) <= leading_ndim + 1
+        and shape[-1] == out_features
+        and all(dim == 1 for dim in shape[:-1])
+    )
+
+
+def prepare_residual_target(
+    residual: torch.Tensor,
+    out: torch.Tensor | None,
+) -> torch.Tensor:
+    """Prepare the contiguous target buffer receiving a fused residual update."""
+    if out is residual:
+        return residual
+    if out is None:
+        return residual.clone(memory_format=torch.contiguous_format)
+    out.copy_(residual)
+    return out
+
+
+def can_use_fused_residual(
+    *,
+    leading_shape: tuple[int | torch.SymInt, ...],
+    out_features: int | torch.SymInt,
+    residual: torch.Tensor | None = None,
+    residual_gate: torch.Tensor | None = None,
+    residual_gate_indices: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    out_aliases_operand: bool = False,
+) -> bool:
+    """Return whether a residual update matches the fused GEMM/epilogue contract."""
+    if out_aliases_operand or (out is not None and not out.is_contiguous()):
+        return False
+    if residual_gate is None:
+        return True
+    if residual is not None and residual_gate.dtype is not residual.dtype:
+        return False
+    if residual_gate_indices is not None:
+        return True
+    shape = tuple(residual_gate.shape)
+    if _is_unit_broadcast_gate(shape, len(leading_shape), out_features):
+        return residual_gate.stride(-1) == 1
+    return (
+        shape == (*leading_shape, out_features)
+        or (len(leading_shape) == 2 and shape == (leading_shape[0], 1, out_features))
+    ) and residual_gate.is_contiguous()
+
+
+def build_fused_residual(
+    *,
+    target: torch.Tensor,
+    leading_shape: tuple[int | torch.SymInt, ...],
+    rows: int | torch.SymInt,
+    out_features: int | torch.SymInt,
+    residual_gate: torch.Tensor | None = None,
+    residual_gate_indices: torch.Tensor | None = None,
+    python_indexing: bool = False,
+    force_unit: bool = False,
+) -> ResidualAdd | None:
+    """Construct a ``ResidualAdd`` when ``target`` and gate match the fused epilogue contract."""
+    if not target.is_contiguous():
+        return None
+    if force_unit or residual_gate is None:
+        gate = target.new_ones((1, out_features))
+        indices = torch.zeros((rows,), dtype=torch.int32, device=target.device)
+        return ResidualAdd(base=target, gate=gate, gate_indices=indices, python_indexing=False)
+    if residual_gate_indices is not None:
+        return ResidualAdd(
+            base=target,
+            gate=residual_gate,
+            gate_indices=residual_gate_indices,
+            python_indexing=python_indexing,
+        )
+    shape = tuple(residual_gate.shape)
+    gate_and_indices: tuple[torch.Tensor, torch.Tensor] | None = None
+    if (
+        _is_unit_broadcast_gate(shape, len(leading_shape), out_features)
+        and residual_gate.stride(-1) == 1
+    ):
+        gate_and_indices = (
+            residual_gate.reshape(1, out_features),
+            torch.zeros((rows,), dtype=torch.int32, device=target.device),
+        )
+    elif shape == (*leading_shape, out_features) and residual_gate.is_contiguous():
+        gate_and_indices = (
+            residual_gate.reshape(rows, out_features),
+            torch.arange(rows, dtype=torch.int32, device=target.device),
+        )
+    elif (
+        len(leading_shape) == 2
+        and shape == (leading_shape[0], 1, out_features)
+        and residual_gate.is_contiguous()
+    ):
+        batch, seq_q = leading_shape
+        gate_and_indices = (
+            residual_gate.reshape(batch, out_features),
+            torch.arange(batch, dtype=torch.int32, device=target.device).repeat_interleave(seq_q),
+        )
+    if gate_and_indices is None:
+        return None
+    gate, indices = gate_and_indices
+    return ResidualAdd(base=target, gate=gate, gate_indices=indices, python_indexing=False)
 
 
 def apply_optional_residual(

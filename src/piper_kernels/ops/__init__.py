@@ -15,9 +15,9 @@ from ._hyper_connections._ops import (
 )
 from ._linear._ops import (
     LinearProjectionSpec,
-    PreparedInput,
-    PreparedInputFormat,
-    linear_prepared,
+    PreparedActivation,
+    PreparedActivationFormat,
+    linear,
     linear_projections,
     prepare_input,
 )
@@ -36,8 +36,8 @@ __all__ = [
     "MoEActivation",
     "MoERouterScoring",
     "NormGateType",
-    "PreparedInput",
-    "PreparedInputFormat",
+    "PreparedActivation",
+    "PreparedActivationFormat",
     "ResidualScaleMode",
     "SpatialPaddingMode",
     "causal_conv1d",
@@ -46,7 +46,7 @@ __all__ = [
     "gated_delta_net",
     "hc_gate_mix",
     "hc_prepare",
-    "linear_prepared",
+    "linear",
     "linear_projections",
     "mhc_combine",
     "mhc_prepare",

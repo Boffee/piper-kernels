@@ -34,7 +34,7 @@ from ._nvidia import policy as nvidia_policy
 from ._nvidia import triton as _nvidia_kernels
 from ._plan import LinearExecutionPlan
 
-type PreparedInput = tuple[torch.Tensor, torch.Tensor]
+type PreparedPair = tuple[torch.Tensor, torch.Tensor]
 type SecondProjection = tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
 
 
@@ -53,8 +53,8 @@ class PreparationBackend(Protocol):
         up_bound: float | None = None,
         gate_alpha: float | None = None,
         up_bias: float | None = None,
-        out: PreparedInput | None = None,
-    ) -> PreparedInput: ...
+        out: PreparedPair | None = None,
+    ) -> PreparedPair: ...
 
 
 class _LinearPolicy(Protocol):
@@ -258,8 +258,8 @@ class LinearBackend:
         up_bias: float | None = None,
         execution_plan: LinearExecutionPlan,
         target: AcceleratorTarget,
-        out: PreparedInput | None = None,
-    ) -> PreparedInput:
+        out: PreparedPair | None = None,
+    ) -> PreparedPair:
         """Rotate and quantize an input, optionally into caller-owned storage."""
         spec = validate_activation_spec(
             activation_fn,
@@ -536,9 +536,9 @@ class LinearBackend:
         up_bound: float | None = None,
         gate_alpha: float | None = None,
         up_bias: float | None = None,
-        out: PreparedInput | None = None,
+        out: PreparedPair | None = None,
         target: AcceleratorTarget | None = None,
-    ) -> PreparedInput:
+    ) -> PreparedPair:
         """Apply an optional activation, then rotate and quantize a linear input."""
         spec = validate_activation_spec(
             activation_fn,

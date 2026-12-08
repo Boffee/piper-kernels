@@ -10,7 +10,7 @@ from piper_kernels.weights._convrot.int8._quantization import validate_activatio
 from .. import reference
 from . import triton as _triton_backend
 
-type PreparedInput = tuple[torch.Tensor, torch.Tensor]
+type PreparedPair = tuple[torch.Tensor, torch.Tensor]
 
 
 def _use_triton(value: torch.Tensor) -> bool:
@@ -29,8 +29,8 @@ def prepare_input(
     up_bound: float | None = None,
     gate_alpha: float | None = None,
     up_bias: float | None = None,
-    out: PreparedInput | None = None,
-) -> PreparedInput:
+    out: PreparedPair | None = None,
+) -> PreparedPair:
     """Rotate and quantize on a supported GPU without requiring a tuned INT8 matrix backend."""
     validate_group_size(group_size)
     validate_activation_scale(input_scale, input.device)

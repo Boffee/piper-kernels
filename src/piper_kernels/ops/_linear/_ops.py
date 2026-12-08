@@ -69,7 +69,7 @@ from .convrot.trellis import _ops as trellis_ops
 _VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
 _DEFAULT_ACTIVATION = ActivationSpec()
 
-type PreparedInputFormat = Literal[
+type PreparedActivationFormat = Literal[
     "dense",
     "convrot_int8",
 ]
@@ -103,10 +103,10 @@ def _validate_stacked_prepare_weight(weight: torch.Tensor) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class PreparedInput:
-    """Reusable prepared activation snapshot shared across linear, FFN, and MoE operators."""
+class PreparedActivation:
+    """Reusable prepared activation snapshot shared across linear, FFN, MoE, and attention ops."""
 
-    format: PreparedInputFormat
+    format: PreparedActivationFormat
     data: torch.Tensor
     logical_dtype: torch.dtype
     leading_shape: tuple[int | torch.SymInt, ...]
@@ -775,11 +775,11 @@ def _prepare_dense_activation(
     leading_shape: tuple[int | torch.SymInt, ...],
     in_features: int | torch.SymInt,
     activation_spec: ActivationSpec,
-) -> PreparedInput:
+) -> PreparedActivation:
     activated = apply_activation_spec(input, activation_spec)
     if activated.dtype is not logical_dtype:
         activated = activated.to(dtype=logical_dtype)
-    return PreparedInput(
+    return PreparedActivation(
         format="dense",
         data=activated,
         logical_dtype=logical_dtype,
@@ -799,7 +799,7 @@ def _try_fused_convrot_int8_collective(
     input_scale_source: torch.Tensor | None,
     collective_spec: _CollectiveSpec,
     norm_spec: _NormSpec | None,
-) -> PreparedInput | None:
+) -> PreparedActivation | None:
     if (
         input.device.type != "cuda"
         or _in_fake_mode()
@@ -817,7 +817,7 @@ def _try_fused_convrot_int8_collective(
     mb = collective_spec.mailbox
     warmup_only = mb._is_warmup_only()
     if warmup_only and (mb._is_fake_or_meta() or isinstance(input, FakeTensor)):
-        return PreparedInput(
+        return PreparedActivation(
             format="convrot_int8",
             data=input.new_empty((*leading_shape, in_features), dtype=torch.int8),
             logical_dtype=logical_dtype,
@@ -889,7 +889,7 @@ def _try_fused_convrot_int8_collective(
             torch.autograd.graph.increment_version(norm_spec.residual)
         if norm_spec.norm_out is not None:
             torch.autograd.graph.increment_version(norm_spec.norm_out)
-    return PreparedInput(
+    return PreparedActivation(
         format="convrot_int8",
         data=q_2d.view((*leading_shape, in_features)),
         logical_dtype=logical_dtype,
@@ -911,7 +911,7 @@ def _try_fused_convrot_int8_norm(
     group_size: int,
     input_scale_source: torch.Tensor | None,
     norm_spec: _NormSpec,
-) -> PreparedInput | None:
+) -> PreparedActivation | None:
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and _in_fake_mode()
     flatten_groups = norm_spec.flatten_groups
@@ -1008,7 +1008,7 @@ def _try_fused_convrot_int8_norm(
             torch.autograd.graph.increment_version(norm_spec.residual)
         if norm_spec.norm_out is not None:
             torch.autograd.graph.increment_version(norm_spec.norm_out)
-    return PreparedInput(
+    return PreparedActivation(
         format="convrot_int8",
         data=q_2d.view((*leading_shape, in_features)),
         logical_dtype=logical_dtype,
@@ -1031,7 +1031,7 @@ def _prepare_convrot_int8(
     input_scale_source: torch.Tensor | None = None,
     norm_spec: _NormSpec | None = None,
     collective_spec: _CollectiveSpec | None = None,
-) -> PreparedInput:
+) -> PreparedActivation:
     activation_fn = activation_spec.activation_fn
     up_first = activation_spec.up_first
     if input.device.type not in ("cuda", "meta"):
@@ -1046,7 +1046,7 @@ def _prepare_convrot_int8(
             or (not isinstance(rows, torch.SymInt) and rows == 0)
             or (not isinstance(in_features, torch.SymInt) and in_features == 0)
         ):
-            return PreparedInput(
+            return PreparedActivation(
                 format="convrot_int8",
                 data=input.new_empty((*leading_shape, in_features), dtype=torch.int8),
                 logical_dtype=logical_dtype,
@@ -1076,7 +1076,7 @@ def _prepare_convrot_int8(
                 input, collective_spec.mailbox, timeout_ns=collective_spec.timeout_ns
             )
             if collective_spec.mailbox._is_warmup_only():
-                return PreparedInput(
+                return PreparedActivation(
                     format="convrot_int8",
                     data=input.new_empty((*leading_shape, in_features), dtype=torch.int8),
                     logical_dtype=logical_dtype,
@@ -1116,7 +1116,7 @@ def _prepare_convrot_int8(
             gate_alpha=activation_spec.gate_alpha,
             up_bias=activation_spec.up_bias,
         )
-    return PreparedInput(
+    return PreparedActivation(
         format="convrot_int8",
         data=qdata,
         logical_dtype=logical_dtype,
@@ -1135,7 +1135,7 @@ def _prepare_stacked_dense_input(
     in_features: int | torch.SymInt,
     norm_spec: _NormSpec | None,
     collective_spec: _CollectiveSpec | None,
-) -> PreparedInput:
+) -> PreparedActivation:
     is_fake = (
         _in_fake_mode()
         or isinstance(converted_input, FakeTensor)
@@ -1153,7 +1153,7 @@ def _prepare_stacked_dense_input(
         )
     rows = math.prod(leading_shape)
     if (isinstance(rows, int) and rows == 0) or converted_input.device.type == "meta":
-        return PreparedInput(
+        return PreparedActivation(
             format="dense",
             data=converted_input.new_empty((*leading_shape, in_features), dtype=logical_dtype),
             logical_dtype=logical_dtype,
@@ -1162,7 +1162,7 @@ def _prepare_stacked_dense_input(
         )
     source = _apply_collective_norm_or_residual(converted_input, collective_spec, norm_spec)
     if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
-        return PreparedInput(
+        return PreparedActivation(
             format="dense",
             data=converted_input.new_empty((*leading_shape, in_features), dtype=logical_dtype),
             logical_dtype=logical_dtype,
@@ -1176,7 +1176,7 @@ def _prepare_stacked_dense_input(
         or (norm_spec is not None and norm_spec.norm_out is not None)
     )
     data = resolved.clone(memory_format=torch.contiguous_format) if needs_clone else resolved
-    return PreparedInput(
+    return PreparedActivation(
         format="dense",
         data=data,
         logical_dtype=logical_dtype,
@@ -1193,7 +1193,7 @@ def _prepare_validated_input(
     activation_spec: ActivationSpec,
     norm_spec: _NormSpec | None = None,
     collective_spec: _CollectiveSpec | None = None,
-) -> PreparedInput:
+) -> PreparedActivation:
     if _is_convrot_int8(converted_weight):
         return _prepare_convrot_int8(
             converted_input,
@@ -1239,7 +1239,7 @@ def _prepare_validated_input(
         converted_input, collective_spec, norm_spec
     )
     if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
-        return PreparedInput(
+        return PreparedActivation(
             format="dense",
             data=converted_input.new_empty(
                 (*leading_shape, in_features), dtype=converted_weight.dtype
@@ -1279,7 +1279,7 @@ def prepare_input(  # noqa: PLR0913
     input_gate_type: NormGateType = "sigmoid",
     mailbox: CollectiveMailbox | None = None,
     collective_timeout_ns: int | None = None,
-) -> PreparedInput:
+) -> PreparedActivation:
     """Prepare ``input`` once for reuse across compatible linear, FFN, and MoE operators.
 
     Supports dense floating-point 2-D and 3-D weights, ``ConvRotInt8Tensor``
@@ -1489,7 +1489,7 @@ def _validate_weight_contract(
 
 
 def _execute_convrot_int8_prepared(
-    prepared: PreparedInput,
+    prepared: PreparedActivation,
     weight: ConvRotInt8Tensor,
     canonical_bias: torch.Tensor | None,
 ) -> torch.Tensor:
@@ -1535,7 +1535,7 @@ def _execute_convrot_int8_prepared(
 
 
 def _execute_validated_linear_prepared(
-    prepared: PreparedInput,
+    prepared: PreparedActivation,
     weight: torch.Tensor,
     canonical_bias: torch.Tensor | None,
 ) -> torch.Tensor:
@@ -1561,7 +1561,7 @@ def _execute_validated_linear_prepared(
 
 
 def _validate_prepared_int8_snapshot(
-    prepared: PreparedInput,
+    prepared: PreparedActivation,
     *,
     group_size: int,
     expected_scale_source: torch.Tensor | None,
@@ -1582,14 +1582,14 @@ def _validate_prepared_int8_snapshot(
         or prepared.group_size != group_size
         or not same_tensor_storage(prepared.input_scale_source, expected_scale_source)
     ):
-        raise ValueError(f"Prepared input is incompatible with {weight_type_name} weight")
+        raise ValueError(f"Prepared activation is incompatible with {weight_type_name} weight")
     if torch.is_grad_enabled() and prepared.scale.requires_grad:
         raise RuntimeError(
             "ConvRot linear does not support autograd; detach its inputs or use no_grad"
         )
 
 
-def _validate_prepared_dense_snapshot(prepared: PreparedInput) -> None:
+def _validate_prepared_dense_snapshot(prepared: PreparedActivation) -> None:
     if (
         prepared.format != "dense"
         or prepared.data.dtype is not prepared.logical_dtype
@@ -1597,12 +1597,12 @@ def _validate_prepared_dense_snapshot(prepared: PreparedInput) -> None:
         or tuple(prepared.data.shape) != (*prepared.leading_shape, prepared.in_features)
     ):
         raise ValueError(
-            f"Prepared input format {prepared.format!r} is incompatible with dense weight"
+            f"Prepared activation format {prepared.format!r} is incompatible with dense weight"
         )
 
 
 def _validate_prepared_compatibility(
-    prepared: PreparedInput,
+    prepared: PreparedActivation,
     weight: torch.Tensor,
 ) -> None:
     if _is_convrot_int8(weight):
@@ -1624,14 +1624,11 @@ def _validate_prepared_compatibility(
     _validate_prepared_dense_snapshot(prepared)
 
 
-def linear_prepared(
-    prepared: PreparedInput,
+def _validate_prepared_linear_operands(
+    prepared: PreparedActivation,
     weight: torch.Tensor,
-    bias: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Apply ``weight`` (and optional ``bias``) to a :class:`PreparedInput`."""
-    if not isinstance(prepared, PreparedInput):
-        raise TypeError(f"Expected PreparedInput, got {type(prepared).__name__}")
+    bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.dtype, torch.Tensor | None, torch.dtype | None]:
     weight = _validate_supported_weight(weight)
     if bias is not None and (
         not isinstance(bias, torch.Tensor) or isinstance(bias, QuantizedWeight)
@@ -1646,17 +1643,17 @@ def linear_prepared(
     )
     if weight.device != prepared.data.device:
         raise ValueError(
-            f"Prepared input and weight must share a device, "
+            f"Prepared activation and weight must share a device, "
             f"got {prepared.data.device}/{weight.device}"
         )
     if weight.shape[1] != prepared.in_features:
         raise ValueError(
-            f"Weight input features {weight.shape[1]} must match prepared input width "
+            f"Weight input features {weight.shape[1]} must match prepared activation width "
             f"{prepared.in_features}"
         )
     if weight_dtype is not prepared.logical_dtype:
         raise ValueError(
-            f"Weight logical dtype {weight_dtype} must match prepared input dtype "
+            f"Weight logical dtype {weight_dtype} must match prepared activation dtype "
             f"{prepared.logical_dtype}"
         )
     _validate_prepared_compatibility(prepared, weight)
@@ -1669,19 +1666,36 @@ def linear_prepared(
         dense_dtype=(None if isinstance(weight, QuantizedWeight) else weight_dtype),
     )
     _validate_weight_contract(prepared.data.device, weight, bias, weight_dtype=weight_dtype)
+    return weight, weight_dtype, bias, bias_dtype
 
-    converted_weight = _cast_for_autocast(weight, weight_dtype)
-    converted_bias = (
-        None
-        if bias is None
-        else _cast_for_autocast(bias, bias_dtype if bias_dtype is not None else bias.dtype)
-    )
-    canonical_bias = (
-        converted_bias
-        if converted_bias is None or not isinstance(converted_weight, QuantizedWeight)
-        else converted_bias.contiguous()
-    )
-    return _execute_validated_linear_prepared(prepared, converted_weight, canonical_bias)
+
+def linear(
+    input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply ``weight`` (and optional ``bias``) to a dense tensor or :class:`PreparedActivation`."""
+    if isinstance(input, PreparedActivation):
+        weight, weight_dtype, bias, bias_dtype = _validate_prepared_linear_operands(
+            input, weight, bias
+        )
+        converted_weight = _cast_for_autocast(weight, weight_dtype)
+        converted_bias = (
+            None
+            if bias is None
+            else _cast_for_autocast(bias, bias_dtype if bias_dtype is not None else bias.dtype)
+        )
+        canonical_bias = (
+            converted_bias
+            if converted_bias is None or not isinstance(converted_weight, QuantizedWeight)
+            else converted_bias.contiguous()
+        )
+        return _execute_validated_linear_prepared(input, converted_weight, canonical_bias)
+    if not isinstance(input, torch.Tensor) or isinstance(input, QuantizedWeight):
+        raise TypeError(
+            f"Expected dense torch.Tensor or PreparedActivation, got {type(input).__name__}"
+        )
+    return F.linear(input, weight, bias)
 
 
 def _normalize_projection(spec: LinearProjectionSpec) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -1699,7 +1713,7 @@ def _normalize_projection(spec: LinearProjectionSpec) -> tuple[torch.Tensor, tor
     raise TypeError("Each projection must be a weight tensor or a (weight, bias) pair")
 
 
-type _PrepDescriptor = tuple[PreparedInputFormat, torch.dtype, int, torch.Tensor | None]
+type _PrepDescriptor = tuple[PreparedActivationFormat, torch.dtype, int, torch.Tensor | None]
 type _PreparedSpec = tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]
 
 
@@ -1728,7 +1742,7 @@ def _descriptors_match(left: _PrepDescriptor, right: _PrepDescriptor) -> bool:
 
 
 def _find_matching_prepared_index(
-    cache: list[tuple[_PrepDescriptor, PreparedInput]],
+    cache: list[tuple[_PrepDescriptor, PreparedActivation]],
     descriptor: _PrepDescriptor,
 ) -> int | None:
     for idx, (cached_descriptor, _prepared) in enumerate(cache):
@@ -1739,7 +1753,7 @@ def _find_matching_prepared_index(
 
 def _group_batched_projections(
     prepared_specs: Sequence[_PreparedSpec],
-    prepared_per_spec: Sequence[tuple[int, PreparedInput]],
+    prepared_per_spec: Sequence[tuple[int, PreparedActivation]],
 ) -> tuple[
     dict[tuple[int, torch.dtype], list[tuple[int, ConvRotInt8Tensor, torch.Tensor | None]]],
     dict[tuple[int, int, torch.dtype], list[tuple[int, ConvRotTrellisTensor, torch.Tensor | None]]],
@@ -1787,7 +1801,7 @@ def _group_batched_projections(
 
 def _execute_batched_projections(
     prepared_specs: Sequence[_PreparedSpec],
-    prepared_per_spec: Sequence[tuple[int, PreparedInput]],
+    prepared_per_spec: Sequence[tuple[int, PreparedActivation]],
 ) -> tuple[torch.Tensor, ...]:
     """Batch compatible sibling INT8, Trellis, and float projections into fused launches."""
     outputs: list[torch.Tensor | None] = [None] * len(prepared_specs)
@@ -1976,9 +1990,9 @@ def _prepare_projection_inputs(
     collective_spec: _CollectiveSpec | None,
     *,
     warmup_only: bool = False,
-) -> list[tuple[int, PreparedInput]]:
+) -> list[tuple[int, PreparedActivation]]:
     """Prepare and deduplicate sibling inputs, fusing ``norm_out`` into ConvRot when eligible."""
-    cache: list[tuple[_PrepDescriptor, PreparedInput]] = []
+    cache: list[tuple[_PrepDescriptor, PreparedActivation]] = []
     prep_input = converted_input
     prep_norm_spec = norm_spec
     prep_collective_spec = collective_spec
@@ -2022,7 +2036,7 @@ def _prepare_projection_inputs(
         prep_norm_spec = None
         prep_collective_spec = None
 
-    prepared_per_spec: list[tuple[int, PreparedInput]] = []
+    prepared_per_spec: list[tuple[int, PreparedActivation]] = []
     for converted_weight, _canonical_bias, in_features, descriptor in prepared_specs:
         match_idx = _find_matching_prepared_index(cache, descriptor)
         if match_idx is None:
@@ -2043,8 +2057,46 @@ def _prepare_projection_inputs(
     return prepared_per_spec
 
 
+def _run_prepared_linear_projections(
+    prepared: PreparedActivation,
+    projections: Sequence[LinearProjectionSpec],
+) -> tuple[torch.Tensor, ...]:
+    if isinstance(projections, torch.Tensor):
+        raise TypeError("projections must be a sequence of weights or (weight, bias) pairs")
+    normalized = [_normalize_projection(spec) for spec in projections]
+    validated_specs: list[
+        tuple[
+            torch.Tensor, torch.dtype, torch.Tensor | None, torch.dtype | None, int | torch.SymInt
+        ]
+    ] = []
+    any_quantized = False
+    for weight, bias in normalized:
+        if isinstance(weight, QuantizedWeight):
+            any_quantized = True
+        v_weight, weight_dtype, v_bias, bias_dtype = _validate_prepared_linear_operands(
+            prepared, weight, bias
+        )
+        validated_specs.append((v_weight, weight_dtype, v_bias, bias_dtype, prepared.in_features))
+    if any_quantized:
+        if prepared.data.device.type not in ("cuda", "meta"):
+            raise ValueError(
+                "Quantized linear projections require a supported CUDA or ROCm GPU, "
+                f"got {prepared.data.device}"
+            )
+        if prepared.data.device.type == "cuda" and (
+            torch.compiler.is_compiling()
+            or not (isinstance(prepared.data, FakeTensor) or _is_fake_tensor(prepared.data))
+        ):
+            int8_backend.require_linear_backend(prepared.data)
+    if not normalized:
+        return ()
+    prepared_specs, _ = _convert_projection_specs(validated_specs)
+    prepared_per_spec = [(0, prepared) for _ in prepared_specs]
+    return _execute_batched_projections(prepared_specs, prepared_per_spec)
+
+
 def linear_projections(  # noqa: PLR0913
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     projections: Sequence[LinearProjectionSpec],
     *,
     activation_fn: InputActivation | None = None,
@@ -2066,6 +2118,9 @@ def linear_projections(  # noqa: PLR0913
 ) -> tuple[torch.Tensor, ...]:
     """Run multiple sibling linear projections sharing ``input`` with shared preparation.
 
+    ``input`` may be a dense floating-point tensor or an already-prepared
+    :class:`PreparedActivation` (mutually exclusive with ``activation_fn``,
+    ``up_first``, ``residual``, ``norm_*``, ``input_gate``, and ``mailbox``).
     Each element of ``projections`` is either a 2-D weight tensor or a
     ``(weight, bias)`` tuple. Sibling weights sharing the same preparation contract
     (including mixed ``ConvRotInt8Tensor`` and ``ConvRotTrellisTensor`` weights with
@@ -2082,6 +2137,33 @@ def linear_projections(  # noqa: PLR0913
     preparation pass whenever ``norm_*`` is active) so neither ``mailbox`` nor
     ``residual`` is ever applied twice.
     """
+    if isinstance(input, PreparedActivation):
+        if (
+            any(
+                opt is not None
+                for opt in (
+                    activation_fn,
+                    gate_bound,
+                    up_bound,
+                    gate_alpha,
+                    up_bias,
+                    residual,
+                    norm_weight,
+                    norm_eps,
+                    norm_weight_offset,
+                    norm_gate,
+                    input_gate,
+                    mailbox,
+                    collective_timeout_ns,
+                )
+            )
+            or up_first
+        ):
+            raise ValueError(
+                "Cannot combine PreparedActivation input with activation_fn, up_first, "
+                "residual, norm_*, input_gate, or mailbox options"
+            )
+        return _run_prepared_linear_projections(input, projections)
     validated_input = _validate_input_metadata(input, "linear_projections")
     if isinstance(projections, torch.Tensor):
         raise TypeError("projections must be a sequence of weights or (weight, bias) pairs")
@@ -2212,9 +2294,9 @@ def linear_projections(  # noqa: PLR0913
 
 __all__ = [
     "LinearProjectionSpec",
-    "PreparedInput",
-    "PreparedInputFormat",
-    "linear_prepared",
+    "PreparedActivation",
+    "PreparedActivationFormat",
+    "linear",
     "linear_projections",
     "prepare_input",
 ]

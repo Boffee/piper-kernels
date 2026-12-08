@@ -12,7 +12,7 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
-from piper_kernels.ops import linear_prepared, linear_projections, prepare_input, rms_norm
+from piper_kernels.ops import linear, linear_projections, prepare_input, rms_norm
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 
@@ -252,7 +252,7 @@ def test_custom_op_cpu_and_validation_errors() -> None:
 
 
 # ---------------------------------------------------------------------------
-# GPU ConvRot INT8 multi-projection parity (bit-exact vs linear_prepared)
+# GPU ConvRot INT8 multi-projection parity (bit-exact vs linear)
 # ---------------------------------------------------------------------------
 
 
@@ -282,7 +282,7 @@ def test_gpu_convrot_int8_multi_projection_bit_exact(m: int, dims: tuple[int, ..
 
     actual = linear_projections(x, ws, norm_weight=nw, norm_eps=1e-6)
     prepared = prepare_input(x, ws[0], norm_weight=nw, norm_eps=1e-6)
-    expected = tuple(linear_prepared(prepared, w) for w in ws)
+    expected = tuple(linear(prepared, w) for w in ws)
 
     assert len(actual) == len(dims)
     for out, ref in zip(actual, expected, strict=True):
@@ -313,17 +313,17 @@ def test_gpu_convrot_int8_dtypes_mixed_biases_and_static_scale(dtype: torch.dtyp
     actual = linear_projections(x, specs)
     prepared = prepare_input(x, ws[0])
     expected = (
-        linear_prepared(prepared, ws[0], b0),
-        linear_prepared(prepared, ws[1]),
-        linear_prepared(prepared, ws[2], b2),
-        linear_prepared(prepared, ws[3], b3),
+        linear(prepared, ws[0], b0),
+        linear(prepared, ws[1]),
+        linear(prepared, ws[2], b2),
+        linear(prepared, ws[3], b3),
     )
     for out, ref in zip(actual, expected, strict=True):
         assert torch.equal(out, ref)
 
 
 # ---------------------------------------------------------------------------
-# GPU Trellis multi-projection parity (bit-exact vs linear_prepared)
+# GPU Trellis multi-projection parity (bit-exact vs linear)
 # ---------------------------------------------------------------------------
 
 
@@ -352,7 +352,7 @@ def test_gpu_trellis_multi_projection_bit_exact(m: int, dims: tuple[int, ...]) -
 
     actual = linear_projections(x, ws, norm_weight=nw, norm_eps=1e-6)
     prepared = prepare_input(x, ws[0], norm_weight=nw, norm_eps=1e-6)
-    expected = tuple(linear_prepared(prepared, w) for w in ws)
+    expected = tuple(linear(prepared, w) for w in ws)
 
     assert len(actual) == len(dims)
     for out, ref in zip(actual, expected, strict=True):
@@ -390,7 +390,7 @@ def test_gpu_trellis_multi_projection_dtypes_blocks_and_biases(
 
     actual = linear_projections(x, specs)
     prepared = prepare_input(x, ws[0])
-    expected = tuple(linear_prepared(prepared, w, b) for w, b in specs)
+    expected = tuple(linear(prepared, w, b) for w, b in specs)
 
     for out, ref in zip(actual, expected, strict=True):
         assert out.shape == ref.shape
@@ -465,10 +465,10 @@ def test_gpu_mixed_formats_views_duplicate_weights_and_autograd() -> None:
     x_norm = torch.empty_like(x)
     p_t = prepare_input(x, wt0, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm)
     torch.testing.assert_close(x_norm, rms_norm(x, nw, eps=1e-6), atol=1e-2, rtol=1e-2)
-    assert torch.equal(outs[0], linear_prepared(p_t, wt0))
-    assert torch.equal(outs[1], linear_prepared(p_t, wi0))
-    assert torch.equal(outs[3], linear_prepared(p_t, wt1))
-    assert torch.equal(outs[4], linear_prepared(p_t, wi1))
+    assert torch.equal(outs[0], linear(p_t, wt0))
+    assert torch.equal(outs[1], linear(p_t, wi0))
+    assert torch.equal(outs[3], linear(p_t, wt1))
+    assert torch.equal(outs[4], linear(p_t, wi1))
     torch.testing.assert_close(outs[2], F.linear(x_norm, wf0), atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(outs[5], F.linear(x_norm, wf1), atol=2e-2, rtol=2e-2)
 
@@ -580,10 +580,10 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
         x = torch.randn((m, in_features), dtype=torch.bfloat16, device=device)
         oi0, oi1, ot0, ot1, of0, of1 = compiled(x)
         p_t = prepare_input(x, wt0)
-        assert torch.equal(oi0, linear_prepared(p_t, wi0))
-        assert torch.equal(oi1, linear_prepared(p_t, wi1))
-        assert torch.equal(ot0, linear_prepared(p_t, wt0))
-        assert torch.equal(ot1, linear_prepared(p_t, wt1))
+        assert torch.equal(oi0, linear(p_t, wi0))
+        assert torch.equal(oi1, linear(p_t, wi1))
+        assert torch.equal(ot0, linear(p_t, wt0))
+        assert torch.equal(ot1, linear(p_t, wt1))
         torch.testing.assert_close(of0, F.linear(x, wf0), atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(of1, F.linear(x, wf1), atol=2e-2, rtol=2e-2)
 
@@ -620,10 +620,10 @@ def test_gpu_cuda_graph_capture_and_replay(m: int) -> None:
 
     x_norm = torch.empty_like(x_new)
     p_t = prepare_input(x_new, wt0, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm)
-    assert torch.equal(oi0, linear_prepared(p_t, wi0))
-    assert torch.equal(oi1, linear_prepared(p_t, wi1))
-    assert torch.equal(ot0, linear_prepared(p_t, wt0))
-    assert torch.equal(ot1, linear_prepared(p_t, wt1))
+    assert torch.equal(oi0, linear(p_t, wi0))
+    assert torch.equal(oi1, linear(p_t, wi1))
+    assert torch.equal(ot0, linear(p_t, wt0))
+    assert torch.equal(ot1, linear(p_t, wt1))
     torch.testing.assert_close(of0, F.linear(x_norm, wf0), atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(of1, F.linear(x_norm, wf1), atol=2e-2, rtol=2e-2)
 
@@ -713,8 +713,8 @@ def test_gpu_mixed_quantized_and_narrow_dense_fused_norm_out_dispatch(
             od, o0, o1 = outs
         else:
             o0, o1, od = outs
-        assert torch.equal(o0, linear_prepared(p_ref, wq0))
-        assert torch.equal(o1, linear_prepared(p_ref, wq1))
+        assert torch.equal(o0, linear(p_ref, wq0))
+        assert torch.equal(o1, linear(p_ref, wq1))
         torch.testing.assert_close(od, F.linear(x_norm, w_narrow, b_narrow), atol=2e-2, rtol=2e-2)
 
 
@@ -737,7 +737,7 @@ def test_gpu_mixed_wide_dense_fuses_norm_out_without_narrow_gemv() -> None:
     assert "_unquantized_multi_gemv_kernel" not in wide_launches, wide_launches
     x_norm1 = torch.empty_like(x1)
     p1 = prepare_input(x1, wq, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm1)
-    assert torch.equal(ow0, linear_prepared(p1, wq))
+    assert torch.equal(ow0, linear(p1, wq))
     torch.testing.assert_close(ow_d, F.linear(x_norm1, w_wide), atol=2e-2, rtol=2e-2)
 
     wide_k = 8192
@@ -791,8 +791,8 @@ def test_gpu_mixed_norm_out_narrow_dense_torch_compile_fullgraph_dynamic() -> No
                 x, wt0, residual=res_e, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm
             )
             assert torch.equal(res_c, res_e)
-            assert torch.equal(o0, linear_prepared(p_e, wt0))
-            assert torch.equal(o1, linear_prepared(p_e, wt1))
+            assert torch.equal(o0, linear(p_e, wt0))
+            assert torch.equal(o1, linear(p_e, wt1))
             torch.testing.assert_close(o_ab, F.linear(x_norm, w_ab), atol=2e-2, rtol=2e-2)
             if m == 16:
                 assert counter.frame_count == 1

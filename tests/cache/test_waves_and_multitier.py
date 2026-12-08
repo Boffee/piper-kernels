@@ -952,7 +952,7 @@ def test_gpu_mixed_bitrate_trellis_moe_prefill_and_decode_e2e() -> None:
         plan = cache_plan_waves_(topk_ids, cache, update_stats=True, decay=0.99)
         out_prefill = torch.empty_like(x_prefill)
         moe_ffn(
-            x_prefill,
+            prepared,
             gu_cached,
             dn_cached,
             topk_ids,
@@ -960,7 +960,6 @@ def test_gpu_mixed_bitrate_trellis_moe_prefill_and_decode_e2e() -> None:
             expert_to_slot=cache.item_to_slot,
             out=out_prefill,
             accumulate=False,
-            prepared_input=prepared,
         )
         n_waves = (int(plan.num_misses.item()) + num_scr - 1) // num_scr
         assert n_waves == 4
@@ -968,7 +967,7 @@ def test_gpu_mixed_bitrate_trellis_moe_prefill_and_decode_e2e() -> None:
         for w in range(n_waves):
             cache_stage_wave_(plan, cache, w, out=wave_map)
             moe_ffn(
-                x_prefill,
+                prepared,
                 gu_cached,
                 dn_cached,
                 topk_ids,
@@ -976,7 +975,6 @@ def test_gpu_mixed_bitrate_trellis_moe_prefill_and_decode_e2e() -> None:
                 expert_to_slot=wave_map,
                 out=out_prefill,
                 accumulate=True,
-                prepared_input=prepared,
             )
         assert torch.equal(cache.directory_tensors()[2], res_before)
 
@@ -985,7 +983,7 @@ def test_gpu_mixed_bitrate_trellis_moe_prefill_and_decode_e2e() -> None:
         for e in res_ids:
             init_map[e] = e
         moe_ffn(
-            x_prefill,
+            prepared,
             gu_full,
             dn_full,
             topk_ids,
@@ -993,7 +991,6 @@ def test_gpu_mixed_bitrate_trellis_moe_prefill_and_decode_e2e() -> None:
             expert_to_slot=init_map,
             out=out_waves_ref,
             accumulate=False,
-            prepared_input=prepared,
         )
         miss_list = plan.miss_items[: int(plan.num_misses.item())].cpu().tolist()
         for w in range(n_waves):
@@ -1001,7 +998,7 @@ def test_gpu_mixed_bitrate_trellis_moe_prefill_and_decode_e2e() -> None:
             for e in miss_list[w * num_scr : (w + 1) * num_scr]:
                 direct_wm[e] = e
             moe_ffn(
-                x_prefill,
+                prepared,
                 gu_full,
                 dn_full,
                 topk_ids,
@@ -1009,7 +1006,6 @@ def test_gpu_mixed_bitrate_trellis_moe_prefill_and_decode_e2e() -> None:
                 expert_to_slot=direct_wm,
                 out=out_waves_ref,
                 accumulate=True,
-                prepared_input=prepared,
             )
         assert torch.equal(out_prefill, out_waves_ref)
         torch.testing.assert_close(

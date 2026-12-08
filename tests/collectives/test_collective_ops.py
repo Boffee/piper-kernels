@@ -33,7 +33,7 @@ from piper_kernels.collectives._reference import (
     reduce_scatter_reference,
 )
 from piper_kernels.ops import (
-    linear_prepared,
+    linear,
     linear_projections,
     prepare_input,
     rms_norm,
@@ -985,8 +985,8 @@ def _verify_prepare_mailbox_case(
         assert prep_r is not None
         if weight_obj.ndim == 2:
             torch.testing.assert_close(
-                linear_prepared(prep_r, weight_obj),  # type: ignore[arg-type]
-                linear_prepared(ref_prep, weight_obj),
+                linear(prep_r, weight_obj),  # type: ignore[arg-type]
+                linear(ref_prep, weight_obj),
                 rtol=2e-2,
                 atol=2e-2,
             )
@@ -1136,7 +1136,7 @@ def _assert_fused_chain_outputs(
     nw_dev = nw_cpu.to(ref_dev)
     with torch.inference_mode():
         prep_res_dev = prep_res_cpu.to(ref_dev).clone()
-        exp_y1 = linear_prepared(
+        exp_y1 = linear(
             prepare_input(
                 all_reduce_reference(prep_cpu).to(ref_dev),
                 w1_ref,
@@ -1146,7 +1146,7 @@ def _assert_fused_chain_outputs(
             ),
             w1_ref,
         ).cpu()
-        exp_y2 = linear_prepared(
+        exp_y2 = linear(
             prepare_input(
                 all_reduce_reference([exp_ar_norm, exp_ar_norm]).to(ref_dev),
                 w2_ref,
@@ -1243,7 +1243,7 @@ def test_fused_all_reduce_and_prepare_two_physical_gpus_and_graph_replay(
                 norm_out=outputs["router"][r],
                 mailbox=mailboxes[r],
             )
-            outputs["y1"][r].copy_(linear_prepared(prep, w1s[r]))
+            outputs["y1"][r].copy_(linear(prep, w1s[r]))
             _y1, y2 = linear_projections(
                 outputs["ar"][r],
                 [w1s[r], w2s[r]],
