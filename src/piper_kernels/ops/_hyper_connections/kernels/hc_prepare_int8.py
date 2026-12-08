@@ -15,7 +15,8 @@ import torch.nn.functional as F  # noqa: N812
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm.reference import ResidualScaleMode
+from piper_kernels._rms_norm import rms_norm_impl
+from piper_kernels._rms_norm.reference import apply_residual_combine_reference
 from piper_kernels._rms_norm.triton import (
     _apply_rms_scale_and_gate,
     _collapse_1d_elem_stride,
@@ -32,7 +33,6 @@ from piper_kernels._triton.primitives import (
 from piper_kernels._triton.runtime import device_context, device_sm_count
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels._triton.warp32 import rdna4_wave32_grid_x, warp32_launch_config
-from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
 
@@ -46,129 +46,10 @@ from .._nvidia.hc_prepare_int8 import (
 )
 from ..policy import select_hc_prepare_int8_m1_schedule, select_hc_prepare_int8_tc_schedule
 from ..reference import _autocast_disabled
+from ..validation import HcPrologue
 
 _HC_PREPARE_INT8_MAX_STREAMS = 8
 _HC_PREPARE_INT8_MAX_RANK = 1024
-
-
-@triton.jit
-def _load_rot_chunk(
-    x_ptr,
-    row_off,
-    flat_dim,
-    start: tl.constexpr,
-    block_size: tl.constexpr,
-    group_size: tl.constexpr,
-    use_warp32: tl.constexpr,
-    accelerator_backend: tl.constexpr,
-):
-    offs = start + tl.arange(0, block_size)
-    mask = offs < flat_dim
-    xv = tl.load(x_ptr + row_off + offs, mask=mask, other=0.0).to(tl.float32)
-    rv = rotate_hadamard_groups(xv, block_size, group_size, False, use_warp32, accelerator_backend)
-    return offs, mask, rv
-
-
-@triton.jit(do_not_specialize=["total_rows"])
-def hc_prep_int8_rows_kernel(
-    x_ptr,
-    act_scale_ptr,
-    xq_ptr,
-    xs_ptr,
-    total_rows,
-    flat_dim,
-    block0: tl.constexpr,
-    block1: tl.constexpr,
-    block2: tl.constexpr,
-    group_size: tl.constexpr,
-    inv_sqrt_g: tl.constexpr,
-    has_static_scale: tl.constexpr,
-    accelerator_backend: tl.constexpr,
-    use_warp32: tl.constexpr,
-    use_pdl: tl.constexpr,
-):
-    """Inductor-clean 1-to-3 chunk ConvRot INT8 row preparation with SM12x PDL launch."""
-    gdc_launch_dependents(use_pdl, 64)
-    row = tl.program_id(0).to(tl.int64)
-    if row >= total_rows:
-        return
-    row_off = row * tl.cast(flat_dim, tl.int64)
-    reciprocal_scale: tl.constexpr = accelerator_backend == "hip"
-
-    offs0, m0, r0 = _load_rot_chunk(
-        x_ptr, row_off, flat_dim, 0, block0, group_size, use_warp32, accelerator_backend
-    )
-    if has_static_scale:
-        scale = tl.load(act_scale_ptr).to(tl.float32)
-        tl.store(xs_ptr + row, scale)
-        q_scale = scale / inv_sqrt_g
-        tl.store(
-            xq_ptr + row_off + offs0, round_to_int8(r0 / q_scale, accelerator_backend), mask=m0
-        )
-        if block1 > 0:
-            offs1, m1, r1 = _load_rot_chunk(
-                x_ptr,
-                row_off,
-                flat_dim,
-                block0,
-                block1,
-                group_size,
-                use_warp32,
-                accelerator_backend,
-            )
-            tl.store(
-                xq_ptr + row_off + offs1, round_to_int8(r1 / q_scale, accelerator_backend), mask=m1
-            )
-        if block2 > 0:
-            offs2, m2, r2 = _load_rot_chunk(
-                x_ptr,
-                row_off,
-                flat_dim,
-                block0 + block1,
-                block2,
-                group_size,
-                use_warp32,
-                accelerator_backend,
-            )
-            tl.store(
-                xq_ptr + row_off + offs2, round_to_int8(r2 / q_scale, accelerator_backend), mask=m2
-            )
-        return
-
-    amax = tl.max(tl.abs(r0), axis=0)
-    if block1 > 0:
-        offs1, m1, r1 = _load_rot_chunk(
-            x_ptr, row_off, flat_dim, block0, block1, group_size, use_warp32, accelerator_backend
-        )
-        amax = tl.maximum(amax, tl.max(tl.abs(r1), axis=0))
-    if block2 > 0:
-        offs2, m2, r2 = _load_rot_chunk(
-            x_ptr,
-            row_off,
-            flat_dim,
-            block0 + block1,
-            block2,
-            group_size,
-            use_warp32,
-            accelerator_backend,
-        )
-        amax = tl.maximum(amax, tl.max(tl.abs(r2), axis=0))
-
-    q_scale = tl.maximum(int8_scale_from_max(amax, reciprocal_scale), 1e-30 / inv_sqrt_g)
-    tl.store(xs_ptr + row, q_scale * inv_sqrt_g)
-    tl.store(xq_ptr + row_off + offs0, round_to_int8(r0 / q_scale, accelerator_backend), mask=m0)
-    if block1 > 0:
-        tl.store(
-            xq_ptr + row_off + offs1,  # pyright: ignore[reportPossiblyUnboundVariable]
-            round_to_int8(r1 / q_scale, accelerator_backend),  # pyright: ignore[reportPossiblyUnboundVariable]
-            mask=m1,  # pyright: ignore[reportPossiblyUnboundVariable]
-        )
-    if block2 > 0:
-        tl.store(
-            xq_ptr + row_off + offs2,  # pyright: ignore[reportPossiblyUnboundVariable]
-            round_to_int8(r2 / q_scale, accelerator_backend),  # pyright: ignore[reportPossiblyUnboundVariable]
-            mask=m2,  # pyright: ignore[reportPossiblyUnboundVariable]
-        )
 
 
 @triton.jit(do_not_specialize=["total_rows"])
@@ -354,82 +235,6 @@ def _hc_down_dense_inj_accum(
     return acc_f
 
 
-@triton.jit
-def _hc_down_int8_tc_quant_accum(
-    xq_ptr,
-    xs_ptr,
-    w_row_ptrs,
-    ws,
-    x0,
-    w0,
-    m_i64,
-    m_mask,
-    n_mask,
-    flat_i64,
-    k_start,
-    k_end,
-    block_k: tl.constexpr,
-    num_streams: tl.constexpr,
-    hidden_dim: tl.constexpr,
-    per_stream_scale: tl.constexpr,
-    single_stream_split: tl.constexpr,
-    one_shot: tl.constexpr,
-):
-    if per_stream_scale and not single_stream_split:
-        g0 = k_start // hidden_dim
-        xs0 = tl.load(xs_ptr + m_i64 * num_streams + g0, mask=m_mask, other=0.0)
-        acc_f = tl.dot(x0, tl.trans(w0), out_dtype=tl.int32).to(tl.float32) * xs0[:, None]
-        if not one_shot:
-            for k0 in range(k_start + block_k, k_end, block_k):
-                offs_k = k0 + tl.arange(0, block_k)
-                k_mask = offs_k < k_end
-                k_i64 = offs_k.to(tl.int64)
-                w_tile = tl.load(
-                    w_row_ptrs[:, None] + k_i64[None, :],
-                    mask=n_mask[:, None] & k_mask[None, :],
-                    other=0,
-                    eviction_policy="evict_first",
-                )
-                x_tile = tl.load(
-                    xq_ptr + m_i64[:, None] * flat_i64 + k_i64[None, :],
-                    mask=m_mask[:, None] & k_mask[None, :],
-                    other=0,
-                )
-                gk = k0 // hidden_dim
-                xsk = tl.load(xs_ptr + m_i64 * num_streams + gk, mask=m_mask, other=0.0)
-                acc_f = (
-                    acc_f
-                    + tl.dot(x_tile, tl.trans(w_tile), out_dtype=tl.int32).to(tl.float32)
-                    * xsk[:, None]
-                )
-        return acc_f * ws[None, :]
-
-    acc_i32 = tl.dot(x0, tl.trans(w0), out_dtype=tl.int32)
-    if not one_shot:
-        for k0 in range(k_start + block_k, k_end, block_k):
-            offs_k = k0 + tl.arange(0, block_k)
-            k_mask = offs_k < k_end
-            k_i64 = offs_k.to(tl.int64)
-            w_tile = tl.load(
-                w_row_ptrs[:, None] + k_i64[None, :],
-                mask=n_mask[:, None] & k_mask[None, :],
-                other=0,
-                eviction_policy="evict_first",
-            )
-            x_tile = tl.load(
-                xq_ptr + m_i64[:, None] * flat_i64 + k_i64[None, :],
-                mask=m_mask[:, None] & k_mask[None, :],
-                other=0,
-            )
-            acc_i32 = tl.dot(x_tile, tl.trans(w_tile), acc_i32, out_dtype=tl.int32)
-    if per_stream_scale:
-        g0 = k_start // hidden_dim
-        xs = tl.load(xs_ptr + m_i64 * num_streams + g0, mask=m_mask, other=0.0)
-    else:
-        xs = tl.load(xs_ptr + m_i64, mask=m_mask, other=0.0)
-    return acc_i32.to(tl.float32) * (xs[:, None] * ws[None, :])
-
-
 @triton.jit(do_not_specialize=["total_rows"])
 def hc_down_int8_tc_kernel(
     xq_ptr,
@@ -453,11 +258,9 @@ def hc_down_int8_tc_kernel(
     block_n: tl.constexpr,
     block_k: tl.constexpr,
     use_pdl: tl.constexpr,
-    num_streams: tl.constexpr = 1,
-    hidden_dim: tl.constexpr = 0,
-    per_stream_scale: tl.constexpr = False,
-    single_stream_split: tl.constexpr = True,
-    one_shot: tl.constexpr = False,
+    num_streams: tl.constexpr,
+    hidden_dim: tl.constexpr,
+    one_shot: tl.constexpr,
 ):
     """Small-batch INT8 Tensor-Core/WMMA Split-K ``down_proj`` (+ optional ``inject_proj``)."""
     pid_n = tl.program_id(0)
@@ -533,26 +336,27 @@ def hc_down_int8_tc_kernel(
         mask=m_mask[:, None] & k_mask0[None, :],
         other=0,
     )
-    res = _hc_down_int8_tc_quant_accum(
-        xq_ptr,
-        xs_ptr,
-        w_row_ptrs,
-        ws,
-        x0,
-        w0,
-        m_i64,
-        m_mask,
-        n_mask,
-        flat_i64,
-        k_start,
-        k_end,
-        block_k,
-        num_streams,
-        hidden_dim,
-        per_stream_scale,
-        single_stream_split,
-        one_shot,
-    )
+    acc_i32 = tl.dot(x0, tl.trans(w0), out_dtype=tl.int32)
+    if not one_shot:
+        for k0 in range(k_start + block_k, k_end, block_k):
+            offs_k = k0 + tl.arange(0, block_k)
+            k_mask = offs_k < k_end
+            k_i64 = offs_k.to(tl.int64)
+            w_tile = tl.load(
+                w_row_ptrs[:, None] + k_i64[None, :],
+                mask=n_mask[:, None] & k_mask[None, :],
+                other=0,
+                eviction_policy="evict_first",
+            )
+            x_tile = tl.load(
+                xq_ptr + m_i64[:, None] * flat_i64 + k_i64[None, :],
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0,
+            )
+            acc_i32 = tl.dot(x_tile, tl.trans(w_tile), acc_i32, out_dtype=tl.int32)
+    g0 = k_start // hidden_dim
+    xs = tl.load(xs_ptr + m_i64 * num_streams + g0, mask=m_mask, other=0.0)
+    res = acc_i32.to(tl.float32) * (xs[:, None] * ws[None, :])
     tl.store(partials_ptr + out_base, res, mask=m_mask[:, None] & n_mask[None, :])
 
 
@@ -907,7 +711,6 @@ def _layout_supports_fused_int8(
         1 <= num_streams <= _HC_PREPARE_INT8_MAX_STREAMS
         and hidden_dim > 0
         and 0 < rank <= _HC_PREPARE_INT8_MAX_RANK
-        and fused_preparation_chunks(num_streams * hidden_dim) is not None
         and x.stride(-1) == 1
         and (num_streams == 1 or x.stride(-2) == hidden_dim)
         and _collapse_2d_row_stride(x, trailing_dims=2) is not None
@@ -1198,6 +1001,34 @@ def _optional_elem_stride(tensor: torch.Tensor | None) -> int | torch.SymInt | N
     return _collapse_1d_elem_stride(tensor)
 
 
+def apply_hc_prologue_standalone(x: torch.Tensor, prologue: HcPrologue) -> torch.Tensor:
+    """Materialize ``residual`` / ``rms_norm`` prologue outside fused ConvRot INT8 Stage 1."""
+    if prologue.has_norm:
+        return rms_norm_impl(
+            x,
+            prologue.norm_weight,
+            eps=prologue.norm_eps,
+            weight_offset=prologue.norm_weight_offset,
+            residual=prologue.residual,
+            residual_scale=prologue.residual_scale,
+            residual_scale_mode=prologue.residual_scale_mode,
+            residual_aux=prologue.residual_aux,
+            residual_aux_gate=prologue.residual_aux_gate,
+        )
+    assert prologue.residual is not None
+    if prologue.residual.device.type == "meta" or prologue.residual.numel() == 0:
+        return prologue.residual
+    apply_residual_combine_reference(
+        x,
+        prologue.residual,
+        residual_scale=prologue.residual_scale,
+        residual_scale_mode=prologue.residual_scale_mode,
+        residual_aux=prologue.residual_aux,
+        residual_aux_gate=prologue.residual_aux_gate,
+    )
+    return prologue.residual
+
+
 def _resolve_stream_stage1_strides(
     x: torch.Tensor,
     *,
@@ -1205,12 +1036,7 @@ def _resolve_stream_stage1_strides(
     hidden_dim: int,
     group_size: int,
     down_block_k: int,
-    residual: torch.Tensor | None,
-    residual_scale: torch.Tensor | None,
-    residual_aux: torch.Tensor | None,
-    residual_aux_gate: torch.Tensor | None,
-    norm_weight: torch.Tensor | None,
-    has_norm: bool,
+    prologue: HcPrologue | None,
 ) -> (
     tuple[
         int | torch.SymInt,
@@ -1227,6 +1053,13 @@ def _resolve_stream_stage1_strides(
     """Return Stage-1 stream strides if per-stream fused prep can launch, else ``None``."""
     if hidden_dim > 4096 or hidden_dim % group_size != 0 or hidden_dim % down_block_k != 0:
         return None
+    residual = None if prologue is None else prologue.residual
+    residual_scale = None if prologue is None else prologue.residual_scale
+    residual_aux = None if prologue is None else prologue.residual_aux
+    residual_aux_gate = None if prologue is None else prologue.residual_aux_gate
+    norm_weight = None if prologue is None else prologue.norm_weight
+    has_norm = False if prologue is None else prologue.has_norm
+
     sx_row = _optional_row_stride(x, trailing_dims=1)
     sr_row = _optional_row_stride(residual, trailing_dims=1)
     srs_row = _optional_elem_stride(residual_scale)
@@ -1263,20 +1096,10 @@ def hc_prepare_int8_triton(
     inject_bias: torch.Tensor | None,
     use_silu: bool,
     gate_mix_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-    residual: torch.Tensor | None = None,
-    residual_scale: torch.Tensor | None = None,
-    residual_scale_mode: ResidualScaleMode = "identity",
-    residual_aux: torch.Tensor | None = None,
-    residual_aux_gate: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    has_norm: bool = False,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
-    standalone_prologue_fn: Callable[[], torch.Tensor] | None = None,
+    prologue: HcPrologue | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Dispatch ConvRot INT8 ``hc_prepare`` across ``M=1``, small-batch TC/WMMA, and prefill."""
-    has_prologue = has_norm or (residual is not None)
-    stream_source = residual if (residual is not None and residual_scale is not None) else x
+    stream_source = x if prologue is None else prologue.stream_source(x)
     leading_shape = stream_source.shape[:-2]
     total_rows: int | torch.SymInt = math.prod(leading_shape) if leading_shape else 1
     device = x.device
@@ -1285,18 +1108,13 @@ def hc_prepare_int8_triton(
     concrete_rows: int | None = None if is_dynamic else int(total_rows)
 
     def _materialize_streams() -> torch.Tensor:
-        if has_prologue:
-            assert standalone_prologue_fn is not None
-            return standalone_prologue_fn()
-        return x
+        return x if prologue is None else apply_hc_prologue_standalone(x, prologue)
 
-    # Check static stream dimensions and basic fused eligibility on stream_source.
     if not _layout_supports_fused_int8(
         stream_source, down_weight, down_bias=down_bias, up_bias=up_bias, inject_bias=inject_bias
     ):
-        x_mat = _materialize_streams()
         return _hc_prepare_int8_linear_fallback(
-            x_mat,
+            _materialize_streams(),
             down_weight,
             up_weight,
             down_bias=down_bias,
@@ -1323,27 +1141,22 @@ def hc_prepare_int8_triton(
         rank=rank,
         n_down=n_down,
     )
-
     stream_strides = _resolve_stream_stage1_strides(
         x,
         num_streams=num_streams,
         hidden_dim=hidden_dim,
         group_size=down_weight.group_size,
         down_block_k=sched.down_block_k,
-        residual=residual,
-        residual_scale=residual_scale,
-        residual_aux=residual_aux,
-        residual_aux_gate=residual_aux_gate,
-        norm_weight=norm_weight,
-        has_norm=has_norm,
+        prologue=prologue,
     )
 
     # 1. Single-token decode (M=1):
-    #    - When has_prologue=True on SM12x (PDL) and fused Stage 1 is eligible, run the unified
-    #      4-kernel fused Stage-1 + TC+PDL path (hides R+N+H4+Q under cold down_weight prefetch).
+    #    - With prologue on SM12x (PDL) and eligible Stage 1, run the 4-kernel fused TC+PDL path.
     #    - Otherwise use the dedicated M=1 vendor path (NVIDIA dp4a / RDNA4 2-kernel v_dot4).
     is_static_m1 = not isinstance(total_rows, torch.SymInt) and int(total_rows) == 1
-    prefer_fused_prologue_m1 = has_prologue and sched.use_pdl and (stream_strides is not None)
+    prefer_fused_prologue_m1 = (
+        prologue is not None and sched.use_pdl and (stream_strides is not None)
+    )
     if (
         is_static_m1
         and not prefer_fused_prologue_m1
@@ -1364,11 +1177,12 @@ def hc_prepare_int8_triton(
             target=target,
         )
 
-    # 2. Large-batch prefill (M > max_fused_rows): delegate to existing ConvRot INT8 GEMMs.
-    if concrete_rows is not None and concrete_rows > sched.max_fused_rows:
-        x_mat = _materialize_streams()
+    # 2. Large-batch prefill or exotic non-stream-aligned shapes: ConvRot INT8 linear fallback.
+    if stream_strides is None or (
+        concrete_rows is not None and concrete_rows > sched.max_fused_rows
+    ):
         return _hc_prepare_int8_linear_fallback(
-            x_mat,
+            _materialize_streams(),
             down_weight,
             up_weight,
             down_bias=down_bias,
@@ -1379,9 +1193,20 @@ def hc_prepare_int8_triton(
             gate_mix_fn=gate_mix_fn,
         )
 
-    # 3. Small-batch / dynamic-compile INT8 Tensor-Core/WMMA fused path.
-    use_stream_stage1 = stream_strides is not None
+    # 3. Small-batch / dynamic-compile 4-kernel INT8 Tensor-Core/WMMA fused path.
+    sx_row_s1, sr_row, srs_row, saux_row, sag_row, snw_group, snw_d, sx_up = stream_strides
+    residual = None if prologue is None else prologue.residual
+    residual_scale = None if prologue is None else prologue.residual_scale
+    residual_scale_mode = "identity" if prologue is None else prologue.residual_scale_mode
+    residual_aux = None if prologue is None else prologue.residual_aux
+    residual_aux_gate = None if prologue is None else prologue.residual_aux_gate
+    norm_weight = None if prologue is None else prologue.norm_weight
+    has_norm = False if prologue is None else prologue.has_norm
+    norm_eps = 1e-6 if prologue is None else prologue.norm_eps
+    norm_weight_offset = 0.0 if prologue is None else prologue.norm_weight_offset
+
     x_q = torch.empty((total_rows, flat_dim), dtype=torch.int8, device=device)
+    x_scale = torch.empty((total_rows, num_streams), dtype=torch.float32, device=device)
     partials = torch.empty((sched.split_k, total_rows, n_down), dtype=torch.float32, device=device)
     hq = torch.empty((total_rows, rank), dtype=torch.int8, device=device)
     hs = torch.empty((total_rows,), dtype=torch.float32, device=device)
@@ -1391,6 +1216,10 @@ def hc_prepare_int8_triton(
         if has_fused_inj
         else branch_in
     )
+    if has_norm:
+        x_for_up = torch.empty((total_rows, num_streams, hidden_dim), dtype=x.dtype, device=device)
+    else:
+        x_for_up = residual if residual is not None else x
 
     down_s, up_s = down_weight.scale.view(-1), up_weight.scale.view(-1)
     q_inj = (
@@ -1402,149 +1231,76 @@ def hc_prepare_int8_triton(
     pdl_opts: dict[str, object] = {"launch_pdl": True} if sched.use_pdl else {}
     hip_opts = lds_only_fence_options(target.is_amd_hip)
 
-    if use_stream_stage1:
-        assert stream_strides is not None
-        sx_row_s1, sr_row, srs_row, saux_row, sag_row, snw_group, snw_d, sx_up = stream_strides
-        x_scale = torch.empty((total_rows, num_streams), dtype=torch.float32, device=device)
-        if has_norm:
-            x_for_up = torch.empty(
-                (total_rows, num_streams, hidden_dim), dtype=x.dtype, device=device
-            )
-            write_y_norm = True
-        else:
-            x_for_up = residual if residual is not None else x
-            write_y_norm = False
-        block_h_prep = max(256, triton.next_power_of_2(hidden_dim))
-        use_warp32, prep_warps, prep_grid_x, prep_opts = warp32_launch_config(
-            target,
-            total_rows * num_streams,
-            block_h_prep,
-            down_weight.group_size,
-            default_num_warps=8 if target.is_nvidia_cuda else 4,
-        )
-        # Pass branch_in (already mutated) for unused writeable pointers so Dynamo's direct
-        # Triton wrapper never falsely marks read-only inputs as mutated.
-        has_norm_weight_offset = norm_weight is not None and (
-            torch.compiler.is_compiling()
-            or isinstance(norm_weight_offset, torch.SymFloat)
-            or norm_weight_offset != 0.0
-        )
-        with device_context(device):
-            hc_prep_int8_streams_kernel[(prep_grid_x,)](
-                x,
-                residual if residual is not None else branch_in,
-                residual_scale if residual_scale is not None else x,
-                residual_aux if residual_aux is not None else x,
-                residual_aux_gate if residual_aux_gate is not None else x,
-                norm_weight if norm_weight is not None else x,
-                down_weight.act_per_tensor_scale
-                if down_weight.act_per_tensor_scale is not None
-                else x_scale,
-                x_for_up if write_y_norm else branch_in,
-                x_q,
-                x_scale,
-                total_rows,
-                num_streams,
-                hidden_dim,
-                sx_row_s1,
-                sr_row,
-                srs_row,
-                saux_row,
-                sag_row,
-                snw_group,
-                snw_d,
-                norm_eps,
-                norm_weight_offset,
-                block_h=block_h_prep,
-                group_size=down_weight.group_size,
-                inv_sqrt_g=down_weight.group_size**-0.5,
-                has_residual=residual is not None,
-                has_residual_scale=residual_scale is not None,
-                res_scale_hc_sigmoid=residual_scale_mode == "hc_sigmoid",
-                has_residual_aux=residual_aux is not None,
-                has_residual_aux_gate=residual_aux_gate is not None,
-                has_norm=has_norm,
-                has_norm_weight=norm_weight is not None,
-                is_grouped_norm_weight=norm_weight is not None and norm_weight.ndim == 2,
-                has_norm_weight_offset=has_norm_weight_offset,
-                write_y_norm=write_y_norm,
-                has_static_scale=down_weight.act_per_tensor_scale is not None,
-                accelerator_backend=target.backend,
-                use_warp32=use_warp32,
-                use_pdl=sched.use_pdl,
-                num_warps=prep_warps,
-                **{**hip_opts, **prep_opts},
-                **pdl_opts,
-            )
-    else:
-        x_for_up = _materialize_streams()
-        sx_up_opt = (
-            _collapse_2d_row_stride(x_for_up, trailing_dims=2)
-            if (
-                x_for_up.stride(-1) == 1 and (num_streams == 1 or x_for_up.stride(-2) == hidden_dim)
-            )
-            else None
-        )
-        if sx_up_opt is None:
-            x_for_up = x_for_up.contiguous()
-            sx_up: int | torch.SymInt = flat_dim
-        else:
-            sx_up = sx_up_opt
-        x_2d = (
-            x_for_up.reshape(total_rows, flat_dim)
-            if sx_up == flat_dim
-            else x_for_up.reshape(*leading_shape, flat_dim)
-            .contiguous()
-            .reshape(total_rows, flat_dim)
-        )
-        chunks = fused_preparation_chunks(flat_dim)
-        assert chunks is not None
-        chunk_count, chunk_size = chunks
-        # Keep RDNA4 row prep within 4096-element chunks so warp32 in-register H4 runs (0 B LDS).
-        if target.is_amd_hip and 4096 < flat_dim <= 8192:
-            chunk_count, chunk_size = 2, 4096
-        use_warp32, prep_warps, prep_grid_x, prep_opts = warp32_launch_config(
-            target,
-            total_rows,
-            chunk_size,
-            down_weight.group_size,
-            default_num_warps=8 if target.is_nvidia_cuda else 4,
-        )
-        x_scale = torch.empty((total_rows,), dtype=torch.float32, device=device)
-        with device_context(device):
-            hc_prep_int8_rows_kernel[(prep_grid_x,)](
-                x_2d,
-                down_weight.act_per_tensor_scale
-                if down_weight.act_per_tensor_scale is not None
-                else x_scale,
-                x_q,
-                x_scale,
-                total_rows,
-                flat_dim,
-                block0=chunk_size,
-                block1=chunk_size if chunk_count >= 2 else 0,
-                block2=chunk_size if chunk_count >= 3 else 0,
-                group_size=down_weight.group_size,
-                inv_sqrt_g=down_weight.group_size**-0.5,
-                has_static_scale=down_weight.act_per_tensor_scale is not None,
-                accelerator_backend=target.backend,
-                use_warp32=use_warp32,
-                use_pdl=sched.use_pdl,
-                num_warps=prep_warps,
-                **{**hip_opts, **prep_opts},
-                **pdl_opts,
-            )
-
+    block_h_prep = max(256, triton.next_power_of_2(hidden_dim))
+    use_warp32, prep_warps, prep_grid_x, prep_opts = warp32_launch_config(
+        target,
+        total_rows * num_streams,
+        block_h_prep,
+        down_weight.group_size,
+        default_num_warps=8 if target.is_nvidia_cuda else 4,
+    )
+    # Pass branch_in (already mutated) for unused writeable pointers so Dynamo's direct
+    # Triton wrapper never falsely marks read-only inputs as mutated.
+    has_norm_weight_offset = norm_weight is not None and (
+        torch.compiler.is_compiling()
+        or isinstance(norm_weight_offset, torch.SymFloat)
+        or norm_weight_offset != 0.0
+    )
     k_per_split = (
         ((flat_dim + sched.split_k - 1) // sched.split_k + sched.down_block_k - 1)
         // sched.down_block_k
         * sched.down_block_k
     )
-    single_stream_split = (k_per_split <= hidden_dim) and (hidden_dim % k_per_split == 0)
     down_one_shot = k_per_split == sched.down_block_k
     reduce_split_k = triton.next_power_of_2(sched.split_k)
 
     with device_context(device):
+        hc_prep_int8_streams_kernel[(prep_grid_x,)](
+            x,
+            residual if residual is not None else branch_in,
+            residual_scale if residual_scale is not None else x,
+            residual_aux if residual_aux is not None else x,
+            residual_aux_gate if residual_aux_gate is not None else x,
+            norm_weight if norm_weight is not None else x,
+            down_weight.act_per_tensor_scale
+            if down_weight.act_per_tensor_scale is not None
+            else x_scale,
+            x_for_up if has_norm else branch_in,
+            x_q,
+            x_scale,
+            total_rows,
+            num_streams,
+            hidden_dim,
+            sx_row_s1,
+            sr_row,
+            srs_row,
+            saux_row,
+            sag_row,
+            snw_group,
+            snw_d,
+            norm_eps,
+            norm_weight_offset,
+            block_h=block_h_prep,
+            group_size=down_weight.group_size,
+            inv_sqrt_g=down_weight.group_size**-0.5,
+            has_residual=residual is not None,
+            has_residual_scale=residual_scale is not None,
+            res_scale_hc_sigmoid=residual_scale_mode == "hc_sigmoid",
+            has_residual_aux=residual_aux is not None,
+            has_residual_aux_gate=residual_aux_gate is not None,
+            has_norm=has_norm,
+            has_norm_weight=norm_weight is not None,
+            is_grouped_norm_weight=norm_weight is not None and norm_weight.ndim == 2,
+            has_norm_weight_offset=has_norm_weight_offset,
+            write_y_norm=has_norm,
+            has_static_scale=down_weight.act_per_tensor_scale is not None,
+            accelerator_backend=target.backend,
+            use_warp32=use_warp32,
+            use_pdl=sched.use_pdl,
+            num_warps=prep_warps,
+            **{**hip_opts, **prep_opts},
+            **pdl_opts,
+        )
         hc_down_int8_tc_kernel[
             (
                 triton.cdiv(n_down, sched.down_block_n),
@@ -1575,8 +1331,6 @@ def hc_prepare_int8_triton(
             use_pdl=sched.use_pdl,
             num_streams=num_streams,
             hidden_dim=hidden_dim,
-            per_stream_scale=use_stream_stage1,
-            single_stream_split=single_stream_split,
             one_shot=down_one_shot,
             num_warps=sched.down_num_warps,
             num_stages=sched.down_num_stages,
@@ -1655,8 +1409,8 @@ def hc_prepare_int8_triton(
 
 
 __all__ = [
+    "apply_hc_prologue_standalone",
     "hc_down_int8_tc_kernel",
-    "hc_prep_int8_rows_kernel",
     "hc_prep_int8_streams_kernel",
     "hc_prepare_int8_triton",
     "hc_reduce_rot_quant_kernel",

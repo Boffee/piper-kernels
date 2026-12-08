@@ -60,6 +60,24 @@ class HcPrepareInt8M1Schedule:
     use_pdl: bool = False
 
 
+def snap_stream_aligned_split_k(
+    desired_split_k: int, *, num_streams: int, hidden_dim: int, block_k: int
+) -> int:
+    """Snap ``split_k`` to ``num_streams * s`` with ``s`` dividing ``hidden_dim // block_k``.
+
+    Guarantees every Split-K CTA stays inside a single stream so ``hc_down_int8_tc_kernel``
+    accumulates in pure INT32 with one per-stream activation scale multiply at store time.
+    """
+    if hidden_dim % block_k != 0:
+        return desired_split_k
+    k_tiles_per_stream = hidden_dim // block_k
+    max_per_stream = max(1, desired_split_k // num_streams)
+    for per_stream in range(min(max_per_stream, k_tiles_per_stream), 0, -1):
+        if k_tiles_per_stream % per_stream == 0:
+            return num_streams * per_stream
+    return num_streams
+
+
 def select_hc_prepare_m1_schedule(
     target: AcceleratorTarget,
     *,
@@ -164,4 +182,5 @@ __all__ = [
     "select_hc_prepare_int8_tc_schedule",
     "select_hc_prepare_m1_schedule",
     "select_hc_prepare_tc_schedule",
+    "snap_stream_aligned_split_k",
 ]

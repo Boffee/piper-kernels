@@ -38,7 +38,6 @@ hc_down_int8_m1_amd_kernel = hc_triton.hc_down_int8_m1_amd_kernel
 hc_up_mix_int8_m1_amd_kernel = hc_triton.hc_up_mix_int8_m1_amd_kernel
 hc_down_int8_m1_kernel = hc_triton.hc_down_int8_m1_kernel
 hc_up_mix_int8_m1_kernel = hc_triton.hc_up_mix_int8_m1_kernel
-hc_prep_int8_rows_kernel = hc_triton.hc_prep_int8_rows_kernel
 hc_prep_int8_streams_kernel = hc_triton.hc_prep_int8_streams_kernel
 hc_down_int8_tc_kernel = hc_triton.hc_down_int8_tc_kernel
 hc_reduce_rot_quant_kernel = hc_triton.hc_reduce_rot_quant_kernel
@@ -1992,36 +1991,6 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
 
     hip_opts = rocm_lds_only_fence_options() if accel.is_amd_hip else {}
     check_no_global_inv = accel.is_amd_hip and rocm_fences_only_lds()
-    src_prep = ASTSource(
-        fn=hc_prep_int8_rows_kernel,
-        signature={
-            "x_ptr": "*bf16",
-            "act_scale_ptr": "*fp32",
-            "xq_ptr": "*i8",
-            "xs_ptr": "*fp32",
-            "total_rows": "i32",
-            "flat_dim": "i32",
-        },
-        constexprs={
-            "block0": 4096,
-            "block1": 4096,
-            "block2": 4096 if (accel.is_amd_hip and total_rows == 32) else 0,
-            "group_size": 64,
-            "inv_sqrt_g": 0.125,
-            "has_static_scale": False,
-            "accelerator_backend": accel.backend,
-            "use_warp32": True,
-            "use_pdl": sched.use_pdl,
-        },
-    )
-    _assert_zero_spills(
-        src_prep,
-        target,
-        num_warps=16,
-        extra_options=hip_opts,
-        forbid_global_inv=check_no_global_inv,
-    )
-
     streams_block_h = 2048 if total_rows == 16 else 4096
     streams_warps = 8 if total_rows == 16 else 16
     src_streams = ASTSource(
@@ -2083,7 +2052,8 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
         // sched.down_block_k
         * sched.down_block_k
     )
-    single_stream_split = (k_per_split <= 2048) and (2048 % k_per_split == 0)
+    assert k_per_split <= 2048
+    assert 2048 % k_per_split == 0
     down_one_shot = k_per_split == sched.down_block_k
     src_down = ASTSource(
         fn=hc_down_int8_tc_kernel,
@@ -2113,8 +2083,6 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "use_pdl": sched.use_pdl,
             "num_streams": 4,
             "hidden_dim": 2048,
-            "per_stream_scale": True,
-            "single_stream_split": single_stream_split,
             "one_shot": down_one_shot,
         },
     )
@@ -2126,27 +2094,6 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
         extra_options=hip_opts,
         forbid_global_inv=check_no_global_inv,
     )
-
-    if total_rows == 32:
-        # Also verify multi-stream split (single_stream_split=False) compiles with 0 spills.
-        src_down_multi = ASTSource(
-            fn=hc_down_int8_tc_kernel,
-            signature=src_down.signature,
-            constexprs={
-                **src_down.constants,
-                "split_k": 2,
-                "single_stream_split": False,
-                "one_shot": False,
-            },
-        )
-        _assert_zero_spills(
-            src_down_multi,
-            target,
-            num_warps=sched.down_num_warps,
-            num_stages=sched.down_num_stages,
-            extra_options=hip_opts,
-            forbid_global_inv=check_no_global_inv,
-        )
 
     src_red = ASTSource(
         fn=hc_reduce_rot_quant_kernel,
@@ -2328,6 +2275,23 @@ def test_hc_prepare_int8_policy_schedules() -> None:
         gfx1201, num_sms=32, total_rows=32, num_streams=4, hidden_dim=256, rank=80, n_down=84
     )
     assert (tc_amd_r80.block_m, tc_amd_r80.down_block_n) == (32, 16)
+
+    # Every stream-divisible schedule guarantees single-stream Split-K alignment across targets.
+    for target, sms in ((sm86, 80), (sm120, 170), (gfx1201, 32)):
+        for rows in (16, 32, 64, 128):
+            for hidden_dim in (192, 256, 2048, 2560):
+                sched = hc_triton.select_hc_prepare_int8_tc_schedule(
+                    target,
+                    num_sms=sms,
+                    total_rows=rows,
+                    num_streams=4,
+                    hidden_dim=hidden_dim,
+                    rank=256,
+                    n_down=260,
+                )
+                assert hidden_dim % sched.down_block_k == 0
+                assert sched.split_k % 4 == 0
+                assert (hidden_dim // sched.down_block_k) % (sched.split_k // 4) == 0
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -2528,21 +2492,20 @@ def test_hc_prepare_convrot_int8_parity_and_launch_paths(
             rank=rank,
             n_down=rank + (num_streams if wi is not None and inject_mode != "dense-fp32" else 0),
         )
-        expected_prep = (
-            "hc_prep_int8_streams_kernel"
-            if (
-                hidden_dim <= 4096
-                and hidden_dim % down_gs == 0
-                and hidden_dim % sched.down_block_k == 0
-            )
-            else "hc_prep_int8_rows_kernel"
+        can_stream_s1 = (
+            hidden_dim <= 4096
+            and hidden_dim % down_gs == 0
+            and hidden_dim % sched.down_block_k == 0
         )
-        assert launches[:4] == [
-            expected_prep,
-            "hc_down_int8_tc_kernel",
-            "hc_reduce_rot_quant_kernel",
-            "hc_up_mix_int8_tc_kernel",
-        ]
+        if can_stream_s1:
+            assert launches[:4] == [
+                "hc_prep_int8_streams_kernel",
+                "hc_down_int8_tc_kernel",
+                "hc_reduce_rot_quant_kernel",
+                "hc_up_mix_int8_tc_kernel",
+            ]
+        else:
+            assert "hc_gate_mix_kernel" in launches
     elif rows > 128:
         assert "hc_gate_mix_kernel" in launches
 
@@ -3103,7 +3066,18 @@ def _make_prologue_inputs(
             64,
             "dense",
             "qwen4_hc_sigmoid",
-            id="m4-h192-fallback-prologue",
+            id="m4-h192-bk64-fused",
+        ),
+        pytest.param(
+            4,
+            4,
+            80,
+            64,
+            torch.bfloat16,
+            16,
+            "dense",
+            "qwen4_hc_sigmoid",
+            id="m4-h80-linear-fallback",
         ),
         pytest.param(
             140,
@@ -3197,7 +3171,7 @@ def test_hc_prepare_fused_prologue_convrot_int8_parity_and_launches(
         ]
         assert "rms_norm_kernel" not in launches
     elif rows <= 128 and not can_stream_s1:
-        assert "hc_prep_int8_rows_kernel" in launches
+        assert "hc_gate_mix_kernel" in launches
 
     rtol, atol = _int8_tolerance(dtype)
     if wi is not None:

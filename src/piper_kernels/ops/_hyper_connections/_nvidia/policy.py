@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from ..policy import HcPrepareInt8M1Schedule, HcPrepareM1Schedule, HcPrepareTcSchedule
+from ..policy import (
+    HcPrepareInt8M1Schedule,
+    HcPrepareM1Schedule,
+    HcPrepareTcSchedule,
+    snap_stream_aligned_split_k,
+)
 
 _HIGH_SM_COUNT = 100
 
@@ -183,6 +188,8 @@ def select_hc_prepare_int8_tc_schedule(
         block_k = 128
     else:
         block_k = 64
+    while block_k > 64 and hidden_dim % block_k != 0:
+        block_k //= 2
     max_k_splits = max(1, (flat_dim + block_k - 1) // block_k)
     if (
         block_m == 16
@@ -204,6 +211,9 @@ def select_hc_prepare_int8_tc_schedule(
             block_k=block_k,
             round_up=True,
         )
+    split_k = snap_stream_aligned_split_k(
+        split_k, num_streams=num_streams, hidden_dim=hidden_dim, block_k=block_k
+    )
     down_num_warps = 2 if (target.is_sm12x and block_m == 16 and split_k >= 16) else 4
 
     block_g = _next_pow2(num_streams)

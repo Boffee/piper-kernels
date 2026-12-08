@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._rms_norm import validate_rms_norm
+from piper_kernels._rms_norm import ResidualScaleMode, validate_rms_norm
 from piper_kernels._validation import (
     check_tensor_mutability,
     reject_autograd,
@@ -32,14 +32,64 @@ _VALID_HC_ACTIVATIONS = frozenset({"silu", "none"})
 
 
 @dataclass(frozen=True, slots=True)
+class HcPrologue:
+    """Validated optional residual-combine + RMSNorm prologue for :func:`hc_prepare`."""
+
+    residual: torch.Tensor | None
+    residual_scale: torch.Tensor | None
+    residual_scale_mode: ResidualScaleMode
+    residual_aux: torch.Tensor | None
+    residual_aux_gate: torch.Tensor | None
+    norm_weight: torch.Tensor | None
+    has_norm: bool
+    norm_eps: float
+    norm_weight_offset: float
+
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        """Return non-``None`` prologue tensor operands."""
+        return tuple(
+            t
+            for t in (
+                self.residual,
+                self.residual_scale,
+                self.residual_aux,
+                self.residual_aux_gate,
+                self.norm_weight,
+            )
+            if t is not None
+        )
+
+    def stream_source(self, x: torch.Tensor) -> torch.Tensor:
+        """Return the tensor carrying the ``[..., G, H]`` multi-stream shape."""
+        if self.residual is not None and self.residual_scale is not None:
+            return self.residual
+        return x
+
+    def resolve_neg_conj(self) -> HcPrologue:
+        """Resolve lazy neg/conj views on read-only prologue tensors for ``torch.compile``."""
+
+        def _resolve(t: torch.Tensor | None) -> torch.Tensor | None:
+            return None if t is None else torch.resolve_neg(torch.resolve_conj(t))
+
+        return HcPrologue(
+            residual=self.residual,
+            residual_scale=_resolve(self.residual_scale),
+            residual_scale_mode=self.residual_scale_mode,
+            residual_aux=_resolve(self.residual_aux),
+            residual_aux_gate=_resolve(self.residual_aux_gate),
+            norm_weight=_resolve(self.norm_weight),
+            has_norm=self.has_norm,
+            norm_eps=self.norm_eps,
+            norm_weight_offset=self.norm_weight_offset,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class HcPrepareSpec:
     """Validated prologue and activation configuration for :func:`hc_prepare`."""
 
     use_silu: bool
-    has_prologue: bool
-    has_norm: bool
-    norm_eps: float
-    norm_weight_offset: float
+    prologue: HcPrologue | None
 
 
 def _require_positive_dim(dim: int | torch.SymInt, *, name: str, op: str) -> None:
@@ -301,22 +351,31 @@ def validate_hc_prepare(  # noqa: PLR0913
             residual_aux=residual_aux,
             residual_aux_gate=residual_aux_gate,
         )
-        stream_source = residual if (residual is not None and residual_scale is not None) else x
-        num_streams, hidden_dim = _validate_stream_tensor(stream_source, op="hc_prepare")
+        resolved_mode: ResidualScaleMode = (
+            "hc_sigmoid" if residual_scale_mode == "hc_sigmoid" else "identity"
+        )
+        prologue: HcPrologue | None = HcPrologue(
+            residual=residual,
+            residual_scale=residual_scale,
+            residual_scale_mode=resolved_mode,
+            residual_aux=residual_aux,
+            residual_aux_gate=residual_aux_gate,
+            norm_weight=norm_weight,
+            has_norm=has_norm,
+            norm_eps=resolved_eps,
+            norm_weight_offset=resolved_offset,
+        )
+        num_streams, hidden_dim = _validate_stream_tensor(
+            prologue.stream_source(x), op="hc_prepare"
+        )
     else:
-        resolved_eps, resolved_offset = 1e-6, 0.0
+        prologue = None
         num_streams, hidden_dim = _validate_stream_tensor(x, op="hc_prepare")
 
     device = x.device
     dtype = x.dtype
     flat_dim = num_streams * hidden_dim
-    prologue_tensors: tuple[torch.Tensor | None, ...] = (
-        residual,
-        residual_scale,
-        residual_aux,
-        residual_aux_gate,
-        norm_weight,
-    )
+    prologue_tensors: tuple[torch.Tensor, ...] = () if prologue is None else prologue.tensors()
 
     if isinstance(down_weight, QuantizedWeight) or isinstance(up_weight, QuantizedWeight):
         rank = _validate_hc_prepare_quantized_weights(
@@ -405,13 +464,7 @@ def validate_hc_prepare(  # noqa: PLR0913
             f"hc_prepare activation must be one of {sorted(_VALID_HC_ACTIVATIONS)}, "
             f"got {activation!r}"
         )
-    return HcPrepareSpec(
-        use_silu=activation == "silu",
-        has_prologue=has_prologue,
-        has_norm=has_norm,
-        norm_eps=resolved_eps,
-        norm_weight_offset=resolved_offset,
-    )
+    return HcPrepareSpec(use_silu=activation == "silu", prologue=prologue)
 
 
 def validate_mhc_prepare(
@@ -556,6 +609,7 @@ def validate_mhc_combine(
 __all__ = [
     "SUPPORTED_DTYPES",
     "HcPrepareSpec",
+    "HcPrologue",
     "validate_hc_gate_mix",
     "validate_hc_prepare",
     "validate_mhc_combine",
