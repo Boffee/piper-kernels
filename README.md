@@ -21,7 +21,7 @@ for its model runtime.
 - **Checkpoint quantization (`from_hp`):**
   - `ConvRotInt8Tensor.from_hp`: NVIDIA SM8x/SM12x, AMD RDNA4, or CPU.
   - `ConvRotTrellisTensor.from_hp`: **NVIDIA SM8x & SM12x**
-    (`>= 96 KiB` opt-in shared memory). Checkpoints encoded on NVIDIA run natively on
+    (`>= 64 KiB` opt-in shared memory). Checkpoints encoded on NVIDIA run natively on
     both NVIDIA and AMD RDNA4.
 
 CPU and other GPUs are unsupported for quantized compute operators and raise `ValueError`

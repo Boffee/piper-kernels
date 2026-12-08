@@ -326,7 +326,7 @@ def test_trellis_variable_rows_rejects_incompatible_shape_without_mutating() -> 
 def test_from_hp_code_bits_round_trips_through_variable_row_trellis() -> None:
     weight = (torch.randn(8, 512, generator=torch.Generator().manual_seed(7)) * 0.02).cuda()
     weight = weight.to(torch.bfloat16)
-    rates = [2.0, 2.5, 3.0, 4.0, 4.5, 5.5, 2.0, 6.0]
+    rates = [1.0, 1.5, 2.0, 3.0, 4.0, 4.5, 5.5, 6.0]
     widths = [TrellisLayout.from_code_bits(256, r).bytes_per_block for r in rates]
     widths_t = torch.tensor(widths, dtype=torch.int32, device="cuda")
     row_offsets = _row_offsets_from_widths(widths).cuda()

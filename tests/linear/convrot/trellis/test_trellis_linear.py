@@ -199,13 +199,14 @@ def _variable_row_widths(
     out_features: int, block_size: int, *, max_bytes: int | None = None
 ) -> list[int]:
     step = max(4, block_size // 16)
-    lo = block_size // 4
+    lo = max(4, block_size // 8)
     hi = (3 * block_size) // 4
     if max_bytes is not None:
         hi = max(lo, min(hi, (max_bytes // step) * step))
+    near_lo = min(hi, lo + step)
     mid = (((lo + hi) // 2) // step) * step
     near_hi = max(lo, hi - step)
-    choices = (lo, mid, near_hi, hi)
+    choices = (lo, near_lo, mid, near_hi, hi)
     return [choices[idx % len(choices)] for idx in range(out_features)]
 
 

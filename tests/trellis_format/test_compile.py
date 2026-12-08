@@ -2,12 +2,14 @@
 
 import re
 import sys
+from types import ModuleType
 
 import pytest
 import triton
 from _nvidia_resources import compile_with_spill_stores
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
+from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels.weights.trellis._triton import decode_int8_kernel
 
@@ -141,10 +143,17 @@ def test_decode_kernel_variant_paths_compile(
 _NVIDIA_SM80_TARGETS = [GPUTarget("cuda", architecture, 32) for architecture in (80, 86, 89, 120)]
 
 
+def _gluon_forward() -> ModuleType:
+    from piper_kernels.weights.trellis._nvidia import gluon_forward  # noqa: PLC0415
+
+    return gluon_forward
+
+
 @pytest.mark.parametrize("target", _NVIDIA_SM80_TARGETS, ids=lambda target: f"cuda-{target.arch}")
 def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
     from piper_kernels.weights.trellis import _encoder  # noqa: PLC0415
-    from piper_kernels.weights.trellis._nvidia import gluon_forward  # noqa: PLC0415
+
+    gluon_forward = _gluon_forward()
 
     sources = [
         (
@@ -218,6 +227,26 @@ def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
         ),
         (
             ASTSource(
+                _encoder._pack_states_kernel,
+                {
+                    "states_ptr": "*i64",
+                    "dst_ptr": "*u8",
+                    "dst_row_byte_starts_ptr": "*i64",
+                    "num_blocks": "i32",
+                    "block_byte_offset": "i64",
+                    "blocks_per_row": "i32",
+                },
+                constexprs={
+                    "num_steps": 128,
+                    "step_bits": 2,
+                    "code_bytes": 32,
+                    "block_bytes_pow2": 32,
+                },
+            ),
+            {"num_warps": 4},
+        ),
+        (
+            ASTSource(
                 gluon_forward._bucket_hist_kernel,
                 {"scale_codes_ptr": "*u8", "counts_ptr": "*i32", "n": "i32"},
                 constexprs={"block": 1024},
@@ -233,7 +262,7 @@ def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
                     "bin_cursor_ptr": "*i32",
                     "active_ctas_ptr": "*i32",
                 },
-                constexprs={"rows_per_cta": 24},
+                constexprs={"rows_per_cta": 32},
             ),
             {"num_warps": 2},
         ),
@@ -250,7 +279,7 @@ def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
                     "mb_cta_ptr": "*i32",
                     "n": "i32",
                 },
-                constexprs={"rows_per_cta": 24, "block": 256},
+                constexprs={"rows_per_cta": 32, "block": 256},
             ),
             {"num_warps": 4},
         ),
@@ -267,12 +296,133 @@ def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
                     "length": "i32",
                     "slot_offset": "i32",
                 },
-                constexprs={"pairs_per_cta": 12, "block_p": 128},
+                constexprs={"pairs_per_cta": 16, "block_p": 128},
             ),
             {"num_warps": 4},
+        ),
+        (
+            ASTSource(
+                gluon_forward._traceback_kernel,
+                {
+                    "bp_pair_ptr": "*u8",
+                    "slot_to_row_ptr": "*i32",
+                    "row_to_slot_ptr": "*i32",
+                    "active_ctas_ptr": "*i32",
+                    "out_pair_ptr": "*u32",
+                    "overlap_ptr": "*i64",
+                    "states_ptr": "*i64",
+                    "batch": "i32",
+                    "num_pairs": "i32",
+                    "trace_steps": "i32",
+                    "write_bp_from": "i32",
+                    "slot_offset": "i32",
+                    "nb_slots": "i32",
+                },
+                constexprs={
+                    "rows_per_cta": 8,
+                    "state_bits": 18,
+                    "step_bits": 2,
+                    "m_steps": 4,
+                    "bp_width": 1 << 15,
+                    "bp_bytes": 1,
+                    "bp_pack2": True,
+                    "block": 64,
+                    "has_overlap": True,
+                },
+            ),
+            {"num_warps": 2},
         ),
     ]
     for source, options in sources:
         compiled, spills = compile_with_spill_stores(source, target=target, options=options)
         assert compiled.asm["ptx"]
+        assert spills == 0
+
+
+@pytest.mark.parametrize("target", _NVIDIA_SM80_TARGETS, ids=lambda target: f"cuda-{target.arch}")
+@pytest.mark.parametrize("step_bits", [2, 3, 4, 5, 6, 7], ids=lambda k: f"k{k}")
+def test_viterbi_butterfly_kernel_compiles_zero_spills(target: GPUTarget, step_bits: int) -> None:
+    gluon_forward = _gluon_forward()
+
+    threads, pairs = gluon_forward._geometry(18, step_bits)
+    m_steps = gluon_forward._butterfly_steps(18, step_bits, pairs)
+    assert m_steps > 0
+    bp_sig = {1: "*u8", 2: "*u16", 4: "*u32"}[gluon_forward._bp_bytes(step_bits)]
+    signature = {
+        "w0_pair_ptr": "*u32",
+        "w1_pair_ptr": "*u32",
+        "mb_cta_ptr": "*i32",
+        "active_ctas_ptr": "*i32",
+        "start_pair_ptr": "*i32",
+        "out_ptr": "*u32",
+        "bp_pair_ptr": bp_sig,
+        "ws_ptr": "*u32",
+        "num_pairs": "i32",
+        "cta_offset": "i32",
+        "total_ctas": "i32",
+        "grid_size": "i32",
+        "length": "i32",
+        "constrained": "i32",
+        "write_bp_from": "i32",
+    }
+    options = {"num_warps": threads // 32, "maxnreg": min(255, 65536 // threads)}
+    for has_warmup in (False, True):
+        source = GluonASTSource(
+            gluon_forward._forward_butterfly_kernel,
+            signature,
+            constexprs={
+                "L": 18,
+                "K": step_bits,
+                "M_STEPS": m_steps,
+                "THREADS": threads,
+                "PAIRS": pairs,
+                "COST_ONLY": False,
+                "HAS_WARMUP": has_warmup,
+            },
+        )
+        compiled, spills = compile_with_spill_stores(source, target=target, options=options)
+        assert compiled.asm["ptx"]
+        assert compiled.metadata.shared <= gluon_forward.SHARED_NEED
+        assert spills == 0
+
+
+@pytest.mark.parametrize("target", _NVIDIA_SM80_TARGETS, ids=lambda target: f"cuda-{target.arch}")
+@pytest.mark.parametrize("step_bits", [8, 9, 10, 11, 12], ids=lambda k: f"k{k}")
+def test_viterbi_smem_kernel_compiles_zero_spills(target: GPUTarget, step_bits: int) -> None:
+    gluon_forward = _gluon_forward()
+
+    threads, pairs = gluon_forward._geometry(18, step_bits)
+    assert gluon_forward._butterfly_steps(18, step_bits, pairs) == 0
+    bp_sig = {1: "*u8", 2: "*u16", 4: "*u32"}[gluon_forward._bp_bytes(step_bits)]
+    signature = {
+        "w0_pair_ptr": "*u32",
+        "w1_pair_ptr": "*u32",
+        "mb_cta_ptr": "*i32",
+        "active_ctas_ptr": "*i32",
+        "start_pair_ptr": "*i32",
+        "out_ptr": "*u32",
+        "bp_pair_ptr": bp_sig,
+        "num_pairs": "i32",
+        "cta_offset": "i32",
+        "length": "i32",
+        "constrained": "i32",
+        "write_bp_from": "i32",
+    }
+    options = {"num_warps": threads // 32}
+    for has_warmup in (False, True):
+        source = GluonASTSource(
+            gluon_forward._forward_smem_kernel,
+            signature,
+            constexprs={
+                "L": 18,
+                "K": step_bits,
+                "THREADS": threads,
+                "PAIRS": pairs,
+                "COST_ONLY": False,
+                "HAS_WARMUP": has_warmup,
+            },
+        )
+        compiled, spills = compile_with_spill_stores(source, target=target, options=options)
+        assert compiled.asm["ptx"]
+        assert compiled.metadata.shared <= gluon_forward.SHARED_NEED
         assert spills == 0

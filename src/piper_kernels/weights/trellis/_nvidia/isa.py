@@ -63,7 +63,7 @@ def packed32_dp4a_2states_4w_int8(
     """Extract 2 consecutive 18-bit V=2 states from ``(w0, w1)`` and pack 4 Fix8+Rnd INT8 weights.
 
     Since ``d1 <= 12`` and ``STATE_BITS == 18``, ``d1 + 18 <= 30 <= 32`` holds across all
-    supported rates (2..6 bpw) without a third word.
+    supported rates (1..6 bpw) without a third word.
     """
     zero_u = tl.zeros(w0.shape, dtype=tl.uint32)
     rel0_b = rel0.to(tl.uint32) + zero_u

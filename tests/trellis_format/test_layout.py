@@ -9,6 +9,8 @@ from piper_kernels.weights.trellis import (
 )
 
 LAYOUTS = [
+    TrellisLayout(256, 256),
+    TrellisLayout(256, 384),
     TrellisLayout(256, 512),
     TrellisLayout(256, 640),
     TrellisLayout(256, 768),
@@ -18,10 +20,15 @@ LAYOUTS = [
     TrellisLayout(256, 1280),
     TrellisLayout(256, 1408),
     TrellisLayout(256, 1536),
+    TrellisLayout(128, 128),
+    TrellisLayout(128, 192),
     TrellisLayout(128, 320),
     TrellisLayout(128, 576),
+    TrellisLayout(64, 64),
+    TrellisLayout(64, 96),
     TrellisLayout(64, 160),
     TrellisLayout(64, 288),
+    TrellisLayout(32, 32),
     TrellisLayout(32, 96),
     TrellisLayout(16, 32),
     TrellisLayout(16, 64),
@@ -33,7 +40,7 @@ LAYOUTS = [
 def test_layout_step_bits_and_byte_sizes_are_consistent(layout: TrellisLayout) -> None:
     assert layout.num_steps == layout.block_size // 2
     assert layout.num_steps * layout.step_bits == layout.block_bits
-    assert 4 <= layout.step_bits <= 12
+    assert 2 <= layout.step_bits <= 12
     assert layout.code_bits == layout.step_bits / 2
     assert layout.code_bits in supported_code_bits(layout.block_size)
     assert TrellisLayout.from_code_bits(layout.block_size, layout.code_bits) == layout
@@ -42,8 +49,8 @@ def test_layout_step_bits_and_byte_sizes_are_consistent(layout: TrellisLayout) -
 
 def test_supported_code_bits_and_from_code_bits_rungs() -> None:
     assert supported_code_bits(16) == (2.0, 4.0, 6.0)
-    assert supported_code_bits(32) == (2.0, 3.0, 4.0, 5.0, 6.0)
-    expected_half_steps = (2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0)
+    assert supported_code_bits(32) == (1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+    expected_half_steps = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0)
     for block_size in (64, 128, 256):
         assert supported_code_bits(block_size) == expected_half_steps
         for rate in expected_half_steps:
@@ -51,8 +58,11 @@ def test_supported_code_bits_and_from_code_bits_rungs() -> None:
             assert layout.block_size == block_size
             assert layout.code_bits == rate
             assert layout.bytes_per_block == int(rate * block_size) // 8
+    assert TrellisLayout.from_code_bits(256, 1) == TrellisLayout(256, 256)
+    assert TrellisLayout.from_code_bits(256, 1.5) == TrellisLayout(256, 384)
     assert TrellisLayout.from_code_bits(256, 4) == TrellisLayout(256, 1024)
     assert TrellisLayout.from_code_bits(256, 4.5) == TrellisLayout(256, 1152)
+    assert TrellisLayout.from_code_bits(32, 1) == TrellisLayout(32, 32)
     assert TrellisLayout.from_code_bits(16, 4) == TrellisLayout(16, 64)
 
 
@@ -71,8 +81,11 @@ def test_rate_follows_from_the_stored_bytes() -> None:
         144,
         144,
     )
+    assert TrellisLayout.from_storage(256, 32) == TrellisLayout(256, 256)
+    assert TrellisLayout.from_storage(256, 48) == TrellisLayout(256, 384)
     assert TrellisLayout.from_storage(256, 64) == TrellisLayout(256, 512)
     assert TrellisLayout.from_storage(256, 192) == TrellisLayout(256, 1536)
+    assert TrellisLayout(256, 256).step_bits == 2
     assert TrellisLayout(256, 1536).step_bits == 12
 
 
@@ -86,24 +99,29 @@ def test_rate_follows_from_the_stored_bytes() -> None:
         ((192, 768), "power of two in"),
         ((224, 896), "power of two in"),
         ((257, 1024), "power of two in"),
-        ((256, 480), "take 64 to 192 code bytes in multiples of 16"),
-        ((256, 576), "take 64 to 192 code bytes in multiples of 16"),
-        ((256, 1120), "take 64 to 192 code bytes in multiples of 16"),
-        ((256, 1568), "take 64 to 192 code bytes in multiples of 16"),
-        ((128, 544), "take 32 to 96 code bytes in multiples of 8"),
-        ((64, 152), "take 16 to 48 code bytes in multiples of 4"),
+        ((256, 128), "take 32 to 192 code bytes in multiples of 16"),
+        ((256, 320), "take 32 to 192 code bytes in multiples of 16"),
+        ((256, 576), "take 32 to 192 code bytes in multiples of 16"),
+        ((256, 1120), "take 32 to 192 code bytes in multiples of 16"),
+        ((256, 1568), "take 32 to 192 code bytes in multiples of 16"),
+        ((128, 544), "take 16 to 96 code bytes in multiples of 8"),
+        ((64, 152), "take 8 to 48 code bytes in multiples of 4"),
+        ((32, 16), "take 4 to 24 code bytes in multiples of 4"),
+        ((16, 16), "take 4 to 12 code bytes in multiples of 4"),
     ],
 )
 def test_layout_rejects_unsupported_rates(arguments: tuple[int, int], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         TrellisLayout(*arguments)
-    with pytest.raises(ValueError, match="take 64 to 192 code bytes in multiples of 16"):
+    with pytest.raises(ValueError, match="take 32 to 192 code bytes in multiples of 16"):
+        TrellisLayout.from_storage(256, 16)
+    with pytest.raises(ValueError, match="take 32 to 192 code bytes in multiples of 16"):
         TrellisLayout.from_storage(256, 60)
-    with pytest.raises(ValueError, match="take 64 to 192 code bytes in multiples of 16"):
+    with pytest.raises(ValueError, match="take 32 to 192 code bytes in multiples of 16"):
         TrellisLayout.from_storage(256, 132)
-    with pytest.raises(ValueError, match="take 64 to 192 code bytes in multiples of 16"):
+    with pytest.raises(ValueError, match="take 32 to 192 code bytes in multiples of 16"):
         TrellisLayout.from_storage(256, 140)
-    with pytest.raises(ValueError, match="take 64 to 192 code bytes in multiples of 16"):
+    with pytest.raises(ValueError, match="take 32 to 192 code bytes in multiples of 16"):
         TrellisLayout.from_storage(256, 196)
 
 
@@ -143,14 +161,20 @@ def test_from_code_bits_rejects_non_finite_rates(bad_rate: float) -> None:
 @pytest.mark.parametrize(
     ("block_size", "bad_rate"),
     [
-        (256, 1.5),
+        (256, 0.5),
+        (256, 1.25),
         (256, 2.25),
         (256, 4.125),
         (256, 4.3),
         (256, 6.5),
+        (64, 0.5),
         (64, 3.25),
+        (32, 0.5),
+        (32, 1.5),
         (32, 2.5),
         (32, 4.5),
+        (16, 1.0),
+        (16, 1.5),
         (16, 3.0),
         (16, 5.0),
     ],

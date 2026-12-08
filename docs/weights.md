@@ -9,7 +9,7 @@ calibration, and model quality.
 | Format | Stored representation | Execution |
 |---|---|---|
 | `ConvRotInt8Tensor` | Grouped rotation, INT8 values, FP32 scale per output | Linear, FFN, MoE, Conv3D, and in-place weight updates on supported NVIDIA/AMD GPUs; row-only embedding lookups on CPU (`mmap`) and GPU. |
-| `ConvRotTrellisTensor` | Packed 2–6 bpw V=2 L=18 trellis bitstreams, 6-bit fixed-point block scales, FP32 row scale, optional static FP32 activation scale | Linear (`F.linear`), FFN, and MoE via Triton/Gluon kernels on supported NVIDIA/AMD GPUs; row-only embedding lookups on CPU (`mmap`) and GPU; transcodes into `ConvRotInt8Tensor`. |
+| `ConvRotTrellisTensor` | Packed 1–6 bpw V=2 L=18 trellis bitstreams, 6-bit fixed-point block scales, FP32 row scale, optional static FP32 activation scale | Linear (`F.linear`), FFN, and MoE via Triton/Gluon kernels on supported NVIDIA/AMD GPUs; row-only embedding lookups on CPU (`mmap`) and GPU; transcodes into `ConvRotInt8Tensor`. |
 
 See [supported accelerators](../README.md#supported-accelerators) and
 [installation](../README.md#installation) for hardware targets and platform setup.
@@ -399,8 +399,9 @@ buffers.
 
 ## Encode, execute, and decode trellis-coded weights
 
-Trellis coding packs a rotated ConvRot INT8 weight to 2–6 payload code bits per weight for
-offline export (`block_size <= 256`, independent of ConvRot `group_size`):
+Trellis coding packs a rotated ConvRot INT8 weight to 1–6 payload code bits per weight
+(`2–6` for `block_size = 16`) for offline export (`block_size <= 256`, independent of ConvRot
+`group_size`):
 
 ```python
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
@@ -450,10 +451,11 @@ both 2-D and 3-D weights. `piper_kernels.weights.trellis` exports `TrellisHessia
 `resolve_block_size`, and `supported_code_bits`.
 For `ConvRotTrellisTensor.from_quantized` and `from_storage`, non-negative cumulative offsets
 (`row_offsets[r] - row_offsets[0]`), valid row widths (`row_offsets[r + 1] - row_offsets[r]`,
-`2–6` code bits per weight, guard-free constant-stride multiples of `max(4, block_size // 16)` in
-`[block_size // 4, 3 * block_size // 4]`), and bitstream capacity are caller
+`1–6` code bits per weight for `block_size >= 32` and `2–6` for `block_size = 16`, guard-free
+constant-stride multiples of `max(4, block_size // 16)` in
+`[max(4, block_size // 8), 3 * block_size // 4]`), and bitstream capacity are caller
 preconditions (validatable offline on CPU via `validate_cpu_slots`).
-Non-empty `ConvRotTrellisTensor.from_hp` encoding requires an NVIDIA SM8x/SM12x GPU (`>= 96 KiB`
+Non-empty `ConvRotTrellisTensor.from_hp` encoding requires an NVIDIA SM8x/SM12x GPU (`>= 64 KiB`
 opt-in shared memory) and validates finite input weights and raw Hessians. GPU decoding and
 execution require a supported Triton GPU and support prescaled INT8 in-place
 `ConvRotInt8Tensor` refills via `empty_active` / `transcode_into`;

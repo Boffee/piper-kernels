@@ -21,9 +21,10 @@ STATE_BITS = 18
 STATE_MASK = (1 << STATE_BITS) - 1
 """Bitmask isolating an 18-bit trellis state (``0x3FFFF``)."""
 
-MIN_BITS_PER_WEIGHT = 2
+MIN_BITS_PER_WEIGHT = 1
 MAX_BITS_PER_WEIGHT = 6
-"""Nominal code bits per weight; each V=2 step shifts in between 4 and 12 new bits."""
+"""Nominal code bits per weight (1.0..6.0 for ``T >= 32``, 2.0..6.0 for ``T = 16``);
+each V=2 step shifts in between 2 and 12 new bits."""
 
 MIN_STEP_BITS = MIN_BITS_PER_WEIGHT * VECTOR_DIM
 MAX_STEP_BITS = MAX_BITS_PER_WEIGHT * VECTOR_DIM
@@ -32,7 +33,7 @@ MAX_STEP_BITS = MAX_BITS_PER_WEIGHT * VECTOR_DIM
 MIN_BLOCK_SIZE = 16
 MAX_BLOCK_SIZE = 256
 VALID_BLOCK_SIZES = (16, 32, 64, 128, 256)
-"""Weights per block (power of two in 16..256; >= 16 gives >= 32 code bits so windows wrap once)."""
+"""Weights per block (power of two in 16..256; every valid block stores >= 32 code bits)."""
 
 BLOCK_SCALE_BITS = 8
 """Each block stores one uint8 fixed-point scale byte whose low 6 bits hold ``m_b in [0, 63]``."""
@@ -78,9 +79,9 @@ class TrellisLayout:
     ``block_size`` is a power of two in ``{16, 32, 64, 128, 256}``. Each block has
     ``num_steps = block_size // 2`` V=2 trellis steps, every step decoding 2 weights
     and shifting in the exact same ``step_bits = block_bits // num_steps`` bits in
-    ``[4, 12]`` (constant stride, zero wide steps). Stored block byte width is a
-    multiple of ``block_width_step(block_size) = max(4, block_size // 16)`` (16 bytes
-    for ``block_size = 256``, 8 bytes for ``128``, 4 bytes for ``16..64``).
+    ``[2, 12]`` (``[4, 12]`` for ``block_size = 16`` to keep >= 4-byte blocks). Stored
+    block byte width is a multiple of ``block_width_step(block_size) = max(4, block_size // 16)``
+    (16 bytes for ``block_size = 256``, 8 bytes for ``128``, 4 bytes for ``16..64``).
     """
 
     block_size: int
@@ -95,9 +96,10 @@ class TrellisLayout:
         step_bits_unit = 8 * step_bytes
         if self.block_bits % step_bits_unit or not lowest <= self.block_bits <= highest:
             min_stored, max_stored = stored_bytes_bounds(size)
+            min_bpw = lowest // size
             raise ValueError(
                 f"trellis blocks of {size} weights take {min_stored} to {max_stored} "
-                f"code bytes in multiples of {step_bytes} ({MIN_BITS_PER_WEIGHT} to "
+                f"code bytes in multiples of {step_bytes} ({min_bpw} to "
                 f"{MAX_BITS_PER_WEIGHT} bits per weight), got {self.block_bits} bits"
             )
 
@@ -132,12 +134,12 @@ class TrellisLayout:
 
     @property
     def step_bits(self) -> int:
-        """Constant code bits shifted in at every V=2 step (in ``[4, 12]``)."""
+        """Constant code bits shifted in at every V=2 step (in ``[2, 12]``)."""
         return self.block_bits // self.num_steps
 
     @property
     def code_bits(self) -> float:
-        """Payload code bits per weight (``step_bits / 2``, in ``[2.0, 6.0]``)."""
+        """Payload code bits per weight (``step_bits / 2``, in ``[1.0, 6.0]``)."""
         return self.step_bits / VECTOR_DIM
 
     @property
@@ -159,7 +161,7 @@ def block_width_step(block_size: int) -> int:
 
 def _code_bits_bounds(size: int) -> tuple[int, int]:
     """Return inclusive ``(lowest_bits, highest_bits)`` for validated power-of-two ``size``."""
-    return MIN_BITS_PER_WEIGHT * size, MAX_BITS_PER_WEIGHT * size
+    return max(MIN_BITS_PER_WEIGHT * size, 8 * BLOCK_ALIGN_BYTES), MAX_BITS_PER_WEIGHT * size
 
 
 def stored_bytes_bounds(block_size: int) -> tuple[int, int]:
@@ -204,13 +206,18 @@ def _step_bits_unit(size: int) -> int:
 def supported_code_bits(block_size: int) -> tuple[float, ...]:
     """Exact payload ``code_bits`` rungs supported for ``block_size``.
 
-    Each V=2 trellis step shifts a constant integer ``step_bits`` in ``[4, 12]``
-    aligned to 4-byte block storage, yielding 0.5-bit steps for block sizes
-    ``64..256``, 1.0-bit steps for ``32``, and 2.0-bit steps for ``16``.
+    Each V=2 trellis step shifts a constant integer ``step_bits`` in ``[2, 12]``
+    aligned to 4-byte block storage (>= 32 bits per block), yielding 0.5-bit steps
+    in ``1.0..6.0`` for block sizes ``64..256``, 1.0-bit steps in ``1.0..6.0`` for
+    ``32``, and 2.0-bit steps in ``2.0..6.0`` for ``16``.
     """
     size = validate_block_size(block_size)
+    lowest, highest = _code_bits_bounds(size)
+    num_steps = size // VECTOR_DIM
     unit = _step_bits_unit(size)
-    return tuple(step / VECTOR_DIM for step in range(MIN_STEP_BITS, MAX_STEP_BITS + 1, unit))
+    return tuple(
+        step / VECTOR_DIM for step in range(lowest // num_steps, highest // num_steps + 1, unit)
+    )
 
 
 def _validate_code_bits_tensor(
