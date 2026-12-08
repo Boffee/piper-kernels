@@ -13,7 +13,7 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from triton import knobs as triton_knobs
 
 from piper_kernels import ffn, moe_ffn, moe_router
-from piper_kernels.ops import MoERouterScoring
+from piper_kernels.ops import MoERouterScoring, rms_norm
 from piper_kernels.ops._moe_router.reference import (
     moe_router_reference,
     moe_router_topk_reference,
@@ -447,7 +447,7 @@ def test_gpu_parity_shapes(m: int, num_experts: int, hidden_size: int, top_k: in
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("m", [1, 4, 32], ids=["gemv-m1", "gemv-m4", "blas-m32"])
+@pytest.mark.parametrize("m", [1, 4, 72], ids=["m1", "small-batch-m4", "blas-m72"])
 @pytest.mark.parametrize(
     ("input_dtype", "weight_dtype"),
     [
@@ -538,8 +538,8 @@ def test_gpu_ranks_strided_views_ties_and_autocast() -> None:
     assert ids_3d.shape == (2, 3, 4)
     assert bool((wts_3d == 0.0).all())
 
-    # Strided/sliced non-contiguous input, weight, bias, and correction_bias (both M<=8 & M>8).
-    for m in (4, 24):
+    # Strided/sliced non-contiguous input, weight, bias, and correction_bias (small-batch & BLAS).
+    for m in (4, 24, 72):
         x_base = torch.randn(m * 2, 160, device=device, dtype=torch.bfloat16)
         w_base = torch.randn(64, 160, device=device, dtype=torch.bfloat16) * 0.1
         b_base = torch.randn(64, device=device, dtype=torch.float32) * 0.1
@@ -576,14 +576,15 @@ def test_gpu_ranks_strided_views_ties_and_autocast() -> None:
     assert ids_z.tolist() == [[0, 1, 2, 3, 4]] * 3
     torch.testing.assert_close(wts_z, torch.full((3, 5), 0.2, device=device))
 
-    # Autocast must not downcast FP32 router weights on the BLAS path (M > 8).
-    x_ac = torch.randn(20, 128, device=device, dtype=torch.bfloat16)
-    w_ac = torch.randn(32, 128, device=device, dtype=torch.float32) * 0.1
-    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        ids_ac, wts_ac = moe_router(x_ac, w_ac, top_k=4)
-    ref_ids_ac, ref_wts_ac = moe_router_reference(x_ac, w_ac, top_k=4)
-    assert torch.equal(ids_ac, ref_ids_ac)
-    torch.testing.assert_close(wts_ac, ref_wts_ac, atol=1e-5, rtol=1e-5)
+    # Autocast must not downcast FP32 router weights on either small-batch SIMT or BLAS paths.
+    for m_ac in (20, 40):
+        x_ac = torch.randn(m_ac, 128, device=device, dtype=torch.bfloat16)
+        w_ac = torch.randn(32, 128, device=device, dtype=torch.float32) * 0.1
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            ids_ac, wts_ac = moe_router(x_ac, w_ac, top_k=4)
+        ref_ids_ac, ref_wts_ac = moe_router_reference(x_ac, w_ac, top_k=4)
+        assert torch.equal(ids_ac, ref_ids_ac)
+        torch.testing.assert_close(wts_ac, ref_wts_ac, atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.gpu
@@ -591,7 +592,7 @@ def test_gpu_ranks_strided_views_ties_and_autocast() -> None:
 def test_gpu_opcheck() -> None:
     device = torch.device("cuda")
     op = torch.ops.piper_kernels.moe_router.default
-    for m in (1, 4, 24):
+    for m in (1, 4, 40):
         x, w = _make_well_conditioned_inputs(
             m,
             32,
@@ -612,7 +613,7 @@ def test_gpu_opcheck() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("m", [0, 1, 4, 12, 24, 48], ids=["m0", "m1", "m4", "m12", "m24", "m48"])
+@pytest.mark.parametrize("m", [0, 1, 4, 12, 24, 72], ids=["m0", "m1", "m4", "m12", "m24", "m72"])
 @pytest.mark.parametrize(
     ("weight_dtype", "shared_dtype"),
     [
@@ -656,7 +657,7 @@ def test_gpu_parity_shared_experts(
     if m == 4 and weight_dtype is torch.bfloat16 and shared_dtype is torch.bfloat16:
         # Exercise reference fallback when num_shared_experts > _TRITON_MAX_SHARED (64).
         cases.append({"num_shared_experts": 70, "shared_gate_weight": sw1})
-    if m == 48 and weight_dtype is torch.float32 and shared_dtype is torch.float32:
+    if m == 72 and weight_dtype is torch.float32 and shared_dtype is torch.float32:
         # Exercise BLAS shared-gate path (> _SHARED_GATE_TRITON_MAX_GATES) under autocast.
         sw10 = (torch.randn(10, hidden_size, generator=g) * (hidden_size**-0.5)).to(
             device=device, dtype=shared_dtype
@@ -664,7 +665,7 @@ def test_gpu_parity_shared_experts(
         cases.append({"shared_gate_weight": sw10})
 
     for kwargs in cases:
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(m == 48)):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(m == 72)):
             ids, wts = moe_router(x, w, top_k=top_k, **kwargs)  # type: ignore[arg-type]
         ref_ids, ref_wts = moe_router_reference(
             x,
@@ -744,7 +745,7 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("m", [1, 4, 32], ids=["graph-m1", "graph-m4", "graph-m32"])
+@pytest.mark.parametrize("m", [1, 4, 72], ids=["graph-m1", "graph-m4", "graph-m72"])
 def test_gpu_cuda_graph_capture_and_replay(m: int) -> None:
     device = torch.device("cuda")
     x_buf, w = _make_well_conditioned_inputs(
@@ -912,15 +913,33 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
         with _capture_triton_launches() as launched:
             fn()
             torch.cuda.synchronize()
-        assert launched == ["_moe_router_m1_splitk_kernel"]
+        assert launched == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
 
-    # Multi-token batches continue using the 2-kernel GEMV + top-k path.
+    # Multi-token same-dtype BF16 uses 2-stage Split-K TC/WMMA + fused Stage-2 reduce/top-k.
     moe_router(x4, w, top_k=8, shared_gate_weight=sw1)
     torch.cuda.synchronize()
-    with _capture_triton_launches() as launched_m4:
+    with _capture_triton_launches() as launched_m4_tc:
         moe_router(x4, w, top_k=8, shared_gate_weight=sw1)
         torch.cuda.synchronize()
-    assert launched_m4 == ["_moe_router_gemv_kernel", "_moe_router_topk_kernel"]
+    assert launched_m4_tc == ["_moe_router_splitk_tc_kernel", "_moe_router_reduce_topk_kernel"]
+
+    # FP32 or mixed-dtype weights use 2-stage Split-K SIMT + fused Stage-2 reduce/top-k.
+    w_fp32 = w.float()
+    moe_router(x4, w_fp32, top_k=8, shared_gate_weight=sw1)
+    torch.cuda.synchronize()
+    with _capture_triton_launches() as launched_m4_simt:
+        moe_router(x4, w_fp32, top_k=8, shared_gate_weight=sw1)
+        torch.cuda.synchronize()
+    assert launched_m4_simt == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
+
+    # Large-batch prefill falls back to BLAS + Stage-2 reduce/top-k (split_k=1).
+    x128 = torch.randn(128, 2048, device=device, dtype=torch.bfloat16)
+    moe_router(x128, w, top_k=8, shared_gate_weight=sw1)
+    torch.cuda.synchronize()
+    with _capture_triton_launches() as launched_m128:
+        moe_router(x128, w, top_k=8, shared_gate_weight=sw1)
+        torch.cuda.synchronize()
+    assert launched_m128 == ["_moe_router_reduce_topk_kernel"]
 
 
 @pytest.mark.gpu
@@ -1263,7 +1282,7 @@ def test_gpu_m1_wide_k_and_paired_shared_gate_regimes(
         if has_corr
         else None
     )
-    # Warm up compilation, then verify a single Split-K kernel launch and reference parity.
+    # Warm up compilation, then verify 2-stage Split-K SIMT + Stage-2 launch and reference parity.
     moe_router(x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw)
     torch.cuda.synchronize()
     with _capture_triton_launches() as launched:
@@ -1271,7 +1290,7 @@ def test_gpu_m1_wide_k_and_paired_shared_gate_regimes(
             x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw
         )
         torch.cuda.synchronize()
-    assert launched == ["_moe_router_m1_splitk_kernel"]
+    assert launched == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
 
     ref_ids, ref_wts = moe_router_reference(
         x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw
@@ -1304,7 +1323,7 @@ def test_gpu_m1_paired_shared_gate_torch_compile_dynamic() -> None:
         return moe_router(x, w, top_k=top_k, shared_gate_weight=sw)
 
     compiled = torch.compile(fn, fullgraph=True, dynamic=True)
-    for m in (1, 4):
+    for m in (1, 2, 3, 4, 6, 16, 32, 64, 128):
         x, _ = _make_well_conditioned_inputs(
             m,
             num_experts,
@@ -1318,3 +1337,83 @@ def test_gpu_m1_paired_shared_gate_torch_compile_dynamic() -> None:
         ref_ids, ref_wts = moe_router_reference(x, w, top_k=top_k, shared_gate_weight=sw)
         assert torch.equal(ids, ref_ids)
         torch.testing.assert_close(wts, ref_wts, atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+@pytest.mark.parametrize(
+    "weight_dtype", [torch.bfloat16, torch.float32], ids=["bf16-tc", "fp32-simt"]
+)
+@pytest.mark.parametrize("m", [3, 6, 16], ids=["m3", "m6", "m16"])
+def test_gpu_small_batch_pdl_chained_graph_replay(
+    weight_dtype: torch.dtype,
+    m: int,
+) -> None:
+    """Verify PDL producer (rms_norm) -> Split-K moe_router CUDA Graph chaining has zero races."""
+    device = torch.device("cuda")
+    num_experts, hidden_size, top_k = 256, 2048, 8
+    x_buf, w = _make_well_conditioned_inputs(
+        m,
+        num_experts,
+        hidden_size,
+        input_dtype=torch.bfloat16,
+        weight_dtype=weight_dtype,
+        seed=1600 + m,
+        device=device,
+    )
+    g = torch.Generator(device="cpu").manual_seed(1650 + m)
+    norm_w = (torch.randn(hidden_size, generator=g) * 0.2 + 1.0).to(
+        device=device, dtype=torch.bfloat16
+    )
+    sw = (torch.randn(1, hidden_size, generator=g) * (hidden_size**-0.5)).to(
+        device=device, dtype=weight_dtype
+    )
+    bias = (torch.randn(num_experts, generator=g) * 0.1).to(device=device, dtype=torch.float32)
+    corr = (torch.randn(num_experts, generator=g) * 0.1).to(device=device, dtype=torch.float32)
+
+    def chain(inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        normed = rms_norm(inp, norm_w, eps=1e-6)
+        return moe_router(
+            normed,
+            w,
+            top_k=top_k,
+            bias=bias,
+            scoring="sigmoid",
+            renormalize=True,
+            correction_bias=corr,
+            shared_gate_weight=sw,
+        )
+
+    _ = chain(x_buf)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ids_out, wts_out = chain(x_buf)
+    torch.cuda.synchronize()
+
+    for step in range(8):
+        x_step, _ = _make_well_conditioned_inputs(
+            m,
+            num_experts,
+            hidden_size,
+            input_dtype=torch.bfloat16,
+            weight_dtype=weight_dtype,
+            seed=1700 + step * 17 + m,
+            device=device,
+        )
+        x_buf.copy_(x_step)
+        graph.replay()
+        torch.cuda.synchronize()
+        normed_ref = rms_norm(x_step, norm_w, eps=1e-6)
+        ref_ids, ref_wts = moe_router_reference(
+            normed_ref,
+            w,
+            top_k=top_k,
+            bias=bias,
+            scoring="sigmoid",
+            renormalize=True,
+            correction_bias=corr,
+            shared_gate_weight=sw,
+        )
+        assert torch.equal(ids_out, ref_ids)
+        torch.testing.assert_close(wts_out, ref_wts, atol=2e-4, rtol=2e-4)
