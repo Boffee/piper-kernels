@@ -52,38 +52,39 @@ def select_moe_router_splitk_schedule(
 ) -> MoERouterSplitKSchedule:
     """Select per-target Stage-1 Split-K TC/WMMA or SIMT schedule for decode / small-batch."""
     is_hip = target.is_amd_hip
+    eff_sms = num_sms if num_sms > 0 else (32 if is_hip else (170 if target.is_sm12x else 80))
     if use_tc:
         mode: Literal["tc", "simt"] = "tc"
-        block_m = 16
-        block_k = 64 if (is_hip or hidden_size < 512) else 128
         if is_hip:
-            block_n = 32 if num_experts >= 512 else 16
-            target_ctas = (num_sms if num_sms > 0 else 32) * 4
+            block_m = 32
+            block_n = 32
+            block_k = 64
+            target_ctas = eff_sms * 8
+            max_sk = (
+                8
+                if (rows > 32 or num_experts >= 512 or (num_experts >= 256 and hidden_size <= 2048))
+                else 16
+            )
         else:
-            # Keep E=256, H<=2048 at 1 wave on SM12x (9*16=144 CTAs) while giving
+            block_m = 16
+            block_k = 64 if hidden_size < 512 else 128
+            # Keep E=256, H<=2048 at 1 wave on SM12x (8*16=128 CTAs) while giving
             # wide-H (4096/7168) and smaller E (128/160) finer N parallelism.
             block_n = (
                 32 if (num_experts >= 256 and (hidden_size <= 2048 or num_experts >= 512)) else 16
             )
-            eff_sms = num_sms if num_sms > 0 else (170 if target.is_sm12x else 80)
             target_ctas = eff_sms * 2
-        num_n_tiles = (num_experts + block_n - 1) // block_n + (
-            (num_shared_gates + block_n - 1) // block_n if num_shared_gates > 0 else 0
-        )
-        max_sk = 8 if (is_hip or rows > 32) else 16
+            max_sk = 8 if rows > 32 else 16
+        # Stage-1 TC is routed-only; shared-gate dot products fuse into Stage 2.
+        num_n_tiles = (num_experts + block_n - 1) // block_n
     else:
         mode = "simt"
         block_m = 1 if rows == 1 else min(16, _next_pow2(rows))
         block_n = 1
         max_block_k = (512 if is_fp32_weight else 1024) if rows == 1 else (512 if is_hip else 256)
         block_k = min(max_block_k, max(64, _next_pow2(hidden_size)))
-        if is_hip:
-            # Cap CTAs <= cu_count * 4 so total waves stay below the 2048-wave cliff on gfx1201.
-            target_ctas = (num_sms if num_sms > 0 else 32) * 8
-        elif target.is_sm12x:
-            target_ctas = (num_sms if num_sms > 0 else 170) * 6
-        else:
-            target_ctas = (num_sms if num_sms > 0 else 80) * 4
+        # Cap HIP CTAs <= cu_count * 4 so total waves stay below the 2048-wave cliff on gfx1201.
+        target_ctas = eff_sms * (8 if is_hip else (6 if target.is_sm12x else 4))
         num_n_tiles = num_experts + num_shared_gates
         max_sk = 8 if (hidden_size >= 4096 and rows <= 16) else (4 if rows <= 16 else 2)
 
@@ -92,7 +93,7 @@ def select_moe_router_splitk_schedule(
     base_ctas = max(1, num_n_tiles * num_m_tiles)
     raw_sk = max(1, (target_ctas + base_ctas - 1) // base_ctas)
     split_k = _floor_pow2(min(max_sk, raw_sk, total_k_tiles))
-    num_stages = 1 if (is_hip or total_k_tiles <= split_k) else 2
+    num_stages = 2 if (use_tc and total_k_tiles > split_k) else 1
     return MoERouterSplitKSchedule(
         mode=mode,
         block_m=block_m,

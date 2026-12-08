@@ -538,14 +538,16 @@ def test_gpu_ranks_strided_views_ties_and_autocast() -> None:
     assert ids_3d.shape == (2, 3, 4)
     assert bool((wts_3d == 0.0).all())
 
-    # Strided/sliced non-contiguous input, weight, bias, and correction_bias (small-batch & BLAS).
+    # Strided/sliced non-contiguous input, weight, bias, corr, and shared_gate (TC & BLAS).
     for m in (4, 24, 72):
         x_base = torch.randn(m * 2, 160, device=device, dtype=torch.bfloat16)
         w_base = torch.randn(64, 160, device=device, dtype=torch.bfloat16) * 0.1
+        sw_base = torch.randn(4, 160, device=device, dtype=torch.float32) * 0.1
         b_base = torch.randn(64, device=device, dtype=torch.float32) * 0.1
         c_base = torch.randn(64, device=device, dtype=torch.float32) * 0.1
         x_view = x_base[::2, 10:138]
         w_view = w_base[1::2, 10:138]
+        sw_view = sw_base[::2, 10:138]
         b_view = b_base[1::2]
         c_view = c_base[::2]
         assert not x_view.is_contiguous()
@@ -557,6 +559,7 @@ def test_gpu_ranks_strided_views_ties_and_autocast() -> None:
             bias=b_view,
             scoring="sigmoid",
             correction_bias=c_view,
+            shared_gate_weight=sw_view,
         )
         ref_ids, ref_wts = moe_router_reference(
             x_view,
@@ -565,6 +568,7 @@ def test_gpu_ranks_strided_views_ties_and_autocast() -> None:
             bias=b_view,
             scoring="sigmoid",
             correction_bias=c_view,
+            shared_gate_weight=sw_view,
         )
         assert torch.equal(ids, ref_ids)
         torch.testing.assert_close(wts, ref_wts, atol=2e-4, rtol=2e-4)
@@ -896,6 +900,8 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
     device = torch.device("cuda")
     x1 = torch.randn(1, 2048, device=device, dtype=torch.bfloat16)
     x4 = torch.randn(4, 2048, device=device, dtype=torch.bfloat16)
+    x8 = torch.randn(8, 2048, device=device, dtype=torch.bfloat16)
+    x32 = torch.randn(32, 2048, device=device, dtype=torch.bfloat16)
     w = torch.randn(256, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
     sw1 = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
     sw3 = torch.randn(3, 2048, device=device, dtype=torch.float32) * (2048**-0.5)
@@ -907,39 +913,65 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
         lambda: moe_router(x1, w, top_k=8, shared_gate_weight=sw3),
         lambda: moe_router(x1, w, top_k=8, scoring="sigmoid", correction_bias=corr),
     ]
-    for fn in m1_calls:
+
+    def _run_and_capture(fn: Any) -> tuple[tuple[torch.Tensor, torch.Tensor], list[str]]:
         fn()
         torch.cuda.synchronize()
         with _capture_triton_launches() as launched:
-            fn()
+            out = fn()
             torch.cuda.synchronize()
+        return out, launched
+
+    for fn in m1_calls:
+        _, launched = _run_and_capture(fn)
         assert launched == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
 
-    # Multi-token same-dtype BF16 uses 2-stage Split-K TC/WMMA + fused Stage-2 reduce/top-k.
-    moe_router(x4, w, top_k=8, shared_gate_weight=sw1)
-    torch.cuda.synchronize()
-    with _capture_triton_launches() as launched_m4_tc:
-        moe_router(x4, w, top_k=8, shared_gate_weight=sw1)
-        torch.cuda.synchronize()
-    assert launched_m4_tc == ["_moe_router_splitk_tc_kernel", "_moe_router_reduce_topk_kernel"]
+    # Multi-token same-dtype BF16 (M=4, 8, 32) uses routed-only TC/WMMA + fused-SG Stage 2
+    # on both AMD and NVIDIA, including mixed-dtype FP32 shared_gate_weight.
+    for xm in (x4, x8, x32):
+        for sw in (sw1, sw3):
+            (ids_tc, wts_tc), launched_tc = _run_and_capture(
+                lambda xm=xm, sw=sw: moe_router(xm, w, top_k=8, shared_gate_weight=sw)
+            )
+            assert launched_tc == ["_moe_router_splitk_tc_kernel", "_moe_router_reduce_topk_kernel"]
+            ref_ids_tc, ref_wts_tc = moe_router_reference(xm, w, top_k=8, shared_gate_weight=sw)
+            assert torch.equal(ids_tc, ref_ids_tc)
+            torch.testing.assert_close(wts_tc, ref_wts_tc, atol=2e-4, rtol=2e-4)
 
-    # FP32 or mixed-dtype weights use 2-stage Split-K SIMT + fused Stage-2 reduce/top-k.
+    # FP32 router weights use 2-stage Split-K SIMT + Stage-2 reduce/top-k.
     w_fp32 = w.float()
-    moe_router(x4, w_fp32, top_k=8, shared_gate_weight=sw1)
-    torch.cuda.synchronize()
-    with _capture_triton_launches() as launched_m4_simt:
-        moe_router(x4, w_fp32, top_k=8, shared_gate_weight=sw1)
-        torch.cuda.synchronize()
-    assert launched_m4_simt == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
+    _, launched_simt = _run_and_capture(
+        lambda: moe_router(x8, w_fp32, top_k=8, shared_gate_weight=sw1)
+    )
+    assert launched_simt == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
 
-    # Large-batch prefill falls back to BLAS + Stage-2 reduce/top-k (split_k=1).
+    # Large-batch prefill uses BLAS + single fused-SG Stage-2 launch (no separate shared-gate mm).
     x128 = torch.randn(128, 2048, device=device, dtype=torch.bfloat16)
-    moe_router(x128, w, top_k=8, shared_gate_weight=sw1)
-    torch.cuda.synchronize()
-    with _capture_triton_launches() as launched_m128:
-        moe_router(x128, w, top_k=8, shared_gate_weight=sw1)
-        torch.cuda.synchronize()
-    assert launched_m128 == ["_moe_router_reduce_topk_kernel"]
+    for sw in (None, sw1, sw3):
+        (ids_128, wts_128), launched_128 = _run_and_capture(
+            lambda sw=sw: moe_router(x128, w, top_k=8, shared_gate_weight=sw)
+        )
+        assert launched_128 == ["_moe_router_reduce_topk_kernel"]
+        ref_ids_128, ref_wts_128 = moe_router_reference(x128, w, top_k=8, shared_gate_weight=sw)
+        assert torch.equal(ids_128, ref_ids_128)
+        torch.testing.assert_close(wts_128, ref_wts_128, atol=2e-4, rtol=2e-4)
+
+    # Strided-K (stride(1) == 2) input and shared_gate on TC (M=4) and BLAS (M=72) paths.
+    for m in (4, 72):
+        x_kbase = torch.randn(m, 140, device=device, dtype=torch.bfloat16)
+        w_kbase = torch.randn(32, 140, device=device, dtype=torch.bfloat16) * 0.1
+        sw_kbase = torch.randn(2, 140, device=device, dtype=torch.bfloat16) * 0.1
+        x_kview = x_kbase[:, 1:129:2]
+        w_kview = w_kbase[:, 1:129:2]
+        sw_kview = sw_kbase[:, 1:129:2]
+        assert x_kview.stride(1) == 2
+        assert sw_kview.stride(1) == 2
+        ids_k, wts_k = moe_router(x_kview, w_kview, top_k=4, shared_gate_weight=sw_kview)
+        ref_ids_k, ref_wts_k = moe_router_reference(
+            x_kview, w_kview, top_k=4, shared_gate_weight=sw_kview
+        )
+        assert torch.equal(ids_k, ref_ids_k)
+        torch.testing.assert_close(wts_k, ref_wts_k, atol=2e-4, rtol=2e-4)
 
 
 @pytest.mark.gpu
@@ -947,12 +979,13 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
 def test_gpu_m1_edge_cases_ties_and_strided_k() -> None:
     device = torch.device("cuda")
 
-    # Single expert / single CTA (total_ctas == 1, no atomic path).
-    x_e1 = torch.randn(1, 64, device=device, dtype=torch.bfloat16)
+    # Single expert (E=1, top_k=1) across SIMT (M=1), TC (M=4), and BLAS (M=128).
     w_e1 = torch.randn(1, 64, device=device, dtype=torch.bfloat16) * 0.1
-    ids_e1, wts_e1 = moe_router(x_e1, w_e1, top_k=1)
-    assert ids_e1.tolist() == [[0]]
-    torch.testing.assert_close(wts_e1, torch.ones((1, 1), device=device))
+    for m_e1 in (1, 4, 128):
+        x_e1 = torch.randn(m_e1, 64, device=device, dtype=torch.bfloat16)
+        ids_e1, wts_e1 = moe_router(x_e1, w_e1, top_k=1)
+        assert ids_e1.tolist() == [[0]] * m_e1
+        torch.testing.assert_close(wts_e1, torch.ones((m_e1, 1), device=device))
 
     # Non-contiguous K stride (exercises k_contiguous=False), odd dims, bias + corr + multi-sg.
     x_base = torch.randn(2, 50, device=device, dtype=torch.bfloat16)
