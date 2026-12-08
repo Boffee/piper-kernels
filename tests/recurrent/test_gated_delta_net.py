@@ -1534,6 +1534,10 @@ def _gdn_zero_spill_specs(
         "dt_bias_ptr": "*fp32",
         "nw_ptr": "*bf16",
         "z_ptr": "*bf16",
+        "cw_ptr": "*bf16",
+        "cb_ptr": "*bf16",
+        "cs_ptr": "*bf16",
+        "cpos_ptr": "*i32",
         "state_ptr": "*fp32",
         "state_idx_ptr": "*i32",
         "pk_ptr": "*bf16",
@@ -1543,7 +1547,19 @@ def _gdn_zero_spill_specs(
         "plen_ptr": "*i32",
         "o_ptr": "*bf16",
         **dict.fromkeys(
-            ("seq_len", "h_v", "d_k", "d_v", "gqa_ratio", "num_slots", "pend_cap"), "i32"
+            (
+                "seq_len",
+                "h_k",
+                "h_v",
+                "d_k",
+                "d_v",
+                "gqa_ratio",
+                "num_slots",
+                "num_conv_slots",
+                "ring_size",
+                "pend_cap",
+            ),
+            "i32",
         ),
         "scale": "fp32",
         "l2norm_eps": "fp32",
@@ -1577,6 +1593,12 @@ def _gdn_zero_spill_specs(
                 "stride_zt",
                 "stride_zh",
                 "stride_zd",
+                "stride_wc",
+                "stride_wk",
+                "stride_cb",
+                "stride_csb",
+                "stride_cst",
+                "stride_cp",
                 "stride_sb",
                 "stride_sh",
                 "stride_sk",
@@ -1600,7 +1622,6 @@ def _gdn_zero_spill_specs(
                 "stride_ob",
                 "stride_ot",
                 "stride_oh",
-                "stride_od",
             ),
             "i64",
         ),
@@ -1850,6 +1871,14 @@ def _gdn_zero_spill_specs(
                     "has_state": True,
                     "has_state_indices": True,
                     "has_pending": True,
+                    "has_conv": False,
+                    "use_conv_shiftreg": False,
+                    "has_conv_bias": False,
+                    "apply_silu": False,
+                    "has_conv_state": False,
+                    "pow2_ring": False,
+                    "xd_contiguous": True,
+                    "kernel_size": 1,
                     "commit_x": True,
                     "block_k": block_k,
                     "block_v": rec.block_v,
@@ -2003,93 +2032,22 @@ def _gdn_zero_spill_specs(
             ]
         )
 
-    conv_rec_sig = {
-        "q_ptr": "*bf16",
-        "k_ptr": "*bf16",
-        "v_ptr": "*bf16",
-        "g_ptr": "*fp32",
-        "beta_ptr": "*fp32",
-        "a_log_ptr": "*fp32",
-        "dt_bias_ptr": "*fp32",
-        "nw_ptr": "*bf16",
-        "z_ptr": "*bf16",
-        "cw_ptr": "*bf16",
-        "cb_ptr": "*bf16",
-        "cs_ptr": "*bf16",
-        "cpos_ptr": "*i32",
-        "state_ptr": "*fp32",
-        "state_idx_ptr": "*i32",
-        "o_ptr": "*bf16",
-        **dict.fromkeys(
-            (
-                "seq_len",
-                "h_k",
-                "h_v",
-                "d_k",
-                "d_v",
-                "gqa_ratio",
-                "num_slots",
-                "num_conv_slots",
-                "ring_size",
-                "dilation",
-            ),
-            "i32",
-        ),
-        **dict.fromkeys(("scale", "l2norm_eps", "norm_eps", "norm_weight_offset"), "fp32"),
-        **dict.fromkeys(
-            (
-                "stride_qb",
-                "stride_qh",
-                "stride_qd",
-                "stride_kb",
-                "stride_kh",
-                "stride_kd",
-                "stride_vb",
-                "stride_vh",
-                "stride_vd",
-                "stride_gb",
-                "stride_gh",
-                "stride_bb",
-                "stride_bh",
-                "stride_alog",
-                "stride_dt",
-                "stride_nwh",
-                "stride_nw",
-                "stride_zb",
-                "stride_zh",
-                "stride_zd",
-                "stride_wc",
-                "stride_wk",
-                "stride_cb",
-                "stride_csb",
-                "stride_cst",
-                "stride_cp",
-                "stride_sb",
-                "stride_sh",
-                "stride_sk",
-                "stride_si",
-            ),
-            "i64",
-        ),
-    }
-
     def _conv_rec_spec(
         bk: int,
         *,
         d_v: int = 128,
         has_rms_norm: bool = False,
         pow2_ring: bool = True,
+        kernel_size: int = 4,
+        commit_x: bool = True,
     ) -> tuple[ASTSource, int, int | None, bool]:
-        sched = triton_gdn._select_recurrent_schedule(
-            accel, bk, d_v=d_v, has_rms_norm=has_rms_norm, has_conv=True
-        )
+        sched = triton_gdn._select_recurrent_schedule(accel, bk, d_v=d_v, has_rms_norm=has_rms_norm)
         fuse_norm = has_rms_norm and sched.block_v >= d_v
-        sig = (
-            conv_rec_sig if (not has_rms_norm or fuse_norm) else {**conv_rec_sig, "o_ptr": "*fp32"}
-        )
+        use_shiftreg = sched.block_v <= 32
+        sig = rec_sig if (not has_rms_norm or fuse_norm) else {**rec_sig, "o_ptr": "*fp32"}
         return (
             ASTSource(
-                triton_gdn.gdn_conv_recurrent_kernel,
+                triton_gdn.gdn_recurrent_kernel,
                 sig,
                 constexprs={
                     "has_g": True,
@@ -2101,13 +2059,17 @@ def _gdn_zero_spill_specs(
                     "has_norm_gate": fuse_norm,
                     "norm_gate_silu": True,
                     "has_state": True,
+                    "has_state_indices": True,
+                    "has_pending": False,
+                    "has_conv": True,
+                    "use_conv_shiftreg": use_shiftreg,
                     "has_conv_bias": True,
                     "apply_silu": True,
                     "has_conv_state": True,
                     "pow2_ring": pow2_ring,
-                    "has_state_indices": True,
-                    "commit_x": True,
-                    "kernel_size": 4,
+                    "xd_contiguous": True,
+                    "kernel_size": kernel_size,
+                    "commit_x": commit_x,
                     "block_k": bk,
                     "block_v": sched.block_v,
                 },
@@ -2121,9 +2083,11 @@ def _gdn_zero_spill_specs(
         [
             _conv_rec_spec(128, d_v=128, has_rms_norm=False, pow2_ring=True),
             _conv_rec_spec(128, d_v=128, has_rms_norm=False, pow2_ring=False),
+            _conv_rec_spec(128, d_v=128, has_rms_norm=False, pow2_ring=True, commit_x=False),
             _conv_rec_spec(128, d_v=128, has_rms_norm=True, pow2_ring=True),
             _conv_rec_spec(64, d_v=64, has_rms_norm=True, pow2_ring=True),
             _conv_rec_spec(64, d_v=64, has_rms_norm=False, pow2_ring=True),
+            _conv_rec_spec(64, d_v=32, has_rms_norm=True, pow2_ring=False),
             _conv_rec_spec(256, d_v=128, has_rms_norm=False, pow2_ring=True),
         ]
     )
@@ -2155,53 +2119,16 @@ def test_gdn_rdna4_policy_schedules(arch: str) -> None:
     )
 
     # NVIDIA SM80+ fuses d_k/d_v <= 64 in-register (0 spills) and keeps split-V at d=128
-    # to saturate 82-170 SMs without spilling.
+    # to saturate 82-170 SMs without spilling. Both NVIDIA and RDNA4 schedules are conv-agnostic.
     sm120 = AcceleratorTarget.from_compiler_target(GPUTarget("cuda", 120, 32))
     nv_64 = triton_gdn._select_recurrent_schedule(sm120, 64, d_v=64, has_rms_norm=True)
     assert (nv_64.block_v, nv_64.num_warps) == (64, 8)
+    nv_64_32 = triton_gdn._select_recurrent_schedule(sm120, 64, d_v=32, has_rms_norm=True)
+    assert (nv_64_32.block_v, nv_64_32.num_warps) == (32, 2)
     nv_128 = triton_gdn._select_recurrent_schedule(sm120, 128, d_v=128, has_rms_norm=True)
     assert (nv_128.block_v, nv_128.num_warps) == (16, 2)
-
-    # Fused conv1d schedules fuse RMSNorm in-register on RDNA4 up to d=128 (bv=128, nw=8, 0 spills)
-    # and on SM80+ up to d=64 (bv=64, nw=4, 0 spills), keeping split-V when norm is absent or wider.
-    amd_conv_128_norm = triton_gdn._select_recurrent_schedule(
-        target, 128, d_v=128, has_rms_norm=True, has_conv=True
-    )
-    assert (
-        amd_conv_128_norm.block_v,
-        amd_conv_128_norm.num_warps,
-        amd_conv_128_norm.lds_only_fences,
-    ) == (128, 8, True)
-    amd_conv_128 = triton_gdn._select_recurrent_schedule(
-        target, 128, d_v=128, has_rms_norm=False, has_conv=True
-    )
-    assert (amd_conv_128.block_v, amd_conv_128.num_warps, amd_conv_128.lds_only_fences) == (
-        64,
-        4,
-        True,
-    )
-    amd_conv_64 = triton_gdn._select_recurrent_schedule(
-        target, 64, d_v=64, has_rms_norm=True, has_conv=True
-    )
-    assert (amd_conv_64.block_v, amd_conv_64.num_warps, amd_conv_64.lds_only_fences) == (
-        64,
-        4,
-        True,
-    )
-    amd_conv_256 = triton_gdn._select_recurrent_schedule(target, 256, has_conv=True)
-    assert (amd_conv_256.block_v, amd_conv_256.num_warps, amd_conv_256.lds_only_fences) == (
-        16,
-        8,
-        True,
-    )
-    nv_conv_64 = triton_gdn._select_recurrent_schedule(
-        sm120, 64, d_v=64, has_rms_norm=True, has_conv=True
-    )
-    assert (nv_conv_64.block_v, nv_conv_64.num_warps) == (64, 4)
-    nv_conv_128 = triton_gdn._select_recurrent_schedule(
-        sm120, 128, d_v=128, has_rms_norm=True, has_conv=True
-    )
-    assert (nv_conv_128.block_v, nv_conv_128.num_warps) == (16, 2)
+    nv_256 = triton_gdn._select_recurrent_schedule(sm120, 256)
+    assert (nv_256.block_v, nv_256.num_warps) == (16, 4)
 
     for dtype in (torch.bfloat16, torch.float16):
         s128 = triton_gdn._select_chunk_schedule(target, dtype=dtype, block_k=128, d_v=128)
@@ -2379,12 +2306,14 @@ def test_gdn_fused_conv_validation_and_meta() -> None:
     assert meta_out.device.type == "meta"
 
 
-def _assert_conv_m1_launches(launched: list[str], *, kernel_size: int, with_norm: bool) -> None:
-    if kernel_size <= triton_gdn._FUSED_CONV_STATIC_MAX_K:
-        assert launched[0] == "gdn_conv_recurrent_kernel", launched
+def _assert_conv_m1_launches(
+    launched: list[str], *, kernel_size: int, dilation: int, with_norm: bool
+) -> None:
+    if kernel_size <= triton_gdn._FUSED_CONV_MAX_K and dilation == 1:
+        assert launched[0] == "gdn_recurrent_kernel", launched
         assert "causal_conv1d_step_kernel" not in launched, launched
         if not with_norm:
-            assert launched == ["gdn_conv_recurrent_kernel"], launched
+            assert launched == ["gdn_recurrent_kernel"], launched
     else:
         assert {"causal_conv1d_step_kernel", "gdn_recurrent_kernel"} <= set(launched), launched
 
@@ -2568,7 +2497,9 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
                     **conv_kw,  # type: ignore[arg-type]
                 )
             )
-            _assert_conv_m1_launches(launched, kernel_size=kernel_size, with_norm=with_norm)
+            _assert_conv_m1_launches(
+                launched, kernel_size=kernel_size, dilation=dilation, with_norm=with_norm
+            )
 
             out_t_ref = gated_delta_net_reference(
                 qt,
@@ -2613,7 +2544,7 @@ def test_gdn_fused_conv_multi_step_read_only_overflow_and_edge_modes(device: str
     cw = torch.randn(c_dim, 4, device=device, dtype=torch.bfloat16) * 0.2
 
     with torch.inference_mode():
-        # 1. Multi-step commit=True (T=3, ring_size=4) routes through ring conv1d + GDN cleanly.
+        # 1. Multi-step commit=True on a tight ring (T=3, ring_size=4) uses 2-launch conv + GDN.
         q, k, v, _g, beta = _make_inputs(
             batch, 3, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16, with_g=False
         )
@@ -2636,8 +2567,7 @@ def test_gdn_fused_conv_multi_step_read_only_overflow_and_edge_modes(device: str
                 conv_activation="none",
             )
         )
-        assert "causal_conv1d_step_kernel" in launched3, launched3
-        assert "gdn_recurrent_kernel" in launched3, launched3
+        assert launched3 == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], launched3
         ref3 = gated_delta_net_reference(
             q,
             k,
@@ -2674,7 +2604,7 @@ def test_gdn_fused_conv_multi_step_read_only_overflow_and_edge_modes(device: str
                 conv_state_pos=pos,
             )
         )
-        assert launched_ro_m1 == ["gdn_conv_recurrent_kernel"], launched_ro_m1
+        assert launched_ro_m1 == ["gdn_recurrent_kernel"], launched_ro_m1
         ref_ro_m1 = gated_delta_net_reference(
             q4[:, :1],
             k4[:, :1],
@@ -2691,19 +2621,22 @@ def test_gdn_fused_conv_multi_step_read_only_overflow_and_edge_modes(device: str
         assert torch.equal(cs4, cs4_before)
         assert torch.equal(st, st_before)
 
-        # 3. Multi-step commit=False (T=4, ring_size=4) leaves both states untouched.
-        out_ro = gated_delta_net(
-            q4,
-            k4,
-            v4,
-            g4,
-            b4,
-            state=st,
-            commit=False,
-            conv_weight=cw,
-            conv_state=cs4,
-            conv_state_pos=pos,
+        # 3. Multi-step commit=False (T=4, ring_size=4) -> 1 fused launch, leaves states untouched.
+        out_ro, launched_ro = _record_triton_launches(
+            lambda: gated_delta_net(
+                q4,
+                k4,
+                v4,
+                g4,
+                b4,
+                state=st,
+                commit=False,
+                conv_weight=cw,
+                conv_state=cs4,
+                conv_state_pos=pos,
+            )
         )
+        assert launched_ro == ["gdn_recurrent_kernel"], launched_ro
         ref_ro = gated_delta_net_reference(
             q4,
             k4,
@@ -2720,21 +2653,24 @@ def test_gdn_fused_conv_multi_step_read_only_overflow_and_edge_modes(device: str
         assert torch.equal(cs4, cs4_before)
         assert torch.equal(st, st_before)
 
-        # 4. Multi-step commit=True (T=4, ring_size=4) matches reference ring & GDN state.
+        # 4. Multi-step commit=True (T=4, ring_size=4 tight ring) uses 2-launch conv + GDN fallback.
         cs4_ref = cs4.clone()
         st_ref = st.clone()
-        out_ov = gated_delta_net(
-            q4,
-            k4,
-            v4,
-            g4,
-            b4,
-            state=st,
-            commit=True,
-            conv_weight=cw,
-            conv_state=cs4,
-            conv_state_pos=pos,
+        out_ov, launched_ov = _record_triton_launches(
+            lambda: gated_delta_net(
+                q4,
+                k4,
+                v4,
+                g4,
+                b4,
+                state=st,
+                commit=True,
+                conv_weight=cw,
+                conv_state=cs4,
+                conv_state_pos=pos,
+            )
         )
+        assert launched_ov == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], launched_ov
         ref_ov = gated_delta_net_reference(
             q4,
             k4,
@@ -2757,11 +2693,70 @@ def test_gdn_fused_conv_multi_step_read_only_overflow_and_edge_modes(device: str
                 q4[:, :1], k4[:, :1], v4[:, :1], g4[:, :1], b4[:, :1], conv_weight=cw
             )
         )
-        assert launched_sl == ["gdn_conv_recurrent_kernel"], launched_sl
+        assert launched_sl == ["gdn_recurrent_kernel"], launched_sl
         ref_sl = gated_delta_net_reference(
             q4[:, :1], k4[:, :1], v4[:, :1], g4[:, :1], b4[:, :1], conv_weight=cw
         )
         torch.testing.assert_close(out_sl, ref_sl, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gdn_fused_conv_fp32_weight_shiftreg_dtype_parity(device: str) -> None:
+    """BF16 QKV with FP32 conv weights keeps shift-register history in activation dtype."""
+    torch.manual_seed(1985)
+    batch, seq_len, h_k, h_v, d_k, d_v = 2, 4, 4, 8, 64, 64
+    c_dim = 2 * h_k * d_k + h_v * d_v
+    q, k, v, g, beta = _make_inputs(
+        batch, seq_len, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16
+    )
+    cw_fp32 = torch.randn(c_dim, 4, device=device, dtype=torch.float32) * 0.2
+    cb_fp32 = torch.randn(c_dim, device=device, dtype=torch.float32) * 0.05
+
+    with torch.inference_mode():
+        # Stateless K=4 (conv_state=None): all history registers start from activation-dtype zeros.
+        out_sl, launched_sl = _record_triton_launches(
+            lambda: gated_delta_net(q, k, v, g, beta, conv_weight=cw_fp32, conv_bias=cb_fp32)
+        )
+        assert launched_sl == ["gdn_recurrent_kernel"], launched_sl
+        ref_sl = gated_delta_net_reference(q, k, v, g, beta, conv_weight=cw_fp32, conv_bias=cb_fp32)
+        torch.testing.assert_close(out_sl, ref_sl, atol=2e-2, rtol=2e-2)
+
+        # Stateful K=3 (unused h0 slot must still initialize in activation dtype, not FP32).
+        cs8 = torch.randn(batch, 8, c_dim, device=device, dtype=torch.bfloat16) * 0.2
+        cs8_ref = cs8.clone()
+        st = torch.randn(batch, h_v, d_k, d_v, device=device, dtype=torch.float32) * 0.1
+        st_ref = st.clone()
+        pos = torch.tensor([5, 7], device=device, dtype=torch.int32)
+        out_k3, launched_k3 = _record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                state=st,
+                conv_weight=cw_fp32[:, :3],
+                conv_bias=cb_fp32,
+                conv_state=cs8,
+                conv_state_pos=pos,
+            )
+        )
+        assert launched_k3 == ["gdn_recurrent_kernel"], launched_k3
+        ref_k3 = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=st_ref,
+            conv_weight=cw_fp32[:, :3],
+            conv_bias=cb_fp32,
+            conv_state=cs8_ref,
+            conv_state_pos=pos,
+        )
+        torch.testing.assert_close(out_k3, ref_k3, atol=2e-2, rtol=2e-2)
+        assert torch.equal(cs8, cs8_ref)
+        torch.testing.assert_close(st, st_ref, atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -2956,3 +2951,334 @@ def test_gdn_fused_conv_single_graph_multi_step_replay(device: str) -> None:
             )
             torch.testing.assert_close(static_out, out_ref, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(static_state, ref_state, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    ("seq_len", "dims", "dtype", "ring_size", "kernel_size", "dilation", "with_norm"),
+    [
+        # Wide ring (ring_size >= state_len + seq_len) -> single-kernel inline commit!
+        (6, (16, 32, 128, 128), torch.bfloat16, 16, 4, 1, False),
+        (8, (16, 48, 128, 128), torch.bfloat16, 16, 4, 1, True),
+        (4, (4, 8, 64, 64), torch.float16, 8, 4, 1, True),
+        # Tight ring (ring_size < state_len + seq_len) -> fused verify (ro), 2-launch commit (rw).
+        (6, (16, 32, 128, 128), torch.bfloat16, 4, 4, 1, True),
+        (15, (4, 8, 128, 128), torch.bfloat16, 4, 4, 1, False),
+        # Shift-register K=1, 2, 3 (tight + wide + non-pow2 rings).
+        (4, (2, 4, 64, 64), torch.bfloat16, 1, 1, 1, False),
+        (5, (2, 4, 64, 64), torch.bfloat16, 2, 2, 1, False),
+        (5, (2, 4, 64, 64), torch.bfloat16, 7, 3, 1, False),
+        # Fallback paths (K > 4, dilation > 1) and wide d_v > 256.
+        (4, (4, 8, 64, 64), torch.float16, 5, 4, 1, True),
+        (4, (2, 4, 64, 64), torch.bfloat16, 5, 5, 1, False),
+        (3, (2, 4, 128, 128), torch.bfloat16, 8, 8, 1, False),
+        (4, (2, 4, 48, 48), torch.float32, 10, 4, 3, False),
+        (3, (2, 4, 64, 300), torch.bfloat16, 8, 4, 1, False),
+    ],
+    ids=[
+        "m6-wide-ring16-qwen35b",
+        "m8-wide-ring16-qwen48h-norm",
+        "m4-d64-fp16-norm-wide-ring8",
+        "m6-tight-ring4-qwen35b-norm",
+        "m15-tight-ring4-boundary",
+        "m4-k1-stateless",
+        "m5-k2-tight-ring2",
+        "m5-k3-wide-nonpow2-ring7",
+        "m4-d64-fp16-norm-tight-ring5",
+        "m4-k5-fallback-ring5",
+        "m3-k8-fallback-d128-ring8",
+        "m4-odd-d48-fp32-dil3-ring10",
+        "m3-wide-dv300-wide-ring8",
+    ],
+)
+def test_gdn_fused_conv_speculative_multi_step_parity(
+    device: str,
+    seq_len: int,
+    dims: tuple[int, int, int, int],
+    dtype: torch.dtype,
+    ring_size: int,
+    kernel_size: int,
+    dilation: int,
+    with_norm: bool,
+) -> None:
+    torch.manual_seed(3100 + seq_len * 17 + kernel_size * 7 + dilation)
+    h_k, h_v, d_k, d_v = dims
+    batch = 3
+    c_dim = 2 * h_k * d_k + h_v * d_v
+    state_len = (kernel_size - 1) * dilation
+    tol = 2e-2 if dtype is torch.bfloat16 else (1e-2 if dtype is torch.float16 else 2e-4)
+
+    q, k, v, a_raw, b_raw = _make_inputs(
+        batch, seq_len, h_k, h_v, d_k, d_v, device=device, dtype=dtype
+    )
+    # Use mismatched state / conv_state slot pools plus negative & out-of-range guard indices.
+    st0 = torch.randn(4, h_v, d_k, d_v, device=device, dtype=torch.float32) * 0.1
+    cs0 = torch.randn(3, ring_size, c_dim, device=device, dtype=dtype) * 0.2
+    common_kw: dict[str, object] = {
+        "a_log": torch.randn(h_v, device=device, dtype=torch.float32) * 0.2,
+        "dt_bias": torch.randn(h_v, device=device, dtype=torch.float32) * 0.1,
+        "norm_weight": torch.randn(d_v, device=device, dtype=dtype) * 0.25 + 1.0
+        if with_norm
+        else None,
+        "norm_eps": 1e-6 if with_norm else None,
+        "norm_gate": (
+            torch.randn(batch, seq_len, h_v, d_v, device=device, dtype=dtype) * 0.3
+            if with_norm
+            else None
+        ),
+        "state_indices": torch.tensor([1, 3, -1], device=device, dtype=torch.int32),
+        "conv_weight": torch.randn(c_dim, kernel_size, device=device, dtype=dtype) * 0.2,
+        "conv_bias": torch.randn(c_dim, device=device, dtype=dtype) * 0.05,
+        "conv_state_pos": torch.tensor([ring_size + 2, 0, 5], device=device, dtype=torch.int32),
+        "conv_dilation": dilation,
+        "conv_activation": "silu",
+    }
+
+    can_fuse_ro = kernel_size <= triton_gdn._FUSED_CONV_MAX_K and dilation == 1
+    can_fuse_rw = can_fuse_ro and (state_len == 0 or ring_size >= state_len + seq_len)
+
+    with torch.inference_mode():
+        # 1. Speculative verify (commit=False): fused GDN kernel for K <= 4, dilation == 1.
+        st_ro = st0.clone()
+        cs_ro = cs0.clone()
+        out_ro, launched_ro = _record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                a_raw,
+                b_raw,
+                state=st_ro,
+                conv_state=cs_ro,
+                commit=False,
+                **common_kw,  # type: ignore[arg-type]
+            )
+        )
+        if can_fuse_ro:
+            assert launched_ro[0] == "gdn_recurrent_kernel", launched_ro
+            assert "causal_conv1d_step_kernel" not in launched_ro, launched_ro
+            if not with_norm:
+                assert launched_ro == ["gdn_recurrent_kernel"], launched_ro
+        else:
+            assert {"causal_conv1d_step_kernel", "gdn_recurrent_kernel"} <= set(launched_ro), (
+                launched_ro
+            )
+        ref_ro = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            a_raw,
+            b_raw,
+            state=st0.clone(),
+            conv_state=cs0.clone(),
+            commit=False,
+            **common_kw,  # type: ignore[arg-type]
+        )
+        torch.testing.assert_close(out_ro, ref_ro, atol=tol, rtol=tol)
+        assert torch.equal(st_ro, st0)
+        assert torch.equal(cs_ro, cs0)
+
+        # 2. Commit (commit=True): inline single-kernel when race-free, else 2-launch fallback.
+        st_rw = st0.clone()
+        cs_rw = cs0.clone()
+        st_ref = st0.clone()
+        cs_ref = cs0.clone()
+        out_rw, launched_rw = _record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                a_raw,
+                b_raw,
+                state=st_rw,
+                conv_state=cs_rw,
+                commit=True,
+                **common_kw,  # type: ignore[arg-type]
+            )
+        )
+        if can_fuse_rw:
+            assert launched_rw[0] == "gdn_recurrent_kernel", launched_rw
+            assert "causal_conv1d_step_kernel" not in launched_rw, launched_rw
+            if not with_norm:
+                assert launched_rw == ["gdn_recurrent_kernel"], launched_rw
+        else:
+            assert {"causal_conv1d_step_kernel", "gdn_recurrent_kernel"} <= set(launched_rw), (
+                launched_rw
+            )
+
+        ref_rw = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            a_raw,
+            b_raw,
+            state=st_ref,
+            conv_state=cs_ref,
+            commit=True,
+            **common_kw,  # type: ignore[arg-type]
+        )
+        torch.testing.assert_close(out_rw, ref_rw, atol=tol, rtol=tol)
+        torch.testing.assert_close(st_rw, st_ref, atol=tol, rtol=tol)
+        assert torch.equal(cs_rw, cs_ref)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gdn_fused_conv_strided_qkv_parity(device: str) -> None:
+    torch.manual_seed(3500)
+    h_k, h_v, d_k, d_v = 8, 16, 128, 128
+    c_dim = 2 * h_k * d_k + h_v * d_v
+    seq_len = 6
+    cb = torch.randn(c_dim, device=device, dtype=torch.bfloat16) * 0.05
+    a_log = torch.randn(h_v, device=device, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn(h_v, device=device, dtype=torch.float32) * 0.1
+
+    with torch.inference_mode():
+        # Non-contiguous last-dim Q/K/V (xd_contiguous=False) on fused inline commit and fallback.
+        for ks, dil, rsz in ((4, 1, 16), (4, 2, 8)):
+            cw_s = torch.randn(c_dim, ks, device=device, dtype=torch.bfloat16) * 0.2
+            q_s = (
+                torch.randn(1, h_k, d_k, seq_len, device=device, dtype=torch.bfloat16).permute(
+                    0, 3, 1, 2
+                )
+                * 0.2
+            )
+            k_s = (
+                torch.randn(1, h_k, d_k, seq_len, device=device, dtype=torch.bfloat16).permute(
+                    0, 3, 1, 2
+                )
+                * 0.2
+            )
+            v_s = (
+                torch.randn(1, h_v, d_v, seq_len, device=device, dtype=torch.bfloat16).permute(
+                    0, 3, 1, 2
+                )
+                * 0.2
+            )
+            assert q_s.stride(-1) != 1
+            assert v_s.stride(-1) != 1
+            a_s = torch.randn(1, seq_len, h_v, device=device, dtype=torch.float32) * 0.3
+            b_s = torch.randn(1, seq_len, h_v, device=device, dtype=torch.float32) * 0.3
+            st_s = torch.randn(1, h_v, d_k, d_v, device=device, dtype=torch.float32) * 0.1
+            cs_s = torch.randn(1, rsz, c_dim, device=device, dtype=torch.bfloat16) * 0.2
+            pos_s = torch.tensor([2], device=device, dtype=torch.int32)
+            st_ref, cs_ref = st_s.clone(), cs_s.clone()
+            out_s = gated_delta_net(
+                q_s,
+                k_s,
+                v_s,
+                a_s,
+                b_s,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                state=st_s,
+                conv_weight=cw_s,
+                conv_bias=cb,
+                conv_state=cs_s,
+                conv_state_pos=pos_s,
+                conv_dilation=dil,
+                commit=True,
+            )
+            ref_s = gated_delta_net_reference(
+                q_s,
+                k_s,
+                v_s,
+                a_s,
+                b_s,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                state=st_ref,
+                conv_weight=cw_s,
+                conv_bias=cb,
+                conv_state=cs_ref,
+                conv_state_pos=pos_s,
+                conv_dilation=dil,
+                commit=True,
+            )
+            torch.testing.assert_close(out_s, ref_s, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(st_s, st_ref, atol=2e-2, rtol=2e-2)
+            assert torch.equal(cs_s, cs_ref)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(("ring_size", "commit"), [(4, False), (4, True), (16, True)])
+def test_gdn_fused_conv_speculative_cudagraph(device: str, ring_size: int, commit: bool) -> None:
+    torch.manual_seed(3550 + ring_size * 3 + int(commit))
+    h_k, h_v, d_k, d_v, seq_len = 8, 16, 128, 128, 6
+    qk_dim = h_k * d_k
+    c_dim = 2 * qk_dim + h_v * d_v
+    shared_kw: dict[str, object] = {
+        "a_log": torch.randn(h_v, device=device, dtype=torch.float32) * 0.2,
+        "dt_bias": torch.randn(h_v, device=device, dtype=torch.float32) * 0.1,
+        "norm_weight": torch.randn(d_v, device=device, dtype=torch.bfloat16) * 0.2 + 1.0,
+        "norm_eps": 1e-6,
+        "commit": commit,
+        "conv_weight": torch.randn(c_dim, 4, device=device, dtype=torch.bfloat16) * 0.2,
+        "conv_bias": torch.randn(c_dim, device=device, dtype=torch.bfloat16) * 0.05,
+    }
+
+    with torch.inference_mode():
+        static_qkv = torch.zeros(1, seq_len, c_dim, device=device, dtype=torch.bfloat16)
+        static_a = torch.zeros(1, seq_len, h_v, device=device, dtype=torch.float32)
+        static_b = torch.zeros(1, seq_len, h_v, device=device, dtype=torch.float32)
+        static_z = torch.zeros(1, seq_len, h_v, d_v, device=device, dtype=torch.bfloat16)
+        static_state = torch.randn(1, h_v, d_k, d_v, device=device, dtype=torch.float32) * 0.1
+        static_conv = torch.randn(1, ring_size, c_dim, device=device, dtype=torch.bfloat16) * 0.1
+        static_pos = torch.zeros(1, device=device, dtype=torch.int32)
+        static_out = torch.empty(1, seq_len, h_v, d_v, device=device, dtype=torch.bfloat16)
+
+        def _body() -> torch.Tensor:
+            return gated_delta_net(
+                static_qkv[:, :, :qk_dim].view(1, seq_len, h_k, d_k),
+                static_qkv[:, :, qk_dim : 2 * qk_dim].view(1, seq_len, h_k, d_k),
+                static_qkv[:, :, 2 * qk_dim :].view(1, seq_len, h_v, d_v),
+                static_a,
+                static_b,
+                norm_gate=static_z,
+                state=static_state,
+                conv_state=static_conv,
+                conv_state_pos=static_pos,
+                **shared_kw,  # type: ignore[arg-type]
+            )
+
+        st_init, cs_init = static_state.clone(), static_conv.clone()
+        _body()
+        static_state.copy_(st_init)
+        static_conv.copy_(cs_init)
+        static_pos.zero_()
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out.copy_(_body())
+        static_state.copy_(st_init)
+        static_conv.copy_(cs_init)
+        static_pos.zero_()
+
+        ref_state, ref_conv = st_init.clone(), cs_init.clone()
+        for step in range(4):
+            torch.manual_seed(3600 + step)
+            static_qkv.copy_(torch.randn_like(static_qkv) * 0.25)
+            static_a.copy_(torch.randn_like(static_a) * 0.25)
+            static_b.copy_(torch.randn_like(static_b) * 0.25)
+            static_z.copy_(torch.randn_like(static_z) * 0.25)
+            static_pos.fill_(step * seq_len if commit else 0)
+            graph.replay()
+
+            ref_out = gated_delta_net_reference(
+                static_qkv[:, :, :qk_dim].view(1, seq_len, h_k, d_k),
+                static_qkv[:, :, qk_dim : 2 * qk_dim].view(1, seq_len, h_k, d_k),
+                static_qkv[:, :, 2 * qk_dim :].view(1, seq_len, h_v, d_v),
+                static_a,
+                static_b,
+                norm_gate=static_z,
+                state=ref_state,
+                conv_state=ref_conv,
+                conv_state_pos=static_pos,
+                **shared_kw,  # type: ignore[arg-type]
+            )
+            torch.testing.assert_close(static_out, ref_out, atol=2e-2, rtol=2e-2)
+            if not commit:
+                assert torch.equal(static_state, st_init)
+                assert torch.equal(static_conv, cs_init)
+        torch.testing.assert_close(static_state, ref_state, atol=2e-2, rtol=2e-2)
+        assert torch.equal(static_conv, ref_conv)

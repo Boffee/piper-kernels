@@ -49,7 +49,7 @@ _CHUNK_SIZE = 64
 _CHUNK_MIN_SEQ_LEN = 16
 _CHUNK_MAX_DK = 128
 _RECURRENT_MAX_DK = 256
-_FUSED_CONV_STATIC_MAX_K = 8
+_FUSED_CONV_MAX_K = 4
 
 
 def _select_recurrent_schedule(
@@ -58,16 +58,15 @@ def _select_recurrent_schedule(
     *,
     d_v: int = 0,
     has_rms_norm: bool = False,
-    has_conv: bool = False,
 ) -> GdnRecurrentSchedule:
     """Return the launch schedule for ``gdn_recurrent_kernel`` on ``target``."""
     if _nvidia_policy.supports_target(target):
         return _nvidia_policy.select_gdn_recurrent_schedule(
-            target, block_k, d_v=d_v, has_rms_norm=has_rms_norm, has_conv=has_conv
+            target, block_k, d_v=d_v, has_rms_norm=has_rms_norm
         )
     if _amd_policy.supports_target(target):
         return _amd_policy.select_gdn_recurrent_schedule(
-            target, block_k, d_v=d_v, has_rms_norm=has_rms_norm, has_conv=has_conv
+            target, block_k, d_v=d_v, has_rms_norm=has_rms_norm
         )
     if has_rms_norm and block_k <= 64 and 0 < d_v <= 64:
         full_v = max(16, triton.next_power_of_2(d_v))
@@ -121,8 +120,16 @@ def _l2_normalize_1d(vec, eps):
 
 
 @triton.jit
-def _softplus_decay_f32(a_val, b_val, a_log_val, dt_val, has_dt_bias: tl.constexpr):
-    """Compute exact FP32 ``g = -exp(a_log) * softplus(a + dt_bias)`` and ``beta = sigmoid(b)``."""
+def _l2_normalize_pair(q_val, k_val, eps):
+    """L2-normalize Q and K together in a single cross-warp reduction."""
+    sq_pair = tl.sum(tl.join(q_val * q_val, k_val * k_val), axis=0)
+    q_sq, k_sq = tl.split(sq_pair)
+    return q_val * tl.rsqrt(q_sq + eps), k_val * tl.rsqrt(k_sq + eps)
+
+
+@triton.jit
+def _softplus_decay_f32(a_val, b_val, neg_exp_alog, dt_val, has_dt_bias: tl.constexpr):
+    """Compute exact FP32 ``g = neg_exp_alog * softplus(a + dt_bias)`` and ``beta = sigmoid(b)``."""
     if has_dt_bias:
         a_val = a_val + dt_val
     safe_a = tl.where(a_val > 20.0, 0.0, a_val)
@@ -131,7 +138,7 @@ def _softplus_decay_f32(a_val, b_val, a_log_val, dt_val, has_dt_bias: tl.constex
     one_plus = 1.0 + exp_a
     log1p_exp = tl.where(one_plus == 1.0, exp_a, exp_a * (tl.log(one_plus) / (one_plus - 1.0)))
     softplus_a = tl.where(a_val > 20.0, a_val, log1p_exp)
-    return -tl.exp(a_log_val) * softplus_a, tl.sigmoid(b_val)
+    return neg_exp_alog * softplus_a, tl.sigmoid(b_val)
 
 
 @triton.jit
@@ -167,70 +174,204 @@ def _apply_rms_norm_gate(
 
 
 @triton.jit
-def _gdn_finish_step_and_store(
-    s_tile,
-    q_val,
-    k_val,
-    v_val,
-    g_step_ptr,
-    b_step_ptr,
-    z_step_ptr,
-    o_step_ptr,
-    d_v,
-    offs_v,
-    v_mask,
-    a_log_val,
-    dt_val,
-    nw_val,
-    scale,
-    l2norm_eps,
-    norm_eps,
-    stride_zd,
-    stride_od,
-    has_g: tl.constexpr,
-    fuse_softplus: tl.constexpr,
-    has_dt_bias: tl.constexpr,
-    use_qk_l2norm: tl.constexpr,
-    fuse_norm: tl.constexpr,
-    has_norm_weight: tl.constexpr,
-    has_norm_gate: tl.constexpr,
-    norm_gate_silu: tl.constexpr,
-    block_v: tl.constexpr,
+def _load_conv_shift(
+    cw_ptr,
+    cb_ptr,
+    cs_base,
+    ch_base,
+    offs_d,
+    c_mask,
+    c_valid,
+    ring_pos,
+    ring_size,
+    stride_wc,
+    stride_wk,
+    stride_cb,
+    stride_cst,
+    has_bias: tl.constexpr,
+    has_conv_state: tl.constexpr,
+    pow2_ring: tl.constexpr,
+    kernel_size: tl.constexpr,
 ):
-    """Apply L2-norm, softplus gates, one GDN step, optional RMSNorm+gate, and store output."""
-    if use_qk_l2norm:
-        q_val = _l2_normalize_1d(q_val, l2norm_eps)
-        k_val = _l2_normalize_1d(k_val, l2norm_eps)
-    q_val = q_val * scale
-    b_val = tl.load(b_step_ptr).to(tl.float32)
-    g_val = tl.load(g_step_ptr).to(tl.float32) if has_g else 0.0
-    if fuse_softplus:
-        g_val, b_val = _softplus_decay_f32(g_val, b_val, a_log_val, dt_val, has_dt_bias=has_dt_bias)
-    s_tile = _gdn_recurrent_step(s_tile, k_val, v_val, g_val, b_val, has_g=has_g)
-    o_val = tl.sum(s_tile * q_val[:, None], axis=0)
-    if fuse_norm:
-        z_val = (
-            tl.load(z_step_ptr + offs_v * stride_zd, mask=v_mask, other=0.0).to(tl.float32)
-            if has_norm_gate
-            else tl.zeros([block_v], dtype=tl.float32)
-        )
-        o_val = _apply_rms_norm_gate(
-            o_val,
-            d_v,
-            v_mask,
-            norm_eps,
-            nw_val,
-            z_val,
-            has_norm_weight=has_norm_weight,
-            has_norm_gate=has_norm_gate,
-            norm_gate_silu=norm_gate_silu,
-            reduce_axis=0,
-        )
-    tl.store(o_step_ptr + offs_v * stride_od, o_val.to(o_step_ptr.dtype.element_ty), mask=v_mask)
-    return s_tile
+    """Preload right-aligned weights and up to 3 history tokens in input dtype (``K <= 4, d=1``)."""
+    offs_c = ch_base + offs_d
+    w_off = offs_c * stride_wc
+    w_last = tl.load((cw_ptr + (kernel_size - 1) * stride_wk) + w_off, mask=c_mask, other=0.0)
+    z = tl.zeros_like(w_last)
+    # Keep loop-carried history registers in activation dtype even when conv_weight is FP32.
+    z_h = z.to(cs_base.dtype.element_ty)
+    w0 = tl.load(cw_ptr + w_off, mask=c_mask, other=0.0) if kernel_size >= 4 else z
+    w1 = (
+        tl.load((cw_ptr + (kernel_size - 3) * stride_wk) + w_off, mask=c_mask, other=0.0)
+        if kernel_size >= 3
+        else z
+    )
+    w2 = (
+        tl.load((cw_ptr + (kernel_size - 2) * stride_wk) + w_off, mask=c_mask, other=0.0)
+        if kernel_size >= 2
+        else z
+    )
+    b = tl.load(cb_ptr + offs_c * stride_cb, mask=c_mask, other=0.0) if has_bias else z
+    if has_conv_state and kernel_size >= 4:
+        r0 = _ring_wrap(ring_pos - 3, ring_size, pow2_ring=pow2_ring)
+        h0 = tl.load(cs_base + r0 * stride_cst + offs_c, mask=c_mask & c_valid, other=0.0)
+    else:
+        h0 = z_h
+    if has_conv_state and kernel_size >= 3:
+        r1 = _ring_wrap(ring_pos - 2, ring_size, pow2_ring=pow2_ring)
+        h1 = tl.load(cs_base + r1 * stride_cst + offs_c, mask=c_mask & c_valid, other=0.0)
+    else:
+        h1 = z_h
+    if has_conv_state and kernel_size >= 2:
+        r2 = _ring_wrap(ring_pos - 1, ring_size, pow2_ring=pow2_ring)
+        h2 = tl.load(cs_base + r2 * stride_cst + offs_c, mask=c_mask & c_valid, other=0.0)
+    else:
+        h2 = z_h
+    return w0, w1, w2, w_last, b, h0, h1, h2
 
 
 @triton.jit
+def _eval_conv_shift(
+    x_raw,
+    h0,
+    h1,
+    h2,
+    w0,
+    w1,
+    w2,
+    w_last,
+    b,
+    has_bias: tl.constexpr,
+    apply_silu: tl.constexpr,
+    kernel_size: tl.constexpr,
+):
+    """Apply one right-aligned shift-register conv1d step and shift history registers."""
+    acc = x_raw.to(tl.float32) * w_last.to(tl.float32)
+    if kernel_size >= 4:
+        acc += h0.to(tl.float32) * w0.to(tl.float32)
+    if kernel_size >= 3:
+        acc += h1.to(tl.float32) * w1.to(tl.float32)
+    if kernel_size >= 2:
+        acc += h2.to(tl.float32) * w2.to(tl.float32)
+    if has_bias:
+        acc += b.to(tl.float32)
+    if apply_silu:
+        acc = acc * tl.sigmoid(acc)
+    # Match standalone causal_conv1d -> gated_delta_net rounding identically.
+    return acc.to(x_raw.dtype).to(tl.float32), h1, h2, x_raw
+
+
+@triton.jit
+def _store_conv_shift(
+    cs_base,
+    ch_base,
+    offs_d,
+    c_mask,
+    c_valid,
+    write_mask,
+    ring_pos,
+    seq_len,
+    ring_size,
+    stride_cst,
+    h0,
+    h1,
+    h2,
+    pow2_ring: tl.constexpr,
+    kernel_size: tl.constexpr,
+):
+    """Commit final ``min(seq_len, kernel_size - 1)`` tokens from shift registers branchlessly."""
+    offs_c = ch_base + offs_d
+    m = c_mask & c_valid & write_mask
+    if kernel_size >= 2:
+        idx = _ring_wrap(ring_pos + seq_len - 1, ring_size, pow2_ring=pow2_ring)
+        tl.store(cs_base + idx * stride_cst + offs_c, h2, mask=m & (seq_len >= 1))
+    if kernel_size >= 3:
+        idx = _ring_wrap(ring_pos + seq_len - 2, ring_size, pow2_ring=pow2_ring)
+        tl.store(cs_base + idx * stride_cst + offs_c, h1, mask=m & (seq_len >= 2))
+    if kernel_size >= 4:
+        idx = _ring_wrap(ring_pos + seq_len - 3, ring_size, pow2_ring=pow2_ring)
+        tl.store(cs_base + idx * stride_cst + offs_c, h0, mask=m & (seq_len >= 3))
+
+
+@triton.jit
+def _conv1d_step_wide_v(
+    x_head_ptr,
+    t,
+    seq_len,
+    offs_d,
+    stride_xt,
+    stride_xd,
+    ch_base,
+    c_mask,
+    cw_ptr,
+    cb_ptr,
+    cs_base,
+    c_valid,
+    write_mask,
+    ring_pos,
+    ring_size,
+    stride_wc,
+    stride_wk,
+    stride_cb,
+    stride_cst,
+    has_bias: tl.constexpr,
+    apply_silu: tl.constexpr,
+    has_conv_state: tl.constexpr,
+    commit_x: tl.constexpr,
+    pow2_ring: tl.constexpr,
+    xd_contiguous: tl.constexpr,
+    kernel_size: tl.constexpr,
+):
+    """Low-register ring conv1d step (``K <= 4, d=1``) for wide-V tiles (``block_v > 32``)."""
+    # Runtime tap range prevents MLIR LICM from hoisting K 64-bit weight pointer vectors
+    # across the outer seq_len recurrence loop on wide-V (fused-norm / RDNA4) tiles.
+    offs_c = ch_base + offs_d
+    d_off = offs_d if xd_contiguous else offs_d * stride_xd
+    x_raw = tl.load(x_head_ptr + t * stride_xt + d_off, mask=c_mask, other=0.0)
+    x_f32 = x_raw.to(tl.float32)
+    w_last = tl.load(
+        (cw_ptr + (kernel_size - 1) * stride_wk) + offs_c * stride_wc, mask=c_mask, other=0.0
+    ).to(tl.float32)
+    acc = w_last * x_f32
+    if has_bias:
+        acc += tl.load(cb_ptr + offs_c * stride_cb, mask=c_mask, other=0.0).to(tl.float32)
+    state_len = kernel_size - 1
+    for tap in range(state_len):
+        src_t = t - (state_len - tap)
+        if xd_contiguous and has_conv_state:
+            in_x = src_t >= 0
+            r_idx = _ring_wrap(ring_pos + src_t, ring_size, pow2_ring=pow2_ring)
+            tap_base = (
+                x_head_ptr + src_t * stride_xt if in_x else cs_base + r_idx * stride_cst + ch_base
+            )
+            tok = tl.load(tap_base + offs_d, mask=c_mask & (in_x | c_valid), other=0.0).to(
+                tl.float32
+            )
+        elif src_t >= 0:
+            tok = tl.load(x_head_ptr + src_t * stride_xt + d_off, mask=c_mask, other=0.0).to(
+                tl.float32
+            )
+        elif has_conv_state:
+            r_idx = _ring_wrap(ring_pos + src_t, ring_size, pow2_ring=pow2_ring)
+            tok = tl.load(
+                cs_base + r_idx * stride_cst + offs_c, mask=c_mask & c_valid, other=0.0
+            ).to(tl.float32)
+        else:
+            tok = tl.zeros_like(x_f32)
+        w_t = tl.load((cw_ptr + tap * stride_wk) + offs_c * stride_wc, mask=c_mask, other=0.0).to(
+            tl.float32
+        )
+        acc += w_t * tok
+    if apply_silu:
+        acc = acc * tl.sigmoid(acc)
+    if has_conv_state and commit_x:
+        should_write = (t >= seq_len - state_len) & c_valid & write_mask
+        w_idx = _ring_wrap(ring_pos + t, ring_size, pow2_ring=pow2_ring)
+        tl.store(cs_base + w_idx * stride_cst + offs_c, x_raw, mask=c_mask & should_write)
+    return acc.to(x_raw.dtype).to(tl.float32)
+
+
+@triton.jit(do_not_specialize=("seq_len",))
 def gdn_recurrent_kernel(
     q_ptr,
     k_ptr,
@@ -241,6 +382,10 @@ def gdn_recurrent_kernel(
     dt_bias_ptr,
     nw_ptr,
     z_ptr,
+    cw_ptr,
+    cb_ptr,
+    cs_ptr,
+    cpos_ptr,
     state_ptr,
     state_idx_ptr,
     pk_ptr,
@@ -250,11 +395,14 @@ def gdn_recurrent_kernel(
     plen_ptr,
     o_ptr,
     seq_len,
+    h_k,
     h_v,
     d_k,
     d_v,
     gqa_ratio,
     num_slots,
+    num_conv_slots,
+    ring_size,
     pend_cap,
     scale,
     l2norm_eps,
@@ -286,6 +434,12 @@ def gdn_recurrent_kernel(
     stride_zt,
     stride_zh,
     stride_zd,
+    stride_wc,
+    stride_wk,
+    stride_cb,
+    stride_csb,
+    stride_cst,
+    stride_cp,
     stride_sb,
     stride_sh,
     stride_sk,
@@ -309,7 +463,6 @@ def gdn_recurrent_kernel(
     stride_ob,
     stride_ot,
     stride_oh,
-    stride_od,
     has_g: tl.constexpr,
     fuse_softplus: tl.constexpr,
     has_dt_bias: tl.constexpr,
@@ -321,301 +474,19 @@ def gdn_recurrent_kernel(
     has_state: tl.constexpr,
     has_state_indices: tl.constexpr,
     has_pending: tl.constexpr,
-    commit_x: tl.constexpr,
-    block_k: tl.constexpr,
-    block_v: tl.constexpr,
-):
-    """Fused recurrent decode, MTP verify, and pending-token replay kernel."""
-    bh = tl.program_id(0).to(tl.int64)
-    pid_v = tl.program_id(1).to(tl.int64)
-    b = bh // h_v
-    hv = bh % h_v
-    hk = hv // gqa_ratio
-
-    offs_k = tl.arange(0, block_k).to(tl.int64)
-    offs_v = pid_v * block_v + tl.arange(0, block_v).to(tl.int64)
-    k_mask = offs_k < d_k
-    v_mask = offs_v < d_v
-    sv_mask = k_mask[:, None] & v_mask[None, :]
-
-    if has_state:
-        if has_state_indices:
-            slot = tl.load(state_idx_ptr + b * stride_si).to(tl.int64)
-            valid_slot = (slot >= 0) & (slot < num_slots)
-        else:
-            slot = b
-            valid_slot = True
-        state_base = state_ptr + slot * stride_sb + hv * stride_sh
-        s_tile = tl.load(
-            state_base + offs_k[:, None] * stride_sk + offs_v[None, :] * stride_sv,
-            mask=sv_mask & valid_slot,
-            other=0.0,
-        ).to(tl.float32)
-    else:
-        slot = tl.full((), 0, dtype=tl.int64)
-        valid_slot = False
-        s_tile = tl.zeros([block_k, block_v], dtype=tl.float32)
-
-    if fuse_softplus:
-        a_log_val = tl.load(a_log_ptr + hv * stride_alog).to(tl.float32)
-        dt_val = tl.load(dt_bias_ptr + hv * stride_dt).to(tl.float32) if has_dt_bias else 0.0
-    else:
-        a_log_val = 0.0
-        dt_val = 0.0
-
-    if fuse_norm and has_norm_weight:
-        nw_val = (
-            tl.load(nw_ptr + hv * stride_nwh + offs_v * stride_nw, mask=v_mask, other=0.0).to(
-                tl.float32
-            )
-            + norm_weight_offset
-        )
-    else:
-        nw_val = tl.zeros([block_v], dtype=tl.float32)
-
-    if has_pending:
-        raw_p = tl.load(plen_ptr + b * stride_pl).to(tl.int64)
-        p_len = tl.minimum(tl.maximum(raw_p, 0), pend_cap)
-        for p in range(p_len):
-            pk_val = tl.load(
-                pk_ptr + b * stride_pkb + p * stride_pkt + hk * stride_pkh + offs_k * stride_pkd,
-                mask=k_mask,
-                other=0.0,
-            ).to(tl.float32)
-            if use_qk_l2norm:
-                pk_val = _l2_normalize_1d(pk_val, l2norm_eps)
-            pv_val = tl.load(
-                pv_ptr + b * stride_pvb + p * stride_pvt + hv * stride_pvh + offs_v * stride_pvd,
-                mask=v_mask,
-                other=0.0,
-            ).to(tl.float32)
-            pb_val = tl.load(pb_ptr + b * stride_pbb + p * stride_pbt + hv * stride_pbh).to(
-                tl.float32
-            )
-            pg_val = (
-                tl.load(pg_ptr + b * stride_pgb + p * stride_pgt + hv * stride_pgh).to(tl.float32)
-                if has_g
-                else 0.0
-            )
-            if fuse_softplus:
-                pg_val, pb_val = _softplus_decay_f32(
-                    pg_val, pb_val, a_log_val, dt_val, has_dt_bias=has_dt_bias
-                )
-            s_tile = _gdn_recurrent_step(s_tile, pk_val, pv_val, pg_val, pb_val, has_g=has_g)
-
-        # Keep constexpr has_state guard separate from runtime valid_slot predicate.
-        if has_state and (not commit_x):  # noqa: SIM102
-            if valid_slot & (p_len > 0):
-                state_base = state_ptr + slot * stride_sb + hv * stride_sh
-                tl.store(
-                    state_base + offs_k[:, None] * stride_sk + offs_v[None, :] * stride_sv,
-                    s_tile.to(state_ptr.dtype.element_ty),
-                    mask=sv_mask,
-                )
-    else:
-        p_len = tl.full((), 0, dtype=tl.int64)
-
-    for t in range(seq_len):
-        q_val = tl.load(
-            q_ptr + b * stride_qb + t * stride_qt + hk * stride_qh + offs_k * stride_qd,
-            mask=k_mask,
-            other=0.0,
-        ).to(tl.float32)
-        k_val = tl.load(
-            k_ptr + b * stride_kb + t * stride_kt + hk * stride_kh + offs_k * stride_kd,
-            mask=k_mask,
-            other=0.0,
-        ).to(tl.float32)
-        v_val = tl.load(
-            v_ptr + b * stride_vb + t * stride_vt + hv * stride_vh + offs_v * stride_vd,
-            mask=v_mask,
-            other=0.0,
-        ).to(tl.float32)
-        s_tile = _gdn_finish_step_and_store(
-            s_tile,
-            q_val,
-            k_val,
-            v_val,
-            g_ptr + b * stride_gb + t * stride_gt + hv * stride_gh if has_g else beta_ptr,
-            beta_ptr + b * stride_bb + t * stride_bt + hv * stride_bh,
-            z_ptr + b * stride_zb + t * stride_zt + hv * stride_zh
-            if (fuse_norm and has_norm_gate)
-            else o_ptr,
-            o_ptr + b * stride_ob + t * stride_ot + hv * stride_oh,
-            d_v,
-            offs_v,
-            v_mask,
-            a_log_val,
-            dt_val,
-            nw_val,
-            scale,
-            l2norm_eps,
-            norm_eps,
-            stride_zd,
-            stride_od,
-            has_g=has_g,
-            fuse_softplus=fuse_softplus,
-            has_dt_bias=has_dt_bias,
-            use_qk_l2norm=use_qk_l2norm,
-            fuse_norm=fuse_norm,
-            has_norm_weight=has_norm_weight,
-            has_norm_gate=has_norm_gate,
-            norm_gate_silu=norm_gate_silu,
-            block_v=block_v,
-        )
-
-    if has_state and commit_x:
-        did_step = (seq_len > 0) | (p_len > 0) if has_pending else (seq_len > 0)
-        if valid_slot & did_step:
-            state_base = state_ptr + slot * stride_sb + hv * stride_sh
-            tl.store(
-                state_base + offs_k[:, None] * stride_sk + offs_v[None, :] * stride_sv,
-                s_tile.to(state_ptr.dtype.element_ty),
-                mask=sv_mask,
-            )
-
-
-@triton.jit
-def _conv1d_ring_m1_load_and_commit(
-    x_head_ptr,
-    offs_d,
-    stride_xd,
-    offs_c,
-    c_mask,
-    cw_ptr,
-    cb_ptr,
-    cs_base,
-    cs_w_base,
-    c_valid,
-    write_mask,
-    ring_pos,
-    ring_size,
-    dilation,
-    stride_wc,
-    stride_wk,
-    stride_cb,
-    stride_cst,
-    has_bias: tl.constexpr,
-    apply_silu: tl.constexpr,
-    has_conv_state: tl.constexpr,
-    commit_x: tl.constexpr,
-    pow2_ring: tl.constexpr,
-    kernel_size: tl.constexpr,
-):
-    """Load one M=1 token slice, apply ring conv1d (rounded to input dtype), and commit raw x."""
-    x_raw = tl.load(x_head_ptr + offs_d * stride_xd, mask=c_mask, other=0.0)
-    x_f32 = x_raw.to(tl.float32)
-    acc = (
-        tl.load(cb_ptr + offs_c * stride_cb, mask=c_mask, other=0.0).to(tl.float32)
-        if has_bias
-        else tl.zeros_like(x_f32)
-    )
-    if has_conv_state:
-        for tap in tl.static_range(0, kernel_size - 1):
-            r_idx = _ring_wrap(
-                ring_pos - (kernel_size - 1 - tap) * dilation, ring_size, pow2_ring=pow2_ring
-            )
-            tok = tl.load(
-                cs_base + r_idx * stride_cst + offs_c, mask=c_mask & c_valid, other=0.0
-            ).to(tl.float32)
-            w_t = tl.load(cw_ptr + offs_c * stride_wc + tap * stride_wk, mask=c_mask, other=0.0).to(
-                tl.float32
-            )
-            acc += w_t * tok
-    w_last = tl.load(
-        cw_ptr + offs_c * stride_wc + (kernel_size - 1) * stride_wk, mask=c_mask, other=0.0
-    ).to(tl.float32)
-    acc += w_last * x_f32
-    if apply_silu:
-        acc = acc * tl.sigmoid(acc)
-    if has_conv_state and commit_x:
-        tl.store(cs_w_base + offs_c, x_raw, mask=c_mask & c_valid & write_mask)
-    # Match standalone causal_conv1d -> gated_delta_net rounding identically.
-    return acc.to(x_raw.dtype).to(tl.float32)
-
-
-@triton.jit(do_not_specialize=("seq_len",))
-def gdn_conv_recurrent_kernel(
-    q_ptr,
-    k_ptr,
-    v_ptr,
-    g_ptr,
-    beta_ptr,
-    a_log_ptr,
-    dt_bias_ptr,
-    nw_ptr,
-    z_ptr,
-    cw_ptr,
-    cb_ptr,
-    cs_ptr,
-    cpos_ptr,
-    state_ptr,
-    state_idx_ptr,
-    o_ptr,
-    seq_len,
-    h_k,
-    h_v,
-    d_k,
-    d_v,
-    gqa_ratio,
-    num_slots,
-    num_conv_slots,
-    ring_size,
-    dilation,
-    scale,
-    l2norm_eps,
-    norm_eps,
-    norm_weight_offset,
-    stride_qb,
-    stride_qh,
-    stride_qd,
-    stride_kb,
-    stride_kh,
-    stride_kd,
-    stride_vb,
-    stride_vh,
-    stride_vd,
-    stride_gb,
-    stride_gh,
-    stride_bb,
-    stride_bh,
-    stride_alog,
-    stride_dt,
-    stride_nwh,
-    stride_nw,
-    stride_zb,
-    stride_zh,
-    stride_zd,
-    stride_wc,
-    stride_wk,
-    stride_cb,
-    stride_csb,
-    stride_cst,
-    stride_cp,
-    stride_sb,
-    stride_sh,
-    stride_sk,
-    stride_si,
-    has_g: tl.constexpr,
-    fuse_softplus: tl.constexpr,
-    has_dt_bias: tl.constexpr,
-    use_qk_l2norm: tl.constexpr,
-    fuse_norm: tl.constexpr,
-    has_norm_weight: tl.constexpr,
-    has_norm_gate: tl.constexpr,
-    norm_gate_silu: tl.constexpr,
-    has_state: tl.constexpr,
+    has_conv: tl.constexpr,
+    use_conv_shiftreg: tl.constexpr,
     has_conv_bias: tl.constexpr,
     apply_silu: tl.constexpr,
     has_conv_state: tl.constexpr,
     pow2_ring: tl.constexpr,
-    has_state_indices: tl.constexpr,
-    commit_x: tl.constexpr,
+    xd_contiguous: tl.constexpr,
     kernel_size: tl.constexpr,
+    commit_x: tl.constexpr,
     block_k: tl.constexpr,
     block_v: tl.constexpr,
 ):
-    """Single-step (``seq_len == 1``) fused ring ``causal_conv1d`` + ``gated_delta_net`` kernel."""
+    """Unified recurrent decode, speculative verify, pending-replay, and fused conv1d kernel."""
     bh = tl.program_id(0).to(tl.int64)
     pid_v = tl.program_id(1)
     b = bh // h_v
@@ -631,43 +502,24 @@ def gdn_conv_recurrent_kernel(
     if has_state_indices:
         raw_slot = tl.load(state_idx_ptr + b * stride_si).to(tl.int64)
         s_valid = (raw_slot >= 0) & (raw_slot < num_slots) if has_state else False
-        c_valid = (raw_slot >= 0) & (raw_slot < num_conv_slots) if has_conv_state else False
+        c_valid = (
+            (raw_slot >= 0) & (raw_slot < num_conv_slots)
+            if (has_conv and has_conv_state)
+            else False
+        )
         s_slot = raw_slot
         c_slot = raw_slot
     else:
         s_slot = b
         c_slot = b
         s_valid = has_state
-        c_valid = has_conv_state
-
-    ring_pos = (
-        tl.load(cpos_ptr + b * stride_cp).to(tl.int64)
-        if has_conv_state
-        else tl.full((), 0, dtype=tl.int64)
-    )
-    cs_base = cs_ptr + c_slot * stride_csb if has_conv_state else q_ptr
-    w_idx = (
-        _ring_wrap(ring_pos, ring_size, pow2_ring=pow2_ring)
-        if (has_conv_state and commit_x)
-        else tl.full((), 0, dtype=tl.int64)
-    )
-    cs_w_base = cs_base + w_idx * stride_cst if (has_conv_state and commit_x) else cs_base
-    is_qk_owner = (hv % gqa_ratio == 0) & (pid_v == 0)
-
-    qk_dim = h_k * d_k
-    q_ch = (hk * d_k).to(tl.int32) + offs_k
-    k_ch = qk_dim + (hk * d_k).to(tl.int32) + offs_k
-    v_ch = 2 * qk_dim + (hv * d_v).to(tl.int32) + offs_v
-
-    q_head_ptr = q_ptr + b * stride_qb + hk * stride_qh
-    k_head_ptr = k_ptr + b * stride_kb + hk * stride_kh
-    v_head_ptr = v_ptr + b * stride_vb + hv * stride_vh
+        c_valid = has_conv and has_conv_state
 
     if fuse_softplus:
-        a_log_val = tl.load(a_log_ptr + hv * stride_alog).to(tl.float32)
+        neg_exp_alog = -tl.exp(tl.load(a_log_ptr + hv * stride_alog).to(tl.float32))
         dt_val = tl.load(dt_bias_ptr + hv * stride_dt).to(tl.float32) if has_dt_bias else 0.0
     else:
-        a_log_val = 0.0
+        neg_exp_alog = 0.0
         dt_val = 0.0
 
     if fuse_norm and has_norm_weight:
@@ -680,140 +532,414 @@ def gdn_conv_recurrent_kernel(
     else:
         nw_val = tl.zeros([block_v], dtype=tl.float32)
 
-    # Compute conv1d and commit raw Q/K/V before loading s_tile so conv temporaries die
-    # prior to state allocation. Keep the 1-iteration runtime loop (seq_len == 1, unspecialized)
-    # so RemoveLayoutConversions keeps 1-D conv loads in 1-D blocked layout instead of
-    # backpropagating a 2-D state slice into unrolled taps.
-    q_val = tl.zeros([block_k], dtype=tl.float32)
-    k_val = tl.zeros([block_k], dtype=tl.float32)
-    v_val = tl.zeros([block_v], dtype=tl.float32)
-    for _ in range(seq_len):
-        q_val = _conv1d_ring_m1_load_and_commit(
-            q_head_ptr,
-            offs_k,
-            stride_qd,
-            q_ch,
-            k_mask,
+    if has_conv:
+        ring_pos = (
+            tl.load(cpos_ptr + b * stride_cp).to(tl.int64)
+            if has_conv_state
+            else tl.full((), 0, dtype=tl.int64)
+        )
+        cs_base = cs_ptr + c_slot * stride_csb if has_conv_state else q_ptr
+        is_qk_owner = (hv % gqa_ratio == 0) & (pid_v == 0)
+        qk_dim = h_k * d_k
+        q_ch_base = (hk * d_k).to(tl.int32)
+        k_ch_base = qk_dim + (hk * d_k).to(tl.int32)
+        v_ch_base = 2 * qk_dim + (hv * d_v).to(tl.int32)
+    else:
+        ring_pos = tl.full((), 0, dtype=tl.int64)
+        cs_base = q_ptr
+        is_qk_owner = False
+        q_ch_base = 0
+        k_ch_base = 0
+        v_ch_base = 0
+
+    if has_conv and use_conv_shiftreg:
+        qw0, qw1, qw2, qwl, qb, qh0, qh1, qh2 = _load_conv_shift(
             cw_ptr,
             cb_ptr,
             cs_base,
-            cs_w_base,
+            q_ch_base,
+            offs_k,
+            k_mask,
             c_valid,
-            is_qk_owner,
             ring_pos,
             ring_size,
-            dilation,
             stride_wc,
             stride_wk,
             stride_cb,
             stride_cst,
             has_bias=has_conv_bias,
-            apply_silu=apply_silu,
             has_conv_state=has_conv_state,
-            commit_x=commit_x,
             pow2_ring=pow2_ring,
             kernel_size=kernel_size,
         )
-        k_val = _conv1d_ring_m1_load_and_commit(
-            k_head_ptr,
-            offs_k,
-            stride_kd,
-            k_ch,
-            k_mask,
+        kw0, kw1, kw2, kwl, kb, kh0, kh1, kh2 = _load_conv_shift(
             cw_ptr,
             cb_ptr,
             cs_base,
-            cs_w_base,
+            k_ch_base,
+            offs_k,
+            k_mask,
             c_valid,
-            is_qk_owner,
             ring_pos,
             ring_size,
-            dilation,
             stride_wc,
             stride_wk,
             stride_cb,
             stride_cst,
             has_bias=has_conv_bias,
-            apply_silu=apply_silu,
             has_conv_state=has_conv_state,
-            commit_x=commit_x,
             pow2_ring=pow2_ring,
             kernel_size=kernel_size,
         )
-        v_val = _conv1d_ring_m1_load_and_commit(
-            v_head_ptr,
+        vw0, vw1, vw2, vwl, vb, vh0, vh1, vh2 = _load_conv_shift(
+            cw_ptr,
+            cb_ptr,
+            cs_base,
+            v_ch_base,
             offs_v,
-            stride_vd,
-            v_ch,
             v_mask,
-            cw_ptr,
-            cb_ptr,
-            cs_base,
-            cs_w_base,
             c_valid,
-            True,
             ring_pos,
             ring_size,
-            dilation,
             stride_wc,
             stride_wk,
             stride_cb,
             stride_cst,
             has_bias=has_conv_bias,
-            apply_silu=apply_silu,
             has_conv_state=has_conv_state,
-            commit_x=commit_x,
             pow2_ring=pow2_ring,
             kernel_size=kernel_size,
         )
+    else:
+        z_k = tl.zeros([block_k], dtype=tl.float32)
+        z_v = tl.zeros([block_v], dtype=tl.float32)
+        qw0, qw1, qw2, qwl, qb, qh0, qh1, qh2 = z_k, z_k, z_k, z_k, z_k, z_k, z_k, z_k
+        kw0, kw1, kw2, kwl, kb, kh0, kh1, kh2 = z_k, z_k, z_k, z_k, z_k, z_k, z_k, z_k
+        vw0, vw1, vw2, vwl, vb, vh0, vh1, vh2 = z_v, z_v, z_v, z_v, z_v, z_v, z_v, z_v
 
     if has_state:
         state_base = state_ptr + s_slot * stride_sb + hv * stride_sh
         s_tile = tl.load(
-            state_base + offs_k[:, None] * stride_sk + offs_v[None, :],
+            state_base + offs_k[:, None] * stride_sk + offs_v[None, :] * stride_sv,
             mask=sv_mask & s_valid,
             other=0.0,
         ).to(tl.float32)
     else:
         s_tile = tl.zeros([block_k, block_v], dtype=tl.float32)
 
-    s_tile = _gdn_finish_step_and_store(
-        s_tile,
-        q_val,
-        k_val,
-        v_val,
-        g_ptr + b * stride_gb + hv * stride_gh if has_g else beta_ptr,
-        beta_ptr + b * stride_bb + hv * stride_bh,
-        z_ptr + b * stride_zb + hv * stride_zh if (fuse_norm and has_norm_gate) else o_ptr,
-        o_ptr + bh * d_v,
-        d_v,
-        offs_v,
-        v_mask,
-        a_log_val,
-        dt_val,
-        nw_val,
-        scale,
-        l2norm_eps,
-        norm_eps,
-        stride_zd,
-        1,
-        has_g=has_g,
-        fuse_softplus=fuse_softplus,
-        has_dt_bias=has_dt_bias,
-        use_qk_l2norm=use_qk_l2norm,
-        fuse_norm=fuse_norm,
-        has_norm_weight=has_norm_weight,
-        has_norm_gate=has_norm_gate,
-        norm_gate_silu=norm_gate_silu,
-        block_v=block_v,
-    )
-    if has_state and commit_x:  # noqa: SIM102
-        if s_valid:
+    if has_pending and (not has_conv):
+        raw_p = tl.load(plen_ptr + b * stride_pl).to(tl.int64)
+        p_len = tl.minimum(tl.maximum(raw_p, 0), pend_cap)
+        for p in range(p_len):
+            pk_val = tl.load(
+                pk_ptr + b * stride_pkb + p * stride_pkt + hk * stride_pkh + offs_k * stride_pkd,
+                mask=k_mask,
+                other=0.0,
+            ).to(tl.float32)
+            pv_val = tl.load(
+                pv_ptr + b * stride_pvb + p * stride_pvt + hv * stride_pvh + offs_v * stride_pvd,
+                mask=v_mask,
+                other=0.0,
+            ).to(tl.float32)
+            pb_val = tl.load(pb_ptr + b * stride_pbb + p * stride_pbt + hv * stride_pbh).to(
+                tl.float32
+            )
+            pg_val = (
+                tl.load(pg_ptr + b * stride_pgb + p * stride_pgt + hv * stride_pgh).to(tl.float32)
+                if has_g
+                else 0.0
+            )
+            if fuse_softplus:
+                pg_val, pb_val = _softplus_decay_f32(
+                    pg_val, pb_val, neg_exp_alog, dt_val, has_dt_bias=has_dt_bias
+                )
+            if use_qk_l2norm:
+                pk_val = _l2_normalize_1d(pk_val, l2norm_eps)
+            s_tile = _gdn_recurrent_step(s_tile, pk_val, pv_val, pg_val, pb_val, has_g=has_g)
+
+        # Keep constexpr has_state guard separate from runtime s_valid predicate.
+        if has_state and (not commit_x):  # noqa: SIM102
+            if s_valid & (p_len > 0):
+                state_base = state_ptr + s_slot * stride_sb + hv * stride_sh
+                tl.store(
+                    (state_base + offs_v[None, :] * stride_sv) + offs_k[:, None] * stride_sk,
+                    s_tile.to(state_ptr.dtype.element_ty),
+                    mask=sv_mask,
+                )
+    else:
+        p_len = tl.full((), 0, dtype=tl.int64)
+
+    q_head_ptr = q_ptr + b * stride_qb + hk * stride_qh
+    k_head_ptr = k_ptr + b * stride_kb + hk * stride_kh
+    v_head_ptr = v_ptr + b * stride_vb + hv * stride_vh
+    g_head_ptr = g_ptr + b * stride_gb + hv * stride_gh if has_g else beta_ptr
+    b_head_ptr = beta_ptr + b * stride_bb + hv * stride_bh
+    z_head_ptr = z_ptr + b * stride_zb + hv * stride_zh if (fuse_norm and has_norm_gate) else o_ptr
+    o_head_ptr = o_ptr + b * stride_ob + hv * stride_oh
+
+    for t in range(seq_len):
+        # Load/evaluate decay gates early so scalar LDG + softplus overlaps conv & L2-norm.
+        if has_conv and use_conv_shiftreg:
+            qx = tl.load(q_head_ptr + t * stride_qt + offs_k * stride_qd, mask=k_mask, other=0.0)
+            kx = tl.load(k_head_ptr + t * stride_kt + offs_k * stride_kd, mask=k_mask, other=0.0)
+            vx = tl.load(v_head_ptr + t * stride_vt + offs_v * stride_vd, mask=v_mask, other=0.0)
+            b_val = tl.load(b_head_ptr + t * stride_bt).to(tl.float32)
+            g_val = tl.load(g_head_ptr + t * stride_gt).to(tl.float32) if has_g else 0.0
+            if fuse_softplus:
+                g_val, b_val = _softplus_decay_f32(
+                    g_val, b_val, neg_exp_alog, dt_val, has_dt_bias=has_dt_bias
+                )
+            k_val, kh0, kh1, kh2 = _eval_conv_shift(
+                kx,
+                kh0,
+                kh1,
+                kh2,
+                kw0,
+                kw1,
+                kw2,
+                kwl,
+                kb,
+                has_bias=has_conv_bias,
+                apply_silu=apply_silu,
+                kernel_size=kernel_size,
+            )
+            v_val, vh0, vh1, vh2 = _eval_conv_shift(
+                vx,
+                vh0,
+                vh1,
+                vh2,
+                vw0,
+                vw1,
+                vw2,
+                vwl,
+                vb,
+                has_bias=has_conv_bias,
+                apply_silu=apply_silu,
+                kernel_size=kernel_size,
+            )
+            q_val, qh0, qh1, qh2 = _eval_conv_shift(
+                qx,
+                qh0,
+                qh1,
+                qh2,
+                qw0,
+                qw1,
+                qw2,
+                qwl,
+                qb,
+                has_bias=has_conv_bias,
+                apply_silu=apply_silu,
+                kernel_size=kernel_size,
+            )
+        elif has_conv:
+            b_val = tl.load(b_head_ptr + t * stride_bt).to(tl.float32)
+            g_val = tl.load(g_head_ptr + t * stride_gt).to(tl.float32) if has_g else 0.0
+            if fuse_softplus:
+                g_val, b_val = _softplus_decay_f32(
+                    g_val, b_val, neg_exp_alog, dt_val, has_dt_bias=has_dt_bias
+                )
+            k_val = _conv1d_step_wide_v(
+                k_head_ptr,
+                t,
+                seq_len,
+                offs_k,
+                stride_kt,
+                stride_kd,
+                k_ch_base,
+                k_mask,
+                cw_ptr,
+                cb_ptr,
+                cs_base,
+                c_valid,
+                is_qk_owner,
+                ring_pos,
+                ring_size,
+                stride_wc,
+                stride_wk,
+                stride_cb,
+                stride_cst,
+                has_bias=has_conv_bias,
+                apply_silu=apply_silu,
+                has_conv_state=has_conv_state,
+                commit_x=commit_x,
+                pow2_ring=pow2_ring,
+                xd_contiguous=xd_contiguous,
+                kernel_size=kernel_size,
+            )
+            v_val = _conv1d_step_wide_v(
+                v_head_ptr,
+                t,
+                seq_len,
+                offs_v,
+                stride_vt,
+                stride_vd,
+                v_ch_base,
+                v_mask,
+                cw_ptr,
+                cb_ptr,
+                cs_base,
+                c_valid,
+                True,
+                ring_pos,
+                ring_size,
+                stride_wc,
+                stride_wk,
+                stride_cb,
+                stride_cst,
+                has_bias=has_conv_bias,
+                apply_silu=apply_silu,
+                has_conv_state=has_conv_state,
+                commit_x=commit_x,
+                pow2_ring=pow2_ring,
+                xd_contiguous=xd_contiguous,
+                kernel_size=kernel_size,
+            )
+            q_val = _conv1d_step_wide_v(
+                q_head_ptr,
+                t,
+                seq_len,
+                offs_k,
+                stride_qt,
+                stride_qd,
+                q_ch_base,
+                k_mask,
+                cw_ptr,
+                cb_ptr,
+                cs_base,
+                c_valid,
+                is_qk_owner,
+                ring_pos,
+                ring_size,
+                stride_wc,
+                stride_wk,
+                stride_cb,
+                stride_cst,
+                has_bias=has_conv_bias,
+                apply_silu=apply_silu,
+                has_conv_state=has_conv_state,
+                commit_x=commit_x,
+                pow2_ring=pow2_ring,
+                xd_contiguous=xd_contiguous,
+                kernel_size=kernel_size,
+            )
+        else:
+            q_val = tl.load(
+                q_head_ptr + t * stride_qt + offs_k * stride_qd, mask=k_mask, other=0.0
+            ).to(tl.float32)
+            k_val = tl.load(
+                k_head_ptr + t * stride_kt + offs_k * stride_kd, mask=k_mask, other=0.0
+            ).to(tl.float32)
+            v_val = tl.load(
+                v_head_ptr + t * stride_vt + offs_v * stride_vd, mask=v_mask, other=0.0
+            ).to(tl.float32)
+            b_val = tl.load(b_head_ptr + t * stride_bt).to(tl.float32)
+            g_val = tl.load(g_head_ptr + t * stride_gt).to(tl.float32) if has_g else 0.0
+            if fuse_softplus:
+                g_val, b_val = _softplus_decay_f32(
+                    g_val, b_val, neg_exp_alog, dt_val, has_dt_bias=has_dt_bias
+                )
+
+        if use_qk_l2norm:
+            q_val, k_val = _l2_normalize_pair(q_val, k_val, l2norm_eps)
+        q_val = q_val * scale
+        s_tile = _gdn_recurrent_step(s_tile, k_val, v_val, g_val, b_val, has_g=has_g)
+        o_val = tl.sum(s_tile * q_val[:, None], axis=0)
+        if fuse_norm:
+            z_val = (
+                tl.load(z_head_ptr + t * stride_zt + offs_v * stride_zd, mask=v_mask, other=0.0).to(
+                    tl.float32
+                )
+                if has_norm_gate
+                else tl.zeros([block_v], dtype=tl.float32)
+            )
+            o_val = _apply_rms_norm_gate(
+                o_val,
+                d_v,
+                v_mask,
+                norm_eps,
+                nw_val,
+                z_val,
+                has_norm_weight=has_norm_weight,
+                has_norm_gate=has_norm_gate,
+                norm_gate_silu=norm_gate_silu,
+                reduce_axis=0,
+            )
+        tl.store(
+            o_head_ptr + t * stride_ot + offs_v,
+            o_val.to(o_head_ptr.dtype.element_ty),
+            mask=v_mask,
+        )
+
+    if has_conv:
+        # Single seq_len > 0 guard keeps store-address registers out of the loop while keeping
+        # conv-shift and GDN state commit completely branchless inside the epilogue.
+        if commit_x:  # noqa: SIM102
+            if seq_len > 0:
+                if use_conv_shiftreg and has_conv_state:
+                    _store_conv_shift(
+                        cs_base,
+                        q_ch_base,
+                        offs_k,
+                        k_mask,
+                        c_valid,
+                        is_qk_owner,
+                        ring_pos,
+                        seq_len,
+                        ring_size,
+                        stride_cst,
+                        qh0,
+                        qh1,
+                        qh2,
+                        pow2_ring=pow2_ring,
+                        kernel_size=kernel_size,
+                    )
+                    _store_conv_shift(
+                        cs_base,
+                        k_ch_base,
+                        offs_k,
+                        k_mask,
+                        c_valid,
+                        is_qk_owner,
+                        ring_pos,
+                        seq_len,
+                        ring_size,
+                        stride_cst,
+                        kh0,
+                        kh1,
+                        kh2,
+                        pow2_ring=pow2_ring,
+                        kernel_size=kernel_size,
+                    )
+                    _store_conv_shift(
+                        cs_base,
+                        v_ch_base,
+                        offs_v,
+                        v_mask,
+                        c_valid,
+                        True,
+                        ring_pos,
+                        seq_len,
+                        ring_size,
+                        stride_cst,
+                        vh0,
+                        vh1,
+                        vh2,
+                        pow2_ring=pow2_ring,
+                        kernel_size=kernel_size,
+                    )
+                if has_state:
+                    state_base = state_ptr + s_slot * stride_sb + hv * stride_sh
+                    tl.store(
+                        state_base + offs_k[:, None] * stride_sk + offs_v[None, :] * stride_sv,
+                        s_tile.to(state_ptr.dtype.element_ty),
+                        mask=sv_mask & s_valid,
+                    )
+    elif has_state and commit_x:
+        did_step = (seq_len > 0) | (p_len > 0) if has_pending else (seq_len > 0)
+        if s_valid & did_step:
             state_base = state_ptr + s_slot * stride_sb + hv * stride_sh
-            # Re-associate the store address so MLIR CSE does not hold the 64-bit pointer
-            # tile live across the recurrence under unaligned >4 GiB flat addressing.
             tl.store(
-                (state_base + offs_v[None, :]) + offs_k[:, None] * stride_sk,
+                state_base + offs_k[:, None] * stride_sk + offs_v[None, :] * stride_sv,
                 s_tile.to(state_ptr.dtype.element_ty),
                 mask=sv_mask,
             )
@@ -945,10 +1071,10 @@ def gdn_chunk_kkt_cumsum_kernel(
             other=0.0,
         ).to(tl.float32)
         if fuse_softplus:
-            a_log_val = tl.load(a_log_ptr + hv * stride_alog).to(tl.float32)
+            neg_exp_alog = -tl.exp(tl.load(a_log_ptr + hv * stride_alog).to(tl.float32))
             dt_val = tl.load(dt_bias_ptr + hv * stride_dt).to(tl.float32) if has_dt_bias else 0.0
             g_val, beta_val = _softplus_decay_f32(
-                g_val, beta_val, a_log_val, dt_val, has_dt_bias=has_dt_bias
+                g_val, beta_val, neg_exp_alog, dt_val, has_dt_bias=has_dt_bias
             )
             g_val = tl.where(t_mask, g_val, 0.0)
             beta_val = tl.where(t_mask, beta_val, 0.0)
@@ -1672,13 +1798,17 @@ def softplus_decay_gates_kernel(
     h_mask = offs_h < num_heads
     a_val = tl.load(a_ptr + a_row_off + offs_h * sa_last, mask=h_mask, other=0.0).to(tl.float32)
     b_val = tl.load(b_ptr + b_row_off + offs_h * sb_last, mask=h_mask, other=0.0).to(tl.float32)
-    a_log_val = tl.load(a_log_ptr + offs_h * sa_log, mask=h_mask, other=0.0).to(tl.float32)
+    neg_exp_alog = -tl.exp(
+        tl.load(a_log_ptr + offs_h * sa_log, mask=h_mask, other=0.0).to(tl.float32)
+    )
     dt_val = (
         tl.load(dt_bias_ptr + offs_h * sdt_bias, mask=h_mask, other=0.0).to(tl.float32)
         if has_dt_bias
         else 0.0
     )
-    g_val, beta_val = _softplus_decay_f32(a_val, b_val, a_log_val, dt_val, has_dt_bias=has_dt_bias)
+    g_val, beta_val = _softplus_decay_f32(
+        a_val, b_val, neg_exp_alog, dt_val, has_dt_bias=has_dt_bias
+    )
 
     tl.store(g_ptr + out_row_off + offs_h, g_val, mask=h_mask)
     tl.store(beta_ptr + out_row_off + offs_h, beta_val, mask=h_mask)
@@ -1778,34 +1908,6 @@ def _apply_out_norm_fallback(
     ).to(output_dtype)
 
 
-def _prepare_recurrent_launch(
-    query: torch.Tensor,
-    *,
-    seq_len: int,
-    h_v: int,
-    d_v: int,
-    out_norm: _GdnOutNorm | None,
-    has_conv: bool,
-) -> tuple[int, GdnRecurrentSchedule, bool, torch.Tensor, _UnpackedOutNorm]:
-    """Resolve recurrent schedule, output tensor, and unpacked RMSNorm launch arguments."""
-    batch, _, _h_k, d_k = query.shape
-    want_norm = out_norm is not None and seq_len > 0
-    block_k = max(16, triton.next_power_of_2(d_k))
-    rec_sched = _select_recurrent_schedule(
-        AcceleratorTarget.from_device(query.device),
-        block_k,
-        d_v=d_v,
-        has_rms_norm=want_norm,
-        has_conv=has_conv,
-    )
-    fuse_norm = want_norm and rec_sched.block_v >= d_v
-    # Preserve FP32 activations until post-pass RMSNorm runs when V is split across CTAs.
-    out_dtype = query.dtype if (not want_norm or fuse_norm) else torch.float32
-    output = torch.empty((batch, seq_len, h_v, d_v), dtype=out_dtype, device=query.device)
-    norm_args = _unpack_out_norm(out_norm, fuse_norm=fuse_norm)
-    return block_k, rec_sched, fuse_norm, output, norm_args
-
-
 def _launch_gdn_recurrent(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -1828,6 +1930,11 @@ def _launch_gdn_recurrent(
     pending_beta: torch.Tensor | None,
     pending_len: torch.Tensor | None,
     commit: bool,
+    conv_weight: torch.Tensor | None = None,
+    conv_bias: torch.Tensor | None = None,
+    conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
+    conv_activation: ConvActivation = "silu",
 ) -> tuple[torch.Tensor, bool]:
     batch, _, h_k, d_k = query.shape
     h_v = value.shape[2]
@@ -1838,14 +1945,31 @@ def _launch_gdn_recurrent(
     fuse_softplus = a_log is not None
     has_dt_bias = fuse_softplus and dt_bias is not None
     has_state = state is not None and state.shape[0] > 0
-    has_state_indices = has_state and state_indices is not None
-    has_pending = pending_key is not None and pending_key.shape[1] > 0
+    has_conv = conv_weight is not None
+    kernel_size = conv_weight.shape[1] if conv_weight is not None else 1
+    has_conv_bias = has_conv and conv_bias is not None
+    apply_silu = has_conv and conv_activation == "silu"
+    has_conv_state = (
+        has_conv and conv_state is not None and kernel_size > 1 and conv_state.shape[0] > 0
+    )
+    has_state_indices = (has_state or has_conv_state) and state_indices is not None
+    has_pending = (not has_conv) and pending_key is not None and pending_key.shape[1] > 0
 
-    block_k, rec_sched, fuse_norm, output, norm_args = _prepare_recurrent_launch(
-        query, seq_len=seq_len, h_v=h_v, d_v=d_v, out_norm=out_norm, has_conv=False
+    want_norm = out_norm is not None and seq_len > 0
+    block_k = max(16, triton.next_power_of_2(d_k))
+    rec_sched = _select_recurrent_schedule(
+        AcceleratorTarget.from_device(query.device),
+        block_k,
+        d_v=d_v,
+        has_rms_norm=want_norm,
     )
     block_v = rec_sched.block_v
     num_warps = rec_sched.num_warps
+    fuse_norm = want_norm and block_v >= d_v
+    # Preserve FP32 activations until post-pass RMSNorm runs when V is split across CTAs.
+    out_dtype = query.dtype if (not want_norm or fuse_norm) else torch.float32
+    output = torch.empty((batch, seq_len, h_v, d_v), dtype=out_dtype, device=query.device)
+    use_conv_shiftreg = has_conv and block_v <= 32
     (
         norm_weight,
         norm_gate,
@@ -1860,7 +1984,7 @@ def _launch_gdn_recurrent(
         stride_zt,
         stride_zh,
         stride_zd,
-    ) = norm_args
+    ) = _unpack_out_norm(out_norm, fuse_norm=fuse_norm)
 
     stride_qb, stride_qt, stride_qh, stride_qd = query.stride()
     stride_kb, stride_kt, stride_kh, stride_kd = key.stride()
@@ -1869,6 +1993,23 @@ def _launch_gdn_recurrent(
     stride_bb, stride_bt, stride_bh = beta.stride()
     stride_alog = a_log.stride(0) if a_log is not None else 0
     stride_dt = dt_bias.stride(0) if has_dt_bias and dt_bias is not None else 0
+    if has_conv:
+        assert conv_weight is not None
+        stride_wc, stride_wk = conv_weight.stride()
+        stride_cb = conv_bias.stride(0) if conv_bias is not None else 0
+    else:
+        stride_wc = stride_wk = stride_cb = 0
+    if has_conv_state:
+        assert conv_state is not None
+        assert conv_state_pos is not None
+        stride_csb, stride_cst, _ = conv_state.stride()
+        num_conv_slots, ring_size = conv_state.shape[0], conv_state.shape[1]
+        stride_cp = conv_state_pos.stride(0)
+    else:
+        stride_csb = stride_cst = stride_cp = num_conv_slots = ring_size = 0
+    pow2_ring = ring_size > 0 and (ring_size & (ring_size - 1)) == 0
+    xd_contiguous = stride_qd == 1 and stride_kd == 1 and stride_vd == 1
+
     if has_state:
         assert state is not None
         stride_sb, stride_sh, stride_sk, stride_sv = state.stride()
@@ -1896,7 +2037,7 @@ def _launch_gdn_recurrent(
         stride_pgb = stride_pgt = stride_pgh = 0
         stride_pbb = stride_pbt = stride_pbh = stride_pl = 0
         pend_cap = 0
-    stride_ob, stride_ot, stride_oh, stride_od = output.stride()
+    stride_ob, stride_ot, stride_oh, _ = output.stride()
 
     grid = (batch * h_v, triton.cdiv(d_v, block_v))
     with device_context(query.device):
@@ -1910,6 +2051,10 @@ def _launch_gdn_recurrent(
             dt_bias if has_dt_bias else None,
             norm_weight if has_norm_weight else None,
             norm_gate if has_norm_gate else None,
+            conv_weight if has_conv else None,
+            conv_bias if has_conv_bias else None,
+            conv_state if has_conv_state else None,
+            conv_state_pos if has_conv_state else None,
             state if has_state else None,
             state_indices if has_state_indices else None,
             pending_key if has_pending else None,
@@ -1919,11 +2064,14 @@ def _launch_gdn_recurrent(
             pending_len if has_pending else None,
             output,
             seq_len,
+            h_k,
             h_v,
             d_k,
             d_v,
             gqa_ratio,
             num_slots,
+            num_conv_slots,
+            ring_size,
             pend_cap,
             scale,
             l2norm_eps,
@@ -1955,6 +2103,12 @@ def _launch_gdn_recurrent(
             stride_zt,
             stride_zh,
             stride_zd,
+            stride_wc,
+            stride_wk,
+            stride_cb,
+            stride_csb,
+            stride_cst,
+            stride_cp,
             stride_sb,
             stride_sh,
             stride_sk,
@@ -1978,7 +2132,6 @@ def _launch_gdn_recurrent(
             stride_ob,
             stride_ot,
             stride_oh,
-            stride_od,
             has_g=has_g,
             fuse_softplus=fuse_softplus,
             has_dt_bias=has_dt_bias,
@@ -1990,6 +2143,14 @@ def _launch_gdn_recurrent(
             has_state=has_state,
             has_state_indices=has_state_indices,
             has_pending=has_pending,
+            has_conv=has_conv,
+            use_conv_shiftreg=use_conv_shiftreg,
+            has_conv_bias=has_conv_bias,
+            apply_silu=apply_silu,
+            has_conv_state=has_conv_state,
+            pow2_ring=pow2_ring,
+            xd_contiguous=xd_contiguous,
+            kernel_size=kernel_size,
             commit_x=commit,
             block_k=block_k,
             block_v=block_v,
@@ -2327,177 +2488,6 @@ def _launch_gdn_chunked(
     return output, fuse_norm
 
 
-def _launch_gdn_conv_recurrent(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    g: torch.Tensor | None,
-    beta: torch.Tensor,
-    *,
-    a_log: torch.Tensor | None,
-    dt_bias: torch.Tensor | None,
-    scale: float,
-    use_qk_l2norm: bool,
-    l2norm_eps: float,
-    out_norm: _GdnOutNorm | None,
-    state: torch.Tensor | None,
-    state_indices: torch.Tensor | None,
-    commit: bool,
-    conv_weight: torch.Tensor,
-    conv_bias: torch.Tensor | None,
-    conv_state: torch.Tensor | None,
-    conv_state_pos: torch.Tensor | None,
-    conv_dilation: int,
-    conv_activation: ConvActivation,
-) -> tuple[torch.Tensor, bool]:
-    batch, seq_len, h_k, d_k = query.shape
-    h_v, d_v = value.shape[2], value.shape[3]
-    gqa_ratio = h_v // h_k
-    kernel_size = conv_weight.shape[1]
-    state_len = (kernel_size - 1) * conv_dilation
-
-    has_g = g is not None
-    fuse_softplus = a_log is not None
-    has_dt_bias = fuse_softplus and dt_bias is not None
-    has_state = state is not None and state.shape[0] > 0
-    has_conv_bias = conv_bias is not None
-    apply_silu = conv_activation == "silu"
-    has_conv_state = conv_state is not None and state_len > 0 and conv_state.shape[0] > 0
-    has_state_indices = (has_state or has_conv_state) and state_indices is not None
-
-    block_k, rec_sched, fuse_norm, output, norm_args = _prepare_recurrent_launch(
-        query, seq_len=seq_len, h_v=h_v, d_v=d_v, out_norm=out_norm, has_conv=True
-    )
-    block_v = rec_sched.block_v
-    (
-        norm_weight,
-        norm_gate,
-        norm_eps,
-        norm_weight_offset,
-        has_norm_weight,
-        has_norm_gate,
-        norm_gate_silu,
-        stride_nwh,
-        stride_nw,
-        stride_zb,
-        _stride_zt,
-        stride_zh,
-        stride_zd,
-    ) = norm_args
-
-    stride_qb, _, stride_qh, stride_qd = query.stride()
-    stride_kb, _, stride_kh, stride_kd = key.stride()
-    stride_vb, _, stride_vh, stride_vd = value.stride()
-    stride_gb, _, stride_gh = g.stride() if g is not None else (0, 0, 0)
-    stride_bb, _, stride_bh = beta.stride()
-    stride_alog = a_log.stride(0) if a_log is not None else 0
-    stride_dt = dt_bias.stride(0) if has_dt_bias and dt_bias is not None else 0
-    stride_wc, stride_wk = conv_weight.stride()
-    stride_cb = conv_bias.stride(0) if conv_bias is not None else 0
-    if has_conv_state:
-        assert conv_state is not None
-        assert conv_state_pos is not None
-        stride_csb, stride_cst, _ = conv_state.stride()
-        num_conv_slots, ring_size = conv_state.shape[0], conv_state.shape[1]
-        stride_cp = conv_state_pos.stride(0)
-    else:
-        stride_csb = stride_cst = stride_cp = num_conv_slots = ring_size = 0
-    pow2_ring = ring_size > 0 and (ring_size & (ring_size - 1)) == 0
-    if has_state:
-        assert state is not None
-        stride_sb, stride_sh, stride_sk, _ = state.stride()
-        num_slots = state.shape[0]
-    else:
-        stride_sb = stride_sh = stride_sk = num_slots = 0
-    stride_si = state_indices.stride(0) if has_state_indices and state_indices is not None else 0
-
-    grid = (batch * h_v, triton.cdiv(d_v, block_v))
-    with device_context(query.device):
-        gdn_conv_recurrent_kernel[grid](
-            query,
-            key,
-            value,
-            g if has_g else None,
-            beta,
-            a_log if fuse_softplus else None,
-            dt_bias if has_dt_bias else None,
-            norm_weight if has_norm_weight else None,
-            norm_gate if has_norm_gate else None,
-            conv_weight,
-            conv_bias if has_conv_bias else None,
-            conv_state if has_conv_state else None,
-            conv_state_pos if has_conv_state else None,
-            state if has_state else None,
-            state_indices if has_state_indices else None,
-            output,
-            seq_len,
-            h_k,
-            h_v,
-            d_k,
-            d_v,
-            gqa_ratio,
-            num_slots,
-            num_conv_slots,
-            ring_size,
-            conv_dilation,
-            scale,
-            l2norm_eps,
-            norm_eps,
-            norm_weight_offset,
-            stride_qb,
-            stride_qh,
-            stride_qd,
-            stride_kb,
-            stride_kh,
-            stride_kd,
-            stride_vb,
-            stride_vh,
-            stride_vd,
-            stride_gb,
-            stride_gh,
-            stride_bb,
-            stride_bh,
-            stride_alog,
-            stride_dt,
-            stride_nwh,
-            stride_nw,
-            stride_zb,
-            stride_zh,
-            stride_zd,
-            stride_wc,
-            stride_wk,
-            stride_cb,
-            stride_csb,
-            stride_cst,
-            stride_cp,
-            stride_sb,
-            stride_sh,
-            stride_sk,
-            stride_si,
-            has_g=has_g,
-            fuse_softplus=fuse_softplus,
-            has_dt_bias=has_dt_bias,
-            use_qk_l2norm=use_qk_l2norm,
-            fuse_norm=fuse_norm,
-            has_norm_weight=has_norm_weight,
-            has_norm_gate=has_norm_gate,
-            norm_gate_silu=norm_gate_silu,
-            has_state=has_state,
-            has_conv_bias=has_conv_bias,
-            apply_silu=apply_silu,
-            has_conv_state=has_conv_state,
-            pow2_ring=pow2_ring,
-            has_state_indices=has_state_indices,
-            commit_x=commit,
-            kernel_size=kernel_size,
-            block_k=block_k,
-            block_v=block_v,
-            num_warps=rec_sched.num_warps,
-            **lds_only_fence_options(rec_sched.lds_only_fences),
-        )
-    return output, fuse_norm
-
-
 def _pack_qkv_for_conv(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
     """Return ``[B, T, 2*H_k*D_k + H_v*D_v]``, zero-copy when Q/K/V already slice one QKV buffer."""
     batch, seq_len, h_k, d_k = query.shape
@@ -2587,34 +2577,24 @@ def gated_delta_net_triton(
         else None
     )
 
-    if conv_weight is not None:
-        if seq_len == 1 and conv_weight.shape[1] <= _FUSED_CONV_STATIC_MAX_K:
-            output, norm_fused = _launch_gdn_conv_recurrent(
-                query,
-                key,
-                value,
-                g,
-                beta,
-                a_log=a_log,
-                dt_bias=dt_bias,
-                scale=scale,
-                use_qk_l2norm=use_qk_l2norm,
-                l2norm_eps=l2norm_eps,
-                out_norm=out_norm,
-                state=state,
-                state_indices=state_indices,
-                commit=commit,
-                conv_weight=conv_weight,
-                conv_bias=conv_bias,
-                conv_state=conv_state,
-                conv_state_pos=conv_state_pos,
-                conv_dilation=conv_dilation,
-                conv_activation=conv_activation,
-            )
-            if out_norm is not None and not norm_fused:
-                return _apply_out_norm_fallback(output, out_norm, output_dtype=query.dtype)
-            return output
-
+    # Fuse conv1d inline into gdn_recurrent_kernel when K <= 4, dilation == 1, and any
+    # conv_state writeback is cross-CTA race-free (read-only verify, stateless, or ring slots
+    # written by this step do not overlap the (K - 1) history slots read by peer CTAs).
+    fuse_conv = (
+        conv_weight is not None
+        and 1 <= seq_len < _CHUNK_MIN_SEQ_LEN
+        and conv_dilation == 1
+        and conv_weight.shape[1] <= _FUSED_CONV_MAX_K
+        and not has_pending
+        and (
+            conv_state is None
+            or not commit
+            or conv_weight.shape[1] <= 1
+            or conv_state.shape[0] == 0
+            or conv_state.shape[1] >= (conv_weight.shape[1] - 1) + seq_len
+        )
+    )
+    if conv_weight is not None and not fuse_conv:
         qk_dim = h_k * d_k
         qkv = _pack_qkv_for_conv(query, key, value)
         qkv_conv = causal_conv1d_triton(
@@ -2662,6 +2642,11 @@ def gated_delta_net_triton(
             pending_beta=pending_beta,
             pending_len=pending_len,
             commit=commit,
+            conv_weight=conv_weight if fuse_conv else None,
+            conv_bias=conv_bias if fuse_conv else None,
+            conv_state=conv_state if fuse_conv else None,
+            conv_state_pos=conv_state_pos if fuse_conv else None,
+            conv_activation=conv_activation,
         )
     else:
         chunk_state = state
@@ -2784,7 +2769,6 @@ __all__ = [
     "gdn_chunk_solve_tril_kernel",
     "gdn_chunk_state_scan_kernel",
     "gdn_chunk_wy_kernel",
-    "gdn_conv_recurrent_kernel",
     "gdn_prepare_qk_kernel",
     "gdn_recurrent_kernel",
     "softplus_decay_gates_kernel",
