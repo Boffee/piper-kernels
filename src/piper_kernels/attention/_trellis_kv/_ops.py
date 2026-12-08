@@ -9,12 +9,14 @@ from typing import Literal, NoReturn, overload
 
 import torch
 
+from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._validation import validate_positive_finite_float
 from piper_kernels.attention._validation import validate_attention_gate
-from piper_kernels.ops import PreparedActivation
-from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
-from piper_kernels.weights._convrot._rotation import validate_group_size
-from piper_kernels.weights._convrot.int8._quantization import validate_activation_scale
+from piper_kernels.weights._convrot._prepare import (
+    validate_convrot_prep_args,
+    validate_prepare_for_weight,
+    wrap_prepared_activation,
+)
 
 from ._overlap import _SymInt
 from ._pool import (
@@ -419,91 +421,6 @@ def _validate_sinks(
         raise ValueError(f"sinks must have shape ({q_heads},), got {tuple(sinks.shape)}")
 
 
-def _validate_convrot_output_spec(
-    convrot_group_size: _SymInt,
-    convrot_input_scale: torch.Tensor | None,
-    *,
-    in_features: _SymInt,
-    device: torch.device,
-) -> int:
-    if isinstance(convrot_group_size, bool) or not isinstance(
-        convrot_group_size, (int, torch.SymInt)
-    ):
-        raise TypeError(
-            f"convrot_group_size must be an integer, got {type(convrot_group_size).__name__}"
-        )
-    if convrot_group_size == 0:
-        if convrot_input_scale is not None:
-            raise ValueError("convrot_input_scale requires convrot_group_size > 0")
-        return 0
-    resolved_group_size = validate_group_size(int(convrot_group_size))
-    if not isinstance(in_features, torch.SymInt) and in_features % resolved_group_size != 0:
-        raise ValueError(
-            f"trellis_attention_decode q_heads * head_dim ({in_features}) "
-            f"must be divisible by group_size ({resolved_group_size})"
-        )
-    if convrot_input_scale is not None:
-        validate_activation_scale(convrot_input_scale, device)
-    return resolved_group_size
-
-
-def _validate_prepare_for_weight(
-    prepare_for: torch.Tensor,
-    *,
-    query: torch.Tensor,
-) -> tuple[int, torch.Tensor | None]:
-    """Validate optional 2-D ``o_proj`` weight and return ``(convrot_group_size, input_scale)``."""
-    if not isinstance(prepare_for, torch.Tensor):
-        raise TypeError(
-            f"prepare_for must be a torch.Tensor or None, got {type(prepare_for).__name__}"
-        )
-    if prepare_for.ndim != 2:
-        raise ValueError(
-            f"trellis_attention_decode prepare_for weight must be 2-D [out_features, in_features], "
-            f"got {tuple(prepare_for.shape)}"
-        )
-    if prepare_for.device != query.device:
-        raise ValueError(
-            f"trellis_attention_decode prepare_for weight must share device {query.device}, "
-            f"got {prepare_for.device}"
-        )
-    if prepare_for.dtype is not query.dtype:
-        raise ValueError(
-            f"trellis_attention_decode prepare_for weight dtype ({prepare_for.dtype}) "
-            f"must match query dtype ({query.dtype})"
-        )
-    in_features = query.shape[2] * query.shape[3]
-    if prepare_for.shape[1] != in_features:
-        raise ValueError(
-            f"trellis_attention_decode prepare_for weight in_features ({prepare_for.shape[1]}) "
-            f"must match q_heads * head_dim ({in_features})"
-        )
-    if isinstance(prepare_for, QuantizedWeight):
-        if not isinstance(prepare_for, (ConvRotInt8Tensor, ConvRotTrellisTensor)):
-            raise TypeError(
-                "trellis_attention_decode prepare_for does not support quantized weight type "
-                f"{type(prepare_for).__name__}"
-            )
-        prepare_for._validate_storage_for_export()
-        if isinstance(prepare_for, ConvRotInt8Tensor):
-            _reject_autograd(
-                prepare_for.scale,
-                prepare_for.act_per_tensor_scale,
-                operator="trellis_attention_decode",
-            )
-            return int(prepare_for.group_size), prepare_for.act_per_tensor_scale
-        _reject_autograd(
-            prepare_for.scale,
-            prepare_for.block_scales,
-            operator="trellis_attention_decode",
-        )
-        return int(prepare_for.group_size), None
-    if prepare_for.layout is not torch.strided:
-        raise ValueError("trellis_attention_decode prepare_for weight must use strided layout")
-    _reject_autograd(prepare_for, operator="trellis_attention_decode")
-    return 0, None
-
-
 def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
@@ -591,11 +508,13 @@ def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
         device=device,
         check_autograd=False,
     )
-    _validate_convrot_output_spec(
+    validate_convrot_prep_args(
         convrot_group_size,
         convrot_input_scale,
+        operator="trellis_attention_decode",
         in_features=query.shape[2] * head_dim,
         device=device,
+        in_features_label="q_heads * head_dim",
     )
 
     resolved_scale = (
@@ -1211,8 +1130,14 @@ def trellis_attention_decode(  # noqa: PLR0913
                 "query must have 4 dims [batch, seq_q, q_heads, head_dim], "
                 f"got {tuple(query.shape)}"
             )
-        convrot_group_size, convrot_input_scale = _validate_prepare_for_weight(
-            prepare_for, query=query
+        convrot_group_size, convrot_input_scale = validate_prepare_for_weight(
+            prepare_for,
+            operator="trellis_attention_decode",
+            device=query.device,
+            dtype=query.dtype,
+            in_features=query.shape[2] * query.shape[3],
+            expected_in_features_label="q_heads * head_dim",
+            dtype_label="query",
         )
     resolved_scale: float | None = (
         None
@@ -1291,25 +1216,17 @@ def trellis_attention_decode(  # noqa: PLR0913
     if prepare_for is not None:
         leading_shape = (query.shape[0], query.shape[1])
         in_features = query.shape[2] * query.shape[3]
-        if convrot_group_size > 0:
-            result = PreparedActivation(
-                format="convrot_int8",
-                data=output,
-                logical_dtype=query.dtype,
-                leading_shape=leading_shape,
-                in_features=in_features,
-                scale=qscale,
-                group_size=convrot_group_size,
-                input_scale_source=convrot_input_scale,
-            )
-        else:
-            result = PreparedActivation(
-                format="dense",
-                data=output.reshape(query.shape[0], query.shape[1], in_features),
-                logical_dtype=query.dtype,
-                leading_shape=leading_shape,
-                in_features=in_features,
-            )
+        result = wrap_prepared_activation(
+            output
+            if convrot_group_size > 0
+            else output.reshape(query.shape[0], query.shape[1], in_features),
+            logical_dtype=query.dtype,
+            leading_shape=leading_shape,
+            in_features=in_features,
+            group_size=convrot_group_size,
+            scale=qscale,
+            input_scale_source=convrot_input_scale,
+        )
     else:
         result = output
     if return_lse:

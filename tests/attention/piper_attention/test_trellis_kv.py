@@ -3706,8 +3706,17 @@ def test_trellis_decode_gate_and_prepare_for_validation() -> None:
         ),
         (
             ValueError,
-            "prepare_for weight must share device",
+            "prepare_for weight must be on",
             {"prepare_for": torch.empty((512, 8 * 256), dtype=torch.bfloat16)},
+        ),
+        (
+            ValueError,
+            "negated or conjugated",
+            {
+                "prepare_for": torch._neg_view(
+                    torch.empty((512, 8 * 256), dtype=torch.bfloat16, device=meta)
+                )
+            },
         ),
     )
     for exc_type, match, kw in bad_meta_cases:

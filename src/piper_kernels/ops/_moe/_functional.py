@@ -6,8 +6,11 @@ import math
 
 import torch
 
-from piper_kernels._input_activations import ActivationSpec, InputActivation
-from piper_kernels.ops._linear._ops import PreparedActivation
+from piper_kernels._input_activations import (
+    ActivationSpec,
+    InputActivation,
+    PreparedActivation,
+)
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight

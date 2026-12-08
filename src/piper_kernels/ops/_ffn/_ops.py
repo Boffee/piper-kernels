@@ -15,6 +15,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 from piper_kernels._input_activations import (
     ActivationSpec,
     InputActivation,
+    PreparedActivation,
     input_activation_width,
     validate_activation_spec,
 )
@@ -27,7 +28,6 @@ from piper_kernels._residual import (
     validate_residual_add,
 )
 from piper_kernels.ops._linear._ops import (
-    PreparedActivation,
     _validate_prepared_compatibility,
     linear,
     prepare_input,

@@ -9,8 +9,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels.weights._convrot._rotation import rotate_groups
-from piper_kernels.weights._convrot.int8._quantization import dynamic_quantize_rows
+from piper_kernels.weights._convrot._prepare import prepare_activation_reference
 
 from .validation import (
     MoERouterScoring,
@@ -140,62 +139,6 @@ def moe_router_topk_reference(
         )
 
 
-def _prepare_activation_reference(
-    input: torch.Tensor,  # noqa: A002 - match linear/moe_ffn terminology
-    *,
-    group_size: int,
-    input_scale: torch.Tensor | None,
-    clone_dense: bool = False,
-) -> PreparedActivation:
-    leading = tuple(input.shape[:-1])
-    hidden_size = input.shape[-1]
-    if group_size == 0:
-        resolved = input.resolve_neg().resolve_conj()
-        dense_data = (
-            resolved.clone(memory_format=torch.contiguous_format)
-            if clone_dense
-            else resolved.contiguous()
-        )
-        return PreparedActivation(
-            format="dense",
-            data=dense_data,
-            logical_dtype=input.dtype,
-            leading_shape=leading,
-            in_features=hidden_size,
-        )
-    if input.numel() == 0:
-        return PreparedActivation(
-            format="convrot_int8",
-            data=torch.empty((*leading, hidden_size), dtype=torch.int8, device=input.device),
-            logical_dtype=input.dtype,
-            leading_shape=leading,
-            in_features=hidden_size,
-            scale=torch.empty(leading, dtype=torch.float32, device=input.device),
-            group_size=group_size,
-            input_scale_source=input_scale,
-        )
-    with _autocast_disabled(input.device):
-        x_2d = input.reshape(-1, hidden_size)
-        rotated = rotate_groups(x_2d.to(torch.float32), group_size)
-        if input_scale is not None:
-            scale = input_scale.to(device=input.device, dtype=torch.float32).reshape(())
-            qdata = (rotated / scale).round().clamp(-128, 127).to(torch.int8)
-            row_scales = scale.expand(x_2d.shape[0]).contiguous()
-        else:
-            qdata, row_scales = dynamic_quantize_rows(rotated)
-            row_scales = row_scales.squeeze(-1).contiguous()
-    return PreparedActivation(
-        format="convrot_int8",
-        data=qdata.reshape((*leading, hidden_size)).contiguous(),
-        logical_dtype=input.dtype,
-        leading_shape=leading,
-        in_features=hidden_size,
-        scale=row_scales.reshape(leading).contiguous(),
-        group_size=group_size,
-        input_scale_source=input_scale,
-    )
-
-
 @overload
 def moe_router_reference(
     input: torch.Tensor,
@@ -272,7 +215,7 @@ def moe_router_reference(  # noqa: PLR0913
             return (
                 ids,
                 wts,
-                _prepare_activation_reference(
+                prepare_activation_reference(
                     input,
                     group_size=prep_group_size,
                     input_scale=prep_input_scale,
@@ -303,7 +246,7 @@ def moe_router_reference(  # noqa: PLR0913
         return (
             ids,
             wts,
-            _prepare_activation_reference(
+            prepare_activation_reference(
                 input,
                 group_size=prep_group_size,
                 input_scale=prep_input_scale,

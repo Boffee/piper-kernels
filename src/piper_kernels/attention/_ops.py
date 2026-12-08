@@ -17,6 +17,7 @@ from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.nn import functional
 
+from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._residual import apply_optional_residual
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import validate_positive_finite_float
@@ -38,7 +39,6 @@ from piper_kernels.attention._validation import (
     validate_attention_sinks,
 )
 from piper_kernels.ops._linear._ops import (
-    PreparedActivation,
     _validate_prepared_compatibility,
     linear,
     linear_projections,

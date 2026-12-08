@@ -9,6 +9,7 @@ import torch
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._triton import runtime
 from piper_kernels._validation import reject_autograd
+from piper_kernels.weights._convrot._prepare import wrap_prepared_activation
 
 from . import kernels
 from .validation import (
@@ -305,33 +306,16 @@ def moe_router(  # noqa: PLR0913
     )
     if prepare_for is None:
         return topk_ids, topk_weights
-    leading = tuple(input.shape[:-1])
-    hidden_size = input.shape[-1]
-    if convrot_group_size > 0:
-        prepared = PreparedActivation(
-            format="convrot_int8",
-            data=prep_qdata,
-            logical_dtype=input.dtype,
-            leading_shape=leading,
-            in_features=hidden_size,
-            scale=prep_scale,
-            group_size=convrot_group_size,
-            input_scale_source=convrot_input_scale,
-        )
-    else:
-        resolved = input.resolve_neg().resolve_conj()
-        dense_data = (
-            resolved.clone(memory_format=torch.contiguous_format)
-            if prepare_for.ndim == 3
-            else resolved.contiguous()
-        )
-        prepared = PreparedActivation(
-            format="dense",
-            data=dense_data,
-            logical_dtype=input.dtype,
-            leading_shape=leading,
-            in_features=hidden_size,
-        )
+    prepared = wrap_prepared_activation(
+        prep_qdata if convrot_group_size > 0 else input,
+        logical_dtype=input.dtype,
+        leading_shape=tuple(input.shape[:-1]),
+        in_features=input.shape[-1],
+        group_size=convrot_group_size,
+        scale=prep_scale,
+        input_scale_source=convrot_input_scale,
+        clone_dense=prepare_for.ndim == 3,
+    )
     return topk_ids, topk_weights, prepared
 
 
