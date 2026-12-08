@@ -493,42 +493,72 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
             )
             _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)
 
-    if head_dim == 128:
-        tail_mask_sig = {
-            "num_pages_ptr": "*i32",
-            "bt_ptr": "*i32",
-            "nb_ptr": "*i32",
-            "out_mask_ptr": "*i32",
-            "bt_sb": "i64",
-            "bt_sh": "i64",
-            "bt_sq": "i64",
-            "nb_sb": "i64",
-            "nb_sq": "i64",
-            "out_sb": "i64",
-            "out_sh": "i64",
-            "out_sq": "i64",
-            "seq_q": "i32",
-            "max_pages": "i32",
-            "max_blocks": "i32",
-        }
-        for spq, sph in ((False, False), (True, False), (True, True)):
-            compiled_tm = triton.compile(
-                ASTSource(
-                    _trellis_triton._build_sparse_tail_mask_kernel,
-                    tail_mask_sig,
-                    constexprs={
-                        "H_KV": 4,
-                        "SPARSE_PER_HEAD": sph,
-                        "SPARSE_PER_QUERY": spq,
-                        "BLKS4_PER_PAGE": 16,
-                    },
-                    attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
-                ),
-                target=target,
-                options={"num_warps": 1},
-            )
-            _assert_zero_spills_amdgcn(compiled_tm, check_sgpr_spills=True, check_global_inv=False)
+    prep_q_sig = {
+        "q_ptr": "*bf16",
+        "q_int8_ptr": "*i8",
+        "q_scale_ptr": "*fp32",
+        "q_sb": "i64",
+        "q_sh": "i64",
+        "q_ss": "i64",
+        "Hq": "i32",
+        "Hkv": "i32",
+        "seq_q": "i32",
+        "M_pad": "i32",
+        "sm_scale": "fp32",
+        "q_prep_ctas": "i64",
+        "num_pages_ptr": "*i32",
+        "bt_ptr": "*i32",
+        "nb_ptr": "*i32",
+        "tail_mask_ptr": "*i32",
+        "bt_sb": "i64",
+        "bt_sh": "i64",
+        "bt_sq": "i64",
+        "nb_sb": "i64",
+        "nb_sq": "i64",
+        "max_pages": "i32",
+        "max_blocks": "i32",
+        "tail_mask_words": "i32",
+    }
+    prep_q_attrs = {(idx,): [["tt.divisibility", 16]] for idx in (0, 1, 2, 12, 13, 14, 15)}
+    prep_q_modes = (
+        [
+            (True, False, False, False),
+            (True, True, False, False),
+            (True, True, True, False),
+            (True, True, True, True),
+            (False, True, True, True),
+        ]
+        if head_dim == 128
+        else [(True, False, False, False), (True, True, True, True)]
+    )
+    for has_q, has_tm, spq, sph in prep_q_modes:
+        compiled_pq = triton.compile(
+            ASTSource(
+                _trellis_triton._prep_query_int8_kernel,
+                prep_q_sig,
+                constexprs={
+                    "GQA": 8,
+                    "PACK_GQA": True,
+                    "D": head_dim,
+                    "PACK_PER_QUERY": False,
+                    "M_PAD_PER_Q": 1,
+                    "FROZEN_GROUP_Q": 1,
+                    "PDL_LAUNCH_DEPENDENTS": False,
+                    "PDL_MAX_GRID_X": 256,
+                    "HAS_Q_PREP": has_q,
+                    "HAS_TAIL_MASK": has_tm,
+                    "SPARSE_PER_HEAD": sph,
+                    "SPARSE_PER_QUERY": spq,
+                    "BLKS4_PER_PAGE": 16,
+                },
+                attrs=prep_q_attrs,
+            ),
+            target=target,
+            options={"num_warps": 1},
+        )
+        _assert_zero_spills_amdgcn(compiled_pq, check_sgpr_spills=True, check_global_inv=False)
 
+    if head_dim == 128:
         union_sig = {
             "bt_ptr": "*i32",
             "nb_ptr": "*i32",
