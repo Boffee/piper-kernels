@@ -121,7 +121,6 @@ class NvidiaMoeW8A8GemvSchedule:
     fused_down_maxnreg: int | None = None
     fused_down_has_full: bool = True
     fused_down_tail_mode: int = 0
-    batched_whole2: bool = False
 
     @property
     def block_n(self) -> int:
@@ -148,10 +147,6 @@ def _resolve_fused_down_plan(
         return True, 0, None
     if rem in (1, 2):
         has_full = top_k >= FUSED_DOWN_WARPS_K
-        if target.is_sm12x and block_size == 256 and has_full:
-            # Unified per-row bs=256 main + cooperative tail fits in 64 regs with 0 spills on
-            # SM12x, keeping 32 warps/SM occupancy while eliminating the remainder-expert stall.
-            return has_full, rem, 64
         return has_full, rem, sm80_bs256_cap if has_full else None
     # rem in (0, 3): rem == 0 has no tail; rem == 3 already keeps 3/4 warps busy in 1 pass.
     return True, 0, sm80_bs256_cap
@@ -191,18 +186,26 @@ def select_trellis_w8a8_gemv_schedule(
     is_low_cta_sm8x = (
         target.is_cuda_capability(8) and not target.is_cuda_capability(8, 0) and not is_sm89
     )
-    batched_whole2 = False
     fused_up_maxnreg: int | None = None
     fused_down_has_full = True
     fused_down_tail_mode = 0
     fused_down_maxnreg: int | None = None
     if not batched:
         block_m = 1
-        num_warps = 2 if is_low_cta_sm8x else 1
-        # On SM89 (24 CTAs/SM), 2 rows/warp in a 1-warp CTA fits <=80 regs naturally (0 spills,
-        # full 24 CTAs/SM) and unlocks the 2-stage whole-block pipeline at wpb <= 32.
-        rows_per_warp = 2 if (is_sm89 and block_size in (128, 256)) else 4
-        maxnreg = 80 if (target.is_sm12x and num_warps == 1 and block_size in (128, 256)) else None
+        if (target.is_sm12x or is_low_cta_sm8x) and block_size == 256:
+            # Unified whole-block bs=256 fits naturally in <=72 regs (0 spills, 24-48 warps/SM) at
+            # 2 warps x 2 rows/warp on SM12x and SM86/SM87.
+            num_warps = 2
+            rows_per_warp = 2
+            maxnreg = None
+        else:
+            num_warps = 2 if is_low_cta_sm8x else 1
+            # On SM89 (24 CTAs/SM), 2 rows/warp in a 1-warp CTA fits <=80 regs naturally (0 spills,
+            # full 24 CTAs/SM) and unlocks the 2-stage whole-block pipeline.
+            rows_per_warp = 2 if (is_sm89 and block_size in (128, 256)) else 4
+            # 1-warp m1 bs=128 naturally fits in 79-80 regs (sk=1) with 0 spills uncapped, whereas
+            # explicit maxnreg=80 triggers spurious ptxas-blackwell spills on SM12x.
+            maxnreg = None
         if is_down:
             fused_down_has_full, fused_down_tail_mode, fused_down_maxnreg = (
                 _resolve_fused_down_plan(target, top_k=num_pairs, block_size=block_size)
@@ -219,25 +222,25 @@ def select_trellis_w8a8_gemv_schedule(
             else num_pairs <= max(1, expected_slots)
         )
         block_m = TRELLIS_GEMV_SPARSE_BLOCK_M if use_sparse_bm2 else TRELLIS_GEMV_BATCH_BLOCK_M
-        # Single-warp sparse bs=128/256 CTAs unlock the zero-SMEM 2-stage whole-block pipeline
-        # (bs=256 wpb <= 32): always on SM80/SM12x, and on SM89 at very sparse pair densities
-        # (< 0.5 pairs/slot) before 4-warp CTA amortization wins at higher batch sizes.
-        use_single_warp_batched = (
-            not is_low_cta_sm8x
-            and block_size in (128, 256)
-            and block_m == TRELLIS_GEMV_SPARSE_BLOCK_M
-            and (not is_sm89 or num_pairs * 2 < max(1, expected_slots))
-        )
-        num_warps = 1 if use_single_warp_batched else 4
-        rows_per_warp = 4
-        is_bm4_bs256 = block_m == TRELLIS_GEMV_BATCH_BLOCK_M and block_size == 256
-        batched_whole2 = is_bm4_bs256 and target.is_cuda_capability(8, 0)
-        if target.is_sm12x and num_warps == 1 and block_size in (128, 256):
-            maxnreg = 80
-        elif target.is_sm12x and is_bm4_bs256 and not is_down:
-            maxnreg = 96
-        else:
+        if target.is_sm12x and block_size == 256:
+            # Unified whole-block bs=256 naturally fits <=64 regs (bm=2, 2w x 2rpw) and ~72 regs
+            # (bm=4, 4w x 2rpw) on SM12x with 0 spills and higher occupancy than 4-row/warp CTAs.
+            num_warps = 2 if block_m == TRELLIS_GEMV_SPARSE_BLOCK_M else 4
+            rows_per_warp = 2
             maxnreg = None
+        else:
+            # Single-warp sparse bs=128/256 CTAs unlock the zero-SMEM 2-stage whole-block pipeline:
+            # always on SM80/SM12x (bs=128), and on SM89 at very sparse pair densities
+            # (< 0.5 pairs/slot) before 4-warp CTA amortization wins at higher batch sizes.
+            use_single_warp_batched = (
+                not is_low_cta_sm8x
+                and block_size in (128, 256)
+                and block_m == TRELLIS_GEMV_SPARSE_BLOCK_M
+                and (not is_sm89 or num_pairs * 2 < max(1, expected_slots))
+            )
+            num_warps = 1 if use_single_warp_batched else 4
+            rows_per_warp = 4
+            maxnreg = 80 if (target.is_sm12x and num_warps == 1 and block_size == 128) else None
     return NvidiaMoeW8A8GemvSchedule(
         block_m=block_m,
         block_k=_W8A8_GEMV_BLOCK_K,
@@ -248,7 +251,6 @@ def select_trellis_w8a8_gemv_schedule(
         fused_down_maxnreg=fused_down_maxnreg,
         fused_down_has_full=fused_down_has_full,
         fused_down_tail_mode=fused_down_tail_mode,
-        batched_whole2=batched_whole2,
     )
 
 

@@ -24,7 +24,10 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
-from piper_kernels.weights.trellis._nvidia.isa import gluon_decode_row_bounds
+from piper_kernels.weights.trellis._nvidia.isa import (
+    gluon_cta_rows_win64,
+    gluon_decode_row_bounds,
+)
 
 from .._policy import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvSlots
 from .._splitk_reduce import launch_w8a8_splitk_reduce
@@ -106,7 +109,6 @@ def _run_w8a8_gemv_tile(
     k_u32: gl.constexpr = 32
     total_rows_cta: gl.constexpr = rows_per_warp * num_warps_cfg
     block_n: gl.constexpr = rows_per_warp if warps_k > 1 else total_rows_cta
-    use_unified_bs256: gl.constexpr = (block_size == 256) and (num_warps_cfg > 1)
 
     b_layout: gl.constexpr = gl.BlockedLayout(
         [rows_per_warp, 1], [1, k_u32], [num_warps_cfg, 1], [1, 0]
@@ -157,6 +159,11 @@ def _run_w8a8_gemv_tile(
             x_base = 0
             k_start, k_end = b_start, b_end
 
+        cta_win64 = (
+            gluon_cta_rows_win64(row_offsets_ptr, local_pid_n * block_n, n, block_n)
+            if block_size == 256
+            else False
+        )
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = dp4a_w8a8_gemv_accumulate(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
@@ -173,9 +180,8 @@ def _run_w8a8_gemv_tile(
             k_start, k_end,
             block_size=block_size,
             block_m=block_m,
-            single_warp=(num_warps_cfg == 1),
-            unified_bs256=use_unified_bs256,
-            ping_pong_bs256=use_unified_bs256,
+            cta_win64=cta_win64,
+            bs_align8=True,
             pdl_wait=pdl_wait,
         )  # fmt: skip
 
@@ -289,11 +295,12 @@ def launch_w8a8_gemv(
 ) -> bool:
     """Launch SM80+ Gluon ``dp4a`` W8A8 GEMV when aligned; return False to fall back."""
     n, blocks_per_row = block_scales.shape
+    align = 8 if block_size == 256 else 4
     if (
-        input_qdata.data_ptr() % 4 != 0
-        or bitstreams.data_ptr() % 4 != 0
-        or bitstreams.numel() < 4
-        or bitstreams.numel() % 4 != 0
+        input_qdata.data_ptr() % align != 0
+        or bitstreams.data_ptr() % align != 0
+        or bitstreams.numel() < align
+        or bitstreams.numel() % align != 0
         or (schedule.warps_k > 1 and blocks_per_row % schedule.warps_k != 0)
     ):
         return False
@@ -689,12 +696,14 @@ def launch_w8a8_multi_gemv(
     use_pdl: bool = False,
 ) -> bool:
     """Launch SM80+ Gluon ``dp4a`` W8A8 GEMV across 2..4 aligned siblings."""
+    align = 8 if slots.block_size == 256 else 4
     if (
         schedule.split_k != 1
-        or input_qdata.data_ptr() % 4 != 0
+        or input_qdata.data_ptr() % align != 0
         or (schedule.warps_k > 1 and slots.blocks_per_row % schedule.warps_k != 0)
         or any(
-            bs.data_ptr() % 4 != 0 or bs.numel() < 4 for bs in slots.bitstreams[: slots.num_projs]
+            bs.data_ptr() % align != 0 or bs.numel() < align or bs.numel() % align != 0
+            for bs in slots.bitstreams[: slots.num_projs]
         )
     ):
         return False

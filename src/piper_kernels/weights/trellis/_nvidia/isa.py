@@ -39,6 +39,90 @@ if (
 _SCALE_MASK_GL = gl.constexpr(BLOCK_SCALE_MASK)
 
 
+def _ptx_fix8_pair(s0: str, s1: str, mb: str, out: str) -> str:
+    """Emit PTX hashing two 18-bit V=2 states ``(s0, s1)`` into 4 packed Fix8+Rnd INT8 bytes."""
+    return (
+        f"mul.lo.u32 h0, {s0}, 0x009e3779;\n"
+        f"mul.lo.u32 h1, {s0}, 0x00da9423;\n"
+        f"dp4a.s32.s32 h0, {mb}, h0, 128;\n"
+        f"dp4a.s32.s32 h1, {mb}, h1, 128;\n"
+        f"prmt.b32 {s0}, h0, h1, 0x0051;\n"
+        f"mul.lo.u32 h0, {s1}, 0x009e3779;\n"
+        f"mul.lo.u32 h1, {s1}, 0x00da9423;\n"
+        f"dp4a.s32.s32 h0, {mb}, h0, 128;\n"
+        f"dp4a.s32.s32 h1, {mb}, h1, 128;\n"
+        f"prmt.b32 {s1}, h0, h1, 0x0051;\n"
+        f"prmt.b32 {out}, {s0}, {s1}, 0x5410;\n"
+    )
+
+
+def _ptx_shfl_pair(sh_ae: int, sh_ao: int, odd_pred: str) -> str:
+    """Emit PTX routing an even/odd bitstream word pair ``($2, $3)`` into ``(w0, w1)``."""
+    return (
+        f"shr.u32 ae, $4, {sh_ae};\n"
+        f"shr.u32 ao, $4, {sh_ao};\n"
+        "shfl.sync.idx.b32 e, $2, ae, 31, 0xffffffff;\n"
+        "shfl.sync.idx.b32 o, $3, ao, 31, 0xffffffff;\n"
+        f"{odd_pred}\n"
+        "selp.b32 w0, o, e, p;\n"
+        "selp.b32 w1, e, o, p;\n"
+    )
+
+
+_PTX_PACKED32_2STATES_4W = tl.constexpr(
+    "{\n"
+    ".reg .u32 s0, s1, h0, h1;\n"
+    "shf.r.clamp.b32 s0, $1, $2, $3;\n"
+    "bfe.u32 s1, s0, $4, 18;\n"
+    "and.b32 s0, s0, 0x3ffff;\n" + _ptx_fix8_pair("s0", "s1", "$5", "$0") + "}\n"
+)
+
+_PTX_SHFL_DECODE_8W_WIN64 = gl.constexpr(
+    "{\n"
+    ".reg .u32 ae, ao, e, o, w0, w1, lo, hi, rel, d1, d2, d3, odd;\n"
+    ".reg .u32 s0, s1, s2, s3, h0, h1;\n"
+    ".reg .pred p;\n"
+    + _ptx_shfl_pair(5, 10, "and.b32 odd, $4, 0x8000;\nsetp.ne.b32 p, odd, 0;")
+    + "shf.r.wrap.b32 lo, w0, w1, $4;\n"
+    "and.b32 rel, $4, 31;\n"
+    "shr.u32 hi, w1, rel;\n"
+    "shr.u32 d1, $4, 16;\n"
+    "shl.b32 d2, d1, 1;\n"
+    "add.u32 d3, d2, d1;\n"
+    "shf.r.wrap.b32 s1, lo, hi, d1;\n"
+    "shf.r.wrap.b32 s2, lo, hi, d2;\n"
+    "shf.r.wrap.b32 s3, lo, hi, d3;\n"
+    "and.b32 s0, lo, 0x3ffff;\n"
+    "and.b32 s1, s1, 0x3ffff;\n"
+    "and.b32 s2, s2, 0x3ffff;\n"
+    "and.b32 s3, s3, 0x3ffff;\n"
+    + _ptx_fix8_pair("s0", "s1", "$5", "$0")
+    + _ptx_fix8_pair("s2", "s3", "$5", "$1")
+    + "}\n"
+)
+
+_PTX_SHFL_DECODE_8W_4SHFL = gl.constexpr(
+    "{\n"
+    ".reg .u32 ae, ao, e, o, w0, w1, mb, odd;\n"
+    ".reg .u32 s0, s1, h0, h1;\n"
+    ".reg .pred p;\n"
+    + _ptx_shfl_pair(5, 10, "and.b32 odd, $4, 0x8000;\nsetp.ne.b32 p, odd, 0;")
+    + "shf.r.wrap.b32 s0, w0, w1, $4;\n"
+    "shf.r.wrap.b32 s1, s0, 0, $5;\n"
+    "and.b32 s0, s0, 0x3ffff;\n"
+    "and.b32 s1, s1, 0x3ffff;\n"
+    + _ptx_fix8_pair("s0", "s1", "$6", "$0")
+    + "shr.u32 mb, $4, 16;\n"
+    + _ptx_shfl_pair(21, 26, "setp.lt.s32 p, $4, 0;")
+    + "shf.r.wrap.b32 s0, w0, w1, mb;\n"
+    "shf.r.wrap.b32 s1, s0, 0, $5;\n"
+    "and.b32 s0, s0, 0x3ffff;\n"
+    "and.b32 s1, s1, 0x3ffff;\n" + _ptx_fix8_pair("s0", "s1", "$6", "$1") + "}\n"
+)
+
+_PTX_FIX8_PAIR_4W = gl.constexpr(_ptx_fix8_pair("s0", "s1", "$3", "$0"))
+
+
 @triton.jit
 def dp4a_signed_byte_sum_i32(x: tl.tensor) -> tl.tensor:
     """Sum the four signed int8 bytes of ``x`` via NVIDIA ``dp4a.s32.s32``."""
@@ -70,25 +154,7 @@ def packed32_dp4a_2states_4w_int8(
     d1_b = d1.to(tl.uint32) + zero_u
     mb_x4_b = mb_x4.to(tl.uint32) + zero_u
     return tl.inline_asm_elementwise(
-        asm="""
-        {
-            .reg .u32 s0, s1, h0a, h1a, h0b, h1b;
-            shf.r.clamp.b32 s0, $1, $2, $3;
-            bfe.u32 s1, s0, $4, 18;
-            and.b32 s0, s0, 0x3ffff;
-            mul.lo.u32 h0a, s0, 0x009e3779;
-            mul.lo.u32 h1a, s0, 0x00da9423;
-            mul.lo.u32 h0b, s1, 0x009e3779;
-            mul.lo.u32 h1b, s1, 0x00da9423;
-            dp4a.s32.s32 h0a, $5, h0a, 128;
-            dp4a.s32.s32 h1a, $5, h1a, 128;
-            dp4a.s32.s32 h0b, $5, h0b, 128;
-            dp4a.s32.s32 h1b, $5, h1b, 128;
-            prmt.b32 h0a, h0a, h1a, 0x0051;
-            prmt.b32 h0b, h0b, h1b, 0x0051;
-            prmt.b32 $0, h0a, h0b, 0x5410;
-        }
-        """,
+        asm=_PTX_PACKED32_2STATES_4W,
         constraints="=&r,r,r,r,r,r",
         args=[w0.to(tl.uint32), w1.to(tl.uint32), rel0_b, d1_b, mb_x4_b],
         dtype=tl.uint32,
@@ -136,7 +202,18 @@ def gluon_decode_row_bounds(
     rel_off = gl.where(valid_off, row_off - base_off, 0)
     rel_end = gl.where(valid_off, row_next - base_off, 0)
     width = gl.where(valid_off, row_next - row_off, 0)
-    valid_w = valid_off & (width >= 4) & (width <= max_width)
+    if block_size == 256:
+        # Every valid bs=256 Trellis rung has width a multiple of 16 bytes (wpb in 4..48, even),
+        # so relative row offsets are 8-byte aligned and each block contains even uint32 pairs.
+        valid_w = (
+            valid_off
+            & (width >= 16)
+            & (width <= max_width)
+            & ((width & 15) == 0)
+            & ((rel_off & 7) == 0)
+        )
+    else:
+        valid_w = valid_off & (width >= 4) & (width <= max_width)
     safe_width = gl.where(valid_w, width, 0)
     eff_step_bits = (safe_width * 8) // num_steps
     bpr_i64 = blocks_per_row.to(gl.int64)
@@ -170,6 +247,120 @@ def gluon_load_bs_word(
 
 
 @gluon.jit
+def gluon_load_bs_pair_u32(
+    bs_u32_ptr,
+    word_idx,
+    align8: gl.constexpr = True,
+):
+    """Load an aligned pair of consecutive ``uint32`` bitstream words with streaming (``.cs``) hint.
+
+    Uses a single 64-bit ``ld.global.cs.v2.u32`` when ``align8=True`` (guaranteed on 2-D linear
+    weights after host 8-byte alignment validation) and two 4-byte-aligned ``ld.global.cs.u32``
+    loads when ``align8=False`` (preserving the 4-byte ``slot_offsets`` contract on 3-D MoE slabs).
+    """
+    if align8:
+        return gl.inline_asm_elementwise(
+            asm="ld.global.cs.v2.u32 {$0, $1}, [$2];",
+            constraints="=r,=r,l",
+            args=[bs_u32_ptr + word_idx],
+            dtype=(gl.uint32, gl.uint32),
+            is_pure=False,
+            pack=1,
+        )
+    return (
+        gl.load(bs_u32_ptr + word_idx, eviction_policy="evict_first"),
+        gl.load(bs_u32_ptr + word_idx + 1, eviction_policy="evict_first"),
+    )
+
+
+@gluon.jit
+def gluon_load_x_pair_u32(x_u32_ptr, word_idx):
+    """Load an 8-byte-aligned pair of consecutive ``uint32`` activation words (``.ca`` hint)."""
+    return gl.inline_asm_elementwise(
+        asm="ld.global.ca.v2.u32 {$0, $1}, [$2];",
+        constraints="=r,=r,l",
+        args=[x_u32_ptr + word_idx],
+        dtype=(gl.uint32, gl.uint32),
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def gluon_cta_rows_win64(row_offsets_ptr, row0, n, count: gl.constexpr):
+    """Return scalar True iff all in-bounds rows in ``[row0, row0 + count)`` fit in ``win64``.
+
+    For ``block_size == 256``, one 64-bit bit-window covers all 4 consecutive V=2 states per lane
+    for every rung with ``step_bits <= 6`` (``<= 3.0 bpw``, ``width <= 96``) plus ``step_bits == 8``
+    (``4.0 bpw``, ``width == 128`` where ``rel0 == 0`` for every lane). Pure scalar loads from one
+    ``row_offsets`` cache line avoid SMEM, CTA barriers, and host readbacks (slice-invariant).
+    """
+    off_prev = gl.load(row_offsets_ptr + gl.minimum(row0, n)).to(gl.int32)
+    all_ok = gl.full((), True, gl.int1)
+    for i in gl.static_range(count):
+        r_idx = row0 + i
+        off_next = gl.load(row_offsets_ptr + gl.minimum(r_idx + 1, n)).to(gl.int32)
+        rw = off_next - off_prev
+        all_ok = all_ok & ((r_idx >= n) | (rw <= 96) | (rw == 128))
+        off_prev = off_next
+    return all_ok
+
+
+@gluon.jit
+def _pack_bs256_half16(first_step, step_bits, wpb):
+    """Pack 4-weight V=2 pair-shuffle metadata into 16 bits: ``rel0|ae<<5|ao<<10|odd<<15``."""
+    sb0 = (first_step * step_bits).to(gl.uint32)
+    wpb_u = gl.maximum(wpb, 1).to(gl.uint32)
+    fw0 = sb0 >> 5
+    fw1 = gl.where(fw0 + 1 < wpb_u, fw0 + 1, gl.zeros_like(fw0))
+    rel0 = sb0 & 31
+    odd = fw0 & 1
+    ae = gl.where(odd != 0, fw1 >> 1, fw0 >> 1)
+    ao = fw0 >> 1
+    return rel0 | (ae << 5) | (ao << 10) | (odd << 15)
+
+
+@gluon.jit
+def gluon_pack_bs256_meta_v2_shfl(g_u32, step_bits, wpb, win64: gl.constexpr):
+    """Pack per-row whole-block ``block_size == 256`` pair-shuffle metadata into one ``uint32``.
+
+    When ``win64=True``, bits ``0..15`` hold group A (steps ``4*g..4*g+3``) and bits ``16..19``
+    hold ``step_bits`` (eliminating a live ``step_bits`` register in the inner loop). When
+    ``win64=False``, bits ``0..15`` hold group A (``4*g, 4*g+1``) and bits ``16..31`` hold group B
+    (``4*g+2, 4*g+3``).
+    """
+    g2d = g_u32[None, :].to(gl.uint32)
+    sb = step_bits[:, None].to(gl.uint32)
+    lo = _pack_bs256_half16(g2d * 4, sb, wpb)
+    if win64:
+        return lo | (sb << 16)
+    hi = _pack_bs256_half16(g2d * 4 + 2, sb, wpb)
+    return lo | (hi << 16)
+
+
+@gluon.jit
+def ptx_shfl_decode_v2_8w(we, wo, meta, d1, mb_x4, win64: gl.constexpr):
+    """Route even/odd ``bs=256`` bitstream pairs via 2 (``win64``) or 4 shuffles into 8xINT8."""
+    if win64:
+        return gl.inline_asm_elementwise(
+            asm=_PTX_SHFL_DECODE_8W_WIN64,
+            constraints="=&r,=&r,r,r,r,r",
+            args=[we, wo, meta, mb_x4],
+            dtype=(gl.uint32, gl.uint32),
+            is_pure=False,
+            pack=1,
+        )
+    return gl.inline_asm_elementwise(
+        asm=_PTX_SHFL_DECODE_8W_4SHFL,
+        constraints="=&r,=&r,r,r,r,r,r",
+        args=[we, wo, meta, d1, mb_x4],
+        dtype=(gl.uint32, gl.uint32),
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
 def gluon_subtile_meta_v2_shfl(
     sub: gl.constexpr,
     g_u32,
@@ -177,20 +368,18 @@ def gluon_subtile_meta_v2_shfl(
     wpb,
     block_k: gl.constexpr,
     block_size: gl.constexpr,
-    whole_block=False,
+    whole_block: gl.constexpr = False,
 ):
     """Compute circular guard-free V=2 subtile word offsets and warp-shuffle decode metadata.
 
     For whole-block tiles (``block_k == block_size`` or ``whole_block=True`` with ``wpb <= 32``),
     ``wpb <= seg_lanes`` and circular wrap points straight to lane ``0``. For two-subtile blocks
     (``block_size == 256, block_k == 128``), only the final subtile wraps; because its span is at
-    most ``24 <= 31`` words, lane ``seg_lanes - 1`` is always free to hold ``W[0]``. Passing a
-    runtime boolean tensor for ``whole_block`` selects per-row without duplicating bit arithmetic.
+    most ``24 <= 31`` words, lane ``seg_lanes - 1`` is always free to hold ``W[0]``.
     """
     seg_lanes: gl.constexpr = block_k // 4
     base_step: gl.constexpr = (sub * block_k) // 2
-    dynamic_whole: gl.constexpr = isinstance(whole_block, gl.tensor)
-    is_whole_block: gl.constexpr = (not dynamic_whole) and ((block_k == block_size) or whole_block)
+    is_whole_block: gl.constexpr = (block_k == block_size) or whole_block
     is_last_subtile: gl.constexpr = (sub * block_k + block_k) == block_size
 
     wpb_u = gl.maximum(wpb, 1).to(gl.uint32)
@@ -201,23 +390,7 @@ def gluon_subtile_meta_v2_shfl(
     fw0 = sb0 >> 5
     rel0 = sb0 & 31
     d1 = step_bits.to(gl.uint32) + gl.zeros_like(rel0)
-    if dynamic_whole:
-        if is_last_subtile:
-            wrap_lane: gl.constexpr = seg_lanes - 1
-            word_off = gl.where(g_u32 == wrap_lane, 0, gl.minimum(w_min + g_u32, wpb_u - 1)).to(
-                gl.int32
-            )
-            fw0_rel = gl.where(whole_block, fw0, fw0 - w_min)
-            fw1_rel = gl.where(fw0 + 1 < wpb_u, fw0_rel + 1, gl.where(whole_block, 0, wrap_lane))
-        else:
-            last_step: gl.constexpr = base_step + block_k // 2 - 1
-            w_max = gl.minimum(((step_bits * last_step + 17) >> 5).to(gl.uint32), wpb_u - 1)
-            word_off = gl.minimum(w_min + g_u32, gl.where(whole_block, wpb_u - 1, w_max)).to(
-                gl.int32
-            )
-            fw0_rel = fw0 - w_min
-            fw1_rel = gl.where(whole_block & (fw0 + 1 >= wpb_u), 0, fw0_rel + 1)
-    elif is_whole_block:
+    if is_whole_block:
         word_off = gl.minimum(g_u32, wpb_u - 1).to(gl.int32)
         fw0_rel = fw0
         fw1_rel = gl.where(fw0 + 1 < wpb_u, fw0 + 1, 0)
@@ -246,7 +419,7 @@ def gluon_pack_subtile_meta_v2_shfl(
     wpb,
     block_k: gl.constexpr,
     block_size: gl.constexpr,
-    whole_block=False,
+    whole_block: gl.constexpr = False,
 ):
     """Pack per-row circular V=2 subtile metadata into 26 bits of one ``uint32`` register.
 
@@ -270,31 +443,21 @@ def gluon_pack_subtile_meta_v2_shfl(
 def ptx_shfl_decode_v2_4w_packed(w_lane, packed_meta, mb_x4, shfl_c: gl.constexpr):
     """Unpack 26-bit per-row V=2 metadata, shuffle ``(w0, w1)``, and decode 4xINT8 u32."""
     return gl.inline_asm_elementwise(
-        asm=f"""
-        {{
-            .reg .u32 w0, w1, fw0, fw1, d1, s0, s1, h0a, h1a, h0b, h1b;
-            shr.u32 fw0, $2, 5;
-            shr.u32 fw1, $2, 10;
-            shfl.sync.idx.b32 w0, $1, fw0, {shfl_c}, 0xffffffff;
-            shfl.sync.idx.b32 w1, $1, fw1, {shfl_c}, 0xffffffff;
-            shf.r.wrap.b32 s0, w0, w1, $2;
-            shr.u32 d1, $2, 15;
-            shf.r.wrap.b32 s1, s0, 0, d1;
-            and.b32 s0, s0, 0x3ffff;
-            and.b32 s1, s1, 0x3ffff;
-            mul.lo.u32 h0a, s0, 0x009e3779;
-            mul.lo.u32 h1a, s0, 0x00da9423;
-            mul.lo.u32 h0b, s1, 0x009e3779;
-            mul.lo.u32 h1b, s1, 0x00da9423;
-            dp4a.s32.s32 h0a, $3, h0a, 128;
-            dp4a.s32.s32 h1a, $3, h1a, 128;
-            dp4a.s32.s32 h0b, $3, h0b, 128;
-            dp4a.s32.s32 h1b, $3, h1b, 128;
-            prmt.b32 h0a, h0a, h1a, 0x0051;
-            prmt.b32 h0b, h0b, h1b, 0x0051;
-            prmt.b32 $0, h0a, h0b, 0x5410;
-        }}
-        """,
+        asm=(
+            f"{{\n"
+            f".reg .u32 w0, w1, fw0, fw1, d1, s0, s1, h0, h1;\n"
+            f"shr.u32 fw0, $2, 5;\n"
+            f"shr.u32 fw1, $2, 10;\n"
+            f"shfl.sync.idx.b32 w0, $1, fw0, {shfl_c}, 0xffffffff;\n"
+            f"shfl.sync.idx.b32 w1, $1, fw1, {shfl_c}, 0xffffffff;\n"
+            f"shf.r.wrap.b32 s0, w0, w1, $2;\n"
+            f"shr.u32 d1, $2, 15;\n"
+            f"shf.r.wrap.b32 s1, s0, 0, d1;\n"
+            f"and.b32 s0, s0, 0x3ffff;\n"
+            f"and.b32 s1, s1, 0x3ffff;\n"
+            f"{_PTX_FIX8_PAIR_4W}"
+            f"}}\n"
+        ),
         constraints="=&r,r,r,r",
         args=[w_lane, packed_meta, mb_x4],
         dtype=gl.uint32,
@@ -318,12 +481,17 @@ def ptx_dp4a_s32(a_u32, b_u32, c_i32):
 
 __all__ = [
     "dp4a_signed_byte_sum_i32",
+    "gluon_cta_rows_win64",
     "gluon_decode_row_bounds",
+    "gluon_load_bs_pair_u32",
     "gluon_load_bs_word",
+    "gluon_load_x_pair_u32",
+    "gluon_pack_bs256_meta_v2_shfl",
     "gluon_pack_subtile_meta_v2_shfl",
     "gluon_prep_mb_dp4a",
     "gluon_subtile_meta_v2_shfl",
     "packed32_dp4a_2states_4w_int8",
     "ptx_dp4a_s32",
     "ptx_shfl_decode_v2_4w_packed",
+    "ptx_shfl_decode_v2_8w",
 ]

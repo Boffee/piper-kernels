@@ -864,7 +864,9 @@ def _assert_nvidia_gemv_schedule(
     wn = sched.warps_n  # type: ignore[attr-defined]
     bpr = in_features // block_size
     expected: dict[int, tuple[int, int, int, bool]] = {
-        14336: (max_rpw, 1, 1, False),
+        14336: (2, 2, 1, False)
+        if (cc >= 120 and block_size == 256 and ((rows <= 2 and bpr >= 32) or rows in (3, 4)))
+        else (max_rpw, 1, 1, False),
         4096: (1, 2, 1, False)
         if (cc >= 120 and block_size == 256 and rows <= 2)
         else (2, 1, 1, False),
@@ -895,11 +897,11 @@ def _assert_nvidia_gemv_schedule(
     elif block_size == 128:
         assert maxnreg == (80 if rows <= 4 else 96)
     elif wn == 2:
-        assert maxnreg == 64
+        assert maxnreg == (64 if rows <= 2 else 80)
     elif wk > 1:
         assert maxnreg == (64 if rows == 1 else 80)
     else:
-        assert maxnreg == (80 if rows <= 3 else (96 if rows == 4 else None))
+        assert maxnreg is None
 
 
 def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
@@ -1778,6 +1780,18 @@ def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
         pytest.param(
             (120, 1, 4096, 4096, 256, torch.bfloat16, None, False, 1),
             id="sm120-m1-bs256-warps_n2-medn",
+        ),
+        pytest.param(
+            (120, 1, 14336, 4096, 256, torch.bfloat16, None, False, 1),
+            id="sm120-m1-bs256-1w4-shallowk",
+        ),
+        pytest.param(
+            (120, 1, 14336, 8192, 256, torch.bfloat16, None, False, 1),
+            id="sm120-m1-bs256-warps_n2-rpw2-wide",
+        ),
+        pytest.param(
+            (120, 4, 14336, 4096, 256, torch.bfloat16, None, False, 1),
+            id="sm120-m4-bs256-warps_n2-rpw2-wide",
         ),
         pytest.param(
             (120, 1, 256, 8192, 256, torch.bfloat16, None, False, 8),
@@ -3288,6 +3302,9 @@ def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
         (1, 256, 8192, 256, None, True, torch.bfloat16, False),
         (1, 64, 16384, 256, None, True, torch.bfloat16, False),
         (1, 256, 7168, 256, None, True, torch.bfloat16, False),
+        (1, 77, 256, 256, None, True, torch.bfloat16, False),
+        (1, 77, 768, 256, None, True, torch.bfloat16, False),
+        (2, 77, 1280, 256, None, True, torch.float16, False),
         (1, 64, 65536, 256, None, True, torch.bfloat16, True),
         (2, 4096, 2048, 256, None, True, torch.bfloat16, False),
         (4, 1024, 8192, 256, 128, True, torch.float16, False),
@@ -3318,6 +3335,9 @@ def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
         "m1-bs256-var-256x8192-warps_k8",
         "m1-bs256-var-64x16384-warps_k16",
         "m1-bs256-var-256x7168-nonpow2k",
+        "m1-bs256-var-1blk",
+        "m1-bs256-var-3blk-odd",
+        "m2-bs256-var-5blk-odd",
         "m1-bs256-var-64x65536-warps_k16-splitk",
         "m2-bs256-var-4096x2048-warps_n2",
         "m4-bs256-var-wholeblk-warps_k4",

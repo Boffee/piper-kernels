@@ -38,6 +38,7 @@ _GEMV_MIN_CTAS_PER_SM = 12
 _GEMV_WARPS_K_MAX_ROWS_PER_SM = 16
 _GEMV_WARPS_K_TARGET_WARPS_PER_SM = 24
 _GEMV_WARPS_N2_MAX_ROWS_PER_SM = 32
+_GEMV_WARPS_N2_WIDE_MIN_BLOCKS = 32
 _GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES = 512 * 1024
 
 
@@ -264,27 +265,37 @@ def select_w8a8_gemv_schedule(
         blocks_per_row=blocks_per_row,
     )
     sms = max(1, num_sms)
-    use_sm12x_warps_n2 = (
-        warps_k == 1
-        and target.is_sm12x
-        and block_size == 256
-        and rows <= 2
-        and sms * _GEMV_WARPS_K_MAX_ROWS_PER_SM
-        <= out_features
-        <= sms * _GEMV_WARPS_N2_MAX_ROWS_PER_SM
-    )
-    if use_sm12x_warps_n2:
-        # 2 row-parallel warps/CTA at maxnreg=64 lifts SM12x past its 24-CTA/SM cap to
-        # 32 warps/SM in one wave with zero SMEM and zero barriers.
-        return NvidiaW8A8GemvSchedule(
-            block_m=rows,
-            block_k=block_k,
-            num_warps=2,
-            rows_per_warp=1,
-            split_k=1,
-            warps_k=1,
-            maxnreg=64,
-        )
+    if warps_k == 1 and target.is_sm12x and block_size == 256:
+        if rows <= 2 and (
+            sms * _GEMV_WARPS_K_MAX_ROWS_PER_SM
+            <= out_features
+            <= sms * _GEMV_WARPS_N2_MAX_ROWS_PER_SM
+        ):
+            # 2 row-parallel warps/CTA at maxnreg=64 lifts SM12x past its 24-CTA/SM cap to
+            # 32 warps/SM in one wave with zero SMEM and zero barriers.
+            return NvidiaW8A8GemvSchedule(
+                block_m=rows,
+                block_k=block_k,
+                num_warps=2,
+                rows_per_warp=1,
+                split_k=1,
+                warps_k=1,
+                maxnreg=64,
+            )
+        if out_features > sms * _GEMV_WARPS_N2_MAX_ROWS_PER_SM and (
+            (rows <= 2 and blocks_per_row >= _GEMV_WARPS_N2_WIDE_MIN_BLOCKS) or rows in (3, 4)
+        ):
+            # Wide-N deep-K M<=2 and wide-N M=3..4 lift past the 24-CTA/SM 1-warp cap with
+            # 2 warps x 2 rows (0B spills, 0B SMEM, 32-48 warps/SM) while preserving 2x x-reuse.
+            return NvidiaW8A8GemvSchedule(
+                block_m=rows,
+                block_k=block_k,
+                num_warps=2,
+                rows_per_warp=2,
+                split_k=1,
+                warps_k=1,
+                maxnreg=64 if rows <= 2 else 80,
+            )
 
     rows_per_warp, split_k = _select_w8a8_gemv_rpw_and_split_k(
         num_sms,
@@ -299,10 +310,9 @@ def select_w8a8_gemv_schedule(
     maxnreg: int | None = None
     if target.is_sm12x:
         if block_size == 256:
-            if warps_k > 1:
-                maxnreg = 64 if rows == 1 else 80
-            else:
-                maxnreg = 80 if rows <= 3 else (96 if rows == 4 else None)
+            # 1-warp bs=256 naturally fits in 80 regs uncapped (0B spills), whereas explicit
+            # maxnreg=80/96 triggers spurious spills on ptxas-blackwell; keep caps for warps_k > 1.
+            maxnreg = (64 if rows == 1 else 80) if warps_k > 1 else None
         elif block_size == 128:
             maxnreg = 80 if rows <= 4 else 96
 
