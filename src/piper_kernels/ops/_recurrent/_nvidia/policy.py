@@ -25,22 +25,19 @@ def select_gdn_recurrent_schedule(
     *,
     d_v: int = 0,
     has_rms_norm: bool = False,
-    conv_general: bool = False,
 ) -> GdnRecurrentSchedule:
     """Return zero-spill ``GdnRecurrentSchedule`` for ``gdn_recurrent_kernel`` on SM80+."""
     del target
     if has_rms_norm and block_k <= 64 and 0 < d_v <= 64:
-        # Hold full d_v <= 64 heads in-register (0 spills across SM80-SM121); general-tap
-        # fused conv1d (K > 4 or dilation > 1) uses 4 warps at full_v=32 to stay 0-spill.
+        # Hold full d_v <= 64 heads in-register (0 spills across SM80-SM121).
         full_v = max(16, next_pow2(d_v))
-        warps = 8 if full_v > 32 else (4 if (conv_general and full_v > 16) else 2)
-        return GdnRecurrentSchedule(block_v=full_v, num_warps=warps)
+        return GdnRecurrentSchedule(block_v=full_v, num_warps=8 if full_v > 32 else 2)
     if block_k <= 64:
-        return GdnRecurrentSchedule(block_v=32, num_warps=4 if conv_general else 2)
+        return GdnRecurrentSchedule(block_v=32, num_warps=2)
     if block_k <= 128:
         # 16-wide FP32 V tiles (64B coalesced) double CTA parallelism across 82-170 SMs.
-        return GdnRecurrentSchedule(block_v=16, num_warps=4 if conv_general else 2)
-    return GdnRecurrentSchedule(block_v=16, num_warps=8 if conv_general else 4)
+        return GdnRecurrentSchedule(block_v=16, num_warps=2)
+    return GdnRecurrentSchedule(block_v=16, num_warps=4)
 
 
 def select_gdn_chunk_schedule(
