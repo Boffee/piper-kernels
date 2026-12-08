@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._rms_norm import NormGateType, ResidualScaleMode, rms_norm
 
 from ._conv3d._ops import SpatialPaddingMode, conv3d
@@ -15,7 +16,6 @@ from ._hyper_connections._ops import (
 )
 from ._linear._ops import (
     LinearProjectionSpec,
-    PreparedActivation,
     linear,
     linear_projections,
     prepare_input,
