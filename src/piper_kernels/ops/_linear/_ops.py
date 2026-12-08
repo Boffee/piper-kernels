@@ -54,8 +54,11 @@ from piper_kernels.weights._convrot.trellis.tensor import (
 from piper_kernels.weights._convrot.trellis.tensor import (
     validate_storage as validate_trellis_storage,
 )
-from piper_kernels.weights._dispatch import QuantizedWeight, is_slot_contiguous
-from piper_kernels.weights._views import require_untransposed
+from piper_kernels.weights._dispatch import (
+    QuantizedWeight,
+    is_slot_contiguous,
+    require_untransposed,
+)
 
 from . import _bias, _multi_gemv_triton
 from ._dispatch import linear_autocast_dtype

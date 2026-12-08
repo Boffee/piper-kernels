@@ -14,7 +14,7 @@ from piper_kernels.weights._convrot.trellis import ConvRotTrellisTensor
 from piper_kernels.weights._convrot.trellis.tensor import (
     validate_storage as validate_trellis_storage,
 )
-from piper_kernels.weights._views import require_untransposed
+from piper_kernels.weights._dispatch import require_untransposed
 
 from . import _ops
 

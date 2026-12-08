@@ -587,6 +587,27 @@ column reads from disk, use `weight.row_slice_plan(...)` / `weight.col_slice_pla
 Direct narrow/slice views are unsupported. Distributed sharding,
 collectives, and multi-device orchestration live outside `piper_kernels`.
 
+## Concatenate quantized weights
+
+Compatible contiguous untransposed 2-D weights of the same concrete subclass can be merged along
+output rows (`dim=0` or `dim=-2`) using standard `torch.cat`, without dequantizing or requantizing:
+
+```python
+qkv_weight = torch.cat([w_q, w_k, w_v], dim=0)
+```
+
+- Returns an owning contiguous copy (including for single-element lists) with exact quantized
+  parity; `ConvRotTrellisTensor` trims any trailing slack bytes from each input's `bitstreams`,
+  rebases `row_offsets` from `0`, and natively merges weights with different per-row bit-widths.
+- All inputs must share concrete subclass, `device`, logical `dtype`, `in_features`, quantization
+  metadata (`group_size`, and Trellis `block_size`), and optional `act_per_tensor_scale` presence
+  and storage (matching `linear_projections`).
+- `dim=1`/`dim=-1`, `out=`, transposed or non-2-D weights, and cross-format or mixed
+  dense/quantized lists raise `NotImplementedError`.
+- Both formats support `device="meta"` and standalone `FakeTensorMode`; `ConvRotInt8Tensor`
+  also supports `torch.cat` inside `torch.compile`, while `ConvRotTrellisTensor` rejects
+  `torch.cat` inside `torch.compile` (concatenate weights before compiling).
+
 ## Storage and checkpoint compatibility
 
 Both quantized weight formats subclass `piper_kernels.weights.QuantizedWeight`,

@@ -11,11 +11,8 @@ from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from piper_kernels.weights._dispatch import (
     QuantizedWeight,
+    require_untransposed,
     unsupported_operation_dispatch,
-)
-from piper_kernels.weights._dispatch import (
-    # Retained for linear/* callers until Wave 2 migrates them to weights._dispatch.
-    require_untransposed as require_untransposed,  # noqa: PLC0414 - shared export
 )
 
 
@@ -140,4 +137,4 @@ def register_view_ops(cls: type[QuantizedWeight]) -> None:
     cls.implements([aten.slice.Tensor, aten.select.int])(unsupported_operation_dispatch)
 
 
-__all__ = ["register_view_ops", "require_untransposed"]
+__all__ = ["register_view_ops"]

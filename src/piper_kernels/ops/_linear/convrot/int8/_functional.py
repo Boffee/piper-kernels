@@ -20,7 +20,7 @@ from piper_kernels.weights._convrot.int8._quantization import (
     validate_storage,
 )
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
-from piper_kernels.weights._views import require_untransposed
+from piper_kernels.weights._dispatch import require_untransposed
 
 from . import _backend, _ops
 

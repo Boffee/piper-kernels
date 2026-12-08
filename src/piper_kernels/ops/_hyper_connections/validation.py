@@ -24,8 +24,7 @@ from piper_kernels.weights._convrot.int8._quantization import (
     validate_storage as validate_convrot_int8_storage,
 )
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
-from piper_kernels.weights._dispatch import QuantizedWeight
-from piper_kernels.weights._views import require_untransposed
+from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
 
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _VALID_HC_ACTIVATIONS = frozenset({"silu", "none"})

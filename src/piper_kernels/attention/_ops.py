@@ -45,8 +45,7 @@ from piper_kernels.ops._linear._ops import (
 )
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
-from piper_kernels.weights._dispatch import QuantizedWeight
-from piper_kernels.weights._views import require_untransposed
+from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
 
 from . import _convrot_int8
 
