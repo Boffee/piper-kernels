@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Self, cast
 
 import torch
@@ -1166,6 +1166,17 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
             assert target.act_per_tensor_scale is not None
             if target.act_per_tensor_scale is not self.act_per_tensor_scale:
                 target.act_per_tensor_scale.copy_(self.act_per_tensor_scale)
+
+    def _shard(self, dim: int, start: int, length: int) -> Self:
+        from ._structural import shard_trellis_weight  # noqa: PLC0415
+
+        return cast(Self, shard_trellis_weight(self, dim, start, length))
+
+    @classmethod
+    def _concat_rows(cls, weights: Sequence[QuantizedWeight]) -> Self:
+        from ._structural import concat_trellis_rows  # noqa: PLC0415
+
+        return cast(Self, concat_trellis_rows(cls, cast("Sequence[ConvRotTrellisTensor]", weights)))
 
 
 register_view_ops(ConvRotTrellisTensor)

@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Self, cast
 
 import torch
+from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from piper_kernels._source_hash import package_source_digest
@@ -501,6 +503,147 @@ def _pin_memory_dispatch(
     )
 
 
+def _unwrap_functional(tensor: torch.Tensor) -> torch.Tensor:
+    while isinstance(tensor, FunctionalTensor):
+        tensor = tensor.elem
+    while torch._is_functional_tensor(tensor):
+        tensor = torch._from_functional_tensor(tensor)
+    return tensor
+
+
+def _same_act_scale_tensor(left: torch.Tensor, right: torch.Tensor) -> bool:
+    left = _unwrap_functional(left)
+    right = _unwrap_functional(right)
+    if left is right:
+        return True
+    if (
+        left.device == right.device
+        and left.dtype is right.dtype
+        and tuple(left.shape) == tuple(right.shape)
+        and left.stride() == right.stride()
+        and left.storage_offset() == right.storage_offset()
+    ):
+        if (
+            left.device.type == "meta"
+            or isinstance(left, FakeTensor)
+            or isinstance(right, FakeTensor)
+            or detect_fake_mode() is not None
+        ):
+            return left.untyped_storage()._cdata == right.untyped_storage()._cdata
+        if left.data_ptr() == right.data_ptr():
+            return True
+    if (
+        left.device.type == "cpu"
+        and right.device.type == "cpu"
+        and not isinstance(left, FakeTensor)
+        and not isinstance(right, FakeTensor)
+        and detect_fake_mode() is None
+    ):
+        return bool(torch.equal(left, right))
+    return False
+
+
+def merge_act_per_tensor_scales(weights: Sequence[QuantizedWeight]) -> torch.Tensor | None:
+    """Validate matching optional ``act_per_tensor_scale`` across ``weights`` and clone once."""
+    cls_name = type(weights[0]).__name__
+    scales = [
+        cast(torch.Tensor | None, getattr(weight, "act_per_tensor_scale", None))
+        for weight in weights
+    ]
+    if all(scale is None for scale in scales):
+        return None
+    if any(scale is None for scale in scales):
+        raise ValueError(
+            f"{cls_name} cat requires matching act_per_tensor_scale presence across all weights"
+        )
+    first = scales[0]
+    assert first is not None
+    for scale in scales[1:]:
+        assert scale is not None
+        if not _same_act_scale_tensor(first, scale):
+            raise ValueError(
+                f"{cls_name} cat requires matching act_per_tensor_scale across all weights "
+                "(non-CPU tensors must share storage to avoid device synchronization)"
+            )
+    return first.clone(memory_format=torch.contiguous_format)
+
+
+def _validate_cat_weights(
+    cls: type[QuantizedWeight],
+    weights: tuple[QuantizedWeight, ...],
+) -> None:
+    first = weights[0]
+    device = first.device
+    dtype = first.dtype
+    in_features = first.shape[1]
+    _, first_attrs = first.__tensor_flatten__()
+    first_meta = {k: v for k, v in first_attrs.items() if k != "transposed"}
+    for weight in weights:
+        weight._validate_storage_for_export()
+        if weight.device != device:
+            raise ValueError(
+                f"{cls.__name__} cat requires all weights on {device}, got {weight.device}"
+            )
+        if weight.dtype is not dtype:
+            raise ValueError(
+                f"{cls.__name__} cat requires matching logical dtype {dtype}, got {weight.dtype}"
+            )
+        if weight.shape[1] != in_features:
+            raise ValueError(
+                f"{cls.__name__} cat requires matching in_features {in_features}, "
+                f"got {weight.shape[1]}"
+            )
+        _, attrs = weight.__tensor_flatten__()
+        meta = {k: v for k, v in attrs.items() if k != "transposed"}
+        if meta != first_meta:
+            raise ValueError(
+                f"{cls.__name__} cat requires matching quantization metadata: "
+                f"{first_meta} vs {meta}"
+            )
+
+
+def _cat_dispatch(
+    _func: Callable[..., torch.Tensor],
+    _types: tuple[type, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> torch.Tensor:
+    tensors = tuple(args[0])
+    if not tensors:
+        raise RuntimeError("torch.cat(): expected a non-empty list of Tensors")
+    dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
+    if type(dim) is not int:
+        raise TypeError("quantized weight cat dim must be a concrete integer")
+
+    first = tensors[0]
+    if not isinstance(first, QuantizedWeight):
+        other = next(t for t in tensors if isinstance(t, QuantizedWeight))
+        raise NotImplementedError(
+            f"cannot concatenate {type(first).__name__} with {type(other).__name__}"
+        )
+    cls = type(first)
+    for tensor in tensors[1:]:
+        if type(tensor) is not cls:
+            raise NotImplementedError(
+                f"cannot concatenate {cls.__name__} with {type(tensor).__name__}"
+            )
+
+    weights = cast(tuple[QuantizedWeight, ...], tensors)
+    for weight in weights:
+        require_untransposed(weight, "cat")
+        if weight.ndim != 2:
+            raise NotImplementedError(f"{cls.__name__} cat requires 2-D weights")
+    if dim not in (-2, -1, 0, 1):
+        raise IndexError("dimension out of range for a 2-D quantized weight")
+    if dim % 2 != 0:
+        raise NotImplementedError(
+            f"{cls.__name__} cat only supports dim=0 (output rows), got dim={dim}"
+        )
+
+    _validate_cat_weights(cls, weights)
+    return cls._concat_rows(weights)
+
+
 class QuantizedWeight(torch.Tensor):
     """Base tensor subclass for Piper quantized weights and zero-copy storage transport."""
 
@@ -928,6 +1071,17 @@ class QuantizedWeight(torch.Tensor):
     def _transpose(self) -> Self:
         raise NotImplementedError
 
+    def _shard(self, dim: int, start: int, length: int) -> Self:
+        del dim, start, length
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement quantized weight sharding"
+        )
+
+    @classmethod
+    def _concat_rows(cls, weights: Sequence[QuantizedWeight]) -> Self:
+        del weights
+        raise NotImplementedError(f"{cls.__name__} does not implement row concatenation")
+
     def to(self, *args: object, **kwargs: object) -> Self:  # pyright: ignore[reportIncompatibleMethodOverride]
         """Preserve explicit-copy semantics hidden by ``aten._to_copy``."""
         self._validate_memory_format(kwargs.get("memory_format"))
@@ -955,6 +1109,8 @@ QuantizedWeight.implements([torch.ops.aten.detach.default, torch.ops.aten.alias.
 )
 QuantizedWeight.implements(torch.ops.aten._to_copy.default)(_to_copy_dispatch)
 QuantizedWeight.implements(torch.ops.aten.copy_.default)(_copy_dispatch)
+QuantizedWeight.implements(torch.ops.aten.cat.default)(_cat_dispatch)
+QuantizedWeight.implements(torch.ops.aten.cat.out)(unsupported_operation_dispatch)
 QuantizedWeight.implements(torch.ops.aten.is_pinned.default)(_is_pinned_dispatch)
 QuantizedWeight.implements(torch.ops.aten._pin_memory.default)(_pin_memory_dispatch)
 QuantizedWeight.implements_torch_function(torch._has_compatible_shallow_copy_type)(
@@ -972,6 +1128,7 @@ __all__ = [
     "StridedSlotSpan",
     "WeightCapabilities",
     "is_slot_contiguous",
+    "merge_act_per_tensor_scales",
     "require_untransposed",
     "strided_2d_slot_span",
     "unsupported_operation_dispatch",

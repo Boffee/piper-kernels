@@ -44,8 +44,7 @@ from piper_kernels.weights._convrot.trellis.tensor import (
 from piper_kernels.weights._convrot.trellis.tensor import (
     validate_storage as validate_trellis_storage,
 )
-from piper_kernels.weights._dispatch import QuantizedWeight
-from piper_kernels.weights._views import require_untransposed
+from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
 
 from . import _convrot_int8 as int8_ffn
 from .reference import apply_residual, dense_ffn_slice

@@ -1,7 +1,7 @@
 """Rotated INT8 W8A8 tensor subclass."""
 
-from collections.abc import Callable, Mapping
-from typing import Any, ClassVar, Self
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, ClassVar, Self, cast
 
 import torch
 
@@ -20,6 +20,7 @@ from piper_kernels.weights._dispatch import (
     SlotSpan,
     WeightCapabilities,
     is_slot_contiguous,
+    merge_act_per_tensor_scales,
     require_untransposed,
     strided_2d_slot_span,
     validate_col_slice_bounds,
@@ -274,6 +275,38 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         if self.act_per_tensor_scale is not None:
             slots["act_per_tensor_scale"] = None
         return ColSlicePlan(slots=slots, metadata=metadata)
+
+    def _shard(self, dim: int, start: int, length: int) -> Self:
+        if dim == 1 and (start % self.group_size or length % self.group_size):
+            raise ValueError(
+                f"input-channel shards must align to rotation group size {self.group_size}"
+            )
+        scale = self.scale.narrow(0, start, length) if dim == 0 else self.scale
+        qdata = self.qdata.narrow(dim, start, length)
+        names, metadata = self.__tensor_flatten__()
+        tensors = {name: getattr(self, name) for name in names}
+        tensors.update(qdata=qdata, scale=scale)
+        tensors = {
+            name: value.clone(memory_format=torch.contiguous_format)
+            for name, value in tensors.items()
+        }
+        return cast(Self, type(self).__tensor_unflatten__(tensors, metadata, None, None))
+
+    @classmethod
+    def _concat_rows(cls, weights: Sequence[QuantizedWeight]) -> Self:
+        typed = cast("Sequence[ConvRotInt8Tensor]", weights)
+        _, metadata = typed[0].__tensor_flatten__()
+        if len(typed) == 1:
+            qdata = typed[0].qdata.clone(memory_format=torch.contiguous_format)
+            scale = typed[0].scale.clone(memory_format=torch.contiguous_format)
+        else:
+            qdata = torch.cat([w.qdata for w in typed], dim=0)
+            scale = torch.cat([w.scale for w in typed], dim=0)
+        tensors: dict[str, torch.Tensor] = {"qdata": qdata, "scale": scale}
+        act_scale = merge_act_per_tensor_scales(typed)
+        if act_scale is not None:
+            tensors["act_per_tensor_scale"] = act_scale
+        return cast(Self, cls.__tensor_unflatten__(tensors, metadata, None, None))
 
     def _require_matrix(self, operation: str) -> None:
         if self.ndim != 2:
