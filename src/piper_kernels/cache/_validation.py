@@ -64,8 +64,10 @@ def validate_int_in_range(
     return value  # type: ignore[return-value]
 
 
-def require_positive_aligned_bytes(value: object, *, name: str) -> int:
-    resolved = validate_int_in_range(value, name=name, minimum=SLOT_BYTES_ALIGNMENT)
+def require_positive_aligned_bytes(value: object, *, name: str, maximum: int = INT64_MAX) -> int:
+    resolved = validate_int_in_range(
+        value, name=name, minimum=SLOT_BYTES_ALIGNMENT, maximum=maximum
+    )
     sym = isinstance(resolved, torch.SymInt) or torch.compiler.is_compiling()
     _check(
         resolved % SLOT_BYTES_ALIGNMENT == 0,
@@ -73,6 +75,74 @@ def require_positive_aligned_bytes(value: object, *, name: str) -> int:
         is_fake=sym,
     )
     return resolved
+
+
+def _require_nonempty_sequence(value: object, *, name: str) -> tuple[object, ...]:
+    if (
+        isinstance(value, (str, bytes, torch.Tensor))
+        or not hasattr(value, "__iter__")
+        or not hasattr(value, "__len__")
+    ):
+        raise TypeError(f"{name} must be a non-empty sequence of integers")
+    seq = tuple(value)  # type: ignore[arg-type]
+    if not seq:
+        raise ValueError(f"{name} must be non-empty")
+    return seq
+
+
+def validate_tier_slot_bytes(
+    tier_slot_bytes: object, *, name: str = "tier_slot_bytes"
+) -> tuple[int, ...]:
+    """Validate optional per-tier byte sizes (non-empty sequence of aligned int32 values)."""
+    resolved: list[int] = []
+    for idx, raw in enumerate(_require_nonempty_sequence(tier_slot_bytes, name=name)):
+        val = require_positive_aligned_bytes(raw, name=f"{name}[{idx}]", maximum=INT32_MAX)
+        if isinstance(val, torch.SymInt):
+            raise TypeError(f"{name}[{idx}] must be a concrete integer")
+        resolved.append(int(val))
+    return tuple(resolved)
+
+
+def validate_tier_counts(
+    tier_resident_counts: object,
+    tier_host_counts: object,
+    *,
+    num_resident: int,
+    num_host_slots: int,
+    policy: str,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Validate optional per-tier resident and host slot counts."""
+    if tier_resident_counts is None and tier_host_counts is None:
+        return (num_resident,), (num_host_slots,)
+    if tier_resident_counts is None or tier_host_counts is None:
+        raise ValueError("tier_resident_counts and tier_host_counts must be provided together")
+    res_raw = _require_nonempty_sequence(tier_resident_counts, name="tier_resident_counts")
+    host_raw = _require_nonempty_sequence(tier_host_counts, name="tier_host_counts")
+    if len(res_raw) != len(host_raw):
+        raise ValueError(
+            "tier_resident_counts and tier_host_counts must be non-empty with equal length"
+        )
+    res_counts = tuple(
+        require_int_in_range(v, name=f"tier_resident_counts[{i}]", minimum=0, maximum=INT32_MAX)
+        for i, v in enumerate(res_raw)
+    )
+    host_counts = tuple(
+        require_int_in_range(v, name=f"tier_host_counts[{i}]", minimum=0, maximum=INT32_MAX)
+        for i, v in enumerate(host_raw)
+    )
+    if sum(res_counts) != num_resident:
+        raise ValueError(
+            f"sum(tier_resident_counts) ({sum(res_counts)}) must equal "
+            f"num_resident ({num_resident})"
+        )
+    if sum(host_counts) != num_host_slots:
+        raise ValueError(
+            f"sum(tier_host_counts) ({sum(host_counts)}) must equal "
+            f"num_host_slots ({num_host_slots})"
+        )
+    if len(res_counts) > 1 and policy != "ewma":
+        raise ValueError(f"multi-tier SlotCache requires policy='ewma', got {policy!r}")
+    return res_counts, host_counts
 
 
 def require_supported_device(device: torch.device, *, operator: str) -> None:
@@ -363,4 +433,6 @@ __all__ = [
     "validate_int_in_range",
     "validate_slab_side",
     "validate_slot_range_int32",
+    "validate_tier_counts",
+    "validate_tier_slot_bytes",
 ]

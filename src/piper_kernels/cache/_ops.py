@@ -34,8 +34,17 @@ from ._validation import (
     validate_slab_side,
     validate_slot_range_int32,
 )
+from ._waves import launch_stage_wave_plan
 
 _SUPPORTED_ID_DTYPES = (torch.int32, torch.int64)
+
+
+@dataclass(frozen=True, slots=True)
+class WavePlan:
+    """GPU active-miss plan produced by :func:`cache_plan_waves_` for prefill streaming."""
+
+    miss_items: torch.Tensor
+    num_misses: torch.Tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +56,57 @@ class _SlabSpec:
     slot_bytes: int
     host_stride: int
     dev_stride: int
+    tier_bytes: torch.Tensor | None = None
+
+
+def _validate_tier_metadata(
+    tier_table: torch.Tensor | None,
+    tier_bytes: list[torch.Tensor | None] | None,
+    *,
+    n_slabs: int,
+    device: torch.device,
+    operator: str,
+) -> tuple[torch.Tensor | None, ...]:
+    if tier_bytes is None:
+        if tier_table is not None:
+            raise ValueError(f"{operator}: tier_bytes list is required when tier_table is set")
+        return (None,) * n_slabs
+    if len(tier_bytes) != n_slabs:
+        raise ValueError(
+            f"{operator}: tier_bytes length ({len(tier_bytes)}) must match slabs ({n_slabs})"
+        )
+    if tier_table is None:
+        if any(tb is not None for tb in tier_bytes):
+            raise ValueError(f"{operator}: tier_bytes requires tier_table")
+        return (None,) * n_slabs
+    tt = require_strided(tier_table, name="tier_table")
+    if (
+        tt.device != device
+        or tt.dtype is not torch.int32
+        or tt.ndim != 2
+        or tt.shape[0] != 4
+        or tt.shape[1] < 1
+        or not tt.is_contiguous()
+    ):
+        raise ValueError(
+            f"{operator}: tier_table must be contiguous int32 [4, num_tiers] on {device}"
+        )
+    num_tiers = tt.shape[1]
+    out: list[torch.Tensor | None] = []
+    for i, tb in enumerate(tier_bytes):
+        if tb is None:
+            out.append(None)
+            continue
+        validate_directory_tensor(
+            tb,
+            name=f"tier_bytes[{i}]",
+            device=device,
+            dtype=torch.int32,
+            expected_shape=(num_tiers,),
+            check_mutable=False,
+        )
+        out.append(tb)
+    return tuple(out)
 
 
 def _reject_neg_or_conj(*_args: object, **_kwargs: object) -> NoReturn:
@@ -80,7 +140,7 @@ def _validate_id_tensor(
     return checked
 
 
-def _validate_cache_inputs(
+def _validate_slabs(
     *,
     operator: str,
     hosts: list[torch.Tensor],
@@ -88,79 +148,21 @@ def _validate_cache_inputs(
     host_offsets: list[torch.Tensor | None],
     dev_offsets: list[torch.Tensor | None],
     slot_bytes: list[int],
-    item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
-    slot_to_item: torch.Tensor,
-    scratch_items: torch.Tensor,
-    step: torch.Tensor,
-    policy_specs_fn: Callable[
-        [int, int], tuple[tuple[str, torch.Tensor, torch.dtype, tuple[int, ...], bool], ...]
-    ],
-    slot_base: int,
-    is_exclusive: bool,
+    tier_bytes: list[torch.Tensor | None] | None,
+    tier_table: torch.Tensor | None,
+    device: torch.device,
+    num_dev_slots: int,
     host_mutable: bool,
-    check_target: bool,
-    check_mutable_step: bool = True,
-    extra_readonly: tuple[tuple[str, torch.Tensor | None], ...] = (),
+    fake: bool,
+    dir_specs: Sequence[tuple[str, torch.Tensor, torch.dtype, tuple[int, ...], bool]],
+    extra_readonly: Sequence[tuple[str, torch.Tensor | None]] = (),
     sources: list[torch.Tensor] | None = None,
     num_put: int = 0,
 ) -> tuple[int, tuple[_SlabSpec, ...], tuple[tuple[torch.Tensor, int], ...]]:
     n_slabs = len(hosts)
-    if n_slabs < 1 or not (
-        len(devices) == len(host_offsets) == len(dev_offsets) == len(slot_bytes) == n_slabs
-    ):
-        raise ValueError(f"{operator}: slab argument lists must be non-empty with equal length")
-    if sources is not None and len(sources) != n_slabs:
-        raise ValueError(
-            f"{operator}: sources length ({len(sources)}) must match slabs ({n_slabs})"
-        )
-
-    device = item_to_slot.device
-    num_items = item_to_slot.shape[0]
-    num_resident = slot_to_item.shape[0]
-    num_scratch = scratch_items.shape[0]
-    policy_specs = policy_specs_fn(num_items, num_resident)
-
-    all_t: tuple[torch.Tensor | None, ...] = (
-        *hosts,
-        *devices,
-        *host_offsets,
-        *dev_offsets,
-        *(sources or ()),
-        item_to_slot,
-        item_to_host,
-        slot_to_item,
-        scratch_items,
-        step,
-        *(t for _, t, _, _, _ in policy_specs),
-        *(t for _, t in extra_readonly),
+    resolved_tier_bytes = _validate_tier_metadata(
+        tier_table, tier_bytes, n_slabs=n_slabs, device=device, operator=operator
     )
-    fake = is_fake_or_compiling(all_t)
-    reject_autograd(*all_t, operator=operator)
-    require_bool(is_exclusive, name="is_exclusive")
-
-    if device.type not in ("cuda", "meta"):
-        raise ValueError(f"{operator} requires a CUDA or ROCm GPU, got {device}")
-    if check_target and device.type == "cuda":
-        require_supported_device(device, operator=operator)
-
-    validate_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
-    num_dev_slots = num_resident + num_scratch
-    validate_slot_range_int32(slot_base, num_dev_slots)
-
-    dir_specs = (
-        ("item_to_slot", item_to_slot, torch.int32, (num_items,), True),
-        ("item_to_host", item_to_host, torch.int32, (num_items,), is_exclusive),
-        ("slot_to_item", slot_to_item, torch.int32, (num_resident,), True),
-        ("scratch_items", scratch_items, torch.int32, (num_scratch,), True),
-        ("step", step, torch.int64, (1,), check_mutable_step),
-        *policy_specs,
-    )
-    for name, tensor, dtype, shape, mut in dir_specs:
-        validate_directory_tensor(
-            tensor, name=name, device=device, dtype=dtype, expected_shape=shape, check_mutable=mut
-        )
-
     specs: list[_SlabSpec] = []
     src_specs: list[tuple[torch.Tensor, int]] = []
     n_host: int | None = None
@@ -215,11 +217,13 @@ def _validate_cache_inputs(
             src_specs.append((s_t, ss))
         if n_host is None:
             n_host = nh
-        specs.append(_SlabSpec(h_t, d_t, ho_t, do_t, hb, hs, ds))
+        specs.append(_SlabSpec(h_t, d_t, ho_t, do_t, hb, hs, ds, resolved_tier_bytes[i]))
     assert n_host is not None
     readonly: list[tuple[str, torch.Tensor | None]] = [
         *((f"host_offsets[{i}]", s.host_offsets) for i, s in enumerate(specs)),
         *((f"dev_offsets[{i}]", s.device_offsets) for i, s in enumerate(specs)),
+        *((f"tier_bytes[{i}]", s.tier_bytes) for i, s in enumerate(specs)),
+        ("tier_table", tier_table),
         *extra_readonly,
         *((f"sources[{i}]", s_t) for i, (s_t, _) in enumerate(src_specs)),
     ]
@@ -236,6 +240,111 @@ def _validate_cache_inputs(
         is_fake=fake,
     )
     return n_host, tuple(specs), tuple(src_specs)
+
+
+def _validate_cache_inputs(
+    *,
+    operator: str,
+    hosts: list[torch.Tensor],
+    devices: list[torch.Tensor],
+    host_offsets: list[torch.Tensor | None],
+    dev_offsets: list[torch.Tensor | None],
+    slot_bytes: list[int],
+    item_to_slot: torch.Tensor,
+    item_to_host: torch.Tensor,
+    slot_to_item: torch.Tensor,
+    scratch_items: torch.Tensor,
+    step: torch.Tensor,
+    policy_specs_fn: Callable[
+        [int, int], tuple[tuple[str, torch.Tensor, torch.dtype, tuple[int, ...], bool], ...]
+    ],
+    slot_base: int,
+    is_exclusive: bool,
+    host_mutable: bool,
+    check_target: bool,
+    check_mutable_step: bool = True,
+    extra_readonly: tuple[tuple[str, torch.Tensor | None], ...] = (),
+    sources: list[torch.Tensor] | None = None,
+    num_put: int = 0,
+    tier_bytes: list[torch.Tensor | None] | None = None,
+    tier_table: torch.Tensor | None = None,
+) -> tuple[int, tuple[_SlabSpec, ...], tuple[tuple[torch.Tensor, int], ...]]:
+    n_slabs = len(hosts)
+    if n_slabs < 1 or not (
+        len(devices) == len(host_offsets) == len(dev_offsets) == len(slot_bytes) == n_slabs
+    ):
+        raise ValueError(f"{operator}: slab argument lists must be non-empty with equal length")
+    if sources is not None and len(sources) != n_slabs:
+        raise ValueError(
+            f"{operator}: sources length ({len(sources)}) must match slabs ({n_slabs})"
+        )
+
+    device = item_to_slot.device
+    num_items = item_to_slot.shape[0]
+    num_resident = slot_to_item.shape[0]
+    num_scratch = scratch_items.shape[0]
+    policy_specs = policy_specs_fn(num_items, num_resident)
+
+    all_t: tuple[torch.Tensor | None, ...] = (
+        *hosts,
+        *devices,
+        *host_offsets,
+        *dev_offsets,
+        *(sources or ()),
+        item_to_slot,
+        item_to_host,
+        slot_to_item,
+        scratch_items,
+        step,
+        *(t for _, t, _, _, _ in policy_specs),
+        *(t for _, t in extra_readonly),
+        *(tier_bytes or ()),
+        tier_table,
+    )
+    fake = is_fake_or_compiling(all_t)
+    reject_autograd(*all_t, operator=operator)
+    require_bool(is_exclusive, name="is_exclusive")
+
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(f"{operator} requires a CUDA or ROCm GPU, got {device}")
+    if check_target and device.type == "cuda":
+        require_supported_device(device, operator=operator)
+
+    validate_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
+    num_dev_slots = num_resident + num_scratch
+    validate_slot_range_int32(slot_base, num_dev_slots)
+
+    dir_specs = (
+        ("item_to_slot", item_to_slot, torch.int32, (num_items,), True),
+        ("item_to_host", item_to_host, torch.int32, (num_items,), is_exclusive),
+        ("slot_to_item", slot_to_item, torch.int32, (num_resident,), True),
+        ("scratch_items", scratch_items, torch.int32, (num_scratch,), True),
+        ("step", step, torch.int64, (1,), check_mutable_step),
+        *policy_specs,
+    )
+    for name, tensor, dtype, shape, mut in dir_specs:
+        validate_directory_tensor(
+            tensor, name=name, device=device, dtype=dtype, expected_shape=shape, check_mutable=mut
+        )
+
+    return _validate_slabs(
+        operator=operator,
+        hosts=hosts,
+        devices=devices,
+        host_offsets=host_offsets,
+        dev_offsets=dev_offsets,
+        slot_bytes=slot_bytes,
+        tier_bytes=tier_bytes,
+        tier_table=tier_table,
+        device=device,
+        num_dev_slots=num_dev_slots,
+        host_mutable=host_mutable,
+        fake=fake,
+        dir_specs=dir_specs,
+        extra_readonly=extra_readonly,
+        sources=sources,
+        num_put=num_put,
+    )
 
 
 def _ewma_policy_specs(
@@ -261,11 +370,12 @@ def _transfer_slabs(
     slabs: tuple[_SlabSpec, ...],
     copy_h: torch.Tensor,
     copy_v: torch.Tensor,
-    copy_swap: torch.Tensor,
+    copy_swap: torch.Tensor | None,
     num_copies: torch.Tensor,
     max_copies: int,
     is_exclusive: bool,
     *,
+    copy_tier_ids: torch.Tensor | None = None,
     use_pdl: bool = False,
 ) -> None:
     for idx, s in enumerate(slabs):
@@ -283,6 +393,8 @@ def _transfer_slabs(
             num_copies=num_copies,
             max_copies=max_copies,
             allow_swap=is_exclusive,
+            copy_tier_ids=copy_tier_ids,
+            tier_bytes=s.tier_bytes,
             use_pdl=use_pdl and idx == 0,
         )
 
@@ -336,6 +448,8 @@ def _cache_ewma_fetch_op(
     decay: float,
     hysteresis: float,
     is_exclusive: bool,
+    tier_bytes: list[torch.Tensor | None] | None = None,
+    tier_table: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _validate_ewma_fetch_args(
         requested_ids, item_to_slot.device, promote, max_promote, decay, hysteresis
@@ -358,13 +472,15 @@ def _cache_ewma_fetch_op(
         host_mutable=is_exclusive,
         check_target=not is_fake_or_compiling((requested_ids, item_to_slot)),
         extra_readonly=(("requested_ids", requested_ids),),
+        tier_bytes=tier_bytes,
+        tier_table=tier_table,
     )
     if item_to_slot.device.type == "meta":
         return torch.empty(requested_ids.shape, dtype=torch.int32, device=item_to_slot.device)
 
     req_contig = requested_ids.contiguous()
     eff_max = requested_ids.numel() if max_promote < 0 else max_promote
-    copy_h, copy_v, copy_swap, num_copies, out_flat, max_copies = launch_ewma_fetch_plan(
+    copy_h, copy_v, copy_swap, copy_tier, num_copies, out_flat, max_copies = launch_ewma_fetch_plan(
         requested_ids_flat=req_contig.view(-1),
         item_to_slot=item_to_slot,
         item_to_host=item_to_host,
@@ -380,8 +496,18 @@ def _cache_ewma_fetch_op(
         decay=decay,
         hysteresis=hysteresis,
         is_exclusive=is_exclusive,
+        tier_table=tier_table,
     )
-    _transfer_slabs(slabs, copy_h, copy_v, copy_swap, num_copies, max_copies, is_exclusive)
+    _transfer_slabs(
+        slabs,
+        copy_h,
+        copy_v,
+        copy_swap,
+        num_copies,
+        max_copies,
+        is_exclusive,
+        copy_tier_ids=copy_tier,
+    )
     return out_flat.view(requested_ids.shape)
 
 
@@ -406,6 +532,8 @@ def _cache_ewma_fetch_fake(
     decay: float,
     hysteresis: float,
     is_exclusive: bool,
+    tier_bytes: list[torch.Tensor | None] | None = None,
+    tier_table: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _validate_ewma_fetch_args(
         requested_ids, item_to_slot.device, promote, max_promote, decay, hysteresis
@@ -427,6 +555,8 @@ def _cache_ewma_fetch_fake(
         is_exclusive=is_exclusive,
         host_mutable=is_exclusive,
         check_target=False,
+        tier_bytes=tier_bytes,
+        tier_table=tier_table,
     )
     return torch.empty(requested_ids.shape, dtype=torch.int32, device=item_to_slot.device)
 
@@ -459,6 +589,8 @@ def _cache_ewma_rebalance_op(
     max_swaps: int,
     hysteresis: float,
     is_exclusive: bool,
+    tier_bytes: list[torch.Tensor | None] | None = None,
+    tier_table: torch.Tensor | None = None,
 ) -> None:
     validate_int_in_range(max_swaps, name="max_swaps", minimum=-1)
     validate_hysteresis(hysteresis)
@@ -480,12 +612,14 @@ def _cache_ewma_rebalance_op(
         host_mutable=is_exclusive,
         check_target=not is_fake_or_compiling((item_to_slot,)),
         check_mutable_step=False,
+        tier_bytes=tier_bytes,
+        tier_table=tier_table,
     )
     if item_to_slot.device.type == "meta":
         return
 
     eff_max = int(slot_to_item.shape[0]) if max_swaps < 0 else max_swaps
-    copy_h, copy_v, copy_swap, num_copies, max_copies = launch_ewma_rebalance_plan(
+    copy_h, copy_v, copy_swap, copy_tier, num_copies, max_copies = launch_ewma_rebalance_plan(
         item_to_slot=item_to_slot,
         item_to_host=item_to_host,
         slot_to_item=slot_to_item,
@@ -496,8 +630,18 @@ def _cache_ewma_rebalance_op(
         max_swaps=eff_max,
         hysteresis=hysteresis,
         is_exclusive=is_exclusive,
+        tier_table=tier_table,
     )
-    _transfer_slabs(slabs, copy_h, copy_v, copy_swap, num_copies, max_copies, is_exclusive)
+    _transfer_slabs(
+        slabs,
+        copy_h,
+        copy_v,
+        copy_swap,
+        num_copies,
+        max_copies,
+        is_exclusive,
+        copy_tier_ids=copy_tier,
+    )
 
 
 @_cache_ewma_rebalance_op.register_fake
@@ -518,6 +662,8 @@ def _cache_ewma_rebalance_fake(
     max_swaps: int,
     hysteresis: float,
     is_exclusive: bool,
+    tier_bytes: list[torch.Tensor | None] | None = None,
+    tier_table: torch.Tensor | None = None,
 ) -> None:
     validate_int_in_range(max_swaps, name="max_swaps", minimum=-1)
     validate_hysteresis(hysteresis)
@@ -539,6 +685,8 @@ def _cache_ewma_rebalance_fake(
         host_mutable=is_exclusive,
         check_target=False,
         check_mutable_step=False,
+        tier_bytes=tier_bytes,
+        tier_table=tier_table,
     )
 
 
@@ -821,6 +969,218 @@ def _cache_s3_fifo_put_fake(
     return torch.empty(item_ids.shape, dtype=torch.int32, device=item_to_slot.device)
 
 
+def _validate_stage_wave_inputs(
+    *,
+    miss_items: torch.Tensor,
+    num_misses: torch.Tensor,
+    hosts: list[torch.Tensor],
+    devices: list[torch.Tensor],
+    host_offsets: list[torch.Tensor | None],
+    dev_offsets: list[torch.Tensor | None],
+    slot_bytes: list[int],
+    tier_bytes: list[torch.Tensor | None] | None,
+    item_to_slot: torch.Tensor,
+    item_to_host: torch.Tensor,
+    scratch_items: torch.Tensor,
+    wave_to_slot: torch.Tensor,
+    tier_table: torch.Tensor | None,
+    num_resident: int,
+    slot_base: int,
+    wave: int,
+    check_target: bool,
+) -> tuple[int, tuple[_SlabSpec, ...]]:
+    operator = "cache_stage_wave_"
+    n_slabs = len(hosts)
+    if n_slabs < 1 or not (
+        len(devices) == len(host_offsets) == len(dev_offsets) == len(slot_bytes) == n_slabs
+    ):
+        raise ValueError(f"{operator}: slab argument lists must be non-empty with equal length")
+
+    device = item_to_slot.device
+    all_t: tuple[torch.Tensor | None, ...] = (
+        miss_items,
+        num_misses,
+        *hosts,
+        *devices,
+        *host_offsets,
+        *dev_offsets,
+        *(tier_bytes or ()),
+        item_to_slot,
+        item_to_host,
+        scratch_items,
+        wave_to_slot,
+        tier_table,
+    )
+    fake = is_fake_or_compiling(all_t)
+    reject_autograd(*all_t, operator=operator)
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(f"{operator} requires a CUDA or ROCm GPU, got {device}")
+    if check_target and device.type == "cuda":
+        require_supported_device(device, operator=operator)
+
+    num_items = item_to_slot.shape[0]
+    num_scratch = scratch_items.shape[0]
+    validate_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
+    validate_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT32_MAX)
+    validate_int_in_range(num_scratch, name="num_scratch", minimum=1, maximum=INT32_MAX)
+    validate_int_in_range(wave, name="wave", minimum=0, maximum=INT64_MAX)
+    num_dev_slots = num_resident + num_scratch
+    validate_slot_range_int32(slot_base, num_dev_slots)
+
+    dir_specs = (
+        ("item_to_slot", item_to_slot, torch.int32, (num_items,), True),
+        ("item_to_host", item_to_host, torch.int32, (num_items,), False),
+        ("scratch_items", scratch_items, torch.int32, (num_scratch,), True),
+        ("wave_to_slot", wave_to_slot, torch.int32, (num_items,), True),
+    )
+    for name, tensor, dtype, shape, mut in dir_specs:
+        validate_directory_tensor(
+            tensor, name=name, device=device, dtype=dtype, expected_shape=shape, check_mutable=mut
+        )
+    validate_directory_tensor(
+        miss_items,
+        name="miss_items",
+        device=device,
+        dtype=torch.int32,
+        expected_shape=(num_items,),
+        check_mutable=False,
+    )
+    validate_directory_tensor(
+        num_misses,
+        name="num_misses",
+        device=device,
+        dtype=torch.int32,
+        expected_shape=(1,),
+        check_mutable=False,
+    )
+    n_host, specs, _ = _validate_slabs(
+        operator=operator,
+        hosts=hosts,
+        devices=devices,
+        host_offsets=host_offsets,
+        dev_offsets=dev_offsets,
+        slot_bytes=slot_bytes,
+        tier_bytes=tier_bytes,
+        tier_table=tier_table,
+        device=device,
+        num_dev_slots=num_dev_slots,
+        host_mutable=False,
+        fake=fake,
+        dir_specs=dir_specs,
+        extra_readonly=(("miss_items", miss_items), ("num_misses", num_misses)),
+    )
+    return n_host, specs
+
+
+@torch.library.custom_op(
+    "piper_kernels::cache_stage_wave_",
+    mutates_args=("devices", "item_to_slot", "scratch_items", "wave_to_slot"),
+)
+def _cache_stage_wave_op(
+    miss_items: torch.Tensor,
+    num_misses: torch.Tensor,
+    hosts: list[torch.Tensor],
+    devices: list[torch.Tensor],
+    host_offsets: list[torch.Tensor | None],
+    dev_offsets: list[torch.Tensor | None],
+    slot_bytes: list[int],
+    item_to_slot: torch.Tensor,
+    item_to_host: torch.Tensor,
+    scratch_items: torch.Tensor,
+    wave_to_slot: torch.Tensor,
+    num_resident: int,
+    slot_base: int,
+    wave: int,
+    tier_bytes: list[torch.Tensor | None] | None = None,
+    tier_table: torch.Tensor | None = None,
+) -> None:
+    n_host, slabs = _validate_stage_wave_inputs(
+        miss_items=miss_items,
+        num_misses=num_misses,
+        hosts=hosts,
+        devices=devices,
+        host_offsets=host_offsets,
+        dev_offsets=dev_offsets,
+        slot_bytes=slot_bytes,
+        tier_bytes=tier_bytes,
+        item_to_slot=item_to_slot,
+        item_to_host=item_to_host,
+        scratch_items=scratch_items,
+        wave_to_slot=wave_to_slot,
+        tier_table=tier_table,
+        num_resident=num_resident,
+        slot_base=slot_base,
+        wave=wave,
+        check_target=not is_fake_or_compiling((miss_items, item_to_slot, wave_to_slot)),
+    )
+    if item_to_slot.device.type == "meta":
+        return
+
+    copy_h, copy_v, copy_tier, num_copies, max_copies = launch_stage_wave_plan(
+        miss_items=miss_items,
+        num_misses=num_misses,
+        item_to_slot=item_to_slot,
+        item_to_host=item_to_host,
+        scratch_items=scratch_items,
+        tier_table=tier_table,
+        wave_to_slot=wave_to_slot,
+        num_resident=num_resident,
+        num_host_slots=n_host,
+        slot_base=slot_base,
+        wave=wave,
+    )
+    _transfer_slabs(
+        slabs,
+        copy_h,
+        copy_v,
+        None,
+        num_copies,
+        max_copies,
+        is_exclusive=False,
+        copy_tier_ids=copy_tier,
+    )
+
+
+@_cache_stage_wave_op.register_fake
+def _cache_stage_wave_fake(
+    miss_items: torch.Tensor,
+    num_misses: torch.Tensor,
+    hosts: list[torch.Tensor],
+    devices: list[torch.Tensor],
+    host_offsets: list[torch.Tensor | None],
+    dev_offsets: list[torch.Tensor | None],
+    slot_bytes: list[int],
+    item_to_slot: torch.Tensor,
+    item_to_host: torch.Tensor,
+    scratch_items: torch.Tensor,
+    wave_to_slot: torch.Tensor,
+    num_resident: int,
+    slot_base: int,
+    wave: int,
+    tier_bytes: list[torch.Tensor | None] | None = None,
+    tier_table: torch.Tensor | None = None,
+) -> None:
+    _validate_stage_wave_inputs(
+        miss_items=miss_items,
+        num_misses=num_misses,
+        hosts=hosts,
+        devices=devices,
+        host_offsets=host_offsets,
+        dev_offsets=dev_offsets,
+        slot_bytes=slot_bytes,
+        tier_bytes=tier_bytes,
+        item_to_slot=item_to_slot,
+        item_to_host=item_to_host,
+        scratch_items=scratch_items,
+        wave_to_slot=wave_to_slot,
+        tier_table=tier_table,
+        num_resident=num_resident,
+        slot_base=slot_base,
+        wave=wave,
+        check_target=False,
+    )
+
+
 for _op_name, _op_default, _pub_name in (
     (
         "piper_kernels::cache_ewma_fetch_",
@@ -842,6 +1202,11 @@ for _op_name, _op_default, _pub_name in (
         torch.ops.piper_kernels.cache_s3_fifo_put_.default,
         "cache_put_",
     ),
+    (
+        "piper_kernels::cache_stage_wave_",
+        torch.ops.piper_kernels.cache_stage_wave_.default,
+        "cache_stage_wave_",
+    ),
 ):
     torch.library.impl(_op_name, "Autograd")(_make_autograd_guard(_op_default, _pub_name))
     for _view_key in ("Negative", "Conjugate"):
@@ -856,13 +1221,18 @@ def _slab_lists(
     list[torch.Tensor | None],
     list[torch.Tensor | None],
     list[int],
+    list[torch.Tensor | None] | None,
 ]:
+    tier_bytes: list[torch.Tensor | None] | None = (
+        [s._tier_bytes_gpu for s in cache.slabs] if cache._tier_table is not None else None
+    )
     return (
         [s.host for s in cache.slabs],
         [s.device for s in cache.slabs],
         [s.host_offsets for s in cache.slabs],
         [s.device_offsets for s in cache.slabs],
         [s.resolved_slot_bytes for s in cache.slabs],
+        tier_bytes,
     )
 
 
@@ -887,7 +1257,7 @@ def cache_fetch_(
         if max_promote is None
         else require_int_in_range(max_promote, name="max_promote", minimum=0, maximum=INT64_MAX)
     )
-    hosts, devices, host_offs, dev_offs, sbytes = _slab_lists(cache)
+    hosts, devices, host_offs, dev_offs, sbytes, tbytes = _slab_lists(cache)
     if cache.policy == "s3_fifo":
         return torch.ops.piper_kernels.cache_s3_fifo_fetch_.default(
             requested_ids,
@@ -916,6 +1286,8 @@ def cache_fetch_(
         validate_decay(decay),
         validate_hysteresis(hysteresis),
         cache.mode == "exclusive",
+        tbytes,
+        cache._tier_table,
     )
 
 
@@ -942,7 +1314,7 @@ def cache_put_(
         raise TypeError(
             "cache_put_ sources must be a sequence of GPU uint8 tensors matching cache.slabs"
         )
-    hosts, devices, host_offs, dev_offs, sbytes = _slab_lists(cache)
+    hosts, devices, host_offs, dev_offs, sbytes, _ = _slab_lists(cache)
     return torch.ops.piper_kernels.cache_s3_fifo_put_.default(
         item_ids,
         list(sources),
@@ -973,7 +1345,7 @@ def cache_rebalance_(
         if max_swaps is None
         else require_int_in_range(max_swaps, name="max_swaps", minimum=0, maximum=INT64_MAX)
     )
-    hosts, devices, host_offs, dev_offs, sbytes = _slab_lists(cache)
+    hosts, devices, host_offs, dev_offs, sbytes, tbytes = _slab_lists(cache)
     torch.ops.piper_kernels.cache_ewma_rebalance_.default(
         hosts,
         devices,
@@ -985,7 +1357,169 @@ def cache_rebalance_(
         resolved_max,
         validate_hysteresis(hysteresis),
         cache.mode == "exclusive",
+        tbytes,
+        cache._tier_table,
     )
 
 
-__all__ = ["cache_fetch_", "cache_put_", "cache_rebalance_"]
+def cache_plan_waves_(
+    requested_ids: torch.Tensor,
+    cache: SlotCache,
+    *,
+    update_stats: bool = True,
+    decay: float = 0.99,
+) -> WavePlan:
+    """Plan active offloaded misses on GPU for multi-wave prefill streaming (``policy='ewma'``).
+
+    Scans ``requested_ids`` in parallel on GPU, compacts unique active items with
+    ``cache.item_to_slot[e] < 0`` and a valid host slot into ``WavePlan.miss_items``,
+    and when ``update_stats=True`` updates EWMA/hit counts once for the batch.
+    """
+    operator = "cache_plan_waves_"
+    if not isinstance(cache, SlotCache):
+        raise TypeError(f"{operator} cache must be a SlotCache, got {type(cache).__name__}")
+    if cache.policy != "ewma":
+        raise ValueError(f"{operator} requires policy='ewma', got {cache.policy!r}")
+    require_bool(update_stats, name="update_stats")
+    resolved_decay = validate_decay(decay)
+
+    device = cache.device
+    item_to_slot = cache.item_to_slot
+    item_to_host = cache.item_to_host
+    ewma, hit_count = cache._policy_tensors
+    step = cache._step
+    all_t: tuple[torch.Tensor, ...] = (
+        requested_ids,
+        item_to_slot,
+        item_to_host,
+        ewma,
+        hit_count,
+        step,
+    )
+    fake = is_fake_or_compiling(all_t)
+    reject_autograd(*all_t, operator=operator)
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(f"{operator} requires a CUDA or ROCm GPU, got {device}")
+    if not fake and device.type == "cuda":
+        require_supported_device(device, operator=operator)
+    req = _validate_id_tensor(requested_ids, name="requested_ids", operator=operator, device=device)
+
+    num_items = cache.num_items
+    if update_stats:
+        for name, tensor, dtype, shape in (
+            ("ewma", ewma, torch.float32, (num_items,)),
+            ("hit_count", hit_count, torch.int64, (num_items,)),
+            ("step", step, torch.int64, (1,)),
+        ):
+            validate_directory_tensor(
+                tensor,
+                name=name,
+                device=device,
+                dtype=dtype,
+                expected_shape=shape,
+                check_mutable=not fake,
+            )
+        validate_cache_storage_disjoint(
+            directories=(("ewma", ewma), ("hit_count", hit_count), ("step", step)),
+            device_slabs=(),
+            offsets=(
+                ("item_to_slot", item_to_slot),
+                ("item_to_host", item_to_host),
+                ("requested_ids", req),
+            ),
+            is_fake=fake,
+        )
+    if device.type == "meta":
+        return WavePlan(
+            miss_items=torch.empty((num_items,), dtype=torch.int32, device=device),
+            num_misses=torch.empty((1,), dtype=torch.int32, device=device),
+        )
+
+    req_i64 = req.reshape(-1).to(torch.int64)
+    valid_req = (req_i64 >= 0) & (req_i64 < num_items)
+    safe_idx = torch.where(valid_req, req_i64, 0)
+    counts = torch.zeros((num_items,), dtype=torch.int64, device=device)
+    counts.scatter_add_(0, safe_idx, valid_req.to(torch.int64))
+
+    cur_s = item_to_slot.to(torch.int64)
+    cur_h = item_to_host.to(torch.int64)
+    h_valid = (cur_h >= 0) & (cur_h < cache.num_host_slots)
+    if update_stats:
+        slot_lo = cache.slot_base
+        slot_hi = slot_lo + cache.num_resident + cache.num_scratch
+        owned = ((cur_s >= slot_lo) & (cur_s < slot_hi)) | h_valid
+        owned_counts = torch.where(owned, counts, 0)
+        step.add_(1)
+        if resolved_decay != 1.0:
+            ewma.mul_(resolved_decay)
+        ewma.add_(owned_counts.to(torch.float32))
+        hit_count.add_(owned_counts)
+
+    is_miss = (counts > 0) & (cur_s < 0) & h_valid
+    pos = is_miss.to(torch.int64).cumsum(0) - 1
+    miss_buf = torch.full((num_items + 1,), -1, dtype=torch.int32, device=device)
+    dest = torch.where(is_miss, pos, num_items)
+    miss_buf.scatter_(0, dest, torch.arange(num_items, dtype=torch.int32, device=device))
+    num_misses = is_miss.sum(dtype=torch.int32).unsqueeze(0)
+    return WavePlan(miss_items=miss_buf[:num_items], num_misses=num_misses)
+
+
+def cache_stage_wave_(
+    plan: WavePlan,
+    cache: SlotCache,
+    wave: int,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Stage wave ``wave`` of ``plan`` into ``cache``'s scratch slots and return ``wave_to_slot``.
+
+    Requires ``cache.policy == 'ewma'`` and ``cache.num_scratch > 0``. Copies up to
+    ``cache.num_scratch`` misses 1-way from pinned host RAM into scratch, keeps
+    ``cache.item_to_slot`` coherent, and writes a wave-only ``int32[num_items]``
+    mapping (``-1`` outside the current wave) suitable for ``moe_ffn(..., accumulate=True)``.
+    Waves past ``plan.num_misses`` are zero-copy no-ops returning all ``-1``.
+    """
+    if not isinstance(plan, WavePlan):
+        raise TypeError(f"cache_stage_wave_ plan must be a WavePlan, got {type(plan).__name__}")
+    if not isinstance(cache, SlotCache):
+        raise TypeError(f"cache_stage_wave_ cache must be a SlotCache, got {type(cache).__name__}")
+    if cache.policy != "ewma":
+        raise ValueError(f"cache_stage_wave_ requires policy='ewma', got {cache.policy!r}")
+    if cache.num_scratch < 1:
+        raise ValueError("cache_stage_wave_ requires cache.num_scratch > 0")
+    resolved_wave = validate_int_in_range(wave, name="wave", minimum=0, maximum=INT64_MAX)
+    wave_to_slot = (
+        torch.empty((cache.num_items,), dtype=torch.int32, device=cache.device)
+        if out is None
+        else out
+    )
+    hosts, devices, host_offs, dev_offs, sbytes, tbytes = _slab_lists(cache)
+    torch.ops.piper_kernels.cache_stage_wave_.default(
+        plan.miss_items,
+        plan.num_misses,
+        hosts,
+        devices,
+        host_offs,
+        dev_offs,
+        sbytes,
+        cache.item_to_slot,
+        cache.item_to_host,
+        cache._scratch_items,
+        wave_to_slot,
+        cache.num_resident,
+        cache.slot_base,
+        resolved_wave,
+        tbytes,
+        cache._tier_table,
+    )
+    return wave_to_slot
+
+
+__all__ = [
+    "WavePlan",
+    "cache_fetch_",
+    "cache_plan_waves_",
+    "cache_put_",
+    "cache_rebalance_",
+    "cache_stage_wave_",
+]

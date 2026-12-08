@@ -38,19 +38,35 @@ def _write_out_slots(
 
 
 @triton.jit
+def _lookup_tier_for_host(h_idx, tier_table_ptr, num_tiers):
+    """Return ``(tier_id, res_lo, res_hi)`` for host slot ``h_idx`` from ``int32[4, T]`` table."""
+    t = 0
+    found = 0
+    best_t = 0
+    while (t < num_tiers) & (found == 0):
+        if h_idx < tl.load(tier_table_ptr + num_tiers + t):
+            best_t = t
+            found = 1
+        t += 1
+    res_lo = tl.load(tier_table_ptr + 2 * num_tiers + best_t)
+    res_hi = tl.load(tier_table_ptr + 3 * num_tiers + best_t)
+    return best_t, res_lo, res_hi
+
+
+@triton.jit
 def _find_min_victim_slot(
-    slot_to_item_ptr, ewma_ptr, pinned_slots_ptr, num_resident, BLOCK: tl.constexpr
+    slot_to_item_ptr, ewma_ptr, pinned_slots_ptr, res_lo, res_hi, BLOCK: tl.constexpr
 ):
-    """Return ``(best_slot, best_score)`` across unpinned resident slots (empty = ``-inf``)."""
+    """Return ``(best_slot, best_score)`` across unpinned slots in ``[res_lo, res_hi)``."""
     pos_inf = float("inf")
     neg_inf = float("-inf")
     offs = tl.arange(0, BLOCK)
     best_v = -1
     best_v_score = pos_inf
-    s_base = 0
-    while s_base < num_resident:
+    s_base = res_lo
+    while s_base < res_hi:
         s_idx = s_base + offs
-        in_s = s_idx < num_resident
+        in_s = s_idx < res_hi
         avail = in_s & (tl.load(pinned_slots_ptr + s_idx, mask=in_s, other=1) == 0)
         occ = tl.load(slot_to_item_ptr + s_idx, mask=avail, other=-1)
         occ_valid = avail & (occ >= 0)
@@ -111,12 +127,14 @@ def _ewma_fetch_kernel(
     ewma_ptr,
     hit_count_ptr,
     step_ptr,
+    tier_table_ptr,
     seen_miss_ptr,
     pinned_dev_ptr,
     miss_buf_ptr,
     copy_host_ids_ptr,
     copy_dev_slots_ptr,
     copy_is_swap_ptr,
+    copy_tier_ids_ptr,
     num_copies_ptr,
     out_slots_ptr,
     num_requested,
@@ -128,9 +146,11 @@ def _ewma_fetch_kernel(
     max_promote,
     decay,
     hysteresis,
+    num_tiers,
     DO_DECAY: tl.constexpr,
     PROMOTE: tl.constexpr,
     IS_EXCLUSIVE: tl.constexpr,
+    MULTI_TIER: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Fused single-warp EWMA fetch with persistent inclusive scratch and ``out_slots`` mapping."""
@@ -217,11 +237,17 @@ def _ewma_fetch_kernel(
             h_idx = tl.load(item_to_host_ptr + best_e)
             cur_e_slot_i64 = tl.load(item_to_slot_ptr + best_e).to(tl.int64)
             in_scratch = (cur_e_slot_i64 >= res_end_i64) & (cur_e_slot_i64 < scr_end_i64)
+            if MULTI_TIER:
+                t_id, res_lo, res_hi = _lookup_tier_for_host(h_idx, tier_table_ptr, num_tiers)
+            else:
+                t_id = 0
+                res_lo = 0
+                res_hi = num_resident
             promoted = 0
 
             if can_promote != 0:
                 best_v, best_v_score = _find_min_victim_slot(
-                    slot_to_item_ptr, ewma_ptr, pinned_dev_ptr, num_resident, BLOCK
+                    slot_to_item_ptr, ewma_ptr, pinned_dev_ptr, res_lo, res_hi, BLOCK
                 )
                 if best_v >= 0:
                     occ_v = tl.load(slot_to_item_ptr + best_v)
@@ -246,19 +272,26 @@ def _ewma_fetch_kernel(
                             copy_is_swap_ptr,
                             IS_EXCLUSIVE,
                         )
+                        if MULTI_TIER:
+                            tl.store(copy_tier_ids_ptr + total_copies, t_id)
                         total_copies += 1
                         promotes_done += 1
                         if promotes_done >= max_promote:
                             can_promote = 0
                         promoted = 1
-                    else:
+                    elif not MULTI_TIER:
                         can_promote = 0
-                else:
+                elif not MULTI_TIER:
                     can_promote = 0
 
             if (promoted == 0) & (~in_scratch) & (can_scratch != 0):
                 best_scr, _ = _find_min_victim_slot(
-                    scratch_items_ptr, ewma_ptr, pinned_dev_ptr + num_resident, num_scratch, BLOCK
+                    scratch_items_ptr,
+                    ewma_ptr,
+                    pinned_dev_ptr + num_resident,
+                    0,
+                    num_scratch,
+                    BLOCK,
                 )
                 if best_scr >= 0:
                     occ_scr = tl.load(scratch_items_ptr + best_scr)
@@ -277,6 +310,8 @@ def _ewma_fetch_kernel(
                     tl.store(copy_host_ids_ptr + total_copies, h_idx)
                     tl.store(copy_dev_slots_ptr + total_copies, local_s)
                     tl.store(copy_is_swap_ptr + total_copies, 0)
+                    if MULTI_TIER:
+                        tl.store(copy_tier_ids_ptr + total_copies, t_id)
                     total_copies += 1
                 else:
                     can_scratch = 0
@@ -294,17 +329,57 @@ def _ewma_fetch_kernel(
 
 
 @triton.jit
+def _find_max_offloaded_in_range(
+    item_to_slot_ptr,
+    item_to_host_ptr,
+    ewma_ptr,
+    touched_items_ptr,
+    num_items,
+    slot_base_i64,
+    res_end_i64,
+    h_lo,
+    h_hi,
+    BLOCK: tl.constexpr,
+):
+    """Return ``(best_item, best_score)`` across untouched offloaded items in ``[h_lo, h_hi)``."""
+    neg_inf = float("-inf")
+    offs = tl.arange(0, BLOCK)
+    best_e = -1
+    best_e_score = neg_inf
+    n_base = 0
+    while n_base < num_items:
+        n_idx = n_base + offs
+        in_n = n_idx < num_items
+        touched = tl.load(touched_items_ptr + n_idx, mask=in_n, other=1)
+        cur_s_i64 = tl.load(item_to_slot_ptr + n_idx, mask=in_n, other=-1).to(tl.int64)
+        is_res = (cur_s_i64 >= slot_base_i64) & (cur_s_i64 < res_end_i64)
+        h_idx = tl.load(item_to_host_ptr + n_idx, mask=in_n, other=-1)
+        elig = in_n & (touched == 0) & (~is_res) & (h_idx >= h_lo) & (h_idx < h_hi)
+        ew = tl.load(ewma_ptr + n_idx, mask=elig, other=neg_inf)
+        cand_sc = tl.where(elig, ew, neg_inf)
+        chunk_max = tl.max(cand_sc, axis=0)
+        chunk_arg = tl.argmax(cand_sc, axis=0, tie_break_left=True)
+        if chunk_max > best_e_score:
+            best_e_score = chunk_max
+            best_e = n_base + chunk_arg
+        n_base += BLOCK
+    return best_e, best_e_score
+
+
+@triton.jit
 def _ewma_rebalance_kernel(
     item_to_slot_ptr,
     item_to_host_ptr,
     slot_to_item_ptr,
     scratch_items_ptr,
     ewma_ptr,
+    tier_table_ptr,
     touched_items_ptr,
     touched_slots_ptr,
     copy_host_ids_ptr,
     copy_dev_slots_ptr,
     copy_is_swap_ptr,
+    copy_tier_ids_ptr,
     num_copies_ptr,
     num_items,
     num_resident,
@@ -313,10 +388,12 @@ def _ewma_rebalance_kernel(
     slot_base,
     max_swaps,
     hysteresis,
+    num_tiers,
     IS_EXCLUSIVE: tl.constexpr,
+    MULTI_TIER: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Fused single-warp EWMA rebalance: pair top offloaded vs. coldest victims, keeping scratch."""
+    """Fused single-warp EWMA rebalance: pair top offloaded vs. coldest victims per tier."""
     offs = tl.arange(0, BLOCK)
     zeros_u8 = tl.zeros((BLOCK,), dtype=tl.uint8)
     base = 0
@@ -342,65 +419,77 @@ def _ewma_rebalance_kernel(
     while (k < max_swaps) & (done == 0):
         best_e = -1
         best_e_score = neg_inf
-        n_base = 0
-        while n_base < num_items:
-            n_idx = n_base + offs
-            in_n = n_idx < num_items
-            touched = tl.load(touched_items_ptr + n_idx, mask=in_n, other=1)
-            cur_s = tl.load(item_to_slot_ptr + n_idx, mask=in_n, other=-1)
-            cur_s_i64 = cur_s.to(tl.int64)
-            is_res = (cur_s_i64 >= slot_base_i64) & (cur_s_i64 < res_end_i64)
-            h_idx = tl.load(item_to_host_ptr + n_idx, mask=in_n, other=-1)
-            elig = in_n & (touched == 0) & (~is_res) & (h_idx >= 0) & (h_idx < num_host_slots)
-            ew = tl.load(ewma_ptr + n_idx, mask=elig, other=neg_inf)
-            cand_sc = tl.where(elig, ew, neg_inf)
-            chunk_max = tl.max(cand_sc, axis=0)
-            chunk_arg = tl.argmax(cand_sc, axis=0, tie_break_left=True)
-            if chunk_max > best_e_score:
-                best_e_score = chunk_max
-                best_e = n_base + chunk_arg
-            n_base += BLOCK
+        best_v = -1
+        best_t = 0
+
+        t = 0
+        t_limit = num_tiers if MULTI_TIER else 1
+        while t < t_limit:
+            h_lo = tl.load(tier_table_ptr + t) if MULTI_TIER else 0
+            h_hi = tl.load(tier_table_ptr + num_tiers + t) if MULTI_TIER else num_host_slots
+            r_lo = tl.load(tier_table_ptr + 2 * num_tiers + t) if MULTI_TIER else 0
+            r_hi = tl.load(tier_table_ptr + 3 * num_tiers + t) if MULTI_TIER else num_resident
+            if (h_lo < h_hi) & (r_lo < r_hi):
+                t_v, t_v_score = _find_min_victim_slot(
+                    slot_to_item_ptr, ewma_ptr, touched_slots_ptr, r_lo, r_hi, BLOCK
+                )
+                if t_v >= 0:
+                    t_e, t_e_score = _find_max_offloaded_in_range(
+                        item_to_slot_ptr,
+                        item_to_host_ptr,
+                        ewma_ptr,
+                        touched_items_ptr,
+                        num_items,
+                        slot_base_i64,
+                        res_end_i64,
+                        h_lo,
+                        h_hi,
+                        BLOCK,
+                    )
+                    if t_e >= 0:
+                        occ_tv = tl.load(slot_to_item_ptr + t_v)
+                        passes = (occ_tv < 0) | (t_e_score > (t_v_score * hysteresis))
+                        better = (t_e_score > best_e_score) | (
+                            (t_e_score == best_e_score) & ((best_e < 0) | (t_e < best_e))
+                        )
+                        if passes & better:
+                            best_e = t_e
+                            best_e_score = t_e_score
+                            best_v = t_v
+                            best_t = t
+            t += 1
 
         if best_e < 0:
             done = 1
         else:
-            best_v, best_v_score = _find_min_victim_slot(
-                slot_to_item_ptr, ewma_ptr, touched_slots_ptr, num_resident, BLOCK
+            occ_v = tl.load(slot_to_item_ptr + best_v)
+            h_idx = tl.load(item_to_host_ptr + best_e)
+            cur_e_slot_i64 = tl.load(item_to_slot_ptr + best_e).to(tl.int64)
+            if (cur_e_slot_i64 >= res_end_i64) & (cur_e_slot_i64 < scr_end_i64):
+                tl.store(scratch_items_ptr + (cur_e_slot_i64 - res_end_i64).to(tl.int32), -1)
+            tl.store(touched_items_ptr + best_e, 1)
+            if occ_v >= 0:
+                tl.store(touched_items_ptr + occ_v, 1)
+            _commit_promote_slot(
+                best_e,
+                h_idx,
+                best_v,
+                occ_v,
+                total_copies,
+                slot_base,
+                item_to_slot_ptr,
+                item_to_host_ptr,
+                slot_to_item_ptr,
+                touched_slots_ptr,
+                copy_host_ids_ptr,
+                copy_dev_slots_ptr,
+                copy_is_swap_ptr,
+                IS_EXCLUSIVE,
             )
-            if best_v < 0:
-                done = 1
-            else:
-                occ_v = tl.load(slot_to_item_ptr + best_v)
-                if (occ_v >= 0) & (~(best_e_score > (best_v_score * hysteresis))):
-                    done = 1
-                else:
-                    h_idx = tl.load(item_to_host_ptr + best_e)
-                    cur_e_slot_i64 = tl.load(item_to_slot_ptr + best_e).to(tl.int64)
-                    if (cur_e_slot_i64 >= res_end_i64) & (cur_e_slot_i64 < scr_end_i64):
-                        tl.store(
-                            scratch_items_ptr + (cur_e_slot_i64 - res_end_i64).to(tl.int32), -1
-                        )
-                    tl.store(touched_items_ptr + best_e, 1)
-                    if occ_v >= 0:
-                        tl.store(touched_items_ptr + occ_v, 1)
-                    _commit_promote_slot(
-                        best_e,
-                        h_idx,
-                        best_v,
-                        occ_v,
-                        total_copies,
-                        slot_base,
-                        item_to_slot_ptr,
-                        item_to_host_ptr,
-                        slot_to_item_ptr,
-                        touched_slots_ptr,
-                        copy_host_ids_ptr,
-                        copy_dev_slots_ptr,
-                        copy_is_swap_ptr,
-                        IS_EXCLUSIVE,
-                    )
-                    total_copies += 1
-                    k += 1
+            if MULTI_TIER:
+                tl.store(copy_tier_ids_ptr + total_copies, best_t)
+            total_copies += 1
+            k += 1
         tl.debug_barrier()
 
     tl.store(num_copies_ptr, total_copies)
@@ -423,13 +512,24 @@ def launch_ewma_fetch_plan(
     decay: float,
     hysteresis: float,
     is_exclusive: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    tier_table: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor,
+    torch.Tensor,
+    int,
+]:
     """Run fused 1-launch GPU EWMA fetch planner and return copy plan + ``out_slots``."""
     dev = item_to_slot.device
     num_items = int(item_to_slot.shape[0])
     num_resident = int(slot_to_item.shape[0])
     num_scratch = int(scratch_items.shape[0])
     num_req = int(requested_ids_flat.shape[0])
+    multi_tier = tier_table is not None
+    num_tiers = int(tier_table.shape[1]) if tier_table is not None else 1
 
     eff_max_promote = min(num_req, max_promote) if (promote and num_resident > 0) else 0
     max_copies = min(num_req, eff_max_promote + num_scratch)
@@ -440,6 +540,9 @@ def launch_ewma_fetch_plan(
     copy_host_ids = torch.empty((max(1, max_copies),), dtype=torch.int32, device=dev)
     copy_dev_slots = torch.empty((max(1, max_copies),), dtype=torch.int32, device=dev)
     copy_is_swap = torch.empty((max(1, max_copies),), dtype=torch.uint8, device=dev)
+    copy_tier_ids = (
+        torch.empty((max(1, max_copies),), dtype=torch.int32, device=dev) if multi_tier else None
+    )
     num_copies = torch.empty((1,), dtype=torch.int32, device=dev)
     out_slots = torch.empty((num_req,), dtype=torch.int32, device=dev)
 
@@ -453,12 +556,14 @@ def launch_ewma_fetch_plan(
             ewma,
             hit_count,
             step,
+            tier_table if tier_table is not None else num_copies,
             seen_miss,
             pinned_dev,
             miss_buf,
             copy_host_ids,
             copy_dev_slots,
             copy_is_swap,
+            copy_tier_ids if copy_tier_ids is not None else num_copies,
             num_copies,
             out_slots,
             num_req,
@@ -470,14 +575,24 @@ def launch_ewma_fetch_plan(
             eff_max_promote,
             float(decay),
             float(hysteresis),
+            num_tiers,
             DO_DECAY=decay != 1.0,
             PROMOTE=promote,
             IS_EXCLUSIVE=is_exclusive,
+            MULTI_TIER=multi_tier,
             BLOCK=512,
             num_warps=1,
         )
 
-    return copy_host_ids, copy_dev_slots, copy_is_swap, num_copies, out_slots, max_copies
+    return (
+        copy_host_ids,
+        copy_dev_slots,
+        copy_is_swap,
+        copy_tier_ids,
+        num_copies,
+        out_slots,
+        max_copies,
+    )
 
 
 def launch_ewma_rebalance_plan(
@@ -492,19 +607,25 @@ def launch_ewma_rebalance_plan(
     max_swaps: int,
     hysteresis: float,
     is_exclusive: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    tier_table: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, int]:
     """Run fused 1-launch GPU EWMA rebalance planner and return copy plan + ``max_copies``."""
     dev = item_to_slot.device
     num_items = int(item_to_slot.shape[0])
     num_resident = int(slot_to_item.shape[0])
     num_scratch = int(scratch_items.shape[0])
     eff_max_swaps = min(num_resident, max_swaps)
+    multi_tier = tier_table is not None
+    num_tiers = int(tier_table.shape[1]) if tier_table is not None else 1
 
     touched_items = torch.empty((max(1, num_items),), dtype=torch.uint8, device=dev)
     touched_slots = torch.empty((max(1, num_resident),), dtype=torch.uint8, device=dev)
     copy_host_ids = torch.empty((max(1, eff_max_swaps),), dtype=torch.int32, device=dev)
     copy_dev_slots = torch.empty((max(1, eff_max_swaps),), dtype=torch.int32, device=dev)
     copy_is_swap = torch.empty((max(1, eff_max_swaps),), dtype=torch.uint8, device=dev)
+    copy_tier_ids = (
+        torch.empty((max(1, eff_max_swaps),), dtype=torch.int32, device=dev) if multi_tier else None
+    )
     num_copies = torch.empty((1,), dtype=torch.int32, device=dev)
 
     with device_context(dev):
@@ -514,11 +635,13 @@ def launch_ewma_rebalance_plan(
             slot_to_item,
             scratch_items,
             ewma,
+            tier_table if tier_table is not None else num_copies,
             touched_items,
             touched_slots,
             copy_host_ids,
             copy_dev_slots,
             copy_is_swap,
+            copy_tier_ids if copy_tier_ids is not None else num_copies,
             num_copies,
             num_items,
             num_resident,
@@ -527,12 +650,19 @@ def launch_ewma_rebalance_plan(
             slot_base,
             eff_max_swaps,
             float(hysteresis),
+            num_tiers,
             IS_EXCLUSIVE=is_exclusive,
+            MULTI_TIER=multi_tier,
             BLOCK=512,
             num_warps=1,
         )
 
-    return copy_host_ids, copy_dev_slots, copy_is_swap, num_copies, eff_max_swaps
+    return copy_host_ids, copy_dev_slots, copy_is_swap, copy_tier_ids, num_copies, eff_max_swaps
 
 
-__all__ = ["launch_ewma_fetch_plan", "launch_ewma_rebalance_plan"]
+__all__ = [
+    "_lookup_tier_for_host",
+    "_write_out_slots",
+    "launch_ewma_fetch_plan",
+    "launch_ewma_rebalance_plan",
+]
