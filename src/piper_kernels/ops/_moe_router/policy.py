@@ -52,6 +52,7 @@ def select_moe_router_splitk_schedule(
 ) -> MoERouterSplitKSchedule:
     """Select per-target Stage-1 Split-K TC/WMMA or SIMT schedule for decode / small-batch."""
     is_hip = target.is_amd_hip
+    is_sm8x = target.is_nvidia_cuda and not target.is_sm12x
     eff_sms = num_sms if num_sms > 0 else (32 if is_hip else (170 if target.is_sm12x else 80))
     if use_tc:
         mode: Literal["tc", "simt"] = "tc"
@@ -81,10 +82,14 @@ def select_moe_router_splitk_schedule(
         mode = "simt"
         block_m = 1 if rows == 1 else min(16, _next_pow2(rows))
         block_n = 1
-        max_block_k = (512 if is_fp32_weight else 1024) if rows == 1 else (512 if is_hip else 256)
+        max_block_k = (
+            (512 if is_fp32_weight else 1024)
+            if rows == 1
+            else (512 if (is_hip or (is_sm8x and block_m <= 8 and not is_fp32_weight)) else 256)
+        )
         block_k = min(max_block_k, max(64, _next_pow2(hidden_size)))
         # Cap HIP CTAs <= cu_count * 4 so total waves stay below the 2048-wave cliff on gfx1201.
-        target_ctas = eff_sms * (8 if is_hip else (6 if target.is_sm12x else 4))
+        target_ctas = eff_sms * (8 if is_hip else 6)
         num_n_tiles = num_experts + num_shared_gates
         max_sk = 8 if (hidden_size >= 4096 and rows <= 16) else (4 if rows <= 16 else 2)
 
@@ -93,7 +98,7 @@ def select_moe_router_splitk_schedule(
     base_ctas = max(1, num_n_tiles * num_m_tiles)
     raw_sk = max(1, (target_ctas + base_ctas - 1) // base_ctas)
     split_k = _floor_pow2(min(max_sk, raw_sk, total_k_tiles))
-    num_stages = 2 if (use_tc and total_k_tiles > split_k) else 1
+    num_stages = 2 if (use_tc and not is_sm8x and total_k_tiles > split_k) else 1
     return MoERouterSplitKSchedule(
         mode=mode,
         block_m=block_m,

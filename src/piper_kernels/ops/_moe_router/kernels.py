@@ -3,8 +3,9 @@
 Selects between two paths so single-token decode, speculative verify / small-batch
 decode, and large-batch prefill all stay close to hardware limits:
 
-1. **Decode & small-batch (``M == 1`` SIMT, ``2 <= M <= 64`` low-precision TC/WMMA,
-   ``2 <= M <= 32`` FP32 / mixed-dtype SIMT):**
+1. **Decode & small-batch (``M == 1`` SIMT, ``2 <= M <= 64`` low-precision TC/WMMA on
+   SM12x/RDNA4, ``2 <= M <= 4`` routed-only or ``2 <= M <= 8`` shared-gate 16-bit SIMT on
+   SM8x with TC above, ``2 <= M <= 32`` FP32 / mixed-dtype SIMT):**
    - **Stage 1:** Routed-only Split-K Tensor Core / RDNA4 WMMA GEMM
      (``_moe_router_splitk_tc_kernel``) for same-dtype ``fp16``/``bf16`` multi-token weights,
      or exact-FP32 Split-K SIMT (``_moe_router_splitk_simt_kernel``, including optional
@@ -57,6 +58,8 @@ from .validation import MoERouterScoring
 # Small-batch crossovers where 2-stage Split-K TC/WMMA or SIMT beats BLAS + Stage 2.
 _TC_SPLITK_MAX_ROWS = 64
 _SIMT_SPLITK_MAX_ROWS = 32
+_SM8X_TC_MIN_ROWS_ROUTED = 5
+_SM8X_TC_MIN_ROWS_SHARED_GATE = 9
 # Register-resident top-k bounds verified zero-spill across SM80-SM121 and gfx1200/gfx1201.
 _TRITON_MAX_EXPERTS = 2048
 _TRITON_MAX_TOP_K = 64
@@ -1221,9 +1224,21 @@ def moe_router_gpu(
     q_arg = prep_qdata if convrot_group_size > 0 else None
     sc_arg = prep_scale if convrot_group_size > 0 else None
 
-    # 1. Decode & small-batch fast path: 2-stage Split-K SIMT (M=1 / FP32) or TC/WMMA (M=2..64).
+    # 1. Decode & small-batch fast path: 2-stage Split-K SIMT or TC/WMMA.
+    # On SM8x, SIMT avoids M=16 TC padding through M<=4 (routed-only) and through M<=8 when a
+    # shared gate is present (overlapping its load in Stage 1 instead of Stage 2).
+    if target.is_nvidia_cuda and not target.is_sm12x:
+        tc_min_rows = (
+            _SM8X_TC_MIN_ROWS_SHARED_GATE
+            if shared_gate_weight is not None
+            else _SM8X_TC_MIN_ROWS_ROUTED
+        )
+    else:
+        tc_min_rows = 2
     use_tc = (
-        rows >= 2 and x_2d.dtype in (torch.float16, torch.bfloat16) and weight.dtype is x_2d.dtype
+        rows >= tc_min_rows
+        and x_2d.dtype in (torch.float16, torch.bfloat16)
+        and weight.dtype is x_2d.dtype
     )
     splitk_limit = _TC_SPLITK_MAX_ROWS if use_tc else _SIMT_SPLITK_MAX_ROWS
     if fits_triton_topk and rows <= splitk_limit:

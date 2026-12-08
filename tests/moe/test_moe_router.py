@@ -1075,7 +1075,9 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
     x1 = torch.randn(1, 2048, device=device, dtype=torch.bfloat16)
     x4 = torch.randn(4, 2048, device=device, dtype=torch.bfloat16)
     x8 = torch.randn(8, 2048, device=device, dtype=torch.bfloat16)
+    x12 = torch.randn(12, 2048, device=device, dtype=torch.bfloat16)
     x32 = torch.randn(32, 2048, device=device, dtype=torch.bfloat16)
+    is_sm8x = torch.version.hip is None and torch.cuda.get_device_capability(device)[0] < 12
     w = torch.randn(256, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
     sw1 = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * (2048**-0.5)
     sw3 = torch.randn(3, 2048, device=device, dtype=torch.float32) * (2048**-0.5)
@@ -1100,17 +1102,23 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
         _, launched = _run_and_capture(fn)
         assert launched == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
 
-    # Multi-token same-dtype BF16 (M=4, 8, 32) uses routed-only TC/WMMA + fused-SG Stage 2
-    # on both AMD and NVIDIA, including mixed-dtype FP32 shared_gate_weight.
-    for xm in (x4, x8, x32):
-        for sw in (sw1, sw3):
-            (ids_tc, wts_tc), launched_tc = _run_and_capture(
+    # Multi-token same-dtype BF16: SM8x keeps M<=4 (routed-only) and M<=8 (shared-gate) on
+    # Split-K SIMT and switches to TC above; SM12x and AMD HIP use TC/WMMA from M>=2.
+    for xm in (x4, x8, x12, x32):
+        for sw in (None, sw1, sw3):
+            sm8x_simt_limit = 8 if sw is not None else 4
+            expected_stage1 = (
+                "_moe_router_splitk_simt_kernel"
+                if (is_sm8x and xm.shape[0] <= sm8x_simt_limit)
+                else "_moe_router_splitk_tc_kernel"
+            )
+            (ids_mt, wts_mt), launched_mt = _run_and_capture(
                 lambda xm=xm, sw=sw: moe_router(xm, w, top_k=8, shared_gate_weight=sw)
             )
-            assert launched_tc == ["_moe_router_splitk_tc_kernel", "_moe_router_reduce_topk_kernel"]
-            ref_ids_tc, ref_wts_tc = moe_router_reference(xm, w, top_k=8, shared_gate_weight=sw)
-            assert torch.equal(ids_tc, ref_ids_tc)
-            torch.testing.assert_close(wts_tc, ref_wts_tc, atol=2e-4, rtol=2e-4)
+            assert launched_mt == [expected_stage1, "_moe_router_reduce_topk_kernel"]
+            ref_ids_mt, ref_wts_mt = moe_router_reference(xm, w, top_k=8, shared_gate_weight=sw)
+            assert torch.equal(ids_mt, ref_ids_mt)
+            torch.testing.assert_close(wts_mt, ref_wts_mt, atol=2e-4, rtol=2e-4)
 
     # FP32 router weights use 2-stage Split-K SIMT + Stage-2 reduce/top-k.
     w_fp32 = w.float()
@@ -1130,8 +1138,8 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
         assert torch.equal(ids_128, ref_ids_128)
         torch.testing.assert_close(wts_128, ref_wts_128, atol=2e-4, rtol=2e-4)
 
-    # Strided-K (stride(1) == 2) input and shared_gate on TC (M=4) and BLAS (M=72) paths.
-    for m in (4, 72):
+    # Strided-K (stride(1) == 2) input and shared_gate on SIMT/TC (M=4, 12) and BLAS (M=72) paths.
+    for m in (4, 12, 72):
         x_kbase = torch.randn(m, 140, device=device, dtype=torch.bfloat16)
         w_kbase = torch.randn(32, 140, device=device, dtype=torch.bfloat16) * 0.1
         sw_kbase = torch.randn(2, 140, device=device, dtype=torch.bfloat16) * 0.1
@@ -1530,7 +1538,7 @@ def test_gpu_m1_paired_shared_gate_torch_compile_dynamic() -> None:
         return moe_router(x, w, top_k=top_k, shared_gate_weight=sw)
 
     compiled = torch.compile(fn, fullgraph=True, dynamic=True)
-    for m in (1, 2, 3, 4, 6, 16, 32, 64, 128):
+    for m in (1, 2, 3, 4, 6, 8, 9, 12, 16, 32, 64, 128):
         x, _ = _make_well_conditioned_inputs(
             m,
             num_experts,
@@ -1692,7 +1700,8 @@ def test_gpu_prepare_for_parity_and_launches(m: int, hidden_size: int, group_siz
         torch.testing.assert_close(prep.scale, expected_prep.scale, atol=0.0, rtol=0.0)
         assert ref_prep.scale is not None
         torch.testing.assert_close(prep.scale, ref_prep.scale, atol=1e-5, rtol=1e-5)
-        if m == 1:
+        is_sm8x = torch.version.hip is None and torch.cuda.get_device_capability(device)[0] < 12
+        if m == 1 or (is_sm8x and m <= 8):
             assert launched == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
         elif m <= 64:
             assert launched == ["_moe_router_splitk_tc_kernel", "_moe_router_reduce_topk_kernel"]
