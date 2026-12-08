@@ -23,31 +23,8 @@ from __future__ import annotations
 
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
 
-from piper_kernels._triton.warp32 import rotate_hadamard_warp32_8reg
-
-
-@triton.jit
-def _amd_pack4_i8_u32(v0, v1, v2, v3, inv_scale):
-    """Scale, round-nearest-even, saturate to ``[-128, 127]``, and pack 4 INT8s into u32."""
-    i0 = tl.clamp(libdevice.rint(v0 * inv_scale), -128.0, 127.0).to(tl.int32)
-    i1 = tl.clamp(libdevice.rint(v1 * inv_scale), -128.0, 127.0).to(tl.int32)
-    i2 = tl.clamp(libdevice.rint(v2 * inv_scale), -128.0, 127.0).to(tl.int32)
-    i3 = tl.clamp(libdevice.rint(v3 * inv_scale), -128.0, 127.0).to(tl.int32)
-    packed, _ = tl.inline_asm_elementwise(
-        asm=(
-            "v_perm_b32 $0, $3, $2, 0x00000400;\n\t"
-            "v_perm_b32 $1, $5, $4, 0x00000400;\n\t"
-            "v_perm_b32 $0, $1, $0, 0x05040100;"
-        ),
-        constraints="=&v,=&v,v,v,v,v",
-        args=[i0, i1, i2, i3],
-        dtype=(tl.uint32, tl.uint32),
-        is_pure=True,
-        pack=1,
-    )
-    return packed
+from piper_kernels._triton.warp32 import dot4_i8_s32, pack4_i8_u32, rotate_hadamard_warp32_8reg
 
 
 @triton.jit
@@ -57,22 +34,8 @@ def _amd_dot8_i32_i8(w_i64, q_lo, q_hi):
     lo_b = tl.broadcast_to(q_lo[None, :], w_i64.shape)
     hi_b = tl.broadcast_to(q_hi[None, :], w_i64.shape)
     z = tl.zeros(w_i64.shape, dtype=tl.int32)
-    acc = tl.inline_asm_elementwise(
-        asm="v_dot4_i32_i8 $0, $1, $2, $3;",
-        constraints="=v,v,v,v",
-        args=[w_u64.to(tl.uint32), lo_b, z],
-        dtype=tl.int32,
-        is_pure=True,
-        pack=1,
-    )
-    return tl.inline_asm_elementwise(
-        asm="v_dot4_i32_i8 $0, $1, $2, $3;",
-        constraints="=v,v,v,v",
-        args=[(w_u64 >> 32).to(tl.uint32), hi_b, acc],
-        dtype=tl.int32,
-        is_pure=True,
-        pack=1,
-    )
+    acc = dot4_i8_s32(w_u64.to(tl.uint32), lo_b, z, "hip")
+    return dot4_i8_s32((w_u64 >> 32).to(tl.uint32), hi_b, acc, "hip")
 
 
 @triton.jit
@@ -112,7 +75,11 @@ def _load_h4_pack_u64_pair(
         amax = tl.max(tl.maximum(tl.maximum(m01, m23), tl.maximum(m45, m67)), axis=0)
         xs = tl.where(amax > 0.0, amax * (1.0 / 127.0), 1.0)
         inv_s = tl.where(amax > 0.0, 127.0 / amax, 0.0)
-    return _amd_pack4_i8_u32(v0, v1, v2, v3, inv_s), _amd_pack4_i8_u32(v4, v5, v6, v7, inv_s), xs
+    return (
+        pack4_i8_u32(v0, v1, v2, v3, inv_s, "hip"),
+        pack4_i8_u32(v4, v5, v6, v7, inv_s, "hip"),
+        xs,
+    )
 
 
 @triton.jit

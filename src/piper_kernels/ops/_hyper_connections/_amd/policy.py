@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from ..policy import HcPrepareInt8M1Schedule, HcPrepareM1Schedule, HcPrepareTcSchedule
+from ..policy import (
+    HcPrepareInt8M1Schedule,
+    HcPrepareM1Schedule,
+    HcPrepareTcSchedule,
+    snap_stream_aligned_split_k,
+)
 
 
 def _next_pow2(n: int) -> int:
@@ -162,6 +167,8 @@ def select_hc_prepare_int8_tc_schedule(
     # hc_down_int8_tc_kernel handles dense inject only for whole tiles starting at >= rank.
     block_n = 32 if (block_m > 16 and rank >= 64 and rank % 32 == 0) else 16
     block_k = 256 if flat_dim >= 512 else 64
+    while block_k > 64 and hidden_dim % block_k != 0:
+        block_k //= 2
     max_k_splits = max(1, (flat_dim + block_k - 1) // block_k)
 
     cu_count = (num_sms if num_sms > 0 else 32) * 2
@@ -174,6 +181,9 @@ def select_hc_prepare_int8_tc_schedule(
     if flat_dim < 2 * block_k:
         split_k = 1
     split_k = 1 << (split_k.bit_length() - 1)
+    split_k = snap_stream_aligned_split_k(
+        split_k, num_streams=num_streams, hidden_dim=hidden_dim, block_k=block_k
+    )
 
     block_g = _next_pow2(num_streams)
     if hidden_dim >= 512:

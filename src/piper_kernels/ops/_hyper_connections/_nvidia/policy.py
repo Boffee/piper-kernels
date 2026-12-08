@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from ..policy import HcPrepareInt8M1Schedule, HcPrepareM1Schedule, HcPrepareTcSchedule
+from ..policy import (
+    HcPrepareInt8M1Schedule,
+    HcPrepareM1Schedule,
+    HcPrepareTcSchedule,
+    snap_stream_aligned_split_k,
+)
 
 _HIGH_SM_COUNT = 100
 
@@ -177,17 +182,37 @@ def select_hc_prepare_int8_tc_schedule(
     flat_dim = num_streams * hidden_dim
     block_m = 32 if (total_rows is not None and total_rows > 16) else 16
     block_n = 16
-    block_k = 128 if flat_dim >= 512 else 64
-    split_k = _select_tc_split_k(
-        target,
-        num_sms=num_sms,
-        total_rows=total_rows,
-        flat_dim=flat_dim,
-        n_down=n_down,
-        block_m=block_m,
-        block_n=block_n,
-        block_k=block_k,
-        round_up=True,
+    if block_m == 16 and flat_dim >= 1024 and (target.is_sm12x or num_sms >= _HIGH_SM_COUNT):
+        block_k = 256
+    elif flat_dim >= 512:
+        block_k = 128
+    else:
+        block_k = 64
+    while block_k > 64 and hidden_dim % block_k != 0:
+        block_k //= 2
+    max_k_splits = max(1, (flat_dim + block_k - 1) // block_k)
+    if (
+        block_m == 16
+        and block_k == 256
+        and flat_dim >= 4096
+        and flat_dim % block_k == 0
+        and max_k_splits <= 40
+    ):
+        split_k = max_k_splits
+    else:
+        split_k = _select_tc_split_k(
+            target,
+            num_sms=num_sms,
+            total_rows=total_rows,
+            flat_dim=flat_dim,
+            n_down=n_down,
+            block_m=block_m,
+            block_n=block_n,
+            block_k=block_k,
+            round_up=True,
+        )
+    split_k = snap_stream_aligned_split_k(
+        split_k, num_streams=num_streams, hidden_dim=hidden_dim, block_k=block_k
     )
     down_num_warps = 2 if (target.is_sm12x and block_m == 16 and split_k >= 16) else 4
 
