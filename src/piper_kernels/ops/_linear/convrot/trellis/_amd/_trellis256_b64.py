@@ -56,7 +56,7 @@ def fence_accs(acc0, acc1, acc2, acc3, block_m: gl.constexpr):
 
 @gluon.jit
 def load_b64_evict(bs_u32_ptr, word_off):
-    """Coalesced 64-bit cold-DRAM Trellis block load covering all 2..6 bpw rates."""
+    """Coalesced 64-bit cold-DRAM Trellis block load covering all 1..6 bpw rates."""
     return gl.load(
         (bs_u32_ptr + word_off).to(gl.pointer_type(gl.uint64)),
         eviction_policy="evict_first",

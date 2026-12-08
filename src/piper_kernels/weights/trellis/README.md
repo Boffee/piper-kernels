@@ -1,6 +1,7 @@
 # Trellis-coded weights (Trellis v4)
 
-Trellis coding stores a ConvRot INT8 weight in 2 to 6 bits per weight. It can be
+Trellis coding stores a ConvRot INT8 weight in 1 to 6 bits per weight (`2` to `6` for
+`T = 16`). It can be
 executed directly in memory via `ConvRotTrellisTensor` (`F.linear`) and
 `piper_kernels.ops.moe_ffn` (`"convrot_trellis"` 1-D variable-row + `slot_offsets`
 expert slabs) or transcoded into `ConvRotInt8Tensor`
@@ -15,7 +16,7 @@ Trellis v4 is a **universal single-decoder** 2-D vector trellis (`VECTOR_DIM = 2
 [Tseng et al., 2024, arXiv:2406.11235](https://arxiv.org/abs/2406.11235)) with signed
 `int8` byte sums and an exact 6-bit fixed-point integer block scale (`Fix8+Rnd`). Every
 block is tail-biting, guard-free (`WRAP_GUARD_BYTES = 0`), 4-byte-aligned, and supports
-variable rates from 2.0 to 6.0 code bits per weight with zero 3-word paths and zero FP32
+variable rates from 1.0 to 6.0 code bits per weight with zero 3-word paths and zero FP32
 decode arithmetic.
 
 ## Stored tensors
@@ -41,8 +42,9 @@ of `width_r = row_offsets[r + 1] - row_offsets[r]` stored bytes (`B_r = 8 · wid
 needs only the block size `T`, the ConvRot group size, and the logical dtype.
 
 `row_offsets` must be non-negative and non-decreasing, each row width must be a multiple of
-`max(4, T / 16)` in `[T / 4, 3·T / 4]` (constant V=2 step width `step_bits ∈ [4, 12]`, `0.5 bpw`
-granularity at `T ∈ {64, 128, 256}`), and `(in / T) · (row_offsets[out] - row_offsets[0])` must fit
+`max(4, T / 16)` in `[max(4, T / 8), 3·T / 4]` (constant V=2 step width `step_bits ∈ [2, 12]`,
+`0.5 bpw` granularity at `T ∈ {64, 128, 256}`; `step_bits ∈ [4, 12]` for `T = 16`), and
+`(in / T) · (row_offsets[out] - row_offsets[0])` must fit
 within `bitstreams.numel()`; these are caller preconditions (no host readback or synchronization
 at decode time). `ConvRotTrellisTensor.from_hp` encodes both uniform-rate and variable-row
 weights (2-D `[out, in]` and 3-D `[num_slots, out, in]`) directly into this 1-D
@@ -64,22 +66,23 @@ circularly modulo `B` (word-wise `fw1 = (fw0 + 1) % wpb`).
 
 1. **Constant V=2 step width.** Let `num_steps = T / 2`. Every trellis step `t`
    (`0 <= t < num_steps`, producing weights `2t` and `2t + 1`) shifts in the exact same
-   integer width `step_bits = B / num_steps = 16 · bytes / T ∈ [4, 12]` bits (`0.5 bpw`
-   code granularity at `T ∈ {64, 128, 256}`). For example, `T = 256` (`num_steps = 128`)
-   at `2.5` code bpw (`bytes = 80`, `B = 640`) has `step_bits = 5` on every step.
+   integer width `step_bits = B / num_steps = 16 · bytes / T ∈ [2, 12]` bits (`0.5 bpw`
+   code granularity at `T ∈ {64, 128, 256}`; `step_bits ∈ [4, 12]` at `T = 16`). For example,
+   `T = 256` (`num_steps = 128`) at `2.5` code bpw (`bytes = 80`, `B = 640`) has `step_bits = 5`
+   on every step, and `1.0` code bpw (`bytes = 32`, `B = 256`) has `step_bits = 2`.
 2. **Circular 18-bit states.** Step `t`'s 18-bit state `s_t ∈ [0, 2^18 - 1]` is the
    circular little-endian bit window starting at `o_t = step_bits · t` (bits
    `(o_t + b) mod B` for `b = 0..17`, LSB to MSB).
-   - **Single 2-word window across 2.0–6.0 bpw:** For any consecutive pair of states
+   - **Single 2-word window across 1.0–6.0 bpw:** For any consecutive pair of states
      `(s_{2g}, s_{2g+1})` (= 4 weights), `d1 = step_bits <= 12`, so
      `d1 + 18 <= 30 <= 32`. Both states ALWAYS fit inside ONE 32-bit funnel shift
      `win = alignbit(W[(fw0 + 1) % wpb], W[fw0], o_{2g} & 31)` where `fw0 = o_{2g} >> 5`:
      `s_{2g} = win & 0x3FFFF`, `s_{2g+1} = (win >> step_bits) & 0x3FFFF`. There is NO 3-word
      (`needs_w2`) path anywhere in Trellis v4.
-   - **4-state 1-window fast path (`2.0 bpw`):** At `step_bits == 4` (`bytes == 64` at `T = 256`),
-     4 consecutive states (= 8 weights) satisfy `3 · step_bits = 12 <= 14`, so all 4 states
-     extract from ONE 32-bit window (`2` cross-lane shuffles instead of `4`).
-   - **4-state 64-bit window fast path (`2.5–3.0 bpw`):** At `step_bits ∈ {5, 6}` (`bytes ∈ {80, 96}`
+   - **4-state 1-window fast path (`1.0–2.0 bpw`):** At `step_bits ∈ {2, 3, 4}` (`bytes ∈ {32, 48, 64}`
+     at `T = 256`), 4 consecutive states (= 8 weights) satisfy `3 · step_bits <= 12 <= 14`, so all
+     4 states extract from ONE 32-bit window (`2` cross-lane shuffles instead of `4`).
+   - **4-state 64-bit window fast path (`1.0–3.0 bpw`):** At `step_bits ∈ {2..6}` (`bytes ∈ {32..96}`
      at `T = 256`), 4 consecutive states span at most 36 bits from `o_{4t}`, extracting cleanly from
      one 64-bit `(w1:w0)` pair (`2` cross-lane shuffles).
 3. **Parallel 24-bit multiplicative hash.** Each 18-bit state `s_t` emits two signed
@@ -125,7 +128,7 @@ unrounded FP32 weight path).
     `M = 1..4` for `N >= K` projections) and MoE decode/batched (`avg_m <= 8`,
     4-byte-aligned 1-D `slot_offsets`). Uses 2-stage software-prefetched K-block
     pipelining (`unroll_k = 2`), scalar per-row 3-tier dispatch (`block_n = 1`) for
-    `T = 256`: fixed-stride `w128` (`4.0 bpw`), `win64` (`2.0–3.0 bpw`) 4-state fast
+    `T = 256`: fixed-stride `w128` (`4.0 bpw`), `win64` (`1.0–3.0 bpw`) 4-state fast
     paths, and clean 64-bit `b64` loads (`3.5` and `4.5–6.0 bpw`; every `T = 256`
     block width is a multiple of 16 bytes, so `wpb % 4 == 0` is always even with zero
     odd-word wrap or tail-peeling paths).
@@ -135,14 +138,17 @@ unrounded FP32 weight path).
     branches).
 - **NVIDIA SM8x & SM12x (`sm80`–`sm89`, `sm120`–`sm121`) — Verified live on RTX 5090 (`sm120`) and offline on `sm80`/`sm86`/`sm89`/`sm121`:**
   - *Persistent FP16×2 V=2 L=18 Viterbi encoder* ([`_nvidia/gluon_forward.py`](_nvidia/gluon_forward.py)):
-    unified state-major `[2, CAP, PAIRS]` ping-pong kernel with vectorized `u32`/`v2.u32`/`v4.u32`
-    state loads/stores, `i`-outer / `p`-inner decode amortization (`1`, `2`, `4`, `8`, or `12`
-    pairs/CTA selected by batch size), 8-op `dp4a`/`prmt` Fix8+Rnd decode PTX, bit-exact 2-level
-    chunked argmin on SMEM `k >= 9`, 2-state `j` tiling + load-before-decode on L2 `k ∈ {4, 5}`,
-    deterministic tie-breaking fused `fma` argmin and cost-only PTX, and tight
-    `uint8`/`uint16`/`uint32` backpointers — running in SMEM whenever `2 * CAP * PAIRS * 4 <= 96 KiB`
-    (covering `L = 18, k >= 8`, small/medium `k ∈ {5, 6, 7}`, and coarse `L ∈ {10, 12}`) or
-    zero-SMEM persistent L2 otherwise, with zero-sync GPU `m_b` bucket packing.
+    unified SMEM inner-step engine across all `k ∈ [2..12]` (`1.0–6.0 bpw`) with vectorized
+    `u32`/`v2.u32`/`v4.u32` state loads/stores, `i`-outer / `p`-inner decode amortization
+    (`1`, `2`, `4`, `8`, or `16` pairs/CTA selected by batch size), 8-op `dp4a`/`prmt` Fix8+Rnd
+    decode PTX, bit-exact 2-level chunked argmin on pure SMEM `k >= 9`, deterministic
+    tie-breaking fused `fma` argmin and cost-only PTX, and tight backpointers (2-bit packed at
+    `k = 2`, 4-bit at `k ∈ {3, 4}`, `uint16` at `k ∈ {5..8}`, `uint32` at `k >= 9`) — running
+    in pure SMEM whenever `2 * CAP * PAIRS * 4 <= 64 KiB` (covering `L = 18, k >= 8`,
+    small/medium `k ∈ {5, 6, 7}`, and coarse `L ∈ {10, 12}`), or group-parallel SMEM butterfly
+    tiles (`M = 1` warp-local for `k ∈ {5, 6, 7}`; coalesced-gather multi-step `M = 2` for
+    `k = 4`, `M = 3` for `k = 3`, `M = 4` for `k = 2`) with tile-contiguous backpointers and
+    zero-sync GPU `m_b` bucket packing.
   - *Zero-SMEM Gluon `shfl.sync` + `dp4a.s32.s32` W8A8 GEMV*
     ([`_nvidia/gemv_w8a8.py`](_nvidia/gemv_w8a8.py),
     [`ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py`](../../ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py),
@@ -168,7 +174,7 @@ unrounded FP32 weight path).
 | Value | Supported | Why |
 |---|---|---|
 | Block size `T` | Power of two in `{16, 32, 64, 128, 256}` | Matches ConvRot powers of two; eliminates non-pow2 `block_size` subtile/division paths |
-| Code bits per block `B` | Multiples of `8 · max(4, T / 16)` in `[2·T, 6·T]` (`bytes = B / 8`) | Constant `step_bits ∈ [4, 12]` per V=2 step in guard-free 4-byte-aligned blocks (`0.5 bpw` granularity for `T >= 64`) |
+| Code bits per block `B` | Multiples of `8 · max(4, T / 16)` in `[max(32, T), 6·T]` (`bytes = B / 8`) | Constant `step_bits ∈ [2, 12]` (`[4, 12]` at `T = 16`) per V=2 step in guard-free 4-byte-aligned blocks (`0.5 bpw` granularity for `T >= 64`) |
 
 Constant V=2 step width gives `0.5 bpw` rate granularity at `T ∈ {64, 128, 256}` (16-byte
 multiples at `T = 256`, 8-byte multiples at `T = 128`, 4-byte multiples at `T = 64`) and
@@ -186,12 +192,13 @@ the weight in FP32 and encodes each block. `code_bits` specifies the exact paylo
 weight (excluding each block's 1-byte fixed-point scale, which adds `8 / T` bits per weight:
 `+0.03125 bpw` at `T = 256`) as either a uniform scalar or a per-row tensor (`[out]` for 2-D or
 `[num_slots, out]` for 3-D). Every entry must be an exact rung in `supported_code_bits(T)`:
-- `T ∈ {64, 128, 256}`: `(2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0)` (`0.5` steps; on
-  `T = 256`, `bytes_per_block ∈ {64, 80, 96, 112, 128, 144, 160, 176, 192}`, e.g. `4.5` stores
-  144 code bytes with `step_bits = 9`, `4.0` stores 128 code bytes with `step_bits = 8`, and
-  `2.0` stores 64 code bytes with `step_bits = 4`).
-- `T = 32`: `(2.0, 3.0, 4.0, 5.0, 6.0)` (`1.0` steps).
-- `T = 16`: `(2.0, 4.0, 6.0)` (`2.0` steps).
+- `T ∈ {64, 128, 256}`: `(1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0)` (`0.5` steps;
+  on `T = 256`, `bytes_per_block ∈ {32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192}`, e.g.
+  `4.5` stores 144 code bytes with `step_bits = 9`, `4.0` stores 128 code bytes with
+  `step_bits = 8`, `2.0` stores 64 code bytes with `step_bits = 4`, and `1.0` stores 32 code
+  bytes with `step_bits = 2`).
+- `T = 32`: `(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)` (`1.0` steps).
+- `T = 16`: `(2.0, 4.0, 6.0)` (`2.0` steps; floored at `2.0` to preserve 4-byte block alignment).
 
 When `code_bits` varies across rows, rows are packed into memory-bounded rate-grouped chunks,
 encoded concurrently across per-rate CUDA streams (with lockstep per-column GEMMs under

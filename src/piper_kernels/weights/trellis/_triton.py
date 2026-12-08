@@ -3,7 +3,7 @@
 Every 2-weight trellis step decodes independently: its 18-bit state is a circular
 little-endian window inside a guard-free 4-byte-aligned block (``WRAP_GUARD_BYTES == 0``).
 Two consecutive states (4 weights) span at most ``12 + 18 = 30 <= 32`` bits, so a
-single 2-word ``(w0, w1)`` circular load covers the entire 2.0..6.0 bpw range with
+single 2-word ``(w0, w1)`` circular load covers the entire 1.0..6.0 bpw range with
 no third-word path. Each decoded numerator pair ``(n0, n1)`` scales via exact
 fixed-point integer arithmetic ``q = (n * (block_scale & 63) + 128) >> 8`` in
 ``[-126, 125]``.

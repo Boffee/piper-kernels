@@ -59,11 +59,16 @@ def _decode_trellis_to_int8(
 @pytest.mark.parametrize(
     "layout",
     [
+        TrellisLayout(256, 256),
+        TrellisLayout(256, 384),
         TrellisLayout(256, 512),
         TrellisLayout(256, 640),
         TrellisLayout(256, 1152),
+        TrellisLayout(128, 128),
         TrellisLayout(128, 576),
+        TrellisLayout(64, 64),
         TrellisLayout(64, 288),
+        TrellisLayout(32, 32),
         TrellisLayout(16, 32),
         TrellisLayout(16, 96),
     ],
@@ -112,7 +117,7 @@ def _sqnr_db(reference: torch.Tensor, approximation: torch.Tensor) -> float:
 
 @pytest.mark.parametrize(
     ("code_bits", "min_sqnr_db"),
-    [(2.0, 10.5), (2.5, 12.5), (3.5, 18.5), (4.5, 24.5), (5.5, 30.0)],
+    [(1.0, 5.2), (1.5, 8.0), (2.0, 10.5), (2.5, 12.5), (3.5, 18.5), (4.5, 24.5), (5.5, 30.0)],
 )
 @pytest.mark.gpu
 @_nvidia
@@ -279,10 +284,16 @@ def test_from_hp_encodes_large_finite_weights_without_overflow() -> None:
 @pytest.mark.parametrize(
     ("cols", "block_size", "code_bits"),
     [
+        (512, None, 1.0),
+        (512, None, 1.5),
         (512, None, 2.0),
         (512, None, 4.5),
+        (512, 128, 1.5),
         (512, 128, 4.5),
+        (512, 64, 1.0),
         (512, 64, 3.5),
+        (384, None, 1.0),
+        (384, None, 1.5),
         (384, None, 2.0),
         (384, None, 2.5),
         (384, None, 3.0),
@@ -330,9 +341,11 @@ def test_from_hp_explicit_block_size_and_uniform_tensor_code_bits(
         (torch.zeros(2, 256, dtype=torch.float64), 256, 4.5, None, "float64"),
         (torch.zeros(2, 320), 256, 4.5, None, "not divisible by group size 256"),
         (torch.zeros(2, 256), 32, 4.5, None, "group size must be one of"),
-        (torch.zeros(2, 256), 256, 1.5, None, "code_bits for block size 256"),
+        (torch.zeros(2, 256), 256, 0.5, None, "code_bits for block size 256"),
         (torch.zeros(2, 256), 256, 4.3, None, "code_bits for block size 256"),
+        (torch.zeros(2, 256), 256, 1.0, 16, "code_bits for block size 16"),
         (torch.zeros(2, 256), 256, 2.5, 16, "code_bits for block size 16"),
+        (torch.zeros(2, 256), 256, 1.5, 32, "code_bits for block size 32"),
         (torch.zeros(2, 256), 256, 3.5, 32, "code_bits for block size 32"),
         (torch.zeros(2, 320), 64, 4.0, 128, "positive multiple of block_size 128"),
         (torch.zeros(2, 0), 64, 4.0, 64, "positive multiple of block_size 64"),
@@ -651,7 +664,7 @@ def test_from_hp_hessian_validation() -> None:
 
 @pytest.mark.parametrize(
     ("code_bits", "min_gain_db"),
-    [(2.0, 1.5), (2.5, 2.0), (4.0, 2.0)],
+    [(1.0, 0.8), (1.5, 1.2), (2.0, 1.5), (2.5, 2.0), (4.0, 2.0)],
 )
 @pytest.mark.gpu
 @_nvidia
@@ -718,8 +731,11 @@ def test_from_hp_ldlq_variable_rows_mixed_rates() -> None:
     ).cuda()
     factor = TrellisHessian.from_hessian(hessian_cpu, group_size=group_size, device="cuda")
 
-    # Interleaved mixed code_bits across rows, passed on CPU and GPU.
-    rate_list = [2.0 if i % 3 == 0 else (3.5 if i % 3 == 1 else 5.0) for i in range(32)]
+    # Interleaved mixed code_bits across rows (including 1.0 & 1.5 bpw), passed on CPU and GPU.
+    rate_list = [
+        1.0 if i % 4 == 0 else (1.5 if i % 4 == 1 else (3.5 if i % 4 == 2 else 5.0))
+        for i in range(32)
+    ]
     rates_cpu = torch.tensor(rate_list, dtype=torch.float32)
     rates_gpu = rates_cpu.to(device="cuda", dtype=torch.bfloat16)
 
@@ -1064,6 +1080,8 @@ def test_from_hp_ldlq_autograd_and_multichunk() -> None:
 @pytest.mark.parametrize(
     "layout",
     [
+        TrellisLayout(256, 256),
+        TrellisLayout(256, 384),
         TrellisLayout(256, 512),
         TrellisLayout(256, 640),
         TrellisLayout(256, 768),
@@ -1073,8 +1091,11 @@ def test_from_hp_ldlq_autograd_and_multichunk() -> None:
         TrellisLayout(256, 1280),
         TrellisLayout(256, 1408),
         TrellisLayout(256, 1536),
+        TrellisLayout(128, 128),
         TrellisLayout(128, 576),
+        TrellisLayout(64, 64),
         TrellisLayout(64, 288),
+        TrellisLayout(32, 32),
         TrellisLayout(16, 32),
         TrellisLayout(16, 96),
     ],
@@ -1128,8 +1149,8 @@ def test_gpu_pack_states_matches_cpu_and_scatter_layouts(layout: TrellisLayout) 
 
 @pytest.mark.gpu
 @_nvidia
-def test_from_hp_variable_9rates_and_multichunk_parity() -> None:
-    """All 9 rungs concurrently (L2 + SMEM streams) and multi-chunk packing match single-rate."""
+def test_from_hp_variable_all_rates_and_multichunk_parity() -> None:
+    """All 11 rungs concurrently (1.0..6.0 bpw butterfly + SMEM) and multi-chunk parity."""
     rungs = supported_code_bits(256)
     rows, cols = 96, 512
     weight = (

@@ -162,7 +162,7 @@ def validate_row_offsets_values(
     blocks_per_row: int | None = None,
     bitstream_bytes: int | None = None,
 ) -> torch.Tensor:
-    """Validate materialized int64 CPU row offsets against 2-6 bpw bounds and capacity."""
+    """Validate materialized int64 CPU row offsets against layout bpw bounds and capacity."""
     if offsets_cpu.ndim != 1 or offsets_cpu.numel() < 1:
         raise ValueError(
             "ConvRot Trellis row_offsets must be a non-empty 1-D int32 tensor, "

@@ -100,7 +100,7 @@ def trellis_moe_available() -> bool:
 
 
 def trellis_encoder_available() -> bool:
-    """Return whether the default GPU supports GPU Trellis encoding (NVIDIA SM80+, >= 96 KiB)."""
+    """Return whether the default GPU supports GPU Trellis encoding (NVIDIA SM80+, >= 64 KiB)."""
     if not torch.cuda.is_available():
         return False
     target = AcceleratorTarget.from_device(torch.device("cuda"))
@@ -108,7 +108,7 @@ def trellis_encoder_available() -> bool:
         return False
     return (
         torch.cuda.get_device_properties(torch.device("cuda")).shared_memory_per_block_optin
-        >= 96 * 1024 + 128
+        >= 64 * 1024
     )
 
 

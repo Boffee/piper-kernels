@@ -75,6 +75,8 @@ def test_triton_matches_research_encodings(vector: ResearchVector) -> None:
 @pytest.mark.parametrize(
     "layout",
     [
+        TrellisLayout(256, 256),
+        TrellisLayout(256, 384),
         TrellisLayout(256, 512),
         TrellisLayout(256, 640),
         TrellisLayout(256, 768),
@@ -83,9 +85,14 @@ def test_triton_matches_research_encodings(vector: ResearchVector) -> None:
         TrellisLayout(256, 1152),
         TrellisLayout(256, 1408),
         TrellisLayout(256, 1536),
+        TrellisLayout(128, 128),
+        TrellisLayout(128, 192),
         TrellisLayout(128, 320),
         TrellisLayout(128, 576),
+        TrellisLayout(64, 64),
+        TrellisLayout(64, 96),
         TrellisLayout(64, 160),
+        TrellisLayout(32, 32),  # 1 word/block at 1.0 bpw: circular wrap on same word
         TrellisLayout(32, 96),
         TrellisLayout(16, 32),  # 1 word/block: circular wrap on same word
         TrellisLayout(16, 64),  # 2 words/block: every window near wrap
@@ -192,12 +199,12 @@ def _random_variable_storage(
 @pytest.mark.parametrize(
     ("block_size", "widths", "blocks_per_row"),
     [
-        # 39 blocks (% 8 != 0) across guard-free constant-stride row widths (2.0..6.0 bpw)
-        (256, [64, 80, 96, 112, 128, 144, 160, 176, 192, 128, 80, 160, 192], 3),
-        (256, [64, 80, 96, 112, 144, 192, 128, 160], 4),
-        (128, [32, 40, 48, 56, 64, 72, 80, 88, 96], 3),
-        (64, [16, 20, 24, 32, 40, 48], 3),
-        (32, [8, 12, 16, 20, 24, 16], 4),
+        # Guard-free constant-stride row widths spanning the full 1.0..6.0 bpw range
+        (256, [32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 48, 32], 3),
+        (256, [32, 48, 64, 80, 96, 112, 144, 192, 128, 160], 4),
+        (128, [16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96], 3),
+        (64, [8, 12, 16, 20, 24, 32, 40, 48], 3),
+        (32, [4, 8, 12, 16, 20, 24, 4, 16], 4),
         (16, [4, 8, 12, 4, 8, 12, 4, 8, 12], 3),
         (256, [144], 5),
         (256, [], 2),

@@ -47,7 +47,7 @@ def packed32_u24_dot4_2states_4w_int8(
     """Extract 2 consecutive 18-bit V=2 states from ``(w0, w1)`` and pack 4 Fix8+Rnd INT8 weights.
 
     Since ``d1 <= 12`` and ``STATE_BITS == 18``, ``d1 + 18 <= 30 <= 32`` holds across all
-    rates (2..6 bpw) without a third word.
+    rates (1..6 bpw) without a third word.
     """
     zero_u = tl.zeros(w0.shape, dtype=tl.uint32)
     rel0_b = rel0.to(tl.uint32) + zero_u
@@ -121,7 +121,7 @@ def gluon_unpack4_states_18_win64(w0, w1, rel0, d1, d2, d3):
 
 @gluon.jit
 def gluon_unpack2_states_18(w0, w1, rel0, d1):
-    """Unpack 2 consecutive 18-bit states from ``(w0, w1)`` (valid across 2..6 bpw)."""
+    """Unpack 2 consecutive 18-bit states from ``(w0, w1)`` (valid across 1..6 bpw)."""
     return gl.inline_asm_elementwise(
         asm=(
             "v_alignbit_b32 $0, $3, $2, $4;\n\t"

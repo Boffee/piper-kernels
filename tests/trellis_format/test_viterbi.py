@@ -14,6 +14,8 @@ _nvidia = pytest.mark.skipif(
 )
 
 _SPECS: dict[str, tuple[int, int]] = {
+    "k2": (2, 16),
+    "k3": (3, 16),
     "k4": (4, 16),
     "k5": (5, 16),
     "k6": (6, 16),
@@ -23,6 +25,8 @@ _SPECS: dict[str, tuple[int, int]] = {
     "k10": (10, 16),
     "k11": (11, 16),
     "k12": (12, 16),
+    "bs256_k2": (TrellisLayout(256, 256).step_bits, TrellisLayout(256, 256).num_steps),
+    "bs256_k3": (TrellisLayout(256, 384).step_bits, TrellisLayout(256, 384).num_steps),
     "bs256_k5": (TrellisLayout(256, 640).step_bits, TrellisLayout(256, 640).num_steps),
     "bs256_k7": (TrellisLayout(256, 896).step_bits, TrellisLayout(256, 896).num_steps),
     "bs256_k9": (TrellisLayout(256, 1152).step_bits, TrellisLayout(256, 1152).num_steps),
@@ -130,12 +134,14 @@ def test_viterbi_coarse_cost_only_matches_oracle(name: str) -> None:
 @_nvidia
 @pytest.mark.parametrize(
     "step_bits",
-    [4, 5, 6, 7, 8, 9, 10, 11, 12],
+    [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
     ids=[
-        "k4_l2",
-        "k5_l2_p8",
-        "k6_l2",
-        "k7_l2",
+        "k2_bfly",
+        "k3_bfly",
+        "k4_bfly",
+        "k5_bfly_p8",
+        "k6_bfly",
+        "k7_bfly",
         "k8_smem",
         "k9_2lvl",
         "k10_2lvl",
@@ -144,19 +150,22 @@ def test_viterbi_coarse_cost_only_matches_oracle(name: str) -> None:
     ],
 )
 def test_viterbi_large_batch_matches_small_batch(step_bits: int) -> None:
-    """Exercise every wide-CTA (PAIRS=4/8/12), L2 S=2, and 2-level SMEM regime bit-exactly."""
+    """Exercise wide-CTA (PAIRS=4/8/16), SMEM butterfly, and 2-level SMEM regimes bit-exactly."""
     gluon = _gluon()
     if not gluon.supports_device(torch.device("cuda")):
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     gen = torch.Generator(device="cuda").manual_seed(999 + step_bits)
-    # Large enough to hit max_pairs (PAIRS=8 on k=5, PAIRS=12 on k=6..12) on 170-SM SM120.
+    # Large enough to hit max_pairs (P=4 k=2..3, P=8 k=4..8, P=16 k=9..12) on 170-SM SM120.
     large_n = 16384
-    length = 2
+    length = 5 if step_bits <= 4 else 2
     w_base = (torch.randn(16, length, 2, generator=gen, device="cuda") * 2.5 * gluon.FP16_SCALE).to(
         torch.float16
     )
     mb_base = torch.tensor([12, 24, 40, 63], dtype=torch.uint8, device="cuda").repeat(4)
-    ov_base = torch.randint(0, 1 << (18 - step_bits), (16,), generator=gen, device="cuda")
+    cap = 1 << (18 - step_bits)
+    ov_base = torch.randint(0, cap, (16,), generator=gen, device="cuda")
+    ov_base[0] = cap - 1
+    ov_base[1] = cap // 2
     w_big = w_base.repeat(large_n // 16, 1, 1).contiguous()
     mb_big = mb_base.repeat(large_n // 16).contiguous()
     ov_big = ov_base.repeat(large_n // 16).contiguous()
@@ -258,21 +267,23 @@ def test_persistent_forward_scope() -> None:
 
 @pytest.mark.gpu
 @_nvidia
-@pytest.mark.parametrize("step_bits", [4, 5, 6, 7, 8, 9, 10, 11, 12])
+@pytest.mark.parametrize("step_bits", [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
 def test_viterbi_schedule_tiers_match_oracle_bit_exact(step_bits: int) -> None:
-    """Small (P=1), medium (P=2), and standard (P=4 / k=6 P=2) schedules match the oracle."""
+    """Small (P=1), medium (P=2), and standard (P=4) schedules match the oracle bit-exactly."""
     gluon = _gluon()
     if not gluon.supports_device(torch.device("cuda")):
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     gen = torch.Generator(device="cuda").manual_seed(400 + step_bits)
     base_n = 63
-    length = 3
+    length = 5 if step_bits <= 4 else 3
     w_base = (
         torch.randn(base_n, length, 2, generator=gen, device="cuda") * 2.5 * gluon.FP16_SCALE
     ).to(torch.float16)
     # Cover every valid m_b in 1..63 to exercise sparse + multi-CTA bucket scatter.
     mb_base = torch.arange(1, base_n + 1, device="cuda", dtype=torch.uint8)
-    ov_base = torch.randint(0, 1 << (18 - step_bits), (base_n,), generator=gen, device="cuda")
+    cap = 1 << (18 - step_bits)
+    ov_base = torch.randint(0, cap, (base_n,), generator=gen, device="cuda")
+    ov_base[0] = cap - 1
 
     expected = _pytorch_viterbi_v2_fp16(18, step_bits, w_base, mb_base, ov_base, cost_only=False)
     # Exercise real _select_schedule tiers: P=1 (63 rows), P=2 (441 rows), P=4 / >1024 hist (1134).
@@ -286,7 +297,9 @@ def test_viterbi_schedule_tiers_match_oracle_bit_exact(step_bits: int) -> None:
 
 @pytest.mark.gpu
 @_nvidia
-@pytest.mark.parametrize("step_bits", [5, 7, 10], ids=["k5_l2", "k7_smem", "k10_smem"])
+@pytest.mark.parametrize(
+    "step_bits", [2, 3, 5, 7, 10], ids=["k2_bfly", "k3_bfly", "k5_bfly", "k7_smem", "k10_smem"]
+)
 def test_viterbi_multibatch_and_large_hist_match_single_batch(step_bits: int) -> None:
     """Exercise multi-CTA histogram (N>1024) and multi-batch (c0>0) direct row traceback."""
     gluon = _gluon()
@@ -294,14 +307,14 @@ def test_viterbi_multibatch_and_large_hist_match_single_batch(step_bits: int) ->
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     gen = torch.Generator(device="cuda").manual_seed(700 + step_bits)
     n_rows = 1100
-    length = 12
+    length = 11 if step_bits <= 3 else 12
     w_norm_h = (
         torch.randn(n_rows, length, 2, generator=gen, device="cuda") * 2.0 * gluon.FP16_SCALE
     ).to(torch.float16)
     scale_codes = torch.randint(1, 64, (n_rows,), generator=gen, device="cuda", dtype=torch.uint8)
     overlap = torch.randint(0, 1 << (18 - step_bits), (n_rows,), generator=gen, device="cuda")
 
-    threads, pairs, use_l2 = gluon._select_schedule(
+    threads, pairs, m_steps = gluon._select_schedule(
         18, step_bits, n_rows, gluon._num_sms(w_norm_h.device.index or 0)
     )
     for ov in (None, overlap):
@@ -314,7 +327,7 @@ def test_viterbi_multibatch_and_large_hist_match_single_batch(step_bits: int) ->
             step_bits,
             threads,
             pairs,
-            use_l2,
+            m_steps,
             0,
             max_backpointer_bytes=1 << 16,
         )
