@@ -6,6 +6,7 @@ import math
 
 import pytest
 import torch
+import triton
 from _accelerators import rdna4_available, sm8x_available, sm12x_available
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -4828,3 +4829,117 @@ def test_trellis_sparse_tail_opcheck_compile_and_graph() -> None:
                 is_causal=True,
             )
             _assert_sparse_parity(out_g, lse_g, ref_g, rlse_g)
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+def test_trellis_sparse_tail_fused_launch_and_tail_only_pool() -> None:
+    """Verify sparse tail mask fuses into _prep_query_int8_kernel and handles 0 frozen pages."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9890)
+    batch, kv_heads, gqa, head_dim = 2, 2, 4, 128
+    q_heads = kv_heads * gqa
+
+    def _record_launches(fn: object) -> tuple[tuple[torch.Tensor, torch.Tensor], list[str]]:
+        assert callable(fn)
+        launched: list[str] = []
+
+        def _hook(meta: object) -> None:
+            get_fn = getattr(meta, "get", None)
+            data = get_fn() if callable(get_fn) else None
+            if isinstance(data, dict) and "name" in data:
+                launched.append(str(data["name"]))
+
+        triton.knobs.runtime.launch_enter_hook.add(_hook)
+        try:
+            out = fn()
+        finally:
+            triton.knobs.runtime.launch_enter_hook.remove(_hook)
+        return out, launched  # type: ignore[return-value]
+
+    pool = TrellisKVPagePool.empty(
+        4, kv_heads, head_dim, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw, v_raw = _make_structured_kv(
+        4, kv_heads, 64, head_dim, device=dev, dtype=torch.bfloat16, seed=9891
+    )
+    freeze_trellis_kv_pages_(k_raw, v_raw, pool, torch.arange(4, dtype=torch.int32, device=dev))
+    pt = torch.arange(4, dtype=torch.int32, device=dev).unsqueeze(0).expand(batch, -1).contiguous()
+    np = torch.tensor([2, 1], dtype=torch.int32, device=dev)
+    tk = torch.randn((batch, 64, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+    tv = torch.randn((batch, 64, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+    tl = torch.tensor([27, 19], dtype=torch.int32, device=dev)
+
+    with torch.inference_mode():
+        for seq_q in (1, 4):
+            q = _make_peaky_query(k_raw[:2], batch, q_heads, seq_q, seed=9892 + seq_q)
+            bi = (
+                torch.randint(0, 40, (batch, 16), dtype=torch.int32, device=dev)
+                if seq_q == 1
+                else torch.randint(0, 40, (batch, seq_q, 16), dtype=torch.int32, device=dev)
+            )
+            nb = (
+                torch.full((batch,), 12, dtype=torch.int32, device=dev)
+                if seq_q == 1
+                else torch.full((batch, seq_q), 12, dtype=torch.int32, device=dev)
+            )
+            _, launches = _record_launches(
+                lambda q=q, bi=bi, nb=nb: trellis_attention_decode(
+                    q,
+                    pool,
+                    pt,
+                    np,
+                    block_indices=bi,
+                    num_blocks=nb,
+                    tail_key=tk,
+                    tail_value=tv,
+                    tail_len=tl,
+                    is_causal=True,
+                    return_lse=True,
+                )
+            )
+            assert launches[0] == "_prep_query_int8_kernel"
+            assert launches.count("_prep_query_int8_kernel") == 1
+            assert not any("tail_mask" in name for name in launches)
+
+        # Cold-start zero-frozen-pages pool exercises HAS_Q_PREP=False, HAS_TAIL_MASK=True.
+        empty_pool = TrellisKVPagePool.empty(
+            0, kv_heads, head_dim, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
+        )
+        tk_cold = tk.clone()
+        tv_cold = tv.clone()
+        # Poison unselected tail block 1 (tokens 4..7) to prove sparse mask is enforced.
+        tk_cold[:, 4:8] = 20.0
+        tv_cold[:, 4:8] = -40.0
+        q_cold = torch.randn((batch, 4, q_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+        bi_cold = torch.tensor([0, 2, 3, 5], dtype=torch.int32, device=dev)
+        bi_cold = bi_cold.view(1, 1, 4).expand(batch, 4, 4).contiguous()
+        nb_cold = torch.full((batch, 4), 4, dtype=torch.int32, device=dev)
+        np_cold = torch.zeros((batch,), dtype=torch.int32, device=dev)
+        (out_cold, lse_cold), cold_launches = _record_launches(
+            lambda: trellis_attention_decode(
+                q_cold,
+                empty_pool,
+                num_pages=np_cold,
+                block_indices=bi_cold,
+                num_blocks=nb_cold,
+                tail_key=tk_cold,
+                tail_value=tv_cold,
+                tail_len=tl,
+                is_causal=True,
+                return_lse=True,
+            )
+        )
+        assert cold_launches[0] == "_prep_query_int8_kernel"
+        ref_cold, rlse_cold = trellis_kv_attention_reference(
+            q_cold,
+            empty_pool,
+            num_pages=np_cold,
+            block_indices=bi_cold,
+            num_blocks=nb_cold,
+            tail_key=tk_cold,
+            tail_value=tv_cold,
+            tail_len=tl,
+            is_causal=True,
+        )
+        _assert_sparse_parity(out_cold, lse_cold, ref_cold, rlse_cold)

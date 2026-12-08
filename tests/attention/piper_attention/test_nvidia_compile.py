@@ -611,46 +611,9 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
             assert compiled.asm["cubin"]
             assert spills == 0
 
-    if head_dim == 128:
-        tail_mask_sig = {
-            "num_pages_ptr": "*i32",
-            "bt_ptr": "*i32",
-            "nb_ptr": "*i32",
-            "out_mask_ptr": "*i32",
-            "bt_sb": "i64",
-            "bt_sh": "i64",
-            "bt_sq": "i64",
-            "nb_sb": "i64",
-            "nb_sq": "i64",
-            "out_sb": "i64",
-            "out_sh": "i64",
-            "out_sq": "i64",
-            "seq_q": "i32",
-            "max_pages": "i32",
-            "max_blocks": "i32",
-        }
-        for spq, sph in ((False, False), (True, False), (True, True)):
-            compiled_tm, spills_tm = compile_with_spill_stores(
-                ASTSource(
-                    _trellis_triton._build_sparse_tail_mask_kernel,
-                    tail_mask_sig,
-                    constexprs={
-                        "H_KV": 4,
-                        "SPARSE_PER_HEAD": sph,
-                        "SPARSE_PER_QUERY": spq,
-                        "BLKS4_PER_PAGE": 16,
-                    },
-                    attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
-                ),
-                target=target,
-                options={"num_warps": 1},
-            )
-            assert compiled_tm.asm["cubin"]
-            assert spills_tm == 0
-
     pdl = architecture >= 100
 
-    # Query signed-RHT + INT8 prep (with SM12x PDL launch_dependents).
+    # Unified query signed-RHT + INT8 prep and sparse live-tail mask packing (with SM12x PDL).
     prep_q_sig = {
         "q_ptr": "*bf16",
         "q_int8_ptr": "*i8",
@@ -663,29 +626,60 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         "seq_q": "i32",
         "M_pad": "i32",
         "sm_scale": "fp32",
+        "q_prep_ctas": "i64",
+        "num_pages_ptr": "*i32",
+        "bt_ptr": "*i32",
+        "nb_ptr": "*i32",
+        "tail_mask_ptr": "*i32",
+        "bt_sb": "i64",
+        "bt_sh": "i64",
+        "bt_sq": "i64",
+        "nb_sb": "i64",
+        "nb_sq": "i64",
+        "max_pages": "i32",
+        "max_blocks": "i32",
+        "tail_mask_words": "i32",
     }
-    compiled_pq, spills_pq = compile_with_spill_stores(
-        ASTSource(
-            _trellis_triton._prep_query_int8_kernel,
-            prep_q_sig,
-            constexprs={
-                "GQA": 8,
-                "PACK_GQA": True,
-                "D": head_dim,
-                "PACK_PER_QUERY": False,
-                "M_PAD_PER_Q": 1,
-                "FROZEN_GROUP_Q": 1,
-                "PDL_LAUNCH_DEPENDENTS": pdl,
-                "PDL_MAX_GRID_X": 256,
-            },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(3)},
-        ),
-        target=target,
-        options={"num_warps": 1},
+    prep_q_attrs = {(idx,): [["tt.divisibility", 16]] for idx in (0, 1, 2, 12, 13, 14, 15)}
+    prep_q_modes = (
+        [
+            (True, False, False, False),
+            (True, True, False, False),
+            (True, True, True, False),
+            (True, True, True, True),
+            (False, True, True, True),
+        ]
+        if head_dim == 128
+        else [(True, False, False, False), (True, True, True, True)]
     )
-    assert compiled_pq.asm["cubin"]
-    assert spills_pq == 0
-    assert ("griddepcontrol.launch_dependents" in compiled_pq.asm["ptx"]) == pdl
+    for has_q, has_tm, spq, sph in prep_q_modes:
+        compiled_pq, spills_pq = compile_with_spill_stores(
+            ASTSource(
+                _trellis_triton._prep_query_int8_kernel,
+                prep_q_sig,
+                constexprs={
+                    "GQA": 8,
+                    "PACK_GQA": True,
+                    "D": head_dim,
+                    "PACK_PER_QUERY": False,
+                    "M_PAD_PER_Q": 1,
+                    "FROZEN_GROUP_Q": 1,
+                    "PDL_LAUNCH_DEPENDENTS": pdl and has_q,
+                    "PDL_MAX_GRID_X": 256,
+                    "HAS_Q_PREP": has_q,
+                    "HAS_TAIL_MASK": has_tm,
+                    "SPARSE_PER_HEAD": sph,
+                    "SPARSE_PER_QUERY": spq,
+                    "BLKS4_PER_PAGE": 16,
+                },
+                attrs=prep_q_attrs,
+            ),
+            target=target,
+            options={"num_warps": 1},
+        )
+        assert compiled_pq.asm["cubin"]
+        assert spills_pq == 0
+        assert ("griddepcontrol.launch_dependents" in compiled_pq.asm["ptx"]) == (pdl and has_q)
 
     # Parallel-S Stage-1 Split-KV reduction.
     stage1_sig = {
