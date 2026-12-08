@@ -25,32 +25,25 @@ def select_gdn_recurrent_schedule(
     *,
     d_v: int = 0,
     has_rms_norm: bool = False,
-    has_conv: bool = False,
+    conv_general: bool = False,
 ) -> GdnRecurrentSchedule:
     """Return zero-spill RDNA4 launch parameters for ``gdn_recurrent_kernel``."""
-    del target
+    del target, conv_general
     if has_rms_norm and block_k <= 128 and 0 < d_v <= 128:
         # Hold the full head in one workgroup so per-head RMSNorm + gate runs in-register
-        # without an extra launch; 8 wave32s keep [128, 128] fused conv + GDN + RMSNorm
-        # zero-spill (~175 VGPRs), while 16 wave32s cover the non-conv pending-replay path.
+        # without an extra launch (0 spills across non-conv, pending-replay, and fused conv1d).
         full_v = max(16, next_pow2(d_v))
         if block_k <= 64:
             num_warps = 8 if full_v > 64 else (4 if full_v > 32 else 2)
-        elif has_conv:
-            num_warps = 8
         else:
             num_warps = 16 if full_v > 64 else 8
         return GdnRecurrentSchedule(block_v=full_v, num_warps=num_warps, lds_only_fences=True)
     if block_k <= 64:
         return GdnRecurrentSchedule(block_v=32, num_warps=2, lds_only_fences=True)
     if block_k <= 128:
-        # 64-wide FP32 V tiles (256B coalesced) maximize GDDR6 streaming at B=1..16;
-        # 4 wave32s with fused conv1d keep unrolled 4-tap conv + [128, 64] state zero-spill
-        # (~139 VGPRs), while 8 wave32s keep the non-conv pending-replay path zero-spill.
-        return GdnRecurrentSchedule(
-            block_v=64, num_warps=4 if has_conv else 8, lds_only_fences=True
-        )
-    return GdnRecurrentSchedule(block_v=16 if has_conv else 32, num_warps=8, lds_only_fences=True)
+        # 64-wide FP32 V tiles (256B coalesced) maximize GDDR6 streaming at B=1..16.
+        return GdnRecurrentSchedule(block_v=64, num_warps=8, lds_only_fences=True)
+    return GdnRecurrentSchedule(block_v=32, num_warps=8, lds_only_fences=True)
 
 
 def select_gdn_chunk_schedule(
