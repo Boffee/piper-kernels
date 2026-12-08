@@ -9,8 +9,7 @@
 from __future__ import annotations
 
 from .compress import (
-    _compress_and_update_small_kernel,
-    _compress_blocks_parallel_kernel,
+    _compress_keys_kernel,
     _finalize_tail_and_counts_kernel,
 )
 from .radix import (
@@ -29,8 +28,7 @@ from .score import (
 )
 
 __all__ = [
-    "_compress_and_update_small_kernel",
-    "_compress_blocks_parallel_kernel",
+    "_compress_keys_kernel",
     "_finalize_tail_and_counts_kernel",
     "_sparse_indexer_quantize_q_int8_kernel",
     "_sparse_indexer_radix_1cta_kernel",

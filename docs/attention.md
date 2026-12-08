@@ -397,8 +397,11 @@ Key contracts:
   `[1 or batch, seq_len, rope_dim]` for even `rope_dim <= head_dim`), maintaining the
   `0..k_group - 1` open-group tail and group-start `(cos, sin)` in `cache`. For
   speculative MTP verification, pass `commit=False` to write speculative completed blocks
-  without mutating `cache.num_tokens` or `cache.tail_*`, then follow up with
-  `valid_tokens=accepted_counts` and `commit=True` (zero host readbacks).
+  in a single launch without mutating `cache.num_tokens` or `cache.tail_*`, then follow up
+  with `valid_tokens=accepted_counts` and `commit=True` (zero host readbacks). Runners
+  using `TrellisKVPagePool` whose live BF16 tail attends all uncommitted tokens densely
+  (bounding `sparse_indexer_topk` to `frozen_blocks`) can skip calling
+  `update_sparse_indexer_keys_` during verify and call it once on commit.
 - **Optional symmetric per-block INT8 cache (`dtype=torch.int8`):** Passing
   `dtype=torch.int8` to `SparseIndexerKeyCache.empty` (with optional floating-point
   `tail_dtype`, defaulting to `bfloat16`) or wrapping `int8` `pooled_keys` alongside

@@ -16,8 +16,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from ._amd import policy as _amd_policy
 from ._nvidia import policy as _nvidia_policy
 from .kernels import (
-    _compress_and_update_small_kernel,
-    _compress_blocks_parallel_kernel,
+    _compress_keys_kernel,
     _finalize_tail_and_counts_kernel,
     _sparse_indexer_quantize_q_int8_kernel,
     _sparse_indexer_radix_1cta_kernel,
@@ -39,6 +38,11 @@ from .policy import (
 # Cap transient uint32 score workspace to 64 MiB (16M uint32 entries) so 1M-context prefill
 # saturates all CUs/SMs (Q_chunk=64 at 262K blocks) while staying inside L2/Infinity Cache.
 _MAX_SCORE_WORKSPACE_BYTES = 64 * 1024 * 1024
+
+# Keep small decode/MTP commit updates on the single-launch fused kernel instead of paying a
+# second finalize launch (covers S<=8 for k_group=4 and S<=2 for k_group=1; above 2 blocks,
+# parallel block compression + finalize wins even on small batches).
+_SMALL_COMMIT_MAX_NEW_BLOCKS = 2
 
 
 @lru_cache(maxsize=16)
@@ -567,10 +571,7 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
     is_int8 = pooled_keys.dtype is torch.int8
 
     d_rope = int(cos.shape[-1]) if has_rope and cos is not None else 0
-    has_pass = has_rope and d_rope < d_idx
     block_d = max(16, next_power_of_2(d_idx))
-    half_rope_pad = max(16, next_power_of_2(d_rope // 2)) if has_rope else 16
-    pass_pad = max(16, next_power_of_2(d_idx - d_rope)) if has_pass else 16
 
     tk_buf = tail_keys if has_tail and tail_keys is not None else raw_keys
     stride_tkb = tail_keys.stride(0) if has_tail and tail_keys is not None else 0
@@ -593,100 +594,67 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
     nw_buf = norm_weight if has_norm and norm_weight is not None else raw_keys
     vt_buf = valid_tokens if has_valid and valid_tokens is not None else num_tokens
 
-    use_small = not isinstance(seq_len, torch.SymInt) and seq_len <= k_group
+    # Upper bound on newly completed blocks (worst case: tail_len = k_group - 1).
+    # Under Dynamo, SymNodeVariable reports isinstance(..., torch.SymInt) == False, so gate
+    # concrete-only small-commit dispatch and sym_max on torch.compiler.is_compiling() too.
+    is_symbolic_seq = torch.compiler.is_compiling() or isinstance(seq_len, torch.SymInt)
+    raw_max_new_blocks = (seq_len + k_group - 1) // k_group
+    max_new_blocks = (
+        torch.sym_max(1, raw_max_new_blocks) if is_symbolic_seq else max(1, raw_max_new_blocks)
+    )
+    # Non-commit updates never touch tail/num_tokens, so the parallel kernel writes
+    # out_num_blocks from g_idx==0 and finishes in a single launch for any seq_len.
+    # Small commit updates fuse block compression + tail commit into one launch to avoid the
+    # 2-kernel cliff on M=2..8 speculative/small-batch decode commits.
+    use_small_commit = (
+        commit and not is_symbolic_seq and max_new_blocks <= _SMALL_COMMIT_MAX_NEW_BLOCKS
+    )
+    compress_grid = (1, batch) if use_small_commit else (max_new_blocks, batch)
     with device_context(device):
-        if use_small:
-            _compress_and_update_small_kernel[(batch,)](
-                raw_keys,
-                tk_buf,
-                pooled_keys,
-                ks_buf,
-                c_buf,
-                s_buf,
-                tc_buf,
-                ts_buf,
-                nw_buf,
-                num_tokens,
-                vt_buf,
-                out_num_blocks,
-                raw_keys.stride(0),
-                raw_keys.stride(1),
-                stride_tkb,
-                stride_tks,
-                pooled_keys.stride(0),
-                pooled_keys.stride(1),
-                stride_ksb,
-                stride_cb,
-                stride_cs,
-                stride_sb,
-                stride_ss,
-                stride_tcb,
-                stride_tsb,
-                seq_len,
-                max_blocks,
-                k_group,
-                d_idx,
-                d_rope,
-                norm_eps,
-                norm_weight_offset,
-                HAS_TAIL=has_tail,
-                HAS_NORM=has_norm,
-                HAS_ROPE=has_rope,
-                HAS_PASS=has_pass,
-                HAS_VALID_TOKENS=has_valid,
-                COMMIT=commit,
-                QUANTIZE_INT8=is_int8,
-                BLOCK_D=block_d,
-                HALF_ROPE_PAD=half_rope_pad,
-                PASS_PAD=pass_pad,
-                num_warps=4,
-            )
-        else:
-            # Upper bound on newly completed blocks (worst case: tail_len = k_group - 1).
-            max_new_blocks = max(1, (seq_len + k_group - 1) // k_group)
-            _compress_blocks_parallel_kernel[(max_new_blocks, batch)](
-                raw_keys,
-                tk_buf,
-                pooled_keys,
-                ks_buf,
-                c_buf,
-                s_buf,
-                tc_buf,
-                ts_buf,
-                nw_buf,
-                num_tokens,
-                vt_buf,
-                raw_keys.stride(0),
-                raw_keys.stride(1),
-                stride_tkb,
-                stride_tks,
-                pooled_keys.stride(0),
-                pooled_keys.stride(1),
-                stride_ksb,
-                stride_cb,
-                stride_cs,
-                stride_sb,
-                stride_ss,
-                stride_tcb,
-                stride_tsb,
-                seq_len,
-                max_blocks,
-                k_group,
-                d_idx,
-                d_rope,
-                norm_eps,
-                norm_weight_offset,
-                HAS_TAIL=has_tail,
-                HAS_NORM=has_norm,
-                HAS_ROPE=has_rope,
-                HAS_PASS=has_pass,
-                HAS_VALID_TOKENS=has_valid,
-                QUANTIZE_INT8=is_int8,
-                BLOCK_D=block_d,
-                HALF_ROPE_PAD=half_rope_pad,
-                PASS_PAD=pass_pad,
-                num_warps=4,
-            )
+        _compress_keys_kernel[compress_grid](
+            raw_keys,
+            tk_buf,
+            pooled_keys,
+            ks_buf,
+            c_buf,
+            s_buf,
+            tc_buf,
+            ts_buf,
+            nw_buf,
+            num_tokens,
+            vt_buf,
+            out_num_blocks,
+            raw_keys.stride(0),
+            raw_keys.stride(1),
+            stride_tkb,
+            stride_tks,
+            pooled_keys.stride(0),
+            pooled_keys.stride(1),
+            stride_ksb,
+            stride_cb,
+            stride_cs,
+            stride_sb,
+            stride_ss,
+            stride_tcb,
+            stride_tsb,
+            seq_len,
+            max_blocks,
+            k_group,
+            d_idx,
+            d_rope,
+            norm_eps,
+            norm_weight_offset,
+            HAS_TAIL=has_tail,
+            HAS_NORM=has_norm,
+            HAS_ROPE=has_rope,
+            HAS_VALID_TOKENS=has_valid,
+            FUSED_COMMIT=use_small_commit,
+            WRITE_OUT_NUM_BLOCKS=not commit,
+            QUANTIZE_INT8=is_int8,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        if commit and not use_small_commit:
             _finalize_tail_and_counts_kernel[(batch,)](
                 raw_keys,
                 tk_buf,
@@ -715,7 +683,6 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
                 HAS_TAIL=has_tail,
                 HAS_ROPE=has_rope,
                 HAS_VALID_TOKENS=has_valid,
-                COMMIT=commit,
                 BLOCK_D=block_d,
                 num_warps=4,
             )
