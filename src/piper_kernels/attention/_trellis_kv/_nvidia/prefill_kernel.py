@@ -106,6 +106,7 @@ def _trellis_prefill_m1_nvidia_kernel(
     SPARSE_GROUP_Q: gl.constexpr = 1,
     IS_FALLBACK_M0: gl.constexpr = False,
     FALLBACK_M_PAD: gl.constexpr = 1,
+    HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
     """MODE 1 cooperative 64-token kernel with producer V-transpose, ``ldmatrix.x4``, fused PV."""
     _ = (union_cnt_ptr, n_union_groups, IS_FALLBACK_M0, FALLBACK_M_PAD)
@@ -221,7 +222,12 @@ def _trellis_prefill_m1_nvidia_kernel(
         pt_sb, bt_s0, bt_s1, bt_sq,
         IS_SPARSE_BLK4, SPARSE_PER_HEAD, SPARSE_PER_QUERY, HAS_UNION_MASK, MASK_WORDS,
     )  # fmt: skip
-    tbl = (active_items, num_pool_pages, max_pages, pt_row, pt_sp, bt_row, um_row)
+    eff_max_pages = (
+        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
+        if (IS_SPARSE_BLK4 and HAS_FROZEN_PAGE_CAP)
+        else max_pages
+    )
+    tbl = (active_items, num_pool_pages, eff_max_pages, pt_row, pt_sp, bt_row, um_row)
     kv_ptrs = (
         k_scale_ptr, v_scale_ptr, k_bs_ptr, v_bs_ptr,
         k_sc_s0, v_sc_s0, k_bs_s0, v_bs_s0,

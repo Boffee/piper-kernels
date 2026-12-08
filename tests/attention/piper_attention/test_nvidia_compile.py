@@ -503,6 +503,7 @@ def test_trellis_kv_nvidia_decode_zero_spills(
         "SPARSE_GROUP_Q": 1,
         "IS_FALLBACK_M0": False,
         "FALLBACK_M_PAD": 1,
+        "HAS_FROZEN_PAGE_CAP": sparse,
     }
     if sched.mode == 0:
         pdl_m0 = architecture >= 100
@@ -570,32 +571,97 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         "sm_scale": "fp32",
         "tail_left": "i64",
         "tail_right": "i64",
+        "tail_mask_ptr": "*i32",
+        "tm_sb": "i64",
+        "tm_sh": "i64",
+        "tm_sq": "i64",
+        "mask_words": "i32",
     }
     tail_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
     for m_real in (8, 64, 256):
         sched = _trellis_nvidia.policy.select_decode_schedule(
             acc_target, head_dim=head_dim, m_real=m_real
         )
-        compiled, spills = compile_with_spill_stores(
-            ASTSource(
-                _trellis_triton._live_tail_attn_kernel,
-                tail_sig,
-                constexprs={
-                    "GQA": 4,
-                    "PACK_GQA": m_real < 64,
-                    "HAS_LEFT": True,
-                    "HAS_RIGHT": True,
-                    "BLOCK_M": sched.tail_block_m,
-                    "BLOCK_N": sched.tail_block_n,
-                    "D": head_dim,
-                },
-                attrs=tail_attrs,
-            ),
-            target=target,
-            options={"num_warps": sched.tail_num_warps, "num_stages": sched.tail_num_stages},
-        )
-        assert compiled.asm["cubin"]
-        assert spills == 0
+        for sparse_tail, sparse_pq, single_word in (
+            (False, False, False),
+            (True, False, True),
+            (True, True, True),
+            (True, False, False),
+            (True, True, False),
+        ):
+            t_stg = 1 if (sparse_tail and not single_word) else sched.tail_num_stages
+            t_nw = (
+                max(sched.tail_num_warps, 8)
+                if (
+                    sparse_tail
+                    and (not single_word)
+                    and sparse_pq
+                    and (head_dim == 256)
+                    and (sched.tail_block_m == 16)
+                )
+                else sched.tail_num_warps
+            )
+            compiled, spills = compile_with_spill_stores(
+                ASTSource(
+                    _trellis_triton._live_tail_attn_kernel,
+                    tail_sig,
+                    constexprs={
+                        "GQA": 4,
+                        "PACK_GQA": m_real < 64,
+                        "HAS_LEFT": True,
+                        "HAS_RIGHT": True,
+                        "BLOCK_M": sched.tail_block_m,
+                        "BLOCK_N": sched.tail_block_n,
+                        "D": head_dim,
+                        "SPARSE_TAIL": sparse_tail,
+                        "SPARSE_PER_HEAD": sparse_tail,
+                        "SPARSE_PER_QUERY": sparse_pq,
+                        "SINGLE_MASK_WORD": single_word,
+                    },
+                    attrs=tail_attrs,
+                ),
+                target=target,
+                options={"num_warps": t_nw, "num_stages": t_stg},
+            )
+            assert compiled.asm["cubin"]
+            assert spills == 0
+
+    if head_dim == 128:
+        tail_mask_sig = {
+            "num_pages_ptr": "*i32",
+            "bt_ptr": "*i32",
+            "nb_ptr": "*i32",
+            "out_mask_ptr": "*i32",
+            "bt_sb": "i64",
+            "bt_sh": "i64",
+            "bt_sq": "i64",
+            "nb_sb": "i64",
+            "nb_sq": "i64",
+            "out_sb": "i64",
+            "out_sh": "i64",
+            "out_sq": "i64",
+            "seq_q": "i32",
+            "max_pages": "i32",
+            "max_blocks": "i32",
+        }
+        for spq, sph in ((False, False), (True, False), (True, True)):
+            compiled_tm, spills_tm = compile_with_spill_stores(
+                ASTSource(
+                    _trellis_triton._build_sparse_tail_mask_kernel,
+                    tail_mask_sig,
+                    constexprs={
+                        "H_KV": 4,
+                        "SPARSE_PER_HEAD": sph,
+                        "SPARSE_PER_QUERY": spq,
+                        "BLKS4_PER_PAGE": 16,
+                    },
+                    attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
+                ),
+                target=target,
+                options={"num_warps": 4},
+            )
+            assert compiled_tm.asm["cubin"]
+            assert spills_tm == 0
 
     pdl = architecture >= 100
 
@@ -949,6 +1015,8 @@ _TRELLIS_KV_UNION_SIG: dict[str, str] = {
     "win_left": "i64",
     "win_right": "i64",
     "q_offset_scalar": "i64",
+    "num_pages_ptr": "*i32",
+    "max_pages": "i32",
 }
 
 
@@ -989,6 +1057,8 @@ def test_trellis_kv_nvidia_sparse_union_and_fallback_zero_spills(architecture: i
                     "HAS_Q_OFFSETS": has_win,
                     "HAS_WIN_LEFT": has_win,
                     "HAS_WIN_RIGHT": has_win,
+                    "BLKS4_PER_PAGE": 16,
+                    "HAS_FROZEN_PAGE_CAP": has_win,
                 },
                 attrs=union_attrs,
             ),
@@ -1021,6 +1091,8 @@ def test_trellis_kv_nvidia_sparse_union_and_fallback_zero_spills(architecture: i
                     "HAS_WIN_LEFT": has_win,
                     "HAS_WIN_RIGHT": has_win,
                     "NUM_WARPS": _trellis_nvidia.policy.NVIDIA_SPARSE_UNION_HASH_WARPS,
+                    "BLKS4_PER_PAGE": 16,
+                    "HAS_FROZEN_PAGE_CAP": has_win,
                 },
                 attrs=union_attrs,
             ),
@@ -1081,6 +1153,7 @@ def test_trellis_kv_nvidia_sparse_union_and_fallback_zero_spills(architecture: i
             "SPARSE_GROUP_Q": gq,
             "IS_FALLBACK_M0": is_fb,
             "FALLBACK_M_PAD": fb_mpad,
+            "HAS_FROZEN_PAGE_CAP": True,
         }
         if sched.mode == 0:
             consts["PDL_WAIT"] = False
@@ -1118,6 +1191,8 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(architecture
                     "HAS_WIN_LEFT": True,
                     "HAS_WIN_RIGHT": True,
                     "NUM_WARPS": _trellis_nvidia.policy.NVIDIA_SPARSE_UNION_HASH_WARPS,
+                    "BLKS4_PER_PAGE": 16,
+                    "HAS_FROZEN_PAGE_CAP": True,
                 },
                 attrs=union_attrs,
             ),
@@ -1168,6 +1243,7 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(architecture
                     "SPARSE_GROUP_Q": 32,
                     "IS_FALLBACK_M0": False,
                     "FALLBACK_M_PAD": 1,
+                    "HAS_FROZEN_PAGE_CAP": True,
                 },
                 attrs=attrs,
             ),
@@ -1237,6 +1313,7 @@ def test_trellis_kv_nvidia_d256_qwen4_prefill_zero_spills(architecture: int, bpw
             "SPARSE_GROUP_Q": group_q,
             "IS_FALLBACK_M0": False,
             "FALLBACK_M_PAD": 1,
+            "HAS_FROZEN_PAGE_CAP": is_sparse,
         }
         compiled, spills = compile_with_spill_stores(
             GluonASTSource(kern, _TRELLIS_KV_DECODE_SIG, constexprs=consts, attrs=attrs),

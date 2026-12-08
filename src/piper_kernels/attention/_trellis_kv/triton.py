@@ -293,6 +293,89 @@ def _prep_query_int8_kernel(
 
 
 @triton.jit
+def _or_u32(a, b):
+    """Associative bitwise OR reduction helper for sparse-tail block bitmasks."""
+    return a | b
+
+
+@triton.jit
+def _build_sparse_tail_mask_kernel(
+    num_pages_ptr,  # [B] int32
+    bt_ptr,  # [B, (seq_q,) (Hkv,) max_blocks] int32
+    nb_ptr,  # [B, (seq_q,)] int32
+    out_mask_ptr,  # [B, (seq_q,) (Hkv,) mask_words] int32 (uint32 bitmask of selected tail blocks)
+    bt_sb,
+    bt_sh,
+    bt_sq,
+    nb_sb,
+    nb_sq,
+    out_sb,
+    out_sh,
+    out_sq,
+    seq_q,
+    max_pages,
+    max_blocks,
+    H_KV: tl.constexpr,
+    SPARSE_PER_HEAD: tl.constexpr,
+    SPARSE_PER_QUERY: tl.constexpr,
+    BLKS4_PER_PAGE: tl.constexpr,
+):
+    """Pack per-row selected live-tail 4-token block membership into 32-block uint32 bitmasks."""
+    w_idx = tl.program_id(0).to(tl.int64)
+    row_id = tl.program_id(1).to(tl.int64)
+
+    rem = row_id
+    if SPARSE_PER_HEAD:
+        h_kv = rem % H_KV
+        rem = rem // H_KV
+    else:
+        h_kv = tl.zeros((), dtype=tl.int64)
+    if SPARSE_PER_QUERY:
+        q_idx = rem % seq_q
+        b = rem // seq_q
+    else:
+        q_idx = tl.zeros((), dtype=tl.int64)
+        b = rem
+
+    active_pages = tl.maximum(0, tl.minimum(tl.load(num_pages_ptr + b).to(tl.int32), max_pages))
+    word_blk_start = active_pages.to(tl.int64) * BLKS4_PER_PAGE + w_idx * 32
+    nb_off = b * nb_sb + (q_idx * nb_sq if SPARSE_PER_QUERY else 0)
+    active_blks = tl.maximum(0, tl.minimum(tl.load(nb_ptr + nb_off).to(tl.int32), max_blocks))
+
+    SCAN_BLK: tl.constexpr = 256
+    scan_lim = tl.where(word_blk_start <= 0x7FFFFFFF, active_blks, 0)
+    t0_u32 = word_blk_start.to(tl.uint32)
+    bt_base = (
+        bt_ptr
+        + b * bt_sb
+        + (q_idx * bt_sq if SPARSE_PER_QUERY else 0)
+        + (h_kv * bt_sh if SPARSE_PER_HEAD else 0)
+    )
+    word_mask = tl.zeros((), dtype=tl.uint32)
+    for s_base in range(0, scan_lim, SCAN_BLK):
+        s_offs = s_base + tl.arange(0, SCAN_BLK)
+        s_ok = s_offs < active_blks
+        blk_val = tl.load(bt_base + s_offs.to(tl.int64), mask=s_ok, other=-1).to(tl.int32)
+        rel_u32 = blk_val.to(tl.uint32) - t0_u32
+        in_word = s_ok & (blk_val >= 0) & (rel_u32 < 32)
+        safe_rel = tl.where(in_word, rel_u32, 0)
+        bit = tl.where(
+            in_word,
+            tl.full((SCAN_BLK,), 1, dtype=tl.uint32) << safe_rel,
+            tl.zeros((SCAN_BLK,), dtype=tl.uint32),
+        )
+        word_mask = word_mask | tl.reduce(bit, axis=0, combine_fn=_or_u32)
+
+    out_off = (
+        b * out_sb
+        + (q_idx * out_sq if SPARSE_PER_QUERY else 0)
+        + (h_kv * out_sh if SPARSE_PER_HEAD else 0)
+        + w_idx
+    )
+    tl.store(out_mask_ptr + out_off, word_mask.to(tl.int32))
+
+
+@triton.jit
 def _live_tail_attn_kernel(
     q_ptr,  # [B, seq_q, Hq, D] fp16/bf16
     tk_ptr,  # [B, tail_cap, Hkv, D] fp16/bf16
@@ -317,6 +400,11 @@ def _live_tail_attn_kernel(
     sm_scale,
     tail_left,
     tail_right,
+    tail_mask_ptr,  # [B, (seq_q,) (Hkv,) mask_words] int32 (used when SPARSE_TAIL)
+    tm_sb,
+    tm_sh,
+    tm_sq,
+    mask_words,
     GQA: tl.constexpr,
     PACK_GQA: tl.constexpr,
     HAS_LEFT: tl.constexpr,
@@ -324,8 +412,12 @@ def _live_tail_attn_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     D: tl.constexpr,
+    SPARSE_TAIL: tl.constexpr = False,
+    SPARSE_PER_HEAD: tl.constexpr = False,
+    SPARSE_PER_QUERY: tl.constexpr = False,
+    SINGLE_MASK_WORD: tl.constexpr = False,
 ):
-    """Direct BF16/FP16 FlashAttention over live unfrozen tail with causal and window bounds."""
+    """Direct BF16/FP16 FlashAttention over live unfrozen tail with causal/window/sparse bounds."""
     m_block = tl.program_id(0).to(tl.int64)
     bh_eff = tl.program_id(1).to(tl.int64)
     split_id = tl.program_id(2).to(tl.int64)
@@ -371,14 +463,18 @@ def _live_tail_attn_kernel(
     if HAS_LEFT:
         eff_left = tl.minimum(zero64 + tail_left, window_span)
         cta_lo = tl.maximum(0, active_tail64 - seq_q64 + min_q_in_blk - eff_left)
-        k_lo = active_tail64 - seq_q64 + q_idx64 - eff_left
+        k_lo = tl.maximum(
+            -1, tl.minimum(active_tail64 - seq_q64 + q_idx64 - eff_left, active_tail64)
+        ).to(tl.int32)
     else:
         cta_lo = zero64
 
     if HAS_RIGHT:
         eff_right = tl.minimum(zero64 + tail_right, window_span)
         cta_hi = tl.minimum(active_tail64 - 1, active_tail64 - seq_q64 + max_q_in_blk + eff_right)
-        k_hi = active_tail64 - seq_q64 + q_idx64 + eff_right
+        k_hi = tl.maximum(
+            -1, tl.minimum(active_tail64 - seq_q64 + q_idx64 + eff_right, active_tail64)
+        ).to(tl.int32)
     else:
         cta_hi = active_tail64 - 1
 
@@ -391,6 +487,20 @@ def _live_tail_attn_kernel(
 
     tk_base = tk_ptr + b * tk_sb + h_kv * tk_sh
     tv_base = tv_ptr + b * tv_sb + h_kv * tv_sh
+
+    if SPARSE_TAIL:
+        TILE_BLKS: tl.constexpr = BLOCK_N // 4
+        tl.static_assert(TILE_BLKS <= 32)
+        tm_base = tail_mask_ptr + b * tm_sb + (h_kv * tm_sh if SPARSE_PER_HEAD else 0)
+        if SINGLE_MASK_WORD:
+            if SPARSE_PER_QUERY:
+                tm_word0 = tl.load(
+                    tm_base + tl.where(m_valid, q_idx, 0).to(tl.int64) * tm_sq,
+                    mask=m_valid,
+                    other=0,
+                ).to(tl.uint32)
+            else:
+                tm_word0 = tl.load(tm_base).to(tl.uint32)
 
     m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
     l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -414,9 +524,39 @@ def _live_tail_attn_kernel(
         qk = tl.dot(q_blk, tl.trans(k_blk), out_dtype=tl.float32) * scale_log2
         valid = n_in_bounds[None, :]
         if HAS_LEFT:
-            valid = valid & (n_offs64[None, :] >= k_lo[:, None])
+            valid = valid & (n_offs[None, :] >= k_lo[:, None])
         if HAS_RIGHT:
-            valid = valid & (n_offs64[None, :] <= k_hi[:, None])
+            valid = valid & (n_offs[None, :] <= k_hi[:, None])
+        if SPARSE_TAIL:
+            tile_blk0 = tile_idx * TILE_BLKS
+            bit_offs = ((tile_blk0 & 31) + (tl.arange(0, BLOCK_N) >> 2)).to(tl.uint32)
+            if SINGLE_MASK_WORD:
+                w_ok = tile_blk0 < 32
+                if SPARSE_PER_QUERY:
+                    in_sel_blk = w_ok & (((tm_word0[:, None] >> bit_offs[None, :]) & 1) != 0)
+                else:
+                    in_sel_blk = (w_ok & (((tm_word0 >> bit_offs) & 1) != 0))[None, :]
+            else:
+                w_idx = tile_blk0 >> 5
+                w_ok = w_idx < mask_words
+                if SPARSE_PER_QUERY:
+                    m_ok_t = m_offs < ((GQA * seq_q) if PACK_GQA else seq_q)
+                    q_t = (m_offs % seq_q) if PACK_GQA else m_offs
+                    tm_word = tl.load(
+                        tm_base + tl.where(m_ok_t, q_t, 0).to(tl.int64) * tm_sq + w_idx,
+                        mask=m_ok_t & w_ok,
+                        other=0,
+                    ).to(tl.uint32)
+                    in_sel_blk = ((tm_word[:, None] >> bit_offs[None, :]) & 1) != 0
+                else:
+                    tm_word = tl.load(tm_base + w_idx, mask=w_ok, other=0).to(tl.uint32)
+                    in_sel_blk = (((tm_word >> bit_offs) & 1) != 0)[None, :]
+            if HAS_RIGHT:
+                eff_hi_p1 = tl.minimum(k_hi, active_tail - 1) + 1
+                in_open_tail = n_offs[None, :] >= (eff_hi_p1 & (-4))[:, None]
+            else:
+                in_open_tail = (n_offs >= (active_tail & (-4)))[None, :]
+            valid = valid & (in_sel_blk | in_open_tail)
         qk = tl.where(valid, qk, -float("inf"))
 
         tile_max = tl.max(qk, axis=1)
@@ -1167,6 +1307,8 @@ def _build_sparse_block_union_kernel(
     win_left,
     win_right,
     q_offset_scalar,
+    num_pages_ptr,
+    max_pages,
     G_Q: tl.constexpr,
     N_PAD: tl.constexpr,
     SPARSE_PER_HEAD: tl.constexpr,
@@ -1175,6 +1317,8 @@ def _build_sparse_block_union_kernel(
     HAS_Q_OFFSETS: tl.constexpr,
     HAS_WIN_LEFT: tl.constexpr,
     HAS_WIN_RIGHT: tl.constexpr,
+    BLKS4_PER_PAGE: tl.constexpr = 16,
+    HAS_FROZEN_PAGE_CAP: tl.constexpr = False,
 ):
     """Build exact duplicate-preserving block unions and per-token query bitmasks.
 
@@ -1233,6 +1377,12 @@ def _build_sparse_block_union_kernel(
         hi_b = zero32
 
     out_base = (bh * n_groups + pid_g) * u_cap
+    eff_max_valid_blk = (
+        tl.maximum(0, tl.minimum(tl.load(num_pages_ptr + b).to(tl.int32), max_pages))
+        * BLKS4_PER_PAGE
+        if HAS_FROZEN_PAGE_CAP
+        else max_valid_blk
+    )
     if SPARSE_PER_QUERY:
         q_loc = idx // max_blocks
         slot = idx % max_blocks
@@ -1254,7 +1404,7 @@ def _build_sparse_block_union_kernel(
             + tl.where(valid_slot, slot, 0).to(tl.int64)
         )
         blk = tl.load(bt_ptr + bt_off, mask=valid_slot, other=-1).to(tl.int32)
-        valid = valid_slot & (blk >= 0) & (blk < max_valid_blk)
+        valid = valid_slot & (blk >= 0) & (blk < eff_max_valid_blk)
         if HAS_WIN:
             t0_in = blk * 4
             if HAS_WIN_LEFT:
@@ -1295,7 +1445,7 @@ def _build_sparse_block_union_kernel(
             b * bt_sb + (h * bt_sh if SPARSE_PER_HEAD else 0) + tl.where(in_s, idx, 0).to(tl.int64)
         )
         s_blk = tl.load(bt_ptr + bt_off, mask=in_s, other=-1).to(tl.int32)
-        valid = in_s & (s_blk >= 0) & (s_blk < max_valid_blk)
+        valid = in_s & (s_blk >= 0) & (s_blk < eff_max_valid_blk)
         rem_q = tl.maximum(0, tl.minimum(G_Q, seq_q - q0)).to(tl.uint64)
         rem_mask = ((tl.full((), 1, dtype=tl.uint64) << rem_q) - 1).to(tl.uint32)
         grp_mask = tl.where(valid, rem_mask, 0)

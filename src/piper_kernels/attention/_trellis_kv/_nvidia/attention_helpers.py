@@ -144,7 +144,7 @@ def _resolve_tok8(
             tok_valid = lp_ok & (raw_page >= 0) & (raw_page < num_pool_pages)
         else:
             raw_page = logical_p
-            tok_valid = blk_ok & (raw_page < num_pool_pages)
+            tok_valid = blk_ok & (raw_page < max_pages)
         page_id = gl.where(tok_valid, raw_page, 0)
         tok_in_page = gl.where(
             tok_valid,

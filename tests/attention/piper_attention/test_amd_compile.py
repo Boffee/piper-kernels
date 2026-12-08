@@ -352,6 +352,7 @@ def _compile_trellis_m0_amd(
                 "SPARSE_GROUP_Q": 8 if is_fallback else 1,
                 "IS_FALLBACK_M0": is_fallback,
                 "FALLBACK_M_PAD": 64 if is_fallback else 1,
+                "HAS_FROZEN_PAGE_CAP": sparse,
             },
             attrs=_TRELLIS_M0_AMD_ATTRS,
         ),
@@ -443,6 +444,11 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
         "sm_scale": "fp32",
         "tail_left": "i64",
         "tail_right": "i64",
+        "tail_mask_ptr": "*i32",
+        "tm_sb": "i64",
+        "tm_sh": "i64",
+        "tm_sq": "i64",
+        "mask_words": "i32",
     }
     tail_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
     seen_tail_cfgs: set[tuple[int, int, int, int]] = set()
@@ -459,25 +465,154 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
         if cfg in seen_tail_cfgs:
             continue
         seen_tail_cfgs.add(cfg)
-        compiled = triton.compile(
-            ASTSource(
-                _trellis_triton._live_tail_attn_kernel,
-                tail_sig,
+        for sparse_tail, sparse_pq, single_word in (
+            (False, False, False),
+            (True, False, True),
+            (True, True, True),
+            (True, True, False),
+        ):
+            compiled = triton.compile(
+                ASTSource(
+                    _trellis_triton._live_tail_attn_kernel,
+                    tail_sig,
+                    constexprs={
+                        "GQA": 8,
+                        "PACK_GQA": True,
+                        "HAS_LEFT": True,
+                        "HAS_RIGHT": True,
+                        "BLOCK_M": sched.tail_block_m,
+                        "BLOCK_N": sched.tail_block_n,
+                        "D": head_dim,
+                        "SPARSE_TAIL": sparse_tail,
+                        "SPARSE_PER_HEAD": sparse_tail,
+                        "SPARSE_PER_QUERY": sparse_pq,
+                        "SINGLE_MASK_WORD": single_word,
+                    },
+                    attrs=tail_attrs,
+                ),
+                target=target,
+                options={"num_warps": sched.tail_num_warps, "num_stages": sched.tail_num_stages},
+            )
+            _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)
+
+    if head_dim == 128:
+        tail_mask_sig = {
+            "num_pages_ptr": "*i32",
+            "bt_ptr": "*i32",
+            "nb_ptr": "*i32",
+            "out_mask_ptr": "*i32",
+            "bt_sb": "i64",
+            "bt_sh": "i64",
+            "bt_sq": "i64",
+            "nb_sb": "i64",
+            "nb_sq": "i64",
+            "out_sb": "i64",
+            "out_sh": "i64",
+            "out_sq": "i64",
+            "seq_q": "i32",
+            "max_pages": "i32",
+            "max_blocks": "i32",
+        }
+        for spq, sph in ((False, False), (True, False), (True, True)):
+            compiled_tm = triton.compile(
+                ASTSource(
+                    _trellis_triton._build_sparse_tail_mask_kernel,
+                    tail_mask_sig,
+                    constexprs={
+                        "H_KV": 4,
+                        "SPARSE_PER_HEAD": sph,
+                        "SPARSE_PER_QUERY": spq,
+                        "BLKS4_PER_PAGE": 16,
+                    },
+                    attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
+                ),
+                target=target,
+                options={"num_warps": 4},
+            )
+            _assert_zero_spills_amdgcn(compiled_tm, check_sgpr_spills=True, check_global_inv=False)
+
+        union_sig = {
+            "bt_ptr": "*i32",
+            "nb_ptr": "*i32",
+            "q_offsets_ptr": "*i32",
+            "out_blk_ptr": "*i32",
+            "out_mask_ptr": "*i32",
+            "out_cnt_ptr": "*i32",
+            "bt_sb": "i64",
+            "bt_sh": "i64",
+            "bt_sq": "i64",
+            "nb_sb": "i64",
+            "nb_sq": "i64",
+            "seq_q": "i32",
+            "max_blocks": "i32",
+            "max_valid_blk": "i32",
+            "u_cap": "i32",
+            "win_left": "i64",
+            "win_right": "i64",
+            "q_offset_scalar": "i64",
+            "num_pages_ptr": "*i32",
+            "max_pages": "i32",
+        }
+        compiled_uh = triton.compile(
+            GluonASTSource(
+                _trellis_amd.sparse_union._build_sparse_union_hash_rdna4_kernel,
+                union_sig,
+                constexprs={
+                    "G_Q": 16,
+                    "HASH_CAP": _trellis_amd.sparse_union.RDNA4_SPARSE_UNION_HASH_CAP,
+                    "MASK_WORDS": 2,
+                    "SPARSE_PER_HEAD": True,
+                    "H_KV": 4,
+                    "HAS_Q_OFFSETS": True,
+                    "HAS_WIN_LEFT": True,
+                    "HAS_WIN_RIGHT": True,
+                    "NUM_WARPS": _trellis_amd.sparse_union.RDNA4_SPARSE_UNION_HASH_WARPS,
+                    "BLKS4_PER_PAGE": 16,
+                    "HAS_FROZEN_PAGE_CAP": True,
+                },
+                attrs={(idx,): [["tt.divisibility", 16]] for idx in range(6)},
+            ),
+            target=target,
+            options={
+                "num_warps": _trellis_amd.sparse_union.RDNA4_SPARSE_UNION_HASH_WARPS,
+                **amd_compiler_workarounds.lds_only_fence_options(True),
+            },
+        )
+        _assert_zero_spills_amdgcn(compiled_uh, check_sgpr_spills=True, check_global_inv=False)
+
+        compiled_m1 = triton.compile(
+            GluonASTSource(
+                _trellis_amd.prefill_kernel._trellis_prefill_m1_rdna4_kernel,
+                _TRELLIS_M0_AMD_SIG,
                 constexprs={
                     "GQA": 8,
                     "PACK_GQA": True,
-                    "HAS_LEFT": True,
-                    "HAS_RIGHT": True,
-                    "BLOCK_M": sched.tail_block_m,
-                    "BLOCK_N": sched.tail_block_n,
-                    "D": head_dim,
+                    "HAS_PAGE_TABLE": True,
+                    "IS_SPARSE_BLK4": True,
+                    "SPARSE_PER_HEAD": True,
+                    "SPARSE_PER_QUERY": True,
+                    "HAS_Q_OFFSETS": False,
+                    "HAS_WIN_LEFT": False,
+                    "HAS_WIN_RIGHT": False,
+                    "HAS_TAIL_LEN": False,
+                    "BLOCK_M": 64,
+                    "HEAD_DIM": 128,
+                    "PAGE_TOK": 64,
+                    "K_BPW": 4,
+                    "V_BPW": 4,
+                    "L_BITS": 11,
+                    "HAS_UNION_MASK": True,
+                    "SPARSE_GROUP_Q": 8,
+                    "IS_FALLBACK_M0": False,
+                    "FALLBACK_M_PAD": 1,
+                    "HAS_FROZEN_PAGE_CAP": True,
                 },
-                attrs=tail_attrs,
+                attrs=_TRELLIS_M0_AMD_ATTRS,
             ),
             target=target,
-            options={"num_warps": sched.tail_num_warps, "num_stages": sched.tail_num_stages},
+            options={"num_warps": 4, **amd_compiler_workarounds.lds_only_fence_options(True)},
         )
-        _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)
+        _assert_zero_spills_amdgcn(compiled_m1, check_sgpr_spills=True)
 
     stage1_sig = {
         "out_rot_ptr": "*fp32",

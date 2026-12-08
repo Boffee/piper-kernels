@@ -347,6 +347,7 @@ def _trellis_decode_m0_nvidia_kernel(
     FALLBACK_M_PAD: gl.constexpr = 1,
     PDL_WAIT: gl.constexpr = False,
     PDL_LAUNCH_DEPENDENTS: gl.constexpr = False,
+    HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
     """MODE 0 decode kernel: Split-N (D=128) and Split-D (D=256) with 8 KB SMEM footprint."""
     _ = (union_mask_ptr, nb_sh, HAS_UNION_MASK)
@@ -453,6 +454,11 @@ def _trellis_decode_m0_nvidia_kernel(
     running_denom1 = zero_f32
 
     pt_row = page_table_ptr + b.to(gl.int64) * pt_sb
+    eff_max_pages = (
+        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
+        if (IS_SPARSE_BLK4 and HAS_FROZEN_PAGE_CAP)
+        else max_pages
+    )
     bt_row = (
         blk_table_ptr
         + b.to(gl.int64) * bt_s0
@@ -501,7 +507,7 @@ def _trellis_decode_m0_nvidia_kernel(
             )
         pid_32, tip_32, v_tmax = _m0_load_meta32(
             warp_v_smem + META_OFF, tile_idx, w_tok_base + lane, lane, active_items, num_pool_pages,
-            max_pages, pt_row, pt_sp, bt_row, cur_sp_blo, cur_sp_rlo, cur_sp_bhi, cur_sp_rhi,
+            eff_max_pages, pt_row, pt_sp, bt_row, cur_sp_blo, cur_sp_rlo, cur_sp_bhi, cur_sp_rhi,
             k_scale_ptr, v_scale_ptr, k_sc_s0, v_sc_s0, h_meta_cur,
             TILE_TOK, TILE_BLKS4, PAGE_TOK, BLKS4_PER_PAGE, IS_SPARSE_BLK4, HAS_PAGE_TABLE,
             HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,

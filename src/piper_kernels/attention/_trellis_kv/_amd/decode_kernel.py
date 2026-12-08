@@ -162,6 +162,7 @@ def _trellis_decode_m0_rdna4_kernel(
     SPARSE_GROUP_Q: gl.constexpr = 1,
     IS_FALLBACK_M0: gl.constexpr = False,
     FALLBACK_M_PAD: gl.constexpr = 1,
+    HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
     """RDNA4 Split-N 4-warp decode/MTP/overflow-fallback kernel (BLOCK_M=16, 8 KB LDS)."""
     HAS_WINDOW: gl.constexpr = (not IS_SPARSE_BLK4) and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
@@ -284,6 +285,11 @@ def _trellis_decode_m0_rdna4_kernel(
     h_v_bs_off = h_kv * (PAGE_TOK * V_WPB)
     h_meta_off = h_kv * PAGE_TOK
     pt_row = page_table_ptr + b * pt_sb
+    eff_max_pages = (
+        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
+        if (IS_SPARSE_BLK4 and HAS_FROZEN_PAGE_CAP)
+        else max_pages
+    )
     bt_row = (
         blk_table_ptr
         + b * bt_s0
@@ -294,7 +300,7 @@ def _trellis_decode_m0_rdna4_kernel(
 
     for tile_idx in range(t_start, t_end):
         tok_valid, page_id, tok_in_page, _ = _resolve_tile_tokens_rdna4(
-            tile_idx, warp_id, lane16, active_items, max_pages, num_pool_pages,
+            tile_idx, warp_id, lane16, active_items, eff_max_pages, num_pool_pages,
             bt_row, pt_row, pt_sp, bt_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
             IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
             False, 2, PAGE_TOK, LOG2_PT, LOG2_B4, BLKS4_PER_PAGE,
