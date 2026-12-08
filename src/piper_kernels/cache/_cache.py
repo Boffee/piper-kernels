@@ -132,11 +132,7 @@ class TieredSlab:
                 f"TieredSlab.device_offsets must reside on {dev}, got {self.device_offsets.device}"
             )
         if resolved_tiers is not None:
-            tier_t = (
-                torch.empty((len(resolved_tiers),), dtype=torch.int32, device=dev)
-                if (fake or dev.type == "meta")
-                else torch.tensor(resolved_tiers, dtype=torch.int32, device=dev)
-            )
+            tier_t = torch.tensor(resolved_tiers, dtype=torch.int32, device=dev)
             object.__setattr__(self, "_tier_bytes_gpu", tier_t)
 
     @property
@@ -458,15 +454,12 @@ def _build_tier_table(
     host_counts: tuple[int, ...],
     *,
     device: torch.device,
-    is_fake: bool,
     force: bool = False,
 ) -> torch.Tensor | None:
     """Build static ``int32 [4, T]`` tier lookup ``[host_lo, host_hi, res_lo, res_hi]``."""
     num_tiers = len(res_counts)
     if num_tiers <= 1 and not force:
         return None
-    if is_fake or device.type == "meta":
-        return torch.empty((4, num_tiers), dtype=torch.int32, device=device)
     h_lo: list[int] = []
     h_hi: list[int] = []
     r_lo: list[int] = []
@@ -640,7 +633,6 @@ class SlotCache:
             res_counts,
             host_counts,
             device=device,
-            is_fake=fake,
             force=any(s.tier_slot_bytes is not None for s in slab_tuple),
         )
         return cls(

@@ -1333,3 +1333,144 @@ def test_gpu_waves_and_multitier_compile_and_graph() -> None:
             exp_w = cache_stage_wave_reference_(rp, r_gr, 1)
             assert torch.equal(wave_buf, exp_w)
             _assert_multitier_caches_equal(g_gr, r_gr)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_compiled_multitier_constructors_initialize_tier_metadata() -> None:
+    """Constructing TieredSlab/SlotCache inside torch.compile initializes tier metadata."""
+    dev = torch.device("cuda:0")
+    g_src, r_src, meta_truth, bs_truth, item_tier, h_guards, d_guards = _make_multitier_pair(
+        tier_res=(2, 2),
+        tier_host=(4, 4),
+        tier_bs_bytes=(256, 512),
+        num_scratch=2,
+        meta_bytes=64,
+        guard_bytes=32,
+        device=dev,
+        seed=995,
+    )
+    meta_s, bs_s = g_src.slabs
+    assert bs_s.host_offsets is not None
+    assert bs_s.device_offsets is not None
+    dir_names = (
+        "item_to_slot",
+        "item_to_host",
+        "slot_to_item",
+        "scratch_items",
+        "ewma",
+        "hit_count",
+        "step",
+    )
+    dirs = dict(zip(dir_names, g_src.directory_tensors(), strict=True))
+
+    with torch.inference_mode():
+
+        @torch.compile(fullgraph=True, dynamic=True)
+        def _compiled_from_tensors(
+            req: torch.Tensor,
+            t_dirs: dict[str, torch.Tensor],
+            slabs_t: tuple[torch.Tensor, ...],
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            hm, dm, hb, db, ho, do = slabs_t
+            s0 = TieredSlab(host=hm, device=dm)
+            s1 = TieredSlab(
+                host=hb, device=db, host_offsets=ho, device_offsets=do, tier_slot_bytes=(256, 512)
+            )
+            c = SlotCache.from_tensors(
+                slabs=(s0, s1),
+                tensors=t_dirs,
+                num_items=12,
+                num_resident=4,
+                num_scratch=2,
+                tier_resident_counts=(2, 2),
+                tier_host_counts=(4, 4),
+            )
+            out = cache_fetch_(req, c, promote=True, max_promote=2, decay=0.95, hysteresis=1.0)
+            cache_rebalance_(c, max_swaps=2, hysteresis=1.0)
+            assert c._tier_table is not None
+            assert s1._tier_bytes_gpu is not None
+            return out, c._tier_table, s1._tier_bytes_gpu
+
+        @torch.compile(fullgraph=True, dynamic=True)
+        def _compiled_empty(
+            req: torch.Tensor,
+            slabs_t: tuple[torch.Tensor, ...],
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            hm, dm, hb, db, ho, do = slabs_t
+            s0 = TieredSlab(host=hm, device=dm)
+            s1 = TieredSlab(
+                host=hb, device=db, host_offsets=ho, device_offsets=do, tier_slot_bytes=(256, 512)
+            )
+            c = SlotCache.empty(
+                slabs=(s0, s1),
+                num_items=12,
+                num_resident=4,
+                num_scratch=2,
+                initial_resident_items=[0, 1, 6, 7],
+                initial_host_items=[2, 3, 4, 5, 8, 9, 10, 11],
+                tier_resident_counts=(2, 2),
+                tier_host_counts=(4, 4),
+            )
+            out = cache_fetch_(req, c, promote=True, max_promote=2, decay=0.95, hysteresis=1.0)
+            assert c._tier_table is not None
+            assert s1._tier_bytes_gpu is not None
+            return out, c._tier_table, s1._tier_bytes_gpu
+
+        exp_table = torch.tensor([[0, 4], [4, 8], [0, 2], [2, 4]], dtype=torch.int32, device=dev)
+        exp_bytes = torch.tensor([256, 512], dtype=torch.int32, device=dev)
+        slabs_t = (
+            meta_s.host,
+            meta_s.device,
+            bs_s.host,
+            bs_s.device,
+            bs_s.host_offsets,
+            bs_s.device_offsets,
+        )
+
+        for req_list in ([2, 3, 8], [4, 9, 10, 11]):
+            req = torch.tensor([req_list], dtype=torch.int32, device=dev)
+            out_g, tt, tb = _compiled_from_tensors(req, dirs, slabs_t)
+            out_r = cache_fetch_reference_(
+                req, r_src, promote=True, max_promote=2, decay=0.95, hysteresis=1.0
+            )
+            cache_rebalance_reference_(r_src, max_swaps=2, hysteresis=1.0)
+            assert torch.equal(tt, exp_table)
+            assert torch.equal(tb, exp_bytes)
+            assert torch.equal(out_g, out_r)
+            _assert_multitier_caches_equal(g_src, r_src)
+            _assert_multitier_invariants(
+                g_src,
+                meta_truth=meta_truth,
+                bs_truth=bs_truth,
+                item_tier=item_tier,
+                h_guards=h_guards,
+                d_guards=d_guards,
+            )
+
+        g_emp, r_emp, _, _, _, _, _ = _make_multitier_pair(
+            tier_res=(2, 2),
+            tier_host=(4, 4),
+            tier_bs_bytes=(256, 512),
+            num_scratch=2,
+            meta_bytes=64,
+            guard_bytes=32,
+            device=dev,
+            seed=996,
+        )
+        em0, em1 = g_emp.slabs
+        assert em1.host_offsets is not None
+        assert em1.device_offsets is not None
+        req_emp = torch.tensor([[2, 8]], dtype=torch.int32, device=dev)
+        out_e, tt_e, tb_e = _compiled_empty(
+            req_emp,
+            (em0.host, em0.device, em1.host, em1.device, em1.host_offsets, em1.device_offsets),
+        )
+        out_er = cache_fetch_reference_(
+            req_emp, r_emp, promote=True, max_promote=2, decay=0.95, hysteresis=1.0
+        )
+        assert torch.equal(tt_e, exp_table)
+        assert torch.equal(tb_e, exp_bytes)
+        assert torch.equal(out_e, out_er)
+        assert torch.equal(em0.device, r_emp.slabs[0].device)
+        assert torch.equal(em1.device, r_emp.slabs[1].device)
