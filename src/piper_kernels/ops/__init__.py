@@ -16,12 +16,11 @@ from ._hyper_connections._ops import (
 from ._linear._ops import (
     LinearProjectionSpec,
     PreparedActivation,
-    PreparedActivationFormat,
     linear,
     linear_projections,
     prepare_input,
 )
-from ._moe._functional import MoEActivation, moe_ffn
+from ._moe._functional import moe_ffn
 from ._moe_router import MoERouterScoring, moe_router
 from ._recurrent._gdn_ops import gated_delta_net, softplus_decay_gates
 from ._recurrent._ops import (
@@ -33,11 +32,9 @@ __all__ = [
     "ConvActivation",
     "HCActivation",
     "LinearProjectionSpec",
-    "MoEActivation",
     "MoERouterScoring",
     "NormGateType",
     "PreparedActivation",
-    "PreparedActivationFormat",
     "ResidualScaleMode",
     "SpatialPaddingMode",
     "causal_conv1d",

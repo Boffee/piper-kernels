@@ -16,7 +16,7 @@ import torch
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations import ActivationSpec, InputActivation
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import require_strided
@@ -70,7 +70,7 @@ class _MoEWeightStorage:
     @property
     def activation(self) -> ActivationSpec:
         return ActivationSpec(
-            activation_fn=cast(reference.MoEActivation, self.activation_fn),
+            activation_fn=cast(InputActivation, self.activation_fn),
             up_first=self.up_first,
             gate_bound=self.gate_bound,
             up_bound=self.up_bound,

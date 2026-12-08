@@ -30,7 +30,6 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import LazyDict
 
 from piper_kernels.ops import (
-    MoEActivation,
     PreparedActivation,
     moe_ffn,
     moe_router,
@@ -49,7 +48,7 @@ MoEFormat = Literal[
     "convrot_int8",
     "convrot_trellis",
 ]
-ActivationKind = MoEActivation
+ActivationKind = Literal["gelu_tanh", "swiglu"]
 
 
 @dataclass(frozen=True, slots=True)

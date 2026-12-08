@@ -13,10 +13,9 @@ from piper_kernels.weights._dispatch import QuantizedWeight
 
 from .convrot.int8 import _functional as _convrot_functional  # noqa: F401
 from .convrot.int8 import _ops as convrot_ops
+from .convrot.int8._policy import Padding
 
 type SpatialPaddingMode = Literal["zeros", "reflect"]
-type _Conv3dActivation = Literal["silu"]
-type Padding6 = tuple[int, int, int, int, int, int]
 
 
 def _normalize_stride(stride: int | tuple[int, int, int]) -> tuple[int, int, int]:
@@ -32,8 +31,8 @@ def _normalize_stride(stride: int | tuple[int, int, int]) -> tuple[int, int, int
 
 
 def _normalize_padding(
-    padding: int | tuple[int, int, int] | Padding6,
-) -> Padding6:
+    padding: int | tuple[int, int, int] | Padding,
+) -> Padding:
     """Resolve ``int``, 3-tuple ``(T, H, W)``, or ``F.pad`` 6-tuple to 6-tuple order."""
     if type(padding) is int:
         if padding < 0:
@@ -55,14 +54,14 @@ def _normalize_padding(
     if len(values) == 3:
         pad_t, pad_h, pad_w = cast(tuple[int, int, int], values)
         return (pad_w, pad_w, pad_h, pad_h, pad_t, pad_t)
-    return cast(Padding6, values)
+    return cast(Padding, values)
 
 
 def _validate_pre_conv_options(
     norm_weight: torch.Tensor | None,
     norm_bias: torch.Tensor | None,
     norm_groups: int | None,
-    activation_fn: _Conv3dActivation | None,
+    activation_fn: Literal["silu"] | None,
 ) -> bool:
     if activation_fn is not None and activation_fn != "silu":
         raise ValueError(f"Conv3D activation_fn must be 'silu' or None, got {activation_fn!r}")
@@ -89,7 +88,7 @@ def _validate_dense_operands(
     bias: torch.Tensor | None,
     *,
     stride: tuple[int, int, int],
-    padding: Padding6,
+    padding: Padding,
     spatial_reflection: bool,
     residual: torch.Tensor | None,
 ) -> None:
@@ -201,7 +200,7 @@ def _dense_conv3d(  # noqa: PLR0913
     bias: torch.Tensor | None,
     *,
     stride: tuple[int, int, int],
-    padding: Padding6,
+    padding: Padding,
     spatial_reflection: bool,
     norm_weight: torch.Tensor | None,
     norm_bias: torch.Tensor | None,
@@ -248,13 +247,13 @@ def conv3d(  # noqa: PLR0913
     bias: torch.Tensor | None = None,
     *,
     stride: int | tuple[int, int, int] = (1, 1, 1),
-    padding: int | tuple[int, int, int] | Padding6 = (0, 0, 0),
+    padding: int | tuple[int, int, int] | Padding = (0, 0, 0),
     spatial_padding_mode: SpatialPaddingMode = "zeros",
     norm_weight: torch.Tensor | None = None,
     norm_bias: torch.Tensor | None = None,
     norm_groups: int | None = None,
     norm_eps: float = 1e-5,
-    activation_fn: _Conv3dActivation | None = None,
+    activation_fn: Literal["silu"] | None = None,
     residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply a 3-D convolution across dense floating-point or quantized weights.

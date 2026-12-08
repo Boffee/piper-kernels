@@ -34,9 +34,6 @@ from ._nvidia import policy as nvidia_policy
 from ._nvidia import triton as _nvidia_kernels
 from ._plan import LinearExecutionPlan
 
-type PreparedPair = tuple[torch.Tensor, torch.Tensor]
-type SecondProjection = tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
-
 
 class PreparationBackend(Protocol):
     """Input preparation can run without an optimized matrix implementation."""
@@ -53,8 +50,8 @@ class PreparationBackend(Protocol):
         up_bound: float | None = None,
         gate_alpha: float | None = None,
         up_bias: float | None = None,
-        out: PreparedPair | None = None,
-    ) -> PreparedPair: ...
+        out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
 class _LinearPolicy(Protocol):
@@ -258,8 +255,8 @@ class LinearBackend:
         up_bias: float | None = None,
         execution_plan: LinearExecutionPlan,
         target: AcceleratorTarget,
-        out: PreparedPair | None = None,
-    ) -> PreparedPair:
+        out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Rotate and quantize an input, optionally into caller-owned storage."""
         spec = validate_activation_spec(
             activation_fn,
@@ -370,7 +367,7 @@ class LinearBackend:
         execution_plan: LinearExecutionPlan,
         *,
         out: torch.Tensor | None = None,
-        second_projection: SecondProjection | None = None,
+        second_projection: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
         target: AcceleratorTarget | None = None,
     ) -> torch.Tensor:
         """Project prepared INT8 input, optionally to two equal-width independent weights.
@@ -536,9 +533,9 @@ class LinearBackend:
         up_bound: float | None = None,
         gate_alpha: float | None = None,
         up_bias: float | None = None,
-        out: PreparedPair | None = None,
+        out: tuple[torch.Tensor, torch.Tensor] | None = None,
         target: AcceleratorTarget | None = None,
-    ) -> PreparedPair:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply an optional activation, then rotate and quantize a linear input."""
         spec = validate_activation_spec(
             activation_fn,
@@ -577,7 +574,7 @@ class LinearBackend:
         logical_dtype: torch.dtype,
         *,
         out: torch.Tensor | None = None,
-        second_projection: SecondProjection | None = None,
+        second_projection: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
         target: AcceleratorTarget | None = None,
     ) -> torch.Tensor:
         """Apply one weight to an input prepared by the matching operator."""
@@ -703,7 +700,7 @@ class LinearBackend:
         weight_qdata: torch.Tensor,
         weight_scale: torch.Tensor,
         bias: torch.Tensor | None,
-        second_projection: SecondProjection,
+        second_projection: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None],
         logical_dtype: torch.dtype,
         *,
         activation: ActivationSpec | None = None,

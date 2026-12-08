@@ -6,14 +6,14 @@ import math
 
 import torch
 
-from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations import ActivationSpec, InputActivation
 from piper_kernels.ops._linear._ops import PreparedActivation
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from . import _ops
-from .reference import MoEActivation, validate_moe_activation
+from .reference import validate_moe_activation
 
 _SUPPORTED_LOGICAL_DTYPES = _ops._SUPPORTED_LOGICAL_DTYPES
 
@@ -22,7 +22,7 @@ def _extract_quantized_storage(
     gate_up_weight: ConvRotInt8Tensor | ConvRotTrellisTensor,
     down_weight: ConvRotInt8Tensor | ConvRotTrellisTensor,
     *,
-    activation_fn: MoEActivation,
+    activation_fn: InputActivation,
     act: ActivationSpec,
 ) -> tuple[_ops._MoEWeightStorage, torch.dtype, int, torch.device, str]:
     gate_up_weight._validate_storage_for_export()
@@ -90,7 +90,7 @@ def _extract_weight_storage(
     gate_up_weight: object,
     down_weight: object,
     *,
-    activation_fn: MoEActivation,
+    activation_fn: InputActivation,
     up_first: bool,
     gate_bound: float | None,
     up_bound: float | None,
@@ -239,7 +239,7 @@ def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routi
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
-    activation_fn: MoEActivation = "swiglu",
+    activation_fn: InputActivation = "swiglu",
     up_first: bool = False,
     gate_bound: float | None = None,
     up_bound: float | None = None,
@@ -326,6 +326,5 @@ def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routi
 
 
 __all__ = [
-    "MoEActivation",
     "moe_ffn",
 ]

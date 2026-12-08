@@ -13,15 +13,12 @@ import torch
 
 from piper_kernels._input_activations import (
     ActivationSpec,
-    InputActivation,
     apply_activation_spec,
     validate_activation_spec,
 )
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_ref
 from piper_kernels.weights._convrot._rotation import rotate_groups
 from piper_kernels.weights.trellis._reference import decode_variable_rows_reference
-
-type MoEActivation = InputActivation
 
 
 def is_gated_activation(activation_fn: str) -> bool:

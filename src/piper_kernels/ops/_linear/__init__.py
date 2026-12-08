@@ -3,7 +3,6 @@
 from ._ops import (
     LinearProjectionSpec,
     PreparedActivation,
-    PreparedActivationFormat,
     linear,
     linear_projections,
     prepare_input,
@@ -12,7 +11,6 @@ from ._ops import (
 __all__ = [
     "LinearProjectionSpec",
     "PreparedActivation",
-    "PreparedActivationFormat",
     "linear",
     "linear_projections",
     "prepare_input",

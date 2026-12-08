@@ -69,10 +69,6 @@ from .convrot.trellis import _ops as trellis_ops
 _VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
 _DEFAULT_ACTIVATION = ActivationSpec()
 
-type PreparedActivationFormat = Literal[
-    "dense",
-    "convrot_int8",
-]
 type LinearProjectionSpec = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 
 
@@ -106,7 +102,7 @@ def _validate_stacked_prepare_weight(weight: torch.Tensor) -> None:
 class PreparedActivation:
     """Reusable prepared activation snapshot shared across linear, FFN, MoE, and attention ops."""
 
-    format: PreparedActivationFormat
+    format: Literal["dense", "convrot_int8"]
     data: torch.Tensor
     logical_dtype: torch.dtype
     leading_shape: tuple[int | torch.SymInt, ...]
@@ -1713,7 +1709,9 @@ def _normalize_projection(spec: LinearProjectionSpec) -> tuple[torch.Tensor, tor
     raise TypeError("Each projection must be a weight tensor or a (weight, bias) pair")
 
 
-type _PrepDescriptor = tuple[PreparedActivationFormat, torch.dtype, int, torch.Tensor | None]
+type _PrepDescriptor = tuple[
+    Literal["dense", "convrot_int8"], torch.dtype, int, torch.Tensor | None
+]
 type _PreparedSpec = tuple[torch.Tensor, torch.Tensor | None, int | torch.SymInt, _PrepDescriptor]
 
 
@@ -2295,7 +2293,6 @@ def linear_projections(  # noqa: PLR0913
 __all__ = [
     "LinearProjectionSpec",
     "PreparedActivation",
-    "PreparedActivationFormat",
     "linear",
     "linear_projections",
     "prepare_input",
