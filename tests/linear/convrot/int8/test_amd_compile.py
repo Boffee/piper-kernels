@@ -177,43 +177,36 @@ def test_rdna4_projection_barriers_fence_only_lds():
 
 @pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize(
-    ("width", "dtype", "activation", "fold_norm"),
+    ("width", "dtype", "activation"),
     [
-        (5376, "*bf16", "swiglu", True),
-        (9216, "*bf16", "swiglu", True),
-        (12288, "*bf16", "swiglu", True),
-        (14336, "*bf16", "swiglu", True),
-        (11008, "*bf16", "swiglu_param", True),
-        (16384, "*fp16", "gelu_tanh", False),
-        (16384, "*bf16", "gelu_tanh", True),
+        (5376, "*bf16", "swiglu"),
+        (8192, "*bf16", "swiglu"),
+        (9216, "*bf16", "swiglu"),
+        (12288, "*bf16", "swiglu"),
+        (14336, "*bf16", "swiglu"),
+        (11008, "*bf16", "swiglu_param"),
+        (16384, "*fp16", "gelu_tanh"),
+        (16384, "*bf16", "gelu_tanh"),
+        (32768, "*bf16", "swiglu"),
     ],
 )
 @pytest.mark.parametrize("static", [False, True])
-def test_amd_activated_preparation_compiles(
-    architecture, width, dtype, activation, fold_norm, static
-):
+def test_amd_activated_preparation_compiles(architecture, width, dtype, activation, static):
     plan = policy.select_execution_plan(AcceleratorTarget("hip", architecture), in_features=width)
-    blocks = policy.preparation_blocks(width)
-    if dtype == "*bf16" and blocks[1] != 0:
-        block0, block1, block2 = blocks
-    else:
-        block0, block1, block2 = max(128, triton.next_power_of_2(width)), 0, 0
+    chunks = kernels_weights.fused_preparation_chunks(width)
+    assert chunks is not None
+    chunk_count, chunk_size = chunks
     parameterized = activation == "swiglu_param"
     resolved_activation = "swiglu" if parameterized else activation
     constants = {
-        "block0": block0,
-        "block1": block1,
-        "block2": block2,
+        "chunk_size": chunk_size,
+        "num_chunks": chunk_count,
         "group_size": 256,
-        "inverse_sqrt_group": 256**-0.5,
         "activation_fn": resolved_activation,
         "accelerator_backend": "hip",
-        "fold_norm_into_scale": fold_norm,
         "up_first": False,
         "is_clamped": parameterized,
         "has_affine": parameterized,
-        "rows": None,
-        "use_warp32": False,
         "pdl_launch_dependents": False,
         **({} if static else {"static_scale_ptr": None}),
     }
@@ -229,15 +222,22 @@ def test_amd_activated_preparation_compiles(
             "up_bound": "fp32",
             "gate_alpha": "fp32",
             "up_bias": "fp32",
+            "rows": "i32",
         },
         constexprs=constants,
+        attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
     )
     compiled = triton.compile(
         source,
         target=GPUTarget("hip", architecture, 32),
-        options={"num_warps": plan.fused_num_warps},
+        options={
+            "num_warps": plan.fused_num_warps,
+            **amd_compiler_workarounds.lds_only_fence_options(True),
+        },
     )
     assert compiled.asm["hsaco"]
+    assert "ds_bpermute_b32" in compiled.asm["amdgcn"]
+    assert compiled.metadata.shared <= 64
     # BF16 inputs are widened on load; rotated/activated values stay FP32
     # until the terminal integer conversion, on every supported AMD target.
     assert "arith.truncf" not in compiled.asm["ttir"]
@@ -845,25 +845,32 @@ def test_amd_multi_projection_compiles_without_spills(
 
 @pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize(
-    ("block0", "group_size", "dtype", "activation"),
+    ("chunk_size", "num_chunks", "group_size", "dtype", "activation"),
     [
-        (256, 16, "*bf16", None),
-        (512, 64, "*fp16", None),
-        (2048, 256, "*bf16", None),
-        (4096, 256, "*bf16", "swiglu"),
-        (2048, 256, "*bf16", "gelu_tanh"),
+        (256, 1, 16, "*bf16", None),
+        (512, 1, 64, "*fp16", None),
+        (2048, 1, 256, "*bf16", None),
+        (4096, 1, 256, "*bf16", "swiglu"),
+        (2048, 3, 256, "*bf16", "gelu_tanh"),
+        (4096, 2, 256, "*bf16", None),
+        (4096, 4, 256, "*bf16", "swiglu"),
+        (4096, 8, 256, "*bf16", "swiglu"),
     ],
     ids=[
         "plain-k256-gs16-bf16",
         "plain-k512-gs64-fp16",
         "plain-k2048-gs256-bf16",
         "swiglu-k4096-bf16",
-        "gelu-k2048-bf16",
+        "gelu-3x2048-bf16",
+        "plain-2x4096-bf16",
+        "swiglu-4x4096-bf16",
+        "swiglu-8x4096-bf16",
     ],
 )
 def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
     architecture: str,
-    block0: int,
+    chunk_size: int,
+    num_chunks: int,
     group_size: int,
     dtype: str,
     activation: str | None,
@@ -883,19 +890,15 @@ def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
             "rows": "i32",
         },
         constexprs={
-            "block0": block0,
-            "block1": 0,
-            "block2": 0,
+            "chunk_size": chunk_size,
+            "num_chunks": num_chunks,
             "group_size": group_size,
-            "inverse_sqrt_group": group_size**-0.5,
             "activation_fn": activation,
             "accelerator_backend": "hip",
             "static_scale_ptr": None,
-            "fold_norm_into_scale": False,
             "up_first": False,
             "is_clamped": False,
             "has_affine": False,
-            "use_warp32": True,
             "pdl_launch_dependents": False,
         },
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
@@ -904,7 +907,7 @@ def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
         source,
         target=GPUTarget("hip", architecture, 32),
         options={
-            "num_warps": block0 // 256,
+            "num_warps": chunk_size // 256,
             **amd_compiler_workarounds.lds_only_fence_options(True),
         },
     )

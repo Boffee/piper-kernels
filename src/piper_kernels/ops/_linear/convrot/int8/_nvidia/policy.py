@@ -19,7 +19,10 @@ from typing import Literal, NamedTuple
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
+from piper_kernels.weights._convrot.int8._packing import (
+    fused_preparation_chunks,
+    fused_preparation_warps,
+)
 
 from .._plan import LinearExecutionPlan
 
@@ -267,25 +270,13 @@ def supports_swiglu_epilogue(
     return False
 
 
-def supports_preparation_target(target: AcceleratorTarget) -> bool:
-    """Return whether rotation and quantization can use the NVIDIA implementation."""
-    return target.is_nvidia_cuda
-
-
-def _preparation_schedule(in_features: int, *, sm8x: bool) -> tuple[bool, int]:
-    """Select fusion and warp count without consulting rows or output width."""
+def _preparation_schedule(in_features: int) -> tuple[bool, int]:
+    """Select single-pass fusion and warp count without consulting rows or output width."""
     fused_chunks = fused_preparation_chunks(in_features)
-    fused_num_warps = 4
-    if sm8x and in_features <= 1024:
-        # One warp holds a short row in registers without cross-warp reductions.
-        fused_num_warps = 1
-    elif fused_chunks is not None:
-        chunk_count, chunk_size = fused_chunks
-        if chunk_count > 1 and chunk_size <= 2048:
-            fused_num_warps = 2
-        elif chunk_size == 16384:
-            fused_num_warps = 8
-    return fused_chunks is not None, fused_num_warps
+    if fused_chunks is None:
+        return False, 4
+    _, chunk_size = fused_chunks
+    return True, fused_preparation_warps(chunk_size)
 
 
 def _sm120_matmul_schedule(rows: int | None, out_features: int | None) -> MatmulSchedule:
@@ -330,11 +321,9 @@ def _sm8x_matmul_schedule(rows: int | None, out_features: int | None) -> MatmulS
     return _SM8X_MEDIUM
 
 
-def _execution_plan(
-    in_features: int, matmul: MatmulSchedule, *, sm8x: bool = False
-) -> NvidiaExecutionPlan:
+def _execution_plan(in_features: int, matmul: MatmulSchedule) -> NvidiaExecutionPlan:
     """Combine independently selected preparation and GEMM choices once."""
-    fused, fused_num_warps = _preparation_schedule(in_features, sm8x=sm8x)
+    fused, fused_num_warps = _preparation_schedule(in_features)
     return NvidiaExecutionPlan(
         fuse_rotation_quantization=fused,
         fused_num_warps=fused_num_warps,
@@ -371,4 +360,4 @@ def select_execution_plan(
         matmul = _sm120_matmul_schedule(rows, out_features)
     else:
         matmul = _BASE_MATMUL
-    return _execution_plan(in_features, matmul, sm8x=sm8x)
+    return _execution_plan(in_features, matmul)

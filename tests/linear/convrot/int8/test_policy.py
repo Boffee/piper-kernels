@@ -93,28 +93,44 @@ def test_execution_planning_rejects_unsupported_targets(target):
 
 @pytest.mark.parametrize(
     "in_features",
-    [16, 128, 512, 4_096, 4_097, 5_376, 8_192, 8_193, 14_336, 16_640, 28_672, 49_152, 49_153],
+    [
+        16,
+        128,
+        512,
+        4_096,
+        4_097,
+        5_376,
+        6_144,
+        7_168,
+        8_192,
+        14_336,
+        16_640,
+        28_672,
+        32_768,
+        32_769,
+    ],
 )
 def test_fused_preparation_chunking_and_fusion_extent_contracts(in_features: int) -> None:
     chunks = fused_preparation_chunks(in_features)
     plan = nvidia_policy.select_execution_plan(_SM120, in_features=in_features)
     _assert_valid_nvidia_schedule(plan)
 
-    if in_features > 49_152:
+    if in_features > 32_768:
         assert chunks is None
         assert not plan.fuse_rotation_quantization
         return
 
     assert chunks is not None
     chunk_count, chunk_size = chunks
-    assert chunk_count in (1, 2, 3)
+    assert 1 <= chunk_count <= 8
     assert _is_power_of_two(chunk_size)
-    assert 128 <= chunk_size <= 16_384
+    assert 256 <= chunk_size <= 4_096
     if chunk_count == 1:
-        assert chunk_size <= 8_192
+        assert chunk_size <= 4_096
     assert chunk_count * chunk_size >= in_features
     assert (chunk_count - 1) * chunk_size < in_features
     assert plan.fuse_rotation_quantization is True
+    assert plan.fused_num_warps == chunk_size // 256
 
 
 def test_shape_free_defaults_select_expected_kernel_families() -> None:
@@ -284,10 +300,9 @@ def test_sm8x_preparation_depends_only_on_in_features(architecture, in_features)
         assert plan.fuse_rotation_quantization is sm120.fuse_rotation_quantization
         assert plan.rotation_num_warps == sm120.rotation_num_warps
         assert plan.quantization_num_warps == sm120.quantization_num_warps
-    if in_features <= 1_024:
+    assert plans[0].fused_num_warps == sm120.fused_num_warps
+    if in_features <= 256:
         assert plans[0].fused_num_warps == 1
-    else:
-        assert plans[0].fused_num_warps == sm120.fused_num_warps
 
 
 @pytest.mark.parametrize("architecture", ["sm89", "sm120"])

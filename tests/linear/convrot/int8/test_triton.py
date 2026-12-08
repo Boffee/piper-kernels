@@ -170,7 +170,7 @@ def test_scaled_projection_tile_supports_specialized_epilogues() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.parametrize(
     "in_features",
-    [512, 5_376, 7_168, 9_728, 14_336, 16_640, 28_672, 40_960, 49_152],
+    [512, 5_376, 7_168, 8_192, 9_728, 14_336, 16_640, 28_672, 32_768],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA-only low-level utility")
@@ -212,7 +212,7 @@ def test_fused_rotation_quantization_matches_fp32_rotation_exactly(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.parametrize(
     "in_features",
-    [512, 5_376, 9_728, 14_336, 16_640, 28_672, 40_960, 49_152],
+    [512, 5_376, 8_192, 9_728, 14_336, 16_640, 28_672, 32_768],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("up_first", [False, True], ids=["gate-up", "up-gate"])
@@ -267,7 +267,7 @@ def test_fused_swiglu_preparation_matches_materialized_path(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.parametrize(
     "in_features",
-    [512, 5_376, 14_336, 16_640, 28_672, 40_960],
+    [512, 5_376, 8_192, 14_336, 16_640, 28_672, 32_768],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA-only low-level utility")

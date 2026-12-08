@@ -1,32 +1,33 @@
-"""Chunk planning for rowwise ConvRot INT8 packing."""
+"""Chunk planning for single-pass rowwise ConvRot INT8 preparation."""
+
+MAX_FUSED_PREPARATION_WIDTH = 32768
 
 
 def fused_preparation_chunks(in_features: int) -> tuple[int, int] | None:
-    """Return ``(chunk_count, chunk_size)`` for fused row rotation and packing.
+    """Return ``(chunk_count, chunk_size)`` for single-pass row preparation.
 
-    Preserve the inexpensive single-chunk path for small rows. Above it, choose
-    the supported layout with the least padded work, preferring fewer chunks on
-    ties.
+    Supports ``1 <= in_features <= 32768`` using ``1..8`` equal power-of-two
+    chunks of ``256..4096`` elements (``num_warps == chunk_size // 256``),
+    keeping every tuned NVIDIA SM80+ and AMD RDNA4 launch in 32-lane registers
+    with ``<= 64 B`` shared memory/LDS and zero spills.
     """
-    block_size = max(128, 1 << (in_features - 1).bit_length())
-    if block_size <= 4096:
-        return 1, block_size
-
-    candidates: list[tuple[int, int]] = []
-    for chunk_count in (1, 2, 3):
-        chunk_width = (in_features + chunk_count - 1) // chunk_count
-        chunk_size = max(128, 1 << (chunk_width - 1).bit_length())
-        if chunk_size > 16384:
-            continue
-        if chunk_count == 1 and chunk_size > 8192:
-            continue
-        if chunk_size * (chunk_count - 1) >= in_features:
-            continue
-        candidates.append((chunk_count, chunk_size))
-
-    if not candidates:
+    if in_features <= 0 or in_features > MAX_FUSED_PREPARATION_WIDTH:
         return None
-    return min(
-        candidates,
-        key=lambda candidate: (candidate[0] * candidate[1], candidate[0]),
-    )
+    if in_features <= 4096:
+        return 1, max(256, 1 << (in_features - 1).bit_length())
+    if in_features <= 6144:
+        return 3, 2048
+    return (in_features + 4095) // 4096, 4096
+
+
+def fused_preparation_warps(chunk_size: int) -> int:
+    """Return concrete 32-lane launch warp count ``chunk_size // 256``."""
+    if chunk_size <= 256:
+        return 1
+    if chunk_size <= 512:
+        return 2
+    if chunk_size <= 1024:
+        return 4
+    if chunk_size <= 2048:
+        return 8
+    return 16

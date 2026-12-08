@@ -4,9 +4,9 @@ Supports RDNA4 HIP architectures (``gfx1200``, ``gfx1201``) on Linux and Windows
 with hardware correctness and performance measurements on RX 9070 XT (``gfx1201``).
 Unsupported targets fall back to the portable reference path or raise ``ValueError``.
 
-Preparation chooses up to three group-aligned power-of-two segments, fusing
-rotation and quantization through 16,384 input features before falling back to a
-split path. On ``gfx1201``, short batches with known ``out_features`` use
+Preparation uses shared single-pass in-register chunking through 32,768 input
+features before falling back to split/streaming-K tiling. On ``gfx1201``, short
+batches with known ``out_features`` use
 single-M-tile schedules (``(16, 64, 256)`` / 4 warps for ``1..16`` rows, paired
 with Split-K when column parallelism alone cannot saturate the GPU;
 ``(32, 128, 64)`` / 4 warps for ``17..32`` rows; and ``(64, 128, 64)`` / 4 warps
@@ -28,11 +28,12 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
     rdna4_int8_accumulator_seed,
 )
+from piper_kernels.weights._convrot.int8._packing import (
+    fused_preparation_chunks,
+    fused_preparation_warps,
+)
 
 from .._plan import LinearExecutionPlan
-
-# Maximum feature width fused into a single rotation-and-quantization kernel.
-_MAX_FUSED_PREPARATION_WIDTH = 16384
 
 _MIN_GFX1201_MATMUL_TILES = RDNA4_MIN_FULL_GRID_TILES
 
@@ -62,27 +63,7 @@ def supports_target(target: AcceleratorTarget) -> bool:
 
 def supports_fused_preparation(in_features: int) -> bool:
     """Return whether AMD fuses rotation and quantization for ``in_features``."""
-    return 0 < in_features <= _MAX_FUSED_PREPARATION_WIDTH
-
-
-def preparation_blocks(row_width: int) -> tuple[int, int, int]:
-    """Choose up to three group-aligned power-of-two row segments."""
-    if row_width <= 0:
-        raise ValueError("ConvRot preparation row width must be positive")
-    if (row_width & (row_width - 1)) == 0:
-        return row_width, 0, 0
-
-    leading_block = 1 << (row_width.bit_length() - 1)
-    tail_width = row_width - leading_block
-    tail_block = 1 << (tail_width - 1).bit_length()
-    leading_tail = (leading_block, tail_block, 0)
-
-    equal_block_width = (row_width + 2) // 3
-    equal_block = 1 << (equal_block_width - 1).bit_length()
-    equal_count = (row_width + equal_block - 1) // equal_block
-    if equal_count in (2, 3) and equal_count * equal_block <= leading_block + tail_block:
-        return (equal_block, equal_block, equal_block if equal_count == 3 else 0)
-    return leading_tail
+    return fused_preparation_chunks(in_features) is not None
 
 
 def matmul_group_m(plan: LinearExecutionPlan) -> int:
@@ -228,15 +209,8 @@ def select_execution_plan(
         raise ValueError(f"ConvRot INT8 execution has no optimized policy for {target}")
     if in_features <= 0:
         raise ValueError("ConvRot preparation row width must be positive")
-    block_size = max(128, 1 << (in_features - 1).bit_length())
-    if in_features & (in_features - 1):
-        fused_num_warps = 8 if block_size > 8192 else 4
-    elif block_size > 8192:
-        fused_num_warps = 16
-    elif block_size > 2048:
-        fused_num_warps = 8
-    else:
-        fused_num_warps = 4
+    fused_chunks = fused_preparation_chunks(in_features)
+    fused_num_warps = 4 if fused_chunks is None else fused_preparation_warps(fused_chunks[1])
     # At 8 KiB row-stride multiples, fetching 128 adjacent K bytes improves
     # throughput on gfx1201. Halve N to keep the accumulator spill-free.
     # Keep the existing tile for underfilled grids: below two workgroups per

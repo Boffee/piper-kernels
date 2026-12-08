@@ -12,19 +12,13 @@ when operands do not meet the selected Gluon kernel's alignment contract.
 import torch
 import triton
 
-from piper_kernels._input_activations import (
-    ActivationSpec,
-    input_activation_width,
-    validate_activation_spec,
-)
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights._convrot import triton as convrot_backend
-from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 from piper_kernels.weights._convrot.int8.triton import (
+    fused_rotate_quantize_input,  # noqa: F401 - shared LinearBackend kernel contract
     quantize_input,  # noqa: F401 - shared LinearBackend kernel contract
-    rotate_quantize_rows_kernel,
 )
 
 from .._plan import LinearExecutionPlan
@@ -40,81 +34,6 @@ from .policy import NvidiaExecutionPlan
 dynamic_m_int8_residual_matmul_kernel = triton.jit(do_not_specialize=["m"])(
     int8_residual_matmul_kernel.fn
 )
-
-
-def fused_rotate_quantize_input(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
-    input_qdata: torch.Tensor,
-    row_scales: torch.Tensor,
-    group_size: int,
-    *,
-    activation_fn: str | None = None,
-    input_scale: torch.Tensor | None = None,
-    up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
-    num_warps: int,
-    target: AcceleratorTarget | None = None,
-) -> None:
-    """Rotate and quantize to ``input_qdata`` without a rotated intermediate.
-
-    ``input_qdata`` defines the activated row width. SwiGLU requires a raw
-    ``[gate | up]`` input (or ``[up | gate]`` when ``up_first=True``) with
-    twice that width.
-    """
-    spec = validate_activation_spec(
-        activation_fn,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-    )
-    if input.ndim != 2 or input_qdata.ndim != 2:
-        raise ValueError(
-            "fused preparation tensors must be 2-D, "
-            f"got shapes {tuple(input.shape)} and {tuple(input_qdata.shape)}"
-        )
-    m, k = input_qdata.shape
-    expected_input_shape = (m, k * input_activation_width(spec.activation_fn))
-    if tuple(input.shape) != expected_input_shape:
-        raise ValueError(
-            f"fused preparation input must have shape {expected_input_shape}, "
-            f"got {tuple(input.shape)}"
-        )
-    target = AcceleratorTarget.from_device(input.device) if target is None else target
-    if not policy.supports_preparation_target(target):
-        raise ValueError(f"ConvRot INT8 preparation has no optimized policy for {target}")
-    fused_chunks = fused_preparation_chunks(k)
-    if fused_chunks is None:
-        raise ValueError(f"fused preparation does not support row width {k}")
-    chunk_count, chunk_size = fused_chunks
-    use_warp32, launch_warps, _, _ = convrot_backend.warp32_launch_config(
-        target, m, chunk_size, group_size, default_num_warps=num_warps
-    )
-    pdl_launch_dependents = target.supports_pdl
-    with device_context(input.device):
-        rotate_quantize_rows_kernel[(m,)](
-            input,
-            input_qdata,
-            row_scales,
-            k,
-            block0=chunk_size,
-            block1=chunk_size if chunk_count >= 2 else 0,
-            block2=chunk_size if chunk_count >= 3 else 0,
-            group_size=group_size,
-            inverse_sqrt_group=group_size**-0.5,
-            activation_fn=spec.activation_fn,
-            static_scale_ptr=input_scale,
-            accelerator_backend=target.backend,
-            up_first=spec.up_first,
-            **spec.swiglu_kernel_kwargs(),
-            use_warp32=use_warp32,
-            pdl_launch_dependents=pdl_launch_dependents,
-            num_warps=launch_warps,
-        )
 
 
 def launch_int8_residual_matmul(

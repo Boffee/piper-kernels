@@ -52,18 +52,21 @@ def test_factorized_h4_rotation_handles_rounding_boundary_values(
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
 @pytest.mark.parametrize(
-    ("width", "blocks"),
+    ("width", "group_size"),
     [
-        (5376, (4096, 2048, 0)),
-        (9216, (8192, 1024, 0)),
-        (12288, (4096, 4096, 4096)),
+        (128, 64),
+        (5376, 256),
+        (8192, 256),
+        (12288, 256),
+        (16384, 256),
+        (28672, 256),
     ],
 )
 @pytest.mark.parametrize("activation_fn", [None, "gelu_tanh", "swiglu"])
 @pytest.mark.parametrize("static", [False, True])
-def test_rotate_quantize_rows_unequal_chunks_and_folded_norm_match_unfolded(
+def test_rotate_quantize_rows_multi_chunk_matches_split(
     width: int,
-    blocks: tuple[int, int, int],
+    group_size: int,
     activation_fn: str | None,
     static: bool,
 ) -> None:
@@ -72,45 +75,44 @@ def test_rotate_quantize_rows_unequal_chunks_and_folded_norm_match_unfolded(
     raw_width = width * (2 if activation_fn == "swiglu" else 1)
     x = torch.randn(rows, raw_width, dtype=torch.bfloat16, device="cuda")
     input_scale = torch.tensor(0.03, dtype=torch.float32, device="cuda") if static else None
-    backend = "hip" if torch.version.hip is not None else "cuda"
 
-    folded_q = torch.empty((rows, width), dtype=torch.int8, device="cuda")
-    folded_s = torch.empty(rows, dtype=torch.float32, device="cuda")
-    unfolded_q = torch.empty_like(folded_q)
-    unfolded_s = torch.empty_like(folded_s)
+    fused_q = torch.empty((rows, width), dtype=torch.int8, device="cuda")
+    fused_s = torch.empty(rows, dtype=torch.float32, device="cuda")
+    split_q = torch.empty_like(fused_q)
+    split_s = torch.empty_like(fused_s)
 
-    int8_weight_triton.rotate_quantize_rows_kernel[(rows,)](
+    int8_weight_triton.fused_rotate_quantize_input(
         x,
-        folded_q,
-        folded_s,
-        width,
-        block0=blocks[0],
-        block1=blocks[1],
-        block2=blocks[2],
-        group_size=256,
-        inverse_sqrt_group=256**-0.5,
+        fused_q,
+        fused_s,
+        group_size,
         activation_fn=activation_fn,
-        accelerator_backend=backend,
-        static_scale_ptr=input_scale,
-        fold_norm_into_scale=True,
-        num_warps=4,
+        input_scale=input_scale,
     )
-    int8_weight_triton.rotate_quantize_rows_kernel[(rows,)](
+    int8_weight_triton.split_rotate_quantize_input(
         x,
-        unfolded_q,
-        unfolded_s,
-        width,
-        block0=blocks[0],
-        block1=blocks[1],
-        block2=blocks[2],
-        group_size=256,
-        inverse_sqrt_group=256**-0.5,
-        activation_fn=activation_fn,
-        accelerator_backend=backend,
-        static_scale_ptr=input_scale,
-        fold_norm_into_scale=False,
-        num_warps=4,
+        split_q,
+        split_s,
+        group_size,
+        activation=int8_weight_triton.ActivationSpec(activation_fn=activation_fn),
+        input_scale=input_scale,
     )
 
-    assert torch.equal(folded_q, unfolded_q)
-    assert torch.equal(folded_s, unfolded_s)
+    assert torch.equal(fused_q, split_q)
+    assert torch.equal(fused_s, split_s)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_rotate_quantize_rows_preserves_fp32_range(dtype: torch.dtype) -> None:
+    """Verify per-stage 0.5 H4 normalization prevents FLT_MAX overflow on wide prep."""
+    rows, width, group_size = 2, 8192, 256
+    hi = torch.full((rows, width), 1.0e38, dtype=dtype, device="cuda")
+    hi[1, 1::2] = -1.0e38
+    fused_q = torch.empty((rows, width), dtype=torch.int8, device="cuda")
+    fused_s = torch.empty(rows, dtype=torch.float32, device="cuda")
+
+    int8_weight_triton.fused_rotate_quantize_input(hi, fused_q, fused_s, group_size)
+    assert fused_s.isfinite().all()
+    assert (fused_s > 0).all()

@@ -10,7 +10,11 @@ import triton
 import triton.language as tl
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
-from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations import (
+    ActivationSpec,
+    input_activation_width,
+    validate_activation_spec,
+)
 from piper_kernels._stochastic_quantization.triton import stochastic_round_to_int
 from piper_kernels._triton._collectives import (
     _advance_step,
@@ -28,7 +32,9 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.warp32 import convrot_quantize_row_warp32
 from piper_kernels.weights._convrot import triton as convrot_backend
+from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
 
 _SPLIT_K_BLOCK_K = 1024
@@ -61,80 +67,144 @@ def _quantize_int8(values, scale, accelerator_backend: tl.constexpr):
 
 
 @triton.jit
-def _store_quantized_chunk(
-    q_ptr,
-    output_row_offset,
-    row_width,
-    chunk_start: tl.constexpr,
-    chunk_offsets,
-    values,
-    scale,
-    accelerator_backend: tl.constexpr,
-):
-    offsets = chunk_start + chunk_offsets
-    quantized = _quantize_int8(values, scale, accelerator_backend)
-    tl.store(
-        q_ptr + output_row_offset + offsets,
-        quantized,
-        mask=offsets < row_width,
-    )
-
-
-@triton.jit
-def _load_and_store_static_chunk(
+def _load_activated_rot_chunk(
     x_ptr,
-    q_ptr,
     input_row_offset,
-    output_row_offset,
-    row_width,
-    scale,
-    chunk_start: tl.constexpr,
+    aligned_width,
+    chunk_idx: tl.constexpr,
     chunk_size: tl.constexpr,
     group_size: tl.constexpr,
-    inverse_sqrt_group: tl.constexpr,
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
-    up_first: tl.constexpr = False,
-    gate_bound=0.0,
-    up_bound=0.0,
-    gate_alpha=1.0,
-    up_bias=0.0,
-    is_clamped: tl.constexpr = False,
-    has_affine: tl.constexpr = False,
-    use_warp32: tl.constexpr = False,
+    up_first: tl.constexpr,
+    gate_bound,
+    up_bound,
+    gate_alpha,
+    up_bias,
+    is_clamped: tl.constexpr,
+    has_affine: tl.constexpr,
 ):
     chunk_offsets = tl.arange(0, chunk_size)
-    values = convrot_backend.load_activated_rotated_chunk(
+    return convrot_backend.load_activated_rotated_chunk(
         x_ptr,
         input_row_offset,
-        row_width,
-        chunk_start,
+        aligned_width,
+        chunk_idx * chunk_size,
         chunk_offsets,
         chunk_size,
         group_size,
-        inverse_sqrt_group,
+        1.0,
         activation_fn,
         accelerator_backend,
         up_first,
-        False,
+        True,
         gate_bound,
         up_bound,
         gate_alpha,
         up_bias,
         is_clamped,
         has_affine,
-        use_warp32,
+        True,
     )
+
+
+@triton.jit
+def _store_quantized_chunk(
+    q_ptr,
+    output_row_offset,
+    aligned_width,
+    chunk_idx: tl.constexpr,
+    chunk_size: tl.constexpr,
+    values,
+    scale,
+    accelerator_backend: tl.constexpr,
+):
+    offsets = chunk_idx * chunk_size + tl.arange(0, chunk_size)
+    tl.store(
+        q_ptr + output_row_offset + offsets,
+        _quantize_int8(values, scale, accelerator_backend),
+        mask=offsets < aligned_width,
+    )
+
+
+@triton.jit
+def _quant_activated_chunks_rec(
+    x_ptr,
+    q_ptr,
+    input_row_offset,
+    output_row_offset,
+    aligned_width,
+    row_max,
+    chunk_idx: tl.constexpr,
+    num_chunks: tl.constexpr,
+    chunk_size: tl.constexpr,
+    group_size: tl.constexpr,
+    activation_fn: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+    up_first: tl.constexpr,
+    gate_bound,
+    up_bound,
+    gate_alpha,
+    up_bias,
+    is_clamped: tl.constexpr,
+    has_affine: tl.constexpr,
+):
+    rot = _load_activated_rot_chunk(
+        x_ptr,
+        input_row_offset,
+        aligned_width,
+        chunk_idx,
+        chunk_size,
+        group_size,
+        activation_fn,
+        accelerator_backend,
+        up_first,
+        gate_bound,
+        up_bound,
+        gate_alpha,
+        up_bias,
+        is_clamped,
+        has_affine,
+    )
+    row_max = tl.maximum(row_max, tl.max(tl.abs(rot), axis=0))
+    if chunk_idx + 1 < num_chunks:
+        scale = _quant_activated_chunks_rec(
+            x_ptr,
+            q_ptr,
+            input_row_offset,
+            output_row_offset,
+            aligned_width,
+            row_max,
+            chunk_idx + 1,
+            num_chunks,
+            chunk_size,
+            group_size,
+            activation_fn,
+            accelerator_backend,
+            up_first,
+            gate_bound,
+            up_bound,
+            gate_alpha,
+            up_bias,
+            is_clamped,
+            has_affine,
+        )
+    else:
+        scale = tl.maximum(
+            int8_scale_from_max(row_max, accelerator_backend == "hip"),
+            1e-30,
+        )
     _store_quantized_chunk(
         q_ptr,
         output_row_offset,
-        row_width,
-        chunk_start,
-        chunk_offsets,
-        values,
+        aligned_width,
+        chunk_idx,
+        chunk_size,
+        rot,
         scale,
         accelerator_backend,
     )
+    return scale
 
 
 @triton.jit(do_not_specialize=["gate_bound", "up_bound", "gate_alpha", "up_bias", "rows"])
@@ -143,15 +213,12 @@ def rotate_quantize_rows_kernel(
     q_ptr,
     scale_ptr,
     row_width,
-    block0: tl.constexpr,
-    block1: tl.constexpr,
-    block2: tl.constexpr,
+    chunk_size: tl.constexpr,
+    num_chunks: tl.constexpr,
     group_size: tl.constexpr,
-    inverse_sqrt_group: tl.constexpr,
     activation_fn: tl.constexpr,
     accelerator_backend: tl.constexpr,
     static_scale_ptr=None,
-    fold_norm_into_scale: tl.constexpr = False,
     up_first: tl.constexpr = False,
     gate_bound=0.0,
     up_bound=0.0,
@@ -160,16 +227,16 @@ def rotate_quantize_rows_kernel(
     is_clamped: tl.constexpr = False,
     has_affine: tl.constexpr = False,
     rows=None,
-    use_warp32: tl.constexpr = False,
     pdl_launch_dependents: tl.constexpr = False,
 ):
-    """Rotate and quantize a row held as one, two, or three group-aligned chunks.
+    """Rotate and quantize one row across ``1..8`` register chunks (0 B rotation SMEM/LDS).
 
-    Dynamic scaling keeps rotated chunks live until the row maximum is known.
-    Static scaling quantizes and stores each chunk immediately. When
-    ``fold_norm_into_scale`` is set (dynamic scaling only), the exact
-    power-of-two group normalization factor is applied once to the stored row
-    scale instead of every rotated value.
+    Plain rows delegate directly to :func:`convrot_quantize_row_warp32`; activated
+    rows fuse ``gelu_tanh`` / ``swiglu`` with the same per-stage ``0.5`` H4
+    normalization and single-pass register accumulation. Precondition: launched
+    with ``num_warps == chunk_size // 256``, ``chunk_size`` a power of two in
+    ``[256, 4096]``, ``1 <= num_chunks <= 8``, and ``group_size in (16, 64, 256)``
+    on NVIDIA SM80+ or AMD RDNA4.
     """
     gdc_launch_dependents(pdl_launch_dependents, 8)
     row = tl.program_id(0)
@@ -178,44 +245,38 @@ def rotate_quantize_rows_kernel(
             return
     aligned_width = tl.cast((tl.cast(row_width, tl.uint32) // group_size) * group_size, tl.int32)
     row_i64 = row.to(tl.int64)
+    if activation_fn is None:
+        convrot_quantize_row_warp32(
+            x_ptr,
+            q_ptr,
+            scale_ptr,
+            static_scale_ptr,
+            row_i64,
+            aligned_width,
+            aligned_width.to(tl.int64),
+            1,
+            group_size=group_size,
+            block_size=chunk_size,
+            num_chunks=num_chunks,
+            has_static_scale=static_scale_ptr is not None,
+            k_contiguous=True,
+            accelerator_backend=accelerator_backend,
+        )
+        return
+
     input_row_width = aligned_width * (2 if activation_fn == "swiglu" else 1)
     input_row_offset = row_i64 * input_row_width
     output_row_offset = row_i64 * aligned_width
-
     if static_scale_ptr is not None:
-        scale = tl.load(static_scale_ptr)
-        static_head = (
-            x_ptr,
-            q_ptr,
-            input_row_offset,
-            output_row_offset,
-            aligned_width,
-            scale,
-        )
-        _load_and_store_static_chunk(
-            *static_head,
-            0,
-            block0,
-            group_size,
-            inverse_sqrt_group,
-            activation_fn,
-            accelerator_backend,
-            up_first,
-            gate_bound,
-            up_bound,
-            gate_alpha,
-            up_bias,
-            is_clamped,
-            has_affine,
-            use_warp32,
-        )
-        if block1 > 0:
-            _load_and_store_static_chunk(
-                *static_head,
-                block0,
-                block1,
+        scale = tl.load(static_scale_ptr).to(tl.float32)
+        for chunk_idx in tl.static_range(0, num_chunks):  # pyright: ignore[reportGeneralTypeIssues]
+            rot = _load_activated_rot_chunk(
+                x_ptr,
+                input_row_offset,
+                aligned_width,
+                chunk_idx,
+                chunk_size,
                 group_size,
-                inverse_sqrt_group,
                 activation_fn,
                 accelerator_backend,
                 up_first,
@@ -225,129 +286,41 @@ def rotate_quantize_rows_kernel(
                 up_bias,
                 is_clamped,
                 has_affine,
-                use_warp32,
             )
-        if block2 > 0:
-            _load_and_store_static_chunk(
-                *static_head,
-                block0 + block1,
-                block2,
-                group_size,
-                inverse_sqrt_group,
-                activation_fn,
+            _store_quantized_chunk(
+                q_ptr,
+                output_row_offset,
+                aligned_width,
+                chunk_idx,
+                chunk_size,
+                rot,
+                scale,
                 accelerator_backend,
-                up_first,
-                gate_bound,
-                up_bound,
-                gate_alpha,
-                up_bias,
-                is_clamped,
-                has_affine,
-                use_warp32,
             )
         tl.store(scale_ptr + row_i64, scale)
         return
 
-    load_norm: tl.constexpr = tl.constexpr(1.0) if fold_norm_into_scale else inverse_sqrt_group
-    load_head = (x_ptr, input_row_offset, aligned_width)
-    offsets0 = tl.arange(0, block0)
-    values0 = convrot_backend.load_activated_rotated_chunk(
-        *load_head,
+    scale = _quant_activated_chunks_rec(
+        x_ptr,
+        q_ptr,
+        input_row_offset,
+        output_row_offset,
+        aligned_width,
+        tl.full((), 0.0, dtype=tl.float32),
         0,
-        offsets0,
-        block0,
+        num_chunks,
+        chunk_size,
         group_size,
-        load_norm,
         activation_fn,
         accelerator_backend,
         up_first,
-        False,
         gate_bound,
         up_bound,
         gate_alpha,
         up_bias,
         is_clamped,
         has_affine,
-        use_warp32,
     )
-    row_max = tl.max(tl.abs(values0).to(tl.float32), axis=0)
-    if block1 > 0:
-        offsets1 = tl.arange(0, block1)
-        values1 = convrot_backend.load_activated_rotated_chunk(
-            *load_head,
-            block0,
-            offsets1,
-            block1,
-            group_size,
-            load_norm,
-            activation_fn,
-            accelerator_backend,
-            up_first,
-            False,
-            gate_bound,
-            up_bound,
-            gate_alpha,
-            up_bias,
-            is_clamped,
-            has_affine,
-            use_warp32,
-        )
-        row_max = tl.maximum(row_max, tl.max(tl.abs(values1).to(tl.float32), axis=0))
-    if block2 > 0:
-        offsets2 = tl.arange(0, block2)
-        values2 = convrot_backend.load_activated_rotated_chunk(
-            *load_head,
-            block0 + block1,
-            offsets2,
-            block2,
-            group_size,
-            load_norm,
-            activation_fn,
-            accelerator_backend,
-            up_first,
-            False,
-            gate_bound,
-            up_bound,
-            gate_alpha,
-            up_bias,
-            is_clamped,
-            has_affine,
-            use_warp32,
-        )
-        row_max = tl.maximum(row_max, tl.max(tl.abs(values2).to(tl.float32), axis=0))
-
-    if fold_norm_into_scale:
-        # Every supported group has an exact power-of-two normalization factor.
-        # Apply it once to the stored row scale instead of every rotated value.
-        quantize_scale = tl.maximum(
-            int8_scale_from_max(row_max, accelerator_backend == "hip"),
-            1e-30 / inverse_sqrt_group,
-        )
-        scale = quantize_scale * inverse_sqrt_group
-    else:
-        scale = tl.maximum(int8_scale_from_max(row_max, accelerator_backend == "hip"), 1e-30)
-        quantize_scale = scale
-
-    store_head = (q_ptr, output_row_offset, aligned_width)
-    _store_quantized_chunk(*store_head, 0, offsets0, values0, quantize_scale, accelerator_backend)
-    if block1 > 0:
-        _store_quantized_chunk(
-            *store_head,
-            block0,
-            offsets1,  # pyright: ignore[reportPossiblyUnboundVariable]
-            values1,  # pyright: ignore[reportPossiblyUnboundVariable]
-            quantize_scale,
-            accelerator_backend,
-        )
-    if block2 > 0:
-        _store_quantized_chunk(
-            *store_head,
-            block0 + block1,
-            offsets2,  # pyright: ignore[reportPossiblyUnboundVariable]
-            values2,  # pyright: ignore[reportPossiblyUnboundVariable]
-            quantize_scale,
-            accelerator_backend,
-        )
     tl.store(scale_ptr + row_i64, scale)
 
 
@@ -605,6 +578,133 @@ def rotate_quantize_streaming_rows_kernel(
 
 
 _DEFAULT_ACTIVATION = ActivationSpec()
+
+
+def fused_rotate_quantize_input(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    input_qdata: torch.Tensor,
+    row_scales: torch.Tensor,
+    group_size: int,
+    *,
+    activation_fn: str | None = None,
+    input_scale: torch.Tensor | None = None,
+    up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
+    num_warps: int | None = None,  # noqa: ARG001 - LinearBackend protocol compatibility
+    target: AcceleratorTarget | None = None,
+) -> None:
+    """Rotate and quantize to ``input_qdata`` in a single in-register pass.
+
+    Shared by NVIDIA SM80+ and AMD RDNA4 launchers. ``input_qdata`` defines the
+    activated row width; SwiGLU requires a raw ``[gate | up]`` (or ``[up | gate]``
+    when ``up_first=True``) input with twice that width.
+    """
+    spec = validate_activation_spec(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
+    if input.ndim != 2 or input_qdata.ndim != 2:
+        raise ValueError(
+            "fused preparation tensors must be 2-D, "
+            f"got shapes {tuple(input.shape)} and {tuple(input_qdata.shape)}"
+        )
+    m, k = input_qdata.shape
+    expected_input_shape = (m, k * input_activation_width(spec.activation_fn))
+    if tuple(input.shape) != expected_input_shape:
+        raise ValueError(
+            f"fused preparation input must have shape {expected_input_shape}, "
+            f"got {tuple(input.shape)}"
+        )
+    resolved = AcceleratorTarget.from_device(input.device) if target is None else target
+    fused_chunks = fused_preparation_chunks(k)
+    if fused_chunks is None:
+        raise ValueError(f"fused preparation does not support row width {k}")
+    chunk_count, chunk_size = fused_chunks
+    use_warp32, launch_warps, grid_x, compiler_options = convrot_backend.warp32_launch_config(
+        resolved, m, chunk_size, group_size, default_num_warps=4
+    )
+    if not use_warp32:
+        raise ValueError(f"ConvRot INT8 preparation has no optimized policy for {resolved}")
+    rows_arg: int | None = m if resolved.is_amd_hip else None
+    with device_context(input.device):
+        rotate_quantize_rows_kernel[(grid_x,)](
+            input,
+            input_qdata,
+            row_scales,
+            k,
+            chunk_size=chunk_size,
+            num_chunks=chunk_count,
+            group_size=group_size,
+            activation_fn=spec.activation_fn,
+            accelerator_backend=resolved.backend,
+            static_scale_ptr=input_scale,
+            up_first=spec.up_first,
+            **spec.swiglu_kernel_kwargs(),
+            rows=rows_arg,
+            pdl_launch_dependents=resolved.supports_pdl,
+            num_warps=launch_warps,
+            **compiler_options,
+        )
+
+
+def rotate_quantize_input(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    input_qdata: torch.Tensor,
+    row_scales: torch.Tensor,
+    group_size: int,
+    *,
+    activation: ActivationSpec = _DEFAULT_ACTIVATION,
+    input_scale: torch.Tensor | None = None,
+    target: AcceleratorTarget | None = None,
+    streaming_min_rows: int = _DEFAULT_STREAMING_MIN_ROWS,
+) -> None:
+    """Rotate and quantize any supported width via single-pass or split/streaming-K."""
+    m, k = input_qdata.shape
+    if m == 0:
+        return
+    if k == 0:
+        if input_scale is None:
+            row_scales.fill_(1e-30)
+        else:
+            row_scales.copy_(input_scale.reshape(()).expand_as(row_scales))
+        return
+    resolved = AcceleratorTarget.from_device(input.device) if target is None else target
+    fused_chunks = fused_preparation_chunks(k)
+    if fused_chunks is not None and convrot_backend.supports_warp32_rotation(
+        resolved, fused_chunks[1], group_size
+    ):
+        fused_rotate_quantize_input(
+            input,
+            input_qdata,
+            row_scales,
+            group_size,
+            activation_fn=activation.activation_fn,
+            input_scale=input_scale,
+            up_first=activation.up_first,
+            gate_bound=activation.gate_bound,
+            up_bound=activation.up_bound,
+            gate_alpha=activation.gate_alpha,
+            up_bias=activation.up_bias,
+            target=resolved,
+        )
+        return
+    split_rotate_quantize_input(
+        input,
+        input_qdata,
+        row_scales,
+        group_size,
+        activation=activation,
+        input_scale=input_scale,
+        target=resolved,
+        streaming_min_rows=streaming_min_rows,
+    )
 
 
 def split_rotate_quantize_input(

@@ -26,7 +26,9 @@ policy = nvidia_kernels.policy
 def test_nvidia_preparation_compiles_without_a_device(architecture, static):
     target = AcceleratorTarget("cuda", f"sm{architecture}")
     plan = policy.select_execution_plan(target, in_features=5376)
-    chunk_count, chunk_size = fused_preparation_chunks(5376)
+    chunks = fused_preparation_chunks(5376)
+    assert chunks is not None
+    chunk_count, chunk_size = chunks
     source = ASTSource(
         kernels_weights.rotate_quantize_rows_kernel,
         {
@@ -41,30 +43,30 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
             "up_bias": "fp32",
         },
         constexprs={
-            "block0": chunk_size,
-            "block1": chunk_size if chunk_count >= 2 else 0,
-            "block2": chunk_size if chunk_count >= 3 else 0,
+            "chunk_size": chunk_size,
+            "num_chunks": chunk_count,
             "group_size": 256,
-            "inverse_sqrt_group": 256**-0.5,
             "activation_fn": "gelu_tanh",
             "accelerator_backend": "cuda",
-            "fold_norm_into_scale": False,
             "up_first": False,
             "is_clamped": False,
             "has_affine": False,
             "rows": None,
-            "use_warp32": False,
             "pdl_launch_dependents": architecture >= 100,
             **({} if static else {"static_scale_ptr": None}),
         },
+        attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
     )
-    compiled = triton.compile(
+    compiled, spills = compile_with_spill_stores(
         source,
-        target=GPUTarget("cuda", architecture, 32),
-        options={"num_warps": plan.fused_num_warps},
+        GPUTarget("cuda", architecture, 32),
+        {"num_warps": plan.fused_num_warps},
     )
     assert compiled.asm["cubin"]
+    assert "shfl.sync.bfly.b32" in compiled.asm["ptx"]
     assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (architecture >= 100)
+    assert compiled.metadata.shared <= 64
+    assert spills == 0
 
     if static:
         assert "tt.reduce" not in compiled.asm["ttir"]
@@ -1291,15 +1293,18 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
 
 @pytest.mark.parametrize("architecture", [80, 86, 89, 120, 121])
 @pytest.mark.parametrize(
-    ("block0", "block1", "block2", "group_size", "dtype", "activation"),
+    ("chunk_size", "num_chunks", "group_size", "dtype", "activation"),
     [
-        (256, 0, 0, 16, "*bf16", None),
-        (512, 0, 0, 64, "*fp16", None),
-        (2048, 0, 0, 256, "*bf16", None),
-        (2048, 0, 0, 256, "*fp32", None),
-        (4096, 0, 0, 256, "*bf16", "swiglu"),
-        (2048, 2048, 2048, 256, "*bf16", "gelu_tanh"),
-        (4096, 4096, 4096, 256, "*bf16", "swiglu"),
+        (256, 1, 16, "*bf16", None),
+        (512, 1, 64, "*fp16", None),
+        (2048, 1, 256, "*bf16", None),
+        (2048, 1, 256, "*fp32", None),
+        (4096, 1, 256, "*bf16", "swiglu"),
+        (2048, 3, 256, "*bf16", "gelu_tanh"),
+        (4096, 2, 256, "*bf16", None),
+        (4096, 3, 256, "*bf16", "swiglu"),
+        (4096, 4, 256, "*bf16", "swiglu"),
+        (4096, 8, 256, "*bf16", "swiglu"),
     ],
     ids=[
         "plain-k256-gs16-bf16",
@@ -1308,14 +1313,16 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
         "plain-k2048-gs256-fp32",
         "swiglu-k4096-bf16",
         "gelu-3x2048-bf16",
+        "plain-2x4096-bf16",
         "swiglu-3x4096-bf16",
+        "swiglu-4x4096-bf16",
+        "swiglu-8x4096-bf16",
     ],
 )
 def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
     architecture: int,
-    block0: int,
-    block1: int,
-    block2: int,
+    chunk_size: int,
+    num_chunks: int,
     group_size: int,
     dtype: str,
     activation: str | None,
@@ -1334,20 +1341,16 @@ def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
             "up_bias": "fp32",
         },
         constexprs={
-            "block0": block0,
-            "block1": block1,
-            "block2": block2,
+            "chunk_size": chunk_size,
+            "num_chunks": num_chunks,
             "group_size": group_size,
-            "inverse_sqrt_group": group_size**-0.5,
             "activation_fn": activation,
             "accelerator_backend": "cuda",
             "static_scale_ptr": None,
-            "fold_norm_into_scale": False,
             "up_first": False,
             "is_clamped": False,
             "has_affine": False,
             "rows": None,
-            "use_warp32": True,
             "pdl_launch_dependents": architecture >= 100,
         },
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
@@ -1355,7 +1358,7 @@ def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
     compiled, spills = compile_with_spill_stores(
         source,
         GPUTarget("cuda", architecture, 32),
-        {"num_warps": block0 // 256},
+        {"num_warps": chunk_size // 256},
     )
     assert compiled.asm["cubin"]
     assert "shfl.sync.bfly.b32" in compiled.asm["ptx"]

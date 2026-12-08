@@ -45,7 +45,7 @@ from piper_kernels._triton.warp32 import (
     rdna4_wave32_grid_x,
     warp32_row_chunks,
 )
-from piper_kernels.weights._convrot.int8.triton import split_rotate_quantize_input
+from piper_kernels.weights._convrot.int8.triton import rotate_quantize_input
 
 from .policy import (
     select_moe_router_splitk_schedule,
@@ -1292,7 +1292,7 @@ def moe_router_gpu(
                 )
 
     if convrot_group_size > 0 and not prep_done:
-        split_rotate_quantize_input(
+        rotate_quantize_input(
             x_2d.contiguous(),
             prep_qdata,
             prep_scale,
