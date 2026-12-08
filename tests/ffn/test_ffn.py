@@ -2142,3 +2142,85 @@ def test_gpu_parameterized_swiglu_ffn_trellis_compile_opcheck_and_graph() -> Non
         torch.cuda.synchronize()
         assert static_out.data_ptr() == static_res.data_ptr()
         torch.testing.assert_close(static_out, expected_g, rtol=0, atol=0)
+
+
+def test_chunked_noncontiguous_ffn_flattens_input_once_cpu() -> None:
+    """Chunked generic FFN flattens noncontiguous 3-D inputs once before slicing chunks."""
+    torch.manual_seed(1801)
+    base = torch.randn(5, 3, 16, dtype=torch.float32)
+    x_nc = base.transpose(0, 1)  # [3, 5, 16], non-view-flattenable leading dims
+    assert not x_nc.is_contiguous()
+    gu = torch.randn(32, 16, dtype=torch.float32, requires_grad=True)
+    down = torch.randn(16, 16, dtype=torch.float32, requires_grad=True)
+
+    # Keep UntypedStorage refs alive across chunks so distinct per-chunk copies cannot
+    # recycle the same address under no_grad().
+    seen_gate_up_storages: list[torch.UntypedStorage] = []
+
+    class _RecordGateUpInputMode(TorchDispatchMode):
+        def __torch_dispatch__(
+            self,
+            func: Callable[..., object],
+            types: tuple[type, ...],
+            args: tuple[object, ...] = (),
+            kwargs: dict[str, object] | None = None,
+        ) -> object:
+            if (
+                func is torch.ops.aten.mm.default
+                and len(args) >= 2
+                and isinstance(args[0], torch.Tensor)
+                and isinstance(args[1], torch.Tensor)
+                and tuple(args[1].shape) == (16, 32)
+            ):
+                seen_gate_up_storages.append(args[0].untyped_storage())
+            return func(*args, **(kwargs or {}))
+
+    # 1) Dense tensor with autograd across 4 chunks shares one flattened input storage
+    #    both in forward dispatch and in tensors retained for backward.
+    base_grad = base.detach().clone().requires_grad_(True)
+    x_grad = base_grad.transpose(0, 1)
+    saved_input_storages: list[torch.UntypedStorage] = []
+    full_input_bytes = base.numel() * base.element_size()
+
+    def _pack_hook(tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.untyped_storage().nbytes() == full_input_bytes:
+            saved_input_storages.append(tensor.untyped_storage())
+        return tensor
+
+    with (
+        _RecordGateUpInputMode(),
+        torch.autograd.graph.saved_tensors_hooks(_pack_hook, lambda t: t),
+    ):
+        out_chunked = ffn(x_grad, gu, down, chunk_rows=4)
+    assert len(seen_gate_up_storages) == 4
+    assert len({s.data_ptr() for s in seen_gate_up_storages}) == 1
+    assert len(saved_input_storages) >= 4
+    assert len({s.data_ptr() for s in saved_input_storages}) == 1
+    out_chunked.sum().backward()
+
+    base_ref = base.detach().clone().requires_grad_(True)
+    gu_ref = gu.detach().clone().requires_grad_(True)
+    down_ref = down.detach().clone().requires_grad_(True)
+    out_ref = ffn(base_ref.transpose(0, 1), gu_ref, down_ref, chunk_rows=64)
+    out_ref.sum().backward()
+    torch.testing.assert_close(out_chunked, out_ref, rtol=1e-5, atol=1e-5)
+    assert base_grad.grad is not None
+    assert base_ref.grad is not None
+    assert gu.grad is not None
+    assert gu_ref.grad is not None
+    assert down.grad is not None
+    assert down_ref.grad is not None
+    torch.testing.assert_close(base_grad.grad, base_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gu.grad, gu_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(down.grad, down_ref.grad, rtol=1e-5, atol=1e-5)
+
+    # 2) Noncontiguous dense PreparedActivation also flattens once across chunks.
+    seen_gate_up_storages.clear()
+    with torch.no_grad():
+        prep_nc = prepare_input(x_nc, gu.detach())
+        with _RecordGateUpInputMode():
+            out_prep_chunked = ffn(prep_nc, gu.detach(), down.detach(), chunk_rows=4)
+        out_prep_ref = ffn(x_nc, gu.detach(), down.detach(), chunk_rows=64)
+    assert len(seen_gate_up_storages) == 4
+    assert len({s.data_ptr() for s in seen_gate_up_storages}) == 1
+    torch.testing.assert_close(out_prep_chunked, out_prep_ref, rtol=1e-5, atol=1e-5)

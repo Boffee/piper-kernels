@@ -658,26 +658,43 @@ def _generic_default_chunk_rows(
     )
 
 
-def _slice_ffn_input(
+def _flatten_ffn_input(
     input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     rows: int,
+) -> torch.Tensor | PreparedActivation:
+    if not isinstance(input, PreparedActivation):
+        return input.reshape(rows, input.shape[-1])
+    if input.format == "dense":
+        return replace(
+            input,
+            data=input.data.reshape(rows, input.in_features),
+            leading_shape=(rows,),
+        )
+    assert input.format == "convrot_int8"
+    assert input.scale is not None
+    return replace(
+        input,
+        data=input.data.view(rows, input.in_features),
+        scale=input.scale.view(rows),
+        leading_shape=(rows,),
+    )
+
+
+def _slice_ffn_input(
+    flat_input: torch.Tensor | PreparedActivation,
     start: int,
     stop: int,
 ) -> torch.Tensor | PreparedActivation:
-    if not isinstance(input, PreparedActivation):
-        return input.reshape(rows, input.shape[-1])[start:stop]
+    if not isinstance(flat_input, PreparedActivation):
+        return flat_input[start:stop]
     chunk_len = stop - start
-    if input.format == "dense":
-        data_2d = input.data.reshape(rows, input.in_features)
-        return replace(input, data=data_2d[start:stop], leading_shape=(chunk_len,))
-    assert input.format == "convrot_int8"
-    assert input.scale is not None
-    data_2d = input.data.view(rows, input.in_features)
-    scale_1d = input.scale.view(rows)
+    if flat_input.format == "dense":
+        return replace(flat_input, data=flat_input.data[start:stop], leading_shape=(chunk_len,))
+    assert flat_input.scale is not None
     return replace(
-        input,
-        data=data_2d[start:stop],
-        scale=scale_1d[start:stop],
+        flat_input,
+        data=flat_input.data[start:stop],
+        scale=flat_input.scale[start:stop],
         leading_shape=(chunk_len,),
     )
 
@@ -777,6 +794,7 @@ def _run_generic_ffn(  # noqa: PLR0913
         )
 
     assert isinstance(rows, int)
+    flat_input = _flatten_ffn_input(input, rows)
     if requires_grad:
         residual_2d = None if residual is None else residual.reshape(rows, out_features)
         expanded_gate_2d = (
@@ -788,7 +806,7 @@ def _run_generic_ffn(  # noqa: PLR0913
         for start in range(0, rows, resolved_chunk):
             stop = min(start + resolved_chunk, rows)
             chunk_out = _run_generic_ffn_slice(
-                _slice_ffn_input(input, rows, start, stop),
+                _slice_ffn_input(flat_input, start, stop),
                 gate_up_weight,
                 down_weight,
                 gate_up_bias,
@@ -835,7 +853,7 @@ def _run_generic_ffn(  # noqa: PLR0913
             for start in range(0, rows, resolved_chunk):
                 stop = min(start + resolved_chunk, rows)
                 chunk_out = _run_generic_ffn_slice(
-                    _slice_ffn_input(input, rows, start, stop),
+                    _slice_ffn_input(flat_input, start, stop),
                     gate_up_weight,
                     down_weight,
                     gate_up_bias,
@@ -855,7 +873,7 @@ def _run_generic_ffn(  # noqa: PLR0913
         for start in range(0, rows, resolved_chunk):
             stop = min(start + resolved_chunk, rows)
             chunk_out = _run_generic_ffn_slice(
-                _slice_ffn_input(input, rows, start, stop),
+                _slice_ffn_input(flat_input, start, stop),
                 gate_up_weight,
                 down_weight,
                 gate_up_bias,
@@ -893,7 +911,7 @@ def _run_generic_ffn(  # noqa: PLR0913
     for start in range(0, rows, resolved_chunk):
         stop = min(start + resolved_chunk, rows)
         chunk_out = _run_generic_ffn_slice(
-            _slice_ffn_input(input, rows, start, stop),
+            _slice_ffn_input(flat_input, start, stop),
             gate_up_weight,
             down_weight,
             gate_up_bias,
