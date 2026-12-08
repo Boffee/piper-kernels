@@ -14,7 +14,12 @@ from piper_kernels._triton import runtime
 from piper_kernels._validation import reject_autograd, require_strided, validate_finite_float
 
 from . import triton as triton_norm
-from .reference import NormGateType, ResidualScaleMode, rms_norm_reference
+from .reference import (
+    NormGateType,
+    ResidualScaleMode,
+    apply_residual_combine_reference,
+    rms_norm_reference,
+)
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
@@ -305,6 +310,10 @@ def validate_rms_norm(  # noqa: PLR0913
     return resolved_eps, resolved_offset
 
 
+def _resolve_opt(tensor: torch.Tensor | None) -> torch.Tensor | None:
+    return None if tensor is None else torch.resolve_neg(torch.resolve_conj(tensor))
+
+
 def rms_norm_impl(  # noqa: PLR0913
     x: torch.Tensor,
     weight: torch.Tensor | None = None,
@@ -319,8 +328,13 @@ def rms_norm_impl(  # noqa: PLR0913
     residual_aux: torch.Tensor | None = None,
     residual_aux_gate: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    apply_norm: bool = True,
 ) -> torch.Tensor:
-    """Internal generalized RMSNorm dispatcher supporting optional direct output buffer."""
+    """Internal generalized RMSNorm / in-place residual-combine dispatcher."""
+    if not apply_norm and (
+        residual is None or weight is not None or gate is not None or out is not None
+    ):
+        raise ValueError("apply_norm=False requires residual and rejects weight, gate, and out")
     resolved_eps, resolved_offset = validate_rms_norm(
         x,
         weight,
@@ -345,7 +359,11 @@ def rms_norm_impl(  # noqa: PLR0913
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
     is_empty = x.numel() == 0 or (residual is not None and residual.numel() == 0)
     if (x.device.type == "meta" or is_empty) and not needs_grad:
-        return torch.empty(out_shape, dtype=x.dtype, device=x.device)
+        return (
+            residual
+            if (not apply_norm and residual is not None)
+            else torch.empty(out_shape, dtype=x.dtype, device=x.device)
+        )
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
     if (
@@ -372,16 +390,10 @@ def rms_norm_impl(  # noqa: PLR0913
     if triton_ok:
         if is_compiling:
             x = torch.resolve_neg(torch.resolve_conj(x))
-            if weight is not None:
-                weight = torch.resolve_neg(torch.resolve_conj(weight))
-            if gate is not None:
-                gate = torch.resolve_neg(torch.resolve_conj(gate))
-            if residual_scale is not None:
-                residual_scale = torch.resolve_neg(torch.resolve_conj(residual_scale))
-            if residual_aux is not None:
-                residual_aux = torch.resolve_neg(torch.resolve_conj(residual_aux))
-            if residual_aux_gate is not None:
-                residual_aux_gate = torch.resolve_neg(torch.resolve_conj(residual_aux_gate))
+            weight, gate = _resolve_opt(weight), _resolve_opt(gate)
+            residual_scale = _resolve_opt(residual_scale)
+            residual_aux = _resolve_opt(residual_aux)
+            residual_aux_gate = _resolve_opt(residual_aux_gate)
         if triton_norm.can_launch_rms_norm(
             x,
             gate,
@@ -415,7 +427,20 @@ def rms_norm_impl(  # noqa: PLR0913
                 residual_aux=residual_aux,
                 residual_aux_gate=residual_aux_gate,
                 out=direct_out,
+                apply_norm=apply_norm,
             )
+
+    if not apply_norm:
+        assert residual is not None
+        apply_residual_combine_reference(
+            x,
+            residual,
+            residual_scale=residual_scale,
+            residual_scale_mode=residual_scale_mode,
+            residual_aux=residual_aux,
+            residual_aux_gate=residual_aux_gate,
+        )
+        return residual
 
     return rms_norm_reference(
         x,

@@ -16,7 +16,6 @@ import triton
 import triton.language as tl
 
 from piper_kernels._rms_norm import rms_norm_impl
-from piper_kernels._rms_norm.reference import apply_residual_combine_reference
 from piper_kernels._rms_norm.triton import (
     _apply_rms_scale_and_gate,
     _collapse_1d_elem_stride,
@@ -1003,30 +1002,18 @@ def _optional_elem_stride(tensor: torch.Tensor | None) -> int | torch.SymInt | N
 
 def apply_hc_prologue_standalone(x: torch.Tensor, prologue: HcPrologue) -> torch.Tensor:
     """Materialize ``residual`` / ``rms_norm`` prologue outside fused ConvRot INT8 Stage 1."""
-    if prologue.has_norm:
-        return rms_norm_impl(
-            x,
-            prologue.norm_weight,
-            eps=prologue.norm_eps,
-            weight_offset=prologue.norm_weight_offset,
-            residual=prologue.residual,
-            residual_scale=prologue.residual_scale,
-            residual_scale_mode=prologue.residual_scale_mode,
-            residual_aux=prologue.residual_aux,
-            residual_aux_gate=prologue.residual_aux_gate,
-        )
-    assert prologue.residual is not None
-    if prologue.residual.device.type == "meta" or prologue.residual.numel() == 0:
-        return prologue.residual
-    apply_residual_combine_reference(
+    return rms_norm_impl(
         x,
-        prologue.residual,
+        prologue.norm_weight if prologue.has_norm else None,
+        eps=prologue.norm_eps if prologue.has_norm else None,
+        weight_offset=prologue.norm_weight_offset if prologue.has_norm else None,
+        residual=prologue.residual,
         residual_scale=prologue.residual_scale,
         residual_scale_mode=prologue.residual_scale_mode,
         residual_aux=prologue.residual_aux,
         residual_aux_gate=prologue.residual_aux_gate,
+        apply_norm=prologue.has_norm,
     )
-    return prologue.residual
 
 
 def _resolve_stream_stage1_strides(

@@ -16,7 +16,10 @@ from triton.compiler import ASTSource
 
 from piper_kernels import rms_norm
 from piper_kernels._rms_norm import triton as rms_norm_triton
-from piper_kernels._rms_norm.reference import rms_norm_reference
+from piper_kernels._rms_norm.reference import (
+    apply_residual_combine_reference,
+    rms_norm_reference,
+)
 from piper_kernels.ops import NormGateType, ResidualScaleMode
 
 rms_norm_kernel = rms_norm_triton.rms_norm_kernel
@@ -542,22 +545,24 @@ def test_rms_norm_residual_validation_meta_and_cpu_rejection() -> None:
 
 
 @pytest.mark.parametrize(
-    ("single_pass", "block_d", "num_warps", "is_grouped", "has_hc", "fp32_x_to_fp16"),
+    ("single_pass", "block_d", "num_warps", "is_grouped", "has_hc", "fp32_x_to_fp16", "apply_norm"),
     [
-        pytest.param(True, 128, 2, False, False, False, id="single-pass-d128"),
-        pytest.param(True, 256, 2, True, False, True, id="single-pass-fp32-to-fp16"),
-        pytest.param(True, 8192, 16, False, False, False, id="single-pass-d8192"),
-        pytest.param(True, 8192, 16, True, True, False, id="grouped-hc-d8192"),
-        pytest.param(False, 1024, 4, False, False, False, id="two-pass-wide"),
-        pytest.param(False, 1024, 4, True, False, True, id="two-pass-fp32-to-fp16"),
-        pytest.param(False, 1024, 4, True, True, False, id="two-pass-grouped-hc"),
+        pytest.param(True, 128, 2, False, False, False, True, id="single-pass-d128"),
+        pytest.param(True, 256, 2, True, False, True, True, id="single-pass-fp32-to-fp16"),
+        pytest.param(True, 8192, 16, False, False, False, True, id="single-pass-d8192"),
+        pytest.param(True, 8192, 16, True, True, False, True, id="grouped-hc-d8192"),
+        pytest.param(True, 2048, 8, False, True, False, False, id="residual-only-d2048"),
+        pytest.param(False, 1024, 4, False, False, False, True, id="two-pass-wide"),
+        pytest.param(False, 1024, 4, True, False, True, True, id="two-pass-fp32-to-fp16"),
+        pytest.param(False, 1024, 4, True, True, False, True, id="two-pass-grouped-hc"),
+        pytest.param(False, 1024, 4, False, True, False, False, id="two-pass-residual-only"),
     ],
 )
 @pytest.mark.parametrize(
     "target",
     [
         *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
-        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
+        *[pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in ("gfx1200", "gfx1201")],
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
@@ -569,6 +574,7 @@ def test_rms_norm_kernel_compiles_zero_spills(
     is_grouped: bool,
     has_hc: bool,
     fp32_x_to_fp16: bool,
+    apply_norm: bool,
 ) -> None:
     x_ty = "*fp32" if fp32_x_to_fp16 else "*bf16"
     out_ty = "*fp16" if fp32_x_to_fp16 else "*bf16"
@@ -610,13 +616,14 @@ def test_rms_norm_kernel_compiles_zero_spills(
         "res_scale_hc_sigmoid": has_hc,
         "has_residual_aux": has_hc,
         "has_residual_aux_gate": has_hc,
-        "has_weight": True,
-        "is_grouped_weight": is_grouped,
-        "has_weight_offset": True,
-        "has_gate": not has_hc,
+        "has_weight": apply_norm,
+        "is_grouped_weight": apply_norm and is_grouped,
+        "has_weight_offset": apply_norm,
+        "has_gate": apply_norm and (not has_hc),
         "gate_is_sigmoid": True,
         "single_pass": single_pass,
         "block_d": block_d,
+        "apply_norm": apply_norm,
     }
     source = ASTSource(rms_norm_kernel, sig, constexprs=constexprs)
     if target.backend == "hip":
@@ -985,3 +992,91 @@ def test_rms_norm_grouped_and_hc_validation_meta_and_fake() -> None:
     with pytest.raises(RuntimeError, match="autograd"):
         rms_norm(x, w_2d, residual=res, residual_scale=rs.clone().requires_grad_(True))
     torch.testing.assert_close(res, res_orig, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("hidden_dim", [2048, 9216], ids=["single-pass", "two-pass"])
+def test_rms_norm_residual_only_triton_and_ttir_writes(device: str, hidden_dim: int) -> None:
+    """Verify apply_norm=False single/two-pass parity and exact TTIR mutation tracking."""
+    from torch._higher_order_ops.triton_kernel_wrap import (  # noqa: PLC0415
+        identify_accessed_tensors,
+    )
+
+    torch.manual_seed(760 + hidden_dim)
+    dtype = torch.bfloat16
+    x = torch.randn(2, hidden_dim, device=device, dtype=dtype) * 0.5
+    res = torch.randn(2, 4, hidden_dim, device=device, dtype=dtype) * 0.5
+    res_ref = res.clone()
+    rs = torch.randn(2, 4, device=device, dtype=dtype) * 0.5
+    aux = torch.randn(2, hidden_dim, device=device, dtype=dtype) * 0.25
+    ag = torch.randn(2, 1, device=device, dtype=dtype) * 0.5
+
+    with torch.inference_mode():
+        ret = rms_norm_triton.rms_norm_triton(
+            x,
+            None,
+            gate=None,
+            gate_type="silu",
+            eps=1e-6,
+            weight_offset=0.0,
+            residual=res,
+            residual_scale=rs,
+            residual_scale_mode="hc_sigmoid",
+            residual_aux=aux,
+            residual_aux_gate=ag,
+            apply_norm=False,
+        )
+        apply_residual_combine_reference(
+            x,
+            res_ref,
+            residual_scale=rs,
+            residual_scale_mode="hc_sigmoid",
+            residual_aux=aux,
+            residual_aux_gate=ag,
+        )
+    assert ret is res
+    torch.testing.assert_close(res, res_ref, rtol=1e-2, atol=1e-2)
+
+    single_pass = hidden_dim <= 8192
+    base_kw: dict[str, object] = {
+        **dict.fromkeys(("sx0", "sx1", "sr0", "sr1", "sw_group", "sw", "sg0", "sg1"), 0),
+        **dict.fromkeys(("sx2", "sr2", "saux_row", "sg2", "sy_row", "hidden_dim"), hidden_dim),
+        **dict.fromkeys(("n1", "n2", "srs_row", "sag_row"), 1),
+        **dict.fromkeys(
+            ("has_weight", "is_grouped_weight", "has_weight_offset", "has_gate", "gate_is_sigmoid"),
+            False,
+        ),
+        "x_ptr": x,
+        "res_ptr": res,
+        "res_scale_ptr": rs,
+        "aux_ptr": aux,
+        "aux_gate_ptr": ag,
+        "w_ptr": x,
+        "gate_ptr": x,
+        "num_groups": 4,
+        "eps": 1e-6,
+        "weight_offset": 0.0,
+        "is_2d_strided": True,
+        "single_pass": single_pass,
+        "block_d": 2048 if single_pass else 1024,
+    }
+    for apply_norm, has_res in ((False, True), (True, True), (True, False)):
+        kw = {
+            **base_kw,
+            "y_ptr": res if apply_norm else x,
+            **dict.fromkeys(
+                (
+                    "has_residual",
+                    "has_residual_scale",
+                    "res_scale_hc_sigmoid",
+                    "has_residual_aux",
+                    "has_residual_aux_gate",
+                ),
+                has_res,
+            ),
+            "apply_norm": apply_norm,
+        }
+        acc = identify_accessed_tensors(rms_norm_kernel, kw, {})
+        writes = sorted(d.name for d in acc.read_writes.writes)
+        expected = sorted((["res_ptr"] if has_res else []) + (["y_ptr"] if apply_norm else []))
+        assert writes == expected

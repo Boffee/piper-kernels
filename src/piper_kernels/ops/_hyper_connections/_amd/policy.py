@@ -165,8 +165,14 @@ def select_hc_prepare_int8_tc_schedule(
     flat_dim = num_streams * hidden_dim
     block_m = 32 if (total_rows is not None and total_rows > 16) else 16
     # hc_down_int8_tc_kernel handles dense inject only for whole tiles starting at >= rank.
-    block_n = 32 if (block_m > 16 and rank >= 64 and rank % 32 == 0) else 16
-    block_k = 256 if flat_dim >= 512 else 64
+    if block_m == 16 and rank % 64 == 0:
+        block_n = 64
+    elif rank >= 64 and rank % 32 == 0:
+        block_n = 32
+    else:
+        block_n = 16
+    # Keep 16x64 WMMA tiles at block_k <= 128 so dense-inject (16-bit) tiles stay 0-spill on RDNA4.
+    block_k = 128 if block_n == 64 else (256 if flat_dim >= 512 else 64)
     while block_k > 64 and hidden_dim % block_k != 0:
         block_k //= 2
     max_k_splits = max(1, (flat_dim + block_k - 1) // block_k)
@@ -174,15 +180,11 @@ def select_hc_prepare_int8_tc_schedule(
     cu_count = (num_sms if num_sms > 0 else 32) * 2
     m_tiles = 1 if total_rows is None else max(1, (total_rows + block_m - 1) // block_m)
     n_tiles = max(1, (n_down + block_n - 1) // block_n)
-    mn_tiles = m_tiles * n_tiles
-    target_ctas = max(1, cu_count * 4)
-    raw_sk = max(1, target_ctas // mn_tiles)
-    split_k = min(8, raw_sk, max(1, max_k_splits // 2))
-    if flat_dim < 2 * block_k:
-        split_k = 1
-    split_k = 1 << (split_k.bit_length() - 1)
+    # Cap split_k <= 32 so next_pow2(split_k) * block_r stays in hc_reduce's single-load path.
+    max_sk = 32 if block_m == 16 else 16
+    desired_sk = min(max_sk, max(1, (cu_count * 4) // (m_tiles * n_tiles)), max_k_splits)
     split_k = snap_stream_aligned_split_k(
-        split_k, num_streams=num_streams, hidden_dim=hidden_dim, block_k=block_k
+        desired_sk, num_streams=num_streams, hidden_dim=hidden_dim, block_k=block_k
     )
 
     block_g = _next_pow2(num_streams)
