@@ -1098,3 +1098,209 @@ def test_gpu_extreme_temperatures_and_lattice_boundary_parity() -> None:
     )
     assert torch.equal(tok_s, rtok_s)
     torch.testing.assert_close(prob_s, rprob_s, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_confident_llm_logits_partial_compaction_and_one_hot_early_exit() -> None:
+    """Cover #625 confident real-LLM distributions, Stage 1b early exit, and partial compaction."""
+    torch.manual_seed(625)
+    vocab = 16384
+
+    # 1. 1-hot dominated confident logits (Stage 1b early exit across k=20, k=100, k=None, T=0.1).
+    conf_1hot = torch.randn(4, vocab, device="cuda", dtype=torch.bfloat16) * 1.8
+    conf_1hot[:, 0] = 26.0
+    conf_1hot[:, 1:6] = torch.tensor(
+        [22.0, 19.0, 16.0, 13.0, 10.0], device="cuda", dtype=torch.bfloat16
+    )
+    for kw in (
+        {"temperature": 0.7, "top_k": 20, "top_p": 0.8, "min_p": 0.05},
+        {"temperature": 0.1, "top_k": 20, "top_p": 0.9, "min_p": 0.0},
+        {"temperature": 1.0, "top_k": None, "top_p": 0.95, "min_p": 0.0},
+        {"temperature": 0.7, "top_k": 100, "top_p": 1.0, "min_p": 0.05},
+        {"temperature": 0.7, "top_k": 1, "top_p": 1.0, "min_p": 0.0},
+    ):
+        tok, prob = top_k_top_p_sample(conf_1hot, seed=42, pos=5, return_probs=True, **kw)
+        rtok, rprob = top_k_top_p_sample_reference(
+            conf_1hot, seed=42, pos=5, return_probs=True, **kw
+        )
+        assert torch.equal(tok, rtok), f"1-hot mismatch for {kw}"
+        torch.testing.assert_close(prob, rprob, atol=1e-5, rtol=1e-5)
+
+    # 2. Multi-token confident logits (4 tokens within 15.75 nats, p_0 < top_p -> Stage 4 partial).
+    conf_multi = torch.randn(4, vocab, device="cuda", dtype=torch.bfloat16) * 1.8
+    conf_multi[:, 0] = 26.0
+    conf_multi[:, 1:4] = torch.tensor([25.6, 25.2, 24.5], device="cuda", dtype=torch.bfloat16)
+    for kw in (
+        {"temperature": 0.7, "top_k": 20, "top_p": 0.8, "min_p": 0.05},
+        {"temperature": 1.0, "top_k": None, "top_p": 0.95, "min_p": 0.0},
+        {"temperature": 0.7, "top_k": 100, "top_p": 0.8, "min_p": 0.05},
+        {"temperature": 0.7, "top_k": 20, "top_p": 1.0, "min_p": 0.05},
+        # Tiny min_p below exp(-15.75) must NOT falsely resolve in Stage 4 partial compaction!
+        {"temperature": 1.0, "top_k": None, "top_p": 1.0, "min_p": 1e-8},
+        {"temperature": 1.0, "top_k": 20, "top_p": 1.0, "min_p": 1e-8},
+        # Pure top_k with >15.75-nat gap (exercises radix fallback).
+        {"temperature": 0.7, "top_k": 20, "top_p": 1.0, "min_p": 0.0},
+        {"temperature": 0.3, "top_k": 50, "top_p": 1.0, "min_p": 0.0},
+    ):
+        tok, prob = top_k_top_p_sample(conf_multi, seed=77, pos=9, return_probs=True, **kw)
+        rtok, rprob = top_k_top_p_sample_reference(
+            conf_multi, seed=77, pos=9, return_probs=True, **kw
+        )
+        assert torch.equal(tok, rtok), f"conf_multi mismatch for {kw}"
+        torch.testing.assert_close(prob, rprob, atol=1e-5, rtol=1e-5)
+
+    # 3. Knife-edge top_p boundary under partial compaction:
+    # token 0 = 26.0, token 1 = 26.0 - ln(4) -> p_0 = 0.800000 exactly without tail,
+    # while 18 tokens just past 15.75 nats push p_0 strictly < 0.8 so token 1 MUST survive!
+    knife = torch.full((4, vocab), -30.0, device="cuda", dtype=torch.float32)
+    knife[:, 0] = 26.0
+    knife[:, 1] = 26.0 - float(torch.log(torch.tensor(4.0)).item())
+    knife[:, 2:20] = 10.15  # gap = 15.85 nats -> falls into bin 63 overflow
+    for pos in range(6):
+        tok_k, prob_k = top_k_top_p_sample(
+            knife,
+            temperature=1.0,
+            top_k=20,
+            top_p=0.8,
+            min_p=0.0,
+            seed=19,
+            pos=pos,
+            return_probs=True,
+        )
+        rtok_k, rprob_k = top_k_top_p_sample_reference(
+            knife,
+            temperature=1.0,
+            top_k=20,
+            top_p=0.8,
+            min_p=0.0,
+            seed=19,
+            pos=pos,
+            return_probs=True,
+        )
+        assert torch.equal(tok_k, rtok_k), f"knife-edge mismatch at pos={pos}"
+        torch.testing.assert_close(prob_k, rprob_k, atol=1e-5, rtol=1e-5)
+
+    # 4. Bin-cliff partial compaction: 4 confident tokens in bin 0 + 400 tokens in bin 12 (>256).
+    cliff = torch.full((2, vocab), -20.0, device="cuda", dtype=torch.float32)
+    cliff[:, :4] = torch.tensor([10.0, 9.7, 9.4, 9.1], device="cuda")
+    cliff[:, 4:404] = 6.9
+    for tk, tp, mp in ((20, 0.85, 0.05), (None, 0.9, 0.0), (100, 0.9, 0.05)):
+        tok_c, prob_c = top_k_top_p_sample(
+            cliff,
+            temperature=1.0,
+            top_k=tk,
+            top_p=tp,
+            min_p=mp,
+            seed=31,
+            pos=2,
+            return_probs=True,
+        )
+        rtok_c, rprob_c = top_k_top_p_sample_reference(
+            cliff,
+            temperature=1.0,
+            top_k=tk,
+            top_p=tp,
+            min_p=mp,
+            seed=31,
+            pos=2,
+            return_probs=True,
+        )
+        assert torch.equal(tok_c, rtok_c)
+        torch.testing.assert_close(prob_c, rprob_c, atol=1e-5, rtol=1e-5)
+
+    # 5. speculative_verify on 1-hot (resolved=3) and multi-token partial compaction,
+    # including unnormalized draft_probs > 1.0 that reject the sole 1-hot token.
+    tlog = torch.randn(2, 4, vocab, device="cuda", dtype=torch.bfloat16) * 1.8
+    tlog[0, :, 0] = 26.0
+    tlog[0, :, 1:6] = torch.tensor(
+        [22.0, 19.0, 16.0, 13.0, 10.0], device="cuda", dtype=torch.bfloat16
+    )
+    tlog[1, :, 0] = 26.0
+    tlog[1, :, 1:4] = torch.tensor([25.6, 25.2, 24.5], device="cuda", dtype=torch.bfloat16)
+    dt = torch.tensor([[0, 7, 0], [0, 1, 2]], device="cuda", dtype=torch.int64)
+    dp = torch.full((2, 3, vocab), 1e-4, device="cuda", dtype=torch.bfloat16)
+    dp[0, 0, 0] = 2.0  # forces rejection of 1-hot argmax token 0 with zero residual!
+    dp[1, :, :4] = 0.25
+    for use_dp in (None, dp):
+        ot, na, nt = speculative_verify(
+            tlog, dt, use_dp, temperature=0.8, top_k=20, top_p=0.9, min_p=0.05, seed=55, pos=3
+        )
+        rot, rna, rnt = speculative_verify_reference(
+            tlog, dt, use_dp, temperature=0.8, top_k=20, top_p=0.9, min_p=0.05, seed=55, pos=3
+        )
+        assert torch.equal(ot, rot)
+        assert torch.equal(na, rna)
+        assert torch.equal(nt, rnt)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_gpu_fallback_radix_and_large_topk_parity(dtype: torch.dtype) -> None:
+    """Cover #626 forced fallbacks: top_k=100/400 radix+4-way and flat top_p dual-bracket."""
+    torch.manual_seed(626 + (0 if dtype is torch.bfloat16 else 1 if dtype is torch.float16 else 2))
+    vocab = 8192
+    flat = (torch.randn(6, vocab, device="cuda", dtype=torch.float32) * 0.5).to(dtype)
+
+    # 1. top_k=100 & top_k=400 (radix + 4-way), top_k=None (dual bracket + 4-way).
+    for kw in (
+        {"temperature": 1.5, "top_k": 100, "top_p": 0.98, "min_p": 0.0},
+        {"temperature": 1.5, "top_k": 100, "top_p": 1.0, "min_p": 0.0},
+        {"temperature": 1.5, "top_k": 400, "top_p": 0.98, "min_p": 0.0},
+        {"temperature": 1.5, "top_k": 400, "top_p": 1.0, "min_p": 0.02},
+        {"temperature": 1.0, "top_k": None, "top_p": 0.95, "min_p": 0.0},
+        {"temperature": 1.0, "top_k": None, "top_p": 0.25, "min_p": 0.0},
+    ):
+        tok, prob = top_k_top_p_sample(flat, seed=123, pos=4, return_probs=True, **kw)
+        rtok, rprob = top_k_top_p_sample_reference(flat, seed=123, pos=4, return_probs=True, **kw)
+        assert torch.equal(tok, rtok), f"fallback mismatch dtype={dtype} kw={kw}"
+        torch.testing.assert_close(prob, rprob, atol=1e-5, rtol=1e-5)
+
+    # 2. Mixed continuous batch: fast-path rows + k=100 poison + k=400 + flat top_p + greedy.
+    temps = torch.tensor([0.7, 1.5, 1.5, 1.0, 0.0, 0.8], device="cuda", dtype=torch.float32)
+    top_ks = torch.tensor([20, 100, 400, 0, 20, 1], device="cuda", dtype=torch.int32)
+    top_ps = torch.tensor([0.8, 0.98, 0.95, 0.95, 1.0, 0.9], device="cuda", dtype=torch.float32)
+    min_ps = torch.tensor([0.05, 0.0, 0.01, 0.0, 0.0, 0.0], device="cuda", dtype=torch.float32)
+    tok_m, prob_m = top_k_top_p_sample(
+        flat,
+        temperature=temps,
+        top_k=top_ks,
+        top_p=top_ps,
+        min_p=min_ps,
+        seed=88,
+        pos=12,
+        return_probs=True,
+    )
+    rtok_m, rprob_m = top_k_top_p_sample_reference(
+        flat,
+        temperature=temps,
+        top_k=top_ks,
+        top_p=top_ps,
+        min_p=min_ps,
+        seed=88,
+        pos=12,
+        return_probs=True,
+    )
+    assert torch.equal(tok_m, rtok_m)
+    torch.testing.assert_close(prob_m, rprob_m, atol=1e-5, rtol=1e-5)
+
+    # 3. speculative_verify forced fallback: k=100, k=400, and k=None.
+    tlog = (torch.randn(3, 4, vocab, device="cuda", dtype=torch.float32) * 0.5).to(dtype)
+    dt = torch.randint(0, vocab, (3, 3), device="cuda", dtype=torch.int64)
+    dp = torch.softmax(
+        torch.randn(3, 3, vocab, device="cuda", dtype=torch.float32) * 0.5, dim=-1
+    ).to(dtype)
+    for tk, tp in ((100, 0.98), (400, 0.98), (None, 0.95)):
+        for use_dp in (None, dp):
+            ot, na, nt = speculative_verify(
+                tlog, dt, use_dp, temperature=1.5, top_k=tk, top_p=tp, seed=91, pos=6
+            )
+            rot, rna, rnt = speculative_verify_reference(
+                tlog, dt, use_dp, temperature=1.5, top_k=tk, top_p=tp, seed=91, pos=6
+            )
+            assert torch.equal(ot, rot), (
+                f"verify fb mismatch dtype={dtype} tk={tk} dp={use_dp is not None}"
+            )
+            assert torch.equal(na, rna)
+            assert torch.equal(nt, rnt)

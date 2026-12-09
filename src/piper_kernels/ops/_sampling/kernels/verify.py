@@ -27,7 +27,13 @@ from .common import (
     _stage3_find_exact_thresholds,
     _stream_fallback_cdf_sample,
 )
-from .pipeline import FAST_K_CONST, prepare_controls, prepare_penalty_state, run_vocab_pipeline
+from .pipeline import (
+    FAST_K_CONST,
+    RADIX_BINS_CONST,
+    prepare_controls,
+    prepare_penalty_state,
+    run_vocab_pipeline,
+)
 
 
 @triton.jit
@@ -49,6 +55,7 @@ def _verify_stage4b_fallback_kernel(
     argmax_ptr,
     gmax_ptr,
     gsum_ptr,
+    fb_bounds_ptr,
     resolved_ptr,
     p_draft_ptr,
     fb_i64_ptr,
@@ -75,8 +82,9 @@ def _verify_stage4b_fallback_kernel(
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
     block_v: tl.constexpr,
+    radix_bins: tl.constexpr,
 ):
-    """Guarded Stage 4b: exact binary-search thresholds & ``p_draft`` for unresolved steps."""
+    """Guarded Stage 4b: exact radix/4-way thresholds & ``p_draft`` for unresolved steps."""
     step_flat = tl.program_id(0)
     s_i64 = step_flat.to(tl.int64)
     if tl.load(resolved_ptr + s_i64) != 0:
@@ -133,6 +141,16 @@ def _verify_stage4b_fallback_kernel(
         has_state_indices=has_state_indices,
     )
 
+    fb_b_base = s_i64 * 2
+    fb_lo_seed = tl.load(fb_bounds_ptr + fb_b_base + 0)
+    fb_hi_seed = tl.load(fb_bounds_ptr + fb_b_base + 1)
+
+    seq_len = _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len)
+    min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
+    dt_j = (
+        _load_draft_id_i32(draft_row_ptr, j, vocab_size) if j < seq_len else tl.cast(-1, tl.int32)
+    )
+
     tau_k_u, tie_quota_k, _sum_exp_k, tau_p_u, mass_gt_p, p_tau_p = _stage3_find_exact_thresholds(
         logits_row_ptr,
         bitmask_row_ptr,
@@ -143,6 +161,8 @@ def _verify_stage4b_fallback_kernel(
         g_sum,
         top_k,
         top_p,
+        fb_lo_seed,
+        fb_hi_seed,
         slot_active,
         j,
         pres_pen,
@@ -153,14 +173,10 @@ def _verify_stage4b_fallback_kernel(
         penalty_state_mode=penalty_state_mode,
         has_intra_round=True,
         block_v=block_v,
+        radix_bins=radix_bins,
     )
 
-    seq_len = _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len)
     top1_id = tl.load(argmax_ptr + s_i64)
-    min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
-    dt_j = (
-        _load_draft_id_i32(draft_row_ptr, j, vocab_size) if j < seq_len else tl.cast(-1, tl.int32)
-    )
     surv_sum = tl.cast(0.0, tl.float32)
     dt_w = tl.cast(0.0, tl.float32)
     eq_k_seen = tl.cast(0, tl.int64)
@@ -323,6 +339,12 @@ def _verify_stage5_accept_and_sample_kernel(
             tl.store(next_token_ptr + b_i64, tl.cast(0, tl.int64))
             tl.store(sample_done_ptr + b_i64, tl.cast(1, tl.int32))
             return
+        if res_flag == 3:
+            emitted = tl.load(argmax_ptr + s_star).to(tl.int64)
+            tl.store(out_row_ptr + accepted, emitted)
+            tl.store(next_token_ptr + b_i64, emitted)
+            tl.store(sample_done_ptr + b_i64, tl.cast(1, tl.int32))
+            return
 
         offs_k = tl.arange(0, fast_k)
         ids_64 = tl.load(top_ids_ptr + s_star * fast_k + offs_k)
@@ -430,6 +452,9 @@ def _verify_stage5b_fallback_sample_kernel(
 
     top_p = _load_ctrl_f32(topp_ptr, b, ctrl_row_mask, 2, topp_default)
     min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
+    seed = _load_ctrl_i64(seed_ptr, b, ctrl_row_mask, 7, seed_default)
+    pos = _load_ctrl_i64(pos_ptr, b, ctrl_row_mask, 8, pos_default)
+    u_samp, _u_acc = _philox_uniform_lanes(seed, pos + acc_i64)
 
     (
         logits_row_ptr,
@@ -483,10 +508,6 @@ def _verify_stage5b_fallback_sample_kernel(
         else _load_draft_id_i32(draft_row_ptr, accepted, vocab_size)
     )
     inv_surv = (1.0 / surv_sum) if surv_sum > 0.0 else tl.cast(0.0, tl.float32)
-
-    seed = _load_ctrl_i64(seed_ptr, b, ctrl_row_mask, 7, seed_default)
-    pos = _load_ctrl_i64(pos_ptr, b, ctrl_row_mask, 8, pos_default)
-    u_samp, _u_acc = _philox_uniform_lanes(seed, pos + acc_i64)
 
     chosen_id, _chosen_prob = _stream_fallback_cdf_sample(
         logits_row_ptr,
@@ -613,6 +634,7 @@ def launch_speculative_verify(
                 argmax_ptr=pipe.argmax_buf,
                 gmax_ptr=pipe.gmax_buf,
                 gsum_ptr=pipe.gsum_buf,
+                fb_bounds_ptr=pipe.fb_bounds_buf,
                 resolved_ptr=pipe.resolved_buf,
                 p_draft_ptr=pipe.p_draft,
                 fb_i64_ptr=fb_i64,
@@ -623,6 +645,7 @@ def launch_speculative_verify(
                 minp_default=controls.min_p,
                 has_valid_len=vl_t is not None,
                 block_v=pipe.sched.fallback_block_v,
+                radix_bins=RADIX_BINS_CONST,
                 num_warps=pipe.sched.fallback_warps,
                 **pipe.step_kwargs,
             )
