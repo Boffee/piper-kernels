@@ -1177,7 +1177,8 @@ def _build_trellis_w8a8_launchers(
                 split_k=split_k,
                 batched=batched,
                 per_expert_input=per_expert_input,
-                is_splitk=per_expert_input or split_k > 1,
+                is_splitk=split_k > 1,
+                write_raw_int32=per_expert_input or split_k > 1,
                 schedule=amd_down if per_expert_input else amd_up,
             )
 
