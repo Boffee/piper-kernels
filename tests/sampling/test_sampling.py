@@ -213,7 +213,7 @@ def test_gpu_sample_fast_path_parity_and_launches(dtype: torch.dtype, vocab_size
     torch.testing.assert_close(prob_g, ref_prob_g, atol=1e-5, rtol=1e-5)
     assert "_vocab_stage1_stats_kernel" in launches_g
     assert "_vocab_stage1_reduce_kernel" in launches_g
-    assert "_vocab_stage2_hist_kernel" not in launches_g
+    assert "_vocab_stage3_compact_kernel" not in launches_g
     assert "_sample_stage5_fallback_kernel" not in launches_g
 
     # Bounded top_k = 20 + top_p = 0.8 + min_p = 0.05: 2 launches only, bit-exact token parity.
@@ -947,3 +947,82 @@ def test_gpu_speculative_verify_extreme_int64_valid_len_and_large_logit_gaps() -
         assert nt[1].item() == -1
         assert na[2].item() == 0
         assert nt[2].item() == -1
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_online_hist_shift_extreme_logits_and_repeated_draft_penalties() -> None:
+    torch.manual_seed(910)
+    # 1. Late-vocab spike (+25 nats in final tile) tests online histogram anchor shift-merge.
+    v_spike = 16384
+    spike = torch.randn(3, v_spike, device="cuda", dtype=torch.float32) * 0.5
+    spike[:, -1] = 25.0
+    spike[:, -2] = 24.7
+    spike[:, -3] = 24.4
+    spike[:, 4096] = 24.2
+    tok_sp, prob_sp = top_k_top_p_sample(
+        spike, temperature=0.8, top_k=16, top_p=0.9, seed=31, pos=5, return_probs=True
+    )
+    rtok_sp, rprob_sp = top_k_top_p_sample_reference(
+        spike, temperature=0.8, top_k=16, top_p=0.9, seed=31, pos=5, return_probs=True
+    )
+    assert torch.equal(tok_sp, rtok_sp)
+    torch.testing.assert_close(prob_sp, rprob_sp, atol=1e-5, rtol=1e-5)
+
+    # 2. Extreme logit magnitude (|g_max| > 1e5) safely guards lattice precision via fallback.
+    for offset in (2.5e5, -2.5e5):
+        ext = torch.randn(2, 4096, device="cuda", dtype=torch.float32) + offset
+        tok_e, prob_e = top_k_top_p_sample(
+            ext, temperature=1.0, top_k=16, top_p=0.9, seed=17, pos=2, return_probs=True
+        )
+        rtok_e, rprob_e = top_k_top_p_sample_reference(
+            ext, temperature=1.0, top_k=16, top_p=0.9, seed=17, pos=2, return_probs=True
+        )
+        assert torch.equal(tok_e, rtok_e)
+        torch.testing.assert_close(prob_e, rprob_e, atol=1e-5, rtol=1e-5)
+
+    # 3. Repeated draft tokens must apply presence/repetition idempotently, frequency cumulatively.
+    b, k, v = 2, 4, 4096
+    tlog = torch.randn(b, k + 1, v, device="cuda", dtype=torch.float32)
+    tlog[:, :, 7] += 4.0
+    dt = torch.tensor([[7, 7, 7, 7], [7, 13, 7, 13]], device="cuda", dtype=torch.int64)
+    seen_bool = torch.zeros(b, v, device="cuda", dtype=torch.bool)
+    seen_bool[1, 7] = True
+    seen_packed = _pack_bool_mask(seen_bool)
+    counts = seen_bool.to(torch.int32)
+
+    for kwargs in (
+        {"presence_penalty": 2.0, "repetition_penalty": 1.4},
+        {"presence_penalty": 2.0, "repetition_penalty": 1.4, "seen_mask": seen_packed},
+        {
+            "presence_penalty": 1.5,
+            "repetition_penalty": 1.3,
+            "frequency_penalty": 0.7,
+            "token_counts": counts,
+        },
+    ):
+        ot, na, nt = speculative_verify(
+            tlog,
+            dt,
+            temperature=torch.tensor([0.7, 0.9], device="cuda"),
+            top_k=torch.tensor(20, device="cuda", dtype=torch.int32),
+            top_p=torch.tensor([0.85, 0.95], device="cuda"),
+            min_p=torch.tensor(0.02, device="cuda"),
+            seed=torch.tensor([11, 22], device="cuda", dtype=torch.int64),
+            pos=torch.tensor(3, device="cuda", dtype=torch.int64),
+            **kwargs,
+        )
+        rot, rna, rnt = speculative_verify_reference(
+            tlog,
+            dt,
+            temperature=torch.tensor([0.7, 0.9], device="cuda"),
+            top_k=torch.tensor(20, device="cuda", dtype=torch.int32),
+            top_p=torch.tensor([0.85, 0.95], device="cuda"),
+            min_p=torch.tensor(0.02, device="cuda"),
+            seed=torch.tensor([11, 22], device="cuda", dtype=torch.int64),
+            pos=torch.tensor(3, device="cuda", dtype=torch.int64),
+            **kwargs,
+        )
+        assert torch.equal(ot, rot)
+        assert torch.equal(na, rna)
+        assert torch.equal(nt, rnt)

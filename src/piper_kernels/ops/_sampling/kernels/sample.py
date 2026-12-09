@@ -1,7 +1,6 @@
 """Fallback kernel and GPU launcher for stateless ``top_k_top_p_sample``."""
 
 # Triton JIT kernels use constexpr/layout patterns not modeled by static type stubs.
-# ruff: noqa: PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false
 # pyright: reportOperatorIssue=false, reportReturnType=false
@@ -18,10 +17,10 @@ from ..validation import ValidatedSamplingControls
 from .common import (
     _load_ctrl_f32,
     _load_ctrl_i64,
-    _load_fallback_weight_tile,
     _philox_uniform_lanes,
     _resolve_step_context,
     _stage3_find_exact_thresholds,
+    _stream_fallback_cdf_sample,
 )
 from .pipeline import prepare_controls, prepare_penalty_state, run_vocab_pipeline
 
@@ -56,6 +55,7 @@ def _sample_stage5_fallback_kernel(
     stride_bm_b,
     stride_bm_k,
     stride_state_row,
+    ctrl_row_mask,
     temp_default,
     topk_default,
     topp_default,
@@ -69,18 +69,9 @@ def _sample_stage5_fallback_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    temp_mode: tl.constexpr,
-    topk_mode: tl.constexpr,
-    topp_mode: tl.constexpr,
-    minp_mode: tl.constexpr,
-    pres_mode: tl.constexpr,
-    freq_mode: tl.constexpr,
-    rep_mode: tl.constexpr,
-    seed_mode: tl.constexpr,
-    pos_mode: tl.constexpr,
     block_v: tl.constexpr,
 ):
-    """Guarded Stage 5: exact binary-search threshold & CDF sample for unresolved rows."""
+    """Guarded Stage 5: exact binary-search threshold & streaming CDF sample for unresolved rows."""
     row = tl.program_id(0)
     row_i64 = row.to(tl.int64)
     if tl.load(resolved_ptr + row_i64) != 0:
@@ -89,9 +80,9 @@ def _sample_stage5_fallback_kernel(
     g_max = tl.load(gmax_ptr + row_i64)
     g_sum = tl.load(gsum_ptr + row_i64)
     top1_id = tl.load(argmax_ptr + row_i64)
-    top_k = _load_ctrl_i64(topk_ptr, row, topk_default, topk_mode)
-    top_p = _load_ctrl_f32(topp_ptr, row, topp_default, topp_mode)
-    min_p = _load_ctrl_f32(minp_ptr, row, minp_default, minp_mode)
+    top_k = _load_ctrl_i64(topk_ptr, row, ctrl_row_mask, 1, topk_default)
+    top_p = _load_ctrl_f32(topp_ptr, row, ctrl_row_mask, 2, topp_default)
+    min_p = _load_ctrl_f32(minp_ptr, row, ctrl_row_mask, 3, minp_default)
 
     (
         logits_row_ptr,
@@ -99,7 +90,7 @@ def _sample_stage5_fallback_kernel(
         state_row_ptr,
         draft_row_ptr,
         slot_active,
-        eff_t,
+        inv_t,
         pres_pen,
         freq_pen,
         rep_pen,
@@ -122,6 +113,7 @@ def _sample_stage5_fallback_kernel(
         stride_bm_b,
         stride_bm_k,
         stride_state_row,
+        ctrl_row_mask,
         temp_default,
         pres_default,
         freq_default,
@@ -131,10 +123,6 @@ def _sample_stage5_fallback_kernel(
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         has_state_indices=has_state_indices,
-        temp_mode=temp_mode,
-        pres_mode=pres_mode,
-        freq_mode=freq_mode,
-        rep_mode=rep_mode,
     )
 
     tau_k_u, tie_quota_k, _sum_exp_k, tau_p_u, mass_gt_p, p_tau_p = _stage3_find_exact_thresholds(
@@ -152,118 +140,51 @@ def _sample_stage5_fallback_kernel(
         pres_pen,
         freq_pen,
         rep_pen,
-        eff_t,
+        inv_t,
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         has_intra_round=False,
         block_v=block_v,
     )
 
-    total_w = tl.cast(0.0, tl.float32)
-    last_id = top1_id
-    last_w = tl.cast(0.0, tl.float32)
-    eq_k_seen = tl.cast(0, tl.int64)
-    eq_p_seen = tl.cast(0, tl.int64)
-    for v0 in range(0, vocab_size, block_v):
-        offs = v0 + tl.arange(0, block_v)
-        valid = offs < vocab_size
-        keep, w_tile, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
-            logits_row_ptr,
-            bitmask_row_ptr,
-            state_row_ptr,
-            draft_row_ptr,
-            offs,
-            valid,
-            slot_active,
-            0,
-            pres_pen,
-            freq_pen,
-            rep_pen,
-            eff_t,
-            g_max,
-            top1_id,
-            top_p,
-            min_p,
-            tau_k_u,
-            tie_quota_k,
-            tau_p_u,
-            mass_gt_p,
-            p_tau_p,
-            eq_k_seen,
-            eq_p_seen,
-            has_bitmask=has_bitmask,
-            penalty_state_mode=penalty_state_mode,
-            has_intra_round=False,
-        )
-        tile_w_sum = tl.sum(w_tile, axis=0)
-        if tile_w_sum > 0.0:
-            total_w += tile_w_sum
-            tile_last = tl.max(tl.where(keep & (w_tile > 0.0), offs, -1), axis=0)
-            if tile_last >= 0:
-                last_id = tile_last
-                last_w = tl.sum(tl.where(offs == tile_last, w_tile, 0.0), axis=0)
-
-    if total_w <= 0.0:
-        tl.store(out_ids_ptr + row_i64, top1_id.to(tl.int64))
-        tl.store(out_probs_ptr + row_i64, tl.cast(1.0, tl.float32))
-        return
-
-    seed = _load_ctrl_i64(seed_ptr, row, seed_default, seed_mode)
-    pos = _load_ctrl_i64(pos_ptr, row, pos_default, pos_mode)
+    seed = _load_ctrl_i64(seed_ptr, row, ctrl_row_mask, 7, seed_default)
+    pos = _load_ctrl_i64(pos_ptr, row, ctrl_row_mask, 8, pos_default)
     u_samp, _u_acc = _philox_uniform_lanes(seed, pos)
-    target = u_samp * total_w
 
-    cdf_before = tl.cast(0.0, tl.float32)
-    chosen_id = last_id
-    chosen_w = last_w
-    found = False
-    eq_k_seen = tl.cast(0, tl.int64)
-    eq_p_seen = tl.cast(0, tl.int64)
-    for v0 in range(0, vocab_size, block_v):
-        if not found:
-            offs = v0 + tl.arange(0, block_v)
-            valid = offs < vocab_size
-            _keep_b, w_tile, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
-                logits_row_ptr,
-                bitmask_row_ptr,
-                state_row_ptr,
-                draft_row_ptr,
-                offs,
-                valid,
-                slot_active,
-                0,
-                pres_pen,
-                freq_pen,
-                rep_pen,
-                eff_t,
-                g_max,
-                top1_id,
-                top_p,
-                min_p,
-                tau_k_u,
-                tie_quota_k,
-                tau_p_u,
-                mass_gt_p,
-                p_tau_p,
-                eq_k_seen,
-                eq_p_seen,
-                has_bitmask=has_bitmask,
-                penalty_state_mode=penalty_state_mode,
-                has_intra_round=False,
-            )
-            tile_sum = tl.sum(w_tile, axis=0)
-            if cdf_before + tile_sum > target:
-                tile_cdf = cdf_before + tl.cumsum(w_tile, axis=0)
-                hit = (w_tile > 0.0) & (tile_cdf > target)
-                first_id = tl.min(tl.where(hit, offs, vocab_size), axis=0)
-                if first_id < vocab_size:
-                    chosen_id = first_id
-                    chosen_w = tl.sum(tl.where(offs == first_id, w_tile, 0.0), axis=0)
-                    found = True
-            cdf_before += tile_sum
-
-    tl.store(out_ids_ptr + row_i64, chosen_id.to(tl.int64))
-    tl.store(out_probs_ptr + row_i64, chosen_w / total_w)
+    chosen_id, chosen_prob = _stream_fallback_cdf_sample(
+        logits_row_ptr,
+        bitmask_row_ptr,
+        state_row_ptr,
+        draft_row_ptr,
+        logits_row_ptr,
+        vocab_size,
+        slot_active,
+        0,
+        tl.cast(-1, tl.int32),
+        True,
+        pres_pen,
+        freq_pen,
+        rep_pen,
+        inv_t,
+        tl.cast(1.0, tl.float32),
+        g_max,
+        top1_id,
+        top_p,
+        min_p,
+        tau_k_u,
+        tie_quota_k,
+        tau_p_u,
+        mass_gt_p,
+        p_tau_p,
+        u_samp,
+        is_verify=False,
+        has_draft_probs=False,
+        has_bitmask=has_bitmask,
+        penalty_state_mode=penalty_state_mode,
+        block_v=block_v,
+    )
+    tl.store(out_ids_ptr + row_i64, chosen_id)
+    tl.store(out_probs_ptr + row_i64, chosen_prob)
 
 
 def launch_top_k_top_p_sample(
@@ -275,7 +196,7 @@ def launch_top_k_top_p_sample(
     state_indices: torch.Tensor | None,
     token_bitmask: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch shared histogram-pruned pipeline + guarded exact fallback for sampling."""
+    """Launch shared 2-pass histogram-pruned pipeline + guarded exact fallback for sampling."""
     leading = tuple(logits.shape[:-1])
     vocab_size = logits.shape[-1]
     device = logits.device
@@ -347,11 +268,6 @@ def launch_top_k_top_p_sample(
                 minp_default=controls.min_p,
                 seed_default=controls.seed,
                 pos_default=controls.pos,
-                topk_mode=ctrl.topk_mode,
-                topp_mode=ctrl.topp_mode,
-                minp_mode=ctrl.minp_mode,
-                seed_mode=ctrl.seed_mode,
-                pos_mode=ctrl.pos_mode,
                 block_v=pipe.sched.fallback_block_v,
                 num_warps=pipe.sched.fallback_warps,
                 **pipe.step_kwargs,

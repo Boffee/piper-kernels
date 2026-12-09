@@ -11,6 +11,7 @@ from piper_kernels._validation import INT64_MAX, reject_autograd
 
 from . import kernels
 from .validation import (
+    ValidatedSamplingControls,
     validate_speculative_verify,
     validate_top_k_top_p_sample,
 )
@@ -90,22 +91,91 @@ def _ctrl_tensors(ctrl_pairs: tuple[Any, ...]) -> tuple[torch.Tensor, ...]:
     return tuple(t for t in ctrl_pairs[1::2] if isinstance(t, torch.Tensor))
 
 
+_CONTROL_NAMES = (
+    "temperature",
+    "top_k",
+    "top_p",
+    "min_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "repetition_penalty",
+    "seed",
+    "pos",
+)
+
+
 def _merge_op_controls(ctrl_pairs: tuple[Any, ...]) -> dict[str, Any]:
-    names = (
-        "temperature",
-        "top_k",
-        "top_p",
-        "min_p",
-        "presence_penalty",
-        "frequency_penalty",
-        "repetition_penalty",
-        "seed",
-        "pos",
-    )
     return {
         name: ctrl_pairs[2 * i] if ctrl_pairs[2 * i + 1] is None else ctrl_pairs[2 * i + 1]
-        for i, name in enumerate(names)
+        for i, name in enumerate(_CONTROL_NAMES)
     }
+
+
+def _validate_sample_op(
+    logits: torch.Tensor,
+    seen_mask: torch.Tensor | None,
+    token_counts: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    token_bitmask: torch.Tensor | None,
+    ctrl_pairs: tuple[Any, ...],
+) -> ValidatedSamplingControls:
+    reject_autograd(
+        logits,
+        seen_mask,
+        token_counts,
+        state_indices,
+        token_bitmask,
+        *_ctrl_tensors(ctrl_pairs),
+        operator="top_k_top_p_sample",
+    )
+    return validate_top_k_top_p_sample(
+        logits,
+        **_merge_op_controls(ctrl_pairs),
+        seen_mask=seen_mask,
+        token_counts=token_counts,
+        state_indices=state_indices,
+        token_bitmask=token_bitmask,
+        return_probs=True,
+    )
+
+
+def _validate_verify_op(
+    target_logits: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    draft_probs: torch.Tensor | None,
+    valid_len: torch.Tensor | None,
+    logit_offsets: torch.Tensor | None,
+    seen_mask: torch.Tensor | None,
+    token_counts: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    token_bitmask: torch.Tensor | None,
+    ctrl_pairs: tuple[Any, ...],
+) -> ValidatedSamplingControls:
+    reject_autograd(
+        target_logits,
+        draft_tokens,
+        draft_probs,
+        valid_len,
+        logit_offsets,
+        seen_mask,
+        token_counts,
+        state_indices,
+        token_bitmask,
+        *_ctrl_tensors(ctrl_pairs),
+        operator="speculative_verify",
+    )
+    return validate_speculative_verify(
+        target_logits,
+        draft_tokens,
+        draft_probs,
+        valid_len=valid_len,
+        logit_offsets=logit_offsets,
+        **_merge_op_controls(ctrl_pairs),
+        seen_mask=seen_mask,
+        token_counts=token_counts,
+        state_indices=state_indices,
+        token_bitmask=token_bitmask,
+    )
 
 
 @torch.library.custom_op("piper_kernels::top_k_top_p_sample", mutates_args=())
@@ -154,23 +224,8 @@ def _top_k_top_p_sample_op(  # noqa: PLR0913, PLR0917
         pos,
         pos_tensor,
     )
-    reject_autograd(
-        logits,
-        seen_mask,
-        token_counts,
-        state_indices,
-        token_bitmask,
-        *_ctrl_tensors(ctrl_pairs),
-        operator="top_k_top_p_sample",
-    )
-    controls = validate_top_k_top_p_sample(
-        logits,
-        **_merge_op_controls(ctrl_pairs),
-        seen_mask=seen_mask,
-        token_counts=token_counts,
-        state_indices=state_indices,
-        token_bitmask=token_bitmask,
-        return_probs=True,
+    controls = _validate_sample_op(
+        logits, seen_mask, token_counts, state_indices, token_bitmask, ctrl_pairs
     )
     if logits.device.type == "meta":
         return _alloc_sample_outputs(logits)
@@ -234,24 +289,7 @@ def _top_k_top_p_sample_fake(  # noqa: PLR0913, PLR0917
         pos,
         pos_tensor,
     )
-    reject_autograd(
-        logits,
-        seen_mask,
-        token_counts,
-        state_indices,
-        token_bitmask,
-        *_ctrl_tensors(ctrl_pairs),
-        operator="top_k_top_p_sample",
-    )
-    validate_top_k_top_p_sample(
-        logits,
-        **_merge_op_controls(ctrl_pairs),
-        seen_mask=seen_mask,
-        token_counts=token_counts,
-        state_indices=state_indices,
-        token_bitmask=token_bitmask,
-        return_probs=True,
-    )
+    _validate_sample_op(logits, seen_mask, token_counts, state_indices, token_bitmask, ctrl_pairs)
     if logits.device.type not in ("cuda", "meta"):
         raise ValueError(
             f"top_k_top_p_sample requires a supported CUDA or ROCm GPU, got {logits.device}"
@@ -309,7 +347,7 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
         pos,
         pos_tensor,
     )
-    reject_autograd(
+    controls = _validate_verify_op(
         target_logits,
         draft_tokens,
         draft_probs,
@@ -319,20 +357,7 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
         token_counts,
         state_indices,
         token_bitmask,
-        *_ctrl_tensors(ctrl_pairs),
-        operator="speculative_verify",
-    )
-    controls = validate_speculative_verify(
-        target_logits,
-        draft_tokens,
-        draft_probs,
-        valid_len=valid_len,
-        logit_offsets=logit_offsets,
-        **_merge_op_controls(ctrl_pairs),
-        seen_mask=seen_mask,
-        token_counts=token_counts,
-        state_indices=state_indices,
-        token_bitmask=token_bitmask,
+        ctrl_pairs,
     )
     if target_logits.device.type == "meta":
         return _alloc_verify_outputs(draft_tokens)
@@ -404,7 +429,7 @@ def _speculative_verify_fake(  # noqa: PLR0913, PLR0917
         pos,
         pos_tensor,
     )
-    reject_autograd(
+    _validate_verify_op(
         target_logits,
         draft_tokens,
         draft_probs,
@@ -414,20 +439,7 @@ def _speculative_verify_fake(  # noqa: PLR0913, PLR0917
         token_counts,
         state_indices,
         token_bitmask,
-        *_ctrl_tensors(ctrl_pairs),
-        operator="speculative_verify",
-    )
-    validate_speculative_verify(
-        target_logits,
-        draft_tokens,
-        draft_probs,
-        valid_len=valid_len,
-        logit_offsets=logit_offsets,
-        **_merge_op_controls(ctrl_pairs),
-        seen_mask=seen_mask,
-        token_counts=token_counts,
-        state_indices=state_indices,
-        token_bitmask=token_bitmask,
+        ctrl_pairs,
     )
     if target_logits.device.type not in ("cuda", "meta"):
         raise ValueError(

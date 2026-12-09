@@ -1,4 +1,4 @@
-"""Shared 6-stage histogram-pruned Triton vocab pipeline for sampling and speculative verify."""
+"""Shared 2-pass histogram-pruned Triton vocab pipeline for sampling and speculative verify."""
 
 # Triton JIT kernels use constexpr/layout patterns not modeled by static type stubs.
 # ruff: noqa: PLR0912, PLR0915
@@ -19,11 +19,18 @@ from piper_kernels._triton.primitives import splitk_tile_bounds
 from piper_kernels._triton.runtime import device_context, device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from ..policy import COMPACT_CAP, FAST_TOP_K, HIST_BINS, SamplingSchedule, select_sampling_schedule
+from ..policy import (
+    COMPACT_CAP,
+    FAST_TOP_K,
+    HIST_BIN_SCALE,
+    HIST_BINS,
+    MAX_VOCAB_CHUNKS,
+    SamplingSchedule,
+    select_sampling_schedule,
+)
 from ..validation import ValidatedSamplingControls
 from .common import (
     _filter_top64_distribution,
-    _gap_to_hist_bin,
     _load_ctrl_f32,
     _load_ctrl_i64,
     _load_draft_id_i32,
@@ -40,12 +47,15 @@ from .common import (
 FAST_K_CONST = tl.constexpr(FAST_TOP_K)
 COMPACT_CAP_CONST = tl.constexpr(COMPACT_CAP)
 HIST_BINS_CONST = tl.constexpr(HIST_BINS)
+HIST_BIN_SCALE_CONST = tl.constexpr(HIST_BIN_SCALE)
+MAX_CHUNKS_CONST = tl.constexpr(MAX_VOCAB_CHUNKS)
+REDUCE_CHUNK_TILE_CONST = tl.constexpr(8)
 
 
 def _control_meta(tensor: torch.Tensor | None) -> tuple[torch.Tensor | None, int]:
-    """Return ``(flat_tensor, mode)`` with mode ``-1`` (none), ``0`` (scalar), ``1`` (per-row)."""
+    """Return ``(flat_tensor, is_per_row)`` with ``0`` for None/broadcast and ``1`` per-row."""
     if tensor is None:
-        return None, -1
+        return None, 0
     flat = tensor.reshape(-1)
     if not flat.is_contiguous():
         flat = flat.contiguous()
@@ -54,60 +64,55 @@ def _control_meta(tensor: torch.Tensor | None) -> tuple[torch.Tensor | None, int
 
 @dataclass(frozen=True, slots=True)
 class PreparedControls:
-    """Flattened contiguous control tensors + single-int constexpr modes for Triton kernels."""
+    """Flattened contiguous control tensors + packed 9-bit ``ctrl_row_mask``."""
 
     temp_t: torch.Tensor | None
-    temp_mode: int
     topk_t: torch.Tensor | None
-    topk_mode: int
     topp_t: torch.Tensor | None
-    topp_mode: int
     minp_t: torch.Tensor | None
-    minp_mode: int
     pres_t: torch.Tensor | None
-    pres_mode: int
     freq_t: torch.Tensor | None
-    freq_mode: int
     rep_t: torch.Tensor | None
-    rep_mode: int
     seed_t: torch.Tensor | None
-    seed_mode: int
     pos_t: torch.Tensor | None
-    pos_mode: int
+    ctrl_row_mask: int
     need_stochastic: bool
 
 
 def prepare_controls(controls: ValidatedSamplingControls) -> PreparedControls:
     """Normalize optional GPU control tensors once for all stages in a call."""
-    temp_t, temp_mode = _control_meta(controls.temperature_tensor)
-    topk_t, topk_mode = _control_meta(controls.top_k_tensor)
-    topp_t, topp_mode = _control_meta(controls.top_p_tensor)
-    minp_t, minp_mode = _control_meta(controls.min_p_tensor)
-    pres_t, pres_mode = _control_meta(controls.presence_penalty_tensor)
-    freq_t, freq_mode = _control_meta(controls.frequency_penalty_tensor)
-    rep_t, rep_mode = _control_meta(controls.repetition_penalty_tensor)
-    seed_t, seed_mode = _control_meta(controls.seed_tensor)
-    pos_t, pos_mode = _control_meta(controls.pos_tensor)
+    temp_t, b0 = _control_meta(controls.temperature_tensor)
+    topk_t, b1 = _control_meta(controls.top_k_tensor)
+    topp_t, b2 = _control_meta(controls.top_p_tensor)
+    minp_t, b3 = _control_meta(controls.min_p_tensor)
+    pres_t, b4 = _control_meta(controls.presence_penalty_tensor)
+    freq_t, b5 = _control_meta(controls.frequency_penalty_tensor)
+    rep_t, b6 = _control_meta(controls.repetition_penalty_tensor)
+    seed_t, b7 = _control_meta(controls.seed_tensor)
+    pos_t, b8 = _control_meta(controls.pos_tensor)
+    ctrl_row_mask = (
+        (b0 << 0)
+        | (b1 << 1)
+        | (b2 << 2)
+        | (b3 << 3)
+        | (b4 << 4)
+        | (b5 << 5)
+        | (b6 << 6)
+        | (b7 << 7)
+        | (b8 << 8)
+    )
     need_stochastic = not (controls.temperature_tensor is None and controls.temperature <= 0.0)
     return PreparedControls(
         temp_t=temp_t,
-        temp_mode=temp_mode,
         topk_t=topk_t,
-        topk_mode=topk_mode,
         topp_t=topp_t,
-        topp_mode=topp_mode,
         minp_t=minp_t,
-        minp_mode=minp_mode,
         pres_t=pres_t,
-        pres_mode=pres_mode,
         freq_t=freq_t,
-        freq_mode=freq_mode,
         rep_t=rep_t,
-        rep_mode=rep_mode,
         seed_t=seed_t,
-        seed_mode=seed_mode,
         pos_t=pos_t,
-        pos_mode=pos_mode,
+        ctrl_row_mask=ctrl_row_mask,
         need_stochastic=need_stochastic,
     )
 
@@ -138,7 +143,7 @@ def prepare_penalty_state(
 
 @dataclass(frozen=True, slots=True)
 class VocabPipelineResult:
-    """Outputs and intermediate buffers produced by the shared Stage 1a->4 vocab pipeline."""
+    """Outputs and intermediate buffers produced by the shared 2-pass vocab pipeline."""
 
     sched: SamplingSchedule
     argmax_buf: torch.Tensor | None
@@ -169,6 +174,8 @@ def _vocab_stage1_stats_kernel(
     chunk_max_ptr,
     chunk_sum_ptr,
     chunk_arg_ptr,
+    chunk_anchor_ptr,
+    chunk_hist_ptr,
     num_draft,
     vocab_size,
     num_chunks,
@@ -178,6 +185,7 @@ def _vocab_stage1_stats_kernel(
     stride_bm_b,
     stride_bm_k,
     stride_state_row,
+    ctrl_row_mask,
     temp_default,
     pres_default,
     freq_default,
@@ -188,14 +196,13 @@ def _vocab_stage1_stats_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    temp_mode: tl.constexpr,
-    pres_mode: tl.constexpr,
-    freq_mode: tl.constexpr,
-    rep_mode: tl.constexpr,
     need_sum_exp: tl.constexpr,
+    need_hist: tl.constexpr,
     block_v: tl.constexpr,
+    hist_bins: tl.constexpr,
+    bin_scale: tl.constexpr,
 ):
-    """Stage 1a: pure-bandwidth chunked vocab max, optional online sum_exp, and argmax key."""
+    """Stage 1a: chunked vocab max, online sum_exp, argmax key, and shift-anchored gap histogram."""
     step_flat = tl.program_id(0)
     chunk_id = tl.program_id(1)
     if is_verify:
@@ -215,7 +222,7 @@ def _vocab_stage1_stats_kernel(
         state_row_ptr,
         draft_row_ptr,
         slot_active,
-        eff_t,
+        inv_t,
         pres_pen,
         freq_pen,
         rep_pen,
@@ -238,6 +245,7 @@ def _vocab_stage1_stats_kernel(
         stride_bm_b,
         stride_bm_k,
         stride_state_row,
+        ctrl_row_mask,
         temp_default,
         pres_default,
         freq_default,
@@ -247,10 +255,6 @@ def _vocab_stage1_stats_kernel(
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         has_state_indices=has_state_indices,
-        temp_mode=temp_mode,
-        pres_mode=pres_mode,
-        freq_mode=freq_mode,
-        rep_mode=rep_mode,
     )
 
     total_tiles = tl.cdiv(vocab_size, block_v)
@@ -259,46 +263,81 @@ def _vocab_stage1_stats_kernel(
     chunk_max = tl.cast(-float("inf"), tl.float32)
     chunk_sum = tl.cast(0.0, tl.float32)
     best_key = tl.cast(0, tl.uint64)
+    anchor = tl.cast(-float("inf"), tl.float32)
+    h = tl.zeros([hist_bins], dtype=tl.int32)
+    offs_h = tl.arange(0, hist_bins)
+    last_bin: tl.constexpr = hist_bins - 1
+    inv_scale: tl.constexpr = 1.0 / bin_scale
 
     for tile_idx in range(t_start, t_end):
-        offs = tile_idx * block_v + tl.arange(0, block_v)
-        valid = offs < vocab_size
-        z = _load_penalized_scaled_tile(
+        z, offs, valid = _load_penalized_scaled_tile(
             logits_row_ptr,
             bitmask_row_ptr,
             state_row_ptr,
             draft_row_ptr,
-            offs,
-            valid,
+            tile_idx,
+            vocab_size,
             slot_active,
             j,
             pres_pen,
             freq_pen,
             rep_pen,
-            eff_t,
+            inv_t,
             has_bitmask=has_bitmask,
             penalty_state_mode=penalty_state_mode,
             has_intra_round=is_verify,
+            block_v=block_v,
         )
-        tile_max = tl.max(z, axis=0)
+        tile_max = tl.max(z)
         if tile_max > -float("inf"):
             if tile_max >= chunk_max:
                 tile_keys = _pack_topk_keys(z, offs, valid & (z == tile_max))
-                best_key = tl.maximum(best_key, tl.max(tile_keys, axis=0))
+                best_key = tl.maximum(best_key, tl.max(tile_keys))
             if need_sum_exp:
                 new_max = tl.maximum(chunk_max, tile_max)
                 prev_scale = tl.where(chunk_max > -float("inf"), tl.exp(chunk_max - new_max), 0.0)
-                tile_sum = tl.sum(tl.where(z > -float("inf"), tl.exp(z - new_max), 0.0), axis=0)
+                tile_sum = tl.sum(tl.where(z > -float("inf"), tl.exp(z - new_max), 0.0))
                 chunk_sum = chunk_sum * prev_scale + tile_sum
                 chunk_max = new_max
             else:
                 chunk_max = tl.maximum(chunk_max, tile_max)
+
+            if need_hist:
+                if tile_max > anchor:
+                    new_anchor = tl.where(
+                        tl.abs(tile_max) <= 1e5,
+                        tl.ceil(tile_max * bin_scale) * inv_scale,
+                        tile_max,
+                    )
+                    if anchor > -float("inf"):
+                        shift_f = tl.floor((new_anchor - anchor) * bin_scale + 0.5)
+                        shift = tl.minimum(tl.maximum(shift_f, 0.0), float(last_bin)).to(tl.int32)
+                        if shift > 0:
+                            prev_total = tl.sum(h, axis=0)
+                            src_idx = tl.maximum(offs_h - shift, 0)
+                            shifted = tl.where(
+                                (offs_h >= shift) & (offs_h < last_bin),
+                                tl.gather(h, src_idx, axis=0),
+                                0,
+                            )
+                            kept = tl.sum(shifted, axis=0)
+                            h = tl.where(offs_h == last_bin, prev_total - kept, shifted)
+                    anchor = new_anchor
+                fin = valid & (z > -float("inf"))
+                bin_f = (anchor - z) * bin_scale
+                b_bin = tl.minimum(tl.maximum(bin_f, 0.0), float(last_bin)).to(tl.int32)
+                h += tl.histogram(
+                    tl.reshape(b_bin, [block_v]), hist_bins, mask=tl.reshape(fin, [block_v])
+                )
 
     out_slot = step_flat.to(tl.int64) * num_chunks + chunk_id.to(tl.int64)
     tl.store(chunk_max_ptr + out_slot, chunk_max)
     if need_sum_exp:
         tl.store(chunk_sum_ptr + out_slot, chunk_sum)
     tl.store(chunk_arg_ptr + out_slot, best_key.to(tl.int64, bitcast=True))
+    if need_hist:
+        tl.store(chunk_anchor_ptr + out_slot, anchor)
+        tl.store(chunk_hist_ptr + out_slot * hist_bins + offs_h, h)
 
 
 @triton.jit
@@ -306,29 +345,39 @@ def _vocab_stage1_reduce_kernel(
     chunk_max_ptr,
     chunk_sum_ptr,
     chunk_arg_ptr,
+    chunk_anchor_ptr,
+    chunk_hist_ptr,
     valid_len_ptr,
     temp_ptr,
+    topk_ptr,
     out_ids_ptr,
     out_probs_ptr,
     argmax_ptr,
     p_draft_ptr,
     gmax_ptr,
     gsum_ptr,
-    hist_ptr,
     cnt_ptr,
     tau_ptr,
+    need_k_ptr,
     resolved_ptr,
     num_draft,
+    vocab_size,
     num_chunks,
+    ctrl_row_mask,
     temp_default,
+    topk_default,
     is_verify: tl.constexpr,
     has_valid_len: tl.constexpr,
-    temp_mode: tl.constexpr,
     need_stochastic: tl.constexpr,
     need_sum_exp: tl.constexpr,
+    fast_k: tl.constexpr,
+    compact_cap: tl.constexpr,
     hist_bins: tl.constexpr,
+    bin_scale: tl.constexpr,
+    max_chunks: tl.constexpr,
+    chunk_tile: tl.constexpr,
 ):
-    """Stage 1b: reduce chunk stats, resolve greedy/all-masked rows, and zero hist/cnt."""
+    """Stage 1b: vectorized chunk reduce, resolve greedy/masked rows, merge hist & select tau."""
     step_flat = tl.program_id(0)
     s_i64 = step_flat.to(tl.int64)
     if is_verify:
@@ -349,23 +398,21 @@ def _vocab_stage1_reduce_kernel(
         seq_len = tl.cast(0, tl.int32)
 
     row_c_base = s_i64 * num_chunks
-    g_max = tl.cast(-float("inf"), tl.float32)
-    g_sum = tl.cast(0.0, tl.float32)
-    best_key = tl.cast(0, tl.uint64)
-
-    for c in range(num_chunks):
-        cm = tl.load(chunk_max_ptr + row_c_base + c)
-        ck = tl.load(chunk_arg_ptr + row_c_base + c).to(tl.uint64, bitcast=True)
-        if cm > -float("inf"):
-            if need_sum_exp:
-                cs = tl.load(chunk_sum_ptr + row_c_base + c)
-                nm = tl.maximum(g_max, cm)
-                ps = tl.where(g_max > -float("inf"), tl.exp(g_max - nm), 0.0)
-                g_sum = g_sum * ps + cs * tl.exp(cm - nm)
-                g_max = nm
-            else:
-                g_max = tl.maximum(g_max, cm)
-            best_key = tl.maximum(best_key, ck)
+    offs_c = tl.arange(0, max_chunks)
+    c_valid = offs_c < num_chunks
+    cm = tl.load(chunk_max_ptr + row_c_base + offs_c, mask=c_valid, other=-float("inf"))
+    ck = tl.load(chunk_arg_ptr + row_c_base + offs_c, mask=c_valid, other=0).to(
+        tl.uint64, bitcast=True
+    )
+    g_max = tl.max(cm, axis=0)
+    best_key = tl.max(ck, axis=0)
+    if need_sum_exp:
+        cs = tl.load(chunk_sum_ptr + row_c_base + offs_c, mask=c_valid, other=0.0)
+        g_sum = tl.sum(
+            tl.where(c_valid & (cm > -float("inf")), cs * tl.exp(cm - g_max), 0.0), axis=0
+        )
+    else:
+        g_sum = tl.cast(0.0, tl.float32)
 
     top1_id = (
         (tl.cast(0xFFFFFFFF, tl.uint32) - (best_key & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32)
@@ -376,7 +423,7 @@ def _vocab_stage1_reduce_kernel(
     if is_verify:
         tl.store(argmax_ptr + s_i64, top1_id)
         if need_stochastic:
-            temp = _load_ctrl_f32(temp_ptr, b, temp_default, temp_mode)
+            temp = _load_ctrl_f32(temp_ptr, b, ctrl_row_mask, 0, temp_default)
             is_empty = (g_max == -float("inf")) | (g_sum <= 0.0)
             if is_empty | (temp <= 0.0):
                 if j < seq_len:
@@ -386,14 +433,8 @@ def _vocab_stage1_reduce_kernel(
                 res_code = tl.where(is_empty, tl.cast(2, tl.int32), tl.cast(1, tl.int32))
                 tl.store(resolved_ptr + s_i64, res_code)
                 return
-            tl.store(gmax_ptr + s_i64, g_max)
-            tl.store(gsum_ptr + s_i64, g_sum)
-            tl.store(cnt_ptr + s_i64, tl.cast(0, tl.int32))
-            tl.store(resolved_ptr + s_i64, tl.cast(0, tl.int32))
-            offs_h = tl.arange(0, hist_bins)
-            tl.store(hist_ptr + s_i64 * hist_bins + offs_h, tl.zeros([hist_bins], dtype=tl.int32))
     else:
-        temp = _load_ctrl_f32(temp_ptr, b, temp_default, temp_mode)
+        temp = _load_ctrl_f32(temp_ptr, b, ctrl_row_mask, 0, temp_default)
         if (g_max == -float("inf")) | (g_sum <= 0.0):
             tl.store(out_ids_ptr + s_i64, tl.cast(0, tl.int64))
             tl.store(out_probs_ptr + s_i64, tl.cast(0.0, tl.float32))
@@ -409,179 +450,65 @@ def _vocab_stage1_reduce_kernel(
                 tl.store(resolved_ptr + s_i64, tl.cast(1, tl.int32))
             return
         if need_stochastic:
-            tl.store(gmax_ptr + s_i64, g_max)
-            tl.store(gsum_ptr + s_i64, g_sum)
             tl.store(argmax_ptr + s_i64, top1_id)
-            tl.store(cnt_ptr + s_i64, tl.cast(0, tl.int32))
-            tl.store(resolved_ptr + s_i64, tl.cast(0, tl.int32))
-            offs_h = tl.arange(0, hist_bins)
-            tl.store(hist_ptr + s_i64 * hist_bins + offs_h, tl.zeros([hist_bins], dtype=tl.int32))
 
-
-@triton.jit
-def _vocab_stage2_hist_kernel(
-    logits_ptr,
-    draft_tokens_ptr,
-    logit_offsets_ptr,
-    bitmask_ptr,
-    state_ptr,
-    state_indices_ptr,
-    temp_ptr,
-    pres_ptr,
-    freq_ptr,
-    rep_ptr,
-    gmax_ptr,
-    resolved_ptr,
-    hist_ptr,
-    num_draft,
-    vocab_size,
-    num_chunks,
-    stride_tl_b,
-    stride_tl_k,
-    stride_dt_b,
-    stride_bm_b,
-    stride_bm_k,
-    stride_state_row,
-    temp_default,
-    pres_default,
-    freq_default,
-    rep_default,
-    is_verify: tl.constexpr,
-    is_ragged: tl.constexpr,
-    has_bitmask: tl.constexpr,
-    penalty_state_mode: tl.constexpr,
-    has_state_indices: tl.constexpr,
-    temp_mode: tl.constexpr,
-    pres_mode: tl.constexpr,
-    freq_mode: tl.constexpr,
-    rep_mode: tl.constexpr,
-    block_v: tl.constexpr,
-    hist_bins: tl.constexpr,
-):
-    """Stage 2a: L2-hot 64-bin piecewise gap histogram over unresolved stochastic rows."""
-    step_flat = tl.program_id(0)
-    chunk_id = tl.program_id(1)
-    s_i64 = step_flat.to(tl.int64)
-    if tl.load(resolved_ptr + s_i64) != 0:
-        return
-
-    if is_verify:
-        k_plus_1 = num_draft + 1
-        b = step_flat // k_plus_1
-        j = step_flat - b * k_plus_1
-    else:
-        b = step_flat
-        j = tl.cast(0, tl.int32)
-
-    g_max = tl.load(gmax_ptr + s_i64)
-    (
-        logits_row_ptr,
-        bitmask_row_ptr,
-        state_row_ptr,
-        draft_row_ptr,
-        slot_active,
-        eff_t,
-        pres_pen,
-        freq_pen,
-        rep_pen,
-    ) = _resolve_step_context(
-        logits_ptr,
-        draft_tokens_ptr,
-        logit_offsets_ptr,
-        bitmask_ptr,
-        state_ptr,
-        state_indices_ptr,
-        temp_ptr,
-        pres_ptr,
-        freq_ptr,
-        rep_ptr,
-        b,
-        j.to(tl.int64),
-        stride_tl_b,
-        stride_tl_k,
-        stride_dt_b,
-        stride_bm_b,
-        stride_bm_k,
-        stride_state_row,
-        temp_default,
-        pres_default,
-        freq_default,
-        rep_default,
-        is_verify=is_verify,
-        is_ragged=is_ragged,
-        has_bitmask=has_bitmask,
-        penalty_state_mode=penalty_state_mode,
-        has_state_indices=has_state_indices,
-        temp_mode=temp_mode,
-        pres_mode=pres_mode,
-        freq_mode=freq_mode,
-        rep_mode=rep_mode,
-    )
-
-    total_tiles = tl.cdiv(vocab_size, block_v)
-    t_start, t_end = splitk_tile_bounds(total_tiles, chunk_id, num_chunks)
-    h = tl.zeros([hist_bins], dtype=tl.int32)
-
-    for tile_idx in range(t_start, t_end):
-        offs = tile_idx * block_v + tl.arange(0, block_v)
-        valid = offs < vocab_size
-        z = _load_penalized_scaled_tile(
-            logits_row_ptr,
-            bitmask_row_ptr,
-            state_row_ptr,
-            draft_row_ptr,
-            offs,
-            valid,
-            slot_active,
-            j,
-            pres_pen,
-            freq_pen,
-            rep_pen,
-            eff_t,
-            has_bitmask=has_bitmask,
-            penalty_state_mode=penalty_state_mode,
-            has_intra_round=is_verify,
+    if need_stochastic:
+        # Shift-merge per-chunk histograms onto the global 0.25-nat lattice and select tau.
+        inv_scale: tl.constexpr = 1.0 / bin_scale
+        last_bin: tl.constexpr = hist_bins - 1
+        g_anchor = tl.where(
+            tl.abs(g_max) <= 1e5,
+            tl.ceil(g_max * bin_scale) * inv_scale,
+            g_max,
         )
-        fin = valid & (z > -float("inf"))
-        b_bin = _gap_to_hist_bin(g_max - z)
-        h += tl.histogram(b_bin, hist_bins, mask=fin)
+        offs_h = tl.arange(0, hist_bins)
+        h_total = tl.zeros([hist_bins], dtype=tl.int32)
 
-    offs_h = tl.arange(0, hist_bins)
-    tl.atomic_add(hist_ptr + s_i64 * hist_bins + offs_h, h)
+        for c0 in range(0, num_chunks, chunk_tile):
+            ct = c0 + tl.arange(0, chunk_tile)
+            ct_valid = ct < num_chunks
+            ca = tl.load(chunk_anchor_ptr + row_c_base + ct, mask=ct_valid, other=-float("inf"))
+            ca_fin = ct_valid & (ca > -float("inf"))
+            shift_f = tl.floor((g_anchor - ca) * bin_scale + 0.5)
+            shift = tl.minimum(tl.maximum(shift_f, 0.0), float(last_bin)).to(tl.int32)
 
+            h_blk = tl.load(
+                chunk_hist_ptr + (row_c_base + ct[:, None]) * hist_bins + offs_h[None, :],
+                mask=ca_fin[:, None],
+                other=0,
+            )
+            blk_total = tl.sum(h_blk, axis=1)
+            src_idx = tl.maximum(offs_h[None, :] - shift[:, None], 0)
+            shifted = tl.where(
+                (offs_h[None, :] >= shift[:, None]) & (offs_h[None, :] < last_bin),
+                tl.gather(h_blk, src_idx, axis=1),
+                0,
+            )
+            kept = tl.sum(shifted, axis=1)
+            h_blk_shifted = tl.where(
+                offs_h[None, :] == last_bin, blk_total[:, None] - kept[:, None], shifted
+            )
+            h_total += tl.sum(h_blk_shifted, axis=0)
 
-@triton.jit
-def _vocab_stage2_select_tau_kernel(
-    hist_ptr,
-    gmax_ptr,
-    topk_ptr,
-    resolved_ptr,
-    tau_ptr,
-    need_k_ptr,
-    num_draft,
-    vocab_size,
-    topk_default,
-    is_verify: tl.constexpr,
-    topk_mode: tl.constexpr,
-    fast_k: tl.constexpr,
-    compact_cap: tl.constexpr,
-    hist_bins: tl.constexpr,
-):
-    """Stage 2b: pick exact compaction cutoff ``tau`` from the 64-bin gap histogram."""
-    step_flat = tl.program_id(0)
-    s_i64 = step_flat.to(tl.int64)
-    if tl.load(resolved_ptr + s_i64) != 0:
-        return
-    b = step_flat // (num_draft + 1) if is_verify else step_flat
-    offs_h = tl.arange(0, hist_bins)
-    h = tl.load(hist_ptr + s_i64 * hist_bins + offs_h)
-    g_max = tl.load(gmax_ptr + s_i64)
-    top_k = _load_ctrl_i64(topk_ptr, b, topk_default, topk_mode)
-    tau, need_k = _select_compact_tau(
-        h, g_max, vocab_size, top_k, fast_k=fast_k, compact_cap=compact_cap
-    )
-    tl.store(tau_ptr + s_i64, tau)
-    tl.store(need_k_ptr + s_i64, need_k)
+        top_k = _load_ctrl_i64(topk_ptr, b, ctrl_row_mask, 1, topk_default)
+        tau, need_k = _select_compact_tau(
+            h_total,
+            g_max,
+            g_anchor,
+            vocab_size,
+            top_k,
+            fast_k=fast_k,
+            compact_cap=compact_cap,
+            hist_bins=hist_bins,
+            bin_scale=bin_scale,
+        )
+
+        tl.store(gmax_ptr + s_i64, g_max)
+        tl.store(gsum_ptr + s_i64, g_sum)
+        tl.store(tau_ptr + s_i64, tau)
+        tl.store(need_k_ptr + s_i64, need_k)
+        tl.store(cnt_ptr + s_i64, tl.cast(0, tl.int32))
+        tl.store(resolved_ptr + s_i64, tl.cast(0, tl.int32))
 
 
 @triton.jit
@@ -608,6 +535,7 @@ def _vocab_stage3_compact_kernel(
     stride_bm_b,
     stride_bm_k,
     stride_state_row,
+    ctrl_row_mask,
     temp_default,
     pres_default,
     freq_default,
@@ -617,14 +545,10 @@ def _vocab_stage3_compact_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    temp_mode: tl.constexpr,
-    pres_mode: tl.constexpr,
-    freq_mode: tl.constexpr,
-    rep_mode: tl.constexpr,
     block_v: tl.constexpr,
     compact_cap: tl.constexpr,
 ):
-    """Stage 3: L2-hot compaction of tokens with ``z >= tau`` into ``cand_keys[row, 0..255]``."""
+    """Stage 2 (Pass 2): compact tokens with ``z >= tau`` into ``cand_keys[row, 0..255]``."""
     step_flat = tl.program_id(0)
     chunk_id = tl.program_id(1)
     s_i64 = step_flat.to(tl.int64)
@@ -646,7 +570,7 @@ def _vocab_stage3_compact_kernel(
         state_row_ptr,
         draft_row_ptr,
         slot_active,
-        eff_t,
+        inv_t,
         pres_pen,
         freq_pen,
         rep_pen,
@@ -669,6 +593,7 @@ def _vocab_stage3_compact_kernel(
         stride_bm_b,
         stride_bm_k,
         stride_state_row,
+        ctrl_row_mask,
         temp_default,
         pres_default,
         freq_default,
@@ -678,10 +603,6 @@ def _vocab_stage3_compact_kernel(
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         has_state_indices=has_state_indices,
-        temp_mode=temp_mode,
-        pres_mode=pres_mode,
-        freq_mode=freq_mode,
-        rep_mode=rep_mode,
     )
 
     total_tiles = tl.cdiv(vocab_size, block_v)
@@ -689,31 +610,32 @@ def _vocab_stage3_compact_kernel(
     cand_row_ptr = cand_keys_ptr + s_i64 * compact_cap
 
     for tile_idx in range(t_start, t_end):
-        offs = tile_idx * block_v + tl.arange(0, block_v)
-        valid = offs < vocab_size
-        z = _load_penalized_scaled_tile(
+        z, offs, valid = _load_penalized_scaled_tile(
             logits_row_ptr,
             bitmask_row_ptr,
             state_row_ptr,
             draft_row_ptr,
-            offs,
-            valid,
+            tile_idx,
+            vocab_size,
             slot_active,
             j,
             pres_pen,
             freq_pen,
             rep_pen,
-            eff_t,
+            inv_t,
             has_bitmask=has_bitmask,
             penalty_state_mode=penalty_state_mode,
             has_intra_round=is_verify,
+            block_v=block_v,
         )
-        hit = valid & (z > -float("inf")) & (z >= tau)
-        n_hit = tl.sum(hit.to(tl.int32), axis=0)
-        if n_hit > 0:
-            base_idx = tl.atomic_add(cnt_ptr + s_i64, n_hit)
-            rank = tl.cumsum(hit.to(tl.int32), axis=0) - 1
-            pos = base_idx + rank
+        tile_max = tl.max(z)
+        if (tile_max > -float("inf")) & (tile_max >= tau):
+            hit = valid & (z > -float("inf")) & (z >= tau)
+            pos = tl.atomic_add(
+                cnt_ptr + s_i64 + tl.zeros(z.shape, dtype=tl.int64),
+                tl.full(z.shape, 1, dtype=tl.int32),
+                mask=hit,
+            )
             ok = hit & (pos < compact_cap)
             keys = _pack_topk_keys(z, offs, hit)
             tl.store(cand_row_ptr + pos.to(tl.int64), keys.to(tl.int64, bitcast=True), mask=ok)
@@ -743,6 +665,7 @@ def _vocab_stage4_top64_kernel(
     num_draft,
     vocab_size,
     stride_dt_b,
+    ctrl_row_mask,
     topk_default,
     topp_default,
     minp_default,
@@ -750,11 +673,6 @@ def _vocab_stage4_top64_kernel(
     pos_default,
     is_verify: tl.constexpr,
     has_valid_len: tl.constexpr,
-    topk_mode: tl.constexpr,
-    topp_mode: tl.constexpr,
-    minp_mode: tl.constexpr,
-    seed_mode: tl.constexpr,
-    pos_mode: tl.constexpr,
     fast_k: tl.constexpr,
     compact_cap: tl.constexpr,
 ):
@@ -794,9 +712,9 @@ def _vocab_stage4_top64_kernel(
 
     g_max = tl.load(gmax_ptr + s_i64)
     g_sum = tl.load(gsum_ptr + s_i64)
-    top_k = _load_ctrl_i64(topk_ptr, b, topk_default, topk_mode)
-    top_p = _load_ctrl_f32(topp_ptr, b, topp_default, topp_mode)
-    min_p = _load_ctrl_f32(minp_ptr, b, minp_default, minp_mode)
+    top_k = _load_ctrl_i64(topk_ptr, b, ctrl_row_mask, 1, topk_default)
+    top_p = _load_ctrl_f32(topp_ptr, b, ctrl_row_mask, 2, topp_default)
+    min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
 
     probs_filt, resolved = _filter_top64_distribution(
         vals,
@@ -819,8 +737,8 @@ def _vocab_stage4_top64_kernel(
                 p_dt = tl.sum(tl.where((ids == dt) & finite_k, probs_filt, 0.0), axis=0)
                 tl.store(p_draft_ptr + b_i64 * num_draft + j, p_dt)
         else:
-            seed = _load_ctrl_i64(seed_ptr, b, seed_default, seed_mode)
-            pos = _load_ctrl_i64(pos_ptr, b, pos_default, pos_mode)
+            seed = _load_ctrl_i64(seed_ptr, b, ctrl_row_mask, 7, seed_default)
+            pos = _load_ctrl_i64(pos_ptr, b, ctrl_row_mask, 8, pos_default)
             u_samp, _u_acc = _philox_uniform_lanes(seed, pos)
             tok, prob = _sample_top64_ascending(ids, probs_filt, u_samp, fast_k=fast_k)
             tl.store(out_ids_ptr + s_i64, tok)
@@ -853,7 +771,7 @@ def run_vocab_pipeline(
     has_idx: bool,
     is_verify: bool,
 ) -> VocabPipelineResult:
-    """Allocate shared scratch buffers and launch Stages 1a->4 (caller owns ``device_context``)."""
+    """Allocate shared scratch buffers and launch the 2-pass vocab pipeline."""
     device = logits.device
     sched = select_sampling_schedule(
         AcceleratorTarget.from_device(device),
@@ -882,9 +800,14 @@ def run_vocab_pipeline(
     )
 
     if need_stoch:
+        chunk_anchor = torch.empty(
+            (total_rows, sched.num_chunks), device=device, dtype=torch.float32
+        )
+        chunk_hist = torch.empty(
+            (total_rows, sched.num_chunks, HIST_BINS), device=device, dtype=torch.int32
+        )
         gmax_buf = torch.empty((total_rows,), device=device, dtype=torch.float32)
         gsum_buf = torch.empty((total_rows,), device=device, dtype=torch.float32)
-        hist_buf = torch.empty((total_rows, HIST_BINS), device=device, dtype=torch.int32)
         cnt_buf = torch.empty((total_rows,), device=device, dtype=torch.int32)
         tau_buf = torch.empty((total_rows,), device=device, dtype=torch.float32)
         need_k_buf = torch.empty((total_rows,), device=device, dtype=torch.int32)
@@ -906,7 +829,8 @@ def run_vocab_pipeline(
             else None
         )
     else:
-        gmax_buf = gsum_buf = hist_buf = cnt_buf = tau_buf = need_k_buf = None
+        chunk_anchor = chunk_hist = None
+        gmax_buf = gsum_buf = cnt_buf = tau_buf = need_k_buf = None
         cand_keys = resolved_buf = top_ids = top_probs = p_draft = None
 
     step_kwargs: dict[str, Any] = {
@@ -927,6 +851,7 @@ def run_vocab_pipeline(
         "stride_bm_b": stride_bm_b,
         "stride_bm_k": stride_bm_k,
         "stride_state_row": stride_state_row,
+        "ctrl_row_mask": ctrl.ctrl_row_mask,
         "temp_default": controls.temperature,
         "pres_default": controls.presence_penalty,
         "freq_default": controls.frequency_penalty,
@@ -935,10 +860,6 @@ def run_vocab_pipeline(
         "has_bitmask": bitmask is not None,
         "penalty_state_mode": state_mode,
         "has_state_indices": has_idx,
-        "temp_mode": ctrl.temp_mode,
-        "pres_mode": ctrl.pres_mode,
-        "freq_mode": ctrl.freq_mode,
-        "rep_mode": ctrl.rep_mode,
     }
 
     with device_context(device):
@@ -947,12 +868,17 @@ def run_vocab_pipeline(
             chunk_max_ptr=chunk_max,
             chunk_sum_ptr=chunk_sum,
             chunk_arg_ptr=chunk_arg,
+            chunk_anchor_ptr=chunk_anchor,
+            chunk_hist_ptr=chunk_hist,
             num_draft=num_draft,
             num_chunks=sched.num_chunks,
             is_verify=is_verify,
             has_valid_len=valid_len is not None,
             need_sum_exp=need_sum_exp,
+            need_hist=need_stoch,
             block_v=sched.block_v,
+            hist_bins=HIST_BINS_CONST,
+            bin_scale=HIST_BIN_SCALE_CONST,
             num_warps=sched.stage1_warps,
             **step_kwargs,
         )
@@ -960,60 +886,41 @@ def run_vocab_pipeline(
             chunk_max,
             chunk_sum,
             chunk_arg,
+            chunk_anchor,
+            chunk_hist,
             valid_len,
             ctrl.temp_t,
+            ctrl.topk_t,
             out_ids,
             out_probs,
             argmax_buf,
             p_draft,
             gmax_buf,
             gsum_buf,
-            hist_buf,
             cnt_buf,
             tau_buf,
+            need_k_buf,
             resolved_buf,
             num_draft,
+            vocab_size,
             sched.num_chunks,
+            ctrl.ctrl_row_mask,
             controls.temperature,
+            controls.top_k,
             is_verify=is_verify,
             has_valid_len=valid_len is not None,
-            temp_mode=ctrl.temp_mode,
             need_stochastic=need_stoch,
             need_sum_exp=need_sum_exp,
+            fast_k=FAST_K_CONST,
+            compact_cap=COMPACT_CAP_CONST,
             hist_bins=HIST_BINS_CONST,
+            bin_scale=HIST_BIN_SCALE_CONST,
+            max_chunks=MAX_CHUNKS_CONST,
+            chunk_tile=REDUCE_CHUNK_TILE_CONST,
             num_warps=sched.reduce_warps,
         )
 
         if need_stoch:
-            _vocab_stage2_hist_kernel[(total_rows, sched.num_chunks)](
-                gmax_ptr=gmax_buf,
-                resolved_ptr=resolved_buf,
-                hist_ptr=hist_buf,
-                num_draft=num_draft,
-                num_chunks=sched.num_chunks,
-                is_verify=is_verify,
-                block_v=sched.block_v,
-                hist_bins=HIST_BINS_CONST,
-                num_warps=sched.stage1_warps,
-                **step_kwargs,
-            )
-            _vocab_stage2_select_tau_kernel[(total_rows,)](
-                hist_buf,
-                gmax_buf,
-                ctrl.topk_t,
-                resolved_buf,
-                tau_buf,
-                need_k_buf,
-                num_draft,
-                vocab_size,
-                controls.top_k,
-                is_verify=is_verify,
-                topk_mode=ctrl.topk_mode,
-                fast_k=FAST_K_CONST,
-                compact_cap=COMPACT_CAP_CONST,
-                hist_bins=HIST_BINS_CONST,
-                num_warps=sched.reduce_warps,
-            )
             _vocab_stage3_compact_kernel[(total_rows, sched.num_chunks)](
                 tau_ptr=tau_buf,
                 cnt_ptr=cnt_buf,
@@ -1049,6 +956,7 @@ def run_vocab_pipeline(
                 num_draft,
                 vocab_size,
                 stride_dt_b,
+                ctrl.ctrl_row_mask,
                 controls.top_k,
                 controls.top_p,
                 controls.min_p,
@@ -1056,11 +964,6 @@ def run_vocab_pipeline(
                 controls.pos,
                 is_verify=is_verify,
                 has_valid_len=valid_len is not None,
-                topk_mode=ctrl.topk_mode,
-                topp_mode=ctrl.topp_mode,
-                minp_mode=ctrl.minp_mode,
-                seed_mode=ctrl.seed_mode,
-                pos_mode=ctrl.pos_mode,
                 fast_k=FAST_K_CONST,
                 compact_cap=COMPACT_CAP_CONST,
                 num_warps=sched.reduce_warps,
@@ -1085,6 +988,9 @@ __all__ = [
     "COMPACT_CAP_CONST",
     "FAST_K_CONST",
     "HIST_BINS_CONST",
+    "HIST_BIN_SCALE_CONST",
+    "MAX_CHUNKS_CONST",
+    "REDUCE_CHUNK_TILE_CONST",
     "PreparedControls",
     "VocabPipelineResult",
     "prepare_controls",

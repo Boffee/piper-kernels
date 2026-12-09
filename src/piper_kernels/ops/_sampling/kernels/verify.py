@@ -25,81 +25,9 @@ from .common import (
     _resolve_step_context,
     _sample_top64_ascending,
     _stage3_find_exact_thresholds,
+    _stream_fallback_cdf_sample,
 )
 from .pipeline import FAST_K_CONST, prepare_controls, prepare_penalty_state, run_vocab_pipeline
-
-
-@triton.jit
-def _load_verify_residual_tile(
-    logits_row_ptr,
-    bitmask_row_ptr,
-    state_row_ptr,
-    draft_row_ptr,
-    dp_row_ptr,
-    offs,
-    valid,
-    slot_active,
-    accepted,
-    dt_rej,
-    use_p_only,
-    g_max,
-    top1_id,
-    top_p,
-    min_p,
-    pres_pen,
-    freq_pen,
-    rep_pen,
-    eff_t,
-    inv_surv,
-    tau_k_u,
-    tie_quota_k,
-    tau_p_u,
-    mass_gt_p,
-    p_tau_p,
-    eq_k_seen,
-    eq_p_seen,
-    has_draft_probs: tl.constexpr,
-    has_bitmask: tl.constexpr,
-    penalty_state_mode: tl.constexpr,
-):
-    """Compute one streaming tile of target or Leviathan/Chen residual weights."""
-    _keep, w_raw, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
-        logits_row_ptr,
-        bitmask_row_ptr,
-        state_row_ptr,
-        draft_row_ptr,
-        offs,
-        valid,
-        slot_active,
-        accepted,
-        pres_pen,
-        freq_pen,
-        rep_pen,
-        eff_t,
-        g_max,
-        top1_id,
-        top_p,
-        min_p,
-        tau_k_u,
-        tie_quota_k,
-        tau_p_u,
-        mass_gt_p,
-        p_tau_p,
-        eq_k_seen,
-        eq_p_seen,
-        has_bitmask=has_bitmask,
-        penalty_state_mode=penalty_state_mode,
-        has_intra_round=True,
-    )
-    p_tile = w_raw * inv_surv
-    if use_p_only:
-        r_tile = p_tile
-    elif has_draft_probs:
-        q_tile = tl.load(dp_row_ptr + offs.to(tl.int64), mask=valid, other=0.0).to(tl.float32)
-        r_tile = tl.maximum(p_tile - tl.maximum(q_tile, 0.0), 0.0)
-    else:
-        r_tile = tl.where(offs == dt_rej, 0.0, p_tile)
-    return r_tile, eq_k_seen, eq_p_seen
 
 
 @triton.jit
@@ -133,6 +61,7 @@ def _verify_stage4b_fallback_kernel(
     stride_bm_b,
     stride_bm_k,
     stride_state_row,
+    ctrl_row_mask,
     temp_default,
     topk_default,
     topp_default,
@@ -145,13 +74,6 @@ def _verify_stage4b_fallback_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    temp_mode: tl.constexpr,
-    topk_mode: tl.constexpr,
-    topp_mode: tl.constexpr,
-    minp_mode: tl.constexpr,
-    pres_mode: tl.constexpr,
-    freq_mode: tl.constexpr,
-    rep_mode: tl.constexpr,
     block_v: tl.constexpr,
 ):
     """Guarded Stage 4b: exact binary-search thresholds & ``p_draft`` for unresolved steps."""
@@ -169,9 +91,9 @@ def _verify_stage4b_fallback_kernel(
     g_max = tl.load(gmax_ptr + s_i64)
     g_sum = tl.load(gsum_ptr + s_i64)
     top1_id = tl.load(argmax_ptr + s_i64)
-    top_k = _load_ctrl_i64(topk_ptr, b, topk_default, topk_mode)
-    top_p = _load_ctrl_f32(topp_ptr, b, topp_default, topp_mode)
-    min_p = _load_ctrl_f32(minp_ptr, b, minp_default, minp_mode)
+    top_k = _load_ctrl_i64(topk_ptr, b, ctrl_row_mask, 1, topk_default)
+    top_p = _load_ctrl_f32(topp_ptr, b, ctrl_row_mask, 2, topp_default)
+    min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
 
     (
         logits_row_ptr,
@@ -179,7 +101,7 @@ def _verify_stage4b_fallback_kernel(
         state_row_ptr,
         draft_row_ptr,
         slot_active,
-        eff_t,
+        inv_t,
         pres_pen,
         freq_pen,
         rep_pen,
@@ -202,6 +124,7 @@ def _verify_stage4b_fallback_kernel(
         stride_bm_b,
         stride_bm_k,
         stride_state_row,
+        ctrl_row_mask,
         temp_default,
         pres_default,
         freq_default,
@@ -211,10 +134,6 @@ def _verify_stage4b_fallback_kernel(
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         has_state_indices=has_state_indices,
-        temp_mode=temp_mode,
-        pres_mode=pres_mode,
-        freq_mode=freq_mode,
-        rep_mode=rep_mode,
     )
 
     tau_k_u, tie_quota_k, _sum_exp_k, tau_p_u, mass_gt_p, p_tau_p = _stage3_find_exact_thresholds(
@@ -232,7 +151,7 @@ def _verify_stage4b_fallback_kernel(
         pres_pen,
         freq_pen,
         rep_pen,
-        eff_t,
+        inv_t,
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         has_intra_round=True,
@@ -246,22 +165,21 @@ def _verify_stage4b_fallback_kernel(
     dt_w = tl.cast(0.0, tl.float32)
     eq_k_seen = tl.cast(0, tl.int64)
     eq_p_seen = tl.cast(0, tl.int64)
-    for v0 in range(0, vocab_size, block_v):
-        offs = v0 + tl.arange(0, block_v)
-        valid = offs < vocab_size
-        _keep_2b, w_tile, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
+    total_tiles = tl.cdiv(vocab_size, block_v)
+    for tile_idx in range(total_tiles):
+        _keep_2b, w_tile, offs, _valid, eq_k_seen, eq_p_seen = _load_fallback_weight_tile(
             logits_row_ptr,
             bitmask_row_ptr,
             state_row_ptr,
             draft_row_ptr,
-            offs,
-            valid,
+            tile_idx,
+            vocab_size,
             slot_active,
             j,
             pres_pen,
             freq_pen,
             rep_pen,
-            eff_t,
+            inv_t,
             g_max,
             top1_id,
             top_p,
@@ -276,6 +194,7 @@ def _verify_stage4b_fallback_kernel(
             has_bitmask=has_bitmask,
             penalty_state_mode=penalty_state_mode,
             has_intra_round=True,
+            block_v=block_v,
         )
         surv_sum += tl.sum(w_tile, axis=0)
         if j < seq_len:
@@ -315,14 +234,12 @@ def _verify_stage5_accept_and_sample_kernel(
     stride_dt_b,
     stride_dp_b,
     stride_dp_k,
+    ctrl_row_mask,
     temp_default,
     seed_default,
     pos_default,
     has_draft_probs: tl.constexpr,
     has_valid_len: tl.constexpr,
-    temp_mode: tl.constexpr,
-    seed_mode: tl.constexpr,
-    pos_mode: tl.constexpr,
     need_stochastic: tl.constexpr,
     fast_k: tl.constexpr,
 ):
@@ -342,9 +259,9 @@ def _verify_stage5_accept_and_sample_kernel(
             tl.store(sample_done_ptr + b_i64, tl.cast(1, tl.int32))
         return
 
-    temp = _load_ctrl_f32(temp_ptr, b, temp_default, temp_mode)
-    seed = _load_ctrl_i64(seed_ptr, b, seed_default, seed_mode)
-    pos = _load_ctrl_i64(pos_ptr, b, pos_default, pos_mode)
+    temp = _load_ctrl_f32(temp_ptr, b, ctrl_row_mask, 0, temp_default)
+    seed = _load_ctrl_i64(seed_ptr, b, ctrl_row_mask, 7, seed_default)
+    pos = _load_ctrl_i64(pos_ptr, b, ctrl_row_mask, 8, pos_default)
     draft_row_ptr = draft_tokens_ptr + b_i64 * stride_dt_b
     step_base = b_i64 * k_plus_1
 
@@ -471,6 +388,7 @@ def _verify_stage5b_fallback_sample_kernel(
     stride_bm_b,
     stride_bm_k,
     stride_state_row,
+    ctrl_row_mask,
     temp_default,
     topp_default,
     minp_default,
@@ -485,14 +403,6 @@ def _verify_stage5b_fallback_sample_kernel(
     has_bitmask: tl.constexpr,
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
-    temp_mode: tl.constexpr,
-    topp_mode: tl.constexpr,
-    minp_mode: tl.constexpr,
-    pres_mode: tl.constexpr,
-    freq_mode: tl.constexpr,
-    rep_mode: tl.constexpr,
-    seed_mode: tl.constexpr,
-    pos_mode: tl.constexpr,
     block_v: tl.constexpr,
 ):
     """Guarded Stage 5b: exact streaming residual/bonus CDF sample for unresolved ``j*``."""
@@ -518,8 +428,8 @@ def _verify_stage5b_fallback_sample_kernel(
     p_tau_p = tl.load(fb_f32_ptr + fb_base + 1)
     surv_sum = tl.load(fb_f32_ptr + fb_base + 2)
 
-    top_p = _load_ctrl_f32(topp_ptr, b, topp_default, topp_mode)
-    min_p = _load_ctrl_f32(minp_ptr, b, minp_default, minp_mode)
+    top_p = _load_ctrl_f32(topp_ptr, b, ctrl_row_mask, 2, topp_default)
+    min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
 
     (
         logits_row_ptr,
@@ -527,7 +437,7 @@ def _verify_stage5b_fallback_sample_kernel(
         state_row_ptr,
         draft_row_ptr,
         slot_active,
-        eff_t,
+        inv_t,
         pres_pen,
         freq_pen,
         rep_pen,
@@ -550,6 +460,7 @@ def _verify_stage5b_fallback_sample_kernel(
         stride_bm_b,
         stride_bm_k,
         stride_state_row,
+        ctrl_row_mask,
         temp_default,
         pres_default,
         freq_default,
@@ -559,10 +470,6 @@ def _verify_stage5b_fallback_sample_kernel(
         has_bitmask=has_bitmask,
         penalty_state_mode=penalty_state_mode,
         has_state_indices=has_state_indices,
-        temp_mode=temp_mode,
-        pres_mode=pres_mode,
-        freq_mode=freq_mode,
-        rep_mode=rep_mode,
     )
 
     dp_row_ptr = (
@@ -577,115 +484,46 @@ def _verify_stage5b_fallback_sample_kernel(
     )
     inv_surv = (1.0 / surv_sum) if surv_sum > 0.0 else tl.cast(0.0, tl.float32)
 
-    total_w = tl.cast(0.0, tl.float32)
-    last_id = top1_id
-    eq_k_seen = tl.cast(0, tl.int64)
-    eq_p_seen = tl.cast(0, tl.int64)
-    for v0 in range(0, vocab_size, block_v):
-        offs = v0 + tl.arange(0, block_v)
-        valid = offs < vocab_size
-        r_tile, eq_k_seen, eq_p_seen = _load_verify_residual_tile(
-            logits_row_ptr,
-            bitmask_row_ptr,
-            state_row_ptr,
-            draft_row_ptr,
-            dp_row_ptr,
-            offs,
-            valid,
-            slot_active,
-            accepted,
-            dt_rej,
-            is_bonus,
-            g_max,
-            top1_id,
-            top_p,
-            min_p,
-            pres_pen,
-            freq_pen,
-            rep_pen,
-            eff_t,
-            inv_surv,
-            tau_k_u,
-            tie_quota_k,
-            tau_p_u,
-            mass_gt_p,
-            p_tau_p,
-            eq_k_seen,
-            eq_p_seen,
-            has_draft_probs=has_draft_probs,
-            has_bitmask=has_bitmask,
-            penalty_state_mode=penalty_state_mode,
-        )
-        t_sum = tl.sum(r_tile, axis=0)
-        if t_sum > 0.0:
-            total_w += t_sum
-            t_last = tl.max(tl.where(r_tile > 0.0, offs, -1), axis=0)
-            if t_last >= 0:
-                last_id = t_last
+    seed = _load_ctrl_i64(seed_ptr, b, ctrl_row_mask, 7, seed_default)
+    pos = _load_ctrl_i64(pos_ptr, b, ctrl_row_mask, 8, pos_default)
+    u_samp, _u_acc = _philox_uniform_lanes(seed, pos + acc_i64)
 
-    use_p_fallback = total_w <= 0.0
-    if use_p_fallback:
-        total_w = tl.cast(1.0, tl.float32)
-
-    seed = _load_ctrl_i64(seed_ptr, b, seed_default, seed_mode)
-    pos = _load_ctrl_i64(pos_ptr, b, pos_default, pos_mode)
-    u_samp, _u_acc = _philox_uniform_lanes(seed, pos + accepted)
-    target = u_samp * total_w
-
-    cdf_before = tl.cast(0.0, tl.float32)
-    chosen_id = last_id
-    found = False
-    eq_k_seen = tl.cast(0, tl.int64)
-    eq_p_seen = tl.cast(0, tl.int64)
-    for v0 in range(0, vocab_size, block_v):
-        if not found:
-            offs = v0 + tl.arange(0, block_v)
-            valid = offs < vocab_size
-            r_tile, eq_k_seen, eq_p_seen = _load_verify_residual_tile(
-                logits_row_ptr,
-                bitmask_row_ptr,
-                state_row_ptr,
-                draft_row_ptr,
-                dp_row_ptr,
-                offs,
-                valid,
-                slot_active,
-                accepted,
-                dt_rej,
-                is_bonus | use_p_fallback,
-                g_max,
-                top1_id,
-                top_p,
-                min_p,
-                pres_pen,
-                freq_pen,
-                rep_pen,
-                eff_t,
-                inv_surv,
-                tau_k_u,
-                tie_quota_k,
-                tau_p_u,
-                mass_gt_p,
-                p_tau_p,
-                eq_k_seen,
-                eq_p_seen,
-                has_draft_probs=has_draft_probs,
-                has_bitmask=has_bitmask,
-                penalty_state_mode=penalty_state_mode,
-            )
-            t_sum = tl.sum(r_tile, axis=0)
-            if cdf_before + t_sum > target:
-                tile_cdf = cdf_before + tl.cumsum(r_tile, axis=0)
-                hit = (r_tile > 0.0) & (tile_cdf > target)
-                first_id = tl.min(tl.where(hit, offs, vocab_size), axis=0)
-                if first_id < vocab_size:
-                    chosen_id = first_id
-                    found = True
-            cdf_before += t_sum
+    chosen_id, _chosen_prob = _stream_fallback_cdf_sample(
+        logits_row_ptr,
+        bitmask_row_ptr,
+        state_row_ptr,
+        draft_row_ptr,
+        dp_row_ptr,
+        vocab_size,
+        slot_active,
+        accepted,
+        dt_rej,
+        is_bonus,
+        pres_pen,
+        freq_pen,
+        rep_pen,
+        inv_t,
+        inv_surv,
+        g_max,
+        top1_id,
+        top_p,
+        min_p,
+        tau_k_u,
+        tie_quota_k,
+        tau_p_u,
+        mass_gt_p,
+        p_tau_p,
+        u_samp,
+        is_verify=True,
+        has_draft_probs=has_draft_probs,
+        has_bitmask=has_bitmask,
+        penalty_state_mode=penalty_state_mode,
+        block_v=block_v,
+    )
 
     out_row_ptr = out_tokens_ptr + b_i64 * k_plus_1
-    tl.store(out_row_ptr + accepted, chosen_id.to(tl.int64))
-    tl.store(next_token_ptr + b_i64, chosen_id.to(tl.int64))
+    tl.store(out_row_ptr + accepted, chosen_id)
+    tl.store(next_token_ptr + b_i64, chosen_id)
 
 
 def _ensure_last_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -705,7 +543,7 @@ def launch_speculative_verify(
     state_indices: torch.Tensor | None,
     token_bitmask: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Launch shared histogram-pruned pipeline + verify acceptance & residual sample."""
+    """Launch shared 2-pass histogram-pruned pipeline + verify acceptance & residual sample."""
     device = target_logits.device
     batch_size, num_draft = draft_tokens.shape
     vocab_size = target_logits.shape[-1]
@@ -784,9 +622,6 @@ def launch_speculative_verify(
                 topp_default=controls.top_p,
                 minp_default=controls.min_p,
                 has_valid_len=vl_t is not None,
-                topk_mode=ctrl.topk_mode,
-                topp_mode=ctrl.topp_mode,
-                minp_mode=ctrl.minp_mode,
                 block_v=pipe.sched.fallback_block_v,
                 num_warps=pipe.sched.fallback_warps,
                 **pipe.step_kwargs,
@@ -815,14 +650,12 @@ def launch_speculative_verify(
             dt_t.stride(0),
             stride_dp_b,
             stride_dp_k,
+            ctrl.ctrl_row_mask,
             controls.temperature,
             controls.seed,
             controls.pos,
             has_draft_probs=dp_t is not None,
             has_valid_len=vl_t is not None,
-            temp_mode=ctrl.temp_mode,
-            seed_mode=ctrl.seed_mode,
-            pos_mode=ctrl.pos_mode,
             need_stochastic=ctrl.need_stochastic,
             fast_k=FAST_K_CONST,
             num_warps=pipe.sched.reduce_warps,
@@ -853,10 +686,6 @@ def launch_speculative_verify(
                 pos_default=controls.pos,
                 has_draft_probs=dp_t is not None,
                 has_valid_len=vl_t is not None,
-                topp_mode=ctrl.topp_mode,
-                minp_mode=ctrl.minp_mode,
-                seed_mode=ctrl.seed_mode,
-                pos_mode=ctrl.pos_mode,
                 block_v=pipe.sched.fallback_block_v,
                 num_warps=pipe.sched.fallback_warps,
                 **pipe.step_kwargs,
