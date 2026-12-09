@@ -38,6 +38,8 @@ class TrellisKVEncoderSchedule:
     target_ctas_per_sm: int
     l2_budget_mb: int
     rht_num_warps: int = 4
+    pairs_per_group: int = 4
+    use_smem_bp: bool = False
 
     @property
     def threads(self) -> int:
@@ -79,8 +81,8 @@ def _encoder_l2_budget_mb(target: AcceleratorTarget) -> int:
     return 64
 
 
-# Per-bitrate fused encoder geometry: (groups_per_cta, grp_threads, states_per_thread,
-# double_buf, target_ctas_per_sm).
+# Per-bitrate throughput-tier (4 pairs = 8 tokens/group) fused encoder geometry:
+# (groups_per_cta, grp_threads, states_per_thread, double_buf, target_ctas_per_sm).
 # - K=4..6 pack 4 independent 1-warp groups/CTA sharing one 8 KB codebook (zero CTA barriers,
 #   zero idle sibling warps in fused traceback, 10-16 KB SMEM/CTA).
 # - K=2..3 use 1 group/CTA (4w/2w) with 4 adjacent states/thread (4x LDS.128 reuse, vectorized
@@ -93,10 +95,96 @@ _NVIDIA_ENCODER_GEOMETRY: dict[int, tuple[int, int, int, bool, int]] = {
     6: (4, 32, 1, False, 8),
 }
 
+# Small-N Tier 1 (1 pair = 2 tokens/CTA, in-SMEM backpointers + preloaded x_rot_t):
+# (grp_threads, states_per_thread, double_buf). Selected whenever all 2-token pairs fit in
+# a single resident SMEM wave across the GPU (<= smem_ctas_per_sm * num_sms).
+_NVIDIA_ENCODER_1PAIR_SMEM_GEOMETRY: dict[int, tuple[int, int, bool]] = {
+    2: (128, 4, True),
+    3: (128, 2, True),
+    4: (64, 2, True),
+    5: (64, 1, True),
+    6: (32, 1, False),
+}
 
-def select_encoder_schedule(target: AcceleratorTarget, *, bpw: int) -> TrellisKVEncoderSchedule:
-    """Resolve NVIDIA SM80+ fused Viterbi + traceback encoder geometry and scratch budget."""
+# Medium-N Tier 2 (1 pair = 2 tokens/group, L2 backpointers) upper cutoff in pairs/SM before
+# switching to the 4-pair throughput tier.
+_NVIDIA_ENCODER_1PAIR_L2_MAX_PAIRS_PER_SM: dict[int, int] = {
+    2: 4,
+    3: 24,
+    4: 50,
+    5: 50,
+    6: 8,
+}
+
+
+def _smem_bytes_for_1pair_bp(bpw: int, head_dim: int, double_buf: bool) -> int:
+    """Return total SMEM bytes/CTA for the 1-pair in-SMEM-BP + preloaded-x_rot_t tier."""
     cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
+    q_bytes = (1 << TRELLIS_KV_STATE_BITS) * 4
+    ws_words = max((2 if double_buf else 1) * cap, head_dim)
+    bp_step_bytes = (cap // 2) if bpw == 2 else (cap if bpw <= 4 else cap * 2)
+    return q_bytes + ws_words * 4 + head_dim * bp_step_bytes
+
+
+def select_encoder_schedule(
+    target: AcceleratorTarget,
+    *,
+    bpw: int,
+    head_dim: int = 256,
+    total_pairs: int | None = None,
+    num_sms: int | None = None,
+) -> TrellisKVEncoderSchedule:
+    """Resolve NVIDIA SM80+ fused Viterbi + traceback encoder geometry and scratch budget.
+
+    When ``total_pairs`` and ``num_sms`` are provided, selects between three SM-scaled tiers:
+    1. Single-wave 1-pair in-SMEM BP + preloaded ``x_rot_t`` (lowest decode/MTP latency).
+    2. Medium-batch 1-pair L2 BP (high SM occupancy without SMEM residency cliffs).
+    3. Large-batch 4-pair L2 BP (maximum throughput for prefill/large page batches).
+    """
+    cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
+    l2_budget_mb = _encoder_l2_budget_mb(target)
+    if total_pairs is not None and num_sms is not None and total_pairs > 0 and num_sms > 0:
+        smem_th, smem_states, smem_db = _NVIDIA_ENCODER_1PAIR_SMEM_GEOMETRY[bpw]
+        smem_bytes = _smem_bytes_for_1pair_bp(bpw, head_dim, smem_db)
+        smem_cap_bytes = 163_840 if target.is_cuda_capability(8, 0) else 98_304
+        smem_ctas_per_sm = smem_cap_bytes // smem_bytes
+        if smem_ctas_per_sm >= 1 and total_pairs <= smem_ctas_per_sm * num_sms:
+            if smem_th * smem_states != cap:
+                raise AssertionError(
+                    f"1-pair SMEM geometry mismatch for bpw={bpw}: "
+                    f"{smem_th} * {smem_states} != {cap}"
+                )
+            return TrellisKVEncoderSchedule(
+                groups_per_cta=1,
+                grp_threads=smem_th,
+                states_per_thread=smem_states,
+                double_buf=smem_db,
+                target_ctas_per_sm=smem_ctas_per_sm,
+                l2_budget_mb=l2_budget_mb,
+                pairs_per_group=1,
+                use_smem_bp=True,
+            )
+
+        max_pps = _NVIDIA_ENCODER_1PAIR_L2_MAX_PAIRS_PER_SM[bpw]
+        if total_pairs <= max_pps * num_sms:
+            _, grp_threads, states_per_thread, double_buf, _ = _NVIDIA_ENCODER_GEOMETRY[bpw]
+            if grp_threads == 32:
+                groups_per_cta = 1 if total_pairs <= 8 * num_sms else 4
+                target_ctas = 12 if groups_per_cta == 1 else 10
+            else:
+                groups_per_cta = 1
+                target_ctas = 6 if bpw == 2 else 8
+            return TrellisKVEncoderSchedule(
+                groups_per_cta=groups_per_cta,
+                grp_threads=grp_threads,
+                states_per_thread=states_per_thread,
+                double_buf=double_buf,
+                target_ctas_per_sm=target_ctas,
+                l2_budget_mb=l2_budget_mb,
+                pairs_per_group=1,
+                use_smem_bp=False,
+            )
+
     groups_per_cta, grp_threads, states_per_thread, double_buf, target_ctas_per_sm = (
         _NVIDIA_ENCODER_GEOMETRY[bpw]
     )
@@ -110,7 +198,9 @@ def select_encoder_schedule(target: AcceleratorTarget, *, bpw: int) -> TrellisKV
         states_per_thread=states_per_thread,
         double_buf=double_buf,
         target_ctas_per_sm=target_ctas_per_sm,
-        l2_budget_mb=_encoder_l2_budget_mb(target),
+        l2_budget_mb=l2_budget_mb,
+        pairs_per_group=4,
+        use_smem_bp=False,
     )
 
 

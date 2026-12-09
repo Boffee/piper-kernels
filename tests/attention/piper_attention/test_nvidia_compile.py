@@ -342,6 +342,73 @@ _TRELLIS_KV_DECODE_SIG: dict[str, str] = {
 }
 
 
+def _compile_trellis_encoder_nvidia(
+    architecture: int,
+    *,
+    head_dim: int,
+    bpw: int,
+    page_tokens: int,
+    sched: _trellis_nvidia.policy.TrellisKVEncoderSchedule,
+    fuse_kv: bool,
+):
+    target = GPUTarget("cuda", architecture, 32)
+    cap = 1 << (11 - bpw)
+    signature = {
+        "w_pairs_ptr": "*u32" if sched.pairs_per_group == 1 else "*u64",
+        "q0_h2_ptr": "*u32",
+        "bp_u32_ptr": "*u32",
+        "x_rot_t_ptr": "*u32" if (sched.use_smem_bp and sched.pairs_per_group == 1) else "*fp16",
+        "x_rms_ptr": "*fp32",
+        "page_ids_ptr": "*i32",
+        "k_bs_ptr": "*u32",
+        "k_sc_ptr": "*fp32",
+        "v_bs_ptr": "*u32",
+        "v_sc_ptr": "*fp32",
+        "k_bs_s0": "i64",
+        "k_sc_s0": "i64",
+        "v_bs_s0": "i64",
+        "v_sc_s0": "i64",
+        "w_side_stride": "i64",
+        "x_rot_side_stride": "i64",
+        "x_rms_side_stride": "i64",
+        "num_grps_per_side": "i64",
+        "total_tokens": "i64",
+        "grid_slots": "i64",
+        "num_pool_pages": "i32",
+        "kv_heads": "i32",
+    }
+    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(10)}
+    constants = {
+        "PAGE_TOK": page_tokens,
+        "T": head_dim,
+        "L": 11,
+        "K": bpw,
+        "CAP": cap,
+        "NA": 1 << bpw,
+        "SPAN": _trellis_pool.TRELLIS_KV_CIRCULAR_OVERLAP_SPANS[bpw],
+        "WPB": (bpw * head_dim) // 32,
+        "INV_SCALE": 256.0 / (147.800537109375 * 63),
+        "IS_VALUE": True,
+        "GROUPS_PER_CTA": sched.groups_per_cta,
+        "GRP_THREADS": sched.grp_threads,
+        "STATES_PER_TH": sched.states_per_thread,
+        "DOUBLE_BUF": sched.double_buf,
+        "PAIRS_PER_GRP": sched.pairs_per_group,
+        "USE_SMEM_BP": sched.use_smem_bp,
+        "FUSE_KV": fuse_kv,
+    }
+    return compile_with_spill_stores(
+        GluonASTSource(
+            _trellis_nvidia.encoder._v1_viterbi_encode_paged_nvidia_kernel,
+            signature,
+            constexprs=constants,
+            attrs=attrs,
+        ),
+        target=target,
+        options={"num_warps": sched.threads // 32},
+    )
+
+
 @pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
 @pytest.mark.parametrize(
     ("head_dim", "bpw", "page_tokens"),
@@ -364,54 +431,16 @@ def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
     bpw: int,
     page_tokens: int,
 ) -> None:
-    target = GPUTarget("cuda", architecture, 32)
     sched = _trellis_nvidia.policy.select_encoder_schedule(
         AcceleratorTarget("cuda", f"sm{architecture}"), bpw=bpw
     )
-    cap = 1 << (11 - bpw)
-    signature = {
-        "w_pairs_u64_ptr": "*u64",
-        "q0_h2_ptr": "*u32",
-        "bp_u32_ptr": "*u32",
-        "x_rot_t_ptr": "*fp16",
-        "x_rms_ptr": "*fp32",
-        "page_ids_ptr": "*i32",
-        "bs_out_ptr": "*u32",
-        "scale_out_ptr": "*fp32",
-        "bs_s0": "i64",
-        "sc_s0": "i64",
-        "num_groups": "i64",
-        "total_tokens": "i64",
-        "grid_slots": "i64",
-        "num_pool_pages": "i32",
-        "kv_heads": "i32",
-    }
-    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(8)}
-    constants = {
-        "PAGE_TOK": page_tokens,
-        "T": head_dim,
-        "L": 11,
-        "K": bpw,
-        "CAP": cap,
-        "NA": 1 << bpw,
-        "SPAN": _trellis_pool.TRELLIS_KV_CIRCULAR_OVERLAP_SPANS[bpw],
-        "WPB": (bpw * head_dim) // 32,
-        "INV_SCALE": 256.0 / (147.800537109375 * 63),
-        "IS_VALUE": True,
-        "GROUPS_PER_CTA": sched.groups_per_cta,
-        "GRP_THREADS": sched.grp_threads,
-        "STATES_PER_TH": sched.states_per_thread,
-        "DOUBLE_BUF": sched.double_buf,
-    }
-    compiled, spills = compile_with_spill_stores(
-        GluonASTSource(
-            _trellis_nvidia.encoder._v1_viterbi_encode_paged_nvidia_kernel,
-            signature,
-            constexprs=constants,
-            attrs=attrs,
-        ),
-        target=target,
-        options={"num_warps": sched.threads // 32},
+    compiled, spills = _compile_trellis_encoder_nvidia(
+        architecture,
+        head_dim=head_dim,
+        bpw=bpw,
+        page_tokens=page_tokens,
+        sched=sched,
+        fuse_kv=True,
     )
     assert compiled.asm["cubin"]
     assert spills == 0
@@ -421,6 +450,59 @@ def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
     assert "dp4a.s32.u32" in compiled.asm["ptx"]
     expected_stg = "st.global.v2.u32" if bpw in (2, 6) else "st.global.v4.u32"
     assert expected_stg in compiled.asm["ptx"]
+
+
+@pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
+@pytest.mark.parametrize(
+    ("head_dim", "bpw", "page_tokens", "total_pairs", "fuse_kv"),
+    [
+        pytest.param(256, 2, 64, 128, True, id="smem_d256_k2"),
+        pytest.param(256, 3, 64, 128, True, id="smem_d256_k3"),
+        pytest.param(256, 4, 64, 128, True, id="smem_d256_k4_fused"),
+        pytest.param(256, 4, 4, 64, False, id="smem_d256_k4_pt4_single"),
+        pytest.param(256, 5, 64, 128, True, id="smem_d256_k5"),
+        pytest.param(256, 6, 64, 128, True, id="smem_d256_k6"),
+        pytest.param(128, 4, 64, 256, True, id="smem_d128_k4"),
+        pytest.param(256, 2, 64, 512, True, id="l2_1p_d256_k2"),
+        pytest.param(256, 3, 64, 1024, True, id="l2_1p_d256_k3"),
+        pytest.param(256, 4, 64, 512, True, id="l2_1p_g1_d256_k4"),
+        pytest.param(256, 4, 64, 4096, True, id="l2_1p_g4_d256_k4"),
+        pytest.param(256, 5, 64, 4096, True, id="l2_1p_g4_d256_k5"),
+        pytest.param(256, 6, 64, 1024, True, id="l2_1p_g1_d256_k6"),
+    ],
+)
+def test_trellis_kv_nvidia_viterbi_small_n_tiers_zero_spills(
+    architecture: int,
+    head_dim: int,
+    bpw: int,
+    page_tokens: int,
+    total_pairs: int,
+    fuse_kv: bool,
+) -> None:
+    sched = _trellis_nvidia.policy.select_encoder_schedule(
+        AcceleratorTarget("cuda", f"sm{architecture}"),
+        bpw=bpw,
+        head_dim=head_dim,
+        total_pairs=total_pairs,
+        num_sms=170,
+    )
+    assert sched.pairs_per_group == 1
+    compiled, spills = _compile_trellis_encoder_nvidia(
+        architecture,
+        head_dim=head_dim,
+        bpw=bpw,
+        page_tokens=page_tokens,
+        sched=sched,
+        fuse_kv=fuse_kv,
+    )
+    assert compiled.asm["cubin"]
+    assert spills == 0
+    assert "fma.rn.f16x2" in compiled.asm["ptx"]
+    assert "set.lt.u32.f16x2" in compiled.asm["ptx"]
+    assert "redux.sync.min.u32" in compiled.asm["ptx"]
+    assert "dp4a.s32.u32" in compiled.asm["ptx"]
+    if sched.use_smem_bp:
+        assert "ld.shared.b16" in compiled.asm["ptx"]
 
 
 def _select_trellis_decode_kernel(sched: _trellis_nvidia.policy.TrellisKVDecodeSchedule):
