@@ -292,7 +292,7 @@ def _store_conv_shift(
 
 
 @triton.jit(do_not_specialize=("seq_len",))
-def gdn_recurrent_kernel(
+def gdn_recurrent_kernel(  # noqa: C901 - fused speculative GDN recurrent kernel
     q_ptr,
     k_ptr,
     v_ptr,

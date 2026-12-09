@@ -124,7 +124,7 @@ def _load_masked_2d(ptrs, m0, m1, EXACT_1: tl.constexpr, IS_INT8: tl.constexpr):
 
 
 @triton.jit
-def _sparse_indexer_score_kernel(
+def _sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
     q_ptr,  # [B, Q, H, D] float, or pre-quantized int8 when IS_INT8
     k_ptr,  # [B, K_blocks, D] float, or int8 when IS_INT8
     k_sc_ptr,  # [B, K_blocks] fp32 when IS_INT8, or dummy

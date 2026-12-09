@@ -518,7 +518,7 @@ def _launch_parallel_convrot_quantize(
         )
 
 
-def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
+def run_trellis_kv_attention_driver(  # noqa: C901, PLR0912, PLR0913, PLR0915
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
     key_scale: torch.Tensor,

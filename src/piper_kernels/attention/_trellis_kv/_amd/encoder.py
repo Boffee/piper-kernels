@@ -511,7 +511,7 @@ def _viterbi_step_rdna4(
 
 
 @gluon.jit
-def _v1_viterbi_encode_paged_rdna4_kernel(
+def _v1_viterbi_encode_paged_rdna4_kernel(  # noqa: C901 - fused Viterbi + traceback kernel
     w_pairs_u64_ptr,  # [(2,) num_groups, D, 2] uint64
     q0_h2_ptr,  # [2048] uint32
     bp_ptr,  # [grid_slots, T, BP_STEP_STRIDE] u16 (K=2) or u32 (K=3..6)

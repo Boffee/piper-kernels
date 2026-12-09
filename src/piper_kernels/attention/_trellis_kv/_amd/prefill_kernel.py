@@ -320,7 +320,7 @@ def _store_acc8_tuple_out(
 
 
 @gluon.jit
-def _trellis_prefill_m1_rdna4_kernel(
+def _trellis_prefill_m1_rdna4_kernel(  # noqa: C901 - multi-mode Gluon prefill kernel
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32

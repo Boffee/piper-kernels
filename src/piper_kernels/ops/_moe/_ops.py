@@ -506,7 +506,9 @@ def _validate_weight_storage(
     )
 
 
-def _validate_op_operands(ops: _MoEOperands) -> tuple[_MoEWeightKind, int, int]:
+def _validate_op_operands(  # noqa: C901
+    ops: _MoEOperands,
+) -> tuple[_MoEWeightKind, int, int]:
     if not isinstance(ops.accumulate, bool):
         raise TypeError("MoE accumulate must be a bool")
     if isinstance(ops.active_slots_hint, bool) or not isinstance(

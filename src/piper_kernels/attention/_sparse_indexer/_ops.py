@@ -103,7 +103,7 @@ def _validate_int32_1d(
         raise ValueError(f"{name} must be contiguous")
 
 
-def _validate_topk_inputs(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
+def _validate_topk_inputs(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917
     query: torch.Tensor,
     key: torch.Tensor,
     top_k: int,
@@ -613,7 +613,7 @@ def _check_mutable_tensor(tensor: torch.Tensor, *, name: str) -> None:
         )
 
 
-def update_sparse_indexer_keys_(  # noqa: PLR0912, PLR0915
+def update_sparse_indexer_keys_(  # noqa: C901, PLR0912, PLR0915
     raw_keys: torch.Tensor,
     cache: SparseIndexerKeyCache,
     *,

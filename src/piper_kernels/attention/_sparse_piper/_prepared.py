@@ -473,7 +473,7 @@ class _ContextLauncher:
         self._dispatch(self.context, query_state, output, launch)
 
 
-def _prepare_sparse_piper_context_from_quantized(  # noqa: PLR0912, PLR0913, PLR0915
+def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR0913, PLR0915
     key: torch.Tensor,
     key_scale: torch.Tensor,
     key_center: torch.Tensor,

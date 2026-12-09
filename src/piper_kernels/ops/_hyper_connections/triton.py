@@ -13,6 +13,7 @@ import triton.language as tl
 
 from piper_kernels._rms_norm.triton import _collapse_2d_row_stride
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._amd.hc_prepare_int8 import (
     hc_down_int8_m1_amd_kernel,
@@ -505,7 +506,7 @@ def mhc_prepare_triton(
         use_ieee_dot=use_ieee_dot,
         split_fp32_w=split_fp32_w,
         block_n=block_n,
-        is_hip=torch.version.hip is not None,
+        is_hip=AcceleratorTarget.from_device(device).is_amd_hip,
     )
 
     block_g = max(2, triton.next_power_of_2(num_streams))

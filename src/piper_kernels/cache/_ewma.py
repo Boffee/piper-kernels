@@ -346,7 +346,7 @@ def _score_owned_tile(
 
 
 @triton.jit
-def _ewma_fetch_kernel(
+def _ewma_fetch_kernel(  # noqa: C901 - fused EWMA slot-cache Triton kernel
     requested_ids_ptr,
     item_to_slot_ptr,
     item_to_host_ptr,

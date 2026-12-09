@@ -255,7 +255,7 @@ def _apply_sink_to_lse(
     return o_out, lse_out
 
 
-def trellis_kv_attention_reference(  # noqa: PLR0912, PLR0913, PLR0915
+def trellis_kv_attention_reference(  # noqa: C901, PLR0912, PLR0913, PLR0915
     query: torch.Tensor,
     pool: TrellisKVPagePool,
     page_table: torch.Tensor | None = None,

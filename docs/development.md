@@ -65,6 +65,8 @@ uv run ruff check .
 uv run ruff format --check .
 uv run pyright
 uv build
+# Regenerate tests/public_api_snapshot.txt after intentional public API or custom_op changes:
+# UPDATE_API_SNAPSHOT=1 uv run pytest tests/test_architecture.py
 ```
 
 - **Commits:** Imperative subject `<= 72` chars (no `feat:` prefix), 72-column body explaining why.
