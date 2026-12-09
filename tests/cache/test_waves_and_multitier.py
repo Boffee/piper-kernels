@@ -10,6 +10,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from piper_kernels.cache import (
     SlotCache,
     TieredSlab,
+    WavePlan,
     cache_fetch_,
     cache_plan_waves_,
     cache_rebalance_,
@@ -222,6 +223,38 @@ def _assert_multitier_invariants(
                 assert torch.equal(d_bs_cpu[d_off : d_off + nbytes], bs_truth[e])
 
 
+def _assert_wave_map_bytes_match(
+    cache: SlotCache,
+    wave_map: torch.Tensor,
+    *,
+    meta_truth: torch.Tensor,
+    bs_truth: list[torch.Tensor],
+    expected_slot_range: tuple[int, int] | None = None,
+) -> None:
+    """Verify every staged entry in ``wave_map`` points to exact device slab bytes."""
+    torch.cuda.synchronize()
+    meta_slab, bs_slab = cache.slabs
+    assert bs_slab.device_offsets is not None
+    d_offs = bs_slab.device_offsets.cpu().tolist()
+    d_meta_cpu = meta_slab.device.cpu()
+    d_bs_cpu = bs_slab.device.cpu()
+    base = cache.slot_base
+    lo, hi = (
+        expected_slot_range
+        if expected_slot_range is not None
+        else (base + cache.num_resident, base + cache.num_resident + cache.num_scratch)
+    )
+    for e, s in enumerate(wave_map.cpu().tolist()):
+        if s < 0:
+            continue
+        assert lo <= s < hi, f"wave_map[{e}]={s} outside expected scratch range [{lo}, {hi})"
+        local_s = s - base
+        nbytes = len(bs_truth[e])
+        assert torch.equal(d_meta_cpu[local_s], meta_truth[e])
+        d_off = d_offs[local_s]
+        assert torch.equal(d_bs_cpu[d_off : d_off + nbytes], bs_truth[e])
+
+
 # ---------------------------------------------------------------------------
 # Portable meta / FakeTensor / validation tests
 # ---------------------------------------------------------------------------
@@ -266,6 +299,8 @@ def test_multitier_and_wave_meta_fake_tracing() -> None:
     assert wave_map.dtype is torch.int32
     out_buf = torch.empty((24,), dtype=torch.int32, device="meta")
     assert cache_stage_wave_(plan, cache, 1, out=out_buf) is out_buf
+    assert cache_stage_wave_(plan, cache, 0, double_buffer=True).shape == (24,)
+    assert cache_stage_wave_(plan, cache, 1, out=out_buf, double_buffer=True) is out_buf
 
     with FakeTensorMode():
         hf = torch.empty((16, 128), dtype=torch.uint8, device="cpu")
@@ -297,6 +332,7 @@ def test_multitier_and_wave_meta_fake_tracing() -> None:
         plan_f = cache_plan_waves_(req_f, fc, update_stats=True)
         assert plan_f.miss_items.shape == (24,)
         assert cache_stage_wave_(plan_f, fc, 0).shape == (24,)
+        assert cache_stage_wave_(plan_f, fc, 1, double_buffer=True).shape == (24,)
         fc.clear_scratch_()
 
 
@@ -424,6 +460,46 @@ def test_wave_validation_and_cpu_guard() -> None:
     with pytest.raises(ValueError, match="policy='ewma'"):
         cache_stage_wave_(plan_m, c_s3, 0)
 
+    # double_buffer=True rejects non-bool, num_scratch=1, and odd num_scratch (public & custom_op).
+    for odd_scr in (1, 3):
+        c_odd = SlotCache.empty(
+            slabs=(
+                TieredSlab(
+                    host=hm,
+                    device=torch.empty((4 + odd_scr, 64), dtype=torch.uint8, device="meta"),
+                ),
+            ),
+            num_items=12,
+            num_resident=4,
+            num_scratch=odd_scr,
+        )
+        p_odd = cache_plan_waves_(req_m, c_odd, update_stats=False)
+        with pytest.raises(ValueError, match="even num_scratch >= 2"):
+            cache_stage_wave_(p_odd, c_odd, 0, double_buffer=True)
+        with pytest.raises(TypeError, match="double_buffer must be a bool"):
+            cache_stage_wave_(p_odd, c_odd, 0, double_buffer=1)  # type: ignore[arg-type]
+        wm_odd = torch.empty((12,), dtype=torch.int32, device="meta")
+        with pytest.raises(ValueError, match="even num_scratch >= 2"):
+            torch.ops.piper_kernels.cache_stage_wave_.default(
+                p_odd.miss_items,
+                p_odd.num_misses,
+                [s.host for s in c_odd.slabs],
+                [s.device for s in c_odd.slabs],
+                [s.host_offsets for s in c_odd.slabs],
+                [s.device_offsets for s in c_odd.slabs],
+                [s.resolved_slot_bytes for s in c_odd.slabs],
+                c_odd.item_to_slot,
+                c_odd.item_to_host,
+                c_odd._scratch_items,
+                wm_odd,
+                c_odd.num_resident,
+                c_odd.slot_base,
+                0,
+                [None],
+                None,
+                True,
+            )
+
     # CPU wave planning and staging calls raise ValueError without mutating caller tensors.
     i2s = torch.full((8,), -1, dtype=torch.int32)
     i2h = torch.arange(8, dtype=torch.int32)
@@ -475,23 +551,27 @@ def test_wave_validation_and_cpu_guard() -> None:
         cache_plan_waves_(torch.tensor([0, 1], dtype=torch.int32), grad_cache)
 
     wm_cpu = torch.full((8,), 99, dtype=torch.int32)
-    with pytest.raises(ValueError, match="CUDA or ROCm GPU"):
-        torch.ops.piper_kernels.cache_stage_wave_.default(
-            torch.full((8,), -1, dtype=torch.int32),
-            torch.tensor([1], dtype=torch.int32),
-            [torch.zeros((8, 16), dtype=torch.uint8)],
-            [torch.zeros((6, 16), dtype=torch.uint8)],
-            [None],
-            [None],
-            [16],
-            i2s,
-            i2h,
-            scr,
-            wm_cpu,
-            4,
-            0,
-            0,
-        )
+    for db_flag in (False, True):
+        with pytest.raises(ValueError, match="CUDA or ROCm GPU"):
+            torch.ops.piper_kernels.cache_stage_wave_.default(
+                torch.full((8,), -1, dtype=torch.int32),
+                torch.tensor([1], dtype=torch.int32),
+                [torch.zeros((8, 16), dtype=torch.uint8)],
+                [torch.zeros((6, 16), dtype=torch.uint8)],
+                [None],
+                [None],
+                [16],
+                i2s,
+                i2h,
+                scr,
+                wm_cpu,
+                4,
+                0,
+                0,
+                [None],
+                None,
+                db_flag,
+            )
     assert torch.all(wm_cpu == 99)
 
 
@@ -622,6 +702,11 @@ def test_gpu_prefill_waves_parity_and_edge_cases() -> None:
                 h_guards=h_guards,
                 d_guards=d_guards,
             )
+            _assert_wave_map_bytes_match(gpu_c, wm_g, meta_truth=meta_truth, bs_truth=bs_truth)
+            # Wave scratch is transient: after wave 0 clears the initial warm fetch entries,
+            # item_to_slot holds only resident slots and scratch_items stays all -1.
+            assert torch.all(gpu_c.directory_tensors()[3] == -1)
+            assert torch.all(gpu_c.item_to_slot < gpu_c.num_resident)
             mapped = [e for e, s in enumerate(wm_g.cpu().tolist()) if s >= 0]
             if w < n_waves:
                 assert not (seen_staged & set(mapped))
@@ -668,12 +753,183 @@ def test_gpu_waves_empty_guards_and_clear_scratch() -> None:
             cache_stage_wave_(plan, gpu_c, -1)
 
         cache_stage_wave_(plan, gpu_c, 0)
-        ewma_after_plan = gpu_c.directory_tensors()[4].clone()
+        # Wave staging is transient and never populates scratch_items or item_to_slot.
+        assert torch.all(gpu_c.directory_tensors()[3] == -1)
+        assert torch.all(gpu_c.item_to_slot < gpu_c.num_resident)
+
+        # Populate persistent scratch via cache_fetch_, then verify clear_scratch_ clears only it.
+        cache_fetch_(torch.tensor([2, 3], dtype=torch.int32, device=dev), gpu_c, promote=False)
+        assert torch.any(gpu_c.directory_tensors()[3] >= 0)
+        assert torch.any(gpu_c.item_to_slot >= gpu_c.num_resident)
+        ewma_after_fetch = gpu_c.directory_tensors()[4].clone()
         gpu_c.clear_scratch_()
         assert torch.all(gpu_c.directory_tensors()[3] == -1)
         assert torch.equal(gpu_c.directory_tensors()[2], res_before)
-        assert torch.equal(gpu_c.directory_tensors()[4], ewma_after_plan)
+        assert torch.equal(gpu_c.directory_tensors()[4], ewma_after_fetch)
         assert torch.all(gpu_c.item_to_slot < gpu_c.num_resident)
+
+
+def _snapshot_scratch_half(cache: SlotCache, which: int) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """Snapshot device slab bytes for ping-pong scratch half ``which`` (0 or 1)."""
+    torch.cuda.synchronize()
+    meta_s, bs_s = cache.slabs
+    assert bs_s.device_offsets is not None
+    d_offs = bs_s.device_offsets.cpu().tolist()
+    half = cache.num_scratch // 2
+    lo = cache.num_resident + which * half
+    hi = lo + half
+    meta_snap = meta_s.device[lo:hi].detach().cpu().clone()
+    bs_snaps = [
+        bs_s.device[d_offs[s] : d_offs[s] + bs_s.resolved_slot_bytes].detach().cpu().clone()
+        for s in range(lo, hi)
+    ]
+    return meta_snap, bs_snaps
+
+
+def _assert_half_snap_equal(
+    actual: tuple[torch.Tensor, list[torch.Tensor]],
+    expected: tuple[torch.Tensor, list[torch.Tensor]],
+) -> None:
+    assert torch.equal(actual[0], expected[0])
+    for a, b in zip(actual[1], expected[1], strict=True):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_double_buffered_waves_parity_and_half_isolation() -> None:
+    """Verify ping-pong double_buffer=True parity, half isolation, and trailing no-ops."""
+    dev = torch.device("cuda:0")
+    gpu_c, ref_c, meta_truth, bs_truth, item_tier, h_guards, d_guards = _make_multitier_pair(
+        tier_res=(4, 4),
+        tier_host=(12, 10),
+        tier_bs_bytes=(384, 1024),
+        num_scratch=4,
+        meta_bytes=128,
+        guard_bytes=64,
+        device=dev,
+        seed=811,
+    )
+    num_items, num_res, half = gpu_c.num_items, gpu_c.num_resident, gpu_c.num_scratch // 2
+
+    with torch.inference_mode():
+        warm_ids = torch.tensor([4, 5, 20, 21], dtype=torch.int32, device=dev)
+        cache_fetch_(warm_ids, gpu_c, promote=False)
+        cache_fetch_reference_(warm_ids, ref_c, promote=False)
+        assert torch.all(gpu_c.directory_tensors()[3] >= 0)
+
+        req = torch.arange(num_items, dtype=torch.int32, device=dev)
+        plan_g = cache_plan_waves_(req, gpu_c, update_stats=True, decay=0.95)
+        plan_r = cache_plan_waves_reference_(req, ref_c, update_stats=True, decay=0.95)
+        n_misses = int(plan_g.num_misses.item())
+        n_waves = (n_misses + half - 1) // half
+        assert n_waves >= 6
+
+        wave_bufs_g = tuple(
+            torch.empty((num_items,), dtype=torch.int32, device=dev) for _ in (0, 1)
+        )
+        wave_bufs_r = tuple(
+            torch.empty((num_items,), dtype=torch.int32, device=dev) for _ in (0, 1)
+        )
+        seen_staged: set[int] = set()
+        for w in [*range(n_waves + 2), 10**9, 1 << 60]:
+            active, other = w & 1, 1 - (w & 1)
+            other_before = _snapshot_scratch_half(gpu_c, other)
+            active_before = _snapshot_scratch_half(gpu_c, active)
+            scr_other_before = gpu_c.directory_tensors()[3][
+                other * half : (other + 1) * half
+            ].clone()
+            i2s_before = gpu_c.item_to_slot.clone()
+
+            wm_g = cache_stage_wave_(plan_g, gpu_c, w, out=wave_bufs_g[active], double_buffer=True)
+            wm_r = cache_stage_wave_reference_(
+                plan_r, ref_c, w, out=wave_bufs_r[active], double_buffer=True
+            )
+            assert wm_g is wave_bufs_g[active]
+            assert torch.equal(wm_g, wm_r)
+            _assert_multitier_caches_equal(gpu_c, ref_c)
+            _assert_multitier_invariants(
+                gpu_c,
+                meta_truth=meta_truth,
+                bs_truth=bs_truth,
+                item_tier=item_tier,
+                h_guards=h_guards,
+                d_guards=d_guards,
+            )
+            _assert_half_snap_equal(_snapshot_scratch_half(gpu_c, other), other_before)
+            assert torch.equal(
+                gpu_c.directory_tensors()[3][other * half : (other + 1) * half], scr_other_before
+            )
+
+            mapped = [e for e, s in enumerate(wm_g.cpu().tolist()) if s >= 0]
+            if w < n_waves:
+                lo = gpu_c.slot_base + num_res + active * half
+                _assert_wave_map_bytes_match(
+                    gpu_c,
+                    wm_g,
+                    meta_truth=meta_truth,
+                    bs_truth=bs_truth,
+                    expected_slot_range=(lo, lo + half),
+                )
+                assert not (seen_staged & set(mapped))
+                seen_staged.update(mapped)
+                assert torch.all(
+                    gpu_c.directory_tensors()[3][active * half : (active + 1) * half] == -1
+                )
+                if w == 0:
+                    assert torch.all(scr_other_before >= 0)
+                elif w >= 2:
+                    assert torch.equal(gpu_c.item_to_slot, i2s_before)
+            else:
+                assert not mapped
+                _assert_half_snap_equal(_snapshot_scratch_half(gpu_c, active), active_before)
+                assert torch.equal(gpu_c.item_to_slot, i2s_before)
+
+        assert len(seen_staged) == n_misses
+        assert torch.all(gpu_c.directory_tensors()[3] == -1)
+        assert torch.all(gpu_c.item_to_slot < num_res)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_double_buffered_waves_zero_miss_and_dedup() -> None:
+    """Verify 0-miss double_buffer=True no-op preserves both halves and deduplicates IDs."""
+    dev = torch.device("cuda:0")
+    gpu_c, ref_c, meta_truth, bs_truth, _, _, _ = _make_multitier_pair(
+        tier_res=(4, 4),
+        tier_host=(8, 8),
+        tier_bs_bytes=(256, 512),
+        num_scratch=4,
+        meta_bytes=64,
+        guard_bytes=32,
+        device=dev,
+        seed=812,
+    )
+    with torch.inference_mode():
+        zero_plan = cache_plan_waves_(
+            torch.tensor([0, 1], dtype=torch.int32, device=dev), gpu_c, update_stats=False
+        )
+        assert int(zero_plan.num_misses.item()) == 0
+        h0_before = _snapshot_scratch_half(gpu_c, 0)
+        h1_before = _snapshot_scratch_half(gpu_c, 1)
+        wm_zero = cache_stage_wave_(zero_plan, gpu_c, 0, double_buffer=True)
+        assert torch.all(wm_zero == -1)
+        _assert_half_snap_equal(_snapshot_scratch_half(gpu_c, 0), h0_before)
+        _assert_half_snap_equal(_snapshot_scratch_half(gpu_c, 1), h1_before)
+
+        dup_items = torch.full((gpu_c.num_items,), -1, dtype=torch.int32, device=dev)
+        dup_items[0] = 6
+        dup_items[1] = 6
+        dup_plan = WavePlan(
+            miss_items=dup_items,
+            num_misses=torch.tensor([2], dtype=torch.int32, device=dev),
+        )
+        wm_dup_g = cache_stage_wave_(dup_plan, gpu_c, 0, double_buffer=True)
+        wm_dup_r = cache_stage_wave_reference_(dup_plan, ref_c, 0, double_buffer=True)
+        assert torch.equal(wm_dup_g, wm_dup_r)
+        assert int((wm_dup_g >= 0).sum().item()) == 1
+        assert int(wm_dup_g[6].item()) == gpu_c.slot_base + gpu_c.num_resident
+        _assert_wave_map_bytes_match(gpu_c, wm_dup_g, meta_truth=meta_truth, bs_truth=bs_truth)
 
 
 def _make_mixed_bitrate_trellis_pair(
@@ -1037,6 +1293,285 @@ def test_gpu_mixed_bitrate_trellis_moe_prefill_and_decode_e2e() -> None:
             )
 
 
+def _run_ping_pong_moe_waves(
+    *,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_w: torch.Tensor,
+    out: torch.Tensor,
+    weights: tuple[ConvRotTrellisTensor, ConvRotTrellisTensor],
+    cache: SlotCache,
+    fixed_waves: int,
+    copy_stream: torch.cuda.Stream,
+    wave_maps: tuple[torch.Tensor, torch.Tensor],
+    events: tuple[
+        torch.cuda.Event,
+        tuple[torch.cuda.Event, torch.cuda.Event],
+        tuple[torch.cuda.Event, torch.cuda.Event],
+        torch.cuda.Event,
+    ],
+) -> None:
+    """Execute 2-stream ping-pong wave overlap (compatible with eager and GPU Graph capture)."""
+    gu_cached, dn_cached = weights
+    plan_done, stage_done, compute_done, copy_done = events
+    compute_stream = torch.cuda.current_stream(x.device)
+    prepared = prepare_input(x, gu_cached)
+    plan = cache_plan_waves_(topk_ids, cache, update_stats=True, decay=0.99)
+    plan_done.record(compute_stream)
+
+    with torch.cuda.stream(copy_stream):
+        copy_stream.wait_event(plan_done)
+        cache_stage_wave_(plan, cache, 0, out=wave_maps[0], double_buffer=True)
+        stage_done[0].record(copy_stream)
+
+    moe_ffn(
+        prepared,
+        gu_cached,
+        dn_cached,
+        topk_ids,
+        topk_w,
+        expert_to_slot=cache.item_to_slot,
+        out=out,
+        accumulate=False,
+    )
+
+    for w in range(fixed_waves):
+        cur, nxt = w & 1, 1 - (w & 1)
+        if w + 1 < fixed_waves:
+            with torch.cuda.stream(copy_stream):
+                if w >= 1:
+                    copy_stream.wait_event(compute_done[nxt])
+                cache_stage_wave_(plan, cache, w + 1, out=wave_maps[nxt], double_buffer=True)
+                stage_done[nxt].record(copy_stream)
+
+        compute_stream.wait_event(stage_done[cur])
+        moe_ffn(
+            prepared,
+            gu_cached,
+            dn_cached,
+            topk_ids,
+            topk_w,
+            expert_to_slot=wave_maps[cur],
+            out=out,
+            accumulate=True,
+        )
+        if w + 2 < fixed_waves:
+            compute_done[cur].record(compute_stream)
+
+    copy_done.record(copy_stream)
+    compute_stream.wait_event(copy_done)
+
+
+def _oracle_trellis_wave_sum(
+    *,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_w: torch.Tensor,
+    gu_full: ConvRotTrellisTensor,
+    dn_full: ConvRotTrellisTensor,
+    res_ids: list[int],
+    num_experts: int,
+    half: int,
+    fixed_waves: int,
+) -> torch.Tensor:
+    dev = x.device
+    prepared = prepare_input(x, gu_full)
+    out_ref = torch.empty_like(x)
+    init_map = torch.full((num_experts,), -1, dtype=torch.int32, device=dev)
+    for e in res_ids:
+        init_map[e] = e
+    moe_ffn(
+        prepared,
+        gu_full,
+        dn_full,
+        topk_ids,
+        topk_w,
+        expert_to_slot=init_map,
+        out=out_ref,
+        accumulate=False,
+    )
+    res_set = set(res_ids)
+    active = sorted({int(e) for e in topk_ids.reshape(-1).cpu().tolist() if int(e) not in res_set})
+    for w in range(fixed_waves):
+        direct_wm = torch.full((num_experts,), -1, dtype=torch.int32, device=dev)
+        for e in active[w * half : (w + 1) * half]:
+            direct_wm[e] = e
+        moe_ffn(
+            prepared,
+            gu_full,
+            dn_full,
+            topk_ids,
+            topk_w,
+            expert_to_slot=direct_wm,
+            out=out_ref,
+            accumulate=True,
+        )
+    return out_ref
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_ping_pong_double_buffer_async_overlap_and_graph() -> None:
+    """Real 2-stream ping-pong compute/copy overlap (eager + captured GPU Graph) with moe_ffn."""
+    dev = torch.device("cuda:0")
+    hidden, inter = 256, 256
+    tier_res, tier_host, num_scr = (4, 4), (8, 8), 8
+    half, fixed_waves = num_scr // 2, sum(tier_host) // (num_scr // 2)
+    tier_total = (tier_res[0] + tier_host[0], tier_res[1] + tier_host[1])
+    num_experts = sum(tier_total)
+    gen = torch.Generator(device=dev).manual_seed(911)
+    cpu_gen = torch.Generator(device="cpu").manual_seed(912)
+
+    with torch.inference_mode():
+        gu_full, gu_eb = _make_mixed_bitrate_trellis_pair(
+            tier_counts=tier_total,
+            tier_row_bytes=(80, 144),
+            rows=2 * inter,
+            cols=hidden,
+            dev=dev,
+            gen=gen,
+        )
+        dn_full, dn_eb = _make_mixed_bitrate_trellis_pair(
+            tier_counts=tier_total,
+            tier_row_bytes=(80, 144),
+            rows=hidden,
+            cols=inter,
+            dev=dev,
+            gen=gen,
+        )
+        gu_cached, dn_cached, cache, res_ids = _pack_mixed_bitrate_trellis_3slab(
+            gu_full,
+            dn_full,
+            gu_tier_b=(gu_eb[0], gu_eb[tier_total[0]]),
+            dn_tier_b=(dn_eb[0], dn_eb[tier_total[0]]),
+            tier_res=tier_res,
+            tier_host=tier_host,
+            num_scr=num_scr,
+        )
+
+        copy_stream = torch.cuda.Stream(device=dev)
+        wave_maps = (torch.empty_like(cache.item_to_slot), torch.empty_like(cache.item_to_slot))
+        events = (
+            torch.cuda.Event(),
+            (torch.cuda.Event(), torch.cuda.Event()),
+            (torch.cuda.Event(), torch.cuda.Event()),
+            torch.cuda.Event(),
+        )
+        i2s_initial = cache.item_to_slot.clone()
+
+        # 1. Eager 2-stream overlap on prefill (M=64, 4 waves) and decode (M=1, 3 misses).
+        for m_rows, ids_in in (
+            (
+                64,
+                torch.stack(
+                    [torch.randperm(num_experts, generator=cpu_gen)[:4] for _ in range(64)]
+                ).to(device=dev, dtype=torch.int32),
+            ),
+            (1, torch.tensor([[res_ids[0], 4, 5, 16]], device=dev, dtype=torch.int32)),
+        ):
+            x_in = torch.randn((m_rows, hidden), device=dev, dtype=torch.bfloat16, generator=gen)
+            w_in = torch.softmax(
+                torch.randn((m_rows, 4), device=dev, dtype=torch.float32, generator=gen), dim=-1
+            ).to(torch.bfloat16)
+            out_in = torch.empty_like(x_in)
+            _run_ping_pong_moe_waves(
+                x=x_in,
+                topk_ids=ids_in,
+                topk_w=w_in,
+                out=out_in,
+                weights=(gu_cached, dn_cached),
+                cache=cache,
+                fixed_waves=fixed_waves,
+                copy_stream=copy_stream,
+                wave_maps=wave_maps,
+                events=events,
+            )
+            torch.cuda.synchronize()
+            exp = _oracle_trellis_wave_sum(
+                x=x_in,
+                topk_ids=ids_in,
+                topk_w=w_in,
+                gu_full=gu_full,
+                dn_full=dn_full,
+                res_ids=res_ids,
+                num_experts=num_experts,
+                half=half,
+                fixed_waves=fixed_waves,
+            )
+            assert torch.equal(out_in, exp)
+            torch.testing.assert_close(
+                out_in, moe_ffn(x_in, gu_full, dn_full, ids_in, w_in), rtol=2e-2, atol=2e-2
+            )
+            assert torch.equal(cache.item_to_slot, i2s_initial)
+            assert torch.all(cache.directory_tensors()[3] == -1)
+
+        # 2. Fixed-wave multi-stream CUDA/HIP Graph capture and replay (0, partial, & full misses).
+        x_buf = torch.randn((16, hidden), device=dev, dtype=torch.bfloat16, generator=gen)
+        ids_buf = torch.stack(
+            [torch.randperm(num_experts, generator=cpu_gen)[:4] for _ in range(16)]
+        ).to(device=dev, dtype=torch.int32)
+        w_buf = torch.softmax(
+            torch.randn((16, 4), device=dev, dtype=torch.float32, generator=gen), dim=-1
+        ).to(torch.bfloat16)
+        out_buf = torch.empty_like(x_buf)
+
+        _run_ping_pong_moe_waves(
+            x=x_buf,
+            topk_ids=ids_buf,
+            topk_w=w_buf,
+            out=out_buf,
+            weights=(gu_cached, dn_cached),
+            cache=cache,
+            fixed_waves=fixed_waves,
+            copy_stream=copy_stream,
+            wave_maps=wave_maps,
+            events=events,
+        )
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            _run_ping_pong_moe_waves(
+                x=x_buf,
+                topk_ids=ids_buf,
+                topk_w=w_buf,
+                out=out_buf,
+                weights=(gu_cached, dn_cached),
+                cache=cache,
+                fixed_waves=fixed_waves,
+                copy_stream=copy_stream,
+                wave_maps=wave_maps,
+                events=events,
+            )
+        torch.cuda.synchronize()
+
+        cases = (
+            torch.tensor(res_ids[:4], dtype=torch.int32).repeat(16, 1),
+            torch.tensor([res_ids[0], 4, 5, 16], dtype=torch.int32).repeat(16, 1),
+            torch.stack([torch.randperm(num_experts, generator=cpu_gen)[:4] for _ in range(16)]).to(
+                torch.int32
+            ),
+        )
+        for case_ids in cases:
+            ids_buf.copy_(case_ids)
+            graph.replay()
+            torch.cuda.synchronize()
+            exp = _oracle_trellis_wave_sum(
+                x=x_buf,
+                topk_ids=ids_buf,
+                topk_w=w_buf,
+                gu_full=gu_full,
+                dn_full=dn_full,
+                res_ids=res_ids,
+                num_experts=num_experts,
+                half=half,
+                fixed_waves=fixed_waves,
+            )
+            assert torch.equal(out_buf, exp)
+            assert torch.equal(cache.item_to_slot, i2s_initial)
+            assert torch.all(cache.directory_tensors()[3] == -1)
+
+
 @pytest.mark.gpu
 @_GPU
 def test_gpu_two_bucket_caches_compose_waves() -> None:
@@ -1271,6 +1806,44 @@ def test_gpu_waves_and_multitier_opcheck() -> None:
         )
         assert set(res_stage.values()) == {"SUCCESS"}
 
+        gpu_c_db, _, _, _, _, _, _ = _make_multitier_pair(
+            tier_res=(3, 3),
+            tier_host=(6, 6),
+            tier_bs_bytes=(256, 512),
+            num_scratch=4,
+            meta_bytes=64,
+            guard_bytes=32,
+            device=dev,
+            seed=996,
+        )
+        plan_db = cache_plan_waves_(req_op, gpu_c_db, update_stats=False)
+        wm_db = torch.empty((gpu_c_db.num_items,), dtype=torch.int32, device=dev)
+        db_i2s, db_i2h, _, db_scr, _, _, _, _ = gpu_c_db.directory_tensors()
+        res_stage_db = torch.library.opcheck(
+            torch.ops.piper_kernels.cache_stage_wave_,
+            (
+                plan_db.miss_items,
+                plan_db.num_misses,
+                [s.host for s in gpu_c_db.slabs],
+                [s.device for s in gpu_c_db.slabs],
+                [s.host_offsets for s in gpu_c_db.slabs],
+                [s.device_offsets for s in gpu_c_db.slabs],
+                [s.resolved_slot_bytes for s in gpu_c_db.slabs],
+                db_i2s,
+                db_i2h,
+                db_scr,
+                wm_db,
+                gpu_c_db.num_resident,
+                0,
+                1,
+                [s._tier_bytes_gpu for s in gpu_c_db.slabs],
+                gpu_c_db._tier_table,
+                True,
+            ),
+            test_utils=opcheck_utils,
+        )
+        assert set(res_stage_db.values()) == {"SUCCESS"}
+
 
 @pytest.mark.gpu
 @_GPU
@@ -1350,6 +1923,45 @@ def test_gpu_waves_and_multitier_compile_and_graph() -> None:
             exp_w = cache_stage_wave_reference_(rp, r_gr, 1)
             assert torch.equal(wave_buf, exp_w)
             _assert_multitier_caches_equal(g_gr, r_gr)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_double_buffered_waves_compile() -> None:
+    """Verify fullgraph dynamic torch.compile parity with ping-pong double_buffer=True."""
+    dev = torch.device("cuda:0")
+    g_db, r_db, _, _, _, _, _ = _make_multitier_pair(
+        tier_res=(3, 3),
+        tier_host=(6, 6),
+        tier_bs_bytes=(256, 512),
+        num_scratch=4,
+        meta_bytes=64,
+        guard_bytes=32,
+        device=dev,
+        seed=993,
+    )
+    with torch.inference_mode():
+
+        @torch.compile(fullgraph=True, dynamic=True)
+        def _compiled_db_waves(req_pre: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            plan = cache_plan_waves_(req_pre, g_db, update_stats=True, decay=0.95)
+            w0 = cache_stage_wave_(plan, g_db, 0, double_buffer=True)
+            w1 = cache_stage_wave_(plan, g_db, 1, double_buffer=True)
+            return w0, w1
+
+        for n_rows in (4, 8):
+            r_pre = (
+                torch.arange(n_rows * 2, dtype=torch.int32, device=dev)
+                .remainder(18)
+                .view(n_rows, 2)
+            )
+            w0_g, w1_g = _compiled_db_waves(r_pre)
+            p_r = cache_plan_waves_reference_(r_pre, r_db, update_stats=True, decay=0.95)
+            w0_r = cache_stage_wave_reference_(p_r, r_db, 0, double_buffer=True)
+            w1_r = cache_stage_wave_reference_(p_r, r_db, 1, double_buffer=True)
+            assert torch.equal(w0_g, w0_r)
+            assert torch.equal(w1_g, w1_r)
+            _assert_multitier_caches_equal(g_db, r_db)
 
 
 @pytest.mark.gpu
