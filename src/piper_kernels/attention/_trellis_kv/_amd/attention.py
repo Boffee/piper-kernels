@@ -78,6 +78,8 @@ def plan_attention_rdna4(
         ),
         # num_warps=8 at BLOCK_S=32 keeps D=256 reduce zero-spill on gfx1200/gfx1201.
         reduce_block_s32_warps=8,
+        fused_tail_max_cap_m1=64,
+        reduce_last_cta_max_tokens=16,
     )
 
 

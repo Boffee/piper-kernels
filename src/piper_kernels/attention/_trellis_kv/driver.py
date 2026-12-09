@@ -96,6 +96,8 @@ class AttentionPlan:
     reduce_block_s32_warps: int = 4
     reduce_stage1_max_rows: int = 0
     supports_decode_pdl: bool = False
+    fused_tail_max_cap_m1: int = 16
+    reduce_last_cta_max_tokens: int = 0
 
 
 def _select_reduce_config(
@@ -435,7 +437,7 @@ def _launch_parallel_convrot_quantize(
     needs_stride64: bool,
     target: AcceleratorTarget,
 ) -> None:
-    """Launch lightweight NVIDIA ConvRot INT8 quantization after parallel per-head H4 reduce."""
+    """Launch parallel ConvRot INT8 quantization after per-head H4 reduce."""
     pdl = target.supports_pdl
     pdl_launch: dict[str, object] = {"launch_pdl": True} if pdl else {}
     with device_context(rot_buf.device):
@@ -454,10 +456,12 @@ def _launch_parallel_convrot_quantize(
                 NUM_GROUPS_PAD=num_groups_pad,
                 HAS_STATIC_SCALE=convrot_input_scale is not None,
                 ACCEL_BACKEND=target.backend,
+                RECIP_SCALE=target.is_amd_hip,
                 PDL_WAIT=pdl,
                 PDL_LAUNCH_DEPENDENTS=pdl,
                 PDL_MAX_GRID_X=8,
                 num_warps=min(8, max(2, num_groups_pad // 2)),
+                **lds_only_fence_options(target.is_amd_hip),
                 **pdl_launch,
             )
             return
@@ -470,6 +474,7 @@ def _launch_parallel_convrot_quantize(
             NUM_HEADS_PAD=triton.next_power_of_2(q_heads),
             D=head_dim,
             ACCEL_BACKEND=target.backend,
+            RECIP_SCALE=target.is_amd_hip,
             PDL_WAIT=pdl,
             PDL_LAUNCH_DEPENDENTS=pdl,
             PDL_MAX_GRID_X=8 * q_heads,
@@ -614,7 +619,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
 
     plan = planner(dev, head_dim, m_real_frozen, m_real_tail)
     target = AcceleratorTarget.from_device(dev)
-    max_fused_tail_cap = 64 if (target.is_amd_hip and seq_q == 1) else 16
+    max_fused_tail_cap = plan.fused_tail_max_cap_m1 if seq_q == 1 else 16
     use_fused_small_tail = has_tail and (seq_q <= 8) and (tail_cap <= max_fused_tail_cap)
     launch_separate_tail = has_tail and (not use_fused_small_tail)
 
@@ -685,8 +690,8 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
         )
         needs_stride64 = use_fused_convrot and (convrot_group_size == 256) and (head_dim == 128)
         needs_rot_buf = use_fused_convrot and ((convrot_input_scale is None) or needs_stride64)
-        use_last_cta_quant = needs_rot_buf and target.is_amd_hip
-        use_parallel_quant = needs_rot_buf and (not target.is_amd_hip)
+        use_last_cta_quant = needs_rot_buf and (total_tokens <= plan.reduce_last_cta_max_tokens)
+        use_parallel_quant = needs_rot_buf and (not use_last_cta_quant)
         zero_done_in_prep = use_last_cta_quant and (has_frozen or use_sparse_tail_mask)
         if zero_done_in_prep:
             done_cnt = torch.empty((total_tokens,), dtype=torch.int32, device=dev)

@@ -1261,6 +1261,7 @@ def _quantize_convrot_groups_kernel(
     NUM_HEADS_PAD: tl.constexpr,
     D: tl.constexpr,
     ACCEL_BACKEND: tl.constexpr,
+    RECIP_SCALE: tl.constexpr = False,
     PDL_WAIT: tl.constexpr = False,
     PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
     PDL_MAX_GRID_X: tl.constexpr = 0,
@@ -1273,7 +1274,7 @@ def _quantize_convrot_groups_kernel(
     hq = pid % Hq
     h_idx = tl.arange(0, NUM_HEADS_PAD)
     amax = tl.max(tl.load(grp_amax_ptr + tok * Hq + h_idx, mask=h_idx < Hq, other=0.0), axis=0)
-    scale = int8_scale_from_max(amax, reciprocal_scale=False)
+    scale = int8_scale_from_max(amax, reciprocal_scale=RECIP_SCALE)
     safe_scale = tl.where(scale > 0.0, scale, 1.0)
     d = tl.arange(0, D)
     vals = tl.load(rot_buf_ptr + pid * D + d)
@@ -1292,6 +1293,7 @@ def _quantize_convrot_stride64_kernel(
     NUM_GROUPS_PAD: tl.constexpr,
     HAS_STATIC_SCALE: tl.constexpr,
     ACCEL_BACKEND: tl.constexpr,
+    RECIP_SCALE: tl.constexpr = False,
     PDL_WAIT: tl.constexpr = False,
     PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
     PDL_MAX_GRID_X: tl.constexpr = 0,
@@ -1309,7 +1311,7 @@ def _quantize_convrot_stride64_kernel(
         NUM_GROUPS_PAD,
         HAS_STATIC_SCALE,
         ACCEL_BACKEND,
-        False,
+        RECIP_SCALE,
         "",
     )
 

@@ -800,6 +800,64 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
         else:
             assert "global_atomic_add_u32" not in amdgcn
 
+    # Large-batch (>16 tokens) parallel ConvRot quantizers on RDNA4.
+    quant_grp_sig = {
+        "rot_buf_ptr": "*fp32",
+        "grp_amax_ptr": "*fp32",
+        "qdata_ptr": "*i8",
+        "scale_ptr": "*fp32",
+        "Hq": "i32",
+    }
+    for heads_pad in (16, 32):
+        compiled_qg = triton.compile(
+            ASTSource(
+                _trellis_triton._quantize_convrot_groups_kernel,
+                quant_grp_sig,
+                constexprs={
+                    "NUM_HEADS_PAD": heads_pad,
+                    "D": head_dim,
+                    "ACCEL_BACKEND": "hip",
+                    "RECIP_SCALE": True,
+                    "PDL_WAIT": False,
+                    "PDL_LAUNCH_DEPENDENTS": False,
+                    "PDL_MAX_GRID_X": 0,
+                },
+                attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
+            ),
+            target=target,
+            options={"num_warps": 1},
+        )
+        _assert_zero_spills_amdgcn(compiled_qg, check_sgpr_spills=True, check_global_inv=False)
+
+    if head_dim == 128:
+        quant_s64_sig = {
+            "rot_buf_ptr": "*fp32",
+            "static_scale_ptr": "*fp32",
+            "qdata_ptr": "*i8",
+            "scale_ptr": "*fp32",
+            "num_groups": "i32",
+        }
+        for groups_pad, nw, static_scale in ((1, 2, False), (8, 4, False), (16, 8, True)):
+            compiled_s64 = triton.compile(
+                ASTSource(
+                    _trellis_triton._quantize_convrot_stride64_kernel,
+                    quant_s64_sig,
+                    constexprs={
+                        "NUM_GROUPS_PAD": groups_pad,
+                        "HAS_STATIC_SCALE": static_scale,
+                        "ACCEL_BACKEND": "hip",
+                        "RECIP_SCALE": True,
+                        "PDL_WAIT": False,
+                        "PDL_LAUNCH_DEPENDENTS": False,
+                        "PDL_MAX_GRID_X": 0,
+                    },
+                    attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
+                ),
+                target=target,
+                options={"num_warps": nw, **amd_compiler_workarounds.lds_only_fence_options(True)},
+            )
+            _assert_zero_spills_amdgcn(compiled_s64, check_sgpr_spills=True, check_global_inv=True)
+
 
 _FUSED_TAIL_AMD_SIG: dict[str, str] = {
     "q_ptr": "*bf16",

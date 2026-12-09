@@ -5609,3 +5609,80 @@ def test_trellis_unified_convrot_lockfree_edges_and_graph_stress() -> None:  # n
                 atol=1.5e-1,
                 rtol=1.5e-1,
             )
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_convrot_large_batch_parallel_quant_parity(head_dim: int) -> None:
+    """Verify large-batch ConvRot (>16 tokens) uses parallel quantizer on both AMD and NVIDIA."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9970 + head_dim)
+    batch, seq_q, kv_heads, q_heads = 4, 8, 2, 16
+    in_feats = q_heads * head_dim
+
+    with torch.inference_mode():
+        pool = TrellisKVPagePool.empty(
+            4, kv_heads, head_dim, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
+        )
+        k_raw, v_raw = _make_structured_kv(
+            4, kv_heads, 64, head_dim, device=dev, dtype=torch.bfloat16, seed=9971 + head_dim
+        )
+        freeze_trellis_kv_pages_(k_raw, v_raw, pool, torch.arange(4, dtype=torch.int32, device=dev))
+        pt_lb = (
+            torch.arange(4, dtype=torch.int32, device=dev)
+            .unsqueeze(0)
+            .expand(batch, -1)
+            .contiguous()
+        )
+        np_lb = torch.tensor([4, 3, 2, 4], dtype=torch.int32, device=dev)
+        q_lb = (
+            torch.randn((batch, seq_q, q_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+        )
+        tk_lb = torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.3
+        tv_lb = torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.3
+        tl_lb = torch.tensor([8, 12, 9, 15], dtype=torch.int32, device=dev)
+        o_w_lb = ConvRotInt8Tensor.from_hp(
+            torch.randn((256, in_feats), dtype=torch.bfloat16, device=dev) * 0.05,
+            group_size=256,
+        )
+        (prep_lb, lse_lb), launches_lb = _record_triton_launches(  # type: ignore[misc]
+            lambda: trellis_attention_decode(
+                q_lb,
+                pool,
+                pt_lb,
+                np_lb,
+                tail_key=tk_lb,
+                tail_value=tv_lb,
+                tail_len=tl_lb,
+                is_causal=True,
+                return_lse=True,
+                prepare_for=o_w_lb,
+            )
+        )
+        assert isinstance(prep_lb, PreparedActivation)
+        assert "_live_tail_attn_kernel" not in launches_lb
+        expected_q_kern = (
+            "_quantize_convrot_stride64_kernel"
+            if head_dim == 128
+            else "_quantize_convrot_groups_kernel"
+        )
+        assert launches_lb[-2:] == ["_split_kv_reduce_unrotate_kernel", expected_q_kern]
+        ref_lb, rlse_lb = trellis_kv_attention_reference(
+            q_lb,
+            pool,
+            pt_lb,
+            np_lb,
+            tail_key=tk_lb,
+            tail_value=tv_lb,
+            tail_len=tl_lb,
+            is_causal=True,
+        )
+        ref_lb_prep = prepare_input(ref_lb.reshape(batch, seq_q, in_feats), o_w_lb)
+        torch.testing.assert_close(lse_lb, rlse_lb, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(
+            linear(prep_lb, o_w_lb).float(),
+            linear(ref_lb_prep, o_w_lb).float(),
+            atol=1.5e-1,
+            rtol=1.5e-1,
+        )
