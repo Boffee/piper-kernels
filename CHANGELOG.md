@@ -5,6 +5,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.attention`: added KV-only mode (`query=None` or keyword `key=...`) to
+  `prepare_attention_qkv` so MTP KV-only catchup and MTP prefill can run fused K-norm,
+  partial split-half RoPE, and flat/paged K/V scatter (returning `None` or `k_out` when
+  `return_k=True`) without allocating a dummy `query` tensor (#607).
+
 ## [0.10.0rc5] - 2026-12-09
 
 Fifth release candidate for `0.10.0` adding ping-pong double-buffered transient scratch in

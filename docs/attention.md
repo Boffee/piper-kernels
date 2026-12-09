@@ -485,12 +485,15 @@ with torch.inference_mode():
 
 Key contracts:
 
-- **Inputs & Q-only mode:** Accepts strided 4-D token-major `query`
+- **Inputs, Q-only & KV-only modes:** Accepts optional strided 4-D token-major `query`
   (`[batch, seq_len, q_heads, head_dim]`, `float16`/`bfloat16`/`float32`,
   `2 <= head_dim <= 1024`), optional `key` (`[batch, seq_len, kv_heads, head_dim]`,
-  matching `query.dtype`), and optional `value` (matching `key`'s shape and dtype). Last
-  feature dimensions must be contiguous; outer dimensions may be strided. Omit `key` for
-  Q-only norm + RoPE (such as cross-attention or sparse-indexer queries).
+  matching `query.dtype` when `query` is provided), and optional `value` (matching `key`'s
+  shape and dtype). At least one of `query` or `key` must be provided; last feature
+  dimensions must be contiguous, and outer dimensions may be strided. Omit `key` for Q-only
+  norm + RoPE (such as cross-attention or sparse-indexer queries), or pass `query=None`
+  (or keyword `key=...`) for KV-only K-norm + RoPE + optional KV-cache scatter (such as
+  MTP KV-only catchup and MTP prefill) without allocating a dummy `query` tensor.
 - **Optional QK-Norm:** Supply 1-D `q_norm_weight` and/or `k_norm_weight` (`[head_dim]`,
   `float16`/`bfloat16`/`float32`), `norm_eps` (positive finite float, default `1e-6`),
   and `norm_weight_offset` (`0.0` for standard `w` scaling; `1.0` for zero-centered
@@ -516,9 +519,12 @@ Key contracts:
     from each other and from all read inputs. Out-of-bounds or negative `slot_indices` are
     safe no-ops (leaving untouched slots unchanged); valid slots within one call must be
     distinct.
-- **Outputs & targets:** Always returns contiguous `q_out` (`[batch, seq_len, q_heads, head_dim]`).
-  Pass `return_k=True` (required when `key` is provided without `k_cache`) to return
-  `(q_out, k_out)`. Inference-only on NVIDIA SM8x/SM12x (with SM12x PDL on small decode
+- **Outputs & targets:** When `query` is provided, returns contiguous `q_out`
+  (`[batch, seq_len, q_heads, head_dim]`), or `(q_out, k_out)` when `return_k=True`. In
+  KV-only mode (`query=None`), returns contiguous `k_out`
+  (`[batch, seq_len, kv_heads, head_dim]`) when `return_k=True` and `None` when scattering
+  into caches with `return_k=False` (`k_cache` or `return_k=True` is required whenever
+  `key` is provided). Inference-only on NVIDIA SM8x/SM12x (with SM12x PDL on small decode
   batches) and AMD RDNA4 (`gfx1200`/`gfx1201`), raising `ValueError` on CPU or unsupported
   GPUs before mutating caches; supports `meta` / CUDA `FakeTensorMode`,
   `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP Graph capture.

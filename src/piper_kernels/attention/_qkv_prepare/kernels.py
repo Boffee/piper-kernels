@@ -287,6 +287,7 @@ def _prepare_attention_qkv_kernel(
     stride_vc2,
     stride_slotb,
     stride_slots,
+    HAS_QUERY: tl.constexpr,
     HAS_KEY: tl.constexpr,
     HAS_VALUE_CACHE: tl.constexpr,
     HAS_CACHE: tl.constexpr,
@@ -316,69 +317,22 @@ def _prepare_attention_qkv_kernel(
     gdc_wait(USE_PDL)
     gdc_launch_dependents(USE_PDL)
 
-    if pid_h < num_q_heads:
-        _run_qk_head_tokens(
-            q_ptr,
-            q_norm_ptr,
-            cos_ptr,
-            sin_ptr,
-            pos_ptr,
-            q_out_ptr,
-            k_cache_ptr,
-            slot_ptr,
-            tok_base,
-            total_tokens,
-            seq_len,
-            _as_i64(pid_h),
-            _as_i64(num_q_heads),
-            head_dim,
-            rope_dim,
-            max_pos_i64,
-            total_cache_slots_i64,
-            page_tokens_i64,
-            norm_eps,
-            norm_weight_offset,
-            tokens_per_cta,
-            stride_qb,
-            stride_qs,
-            stride_qh,
-            stride_cb,
-            stride_cs,
-            stride_sb,
-            stride_ss,
-            stride_pb,
-            stride_ps,
-            stride_kc0,
-            stride_kc1,
-            stride_kc2,
-            stride_slotb,
-            stride_slots,
-            HAS_NORM=HAS_Q_NORM,
-            HAS_PASS=HAS_PASS,
-            USE_POSITIONS=USE_POSITIONS,
-            WRITE_OUT=True,
-            WRITE_CACHE=False,
-            PAGED=False,
-            HALF_ROPE_PAD=HALF_ROPE_PAD,
-            PASS_PAD=PASS_PAD,
-            SINGLE_TOKEN=SINGLE_TOKEN,
-        )
-    elif HAS_KEY:
-        if pid_h < num_q_heads + num_kv_heads:
+    if HAS_QUERY:  # noqa: SIM102 - keep constexpr guard outer for Triton
+        if pid_h < num_q_heads:
             _run_qk_head_tokens(
-                k_ptr,
-                k_norm_ptr,
+                q_ptr,
+                q_norm_ptr,
                 cos_ptr,
                 sin_ptr,
                 pos_ptr,
-                k_out_ptr,
+                q_out_ptr,
                 k_cache_ptr,
                 slot_ptr,
                 tok_base,
                 total_tokens,
                 seq_len,
-                _as_i64(pid_h - num_q_heads),
-                _as_i64(num_kv_heads),
+                _as_i64(pid_h),
+                _as_i64(num_q_heads),
                 head_dim,
                 rope_dim,
                 max_pos_i64,
@@ -387,9 +341,9 @@ def _prepare_attention_qkv_kernel(
                 norm_eps,
                 norm_weight_offset,
                 tokens_per_cta,
-                stride_kb,
-                stride_ks,
-                stride_kh,
+                stride_qb,
+                stride_qs,
+                stride_qh,
                 stride_cb,
                 stride_cs,
                 stride_sb,
@@ -401,46 +355,100 @@ def _prepare_attention_qkv_kernel(
                 stride_kc2,
                 stride_slotb,
                 stride_slots,
-                HAS_NORM=HAS_K_NORM,
+                HAS_NORM=HAS_Q_NORM,
                 HAS_PASS=HAS_PASS,
                 USE_POSITIONS=USE_POSITIONS,
-                WRITE_OUT=RETURN_K,
-                WRITE_CACHE=HAS_CACHE,
-                PAGED=PAGED,
+                WRITE_OUT=True,
+                WRITE_CACHE=False,
+                PAGED=False,
                 HALF_ROPE_PAD=HALF_ROPE_PAD,
                 PASS_PAD=PASS_PAD,
                 SINGLE_TOKEN=SINGLE_TOKEN,
             )
-        elif HAS_VALUE_CACHE:
-            kv_h = _as_i64(pid_h - num_q_heads - num_kv_heads)
-            d_offs = tl.arange(0, BLOCK_D)
-            d_mask = d_offs < head_dim
-
-            n_iters = 1 if SINGLE_TOKEN else tl.minimum(tokens_per_cta, total_tokens - tok_base)
-            for t in tl.range(0, n_iters, loop_unroll_factor=1):
-                tok_idx = tok_base + t
-                b_i64 = _as_i64(tok_idx // seq_len)
-                s_i64 = _as_i64(tok_idx % seq_len)
-                valid_slot, c_idx0, c_idx1 = _resolve_cache_slot(
+    if HAS_KEY:
+        kv_pid_h = pid_h - num_q_heads if HAS_QUERY else pid_h
+        in_kv = (pid_h >= num_q_heads) if HAS_QUERY else True
+        if in_kv:
+            if kv_pid_h < num_kv_heads:
+                _run_qk_head_tokens(
+                    k_ptr,
+                    k_norm_ptr,
+                    cos_ptr,
+                    sin_ptr,
+                    pos_ptr,
+                    k_out_ptr,
+                    k_cache_ptr,
                     slot_ptr,
-                    b_i64,
-                    s_i64,
-                    stride_slotb,
-                    stride_slots,
+                    tok_base,
+                    total_tokens,
+                    seq_len,
+                    _as_i64(kv_pid_h),
+                    _as_i64(num_kv_heads),
+                    head_dim,
+                    rope_dim,
+                    max_pos_i64,
                     total_cache_slots_i64,
                     page_tokens_i64,
+                    norm_eps,
+                    norm_weight_offset,
+                    tokens_per_cta,
+                    stride_kb,
+                    stride_ks,
+                    stride_kh,
+                    stride_cb,
+                    stride_cs,
+                    stride_sb,
+                    stride_ss,
+                    stride_pb,
+                    stride_ps,
+                    stride_kc0,
+                    stride_kc1,
+                    stride_kc2,
+                    stride_slotb,
+                    stride_slots,
+                    HAS_NORM=HAS_K_NORM,
+                    HAS_PASS=HAS_PASS,
+                    USE_POSITIONS=USE_POSITIONS,
+                    WRITE_OUT=RETURN_K,
+                    WRITE_CACHE=HAS_CACHE,
                     PAGED=PAGED,
+                    HALF_ROPE_PAD=HALF_ROPE_PAD,
+                    PASS_PAD=PASS_PAD,
+                    SINGLE_TOKEN=SINGLE_TOKEN,
                 )
-                if valid_slot:
-                    v_src = v_ptr + b_i64 * stride_vb + s_i64 * stride_vs + kv_h * stride_vh
-                    v_dst = (
-                        v_cache_ptr + c_idx0 * stride_vc0 + c_idx1 * stride_vc1 + kv_h * stride_vc2
+            elif HAS_VALUE_CACHE:
+                kv_h = _as_i64(kv_pid_h - num_kv_heads)
+                d_offs = tl.arange(0, BLOCK_D)
+                d_mask = d_offs < head_dim
+
+                n_iters = 1 if SINGLE_TOKEN else tl.minimum(tokens_per_cta, total_tokens - tok_base)
+                for t in tl.range(0, n_iters, loop_unroll_factor=1):
+                    tok_idx = tok_base + t
+                    b_i64 = _as_i64(tok_idx // seq_len)
+                    s_i64 = _as_i64(tok_idx % seq_len)
+                    valid_slot, c_idx0, c_idx1 = _resolve_cache_slot(
+                        slot_ptr,
+                        b_i64,
+                        s_i64,
+                        stride_slotb,
+                        stride_slots,
+                        total_cache_slots_i64,
+                        page_tokens_i64,
+                        PAGED=PAGED,
                     )
-                    tl.store(
-                        v_dst + d_offs,
-                        tl.load(v_src + d_offs, mask=d_mask, other=0.0),
-                        mask=d_mask,
-                    )
+                    if valid_slot:
+                        v_src = v_ptr + b_i64 * stride_vb + s_i64 * stride_vs + kv_h * stride_vh
+                        v_dst = (
+                            v_cache_ptr
+                            + c_idx0 * stride_vc0
+                            + c_idx1 * stride_vc1
+                            + kv_h * stride_vc2
+                        )
+                        tl.store(
+                            v_dst + d_offs,
+                            tl.load(v_src + d_offs, mask=d_mask, other=0.0),
+                            mask=d_mask,
+                        )
 
 
 def _batch_seq_strides(tensor: torch.Tensor) -> tuple[int, int]:
@@ -450,7 +458,7 @@ def _batch_seq_strides(tensor: torch.Tensor) -> tuple[int, int]:
 
 
 def launch_prepare_attention_qkv(
-    query: torch.Tensor,
+    query: torch.Tensor | None,
     key: torch.Tensor | None,
     *,
     cos: torch.Tensor,
@@ -468,17 +476,25 @@ def launch_prepare_attention_qkv(
     return_k: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate outputs and launch ``_prepare_attention_qkv_kernel`` in ``device_context``."""
-    batch, seq_len, q_heads, head_dim = query.shape
-    device = query.device
+    primary = query if query is not None else key
+    assert primary is not None
+    batch, seq_len, _, head_dim = primary.shape
+    device = primary.device
+    dtype = primary.dtype
+    has_query = query is not None
     has_key = key is not None
+    q_heads = query.shape[2] if query is not None else 0
     kv_heads = key.shape[2] if key is not None else 0
 
-    q_out = torch.empty((batch, seq_len, q_heads, head_dim), dtype=query.dtype, device=device)
+    if query is not None:
+        q_out = torch.empty((batch, seq_len, q_heads, head_dim), dtype=dtype, device=device)
+    else:
+        q_out = torch.empty((0,), dtype=dtype, device=device)
     if return_k:
         assert key is not None
         k_out = torch.empty((batch, seq_len, kv_heads, head_dim), dtype=key.dtype, device=device)
     else:
-        k_out = torch.empty((0,), dtype=query.dtype, device=device)
+        k_out = torch.empty((0,), dtype=dtype, device=device)
 
     total_tokens = batch * seq_len
     if total_tokens == 0:
@@ -527,7 +543,11 @@ def launch_prepare_attention_qkv(
         total_cache_slots = 0
         stride_kc0 = stride_kc1 = stride_kc2 = stride_slotb = stride_slots = 0
 
-    stride_qb = 0 if batch == 1 else query.stride(0)
+    stride_qb, stride_qs, stride_qh = (
+        (0 if batch == 1 else query.stride(0), query.stride(1), query.stride(2))
+        if query is not None
+        else (0, 0, 0)
+    )
     stride_kb, stride_ks, stride_kh = (
         (0 if batch == 1 else key.stride(0), key.stride(1), key.stride(2))
         if key is not None
@@ -554,19 +574,19 @@ def launch_prepare_attention_qkv(
 
     with device_context(device):
         _prepare_attention_qkv_kernel[grid](
-            query,
-            key if key is not None else query,
-            value if value is not None else query,
-            q_norm_weight if q_norm_weight is not None else query,
-            k_norm_weight if k_norm_weight is not None else query,
+            query if query is not None else primary,
+            key if key is not None else primary,
+            value if value is not None else primary,
+            q_norm_weight if q_norm_weight is not None else primary,
+            k_norm_weight if k_norm_weight is not None else primary,
             cos,
             sin,
-            positions if positions is not None else query,
-            q_out,
-            k_out if return_k else q_out,
-            k_cache if k_cache is not None else q_out,
-            v_cache if v_cache is not None else q_out,
-            slot_indices if slot_indices is not None else query,
+            positions if positions is not None else primary,
+            q_out if has_query else primary,
+            k_out if return_k else primary,
+            k_cache if k_cache is not None else primary,
+            v_cache if v_cache is not None else primary,
+            slot_indices if slot_indices is not None else primary,
             seq_len,
             total_tokens,
             q_heads,
@@ -580,8 +600,8 @@ def launch_prepare_attention_qkv(
             float(norm_weight_offset),
             tokens_per_cta,
             stride_qb,
-            query.stride(1),
-            query.stride(2),
+            stride_qs,
+            stride_qh,
             stride_kb,
             stride_ks,
             stride_kh,
@@ -602,6 +622,7 @@ def launch_prepare_attention_qkv(
             stride_vc2,
             stride_slotb,
             stride_slots,
+            HAS_QUERY=has_query,
             HAS_KEY=has_key,
             HAS_VALUE_CACHE=has_value_cache,
             HAS_CACHE=has_cache,
