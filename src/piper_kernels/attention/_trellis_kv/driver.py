@@ -15,7 +15,7 @@ import triton
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._triton.warp32 import warp32_launch_config
-from piper_kernels.weights._convrot.int8.triton import rms_norm_rotate_quantize_input
+from piper_kernels.weights._convrot.int8.triton import rotate_quantize_input
 
 from ._overlap import _SymInt
 from ._pool import (
@@ -1217,15 +1217,13 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                     target=target,
                 )
             elif is_convrot:
-                rms_norm_rotate_quantize_input(
+                rotate_quantize_input(
                     reduce_dst.reshape(total_tokens, in_features),
+                    final_out.reshape(total_tokens, in_features),
+                    final_qscale.reshape(total_tokens),
                     convrot_group_size,
-                    has_rms_norm=False,
                     input_scale=convrot_input_scale,
-                    out=(
-                        final_out.reshape(total_tokens, in_features),
-                        final_qscale.reshape(total_tokens),
-                    ),
+                    target=target,
                 )
 
     return final_out, final_lse, final_qscale

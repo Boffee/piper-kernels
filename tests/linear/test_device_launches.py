@@ -317,7 +317,7 @@ def test_fusion_epilogue_launcher_owns_context(launches):
     assert launches.current == 1
 
 
-@pytest.mark.parametrize(("backend", "width"), [(amd, 18944), (nvidia, 65536)])
+@pytest.mark.parametrize(("backend", "width"), [(amd, 36864), (nvidia, 65536)])
 @pytest.mark.parametrize("rows", [4, 1024])
 @pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize("fail", [False, True])

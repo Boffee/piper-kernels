@@ -76,19 +76,24 @@ def test_amd_unvalidated_arch_falls_back_to_generic_preparation(monkeypatch):
     assert int8_updates._use_triton(value)
 
 
-@pytest.mark.parametrize("width", [256, 2048, 4096, 5376, 8192, 9216, 12288, 16384, 32768])
+@pytest.mark.parametrize("width", [256, 2048, 4096, 5376, 8192, 9216, 12288, 16384, 32768, 49152])
 def test_rdna4_preparation_policy(width):
     plan = policy.select_execution_plan(AcceleratorTarget("hip", "gfx1201"), in_features=width)
-    blocks = policy.preparation_blocks(width)
-    assert len(blocks) == 3
-    assert sum(blocks) >= width
-    active = [block for block in blocks if block > 0]
-    assert active
-    assert blocks == (*active, *([0] * (3 - len(active))))
-    assert all((block & (block - 1)) == 0 for block in active)
+    chunks = policy.fused_preparation_chunks(width)
+    assert plan.fuse_rotation_quantization is (width <= 32768)
+    if width <= 32768:
+        assert chunks is not None
+        chunk_count, chunk_size = chunks
+        assert 1 <= chunk_count <= 8
+        assert 256 <= chunk_size <= 4096
+        assert (chunk_size & (chunk_size - 1)) == 0
+        assert chunk_count * chunk_size >= width
+        assert (chunk_count - 1) * chunk_size < width
+        assert plan.fused_num_warps == chunk_size // 256
+    else:
+        assert chunks is None
     assert 1 <= plan.fused_num_warps <= 16
     assert (plan.fused_num_warps & (plan.fused_num_warps - 1)) == 0
-    assert plan.fuse_rotation_quantization is (width <= 16384)
     assert plan.matmul_block_m > 0
     assert plan.matmul_block_n > 0
     assert plan.matmul_block_k > 0

@@ -14,113 +14,20 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._input_activations import (
-    ActivationSpec,
-    input_activation_width,
-    validate_activation_spec,
-)
+from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual.triton import add_residual
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
-from piper_kernels.weights._convrot import triton as convrot_backend
 from piper_kernels.weights._convrot.int8.triton import (
+    fused_rotate_quantize_input,  # noqa: F401 - shared LinearBackend kernel contract
     quantize_input,  # noqa: F401 - shared LinearBackend kernel contract
-    rotate_quantize_rows_kernel,
 )
 
 from .._plan import LinearExecutionPlan
 from ..triton import launch_int8_matmul
 from . import policy
-
-
-def fused_rotate_quantize_input(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
-    input_qdata: torch.Tensor,
-    row_scales: torch.Tensor,
-    group_size: int,
-    *,
-    activation_fn: str | None = None,
-    input_scale: torch.Tensor | None = None,
-    up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
-    num_warps: int,
-    target: AcceleratorTarget | None = None,
-) -> None:
-    """Rotate and quantize to ``input_qdata`` without a rotated intermediate.
-
-    ``input_qdata`` defines the activated row width. SwiGLU requires a raw
-    ``[gate | up]`` input (or ``[up | gate]`` when ``up_first=True``) with
-    twice that width.
-    """
-    spec = validate_activation_spec(
-        activation_fn,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-    )
-    if input.ndim != 2 or input_qdata.ndim != 2:
-        raise ValueError(
-            "fused preparation tensors must be 2-D, "
-            f"got shapes {tuple(input.shape)} and {tuple(input_qdata.shape)}"
-        )
-    m, k = input_qdata.shape
-    expected_input_shape = (m, k * input_activation_width(spec.activation_fn))
-    if tuple(input.shape) != expected_input_shape:
-        raise ValueError(
-            f"fused preparation input must have shape {expected_input_shape}, "
-            f"got {tuple(input.shape)}"
-        )
-    target = AcceleratorTarget.from_device(input.device) if target is None else target
-    if not policy.supports_target(target):
-        raise ValueError(f"ConvRot INT8 execution has no optimized policy for {target}")
-    if not policy.supports_fused_preparation(k):
-        raise ValueError(f"fused preparation does not support row width {k}")
-    pow2_k = max(128, triton.next_power_of_2(k))
-    use_warp32, launch_warps, grid_x, compiler_options = convrot_backend.warp32_launch_config(
-        target, m, pow2_k, group_size, default_num_warps=num_warps
-    )
-    if use_warp32:
-        block0, block1, block2 = pow2_k, 0, 0
-        fold_norm = False
-        rows_arg: int | None = m
-    else:
-        blocks = policy.preparation_blocks(k)
-        if input.dtype is torch.bfloat16 and blocks[1] != 0:
-            block0, block1, block2 = blocks
-            fold_norm = True
-        else:
-            block0, block1, block2 = pow2_k, 0, 0
-            fold_norm = input.dtype is not torch.float16 and block0 > 8_192
-        rows_arg = None
-    with device_context(input.device):
-        rotate_quantize_rows_kernel[(grid_x,)](
-            input,
-            input_qdata,
-            row_scales,
-            k,
-            block0=block0,
-            block1=block1,
-            block2=block2,
-            group_size=group_size,
-            inverse_sqrt_group=group_size**-0.5,
-            activation_fn=spec.activation_fn,
-            accelerator_backend="hip",
-            static_scale_ptr=input_scale,
-            fold_norm_into_scale=fold_norm,
-            up_first=spec.up_first,
-            **spec.swiglu_kernel_kwargs(),
-            rows=rows_arg,
-            use_warp32=use_warp32,
-            num_warps=launch_warps,
-            **compiler_options,
-        )
 
 
 def _amd_matmul_compiler_options(

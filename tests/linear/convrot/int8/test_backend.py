@@ -644,40 +644,23 @@ def test_amd_supports_prepared_swiglu_enforces_rdna4_row_and_srd_bounds() -> Non
 
 
 @pytest.mark.parametrize(
-    ("target", "supported"),
+    "target",
     [
-        (AcceleratorTarget("cuda", "sm70"), True),
-        (AcceleratorTarget("cuda", "sm120"), True),
-        (AcceleratorTarget("cpu"), False),
-        (AcceleratorTarget("meta"), False),
-        (AcceleratorTarget("hip", "gfx1201"), False),
+        AcceleratorTarget("cuda", "sm70"),
+        AcceleratorTarget("cpu"),
+        AcceleratorTarget("meta"),
+        AcceleratorTarget("hip", "gfx942"),
     ],
 )
-def test_nvidia_fused_launcher_validates_target_before_launch(monkeypatch, target, supported):
-    kernel = MagicMock()
-    monkeypatch.setattr(nvidia_kernels, "rotate_quantize_rows_kernel", kernel)
+def test_shared_fused_launcher_rejects_unsupported_target_before_mutating(target):
     value = torch.empty(2, 512)
     qdata, scale = torch.full((2, 512), 99, dtype=torch.int8), torch.full((2,), -99.0)
-    if supported:
-        # SM70 preparation still works without INT8 matrix instructions.
+    with pytest.raises(ValueError, match="preparation has no optimized policy"):
         nvidia_kernels.fused_rotate_quantize_input(
             value, qdata, scale, 16, num_warps=4, target=target
         )
-        kernel.__getitem__.assert_called_once_with((2,))
-        launch = kernel.__getitem__.return_value
-        launch.assert_called_once()
-        assert launch.call_args.kwargs["block0"] == 512
-        assert launch.call_args.kwargs["block1"] == 0
-        assert launch.call_args.kwargs["block2"] == 0
-        assert launch.call_args.kwargs["accelerator_backend"] == "cuda"
-    else:
-        with pytest.raises(ValueError, match="preparation has no optimized policy"):
-            nvidia_kernels.fused_rotate_quantize_input(
-                value, qdata, scale, 16, num_warps=4, target=target
-            )
-        kernel.__getitem__.assert_not_called()
-        assert (qdata == 99).all()
-        assert (scale == -99.0).all()
+    assert (qdata == 99).all()
+    assert (scale == -99.0).all()
 
 
 def _assert_validated_linear_calls_selected_implementation(monkeypatch, execute, implementation):
