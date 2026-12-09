@@ -11,7 +11,7 @@ from piper_kernels.ops._linear._splitk import select_split_k
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 from piper_kernels.weights.trellis._nvidia import gluon_w8a8_maxnreg
 
-from .._policy import (
+from ..contracts import (
     TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES,
     TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES,
     TRELLIS_LARGE_SCRATCH_MIN_ROWS,

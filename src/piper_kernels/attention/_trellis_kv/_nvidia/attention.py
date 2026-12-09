@@ -7,7 +7,7 @@ import torch
 from piper_kernels._triton.runtime import device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from ..driver import AttentionPlan, SparseUnionHashConfig
+from ..contracts import AttentionPlan, SparseUnionHashConfig
 from .decode_kernel import _trellis_decode_m0_nvidia_kernel
 from .policy import (
     NVIDIA_SPARSE_UNION_HASH_MAX_DUPS,

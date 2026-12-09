@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from piper_kernels._triton.targets import AcceleratorTarget
 
-if TYPE_CHECKING:
-    from ..policy import QKVPrepareSchedule
+from ..contracts import QKVPrepareSchedule, resolve_num_warps
 
 _PDL_MAX_TOKENS = 16
 # Target ~512 elements (~2 KiB BF16 read+write) per CTA so high-bandwidth NVIDIA GPUs
@@ -48,8 +45,6 @@ def select_schedule(
     num_sms: int = 0,
 ) -> QKVPrepareSchedule:
     """Resolve warp count, work-per-CTA grouping, and SM12x PDL policy for NVIDIA GPUs."""
-    from ..policy import QKVPrepareSchedule, resolve_num_warps  # noqa: PLC0415
-
     return QKVPrepareSchedule(
         num_warps=resolve_num_warps(head_dim),
         tokens_per_cta=_resolve_tokens_per_cta(

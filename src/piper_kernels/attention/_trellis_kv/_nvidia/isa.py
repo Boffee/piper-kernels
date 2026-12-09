@@ -9,7 +9,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from .._pool import (
+from ..contracts import (
     TRELLIS_KV_CODE_HASH_MULTIPLIER,
     TRELLIS_KV_CODE_OFFSET,
     TRELLIS_KV_MB_FIXED,

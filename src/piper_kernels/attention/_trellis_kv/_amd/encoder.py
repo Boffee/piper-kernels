@@ -15,13 +15,13 @@ from triton.experimental.gluon import language as gl
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context, device_sm_count
 
-from .._pool import (
+from ..contracts import (
     TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
     TRELLIS_KV_CODE_HASH_MULTIPLIER,
     TRELLIS_KV_INV_CODE_SCALE,
     TRELLIS_KV_STATE_BITS,
+    EncoderPlan,
 )
-from ..driver import EncoderPlan
 
 _ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 _CODE_HASH_MUL = gl.constexpr(TRELLIS_KV_CODE_HASH_MULTIPLIER)

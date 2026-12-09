@@ -11,32 +11,32 @@ from torch.autograd import forward_ad
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
 
+from ._amd import policy as _amd_policy
+from ._nvidia import policy as _nvidia_policy
 from ._overlap import (
     _input_overlaps_pool_tensor,
     _slot_spans_overlap,
     _SymInt,
     _validate_slot_strided,
 )
+from .contracts import (
+    TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
+    TRELLIS_KV_CODE_DIVISOR,
+    TRELLIS_KV_CODE_HASH_MULTIPLIER,
+    TRELLIS_KV_CODE_OFFSET,
+    TRELLIS_KV_INV_CODE_SCALE,
+    TRELLIS_KV_MB_FIXED,
+    TRELLIS_KV_STATE_BITS,
+)
 
 _INT64_MAX = (1 << 63) - 1
 _SUPPORTED_KEY_DTYPES = (torch.float16, torch.bfloat16)
 
-TRELLIS_KV_STATE_BITS = 11
 TRELLIS_KV_SUPPORTED_HEAD_DIMS = (128, 256)
 TRELLIS_KV_SUPPORTED_BPW = (2, 3, 4, 5, 6)
 TRELLIS_KV_SUPPORTED_PAGE_TOKENS = (4, 16, 32, 64)
 TRELLIS_KV_DEFAULT_PAGE_TOKENS = 64
 TRELLIS_KV_SPARSE_BLOCK_TOKENS = 4
-
-# Rate-adaptive 2-sided QTIP Algorithm 4 wrap-overlap spans (even, <= D // 2) for circular L=11.
-TRELLIS_KV_CIRCULAR_OVERLAP_SPANS: dict[int, int] = {2: 20, 3: 16, 4: 16, 5: 12, 6: 12}
-
-# Trellis V=1 L=11 Fix8+Rnd codebook constants (shared across encode, decode, and reference).
-TRELLIS_KV_CODE_HASH_MULTIPLIER = 0x009E3779
-TRELLIS_KV_CODE_OFFSET = 510
-TRELLIS_KV_CODE_DIVISOR = 147.800537109375
-TRELLIS_KV_MB_FIXED = 63
-TRELLIS_KV_INV_CODE_SCALE = 256.0 / (TRELLIS_KV_CODE_DIVISOR * TRELLIS_KV_MB_FIXED)
 
 # SHA-256("piper-kernels/signed-hadamard/v1") frozen as eight uint32 sign masks (D128 uses 0..3).
 SIGNED_HADAMARD_MASK_256 = (
@@ -374,9 +374,7 @@ def supports_rdna4_trellis_kv(device: torch.device) -> bool:
         return False
     if not runtime.supports_device(device):
         return False
-    from ._amd.policy import supports_target as _supports_rdna4_target  # noqa: PLC0415
-
-    return _supports_rdna4_target(AcceleratorTarget.from_device(device))
+    return _amd_policy.supports_target(AcceleratorTarget.from_device(device))
 
 
 def supports_nvidia_trellis_kv(device: torch.device) -> bool:
@@ -385,9 +383,7 @@ def supports_nvidia_trellis_kv(device: torch.device) -> bool:
         return False
     if not runtime.supports_device(device):
         return False
-    from ._nvidia.policy import supports_target as _supports_nvidia_target  # noqa: PLC0415
-
-    return _supports_nvidia_target(AcceleratorTarget.from_device(device))
+    return _nvidia_policy.supports_target(AcceleratorTarget.from_device(device))
 
 
 def supports_trellis_kv(device: torch.device) -> bool:

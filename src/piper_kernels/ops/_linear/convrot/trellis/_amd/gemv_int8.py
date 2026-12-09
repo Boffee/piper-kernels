@@ -26,8 +26,8 @@ from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
 )
 
-from .._policy import MAX_MULTI_GEMV_PROJS, GluonW8A8Launch, TrellisMultiGemvSlots
 from .._splitk_reduce import launch_w8a8_splitk_reduce
+from ..contracts import MAX_MULTI_GEMV_PROJS, GluonW8A8Launch, TrellisMultiGemvSlots
 from .policy import Rdna4Int8GemvSchedule
 
 _GFX1201_WAVE_GRID_PAD_OFFSET = 256

@@ -14,43 +14,22 @@ probability conversion. Ragged lengths reuse one compiled kernel.
   runs uncapped to avoid windowed spills while still fitting two CTAs per SM.
 """
 
-from dataclasses import asdict, dataclass
-
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._validation import WindowMode, resolve_window_mode
+from ..contracts import (
+    BLOCK_M_VALUES,
+    PiperAttentionExecutionPlan,
+    WindowMode,
+    resolve_window_mode,
+)
 
-BLOCK_M_VALUES = (64, 128)
-
-
-@dataclass(frozen=True, slots=True)
-class PiperAttentionExecutionPlan:
-    """Host-side launch choices for NVIDIA dense Piper Attention."""
-
-    block_m: int
-    max_registers: int | None = None
-    fuse_query_quantization: bool = False
-    output_ctas_per_sm: int = 0
-
-    def __post_init__(self) -> None:
-        if self.block_m not in BLOCK_M_VALUES:
-            raise ValueError("Piper Attention block_m must be 64 or 128")
-        if self.max_registers is not None and (
-            isinstance(self.max_registers, bool)
-            or not isinstance(self.max_registers, int)
-            or not 64 <= self.max_registers <= 255
-        ):
-            raise ValueError("Piper Attention max_registers must be None or an integer in 64..255")
-        if (
-            isinstance(self.output_ctas_per_sm, bool)
-            or not isinstance(self.output_ctas_per_sm, int)
-            or self.output_ctas_per_sm < 0
-        ):
-            raise ValueError("Piper Attention output_ctas_per_sm must be a nonnegative integer")
-
-    def as_dict(self) -> dict[str, object]:
-        """Return execution choices as serializable benchmark metadata."""
-        return asdict(self)
+__all__ = [
+    "BLOCK_M_VALUES",
+    "PiperAttentionExecutionPlan",
+    "select_execution_plan",
+    "supports_quantized_query",
+    "supports_target",
+]
 
 
 def supports_target(target: AcceleratorTarget) -> bool:

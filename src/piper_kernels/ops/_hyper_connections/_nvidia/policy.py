@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from ..policy import (
+from ..contracts import (
     HcPrepareInt8M1Schedule,
     HcPrepareM1Schedule,
     HcPrepareTcSchedule,

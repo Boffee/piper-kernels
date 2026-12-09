@@ -15,7 +15,7 @@ from piper_kernels._triton.targets import (
 from piper_kernels.ops._linear._splitk import INT8_MIN_SPLITK_WEIGHT_BYTES, select_split_k
 from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_bytes_bounds
 
-from .._policy import (
+from ..contracts import (
     TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES,
     TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES,
     select_generic_split_k,

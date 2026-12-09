@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._pool import TRELLIS_KV_STATE_BITS
+from ..contracts import TRELLIS_KV_STATE_BITS
 
 # NVIDIA SMEM lock-free hash-table sparse union capacity tiers (~62.5% max load factor):
 # - 32 KB SMEM (4096 slots): 2-3 CTAs/SM for u_cap <= 2560 (topk <= 512 at up to 5x union).

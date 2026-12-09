@@ -25,7 +25,6 @@ from piper_kernels.weights.trellis._triton import _decode_stream_flags, decode_s
 from . import (
     _int8_gemv_gluon,
     _int8_triton,
-    _ops,
     _policy,
     _routing_triton,
     _schedule,
@@ -33,6 +32,7 @@ from . import (
 )
 from ._gluon_common import _JitKernel, build_kernel_source
 from ._gluon_common import opt_ptr as _opt_ptr
+from .contracts import _validate_convrot_widths
 from .reference import validate_moe_activation
 
 
@@ -876,7 +876,7 @@ def _validate_compile_weight_format(
             raise ValueError("MoE hidden_size and intermediate_size must be positive")
         return
     label = "ConvRot INT8 MoE" if weight_format == "convrot_int8" else "ConvRot Trellis MoE"
-    _ops._validate_convrot_widths(label, group_size, hidden_size, intermediate_size)
+    _validate_convrot_widths(label, group_size, hidden_size, intermediate_size)
     if weight_format == "convrot_trellis":
         validate_block_size(block_size)
         if hidden_size % block_size or intermediate_size % block_size:

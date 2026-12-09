@@ -24,7 +24,7 @@ from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import _backend as int8_backend_mod
 from piper_kernels.weights.trellis._triton import decode_slots_int8_out
 
-from . import _int8_gemv_gluon, _int8_triton, _ops, _policy, _schedule, _unquantized_triton
+from . import _int8_gemv_gluon, _int8_triton, _policy, _schedule, _unquantized_triton
 from ._compile import compile_moe_kernels
 from ._routing_triton import (
     ChunkRouting,
@@ -38,6 +38,7 @@ from ._routing_triton import (
     moe_prefill_bucket_scatter_kernel,
     moe_splitk_reduce_kernel,
 )
+from .contracts import _MoEOperands, _MoEWeightStorage
 
 if TYPE_CHECKING:
     from piper_kernels.ops._linear.convrot.int8._backend import LinearBackend, LinearExecutionPlan
@@ -48,7 +49,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class _MoERunContext:
-    weights: _ops._MoEWeightStorage
+    weights: _MoEWeightStorage
     expert_to_slot: torch.Tensor | None
     target: AcceleratorTarget
     accumulate: bool
@@ -1565,7 +1566,7 @@ def _dispatch_unquantized_moe(
 
 
 def run_moe_ffn(
-    ops: _ops._MoEOperands,
+    ops: _MoEOperands,
     *,
     target: AcceleratorTarget | None = None,
 ) -> torch.Tensor:
