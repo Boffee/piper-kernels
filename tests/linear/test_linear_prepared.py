@@ -888,7 +888,6 @@ def test_autocast_parity_gpu() -> None:
     assert torch.allclose(od, rd, atol=1e-3, rtol=1e-3)
 
 
-@_int8_gpu
 @pytest.mark.parametrize(
     "capability",
     [(8, 0), (8, 6), (8, 9), (9, 0), (12, 0)],
@@ -897,14 +896,20 @@ def test_trellis_cuda_capability_always_prepares_convrot_int8(
     monkeypatch: pytest.MonkeyPatch,
     capability: tuple[int, int],
 ) -> None:
-    if torch.version.hip is not None:
-        pytest.skip("CUDA capability test runs on NVIDIA CUDA builds")
-    device = torch.device("cuda")
-    x = torch.randn(4, 256, device=device, dtype=torch.bfloat16)
-    w = _make_trellis_weight(64, 256, block_size=256, group_size=256, device=device)
-
+    bpb = TrellisLayout.from_code_bits(256, 4.0).bytes_per_block
     mock_cuda_target(monkeypatch, capability)
-    prep = prepare_input(x, w)
+    with FakeTensorMode():
+        x = torch.empty(4, 256, device="cuda", dtype=torch.bfloat16)
+        w = ConvRotTrellisTensor.from_quantized(
+            torch.empty(64 * bpb, dtype=torch.uint8, device="cuda"),
+            torch.empty(64, 1, dtype=torch.uint8, device="cuda"),
+            torch.empty(64, 1, dtype=torch.float32, device="cuda"),
+            torch.empty(65, dtype=torch.int32, device="cuda"),
+            block_size=256,
+            group_size=256,
+            logical_dtype=torch.bfloat16,
+        )
+        prep = prepare_input(x, w)
     assert prep.format == "convrot_int8"
 
 
