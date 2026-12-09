@@ -1304,3 +1304,85 @@ def test_gpu_fallback_radix_and_large_topk_parity(dtype: torch.dtype) -> None:
             )
             assert torch.equal(na, rna)
             assert torch.equal(nt, rnt)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_fallback_topp_multi_exponent_zero_cluster_convergence() -> None:
+    """Ensure top_p fallback converges on FP32 logits clustered across many exponents near zero."""
+    rows = [
+        [4.0 ** (-i) for i in range(40)] + [0.0] * 360,
+        [4.0 ** (-i) for i in range(60)] + [0.0] * 340,
+        [0.0] * 40 + [-(4.0 ** (-(39 - i))) for i in range(40)] + [-1.0] * 320,
+        (
+            [4.0 ** (-i) for i in range(50)]
+            + [0.0] * 10
+            + [-(4.0 ** (-(49 - i))) for i in range(50)]
+            + [-0.5] * 290
+        ),
+        [2.0 ** (-120 - i) for i in range(30)] + [0.0] * 370,
+    ]
+    # Add 1 extra zero token so uniform subnormals avoid an exact 380/400 == 0.95 FP32 cumsum tie.
+    logits = torch.tensor([[*r, 0.0] for r in rows], device="cuda", dtype=torch.float32)
+
+    for top_k in (None, 350):
+        for pos in range(4):
+            tok, prob = top_k_top_p_sample(
+                logits,
+                temperature=1.0,
+                top_k=top_k,
+                top_p=0.95,
+                min_p=0.0,
+                seed=42,
+                pos=pos,
+                return_probs=True,
+            )
+            rtok, rprob = top_k_top_p_sample_reference(
+                logits,
+                temperature=1.0,
+                top_k=top_k,
+                top_p=0.95,
+                min_p=0.0,
+                seed=42,
+                pos=pos,
+                return_probs=True,
+            )
+            assert torch.equal(tok, rtok), f"multi-exp mismatch top_k={top_k} pos={pos}"
+            torch.testing.assert_close(prob, rprob, atol=1e-5, rtol=1e-5)
+
+    # Also verify exact Codex 400-token row on both sample and speculative_verify.
+    codex_row = torch.tensor([rows[0]], device="cuda", dtype=torch.float32)
+    tok_c, prob_c = top_k_top_p_sample(
+        codex_row,
+        temperature=1.0,
+        top_k=None,
+        top_p=0.95,
+        min_p=0.0,
+        seed=42,
+        pos=0,
+        return_probs=True,
+    )
+    rtok_c, rprob_c = top_k_top_p_sample_reference(
+        codex_row,
+        temperature=1.0,
+        top_k=None,
+        top_p=0.95,
+        min_p=0.0,
+        seed=42,
+        pos=0,
+        return_probs=True,
+    )
+    assert torch.equal(tok_c, rtok_c)
+    torch.testing.assert_close(prob_c, rprob_c, atol=1e-5, rtol=1e-5)
+
+    tlog = codex_row.unsqueeze(1).expand(1, 3, -1).contiguous()
+    dt = torch.tensor([[390, 10]], device="cuda", dtype=torch.int64)
+    ot, na, nt = speculative_verify(
+        tlog, dt, temperature=1.0, top_k=None, top_p=0.95, min_p=0.0, seed=42, pos=0
+    )
+    rot, rna, rnt = speculative_verify_reference(
+        tlog, dt, temperature=1.0, top_k=None, top_p=0.95, min_p=0.0, seed=42, pos=0
+    )
+    assert torch.equal(ot, rot)
+    assert torch.equal(na, rna)
+    assert torch.equal(nt, rnt)

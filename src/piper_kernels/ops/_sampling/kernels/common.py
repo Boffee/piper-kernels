@@ -604,7 +604,7 @@ def _stage3_find_exact_thresholds(
                 lo_u = base_lo_u
                 hi_u = max_u_i64
 
-            for _ in range(18):
+            for it in range(21):
                 if (not found_p) & (lo_u <= hi_u):
                     span = hi_u - lo_u
                     lo_u32 = lo_u.to(tl.uint32)
@@ -616,8 +616,11 @@ def _stage3_find_exact_thresholds(
                     lin_m1 = _f32_to_sortable_u32(lo_f32 + q_f).to(tl.int64)
                     lin_m2 = _f32_to_sortable_u32(lo_f32 + 2.0 * q_f).to(tl.int64)
                     lin_m3 = _f32_to_sortable_u32(lo_f32 + 3.0 * q_f).to(tl.int64)
+                    # Use linear-z splits for the first 4 passes to jump cleanly across 0.0, then
+                    # switch to exact uint32 4-way subdivision (<= 16 passes guaranteed for 32-bit).
                     lin_ok = (
-                        (span > 16)
+                        (it < 4)
+                        & (span > 16)
                         & (span_f > 0.0)
                         & (span_f < 1e30)
                         & (lin_m1 > lo_u)
@@ -625,7 +628,7 @@ def _stage3_find_exact_thresholds(
                         & (lin_m3 > lin_m2)
                         & (lin_m3 < hi_u)
                     )
-                    q = tl.maximum((span + 1) >> 2, tl.cast(1, tl.int64))
+                    q = (span + 4) >> 2
                     m1_u32 = tl.where(lin_ok, lin_m1, tl.minimum(lo_u + q, hi_u)).to(tl.uint32)
                     m2_u32 = tl.where(lin_ok, lin_m2, tl.minimum(lo_u + 2 * q, hi_u)).to(tl.uint32)
                     m3_u32 = tl.where(lin_ok, lin_m3, tl.minimum(lo_u + 3 * q, hi_u)).to(tl.uint32)
@@ -688,11 +691,21 @@ def _stage3_find_exact_thresholds(
                     m_c0 = (s_above + s_3 + s_2 + s_1 + s_0) * inv_sum_k
 
                     if (m_above >= top_p) | (m_c0 < top_p):
-                        if (lo_u == base_lo_u) & (hi_u == max_u_i64):
-                            lo_u = hi_u + 1
-                        else:
+                        if (it == 0) & ((lo_u != base_lo_u) | (hi_u != max_u_i64)):
                             lo_u = base_lo_u
                             hi_u = max_u_i64
+                        elif (lo_u == base_lo_u) & (hi_u == max_u_i64):
+                            lo_u = hi_u + 1
+                        elif m_above >= top_p:
+                            tau_p_u = hi_u
+                            mass_gt_p = m_above
+                            p_tau_p = tl.cast(0.0, tl.float32)
+                            found_p = tl.cast(1, tl.int1)
+                        else:
+                            tau_p_u = lo_u
+                            mass_gt_p = m_c0
+                            p_tau_p = tl.cast(0.0, tl.float32)
+                            found_p = tl.cast(1, tl.int1)
                     elif rng_min_u >= rng_max_u:
                         tau_p_u = rng_min_u
                         mass_gt_p = m_above
