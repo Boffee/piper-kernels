@@ -162,8 +162,50 @@ def prepare_attention_qkv_reference(
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
+@overload
+def prepare_attention_qkv_reference(
+    query: None,
+    key: torch.Tensor,
+    *,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    value: torch.Tensor | None = None,
+    q_norm_weight: None = None,
+    k_norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-6,
+    norm_weight_offset: float = 0.0,
+    positions: torch.Tensor | None = None,
+    k_cache: torch.Tensor | None = None,
+    v_cache: torch.Tensor | None = None,
+    slot_indices: torch.Tensor | None = None,
+    paged: bool = False,
+    return_k: Literal[False] = False,
+) -> None: ...
+
+
+@overload
+def prepare_attention_qkv_reference(
+    query: None,
+    key: torch.Tensor,
+    *,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    value: torch.Tensor | None = None,
+    q_norm_weight: None = None,
+    k_norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-6,
+    norm_weight_offset: float = 0.0,
+    positions: torch.Tensor | None = None,
+    k_cache: torch.Tensor | None = None,
+    v_cache: torch.Tensor | None = None,
+    slot_indices: torch.Tensor | None = None,
+    paged: bool = False,
+    return_k: Literal[True],
+) -> torch.Tensor: ...
+
+
 def prepare_attention_qkv_reference(  # noqa: PLR0913
-    query: torch.Tensor,
+    query: torch.Tensor | None,
     key: torch.Tensor | None = None,
     *,
     cos: torch.Tensor,
@@ -179,21 +221,32 @@ def prepare_attention_qkv_reference(  # noqa: PLR0913
     slot_indices: torch.Tensor | None = None,
     paged: bool = False,
     return_k: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     """Portable FP32-accumulated reference for ``prepare_attention_qkv``."""
-    batch, seq_len, q_heads, head_dim = query.shape
-    with _autocast_disabled(query.device):
+    primary = query if query is not None else key
+    if primary is None:
+        raise ValueError("prepare_attention_qkv_reference requires at least one of query or key")
+    batch, seq_len, _, head_dim = primary.shape
+    device = primary.device
+    with _autocast_disabled(device):
         if batch == 0 or seq_len == 0:
-            q_empty = torch.empty(
-                (batch, seq_len, q_heads, head_dim), dtype=query.dtype, device=query.device
-            )
-            if return_k:
-                assert key is not None
-                k_empty = torch.empty(
-                    (batch, seq_len, key.shape[2], head_dim), dtype=key.dtype, device=key.device
+            q_empty = (
+                torch.empty(
+                    (batch, seq_len, query.shape[2], head_dim), dtype=query.dtype, device=device
                 )
-                return q_empty, k_empty
-            return q_empty
+                if query is not None
+                else None
+            )
+            k_empty = (
+                torch.empty(
+                    (batch, seq_len, key.shape[2], head_dim), dtype=key.dtype, device=device
+                )
+                if return_k and key is not None
+                else None
+            )
+            if q_empty is None:
+                return k_empty
+            return (q_empty, k_empty) if k_empty is not None else q_empty
 
         cos_f32, sin_f32 = _resolve_cos_sin_fp32(
             cos, sin, positions=positions, batch=batch, seq_len=seq_len
@@ -209,8 +262,11 @@ def prepare_attention_qkv_reference(  # noqa: PLR0913
             )
             .to(query.dtype)
             .contiguous()
+            if query is not None
+            else None
         )
         if key is None:
+            assert q_out is not None
             return q_out
 
         k_rot = (
@@ -228,6 +284,8 @@ def prepare_attention_qkv_reference(  # noqa: PLR0913
         if k_cache is not None:
             assert slot_indices is not None
             _scatter_cache_reference(k_rot, value, k_cache, v_cache, slot_indices, paged=paged)
+        if q_out is None:
+            return k_rot if return_k else None
         return (q_out, k_rot) if return_k else q_out
 
 

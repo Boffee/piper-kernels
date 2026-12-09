@@ -248,7 +248,7 @@ def _validate_cache_inputs(  # noqa: PLR0912
             raise ValueError(f"paged k_cache page_tokens must be >= 1, got {k_cache.shape[1]}")
     elif k_cache.shape[0] != batch:
         raise ValueError(
-            f"flat k_cache batch dim ({k_cache.shape[0]}) must match query batch ({batch})"
+            f"flat k_cache batch dim ({k_cache.shape[0]}) must match key batch ({batch})"
         )
     _check_mutable_cache_layout(k_cache, name="k_cache")
     _validate_batch_seq_indices(
@@ -306,8 +306,32 @@ def _validate_cache_inputs(  # noqa: PLR0912
                     raise ValueError(f"{in_name} must not overlap {mut_name} in storage")
 
 
+def _validate_4d_head_tensor(
+    tensor: torch.Tensor, *, name: str, heads_name: str
+) -> tuple[int | torch.SymInt, int | torch.SymInt, int | torch.SymInt, int | torch.SymInt]:
+    require_strided(tensor, name=name, allow_neg_conj=False)
+    if tensor.ndim != 4 or tensor.dtype not in _FLOAT_DTYPES:
+        raise ValueError(
+            f"{name} must be a 4-D float16/bfloat16/float32 tensor, "
+            f"got {tensor.ndim}-D {tensor.dtype}"
+        )
+    batch, seq_len, heads, head_dim = tensor.shape
+    if isinstance(heads, torch.SymInt) or torch.compiler.is_compiling():
+        torch._check(heads >= 1, lambda: f"{heads_name} must be >= 1")
+    elif heads < 1:
+        raise ValueError(f"{heads_name} must be >= 1, got {heads}")
+    if isinstance(head_dim, torch.SymInt) or torch.compiler.is_compiling():
+        torch._check(head_dim >= 2, lambda: "head_dim must be >= 2")
+        torch._check(head_dim <= MAX_HEAD_DIM, lambda: f"head_dim must be <= {MAX_HEAD_DIM}")
+    elif head_dim < 2 or head_dim > MAX_HEAD_DIM:
+        raise ValueError(f"head_dim must be in [2, {MAX_HEAD_DIM}], got {head_dim}")
+    _check_last_dim_contiguous(tensor, name=name)
+    _check_nonnegative_strides(tensor, name=name)
+    return batch, seq_len, heads, head_dim
+
+
 def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
-    query: torch.Tensor,
+    query: torch.Tensor | None,
     key: torch.Tensor | None,
     cos: torch.Tensor,
     sin: torch.Tensor,
@@ -326,28 +350,27 @@ def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
     check_target: bool,
 ) -> tuple[float, float]:
     """Validate all metadata for ``prepare_attention_qkv`` before mutating any cache."""
-    require_strided(query, name="query", allow_neg_conj=False)
     _require_bool(paged, name="paged")
     _require_bool(return_k, name="return_k")
+    if query is None and key is None:
+        raise ValueError("prepare_attention_qkv requires at least one of query or key")
 
-    if query.ndim != 4 or query.dtype not in _FLOAT_DTYPES:
-        raise ValueError(
-            f"query must be a 4-D float16/bfloat16/float32 tensor, got {query.ndim}-D {query.dtype}"
+    if query is not None:
+        batch, seq_len, _q_heads, head_dim = _validate_4d_head_tensor(
+            query, name="query", heads_name="query heads"
         )
-    batch, seq_len, q_heads, head_dim = query.shape
-    if isinstance(q_heads, torch.SymInt) or torch.compiler.is_compiling():
-        torch._check(q_heads >= 1, lambda: "query heads must be >= 1")
-        torch._check(head_dim >= 2, lambda: "head_dim must be >= 2")
-        torch._check(head_dim <= MAX_HEAD_DIM, lambda: f"head_dim must be <= {MAX_HEAD_DIM}")
+        device = query.device
+        dtype = query.dtype
     else:
-        if q_heads < 1:
-            raise ValueError(f"query heads must be >= 1, got {q_heads}")
-        if head_dim < 2 or head_dim > MAX_HEAD_DIM:
-            raise ValueError(f"head_dim must be in [2, {MAX_HEAD_DIM}], got {head_dim}")
-    _check_last_dim_contiguous(query, name="query")
-    _check_nonnegative_strides(query, name="query")
+        assert key is not None
+        if q_norm_weight is not None:
+            raise ValueError("query is required when q_norm_weight is provided")
+        batch, seq_len, _kv_heads, head_dim = _validate_4d_head_tensor(
+            key, name="key", heads_name="key heads"
+        )
+        device = key.device
+        dtype = key.dtype
 
-    device = query.device
     resolved_eps = validate_positive_finite_float(
         norm_eps, "norm_eps must be a positive finite float"
     )
@@ -364,20 +387,17 @@ def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
         ):
             raise ValueError("key is required for k_norm_weight, KV scatter, or return_k=True")
     else:
-        require_strided(key, name="key", allow_neg_conj=False)
-        if key.device != device or key.dtype is not query.dtype or key.ndim != 4:
-            raise ValueError(f"key must be a 4-D {query.dtype} tensor on {device}")
-        if key.shape[0] != batch or key.shape[1] != seq_len or key.shape[3] != head_dim:
-            raise ValueError(
-                f"key shape {tuple(key.shape)} must match ({batch}, {seq_len}, H_kv, {head_dim})"
+        if query is not None:
+            k_batch, k_seq, _kv_heads, k_dim = _validate_4d_head_tensor(
+                key, name="key", heads_name="key heads"
             )
-        kv_heads = key.shape[2]
-        if isinstance(kv_heads, torch.SymInt) or torch.compiler.is_compiling():
-            torch._check(kv_heads >= 1, lambda: "key heads must be >= 1")
-        elif kv_heads < 1:
-            raise ValueError(f"key heads must be >= 1, got {kv_heads}")
-        _check_last_dim_contiguous(key, name="key")
-        _check_nonnegative_strides(key, name="key")
+            if key.device != device or key.dtype is not dtype:
+                raise ValueError(f"key must be a 4-D {dtype} tensor on {device}")
+            if k_batch != batch or k_seq != seq_len or k_dim != head_dim:
+                raise ValueError(
+                    f"key shape {tuple(key.shape)} must match "
+                    f"({batch}, {seq_len}, H_kv, {head_dim})"
+                )
         if k_norm_weight is not None:
             _validate_norm_weight(
                 k_norm_weight, name="k_norm_weight", head_dim=head_dim, device=device

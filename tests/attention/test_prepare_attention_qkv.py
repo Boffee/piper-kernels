@@ -84,6 +84,21 @@ def test_cpu_rejected_before_mutating_caches() -> None:
     assert torch.equal(k_cache, torch.full_like(k_cache, 7.5))
     assert torch.equal(v_cache, torch.full_like(v_cache, -3.25))
 
+    with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4 GPU"):
+        prepare_attention_qkv(
+            None,
+            k,
+            cos=cos,
+            sin=sin,
+            value=v,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            slot_indices=slots,
+        )
+
+    assert torch.equal(k_cache, torch.full_like(k_cache, 7.5))
+    assert torch.equal(v_cache, torch.full_like(v_cache, -3.25))
+
 
 def test_meta_tracing_shapes_and_modes() -> None:
     q = torch.empty((2, 5, 16, 256), dtype=torch.bfloat16, device="meta")
@@ -133,6 +148,35 @@ def test_meta_tracing_shapes_and_modes() -> None:
             paged=True,
         )
         assert tuple(q_paged.shape) == (2, 5, 16, 256)
+
+        kv_scatter = prepare_attention_qkv(
+            None,
+            k,
+            cos=cos,
+            sin=sin,
+            value=v,
+            k_norm_weight=kw,
+            norm_weight_offset=1.0,
+            positions=pos,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            slot_indices=slots,
+            paged=True,
+        )
+        assert kv_scatter is None
+
+        k_only_out = prepare_attention_qkv(
+            query=None,
+            key=k,
+            cos=cos,
+            sin=sin,
+            k_norm_weight=kw,
+            norm_weight_offset=1.0,
+            positions=pos,
+            return_k=True,
+        )
+        assert k_only_out.device.type == "meta"
+        assert tuple(k_only_out.shape) == (2, 5, 2, 256)
 
 
 def test_fake_tensor_mode_symbolic_shapes_and_symfloat() -> None:
@@ -224,6 +268,78 @@ def test_fake_tensor_mode_symbolic_shapes_and_symfloat() -> None:
     torch._dynamo.reset()
 
 
+def test_kv_only_fake_tensor_and_dynamic_compile_meta() -> None:
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env), torch.inference_mode():
+        b = shape_env.create_unbacked_symint()
+        s = shape_env.create_unbacked_symint()
+        cap = shape_env.create_unbacked_symint()
+        max_pos = shape_env.create_unbacked_symint()
+        torch._check(b >= 1)
+        torch._check(s >= 1)
+        torch._check(cap >= 1)
+        torch._check(max_pos >= 1)
+
+        k = torch.empty((b, s, 2, 256), dtype=torch.bfloat16, device="cuda")
+        v = torch.empty((b, s, 2, 256), dtype=torch.bfloat16, device="cuda")
+        kw = torch.empty((256,), dtype=torch.bfloat16, device="cuda")
+        cos = torch.empty((max_pos, 64), dtype=torch.float32, device="cuda")
+        sin = torch.empty((max_pos, 64), dtype=torch.float32, device="cuda")
+        pos = torch.empty((b, s), dtype=torch.int32, device="cuda")
+        k_cache = torch.empty((b, cap, 2, 256), dtype=torch.bfloat16, device="cuda")
+        v_cache = torch.empty((b, cap, 2, 256), dtype=torch.bfloat16, device="cuda")
+        slots = torch.empty((b, s), dtype=torch.int32, device="cuda")
+
+        assert (
+            prepare_attention_qkv(
+                None,
+                k,
+                cos=cos,
+                sin=sin,
+                value=v,
+                k_norm_weight=kw,
+                norm_eps=1e-6,
+                norm_weight_offset=1.0,
+                positions=pos,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                slot_indices=slots,
+            )
+            is None
+        )
+        k_only = prepare_attention_qkv(
+            query=None,
+            key=k,
+            cos=cos,
+            sin=sin,
+            k_norm_weight=kw,
+            norm_eps=1e-6,
+            norm_weight_offset=1.0,
+            positions=pos,
+            return_k=True,
+        )
+        assert tuple(k_only.shape) == (b, s, 2, 256)
+        assert k_only.dtype is torch.bfloat16
+
+    torch._dynamo.reset()
+    counter = CompileCounterWithBackend("eager")
+
+    def fn_dyn_kv(k_in: torch.Tensor, c: torch.Tensor, s_in: torch.Tensor) -> torch.Tensor:
+        return prepare_attention_qkv(None, k_in, cos=c, sin=s_in, return_k=True)
+
+    compiled_kv = torch.compile(fn_dyn_kv, backend=counter, fullgraph=True, dynamic=True)
+    with torch.inference_mode():
+        for seq_len in (2, 5, 13):
+            k_meta = torch.empty((1, seq_len, 2, 64), dtype=torch.bfloat16, device="meta")
+            c_meta = torch.empty((seq_len, 32), dtype=torch.bfloat16, device="meta")
+            s_meta = torch.empty((seq_len, 32), dtype=torch.bfloat16, device="meta")
+            for t in (k_meta, c_meta, s_meta):
+                torch._dynamo.mark_dynamic(t, 1 if t.ndim == 4 else 0)
+            assert tuple(compiled_kv(k_meta, c_meta, s_meta).shape) == (1, seq_len, 2, 64)
+    assert counter.frame_count == 1
+    torch._dynamo.reset()
+
+
 def test_validation_errors_on_meta() -> None:
     q = torch.empty((2, 4, 8, 64), dtype=torch.bfloat16, device="meta")
     k = torch.empty((2, 4, 2, 64), dtype=torch.bfloat16, device="meta")
@@ -309,6 +425,36 @@ def test_validation_errors_on_meta() -> None:
             paged=True,
         )
 
+    with pytest.raises(ValueError, match="at least one of query or key"):
+        prepare_attention_qkv(None, cos=cos, sin=sin)  # type: ignore[call-overload]
+
+    with pytest.raises(ValueError, match="query is required when q_norm_weight is provided"):
+        prepare_attention_qkv(
+            None,
+            k,
+            cos=cos,
+            sin=sin,
+            q_norm_weight=torch.empty((64,), dtype=torch.bfloat16, device="meta"),  # type: ignore[arg-type]
+            k_cache=k_cache,
+            slot_indices=slots,
+        )
+
+    with pytest.raises(ValueError, match="k_cache or return_k=True"):
+        prepare_attention_qkv(None, k, cos=cos, sin=sin)
+
+    bad_k = torch.empty((2, 4, 2, 128), dtype=torch.bfloat16, device="meta")[..., ::2]
+    with pytest.raises(ValueError, match="contiguous along its last dimension"):
+        prepare_attention_qkv(None, bad_k, cos=cos, sin=sin, return_k=True)
+
+    with pytest.raises(ValueError, match="key heads must be >= 1"):
+        prepare_attention_qkv(
+            None,
+            torch.empty((2, 4, 0, 64), dtype=torch.bfloat16, device="meta"),
+            cos=cos,
+            sin=sin,
+            return_k=True,
+        )
+
 
 def test_autograd_and_aliasing_validation_on_cpu_tensors() -> None:
     cos_f, sin_f = _make_cos_sin((2, 64), dtype=torch.float32, device="cpu")
@@ -361,6 +507,15 @@ def test_autograd_and_aliasing_validation_on_cpu_tensors() -> None:
             q_bf, k_bf, cos=cos_bf, sin=sin_bf, k_cache=inf_cache, slot_indices=slots
         )
 
+    k_grad = torch.randn(1, 2, 2, 64, dtype=torch.float32, requires_grad=True)
+    with pytest.raises(RuntimeError, match="does not support autograd"):
+        prepare_attention_qkv(None, k_grad, cos=cos_f, sin=sin_f, return_k=True)
+
+    with pytest.raises(ValueError, match="key must not overlap k_cache"):
+        prepare_attention_qkv(
+            None, k_alias, cos=cos_bf, sin=sin_bf, k_cache=kv_shared, slot_indices=slots
+        )
+
 
 def test_reference_cpu_sanity() -> None:
     torch.manual_seed(42)
@@ -400,6 +555,38 @@ def test_reference_cpu_sanity() -> None:
     assert torch.equal(v_cache[3, 3], v[1, 2])
     assert torch.equal(k_cache[2, 0], torch.full((2, 16), 99.0))
     assert torch.equal(v_cache[2, 0], torch.full((2, 16), -99.0))
+
+    # KV-only reference (scatter returning None and return_k=True returning k_out)
+    k_cache_kv = torch.full((4, 4, 2, 16), 99.0, dtype=torch.float32)
+    v_cache_kv = torch.full((4, 4, 2, 16), -99.0, dtype=torch.float32)
+    kv_res = prepare_attention_qkv_reference(
+        None,
+        k,
+        cos=cos,
+        sin=sin,
+        value=v,
+        k_norm_weight=kw,
+        norm_weight_offset=1.0,
+        positions=pos,
+        k_cache=k_cache_kv,
+        v_cache=v_cache_kv,
+        slot_indices=slots,
+        paged=True,
+    )
+    assert kv_res is None
+    assert torch.equal(k_cache_kv, k_cache)
+    assert torch.equal(v_cache_kv, v_cache)
+    k_only_ref = prepare_attention_qkv_reference(
+        query=None,
+        key=k,
+        cos=cos,
+        sin=sin,
+        k_norm_weight=kw,
+        norm_weight_offset=1.0,
+        positions=pos,
+        return_k=True,
+    )
+    assert torch.equal(k_only_ref, k_out)
 
 
 # ---------------------------------------------------------------------------
@@ -737,6 +924,152 @@ def test_gpu_q_only_and_strided_qkv_qgate_views() -> None:
 
 @_REQUIRE_GPU
 @pytest.mark.gpu
+def test_gpu_kv_only_modes_parity_and_guard_regions() -> None:
+    """Verify KV-only mode (query=None) for MTP catchup scatter, paged scatter, and prefill."""
+    device = torch.device("cuda")
+    torch.manual_seed(404)
+
+    with torch.inference_mode():
+        # 1. Qwen4 MTP KV-only catchup: strided packed KV + transposed flat arena + guard slots
+        batch, seq_len, kv_heads, head_dim, cap = 2, 5, 2, 256, 16
+        kv_packed = torch.randn(
+            batch, seq_len, 2 * kv_heads, head_dim, dtype=torch.bfloat16, device=device
+        )
+        k_view, v_view = kv_packed[:, :, :kv_heads, :], kv_packed[:, :, kv_heads:, :]
+        kv_arena = torch.full(
+            (2, batch, kv_heads, cap, head_dim), 6.25, dtype=torch.bfloat16, device=device
+        )
+        k_cache, v_cache = kv_arena[0].transpose(1, 2), kv_arena[1].transpose(1, 2)
+        k_cache_ref, v_cache_ref = k_cache.clone(), v_cache.clone()
+        kw = torch.randn(head_dim, dtype=torch.bfloat16, device=device) * 0.25
+        cos, sin = _make_cos_sin((64, 64), dtype=torch.float32, device=device, seed=405)
+        pos = torch.tensor([[0, 5, -1, 64, 12], [3, 4, 5, 6, 7]], dtype=torch.int32, device=device)
+        slots = torch.tensor(
+            [[1, 3, -1, 16, 7], [2, 4, 6, 8, 10]], dtype=torch.int32, device=device
+        )
+
+        got_none = prepare_attention_qkv(
+            None,
+            k_view,
+            cos=cos,
+            sin=sin,
+            value=v_view,
+            k_norm_weight=kw,
+            norm_weight_offset=1.0,
+            positions=pos,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            slot_indices=slots,
+        )
+        ref_none = prepare_attention_qkv_reference(
+            None,
+            k_view,
+            cos=cos,
+            sin=sin,
+            value=v_view,
+            k_norm_weight=kw,
+            norm_weight_offset=1.0,
+            positions=pos,
+            k_cache=k_cache_ref,
+            v_cache=v_cache_ref,
+            slot_indices=slots,
+        )
+        assert got_none is None
+        assert ref_none is None
+        torch.testing.assert_close(k_cache, k_cache_ref, atol=2e-2, rtol=2e-2)
+        assert torch.equal(v_cache, v_cache_ref)
+        for untouched in (0, 5, 9, 15):
+            assert torch.equal(k_cache[:, untouched], torch.full_like(k_cache[:, untouched], 6.25))
+            assert torch.equal(v_cache[:, untouched], torch.full_like(v_cache[:, untouched], 6.25))
+
+        # 2. Paged KV-only scatter + return_k=True via keyword query=None, key=
+        k_paged = torch.full((8, 4, kv_heads, head_dim), -4.5, dtype=torch.bfloat16, device=device)
+        v_paged = torch.full_like(k_paged, 3.5)
+        k_paged_ref, v_paged_ref = k_paged.clone(), v_paged.clone()
+        paged_slots = torch.tensor(
+            [[0, 5, -2, 32, 11], [2, 7, 13, 19, 25]], dtype=torch.int32, device=device
+        )
+        k_out = prepare_attention_qkv(
+            query=None,
+            key=k_view,
+            cos=cos,
+            sin=sin,
+            value=v_view,
+            k_norm_weight=kw,
+            norm_weight_offset=1.0,
+            positions=pos,
+            k_cache=k_paged,
+            v_cache=v_paged,
+            slot_indices=paged_slots,
+            paged=True,
+            return_k=True,
+        )
+        k_ref = prepare_attention_qkv_reference(
+            query=None,
+            key=k_view,
+            cos=cos,
+            sin=sin,
+            value=v_view,
+            k_norm_weight=kw,
+            norm_weight_offset=1.0,
+            positions=pos,
+            k_cache=k_paged_ref,
+            v_cache=v_paged_ref,
+            slot_indices=paged_slots,
+            paged=True,
+            return_k=True,
+        )
+        assert k_out.is_contiguous()
+        torch.testing.assert_close(k_out, k_ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(k_paged, k_paged_ref, atol=2e-2, rtol=2e-2)
+        assert torch.equal(v_paged, v_paged_ref)
+
+        # 3. Long MTP KV-only prefill (multi-token CTA loop, cache-free return_k=True, FP16)
+        k_pre = torch.randn(2, 512, 4, 128, dtype=torch.float16, device=device)
+        kw_pre = torch.randn(128, dtype=torch.float16, device=device) * 0.25
+        cos_pre, sin_pre = _make_cos_sin((2, 512, 64), dtype=torch.float16, device=device, seed=406)
+        k_pre_out = prepare_attention_qkv(
+            None,
+            k_pre,
+            cos=cos_pre,
+            sin=sin_pre,
+            k_norm_weight=kw_pre,
+            norm_weight_offset=0.0,
+            return_k=True,
+        )
+        k_pre_ref = prepare_attention_qkv_reference(
+            None,
+            k_pre,
+            cos=cos_pre,
+            sin=sin_pre,
+            k_norm_weight=kw_pre,
+            norm_weight_offset=0.0,
+            return_k=True,
+        )
+        assert k_pre_out.is_contiguous()
+        torch.testing.assert_close(k_pre_out, k_pre_ref, atol=3e-3, rtol=3e-3)
+
+        # 4. Empty seq_len=0 KV-only (both return_k=False and return_k=True)
+        k_s0 = torch.empty((2, 0, 2, 64), dtype=torch.bfloat16, device=device)
+        c_s0 = torch.empty((0, 32), dtype=torch.bfloat16, device=device)
+        slots_s0 = torch.empty((2, 0), dtype=torch.int32, device=device)
+        assert (
+            prepare_attention_qkv(
+                None,
+                k_s0,
+                cos=c_s0,
+                sin=c_s0,
+                k_cache=torch.empty((2, 4, 2, 64), dtype=torch.bfloat16, device=device),
+                slot_indices=slots_s0,
+            )
+            is None
+        )
+        k_s0_out = prepare_attention_qkv(None, k_s0, cos=c_s0, sin=c_s0, return_k=True)
+        assert tuple(k_s0_out.shape) == (2, 0, 2, 64)
+
+
+@_REQUIRE_GPU
+@pytest.mark.gpu
 def test_gpu_oob_positions_empty_tensors_and_zero_caches() -> None:
     device = torch.device("cuda")
     torch.manual_seed(99)
@@ -859,6 +1192,16 @@ def test_gpu_opcheck() -> None:
             (q, k, cos, sin, None, qw, kw, 1e-6, 0.0, pos, k_paged, None, slots, True, True),
             test_utils=_OPCHECK_UTILS,
         )
+        torch.library.opcheck(
+            torch.ops.piper_kernels.prepare_attention_qkv,
+            (None, k, cos, sin, v, None, kw, 1e-6, 1.0, pos, k_cache, v_cache, slots, False, False),
+            test_utils=_OPCHECK_UTILS,
+        )
+        torch.library.opcheck(
+            torch.ops.piper_kernels.prepare_attention_qkv,
+            (None, k, cos, sin, None, None, kw, 1e-6, 1.0, pos, None, None, None, False, True),
+            test_utils=_OPCHECK_UTILS,
+        )
 
 
 @_REQUIRE_GPU
@@ -944,6 +1287,93 @@ def test_gpu_torch_compile_fullgraph_dynamic() -> None:
 
 @_REQUIRE_GPU
 @pytest.mark.gpu
+def test_gpu_kv_only_torch_compile_fullgraph_dynamic() -> None:
+    device = torch.device("cuda")
+    torch.manual_seed(33)
+    kw = torch.randn(256, dtype=torch.bfloat16, device=device) * 0.2
+    cos, sin = _make_cos_sin((256, 64), dtype=torch.float32, device=device, seed=34)
+    k_cache = torch.zeros(1, 64, 2, 256, dtype=torch.bfloat16, device=device)
+    v_cache = torch.zeros(1, 64, 2, 256, dtype=torch.bfloat16, device=device)
+
+    kv_counter = CompileCounterWithBackend("inductor")
+
+    def fn_kv_only(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        pos: torch.Tensor,
+        slots: torch.Tensor,
+        kc: torch.Tensor,
+        vc: torch.Tensor,
+    ) -> torch.Tensor:
+        prepare_attention_qkv(
+            None,
+            k,
+            cos=cos,
+            sin=sin,
+            value=v,
+            k_norm_weight=kw,
+            norm_weight_offset=1.0,
+            positions=pos,
+            k_cache=kc,
+            v_cache=vc,
+            slot_indices=slots,
+        )
+        return prepare_attention_qkv(
+            query=None,
+            key=k,
+            cos=cos,
+            sin=sin,
+            k_norm_weight=kw,
+            norm_weight_offset=1.0,
+            positions=pos,
+            return_k=True,
+        )
+
+    torch._dynamo.reset()
+    compiled_kv = torch.compile(fn_kv_only, fullgraph=True, dynamic=True, backend=kv_counter)
+    kv_initial_frames = 0
+    with torch.inference_mode():
+        for seq_len in (2, 5, 11):
+            k = torch.randn(1, seq_len, 2, 256, dtype=torch.bfloat16, device=device)
+            v = torch.randn(1, seq_len, 2, 256, dtype=torch.bfloat16, device=device)
+            pos = torch.arange(seq_len, device=device, dtype=torch.int32).unsqueeze(0) + 10
+            slots = torch.arange(seq_len, device=device, dtype=torch.int32).unsqueeze(0) + 4
+            for t in (k, v, pos, slots):
+                torch._dynamo.mark_dynamic(t, 1)
+
+            k_cache.zero_()
+            v_cache.zero_()
+            k_ref, v_ref = k_cache.clone(), v_cache.clone()
+
+            k_got = compiled_kv(k, v, pos, slots, k_cache, v_cache)
+            if kv_initial_frames == 0:
+                kv_initial_frames = kv_counter.frame_count
+            k_out_ref = prepare_attention_qkv_reference(
+                None,
+                k,
+                cos=cos,
+                sin=sin,
+                value=v,
+                k_norm_weight=kw,
+                norm_weight_offset=1.0,
+                positions=pos,
+                k_cache=k_ref,
+                v_cache=v_ref,
+                slot_indices=slots,
+                return_k=True,
+            )
+            torch.testing.assert_close(k_got, k_out_ref, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(k_cache, k_ref, atol=2e-2, rtol=2e-2)
+            assert torch.equal(v_cache, v_ref)
+
+    assert kv_initial_frames <= 2
+    assert kv_counter.frame_count == kv_initial_frames
+    assert kv_counter.op_count >= 2
+    torch._dynamo.reset()
+
+
+@_REQUIRE_GPU
+@pytest.mark.gpu
 def test_gpu_cudagraph_capture_and_replay() -> None:
     device = torch.device("cuda")
     torch.manual_seed(55)
@@ -1021,6 +1451,84 @@ def test_gpu_cudagraph_capture_and_replay() -> None:
                 slot_indices=slot_buf,
             )
             torch.testing.assert_close(q_out_buf, q_ref, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(k_cache, k_ref, atol=2e-2, rtol=2e-2)
+            assert torch.equal(v_cache, v_ref)
+
+
+@_REQUIRE_GPU
+@pytest.mark.gpu
+def test_gpu_kv_only_cudagraph_capture_and_replay() -> None:
+    """Verify KV-only MTP catchup (S=4, query=None) CUDA graph capture and replay."""
+    device = torch.device("cuda")
+    torch.manual_seed(57)
+    kw = torch.randn(256, dtype=torch.bfloat16, device=device) * 0.2
+    cos, sin = _make_cos_sin((128, 64), dtype=torch.float32, device=device, seed=58)
+    k_cache = torch.zeros(1, 16, 2, 256, dtype=torch.bfloat16, device=device)
+    v_cache = torch.zeros(1, 16, 2, 256, dtype=torch.bfloat16, device=device)
+    k_mtp = torch.randn(1, 4, 2, 256, dtype=torch.bfloat16, device=device)
+    v_mtp = torch.randn(1, 4, 2, 256, dtype=torch.bfloat16, device=device)
+    pos_mtp = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
+    slot_mtp = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
+
+    with torch.inference_mode():
+        prepare_attention_qkv(
+            None,
+            k_mtp,
+            cos=cos,
+            sin=sin,
+            value=v_mtp,
+            k_norm_weight=kw,
+            norm_weight_offset=1.0,
+            positions=pos_mtp,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            slot_indices=slot_mtp,
+        )
+        torch.cuda.synchronize()
+        k_cache.zero_()
+        v_cache.zero_()
+
+        kv_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(kv_graph):
+            prepare_attention_qkv(
+                None,
+                k_mtp,
+                cos=cos,
+                sin=sin,
+                value=v_mtp,
+                k_norm_weight=kw,
+                norm_weight_offset=1.0,
+                positions=pos_mtp,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                slot_indices=slot_mtp,
+            )
+
+        k_ref, v_ref = torch.zeros_like(k_cache), torch.zeros_like(v_cache)
+        for step in range(3):
+            k_mtp.copy_(torch.randn_like(k_mtp))
+            v_mtp.copy_(torch.randn_like(v_mtp))
+            pos_mtp.copy_(torch.arange(4, device=device, dtype=torch.int32).unsqueeze(0) + step * 5)
+            slot_mtp.copy_(
+                torch.arange(4, device=device, dtype=torch.int32).unsqueeze(0) + step * 4
+            )
+
+            kv_graph.replay()
+            torch.cuda.synchronize()
+
+            prepare_attention_qkv_reference(
+                None,
+                k_mtp,
+                cos=cos,
+                sin=sin,
+                value=v_mtp,
+                k_norm_weight=kw,
+                norm_weight_offset=1.0,
+                positions=pos_mtp,
+                k_cache=k_ref,
+                v_cache=v_ref,
+                slot_indices=slot_mtp,
+            )
             torch.testing.assert_close(k_cache, k_ref, atol=2e-2, rtol=2e-2)
             assert torch.equal(v_cache, v_ref)
 

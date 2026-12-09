@@ -450,7 +450,7 @@ def _batch_seq_strides(tensor: torch.Tensor) -> tuple[int, int]:
 
 
 def launch_prepare_attention_qkv(
-    query: torch.Tensor,
+    query: torch.Tensor | None,
     key: torch.Tensor | None,
     *,
     cos: torch.Tensor,
@@ -468,17 +468,24 @@ def launch_prepare_attention_qkv(
     return_k: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate outputs and launch ``_prepare_attention_qkv_kernel`` in ``device_context``."""
-    batch, seq_len, q_heads, head_dim = query.shape
-    device = query.device
+    primary = query if query is not None else key
+    assert primary is not None
+    batch, seq_len, _, head_dim = primary.shape
+    device = primary.device
+    dtype = primary.dtype
     has_key = key is not None
+    q_heads = query.shape[2] if query is not None else 0
     kv_heads = key.shape[2] if key is not None else 0
 
-    q_out = torch.empty((batch, seq_len, q_heads, head_dim), dtype=query.dtype, device=device)
+    if query is not None:
+        q_out = torch.empty((batch, seq_len, q_heads, head_dim), dtype=dtype, device=device)
+    else:
+        q_out = torch.empty((0,), dtype=dtype, device=device)
     if return_k:
         assert key is not None
         k_out = torch.empty((batch, seq_len, kv_heads, head_dim), dtype=key.dtype, device=device)
     else:
-        k_out = torch.empty((0,), dtype=query.dtype, device=device)
+        k_out = torch.empty((0,), dtype=dtype, device=device)
 
     total_tokens = batch * seq_len
     if total_tokens == 0:
@@ -527,7 +534,11 @@ def launch_prepare_attention_qkv(
         total_cache_slots = 0
         stride_kc0 = stride_kc1 = stride_kc2 = stride_slotb = stride_slots = 0
 
-    stride_qb = 0 if batch == 1 else query.stride(0)
+    stride_qb, stride_qs, stride_qh = (
+        (0 if batch == 1 else query.stride(0), query.stride(1), query.stride(2))
+        if query is not None
+        else (0, 0, 0)
+    )
     stride_kb, stride_ks, stride_kh = (
         (0 if batch == 1 else key.stride(0), key.stride(1), key.stride(2))
         if key is not None
@@ -554,19 +565,19 @@ def launch_prepare_attention_qkv(
 
     with device_context(device):
         _prepare_attention_qkv_kernel[grid](
-            query,
-            key if key is not None else query,
-            value if value is not None else query,
-            q_norm_weight if q_norm_weight is not None else query,
-            k_norm_weight if k_norm_weight is not None else query,
+            query if query is not None else primary,
+            key if key is not None else primary,
+            value if value is not None else primary,
+            q_norm_weight if q_norm_weight is not None else primary,
+            k_norm_weight if k_norm_weight is not None else primary,
             cos,
             sin,
-            positions if positions is not None else query,
-            q_out,
-            k_out if return_k else q_out,
-            k_cache if k_cache is not None else q_out,
-            v_cache if v_cache is not None else q_out,
-            slot_indices if slot_indices is not None else query,
+            positions if positions is not None else primary,
+            q_out if query is not None else primary,
+            k_out if return_k else primary,
+            k_cache if k_cache is not None else primary,
+            v_cache if v_cache is not None else primary,
+            slot_indices if slot_indices is not None else primary,
             seq_len,
             total_tokens,
             q_heads,
@@ -580,8 +591,8 @@ def launch_prepare_attention_qkv(
             float(norm_weight_offset),
             tokens_per_cta,
             stride_qb,
-            query.stride(1),
-            query.stride(2),
+            stride_qs,
+            stride_qh,
             stride_kb,
             stride_ks,
             stride_kh,
