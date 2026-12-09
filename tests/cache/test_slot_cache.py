@@ -163,6 +163,7 @@ def test_storage_specs_and_meta_tracing() -> None:
     assert specs.tensors["item_to_slot"] == ((256,), torch.int32)
     assert specs.tensors["ewma"] == ((256,), torch.float32)
     assert specs.tensors["hit_count"] == ((256,), torch.int64)
+    assert specs.tensors["ewma_state"] == ((2 + 64 + 8,), torch.int64)
 
     h0 = torch.empty((192, 128), dtype=torch.uint8, device="meta")
     d0 = torch.empty((72, 128), dtype=torch.uint8, device="meta")
@@ -227,6 +228,7 @@ def test_validation_rejects_bad_configs_and_cpu() -> None:
     ewma = torch.zeros((8,), dtype=torch.float32)
     hits = torch.zeros((8,), dtype=torch.int64)
     step = torch.zeros((1,), dtype=torch.int64)
+    ewma_state = torch.zeros((6,), dtype=torch.int64)
     req = torch.tensor([0, 1], dtype=torch.int32)
     with pytest.raises(ValueError, match="CUDA or ROCm GPU"):
         torch.ops.piper_kernels.cache_ewma_fetch_.default(
@@ -243,6 +245,7 @@ def test_validation_rejects_bad_configs_and_cpu() -> None:
             ewma,
             hits,
             step,
+            ewma_state,
             0,
             True,
             -1,
@@ -575,7 +578,7 @@ def test_gpu_opcheck_and_kernel_dispatch() -> None:
     )
     req_op = torch.tensor([[0, 8, 9, 10]], dtype=torch.int32, device=dev)
     s0 = c_op.slabs[0]
-    i2s, i2h, s2i, scr, ewma, hits, step = c_op.directory_tensors()
+    i2s, i2h, s2i, scr, ewma, hits, step, ewma_state = c_op.directory_tensors()
     # aot_eager auto_functionalize clones pinned CPU host tensors into unpinned memory;
     # real Inductor torch.compile reinplacing is verified in test_gpu_torch_compile_dynamic_parity.
     opcheck_utils = ("test_schema", "test_autograd_registration", "test_faketensor")
@@ -596,6 +599,7 @@ def test_gpu_opcheck_and_kernel_dispatch() -> None:
                 ewma,
                 hits,
                 step,
+                ewma_state,
                 0,
                 True,
                 2,
@@ -621,6 +625,7 @@ def test_gpu_opcheck_and_kernel_dispatch() -> None:
                 ewma,
                 hits,
                 step,
+                ewma_state,
                 0,
                 4,
                 1.0,
@@ -1198,6 +1203,7 @@ def test_gpu_indexed_arena_overlap_rejected_and_shared_indexed_arenas_allowed() 
             tensors["ewma"],
             tensors["hit_count"],
             tensors["step"],
+            tensors["ewma_state"],
             0,
             True,
             1,
@@ -1274,6 +1280,7 @@ def test_slot_base_bounded_to_signed_int32_on_meta() -> None:
             tensors["ewma"],
             tensors["hit_count"],
             tensors["step"],
+            tensors["ewma_state"],
             int32_max,
             True,
             1,
@@ -1499,3 +1506,295 @@ def test_gpu_ewma_pure_scratch_and_poisoned_allocator() -> None:
             assert torch.equal(cache_fetch_(req, g0), cache_fetch_reference_(req, r0))
             _assert_caches_equal(g0, r0)
             _assert_exclusive_1copy_invariant(g0, truth0)
+
+
+@pytest.mark.gpu
+@_GPU
+@pytest.mark.parametrize("mode", ["exclusive", "inclusive"])
+@pytest.mark.parametrize("prepopulate", [False, True])
+def test_gpu_ewma_sampled_large_tier_warmup_and_parity(mode: CacheMode, prepopulate: bool) -> None:
+    """Verify O(K) power-of-32 sampled EWMA (R > 32), empty_cursor warmup, and all BLOCK_Q tiers."""
+    dev = torch.device("cuda:0")
+    num_items, num_res, num_scr = 512, 128, 16
+    gpu_c, ref_c, truth = _make_paired_caches(
+        num_items=num_items,
+        num_resident=num_res,
+        num_scratch=num_scr,
+        slot_bytes=256,
+        mode=mode,
+        prepopulate=prepopulate,
+        device=dev,
+        seed=615,
+    )
+    gen = torch.Generator(device="cpu").manual_seed(6150)
+
+    # Prepopulated cache starts with empty_cursor == num_resident; unpopulated starts at 0.
+    init_cursor = int(gpu_c.directory_tensors()[7][1].item())
+    assert init_cursor == (num_res if prepopulate else 0)
+
+    with torch.inference_mode():
+        # Exercise BLOCK_Q=16 (K=9), BLOCK_Q=64 (K=49 w/ duplicates), and BLOCK_Q=512 (K=100).
+        for step_idx, k_req in enumerate(
+            [9, 49, 100, 49, 49, 49, 49, 9, 49, 100, 49, 49, 9, 49, 100]
+        ):
+            hot = torch.randint(0, 96, (k_req // 2,), dtype=torch.int32, generator=gen)
+            cold = torch.randint(
+                96, num_items, (k_req - k_req // 2,), dtype=torch.int32, generator=gen
+            )
+            req = torch.cat([hot, cold]).to(dev)
+            promote = (step_idx % 5) != 4
+            max_p = None if (step_idx % 2 == 0) else 8
+            out_g = cache_fetch_(
+                req, gpu_c, promote=promote, max_promote=max_p, decay=0.99, hysteresis=1.05
+            )
+            out_r = cache_fetch_reference_(
+                req, ref_c, promote=promote, max_promote=max_p, decay=0.99, hysteresis=1.05
+            )
+            assert torch.equal(out_g, out_r)
+            _assert_caches_equal(gpu_c, ref_c)
+            if mode == "exclusive" and prepopulate:
+                _assert_exclusive_1copy_invariant(gpu_c, truth)
+
+        # Once resident slots fill, empty_cursor must reach num_resident (steady state).
+        assert int(gpu_c.directory_tensors()[7][1].item()) == num_res
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_ewma_global_scale_renorm_varying_decay_and_reset() -> None:
+    """Verify inv_scale renormalization (>2^24), varying decay, textbook equivalence, and resets."""
+    dev = torch.device("cuda:0")
+    num_items, num_res, num_scr = 64, 16, 4
+    gpu_c, ref_c, truth = _make_paired_caches(
+        num_items=num_items,
+        num_resident=num_res,
+        num_scratch=num_scr,
+        slot_bytes=128,
+        mode="exclusive",
+        prepopulate=True,
+        device=dev,
+        seed=616,
+    )
+    textbook_ew = torch.zeros((num_items,), dtype=torch.float64)
+    gen = torch.Generator(device="cpu").manual_seed(6160)
+
+    with torch.inference_mode():
+        # 1. Cross 2^24 renorm threshold multiple times with decay=0.5 + varying decay (1.0, 0.99).
+        decays = [0.5] * 28 + [1.0] * 5 + [0.99] + [0.5] * 28 + [1e-38, 0.95]
+        for step_idx, decay in enumerate(decays):
+            req_cpu = torch.randint(0, num_items, (12,), dtype=torch.int32, generator=gen)
+            req = req_cpu.to(dev)
+            out_g = cache_fetch_(
+                req, gpu_c, promote=True, max_promote=2, decay=decay, hysteresis=1.05
+            )
+            out_r = cache_fetch_reference_(
+                req, ref_c, promote=True, max_promote=2, decay=decay, hysteresis=1.05
+            )
+            assert torch.equal(out_g, out_r)
+            _assert_caches_equal(gpu_c, ref_c)
+            _assert_exclusive_1copy_invariant(gpu_c, truth)
+
+            # Track textbook unscaled EWMA recurrence and verify scaled_ewma / inv_scale matches!
+            d_f32 = float(torch.tensor(decay, dtype=torch.float32).item())
+            textbook_ew.mul_(d_f32)
+            for e in req_cpu.tolist():
+                textbook_ew[e] += 1.0
+            if step_idx in (10, 27, 33, 60, len(decays) - 1):
+                ew_gpu = gpu_c.directory_tensors()[4].cpu().to(torch.float64)
+                inv_sc = float(gpu_c.directory_tensors()[7][:1].view(torch.float64).cpu().item())
+                torch.testing.assert_close(ew_gpu / inv_sc, textbook_ew, rtol=1e-4, atol=1e-4)
+
+        # 2. reset_scores_() resets inv_scale & pin_stamp while preserving residency & empty_cursor.
+        gpu_c.reset_scores_()
+        ref_c.reset_scores_()
+        assert int(gpu_c.directory_tensors()[7][0].item()) == 0
+        assert int(gpu_c.directory_tensors()[7][1].item()) == num_res
+        assert torch.all(gpu_c.directory_tensors()[7][2:] == 0)
+        req_after = torch.tensor([0, 1, 20, 21], dtype=torch.int32, device=dev)
+        assert torch.equal(
+            cache_fetch_(req_after, gpu_c, promote=True),
+            cache_fetch_reference_(req_after, ref_c, promote=True),
+        )
+        _assert_caches_equal(gpu_c, ref_c)
+
+    # 3. Inclusive reset_() also resets empty_cursor to 0 so resident slots refill from slot 0.
+    inc_g, inc_r, _ = _make_paired_caches(
+        num_items=32,
+        num_resident=8,
+        num_scratch=2,
+        slot_bytes=64,
+        mode="inclusive",
+        prepopulate=True,
+        device=dev,
+        seed=617,
+    )
+    assert int(inc_g.directory_tensors()[7][1].item()) == 8
+    inc_g.reset_()
+    inc_r.reset_()
+    assert int(inc_g.directory_tensors()[7][1].item()) == 0
+    req_refill = torch.tensor([10, 11, 12], dtype=torch.int32, device=dev)
+    assert torch.equal(
+        cache_fetch_(req_refill, inc_g, promote=True),
+        cache_fetch_reference_(req_refill, inc_r, promote=True),
+    )
+    assert int(inc_g.directory_tensors()[7][1].item()) == 3
+    _assert_caches_equal(inc_g, inc_r)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_ewma_multitile_and_all_sampled_pinned_fallback() -> None:
+    """Verify multi-tile (K > 512, >512 misses, 0-miss) and all-sampled-pinned fallback."""
+    dev = torch.device("cuda:0")
+
+    # Part A: Multi-tile K=700 (cross-tile duplicates, sentinels, 0-miss, and >512 unique misses).
+    gpu_m, ref_m, truth_m = _make_paired_caches(
+        num_items=1024,
+        num_resident=128,
+        num_scratch=16,
+        slot_bytes=128,
+        mode="exclusive",
+        prepopulate=True,
+        device=dev,
+        seed=618,
+    )
+    with torch.inference_mode():
+        # A1: Multi-tile 0-miss (700 hits across tiles 0 and 1 with duplicates + sentinels).
+        hits_700 = torch.cat(
+            [
+                torch.arange(128, dtype=torch.int64).repeat(5),
+                torch.arange(58, dtype=torch.int64),
+                torch.tensor([-1, 1024], dtype=torch.int64),
+            ]
+        ).to(dev)
+        assert hits_700.numel() == 700
+        assert torch.equal(
+            cache_fetch_(hits_700, gpu_m, promote=True, max_promote=16),
+            cache_fetch_reference_(hits_700, ref_m, promote=True, max_promote=16),
+        )
+        _assert_caches_equal(gpu_m, ref_m)
+
+        # A2: Multi-tile with >512 unique misses (exercises chunked argmax over miss_buf).
+        misses_700 = torch.cat(
+            [
+                torch.arange(128, 728, dtype=torch.int64),  # 600 unique misses (> 512!)
+                torch.arange(128, 226, dtype=torch.int64),  # cross-tile duplicates
+                torch.tensor([-(1 << 40), 1 << 40], dtype=torch.int64),
+            ]
+        ).to(dev)
+        assert misses_700.numel() == 700
+        assert torch.equal(
+            cache_fetch_(misses_700, gpu_m, promote=True, max_promote=8, hysteresis=0.0),
+            cache_fetch_reference_(misses_700, ref_m, promote=True, max_promote=8, hysteresis=0.0),
+        )
+        _assert_caches_equal(gpu_m, ref_m)
+        _assert_exclusive_1copy_invariant(gpu_m, truth_m)
+
+    # Part B: All-32-sampled-pinned fallback (R=64, 63 resident slots pinned, 1 unpinned left).
+    gpu_p, ref_p, truth_p = _make_paired_caches(
+        num_items=100,
+        num_resident=64,
+        num_scratch=4,
+        slot_bytes=64,
+        mode="exclusive",
+        prepopulate=True,
+        device=dev,
+        seed=619,
+    )
+    with torch.inference_mode():
+        # Pin slots 0..62 (leaving ONLY slot 63 unpinned) + request 2 misses (64, 65).
+        # Repeat across several steps to ensure fallback triggers whenever 32 samples all hit 0..62.
+        for step_idx in range(6):
+            miss_a = 64 + 2 * step_idx
+            miss_b = 65 + 2 * step_idx
+            pinned_items = gpu_p.directory_tensors()[2][:63].clone()
+            req_p = torch.cat(
+                [pinned_items, torch.tensor([miss_a, miss_b], dtype=torch.int32, device=dev)]
+            )
+            out_g = cache_fetch_(req_p, gpu_p, promote=True, max_promote=2, hysteresis=0.0)
+            out_r = cache_fetch_reference_(
+                req_p, ref_p, promote=True, max_promote=2, hysteresis=0.0
+            )
+            assert torch.equal(out_g, out_r)
+            # Item miss_a must take the sole unpinned resident slot 63; miss_b spills to scratch.
+            assert int(gpu_p.item_to_slot[miss_a].item()) == 63
+            assert int(gpu_p.item_to_slot[miss_b].item()) >= 64
+            _assert_caches_equal(gpu_p, ref_p)
+            _assert_exclusive_1copy_invariant(gpu_p, truth_p)
+
+
+@pytest.mark.gpu
+@_GPU
+@pytest.mark.parametrize("num_slabs", [1, 2, 3, 4])
+def test_gpu_fused_multi_slab_uva_transfer_dispatch_and_parity(num_slabs: int) -> None:
+    """Verify 2/3-slab fused single-launch UVA transfer, 4-slab chunking, and byte parity."""
+    dev = torch.device("cuda:0")
+    num_items, num_res, num_scr = 24, 8, 4
+    slab_widths = (128, 256, 512, 192)[:num_slabs]
+    truths = [_make_item_payload(num_items, sb, seed=700 + i) for i, sb in enumerate(slab_widths)]
+
+    def _build() -> SlotCache:
+        slabs: list[TieredSlab] = []
+        for idx, (sb, tr) in enumerate(zip(slab_widths, truths, strict=True)):
+            if idx % 2 == 1:
+                h_buf = tr[num_res:].reshape(-1).clone().pin_memory()
+                d_buf = torch.zeros(((num_res + num_scr) * sb,), dtype=torch.uint8, device=dev)
+                d_buf[: num_res * sb].copy_(tr[:num_res].reshape(-1))
+                slabs.append(
+                    TieredSlab(
+                        host=h_buf,
+                        device=d_buf,
+                        host_offsets=torch.arange(
+                            num_items - num_res, dtype=torch.int64, device=dev
+                        )
+                        * sb,
+                        device_offsets=torch.arange(
+                            num_res + num_scr, dtype=torch.int64, device=dev
+                        )
+                        * sb,
+                        slot_bytes=sb,
+                    )
+                )
+            else:
+                h_buf = tr[num_res:].clone().pin_memory()
+                d_buf = torch.zeros((num_res + num_scr, sb), dtype=torch.uint8, device=dev)
+                d_buf[:num_res].copy_(tr[:num_res])
+                slabs.append(TieredSlab(host=h_buf, device=d_buf))
+        return SlotCache.empty(
+            slabs=tuple(slabs),
+            num_items=num_items,
+            num_resident=num_res,
+            num_scratch=num_scr,
+            mode="exclusive",
+            policy="ewma",
+            initial_resident_items=list(range(num_res)),
+            initial_host_items=list(range(num_res, num_items)),
+        )
+
+    gpu_c, ref_c = _build(), _build()
+    launched: list[str] = []
+    runtime_knobs = triton_knobs.runtime
+    prev_hook = runtime_knobs.launch_enter_hook
+
+    def _hook(meta: object) -> None:
+        get_fn = getattr(meta, "get", None)
+        if callable(get_fn):
+            data = get_fn()
+            if isinstance(data, dict) and "name" in data:
+                launched.append(str(data["name"]))
+
+    with torch.inference_mode():
+        req_miss = torch.tensor([0, 8, 9, 10, 11], dtype=torch.int32, device=dev)
+        runtime_knobs.launch_enter_hook = _hook
+        try:
+            out_g = cache_fetch_(req_miss, gpu_c, promote=True, max_promote=2, hysteresis=0.0)
+            torch.cuda.synchronize()
+        finally:
+            runtime_knobs.launch_enter_hook = prev_hook
+        out_r = cache_fetch_reference_(req_miss, ref_c, promote=True, max_promote=2, hysteresis=0.0)
+        assert torch.equal(out_g, out_r)
+        _assert_caches_equal(gpu_c, ref_c)
+
+    xfer_launches = [n for n in launched if "_uva_transfer_u32_kernel" in n]
+    expected_launches = 1 if num_slabs <= 3 else 2
+    assert len(xfer_launches) == expected_launches, launched

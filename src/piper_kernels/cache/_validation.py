@@ -25,6 +25,9 @@ from piper_kernels._validation import (
 
 INT32_MAX = (1 << 31) - 1
 SLOT_BYTES_ALIGNMENT = 4
+EWMA_META_LEN = 2
+EWMA_RENORM_THRESH = float(1 << 24)
+EWMA_SAMPLE_K = 32
 S3_FIFO_META_LEN = 11
 _SUPPORTED_AMD_ARCHITECTURES: tuple[str, ...] = GFX120X_ARCHITECTURES
 
@@ -285,6 +288,15 @@ def validate_directory_tensor(
     return checked
 
 
+def ewma_state_len(num_resident: int, num_scratch: int) -> int:
+    """Return packed ``ewma_state`` ``int64`` length for ``(num_resident, num_scratch)``.
+
+    Layout: ``[inv_scale_f64_bits | empty_cursor | pin_stamp(num_resident + num_scratch)]``.
+    All-zeros is a valid initial state (``inv_scale=1.0``, ``empty_cursor=0``, unpinned).
+    """
+    return EWMA_META_LEN + num_resident + num_scratch
+
+
 def s3_fifo_ring_layout(num_resident: int) -> tuple[int, int, int, int]:
     """Return ``(small_cap, main_cap, ghost_cap, rings_len)`` for ``policy='s3_fifo'``.
 
@@ -414,9 +426,13 @@ def validate_hysteresis(hysteresis: float) -> float:
 
 
 __all__ = [
+    "EWMA_META_LEN",
+    "EWMA_RENORM_THRESH",
+    "EWMA_SAMPLE_K",
     "INT32_MAX",
     "S3_FIFO_META_LEN",
     "SLOT_BYTES_ALIGNMENT",
+    "ewma_state_len",
     "is_fake_or_compiling",
     "reject_autograd",
     "require_bool",
