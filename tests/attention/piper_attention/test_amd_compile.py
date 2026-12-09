@@ -327,6 +327,11 @@ def _compile_trellis_m0_amd(
     page_tokens: int = 64,
     has_page_table: bool = True,
 ):
+    sched = _trellis_amd.policy.select_decode_schedule(
+        AcceleratorTarget("hip", architecture),
+        head_dim=head_dim,
+        m_real=8,
+    )
     return triton.compile(
         GluonASTSource(
             _trellis_amd.decode_kernel._trellis_decode_m0_rdna4_kernel,
@@ -358,7 +363,7 @@ def _compile_trellis_m0_amd(
         ),
         target=GPUTarget("hip", architecture, 32),
         options={
-            "num_warps": 4,
+            "num_warps": sched.num_warps,
             "num_stages": 1,
             **amd_compiler_workarounds.lds_only_fence_options(True),
         },
@@ -379,10 +384,12 @@ def _compile_trellis_m0_amd(
     ),
     [
         pytest.param(128, 4, 4, False, False, False, False, 64, True, id="m0_d128_k4_dense"),
+        pytest.param(128, 3, 3, True, False, False, False, 64, True, id="m0_d128_k3_sparse"),
         pytest.param(128, 4, 4, True, False, False, False, 4, False, id="m0_d128_k4_pt4_nopt"),
         pytest.param(128, 6, 6, False, False, True, False, 64, True, id="m0_d128_k6_win"),
         pytest.param(128, 4, 4, True, True, False, False, 64, True, id="m0_d128_k4_sparse_pq"),
         pytest.param(256, 4, 4, False, False, False, False, 64, True, id="m0_d256_k4_dense"),
+        pytest.param(256, 5, 5, True, False, False, False, 64, True, id="m0_d256_k5_sparse"),
         pytest.param(256, 4, 4, True, False, False, False, 4, False, id="m0_d256_k4_pt4_nopt"),
         pytest.param(256, 6, 6, False, False, True, False, 64, True, id="m0_d256_k6_win"),
         pytest.param(256, 4, 4, True, True, True, False, 64, True, id="m0_d256_k4_sparse_pq_win"),
@@ -413,6 +420,16 @@ def test_trellis_kv_amd_decode_m0_compile_zero_spills(
         has_page_table=has_page_table,
     )
     _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True)
+    isa = compiled.asm["amdgcn"]
+    assert "global_store_b128" in isa, "Expected vectorized global_store_b128 epilogue stores"
+    max_bar = 2 if head_dim == 256 else 0
+    assert isa.count("s_barrier_wait") <= max_bar, (
+        f"Expected <={max_bar} s_barrier_wait for D={head_dim}, got {isa.count('s_barrier_wait')}"
+    )
+    assert isa.count("s_and_saveexec_b32") <= 4, (
+        f"Expected branchless hot-loop loads (<=4 s_and_saveexec_b32), "
+        f"got {isa.count('s_and_saveexec_b32')}"
+    )
 
 
 @pytest.mark.parametrize("head_dim", [128, 256])

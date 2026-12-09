@@ -81,6 +81,20 @@ _CVT_SCALE_CON = gl.constexpr(
     tuple(",".join(f"={{v{b + i}}}" for i in range(8)) + ",0,1,2,3,4,5,6,7,v" for b in (0, 8))
 )
 
+# In-place int32 add into pinned v[0:7] / v[8:15] for 2-warp Split-D QK partial merge.
+_ADD_QK8_ASM = gl.constexpr(
+    tuple(
+        "\n\t".join(f"v_add_nc_u32 v{b + i}, v{b + i}, ${16 + i};" for i in range(8))
+        for b in (0, 8)
+    )
+)
+_ADD_QK8_CON = gl.constexpr(
+    tuple(
+        ",".join(f"={{v{b + i}}}" for i in range(8)) + ",0,1,2,3,4,5,6,7,v,v,v,v,v,v,v,v"
+        for b in (0, 8)
+    )
+)
+
 
 # ---------------------------------------------------------------------------
 # Bit-Packing, Barriers, and LDS Load/Store Primitives
@@ -141,6 +155,18 @@ def _barrier_signal():
 def _barrier_wait():
     """Split-phase RDNA4 workgroup barrier wait."""
     gl.inline_asm("s_barrier_wait -1;", (), [], (), is_pure=False)
+
+
+@gluon.jit
+def _wait_dscnt_2u64(a, b, CNT: gl.constexpr = 0):
+    return gl.inline_asm_elementwise(
+        f"s_wait_dscnt 0x{CNT:x};",
+        "=v,=v,0,1",
+        [a, b],
+        dtype=(gl.uint64, gl.uint64),
+        is_pure=False,
+        pack=1,
+    )
 
 
 @gluon.jit
@@ -427,38 +453,63 @@ def _load_overlap_circular(
     word_off,
     half,
     IS_LAST: gl.constexpr,
-    HALF1_ONLY: gl.constexpr,
     LAST_LANE_MASK=None,
 ):
     """Load the trailing overlap bitstream word, wrapping to word 0 on the final slice."""
     if not IS_LAST:
-        out = (
-            gl.load(tok_bs_ptr + word_off, mask=half == 1, other=0)
-            if HALF1_ONLY
-            else gl.load(tok_bs_ptr + word_off)
-        )
-    elif LAST_LANE_MASK is None:
-        if HALF1_ONLY:
-            out = gl.load(tok_bs_ptr, mask=half == 1, other=0)
-        else:
-            out = gl.load(tok_bs_ptr + gl.where(half == 1, 0, word_off))
-    else:
-        wrap_off = gl.where((half == 1) & LAST_LANE_MASK, 0, word_off)
-        out = (
-            gl.load(tok_bs_ptr + wrap_off, mask=half == 1, other=0)
-            if HALF1_ONLY
-            else gl.load(tok_bs_ptr + wrap_off)
-        )
-    return out
+        return gl.load(tok_bs_ptr + word_off)
+    wrap_cond = (half == 1) if LAST_LANE_MASK is None else ((half == 1) & LAST_LANE_MASK)
+    return gl.load(tok_bs_ptr + gl.where(wrap_cond, 0, word_off))
 
 
 @gluon.jit
-def _load_decode_16elems_tokmajor(
+def _load_raw_16elems_tokmajor(
     tok_bs_ptr,
     half,
-    half_u,
     k_pair,
     IS_LAST: gl.constexpr,
+    K: gl.constexpr,
+    LAST_LANE_MASK=None,
+):
+    """Issue raw bitstream loads for 16 elements without decoding (enables batched MLP)."""
+    if K == 2:
+        wb = k_pair * 2 + half
+        r0 = gl.load(tok_bs_ptr + wb)
+        r1 = _load_overlap_circular(tok_bs_ptr, wb + 1, half, IS_LAST, LAST_LANE_MASK)
+        return r0, r1, r0, r0
+    elif K == 3:
+        wb = k_pair * 3 + half
+        r0 = gl.load(tok_bs_ptr + wb)
+        r1 = gl.load(tok_bs_ptr + wb + 1)
+        r2 = _load_overlap_circular(tok_bs_ptr, wb + 2, half, IS_LAST, LAST_LANE_MASK)
+        return r0, r1, r2, r0
+    elif K == 4:
+        wb = k_pair * 4 + half * 2
+        r0 = gl.load(tok_bs_ptr + wb)
+        r1 = gl.load(tok_bs_ptr + wb + 1)
+        r2 = _load_overlap_circular(tok_bs_ptr, wb + 2, half, IS_LAST, LAST_LANE_MASK)
+        return r0, r1, r2, r0
+    elif K == 5:
+        wb = k_pair * 5 + half * 2
+        r0 = gl.load(tok_bs_ptr + wb)
+        r1 = gl.load(tok_bs_ptr + wb + 1)
+        r2 = gl.load(tok_bs_ptr + wb + 2)
+        r3 = _load_overlap_circular(tok_bs_ptr, wb + 3, half, IS_LAST, LAST_LANE_MASK)
+        return r0, r1, r2, r3
+    else:
+        wb = k_pair * 6 + half * 3
+        r0 = gl.load(tok_bs_ptr + wb)
+        r1 = gl.load(tok_bs_ptr + wb + 1)
+        r2 = gl.load(tok_bs_ptr + wb + 2)
+        r3 = _load_overlap_circular(tok_bs_ptr, wb + 3, half, IS_LAST, LAST_LANE_MASK)
+        return r0, r1, r2, r3
+
+
+@gluon.jit
+def _decode_raw_16elems_tokmajor(
+    raw,
+    half,
+    half_u,
     K: gl.constexpr,
     L: gl.constexpr,
     s_mask,
@@ -467,23 +518,16 @@ def _load_decode_16elems_tokmajor(
     s_m32002,
     s_p0,
     s_p1,
-    LAST_LANE_MASK=None,
 ):
-    """Load & decode 16 consecutive int8 weights from token-major [page, h_kv, tok, WPB]."""
+    """Decode pre-loaded raw bitstream words into 4 packed int8x4 uint32 words."""
+    r0, r1, r2, r3 = raw
     if K == 2:
-        wb = k_pair * 2 + half
-        r0 = gl.load(tok_bs_ptr + wb)
-        r1 = _load_overlap_circular(tok_bs_ptr, wb + 1, half, IS_LAST, False, LAST_LANE_MASK)
         p0, p1 = _decode_8w_from_win(r0, 2, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
         p2, p3 = _decode_8w_from_win(
             _alignbit(r1, r0, 16), 2, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
         )
         return p0, p1, p2, p3
     elif K == 3:
-        wb = k_pair * 3 + half
-        r0 = gl.load(tok_bs_ptr + wb)
-        r1 = gl.load(tok_bs_ptr + wb + 1)
-        r2 = _load_overlap_circular(tok_bs_ptr, wb + 2, half, IS_LAST, True, LAST_LANE_MASK)
         sh0 = half_u << 4
         win0 = _alignbit(r1, r0, sh0)
         win1 = _alignbit(gl.where(half == 0, r1, r2), gl.where(half == 0, r0, r1), 24 - sh0)
@@ -491,17 +535,8 @@ def _load_decode_16elems_tokmajor(
         p2, p3 = _decode_8w_from_win(win1, 3, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
         return p0, p1, p2, p3
     elif K == 4:
-        wb = k_pair * 4 + half * 2
-        r0 = gl.load(tok_bs_ptr + wb)
-        r1 = gl.load(tok_bs_ptr + wb + 1)
-        r2 = _load_overlap_circular(tok_bs_ptr, wb + 2, half, IS_LAST, False, LAST_LANE_MASK)
         return _decode_k4_16_dot4(r0, r1, r2, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
     elif K == 5:
-        wb = k_pair * 5 + half * 2
-        r0 = gl.load(tok_bs_ptr + wb)
-        r1 = gl.load(tok_bs_ptr + wb + 1)
-        r2 = gl.load(tok_bs_ptr + wb + 2)
-        r3 = _load_overlap_circular(tok_bs_ptr, wb + 3, half, IS_LAST, True, LAST_LANE_MASK)
         sh0 = half_u << 4
         return (
             _decode_4w_from_win(
@@ -534,11 +569,6 @@ def _load_decode_16elems_tokmajor(
             ),
         )
     else:
-        wb = k_pair * 6 + half * 3
-        r0 = gl.load(tok_bs_ptr + wb)
-        r1 = gl.load(tok_bs_ptr + wb + 1)
-        r2 = gl.load(tok_bs_ptr + wb + 2)
-        r3 = _load_overlap_circular(tok_bs_ptr, wb + 3, half, IS_LAST, False, LAST_LANE_MASK)
         return (
             _decode_4w_from_win(r0, 6, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1),
             _decode_4w_from_win(
@@ -551,6 +581,30 @@ def _load_decode_16elems_tokmajor(
                 _alignbit(r3, r2, 8), 6, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
             ),
         )
+
+
+@gluon.jit
+def _load_decode_16elems_tokmajor(
+    tok_bs_ptr,
+    half,
+    half_u,
+    k_pair,
+    IS_LAST: gl.constexpr,
+    K: gl.constexpr,
+    L: gl.constexpr,
+    s_mask,
+    s_mul,
+    s_3f,
+    s_m32002,
+    s_p0,
+    s_p1,
+    LAST_LANE_MASK=None,
+):
+    """Load & decode 16 consecutive int8 weights from token-major [page, h_kv, tok, WPB]."""
+    raw = _load_raw_16elems_tokmajor(tok_bs_ptr, half, k_pair, IS_LAST, K, LAST_LANE_MASK)
+    return _decode_raw_16elems_tokmajor(
+        raw, half, half_u, K, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+    )
 
 
 @gluon.jit
@@ -601,6 +655,50 @@ def _transpose_4x4_inreg_single(p0, p1, p2, p3, sel_tr1, sel_tr2):
     o0, o1, o2, o3 = _wait_perm4(t0, t1, t2, t3, p0, p1, p2, p3, sel_tr1, 0)
     t0, t1, t2, t3 = _swizzle4_nowait(o0, o1, o2, o3, "0x081f")
     return _wait_perm4(t0, t1, t2, t3, o0, o1, o2, o3, sel_tr2, 0)
+
+
+@gluon.jit
+def _transpose_4x4_inreg_pair(va0, va1, va2, va3, vb0, vb1, vb2, vb3, sel_tr1, sel_tr2):
+    """Interleaved 4x4 in-register transpose of two 16-dim V slices (halves ds_swizzle waits)."""
+    ta0, ta1, ta2, ta3 = _swizzle4_nowait(va0, va1, va2, va3, "0x041f")
+    tb0, tb1, tb2, tb3 = _swizzle4_nowait(vb0, vb1, vb2, vb3, "0x041f")
+    va0, va1, va2, va3 = _wait_perm4(ta0, ta1, ta2, ta3, va0, va1, va2, va3, sel_tr1, 4)
+    ta0, ta1, ta2, ta3 = _swizzle4_nowait(va0, va1, va2, va3, "0x081f")
+    vb0, vb1, vb2, vb3 = _wait_perm4(tb0, tb1, tb2, tb3, vb0, vb1, vb2, vb3, sel_tr1, 4)
+    tb0, tb1, tb2, tb3 = _swizzle4_nowait(vb0, vb1, vb2, vb3, "0x081f")
+    va0, va1, va2, va3 = _wait_perm4(ta0, ta1, ta2, ta3, va0, va1, va2, va3, sel_tr2, 4)
+    vb0, vb1, vb2, vb3 = _wait_perm4(tb0, tb1, tb2, tb3, vb0, vb1, vb2, vb3, sel_tr2, 0)
+    return va0, va1, va2, va3, vb0, vb1, vb2, vb3
+
+
+@gluon.jit
+def _add_qk8_pinned(qk, o01, o23, o45, o67, bank: gl.constexpr):
+    """Add 8 int32 QK partials unpacked from 4 u64s in-place into pinned v[0:7] or v[8:15]."""
+    return gl.inline_asm_elementwise(
+        _ADD_QK8_ASM[bank],
+        _ADD_QK8_CON[bank],
+        [
+            qk[0],
+            qk[1],
+            qk[2],
+            qk[3],
+            qk[4],
+            qk[5],
+            qk[6],
+            qk[7],
+            o01.to(gl.uint32),
+            (o01 >> 32).to(gl.uint32),
+            o23.to(gl.uint32),
+            (o23 >> 32).to(gl.uint32),
+            o45.to(gl.uint32),
+            (o45 >> 32).to(gl.uint32),
+            o67.to(gl.uint32),
+            (o67 >> 32).to(gl.uint32),
+        ],
+        dtype=(gl.int32,) * 8,
+        is_pure=False,
+        pack=1,
+    )
 
 
 @gluon.jit
@@ -981,6 +1079,7 @@ def _compute_dense_window_tile_bounds(
     HAS_TAIL_LEN: gl.constexpr,
     HAS_WIN_LEFT: gl.constexpr,
     HAS_WIN_RIGHT: gl.constexpr,
+    TILE_TOK: gl.constexpr = 64,
 ):
     """Compute ``(t_start, t_end, k_lo_clamped, k_hi_clamped)`` for dense window clipping."""
     if not HAS_WINDOW:
@@ -1021,10 +1120,10 @@ def _compute_dense_window_tile_bounds(
         if HAS_WIN_RIGHT
         else frozen_tokens
     )
-    vis_t_start = gl.minimum(total_tiles.to(gl.int64), k_min // 64).to(gl.int32)
+    vis_t_start = gl.minimum(total_tiles.to(gl.int64), k_min // TILE_TOK).to(gl.int32)
     vis_t_end = gl.maximum(
         vis_t_start,
-        gl.minimum(total_tiles.to(gl.int64), (k_max_excl + 63) // 64).to(gl.int32),
+        gl.minimum(total_tiles.to(gl.int64), (k_max_excl + TILE_TOK - 1) // TILE_TOK).to(gl.int32),
     )
     vis_tiles = vis_t_end - vis_t_start
     tiles_per_split = (vis_tiles + split_k - 1) // split_k
@@ -1072,15 +1171,15 @@ def _resolve_tile_tokens_rdna4(
     LOG2_PT: gl.constexpr,
     LOG2_B4: gl.constexpr,
     BLKS4_PER_PAGE: gl.constexpr,
+    TILE_TOK: gl.constexpr = 64,
 ):
-    """Resolve compact int32 ``(tok_valid, page_id, tok_in_page, raw_um)`` for one 64-tok tile."""
+    """Resolve compact int32 ``(tok_valid, page_id, tok_in_page, raw_um)`` for one tile."""
+    TILE_BLKS4: gl.constexpr = TILE_TOK // 4
     raw_um = gl.zeros(lane16.shape, gl.uint32, lane16.type.layout)
     if IS_SPARSE_BLK4:
-        blk4_slot = tile_idx * 16 + w_tok * 4 + (lane16 >> 2)
+        blk4_slot = tile_idx * TILE_BLKS4 + w_tok * 4 + (lane16 >> 2)
         in_blks = blk4_slot < active_items
-        raw_blk4 = gl.load(
-            bt_row + gl.where(in_blks, blk4_slot, 0).to(gl.int64), mask=in_blks, other=-1
-        ).to(gl.int32)
+        raw_blk4 = gl.load(bt_row + gl.where(in_blks, blk4_slot, 0).to(gl.int64)).to(gl.int32)
         blk_ok = in_blks & (raw_blk4 >= 0)
         blk_nn = gl.where(blk_ok, raw_blk4, 0)
         tok_in_blk4 = lane16 & 3
@@ -1099,17 +1198,17 @@ def _resolve_tile_tokens_rdna4(
                 if MASK_WORDS == 2
                 else (blk4_slot * 4 + tok_in_blk4)
             )
-            raw_um = gl.load(
-                um_row + gl.where(in_blks, um_word_idx, 0).to(gl.int64), mask=in_blks, other=0
-            ).to(gl.uint32)
+            raw_um = gl.where(
+                in_blks,
+                gl.load(um_row + gl.where(in_blks, um_word_idx, 0).to(gl.int64)).to(gl.uint32),
+                0,
+            )
         logical_p = blk_nn if LOG2_B4 == 0 else (blk_nn >> LOG2_B4)
         if HAS_PAGE_TABLE:
             lp_ok = blk_ok & (logical_p < max_pages)
-            raw_page = gl.load(
-                pt_row + gl.where(lp_ok, logical_p, 0).to(gl.int64) * pt_sp,
-                mask=lp_ok,
-                other=-1,
-            ).to(gl.int32)
+            raw_page = gl.load(pt_row + gl.where(lp_ok, logical_p, 0).to(gl.int64) * pt_sp).to(
+                gl.int32
+            )
             tok_valid = lp_ok & (raw_page >= 0) & (raw_page < num_pool_pages)
         else:
             raw_page = logical_p
@@ -1123,13 +1222,11 @@ def _resolve_tile_tokens_rdna4(
             0,
         )
     else:
-        tok_abs = tile_idx * 64 + w_tok * 16 + lane16
+        tok_abs = tile_idx * TILE_TOK + w_tok * 16 + lane16
         in_seq = tok_abs < active_items
         logical_p = gl.where(in_seq, tok_abs >> LOG2_PT, 0)
         if HAS_PAGE_TABLE:
-            raw_page = gl.load(pt_row + logical_p.to(gl.int64) * pt_sp, mask=in_seq, other=-1).to(
-                gl.int32
-            )
+            raw_page = gl.load(pt_row + logical_p.to(gl.int64) * pt_sp).to(gl.int32)
             tok_valid = in_seq & (raw_page >= 0) & (raw_page < num_pool_pages)
             page_id = gl.where(tok_valid, raw_page, 0)
         else:
