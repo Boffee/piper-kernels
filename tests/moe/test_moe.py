@@ -13247,3 +13247,274 @@ def test_gpu_rdna4_trellis_batched_multiwarp_parity_and_edges() -> None:
         )
 
     _assert_rdna4_batched_edges_compile_and_graph(device)
+
+
+def _repack_moe_fixture_with_gap(
+    w_base: _MoEFixture,
+    *,
+    gap_bytes: int,
+    block_size: int,
+    dtype: torch.dtype,
+) -> tuple[_MoEFixture, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Repack both MoE Trellis projections with ``gap_bytes`` padding between slots."""
+    assert w_base.gate_up_slot_offsets is not None
+    assert w_base.down_slot_offsets is not None
+    assert w_base.gate_up_row_offsets is not None
+    assert w_base.down_row_offsets is not None
+    assert w_base.gate_up_block_scales is not None
+    assert w_base.down_block_scales is not None
+    assert w_base.gate_up_scale is not None
+    assert w_base.down_scale is not None
+    up_q, up_off = _repack_trellis_with_gap(
+        w_base.gate_up_qdata,
+        w_base.gate_up_row_offsets,
+        w_base.gate_up_slot_offsets,
+        w_base.gate_up_block_scales.shape[2],
+        gap_bytes=gap_bytes,
+    )
+    dn_q, dn_off = _repack_trellis_with_gap(
+        w_base.down_qdata,
+        w_base.down_row_offsets,
+        w_base.down_slot_offsets,
+        w_base.down_block_scales.shape[2],
+        gap_bytes=gap_bytes,
+    )
+    repacked = replace(
+        w_base,
+        gate_up=ConvRotTrellisTensor.from_quantized(
+            up_q,
+            w_base.gate_up_block_scales,
+            w_base.gate_up_scale,
+            w_base.gate_up_row_offsets,
+            block_size=block_size,
+            group_size=64,
+            logical_dtype=dtype,
+            slot_offsets=up_off,
+        ),
+        down=ConvRotTrellisTensor.from_quantized(
+            dn_q,
+            w_base.down_block_scales,
+            w_base.down_scale,
+            w_base.down_row_offsets,
+            block_size=block_size,
+            group_size=64,
+            logical_dtype=dtype,
+            slot_offsets=dn_off,
+        ),
+    )
+    return repacked, up_q, up_off, dn_q, dn_off
+
+
+def _assert_rdna4_bs256_invalid_slot_offsets_zeroed(
+    w_gap8: _MoEFixture,
+    up_q8: torch.Tensor,
+    up_off8: torch.Tensor,
+    dn_q8: torch.Tensor,
+    dn_off8: torch.Tensor,
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> None:
+    """Verify invalid live GPU bs=256 slot_offsets zero the bad slot across all AMD kernels."""
+    assert w_gap8.gate_up_block_scales is not None
+    assert w_gap8.down_block_scales is not None
+    assert w_gap8.gate_up_scale is not None
+    assert w_gap8.down_scale is not None
+    assert w_gap8.gate_up_row_offsets is not None
+    assert w_gap8.down_row_offsets is not None
+
+    def _with_offsets(
+        up_q: torch.Tensor, up_so: torch.Tensor, dn_q: torch.Tensor, dn_so: torch.Tensor
+    ) -> _MoEFixture:
+        return replace(
+            w_gap8,
+            gate_up=ConvRotTrellisTensor.from_quantized(
+                up_q,
+                w_gap8.gate_up_block_scales,
+                w_gap8.gate_up_scale,
+                w_gap8.gate_up_row_offsets,
+                block_size=256,
+                group_size=64,
+                logical_dtype=dtype,
+                slot_offsets=up_so,
+            ),
+            down=ConvRotTrellisTensor.from_quantized(
+                dn_q,
+                w_gap8.down_block_scales,
+                w_gap8.down_scale,
+                w_gap8.down_row_offsets,
+                block_size=256,
+                group_size=64,
+                logical_dtype=dtype,
+                slot_offsets=dn_so,
+            ),
+        )
+
+    slot_map_miss = torch.arange(8, device=device, dtype=torch.int64)
+    slot_map_miss[1] = -1
+    w_4b_fb = _with_offsets(
+        _shift_qdata_by_4b(up_q8), up_off8.clone(), _shift_qdata_by_4b(dn_q8), dn_off8.clone()
+    )
+    assert w_4b_fb.gate_up_slot_offsets is not None
+    assert w_4b_fb.down_slot_offsets is not None
+
+    x1 = torch.randn((1, 1024), device=device, dtype=dtype) * 0.25
+    x4 = torch.randn((4, 1024), device=device, dtype=dtype) * 0.25
+    ids_m1_k6 = torch.tensor([[0, 2, 3, 4, 5, 1]], device=device, dtype=torch.int64)
+    ids_m1_k5 = torch.tensor([[0, 2, 3, 4, 1]], device=device, dtype=torch.int64)
+    ids_m1_k4 = torch.tensor([[0, 1, 2, 3]], device=device, dtype=torch.int64)
+    ids_m1_k2 = torch.tensor([[0, 1]], device=device, dtype=torch.int64)
+    ids_m4_k2 = torch.tensor([[0, 1], [2, 1], [1, 3], [0, 2]], device=device, dtype=torch.int64)
+    wts_k6 = torch.full((1, 6), 1.0 / 6.0, device=device, dtype=dtype)
+    wts_k5 = torch.full((1, 5), 0.2, device=device, dtype=dtype)
+    wts_k4 = torch.full((1, 4), 0.25, device=device, dtype=dtype)
+    wts_k2 = torch.full((1, 2), 0.5, device=device, dtype=dtype)
+    wts_m4 = torch.full((4, 2), 0.5, device=device, dtype=dtype)
+
+    ref_m1_k6 = _call_moe(x1, w_gap8, ids_m1_k6, wts_k6, expert_to_slot=slot_map_miss)
+    ref_m1_k5 = _call_moe(x1, w_gap8, ids_m1_k5, wts_k5, expert_to_slot=slot_map_miss)
+    ref_m1_k4 = _call_moe(x1, w_gap8, ids_m1_k4, wts_k4, expert_to_slot=slot_map_miss)
+    ref_m1_k2 = _call_moe(x1, w_gap8, ids_m1_k2, wts_k2, expert_to_slot=slot_map_miss)
+    ref_m4 = _call_moe(x4, w_gap8, ids_m4_k2, wts_m4, expert_to_slot=slot_map_miss)
+
+    for mutate_down in (False, True):
+        target_numel = dn_q8.numel() if mutate_down else up_q8.numel()
+        bad_vals = (
+            ("misaligned_4b", 4),
+            ("oob_tail", target_numel - 4),
+            ("oob_far", target_numel + 64),
+            ("negative", -8),
+        )
+        for bad_kind, bad_val in bad_vals:
+            up_so = up_off8.clone()
+            dn_so = dn_off8.clone()
+            (dn_so if mutate_down else up_so)[1] = bad_val
+            w_bad = _with_offsets(up_q8, up_so, dn_q8, dn_so)
+            assert torch.equal(_call_moe(x1, w_bad, ids_m1_k6, wts_k6), ref_m1_k6)
+            assert torch.equal(_call_moe(x1, w_bad, ids_m1_k5, wts_k5), ref_m1_k5)
+            assert torch.equal(_call_moe(x1, w_bad, ids_m1_k4, wts_k4), ref_m1_k4)
+            assert torch.equal(_call_moe(x1, w_bad, ids_m1_k2, wts_k2), ref_m1_k2)
+            assert torch.equal(_call_moe(x4, w_bad, ids_m4_k2, wts_m4), ref_m4)
+
+            if bad_kind in ("misaligned_4b", "oob_tail"):
+                w_4b_fb.gate_up_slot_offsets.copy_(up_so)
+                w_4b_fb.down_slot_offsets.copy_(dn_so)
+                out_fb, launches_fb = _record_triton_launches(
+                    lambda: _call_moe(x4, w_4b_fb, ids_m4_k2, wts_m4)
+                )
+                assert launches_fb.count("trellis_moe_int8_dot4_gemv_kernel") == 2
+                assert torch.equal(out_fb, ref_m4)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not (_TRELLIS_MOE_GPU_AVAILABLE and _is_rdna4_gpu()),
+    reason="requires AMD RDNA4 ROCm GPU",
+)
+def test_gpu_rdna4_trellis_slot_offsets_align_and_bounds_guards() -> None:
+    """Verify RDNA4 Trellis MoE 8B/4B slot_offsets alignment and buffer-length bounds guards."""
+    torch.manual_seed(12401)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+
+    # 1. 8B-aligned (non-16B) slot_offsets work bit-exact on bs=256 M=1 and M=4.
+    w_base = _make_trellis_moe_weights(
+        8,
+        1024,
+        512,
+        group_size=64,
+        activation_fn="swiglu",
+        dtype=dtype,
+        device=device,
+        seed=12402,
+        up_block_size=256,
+        down_block_size=256,
+        code_bits=6.0,
+    )
+    w_gap8, up_q8, up_off8, dn_q8, dn_off8 = _repack_moe_fixture_with_gap(
+        w_base, gap_bytes=8, block_size=256, dtype=dtype
+    )
+    assert int(up_off8[1].item()) % 16 == 8
+    assert int(dn_off8[1].item()) % 16 == 8
+    w_gap8_i8 = _decode_trellis_moe_weights_to_int8(w_gap8)
+    valid_cases = (
+        (
+            1,
+            5,
+            (
+                "trellis_moe_int8_dot4_up_swiglu_kernel",
+                "trellis_moe_int8_dot4_down_fused_coop_kernel",
+            ),
+        ),
+        (
+            1,
+            2,
+            (
+                "trellis_moe_int8_dot4_up_swiglu_kernel",
+                "trellis_moe_int8_dot4_down_fused_kernel",
+            ),
+        ),
+        (4, 4, ("trellis_moe_int8_batched_kernel",)),
+    )
+    for rows, top_k, exp_kernels in valid_cases:
+        x = torch.randn((rows, 1024), device=device, dtype=dtype) * 0.25
+        ids = torch.arange(rows * top_k, device=device, dtype=torch.int64).view(rows, top_k) % 8
+        wts = torch.softmax(torch.randn((rows, top_k), device=device), dim=-1).to(dtype)
+        actual, launches = _record_triton_launches(
+            lambda x=x, ids=ids, wts=wts: _call_moe(x, w_gap8, ids, wts)
+        )
+        for kname in exp_kernels:
+            assert kname in launches
+        expected_i8 = _call_moe(x, w_gap8_i8, ids, wts)
+        if top_k < 4 or rows > 1:
+            assert torch.equal(actual, expected_i8)
+        else:
+            _assert_matches_reference(
+                actual,
+                _reference_for_weights(x, w_gap8_i8, ids, wts),
+                weight_format="convrot_trellis",
+                dtype=dtype,
+            )
+
+    # 2. Live-mutated invalid bs=256 slot_offsets safely zero the bad slot across all AMD kernels.
+    _assert_rdna4_bs256_invalid_slot_offsets_zeroed(
+        w_gap8, up_q8, up_off8, dn_q8, dn_off8, dtype=dtype, device=device
+    )
+
+    # 3. bs=128 keeps 4B slot_offsets valid (gap=4) while guarding OOB / non-4B offsets.
+    w_128 = _make_trellis_moe_weights(
+        6,
+        512,
+        256,
+        group_size=64,
+        activation_fn="swiglu",
+        dtype=dtype,
+        device=device,
+        seed=12403,
+        up_block_size=128,
+        down_block_size=128,
+        code_bits=4.0,
+    )
+    w_128_g4, _, up_off4, dn_q4, dn_off4 = _repack_moe_fixture_with_gap(
+        w_128, gap_bytes=4, block_size=128, dtype=dtype
+    )
+    assert int(up_off4[1].item()) % 8 == 4
+    assert int(dn_off4[1].item()) % 8 == 4
+    w_128_i8 = _decode_trellis_moe_weights_to_int8(w_128_g4)
+    x_128 = torch.randn((4, 512), device=device, dtype=dtype) * 0.25
+    ids_128 = torch.tensor([[0, 1], [1, 2], [2, 3], [0, 3]], device=device, dtype=torch.int64)
+    wts_128 = torch.full((4, 2), 0.5, device=device, dtype=dtype)
+    actual_128, launches_128 = _record_triton_launches(
+        lambda: _call_moe(x_128, w_128_g4, ids_128, wts_128)
+    )
+    assert launches_128.count("trellis_moe_int8_batched_kernel") == 2
+    assert torch.equal(actual_128, _call_moe(x_128, w_128_i8, ids_128, wts_128))
+
+    slot_map_128 = torch.arange(6, device=device, dtype=torch.int64)
+    slot_map_128[1] = -1
+    ref_128_miss = _call_moe(x_128, w_128_g4, ids_128, wts_128, expert_to_slot=slot_map_128)
+    assert w_128_g4.down_slot_offsets is not None
+    for bad_val in (2, dn_q4.numel(), -4):
+        w_128_g4.down_slot_offsets[1] = bad_val
+        assert torch.equal(_call_moe(x_128, w_128_g4, ids_128, wts_128), ref_128_miss)
+    torch.cuda.synchronize()

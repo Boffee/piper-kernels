@@ -568,7 +568,6 @@ def _compile_trellis_w8a8_decode_amd(
     assert isinstance(decode_plan.up_schedule, _amd_policy.Rdna4MoeInt8GemvSchedule)
     assert isinstance(decode_plan.down_schedule, _amd_policy.Rdna4MoeInt8GemvSchedule)
     batched = decode_plan.batched
-    amd_bucket_bm = decode_plan.bucket_block_m if batched else 1
     compiled: dict[str, triton.compiler.CompiledKernel] = {}
     if decode_plan.use_fused_up_swiglu and (not cfg.is_splitk):
         compiled["trellis_int8_gemv_up_swiglu"] = _amd_gemv_int8.compile_moe_int8_up_swiglu(
@@ -591,7 +590,6 @@ def _compile_trellis_w8a8_decode_amd(
             is_splitk=cfg.is_splitk,
             write_raw_int32=cfg.is_splitk,
             blocks_per_row=cfg.hidden_size // cfg.block_size,
-            bucket_block_m=amd_bucket_bm,
             compile_fn=cfg.compile_fn,
         )
     if decode_plan.use_fused_down and (not cfg.is_splitk):
@@ -634,7 +632,6 @@ def _compile_trellis_w8a8_decode_amd(
             is_splitk=cfg.is_splitk,
             write_raw_int32=True,
             blocks_per_row=cfg.intermediate_size // cfg.block_size,
-            bucket_block_m=amd_bucket_bm,
             compile_fn=cfg.compile_fn,
         )
     return compiled
