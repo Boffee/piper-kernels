@@ -1966,8 +1966,8 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
 
 @pytest.mark.parametrize(
     ("total_rows", "hidden_dim"),
-    [(16, 2048), (16, 2560), (32, 2048)],
-    ids=["m16-h2048", "m16-h2560", "m32-h2048"],
+    [(16, 2048), (16, 2560), (16, 4096), (32, 2048), (32, 2560)],
+    ids=["m16-h2048", "m16-h2560", "m16-h4096", "m32-h2048", "m32-h2560"],
 )
 @pytest.mark.parametrize(
     "target",
@@ -2347,6 +2347,70 @@ def test_hc_prepare_int8_policy_schedules() -> None:
                 assert (hidden_dim // sched.down_block_k) % (sched.split_k // 4) == 0
 
 
+def test_hc_prepare_int8_sm8x_policy_schedules() -> None:
+    """Verify SM8x one-shot K=256 TC schedule rules across SM counts, dynamic compile, and M."""
+    sm86 = AcceleratorTarget(backend="cuda", architecture="sm86")
+    sm89 = AcceleratorTarget(backend="cuda", architecture="sm89")
+    for sms in (0, 58, 80, 128):
+        tc_sm89_m16 = hc_triton.select_hc_prepare_int8_tc_schedule(
+            sm89, num_sms=sms, total_rows=16, num_streams=4, hidden_dim=2048, rank=256, n_down=260
+        )
+        assert (
+            tc_sm89_m16.block_m,
+            tc_sm89_m16.down_block_n,
+            tc_sm89_m16.down_block_k,
+            tc_sm89_m16.split_k,
+            tc_sm89_m16.down_num_warps,
+            tc_sm89_m16.use_pdl,
+        ) == (16, 32, 256, 32, 4, False)
+
+    tc_sm89_h2560_m16 = hc_triton.select_hc_prepare_int8_tc_schedule(
+        sm89, num_sms=58, total_rows=4, num_streams=4, hidden_dim=2560, rank=256, n_down=260
+    )
+    assert (
+        tc_sm89_h2560_m16.down_block_n,
+        tc_sm89_h2560_m16.down_block_k,
+        tc_sm89_h2560_m16.split_k,
+    ) == (32, 256, 40)
+
+    # Multi-step K=256 (H=4096) keeps block_n=16 so SM80 stays 0B spills.
+    tc_sm86_h4096_m16 = hc_triton.select_hc_prepare_int8_tc_schedule(
+        sm86, num_sms=80, total_rows=16, num_streams=4, hidden_dim=4096, rank=256, n_down=260
+    )
+    assert (tc_sm86_h4096_m16.down_block_n, tc_sm86_h4096_m16.down_block_k) == (16, 256)
+
+    tc_sm89_m32 = hc_triton.select_hc_prepare_int8_tc_schedule(
+        sm89, num_sms=58, total_rows=32, num_streams=4, hidden_dim=2048, rank=256, n_down=260
+    )
+    assert (
+        tc_sm89_m32.block_m,
+        tc_sm89_m32.down_block_n,
+        tc_sm89_m32.down_block_k,
+        tc_sm89_m32.split_k,
+    ) == (32, 16, 256, 32)
+
+    # Multi-tile prefill (M=64) keeps block_k=128 on SM8x to avoid excessive partials traffic.
+    tc_sm89_m64 = hc_triton.select_hc_prepare_int8_tc_schedule(
+        sm89, num_sms=58, total_rows=64, num_streams=4, hidden_dim=2048, rank=256, n_down=260
+    )
+    assert (
+        tc_sm89_m64.block_m,
+        tc_sm89_m64.down_block_n,
+        tc_sm89_m64.down_block_k,
+    ) == (32, 16, 128)
+
+    # Non-32-aligned ranks (e.g. group_size=16, rank=144) keep block_n=16 so dense-inject tiles
+    # never straddle the rank boundary.
+    tc_sm89_r144 = hc_triton.select_hc_prepare_int8_tc_schedule(
+        sm89, num_sms=58, total_rows=4, num_streams=4, hidden_dim=2048, rank=144, n_down=148
+    )
+    assert (
+        tc_sm89_r144.down_block_n,
+        tc_sm89_r144.down_block_k,
+        tc_sm89_r144.split_k,
+    ) == (16, 256, 32)
+
+
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(
     (
@@ -2413,6 +2477,18 @@ def test_hc_prepare_int8_policy_schedules() -> None:
         pytest.param(1, 4, 256, 64, torch.float32, (64, 64), "dense", True, "silu", id="m1-fp32"),
         pytest.param(
             4, 4, 2048, 256, torch.bfloat16, (64, 64), "dense", True, "silu", id="qwen4-m4-tc"
+        ),
+        pytest.param(
+            4,
+            4,
+            2048,
+            144,
+            torch.bfloat16,
+            (256, 16),
+            "dense",
+            True,
+            "silu",
+            id="m4-h2048-rank144-dense-inj",
         ),
         pytest.param(
             32, 4, 512, 128, torch.float16, (64, 64), "int8", True, "silu", id="m32-fp16-qinj"
