@@ -22,7 +22,12 @@ from .common import (
     _stage3_find_exact_thresholds,
     _stream_fallback_cdf_sample,
 )
-from .pipeline import prepare_controls, prepare_penalty_state, run_vocab_pipeline
+from .pipeline import (
+    RADIX_BINS_CONST,
+    prepare_controls,
+    prepare_penalty_state,
+    run_vocab_pipeline,
+)
 
 
 @triton.jit
@@ -44,6 +49,7 @@ def _sample_stage5_fallback_kernel(
     pos_ptr,
     gmax_ptr,
     gsum_ptr,
+    fb_bounds_ptr,
     argmax_ptr,
     resolved_ptr,
     out_ids_ptr,
@@ -70,8 +76,9 @@ def _sample_stage5_fallback_kernel(
     penalty_state_mode: tl.constexpr,
     has_state_indices: tl.constexpr,
     block_v: tl.constexpr,
+    radix_bins: tl.constexpr,
 ):
-    """Guarded Stage 5: exact binary-search threshold & streaming CDF sample for unresolved rows."""
+    """Guarded Stage 5: exact radix/4-way threshold & streaming CDF sample for unresolved rows."""
     row = tl.program_id(0)
     row_i64 = row.to(tl.int64)
     if tl.load(resolved_ptr + row_i64) != 0:
@@ -128,6 +135,10 @@ def _sample_stage5_fallback_kernel(
         has_state_indices=has_state_indices,
     )
 
+    fb_b_base = row_i64 * 2
+    fb_lo_seed = tl.load(fb_bounds_ptr + fb_b_base + 0)
+    fb_hi_seed = tl.load(fb_bounds_ptr + fb_b_base + 1)
+
     tau_k_u, tie_quota_k, _sum_exp_k, tau_p_u, mass_gt_p, p_tau_p = _stage3_find_exact_thresholds(
         logits_row_ptr,
         bitmask_row_ptr,
@@ -138,6 +149,8 @@ def _sample_stage5_fallback_kernel(
         g_sum,
         top_k,
         top_p,
+        fb_lo_seed,
+        fb_hi_seed,
         slot_active,
         0,
         pres_pen,
@@ -148,6 +161,7 @@ def _sample_stage5_fallback_kernel(
         penalty_state_mode=penalty_state_mode,
         has_intra_round=False,
         block_v=block_v,
+        radix_bins=radix_bins,
     )
 
     chosen_id, chosen_prob = _stream_fallback_cdf_sample(
@@ -258,6 +272,7 @@ def launch_top_k_top_p_sample(
                 pos_ptr=ctrl.pos_t,
                 gmax_ptr=pipe.gmax_buf,
                 gsum_ptr=pipe.gsum_buf,
+                fb_bounds_ptr=pipe.fb_bounds_buf,
                 argmax_ptr=pipe.argmax_buf,
                 resolved_ptr=pipe.resolved_buf,
                 out_ids_ptr=pipe.out_ids,
@@ -268,6 +283,7 @@ def launch_top_k_top_p_sample(
                 seed_default=controls.seed,
                 pos_default=controls.pos,
                 block_v=pipe.sched.fallback_block_v,
+                radix_bins=RADIX_BINS_CONST,
                 num_warps=pipe.sched.fallback_warps,
                 **pipe.step_kwargs,
             )

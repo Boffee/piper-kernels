@@ -25,6 +25,7 @@ from ..policy import (
     HIST_BIN_SCALE,
     HIST_BINS,
     MAX_VOCAB_CHUNKS,
+    RADIX_BINS,
     SamplingSchedule,
     select_sampling_schedule,
 )
@@ -41,7 +42,7 @@ from .common import (
     _resolve_seq_len,
     _resolve_step_context,
     _sample_top64_ascending,
-    _select_compact_tau,
+    _select_compact_tau_and_brackets,
     _unpack_topk_keys,
 )
 
@@ -50,6 +51,7 @@ COMPACT_CAP_CONST = tl.constexpr(COMPACT_CAP)
 HIST_BINS_CONST = tl.constexpr(HIST_BINS)
 HIST_BIN_SCALE_CONST = tl.constexpr(HIST_BIN_SCALE)
 MAX_CHUNKS_CONST = tl.constexpr(MAX_VOCAB_CHUNKS)
+RADIX_BINS_CONST = tl.constexpr(RADIX_BINS)
 REDUCE_CHUNK_TILE_CONST = tl.constexpr(8)
 
 
@@ -150,6 +152,7 @@ class VocabPipelineResult:
     argmax_buf: torch.Tensor | None
     gmax_buf: torch.Tensor | None
     gsum_buf: torch.Tensor | None
+    fb_bounds_buf: torch.Tensor | None
     resolved_buf: torch.Tensor | None
     top_ids: torch.Tensor | None
     top_probs: torch.Tensor | None
@@ -354,9 +357,12 @@ def _vocab_stage1_reduce_kernel(
     chunk_arg_ptr,
     chunk_anchor_ptr,
     chunk_hist_ptr,
+    draft_tokens_ptr,
     valid_len_ptr,
     temp_ptr,
     topk_ptr,
+    topp_ptr,
+    minp_ptr,
     out_ids_ptr,
     out_probs_ptr,
     argmax_ptr,
@@ -365,14 +371,17 @@ def _vocab_stage1_reduce_kernel(
     gsum_ptr,
     cnt_ptr,
     tau_ptr,
-    need_k_ptr,
+    fb_bounds_ptr,
     resolved_ptr,
     num_draft,
     vocab_size,
     num_chunks,
+    stride_dt_b,
     ctrl_row_mask,
     temp_default,
     topk_default,
+    topp_default,
+    minp_default,
     is_verify: tl.constexpr,
     has_valid_len: tl.constexpr,
     need_stochastic: tl.constexpr,
@@ -460,6 +469,33 @@ def _vocab_stage1_reduce_kernel(
             tl.store(argmax_ptr + s_i64, top1_id)
 
     if need_stochastic:
+        top_k = _load_ctrl_i64(topk_ptr, b, ctrl_row_mask, 1, topk_default)
+        top_p = _load_ctrl_f32(topp_ptr, b, ctrl_row_mask, 2, topp_default)
+        min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
+        eff_k = tl.where((top_k <= 0) | (top_k >= vocab_size), vocab_size, top_k)
+
+        # 1-pass early exit: if top-1 alone provably meets top_p or eliminates all other tokens
+        # via min_p (or top_k == 1), skip Pass 2 compaction and Stage 4 completely.
+        top_p_one = (top_p < 1.0) & ((top_p <= 0.0) | (top_p * g_sum * (1.0 + 1e-5) <= 1.0))
+        min_p_one = (min_p > 0.0) & ((g_sum - 1.0) < (min_p * (1.0 - 1e-4) - 1e-5))
+        if (eff_k == 1) | top_p_one | min_p_one:
+            if is_verify:
+                if j < seq_len:
+                    dt = _load_draft_id_i32(draft_tokens_ptr + b_i64 * stride_dt_b, j, vocab_size)
+                    p_dt = tl.where(
+                        dt == top1_id, tl.cast(1.0, tl.float32), tl.cast(0.0, tl.float32)
+                    )
+                    tl.store(p_draft_ptr + b_i64 * num_draft + j, p_dt)
+                tl.store(tau_ptr + s_i64, tl.cast(float("inf"), tl.float32))
+                # resolved=3 signals a 1-hot distribution at argmax_ptr[s_i64].
+                tl.store(resolved_ptr + s_i64, tl.cast(3, tl.int32))
+            else:
+                tl.store(out_ids_ptr + s_i64, top1_id.to(tl.int64))
+                tl.store(out_probs_ptr + s_i64, tl.cast(1.0, tl.float32))
+                tl.store(tau_ptr + s_i64, tl.cast(float("inf"), tl.float32))
+                tl.store(resolved_ptr + s_i64, tl.cast(1, tl.int32))
+            return
+
         # Shift-merge per-chunk histograms onto the global 0.25-nat lattice and select tau.
         inv_scale: tl.constexpr = 1.0 / bin_scale
         last_bin: tl.constexpr = hist_bins - 1
@@ -497,13 +533,15 @@ def _vocab_stage1_reduce_kernel(
             )
             h_total += tl.sum(h_blk_shifted, axis=0)
 
-        top_k = _load_ctrl_i64(topk_ptr, b, ctrl_row_mask, 1, topk_default)
-        tau, need_k = _select_compact_tau(
+        tau, fb_lo_u, fb_hi_u = _select_compact_tau_and_brackets(
             h_total,
             g_max,
             g_anchor,
+            g_sum,
             vocab_size,
             top_k,
+            top_p,
+            min_p,
             fast_k=fast_k,
             compact_cap=compact_cap,
             hist_bins=hist_bins,
@@ -513,7 +551,9 @@ def _vocab_stage1_reduce_kernel(
         tl.store(gmax_ptr + s_i64, g_max)
         tl.store(gsum_ptr + s_i64, g_sum)
         tl.store(tau_ptr + s_i64, tau)
-        tl.store(need_k_ptr + s_i64, need_k)
+        fb_base = s_i64 * 2
+        tl.store(fb_bounds_ptr + fb_base + 0, fb_lo_u)
+        tl.store(fb_bounds_ptr + fb_base + 1, fb_hi_u)
         tl.store(cnt_ptr + s_i64, tl.cast(0, tl.int32))
         tl.store(resolved_ptr + s_i64, tl.cast(0, tl.int32))
 
@@ -652,7 +692,6 @@ def _vocab_stage3_compact_kernel(
 def _vocab_stage4_top64_kernel(
     cand_keys_ptr,
     cnt_ptr,
-    need_k_ptr,
     tau_ptr,
     draft_tokens_ptr,
     valid_len_ptr,
@@ -688,12 +727,12 @@ def _vocab_stage4_top64_kernel(
     s_i64 = step_flat.to(tl.int64)
     if tl.load(resolved_ptr + s_i64) != 0:
         return
-    if tl.load(tau_ptr + s_i64) == float("inf"):
+    tau = tl.load(tau_ptr + s_i64)
+    if tau == float("inf"):
         return
 
     actual_cnt = tl.load(cnt_ptr + s_i64)
-    need_k = tl.load(need_k_ptr + s_i64)
-    if (actual_cnt <= 0) | (actual_cnt > compact_cap) | (actual_cnt < need_k):
+    if (actual_cnt <= 0) | (actual_cnt > compact_cap):
         return
 
     if is_verify:
@@ -726,6 +765,8 @@ def _vocab_stage4_top64_kernel(
     probs_filt, resolved = _filter_top64_distribution(
         vals,
         finite_k,
+        actual_cnt,
+        tau,
         g_max,
         g_sum,
         vocab_size,
@@ -817,7 +858,7 @@ def run_vocab_pipeline(
         gsum_buf = torch.empty((total_rows,), device=device, dtype=torch.float32)
         cnt_buf = torch.empty((total_rows,), device=device, dtype=torch.int32)
         tau_buf = torch.empty((total_rows,), device=device, dtype=torch.float32)
-        need_k_buf = torch.empty((total_rows,), device=device, dtype=torch.int32)
+        fb_bounds_buf = torch.empty((total_rows, 2), device=device, dtype=torch.int64)
         cand_keys = torch.empty((total_rows, COMPACT_CAP), device=device, dtype=torch.int64)
         resolved_buf = torch.empty((total_rows,), device=device, dtype=torch.int32)
         top_ids = (
@@ -837,7 +878,7 @@ def run_vocab_pipeline(
         )
     else:
         chunk_anchor = chunk_hist = None
-        gmax_buf = gsum_buf = cnt_buf = tau_buf = need_k_buf = None
+        gmax_buf = gsum_buf = cnt_buf = tau_buf = fb_bounds_buf = None
         cand_keys = resolved_buf = top_ids = top_probs = p_draft = None
 
     step_kwargs: dict[str, Any] = {
@@ -895,9 +936,12 @@ def run_vocab_pipeline(
             chunk_arg,
             chunk_anchor,
             chunk_hist,
+            draft_tokens,
             valid_len,
             ctrl.temp_t,
             ctrl.topk_t,
+            ctrl.topp_t,
+            ctrl.minp_t,
             out_ids,
             out_probs,
             argmax_buf,
@@ -906,14 +950,17 @@ def run_vocab_pipeline(
             gsum_buf,
             cnt_buf,
             tau_buf,
-            need_k_buf,
+            fb_bounds_buf,
             resolved_buf,
             num_draft,
             vocab_size,
             sched.num_chunks,
+            stride_dt_b,
             ctrl.ctrl_row_mask,
             controls.temperature,
             controls.top_k,
+            controls.top_p,
+            controls.min_p,
             is_verify=is_verify,
             has_valid_len=valid_len is not None,
             need_stochastic=need_stoch,
@@ -943,7 +990,6 @@ def run_vocab_pipeline(
             _vocab_stage4_top64_kernel[(total_rows,)](
                 cand_keys,
                 cnt_buf,
-                need_k_buf,
                 tau_buf,
                 draft_tokens,
                 valid_len,
@@ -981,6 +1027,7 @@ def run_vocab_pipeline(
         argmax_buf=argmax_buf,
         gmax_buf=gmax_buf,
         gsum_buf=gsum_buf,
+        fb_bounds_buf=fb_bounds_buf,
         resolved_buf=resolved_buf,
         top_ids=top_ids,
         top_probs=top_probs,
@@ -997,6 +1044,7 @@ __all__ = [
     "HIST_BINS_CONST",
     "HIST_BIN_SCALE_CONST",
     "MAX_CHUNKS_CONST",
+    "RADIX_BINS_CONST",
     "REDUCE_CHUNK_TILE_CONST",
     "PreparedControls",
     "VocabPipelineResult",
