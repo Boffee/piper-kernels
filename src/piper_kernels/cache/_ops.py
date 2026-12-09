@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import struct
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import NoReturn
@@ -19,7 +18,6 @@ from ._ewma import launch_ewma_fetch_plan, launch_ewma_rebalance_plan
 from ._s3_fifo import launch_s3_fifo_fetch_plan, launch_s3_fifo_put_plan
 from ._transport import UvaSlabTransfer, launch_uva_put, launch_uva_transfer_slabs
 from ._validation import (
-    EWMA_RENORM_THRESH,
     INT32_MAX,
     ewma_state_len,
     is_fake_or_compiling,
@@ -38,14 +36,14 @@ from ._validation import (
     validate_slab_side,
     validate_slot_range_int32,
 )
-from ._waves import launch_stage_wave_plan
+from ._waves import launch_plan_waves, launch_stage_wave_plan
 
 _SUPPORTED_ID_DTYPES = (torch.int32, torch.int64)
 
 
 @dataclass(frozen=True, slots=True)
 class WavePlan:
-    """GPU active-miss plan produced by :func:`cache_plan_waves_` for prefill streaming."""
+    """GPU active-miss plan produced by :func:`cache_plan_waves_` for wave streaming."""
 
     miss_items: torch.Tensor
     num_misses: torch.Tensor
@@ -1049,12 +1047,16 @@ def _validate_stage_wave_inputs(
         validate_directory_tensor(
             tensor, name=name, device=device, dtype=dtype, expected_shape=shape, check_mutable=mut
         )
+    if miss_items.ndim != 1:
+        raise ValueError(f"miss_items must be 1-D int32, got shape {tuple(miss_items.shape)}")
+    miss_cap = miss_items.shape[0]
+    validate_int_in_range(miss_cap, name="miss_items.shape[0]", minimum=0, maximum=INT32_MAX)
     validate_directory_tensor(
         miss_items,
         name="miss_items",
         device=device,
         dtype=torch.int32,
-        expected_shape=(num_items,),
+        expected_shape=(miss_cap,),
         check_mutable=False,
     )
     validate_directory_tensor(
@@ -1198,6 +1200,197 @@ def _cache_stage_wave_fake(
     )
 
 
+def _validate_plan_waves_inputs(
+    *,
+    requested_ids: torch.Tensor,
+    item_to_slot: torch.Tensor,
+    item_to_host: torch.Tensor,
+    ewma: torch.Tensor,
+    hit_count: torch.Tensor,
+    step: torch.Tensor,
+    ewma_state: torch.Tensor,
+    num_resident: int,
+    num_scratch: int,
+    num_host_slots: int,
+    slot_base: int,
+    update_stats: bool,
+    decay: float,
+    check_target: bool,
+) -> tuple[torch.Tensor, float]:
+    operator = "cache_plan_waves_"
+    require_bool(update_stats, name="update_stats")
+    resolved_decay = validate_decay(decay)
+    device = item_to_slot.device
+    all_t: tuple[torch.Tensor, ...] = (
+        requested_ids,
+        item_to_slot,
+        item_to_host,
+        ewma,
+        hit_count,
+        step,
+        ewma_state,
+    )
+    fake = is_fake_or_compiling(all_t)
+    reject_autograd(*all_t, operator=operator)
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(f"{operator} requires a CUDA or ROCm GPU, got {device}")
+    if check_target and device.type == "cuda":
+        require_supported_device(device, operator=operator)
+    req = _validate_id_tensor(requested_ids, name="requested_ids", operator=operator, device=device)
+
+    num_items = item_to_slot.shape[0]
+    validate_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
+    validate_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT32_MAX)
+    validate_int_in_range(num_scratch, name="num_scratch", minimum=0, maximum=INT32_MAX)
+    validate_int_in_range(num_host_slots, name="num_host_slots", minimum=0, maximum=INT32_MAX)
+    validate_slot_range_int32(slot_base, num_resident + num_scratch)
+
+    for name, tensor in (("item_to_slot", item_to_slot), ("item_to_host", item_to_host)):
+        validate_directory_tensor(
+            tensor,
+            name=name,
+            device=device,
+            dtype=torch.int32,
+            expected_shape=(num_items,),
+            check_mutable=False,
+        )
+    state_len = ewma_state_len(num_resident, num_scratch)
+    mut = update_stats and not fake
+    for name, tensor, dtype, shape in (
+        ("ewma", ewma, torch.float32, (num_items,)),
+        ("hit_count", hit_count, torch.int64, (num_items,)),
+        ("step", step, torch.int64, (1,)),
+        ("ewma_state", ewma_state, torch.int64, (state_len,)),
+    ):
+        validate_directory_tensor(
+            tensor,
+            name=name,
+            device=device,
+            dtype=dtype,
+            expected_shape=shape,
+            check_mutable=mut,
+        )
+    if update_stats:
+        validate_cache_storage_disjoint(
+            directories=(
+                ("ewma", ewma),
+                ("hit_count", hit_count),
+                ("step", step),
+                ("ewma_state", ewma_state),
+            ),
+            device_slabs=(),
+            offsets=(
+                ("item_to_slot", item_to_slot),
+                ("item_to_host", item_to_host),
+                ("requested_ids", req),
+            ),
+            is_fake=fake,
+        )
+    return req, resolved_decay
+
+
+@torch.library.custom_op(
+    "piper_kernels::cache_plan_waves_",
+    mutates_args=("ewma", "hit_count", "step", "ewma_state"),
+)
+def _cache_plan_waves_op(
+    requested_ids: torch.Tensor,
+    item_to_slot: torch.Tensor,
+    item_to_host: torch.Tensor,
+    ewma: torch.Tensor,
+    hit_count: torch.Tensor,
+    step: torch.Tensor,
+    ewma_state: torch.Tensor,
+    num_resident: int,
+    num_scratch: int,
+    num_host_slots: int,
+    slot_base: int,
+    update_stats: bool,
+    decay: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    req, resolved_decay = _validate_plan_waves_inputs(
+        requested_ids=requested_ids,
+        item_to_slot=item_to_slot,
+        item_to_host=item_to_host,
+        ewma=ewma,
+        hit_count=hit_count,
+        step=step,
+        ewma_state=ewma_state,
+        num_resident=num_resident,
+        num_scratch=num_scratch,
+        num_host_slots=num_host_slots,
+        slot_base=slot_base,
+        update_stats=update_stats,
+        decay=decay,
+        check_target=not is_fake_or_compiling((requested_ids, item_to_slot)),
+    )
+    device = item_to_slot.device
+    num_items = item_to_slot.shape[0]
+    if device.type == "meta":
+        miss_cap = torch.sym_min(req.numel(), num_items)
+        return (
+            torch.empty((miss_cap,), dtype=torch.int32, device=device),
+            torch.empty((1,), dtype=torch.int32, device=device),
+        )
+
+    req_contig = req.contiguous()
+    return launch_plan_waves(
+        requested_ids_flat=req_contig.view(-1),
+        item_to_slot=item_to_slot,
+        item_to_host=item_to_host,
+        ewma=ewma,
+        hit_count=hit_count,
+        step=step,
+        ewma_state=ewma_state,
+        num_resident=num_resident,
+        num_scratch=num_scratch,
+        num_host_slots=num_host_slots,
+        slot_base=slot_base,
+        update_stats=update_stats,
+        decay=resolved_decay,
+    )
+
+
+@_cache_plan_waves_op.register_fake
+def _cache_plan_waves_fake(
+    requested_ids: torch.Tensor,
+    item_to_slot: torch.Tensor,
+    item_to_host: torch.Tensor,
+    ewma: torch.Tensor,
+    hit_count: torch.Tensor,
+    step: torch.Tensor,
+    ewma_state: torch.Tensor,
+    num_resident: int,
+    num_scratch: int,
+    num_host_slots: int,
+    slot_base: int,
+    update_stats: bool,
+    decay: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    req, _ = _validate_plan_waves_inputs(
+        requested_ids=requested_ids,
+        item_to_slot=item_to_slot,
+        item_to_host=item_to_host,
+        ewma=ewma,
+        hit_count=hit_count,
+        step=step,
+        ewma_state=ewma_state,
+        num_resident=num_resident,
+        num_scratch=num_scratch,
+        num_host_slots=num_host_slots,
+        slot_base=slot_base,
+        update_stats=update_stats,
+        decay=decay,
+        check_target=False,
+    )
+    device = item_to_slot.device
+    miss_cap = torch.sym_min(req.numel(), item_to_slot.shape[0])
+    return (
+        torch.empty((miss_cap,), dtype=torch.int32, device=device),
+        torch.empty((1,), dtype=torch.int32, device=device),
+    )
+
+
 for _op_name, _op_default, _pub_name in (
     (
         "piper_kernels::cache_ewma_fetch_",
@@ -1208,6 +1401,11 @@ for _op_name, _op_default, _pub_name in (
         "piper_kernels::cache_ewma_rebalance_",
         torch.ops.piper_kernels.cache_ewma_rebalance_.default,
         "cache_rebalance_",
+    ),
+    (
+        "piper_kernels::cache_plan_waves_",
+        torch.ops.piper_kernels.cache_plan_waves_.default,
+        "cache_plan_waves_",
     ),
     (
         "piper_kernels::cache_s3_fifo_fetch_",
@@ -1379,40 +1577,6 @@ def cache_rebalance_(
     )
 
 
-def _update_wave_ewma_stats(
-    *,
-    ewma: torch.Tensor,
-    hit_count: torch.Tensor,
-    step: torch.Tensor,
-    ewma_state: torch.Tensor,
-    owned_counts: torch.Tensor,
-    resolved_decay: float,
-    device: torch.device,
-) -> None:
-    step.add_(1)
-    raw_inv = ewma_state[:1].view(torch.float64)
-    inv_prev = torch.where(raw_inv == 0.0, torch.ones_like(raw_inv), raw_inv)
-    if resolved_decay != 1.0:
-        decay_f32 = struct.unpack("f", struct.pack("f", float(resolved_decay)))[0]
-        need_renorm = inv_prev > (EWMA_RENORM_THRESH * decay_f32)
-        scale_down = torch.where(
-            need_renorm,
-            (decay_f32 / inv_prev).to(torch.float32),
-            torch.ones((1,), dtype=torch.float32, device=device),
-        )
-        inv_sc = torch.where(
-            need_renorm,
-            torch.ones_like(inv_prev),
-            inv_prev * (1.0 / decay_f32) if decay_f32 != 0.0 else torch.ones_like(inv_prev),
-        )
-        ewma.mul_(scale_down)
-    else:
-        inv_sc = inv_prev
-    ewma_state[:1].copy_(inv_sc.view(torch.int64))
-    ewma.add_(owned_counts.to(torch.float32) * inv_sc.to(torch.float32))
-    hit_count.add_(owned_counts)
-
-
 def cache_plan_waves_(
     requested_ids: torch.Tensor,
     cache: SlotCache,
@@ -1420,11 +1584,12 @@ def cache_plan_waves_(
     update_stats: bool = True,
     decay: float = 0.99,
 ) -> WavePlan:
-    """Plan active offloaded misses on GPU for multi-wave prefill streaming (``policy='ewma'``).
+    """Plan active offloaded misses in one O(K) GPU launch for wave streaming (``policy='ewma'``).
 
-    Scans ``requested_ids`` in parallel on GPU, compacts unique active items with
-    ``cache.item_to_slot[e] < 0`` and a valid host slot into ``WavePlan.miss_items``,
-    and when ``update_stats=True`` updates EWMA/hit counts once for the batch.
+    Compacts unique active items with ``cache.item_to_slot[e] < 0`` and a valid host slot into
+    ``WavePlan.miss_items`` (shape ``(min(requested_ids.numel(), cache.num_items),)``, ascending
+    IDs padded with ``-1``), and when ``update_stats=True`` updates EWMA/hit counts once via
+    O(1) inverse-scale decay.
     """
     operator = "cache_plan_waves_"
     if not isinstance(cache, SlotCache):
@@ -1433,97 +1598,23 @@ def cache_plan_waves_(
         raise ValueError(f"{operator} requires policy='ewma', got {cache.policy!r}")
     require_bool(update_stats, name="update_stats")
     resolved_decay = validate_decay(decay)
-
-    device = cache.device
-    item_to_slot = cache.item_to_slot
-    item_to_host = cache.item_to_host
     ewma, hit_count, ewma_state = cache._policy_tensors
-    step = cache._step
-    all_t: tuple[torch.Tensor, ...] = (
+    miss_items, num_misses = torch.ops.piper_kernels.cache_plan_waves_.default(
         requested_ids,
-        item_to_slot,
-        item_to_host,
+        cache.item_to_slot,
+        cache.item_to_host,
         ewma,
         hit_count,
-        step,
+        cache._step,
         ewma_state,
+        cache.num_resident,
+        cache.num_scratch,
+        cache.num_host_slots,
+        cache.slot_base,
+        update_stats,
+        resolved_decay,
     )
-    fake = is_fake_or_compiling(all_t)
-    reject_autograd(*all_t, operator=operator)
-    if device.type not in ("cuda", "meta"):
-        raise ValueError(f"{operator} requires a CUDA or ROCm GPU, got {device}")
-    if not fake and device.type == "cuda":
-        require_supported_device(device, operator=operator)
-    req = _validate_id_tensor(requested_ids, name="requested_ids", operator=operator, device=device)
-
-    num_items = cache.num_items
-    state_len = ewma_state_len(cache.num_resident, cache.num_scratch)
-    if update_stats:
-        for name, tensor, dtype, shape in (
-            ("ewma", ewma, torch.float32, (num_items,)),
-            ("hit_count", hit_count, torch.int64, (num_items,)),
-            ("step", step, torch.int64, (1,)),
-            ("ewma_state", ewma_state, torch.int64, (state_len,)),
-        ):
-            validate_directory_tensor(
-                tensor,
-                name=name,
-                device=device,
-                dtype=dtype,
-                expected_shape=shape,
-                check_mutable=not fake,
-            )
-        validate_cache_storage_disjoint(
-            directories=(
-                ("ewma", ewma),
-                ("hit_count", hit_count),
-                ("step", step),
-                ("ewma_state", ewma_state),
-            ),
-            device_slabs=(),
-            offsets=(
-                ("item_to_slot", item_to_slot),
-                ("item_to_host", item_to_host),
-                ("requested_ids", req),
-            ),
-            is_fake=fake,
-        )
-    if device.type == "meta":
-        return WavePlan(
-            miss_items=torch.empty((num_items,), dtype=torch.int32, device=device),
-            num_misses=torch.empty((1,), dtype=torch.int32, device=device),
-        )
-
-    req_i64 = req.reshape(-1).to(torch.int64)
-    valid_req = (req_i64 >= 0) & (req_i64 < num_items)
-    safe_idx = torch.where(valid_req, req_i64, 0)
-    counts = torch.zeros((num_items,), dtype=torch.int64, device=device)
-    counts.scatter_add_(0, safe_idx, valid_req.to(torch.int64))
-
-    cur_s = item_to_slot.to(torch.int64)
-    cur_h = item_to_host.to(torch.int64)
-    h_valid = (cur_h >= 0) & (cur_h < cache.num_host_slots)
-    if update_stats:
-        slot_lo = cache.slot_base
-        slot_hi = slot_lo + cache.num_resident + cache.num_scratch
-        owned = ((cur_s >= slot_lo) & (cur_s < slot_hi)) | h_valid
-        _update_wave_ewma_stats(
-            ewma=ewma,
-            hit_count=hit_count,
-            step=step,
-            ewma_state=ewma_state,
-            owned_counts=torch.where(owned, counts, 0),
-            resolved_decay=resolved_decay,
-            device=device,
-        )
-
-    is_miss = (counts > 0) & (cur_s < 0) & h_valid
-    pos = is_miss.to(torch.int64).cumsum(0) - 1
-    miss_buf = torch.full((num_items + 1,), -1, dtype=torch.int32, device=device)
-    dest = torch.where(is_miss, pos, num_items)
-    miss_buf.scatter_(0, dest, torch.arange(num_items, dtype=torch.int32, device=device))
-    num_misses = is_miss.sum(dtype=torch.int32).unsqueeze(0)
-    return WavePlan(miss_items=miss_buf[:num_items], num_misses=num_misses)
+    return WavePlan(miss_items=miss_items, num_misses=num_misses)
 
 
 def cache_stage_wave_(

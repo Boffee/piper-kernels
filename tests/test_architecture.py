@@ -27,6 +27,7 @@ _REGISTERED_CUSTOM_OPS = frozenset(
     {
         "piper_kernels::cache_ewma_fetch_",
         "piper_kernels::cache_ewma_rebalance_",
+        "piper_kernels::cache_plan_waves_",
         "piper_kernels::cache_s3_fifo_fetch_",
         "piper_kernels::cache_s3_fifo_put_",
         "piper_kernels::cache_stage_wave_",

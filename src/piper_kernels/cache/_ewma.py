@@ -271,6 +271,47 @@ def _max_i32(a, b):
 
 
 @triton.jit
+def _advance_ewma_inv_scale(
+    step_ptr,
+    ewma_state_ptr,
+    ewma_ptr,
+    num_items,
+    decay,
+    DO_DECAY: tl.constexpr,
+    BLOCK_SCAN: tl.constexpr,
+    CM: tl.constexpr,
+):
+    """Advance ``step`` and O(1) inverse-scale in ``ewma_state[0]``; return ``(step, inv_f32)``."""
+    cur_step = tl.load(step_ptr) + 1
+    tl.store(step_ptr, cur_step)
+    raw_inv = tl.load(ewma_state_ptr, cache_modifier=CM).to(tl.float64, bitcast=True)
+    inv_prev = tl.where(raw_inv == 0.0, tl.cast(1.0, tl.float64), raw_inv)
+    if DO_DECAY:
+        if inv_prev > _RENORM_THRESH * decay:
+            scale_down = (decay / inv_prev).to(tl.float32)
+            r_offs = tl.arange(0, BLOCK_SCAN)
+            base = 0
+            while base < num_items:
+                idx = base + r_offs
+                m = idx < num_items
+                tl.store(
+                    ewma_ptr + idx,
+                    tl.load(ewma_ptr + idx, mask=m, other=0.0, cache_modifier=CM) * scale_down,
+                    mask=m,
+                    cache_modifier=CM,
+                )
+                base += BLOCK_SCAN
+            inv_sc = tl.cast(1.0, tl.float64)
+            tl.debug_barrier()
+        else:
+            inv_sc = inv_prev * (tl.cast(1.0, tl.float64) / decay)
+    else:
+        inv_sc = inv_prev
+    tl.store(ewma_state_ptr, inv_sc.to(tl.int64, bitcast=True), cache_modifier=CM)
+    return cur_step, inv_sc.to(tl.float32)
+
+
+@triton.jit
 def _score_owned_tile(
     e,
     owned,
@@ -301,6 +342,7 @@ def _score_owned_tile(
         mask=is_end,
         cache_modifier=CM,
     )
+    return s_e, is_end
 
 
 @triton.jit
@@ -349,33 +391,9 @@ def _ewma_fetch_kernel(
     pin_stamp_ptr = ewma_state_ptr + _META_LEN
 
     # 1. Advance step and update O(1) global inverse-scale (rarely renormalizing when > 2^24).
-    cur_step = tl.load(step_ptr) + 1
-    tl.store(step_ptr, cur_step)
-    raw_inv = tl.load(ewma_state_ptr, cache_modifier=CM).to(tl.float64, bitcast=True)
-    inv_prev = tl.where(raw_inv == 0.0, tl.cast(1.0, tl.float64), raw_inv)
-    if DO_DECAY:
-        if inv_prev > _RENORM_THRESH * decay:
-            scale_down = (decay / inv_prev).to(tl.float32)
-            r_offs = tl.arange(0, BLOCK_SCAN)
-            base = 0
-            while base < num_items:
-                idx = base + r_offs
-                m = idx < num_items
-                tl.store(
-                    ewma_ptr + idx,
-                    tl.load(ewma_ptr + idx, mask=m, other=0.0, cache_modifier=CM) * scale_down,
-                    mask=m,
-                    cache_modifier=CM,
-                )
-                base += BLOCK_SCAN
-            inv_sc = tl.cast(1.0, tl.float64)
-            tl.debug_barrier()
-        else:
-            inv_sc = inv_prev * (tl.cast(1.0, tl.float64) / decay)
-    else:
-        inv_sc = inv_prev
-    tl.store(ewma_state_ptr, inv_sc.to(tl.int64, bitcast=True), cache_modifier=CM)
-    inv_sc_f32 = inv_sc.to(tl.float32)
+    cur_step, inv_sc_f32 = _advance_ewma_inv_scale(
+        step_ptr, ewma_state_ptr, ewma_ptr, num_items, decay, DO_DECAY, BLOCK_SCAN, CM
+    )
 
     can_promote = 1 if (PROMOTE and (num_resident > 0) and (max_promote > 0)) else 0
     can_scratch = 1 if num_scratch > 0 else 0
