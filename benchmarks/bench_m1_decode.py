@@ -987,7 +987,7 @@ _GDN_CONV_CASES: tuple[_GdnConvCase, ...] = (
     _GdnConvCase("Qwen4-35B M=1 16->32 d128 k4 +norm", 1, 1, 16, 32, 128, 128, 4, 4, True),
     _GdnConvCase("Qwen4 M=1 16->48 d128 k4", 1, 1, 16, 48, 128, 128, 4, 4, False),
     _GdnConvCase("Qwen4 M=1 16->48 d128 k4 +norm", 1, 1, 16, 48, 128, 128, 4, 4, True),
-    _GdnConvCase("Qwen4-35B M=4 16->32 d128 k4 +norm", 1, 4, 16, 32, 128, 128, 4, 4, True),
+    _GdnConvCase("Qwen4-35B M=4 16->32 d128 k4 +norm r16", 1, 4, 16, 32, 128, 128, 4, 16, True),
     _GdnConvCase("Qwen4-35B B=4 M=1 16->32 d128 k4 +norm", 4, 1, 16, 32, 128, 128, 4, 4, True),
 )
 
@@ -995,9 +995,20 @@ _GDN_CONV_CASES: tuple[_GdnConvCase, ...] = (
 def _gdn_conv_cases_for_tokens(tokens: int) -> tuple[_GdnConvCase, ...]:
     if tokens == 1:
         return _GDN_CONV_CASES
+    # Wide power-of-two ring (>= (K - 1) + M) exercises inline race-free multi-token commit.
+    commit_ring = max(16, 1 << (3 + tokens - 1).bit_length())
     return (
         _GdnConvCase(
-            f"Qwen4-35B M={tokens} 16->32 d128 k4 +norm", 1, tokens, 16, 32, 128, 128, 4, 4, True
+            f"Qwen4-35B M={tokens} 16->32 d128 k4 +norm r{commit_ring}",
+            1,
+            tokens,
+            16,
+            32,
+            128,
+            128,
+            4,
+            commit_ring,
+            True,
         ),
         _GdnConvCase(
             f"Qwen4-35B M={tokens} 16->32 d128 k4 +norm ro",
@@ -1013,7 +1024,16 @@ def _gdn_conv_cases_for_tokens(tokens: int) -> tuple[_GdnConvCase, ...]:
             commit=False,
         ),
         _GdnConvCase(
-            f"Qwen4 M={tokens} 16->48 d128 k4 +norm", 1, tokens, 16, 48, 128, 128, 4, 4, True
+            f"Qwen4 M={tokens} 16->48 d128 k4 +norm r{commit_ring}",
+            1,
+            tokens,
+            16,
+            48,
+            128,
+            128,
+            4,
+            commit_ring,
+            True,
         ),
         _GdnConvCase(
             f"Qwen4 M={tokens} 16->48 d128 k4 +norm ro",
