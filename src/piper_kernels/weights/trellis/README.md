@@ -160,8 +160,10 @@ unrounded FP32 weight path).
     `bfe.u32`, and shares one unified whole-block 2-stage software-prefetched loop for
     `bs ∈ {128, 256}` across all `1.0–6.0 bpw` rungs (loading consecutive `uint32` pairs per
     lane via `ld.global.cs.v2.u32` on 8-byte-aligned linear weights and 8-byte-aligned MoE
-    `slot_offsets`; linear hoists a zero-SMEM scalar CTA-uniform `win64` check to route
-    `1.0–3.0` and `4.0 bpw` CTAs to 2-shuffle 64-bit window decode and `3.5`/`5.0`/`6.0 bpw`
+    `slot_offsets`, with opt-in grouped `ld.global.cs.u32` (`[$1]`/`[$1+4]`) on the
+    `active_m = 4` branch of 4-row/warp non-Split-K `block_m = 4` MoE `down_proj` to stay in
+    SM12x's 128-reg occupancy tier; linear hoists a zero-SMEM scalar CTA-uniform `win64` check to
+    route `1.0–3.0` and `4.0 bpw` CTAs to 2-shuffle 64-bit window decode and `3.5`/`5.0`/`6.0 bpw`
     CTAs to 4-shuffle decode, while shallow-`K` MoE uses single-path 4-shuffle decode),
     alongside a 2-stage half-warp paired loop for `bs = 64`.
   - *Fused Gluon SMEM `async_copy` + `mma_v2` W8A8*

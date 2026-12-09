@@ -199,6 +199,7 @@ def _run_moe_w8a8_gemv_branch(
     has_slot_stride: gl.constexpr,
     wait_before_x: gl.constexpr,
     pdl_launch_dependents: gl.constexpr,
+    split_bs_pair: gl.constexpr = False,
 ):  # fmt: skip
     """Accumulate ``active_m`` rows of one Trellis slot and store all valid outputs."""
     k_u32: gl.constexpr = 32
@@ -223,6 +224,7 @@ def _run_moe_w8a8_gemv_branch(
             block_size=block_size,
             block_m=active_m,
             pdl_wait=wait_before_x,
+            split_bs_pair=split_bs_pair,
         )  # fmt: skip
 
     rs = (
@@ -438,6 +440,10 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
         p3, v3, m3 = _load_tile_lane_i32(
             tile_pair_ids_ptr, pair_base, 3, m0, top_k, per_expert_input, block_m >= 4
         )
+        # In the 2-vs-4 branched 4-row/warp down_proj kernel (non-Split-K bm=4), split the
+        # active_m=4 bs=256 pair loads into grouped u32.cs loads so ptxas-blackwell stays in the
+        # 128-reg (4-CTA/SM) tier (110r vs 150r) while Split-K and active_m=2 keep 64-bit v2.u32.
+        split_bs_pair: gl.constexpr = (not is_splitk) and (rows_per_warp >= 4) and (block_m == 4)
         _run_moe_w8a8_gemv_branch(
             slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr, x_scale_ptr, r_scale_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, eff_step_bits, zero_b,
@@ -451,6 +457,7 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
             is_splitk=is_splitk, write_raw_int32=write_raw_int32,
             has_slot_stride=has_slot_stride, wait_before_x=wait_before_x,
             pdl_launch_dependents=pdl_launch_dependents,
+            split_bs_pair=split_bs_pair,
         )  # fmt: skip
 
 
