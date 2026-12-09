@@ -746,7 +746,9 @@ def test_gpu_convrot_int8_ffn_matches_reference(
         dtype=dtype,
         device="cuda",
         seed=603,
-        static_scale=static_scale,
+        # SwiGLU outputs are O(0.005..0.05) for x*0.2 & w*0.05; match down's static scale so
+        # INT8 quantization uses realistic dynamic range instead of degenerate {-1, 0, 1} bins.
+        static_scale=None if static_scale is None else 0.001,
     )
     gu_bias = torch.randn(gu_rows, device="cuda", dtype=torch.float32) * 0.02
     down_bias = torch.randn(out_features, device="cuda", dtype=dtype) * 0.02

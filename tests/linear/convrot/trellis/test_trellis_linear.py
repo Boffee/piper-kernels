@@ -3634,8 +3634,10 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
         (16, 2048, 8192, 256, 144, False, torch.bfloat16),
         (19, 1797, 8192, 256, 192, False, torch.float16),
         (32, 2048, 8192, 256, 144, False, torch.float32),
-        (16, 2048, 8192, 256, None, True, torch.bfloat16),
-        (32, 1921, 8192, 256, None, True, torch.float16),
+        # Variable rows include 1.0/1.5 bpw widths; use in_features=10240 so bitstream bytes
+        # stay above INT8_MIN_SPLITK_WEIGHT_BYTES (8 MiB) and exercise Gluon W8A8 Split-K.
+        (16, 2048, 10240, 256, None, True, torch.bfloat16),
+        (32, 1921, 10240, 256, None, True, torch.float16),
     ],
     ids=[
         "m16-n2048-w1-bf16",
@@ -3970,35 +3972,44 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
 @pytest.mark.parametrize("rows", [1, 16])
 def test_rdna4_wide_k_trellis_linear_uses_split_k_preparation(rows: int) -> None:
     torch.manual_seed(1409 + rows)
-    in_features, out_features = 18944, 128
-    weight = _make_weight(
-        out_features,
-        in_features,
-        block_size=256,
-        group_size=64,
-        dtype=torch.bfloat16,
-        device="cuda",
-        seed=1410,
-    )
-    decoded_int8 = _decode_trellis_to_int8(
-        weight.bitstreams,
-        weight.block_scales,
-        weight.scale,
-        weight.row_offsets,
-        block_size=256,
-        group_size=64,
-        logical_dtype=torch.bfloat16,
-    )
-    x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
-    bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda") * 0.05
-
-    actual, launched = _record_triton_launches(lambda: F.linear(x, weight, bias))
-    expected = F.linear(x, decoded_int8, bias)
-    assert "rotate_quantize_split_k_kernel" in launched
-    assert "quantize_split_k_rows_kernel" in launched
-    assert "rotate_quantize_rows_kernel" not in launched
+    out_features = 128
     rtol, atol = _tolerance(torch.bfloat16)
-    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+
+    # K <= 32768 uses single-pass multi-chunk row preparation; K > 32768 uses Split-K preparation.
+    for in_features, expect_split_k in ((18944, False), (36864, True)):
+        weight = _make_weight(
+            out_features,
+            in_features,
+            block_size=256,
+            group_size=64,
+            dtype=torch.bfloat16,
+            device="cuda",
+            seed=1410 + in_features,
+        )
+        decoded_int8 = _decode_trellis_to_int8(
+            weight.bitstreams,
+            weight.block_scales,
+            weight.scale,
+            weight.row_offsets,
+            block_size=256,
+            group_size=64,
+            logical_dtype=torch.bfloat16,
+        )
+        x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
+        bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda") * 0.05
+
+        actual, launched = _record_triton_launches(
+            lambda x_=x, w_=weight, b_=bias: F.linear(x_, w_, b_)
+        )
+        expected = F.linear(x, decoded_int8, bias)
+        if expect_split_k:
+            assert "rotate_quantize_split_k_kernel" in launched
+            assert "quantize_split_k_rows_kernel" in launched
+            assert "rotate_quantize_rows_kernel" not in launched
+        else:
+            assert "rotate_quantize_rows_kernel" in launched
+            assert "rotate_quantize_split_k_kernel" not in launched
+        torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
 
 
 @pytest.mark.gpu
