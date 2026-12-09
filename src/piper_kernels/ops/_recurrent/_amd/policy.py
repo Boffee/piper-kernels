@@ -11,7 +11,7 @@ import torch
 
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 
-from .._schedule import GdnChunkSchedule, GdnRecurrentSchedule, next_pow2
+from .._schedule import GdnChunkSchedule, GdnRecurrentSchedule, GdnRecurrentWorkload, next_pow2
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
@@ -21,27 +21,23 @@ def supports_target(target: AcceleratorTarget) -> bool:
 
 def select_gdn_recurrent_schedule(
     target: AcceleratorTarget,
-    block_k: int,
-    *,
-    d_v: int = 0,
-    has_rms_norm: bool = False,
-    seq_len: int = 1,
+    workload: GdnRecurrentWorkload,
 ) -> GdnRecurrentSchedule:
     """Return zero-spill RDNA4 launch parameters for ``gdn_recurrent_kernel``."""
     del target
-    if block_k <= 64:
-        if has_rms_norm and 0 < d_v <= 128:
-            full_v = max(16, next_pow2(d_v))
+    if workload.block_k <= 64:
+        if workload.has_rms_norm and 0 < workload.d_v <= 128:
+            full_v = max(16, next_pow2(workload.d_v))
             num_warps = 8 if full_v > 64 else (4 if full_v > 32 else 2)
             return GdnRecurrentSchedule(block_v=full_v, num_warps=num_warps, lds_only_fences=True)
         return GdnRecurrentSchedule(block_v=32, num_warps=2, lds_only_fences=True)
-    if block_k <= 128:
+    if workload.block_k <= 128:
         # For M >= 4 speculative steps, 32-wide FP32 V tiles (128B RDNA4 cache lines, 4 warps)
         # cut barrier/tail-wave overhead enough to beat full-head RMSNorm fusion and 64-wide V.
-        if seq_len >= 4 and not (has_rms_norm and 0 < d_v <= 32):
+        if workload.seq_len >= 4 and not (workload.has_rms_norm and 0 < workload.d_v <= 32):
             return GdnRecurrentSchedule(block_v=32, num_warps=4, lds_only_fences=True)
-        if has_rms_norm and 0 < d_v <= 128:
-            full_v = max(16, next_pow2(d_v))
+        if workload.has_rms_norm and 0 < workload.d_v <= 128:
+            full_v = max(16, next_pow2(workload.d_v))
             return GdnRecurrentSchedule(
                 block_v=full_v, num_warps=16 if full_v > 64 else 8, lds_only_fences=True
             )

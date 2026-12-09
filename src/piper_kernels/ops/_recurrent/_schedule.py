@@ -11,6 +11,19 @@ def next_pow2(n: int) -> int:
 
 
 @dataclass(frozen=True, slots=True)
+class GdnRecurrentWorkload:
+    """Launch-shape and invariant summary for recurrent GDN schedule selection."""
+
+    block_k: int
+    d_v: int = 0
+    has_rms_norm: bool = False
+    seq_len: int = 1
+    total_heads: int = 0
+    commit: bool = True
+    state_contiguous: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class GdnRecurrentSchedule:
     """Target-aware launch schedule for fused recurrent GDN decode."""
 
