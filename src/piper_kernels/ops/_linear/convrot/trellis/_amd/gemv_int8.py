@@ -21,6 +21,7 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
+from piper_kernels.weights.trellis._amd.b64 import dodge_rdna4_wave_cliff
 from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
 )
@@ -29,8 +30,6 @@ from .._policy import MAX_MULTI_GEMV_PROJS, GluonW8A8Launch, TrellisMultiGemvSlo
 from .._splitk_reduce import launch_w8a8_splitk_reduce
 from .policy import Rdna4Int8GemvSchedule
 
-_GFX1201_WAVE_GRID_PERIOD = 2048
-_GFX1201_WAVE_GRID_CLIFF_LO = 2033
 _GFX1201_WAVE_GRID_PAD_OFFSET = 256
 _GFX1201_WIDE_M_MAX_PAD_N = 4352
 
@@ -48,20 +47,9 @@ def _resolve_int8_gemv_grid_n(
     (higher VGPR count), only pad up through the 2048/4096 cliffs so large
     ``N`` shapes like 14336 keep balanced multi-wave scheduling.
     """
-    if (
-        num_warps != 1
-        or is_splitk
-        or out_features < _GFX1201_WAVE_GRID_CLIFF_LO
-        or (block_m > 4 and out_features > _GFX1201_WIDE_M_MAX_PAD_N)
-    ):
+    if num_warps != 1 or is_splitk or (block_m > 4 and out_features > _GFX1201_WIDE_M_MAX_PAD_N):
         return out_features
-    cliff_lead = _GFX1201_WAVE_GRID_PERIOD - _GFX1201_WAVE_GRID_CLIFF_LO
-    shifted = out_features + cliff_lead
-    if shifted % _GFX1201_WAVE_GRID_PERIOD < cliff_lead + _GFX1201_WAVE_GRID_PAD_OFFSET:
-        return (
-            shifted // _GFX1201_WAVE_GRID_PERIOD
-        ) * _GFX1201_WAVE_GRID_PERIOD + _GFX1201_WAVE_GRID_PAD_OFFSET
-    return out_features
+    return dodge_rdna4_wave_cliff(out_features, 1, pad_ctas=_GFX1201_WAVE_GRID_PAD_OFFSET)
 
 
 @gluon.jit

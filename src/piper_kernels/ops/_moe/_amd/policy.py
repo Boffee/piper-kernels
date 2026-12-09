@@ -8,6 +8,7 @@ from typing import Literal
 import torch
 
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels.weights.trellis._amd.b64 import dodge_rdna4_wave_cliff
 from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES
 
 from .._schedule import (
@@ -38,8 +39,6 @@ _BATCHED_GENERAL_BLOCK_SIZES = (64, 128, 256)
 BATCHED_SHORT_WARPS = 4
 BATCHED_SHORT_ROWS_PER_WARP = 4
 BATCHED_GENERAL_WARPS = 4
-_GFX1201_WAVE_GRID_PERIOD = 2048
-_GFX1201_WAVE_GRID_CLIFF_LO = 2033
 _GFX1201_COOP_GRID_PAD_CTAS = 4
 
 
@@ -411,19 +410,6 @@ def use_trellis_up_swiglu(
     )
 
 
-def _dodge_gfx1201_wave_cliff(ctas: int, waves_per_cta: int, *, pad_ctas: int) -> int:
-    """Pad ``ctas`` past gfx1201's 2048-wave stall cliffs (``[2033..2048] mod 2048``)."""
-    waves = ctas * waves_per_cta
-    lead = _GFX1201_WAVE_GRID_PERIOD - _GFX1201_WAVE_GRID_CLIFF_LO
-    shifted = waves + lead
-    if waves >= _GFX1201_WAVE_GRID_CLIFF_LO and (
-        shifted % _GFX1201_WAVE_GRID_PERIOD < lead + pad_ctas * waves_per_cta
-    ):
-        cliff_waves = (shifted // _GFX1201_WAVE_GRID_PERIOD) * _GFX1201_WAVE_GRID_PERIOD
-        return cdiv(cliff_waves, waves_per_cta) + pad_ctas
-    return ctas
-
-
 def resolve_trellis_batched_grid_n(
     out_features: int,
     block_n: int,
@@ -433,18 +419,16 @@ def resolve_trellis_batched_grid_n(
     """Resolve batched multi-warp ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
     raw = cdiv(out_features, block_n)
     tile_waves = max(1, grid_tiles) * num_warps
-    cand = _dodge_gfx1201_wave_cliff(raw, tile_waves, pad_ctas=max(1, cdiv(16, tile_waves)))
-    return _dodge_gfx1201_wave_cliff(cand, num_warps, pad_ctas=_GFX1201_COOP_GRID_PAD_CTAS)
+    cand = dodge_rdna4_wave_cliff(raw, tile_waves, pad_ctas=max(1, cdiv(16, tile_waves)))
+    return dodge_rdna4_wave_cliff(cand, num_warps, pad_ctas=_GFX1201_COOP_GRID_PAD_CTAS)
 
 
 def resolve_trellis_up_swiglu_grid_n(inter_size: int, num_pairs: int) -> int:
     """Resolve 4-warp fused ``up_proj`` ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
     raw = cdiv(inter_size, FUSED_UP_SWIGLU_WARPS)
     pair_waves = max(1, num_pairs) * FUSED_UP_SWIGLU_WARPS
-    cand = _dodge_gfx1201_wave_cliff(raw, pair_waves, pad_ctas=max(1, cdiv(16, pair_waves)))
-    return _dodge_gfx1201_wave_cliff(
-        cand, FUSED_UP_SWIGLU_WARPS, pad_ctas=_GFX1201_COOP_GRID_PAD_CTAS
-    )
+    cand = dodge_rdna4_wave_cliff(raw, pair_waves, pad_ctas=max(1, cdiv(16, pair_waves)))
+    return dodge_rdna4_wave_cliff(cand, FUSED_UP_SWIGLU_WARPS, pad_ctas=_GFX1201_COOP_GRID_PAD_CTAS)
 
 
 def use_trellis_down_fused_coop(
@@ -471,7 +455,7 @@ def use_trellis_down_fused_coop(
 def resolve_trellis_down_fused_coop_grid_n(out_features: int) -> int:
     """Resolve cooperative 4-warp x 4-row ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
     raw = cdiv(out_features, FUSED_DOWN_COOP_ROWS_PER_CTA)
-    return _dodge_gfx1201_wave_cliff(
+    return dodge_rdna4_wave_cliff(
         raw, FUSED_DOWN_COOP_WARPS_K, pad_ctas=_GFX1201_COOP_GRID_PAD_CTAS
     )
 

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import torch
 import triton
-import triton.language as tl
 from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -22,12 +21,19 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
+from piper_kernels.weights.trellis._amd.b64 import (
+    decode_b64_dot4_m,
+    decode_lds_half,
+    gluon_wave32_basis,
+    load_b64_evict,
+    load_b64_row_meta,
+    load_bscales_u32_4,
+    load_xq_smem_m,
+)
 from piper_kernels.weights.trellis._amd.gemv_int8 import (
-    _gluon_splitk_bounds,
-    gluon_decode_row_groups,
+    gluon_int8_dot4_gemv_accumulate_k_blocks,
     gluon_step_bits_v2_2,
 )
-from piper_kernels.weights.trellis._amd.isa import gluon_dot4_i32_i8
 
 from .._gluon_common import MAX_GRID_Y, _load_tile_lane_i32, compile_gluon_kernel
 from .._routing_triton import ChunkRouting
@@ -44,23 +50,8 @@ _MODE_GENERAL = 2
 
 
 # ---------------------------------------------------------------------------
-# Shared RDNA4 wave32 Gluon helpers (also imported by gemv_int8.py)
+# Shared RDNA4 MoE slot-offset guard & output epilogue helpers
 # ---------------------------------------------------------------------------
-@gluon.jit
-def _batched_basis(nw: gl.constexpr):
-    """Return shared ``(nw, 32)`` wave32 coordinates and zero tensors."""
-    acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [nw, 1], [1, 0])
-    t_layout: gl.constexpr = gl.SliceLayout(0, acc_layout)
-    w_layout: gl.constexpr = gl.SliceLayout(1, acc_layout)
-    z_i32 = gl.zeros((nw, 32), dtype=gl.int32, layout=acc_layout)
-    z_i64 = gl.zeros((nw, 32), dtype=gl.int64, layout=acc_layout)
-    z_u8 = gl.zeros((nw, 32), dtype=gl.uint8, layout=acc_layout)
-    z_u64 = gl.zeros((nw, 32), dtype=gl.uint64, layout=acc_layout)
-    t_1d = gl.arange(0, 32, layout=t_layout)
-    w_ids = gl.arange(0, nw, layout=w_layout)
-    return t_1d, t_1d[None, :] + z_i32, w_ids, w_ids[:, None] + z_i32, z_i32, z_i64, z_u8, z_u64
-
-
 @gluon.jit
 def _load_validated_slot_base(
     slot_offsets_ptr,
@@ -79,116 +70,6 @@ def _load_validated_slot_base(
     vbase = (raw_sb >= 0) & (raw_sb <= max_slot_base) & ((raw_sb & slot_align_mask) == 0) & slot_ok
     sbase = gl.where(vbase, raw_sb, 0)
     return sob, boff, vbase, sbase
-
-
-@gluon.jit
-def _fence_i32(acc):
-    """Zero-instruction scheduling barrier bounding VGPR live ranges across K-blocks."""
-    return gl.inline_asm_elementwise(
-        asm="; fence",
-        constraints="=v,0",
-        args=[acc],
-        dtype=gl.int32,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@gluon.jit
-def _load_b64_evict(bs_u32, off):
-    return gl.load((bs_u32 + off).to(gl.pointer_type(gl.uint64)), eviction_policy="evict_first")
-
-
-@gluon.jit
-def _prep_b64_row_idx(
-    row_offsets_ptr, sob, row_idx, out_features, boff, sbase, vbase, bpr: gl.constexpr,
-    t_2d, z_i32, z_i64,
-):  # fmt: skip
-    ok = row_idx < out_features
-    r64 = gl.minimum(row_idx, out_features - 1).to(gl.int64)
-    off_lo = gl.load(row_offsets_ptr + sob + r64).to(gl.int64)
-    off_hi = gl.load(row_offsets_ptr + sob + r64 + 1).to(gl.int64)
-    ne, rw, wpb, sb, loff = _prep_b64_row_2d(
-        off_lo, off_hi, boff, sbase, vbase & ok, bpr, t_2d, z_i32, z_i64
-    )
-    return ok, r64, ne, rw, loff, wpb, wpb.to(gl.int64), sb
-
-
-@gluon.jit
-def _load_bscales_u32(bscale_u32_ptr, row_u32_base, bpr: gl.constexpr):
-    """Bulk-load ``bpr in (4, 8, 12, 16)`` uint8 block scales as 1..4 uint32 words."""
-    n_u32: gl.constexpr = bpr // 4
-    w0 = gl.load(bscale_u32_ptr + row_u32_base)
-    w1 = gl.load(bscale_u32_ptr + row_u32_base + 1) if n_u32 >= 2 else w0
-    w2 = gl.load(bscale_u32_ptr + row_u32_base + 2) if n_u32 >= 3 else w0
-    w3 = gl.load(bscale_u32_ptr + row_u32_base + 3) if n_u32 >= 4 else w0
-    return w0, w1, w2, w3
-
-
-@gluon.jit
-def _extract_bscale_u8(w0, w1, w2, w3, kb: gl.constexpr):
-    w = w0 if kb < 4 else (w1 if kb < 8 else (w2 if kb < 12 else w3))
-    sh: gl.constexpr = (kb % 4) * 8
-    return ((w >> sh) & 0xFF).to(gl.uint8)
-
-
-@gluon.jit
-def _prep_b64_row_2d(off_lo, off_hi, boff, sbase, valid_in, bpr: gl.constexpr, t_2d, z_i32, z_i64):
-    """Compute clamped 2-D ``(nw, 32)`` unified ``b64`` metadata for one output row."""
-    rel = off_lo - boff
-    wb = (off_hi - off_lo).to(gl.int32)
-    ne = valid_in & (rel >= 0) & (wb > 0)
-    rw = gl.where(ne, (sbase + gl.maximum(rel, 0) * bpr) >> 2, 0)[:, None] + z_i64
-    wpb = gl.where(ne, (wb >> 2).to(gl.int32), 0)[:, None] + z_i32
-    sb = (gl.minimum(gl.maximum(wb, 0) * 8, 128 * 12) // 128)[:, None] + z_i32
-    loff = gl.minimum(t_2d << 1, (gl.maximum(wpb - 1, 0) >> 1) << 1)
-    return ne, rw, wpb, sb, loff
-
-
-@gluon.jit
-def _dot4_accumulate_m(
-    pa, pb, x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b, a0, a1, a2, a3,
-    two_groups: gl.constexpr, active_m: gl.constexpr,
-):  # fmt: skip
-    """Accumulate 1 or 2 packed-INT8 ``v_dot4_i32_i8`` groups across ``active_m`` token lanes."""
-    a0 = gluon_dot4_i32_i8(pa, x0a, a0)
-    if two_groups:
-        a0 = gluon_dot4_i32_i8(pb, x0b, a0)
-    if active_m >= 2:
-        a1 = gluon_dot4_i32_i8(pa, x1a, a1)
-        if two_groups:
-            a1 = gluon_dot4_i32_i8(pb, x1b, a1)
-    if active_m >= 3:
-        a2 = gluon_dot4_i32_i8(pa, x2a, a2)
-        if two_groups:
-            a2 = gluon_dot4_i32_i8(pb, x2b, a2)
-    if active_m >= 4:
-        a3 = gluon_dot4_i32_i8(pa, x3a, a3)
-        if two_groups:
-            a3 = gluon_dot4_i32_i8(pb, x3b, a3)
-    return a0, a1, a2, a3
-
-
-@gluon.jit
-def _decode_b64_dot4_m(
-    w01, sc, x0, x1, x2, x3,
-    le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
-    a0, a1, a2, a3, active_m: gl.constexpr,
-):  # fmt: skip
-    """Decode one ``bs=256`` ``b64`` block and accumulate ``v_dot4_i32_i8`` for ``active_m``."""
-    pa, pb = gluon_decode_row_groups(
-        w01.to(gl.uint32), (w01 >> 32).to(gl.uint32), sc,
-        le_a, lo_a, odd_a, r0_a, d1_a, d1_a, d1_a,
-        le_b, lo_b, odd_b, r0_b, d1_b, True, False, False,
-    )  # fmt: skip
-    return _dot4_accumulate_m(
-        pa, pb,
-        x0.to(gl.uint32), (x0 >> 32).to(gl.uint32),
-        x1.to(gl.uint32), (x1 >> 32).to(gl.uint32),
-        x2.to(gl.uint32), (x2 >> 32).to(gl.uint32),
-        x3.to(gl.uint32), (x3 >> 32).to(gl.uint32),
-        a0, a1, a2, a3, True, active_m,
-    )  # fmt: skip
 
 
 @gluon.jit
@@ -316,13 +197,13 @@ def _decode_and_stash_short(
 ):  # fmt: skip
     le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(t_2d * 4, sb, wpb, 256, True, False)
     le_b, lo_b, odd_b, r0_b, d1_b = gluon_step_bits_v2_2(t_2d * 4 + 2, sb, wpb, 256, True, False)
-    a0, a1, a2, a3 = _decode_b64_dot4_m(
+    a0, a1, a2, a3 = decode_b64_dot4_m(
         w0, sc0, x0_0, x1_0, x2_0, x3_0,
         le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
         z_i32, z_i32, z_i32, z_i32, active_m,
     )  # fmt: skip
     if bpr == 2:
-        a0, a1, a2, a3 = _decode_b64_dot4_m(
+        a0, a1, a2, a3 = decode_b64_dot4_m(
             w1, sc1, x0_1, x1_1, x2_1, x3_1,
             le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
             a0, a1, a2, a3, active_m,
@@ -337,23 +218,24 @@ def _decode_bpr1_4burst_smem(
     x0, x1, x2, x3, t_2d, z_i32, z_i64, z_u8, active_m: gl.constexpr,
 ):  # fmt: skip
     """Issue all 4 rows' cold-DRAM loads simultaneously for ``bpr == 1``, then decode and stash."""
-    _, r0_64, ne0, rw0, loff0, wpb0, _, sb0 = _prep_b64_row_idx(
-        row_offsets_ptr, sob, n0 + w_ids, out_features, boff, sbase, vbase, 1, t_2d, z_i32, z_i64
-    )
-    _, r1_64, ne1, rw1, loff1, wpb1, _, sb1 = _prep_b64_row_idx(
+    _, r0_64, ne0, rw0, loff0, wpb0, _, sb0 = load_b64_row_meta(
+        row_offsets_ptr, sob, n0 + w_ids, out_features, boff, sbase, vbase, 1,
+        t_2d, z_i32, z_i64, True,
+    )  # fmt: skip
+    _, r1_64, ne1, rw1, loff1, wpb1, _, sb1 = load_b64_row_meta(
         row_offsets_ptr, sob, n0 + 4 + w_ids, out_features, boff, sbase, vbase, 1,
-        t_2d, z_i32, z_i64,
+        t_2d, z_i32, z_i64, True,
     )  # fmt: skip
-    _, r2_64, ne2, rw2, loff2, wpb2, _, sb2 = _prep_b64_row_idx(
+    _, r2_64, ne2, rw2, loff2, wpb2, _, sb2 = load_b64_row_meta(
         row_offsets_ptr, sob, n0 + 8 + w_ids, out_features, boff, sbase, vbase, 1,
-        t_2d, z_i32, z_i64,
+        t_2d, z_i32, z_i64, True,
     )  # fmt: skip
-    _, r3_64, ne3, rw3, loff3, wpb3, _, sb3 = _prep_b64_row_idx(
+    _, r3_64, ne3, rw3, loff3, wpb3, _, sb3 = load_b64_row_meta(
         row_offsets_ptr, sob, n0 + 12 + w_ids, out_features, boff, sbase, vbase, 1,
-        t_2d, z_i32, z_i64,
+        t_2d, z_i32, z_i64, True,
     )  # fmt: skip
-    w0, w1 = _load_b64_evict(bs_u32, rw0 + loff0), _load_b64_evict(bs_u32, rw1 + loff1)
-    w2, w3 = _load_b64_evict(bs_u32, rw2 + loff2), _load_b64_evict(bs_u32, rw3 + loff3)
+    w0, w1 = load_b64_evict(bs_u32, rw0 + loff0), load_b64_evict(bs_u32, rw1 + loff1)
+    w2, w3 = load_b64_evict(bs_u32, rw2 + loff2), load_b64_evict(bs_u32, rw3 + loff3)
     sc0 = gl.load(block_scales_ptr + blk_slot + r0_64)[:, None] + z_u8
     sc1 = gl.load(block_scales_ptr + blk_slot + r1_64)[:, None] + z_u8
     sc2 = gl.load(block_scales_ptr + blk_slot + r2_64)[:, None] + z_u8
@@ -384,15 +266,15 @@ def _decode_bpr2_pair_smem(
     slot_a: gl.constexpr, slot_b: gl.constexpr, active_m: gl.constexpr,
 ):  # fmt: skip
     """Issue 2 rows (4 blocks) together for ``bpr == 2``, decode, and stash to ``smem_out``."""
-    _, ra_64, ne_a, rw_a, loff_a, wpb_a, wpb_a64, sb_a = _prep_b64_row_idx(
-        row_offsets_ptr, sob, r_a, out_features, boff, sbase, vbase, 2, t_2d, z_i32, z_i64
+    _, ra_64, ne_a, rw_a, loff_a, wpb_a, wpb_a64, sb_a = load_b64_row_meta(
+        row_offsets_ptr, sob, r_a, out_features, boff, sbase, vbase, 2, t_2d, z_i32, z_i64, True
     )
-    _, rb_64, ne_b, rw_b, loff_b, wpb_b, wpb_b64, sb_b = _prep_b64_row_idx(
-        row_offsets_ptr, sob, r_b, out_features, boff, sbase, vbase, 2, t_2d, z_i32, z_i64
+    _, rb_64, ne_b, rw_b, loff_b, wpb_b, wpb_b64, sb_b = load_b64_row_meta(
+        row_offsets_ptr, sob, r_b, out_features, boff, sbase, vbase, 2, t_2d, z_i32, z_i64, True
     )
     pa_bs, pb_bs = bs_u32 + rw_a, bs_u32 + rw_b
-    wa0, wa1 = _load_b64_evict(pa_bs, loff_a), _load_b64_evict(pa_bs + wpb_a64, loff_a)
-    wb0, wb1 = _load_b64_evict(pb_bs, loff_b), _load_b64_evict(pb_bs + wpb_b64, loff_b)
+    wa0, wa1 = load_b64_evict(pa_bs, loff_a), load_b64_evict(pa_bs + wpb_a64, loff_a)
+    wb0, wb1 = load_b64_evict(pb_bs, loff_b), load_b64_evict(pb_bs + wpb_b64, loff_b)
     blka, blkb = blk_slot + ra_64 * 2, blk_slot + rb_64 * 2
     sca0 = gl.load(block_scales_ptr + blka)[:, None] + z_u8
     sca1 = gl.load(block_scales_ptr + blka + 1)[:, None] + z_u8
@@ -416,12 +298,12 @@ def _decode_bpr3_row_smem(
     slot_r: gl.constexpr, active_m: gl.constexpr,
 ):  # fmt: skip
     """1-block-ahead unrolled ``bpr == 3`` row decode keeping VGPR pressure bounded."""
-    _, r64, ne, rw, loff, wpb, wpb64, sb = _prep_b64_row_idx(
-        row_offsets_ptr, sob, row_idx, out_features, boff, sbase, vbase, 3, t_2d, z_i32, z_i64
+    _, r64, ne, rw, loff, wpb, wpb64, sb = load_b64_row_meta(
+        row_offsets_ptr, sob, row_idx, out_features, boff, sbase, vbase, 3, t_2d, z_i32, z_i64, True
     )
     blk = blk_slot + r64 * 3
     row_bs = bs_u32 + rw
-    w0, w1 = _load_b64_evict(row_bs, loff), _load_b64_evict(row_bs + wpb64, loff)
+    w0, w1 = load_b64_evict(row_bs, loff), load_b64_evict(row_bs + wpb64, loff)
     sc0 = gl.load(block_scales_ptr + blk)[:, None] + z_u8
     sc1 = gl.load(block_scales_ptr + blk + 1)[:, None] + z_u8
     le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(t_2d * 4, sb, wpb, 256, True, False)
@@ -431,13 +313,13 @@ def _decode_bpr3_row_smem(
         x0, x1, x2, x3 = _load_xq_b64_m(
             xq_u64, m0_64, m1_64, m2_64, m3_64, t_1d, 96, kb * 32, active_m
         )
-        a0, a1, a2, a3 = _decode_b64_dot4_m(
+        a0, a1, a2, a3 = decode_b64_dot4_m(
             w0, sc0, x0, x1, x2, x3,
             le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
             a0, a1, a2, a3, active_m,
         )  # fmt: skip
         if kb == 0:
-            w2 = _load_b64_evict(row_bs + 2 * wpb64, loff)
+            w2 = load_b64_evict(row_bs + 2 * wpb64, loff)
             sc2 = gl.load(block_scales_ptr + blk + 2)[:, None] + z_u8
             w0, sc0 = w1, sc1
             w1, sc1 = w2, sc2
@@ -501,44 +383,6 @@ def _run_batched_short(
 # Mode 1: Wide-K LDS (bs=256, bpr in 4/8/12/16), 4w/8w, 3-block-ahead weights
 # ---------------------------------------------------------------------------
 @gluon.jit
-def _store_xq_smem_lane(
-    smem_xq, xq_u64, m_i, off_t, xb_ok,
-    dst_row: gl.constexpr, nw: gl.constexpr, k_u64: gl.constexpr, needs_mask: gl.constexpr,
-):  # fmt: skip
-    ptr = xq_u64 + m_i.to(gl.int64) * k_u64 + off_t
-    val = gl.load(ptr, mask=xb_ok, other=0) if needs_mask else gl.load(ptr)
-    smem_xq.slice(dst_row, nw, dim=0).store(val)
-
-
-@gluon.jit
-def _load_xq_smem_m(
-    smem_xq, xq_u64, m0, m1, m2, m3, w_2d, t_2d,
-    bpr: gl.constexpr, smem_bpr: gl.constexpr, nw: gl.constexpr, active_m: gl.constexpr,
-):  # fmt: skip
-    k_u64: gl.constexpr = bpr * 32
-    b_passes: gl.constexpr = (bpr + nw - 1) // nw
-    needs_mask: gl.constexpr = (bpr % nw) != 0
-    for bp in gl.static_range(b_passes):
-        xb_raw = bp * nw + w_2d
-        xb_ok = xb_raw < bpr
-        xb = gl.minimum(xb_raw, bpr - 1).to(gl.int64) if needs_mask else xb_raw.to(gl.int64)
-        off_t = xb * 32 + t_2d.to(gl.int64)
-        _store_xq_smem_lane(smem_xq, xq_u64, m0, off_t, xb_ok, bp * nw, nw, k_u64, needs_mask)
-        if active_m >= 2:
-            _store_xq_smem_lane(
-                smem_xq, xq_u64, m1, off_t, xb_ok, smem_bpr + bp * nw, nw, k_u64, needs_mask
-            )
-        if active_m >= 3:
-            _store_xq_smem_lane(
-                smem_xq, xq_u64, m2, off_t, xb_ok, 2 * smem_bpr + bp * nw, nw, k_u64, needs_mask
-            )
-        if active_m >= 4:
-            _store_xq_smem_lane(
-                smem_xq, xq_u64, m3, off_t, xb_ok, 3 * smem_bpr + bp * nw, nw, k_u64, needs_mask
-            )
-
-
-@gluon.jit
 def _run_batched_lds(
     bs_u32, bscale_u32, row_scale_ptr, row_offsets_ptr, xq_u64, x_scale_ptr, output_ptr,
     smem_xq, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride, row0, out_features,
@@ -548,48 +392,27 @@ def _run_batched_lds(
     active_m: gl.constexpr, write_raw_int32: gl.constexpr,
 ):  # fmt: skip
     acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [nw, 1], [1, 0])
-    row_ok, row_safe, ne, rw, loff, wpb, wpb64, sb = _prep_b64_row_idx(
-        row_offsets_ptr, sob, row0, out_features, boff, sbase, vbase, bpr, t_2d, z_i32, z_i64
+    row_ok, row_safe, ne, rw, loff, wpb, wpb64, sb = load_b64_row_meta(
+        row_offsets_ptr, sob, row0, out_features, boff, sbase, vbase, bpr, t_2d, z_i32, z_i64, True
     )
     base = rw + loff
-    w0 = _load_b64_evict(bs_u32, base)
-    w1 = _load_b64_evict(bs_u32, base + wpb64)
-    w2 = _load_b64_evict(bs_u32, base + 2 * wpb64)
-    _load_xq_smem_m(smem_xq, xq_u64, m0, m1, m2, m3, w_2d, t_2d, bpr, smem_bpr, nw, active_m)
-    bs_words = _load_bscales_u32(bscale_u32, (bs_slot + row_safe * bpr) >> 2, bpr)
+    w0 = load_b64_evict(bs_u32, base)
+    w1 = load_b64_evict(bs_u32, base + wpb64)
+    w2 = load_b64_evict(bs_u32, base + 2 * wpb64)
+    load_xq_smem_m(smem_xq, xq_u64, m0, m1, m2, m3, w_2d, t_2d, bpr, smem_bpr, nw, active_m)
+    bs0, bs1, bs2, bs3 = load_bscales_u32_4(bscale_u32, (bs_slot + row_safe * bpr) >> 2, bpr // 4)
     gl.barrier()
 
     le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(t_2d * 4, sb, wpb, 256, True, False)
     le_b, lo_b, odd_b, r0_b, d1_b = gluon_step_bits_v2_2(t_2d * 4 + 2, sb, wpb, 256, True, False)
-    a0, a1, a2, a3 = z_i32, z_i32, z_i32, z_i32
-    for kb in gl.static_range(bpr):
-        wn = _load_b64_evict(bs_u32, base + (kb + 3) * wpb64) if kb < bpr - 3 else w2
-        x0 = smem_xq.slice(kb, 1, dim=0).load(acc_layout) + z_u64
-        x1 = (
-            smem_xq.slice(smem_bpr + kb, 1, dim=0).load(acc_layout) + z_u64 if active_m >= 2 else x0
-        )
-        x2 = (
-            smem_xq.slice(2 * smem_bpr + kb, 1, dim=0).load(acc_layout) + z_u64
-            if active_m >= 3
-            else x0
-        )
-        x3 = (
-            smem_xq.slice(3 * smem_bpr + kb, 1, dim=0).load(acc_layout) + z_u64
-            if active_m >= 4
-            else x0
-        )
-        sc = (
-            _extract_bscale_u8(bs_words[0], bs_words[1], bs_words[2], bs_words[3], kb)[:, None]
-            + z_u8
-        )
-        a0, a1, a2, a3 = _decode_b64_dot4_m(
-            w0, sc, x0, x1, x2, x3,
-            le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
-            a0, a1, a2, a3, active_m,
-        )  # fmt: skip
-        if kb < bpr - 1:
-            a0 = _fence_i32(a0)
-        w0, w1, w2 = w1, w2, wn
+    _, _, _, a0, a1, a2, a3 = decode_lds_half(
+        bs_u32, base, wpb64, smem_xq,
+        w0, w1, w2, bs0, bs1, bs2, bs3,
+        le_a, lo_a, odd_a, r0_a, d1_a,
+        le_b, lo_b, odd_b, r0_b, d1_b,
+        z_i32, z_i32, z_i32, z_i32, z_u8, z_u64,
+        acc_layout, smem_bpr, 0, bpr, bpr, active_m, 1, False,
+    )  # fmt: skip
 
     zero_i32 = gl.full((), 0, gl.int32)
     _store_row_m(
@@ -600,82 +423,18 @@ def _run_batched_lds(
 
 
 # ---------------------------------------------------------------------------
-# Mode 2: General zero-LDS (bs in 64/128/256, arbitrary bpr, Split-K)
+# Mode 2: General zero-LDS (bs in 64/128/256, arbitrary bpr, Split-K via L1)
 # ---------------------------------------------------------------------------
 @gluon.jit
-def _load_w_any_bs(bs_u32, off, two_groups: gl.constexpr):
-    if two_groups:
-        w01 = _load_b64_evict(bs_u32, off)
-        return w01.to(gl.uint32), (w01 >> 32).to(gl.uint32)
-    w = gl.load(bs_u32 + off, eviction_policy="evict_first")
-    return w, w
-
-
-@gluon.jit
-def _load_x_any_bs(xq_u32, m_i, kb64, k_u32, t_1d, block_size: gl.constexpr):
-    two_groups: gl.constexpr = block_size == 256
-    num_groups: gl.constexpr = block_size // 4
-    if two_groups:
-        xq_u64 = xq_u32.to(gl.pointer_type(gl.uint64))
-        x64 = gl.load(xq_u64 + m_i * (k_u32 >> 1) + kb64 * 32 + t_1d)[None, :]
-        return x64.to(gl.uint32), (x64 >> 32).to(gl.uint32)
-    if block_size >= 128:
-        xa = gl.load(xq_u32 + m_i * k_u32 + kb64 * 32 + t_1d)[None, :]
-        return xa, xa
-    xa = gl.load(xq_u32 + m_i * k_u32 + kb64 * num_groups + t_1d, mask=t_1d < num_groups, other=0)[
-        None, :
-    ]
-    return xa, xa
-
-
-@gluon.jit
-def _step_any_bs_kblock(
-    xq_u32, m0_64, m1_64, m2_64, m3_64, kb64, k_u32, t_1d,
-    we, wo, sc, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
-    a0, a1, a2, a3,
-    block_size: gl.constexpr, two_groups: gl.constexpr, active_m: gl.constexpr,
-):  # fmt: skip
-    x0a, x0b = _load_x_any_bs(xq_u32, m0_64, kb64, k_u32, t_1d, block_size)
-    x1a, x1b = (
-        _load_x_any_bs(xq_u32, m1_64, kb64, k_u32, t_1d, block_size)
-        if active_m >= 2
-        else (x0a, x0b)
-    )
-    x2a, x2b = (
-        _load_x_any_bs(xq_u32, m2_64, kb64, k_u32, t_1d, block_size)
-        if active_m >= 3
-        else (x0a, x0b)
-    )
-    x3a, x3b = (
-        _load_x_any_bs(xq_u32, m3_64, kb64, k_u32, t_1d, block_size)
-        if active_m >= 4
-        else (x0a, x0b)
-    )
-    pa, pb = gluon_decode_row_groups(
-        we, wo, sc,
-        le_a, lo_a, odd_a, r0_a, d1_a, d1_a, d1_a,
-        le_b, lo_b, odd_b, r0_b, d1_b, two_groups, False, False,
-    )  # fmt: skip
-    return _dot4_accumulate_m(
-        pa, pb, x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b, a0, a1, a2, a3, two_groups, active_m
-    )
-
-
-@gluon.jit
 def _run_batched_general(
-    bs_u32, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u32, x_scale_ptr, output_ptr,
-    sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride,
-    row0, out_features, blocks_per_row, num_pairs, pid_k, blk_start, blk_end,
-    p0, p1, p2, p3, m0, m1, m2, m3, v1, v2, v3, t_1d, t_2d, z_i32, z_i64, z_u8,
-    block_size: gl.constexpr, active_m: gl.constexpr,
+    bitstreams_ptr, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u32, x_scale_ptr,
+    output_ptr, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride,
+    row0, out_features, blocks_per_row, num_pairs, pid_k, split_k,
+    p0, p1, p2, p3, m0, m1, m2, m3, v1, v2, v3,
+    block_size: gl.constexpr, nw: gl.constexpr, active_m: gl.constexpr,
     write_raw_int32: gl.constexpr, is_splitk: gl.constexpr,
 ):  # fmt: skip
-    two_groups: gl.constexpr = block_size == 256
-    single_b32: gl.constexpr = not two_groups
-    exact_full: gl.constexpr = block_size >= 128
     num_steps: gl.constexpr = block_size // 2
-    num_groups: gl.constexpr = block_size // 4
-
     row_ok = row0 < out_features
     row_safe = gl.minimum(row0, out_features - 1).to(gl.int64)
     off_lo = gl.load(row_offsets_ptr + sob + row_safe).to(gl.int64)
@@ -684,46 +443,18 @@ def _run_batched_general(
     wb = (off_hi - off_lo).to(gl.int32)
     ne = vbase & row_ok & (rel >= 0) & (wb > 0)
     bpr64 = blocks_per_row.to(gl.int64)
-    rw = gl.where(ne, (sbase + gl.maximum(rel, 0) * bpr64) >> 2, 0)[:, None] + z_i64
-    wpb = gl.where(ne, (wb >> 2).to(gl.int32), 0)[:, None] + z_i32
-    sb = (gl.minimum(gl.maximum(wb, 0) * 8, num_steps * 12) // num_steps)[:, None] + z_i32
-    max_w = gl.maximum(wpb - 1, 0)
-    loff = gl.minimum(t_2d, max_w) if single_b32 else gl.minimum(t_2d << 1, (max_w >> 1) << 1)
-    base, wpb64 = rw + loff, wpb.to(gl.int64)
-
-    first_a = (t_2d * 4) if two_groups else (t_2d * 2)
-    le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(
-        first_a, sb, wpb, block_size, exact_full, single_b32
-    )
-    if two_groups:
-        le_b, lo_b, odd_b, r0_b, d1_b = gluon_step_bits_v2_2(
-            t_2d * 4 + 2, sb, wpb, block_size, exact_full, single_b32
-        )
-    else:
-        le_b, lo_b, odd_b, r0_b, d1_b = le_a, lo_a, odd_a, r0_a, d1_a
-
-    k_u32, blk_row = bpr64 * num_groups, bs_slot + row_safe * bpr64
+    row_base0 = sbase + gl.maximum(rel, 0) * bpr64
+    eff_sb = gl.minimum(gl.maximum(wb, 0) * 8, num_steps * 12) // num_steps
+    blk_row = bs_slot + row_safe * bpr64
     m0_64, m1_64 = m0.to(gl.int64), m1.to(gl.int64)
     m2_64, m3_64 = m2.to(gl.int64), m3.to(gl.int64)
-    a0, a1, a2, a3 = z_i32, z_i32, z_i32, z_i32
-    if blk_start < blk_end:
-        we0, wo0 = _load_w_any_bs(bs_u32, base + blk_start.to(gl.int64) * wpb64, two_groups)
-        sc0 = gl.load(block_scales_ptr + blk_row + blk_start)[:, None] + z_u8
-        for kb in tl.range(blk_start, blk_end - 1):
-            kb64 = kb.to(gl.int64)
-            wen, won = _load_w_any_bs(bs_u32, base + (kb64 + 1) * wpb64, two_groups)
-            scn = gl.load(block_scales_ptr + blk_row + kb + 1)[:, None] + z_u8
-            a0, a1, a2, a3 = _step_any_bs_kblock(
-                xq_u32, m0_64, m1_64, m2_64, m3_64, kb64, k_u32, t_1d, we0, wo0, sc0,
-                le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
-                a0, a1, a2, a3, block_size, two_groups, active_m,
-            )  # fmt: skip
-            we0, wo0, sc0 = wen, won, scn
-        a0, a1, a2, a3 = _step_any_bs_kblock(
-            xq_u32, m0_64, m1_64, m2_64, m3_64, (blk_end - 1).to(gl.int64), k_u32, t_1d,
-            we0, wo0, sc0, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
-            a0, a1, a2, a3, block_size, two_groups, active_m,
-        )  # fmt: skip
+    a0, a1, a2, a3, _, _, _, _ = gluon_int8_dot4_gemv_accumulate_k_blocks(
+        xq_u32, bitstreams_ptr, block_scales_ptr,
+        blk_row, row_base0, wb, eff_sb, ne,
+        m0_64, m1_64, m2_64, m3_64, m0_64, m0_64, m0_64, m0_64,
+        pid_k, blocks_per_row, split_k,
+        block_size=block_size, block_m=active_m, is_splitk=is_splitk, unroll_k=1, nw=nw,
+    )  # fmt: skip
     _store_row_m(
         a0, a1, a2, a3, ne, x_scale_ptr, row_scale_ptr, output_ptr,
         slot, rscale_slot_stride, row_safe, row_ok, out_features, num_pairs, pid_k,
@@ -736,9 +467,9 @@ def _run_batched_general(
 # ---------------------------------------------------------------------------
 @gluon.jit
 def _dispatch_batched_mode(
-    xq_u32_ptr, x_scale_ptr, bs_u32, block_scales_ptr, row_scale_ptr, row_offsets_ptr, output_ptr,
-    smem, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride,
-    n0, row0, out_features, blocks_per_row, num_pairs, pid_k, blk_start, blk_end,
+    xq_u32_ptr, x_scale_ptr, bitstreams_ptr, bs_u32, block_scales_ptr, row_scale_ptr,
+    row_offsets_ptr, output_ptr, smem, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride,
+    n0, row0, out_features, blocks_per_row, num_pairs, pid_k, split_k,
     p0, p1, p2, p3, m0, m1, m2, m3, v1, v2, v3,
     t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
     mode: gl.constexpr, block_size: gl.constexpr, bpr: gl.constexpr, smem_bpr: gl.constexpr,
@@ -763,11 +494,11 @@ def _dispatch_batched_mode(
         )  # fmt: skip
     else:
         _run_batched_general(
-            bs_u32, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u32_ptr, x_scale_ptr,
-            output_ptr, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride,
-            row0, out_features, blocks_per_row, num_pairs, pid_k, blk_start, blk_end,
+            bitstreams_ptr, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u32_ptr,
+            x_scale_ptr, output_ptr, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride,
+            row0, out_features, blocks_per_row, num_pairs, pid_k, split_k,
             p0, p1, p2, p3, m0, m1, m2, m3, v1, v2, v3,
-            t_1d, t_2d, z_i32, z_i64, z_u8, block_size, active_m, write_raw_int32, is_splitk,
+            block_size, nw, active_m, write_raw_int32, is_splitk,
         )  # fmt: skip
 
 
@@ -841,7 +572,7 @@ def trellis_moe_int8_batched_kernel(
         tile_pair_ids_ptr, pair_base, 3, m0, top_k, per_expert_input, block_m >= 4
     )
 
-    t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64 = _batched_basis(nw)
+    t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64 = gluon_wave32_basis(nw)
     row0 = n0 + w_ids
     min_slot_bytes: gl.constexpr = 8 if block_size == 256 else 4
     sob, boff, vbase, sbase = _load_validated_slot_base(
@@ -851,11 +582,6 @@ def trellis_moe_int8_batched_kernel(
     bs_u32 = bitstreams_ptr.to(gl.pointer_type(gl.uint32))
     bs_slot = slot * bscale_slot_stride
     pid_k = gl.program_id(2) if is_splitk else gl.full((), 0, gl.int32)
-    blk_start, blk_end = (
-        _gluon_splitk_bounds(blocks_per_row, pid_k, split_k, is_splitk)
-        if mode == 2
-        else (pid_k, pid_k)
-    )
 
     smem_bpr: gl.constexpr = 4 if bpr == 4 else (8 if bpr == 8 else 16)
     if mode == 0:
@@ -869,27 +595,27 @@ def trellis_moe_int8_batched_kernel(
 
     if not v1:
         _dispatch_batched_mode(
-            xq_u32_ptr, x_scale_ptr, bs_u32, block_scales_ptr, row_scale_ptr, row_offsets_ptr,
-            output_ptr, smem, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride,
-            n0, row0, out_features, blocks_per_row, num_pairs, pid_k, blk_start, blk_end,
+            xq_u32_ptr, x_scale_ptr, bitstreams_ptr, bs_u32, block_scales_ptr, row_scale_ptr,
+            row_offsets_ptr, output_ptr, smem, sob, boff, sbase, vbase, bs_slot, slot,
+            rscale_slot_stride, n0, row0, out_features, blocks_per_row, num_pairs, pid_k, split_k,
             p0, p0, p0, p0, m0, m0, m0, m0, False, False, False,
             t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
             mode, block_size, bpr, smem_bpr, nw, 1, write_raw_int32, is_splitk,
         )  # fmt: skip
     elif (block_m == 2) or (not v2):
         _dispatch_batched_mode(
-            xq_u32_ptr, x_scale_ptr, bs_u32, block_scales_ptr, row_scale_ptr, row_offsets_ptr,
-            output_ptr, smem, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride,
-            n0, row0, out_features, blocks_per_row, num_pairs, pid_k, blk_start, blk_end,
+            xq_u32_ptr, x_scale_ptr, bitstreams_ptr, bs_u32, block_scales_ptr, row_scale_ptr,
+            row_offsets_ptr, output_ptr, smem, sob, boff, sbase, vbase, bs_slot, slot,
+            rscale_slot_stride, n0, row0, out_features, blocks_per_row, num_pairs, pid_k, split_k,
             p0, p1, p0, p0, m0, m1, m0, m0, v1, False, False,
             t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
             mode, block_size, bpr, smem_bpr, nw, 2, write_raw_int32, is_splitk,
         )  # fmt: skip
     else:
         _dispatch_batched_mode(
-            xq_u32_ptr, x_scale_ptr, bs_u32, block_scales_ptr, row_scale_ptr, row_offsets_ptr,
-            output_ptr, smem, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride,
-            n0, row0, out_features, blocks_per_row, num_pairs, pid_k, blk_start, blk_end,
+            xq_u32_ptr, x_scale_ptr, bitstreams_ptr, bs_u32, block_scales_ptr, row_scale_ptr,
+            row_offsets_ptr, output_ptr, smem, sob, boff, sbase, vbase, bs_slot, slot,
+            rscale_slot_stride, n0, row0, out_features, blocks_per_row, num_pairs, pid_k, split_k,
             p0, p1, p2, p3, m0, m1, m2, m3, True, True, v3,
             t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
             mode, block_size, bpr, smem_bpr, nw, 4, write_raw_int32, is_splitk,
