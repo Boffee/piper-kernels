@@ -109,39 +109,6 @@ def _validate_int32_1d(
         raise ValueError(f"{name} must have shape [{batch}], got {tuple(tensor.shape)}")
 
 
-def _validate_conv_pending_and_indices(
-    pending_x: torch.Tensor | None,
-    pending_len: torch.Tensor | None,
-    state_indices: torch.Tensor | None,
-    *,
-    has_state: bool,
-    batch: int | torch.SymInt,
-    channels: int | torch.SymInt,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> None:
-    if (pending_x is None) != (pending_len is None):
-        raise ValueError("pending_x and pending_len must be provided together")
-    if pending_x is not None:
-        assert pending_len is not None
-        _require_strided(pending_x, name="pending_x")
-        if pending_x.device != device:
-            raise ValueError(f"pending_x must be on {device}, got {pending_x.device}")
-        if pending_x.dtype is not dtype:
-            raise ValueError(f"pending_x dtype ({pending_x.dtype}) must match x ({dtype})")
-        if pending_x.ndim != 3 or pending_x.shape[0] != batch or pending_x.shape[2] != channels:
-            raise ValueError(
-                f"pending_x must have shape [{batch}, pending_cap, {channels}], "
-                f"got {tuple(pending_x.shape)}"
-            )
-        _validate_int32_1d(pending_len, name="pending_len", batch=batch, device=device)
-
-    if state_indices is not None:
-        if not has_state:
-            raise ValueError("state_indices requires conv_state to be provided")
-        _validate_int32_1d(state_indices, name="state_indices", batch=batch, device=device)
-
-
 def _validate_conv_state_shape(
     conv_state: torch.Tensor,
     *,
@@ -233,7 +200,22 @@ def _validate_conv_state(
         )
 
 
-def _validate_causal_conv1d(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
+def _validate_conv_state_indices(
+    tensor: torch.Tensor | None,
+    *,
+    name: str,
+    has_state: bool,
+    batch: int | torch.SymInt,
+    device: torch.device,
+) -> None:
+    if tensor is None:
+        return
+    if not has_state:
+        raise ValueError(f"{name} requires conv_state to be provided")
+    _validate_int32_1d(tensor, name=name, batch=batch, device=device)
+
+
+def _validate_causal_conv1d(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -241,8 +223,6 @@ def _validate_causal_conv1d(  # noqa: PLR0913, PLR0917 - mirrors custom_op schem
     activation: str,
     conv_state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
-    pending_x: torch.Tensor | None,
-    pending_len: torch.Tensor | None,
     commit: bool,
     conv_state_pos: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, int | torch.SymInt]:
@@ -273,25 +253,18 @@ def _validate_causal_conv1d(  # noqa: PLR0913, PLR0917 - mirrors custom_op schem
     weight_2d, kernel_size = _validate_conv_weight_bias(
         weight, bias, channels=channels, dtype=dtype, device=device
     )
-    _validate_conv_pending_and_indices(
-        pending_x,
-        pending_len,
-        state_indices,
-        has_state=conv_state is not None,
-        batch=batch,
-        channels=channels,
-        dtype=dtype,
-        device=device,
+    has_state = conv_state is not None
+    _validate_conv_state_indices(
+        state_indices, name="state_indices", has_state=has_state, batch=batch, device=device
     )
-    if conv_state_pos is not None:
-        if conv_state is None:
-            raise ValueError("conv_state_pos requires conv_state to be provided")
-        _validate_int32_1d(conv_state_pos, name="conv_state_pos", batch=batch, device=device)
+    _validate_conv_state_indices(
+        conv_state_pos, name="conv_state_pos", has_state=has_state, batch=batch, device=device
+    )
 
     state_len = (kernel_size - 1) * dilation
     if conv_state is not None:
         has_state_len = True if isinstance(state_len, torch.SymInt) else state_len > 0
-        will_mutate = has_state_len and (commit or pending_x is not None)
+        will_mutate = has_state_len and commit
         _validate_conv_state(
             conv_state,
             batch=batch,
@@ -308,8 +281,6 @@ def _validate_causal_conv1d(  # noqa: PLR0913, PLR0917 - mirrors custom_op schem
                 ("x", x),
                 ("weight", weight),
                 ("bias", bias),
-                ("pending_x", pending_x),
-                ("pending_len", pending_len),
                 ("state_indices", state_indices),
                 ("conv_state_pos", conv_state_pos),
             ):
@@ -320,7 +291,7 @@ def _validate_causal_conv1d(  # noqa: PLR0913, PLR0917 - mirrors custom_op schem
 
 
 @torch.library.custom_op("piper_kernels::causal_conv1d", mutates_args=("conv_state",))
-def _causal_conv1d_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema requires flat positional args
+def _causal_conv1d_op(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -328,12 +299,10 @@ def _causal_conv1d_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema requ
     activation: str,
     conv_state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
-    pending_x: torch.Tensor | None,
-    pending_len: torch.Tensor | None,
     commit: bool,
     conv_state_pos: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices, pending_x, pending_len)
+    tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices)
     cached = _VALIDATED_CONV1D.get()
     if cached is not None:
         _VALIDATED_CONV1D.set(None)
@@ -347,8 +316,6 @@ def _causal_conv1d_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema requ
             activation,
             conv_state,
             state_indices,
-            pending_x,
-            pending_len,
             commit,
             conv_state_pos,
         )
@@ -371,14 +338,12 @@ def _causal_conv1d_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema requ
         conv_state=conv_state,
         conv_state_pos=conv_state_pos,
         state_indices=state_indices,
-        pending_x=pending_x,
-        pending_len=pending_len,
         commit=commit,
     )
 
 
 @_causal_conv1d_op.register_fake
-def _causal_conv1d_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
+def _causal_conv1d_fake(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -386,12 +351,10 @@ def _causal_conv1d_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     activation: str,
     conv_state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
-    pending_x: torch.Tensor | None,
-    pending_len: torch.Tensor | None,
     commit: bool,
     conv_state_pos: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices, pending_x, pending_len)
+    tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices)
     _reject_autograd(*tensors, operator="causal_conv1d")
     _validate_causal_conv1d(
         x,
@@ -401,15 +364,13 @@ def _causal_conv1d_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
         activation,
         conv_state,
         state_indices,
-        pending_x,
-        pending_len,
         commit,
         conv_state_pos,
     )
     return torch.empty(x.shape, dtype=x.dtype, device=x.device)
 
 
-def causal_conv1d(  # noqa: PLR0913 - public API mirrors causal_conv1d_reference
+def causal_conv1d(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
@@ -419,8 +380,6 @@ def causal_conv1d(  # noqa: PLR0913 - public API mirrors causal_conv1d_reference
     conv_state: torch.Tensor | None = None,
     conv_state_pos: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
-    pending_x: torch.Tensor | None = None,
-    pending_len: torch.Tensor | None = None,
     commit: bool = True,
 ) -> torch.Tensor:
     """Apply parameterized causal depthwise 1-D convolution with optional state caching.
@@ -443,33 +402,30 @@ def causal_conv1d(  # noqa: PLR0913 - public API mirrors causal_conv1d_reference
             ``[num_slots, ring_size, channels]`` with
             ``ring_size >= (kernel_size - 1) * dilation + 1``
             (compatible with single-kernel fused ``gated_delta_net`` decode). Mutated in
-            place when ``commit=True`` or ``pending_x`` is provided.
+            place when ``commit=True`` and ``state_len > 0``.
         conv_state_pos: Optional read-only 1-D ``int32`` ring cursor ``[batch]`` (token
             position modulo ``ring_size`` before this step; requires ``conv_state``).
             History taps are read from ``(pos - state_len .. pos - 1) mod ring_size`` and
-            newly committed tokens are written at ``(pos + j) mod ring_size``. Never
-            mutated by ``causal_conv1d``.
+            newly committed tokens are written at ``(pos + j) mod ring_size``. When
+            ``ring_size >= state_len + seq_len``, every committed token is written into
+            free ring slots without overwriting prior history, allowing speculative MTP
+            callers to commit any accepted prefix ``0..seq_len`` simply by advancing
+            ``conv_state_pos += n_acc``. Never mutated by ``causal_conv1d``.
         state_indices: Optional 1-D ``int32`` slot mapping of shape ``[batch]`` into
             ``conv_state``; indices ``< 0`` or ``>= num_slots`` are treated as zero
-            initial history and skipped on writeback. For mutating calls (``commit=True``
-            or ``pending_x`` provided), valid in-range slot indices within a batch must
-            be distinct (an unchecked caller precondition to avoid inference-time content
-            scans or host readbacks; duplicate out-of-range guard slots are allowed).
-            When ``None``, row ``b`` maps to ``conv_state[b]``.
-        pending_x: Optional uncommitted draft tokens ``[batch, pending_cap, channels]``
-            from a prior speculative verify pass (must be paired with ``pending_len``).
-        pending_len: Optional 1-D ``int32`` accepted prefix counts ``[batch]`` clamped
-            to ``[0, pending_cap]``; replayed into ``conv_state`` before evaluating ``x``.
-        commit: When ``True`` (default), advance ``conv_state`` through ``pending_x``
-            (if provided) and ``x``. When ``False``, evaluate ``x`` read-only while
-            committing only ``pending_x[:pending_len]`` (leaving ``conv_state`` untouched
-            when ``pending_x`` is ``None``).
+            initial history and skipped on writeback. For mutating calls (``commit=True``),
+            valid in-range slot indices within a batch must be distinct (an unchecked caller
+            precondition to avoid inference-time content scans or host readbacks; duplicate
+            out-of-range guard slots are allowed). When ``None``, row ``b`` maps to
+            ``conv_state[b]``.
+        commit: When ``True`` (default), advance ``conv_state`` through ``x``. When
+            ``False``, evaluate ``x`` read-only without mutating ``conv_state``.
 
     Returns:
         Convolved activations of shape ``[batch, seq_len, channels]`` in ``x.dtype``.
         Accumulates in FP32 and never issues host readbacks or synchronizations.
     """
-    tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices, pending_x, pending_len)
+    tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices)
     _reject_autograd(*tensors, operator="causal_conv1d")
     _validate_causal_conv1d(
         x,
@@ -479,8 +435,6 @@ def causal_conv1d(  # noqa: PLR0913 - public API mirrors causal_conv1d_reference
         activation,
         conv_state,
         state_indices,
-        pending_x,
-        pending_len,
         commit,
         conv_state_pos,
     )
@@ -495,8 +449,6 @@ def causal_conv1d(  # noqa: PLR0913 - public API mirrors causal_conv1d_reference
             activation,
             conv_state,
             state_indices,
-            pending_x,
-            pending_len,
             commit,
             conv_state_pos,
         )
@@ -509,8 +461,6 @@ def causal_conv1d(  # noqa: PLR0913 - public API mirrors causal_conv1d_reference
             activation,
             conv_state,
             state_indices,
-            pending_x,
-            pending_len,
             commit,
             conv_state_pos,
         )

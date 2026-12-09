@@ -259,38 +259,6 @@ def _eval_conv_shift(
     return acc.to(x_raw.dtype).to(tl.float32), h1, h2, x_raw
 
 
-@triton.jit
-def _store_conv_shift(
-    cs_base,
-    ch_base,
-    offs_d,
-    c_mask,
-    c_valid,
-    write_mask,
-    ring_pos,
-    seq_len,
-    ring_size,
-    stride_cst,
-    h0,
-    h1,
-    h2,
-    pow2_ring: tl.constexpr,
-    kernel_size: tl.constexpr,
-):
-    """Commit final ``min(seq_len, kernel_size - 1)`` tokens from shift registers branchlessly."""
-    offs_c = ch_base + offs_d
-    m = c_mask & c_valid & write_mask
-    if kernel_size >= 2:
-        idx = _ring_wrap(ring_pos + seq_len - 1, ring_size, pow2_ring=pow2_ring)
-        tl.store(cs_base + idx * stride_cst + offs_c, h2, mask=m & (seq_len >= 1))
-    if kernel_size >= 3:
-        idx = _ring_wrap(ring_pos + seq_len - 2, ring_size, pow2_ring=pow2_ring)
-        tl.store(cs_base + idx * stride_cst + offs_c, h1, mask=m & (seq_len >= 2))
-    if kernel_size >= 4:
-        idx = _ring_wrap(ring_pos + seq_len - 3, ring_size, pow2_ring=pow2_ring)
-        tl.store(cs_base + idx * stride_cst + offs_c, h0, mask=m & (seq_len >= 3))
-
-
 @triton.jit(do_not_specialize=("seq_len",))
 def gdn_recurrent_kernel(  # noqa: C901 - fused speculative GDN recurrent kernel
     q_ptr,
@@ -685,78 +653,38 @@ def gdn_recurrent_kernel(  # noqa: C901 - fused speculative GDN recurrent kernel
             mask=v_mask,
         )
 
-    if has_conv:
-        # Single seq_len > 0 guard keeps store-address registers out of the loop while keeping
-        # conv-shift and GDN state commit completely branchless inside the epilogue.
-        if commit_x:  # noqa: SIM102
-            if seq_len > 0:
-                if has_conv_state:
-                    _store_conv_shift(
-                        cs_base,
-                        q_ch_base,
-                        offs_k,
-                        k_mask,
-                        c_valid,
-                        is_qk_owner,
-                        ring_pos,
-                        seq_len,
-                        ring_size,
-                        stride_cst,
-                        qh0,
-                        qh1,
-                        qh2,
-                        pow2_ring=pow2_ring,
-                        kernel_size=kernel_size,
+    if has_conv and has_conv_state and commit_x and kernel_size >= 2:  # noqa: SIM102
+        # Inline fused commit only runs when ring_size >= state_len + seq_len, so writing every
+        # raw token to (ring_pos + t) % ring_size in the epilogue is cross-CTA race-free,
+        # preserves every speculative prefix 0..seq_len for conv_state_pos += n_acc, and keeps
+        # ring-store address registers out of the main recurrence loop.
+        if c_valid:
+            for t in range(seq_len):
+                dst_row = (
+                    cs_base + _ring_wrap(ring_pos + t, ring_size, pow2_ring=pow2_ring) * stride_cst
+                )
+                if is_qk_owner:
+                    qx_w = tl.load(
+                        q_head_ptr + t * stride_qt + offs_k * stride_qd, mask=k_mask, other=0.0
                     )
-                    _store_conv_shift(
-                        cs_base,
-                        k_ch_base,
-                        offs_k,
-                        k_mask,
-                        c_valid,
-                        is_qk_owner,
-                        ring_pos,
-                        seq_len,
-                        ring_size,
-                        stride_cst,
-                        kh0,
-                        kh1,
-                        kh2,
-                        pow2_ring=pow2_ring,
-                        kernel_size=kernel_size,
+                    kx_w = tl.load(
+                        k_head_ptr + t * stride_kt + offs_k * stride_kd, mask=k_mask, other=0.0
                     )
-                    _store_conv_shift(
-                        cs_base,
-                        v_ch_base,
-                        offs_v,
-                        v_mask,
-                        c_valid,
-                        True,
-                        ring_pos,
-                        seq_len,
-                        ring_size,
-                        stride_cst,
-                        vh0,
-                        vh1,
-                        vh2,
-                        pow2_ring=pow2_ring,
-                        kernel_size=kernel_size,
-                    )
-                if has_state:
-                    state_base = state_ptr + s_slot * stride_sb + hv * stride_sh
-                    tl.store(
-                        state_base + offs_k[:, None] * stride_sk + offs_v[None, :] * stride_sv,
-                        s_tile.to(state_ptr.dtype.element_ty),
-                        mask=sv_mask & s_valid,
-                    )
-    elif has_state and commit_x:
-        did_step = (seq_len > 0) | (p_len > 0) if has_pending else (seq_len > 0)
-        if s_valid & did_step:
+                    tl.store(dst_row + q_ch_base + offs_k, qx_w, mask=k_mask)
+                    tl.store(dst_row + k_ch_base + offs_k, kx_w, mask=k_mask)
+                vx_w = tl.load(
+                    v_head_ptr + t * stride_vt + offs_v * stride_vd, mask=v_mask, other=0.0
+                )
+                tl.store(dst_row + v_ch_base + offs_v, vx_w, mask=v_mask)
+
+    if has_state and commit_x:
+        did_step = (seq_len > 0) | (p_len > 0) if (has_pending and not has_conv) else (seq_len > 0)
+        if did_step:
             state_base = state_ptr + s_slot * stride_sb + hv * stride_sh
             tl.store(
                 state_base + offs_k[:, None] * stride_sk + offs_v[None, :] * stride_sv,
                 s_tile.to(state_ptr.dtype.element_ty),
-                mask=sv_mask,
+                mask=sv_mask & s_valid,
             )
 
 
@@ -2435,8 +2363,6 @@ def gated_delta_net_triton(
             conv_state=conv_state,
             conv_state_pos=conv_state_pos,
             state_indices=state_indices,
-            pending_x=None,
-            pending_len=None,
             commit=commit,
         )
         query = qkv_conv[:, :, :qk_dim].view(batch, seq_len, h_k, d_k)

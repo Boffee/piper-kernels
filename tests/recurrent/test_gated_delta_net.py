@@ -3510,3 +3510,114 @@ def test_gdn_fused_conv_speculative_cudagraph(device: str, ring_size: int, commi
                 assert torch.equal(static_conv, cs_init)
         torch.testing.assert_close(static_state, ref_state, atol=2e-2, rtol=2e-2)
         assert torch.equal(static_conv, ref_conv)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    ("seq_len", "ring_size"),
+    [(4, 8), (6, 16), (5, 9)],
+    ids=["v4-ring8", "v6-ring16", "v5-nonpow2-ring9"],
+)
+def test_gdn_fused_conv_speculative_ring_prefix_preserved(
+    device: str,
+    seq_len: int,
+    ring_size: int,
+) -> None:
+    """Fused inline conv commit writes every prefix token 0..V without overwriting prior taps."""
+    torch.manual_seed(3700 + seq_len * 13 + ring_size)
+    batch, h_k, h_v, d_k, d_v = 4, 4, 8, 64, 64
+    qk_dim = h_k * d_k
+    c_dim = 2 * qk_dim + h_v * d_v
+    state_len = 3
+    dtype = torch.float32
+
+    # Build a full sequence, seed ring history from prefix tokens, then run fused commit=True.
+    prefill_len = 5
+    x_full = torch.randn(batch, prefill_len + seq_len + 1, c_dim, device=device, dtype=dtype) * 0.3
+    cw = torch.randn(c_dim, 4, device=device, dtype=dtype) * 0.2
+    cb = torch.randn(c_dim, device=device, dtype=dtype) * 0.05
+    a_log = torch.randn(h_v, device=device, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn(h_v, device=device, dtype=torch.float32) * 0.1
+
+    ring = torch.zeros(batch, ring_size, c_dim, device=device, dtype=dtype)
+    pos = torch.tensor([0, 2, ring_size - 1, 7], device=device, dtype=torch.int32)
+    with torch.inference_mode():
+        y_conv_full = causal_conv1d(x_full, cw, cb, activation="silu")
+        _ = causal_conv1d(
+            x_full[:, :prefill_len],
+            cw,
+            cb,
+            activation="silu",
+            conv_state=ring,
+            conv_state_pos=pos,
+            commit=True,
+        )
+        pos = pos + prefill_len
+
+        draft = x_full[:, prefill_len : prefill_len + seq_len]
+        q = draft[:, :, :qk_dim].view(batch, seq_len, h_k, d_k)
+        k = draft[:, :, qk_dim : 2 * qk_dim].view(batch, seq_len, h_k, d_k)
+        v = draft[:, :, 2 * qk_dim :].view(batch, seq_len, h_v, d_v)
+        a_raw = torch.randn(batch, seq_len, h_v, device=device, dtype=dtype) * 0.2
+        b_raw = torch.randn(batch, seq_len, h_v, device=device, dtype=dtype) * 0.2
+        st = torch.zeros(batch, h_v, d_k, d_v, device=device, dtype=torch.float32)
+
+        ring_ref = ring.clone()
+        st_ref = st.clone()
+        out, launched = _record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                a_raw,
+                b_raw,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                state=st,
+                conv_weight=cw,
+                conv_bias=cb,
+                conv_state=ring,
+                conv_state_pos=pos,
+                commit=True,
+            )
+        )
+        assert launched == ["gdn_recurrent_kernel"], launched
+        ref = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            a_raw,
+            b_raw,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            state=st_ref,
+            conv_weight=cw,
+            conv_bias=cb,
+            conv_state=ring_ref,
+            conv_state_pos=pos,
+            commit=True,
+        )
+        torch.testing.assert_close(out, ref, atol=2e-4, rtol=2e-4)
+        torch.testing.assert_close(st, st_ref, atol=2e-4, rtol=2e-4)
+        assert torch.equal(ring, ring_ref)
+
+        # Verify every accepted prefix n_acc in [0, 1, 2, seq_len] yields exact next-token taps!
+        accepted = [0, 1, min(2, seq_len), seq_len]
+        next_pos = pos + torch.tensor(accepted, device=device, dtype=torch.int32)
+        next_tok = torch.stack(
+            [x_full[b, prefill_len + acc : prefill_len + acc + 1] for b, acc in enumerate(accepted)]
+        )
+        y_next = causal_conv1d(
+            next_tok,
+            cw,
+            cb,
+            activation="silu",
+            conv_state=ring,
+            conv_state_pos=next_pos,
+            commit=False,
+        )
+        for b, acc in enumerate(accepted):
+            assert ring_size >= state_len + seq_len
+            torch.testing.assert_close(
+                y_next[b, 0], y_conv_full[b, prefill_len + acc], atol=1e-5, rtol=1e-5
+            )

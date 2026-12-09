@@ -58,47 +58,44 @@ def _bench_us(
 def _bench_conv1d(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
     print(f"\n=== causal_conv1d ({dtype}) ===")
     cases = [
-        ("GDN decode M=1", 1, 1, 8192, 4, 1, "silu", False),
-        ("GDN MTP verify K=4+replay", 1, 4, 8192, 4, 1, "silu", True),
-        ("GDN prefill T=2048", 1, 2048, 8192, 4, 1, "silu", False),
-        ("PLE decode M=1 (d=3)", 1, 1, 160, 4, 3, "none", False),
-        ("PLE MTP verify K=4+replay (d=3)", 1, 4, 160, 4, 3, "none", True),
-        ("PLE prefill T=2048 (d=3)", 1, 2048, 160, 4, 3, "none", False),
+        ("GDN decode M=1", 1, 1, 8192, 4, 1, "silu", 0),
+        ("GDN MTP verify K=4 (ring8)", 1, 4, 8192, 4, 1, "silu", 8),
+        ("GDN prefill T=2048", 1, 2048, 8192, 4, 1, "silu", 0),
+        ("PLE decode M=1 (d=3)", 1, 1, 160, 4, 3, "none", 0),
+        ("PLE MTP verify K=4 (d=3, r16)", 1, 4, 160, 4, 3, "none", 16),
+        ("PLE prefill T=2048 (d=3)", 1, 2048, 160, 4, 3, "none", 0),
     ]
-    for label, batch, seq_len, channels, k, d, act, with_pending in cases:
+    for label, batch, seq_len, channels, k, d, act, ring_size in cases:
         state_len = (k - 1) * d
         x = torch.randn(batch, seq_len, channels, device="cuda", dtype=dtype)
         w = torch.randn(channels, k, device="cuda", dtype=dtype)
-        state = torch.randn(batch, state_len, channels, device="cuda", dtype=dtype)
-        px = torch.randn(batch, 4, channels, device="cuda", dtype=dtype) if with_pending else None
-        pl = torch.full((batch,), 3, device="cuda", dtype=torch.int32) if with_pending else None
-        commit = not with_pending
+        buf_len = ring_size if ring_size > 0 else state_len
+        state = torch.randn(batch, buf_len, channels, device="cuda", dtype=dtype)
+        cpos = torch.zeros((batch,), device="cuda", dtype=torch.int32) if ring_size > 0 else None
 
         with torch.inference_mode():
             triton_us = _bench_us(
-                lambda x_=x, w_=w, s_=state, px_=px, pl_=pl, d_=d, a_=act, c_=commit: causal_conv1d(
+                lambda x_=x, w_=w, s_=state, p_=cpos, d_=d, a_=act: causal_conv1d(
                     x_,
                     w_,
                     dilation=d_,
                     activation=a_,  # type: ignore[arg-type]
                     conv_state=s_,
-                    pending_x=px_,
-                    pending_len=pl_,
-                    commit=c_,
+                    conv_state_pos=p_,
+                    commit=True,
                 ),
                 cudagraph=cudagraph,
             )
             ref_us = _bench_us(
-                lambda x_=x, w_=w, s_=state, px_=px, pl_=pl, d_=d, a_=act, c_=commit: (
+                lambda x_=x, w_=w, s_=state, p_=cpos, d_=d, a_=act: (
                     recurrent_ref.causal_conv1d_reference(
                         x_,
                         w_,
                         dilation=d_,
                         activation=a_,  # type: ignore[arg-type]
                         conv_state=s_,
-                        pending_x=px_,
-                        pending_len=pl_,
-                        commit=c_,
+                        conv_state_pos=p_,
+                        commit=True,
                     )
                 ),
                 warmup=5,

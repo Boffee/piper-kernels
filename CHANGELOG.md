@@ -12,6 +12,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   and flat/paged K/V scatter (returning `None` or `k_out` when `return_k=True`) without
   allocating a dummy `query` tensor (#607).
 
+### Changed
+
+- **Breaking (`piper_kernels.ops`):** replaced `causal_conv1d`'s `pending_x` / `pending_len`
+  deferred-replay arguments with full-prefix circular ring commits across `causal_conv1d`
+  (GDN `dilation=1` and PLE `dilation=3`) and fused `gated_delta_net`: whenever
+  `ring_size >= state_len + seq_len`, `commit=True` writes every token into disjoint free
+  ring slots without overwriting prior history so speculative MTP callers commit any
+  accepted prefix `0..V` via `conv_state_pos += n_acc` with zero pending conv buffers or
+  replay (#607).
+
 ### Performance
 
 - `piper_kernels.attention`: optimized small-to-medium page-count `freeze_trellis_kv_pages_`
