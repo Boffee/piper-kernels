@@ -85,6 +85,14 @@ def _philox_uniform_lanes(seed_i64, pos_i64):
 
 
 @triton.jit
+def _load_draft_id_i32(draft_row_ptr, idx, vocab_size):
+    """Load draft token as int64 and map out-of-range IDs to ``-1`` before int32 narrowing."""
+    dt64 = tl.load(draft_row_ptr + idx).to(tl.int64)
+    in_range = (dt64 >= 0) & (dt64 < tl.cast(vocab_size, tl.int64))
+    return tl.where(in_range, dt64.to(tl.int32), tl.cast(-1, tl.int32))
+
+
+@triton.jit
 def _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len: tl.constexpr):
     """Resolve per-sequence draft length clamped to ``num_draft``."""
     if has_valid_len:
@@ -227,7 +235,9 @@ def _load_penalized_scaled_tile(
 
             if has_intra_round:
                 for t in range(step_j):
-                    dt = tl.load(draft_row_ptr + t).to(tl.int32)
+                    dt64 = tl.load(draft_row_ptr + t).to(tl.int64)
+                    dt_ok = (dt64 >= 0) & (dt64 <= 0x7FFFFFFF)
+                    dt = tl.where(dt_ok, dt64.to(tl.int32), tl.cast(-1, tl.int32))
                     hit = valid & (offs == dt)
                     seen = seen | hit
                     counts = counts + hit.to(tl.int32)
@@ -661,6 +671,7 @@ __all__ = [
     "_gap_to_hist_bin",
     "_load_ctrl_f32",
     "_load_ctrl_i64",
+    "_load_draft_id_i32",
     "_load_fallback_weight_tile",
     "_load_penalized_scaled_tile",
     "_pack_topk_keys",

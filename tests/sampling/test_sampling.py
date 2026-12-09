@@ -800,3 +800,119 @@ def test_gpu_torch_compile_fullgraph_dynamic_and_cudagraph_replay() -> None:
     assert torch.equal(g_ot, exp_ot)
     assert torch.equal(g_na, exp_na)
     assert torch.equal(g_nt, exp_nt)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+@pytest.mark.parametrize("with_draft_probs", [False, True])
+def test_gpu_speculative_verify_fully_masked_steps_emit_zero(with_draft_probs: bool) -> None:
+    torch.manual_seed(707)
+    # Row 0: step 0 all -inf; Row 1: step 0..1 exact match, bonus step 2 masked via token_bitmask.
+    b, k, v = 2, 2, 128
+    tlog = torch.full((b, k + 1, v), -10.0, device="cuda", dtype=torch.float32)
+    tlog[0, :, :] = float("-inf")
+    tlog[1, 0, 5] = 20.0
+    tlog[1, 1, 9] = 20.0
+    tlog[1, 2, 13] = 20.0
+    dt = torch.tensor([[3, 4], [5, 9]], device="cuda", dtype=torch.int64)
+    bm_words = (v + 31) // 32
+    bitmask = torch.full((b, k + 1, bm_words), -1, device="cuda", dtype=torch.int32)
+    bitmask[1, 2, :] = 0  # Fully mask bonus step of row 1.
+    dp = (
+        torch.full((b, k, v), 1.0 / v, device="cuda", dtype=torch.float32)
+        if with_draft_probs
+        else None
+    )
+
+    ot, na, nt = speculative_verify(
+        tlog, dt, dp, temperature=1.0, top_k=16, token_bitmask=bitmask, seed=19, pos=3
+    )
+    rot, rna, rnt = speculative_verify_reference(
+        tlog, dt, dp, temperature=1.0, top_k=16, token_bitmask=bitmask, seed=19, pos=3
+    )
+    assert torch.equal(ot, rot)
+    assert torch.equal(na, rna)
+    assert torch.equal(nt, rnt)
+    assert nt.tolist() == [0, 0]
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_speculative_verify_int64_out_of_range_draft_ids_do_not_alias() -> None:
+    # 1. V=1 with draft_tokens = 2**32 (low 32 bits == 0): must reject on fast and fallback paths.
+    tlog_v1 = torch.zeros((1, 2, 1), device="cuda", dtype=torch.float32)
+    dt_v1 = torch.tensor([[1 << 32]], device="cuda", dtype=torch.int64)
+    for top_k in (1, None):
+        ot, na, nt = speculative_verify(tlog_v1, dt_v1, temperature=1.0, top_k=top_k, seed=5, pos=1)
+        rot, rna, rnt = speculative_verify_reference(
+            tlog_v1, dt_v1, temperature=1.0, top_k=top_k, seed=5, pos=1
+        )
+        assert torch.equal(ot, rot)
+        assert torch.equal(na, rna)
+        assert torch.equal(nt, rnt)
+        assert na.item() == 0
+        assert nt.item() == 0
+
+    # 2. Fallback path (flat logits, V=512, top_k=None, top_p=0.99) with draft_id = (1 << 32) + 7.
+    tlog_fb = torch.zeros((1, 2, 512), device="cuda", dtype=torch.float32)
+    dt_fb = torch.tensor([[(1 << 32) + 7]], device="cuda", dtype=torch.int64)
+    ot_fb, na_fb, nt_fb = speculative_verify(
+        tlog_fb, dt_fb, temperature=1.0, top_k=None, top_p=0.99, seed=11, pos=2
+    )
+    rot_fb, rna_fb, rnt_fb = speculative_verify_reference(
+        tlog_fb, dt_fb, temperature=1.0, top_k=None, top_p=0.99, seed=11, pos=2
+    )
+    assert torch.equal(ot_fb, rot_fb)
+    assert torch.equal(na_fb, rna_fb)
+    assert torch.equal(nt_fb, rnt_fb)
+    assert na_fb.item() == 0
+
+    # 3. Intra-round penalty must not penalize token 0 when step 0 proposed 2**32.
+    tlog_pen = torch.full((1, 3, 64), -10.0, device="cuda", dtype=torch.float32)
+    tlog_pen[0, 0, 0] = 20.0
+    tlog_pen[0, 1, 0] = 5.0
+    tlog_pen[0, 1, 1] = 2.0
+    dt_pen = torch.tensor([[1 << 32, 0]], device="cuda", dtype=torch.int64)
+    ot_p, na_p, nt_p = speculative_verify(tlog_pen, dt_pen, temperature=0.0, presence_penalty=10.0)
+    rot_p, rna_p, rnt_p = speculative_verify_reference(
+        tlog_pen, dt_pen, temperature=0.0, presence_penalty=10.0
+    )
+    assert torch.equal(ot_p, rot_p)
+    assert torch.equal(na_p, rna_p)
+    assert torch.equal(nt_p, rnt_p)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_torch_compile_handles_unsigned_uint64_scalar_seed() -> None:
+    torch.manual_seed(808)
+    uint64_seed = (1 << 64) - 1
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def _compiled_sample(x: torch.Tensor) -> torch.Tensor:
+        return top_k_top_p_sample(x, temperature=0.8, top_k=20, top_p=0.9, seed=uint64_seed, pos=3)
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def _compiled_verify(
+        tlog: torch.Tensor, dt: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return speculative_verify(
+            tlog, dt, temperature=0.8, top_k=20, top_p=0.9, seed=uint64_seed, pos=3
+        )
+
+    logits = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    tok_c = _compiled_sample(logits)
+    tok_e = top_k_top_p_sample(
+        logits, temperature=0.8, top_k=20, top_p=0.9, seed=uint64_seed, pos=3
+    )
+    assert torch.equal(tok_c, tok_e)
+
+    tlog = torch.randn(4, 4, 256, device="cuda", dtype=torch.bfloat16)
+    dt = torch.randint(0, 256, (4, 3), device="cuda", dtype=torch.int64)
+    ot_c, na_c, nt_c = _compiled_verify(tlog, dt)
+    ot_e, na_e, nt_e = speculative_verify(
+        tlog, dt, temperature=0.8, top_k=20, top_p=0.9, seed=uint64_seed, pos=3
+    )
+    assert torch.equal(ot_c, ot_e)
+    assert torch.equal(na_c, na_e)
+    assert torch.equal(nt_c, nt_e)

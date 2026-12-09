@@ -18,6 +18,7 @@ from ..validation import ValidatedSamplingControls
 from .common import (
     _load_ctrl_f32,
     _load_ctrl_i64,
+    _load_draft_id_i32,
     _load_fallback_weight_tile,
     _philox_uniform_lanes,
     _resolve_seq_len,
@@ -238,7 +239,9 @@ def _verify_stage4b_fallback_kernel(
         block_v=block_v,
     )
 
-    dt_j = tl.load(draft_row_ptr + j).to(tl.int32) if j < seq_len else tl.cast(-1, tl.int32)
+    dt_j = (
+        _load_draft_id_i32(draft_row_ptr, j, vocab_size) if j < seq_len else tl.cast(-1, tl.int32)
+    )
     surv_sum = tl.cast(0.0, tl.float32)
     dt_w = tl.cast(0.0, tl.float32)
     eq_k_seen = tl.cast(0, tl.int64)
@@ -394,8 +397,14 @@ def _verify_stage5_accept_and_sample_kernel(
             tl.store(sample_done_ptr + b_i64, tl.cast(1, tl.int32))
             return
 
-        if tl.load(resolved_ptr + s_star) == 0:
+        res_flag = tl.load(resolved_ptr + s_star)
+        if res_flag == 0:
             tl.store(sample_done_ptr + b_i64, tl.cast(0, tl.int32))
+            return
+        if res_flag == 2:
+            tl.store(out_row_ptr + accepted, tl.cast(0, tl.int64))
+            tl.store(next_token_ptr + b_i64, tl.cast(0, tl.int64))
+            tl.store(sample_done_ptr + b_i64, tl.cast(1, tl.int32))
             return
 
         offs_k = tl.arange(0, fast_k)
@@ -416,7 +425,7 @@ def _verify_stage5_accept_and_sample_kernel(
                 ).to(tl.float32)
                 w_res = tl.maximum(p_64 - tl.maximum(q_64, 0.0), 0.0)
             else:
-                dt_rej = tl.load(draft_row_ptr + accepted).to(tl.int32)
+                dt_rej = _load_draft_id_i32(draft_row_ptr, accepted, vocab_size)
                 w_res = tl.where(ids_64 == dt_rej, 0.0, p_64)
             w_64 = tl.where(tl.sum(w_res, axis=0) > 0.0, w_res, p_64)
 
@@ -561,7 +570,11 @@ def _verify_stage5b_fallback_sample_kernel(
         if has_draft_probs
         else draft_probs_ptr
     )
-    dt_rej = tl.cast(-1, tl.int32) if is_bonus else tl.load(draft_row_ptr + accepted).to(tl.int32)
+    dt_rej = (
+        tl.cast(-1, tl.int32)
+        if is_bonus
+        else _load_draft_id_i32(draft_row_ptr, accepted, vocab_size)
+    )
     inv_surv = (1.0 / surv_sum) if surv_sum > 0.0 else tl.cast(0.0, tl.float32)
 
     total_w = tl.cast(0.0, tl.float32)

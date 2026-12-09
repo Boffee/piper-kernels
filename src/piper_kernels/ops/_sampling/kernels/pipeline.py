@@ -26,6 +26,7 @@ from .common import (
     _gap_to_hist_bin,
     _load_ctrl_f32,
     _load_ctrl_i64,
+    _load_draft_id_i32,
     _load_penalized_scaled_tile,
     _pack_topk_keys,
     _philox_uniform_lanes,
@@ -376,11 +377,14 @@ def _vocab_stage1_reduce_kernel(
         tl.store(argmax_ptr + s_i64, top1_id)
         if need_stochastic:
             temp = _load_ctrl_f32(temp_ptr, b, temp_default, temp_mode)
-            if (g_max == -float("inf")) | (g_sum <= 0.0) | (temp <= 0.0):
+            is_empty = (g_max == -float("inf")) | (g_sum <= 0.0)
+            if is_empty | (temp <= 0.0):
                 if j < seq_len:
                     tl.store(p_draft_ptr + b_i64 * num_draft + j, tl.cast(0.0, tl.float32))
                 tl.store(tau_ptr + s_i64, tl.cast(float("inf"), tl.float32))
-                tl.store(resolved_ptr + s_i64, tl.cast(1, tl.int32))
+                # resolved=2 signals an all-masked (-inf) step so Stage 5 emits token 0 safely.
+                res_code = tl.where(is_empty, tl.cast(2, tl.int32), tl.cast(1, tl.int32))
+                tl.store(resolved_ptr + s_i64, res_code)
                 return
             tl.store(gmax_ptr + s_i64, g_max)
             tl.store(gsum_ptr + s_i64, g_sum)
@@ -811,7 +815,7 @@ def _vocab_stage4_top64_kernel(
             tl.store(top_ids_ptr + s_i64 * fast_k + offs_k, ids)
             tl.store(top_probs_ptr + s_i64 * fast_k + offs_k, probs_filt)
             if j < seq_len:
-                dt = tl.load(draft_tokens_ptr + b_i64 * stride_dt_b + j).to(tl.int32)
+                dt = _load_draft_id_i32(draft_tokens_ptr + b_i64 * stride_dt_b, j, vocab_size)
                 p_dt = tl.sum(tl.where((ids == dt) & finite_k, probs_filt, 0.0), axis=0)
                 tl.store(p_draft_ptr + b_i64 * num_draft + j, p_dt)
         else:

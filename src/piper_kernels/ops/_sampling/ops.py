@@ -53,12 +53,7 @@ def _split_int_ctrl(
         return 0, None
     if isinstance(val, torch.Tensor):
         return 0, val
-    if (
-        is_seed
-        and not isinstance(val, (bool, torch.SymInt))
-        and isinstance(val, int)
-        and not torch.compiler.is_compiling()
-    ):
+    if is_seed and not isinstance(val, (bool, torch.SymInt)) and isinstance(val, int):
         if val < _INT64_MIN or val > _UINT64_MAX:
             raise ValueError(f"seed must fit in 64-bit signed or unsigned integer, got {val}")
         if val > INT64_MAX:

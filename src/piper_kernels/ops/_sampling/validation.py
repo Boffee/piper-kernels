@@ -152,7 +152,7 @@ def _validate_int_control(
         return validate_nonnegative_int(value, "pos must be a non-negative integer"), None
     if isinstance(value, bool) or not isinstance(value, (int, torch.SymInt)):
         raise TypeError(f"{name} must be an integer or Tensor, got {type(value).__name__}")
-    is_sym = torch.compiler.is_compiling() or isinstance(value, torch.SymInt)
+    is_sym = isinstance(value, torch.SymInt)
     if name == "top_k":
         if is_sym:
             torch._check(value >= -1, lambda: "top_k must be >= -1")
