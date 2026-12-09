@@ -137,7 +137,8 @@ def _resolve_step_context(
     b_i64 = b.to(tl.int64)
     temp = _load_ctrl_f32(temp_ptr, b, ctrl_row_mask, 0, temp_default)
     eff_t = tl.where(temp > 0.0, temp, 1.0)
-    inv_t = 1.0 / tl.maximum(eff_t, 1e-30)
+    # eff_t > 0 is guaranteed; 1/eff_t stays finite across all normal FP32 temps (down to ~3e-39).
+    inv_t = 1.0 / eff_t
     pres_pen = _load_ctrl_f32(pres_ptr, b, ctrl_row_mask, 4, pres_default)
     freq_pen = _load_ctrl_f32(freq_ptr, b, ctrl_row_mask, 5, freq_default)
     rep_pen = _load_ctrl_f32(rep_ptr, b, ctrl_row_mask, 6, rep_default)

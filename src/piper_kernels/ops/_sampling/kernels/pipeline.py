@@ -30,6 +30,7 @@ from ..policy import (
 )
 from ..validation import ValidatedSamplingControls
 from .common import (
+    _f32_to_sortable_u32,
     _filter_top64_distribution,
     _load_ctrl_f32,
     _load_ctrl_i64,
@@ -291,8 +292,12 @@ def _vocab_stage1_stats_kernel(
         tile_max = tl.max(z)
         if tile_max > -float("inf"):
             if tile_max >= chunk_max:
-                tile_keys = _pack_topk_keys(z, offs, valid & (z == tile_max))
-                best_key = tl.maximum(best_key, tl.max(tile_keys))
+                tile_arg = tl.min(tl.where(valid & (z == tile_max), offs, vocab_size))
+                tile_u = _f32_to_sortable_u32(tile_max).to(tl.uint64)
+                tile_inv_idx = (tl.cast(0xFFFFFFFF, tl.uint32) - tile_arg.to(tl.uint32)).to(
+                    tl.uint64
+                )
+                best_key = tl.maximum(best_key, (tile_u << 32) | tile_inv_idx)
             if need_sum_exp:
                 new_max = tl.maximum(chunk_max, tile_max)
                 prev_scale = tl.where(chunk_max > -float("inf"), tl.exp(chunk_max - new_max), 0.0)
@@ -304,8 +309,10 @@ def _vocab_stage1_stats_kernel(
 
             if need_hist:
                 if tile_max > anchor:
+                    # Snap up to 1e6 (4e6 < 2^23 is exact in FP32) while _select_compact_tau
+                    # gates at 1e5, so every chunk within 900k nats of g_max stays on-lattice.
                     new_anchor = tl.where(
-                        tl.abs(tile_max) <= 1e5,
+                        tl.abs(tile_max) <= 1e6,
                         tl.ceil(tile_max * bin_scale) * inv_scale,
                         tile_max,
                     )

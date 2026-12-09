@@ -86,14 +86,11 @@ def _verify_stage4b_fallback_kernel(
     b = step_flat // k_plus_1
     j = step_flat - b * k_plus_1
     b_i64 = b.to(tl.int64)
-    seq_len = _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len)
 
     g_max = tl.load(gmax_ptr + s_i64)
     g_sum = tl.load(gsum_ptr + s_i64)
-    top1_id = tl.load(argmax_ptr + s_i64)
     top_k = _load_ctrl_i64(topk_ptr, b, ctrl_row_mask, 1, topk_default)
     top_p = _load_ctrl_f32(topp_ptr, b, ctrl_row_mask, 2, topp_default)
-    min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
 
     (
         logits_row_ptr,
@@ -158,6 +155,9 @@ def _verify_stage4b_fallback_kernel(
         block_v=block_v,
     )
 
+    seq_len = _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len)
+    top1_id = tl.load(argmax_ptr + s_i64)
+    min_p = _load_ctrl_f32(minp_ptr, b, ctrl_row_mask, 3, minp_default)
     dt_j = (
         _load_draft_id_i32(draft_row_ptr, j, vocab_size) if j < seq_len else tl.cast(-1, tl.int32)
     )

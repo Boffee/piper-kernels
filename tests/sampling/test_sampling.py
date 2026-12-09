@@ -1026,3 +1026,75 @@ def test_gpu_online_hist_shift_extreme_logits_and_repeated_draft_penalties() -> 
         assert torch.equal(ot, rot)
         assert torch.equal(na, rna)
         assert torch.equal(nt, rnt)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_extreme_temperatures_and_lattice_boundary_parity() -> None:
+    # 1. Positive temperatures < 1e-30 (e.g. 1e-35) must not clamp inv_t to 1e30.
+    logits_tiny = torch.tensor(
+        [[0.0, 1e-35], [0.0, 1e-35], [0.0, 1e-35]], device="cuda", dtype=torch.float32
+    )
+    for temp in (1e-35, torch.tensor([1e-35, 1e-37, 0.5], device="cuda", dtype=torch.float32)):
+        for pos in range(4):
+            tok, prob = top_k_top_p_sample(
+                logits_tiny, temperature=temp, seed=42, pos=pos, return_probs=True
+            )
+            rtok, rprob = top_k_top_p_sample_reference(
+                logits_tiny, temperature=temp, seed=42, pos=pos, return_probs=True
+            )
+            assert torch.equal(tok, rtok)
+            torch.testing.assert_close(prob, rprob, atol=1e-5, rtol=1e-5)
+
+    # Verify tiny temperature on fallback path (V=512 flat ties + 1e-35 peak) and verify op.
+    logits_fb = torch.zeros((2, 512), device="cuda", dtype=torch.float32)
+    logits_fb[:, 7] = 1e-35
+    tok_fb, prob_fb = top_k_top_p_sample(
+        logits_fb, temperature=1e-35, top_k=None, top_p=0.99, seed=9, pos=1, return_probs=True
+    )
+    rtok_fb, rprob_fb = top_k_top_p_sample_reference(
+        logits_fb, temperature=1e-35, top_k=None, top_p=0.99, seed=9, pos=1, return_probs=True
+    )
+    assert torch.equal(tok_fb, rtok_fb)
+    torch.testing.assert_close(prob_fb, rprob_fb, atol=1e-5, rtol=1e-5)
+
+    tlog = torch.zeros((2, 3, 2), device="cuda", dtype=torch.float32)
+    tlog[:, :, 1] = 1e-35
+    dt = torch.tensor([[0, 1], [1, 0]], device="cuda", dtype=torch.int64)
+    dp = torch.full((2, 2, 2), 0.5, device="cuda", dtype=torch.float32)
+    for use_dp in (None, dp):
+        ot, na, nt = speculative_verify(tlog, dt, use_dp, temperature=1e-35, seed=17, pos=2)
+        rot, rna, rnt = speculative_verify_reference(
+            tlog, dt, use_dp, temperature=1e-35, seed=17, pos=2
+        )
+        assert torch.equal(ot, rot)
+        assert torch.equal(na, rna)
+        assert torch.equal(nt, rnt)
+
+    # 2. Very large temperature (> 1e30) with -inf masked logits must not produce NaN.
+    logits_huge_t = torch.tensor(
+        [[1.0, 2.0, float("-inf"), 3.0]], device="cuda", dtype=torch.float32
+    )
+    tok_h, prob_h = top_k_top_p_sample(
+        logits_huge_t, temperature=1e35, seed=3, pos=0, return_probs=True
+    )
+    rtok_h, rprob_h = top_k_top_p_sample_reference(
+        logits_huge_t, temperature=1e35, seed=3, pos=0, return_probs=True
+    )
+    assert torch.equal(tok_h, rtok_h)
+    torch.testing.assert_close(prob_h, rprob_h, atol=1e-5, rtol=1e-5)
+
+    # 3. Chunks straddling the -1e5 lattice guard (e.g. -100001.1 vs g_max=-99999.0).
+    straddle = torch.full((2, 16384), -100001.1, device="cuda", dtype=torch.float32)
+    straddle[:, 100] = -100000.6
+    straddle[:, -3] = -99999.5
+    straddle[:, -2] = -99999.2
+    straddle[:, -1] = -99999.0
+    tok_s, prob_s = top_k_top_p_sample(
+        straddle, temperature=1.0, top_k=16, top_p=0.9, seed=21, pos=4, return_probs=True
+    )
+    rtok_s, rprob_s = top_k_top_p_sample_reference(
+        straddle, temperature=1.0, top_k=16, top_p=0.9, seed=21, pos=4, return_probs=True
+    )
+    assert torch.equal(tok_s, rtok_s)
+    torch.testing.assert_close(prob_s, rprob_s, atol=1e-5, rtol=1e-5)

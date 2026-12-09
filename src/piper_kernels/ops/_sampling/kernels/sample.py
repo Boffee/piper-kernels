@@ -83,6 +83,9 @@ def _sample_stage5_fallback_kernel(
     top_k = _load_ctrl_i64(topk_ptr, row, ctrl_row_mask, 1, topk_default)
     top_p = _load_ctrl_f32(topp_ptr, row, ctrl_row_mask, 2, topp_default)
     min_p = _load_ctrl_f32(minp_ptr, row, ctrl_row_mask, 3, minp_default)
+    seed = _load_ctrl_i64(seed_ptr, row, ctrl_row_mask, 7, seed_default)
+    pos = _load_ctrl_i64(pos_ptr, row, ctrl_row_mask, 8, pos_default)
+    u_samp, _u_acc = _philox_uniform_lanes(seed, pos)
 
     (
         logits_row_ptr,
@@ -146,10 +149,6 @@ def _sample_stage5_fallback_kernel(
         has_intra_round=False,
         block_v=block_v,
     )
-
-    seed = _load_ctrl_i64(seed_ptr, row, ctrl_row_mask, 7, seed_default)
-    pos = _load_ctrl_i64(pos_ptr, row, ctrl_row_mask, 8, pos_default)
-    u_samp, _u_acc = _philox_uniform_lanes(seed, pos)
 
     chosen_id, chosen_prob = _stream_fallback_cdf_sample(
         logits_row_ptr,
