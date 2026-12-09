@@ -49,28 +49,36 @@ def select_decode_schedule(
     m_real: int,
     tail_m_real: int | None = None,
 ) -> TrellisKVRdna4DecodeSchedule:
-    """Resolve RDNA4 Split-N (MODE 0) vs Cooperative (MODE 1) and live-tail tiling.
+    """Resolve RDNA4 Split-D (MODE 0) vs Cooperative (MODE 1) and live-tail tiling.
 
     ``target_ctas_per_wgp`` reflects hardware WGP residency (each RDNA4 WGP contains 2 CUs;
-    MODE 0 compiles to <=192 VGPRs / 8 KB LDS -> 4 CTAs/CU = 8 CTAs/WGP; MODE 1 uses 32 KB
-    LDS -> 2 CTAs/CU = 4 CTAs/WGP at bm=64, 1 CTA/CU = 2 CTAs/WGP at bm=128, or 64 KB LDS /
-    16 warps -> 1 CTA/WGP at bm=256).
+    MODE 0 compiles to <=168 VGPRs with 32 tok/tile and zero epilogue barriers using 1 warp /
+    2 KB LDS at D=128 (0 barriers) and 2-warp Split-D / 8 KB LDS at D=256 -> 8 CTAs/WGP;
+    MODE 1 uses 32 KB LDS -> 2 CTAs/CU = 4 CTAs/WGP at bm=64, 1 CTA/CU = 2 CTAs/WGP at bm=128,
+    or 64 KB LDS / 16 warps -> 1 CTA/WGP at bm=256).
     """
     eff_tail_m = m_real if tail_m_real is None else tail_m_real
     tail_bm, tail_bn, tail_nw, tail_stg = _select_tail_schedule(head_dim, eff_tail_m)
     if m_real <= 16:
-        mode, block_m, num_warps, ctas_per_wgp, max_splits = 0, 16, 4, 8, 128
+        mode, block_m, num_warps, tile_tokens, ctas_per_wgp, max_splits = (
+            0,
+            16,
+            head_dim // 128,
+            32,
+            8,
+            128,
+        )
     elif m_real <= 64:
-        mode, block_m, num_warps, ctas_per_wgp, max_splits = 1, 64, 4, 4, 64
+        mode, block_m, num_warps, tile_tokens, ctas_per_wgp, max_splits = 1, 64, 4, 64, 4, 64
     elif m_real <= 128:
-        mode, block_m, num_warps, ctas_per_wgp, max_splits = 1, 128, 8, 2, 64
+        mode, block_m, num_warps, tile_tokens, ctas_per_wgp, max_splits = 1, 128, 8, 64, 2, 64
     else:
-        mode, block_m, num_warps, ctas_per_wgp, max_splits = 1, 256, 16, 1, 64
+        mode, block_m, num_warps, tile_tokens, ctas_per_wgp, max_splits = 1, 256, 16, 64, 1, 64
     return TrellisKVRdna4DecodeSchedule(
         mode=mode,
         block_m=block_m,
         num_warps=num_warps,
-        tile_tokens=64,
+        tile_tokens=tile_tokens,
         target_ctas_per_wgp=ctas_per_wgp,
         max_splits=max_splits,
         tail_block_m=tail_bm,
@@ -94,12 +102,17 @@ def select_split_k(
     mem_cap_splits = max(1, (64 * 1024 * 1024) // max(1, bytes_per_split))
     if base_ctas <= 0 or total_tiles <= 1 or base_ctas >= target_ctas:
         return 1
-    # Require >=2 tiles/split up to 1 CTA/CU and >=4 tiles/split when filling deeper WGP
-    # residency so launch, LDS merge epilogue, and Split-KV reduce overhead stay amortized.
-    splits_for_cu = min(max(1, total_tiles // 2), max(1, one_per_cu // base_ctas))
-    splits_for_full = min(max(1, total_tiles // 4), max(1, target_ctas // base_ctas))
     max_splits = min(total_tiles, schedule.max_splits, mem_cap_splits)
-    desired = min(max(1, max_splits), max(splits_for_cu, splits_for_full))
+    if schedule.mode == 0:
+        # Unified MODE 0 (1w D=128 / 2w Split-D D=256) has zero epilogue barriers and
+        # 32 tok/tile, so 1 tile/split up to full WGP residency cleanly saturates CUs.
+        desired = min(max(1, max_splits), max(1, target_ctas // base_ctas))
+    else:
+        # MODE 1 cooperative prefill amortizes LDS setup across >=2 tiles/split up to 1 CTA/CU
+        # (>=4 for deeper residency).
+        splits_for_cu = min(max(1, total_tiles // 2), max(1, one_per_cu // base_ctas))
+        splits_for_full = min(max(1, total_tiles // 4), max(1, target_ctas // base_ctas))
+        desired = min(max(1, max_splits), max(splits_for_cu, splits_for_full))
     tiles_per_split = (total_tiles + desired - 1) // desired
     return max(1, (total_tiles + tiles_per_split - 1) // tiles_per_split)
 

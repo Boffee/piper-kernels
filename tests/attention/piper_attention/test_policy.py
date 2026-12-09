@@ -366,15 +366,16 @@ def test_trellis_kv_amd_decode_schedule_reduce_and_split_k_invariants(
     sched = _trellis_kv_amd_policy.select_decode_schedule(target, head_dim=head_dim, m_real=m_real)
     assert sched.block_m >= 16
     assert (sched.block_m & (sched.block_m - 1)) == 0
-    assert sched.tile_tokens == 64
     assert sched.target_ctas_per_wgp >= 1
     if m_real <= 16:
         assert sched.mode == 0
         assert sched.block_m == 16
-        assert sched.num_warps == 4
+        assert sched.num_warps == head_dim // 128
+        assert sched.tile_tokens == 32
     else:
         assert sched.mode == 1
         assert sched.block_m in (64, 128, 256)
+        assert sched.tile_tokens == 64
 
     if head_dim == 256:
         assert (
@@ -445,3 +446,25 @@ def test_trellis_kv_amd_decode_schedule_reduce_and_split_k_invariants(
         )
         == 1
     )
+
+    if m_real <= 16:
+        # Unified MODE 0 (32 tok/tile): K=256 blocks (1024 tokens -> 32 tiles) fills 1 CTA/CU
+        # (sk=32) and K=512 blocks (2048 tokens -> 64 tiles) fills 2 CTAs/CU (sk=64) for both D.
+        k256_tiles = 1024 // sched.tile_tokens
+        k512_tiles = 2048 // sched.tile_tokens
+        sk_k256 = _trellis_kv_amd_policy.select_split_k(
+            base_ctas=2,
+            total_tiles=k256_tiles,
+            num_wgps=num_wgps,
+            bytes_per_split=2 * min(m_real, sched.block_m) * head_dim * 4,
+            schedule=sched,
+        )
+        sk_k512 = _trellis_kv_amd_policy.select_split_k(
+            base_ctas=2,
+            total_tiles=k512_tiles,
+            num_wgps=num_wgps,
+            bytes_per_split=2 * min(m_real, sched.block_m) * head_dim * 4,
+            schedule=sched,
+        )
+        assert sk_k256 == 32
+        assert sk_k512 == 64

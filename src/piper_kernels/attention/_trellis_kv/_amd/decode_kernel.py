@@ -1,8 +1,8 @@
-"""RDNA4 Gluon MODE 0 (Split-N 4-warp) Trellis V=1 L=11 paged & sparse decode kernel."""
+"""RDNA4 Gluon MODE 0 (1w D=128 / 2w Split-D D=256) Trellis V=1 L=11 paged & sparse decode."""
 
 # Gluon JIT kernels use uppercase constexpr conventions, wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: ANN001, ANN202, ARG001, N803, N806, PLR0912, PLR0913, PLR0915, PLR0917
+# ruff: noqa: ANN001, ANN202, ARG001, N803, N806, PLR0913, PLR0915, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -14,91 +14,265 @@ from piper_kernels.attention._kernels.piper._amd._wmma import int8_wmma, uint8_i
 
 from .attention_helpers import (
     _ID_SHARED,
+    _add_qk8_pinned,
+    _barrier_signal,
+    _barrier_wait,
     _compute_dense_window_tile_bounds,
     _compute_sparse_window_bounds_rdna4,
+    _decode_raw_16elems_tokmajor,
     _exp_sum_pack_8_lds,
-    _f32_hi,
-    _f32_lo,
     _hoist_rdna4_consts,
     _init_acc8_pinned,
     _lds_load_2u64,
-    _lds_load_4u32,
     _lds_load_4u64,
     _lds_store_4u64,
     _lds_store_b32_nowait,
-    _load_decode_16elems_tokmajor,
+    _load_raw_16elems_tokmajor,
     _mask_8_scores,
     _online_softmax_update,
-    _pack_f32x2,
     _pack_u32x2,
     _resolve_eff_max_pages,
     _resolve_tile_tokens_rdna4,
     _scale_mask_8_vopd,
     _swizzle_xor16_f32,
-    _transpose_4x4_inreg_single,
+    _transpose_4x4_inreg_pair,
     _upd_acc8_vopd,
     _v_transpose_coords,
     _wait_dscnt0,
+    _wait_dscnt_2u64,
     _warp16_max_f32,
-    _xor4_pack_store_single,
+    _xor4_pack_store_pair,
 )
 
 
 @gluon.jit
-def _merge_store_4warp_kp(
-    smem_addr,
-    acc_lo,
-    acc_hi,
-    my_scale,
+def _qk_128d_batched(
+    k_tok_bs,
+    half,
+    half_u,
+    kp_base,
+    is_last_half,
+    q0a,
+    q0b,
+    q1a,
+    q1b,
+    q2a,
+    q2b,
+    q3a,
+    q3b,
+    K_BPW: gl.constexpr,
+    L_BITS: gl.constexpr,
+    s_mask,
+    s_mul,
+    s_3f,
+    s_m32002,
+    s_p0,
+    s_p1,
+    BANK: gl.constexpr = 0,
+):
+    """Issue all 4 kpair K bitstream loads upfront, then decode and accumulate 128-dim QK WMMA."""
+    rk0 = _load_raw_16elems_tokmajor(k_tok_bs, half, kp_base + 0, False, K_BPW)
+    rk1 = _load_raw_16elems_tokmajor(k_tok_bs, half, kp_base + 1, False, K_BPW)
+    rk2 = _load_raw_16elems_tokmajor(k_tok_bs, half, kp_base + 2, False, K_BPW)
+    rk3 = _load_raw_16elems_tokmajor(k_tok_bs, half, kp_base + 3, True, K_BPW, is_last_half)
+
+    k0, k1, k2, k3 = _decode_raw_16elems_tokmajor(
+        rk0, half, half_u, K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+    )
+    qk = int8_wmma(q0a, _pack_u32x2(k0, k1), None, BANK, False, True)
+    qk = int8_wmma(q0b, _pack_u32x2(k2, k3), qk, BANK, False, True)
+
+    k0, k1, k2, k3 = _decode_raw_16elems_tokmajor(
+        rk1, half, half_u, K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+    )
+    qk = int8_wmma(q1a, _pack_u32x2(k0, k1), qk, BANK, False, True)
+    qk = int8_wmma(q1b, _pack_u32x2(k2, k3), qk, BANK, False, True)
+
+    k0, k1, k2, k3 = _decode_raw_16elems_tokmajor(
+        rk2, half, half_u, K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+    )
+    qk = int8_wmma(q2a, _pack_u32x2(k0, k1), qk, BANK, False, True)
+    qk = int8_wmma(q2b, _pack_u32x2(k2, k3), qk, BANK, False, True)
+
+    k0, k1, k2, k3 = _decode_raw_16elems_tokmajor(
+        rk3, half, half_u, K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+    )
+    qk = int8_wmma(q3a, _pack_u32x2(k0, k1), qk, BANK, False, True)
+    return int8_wmma(q3b, _pack_u32x2(k2, k3), qk, BANK, False, True)
+
+
+@gluon.jit
+def _pv_128d_batched_pair(
+    v_tok_bs,
+    half,
+    half_u,
+    kp_base,
+    is_last_half,
+    p_u64,
+    old_w,
+    pv_s_mul,
+    s_neg_bias,
+    t_word,
+    sel_tr1,
+    sel_tr2,
+    v_st_split,
+    v_ld_lane_base,
+    a00,
+    a01,
+    a10,
+    a11,
+    a20,
+    a21,
+    a30,
+    a31,
+    V_BPW: gl.constexpr,
+    L_BITS: gl.constexpr,
+    s_mask,
+    s_mul,
+    s_3f,
+    s_m32002,
+    s_p0,
+    s_p1,
+):
+    """Batched 4-kp V load + interleaved pair 4x4 transpose + pipelined LDS PV WMMA."""
+    rv0 = _load_raw_16elems_tokmajor(v_tok_bs, half, kp_base + 0, False, V_BPW)
+    rv1 = _load_raw_16elems_tokmajor(v_tok_bs, half, kp_base + 1, False, V_BPW)
+    rv2 = _load_raw_16elems_tokmajor(v_tok_bs, half, kp_base + 2, False, V_BPW)
+    rv3 = _load_raw_16elems_tokmajor(v_tok_bs, half, kp_base + 3, True, V_BPW, is_last_half)
+
+    va0, va1, va2, va3 = _decode_raw_16elems_tokmajor(
+        rv0, half, half_u, V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+    )
+    vb0, vb1, vb2, vb3 = _decode_raw_16elems_tokmajor(
+        rv1, half, half_u, V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+    )
+    va0, va1, va2, va3, vb0, vb1, vb2, vb3 = _transpose_4x4_inreg_pair(
+        va0, va1, va2, va3, vb0, vb1, vb2, vb3, sel_tr1, sel_tr2
+    )
+    _xor4_pack_store_pair(va0, va1, va2, va3, vb0, vb1, vb2, vb3, t_word, v_st_split, 0, 512)
+
+    va0, va1, va2, va3 = _decode_raw_16elems_tokmajor(
+        rv2, half, half_u, V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+    )
+    vb0, vb1, vb2, vb3 = _decode_raw_16elems_tokmajor(
+        rv3, half, half_u, V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+    )
+    va0, va1, va2, va3, vb0, vb1, vb2, vb3 = _transpose_4x4_inreg_pair(
+        va0, va1, va2, va3, vb0, vb1, vb2, vb3, sel_tr1, sel_tr2
+    )
+    _xor4_pack_store_pair(va0, va1, va2, va3, vb0, vb1, vb2, vb3, t_word, v_st_split, 1024, 1536)
+    _wait_dscnt0()
+
+    vt0, vt1 = _lds_load_2u64(v_ld_lane_base, 0, 256, True)
+    pv0 = uint8_int8_wmma(p_u64, vt0, None, 0, biased_init=True)
+    pv1 = uint8_int8_wmma(p_u64, vt1, None, 1, biased_init=True)
+    vt0, vt1 = _lds_load_2u64(v_ld_lane_base, 512, 768, False)
+    a00 = _upd_acc8_vopd(a00, pv0, old_w, pv_s_mul, s_neg_bias, 0)
+    a01 = _upd_acc8_vopd(a01, pv1, old_w, pv_s_mul, s_neg_bias, 1)
+
+    vt0, vt1 = _wait_dscnt_2u64(vt0, vt1, 0)
+    pv0 = uint8_int8_wmma(p_u64, vt0, None, 0, biased_init=True)
+    pv1 = uint8_int8_wmma(p_u64, vt1, None, 1, biased_init=True)
+    vt0, vt1 = _lds_load_2u64(v_ld_lane_base, 1024, 1280, False)
+    a10 = _upd_acc8_vopd(a10, pv0, old_w, pv_s_mul, s_neg_bias, 2)
+    a11 = _upd_acc8_vopd(a11, pv1, old_w, pv_s_mul, s_neg_bias, 3)
+
+    vt0, vt1 = _wait_dscnt_2u64(vt0, vt1, 0)
+    pv0 = uint8_int8_wmma(p_u64, vt0, None, 0, biased_init=True)
+    pv1 = uint8_int8_wmma(p_u64, vt1, None, 1, biased_init=True)
+    vt0, vt1 = _lds_load_2u64(v_ld_lane_base, 1536, 1792, False)
+    a20 = _upd_acc8_vopd(a20, pv0, old_w, pv_s_mul, s_neg_bias, 4)
+    a21 = _upd_acc8_vopd(a21, pv1, old_w, pv_s_mul, s_neg_bias, 5)
+
+    vt0, vt1 = _wait_dscnt_2u64(vt0, vt1, 0)
+    pv0 = uint8_int8_wmma(p_u64, vt0, None, 0, biased_init=True)
+    pv1 = uint8_int8_wmma(p_u64, vt1, None, 1, biased_init=True)
+    a30 = _upd_acc8_vopd(a30, pv0, old_w, pv_s_mul, s_neg_bias, 6)
+    a31 = _upd_acc8_vopd(a31, pv1, old_w, pv_s_mul, s_neg_bias, 7)
+    return a00, a01, a10, a11, a20, a21, a30, a31
+
+
+@gluon.jit
+def _stash_meta_16(ks, vs, tok_valid, half, st_kv_addr, st_vb_addr, META_OFF: gl.constexpr):
+    """Stash pre-loaded K/V scales and validity bias into LDS, returning 16-token V max."""
+    vb = gl.where(tok_valid, 0.0, -float("inf"))
+    vm = _warp16_max_f32(vs)
+    _lds_store_b32_nowait(
+        st_kv_addr, gl.where(half == 0, ks, vs).to(gl.uint32, bitcast=True), META_OFF
+    )
+    _lds_store_b32_nowait(st_vb_addr, vb.to(gl.uint32, bitcast=True), META_OFF)
+    return vm
+
+
+@gluon.jit
+def _softmax_16_step(
+    qk,
+    q_scale,
+    ld_m0,
+    zu32,
+    s_neginf,
+    s_p400,
+    s_p1,
+    half,
+    rel_lo,
+    rel_hi,
+    vm,
+    running_max,
+    running_denom,
+    BANK: gl.constexpr,
+    META_OFF: gl.constexpr,
+    TOK_OFF: gl.constexpr,
+    HAS_WINDOW: gl.constexpr,
+    HAS_WIN_LEFT: gl.constexpr,
+    HAS_WIN_RIGHT: gl.constexpr,
+):
+    """Scale, optionally window-mask, update online softmax, and pack uint8 P for 16 tokens."""
+    sc, ml = _scale_mask_8_vopd(
+        qk, q_scale, ld_m0, ld_m0 + 128, META_OFF, 0, zu32, zu32, s_neginf, BANK, False, 2
+    )
+    if HAS_WINDOW:
+        sc, ml = _mask_8_scores(sc, TOK_OFF + half * 8, rel_lo, rel_hi, HAS_WIN_LEFT, HAS_WIN_RIGHT)
+    running_max, old_w, cur_w, safe_m = _online_softmax_update(running_max, ml)
+    inv_vm = gl.where(vm > 0.0, 255.0 / gl.maximum(vm, 1e-30), 0.0)
+    p_u64, sum_loc = _exp_sum_pack_8_lds(sc, -safe_m, ld_m0 + 64, META_OFF, inv_vm, s_p400, s_p1)
+    running_denom = gl.fma(running_denom, old_w, (sum_loc + _swizzle_xor16_f32(sum_loc)) * cur_w)
+    pv_s = (cur_w * (vm * (1.0 / 255.0))) * 67108864.0
+    return running_max, running_denom, p_u64, old_w, pv_s
+
+
+@gluon.jit
+def _store_direct_acc8_pair(
     out_rot_ptr,
     out_row_base,
-    warp_id,
-    lane,
-    half,
+    d_base,
     kp: gl.constexpr,
+    half,
+    acc_lo,
+    acc_hi,
+    inv_den,
     m_ok,
 ):
-    """Merge 4 warps' scaled pinned 2x8 acc tuples in 8 KB LDS and write active out_rot rows."""
-    st_base = smem_addr + (warp_id * 512 + lane * 16) * 4
-    _lds_store_4u64(
-        st_base,
-        _pack_f32x2(acc_lo[0] * my_scale, acc_lo[1] * my_scale),
-        _pack_f32x2(acc_lo[2] * my_scale, acc_lo[3] * my_scale),
-        _pack_f32x2(acc_lo[4] * my_scale, acc_lo[5] * my_scale),
-        _pack_f32x2(acc_lo[6] * my_scale, acc_lo[7] * my_scale),
-        0,
-        8,
-        16,
-        24,
-        False,
-    )
-    _lds_store_4u64(
-        st_base,
-        _pack_f32x2(acc_hi[0] * my_scale, acc_hi[1] * my_scale),
-        _pack_f32x2(acc_hi[2] * my_scale, acc_hi[3] * my_scale),
-        _pack_f32x2(acc_hi[4] * my_scale, acc_hi[5] * my_scale),
-        _pack_f32x2(acc_hi[6] * my_scale, acc_hi[7] * my_scale),
-        32,
-        40,
-        48,
-        56,
-        True,
-    )
-    gl.barrier()
-
-    base_g = smem_addr + (lane * 16 + warp_id * 4) * 4
-    w0a, w0b, w1a, w1b = _lds_load_4u64(base_g, 0, 8, 2048, 2056, True)
-    w2a, w2b, w3a, w3b = _lds_load_4u64(base_g, 4096, 4104, 6144, 6152, True)
-    gl.barrier()
-    d0 = kp * 32 + (warp_id >> 1) * 16 + half * 8 + (warp_id & 1) * 4
-    v0 = _f32_lo(w0a) + _f32_lo(w1a) + _f32_lo(w2a) + _f32_lo(w3a)
-    v1 = _f32_hi(w0a) + _f32_hi(w1a) + _f32_hi(w2a) + _f32_hi(w3a)
-    v2 = _f32_lo(w0b) + _f32_lo(w1b) + _f32_lo(w2b) + _f32_lo(w3b)
-    v3 = _f32_hi(w0b) + _f32_hi(w1b) + _f32_hi(w2b) + _f32_hi(w3b)
-    gl.store(out_rot_ptr + out_row_base + d0 + 0, v0, mask=m_ok)
-    gl.store(out_rot_ptr + out_row_base + d0 + 1, v1, mask=m_ok)
-    gl.store(out_rot_ptr + out_row_base + d0 + 2, v2, mask=m_ok)
-    gl.store(out_rot_ptr + out_row_base + d0 + 3, v3, mask=m_ok)
+    """Zero-barrier direct global_store_b128 epilogue for one 32-dim accumulator pair."""
+    d_lo = d_base + kp * 32 + half * 8
+    d_hi = d_lo + 16
+    base_lo = out_rot_ptr + out_row_base + d_lo
+    base_hi = out_rot_ptr + out_row_base + d_hi
+    gl.store(base_lo + 0, acc_lo[0] * inv_den, mask=m_ok)
+    gl.store(base_lo + 1, acc_lo[1] * inv_den, mask=m_ok)
+    gl.store(base_lo + 2, acc_lo[2] * inv_den, mask=m_ok)
+    gl.store(base_lo + 3, acc_lo[3] * inv_den, mask=m_ok)
+    gl.store(base_lo + 4, acc_lo[4] * inv_den, mask=m_ok)
+    gl.store(base_lo + 5, acc_lo[5] * inv_den, mask=m_ok)
+    gl.store(base_lo + 6, acc_lo[6] * inv_den, mask=m_ok)
+    gl.store(base_lo + 7, acc_lo[7] * inv_den, mask=m_ok)
+    gl.store(base_hi + 0, acc_hi[0] * inv_den, mask=m_ok)
+    gl.store(base_hi + 1, acc_hi[1] * inv_den, mask=m_ok)
+    gl.store(base_hi + 2, acc_hi[2] * inv_den, mask=m_ok)
+    gl.store(base_hi + 3, acc_hi[3] * inv_den, mask=m_ok)
+    gl.store(base_hi + 4, acc_hi[4] * inv_den, mask=m_ok)
+    gl.store(base_hi + 5, acc_hi[5] * inv_den, mask=m_ok)
+    gl.store(base_hi + 6, acc_hi[6] * inv_den, mask=m_ok)
+    gl.store(base_hi + 7, acc_hi[7] * inv_den, mask=m_ok)
 
 
 @gluon.jit
@@ -165,15 +339,17 @@ def _trellis_decode_m0_rdna4_kernel(
     FALLBACK_M_PAD: gl.constexpr = 1,
     HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
-    """RDNA4 Split-N 4-warp decode/MTP/overflow-fallback kernel (BLOCK_M=16, 8 KB LDS)."""
+    """Unified RDNA4 MODE 0 decode/MTP/fallback: 1w D=128 (2 KB LDS, 0 bar) & 2w Split-D D=256."""
+    SPLIT_D: gl.constexpr = HEAD_DIM == 256
+    NUM_WARPS: gl.constexpr = 2 if SPLIT_D else 1
+    THREADS: gl.constexpr = NUM_WARPS * 32
+    TILE_TOK: gl.constexpr = 32
+    TILE_BLKS4: gl.constexpr = 8
     HAS_WINDOW: gl.constexpr = (not IS_SPARSE_BLK4) and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
     HAS_SPARSE_WINDOW: gl.constexpr = IS_SPARSE_BLK4 and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
     M_BLOCKS_PER_Q: gl.constexpr = (GQA + BLOCK_M - 1) // BLOCK_M
-    THREADS: gl.constexpr = 128
     K_WPB: gl.constexpr = (K_BPW * HEAD_DIM) // 32
     V_WPB: gl.constexpr = (V_BPW * HEAD_DIM) // 32
-    N_KPAIRS: gl.constexpr = HEAD_DIM // 32
-    N_VHALVES: gl.constexpr = 1 if HEAD_DIM == 128 else 2
     BLKS4_PER_PAGE: gl.constexpr = PAGE_TOK // 4
     LOG2_PT: gl.constexpr = (
         2 if PAGE_TOK == 4 else (4 if PAGE_TOK == 16 else (5 if PAGE_TOK == 32 else 6))
@@ -201,7 +377,7 @@ def _trellis_decode_m0_rdna4_kernel(
         else gl.zeros((), dtype=gl.int64)
     )
 
-    layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     tid = gl.arange(0, THREADS, layout).to(gl.int32)
     warp_id = tid >> 5
     lane = tid & 31
@@ -220,11 +396,13 @@ def _trellis_decode_m0_rdna4_kernel(
         nb_off = b * nb_sb + (q_idx * nb_sq if SPARSE_PER_QUERY else 0)
         raw_nb = gl.load(num_blocks_ptr + nb_off).to(gl.int32)
         active_items = gl.maximum(0, gl.minimum(raw_nb, max_blocks))
-        total_tiles = (active_items + 15) // 16
+        if HAS_PAGE_TABLE:
+            active_items = gl.where(max_pages > 0, active_items, 0)
+        total_tiles = (active_items + TILE_BLKS4 - 1) // TILE_BLKS4
     else:
         active_pages = gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
         active_items = active_pages * PAGE_TOK
-        total_tiles = (active_items + 63) // 64
+        total_tiles = (active_items + TILE_TOK - 1) // TILE_TOK
 
     sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds_rdna4(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
@@ -234,7 +412,7 @@ def _trellis_decode_m0_rdna4_kernel(
         b, m_block, split_id, split_k, seq_q, active_items, total_tiles,
         tail_len_ptr, tail_cap, window_left, window_right, q_row_base,
         layout, THREADS, BLOCK_M, GQA, PACK_GQA, HAS_WINDOW, HAS_TAIL_LEN,
-        HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        HAS_WIN_LEFT, HAS_WIN_RIGHT, TILE_TOK,
     )  # fmt: skip
 
     s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, s_p400, s_neginf, s_neg_bias = _hoist_rdna4_consts(
@@ -244,22 +422,32 @@ def _trellis_decode_m0_rdna4_kernel(
     bh_row_base = bh_eff * M_pad + q_row_base
     q_scale = gl.load(q_scale_ptr + bh_row_base)
     q_u64_ptr = q_int8_ptr.to(gl.pointer_type(gl.uint64))
-    q_row_u64 = bh_row_base * (HEAD_DIM // 8) + half.to(gl.int64) * 2
-    Q_IN_REG: gl.constexpr = HEAD_DIM == 128
-    if Q_IN_REG:
-        q0a = gl.load(q_u64_ptr + q_row_u64 + 0)
-        q0b = gl.load(q_u64_ptr + q_row_u64 + 1)
-        q1a = gl.load(q_u64_ptr + q_row_u64 + 4)
-        q1b = gl.load(q_u64_ptr + q_row_u64 + 5)
-        q2a = gl.load(q_u64_ptr + q_row_u64 + 8)
-        q2b = gl.load(q_u64_ptr + q_row_u64 + 9)
-        q3a = gl.load(q_u64_ptr + q_row_u64 + 12)
-        q3b = gl.load(q_u64_ptr + q_row_u64 + 13)
+    # Each warp owns 128 head dims (1w for D=128, 2w Split-D for D=256), keeping Q resident.
+    q_row_u64 = (
+        bh_row_base * (HEAD_DIM // 8)
+        + (warp_id.to(gl.int64) * 16 if SPLIT_D else 0)
+        + half.to(gl.int64) * 2
+    )
+    q0a = gl.load(q_u64_ptr + q_row_u64 + 0)
+    q0b = gl.load(q_u64_ptr + q_row_u64 + 1)
+    q1a = gl.load(q_u64_ptr + q_row_u64 + 4)
+    q1b = gl.load(q_u64_ptr + q_row_u64 + 5)
+    q2a = gl.load(q_u64_ptr + q_row_u64 + 8)
+    q2b = gl.load(q_u64_ptr + q_row_u64 + 9)
+    q3a = gl.load(q_u64_ptr + q_row_u64 + 12)
+    q3b = gl.load(q_u64_ptr + q_row_u64 + 13)
 
-    smem = gl.allocate_shared_memory(gl.uint32, [2048], _ID_SHARED)
+    # LDS layout:
+    # - D=128 (1w, 2 KB): [0..2047] per-warp meta + V-transpose (zero barriers).
+    # - D=256 (2w, 8 KB): [0..4095] 2x 2 KB per-warp meta + V-transpose;
+    #                     [4096..8191] bank-free SoA cross-warp QK exchange for 2x 16 tokens.
+    SMEM_U32: gl.constexpr = 2048 if SPLIT_D else 512
+    smem = gl.allocate_shared_memory(gl.uint32, [SMEM_U32], _ID_SHARED)
     smem_addr = gl.inline_asm("v_mov_b32 $0, $1;", ("=v", "v"), [smem], gl.int32, is_pure=False)
-    warp_lds_base = smem_addr + warp_id * 2048
+    warp_lds_base = smem_addr + (warp_id * 2048 if SPLIT_D else 0)
     v_ld_lane_base = warp_lds_base + lane * 8
+    qk_st_my = smem_addr + 4096 + warp_id * 1024 + lane * 8
+    qk_ld_other = smem_addr + 4096 + (1 - warp_id) * 1024 + lane * 8
 
     a00 = _init_acc8_pinned(0, tid)
     a01 = _init_acc8_pinned(1, tid)
@@ -269,15 +457,6 @@ def _trellis_decode_m0_rdna4_kernel(
     a21 = _init_acc8_pinned(5, tid)
     a30 = _init_acc8_pinned(6, tid)
     a31 = _init_acc8_pinned(7, tid)
-    if HEAD_DIM == 256:
-        a40 = _init_acc8_pinned(8, tid)
-        a41 = _init_acc8_pinned(9, tid)
-        a50 = _init_acc8_pinned(10, tid)
-        a51 = _init_acc8_pinned(11, tid)
-        a60 = _init_acc8_pinned(12, tid)
-        a61 = _init_acc8_pinned(13, tid)
-        a70 = _init_acc8_pinned(14, tid)
-        a71 = _init_acc8_pinned(15, tid)
 
     running_max = gl.full([THREADS], -float("inf"), gl.float32, layout)
     running_denom = gl.zeros([THREADS], gl.float32, layout)
@@ -296,170 +475,111 @@ def _trellis_decode_m0_rdna4_kernel(
         + (q_idx * bt_sq if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY) else 0)
     )
     zu32 = gl.zeros([THREADS], gl.uint32, layout)
+    z_i32 = gl.zeros([THREADS], gl.int32, layout)
+    o_i32 = gl.full([THREADS], 1, gl.int32, layout)
+    t_word, sel_tr1, sel_tr2, _v_st_pair, v_st_split = _v_transpose_coords(
+        t4, g4, half, warp_lds_base
+    )
+    kp_base = warp_id * 4 if SPLIT_D else 0
+    is_last_half = (warp_id == 1) if SPLIT_D else None
+    st_m0 = warp_lds_base + lane16 * 4
+    st_kv_addr = gl.where(half == 0, st_m0, st_m0 + 64)
+    st_vb_addr = gl.where(half == 0, st_m0 + 128, st_m0 + 192)
+    ld_m0 = warp_lds_base + (half * 8) * 4
 
     for tile_idx in range(t_start, t_end):
-        tok_valid, page_id, tok_in_page, _ = _resolve_tile_tokens_rdna4(
-            tile_idx, warp_id, lane16, active_items, eff_max_pages, num_pool_pages,
+        tv0, pid0, tip0, _um0 = _resolve_tile_tokens_rdna4(
+            tile_idx, z_i32, lane16, active_items, eff_max_pages, num_pool_pages,
             bt_row, pt_row, pt_sp, bt_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
             IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
-            False, 2, PAGE_TOK, LOG2_PT, LOG2_B4, BLKS4_PER_PAGE,
+            False, 2, PAGE_TOK, LOG2_PT, LOG2_B4, BLKS4_PER_PAGE, TILE_TOK,
         )  # fmt: skip
-        page_id64 = page_id.to(gl.int64)
-        tok_in_p64 = tok_in_page.to(gl.int64)
-        k_sc_tok = gl.load(
-            k_scale_ptr + page_id64 * k_sc_s0 + h_meta_off + tok_in_p64, mask=tok_valid, other=0.0
-        )
-        v_sc_tok = gl.load(
-            v_scale_ptr + page_id64 * v_sc_s0 + h_meta_off + tok_in_p64, mask=tok_valid, other=0.0
-        )
-        valid_bias = gl.where(tok_valid, 0.0, -float("inf"))
-        v_wmax = _warp16_max_f32(v_sc_tok)
+        tv1, pid1, tip1, _um1 = _resolve_tile_tokens_rdna4(
+            tile_idx, o_i32, lane16, active_items, eff_max_pages, num_pool_pages,
+            bt_row, pt_row, pt_sp, bt_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
+            IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+            False, 2, PAGE_TOK, LOG2_PT, LOG2_B4, BLKS4_PER_PAGE, TILE_TOK,
+        )  # fmt: skip
+        p64_0, t64_0 = pid0.to(gl.int64), tip0.to(gl.int64)
+        p64_1, t64_1 = pid1.to(gl.int64), tip1.to(gl.int64)
 
-        if HAS_WINDOW:
-            tile_k_base = tile_idx * 64
-            rel_lo = (
-                k_lo_clamped - tile_k_base
-                if HAS_WIN_LEFT
-                else gl.zeros([THREADS], gl.int32, layout)
-            )
-            rel_hi = (
-                k_hi_clamped - tile_k_base
-                if HAS_WIN_RIGHT
-                else gl.zeros([THREADS], gl.int32, layout)
-            )
+        ks0 = gl.where(tv0, gl.load(k_scale_ptr + p64_0 * k_sc_s0 + h_meta_off + t64_0), 0.0)
+        vs0 = gl.where(tv0, gl.load(v_scale_ptr + p64_0 * v_sc_s0 + h_meta_off + t64_0), 0.0)
+        ks1 = gl.where(tv1, gl.load(k_scale_ptr + p64_1 * k_sc_s0 + h_meta_off + t64_1), 0.0)
+        vs1 = gl.where(tv1, gl.load(v_scale_ptr + p64_1 * v_sc_s0 + h_meta_off + t64_1), 0.0)
 
-        st_m0 = warp_lds_base + lane16 * 4
-        _lds_store_b32_nowait(
-            gl.where(half == 0, st_m0, st_m0 + 64),
-            gl.where(half == 0, k_sc_tok, v_sc_tok).to(gl.uint32, bitcast=True),
-        )
-        _lds_store_b32_nowait(
-            gl.where(half == 0, st_m0 + 128, st_m0 + 192),
-            valid_bias.to(gl.uint32, bitcast=True),
-        )
-        inv_v_max = gl.where(v_wmax > 0.0, 255.0 / gl.maximum(v_wmax, 1e-30), 0.0)
-        v_ts = v_wmax * (1.0 / 255.0)
+        tile_k_base = tile_idx * TILE_TOK
+        rel_lo = (k_lo_clamped - tile_k_base) if (HAS_WINDOW and HAS_WIN_LEFT) else z_i32
+        rel_hi = (k_hi_clamped - tile_k_base) if (HAS_WINDOW and HAS_WIN_RIGHT) else z_i32
 
-        k_tok_bs = k_bs_ptr + page_id64 * k_bs_s0 + h_k_bs_off + tok_in_p64 * K_WPB
-        qk_acc = None
-        for kp in gl.static_range(N_KPAIRS):
-            kp0, kp1, kp2, kp3 = _load_decode_16elems_tokmajor(
-                k_tok_bs, half, half_u, kp, kp == N_KPAIRS - 1, K_BPW, L_BITS,
-                s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
+        k_bs0 = k_bs_ptr + p64_0 * k_bs_s0 + h_k_bs_off + t64_0 * K_WPB
+        k_bs1 = k_bs_ptr + p64_1 * k_bs_s0 + h_k_bs_off + t64_1 * K_WPB
+        qk0 = _qk_128d_batched(
+            k_bs0, half, half_u, kp_base, is_last_half,
+            q0a, q0b, q1a, q1b, q2a, q2b, q3a, q3b,
+            K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, BANK=0,
+        )  # fmt: skip
+        if SPLIT_D:
+            _lds_store_4u64(
+                qk_st_my,
+                _pack_u32x2(qk0[0].to(gl.uint32), qk0[1].to(gl.uint32)),
+                _pack_u32x2(qk0[2].to(gl.uint32), qk0[3].to(gl.uint32)),
+                _pack_u32x2(qk0[4].to(gl.uint32), qk0[5].to(gl.uint32)),
+                _pack_u32x2(qk0[6].to(gl.uint32), qk0[7].to(gl.uint32)),
+                0, 256, 512, 768, False,
             )  # fmt: skip
-            if Q_IN_REG:
-                if kp == 0:
-                    qa, qb = q0a, q0b
-                elif kp == 1:
-                    qa, qb = q1a, q1b
-                elif kp == 2:
-                    qa, qb = q2a, q2b
-                else:
-                    qa, qb = q3a, q3b
-            else:
-                qa = gl.load(q_u64_ptr + q_row_u64 + kp * 4 + 0)
-                qb = gl.load(q_u64_ptr + q_row_u64 + kp * 4 + 1)
-            qk_acc = int8_wmma(qa, _pack_u32x2(kp0, kp1), qk_acc, 0, False, True)
-            qk_acc = int8_wmma(qb, _pack_u32x2(kp2, kp3), qk_acc, 0, False, True)
-
-        _wait_dscnt0()
-        ld_m0 = warp_lds_base + (half * 8) * 4
-        scores, m_loc = _scale_mask_8_vopd(
-            qk_acc, q_scale, ld_m0, ld_m0 + 128, 0, 0, zu32, zu32, s_neginf, 0, False, 2
-        )
-        if HAS_WINDOW:
-            scores, m_loc = _mask_8_scores(
-                scores, warp_id * 16 + half * 8, rel_lo, rel_hi, HAS_WIN_LEFT, HAS_WIN_RIGHT
-            )
-        running_max, old_w, cur_w, safe_tile_max = _online_softmax_update(running_max, m_loc)
-        p_u64, sum_loc = _exp_sum_pack_8_lds(
-            scores, -safe_tile_max, ld_m0 + 64, 0, inv_v_max, s_p400, s_p1
-        )
-        row_sum = (sum_loc + _swizzle_xor16_f32(sum_loc)) * cur_w
-        running_denom = gl.fma(running_denom, old_w, row_sum)
-        pv_s_mul = (cur_w * v_ts) * 67108864.0
-
-        t_word, sel_tr1, sel_tr2, _, v_st_split = _v_transpose_coords(t4, g4, half, warp_lds_base)
-        vp_id64 = page_id.to(gl.int64)
-        vt_in64 = tok_in_page.to(gl.int64)
-        v_tok_bs = v_bs_ptr + vp_id64 * v_bs_s0 + h_v_bs_off + vt_in64 * V_WPB
-        for vh in gl.static_range(N_VHALVES):
-            for kl in gl.static_range(4):
-                vp0, vp1, vp2, vp3 = _load_decode_16elems_tokmajor(
-                    v_tok_bs, half, half_u, vh * 4 + kl,
-                    (vh * 4 + kl) == N_KPAIRS - 1, V_BPW, L_BITS,
-                    s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
-                )  # fmt: skip
-                vp0, vp1, vp2, vp3 = _transpose_4x4_inreg_single(
-                    vp0, vp1, vp2, vp3, sel_tr1, sel_tr2
-                )
-                _xor4_pack_store_single(vp0, vp1, vp2, vp3, t_word, v_st_split, kl * 512)
+        vm0 = _stash_meta_16(ks0, vs0, tv0, half, st_kv_addr, st_vb_addr, 0)
+        vm1 = _stash_meta_16(ks1, vs1, tv1, half, st_kv_addr, st_vb_addr, 256)
+        qk1 = _qk_128d_batched(
+            k_bs1, half, half_u, kp_base, is_last_half,
+            q0a, q0b, q1a, q1b, q2a, q2b, q3a, q3b,
+            K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, BANK=1,
+        )  # fmt: skip
+        if SPLIT_D:
+            _lds_store_4u64(
+                qk_st_my,
+                _pack_u32x2(qk1[0].to(gl.uint32), qk1[1].to(gl.uint32)),
+                _pack_u32x2(qk1[2].to(gl.uint32), qk1[3].to(gl.uint32)),
+                _pack_u32x2(qk1[4].to(gl.uint32), qk1[5].to(gl.uint32)),
+                _pack_u32x2(qk1[6].to(gl.uint32), qk1[7].to(gl.uint32)),
+                2048, 2304, 2560, 2816, True,
+            )  # fmt: skip
+            gl.barrier()
+            o0_01, o0_23, o0_45, o0_67 = _lds_load_4u64(qk_ld_other, 0, 256, 512, 768, False)
+            o1_01, o1_23, o1_45, o1_67 = _lds_load_4u64(qk_ld_other, 2048, 2304, 2560, 2816, True)
+            _barrier_signal()
+            qk0 = _add_qk8_pinned(qk0, o0_01, o0_23, o0_45, o0_67, 0)
+            qk1 = _add_qk8_pinned(qk1, o1_01, o1_23, o1_45, o1_67, 1)
+        else:
             _wait_dscnt0()
-            for kl in gl.static_range(4):
-                vt0, vt1 = _lds_load_2u64(v_ld_lane_base, kl * 512, kl * 512 + 256, True)
-                pv0 = uint8_int8_wmma(p_u64, vt0, None, 0, biased_init=True)
-                pv1 = uint8_int8_wmma(p_u64, vt1, None, 1, biased_init=True)
-                if vh * 4 + kl == 0:
-                    a00 = _upd_acc8_vopd(a00, pv0, old_w, pv_s_mul, s_neg_bias, 0)
-                    a01 = _upd_acc8_vopd(a01, pv1, old_w, pv_s_mul, s_neg_bias, 1)
-                elif vh * 4 + kl == 1:
-                    a10 = _upd_acc8_vopd(a10, pv0, old_w, pv_s_mul, s_neg_bias, 2)
-                    a11 = _upd_acc8_vopd(a11, pv1, old_w, pv_s_mul, s_neg_bias, 3)
-                elif vh * 4 + kl == 2:
-                    a20 = _upd_acc8_vopd(a20, pv0, old_w, pv_s_mul, s_neg_bias, 4)
-                    a21 = _upd_acc8_vopd(a21, pv1, old_w, pv_s_mul, s_neg_bias, 5)
-                elif vh * 4 + kl == 3:
-                    a30 = _upd_acc8_vopd(a30, pv0, old_w, pv_s_mul, s_neg_bias, 6)
-                    a31 = _upd_acc8_vopd(a31, pv1, old_w, pv_s_mul, s_neg_bias, 7)
-                elif vh * 4 + kl == 4:
-                    a40 = _upd_acc8_vopd(a40, pv0, old_w, pv_s_mul, s_neg_bias, 8)
-                    a41 = _upd_acc8_vopd(a41, pv1, old_w, pv_s_mul, s_neg_bias, 9)
-                elif vh * 4 + kl == 5:
-                    a50 = _upd_acc8_vopd(a50, pv0, old_w, pv_s_mul, s_neg_bias, 10)
-                    a51 = _upd_acc8_vopd(a51, pv1, old_w, pv_s_mul, s_neg_bias, 11)
-                elif vh * 4 + kl == 6:
-                    a60 = _upd_acc8_vopd(a60, pv0, old_w, pv_s_mul, s_neg_bias, 12)
-                    a61 = _upd_acc8_vopd(a61, pv1, old_w, pv_s_mul, s_neg_bias, 13)
-                else:
-                    a70 = _upd_acc8_vopd(a70, pv0, old_w, pv_s_mul, s_neg_bias, 14)
-                    a71 = _upd_acc8_vopd(a71, pv1, old_w, pv_s_mul, s_neg_bias, 15)
 
-    gl.barrier()
-    md_val = gl.where(half == 0, running_max, running_denom).to(gl.uint32, bitcast=True)
-    md_st_addr = smem_addr + (half * 64 + warp_id * 16 + lane16) * 4
-    gl.inline_asm(
-        "ds_store_b32 $0, $1 offset:0;\n\ts_wait_dscnt 0x0;",
-        ("v", "v"),
-        [md_st_addr, md_val],
-        (),
-        is_pure=False,
-    )
-    gl.barrier()
+        running_max, running_denom, p0_u64, old_w0, pv_s0 = _softmax_16_step(
+            qk0, q_scale, ld_m0, zu32, s_neginf, s_p400, s_p1, half, rel_lo, rel_hi,
+            vm0, running_max, running_denom, 0, 0, 0, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        )  # fmt: skip
+        running_max, running_denom, p1_u64, old_w1, pv_s1 = _softmax_16_step(
+            qk1, q_scale, ld_m0, zu32, s_neginf, s_p400, s_p1, half, rel_lo, rel_hi,
+            vm1, running_max, running_denom, 1, 256, 16, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        )  # fmt: skip
 
-    row_md_addr = smem_addr + lane16 * 4
-    m0_u, m1_u, m2_u, m3_u = _lds_load_4u32(row_md_addr, 0, 64, 128, 192)
-    d0_u, d1_u, d2_u, d3_u = _lds_load_4u32(row_md_addr, 256, 320, 384, 448)
-    m0, m1 = m0_u.to(gl.float32, bitcast=True), m1_u.to(gl.float32, bitcast=True)
-    m2, m3 = m2_u.to(gl.float32, bitcast=True), m3_u.to(gl.float32, bitcast=True)
-    d0, d1 = d0_u.to(gl.float32, bitcast=True), d1_u.to(gl.float32, bitcast=True)
-    d2, d3 = d2_u.to(gl.float32, bitcast=True), d3_u.to(gl.float32, bitcast=True)
-    has0, has1, has2, has3 = d0 > 0.0, d1 > 0.0, d2 > 0.0, d3 > 0.0
-    m_glob = gl.maximum(
-        gl.maximum(gl.where(has0, m0, -float("inf")), gl.where(has1, m1, -float("inf"))),
-        gl.maximum(gl.where(has2, m2, -float("inf")), gl.where(has3, m3, -float("inf"))),
-    )
-    safe_m_glob = gl.where(m_glob > -float("inf"), m_glob, 0.0)
-    w0 = gl.where(has0, gl.exp2(m0 - safe_m_glob), 0.0)
-    w1 = gl.where(has1, gl.exp2(m1 - safe_m_glob), 0.0)
-    w2 = gl.where(has2, gl.exp2(m2 - safe_m_glob), 0.0)
-    w3 = gl.where(has3, gl.exp2(m3 - safe_m_glob), 0.0)
-    den_glob = d0 * w0 + d1 * w1 + d2 * w2 + d3 * w3
-    has_any = den_glob > 0.0
-    inv_den_glob = gl.where(has_any, 1.0 / gl.maximum(den_glob, 1e-30), 0.0)
-    lse_val = gl.where(has_any, m_glob + gl.log2(gl.maximum(den_glob, 1e-30)), -float("inf"))
-    my_w = gl.where(warp_id == 0, w0, gl.where(warp_id == 1, w1, gl.where(warp_id == 2, w2, w3)))
-    my_scale = my_w * inv_den_glob
-    gl.barrier()
+        v_bs0 = v_bs_ptr + p64_0 * v_bs_s0 + h_v_bs_off + t64_0 * V_WPB
+        a00, a01, a10, a11, a20, a21, a30, a31 = _pv_128d_batched_pair(
+            v_bs0, half, half_u, kp_base, is_last_half,
+            p0_u64, old_w0, pv_s0, s_neg_bias,
+            t_word, sel_tr1, sel_tr2, v_st_split, v_ld_lane_base,
+            a00, a01, a10, a11, a20, a21, a30, a31,
+            V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
+        )  # fmt: skip
+        v_bs1 = v_bs_ptr + p64_1 * v_bs_s0 + h_v_bs_off + t64_1 * V_WPB
+        a00, a01, a10, a11, a20, a21, a30, a31 = _pv_128d_batched_pair(
+            v_bs1, half, half_u, kp_base, is_last_half,
+            p1_u64, old_w1, pv_s1, s_neg_bias,
+            t_word, sel_tr1, sel_tr2, v_st_split, v_ld_lane_base,
+            a00, a01, a10, a11, a20, a21, a30, a31,
+            V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
+        )  # fmt: skip
+        if SPLIT_D:
+            _barrier_wait()
 
     COMPACT_PER_Q: gl.constexpr = (not IS_FALLBACK_M0) and IS_SPARSE_BLK4 and SPARSE_PER_QUERY
     OUT_M_STEP: gl.constexpr = GQA if COMPACT_PER_Q else BLOCK_M
@@ -474,41 +594,20 @@ def _trellis_decode_m0_rdna4_kernel(
 
     out_row_base = ((bh_eff * split_k + split_id) * m_out_stride + out_m_row) * HEAD_DIM
     lse_split_base = (bh_eff * split_k + split_id) * m_out_stride + out_m_row
-    _merge_store_4warp_kp(
-        smem_addr, a00, a01, my_scale, out_rot_ptr, out_row_base,
-        warp_id, lane, half, 0, m_ok,
-    )  # fmt: skip
-    _merge_store_4warp_kp(
-        smem_addr, a10, a11, my_scale, out_rot_ptr, out_row_base,
-        warp_id, lane, half, 1, m_ok,
-    )  # fmt: skip
-    _merge_store_4warp_kp(
-        smem_addr, a20, a21, my_scale, out_rot_ptr, out_row_base,
-        warp_id, lane, half, 2, m_ok,
-    )  # fmt: skip
-    _merge_store_4warp_kp(
-        smem_addr, a30, a31, my_scale, out_rot_ptr, out_row_base,
-        warp_id, lane, half, 3, m_ok,
-    )  # fmt: skip
-    if HEAD_DIM == 256:
-        _merge_store_4warp_kp(
-            smem_addr, a40, a41, my_scale, out_rot_ptr, out_row_base,
-            warp_id, lane, half, 4, m_ok,
-        )  # fmt: skip
-        _merge_store_4warp_kp(
-            smem_addr, a50, a51, my_scale, out_rot_ptr, out_row_base,
-            warp_id, lane, half, 5, m_ok,
-        )  # fmt: skip
-        _merge_store_4warp_kp(
-            smem_addr, a60, a61, my_scale, out_rot_ptr, out_row_base,
-            warp_id, lane, half, 6, m_ok,
-        )  # fmt: skip
-        _merge_store_4warp_kp(
-            smem_addr, a70, a71, my_scale, out_rot_ptr, out_row_base,
-            warp_id, lane, half, 7, m_ok,
-        )  # fmt: skip
-    lse_mask_m0 = (warp_id == 0) & (half == 0) & m_ok
-    gl.store(lse_ptr + lse_split_base, lse_val, mask=lse_mask_m0)
+
+    # Zero-barrier direct store: each warp owns 128 disjoint dims (1w D=128 or 2w Split-D D=256).
+    has_any = running_denom > 0.0
+    inv_den = gl.where(has_any, 1.0 / gl.maximum(running_denom, 1e-30), 0.0)
+    lse_val = gl.where(
+        has_any, running_max + gl.log2(gl.maximum(running_denom, 1e-30)), -float("inf")
+    )
+    d_base = warp_id * 128 if SPLIT_D else 0
+    _store_direct_acc8_pair(out_rot_ptr, out_row_base, d_base, 0, half, a00, a01, inv_den, m_ok)
+    _store_direct_acc8_pair(out_rot_ptr, out_row_base, d_base, 1, half, a10, a11, inv_den, m_ok)
+    _store_direct_acc8_pair(out_rot_ptr, out_row_base, d_base, 2, half, a20, a21, inv_den, m_ok)
+    _store_direct_acc8_pair(out_rot_ptr, out_row_base, d_base, 3, half, a30, a31, inv_den, m_ok)
+    lse_mask = ((warp_id == 0) & (half == 0) & m_ok) if SPLIT_D else ((half == 0) & m_ok)
+    gl.store(lse_ptr + lse_split_base, lse_val, mask=lse_mask)
 
 
 __all__ = ["_trellis_decode_m0_rdna4_kernel"]
