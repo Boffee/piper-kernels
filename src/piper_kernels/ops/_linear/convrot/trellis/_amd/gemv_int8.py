@@ -15,13 +15,13 @@ from triton.experimental import gluon
 from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton._amd_gluon_wave32 import dodge_rdna4_wave_cliff
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights.trellis._amd.b64 import dodge_rdna4_wave_cliff
 from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
 )

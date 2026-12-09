@@ -7,12 +7,12 @@ from typing import Literal
 
 import torch
 
+from piper_kernels._triton._amd_gluon_wave32 import dodge_rdna4_wave_cliff
 from piper_kernels._triton.targets import (
     GFX120X_ARCHITECTURES,
     AcceleratorTarget,
 )
 from piper_kernels.ops._linear._splitk import INT8_MIN_SPLITK_WEIGHT_BYTES, select_split_k
-from piper_kernels.weights.trellis._amd.b64 import dodge_rdna4_wave_cliff
 from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_bytes_bounds
 
 from .._policy import (

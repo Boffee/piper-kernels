@@ -14,6 +14,7 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton._amd_gluon_wave32 import gluon_wave32_basis, load_xq_smem_m
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
@@ -24,11 +25,9 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._amd.b64 import (
     decode_b64_dot4_m,
     decode_lds_half,
-    gluon_wave32_basis,
     load_b64_evict,
     load_b64_row_meta,
     load_bscales_u32_4,
-    load_xq_smem_m,
 )
 from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,

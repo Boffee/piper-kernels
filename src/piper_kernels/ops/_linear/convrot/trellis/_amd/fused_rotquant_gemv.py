@@ -22,6 +22,10 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.extra import libdevice
 
+from piper_kernels._triton._amd_gluon_wave32 import (
+    compile_rdna4_lds_gluon_kernel,
+    gluon_wave32_basis,
+)
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
@@ -30,9 +34,7 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._amd.b64 import (
-    compile_rdna4_lds_gluon_kernel,
     decode_lds_half,
-    gluon_wave32_basis,
     load_b64_evict,
     load_bscales_u32_4,
     load_row_meta_2d,
