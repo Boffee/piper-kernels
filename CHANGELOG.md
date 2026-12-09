@@ -5,16 +5,78 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.0rc5] - 2026-12-09
+
+Fifth release candidate for `0.10.0` adding ping-pong double-buffered transient scratch in
+`cache_stage_wave_`, O(K) EWMA `SlotCache` fetch with fused multi-slab transfers, stateless GPU
+`top_k_top_p_sample` and `speculative_verify`, 1.0/1.5 bpw Trellis v4 with a unified 64 KiB SMEM
+Viterbi engine, native `torch.cat` / polymorphic weight sharding, fused `moe_router` `prepare_for`
+and Split-K routing, exact 4-token sparse live-tail masking with fused trellis decode reduction,
+and SM8x/SM12x/RDNA4 schedule optimizations.
+
 ### Added
 
-- `piper_kernels.ops`: added stateless, CUDA/HIP-Graph-safe `top_k_top_p_sample` and `speculative_verify` GPU operators (`piper_kernels::top_k_top_p_sample` and `piper_kernels::speculative_verify`) with histogram-pruned compaction + exact binary-search fallback, optional XGrammar int32 `token_bitmask`, read-only `seen_mask`/`token_counts` penalties (`state_indices` with `<0` skip + intra-round draft penalty tracking), per-row or scalar GPU controls (zero host syncs), stateless Philox4x32-10 `(seed, pos)` RNG, and continuous-batching `valid_len` + padded/ragged verify support across NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`) with `0` register spills across all 7 targets.
+- `piper_kernels.cache`: added `double_buffer: bool = False` ping-pong scratch staging to
+  `cache_stage_wave_` (requiring even `num_scratch >= 2`) for async compute/transfer overlap and
+  made wave scratch fully transient so `cache.item_to_slot` remains read-only across waves
+  (safe for Wave 0 / Stage 0 overlap) (#620).
+- `piper_kernels.ops`: added stateless, CUDA/HIP-Graph-safe `top_k_top_p_sample` and
+  `speculative_verify` GPU operators (`piper_kernels::top_k_top_p_sample` and
+  `piper_kernels::speculative_verify`) with histogram-pruned compaction + exact binary-search
+  fallback, optional XGrammar int32 `token_bitmask`, read-only `seen_mask`/`token_counts`
+  penalties (`state_indices` with `<0` skip + intra-round draft penalty tracking), per-row or
+  scalar GPU controls (zero host syncs), stateless Philox4x32-10 `(seed, pos)` RNG, and
+  continuous-batching `valid_len` + padded/ragged verify support across NVIDIA SM8x/SM12x and AMD
+  RDNA4 (`gfx1200`/`gfx1201`) with `0` register spills across all 7 targets (#616).
+- `piper_kernels.weights`: added 1.0 and 1.5 bpw Trellis v4 support (`step_bits` in `[2, 12]`,
+  all 11 rungs `1.0..6.0` in 0.5-bpw steps for `block_size >= 64`) and unified the Viterbi
+  forward encoder onto a `<= 64 KiB` SMEM butterfly engine across `k=2..12` (#595).
+- `piper_kernels.weights`: added native `torch.cat(..., dim=0)` and polymorphic sharding support
+  across quantized weight tensors (#588).
+- `piper_kernels.ops`: added `prepare_for` fused warp32 ConvRot INT8 activation preparation in
+  `moe_router` and shared the `prepare_for` contract and `L0` `PreparedActivation` across `ops`
+  and `attention` (#596, #597).
+- `piper_kernels.ops`: fused `M=1..15` speculative ring `conv1d` directly into the unified
+  `gated_delta_net` recurrent kernel (#593) and fused residual + RMSNorm into `hc_prepare` with
+  promoted `L0` warp32 INT8 primitives (#587).
+- `piper_kernels.attention`: added exact 4-token sparse live-tail masking across frozen
+  `TrellisKVPagePool` pages and live BF16/FP16 tails in `trellis_attention_decode` (requiring
+  `num_pages` to define the frozen/tail boundary in sparse live-tail mode) (#586).
 
 ### Changed
 
-- `piper_kernels.ops`: tuned NVIDIA SM8x `gated_delta_net` recurrent scheduling—using `block_v=32, num_warps=2` on SM8x (`block_k=128`, `d_v >= 64`) for read-only speculative verify (`commit=False`) and wider head counts (`batch * h_v >= 48` with 16-aligned contiguous state)—while keeping SM12x and AMD RDNA4 schedules unchanged.
-- `piper_kernels.ops`: capped NVIDIA SM8x `moe_router` Split-K SIMT `block_k=512` to `block_m <= 4` (`block_k=256` at `block_m=8`), eliminating register-driven occupancy drops when piggybacking ConvRot INT8 `prepare_for=` at `M=5..8` while preserving bit-exact routing parity and keeping SM12x and AMD RDNA4 schedules unchanged.
-- `piper_kernels.ops`: tuned NVIDIA SM8x `moe_router` small-batch dispatch and Split-K schedules—keeping `M=2..4` (routed-only) and `M=2..8` (with `shared_gate_weight`) 16-bit routing on wider `block_k=512` Split-K SIMT, raising SM8x SIMT CTA target to `6 * num_sms`, and setting SM8x Stage-1 TC `num_stages=1` for larger small-batch TC runs—while keeping SM12x and AMD RDNA4 schedules unchanged.
-- `piper_kernels.ops`: tuned NVIDIA SM8x `hc_prepare` ConvRot INT8 Tensor-Core schedules—enabling one-shot `block_k=256` with `down_block_n=32` (for 32-aligned `rank >= 128`) on `M=2..16` across all SM8x GPUs (including `<100`-SM cards and dynamic `torch.compile`) and one-shot `block_k=256` (`down_block_n=16`) for single-tile `M=17..32` with `0B` PTX spills across `sm_80..sm_89`—while keeping SM12x and AMD RDNA4 schedules unchanged.
+- `piper_kernels.weights`, `piper_kernels.ops`: **Breaking:** tightened `block_size=256` 3-D
+  `ConvRotTrellisTensor` `slot_offsets` alignment from 4 bytes to 8 bytes so NVIDIA MoE shares
+  the 64-bit `ld.global.cs.v2.u32` load path with linear (#604).
+- `piper_kernels.cache`: replaced `O(N)` EWMA decay and `O(M*R)` full-resident victim scans in
+  `cache_fetch_` with `O(1)` global inverse-scale decay (`ewma_state[0]`), deterministic
+  power-of-32 sampled victims (`ewma_state[1]` warmup cursor), step-stamped pinning
+  (`ewma_state[2:]`), fast 0-miss exit, and fused 1..3-slab UVA transfers with SM100+ PDL overlap
+  (#617).
+- `piper_kernels.attention`: fused sparse live-tail mask packing into `_prep_query_int8_kernel`
+  (#592), unified RDNA4 MODE 0 trellis decode with branchless Split-D (#608), and fused small
+  live-tail attention into a unified cross-vendor trellis decode reduce kernel while preserving
+  NVIDIA SM12x PDL overlap and parallel ConvRot quantization (#614).
+- `piper_kernels.ops`: unified `moe_router` (including `M=1`) onto a stateless 2-stage Split-K
+  TC/WMMA & SIMT router with fused `tl.topk` (#589), tuned RDNA4 WMMA with Stage-2 fused
+  shared-gate dot (#594), tuned NVIDIA SM8x small-batch Split-K schedules (#601), and capped SM8x
+  `block_m=8` SIMT `block_k=256` when piggybacking `prepare_for=` (#610).
+- `piper_kernels.ops`: unified NVIDIA `bs=256` W8A8 `dp4a` GEMV across `1..6` bpw (#598) and
+  `M=1` MoE across `SM80..SM121` (#611), simplified batched Trellis MoE GEMV with 5-stage PDL
+  and warp32 activations (#600), recovered SM12x `bm=4` `down_proj` occupancy via split `u32.cs`
+  loads (#606), and consolidated `L0` Gluon SwiGLU helpers (#613).
+- `piper_kernels.ops`: tuned RDNA4 `hc_prepare` WMMA schedules with fused residual-only prologue
+  (#591) and NVIDIA SM8x ConvRot INT8 Tensor-Core one-shot schedules (#602).
+- `piper_kernels.ops`: unified shift-register `conv1d` and tuned RDNA4 multi-token
+  `gated_delta_net` schedules (#603), and widened SM8x recurrent V tiles (`block_v=32`) with
+  `GdnRecurrentWorkload` (#609).
+- `piper_kernels.weights`: unified standalone ConvRot INT8 row preparation across NVIDIA and AMD
+  into a single-pass in-register multi-chunk kernel covering widths up to `K=32768` (#599).
+
+### Fixed
+
+- `tests`: fixed RDNA4 parity test failures across 6 test suites (#605) and updated the mocked
+  CUDA capability `prepare_input` test to run under `FakeTensorMode` (#612).
 
 ## [0.10.0rc4] - 2026-12-07
 
@@ -2543,7 +2605,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc4...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc5...HEAD
+[0.10.0rc5]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc4...v0.10.0rc5
 [0.10.0rc4]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc3...v0.10.0rc4
 [0.10.0rc3]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc2...v0.10.0rc3
 [0.10.0rc2]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc1...v0.10.0rc2
