@@ -18,10 +18,6 @@ from piper_kernels._triton.primitives import (
     int8_scale_from_max,
     round_to_int8,
 )
-from piper_kernels._triton.warp32 import (
-    rotate_hadamard_warp32_strided,
-    warp_bfly4_f32,
-)
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
 
 from ._pool import (
@@ -264,10 +260,19 @@ def _prep_query_int8_kernel(
     SPARSE_PER_HEAD: tl.constexpr = False,
     SPARSE_PER_QUERY: tl.constexpr = False,
     BLKS4_PER_PAGE: tl.constexpr = 16,
+    done_cnt_ptr=None,
+    total_tokens=0,
+    ZERO_DONE_CNT: tl.constexpr = False,
 ):
     """Apply signed-RHT INT8 query prep and/or sparse live-tail 4-token block bitmask packing."""
     gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
     row_global = tl.program_id(0).to(tl.int64)
+
+    if ZERO_DONE_CNT:  # noqa: SIM102
+        if row_global == 0:
+            for t0 in range(0, total_tokens, 256):
+                offs = t0 + tl.arange(0, 256)
+                tl.store(done_cnt_ptr + offs, 0, mask=offs < total_tokens)
 
     if HAS_Q_PREP:  # noqa: SIM102
         if (not HAS_TAIL_MASK) or (row_global < q_prep_ctas):
@@ -371,6 +376,32 @@ def _prep_query_int8_kernel(
 
 
 @triton.jit
+def _clamp_tail_bound(
+    active_tail64,
+    seq_q64,
+    q_idx64,
+    bound,
+    window_span,
+    SIGN: tl.constexpr,
+):
+    """Return overflow-safe clamped tail key bound ``active_tail - seq_q + q_idx + SIGN * eff``."""
+    zero64 = tl.zeros((), dtype=tl.int64)
+    eff = tl.minimum(zero64 + bound, window_span)
+    raw = active_tail64 - seq_q64 + q_idx64 + (eff if SIGN > 0 else -eff)
+    return tl.maximum(-1, tl.minimum(raw, active_tail64)).to(tl.int32), eff
+
+
+@triton.jit
+def _finalize_lse(m_i, l_i):
+    """Return ``(inv_l, lse_log2)`` with ``0.0`` / ``-inf`` when ``l_i <= 0``."""
+    has_any = l_i > 0.0
+    safe_l = tl.maximum(l_i, 1e-30)
+    inv_l = tl.where(has_any, 1.0 / safe_l, 0.0)
+    lse = tl.where(has_any, m_i + tl.math.log2(safe_l), -float("inf"))
+    return inv_l, lse
+
+
+@triton.jit
 def _live_tail_attn_kernel(
     q_ptr,  # [B, seq_q, Hq, D] fp16/bf16
     tk_ptr,  # [B, tail_cap, Hkv, D] fp16/bf16
@@ -455,20 +486,18 @@ def _live_tail_attn_kernel(
     window_span = active_tail64 + seq_q64
 
     if HAS_LEFT:
-        eff_left = tl.minimum(zero64 + tail_left, window_span)
+        k_lo, eff_left = _clamp_tail_bound(
+            active_tail64, seq_q64, q_idx64, tail_left, window_span, -1
+        )
         cta_lo = tl.maximum(0, active_tail64 - seq_q64 + min_q_in_blk - eff_left)
-        k_lo = tl.maximum(
-            -1, tl.minimum(active_tail64 - seq_q64 + q_idx64 - eff_left, active_tail64)
-        ).to(tl.int32)
     else:
         cta_lo = zero64
 
     if HAS_RIGHT:
-        eff_right = tl.minimum(zero64 + tail_right, window_span)
+        k_hi, eff_right = _clamp_tail_bound(
+            active_tail64, seq_q64, q_idx64, tail_right, window_span, 1
+        )
         cta_hi = tl.minimum(active_tail64 - 1, active_tail64 - seq_q64 + max_q_in_blk + eff_right)
-        k_hi = tl.maximum(
-            -1, tl.minimum(active_tail64 - seq_q64 + q_idx64 + eff_right, active_tail64)
-        ).to(tl.int32)
     else:
         cta_hi = active_tail64 - 1
 
@@ -564,10 +593,8 @@ def _live_tail_attn_kernel(
         acc = tl.dot(p.to(q_blk.dtype), v_blk, acc=acc, out_dtype=tl.float32)
         m_i = m_new
 
-    has_any = l_i > 0.0
-    inv_l = tl.where(has_any, 1.0 / tl.maximum(l_i, 1e-30), 0.0)
+    inv_l, lse_blk = _finalize_lse(m_i, l_i)
     out_blk = acc * inv_l[:, None]
-    lse_blk = tl.where(has_any, m_i + tl.math.log2(tl.maximum(l_i, 1e-30)), -float("inf"))
 
     out_base = (bh_eff * tail_split_k + split_id) * M_pad_tail
     tl.store(tail_out_ptr + (out_base + m_offs[:, None].to(tl.int64)) * D + d[None, :], out_blk)
@@ -652,8 +679,7 @@ def _reduce_lse_chunk(
         other=0.0,
     )
     acc = tl.sum(o_blk * w_blk[:, None], axis=0)
-    inv_d = tl.where(den > 0.0, 1.0 / tl.maximum(den, 1e-30), 0.0)
-    lse_out = tl.where(den > 0.0, max_lse + tl.math.log2(tl.maximum(den, 1e-30)), -float("inf"))
+    inv_d, lse_out = _finalize_lse(max_lse, den)
     return acc * inv_d, lse_out
 
 
@@ -699,6 +725,241 @@ def _split_kv_reduce_stage1_kernel(
 
 
 @triton.jit
+def _compute_small_tail_bounds(
+    tail_len_ptr,
+    b,
+    sq,
+    seq_q,
+    tail_cap,
+    tail_left,
+    tail_right,
+    HAS_LEFT: tl.constexpr,
+    HAS_RIGHT: tl.constexpr,
+):
+    """Compute uniform per-query live-tail range ``[t_lo, t_hi_excl)`` and ``open_start``."""
+    zero64 = tl.zeros((), dtype=tl.int64)
+    active_tail = tl.maximum(0, tl.minimum(tl.load(tail_len_ptr + b).to(tl.int32), tail_cap))
+    active_tail64 = active_tail.to(tl.int64)
+    seq_q64 = zero64 + seq_q
+    q_idx64 = sq.to(tl.int64)
+    window_span = active_tail64 + seq_q64
+
+    if HAS_LEFT:
+        k_lo, _ = _clamp_tail_bound(active_tail64, seq_q64, q_idx64, tail_left, window_span, -1)
+        t_lo = tl.maximum(0, k_lo)
+    else:
+        t_lo = tl.zeros((), dtype=tl.int32)
+
+    if HAS_RIGHT:
+        k_hi, _ = _clamp_tail_bound(active_tail64, seq_q64, q_idx64, tail_right, window_span, 1)
+        raw_hi_excl = tl.minimum(active_tail, k_hi + 1)
+    else:
+        raw_hi_excl = active_tail
+
+    t_hi_excl = tl.maximum(t_lo, raw_hi_excl)
+    open_start = raw_hi_excl & (-4)
+    return t_lo, t_hi_excl, open_start
+
+
+@triton.jit
+def _fused_small_tail_1d(
+    q_row_ptr,
+    tk_base,
+    tv_base,
+    tail_len_ptr,
+    tm_ptr,
+    tk_st,
+    tv_st,
+    b,
+    sq,
+    seq_q,
+    tail_cap,
+    sm_scale_log2,
+    tail_left,
+    tail_right,
+    d,
+    D: tl.constexpr,
+    HAS_LEFT: tl.constexpr,
+    HAS_RIGHT: tl.constexpr,
+    SPARSE_TAIL: tl.constexpr,
+    N_BLK: tl.constexpr = 8,
+):
+    """Fused direct BF16/FP16 small live-tail attention for 1-CTA/head reduce."""
+    t_lo, t_hi_excl, open_start = _compute_small_tail_bounds(
+        tail_len_ptr, b, sq, seq_q, tail_cap, tail_left, tail_right, HAS_LEFT, HAS_RIGHT
+    )
+    m_i = tl.full((), -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros((), dtype=tl.float32)
+    acc_t = tl.zeros((D,), dtype=tl.float32)
+
+    if t_lo < t_hi_excl:
+        q_vec = tl.load(q_row_ptr + d).to(tl.float32) * sm_scale_log2
+        if SPARSE_TAIL:
+            tm_word = tl.load(tm_ptr).to(tl.uint32)
+
+        for t_base in range(t_lo, t_hi_excl, N_BLK):
+            t_offs = t_base + tl.arange(0, N_BLK)
+            valid = t_offs < t_hi_excl
+            if SPARSE_TAIL:
+                blk_bit = ((t_offs >> 2) & 31).to(tl.uint32)
+                in_sel_blk = ((tm_word >> blk_bit) & 1) != 0
+                valid = valid & (in_sel_blk | (t_offs >= open_start))
+            k_blk = tl.load(
+                tk_base + t_offs.to(tl.int64)[:, None] * tk_st + d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            scores = tl.sum(q_vec[None, :] * k_blk, axis=1)
+            scores = tl.where(valid, scores, -float("inf"))
+
+            tile_max = tl.max(scores, axis=0)
+            m_new = tl.maximum(m_i, tile_max)
+            has_valid = m_new > -float("inf")
+            safe_m_new = tl.where(has_valid, m_new, 0.0)
+            alpha = tl.where(has_valid & (m_i > -float("inf")), tl.math.exp2(m_i - safe_m_new), 0.0)
+            p = tl.where(valid, tl.math.exp2(scores - safe_m_new), 0.0)
+
+            v_blk = tl.load(
+                tv_base + t_offs.to(tl.int64)[:, None] * tv_st + d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            acc_t = acc_t * alpha + tl.sum(p[:, None] * v_blk, axis=0)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+            m_i = m_new
+
+    inv_l, lse_t = _finalize_lse(m_i, l_i)
+    return acc_t * inv_l, lse_t
+
+
+@triton.jit
+def _wait_global_stores_amd(accelerator_backend: tl.constexpr):
+    """Drain in-flight global stores before an LDS-only RDNA4 workgroup barrier + atomic."""
+    if accelerator_backend == "hip":
+        tl.inline_asm_elementwise(
+            asm="s_wait_storecnt 0x0;",
+            constraints="=v",
+            args=[],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+
+@triton.jit
+def _quantize_convrot_stride64_token(
+    rot_buf_ptr,
+    static_scale_ptr,
+    qdata_ptr,
+    scale_ptr,
+    tok,
+    num_groups,
+    NUM_GROUPS_PAD: tl.constexpr,
+    HAS_STATIC_SCALE: tl.constexpr,
+    ACCEL_BACKEND: tl.constexpr,
+    RECIP_SCALE: tl.constexpr,
+    CACHE_MOD: tl.constexpr = "",
+):
+    """Zero-SMEM final stride-64 H4 butterfly + INT8 quantize for one token (D=128, gs=256)."""
+    g_idx = tl.arange(0, NUM_GROUPS_PAD)
+    g_valid = g_idx < num_groups
+    i64 = tl.arange(0, 64)
+    gb = (tok * num_groups + g_idx[:, None].to(tl.int64)) * 256 + i64[None, :]
+    mask = g_valid[:, None]
+    a = tl.load(rot_buf_ptr + gb + 0, mask=mask, other=0.0, cache_modifier=CACHE_MOD)
+    b_v = tl.load(rot_buf_ptr + gb + 64, mask=mask, other=0.0, cache_modifier=CACHE_MOD)
+    c = tl.load(rot_buf_ptr + gb + 128, mask=mask, other=0.0, cache_modifier=CACHE_MOD)
+    dv = tl.load(rot_buf_ptr + gb + 192, mask=mask, other=0.0, cache_modifier=CACHE_MOD)
+    p = a + b_v
+    qv = a - b_v
+    r = c + dv
+    sv = c - dv
+    y0 = (p + sv) * 0.5
+    y1 = (p - sv) * 0.5
+    y2 = (qv + r) * 0.5
+    y3 = (r - qv) * 0.5
+    if HAS_STATIC_SCALE:
+        scale = tl.load(static_scale_ptr).to(tl.float32)
+    else:
+        m01 = tl.maximum(tl.abs(y0), tl.abs(y1))
+        m23 = tl.maximum(tl.abs(y2), tl.abs(y3))
+        amax = tl.max(tl.where(mask, tl.maximum(m01, m23), 0.0))
+        scale = int8_scale_from_max(amax, reciprocal_scale=RECIP_SCALE)
+    safe_scale = tl.where(scale > 0.0, scale, 1.0)
+    qb = qdata_ptr + gb
+    tl.store(qb + 0, round_to_int8(y0 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(qb + 64, round_to_int8(y1 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(qb + 128, round_to_int8(y2 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(qb + 192, round_to_int8(y3 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(scale_ptr + tok, scale)
+
+
+@triton.jit
+def _quantize_convrot_token_last_cta(
+    rot_buf_ptr,
+    grp_amax_ptr,
+    static_scale_ptr,
+    qdata_ptr,
+    scale_ptr,
+    tok,
+    Hq,
+    D: tl.constexpr,
+    NUM_HEADS_PAD: tl.constexpr,
+    NEEDS_STRIDE64: tl.constexpr,
+    HAS_STATIC_SCALE: tl.constexpr,
+    ACCEL_BACKEND: tl.constexpr,
+    RECIP_SCALE: tl.constexpr,
+):
+    """Quantize one token's L2-coherent rotated heads to INT8 inside the last finishing CTA."""
+    if NEEDS_STRIDE64:
+        NUM_GROUPS_PAD: tl.constexpr = 1 if NUM_HEADS_PAD < 2 else (NUM_HEADS_PAD // 2)
+        _quantize_convrot_stride64_token(
+            rot_buf_ptr,
+            static_scale_ptr,
+            qdata_ptr,
+            scale_ptr,
+            tok,
+            Hq // 2,
+            NUM_GROUPS_PAD,
+            HAS_STATIC_SCALE,
+            ACCEL_BACKEND,
+            RECIP_SCALE,
+            ".cg",
+        )
+    else:
+        h_idx = tl.arange(0, NUM_HEADS_PAD)
+        amax = tl.max(
+            tl.load(
+                grp_amax_ptr + tok * Hq + h_idx,
+                mask=h_idx < Hq,
+                other=0.0,
+                cache_modifier=".cg",
+            ),
+            axis=0,
+        )
+        scale = int8_scale_from_max(amax, reciprocal_scale=RECIP_SCALE)
+        safe_scale = tl.where(scale > 0.0, scale, 1.0)
+        in_feats = Hq * D
+        tok_base = tok * in_feats.to(tl.int64)
+        q_chunk = tl.arange(0, 1024)
+        for off0 in range(0, in_feats, 1024):
+            col = off0 + q_chunk
+            in_col = col < in_feats
+            vals = tl.load(
+                rot_buf_ptr + tok_base + col.to(tl.int64),
+                mask=in_col,
+                other=0.0,
+                cache_modifier=".cg",
+            )
+            tl.store(
+                qdata_ptr + tok_base + col.to(tl.int64),
+                round_to_int8(vals / safe_scale, ACCEL_BACKEND),
+                mask=in_col,
+            )
+        tl.store(scale_ptr + tok, scale)
+
+
+@triton.jit
 def _split_kv_reduce_unrotate_kernel(
     out_rot_ptr,
     lse_ptr,
@@ -734,21 +995,55 @@ def _split_kv_reduce_unrotate_kernel(
     HAS_GATE: tl.constexpr = False,
     GATE_IS_SCALAR: tl.constexpr = False,
     GATE_CONTIG_D: tl.constexpr = True,
+    rot_buf_ptr=None,
     grp_amax_ptr=None,
+    done_cnt_ptr=None,
+    static_scale_ptr=None,
+    scale_ptr=None,
     CONVROT_H4_GROUPS: tl.constexpr = 0,
-    WRITE_AMAX: tl.constexpr = False,
+    NEEDS_STRIDE64: tl.constexpr = False,
+    HAS_STATIC_SCALE: tl.constexpr = False,
+    USE_LAST_CTA_QUANT: tl.constexpr = False,
+    NUM_HEADS_PAD: tl.constexpr = 1,
+    ACCEL_BACKEND: tl.constexpr = "cuda",
+    RECIP_SCALE: tl.constexpr = False,
     PDL_WAIT: tl.constexpr = False,
     PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
     PDL_MAX_GRID_X: tl.constexpr = 0,
+    q_ptr=None,
+    tk_ptr=None,
+    tv_ptr=None,
+    tail_len_ptr=None,
+    tail_mask_ptr=None,
+    q_sb=0,
+    q_sh=0,
+    q_ss=0,
+    tk_sb=0,
+    tk_sh=0,
+    tk_st=0,
+    tv_sb=0,
+    tv_sh=0,
+    tv_st=0,
+    tm_sb=0,
+    tm_sh=0,
+    tm_sq=0,
+    tail_cap=0,
+    sm_scale_log2=1.0,
+    tail_left=-1,
+    tail_right=-1,
+    FUSED_TAIL: tl.constexpr = False,
+    HAS_TAIL_LEFT: tl.constexpr = False,
+    HAS_TAIL_RIGHT: tl.constexpr = False,
+    SPARSE_TAIL: tl.constexpr = False,
+    SPARSE_PER_HEAD: tl.constexpr = False,
+    SPARSE_PER_QUERY: tl.constexpr = False,
 ):
-    """Fused Split-KV reduction, inverse signed RHT, tail merge, sinks, gate, and optional H4."""
-    gdc_wait(PDL_WAIT)
-    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
+    """Unified Split-KV reduce + inverse RHT + small tail + sinks + gate + ConvRot INT8."""
     pid = tl.program_id(0).to(tl.int64)
     hq = pid % Hq
-    bsq = pid // Hq
-    b = bsq // seq_q
-    sq = bsq % seq_q
+    tok = pid // Hq
+    b = tok // seq_q
+    sq = tok % seq_q
     if PACK_GQA:
         h_eff_t = hq // GQA
         g_t = hq % GQA
@@ -768,6 +1063,48 @@ def _split_kv_reduce_unrotate_kernel(
 
     d = tl.arange(0, D)
 
+    # On SM12x PDL (PDL_WAIT=True), fused small live-tail reads only user Q/K/V and prep's
+    # tail_mask (ready before frozen decode / stage-1), so running it ahead of gdc_wait overlaps
+    # tail work with the primary grid. When PDL_WAIT=False (AMD RDNA4, SM8x), keep it after
+    # HAS_FROZEN to avoid extra live SGPR pressure across the split-K reduction loop.
+    TAIL_BEFORE_WAIT: tl.constexpr = HAS_TAIL and FUSED_TAIL and PDL_WAIT
+    TAIL_N_BLK: tl.constexpr = 16 if (BLOCK_S >= 16 and D == 256) else 8
+    if TAIL_BEFORE_WAIT:
+        h_kv_t = hq // GQA
+        tm_ptr_pre = (
+            tail_mask_ptr
+            + b * tm_sb
+            + (h_kv_t * tm_sh if SPARSE_PER_HEAD else 0)
+            + (sq * tm_sq if SPARSE_PER_QUERY else 0)
+            if SPARSE_TAIL
+            else tail_mask_ptr
+        )
+        acc_t, lse_t = _fused_small_tail_1d(
+            q_ptr + b * q_sb + hq * q_sh + sq * q_ss,
+            tk_ptr + b * tk_sb + h_kv_t * tk_sh,
+            tv_ptr + b * tv_sb + h_kv_t * tv_sh,
+            tail_len_ptr,
+            tm_ptr_pre,
+            tk_st,
+            tv_st,
+            b,
+            sq,
+            seq_q,
+            tail_cap,
+            sm_scale_log2,
+            tail_left,
+            tail_right,
+            d,
+            D=D,
+            HAS_LEFT=HAS_TAIL_LEFT,
+            HAS_RIGHT=HAS_TAIL_RIGHT,
+            SPARSE_TAIL=SPARSE_TAIL,
+            N_BLK=TAIL_N_BLK,
+        )
+
+    gdc_wait(PDL_WAIT)
+    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
+
     if HAS_FROZEN:
         if split_k == 1:
             lse_f = tl.load(lse_ptr + bh_f * M_pad + m_f)
@@ -785,8 +1122,40 @@ def _split_kv_reduce_unrotate_kernel(
         signs_v = _signed_hadamard_signs(d, D)
         acc_f = tl.reshape(_wht_inreg_rows(tl.reshape(acc_f_rot, (1, D)), 1, D), (D,)) * signs_v
 
-    if HAS_TAIL:
-        if tail_split_k == 1:
+    if HAS_TAIL and (not TAIL_BEFORE_WAIT):
+        if FUSED_TAIL:
+            h_kv_t = hq // GQA
+            tm_ptr_post = (
+                tail_mask_ptr
+                + b * tm_sb
+                + (h_kv_t * tm_sh if SPARSE_PER_HEAD else 0)
+                + (sq * tm_sq if SPARSE_PER_QUERY else 0)
+                if SPARSE_TAIL
+                else tail_mask_ptr
+            )
+            acc_t, lse_t = _fused_small_tail_1d(
+                q_ptr + b * q_sb + hq * q_sh + sq * q_ss,
+                tk_ptr + b * tk_sb + h_kv_t * tk_sh,
+                tv_ptr + b * tv_sb + h_kv_t * tv_sh,
+                tail_len_ptr,
+                tm_ptr_post,
+                tk_st,
+                tv_st,
+                b,
+                sq,
+                seq_q,
+                tail_cap,
+                sm_scale_log2,
+                tail_left,
+                tail_right,
+                d,
+                D=D,
+                HAS_LEFT=HAS_TAIL_LEFT,
+                HAS_RIGHT=HAS_TAIL_RIGHT,
+                SPARSE_TAIL=SPARSE_TAIL,
+                N_BLK=TAIL_N_BLK,
+            )
+        elif tail_split_k == 1:
             lse_t = tl.load(tail_lse_ptr + bh_t * M_pad_tail + m_t)
             acc_t = tl.load(tail_out_ptr + (bh_t * M_pad_tail + m_t) * D + d)
         else:
@@ -804,11 +1173,8 @@ def _split_kv_reduce_unrotate_kernel(
                 den_t += w
                 o_s = tl.load(tail_out_ptr + ((bh_t * tail_split_k + s) * M_pad_tail + m_t) * D + d)
                 acc_t += o_s * w
-            inv_t = tl.where(den_t > 0.0, 1.0 / tl.maximum(den_t, 1e-30), 0.0)
+            inv_t, lse_t = _finalize_lse(max_lse_t, den_t)
             acc_t = acc_t * inv_t
-            lse_t = tl.where(
-                den_t > 0.0, max_lse_t + tl.math.log2(tl.maximum(den_t, 1e-30)), -float("inf")
-            )
 
     if HAS_FROZEN and HAS_TAIL:
         out_final, lse_final_log2 = _merge_lse_pair(acc_f, lse_f, acc_t, lse_t)
@@ -837,45 +1203,78 @@ def _split_kv_reduce_unrotate_kernel(
             g_val = tl.load(g_base + d.to(tl.int64) * gate_sd).to(tl.float32)
         out_final = out_final * tl.sigmoid(g_val)
 
-    if CONVROT_H4_GROUPS > 0:
-        out_final = rotate_hadamard_groups(out_final, D, CONVROT_H4_GROUPS, normalize=True)
-        tl.store(final_out_ptr + pid * D + d, out_final)
-        if WRITE_AMAX:
-            tl.store(grp_amax_ptr + pid, tl.max(tl.abs(out_final), axis=0))
-    else:
-        tl.store(final_out_ptr + pid * D + d, out_final.to(final_out_ptr.dtype.element_ty))
     lse_ln = tl.where(lse_final_log2 > -float("inf"), lse_final_log2 * LN2, -float("inf"))
     tl.store(final_lse_ptr + pid, lse_ln)
+
+    if CONVROT_H4_GROUPS > 0:
+        out_final = rotate_hadamard_groups(out_final, D, CONVROT_H4_GROUPS, normalize=True)
+        if HAS_STATIC_SCALE and (not NEEDS_STRIDE64):
+            scale = tl.load(static_scale_ptr).to(tl.float32)
+            safe_scale = tl.where(scale > 0.0, scale, 1.0)
+            tl.store(
+                final_out_ptr + pid * D + d,
+                round_to_int8(out_final / safe_scale, ACCEL_BACKEND),
+            )
+            if hq == 0:
+                tl.store(scale_ptr + tok, scale)
+        elif USE_LAST_CTA_QUANT:
+            tl.store(rot_buf_ptr + pid * D + d, out_final, cache_modifier=".cg")
+            if not NEEDS_STRIDE64:
+                tl.store(
+                    grp_amax_ptr + pid,
+                    tl.max(tl.abs(out_final), axis=0),
+                    cache_modifier=".cg",
+                )
+            _wait_global_stores_amd(ACCEL_BACKEND)
+            done = tl.atomic_add(done_cnt_ptr + tok, 1, sem="acq_rel", scope="gpu")
+            if done == Hq - 1:
+                _quantize_convrot_token_last_cta(
+                    rot_buf_ptr,
+                    grp_amax_ptr,
+                    static_scale_ptr,
+                    final_out_ptr,
+                    scale_ptr,
+                    tok,
+                    Hq,
+                    D,
+                    NUM_HEADS_PAD,
+                    NEEDS_STRIDE64,
+                    HAS_STATIC_SCALE,
+                    ACCEL_BACKEND,
+                    RECIP_SCALE,
+                )
+        else:
+            tl.store(rot_buf_ptr + pid * D + d, out_final)
+            if not NEEDS_STRIDE64:
+                tl.store(grp_amax_ptr + pid, tl.max(tl.abs(out_final), axis=0))
+    else:
+        tl.store(final_out_ptr + pid * D + d, out_final.to(final_out_ptr.dtype.element_ty))
 
 
 @triton.jit
 def _quantize_convrot_groups_kernel(
     rot_buf_ptr,  # [total_tokens, Hq, D] fp32 (already ConvRot H4-rotated)
     grp_amax_ptr,  # [total_tokens, Hq] fp32 (per-head absmax)
-    static_scale_ptr,
     qdata_ptr,  # [total_tokens, Hq * D] int8
     scale_ptr,  # [total_tokens] fp32
     Hq,
     NUM_HEADS_PAD: tl.constexpr,
     D: tl.constexpr,
-    HAS_STATIC_SCALE: tl.constexpr,
     ACCEL_BACKEND: tl.constexpr,
+    RECIP_SCALE: tl.constexpr = False,
     PDL_WAIT: tl.constexpr = False,
     PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
     PDL_MAX_GRID_X: tl.constexpr = 0,
 ):
-    """Parallel 1-CTA/head INT8 quantization from L2-hot rotated FP32 and per-head absmax."""
+    """Parallel 1-CTA/head dynamic INT8 quantization from L2-hot rotated FP32 and per-head amax."""
     gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
     gdc_wait(PDL_WAIT)
     pid = tl.program_id(0).to(tl.int64)
     tok = pid // Hq
     hq = pid % Hq
-    if HAS_STATIC_SCALE:
-        scale = tl.load(static_scale_ptr).to(tl.float32)
-    else:
-        h_idx = tl.arange(0, NUM_HEADS_PAD)
-        amax = tl.max(tl.load(grp_amax_ptr + tok * Hq + h_idx, mask=h_idx < Hq, other=0.0), axis=0)
-        scale = int8_scale_from_max(amax, reciprocal_scale=False)
+    h_idx = tl.arange(0, NUM_HEADS_PAD)
+    amax = tl.max(tl.load(grp_amax_ptr + tok * Hq + h_idx, mask=h_idx < Hq, other=0.0), axis=0)
+    scale = int8_scale_from_max(amax, reciprocal_scale=RECIP_SCALE)
     safe_scale = tl.where(scale > 0.0, scale, 1.0)
     d = tl.arange(0, D)
     vals = tl.load(rot_buf_ptr + pid * D + d)
@@ -894,6 +1293,7 @@ def _quantize_convrot_stride64_kernel(
     NUM_GROUPS_PAD: tl.constexpr,
     HAS_STATIC_SCALE: tl.constexpr,
     ACCEL_BACKEND: tl.constexpr,
+    RECIP_SCALE: tl.constexpr = False,
     PDL_WAIT: tl.constexpr = False,
     PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
     PDL_MAX_GRID_X: tl.constexpr = 0,
@@ -901,348 +1301,19 @@ def _quantize_convrot_stride64_kernel(
     """Zero-SMEM final stride-64 H4 butterfly + INT8 quantize for D=128, group_size=256."""
     gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
     gdc_wait(PDL_WAIT)
-    tok = tl.program_id(0).to(tl.int64)
-    g_idx = tl.arange(0, NUM_GROUPS_PAD)
-    g_valid = g_idx < num_groups
-    i = tl.arange(0, 64)
-    g_base = (tok * num_groups + g_idx[:, None].to(tl.int64)) * 256 + i[None, :]
-    mask = g_valid[:, None]
-    a = tl.load(rot_buf_ptr + g_base + 0, mask=mask, other=0.0)
-    b = tl.load(rot_buf_ptr + g_base + 64, mask=mask, other=0.0)
-    c = tl.load(rot_buf_ptr + g_base + 128, mask=mask, other=0.0)
-    d = tl.load(rot_buf_ptr + g_base + 192, mask=mask, other=0.0)
-    p = a + b
-    q = a - b
-    r = c + d
-    s = c - d
-    y0 = (p + s) * 0.5
-    y1 = (p - s) * 0.5
-    y2 = (q + r) * 0.5
-    y3 = (r - q) * 0.5
-    if HAS_STATIC_SCALE:
-        scale = tl.load(static_scale_ptr).to(tl.float32)
-    else:
-        m01 = tl.maximum(tl.abs(y0), tl.abs(y1))
-        m23 = tl.maximum(tl.abs(y2), tl.abs(y3))
-        amax = tl.max(tl.where(mask, tl.maximum(m01, m23), 0.0))
-        scale = int8_scale_from_max(amax, reciprocal_scale=False)
-    safe_scale = tl.where(scale > 0.0, scale, 1.0)
-    q_base = qdata_ptr + g_base
-    tl.store(q_base + 0, round_to_int8(y0 / safe_scale, ACCEL_BACKEND), mask=mask)
-    tl.store(q_base + 64, round_to_int8(y1 / safe_scale, ACCEL_BACKEND), mask=mask)
-    tl.store(q_base + 128, round_to_int8(y2 / safe_scale, ACCEL_BACKEND), mask=mask)
-    tl.store(q_base + 192, round_to_int8(y3 / safe_scale, ACCEL_BACKEND), mask=mask)
-    tl.store(scale_ptr + tok, scale)
-
-
-@triton.jit
-def _wht_lane_stage4(x0, x1, x2, x3, lane, bit: tl.constexpr, accel: tl.constexpr):
-    """One cross-lane Walsh-Hadamard butterfly stage across 4 register slots."""
-    p0, p1, p2, p3 = warp_bfly4_f32(x0, x1, x2, x3, lane, bit, accel)
-    hi = (lane & bit) != 0
-    return (
-        tl.where(hi, p0 - x0, x0 + p0),
-        tl.where(hi, p1 - x1, x1 + p1),
-        tl.where(hi, p2 - x2, x2 + p2),
-        tl.where(hi, p3 - x3, x3 + p3),
+    _quantize_convrot_stride64_token(
+        rot_buf_ptr,
+        static_scale_ptr,
+        qdata_ptr,
+        scale_ptr,
+        tl.program_id(0).to(tl.int64),
+        num_groups,
+        NUM_GROUPS_PAD,
+        HAS_STATIC_SCALE,
+        ACCEL_BACKEND,
+        RECIP_SCALE,
+        "",
     )
-
-
-@triton.jit
-def _load8_strided(base_ptr, step, mask):
-    """Load 8 FP32 elements spaced by ``step`` (stride-32 for D=256, stride-16 for D=128)."""
-    v0 = tl.load(base_ptr + 0 * step, mask=mask, other=0.0).to(tl.float32)
-    v1 = tl.load(base_ptr + 1 * step, mask=mask, other=0.0).to(tl.float32)
-    v2 = tl.load(base_ptr + 2 * step, mask=mask, other=0.0).to(tl.float32)
-    v3 = tl.load(base_ptr + 3 * step, mask=mask, other=0.0).to(tl.float32)
-    v4 = tl.load(base_ptr + 4 * step, mask=mask, other=0.0).to(tl.float32)
-    v5 = tl.load(base_ptr + 5 * step, mask=mask, other=0.0).to(tl.float32)
-    v6 = tl.load(base_ptr + 6 * step, mask=mask, other=0.0).to(tl.float32)
-    v7 = tl.load(base_ptr + 7 * step, mask=mask, other=0.0).to(tl.float32)
-    return v0, v1, v2, v3, v4, v5, v6, v7
-
-
-@triton.jit
-def _reduce_splits_8reg(
-    out_ptr,
-    lse_ptr,
-    bh,
-    m,
-    d_lane_i64,
-    M_pad,
-    split_k,
-    h_valid,
-    D: tl.constexpr,
-    STRIDE: tl.constexpr,
-    N_THREADS: tl.constexpr,
-):
-    """Online Split-K LSE reduction of 8 strided elements/lane (works for frozen or tail)."""
-    if split_k == 1:
-        lse = tl.load(lse_ptr + bh * M_pad + m, mask=h_valid, other=-float("inf"))
-        v0, v1, v2, v3, v4, v5, v6, v7 = _load8_strided(
-            out_ptr + (bh * M_pad + m) * D + d_lane_i64, STRIDE, h_valid
-        )
-        return v0, v1, v2, v3, v4, v5, v6, v7, lse
-
-    lse = tl.full((N_THREADS,), -float("inf"), dtype=tl.float32)
-    z = tl.zeros((N_THREADS,), dtype=tl.float32)
-    r0, r1, r2, r3, r4, r5, r6, r7 = z, z, z, z, z, z, z, z
-    den = z
-    lse_base = lse_ptr + bh * split_k * M_pad + m
-    out_base = out_ptr + (bh * split_k * M_pad + m) * D + d_lane_i64
-    s_stride = M_pad * D
-    for s in range(split_k):
-        ls = tl.load(lse_base + s * M_pad, mask=h_valid, other=-float("inf"))
-        o0, o1, o2, o3, o4, o5, o6, o7 = _load8_strided(out_base + s * s_stride, STRIDE, h_valid)
-        new_m = tl.maximum(lse, ls)
-        safe_m = tl.where(new_m > -float("inf"), new_m, 0.0)
-        alpha = tl.where(lse > -float("inf"), tl.math.exp2(lse - safe_m), 0.0)
-        beta = tl.where(h_valid & (ls > -float("inf")), tl.math.exp2(ls - safe_m), 0.0)
-        r0, r1 = r0 * alpha + o0 * beta, r1 * alpha + o1 * beta
-        r2, r3 = r2 * alpha + o2 * beta, r3 * alpha + o3 * beta
-        r4, r5 = r4 * alpha + o4 * beta, r5 * alpha + o5 * beta
-        r6, r7 = r6 * alpha + o6 * beta, r7 * alpha + o7 * beta
-        den = den * alpha + beta
-        lse = new_m
-    inv_d = tl.where(den > 0.0, 1.0 / tl.maximum(den, 1e-30), 0.0)
-    lse = tl.where(den > 0.0, lse + tl.math.log2(tl.maximum(den, 1e-30)), -float("inf"))
-    return (
-        r0 * inv_d,
-        r1 * inv_d,
-        r2 * inv_d,
-        r3 * inv_d,
-        r4 * inv_d,
-        r5 * inv_d,
-        r6 * inv_d,
-        r7 * inv_d,
-        lse,
-    )
-
-
-@triton.jit
-def _split_kv_reduce_unrotate_convrot_kernel(
-    out_rot_ptr,
-    lse_ptr,
-    tail_out_ptr,
-    tail_lse_ptr,
-    sinks_ptr,
-    gate_ptr,
-    static_scale_ptr,
-    qdata_ptr,
-    scale_ptr,
-    final_lse_ptr,
-    sinks_stride,
-    gate_sb,
-    gate_sq,
-    gate_sh,
-    gate_sd,
-    total_tokens,
-    Hq,
-    Hkv,
-    seq_q,
-    M_pad,
-    split_k,
-    M_pad_tail,
-    tail_split_k,
-    GQA: tl.constexpr,
-    PACK_GQA: tl.constexpr,
-    D: tl.constexpr,
-    N_THREADS: tl.constexpr,
-    GROUP_SIZE: tl.constexpr,
-    HAS_FROZEN: tl.constexpr,
-    HAS_TAIL: tl.constexpr,
-    HAS_SINKS: tl.constexpr,
-    HAS_GATE: tl.constexpr,
-    GATE_IS_SCALAR: tl.constexpr,
-    GATE_CONTIG_D: tl.constexpr,
-    HAS_STATIC_SCALE: tl.constexpr,
-    FROZEN_PER_QUERY: tl.constexpr,
-    M_PAD_PER_Q: tl.constexpr,
-    FROZEN_GROUP_Q: tl.constexpr,
-    FROZEN_FLAT: tl.constexpr,
-    ACCEL_BACKEND: tl.constexpr,
-    RECIP_SCALE: tl.constexpr,
-    PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
-):
-    """Unified 1-CTA/token reduce + inverse RHT + tail + sinks + gate + ConvRot INT8 quantize.
-
-    Uses coalesced strided 8-register/lane warp32 layout for both ``D == 256`` (1 head/warp,
-    stride 32) and ``D == 128`` (2 heads/warp in parallel, stride 16) with zero rotation LDS.
-    """
-    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, 8)
-    tok_id = tl.program_id(0).to(tl.int64)
-    if tok_id >= total_tokens:
-        return
-    b = tok_id // seq_q
-    sq = tok_id % seq_q
-
-    STRIDE: tl.constexpr = 32 if D == 256 else 16
-    SHIFT: tl.constexpr = 5 if D == 256 else 4
-    WHT_SC: tl.constexpr = 0.0625 if D == 256 else 0.08838834764831845
-
-    t = tl.arange(0, N_THREADS)
-    lane = t & 31
-    hq = t >> SHIFT
-    h_valid = hq < Hq
-    h_safe = tl.where(h_valid, hq, 0).to(tl.int64)
-    d_lane = t & (STRIDE - 1)
-    d_lane_i64 = d_lane.to(tl.int64)
-
-    sq_vec = tl.full((N_THREADS,), sq, dtype=tl.int64)
-    if PACK_GQA:
-        bh_t = b * Hkv + (h_safe // GQA)
-        m_t = (h_safe % GQA) * seq_q + sq_vec
-    else:
-        bh_t = b * Hq + h_safe
-        m_t = sq_vec
-
-    if FROZEN_FLAT:
-        bh_f = tok_id * Hq + h_safe
-        m_f = tl.zeros((N_THREADS,), dtype=tl.int64)
-    else:
-        bh_f, m_f = _resolve_frozen_row_coords(
-            b,
-            h_safe,
-            sq_vec,
-            Hkv,
-            seq_q,
-            GQA,
-            PACK_GQA,
-            FROZEN_PER_QUERY,
-            M_PAD_PER_Q,
-            FROZEN_GROUP_Q,
-        )
-
-    if HAS_FROZEN:
-        r0, r1, r2, r3, r4, r5, r6, r7, lse_f = _reduce_splits_8reg(
-            out_rot_ptr,
-            lse_ptr,
-            bh_f,
-            m_f,
-            d_lane_i64,
-            M_pad,
-            split_k,
-            h_valid,
-            D,
-            STRIDE,
-            N_THREADS,
-        )
-        for bit in tl.static_range(SHIFT):
-            r0, r1, r2, r3 = _wht_lane_stage4(r0, r1, r2, r3, lane, 1 << bit, ACCEL_BACKEND)
-            r4, r5, r6, r7 = _wht_lane_stage4(r4, r5, r6, r7, lane, 1 << bit, ACCEL_BACKEND)
-        r0, r1 = r0 + r1, r0 - r1
-        r2, r3 = r2 + r3, r2 - r3
-        r4, r5 = r4 + r5, r4 - r5
-        r6, r7 = r6 + r7, r6 - r7
-
-        r0, r2 = r0 + r2, r0 - r2
-        r1, r3 = r1 + r3, r1 - r3
-        r4, r6 = r4 + r6, r4 - r6
-        r5, r7 = r5 + r7, r5 - r7
-
-        r0, r4 = r0 + r4, r0 - r4
-        r1, r5 = r1 + r5, r1 - r5
-        r2, r6 = r2 + r6, r2 - r6
-        r3, r7 = r3 + r7, r3 - r7
-
-        r0 *= WHT_SC * _signed_hadamard_signs(d_lane + 0 * STRIDE, D)
-        r1 *= WHT_SC * _signed_hadamard_signs(d_lane + 1 * STRIDE, D)
-        r2 *= WHT_SC * _signed_hadamard_signs(d_lane + 2 * STRIDE, D)
-        r3 *= WHT_SC * _signed_hadamard_signs(d_lane + 3 * STRIDE, D)
-        r4 *= WHT_SC * _signed_hadamard_signs(d_lane + 4 * STRIDE, D)
-        r5 *= WHT_SC * _signed_hadamard_signs(d_lane + 5 * STRIDE, D)
-        r6 *= WHT_SC * _signed_hadamard_signs(d_lane + 6 * STRIDE, D)
-        r7 *= WHT_SC * _signed_hadamard_signs(d_lane + 7 * STRIDE, D)
-
-    if HAS_TAIL:
-        t0, t1, t2, t3, t4, t5, t6, t7, lse_t = _reduce_splits_8reg(
-            tail_out_ptr,
-            tail_lse_ptr,
-            bh_t,
-            m_t,
-            d_lane_i64,
-            M_pad_tail,
-            tail_split_k,
-            h_valid,
-            D,
-            STRIDE,
-            N_THREADS,
-        )
-
-    if HAS_FROZEN and HAS_TAIL:
-        wa, wb, lse_final_log2 = _lse_pair_weights(lse_f, lse_t)
-        v0, v1 = r0 * wa + t0 * wb, r1 * wa + t1 * wb
-        v2, v3 = r2 * wa + t2 * wb, r3 * wa + t3 * wb
-        v4, v5 = r4 * wa + t4 * wb, r5 * wa + t5 * wb
-        v6, v7 = r6 * wa + t6 * wb, r7 * wa + t7 * wb
-    elif HAS_FROZEN:
-        v0, v1, v2, v3, v4, v5, v6, v7 = r0, r1, r2, r3, r4, r5, r6, r7
-        lse_final_log2 = lse_f
-    elif HAS_TAIL:
-        v0, v1, v2, v3, v4, v5, v6, v7 = t0, t1, t2, t3, t4, t5, t6, t7
-        lse_final_log2 = lse_t
-    else:
-        z0 = tl.zeros((N_THREADS,), dtype=tl.float32)
-        v0, v1, v2, v3, v4, v5, v6, v7 = z0, z0, z0, z0, z0, z0, z0, z0
-        lse_final_log2 = tl.full((N_THREADS,), -float("inf"), dtype=tl.float32)
-
-    if HAS_SINKS:
-        sink_log2 = (
-            tl.load(sinks_ptr + h_safe * sinks_stride, mask=h_valid, other=-float("inf")).to(
-                tl.float32
-            )
-            * LOG2E
-        )
-        s_fac, _, lse_final_log2 = _lse_pair_weights(lse_final_log2, sink_log2)
-        v0, v1, v2, v3 = v0 * s_fac, v1 * s_fac, v2 * s_fac, v3 * s_fac
-        v4, v5, v6, v7 = v4 * s_fac, v5 * s_fac, v6 * s_fac, v7 * s_fac
-
-    lse_ln = tl.where(lse_final_log2 > -float("inf"), lse_final_log2 * LN2, -float("inf"))
-    tl.store(final_lse_ptr + tok_id * Hq + h_safe, lse_ln, mask=h_valid & (d_lane == 0))
-
-    if HAS_GATE:
-        g_base = gate_ptr + b * gate_sb + sq * gate_sq + h_safe * gate_sh
-        if GATE_IS_SCALAR:
-            g_act = tl.sigmoid(tl.load(g_base, mask=h_valid, other=0.0).to(tl.float32))
-            v0, v1, v2, v3 = v0 * g_act, v1 * g_act, v2 * g_act, v3 * g_act
-            v4, v5, v6, v7 = v4 * g_act, v5 * g_act, v6 * g_act, v7 * g_act
-        else:
-            g_lane = g_base + (d_lane_i64 if GATE_CONTIG_D else d_lane_i64 * gate_sd)
-            g_step = STRIDE if GATE_CONTIG_D else STRIDE * gate_sd
-            g0, g1, g2, g3, g4, g5, g6, g7 = _load8_strided(g_lane, g_step, h_valid)
-            v0, v1 = v0 * tl.sigmoid(g0), v1 * tl.sigmoid(g1)
-            v2, v3 = v2 * tl.sigmoid(g2), v3 * tl.sigmoid(g3)
-            v4, v5 = v4 * tl.sigmoid(g4), v5 * tl.sigmoid(g5)
-            v6, v7 = v6 * tl.sigmoid(g6), v7 * tl.sigmoid(g7)
-
-    v0, v1 = tl.where(h_valid, v0, 0.0), tl.where(h_valid, v1, 0.0)
-    v2, v3 = tl.where(h_valid, v2, 0.0), tl.where(h_valid, v3, 0.0)
-    v4, v5 = tl.where(h_valid, v4, 0.0), tl.where(h_valid, v5, 0.0)
-    v6, v7 = tl.where(h_valid, v6, 0.0), tl.where(h_valid, v7, 0.0)
-
-    v0, v1, v2, v3, v4, v5, v6, v7 = rotate_hadamard_warp32_strided(
-        v0, v1, v2, v3, v4, v5, v6, v7, lane, D, GROUP_SIZE, True, ACCEL_BACKEND
-    )
-
-    if HAS_STATIC_SCALE:
-        scale = tl.load(static_scale_ptr).to(tl.float32)
-    else:
-        max_lo = tl.maximum(tl.maximum(tl.abs(v0), tl.abs(v1)), tl.maximum(tl.abs(v2), tl.abs(v3)))
-        max_hi = tl.maximum(tl.maximum(tl.abs(v4), tl.abs(v5)), tl.maximum(tl.abs(v6), tl.abs(v7)))
-        amax = tl.max(tl.where(h_valid, tl.maximum(max_lo, max_hi), 0.0), axis=0)
-        scale = int8_scale_from_max(amax, reciprocal_scale=RECIP_SCALE)
-    safe_scale = tl.where(scale > 0.0, scale, 1.0)
-
-    q_base = qdata_ptr + tok_id * (Hq.to(tl.int64) * D) + h_safe * D + d_lane_i64
-    tl.store(q_base + 0 * STRIDE, round_to_int8(v0 / safe_scale, ACCEL_BACKEND), mask=h_valid)
-    tl.store(q_base + 1 * STRIDE, round_to_int8(v1 / safe_scale, ACCEL_BACKEND), mask=h_valid)
-    tl.store(q_base + 2 * STRIDE, round_to_int8(v2 / safe_scale, ACCEL_BACKEND), mask=h_valid)
-    tl.store(q_base + 3 * STRIDE, round_to_int8(v3 / safe_scale, ACCEL_BACKEND), mask=h_valid)
-    tl.store(q_base + 4 * STRIDE, round_to_int8(v4 / safe_scale, ACCEL_BACKEND), mask=h_valid)
-    tl.store(q_base + 5 * STRIDE, round_to_int8(v5 / safe_scale, ACCEL_BACKEND), mask=h_valid)
-    tl.store(q_base + 6 * STRIDE, round_to_int8(v6 / safe_scale, ACCEL_BACKEND), mask=h_valid)
-    tl.store(q_base + 7 * STRIDE, round_to_int8(v7 / safe_scale, ACCEL_BACKEND), mask=h_valid)
-    tl.store(scale_ptr + tok_id, scale)
 
 
 @triton.jit

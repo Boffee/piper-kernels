@@ -6,8 +6,8 @@ shared memory/LDS and zero cross-warp barriers.
 
 Exploiting H4's pair-sum/difference structure
 ``(y0, y1) = (p + s, p - s)``, ``(y2, y3) = (r + q, r - q)`` collapses every 256-wide
-transform (both contiguous 8-per-lane and coalesced strided layouts for ``head_dim`` in
-``(128, 256)``) to 36 shuffles across 5 sequential rounds, bit-exact in IEEE-754 FP32.
+contiguous 8-per-lane transform to 36 shuffles across 5 sequential rounds, bit-exact
+in IEEE-754 FP32.
 
 Callers must launch with ``num_warps == block_size // 256`` (guaranteed by
 :func:`warp32_launch_config`) so ``tl.arange(0, block_size // 8)`` maps 1:1
@@ -240,81 +240,6 @@ def rotate_hadamard_warp32(
     j_ev = tl.reshape(tl.join(tl.join(v0, v4), tl.join(v2, v6)), (n_threads, 4))
     j_od = tl.reshape(tl.join(tl.join(v1, v5), tl.join(v3, v7)), (n_threads, 4))
     return tl.reshape(tl.join(j_ev, j_od), (block_size,))
-
-
-@triton.jit
-def rotate_hadamard_warp32_strided(
-    v0,
-    v1,
-    v2,
-    v3,
-    v4,
-    v5,
-    v6,
-    v7,
-    lane,
-    head_dim: tl.constexpr,
-    group_size: tl.constexpr,
-    normalize: tl.constexpr = True,
-    accelerator_backend: tl.constexpr = "",
-):
-    """Apply ConvRot H4(16|64|256) in coalesced strided warp32 lane layout (0 B LDS).
-
-    Supports both:
-    - ``head_dim == 256`` (1 head/warp, stride 32): lane ``l`` holds ``x[l + 32 * k]``.
-    - ``head_dim == 128`` (2 heads/warp, stride 16): lane ``l`` holds
-      ``x[(l >> 4) * 128 + (l & 15) + 16 * k]``.
-
-    Both layouts use 36 shuffles across 5 rounds total, bit-exact with
-    :func:`rotate_hadamard_warp32`.
-    """
-    tl.static_assert(
-        accelerator_backend == "cuda" or accelerator_backend == "hip",  # noqa: PLR1714
-        "rotate_hadamard_warp32_strided requires accelerator_backend 'cuda' or 'hip'",
-    )
-    tl.static_assert(
-        head_dim == 128 or head_dim == 256,  # noqa: PLR1714
-        "rotate_hadamard_warp32_strided requires head_dim in (128, 256)",
-    )
-    tl.static_assert(
-        group_size == 16 or group_size == 64 or group_size == 256,  # noqa: PLR1714
-        "rotate_hadamard_warp32_strided requires group_size in (16, 64, 256)",
-    )
-
-    # Stage 0 (stride=1): lane ^ 1, lane ^ 2 (2 rounds, 16 shuffles).
-    t0 = (lane & 1) != 0
-    v0, v1, v2, v3 = _h4_lane_stage4(v0, v1, v2, v3, lane, t0, 1, 2, normalize, accelerator_backend)
-    v4, v5, v6, v7 = _h4_lane_stage4(v4, v5, v6, v7, lane, t0, 1, 2, normalize, accelerator_backend)
-
-    # Stage 1 (stride=4): lane ^ 4, lane ^ 8 (2 rounds, 16 shuffles).
-    t1 = (lane & 4) != 0
-    v0, v1, v2, v3 = _h4_lane_stage4(v0, v1, v2, v3, lane, t1, 4, 8, normalize, accelerator_backend)
-    v4, v5, v6, v7 = _h4_lane_stage4(v4, v5, v6, v7, lane, t1, 4, 8, normalize, accelerator_backend)
-
-    if head_dim == 256:
-        # Stage 2 (stride=16): 1 round, 4 shuffles across lane ^ 16, zero predication.
-        if group_size >= 64:
-            v0, v2, v4, v6, v1, v3, v5, v7 = _h4_pair_bfly4(
-                v0, v2, v4, v6, v1, v3, v5, v7, lane, 16, normalize, accelerator_backend
-            )
-
-        # Stage 3 (stride=64): pure in-register H4 quartets (0 shuffles).
-        if group_size >= 256:
-            v0, v2, v4, v6 = _h4_quartet(v0, v2, v4, v6, normalize)
-            v1, v3, v5, v7 = _h4_quartet(v1, v3, v5, v7, normalize)
-    else:
-        # Stage 2 (stride=16): pure in-register H4 quartets (0 shuffles).
-        if group_size >= 64:
-            v0, v1, v2, v3 = _h4_quartet(v0, v1, v2, v3, normalize)
-            v4, v5, v6, v7 = _h4_quartet(v4, v5, v6, v7, normalize)
-
-        # Stage 3 (stride=64): 1 round, 4 shuffles across lane ^ 16, zero predication.
-        if group_size >= 256:
-            v0, v1, v2, v3, v4, v5, v6, v7 = _h4_pair_bfly4(
-                v0, v1, v2, v3, v4, v5, v6, v7, lane, 16, normalize, accelerator_backend
-            )
-
-    return v0, v1, v2, v3, v4, v5, v6, v7
 
 
 @triton.jit
@@ -561,7 +486,6 @@ __all__ = [
     "rdna4_wave32_grid_x",
     "rotate_hadamard_warp32",
     "rotate_hadamard_warp32_8reg",
-    "rotate_hadamard_warp32_strided",
     "supports_warp32_rotation",
     "warp32_launch_config",
     "warp32_num_warps",

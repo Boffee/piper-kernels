@@ -540,6 +540,60 @@ def test_trellis_kv_nvidia_decode_zero_spills(
             assert "mbarrier.try_wait." in compiled.asm["ptx"]
 
 
+_FUSED_TAIL_NVIDIA_SIG: dict[str, str] = {
+    "q_ptr": "*bf16",
+    "tk_ptr": "*bf16",
+    "tv_ptr": "*bf16",
+    "tail_len_ptr": "*i32",
+    "tail_mask_ptr": "*i32",
+    "q_sb": "i64",
+    "q_sh": "i64",
+    "q_ss": "i64",
+    "tk_sb": "i64",
+    "tk_sh": "i64",
+    "tk_st": "i64",
+    "tv_sb": "i64",
+    "tv_sh": "i64",
+    "tv_st": "i64",
+    "tm_sb": "i64",
+    "tm_sh": "i64",
+    "tm_sq": "i64",
+    "tail_cap": "i32",
+    "sm_scale_log2": "fp32",
+    "tail_left": "i64",
+    "tail_right": "i64",
+}
+
+_TRELLIS_REDUCE_NVIDIA_SIG: dict[str, str] = {
+    "out_rot_ptr": "*fp32",
+    "lse_ptr": "*fp32",
+    "tail_out_ptr": "*fp32",
+    "tail_lse_ptr": "*fp32",
+    "sinks_ptr": "*fp32",
+    "final_out_ptr": "*bf16",
+    "final_lse_ptr": "*fp32",
+    "sinks_stride": "i32",
+    "Hq": "i32",
+    "Hkv": "i32",
+    "seq_q": "i32",
+    "M_pad": "i32",
+    "split_k": "i32",
+    "M_pad_tail": "i32",
+    "tail_split_k": "i32",
+    "gate_ptr": "*bf16",
+    "gate_sb": "i64",
+    "gate_sq": "i64",
+    "gate_sh": "i64",
+    "gate_sd": "i64",
+    "rot_buf_ptr": "*fp32",
+    "grp_amax_ptr": "*fp32",
+    "done_cnt_ptr": "*i32",
+    "static_scale_ptr": "*fp32",
+    "scale_ptr": "*fp32",
+    **_FUSED_TAIL_NVIDIA_SIG,
+}
+
+
 @pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_dim: int) -> None:
@@ -639,20 +693,23 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         "max_pages": "i32",
         "max_blocks": "i32",
         "tail_mask_words": "i32",
+        "done_cnt_ptr": "*i32",
+        "total_tokens": "i32",
     }
     prep_q_attrs = {(idx,): [["tt.divisibility", 16]] for idx in (0, 1, 2, 12, 13, 14, 15)}
     prep_q_modes = (
         [
-            (True, False, False, False),
-            (True, True, False, False),
-            (True, True, True, False),
-            (True, True, True, True),
-            (False, True, True, True),
+            (True, False, False, False, False),
+            (True, False, False, False, True),
+            (True, True, False, False, True),
+            (True, True, True, False, False),
+            (True, True, True, True, True),
+            (False, True, True, True, True),
         ]
         if head_dim == 128
-        else [(True, False, False, False), (True, True, True, True)]
+        else [(True, False, False, False, True), (True, True, True, True, True)]
     )
-    for has_q, has_tm, spq, sph in prep_q_modes:
+    for has_q, has_tm, spq, sph, zero_done in prep_q_modes:
         compiled_pq, spills_pq = compile_with_spill_stores(
             ASTSource(
                 _trellis_triton._prep_query_int8_kernel,
@@ -671,6 +728,7 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
                     "SPARSE_PER_HEAD": sph,
                     "SPARSE_PER_QUERY": spq,
                     "BLKS4_PER_PAGE": 16,
+                    "ZERO_DONE_CNT": zero_done,
                 },
                 attrs=prep_q_attrs,
             ),
@@ -723,49 +781,40 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         assert spills == 0
         assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) == pdl
 
-    # Vectorized Split-KV reduction + inverse RHT unrotation (float + parallel ConvRot H4 modes).
-    reduce_sig = {
-        "out_rot_ptr": "*fp32",
-        "lse_ptr": "*fp32",
-        "tail_out_ptr": "*fp32",
-        "tail_lse_ptr": "*fp32",
-        "sinks_ptr": "*fp32",
-        "final_out_ptr": "*bf16",
-        "final_lse_ptr": "*fp32",
-        "sinks_stride": "i32",
-        "Hq": "i32",
-        "Hkv": "i32",
-        "seq_q": "i32",
-        "M_pad": "i32",
-        "split_k": "i32",
-        "M_pad_tail": "i32",
-        "tail_split_k": "i32",
-        "gate_ptr": "*bf16",
-        "gate_sb": "i64",
-        "gate_sq": "i64",
-        "gate_sh": "i64",
-        "gate_sd": "i64",
-        "grp_amax_ptr": "*fp32",
-    }
+    # Vectorized Split-KV reduction + inverse RHT unrotation (float output modes).
     reduce_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(7)}
-    for frozen_per_query, m_pad_per_q, frozen_group_q, frozen_flat, block_s, nw, has_gate in (
-        (False, 1, 1, False, 4, 1, False),
-        (False, 1, 1, True, 4, 1, True),
-        (False, 1, 1, False, 32, 4, True),
-        (False, 1, 1, True, 8, 2, False),
-        (False, 1, 1, True, 16, 4, True),
-        (True, 16, 1, False, 32, 4, False),
-        (True, 64, 8, False, 32, 4, True),
+    for (
+        frozen_per_query,
+        m_pad_per_q,
+        frozen_group_q,
+        frozen_flat,
+        block_s,
+        nw,
+        has_gate,
+        fused_tail,
+        has_frozen,
+    ) in (
+        (False, 1, 1, False, 4, 1, False, False, True),
+        (False, 1, 1, True, 4, 1, True, False, True),
+        (False, 1, 1, False, 4, 1, True, True, True),
+        (False, 1, 1, False, 4, 1, True, True, False),
+        (False, 1, 1, False, 32, 4, True, False, True),
+        (False, 1, 1, False, 32, 4, True, True, True),
+        (False, 1, 1, True, 8, 2, False, False, True),
+        (False, 1, 1, True, 8, 2, True, True, True),
+        (False, 1, 1, True, 16, 4, True, True, True),
+        (True, 16, 1, False, 32, 4, False, False, True),
+        (True, 64, 8, False, 32, 4, True, True, True),
     ):
         compiled, spills = compile_with_spill_stores(
             ASTSource(
                 _trellis_triton._split_kv_reduce_unrotate_kernel,
-                reduce_sig,
+                _TRELLIS_REDUCE_NVIDIA_SIG,
                 constexprs={
                     "GQA": 4,
                     "PACK_GQA": True,
                     "D": head_dim,
-                    "HAS_FROZEN": True,
+                    "HAS_FROZEN": has_frozen,
                     "HAS_TAIL": True,
                     "HAS_SINKS": True,
                     "BLOCK_S": block_s,
@@ -777,10 +826,21 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
                     "GATE_IS_SCALAR": False,
                     "GATE_CONTIG_D": True,
                     "CONVROT_H4_GROUPS": 0,
-                    "WRITE_AMAX": False,
-                    "PDL_WAIT": frozen_flat and pdl,
+                    "NEEDS_STRIDE64": False,
+                    "HAS_STATIC_SCALE": False,
+                    "USE_LAST_CTA_QUANT": False,
+                    "NUM_HEADS_PAD": 1,
+                    "ACCEL_BACKEND": "cuda",
+                    "RECIP_SCALE": False,
+                    "PDL_WAIT": (frozen_flat or fused_tail) and pdl,
                     "PDL_LAUNCH_DEPENDENTS": False,
                     "PDL_MAX_GRID_X": 0,
+                    "FUSED_TAIL": fused_tail,
+                    "HAS_TAIL_LEFT": fused_tail,
+                    "HAS_TAIL_RIGHT": fused_tail,
+                    "SPARSE_TAIL": fused_tail,
+                    "SPARSE_PER_HEAD": fused_tail,
+                    "SPARSE_PER_QUERY": fused_tail,
                 },
                 attrs=reduce_attrs,
             ),
@@ -790,68 +850,23 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         assert compiled.asm["cubin"]
         assert spills == 0
 
-    # Parallel per-head ConvRot H4 modes inside _split_kv_reduce_unrotate_kernel.
-    reduce_h4_sig = {**reduce_sig, "final_out_ptr": "*fp32"}
-    for gs, write_amax, frozen_flat in (
-        (16, True, False),
-        (64, True, False),
-        (min(256, head_dim), True, False),
-        (min(256, head_dim), True, True),
-        (min(256, head_dim), False, False),
-    ):
-        compiled_h4, spills_h4 = compile_with_spill_stores(
-            ASTSource(
-                _trellis_triton._split_kv_reduce_unrotate_kernel,
-                reduce_h4_sig,
-                constexprs={
-                    "GQA": 8,
-                    "PACK_GQA": True,
-                    "D": head_dim,
-                    "HAS_FROZEN": True,
-                    "HAS_TAIL": True,
-                    "HAS_SINKS": True,
-                    "BLOCK_S": 8 if frozen_flat else 32,
-                    "FROZEN_PER_QUERY": False,
-                    "M_PAD_PER_Q": 1,
-                    "FROZEN_GROUP_Q": 1,
-                    "FROZEN_FLAT": frozen_flat,
-                    "HAS_GATE": True,
-                    "GATE_IS_SCALAR": False,
-                    "GATE_CONTIG_D": True,
-                    "CONVROT_H4_GROUPS": gs,
-                    "WRITE_AMAX": write_amax,
-                    "PDL_WAIT": frozen_flat and pdl,
-                    "PDL_LAUNCH_DEPENDENTS": pdl,
-                    "PDL_MAX_GRID_X": 128,
-                },
-                attrs=reduce_attrs,
-            ),
-            target=target,
-            options={"num_warps": 2 if frozen_flat else 4},
-        )
-        assert compiled_h4.asm["cubin"]
-        assert spills_h4 == 0
-        assert ("griddepcontrol.launch_dependents" in compiled_h4.asm["ptx"]) == pdl
-        assert ("griddepcontrol.wait" in compiled_h4.asm["ptx"]) == (frozen_flat and pdl)
-
 
 @pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_trellis_kv_nvidia_convrot_quantize_zero_spills(architecture: int, head_dim: int) -> None:
-    """Audit zero spills and SM12x PDL PTX for ConvRot INT8 quantize & 1-CTA epilogue kernels."""
+    """Audit zero spills and SM12x PDL PTX for ConvRot reduce and parallel quantize kernels."""
     target = GPUTarget("cuda", architecture, 32)
     pdl = architecture >= 100
 
-    # Parallel 1-CTA/head quantize kernel + zero-SMEM D=128 stride-64 H4 quantize kernel.
+    # 1. Parallel 1-CTA/head quantize kernel + zero-SMEM D=128 stride-64 H4 quantize kernel.
     quant_grp_sig = {
         "rot_buf_ptr": "*fp32",
         "grp_amax_ptr": "*fp32",
-        "static_scale_ptr": "*fp32",
         "qdata_ptr": "*i8",
         "scale_ptr": "*fp32",
         "Hq": "i32",
     }
-    for heads_pad, static_scale in ((16, False), (32, False), (16, True)):
+    for heads_pad in (16, 32):
         compiled_qg, spills_qg = compile_with_spill_stores(
             ASTSource(
                 _trellis_triton._quantize_convrot_groups_kernel,
@@ -859,13 +874,13 @@ def test_trellis_kv_nvidia_convrot_quantize_zero_spills(architecture: int, head_
                 constexprs={
                     "NUM_HEADS_PAD": heads_pad,
                     "D": head_dim,
-                    "HAS_STATIC_SCALE": static_scale,
                     "ACCEL_BACKEND": "cuda",
+                    "RECIP_SCALE": False,
                     "PDL_WAIT": pdl,
                     "PDL_LAUNCH_DEPENDENTS": pdl,
                     "PDL_MAX_GRID_X": 128,
                 },
-                attrs={(idx,): [["tt.divisibility", 16]] for idx in range(5)},
+                attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
             ),
             target=target,
             options={"num_warps": 1},
@@ -892,6 +907,7 @@ def test_trellis_kv_nvidia_convrot_quantize_zero_spills(architecture: int, head_
                         "NUM_GROUPS_PAD": groups_pad,
                         "HAS_STATIC_SCALE": static_scale,
                         "ACCEL_BACKEND": "cuda",
+                        "RECIP_SCALE": False,
                         "PDL_WAIT": pdl,
                         "PDL_LAUNCH_DEPENDENTS": pdl,
                         "PDL_MAX_GRID_X": 8,
@@ -906,73 +922,67 @@ def test_trellis_kv_nvidia_convrot_quantize_zero_spills(architecture: int, head_
             assert ("griddepcontrol.wait" in compiled_s64.asm["ptx"]) == pdl
             assert ("griddepcontrol.launch_dependents" in compiled_s64.asm["ptx"]) == pdl
 
-    # Fused 1-CTA/token reduce + inverse RHT + gate + ConvRot INT8 epilogue (with SM12x PDL).
-    convrot_sig = {
-        "out_rot_ptr": "*fp32",
-        "lse_ptr": "*fp32",
-        "tail_out_ptr": "*fp32",
-        "tail_lse_ptr": "*fp32",
-        "sinks_ptr": "*fp32",
-        "gate_ptr": "*bf16",
-        "static_scale_ptr": "*fp32",
-        "qdata_ptr": "*i8",
-        "scale_ptr": "*fp32",
-        "final_lse_ptr": "*fp32",
-        "sinks_stride": "i64",
-        "gate_sb": "i64",
-        "gate_sq": "i64",
-        "gate_sh": "i64",
-        "gate_sd": "i64",
-        "total_tokens": "i64",
-        "Hq": "i32",
-        "Hkv": "i32",
-        "seq_q": "i32",
-        "M_pad": "i32",
-        "split_k": "i32",
-        "M_pad_tail": "i32",
-        "tail_split_k": "i32",
-    }
-    convrot_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(10)}
-    for gs, static_scale, frozen_flat in (
-        (16, False, False),
-        (64, False, False),
-        (256, False, False),
-        (256, False, True),
-        (256, True, False),
+    # 2. ConvRot reduce modes on NVIDIA: static register-INT8 and parallel FP32 H4 + amax handoff.
+    convrot_sig = {**_TRELLIS_REDUCE_NVIDIA_SIG, "final_out_ptr": "*i8"}
+    convrot_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(7)}
+    for gs, static_scale, block_s, nw, frozen_flat, fused_tail, has_frozen in (
+        (16, False, 32, 4, False, False, True),
+        (64, False, 32, 4, False, True, True),
+        (256, False, 32, 4, False, False, True),
+        (256, False, 32, 4, False, True, True),
+        (256, False, 8, 2, True, True, True),
+        (256, True, 32, 4, False, True, True),
+        (256, False, 4, 1, False, True, False),
     ):
+        needs_stride64 = (gs == 256) and (head_dim == 128)
+        pdl_wait = (frozen_flat or (has_frozen and fused_tail)) and pdl
         compiled_c, spills_c = compile_with_spill_stores(
             ASTSource(
-                _trellis_triton._split_kv_reduce_unrotate_convrot_kernel,
+                _trellis_triton._split_kv_reduce_unrotate_kernel,
                 convrot_sig,
                 constexprs={
                     "GQA": 8,
                     "PACK_GQA": True,
                     "D": head_dim,
-                    "N_THREADS": 512,
-                    "GROUP_SIZE": gs,
-                    "HAS_FROZEN": True,
+                    "HAS_FROZEN": has_frozen,
                     "HAS_TAIL": True,
                     "HAS_SINKS": True,
-                    "HAS_GATE": True,
-                    "GATE_IS_SCALAR": False,
-                    "GATE_CONTIG_D": True,
-                    "HAS_STATIC_SCALE": static_scale,
-                    "FROZEN_PER_QUERY": not frozen_flat,
+                    "BLOCK_S": block_s,
+                    "FROZEN_PER_QUERY": has_frozen and (not frozen_flat),
                     "M_PAD_PER_Q": 16,
                     "FROZEN_GROUP_Q": 8,
                     "FROZEN_FLAT": frozen_flat,
+                    "HAS_GATE": True,
+                    "GATE_IS_SCALAR": False,
+                    "GATE_CONTIG_D": True,
+                    "CONVROT_H4_GROUPS": min(gs, head_dim),
+                    "NEEDS_STRIDE64": needs_stride64,
+                    "HAS_STATIC_SCALE": static_scale,
+                    "USE_LAST_CTA_QUANT": False,
+                    "NUM_HEADS_PAD": 1,
                     "ACCEL_BACKEND": "cuda",
                     "RECIP_SCALE": False,
+                    "PDL_WAIT": pdl_wait,
                     "PDL_LAUNCH_DEPENDENTS": pdl,
+                    "PDL_MAX_GRID_X": 128,
+                    "FUSED_TAIL": fused_tail,
+                    "HAS_TAIL_LEFT": fused_tail,
+                    "HAS_TAIL_RIGHT": fused_tail,
+                    "SPARSE_TAIL": fused_tail,
+                    "SPARSE_PER_HEAD": fused_tail,
+                    "SPARSE_PER_QUERY": fused_tail,
                 },
                 attrs=convrot_attrs,
             ),
             target=target,
-            options={"num_warps": 16},
+            options={"num_warps": nw},
         )
         assert compiled_c.asm["cubin"]
         assert spills_c == 0
-        assert ("griddepcontrol.launch_dependents" in compiled_c.asm["ptx"]) == pdl
+        ptx = compiled_c.asm["ptx"]
+        assert ("griddepcontrol.launch_dependents" in ptx) == pdl
+        assert ("griddepcontrol.wait" in ptx) == pdl_wait
+        assert "atom.global." not in ptx
 
 
 _TRELLIS_KV_UNION_SIG: dict[str, str] = {

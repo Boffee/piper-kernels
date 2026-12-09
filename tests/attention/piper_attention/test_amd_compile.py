@@ -535,20 +535,23 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
         "max_pages": "i32",
         "max_blocks": "i32",
         "tail_mask_words": "i32",
+        "done_cnt_ptr": "*i32",
+        "total_tokens": "i32",
     }
     prep_q_attrs = {(idx,): [["tt.divisibility", 16]] for idx in (0, 1, 2, 12, 13, 14, 15)}
     prep_q_modes = (
         [
-            (True, False, False, False),
-            (True, True, False, False),
-            (True, True, True, False),
-            (True, True, True, True),
-            (False, True, True, True),
+            (True, False, False, False, False),
+            (True, False, False, False, True),
+            (True, True, False, False, True),
+            (True, True, True, False, False),
+            (True, True, True, True, True),
+            (False, True, True, True, True),
         ]
         if head_dim == 128
-        else [(True, False, False, False), (True, True, True, True)]
+        else [(True, False, False, False, True), (True, True, True, True, True)]
     )
-    for has_q, has_tm, spq, sph in prep_q_modes:
+    for has_q, has_tm, spq, sph, zero_done in prep_q_modes:
         compiled_pq = triton.compile(
             ASTSource(
                 _trellis_triton._prep_query_int8_kernel,
@@ -567,6 +570,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
                     "SPARSE_PER_HEAD": sph,
                     "SPARSE_PER_QUERY": spq,
                     "BLKS4_PER_PAGE": 16,
+                    "ZERO_DONE_CNT": zero_done,
                 },
                 attrs=prep_q_attrs,
             ),
@@ -693,49 +697,39 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
     )
     _assert_zero_spills_amdgcn(compiled_s1, check_sgpr_spills=True, check_global_inv=False)
 
-    reduce_sig = {
-        "out_rot_ptr": "*fp32",
-        "lse_ptr": "*fp32",
-        "tail_out_ptr": "*fp32",
-        "tail_lse_ptr": "*fp32",
-        "sinks_ptr": "*fp32",
-        "final_out_ptr": "*bf16",
-        "final_lse_ptr": "*fp32",
-        "sinks_stride": "i64",
-        "Hq": "i32",
-        "Hkv": "i32",
-        "seq_q": "i32",
-        "M_pad": "i32",
-        "split_k": "i32",
-        "M_pad_tail": "i32",
-        "tail_split_k": "i32",
-        "gate_ptr": "*bf16",
-        "gate_sb": "i64",
-        "gate_sq": "i64",
-        "gate_sh": "i64",
-        "gate_sd": "i64",
-        "grp_amax_ptr": "*fp32",
-    }
     reduce_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(7)}
-    for frozen_per_query, m_pad_per_q, frozen_group_q, frozen_flat, block_s, nw, has_gate in (
-        (False, 1, 1, False, 4, 1, False),
-        (False, 1, 1, True, 4, 1, True),
-        (False, 1, 1, False, 8, 2, False),
-        (False, 1, 1, True, 8, 2, True),
-        (False, 1, 1, False, 16, 4, False),
-        (False, 1, 1, False, 32, 8, True),
-        (True, 8, 1, False, 32, 8, False),
-        (True, 64, 8, False, 32, 8, True),
+    for (
+        frozen_per_query,
+        m_pad_per_q,
+        frozen_group_q,
+        frozen_flat,
+        block_s,
+        nw,
+        has_gate,
+        fused_tail,
+        has_frozen,
+    ) in (
+        (False, 1, 1, False, 4, 1, False, False, True),
+        (False, 1, 1, True, 4, 1, True, False, True),
+        (False, 1, 1, False, 4, 1, True, True, True),
+        (False, 1, 1, False, 4, 1, True, True, False),
+        (False, 1, 1, False, 8, 2, False, False, True),
+        (False, 1, 1, True, 8, 2, True, True, True),
+        (False, 1, 1, False, 16, 8, True, True, True),
+        (False, 1, 1, False, 32, 8, True, False, True),
+        (False, 1, 1, False, 32, 8, True, True, True),
+        (True, 8, 1, False, 32, 8, False, False, True),
+        (True, 64, 8, False, 32, 8, True, True, True),
     ):
         compiled_r = triton.compile(
             ASTSource(
                 _trellis_triton._split_kv_reduce_unrotate_kernel,
-                reduce_sig,
+                _TRELLIS_REDUCE_AMD_SIG,
                 constexprs={
                     "GQA": 8,
                     "PACK_GQA": True,
                     "D": head_dim,
-                    "HAS_FROZEN": True,
+                    "HAS_FROZEN": has_frozen,
                     "HAS_TAIL": True,
                     "HAS_SINKS": True,
                     "BLOCK_S": block_s,
@@ -747,33 +741,176 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
                     "GATE_IS_SCALAR": False,
                     "GATE_CONTIG_D": True,
                     "CONVROT_H4_GROUPS": 0,
-                    "WRITE_AMAX": False,
+                    "NEEDS_STRIDE64": False,
+                    "HAS_STATIC_SCALE": False,
+                    "USE_LAST_CTA_QUANT": False,
+                    "NUM_HEADS_PAD": 1,
+                    "ACCEL_BACKEND": "hip",
+                    "RECIP_SCALE": True,
                     "PDL_WAIT": False,
                     "PDL_LAUNCH_DEPENDENTS": False,
                     "PDL_MAX_GRID_X": 0,
+                    "FUSED_TAIL": fused_tail,
+                    "HAS_TAIL_LEFT": fused_tail,
+                    "HAS_TAIL_RIGHT": fused_tail,
+                    "SPARSE_TAIL": fused_tail,
+                    "SPARSE_PER_HEAD": fused_tail,
+                    "SPARSE_PER_QUERY": fused_tail,
                 },
                 attrs=reduce_attrs,
             ),
             target=target,
-            options={"num_warps": nw},
+            options={"num_warps": nw, **amd_compiler_workarounds.lds_only_fence_options(True)},
         )
-        _assert_zero_spills_amdgcn(compiled_r, check_sgpr_spills=True, check_global_inv=False)
+        _assert_zero_spills_amdgcn(compiled_r, check_sgpr_spills=True, check_global_inv=True)
 
-    for gs, static_scale, frozen_flat in (
-        (16, False, False),
-        (64, False, False),
-        (256, False, False),
-        (256, False, True),
-        (256, True, False),
+    for gs, static_scale, nhp, block_s, nw, frozen_flat, fused_tail, has_frozen in (
+        (16, False, 16, 32, 8, False, False, True),
+        (64, False, 16, 32, 8, False, True, True),
+        (256, False, 16, 32, 8, False, False, True),
+        (256, False, 32, 32, 8, False, True, True),
+        (256, False, 16, 16, 8, False, True, True),
+        (256, False, 16, 8, 4, True, True, True),
+        (256, True, 16, 32, 8, False, True, True),
+        (256, False, 32, 4, 4, False, True, False),
     ):
         compiled_c = _compile_reduce_convrot_amd(
             "gfx1201",
             head_dim=head_dim,
             group_size=gs,
             static_scale=static_scale,
+            num_heads_pad=nhp,
+            block_s=block_s,
+            num_warps=nw,
             frozen_flat=frozen_flat,
+            fused_tail=fused_tail,
+            has_frozen=has_frozen,
         )
-        _assert_zero_spills_amdgcn(compiled_c, check_sgpr_spills=True, check_global_inv=False)
+        needs_stride64 = (gs == 256) and (head_dim == 128)
+        needs_done_cnt = (not static_scale) or needs_stride64
+        amdgcn = _assert_zero_spills_amdgcn(
+            compiled_c,
+            check_sgpr_spills=True,
+            check_global_inv=not needs_done_cnt,
+        )
+        if needs_done_cnt:
+            assert "s_wait_storecnt 0x0" in amdgcn
+            assert "global_atomic_add_u32" in amdgcn
+            assert "scope:SCOPE_DEV" in amdgcn
+        else:
+            assert "global_atomic_add_u32" not in amdgcn
+
+    # Large-batch (>16 tokens) parallel ConvRot quantizers on RDNA4.
+    quant_grp_sig = {
+        "rot_buf_ptr": "*fp32",
+        "grp_amax_ptr": "*fp32",
+        "qdata_ptr": "*i8",
+        "scale_ptr": "*fp32",
+        "Hq": "i32",
+    }
+    for heads_pad in (16, 32):
+        compiled_qg = triton.compile(
+            ASTSource(
+                _trellis_triton._quantize_convrot_groups_kernel,
+                quant_grp_sig,
+                constexprs={
+                    "NUM_HEADS_PAD": heads_pad,
+                    "D": head_dim,
+                    "ACCEL_BACKEND": "hip",
+                    "RECIP_SCALE": True,
+                    "PDL_WAIT": False,
+                    "PDL_LAUNCH_DEPENDENTS": False,
+                    "PDL_MAX_GRID_X": 0,
+                },
+                attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
+            ),
+            target=target,
+            options={"num_warps": 1},
+        )
+        _assert_zero_spills_amdgcn(compiled_qg, check_sgpr_spills=True, check_global_inv=False)
+
+    if head_dim == 128:
+        quant_s64_sig = {
+            "rot_buf_ptr": "*fp32",
+            "static_scale_ptr": "*fp32",
+            "qdata_ptr": "*i8",
+            "scale_ptr": "*fp32",
+            "num_groups": "i32",
+        }
+        for groups_pad, nw, static_scale in ((1, 2, False), (8, 4, False), (16, 8, True)):
+            compiled_s64 = triton.compile(
+                ASTSource(
+                    _trellis_triton._quantize_convrot_stride64_kernel,
+                    quant_s64_sig,
+                    constexprs={
+                        "NUM_GROUPS_PAD": groups_pad,
+                        "HAS_STATIC_SCALE": static_scale,
+                        "ACCEL_BACKEND": "hip",
+                        "RECIP_SCALE": True,
+                        "PDL_WAIT": False,
+                        "PDL_LAUNCH_DEPENDENTS": False,
+                        "PDL_MAX_GRID_X": 0,
+                    },
+                    attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
+                ),
+                target=target,
+                options={"num_warps": nw, **amd_compiler_workarounds.lds_only_fence_options(True)},
+            )
+            _assert_zero_spills_amdgcn(compiled_s64, check_sgpr_spills=True, check_global_inv=True)
+
+
+_FUSED_TAIL_AMD_SIG: dict[str, str] = {
+    "q_ptr": "*bf16",
+    "tk_ptr": "*bf16",
+    "tv_ptr": "*bf16",
+    "tail_len_ptr": "*i32",
+    "tail_mask_ptr": "*i32",
+    "q_sb": "i64",
+    "q_sh": "i64",
+    "q_ss": "i64",
+    "tk_sb": "i64",
+    "tk_sh": "i64",
+    "tk_st": "i64",
+    "tv_sb": "i64",
+    "tv_sh": "i64",
+    "tv_st": "i64",
+    "tm_sb": "i64",
+    "tm_sh": "i64",
+    "tm_sq": "i64",
+    "tail_cap": "i32",
+    "sm_scale_log2": "fp32",
+    "tail_left": "i64",
+    "tail_right": "i64",
+}
+
+_TRELLIS_REDUCE_AMD_SIG: dict[str, str] = {
+    "out_rot_ptr": "*fp32",
+    "lse_ptr": "*fp32",
+    "tail_out_ptr": "*fp32",
+    "tail_lse_ptr": "*fp32",
+    "sinks_ptr": "*fp32",
+    "final_out_ptr": "*bf16",
+    "final_lse_ptr": "*fp32",
+    "sinks_stride": "i64",
+    "Hq": "i32",
+    "Hkv": "i32",
+    "seq_q": "i32",
+    "M_pad": "i32",
+    "split_k": "i32",
+    "M_pad_tail": "i32",
+    "tail_split_k": "i32",
+    "gate_ptr": "*bf16",
+    "gate_sb": "i64",
+    "gate_sq": "i64",
+    "gate_sh": "i64",
+    "gate_sd": "i64",
+    "rot_buf_ptr": "*fp32",
+    "grp_amax_ptr": "*fp32",
+    "done_cnt_ptr": "*i32",
+    "static_scale_ptr": "*fp32",
+    "scale_ptr": "*fp32",
+    **_FUSED_TAIL_AMD_SIG,
+}
 
 
 def _compile_reduce_convrot_amd(
@@ -782,62 +919,56 @@ def _compile_reduce_convrot_amd(
     head_dim: int,
     group_size: int,
     static_scale: bool,
-    frozen_flat: bool,
+    num_heads_pad: int = 16,
+    block_s: int = 32,
+    num_warps: int = 8,
+    frozen_flat: bool = False,
+    fused_tail: bool = False,
+    has_frozen: bool = True,
 ):
-    convrot_sig = {
-        "out_rot_ptr": "*fp32",
-        "lse_ptr": "*fp32",
-        "tail_out_ptr": "*fp32",
-        "tail_lse_ptr": "*fp32",
-        "sinks_ptr": "*fp32",
-        "gate_ptr": "*bf16",
-        "static_scale_ptr": "*fp32",
-        "qdata_ptr": "*i8",
-        "scale_ptr": "*fp32",
-        "final_lse_ptr": "*fp32",
-        "sinks_stride": "i64",
-        "gate_sb": "i64",
-        "gate_sq": "i64",
-        "gate_sh": "i64",
-        "gate_sd": "i64",
-        "total_tokens": "i64",
-        "Hq": "i32",
-        "Hkv": "i32",
-        "seq_q": "i32",
-        "M_pad": "i32",
-        "split_k": "i32",
-        "M_pad_tail": "i32",
-        "tail_split_k": "i32",
-    }
+    needs_stride64 = (group_size == 256) and (head_dim == 128)
+    use_last_cta_quant = (not static_scale) or needs_stride64
+    convrot_sig = {**_TRELLIS_REDUCE_AMD_SIG, "final_out_ptr": "*i8"}
     return triton.compile(
         ASTSource(
-            _trellis_triton._split_kv_reduce_unrotate_convrot_kernel,
+            _trellis_triton._split_kv_reduce_unrotate_kernel,
             convrot_sig,
             constexprs={
                 "GQA": 8,
                 "PACK_GQA": True,
                 "D": head_dim,
-                "N_THREADS": 512,
-                "GROUP_SIZE": group_size,
-                "HAS_FROZEN": True,
+                "HAS_FROZEN": has_frozen,
                 "HAS_TAIL": True,
                 "HAS_SINKS": True,
-                "HAS_GATE": True,
-                "GATE_IS_SCALAR": False,
-                "GATE_CONTIG_D": True,
-                "HAS_STATIC_SCALE": static_scale,
-                "FROZEN_PER_QUERY": not frozen_flat,
+                "BLOCK_S": block_s,
+                "FROZEN_PER_QUERY": has_frozen and (not frozen_flat),
                 "M_PAD_PER_Q": 16,
                 "FROZEN_GROUP_Q": 8,
                 "FROZEN_FLAT": frozen_flat,
+                "HAS_GATE": True,
+                "GATE_IS_SCALAR": False,
+                "GATE_CONTIG_D": True,
+                "CONVROT_H4_GROUPS": min(group_size, head_dim),
+                "NEEDS_STRIDE64": needs_stride64,
+                "HAS_STATIC_SCALE": static_scale,
+                "USE_LAST_CTA_QUANT": use_last_cta_quant,
+                "NUM_HEADS_PAD": num_heads_pad,
                 "ACCEL_BACKEND": "hip",
                 "RECIP_SCALE": True,
+                "PDL_WAIT": False,
                 "PDL_LAUNCH_DEPENDENTS": False,
+                "PDL_MAX_GRID_X": 0,
+                "FUSED_TAIL": fused_tail,
+                "HAS_TAIL_LEFT": fused_tail,
+                "HAS_TAIL_RIGHT": fused_tail,
+                "SPARSE_TAIL": fused_tail,
+                "SPARSE_PER_HEAD": fused_tail,
+                "SPARSE_PER_QUERY": fused_tail,
             },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(10)},
+            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(7)},
         ),
         target=GPUTarget("hip", architecture, 32),
-        options={"num_warps": 16, **amd_compiler_workarounds.lds_only_fence_options(True)},
+        options={"num_warps": num_warps, **amd_compiler_workarounds.lds_only_fence_options(True)},
     )
 
 
@@ -854,65 +985,63 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation() -> None:
     )
     _assert_zero_spills_amdgcn(compiled_m0, check_sgpr_spills=True)
 
-    reduce_sig = {
-        "out_rot_ptr": "*fp32",
-        "lse_ptr": "*fp32",
-        "tail_out_ptr": "*fp32",
-        "tail_lse_ptr": "*fp32",
-        "sinks_ptr": "*fp32",
-        "final_out_ptr": "*bf16",
-        "final_lse_ptr": "*fp32",
-        "sinks_stride": "i64",
-        "Hq": "i32",
-        "Hkv": "i32",
-        "seq_q": "i32",
-        "M_pad": "i32",
-        "split_k": "i32",
-        "M_pad_tail": "i32",
-        "tail_split_k": "i32",
-        "gate_ptr": "*bf16",
-        "gate_sb": "i64",
-        "gate_sq": "i64",
-        "gate_sh": "i64",
-        "gate_sd": "i64",
-        "grp_amax_ptr": "*fp32",
-    }
-    compiled_red = triton.compile(
-        ASTSource(
-            _trellis_triton._split_kv_reduce_unrotate_kernel,
-            reduce_sig,
-            constexprs={
-                "GQA": 8,
-                "PACK_GQA": True,
-                "D": 256,
-                "HAS_FROZEN": True,
-                "HAS_TAIL": True,
-                "HAS_SINKS": True,
-                "BLOCK_S": 32,
-                "FROZEN_PER_QUERY": False,
-                "M_PAD_PER_Q": 1,
-                "FROZEN_GROUP_Q": 1,
-                "FROZEN_FLAT": False,
-                "HAS_GATE": True,
-                "GATE_IS_SCALAR": False,
-                "GATE_CONTIG_D": True,
-                "CONVROT_H4_GROUPS": 0,
-                "WRITE_AMAX": False,
-                "PDL_WAIT": False,
-                "PDL_LAUNCH_DEPENDENTS": False,
-                "PDL_MAX_GRID_X": 0,
-            },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(7)},
-        ),
-        target=GPUTarget("hip", "gfx1200", 32),
-        options={"num_warps": 8},
-    )
-    _assert_zero_spills_amdgcn(compiled_red, check_sgpr_spills=True, check_global_inv=False)
+    for fused_tail in (False, True):
+        compiled_red = triton.compile(
+            ASTSource(
+                _trellis_triton._split_kv_reduce_unrotate_kernel,
+                _TRELLIS_REDUCE_AMD_SIG,
+                constexprs={
+                    "GQA": 8,
+                    "PACK_GQA": True,
+                    "D": 256,
+                    "HAS_FROZEN": True,
+                    "HAS_TAIL": True,
+                    "HAS_SINKS": True,
+                    "BLOCK_S": 32,
+                    "FROZEN_PER_QUERY": False,
+                    "M_PAD_PER_Q": 1,
+                    "FROZEN_GROUP_Q": 1,
+                    "FROZEN_FLAT": False,
+                    "HAS_GATE": True,
+                    "GATE_IS_SCALAR": False,
+                    "GATE_CONTIG_D": True,
+                    "CONVROT_H4_GROUPS": 0,
+                    "NEEDS_STRIDE64": False,
+                    "HAS_STATIC_SCALE": False,
+                    "USE_LAST_CTA_QUANT": False,
+                    "NUM_HEADS_PAD": 1,
+                    "ACCEL_BACKEND": "hip",
+                    "RECIP_SCALE": True,
+                    "PDL_WAIT": False,
+                    "PDL_LAUNCH_DEPENDENTS": False,
+                    "PDL_MAX_GRID_X": 0,
+                    "FUSED_TAIL": fused_tail,
+                    "HAS_TAIL_LEFT": fused_tail,
+                    "HAS_TAIL_RIGHT": fused_tail,
+                    "SPARSE_TAIL": fused_tail,
+                    "SPARSE_PER_HEAD": fused_tail,
+                    "SPARSE_PER_QUERY": fused_tail,
+                },
+                attrs={(idx,): [["tt.divisibility", 16]] for idx in range(7)},
+            ),
+            target=GPUTarget("hip", "gfx1200", 32),
+            options={"num_warps": 8, **amd_compiler_workarounds.lds_only_fence_options(True)},
+        )
+        _assert_zero_spills_amdgcn(compiled_red, check_sgpr_spills=True, check_global_inv=True)
 
-    compiled_conv = _compile_reduce_convrot_amd(
-        "gfx1200", head_dim=256, group_size=256, static_scale=False, frozen_flat=False
-    )
-    _assert_zero_spills_amdgcn(compiled_conv, check_sgpr_spills=True, check_global_inv=False)
+    for head_dim, fused_tail in ((256, False), (256, True), (128, True)):
+        compiled_conv = _compile_reduce_convrot_amd(
+            "gfx1200",
+            head_dim=head_dim,
+            group_size=256,
+            static_scale=False,
+            fused_tail=fused_tail,
+        )
+        amdgcn = _assert_zero_spills_amdgcn(
+            compiled_conv, check_sgpr_spills=True, check_global_inv=False
+        )
+        assert "s_wait_storecnt 0x0" in amdgcn
+        assert "global_atomic_add_u32" in amdgcn
 
 
 def _compile_trellis_encoder_amd(
