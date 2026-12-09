@@ -1524,6 +1524,26 @@ def test_trellis_3d_validate_cpu_slots() -> None:
             {"row_offsets": trellis_3d.row_offsets, "slot_offsets": bad_align}
         )
 
+    # block_size=256 requires 8-byte-aligned slot_offsets (rejects 4B-not-8B offsets).
+    trellis_bs256 = _make_trellis_3d(
+        num_slots=2,
+        out_features=4,
+        blocks=2,
+        block_size=256,
+        group_size=256,
+        widths_per_slot=((64, 96, 128, 192), (32, 48, 112, 160)),
+    )
+    assert trellis_bs256.slot_offsets is not None
+    trellis_bs256.validate_cpu_slots(
+        {"row_offsets": trellis_bs256.row_offsets, "slot_offsets": trellis_bs256.slot_offsets}
+    )
+    bad_align_256 = trellis_bs256.slot_offsets.clone()
+    bad_align_256[1] -= 4
+    with pytest.raises(ValueError, match="multiples of 8"):
+        trellis_bs256.validate_cpu_slots(
+            {"row_offsets": trellis_bs256.row_offsets, "slot_offsets": bad_align_256}
+        )
+
     bad_overflow = trellis_3d.slot_offsets.clone()
     bad_overflow[-1] = trellis_3d.bitstreams.numel()
     with pytest.raises(ValueError, match="shorter than"):

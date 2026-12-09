@@ -873,9 +873,9 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
                 "ConvRot Trellis 3-D row_offsets must start at 0 per slot, "
                 f"got {int(bases[bad_idx].item())} at slot {bad_idx}"
             )
+        size = validate_block_size(self.block_size)
         widths = offsets_cpu[:, 1:] - offsets_cpu[:, :-1]
         if widths.numel() > 0:
-            size = validate_block_size(self.block_size)
             min_bytes, max_bytes = stored_bytes_bounds(size)
             step_bytes = block_width_step(size)
             low = int(widths.min().item())
@@ -889,8 +889,12 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         if slot_offsets_cpu is not None:
             if bool((slot_offsets_cpu < 0).any()) or bool((slot_offsets_cpu > total_bytes).any()):
                 raise ValueError(f"ConvRot Trellis slot_offsets must be in [0, {total_bytes}]")
-            if bool((slot_offsets_cpu % 4 != 0).any()):
-                raise ValueError("ConvRot Trellis slot_offsets must be multiples of 4")
+            slot_align = 8 if size == 256 else 4
+            if bool((slot_offsets_cpu % slot_align != 0).any()):
+                raise ValueError(
+                    f"ConvRot Trellis slot_offsets for block size {size} must be multiples of "
+                    f"{slot_align}"
+                )
             avail = total_bytes - slot_offsets_cpu
             if bool((required_bytes > avail).any()):
                 bad_idx = int((required_bytes > avail).nonzero()[0].item())

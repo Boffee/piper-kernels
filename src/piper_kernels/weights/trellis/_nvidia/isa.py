@@ -247,29 +247,15 @@ def gluon_load_bs_word(
 
 
 @gluon.jit
-def gluon_load_bs_pair_u32(
-    bs_u32_ptr,
-    word_idx,
-    align8: gl.constexpr = True,
-):
-    """Load an aligned pair of consecutive ``uint32`` bitstream words with streaming (``.cs``) hint.
-
-    Uses a single 64-bit ``ld.global.cs.v2.u32`` when ``align8=True`` (guaranteed on 2-D linear
-    weights after host 8-byte alignment validation) and two 4-byte-aligned ``ld.global.cs.u32``
-    loads when ``align8=False`` (preserving the 4-byte ``slot_offsets`` contract on 3-D MoE slabs).
-    """
-    if align8:
-        return gl.inline_asm_elementwise(
-            asm="ld.global.cs.v2.u32 {$0, $1}, [$2];",
-            constraints="=r,=r,l",
-            args=[bs_u32_ptr + word_idx],
-            dtype=(gl.uint32, gl.uint32),
-            is_pure=False,
-            pack=1,
-        )
-    return (
-        gl.load(bs_u32_ptr + word_idx, eviction_policy="evict_first"),
-        gl.load(bs_u32_ptr + word_idx + 1, eviction_policy="evict_first"),
+def gluon_load_bs_pair_u32(bs_u32_ptr, word_idx):
+    """Load an 8-byte-aligned pair of consecutive ``uint32`` bitstream words (``.cs`` hint)."""
+    return gl.inline_asm_elementwise(
+        asm="ld.global.cs.v2.u32 {$0, $1}, [$2];",
+        constraints="=r,=r,l",
+        args=[bs_u32_ptr + word_idx],
+        dtype=(gl.uint32, gl.uint32),
+        is_pure=False,
+        pack=1,
     )
 
 

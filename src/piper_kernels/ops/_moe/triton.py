@@ -645,13 +645,14 @@ def _is_trellis_qdata_u32_aligned(
     qdata: torch.Tensor,
     *,
     min_bytes: int = 4,
+    align_bytes: int = 4,
 ) -> bool:
     numel = qdata.numel()
     return (
         qdata.is_contiguous()
-        and qdata.data_ptr() % 4 == 0
+        and qdata.data_ptr() % align_bytes == 0
         and numel >= min_bytes
-        and numel % 4 == 0
+        and numel % align_bytes == 0
     )
 
 
@@ -1356,6 +1357,8 @@ def _dispatch_trellis_moe(
     w = ctx.weights
     int8_backend = int8_backend_mod.select_linear_backend_for_target(ctx.target)
     assert int8_backend is not None
+    up_align = 8 if (not ctx.target.is_amd_hip and w.gate_up_block_size == 256) else 4
+    down_align = 8 if (not ctx.target.is_amd_hip and w.down_block_size == 256) else 4
     up_min_bytes = 8 if (ctx.target.is_amd_hip or w.gate_up_block_size == 256) else 4
     down_min_bytes = 8 if (ctx.target.is_amd_hip or w.down_block_size == 256) else 4
     up_x_aligned = (
@@ -1377,9 +1380,13 @@ def _dispatch_trellis_moe(
         up_block_size=w.gate_up_block_size,
         down_block_size=w.down_block_size,
         activation_fn=ctx.activation.activation_fn or "swiglu",
-        up_aligned=_is_trellis_qdata_u32_aligned(w.gate_up_qdata, min_bytes=up_min_bytes)
+        up_aligned=_is_trellis_qdata_u32_aligned(
+            w.gate_up_qdata, min_bytes=up_min_bytes, align_bytes=up_align
+        )
         and up_x_aligned,
-        down_aligned=_is_trellis_qdata_u32_aligned(w.down_qdata, min_bytes=down_min_bytes),
+        down_aligned=_is_trellis_qdata_u32_aligned(
+            w.down_qdata, min_bytes=down_min_bytes, align_bytes=down_align
+        ),
     )
     if plan.kind == "w8a8_decode":
         assert plan.decode_plan is not None

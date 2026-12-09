@@ -153,17 +153,17 @@ unrounded FP32 weight path).
     ([`_nvidia/gemv_w8a8.py`](_nvidia/gemv_w8a8.py),
     [`ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py`](../../ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py),
     [`ops/_moe/_nvidia/gemv_w8a8.py`](../../ops/_moe/_nvidia/gemv_w8a8.py)): serves linear `M = 1..8`
-    and MoE decode/batched (`m1` and `batched`, 4-byte-aligned 1-D `slot_offsets`,
-    `block_size ∈ {64, 128, 256}`). Fuses signed byte-sum and Fix8+Rnd scaling into one
-    `dp4a.s32.s32(mb_x4, h, 128)` per weight (zero FP32, zero per-block bias, zero clamp),
-    uses `shr.u32` + `and.b32` / `shf.r.wrap.b32` without `bfe.u32`, and shares one
-    unified whole-block 2-stage software-prefetched loop for `bs ∈ {128, 256}` across all
-    `1.0–6.0 bpw` rungs (loading consecutive `uint32` pairs per lane via `ld.global.cs.v2.u32`
-    on 8-byte-aligned linear weights and 4-byte-aligned `uint32` pairs on MoE `slot_offsets`;
-    linear hoists a zero-SMEM scalar CTA-uniform `win64` check to route `1.0–3.0` and
-    `4.0 bpw` CTAs to 2-shuffle 64-bit window decode and `3.5`/`5.0`/`6.0 bpw` CTAs to
-    4-shuffle decode, while shallow-`K` MoE uses single-path 4-shuffle decode), alongside a
-    2-stage half-warp paired loop for `bs = 64`.
+    and MoE decode/batched (`m1` and `batched`, 1-D `slot_offsets` aligned to 8 bytes for
+    `block_size = 256` and 4 bytes for `block_size ∈ {64, 128}`). Fuses signed byte-sum and
+    Fix8+Rnd scaling into one `dp4a.s32.s32(mb_x4, h, 128)` per weight (zero FP32, zero
+    per-block bias, zero clamp), uses `shr.u32` + `and.b32` / `shf.r.wrap.b32` without
+    `bfe.u32`, and shares one unified whole-block 2-stage software-prefetched loop for
+    `bs ∈ {128, 256}` across all `1.0–6.0 bpw` rungs (loading consecutive `uint32` pairs per
+    lane via `ld.global.cs.v2.u32` on 8-byte-aligned linear weights and 8-byte-aligned MoE
+    `slot_offsets`; linear hoists a zero-SMEM scalar CTA-uniform `win64` check to route
+    `1.0–3.0` and `4.0 bpw` CTAs to 2-shuffle 64-bit window decode and `3.5`/`5.0`/`6.0 bpw`
+    CTAs to 4-shuffle decode, while shallow-`K` MoE uses single-path 4-shuffle decode),
+    alongside a 2-stage half-warp paired loop for `bs = 64`.
   - *Fused Gluon SMEM `async_copy` + `mma_v2` W8A8*
     ([`_nvidia/gluon_w8a8.py`](_nvidia/gluon_w8a8.py),
     [`ops/_linear/convrot/trellis/_nvidia/gluon.py`](../../ops/_linear/convrot/trellis/_nvidia/gluon.py),

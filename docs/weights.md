@@ -208,8 +208,9 @@ bytes are safe (`m_b = code & 63`), `row_offsets[:, 0] == 0`, each variable-row 
 `row_offsets[s, r + 1] - row_offsets[s, r]` must be a multiple of `max(4, block_size // 16)` in
 `[block_size // 4, 3 * block_size // 4]` (guard-free constant-stride circular bitstreams), each
 slot's `(in / block_size) · row_offsets[s, out]` must fit within `bitstreams.numel() -
-slot_offsets[s]`, and `slot_offsets` must be non-negative, 4-byte aligned (`slot_offsets[s] % 4 ==
-0`), and within `bitstreams.numel()`. At runtime on NVIDIA SM8x/SM12x and AMD RDNA4
+slot_offsets[s]`, and `slot_offsets` must be non-negative, 8-byte aligned for `block_size == 256`
+(`slot_offsets[s] % 8 == 0`) or 4-byte aligned for smaller block sizes (`slot_offsets[s] % 4 == 0`),
+and within `bitstreams.numel()`. At runtime on NVIDIA SM8x/SM12x and AMD RDNA4
 (`gfx1200`/`gfx1201`), all batch sizes match `ConvRotInt8` W8A8 semantics (decoding directly from
 packed 1-D `slot_offsets` slabs via fused Gluon W8A8 GEMV for decode/batched and Gluon SMEM/LDS
 MMA/WMMA for prefill, falling back to a bounded INT8 scratch workspace for ineligible shapes;
