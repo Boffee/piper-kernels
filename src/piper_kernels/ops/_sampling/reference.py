@@ -19,6 +19,16 @@ _PHILOX_ROUND_B = 0xCD9E8D57
 _PHILOX_SCALE = 4.6566127342e-10
 _MASK32 = 0xFFFFFFFF
 
+_FLOAT_CONTROL_FIELDS = (
+    "temperature",
+    "top_p",
+    "min_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "repetition_penalty",
+)
+_INT_CONTROL_FIELDS = ("top_k", "seed", "pos")
+
 
 def _umul32_lo_hi(x: torch.Tensor, const: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute exact unsigned 32x32->64 multiply using overflow-free signed int64 halves."""
@@ -39,19 +49,15 @@ def philox4x32_10_uniforms(
     """Compute lanes 0 and 1 of Triton's Philox4x32-10 ``uint_to_uniform_float`` bit-for-bit."""
     s = seed.to(torch.int64)
     p = pos.to(torch.int64)
-    k0 = s & _MASK32
-    k1 = (s >> 32) & _MASK32
-    c0 = p & _MASK32
-    c1 = (p >> 32) & _MASK32
-    c2 = torch.zeros_like(c0)
-    c3 = torch.zeros_like(c0)
+    k0, k1 = s & _MASK32, (s >> 32) & _MASK32
+    c0, c1 = p & _MASK32, (p >> 32) & _MASK32
+    c2, c3 = torch.zeros_like(c0), torch.zeros_like(c0)
     for _ in range(10):
         lo0, hi0 = _umul32_lo_hi(c0, _PHILOX_ROUND_A)
         lo2, hi2 = _umul32_lo_hi(c2, _PHILOX_ROUND_B)
         c0 = (hi2 ^ c1 ^ k0) & _MASK32
         c2 = (hi0 ^ c3 ^ k1) & _MASK32
-        c1 = lo2
-        c3 = lo0
+        c1, c3 = lo2, lo0
         k0 = (k0 + _PHILOX_KEY_A) & _MASK32
         k1 = (k1 + _PHILOX_KEY_B) & _MASK32
 
@@ -63,39 +69,73 @@ def philox4x32_10_uniforms(
     return _to_uniform(c0), _to_uniform(c1)
 
 
-def _expand_control_float(
-    scalar: float, tensor: torch.Tensor | None, *, batch_size: int, device: torch.device
+def _expand_control(
+    scalar: float | int,
+    tensor: torch.Tensor | None,
+    *,
+    batch_size: int,
+    device: torch.device,
+    dtype: torch.dtype,
 ) -> torch.Tensor:
     if tensor is None:
-        return torch.full((batch_size,), float(scalar), device=device, dtype=torch.float32)
-    flat = tensor.reshape(-1).to(torch.float32)
+        return torch.full((batch_size,), scalar, device=device, dtype=dtype)
+    flat = tensor.reshape(-1).to(dtype)
     return flat.expand(batch_size) if flat.numel() == 1 else flat
 
 
-def _expand_control_int(
-    scalar: int, tensor: torch.Tensor | None, *, batch_size: int, device: torch.device
-) -> torch.Tensor:
-    if tensor is None:
-        return torch.full((batch_size,), int(scalar), device=device, dtype=torch.int64)
-    flat = tensor.reshape(-1).to(torch.int64)
-    return flat.expand(batch_size) if flat.numel() == 1 else flat
+def _expand_all_controls(
+    controls: ValidatedSamplingControls, *, batch_size: int, device: torch.device
+) -> dict[str, torch.Tensor]:
+    out = {
+        name: _expand_control(
+            float(getattr(controls, name)),
+            getattr(controls, f"{name}_tensor"),
+            batch_size=batch_size,
+            device=device,
+            dtype=torch.float32,
+        )
+        for name in _FLOAT_CONTROL_FIELDS
+    }
+    for name in _INT_CONTROL_FIELDS:
+        out[name] = _expand_control(
+            int(getattr(controls, name)),
+            getattr(controls, f"{name}_tensor"),
+            batch_size=batch_size,
+            device=device,
+            dtype=torch.int64,
+        )
+    return out
 
 
 def _unpack_bitmask_row(bitmask_row: torch.Tensor, vocab_size: int) -> torch.Tensor:
-    """Unpack a 1-D packed int32 bitmask row into a ``bool[vocab_size]`` tensor."""
     offs = torch.arange(vocab_size, device=bitmask_row.device, dtype=torch.int64)
     words = bitmask_row[offs >> 5].to(torch.int64)
     return ((words >> (offs & 31)) & 1) != 0
 
 
-def _resolve_row_seen_and_counts(
-    vocab_size: int,
-    device: torch.device,
+def _apply_row_mask_and_penalties(
+    row_logits: torch.Tensor,
     *,
+    bitmask_row: torch.Tensor | None,
     seen_row: torch.Tensor | None,
     counts_row: torch.Tensor | None,
     extra_draft_tokens: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    presence_penalty: float,
+    frequency_penalty: float,
+    repetition_penalty: float,
+) -> torch.Tensor:
+    """Apply optional grammar bitmask and read-only penalties to one FP32 vocab row."""
+    vocab_size = row_logits.shape[0]
+    device = row_logits.device
+    z = row_logits.to(torch.float32).clone()
+    if bitmask_row is not None:
+        z = torch.where(
+            _unpack_bitmask_row(bitmask_row, vocab_size), z, torch.full_like(z, -math.inf)
+        )
+
+    if presence_penalty == 0.0 and frequency_penalty == 0.0 and repetition_penalty == 1.0:
+        return z
+
     counts = (
         counts_row.to(torch.int32).clone()
         if counts_row is not None
@@ -116,40 +156,11 @@ def _resolve_row_seen_and_counts(
             if 0 <= dt < vocab_size:
                 seen[dt] = True
                 counts[dt] += 1
-    return seen, counts
 
-
-def _apply_row_mask_and_penalties(
-    row_logits: torch.Tensor,
-    *,
-    bitmask_row: torch.Tensor | None,
-    seen_row: torch.Tensor | None,
-    counts_row: torch.Tensor | None,
-    extra_draft_tokens: torch.Tensor | None,
-    presence_penalty: float,
-    frequency_penalty: float,
-    repetition_penalty: float,
-) -> torch.Tensor:
-    """Apply optional grammar bitmask and read-only penalties to one FP32 vocab row."""
-    vocab_size = row_logits.shape[0]
-    z = row_logits.to(torch.float32).clone()
-    if bitmask_row is not None:
-        allowed = _unpack_bitmask_row(bitmask_row, vocab_size)
-        z = torch.where(allowed, z, torch.full_like(z, -math.inf))
-
-    if presence_penalty == 0.0 and frequency_penalty == 0.0 and repetition_penalty == 1.0:
-        return z
-
-    seen, counts = _resolve_row_seen_and_counts(
-        vocab_size,
-        row_logits.device,
-        seen_row=seen_row,
-        counts_row=counts_row,
-        extra_draft_tokens=extra_draft_tokens,
-    )
     if repetition_penalty != 1.0:
-        penalized_rep = torch.where(z > 0.0, z / repetition_penalty, z * repetition_penalty)
-        z = torch.where(seen, penalized_rep, z)
+        z = torch.where(
+            seen, torch.where(z > 0.0, z / repetition_penalty, z * repetition_penalty), z
+        )
     if presence_penalty != 0.0:
         z = torch.where(seen, z - presence_penalty, z)
     if frequency_penalty != 0.0:
@@ -177,31 +188,27 @@ def _filter_row_distribution(
     argmax_id = int(sorted_ids[0].item())
 
     if temperature <= 0.0:
-        shifted_raw = penalized - sorted_vals[0]
-        exp_raw = torch.where(finite_mask, torch.exp(shifted_raw), torch.zeros_like(penalized))
+        exp_raw = torch.where(
+            finite_mask, torch.exp(penalized - sorted_vals[0]), torch.zeros_like(penalized)
+        )
         sum_raw = float(exp_raw.sum().item())
-        raw_prob = (1.0 / sum_raw) if sum_raw > 0.0 else 0.0
         probs = torch.zeros((vocab_size,), device=device, dtype=torch.float32)
         probs[argmax_id] = 1.0
-        return probs, argmax_id, raw_prob
+        return probs, argmax_id, (1.0 / sum_raw) if sum_raw > 0.0 else 0.0
 
     scaled = sorted_vals / temperature
+    idx = torch.arange(vocab_size, device=device, dtype=torch.int64)
     keep = scaled > -math.inf
     if 1 <= top_k < vocab_size:
-        idx = torch.arange(vocab_size, device=device, dtype=torch.int64)
         keep = keep & (idx < top_k)
 
     exp_k = torch.where(keep, torch.exp(scaled - scaled[0]), torch.zeros_like(scaled))
-    sum_k = exp_k.sum()
-    probs_sorted = exp_k / sum_k
+    probs_sorted = exp_k / exp_k.sum()
 
     if top_p < 1.0:
         cumsum_before = torch.cumsum(probs_sorted, dim=0) - probs_sorted
-        idx = torch.arange(vocab_size, device=device, dtype=torch.int64)
         keep = keep & ((cumsum_before < top_p) | (idx == 0))
-
     if min_p > 0.0:
-        idx = torch.arange(vocab_size, device=device, dtype=torch.int64)
         keep = keep & ((probs_sorted >= min_p * probs_sorted[0]) | (idx == 0))
 
     surviving = torch.where(keep, probs_sorted, torch.zeros_like(probs_sorted))
@@ -218,13 +225,13 @@ def _sample_cdf_ascending(probs: torch.Tensor, uniform: float) -> tuple[int, flo
     if not bool(pos_mask.any()):
         return 0, 0.0
     total = float(probs.sum().item())
-    target = uniform * total
     cdf = torch.cumsum(probs, dim=0)
-    matches = torch.nonzero(cdf > target, as_tuple=False)
-    if matches.numel() > 0:
-        tok = int(matches[0].item())
-    else:
-        tok = int(torch.nonzero(pos_mask, as_tuple=False)[-1].item())
+    matches = torch.nonzero(cdf > uniform * total, as_tuple=False)
+    tok = (
+        int(matches[0].item())
+        if matches.numel() > 0
+        else int(torch.nonzero(pos_mask, as_tuple=False)[-1].item())
+    )
     return tok, float((probs[tok] / total).item())
 
 
@@ -244,52 +251,6 @@ def _resolve_state_rows(
         None if seen_mask is None else seen_mask[slot],
         None if token_counts is None else token_counts[slot],
     )
-
-
-def _expand_all_controls(
-    controls: ValidatedSamplingControls, *, batch_size: int, device: torch.device
-) -> dict[str, torch.Tensor]:
-    return {
-        "temperature": _expand_control_float(
-            controls.temperature,
-            controls.temperature_tensor,
-            batch_size=batch_size,
-            device=device,
-        ),
-        "top_k": _expand_control_int(
-            controls.top_k, controls.top_k_tensor, batch_size=batch_size, device=device
-        ),
-        "top_p": _expand_control_float(
-            controls.top_p, controls.top_p_tensor, batch_size=batch_size, device=device
-        ),
-        "min_p": _expand_control_float(
-            controls.min_p, controls.min_p_tensor, batch_size=batch_size, device=device
-        ),
-        "presence_penalty": _expand_control_float(
-            controls.presence_penalty,
-            controls.presence_penalty_tensor,
-            batch_size=batch_size,
-            device=device,
-        ),
-        "frequency_penalty": _expand_control_float(
-            controls.frequency_penalty,
-            controls.frequency_penalty_tensor,
-            batch_size=batch_size,
-            device=device,
-        ),
-        "repetition_penalty": _expand_control_float(
-            controls.repetition_penalty,
-            controls.repetition_penalty_tensor,
-            batch_size=batch_size,
-            device=device,
-        ),
-        "seed": _expand_control_int(
-            controls.seed, controls.seed_tensor, batch_size=batch_size, device=device
-        ),
-        "pos": _expand_control_int(
-            controls.pos, controls.pos_tensor, batch_size=batch_size, device=device
-        ),
-    }
 
 
 def top_k_top_p_sample_reference(  # noqa: PLR0913
@@ -334,9 +295,9 @@ def top_k_top_p_sample_reference(  # noqa: PLR0913
     device = logits.device
     if batch_size == 0:
         ids = torch.empty(leading, device=device, dtype=torch.int64)
-        if return_probs:
-            return ids, torch.empty(leading, device=device, dtype=torch.float32)
-        return ids
+        return (
+            (ids, torch.empty(leading, device=device, dtype=torch.float32)) if return_probs else ids
+        )
 
     flat_logits = logits.reshape(batch_size, vocab_size)
     flat_bitmask = None if token_bitmask is None else token_bitmask.reshape(batch_size, -1)
@@ -368,53 +329,33 @@ def top_k_top_p_sample_reference(  # noqa: PLR0913
             min_p=float(c["min_p"][b].item()),
         )
         if temp_b <= 0.0:
-            out_ids[b] = argmax_id
-            out_probs[b] = raw_prob
+            out_ids[b], out_probs[b] = argmax_id, raw_prob
         else:
-            tok, prob = _sample_cdf_ascending(probs, float(u_sample[b].item()))
-            out_ids[b] = tok
-            out_probs[b] = prob
+            out_ids[b], out_probs[b] = _sample_cdf_ascending(probs, float(u_sample[b].item()))
 
     out_ids = out_ids.reshape(leading)
-    if return_probs:
-        return out_ids, out_probs.reshape(leading)
-    return out_ids
+    return (out_ids, out_probs.reshape(leading)) if return_probs else out_ids
 
 
-def _sample_verify_emitted_token(  # noqa: PLR0913
+def _sample_verify_replacement(
     *,
-    accepted: int,
-    seq_len: int,
-    temp_b: float,
-    u_samp: float,
-    rejected_probs: torch.Tensor | None,
-    rejected_argmax: int,
-    bonus_probs: torch.Tensor | None,
-    bonus_argmax: int,
+    rej_probs: torch.Tensor,
     draft_tokens_row: torch.Tensor,
     draft_probs_row: torch.Tensor | None,
+    accepted: int,
     vocab_size: int,
+    u_samp: float,
 ) -> int:
-    if accepted == seq_len:
-        if temp_b <= 0.0:
-            return bonus_argmax
-        assert bonus_probs is not None
-        emitted, _ = _sample_cdf_ascending(bonus_probs, u_samp)
-        return emitted
-    if temp_b <= 0.0:
-        return rejected_argmax
-    assert rejected_probs is not None
     if draft_probs_row is None:
-        residual = rejected_probs.clone()
+        residual = rej_probs.clone()
         dt_rej = int(draft_tokens_row[accepted].item())
         if 0 <= dt_rej < vocab_size:
             residual[dt_rej] = 0.0
     else:
         q_row = draft_probs_row[accepted].to(torch.float32).clamp_min(0.0)
-        residual = (rejected_probs - q_row).clamp_min(0.0)
-    dist = residual if float(residual.sum().item()) > 0.0 else rejected_probs
-    emitted, _ = _sample_cdf_ascending(dist, u_samp)
-    return emitted
+        residual = (rej_probs - q_row).clamp_min(0.0)
+    dist = residual if float(residual.sum().item()) > 0.0 else rej_probs
+    return _sample_cdf_ascending(dist, u_samp)[0]
 
 
 def _verify_single_sequence(  # noqa: PLR0913
@@ -438,12 +379,6 @@ def _verify_single_sequence(  # noqa: PLR0913
         b, seen_mask=seen_mask, token_counts=token_counts, state_indices=state_indices
     )
     temp_b = float(c["temperature"][b].item())
-    topk_b = int(c["top_k"][b].item())
-    topp_b = float(c["top_p"][b].item())
-    minp_b = float(c["min_p"][b].item())
-    pres_b = float(c["presence_penalty"][b].item())
-    freq_b = float(c["frequency_penalty"][b].item())
-    rep_b = float(c["repetition_penalty"][b].item())
     seed_b = c["seed"][b : b + 1]
     pos_b = int(c["pos"][b].item())
     row_base = 0 if logit_offsets is None else int(logit_offsets[b].item())
@@ -461,18 +396,22 @@ def _verify_single_sequence(  # noqa: PLR0913
             seen_row=seen_row,
             counts_row=counts_row,
             extra_draft_tokens=draft_tokens[b, :step_j],
-            presence_penalty=pres_b,
-            frequency_penalty=freq_b,
-            repetition_penalty=rep_b,
+            presence_penalty=float(c["presence_penalty"][b].item()),
+            frequency_penalty=float(c["frequency_penalty"][b].item()),
+            repetition_penalty=float(c["repetition_penalty"][b].item()),
         )
         probs, argmax_id, _ = _filter_row_distribution(
-            penalized, temperature=temp_b, top_k=topk_b, top_p=topp_b, min_p=minp_b
+            penalized,
+            temperature=temp_b,
+            top_k=int(c["top_k"][b].item()),
+            top_p=float(c["top_p"][b].item()),
+            min_p=float(c["min_p"][b].item()),
         )
         return probs, argmax_id
 
     accepted = seq_len
-    rejected_probs: torch.Tensor | None = None
-    rejected_argmax = 0
+    rej_probs: torch.Tensor | None = None
+    rej_argmax = 0
     for j in range(seq_len):
         p_j, argmax_j = _row_dist(j)
         dt_j = int(draft_tokens[b, j].item())
@@ -494,28 +433,29 @@ def _verify_single_sequence(  # noqa: PLR0913
         if ok:
             output_row[j] = dt_j
         else:
-            accepted = j
-            rejected_probs = p_j
-            rejected_argmax = argmax_j
+            accepted, rej_probs, rej_argmax = j, p_j, argmax_j
             break
 
     u_samp_t, _ = philox4x32_10_uniforms(
         seed_b, torch.tensor([pos_b + accepted], device=device, dtype=torch.int64)
     )
-    bonus_probs, bonus_argmax = _row_dist(seq_len) if accepted == seq_len else (None, 0)
-    emitted = _sample_verify_emitted_token(
-        accepted=accepted,
-        seq_len=seq_len,
-        temp_b=temp_b,
-        u_samp=float(u_samp_t[0].item()),
-        rejected_probs=rejected_probs,
-        rejected_argmax=rejected_argmax,
-        bonus_probs=bonus_probs,
-        bonus_argmax=bonus_argmax,
-        draft_tokens_row=draft_tokens[b],
-        draft_probs_row=None if draft_probs is None else draft_probs[b],
-        vocab_size=vocab_size,
-    )
+    u_samp = float(u_samp_t[0].item())
+    if accepted == seq_len:
+        bonus_probs, bonus_argmax = _row_dist(seq_len)
+        emitted = bonus_argmax if temp_b <= 0.0 else _sample_cdf_ascending(bonus_probs, u_samp)[0]
+    elif temp_b <= 0.0:
+        emitted = rej_argmax
+    else:
+        assert rej_probs is not None
+        emitted = _sample_verify_replacement(
+            rej_probs=rej_probs,
+            draft_tokens_row=draft_tokens[b],
+            draft_probs_row=None if draft_probs is None else draft_probs[b],
+            accepted=accepted,
+            vocab_size=vocab_size,
+            u_samp=u_samp,
+        )
+
     output_row[accepted] = emitted
     return accepted, emitted
 
@@ -589,8 +529,7 @@ def speculative_verify_reference(  # noqa: PLR0913
             c=c,
             output_row=output_tokens[b],
         )
-        num_accepted[b] = accepted
-        next_token[b] = emitted
+        num_accepted[b], next_token[b] = accepted, emitted
     return output_tokens, num_accepted, next_token
 
 

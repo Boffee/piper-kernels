@@ -211,9 +211,9 @@ def test_gpu_sample_fast_path_parity_and_launches(dtype: torch.dtype, vocab_size
     )
     assert torch.equal(tok_g, ref_tok_g)
     torch.testing.assert_close(prob_g, ref_prob_g, atol=1e-5, rtol=1e-5)
-    assert "_sample_stage1_stats_kernel" in launches_g
-    assert "_sample_stage1_reduce_kernel" in launches_g
-    assert "_sample_stage2_hist_kernel" not in launches_g
+    assert "_vocab_stage1_stats_kernel" in launches_g
+    assert "_vocab_stage1_reduce_kernel" in launches_g
+    assert "_vocab_stage2_hist_kernel" not in launches_g
     assert "_sample_stage5_fallback_kernel" not in launches_g
 
     # Bounded top_k = 20 + top_p = 0.8 + min_p = 0.05: 2 launches only, bit-exact token parity.
@@ -240,7 +240,7 @@ def test_gpu_sample_fast_path_parity_and_launches(dtype: torch.dtype, vocab_size
     )
     assert torch.equal(tok_s, ref_tok_s)
     torch.testing.assert_close(prob_s, ref_prob_s, atol=1e-5, rtol=1e-5)
-    assert "_sample_stage4_sample256_kernel" in launches_s
+    assert "_vocab_stage4_top64_kernel" in launches_s
     assert torch.equal(logits, logits_orig)
 
 

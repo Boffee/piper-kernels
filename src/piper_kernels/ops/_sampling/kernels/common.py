@@ -58,19 +58,23 @@ def _unpack_topk_keys(keys):
 
 
 @triton.jit
-def _load_ctrl_f32(ptr, row, default_val, has_tensor: tl.constexpr, is_scalar: tl.constexpr):
-    if has_tensor:
-        offset = tl.cast(0, tl.int64) if is_scalar else row.to(tl.int64)
+def _load_ctrl_f32(ptr, row, default_val, mode: tl.constexpr):
+    """Load a float32 control: ``mode=-1`` scalar default, ``0`` broadcast tensor, ``1`` per-row."""
+    if mode < 0:
+        return tl.cast(default_val, tl.float32)
+    else:
+        offset = tl.cast(0, tl.int64) if mode == 0 else row.to(tl.int64)
         return tl.load(ptr + offset).to(tl.float32)
-    return tl.cast(default_val, tl.float32)
 
 
 @triton.jit
-def _load_ctrl_i64(ptr, row, default_val, has_tensor: tl.constexpr, is_scalar: tl.constexpr):
-    if has_tensor:
-        offset = tl.cast(0, tl.int64) if is_scalar else row.to(tl.int64)
+def _load_ctrl_i64(ptr, row, default_val, mode: tl.constexpr):
+    """Load an int64 control: ``mode=-1`` scalar default, ``0`` broadcast tensor, ``1`` per-row."""
+    if mode < 0:
+        return tl.cast(default_val, tl.int64)
+    else:
+        offset = tl.cast(0, tl.int64) if mode == 0 else row.to(tl.int64)
         return tl.load(ptr + offset).to(tl.int64)
-    return tl.cast(default_val, tl.int64)
 
 
 @triton.jit
@@ -78,6 +82,97 @@ def _philox_uniform_lanes(seed_i64, pos_i64):
     """Return ``(u_sample, u_accept)`` from Philox4x32-10 lanes 0 and 1."""
     r0, r1, _, _ = tl.randint4x(seed_i64.to(tl.uint64), pos_i64.to(tl.uint64))
     return tl.random.uint_to_uniform_float(r0), tl.random.uint_to_uniform_float(r1)
+
+
+@triton.jit
+def _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len: tl.constexpr):
+    """Resolve per-sequence draft length clamped to ``num_draft``."""
+    if has_valid_len:
+        vl = tl.load(valid_len_ptr + b_i64).to(tl.int32)
+        return tl.minimum(vl, num_draft)
+    return num_draft
+
+
+@triton.jit
+def _resolve_step_context(
+    logits_ptr,
+    draft_tokens_ptr,
+    logit_offsets_ptr,
+    bitmask_ptr,
+    state_ptr,
+    state_indices_ptr,
+    temp_ptr,
+    pres_ptr,
+    freq_ptr,
+    rep_ptr,
+    b,
+    j_i64,
+    stride_tl_b,
+    stride_tl_k,
+    stride_dt_b,
+    stride_bm_b,
+    stride_bm_k,
+    stride_state_row,
+    temp_default,
+    pres_default,
+    freq_default,
+    rep_default,
+    is_verify: tl.constexpr,
+    is_ragged: tl.constexpr,
+    has_bitmask: tl.constexpr,
+    penalty_state_mode: tl.constexpr,
+    has_state_indices: tl.constexpr,
+    temp_mode: tl.constexpr,
+    pres_mode: tl.constexpr,
+    freq_mode: tl.constexpr,
+    rep_mode: tl.constexpr,
+):
+    """Resolve row pointers and per-sequence temperature/penalty controls once per CTA."""
+    b_i64 = b.to(tl.int64)
+    temp = _load_ctrl_f32(temp_ptr, b, temp_default, temp_mode)
+    eff_t = tl.where(temp > 0.0, temp, 1.0)
+    pres_pen = _load_ctrl_f32(pres_ptr, b, pres_default, pres_mode)
+    freq_pen = _load_ctrl_f32(freq_ptr, b, freq_default, freq_mode)
+    rep_pen = _load_ctrl_f32(rep_ptr, b, rep_default, rep_mode)
+
+    if is_verify:
+        if is_ragged:
+            row_idx = tl.load(logit_offsets_ptr + b_i64).to(tl.int64) + j_i64
+            logits_row_ptr = logits_ptr + row_idx * stride_tl_k
+            bitmask_row_ptr = bitmask_ptr + row_idx * stride_bm_k if has_bitmask else logits_row_ptr
+        else:
+            logits_row_ptr = logits_ptr + b_i64 * stride_tl_b + j_i64 * stride_tl_k
+            bitmask_row_ptr = (
+                bitmask_ptr + b_i64 * stride_bm_b + j_i64 * stride_bm_k
+                if has_bitmask
+                else logits_row_ptr
+            )
+        draft_row_ptr = draft_tokens_ptr + b_i64 * stride_dt_b
+    else:
+        logits_row_ptr = logits_ptr + b_i64 * stride_tl_b
+        bitmask_row_ptr = bitmask_ptr + b_i64 * stride_bm_b if has_bitmask else logits_row_ptr
+        draft_row_ptr = logits_row_ptr
+
+    if penalty_state_mode != 0:
+        slot = tl.load(state_indices_ptr + b_i64).to(tl.int64) if has_state_indices else b_i64
+        slot_active = slot >= 0
+        safe_slot = tl.where(slot >= 0, slot, 0)
+        state_row_ptr = state_ptr + safe_slot * stride_state_row
+    else:
+        slot_active = False
+        state_row_ptr = logits_row_ptr
+
+    return (
+        logits_row_ptr,
+        bitmask_row_ptr,
+        state_row_ptr,
+        draft_row_ptr,
+        slot_active,
+        eff_t,
+        pres_pen,
+        freq_pen,
+        rep_pen,
+    )
 
 
 @triton.jit
@@ -448,6 +543,71 @@ def _stage3_tile_keep_mask(
 
 
 @triton.jit
+def _load_fallback_weight_tile(
+    logits_row_ptr,
+    bitmask_row_ptr,
+    state_row_ptr,
+    draft_row_ptr,
+    offs,
+    valid,
+    slot_active,
+    step_j,
+    pres_pen,
+    freq_pen,
+    rep_pen,
+    eff_t,
+    g_max,
+    top1_id,
+    top_p,
+    min_p,
+    tau_k_u,
+    tie_quota_k,
+    tau_p_u,
+    mass_gt_p,
+    p_tau_p,
+    eq_k_seen,
+    eq_p_seen,
+    has_bitmask: tl.constexpr,
+    penalty_state_mode: tl.constexpr,
+    has_intra_round: tl.constexpr,
+):
+    """Load one penalized vocab tile and apply exact binary-search survivor masking."""
+    z = _load_penalized_scaled_tile(
+        logits_row_ptr,
+        bitmask_row_ptr,
+        state_row_ptr,
+        draft_row_ptr,
+        offs,
+        valid,
+        slot_active,
+        step_j,
+        pres_pen,
+        freq_pen,
+        rep_pen,
+        eff_t,
+        has_bitmask=has_bitmask,
+        penalty_state_mode=penalty_state_mode,
+        has_intra_round=has_intra_round,
+    )
+    return _stage3_tile_keep_mask(
+        z,
+        offs,
+        valid,
+        g_max,
+        top1_id,
+        top_p,
+        min_p,
+        tau_k_u,
+        tie_quota_k,
+        tau_p_u,
+        mass_gt_p,
+        p_tau_p,
+        eq_k_seen,
+        eq_p_seen,
+    )
+
+
+@triton.jit
 def _gap_to_hist_bin(d):
     """Map non-negative gap ``gmax - z`` to 64 bins: 48x0.125 nats + 15x1.0 nat + overflow."""
     b_fine = (d * 8.0).to(tl.int32)
@@ -501,9 +661,12 @@ __all__ = [
     "_gap_to_hist_bin",
     "_load_ctrl_f32",
     "_load_ctrl_i64",
+    "_load_fallback_weight_tile",
     "_load_penalized_scaled_tile",
     "_pack_topk_keys",
     "_philox_uniform_lanes",
+    "_resolve_seq_len",
+    "_resolve_step_context",
     "_sample_top64_ascending",
     "_select_compact_tau",
     "_sortable_u32_to_f32",
