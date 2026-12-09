@@ -15,13 +15,13 @@ from triton.experimental.gluon import language as gl
 from piper_kernels._triton.runtime import device_context, device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._pool import (
+from ..contracts import (
     TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
     TRELLIS_KV_CODE_HASH_MULTIPLIER,
     TRELLIS_KV_INV_CODE_SCALE,
     TRELLIS_KV_STATE_BITS,
+    EncoderPlan,
 )
-from ..driver import EncoderPlan
 from .isa import (
     dp4a_fix8_rnd,
     lds_f16_to_f32_if,

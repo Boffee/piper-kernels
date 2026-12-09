@@ -26,8 +26,8 @@ from piper_kernels.weights.trellis._amd.gluon_w8a8 import (
     gluon_w8a8_tile_matmul,
 )
 
-from .._policy import GluonW8A8Launch
 from .._splitk_reduce import launch_w8a8_splitk_reduce
+from ..contracts import GluonW8A8Launch
 from .policy import Rdna4GluonW8A8Schedule
 
 

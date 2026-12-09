@@ -8,8 +8,7 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.runtime import device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._pool import TRELLIS_KV_STATE_BITS
-from ..driver import AttentionPlan, SparseUnionHashConfig
+from ..contracts import TRELLIS_KV_STATE_BITS, AttentionPlan, SparseUnionHashConfig
 from .decode_kernel import _trellis_decode_m0_rdna4_kernel
 from .policy import select_decode_schedule, select_split_k
 from .prefill_kernel import _trellis_prefill_m1_rdna4_kernel

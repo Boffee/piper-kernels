@@ -29,8 +29,8 @@ from piper_kernels.weights.trellis._nvidia.isa import (
     gluon_decode_row_bounds,
 )
 
-from .._policy import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvSlots
 from .._splitk_reduce import launch_w8a8_splitk_reduce
+from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvSlots
 from .policy import NvidiaW8A8GemvSchedule
 
 

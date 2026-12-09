@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from piper_kernels.attention._validation import validate_attention_sinks
 
-if TYPE_CHECKING:
-    from ._nvidia.policy import PiperAttentionExecutionPlan
-
-type WindowMode = Literal["none", "causal", "windowed"]
+from .contracts import PiperAttentionExecutionPlan, WindowMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,11 +57,6 @@ class PreparedAttention:
     context: PreparedContext
     query: PreparedQuery
     output: torch.Tensor
-
-
-def resolve_window_mode(is_causal: bool, window_mode: WindowMode | None) -> WindowMode:
-    """Return explicit ``window_mode`` or infer ``'causal'``/``'none'`` from ``is_causal``."""
-    return ("causal" if is_causal else "none") if window_mode is None else window_mode
 
 
 def normalize_window_bounds(

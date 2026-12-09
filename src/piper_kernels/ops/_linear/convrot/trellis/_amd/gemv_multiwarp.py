@@ -48,7 +48,7 @@ from piper_kernels.weights.trellis._amd.b64 import (
 )
 from piper_kernels.weights.trellis._amd.gemv_int8 import gluon_step_bits_v2_2
 
-from .._policy import MAX_MULTI_GEMV_PROJS, GluonW8A8Launch, TrellisMultiGemvSlots
+from ..contracts import MAX_MULTI_GEMV_PROJS, GluonW8A8Launch, TrellisMultiGemvSlots
 from .policy import Rdna4MultiWarpGemvSchedule
 
 

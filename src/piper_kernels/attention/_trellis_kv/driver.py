@@ -6,9 +6,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 import triton
@@ -18,11 +16,20 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8.triton import rotate_quantize_input
 
+from ._amd import policy as _amd_policy
+from ._nvidia import policy as _nvidia_policy
 from ._overlap import _SymInt
 from ._pool import (
     TRELLIS_KV_SPARSE_BLOCK_TOKENS,
     supports_nvidia_trellis_kv,
     supports_rdna4_trellis_kv,
+)
+from .contracts import (
+    AttentionPlan,
+    AttentionPlanner,
+    EncoderPlan,
+    EncoderPlanner,
+    SparseUnionHashConfig,
 )
 from .triton import (
     TRELLIS_KV_CSCALE,
@@ -60,46 +67,6 @@ def _stride_if(tensor: torch.Tensor | None, dim: int, active: bool) -> int:
     return tensor.stride(dim) if (tensor is not None and active) else 0
 
 
-@dataclass(frozen=True, slots=True)
-class EncoderPlan:
-    """Backend-specific Viterbi tuning and fused encoder launcher."""
-
-    rht_num_warps: int
-    run_fused: Callable[..., None]
-
-
-@dataclass(frozen=True, slots=True)
-class SparseUnionHashConfig:
-    """Optional backend-specific LDS/SMEM hash-table sparse block union kernel config."""
-
-    kernel: Any
-    max_ucap: int
-    max_dups: int
-    kwargs: dict[str, object] | Callable[[int], dict[str, object]]
-
-
-@dataclass(frozen=True, slots=True)
-class AttentionPlan:
-    """Backend-specific decode/prefill schedule, Split-KV policy, and frozen kernel config."""
-
-    block_m: int
-    tile_tokens: int
-    select_split_k: Callable[[int, int, int], int]
-    tail_block_m: int
-    tail_block_n: int
-    tail_target_ctas: int
-    tail_num_warps: int
-    tail_num_stages: int
-    frozen_kernel: Any
-    frozen_kwargs: dict[str, object]
-    sparse_union_hash: SparseUnionHashConfig | None = None
-    reduce_block_s32_warps: int = 4
-    reduce_stage1_max_rows: int = 0
-    supports_decode_pdl: bool = False
-    fused_tail_max_cap_m1: int = 16
-    reduce_last_cta_max_tokens: int = 0
-
-
 def _select_reduce_config(
     has_frozen: bool,
     eff_split_k: int,
@@ -115,10 +82,6 @@ def _select_reduce_config(
     if eff_split_k > 8:
         return 16, block_s32_warps
     return 8, 4 if use_fused_convrot else 2
-
-
-EncoderPlanner = Callable[[torch.device, int], EncoderPlan]
-AttentionPlanner = Callable[[torch.device, int, int, int | None], AttentionPlan]
 
 
 def _resolve_encoder_planner(device: torch.device) -> EncoderPlanner:
@@ -160,9 +123,9 @@ def _select_sparse_union_schedule(
 ) -> tuple[int, int, int] | None:
     """Resolve ``(group_q, block_m, max_union_ratio)`` via the active backend's policy."""
     if supports_nvidia_trellis_kv(device):
-        from ._nvidia.policy import select_sparse_union_schedule  # noqa: PLC0415
+        select_sparse_union_schedule = _nvidia_policy.select_sparse_union_schedule
     elif supports_rdna4_trellis_kv(device):
-        from ._amd.policy import select_sparse_union_schedule  # noqa: PLC0415
+        select_sparse_union_schedule = _amd_policy.select_sparse_union_schedule
     else:
         return None
     return select_sparse_union_schedule(
