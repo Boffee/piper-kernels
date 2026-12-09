@@ -540,6 +540,31 @@ def test_trellis_kv_nvidia_decode_zero_spills(
             assert "mbarrier.try_wait." in compiled.asm["ptx"]
 
 
+_FUSED_TAIL_NVIDIA_SIG: dict[str, str] = {
+    "q_ptr": "*bf16",
+    "tk_ptr": "*bf16",
+    "tv_ptr": "*bf16",
+    "tail_len_ptr": "*i32",
+    "tail_mask_ptr": "*i32",
+    "q_sb": "i64",
+    "q_sh": "i64",
+    "q_ss": "i64",
+    "tk_sb": "i64",
+    "tk_sh": "i64",
+    "tk_st": "i64",
+    "tv_sb": "i64",
+    "tv_sh": "i64",
+    "tv_st": "i64",
+    "tm_sb": "i64",
+    "tm_sh": "i64",
+    "tm_sq": "i64",
+    "tail_cap": "i32",
+    "sm_scale": "fp32",
+    "tail_left": "i64",
+    "tail_right": "i64",
+}
+
+
 @pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_dim: int) -> None:
@@ -746,16 +771,31 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
         "gate_sh": "i64",
         "gate_sd": "i64",
         "grp_amax_ptr": "*fp32",
+        **_FUSED_TAIL_NVIDIA_SIG,
     }
     reduce_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(7)}
-    for frozen_per_query, m_pad_per_q, frozen_group_q, frozen_flat, block_s, nw, has_gate in (
-        (False, 1, 1, False, 4, 1, False),
-        (False, 1, 1, True, 4, 1, True),
-        (False, 1, 1, False, 32, 4, True),
-        (False, 1, 1, True, 8, 2, False),
-        (False, 1, 1, True, 16, 4, True),
-        (True, 16, 1, False, 32, 4, False),
-        (True, 64, 8, False, 32, 4, True),
+    for (
+        frozen_per_query,
+        m_pad_per_q,
+        frozen_group_q,
+        frozen_flat,
+        block_s,
+        nw,
+        has_gate,
+        fused_tail,
+        has_frozen,
+    ) in (
+        (False, 1, 1, False, 4, 1, False, False, True),
+        (False, 1, 1, True, 4, 1, True, False, True),
+        (False, 1, 1, False, 4, 1, True, True, True),
+        (False, 1, 1, False, 4, 1, True, True, False),
+        (False, 1, 1, False, 32, 4, True, False, True),
+        (False, 1, 1, False, 32, 4, True, True, True),
+        (False, 1, 1, True, 8, 2, False, False, True),
+        (False, 1, 1, True, 8, 2, True, True, True),
+        (False, 1, 1, True, 16, 4, True, True, True),
+        (True, 16, 1, False, 32, 4, False, False, True),
+        (True, 64, 8, False, 32, 4, True, True, True),
     ):
         compiled, spills = compile_with_spill_stores(
             ASTSource(
@@ -765,7 +805,7 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
                     "GQA": 4,
                     "PACK_GQA": True,
                     "D": head_dim,
-                    "HAS_FROZEN": True,
+                    "HAS_FROZEN": has_frozen,
                     "HAS_TAIL": True,
                     "HAS_SINKS": True,
                     "BLOCK_S": block_s,
@@ -781,6 +821,12 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
                     "PDL_WAIT": frozen_flat and pdl,
                     "PDL_LAUNCH_DEPENDENTS": False,
                     "PDL_MAX_GRID_X": 0,
+                    "FUSED_TAIL": fused_tail,
+                    "HAS_TAIL_LEFT": fused_tail,
+                    "HAS_TAIL_RIGHT": fused_tail,
+                    "SPARSE_TAIL": fused_tail,
+                    "SPARSE_PER_HEAD": fused_tail,
+                    "SPARSE_PER_QUERY": fused_tail,
                 },
                 attrs=reduce_attrs,
             ),
@@ -792,12 +838,14 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
 
     # Parallel per-head ConvRot H4 modes inside _split_kv_reduce_unrotate_kernel.
     reduce_h4_sig = {**reduce_sig, "final_out_ptr": "*fp32"}
-    for gs, write_amax, frozen_flat in (
-        (16, True, False),
-        (64, True, False),
-        (min(256, head_dim), True, False),
-        (min(256, head_dim), True, True),
-        (min(256, head_dim), False, False),
+    for gs, write_amax, frozen_flat, fused_tail in (
+        (16, True, False, False),
+        (64, True, False, False),
+        (min(256, head_dim), True, False, False),
+        (min(256, head_dim), True, True, False),
+        (min(256, head_dim), False, False, False),
+        (min(256, head_dim), True, False, True),
+        (min(256, head_dim), True, True, True),
     ):
         compiled_h4, spills_h4 = compile_with_spill_stores(
             ASTSource(
@@ -823,6 +871,12 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
                     "PDL_WAIT": frozen_flat and pdl,
                     "PDL_LAUNCH_DEPENDENTS": pdl,
                     "PDL_MAX_GRID_X": 128,
+                    "FUSED_TAIL": fused_tail,
+                    "HAS_TAIL_LEFT": fused_tail,
+                    "HAS_TAIL_RIGHT": fused_tail,
+                    "SPARSE_TAIL": fused_tail,
+                    "SPARSE_PER_HEAD": fused_tail,
+                    "SPARSE_PER_QUERY": fused_tail,
                 },
                 attrs=reduce_attrs,
             ),
@@ -931,14 +985,17 @@ def test_trellis_kv_nvidia_convrot_quantize_zero_spills(architecture: int, head_
         "split_k": "i32",
         "M_pad_tail": "i32",
         "tail_split_k": "i32",
+        **_FUSED_TAIL_NVIDIA_SIG,
     }
     convrot_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(10)}
-    for gs, static_scale, frozen_flat in (
-        (16, False, False),
-        (64, False, False),
-        (256, False, False),
-        (256, False, True),
-        (256, True, False),
+    for gs, static_scale, frozen_flat, fused_tail in (
+        (16, False, False, False),
+        (64, False, False, False),
+        (256, False, False, False),
+        (256, False, True, False),
+        (256, True, False, False),
+        (256, False, False, True),
+        (256, False, True, True),
     ):
         compiled_c, spills_c = compile_with_spill_stores(
             ASTSource(
@@ -964,6 +1021,12 @@ def test_trellis_kv_nvidia_convrot_quantize_zero_spills(architecture: int, head_
                     "ACCEL_BACKEND": "cuda",
                     "RECIP_SCALE": False,
                     "PDL_LAUNCH_DEPENDENTS": pdl,
+                    "FUSED_TAIL": fused_tail,
+                    "HAS_TAIL_LEFT": fused_tail,
+                    "HAS_TAIL_RIGHT": fused_tail,
+                    "SPARSE_TAIL": fused_tail,
+                    "SPARSE_PER_HEAD": fused_tail,
+                    "SPARSE_PER_QUERY": fused_tail,
                 },
                 attrs=convrot_attrs,
             ),

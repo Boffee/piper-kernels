@@ -38,6 +38,10 @@ from .triton import (
     scale_mult_for_bpw,
 )
 
+_FUSED_SMALL_TAIL_MAX_CAP_M1 = 64
+_FUSED_SMALL_TAIL_MAX_CAP_MULTI_Q = 16
+_FUSED_SMALL_TAIL_MAX_SEQ_Q = 8
+
 
 @dataclass(frozen=True, slots=True)
 class _SparseRouteBuffers:
@@ -540,6 +544,14 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
     has_tail = (
         tail_key is not None and tail_value is not None and tail_len is not None and tail_cap > 0
     )
+    use_fused_small_tail = has_tail and (
+        (seq_q == 1 and tail_cap <= _FUSED_SMALL_TAIL_MAX_CAP_M1)
+        or (
+            1 < seq_q <= _FUSED_SMALL_TAIL_MAX_SEQ_Q
+            and tail_cap <= _FUSED_SMALL_TAIL_MAX_CAP_MULTI_Q
+        )
+    )
+    launch_separate_tail = has_tail and (not use_fused_small_tail)
     has_sinks = sinks is not None
 
     if not has_frozen and not has_tail:
@@ -863,7 +875,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 pdl_frozen_kwargs: dict[str, object] = (
                     {
                         "PDL_WAIT": True,
-                        "PDL_LAUNCH_DEPENDENTS": has_tail,
+                        "PDL_LAUNCH_DEPENDENTS": launch_separate_tail,
                         "launch_pdl": True,
                     }
                     if (use_decode_pdl and not is_fb)
@@ -943,7 +955,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
         tail_out = final_out
         tail_lse = final_lse
 
-        if has_tail:
+        if launch_separate_tail:
             assert tail_key is not None
             assert tail_value is not None
             assert tail_len is not None
@@ -1078,6 +1090,41 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             reduce_split_k = num_chunks
             reduce_frozen_flat = True
 
+        fused_tail_kwargs: dict[str, object] = {}
+        if use_fused_small_tail:
+            assert tail_key is not None
+            assert tail_value is not None
+            assert tail_len is not None
+            fused_tail_kwargs = {
+                "q_ptr": query,
+                "tk_ptr": tail_key,
+                "tv_ptr": tail_value,
+                "tail_len_ptr": tail_len,
+                "tail_mask_ptr": tail_mask_arg if use_sparse_tail_mask else None,
+                "q_sb": _stride_if(query, 0, batch > 1),
+                "q_sh": _stride_if(query, 2, q_heads > 1),
+                "q_ss": _stride_if(query, 1, seq_q > 1),
+                "tk_sb": _stride_if(tail_key, 0, batch > 1),
+                "tk_sh": _stride_if(tail_key, 2, kv_heads > 1),
+                "tk_st": _stride_if(tail_key, 1, tail_cap > 1),
+                "tv_sb": _stride_if(tail_value, 0, batch > 1),
+                "tv_sh": _stride_if(tail_value, 2, kv_heads > 1),
+                "tv_st": _stride_if(tail_value, 1, tail_cap > 1),
+                "tm_sb": tm_sb,
+                "tm_sh": tm_sh,
+                "tm_sq": tm_sq,
+                "tail_cap": tail_cap,
+                "sm_scale": scale,
+                "tail_left": tail_left,
+                "tail_right": tail_right,
+                "FUSED_TAIL": True,
+                "HAS_TAIL_LEFT": tail_left >= 0,
+                "HAS_TAIL_RIGHT": tail_right >= 0,
+                "SPARSE_TAIL": use_sparse_tail_mask,
+                "SPARSE_PER_HEAD": tail_mask_per_head,
+                "SPARSE_PER_QUERY": tail_mask_per_query,
+            }
+
         if use_amd_single_cta_convrot:
             block_elems = max(256, triton.next_power_of_2(in_features))
             _, fused_warps, fused_grid_x, fused_opts = warp32_launch_config(
@@ -1134,6 +1181,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 RECIP_SCALE=target.is_amd_hip,
                 PDL_LAUNCH_DEPENDENTS=target.supports_pdl,
                 num_warps=fused_warps,
+                **fused_tail_kwargs,
                 **fused_opts,
             )
         else:
@@ -1201,6 +1249,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 PDL_LAUNCH_DEPENDENTS=use_parallel_convrot and pdl_epilogue,
                 PDL_MAX_GRID_X=8 * q_heads if use_parallel_convrot else 0,
                 num_warps=reduce_num_warps,
+                **fused_tail_kwargs,
                 **({"launch_pdl": True} if stage1_pdl else {}),
             )
             if use_parallel_convrot:

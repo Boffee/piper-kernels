@@ -4952,3 +4952,381 @@ def test_trellis_sparse_tail_fused_launch_and_tail_only_pool() -> None:
             is_causal=True,
         )
         _assert_sparse_parity(out_cold, lse_cold, ref_cold, rlse_cold)
+
+
+def _record_triton_launches(fn: object) -> tuple[object, list[str]]:
+    """Invoke ``fn`` while capturing launched Triton/Gluon kernel names in order."""
+    assert callable(fn)
+    launched: list[str] = []
+
+    def _hook(meta: object) -> None:
+        get_fn = getattr(meta, "get", None)
+        data = get_fn() if callable(get_fn) else None
+        if isinstance(data, dict) and "name" in data:
+            launched.append(str(data["name"]))
+
+    triton.knobs.runtime.launch_enter_hook.add(_hook)
+    try:
+        out = fn()
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(_hook)
+    return out, launched
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_fused_small_live_tail_dispatch_and_tail_only(head_dim: int) -> None:
+    """Verify small live-tail fusion dispatch boundaries and single-kernel tail-only parity."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9910 + head_dim)
+    batch, kv_heads, gqa = 2, 2, 8
+    q_heads = kv_heads * gqa
+
+    pool = TrellisKVPagePool.empty(
+        4, kv_heads, head_dim, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw, v_raw = _make_structured_kv(
+        4, kv_heads, 64, head_dim, device=dev, dtype=torch.bfloat16, seed=9911 + head_dim
+    )
+    freeze_trellis_kv_pages_(k_raw, v_raw, pool, torch.arange(4, dtype=torch.int32, device=dev))
+    pt = torch.arange(4, dtype=torch.int32, device=dev).unsqueeze(0).expand(batch, -1).contiguous()
+    np_t = torch.tensor([2, 1], dtype=torch.int32, device=dev)
+    empty_pool = TrellisKVPagePool.empty(
+        0, kv_heads, head_dim, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
+    )
+    o_w = ConvRotInt8Tensor.from_hp(
+        torch.randn((256, q_heads * head_dim), dtype=torch.bfloat16, device=dev) * 0.05,
+        group_size=256,
+    )
+
+    with torch.inference_mode():
+        for seq_q, tail_cap, expect_fused in (
+            (1, 16, True),
+            (1, 64, True),
+            (4, 16, True),
+            (4, 64, False),
+            (1, 128, False),
+        ):
+            q = torch.randn((batch, seq_q, q_heads, head_dim), dtype=torch.bfloat16, device=dev)
+            tk = torch.randn(
+                (batch, tail_cap, kv_heads, head_dim), dtype=torch.bfloat16, device=dev
+            )
+            tv = torch.randn(
+                (batch, tail_cap, kv_heads, head_dim), dtype=torch.bfloat16, device=dev
+            )
+            tl = torch.tensor([min(7, tail_cap), min(13, tail_cap)], dtype=torch.int32, device=dev)
+            for prep_w in (None, o_w):
+                _, launches = _record_triton_launches(
+                    lambda q=q, tk=tk, tv=tv, tl=tl, prep_w=prep_w: trellis_attention_decode(
+                        q,
+                        pool,
+                        pt,
+                        np_t,
+                        tail_key=tk,
+                        tail_value=tv,
+                        tail_len=tl,
+                        is_causal=True,
+                        prepare_for=prep_w,
+                    )
+                )
+                assert ("_live_tail_attn_kernel" not in launches) == expect_fused
+
+        q1 = torch.randn((batch, 1, q_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.5
+        tk16 = torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+        tv16 = torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+        tl_mix = torch.tensor([0, 11], dtype=torch.int32, device=dev)
+        sinks = torch.randn((q_heads,), dtype=torch.float32, device=dev) * 0.5
+        gate_vec = torch.randn((batch, 1, q_heads, head_dim), dtype=torch.bfloat16, device=dev)
+        gate_sc = torch.randn((batch, 1, q_heads, 1), dtype=torch.bfloat16, device=dev)
+        np_zero = torch.zeros((batch,), dtype=torch.int32, device=dev)
+
+        for prep_w, gate in ((None, gate_vec), (o_w, gate_vec), (o_w, gate_sc)):
+            res, launches = _record_triton_launches(
+                lambda prep_w=prep_w, gate=gate: trellis_attention_decode(
+                    q1,
+                    empty_pool,
+                    num_pages=np_zero,
+                    tail_key=tk16,
+                    tail_value=tv16,
+                    tail_len=tl_mix,
+                    sinks=sinks,
+                    attn_gate=gate,
+                    is_causal=True,
+                    return_lse=True,
+                    prepare_for=prep_w,
+                )
+            )
+            assert "_live_tail_attn_kernel" not in launches
+            ref_t, rlse_t = trellis_kv_attention_reference(
+                q1,
+                empty_pool,
+                num_pages=np_zero,
+                tail_key=tk16,
+                tail_value=tv16,
+                tail_len=tl_mix,
+                sinks=sinks,
+                attn_gate=gate,
+                is_causal=True,
+            )
+            if prep_w is None:
+                assert len(launches) == 1
+                out_t, lse_t = res  # type: ignore[misc]
+                torch.testing.assert_close(out_t.float(), ref_t.float(), atol=2e-2, rtol=2e-2)
+                torch.testing.assert_close(lse_t, rlse_t, atol=2e-2, rtol=2e-2)
+            else:
+                prep_t, lse_t = res  # type: ignore[misc]
+                assert isinstance(prep_t, PreparedActivation)
+                ref_prep = prepare_input(ref_t.reshape(batch, 1, q_heads * head_dim), o_w)
+                torch.testing.assert_close(lse_t, rlse_t, atol=2e-2, rtol=2e-2)
+                torch.testing.assert_close(
+                    linear(prep_t, o_w).float(),
+                    linear(ref_prep, o_w).float(),
+                    atol=8e-2,
+                    rtol=8e-2,
+                )
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_fused_small_live_tail_sparse_and_window_parity(head_dim: int) -> None:
+    """Verify fused small live-tail sparse/window/non-contig and MTP-4 ConvRot parity."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9920 + head_dim)
+    batch, kv_heads, gqa = 2, 2, 8
+    q_heads = kv_heads * gqa
+
+    pool = TrellisKVPagePool.empty(
+        4, kv_heads, head_dim, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw, v_raw = _make_structured_kv(
+        4, kv_heads, 64, head_dim, device=dev, dtype=torch.bfloat16, seed=9921 + head_dim
+    )
+    freeze_trellis_kv_pages_(k_raw, v_raw, pool, torch.arange(4, dtype=torch.int32, device=dev))
+    pt = torch.arange(4, dtype=torch.int32, device=dev).unsqueeze(0).expand(batch, -1).contiguous()
+    np_t = torch.tensor([2, 1], dtype=torch.int32, device=dev)
+    sinks = torch.randn((q_heads,), dtype=torch.float32, device=dev) * 0.5
+    o_w = ConvRotInt8Tensor.from_hp(
+        torch.randn((256, q_heads * head_dim), dtype=torch.bfloat16, device=dev) * 0.05,
+        group_size=256,
+    )
+
+    with torch.inference_mode():
+        # Non-contiguous strides, fp16/bf16, tail_len clamp, sliding windows, sparse tail mask.
+        bi_ph = torch.tensor(
+            [
+                [[0, 2, 32, 34, 35], [1, 3, 32, 35, 36]],
+                [[0, 1, 16, 18, 19], [0, 2, 16, 18, 20]],
+            ],
+            dtype=torch.int32,
+            device=dev,
+        )
+        nb_ph = torch.tensor([5, 5], dtype=torch.int32, device=dev)
+        for dtype in (torch.bfloat16, torch.float16):
+            q_nc = (
+                torch.randn((batch, 2, 1, q_heads, head_dim), dtype=dtype, device=dev)[:, 1] * 0.4
+            )
+            tk_nc = (
+                torch.randn((batch, 64, 2, kv_heads, head_dim), dtype=dtype, device=dev)[:, :, 1]
+                * 0.3
+            )
+            tv_nc = (
+                torch.randn((batch, 64, 2, kv_heads, head_dim), dtype=dtype, device=dev)[:, :, 1]
+                * 0.3
+            )
+            tk_nc[:, 4:8] = 20.0
+            tv_nc[:, 4:8] = -40.0
+            for tl_vals, w_left, w_right, causal in (
+                ([0, 99], None, None, True),
+                ([1, 3], None, None, True),
+                ([27, 63], 12, 0, False),
+                ([19, 41], 1 << 40, None, True),
+            ):
+                tl_cur = torch.tensor(tl_vals, dtype=torch.int32, device=dev)
+                out_s, lse_s = trellis_attention_decode(
+                    q_nc,
+                    pool,
+                    pt,
+                    np_t,
+                    block_indices=bi_ph,
+                    num_blocks=nb_ph,
+                    tail_key=tk_nc,
+                    tail_value=tv_nc,
+                    tail_len=tl_cur,
+                    sinks=sinks,
+                    is_causal=causal,
+                    window_left=w_left,
+                    window_right=w_right,
+                    return_lse=True,
+                )
+                ref_s, rlse_s = trellis_kv_attention_reference(
+                    q_nc,
+                    pool,
+                    pt,
+                    np_t,
+                    block_indices=bi_ph,
+                    num_blocks=nb_ph,
+                    tail_key=tk_nc,
+                    tail_value=tv_nc,
+                    tail_len=tl_cur,
+                    sinks=sinks,
+                    is_causal=causal,
+                    window_left=w_left,
+                    window_right=w_right,
+                )
+                _assert_sparse_parity(out_s, lse_s, ref_s, rlse_s)
+
+        # MTP-4 per-query + per-head sparse fused small tail (seq_q=4, tail_cap=16) + ConvRot.
+        q4 = torch.randn((batch, 4, q_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+        tk4 = torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.3
+        tv4 = torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.3
+        tk4[:, 4:8] = 20.0
+        tv4[:, 4:8] = -40.0
+        tl4 = torch.tensor([11, 15], dtype=torch.int32, device=dev)
+        # Frozen blocks for b=0 (32 blks) & b=1 (16 blks); tail blks 0 & 2 selected, blk 1 poisoned.
+        bi4 = torch.zeros((batch, 4, kv_heads, 6), dtype=torch.int32, device=dev)
+        bi4[0, :, :, :4] = torch.tensor([0, 3, 32, 34], dtype=torch.int32, device=dev)
+        bi4[1, :, :, :4] = torch.tensor([1, 2, 16, 18], dtype=torch.int32, device=dev)
+        nb4 = torch.full((batch, 4), 4, dtype=torch.int32, device=dev)
+        gate4 = torch.randn((batch, 4, q_heads, head_dim), dtype=torch.bfloat16, device=dev)
+        (prep4, lse4), launches4 = _record_triton_launches(
+            lambda: trellis_attention_decode(
+                q4,
+                pool,
+                pt,
+                np_t,
+                block_indices=bi4,
+                num_blocks=nb4,
+                tail_key=tk4,
+                tail_value=tv4,
+                tail_len=tl4,
+                sinks=sinks,
+                attn_gate=gate4,
+                is_causal=True,
+                window_left=20,
+                return_lse=True,
+                prepare_for=o_w,
+            )
+        )
+        assert "_live_tail_attn_kernel" not in launches4
+        assert isinstance(prep4, PreparedActivation)
+        ref4, rlse4 = trellis_kv_attention_reference(
+            q4,
+            pool,
+            pt,
+            np_t,
+            block_indices=bi4,
+            num_blocks=nb4,
+            tail_key=tk4,
+            tail_value=tv4,
+            tail_len=tl4,
+            sinks=sinks,
+            attn_gate=gate4,
+            is_causal=True,
+            window_left=20,
+        )
+        ref4_prep = prepare_input(ref4.reshape(batch, 4, q_heads * head_dim), o_w)
+        torch.testing.assert_close(lse4, rlse4, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(
+            linear(prep4, o_w).float(),
+            linear(ref4_prep, o_w).float(),
+            atol=1.2e-1,
+            rtol=1.2e-1,
+        )
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_fused_small_live_tail_compile_and_graph(head_dim: int) -> None:
+    """Verify fused small live-tail torch.compile(fullgraph, dynamic) and CUDA/HIP Graph replay."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9930 + head_dim)
+    batch, kv_heads, gqa = 2, 2, 8
+    q_heads = kv_heads * gqa
+
+    pool = TrellisKVPagePool.empty(
+        4, kv_heads, head_dim, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
+    )
+    k_raw, v_raw = _make_structured_kv(
+        4, kv_heads, 64, head_dim, device=dev, dtype=torch.bfloat16, seed=9931 + head_dim
+    )
+    freeze_trellis_kv_pages_(k_raw, v_raw, pool, torch.arange(4, dtype=torch.int32, device=dev))
+    pt = torch.arange(4, dtype=torch.int32, device=dev).unsqueeze(0).expand(batch, -1).contiguous()
+    np_t = torch.tensor([2, 1], dtype=torch.int32, device=dev)
+    o_w = ConvRotInt8Tensor.from_hp(
+        torch.randn((256, q_heads * head_dim), dtype=torch.bfloat16, device=dev) * 0.05,
+        group_size=256,
+    )
+    q1 = torch.randn((batch, 1, q_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+    tk16 = torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.3
+    tv16 = torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.3
+    gate1 = torch.randn((batch, 1, q_heads, head_dim), dtype=torch.bfloat16, device=dev)
+
+    def _compiled_fn(
+        q_in: torch.Tensor,
+        tk_in: torch.Tensor,
+        tv_in: torch.Tensor,
+        tl_in: torch.Tensor,
+        g_in: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        out_c, lse_c = trellis_attention_decode(
+            q_in,
+            pool,
+            pt,
+            np_t,
+            tail_key=tk_in,
+            tail_value=tv_in,
+            tail_len=tl_in,
+            attn_gate=g_in,
+            is_causal=True,
+            return_lse=True,
+            prepare_for=o_w,
+        )
+        return linear(out_c, o_w), lse_c
+
+    with torch.inference_mode():
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(_compiled_fn, backend=counter, fullgraph=True, dynamic=True)
+        tl_g = torch.tensor([7, 13], dtype=torch.int32, device=dev)
+        out_c, lse_c = compiled(q1, tk16, tv16, tl_g, gate1)
+        out_e, lse_e = _compiled_fn(q1, tk16, tv16, tl_g, gate1)
+        assert counter.frame_count == 1
+        torch.testing.assert_close(out_c.float(), out_e.float(), atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(lse_c, lse_e, atol=1e-3, rtol=1e-3)
+
+        out_g_buf = torch.empty_like(out_e)
+        lse_g_buf = torch.empty_like(lse_e)
+        torch.cuda.synchronize(dev)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            og, lg = _compiled_fn(q1, tk16, tv16, tl_g, gate1)
+            out_g_buf.copy_(og)
+            lse_g_buf.copy_(lg)
+        for tl_step in ([0, 0], [5, 11], [16, 1], [0, 0]):
+            tl_g.copy_(torch.tensor(tl_step, dtype=torch.int32, device=dev))
+            graph.replay()
+            torch.cuda.synchronize(dev)
+            ref_g, rlse_g = trellis_kv_attention_reference(
+                q1,
+                pool,
+                pt,
+                np_t,
+                tail_key=tk16,
+                tail_value=tv16,
+                tail_len=tl_g,
+                attn_gate=gate1,
+                is_causal=True,
+            )
+            ref_g_out = linear(
+                prepare_input(ref_g.reshape(batch, 1, q_heads * head_dim), o_w),
+                o_w,
+            )
+            torch.testing.assert_close(lse_g_buf, rlse_g, atol=3e-2, rtol=3e-2)
+            torch.testing.assert_close(
+                out_g_buf.float(),
+                ref_g_out.float().reshape_as(out_g_buf),
+                atol=1.2e-1,
+                rtol=1.2e-1,
+            )

@@ -699,6 +699,146 @@ def _split_kv_reduce_stage1_kernel(
 
 
 @triton.jit
+def _compute_small_tail_bounds(
+    tail_len_ptr,
+    b,
+    sq,
+    seq_q,
+    tail_cap,
+    tail_left,
+    tail_right,
+    HAS_LEFT: tl.constexpr,
+    HAS_RIGHT: tl.constexpr,
+):
+    """Compute uniform per-query live-tail range ``[t_lo, t_hi_excl)`` and ``open_start``."""
+    zero64 = tl.zeros((), dtype=tl.int64)
+    active_tail = tl.maximum(0, tl.minimum(tl.load(tail_len_ptr + b).to(tl.int32), tail_cap))
+    active_tail64 = active_tail.to(tl.int64)
+    seq_q64 = zero64 + seq_q
+    q_idx64 = sq.to(tl.int64)
+    window_span = active_tail64 + seq_q64
+
+    if HAS_LEFT:
+        eff_left = tl.minimum(zero64 + tail_left, window_span)
+        k_lo = tl.maximum(
+            -1, tl.minimum(active_tail64 - seq_q64 + q_idx64 - eff_left, active_tail64)
+        ).to(tl.int32)
+        t_lo = tl.maximum(0, k_lo)
+    else:
+        t_lo = tl.zeros((), dtype=tl.int32)
+
+    if HAS_RIGHT:
+        eff_right = tl.minimum(zero64 + tail_right, window_span)
+        k_hi = tl.maximum(
+            -1, tl.minimum(active_tail64 - seq_q64 + q_idx64 + eff_right, active_tail64)
+        ).to(tl.int32)
+        raw_hi_excl = tl.minimum(active_tail, k_hi + 1)
+    else:
+        raw_hi_excl = active_tail
+
+    t_hi_excl = tl.maximum(t_lo, raw_hi_excl)
+    open_start = raw_hi_excl & (-4)
+    return t_lo, t_hi_excl, open_start
+
+
+@triton.jit
+def _fused_small_tail_1d(
+    q_ptr,
+    tk_ptr,
+    tv_ptr,
+    tail_len_ptr,
+    tail_mask_ptr,
+    q_sb,
+    q_sh,
+    q_ss,
+    tk_sb,
+    tk_sh,
+    tk_st,
+    tv_sb,
+    tv_sh,
+    tv_st,
+    tm_sb,
+    tm_sh,
+    tm_sq,
+    b,
+    hq,
+    sq,
+    seq_q,
+    tail_cap,
+    sm_scale,
+    tail_left,
+    tail_right,
+    d,
+    GQA: tl.constexpr,
+    D: tl.constexpr,
+    HAS_LEFT: tl.constexpr,
+    HAS_RIGHT: tl.constexpr,
+    SPARSE_TAIL: tl.constexpr,
+    SPARSE_PER_HEAD: tl.constexpr,
+    SPARSE_PER_QUERY: tl.constexpr,
+    N_BLK: tl.constexpr = 8,
+):
+    """Fused direct BF16/FP16 small live-tail attention for 1-CTA/head reduce."""
+    t_lo, t_hi_excl, open_start = _compute_small_tail_bounds(
+        tail_len_ptr, b, sq, seq_q, tail_cap, tail_left, tail_right, HAS_LEFT, HAS_RIGHT
+    )
+    m_i = tl.full((), -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros((), dtype=tl.float32)
+    acc_t = tl.zeros((D,), dtype=tl.float32)
+
+    if t_lo < t_hi_excl:
+        h_kv = hq // GQA
+        q_vec = tl.load(q_ptr + b * q_sb + hq * q_sh + sq * q_ss + d).to(tl.float32) * (
+            sm_scale * LOG2E
+        )
+        tk_base = tk_ptr + b * tk_sb + h_kv * tk_sh
+        tv_base = tv_ptr + b * tv_sb + h_kv * tv_sh
+        if SPARSE_TAIL:
+            tm_off = (
+                b * tm_sb
+                + (h_kv * tm_sh if SPARSE_PER_HEAD else 0)
+                + (sq * tm_sq if SPARSE_PER_QUERY else 0)
+            )
+            tm_word = tl.load(tail_mask_ptr + tm_off).to(tl.uint32)
+
+        for t_base in range(t_lo, t_hi_excl, N_BLK):
+            t_offs = t_base + tl.arange(0, N_BLK)
+            valid = t_offs < t_hi_excl
+            if SPARSE_TAIL:
+                blk_bit = ((t_offs >> 2) & 31).to(tl.uint32)
+                in_sel_blk = ((tm_word >> blk_bit) & 1) != 0
+                valid = valid & (in_sel_blk | (t_offs >= open_start))
+            k_blk = tl.load(
+                tk_base + t_offs.to(tl.int64)[:, None] * tk_st + d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            scores = tl.sum(q_vec[None, :] * k_blk, axis=1)
+            scores = tl.where(valid, scores, -float("inf"))
+
+            tile_max = tl.max(scores, axis=0)
+            m_new = tl.maximum(m_i, tile_max)
+            has_valid = m_new > -float("inf")
+            safe_m_new = tl.where(has_valid, m_new, 0.0)
+            alpha = tl.where(has_valid & (m_i > -float("inf")), tl.math.exp2(m_i - safe_m_new), 0.0)
+            p = tl.where(valid, tl.math.exp2(scores - safe_m_new), 0.0)
+
+            v_blk = tl.load(
+                tv_base + t_offs.to(tl.int64)[:, None] * tv_st + d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            acc_t = acc_t * alpha + tl.sum(p[:, None] * v_blk, axis=0)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+            m_i = m_new
+
+    has_any = l_i > 0.0
+    inv_l = tl.where(has_any, 1.0 / tl.maximum(l_i, 1e-30), 0.0)
+    lse_t = tl.where(has_any, m_i + tl.math.log2(tl.maximum(l_i, 1e-30)), -float("inf"))
+    return acc_t * inv_l, lse_t
+
+
+@triton.jit
 def _split_kv_reduce_unrotate_kernel(
     out_rot_ptr,
     lse_ptr,
@@ -740,6 +880,33 @@ def _split_kv_reduce_unrotate_kernel(
     PDL_WAIT: tl.constexpr = False,
     PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
     PDL_MAX_GRID_X: tl.constexpr = 0,
+    q_ptr=None,
+    tk_ptr=None,
+    tv_ptr=None,
+    tail_len_ptr=None,
+    tail_mask_ptr=None,
+    q_sb=0,
+    q_sh=0,
+    q_ss=0,
+    tk_sb=0,
+    tk_sh=0,
+    tk_st=0,
+    tv_sb=0,
+    tv_sh=0,
+    tv_st=0,
+    tm_sb=0,
+    tm_sh=0,
+    tm_sq=0,
+    tail_cap=0,
+    sm_scale=1.0,
+    tail_left=-1,
+    tail_right=-1,
+    FUSED_TAIL: tl.constexpr = False,
+    HAS_TAIL_LEFT: tl.constexpr = False,
+    HAS_TAIL_RIGHT: tl.constexpr = False,
+    SPARSE_TAIL: tl.constexpr = False,
+    SPARSE_PER_HEAD: tl.constexpr = False,
+    SPARSE_PER_QUERY: tl.constexpr = False,
 ):
     """Fused Split-KV reduction, inverse signed RHT, tail merge, sinks, gate, and optional H4."""
     gdc_wait(PDL_WAIT)
@@ -786,7 +953,44 @@ def _split_kv_reduce_unrotate_kernel(
         acc_f = tl.reshape(_wht_inreg_rows(tl.reshape(acc_f_rot, (1, D)), 1, D), (D,)) * signs_v
 
     if HAS_TAIL:
-        if tail_split_k == 1:
+        if FUSED_TAIL:
+            acc_t, lse_t = _fused_small_tail_1d(
+                q_ptr,
+                tk_ptr,
+                tv_ptr,
+                tail_len_ptr,
+                tail_mask_ptr,
+                q_sb,
+                q_sh,
+                q_ss,
+                tk_sb,
+                tk_sh,
+                tk_st,
+                tv_sb,
+                tv_sh,
+                tv_st,
+                tm_sb,
+                tm_sh,
+                tm_sq,
+                b,
+                hq,
+                sq,
+                seq_q,
+                tail_cap,
+                sm_scale,
+                tail_left,
+                tail_right,
+                d,
+                GQA=GQA,
+                D=D,
+                HAS_LEFT=HAS_TAIL_LEFT,
+                HAS_RIGHT=HAS_TAIL_RIGHT,
+                SPARSE_TAIL=SPARSE_TAIL,
+                SPARSE_PER_HEAD=SPARSE_PER_HEAD,
+                SPARSE_PER_QUERY=SPARSE_PER_QUERY,
+                N_BLK=16 if (BLOCK_S >= 16 and D == 256) else 8,
+            )
+        elif tail_split_k == 1:
             lse_t = tl.load(tail_lse_ptr + bh_t * M_pad_tail + m_t)
             acc_t = tl.load(tail_out_ptr + (bh_t * M_pad_tail + m_t) * D + d)
         else:
@@ -1020,6 +1224,175 @@ def _reduce_splits_8reg(
 
 
 @triton.jit
+def _dot8_strided(base_ptr, step, mask, q0, q1, q2, q3, q4, q5, q6, q7):
+    """Load 8 strided K elements/lane and return their local partial dot product with ``q0..q7``."""
+    k0, k1, k2, k3, k4, k5, k6, k7 = _load8_strided(base_ptr, step, mask)
+    return q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3 + q4 * k4 + q5 * k5 + q6 * k6 + q7 * k7
+
+
+@triton.jit
+def _fused_small_tail_8reg(
+    q_ptr,
+    tk_ptr,
+    tv_ptr,
+    tail_len_ptr,
+    tail_mask_ptr,
+    q_sb,
+    q_sh,
+    q_ss,
+    tk_sb,
+    tk_sh,
+    tk_st,
+    tv_sb,
+    tv_sh,
+    tv_st,
+    tm_sb,
+    tm_sh,
+    tm_sq,
+    b,
+    sq,
+    h_safe,
+    d_lane_i64,
+    lane,
+    h_valid,
+    seq_q,
+    tail_cap,
+    sm_scale,
+    tail_left,
+    tail_right,
+    GQA: tl.constexpr,
+    STRIDE: tl.constexpr,
+    SHIFT: tl.constexpr,
+    N_THREADS: tl.constexpr,
+    HAS_LEFT: tl.constexpr,
+    HAS_RIGHT: tl.constexpr,
+    SPARSE_TAIL: tl.constexpr,
+    SPARSE_PER_HEAD: tl.constexpr,
+    SPARSE_PER_QUERY: tl.constexpr,
+    ACCEL_BACKEND: tl.constexpr,
+):
+    """Fused direct BF16/FP16 small live-tail attention in 8-reg/lane warp32 strided layout."""
+    t_lo, t_hi_excl, open_start = _compute_small_tail_bounds(
+        tail_len_ptr, b, sq, seq_q, tail_cap, tail_left, tail_right, HAS_LEFT, HAS_RIGHT
+    )
+    z = tl.zeros((N_THREADS,), dtype=tl.float32)
+    t0, t1, t2, t3, t4, t5, t6, t7 = z, z, z, z, z, z, z, z
+    m_i = tl.full((N_THREADS,), -float("inf"), dtype=tl.float32)
+    l_i = z
+
+    if t_lo < t_hi_excl:
+        h_kv = h_safe // GQA
+        q_base = q_ptr + b * q_sb + h_safe * q_sh + sq * q_ss + d_lane_i64
+        q0, q1, q2, q3, q4, q5, q6, q7 = _load8_strided(q_base, STRIDE, h_valid)
+        scale_log2 = sm_scale * LOG2E
+        q0, q1, q2, q3 = q0 * scale_log2, q1 * scale_log2, q2 * scale_log2, q3 * scale_log2
+        q4, q5, q6, q7 = q4 * scale_log2, q5 * scale_log2, q6 * scale_log2, q7 * scale_log2
+
+        tk_base = tk_ptr + b * tk_sb + h_kv * tk_sh + d_lane_i64
+        tv_base = tv_ptr + b * tv_sb + h_kv * tv_sh + d_lane_i64
+        if SPARSE_TAIL:
+            if SPARSE_PER_HEAD:
+                tm_off = b * tm_sb + h_kv * tm_sh + (sq * tm_sq if SPARSE_PER_QUERY else 0)
+                tm_word = tl.load(tail_mask_ptr + tm_off, mask=h_valid, other=0).to(tl.uint32)
+            else:
+                tm_off = b * tm_sb + (sq * tm_sq if SPARSE_PER_QUERY else 0)
+                tm_word = tl.load(tail_mask_ptr + tm_off).to(tl.uint32)
+
+        t_start = t_lo & (-4)
+        for t_base in range(t_start, t_hi_excl, 4):
+            t_b64 = t_base.to(tl.int64)
+            v0_ok = h_valid & (t_base >= t_lo) & (t_base < t_hi_excl)
+            v1_ok = h_valid & ((t_base + 1) >= t_lo) & ((t_base + 1) < t_hi_excl)
+            v2_ok = h_valid & ((t_base + 2) >= t_lo) & ((t_base + 2) < t_hi_excl)
+            v3_ok = h_valid & ((t_base + 3) >= t_lo) & ((t_base + 3) < t_hi_excl)
+            if SPARSE_TAIL:
+                blk_bit = ((t_base >> 2) & 31).to(tl.uint32)
+                blk_ok = (((tm_word >> blk_bit) & 1) != 0) | (t_base >= open_start)
+                v0_ok = v0_ok & blk_ok
+                v1_ok = v1_ok & blk_ok
+                v2_ok = v2_ok & blk_ok
+                v3_ok = v3_ok & blk_ok
+
+            s0 = _dot8_strided(
+                tk_base + (t_b64 + 0) * tk_st, STRIDE, v0_ok, q0, q1, q2, q3, q4, q5, q6, q7
+            )
+            s1 = _dot8_strided(
+                tk_base + (t_b64 + 1) * tk_st, STRIDE, v1_ok, q0, q1, q2, q3, q4, q5, q6, q7
+            )
+            s2 = _dot8_strided(
+                tk_base + (t_b64 + 2) * tk_st, STRIDE, v2_ok, q0, q1, q2, q3, q4, q5, q6, q7
+            )
+            s3 = _dot8_strided(
+                tk_base + (t_b64 + 3) * tk_st, STRIDE, v3_ok, q0, q1, q2, q3, q4, q5, q6, q7
+            )
+
+            for bit in tl.static_range(SHIFT):
+                p0, p1, p2, p3 = warp_bfly4_f32(s0, s1, s2, s3, lane, 1 << bit, ACCEL_BACKEND)
+                s0, s1, s2, s3 = s0 + p0, s1 + p1, s2 + p2, s3 + p3
+
+            s0 = tl.where(v0_ok, s0, -float("inf"))
+            s1 = tl.where(v1_ok, s1, -float("inf"))
+            s2 = tl.where(v2_ok, s2, -float("inf"))
+            s3 = tl.where(v3_ok, s3, -float("inf"))
+
+            blk_max = tl.maximum(tl.maximum(s0, s1), tl.maximum(s2, s3))
+            m_new = tl.maximum(m_i, blk_max)
+            has_valid = m_new > -float("inf")
+            safe_m = tl.where(has_valid, m_new, 0.0)
+            alpha = tl.where(has_valid & (m_i > -float("inf")), tl.math.exp2(m_i - safe_m), 0.0)
+            w0 = tl.where(v0_ok, tl.math.exp2(s0 - safe_m), 0.0)
+            w1 = tl.where(v1_ok, tl.math.exp2(s1 - safe_m), 0.0)
+            w2 = tl.where(v2_ok, tl.math.exp2(s2 - safe_m), 0.0)
+            w3 = tl.where(v3_ok, tl.math.exp2(s3 - safe_m), 0.0)
+
+            t0, t1 = t0 * alpha, t1 * alpha
+            t2, t3 = t2 * alpha, t3 * alpha
+            t4, t5 = t4 * alpha, t5 * alpha
+            t6, t7 = t6 * alpha, t7 * alpha
+            l_i = l_i * alpha + (w0 + w1 + w2 + w3)
+            m_i = m_new
+
+            a0, a1, a2, a3, a4, a5, a6, a7 = _load8_strided(
+                tv_base + (t_b64 + 0) * tv_st, STRIDE, v0_ok
+            )
+            t0, t1, t2, t3 = t0 + w0 * a0, t1 + w0 * a1, t2 + w0 * a2, t3 + w0 * a3
+            t4, t5, t6, t7 = t4 + w0 * a4, t5 + w0 * a5, t6 + w0 * a6, t7 + w0 * a7
+
+            a0, a1, a2, a3, a4, a5, a6, a7 = _load8_strided(
+                tv_base + (t_b64 + 1) * tv_st, STRIDE, v1_ok
+            )
+            t0, t1, t2, t3 = t0 + w1 * a0, t1 + w1 * a1, t2 + w1 * a2, t3 + w1 * a3
+            t4, t5, t6, t7 = t4 + w1 * a4, t5 + w1 * a5, t6 + w1 * a6, t7 + w1 * a7
+
+            a0, a1, a2, a3, a4, a5, a6, a7 = _load8_strided(
+                tv_base + (t_b64 + 2) * tv_st, STRIDE, v2_ok
+            )
+            t0, t1, t2, t3 = t0 + w2 * a0, t1 + w2 * a1, t2 + w2 * a2, t3 + w2 * a3
+            t4, t5, t6, t7 = t4 + w2 * a4, t5 + w2 * a5, t6 + w2 * a6, t7 + w2 * a7
+
+            a0, a1, a2, a3, a4, a5, a6, a7 = _load8_strided(
+                tv_base + (t_b64 + 3) * tv_st, STRIDE, v3_ok
+            )
+            t0, t1, t2, t3 = t0 + w3 * a0, t1 + w3 * a1, t2 + w3 * a2, t3 + w3 * a3
+            t4, t5, t6, t7 = t4 + w3 * a4, t5 + w3 * a5, t6 + w3 * a6, t7 + w3 * a7
+
+    has_any = l_i > 0.0
+    inv_l = tl.where(has_any, 1.0 / tl.maximum(l_i, 1e-30), 0.0)
+    lse_t = tl.where(has_any, m_i + tl.math.log2(tl.maximum(l_i, 1e-30)), -float("inf"))
+    return (
+        t0 * inv_l,
+        t1 * inv_l,
+        t2 * inv_l,
+        t3 * inv_l,
+        t4 * inv_l,
+        t5 * inv_l,
+        t6 * inv_l,
+        t7 * inv_l,
+        lse_t,
+    )
+
+
+@triton.jit
 def _split_kv_reduce_unrotate_convrot_kernel(
     out_rot_ptr,
     lse_ptr,
@@ -1063,6 +1436,33 @@ def _split_kv_reduce_unrotate_convrot_kernel(
     ACCEL_BACKEND: tl.constexpr,
     RECIP_SCALE: tl.constexpr,
     PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
+    q_ptr=None,
+    tk_ptr=None,
+    tv_ptr=None,
+    tail_len_ptr=None,
+    tail_mask_ptr=None,
+    q_sb=0,
+    q_sh=0,
+    q_ss=0,
+    tk_sb=0,
+    tk_sh=0,
+    tk_st=0,
+    tv_sb=0,
+    tv_sh=0,
+    tv_st=0,
+    tm_sb=0,
+    tm_sh=0,
+    tm_sq=0,
+    tail_cap=0,
+    sm_scale=1.0,
+    tail_left=-1,
+    tail_right=-1,
+    FUSED_TAIL: tl.constexpr = False,
+    HAS_TAIL_LEFT: tl.constexpr = False,
+    HAS_TAIL_RIGHT: tl.constexpr = False,
+    SPARSE_TAIL: tl.constexpr = False,
+    SPARSE_PER_HEAD: tl.constexpr = False,
+    SPARSE_PER_QUERY: tl.constexpr = False,
 ):
     """Unified 1-CTA/token reduce + inverse RHT + tail + sinks + gate + ConvRot INT8 quantize.
 
@@ -1155,19 +1555,61 @@ def _split_kv_reduce_unrotate_convrot_kernel(
         r7 *= WHT_SC * _signed_hadamard_signs(d_lane + 7 * STRIDE, D)
 
     if HAS_TAIL:
-        t0, t1, t2, t3, t4, t5, t6, t7, lse_t = _reduce_splits_8reg(
-            tail_out_ptr,
-            tail_lse_ptr,
-            bh_t,
-            m_t,
-            d_lane_i64,
-            M_pad_tail,
-            tail_split_k,
-            h_valid,
-            D,
-            STRIDE,
-            N_THREADS,
-        )
+        if FUSED_TAIL:
+            t0, t1, t2, t3, t4, t5, t6, t7, lse_t = _fused_small_tail_8reg(
+                q_ptr,
+                tk_ptr,
+                tv_ptr,
+                tail_len_ptr,
+                tail_mask_ptr,
+                q_sb,
+                q_sh,
+                q_ss,
+                tk_sb,
+                tk_sh,
+                tk_st,
+                tv_sb,
+                tv_sh,
+                tv_st,
+                tm_sb,
+                tm_sh,
+                tm_sq,
+                b,
+                sq,
+                h_safe,
+                d_lane_i64,
+                lane,
+                h_valid,
+                seq_q,
+                tail_cap,
+                sm_scale,
+                tail_left,
+                tail_right,
+                GQA=GQA,
+                STRIDE=STRIDE,
+                SHIFT=SHIFT,
+                N_THREADS=N_THREADS,
+                HAS_LEFT=HAS_TAIL_LEFT,
+                HAS_RIGHT=HAS_TAIL_RIGHT,
+                SPARSE_TAIL=SPARSE_TAIL,
+                SPARSE_PER_HEAD=SPARSE_PER_HEAD,
+                SPARSE_PER_QUERY=SPARSE_PER_QUERY,
+                ACCEL_BACKEND=ACCEL_BACKEND,
+            )
+        else:
+            t0, t1, t2, t3, t4, t5, t6, t7, lse_t = _reduce_splits_8reg(
+                tail_out_ptr,
+                tail_lse_ptr,
+                bh_t,
+                m_t,
+                d_lane_i64,
+                M_pad_tail,
+                tail_split_k,
+                h_valid,
+                D,
+                STRIDE,
+                N_THREADS,
+            )
 
     if HAS_FROZEN and HAS_TAIL:
         wa, wb, lse_final_log2 = _lse_pair_weights(lse_f, lse_t)
