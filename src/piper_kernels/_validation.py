@@ -75,7 +75,7 @@ def validate_finite_float(
         torch._check(converted < math.inf, lambda: message)
         return converted
     converted = _to_eager_float(value, message)
-    if not math.isfinite(converted):
+    if not math.isfinite(converted):  # noqa: TID251 - canonical SymFloat-safe owner
         raise ValueError(f"{message}, got {converted}")
     return converted
 
@@ -99,7 +99,7 @@ def validate_positive_finite_float(
         torch._check(converted < math.inf, lambda: message)
         return converted
     converted = _to_eager_float(value, message)
-    if not math.isfinite(converted) or converted <= 0.0:
+    if not math.isfinite(converted) or converted <= 0.0:  # noqa: TID251 - canonical SymFloat-safe owner
         raise ValueError(f"{message}, got {converted}")
     return converted
 
@@ -136,7 +136,11 @@ def static_positive_finite_float(value: object) -> float | None:
         converted = float(value)
     except OverflowError:
         return None
-    return converted if math.isfinite(converted) and converted > 0.0 else None
+    return (
+        converted
+        if math.isfinite(converted) and converted > 0.0  # noqa: TID251 - canonical SymFloat-safe owner
+        else None
+    )
 
 
 def require_int_in_range(

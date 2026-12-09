@@ -1030,7 +1030,7 @@ def _quantize_convrot_token_last_cta(
 
 
 @triton.jit
-def _split_kv_reduce_unrotate_kernel(
+def _split_kv_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton reduce kernel
     out_rot_ptr,
     lse_ptr,
     tail_out_ptr,

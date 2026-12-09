@@ -214,7 +214,7 @@ def _validate_rope_inputs(  # noqa: PLR0912
         )
 
 
-def _validate_cache_inputs(  # noqa: PLR0912
+def _validate_cache_inputs(  # noqa: C901, PLR0912
     *,
     key: torch.Tensor,
     value: torch.Tensor | None,

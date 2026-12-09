@@ -184,7 +184,7 @@ def _resolve_step_context(
 
 
 @triton.jit
-def _load_penalized_scaled_tile(
+def _load_penalized_scaled_tile(  # noqa: C901 - fused sampling penalty helper
     logits_row_ptr,
     bitmask_row_ptr,
     state_row_ptr,
@@ -395,7 +395,7 @@ def _sample_top64_ascending(ids, weights, u_samp, fast_k: tl.constexpr):
 
 
 @triton.jit
-def _stage3_find_exact_thresholds(
+def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold search
     logits_row_ptr,
     bitmask_row_ptr,
     state_row_ptr,

@@ -47,7 +47,7 @@ class AcceleratorTarget:
                 backend="hip",
                 architecture=getattr(properties, "gcnArchName", None),
             )
-        major, minor = torch.cuda.get_device_capability(device)
+        major, minor = torch.cuda.get_device_capability(device)  # noqa: TID251 - canonical target probe
         return cls(backend="cuda", architecture=f"sm{major}{minor}")
 
     @classmethod

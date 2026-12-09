@@ -499,7 +499,7 @@ def _store_side_value(
 
 
 @gluon.jit
-def _v1_viterbi_encode_paged_nvidia_kernel(
+def _v1_viterbi_encode_paged_nvidia_kernel(  # noqa: C901 - fused Viterbi + traceback kernel
     w_pairs_ptr,  # [(2,) num_grp8, D, 4] u32 (PAIRS_PER_GRP==1) or [(2,) num_grp8, D, 2] u64 (==4)
     q0_h2_ptr,  # [2048] uint32
     bp_u32_ptr,  # [grid_slots, T, BP_STEP_U32] uint32 (unused dummy when USE_SMEM_BP)

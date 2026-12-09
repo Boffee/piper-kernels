@@ -362,7 +362,7 @@ def _compute_chunk_k_bias(
         "window_right",
     ]
 )
-def _dense_piper_attention_kernel(  # noqa: PLR0912 - constexpr launch variants
+def _dense_piper_attention_kernel(  # noqa: C901, PLR0912 - constexpr launch variants
     query_ptr,
     key_ptr,
     value_ptr,

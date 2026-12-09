@@ -207,5 +207,8 @@ def _register() -> None:
 
 # Install at import so every kernel's cache identity is settled before the first
 # compile; installing later would recompile kernels that were already cached.
-if torch.version.hip is not None and (_PINS_WARP_PIPELINE_MEMORY or _FENCES_GLOBAL_MEMORY):
+if (
+    torch.version.hip is not None  # noqa: TID251 - import-time ROCm compiler hook check
+    and (_PINS_WARP_PIPELINE_MEMORY or _FENCES_GLOBAL_MEMORY)
+):
     _register()

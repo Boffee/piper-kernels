@@ -6,9 +6,15 @@ without explicit justification and review.
 """
 
 import ast
+import difflib
 import importlib
+import inspect
+import os
 import types
+import typing
 from pathlib import Path
+
+import torch
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_ROOT = _REPO_ROOT / "src" / "piper_kernels"
@@ -196,6 +202,26 @@ _MAX_TEST_PRIVATE_IMPORTS = 337
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
 _MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 12
 _MAX_TEST_PRIVATE_MONKEYPATCHES = 42
+
+# Structure-independent architectural ratchets (lower monotonically as cleanup lands).
+_MAX_INTERNAL_IMPORT_CYCLES = 13
+_MAX_INFERENCE_HOST_READBACK_FILES = 3
+_MAX_HOST_FILE_LEVEL_NOQA = 5
+
+_PUBLIC_API_SNAPSHOT_PATH = _TESTS_ROOT / "public_api_snapshot.txt"
+_PUBLIC_DUNDERS = frozenset(
+    {
+        "__init__",
+        "__enter__",
+        "__exit__",
+        "__len__",
+        "__contains__",
+        "__getitem__",
+        "__iter__",
+        "__call__",
+    }
+)
+_HOST_READBACK_ATTRS = frozenset({"item", "cpu", "tolist", "numpy"})
 
 _PASS_BASE_NAMES = frozenset(
     {
@@ -861,6 +887,24 @@ def test_architecture_detectors_catch_violations() -> None:
         == 0
     )
 
+    assert _find_import_cycles({"a": {"b"}, "b": {"a"}, "c": {"c"}, "d": {"e"}, "e": set()}) == [
+        ["a", "b"],
+        ["c"],
+    ]
+    assert _find_import_cycles({"a": {"b"}, "b": {"c"}, "c": set()}) == []
+
+    assert _has_jit_decorator(ast.parse("@triton.jit\ndef k(): pass\n"))
+    assert _has_jit_decorator(ast.parse("@gluon.jit()\ndef k(): pass\n"))
+    assert not _has_jit_decorator(ast.parse("def host_fn(): pass\n"))
+
+    assert _host_readback_calls("x.item(); y.cpu().tolist(); z.numpy()\n") == [
+        (1, "cpu"),
+        (1, "item"),
+        (1, "numpy"),
+        (1, "tolist"),
+    ]
+    assert _host_readback_calls("x.to(device=dev)\n") == []
+
 
 def test_every_native_launch_and_descriptor_has_an_explicit_device_context() -> None:
     """Audit native launch ownership across src/ without importing optional dependencies."""
@@ -902,56 +946,369 @@ def test_every_native_launch_and_descriptor_has_an_explicit_device_context() -> 
     assert not unguarded, unguarded
 
 
-_MATH_FLOAT_PREDICATES = frozenset({"isfinite", "isnan", "isinf"})
-_RAW_MATH_FLOAT_PREDICATE_ALLOWLIST = frozenset({"src/piper_kernels/_validation.py"})
+def _format_annotation(ann: object) -> str:
+    if isinstance(ann, str):
+        res = ann
+    elif ann is type(None):
+        res = "None"
+    elif ann is Ellipsis:
+        res = "..."
+    elif ann is typing.ClassVar:
+        res = "ClassVar"
+    elif isinstance(ann, typing.ForwardRef):
+        res = ann.__forward_arg__
+    elif isinstance(ann, types.UnionType):
+        res = " | ".join(_format_annotation(arg) for arg in typing.get_args(ann))
+    elif (origin := typing.get_origin(ann)) is typing.Literal:
+        args = ", ".join(repr(arg) for arg in typing.get_args(ann))
+        res = f"Literal[{args}]"
+    elif origin is not None:
+        args = ", ".join(_format_annotation(arg) for arg in typing.get_args(ann))
+        res = f"{_format_annotation(origin)}[{args}]"
+    elif isinstance(ann, type):
+        res = f"torch.{ann.__qualname__}" if ann.__module__ == "torch" else ann.__qualname__
+    elif isinstance(ann, typing.TypeAliasType):
+        res = ann.__name__
+    else:
+        res = repr(ann)
+    return res
 
 
-def _raw_math_float_predicates(path: Path) -> list[tuple[int, str]]:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    math_aliases: set[str] = set()
+def _format_default(val: object) -> str:
+    if isinstance(val, torch.dtype):
+        return str(val)
+    if isinstance(val, types.FunctionType):
+        return f"<fn {val.__name__}>"
+    return repr(val)
+
+
+def _format_signature(obj: object) -> str:
+    try:
+        sig = inspect.signature(obj)  # type: ignore[arg-type]
+    except TypeError, ValueError:
+        return "(...)"
+    parts: list[str] = []
+    pos_only = False
+    kw_only = False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+            pos_only = True
+        elif pos_only:
+            parts.append("/")
+            pos_only = False
+        if param.kind == inspect.Parameter.KEYWORD_ONLY and not kw_only:
+            parts.append("*")
+            kw_only = True
+        elif param.kind == inspect.Parameter.VAR_POSITIONAL:
+            kw_only = True
+        prefix = (
+            "*"
+            if param.kind == inspect.Parameter.VAR_POSITIONAL
+            else ("**" if param.kind == inspect.Parameter.VAR_KEYWORD else "")
+        )
+        chunk = f"{prefix}{param.name}"
+        if param.annotation is not inspect.Parameter.empty:
+            chunk += f": {_format_annotation(param.annotation)}"
+        if param.default is not inspect.Parameter.empty:
+            chunk += f" = {_format_default(param.default)}"
+        parts.append(chunk)
+    if pos_only:
+        parts.append("/")
+    ret = ""
+    if sig.return_annotation is not inspect.Signature.empty:
+        ret = f" -> {_format_annotation(sig.return_annotation)}"
+    return f"({', '.join(parts)}){ret}"
+
+
+def _render_class_api(name: str, cls: type) -> list[str]:
+    bases = [base.__name__ for base in cls.__bases__ if base is not object]
+    base_str = f"({', '.join(bases)})" if bases else ""
+    out = [f"class {name}{base_str}:"]
+    annotations = {k: v for k, v in inspect.get_annotations(cls).items() if not k.startswith("_")}
+    members: list[str] = [f"  field {k}: {_format_annotation(v)}" for k, v in annotations.items()]
+
+    for mname, raw in cls.__dict__.items():
+        if mname.startswith("_") and mname not in _PUBLIC_DUNDERS:
+            continue
+        if mname == "__init__" and getattr(raw, "__module__", None) == "typing":
+            continue
+        if isinstance(raw, property):
+            ret = ""
+            if raw.fget is not None:
+                sig = inspect.signature(raw.fget)
+                if sig.return_annotation is not inspect.Signature.empty:
+                    ret = f" -> {_format_annotation(sig.return_annotation)}"
+            rw = "property(rw)" if raw.fset is not None else "property"
+            members.append(f"  {rw} {mname}{ret}")
+        elif isinstance(raw, (staticmethod, classmethod)):
+            members.append(f"  {type(raw).__name__} {mname}{_format_signature(raw.__func__)}")
+        elif inspect.isfunction(raw) or inspect.ismethoddescriptor(raw) or inspect.isbuiltin(raw):
+            members.append(f"  def {mname}{_format_signature(raw)}")
+        elif isinstance(raw, types.MemberDescriptorType) and mname in annotations:
+            continue
+        elif not callable(raw):
+            members.append(f"  attr {mname}: {type(raw).__name__}")
+
+    out.extend(sorted(set(members)))
+    return out
+
+
+def _render_public_api_snapshot() -> str:
+    """Render canonical public package signatures and registered custom_op schemas."""
+    lines: list[str] = []
+    domain_owner: dict[int, str] = {}
+    domain_pkgs = sorted(
+        ".".join(Path(init_rel).relative_to("src").parts[:-1])
+        for init_rel in _PUBLIC_PACKAGE_INITS
+        if init_rel != "src/piper_kernels/__init__.py"
+    )
+    for pkg_name in domain_pkgs:
+        mod = importlib.import_module(pkg_name)
+        lines.append(f"[{pkg_name}]")
+        for sym in sorted(mod.__all__):
+            obj = getattr(mod, sym)
+            if isinstance(obj, types.ModuleType):
+                lines.append(f"module {sym} -> {obj.__name__}")
+                continue
+            domain_owner[id(obj)] = f"{pkg_name}.{sym}"
+            if inspect.isclass(obj):
+                lines.extend(_render_class_api(sym, obj))
+            elif inspect.isfunction(obj):
+                lines.append(f"def {sym}{_format_signature(obj)}")
+            elif isinstance(obj, typing.TypeAliasType):
+                lines.append(f"type {sym} = {_format_annotation(obj.__value__)}")
+            elif isinstance(obj, types.UnionType) or typing.get_origin(obj) is not None:
+                lines.append(f"type {sym} = {_format_annotation(obj)}")
+            else:
+                lines.append(f"const {sym} = {obj!r}")
+        lines.append("")
+
+    root_mod = importlib.import_module("piper_kernels")
+    lines.append("[piper_kernels]")
+    for sym in sorted(root_mod.__all__):
+        obj = getattr(root_mod, sym)
+        if isinstance(obj, types.ModuleType):
+            lines.append(f"module {sym} -> {obj.__name__}")
+        else:
+            lines.append(f"reexport {sym} -> {domain_owner[id(obj)]}")
+    lines.append("")
+
+    lines.append("[custom_ops]")
+    for op_name in sorted(_REGISTERED_CUSTOM_OPS):
+        namespace, name = op_name.split("::", 1)
+        packet = getattr(getattr(torch.ops, namespace), name)
+        lines.append(str(packet.default._schema))
+
+    return "\n".join(lines) + "\n"
+
+
+def _find_import_cycles(adjacency: dict[str, set[str]]) -> list[list[str]]:
+    """Return sorted strongly connected components representing import cycles."""
+    next_index = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    stack: list[str] = []
+    cycles: list[list[str]] = []
+
+    def strong_connect(node: str) -> None:
+        nonlocal next_index
+        indices[node] = lowlink[node] = next_index
+        next_index += 1
+        stack.append(node)
+        on_stack.add(node)
+
+        for dep in sorted(adjacency.get(node, ())):
+            if dep not in indices:
+                strong_connect(dep)
+                lowlink[node] = min(lowlink[node], lowlink[dep])
+            elif dep in on_stack:
+                lowlink[node] = min(lowlink[node], indices[dep])
+
+        if lowlink[node] == indices[node]:
+            component: list[str] = []
+            while True:
+                member = stack.pop()
+                on_stack.remove(member)
+                component.append(member)
+                if member == node:
+                    break
+            if len(component) > 1 or node in adjacency.get(node, ()):
+                cycles.append(sorted(component))
+
+    for node in sorted(adjacency):
+        if node not in indices:
+            strong_connect(node)
+
+    return sorted(cycles)
+
+
+def _resolve_import_from_edges(
+    node: ast.ImportFrom,
+    mod: str,
+    rel: Path,
+    known: set[str],
+) -> set[str]:
+    if node.level == 0:
+        base = node.module or ""
+    else:
+        pkg_parts = list(rel.parts[:-1])
+        up = node.level - 1
+        if up > len(pkg_parts):
+            return set()
+        prefix = ["piper_kernels", *pkg_parts[: len(pkg_parts) - up]]
+        if node.module:
+            prefix.append(node.module)
+        base = ".".join(prefix)
+
+    edges: set[str] = set()
+    matched_submodule = False
+    for alias in node.names:
+        candidate = f"{base}.{alias.name}" if base else alias.name
+        if candidate in known and candidate != mod:
+            edges.add(candidate)
+            matched_submodule = True
+    if (
+        base in known
+        and base != mod
+        and (node.module is not None or not matched_submodule)
+        and any(f"{base}.{alias.name}" not in known for alias in node.names)
+    ):
+        edges.add(base)
+    return edges
+
+
+def _build_src_module_graph() -> dict[str, set[str]]:
+    """Build exact internal module dependency adjacency map across src/piper_kernels/."""
+    mod_for_path: dict[Path, str] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        parts = list(rel.parts)
+        parts = (
+            parts[:-1]
+            if parts[-1] == "__init__.py"
+            else [*parts[:-1], parts[-1].removesuffix(".py")]
+        )
+        mod_for_path[path] = ".".join(["piper_kernels", *parts])
+
+    known = set(mod_for_path.values())
+    adjacency: dict[str, set[str]] = {mod: set() for mod in known}
+
+    for path, mod in mod_for_path.items():
+        rel = path.relative_to(_SRC_ROOT)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                adjacency[mod].update(
+                    alias.name for alias in node.names if alias.name in known and alias.name != mod
+                )
+            elif isinstance(node, ast.ImportFrom):
+                adjacency[mod].update(_resolve_import_from_edges(node, mod, rel, known))
+
+    return adjacency
+
+
+def _has_jit_decorator(tree: ast.AST) -> bool:
+    """Classify modules containing Triton/Gluon JIT kernels by decorator rather than filename."""
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            if isinstance(dec, ast.Attribute) and dec.attr == "jit":
+                return True
+            if (
+                isinstance(dec, ast.Call)
+                and isinstance(dec.func, ast.Attribute)
+                and dec.func.attr in ("jit", "autotune")
+            ):
+                return True
+    return False
+
+
+def _host_readback_calls(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
+    """Return ``(lineno, attr)`` hits for host-readback calls (item/cpu/tolist/numpy)."""
+    tree = ast.parse(source, filename=filename)
     hits: list[tuple[int, str]] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "math":
-                    math_aliases.add(alias.asname or "math")
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "math":
-            for alias in node.names:
-                if alias.name in _MATH_FLOAT_PREDICATES:
-                    hits.append((node.lineno, f"math.{alias.name}"))
-    if math_aliases:
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Attribute)
-                and isinstance(node.value, ast.Name)
-                and node.value.id in math_aliases
-                and node.attr in _MATH_FLOAT_PREDICATES
-            ):
-                hits.append((node.lineno, f"math.{node.attr}"))
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _HOST_READBACK_ATTRS
+        ):
+            hits.append((node.lineno, node.func.attr))
     return sorted(hits)
 
 
-def test_no_raw_math_float_predicates_in_src() -> None:
-    """Require scalar finiteness checks in src/ to route through _validation.py."""
-    actual: dict[str, list[tuple[int, str]]] = {}
-    for path in _iter_python_files(_SRC_ROOT):
-        hits = _raw_math_float_predicates(path)
-        if hits:
-            actual[path.relative_to(_REPO_ROOT).as_posix()] = hits
+def test_public_api_and_custom_op_schemas_match_snapshot() -> None:
+    """Catch accidental public signature or custom_op schema drift via a checked-in snapshot."""
+    actual = _render_public_api_snapshot()
+    if os.environ.get("UPDATE_API_SNAPSHOT") == "1":
+        _PUBLIC_API_SNAPSHOT_PATH.write_text(actual, encoding="utf-8", newline="\n")
 
-    unexpected = {
-        rel: hits
-        for rel, hits in sorted(actual.items())
-        if rel not in _RAW_MATH_FLOAT_PREDICATE_ALLOWLIST
-    }
-    assert not unexpected, (
-        "Use piper_kernels._validation helpers instead of raw math.isfinite/isnan/isinf "
-        f"in src/piper_kernels/ (SymFloat-safe under torch.compile): {unexpected}"
+    assert _PUBLIC_API_SNAPSHOT_PATH.exists(), (
+        f"Missing {_PUBLIC_API_SNAPSHOT_PATH}. Generate with: "
+        "UPDATE_API_SNAPSHOT=1 uv run pytest tests/test_architecture.py"
     )
-    stale = sorted(_RAW_MATH_FLOAT_PREDICATE_ALLOWLIST - set(actual))
-    assert not stale, (
-        "Remove unused entries from _RAW_MATH_FLOAT_PREDICATE_ALLOWLIST in "
-        f"tests/test_architecture.py: {stale}"
+    expected = _PUBLIC_API_SNAPSHOT_PATH.read_text(encoding="utf-8")
+    if actual != expected:
+        diff = "".join(
+            difflib.unified_diff(
+                expected.splitlines(keepends=True),
+                actual.splitlines(keepends=True),
+                fromfile="tests/public_api_snapshot.txt",
+                tofile="current public API + custom_ops",
+            )
+        )
+        raise AssertionError(
+            "Public API or custom_op schema drift detected! Review the diff carefully; "
+            "if intentional, regenerate with:\n"
+            "  UPDATE_API_SNAPSHOT=1 uv run pytest tests/test_architecture.py\n\n"
+            f"{diff}"
+        )
+
+
+def test_no_new_internal_import_cycles() -> None:
+    """Keep internal module import cycles monotonically non-increasing across src/."""
+    cycles = _find_import_cycles(_build_src_module_graph())
+    assert len(cycles) <= _MAX_INTERNAL_IMPORT_CYCLES, (
+        f"Internal import cycles grew to {len(cycles)} (max {_MAX_INTERNAL_IMPORT_CYCLES}). "
+        f"Break the cycle (e.g., extract shared contracts/types): {cycles}"
+    )
+
+
+def test_no_new_host_readbacks_in_inference_modules() -> None:
+    """Block new .item()/.cpu()/.tolist()/.numpy() host readbacks outside references & weights/."""
+    offenders: dict[str, list[tuple[int, str]]] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        if rel.parts[0] == "weights" or rel.stem in ("reference", "_reference"):
+            continue
+        hits = _host_readback_calls(path.read_text(encoding="utf-8"), str(path))
+        if hits:
+            offenders[path.relative_to(_REPO_ROOT).as_posix()] = hits
+
+    assert len(offenders) <= _MAX_INFERENCE_HOST_READBACK_FILES, (
+        f"Inference modules with host-readback calls grew to {len(offenders)} "
+        f"(max {_MAX_INFERENCE_HOST_READBACK_FILES}; avoid .item()/.cpu()/.tolist()/.numpy() "
+        f"on inference paths): {sorted(offenders)}"
+    )
+
+
+def test_no_new_host_file_level_ruff_noqa() -> None:
+    """Prevent new file-level `# ruff: noqa` silences on non-JIT host Python modules."""
+    host_noqa_files: list[str] = []
+    for path in _iter_python_files(_SRC_ROOT):
+        source = path.read_text(encoding="utf-8")
+        if "# ruff: noqa" not in source:
+            continue
+        tree = ast.parse(source, filename=str(path))
+        if not _has_jit_decorator(tree):
+            host_noqa_files.append(path.relative_to(_REPO_ROOT).as_posix())
+
+    assert len(host_noqa_files) <= _MAX_HOST_FILE_LEVEL_NOQA, (
+        f"Non-JIT host files with file-level `# ruff: noqa` grew to {len(host_noqa_files)} "
+        f"(max {_MAX_HOST_FILE_LEVEL_NOQA}); use narrow per-function `# noqa` with a reason "
+        f"instead: {host_noqa_files}"
     )
 
 

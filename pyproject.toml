@@ -67,9 +67,9 @@ line-length = 100
 
 [tool.ruff.lint]
 select = [
-    "E", "F", "W", "I", "N", "ANN", "B", "A", "COM", "C4",
+    "E", "F", "W", "I", "N", "ANN", "B", "A", "COM", "C4", "C90",
     "DTZ", "EXE", "PIE", "T20", "PT", "SIM", "ARG", "PTH",
-    "ERA", "RUF", "PL",
+    "ERA", "RUF", "PL", "TID251",
 ]
 ignore = [
     "ANN002",
@@ -80,8 +80,21 @@ ignore = [
     "PLR2004",
 ]
 
+[tool.ruff.lint.mccabe]
+max-complexity = 20
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"math.isfinite".msg = "Use piper_kernels._validation helpers (SymFloat-safe under torch.compile)"
+"math.isnan".msg = "Use piper_kernels._validation helpers (SymFloat-safe under torch.compile)"
+"math.isinf".msg = "Use piper_kernels._validation helpers (SymFloat-safe under torch.compile)"
+"torch.version.hip".msg = "Use AcceleratorTarget from piper_kernels._triton.targets"
+"torch.cuda.get_device_capability".msg = "Use AcceleratorTarget from piper_kernels._triton.targets (ROCm gfx120x reports CUDA (12, 0))"
+"torch.cuda.synchronize".msg = "Inference operators must not synchronize the GPU stream"
+
 [tool.ruff.lint.per-file-ignores]
 "benchmarks/*.py" = ["T201"]
+"benchmarks/**/*.py" = ["TID251"]
+"scripts/**/*.py" = ["TID251"]
 "src/piper_kernels/_triton/*.py" = ["ANN", "PLR0913", "PLR0917"]
 "src/piper_kernels/**/kernels/**/*.py" = ["ANN", "PLR0913", "PLR0917"]
 "src/piper_kernels/**/kernels.py" = ["ANN", "PLR0913", "PLR0917"]
@@ -90,7 +103,7 @@ ignore = [
 "src/piper_kernels/attention/_piper/_quantization.py" = [
     "ANN", "PLR0913", "PLR0917",
 ]
-"tests/**/*.py" = ["ANN", "ARG", "PLR2004", "S101"]
+"tests/**/*.py" = ["ANN", "ARG", "C901", "PLR2004", "S101", "TID251"]
 
 [tool.ruff.lint.pylint]
 max-args = 10

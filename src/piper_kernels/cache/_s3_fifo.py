@@ -335,7 +335,7 @@ def _s3_commit_slots_batch(
 
 
 @triton.jit
-def _s3_admit_batch_engine(
+def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
     admit_buf_ptr,
     n_admit_lim,
     cur_step,
