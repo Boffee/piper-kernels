@@ -27,6 +27,7 @@ from ._recurrent._ops import (
     ConvActivation,
     causal_conv1d,
 )
+from ._sampling import speculative_verify, top_k_top_p_sample
 
 __all__ = [
     "ConvActivation",
@@ -52,4 +53,6 @@ __all__ = [
     "prepare_input",
     "rms_norm",
     "softplus_decay_gates",
+    "speculative_verify",
+    "top_k_top_p_sample",
 ]

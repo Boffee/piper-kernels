@@ -59,6 +59,8 @@ _REGISTERED_CUSTOM_OPS = frozenset(
         "piper_kernels::prepare_attention_qkv",
         "piper_kernels::sparse_indexer_topk",
         "piper_kernels::sparse_piper_attention",
+        "piper_kernels::speculative_verify",
+        "piper_kernels::top_k_top_p_sample",
         "piper_kernels::trellis_attention_decode",
         "piper_kernels::trellis_kv_freeze_pages_",
     }

@@ -114,6 +114,8 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "prepare_input",
         "rms_norm",
         "softplus_decay_gates",
+        "speculative_verify",
+        "top_k_top_p_sample",
     ]
     assert piper_kernels.weights.__all__ == [
         "SUPPORTED_GROUP_SIZES",
