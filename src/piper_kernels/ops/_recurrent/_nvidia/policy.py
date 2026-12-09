@@ -25,9 +25,10 @@ def select_gdn_recurrent_schedule(
     *,
     d_v: int = 0,
     has_rms_norm: bool = False,
+    seq_len: int = 1,
 ) -> GdnRecurrentSchedule:
     """Return zero-spill ``GdnRecurrentSchedule`` for ``gdn_recurrent_kernel`` on SM80+."""
-    del target
+    del target, seq_len
     if has_rms_norm and block_k <= 64 and 0 < d_v <= 64:
         # Hold full d_v <= 64 heads in-register (0 spills across SM80-SM121).
         full_v = max(16, next_pow2(d_v))

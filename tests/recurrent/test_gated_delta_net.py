@@ -1850,9 +1850,11 @@ def _gdn_zero_spill_specs(
     }
 
     def _rec_spec(
-        block_k: int, *, d_v: int = 0, fused: bool = False
+        block_k: int, *, d_v: int = 0, fused: bool = False, seq_len: int = 1
     ) -> tuple[ASTSource, int, int | None, bool]:
-        rec = triton_gdn._select_recurrent_schedule(accel, block_k, d_v=d_v, has_rms_norm=fused)
+        rec = triton_gdn._select_recurrent_schedule(
+            accel, block_k, d_v=d_v, has_rms_norm=fused, seq_len=seq_len
+        )
         fuse_norm = fused and d_v > 0 and rec.block_v >= d_v
         sig = {**rec_sig, "o_ptr": "*fp32"} if (fused and not fuse_norm) else rec_sig
         return (
@@ -1872,12 +1874,10 @@ def _gdn_zero_spill_specs(
                     "has_state_indices": True,
                     "has_pending": True,
                     "has_conv": False,
-                    "use_conv_shiftreg": False,
                     "has_conv_bias": False,
                     "apply_silu": False,
                     "has_conv_state": False,
                     "pow2_ring": False,
-                    "xd_contiguous": True,
                     "kernel_size": 1,
                     "commit_x": True,
                     "block_k": block_k,
@@ -2026,6 +2026,7 @@ def _gdn_zero_spill_specs(
         specs.extend(
             [
                 _rec_spec(64),
+                _rec_spec(128, d_v=128, fused=True, seq_len=4),
                 _rec_spec(256),
                 _scan_spec(sched_d64, 64),
                 _out_spec(out_sig, sched_d64, fused_norm=True),
@@ -2037,13 +2038,20 @@ def _gdn_zero_spill_specs(
         *,
         d_v: int = 128,
         has_rms_norm: bool = False,
+        seq_len: int = 1,
+        use_qk_l2norm: bool = True,
         pow2_ring: bool = True,
         kernel_size: int = 4,
         commit_x: bool = True,
     ) -> tuple[ASTSource, int, int | None, bool]:
-        sched = triton_gdn._select_recurrent_schedule(accel, bk, d_v=d_v, has_rms_norm=has_rms_norm)
+        sched = triton_gdn._select_recurrent_schedule(
+            accel,
+            bk,
+            d_v=d_v,
+            has_rms_norm=has_rms_norm and use_qk_l2norm,
+            seq_len=seq_len if use_qk_l2norm else max(seq_len, 4),
+        )
         fuse_norm = has_rms_norm and sched.block_v >= d_v
-        use_shiftreg = sched.block_v <= 32
         sig = rec_sig if (not has_rms_norm or fuse_norm) else {**rec_sig, "o_ptr": "*fp32"}
         return (
             ASTSource(
@@ -2053,7 +2061,7 @@ def _gdn_zero_spill_specs(
                     "has_g": True,
                     "fuse_softplus": True,
                     "has_dt_bias": True,
-                    "use_qk_l2norm": True,
+                    "use_qk_l2norm": use_qk_l2norm,
                     "fuse_norm": fuse_norm,
                     "has_norm_weight": fuse_norm,
                     "has_norm_gate": fuse_norm,
@@ -2062,12 +2070,10 @@ def _gdn_zero_spill_specs(
                     "has_state_indices": True,
                     "has_pending": False,
                     "has_conv": True,
-                    "use_conv_shiftreg": use_shiftreg,
                     "has_conv_bias": True,
                     "apply_silu": True,
                     "has_conv_state": True,
                     "pow2_ring": pow2_ring,
-                    "xd_contiguous": True,
                     "kernel_size": kernel_size,
                     "commit_x": commit_x,
                     "block_k": bk,
@@ -2085,12 +2091,24 @@ def _gdn_zero_spill_specs(
             _conv_rec_spec(128, d_v=128, has_rms_norm=False, pow2_ring=False),
             _conv_rec_spec(128, d_v=128, has_rms_norm=False, pow2_ring=True, commit_x=False),
             _conv_rec_spec(128, d_v=128, has_rms_norm=True, pow2_ring=True),
+            _conv_rec_spec(128, d_v=128, has_rms_norm=True, use_qk_l2norm=False),
             _conv_rec_spec(64, d_v=64, has_rms_norm=True, pow2_ring=True),
+            _conv_rec_spec(64, d_v=64, has_rms_norm=True, use_qk_l2norm=False),
             _conv_rec_spec(64, d_v=64, has_rms_norm=False, pow2_ring=True),
             _conv_rec_spec(64, d_v=32, has_rms_norm=True, pow2_ring=False),
             _conv_rec_spec(256, d_v=128, has_rms_norm=False, pow2_ring=True),
         ]
     )
+    if target.backend == "hip":
+        specs.extend(
+            [
+                _conv_rec_spec(128, d_v=128, has_rms_norm=True, seq_len=4, pow2_ring=True),
+                _conv_rec_spec(128, d_v=128, has_rms_norm=True, seq_len=4, pow2_ring=False),
+                _conv_rec_spec(
+                    128, d_v=128, has_rms_norm=True, seq_len=4, pow2_ring=True, commit_x=False
+                ),
+            ]
+        )
     return specs
 
 
@@ -2119,13 +2137,15 @@ def test_gdn_rdna4_policy_schedules(arch: str) -> None:
     )
 
     # NVIDIA SM80+ fuses d_k/d_v <= 64 in-register (0 spills) and keeps split-V at d=128
-    # to saturate 82-170 SMs without spilling. Both NVIDIA and RDNA4 schedules are conv-agnostic.
+    # to saturate 82-170 SMs without spilling (invariant across seq_len).
     sm120 = AcceleratorTarget.from_compiler_target(GPUTarget("cuda", 120, 32))
-    nv_64 = triton_gdn._select_recurrent_schedule(sm120, 64, d_v=64, has_rms_norm=True)
+    nv_64 = triton_gdn._select_recurrent_schedule(sm120, 64, d_v=64, has_rms_norm=True, seq_len=8)
     assert (nv_64.block_v, nv_64.num_warps) == (64, 8)
     nv_64_32 = triton_gdn._select_recurrent_schedule(sm120, 64, d_v=32, has_rms_norm=True)
     assert (nv_64_32.block_v, nv_64_32.num_warps) == (32, 2)
-    nv_128 = triton_gdn._select_recurrent_schedule(sm120, 128, d_v=128, has_rms_norm=True)
+    nv_128 = triton_gdn._select_recurrent_schedule(
+        sm120, 128, d_v=128, has_rms_norm=True, seq_len=8
+    )
     assert (nv_128.block_v, nv_128.num_warps) == (16, 2)
     nv_256 = triton_gdn._select_recurrent_schedule(sm120, 256)
     assert (nv_256.block_v, nv_256.num_warps) == (16, 4)
@@ -2161,6 +2181,38 @@ def test_gdn_rdna4_policy_schedules(arch: str) -> None:
         ).lds_only_fences
         is False
     )
+
+
+@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
+def test_gdn_rdna4_multitoken_policy_schedules(arch: str) -> None:
+    target = AcceleratorTarget("hip", arch)
+
+    # Single-threshold RDNA4 policy: block_k == 128 switches to block_v=32, num_warps=4 at
+    # seq_len >= 4; block_k <= 64 and small d_v <= 32 stay full-head fused at any seq_len.
+    for seq_len in (1, 2, 3):
+        s_norm = triton_gdn._select_recurrent_schedule(
+            target, 128, d_v=128, has_rms_norm=True, seq_len=seq_len
+        )
+        s_plain = triton_gdn._select_recurrent_schedule(target, 128, seq_len=seq_len)
+        assert (s_norm.block_v, s_norm.num_warps, s_norm.lds_only_fences) == (128, 16, True)
+        assert (s_plain.block_v, s_plain.num_warps, s_plain.lds_only_fences) == (64, 8, True)
+    for seq_len in (4, 8, 15):
+        s_norm = triton_gdn._select_recurrent_schedule(
+            target, 128, d_v=128, has_rms_norm=True, seq_len=seq_len
+        )
+        s_plain = triton_gdn._select_recurrent_schedule(target, 128, seq_len=seq_len)
+        assert (s_norm.block_v, s_norm.num_warps, s_norm.lds_only_fences) == (32, 4, True)
+        assert (s_plain.block_v, s_plain.num_warps, s_plain.lds_only_fences) == (32, 4, True)
+
+    for seq_len in (1, 4, 8, 15):
+        s_d64 = triton_gdn._select_recurrent_schedule(
+            target, 64, d_v=64, has_rms_norm=True, seq_len=seq_len
+        )
+        s_d32 = triton_gdn._select_recurrent_schedule(
+            target, 128, d_v=32, has_rms_norm=True, seq_len=seq_len
+        )
+        assert (s_d64.block_v, s_d64.num_warps, s_d64.lds_only_fences) == (64, 4, True)
+        assert (s_d32.block_v, s_d32.num_warps, s_d32.lds_only_fences) == (32, 8, True)
 
 
 @pytest.mark.parametrize(
@@ -2699,6 +2751,36 @@ def test_gdn_fused_conv_multi_step_read_only_overflow_and_edge_modes(device: str
         )
         torch.testing.assert_close(out_sl, ref_sl, atol=2e-2, rtol=2e-2)
 
+        # 6. Fused conv with use_qk_l2norm=False + RMSNorm caps block_v <= 32 cleanly.
+        nw = torch.randn(d_v, device=device, dtype=torch.bfloat16) * 0.2 + 1.0
+        out_nl2, launched_nl2 = _record_triton_launches(
+            lambda: gated_delta_net(
+                q4[:, :1],
+                k4[:, :1],
+                v4[:, :1],
+                g4[:, :1],
+                b4[:, :1],
+                use_qk_l2norm=False,
+                norm_weight=nw,
+                norm_eps=1e-6,
+                conv_weight=cw,
+            )
+        )
+        assert launched_nl2[0] == "gdn_recurrent_kernel", launched_nl2
+        assert "causal_conv1d_step_kernel" not in launched_nl2, launched_nl2
+        ref_nl2 = gated_delta_net_reference(
+            q4[:, :1],
+            k4[:, :1],
+            v4[:, :1],
+            g4[:, :1],
+            b4[:, :1],
+            use_qk_l2norm=False,
+            norm_weight=nw,
+            norm_eps=1e-6,
+            conv_weight=cw,
+        )
+        torch.testing.assert_close(out_nl2, ref_nl2, atol=2e-2, rtol=2e-2)
+
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_gdn_fused_conv_fp32_weight_shiftreg_dtype_parity(device: str) -> None:
@@ -3133,7 +3215,7 @@ def test_gdn_fused_conv_strided_qkv_parity(device: str) -> None:
     dt_bias = torch.randn(h_v, device=device, dtype=torch.float32) * 0.1
 
     with torch.inference_mode():
-        # Non-contiguous last-dim Q/K/V (xd_contiguous=False) on fused inline commit and fallback.
+        # Non-contiguous last-dim Q/K/V on fused inline commit and fallback.
         for ks, dil, rsz in ((4, 1, 16), (4, 2, 8)):
             cw_s = torch.randn(c_dim, ks, device=device, dtype=torch.bfloat16) * 0.2
             q_s = (

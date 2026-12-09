@@ -25,22 +25,27 @@ def select_gdn_recurrent_schedule(
     *,
     d_v: int = 0,
     has_rms_norm: bool = False,
+    seq_len: int = 1,
 ) -> GdnRecurrentSchedule:
     """Return zero-spill RDNA4 launch parameters for ``gdn_recurrent_kernel``."""
     del target
-    if has_rms_norm and block_k <= 128 and 0 < d_v <= 128:
-        # Hold the full head in one workgroup so per-head RMSNorm + gate runs in-register
-        # without an extra launch (0 spills across non-conv, pending-replay, and fused conv1d).
-        full_v = max(16, next_pow2(d_v))
-        if block_k <= 64:
-            num_warps = 8 if full_v > 64 else (4 if full_v > 32 else 2)
-        else:
-            num_warps = 16 if full_v > 64 else 8
-        return GdnRecurrentSchedule(block_v=full_v, num_warps=num_warps, lds_only_fences=True)
     if block_k <= 64:
+        if has_rms_norm and 0 < d_v <= 128:
+            full_v = max(16, next_pow2(d_v))
+            num_warps = 8 if full_v > 64 else (4 if full_v > 32 else 2)
+            return GdnRecurrentSchedule(block_v=full_v, num_warps=num_warps, lds_only_fences=True)
         return GdnRecurrentSchedule(block_v=32, num_warps=2, lds_only_fences=True)
     if block_k <= 128:
-        # 64-wide FP32 V tiles (256B coalesced) maximize GDDR6 streaming at B=1..16.
+        # For M >= 4 speculative steps, 32-wide FP32 V tiles (128B RDNA4 cache lines, 4 warps)
+        # cut barrier/tail-wave overhead enough to beat full-head RMSNorm fusion and 64-wide V.
+        if seq_len >= 4 and not (has_rms_norm and 0 < d_v <= 32):
+            return GdnRecurrentSchedule(block_v=32, num_warps=4, lds_only_fences=True)
+        if has_rms_norm and 0 < d_v <= 128:
+            full_v = max(16, next_pow2(d_v))
+            return GdnRecurrentSchedule(
+                block_v=full_v, num_warps=16 if full_v > 64 else 8, lds_only_fences=True
+            )
+        # 64-wide FP32 V tiles (256B coalesced) maximize GDDR6 streaming for short steps (M <= 3).
         return GdnRecurrentSchedule(block_v=64, num_warps=8, lds_only_fences=True)
     return GdnRecurrentSchedule(block_v=32, num_warps=8, lds_only_fences=True)
 
