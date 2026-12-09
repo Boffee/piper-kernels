@@ -1854,7 +1854,10 @@ def _gdn_zero_spill_specs(
         block_k: int, *, d_v: int = 0, fused: bool = False, seq_len: int = 1
     ) -> tuple[ASTSource, int, int | None, bool]:
         rec = triton_gdn._select_recurrent_schedule(
-            accel, block_k, d_v=d_v, has_rms_norm=fused, seq_len=seq_len
+            accel,
+            triton_gdn.GdnRecurrentWorkload(
+                block_k=block_k, d_v=d_v, has_rms_norm=fused, seq_len=seq_len
+            ),
         )
         fuse_norm = fused and d_v > 0 and rec.block_v >= d_v
         sig = {**rec_sig, "o_ptr": "*fp32"} if (fused and not fuse_norm) else rec_sig
@@ -2047,10 +2050,13 @@ def _gdn_zero_spill_specs(
     ) -> tuple[ASTSource, int, int | None, bool]:
         sched = triton_gdn._select_recurrent_schedule(
             accel,
-            bk,
-            d_v=d_v,
-            has_rms_norm=has_rms_norm and use_qk_l2norm,
-            seq_len=seq_len if use_qk_l2norm else max(seq_len, 4),
+            triton_gdn.GdnRecurrentWorkload(
+                block_k=bk,
+                d_v=d_v,
+                has_rms_norm=has_rms_norm and use_qk_l2norm,
+                seq_len=seq_len if use_qk_l2norm else max(seq_len, 4),
+                commit=commit_x,
+            ),
         )
         fuse_norm = has_rms_norm and sched.block_v >= d_v
         sig = rec_sig if (not has_rms_norm or fuse_norm) else {**rec_sig, "o_ptr": "*fp32"}
@@ -2110,6 +2116,88 @@ def _gdn_zero_spill_specs(
                 ),
             ]
         )
+    if target.backend == "cuda" and not accel.is_sm12x:
+        # SM8x wider-head (total_heads >= 48) commit=True path requires contiguous 16-aligned state.
+        sched_h48 = triton_gdn._select_recurrent_schedule(
+            accel,
+            triton_gdn.GdnRecurrentWorkload(
+                block_k=128,
+                d_v=128,
+                has_rms_norm=True,
+                total_heads=48,
+                commit=True,
+                state_contiguous=True,
+            ),
+        )
+        eq1_keys = {
+            "stride_qd",
+            "stride_kd",
+            "stride_vd",
+            "stride_nw",
+            "stride_zd",
+            "stride_wk",
+            "stride_cb",
+            "stride_cp",
+            "stride_sv",
+            "stride_si",
+            "stride_pkd",
+            "stride_pvd",
+            "stride_pl",
+        }
+        contig_sig = {k: v for k, v in rec_sig.items() if k not in eq1_keys}
+        contig_sig["o_ptr"] = "*fp32"
+        arg_names = list(triton_gdn.gdn_recurrent_kernel.arg_names)
+        div16_keys = (
+            "state_ptr",
+            "q_ptr",
+            "k_ptr",
+            "v_ptr",
+            "o_ptr",
+            "d_k",
+            "d_v",
+            "stride_sb",
+            "stride_sh",
+            "stride_sk",
+            "stride_ob",
+            "stride_ot",
+            "stride_oh",
+        )
+        contig_attrs = {(arg_names.index(k),): [["tt.divisibility", 16]] for k in div16_keys}
+        specs.append(
+            (
+                ASTSource(
+                    triton_gdn.gdn_recurrent_kernel,
+                    contig_sig,
+                    constexprs={
+                        "has_g": True,
+                        "fuse_softplus": True,
+                        "has_dt_bias": True,
+                        "use_qk_l2norm": True,
+                        "fuse_norm": False,
+                        "has_norm_weight": False,
+                        "has_norm_gate": False,
+                        "norm_gate_silu": True,
+                        "has_state": True,
+                        "has_state_indices": True,
+                        "has_pending": False,
+                        "has_conv": True,
+                        "has_conv_bias": True,
+                        "apply_silu": True,
+                        "has_conv_state": True,
+                        "pow2_ring": True,
+                        "kernel_size": 4,
+                        "commit_x": True,
+                        "block_k": 128,
+                        "block_v": sched_h48.block_v,
+                        **dict.fromkeys(eq1_keys, 1),
+                    },
+                    attrs=contig_attrs,
+                ),
+                sched_h48.num_warps,
+                None,
+                sched_h48.lds_only_fences,
+            )
+        )
     return specs
 
 
@@ -2117,20 +2205,21 @@ def _gdn_zero_spill_specs(
 def test_gdn_rdna4_policy_schedules(arch: str) -> None:
     target = AcceleratorTarget("hip", arch)
 
-    rec_64 = triton_gdn._select_recurrent_schedule(target, 64)
-    rec_128 = triton_gdn._select_recurrent_schedule(target, 128)
-    rec_256 = triton_gdn._select_recurrent_schedule(target, 256)
+    w = triton_gdn.GdnRecurrentWorkload
+    rec_64 = triton_gdn._select_recurrent_schedule(target, w(64))
+    rec_128 = triton_gdn._select_recurrent_schedule(target, w(128))
+    rec_256 = triton_gdn._select_recurrent_schedule(target, w(256))
     assert (rec_64.block_v, rec_64.num_warps, rec_64.lds_only_fences) == (32, 2, True)
     assert (rec_128.block_v, rec_128.num_warps, rec_128.lds_only_fences) == (64, 8, True)
     assert (rec_256.block_v, rec_256.num_warps, rec_256.lds_only_fences) == (32, 8, True)
 
-    rec_128_norm = triton_gdn._select_recurrent_schedule(target, 128, d_v=128, has_rms_norm=True)
+    rec_128_norm = triton_gdn._select_recurrent_schedule(target, w(128, d_v=128, has_rms_norm=True))
     assert (rec_128_norm.block_v, rec_128_norm.num_warps, rec_128_norm.lds_only_fences) == (
         128,
         16,
         True,
     )
-    rec_64_norm = triton_gdn._select_recurrent_schedule(target, 64, d_v=64, has_rms_norm=True)
+    rec_64_norm = triton_gdn._select_recurrent_schedule(target, w(64, d_v=64, has_rms_norm=True))
     assert (rec_64_norm.block_v, rec_64_norm.num_warps, rec_64_norm.lds_only_fences) == (
         64,
         4,
@@ -2140,15 +2229,17 @@ def test_gdn_rdna4_policy_schedules(arch: str) -> None:
     # NVIDIA SM80+ fuses d_k/d_v <= 64 in-register (0 spills) and keeps split-V at d=128
     # to saturate 82-170 SMs without spilling (invariant across seq_len).
     sm120 = AcceleratorTarget.from_compiler_target(GPUTarget("cuda", 120, 32))
-    nv_64 = triton_gdn._select_recurrent_schedule(sm120, 64, d_v=64, has_rms_norm=True, seq_len=8)
+    nv_64 = triton_gdn._select_recurrent_schedule(
+        sm120, w(64, d_v=64, has_rms_norm=True, seq_len=8)
+    )
     assert (nv_64.block_v, nv_64.num_warps) == (64, 8)
-    nv_64_32 = triton_gdn._select_recurrent_schedule(sm120, 64, d_v=32, has_rms_norm=True)
+    nv_64_32 = triton_gdn._select_recurrent_schedule(sm120, w(64, d_v=32, has_rms_norm=True))
     assert (nv_64_32.block_v, nv_64_32.num_warps) == (32, 2)
     nv_128 = triton_gdn._select_recurrent_schedule(
-        sm120, 128, d_v=128, has_rms_norm=True, seq_len=8
+        sm120, w(128, d_v=128, has_rms_norm=True, seq_len=8)
     )
     assert (nv_128.block_v, nv_128.num_warps) == (16, 2)
-    nv_256 = triton_gdn._select_recurrent_schedule(sm120, 256)
+    nv_256 = triton_gdn._select_recurrent_schedule(sm120, w(256))
     assert (nv_256.block_v, nv_256.num_warps) == (16, 4)
 
     for dtype in (torch.bfloat16, torch.float16):
@@ -2175,7 +2266,7 @@ def test_gdn_rdna4_policy_schedules(arch: str) -> None:
 
     # Non-RDNA4 HIP targets stay on the generic conservative fallback without LDS-only fences.
     cdna = AcceleratorTarget("hip", "gfx942")
-    assert triton_gdn._select_recurrent_schedule(cdna, 128).lds_only_fences is False
+    assert triton_gdn._select_recurrent_schedule(cdna, w(128)).lds_only_fences is False
     assert (
         triton_gdn._select_chunk_schedule(
             cdna, dtype=torch.bfloat16, block_k=128, d_v=128
@@ -2187,33 +2278,87 @@ def test_gdn_rdna4_policy_schedules(arch: str) -> None:
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 def test_gdn_rdna4_multitoken_policy_schedules(arch: str) -> None:
     target = AcceleratorTarget("hip", arch)
+    w = triton_gdn.GdnRecurrentWorkload
 
     # Single-threshold RDNA4 policy: block_k == 128 switches to block_v=32, num_warps=4 at
     # seq_len >= 4; block_k <= 64 and small d_v <= 32 stay full-head fused at any seq_len.
     for seq_len in (1, 2, 3):
         s_norm = triton_gdn._select_recurrent_schedule(
-            target, 128, d_v=128, has_rms_norm=True, seq_len=seq_len
+            target, w(128, d_v=128, has_rms_norm=True, seq_len=seq_len)
         )
-        s_plain = triton_gdn._select_recurrent_schedule(target, 128, seq_len=seq_len)
+        s_plain = triton_gdn._select_recurrent_schedule(target, w(128, seq_len=seq_len))
         assert (s_norm.block_v, s_norm.num_warps, s_norm.lds_only_fences) == (128, 16, True)
         assert (s_plain.block_v, s_plain.num_warps, s_plain.lds_only_fences) == (64, 8, True)
     for seq_len in (4, 8, 15):
         s_norm = triton_gdn._select_recurrent_schedule(
-            target, 128, d_v=128, has_rms_norm=True, seq_len=seq_len
+            target, w(128, d_v=128, has_rms_norm=True, seq_len=seq_len)
         )
-        s_plain = triton_gdn._select_recurrent_schedule(target, 128, seq_len=seq_len)
+        s_plain = triton_gdn._select_recurrent_schedule(target, w(128, seq_len=seq_len))
         assert (s_norm.block_v, s_norm.num_warps, s_norm.lds_only_fences) == (32, 4, True)
         assert (s_plain.block_v, s_plain.num_warps, s_plain.lds_only_fences) == (32, 4, True)
 
     for seq_len in (1, 4, 8, 15):
         s_d64 = triton_gdn._select_recurrent_schedule(
-            target, 64, d_v=64, has_rms_norm=True, seq_len=seq_len
+            target, w(64, d_v=64, has_rms_norm=True, seq_len=seq_len)
         )
         s_d32 = triton_gdn._select_recurrent_schedule(
-            target, 128, d_v=32, has_rms_norm=True, seq_len=seq_len
+            target, w(128, d_v=32, has_rms_norm=True, seq_len=seq_len)
         )
         assert (s_d64.block_v, s_d64.num_warps, s_d64.lds_only_fences) == (64, 4, True)
         assert (s_d32.block_v, s_d32.num_warps, s_d32.lds_only_fences) == (32, 8, True)
+
+
+def test_gdn_sm8x_recurrent_policy_schedules() -> None:
+    """Verify SM8x wider-V recurrent scheduling while keeping SM12x unchanged."""
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    w = triton_gdn.GdnRecurrentWorkload
+
+    # SM8x read-only verify (commit=False) uses block_v=32, num_warps=2 even without contiguity.
+    s_ro = triton_gdn._select_recurrent_schedule(
+        sm89,
+        w(128, d_v=128, has_rms_norm=True, total_heads=32, commit=False, state_contiguous=False),
+    )
+    assert (s_ro.block_v, s_ro.num_warps) == (32, 2)
+
+    # SM8x wider head counts (batch * h_v >= 48) use block_v=32 only with contiguous state.
+    s_h48 = triton_gdn._select_recurrent_schedule(
+        sm89,
+        w(128, d_v=128, has_rms_norm=True, total_heads=48, commit=True, state_contiguous=True),
+    )
+    assert (s_h48.block_v, s_h48.num_warps) == (32, 2)
+    s_h48_strided = triton_gdn._select_recurrent_schedule(
+        sm89,
+        w(128, d_v=128, has_rms_norm=True, total_heads=48, commit=True, state_contiguous=False),
+    )
+    assert (s_h48_strided.block_v, s_h48_strided.num_warps) == (16, 2)
+
+    # SM8x 32-head commit=True and small d_v < 64 stay on block_v=16, num_warps=2.
+    s_h32 = triton_gdn._select_recurrent_schedule(
+        sm89,
+        w(128, d_v=128, has_rms_norm=True, total_heads=32, commit=True, state_contiguous=True),
+    )
+    assert (s_h32.block_v, s_h32.num_warps) == (16, 2)
+    s_dv32 = triton_gdn._select_recurrent_schedule(
+        sm89,
+        w(128, d_v=32, has_rms_norm=True, total_heads=48, commit=False, state_contiguous=True),
+    )
+    assert (s_dv32.block_v, s_dv32.num_warps) == (16, 2)
+
+    # SM12x remains unchanged on block_v=16, num_warps=2.
+    for commit, heads in ((True, 48), (False, 32)):
+        s_120 = triton_gdn._select_recurrent_schedule(
+            sm120,
+            w(
+                128,
+                d_v=128,
+                has_rms_norm=True,
+                total_heads=heads,
+                commit=commit,
+                state_contiguous=True,
+            ),
+        )
+        assert (s_120.block_v, s_120.num_warps) == (16, 2)
 
 
 @pytest.mark.parametrize(

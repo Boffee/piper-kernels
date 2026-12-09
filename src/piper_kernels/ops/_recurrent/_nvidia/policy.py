@@ -11,7 +11,7 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._schedule import GdnChunkSchedule, GdnRecurrentSchedule, next_pow2
+from .._schedule import GdnChunkSchedule, GdnRecurrentSchedule, GdnRecurrentWorkload, next_pow2
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
@@ -21,21 +21,25 @@ def supports_target(target: AcceleratorTarget) -> bool:
 
 def select_gdn_recurrent_schedule(
     target: AcceleratorTarget,
-    block_k: int,
-    *,
-    d_v: int = 0,
-    has_rms_norm: bool = False,
-    seq_len: int = 1,
+    workload: GdnRecurrentWorkload,
 ) -> GdnRecurrentSchedule:
     """Return zero-spill ``GdnRecurrentSchedule`` for ``gdn_recurrent_kernel`` on SM80+."""
-    del target, seq_len
-    if has_rms_norm and block_k <= 64 and 0 < d_v <= 64:
+    if workload.has_rms_norm and workload.block_k <= 64 and 0 < workload.d_v <= 64:
         # Hold full d_v <= 64 heads in-register (0 spills across SM80-SM121).
-        full_v = max(16, next_pow2(d_v))
+        full_v = max(16, next_pow2(workload.d_v))
         return GdnRecurrentSchedule(block_v=full_v, num_warps=8 if full_v > 32 else 2)
-    if block_k <= 64:
+    if workload.block_k <= 64:
         return GdnRecurrentSchedule(block_v=32, num_warps=2)
-    if block_k <= 128:
+    if workload.block_k <= 128:
+        # On SM8x, 32-wide V tiles (2 warps) halve redundant Q/K/conv1d work while staying
+        # 0-spill across SM80..SM89 for read-only verify (commit=False) and wider head counts
+        # (batch * h_v >= 48 with 16-aligned contiguous state for vectorized stores).
+        if (
+            not target.is_sm12x
+            and workload.d_v >= 64
+            and (not workload.commit or (workload.total_heads >= 48 and workload.state_contiguous))
+        ):
+            return GdnRecurrentSchedule(block_v=32, num_warps=2)
         # 16-wide FP32 V tiles (64B coalesced) double CTA parallelism across 82-170 SMs.
         return GdnRecurrentSchedule(block_v=16, num_warps=2)
     return GdnRecurrentSchedule(block_v=16, num_warps=4)

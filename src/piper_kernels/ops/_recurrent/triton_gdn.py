@@ -41,7 +41,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._amd import policy as _amd_policy
 from ._nvidia import policy as _nvidia_policy
-from ._schedule import GdnChunkSchedule, GdnRecurrentSchedule
+from ._schedule import GdnChunkSchedule, GdnRecurrentSchedule, GdnRecurrentWorkload
 from .reference import ConvActivation
 from .triton_conv1d import _ring_wrap, causal_conv1d_triton
 
@@ -54,33 +54,17 @@ _FUSED_CONV_MAX_K = 4
 
 def _select_recurrent_schedule(
     target: AcceleratorTarget,
-    block_k: int,
-    *,
-    d_v: int = 0,
-    has_rms_norm: bool = False,
-    seq_len: int = 1,
+    workload: GdnRecurrentWorkload,
 ) -> GdnRecurrentSchedule:
     """Return the launch schedule for ``gdn_recurrent_kernel`` on ``target``."""
     if _nvidia_policy.supports_target(target):
-        return _nvidia_policy.select_gdn_recurrent_schedule(
-            target,
-            block_k,
-            d_v=d_v,
-            has_rms_norm=has_rms_norm,
-            seq_len=seq_len,
-        )
+        return _nvidia_policy.select_gdn_recurrent_schedule(target, workload)
     if _amd_policy.supports_target(target):
-        return _amd_policy.select_gdn_recurrent_schedule(
-            target,
-            block_k,
-            d_v=d_v,
-            has_rms_norm=has_rms_norm,
-            seq_len=seq_len,
-        )
-    if has_rms_norm and block_k <= 64 and 0 < d_v <= 64:
-        full_v = max(16, triton.next_power_of_2(d_v))
+        return _amd_policy.select_gdn_recurrent_schedule(target, workload)
+    if workload.has_rms_norm and workload.block_k <= 64 and 0 < workload.d_v <= 64:
+        full_v = max(16, triton.next_power_of_2(workload.d_v))
         return GdnRecurrentSchedule(block_v=full_v, num_warps=8 if full_v > 32 else 4)
-    return GdnRecurrentSchedule(block_v=16 if block_k > 128 else 32, num_warps=4)
+    return GdnRecurrentSchedule(block_v=16 if workload.block_k > 128 else 32, num_warps=4)
 
 
 def _select_chunk_schedule(
@@ -1791,12 +1775,26 @@ def _launch_gdn_recurrent(
     # Without _l2_normalize_pair, Triton propagates the 2-D state slice layout into conv
     # shift registers on wide V tiles (block_v > 32); cap to block_v <= 32 in that rare mode.
     can_wide_v = (not has_conv) or use_qk_l2norm
+    state_contiguous = (not has_state) or (
+        state is not None
+        and state.stride(-1) == 1
+        and state.stride(-2) % 16 == 0
+        and state.stride(1) % 16 == 0
+        and state.stride(0) % 16 == 0
+        and state.data_ptr() % 16 == 0
+        and d_v % 16 == 0
+    )
     rec_sched = _select_recurrent_schedule(
         AcceleratorTarget.from_device(query.device),
-        block_k,
-        d_v=d_v,
-        has_rms_norm=want_norm and can_wide_v,
-        seq_len=seq_len if can_wide_v else max(seq_len, 4),
+        GdnRecurrentWorkload(
+            block_k=block_k,
+            d_v=d_v,
+            has_rms_norm=want_norm and can_wide_v,
+            seq_len=seq_len if can_wide_v else max(seq_len, 4),
+            total_heads=batch * h_v,
+            commit=commit,
+            state_contiguous=state_contiguous,
+        ),
     )
     block_v = rec_sched.block_v
     num_warps = rec_sched.num_warps
