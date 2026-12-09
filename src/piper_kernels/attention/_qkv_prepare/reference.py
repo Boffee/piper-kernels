@@ -185,26 +185,6 @@ def prepare_attention_qkv_reference(
 
 @overload
 def prepare_attention_qkv_reference(
-    *,
-    key: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    value: torch.Tensor | None = None,
-    q_norm_weight: None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
-    positions: torch.Tensor | None = None,
-    k_cache: torch.Tensor | None = None,
-    v_cache: torch.Tensor | None = None,
-    slot_indices: torch.Tensor | None = None,
-    paged: bool = False,
-    return_k: Literal[False] = False,
-) -> None: ...
-
-
-@overload
-def prepare_attention_qkv_reference(
     query: None,
     key: torch.Tensor,
     *,
@@ -224,51 +204,8 @@ def prepare_attention_qkv_reference(
 ) -> torch.Tensor: ...
 
 
-@overload
-def prepare_attention_qkv_reference(
-    *,
-    key: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    value: torch.Tensor | None = None,
-    q_norm_weight: None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
-    positions: torch.Tensor | None = None,
-    k_cache: torch.Tensor | None = None,
-    v_cache: torch.Tensor | None = None,
-    slot_indices: torch.Tensor | None = None,
-    paged: bool = False,
-    return_k: Literal[True],
-) -> torch.Tensor: ...
-
-
-def _empty_reference_outputs(
-    query: torch.Tensor | None,
-    key: torch.Tensor | None,
-    *,
-    batch: int,
-    seq_len: int,
-    head_dim: int,
-    device: torch.device,
-    return_k: bool,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
-    k_empty = (
-        torch.empty((batch, seq_len, key.shape[2], head_dim), dtype=key.dtype, device=device)
-        if return_k and key is not None
-        else None
-    )
-    if query is None:
-        return k_empty
-    q_empty = torch.empty(
-        (batch, seq_len, query.shape[2], head_dim), dtype=query.dtype, device=device
-    )
-    return (q_empty, k_empty) if k_empty is not None else q_empty
-
-
 def prepare_attention_qkv_reference(  # noqa: PLR0913
-    query: torch.Tensor | None = None,
+    query: torch.Tensor | None,
     key: torch.Tensor | None = None,
     *,
     cos: torch.Tensor,
@@ -293,15 +230,23 @@ def prepare_attention_qkv_reference(  # noqa: PLR0913
     device = primary.device
     with _autocast_disabled(device):
         if batch == 0 or seq_len == 0:
-            return _empty_reference_outputs(
-                query,
-                key,
-                batch=batch,
-                seq_len=seq_len,
-                head_dim=head_dim,
-                device=device,
-                return_k=return_k,
+            q_empty = (
+                torch.empty(
+                    (batch, seq_len, query.shape[2], head_dim), dtype=query.dtype, device=device
+                )
+                if query is not None
+                else None
             )
+            k_empty = (
+                torch.empty(
+                    (batch, seq_len, key.shape[2], head_dim), dtype=key.dtype, device=device
+                )
+                if return_k and key is not None
+                else None
+            )
+            if q_empty is None:
+                return k_empty
+            return (q_empty, k_empty) if k_empty is not None else q_empty
 
         cos_f32, sin_f32 = _resolve_cos_sin_fp32(
             cos, sin, positions=positions, batch=batch, seq_len=seq_len

@@ -166,6 +166,7 @@ def test_meta_tracing_shapes_and_modes() -> None:
         assert kv_scatter is None
 
         k_only_out = prepare_attention_qkv(
+            query=None,
             key=k,
             cos=cos,
             sin=sin,
@@ -307,6 +308,7 @@ def test_kv_only_fake_tensor_and_dynamic_compile_meta() -> None:
             is None
         )
         k_only = prepare_attention_qkv(
+            query=None,
             key=k,
             cos=cos,
             sin=sin,
@@ -323,7 +325,7 @@ def test_kv_only_fake_tensor_and_dynamic_compile_meta() -> None:
     counter = CompileCounterWithBackend("eager")
 
     def fn_dyn_kv(k_in: torch.Tensor, c: torch.Tensor, s_in: torch.Tensor) -> torch.Tensor:
-        return prepare_attention_qkv(key=k_in, cos=c, sin=s_in, return_k=True)
+        return prepare_attention_qkv(None, k_in, cos=c, sin=s_in, return_k=True)
 
     compiled_kv = torch.compile(fn_dyn_kv, backend=counter, fullgraph=True, dynamic=True)
     with torch.inference_mode():
@@ -424,7 +426,7 @@ def test_validation_errors_on_meta() -> None:
         )
 
     with pytest.raises(ValueError, match="at least one of query or key"):
-        prepare_attention_qkv(cos=cos, sin=sin)  # type: ignore[call-overload]
+        prepare_attention_qkv(None, cos=cos, sin=sin)  # type: ignore[call-overload]
 
     with pytest.raises(ValueError, match="query is required when q_norm_weight is provided"):
         prepare_attention_qkv(
@@ -575,6 +577,7 @@ def test_reference_cpu_sanity() -> None:
     assert torch.equal(k_cache_kv, k_cache)
     assert torch.equal(v_cache_kv, v_cache)
     k_only_ref = prepare_attention_qkv_reference(
+        query=None,
         key=k,
         cos=cos,
         sin=sin,
@@ -979,7 +982,7 @@ def test_gpu_kv_only_modes_parity_and_guard_regions() -> None:
             assert torch.equal(k_cache[:, untouched], torch.full_like(k_cache[:, untouched], 6.25))
             assert torch.equal(v_cache[:, untouched], torch.full_like(v_cache[:, untouched], 6.25))
 
-        # 2. Paged KV-only scatter + return_k=True via keyword key=
+        # 2. Paged KV-only scatter + return_k=True via keyword query=None, key=
         k_paged = torch.full((8, 4, kv_heads, head_dim), -4.5, dtype=torch.bfloat16, device=device)
         v_paged = torch.full_like(k_paged, 3.5)
         k_paged_ref, v_paged_ref = k_paged.clone(), v_paged.clone()
@@ -987,6 +990,7 @@ def test_gpu_kv_only_modes_parity_and_guard_regions() -> None:
             [[0, 5, -2, 32, 11], [2, 7, 13, 19, 25]], dtype=torch.int32, device=device
         )
         k_out = prepare_attention_qkv(
+            query=None,
             key=k_view,
             cos=cos,
             sin=sin,
@@ -1001,6 +1005,7 @@ def test_gpu_kv_only_modes_parity_and_guard_regions() -> None:
             return_k=True,
         )
         k_ref = prepare_attention_qkv_reference(
+            query=None,
             key=k_view,
             cos=cos,
             sin=sin,
@@ -1059,7 +1064,7 @@ def test_gpu_kv_only_modes_parity_and_guard_regions() -> None:
             )
             is None
         )
-        k_s0_out = prepare_attention_qkv(key=k_s0, cos=c_s0, sin=c_s0, return_k=True)
+        k_s0_out = prepare_attention_qkv(None, k_s0, cos=c_s0, sin=c_s0, return_k=True)
         assert tuple(k_s0_out.shape) == (2, 0, 2, 64)
 
 
@@ -1314,6 +1319,7 @@ def test_gpu_kv_only_torch_compile_fullgraph_dynamic() -> None:
             slot_indices=slots,
         )
         return prepare_attention_qkv(
+            query=None,
             key=k,
             cos=cos,
             sin=sin,

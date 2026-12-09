@@ -492,8 +492,8 @@ Key contracts:
   shape and dtype). At least one of `query` or `key` must be provided; last feature
   dimensions must be contiguous, and outer dimensions may be strided. Omit `key` for Q-only
   norm + RoPE (such as cross-attention or sparse-indexer queries), or pass `query=None`
-  (or keyword `key=...`) for KV-only K-norm + RoPE + optional KV-cache scatter (such as
-  MTP KV-only catchup and MTP prefill) without allocating a dummy `query` tensor.
+  for KV-only K-norm + RoPE + optional KV-cache scatter (such as MTP KV-only catchup and
+  MTP prefill) without allocating a dummy `query` tensor.
 - **Optional QK-Norm:** Supply 1-D `q_norm_weight` and/or `k_norm_weight` (`[head_dim]`,
   `float16`/`bfloat16`/`float32`), `norm_eps` (positive finite float, default `1e-6`),
   and `norm_weight_offset` (`0.0` for standard `w` scaling; `1.0` for zero-centered

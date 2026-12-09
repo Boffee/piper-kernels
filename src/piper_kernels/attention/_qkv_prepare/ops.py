@@ -267,26 +267,6 @@ def prepare_attention_qkv(
 
 @overload
 def prepare_attention_qkv(
-    *,
-    key: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    value: torch.Tensor | None = None,
-    q_norm_weight: None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
-    positions: torch.Tensor | None = None,
-    k_cache: torch.Tensor | None = None,
-    v_cache: torch.Tensor | None = None,
-    slot_indices: torch.Tensor | None = None,
-    paged: bool = False,
-    return_k: Literal[False] = False,
-) -> None: ...
-
-
-@overload
-def prepare_attention_qkv(
     query: None,
     key: torch.Tensor,
     *,
@@ -306,28 +286,8 @@ def prepare_attention_qkv(
 ) -> torch.Tensor: ...
 
 
-@overload
-def prepare_attention_qkv(
-    *,
-    key: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    value: torch.Tensor | None = None,
-    q_norm_weight: None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
-    positions: torch.Tensor | None = None,
-    k_cache: torch.Tensor | None = None,
-    v_cache: torch.Tensor | None = None,
-    slot_indices: torch.Tensor | None = None,
-    paged: bool = False,
-    return_k: Literal[True],
-) -> torch.Tensor: ...
-
-
 def prepare_attention_qkv(  # noqa: PLR0913
-    query: torch.Tensor | None = None,
+    query: torch.Tensor | None,
     key: torch.Tensor | None = None,
     *,
     cos: torch.Tensor,

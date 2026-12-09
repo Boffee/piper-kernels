@@ -388,21 +388,16 @@ def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
             raise ValueError("key is required for k_norm_weight, KV scatter, or return_k=True")
     else:
         if query is not None:
-            require_strided(key, name="key", allow_neg_conj=False)
-            if key.device != device or key.dtype is not dtype or key.ndim != 4:
+            k_batch, k_seq, _kv_heads, k_dim = _validate_4d_head_tensor(
+                key, name="key", heads_name="key heads"
+            )
+            if key.device != device or key.dtype is not dtype:
                 raise ValueError(f"key must be a 4-D {dtype} tensor on {device}")
-            if key.shape[0] != batch or key.shape[1] != seq_len or key.shape[3] != head_dim:
+            if k_batch != batch or k_seq != seq_len or k_dim != head_dim:
                 raise ValueError(
                     f"key shape {tuple(key.shape)} must match "
                     f"({batch}, {seq_len}, H_kv, {head_dim})"
                 )
-            kv_heads = key.shape[2]
-            if isinstance(kv_heads, torch.SymInt) or torch.compiler.is_compiling():
-                torch._check(kv_heads >= 1, lambda: "key heads must be >= 1")
-            elif kv_heads < 1:
-                raise ValueError(f"key heads must be >= 1, got {kv_heads}")
-            _check_last_dim_contiguous(key, name="key")
-            _check_nonnegative_strides(key, name="key")
         if k_norm_weight is not None:
             _validate_norm_weight(
                 k_norm_weight, name="k_norm_weight", head_dim=head_dim, device=device
