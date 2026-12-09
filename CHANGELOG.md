@@ -5,6 +5,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.ops`: added stateless, CUDA/HIP-Graph-safe `top_k_top_p_sample` and `speculative_verify` GPU operators (`piper_kernels::top_k_top_p_sample` and `piper_kernels::speculative_verify`) with histogram-pruned compaction + exact binary-search fallback, optional XGrammar int32 `token_bitmask`, read-only `seen_mask`/`token_counts` penalties (`state_indices` with `<0` skip + intra-round draft penalty tracking), per-row or scalar GPU controls (zero host syncs), stateless Philox4x32-10 `(seed, pos)` RNG, and continuous-batching `valid_len` + padded/ragged verify support across NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`) with `0` register spills across all 7 targets.
+
 ### Changed
 
 - `piper_kernels.ops`: tuned NVIDIA SM8x `gated_delta_net` recurrent scheduling—using `block_v=32, num_warps=2` on SM8x (`block_k=128`, `d_v >= 64`) for read-only speculative verify (`commit=False`) and wider head counts (`batch * h_v >= 48` with 16-aligned contiguous state)—while keeping SM12x and AMD RDNA4 schedules unchanged.
