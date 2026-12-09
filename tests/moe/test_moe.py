@@ -9232,9 +9232,8 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
             )
             assert m1_sched.maxnreg is None
 
-        # Sparse batched (num_pairs <= expected_slots -> block_m=2): SM12x bs=256 uses
-        # 2 warps x 2 rows/warp (<=64 regs naturally, 0 spills); SM80/SM12x bs=128 and sparse
-        # SM89 keep single-warp CTAs.
+        # Sparse batched (num_pairs <= expected_slots -> block_m=2): bs=256 uses 2w x 2rpw across
+        # SM80..SM121 (48-64 regs, 0 spills); SM80/SM12x bs=128 and sparse SM89 keep 1-warp CTAs.
         for block_size in (128, 256):
             for num_pairs in (8, 16, 32):
                 sparse_var = select_sched(
@@ -9249,20 +9248,20 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
                 )
                 assert sparse_var is not None
                 assert sparse_var.block_m == 2
-                is_sm12x_bs256 = arch in (120, 121) and block_size == 256
+                is_bs256 = block_size == 256
                 exp_nw = (
                     2
-                    if is_sm12x_bs256
+                    if is_bs256
                     else (4 if (arch == 86 or (arch == 89 and num_pairs * 2 >= 32)) else 1)
                 )
                 assert sparse_var.num_warps == exp_nw
-                assert sparse_var.rows_per_warp == (2 if is_sm12x_bs256 else 4)
+                assert sparse_var.rows_per_warp == (2 if is_bs256 else 4)
                 assert sparse_var.maxnreg == (
                     exp_mr if (exp_nw == 1 and block_size == 128) else None
                 )
 
-        # Dense / MTP batched (block_m=4) and bs=64 remain 4-warp; SM12x bs=256 uses 2 rows/warp
-        # (~72 regs naturally, 0 spills, no maxnreg cap).
+        # Dense / MTP batched (block_m=4) and bs=64 remain 4-warp; bs=256 uses 2 rows/warp
+        # across SM80..SM121 (60-72 regs naturally, 0 spills, no maxnreg cap).
         for kwargs in (
             {"num_pairs": 33, "expected_slots": 32, "block_size": 256},
             {"num_pairs": 64, "expected_slots": 32, "block_size": 128},
@@ -9284,10 +9283,7 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
                 )
                 assert other is not None
                 assert other.num_warps == 4
-                is_bm4_sm12x_bs256 = (
-                    other.block_m == 4 and kwargs["block_size"] == 256 and arch in (120, 121)
-                )
-                assert other.rows_per_warp == (2 if is_bm4_sm12x_bs256 else 4)
+                assert other.rows_per_warp == (2 if kwargs["block_size"] == 256 else 4)
                 assert other.maxnreg is None
 
         # rows=2 stays on block_m=2 (single-warp on SM80/SM12x), whereas M=1 down caps SM80 bs=256.
@@ -11962,6 +11958,160 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_up_swiglu_variable_row() -> None:
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out_v, expected_v)
+
+
+def _repack_trellis_with_gap(
+    qdata: torch.Tensor,
+    row_offsets: torch.Tensor,
+    slot_offsets: torch.Tensor,
+    blocks_per_row: int,
+    gap_bytes: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    chunks: list[torch.Tensor] = []
+    new_offs: list[int] = []
+    cursor = 0
+    for s in range(slot_offsets.shape[0]):
+        src_start = int(slot_offsets[s].item())
+        slot_bytes = int(row_offsets[s, -1].item()) * blocks_per_row
+        new_offs.append(cursor)
+        chunks.append(qdata[src_start : src_start + slot_bytes])
+        chunks.append(torch.full((gap_bytes,), 0x5A, dtype=torch.uint8, device=qdata.device))
+        cursor += slot_bytes + gap_bytes
+    return torch.cat(chunks), torch.tensor(new_offs, dtype=torch.int64, device=qdata.device)
+
+
+def _shift_qdata_by_4b(qdata: torch.Tensor) -> torch.Tensor:
+    padded = torch.empty(qdata.numel() + 4, dtype=torch.uint8, device=qdata.device)
+    shifted = padded[4:]
+    shifted.copy_(qdata)
+    assert shifted.data_ptr() % 8 == 4
+    return shifted
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80+ GPU")
+def test_gpu_sm80_plus_trellis_w8a8_bs256_align8_and_4b_fallback() -> None:
+    """Verify bs=256 MoE uses 8B v2.u32 loads on 8B-aligned slots and falls back on 4B qdata."""
+    device = torch.device("cuda")
+    w_base = _make_trellis_moe_weights(
+        12,
+        512,
+        512,
+        group_size=256,
+        activation_fn="swiglu",
+        dtype=torch.bfloat16,
+        device=device,
+        seed=11220,
+        up_block_size=256,
+        down_block_size=256,
+        code_bits=6.0,
+    )
+    assert w_base.gate_up_slot_offsets is not None
+    assert w_base.down_slot_offsets is not None
+    assert w_base.gate_up_row_offsets is not None
+    assert w_base.down_row_offsets is not None
+    assert w_base.gate_up_block_scales is not None
+    assert w_base.down_block_scales is not None
+    assert w_base.gate_up_scale is not None
+    assert w_base.down_scale is not None
+
+    def _wrap(
+        qdata: torch.Tensor,
+        bscales: torch.Tensor,
+        scale: torch.Tensor,
+        roff: torch.Tensor,
+        soff: torch.Tensor,
+    ) -> ConvRotTrellisTensor:
+        return ConvRotTrellisTensor.from_quantized(
+            qdata,
+            bscales,
+            scale,
+            roff,
+            block_size=256,
+            group_size=256,
+            logical_dtype=torch.bfloat16,
+            slot_offsets=soff,
+        )
+
+    # 1. 8-byte-aligned (non-16B) slot_offsets stay on the fused bs=256 dp4a v2.u32 path.
+    up_q8, up_off8 = _repack_trellis_with_gap(
+        w_base.gate_up_qdata,
+        w_base.gate_up_row_offsets,
+        w_base.gate_up_slot_offsets,
+        w_base.gate_up_block_scales.shape[2],
+        gap_bytes=8,
+    )
+    dn_q8, dn_off8 = _repack_trellis_with_gap(
+        w_base.down_qdata,
+        w_base.down_row_offsets,
+        w_base.down_slot_offsets,
+        w_base.down_block_scales.shape[2],
+        gap_bytes=8,
+    )
+    assert int(up_off8[1].item()) % 16 == 8
+    assert int(dn_off8[1].item()) % 16 == 8
+    w_gap8 = replace(
+        w_base,
+        gate_up=_wrap(
+            up_q8,
+            w_base.gate_up_block_scales,
+            w_base.gate_up_scale,
+            w_base.gate_up_row_offsets,
+            up_off8,
+        ),
+        down=_wrap(
+            dn_q8,
+            w_base.down_block_scales,
+            w_base.down_scale,
+            w_base.down_row_offsets,
+            dn_off8,
+        ),
+    )
+    w_i8 = _decode_trellis_moe_weights_to_int8(w_gap8)
+    for rows in (1, 4):
+        x = torch.randn((rows, 512), device=device, dtype=torch.bfloat16) * 0.25
+        ids = torch.arange(rows * 4, device=device, dtype=torch.int64).view(rows, 4) % 12
+        wts = torch.full((rows, 4), 0.25, device=device, dtype=torch.bfloat16)
+        actual, launches = _record_triton_launches(
+            lambda x=x, ids=ids, wts=wts: _call_moe(x, w_gap8, ids, wts)
+        )
+        if rows == 1:
+            assert "trellis_moe_dp4a_w8a8_up_swiglu_kernel" in launches
+            assert "trellis_moe_dp4a_w8a8_down_fused_kernel" in launches
+        else:
+            assert "trellis_moe_dp4a_w8a8_gemv_kernel" in launches
+        assert torch.equal(actual, _call_moe(x, w_i8, ids, wts))
+
+    # 2. 4B-not-8B qdata base pointers fall back cleanly without misaligned-address faults.
+    w_q4 = replace(
+        w_base,
+        gate_up=_wrap(
+            _shift_qdata_by_4b(up_q8),
+            w_base.gate_up_block_scales,
+            w_base.gate_up_scale,
+            w_base.gate_up_row_offsets,
+            up_off8,
+        ),
+        down=_wrap(
+            _shift_qdata_by_4b(dn_q8),
+            w_base.down_block_scales,
+            w_base.down_scale,
+            w_base.down_row_offsets,
+            dn_off8,
+        ),
+    )
+    x1 = torch.randn((1, 512), device=device, dtype=torch.bfloat16) * 0.25
+    ids1 = torch.tensor([[0, 1, 2, 3]], device=device, dtype=torch.int64)
+    wts1 = torch.full((1, 4), 0.25, device=device, dtype=torch.bfloat16)
+    out_q4, launches_q4 = _record_triton_launches(lambda: _call_moe(x1, w_q4, ids1, wts1))
+    assert "trellis_moe_dp4a_w8a8_up_swiglu_kernel" not in launches_q4
+    assert "trellis_moe_dp4a_w8a8_down_fused_kernel" not in launches_q4
+    _assert_matches_reference(
+        out_q4,
+        _reference_for_weights(x1, w_i8, ids1, wts1),
+        weight_format="convrot_trellis",
+        dtype=torch.bfloat16,
+    )
 
 
 @pytest.mark.gpu

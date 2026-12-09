@@ -181,7 +181,6 @@ def _run_w8a8_gemv_tile(
             block_size=block_size,
             block_m=block_m,
             cta_win64=cta_win64,
-            bs_align8=True,
             pdl_wait=pdl_wait,
         )  # fmt: skip
 

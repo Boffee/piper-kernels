@@ -93,12 +93,13 @@ def _decode_trellis_slot(
     bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32))
 
     min_slot_bytes: gl.constexpr = 8 if block_size == 256 else 4
+    slot_align_mask: gl.constexpr = 7 if block_size == 256 else 3
     raw_slot_base = gl.load(slot_offsets_ptr + slot).to(gl.int64)
     valid_slot = (
         slot_ok
         & (raw_slot_base >= 0)
         & (raw_slot_base <= bitstreams_bytes - min_slot_bytes)
-        & ((raw_slot_base & 3) == 0)
+        & ((raw_slot_base & slot_align_mask) == 0)
     )
     safe_slot_base = gl.where(valid_slot, raw_slot_base, 0)
     slot_avail_bytes = gl.where(valid_slot, bitstreams_bytes - safe_slot_base, 0)
@@ -375,7 +376,6 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
                 b_start, b_end,
                 block_size=block_size,
                 block_m=1,
-                bs_align8=False,
             )  # fmt: skip
         else:
             acc0, acc1, acc2, acc3, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
@@ -388,7 +388,6 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
                 b_start, b_end,
                 block_size=block_size,
                 block_m=block_m,
-                bs_align8=False,
             )  # fmt: skip
 
     rs = (
@@ -535,7 +534,6 @@ def trellis_moe_dp4a_w8a8_up_swiglu_kernel(
         z32, blocks_per_row,
         block_size=block_size,
         block_m=1,
-        bs_align8=False,
         pdl_wait=pdl_wait,
     )  # fmt: skip
 
@@ -625,7 +623,6 @@ def _down_fused_pass_step(
         z32, n_blks,
         block_size=block_size,
         block_m=1,
-        bs_align8=False,
         pdl_wait=pdl_wait,
     )  # fmt: skip
 
