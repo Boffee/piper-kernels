@@ -9323,9 +9323,11 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
 
 
 def test_nvidia_bs256_bm4_down_split_load_occupancy_and_splitk_v2() -> None:
-    """Verify bs=256 batched MoE uses split u32.cs only on non-Split-K bm=4 down_proj (<=128r)."""
+    """Verify bs=256 dynamic bm=4 down_proj uses u32.cs (<=128r) and short-K bpr<=2 uses v2.u32."""
     for arch in (80, 86, 89, 90, 120, 121):
         gt = GPUTarget("cuda", arch, 32)
+        # Dynamic-loop bpr=4: non-Split-K bm=4 down_proj splits pair loads into u32.cs (<=128r),
+        # while up_proj, bm=2, and Split-K stay on full 64-bit v2.u32.
         for rows in (2, 4):
             compiled = _compile_nvidia_and_assert_clean(
                 gt,
@@ -9334,8 +9336,8 @@ def test_nvidia_bs256_bm4_down_split_load_occupancy_and_splitk_v2() -> None:
                 rows=rows,
                 top_k=4,
                 num_slots=32,
-                hidden_size=512,
-                intermediate_size=512,
+                hidden_size=1024,
+                intermediate_size=1024,
                 group_size=64,
                 block_size=256,
             )
@@ -9350,6 +9352,34 @@ def test_nvidia_bs256_bm4_down_split_load_occupancy_and_splitk_v2() -> None:
                 if dn_regs is not None:
                     assert dn_regs <= 128, f"SM{arch} m4_dn_4r reg cliff: {dn_regs}r"
 
+        # Short-K bpr in {1, 2} (bs=256 and bs=128): unrolled static_bpr stays <=48r/<=64r (0B
+        # spills, 0 SMEM) and keeps full 64-bit v2.u32 loads without split u32.cs.
+        for bs, bpr, max_regs in ((256, 1, 48), (256, 2, 64), (128, 1, 48), (128, 2, 48)):
+            for rows in (2, 4):
+                compiled_sk_bpr = _compile_nvidia_and_assert_clean(
+                    gt,
+                    weight_format="convrot_trellis",
+                    logical_dtype=torch.bfloat16,
+                    rows=rows,
+                    top_k=4,
+                    num_slots=32,
+                    hidden_size=max(512, bs * bpr),
+                    intermediate_size=bs * bpr,
+                    group_size=64,
+                    block_size=bs,
+                )
+                dn_k = compiled_sk_bpr["trellis_w8a8_gemv_down"]
+                assert dn_k.metadata.shared == 0
+                if bs == 256:
+                    dn_ptx = dn_k.asm["ptx"]
+                    assert "ld.global.cs.v2.u32" in dn_ptx
+                    assert "ld.global.cs.u32" not in dn_ptx
+                dn_regs = register_count(dn_k.asm["cubin"])
+                if dn_regs is not None:
+                    assert dn_regs <= max_regs, (
+                        f"SM{arch} bs={bs} bpr={bpr} rows={rows} reg cap: {dn_regs}r > {max_regs}r"
+                    )
+
         compiled_sk = _compile_nvidia_and_assert_clean(
             gt,
             weight_format="convrot_trellis",
@@ -9357,8 +9387,8 @@ def test_nvidia_bs256_bm4_down_split_load_occupancy_and_splitk_v2() -> None:
             rows=4,
             top_k=4,
             num_slots=32,
-            hidden_size=512,
-            intermediate_size=512,
+            hidden_size=1024,
+            intermediate_size=1024,
             group_size=64,
             block_size=256,
             split_k=2,
@@ -12332,11 +12362,14 @@ def test_gpu_sm80_plus_trellis_w8a8_batched_pdl_router_graph_and_edge_cases() ->
     torch.manual_seed(11250)
 
     # 1. Mixed 1/2/3/4-token tile fills exercising both sides of the 2-vs-4 branch + v1/v3 masks,
-    #    across bs=64/128/256 and bf16/fp16/fp32, with bit-exact INT8 & reference parity.
+    #    covering short-K static_bpr=1/2, dynamic bpr>=3, bs=64/128/256, and bf16/fp16/fp32.
     for idx, (bs, hidden, inter, dtype) in enumerate(
         (
-            (256, 512, 512, torch.bfloat16),
-            (128, 384, 256, torch.float16),
+            (256, 512, 256, torch.bfloat16),  # bs=256 static_bpr=1 (down) & 2 (up)
+            (256, 512, 512, torch.bfloat16),  # bs=256 static_bpr=2
+            (256, 768, 768, torch.bfloat16),  # bs=256 dynamic bpr=3 (split u32.cs)
+            (128, 256, 128, torch.float16),  # bs=128 static_bpr=1 (down) & 2 (up)
+            (128, 384, 256, torch.float16),  # bs=128 static_bpr=2 (down) & dynamic (up)
             (64, 192, 128, torch.float32),
         )
     ):

@@ -672,6 +672,7 @@ def _compile_trellis_w8a8_decode_nvidia(
             per_expert_input=False,
             is_splitk=cfg.is_splitk,
             write_raw_int32=cfg.is_splitk,
+            blocks_per_row=cfg.hidden_size // cfg.block_size,
             compile_fn=cfg.compile_fn,
         )
     if decode_plan.use_fused_down and (not cfg.is_splitk):
@@ -695,6 +696,7 @@ def _compile_trellis_w8a8_decode_nvidia(
             per_expert_input=True,
             is_splitk=cfg.is_splitk,
             write_raw_int32=True,
+            blocks_per_row=cfg.intermediate_size // cfg.block_size,
             compile_fn=cfg.compile_fn,
         )
     return compiled

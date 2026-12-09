@@ -118,14 +118,9 @@ def _run_w8a8_gemv_tile(
     out_layout: gl.constexpr = gl.SliceLayout(0, red_layout) if warps_k > 1 else row_layout
     g_u32 = gl.arange(0, k_u32, layout=gl.SliceLayout(0, b_layout))
 
-    acc0 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout)
-    acc1 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 2 else acc0
-    acc2 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 3 else acc0
-    acc3 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 4 else acc0
-    acc4 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 5 else acc0
-    acc5 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 6 else acc0
-    acc6 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 7 else acc0
-    acc7 = gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout) if block_m >= 8 else acc0
+    accs = ()
+    for _ in gl.static_range(block_m):
+        accs += (gl.zeros([total_rows_cta, k_u32], gl.int32, layout=b_layout),)
 
     flat_id = gl.arange(0, total_rows_cta, layout=row_layout)
     rn = local_pid_n * block_n + (flat_id % rows_per_warp if warps_k > 1 else flat_id)
@@ -164,19 +159,14 @@ def _run_w8a8_gemv_tile(
             if block_size == 256
             else False
         )
-        acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = dp4a_w8a8_gemv_accumulate(
-            acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+        x_rows = ()
+        for mi in gl.static_range(block_m):
+            x_rows += (x_base if mi == 0 else (x_base + mi * k_u32_stride),)
+        accs = dp4a_w8a8_gemv_accumulate(
+            accs,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32,
-            eff_step_bits, zero_b,
-            x_base,
-            x_base + k_u32_stride,
-            x_base + 2 * k_u32_stride,
-            x_base + 3 * k_u32_stride,
-            x_base + 4 * k_u32_stride,
-            x_base + 5 * k_u32_stride,
-            x_base + 6 * k_u32_stride,
-            x_base + 7 * k_u32_stride,
+            eff_step_bits, zero_b, x_rows,
             k_start, k_end,
             block_size=block_size,
             block_m=block_m,
@@ -197,12 +187,8 @@ def _run_w8a8_gemv_tile(
         else gl.zeros([block_n], gl.float32, layout=out_layout)
     )
     for mi in gl.static_range(block_m):
-        acc_i = (
-            acc0 if mi == 0 else acc1 if mi == 1 else acc2 if mi == 2 else acc3 if mi == 3 else
-            acc4 if mi == 4 else acc5 if mi == 5 else acc6 if mi == 6 else acc7
-        )  # fmt: skip
         _store_w8a8_row(
-            acc_i, mi, m, n, out_rn, out_n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr,
+            accs[mi], mi, m, n, out_rn, out_n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr,
             rows_per_warp, warps_k, red_layout, is_splitk, has_bias,
         )  # fmt: skip
 
