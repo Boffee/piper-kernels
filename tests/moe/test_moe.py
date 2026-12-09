@@ -9187,9 +9187,9 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
     for arch in (80, 86, 89, 90, 120, 121):
         gt = GPUTarget("cuda", arch, 32)
         target = from_compiler(gt)
-        # Unbatched M=1: SM86 keeps 2 warps (16 CTAs/SM); SM89 uses 1 warp / 2 rows/warp
-        # on bs=128/256; SM12x bs=256 uses 2 warps / 2 rows/warp (<=64 regs naturally, 0 spills,
-        # 48 warps/SM); SM80/SM90 and SM12x bs=128 use 1 warp / 4 rows/warp.
+        # Unbatched M=1: bs=256 unifies on 2 warps / 2 rows/warp across SM80..SM121 (<=72 regs
+        # naturally, 0 spills); SM86 keeps 2 warps (16 CTAs/SM); SM89 uses 1 warp / 2 rows/warp
+        # on bs=128; SM80/SM90 and SM12x bs=128 use 1 warp / 4 rows/warp.
         for block_size in (64, 128, 256):
             m1_sched = select_sched(
                 target,
@@ -9203,10 +9203,10 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
             )
             assert m1_sched is not None
             assert m1_sched.block_m == 1
-            is_multi_2rpw_bs256 = arch in (86, 120, 121) and block_size == 256
-            assert m1_sched.num_warps == (2 if (arch == 86 or is_multi_2rpw_bs256) else 1)
+            is_bs256 = block_size == 256
+            assert m1_sched.num_warps == (2 if (arch == 86 or is_bs256) else 1)
             assert m1_sched.rows_per_warp == (
-                2 if ((arch == 89 and block_size in (128, 256)) or is_multi_2rpw_bs256) else 4
+                2 if ((arch == 89 and block_size == 128) or is_bs256) else 4
             )
             assert m1_sched.maxnreg is None
 

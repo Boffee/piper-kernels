@@ -192,17 +192,17 @@ def select_trellis_w8a8_gemv_schedule(
     fused_down_maxnreg: int | None = None
     if not batched:
         block_m = 1
-        if (target.is_sm12x or is_low_cta_sm8x) and block_size == 256:
+        if block_size == 256:
             # Unified whole-block bs=256 fits naturally in <=72 regs (0 spills, 24-48 warps/SM) at
-            # 2 warps x 2 rows/warp on SM12x and SM86/SM87.
+            # 2 warps x 2 rows/warp across SM80..SM121.
             num_warps = 2
             rows_per_warp = 2
             maxnreg = None
         else:
             num_warps = 2 if is_low_cta_sm8x else 1
-            # On SM89 (24 CTAs/SM), 2 rows/warp in a 1-warp CTA fits <=80 regs naturally (0 spills,
-            # full 24 CTAs/SM) and unlocks the 2-stage whole-block pipeline.
-            rows_per_warp = 2 if (is_sm89 and block_size in (128, 256)) else 4
+            # On SM89 (24 CTAs/SM), 2 rows/warp in a 1-warp bs=128 CTA fits <=80 regs naturally
+            # (0 spills, full 24 CTAs/SM) and unlocks the 2-stage whole-block pipeline.
+            rows_per_warp = 2 if (is_sm89 and block_size == 128) else 4
             # 1-warp m1 bs=128 naturally fits in 79-80 regs (sk=1) with 0 spills uncapped, whereas
             # explicit maxnreg=80 triggers spurious ptxas-blackwell spills on SM12x.
             maxnreg = None
