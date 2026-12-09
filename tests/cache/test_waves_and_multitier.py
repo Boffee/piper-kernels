@@ -432,6 +432,7 @@ def test_wave_validation_and_cpu_guard() -> None:
     ewma = torch.zeros((8,), dtype=torch.float32)
     hits = torch.zeros((8,), dtype=torch.int64)
     step = torch.zeros((1,), dtype=torch.int64)
+    ewma_state = torch.zeros((8,), dtype=torch.int64)
     cpu_cache = SlotCache(
         slabs=(),
         num_items=8,
@@ -446,7 +447,7 @@ def test_wave_validation_and_cpu_guard() -> None:
         _slot_to_item=s2i,
         _scratch_items=scr,
         _step=step,
-        _policy_tensors=(ewma, hits),
+        _policy_tensors=(ewma, hits, ewma_state),
     )
     with pytest.raises(ValueError, match="CUDA or ROCm GPU"):
         cache_plan_waves_(torch.tensor([0, 1], dtype=torch.int32), cpu_cache)
@@ -468,7 +469,7 @@ def test_wave_validation_and_cpu_guard() -> None:
         _slot_to_item=s2i,
         _scratch_items=scr,
         _step=step,
-        _policy_tensors=(ewma_grad, hits),
+        _policy_tensors=(ewma_grad, hits, ewma_state),
     )
     with torch.enable_grad(), pytest.raises(RuntimeError, match="autograd"):
         cache_plan_waves_(torch.tensor([0, 1], dtype=torch.int32), grad_cache)
@@ -1179,7 +1180,7 @@ def test_gpu_waves_and_multitier_opcheck() -> None:
     opcheck_utils = ("test_schema", "test_autograd_registration", "test_faketensor")
     with torch.inference_mode():
         req_op = torch.tensor([[0, 3, 12, 13]], dtype=torch.int32, device=dev)
-        i2s, i2h, s2i, scr, ewma, hits, step = gpu_c.directory_tensors()
+        i2s, i2h, s2i, scr, ewma, hits, step, ewma_state = gpu_c.directory_tensors()
         hosts = [s.host for s in gpu_c.slabs]
         devs = [s.device for s in gpu_c.slabs]
         h_offs = [s.host_offsets for s in gpu_c.slabs]
@@ -1203,6 +1204,7 @@ def test_gpu_waves_and_multitier_opcheck() -> None:
                 ewma,
                 hits,
                 step,
+                ewma_state,
                 0,
                 True,
                 2,
@@ -1231,6 +1233,7 @@ def test_gpu_waves_and_multitier_opcheck() -> None:
                 ewma,
                 hits,
                 step,
+                ewma_state,
                 0,
                 2,
                 1.0,
@@ -1375,6 +1378,7 @@ def test_gpu_compiled_multitier_constructors_initialize_tier_metadata() -> None:
         "ewma",
         "hit_count",
         "step",
+        "ewma_state",
     )
     dirs = dict(zip(dir_names, g_src.directory_tensors(), strict=True))
 

@@ -9,9 +9,11 @@ from typing import Literal, cast
 import torch
 
 from ._validation import (
+    EWMA_META_LEN,
     INT32_MAX,
     S3_FIFO_META_LEN,
     SLOT_BYTES_ALIGNMENT,
+    ewma_state_len,
     is_fake_or_compiling,
     reject_autograd,
     require_int_in_range,
@@ -40,6 +42,7 @@ EWMA_DIRECTORY_FIELDS: tuple[str, ...] = (
     "ewma",
     "hit_count",
     "step",
+    "ewma_state",
 )
 S3_FIFO_DIRECTORY_FIELDS: tuple[str, ...] = (
     "item_to_slot",
@@ -205,6 +208,7 @@ def slot_cache_storage_specs(
             "ewma": ((n_items,), torch.float32),
             "hit_count": ((n_items,), torch.int64),
             "step": ((1,), torch.int64),
+            "ewma_state": ((ewma_state_len(n_res, n_scr),), torch.int64),
         }
     else:
         spec_tensors = {
@@ -378,12 +382,25 @@ def _allocate_directory_tensors(
     if specs.policy == "ewma":
         tensors["ewma"] = torch.zeros((specs.num_items,), dtype=torch.float32, device=dev)
         tensors["hit_count"] = torch.zeros((specs.num_items,), dtype=torch.int64, device=dev)
+        tensors["ewma_state"] = torch.zeros(
+            (ewma_state_len(specs.num_resident, specs.num_scratch),), dtype=torch.int64, device=dev
+        )
     else:
         s_len = s3_fifo_state_len(specs.num_items, specs.num_resident)
         tensors["s3_state"] = torch.full((s_len,), -1, dtype=torch.int32, device=dev)
         tensors["s3_flags"] = torch.zeros((specs.num_items,), dtype=torch.uint8, device=dev)
         tensors["s3_stamp"] = torch.zeros((specs.num_resident,), dtype=torch.int64, device=dev)
     return tensors
+
+
+def _init_ewma_empty_cursor(ewma_state: torch.Tensor, res_list: list[int] | None) -> None:
+    if res_list is None:
+        return
+    first_empty = 0
+    while first_empty < len(res_list) and res_list[first_empty] >= 0:
+        first_empty += 1
+    if first_empty > 0:
+        ewma_state[1:2].fill_(first_empty)
 
 
 def _populate_initial_mappings(
@@ -447,6 +464,8 @@ def _populate_initial_mappings(
             num_resident=cache.num_resident,
             used_slots=used_slots,
         )
+    else:
+        _init_ewma_empty_cursor(cache._policy_tensors[2], res_list)
 
 
 def _build_tier_table(
@@ -630,7 +649,7 @@ class SlotCache:
             is_fake=fake,
         )
         policy_tensors = (
-            (tensors["ewma"], tensors["hit_count"])
+            (tensors["ewma"], tensors["hit_count"], tensors["ewma_state"])
             if specs.policy == "ewma"
             else (tensors["s3_state"], tensors["s3_flags"], tensors["s3_stamp"])
         )
@@ -734,9 +753,12 @@ class SlotCache:
         """Reset policy metadata (EWMA scores or S3-FIFO freqs/ghost) while keeping residency."""
         self._step.zero_()
         if self.policy == "ewma":
-            ewma, hit_count = self._policy_tensors
+            ewma, hit_count, ewma_state = self._policy_tensors
             ewma.zero_()
             hit_count.zero_()
+            ewma_state[:1].zero_()
+            if ewma_state.numel() > EWMA_META_LEN:
+                ewma_state[EWMA_META_LEN:].zero_()
         else:
             s3_state, s3_flags, s3_stamp = self._policy_tensors
             s3_flags.zero_()
@@ -759,11 +781,13 @@ class SlotCache:
             )
             if self.policy == "s3_fifo":
                 _reset_s3_fifo_state_empty(self._policy_tensors[0], num_resident=self.num_resident)
+            else:
+                self._policy_tensors[2][1:2].zero_()
 
     def directory_tensors(self) -> tuple[torch.Tensor, ...]:
         """Return internal directory tensors in canonical op-argument order."""
         if self.policy == "ewma":
-            ewma, hit_count = self._policy_tensors
+            ewma, hit_count, ewma_state = self._policy_tensors
             return (
                 self.item_to_slot,
                 self.item_to_host,
@@ -772,6 +796,7 @@ class SlotCache:
                 ewma,
                 hit_count,
                 self._step,
+                ewma_state,
             )
         return (
             self.item_to_slot,

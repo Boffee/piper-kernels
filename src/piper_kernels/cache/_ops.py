@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import struct
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import NoReturn
@@ -16,9 +17,11 @@ from piper_kernels._validation import INT64_MAX
 from ._cache import SlotCache
 from ._ewma import launch_ewma_fetch_plan, launch_ewma_rebalance_plan
 from ._s3_fifo import launch_s3_fifo_fetch_plan, launch_s3_fifo_put_plan
-from ._transport import launch_uva_put, launch_uva_transfer
+from ._transport import UvaSlabTransfer, launch_uva_put, launch_uva_transfer_slabs
 from ._validation import (
+    EWMA_RENORM_THRESH,
     INT32_MAX,
+    ewma_state_len,
     is_fake_or_compiling,
     reject_autograd,
     require_bool,
@@ -45,18 +48,6 @@ class WavePlan:
 
     miss_items: torch.Tensor
     num_misses: torch.Tensor
-
-
-@dataclass(frozen=True, slots=True)
-class _SlabSpec:
-    host: torch.Tensor
-    device: torch.Tensor
-    host_offsets: torch.Tensor | None
-    device_offsets: torch.Tensor | None
-    slot_bytes: int
-    host_stride: int
-    dev_stride: int
-    tier_bytes: torch.Tensor | None = None
 
 
 def _validate_tier_metadata(
@@ -158,12 +149,12 @@ def _validate_slabs(
     extra_readonly: Sequence[tuple[str, torch.Tensor | None]] = (),
     sources: list[torch.Tensor] | None = None,
     num_put: int = 0,
-) -> tuple[int, tuple[_SlabSpec, ...], tuple[tuple[torch.Tensor, int], ...]]:
+) -> tuple[int, tuple[UvaSlabTransfer, ...], tuple[tuple[torch.Tensor, int], ...]]:
     n_slabs = len(hosts)
     resolved_tier_bytes = _validate_tier_metadata(
         tier_table, tier_bytes, n_slabs=n_slabs, device=device, operator=operator
     )
-    specs: list[_SlabSpec] = []
+    specs: list[UvaSlabTransfer] = []
     src_specs: list[tuple[torch.Tensor, int]] = []
     n_host: int | None = None
     for i in range(n_slabs):
@@ -217,7 +208,7 @@ def _validate_slabs(
             src_specs.append((s_t, ss))
         if n_host is None:
             n_host = nh
-        specs.append(_SlabSpec(h_t, d_t, ho_t, do_t, hb, hs, ds, resolved_tier_bytes[i]))
+        specs.append(UvaSlabTransfer(h_t, d_t, ho_t, do_t, hb, hs, ds, resolved_tier_bytes[i]))
     assert n_host is not None
     readonly: list[tuple[str, torch.Tensor | None]] = [
         *((f"host_offsets[{i}]", s.host_offsets) for i, s in enumerate(specs)),
@@ -268,7 +259,7 @@ def _validate_cache_inputs(
     num_put: int = 0,
     tier_bytes: list[torch.Tensor | None] | None = None,
     tier_table: torch.Tensor | None = None,
-) -> tuple[int, tuple[_SlabSpec, ...], tuple[tuple[torch.Tensor, int], ...]]:
+) -> tuple[int, tuple[UvaSlabTransfer, ...], tuple[tuple[torch.Tensor, int], ...]]:
     n_slabs = len(hosts)
     if n_slabs < 1 or not (
         len(devices) == len(host_offsets) == len(dev_offsets) == len(slot_bytes) == n_slabs
@@ -348,11 +339,17 @@ def _validate_cache_inputs(
 
 
 def _ewma_policy_specs(
-    ewma: torch.Tensor, hit_count: torch.Tensor, *, mutable: bool
+    ewma: torch.Tensor,
+    hit_count: torch.Tensor,
+    ewma_state: torch.Tensor,
+    *,
+    num_scratch: int,
+    mutable: bool,
 ) -> Callable[[int, int], tuple[tuple[str, torch.Tensor, torch.dtype, tuple[int, ...], bool], ...]]:
-    return lambda n_items, _n_res: (
+    return lambda n_items, n_res: (
         ("ewma", ewma, torch.float32, (n_items,), mutable),
         ("hit_count", hit_count, torch.int64, (n_items,), mutable),
+        ("ewma_state", ewma_state, torch.int64, (ewma_state_len(n_res, num_scratch),), mutable),
     )
 
 
@@ -367,7 +364,7 @@ def _s3_policy_specs(
 
 
 def _transfer_slabs(
-    slabs: tuple[_SlabSpec, ...],
+    slabs: tuple[UvaSlabTransfer, ...],
     copy_h: torch.Tensor,
     copy_v: torch.Tensor,
     copy_swap: torch.Tensor | None,
@@ -378,25 +375,17 @@ def _transfer_slabs(
     copy_tier_ids: torch.Tensor | None = None,
     use_pdl: bool = False,
 ) -> None:
-    for idx, s in enumerate(slabs):
-        launch_uva_transfer(
-            host=s.host,
-            device=s.device,
-            host_offsets=s.host_offsets,
-            device_offsets=s.device_offsets,
-            slot_bytes=s.slot_bytes,
-            host_row_stride_bytes=s.host_stride,
-            device_row_stride_bytes=s.dev_stride,
-            copy_host_ids=copy_h,
-            copy_dev_slots=copy_v,
-            copy_is_swap=copy_swap,
-            num_copies=num_copies,
-            max_copies=max_copies,
-            allow_swap=is_exclusive,
-            copy_tier_ids=copy_tier_ids,
-            tier_bytes=s.tier_bytes,
-            use_pdl=use_pdl and idx == 0,
-        )
+    launch_uva_transfer_slabs(
+        slabs,
+        copy_host_ids=copy_h,
+        copy_dev_slots=copy_v,
+        copy_is_swap=copy_swap,
+        num_copies=num_copies,
+        max_copies=max_copies,
+        allow_swap=is_exclusive,
+        copy_tier_ids=copy_tier_ids,
+        use_pdl=use_pdl,
+    )
 
 
 def _validate_ewma_fetch_args(
@@ -426,6 +415,7 @@ def _validate_ewma_fetch_args(
         "ewma",
         "hit_count",
         "step",
+        "ewma_state",
     ),
 )
 def _cache_ewma_fetch_op(
@@ -442,6 +432,7 @@ def _cache_ewma_fetch_op(
     ewma: torch.Tensor,
     hit_count: torch.Tensor,
     step: torch.Tensor,
+    ewma_state: torch.Tensor,
     slot_base: int,
     promote: bool,
     max_promote: int,
@@ -466,7 +457,9 @@ def _cache_ewma_fetch_op(
         slot_to_item=slot_to_item,
         scratch_items=scratch_items,
         step=step,
-        policy_specs_fn=_ewma_policy_specs(ewma, hit_count, mutable=True),
+        policy_specs_fn=_ewma_policy_specs(
+            ewma, hit_count, ewma_state, num_scratch=scratch_items.shape[0], mutable=True
+        ),
         slot_base=slot_base,
         is_exclusive=is_exclusive,
         host_mutable=is_exclusive,
@@ -489,6 +482,7 @@ def _cache_ewma_fetch_op(
         ewma=ewma,
         hit_count=hit_count,
         step=step,
+        ewma_state=ewma_state,
         num_host_slots=n_host,
         slot_base=slot_base,
         promote=promote,
@@ -497,6 +491,7 @@ def _cache_ewma_fetch_op(
         hysteresis=hysteresis,
         is_exclusive=is_exclusive,
         tier_table=tier_table,
+        use_pdl=True,
     )
     _transfer_slabs(
         slabs,
@@ -507,6 +502,7 @@ def _cache_ewma_fetch_op(
         max_copies,
         is_exclusive,
         copy_tier_ids=copy_tier,
+        use_pdl=True,
     )
     return out_flat.view(requested_ids.shape)
 
@@ -526,6 +522,7 @@ def _cache_ewma_fetch_fake(
     ewma: torch.Tensor,
     hit_count: torch.Tensor,
     step: torch.Tensor,
+    ewma_state: torch.Tensor,
     slot_base: int,
     promote: bool,
     max_promote: int,
@@ -550,7 +547,9 @@ def _cache_ewma_fetch_fake(
         slot_to_item=slot_to_item,
         scratch_items=scratch_items,
         step=step,
-        policy_specs_fn=_ewma_policy_specs(ewma, hit_count, mutable=True),
+        policy_specs_fn=_ewma_policy_specs(
+            ewma, hit_count, ewma_state, num_scratch=scratch_items.shape[0], mutable=True
+        ),
         slot_base=slot_base,
         is_exclusive=is_exclusive,
         host_mutable=is_exclusive,
@@ -585,6 +584,7 @@ def _cache_ewma_rebalance_op(
     ewma: torch.Tensor,
     hit_count: torch.Tensor,
     step: torch.Tensor,
+    ewma_state: torch.Tensor,
     slot_base: int,
     max_swaps: int,
     hysteresis: float,
@@ -606,7 +606,9 @@ def _cache_ewma_rebalance_op(
         slot_to_item=slot_to_item,
         scratch_items=scratch_items,
         step=step,
-        policy_specs_fn=_ewma_policy_specs(ewma, hit_count, mutable=False),
+        policy_specs_fn=_ewma_policy_specs(
+            ewma, hit_count, ewma_state, num_scratch=scratch_items.shape[0], mutable=False
+        ),
         slot_base=slot_base,
         is_exclusive=is_exclusive,
         host_mutable=is_exclusive,
@@ -631,6 +633,7 @@ def _cache_ewma_rebalance_op(
         hysteresis=hysteresis,
         is_exclusive=is_exclusive,
         tier_table=tier_table,
+        use_pdl=True,
     )
     _transfer_slabs(
         slabs,
@@ -641,6 +644,7 @@ def _cache_ewma_rebalance_op(
         max_copies,
         is_exclusive,
         copy_tier_ids=copy_tier,
+        use_pdl=True,
     )
 
 
@@ -658,6 +662,7 @@ def _cache_ewma_rebalance_fake(
     ewma: torch.Tensor,
     hit_count: torch.Tensor,
     step: torch.Tensor,
+    ewma_state: torch.Tensor,
     slot_base: int,
     max_swaps: int,
     hysteresis: float,
@@ -679,7 +684,9 @@ def _cache_ewma_rebalance_fake(
         slot_to_item=slot_to_item,
         scratch_items=scratch_items,
         step=step,
-        policy_specs_fn=_ewma_policy_specs(ewma, hit_count, mutable=False),
+        policy_specs_fn=_ewma_policy_specs(
+            ewma, hit_count, ewma_state, num_scratch=scratch_items.shape[0], mutable=False
+        ),
         slot_base=slot_base,
         is_exclusive=is_exclusive,
         host_mutable=is_exclusive,
@@ -988,7 +995,7 @@ def _validate_stage_wave_inputs(
     slot_base: int,
     wave: int,
     check_target: bool,
-) -> tuple[int, tuple[_SlabSpec, ...]]:
+) -> tuple[int, tuple[UvaSlabTransfer, ...]]:
     operator = "cache_stage_wave_"
     n_slabs = len(hosts)
     if n_slabs < 1 or not (
@@ -1362,6 +1369,40 @@ def cache_rebalance_(
     )
 
 
+def _update_wave_ewma_stats(
+    *,
+    ewma: torch.Tensor,
+    hit_count: torch.Tensor,
+    step: torch.Tensor,
+    ewma_state: torch.Tensor,
+    owned_counts: torch.Tensor,
+    resolved_decay: float,
+    device: torch.device,
+) -> None:
+    step.add_(1)
+    raw_inv = ewma_state[:1].view(torch.float64)
+    inv_prev = torch.where(raw_inv == 0.0, torch.ones_like(raw_inv), raw_inv)
+    if resolved_decay != 1.0:
+        decay_f32 = struct.unpack("f", struct.pack("f", float(resolved_decay)))[0]
+        need_renorm = inv_prev > (EWMA_RENORM_THRESH * decay_f32)
+        scale_down = torch.where(
+            need_renorm,
+            (decay_f32 / inv_prev).to(torch.float32),
+            torch.ones((1,), dtype=torch.float32, device=device),
+        )
+        inv_sc = torch.where(
+            need_renorm,
+            torch.ones_like(inv_prev),
+            inv_prev * (1.0 / decay_f32) if decay_f32 != 0.0 else torch.ones_like(inv_prev),
+        )
+        ewma.mul_(scale_down)
+    else:
+        inv_sc = inv_prev
+    ewma_state[:1].copy_(inv_sc.view(torch.int64))
+    ewma.add_(owned_counts.to(torch.float32) * inv_sc.to(torch.float32))
+    hit_count.add_(owned_counts)
+
+
 def cache_plan_waves_(
     requested_ids: torch.Tensor,
     cache: SlotCache,
@@ -1386,7 +1427,7 @@ def cache_plan_waves_(
     device = cache.device
     item_to_slot = cache.item_to_slot
     item_to_host = cache.item_to_host
-    ewma, hit_count = cache._policy_tensors
+    ewma, hit_count, ewma_state = cache._policy_tensors
     step = cache._step
     all_t: tuple[torch.Tensor, ...] = (
         requested_ids,
@@ -1395,6 +1436,7 @@ def cache_plan_waves_(
         ewma,
         hit_count,
         step,
+        ewma_state,
     )
     fake = is_fake_or_compiling(all_t)
     reject_autograd(*all_t, operator=operator)
@@ -1405,11 +1447,13 @@ def cache_plan_waves_(
     req = _validate_id_tensor(requested_ids, name="requested_ids", operator=operator, device=device)
 
     num_items = cache.num_items
+    state_len = ewma_state_len(cache.num_resident, cache.num_scratch)
     if update_stats:
         for name, tensor, dtype, shape in (
             ("ewma", ewma, torch.float32, (num_items,)),
             ("hit_count", hit_count, torch.int64, (num_items,)),
             ("step", step, torch.int64, (1,)),
+            ("ewma_state", ewma_state, torch.int64, (state_len,)),
         ):
             validate_directory_tensor(
                 tensor,
@@ -1420,7 +1464,12 @@ def cache_plan_waves_(
                 check_mutable=not fake,
             )
         validate_cache_storage_disjoint(
-            directories=(("ewma", ewma), ("hit_count", hit_count), ("step", step)),
+            directories=(
+                ("ewma", ewma),
+                ("hit_count", hit_count),
+                ("step", step),
+                ("ewma_state", ewma_state),
+            ),
             device_slabs=(),
             offsets=(
                 ("item_to_slot", item_to_slot),
@@ -1448,12 +1497,15 @@ def cache_plan_waves_(
         slot_lo = cache.slot_base
         slot_hi = slot_lo + cache.num_resident + cache.num_scratch
         owned = ((cur_s >= slot_lo) & (cur_s < slot_hi)) | h_valid
-        owned_counts = torch.where(owned, counts, 0)
-        step.add_(1)
-        if resolved_decay != 1.0:
-            ewma.mul_(resolved_decay)
-        ewma.add_(owned_counts.to(torch.float32))
-        hit_count.add_(owned_counts)
+        _update_wave_ewma_stats(
+            ewma=ewma,
+            hit_count=hit_count,
+            step=step,
+            ewma_state=ewma_state,
+            owned_counts=torch.where(owned, counts, 0),
+            resolved_decay=resolved_decay,
+            device=device,
+        )
 
     is_miss = (counts > 0) & (cur_s < 0) & h_valid
     pos = is_miss.to(torch.int64).cumsum(0) - 1
