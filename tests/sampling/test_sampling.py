@@ -916,3 +916,34 @@ def test_gpu_torch_compile_handles_unsigned_uint64_scalar_seed() -> None:
     assert torch.equal(ot_c, ot_e)
     assert torch.equal(na_c, na_e)
     assert torch.equal(nt_c, nt_e)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _gpu_available(), reason="requires CUDA/ROCm GPU")
+def test_gpu_speculative_verify_extreme_int64_valid_len_and_large_logit_gaps() -> None:
+    torch.manual_seed(909)
+    b, k, v = 4, 3, 256
+    tlog = torch.randn((b, k + 1, v), device="cuda", dtype=torch.float32)
+    # Row 0: extreme dynamic range (1e30 vs -1e30) exercising histogram gap clamping.
+    tlog[0, :, :] = -1.0e30
+    tlog[0, :, 5] = 1.0e30
+    dt = torch.randint(0, v, (b, k), device="cuda", dtype=torch.int64)
+    dt[0, :] = 5
+    # Extreme int64 valid_len values that would wrap sign/value if narrowed to int32 first.
+    vl = torch.tensor([(1 << 63) - 1, -(1 << 32), -(1 << 63), 1], device="cuda", dtype=torch.int64)
+
+    for temp in (0.0, 0.8):
+        ot, na, nt = speculative_verify(
+            tlog, dt, valid_len=vl, temperature=temp, top_k=20, top_p=0.9, seed=17, pos=4
+        )
+        rot, rna, rnt = speculative_verify_reference(
+            tlog, dt, valid_len=vl, temperature=temp, top_k=20, top_p=0.9, seed=17, pos=4
+        )
+        assert torch.equal(ot, rot)
+        assert torch.equal(na, rna)
+        assert torch.equal(nt, rnt)
+        assert na[0].item() == k
+        assert na[1].item() == 0
+        assert nt[1].item() == -1
+        assert na[2].item() == 0
+        assert nt[2].item() == -1

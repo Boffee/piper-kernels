@@ -94,10 +94,11 @@ def _load_draft_id_i32(draft_row_ptr, idx, vocab_size):
 
 @triton.jit
 def _resolve_seq_len(valid_len_ptr, b_i64, num_draft, has_valid_len: tl.constexpr):
-    """Resolve per-sequence draft length clamped to ``num_draft``."""
+    """Resolve per-sequence draft length clamped to ``[-1, num_draft]`` before narrowing."""
     if has_valid_len:
-        vl = tl.load(valid_len_ptr + b_i64).to(tl.int32)
-        return tl.minimum(vl, num_draft)
+        vl64 = tl.load(valid_len_ptr + b_i64).to(tl.int64)
+        clamped = tl.minimum(tl.maximum(vl64, tl.cast(-1, tl.int64)), tl.cast(num_draft, tl.int64))
+        return clamped.to(tl.int32)
     return num_draft
 
 
@@ -620,9 +621,8 @@ def _load_fallback_weight_tile(
 @triton.jit
 def _gap_to_hist_bin(d):
     """Map non-negative gap ``gmax - z`` to 64 bins: 48x0.125 nats + 15x1.0 nat + overflow."""
-    b_fine = (d * 8.0).to(tl.int32)
-    b_coarse = 48 + (d - 6.0).to(tl.int32)
-    return tl.where(d < 6.0, tl.maximum(b_fine, 0), tl.minimum(b_coarse, 63))
+    bin_f = tl.where(d < 6.0, d * 8.0, 42.0 + d)
+    return tl.minimum(tl.maximum(bin_f, 0.0), 63.0).to(tl.int32)
 
 
 @triton.jit
