@@ -22,6 +22,10 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.extra import libdevice
 
+from piper_kernels._triton._amd_gluon_wave32 import (
+    compile_rdna4_lds_gluon_kernel,
+    gluon_wave32_basis,
+)
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
@@ -29,15 +33,14 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights.trellis._amd.gemv_int8 import gluon_step_bits_v2_2
-
-from ._trellis256_b64 import (
-    compile_rdna4_lds_gluon_kernel,
+from piper_kernels.weights.trellis._amd.b64 import (
     decode_lds_half,
     load_b64_evict,
     load_bscales_u32_4,
     load_row_meta_2d,
 )
+from piper_kernels.weights.trellis._amd.gemv_int8 import gluon_step_bits_v2_2
+
 from .policy import Rdna4FusedRotQuantGemvSchedule
 
 
@@ -283,15 +286,8 @@ def trellis_fused_rotquant_gemv_kernel(
     n_passes: gl.constexpr = (block_m + rows_parallel - 1) // rows_parallel
 
     acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [nw, 1], [1, 0])
-    w_layout: gl.constexpr = gl.SliceLayout(1, acc_layout)
     t_layout: gl.constexpr = gl.SliceLayout(0, acc_layout)
-    z_i32 = gl.zeros((nw, 32), dtype=gl.int32, layout=acc_layout)
-    z_i64 = gl.zeros((nw, 32), dtype=gl.int64, layout=acc_layout)
-    z_u64 = gl.zeros((nw, 32), dtype=gl.uint64, layout=acc_layout)
-    z_u8 = gl.zeros((nw, 32), dtype=gl.uint8, layout=acc_layout)
-    w_ids = gl.arange(0, nw, layout=w_layout)
-    w_2d = w_ids[:, None] + z_i32
-    t_2d = gl.arange(0, 32, layout=t_layout)[None, :] + z_i32
+    _, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64 = gluon_wave32_basis(nw)
     bs_u32_ptr = bs_u8_ptr.to(gl.pointer_type(gl.uint32))
     bscale_u32_ptr = bscale_u8_ptr.to(gl.pointer_type(gl.uint32))
     base_off = gl.load(row_offsets_ptr).to(gl.int64)

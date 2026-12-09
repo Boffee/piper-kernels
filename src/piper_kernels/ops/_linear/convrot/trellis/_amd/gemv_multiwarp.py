@@ -26,6 +26,13 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton._amd_gluon_wave32 import (
+    compile_rdna4_lds_gluon_kernel,
+    dodge_rdna4_wave_cliff,
+    fence_accs,
+    gluon_wave32_basis,
+    load_xq_smem_m,
+)
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
@@ -33,18 +40,16 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights.trellis._amd.gemv_int8 import gluon_step_bits_v2_2
-
-from .._policy import MAX_MULTI_GEMV_PROJS, GluonW8A8Launch, TrellisMultiGemvSlots
-from ._trellis256_b64 import (
-    compile_rdna4_lds_gluon_kernel,
-    decode_1blk_m,
+from piper_kernels.weights.trellis._amd.b64 import (
+    decode_b64_dot4_m,
     decode_lds_half,
-    fence_accs,
     load_b64_evict,
     prefetch_row_bscales_and_3blks,
 )
-from .policy import Rdna4MultiWarpGemvSchedule, dodge_rdna4_wave_cliff
+from piper_kernels.weights.trellis._amd.gemv_int8 import gluon_step_bits_v2_2
+
+from .._policy import MAX_MULTI_GEMV_PROJS, GluonW8A8Launch, TrellisMultiGemvSlots
+from .policy import Rdna4MultiWarpGemvSchedule
 
 
 @gluon.jit
@@ -74,19 +79,9 @@ def _run_lds_gemv_cta(
     half_b: gl.constexpr = 16 if bpr > 16 else bpr
     rem_b: gl.constexpr = bpr - half_b
     smem_bpr: gl.constexpr = 4 if bpr <= 4 else (8 if bpr <= 8 else (16 if bpr <= 16 else 32))
-    n_x_passes: gl.constexpr = 1 if nw >= smem_bpr else (smem_bpr // nw)
 
     acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [nw, 1], [1, 0])
-    w_layout: gl.constexpr = gl.SliceLayout(1, acc_layout)
-    t_layout: gl.constexpr = gl.SliceLayout(0, acc_layout)
-    z_i32 = gl.zeros((nw, 32), dtype=gl.int32, layout=acc_layout)
-    z_i64 = gl.zeros((nw, 32), dtype=gl.int64, layout=acc_layout)
-    z_u8 = gl.zeros((nw, 32), dtype=gl.uint8, layout=acc_layout)
-    z_u64 = gl.zeros((nw, 32), dtype=gl.uint64, layout=acc_layout)
-
-    w_ids = gl.arange(0, nw, layout=w_layout)
-    w_2d = w_ids[:, None] + z_i32
-    t_2d = gl.arange(0, 32, layout=t_layout)[None, :] + z_i32
+    _, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64 = gluon_wave32_basis(nw)
 
     bs_u32 = bs_u8_ptr.to(gl.pointer_type(gl.uint32))
     xq_u64 = xq_u32_ptr.to(gl.pointer_type(gl.uint64))
@@ -106,19 +101,15 @@ def _run_lds_gemv_cta(
 
     smem_lay: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     smem_xq = gl.allocate_shared_memory(gl.uint64, [block_m * smem_bpr, 32], smem_lay)
+    m0_safe = gl.full((), 0, gl.int64)
     m1_safe = gl.minimum(1, rows - 1).to(gl.int64)
     m2_safe = gl.minimum(2, rows - 1).to(gl.int64)
     m3_safe = gl.minimum(3, rows - 1).to(gl.int64)
-    x_row_stride_u64: gl.constexpr = bpr * 32
     out_stride = out_features.to(gl.int64)
 
-    for mi in gl.static_range(block_m):
-        m_row = 0 if mi == 0 else (m1_safe if mi == 1 else (m2_safe if mi == 2 else m3_safe))
-        x_row_ptr = xq_u64 + m_row * x_row_stride_u64
-        for xp in gl.static_range(n_x_passes):
-            xb = gl.minimum(xp * nw + w_2d, bpr - 1).to(gl.int64)
-            xv = gl.load(x_row_ptr + xb * 32 + t_2d.to(gl.int64))
-            smem_xq.slice(mi * smem_bpr + xp * nw, nw, dim=0).store(xv)
+    load_xq_smem_m(
+        smem_xq, xq_u64, m0_safe, m1_safe, m2_safe, m3_safe, w_2d, t_2d, bpr, smem_bpr, nw, block_m
+    )
     gl.barrier()
 
     xs0 = gl.load(x_scale_ptr).to(gl.float32)
@@ -211,13 +202,7 @@ def trellis_int8_dot4_splitk_gemv_kernel(
     acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [warps_k, 1], [1, 0])
     w_layout: gl.constexpr = gl.SliceLayout(1, acc_layout)
     t_layout: gl.constexpr = gl.SliceLayout(0, acc_layout)
-    z_i32 = gl.zeros((warps_k, 32), dtype=gl.int32, layout=acc_layout)
-    z_i64 = gl.zeros((warps_k, 32), dtype=gl.int64, layout=acc_layout)
-    z_u8 = gl.zeros((warps_k, 32), dtype=gl.uint8, layout=acc_layout)
-
-    wk_ids = gl.arange(0, warps_k, layout=w_layout)
-    t_1d = gl.arange(0, 32, layout=t_layout)
-    t_2d = t_1d[None, :] + z_i32
+    t_1d, t_2d, wk_ids, _, z_i32, z_i64, z_u8, _ = gluon_wave32_basis(warps_k)
 
     n64 = pid_n.to(gl.int64)
     bpr: gl.constexpr = warps_k * bpw_k
@@ -299,7 +284,7 @@ def trellis_int8_dot4_splitk_gemv_kernel(
             if block_m >= 4
             else xm0
         )
-        acc0, acc1, acc2, acc3 = decode_1blk_m(
+        acc0, acc1, acc2, acc3 = decode_b64_dot4_m(
             w0, sc, xm0, xm1, xm2, xm3,
             le_a, lo_a, odd_a, r0_a, d1_a,
             le_b, lo_b, odd_b, r0_b, d1_b,

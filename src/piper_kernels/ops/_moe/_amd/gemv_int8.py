@@ -21,6 +21,7 @@ from piper_kernels._input_activations.gluon import (
     round_logical_dtype,
     swiglu,
 )
+from piper_kernels._triton._amd_gluon_wave32 import fence_i32, gluon_wave32_basis, load_xq_smem_m
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
@@ -28,6 +29,14 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
+from piper_kernels.weights.trellis._amd.b64 import (
+    decode_b64_dot4_m,
+    extract_u8,
+    load_b64_evict,
+    load_b64_row_meta,
+    load_bscales_u32_4,
+    prep_b64_row_2d,
+)
 from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
     gluon_step_bits_v2_2,
@@ -43,16 +52,7 @@ from .._gluon_common import (
 )
 from .._routing_triton import ChunkRouting, moe_2d_tile_grid
 from .gemv_batched import (
-    _batched_basis,
-    _decode_b64_dot4_m,
-    _extract_bscale_u8,
-    _fence_i32,
-    _load_b64_evict,
-    _load_bscales_u32,
     _load_validated_slot_base,
-    _load_xq_smem_m,
-    _prep_b64_row_2d,
-    _prep_b64_row_idx,
     can_launch_batched_fast,
     compile_moe_int8_batched,
     launch_trellis_int8_batched,
@@ -472,13 +472,13 @@ def _decode_blocks_1or2(
     """Decode 1 or 2 prefetched ``bs=256`` blocks and apply combined ``ir_scale * row_scale``."""
     le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(t_2d * 4, sb, wpb, 256, True, False)
     le_b, lo_b, odd_b, r0_b, d1_b = gluon_step_bits_v2_2(t_2d * 4 + 2, sb, wpb, 256, True, False)
-    acc, _, _, _ = _decode_b64_dot4_m(
+    acc, _, _, _ = decode_b64_dot4_m(
         w0, sc0, x0, x0, x0, x0,
         le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
         z_i32, z_i32, z_i32, z_i32, 1,
     )  # fmt: skip
     if bpr == 2:
-        acc, _, _, _ = _decode_b64_dot4_m(
+        acc, _, _, _ = decode_b64_dot4_m(
             w1, sc1, x1, x1, x1, x1,
             le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
             acc, acc, acc, acc, 1,
@@ -493,14 +493,15 @@ def _decode_row_bpr(
     bpr: gl.constexpr, is_scalar_p: gl.constexpr,
 ):  # fmt: skip
     """Decode one output row across ``bpr in (1, 2, 3)`` ``bs=256`` blocks."""
-    t_1d, t_2d, _, _, z_i32, z_i64, z_u8, _ = _batched_basis(4)
-    _, n_64, ne, rw, loff, wpb, _, sb = _prep_b64_row_idx(
-        row_offsets_ptr, sob, n_row, out_features, boff, sbase, vbase, bpr, t_2d, z_i32, z_i64
-    )
+    t_1d, t_2d, _, _, z_i32, z_i64, z_u8, _ = gluon_wave32_basis(4)
+    _, n_64, ne, rw, loff, wpb, _, sb = load_b64_row_meta(
+        row_offsets_ptr, sob, n_row, out_features, boff, sbase, vbase, bpr,
+        t_2d, z_i32, z_i64, True,
+    )  # fmt: skip
     blk = blk_slot + n_64 * bpr
     row_bs = bs_u32_ptr + rw
-    w0 = _load_b64_evict(row_bs, loff)
-    w1 = _load_b64_evict(row_bs + wpb.to(gl.int64), loff) if bpr >= 2 else w0
+    w0 = load_b64_evict(row_bs, loff)
+    w1 = load_b64_evict(row_bs + wpb.to(gl.int64), loff) if bpr >= 2 else w0
     sc0 = gl.load(block_scales_ptr + blk)[:, None] + z_u8
     sc1 = gl.load(block_scales_ptr + blk + 1)[:, None] + z_u8 if bpr >= 2 else sc0
     rs = gl.load(row_scale_ptr + rs_slot + n_64).to(gl.float32)
@@ -514,21 +515,21 @@ def _decode_row_bpr(
     # bpr == 3: 1-block-ahead unrolled pipeline avoids holding all 3 bitstreams live at once.
     le_a, lo_a, odd_a, r0_a, d1_a = gluon_step_bits_v2_2(t_2d * 4, sb, wpb, 256, True, False)
     le_b, lo_b, odd_b, r0_b, d1_b = gluon_step_bits_v2_2(t_2d * 4 + 2, sb, wpb, 256, True, False)
-    acc, _, _, _ = _decode_b64_dot4_m(
+    acc, _, _, _ = decode_b64_dot4_m(
         w0, sc0, x0, x0, x0, x0,
         le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
         z_i32, z_i32, z_i32, z_i32, 1,
     )  # fmt: skip
-    w2 = _load_b64_evict(row_bs + (2 * wpb).to(gl.int64), loff)
+    w2 = load_b64_evict(row_bs + (2 * wpb).to(gl.int64), loff)
     sc2 = gl.load(block_scales_ptr + blk + 2)[:, None] + z_u8
     x1 = _load_xq_blk(xq_u64, p_base, 1, t_1d, is_scalar_p)
-    acc, _, _, _ = _decode_b64_dot4_m(
+    acc, _, _, _ = decode_b64_dot4_m(
         w1, sc1, x1, x1, x1, x1,
         le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
         acc, acc, acc, acc, 1,
     )  # fmt: skip
     x2 = _load_xq_blk(xq_u64, p_base, 2, t_1d, is_scalar_p)
-    acc, _, _, _ = _decode_b64_dot4_m(
+    acc, _, _, _ = decode_b64_dot4_m(
         w2, sc2, x2, x2, x2, x2,
         le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
         acc, acc, acc, acc, 1,
@@ -544,7 +545,7 @@ def _decode_pair_bpr(
 ):  # fmt: skip
     """Decode row pair ``(na, na + 1)``, issuing bitstream loads together for ``bpr <= 2``."""
     if bpr <= 2:
-        _, t_2d, _, _, z_i32, z_i64, z_u8, _ = _batched_basis(4)
+        _, t_2d, _, _, z_i32, z_i64, z_u8, _ = gluon_wave32_basis(4)
         na_ok = na < out_features
         nb_ok = (na + 1) < out_features
         na_64 = gl.minimum(na, out_features - 1).to(gl.int64)
@@ -553,17 +554,17 @@ def _decode_pair_bpr(
         off_b = gl.load(row_offsets_ptr + sob + na_64 + 1).to(gl.int64)
         off_c = gl.load(row_offsets_ptr + sob + nb_64 + 1).to(gl.int64)
         off_bs = gl.where(nb_ok, off_b, off_a)
-        ne_a, rw_a, wpb_a, sb_a, loff_a = _prep_b64_row_2d(
-            off_a, off_b, boff, sbase, vbase & na_ok, bpr, t_2d, z_i32, z_i64
+        ne_a, rw_a, wpb_a, sb_a, loff_a = prep_b64_row_2d(
+            off_a, off_b, boff, sbase, vbase & na_ok, bpr, t_2d, z_i32, z_i64, True
         )
-        ne_b, rw_b, wpb_b, sb_b, loff_b = _prep_b64_row_2d(
-            off_bs, off_c, boff, sbase, vbase & nb_ok, bpr, t_2d, z_i32, z_i64
+        ne_b, rw_b, wpb_b, sb_b, loff_b = prep_b64_row_2d(
+            off_bs, off_c, boff, sbase, vbase & nb_ok, bpr, t_2d, z_i32, z_i64, True
         )
         pa_bs, pb_bs = bs_u32_ptr + rw_a, bs_u32_ptr + rw_b
-        wa0 = _load_b64_evict(pa_bs, loff_a)
-        wa1 = _load_b64_evict(pa_bs + wpb_a.to(gl.int64), loff_a) if bpr == 2 else wa0
-        wb0 = _load_b64_evict(pb_bs, loff_b)
-        wb1 = _load_b64_evict(pb_bs + wpb_b.to(gl.int64), loff_b) if bpr == 2 else wb0
+        wa0 = load_b64_evict(pa_bs, loff_a)
+        wa1 = load_b64_evict(pa_bs + wpb_a.to(gl.int64), loff_a) if bpr == 2 else wa0
+        wb0 = load_b64_evict(pb_bs, loff_b)
+        wb1 = load_b64_evict(pb_bs + wpb_b.to(gl.int64), loff_b) if bpr == 2 else wb0
         blka = blk_slot + na_64 * bpr
         blkb = blk_slot + nb_64 * bpr
         sca0 = gl.load(block_scales_ptr + blka)[:, None] + z_u8
@@ -599,7 +600,7 @@ def _epilogue_1bar_4rows(
     """Reduce 4 output rows across 4 warps in 1 barrier; warp ``r`` owns and stores row ``n0+r``."""
     acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
     t_layout: gl.constexpr = gl.SliceLayout(0, acc_layout)
-    t_1d, t_2d, _, _, _, _, _, _ = _batched_basis(4)
+    t_1d, t_2d, _, _, _, _, _, _ = gluon_wave32_basis(4)
     smem_1d: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     buf = gl.allocate_shared_memory(gl.float32, [32], smem_1d)
     buf.slice(0, 4, dim=0).store(gl.sum(tot0, axis=1))
@@ -681,7 +682,7 @@ def trellis_moe_int8_dot4_down_fused_coop_kernel(
 
     acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
     w_layout: gl.constexpr = gl.SliceLayout(1, acc_layout)
-    t_1d, _, w_ids, w_2d, _, z_i64, _, _ = _batched_basis(4)
+    t_1d, _, w_ids, w_2d, _, z_i64, _, _ = gluon_wave32_basis(4)
     bs_u32_ptr = bitstreams_ptr.to(gl.pointer_type(gl.uint32))
     xq_u64 = xq_u32_ptr.to(gl.pointer_type(gl.uint64))
     k_u64: gl.constexpr = bpr * 32
@@ -807,46 +808,40 @@ def _decode_pipelined_row(
     acc = z_i32
     lead_end: gl.constexpr = bpr - 3
     for kb in gl.static_range(lead_end):
-        wn = _load_b64_evict(bs_u32, base + (kb + 3) * wpb64)
+        wn = load_b64_evict(bs_u32, base + (kb + 3) * wpb64)
         x64 = smem_xq.slice(kb, 1, dim=0).load(acc_layout) + z_u64
-        sc = (
-            _extract_bscale_u8(bs_words[0], bs_words[1], bs_words[2], bs_words[3], kb)[:, None]
-            + z_u8
-        )
-        acc, _, _, _ = _decode_b64_dot4_m(
+        sc = extract_u8(bs_words[0], bs_words[1], bs_words[2], bs_words[3], kb)[:, None] + z_u8
+        acc, _, _, _ = decode_b64_dot4_m(
             w0, sc, x64, x64, x64, x64,
             le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
             acc, acc, acc, acc, 1,
         )  # fmt: skip
-        acc = _fence_i32(acc)
+        acc = fence_i32(acc)
         w0, w1, w2 = w1, w2, wn
 
     if has_next_row:
         off_lo = gl.load(row_offsets_ptr + sob + next_row_safe).to(gl.int64)
         off_hi = gl.load(row_offsets_ptr + sob + next_row_safe + 1).to(gl.int64)
-        ne1, rw1, wpb1, sb1, loff1 = _prep_b64_row_2d(
-            off_lo, off_hi, boff, sbase, row_ok, bpr, t_2d, z_i32, z_i64
+        ne1, rw1, wpb1, sb1, loff1 = prep_b64_row_2d(
+            off_lo, off_hi, boff, sbase, row_ok, bpr, t_2d, z_i32, z_i64, True
         )
         base1, wpb1_64 = rw1 + loff1, wpb1.to(gl.int64)
-        bs1 = _load_bscales_u32(bscale_u32, (bs_slot + next_row_safe * bpr) >> 2, bpr)
+        bs1 = load_bscales_u32_4(bscale_u32, (bs_slot + next_row_safe * bpr) >> 2, bpr // 4)
     else:
         ne1, base1, wpb1, wpb1_64, sb1 = ne, base, wpb, wpb64, sb
         bs1 = bs_words
 
     for kb_t in gl.static_range(lead_end, bpr):
-        wn = _load_b64_evict(bs_u32, base1 + (kb_t - lead_end) * wpb1_64) if has_next_row else w0
+        wn = load_b64_evict(bs_u32, base1 + (kb_t - lead_end) * wpb1_64) if has_next_row else w0
         x64 = smem_xq.slice(kb_t, 1, dim=0).load(acc_layout) + z_u64
-        sc = (
-            _extract_bscale_u8(bs_words[0], bs_words[1], bs_words[2], bs_words[3], kb_t)[:, None]
-            + z_u8
-        )
-        acc, _, _, _ = _decode_b64_dot4_m(
+        sc = extract_u8(bs_words[0], bs_words[1], bs_words[2], bs_words[3], kb_t)[:, None] + z_u8
+        acc, _, _, _ = decode_b64_dot4_m(
             w0, sc, x64, x64, x64, x64,
             le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b,
             acc, acc, acc, acc, 1,
         )  # fmt: skip
         if kb_t < bpr - 1:
-            acc = _fence_i32(acc)
+            acc = fence_i32(acc)
         w0, w1, w2 = w1, w2, wn
     return gl.where(ne, gl.sum(acc, axis=1), 0), w0, w1, w2, ne1, base1, wpb1, wpb1_64, sb1, bs1
 
@@ -918,7 +913,7 @@ def trellis_moe_int8_dot4_up_swiglu_kernel(
     if slot < 0:
         return
 
-    _, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64 = _batched_basis(4)
+    _, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64 = gluon_wave32_basis(4)
     col = pid_n * 4 + w_ids
     sob, boff, vbase, sbase = _load_validated_slot_base(
         slot_offsets_ptr, row_offsets_ptr, slot, roff_slot_stride, bitstreams_bytes - 8, True, 256
@@ -928,26 +923,26 @@ def trellis_moe_int8_dot4_up_swiglu_kernel(
     bscale_u32 = block_scales_ptr.to(gl.pointer_type(gl.uint32))
 
     # Kick off first-row metadata + 3-block cold-DRAM weight prefetch before LDS barrier.
-    col_ok, col_safe, ne0, rw0, loff0, wpb0, wpb0_64, sb0 = _prep_b64_row_idx(
-        row_offsets_ptr, sob, col, inter_size, boff, sbase, vbase, bpr, t_2d, z_i32, z_i64
+    col_ok, col_safe, ne0, rw0, loff0, wpb0, wpb0_64, sb0 = load_b64_row_meta(
+        row_offsets_ptr, sob, col, inter_size, boff, sbase, vbase, bpr, t_2d, z_i32, z_i64, True
     )
     base0 = rw0 + loff0
     up_safe = col_safe + inter_size.to(gl.int64)
-    w0 = _load_b64_evict(bs_u32, base0)
-    w1 = _load_b64_evict(bs_u32, base0 + wpb0_64)
-    w2 = _load_b64_evict(bs_u32, base0 + 2 * wpb0_64)
+    w0 = load_b64_evict(bs_u32, base0)
+    w1 = load_b64_evict(bs_u32, base0 + wpb0_64)
+    w2 = load_b64_evict(bs_u32, base0 + 2 * wpb0_64)
 
     smem_bpr: gl.constexpr = 4 if bpr == 4 else (8 if bpr == 8 else 16)
     smem_lay: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     smem_xq = gl.allocate_shared_memory(gl.uint64, [smem_bpr, 32], smem_lay)
     token_idx = (pair // top_k).to(gl.int64)
-    _load_xq_smem_m(
+    load_xq_smem_m(
         smem_xq, xq_u64, token_idx, token_idx, token_idx, token_idx, w_2d, t_2d, bpr, smem_bpr,
         4, 1,
     )  # fmt: skip
 
     bs_slot = slot * bscale_slot_stride
-    bs0 = _load_bscales_u32(bscale_u32, (bs_slot + col_safe * bpr) >> 2, bpr)
+    bs0 = load_bscales_u32_4(bscale_u32, (bs_slot + col_safe * bpr) >> 2, bpr // 4)
     gl.barrier()
 
     sum0, w0, w1, w2, ne1, base1, wpb1, wpb1_64, sb1, bs1 = _decode_pipelined_row(

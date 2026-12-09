@@ -7,6 +7,7 @@ from typing import Literal
 
 import torch
 
+from piper_kernels._triton._amd_gluon_wave32 import dodge_rdna4_wave_cliff
 from piper_kernels._triton.targets import (
     GFX120X_ARCHITECTURES,
     AcceleratorTarget,
@@ -33,8 +34,6 @@ _RDNA4_MULTIWARP_SPLITK_WARPS = (2, 4, 8, 16)
 RDNA4_FUSED_ROTQUANT_MAX_ROWS = 4
 RDNA4_FUSED_ROTQUANT_IN_FEATURES = (1024, 2048, 4096)
 _RDNA4_FUSED_ROTQUANT_MAX_OUT_FEATURES = 16384
-_GFX1201_WAVE_GRID_PERIOD = 2048
-_GFX1201_WAVE_GRID_CLIFF_LO = 2033
 RDNA4_GLUON_W8A8_MAX_ROWS = 512
 _RDNA4_LARGE_SCRATCH_MIN_ROWS = 256
 _RDNA4_LARGE_SCRATCH_MIN_IN_FEATURES = 8192
@@ -124,20 +123,6 @@ def select_int8_gemv_schedule(
         num_sms, rows, out_features, blocks_per_row, weight_bytes, block_m, block_n=1
     )
     return Rdna4Int8GemvSchedule(block_m=block_m, split_k=split_k)
-
-
-def dodge_rdna4_wave_cliff(ctas: int, num_warps: int) -> int:
-    """Pad CTA grid past gfx1201's 2048-wave occupancy-multiple stall windows."""
-    waves = ctas * num_warps
-    lead = _GFX1201_WAVE_GRID_PERIOD - _GFX1201_WAVE_GRID_CLIFF_LO
-    shifted = waves + lead
-    pad = max(2, (32 + num_warps - 1) // num_warps)
-    if waves >= _GFX1201_WAVE_GRID_CLIFF_LO and (
-        shifted % _GFX1201_WAVE_GRID_PERIOD < lead + pad * num_warps
-    ):
-        cliff_waves = (shifted // _GFX1201_WAVE_GRID_PERIOD) * _GFX1201_WAVE_GRID_PERIOD
-        return (cliff_waves + num_warps - 1) // num_warps + pad
-    return ctas
 
 
 @dataclass(frozen=True, slots=True)

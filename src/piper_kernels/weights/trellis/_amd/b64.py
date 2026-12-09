@@ -1,9 +1,9 @@
 """Shared RDNA4 ``block_size == 256`` branchless ``b64`` Trellis v4 Gluon helpers.
 
-Single owner for the cold-DRAM ``global_load_b64`` weight stream, FIFO-ordered ``uint32``
-block-scale preloads, slice-invariant row metadata clamping, VGPR scheduling fences,
-LDS-cached ``v_dot4_i32_i8`` block decode, and offline Gluon compilation shared by
-``fused_rotquant_gemv.py`` and ``gemv_multiwarp.py``.
+Single L1 owner for the cold-DRAM ``global_load_b64`` Trellis weight stream, FIFO-ordered
+``uint32`` block-scale preloads, slice-invariant Trellis row metadata clamping (2-D dense
+and 3-D slotted), and LDS-cached Trellis ``v_dot4_i32_i8`` block decoding shared across
+dense Trellis ``linear`` and ``moe_ffn``.
 """
 
 # Gluon JIT kernels and constexpr signatures are not fully modeled by static type checkers.
@@ -14,44 +14,13 @@ LDS-cached ``v_dot4_i32_i8`` block decode, and offline Gluon compilation shared 
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-
-import triton
-from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
-from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.primitives import TritonCompileFn, default_triton_compile
-from piper_kernels.weights.trellis._amd.gemv_int8 import gluon_decode_row_groups
-from piper_kernels.weights.trellis._amd.isa import gluon_dot4_i32_i8
+from piper_kernels._triton._amd_gluon_wave32 import fence_accs, fence_i32
 
-
-@gluon.jit
-def fence_i32(acc):
-    """Zero-instruction scheduling barrier bounding VGPR live ranges across K-blocks."""
-    return gl.inline_asm_elementwise(
-        asm="; fence",
-        constraints="=v,0",
-        args=[acc],
-        dtype=gl.int32,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@gluon.jit
-def fence_accs(acc0, acc1, acc2, acc3, block_m: gl.constexpr):
-    """Apply scheduling fences across active batch accumulators to bound VGPR lifetimes."""
-    acc0 = fence_i32(acc0)
-    if block_m >= 2:
-        acc1 = fence_i32(acc1)
-    if block_m >= 3:
-        acc2 = fence_i32(acc2)
-    if block_m >= 4:
-        acc3 = fence_i32(acc3)
-    return acc0, acc1, acc2, acc3
+from .gemv_int8 import gluon_decode_row_groups
+from .isa import gluon_dot4_i32_i8
 
 
 @gluon.jit
@@ -82,6 +51,59 @@ def extract_u8(w0, w1, w2, w3, kb: gl.constexpr):
 
 
 @gluon.jit
+def prep_b64_row_2d(
+    off_lo,
+    off_hi,
+    base_off,
+    sbase,
+    valid_in,
+    bpr: gl.constexpr,
+    t_2d,
+    z_i32,
+    z_i64,
+    has_slot: gl.constexpr = False,
+):
+    """Compute clamped 2-D ``(nw, 32)`` unified ``b64`` metadata for one output row."""
+    rel = off_lo - base_off
+    wb = (off_hi - off_lo).to(gl.int32)
+    ne = valid_in & (rel >= 0) & (wb > 0)
+    byte_off = (sbase + gl.maximum(rel, 0) * bpr) if has_slot else (gl.maximum(rel, 0) * bpr)
+    rw = gl.where(ne, byte_off >> 2, 0)[:, None] + z_i64
+    wpb = gl.where(ne, (wb >> 2).to(gl.int32), 0)[:, None] + z_i32
+    sb = (gl.minimum(gl.maximum(wb, 0) * 8, 128 * 12) // 128)[:, None] + z_i32
+    loff = gl.minimum(t_2d << 1, (gl.maximum(wpb - 1, 0) >> 1) << 1)
+    return ne, rw, wpb, sb, loff
+
+
+@gluon.jit
+def load_b64_row_meta(
+    row_offsets_ptr,
+    sob,
+    row_idx,
+    out_features,
+    base_off,
+    sbase,
+    vbase,
+    bpr: gl.constexpr,
+    t_2d,
+    z_i32,
+    z_i64,
+    has_slot: gl.constexpr = False,
+):
+    """Load clamped 2-D/3-D per-warp ``b64`` row metadata with separate ``rw`` and ``loff``."""
+    ok = row_idx < out_features
+    r64 = gl.minimum(row_idx, out_features - 1).to(gl.int64)
+    off_ptr = (row_offsets_ptr + sob + r64) if has_slot else (row_offsets_ptr + r64)
+    off_lo = gl.load(off_ptr).to(gl.int64)
+    off_hi = gl.load(off_ptr + 1).to(gl.int64)
+    valid_in = (vbase & ok) if has_slot else ok
+    ne, rw, wpb, sb, loff = prep_b64_row_2d(
+        off_lo, off_hi, base_off, sbase, valid_in, bpr, t_2d, z_i32, z_i64, has_slot
+    )
+    return ok, r64, ne, rw, loff, wpb, wpb.to(gl.int64), sb
+
+
+@gluon.jit
 def load_row_meta_2d(
     row_offsets_ptr,
     base_off,
@@ -92,20 +114,11 @@ def load_row_meta_2d(
     z_i64,
     bpr: gl.constexpr,
 ):
-    """Load slice-invariant per-warp row metadata with empty-row memory-safety clamping."""
-    rok = rn < out_features
-    rsafe = gl.minimum(rn, out_features - 1).to(gl.int64)
-    roff = gl.load(row_offsets_ptr + rsafe).to(gl.int64)
-    rnext = gl.load(row_offsets_ptr + rsafe + 1).to(gl.int64)
-    rrel = roff - base_off
-    rwb = (rnext - roff).to(gl.int32)
-    rne = rok & (rrel >= 0) & (rwb > 0)
-    rrw = gl.where(rne, (gl.maximum(rrel, 0) * bpr) >> 2, 0)[:, None] + z_i64
-    rwpb = gl.where(rne, (rwb >> 2).to(gl.int32), 0)[:, None] + z_i32
-    rwpb64 = rwpb.to(gl.int64)
-    rsb = (gl.minimum(gl.maximum(rwb, 0) * 8, 128 * 12) // 128)[:, None] + z_i32
-    rloff = gl.minimum(t_2d << 1, (gl.maximum(rwpb - 1, 0) >> 1) << 1)
-    return rok, rsafe, rne, rwpb, rwpb64, rsb, rrw + rloff
+    """Load 2-D dense per-warp ``b64`` row metadata with combined ``rw + loff`` base."""
+    rok, rsafe, rne, rw, loff, rwpb, rwpb64, rsb = load_b64_row_meta(
+        row_offsets_ptr, 0, rn, out_features, base_off, 0, True, bpr, t_2d, z_i32, z_i64, False
+    )
+    return rok, rsafe, rne, rwpb, rwpb64, rsb, rw + loff
 
 
 @gluon.jit
@@ -121,7 +134,7 @@ def prefetch_row_bscales_and_3blks(
     z_i64,
     bpr: gl.constexpr,
 ):
-    """Load row metadata, then FIFO-ordered ``block_scales`` BEFORE 3-block weight prefetch."""
+    """Load 2-D row metadata, then FIFO-ordered ``block_scales`` BEFORE 3-block weight prefetch."""
     n_halves: gl.constexpr = 2 if bpr > 16 else 1
     half_b: gl.constexpr = 16 if bpr > 16 else bpr
     rem_b: gl.constexpr = bpr - half_b
@@ -165,7 +178,7 @@ def prefetch_row_bscales_and_3blks(
 
 
 @gluon.jit
-def decode_1blk_m(
+def decode_b64_dot4_m(
     w01,
     sc,
     x0,
@@ -186,9 +199,9 @@ def decode_1blk_m(
     acc1,
     acc2,
     acc3,
-    block_m: gl.constexpr,
+    active_m: gl.constexpr,
 ):
-    """Decode one 256-weight Trellis block and accumulate ``v_dot4_i32_i8`` for ``block_m`` rows."""
+    """Decode one 256-weight ``b64`` block and accumulate ``v_dot4_i32_i8`` for ``active_m``."""
     pa, pb = gluon_decode_row_groups(
         w01.to(gl.uint32),
         (w01 >> 32).to(gl.uint32),
@@ -211,13 +224,13 @@ def decode_1blk_m(
     )
     acc0 = gluon_dot4_i32_i8(pa, x0.to(gl.uint32), acc0)
     acc0 = gluon_dot4_i32_i8(pb, (x0 >> 32).to(gl.uint32), acc0)
-    if block_m >= 2:
+    if active_m >= 2:
         acc1 = gluon_dot4_i32_i8(pa, x1.to(gl.uint32), acc1)
         acc1 = gluon_dot4_i32_i8(pb, (x1 >> 32).to(gl.uint32), acc1)
-    if block_m >= 3:
+    if active_m >= 3:
         acc2 = gluon_dot4_i32_i8(pa, x2.to(gl.uint32), acc2)
         acc2 = gluon_dot4_i32_i8(pb, (x2 >> 32).to(gl.uint32), acc2)
-    if block_m >= 4:
+    if active_m >= 4:
         acc3 = gluon_dot4_i32_i8(pa, x3.to(gl.uint32), acc3)
         acc3 = gluon_dot4_i32_i8(pb, (x3 >> 32).to(gl.uint32), acc3)
     return acc0, acc1, acc2, acc3
@@ -259,6 +272,7 @@ def decode_lds_half(
     bpr: gl.constexpr,
     block_m: gl.constexpr,
     fence_every: gl.constexpr,
+    fence_all_m: gl.constexpr = True,
 ):
     """Decode ``n_blks`` (<=16) LDS-cached blocks from ``kb_offset`` with 3-block prefetch."""
     for kb in gl.static_range(n_blks):
@@ -281,7 +295,7 @@ def decode_lds_half(
             if block_m >= 4
             else x0
         )
-        acc0, acc1, acc2, acc3 = decode_1blk_m(
+        acc0, acc1, acc2, acc3 = decode_b64_dot4_m(
             w0, sc, x0, x1, x2, x3,
             le_a, lo_a, odd_a, r0_a, d1_a,
             le_b, lo_b, odd_b, r0_b, d1_b,
@@ -289,47 +303,22 @@ def decode_lds_half(
             block_m,
         )  # fmt: skip
         if ((kb + 1) % fence_every == 0) and (kb_abs < bpr - 1):
-            acc0, acc1, acc2, acc3 = fence_accs(acc0, acc1, acc2, acc3, block_m)
+            if fence_all_m:
+                acc0, acc1, acc2, acc3 = fence_accs(acc0, acc1, acc2, acc3, block_m)
+            else:
+                acc0 = fence_i32(acc0)
         w0, w1, w2 = w1, w2, wn
     return w0, w1, w2, acc0, acc1, acc2, acc3
 
 
-def compile_rdna4_lds_gluon_kernel(
-    kernel: object,
-    target: GPUTarget,
-    signature: Mapping[str, str],
-    constexprs: Mapping[str, object],
-    *,
-    num_warps: int,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile an RDNA4 LDS Gluon kernel offline with pointer divisibility and LDS-only fences."""
-    arg_names = kernel.arg_names  # type: ignore[attr-defined]
-    attrs = {
-        (arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    options: dict[str, object] = {
-        "num_warps": num_warps,
-        **lds_only_fence_options(True),
-    }
-    return compile_fn(
-        GluonASTSource(kernel, dict(signature), constexprs=dict(constexprs), attrs=attrs),
-        target,
-        options,
-    )
-
-
 __all__ = [
-    "compile_rdna4_lds_gluon_kernel",
-    "decode_1blk_m",
+    "decode_b64_dot4_m",
     "decode_lds_half",
     "extract_u8",
-    "fence_accs",
-    "fence_i32",
     "load_b64_evict",
+    "load_b64_row_meta",
     "load_bscales_u32_4",
     "load_row_meta_2d",
     "prefetch_row_bscales_and_3blks",
+    "prep_b64_row_2d",
 ]
