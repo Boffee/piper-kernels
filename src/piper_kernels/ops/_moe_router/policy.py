@@ -82,10 +82,12 @@ def select_moe_router_splitk_schedule(
         mode = "simt"
         block_m = 1 if rows == 1 else min(16, _next_pow2(rows))
         block_n = 1
+        # Cap SM8x SIMT block_k=512 to block_m<=4; block_m=8 uses block_k=256 so [8, block_k]
+        # FP32 staging + piggybacked ConvRot prep avoids register-driven occupancy drops.
         max_block_k = (
             (512 if is_fp32_weight else 1024)
             if rows == 1
-            else (512 if (is_hip or (is_sm8x and block_m <= 8 and not is_fp32_weight)) else 256)
+            else (512 if (is_hip or (is_sm8x and block_m <= 4 and not is_fp32_weight)) else 256)
         )
         block_k = min(max_block_k, max(64, _next_pow2(hidden_size)))
         # Cap HIP CTAs <= cu_count * 4 so total waves stay below the 2048-wave cliff on gfx1201.

@@ -7,6 +7,7 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: capped NVIDIA SM8x `moe_router` Split-K SIMT `block_k=512` to `block_m <= 4` (`block_k=256` at `block_m=8`), eliminating register-driven occupancy drops when piggybacking ConvRot INT8 `prepare_for=` at `M=5..8` while preserving bit-exact routing parity and keeping SM12x and AMD RDNA4 schedules unchanged.
 - `piper_kernels.ops`: tuned NVIDIA SM8x `moe_router` small-batch dispatch and Split-K schedules—keeping `M=2..4` (routed-only) and `M=2..8` (with `shared_gate_weight`) 16-bit routing on wider `block_k=512` Split-K SIMT, raising SM8x SIMT CTA target to `6 * num_sms`, and setting SM8x Stage-1 TC `num_stages=1` for larger small-batch TC runs—while keeping SM12x and AMD RDNA4 schedules unchanged.
 - `piper_kernels.ops`: tuned NVIDIA SM8x `hc_prepare` ConvRot INT8 Tensor-Core schedules—enabling one-shot `block_k=256` with `down_block_n=32` (for 32-aligned `rank >= 128`) on `M=2..16` across all SM8x GPUs (including `<100`-SM cards and dynamic `torch.compile`) and one-shot `block_k=256` (`down_block_n=16`) for single-tile `M=17..32` with `0B` PTX spills across `sm_80..sm_89`—while keeping SM12x and AMD RDNA4 schedules unchanged.
 
