@@ -216,9 +216,19 @@ def select_hc_prepare_int8_tc_schedule(
     )
     # One-shot K=256 tiles keep register pressure low enough for block_n=32 with 0B spills
     # across SM80..SM89, halving Stage-2 CTA count for M<=16 without altering SM12x.
+    # Gate on rank % 32 == 0 so dense-inject tiles in hc_down_int8_tc_kernel never straddle rank.
     is_one_shot = flat_dim % block_k == 0 and split_k == max_k_splits
     block_n = (
-        32 if (is_sm8x and block_m == 16 and block_k == 256 and is_one_shot and rank >= 128) else 16
+        32
+        if (
+            is_sm8x
+            and block_m == 16
+            and block_k == 256
+            and is_one_shot
+            and rank >= 128
+            and rank % 32 == 0
+        )
+        else 16
     )
     down_num_warps = 2 if (target.is_sm12x and block_m == 16 and split_k >= 16) else 4
 

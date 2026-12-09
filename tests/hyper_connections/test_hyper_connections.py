@@ -2399,6 +2399,17 @@ def test_hc_prepare_int8_sm8x_policy_schedules() -> None:
         tc_sm89_m64.down_block_k,
     ) == (32, 16, 128)
 
+    # Non-32-aligned ranks (e.g. group_size=16, rank=144) keep block_n=16 so dense-inject tiles
+    # never straddle the rank boundary.
+    tc_sm89_r144 = hc_triton.select_hc_prepare_int8_tc_schedule(
+        sm89, num_sms=58, total_rows=4, num_streams=4, hidden_dim=2048, rank=144, n_down=148
+    )
+    assert (
+        tc_sm89_r144.down_block_n,
+        tc_sm89_r144.down_block_k,
+        tc_sm89_r144.split_k,
+    ) == (16, 256, 32)
+
 
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(
@@ -2466,6 +2477,18 @@ def test_hc_prepare_int8_sm8x_policy_schedules() -> None:
         pytest.param(1, 4, 256, 64, torch.float32, (64, 64), "dense", True, "silu", id="m1-fp32"),
         pytest.param(
             4, 4, 2048, 256, torch.bfloat16, (64, 64), "dense", True, "silu", id="qwen4-m4-tc"
+        ),
+        pytest.param(
+            4,
+            4,
+            2048,
+            144,
+            torch.bfloat16,
+            (256, 16),
+            "dense",
+            True,
+            "silu",
+            id="m4-h2048-rank144-dense-inj",
         ),
         pytest.param(
             32, 4, 512, 128, torch.float16, (64, 64), "int8", True, "silu", id="m32-fp16-qinj"
