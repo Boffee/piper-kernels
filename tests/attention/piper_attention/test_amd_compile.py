@@ -1050,6 +1050,7 @@ def _compile_trellis_encoder_amd(
     head_dim: int,
     bpw: int,
     page_tokens: int,
+    fuse_kv: bool = True,
 ):
     l_bits = _trellis_pool.TRELLIS_KV_STATE_BITS
     m_bits = l_bits - bpw
@@ -1062,11 +1063,18 @@ def _compile_trellis_encoder_amd(
         "x_rot_t_ptr": "*fp16",
         "x_rms_ptr": "*fp32",
         "page_ids_ptr": "*i32",
-        "bs_out_ptr": "*u32",
-        "scale_out_ptr": "*fp32",
-        "bs_s0": "i64",
-        "sc_s0": "i64",
-        "num_groups": "i32",
+        "k_bs_ptr": "*u32",
+        "k_sc_ptr": "*fp32",
+        "v_bs_ptr": "*u32",
+        "v_sc_ptr": "*fp32",
+        "k_bs_s0": "i64",
+        "k_sc_s0": "i64",
+        "v_bs_s0": "i64",
+        "v_sc_s0": "i64",
+        "w_side_stride": "i64",
+        "x_rot_side_stride": "i64",
+        "x_rms_side_stride": "i64",
+        "num_groups_per_side": "i32",
         "total_tokens": "i32",
         "grid_slots": "i32",
         "num_pool_pages": "i32",
@@ -1090,8 +1098,9 @@ def _compile_trellis_encoder_amd(
                 "THREADS": threads,
                 "STATES_PER_TH": cap // threads,
                 "USE_READLANE": (m_bits < bpw) and (cap == 32),
+                "FUSE_KV": fuse_kv,
             },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(8)},
+            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(10)},
         ),
         target=GPUTarget("hip", architecture, 32),
         options={
@@ -1102,29 +1111,32 @@ def _compile_trellis_encoder_amd(
 
 
 @pytest.mark.parametrize(
-    ("head_dim", "bpw", "page_tokens"),
+    ("head_dim", "bpw", "page_tokens", "fuse_kv"),
     [
-        (128, 2, 64),
-        (128, 3, 64),
-        (128, 4, 64),
-        (128, 4, 4),
-        (128, 5, 64),
-        (128, 6, 64),
-        (256, 2, 64),
-        (256, 4, 64),
-        (256, 4, 4),
-        (256, 6, 64),
+        (128, 2, 64, True),
+        (128, 3, 64, True),
+        (128, 4, 64, True),
+        (128, 4, 64, False),
+        (128, 4, 4, True),
+        (128, 5, 64, True),
+        (128, 6, 64, True),
+        (256, 2, 64, True),
+        (256, 4, 64, True),
+        (256, 4, 4, False),
+        (256, 6, 64, True),
     ],
 )
 def test_trellis_kv_amd_viterbi_encoder_zero_spills(
-    head_dim: int, bpw: int, page_tokens: int
+    head_dim: int, bpw: int, page_tokens: int, fuse_kv: bool
 ) -> None:
     compiled = _compile_trellis_encoder_amd(
-        "gfx1201", head_dim=head_dim, bpw=bpw, page_tokens=page_tokens
+        "gfx1201", head_dim=head_dim, bpw=bpw, page_tokens=page_tokens, fuse_kv=fuse_kv
     )
     _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)
 
 
 def test_trellis_kv_amd_viterbi_encoder_gfx1200_smoke() -> None:
-    compiled = _compile_trellis_encoder_amd("gfx1200", head_dim=256, bpw=4, page_tokens=4)
+    compiled = _compile_trellis_encoder_amd(
+        "gfx1200", head_dim=256, bpw=4, page_tokens=4, fuse_kv=True
+    )
     _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)

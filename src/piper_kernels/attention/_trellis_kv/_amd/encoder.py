@@ -512,17 +512,24 @@ def _viterbi_step_rdna4(
 
 @gluon.jit
 def _v1_viterbi_encode_paged_rdna4_kernel(
-    w_pairs_u64_ptr,  # [num_groups, D, 2] uint64
+    w_pairs_u64_ptr,  # [(2,) num_groups, D, 2] uint64
     q0_h2_ptr,  # [2048] uint32
     bp_ptr,  # [grid_slots, T, BP_STEP_STRIDE] u16 (K=2) or u32 (K=3..6)
-    x_rot_t_ptr,  # [cdiv(total_tokens, 64), D, 64] fp16
-    x_rms_ptr,  # [num_groups * 8] fp32
+    x_rot_t_ptr,  # [(2,) cdiv(total_tokens, 64), D, 64] fp16
+    x_rms_ptr,  # [(2,) num_groups * 8] fp32
     page_ids_ptr,  # [num_new_pages] int32
-    bs_out_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK, WPB] uint32
-    scale_out_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK] fp32
-    bs_s0,
-    sc_s0,
-    num_groups,
+    k_bs_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK, WPB] uint32
+    k_sc_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK] fp32
+    v_bs_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK, WPB] uint32 (aliased when not FUSE_KV)
+    v_sc_ptr,  # [num_pool_pages, kv_heads, PAGE_TOK] fp32 (aliased when not FUSE_KV)
+    k_bs_s0,
+    k_sc_s0,
+    v_bs_s0,
+    v_sc_s0,
+    w_side_stride,
+    x_rot_side_stride,
+    x_rms_side_stride,
+    num_groups_per_side,
     total_tokens,
     grid_slots,
     num_pool_pages,
@@ -540,6 +547,7 @@ def _v1_viterbi_encode_paged_rdna4_kernel(
     THREADS: gl.constexpr,
     STATES_PER_TH: gl.constexpr,
     USE_READLANE: gl.constexpr,
+    FUSE_KV: gl.constexpr = False,
 ):
     """Persistent RDNA4 circular tail-biting Viterbi DP + fused paged traceback encoder."""
     cta_id = gl.program_id(0).to(gl.int64)
@@ -586,8 +594,16 @@ def _v1_viterbi_encode_paged_rdna4_kernel(
     sub_shift8 = ((sub & 3) * 8).to(gl.uint32)
     toks_per_page_blk = kv_heads * PAGE_TOK
 
-    grp_idx = cta_id
-    while grp_idx < num_groups:
+    total_groups = (2 * num_groups_per_side) if FUSE_KV else num_groups_per_side
+    grp_combined = cta_id
+    while grp_combined < total_groups:
+        if FUSE_KV:
+            is_v = grp_combined >= num_groups_per_side
+            grp_idx = (grp_combined - num_groups_per_side) if is_v else grp_combined
+        else:
+            is_v = IS_VALUE
+            grp_idx = grp_combined
+
         c0_reg = zero_u32
         c1_reg = zero_u32
         c2_reg = zero_u32
@@ -606,7 +622,8 @@ def _v1_viterbi_encode_paged_rdna4_kernel(
             if THREADS > 32:
                 gl.barrier()
 
-        w_grp_base = w_pairs_u64_ptr + grp_idx * (T * 2)
+        w_side_off = gl.where(is_v, w_side_stride, 0) if FUSE_KV else 0
+        w_grp_base = w_pairs_u64_ptr + w_side_off + grp_idx * (T * 2)
 
         # Single compiled Viterbi DP loop executed across two passes:
         #   pass 0: 2*SPAN circular seam warmup/overlap (t = T-SPAN..T-1, 0..SPAN-1),
@@ -840,8 +857,12 @@ def _v1_viterbi_encode_paged_rdna4_kernel(
         dst_page64 = gl.where(active, dst_page, 0).to(gl.int64)
 
         j = j_pin
-        bs_tok_base = dst_page64 * bs_s0 + h_kv * (PAGE_TOK * WPB) + tok_in_page * WPB
-        x_grp_base = (grp_idx >> 3) * (T * 64) + (grp_idx & 7) * 8 + sub.to(gl.int64)
+        bs_s0_use = gl.where(is_v, v_bs_s0, k_bs_s0) if FUSE_KV else k_bs_s0
+        sc_s0_use = gl.where(is_v, v_sc_s0, k_sc_s0) if FUSE_KV else k_sc_s0
+        x_side_off = gl.where(is_v, x_rot_side_stride, 0) if FUSE_KV else 0
+        rms_side_off = gl.where(is_v, x_rms_side_stride, 0) if FUSE_KV else 0
+        bs_tok_base = dst_page64 * bs_s0_use + h_kv * (PAGE_TOK * WPB) + tok_in_page * WPB
+        x_grp_base = x_side_off + (grp_idx >> 3) * (T * 64) + (grp_idx & 7) * 8 + sub.to(gl.int64)
 
         word_acc = zero_u32
         xq = gl.zeros([THREADS], gl.float32, layout)
@@ -884,7 +905,13 @@ def _v1_viterbi_encode_paged_rdna4_kernel(
             word_acc = word_acc | (sym << bit_pos)
             next_bp = bit_pos + K
             if next_bp >= 32:
-                gl.store(bs_out_ptr + bs_tok_base + word_idx, word_acc, mask=active)
+                if FUSE_KV:
+                    if is_v:
+                        gl.store(v_bs_ptr + bs_tok_base + word_idx, word_acc, mask=active)
+                    else:
+                        gl.store(k_bs_ptr + bs_tok_base + word_idx, word_acc, mask=active)
+                else:
+                    gl.store(k_bs_ptr + bs_tok_base + word_idx, word_acc, mask=active)
                 word_idx = word_idx + 1
                 rem_b = next_bp - 32
                 word_acc = (sym >> (K - rem_b)) if rem_b > 0 else zero_u32
@@ -893,16 +920,22 @@ def _v1_viterbi_encode_paged_rdna4_kernel(
                 bit_pos = next_bp
             j = st >> K
 
-        sc_off = dst_page64 * sc_s0 + h_kv * PAGE_TOK + tok_in_page
-        rms = gl.load(x_rms_ptr + safe_tok, mask=active, other=0.0)
+        sc_off = dst_page64 * sc_s0_use + h_kv * PAGE_TOK + tok_in_page
+        rms = gl.load(x_rms_ptr + rms_side_off + safe_tok, mask=active, other=0.0)
         scale_eff = ((xq / gl.maximum(qq, 1e-8)) * INV_SCALE) * rms
-        if IS_VALUE:
-            scale_eff = gl.maximum(scale_eff, 0.0)
-        gl.store(scale_out_ptr + sc_off, scale_eff, mask=active)
+        if FUSE_KV:
+            if is_v:
+                gl.store(v_sc_ptr + sc_off, gl.maximum(scale_eff, 0.0), mask=active)
+            else:
+                gl.store(k_sc_ptr + sc_off, scale_eff, mask=active)
+        else:
+            if IS_VALUE:
+                scale_eff = gl.maximum(scale_eff, 0.0)
+            gl.store(k_sc_ptr + sc_off, scale_eff, mask=active)
 
-        if THREADS > 32 and (grp_idx + grid_slots < num_groups):
+        if THREADS > 32 and (grp_combined + grid_slots < total_groups):
             gl.barrier()
-        grp_idx += grid_slots
+        grp_combined += grid_slots
 
     # Keep shared buffers live across the persistent loop so Triton allocates disjoint LDS.
     if not USE_READLANE:
@@ -930,8 +963,15 @@ def _launch_fused_rdna4_viterbi(
     page_tokens: int,
     head_dim: int,
     is_value: bool,
+    v_bitstreams: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
+    v_bs_s0: int = 0,
+    v_sc_s0: int = 0,
 ) -> None:
     """Size persistent Infinity-Cache-bounded BP slots and launch fused RDNA4 Viterbi."""
+    fuse_kv = v_bitstreams is not None
+    v_bs_arg = v_bitstreams if v_bitstreams is not None else bitstreams
+    v_sc_arg = v_scales if v_scales is not None else scales
     dev = w_pairs_u64.device
     l_bits = TRELLIS_KV_STATE_BITS
     m_bits = l_bits - bpw
@@ -946,7 +986,8 @@ def _launch_fused_rdna4_viterbi(
     ctas_per_wgp = max(1, min(_WGP_LDS_BYTES // lds_bytes, 1024 // threads))
     bp_bytes_per_grp = head_dim * bp_step_stride * bp_dtype.itemsize
     max_slots_by_l2 = max(num_wgps, _L2_BUDGET_BYTES // max(1, bp_bytes_per_grp))
-    grid_ctas = max(1, min(num_groups, num_wgps * ctas_per_wgp, max_slots_by_l2))
+    total_groups = (2 * num_groups) if fuse_kv else num_groups
+    grid_ctas = max(1, min(total_groups, num_wgps * ctas_per_wgp, max_slots_by_l2))
     bp = torch.empty((grid_ctas, head_dim, bp_step_stride), dtype=bp_dtype, device=dev)
     with device_context(dev):
         _v1_viterbi_encode_paged_rdna4_kernel[(grid_ctas,)](
@@ -958,8 +999,15 @@ def _launch_fused_rdna4_viterbi(
             page_ids,
             bitstreams,
             scales,
+            v_bs_arg,
+            v_sc_arg,
             bs_s0,
             sc_s0,
+            v_bs_s0,
+            v_sc_s0,
+            w_pairs_u64.stride(0) if fuse_kv else 0,
+            x_rot_t.stride(0) if fuse_kv else 0,
+            x_rms.stride(0) if fuse_kv else 0,
             num_groups,
             total_tokens,
             grid_ctas,
@@ -977,7 +1025,8 @@ def _launch_fused_rdna4_viterbi(
             IS_VALUE=is_value,
             THREADS=threads,
             STATES_PER_TH=cap // threads,
-            USE_READLANE=(m_bits < bpw) and (cap == 32),
+            USE_READLANE=use_readlane,
+            FUSE_KV=fuse_kv,
             num_warps=threads // 32,
             **lds_only_fence_options(True),
         )

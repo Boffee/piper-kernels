@@ -181,6 +181,19 @@ def shfl_bfly_f32(val, mask_imm: gl.constexpr):
 
 
 @gluon.jit
+def shfl_bfly_u32(val, mask_imm: gl.constexpr):
+    """Warp butterfly uint32 shuffle across ``mask_imm``."""
+    return gl.inline_asm_elementwise(
+        asm=f"shfl.sync.bfly.b32 $0, $1, {mask_imm}, 31, 0xffffffff;",
+        constraints="=r,r",
+        args=[val.to(gl.uint32)],
+        dtype=gl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
 def quad_max_f32(v):
     """Reduce max across the 4 lanes ``tid4 = 0..3`` sharing one query row."""
     v = gl.maximum(v, shfl_bfly_f32(v, 1))
@@ -272,6 +285,46 @@ def lds_v4_u32(addr, offset: gl.constexpr = 0):
 
 
 @gluon.jit
+def lds_u8_if(addr, pred):
+    """Predicated 8-bit shared-memory load returning 0 on inactive lanes."""
+    return gl.inline_asm_elementwise(
+        "{ .reg .pred p; mov.u32 $0, 0; setp.ne.u32 p, $2, 0; @p ld.shared.u8 $0, [$1]; }",
+        "=r,r,r",
+        [addr, pred.to(gl.uint32)],
+        dtype=gl.uint32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def lds_u16_if(addr, pred):
+    """Predicated 16-bit shared-memory load returning 0 on inactive lanes."""
+    return gl.inline_asm_elementwise(
+        "{ .reg .pred p; mov.u32 $0, 0; setp.ne.u32 p, $2, 0; @p ld.shared.u16 $0, [$1]; }",
+        "=r,r,r",
+        [addr, pred.to(gl.uint32)],
+        dtype=gl.uint32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
+def lds_f16_to_f32_if(addr, pred):
+    """Predicated FP16 shared-memory load converted to FP32 (0.0 on inactive lanes)."""
+    return gl.inline_asm_elementwise(
+        "{ .reg .pred p; .reg .b16 h; mov.f32 $0, 0f00000000; "
+        "setp.ne.u32 p, $2, 0; @p ld.shared.b16 h, [$1]; @p cvt.f32.f16 $0, h; }",
+        "=f,r,r",
+        [addr, pred.to(gl.uint32)],
+        dtype=gl.float32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
 def ldmatrix_x4_shared(addr, offset: gl.constexpr = 0):
     """Load four 8x16-byte SMEM matrices into four ``u32`` MMA B-operand fragments."""
     return gl.inline_asm_elementwise(
@@ -347,6 +400,17 @@ def sts_f32_if(addr, val, keep, offset: gl.constexpr = 0):
 
 
 @gluon.jit
+def sts_v2_u32(addr, v0, v1, offset: gl.constexpr = 0):
+    gl.inline_asm(
+        f"st.shared.v2.u32 [$0+{offset}], {{$1, $2}};",
+        ("r", "r", "r"),
+        [addr, v0.to(gl.uint32), v1.to(gl.uint32)],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
 def sts_v2_f32(addr, v0, v1, offset: gl.constexpr = 0):
     gl.inline_asm(
         f"st.shared.v2.f32 [$0+{offset}], {{$1, $2}};",
@@ -375,6 +439,18 @@ def sts_u32_if(addr, val, pred):
         "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.shared.u32 [$0], $1; }",
         ("r", "r", "r"),
         [addr, val.to(gl.uint32), pred.to(gl.int32)],
+        (),
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def stg_u32(ptr, v0):
+    """Coalesced 32-bit global store."""
+    gl.inline_asm(
+        "st.global.u32 [$0], $1;",
+        ("l", "r"),
+        [ptr, v0.to(gl.uint32)],
         (),
         is_pure=False,
     )
@@ -842,6 +918,42 @@ def prmt_pack_4bytes(x0, x1, x2, x3, sel_pair):
         constraints="=&r,r,r,r,r,r",
         args=[x0, x1, x2, x3, sel_pair],
         dtype=gl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def viterbi_h2_first_1pair(w0, q_h2, p0):
+    """Evaluate candidate ``a = 0`` cost ``fma(w - q, w - q, prev)`` for 1 ``half2`` pair."""
+    return gl.inline_asm_elementwise(
+        asm="{\n\t.reg .b32 d0;\n\tsub.f16x2 d0, $1, $2;\n\tfma.rn.f16x2 $0, d0, d0, $3;\n\t}",
+        constraints="=&r,r,r,r",
+        args=[w0, q_h2, p0],
+        dtype=gl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def viterbi_h2_step_1pair(w0, q_h2, p0, b0, a0, c_imm: gl.constexpr):
+    """Fused ``half2`` Viterbi min+argmin for 1 pair (2 tokens) and candidate ``c_imm``."""
+    cc: gl.constexpr = (c_imm << 16) | c_imm
+    return gl.inline_asm_elementwise(
+        asm=(
+            "{\n\t"
+            ".reg .b32 d0, t0, m0;\n\t"
+            "sub.f16x2 d0, $2, $3;\n\t"
+            "fma.rn.f16x2 t0, d0, d0, $4;\n\t"
+            "set.lt.u32.f16x2 m0, t0, $5;\n\t"
+            "min.f16x2 $0, $5, t0;\n\t"
+            f"lop3.b32 $1, m0, {cc}, $6, 0xCA;\n\t"
+            "}"
+        ),
+        constraints="=r,=r,r,r,r,0,1",
+        args=[w0, q_h2, p0, b0, a0],
+        dtype=(gl.uint32, gl.uint32),
         is_pure=True,
         pack=1,
     )

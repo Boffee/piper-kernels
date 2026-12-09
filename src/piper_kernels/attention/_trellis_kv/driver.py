@@ -175,7 +175,7 @@ def _select_sparse_union_schedule(
     )
 
 
-def _encode_side(
+def _encode_pages(
     raw: torch.Tensor,
     page_ids: torch.Tensor,
     bitstreams: torch.Tensor,
@@ -184,7 +184,11 @@ def _encode_side(
     bpw: int,
     is_value: bool,
     plan: EncoderPlan,
+    raw_v: torch.Tensor | None = None,
+    bitstreams_v: torch.Tensor | None = None,
+    scales_v: torch.Tensor | None = None,
 ) -> None:
+    fuse_kv = raw_v is not None
     num_new_pages, page_tokens, kv_heads, head_dim = raw.shape
     num_pool_pages = bitstreams.shape[0]
     dev = raw.device
@@ -196,17 +200,22 @@ def _encode_side(
     scale_mult = scale_mult_for_bpw(bpw)
     q0_h2 = get_v1_l11_codebook_h2(dev)
 
-    x_rot_t = torch.empty((num_grps64, head_dim, 64), dtype=torch.float16, device=dev)
-    x_rms = torch.zeros((padded_tokens,), dtype=torch.float32, device=dev)
-    w_pairs = torch.zeros((num_ctas, head_dim, 4), dtype=torch.uint32, device=dev)
+    prefix = (2,) if fuse_kv else ()
+    x_rot_t = torch.empty((*prefix, num_grps64, head_dim, 64), dtype=torch.float16, device=dev)
+    x_rms = torch.empty((*prefix, padded_tokens), dtype=torch.float32, device=dev)
+    w_pairs = torch.empty((*prefix, num_ctas, head_dim, 4), dtype=torch.uint32, device=dev)
     w_pairs_u64 = w_pairs.view(torch.uint64)
 
     bs_s0 = _stride_if(bitstreams, 0, num_pool_pages > 1)
     sc_s0 = _stride_if(scales, 0, num_pool_pages > 1)
+    v_bs_s0 = _stride_if(bitstreams_v, 0, fuse_kv and num_pool_pages > 1)
+    v_sc_s0 = _stride_if(scales_v, 0, fuse_kv and num_pool_pages > 1)
+    raw_v_arg = raw_v if raw_v is not None else raw
 
     with device_context(dev):
-        _rht_uncentered_pack_kernel[(num_ctas,)](
+        _rht_uncentered_pack_kernel[((2 if fuse_kv else 1) * num_ctas,)](
             raw,
+            raw_v_arg,
             page_ids,
             x_rot_t,
             x_rms,
@@ -214,6 +223,13 @@ def _encode_side(
             _stride_if(raw, 0, num_new_pages > 1),
             _stride_if(raw, 2, kv_heads > 1),
             raw.stride(1),
+            _stride_if(raw_v, 0, fuse_kv and num_new_pages > 1),
+            _stride_if(raw_v, 2, fuse_kv and kv_heads > 1),
+            raw_v.stride(1) if raw_v is not None else 0,
+            x_rot_t.stride(0) if fuse_kv else 0,
+            x_rms.stride(0) if fuse_kv else 0,
+            w_pairs.stride(0) if fuse_kv else 0,
+            num_ctas,
             total_tokens,
             num_pool_pages,
             kv_heads,
@@ -221,6 +237,7 @@ def _encode_side(
             D=head_dim,
             CSCALE_VAL=TRELLIS_KV_CSCALE,
             SCALE_MULT=scale_mult,
+            FUSE_KV=fuse_kv,
             num_warps=plan.rht_num_warps,
         )
         plan.run_fused(
@@ -240,6 +257,10 @@ def _encode_side(
             page_tokens=page_tokens,
             head_dim=head_dim,
             is_value=is_value,
+            v_bitstreams=bitstreams_v,
+            v_scales=scales_v,
+            v_bs_s0=v_bs_s0,
+            v_sc_s0=v_sc_s0,
         )
 
 
@@ -258,7 +279,21 @@ def freeze_trellis_kv_pages_driver(
 ) -> None:
     """Freeze finalized K/V pages into TrellisKVPagePool slots via the active GPU backend."""
     planner = _resolve_encoder_planner(key.device) if plan_encoder is None else plan_encoder
-    _encode_side(
+    if key_bpw == value_bpw:
+        _encode_pages(
+            key,
+            page_ids,
+            key_bitstreams,
+            key_scale,
+            bpw=key_bpw,
+            is_value=False,
+            plan=planner(key.device, key_bpw),
+            raw_v=value,
+            bitstreams_v=value_bitstreams,
+            scales_v=value_scale,
+        )
+        return
+    _encode_pages(
         key,
         page_ids,
         key_bitstreams,
@@ -267,7 +302,7 @@ def freeze_trellis_kv_pages_driver(
         is_value=False,
         plan=planner(key.device, key_bpw),
     )
-    _encode_side(
+    _encode_pages(
         value,
         page_ids,
         value_bitstreams,

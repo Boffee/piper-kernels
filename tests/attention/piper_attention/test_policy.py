@@ -158,6 +158,46 @@ def test_trellis_kv_nvidia_encoder_schedule_invariants(target: AcceleratorTarget
     assert 64 <= sm86_mb <= sm80_mb <= sm89_mb <= sm120_mb
 
 
+@pytest.mark.parametrize("target", [_SM80, _SM86, _SM89, _SM120, _SM121])
+@pytest.mark.parametrize("bpw", [2, 3, 4, 5, 6])
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_kv_nvidia_encoder_schedule_tiers(
+    target: AcceleratorTarget, bpw: int, head_dim: int
+) -> None:
+    cap = 1 << (11 - bpw)
+    num_sms = 170
+    smem_cap = 163_840 if target.is_cuda_capability(8, 0) else 98_304
+
+    # Tier 1: small N (1 page = 128 pairs across K+V) fits in 1 resident SMEM wave.
+    s_small = _trellis_kv_policy.select_encoder_schedule(
+        target, bpw=bpw, head_dim=head_dim, total_pairs=128, num_sms=num_sms
+    )
+    assert s_small.pairs_per_group == 1
+    assert s_small.use_smem_bp is True
+    assert s_small.groups_per_cta == 1
+    assert s_small.grp_threads * s_small.states_per_thread == cap
+    smem_bytes = _trellis_kv_policy._smem_bytes_for_1pair_bp(bpw, head_dim, s_small.double_buf)
+    assert smem_bytes * s_small.target_ctas_per_sm <= smem_cap
+
+    # Tier 2: medium N uses 1-pair L2 BP without SMEM occupancy cliffs.
+    med_pairs = (s_small.target_ctas_per_sm + 1) * num_sms
+    if med_pairs <= _trellis_kv_policy._NVIDIA_ENCODER_1PAIR_L2_MAX_PAIRS_PER_SM[bpw] * num_sms:
+        s_med = _trellis_kv_policy.select_encoder_schedule(
+            target, bpw=bpw, head_dim=head_dim, total_pairs=med_pairs, num_sms=num_sms
+        )
+        assert s_med.pairs_per_group == 1
+        assert s_med.use_smem_bp is False
+        assert s_med.grp_threads * s_med.states_per_thread == cap
+
+    # Tier 3: large prefill switches back to the 4-pair throughput geometry.
+    s_large = _trellis_kv_policy.select_encoder_schedule(
+        target, bpw=bpw, head_dim=head_dim, total_pairs=100 * num_sms, num_sms=num_sms
+    )
+    assert s_large.pairs_per_group == 4
+    assert s_large.use_smem_bp is False
+    assert s_large == _trellis_kv_policy.select_encoder_schedule(target, bpw=bpw)
+
+
 @pytest.mark.parametrize("target", [_SM80, _SM89, _SM120, _SM121])
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("m_real", [1, 8, 16, 17, 64, 65, 128])

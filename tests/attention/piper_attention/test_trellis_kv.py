@@ -5686,3 +5686,195 @@ def test_trellis_convrot_large_batch_parallel_quant_parity(head_dim: int) -> Non
             atol=1.5e-1,
             rtol=1.5e-1,
         )
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("bpw", [2, 3, 4, 5, 6])
+def test_trellis_freeze_small_to_large_n_bit_exact_and_fused_launches(
+    head_dim: int, bpw: int
+) -> None:
+    """Verify small/medium/large-N tiers produce bit-exact results and fuse K+V launches."""
+    dev = torch.device("cuda:0")
+    kv_heads = 2
+    page_tokens = 64
+    n_large = 128 if (head_dim == 256 and bpw == 4) else 64
+    k_all, v_all = _make_structured_kv(
+        n_large, kv_heads, page_tokens, head_dim, device=dev, dtype=torch.bfloat16, seed=7700 + bpw
+    )
+
+    with torch.inference_mode():
+        # Reference large-batch freeze (exercises high-throughput tier).
+        p_large = TrellisKVPagePool.empty(
+            n_large,
+            kv_heads,
+            head_dim,
+            page_tokens=page_tokens,
+            key_bpw=bpw,
+            value_bpw=bpw,
+            device=dev,
+        )
+        _, launches_large = _record_triton_launches(
+            lambda: freeze_trellis_kv_pages_(
+                k_all, v_all, p_large, torch.arange(n_large, dtype=torch.int32, device=dev)
+            )
+        )
+        assert len(launches_large) == 2
+        assert launches_large[0] == "_rht_uncentered_pack_kernel"
+
+        # Small-N (N=1, Tier 1 SMEM-BP on NVIDIA) and medium-N (N=4, Tier 2 L2 1-pair) must be
+        # bit-exact with the large-batch result, and guard/OOB page_ids must stay untouched.
+        for n_sub in (1, 4):
+            p_sub = TrellisKVPagePool.empty(
+                n_sub + 2,
+                kv_heads,
+                head_dim,
+                page_tokens=page_tokens,
+                key_bpw=bpw,
+                value_bpw=bpw,
+                device=dev,
+            )
+            p_sub.key_bitstreams.fill_(0xDEADBEEF)
+            p_sub.value_bitstreams.fill_(0xCAFEBABE)
+            p_sub.key_scale.fill_(9.5)
+            p_sub.value_scale.fill_(-4.5)
+            pids_list = [i + 1 for i in range(n_sub)]
+            if n_sub == 4:
+                pids_list[1] = -1
+                pids_list[3] = 999
+            pids = torch.tensor(pids_list, dtype=torch.int32, device=dev)
+            _, launches_sub = _record_triton_launches(
+                lambda _n=n_sub, _p=p_sub, _ids=pids: freeze_trellis_kv_pages_(
+                    k_all[:_n], v_all[:_n], _p, _ids
+                )
+            )
+            assert len(launches_sub) == 2
+            assert launches_sub[0] == "_rht_uncentered_pack_kernel"
+            # Guard slot 0 and skipped slots remain untouched.
+            assert torch.all(p_sub.key_bitstreams[0] == 0xDEADBEEF)
+            assert torch.all(p_sub.value_bitstreams[0] == 0xCAFEBABE)
+            assert torch.all(p_sub.key_scale[0] == 9.5)
+            assert torch.all(p_sub.value_scale[0] == -4.5)
+            for src_idx, dst_idx in enumerate(pids_list):
+                if 0 <= dst_idx < p_sub.num_pages:
+                    assert torch.equal(
+                        p_sub.key_bitstreams[dst_idx], p_large.key_bitstreams[src_idx]
+                    )
+                    assert torch.equal(
+                        p_sub.value_bitstreams[dst_idx], p_large.value_bitstreams[src_idx]
+                    )
+                    assert torch.equal(p_sub.key_scale[dst_idx], p_large.key_scale[src_idx])
+                    assert torch.equal(p_sub.value_scale[dst_idx], p_large.value_scale[src_idx])
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("page_tokens", [4, 16, 32, 64])
+def test_trellis_freeze_small_n_mixed_bpw_and_page_tokens(page_tokens: int) -> None:
+    """Verify small-N freeze under mixed K/V rates and all supported page_tokens."""
+    dev = torch.device("cuda:0")
+    kv_heads, head_dim = 2, 256
+    k_raw, v_raw = _make_structured_kv(
+        4,
+        kv_heads,
+        page_tokens,
+        head_dim,
+        device=dev,
+        dtype=torch.bfloat16,
+        seed=8800 + page_tokens,
+    )
+    pids = torch.tensor([2, -1, 0, 5], dtype=torch.int32, device=dev)
+
+    with torch.inference_mode():
+        # Mixed K=4 / V=2 uses unfused single-side launches (4 Triton kernels total) and matches
+        # same-rate K=4 and V=2 freezes bit-for-bit on their respective sides.
+        p_mixed = TrellisKVPagePool.empty(
+            6, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=2, device=dev
+        )
+        p_k4 = TrellisKVPagePool.empty(
+            6, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+        )
+        p_v2 = TrellisKVPagePool.empty(
+            6, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=2, value_bpw=2, device=dev
+        )
+        for pool in (p_mixed, p_k4, p_v2):
+            pool.key_bitstreams.fill_(0xDEADBEEF)
+            pool.value_bitstreams.fill_(0xCAFEBABE)
+            pool.key_scale.fill_(3.25)
+            pool.value_scale.fill_(-2.5)
+        _, launches_mixed = _record_triton_launches(
+            lambda: freeze_trellis_kv_pages_(k_raw, v_raw, p_mixed, pids)
+        )
+        assert len(launches_mixed) == 4
+        freeze_trellis_kv_pages_(k_raw, v_raw, p_k4, pids)
+        freeze_trellis_kv_pages_(k_raw, v_raw, p_v2, pids)
+        assert torch.equal(p_mixed.key_bitstreams, p_k4.key_bitstreams)
+        assert torch.equal(p_mixed.key_scale, p_k4.key_scale)
+        assert torch.equal(p_mixed.value_bitstreams, p_v2.value_bitstreams)
+        assert torch.equal(p_mixed.value_scale, p_v2.value_scale)
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+def test_trellis_freeze_small_n_cuda_graph_and_compile() -> None:
+    """Verify small-N freeze under CUDA graph capture/replay and dynamic torch.compile."""
+    dev = torch.device("cuda:0")
+    kv_heads, head_dim, page_tokens = 2, 256, 64
+    k_raw, v_raw = _make_structured_kv(
+        4, kv_heads, page_tokens, head_dim, device=dev, dtype=torch.bfloat16, seed=8864
+    )
+    pids = torch.tensor([2, -1, 0, 5], dtype=torch.int32, device=dev)
+
+    with torch.inference_mode():
+        p_ref = TrellisKVPagePool.empty(
+            6, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+        )
+        p_ref.key_bitstreams.fill_(0xDEADBEEF)
+        p_ref.value_bitstreams.fill_(0xCAFEBABE)
+        p_ref.key_scale.fill_(3.25)
+        p_ref.value_scale.fill_(-2.5)
+        freeze_trellis_kv_pages_(k_raw, v_raw, p_ref, pids)
+
+        # CUDA graph capture/replay at N=1 (small-N SMEM-BP tier on NVIDIA).
+        p_graph = TrellisKVPagePool.empty(
+            2, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+        )
+        k1, v1 = k_raw[:1].clone(), v_raw[:1].clone()
+        pid1 = torch.tensor([1], dtype=torch.int32, device=dev)
+        freeze_trellis_kv_pages_(k1, v1, p_graph, pid1)
+        torch.cuda.synchronize(dev)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            freeze_trellis_kv_pages_(k1, v1, p_graph, pid1)
+        p_graph.key_bitstreams.zero_()
+        p_graph.value_bitstreams.zero_()
+        g.replay()
+        torch.cuda.synchronize(dev)
+        assert torch.equal(p_graph.key_bitstreams[1], p_ref.key_bitstreams[2])
+        assert torch.equal(p_graph.value_bitstreams[1], p_ref.value_bitstreams[2])
+        assert torch.equal(p_graph.key_scale[1], p_ref.key_scale[2])
+        assert torch.equal(p_graph.value_scale[1], p_ref.value_scale[2])
+
+        # torch.compile(fullgraph=True, dynamic=True) across changing N (N=3 -> N=4).
+        p_comp = TrellisKVPagePool.empty(
+            6, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=4, value_bpw=4, device=dev
+        )
+        p_comp.key_bitstreams.fill_(0xDEADBEEF)
+        p_comp.value_bitstreams.fill_(0xCAFEBABE)
+        p_comp.key_scale.fill_(3.25)
+        p_comp.value_scale.fill_(-2.5)
+        counter = CompileCounterWithBackend("eager")
+
+        @torch.compile(backend=counter, fullgraph=True, dynamic=True)
+        def _compiled_freeze(k_in: torch.Tensor, v_in: torch.Tensor, ids_in: torch.Tensor):
+            freeze_trellis_kv_pages_(k_in, v_in, p_comp, ids_in)
+            return p_comp.key_scale
+
+        _compiled_freeze(k_raw[:3].clone(), v_raw[:3].clone(), pids[:3].clone())
+        _compiled_freeze(k_raw.clone(), v_raw.clone(), pids.clone())
+        assert counter.frame_count == 1
+        assert torch.equal(p_comp.key_bitstreams, p_ref.key_bitstreams)
+        assert torch.equal(p_comp.value_bitstreams, p_ref.value_bitstreams)
+        assert torch.equal(p_comp.key_scale, p_ref.key_scale)
+        assert torch.equal(p_comp.value_scale, p_ref.value_scale)

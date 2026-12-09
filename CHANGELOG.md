@@ -12,6 +12,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   and flat/paged K/V scatter (returning `None` or `k_out` when `return_k=True`) without
   allocating a dummy `query` tensor (#607).
 
+### Performance
+
+- `piper_kernels.attention`: optimized small-to-medium page-count `freeze_trellis_kv_pages_`
+  latency by fusing K+V RHT and Viterbi launches when `key_bpw == value_bpw` (across NVIDIA
+  SM8x/SM12x and AMD RDNA4), eliminating intermediate `torch.zeros` memsets, and adding
+  SM-scaled 1-pair (2-token/group) in-SMEM-BP (with preloaded `x_rot_t` traceback) and L2-BP
+  NVIDIA encoder tiers — cutting 10-layer `bpw=4, D=256, H_kv=2, PT=64` RTX 5090 latency
+  from `6.00 ms` to `0.73 ms` (`8.2x`) at `N=1`, `0.75 ms` (`8.0x`) at `N=2`, `1.33 ms`
+  (`4.5x`) at `N=4`, `2.84 ms` (`2.1x`) at `N=16`, and `9.35 ms` (`1.21x`) at `N=64` with
+  bit-exact parity and zero spills across all 7 targets (#607).
+
 ## [0.10.0rc5] - 2026-12-09
 
 Fifth release candidate for `0.10.0` adding ping-pong double-buffered transient scratch in
