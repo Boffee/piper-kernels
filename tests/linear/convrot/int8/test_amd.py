@@ -543,7 +543,7 @@ def test_gfx1201_swiglu_fallback_boundaries_match_reference(rows, width, columns
 
 @pytest.mark.gpu
 @_gpu
-@pytest.mark.parametrize(("width", "group_size"), [(18944, 64), (18944, 256), (28672, 64)])
+@pytest.mark.parametrize(("width", "group_size"), [(35328, 64), (35328, 256), (40960, 64)])
 @pytest.mark.parametrize(
     ("activation", "up_first"),
     [(None, False), ("gelu_tanh", False), ("swiglu", False), ("swiglu", True)],
@@ -610,8 +610,9 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
     ensure_convrot_int8_linear_ops()
     torch.manual_seed(1207)
     stream_rows = _device_streaming_rows()
-    # Large batch at/above the device's streaming cutoff takes the zero-workspace 1-kernel path.
-    width = 28672
+    # Large batch at/above the device's streaming cutoff takes the zero-workspace 1-kernel path
+    # for widths above the K <= 32768 single-pass limit.
+    width = 40960
     group_size = 64
     value = torch.randn(stream_rows, 2 * width, device="cuda", dtype=torch.bfloat16)
 
@@ -632,7 +633,7 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
     torch.testing.assert_close(actual_s, expected_s, rtol=2e-5, atol=1e-7)
 
     # Streaming-K also handles non-multiple-of-2048 width, up_first=True, and storage guards.
-    stream_width = 18944
+    stream_width = 35328
     stream_x = torch.randn(stream_rows, 2 * stream_width, device="cuda", dtype=torch.bfloat16)
     q_storage = torch.full((stream_rows * stream_width + 7,), 55, device="cuda", dtype=torch.int8)
     s_storage = torch.full((stream_rows + 7,), -55.0, device="cuda", dtype=torch.float32)
@@ -675,7 +676,7 @@ def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
     ensure_convrot_int8_linear_ops()
     torch.manual_seed(1208)
     group_size = 64
-    graph_width = 18944
+    graph_width = 35328
     stream_rows = _device_streaming_rows()
     launched: list[str] = []
     monkeypatch.setattr(
@@ -768,7 +769,7 @@ def test_amd_wide_k_large_magnitude_avoids_intermediate_overflow(static):
     input_scale = torch.tensor(1e36, device="cuda", dtype=torch.float32) if static else None
     # Cover both small-batch Split-K (rows=2) and large-batch Streaming-K (rows=stream_rows).
     for rows in (2, stream_rows):
-        value = torch.full((rows, 18944), 1e38, dtype=torch.bfloat16, device="cuda")
+        value = torch.full((rows, 35328), 1e38, dtype=torch.bfloat16, device="cuda")
         actual_q, actual_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
             value, 256, None, input_scale
         )

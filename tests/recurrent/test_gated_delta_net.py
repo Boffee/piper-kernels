@@ -638,10 +638,11 @@ def test_gated_delta_net_chunked_strong_decay_and_adversarial_keys(
 def test_gated_delta_net_opcheck_and_compile_fullgraph_dynamic(device: str) -> None:
     q, k, v, g, beta = _make_inputs(2, 5, 2, 4, 64, 64, device=device, dtype=torch.bfloat16)
     state = torch.zeros((2, 4, 64, 64), device=device, dtype=torch.float32)
-    a_log = torch.randn((4,), device=device, dtype=torch.float32) * 0.2
-    dt_bias = torch.randn((4,), device=device, dtype=torch.float32) * 0.2
-    nw = torch.randn((64,), device=device, dtype=torch.bfloat16)
-    ng = torch.randn((2, 5, 4, 64), device=device, dtype=torch.bfloat16)
+    gen0 = torch.Generator(device="cpu").manual_seed(784)
+    a_log = (torch.randn((4,), generator=gen0) * 0.2).to(device=device, dtype=torch.float32)
+    dt_bias = (torch.randn((4,), generator=gen0) * 0.2).to(device=device, dtype=torch.float32)
+    nw = torch.randn((64,), generator=gen0).to(device=device, dtype=torch.bfloat16)
+    ng = torch.randn((2, 5, 4, 64), generator=gen0).to(device=device, dtype=torch.bfloat16)
     torch.library.opcheck(
         torch.ops.piper_kernels.gated_delta_net.default,
         (

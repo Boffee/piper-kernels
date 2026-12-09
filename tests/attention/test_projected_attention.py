@@ -21,6 +21,7 @@ from piper_kernels import (
 )
 from piper_kernels.ops import prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
+from piper_kernels.weights.trellis import TrellisLayout
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 
@@ -222,6 +223,54 @@ def _quantize_int8(
     group_size: int = 64,
 ) -> ConvRotInt8Tensor:
     return ConvRotInt8Tensor.from_hp(weight, group_size=group_size)
+
+
+def _quantize_trellis(
+    weight: torch.Tensor,
+    *,
+    block_size: int = 64,
+    group_size: int = 64,
+    code_bits: float = 4.0,
+    seed: int = 0,
+) -> tuple[ConvRotTrellisTensor, torch.Tensor]:
+    """Return ``(trellis_weight, dense_reference)`` on both NVIDIA CUDA and AMD ROCm."""
+    if torch.version.hip is None:
+        return (
+            ConvRotTrellisTensor.from_hp(
+                weight, block_size=block_size, group_size=group_size, code_bits=code_bits
+            ),
+            weight,
+        )
+    # Trellis Viterbi encoding (from_hp) is NVIDIA-only; synthesize a valid quantized
+    # tensor and dequantize it for dense parity so ROCm exercises Trellis inference live.
+    out_features, in_features = weight.shape
+    blocks_per_row = in_features // block_size
+    bytes_per_block = TrellisLayout.from_code_bits(block_size, code_bits).bytes_per_block
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    bitstreams = torch.randint(
+        0, 256, (out_features * blocks_per_row * bytes_per_block,), dtype=torch.uint8, generator=gen
+    ).to(weight.device)
+    block_scales = torch.randint(
+        1, 200, (out_features, blocks_per_row), dtype=torch.uint8, generator=gen
+    ).to(weight.device)
+    target_std = max(float(weight.float().std().item()), 1e-3)
+    scale = (
+        (torch.rand((out_features, 1), dtype=torch.float32, generator=gen) * 0.04 + 0.01)
+        * target_std
+    ).to(weight.device)
+    row_offsets = (
+        torch.arange(out_features + 1, dtype=torch.int32, device=weight.device) * bytes_per_block
+    )
+    trellis = ConvRotTrellisTensor.from_quantized(
+        bitstreams,
+        block_scales,
+        scale,
+        row_offsets,
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=weight.dtype,
+    )
+    return trellis, trellis.dequantize()
 
 
 def _make_force_blocks(
@@ -1440,9 +1489,9 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
     cos, sin = _make_rope(s, head_dim, device="cuda")
 
     # 1) ConvRotTrellisTensor weights (general GPU path)
-    qw_t, kw_t, vw_t, ow_t = (
-        ConvRotTrellisTensor.from_hp(w, group_size=64, code_bits=4.0)
-        for w in (qw_hp, kw_hp, vw_hp, ow_hp)
+    (qw_t, qw_ref), (kw_t, kw_ref), (vw_t, vw_ref), (ow_t, ow_ref) = (
+        _quantize_trellis(w, group_size=64, code_bits=4.0, seed=310 + i)
+        for i, w in enumerate((qw_hp, kw_hp, vw_hp, ow_hp))
     )
     out_trellis = projected_attention(
         x,
@@ -1461,10 +1510,10 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
     )
     ref_trellis = _reference_dense_projected_attention(
         x,
-        qw_hp,
-        kw_hp,
-        vw_hp,
-        ow_hp,
+        qw_ref,
+        kw_ref,
+        vw_ref,
+        ow_ref,
         head_dim=head_dim,
         q_bias=qb,
         k_bias=kb,
@@ -2129,9 +2178,30 @@ def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
             torch.testing.assert_close(got_c, exp_c, rtol=1e-2, atol=1e-2)
 
         # 4) ConvRotTrellisTensor + attention="sdpa" uses Trellis linears + SDPA.
-        qw_t, kw_t, vw_t, ow_t = (
-            ConvRotTrellisTensor.from_hp(w, group_size=64, code_bits=4.0)
-            for w in (qw_hp, kw_hp, vw_hp, ow_hp)
+        (qw_t, qw_t_ref), (kw_t, kw_t_ref), (vw_t, vw_t_ref), (ow_t, ow_t_ref) = (
+            _quantize_trellis(w, group_size=64, code_bits=4.0, seed=490 + i)
+            for i, w in enumerate((qw_hp, kw_hp, vw_hp, ow_hp))
+        )
+        ref_sdpa_t = (
+            ref_sdpa
+            if torch.version.hip is None
+            else _reference_dense_projected_attention(
+                x,
+                qw_t_ref,
+                kw_t_ref,
+                vw_t_ref,
+                ow_t_ref,
+                head_dim=head_dim,
+                q_bias=qb,
+                k_bias=kb,
+                v_bias=vb,
+                o_bias=ob,
+                q_norm_weight=qn,
+                k_norm_weight=kn,
+                cos=cos,
+                sin=sin,
+                residual=residual,
+            )
         )
         with _CapturePiperOps() as cap_t:
             out_t = projected_attention(
@@ -2155,7 +2225,7 @@ def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
         assert not any("piper_attention" in op for op in cap_t.ops)
         assert (
             functional.cosine_similarity(
-                out_t.float().flatten(), ref_sdpa.float().flatten(), dim=0
+                out_t.float().flatten(), ref_sdpa_t.float().flatten(), dim=0
             ).item()
             > 0.99
         )
@@ -2187,8 +2257,8 @@ def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
         head_slices = 2
     else:
         qw, kw, vw, ow = (
-            ConvRotTrellisTensor.from_hp(w, group_size=64, code_bits=4.0)
-            for w in (qw_hp, kw_hp, vw_hp, ow_hp)
+            _quantize_trellis(w, group_size=64, code_bits=4.0, seed=510 + i)[0]
+            for i, w in enumerate((qw_hp, kw_hp, vw_hp, ow_hp))
         )
         head_slices = 1
     qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
@@ -2673,8 +2743,8 @@ def test_gpu_prepared_trellis_general_batches_qkv_projections() -> None:
         dim, 4, 4, head_dim, dim, device="cuda", dtype=torch.bfloat16, seed=613
     )
     qw, kw, vw, ow = (
-        ConvRotTrellisTensor.from_hp(w, block_size=64, group_size=64, code_bits=4)
-        for w in (qw_hp, kw_hp, vw_hp, ow_hp)
+        _quantize_trellis(w, block_size=64, group_size=64, code_bits=4, seed=620 + i)[0]
+        for i, w in enumerate((qw_hp, kw_hp, vw_hp, ow_hp))
     )
     prep = prepare_input(x, qw)
 

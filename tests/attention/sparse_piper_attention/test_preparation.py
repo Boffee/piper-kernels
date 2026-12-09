@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 import torch
-from _accelerators import sparse_piper_native_available
+from _accelerators import rdna4_available, sparse_piper_native_available
 
 from piper_kernels import SparsePiperAttention
 from piper_kernels.attention._kernels._grid import select_block_grid
@@ -176,7 +176,11 @@ def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
     finally:
         triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
-    assert any("_quantize_query_with_summary_kernel" in name for name in launched), launched
+    expected_query_kernel = (
+        "_prepare_query_kernel" if rdna4_available() else "_quantize_query_with_summary_kernel"
+    )
+    assert any(expected_query_kernel in name for name in launched), launched
+    assert not any("_block_summary_kernel" in name for name in launched), launched
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
