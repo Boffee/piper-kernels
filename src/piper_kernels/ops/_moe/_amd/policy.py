@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 
@@ -11,6 +12,7 @@ from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES
 
 from .._schedule import (
     TRELLIS_GEMV_BATCH_BLOCK_M,
+    TRELLIS_GEMV_SPARSE_BLOCK_M,
     Int8GemvPlan,
     Int8GemvSchedule,
     Int8PrefillSchedule,
@@ -22,7 +24,6 @@ RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M = 48
 _RDNA4_MOE_UNBATCHED_MAX_ROWS = 2
 RDNA4_MOE_RAW_INT8_GEMV_MAX_ROWS = 4
 _RDNA4_MOE_RAW_INT8_FUSED_DOWN_MAX_PAIR_RATIO_DENOM = 4
-RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M = 3
 RDNA4_MOE_INT8_GEMV_MAX_AVG_M = 8
 RDNA4_MOE_GLUON_W8A8_MAX_AVG_M = 512
 FUSED_DOWN_COOP_WARPS_K = 4
@@ -31,6 +32,12 @@ FUSED_UP_SWIGLU_WARPS = 4
 _FUSED_DOWN_COOP_MIN_TOP_K = 4
 _FUSED_DOWN_COOP_MAX_BLOCKS_PER_ROW = 3
 _FUSED_UP_SWIGLU_SUPPORTED_BPR = (4, 8, 12, 16)
+_BATCHED_SHORT_SUPPORTED_BPR = (1, 2, 3)
+_BATCHED_LDS_SUPPORTED_BPR = (4, 8, 12, 16)
+_BATCHED_GENERAL_BLOCK_SIZES = (64, 128, 256)
+BATCHED_SHORT_WARPS = 4
+BATCHED_SHORT_ROWS_PER_WARP = 4
+BATCHED_GENERAL_WARPS = 4
 _GFX1201_WAVE_GRID_PERIOD = 2048
 _GFX1201_WAVE_GRID_CLIFF_LO = 2033
 _GFX1201_COOP_GRID_PAD_CTAS = 4
@@ -69,6 +76,7 @@ class Rdna4MoeInt8GemvSchedule:
     block_n: int
     num_warps: int
     unroll_k: int
+    kind: Literal["1w", "batched_short", "batched_lds", "batched_general"] = "1w"
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +136,7 @@ def select_trellis_int8_gemv_schedule(
     out_features: int,
     in_features: int,
     block_size: int,
+    chunk_rows: int = 1,
 ) -> Rdna4MoeInt8GemvSchedule | None:
     """Select the fused RDNA4 INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV schedule when eligible."""
     if (
@@ -144,21 +153,42 @@ def select_trellis_int8_gemv_schedule(
     if batched and avg_m > RDNA4_MOE_INT8_GEMV_MAX_AVG_M:
         return None
     if not batched:
-        block_m = 1
-    elif avg_m <= RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M:
-        block_m = TRELLIS_GEMV_BATCH_BLOCK_M
+        # Unbatched M=1 stays on 1-warp scalar outer tier dispatch unless fused up/down applies.
+        return Rdna4MoeInt8GemvSchedule(
+            block_m=1,
+            block_n=1,
+            num_warps=1,
+            unroll_k=1,
+            kind="1w",
+        )
+    block_m = (
+        TRELLIS_GEMV_SPARSE_BLOCK_M
+        if chunk_rows <= TRELLIS_GEMV_SPARSE_BLOCK_M
+        else TRELLIS_GEMV_BATCH_BLOCK_M
+    )
+    bpr = in_features // block_size
+    if block_size == 256 and bpr in _BATCHED_SHORT_SUPPORTED_BPR:
+        kind: Literal["1w", "batched_short", "batched_lds", "batched_general"] = "batched_short"
+        num_warps = BATCHED_SHORT_WARPS
+        block_n = BATCHED_SHORT_WARPS * BATCHED_SHORT_ROWS_PER_WARP
+    elif block_size == 256 and bpr in _BATCHED_LDS_SUPPORTED_BPR:
+        kind = "batched_lds"
+        num_warps = 4 if bpr == 4 else 8
+        block_n = num_warps
+    elif block_size in _BATCHED_GENERAL_BLOCK_SIZES:
+        kind = "batched_general"
+        num_warps = BATCHED_GENERAL_WARPS
+        block_n = BATCHED_GENERAL_WARPS
     else:
-        block_m = RDNA4_MOE_INT8_GEMV_MAX_AVG_M
-    # Variable-rate rows run block_n=1 for zero-divergence scalar outer tier dispatch.
-    block_n = 1
-    num_warps = 1
-    # Keep 3-tier variable-row kernels compact so the HSACO fits inside RDNA4's 32 KB I-cache.
-    unroll_k = 1
+        kind = "1w"
+        num_warps = 1
+        block_n = 1
     return Rdna4MoeInt8GemvSchedule(
         block_m=block_m,
         block_n=block_n,
         num_warps=num_warps,
-        unroll_k=unroll_k,
+        unroll_k=1,
+        kind=kind,
     )
 
 
@@ -182,13 +212,8 @@ def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
     """Select the paired RDNA4 Trellis INT8 ``v_dot4_i32_i8`` GEMV decode plan when eligible."""
     if not target.is_hip_architecture(*GFX120X_ARCHITECTURES) or not (up_aligned and down_aligned):
         return None
-    eff_batched = not _use_rdna4_moe_unbatched(
-        batched=batched,
-        chunk_rows=chunk_rows,
-        num_pairs=num_pairs,
-        expected_slots=expected_slots,
-    )
-    use_fused_down = (not eff_batched) or (num_pairs <= max(1, expected_slots))
+    eff_batched = batched
+    use_fused_down = not eff_batched
     use_fused_up_swiglu = (not eff_batched) and use_trellis_up_swiglu(
         activation_fn=activation_fn,
         gate_up_out=gate_up_out,
@@ -205,6 +230,7 @@ def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
         out_features=gate_up_out,
         in_features=hidden_size,
         block_size=up_block_size,
+        chunk_rows=chunk_rows,
     )
     down_sched = select_trellis_int8_gemv_schedule(
         target,
@@ -215,6 +241,7 @@ def select_trellis_int8_decode_plan(  # noqa: PLR0913 - pairs up/down decode eli
         out_features=hidden_size,
         in_features=intermediate_size,
         block_size=down_block_size,
+        chunk_rows=chunk_rows,
     )
     if up_sched is None or down_sched is None:
         return None
@@ -397,6 +424,19 @@ def _dodge_gfx1201_wave_cliff(ctas: int, waves_per_cta: int, *, pad_ctas: int) -
     return ctas
 
 
+def resolve_trellis_batched_grid_n(
+    out_features: int,
+    block_n: int,
+    grid_tiles: int,
+    num_warps: int,
+) -> int:
+    """Resolve batched multi-warp ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
+    raw = cdiv(out_features, block_n)
+    tile_waves = max(1, grid_tiles) * num_warps
+    cand = _dodge_gfx1201_wave_cliff(raw, tile_waves, pad_ctas=max(1, cdiv(16, tile_waves)))
+    return _dodge_gfx1201_wave_cliff(cand, num_warps, pad_ctas=_GFX1201_COOP_GRID_PAD_CTAS)
+
+
 def resolve_trellis_up_swiglu_grid_n(inter_size: int, num_pairs: int) -> int:
     """Resolve 4-warp fused ``up_proj`` ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
     raw = cdiv(inter_size, FUSED_UP_SWIGLU_WARPS)
@@ -437,17 +477,20 @@ def resolve_trellis_down_fused_coop_grid_n(out_features: int) -> int:
 
 
 __all__ = [
+    "BATCHED_GENERAL_WARPS",
+    "BATCHED_SHORT_ROWS_PER_WARP",
+    "BATCHED_SHORT_WARPS",
     "FUSED_DOWN_COOP_ROWS_PER_CTA",
     "FUSED_DOWN_COOP_WARPS_K",
     "FUSED_UP_SWIGLU_WARPS",
     "RDNA4_INT8_PREFILL_SPARSE_MAX_AVG_M",
     "RDNA4_MOE_GLUON_W8A8_MAX_AVG_M",
     "RDNA4_MOE_INT8_GEMV_MAX_AVG_M",
-    "RDNA4_MOE_INT8_GEMV_SPARSE_MAX_AVG_M",
     "RDNA4_MOE_RAW_INT8_GEMV_MAX_ROWS",
     "Rdna4MoeGluonW8A8Schedule",
     "Rdna4MoeInt8DecodePlan",
     "Rdna4MoeInt8GemvSchedule",
+    "resolve_trellis_batched_grid_n",
     "resolve_trellis_down_fused_coop_grid_n",
     "resolve_trellis_gluon_w8a8_schedule",
     "resolve_trellis_up_swiglu_grid_n",

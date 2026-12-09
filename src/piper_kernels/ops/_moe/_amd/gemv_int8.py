@@ -44,6 +44,16 @@ from .._gluon_common import (
     opt_ptr,
 )
 from .._routing_triton import ChunkRouting, moe_2d_tile_grid
+from .gemv_batched import (
+    _extract_bscale_u8,
+    _fence_i32,
+    _load_b64_evict,
+    _load_bscales_u32,
+    _prep_b64_row_2d,
+    can_launch_batched_fast,
+    compile_moe_int8_batched,
+    launch_trellis_int8_batched,
+)
 from .policy import (
     FUSED_DOWN_COOP_WARPS_K,
     FUSED_UP_SWIGLU_WARPS,
@@ -525,19 +535,6 @@ def _load_expert_meta_2d(
 
 
 @gluon.jit
-def _prep_b64_row_2d(off_lo, off_hi, boff, sbase, valid_in, bpr: gl.constexpr, t_2d, z_i32, z_i64):
-    """Compute clamped 2-D ``(warps_k, 32)`` unified ``b64`` metadata for one output row."""
-    rel = off_lo - boff
-    wb = (off_hi - off_lo).to(gl.int32)
-    ne = valid_in & (rel >= 0) & (wb > 0)
-    rw = gl.where(ne, (sbase + gl.maximum(rel, 0) * bpr) >> 2, 0)[:, None] + z_i64
-    wpb = gl.where(ne, (wb >> 2).to(gl.int32), 0)[:, None] + z_i32
-    sb = (gl.minimum(gl.maximum(wb, 0) * 8, 128 * 12) // 128)[:, None] + z_i32
-    loff = gl.minimum(t_2d << 1, (gl.maximum(wpb - 1, 0) >> 1) << 1)
-    return ne, rw, wpb, sb, loff
-
-
-@gluon.jit
 def _decode_b64_1blk_dot4(
     w01, sc, x64, le_a, lo_a, odd_a, r0_a, d1_a, le_b, lo_b, odd_b, r0_b, d1_b, acc
 ):
@@ -881,42 +878,6 @@ def trellis_moe_int8_dot4_down_fused_coop_kernel(
 
 
 @gluon.jit
-def _fence_i32(acc):
-    """Zero-instruction scheduling barrier bounding VGPR live ranges across K-blocks."""
-    return gl.inline_asm_elementwise(
-        asm="; fence",
-        constraints="=v,0",
-        args=[acc],
-        dtype=gl.int32,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@gluon.jit
-def _load_bscales_u32(bscale_u32_ptr, row_u32_base, bpr: gl.constexpr):
-    """Bulk-load ``bpr in (4, 8, 12, 16)`` uint8 block scales as 1..4 uint32 words."""
-    n_u32: gl.constexpr = bpr // 4
-    w0 = gl.load(bscale_u32_ptr + row_u32_base)
-    w1 = gl.load(bscale_u32_ptr + row_u32_base + 1) if n_u32 >= 2 else w0
-    w2 = gl.load(bscale_u32_ptr + row_u32_base + 2) if n_u32 >= 3 else w0
-    w3 = gl.load(bscale_u32_ptr + row_u32_base + 3) if n_u32 >= 4 else w0
-    return w0, w1, w2, w3
-
-
-@gluon.jit
-def _extract_bscale_u8(w0, w1, w2, w3, kb: gl.constexpr):
-    w = w0 if kb < 4 else (w1 if kb < 8 else (w2 if kb < 12 else w3))
-    sh: gl.constexpr = (kb % 4) * 8
-    return ((w >> sh) & 0xFF).to(gl.uint8)
-
-
-@gluon.jit
-def _load_b64_evict(bs_u32, off):
-    return gl.load((bs_u32 + off).to(gl.pointer_type(gl.uint64)), eviction_policy="evict_first")
-
-
-@gluon.jit
 def _prep_up_row(
     row_offsets_ptr, sob, row_safe, boff, sbase, valid, bpr: gl.constexpr, t_2d, z_i32, z_i64
 ):
@@ -1224,14 +1185,37 @@ def launch_trellis_int8_proj(
     per_expert_input: bool,
     is_splitk: bool,
     schedule: Rdna4MoeInt8GemvSchedule,
+    write_raw_int32: bool | None = None,
 ) -> None:
     """Launch the RDNA4 Gluon wave32 ``ds_bpermute_b32`` + ``v_dot4_i32_i8`` W8A8 MoE GEMV."""
     blocks_per_row = block_scales.shape[2]
+    eff_write_raw = is_splitk if write_raw_int32 is None else write_raw_int32
 
     if batched:
         assert routing.tile_slots is not None
         assert routing.tile_pair_ids is not None
         bucket_block_m = int(routing.tile_pair_ids.shape[1])
+        if can_launch_batched_fast(
+            schedule, qdata, block_size, bucket_block_m, int(routing.tile_slots.shape[0])
+        ):
+            launch_trellis_int8_batched(
+                x_q,
+                x_scale,
+                qdata,
+                block_scales,
+                row_scale,
+                row_offsets,
+                slot_offsets,
+                block_size,
+                routing,
+                output,
+                out_features=out_features,
+                split_k=split_k,
+                per_expert_input=per_expert_input,
+                write_raw_int32=eff_write_raw,
+                schedule=schedule,
+            )
+            return
         sub_tiles = bucket_block_m // schedule.block_m
         grid_tiles = routing.tile_slots.shape[0] * sub_tiles
     else:
@@ -1247,7 +1231,7 @@ def launch_trellis_int8_proj(
     grid = moe_2d_tile_grid(
         out_features,
         grid_tiles,
-        num_warps=schedule.num_warps,
+        num_warps=1,
         is_amd_hip=True,
         split_k=split_k,
     )
@@ -1282,9 +1266,9 @@ def launch_trellis_int8_proj(
             batched=batched,
             has_slot_map=False if batched else routing.has_slot_map,
             per_expert_input=per_expert_input,
-            is_splitk=is_splitk,
+            is_splitk=eff_write_raw,
             unroll_k=schedule.unroll_k,
-            num_warps=schedule.num_warps,
+            num_warps=1,
         )
 
 
@@ -1402,13 +1386,28 @@ def compile_moe_int8_gemv(
     batched: bool,
     per_expert_input: bool,
     is_splitk: bool,
+    write_raw_int32: bool | None = None,
+    blocks_per_row: int = 0,
     bucket_block_m: int | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the RDNA4 Gluon INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV kernel offline."""
+    eff_write_raw = is_splitk if write_raw_int32 is None else write_raw_int32
     eff_bucket_bm = (
         bucket_block_m if bucket_block_m is not None else (schedule.block_m if batched else 1)
     )
+    if batched and schedule.kind != "1w" and eff_bucket_bm == schedule.block_m:
+        return compile_moe_int8_batched(
+            target,
+            schedule=schedule,
+            block_size=block_size,
+            blocks_per_row=blocks_per_row,
+            logical_dtype=logical_dtype,
+            per_expert_input=per_expert_input,
+            write_raw_int32=eff_write_raw,
+            is_splitk=is_splitk,
+            compile_fn=compile_fn,
+        )
     return compile_gluon_kernel(
         trellis_moe_int8_dot4_gemv_kernel,
         target,
@@ -1419,7 +1418,7 @@ def compile_moe_int8_gemv(
             "batched": batched,
             "has_slot_map": False if batched else has_slot_map,
             "per_expert_input": per_expert_input,
-            "is_splitk": is_splitk,
+            "is_splitk": eff_write_raw,
             "unroll_k": schedule.unroll_k,
         },
         overrides={
@@ -1427,9 +1426,9 @@ def compile_moe_int8_gemv(
             "expert_to_slot_ptr": opt_ptr(not batched and has_slot_map, "*i64"),
             "tile_slots_ptr": opt_ptr(batched, "*i32"),
             "tile_pair_ids_ptr": opt_ptr(batched, "*i32"),
-            "output_ptr": "*i32" if is_splitk else TRITON_FLOAT_POINTER_TYPES[logical_dtype],
+            "output_ptr": "*i32" if eff_write_raw else TRITON_FLOAT_POINTER_TYPES[logical_dtype],
         },
-        num_warps=schedule.num_warps,
+        num_warps=1,
         compile_fn=compile_fn,
     )
 

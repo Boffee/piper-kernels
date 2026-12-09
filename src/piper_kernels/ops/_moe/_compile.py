@@ -589,6 +589,8 @@ def _compile_trellis_w8a8_decode_amd(
             batched=batched,
             per_expert_input=False,
             is_splitk=cfg.is_splitk,
+            write_raw_int32=cfg.is_splitk,
+            blocks_per_row=cfg.hidden_size // cfg.block_size,
             bucket_block_m=amd_bucket_bm,
             compile_fn=cfg.compile_fn,
         )
@@ -629,7 +631,9 @@ def _compile_trellis_w8a8_decode_amd(
             has_slot_map=cfg.has_slot_map,
             batched=batched,
             per_expert_input=True,
-            is_splitk=True,
+            is_splitk=cfg.is_splitk,
+            write_raw_int32=True,
+            blocks_per_row=cfg.intermediate_size // cfg.block_size,
             bucket_block_m=amd_bucket_bm,
             compile_fn=cfg.compile_fn,
         )
