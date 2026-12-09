@@ -5,6 +5,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Changed
+
+- `piper_kernels.ops`: tuned NVIDIA SM8x `moe_router` small-batch dispatch and Split-K schedules—keeping `M=2..4` (routed-only) and `M=2..8` (with `shared_gate_weight`) 16-bit routing on wider `block_k=512` Split-K SIMT, raising SM8x SIMT CTA target to `6 * num_sms`, and setting SM8x Stage-1 TC `num_stages=1` for larger small-batch TC runs—while keeping SM12x and AMD RDNA4 schedules unchanged.
+
 ## [0.10.0rc4] - 2026-12-07
 
 Fourth release candidate for `0.10.0` adding multi-tier mixed-bitrate `SlotCache` and prefill wave
