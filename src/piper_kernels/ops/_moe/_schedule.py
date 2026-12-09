@@ -67,6 +67,11 @@ def select_weighted_reduce_num_warps(*, use_compact_map: bool, is_amd_hip: bool)
     return 2 if (use_compact_map and is_amd_hip) else 4
 
 
+def select_bucket_num_warps(block_p: int) -> int:
+    """Return warp count for ``moe_bucket_tokens_kernel`` (1 warp avoids CTA sync for small P)."""
+    return 1 if block_p <= 128 else 4
+
+
 def select_int8_activate_schedule(
     intermediate_size: int,
     *,

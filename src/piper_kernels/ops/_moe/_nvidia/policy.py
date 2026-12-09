@@ -222,25 +222,12 @@ def select_trellis_w8a8_gemv_schedule(
             else num_pairs <= max(1, expected_slots)
         )
         block_m = TRELLIS_GEMV_SPARSE_BLOCK_M if use_sparse_bm2 else TRELLIS_GEMV_BATCH_BLOCK_M
-        if block_size == 256:
-            # Unified whole-block bs=256 naturally fits in 48-72 regs (0 spills) across
-            # SM80..SM121 at 2w x 2rpw (bm=2) and 4w x 2rpw (bm=4).
-            num_warps = 2 if block_m == TRELLIS_GEMV_SPARSE_BLOCK_M else 4
-            rows_per_warp = 2
-            maxnreg = None
-        else:
-            # Single-warp sparse bs=128 CTAs unlock the zero-SMEM 2-stage whole-block pipeline:
-            # always on SM80/SM12x, and on SM89 at very sparse pair densities (< 0.5 pairs/slot)
-            # before 4-warp CTA amortization wins at higher batch sizes.
-            use_single_warp_batched = (
-                not is_low_cta_sm8x
-                and block_size == 128
-                and block_m == TRELLIS_GEMV_SPARSE_BLOCK_M
-                and (not is_sm89 or num_pairs * 2 < max(1, expected_slots))
-            )
-            num_warps = 1 if use_single_warp_batched else 4
-            rows_per_warp = 4
-            maxnreg = 80 if (target.is_sm12x and num_warps == 1 and block_size == 128) else None
+        # Unified whole-block bs=64/128/256 compiles with 0 spills & 0 SMEM across SM80..SM121
+        # uncapped: 4w x 2rpw maximizes occupancy on wider-K up_proj, while 4w x 4rpw halves
+        # activation L1 traffic across multi-token tiles on shorter-K down_proj.
+        num_warps = 4
+        rows_per_warp = 4 if is_down else 2
+        maxnreg = None
     return NvidiaMoeW8A8GemvSchedule(
         block_m=block_m,
         block_k=_W8A8_GEMV_BLOCK_K,

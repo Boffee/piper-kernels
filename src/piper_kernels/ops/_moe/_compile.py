@@ -106,6 +106,7 @@ def _compile_reduce(
     weighted: bool,
     is_int8: bool,
     use_compact_map: bool = False,
+    use_pdl: bool = False,
 ) -> triton.compiler.CompiledKernel:
     eff_int8 = False if use_compact_map else is_int8
     eff_slot_map = False if use_compact_map else cfg.has_slot_map
@@ -131,6 +132,9 @@ def _compile_reduce(
         use_compact_map=use_compact_map,
         is_amd_hip=cfg.accel.is_amd_hip,
     )
+    opts: dict[str, object] = {"num_warps": reduce_num_warps}
+    if use_pdl:
+        opts["launch_pdl"] = True
     return _compile_kernel(
         cfg,
         _routing_triton.moe_m1_weighted_reduce_kernel,
@@ -142,6 +146,7 @@ def _compile_reduce(
             "use_compact_map": use_compact_map,
             "vec_k_block": _schedule.select_weighted_reduce_vec_k(cfg.top_k),
             "is_splitk": eff_split_k > 1,
+            "use_pdl": use_pdl,
         },
         overrides={
             "partial_ptr": "*i32" if eff_int8 else "*fp32",
@@ -152,7 +157,7 @@ def _compile_reduce(
             "expert_to_slot_ptr": _opt_ptr(eff_slot_map, "*i64"),
             "output_ptr": cfg.out_ty,
         },
-        options={"num_warps": reduce_num_warps},
+        options=opts,
     )
 
 
@@ -411,15 +416,18 @@ def _compile_int8_gemv(
     if cfg.is_splitk:
         compiled["int8_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
     if batched:
+        block_p = triton.next_power_of_2(max(16, num_pairs))
         compiled["bucket"] = _compile_kernel(
             cfg,
             _routing_triton.moe_bucket_tokens_kernel,
             constexprs={
-                "block_p": triton.next_power_of_2(max(16, num_pairs)),
+                "block_p": block_p,
                 "block_m": up_sched.block_m,
                 "has_slot_map": cfg.has_slot_map,
+                "use_pdl": False,
             },
             overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
+            options={"num_warps": _schedule.select_bucket_num_warps(block_p)},
         )
     return compiled
 
@@ -638,7 +646,6 @@ def _compile_trellis_w8a8_decode_nvidia(
     assert isinstance(decode_plan.up_schedule, _nvidia_policy.NvidiaMoeW8A8GemvSchedule)
     assert isinstance(decode_plan.down_schedule, _nvidia_policy.NvidiaMoeW8A8GemvSchedule)
     batched = decode_plan.batched
-    bucket_block_m = decode_plan.bucket_block_m
     compiled: dict[str, triton.compiler.CompiledKernel] = {}
     if decode_plan.use_fused_up_swiglu and (not cfg.is_splitk):
         compiled["trellis_w8a8_gemv_up_swiglu"] = _nvidia_gemv_w8a8.compile_moe_w8a8_up_swiglu(
@@ -661,7 +668,6 @@ def _compile_trellis_w8a8_decode_nvidia(
             per_expert_input=False,
             is_splitk=cfg.is_splitk,
             write_raw_int32=cfg.is_splitk,
-            bucket_block_m=bucket_block_m,
             compile_fn=cfg.compile_fn,
         )
     if decode_plan.use_fused_down and (not cfg.is_splitk):
@@ -685,7 +691,6 @@ def _compile_trellis_w8a8_decode_nvidia(
             per_expert_input=True,
             is_splitk=cfg.is_splitk,
             write_raw_int32=True,
-            bucket_block_m=bucket_block_m,
             compile_fn=cfg.compile_fn,
         )
     return compiled
@@ -699,6 +704,7 @@ def _compile_trellis_w8a8_decode(
 ) -> dict[str, triton.compiler.CompiledKernel]:
     batched = decode_plan.batched
     num_pairs = rows * cfg.top_k
+    is_nv_pdl = (not cfg.accel.is_amd_hip) and cfg.accel.supports_pdl
     compiled = (
         _compile_trellis_w8a8_decode_amd(cfg, decode_plan)
         if cfg.accel.is_amd_hip
@@ -713,19 +719,24 @@ def _compile_trellis_w8a8_decode(
             pre_activated=decode_plan.use_fused_up_swiglu and (not cfg.is_splitk),
         )
     )
-    compiled["weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True)
+    compiled["weighted_reduce"] = _compile_reduce(
+        cfg, weighted=True, is_int8=True, use_pdl=is_nv_pdl
+    )
     if cfg.is_splitk:
         compiled["int8_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
     if batched:
+        block_p = triton.next_power_of_2(max(16, num_pairs))
         compiled["bucket"] = _compile_kernel(
             cfg,
             _routing_triton.moe_bucket_tokens_kernel,
             constexprs={
-                "block_p": triton.next_power_of_2(max(16, num_pairs)),
+                "block_p": block_p,
                 "block_m": decode_plan.bucket_block_m,
                 "has_slot_map": cfg.has_slot_map,
+                "use_pdl": is_nv_pdl,
             },
             overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
+            options={"num_warps": _schedule.select_bucket_num_warps(block_p)},
         )
     return compiled
 

@@ -145,12 +145,14 @@ def _launch_moe_bucket(
     num_slots: int,
     *,
     block_m: int = _schedule.BATCH_BLOCK_M,
+    use_pdl: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Group ``topk_ids_flat`` hits into fixed ``block_m`` slot tiles on GPU."""
     device = topk_ids_flat.device
     num_pairs = topk_ids_flat.shape[0]
     max_tiles = _schedule.max_bucket_tiles(num_pairs, num_slots, block_m)
     block_p = triton.next_power_of_2(max(16, num_pairs))
+    num_warps = _schedule.select_bucket_num_warps(block_p)
     has_slot_map = expert_to_slot is not None
     num_experts = expert_to_slot.shape[0] if expert_to_slot is not None else num_slots
     tile_slots = torch.empty((max_tiles,), device=device, dtype=torch.int32)
@@ -168,7 +170,8 @@ def _launch_moe_bucket(
             block_p=block_p,
             block_m=block_m,
             has_slot_map=has_slot_map,
-            num_warps=4,
+            use_pdl=use_pdl,
+            num_warps=num_warps,
         )
     return tile_slots, tile_pair_ids, max_tiles
 
@@ -180,11 +183,18 @@ def _build_chunk_routing(
     *,
     batched: bool,
     bucket_block_m: int = _schedule.BATCH_BLOCK_M,
+    bucket_pdl: bool = False,
 ) -> ChunkRouting:
     chunk_rows, top_k = topk_ids_chunk.shape
     topk_ids_flat = topk_ids_chunk.reshape(-1)
     tile_slots, tile_pair_ids = (
-        _launch_moe_bucket(topk_ids_flat, expert_to_slot, num_slots, block_m=bucket_block_m)[:2]
+        _launch_moe_bucket(
+            topk_ids_flat,
+            expert_to_slot,
+            num_slots,
+            block_m=bucket_block_m,
+            use_pdl=bucket_pdl,
+        )[:2]
         if batched
         else (None, None)
     )
@@ -292,6 +302,7 @@ def _launch_weighted_reduce(
     is_int8: bool,
     has_slot_map: bool,
     use_compact_map: bool = False,
+    use_pdl: bool = False,
 ) -> None:
     vec_k_block = _schedule.select_weighted_reduce_vec_k(top_k)
     num_warps = _schedule.select_weighted_reduce_num_warps(
@@ -309,6 +320,9 @@ def _launch_weighted_reduce(
         if use_compact_map
         else (n_tiles, out_chunk.shape[0])
     )
+    launch_opts: dict[str, object] = {"num_warps": num_warps}
+    if use_pdl:
+        launch_opts["launch_pdl"] = True
     with device_context(down_partial.device):
         moe_m1_weighted_reduce_kernel[reduce_grid](
             down_partial,
@@ -333,7 +347,8 @@ def _launch_weighted_reduce(
             use_compact_map=use_compact_map,
             vec_k_block=vec_k_block,
             is_splitk=split_k > 1,
-            num_warps=num_warps,
+            use_pdl=use_pdl,
+            **launch_opts,
         )
 
 
@@ -398,6 +413,8 @@ def _run_w8a8_chunk(
         [bool, torch.Tensor, torch.Tensor, ChunkRouting, torch.Tensor, int], None
     ],
     bucket_block_m: int = _schedule.BATCH_BLOCK_M,
+    bucket_pdl: bool = False,
+    reduce_pdl: bool = False,
     launch_fused_up: Callable[[torch.Tensor, torch.Tensor, ChunkRouting, torch.Tensor], None]
     | None = None,
     launch_fused_down: Callable[
@@ -414,6 +431,7 @@ def _run_w8a8_chunk(
         ctx.num_slots,
         batched=batched,
         bucket_block_m=bucket_block_m,
+        bucket_pdl=bucket_pdl,
     )
 
     if split_k_up > 1:
@@ -490,6 +508,7 @@ def _run_w8a8_chunk(
         split_k=split_k_down,
         is_int8=True,
         has_slot_map=routing.has_slot_map,
+        use_pdl=reduce_pdl,
     )
 
 
@@ -887,6 +906,8 @@ def _dispatch_w8a8_gemv_chunks(
     fused_up_cb: (
         Callable[[torch.Tensor, torch.Tensor, ChunkRouting, torch.Tensor], None] | None
     ) = None,
+    bucket_pdl: bool = False,
+    reduce_pdl: bool = False,
 ) -> None:
     """Shared ConvRot INT8 / Trellis W8A8 GEMV input-prep and chunk dispatch loop."""
     rows = input_2d.shape[0]
@@ -950,6 +971,8 @@ def _dispatch_w8a8_gemv_chunks(
             split_k_up=split_k_up,
             split_k_down=split_k_down,
             bucket_block_m=bucket_block_m,
+            bucket_pdl=bucket_pdl,
+            reduce_pdl=reduce_pdl,
             launch_proj=launch_proj,
             launch_fused_up=fused_up_cb if split_k_up == 1 else None,
             launch_fused_down=fused_down_cb if split_k_down == 1 else None,
@@ -1267,6 +1290,8 @@ def _build_trellis_w8a8_launchers(
             is_splitk=split_k > 1,
             write_raw_int32=per_expert_input or split_k > 1,
             schedule=nv_down if per_expert_input else nv_up,
+            pdl_wait=ctx.target.supports_pdl if per_expert_input else up_pdl_wait,
+            pdl_launch_dependents=ctx.target.supports_pdl and (per_expert_input or split_k == 1),
         )
 
     def _launch_nv_fused_up(
@@ -1393,9 +1418,13 @@ def _dispatch_trellis_moe(
         assert w.gate_up_block_scales is not None
         assert w.down_block_scales is not None
         decode_plan = plan.decode_plan
-        # Only overlap up_swiglu with internal prepare_input; when prepared input is supplied,
-        # moe_router may immediately precede up_swiglu and write topk_ids.
-        up_pdl_wait = ctx.target.supports_pdl and prepared_scale is None and input_2d.shape[0] == 1
+        is_nv_pdl = (not ctx.target.is_amd_hip) and ctx.target.supports_pdl
+        # Batched up_proj waits on moe_bucket_tokens_kernel (which itself waits for any preceding
+        # router/prepare_input); M=1 up_proj only overlaps with internal prepare_input so a
+        # preceding moe_router cannot race on topk_ids.
+        up_pdl_wait = is_nv_pdl and (
+            decode_plan.batched or (prepared_scale is None and input_2d.shape[0] == 1)
+        )
         launchers = _build_trellis_w8a8_launchers(
             ctx, decode_plan, out_2d.dtype, up_pdl_wait=up_pdl_wait
         )
@@ -1423,6 +1452,8 @@ def _dispatch_trellis_moe(
             launch_proj=launchers.launch_proj,
             fused_up_cb=launchers.fused_up_cb,
             fused_down_cb=launchers.fused_down_cb,
+            bucket_pdl=is_nv_pdl and decode_plan.batched,
+            reduce_pdl=is_nv_pdl,
         )
         return
     _dispatch_int8_prefill_chunks(
