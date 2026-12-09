@@ -953,7 +953,8 @@ def cache_plan_waves_reference_(
         for e in range(cache.num_items)
         if counts[e] > 0 and i2s[e] < 0 and 0 <= i2h[e] < cache.num_host_slots
     ]
-    padded = misses + [-1] * (cache.num_items - len(misses))
+    miss_cap = min(len(req_flat), cache.num_items)
+    padded = misses + [-1] * (miss_cap - len(misses))
     return WavePlan(
         miss_items=torch.tensor(padded, dtype=torch.int32, device=dev),
         num_misses=torch.tensor([len(misses)], dtype=torch.int32, device=dev),
@@ -977,7 +978,8 @@ def cache_stage_wave_reference_(
     buf_size = cache.num_scratch // 2 if double_buffer else cache.num_scratch
     buf_offset = (wave & 1) * buf_size if double_buffer else 0
     wave_list = [-1] * cache.num_items
-    total = max(0, min(int(plan.num_misses.detach().cpu().item()), cache.num_items))
+    max_misses = min(int(plan.miss_items.shape[0]), cache.num_items)
+    total = max(0, min(int(plan.num_misses.detach().cpu().item()), max_misses))
     start = wave * buf_size
     if start >= total:
         res_t = torch.tensor(wave_list, dtype=torch.int32, device=dev)

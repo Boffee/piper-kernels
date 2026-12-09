@@ -23,9 +23,9 @@ Exported from `piper_kernels.cache` (not re-exported at top-level `piper_kernels
 | `TieredSlab` | Paired `(pinned CPU host, GPU device)` `uint8` byte slab descriptor (2-D fixed-stride or 1-D byte arena with static `int64` GPU offsets and optional per-tier `tier_slot_bytes`) |
 | `SlotCache` | Frozen handle over `1..N` `TieredSlab`s and caller-owned directory tensors (`item_to_slot` and `item_to_host` are the stable public seam), supporting single-tier or multi-tier resident partitions sharing one scratch pool |
 | `SlotCacheSpecs` / `slot_cache_storage_specs` | Exact directory tensor shapes and dtypes for caller-managed allocation |
-| `WavePlan` | GPU active-miss plan (`miss_items`, `num_misses`) returned by `cache_plan_waves_` |
+| `WavePlan` | GPU active-miss plan (`miss_items` of shape `(min(requested_ids.numel(), num_items),)` padded with `-1`, plus `num_misses`) returned by `cache_plan_waves_` |
 | `cache_fetch_` | Resolve requested item IDs into device slots, pulling misses from pinned host RAM on GPU |
-| `cache_plan_waves_` | Scan `requested_ids` in parallel on GPU to compact active offloaded misses and optionally update EWMA once (`policy="ewma"`) |
+| `cache_plan_waves_` | Single-launch O(K) GPU planner compacting unique active offloaded misses and optionally updating EWMA via O(1) inverse-scale decay (`policy="ewma"`) |
 | `cache_stage_wave_` | Stage one wave of misses 1-way into transient scratch (full or ping-pong `double_buffer=True` half) and emit a wave-only `expert_to_slot` (`policy="ewma"`) |
 | `cache_put_` | Single-pass GPU write-through from staging sources to pinned host RAM and VRAM (`policy="s3_fifo"`, `mode="inclusive"`) |
 | `cache_rebalance_` | Swap hot offloaded items with coldest resident victims per tier (`policy="ewma"`) |
