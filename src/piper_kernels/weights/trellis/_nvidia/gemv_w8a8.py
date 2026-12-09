@@ -114,9 +114,9 @@ def _dp4a_subtile(
 
 
 @gluon.jit
-def _load_whole_bs(bs_u32_ptr, wi, is_256: gl.constexpr):
+def _load_whole_bs(bs_u32_ptr, wi, is_256: gl.constexpr, split_bs_pair: gl.constexpr = False):
     if is_256:
-        return gluon_load_bs_pair_u32(bs_u32_ptr, wi)
+        return gluon_load_bs_pair_u32(bs_u32_ptr, wi, split_u32=split_bs_pair)
     w = gluon_load_bs_word(bs_u32_ptr, wi, True, False)
     return w, w
 
@@ -133,6 +133,7 @@ def _step_whole(
     block_m: gl.constexpr,
     win64: gl.constexpr,
     do_prefetch: gl.constexpr,
+    split_bs_pair: gl.constexpr = False,
 ):  # fmt: skip
     """One pipelined whole-block step for ``block_size`` in ``{128, 256}``."""
     is_256: gl.constexpr = block_size == 256
@@ -149,7 +150,7 @@ def _step_whole(
         p1 = p0
     we_out, wo_out, s_out = we, wo, sc
     if do_prefetch:
-        we_out, wo_out = _load_whole_bs(bs_u32_ptr, next_wi, is_256)
+        we_out, wo_out = _load_whole_bs(bs_u32_ptr, next_wi, is_256, split_bs_pair)
         s_out = gl.load(b_scale_ptr + row_bscale_base + cur_blk + 2)
     acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _dp4a_subtile(
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, p0, p1, x_u32_ptr, x_off, True, zero_b,
@@ -173,6 +174,7 @@ def _loop_whole(
     block_m: gl.constexpr,
     win64: gl.constexpr,
     pdl_wait: gl.constexpr = False,
+    split_bs_pair: gl.constexpr = False,
 ):  # fmt: skip
     """Unified 2-stage whole-block GEMV loop for ``block_size`` in ``{128, 256}`` (1..6 bpw)."""
     is_256: gl.constexpr = block_size == 256
@@ -197,10 +199,10 @@ def _loop_whole(
 
     n_blks = b_end - b_start
     s0 = gl.load(b_scale_ptr + row_bscale_base + b_start)
-    we0, wo0 = _load_whole_bs(bs_u32_ptr, wi, is_256)
+    we0, wo0 = _load_whole_bs(bs_u32_ptr, wi, is_256, split_bs_pair)
     wi = gl.where(n_blks >= 2, wi + wpb, wi)
     s1 = gl.load(b_scale_ptr + row_bscale_base + gl.minimum(b_start + 1, b_end - 1))
-    we1, wo1 = _load_whole_bs(bs_u32_ptr, wi, is_256)
+    we1, wo1 = _load_whole_bs(bs_u32_ptr, wi, is_256, split_bs_pair)
     gluon_gdc_wait(pdl_wait)
 
     for blk in range(b_start, b_end - 3, 2):
@@ -212,7 +214,7 @@ def _loop_whole(
             row_bscale_base, row_safe_1d, meta, sb_2d,
             g_u32, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            block_size, block_m, win64, True,
+            block_size, block_m, win64, True, split_bs_pair,
         )  # fmt: skip
         wi = wi + wpb
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7, we1, wo1, s1 = _step_whole(
@@ -222,7 +224,7 @@ def _loop_whole(
             row_bscale_base, row_safe_1d, meta, sb_2d,
             g_u32, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            block_size, block_m, win64, True,
+            block_size, block_m, win64, True, split_bs_pair,
         )  # fmt: skip
 
     # Compact 1-step epilogue drains the final 1, 2 (even), or 3 (odd) blocks (keeps cubin in L1I).
@@ -234,7 +236,7 @@ def _loop_whole(
         elif r == 1:
             ce, co, cs = we1, wo1, s1
         else:
-            ce, co = _load_whole_bs(bs_u32_ptr, wi + wpb, is_256)
+            ce, co = _load_whole_bs(bs_u32_ptr, wi + wpb, is_256, split_bs_pair)
             cs = gl.load(b_scale_ptr + row_bscale_base + b_end - 1)
         acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 = _step_whole(
             acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
@@ -243,7 +245,7 @@ def _loop_whole(
             row_bscale_base, row_safe_1d, meta, sb_2d,
             g_u32, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            block_size, block_m, win64, False,
+            block_size, block_m, win64, False, split_bs_pair,
         )  # fmt: skip
     return acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7
 
@@ -405,6 +407,7 @@ def dp4a_w8a8_gemv_accumulate(
     block_m: gl.constexpr,
     cta_win64=False,
     pdl_wait: gl.constexpr = False,
+    split_bs_pair: gl.constexpr = False,
 ):  # fmt: skip
     """Run SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV loop for ``block_size`` in 64/128/256."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
@@ -424,7 +427,7 @@ def dp4a_w8a8_gemv_accumulate(
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
             g_u32, step_bits, zero_b,
             x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-            b_start, b_end, 128, block_m, False, pdl_wait,
+            b_start, b_end, 128, block_m, False, pdl_wait, False,
         )  # fmt: skip
     else:
         dynamic_win64: gl.constexpr = isinstance(cta_win64, gl.tensor)
@@ -436,7 +439,7 @@ def dp4a_w8a8_gemv_accumulate(
                     row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
                     g_u32, step_bits, zero_b,
                     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-                    b_start, b_end, 256, block_m, True, pdl_wait,
+                    b_start, b_end, 256, block_m, True, pdl_wait, split_bs_pair,
                 )  # fmt: skip
             else:
                 res = _loop_whole(
@@ -445,7 +448,7 @@ def dp4a_w8a8_gemv_accumulate(
                     row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
                     g_u32, step_bits, zero_b,
                     x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-                    b_start, b_end, 256, block_m, False, pdl_wait,
+                    b_start, b_end, 256, block_m, False, pdl_wait, split_bs_pair,
                 )  # fmt: skip
         else:
             res = _loop_whole(
@@ -454,7 +457,7 @@ def dp4a_w8a8_gemv_accumulate(
                 row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d,
                 g_u32, step_bits, zero_b,
                 x_row0, x_row1, x_row2, x_row3, x_row4, x_row5, x_row6, x_row7,
-                b_start, b_end, 256, block_m, cta_win64, pdl_wait,
+                b_start, b_end, 256, block_m, cta_win64, pdl_wait, split_bs_pair,
             )  # fmt: skip
     return res
 

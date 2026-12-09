@@ -247,12 +247,38 @@ def gluon_load_bs_word(
 
 
 @gluon.jit
-def gluon_load_bs_pair_u32(bs_u32_ptr, word_idx):
-    """Load an 8-byte-aligned pair of consecutive ``uint32`` bitstream words (``.cs`` hint)."""
+def gluon_load_bs_pair_u32(bs_u32_ptr, word_idx, split_u32: gl.constexpr = False):
+    """Load an 8-byte-aligned pair of consecutive ``uint32`` bitstream words (``.cs`` hint).
+
+    When ``split_u32=True``, emits two separate ``ld.global.cs.u32`` instructions sharing the
+    same 64-bit base address (``[$1]`` and ``[$1+4]``). On 4-row-per-warp ``block_m == 4``
+    multi-branch GEMV loops, grouping the even loads ahead of the odd loads avoids a
+    ``ptxas-blackwell`` pre-RA occupancy cliff (``150 -> 110`` regs on SM12x, 0 spills across
+    SM80..SM121) while leaving 2-D linear and 2-row/single-branch kernels on 64-bit ``v2.u32``.
+    """
+    ptr = bs_u32_ptr + word_idx
+    if split_u32:
+        we = gl.inline_asm_elementwise(
+            asm="ld.global.cs.u32 $0, [$1];",
+            constraints="=r,l",
+            args=[ptr],
+            dtype=gl.uint32,
+            is_pure=False,
+            pack=1,
+        )
+        wo = gl.inline_asm_elementwise(
+            asm="ld.global.cs.u32 $0, [$1+4];",
+            constraints="=r,l",
+            args=[ptr],
+            dtype=gl.uint32,
+            is_pure=False,
+            pack=1,
+        )
+        return we, wo
     return gl.inline_asm_elementwise(
         asm="ld.global.cs.v2.u32 {$0, $1}, [$2];",
         constraints="=r,=r,l",
-        args=[bs_u32_ptr + word_idx],
+        args=[ptr],
         dtype=(gl.uint32, gl.uint32),
         is_pure=False,
         pack=1,

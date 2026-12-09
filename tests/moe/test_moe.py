@@ -22,7 +22,7 @@ from _accelerators import (
     sm80_plus_available,
     trellis_moe_available,
 )
-from _nvidia_resources import capture_cuda_spill_stores
+from _nvidia_resources import capture_cuda_spill_stores, register_count
 from torch._dynamo.testing import CompileCounter, CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
@@ -9306,6 +9306,55 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
                 assert (
                     "griddepcontrol.wait" in compiled["weighted_reduce"].asm["ptx"]
                 ) is expect_pdl
+
+
+def test_nvidia_bs256_bm4_down_split_load_occupancy_and_splitk_v2() -> None:
+    """Verify bs=256 batched MoE uses split u32.cs only on non-Split-K bm=4 down_proj (<=128r)."""
+    for arch in (80, 86, 89, 90, 120, 121):
+        gt = GPUTarget("cuda", arch, 32)
+        for rows in (2, 4):
+            compiled = _compile_nvidia_and_assert_clean(
+                gt,
+                weight_format="convrot_trellis",
+                logical_dtype=torch.bfloat16,
+                rows=rows,
+                top_k=4,
+                num_slots=32,
+                hidden_size=512,
+                intermediate_size=512,
+                group_size=64,
+                block_size=256,
+            )
+            up_ptx = compiled["trellis_w8a8_gemv_up"].asm["ptx"]
+            dn_ptx = compiled["trellis_w8a8_gemv_down"].asm["ptx"]
+            assert "ld.global.cs.v2.u32" in up_ptx
+            assert "ld.global.cs.u32" not in up_ptx
+            assert "ld.global.cs.v2.u32" in dn_ptx
+            assert ("ld.global.cs.u32" in dn_ptx) is (rows == 4)
+            if rows == 4:
+                dn_regs = register_count(compiled["trellis_w8a8_gemv_down"].asm["cubin"])
+                if dn_regs is not None:
+                    assert dn_regs <= 128, f"SM{arch} m4_dn_4r reg cliff: {dn_regs}r"
+
+        compiled_sk = _compile_nvidia_and_assert_clean(
+            gt,
+            weight_format="convrot_trellis",
+            logical_dtype=torch.bfloat16,
+            rows=4,
+            top_k=4,
+            num_slots=32,
+            hidden_size=512,
+            intermediate_size=512,
+            group_size=64,
+            block_size=256,
+            split_k=2,
+        )
+        sk_dn_ptx = compiled_sk["trellis_w8a8_gemv_down"].asm["ptx"]
+        assert "ld.global.cs.v2.u32" in sk_dn_ptx
+        assert "ld.global.cs.u32" not in sk_dn_ptx
+        sk_dn_regs = register_count(compiled_sk["trellis_w8a8_gemv_down"].asm["cubin"])
+        if sk_dn_regs is not None:
+            assert sk_dn_regs <= 128, f"SM{arch} m4_dn_4r splitk reg cliff: {sk_dn_regs}r"
 
 
 def _expected_fused_down_plan(arch: int, bs: int, top_k: int) -> tuple[bool, int, int | None]:

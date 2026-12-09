@@ -30,20 +30,38 @@ _SPILL_STORES_SIDECAR = "ptxas_spill_stores.json"
 _SPILL_STORES_PATTERN = re.compile(r"(\d+) bytes spill stores")
 
 
-def stack_frame_bytes(cubin: bytes) -> int:
-    """Return the per-thread stack frame of a single-kernel cubin, which holds spills."""
+def _dump_resource_usage(cubin: bytes) -> str | None:
+    cuobjdump = triton.knobs.nvidia.cuobjdump.path
+    if not cuobjdump or not Path(cuobjdump).is_file():
+        return None
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "kernel.cubin"
         path.write_bytes(cubin)
-        report = subprocess.run(
-            [triton.knobs.nvidia.cuobjdump.path, "--dump-resource-usage", str(path)],
+        return subprocess.run(
+            [cuobjdump, "--dump-resource-usage", str(path)],
             check=True,
             capture_output=True,
             text=True,
         ).stdout
+
+
+def stack_frame_bytes(cubin: bytes) -> int:
+    """Return the per-thread stack frame of a single-kernel cubin, which holds spills."""
+    report = _dump_resource_usage(cubin)
+    assert report is not None, "cuobjdump is required to inspect stack frame bytes"
     frames = [int(value) for value in re.findall(r"\bSTACK:(\d+)", report)]
     assert len(frames) == 1, report
     return frames[0]
+
+
+def register_count(cubin: bytes) -> int | None:
+    """Return registers/thread for a single-kernel cubin, or None if cuobjdump is unavailable."""
+    report = _dump_resource_usage(cubin)
+    if report is None:
+        return None
+    regs = [int(value) for value in re.findall(r"\bREG:(\d+)", report)]
+    assert len(regs) == 1, report
+    return regs[0]
 
 
 def _parse_spill_stores(ptxas_log: str) -> int:

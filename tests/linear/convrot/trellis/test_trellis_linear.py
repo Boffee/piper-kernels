@@ -1906,6 +1906,9 @@ def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
     assert "cvt.rni.s32.f32" not in ptx
     assert "shf.r.wrap.b32" in ptx
     assert ("griddepcontrol.wait" in ptx) is (arch >= 100)
+    if block_size == 256:
+        assert "ld.global.cs.v2.u32" in ptx
+        assert "ld.global.cs.u32" not in ptx
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
