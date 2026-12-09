@@ -52,6 +52,14 @@ from .policy import (
 _FUSED_UP_SWIGLU_WARPS_GL = gl.constexpr(FUSED_UP_SWIGLU_WARPS)
 _FUSED_DOWN_WARPS_K_GL = gl.constexpr(FUSED_DOWN_WARPS_K)
 _FUSED_DOWN_ROWS_PER_WARP_GL = gl.constexpr(FUSED_DOWN_ROWS_PER_WARP)
+_STATIC_BPR_MAX = 2
+
+
+def _resolve_static_bpr(block_size: int, blocks_per_row: int, is_splitk: bool) -> int:
+    """Return unrolled short-K ``static_bpr`` for ``bs in {128, 256}``, ``bpr in {1, 2}``."""
+    if block_size in (128, 256) and (not is_splitk) and 1 <= blocks_per_row <= _STATIC_BPR_MAX:
+        return blocks_per_row
+    return 0
 
 
 def _slot_strides(
@@ -191,7 +199,7 @@ def _run_moe_w8a8_gemv_branch(
     row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, eff_step_bits, zero_b,
     slot, output_ptr, pid_k, rn, n_mask, num_pairs, out_features, rscale_slot_stride,
     b_start, b_end, k_u32_stride,
-    p0, p1, p2, p3, m0, m1, m2, m3, v1, v2, v3,
+    pairs, m_ids, valids,
     b_layout: gl.constexpr,
     block_n: gl.constexpr,
     block_size: gl.constexpr,
@@ -202,31 +210,29 @@ def _run_moe_w8a8_gemv_branch(
     wait_before_x: gl.constexpr,
     pdl_launch_dependents: gl.constexpr,
     split_bs_pair: gl.constexpr = False,
+    static_bpr: gl.constexpr = 0,
 ):  # fmt: skip
     """Accumulate ``active_m`` rows of one Trellis slot and store all valid outputs."""
     k_u32: gl.constexpr = 32
-    zero_i64 = gl.full((), 0, gl.int64)
-    acc0 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout)
-    acc1 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout) if active_m >= 2 else acc0
-    acc2 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout) if active_m >= 3 else acc0
-    acc3 = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout) if active_m >= 4 else acc0
+    accs = ()
+    for _ in gl.static_range(active_m):
+        accs += (gl.zeros([block_n, k_u32], gl.int32, layout=b_layout),)
 
     if (not is_splitk) or (b_start < b_end):
-        acc0, acc1, acc2, acc3, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
-            acc0, acc1, acc2, acc3, acc0, acc0, acc0, acc0,
+        x_rows = ()
+        for i in gl.static_range(active_m):
+            x_rows += (m_ids[i].to(gl.int64) * k_u32_stride,)
+        accs = dp4a_w8a8_gemv_accumulate(
+            accs,
             slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32,
-            eff_step_bits, zero_b,
-            m0.to(gl.int64) * k_u32_stride,
-            m1.to(gl.int64) * k_u32_stride if active_m >= 2 else zero_i64,
-            m2.to(gl.int64) * k_u32_stride if active_m >= 3 else zero_i64,
-            m3.to(gl.int64) * k_u32_stride if active_m >= 4 else zero_i64,
-            zero_i64, zero_i64, zero_i64, zero_i64,
+            eff_step_bits, zero_b, x_rows,
             b_start, b_end,
             block_size=block_size,
             block_m=active_m,
             pdl_wait=wait_before_x,
             split_bs_pair=split_bs_pair,
+            static_bpr=static_bpr,
         )  # fmt: skip
 
     rs = (
@@ -241,25 +247,12 @@ def _run_moe_w8a8_gemv_branch(
         ).to(gl.float32)
     )
     gluon_gdc_launch_dependents(pdl_launch_dependents)
-    _store_moe_w8a8_row(
-        acc0, rs, x_scale_ptr, m0, output_ptr, p0, pid_k, rn, n_mask, num_pairs,
-        out_features, write_raw_int32=write_raw_int32,
-    )  # fmt: skip
-    if active_m >= 2 and v1:
-        _store_moe_w8a8_row(
-            acc1, rs, x_scale_ptr, m1, output_ptr, p1, pid_k, rn, n_mask, num_pairs,
-            out_features, write_raw_int32=write_raw_int32,
-        )  # fmt: skip
-    if active_m >= 3 and v2:
-        _store_moe_w8a8_row(
-            acc2, rs, x_scale_ptr, m2, output_ptr, p2, pid_k, rn, n_mask, num_pairs,
-            out_features, write_raw_int32=write_raw_int32,
-        )  # fmt: skip
-    if active_m >= 4 and v3:
-        _store_moe_w8a8_row(
-            acc3, rs, x_scale_ptr, m3, output_ptr, p3, pid_k, rn, n_mask, num_pairs,
-            out_features, write_raw_int32=write_raw_int32,
-        )  # fmt: skip
+    for i in gl.static_range(active_m):
+        if i == 0 or valids[i]:
+            _store_moe_w8a8_row(
+                accs[i], rs, x_scale_ptr, m_ids[i], output_ptr, pairs[i], pid_k, rn, n_mask,
+                num_pairs, out_features, write_raw_int32=write_raw_int32,
+            )  # fmt: skip
 
 
 @gluon.jit(
@@ -316,11 +309,13 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
     has_slot_stride: gl.constexpr = False,
     pdl_wait: gl.constexpr = False,
     pdl_launch_dependents: gl.constexpr = False,
+    static_bpr: gl.constexpr = 0,
 ):
     """Fused SM80+ zero-SMEM Gluon ``dp4a`` W8A8 Split-K GEMV for ``m1`` and ``batched`` MoE."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
     gl.static_assert(block_k == 128)
     gl.static_assert((block_m >= 1) & (block_m <= 4))
+    gl.static_assert((static_bpr == 0) | ((not is_splitk) & (block_size >= 128)))
 
     block_u32: gl.constexpr = block_size // 4
     k_u32: gl.constexpr = 32
@@ -369,9 +364,10 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
         m0 = p0 if per_expert_input else zero_i32
         m1, m2 = m0, m0
 
-    b_per_split = (blocks_per_row + split_k - 1) // split_k if is_splitk else blocks_per_row
+    eff_bpr = gl.full((), static_bpr, gl.int32) if static_bpr > 0 else blocks_per_row
+    b_per_split = (eff_bpr + split_k - 1) // split_k if is_splitk else eff_bpr
     b_start = pid_k * b_per_split if is_splitk else zero_i32
-    b_end = gl.minimum(b_start + b_per_split, blocks_per_row) if is_splitk else blocks_per_row
+    b_end = gl.minimum(b_start + b_per_split, eff_bpr) if is_splitk else eff_bpr
 
     b_layout: gl.constexpr = gl.BlockedLayout(
         [rows_per_warp, 1], [1, k_u32], [num_warps_cfg, 1], [1, 0]
@@ -381,7 +377,7 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
     n_mask = rn < out_features
     rn_safe = gl.minimum(rn, out_features - 1)
     zero_b = gl.zeros([block_n, k_u32], gl.uint32, layout=b_layout)
-    k_u32_stride = blocks_per_row.to(gl.int64) * block_u32
+    k_u32_stride = eff_bpr.to(gl.int64) * block_u32
 
     (
         slot_bs_u32_ptr,
@@ -402,7 +398,7 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
         rn_safe,
         n_mask,
         out_features,
-        blocks_per_row,
+        eff_bpr,
         bitstreams_bytes,
         bscale_slot_stride,
         roff_slot_stride,
@@ -420,11 +416,12 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, eff_step_bits, zero_b,
             slot, output_ptr, pid_k, rn, n_mask, num_pairs, out_features, rscale_slot_stride,
             b_start, b_end, k_u32_stride,
-            p0, zero_i32, zero_i32, zero_i32, m0, m0, m0, m0, False, False, False,
+            (p0,), (m0,), (True,),
             b_layout=b_layout, block_n=block_n, block_size=block_size, active_m=1,
             is_splitk=is_splitk, write_raw_int32=write_raw_int32,
             has_slot_stride=has_slot_stride, wait_before_x=wait_before_x,
             pdl_launch_dependents=pdl_launch_dependents,
+            static_bpr=static_bpr,
         )  # fmt: skip
     elif (block_m == 2) or ((not is_splitk) and (not v2)):
         _run_moe_w8a8_gemv_branch(
@@ -432,34 +429,37 @@ def trellis_moe_dp4a_w8a8_gemv_kernel(
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, eff_step_bits, zero_b,
             slot, output_ptr, pid_k, rn, n_mask, num_pairs, out_features, rscale_slot_stride,
             b_start, b_end, k_u32_stride,
-            p0, p1, zero_i32, zero_i32, m0, m1, m0, m0, v1, False, False,
+            (p0, p1), (m0, m1), (True, v1),
             b_layout=b_layout, block_n=block_n, block_size=block_size, active_m=2,
             is_splitk=is_splitk, write_raw_int32=write_raw_int32,
             has_slot_stride=has_slot_stride, wait_before_x=wait_before_x,
             pdl_launch_dependents=pdl_launch_dependents,
+            static_bpr=static_bpr,
         )  # fmt: skip
     else:
         p3, v3, m3 = _load_tile_lane_i32(
             tile_pair_ids_ptr, pair_base, 3, m0, top_k, per_expert_input, block_m >= 4
         )
-        # In the 2-vs-4 branched 4-row/warp down_proj kernel (non-Split-K bm=4), split the
-        # active_m=4 bs=256 pair loads into grouped u32.cs loads so ptxas-blackwell stays in the
-        # 128-reg (4-CTA/SM) tier (110r vs 150r) while Split-K and active_m=2 keep 64-bit v2.u32.
-        split_bs_pair: gl.constexpr = (not is_splitk) and (rows_per_warp >= 4) and (block_m == 4)
+        # In the dynamic-loop 2-vs-4 branched 4-row/warp down_proj kernel (non-Split-K bm=4),
+        # split the active_m=4 bs=256 pair loads into grouped u32.cs loads so ptxas-blackwell
+        # stays in the 128-reg (4-CTA/SM) tier (110r vs 150r); unrolled short-K (static_bpr in
+        # {1, 2}), Split-K, and active_m=2 stay <=64r on full 64-bit v2.u32 loads.
+        split_bs_pair: gl.constexpr = (
+            (static_bpr == 0) and (not is_splitk) and (rows_per_warp >= 4) and (block_m == 4)
+        )
         _run_moe_w8a8_gemv_branch(
             slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr, x_scale_ptr, r_scale_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, eff_step_bits, zero_b,
             slot, output_ptr, pid_k, rn, n_mask, num_pairs, out_features, rscale_slot_stride,
             b_start, b_end, k_u32_stride,
-            p0, p1, p2, p3, m0, m1, m2, m3,
-            v1 if is_splitk else True,
-            v2 if is_splitk else True,
-            v3,
+            (p0, p1, p2, p3), (m0, m1, m2, m3),
+            (True, v1 if is_splitk else True, v2 if is_splitk else True, v3),
             b_layout=b_layout, block_n=block_n, block_size=block_size, active_m=block_m,
             is_splitk=is_splitk, write_raw_int32=write_raw_int32,
             has_slot_stride=has_slot_stride, wait_before_x=wait_before_x,
             pdl_launch_dependents=pdl_launch_dependents,
             split_bs_pair=split_bs_pair,
+            static_bpr=static_bpr,
         )  # fmt: skip
 
 
@@ -580,12 +580,11 @@ def trellis_moe_dp4a_w8a8_up_swiglu_kernel(
     acc = gl.zeros([block_n, k_u32], gl.int32, layout=b_layout)
     z32 = gl.full((), 0, gl.int32)
     z64 = gl.full((), 0, gl.int64)
-    acc, _, _, _, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
-        acc, acc, acc, acc, acc, acc, acc, acc,
+    (acc,) = dp4a_w8a8_gemv_accumulate(
+        (acc,),
         slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr,
         row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32,
-        eff_step_bits, zero_b,
-        z64, z64, z64, z64, z64, z64, z64, z64,
+        eff_step_bits, zero_b, (z64,),
         z32, blocks_per_row,
         block_size=block_size,
         block_m=1,
@@ -669,12 +668,10 @@ def _down_fused_pass_step(
 
     acc = gl.zeros([n_rows, k_u32], gl.int32, layout=acc_layout)
     z32 = gl.full((), 0, gl.int32)
-    z64 = gl.full((), 0, gl.int64)
-    acc, _, _, _, _, _, _, _ = dp4a_w8a8_gemv_accumulate(
-        acc, acc, acc, acc, acc, acc, acc, acc,
+    (acc,) = dp4a_w8a8_gemv_accumulate(
+        (acc,),
         slot_bs_ptr, slot_bscale_ptr, x_u32_ptr,
-        bscale_base, row_wb, wpb, safe_1d, safe_2d, g_u32, step_bits, zero_b,
-        x_row, z64, z64, z64, z64, z64, z64, z64,
+        bscale_base, row_wb, wpb, safe_1d, safe_2d, g_u32, step_bits, zero_b, (x_row,),
         z32, n_blks,
         block_size=block_size,
         block_m=1,
@@ -901,7 +898,8 @@ def launch_trellis_w8a8_proj(
     pdl_launch_dependents: bool = False,
 ) -> None:
     """Launch the SM80+ zero-SMEM Gluon ``dp4a`` W8A8 MoE GEMV kernel."""
-    blocks_per_row = block_scales.shape[2]
+    blocks_per_row = int(block_scales.shape[2])
+    static_bpr = _resolve_static_bpr(block_size, blocks_per_row, is_splitk)
     if batched:
         assert routing.tile_slots is not None
         assert routing.tile_pair_ids is not None
@@ -964,6 +962,7 @@ def launch_trellis_w8a8_proj(
             has_slot_stride=has_slot_stride,
             pdl_wait=pdl_wait,
             pdl_launch_dependents=pdl_launch_dependents,
+            static_bpr=static_bpr,
             **launch_opts,
         )
 
@@ -1125,6 +1124,7 @@ def compile_moe_w8a8_gemv(
     per_expert_input: bool,
     is_splitk: bool,
     write_raw_int32: bool,
+    blocks_per_row: int = 0,
     has_slot_stride: bool = False,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
@@ -1132,6 +1132,7 @@ def compile_moe_w8a8_gemv(
     use_pdl = AcceleratorTarget.from_compiler_target(target).supports_pdl
     pdl_wait = use_pdl and (per_expert_input or batched)
     pdl_launch_dependents = use_pdl and (per_expert_input or (not is_splitk))
+    static_bpr = _resolve_static_bpr(block_size, blocks_per_row, is_splitk)
     compile_opts: dict[str, object] = (
         {"maxnreg": schedule.maxnreg} if schedule.maxnreg is not None else {}
     )
@@ -1154,6 +1155,7 @@ def compile_moe_w8a8_gemv(
             "has_slot_stride": has_slot_stride,
             "pdl_wait": pdl_wait,
             "pdl_launch_dependents": pdl_launch_dependents,
+            "static_bpr": static_bpr,
         },
         overrides={
             "topk_ids_ptr": opt_ptr(not batched, "*i64"),
