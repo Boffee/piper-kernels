@@ -37,6 +37,7 @@ from .._gluon_common import (
     MAX_GRID_Y,
     _gluon_resolve_slot,
     _gluon_unpack_2d_tile_pid,
+    _load_tile_lane_i32,
     _weighted_mul_f32,
     compile_gluon_kernel,
     opt_ptr,
@@ -141,26 +142,6 @@ def _decode_trellis_slot(
         row_wb,
         wpb,
     )
-
-
-@gluon.jit
-def _load_tile_lane_i32(
-    tile_pair_ids_ptr,
-    pair_base,
-    lane: gl.constexpr,
-    m0,
-    top_k,
-    per_expert_input: gl.constexpr,
-    enabled: gl.constexpr,
-):
-    """Load one batched tile lane ``(pair_id, valid, input_row_idx)`` in 32-bit integers."""
-    if not enabled:
-        return gl.full((), 0, gl.int32), False, m0
-    p = gl.load(tile_pair_ids_ptr + pair_base + lane)
-    v = p >= 0
-    safe_p = gl.where(v, p, 0)
-    m = gl.where(v, safe_p if per_expert_input else (safe_p // top_k), m0)
-    return safe_p, v, m
 
 
 @gluon.jit
