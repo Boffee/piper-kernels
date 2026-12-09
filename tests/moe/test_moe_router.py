@@ -1641,7 +1641,7 @@ def test_gpu_small_batch_pdl_chained_graph_replay(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("m", [0, 1, 4, 32, 128], ids=["m0", "m1", "m4", "m32", "m128"])
+@pytest.mark.parametrize("m", [0, 1, 4, 8, 32, 128], ids=["m0", "m1", "m4", "m8", "m32", "m128"])
 @pytest.mark.parametrize(
     ("hidden_size", "group_size"),
     [
@@ -1968,7 +1968,7 @@ def test_gpu_prepare_for_compile_and_pdl_graph_replay() -> None:
         return ids, wts, prep.data, prep.scale
 
     compiled = torch.compile(compiled_fn, fullgraph=True, dynamic=True)
-    for m in (1, 4, 16, 64, 128):
+    for m in (1, 4, 6, 16, 64, 128):
         xm, _ = _make_well_conditioned_inputs(
             m,
             num_experts,
