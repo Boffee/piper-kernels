@@ -17,7 +17,6 @@ from piper_kernels._triton.primitives import (
     gdc_wait,
     int8_scale_from_max,
     round_to_int8,
-    wait_global_stores,
 )
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
 
@@ -764,25 +763,14 @@ def _compute_small_tail_bounds(
 
 @triton.jit
 def _fused_small_tail_1d(
-    q_ptr,
-    tk_ptr,
-    tv_ptr,
+    q_row_ptr,
+    tk_base,
+    tv_base,
     tail_len_ptr,
-    tail_mask_ptr,
-    q_sb,
-    q_sh,
-    q_ss,
-    tk_sb,
-    tk_sh,
+    tm_ptr,
     tk_st,
-    tv_sb,
-    tv_sh,
     tv_st,
-    tm_sb,
-    tm_sh,
-    tm_sq,
     b,
-    hq,
     sq,
     seq_q,
     tail_cap,
@@ -790,13 +778,10 @@ def _fused_small_tail_1d(
     tail_left,
     tail_right,
     d,
-    GQA: tl.constexpr,
     D: tl.constexpr,
     HAS_LEFT: tl.constexpr,
     HAS_RIGHT: tl.constexpr,
     SPARSE_TAIL: tl.constexpr,
-    SPARSE_PER_HEAD: tl.constexpr,
-    SPARSE_PER_QUERY: tl.constexpr,
     N_BLK: tl.constexpr = 8,
 ):
     """Fused direct BF16/FP16 small live-tail attention for 1-CTA/head reduce."""
@@ -808,17 +793,9 @@ def _fused_small_tail_1d(
     acc_t = tl.zeros((D,), dtype=tl.float32)
 
     if t_lo < t_hi_excl:
-        h_kv = hq // GQA
-        q_vec = tl.load(q_ptr + b * q_sb + hq * q_sh + sq * q_ss + d).to(tl.float32) * sm_scale_log2
-        tk_base = tk_ptr + b * tk_sb + h_kv * tk_sh
-        tv_base = tv_ptr + b * tv_sb + h_kv * tv_sh
+        q_vec = tl.load(q_row_ptr + d).to(tl.float32) * sm_scale_log2
         if SPARSE_TAIL:
-            tm_off = (
-                b * tm_sb
-                + (h_kv * tm_sh if SPARSE_PER_HEAD else 0)
-                + (sq * tm_sq if SPARSE_PER_QUERY else 0)
-            )
-            tm_word = tl.load(tail_mask_ptr + tm_off).to(tl.uint32)
+            tm_word = tl.load(tm_ptr).to(tl.uint32)
 
         for t_base in range(t_lo, t_hi_excl, N_BLK):
             t_offs = t_base + tl.arange(0, N_BLK)
@@ -856,6 +833,68 @@ def _fused_small_tail_1d(
 
 
 @triton.jit
+def _wait_global_stores_amd(accelerator_backend: tl.constexpr):
+    """Drain in-flight global stores before an LDS-only RDNA4 workgroup barrier + atomic."""
+    if accelerator_backend == "hip":
+        tl.inline_asm_elementwise(
+            asm="s_wait_storecnt 0x0;",
+            constraints="=v",
+            args=[],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+
+@triton.jit
+def _quantize_convrot_stride64_token(
+    rot_buf_ptr,
+    static_scale_ptr,
+    qdata_ptr,
+    scale_ptr,
+    tok,
+    num_groups,
+    NUM_GROUPS_PAD: tl.constexpr,
+    HAS_STATIC_SCALE: tl.constexpr,
+    ACCEL_BACKEND: tl.constexpr,
+    RECIP_SCALE: tl.constexpr,
+    CACHE_MOD: tl.constexpr = "",
+):
+    """Zero-SMEM final stride-64 H4 butterfly + INT8 quantize for one token (D=128, gs=256)."""
+    g_idx = tl.arange(0, NUM_GROUPS_PAD)
+    g_valid = g_idx < num_groups
+    i64 = tl.arange(0, 64)
+    gb = (tok * num_groups + g_idx[:, None].to(tl.int64)) * 256 + i64[None, :]
+    mask = g_valid[:, None]
+    a = tl.load(rot_buf_ptr + gb + 0, mask=mask, other=0.0, cache_modifier=CACHE_MOD)
+    b_v = tl.load(rot_buf_ptr + gb + 64, mask=mask, other=0.0, cache_modifier=CACHE_MOD)
+    c = tl.load(rot_buf_ptr + gb + 128, mask=mask, other=0.0, cache_modifier=CACHE_MOD)
+    dv = tl.load(rot_buf_ptr + gb + 192, mask=mask, other=0.0, cache_modifier=CACHE_MOD)
+    p = a + b_v
+    qv = a - b_v
+    r = c + dv
+    sv = c - dv
+    y0 = (p + sv) * 0.5
+    y1 = (p - sv) * 0.5
+    y2 = (qv + r) * 0.5
+    y3 = (r - qv) * 0.5
+    if HAS_STATIC_SCALE:
+        scale = tl.load(static_scale_ptr).to(tl.float32)
+    else:
+        m01 = tl.maximum(tl.abs(y0), tl.abs(y1))
+        m23 = tl.maximum(tl.abs(y2), tl.abs(y3))
+        amax = tl.max(tl.where(mask, tl.maximum(m01, m23), 0.0))
+        scale = int8_scale_from_max(amax, reciprocal_scale=RECIP_SCALE)
+    safe_scale = tl.where(scale > 0.0, scale, 1.0)
+    qb = qdata_ptr + gb
+    tl.store(qb + 0, round_to_int8(y0 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(qb + 64, round_to_int8(y1 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(qb + 128, round_to_int8(y2 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(qb + 192, round_to_int8(y3 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(scale_ptr + tok, scale)
+
+
+@triton.jit
 def _quantize_convrot_token_last_cta(
     rot_buf_ptr,
     grp_amax_ptr,
@@ -873,39 +912,20 @@ def _quantize_convrot_token_last_cta(
 ):
     """Quantize one token's L2-coherent rotated heads to INT8 inside the last finishing CTA."""
     if NEEDS_STRIDE64:
-        num_groups = Hq // 2
         NUM_GROUPS_PAD: tl.constexpr = 1 if NUM_HEADS_PAD < 2 else (NUM_HEADS_PAD // 2)
-        g_idx = tl.arange(0, NUM_GROUPS_PAD)
-        g_valid = g_idx < num_groups
-        i64 = tl.arange(0, 64)
-        gb = (tok * num_groups + g_idx[:, None].to(tl.int64)) * 256 + i64[None, :]
-        mask = g_valid[:, None]
-        a = tl.load(rot_buf_ptr + gb + 0, mask=mask, other=0.0, cache_modifier=".cg")
-        b_v = tl.load(rot_buf_ptr + gb + 64, mask=mask, other=0.0, cache_modifier=".cg")
-        c = tl.load(rot_buf_ptr + gb + 128, mask=mask, other=0.0, cache_modifier=".cg")
-        dv = tl.load(rot_buf_ptr + gb + 192, mask=mask, other=0.0, cache_modifier=".cg")
-        p = a + b_v
-        qv = a - b_v
-        r = c + dv
-        sv = c - dv
-        y0 = (p + sv) * 0.5
-        y1 = (p - sv) * 0.5
-        y2 = (qv + r) * 0.5
-        y3 = (r - qv) * 0.5
-        if HAS_STATIC_SCALE:
-            scale = tl.load(static_scale_ptr).to(tl.float32)
-        else:
-            m01 = tl.maximum(tl.abs(y0), tl.abs(y1))
-            m23 = tl.maximum(tl.abs(y2), tl.abs(y3))
-            amax = tl.max(tl.where(mask, tl.maximum(m01, m23), 0.0))
-            scale = int8_scale_from_max(amax, reciprocal_scale=RECIP_SCALE)
-        safe_scale = tl.where(scale > 0.0, scale, 1.0)
-        qb = qdata_ptr + gb
-        tl.store(qb + 0, round_to_int8(y0 / safe_scale, ACCEL_BACKEND), mask=mask)
-        tl.store(qb + 64, round_to_int8(y1 / safe_scale, ACCEL_BACKEND), mask=mask)
-        tl.store(qb + 128, round_to_int8(y2 / safe_scale, ACCEL_BACKEND), mask=mask)
-        tl.store(qb + 192, round_to_int8(y3 / safe_scale, ACCEL_BACKEND), mask=mask)
-        tl.store(scale_ptr + tok, scale)
+        _quantize_convrot_stride64_token(
+            rot_buf_ptr,
+            static_scale_ptr,
+            qdata_ptr,
+            scale_ptr,
+            tok,
+            Hq // 2,
+            NUM_GROUPS_PAD,
+            HAS_STATIC_SCALE,
+            ACCEL_BACKEND,
+            RECIP_SCALE,
+            ".cg",
+        )
     else:
         h_idx = tl.arange(0, NUM_HEADS_PAD)
         amax = tl.max(
@@ -983,6 +1003,7 @@ def _split_kv_reduce_unrotate_kernel(
     CONVROT_H4_GROUPS: tl.constexpr = 0,
     NEEDS_STRIDE64: tl.constexpr = False,
     HAS_STATIC_SCALE: tl.constexpr = False,
+    USE_LAST_CTA_QUANT: tl.constexpr = False,
     NUM_HEADS_PAD: tl.constexpr = 1,
     ACCEL_BACKEND: tl.constexpr = "cuda",
     RECIP_SCALE: tl.constexpr = False,
@@ -1018,8 +1039,6 @@ def _split_kv_reduce_unrotate_kernel(
     SPARSE_PER_QUERY: tl.constexpr = False,
 ):
     """Unified Split-KV reduce + inverse RHT + small tail + sinks + gate + ConvRot INT8."""
-    gdc_wait(PDL_WAIT)
-    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
     pid = tl.program_id(0).to(tl.int64)
     hq = pid % Hq
     tok = pid // Hq
@@ -1044,6 +1063,48 @@ def _split_kv_reduce_unrotate_kernel(
 
     d = tl.arange(0, D)
 
+    # On SM12x PDL (PDL_WAIT=True), fused small live-tail reads only user Q/K/V and prep's
+    # tail_mask (ready before frozen decode / stage-1), so running it ahead of gdc_wait overlaps
+    # tail work with the primary grid. When PDL_WAIT=False (AMD RDNA4, SM8x), keep it after
+    # HAS_FROZEN to avoid extra live SGPR pressure across the split-K reduction loop.
+    TAIL_BEFORE_WAIT: tl.constexpr = HAS_TAIL and FUSED_TAIL and PDL_WAIT
+    TAIL_N_BLK: tl.constexpr = 16 if (BLOCK_S >= 16 and D == 256) else 8
+    if TAIL_BEFORE_WAIT:
+        h_kv_t = hq // GQA
+        tm_ptr_pre = (
+            tail_mask_ptr
+            + b * tm_sb
+            + (h_kv_t * tm_sh if SPARSE_PER_HEAD else 0)
+            + (sq * tm_sq if SPARSE_PER_QUERY else 0)
+            if SPARSE_TAIL
+            else tail_mask_ptr
+        )
+        acc_t, lse_t = _fused_small_tail_1d(
+            q_ptr + b * q_sb + hq * q_sh + sq * q_ss,
+            tk_ptr + b * tk_sb + h_kv_t * tk_sh,
+            tv_ptr + b * tv_sb + h_kv_t * tv_sh,
+            tail_len_ptr,
+            tm_ptr_pre,
+            tk_st,
+            tv_st,
+            b,
+            sq,
+            seq_q,
+            tail_cap,
+            sm_scale_log2,
+            tail_left,
+            tail_right,
+            d,
+            D=D,
+            HAS_LEFT=HAS_TAIL_LEFT,
+            HAS_RIGHT=HAS_TAIL_RIGHT,
+            SPARSE_TAIL=SPARSE_TAIL,
+            N_BLK=TAIL_N_BLK,
+        )
+
+    gdc_wait(PDL_WAIT)
+    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
+
     if HAS_FROZEN:
         if split_k == 1:
             lse_f = tl.load(lse_ptr + bh_f * M_pad + m_f)
@@ -1061,28 +1122,26 @@ def _split_kv_reduce_unrotate_kernel(
         signs_v = _signed_hadamard_signs(d, D)
         acc_f = tl.reshape(_wht_inreg_rows(tl.reshape(acc_f_rot, (1, D)), 1, D), (D,)) * signs_v
 
-    if HAS_TAIL:
+    if HAS_TAIL and (not TAIL_BEFORE_WAIT):
         if FUSED_TAIL:
+            h_kv_t = hq // GQA
+            tm_ptr_post = (
+                tail_mask_ptr
+                + b * tm_sb
+                + (h_kv_t * tm_sh if SPARSE_PER_HEAD else 0)
+                + (sq * tm_sq if SPARSE_PER_QUERY else 0)
+                if SPARSE_TAIL
+                else tail_mask_ptr
+            )
             acc_t, lse_t = _fused_small_tail_1d(
-                q_ptr,
-                tk_ptr,
-                tv_ptr,
+                q_ptr + b * q_sb + hq * q_sh + sq * q_ss,
+                tk_ptr + b * tk_sb + h_kv_t * tk_sh,
+                tv_ptr + b * tv_sb + h_kv_t * tv_sh,
                 tail_len_ptr,
-                tail_mask_ptr,
-                q_sb,
-                q_sh,
-                q_ss,
-                tk_sb,
-                tk_sh,
+                tm_ptr_post,
                 tk_st,
-                tv_sb,
-                tv_sh,
                 tv_st,
-                tm_sb,
-                tm_sh,
-                tm_sq,
                 b,
-                hq,
                 sq,
                 seq_q,
                 tail_cap,
@@ -1090,14 +1149,11 @@ def _split_kv_reduce_unrotate_kernel(
                 tail_left,
                 tail_right,
                 d,
-                GQA=GQA,
                 D=D,
                 HAS_LEFT=HAS_TAIL_LEFT,
                 HAS_RIGHT=HAS_TAIL_RIGHT,
                 SPARSE_TAIL=SPARSE_TAIL,
-                SPARSE_PER_HEAD=SPARSE_PER_HEAD,
-                SPARSE_PER_QUERY=SPARSE_PER_QUERY,
-                N_BLK=16 if (BLOCK_S >= 16 and D == 256) else 8,
+                N_BLK=TAIL_N_BLK,
             )
         elif tail_split_k == 1:
             lse_t = tl.load(tail_lse_ptr + bh_t * M_pad_tail + m_t)
@@ -1161,7 +1217,7 @@ def _split_kv_reduce_unrotate_kernel(
             )
             if hq == 0:
                 tl.store(scale_ptr + tok, scale)
-        else:
+        elif USE_LAST_CTA_QUANT:
             tl.store(rot_buf_ptr + pid * D + d, out_final, cache_modifier=".cg")
             if not NEEDS_STRIDE64:
                 tl.store(
@@ -1169,10 +1225,9 @@ def _split_kv_reduce_unrotate_kernel(
                     tl.max(tl.abs(out_final), axis=0),
                     cache_modifier=".cg",
                 )
-            wait_global_stores(ACCEL_BACKEND)
+            _wait_global_stores_amd(ACCEL_BACKEND)
             done = tl.atomic_add(done_cnt_ptr + tok, 1, sem="acq_rel", scope="gpu")
             if done == Hq - 1:
-                tl.store(done_cnt_ptr + tok, 0, cache_modifier=".cg")
                 _quantize_convrot_token_last_cta(
                     rot_buf_ptr,
                     grp_amax_ptr,
@@ -1188,8 +1243,75 @@ def _split_kv_reduce_unrotate_kernel(
                     ACCEL_BACKEND,
                     RECIP_SCALE,
                 )
+        else:
+            tl.store(rot_buf_ptr + pid * D + d, out_final)
+            if not NEEDS_STRIDE64:
+                tl.store(grp_amax_ptr + pid, tl.max(tl.abs(out_final), axis=0))
     else:
         tl.store(final_out_ptr + pid * D + d, out_final.to(final_out_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _quantize_convrot_groups_kernel(
+    rot_buf_ptr,  # [total_tokens, Hq, D] fp32 (already ConvRot H4-rotated)
+    grp_amax_ptr,  # [total_tokens, Hq] fp32 (per-head absmax)
+    qdata_ptr,  # [total_tokens, Hq * D] int8
+    scale_ptr,  # [total_tokens] fp32
+    Hq,
+    NUM_HEADS_PAD: tl.constexpr,
+    D: tl.constexpr,
+    ACCEL_BACKEND: tl.constexpr,
+    PDL_WAIT: tl.constexpr = False,
+    PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
+    PDL_MAX_GRID_X: tl.constexpr = 0,
+):
+    """Parallel 1-CTA/head dynamic INT8 quantization from L2-hot rotated FP32 and per-head amax."""
+    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
+    gdc_wait(PDL_WAIT)
+    pid = tl.program_id(0).to(tl.int64)
+    tok = pid // Hq
+    hq = pid % Hq
+    h_idx = tl.arange(0, NUM_HEADS_PAD)
+    amax = tl.max(tl.load(grp_amax_ptr + tok * Hq + h_idx, mask=h_idx < Hq, other=0.0), axis=0)
+    scale = int8_scale_from_max(amax, reciprocal_scale=False)
+    safe_scale = tl.where(scale > 0.0, scale, 1.0)
+    d = tl.arange(0, D)
+    vals = tl.load(rot_buf_ptr + pid * D + d)
+    tl.store(qdata_ptr + pid * D + d, round_to_int8(vals / safe_scale, ACCEL_BACKEND))
+    if hq == 0:
+        tl.store(scale_ptr + tok, scale)
+
+
+@triton.jit
+def _quantize_convrot_stride64_kernel(
+    rot_buf_ptr,  # [total_tokens, num_groups * 256] fp32 (H4(64) per 128-elem head)
+    static_scale_ptr,
+    qdata_ptr,  # [total_tokens, num_groups * 256] int8
+    scale_ptr,  # [total_tokens] fp32
+    num_groups,
+    NUM_GROUPS_PAD: tl.constexpr,
+    HAS_STATIC_SCALE: tl.constexpr,
+    ACCEL_BACKEND: tl.constexpr,
+    PDL_WAIT: tl.constexpr = False,
+    PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
+    PDL_MAX_GRID_X: tl.constexpr = 0,
+):
+    """Zero-SMEM final stride-64 H4 butterfly + INT8 quantize for D=128, group_size=256."""
+    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
+    gdc_wait(PDL_WAIT)
+    _quantize_convrot_stride64_token(
+        rot_buf_ptr,
+        static_scale_ptr,
+        qdata_ptr,
+        scale_ptr,
+        tl.program_id(0).to(tl.int64),
+        num_groups,
+        NUM_GROUPS_PAD,
+        HAS_STATIC_SCALE,
+        ACCEL_BACKEND,
+        False,
+        "",
+    )
 
 
 @triton.jit

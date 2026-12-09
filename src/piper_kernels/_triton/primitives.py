@@ -106,27 +106,6 @@ def round_to_int8(scaled, accelerator_backend: tl.constexpr):
     return tl.clamp(libdevice.rint(scaled), -128.0, 127.0).to(tl.int8)
 
 
-@triton.jit
-def wait_global_stores(accelerator_backend: tl.constexpr):
-    """Drain in-flight global stores from the calling wave before an LDS-only CTA barrier.
-
-    On AMD RDNA4 kernels compiled with ``lds_only_fence_options(True)``, workgroup barriers
-    order LDS only and omit ``s_wait_storecnt 0x0``. Call this immediately before a
-    GPU-scope release atomic so every wave's prior ``cache_modifier=".cg"`` stores reach L2
-    before the CTA barrier precedes the atomic. No-op on CUDA, where PTX ``bar.sync`` +
-    ``atom.global.gpu.acq_rel`` is cumulative.
-    """
-    if accelerator_backend == "hip":
-        tl.inline_asm_elementwise(
-            asm="s_wait_storecnt 0x0;",
-            constraints="=v",
-            args=[],
-            dtype=tl.int32,
-            is_pure=False,
-            pack=1,
-        )
-
-
 @gl_core.builtin
 def _gl_gdc_wait(_semantic=None):
     assert _semantic is not None
@@ -166,5 +145,4 @@ __all__ = [
     "round_to_int8",
     "splitk_tile_bounds",
     "swizzle_grouped_pid",
-    "wait_global_stores",
 ]

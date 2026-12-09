@@ -29,16 +29,14 @@ from .triton import (
     _build_sparse_block_union_kernel,
     _live_tail_attn_kernel,
     _prep_query_int8_kernel,
+    _quantize_convrot_groups_kernel,
+    _quantize_convrot_stride64_kernel,
     _rht_uncentered_pack_kernel,
     _split_kv_reduce_stage1_kernel,
     _split_kv_reduce_unrotate_kernel,
     get_v1_l11_codebook_h2,
     scale_mult_for_bpw,
 )
-
-_FUSED_SMALL_TAIL_MAX_CAP_M1 = 64
-_FUSED_SMALL_TAIL_MAX_CAP_MULTI_Q = 16
-_FUSED_SMALL_TAIL_MAX_SEQ_Q = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +422,62 @@ def _alloc_sparse_tail_mask(
     return tail_mask_buf, tm_sb, tm_sh, tm_sq, mask_words, mask_words * batch * tm_q * tm_h
 
 
+def _launch_parallel_convrot_quantize(
+    *,
+    rot_buf: torch.Tensor,
+    grp_amax: torch.Tensor,
+    convrot_input_scale: torch.Tensor | None,
+    final_out: torch.Tensor,
+    final_qscale: torch.Tensor,
+    total_tokens: int,
+    q_heads: int,
+    head_dim: int,
+    needs_stride64: bool,
+    target: AcceleratorTarget,
+) -> None:
+    """Launch lightweight NVIDIA ConvRot INT8 quantization after parallel per-head H4 reduce."""
+    pdl = target.supports_pdl
+    pdl_launch: dict[str, object] = {"launch_pdl": True} if pdl else {}
+    with device_context(rot_buf.device):
+        if needs_stride64:
+            static_scale_arg = (
+                convrot_input_scale if convrot_input_scale is not None else final_qscale
+            )
+            num_groups = q_heads // 2
+            num_groups_pad = triton.next_power_of_2(num_groups)
+            _quantize_convrot_stride64_kernel[(total_tokens,)](
+                rot_buf,
+                static_scale_arg,
+                final_out,
+                final_qscale,
+                num_groups,
+                NUM_GROUPS_PAD=num_groups_pad,
+                HAS_STATIC_SCALE=convrot_input_scale is not None,
+                ACCEL_BACKEND=target.backend,
+                PDL_WAIT=pdl,
+                PDL_LAUNCH_DEPENDENTS=pdl,
+                PDL_MAX_GRID_X=8,
+                num_warps=min(8, max(2, num_groups_pad // 2)),
+                **pdl_launch,
+            )
+            return
+        _quantize_convrot_groups_kernel[(total_tokens * q_heads,)](
+            rot_buf,
+            grp_amax,
+            final_out,
+            final_qscale,
+            q_heads,
+            NUM_HEADS_PAD=triton.next_power_of_2(q_heads),
+            D=head_dim,
+            ACCEL_BACKEND=target.backend,
+            PDL_WAIT=pdl,
+            PDL_LAUNCH_DEPENDENTS=pdl,
+            PDL_MAX_GRID_X=8 * q_heads,
+            num_warps=1,
+            **pdl_launch,
+        )
+
+
 def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
@@ -487,14 +541,6 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
     has_tail = (
         tail_key is not None and tail_value is not None and tail_len is not None and tail_cap > 0
     )
-    use_fused_small_tail = has_tail and (
-        (seq_q == 1 and tail_cap <= _FUSED_SMALL_TAIL_MAX_CAP_M1)
-        or (
-            1 < seq_q <= _FUSED_SMALL_TAIL_MAX_SEQ_Q
-            and tail_cap <= _FUSED_SMALL_TAIL_MAX_CAP_MULTI_Q
-        )
-    )
-    launch_separate_tail = has_tail and (not use_fused_small_tail)
     has_sinks = sinks is not None
 
     if not has_frozen and not has_tail:
@@ -568,6 +614,9 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
 
     plan = planner(dev, head_dim, m_real_frozen, m_real_tail)
     target = AcceleratorTarget.from_device(dev)
+    max_fused_tail_cap = 64 if (target.is_amd_hip and seq_q == 1) else 16
+    use_fused_small_tail = has_tail and (seq_q <= 8) and (tail_cap <= max_fused_tail_cap)
+    launch_separate_tail = has_tail and (not use_fused_small_tail)
 
     m_pad = 1
     m_out = 1
@@ -578,6 +627,8 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
     out_rot = final_out
     lse = final_lse
     use_decode_pdl = False
+    needs_stage1 = False
+    decode_pdl_to_reduce = False
 
     dummy_i32 = (
         num_blocks if num_blocks is not None else (num_pages if num_pages is not None else tail_len)
@@ -633,11 +684,13 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             (convrot_group_size <= head_dim) or (in_features <= 4096)
         )
         needs_stride64 = use_fused_convrot and (convrot_group_size == 256) and (head_dim == 128)
-        needs_done_cnt = use_fused_convrot and (needs_stride64 or (convrot_input_scale is None))
-        zero_done_in_prep = needs_done_cnt and (has_frozen or use_sparse_tail_mask)
+        needs_rot_buf = use_fused_convrot and ((convrot_input_scale is None) or needs_stride64)
+        use_last_cta_quant = needs_rot_buf and target.is_amd_hip
+        use_parallel_quant = needs_rot_buf and (not target.is_amd_hip)
+        zero_done_in_prep = use_last_cta_quant and (has_frozen or use_sparse_tail_mask)
         if zero_done_in_prep:
             done_cnt = torch.empty((total_tokens,), dtype=torch.int32, device=dev)
-        elif needs_done_cnt:
+        elif use_last_cta_quant:
             done_cnt = torch.zeros((total_tokens,), dtype=torch.int32, device=dev)
         else:
             done_cnt = dummy_i32
@@ -778,6 +831,10 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             use_decode_pdl = (
                 plan.supports_decode_pdl and (not use_sparse_union) and (not needs_fallback)
             )
+            needs_stage1 = eff_split_k > 64 and total_rows <= plan.reduce_stage1_max_rows
+            decode_pdl_to_reduce = (
+                use_decode_pdl and (not launch_separate_tail) and (not needs_stage1)
+            )
             _launch_prep_and_tail(
                 query, q_int8, q_scale, batch * h_eff_frozen * m_pad, use_decode_pdl
             )
@@ -836,7 +893,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 pdl_frozen_kwargs: dict[str, object] = (
                     {
                         "PDL_WAIT": True,
-                        "PDL_LAUNCH_DEPENDENTS": launch_separate_tail,
+                        "PDL_LAUNCH_DEPENDENTS": launch_separate_tail or decode_pdl_to_reduce,
                         "launch_pdl": True,
                     }
                     if (use_decode_pdl and not is_fb)
@@ -1003,10 +1060,8 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
         reduce_m_out = m_out
         reduce_split_k = eff_split_k
         reduce_frozen_flat = False
-        needs_stage1 = has_frozen and (
-            eff_split_k > 64 and total_rows <= plan.reduce_stage1_max_rows
-        )
         stage1_pdl = needs_stage1 and pdl_epilogue
+        reduce_pdl_wait = stage1_pdl or decode_pdl_to_reduce
         if needs_stage1:
             stage1_chunk_s = 32
             num_chunks = triton.cdiv(eff_split_k, stage1_chunk_s)
@@ -1080,24 +1135,21 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             has_frozen,
             reduce_split_k,
             block_s32_warps=plan.reduce_block_s32_warps,
-            use_fused_convrot=use_fused_convrot,
+            use_fused_convrot=use_last_cta_quant,
         )
-        if use_fused_convrot:
-            reduce_dst = final_out
-        elif is_convrot:
-            reduce_dst = torch.empty(
-                (batch, seq_q, q_heads, head_dim), dtype=query.dtype, device=dev
-            )
-        else:
-            reduce_dst = final_out
+        reduce_dst = (
+            torch.empty((batch, seq_q, q_heads, head_dim), dtype=query.dtype, device=dev)
+            if (is_convrot and not use_fused_convrot)
+            else final_out
+        )
         rot_buf = (
             torch.empty((total_rows, head_dim), dtype=torch.float32, device=dev)
-            if needs_done_cnt
+            if needs_rot_buf
             else final_qscale
         )
         grp_amax = (
             torch.empty((total_tokens, q_heads), dtype=torch.float32, device=dev)
-            if (needs_done_cnt and (not needs_stride64))
+            if (needs_rot_buf and (not needs_stride64))
             else final_qscale
         )
         static_scale_arg = convrot_input_scale if convrot_input_scale is not None else final_qscale
@@ -1144,18 +1196,32 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             CONVROT_H4_GROUPS=min(convrot_group_size, head_dim) if use_fused_convrot else 0,
             NEEDS_STRIDE64=needs_stride64,
             HAS_STATIC_SCALE=use_fused_convrot and (convrot_input_scale is not None),
-            NUM_HEADS_PAD=triton.next_power_of_2(q_heads) if use_fused_convrot else 1,
+            USE_LAST_CTA_QUANT=use_last_cta_quant,
+            NUM_HEADS_PAD=triton.next_power_of_2(q_heads) if use_last_cta_quant else 1,
             ACCEL_BACKEND=target.backend,
             RECIP_SCALE=target.is_amd_hip,
-            PDL_WAIT=stage1_pdl,
+            PDL_WAIT=reduce_pdl_wait,
             PDL_LAUNCH_DEPENDENTS=use_fused_convrot and pdl_epilogue,
             PDL_MAX_GRID_X=8 * q_heads if use_fused_convrot else 0,
             num_warps=reduce_num_warps,
             **fused_tail_kwargs,
             **lds_only_fence_options(target.is_amd_hip),
-            **({"launch_pdl": True} if stage1_pdl else {}),
+            **({"launch_pdl": True} if reduce_pdl_wait else {}),
         )
-        if is_convrot and (not use_fused_convrot):
+        if use_parallel_quant:
+            _launch_parallel_convrot_quantize(
+                rot_buf=rot_buf,
+                grp_amax=grp_amax,
+                convrot_input_scale=convrot_input_scale,
+                final_out=final_out,
+                final_qscale=final_qscale,
+                total_tokens=total_tokens,
+                q_heads=q_heads,
+                head_dim=head_dim,
+                needs_stride64=needs_stride64,
+                target=target,
+            )
+        elif is_convrot and (not use_fused_convrot):
             rotate_quantize_input(
                 reduce_dst.reshape(total_tokens, in_features),
                 final_out.reshape(total_tokens, in_features),

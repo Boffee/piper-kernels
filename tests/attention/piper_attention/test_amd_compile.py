@@ -743,6 +743,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
                     "CONVROT_H4_GROUPS": 0,
                     "NEEDS_STRIDE64": False,
                     "HAS_STATIC_SCALE": False,
+                    "USE_LAST_CTA_QUANT": False,
                     "NUM_HEADS_PAD": 1,
                     "ACCEL_BACKEND": "hip",
                     "RECIP_SCALE": True,
@@ -868,6 +869,7 @@ def _compile_reduce_convrot_amd(
     has_frozen: bool = True,
 ):
     needs_stride64 = (group_size == 256) and (head_dim == 128)
+    use_last_cta_quant = (not static_scale) or needs_stride64
     convrot_sig = {**_TRELLIS_REDUCE_AMD_SIG, "final_out_ptr": "*i8"}
     return triton.compile(
         ASTSource(
@@ -891,6 +893,7 @@ def _compile_reduce_convrot_amd(
                 "CONVROT_H4_GROUPS": min(group_size, head_dim),
                 "NEEDS_STRIDE64": needs_stride64,
                 "HAS_STATIC_SCALE": static_scale,
+                "USE_LAST_CTA_QUANT": use_last_cta_quant,
                 "NUM_HEADS_PAD": num_heads_pad,
                 "ACCEL_BACKEND": "hip",
                 "RECIP_SCALE": True,
@@ -947,6 +950,7 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation() -> None:
                     "CONVROT_H4_GROUPS": 0,
                     "NEEDS_STRIDE64": False,
                     "HAS_STATIC_SCALE": False,
+                    "USE_LAST_CTA_QUANT": False,
                     "NUM_HEADS_PAD": 1,
                     "ACCEL_BACKEND": "hip",
                     "RECIP_SCALE": True,

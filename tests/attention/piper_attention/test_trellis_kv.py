@@ -5000,10 +5000,11 @@ def test_trellis_fused_small_live_tail_dispatch_and_tail_only(head_dim: int) -> 
         group_size=256,
     )
 
+    is_amd = rdna4_available()
     with torch.inference_mode():
         for seq_q, tail_cap, expect_fused in (
             (1, 16, True),
-            (1, 64, True),
+            (1, 64, is_amd),
             (4, 16, True),
             (4, 64, False),
             (1, 128, False),
@@ -5114,6 +5115,7 @@ def test_trellis_fused_small_live_tail_sparse_and_window_parity(head_dim: int) -
 
     with torch.inference_mode():
         # Non-contiguous strides, fp16/bf16, tail_len clamp, sliding windows, sparse tail mask.
+        # Cap=16 exercises fused small tail on both NVIDIA & AMD; cap=64 also tests AMD's M=1 cap.
         bi_ph = torch.tensor(
             [
                 [[0, 2, 32, 34, 35], [1, 3, 32, 35, 36]],
@@ -5123,59 +5125,90 @@ def test_trellis_fused_small_live_tail_sparse_and_window_parity(head_dim: int) -
             device=dev,
         )
         nb_ph = torch.tensor([5, 5], dtype=torch.int32, device=dev)
+        is_amd = rdna4_available()
         for dtype in (torch.bfloat16, torch.float16):
             q_nc = (
                 torch.randn((batch, 2, 1, q_heads, head_dim), dtype=dtype, device=dev)[:, 1] * 0.4
             )
-            tk_nc = (
-                torch.randn((batch, 64, 2, kv_heads, head_dim), dtype=dtype, device=dev)[:, :, 1]
-                * 0.3
-            )
-            tv_nc = (
-                torch.randn((batch, 64, 2, kv_heads, head_dim), dtype=dtype, device=dev)[:, :, 1]
-                * 0.3
-            )
-            tk_nc[:, 4:8] = 20.0
-            tv_nc[:, 4:8] = -40.0
-            for tl_vals, w_left, w_right, causal in (
-                ([0, 99], None, None, True),
-                ([1, 3], None, None, True),
-                ([27, 63], 12, 0, False),
-                ([19, 41], 1 << 40, None, True),
+            for cap_nc, cases_nc in (
+                (
+                    16,
+                    (
+                        ([0, 99], None, None, True),
+                        ([1, 3], None, None, True),
+                        ([11, 15], 8, 0, False),
+                        ([9, 13], 1 << 40, None, True),
+                    ),
+                ),
+                (
+                    64,
+                    (
+                        ([27, 63], 12, 0, False),
+                        ([19, 41], 1 << 40, None, True),
+                    ),
+                ),
             ):
-                tl_cur = torch.tensor(tl_vals, dtype=torch.int32, device=dev)
-                out_s, lse_s = trellis_attention_decode(
-                    q_nc,
-                    pool,
-                    pt,
-                    np_t,
-                    block_indices=bi_ph,
-                    num_blocks=nb_ph,
-                    tail_key=tk_nc,
-                    tail_value=tv_nc,
-                    tail_len=tl_cur,
-                    sinks=sinks,
-                    is_causal=causal,
-                    window_left=w_left,
-                    window_right=w_right,
-                    return_lse=True,
+                tk_nc = (
+                    torch.randn((batch, cap_nc, 2, kv_heads, head_dim), dtype=dtype, device=dev)[
+                        :, :, 1
+                    ]
+                    * 0.3
                 )
-                ref_s, rlse_s = trellis_kv_attention_reference(
-                    q_nc,
-                    pool,
-                    pt,
-                    np_t,
-                    block_indices=bi_ph,
-                    num_blocks=nb_ph,
-                    tail_key=tk_nc,
-                    tail_value=tv_nc,
-                    tail_len=tl_cur,
-                    sinks=sinks,
-                    is_causal=causal,
-                    window_left=w_left,
-                    window_right=w_right,
+                tv_nc = (
+                    torch.randn((batch, cap_nc, 2, kv_heads, head_dim), dtype=dtype, device=dev)[
+                        :, :, 1
+                    ]
+                    * 0.3
                 )
-                _assert_sparse_parity(out_s, lse_s, ref_s, rlse_s)
+                tk_nc[:, 4:8] = 20.0
+                tv_nc[:, 4:8] = -40.0
+                for tl_vals, w_left, w_right, causal in cases_nc:
+                    tl_cur = torch.tensor(tl_vals, dtype=torch.int32, device=dev)
+
+                    def _call_nc(
+                        q_t: torch.Tensor = q_nc,
+                        tk_t: torch.Tensor = tk_nc,
+                        tv_t: torch.Tensor = tv_nc,
+                        tl_t: torch.Tensor = tl_cur,
+                        c_flag: bool = causal,
+                        wl: int | None = w_left,
+                        wr: int | None = w_right,
+                    ) -> object:
+                        return trellis_attention_decode(
+                            q_t,
+                            pool,
+                            pt,
+                            np_t,
+                            block_indices=bi_ph,
+                            num_blocks=nb_ph,
+                            tail_key=tk_t,
+                            tail_value=tv_t,
+                            tail_len=tl_t,
+                            sinks=sinks,
+                            is_causal=c_flag,
+                            window_left=wl,
+                            window_right=wr,
+                            return_lse=True,
+                        )
+
+                    (out_s, lse_s), launches_s = _record_triton_launches(_call_nc)  # type: ignore[misc]
+                    assert ("_live_tail_attn_kernel" not in launches_s) == (cap_nc <= 16 or is_amd)
+                    ref_s, rlse_s = trellis_kv_attention_reference(
+                        q_nc,
+                        pool,
+                        pt,
+                        np_t,
+                        block_indices=bi_ph,
+                        num_blocks=nb_ph,
+                        tail_key=tk_nc,
+                        tail_value=tv_nc,
+                        tail_len=tl_cur,
+                        sinks=sinks,
+                        is_causal=causal,
+                        window_left=w_left,
+                        window_right=w_right,
+                    )
+                    _assert_sparse_parity(out_s, lse_s, ref_s, rlse_s)
 
         # MTP-4 per-query + per-head sparse fused small tail (seq_q=4, tail_cap=16) + ConvRot.
         q4 = torch.randn((batch, 4, q_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
@@ -5429,14 +5462,21 @@ def test_trellis_unified_convrot_lockfree_edges_and_graph_stress() -> None:  # n
             )
             assert isinstance(prep, PreparedActivation)
             assert "_live_tail_attn_kernel" not in launches
-            assert launches[-1] == "_split_kv_reduce_unrotate_kernel"
+            needs_s64 = (group_size == 256) and (head_dim == 128)
+            expected_epilogue = ["_split_kv_reduce_unrotate_kernel"]
+            if not (rdna4_available() or (use_static and (not needs_s64))):
+                expected_epilogue.append(
+                    "_quantize_convrot_stride64_kernel"
+                    if needs_s64
+                    else "_quantize_convrot_groups_kernel"
+                )
+            assert launches[-len(expected_epilogue) :] == expected_epilogue
             if has_frozen:
-                assert len(launches) == 3
+                assert len(launches) == 2 + len(expected_epilogue)
                 assert launches[0] == "_prep_query_int8_kernel"
-            elif sparse_tail:
-                assert launches == ["_prep_query_int8_kernel", "_split_kv_reduce_unrotate_kernel"]
             else:
-                assert launches == ["_split_kv_reduce_unrotate_kernel"]
+                prefix = ["_prep_query_int8_kernel"] if sparse_tail else []
+                assert launches == prefix + expected_epilogue
 
             ref, rlse = trellis_kv_attention_reference(
                 q,
