@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -12,9 +13,9 @@ from typing import Any
 import torch
 import triton
 
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._triton.warp32 import warp32_launch_config
 from piper_kernels.weights._convrot.int8.triton import rotate_quantize_input
 
 from ._overlap import _SymInt
@@ -28,11 +29,8 @@ from .triton import (
     _build_sparse_block_union_kernel,
     _live_tail_attn_kernel,
     _prep_query_int8_kernel,
-    _quantize_convrot_groups_kernel,
-    _quantize_convrot_stride64_kernel,
     _rht_uncentered_pack_kernel,
     _split_kv_reduce_stage1_kernel,
-    _split_kv_reduce_unrotate_convrot_kernel,
     _split_kv_reduce_unrotate_kernel,
     get_v1_l11_codebook_h2,
     scale_mult_for_bpw,
@@ -107,15 +105,16 @@ def _select_reduce_config(
     eff_split_k: int,
     *,
     block_s32_warps: int,
+    use_fused_convrot: bool = False,
 ) -> tuple[int, int]:
     """Select ``(BLOCK_S, num_warps)`` for ``_split_kv_reduce_unrotate_kernel``."""
     if (not has_frozen) or eff_split_k <= 4:
-        return 4, 1
+        return 4, 4 if use_fused_convrot else 1
     if eff_split_k > 16:
         return 32, block_s32_warps
     if eff_split_k > 8:
-        return 16, 4
-    return 8, 2
+        return 16, block_s32_warps
+    return 8, 4 if use_fused_convrot else 2
 
 
 EncoderPlanner = Callable[[torch.device, int], EncoderPlan]
@@ -425,62 +424,6 @@ def _alloc_sparse_tail_mask(
     return tail_mask_buf, tm_sb, tm_sh, tm_sq, mask_words, mask_words * batch * tm_q * tm_h
 
 
-def _launch_parallel_convrot_quantize(
-    *,
-    rot_buf: torch.Tensor,
-    grp_amax: torch.Tensor,
-    convrot_input_scale: torch.Tensor | None,
-    final_out: torch.Tensor,
-    final_qscale: torch.Tensor,
-    total_tokens: int,
-    q_heads: int,
-    head_dim: int,
-    needs_stride64: bool,
-    target: AcceleratorTarget,
-) -> None:
-    """Launch lightweight NVIDIA ConvRot INT8 quantization after parallel per-head H4 reduce."""
-    pdl = target.supports_pdl
-    pdl_launch: dict[str, object] = {"launch_pdl": True} if pdl else {}
-    static_scale_arg = convrot_input_scale if convrot_input_scale is not None else final_qscale
-    with device_context(rot_buf.device):
-        if needs_stride64:
-            num_groups = q_heads // 2
-            num_groups_pad = triton.next_power_of_2(num_groups)
-            _quantize_convrot_stride64_kernel[(total_tokens,)](
-                rot_buf,
-                static_scale_arg,
-                final_out,
-                final_qscale,
-                num_groups,
-                NUM_GROUPS_PAD=num_groups_pad,
-                HAS_STATIC_SCALE=convrot_input_scale is not None,
-                ACCEL_BACKEND=target.backend,
-                PDL_WAIT=pdl,
-                PDL_LAUNCH_DEPENDENTS=pdl,
-                PDL_MAX_GRID_X=8,
-                num_warps=min(8, max(2, num_groups_pad // 2)),
-                **pdl_launch,
-            )
-            return
-        _quantize_convrot_groups_kernel[(total_tokens * q_heads,)](
-            rot_buf,
-            grp_amax,
-            static_scale_arg,
-            final_out,
-            final_qscale,
-            q_heads,
-            NUM_HEADS_PAD=triton.next_power_of_2(q_heads),
-            D=head_dim,
-            HAS_STATIC_SCALE=convrot_input_scale is not None,
-            ACCEL_BACKEND=target.backend,
-            PDL_WAIT=pdl,
-            PDL_LAUNCH_DEPENDENTS=pdl,
-            PDL_MAX_GRID_X=8 * q_heads,
-            num_warps=1,
-            **pdl_launch,
-        )
-
-
 def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
@@ -684,6 +627,21 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
             else (dummy_i32, 0, 0, 0, 0, 0)
         )
 
+        total_tokens = batch * seq_q
+        total_rows = total_tokens * q_heads
+        use_fused_convrot = is_convrot and (
+            (convrot_group_size <= head_dim) or (in_features <= 4096)
+        )
+        needs_stride64 = use_fused_convrot and (convrot_group_size == 256) and (head_dim == 128)
+        needs_done_cnt = use_fused_convrot and (needs_stride64 or (convrot_input_scale is None))
+        zero_done_in_prep = needs_done_cnt and (has_frozen or use_sparse_tail_mask)
+        if zero_done_in_prep:
+            done_cnt = torch.empty((total_tokens,), dtype=torch.int32, device=dev)
+        elif needs_done_cnt:
+            done_cnt = torch.zeros((total_tokens,), dtype=torch.int32, device=dev)
+        else:
+            done_cnt = dummy_i32
+
         def _launch_prep_and_tail(
             q_in: torch.Tensor,
             qi8: torch.Tensor,
@@ -729,6 +687,9 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 SPARSE_PER_HEAD=tail_mask_per_head,
                 SPARSE_PER_QUERY=tail_mask_per_query,
                 BLKS4_PER_PAGE=blks4_per_page,
+                done_cnt_ptr=done_cnt,
+                total_tokens=total_tokens,
+                ZERO_DONE_CNT=zero_done_in_prep,
                 num_warps=1,
             )
 
@@ -1035,14 +996,6 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
         gate_sd = _stride_if(attn_gate, 3, not gate_is_scalar)
         gate_contig_d = gate_is_scalar or (gate_sd == 1)
 
-        total_tokens = batch * seq_q
-        total_rows = total_tokens * q_heads
-        use_amd_single_cta_convrot = is_convrot and target.is_amd_hip and (in_features <= 4096)
-        use_parallel_convrot = (
-            is_convrot
-            and (not target.is_amd_hip)
-            and ((convrot_group_size <= head_dim) or (in_features <= 4096))
-        )
         pdl_epilogue = target.supports_pdl
 
         reduce_out_rot = out_rot
@@ -1051,13 +1004,11 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
         reduce_split_k = eff_split_k
         reduce_frozen_flat = False
         needs_stage1 = has_frozen and (
-            (eff_split_k >= 32 and total_tokens <= 4)
-            if use_amd_single_cta_convrot
-            else (eff_split_k > 64 and total_rows <= plan.reduce_stage1_max_rows)
+            eff_split_k > 64 and total_rows <= plan.reduce_stage1_max_rows
         )
-        stage1_pdl = needs_stage1 and pdl_epilogue and (not use_amd_single_cta_convrot)
+        stage1_pdl = needs_stage1 and pdl_epilogue
         if needs_stage1:
-            stage1_chunk_s = 16 if use_amd_single_cta_convrot else 32
+            stage1_chunk_s = 32
             num_chunks = triton.cdiv(eff_split_k, stage1_chunk_s)
             mid_out = torch.empty(
                 (total_rows, num_chunks, head_dim), dtype=torch.float32, device=dev
@@ -1114,7 +1065,7 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 "tm_sh": tm_sh,
                 "tm_sq": tm_sq,
                 "tail_cap": tail_cap,
-                "sm_scale": scale,
+                "sm_scale_log2": scale * math.log2(math.e),
                 "tail_left": tail_left,
                 "tail_right": tail_right,
                 "FUSED_TAIL": True,
@@ -1125,155 +1076,94 @@ def run_trellis_kv_attention_driver(  # noqa: PLR0912, PLR0913, PLR0915
                 "SPARSE_PER_QUERY": tail_mask_per_query,
             }
 
-        if use_amd_single_cta_convrot:
-            block_elems = max(256, triton.next_power_of_2(in_features))
-            _, fused_warps, fused_grid_x, fused_opts = warp32_launch_config(
-                target,
-                total_tokens,
-                block_elems,
-                convrot_group_size,
-                default_num_warps=block_elems // 256,
-            )
-            static_scale_arg = (
-                convrot_input_scale if convrot_input_scale is not None else final_qscale
-            )
-            _split_kv_reduce_unrotate_convrot_kernel[(fused_grid_x,)](
-                reduce_out_rot,
-                reduce_lse,
-                tail_out,
-                tail_lse,
-                sinks_arg,
-                gate_arg,
-                static_scale_arg,
-                final_out,
-                final_qscale,
-                final_lse,
-                sinks_stride,
-                gate_sb,
-                gate_sq,
-                gate_sh,
-                gate_sd,
-                total_tokens,
-                q_heads,
-                kv_heads,
-                seq_q,
-                reduce_m_out,
-                reduce_split_k,
-                m_pad_tail,
-                tail_split_k,
-                GQA=gqa,
-                PACK_GQA=pack_gqa_tail,
-                D=head_dim,
-                N_THREADS=fused_warps * 32,
-                GROUP_SIZE=convrot_group_size,
-                HAS_FROZEN=has_frozen,
-                HAS_TAIL=has_tail,
-                HAS_SINKS=has_sinks,
-                HAS_GATE=has_gate,
-                GATE_IS_SCALAR=gate_is_scalar,
-                GATE_CONTIG_D=gate_contig_d,
-                HAS_STATIC_SCALE=convrot_input_scale is not None,
-                FROZEN_PER_QUERY=use_per_query_frozen,
-                M_PAD_PER_Q=m_out_per_q,
-                FROZEN_GROUP_Q=frozen_group_q,
-                FROZEN_FLAT=reduce_frozen_flat,
-                ACCEL_BACKEND=target.backend,
-                RECIP_SCALE=target.is_amd_hip,
-                PDL_LAUNCH_DEPENDENTS=target.supports_pdl,
-                num_warps=fused_warps,
-                **fused_tail_kwargs,
-                **fused_opts,
+        reduce_block_s, reduce_num_warps = _select_reduce_config(
+            has_frozen,
+            reduce_split_k,
+            block_s32_warps=plan.reduce_block_s32_warps,
+            use_fused_convrot=use_fused_convrot,
+        )
+        if use_fused_convrot:
+            reduce_dst = final_out
+        elif is_convrot:
+            reduce_dst = torch.empty(
+                (batch, seq_q, q_heads, head_dim), dtype=query.dtype, device=dev
             )
         else:
-            reduce_block_s, reduce_num_warps = _select_reduce_config(
-                has_frozen, reduce_split_k, block_s32_warps=plan.reduce_block_s32_warps
+            reduce_dst = final_out
+        rot_buf = (
+            torch.empty((total_rows, head_dim), dtype=torch.float32, device=dev)
+            if needs_done_cnt
+            else final_qscale
+        )
+        grp_amax = (
+            torch.empty((total_tokens, q_heads), dtype=torch.float32, device=dev)
+            if (needs_done_cnt and (not needs_stride64))
+            else final_qscale
+        )
+        static_scale_arg = convrot_input_scale if convrot_input_scale is not None else final_qscale
+        _split_kv_reduce_unrotate_kernel[(total_rows,)](
+            reduce_out_rot,
+            reduce_lse,
+            tail_out,
+            tail_lse,
+            sinks_arg,
+            reduce_dst,
+            final_lse,
+            sinks_stride,
+            q_heads,
+            kv_heads,
+            seq_q,
+            reduce_m_out,
+            reduce_split_k,
+            m_pad_tail,
+            tail_split_k,
+            GQA=gqa,
+            PACK_GQA=pack_gqa_tail,
+            D=head_dim,
+            HAS_FROZEN=has_frozen,
+            HAS_TAIL=has_tail,
+            HAS_SINKS=has_sinks,
+            BLOCK_S=reduce_block_s,
+            FROZEN_PER_QUERY=use_per_query_frozen,
+            M_PAD_PER_Q=m_out_per_q,
+            FROZEN_GROUP_Q=frozen_group_q,
+            FROZEN_FLAT=reduce_frozen_flat,
+            gate_ptr=gate_arg,
+            gate_sb=gate_sb,
+            gate_sq=gate_sq,
+            gate_sh=gate_sh,
+            gate_sd=gate_sd,
+            HAS_GATE=has_gate,
+            GATE_IS_SCALAR=gate_is_scalar,
+            GATE_CONTIG_D=gate_contig_d,
+            rot_buf_ptr=rot_buf,
+            grp_amax_ptr=grp_amax,
+            done_cnt_ptr=done_cnt,
+            static_scale_ptr=static_scale_arg,
+            scale_ptr=final_qscale,
+            CONVROT_H4_GROUPS=min(convrot_group_size, head_dim) if use_fused_convrot else 0,
+            NEEDS_STRIDE64=needs_stride64,
+            HAS_STATIC_SCALE=use_fused_convrot and (convrot_input_scale is not None),
+            NUM_HEADS_PAD=triton.next_power_of_2(q_heads) if use_fused_convrot else 1,
+            ACCEL_BACKEND=target.backend,
+            RECIP_SCALE=target.is_amd_hip,
+            PDL_WAIT=stage1_pdl,
+            PDL_LAUNCH_DEPENDENTS=use_fused_convrot and pdl_epilogue,
+            PDL_MAX_GRID_X=8 * q_heads if use_fused_convrot else 0,
+            num_warps=reduce_num_warps,
+            **fused_tail_kwargs,
+            **lds_only_fence_options(target.is_amd_hip),
+            **({"launch_pdl": True} if stage1_pdl else {}),
+        )
+        if is_convrot and (not use_fused_convrot):
+            rotate_quantize_input(
+                reduce_dst.reshape(total_tokens, in_features),
+                final_out.reshape(total_tokens, in_features),
+                final_qscale.reshape(total_tokens),
+                convrot_group_size,
+                input_scale=convrot_input_scale,
+                target=target,
             )
-            needs_stride64 = (
-                use_parallel_convrot and (convrot_group_size == 256) and (head_dim == 128)
-            )
-            write_amax = (
-                use_parallel_convrot and (not needs_stride64) and (convrot_input_scale is None)
-            )
-            if use_parallel_convrot:
-                reduce_dst = torch.empty((total_rows, head_dim), dtype=torch.float32, device=dev)
-            elif is_convrot:
-                reduce_dst = torch.empty(
-                    (batch, seq_q, q_heads, head_dim), dtype=query.dtype, device=dev
-                )
-            else:
-                reduce_dst = final_out
-            grp_amax = (
-                torch.empty((total_tokens, q_heads), dtype=torch.float32, device=dev)
-                if write_amax
-                else final_qscale
-            )
-            _split_kv_reduce_unrotate_kernel[(total_rows,)](
-                reduce_out_rot,
-                reduce_lse,
-                tail_out,
-                tail_lse,
-                sinks_arg,
-                reduce_dst,
-                final_lse,
-                sinks_stride,
-                q_heads,
-                kv_heads,
-                seq_q,
-                reduce_m_out,
-                reduce_split_k,
-                m_pad_tail,
-                tail_split_k,
-                GQA=gqa,
-                PACK_GQA=pack_gqa_tail,
-                D=head_dim,
-                HAS_FROZEN=has_frozen,
-                HAS_TAIL=has_tail,
-                HAS_SINKS=has_sinks,
-                BLOCK_S=reduce_block_s,
-                FROZEN_PER_QUERY=use_per_query_frozen,
-                M_PAD_PER_Q=m_out_per_q,
-                FROZEN_GROUP_Q=frozen_group_q,
-                FROZEN_FLAT=reduce_frozen_flat,
-                gate_ptr=gate_arg,
-                gate_sb=gate_sb,
-                gate_sq=gate_sq,
-                gate_sh=gate_sh,
-                gate_sd=gate_sd,
-                HAS_GATE=has_gate,
-                GATE_IS_SCALAR=gate_is_scalar,
-                GATE_CONTIG_D=gate_contig_d,
-                grp_amax_ptr=grp_amax,
-                CONVROT_H4_GROUPS=min(convrot_group_size, head_dim) if use_parallel_convrot else 0,
-                WRITE_AMAX=write_amax,
-                PDL_WAIT=stage1_pdl,
-                PDL_LAUNCH_DEPENDENTS=use_parallel_convrot and pdl_epilogue,
-                PDL_MAX_GRID_X=8 * q_heads if use_parallel_convrot else 0,
-                num_warps=reduce_num_warps,
-                **fused_tail_kwargs,
-                **({"launch_pdl": True} if stage1_pdl else {}),
-            )
-            if use_parallel_convrot:
-                _launch_parallel_convrot_quantize(
-                    rot_buf=reduce_dst,
-                    grp_amax=grp_amax,
-                    convrot_input_scale=convrot_input_scale,
-                    final_out=final_out,
-                    final_qscale=final_qscale,
-                    total_tokens=total_tokens,
-                    q_heads=q_heads,
-                    head_dim=head_dim,
-                    needs_stride64=needs_stride64,
-                    target=target,
-                )
-            elif is_convrot:
-                rotate_quantize_input(
-                    reduce_dst.reshape(total_tokens, in_features),
-                    final_out.reshape(total_tokens, in_features),
-                    final_qscale.reshape(total_tokens),
-                    convrot_group_size,
-                    input_scale=convrot_input_scale,
-                    target=target,
-                )
 
     return final_out, final_lse, final_qscale
 

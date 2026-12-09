@@ -5330,3 +5330,242 @@ def test_trellis_fused_small_live_tail_compile_and_graph(head_dim: int) -> None:
                 atol=1.2e-1,
                 rtol=1.2e-1,
             )
+
+
+@pytest.mark.gpu
+@_REQUIRE_TRELLIS_KV_GPU
+def test_trellis_unified_convrot_lockfree_edges_and_graph_stress() -> None:  # noqa: PLR0915
+    """Verify unified single-kernel ConvRot reduce across edge shapes and 100 graph replays."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9940)
+
+    with torch.inference_mode():
+        # 1. Edge cases: Hq=1, Hq=32 D=128 stride-64 (4096 feats), D=128 gs=64, static scale
+        #    (zero-atomic fast path for D=256 & static stride-64 for D=128), and tail-only pools.
+        for head_dim, kv_heads, q_heads, group_size, use_static, has_frozen, sparse_tail in (
+            (256, 2, 16, 256, False, True, False),
+            (256, 2, 16, 256, True, True, False),
+            (256, 1, 1, 256, False, True, False),
+            (256, 1, 1, 256, True, True, False),
+            (128, 2, 16, 256, False, True, False),
+            (128, 2, 16, 256, True, True, False),
+            (128, 2, 16, 64, False, True, False),
+            (128, 4, 32, 256, False, True, False),
+            (128, 2, 16, 256, False, False, False),
+            (256, 2, 16, 256, False, False, True),
+        ):
+            batch, seq_q = 2, 1
+            in_feats = q_heads * head_dim
+            num_pages = 4 if has_frozen else 0
+            pool = TrellisKVPagePool.empty(
+                num_pages, kv_heads, head_dim, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
+            )
+            if has_frozen:
+                k_raw, v_raw = _make_structured_kv(
+                    num_pages,
+                    kv_heads,
+                    64,
+                    head_dim,
+                    device=dev,
+                    dtype=torch.bfloat16,
+                    seed=9941 + head_dim + q_heads + group_size,
+                )
+                freeze_trellis_kv_pages_(
+                    k_raw, v_raw, pool, torch.arange(num_pages, dtype=torch.int32, device=dev)
+                )
+                pt: torch.Tensor | None = (
+                    torch.arange(num_pages, dtype=torch.int32, device=dev)
+                    .unsqueeze(0)
+                    .expand(batch, -1)
+                    .contiguous()
+                )
+                np_t = torch.tensor([3, 2], dtype=torch.int32, device=dev)
+            else:
+                pt = None
+                np_t = torch.zeros((batch,), dtype=torch.int32, device=dev)
+
+            q = torch.randn((batch, seq_q, q_heads, head_dim), dtype=torch.bfloat16, device=dev)
+            tk = torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev)
+            tv = torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev)
+            tl_t = torch.tensor([9, 5], dtype=torch.int32, device=dev)
+            gate = torch.randn((batch, seq_q, q_heads, head_dim), dtype=torch.bfloat16, device=dev)
+            bi = (
+                torch.tensor([[0, 2], [1, 3]], dtype=torch.int32, device=dev)
+                if sparse_tail
+                else None
+            )
+            nb = torch.tensor([2, 2], dtype=torch.int32, device=dev) if sparse_tail else None
+
+            w_hp = torch.randn((256, in_feats), dtype=torch.bfloat16, device=dev) * 0.05
+            o_w_dyn = ConvRotInt8Tensor.from_hp(w_hp, group_size=group_size)
+            if use_static:
+                static_scale = torch.tensor(0.05, dtype=torch.float32, device=dev)
+                o_w = ConvRotInt8Tensor.from_quantized(
+                    o_w_dyn.qdata,
+                    o_w_dyn.scale,
+                    group_size=group_size,
+                    logical_dtype=torch.bfloat16,
+                    act_per_tensor_scale=static_scale,
+                )
+            else:
+                o_w = o_w_dyn
+
+            (prep, lse_out), launches = _record_triton_launches(  # type: ignore[misc]
+                lambda: trellis_attention_decode(
+                    q,  # noqa: B023
+                    pool,  # noqa: B023
+                    pt,  # noqa: B023
+                    np_t,  # noqa: B023
+                    block_indices=bi,  # noqa: B023
+                    num_blocks=nb,  # noqa: B023
+                    tail_key=tk,  # noqa: B023
+                    tail_value=tv,  # noqa: B023
+                    tail_len=tl_t,  # noqa: B023
+                    attn_gate=gate,  # noqa: B023
+                    is_causal=True,
+                    return_lse=True,
+                    prepare_for=o_w,  # noqa: B023
+                )
+            )
+            assert isinstance(prep, PreparedActivation)
+            assert "_live_tail_attn_kernel" not in launches
+            assert launches[-1] == "_split_kv_reduce_unrotate_kernel"
+            if has_frozen:
+                assert len(launches) == 3
+                assert launches[0] == "_prep_query_int8_kernel"
+            elif sparse_tail:
+                assert launches == ["_prep_query_int8_kernel", "_split_kv_reduce_unrotate_kernel"]
+            else:
+                assert launches == ["_split_kv_reduce_unrotate_kernel"]
+
+            ref, rlse = trellis_kv_attention_reference(
+                q,
+                pool,
+                pt,
+                np_t,
+                block_indices=bi,
+                num_blocks=nb,
+                tail_key=tk,
+                tail_value=tv,
+                tail_len=tl_t,
+                attn_gate=gate,
+                is_causal=True,
+            )
+            ref_prep = prepare_input(ref.reshape(batch, seq_q, in_feats), o_w)
+            torch.testing.assert_close(lse_out, rlse, atol=3e-2, rtol=3e-2)
+            torch.testing.assert_close(
+                linear(prep, o_w).float(),
+                linear(ref_prep, o_w).float(),
+                atol=1.5e-1,
+                rtol=1.5e-1,
+            )
+
+        # 2. Lock-free multi-replay HIP/CUDA Graph stress test (100 replays, D=256 & D=128 s64).
+        for head_dim in (256, 128):
+            batch, kv_heads, q_heads = 4, 2, 16
+            in_feats = q_heads * head_dim
+            pool = TrellisKVPagePool.empty(
+                8, kv_heads, head_dim, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
+            )
+            k_raw, v_raw = _make_structured_kv(
+                8, kv_heads, 64, head_dim, device=dev, dtype=torch.bfloat16, seed=9960 + head_dim
+            )
+            freeze_trellis_kv_pages_(
+                k_raw, v_raw, pool, torch.arange(8, dtype=torch.int32, device=dev)
+            )
+            pt_g = (
+                torch.arange(8, dtype=torch.int32, device=dev)
+                .unsqueeze(0)
+                .expand(batch, -1)
+                .contiguous()
+            )
+            np_g = torch.tensor([8, 6, 4, 7], dtype=torch.int32, device=dev)
+            q_g = torch.randn((batch, 1, q_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+            tk_g = (
+                torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.3
+            )
+            tv_g = (
+                torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.3
+            )
+            tl_g = torch.tensor([8, 12, 3, 15], dtype=torch.int32, device=dev)
+            gate_g = torch.randn((batch, 1, q_heads, head_dim), dtype=torch.bfloat16, device=dev)
+            o_w_g = ConvRotInt8Tensor.from_hp(
+                torch.randn((256, in_feats), dtype=torch.bfloat16, device=dev) * 0.05,
+                group_size=256,
+            )
+            # Warmup before capture
+            p_warm: PreparedActivation | None = None
+            for _ in range(2):
+                p_warm = trellis_attention_decode(
+                    q_g,
+                    pool,
+                    pt_g,
+                    np_g,
+                    tail_key=tk_g,
+                    tail_value=tv_g,
+                    tail_len=tl_g,
+                    attn_gate=gate_g,
+                    is_causal=True,
+                    prepare_for=o_w_g,
+                )
+            assert isinstance(p_warm, PreparedActivation)
+            assert p_warm.scale is not None
+            qdata_buf = torch.empty_like(p_warm.data)
+            qscale_buf = torch.empty_like(p_warm.scale)
+            out_buf = torch.empty_like(linear(p_warm, o_w_g))
+            torch.cuda.synchronize(dev)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                p_cap = trellis_attention_decode(
+                    q_g,
+                    pool,
+                    pt_g,
+                    np_g,
+                    tail_key=tk_g,
+                    tail_value=tv_g,
+                    tail_len=tl_g,
+                    attn_gate=gate_g,
+                    is_causal=True,
+                    prepare_for=o_w_g,
+                )
+                assert isinstance(p_cap, PreparedActivation)
+                assert p_cap.scale is not None
+                qdata_buf.copy_(p_cap.data)
+                qscale_buf.copy_(p_cap.scale)
+                out_buf.copy_(linear(p_cap, o_w_g))
+
+            # First replay establishes baseline; 99 rapid replays must match bitwise (no races).
+            graph.replay()
+            torch.cuda.synchronize(dev)
+            base_qdata = qdata_buf.clone()
+            base_qscale = qscale_buf.clone()
+            for step in range(1, 100):
+                graph.replay()
+                if step % 10 == 9:
+                    torch.cuda.synchronize(dev)
+                    assert torch.equal(qdata_buf, base_qdata)
+                    assert torch.equal(qscale_buf, base_qscale)
+
+            # Verify mutated input after 100 replays still matches reference.
+            tl_g.copy_(torch.tensor([0, 7, 16, 4], dtype=torch.int32, device=dev))
+            graph.replay()
+            torch.cuda.synchronize(dev)
+            ref_s, _ = trellis_kv_attention_reference(
+                q_g,
+                pool,
+                pt_g,
+                np_g,
+                tail_key=tk_g,
+                tail_value=tv_g,
+                tail_len=tl_g,
+                attn_gate=gate_g,
+                is_causal=True,
+            )
+            ref_s_out = linear(prepare_input(ref_s.reshape(batch, 1, in_feats), o_w_g), o_w_g)
+            torch.testing.assert_close(
+                out_buf.float(),
+                ref_s_out.float().reshape_as(out_buf),
+                atol=1.5e-1,
+                rtol=1.5e-1,
+            )
