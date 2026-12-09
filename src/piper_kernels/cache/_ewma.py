@@ -342,6 +342,7 @@ def _score_owned_tile(
         mask=is_end,
         cache_modifier=CM,
     )
+    return s_e, is_end
 
 
 @triton.jit

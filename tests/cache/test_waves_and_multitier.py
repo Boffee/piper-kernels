@@ -2040,6 +2040,14 @@ def test_gpu_plan_waves_all_regimes_and_renorm() -> None:
                 True,
                 1.0,
             ),
+            # Multi-tile (>512) with 0 misses exercises lazy seen_miss skip, then misses after.
+            (
+                torch.tensor([0, 1, 2, 3, 16, 17, 18, 19], dtype=torch.int32, device=dev).repeat(
+                    128, 1
+                ),
+                True,
+                0.99,
+            ),
             (torch.randint(-2, 34, (128, 8), dtype=torch.int64, generator=gen).to(dev), True, 0.95),
         )
         for req, upd, decay in regimes:

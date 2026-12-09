@@ -23,6 +23,16 @@ _SCAN_BLOCK = 512
 
 
 @triton.jit
+def _store_sorted_misses(miss_items_ptr, num_misses_ptr, s_e, uniq, q_offs, neg_one, in_cap):
+    """Write sorted unique misses to ``[0, n_misses)`` and ``-1`` to ``[n_misses, miss_cap)``."""
+    u_rk = tl.cumsum(uniq.to(tl.int32), axis=0) - 1
+    n_misses = tl.sum(uniq.to(tl.int32), axis=0)
+    tl.store(miss_items_ptr + u_rk, s_e, mask=uniq)
+    tl.store(miss_items_ptr + q_offs, neg_one, mask=in_cap & (q_offs >= n_misses))
+    tl.store(num_misses_ptr, n_misses)
+
+
+@triton.jit
 def _plan_waves_kernel(
     requested_ids_ptr,
     item_to_slot_ptr,
@@ -63,55 +73,9 @@ def _plan_waves_kernel(
     dev_end_i64 = slot_base_i64 + num_dev_slots
     q_offs = tl.arange(0, BLOCK_Q)
     neg_one = tl.full((BLOCK_Q,), -1, dtype=tl.int32)
-
-    if not MULTI_TILE:
-        in_q = q_offs < num_requested
-        raw_e = tl.load(requested_ids_ptr + q_offs, mask=in_q, other=-1).to(tl.int64)
-        valid = in_q & (raw_e >= 0) & (raw_e < num_items)
-        e = tl.where(valid, raw_e, 0).to(tl.int32)
-        cur_s = tl.load(item_to_slot_ptr + e, mask=valid, other=-1, cache_modifier=CM).to(tl.int64)
-
-        is_dev = valid & (cur_s >= slot_base_i64) & (cur_s < dev_end_i64)
-        is_absent = valid & (cur_s < 0)
-        need_h = is_absent | (valid & (~is_dev) & UPDATE_STATS)
-        h_idx = tl.full((BLOCK_Q,), -1, dtype=tl.int32)
-        if tl.max(need_h.to(tl.int32), axis=0) != 0:
-            h_idx = tl.load(item_to_host_ptr + e, mask=need_h, other=-1)
-        h_valid = need_h & (h_idx >= 0) & (h_idx < num_host_slots)
-
-        if UPDATE_STATS:
-            _score_owned_tile(
-                e, is_dev | h_valid, q_offs, hit_count_ptr, ewma_ptr, inv_sc_f32, BLOCK_Q, CM
-            )
-
-        is_miss = is_absent & h_valid
-        in_cap = q_offs < miss_cap
-        if tl.max(is_miss.to(tl.int32), axis=0) == 0:
-            tl.store(miss_items_ptr + q_offs, neg_one, mask=in_cap)
-            tl.store(num_misses_ptr, 0)
-            return
-
-        sent_e = tl.cast(0x7FFFFFFF, tl.int32)
-        s_e = tl.sort(tl.where(is_miss, e, sent_e))
-        prev_e = tl.gather(s_e, tl.maximum(q_offs - 1, 0), axis=0)
-        uniq = (s_e < sent_e) & ((q_offs == 0) | (s_e != prev_e))
-        u_rk = tl.cumsum(uniq.to(tl.int32), axis=0) - 1
-        n_misses = tl.sum(uniq.to(tl.int32), axis=0)
-        # Disjoint writes: [0, n_misses) via uniq lanes and [n_misses, miss_cap) padded with -1.
-        tl.store(miss_items_ptr + u_rk, s_e, mask=uniq)
-        tl.store(miss_items_ptr + q_offs, neg_one, mask=in_cap & (q_offs >= n_misses))
-        tl.store(num_misses_ptr, n_misses)
-        return
-
-    zero_u8 = tl.zeros((BLOCK_Q,), dtype=tl.uint8)
-    z_base = 0
-    while z_base < num_items:
-        z_idx = z_base + q_offs
-        tl.store(seen_miss_ptr + z_idx, zero_u8, mask=z_idx < num_items, cache_modifier=CM)
-        z_base += BLOCK_Q
-    tl.debug_barrier()
-
+    seen_init = 0
     q_base = 0
+
     while q_base < num_requested:
         q_idx = q_base + q_offs
         in_q = q_idx < num_requested
@@ -127,31 +91,83 @@ def _plan_waves_kernel(
         if tl.max(need_h.to(tl.int32), axis=0) != 0:
             h_idx = tl.load(item_to_host_ptr + e, mask=need_h, other=-1)
         h_valid = need_h & (h_idx >= 0) & (h_idx < num_host_slots)
-
-        if UPDATE_STATS:
-            _score_owned_tile(
-                e, is_dev | h_valid, q_offs, hit_count_ptr, ewma_ptr, inv_sc_f32, BLOCK_Q, CM
-            )
-
         is_miss = is_absent & h_valid
-        if tl.max(is_miss.to(tl.int32), axis=0) != 0:
-            tl.store(seen_miss_ptr + e, tl.cast(1, tl.uint8), mask=is_miss, cache_modifier=CM)
-        tl.debug_barrier()
-        q_base += BLOCK_Q
+
+        if not MULTI_TILE:
+            in_cap = q_offs < miss_cap
+            if UPDATE_STATS:
+                s_e, is_end = _score_owned_tile(
+                    e, is_dev | h_valid, q_offs, hit_count_ptr, ewma_ptr, inv_sc_f32, BLOCK_Q, CM
+                )
+                if tl.max(is_miss.to(tl.int32), axis=0) == 0:
+                    tl.store(miss_items_ptr + q_offs, neg_one, mask=in_cap)
+                    tl.store(num_misses_ptr, 0)
+                else:
+                    # Every unique owned item with item_to_slot[e] < 0 has is_dev=False =>
+                    # h_valid=True, so reusing _score_owned_tile's sorted unique lanes avoids a
+                    # second tl.sort.
+                    safe_u = tl.where(is_end, s_e, 0)
+                    u_slot = tl.load(
+                        item_to_slot_ptr + safe_u, mask=is_end, other=0, cache_modifier=CM
+                    )
+                    uniq = is_end & (u_slot < 0)
+                    _store_sorted_misses(
+                        miss_items_ptr, num_misses_ptr, s_e, uniq, q_offs, neg_one, in_cap
+                    )
+            elif tl.max(is_miss.to(tl.int32), axis=0) == 0:
+                tl.store(miss_items_ptr + q_offs, neg_one, mask=in_cap)
+                tl.store(num_misses_ptr, 0)
+            else:
+                sent_e = tl.cast(0x7FFFFFFF, tl.int32)
+                s_e = tl.sort(tl.where(is_miss, e, sent_e))
+                prev_e = tl.gather(s_e, tl.maximum(q_offs - 1, 0), axis=0)
+                uniq = (s_e < sent_e) & ((q_offs == 0) | (s_e != prev_e))
+                _store_sorted_misses(
+                    miss_items_ptr, num_misses_ptr, s_e, uniq, q_offs, neg_one, in_cap
+                )
+            q_base = num_requested
+        else:
+            if UPDATE_STATS:
+                _score_owned_tile(
+                    e, is_dev | h_valid, q_offs, hit_count_ptr, ewma_ptr, inv_sc_f32, BLOCK_Q, CM
+                )
+
+            if tl.max(is_miss.to(tl.int32), axis=0) != 0:
+                if seen_init == 0:
+                    zero_u8 = tl.zeros((BLOCK_Q,), dtype=tl.uint8)
+                    z_base = 0
+                    while z_base < num_items:
+                        z_idx = z_base + q_offs
+                        tl.store(
+                            seen_miss_ptr + z_idx,
+                            zero_u8,
+                            mask=z_idx < num_items,
+                            cache_modifier=CM,
+                        )
+                        z_base += BLOCK_Q
+                    tl.debug_barrier()
+                    seen_init = 1
+                tl.store(seen_miss_ptr + e, tl.cast(1, tl.uint8), mask=is_miss, cache_modifier=CM)
+            tl.debug_barrier()
+            q_base += BLOCK_Q
+
+    if not MULTI_TILE:
+        return
 
     n_misses = 0
-    base = 0
-    while base < num_items:
-        idx = base + q_offs
-        in_i = idx < num_items
-        flag = tl.load(seen_miss_ptr + idx, mask=in_i, other=0, cache_modifier=CM)
-        hit = in_i & (flag != 0)
-        n_hit = tl.sum(hit.to(tl.int32), axis=0)
-        if n_hit > 0:
-            rk = n_misses + tl.cumsum(hit.to(tl.int32), axis=0) - 1
-            tl.store(miss_items_ptr + rk, idx.to(tl.int32), mask=hit)
-            n_misses += n_hit
-        base += BLOCK_Q
+    if seen_init != 0:
+        base = 0
+        while base < num_items:
+            idx = base + q_offs
+            in_i = idx < num_items
+            flag = tl.load(seen_miss_ptr + idx, mask=in_i, other=0, cache_modifier=CM)
+            hit = in_i & (flag != 0)
+            n_hit = tl.sum(hit.to(tl.int32), axis=0)
+            if n_hit > 0:
+                rk = n_misses + tl.cumsum(hit.to(tl.int32), axis=0) - 1
+                tl.store(miss_items_ptr + rk, idx.to(tl.int32), mask=hit)
+                n_misses += n_hit
+            base += BLOCK_Q
 
     p_base = n_misses
     while p_base < miss_cap:
