@@ -25,6 +25,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations.gluon import swiglu
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton._nvidia_gluon_int8 import (
     _accumulate,
@@ -293,15 +294,16 @@ def _store_swiglu_epilogue(
     for chunk_row in gl.static_range(0, block_m, chunk_m):
         up_chunk = up_shared.slice(chunk_row, chunk_m, dim=0).load(chunk_layout).to(gl.float32)
         gate_chunk = gate_shared.slice(chunk_row, chunk_m, dim=0).load(chunk_layout).to(gl.float32)
-        if is_clamped:
-            gate_chunk = gl.minimum(gate_chunk, gate_bound)
-            up_chunk = gl.maximum(gl.minimum(up_chunk, up_bound), -up_bound)
-        if has_affine:
-            activated_fp32 = (up_chunk + up_bias) * (
-                gate_chunk / (1.0 + gl.exp(-(gate_alpha * gate_chunk)))
-            )
-        else:
-            activated_fp32 = up_chunk * (gate_chunk / (1.0 + gl.exp(-gate_chunk)))
+        activated_fp32 = swiglu(
+            up_chunk,
+            gate_chunk,
+            gate_bound,
+            up_bound,
+            gate_alpha,
+            up_bias,
+            is_clamped,
+            has_affine,
+        )
         activated = activated_fp32.to(output_ptr.dtype.element_ty)
         rows = pid_m * block_m + chunk_row + gl.arange(0, chunk_m, gl.SliceLayout(1, chunk_layout))
         output_pointers = (

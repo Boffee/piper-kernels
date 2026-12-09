@@ -10719,10 +10719,11 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
 )
 def test_gpu_prefill_bucket_scan_large_slots_and_misses() -> None:
     # Exercise multi-iteration bucket scan (> PREFILL_BUCKET_SCAN_BLOCK_S = 1024 slots),
-    # mixed hits/misses, and all-miss caller output preservation.
+    # mixed hits/misses, and all-miss caller output preservation. Keep rows * top_k >
+    # BUCKET_MAX_PAIRS (1024) so NVIDIA stays on prefill bucketing rather than raw INT8 GEMV.
     torch.manual_seed(9880)
     num_slots = 1152
-    rows, top_k, hidden, inter = 64, 4, 128, 128
+    rows, top_k, hidden, inter = 300, 4, 128, 128
     w = _make_moe_weights(
         num_slots,
         hidden,

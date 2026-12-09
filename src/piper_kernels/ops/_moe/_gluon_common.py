@@ -11,7 +11,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Protocol
 
-import torch
 import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
@@ -22,11 +21,6 @@ from triton.experimental.gluon import language as gl
 from piper_kernels._triton.primitives import TritonCompileFn, default_triton_compile
 
 MAX_GRID_Y = 65535
-LOGICAL_DTYPE_KINDS: dict[torch.dtype, str] = {
-    torch.float16: "fp16",
-    torch.bfloat16: "bf16",
-    torch.float32: "fp32",
-}
 
 
 class _JitKernel(Protocol):
@@ -195,42 +189,9 @@ def _load_tile_lane(
     return p, v, (p if per_expert_input else (p // top_k)) if v else m0
 
 
-@gluon.jit
-def _gluon_round_logical_dtype(val, logical_dtype_kind: gl.constexpr):
-    """Round FP32 values through ``logical_dtype`` before FP32 SwiGLU for unfused parity."""
-    if logical_dtype_kind == "bf16":
-        return val.to(gl.bfloat16).to(gl.float32)
-    if logical_dtype_kind == "fp16":
-        return val.to(gl.float16).to(gl.float32)
-    return val
-
-
-@gluon.jit
-def _gluon_swiglu(
-    up,
-    gate,
-    gate_bound,
-    up_bound,
-    gate_alpha,
-    up_bias,
-    is_clamped: gl.constexpr,
-    has_affine: gl.constexpr,
-):
-    """Apply plain or clamped/affine SwiGLU in FP32 matching ``_input_activations.triton``."""
-    if is_clamped:
-        gate = gl.minimum(gate, gate_bound)
-        up = gl.minimum(gl.maximum(up, -up_bound), up_bound)
-    if has_affine:
-        return (up + up_bias) * (gate / (1.0 + gl.exp(-(gate * gate_alpha))))
-    return up * (gate / (1.0 + gl.exp(-gate)))
-
-
 __all__ = [
-    "LOGICAL_DTYPE_KINDS",
     "MAX_GRID_Y",
     "_gluon_resolve_slot",
-    "_gluon_round_logical_dtype",
-    "_gluon_swiglu",
     "_gluon_unpack_2d_tile_pid",
     "_load_tile_lane",
     "_weighted_mul_f32",
