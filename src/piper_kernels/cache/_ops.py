@@ -32,6 +32,7 @@ from ._validation import (
     validate_cache_storage_disjoint,
     validate_decay,
     validate_directory_tensor,
+    validate_even_scratch,
     validate_hysteresis,
     validate_int_in_range,
     validate_slab_side,
@@ -994,9 +995,11 @@ def _validate_stage_wave_inputs(
     num_resident: int,
     slot_base: int,
     wave: int,
+    double_buffer: bool,
     check_target: bool,
 ) -> tuple[int, tuple[UvaSlabTransfer, ...]]:
     operator = "cache_stage_wave_"
+    require_bool(double_buffer, name="double_buffer")
     n_slabs = len(hosts)
     if n_slabs < 1 or not (
         len(devices) == len(host_offsets) == len(dev_offsets) == len(slot_bytes) == n_slabs
@@ -1030,6 +1033,8 @@ def _validate_stage_wave_inputs(
     validate_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
     validate_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT32_MAX)
     validate_int_in_range(num_scratch, name="num_scratch", minimum=1, maximum=INT32_MAX)
+    if double_buffer:
+        validate_even_scratch(num_scratch, operator=operator)
     validate_int_in_range(wave, name="wave", minimum=0, maximum=INT64_MAX)
     num_dev_slots = num_resident + num_scratch
     validate_slot_range_int32(slot_base, num_dev_slots)
@@ -1100,6 +1105,7 @@ def _cache_stage_wave_op(
     wave: int,
     tier_bytes: list[torch.Tensor | None] | None = None,
     tier_table: torch.Tensor | None = None,
+    double_buffer: bool = False,
 ) -> None:
     n_host, slabs = _validate_stage_wave_inputs(
         miss_items=miss_items,
@@ -1118,6 +1124,7 @@ def _cache_stage_wave_op(
         num_resident=num_resident,
         slot_base=slot_base,
         wave=wave,
+        double_buffer=double_buffer,
         check_target=not is_fake_or_compiling((miss_items, item_to_slot, wave_to_slot)),
     )
     if item_to_slot.device.type == "meta":
@@ -1135,6 +1142,7 @@ def _cache_stage_wave_op(
         num_host_slots=n_host,
         slot_base=slot_base,
         wave=wave,
+        double_buffer=double_buffer,
     )
     _transfer_slabs(
         slabs,
@@ -1166,6 +1174,7 @@ def _cache_stage_wave_fake(
     wave: int,
     tier_bytes: list[torch.Tensor | None] | None = None,
     tier_table: torch.Tensor | None = None,
+    double_buffer: bool = False,
 ) -> None:
     _validate_stage_wave_inputs(
         miss_items=miss_items,
@@ -1184,6 +1193,7 @@ def _cache_stage_wave_fake(
         num_resident=num_resident,
         slot_base=slot_base,
         wave=wave,
+        double_buffer=double_buffer,
         check_target=False,
     )
 
@@ -1522,14 +1532,22 @@ def cache_stage_wave_(
     wave: int,
     *,
     out: torch.Tensor | None = None,
+    double_buffer: bool = False,
 ) -> torch.Tensor:
-    """Stage wave ``wave`` of ``plan`` into ``cache``'s scratch slots and return ``wave_to_slot``.
+    """Stage wave ``wave`` of ``plan`` into transient scratch and return ``wave_to_slot``.
 
-    Requires ``cache.policy == 'ewma'`` and ``cache.num_scratch > 0``. Copies up to
-    ``cache.num_scratch`` misses 1-way from pinned host RAM into scratch, keeps
-    ``cache.item_to_slot`` coherent, and writes a wave-only ``int32[num_items]``
-    mapping (``-1`` outside the current wave) suitable for ``moe_ffn(..., accumulate=True)``.
-    Waves past ``plan.num_misses`` are zero-copy no-ops returning all ``-1``.
+    Requires ``cache.policy == 'ewma'`` and ``cache.num_scratch > 0``. When
+    ``double_buffer=False``, copies up to ``cache.num_scratch`` misses 1-way from pinned host
+    RAM into ``scratch[0..num_scratch)``. When ``double_buffer=True`` (requires even
+    ``cache.num_scratch >= 2``), alternates ping-pong halves ``[base, base + half)`` with
+    ``half = cache.num_scratch // 2`` and ``base = (wave & 1) * half`` so compute on wave
+    ``w - 1`` can overlap with staging wave ``w`` on another stream.
+
+    Wave scratch is fully transient: any stale persistent scratch mappings in the active slice
+    are cleared from ``cache.item_to_slot``, staged items are written only to the returned
+    wave-only ``int32[num_items]`` mapping (``-1`` outside the current wave) suitable for
+    ``moe_ffn(..., accumulate=True)``, and ``cache.item_to_slot`` stays untouched once scratch
+    is clear. Waves past ``plan.num_misses`` are zero-copy no-ops returning all ``-1``.
     """
     if not isinstance(plan, WavePlan):
         raise TypeError(f"cache_stage_wave_ plan must be a WavePlan, got {type(plan).__name__}")
@@ -1537,8 +1555,11 @@ def cache_stage_wave_(
         raise TypeError(f"cache_stage_wave_ cache must be a SlotCache, got {type(cache).__name__}")
     if cache.policy != "ewma":
         raise ValueError(f"cache_stage_wave_ requires policy='ewma', got {cache.policy!r}")
+    require_bool(double_buffer, name="double_buffer")
     if cache.num_scratch < 1:
         raise ValueError("cache_stage_wave_ requires cache.num_scratch > 0")
+    if double_buffer:
+        validate_even_scratch(cache.num_scratch, operator="cache_stage_wave_")
     resolved_wave = validate_int_in_range(wave, name="wave", minimum=0, maximum=INT64_MAX)
     wave_to_slot = (
         torch.empty((cache.num_items,), dtype=torch.int32, device=cache.device)
@@ -1563,6 +1584,7 @@ def cache_stage_wave_(
         resolved_wave,
         tbytes,
         cache._tier_table,
+        double_buffer,
     )
     return wave_to_slot
 

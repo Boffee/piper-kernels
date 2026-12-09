@@ -416,6 +416,14 @@ def validate_decay(decay: float) -> float:
     return resolved
 
 
+def validate_even_scratch(num_scratch: int, *, operator: str) -> None:
+    """Validate ``num_scratch >= 2`` and even for ping-pong double-buffered wave staging."""
+    sym = isinstance(num_scratch, torch.SymInt) or torch.compiler.is_compiling()
+    msg = f"{operator} with double_buffer=True requires even num_scratch >= 2"
+    _check(num_scratch >= 2, msg, is_fake=sym)
+    _check(num_scratch % 2 == 0, msg, is_fake=sym)
+
+
 def validate_hysteresis(hysteresis: float) -> float:
     resolved = validate_finite_float(
         hysteresis, "hysteresis must be finite", type_message="hysteresis must be a real number"
@@ -445,6 +453,7 @@ __all__ = [
     "validate_cache_storage_disjoint",
     "validate_decay",
     "validate_directory_tensor",
+    "validate_even_scratch",
     "validate_hysteresis",
     "validate_int_in_range",
     "validate_slab_side",

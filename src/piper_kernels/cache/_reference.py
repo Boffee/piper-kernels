@@ -211,10 +211,12 @@ def _clear_scratch_list(
     *,
     n_items: int,
     base_scratch_slot: int,
+    start: int = 0,
     count: int | None = None,
 ) -> None:
-    limit = len(scr) if count is None else min(max(count, 0), len(scr))
-    for j in range(limit):
+    lo = min(max(start, 0), len(scr))
+    hi = len(scr) if count is None else min(lo + max(count, 0), len(scr))
+    for j in range(lo, hi):
         prev = scr[j]
         if 0 <= prev < n_items and i2s[prev] == base_scratch_slot + j:
             i2s[prev] = -1
@@ -964,12 +966,19 @@ def cache_stage_wave_reference_(
     wave: int,
     *,
     out: torch.Tensor | None = None,
+    double_buffer: bool = False,
 ) -> torch.Tensor:
     """Reference implementation of ``cache_stage_wave_``."""
+    if double_buffer and (cache.num_scratch < 2 or cache.num_scratch % 2 != 0):
+        raise ValueError(
+            "cache_stage_wave_reference_ with double_buffer=True requires even num_scratch >= 2"
+        )
     dev = cache.device
+    buf_size = cache.num_scratch // 2 if double_buffer else cache.num_scratch
+    buf_offset = (wave & 1) * buf_size if double_buffer else 0
     wave_list = [-1] * cache.num_items
     total = max(0, min(int(plan.num_misses.detach().cpu().item()), cache.num_items))
-    start = wave * cache.num_scratch
+    start = wave * buf_size
     if start >= total:
         res_t = torch.tensor(wave_list, dtype=torch.int32, device=dev)
         if out is not None:
@@ -986,24 +995,24 @@ def cache_stage_wave_reference_(
         scr,
         n_items=cache.num_items,
         base_scratch_slot=cache.slot_base + cache.num_resident,
+        start=buf_offset,
+        count=buf_size,
     )
 
     multi_tier = cache._tier_table is not None
-    count = min(total - start, cache.num_scratch)
+    count = min(total - start, buf_size)
     staged = 0
     for j in range(count):
         e = int(miss_list[start + j])
         if not (0 <= e < cache.num_items):
             continue
         h_idx = i2h[e]
-        if 0 <= h_idx < cache.num_host_slots and i2s[e] < 0:
+        if 0 <= h_idx < cache.num_host_slots and i2s[e] < 0 and wave_list[e] < 0:
             t_id = _tier_for_host(cache, h_idx)[0] if multi_tier else 0
-            local_s = cache.num_resident + staged
+            local_s = cache.num_resident + buf_offset + staged
             global_s = cache.slot_base + local_s
             for slab in cache.slabs:
                 _copy_slab_1way(slab, h_idx, local_s, tier_id=t_id)
-            scr[staged] = e
-            i2s[e] = global_s
             wave_list[e] = global_s
             staged += 1
 

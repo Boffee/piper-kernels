@@ -25,8 +25,8 @@ Exported from `piper_kernels.cache` (not re-exported at top-level `piper_kernels
 | `SlotCacheSpecs` / `slot_cache_storage_specs` | Exact directory tensor shapes and dtypes for caller-managed allocation |
 | `WavePlan` | GPU active-miss plan (`miss_items`, `num_misses`) returned by `cache_plan_waves_` |
 | `cache_fetch_` | Resolve requested item IDs into device slots, pulling misses from pinned host RAM on GPU |
-| `cache_plan_waves_` | Scan prefill `requested_ids` in parallel on GPU to compact active offloaded misses and optionally update EWMA once (`policy="ewma"`) |
-| `cache_stage_wave_` | Stage one wave of up to `num_scratch` misses 1-way from host into scratch and emit a wave-only `expert_to_slot` (`policy="ewma"`) |
+| `cache_plan_waves_` | Scan `requested_ids` in parallel on GPU to compact active offloaded misses and optionally update EWMA once (`policy="ewma"`) |
+| `cache_stage_wave_` | Stage one wave of misses 1-way into transient scratch (full or ping-pong `double_buffer=True` half) and emit a wave-only `expert_to_slot` (`policy="ewma"`) |
 | `cache_put_` | Single-pass GPU write-through from staging sources to pinned host RAM and VRAM (`policy="s3_fifo"`, `mode="inclusive"`) |
 | `cache_rebalance_` | Swap hot offloaded items with coldest resident victims per tier (`policy="ewma"`) |
 | `CacheMode` / `CachePolicy` | `Literal["exclusive", "inclusive"]` and `Literal["ewma", "s3_fifo"]` |
@@ -73,11 +73,11 @@ with torch.inference_mode():
     cache_rebalance_(cache, max_swaps=2, hysteresis=1.05)
 ```
 
-### MoE prefill wave streaming (`cache_plan_waves_` + `cache_stage_wave_`)
+### MoE wave streaming & ping-pong overlap (`cache_plan_waves_` + `cache_stage_wave_`)
 
-For prefill (`M > 1`) where active experts exceed `num_resident + num_scratch`, run Wave 0
-over everything already in `cache.item_to_slot`, then stream remaining active misses
-1-way through `num_scratch` without swapping out exclusive resident slots:
+For prefill (`M > 1`) or tight-VRAM decode/MTP where misses stream 1-way through transient
+scratch without swapping exclusive resident slots, run Wave 0 over `cache.item_to_slot` and
+accumulate remaining waves through `cache_stage_wave_`:
 
 ```python
 from piper_kernels.cache import cache_plan_waves_, cache_stage_wave_
@@ -87,7 +87,7 @@ with torch.inference_mode():
     prepared = prepare_input(hidden_states, gate_up_weight)
     plan = cache_plan_waves_(topk_ids, cache, update_stats=True, decay=0.99)
 
-    # Wave 0: all currently resident (and warm scratch) experts
+    # Wave 0: all currently resident experts
     moe_ffn(
         prepared,
         gate_up_weight,
@@ -116,6 +116,15 @@ with torch.inference_mode():
             accumulate=True,
         )
 ```
+
+Pass `double_buffer=True` (requires even `cache.num_scratch >= 2`) to alternate between
+scratch halves `[0..H)` and `[H..2H)` (`H = cache.num_scratch // 2`, `base = (wave & 1) * H`)
+and overlap `moe_ffn` on a compute stream with `cache_stage_wave_` on a copy stream using two
+alternating `out=` buffers (`wave_maps[w & 1]`). Because wave scratch is transient—staging
+never registers wave items into `cache.item_to_slot`—once scratch is clear (call
+`cache.clear_scratch_()` once if transitioning from `cache_fetch_`), `cache.item_to_slot`
+remains read-only so Wave 0 can overlap safely with staging wave `0`. Wait on the prior
+compute wave on the copy stream before reusing the same half on wave `w + 2`.
 
 ### Paged / sparse KV cache (`inclusive` + `s3_fifo` + `cache_put_`)
 
@@ -167,11 +176,13 @@ with torch.inference_mode():
   or `int64` GPU tensors of any shape. Entries `< 0` or `>= num_items` (checked in 64-bit
   before narrowing) are GPU-side no-ops returning `-1`. All active hits in a step are
   pinned against eviction during that step; unpromoted misses spill into `num_scratch`
-  slots. For `policy="ewma"`, scratch slots act as a persistent inclusive EWMA cache
-  across `cache_fetch_` and `cache_rebalance_` (delivering zero-PCIe hits on bursty
-  repeats while keeping the backing copy in pinned host RAM); for `policy="s3_fifo"`,
-  `Small` already provides cross-step caching and scratch slots are transient (cleared at
-  the start of the next call).
+  slots. For `policy="ewma"`, `cache_fetch_` keeps scratch slots as a persistent inclusive
+  EWMA cache across `cache_fetch_` and `cache_rebalance_` (delivering zero-PCIe hits on
+  bursty repeats while keeping the backing copy in pinned host RAM), whereas
+  `cache_stage_wave_` treats scratch as transient (clearing any stale persistent mappings
+  only in the active slice and exposing wave slots solely through `wave_to_slot`); for
+  `policy="s3_fifo"`, `Small` already provides cross-step caching and scratch slots are
+  transient (cleared at the start of the next call).
 - **Write-through coherence (`cache_put_`):** `sources` must contain one 2-D GPU `uint8`
   tensor `[item_ids.numel(), slot_bytes]` per slab (disjoint from cache storage). Duplicate
   valid IDs within a single call use last-write-wins with zero write races. When
