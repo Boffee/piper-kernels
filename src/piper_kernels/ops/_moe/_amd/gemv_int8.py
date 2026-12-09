@@ -16,6 +16,11 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations.gluon import (
+    LOGICAL_DTYPE_KINDS,
+    round_logical_dtype,
+    swiglu,
+)
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
@@ -31,11 +36,8 @@ from piper_kernels.weights.trellis._amd.gemv_int8 import (
 from piper_kernels.weights.trellis._amd.isa import gluon_dot4_i32_i8
 
 from .._gluon_common import (
-    LOGICAL_DTYPE_KINDS,
     MAX_GRID_Y,
     _gluon_resolve_slot,
-    _gluon_round_logical_dtype,
-    _gluon_swiglu,
     _gluon_unpack_2d_tile_pid,
     _load_tile_lane,
     compile_gluon_kernel,
@@ -1120,12 +1122,12 @@ def trellis_moe_int8_dot4_up_swiglu_kernel(
     xs = gl.load(x_scale_ptr + token_idx).to(gl.float32)
     rs0 = gl.load(row_scale_ptr + slot * rscale_slot_stride + col_safe).to(gl.float32)
     rs1 = gl.load(row_scale_ptr + slot * rscale_slot_stride + up_safe).to(gl.float32)
-    v0 = _gluon_round_logical_dtype((sum0.to(gl.float32) * xs) * rs0, logical_dtype_kind)
-    v1 = _gluon_round_logical_dtype((sum1.to(gl.float32) * xs) * rs1, logical_dtype_kind)
+    v0 = round_logical_dtype((sum0.to(gl.float32) * xs) * rs0, logical_dtype_kind)
+    v1 = round_logical_dtype((sum1.to(gl.float32) * xs) * rs1, logical_dtype_kind)
 
     up_val = v0 if up_first else v1
     gate_val = v1 if up_first else v0
-    act = _gluon_swiglu(
+    act = swiglu(
         up_val, gate_val, gate_bound, up_bound, gate_alpha, up_bias, is_clamped, has_affine
     )
     gl.store(

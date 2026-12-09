@@ -15,6 +15,11 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations.gluon import (
+    LOGICAL_DTYPE_KINDS,
+    round_logical_dtype,
+    swiglu,
+)
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
@@ -29,11 +34,8 @@ from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accum
 from piper_kernels.weights.trellis._nvidia.isa import gluon_decode_row_bounds
 
 from .._gluon_common import (
-    LOGICAL_DTYPE_KINDS,
     MAX_GRID_Y,
     _gluon_resolve_slot,
-    _gluon_round_logical_dtype,
-    _gluon_swiglu,
     _gluon_unpack_2d_tile_pid,
     _weighted_mul_f32,
     compile_gluon_kernel,
@@ -596,12 +598,12 @@ def trellis_moe_dp4a_w8a8_up_swiglu_kernel(
     rs = gl.load(r_scale_ptr + rscale_base + rn_safe.to(gl.int64), mask=col_mask, other=0.0).to(
         gl.float32
     )
-    val = _gluon_round_logical_dtype((acc_1d.to(gl.float32) * a_sc) * rs, logical_dtype_kind)
+    val = round_logical_dtype((acc_1d.to(gl.float32) * a_sc) * rs, logical_dtype_kind)
 
     first, second = gl.split(gl.reshape(val, [num_warps_cfg, 2]))
     up = first if up_first else second
     gate = second if up_first else first
-    act = _gluon_swiglu(up, gate, gate_bound, up_bound, gate_alpha, up_bias, is_clamped, has_affine)
+    act = swiglu(up, gate, gate_bound, up_bound, gate_alpha, up_bias, is_clamped, has_affine)
 
     out_layout: gl.constexpr = gl.SliceLayout(
         1, gl.BlockedLayout([1, 1], [1, k_u32], [num_warps_cfg, 1], [1, 0])
