@@ -1,12 +1,9 @@
-"""Triton W8A8 execution for ConvRot Trellis linear.
+"""Host dispatch and chunked fallback orchestration for ConvRot Trellis W8A8 linear.
 
 All supported CUDA and ROCm targets execute W8A8 bit-exact with ``ConvRotInt8``:
-small batches run fused in-register INT8 GEMV (zero-SMEM Gluon ``dp4a`` for
-``M = 1..8`` on NVIDIA SM80+; fused ``v_dot4_i32_i8`` for ``M = 1..8`` on AMD
-RDNA4), medium batches run fused Gluon tensor-core W8A8 (SMEM ``mma_v2`` for
-``M = 9..256`` on SM80+; LDS WMMA up to ``M = 512`` on RDNA4),
-and remaining shapes/targets stream bounded scratch-decoded N chunks through
-``ConvRotInt8``.
+vendor backends resolve a 1-shot plan from pure-data ``tuning.json`` tables and bind
+``launch.py`` wrappers over pure ``kernels/``, and remaining shapes/targets stream
+bounded scratch-decoded N chunks through ``ConvRotInt8``.
 """
 
 from __future__ import annotations
@@ -25,226 +22,54 @@ from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import _backend as convrot_int8_backend
 from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out
 
-from ._policy import (
+from .contracts import (
     MAX_MULTI_GEMV_PROJS,
+    LinearPlanInputs,
+    TrellisLinearBackend,
     TrellisMultiGemvSlots,
-    prepare_gluon_w8a8_launch,
+    default_w8a8_scratch_budget,
     w8a8_chunk_rows,
-    w8a8_scratch_budget,
 )
 
+_SUPPORTED_OUTPUT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
-def _try_launch_amd_fused_w8a8(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    row_offsets: torch.Tensor,
-    bias: torch.Tensor | None,
-    output: torch.Tensor,
+
+def _align16(value: int) -> int:
+    if value % 16 == 0:
+        return 16
+    if value % 8 == 0:
+        return 8
+    if value % 4 == 0:
+        return 4
+    return 1
+
+
+def select_backend(target: AcceleratorTarget) -> TrellisLinearBackend | None:
+    """Resolve the vendor 1-shot backend for ``target``, or ``None`` for generic fallback."""
+    if target.is_amd_hip:
+        from ._amd.backend import BACKEND as AMD_BACKEND  # noqa: PLC0415
+
+        return AMD_BACKEND
+    if target.is_nvidia_cuda:
+        from ._nvidia.backend import BACKEND as NVIDIA_BACKEND  # noqa: PLC0415
+
+        return NVIDIA_BACKEND
+    return None
+
+
+def _require_int8_backend(
+    tensor: torch.Tensor,
+    target: AcceleratorTarget | None,
     *,
-    num_sms: int,
-    block_size: int,
-    target: AcceleratorTarget,
-) -> bool:
-    """Resolve and launch RDNA4 INT8 GEMV (M <= 8) or Gluon W8A8 WMMA (M = 9..512)."""
-    from ._amd import policy as amd_policy  # noqa: PLC0415
-
-    m, k = input_qdata.shape
-    n, blocks_per_row = block_scales.shape
-    multiwarp_schedule = amd_policy.select_multiwarp_gemv_schedule(
-        target,
-        num_sms,
-        m,
-        out_features=n,
-        in_features=k,
-        block_size=block_size,
-        input_dtype=output.dtype,
-        stream_bytes=bitstreams.numel(),
-    )
-    if multiwarp_schedule is not None:
-        from ._amd import gemv_multiwarp as amd_gemv_multiwarp  # noqa: PLC0415
-
-        launch = prepare_gluon_w8a8_launch(
-            m=m,
-            n=n,
-            k=k,
-            blocks_per_row=blocks_per_row,
-            block_size=block_size,
-            block_m=multiwarp_schedule.block_m,
-            block_n=1,
-            has_bias=bias is not None,
+    label: str,
+) -> tuple[AcceleratorTarget, convrot_int8_backend.LinearBackend]:
+    resolved_target = AcceleratorTarget.from_device(tensor.device) if target is None else target
+    int8_backend = convrot_int8_backend.select_linear_backend(tensor, target=resolved_target)
+    if int8_backend is None:
+        raise ValueError(
+            f"{label} requires a supported ConvRot INT8 GPU backend, got {tensor.device}"
         )
-        if amd_gemv_multiwarp.launch_w8a8_multiwarp_gemv(
-            input_qdata,
-            input_scale,
-            bitstreams,
-            block_scales,
-            scale,
-            row_offsets,
-            bias,
-            output,
-            launch=launch,
-            schedule=multiwarp_schedule,
-        ):
-            return True
-
-    int8_gemv_schedule = amd_policy.select_int8_gemv_schedule(
-        target,
-        num_sms,
-        m,
-        out_features=n,
-        in_features=k,
-        block_size=block_size,
-        input_dtype=output.dtype,
-        stream_bytes=bitstreams.numel(),
-    )
-    if int8_gemv_schedule is not None:
-        from ._amd import gemv_int8 as amd_gemv_int8  # noqa: PLC0415
-
-        launch = prepare_gluon_w8a8_launch(
-            m=m,
-            n=n,
-            k=k,
-            blocks_per_row=blocks_per_row,
-            block_size=block_size,
-            block_m=int8_gemv_schedule.block_m,
-            block_n=int8_gemv_schedule.block_n,
-            has_bias=bias is not None,
-        )
-        return amd_gemv_int8.launch_w8a8_gemv(
-            input_qdata,
-            input_scale,
-            bitstreams,
-            block_scales,
-            scale,
-            row_offsets,
-            bias,
-            output,
-            launch=launch,
-            schedule=int8_gemv_schedule,
-        )
-
-    amd_schedule = amd_policy.select_gluon_w8a8_schedule(
-        target,
-        m,
-        out_features=n,
-        in_features=k,
-        block_size=block_size,
-        num_sms=num_sms,
-        stream_bytes=bitstreams.numel(),
-    )
-    if amd_schedule is None:
-        return False
-    from ._amd import gluon as amd_gluon  # noqa: PLC0415
-
-    launch = prepare_gluon_w8a8_launch(
-        m=m,
-        n=n,
-        k=k,
-        blocks_per_row=blocks_per_row,
-        block_size=block_size,
-        block_m=amd_schedule.block_m,
-        block_n=amd_schedule.block_n,
-        has_bias=bias is not None,
-    )
-    return amd_gluon.launch_w8a8(
-        input_qdata,
-        input_scale,
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        bias,
-        output,
-        launch=launch,
-        schedule=amd_schedule,
-        target=target,
-    )
-
-
-def _try_launch_nvidia_fused_w8a8(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    row_offsets: torch.Tensor,
-    bias: torch.Tensor | None,
-    output: torch.Tensor,
-    *,
-    num_sms: int,
-    block_size: int,
-    target: AcceleratorTarget,
-) -> bool:
-    """Resolve SM12x ``dp4a`` W8A8 GEMV or Gluon SMEM ``mma_v2`` schedule and launch."""
-    from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
-
-    m, k = input_qdata.shape
-    n, blocks_per_row = block_scales.shape
-    gemv_schedule = nvidia_policy.select_w8a8_gemv_schedule(
-        target,
-        num_sms,
-        m,
-        out_features=n,
-        in_features=k,
-        block_size=block_size,
-        input_dtype=output.dtype,
-    )
-    if gemv_schedule is not None:
-        from ._nvidia import gemv_w8a8 as nvidia_gemv_w8a8  # noqa: PLC0415
-
-        return nvidia_gemv_w8a8.launch_w8a8_gemv(
-            input_qdata,
-            input_scale,
-            bitstreams,
-            block_scales,
-            scale,
-            row_offsets,
-            bias,
-            output,
-            block_size=block_size,
-            schedule=gemv_schedule,
-            use_pdl=target.supports_pdl,
-        )
-
-    nvidia_schedule = nvidia_policy.select_gluon_w8a8_schedule(
-        target,
-        num_sms,
-        m,
-        out_features=n,
-        in_features=k,
-        block_size=block_size,
-        stream_bytes=bitstreams.numel(),
-    )
-    if nvidia_schedule is None:
-        return False
-    launch = prepare_gluon_w8a8_launch(
-        m=m,
-        n=n,
-        k=k,
-        blocks_per_row=blocks_per_row,
-        block_size=block_size,
-        block_m=nvidia_schedule.block_m,
-        block_n=nvidia_schedule.block_n,
-        has_bias=bias is not None,
-    )
-    from ._nvidia import gluon as nvidia_gluon  # noqa: PLC0415
-
-    bias_arg = bias if bias is not None else output
-    return nvidia_gluon.launch_w8a8(
-        input_qdata,
-        input_scale,
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        bias_arg,
-        output,
-        launch=launch,
-        schedule=nvidia_schedule,
-    )
+    return resolved_target, int8_backend
 
 
 def _is_valid_w8a8_input(input_qdata: torch.Tensor, input_scale: torch.Tensor) -> bool:
@@ -264,18 +89,13 @@ def _is_valid_w8a8_proj(
     scale: torch.Tensor,
     row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
-    output: torch.Tensor,
     *,
-    rows: int,
     in_features: int,
     block_size: int,
 ) -> bool:
     n = block_scales.shape[0]
     return (
         n > 0
-        and output.ndim == 2
-        and output.shape == (rows, n)
-        and output.is_contiguous()
         and bitstreams.dtype is torch.uint8
         and bitstreams.ndim == 1
         and bitstreams.numel() % 4 == 0
@@ -295,67 +115,39 @@ def _is_valid_w8a8_proj(
     )
 
 
-def _try_launch_fused_w8a8(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
+def _single_plan_inputs(
+    target: AcceleratorTarget,
+    x_2d: torch.Tensor,
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    row_offsets: torch.Tensor,
     bias: torch.Tensor | None,
-    output: torch.Tensor,
     *,
     block_size: int,
-    target: AcceleratorTarget,
-) -> bool:
-    """Validate shared W8A8 operands and launch fused vendor INT8 GEMV or Gluon WMMA."""
-    if not _is_valid_w8a8_input(input_qdata, input_scale) or not _is_valid_w8a8_proj(
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        bias,
-        output,
-        rows=input_qdata.shape[0],
-        in_features=input_qdata.shape[1],
-        block_size=block_size,
-    ):
-        return False
-
-    num_sms = device_sm_count(input_qdata.device)
-    if target.is_amd_hip:
-        return _try_launch_amd_fused_w8a8(
-            input_qdata,
-            input_scale,
-            bitstreams,
-            block_scales,
-            scale,
-            row_offsets,
-            bias,
-            output,
-            num_sms=num_sms,
-            block_size=block_size,
-            target=target,
-        )
-
-    if not target.is_nvidia_cuda:
-        return False
-    return _try_launch_nvidia_fused_w8a8(
-        input_qdata,
-        input_scale,
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        bias,
-        output,
-        num_sms=num_sms,
-        block_size=block_size,
+    group_size: int = 0,
+    x_ptr_align: int = 16,
+) -> LinearPlanInputs:
+    rows, in_features = x_2d.shape
+    out_features = block_scales.shape[0]
+    stream_bytes = bitstreams.numel()
+    return LinearPlanInputs(
         target=target,
+        rows=rows,
+        out_features=out_features,
+        in_features=in_features,
+        block_size=block_size,
+        num_sms=device_sm_count(x_2d.device),
+        group_size=group_size,
+        stream_bytes=stream_bytes,
+        min_stream_bytes=stream_bytes,
+        x_ptr_align=x_ptr_align,
+        bs_ptr_align=_align16(bitstreams.data_ptr()),
+        bs_len_align=_align16(stream_bytes),
+        bscale_ptr_align=_align16(block_scales.data_ptr()),
+        has_bias=bias is not None,
     )
 
 
-def _linear_w8a8_prepared(
+def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
@@ -387,31 +179,57 @@ def _linear_w8a8_prepared(
     q_2d = input_qdata.reshape(rows, in_features).contiguous()
     s_1d = input_scale.reshape(rows).contiguous()
     output = torch.empty((rows, out_features), device=input_qdata.device, dtype=logical_dtype)
-    if _try_launch_fused_w8a8(
-        q_2d,
-        s_1d,
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        bias,
-        output,
-        block_size=block_size,
-        target=resolved_target,
-    ):
-        return output.reshape(*leading_shape, out_features)
 
-    scratch_budget = w8a8_scratch_budget(resolved_target, rows, in_features, out_features)
+    backend = select_backend(resolved_target)
+    scratch_budget = default_w8a8_scratch_budget(rows)
+    if backend is not None:
+        plan = backend.plan_prepared(
+            _single_plan_inputs(
+                resolved_target,
+                q_2d,
+                bitstreams,
+                block_scales,
+                bias,
+                block_size=block_size,
+                x_ptr_align=_align16(q_2d.data_ptr()),
+            )
+        )
+        scratch_budget = plan.scratch_budget
+        if (
+            plan.kernel is not None
+            and logical_dtype in _SUPPORTED_OUTPUT_DTYPES
+            and _is_valid_w8a8_input(q_2d, s_1d)
+            and _is_valid_w8a8_proj(
+                bitstreams,
+                block_scales,
+                scale,
+                row_offsets,
+                bias,
+                in_features=in_features,
+                block_size=block_size,
+            )
+        ):
+            plan.kernel.launch(
+                q_2d,
+                s_1d,
+                bitstreams,
+                block_scales,
+                scale,
+                row_offsets,
+                bias,
+                output,
+            )
+            return output.reshape(*leading_shape, out_features)
+
     chunk_rows = w8a8_chunk_rows(scratch_budget, out_features, in_features)
     q_scratch = torch.empty((chunk_rows, in_features), device=input_qdata.device, dtype=torch.int8)
-    block_scales_u8 = block_scales
 
     for start in range(0, out_features, chunk_rows):
         end = min(start + chunk_rows, out_features)
         q_view = q_scratch[: end - start]
         decode_variable_rows_int8_out(
             bitstreams,
-            block_scales_u8[start:end],
+            block_scales[start:end],
             row_offsets,
             block_size,
             q_view,
@@ -445,15 +263,9 @@ def linear_prepared(
     target: AcceleratorTarget | None = None,
 ) -> torch.Tensor:
     """Execute ConvRot Trellis W8A8 linear on an already prepared INT8 input."""
-    resolved_target = (
-        AcceleratorTarget.from_device(input_qdata.device) if target is None else target
+    resolved_target, int8_backend = _require_int8_backend(
+        input_qdata, target, label="Prepared INT8 ConvRot Trellis linear"
     )
-    int8_backend = convrot_int8_backend.select_linear_backend(input_qdata, target=resolved_target)
-    if int8_backend is None:
-        raise ValueError(
-            "Prepared INT8 ConvRot Trellis linear requires a supported ConvRot INT8 GPU backend, "
-            f"got {input_qdata.device}"
-        )
     return _linear_w8a8_prepared(
         input_qdata,
         input_scale,
@@ -469,7 +281,7 @@ def linear_prepared(
     )
 
 
-def _try_amd_fused_rotquant_w8a8(
+def _try_fused_unprepared_w8a8(
     input_2d: torch.Tensor,
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
@@ -481,53 +293,41 @@ def _try_amd_fused_rotquant_w8a8(
     group_size: int,
     target: AcceleratorTarget,
 ) -> torch.Tensor | None:
-    """Resolve and launch single-kernel RDNA4 fused rotate+quant+Trellis GEMV."""
-    if not target.is_amd_hip or input_2d.ndim != 2 or not input_2d.is_contiguous():
+    """Resolve and launch a single-kernel fused rotate+quant+Trellis GEMV when available."""
+    backend = select_backend(target)
+    if (
+        backend is None
+        or input_2d.ndim != 2
+        or not input_2d.is_contiguous()
+        or input_2d.dtype not in _SUPPORTED_OUTPUT_DTYPES
+    ):
         return None
     rows, in_features = input_2d.shape
     out_features = block_scales.shape[0]
-    from ._amd import policy as amd_policy  # noqa: PLC0415
-
-    schedule = amd_policy.select_fused_rotquant_gemv_schedule(
-        target,
-        device_sm_count(input_2d.device),
-        rows,
-        out_features=out_features,
+    plan = backend.plan_unprepared(
+        _single_plan_inputs(
+            target,
+            input_2d,
+            bitstreams,
+            block_scales,
+            bias,
+            block_size=block_size,
+            group_size=group_size,
+        )
+    )
+    if plan is None or not _is_valid_w8a8_proj(
+        bitstreams,
+        block_scales,
+        scale,
+        row_offsets,
+        bias,
         in_features=in_features,
         block_size=block_size,
-        group_size=group_size,
-        input_dtype=input_2d.dtype,
-        stream_bytes=bitstreams.numel(),
-    )
-    if schedule is None:
+    ):
         return None
     output = torch.empty((rows, out_features), device=input_2d.device, dtype=input_2d.dtype)
-    if not _is_valid_w8a8_proj(
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        bias,
-        output,
-        rows=rows,
-        in_features=in_features,
-        block_size=block_size,
-    ):
-        return None
-    from ._amd import fused_rotquant_gemv as amd_fused  # noqa: PLC0415
-
-    if amd_fused.launch_fused_rotquant_gemv(
-        input_2d,
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        bias,
-        output,
-        schedule=schedule,
-    ):
-        return output
-    return None
+    plan.launch(input_2d, bitstreams, block_scales, scale, row_offsets, bias, output)
+    return output
 
 
 def _linear_w8a8(
@@ -554,7 +354,7 @@ def _linear_w8a8(
     resolved_target = AcceleratorTarget.from_device(input.device) if target is None else target
 
     input_2d = input.reshape(rows, in_features).contiguous()
-    fused_out = _try_amd_fused_rotquant_w8a8(
+    fused_out = _try_fused_unprepared_w8a8(
         input_2d,
         bitstreams,
         block_scales,
@@ -596,13 +396,7 @@ def linear(
     group_size: int,
 ) -> torch.Tensor:
     """Execute ConvRot Trellis W8A8 linear via fused kernels or chunked scratch decode."""
-    target = AcceleratorTarget.from_device(input.device)
-    int8_backend = convrot_int8_backend.select_linear_backend(input, target=target)
-    if int8_backend is None:
-        raise ValueError(
-            "ConvRot Trellis linear requires a supported ConvRot INT8 GPU backend, "
-            f"got {input.device}"
-        )
+    target, int8_backend = _require_int8_backend(input, None, label="ConvRot Trellis linear")
     return _linear_w8a8(
         input,
         bitstreams,
@@ -638,6 +432,8 @@ def _prepare_multi_gemv_slots(
 
     rows, in_features = input_qdata.shape
     logical_dtype = outputs[0].dtype
+    if logical_dtype not in _SUPPORTED_OUTPUT_DTYPES:
+        return None
     total_n = 0
     total_stream_bytes = 0
     bias_dtype: torch.dtype | None = None
@@ -645,16 +441,22 @@ def _prepare_multi_gemv_slots(
     bias_mask = 0
     for idx in range(num_projs):
         b = biases[idx]
-        if outputs[idx].dtype is not logical_dtype or not _is_valid_w8a8_proj(
-            bitstreams[idx],
-            block_scales[idx],
-            scales[idx],
-            row_offsets[idx],
-            b,
-            outputs[idx],
-            rows=rows,
-            in_features=in_features,
-            block_size=block_size,
+        n = block_scales[idx].shape[0]
+        out = outputs[idx]
+        if (
+            out.dtype is not logical_dtype
+            or out.ndim != 2
+            or out.shape != (rows, n)
+            or not out.is_contiguous()
+            or not _is_valid_w8a8_proj(
+                bitstreams[idx],
+                block_scales[idx],
+                scales[idx],
+                row_offsets[idx],
+                b,
+                in_features=in_features,
+                block_size=block_size,
+            )
         ):
             return None
         if b is not None:
@@ -664,7 +466,7 @@ def _prepare_multi_gemv_slots(
             elif b.dtype is not bias_dtype:
                 return None
             bias_mask |= 1 << idx
-        total_n += block_scales[idx].shape[0]
+        total_n += n
         total_stream_bytes += bitstreams[idx].numel()
 
     fallback_bias = dummy_bias if dummy_bias is not None else outputs[0]
@@ -720,6 +522,9 @@ def _try_launch_fused_multi_w8a8(
     target: AcceleratorTarget,
 ) -> bool:
     """Validate once and launch fused vendor multi-projection W8A8 GEMV across 2..4 siblings."""
+    backend = select_backend(target)
+    if backend is None:
+        return False
     slots = _prepare_multi_gemv_slots(
         input_qdata,
         input_scale,
@@ -733,75 +538,33 @@ def _try_launch_fused_multi_w8a8(
     )
     if slots is None:
         return False
-    logical_dtype = outputs[0].dtype
-    num_sms = device_sm_count(input_qdata.device)
 
-    if target.is_amd_hip:
-        from ._amd import gemv_int8 as amd_gemv_int8  # noqa: PLC0415
-        from ._amd import policy as amd_policy  # noqa: PLC0415
-
-        mw_sched = amd_policy.select_multiwarp_gemv_schedule(
-            target,
-            num_sms,
-            slots.m,
+    active_bs = slots.bitstreams[: slots.num_projs]
+    active_bsc = slots.block_scales[: slots.num_projs]
+    active_bs_bytes = slots.bs_bytes[: slots.num_projs]
+    plan = backend.plan_multi(
+        LinearPlanInputs(
+            target=target,
+            rows=slots.m,
             out_features=slots.total_n,
             in_features=slots.in_features,
             block_size=block_size,
-            input_dtype=logical_dtype,
+            num_sms=device_sm_count(input_qdata.device),
+            num_projs=slots.num_projs,
             stream_bytes=slots.total_stream_bytes,
-            is_multi=True,
+            min_stream_bytes=min(active_bs_bytes),
+            x_ptr_align=_align16(input_qdata.data_ptr()),
+            bs_ptr_align=min(_align16(t.data_ptr()) for t in active_bs),
+            bs_len_align=min(_align16(n) for n in active_bs_bytes),
+            bscale_ptr_align=min(_align16(t.data_ptr()) for t in active_bsc),
+            has_bias=slots.bias_mask != 0,
+            bias_mask=slots.bias_mask,
         )
-        if mw_sched is not None:
-            from ._amd import gemv_multiwarp as amd_gemv_multiwarp  # noqa: PLC0415
-
-            if amd_gemv_multiwarp.launch_w8a8_multi_lds_gemv(
-                input_qdata, input_scale, slots, schedule=mw_sched
-            ):
-                return True
-
-        sched = amd_policy.select_int8_gemv_schedule(
-            target,
-            num_sms,
-            slots.m,
-            out_features=slots.total_n,
-            in_features=slots.in_features,
-            block_size=block_size,
-            input_dtype=logical_dtype,
-            stream_bytes=slots.total_stream_bytes,
-        )
-        return (
-            sched is not None
-            and sched.split_k == 1
-            and amd_gemv_int8.launch_w8a8_multi_gemv(
-                input_qdata, input_scale, slots, schedule=sched
-            )
-        )
-
-    if not target.is_nvidia_cuda:
+    )
+    if plan is None:
         return False
-    from ._nvidia import gemv_w8a8 as nvidia_gemv_w8a8  # noqa: PLC0415
-    from ._nvidia import policy as nvidia_policy  # noqa: PLC0415
-
-    nv_sched = nvidia_policy.select_w8a8_gemv_schedule(
-        target,
-        num_sms,
-        slots.m,
-        out_features=slots.total_n,
-        in_features=slots.in_features,
-        block_size=block_size,
-        input_dtype=logical_dtype,
-    )
-    return (
-        nv_sched is not None
-        and nv_sched.split_k == 1
-        and nvidia_gemv_w8a8.launch_w8a8_multi_gemv(
-            input_qdata,
-            input_scale,
-            slots,
-            schedule=nv_sched,
-            use_pdl=target.supports_pdl,
-        )
-    )
+    plan.launch(input_qdata, input_scale, slots)
+    return True
 
 
 def linear_prepared_multi(
@@ -818,15 +581,9 @@ def linear_prepared_multi(
     target: AcceleratorTarget | None = None,
 ) -> list[torch.Tensor]:
     """Execute sibling ConvRot Trellis W8A8 projections on one prepared INT8 activation."""
-    resolved_target = (
-        AcceleratorTarget.from_device(input_qdata.device) if target is None else target
+    resolved_target, int8_backend = _require_int8_backend(
+        input_qdata, target, label="Prepared INT8 ConvRot Trellis linear"
     )
-    int8_backend = convrot_int8_backend.select_linear_backend(input_qdata, target=resolved_target)
-    if int8_backend is None:
-        raise ValueError(
-            "Prepared INT8 ConvRot Trellis linear requires a supported ConvRot INT8 GPU backend, "
-            f"got {input_qdata.device}"
-        )
 
     num_projs = len(bitstreams)
     leading_shape = input_qdata.shape[:-1]
@@ -896,4 +653,5 @@ __all__ = [
     "linear",
     "linear_prepared",
     "linear_prepared_multi",
+    "select_backend",
 ]

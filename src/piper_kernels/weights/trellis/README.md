@@ -115,7 +115,7 @@ unrounded FP32 weight path).
 
 ## Backend status & implementations
 
-- **Shared Triton (`_triton.py`, `ops/_linear/convrot/trellis/triton.py`):**
+- **Shared Triton (`_triton.py`, `ops/_linear/convrot/trellis/dispatch.py`):**
   Single circular 2-word V=2 L=18 Fix8+Rnd decode kernels (`decode_int8_kernel`,
   `decode_slots_int8_kernel`).
   Uses `packed32_u24_dot4_2states_4w_int8` on AMD RDNA4,
@@ -151,7 +151,7 @@ unrounded FP32 weight path).
     zero-sync GPU `m_b` bucket packing.
   - *Zero-SMEM Gluon `shfl.sync` + `dp4a.s32.s32` W8A8 GEMV*
     ([`_nvidia/gemv_w8a8.py`](_nvidia/gemv_w8a8.py),
-    [`ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py`](../../ops/_linear/convrot/trellis/_nvidia/gemv_w8a8.py),
+    [`ops/_linear/convrot/trellis/_nvidia/kernels/gemv_w8a8.py`](../../ops/_linear/convrot/trellis/_nvidia/kernels/gemv_w8a8.py),
     [`ops/_moe/_nvidia/gemv_w8a8.py`](../../ops/_moe/_nvidia/gemv_w8a8.py)): serves linear `M = 1..8`
     and MoE decode/batched (`m1` and `batched`, 1-D `slot_offsets` aligned to 8 bytes for
     `block_size = 256` and 4 bytes for `block_size ∈ {64, 128}`). Fuses signed byte-sum and
@@ -170,7 +170,7 @@ unrounded FP32 weight path).
     alongside a 2-stage half-warp paired loop for `bs = 64`.
   - *Fused Gluon SMEM `async_copy` + `mma_v2` W8A8*
     ([`_nvidia/gluon_w8a8.py`](_nvidia/gluon_w8a8.py),
-    [`ops/_linear/convrot/trellis/_nvidia/gluon.py`](../../ops/_linear/convrot/trellis/_nvidia/gluon.py),
+    [`ops/_linear/convrot/trellis/_nvidia/kernels/gluon.py`](../../ops/_linear/convrot/trellis/_nvidia/kernels/gluon.py),
     [`ops/_moe/_nvidia/gluon.py`](../../ops/_moe/_nvidia/gluon.py)): serves linear `M = 9..256`
     (`block_size = 256`; `M = 9..128` for `64/128`, with `group_m = 8` L2 tile
     swizzling) and MoE prefill (`avg_m <= 512`, 4-byte-aligned 1-D `slot_offsets`)

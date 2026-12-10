@@ -1,0 +1,42 @@
+{
+  "gfx1200": {
+    "provenance": {"source": "manual"},
+    "int8_gemv": {
+      "rules": [
+        {"block_size": 256, "max_in_features": 1024, "min_out_features": 1024, "cfg": {"max_rows": 4}},
+        {"block_size": 128, "min_out_features": 2049, "cfg": {"max_rows": 4}},
+        {"block_size": 64, "min_out_features": 2049, "cfg": {"max_rows": 1}}
+      ]
+    },
+    "gluon": {
+      "use_int8_accumulator_seed": false,
+      "rules": [
+        {"max_rows": 16, "div128": true, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "num_warps": 4, "block_k": 128, "num_stages": 2, "evict_b": true, "group_m": 0}},
+        {"max_rows": 16, "div128": false, "cfg": {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4, "block_k": 64, "num_stages": 2, "evict_b": true, "group_m": 0}},
+        {"max_rows": 32, "div128": true, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "num_warps": 4, "block_k": 128, "num_stages": 2, "evict_b": true, "group_m": 0}},
+        {"max_rows": 32, "div128": false, "cfg": {"block_m": 32, "block_n": 64, "warps_m": 2, "num_warps": 4, "block_k": 64, "num_stages": 2, "evict_b": true, "group_m": 0}},
+        {"max_rows": 64, "div128": true, "cfg": {"block_m": 64, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 2, "evict_b": true, "group_m": 0}},
+        {"max_rows": 64, "div128": false, "cfg": {"block_m": 64, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 2, "evict_b": true, "group_m": 0}},
+        {"max_rows": 128, "div128": true, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1, "evict_b": false, "group_m": 4}},
+        {"max_rows": 128, "div128": false, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 2, "evict_b": false, "group_m": 4}},
+        {"max_rows": 256, "div128": true, "cfg": {"block_m": 256, "block_n": 64, "warps_m": 8, "num_warps": 16, "block_k": 128, "num_stages": 1, "evict_b": false, "group_m": 4}},
+        {"max_rows": 256, "div128": false, "cfg": {"block_m": 256, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 1, "evict_b": false, "group_m": 4}},
+        {"max_rows": 384, "div128": true, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1, "evict_b": false, "group_m": 4}},
+        {"max_rows": 384, "div128": false, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 2, "evict_b": false, "group_m": 4}},
+        {"div128": true, "max_out_features_lt": 4096, "cfg": {"block_m": 256, "block_n": 128, "warps_m": 8, "num_warps": 16, "block_k": 128, "num_stages": 1, "evict_b": false, "group_m": 8}},
+        {"cfg": {"block_m": 512, "block_n": 128, "warps_m": 16, "num_warps": 32, "block_k": 64, "num_stages": 1, "evict_b": false, "group_m": 8}}
+      ]
+    },
+    "scratch": {"default_bytes": 33554432, "large_bytes": 33554432}
+  },
+  "gfx1201": {
+    "inherits": "gfx1200",
+    "provenance": {"source": "manual"},
+    "gluon": {"use_int8_accumulator_seed": true},
+    "scratch": {
+      "large_bytes": 67108864,
+      "large_min_rows": 256,
+      "large_min_in_features": 8192
+    }
+  }
+}

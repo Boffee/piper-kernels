@@ -7,7 +7,7 @@ import torch
 from piper_kernels._triton import runtime
 from piper_kernels._validation import reject_autograd
 
-from . import triton as trellis_triton
+from . import dispatch as trellis_dispatch
 
 
 @torch.library.custom_op("piper_kernels::convrot_trellis_linear", mutates_args=())
@@ -43,7 +43,7 @@ def linear(
             raise ValueError(
                 f"ConvRot Trellis linear requires a supported CUDA or ROCm GPU, got {input.device}"
             )
-        return trellis_triton.linear_prepared(
+        return trellis_dispatch.linear_prepared(
             input,
             input_scale,
             bitstreams,
@@ -60,7 +60,7 @@ def linear(
         raise ValueError(
             f"ConvRot Trellis linear requires a supported CUDA or ROCm GPU, got {input.device}"
         )
-    return trellis_triton.linear(
+    return trellis_dispatch.linear(
         input,
         bitstreams,
         block_scales,
@@ -162,7 +162,7 @@ def linear_projections(
         raise ValueError(
             f"ConvRot Trellis linear requires a supported CUDA or ROCm GPU, got {input.device}"
         )
-    return trellis_triton.linear_prepared_multi(
+    return trellis_dispatch.linear_prepared_multi(
         input,
         input_scale,
         bitstreams,

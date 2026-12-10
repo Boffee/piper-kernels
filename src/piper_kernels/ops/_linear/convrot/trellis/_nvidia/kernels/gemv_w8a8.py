@@ -1,37 +1,20 @@
-"""NVIDIA SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV kernel and offline compiler for Trellis v4."""
+"""Pure NVIDIA SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV GPU kernels for Trellis v4."""
 
 # Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false
 # pyright: reportIndexIssue=false, reportOperatorIssue=false
 
 from __future__ import annotations
 
-import torch
-import triton
-from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
-from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.primitives import (
-    TRITON_FLOAT_POINTER_TYPES,
-    TritonCompileFn,
-    default_triton_compile,
-)
-from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
 from piper_kernels.weights.trellis._nvidia.isa import (
     gluon_cta_rows_win64,
     gluon_decode_row_bounds,
 )
-
-from .._splitk_reduce import launch_w8a8_splitk_reduce
-from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvSlots
-from .policy import NvidiaW8A8GemvSchedule
 
 
 @gluon.jit
@@ -261,160 +244,6 @@ def trellis_dp4a_w8a8_gemv_kernel(
         is_splitk=is_splitk,
         warps_k=warps_k,
         pdl_wait=pdl_wait,
-    )
-
-
-def launch_w8a8_gemv(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    row_scale: torch.Tensor,
-    row_offsets: torch.Tensor,
-    bias: torch.Tensor | None,
-    output: torch.Tensor,
-    *,
-    block_size: int,
-    schedule: NvidiaW8A8GemvSchedule,
-    use_pdl: bool = False,
-) -> bool:
-    """Launch SM80+ Gluon ``dp4a`` W8A8 GEMV when aligned; return False to fall back."""
-    n, blocks_per_row = block_scales.shape
-    align = 8 if block_size == 256 else 4
-    if (
-        input_qdata.data_ptr() % align != 0
-        or bitstreams.data_ptr() % align != 0
-        or bitstreams.numel() < align
-        or bitstreams.numel() % align != 0
-        or (schedule.warps_k > 1 and blocks_per_row % schedule.warps_k != 0)
-    ):
-        return False
-
-    m = input_qdata.shape[0]
-    row_offsets_arg = row_offsets.contiguous()
-
-    is_splitk = schedule.split_k > 1
-    has_bias = bias is not None
-    bias_arg = bias if bias is not None else output
-    n_tiles = triton.cdiv(n, schedule.block_n)
-    grid: tuple[int, ...] = (n_tiles, schedule.split_k) if is_splitk else (n_tiles,)
-    launch_opts = gluon_w8a8_launch_opts(
-        schedule.num_warps,
-        schedule.maxnreg if (is_splitk or not has_bias) else None,
-        launch_pdl=use_pdl,
-    )
-
-    with device_context(input_qdata.device):
-        partial = (
-            torch.empty((schedule.split_k, m, n), device=input_qdata.device, dtype=torch.int32)
-            if is_splitk
-            else None
-        )
-        trellis_dp4a_w8a8_gemv_kernel[grid](
-            input_qdata.view(-1).view(torch.uint32),
-            input_scale.view(-1),
-            bitstreams,
-            block_scales,
-            row_scale.reshape(-1),
-            row_offsets_arg,
-            bias_arg,
-            partial if partial is not None else output,
-            m,
-            n,
-            blocks_per_row,
-            bitstreams.numel(),
-            schedule.split_k,
-            block_m=schedule.block_m,
-            block_k=schedule.block_k,
-            block_size=block_size,
-            rows_per_warp=schedule.rows_per_warp,
-            num_warps_cfg=schedule.num_warps,
-            has_bias=False if is_splitk else has_bias,
-            is_splitk=is_splitk,
-            warps_k=schedule.warps_k,
-            pdl_wait=use_pdl,
-            **launch_opts,
-        )
-        if partial is not None:
-            launch_w8a8_splitk_reduce(
-                partial,
-                input_scale,
-                row_scale,
-                bias,
-                output,
-                m=m,
-                n=n,
-                split_k=schedule.split_k,
-                explicit_bias_fma=True,
-            )
-    return True
-
-
-def compile_w8a8_gemv(
-    target: GPUTarget,
-    *,
-    schedule: NvidiaW8A8GemvSchedule,
-    block_size: int,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile the SM80+ Gluon ``dp4a`` W8A8 GEMV kernel offline."""
-    if input_dtype not in TRITON_FLOAT_POINTER_TYPES:
-        raise ValueError(f"Unsupported SM80+ W8A8 GEMV input dtype: {input_dtype}")
-    if bias_dtype is not None and bias_dtype not in TRITON_FLOAT_POINTER_TYPES:
-        raise ValueError(f"Unsupported Trellis bias dtype: {bias_dtype}")
-
-    is_splitk = schedule.split_k > 1
-    has_bias = bias_dtype is not None
-    use_pdl = AcceleratorTarget.from_compiler_target(target).supports_pdl
-    out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
-    bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
-    signature: dict[str, str] = {
-        "x_u32_ptr": "*u32",
-        "x_scale_ptr": "*fp32",
-        "bs_ptr": "*u8",
-        "b_scale_ptr": "*u8",
-        "r_scale_ptr": "*fp32",
-        "row_offsets_ptr": "*i32",
-        "bias_ptr": bias_ty,
-        "out_ptr": "*i32" if is_splitk else out_ty,
-        "m": "i32",
-        "n": "i32",
-        "blocks_per_row": "i32",
-        "bitstreams_bytes": "i64",
-        "split_k": "i32",
-    }
-    constexprs: dict[str, object] = {
-        "block_m": schedule.block_m,
-        "block_k": schedule.block_k,
-        "block_size": block_size,
-        "rows_per_warp": schedule.rows_per_warp,
-        "num_warps_cfg": schedule.num_warps,
-        "has_bias": False if is_splitk else has_bias,
-        "is_splitk": is_splitk,
-        "warps_k": schedule.warps_k,
-        "pdl_wait": use_pdl,
-    }
-    attrs = {
-        (trellis_dp4a_w8a8_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    compile_opts = gluon_w8a8_launch_opts(
-        schedule.num_warps,
-        schedule.maxnreg if (is_splitk or not has_bias) else None,
-        launch_pdl=use_pdl,
-    )
-    return compile_fn(
-        GluonASTSource(
-            trellis_dp4a_w8a8_gemv_kernel,
-            signature,
-            attrs=attrs,
-            constexprs=constexprs,
-        ),
-        target,
-        compile_opts,
     )
 
 
@@ -659,149 +488,7 @@ def trellis_dp4a_w8a8_multi_gemv_kernel(
     )
 
 
-def _multi_gemv_maxnreg(
-    schedule: NvidiaW8A8GemvSchedule,
-    block_size: int,
-    bias_mask: int,
-) -> int | None:
-    """Resolve ``maxnreg`` for multi-projection GEMV without spurious SM120 spills."""
-    # On SM120 at block_size=128, M=1, ptxas-blackwell naturally uses 79-80 regs with
-    # 0 spills when uncapped, whereas maxnreg=80 triggers a spurious 4-byte spill.
-    if bias_mask != 0 or (block_size == 128 and schedule.block_m == 1):
-        return None
-    return schedule.maxnreg
-
-
-def launch_w8a8_multi_gemv(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    slots: TrellisMultiGemvSlots,
-    *,
-    schedule: NvidiaW8A8GemvSchedule,
-    use_pdl: bool = False,
-) -> bool:
-    """Launch SM80+ Gluon ``dp4a`` W8A8 GEMV across 2..4 aligned siblings."""
-    align = 8 if slots.block_size == 256 else 4
-    if (
-        schedule.split_k != 1
-        or input_qdata.data_ptr() % align != 0
-        or (schedule.warps_k > 1 and slots.blocks_per_row % schedule.warps_k != 0)
-        or any(
-            bs.data_ptr() % align != 0 or bs.numel() < align or bs.numel() % align != 0
-            for bs in slots.bitstreams[: slots.num_projs]
-        )
-    ):
-        return False
-
-    total_tiles = sum(triton.cdiv(n, schedule.block_n) for n in slots.ns[: slots.num_projs])
-    launch_opts = gluon_w8a8_launch_opts(
-        schedule.num_warps,
-        _multi_gemv_maxnreg(schedule, slots.block_size, slots.bias_mask),
-        launch_pdl=use_pdl,
-    )
-    proj_args = [
-        arg
-        for i in range(MAX_MULTI_GEMV_PROJS)
-        for arg in (
-            slots.bitstreams[i],
-            slots.block_scales[i],
-            slots.scales[i],
-            slots.row_offsets[i],
-            slots.biases[i],
-            slots.outputs[i],
-            slots.ns[i],
-            slots.bs_bytes[i],
-        )
-    ]
-    with device_context(input_qdata.device):
-        trellis_dp4a_w8a8_multi_gemv_kernel[(total_tiles,)](
-            input_qdata.view(-1).view(torch.uint32),
-            input_scale.view(-1),
-            *proj_args,
-            slots.m,
-            slots.blocks_per_row,
-            num_projs=slots.num_projs,
-            block_m=schedule.block_m,
-            block_k=schedule.block_k,
-            block_size=slots.block_size,
-            rows_per_warp=schedule.rows_per_warp,
-            num_warps_cfg=schedule.num_warps,
-            bias_mask=slots.bias_mask,
-            warps_k=schedule.warps_k,
-            pdl_wait=use_pdl,
-            **launch_opts,
-        )
-    return True
-
-
-def compile_w8a8_multi_gemv(
-    target: GPUTarget,
-    *,
-    num_projs: int,
-    schedule: NvidiaW8A8GemvSchedule,
-    block_size: int,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile the SM80+ multi-projection Gluon ``dp4a`` W8A8 GEMV kernel offline."""
-    use_pdl = AcceleratorTarget.from_compiler_target(target).supports_pdl
-    out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
-    bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
-    bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
-    signature: dict[str, str] = {"x_u32_ptr": "*u32", "x_scale_ptr": "*fp32"}
-    for i in range(4):
-        signature.update(
-            {
-                f"bs{i}_ptr": "*u8",
-                f"b_scale{i}_ptr": "*u8",
-                f"r_scale{i}_ptr": "*fp32",
-                f"row_offsets{i}_ptr": "*i32",
-                f"bias{i}_ptr": bias_ty,
-                f"out{i}_ptr": out_ty,
-                f"n{i}": "i32",
-                f"bs{i}_bytes": "i64",
-            }
-        )
-    signature.update({"m": "i32", "blocks_per_row": "i32"})
-    constexprs: dict[str, object] = {
-        "num_projs": num_projs,
-        "block_m": schedule.block_m,
-        "block_k": schedule.block_k,
-        "block_size": block_size,
-        "rows_per_warp": schedule.rows_per_warp,
-        "num_warps_cfg": schedule.num_warps,
-        "bias_mask": bias_mask,
-        "warps_k": schedule.warps_k,
-        "pdl_wait": use_pdl,
-    }
-    attrs = {
-        (trellis_dp4a_w8a8_multi_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    compile_opts = gluon_w8a8_launch_opts(
-        schedule.num_warps,
-        _multi_gemv_maxnreg(schedule, block_size, bias_mask),
-        launch_pdl=use_pdl,
-    )
-    return compile_fn(
-        GluonASTSource(
-            trellis_dp4a_w8a8_multi_gemv_kernel,
-            signature,
-            attrs=attrs,
-            constexprs=constexprs,
-        ),
-        target,
-        compile_opts,
-    )
-
-
 __all__ = [
-    "compile_w8a8_gemv",
-    "compile_w8a8_multi_gemv",
-    "launch_w8a8_gemv",
-    "launch_w8a8_multi_gemv",
     "trellis_dp4a_w8a8_gemv_kernel",
     "trellis_dp4a_w8a8_multi_gemv_kernel",
 ]

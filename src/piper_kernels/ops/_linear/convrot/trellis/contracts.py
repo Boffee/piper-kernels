@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear._splitk import select_split_k
 
 if TYPE_CHECKING:
     import torch
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
 
 MAX_MULTI_GEMV_PROJS = 4
 TRELLIS_GEMV_MAX_SPLITK_ROWS = 8
@@ -65,44 +70,6 @@ def w8a8_chunk_rows(budget: int, out_features: int, in_features: int) -> int:
 
 
 @dataclass(frozen=True, slots=True)
-class GluonW8A8Launch:
-    """Validated shared launch geometry and trellis metadata for Gluon W8A8 kernels."""
-
-    m: int
-    n: int
-    k: int
-    blocks_per_row: int
-    block_size: int
-    m_tiles: int
-    n_tiles: int
-    has_bias: bool
-
-
-def prepare_gluon_w8a8_launch(
-    *,
-    m: int,
-    n: int,
-    k: int,
-    blocks_per_row: int,
-    block_size: int,
-    block_m: int,
-    block_n: int,
-    has_bias: bool,
-) -> GluonW8A8Launch:
-    """Resolve shared grid geometry for vendor Gluon W8A8 launch."""
-    return GluonW8A8Launch(
-        m=m,
-        n=n,
-        k=k,
-        blocks_per_row=blocks_per_row,
-        block_size=block_size,
-        m_tiles=(m + block_m - 1) // block_m,
-        n_tiles=(n + block_n - 1) // block_n,
-        has_bias=has_bias,
-    )
-
-
-@dataclass(frozen=True, slots=True)
 class TrellisMultiGemvSlots:
     """Validated and 4-slot-padded operands for fused vendor multi-projection W8A8 GEMV."""
 
@@ -124,6 +91,107 @@ class TrellisMultiGemvSlots:
     bs_bytes: tuple[int, ...]
 
 
+type UnpreparedLaunchFn = Callable[
+    [
+        "torch.Tensor",
+        "torch.Tensor",
+        "torch.Tensor",
+        "torch.Tensor",
+        "torch.Tensor",
+        "torch.Tensor | None",
+        "torch.Tensor",
+    ],
+    None,
+]
+type PreparedLaunchFn = Callable[
+    [
+        "torch.Tensor",
+        "torch.Tensor",
+        "torch.Tensor",
+        "torch.Tensor",
+        "torch.Tensor",
+        "torch.Tensor",
+        "torch.Tensor | None",
+        "torch.Tensor",
+    ],
+    None,
+]
+type MultiLaunchFn = Callable[
+    ["torch.Tensor", "torch.Tensor", TrellisMultiGemvSlots],
+    None,
+]
+type CompileCallback = Callable[
+    ["ASTSource", "GPUTarget", dict[str, object]],
+    "triton.compiler.CompiledKernel",
+]
+type OfflineCompileFn = Callable[
+    ["GPUTarget", "torch.dtype", "torch.dtype | None", CompileCallback],
+    "triton.compiler.CompiledKernel",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class LinearPlanInputs:
+    """Pure-Python workload geometry and alignment facts for 1-shot backend planning."""
+
+    target: AcceleratorTarget
+    rows: int
+    out_features: int
+    in_features: int
+    block_size: int
+    num_sms: int
+    group_size: int = 0
+    num_projs: int = 1
+    stream_bytes: int | None = None
+    min_stream_bytes: int | None = None
+    x_ptr_align: int = 16
+    bs_ptr_align: int = 16
+    bs_len_align: int = 16
+    bscale_ptr_align: int = 16
+    has_bias: bool = False
+    bias_mask: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class KernelPlan[LaunchFn]:
+    """1-shot runtime launch plan resolved by a vendor backend."""
+
+    name: str
+    launch: LaunchFn
+    config: object
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedLinearPlan:
+    """1-shot runtime plan for prepared single-projection Trellis linear."""
+
+    kernel: KernelPlan[PreparedLaunchFn] | None
+    scratch_budget: int
+
+
+@dataclass(frozen=True, slots=True)
+class CompileCandidate:
+    """Offline ISA compile candidate resolved by a vendor backend."""
+
+    name: str
+    compile: OfflineCompileFn
+    config: object
+    reduce_key: str | None = None
+    explicit_bias_fma: bool = False
+
+
+class TrellisLinearBackend(Protocol):
+    """1-shot vendor planner protocol for ConvRot Trellis linear."""
+
+    def plan_unprepared(self, inp: LinearPlanInputs) -> KernelPlan[UnpreparedLaunchFn] | None: ...
+
+    def plan_prepared(self, inp: LinearPlanInputs) -> PreparedLinearPlan: ...
+
+    def plan_multi(self, inp: LinearPlanInputs) -> KernelPlan[MultiLaunchFn] | None: ...
+
+    def plan_compile_candidates(self, inp: LinearPlanInputs) -> tuple[CompileCandidate, ...]: ...
+
+
 __all__ = [
     "MAX_MULTI_GEMV_PROJS",
     "TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES",
@@ -131,10 +199,18 @@ __all__ = [
     "TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES",
     "TRELLIS_LARGE_SCRATCH_MIN_ROWS",
     "TRELLIS_SPLITK_MIN_WEIGHT_BYTES",
-    "GluonW8A8Launch",
+    "CompileCallback",
+    "CompileCandidate",
+    "KernelPlan",
+    "LinearPlanInputs",
+    "MultiLaunchFn",
+    "OfflineCompileFn",
+    "PreparedLaunchFn",
+    "PreparedLinearPlan",
+    "TrellisLinearBackend",
     "TrellisMultiGemvSlots",
+    "UnpreparedLaunchFn",
     "default_w8a8_scratch_budget",
-    "prepare_gluon_w8a8_launch",
     "select_generic_split_k",
     "w8a8_chunk_rows",
 ]

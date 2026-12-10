@@ -13,33 +13,21 @@ for ``block_size == 256`` and ``M = 1..4`` while preserving bit-exact ``ConvRotI
 """
 
 # Gluon JIT kernels and constexpr signatures are not fully modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
+# ruff: noqa: PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 # pyright: reportReturnType=false
 
 from __future__ import annotations
 
-import torch
-import triton
-from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton._amd_gluon_wave32 import (
-    compile_rdna4_lds_gluon_kernel,
-    dodge_rdna4_wave_cliff,
     fence_accs,
     gluon_wave32_basis,
     load_xq_smem_m,
 )
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.primitives import (
-    TRITON_FLOAT_POINTER_TYPES,
-    TritonCompileFn,
-    default_triton_compile,
-)
-from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._amd.b64 import (
     decode_b64_dot4_m,
     decode_lds_half,
@@ -47,9 +35,6 @@ from piper_kernels.weights.trellis._amd.b64 import (
     prefetch_row_bscales_and_3blks,
 )
 from piper_kernels.weights.trellis._amd.gemv_int8 import gluon_step_bits_v2_2
-
-from ..contracts import MAX_MULTI_GEMV_PROJS, GluonW8A8Launch, TrellisMultiGemvSlots
-from .policy import Rdna4MultiWarpGemvSchedule
 
 
 @gluon.jit
@@ -409,241 +394,7 @@ def trellis_int8_dot4_multi_lds_gemv_kernel(
     )  # fmt: skip
 
 
-def _is_b64_proj_aligned(
-    bitstreams: torch.Tensor, block_scales: torch.Tensor, *, need_bscale_u32: bool
-) -> bool:
-    """Return True when one Trellis projection satisfies 64-bit bitstream & scale alignment."""
-    return (
-        bitstreams.data_ptr() % 8 == 0
-        and bitstreams.numel() >= 8
-        and bitstreams.numel() % 8 == 0
-        and (not need_bscale_u32 or block_scales.data_ptr() % 4 == 0)
-    )
-
-
-def launch_w8a8_multiwarp_gemv(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    row_offsets: torch.Tensor,
-    bias: torch.Tensor | None,
-    output: torch.Tensor,
-    *,
-    launch: GluonW8A8Launch,
-    schedule: Rdna4MultiWarpGemvSchedule,
-) -> bool:
-    """Launch RDNA4 multi-warp prepared Trellis GEMV (Split-K or LDS) if pointer-aligned."""
-    need_bscale_u32 = schedule.mode == "lds" or schedule.bpw_k == 4
-    if input_qdata.data_ptr() % 8 != 0 or not _is_b64_proj_aligned(
-        bitstreams, block_scales, need_bscale_u32=need_bscale_u32
-    ):
-        return False
-
-    bias_arg = bias if bias is not None else output
-    fence_opts = lds_only_fence_options(True)
-    with device_context(input_qdata.device):
-        if schedule.mode == "splitk":
-            grid_n = dodge_rdna4_wave_cliff(launch.n, schedule.num_warps)
-            trellis_int8_dot4_splitk_gemv_kernel[(grid_n,)](
-                input_qdata.view(torch.uint32),
-                input_scale.reshape(-1),
-                bitstreams.view(-1),
-                block_scales,
-                scale.reshape(-1),
-                bias_arg,
-                row_offsets,
-                output,
-                launch.m,
-                launch.n,
-                warps_k=schedule.num_warps,
-                bpw_k=schedule.bpw_k,
-                block_m=schedule.block_m,
-                has_bias=launch.has_bias,
-                num_warps=schedule.num_warps,
-                **fence_opts,
-            )
-            return True
-
-        cta_n = schedule.num_warps * schedule.rows_per_warp
-        grid_n = dodge_rdna4_wave_cliff(triton.cdiv(launch.n, cta_n), schedule.num_warps)
-        trellis_int8_dot4_lds_gemv_kernel[(grid_n,)](
-            input_qdata.view(torch.uint32),
-            input_scale.reshape(-1),
-            bitstreams.view(-1),
-            block_scales,
-            scale.reshape(-1),
-            bias_arg,
-            row_offsets,
-            output,
-            launch.m,
-            launch.n,
-            nw=schedule.num_warps,
-            block_m=schedule.block_m,
-            rows_per_warp=schedule.rows_per_warp,
-            bpr=launch.blocks_per_row,
-            has_bias=launch.has_bias,
-            num_warps=schedule.num_warps,
-            **fence_opts,
-        )
-    return True
-
-
-def launch_w8a8_multi_lds_gemv(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    slots: TrellisMultiGemvSlots,
-    *,
-    schedule: Rdna4MultiWarpGemvSchedule,
-) -> bool:
-    """Launch RDNA4 multi-warp LDS-cached ``x_q`` GEMV across 2..4 sibling projections."""
-    if (
-        schedule.mode != "lds"
-        or input_qdata.data_ptr() % 8 != 0
-        or not all(
-            _is_b64_proj_aligned(slots.bitstreams[i], slots.block_scales[i], need_bscale_u32=True)
-            for i in range(slots.num_projs)
-        )
-    ):
-        return False
-
-    cta_n = schedule.num_warps * schedule.rows_per_warp
-    total_ctas = sum(triton.cdiv(slots.ns[i], cta_n) for i in range(slots.num_projs))
-    grid_n = dodge_rdna4_wave_cliff(total_ctas, schedule.num_warps)
-    proj_args = [
-        arg
-        for i in range(MAX_MULTI_GEMV_PROJS)
-        for arg in (
-            slots.bitstreams[i],
-            slots.block_scales[i],
-            slots.scales[i],
-            slots.biases[i],
-            slots.row_offsets[i],
-            slots.outputs[i],
-            slots.ns[i],
-        )
-    ]
-    fence_opts = lds_only_fence_options(True)
-    with device_context(input_qdata.device):
-        trellis_int8_dot4_multi_lds_gemv_kernel[(grid_n,)](
-            input_qdata.view(torch.uint32),
-            input_scale.reshape(-1),
-            *proj_args,
-            slots.m,
-            num_projs=slots.num_projs,
-            nw=schedule.num_warps,
-            block_m=schedule.block_m,
-            rows_per_warp=schedule.rows_per_warp,
-            bpr=slots.blocks_per_row,
-            bias_mask=slots.bias_mask,
-            num_warps=schedule.num_warps,
-            **fence_opts,
-        )
-    return True
-
-
-def compile_int8_multiwarp_gemv(
-    target: GPUTarget,
-    *,
-    schedule: Rdna4MultiWarpGemvSchedule,
-    blocks_per_row: int,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile the RDNA4 multi-warp prepared Trellis GEMV kernel offline for ``target``."""
-    out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
-    bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
-    signature = {
-        "xq_u32_ptr": "*u32",
-        "x_scale_ptr": "*fp32",
-        "bs_u8_ptr": "*u8",
-        "bscale_u8_ptr": "*u8",
-        "rscale_ptr": "*fp32",
-        "bias_ptr": bias_ty,
-        "row_offsets_ptr": "*i32",
-        "out_ptr": out_ty,
-        "rows": "i32",
-        "out_features": "i32",
-    }
-    if schedule.mode == "splitk":
-        kernel: object = trellis_int8_dot4_splitk_gemv_kernel
-        constexprs: dict[str, object] = {
-            "warps_k": schedule.num_warps,
-            "bpw_k": schedule.bpw_k,
-            "block_m": schedule.block_m,
-            "has_bias": bias_dtype is not None,
-        }
-    else:
-        kernel = trellis_int8_dot4_lds_gemv_kernel
-        constexprs = {
-            "nw": schedule.num_warps,
-            "block_m": schedule.block_m,
-            "rows_per_warp": schedule.rows_per_warp,
-            "bpr": blocks_per_row,
-            "has_bias": bias_dtype is not None,
-        }
-    return compile_rdna4_lds_gluon_kernel(
-        kernel,
-        target,
-        signature,
-        constexprs,
-        num_warps=schedule.num_warps,
-        compile_fn=compile_fn,
-    )
-
-
-def compile_int8_multi_lds_gemv(
-    target: GPUTarget,
-    *,
-    num_projs: int,
-    schedule: Rdna4MultiWarpGemvSchedule,
-    blocks_per_row: int,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile the RDNA4 multi-warp LDS sibling-projection GEMV kernel offline."""
-    out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
-    bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
-    signature: dict[str, str] = {"xq_u32_ptr": "*u32", "x_scale_ptr": "*fp32"}
-    for i in range(MAX_MULTI_GEMV_PROJS):
-        signature.update(
-            {
-                f"bs{i}_ptr": "*u8",
-                f"bscale{i}_ptr": "*u8",
-                f"rscale{i}_ptr": "*fp32",
-                f"bias{i}_ptr": bias_ty,
-                f"roff{i}_ptr": "*i32",
-                f"out{i}_ptr": out_ty,
-                f"n{i}": "i32",
-            }
-        )
-    signature["rows"] = "i32"
-    constexprs: dict[str, object] = {
-        "num_projs": num_projs,
-        "nw": schedule.num_warps,
-        "block_m": schedule.block_m,
-        "rows_per_warp": schedule.rows_per_warp,
-        "bpr": blocks_per_row,
-        "bias_mask": ((1 << num_projs) - 1) if bias_dtype is not None else 0,
-    }
-    return compile_rdna4_lds_gluon_kernel(
-        trellis_int8_dot4_multi_lds_gemv_kernel,
-        target,
-        signature,
-        constexprs,
-        num_warps=schedule.num_warps,
-        compile_fn=compile_fn,
-    )
-
-
 __all__ = [
-    "compile_int8_multi_lds_gemv",
-    "compile_int8_multiwarp_gemv",
-    "launch_w8a8_multi_lds_gemv",
-    "launch_w8a8_multiwarp_gemv",
     "trellis_int8_dot4_lds_gemv_kernel",
     "trellis_int8_dot4_multi_lds_gemv_kernel",
     "trellis_int8_dot4_splitk_gemv_kernel",
