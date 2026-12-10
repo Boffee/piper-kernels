@@ -8,7 +8,9 @@ import mmap
 import re
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+from typing import Any, Protocol, cast
 
 import pytest
 import torch
@@ -27,11 +29,17 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 from torch.profiler import ProfilerActivity, profile
 from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 from piper_kernels import linear, linear_projections, prepare_input
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
+from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
+from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.trellis._compile import compile_trellis_kernels
-from piper_kernels.ops._linear.convrot.trellis.triton import linear as triton_trellis_linear
+from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nvidia_backend
+from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nvidia_tuning
+from piper_kernels.ops._linear.convrot.trellis.dispatch import linear as triton_trellis_linear
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from piper_kernels.weights.trellis import (
     TrellisHessian,
@@ -689,56 +697,96 @@ def test_trellis_linear_cpu_rejection() -> None:
     assert expected.shape == (3, 8)
 
 
+def _capture_compile_asts(
+    target: GPUTarget,
+    *,
+    rows: int,
+    out_features: int,
+    input_features: int,
+    block_size: int,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None = None,
+    num_sms: int = 64,
+    num_projs: int = 1,
+) -> dict[str, ASTSource]:
+    """Capture offline Triton/Gluon ASTSources produced by ``compile_trellis_kernels``."""
+
+    def _capture_src(
+        src: ASTSource,
+        _target: GPUTarget,
+        _options: dict[str, object],
+    ) -> triton.compiler.CompiledKernel:
+        return cast(triton.compiler.CompiledKernel, src)
+
+    compiled = compile_trellis_kernels(
+        target,
+        rows=rows,
+        out_features=out_features,
+        input_features=input_features,
+        block_size=block_size,
+        input_dtype=input_dtype,
+        bias_dtype=bias_dtype,
+        num_sms=num_sms,
+        num_projs=num_projs,
+        compile_fn=_capture_src,
+    )
+    return {name: cast(ASTSource, src) for name, src in compiled.items()}
+
+
 def _assert_gluon_w8a8_contract(
-    sched: object, rows: int, out_features: int, block_size: int
+    sched: nvidia_backend.NvidiaGluonW8A8Launch | None,
+    rows: int,
+    out_features: int,
+    block_size: int,
 ) -> None:
     assert sched is not None
-    assert sched.block_m > 0  # type: ignore[attr-defined]
-    assert sched.block_n > 0  # type: ignore[attr-defined]
-    assert sched.block_k in (64, 128)  # type: ignore[attr-defined]
-    assert block_size % sched.block_k == 0  # type: ignore[attr-defined]
-    assert block_size // sched.block_k in (1, 2)  # type: ignore[attr-defined]
-    assert sched.warps_m > 0  # type: ignore[attr-defined]
-    assert sched.warps_n > 0  # type: ignore[attr-defined]
-    assert sched.num_warps == sched.warps_m * sched.warps_n  # type: ignore[attr-defined]
-    assert sched.split_k >= 1  # type: ignore[attr-defined]
-    assert (sched.split_k & (sched.split_k - 1)) == 0  # type: ignore[attr-defined]
-    assert sched.split_k * rows * out_features * 4 <= 32 * 1024 * 1024  # type: ignore[attr-defined]
-    padded_rows = ((rows + sched.block_m - 1) // sched.block_m) * sched.block_m  # type: ignore[attr-defined]
-    assert ((sched.split_k - 1) * rows + padded_rows) * out_features < 2**31  # type: ignore[attr-defined]
+    assert sched.block_m > 0
+    assert sched.block_n > 0
+    assert sched.block_k in (64, 128)
+    assert block_size % sched.block_k == 0
+    assert block_size // sched.block_k in (1, 2)
+    assert sched.warps_m > 0
+    assert sched.warps_n > 0
+    assert sched.num_warps == sched.warps_m * sched.warps_n
+    assert sched.split_k >= 1
+    assert (sched.split_k & (sched.split_k - 1)) == 0
+    assert sched.split_k * rows * out_features * 4 <= 32 * 1024 * 1024
+    padded_rows = ((rows + sched.block_m - 1) // sched.block_m) * sched.block_m
+    assert ((sched.split_k - 1) * rows + padded_rows) * out_features < 2**31
 
 
-def _assert_w8a8_gemv_contract(sched: object, rows: int, out_features: int) -> None:
+def _assert_w8a8_gemv_contract(
+    sched: nvidia_backend.NvidiaW8A8GemvLaunch | None,
+    rows: int,
+    out_features: int,
+) -> None:
     assert sched is not None
-    assert sched.block_m >= rows  # type: ignore[attr-defined]
-    assert sched.block_n > 0  # type: ignore[attr-defined]
-    assert sched.block_k > 0  # type: ignore[attr-defined]
-    assert sched.num_warps > 0  # type: ignore[attr-defined]
-    assert (sched.num_warps & (sched.num_warps - 1)) == 0  # type: ignore[attr-defined]
-    assert sched.warps_k >= 1  # type: ignore[attr-defined]
-    assert (sched.warps_k & (sched.warps_k - 1)) == 0  # type: ignore[attr-defined]
-    assert sched.warps_n >= 1  # type: ignore[attr-defined]
-    assert (sched.warps_n & (sched.warps_n - 1)) == 0  # type: ignore[attr-defined]
-    assert sched.num_warps == sched.warps_n * sched.warps_k  # type: ignore[attr-defined]
-    assert sched.warps_k == 1 or sched.warps_n == 1  # type: ignore[attr-defined]
-    assert sched.rows_per_warp > 0  # type: ignore[attr-defined]
-    assert sched.block_n == sched.warps_n * sched.rows_per_warp  # type: ignore[attr-defined]
-    assert sched.split_k >= 1  # type: ignore[attr-defined]
-    assert (sched.split_k & (sched.split_k - 1)) == 0  # type: ignore[attr-defined]
-    assert sched.split_k * rows * out_features * 4 <= 32 * 1024 * 1024  # type: ignore[attr-defined]
+    assert sched.block_m >= rows
+    assert sched.block_n > 0
+    assert sched.block_k > 0
+    assert sched.num_warps > 0
+    assert (sched.num_warps & (sched.num_warps - 1)) == 0
+    assert sched.warps_k >= 1
+    assert (sched.warps_k & (sched.warps_k - 1)) == 0
+    assert sched.warps_n >= 1
+    assert (sched.warps_n & (sched.warps_n - 1)) == 0
+    assert sched.num_warps == sched.warps_n * sched.warps_k
+    assert sched.warps_k == 1 or sched.warps_n == 1
+    assert sched.rows_per_warp > 0
+    assert sched.block_n == sched.warps_n * sched.rows_per_warp
+    assert sched.split_k >= 1
+    assert (sched.split_k & (sched.split_k - 1)) == 0
+    assert sched.split_k * rows * out_features * 4 <= 32 * 1024 * 1024
 
 
 def test_rdna4_trellis_policy_contract() -> None:
-    def _capture_src(src: object, _target: object, _options: object) -> object:
-        return src
-
     for arch in ("gfx1200", "gfx1201"):
         target = GPUTarget("hip", arch, 32)
         for block_size in (64, 128, 256):
             for out_features in (128, 1024, 2048, 4096, 14336):
                 for in_features in (512, 1024, 2048, 4096):
                     for rows in range(1, 17):
-                        kernels = compile_trellis_kernels(
+                        kernels = _capture_compile_asts(
                             target,
                             rows=rows,
                             out_features=out_features,
@@ -746,7 +794,6 @@ def test_rdna4_trellis_policy_contract() -> None:
                             block_size=block_size,
                             input_dtype=torch.bfloat16,
                             num_sms=32,
-                            compile_fn=_capture_src,  # type: ignore[arg-type]
                         )
                         has_gemv = "gemv_int8" in kernels
                         has_wmma = "gluon_w8a8" in kernels
@@ -758,7 +805,7 @@ def test_rdna4_trellis_policy_contract() -> None:
     gfx1201 = GPUTarget("hip", "gfx1201", 32)
     # Deep-K bs=256 shapes stay on GEMV through M = 8 (including N >= K) and switch at M = 9.
     for out_f, in_f in ((4096, 4096), (14336, 4096), (5120, 2048), (151936, 2048)):
-        k8 = compile_trellis_kernels(
+        k8 = _capture_compile_asts(
             gfx1201,
             rows=8,
             out_features=out_f,
@@ -766,9 +813,8 @@ def test_rdna4_trellis_policy_contract() -> None:
             block_size=256,
             input_dtype=torch.bfloat16,
             num_sms=32,
-            compile_fn=_capture_src,  # type: ignore[arg-type]
         )
-        k9 = compile_trellis_kernels(
+        k9 = _capture_compile_asts(
             gfx1201,
             rows=9,
             out_features=out_f,
@@ -776,13 +822,12 @@ def test_rdna4_trellis_policy_contract() -> None:
             block_size=256,
             input_dtype=torch.bfloat16,
             num_sms=32,
-            compile_fn=_capture_src,  # type: ignore[arg-type]
         )
         assert "gemv_int8" in k8
         assert "gluon_w8a8" in k9
 
     # Shallow-K wide-N bs=256 (e.g. shared_dn 2048x512): fast_bpr2 at M=1, GEMV at M=4, WMMA at M=5.
-    k1_shallow = compile_trellis_kernels(
+    k1_shallow = _capture_compile_asts(
         gfx1201,
         rows=1,
         out_features=2048,
@@ -790,12 +835,11 @@ def test_rdna4_trellis_policy_contract() -> None:
         block_size=256,
         input_dtype=torch.bfloat16,
         num_sms=32,
-        compile_fn=_capture_src,  # type: ignore[arg-type]
     )
     assert "gemv_int8" in k1_shallow
-    fast_bpr2_idx = (k1_shallow["gemv_int8"].fn.arg_names.index("fast_bpr2"),)  # type: ignore[attr-defined]
-    assert k1_shallow["gemv_int8"].constants[fast_bpr2_idx] is True  # type: ignore[attr-defined]
-    k4_shallow = compile_trellis_kernels(
+    fast_bpr2_idx = (k1_shallow["gemv_int8"].fn.arg_names.index("fast_bpr2"),)
+    assert k1_shallow["gemv_int8"].constants[fast_bpr2_idx] is True
+    k4_shallow = _capture_compile_asts(
         gfx1201,
         rows=4,
         out_features=2048,
@@ -803,11 +847,10 @@ def test_rdna4_trellis_policy_contract() -> None:
         block_size=256,
         input_dtype=torch.bfloat16,
         num_sms=32,
-        compile_fn=_capture_src,  # type: ignore[arg-type]
     )
     assert "gemv_int8" in k4_shallow
-    assert k4_shallow["gemv_int8"].constants[fast_bpr2_idx] is False  # type: ignore[attr-defined]
-    k5_shallow = compile_trellis_kernels(
+    assert k4_shallow["gemv_int8"].constants[fast_bpr2_idx] is False
+    k5_shallow = _capture_compile_asts(
         gfx1201,
         rows=5,
         out_features=2048,
@@ -815,12 +858,11 @@ def test_rdna4_trellis_policy_contract() -> None:
         block_size=256,
         input_dtype=torch.bfloat16,
         num_sms=32,
-        compile_fn=_capture_src,  # type: ignore[arg-type]
     )
     assert "gluon_w8a8" in k5_shallow
 
     # Wide-N bs=128 hands off to WMMA at M = 5; wide-N bs=64 hands off at M = 2.
-    k5_bs128 = compile_trellis_kernels(
+    k5_bs128 = _capture_compile_asts(
         gfx1201,
         rows=5,
         out_features=4096,
@@ -828,10 +870,9 @@ def test_rdna4_trellis_policy_contract() -> None:
         block_size=128,
         input_dtype=torch.bfloat16,
         num_sms=32,
-        compile_fn=_capture_src,  # type: ignore[arg-type]
     )
     assert "gluon_w8a8" in k5_bs128
-    k2_bs64 = compile_trellis_kernels(
+    k2_bs64 = _capture_compile_asts(
         gfx1201,
         rows=2,
         out_features=4096,
@@ -839,13 +880,41 @@ def test_rdna4_trellis_policy_contract() -> None:
         block_size=64,
         input_dtype=torch.bfloat16,
         num_sms=32,
-        compile_fn=_capture_src,  # type: ignore[arg-type]
     )
     assert "gluon_w8a8" in k2_bs64
 
+    # Validate AMD tuning invariants reject out-of-bounds rules or missing catch-all.
+    gfx_table = amd_tuning.ARCH_TUNINGS["gfx1201"]
+    with pytest.raises(ValueError, match="catch-all"):
+        amd_tuning.validate_tuning(
+            replace(gfx_table, gluon=replace(gfx_table.gluon, rules=gfx_table.gluon.rules[:-1])),
+            arch="gfx1201",
+        )
+    with pytest.raises(ValueError, match="int8_gemv"):
+        amd_tuning.validate_tuning(
+            replace(gfx_table, int8_gemv=replace(gfx_table.int8_gemv, wave_grid_pad_offset=-1)),
+            arch="gfx1201",
+        )
+
+    # AMD 1-shot plan_prepared resolves wave-cliff-padded grid_n for INT8 GEMV directly.
+    amd_plan = amd_backend.BACKEND.plan_prepared(
+        amd_backend.LinearPlanInputs(
+            target=AcceleratorTarget("hip", "gfx1201"),
+            rows=1,
+            out_features=2048,
+            in_features=512,
+            block_size=256,
+            num_sms=32,
+        )
+    )
+    assert amd_plan.kernel is not None
+    assert amd_plan.kernel.name == "gemv_int8"
+    assert isinstance(amd_plan.kernel.config, amd_backend.AmdInt8GemvLaunch)
+    assert amd_plan.kernel.config.grid_n == 2304
+
 
 def _assert_nvidia_gemv_schedule(
-    sched: object,
+    sched: nvidia_backend.NvidiaW8A8GemvLaunch,
     *,
     cc: int,
     rows: int,
@@ -858,10 +927,10 @@ def _assert_nvidia_gemv_schedule(
         if (cc == 89 and block_size in (128, 256))
         else (4 if (rows <= 4 or block_size == 128 or (cc >= 120 and block_size == 256)) else 2)
     )
-    rpw = sched.rows_per_warp  # type: ignore[attr-defined]
-    sk = sched.split_k  # type: ignore[attr-defined]
-    wk = sched.warps_k  # type: ignore[attr-defined]
-    wn = sched.warps_n  # type: ignore[attr-defined]
+    rpw = sched.rows_per_warp
+    sk = sched.split_k
+    wk = sched.warps_k
+    wn = sched.warps_n
     bpr = in_features // block_size
     expected: dict[int, tuple[int, int, int, bool]] = {
         14336: (2, 2, 1, False)
@@ -891,7 +960,7 @@ def _assert_nvidia_gemv_schedule(
     assert (rpw, wn, wk) == (exp_rpw, exp_wn, exp_wk)
     assert (sk > 1) is exp_sk_gt1
 
-    maxnreg = sched.maxnreg  # type: ignore[attr-defined]
+    maxnreg = sched.maxnreg
     if cc < 120 or block_size == 64:
         assert maxnreg is None
     elif block_size == 128:
@@ -904,14 +973,69 @@ def _assert_nvidia_gemv_schedule(
         assert maxnreg is None
 
 
-def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
-    from piper_kernels._triton.targets import AcceleratorTarget  # noqa: PLC0415
-    from piper_kernels.ops._linear.convrot.trellis._nvidia import (  # noqa: PLC0415
-        policy as nvidia_policy,
+def _plan_nvidia_gemv(
+    accel: AcceleratorTarget,
+    num_sms: int,
+    rows: int,
+    *,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    stream_bytes: int | None = None,
+    has_bias: bool = False,
+) -> nvidia_backend.NvidiaW8A8GemvLaunch | None:
+    plan = nvidia_backend.BACKEND.plan_prepared(
+        nvidia_backend.LinearPlanInputs(
+            target=accel,
+            rows=rows,
+            out_features=out_features,
+            in_features=in_features,
+            block_size=block_size,
+            num_sms=num_sms,
+            stream_bytes=stream_bytes,
+            min_stream_bytes=stream_bytes,
+            has_bias=has_bias,
+        )
     )
+    if plan.kernel is None or plan.kernel.name != "gemv_w8a8":
+        return None
+    assert isinstance(plan.kernel.config, nvidia_backend.NvidiaW8A8GemvLaunch)
+    return plan.kernel.config
 
-    assert nvidia_policy.NVIDIA_W8A8_GEMV_MAX_ROWS == 8
-    assert nvidia_policy.NVIDIA_GLUON_W8A8_MAX_ROWS == 256
+
+def _plan_nvidia_gluon(
+    accel: AcceleratorTarget,
+    num_sms: int,
+    rows: int,
+    *,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    stream_bytes: int | None = None,
+) -> nvidia_backend.NvidiaGluonW8A8Launch | None:
+    plan = nvidia_backend.BACKEND.plan_prepared(
+        nvidia_backend.LinearPlanInputs(
+            target=accel,
+            rows=rows,
+            out_features=out_features,
+            in_features=in_features,
+            block_size=block_size,
+            num_sms=num_sms,
+            stream_bytes=stream_bytes,
+            min_stream_bytes=stream_bytes,
+        )
+    )
+    if plan.kernel is None or plan.kernel.name != "gluon_w8a8":
+        return None
+    assert isinstance(plan.kernel.config, nvidia_backend.NvidiaGluonW8A8Launch)
+    return plan.kernel.config
+
+
+def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
+    sm120_arch = nvidia_tuning.resolve_arch_tuning(AcceleratorTarget("cuda", "sm120"))
+    assert sm120_arch is not None
+    assert sm120_arch.gemv.max_rows == 8
+    assert sm120_arch.gluon.max_rows == 256
 
     def _check_gemv(accel: AcceleratorTarget, cc: int) -> None:
         for rows in (1, 2, 3, 4, 5, 8):
@@ -921,26 +1045,25 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                 (256, 4096),
                 (256, 16384),
             ):
-                for dtype in (torch.float16, torch.bfloat16, torch.float32):
-                    for out_features in (64, 1024, 2048, 4096, 14336):
-                        sched = nvidia_policy.select_w8a8_gemv_schedule(
-                            accel,
-                            170,
-                            rows,
-                            out_features=out_features,
-                            in_features=in_features,
-                            block_size=block_size,
-                            input_dtype=dtype,
-                        )
-                        _assert_w8a8_gemv_contract(sched, rows, out_features)
-                        _assert_nvidia_gemv_schedule(
-                            sched,
-                            cc=cc,
-                            rows=rows,
-                            out_features=out_features,
-                            in_features=in_features,
-                            block_size=block_size,
-                        )
+                for out_features in (64, 1024, 2048, 4096, 14336):
+                    sched = _plan_nvidia_gemv(
+                        accel,
+                        170,
+                        rows,
+                        out_features=out_features,
+                        in_features=in_features,
+                        block_size=block_size,
+                    )
+                    _assert_w8a8_gemv_contract(sched, rows, out_features)
+                    assert sched is not None
+                    _assert_nvidia_gemv_schedule(
+                        sched,
+                        cc=cc,
+                        rows=rows,
+                        out_features=out_features,
+                        in_features=in_features,
+                        block_size=block_size,
+                    )
 
         # Non-power-of-2 K uses the largest power-of-2 divisor of blocks_per_row; odd bpr stays 1.
         for sms, out_f, in_f, exp_rpw, exp_wn, exp_wk, exp_sk_gt1 in (
@@ -954,14 +1077,13 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
             (80, 2048, 4096, 1 if cc >= 120 else 2, 2 if cc >= 120 else 1, 1, False),
             (80, 1024, 4096, 1, 1, 2, False),
         ):
-            sched_k = nvidia_policy.select_w8a8_gemv_schedule(
+            sched_k = _plan_nvidia_gemv(
                 accel,
                 sms,
                 1,
                 out_features=out_f,
                 in_features=in_f,
                 block_size=256,
-                input_dtype=torch.bfloat16,
             )
             _assert_w8a8_gemv_contract(sched_k, 1, out_f)
             assert sched_k is not None
@@ -973,33 +1095,34 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
             )
             assert (sched_k.split_k > 1) is exp_sk_gt1
 
-        for rows, out_f, in_f, bs, dtype in (
-            (0, 4096, 4096, 256, torch.bfloat16),
-            (9, 4096, 4096, 256, torch.bfloat16),
-            (2, 4096, 4096, 32, torch.bfloat16),
-            (2, 4096, 4608, 192, torch.bfloat16),
-            (2, 4096, 4480, 224, torch.bfloat16),
-            (4, 4096, 2**30, 256, torch.bfloat16),
+        for rows, out_f, in_f, bs in (
+            (0, 4096, 4096, 256),
+            (9, 4096, 4096, 256),
+            (2, 4096, 4096, 32),
+            (2, 4096, 4608, 192),
+            (2, 4096, 4480, 224),
+            (4, 4096, 2**30, 256),
         ):
             assert (
-                nvidia_policy.select_w8a8_gemv_schedule(
+                _plan_nvidia_gemv(
                     accel,
                     170,
                     rows,
                     out_features=out_f,
                     in_features=in_f,
                     block_size=bs,
-                    input_dtype=dtype,
                 )
                 is None
             )
 
     def _check_gluon(accel: AcceleratorTarget, cc: int) -> None:
-        assert nvidia_policy.gluon_w8a8_max_rows(accel) == (128 if cc == 89 else 256)
-        assert nvidia_policy.gluon_w8a8_max_rows(accel, out_features=4096, in_features=4096) == (
+        arch = nvidia_tuning.resolve_arch_tuning(accel)
+        assert arch is not None
+        assert nvidia_tuning.gluon_w8a8_max_rows(arch) == (128 if cc == 89 else 256)
+        assert nvidia_tuning.gluon_w8a8_max_rows(arch, out_features=4096, in_features=4096) == (
             128 if cc == 89 else 256
         )
-        assert nvidia_policy.gluon_w8a8_max_rows(accel, out_features=14336, in_features=4096) == 256
+        assert nvidia_tuning.gluon_w8a8_max_rows(arch, out_features=14336, in_features=4096) == 256
         for rows in (9, 16, 32, 64, 96, 128, 192, 256):
             for block_size, in_features in (
                 (64, 4096),
@@ -1010,10 +1133,10 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                 for out_features in (4096, 14336):
                     if out_features == 14336 and in_features == 14336:
                         continue
-                    shape_max_rows = nvidia_policy.gluon_w8a8_max_rows(
-                        accel, out_features=out_features, in_features=in_features
+                    shape_max_rows = nvidia_tuning.gluon_w8a8_max_rows(
+                        arch, out_features=out_features, in_features=in_features
                     )
-                    sched = nvidia_policy.select_gluon_w8a8_schedule(
+                    sched = _plan_nvidia_gluon(
                         accel,
                         170,
                         rows,
@@ -1041,7 +1164,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
             (16, 64, 512, 256, 4),
         ):
             assert (
-                nvidia_policy.select_gluon_w8a8_schedule(
+                _plan_nvidia_gluon(
                     accel,
                     170,
                     rows,
@@ -1058,31 +1181,88 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
         _check_gemv(accel, cc)
         _check_gluon(accel, cc)
 
-    for cc_other, sms in ((75, 68),):
-        other = AcceleratorTarget("cuda", f"sm{cc_other}")
-        assert (
-            nvidia_policy.select_w8a8_gemv_schedule(
-                other,
-                sms,
-                2,
-                out_features=4096,
-                in_features=4096,
-                block_size=256,
-                input_dtype=torch.bfloat16,
-            )
-            is None
+    other = AcceleratorTarget("cuda", "sm75")
+    assert (
+        _plan_nvidia_gemv(
+            other,
+            68,
+            2,
+            out_features=4096,
+            in_features=4096,
+            block_size=256,
         )
-        assert (
-            nvidia_policy.select_gluon_w8a8_schedule(
-                other,
-                sms,
-                16,
-                out_features=4096,
-                in_features=4096,
-                block_size=256,
-            )
-            is None
+        is None
+    )
+    assert (
+        _plan_nvidia_gluon(
+            other,
+            68,
+            16,
+            out_features=4096,
+            in_features=4096,
+            block_size=256,
         )
+        is None
+    )
+
+
+def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
+    """Verify NVIDIA plan.config maxnreg parity, alignment fallback, pinning, and SM8x PDL guard."""
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    sm120_arch = nvidia_tuning.resolve_arch_tuning(sm120)
+    assert sm120_arch is not None
+
+    biased_cfg = _plan_nvidia_gemv(
+        sm120, 170, 1, out_features=4096, in_features=4096, block_size=128, has_bias=True
+    )
+    assert biased_cfg is not None
+    assert biased_cfg.maxnreg is None
+
+    multi_plan = nvidia_backend.BACKEND.plan_multi(
+        nvidia_backend.LinearPlanInputs(
+            target=sm120,
+            rows=1,
+            out_features=8192,
+            in_features=4096,
+            block_size=128,
+            num_sms=170,
+            num_projs=2,
+        )
+    )
+    assert multi_plan is not None
+    assert isinstance(multi_plan.config, nvidia_backend.NvidiaW8A8GemvLaunch)
+    assert multi_plan.config.maxnreg is None
+
+    for sm8x in ("sm80", "sm86", "sm89"):
+        with pytest.raises(ValueError, match="SM12x"):
+            nvidia_tuning.validate_tuning(
+                replace(nvidia_tuning.ARCH_TUNINGS[sm8x], use_pdl=True),
+                arch=sm8x,
+            )
+
+    misaligned = nvidia_backend.BACKEND.plan_prepared(
+        nvidia_backend.LinearPlanInputs(
+            target=sm120,
+            rows=1,
+            out_features=4096,
+            in_features=4096,
+            block_size=256,
+            num_sms=170,
+            bs_ptr_align=4,
+        )
+    )
+    assert misaligned.kernel is None
+    pinned = nvidia_backend.make_backend(sm120_arch).plan_prepared(
+        nvidia_backend.LinearPlanInputs(
+            target=AcceleratorTarget("cuda", "sm80"),
+            rows=1,
+            out_features=4096,
+            in_features=4096,
+            block_size=256,
+            num_sms=170,
+        )
+    )
+    assert pinned.kernel is not None
 
 
 def test_copy_and_pin_contracts() -> None:
@@ -1177,10 +1357,29 @@ def test_copy_and_pin_contracts() -> None:
 
 def _compile_and_assert_zero_spills(
     target: GPUTarget,
-    **kwargs: object,
+    *,
+    rows: int,
+    out_features: int,
+    input_features: int,
+    block_size: int,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None = None,
+    num_sms: int = 64,
+    num_projs: int = 1,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     spills_by_hash, compile_fn = capture_cuda_spill_stores()
-    kernels = compile_trellis_kernels(target, compile_fn=compile_fn, **kwargs)  # type: ignore[arg-type]
+    kernels = compile_trellis_kernels(
+        target,
+        rows=rows,
+        out_features=out_features,
+        input_features=input_features,
+        block_size=block_size,
+        input_dtype=input_dtype,
+        bias_dtype=bias_dtype,
+        num_sms=num_sms,
+        num_projs=num_projs,
+        compile_fn=compile_fn,
+    )
     assert kernels
     for name, compiled in kernels.items():
         asm = compiled.asm
@@ -3075,7 +3274,6 @@ def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
     ]
     if dtype is not torch.float32:
         biases.append(torch.randn(out_features, dtype=torch.float32, device="cuda"))
-    from piper_kernels._triton.targets import AcceleratorTarget  # noqa: PLC0415
 
     expect_gluon = rows <= (
         128 if AcceleratorTarget.from_device(x.device).is_cuda_capability(8, 9) else 256
@@ -3705,8 +3903,11 @@ def test_gpu_rdna4_gluon_w8a8_splitk_matches_int8(
     def _run_and_record(bias_tensor: torch.Tensor | None) -> tuple[torch.Tensor, list[str]]:
         launched: list[str] = []
 
-        def _record_launch(metadata: object) -> None:
-            data = metadata.get()  # type: ignore[attr-defined]
+        class _LaunchMetadata(Protocol):
+            def get(self) -> object: ...
+
+        def _record_launch(metadata: _LaunchMetadata) -> None:
+            data = metadata.get()
             if isinstance(data, dict) and "name" in data:
                 launched.append(str(data["name"]))
 
@@ -3930,12 +4131,13 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
         out = F.linear(x, weight, bias)
         assert out.device == torch.device("cuda:1")
         assert torch.cuda.current_device() == 0
+        assert weight.row_offsets is not None
         expected = trellis_reference.linear_w8a8(
             x.cpu(),
             weight.bitstreams.cpu(),
             weight.block_scales.cpu(),
             weight.scale.cpu(),
-            weight.row_offsets.cpu(),  # type: ignore[union-attr]
+            weight.row_offsets.cpu(),
             bias.cpu(),
             weight.block_size,
             weight.group_size,
@@ -4072,13 +4274,13 @@ def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
     bias = torch.randn(out_features, dtype=torch.bfloat16, device="cuda") * 0.05
 
     captured_grids: list[tuple[str, tuple[int, ...]]] = []
-    orig_run = triton.runtime.JITFunction.run
+    orig_run: Any = triton.runtime.JITFunction.run
 
     def _recording_run(self: object, *args: object, grid: object, **kwargs: object) -> object:
         name = getattr(getattr(self, "fn", None), "__name__", "")
         if isinstance(grid, tuple):
             captured_grids.append((str(name), tuple(int(g) for g in grid)))
-        return orig_run(self, *args, grid=grid, **kwargs)  # type: ignore[misc]
+        return orig_run(self, *args, grid=grid, **kwargs)
 
     monkeypatch.setattr(triton.runtime.JITFunction, "run", _recording_run)
     # K=2048 M=1 now takes the single-launch fused kernel on F.linear; exercise the
@@ -4161,7 +4363,7 @@ def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
         (1, 2048, 512, 256),
         (1, 2048, 8192, 256),
     ):
-        kernels = compile_trellis_kernels(
+        kernels = _capture_compile_asts(
             target,
             rows=rows,
             out_features=out_f,
@@ -4169,7 +4371,6 @@ def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
             block_size=bs,
             input_dtype=torch.bfloat16,
             num_sms=64,
-            compile_fn=lambda src, _t, _o: src,  # type: ignore[arg-type, return-value]
         )
         assert "fused_rotquant_gemv" not in kernels, (rows, out_f, in_f, bs)
 
@@ -4427,7 +4628,7 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         (1, 20480, 2048, 256, 2),
         (2, 4096, 8192, 256, 2),
     ):
-        kernels = compile_trellis_kernels(
+        kernels = _capture_compile_asts(
             target,
             rows=rows,
             out_features=out_f,
@@ -4436,7 +4637,6 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
             input_dtype=torch.bfloat16,
             num_sms=32,
             num_projs=num_projs,
-            compile_fn=lambda src, _t, _o: src,  # type: ignore[arg-type, return-value]
         )
         assert "gemv_int8_multiwarp" not in kernels, (rows, out_f, in_f, bs, num_projs)
         assert "gemv_int8_multi_lds" not in kernels, (rows, out_f, in_f, bs, num_projs)
@@ -4449,7 +4649,7 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         ("gfx1200", 16, 256, "trellis_int8_dot4_splitk_gemv_kernel"),
         ("gfx1200", 14, 256, "trellis_int8_dot4_lds_gemv_kernel"),
     ):
-        ks = compile_trellis_kernels(
+        ks = _capture_compile_asts(
             GPUTarget("hip", arch, 32),
             rows=1,
             out_features=out_f,
@@ -4457,9 +4657,8 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
             block_size=256,
             input_dtype=torch.bfloat16,
             num_sms=num_wgps,
-            compile_fn=lambda src, _t, _o: src,  # type: ignore[arg-type, return-value]
         )
-        assert ks["gemv_int8_multiwarp"].fn.__name__ == expected_name  # type: ignore[attr-defined]
+        assert ks["gemv_int8_multiwarp"].fn.__name__ == expected_name
 
 
 @pytest.mark.gpu

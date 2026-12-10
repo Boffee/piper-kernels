@@ -1,55 +1,18 @@
 """RDNA4 Gluon wave32 ``ds_bpermute_b32`` + ``v_dot4_i32_i8`` W8A8 Linear GEMV."""
 
 # Gluon JIT kernels and constexpr signatures are not fully modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 # pyright: reportReturnType=false
 
 from __future__ import annotations
 
-import torch
-import triton
-from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
-from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton._amd_gluon_wave32 import dodge_rdna4_wave_cliff
-from piper_kernels._triton.primitives import (
-    TRITON_FLOAT_POINTER_TYPES,
-    TritonCompileFn,
-    default_triton_compile,
-)
-from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_int8_dot4_gemv_accumulate_k_blocks,
 )
-
-from .._splitk_reduce import launch_w8a8_splitk_reduce
-from ..contracts import MAX_MULTI_GEMV_PROJS, GluonW8A8Launch, TrellisMultiGemvSlots
-from .policy import Rdna4Int8GemvSchedule
-
-_GFX1201_WAVE_GRID_PAD_OFFSET = 256
-_GFX1201_WIDE_M_MAX_PAD_N = 4352
-
-
-def _resolve_int8_gemv_grid_n(
-    out_features: int,
-    *,
-    block_m: int,
-    num_warps: int,
-    is_splitk: bool,
-) -> int:
-    """Pad wave32 ``grid_x`` past gfx1201's 2048-CTA occupancy-multiple stall windows.
-
-    Extra CTAs exit immediately on ``pid_n >= out_features``. For ``block_m > 4``
-    (higher VGPR count), only pad up through the 2048/4096 cliffs so large
-    ``N`` shapes like 14336 keep balanced multi-wave scheduling.
-    """
-    if num_warps != 1 or is_splitk or (block_m > 4 and out_features > _GFX1201_WIDE_M_MAX_PAD_N):
-        return out_features
-    return dodge_rdna4_wave_cliff(out_features, 1, pad_ctas=_GFX1201_WAVE_GRID_PAD_OFFSET)
 
 
 @gluon.jit
@@ -231,153 +194,6 @@ def trellis_int8_dot4_gemv_kernel(
         has_bias=has_bias,
         unroll_k=unroll_k,
         fast_bpr2=fast_bpr2,
-    )
-
-
-def launch_w8a8_gemv(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    row_offsets: torch.Tensor,
-    bias: torch.Tensor | None,
-    output: torch.Tensor,
-    *,
-    launch: GluonW8A8Launch,
-    schedule: Rdna4Int8GemvSchedule,
-) -> bool:
-    """Launch RDNA4 Gluon INT8 ``v_dot4_i32_i8`` W8A8 GEMV when aligned; else return False."""
-    x_align = 8 if launch.block_size == 256 else 4
-    if (
-        bitstreams.data_ptr() % 4 != 0
-        or input_qdata.data_ptr() % x_align != 0
-        or bitstreams.numel() < 4
-        or bitstreams.numel() % 4 != 0
-    ):
-        return False
-
-    is_splitk = schedule.split_k > 1
-    row_scale = scale.reshape(-1)
-    grid_n = _resolve_int8_gemv_grid_n(
-        launch.n,
-        block_m=schedule.block_m,
-        num_warps=schedule.num_warps,
-        is_splitk=is_splitk,
-    )
-    fast_bpr2 = (not is_splitk) and (schedule.block_m == 1) and (launch.blocks_per_row == 2)
-    grid = (
-        grid_n,
-        triton.cdiv(launch.m, schedule.block_m),
-        schedule.split_k,
-    )
-    with device_context(input_qdata.device):
-        if is_splitk:
-            partial = torch.empty(
-                (schedule.split_k, launch.m, launch.n),
-                device=input_qdata.device,
-                dtype=torch.int32,
-            )
-            kernel_out = partial
-            kernel_bias = None
-        else:
-            partial = None
-            kernel_out = output
-            kernel_bias = bias
-
-        trellis_int8_dot4_gemv_kernel[grid](
-            input_qdata.view(torch.uint32),
-            input_scale.reshape(-1),
-            bitstreams.view(-1),
-            block_scales,
-            row_scale,
-            kernel_bias,
-            row_offsets,
-            kernel_out,
-            launch.m,
-            launch.n,
-            launch.blocks_per_row,
-            schedule.split_k,
-            block_size=launch.block_size,
-            block_m=schedule.block_m,
-            is_splitk=is_splitk,
-            has_bias=(not is_splitk) and launch.has_bias,
-            unroll_k=schedule.unroll_k,
-            fast_bpr2=fast_bpr2,
-            num_warps=schedule.num_warps,
-        )
-        if partial is not None:
-            launch_w8a8_splitk_reduce(
-                partial,
-                input_scale,
-                row_scale,
-                bias,
-                output,
-                m=launch.m,
-                n=launch.n,
-                split_k=schedule.split_k,
-                explicit_bias_fma=False,
-            )
-    return True
-
-
-def compile_int8_gemv(
-    target: GPUTarget,
-    *,
-    schedule: Rdna4Int8GemvSchedule,
-    block_size: int,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    fast_bpr2: bool = False,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile the RDNA4 Gluon INT8 ``v_dot4_i32_i8`` W8A8 GEMV kernel offline for ``target``."""
-    if input_dtype not in TRITON_FLOAT_POINTER_TYPES:
-        raise ValueError(f"Unsupported RDNA4 INT8 GEMV input dtype: {input_dtype}")
-    if bias_dtype is not None and bias_dtype not in TRITON_FLOAT_POINTER_TYPES:
-        raise ValueError(f"Unsupported RDNA4 INT8 GEMV bias dtype: {bias_dtype}")
-
-    is_splitk = schedule.split_k > 1
-    out_ty = "*i32" if is_splitk else TRITON_FLOAT_POINTER_TYPES[input_dtype]
-    has_bias = (not is_splitk) and (bias_dtype is not None)
-
-    signature: dict[str, str] = {
-        "xq_u32_ptr": "*u32",
-        "x_scale_ptr": "*fp32",
-        "bs_u8_ptr": "*u8",
-        "bscale_u8_ptr": "*u8",
-        "rscale_ptr": "*fp32",
-        **({"bias_ptr": TRITON_FLOAT_POINTER_TYPES[bias_dtype]} if has_bias and bias_dtype else {}),
-        "row_offsets_ptr": "*i32",
-        "out_ptr": out_ty,
-        "rows": "i32",
-        "out_features": "i32",
-        "blocks_per_row": "i32",
-        "split_k": "i32",
-    }
-    constexprs: dict[str, object] = {
-        **({} if has_bias else {"bias_ptr": None}),
-        "block_size": block_size,
-        "block_m": schedule.block_m,
-        "is_splitk": is_splitk,
-        "has_bias": has_bias,
-        "unroll_k": schedule.unroll_k,
-        "fast_bpr2": (not is_splitk) and (schedule.block_m == 1) and fast_bpr2,
-    }
-    attrs = {
-        (trellis_int8_dot4_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    return compile_fn(
-        GluonASTSource(
-            trellis_int8_dot4_gemv_kernel,
-            signature,
-            constexprs=constexprs,
-            attrs=attrs,
-        ),
-        target,
-        {"num_warps": schedule.num_warps},
     )
 
 
@@ -596,122 +412,7 @@ def trellis_int8_dot4_multi_gemv_kernel(
     )
 
 
-def launch_w8a8_multi_gemv(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    slots: TrellisMultiGemvSlots,
-    *,
-    schedule: Rdna4Int8GemvSchedule,
-) -> bool:
-    """Launch fused RDNA4 multi-projection W8A8 GEMV across 2..4 aligned siblings."""
-    x_align = 8 if slots.block_size == 256 else 4
-    if (
-        schedule.split_k != 1
-        or input_qdata.data_ptr() % x_align != 0
-        or any(
-            bs.data_ptr() % 4 != 0 or bs.numel() < 4 for bs in slots.bitstreams[: slots.num_projs]
-        )
-    ):
-        return False
-
-    grid_n = _resolve_int8_gemv_grid_n(
-        slots.total_n,
-        block_m=schedule.block_m,
-        num_warps=schedule.num_warps,
-        is_splitk=False,
-    )
-    fast_bpr2 = (schedule.block_m == 1) and (slots.blocks_per_row == 2)
-    grid = (grid_n, triton.cdiv(slots.m, schedule.block_m))
-    proj_args = [
-        arg
-        for i in range(MAX_MULTI_GEMV_PROJS)
-        for arg in (
-            slots.bitstreams[i],
-            slots.block_scales[i],
-            slots.scales[i],
-            slots.biases[i],
-            slots.row_offsets[i],
-            slots.outputs[i],
-            slots.ns[i],
-        )
-    ]
-    with device_context(input_qdata.device):
-        trellis_int8_dot4_multi_gemv_kernel[grid](
-            input_qdata.view(torch.uint32),
-            input_scale.reshape(-1),
-            *proj_args,
-            slots.m,
-            slots.blocks_per_row,
-            num_projs=slots.num_projs,
-            block_size=slots.block_size,
-            block_m=schedule.block_m,
-            bias_mask=slots.bias_mask,
-            unroll_k=schedule.unroll_k,
-            fast_bpr2=fast_bpr2,
-            num_warps=schedule.num_warps,
-        )
-    return True
-
-
-def compile_int8_multi_gemv(
-    target: GPUTarget,
-    *,
-    num_projs: int,
-    schedule: Rdna4Int8GemvSchedule,
-    block_size: int,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    fast_bpr2: bool = False,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile the RDNA4 multi-projection W8A8 GEMV kernel offline for ``target``."""
-    out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
-    bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
-    bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
-    signature: dict[str, str] = {"xq_u32_ptr": "*u32", "x_scale_ptr": "*fp32"}
-    for i in range(4):
-        signature.update(
-            {
-                f"bs{i}_ptr": "*u8",
-                f"bscale{i}_ptr": "*u8",
-                f"rscale{i}_ptr": "*fp32",
-                f"bias{i}_ptr": bias_ty,
-                f"roff{i}_ptr": "*i32",
-                f"out{i}_ptr": out_ty,
-                f"n{i}": "i32",
-            }
-        )
-    signature.update({"rows": "i32", "blocks_per_row": "i32"})
-    constexprs: dict[str, object] = {
-        "num_projs": num_projs,
-        "block_size": block_size,
-        "block_m": schedule.block_m,
-        "bias_mask": bias_mask,
-        "unroll_k": schedule.unroll_k,
-        "fast_bpr2": (schedule.block_m == 1) and fast_bpr2,
-    }
-    attrs = {
-        (trellis_int8_dot4_multi_gemv_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    return compile_fn(
-        GluonASTSource(
-            trellis_int8_dot4_multi_gemv_kernel,
-            signature,
-            constexprs=constexprs,
-            attrs=attrs,
-        ),
-        target,
-        {"num_warps": schedule.num_warps},
-    )
-
-
 __all__ = [
-    "compile_int8_gemv",
-    "compile_int8_multi_gemv",
-    "launch_w8a8_gemv",
-    "launch_w8a8_multi_gemv",
     "trellis_int8_dot4_gemv_kernel",
     "trellis_int8_dot4_multi_gemv_kernel",
 ]

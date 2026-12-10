@@ -8,31 +8,18 @@ memory latency while preserving bit-exact ``ConvRotInt8`` parity.
 """
 
 # Gluon JIT kernels and constexpr signatures are not fully modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
+# ruff: noqa: PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 # pyright: reportReturnType=false
 
 from __future__ import annotations
 
-import torch
-import triton
-from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.extra import libdevice
 
-from piper_kernels._triton._amd_gluon_wave32 import (
-    compile_rdna4_lds_gluon_kernel,
-    gluon_wave32_basis,
-)
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.primitives import (
-    TRITON_FLOAT_POINTER_TYPES,
-    TritonCompileFn,
-    default_triton_compile,
-)
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton._amd_gluon_wave32 import gluon_wave32_basis
 from piper_kernels.weights.trellis._amd.b64 import (
     decode_lds_half,
     load_b64_evict,
@@ -40,8 +27,6 @@ from piper_kernels.weights.trellis._amd.b64 import (
     load_row_meta_2d,
 )
 from piper_kernels.weights.trellis._amd.gemv_int8 import gluon_step_bits_v2_2
-
-from .policy import Rdna4FusedRotQuantGemvSchedule
 
 
 @gluon.jit
@@ -390,89 +375,4 @@ def trellis_fused_rotquant_gemv_kernel(
             )
 
 
-def launch_fused_rotquant_gemv(
-    input_2d: torch.Tensor,
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    row_offsets: torch.Tensor,
-    bias: torch.Tensor | None,
-    output: torch.Tensor,
-    *,
-    schedule: Rdna4FusedRotQuantGemvSchedule,
-) -> bool:
-    """Launch the single-kernel RDNA4 fused rotate+quant+Trellis GEMV if pointer-aligned."""
-    if bitstreams.data_ptr() % 8 != 0 or bitstreams.numel() < 8 or block_scales.data_ptr() % 4 != 0:
-        return False
-
-    rows, in_features = input_2d.shape
-    out_features = block_scales.shape[0]
-    bias_arg = bias if bias is not None else output
-    fence_opts = lds_only_fence_options(True)
-    with device_context(input_2d.device):
-        trellis_fused_rotquant_gemv_kernel[(schedule.grid_n,)](
-            input_2d,
-            bitstreams.view(-1),
-            block_scales,
-            scale.reshape(-1),
-            bias_arg,
-            row_offsets,
-            output,
-            rows,
-            out_features,
-            schedule.rows_per_warp,
-            in_features=in_features,
-            block_m=schedule.block_m,
-            nw=schedule.num_warps,
-            has_bias=(bias is not None),
-            num_warps=schedule.num_warps,
-            **fence_opts,
-        )
-    return True
-
-
-def compile_fused_rotquant_gemv(
-    target: GPUTarget,
-    *,
-    schedule: Rdna4FusedRotQuantGemvSchedule,
-    in_features: int,
-    input_dtype: torch.dtype,
-    bias_dtype: torch.dtype | None = None,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile the RDNA4 single-launch fused rotate+quant+Trellis GEMV offline."""
-    in_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
-    bias_ty = in_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
-    signature = {
-        "x_ptr": in_ty,
-        "bs_u8_ptr": "*u8",
-        "bscale_u8_ptr": "*u8",
-        "rscale_ptr": "*fp32",
-        "bias_ptr": bias_ty,
-        "row_offsets_ptr": "*i32",
-        "out_ptr": in_ty,
-        "rows": "i32",
-        "out_features": "i32",
-        "rows_per_warp": "i32",
-    }
-    constexprs: dict[str, object] = {
-        "in_features": in_features,
-        "block_m": schedule.block_m,
-        "nw": schedule.num_warps,
-        "has_bias": bias_dtype is not None,
-    }
-    return compile_rdna4_lds_gluon_kernel(
-        trellis_fused_rotquant_gemv_kernel,
-        target,
-        signature,
-        constexprs,
-        num_warps=schedule.num_warps,
-        compile_fn=compile_fn,
-    )
-
-
-__all__ = [
-    "compile_fused_rotquant_gemv",
-    "launch_fused_rotquant_gemv",
-    "trellis_fused_rotquant_gemv_kernel",
-]
+__all__ = ["trellis_fused_rotquant_gemv_kernel"]

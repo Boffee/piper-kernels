@@ -202,7 +202,7 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
 
 # Legacy private-plumbing imports in tests/ (exempting reference, targets, vendor tuning/backend).
 _MAX_TEST_PRIVATE_IMPORT_FILES = 103
-_MAX_TEST_PRIVATE_IMPORTS = 335
+_MAX_TEST_PRIVATE_IMPORTS = 334
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
 _MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 12
@@ -220,14 +220,14 @@ _MAX_HOST_FILE_LEVEL_NOQA = 5
 #   `dispatch.py` are allowed; all other inline imports (PLC0415) are ratcheted.
 _MAX_INTERNAL_TYPE_CHECKING_FILES = 5
 _MAX_INTERNAL_TYPE_CHECKING_IMPORTS = 7
-_MAX_SRC_INLINE_IMPORT_FILES = 16
-_MAX_SRC_INLINE_IMPORTS = 66
+_MAX_SRC_INLINE_IMPORT_FILES = 14
+_MAX_SRC_INLINE_IMPORTS = 41
 
 # Path-based vendor-wall ratchets (lower monotonically as features seal _nvidia/_amd).
-_MAX_SHARED_ARCH_PREDICATE_FILES = 18
-_MAX_SHARED_ARCH_PREDICATE_HITS = 39
-_MAX_VENDOR_DOOR_BYPASS_FILES = 18
-_MAX_VENDOR_DOOR_BYPASS_EDGES = 43
+_MAX_SHARED_ARCH_PREDICATE_FILES = 17
+_MAX_SHARED_ARCH_PREDICATE_HITS = 37
+_MAX_VENDOR_DOOR_BYPASS_FILES = 16
+_MAX_VENDOR_DOOR_BYPASS_EDGES = 31
 
 _SHARED_ARCH_PREDICATE_ATTRS = frozenset(
     {
@@ -989,6 +989,19 @@ def test_architecture_detectors_catch_violations() -> None:
         )
         == []
     )
+    assert (
+        _tuning_purity_violations(
+            "from __future__ import annotations\n",
+            Path("ops/_linear/convrot/trellis/_amd/tuning.py"),
+            {"piper_kernels.ops._linear.convrot.trellis.contracts.MAX_MULTI_GEMV_PROJS"},
+        )
+        == []
+    )
+    assert _tuning_purity_violations(
+        "from __future__ import annotations\n",
+        Path("ops/_linear/convrot/trellis/_amd/tuning.py"),
+        {"piper_kernels.ops._linear.convrot.trellis._ops"},
+    )
 
     # 3-pillar vendor backend purity detector self-tests.
     bad_backend = (
@@ -1680,7 +1693,8 @@ def _tuning_purity_violations(
 
     for target in sorted(import_targets):
         parts = target.split(".")
-        if any(part in _BANNED_TUNING_MODULES for part in parts):
+        # Skip ``piper_kernels.<domain>`` so ``piper_kernels.ops.*`` is distinct from ``ops.py``.
+        if any(part in _BANNED_TUNING_MODULES for part in parts[2:]):
             issues.append(f"forbidden runtime import ({target})")
         if "contracts" in parts and parts[-1].endswith(_BANNED_TUNING_CONTRACT_SUFFIXES):
             issues.append(f"forbidden plan/backend contract import ({target})")

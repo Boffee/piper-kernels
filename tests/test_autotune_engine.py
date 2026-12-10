@@ -595,6 +595,14 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
         f"Uncovered trellis_kv tuning.json rules stages: {trellis_cov}"
     )
 
+    # Trellis linear tuning.json *.rules tables are auto-discovered for Model C readiness.
+    linear_cov = [(label, stage) for label, stage, _ in coverage if "convrot/trellis" in label]
+    assert linear_cov == [
+        ("ops/_linear/convrot/trellis/_amd", "int8_gemv"),
+        ("ops/_linear/convrot/trellis/_amd", "gluon"),
+        ("ops/_linear/convrot/trellis/_nvidia", "gluon"),
+    ]
+
     # Duplicate registrations and invalid stage attributes fail loudly.
     with pytest.raises(ValueError, match="Duplicate"):
         engine.register_stage(cuda_stages[0])
