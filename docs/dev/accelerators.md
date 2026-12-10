@@ -65,15 +65,25 @@ control plane, per-accelerator compute & tuning**:
        GPU kernels (`test_migrated_vendor_inits_are_docstring_only`).
   4. **No sideways vendor imports:** never import another feature's `_nvidia/` or `_amd/`
      folder.
-- **Strict 4-concept naming inside operator packages:**
-  - `*Config`: static leaf knobs for one GPU kernel/algorithm (defined in `tuning.py`).
-  - `*Rule` / `*Tuning`: typed per-GPU lookup table loaded from `tuning.json` (or
-    `tuning/<arch>.json`).
-  - `*Plan` / `*Inputs`: 1-shot dynamic per-call decisions exchanged between `backend.py` and
-    vendor-blind `dispatch.py` (lives in `contracts.py`, using shared pure integer geometry
-    helpers in `_planning.py`).
-  - `*Backend`: single vendor front door with 1-shot `plan_*` methods (`contracts.py`,
-    `backend.py`).
+- **Strict framework naming & contract-owned stage vocabulary inside 4-role packages**
+  (all zero-allowlist in `tests/test_architecture.py`):
+  - **Role suffixes** (`test_four_role_role_suffixes`):
+    - `tuning.py` / `_tuning.py`: public classes end in `*Config` (static leaf knobs), `*Rule`,
+      or `*Tuning` (`*ArchTuning` for the per-GPU root table loaded from `tuning.json`).
+    - `launch.py`: public classes end in `*Launch` (resolved dynamic launch specs).
+    - `backend.py`: exports `BACKEND`, `make_backend(arch=None)`, and `*Backend`.
+    - `contracts.py`: vendor-neutral `*Plan` / `*Inputs` / `*Backend` (never `*Config`, `*Rule`,
+      `*Tuning`, `*Schedule`, or `*Launch`).
+  - **Contract-owned stage vocabulary** (`test_four_role_stage_vocabulary`):
+    - `contracts.py` declares `SHARED_STAGES: frozenset[str]` once for all cross-vendor stages
+      (e.g. `{"gemv", "gemm"}` or `{"encoder", "sparse_union", "frozen", "tail", "reduce"}`).
+    - Each vendor's `tuning.py` optionally declares `VENDOR_STAGES: frozenset[str]` for genuine
+      single-vendor sections/knobs (e.g. `scratch`, `use_pdl`, `quant`, `pdl_epilogue`).
+    - Every field on `*ArchTuning` (and therefore every `tuning.json` section and Model C
+      autotune stage) must belong to `SHARED_STAGES | VENDOR_STAGES`; `_amd` and `_nvidia`
+      `VENDOR_STAGES` must stay disjoint (when both vendors adopt the same stage, promote it to
+      `contracts.SHARED_STAGES`). Name stages by compute role (`gemv`, `gemm`, `frozen`, `tail`),
+      not compiler dialect (`gluon`/`triton`).
 - **Offline autotuning (`scripts/autotune/`, Model C two-phase stages):** Register stages with
   `register_stage(StageDefinition(...))` separating pure-CPU search definitions (`shapes`,
   declarative `space` of `CandidateFamily` / `FixedCandidate` / `Refine` / `Guard` entries,

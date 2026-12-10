@@ -23,18 +23,18 @@ from ..contracts import (
     w8a8_chunk_rows,
 )
 from .launch import (
-    NvidiaGluonW8A8Launch,
-    NvidiaW8A8GemvLaunch,
-    compile_gluon_w8a8,
-    compile_w8a8_gemv,
-    compile_w8a8_multi_gemv,
-    launch_w8a8,
-    launch_w8a8_gemv,
-    launch_w8a8_multi_gemv,
+    NvidiaGemmLaunch,
+    NvidiaGemvLaunch,
+    compile_gemm,
+    compile_gemv,
+    compile_gemv_multi,
+    launch_gemm,
+    launch_gemv,
+    launch_gemv_multi,
 )
 from .tuning import (
     NvidiaArchTuning,
-    gluon_w8a8_max_rows,
+    gemm_max_rows,
     resolve_arch_tuning,
 )
 
@@ -46,8 +46,8 @@ _GEMV_WARPS_K_TARGET_WARPS_PER_SM = 24
 _GEMV_WARPS_N2_MAX_ROWS_PER_SM = 32
 _GEMV_WARPS_N2_WIDE_MIN_BLOCKS = 32
 _GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES = 512 * 1024
-_GLUON_MIN_K_PER_SPLIT = 1024
-_GLUON_HIGH_TILE_SPLITK_MIN_WEIGHT_BYTES = 4 * 1024 * 1024
+_GEMM_MIN_K_PER_SPLIT = 1024
+_GEMM_HIGH_TILE_SPLITK_MIN_WEIGHT_BYTES = 4 * 1024 * 1024
 _SM120_LARGE_WEIGHT_MAX_SMALL_BATCH = 128
 _SM120_TMA_MIN_PRODUCT = 128 * 72
 
@@ -196,7 +196,7 @@ def _max_rpw(arch: NvidiaArchTuning, *, rows: int, block_size: int) -> int:
 def _select_gemv_launch(
     arch: NvidiaArchTuning,
     inp: LinearPlanInputs,
-) -> NvidiaW8A8GemvLaunch | None:
+) -> NvidiaGemvLaunch | None:
     gv = arch.gemv
     if (
         not 1 <= inp.rows <= gv.max_rows
@@ -231,7 +231,7 @@ def _select_gemv_launch(
             <= inp.out_features
             <= sms * _GEMV_WARPS_N2_MAX_ROWS_PER_SM
         ):
-            return NvidiaW8A8GemvLaunch(
+            return NvidiaGemvLaunch(
                 block_m=inp.rows,
                 block_k=_GEMV_BLOCK_K,
                 num_warps=2,
@@ -245,7 +245,7 @@ def _select_gemv_launch(
             (inp.rows <= 2 and blocks_per_row >= _GEMV_WARPS_N2_WIDE_MIN_BLOCKS)
             or inp.rows in (3, 4)
         ):
-            return NvidiaW8A8GemvLaunch(
+            return NvidiaGemvLaunch(
                 block_m=inp.rows,
                 block_k=_GEMV_BLOCK_K,
                 num_warps=2,
@@ -272,7 +272,7 @@ def _select_gemv_launch(
     elif inp.block_size == 128:
         maxnreg = gv.maxnreg_bs128_small_m if inp.rows <= 4 else gv.maxnreg_bs128_large_m
 
-    return NvidiaW8A8GemvLaunch(
+    return NvidiaGemvLaunch(
         block_m=inp.rows,
         block_k=_GEMV_BLOCK_K,
         num_warps=warps_k,
@@ -284,7 +284,7 @@ def _select_gemv_launch(
     )
 
 
-def _gemv_aligned(inp: LinearPlanInputs, spec: NvidiaW8A8GemvLaunch) -> bool:
+def _gemv_aligned(inp: LinearPlanInputs, spec: NvidiaGemvLaunch) -> bool:
     if inp.block_size <= 0:
         return False
     align = 8 if inp.block_size == 256 else 4
@@ -298,12 +298,12 @@ def _gemv_aligned(inp: LinearPlanInputs, spec: NvidiaW8A8GemvLaunch) -> bool:
     )
 
 
-def _select_gluon_launch(
+def _select_gemm_launch(
     arch: NvidiaArchTuning,
     inp: LinearPlanInputs,
-) -> NvidiaGluonW8A8Launch | None:
-    g = arch.gluon
-    max_rows = gluon_w8a8_max_rows(
+) -> NvidiaGemmLaunch | None:
+    gm = arch.gemm
+    max_rows = gemm_max_rows(
         arch,
         out_features=inp.out_features,
         in_features=inp.in_features,
@@ -318,7 +318,7 @@ def _select_gluon_launch(
         return None
 
     block_k = 128 if inp.block_size in (128, 256) else 64
-    regime = next(r.cfg for r in g.rules if inp.rows <= r.max_rows)
+    regime = next(r.cfg for r in gm.rules if inp.rows <= r.max_rows)
     blocks_per_row = inp.in_features // inp.block_size
     min_stored, max_stored = stored_bytes_bounds(inp.block_size)
     min_bytes = inp.out_features * blocks_per_row * min_stored
@@ -352,11 +352,11 @@ def _select_gluon_launch(
         regime.max_part_bytes // max(1, inp.rows * inp.out_features * 4),
         max_sk_i32,
     )
-    min_blocks_per_split = max(2, (_GLUON_MIN_K_PER_SPLIT + inp.block_size - 1) // inp.block_size)
+    min_blocks_per_split = max(2, (_GEMM_MIN_K_PER_SPLIT + inp.block_size - 1) // inp.block_size)
     min_weight_bytes = (
         TRELLIS_SPLITK_MIN_WEIGHT_BYTES
         if output_tiles <= max(1, inp.num_sms)
-        else _GLUON_HIGH_TILE_SPLITK_MIN_WEIGHT_BYTES
+        else _GEMM_HIGH_TILE_SPLITK_MIN_WEIGHT_BYTES
     )
     raw_sk = (
         select_split_k(
@@ -374,32 +374,32 @@ def _select_gluon_launch(
         if max_sk_l2 > 1
         else 1
     )
-    return NvidiaGluonW8A8Launch(
+    return NvidiaGemmLaunch(
         block_m=regime.block_m,
         block_n=regime.block_n,
         block_k=block_k,
         warps_m=regime.warps_m,
         warps_n=regime.warps_n,
         split_k=1 << (raw_sk.bit_length() - 1),
-        maxnreg=g.bs256_maxnreg if inp.block_size == 256 else None,
+        maxnreg=gm.bs256_maxnreg if inp.block_size == 256 else None,
     )
 
 
-def _with_maxnreg(spec: NvidiaW8A8GemvLaunch, maxnreg: int | None) -> NvidiaW8A8GemvLaunch:
+def _with_maxnreg(spec: NvidiaGemvLaunch, maxnreg: int | None) -> NvidiaGemvLaunch:
     return spec if spec.maxnreg == maxnreg else replace(spec, maxnreg=maxnreg)
 
 
-def _gemv_effective_spec(spec: NvidiaW8A8GemvLaunch, *, has_bias: bool) -> NvidiaW8A8GemvLaunch:
+def _gemv_effective_spec(spec: NvidiaGemvLaunch, *, has_bias: bool) -> NvidiaGemvLaunch:
     return _with_maxnreg(spec, spec.maxnreg if (spec.split_k > 1 or not has_bias) else None)
 
 
 def _multi_gemv_effective_spec(
     arch: NvidiaArchTuning,
-    spec: NvidiaW8A8GemvLaunch,
+    spec: NvidiaGemvLaunch,
     *,
     block_size: int,
     bias_mask: int,
-) -> NvidiaW8A8GemvLaunch:
+) -> NvidiaGemvLaunch:
     uncap = bias_mask != 0 or (
         arch.gemv.uncap_multi_bs128_m1 and block_size == 128 and spec.block_m == 1
     )
@@ -429,20 +429,20 @@ class NvidiaBackend:
         if gemv is not None and _gemv_aligned(inp, gemv):
             spec = _gemv_effective_spec(gemv, has_bias=inp.has_bias)
             return PreparedLinearPlan(
-                KernelPlan("gemv_w8a8", partial(launch_w8a8_gemv, spec=spec), spec),
+                KernelPlan("gemv", partial(launch_gemv, spec=spec), spec),
                 budget,
             )
 
-        gluon = _select_gluon_launch(arch, inp)
+        gemm = _select_gemm_launch(arch, inp)
         if (
-            gluon is not None
+            gemm is not None
             and inp.x_ptr_align >= 16
             and inp.bs_ptr_align >= 4
             and inp.bs_len_align >= 4
             and (inp.min_stream_bytes is None or inp.min_stream_bytes >= 4)
         ):
             return PreparedLinearPlan(
-                KernelPlan("gluon_w8a8", partial(launch_w8a8, spec=gluon), gluon),
+                KernelPlan("gemm", partial(launch_gemm, spec=gemm), gemm),
                 budget,
             )
 
@@ -458,7 +458,7 @@ class NvidiaBackend:
         spec = _multi_gemv_effective_spec(
             arch, gemv, block_size=inp.block_size, bias_mask=inp.bias_mask
         )
-        return KernelPlan("gemv_w8a8_multi", partial(launch_w8a8_multi_gemv, spec=spec), spec)
+        return KernelPlan("gemv_multi", partial(launch_gemv_multi, spec=spec), spec)
 
     def plan_compile_candidates(self, inp: LinearPlanInputs) -> tuple[CompileCandidate, ...]:
         arch = self._resolve_arch(inp)
@@ -474,9 +474,9 @@ class NvidiaBackend:
                 )
                 candidates.append(
                     CompileCandidate(
-                        "gemv_w8a8_multi",
+                        "gemv_multi",
                         partial(
-                            compile_w8a8_multi_gemv,
+                            compile_gemv_multi,
                             spec=spec,
                             num_projs=inp.num_projs,
                             block_size=inp.block_size,
@@ -492,22 +492,22 @@ class NvidiaBackend:
             spec = _gemv_effective_spec(gemv, has_bias=inp.has_bias)
             candidates.append(
                 CompileCandidate(
-                    "gemv_w8a8",
-                    partial(compile_w8a8_gemv, spec=spec, block_size=inp.block_size),
+                    "gemv",
+                    partial(compile_gemv, spec=spec, block_size=inp.block_size),
                     spec,
-                    reduce_key="gluon_w8a8_reduce" if spec.split_k > 1 else None,
+                    reduce_key="gemv_reduce" if spec.split_k > 1 else None,
                     explicit_bias_fma=True,
                 )
             )
 
-        gluon = _select_gluon_launch(arch, inp)
-        if gluon is not None:
+        gemm = _select_gemm_launch(arch, inp)
+        if gemm is not None:
             candidates.append(
                 CompileCandidate(
-                    "gluon_w8a8",
-                    partial(compile_gluon_w8a8, spec=gluon, block_size=inp.block_size),
-                    gluon,
-                    reduce_key="gluon_w8a8_reduce" if gluon.split_k > 1 else None,
+                    "gemm",
+                    partial(compile_gemm, spec=gemm, block_size=inp.block_size),
+                    gemm,
+                    reduce_key="gemm_reduce" if gemm.split_k > 1 else None,
                     explicit_bias_fma=True,
                 )
             )
@@ -526,7 +526,7 @@ __all__ = [
     "BACKEND",
     "LinearPlanInputs",
     "NvidiaBackend",
-    "NvidiaGluonW8A8Launch",
-    "NvidiaW8A8GemvLaunch",
+    "NvidiaGemmLaunch",
+    "NvidiaGemvLaunch",
     "make_backend",
 ]

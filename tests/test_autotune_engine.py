@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import shutil
 from dataclasses import dataclass
@@ -574,6 +575,17 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
     # every active family must produce >=1 candidate, and writable prod configs must be covered.
     for defn in all_stages:
         engine.validate_stage_space(defn)
+        if defn.tuning is not None:
+            feature_pkg = defn.tuning.__name__.rsplit(".", 2)[0]
+            contracts_mod = importlib.import_module(f"{feature_pkg}.contracts")
+            allowed_stages = contracts_mod.SHARED_STAGES | getattr(
+                defn.tuning, "VENDOR_STAGES", frozenset()
+            )
+            stage_key = defn.rules_field or defn.stage_id.partition(".")[2]
+            assert stage_key in allowed_stages, (
+                f"Autotune stage {defn.stage_id!r} ({stage_key!r}) not in declared stages "
+                f"{sorted(allowed_stages)} for {defn.tuning.__name__}"
+            )
 
     # --describe formatting succeeds on CPU for both NVIDIA and AMD stages,
     # including partial-shape subsets (must not drop candidates on missing catch-all dims).
@@ -598,9 +610,9 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
     # Trellis linear tuning.json *.rules tables are auto-discovered for Model C readiness.
     linear_cov = [(label, stage) for label, stage, _ in coverage if "convrot/trellis" in label]
     assert linear_cov == [
-        ("ops/_linear/convrot/trellis/_amd", "int8_gemv"),
-        ("ops/_linear/convrot/trellis/_amd", "gluon"),
-        ("ops/_linear/convrot/trellis/_nvidia", "gluon"),
+        ("ops/_linear/convrot/trellis/_amd", "gemv"),
+        ("ops/_linear/convrot/trellis/_amd", "gemm"),
+        ("ops/_linear/convrot/trellis/_nvidia", "gemm"),
     ]
 
     # Duplicate registrations and invalid stage attributes fail loudly.

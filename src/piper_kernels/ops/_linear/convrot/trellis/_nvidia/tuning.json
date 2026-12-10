@@ -2,7 +2,7 @@
   "sm80": {
     "provenance": {"source": "manual"},
     "use_pdl": false,
-    "gluon": {
+    "gemm": {
       "rules": [
         {"max_rows": 16, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "warps_n": 4, "cta_mult": 8, "max_split_k": 8, "max_part_bytes": 16777216}},
         {"max_rows": 32, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "warps_n": 2, "cta_mult": 4, "max_split_k": 4, "max_part_bytes": 16777216}},
@@ -19,7 +19,7 @@
     "inherits": "sm80",
     "provenance": {"source": "manual"},
     "gemv": {"max_rpw_bs128": 2, "max_rpw_bs256_small_m": 2},
-    "gluon": {"l2_small_weight_max_rows": 128, "bs256_maxnreg": 128}
+    "gemm": {"l2_small_weight_max_rows": 128, "bs256_maxnreg": 128}
   },
   "sm120": {
     "inherits": "sm80",
@@ -38,7 +38,7 @@
       "maxnreg_bs128_large_m": 96,
       "uncap_multi_bs128_m1": true
     },
-    "gluon": {"bs256_maxnreg": 128}
+    "gemm": {"bs256_maxnreg": 128}
   },
   "sm121": {
     "inherits": "sm120",

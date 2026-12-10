@@ -31,8 +31,8 @@ from .kernels import (
 
 
 @dataclass(frozen=True, slots=True)
-class NvidiaW8A8GemvLaunch:
-    """Resolved NVIDIA SM80+ Gluon ``dp4a`` W8A8 GEMV launch spec."""
+class NvidiaGemvLaunch:
+    """Resolved NVIDIA SM80+ ``dp4a`` W8A8 GEMV launch spec."""
 
     block_m: int
     block_k: int
@@ -55,8 +55,8 @@ class NvidiaW8A8GemvLaunch:
 
 
 @dataclass(frozen=True, slots=True)
-class NvidiaGluonW8A8Launch:
-    """Resolved NVIDIA SM80+ Gluon SMEM W8A8 ``mma_v2`` launch spec."""
+class NvidiaGemmLaunch:
+    """Resolved NVIDIA SM80+ SMEM W8A8 ``mma_v2`` GEMM launch spec."""
 
     block_m: int
     block_n: int
@@ -127,7 +127,7 @@ def _single_w8a8_signature(
     }
 
 
-def launch_w8a8_gemv(
+def launch_gemv(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
@@ -137,9 +137,9 @@ def launch_w8a8_gemv(
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
-    spec: NvidiaW8A8GemvLaunch,
+    spec: NvidiaGemvLaunch,
 ) -> None:
-    """Launch SM80+ Gluon ``dp4a`` W8A8 GEMV."""
+    """Launch SM80+ ``dp4a`` W8A8 GEMV."""
     m, in_features = input_qdata.shape
     n, blocks_per_row = block_scales.shape
     is_splitk = spec.split_k > 1
@@ -192,16 +192,16 @@ def launch_w8a8_gemv(
             )
 
 
-def compile_w8a8_gemv(
+def compile_gemv(
     target: GPUTarget,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
     *,
-    spec: NvidiaW8A8GemvLaunch,
+    spec: NvidiaGemvLaunch,
     block_size: int,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the SM80+ Gluon ``dp4a`` W8A8 GEMV kernel offline."""
+    """Compile the SM80+ ``dp4a`` W8A8 GEMV kernel offline."""
     is_splitk = spec.split_k > 1
     return _compile_gluon(
         trellis_dp4a_w8a8_gemv_kernel,
@@ -227,14 +227,14 @@ def compile_w8a8_gemv(
     )
 
 
-def launch_w8a8_multi_gemv(
+def launch_gemv_multi(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     slots: TrellisMultiGemvSlots,
     *,
-    spec: NvidiaW8A8GemvLaunch,
+    spec: NvidiaGemvLaunch,
 ) -> None:
-    """Launch SM80+ Gluon ``dp4a`` W8A8 GEMV across 2..4 aligned siblings."""
+    """Launch SM80+ ``dp4a`` W8A8 GEMV across 2..4 aligned siblings."""
     total_tiles = sum(triton.cdiv(n, spec.block_n) for n in slots.ns[: slots.num_projs])
     launch_opts = gluon_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=spec.use_pdl)
     proj_args = [
@@ -271,17 +271,17 @@ def launch_w8a8_multi_gemv(
         )
 
 
-def compile_w8a8_multi_gemv(
+def compile_gemv_multi(
     target: GPUTarget,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
     *,
-    spec: NvidiaW8A8GemvLaunch,
+    spec: NvidiaGemvLaunch,
     num_projs: int,
     block_size: int,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the SM80+ multi-projection Gluon ``dp4a`` W8A8 GEMV kernel offline."""
+    """Compile the SM80+ multi-projection ``dp4a`` W8A8 GEMV kernel offline."""
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
     sig: dict[str, str] = {"x_u32_ptr": "*u32", "x_scale_ptr": "*fp32"}
@@ -321,7 +321,7 @@ def compile_w8a8_multi_gemv(
     )
 
 
-def launch_w8a8(
+def launch_gemm(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
@@ -331,9 +331,9 @@ def launch_w8a8(
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
-    spec: NvidiaGluonW8A8Launch,
+    spec: NvidiaGemmLaunch,
 ) -> None:
-    """Launch SM80+ Gluon SMEM W8A8 ``mma_v2``."""
+    """Launch SM80+ SMEM W8A8 ``mma_v2`` GEMM."""
     m, in_features = input_qdata.shape
     n, blocks_per_row = block_scales.shape
     tiles = triton.cdiv(m, spec.block_m) * triton.cdiv(n, spec.block_n)
@@ -384,16 +384,16 @@ def launch_w8a8(
             )
 
 
-def compile_gluon_w8a8(
+def compile_gemm(
     target: GPUTarget,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
     *,
-    spec: NvidiaGluonW8A8Launch,
+    spec: NvidiaGemmLaunch,
     block_size: int,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the SM80+ Gluon W8A8 kernel offline."""
+    """Compile the SM80+ SMEM W8A8 ``mma_v2`` GEMM kernel offline."""
     is_splitk = spec.split_k > 1
     return _compile_gluon(
         trellis_gluon_w8a8_kernel,
@@ -418,12 +418,12 @@ def compile_gluon_w8a8(
 
 
 __all__ = [
-    "NvidiaGluonW8A8Launch",
-    "NvidiaW8A8GemvLaunch",
-    "compile_gluon_w8a8",
-    "compile_w8a8_gemv",
-    "compile_w8a8_multi_gemv",
-    "launch_w8a8",
-    "launch_w8a8_gemv",
-    "launch_w8a8_multi_gemv",
+    "NvidiaGemmLaunch",
+    "NvidiaGemvLaunch",
+    "compile_gemm",
+    "compile_gemv",
+    "compile_gemv_multi",
+    "launch_gemm",
+    "launch_gemv",
+    "launch_gemv_multi",
 ]
