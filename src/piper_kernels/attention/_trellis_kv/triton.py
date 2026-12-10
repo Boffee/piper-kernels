@@ -18,6 +18,7 @@ from piper_kernels._triton.primitives import (
     int8_scale_from_max,
     round_to_int8,
 )
+from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
 
 from .contracts import (
@@ -794,6 +795,56 @@ def _split_kv_reduce_stage1_kernel(
     tl.store(mid_lse_ptr + dst, lse_c)
 
 
+def launch_split_kv_reduce_stage1(
+    out_rot: torch.Tensor,
+    lse: torch.Tensor,
+    *,
+    q_heads: int,
+    kv_heads: int,
+    seq_q: int,
+    m_out: int,
+    eff_split_k: int,
+    total_rows: int,
+    head_dim: int,
+    gqa: int,
+    pack_gqa: bool,
+    frozen_per_query: bool,
+    m_pad_per_q: int,
+    frozen_group_q: int,
+    stage1_chunk_s: int,
+    stage1_warps: int,
+    pdl_launch_dependents: bool,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Allocate chunk buffers and launch two-stage Split-KV reduction stage 1."""
+    num_chunks = triton.cdiv(eff_split_k, stage1_chunk_s)
+    dev = out_rot.device
+    mid_out = torch.empty((total_rows, num_chunks, head_dim), dtype=torch.float32, device=dev)
+    mid_lse = torch.empty((total_rows, num_chunks), dtype=torch.float32, device=dev)
+    with device_context(dev):
+        _split_kv_reduce_stage1_kernel[(total_rows, num_chunks)](
+            out_rot,
+            lse,
+            mid_out,
+            mid_lse,
+            q_heads,
+            kv_heads,
+            seq_q,
+            m_out,
+            eff_split_k,
+            num_chunks,
+            GQA=gqa,
+            PACK_GQA=pack_gqa,
+            D=head_dim,
+            CHUNK_S=stage1_chunk_s,
+            FROZEN_PER_QUERY=frozen_per_query,
+            M_PAD_PER_Q=m_pad_per_q,
+            FROZEN_GROUP_Q=frozen_group_q,
+            PDL_LAUNCH_DEPENDENTS=pdl_launch_dependents,
+            num_warps=stage1_warps,
+        )
+    return mid_out, mid_lse, num_chunks
+
+
 @triton.jit
 def _compute_small_tail_bounds(
     tail_len_ptr,
@@ -904,7 +955,7 @@ def _fused_small_tail_1d(
 
 @triton.jit
 def _wait_global_stores_amd(accelerator_backend: tl.constexpr):
-    """Drain in-flight global stores before an LDS-only RDNA4 workgroup barrier + atomic."""
+    """Drain in-flight global stores before an LDS-only AMD gfx120x workgroup barrier + atomic."""
     if accelerator_backend == "hip":
         tl.inline_asm_elementwise(
             asm="s_wait_storecnt 0x0;",
@@ -1135,7 +1186,7 @@ def _split_kv_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton reduce k
 
     # On SM12x PDL (PDL_WAIT=True), fused small live-tail reads only user Q/K/V and prep's
     # tail_mask (ready before frozen decode / stage-1), so running it ahead of gdc_wait overlaps
-    # tail work with the primary grid. When PDL_WAIT=False (AMD RDNA4, SM8x), keep it after
+    # tail work with the primary grid. When PDL_WAIT=False (AMD gfx120x, SM8x), keep it after
     # HAS_FROZEN to avoid extra live SGPR pressure across the split-K reduction loop.
     TAIL_BEFORE_WAIT: tl.constexpr = HAS_TAIL and FUSED_TAIL and PDL_WAIT
     TAIL_N_BLK: tl.constexpr = 16 if (BLOCK_S >= 16 and D == 256) else 8

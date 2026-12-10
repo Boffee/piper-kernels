@@ -1,4 +1,4 @@
-"""Shared Gluon helpers for NVIDIA/RDNA4 lock-free hash-table sparse block union kernels."""
+"""Shared Gluon helpers for NVIDIA/AMD gfx120x lock-free hash-table sparse block union kernels."""
 
 # Gluon JIT helpers use uppercase constexpr conventions, wide pointer signatures, and
 # untyped Gluon tensor locals.

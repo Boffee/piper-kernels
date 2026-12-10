@@ -11,8 +11,8 @@ from torch.autograd import forward_ad
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from ._amd import policy as _amd_policy
-from ._nvidia import policy as _nvidia_policy
+from ._amd import tuning as _amd_tuning
+from ._nvidia import tuning as _nvidia_tuning
 from ._overlap import (
     _input_overlaps_pool_tensor,
     _slot_spans_overlap,
@@ -26,6 +26,7 @@ from .contracts import (
     TRELLIS_KV_CODE_OFFSET,
     TRELLIS_KV_INV_CODE_SCALE,
     TRELLIS_KV_MB_FIXED,
+    TRELLIS_KV_SPARSE_BLOCK_TOKENS,
     TRELLIS_KV_STATE_BITS,
 )
 
@@ -36,7 +37,6 @@ TRELLIS_KV_SUPPORTED_HEAD_DIMS = (128, 256)
 TRELLIS_KV_SUPPORTED_BPW = (2, 3, 4, 5, 6)
 TRELLIS_KV_SUPPORTED_PAGE_TOKENS = (4, 16, 32, 64)
 TRELLIS_KV_DEFAULT_PAGE_TOKENS = 64
-TRELLIS_KV_SPARSE_BLOCK_TOKENS = 4
 
 # SHA-256("piper-kernels/signed-hadamard/v1") frozen as eight uint32 sign masks (D128 uses 0..3).
 SIGNED_HADAMARD_MASK_256 = (
@@ -368,13 +368,13 @@ def _validate_decode_tail(
     _validate_int32_1d(tail_len, name="tail_len", device=device, length=batch)
 
 
-def supports_rdna4_trellis_kv(device: torch.device) -> bool:
-    """Return True when ``device`` is a supported AMD RDNA4 (gfx1200/gfx1201) GPU."""
+def supports_amd_trellis_kv(device: torch.device) -> bool:
+    """Return True when ``device`` is a supported AMD gfx1200/gfx1201 GPU."""
     if device.type != "cuda":
         return False
     if not runtime.supports_device(device):
         return False
-    return _amd_policy.supports_target(AcceleratorTarget.from_device(device))
+    return _amd_tuning.supports_target(AcceleratorTarget.from_device(device))
 
 
 def supports_nvidia_trellis_kv(device: torch.device) -> bool:
@@ -383,12 +383,12 @@ def supports_nvidia_trellis_kv(device: torch.device) -> bool:
         return False
     if not runtime.supports_device(device):
         return False
-    return _nvidia_policy.supports_target(AcceleratorTarget.from_device(device))
+    return _nvidia_tuning.supports_target(AcceleratorTarget.from_device(device))
 
 
 def supports_trellis_kv(device: torch.device) -> bool:
     """Return True when ``device`` supports native Trellis KV compute kernels."""
-    return supports_nvidia_trellis_kv(device) or supports_rdna4_trellis_kv(device)
+    return supports_nvidia_trellis_kv(device) or supports_amd_trellis_kv(device)
 
 
 def _validate_rate_and_dims(
@@ -740,8 +740,8 @@ __all__ = [
     "TRELLIS_KV_SUPPORTED_HEAD_DIMS",
     "TRELLIS_KV_SUPPORTED_PAGE_TOKENS",
     "TrellisKVPagePool",
+    "supports_amd_trellis_kv",
     "supports_nvidia_trellis_kv",
-    "supports_rdna4_trellis_kv",
     "supports_trellis_kv",
     "trellis_kv_storage_specs",
 ]

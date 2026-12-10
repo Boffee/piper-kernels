@@ -2,7 +2,7 @@
 
 # Gluon JIT helpers use uppercase constexpr conventions, wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: ANN001, ANN202, N803, N806, PLR0913, PLR0915, PLR0917
+# ruff: noqa: N803, N806, PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations

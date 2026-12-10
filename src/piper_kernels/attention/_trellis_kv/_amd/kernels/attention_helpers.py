@@ -1,7 +1,7 @@
-"""Shared RDNA4 Gluon ISA primitives for Trellis V=1 L=11 decode and prefill kernels."""
+"""Shared AMD gfx1200/gfx1201 Gluon ISA primitives for Trellis V=1 L=11 decode and prefill."""
 
 # Gluon JIT helpers use uppercase constexpr conventions and untyped Gluon tensor locals.
-# ruff: noqa: ANN001, ANN202, N803, N806, PLR0913, PLR0917
+# ruff: noqa: N803, N806
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -147,13 +147,13 @@ def _wait_dscnt0():
 
 @gluon.jit
 def _barrier_signal():
-    """Split-phase RDNA4 workgroup barrier signal (overlaps compute before _barrier_wait)."""
+    """Split-phase gfx120x workgroup barrier signal (overlaps compute before _barrier_wait)."""
     gl.inline_asm("s_barrier_signal -1;", (), [], (), is_pure=False)
 
 
 @gluon.jit
 def _barrier_wait():
-    """Split-phase RDNA4 workgroup barrier wait."""
+    """Split-phase gfx120x workgroup barrier wait."""
     gl.inline_asm("s_barrier_wait -1;", (), [], (), is_pure=False)
 
 
@@ -366,7 +366,7 @@ def _warp16_max_f32(v):
 # Codebook Decode (v_dot4_u32_u8, 2-6 bpw) & Bank-Free In-Register V-Transpose
 # ---------------------------------------------------------------------------
 @gluon.jit
-def _hoist_rdna4_consts(L_BITS: gl.constexpr):
+def _hoist_amd_consts(L_BITS: gl.constexpr):
     """Hoist decode, perm, masking, and de-bias constants into SGPRs once per CTA."""
     L_MASK_VAL: gl.constexpr = (1 << L_BITS) - 1
     s_mask = gl.inline_asm(f"s_mov_b32 $0, {L_MASK_VAL};", ("=s",), [], gl.uint32, is_pure=True)
@@ -1002,7 +1002,7 @@ def _upd_acc8_vopd(acc8, pv, alpha, pv_s_mul, s_neg_bias, idx: gl.constexpr):
 # Window Bounds & Tile Token Resolution Helpers
 # ---------------------------------------------------------------------------
 @gluon.jit
-def _compute_sparse_window_bounds_rdna4(
+def _compute_sparse_window_bounds_amd(
     b,
     q_idx,
     q_offsets_ptr,
@@ -1145,7 +1145,7 @@ def _compute_dense_window_tile_bounds(
 
 
 @gluon.jit
-def _resolve_tile_tokens_rdna4(
+def _resolve_tile_tokens_amd(
     tile_idx,
     w_tok,
     lane16,

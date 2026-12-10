@@ -33,10 +33,33 @@ control plane, per-accelerator compute & tuning**:
      `cuda_capability*`, `is_hip_architecture`, `supports_pdl`, etc. inside `_nvidia/`,
      `_amd/`, and Layer 0 `_triton/`. Shared `dispatch.py` does coarse vendor routing only.
   2. **Single front door into `_nvidia/` and `_amd/`:** shared code may only enter a vendor
-     folder through `backend.py`, `__init__.py`, or Triton-free `tuning.py` (legacy
-     `policy.py`)—never reaching directly into internal kernel or `isa.py` modules.
-  3. **No sideways vendor imports:** never import another feature's `_nvidia/` or `_amd/`
-     folder, and never import `triton` inside `tuning.py`/`policy.py`.
+     folder through `backend.py`, `__init__.py`, or Triton-free `tuning.py` / `tuning/`
+     (legacy `policy.py`)—never reaching directly into internal kernel or `isa.py` modules.
+  3. **Three-pillar vendor layout & zero-crossing walls:**
+     - `tuning/` (or `tuning.py`): pure static per-GPU data (`*Config`, `*Rule`, `*Tuning`) —
+       strictly **zero Triton imports** and **zero `contracts.py` plan classes**. Owns 100% of
+       performance knobs and hardware scratch/residency budgets.
+     - `kernels/`: pure `@triton.jit` / `@gluon.jit` / ISA GPU compute plus any mechanical
+       kernel-ABI scratchpad/bit-packing launcher taking primitive ints — strictly **zero
+       `tuning/` imports** (enforced by `test_kernel_packages_do_not_import_tuning`).
+     - `backend.py`: the **only** host bridge resolving `tuning/` into 1-shot `contracts.py`
+       `*Plan` objects and binding `kernels/` (flat backend class exposing
+       `BACKEND = make_backend()` and `make_backend(arch)` for zero-monkeypatch offline
+       autotuning and pure-CPU `.plan(...)` testing).
+  4. **No sideways vendor imports:** never import another feature's `_nvidia/` or `_amd/`
+     folder.
+- **Strict 4-concept naming inside operator packages:**
+  - `*Config`: static leaf knobs for one GPU kernel/algorithm (lives in `tuning/`).
+  - `*Rule` / `*Tuning`: static per-GPU lookup table (`gfx1201.py`, `sm120.py`, … in `tuning/`).
+  - `*Plan` / `*Inputs`: 1-shot dynamic per-call decisions exchanged between `backend.py` and
+    vendor-blind `dispatch.py` (lives in `contracts.py`, using shared pure integer geometry
+    helpers in `_planning.py`).
+  - `*Backend`: single vendor front door with 1-shot `plan_*` methods (`contracts.py`,
+    `backend.py`).
+- **Offline autotuning (`scripts/autotune/`):** Register op stages with `@register_stage(...)`
+  and run `python -m scripts.autotune --list` or `python -m scripts.autotune <op> --write`
+  to benchmark candidates through production `dispatch.py` + `make_backend(arch)` and splice
+  compressed `Rule(...)` rows back into the active GPU's typed `.py` tuning file.
 - **Zero-cost cross-feature fusion:** When two features need the same `@triton.jit` or
   `@gluon.jit` device helper for fusion speed, promote that helper into a Layer 0 shared
   toolbox module (`_triton/`, `_residual/`, `_input_activations/`, etc.). Triton compiles

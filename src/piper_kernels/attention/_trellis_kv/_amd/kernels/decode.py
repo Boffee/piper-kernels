@@ -1,8 +1,8 @@
-"""RDNA4 Gluon MODE 0 (1w D=128 / 2w Split-D D=256) Trellis V=1 L=11 paged & sparse decode."""
+"""AMD gfx1200/gfx1201 Gluon MODE 0 (1w D=128 / 2w Split-D D=256) Trellis V=1 L=11 decode."""
 
 # Gluon JIT kernels use uppercase constexpr conventions, wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: ANN001, ANN202, ARG001, N803, N806, PLR0913, PLR0915, PLR0917
+# ruff: noqa: ARG001, N803, N806, PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -18,10 +18,10 @@ from .attention_helpers import (
     _barrier_signal,
     _barrier_wait,
     _compute_dense_window_tile_bounds,
-    _compute_sparse_window_bounds_rdna4,
+    _compute_sparse_window_bounds_amd,
     _decode_raw_16elems_tokmajor,
     _exp_sum_pack_8_lds,
-    _hoist_rdna4_consts,
+    _hoist_amd_consts,
     _init_acc8_pinned,
     _lds_load_2u64,
     _lds_load_4u64,
@@ -32,7 +32,7 @@ from .attention_helpers import (
     _online_softmax_update,
     _pack_u32x2,
     _resolve_eff_max_pages,
-    _resolve_tile_tokens_rdna4,
+    _resolve_tile_tokens_amd,
     _scale_mask_8_vopd,
     _swizzle_xor16_f32,
     _transpose_4x4_inreg_pair,
@@ -276,7 +276,7 @@ def _store_direct_acc8_pair(
 
 
 @gluon.jit
-def _trellis_decode_m0_rdna4_kernel(
+def _trellis_decode_m0_amd_kernel(
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32
@@ -339,7 +339,7 @@ def _trellis_decode_m0_rdna4_kernel(
     FALLBACK_M_PAD: gl.constexpr = 1,
     HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
-    """Unified RDNA4 MODE 0 decode/MTP/fallback: 1w D=128 (2 KB LDS, 0 bar) & 2w Split-D D=256."""
+    """Unified gfx120x MODE 0 decode/MTP/fallback: 1w D=128 (2 KB LDS, 0 bar) & 2w Split-D D=256."""
     SPLIT_D: gl.constexpr = HEAD_DIM == 256
     NUM_WARPS: gl.constexpr = 2 if SPLIT_D else 1
     THREADS: gl.constexpr = NUM_WARPS * 32
@@ -404,7 +404,7 @@ def _trellis_decode_m0_rdna4_kernel(
         active_items = active_pages * PAGE_TOK
         total_tiles = (active_items + TILE_TOK - 1) // TILE_TOK
 
-    sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds_rdna4(
+    sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds_amd(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
         HAS_SPARSE_WINDOW, HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
@@ -415,7 +415,7 @@ def _trellis_decode_m0_rdna4_kernel(
         HAS_WIN_LEFT, HAS_WIN_RIGHT, TILE_TOK,
     )  # fmt: skip
 
-    s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, s_p400, s_neginf, s_neg_bias = _hoist_rdna4_consts(
+    s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, s_p400, s_neginf, s_neg_bias = _hoist_amd_consts(
         L_BITS
     )
 
@@ -488,13 +488,13 @@ def _trellis_decode_m0_rdna4_kernel(
     ld_m0 = warp_lds_base + (half * 8) * 4
 
     for tile_idx in range(t_start, t_end):
-        tv0, pid0, tip0, _um0 = _resolve_tile_tokens_rdna4(
+        tv0, pid0, tip0, _um0 = _resolve_tile_tokens_amd(
             tile_idx, z_i32, lane16, active_items, eff_max_pages, num_pool_pages,
             bt_row, pt_row, pt_sp, bt_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
             IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
             False, 2, PAGE_TOK, LOG2_PT, LOG2_B4, BLKS4_PER_PAGE, TILE_TOK,
         )  # fmt: skip
-        tv1, pid1, tip1, _um1 = _resolve_tile_tokens_rdna4(
+        tv1, pid1, tip1, _um1 = _resolve_tile_tokens_amd(
             tile_idx, o_i32, lane16, active_items, eff_max_pages, num_pool_pages,
             bt_row, pt_row, pt_sp, bt_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
             IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
@@ -610,4 +610,4 @@ def _trellis_decode_m0_rdna4_kernel(
     gl.store(lse_ptr + lse_split_base, lse_val, mask=lse_mask)
 
 
-__all__ = ["_trellis_decode_m0_rdna4_kernel"]
+__all__ = ["_trellis_decode_m0_amd_kernel"]

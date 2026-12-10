@@ -1,26 +1,22 @@
 """NVIDIA SM80+ Gluon fused V=1 L=11 (2-6 bpw) Viterbi + paged traceback KV encoder."""
 
 # Gluon/Triton JIT kernels use uppercase constexpr conventions and wide pointer signatures.
-# ruff: noqa: ANN001, ANN202, N803, N806, PLR0912, PLR0913, PLR0915, PLR0917
+# ruff: noqa: N803, N806, PLR0912, PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
-
-from functools import partial
 
 import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.runtime import device_context, device_sm_count
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.runtime import device_context
 
-from ..contracts import (
+from ...contracts import (
     TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
     TRELLIS_KV_CODE_HASH_MULTIPLIER,
     TRELLIS_KV_INV_CODE_SCALE,
     TRELLIS_KV_STATE_BITS,
-    EncoderPlan,
 )
 from .isa import (
     dp4a_fix8_rnd,
@@ -48,7 +44,6 @@ from .isa import (
     viterbi_h2_step_4pairs,
     warp_sync,
 )
-from .policy import TrellisKVEncoderSchedule, select_encoder_schedule
 
 _ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 _CODE_HASH_MUL = gl.constexpr(TRELLIS_KV_CODE_HASH_MULTIPLIER)
@@ -827,10 +822,18 @@ def _v1_viterbi_encode_paged_nvidia_kernel(  # noqa: C901 - fused Viterbi + trac
         gl.inline_asm("", ("r", "r"), [q_smem, ws_smem], (), is_pure=False)
 
 
-def _launch_fused_nvidia_viterbi(
-    target: AcceleratorTarget,
-    bpw: int,
+def launch_viterbi_encode_nvidia(
     *,
+    bpw: int,
+    grps: int,
+    thr: int,
+    st: int,
+    pairs: int,
+    smem_bp: bool,
+    dbuf: bool,
+    target_ctas: int,
+    l2_budget_mb: int,
+    num_sms: int,
     w_pairs_u64: torch.Tensor,
     q0_h2: torch.Tensor,
     x_rot_t: torch.Tensor,
@@ -852,28 +855,15 @@ def _launch_fused_nvidia_viterbi(
     v_bs_s0: int = 0,
     v_sc_s0: int = 0,
 ) -> None:
-    """Resolve SM-scaled encoder schedule and launch the fused NVIDIA Viterbi kernel."""
+    """Size backpointer scratchpad/views and launch the fused NVIDIA Viterbi kernel."""
     fuse_kv = v_bitstreams is not None
     v_bs_arg = v_bitstreams if v_bitstreams is not None else bitstreams
     v_sc_arg = v_scales if v_scales is not None else scales
     dev = w_pairs_u64.device
-    num_sms = max(1, device_sm_count(dev))
-    total_pairs = total_tokens if fuse_kv else (total_tokens // 2)
-    schedule: TrellisKVEncoderSchedule = select_encoder_schedule(
-        target,
-        bpw=bpw,
-        head_dim=head_dim,
-        total_pairs=total_pairs,
-        num_sms=num_sms,
-    )
-
     l_bits = TRELLIS_KV_STATE_BITS
     cap = 1 << (l_bits - bpw)
-    pairs_per_grp = schedule.pairs_per_group
-    use_smem_bp = schedule.use_smem_bp
-    g_cta = schedule.groups_per_cta
     bp_mode = 0 if bpw == 2 else (1 if bpw <= 4 else 2)
-    if pairs_per_grp == 1:
+    if pairs == 1:
         num_grps_per_side = total_tokens // 2
         bp_step_u32 = (cap // 8) if bp_mode == 0 else ((cap // 4) if bp_mode == 1 else (cap // 2))
         w_arg = w_pairs_u64.view(torch.uint32)
@@ -883,20 +873,20 @@ def _launch_fused_nvidia_viterbi(
         w_arg = w_pairs_u64
 
     total_grps = (2 * num_grps_per_side) if fuse_kv else num_grps_per_side
-    needed_ctas = (total_grps + g_cta - 1) // g_cta
-    if use_smem_bp:
+    needed_ctas = (total_grps + grps - 1) // grps
+    if smem_bp:
         grid_ctas = needed_ctas
-        grid_slots = grid_ctas * g_cta
+        grid_slots = grid_ctas * grps
         bp_u32 = torch.empty((1,), dtype=torch.uint32, device=dev)
         x_rot_arg = x_rot_t.view(torch.uint32)
     else:
         bp_bytes_per_grp = head_dim * bp_step_u32 * 4
-        max_ctas_per_sm_by_mem = (schedule.l2_budget_mb * 1024 * 1024) // max(
-            1, num_sms * bp_bytes_per_grp * g_cta
+        max_ctas_per_sm_by_mem = (l2_budget_mb * 1024 * 1024) // max(
+            1, num_sms * bp_bytes_per_grp * grps
         )
-        ctas_per_sm = max(1, min(schedule.target_ctas_per_sm, max_ctas_per_sm_by_mem))
+        ctas_per_sm = max(1, min(target_ctas, max_ctas_per_sm_by_mem))
         grid_ctas = min(needed_ctas, num_sms * ctas_per_sm)
-        grid_slots = grid_ctas * g_cta
+        grid_slots = grid_ctas * grps
         bp_u32 = torch.empty((grid_slots, head_dim, bp_step_u32), dtype=torch.uint32, device=dev)
         x_rot_arg = x_rot_t
 
@@ -934,25 +924,15 @@ def _launch_fused_nvidia_viterbi(
             WPB=(bpw * head_dim) // 32,
             INV_SCALE=TRELLIS_KV_INV_CODE_SCALE,
             IS_VALUE=is_value,
-            GROUPS_PER_CTA=g_cta,
-            GRP_THREADS=schedule.grp_threads,
-            STATES_PER_TH=schedule.states_per_thread,
-            DOUBLE_BUF=schedule.double_buf,
-            PAIRS_PER_GRP=pairs_per_grp,
-            USE_SMEM_BP=use_smem_bp,
+            GROUPS_PER_CTA=grps,
+            GRP_THREADS=thr,
+            STATES_PER_TH=st,
+            DOUBLE_BUF=dbuf,
+            PAIRS_PER_GRP=pairs,
+            USE_SMEM_BP=smem_bp,
             FUSE_KV=fuse_kv,
-            num_warps=schedule.threads // 32,
+            num_warps=(grps * thr) // 32,
         )
 
 
-def plan_encoder_nvidia(device: torch.device, bpw: int) -> EncoderPlan:
-    """Build the NVIDIA SM8x/SM12x fused encoder plan for ``freeze_trellis_kv_pages_dispatch``."""
-    target = AcceleratorTarget.from_device(device)
-    schedule = select_encoder_schedule(target, bpw=bpw)
-    return EncoderPlan(
-        rht_num_warps=schedule.rht_num_warps,
-        run_fused=partial(_launch_fused_nvidia_viterbi, target, bpw),
-    )
-
-
-__all__ = ["_v1_viterbi_encode_paged_nvidia_kernel", "plan_encoder_nvidia"]
+__all__ = ["_v1_viterbi_encode_paged_nvidia_kernel", "launch_viterbi_encode_nvidia"]
