@@ -193,14 +193,21 @@ never wrap; execution requires NVIDIA SM8x/SM12x or AMD RDNA4 (`gfx1200`/`gfx120
 
 3-D `ConvRotTrellisTensor` weights store `uint8` fixed-point block scales (`m_b = code & 63`)
 `[num_slots, out, in / block_size]`, `float32` per-row scales (`[num_slots, out, 1]`, with
-`[num_slots, out]` also accepted by `from_quantized`), `int32` per-slot row offsets
-`[num_slots, out + 1]`, `int64` per-slot byte offsets `slot_offsets` `[num_slots]`, `group_size` in
-`{16, 64, 256}`, widths divisible by `block_size` (power of two in `{16, 32, 64, 128, 256}`) and at
-most `131_071`, and a single guard-free 4-byte-aligned 1-D variable-row bitstream buffer per
-projection: `uint8 [total_bytes]` (`total_bytes % 4 == 0`, with 4-byte-aligned `storage_offset` and
-`data_ptr`). Tightly packed resident mixed-rate pools (`slot_offsets = cumsum(expert_bytes)`),
-1-DMA fixed-stride swap slabs (`bitstreams = slab.reshape(-1)`), and paged size-class byte arenas
-with live mutable `slot_offsets` all wrap zero-copy through `from_storage(...)`.
+`[num_slots, out]` also accepted by `from_quantized`), `group_size` in `{16, 64, 256}`, and widths
+divisible by `block_size` (power of two in `{16, 32, 64, 128, 256}`) and at most `131_071`. Two
+bitstream storage layouts are supported with no extra metadata keys:
+
+- **Variable-row storage:** `int32` per-slot `row_offsets` `[num_slots, out + 1]`, `int64` per-slot
+  byte offsets `slot_offsets` `[num_slots]`, and a single guard-free 4-byte-aligned 1-D bitstream
+  buffer `uint8 [total_bytes]` (`total_bytes % 4 == 0`, with 4-byte-aligned `storage_offset` and
+  `data_ptr`). Tightly packed resident mixed-rate pools (`slot_offsets = cumsum(expert_bytes)`),
+  1-DMA fixed-stride swap slabs (`bitstreams = slab.reshape(-1)`), and paged size-class byte arenas
+  with live mutable `slot_offsets` all wrap zero-copy through `from_storage(...)`.
+- **Uniform storage (`row_offsets` and `slot_offsets` omitted):** `bitstreams` is a 3-D `uint8`
+  tensor `[num_slots, out, row_bytes]` (contiguous or slot-contiguous outer-strided 1-DMA slab view
+  with 8-byte-aligned `stride(0)` for `block_size == 256` and 4-byte-aligned otherwise). The
+  constant per-block byte width `row_bytes / (in / block_size)` is validated in O(1) via
+  `TrellisLayout.from_storage`, and runtime `row_offsets` and `slot_offsets` are derived on wrap.
 
 Caller preconditions (not checked via host readbacks when wrapping or dispatching; validate
 untrusted checkpoints once on CPU with `weight.validate_cpu_slots(...)`): all 256 `block_scales`
@@ -430,10 +437,18 @@ execution raises `ValueError`, while CPU storage, sharding, `dequantize()`, and 
 `F.embedding` remain supported; in-place weight updates are unsupported on
 `ConvRotTrellisTensor`).
 
-A checkpoint stores `(bitstreams, block_scales, scale, row_offsets, block_size, group_size)`
-(plus `slot_offsets` for 3-D stacked weights). `bitstreams` is always 1-D row-concatenated
-`uint8 [total_bytes]` with 4-byte-aligned length, `storage_offset`, and `data_ptr`, paired
-with required `row_offsets` (`int32 [out + 1]` or `[num_slots, out + 1]`).
+A checkpoint stores `(bitstreams, block_scales, scale, block_size, group_size)` in either:
+
+- **Uniform storage (`row_offsets` omitted):** `bitstreams` is 2-D `uint8 [out, row_bytes]` (or
+  3-D `uint8 [num_slots, out, row_bytes]`) with constant per-block byte width
+  `row_bytes / (in / block_size)` validated in O(1) via `TrellisLayout.from_storage`, with
+  `row_offsets` (and 3-D `slot_offsets`) synthesized on read and zero CPU offset reads required for
+  `validate_cpu_slots({})`, `row_slice_plan`, or `col_slice_plan`. Scalar `code_bits` in
+  `ConvRotTrellisTensor.from_hp` exports uniform storage automatically via `as_storage()`.
+- **Variable-row storage (`row_offsets` present):** `bitstreams` is 1-D row-concatenated
+  `uint8 [total_bytes]` with 4-byte-aligned length, `storage_offset`, and `data_ptr`, paired
+  with `row_offsets` (`int32 [out + 1]` or `[num_slots, out + 1]`) and 3-D `slot_offsets`. Per-row
+  tensor `code_bits` in `from_hp` exports variable-row storage.
 `ConvRotTrellisTensor.from_hp` separates its three format axes orthogonally:
 
 - `group_size`: ConvRot block-Hadamard rotation width (`16`, `64`, or `256`).

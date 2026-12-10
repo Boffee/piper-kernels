@@ -474,6 +474,7 @@ def _copy_dispatch(
         src_val = src_tensors[name]
         if dst_val is not src_val:
             dst_val.copy_(src_val, non_blocking=non_blocking)
+    dst_weight._on_copied_from(src_weight)
     return cast(torch.Tensor, dst_weight)
 
 
@@ -840,12 +841,16 @@ class QuantizedWeight(torch.Tensor):
         """Transcode this weight's storage into a preallocated compatible ``target`` in place."""
         validate_transcode_target_type(self, target, supported_types=())
 
+    def _export_storage_tensors(self) -> dict[str, torch.Tensor]:
+        names, _ = self.__tensor_flatten__()
+        return {name: getattr(self, name) for name in names}
+
     def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
         """Return canonical zero-copy storage tensors and plain metadata for transport."""
         require_untransposed(self, "as_storage")
         self._validate_storage_for_export()
-        names, attributes = self.__tensor_flatten__()
-        tensors = {name: getattr(self, name) for name in names}
+        _, attributes = self.__tensor_flatten__()
+        tensors = self._export_storage_tensors()
         metadata = {key: value for key, value in attributes.items() if key != "transposed"}
         return tensors, metadata
 
@@ -998,6 +1003,9 @@ class QuantizedWeight(torch.Tensor):
         self._validate_storage_for_export()
         names, _ = self.__tensor_flatten__()
         return {name: getattr(self, name) for name in names}
+
+    def _on_copied_from(self, src: QuantizedWeight) -> None:
+        del src
 
     def _transpose(self) -> Self:
         raise NotImplementedError
