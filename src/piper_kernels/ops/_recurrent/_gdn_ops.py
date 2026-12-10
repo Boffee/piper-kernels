@@ -882,9 +882,11 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
             for ``kernel_size=4, conv_dilation=1``). Requires ``conv_weight`` and
             ``conv_state_pos``; mutated in place when ``commit=True`` and ``state_len > 0``.
         conv_state_pos: Optional read-only 1-D ``int32`` ring cursor ``[batch]`` (token
-            position modulo ``ring_size`` before this step; requires ``conv_state``).
-            Never mutated by ``gated_delta_net``, enabling single-graph CUDA/HIP Graph
-            decode replay with zero cross-CTA races.
+            position modulo ``ring_size`` before this step; requires ``conv_state``). When
+            ``commit=True`` and ``ring_size >= state_len + seq_len``, all ``seq_len`` raw
+            tokens are written into disjoint free ring slots ``(pos .. pos + seq_len - 1)``
+            without overwriting prior history. Never mutated by ``gated_delta_net``,
+            enabling single-graph CUDA/HIP Graph decode replay with zero cross-CTA races.
         conv_dilation: Positive integer tap spacing for fused ``causal_conv1d``;
             defaults to ``1``.
         conv_activation: Activation applied after fused ``causal_conv1d`` (``"silu"``

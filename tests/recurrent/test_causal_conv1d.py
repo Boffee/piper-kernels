@@ -109,7 +109,7 @@ def test_causal_conv1d_matches_torch_conv1d_and_reference(
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("dilation", [1, 3], ids=["d1-gdn", "d3-ple"])
 @pytest.mark.parametrize("activation", ["none", "silu"])
-def test_causal_conv1d_streaming_and_mtp_verify_replay_match_full_prefill(
+def test_causal_conv1d_streaming_and_readonly_verify_match_full_prefill(
     device: str,
     dilation: int,
     activation: ConvActivation,
@@ -155,82 +155,23 @@ def test_causal_conv1d_streaming_and_mtp_verify_replay_match_full_prefill(
         torch.testing.assert_close(y_stream, y_full, rtol=1e-5, atol=1e-5)
         torch.testing.assert_close(stream_state, full_state, rtol=1e-5, atol=1e-5)
 
-        # 2. Multi-step MTP verify + pending-token replay with varied per-batch acceptance.
-        # Prefill 20 tokens, then verify drafts with rejected tail tokens that must not leak.
-        mtp_state = torch.zeros_like(full_state)
+        # 2. commit=False evaluates read-only and leaves shift-buffer conv_state bitwise untouched.
+        ro_state = torch.zeros_like(full_state)
         _ = causal_conv1d(
-            x_full[:, :20], w, bias, dilation=dilation, activation=activation, conv_state=mtp_state
+            x_full[:, :20], w, bias, dilation=dilation, activation=activation, conv_state=ro_state
         )
-        committed_before_verify = mtp_state.clone()
-
-        # Draft step 1: 4 tokens, accepted lengths = [3, 0, 4] (rejected tokens filled with 1e4).
-        accepted_1 = torch.tensor([3, 0, 4], device=device, dtype=torch.int32)
-        draft_1 = torch.full((batch, 4, channels), 1e4, device=device, dtype=dtype)
-        for b, acc in enumerate(accepted_1.tolist()):
-            if acc > 0:
-                draft_1[b, :acc] = x_full[b, 20 : 20 + acc]
-
-        y_verify_1 = causal_conv1d(
-            draft_1,
+        committed_before_verify = ro_state.clone()
+        y_verify = causal_conv1d(
+            x_full[:, 20:24],
             w,
             bias,
             dilation=dilation,
             activation=activation,
-            conv_state=mtp_state,
+            conv_state=ro_state,
             commit=False,
         )
-        # commit=False without pending_x must leave conv_state bitwise untouched.
-        assert torch.equal(mtp_state, committed_before_verify)
-        for b, acc in enumerate(accepted_1.tolist()):
-            if acc > 0:
-                torch.testing.assert_close(
-                    y_verify_1[b, :acc], y_full[b, 20 : 20 + acc], rtol=1e-5, atol=1e-5
-                )
-
-        # Draft step 2: replay draft_1[:accepted_1] and verify 3 new tokens (commit=False).
-        accepted_2 = torch.tensor([2, 3, 1], device=device, dtype=torch.int32)
-        draft_2 = torch.full((batch, 3, channels), -1e4, device=device, dtype=dtype)
-        for b, (a1, a2) in enumerate(zip(accepted_1.tolist(), accepted_2.tolist(), strict=True)):
-            draft_2[b, :a2] = x_full[b, 20 + a1 : 20 + a1 + a2]
-
-        y_verify_2 = causal_conv1d(
-            draft_2,
-            w,
-            bias,
-            dilation=dilation,
-            activation=activation,
-            conv_state=mtp_state,
-            pending_x=draft_1,
-            pending_len=accepted_1,
-            commit=False,
-        )
-        for b, (a1, a2) in enumerate(zip(accepted_1.tolist(), accepted_2.tolist(), strict=True)):
-            torch.testing.assert_close(
-                y_verify_2[b, :a2], y_full[b, 20 + a1 : 20 + a1 + a2], rtol=1e-5, atol=1e-5
-            )
-            # Committed state must now equal history ending at 20 + a1 (NOT 20 + a1 + a2).
-            expected_s = x_full[b, 20 + a1 - state_len : 20 + a1]
-            torch.testing.assert_close(mtp_state[b], expected_s, rtol=1e-5, atol=1e-5)
-
-        # Standalone commit (T=0) advances state through accepted_2 without new outputs.
-        empty_x = torch.empty((batch, 0, channels), device=device, dtype=dtype)
-        y_empty = causal_conv1d(
-            empty_x,
-            w,
-            bias,
-            dilation=dilation,
-            activation=activation,
-            conv_state=mtp_state,
-            pending_x=draft_2,
-            pending_len=accepted_2,
-            commit=True,
-        )
-        assert y_empty.shape == (batch, 0, channels)
-        for b, (a1, a2) in enumerate(zip(accepted_1.tolist(), accepted_2.tolist(), strict=True)):
-            end_pos = 20 + a1 + a2
-            torch.testing.assert_close(
-                mtp_state[b], x_full[b, end_pos - state_len : end_pos], rtol=1e-5, atol=1e-5
-            )
+        assert torch.equal(ro_state, committed_before_verify)
+        torch.testing.assert_close(y_verify, y_full[:, 20:24], rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -290,25 +231,18 @@ def test_causal_conv1d_opcheck_meta_and_empty_edges(device: str) -> None:
     w = torch.randn(channels, kernel_size, device=device, dtype=torch.bfloat16)
     bias = torch.randn(channels, device=device, dtype=torch.bfloat16)
     state = torch.randn(batch, state_len, channels, device=device, dtype=torch.bfloat16)
-    px = torch.randn(batch, 3, channels, device=device, dtype=torch.bfloat16)
-    pl = torch.tensor([2, 1], device=device, dtype=torch.int32)
 
     op = torch.ops.piper_kernels.causal_conv1d.default
     with torch.inference_mode():
-        torch.library.opcheck(op, (x, w, bias, dilation, "silu", None, None, None, None, True))
-        torch.library.opcheck(
-            op, (x, w, bias, dilation, "none", state.clone(), None, None, None, True)
-        )
-        torch.library.opcheck(
-            op, (x, w, None, dilation, "silu", state.clone(), None, px, pl, False)
-        )
+        torch.library.opcheck(op, (x, w, bias, dilation, "silu", None, None, True))
+        torch.library.opcheck(op, (x, w, bias, dilation, "none", state.clone(), None, True))
+        torch.library.opcheck(op, (x, w, None, dilation, "silu", state.clone(), None, False))
 
-        # Empty batch, empty seq_len, empty pending_cap, and empty 0-slot pool.
+        # Empty batch, empty seq_len, and empty 0-slot pool.
         out_b0 = causal_conv1d(torch.empty((0, 4, channels), device=device, dtype=x.dtype), w)
         assert out_b0.shape == (0, 4, channels)
         out_t0 = causal_conv1d(torch.empty((batch, 0, channels), device=device, dtype=x.dtype), w)
         assert out_t0.shape == (batch, 0, channels)
-        empty_px = torch.empty((batch, 0, channels), device=device, dtype=x.dtype)
         empty_pool = torch.empty((0, state_len, channels), device=device, dtype=x.dtype)
         skip_idx = torch.tensor([-1, 0], device=device, dtype=torch.int32)
         out_empty_aux = causal_conv1d(
@@ -317,8 +251,6 @@ def test_causal_conv1d_opcheck_meta_and_empty_edges(device: str) -> None:
             dilation=dilation,
             conv_state=empty_pool,
             state_indices=skip_idx,
-            pending_x=empty_px,
-            pending_len=pl,
         )
         ref_empty_aux = causal_conv1d_reference(
             x,
@@ -326,8 +258,6 @@ def test_causal_conv1d_opcheck_meta_and_empty_edges(device: str) -> None:
             dilation=dilation,
             conv_state=empty_pool,
             state_indices=skip_idx,
-            pending_x=empty_px,
-            pending_len=pl,
         )
         torch.testing.assert_close(out_empty_aux, ref_empty_aux, rtol=1e-2, atol=1e-2)
 
@@ -379,8 +309,6 @@ def test_causal_conv1d_cudagraph_and_noncurrent_device() -> None:
     bias = torch.randn(channels, device="cuda", dtype=torch.bfloat16)
 
     static_x = torch.randn(batch, 4, channels, device="cuda", dtype=torch.bfloat16)
-    static_px = torch.randn(batch, 4, channels, device="cuda", dtype=torch.bfloat16)
-    static_pl = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
     static_state = torch.randn(batch, state_len, channels, device="cuda", dtype=torch.bfloat16)
 
     with torch.inference_mode():
@@ -392,9 +320,7 @@ def test_causal_conv1d_cudagraph_and_noncurrent_device() -> None:
             dilation=dilation,
             activation="silu",
             conv_state=static_state.clone(),
-            pending_x=static_px,
-            pending_len=static_pl,
-            commit=False,
+            commit=True,
         )
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
@@ -406,20 +332,14 @@ def test_causal_conv1d_cudagraph_and_noncurrent_device() -> None:
                 dilation=dilation,
                 activation="silu",
                 conv_state=static_state,
-                pending_x=static_px,
-                pending_len=static_pl,
-                commit=False,
+                commit=True,
             )
 
-        # Replay with fresh inputs and updated device-side pending_len.
+        # Replay with fresh inputs and updated initial state.
         new_x = torch.randn_like(static_x)
-        new_px = torch.randn_like(static_px)
-        new_pl = torch.tensor([3, 0], device="cuda", dtype=torch.int32)
         init_state = torch.randn_like(static_state)
         ref_state = init_state.clone()
         static_x.copy_(new_x)
-        static_px.copy_(new_px)
-        static_pl.copy_(new_pl)
         static_state.copy_(init_state)
         graph.replay()
         torch.cuda.synchronize()
@@ -431,9 +351,7 @@ def test_causal_conv1d_cudagraph_and_noncurrent_device() -> None:
             dilation=dilation,
             activation="silu",
             conv_state=ref_state,
-            pending_x=new_px,
-            pending_len=new_pl,
-            commit=False,
+            commit=True,
         )
         torch.testing.assert_close(cg_out, ref_out, rtol=1e-2, atol=1e-2)
         assert torch.equal(static_state, ref_state)
@@ -469,8 +387,6 @@ def test_causal_conv1d_validation_meta_and_cpu_rejection() -> None:
         causal_conv1d(x, w, dilation=0, conv_state=state)
     with pytest.raises(ValueError, match="activation"):
         causal_conv1d(x, w, activation="gelu", conv_state=state)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="pending_x and pending_len"):
-        causal_conv1d(x, w, pending_x=x, conv_state=state)
     with pytest.raises(ValueError, match="state_indices requires conv_state"):
         causal_conv1d(x, w, state_indices=torch.zeros(2, dtype=torch.int32))
     with pytest.raises(ValueError, match="overlap"):
@@ -559,8 +475,6 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "state_ptr": "*bf16",
         "cpos_ptr": "*i32",
         "state_idx_ptr": "*i32",
-        "pend_ptr": "*bf16",
-        "pend_len_ptr": "*i32",
         "y_ptr": "*bf16",
         "seq_len": "i32",
         "channels": "i32",
@@ -569,7 +483,6 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "state_len": "i32",
         "ring_size": "i32",
         "num_slots": "i32",
-        "pend_cap": "i32",
         "stride_xb": "i64",
         "stride_xt": "i64",
         "stride_xc": "i64",
@@ -581,10 +494,6 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "stride_sc": "i64",
         "stride_cp": "i64",
         "stride_si": "i64",
-        "stride_pb": "i64",
-        "stride_pt": "i64",
-        "stride_pc": "i64",
-        "stride_pl": "i64",
         "stride_yb": "i64",
         "stride_yt": "i64",
         "stride_yc": "i64",
@@ -600,8 +509,7 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
                 "has_ring_pos": has_ring_pos,
                 "pow2_ring": pow2_ring,
                 "has_state_indices": True,
-                "has_pending": True,
-                "commit_x": False,
+                "commit_x": True,
                 "block_c": 128,
             },
             target,
@@ -619,7 +527,6 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
                     "has_ring_pos": has_ring_pos,
                     "pow2_ring": has_ring_pos,
                     "has_state_indices": True,
-                    "has_pending": True,
                     "block_t": 16,
                     "block_c": prefill_block_c,
                 },
@@ -648,8 +555,6 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
                 "has_ring_pos": has_ring_pos,
                 "pow2_ring": has_ring_pos,
                 "has_state_indices": True,
-                "has_pending": True,
-                "commit_x": True,
                 "block_c": 128,
             },
             target,
@@ -788,10 +693,9 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
         torch.testing.assert_close(y_cat[0], y_stateless[0], rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(y_cat[2], y_stateless[2], rtol=1e-2, atol=1e-2)
 
-        # Ring-mode pending_x replay + commit=False matches reference bit-for-bit on conv_state.
-        px = torch.randn(batch, 3, channels, device=device, dtype=torch.bfloat16) * 0.5
-        pl = torch.tensor([2, 1, 0], device=device, dtype=torch.int32)
-        y_pend = causal_conv1d(
+        # Ring-mode commit=False leaves conv_state bitwise untouched.
+        pool_before = pool.clone()
+        y_ro = causal_conv1d(
             x_full[:, :4],
             w,
             bias,
@@ -800,11 +704,9 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
             conv_state=pool,
             conv_state_pos=step_pos,
             state_indices=state_indices,
-            pending_x=px,
-            pending_len=pl,
             commit=False,
         )
-        y_pend_ref = causal_conv1d_reference(
+        y_ro_ref = causal_conv1d_reference(
             x_full[:, :4],
             w,
             bias,
@@ -813,11 +715,10 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
             conv_state=pool_ref,
             conv_state_pos=step_pos,
             state_indices=state_indices,
-            pending_x=px,
-            pending_len=pl,
             commit=False,
         )
-        torch.testing.assert_close(y_pend, y_pend_ref, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(y_ro, y_ro_ref, rtol=1e-2, atol=1e-2)
+        assert torch.equal(pool, pool_before)
         assert torch.equal(pool, pool_ref)
 
         if dilation == 1 and ring_size == 4:
@@ -832,9 +733,254 @@ def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
                     activation,
                     pool.clone(),
                     state_indices,
-                    None,
-                    None,
                     True,
                     step_pos,
                 ),
             )
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    ("dilation", "ring_size", "verify_len"),
+    [
+        pytest.param(1, 8, 4, id="gdn-d1-ring8-v4"),
+        pytest.param(1, 16, 6, id="gdn-d1-ring16-v6"),
+        pytest.param(1, 9, 5, id="gdn-d1-nonpow2-ring9-v5"),
+        pytest.param(3, 16, 6, id="ple-d3-ring16-v6"),
+        pytest.param(1, 24, 18, id="prefill-path-d1-ring24-v18"),
+    ],
+)
+def test_causal_conv1d_speculative_ring_prefix_commit(
+    device: str,
+    dilation: int,
+    ring_size: int,
+    verify_len: int,
+) -> None:
+    """Wide rings (ring_size >= state_len + V) preserve every prefix 0..V via pos += n_acc."""
+    torch.manual_seed(960 + dilation * 31 + ring_size * 7 + verify_len)
+    batch, channels, kernel_size = 5, 192, 4
+    state_len = (kernel_size - 1) * dilation
+    prefill_len = 14
+    total_len = prefill_len + 3 * verify_len + 4
+    dtype = torch.float32
+
+    x_full = torch.randn(batch, total_len, channels, device=device, dtype=dtype) * 0.5
+    w = torch.randn(channels, kernel_size, device=device, dtype=dtype) * 0.2
+    bias = torch.randn(channels, device=device, dtype=dtype) * 0.05
+
+    pool = torch.zeros(6, ring_size, channels, device=device, dtype=dtype)
+    pool[3].fill_(7.5)  # sentinel untouched slot
+    pool_ref = pool.clone()
+    # Include a negative guard slot (-1) alongside active pooled slots.
+    state_indices = torch.tensor([0, 2, -1, 4, 5], device=device, dtype=torch.int32)
+    base_pos = torch.tensor([0, 3, 5, ring_size - 1, 11], device=device, dtype=torch.int32)
+
+    with torch.inference_mode():
+        y_stateless = causal_conv1d(x_full, w, bias, dilation=dilation, activation="silu")
+
+        # Prefill prefix into the ring (exercises both step and prefill/commit paths).
+        y_pre = causal_conv1d(
+            x_full[:, :prefill_len],
+            w,
+            bias,
+            dilation=dilation,
+            activation="silu",
+            conv_state=pool,
+            conv_state_pos=base_pos,
+            state_indices=state_indices,
+            commit=True,
+        )
+        y_pre_ref = causal_conv1d_reference(
+            x_full[:, :prefill_len],
+            w,
+            bias,
+            dilation=dilation,
+            activation="silu",
+            conv_state=pool_ref,
+            conv_state_pos=base_pos,
+            state_indices=state_indices,
+            commit=True,
+        )
+        torch.testing.assert_close(y_pre, y_pre_ref, rtol=1e-5, atol=1e-5)
+        assert torch.equal(pool, pool_ref)
+
+        cur_pos = base_pos + prefill_len
+        cursors = [prefill_len] * batch
+
+        # Three speculative verify rounds with ragged per-row acceptance covering n_acc=0,
+        # n_acc=1 (<= V - state_len, the classic prefix-drop edge), n_acc=2, and n_acc=V.
+        rounds = [
+            [1, 0, 2, min(2, verify_len), verify_len],
+            [min(3, verify_len), 1, 0, verify_len, 1],
+            [0, verify_len, 1, 1, min(2, verify_len)],
+        ]
+        for r_idx, accepted in enumerate(rounds):
+            # Strided non-contiguous view of a wider backing buffer (mirrors packed in_proj).
+            backing = torch.full(
+                (batch, verify_len, channels + 64),
+                1e4 if r_idx % 2 == 0 else -1e4,
+                device=device,
+                dtype=dtype,
+            )
+            draft = backing[:, :, :channels]
+            for b, acc in enumerate(accepted):
+                if acc > 0:
+                    draft[b, :acc] = x_full[b, cursors[b] : cursors[b] + acc]
+
+            # Snapshot prior history slots to confirm speculative writes never overwrite them.
+            prev_hist: dict[int, torch.Tensor] = {}
+            for b, slot in enumerate(state_indices.tolist()):
+                if 0 <= slot < pool.shape[0]:
+                    p = int(cur_pos[b].item())
+                    hist_idx = [(p - state_len + s) % ring_size for s in range(state_len)]
+                    prev_hist[b] = pool[slot, hist_idx].clone()
+
+            y_v = causal_conv1d(
+                draft,
+                w,
+                bias,
+                dilation=dilation,
+                activation="silu",
+                conv_state=pool,
+                conv_state_pos=cur_pos,
+                state_indices=state_indices,
+                commit=True,
+            )
+            y_v_ref = causal_conv1d_reference(
+                draft,
+                w,
+                bias,
+                dilation=dilation,
+                activation="silu",
+                conv_state=pool_ref,
+                conv_state_pos=cur_pos,
+                state_indices=state_indices,
+                commit=True,
+            )
+            torch.testing.assert_close(y_v, y_v_ref, rtol=1e-4, atol=1e-4)
+            assert torch.equal(pool, pool_ref)
+
+            for b, (acc, slot) in enumerate(zip(accepted, state_indices.tolist(), strict=True)):
+                if 0 <= slot < pool.shape[0]:
+                    p = int(cur_pos[b].item())
+                    hist_idx = [(p - state_len + s) % ring_size for s in range(state_len)]
+                    assert torch.equal(pool[slot, hist_idx], prev_hist[b])
+                    if acc > 0:
+                        torch.testing.assert_close(
+                            y_v[b, :acc],
+                            y_stateless[b, cursors[b] : cursors[b] + acc],
+                            rtol=1e-5,
+                            atol=1e-5,
+                        )
+                cursors[b] += acc
+
+            # Commit arbitrary accepted prefixes simply by advancing conv_state_pos += n_acc.
+            cur_pos = cur_pos + torch.tensor(accepted, device=device, dtype=torch.int32)
+
+        # Untouched sentinel slot stays bitwise intact.
+        assert torch.equal(pool[3], torch.full_like(pool[3], 7.5))
+
+        # Final 1-token decode step verifies all committed histories match full stateless conv.
+        tail = torch.stack([x_full[b, cursors[b] : cursors[b] + 1] for b in range(batch)], dim=0)
+        y_tail = causal_conv1d(
+            tail,
+            w,
+            bias,
+            dilation=dilation,
+            activation="silu",
+            conv_state=pool,
+            conv_state_pos=cur_pos,
+            state_indices=state_indices,
+            commit=True,
+        )
+        for b, slot in enumerate(state_indices.tolist()):
+            if 0 <= slot < pool.shape[0]:
+                torch.testing.assert_close(
+                    y_tail[b, 0], y_stateless[b, cursors[b]], rtol=1e-5, atol=1e-5
+                )
+
+
+@pytest.mark.gpu
+@_gpu
+def test_causal_conv1d_speculative_ring_cudagraph_and_compile() -> None:
+    """Speculative ring commit replays cleanly in CUDA Graphs and dynamic torch.compile."""
+    torch.compiler.reset()
+    torch.manual_seed(985)
+    batch, channels, kernel_size, dilation, ring_size = 2, 128, 4, 1, 16
+    w = torch.randn(channels, kernel_size, device="cuda", dtype=torch.bfloat16) * 0.2
+    bias = torch.randn(channels, device="cuda", dtype=torch.bfloat16) * 0.05
+
+    def _run(inp: torch.Tensor, ring: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        return causal_conv1d(
+            inp,
+            w,
+            bias,
+            dilation=dilation,
+            activation="silu",
+            conv_state=ring,
+            conv_state_pos=pos,
+            commit=True,
+        )
+
+    counter = CompileCounterWithBackend("inductor")
+    compiled = torch.compile(_run, backend=counter, fullgraph=True, dynamic=True)
+    with torch.no_grad():
+        for seq_len in (5, 7):
+            x = torch.randn(batch, seq_len, channels, device="cuda", dtype=torch.bfloat16) * 0.3
+            ring_c = torch.randn(batch, ring_size, channels, device="cuda", dtype=torch.bfloat16)
+            ring_r = ring_c.clone()
+            pos = torch.tensor([2, 13], device="cuda", dtype=torch.int32)
+            y_c = compiled(x, ring_c, pos)
+            y_r = causal_conv1d_reference(
+                x,
+                w,
+                bias,
+                dilation=dilation,
+                activation="silu",
+                conv_state=ring_r,
+                conv_state_pos=pos,
+                commit=True,
+            )
+            torch.testing.assert_close(y_c, y_r, rtol=1e-2, atol=1e-2)
+            assert torch.equal(ring_c, ring_r)
+    assert counter.frame_count == 1
+
+    # CUDA Graph replay with device-side pos += n_acc between speculative rounds.
+    with torch.inference_mode():
+        static_x = torch.zeros(batch, 6, channels, device="cuda", dtype=torch.bfloat16)
+        static_ring = torch.randn(batch, ring_size, channels, device="cuda", dtype=torch.bfloat16)
+        static_pos = torch.tensor([1, 14], device="cuda", dtype=torch.int32)
+        static_out = torch.empty_like(static_x)
+        init_ring, init_pos = static_ring.clone(), static_pos.clone()
+
+        _run(static_x, static_ring, static_pos)
+        static_ring.copy_(init_ring)
+        static_pos.copy_(init_pos)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out.copy_(_run(static_x, static_ring, static_pos))
+        static_ring.copy_(init_ring)
+        static_pos.copy_(init_pos)
+
+        ref_ring, ref_pos = init_ring.clone(), init_pos.clone()
+        for step, n_acc in enumerate(([1, 0], [2, 6], [4, 1])):
+            torch.manual_seed(990 + step)
+            static_x.copy_(torch.randn_like(static_x) * 0.3)
+            graph.replay()
+            ref_out = causal_conv1d_reference(
+                static_x,
+                w,
+                bias,
+                dilation=dilation,
+                activation="silu",
+                conv_state=ref_ring,
+                conv_state_pos=ref_pos,
+                commit=True,
+            )
+            torch.testing.assert_close(static_out, ref_out, rtol=1e-2, atol=1e-2)
+            assert torch.equal(static_ring, ref_ring)
+            delta = torch.tensor(n_acc, device="cuda", dtype=torch.int32)
+            static_pos.add_(delta)
+            ref_pos.add_(delta)

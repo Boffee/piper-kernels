@@ -31,38 +31,25 @@ def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
 def _gather_virtual_tokens(
     pos: torch.Tensor,
     old_state: torch.Tensor,
-    pending_x: torch.Tensor | None,
     x: torch.Tensor,
     *,
     state_len: int,
-    p_len: torch.Tensor,
 ) -> torch.Tensor:
-    """Gather per-batch indices ``pos [B, L]`` from ``[old_state, pending[:p_len], x]``."""
+    """Gather per-batch indices ``pos [B, L]`` from ``[old_state, x]``."""
     batch, out_len = pos.shape
-    channels = x.shape[2]
-    seq_len = x.shape[1]
-    p_max = 0 if pending_x is None else pending_x.shape[1]
+    seq_len, channels = x.shape[1], x.shape[2]
 
     result = x.new_zeros((batch, out_len, channels))
     if state_len > 0:
         is_state = pos < state_len
         s_idx = pos.clamp(0, state_len - 1).unsqueeze(-1).expand(batch, out_len, channels)
-        state_vals = torch.gather(old_state, 1, s_idx)
-        result = torch.where(is_state.unsqueeze(-1), state_vals, result)
-
-    p_end = state_len + p_len.unsqueeze(1)
-    if pending_x is not None and p_max > 0:
-        is_pend = (pos >= state_len) & (pos < p_end)
-        p_idx = (pos - state_len).clamp(0, p_max - 1).unsqueeze(-1).expand(batch, out_len, channels)
-        pend_vals = torch.gather(pending_x, 1, p_idx)
-        result = torch.where(is_pend.unsqueeze(-1), pend_vals, result)
+        result = torch.where(is_state.unsqueeze(-1), torch.gather(old_state, 1, s_idx), result)
 
     if seq_len > 0:
-        x_rel = pos - p_end
+        x_rel = pos - state_len
         is_x = (x_rel >= 0) & (x_rel < seq_len)
         x_idx = x_rel.clamp(0, seq_len - 1).unsqueeze(-1).expand(batch, out_len, channels)
-        x_vals = torch.gather(x, 1, x_idx)
-        result = torch.where(is_x.unsqueeze(-1), x_vals, result)
+        result = torch.where(is_x.unsqueeze(-1), torch.gather(x, 1, x_idx), result)
 
     return result
 
@@ -175,40 +162,26 @@ def _read_conv_state(
 def _write_conv_ring_state(
     conv_state: torch.Tensor,
     old_ring: torch.Tensor,
-    old_state: torch.Tensor,
-    pending_x: torch.Tensor | None,
     x: torch.Tensor,
     *,
     pos_i64: torch.Tensor,
     state_len: int,
-    p_len: torch.Tensor,
-    commit_steps: torch.Tensor,
     slot_meta: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, int],
 ) -> None:
-    """Commit only the last ``min(commit_steps, state_len)`` new tokens into ring ``conv_state``."""
+    """Commit tokens into ring ``conv_state``, preserving full prefixes when they fit."""
     state_indices, valid_slot, safe_slots, num_slots = slot_meta
-    batch, channels = x.shape[0], x.shape[2]
+    batch, seq_len, channels = x.shape
     ring_size = conv_state.shape[1]
-    new_ring = old_ring.clone()
-    k_write = commit_steps.clamp(max=state_len)
-    start_j = commit_steps - k_write
-    for step in range(state_len):
-        active = step < k_write
-        j = start_j + step
-        tok = _gather_virtual_tokens(
-            (state_len + j).unsqueeze(1),
-            old_state,
-            pending_x,
-            x,
-            state_len=state_len,
-            p_len=p_len,
-        )
-        dst_idx = (
-            torch.remainder(pos_i64 + j, ring_size).view(batch, 1, 1).expand(batch, 1, channels)
-        )
-        prev_tok = torch.gather(new_ring, 1, dst_idx)
-        merged = torch.where(active.view(batch, 1, 1), tok, prev_tok)
-        new_ring = new_ring.scatter(1, dst_idx, merged)
+    max_prefix = max(state_len, ring_size - state_len)
+    k_write = seq_len if seq_len <= max_prefix else state_len
+    start_j = seq_len - k_write
+    j_offs = torch.arange(start_j, seq_len, device=x.device, dtype=torch.int64)
+    dst_idx = (
+        torch.remainder(pos_i64.unsqueeze(1) + j_offs.unsqueeze(0), ring_size)
+        .unsqueeze(-1)
+        .expand(batch, k_write, channels)
+    )
+    new_ring = old_ring.clone().scatter(1, dst_idx, x[:, start_j:])
     _write_state_rows(
         conv_state,
         new_ring,
@@ -219,7 +192,7 @@ def _write_conv_ring_state(
     )
 
 
-def causal_conv1d_reference(  # noqa: PLR0913 - mirrors public causal_conv1d API
+def causal_conv1d_reference(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
@@ -229,8 +202,6 @@ def causal_conv1d_reference(  # noqa: PLR0913 - mirrors public causal_conv1d API
     conv_state: torch.Tensor | None = None,
     conv_state_pos: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
-    pending_x: torch.Tensor | None = None,
-    pending_len: torch.Tensor | None = None,
     commit: bool = True,
 ) -> torch.Tensor:
     """Portable FP32-accumulated reference for parameterized causal depthwise conv1d."""
@@ -239,7 +210,7 @@ def causal_conv1d_reference(  # noqa: PLR0913 - mirrors public causal_conv1d API
     kernel_size = weight_2d.shape[1]
     state_len = (kernel_size - 1) * dilation
 
-    if batch == 0 or channels == 0:
+    if batch == 0 or seq_len == 0 or channels == 0:
         return torch.empty_like(x)
 
     device = x.device
@@ -253,52 +224,35 @@ def causal_conv1d_reference(  # noqa: PLR0913 - mirrors public causal_conv1d API
         conv_state_pos=conv_state_pos,
         state_indices=state_indices,
     )
-    if pending_x is None:
-        p_len = torch.zeros((batch,), dtype=torch.int64, device=device)
-    else:
-        assert pending_len is not None
-        p_len = pending_len.to(torch.int64).clamp(0, pending_x.shape[1])
 
     with _autocast_disabled(device):
-        if seq_len == 0:
-            output = torch.empty((batch, 0, channels), dtype=x.dtype, device=device)
-        else:
-            weight_f32 = weight_2d.to(torch.float32)
-            t_offs = torch.arange(seq_len, device=device, dtype=torch.int64)
-            acc = torch.zeros((batch, seq_len, channels), dtype=torch.float32, device=device)
-            for tap in range(kernel_size):
-                pos = p_len.unsqueeze(1) + t_offs.unsqueeze(0) + tap * dilation
-                tokens = _gather_virtual_tokens(
-                    pos, old_state, pending_x, x, state_len=state_len, p_len=p_len
-                )
-                acc = acc + tokens.to(torch.float32) * weight_f32[:, tap].view(1, 1, channels)
-            if bias is not None:
-                acc = acc + bias.to(torch.float32).view(1, 1, channels)
-            if activation == "silu":
-                acc = F.silu(acc)
-            output = acc.to(x.dtype)
+        weight_f32 = weight_2d.to(torch.float32)
+        t_offs = torch.arange(seq_len, device=device, dtype=torch.int64)
+        acc = torch.zeros((batch, seq_len, channels), dtype=torch.float32, device=device)
+        for tap in range(kernel_size):
+            pos = (t_offs + tap * dilation).unsqueeze(0).expand(batch, seq_len)
+            tokens = _gather_virtual_tokens(pos, old_state, x, state_len=state_len)
+            acc = acc + tokens.to(torch.float32) * weight_f32[:, tap].view(1, 1, channels)
+        if bias is not None:
+            acc = acc + bias.to(torch.float32).view(1, 1, channels)
+        if activation == "silu":
+            acc = F.silu(acc)
+        output = acc.to(x.dtype)
 
-        if conv_state is not None and state_len > 0 and (commit or pending_x is not None):
-            commit_steps = p_len + (seq_len if commit else 0)
+        if conv_state is not None and state_len > 0 and commit:
             if old_ring is not None and pos_i64 is not None:
                 _write_conv_ring_state(
                     conv_state,
                     old_ring,
-                    old_state,
-                    pending_x,
                     x,
                     pos_i64=pos_i64,
                     state_len=state_len,
-                    p_len=p_len,
-                    commit_steps=commit_steps,
                     slot_meta=(state_indices, valid_slot, safe_slots, num_slots),
                 )
             else:
                 s_offs = torch.arange(state_len, device=device, dtype=torch.int64)
-                state_pos = commit_steps.unsqueeze(1) + s_offs.unsqueeze(0)
-                new_state = _gather_virtual_tokens(
-                    state_pos, old_state, pending_x, x, state_len=state_len, p_len=p_len
-                )
+                state_pos = (seq_len + s_offs).unsqueeze(0).expand(batch, state_len)
+                new_state = _gather_virtual_tokens(state_pos, old_state, x, state_len=state_len)
                 _write_state_rows(
                     conv_state,
                     new_state,
