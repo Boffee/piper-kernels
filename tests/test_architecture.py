@@ -1482,6 +1482,26 @@ def test_tuning_and_policy_modules_are_triton_free() -> None:
     )
 
 
+def test_kernel_packages_do_not_import_tuning() -> None:
+    """Keep pure GPU kernel packages free of tuning imports (only backend bridges them)."""
+    violations: list[tuple[str, str]] = []
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        if "kernels" not in rel.parts[:-1]:
+            continue
+        in_vendor = any(part in ("_nvidia", "_amd") for part in rel.parts[:-1])
+        banned = ("tuning", "_tuning", "policy", "_policy") if in_vendor else ("tuning", "_tuning")
+        for target in _resolve_src_import_targets(path):
+            parts = target.split(".")
+            if any(part in banned for part in parts):
+                violations.append((rel.as_posix(), target))
+
+    assert not violations, (
+        "Pure GPU kernel packages under kernels/ must not import tuning modules; "
+        f"bridge tuning -> kernels in backend.py instead: {violations}"
+    )
+
+
 def _find_broken_piper_imports(path: Path) -> list[str]:
     rel = path.relative_to(_REPO_ROOT).as_posix()
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

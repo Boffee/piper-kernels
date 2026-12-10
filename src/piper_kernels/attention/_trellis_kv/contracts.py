@@ -1,15 +1,17 @@
-"""Leaf backend plan contracts and shared constants for Trellis V=1 L=11 KV ops."""
+"""Leaf backend 1-shot plan contracts and shared constants for Trellis V=1 L=11 KV ops."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
     import torch
 
 TRELLIS_KV_STATE_BITS = 11
+TRELLIS_KV_SPARSE_BLOCK_TOKENS = 4
 
 # Rate-adaptive 2-sided QTIP Algorithm 4 wrap-overlap spans (even, <= D // 2) for circular L=11.
 TRELLIS_KV_CIRCULAR_OVERLAP_SPANS: dict[int, int] = {2: 20, 3: 16, 4: 16, 5: 12, 6: 12}
@@ -21,149 +23,148 @@ TRELLIS_KV_CODE_DIVISOR = 147.800537109375
 TRELLIS_KV_MB_FIXED = 63
 TRELLIS_KV_INV_CODE_SCALE = 256.0 / (TRELLIS_KV_CODE_DIVISOR * TRELLIS_KV_MB_FIXED)
 
+EMPTY_KWARGS: Mapping[str, object] = MappingProxyType({})
+
 
 @dataclass(frozen=True, slots=True)
 class EncoderPlan:
-    """Backend-specific Viterbi tuning and fused encoder launcher."""
+    """1-shot backend plan for one Trellis KV page-freeze call."""
 
     rht_num_warps: int
     run_fused: Callable[..., None]
 
 
 @dataclass(frozen=True, slots=True)
-class SparseUnionHashConfig:
-    """Optional backend-specific LDS/SMEM hash-table sparse block union kernel config."""
+class AttentionInputs:
+    """Pure shape and mode facts describing one Trellis KV attention call (zero tensors)."""
 
-    kernel: Any
-    max_ucap: int
-    max_dups: int
-    kwargs: dict[str, object] | Callable[[int], dict[str, object]]
-
-
-class SparseUnionScheduler(Protocol):
-    """Backend sparse-union schedule resolver."""
-
-    def __call__(
-        self,
-        device: torch.device,
-        *,
-        head_dim: int,
-        gqa: int,
-        seq_q: int,
-        max_blocks: int,
-        per_query: bool,
-    ) -> tuple[int, int, int] | None: ...
-
-
-@dataclass(frozen=True, slots=True)
-class PreReduceInputs:
-    """Inputs passed to an optional backend pre-reduce stage (e.g. stage-1 Split-KV reduce)."""
-
-    out_rot: torch.Tensor
-    lse: torch.Tensor
+    batch: int
+    seq_q: int
     q_heads: int
     kv_heads: int
-    seq_q: int
-    m_out: int
-    eff_split_k: int
-    total_rows: int
     head_dim: int
-    gqa: int
-    pack_gqa: bool
-    frozen_per_query: bool
-    m_pad_per_q: int
-    frozen_group_q: int
-
-
-type PreReduceRunner = Callable[[PreReduceInputs], tuple[torch.Tensor, torch.Tensor, int]]
-
-
-@dataclass(frozen=True, slots=True)
-class AttentionStageInputs:
-    """Runtime decode shape facts passed to a backend's stage configurator."""
-
+    page_tokens: int
+    max_pages: int
+    max_blocks: int
+    tail_cap: int
     has_frozen: bool
     has_tail: bool
-    seq_q: int
-    tail_cap: int
-    total_tokens: int
-    total_rows: int
-    q_heads: int
-    eff_split_k: int
-    use_sparse_union: bool
-    needs_fallback: bool
+    is_sparse: bool
+    sparse_per_query: bool
+    has_sparse_window: bool
+    active_pages_hint: int
+    frozen_left: int
     use_fused_convrot: bool
     needs_rot_buf: bool
 
 
 @dataclass(frozen=True, slots=True)
-class AttentionStageConfig:
-    """Backend-resolved stage switches, launch kwargs, and optional pre-reduce pass."""
+class FrozenPassPlan:
+    """Resolved frozen-KV Gluon kernel, M-tile block size, and compiler/PDL launch kwargs."""
 
-    use_fused_small_tail: bool
-    use_last_cta_quant: bool
-    sparse_union_max_warps: int
-    prep_kwargs: dict[str, object]
-    frozen_launch_kwargs: dict[str, object]
-    tail_launch_kwargs: dict[str, object]
-    reduce_kwargs: dict[str, object]
-    quant_stride64_kwargs: dict[str, object]
-    quant_groups_kwargs: dict[str, object]
-    run_pre_reduce: PreReduceRunner | None = None
+    kernel: Any
+    block_m: int
+    kwargs: Mapping[str, object] = EMPTY_KWARGS
 
 
-type AttentionStageConfigurer = Callable[[AttentionStageInputs], AttentionStageConfig]
+@dataclass(frozen=True, slots=True)
+class HashUnionPlan:
+    """Resolved vendor LDS/SMEM hash-table sparse block union kernel and launch kwargs."""
+
+    kernel: Any
+    kwargs: Mapping[str, object] = EMPTY_KWARGS
 
 
 @dataclass(frozen=True, slots=True)
 class AttentionPlan:
-    """Backend-specific decode/prefill schedule, Split-KV policy, and frozen kernel config."""
+    """Complete 1-shot execution plan for one Trellis KV attention call."""
 
-    block_m: int
-    tile_tokens: int
-    select_split_k: Callable[[int, int, int], int]
+    accel_backend: Literal["cuda", "hip"]
+    # Shared derived geometry
+    gqa: int
+    total_tokens: int
+    total_rows: int
+    blks4_per_page: int
+    max_valid_blk: int
+    pack_gqa_tail: bool
+    h_eff_tail: int
+    use_per_query_frozen: bool
+    pack_gqa_frozen: bool
+    h_eff_frozen: int
+    # Frozen stage + sparse union geometry
+    use_sparse_union: bool
+    frozen_group_q: int
+    n_union_groups: int
+    u_cap: int
+    m_pad: int
+    m_out: int
+    m_pad_per_q: int
+    m_out_per_q: int
+    m_blocks: int
+    eff_split_k: int
+    frozen_pass: FrozenPassPlan | None
+    fallback_pass: FrozenPassPlan | None
+    hash_union: HashUnionPlan | None
+    bitonic_union_pad: int
+    bitonic_union_warps: int
+    # Live-tail stage
+    use_fused_small_tail: bool
     tail_block_m: int
     tail_block_n: int
-    tail_target_ctas: int
     tail_num_warps: int
     tail_num_stages: int
-    frozen_kernel: Any
-    frozen_kwargs: dict[str, object]
-    configure_stages: AttentionStageConfigurer
-    sparse_union_hash: SparseUnionHashConfig | None = None
+    m_pad_tail: int
+    m_blocks_tail: int
+    tail_split_k: int
+    # Reduce + ConvRot quant stage
+    reduce_block_s: int
+    reduce_num_warps: int
+    use_last_cta_quant: bool
+    # Optional vendor-only compiler/PDL extras and optional 2-stage pre-reduce
+    prep_kwargs: Mapping[str, object] = EMPTY_KWARGS
+    tail_kwargs: Mapping[str, object] = EMPTY_KWARGS
+    reduce_kwargs: Mapping[str, object] = EMPTY_KWARGS
+    quant_stride64_kwargs: Mapping[str, object] = EMPTY_KWARGS
+    quant_groups_kwargs: Mapping[str, object] = EMPTY_KWARGS
+    run_pre_reduce: (
+        Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, int]] | None
+    ) = None
 
 
-type EncoderPlanner = Callable[[torch.device, int], EncoderPlan]
-type AttentionPlanner = Callable[[torch.device, int, int, int | None], AttentionPlan]
-
-
-@dataclass(frozen=True, slots=True)
-class TrellisKVBackend:
+class TrellisKVBackend(Protocol):
     """Single vendor front-door contract consumed by shared Trellis KV dispatch."""
 
-    plan_encoder: EncoderPlanner
-    plan_attention: AttentionPlanner
-    select_sparse_union_schedule: SparseUnionScheduler
+    def plan_encoder(
+        self,
+        device: torch.device,
+        *,
+        bpw: int,
+        head_dim: int,
+        total_tokens: int,
+        fuse_kv: bool,
+    ) -> EncoderPlan: ...
+
+    def plan_attention(
+        self,
+        device: torch.device,
+        inputs: AttentionInputs,
+    ) -> AttentionPlan: ...
 
 
 __all__ = [
+    "EMPTY_KWARGS",
     "TRELLIS_KV_CIRCULAR_OVERLAP_SPANS",
     "TRELLIS_KV_CODE_DIVISOR",
     "TRELLIS_KV_CODE_HASH_MULTIPLIER",
     "TRELLIS_KV_CODE_OFFSET",
     "TRELLIS_KV_INV_CODE_SCALE",
     "TRELLIS_KV_MB_FIXED",
+    "TRELLIS_KV_SPARSE_BLOCK_TOKENS",
     "TRELLIS_KV_STATE_BITS",
+    "AttentionInputs",
     "AttentionPlan",
-    "AttentionPlanner",
-    "AttentionStageConfig",
-    "AttentionStageConfigurer",
-    "AttentionStageInputs",
     "EncoderPlan",
-    "EncoderPlanner",
-    "PreReduceInputs",
-    "PreReduceRunner",
-    "SparseUnionHashConfig",
-    "SparseUnionScheduler",
+    "FrozenPassPlan",
+    "HashUnionPlan",
     "TrellisKVBackend",
 ]

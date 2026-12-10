@@ -1,5 +1,6 @@
 """Offline coverage of dense RDNA4 signed QK and mixed-sign PV lowering."""
 
+import functools
 import re
 import subprocess
 import sys
@@ -327,14 +328,11 @@ def _compile_trellis_m0_amd(
     page_tokens: int = 64,
     has_page_table: bool = True,
 ):
-    sched = _trellis_amd.policy.select_decode_schedule(
-        AcceleratorTarget("hip", architecture),
-        head_dim=head_dim,
-        m_real=8,
-    )
+    arch = _trellis_amd.tuning.resolve_arch_tuning(AcceleratorTarget("hip", architecture))
+    frozen = _trellis_amd.tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=8)
     return triton.compile(
         GluonASTSource(
-            _trellis_amd.decode_kernel._trellis_decode_m0_rdna4_kernel,
+            _trellis_amd.kernels._trellis_decode_m0_amd_kernel,
             _TRELLIS_M0_AMD_SIG,
             constexprs={
                 "GQA": 8,
@@ -363,7 +361,7 @@ def _compile_trellis_m0_amd(
         ),
         target=GPUTarget("hip", architecture, 32),
         options={
-            "num_warps": sched.num_warps,
+            "num_warps": frozen.warps,
             "num_stages": 1,
             **amd_compiler_workarounds.lds_only_fence_options(True),
         },
@@ -469,16 +467,10 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
     }
     tail_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
     seen_tail_cfgs: set[tuple[int, int, int, int]] = set()
+    arch = _trellis_amd.tuning.resolve_arch_tuning(acc_target)
     for m_real in (8, 64, 256):
-        sched = _trellis_amd.policy.select_decode_schedule(
-            acc_target, head_dim=head_dim, m_real=m_real
-        )
-        cfg = (
-            sched.tail_block_m,
-            sched.tail_block_n,
-            sched.tail_num_warps,
-            sched.tail_num_stages,
-        )
+        tail = _trellis_amd.tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
+        cfg = (tail.bm, tail.bn, tail.warps, tail.stages)
         if cfg in seen_tail_cfgs:
             continue
         seen_tail_cfgs.add(cfg)
@@ -496,8 +488,8 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
                         "PACK_GQA": True,
                         "HAS_LEFT": True,
                         "HAS_RIGHT": True,
-                        "BLOCK_M": sched.tail_block_m,
-                        "BLOCK_N": sched.tail_block_n,
+                        "BLOCK_M": tail.bm,
+                        "BLOCK_N": tail.bn,
                         "D": head_dim,
                         "SPARSE_TAIL": sparse_tail,
                         "SPARSE_PER_HEAD": sparse_tail,
@@ -506,7 +498,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
                     attrs=tail_attrs,
                 ),
                 target=target,
-                options={"num_warps": sched.tail_num_warps, "num_stages": sched.tail_num_stages},
+                options={"num_warps": tail.warps, "num_stages": tail.stages},
             )
             _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)
 
@@ -604,18 +596,18 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
         }
         compiled_uh = triton.compile(
             GluonASTSource(
-                _trellis_amd.sparse_union._build_sparse_union_hash_rdna4_kernel,
+                _trellis_amd.kernels._build_sparse_union_hash_amd_kernel,
                 union_sig,
                 constexprs={
                     "G_Q": 16,
-                    "HASH_CAP": _trellis_amd.sparse_union.RDNA4_SPARSE_UNION_HASH_CAP,
+                    "HASH_CAP": _trellis_amd.tuning.AMD_SPARSE_UNION_HASH_CAP,
                     "MASK_WORDS": 2,
                     "SPARSE_PER_HEAD": True,
                     "H_KV": 4,
                     "HAS_Q_OFFSETS": True,
                     "HAS_WIN_LEFT": True,
                     "HAS_WIN_RIGHT": True,
-                    "NUM_WARPS": _trellis_amd.sparse_union.RDNA4_SPARSE_UNION_HASH_WARPS,
+                    "NUM_WARPS": _trellis_amd.tuning.AMD_SPARSE_UNION_HASH_WARPS,
                     "BLKS4_PER_PAGE": 16,
                     "HAS_FROZEN_PAGE_CAP": True,
                 },
@@ -623,7 +615,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
             ),
             target=target,
             options={
-                "num_warps": _trellis_amd.sparse_union.RDNA4_SPARSE_UNION_HASH_WARPS,
+                "num_warps": _trellis_amd.tuning.AMD_SPARSE_UNION_HASH_WARPS,
                 **amd_compiler_workarounds.lds_only_fence_options(True),
             },
         )
@@ -631,7 +623,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
 
         compiled_m1 = triton.compile(
             GluonASTSource(
-                _trellis_amd.prefill_kernel._trellis_prefill_m1_rdna4_kernel,
+                _trellis_amd.kernels._trellis_prefill_m1_amd_kernel,
                 _TRELLIS_M0_AMD_SIG,
                 constexprs={
                     "GQA": 8,
@@ -1055,7 +1047,7 @@ def _compile_trellis_encoder_amd(
     l_bits = _trellis_pool.TRELLIS_KV_STATE_BITS
     m_bits = l_bits - bpw
     cap = 1 << m_bits
-    threads = _trellis_amd.encoder._v1_threads(cap)
+    threads = _trellis_amd.kernels.encoder._v1_threads(cap)
     sig = {
         "w_pairs_u64_ptr": "*u64",
         "q0_h2_ptr": "*u32",
@@ -1082,7 +1074,7 @@ def _compile_trellis_encoder_amd(
     }
     return triton.compile(
         GluonASTSource(
-            _trellis_amd.encoder._v1_viterbi_encode_paged_rdna4_kernel,
+            _trellis_amd.kernels._v1_viterbi_encode_paged_amd_kernel,
             sig,
             constexprs={
                 "PAGE_TOK": page_tokens,
@@ -1143,65 +1135,144 @@ def test_trellis_kv_amd_viterbi_encoder_gfx1200_smoke() -> None:
 
 
 def test_trellis_kv_amd_stage_config() -> None:
-    """Verify RDNA4 stage config owns fused-tail cap, last-CTA quant, LDS fences, and 0 PDL."""
-    stage_inputs_cls = _trellis_amd.attention.AttentionStageInputs
-    configure = _trellis_amd.attention._configure_rdna4_stages
+    """Verify AMD gfx120x 1-shot plan owns fused-tail cap, last-CTA quant, LDS fences, and 0 PDL."""
+    inputs_cls = _trellis_amd.backend.AttentionInputs
+    amd_be = _trellis_amd.backend.make_backend(
+        _trellis_amd.tuning.resolve_arch_tuning(AcceleratorTarget("hip", "gfx1201"))
+    )
 
-    m1_cfg = configure(
-        stage_inputs_cls(
+    m1_plan = amd_be.plan(
+        inputs_cls(
+            batch=1,
+            seq_q=1,
+            q_heads=16,
+            kv_heads=2,
+            head_dim=128,
+            page_tokens=64,
+            max_pages=16,
+            max_blocks=0,
+            tail_cap=64,
             has_frozen=True,
             has_tail=True,
-            seq_q=1,
-            tail_cap=64,
-            total_tokens=1,
-            total_rows=16,
-            q_heads=16,
-            eff_split_k=32,
-            use_sparse_union=False,
-            needs_fallback=False,
+            is_sparse=False,
+            sparse_per_query=False,
+            has_sparse_window=False,
+            active_pages_hint=16,
+            frozen_left=-1,
             use_fused_convrot=True,
             needs_rot_buf=True,
-        )
+        ),
+        num_wgps=32,
     )
-    assert m1_cfg.use_fused_small_tail is True
-    assert m1_cfg.use_last_cta_quant is True
-    assert m1_cfg.sparse_union_max_warps == 8
-    assert m1_cfg.run_pre_reduce is None
-    assert m1_cfg.prep_kwargs == {}
-    assert m1_cfg.frozen_launch_kwargs == {}
-    assert m1_cfg.tail_launch_kwargs == {}
-    assert m1_cfg.reduce_kwargs == {
-        "BLOCK_S": 32,
-        "num_warps": 8,
-        "ACCEL_BACKEND": "hip",
-        "RECIP_SCALE": True,
-        **amd_compiler_workarounds.lds_only_fence_options(True),
-    }
-    assert m1_cfg.quant_stride64_kwargs == {
-        "ACCEL_BACKEND": "hip",
-        "RECIP_SCALE": True,
-        **amd_compiler_workarounds.lds_only_fence_options(True),
-    }
-    assert m1_cfg.quant_groups_kwargs == {"ACCEL_BACKEND": "hip", "RECIP_SCALE": True}
+    assert m1_plan.accel_backend == "hip"
+    assert m1_plan.eff_split_k == 32
+    assert m1_plan.use_fused_small_tail is True
+    assert m1_plan.use_last_cta_quant is True
+    assert m1_plan.run_pre_reduce is None
+    assert m1_plan.prep_kwargs == {}
+    assert m1_plan.tail_kwargs == {}
+    assert m1_plan.reduce_block_s == 32
+    assert m1_plan.reduce_num_warps == 8
+    assert m1_plan.reduce_kwargs == amd_compiler_workarounds.lds_only_fence_options(True)
+    assert m1_plan.quant_stride64_kwargs == amd_compiler_workarounds.lds_only_fence_options(True)
+    assert m1_plan.quant_groups_kwargs == {}
 
     # seq_q > 1 caps fused tail at 16, and total_tokens > 16 switches to parallel quant.
-    batch_cfg = configure(
-        stage_inputs_cls(
+    batch_plan = amd_be.plan(
+        inputs_cls(
+            batch=8,
+            seq_q=4,
+            q_heads=16,
+            kv_heads=2,
+            head_dim=128,
+            page_tokens=64,
+            max_pages=4,
+            max_blocks=0,
+            tail_cap=32,
             has_frozen=True,
             has_tail=True,
-            seq_q=4,
-            tail_cap=32,
-            total_tokens=32,
-            total_rows=512,
-            q_heads=16,
-            eff_split_k=4,
-            use_sparse_union=False,
-            needs_fallback=False,
+            is_sparse=False,
+            sparse_per_query=False,
+            has_sparse_window=False,
+            active_pages_hint=4,
+            frozen_left=-1,
             use_fused_convrot=True,
             needs_rot_buf=True,
-        )
+        ),
+        num_wgps=32,
     )
-    assert batch_cfg.use_fused_small_tail is False
-    assert batch_cfg.use_last_cta_quant is False
-    assert batch_cfg.reduce_kwargs["BLOCK_S"] == 4
-    assert batch_cfg.reduce_kwargs["num_warps"] == 1
+    assert batch_plan.use_fused_small_tail is False
+    assert batch_plan.use_last_cta_quant is False
+    assert batch_plan.eff_split_k <= 4
+    assert batch_plan.reduce_block_s == 4
+    assert batch_plan.reduce_num_warps == 1
+
+    # Per-query sparse hash union + MODE 0 fallback pass adds 16 trailing guard rows.
+    hash_plan = amd_be.plan(
+        inputs_cls(
+            batch=1,
+            seq_q=64,
+            q_heads=16,
+            kv_heads=2,
+            head_dim=128,
+            page_tokens=64,
+            max_pages=256,
+            max_blocks=256,
+            tail_cap=0,
+            has_frozen=True,
+            has_tail=False,
+            is_sparse=True,
+            sparse_per_query=True,
+            has_sparse_window=False,
+            active_pages_hint=256,
+            frozen_left=-1,
+            use_fused_convrot=False,
+            needs_rot_buf=False,
+        ),
+        num_wgps=32,
+    )
+    assert hash_plan.use_sparse_union is True
+    assert hash_plan.hash_union is not None
+    assert hash_plan.hash_union.kwargs["HASH_CAP"] == 4096
+    assert hash_plan.frozen_pass is not None
+    assert hash_plan.fallback_pass is not None
+    assert hash_plan.fallback_pass.block_m == 16
+    assert hash_plan.m_pad == hash_plan.n_union_groups * hash_plan.frozen_pass.block_m + 16
+
+    # Above 32 KB LDS hash cap: falls cleanly to bitonic union with AMD 8-warp cap.
+    bitonic_plan = amd_be.plan(
+        inputs_cls(
+            batch=1,
+            seq_q=64,
+            q_heads=16,
+            kv_heads=2,
+            head_dim=128,
+            page_tokens=64,
+            max_pages=512,
+            max_blocks=2048,
+            tail_cap=0,
+            has_frozen=True,
+            has_tail=False,
+            is_sparse=True,
+            sparse_per_query=True,
+            has_sparse_window=False,
+            active_pages_hint=512,
+            frozen_left=-1,
+            use_fused_convrot=False,
+            needs_rot_buf=False,
+        ),
+        num_wgps=32,
+    )
+    assert bitonic_plan.use_sparse_union is True
+    assert bitonic_plan.hash_union is None
+    assert bitonic_plan.bitonic_union_pad == 8192
+    assert bitonic_plan.bitonic_union_warps == 8
+    assert bitonic_plan.fallback_pass is not None
+
+    # 1-shot encoder planning resolves budgets from EncoderTuning cleanly on CPU.
+    enc_plan = amd_be.plan_encoder_for_wgps(bpw=4, num_wgps=32)
+    assert enc_plan.rht_num_warps == 4
+    assert isinstance(enc_plan.run_fused, functools.partial)
+    assert enc_plan.run_fused.keywords["wgp_lds_bytes"] == 65536
+    assert enc_plan.run_fused.keywords["l2_budget_mb"] == 32
+    assert enc_plan.run_fused.keywords["num_wgps"] == 32

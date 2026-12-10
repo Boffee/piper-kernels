@@ -16,17 +16,16 @@ from piper_kernels.weights._convrot.int8.triton import rotate_quantize_input
 
 from ._overlap import _SymInt
 from ._pool import (
-    TRELLIS_KV_SPARSE_BLOCK_TOKENS,
+    supports_amd_trellis_kv,
     supports_nvidia_trellis_kv,
-    supports_rdna4_trellis_kv,
 )
 from .contracts import (
+    TRELLIS_KV_SPARSE_BLOCK_TOKENS,
+    AttentionInputs,
     AttentionPlan,
-    AttentionStageConfig,
-    AttentionStageInputs,
     EncoderPlan,
-    PreReduceInputs,
-    SparseUnionHashConfig,
+    FrozenPassPlan,
+    HashUnionPlan,
     TrellisKVBackend,
 )
 from .triton import (
@@ -70,7 +69,7 @@ def _resolve_backend(device: torch.device, *, op_name: str) -> TrellisKVBackend:
         from ._nvidia.backend import BACKEND  # noqa: PLC0415
 
         return BACKEND
-    if supports_rdna4_trellis_kv(device):
+    if supports_amd_trellis_kv(device):
         from ._amd.backend import BACKEND  # noqa: PLC0415
 
         return BACKEND
@@ -185,7 +184,8 @@ def freeze_trellis_kv_pages_dispatch(
         if backend is None
         else backend
     )
-    planner = resolved_backend.plan_encoder
+    num_new_pages, page_tokens, kv_heads, head_dim = key.shape
+    total_tokens = num_new_pages * kv_heads * page_tokens
     if key_bpw == value_bpw:
         _encode_pages(
             key,
@@ -194,7 +194,13 @@ def freeze_trellis_kv_pages_dispatch(
             key_scale,
             bpw=key_bpw,
             is_value=False,
-            plan=planner(key.device, key_bpw),
+            plan=resolved_backend.plan_encoder(
+                key.device,
+                bpw=key_bpw,
+                head_dim=head_dim,
+                total_tokens=total_tokens,
+                fuse_kv=True,
+            ),
             raw_v=value,
             bitstreams_v=value_bitstreams,
             scales_v=value_scale,
@@ -207,7 +213,13 @@ def freeze_trellis_kv_pages_dispatch(
         key_scale,
         bpw=key_bpw,
         is_value=False,
-        plan=planner(key.device, key_bpw),
+        plan=resolved_backend.plan_encoder(
+            key.device,
+            bpw=key_bpw,
+            head_dim=head_dim,
+            total_tokens=total_tokens,
+            fuse_kv=False,
+        ),
     )
     _encode_pages(
         value,
@@ -216,7 +228,13 @@ def freeze_trellis_kv_pages_dispatch(
         value_scale,
         bpw=value_bpw,
         is_value=True,
-        plan=planner(value.device, value_bpw),
+        plan=resolved_backend.plan_encoder(
+            value.device,
+            bpw=value_bpw,
+            head_dim=head_dim,
+            total_tokens=total_tokens,
+            fuse_kv=False,
+        ),
     )
 
 
@@ -261,8 +279,6 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
     blks4_per_page: int,
     has_frozen_page_cap: bool,
     plan: AttentionPlan,
-    sparse_union_max_warps: int,
-    use_hash_union: bool = False,
 ) -> _SparseRouteBuffers:
     """Build exact duplicate-preserving block unions and packed per-token query+window bitmasks."""
     u_shape = (
@@ -276,7 +292,7 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
     u_mask = torch.empty((*u_shape, mask_words), dtype=torch.int32, device=dev)
     u_cnt = torch.empty(c_shape, dtype=torch.int32, device=dev)
     union_bh = (batch * kv_heads) if sparse_per_head else batch
-    hash_cfg = plan.sparse_union_hash
+    hash_cfg = plan.hash_union
     common_args = (
         orig.bt,
         orig.nb,
@@ -310,24 +326,20 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
         "HAS_FROZEN_PAGE_CAP": has_frozen_page_cap,
     }
     with device_context(dev):
-        if use_hash_union and hash_cfg is not None:
-            hash_kwargs = hash_cfg.kwargs(u_cap) if callable(hash_cfg.kwargs) else hash_cfg.kwargs
+        if hash_cfg is not None:
             hash_cfg.kernel[(n_union_groups, union_bh)](
                 *common_args,
                 MASK_WORDS=mask_words,
                 **common_kwargs,
-                **hash_kwargs,
+                **hash_cfg.kwargs,
             )
         else:
-            raw_items = (frozen_group_q * orig.max_blocks) if sparse_per_query else orig.max_blocks
-            n_pad_u = max(32, triton.next_power_of_2(raw_items))
-            union_nw = min(sparse_union_max_warps, max(4, n_pad_u // 256))
             _build_sparse_block_union_kernel[(n_union_groups, union_bh)](
                 *common_args,
-                N_PAD=n_pad_u,
+                N_PAD=plan.bitonic_union_pad,
                 SPARSE_PER_QUERY=sparse_per_query,
                 **common_kwargs,
-                num_warps=union_nw,
+                num_warps=plan.bitonic_union_warps,
             )
     g_dim = 2 if sparse_per_head else 1
     return _SparseRouteBuffers(
@@ -377,9 +389,10 @@ def _launch_parallel_convrot_quantize(
     q_heads: int,
     head_dim: int,
     needs_stride64: bool,
-    stages: AttentionStageConfig,
+    plan: AttentionPlan,
 ) -> None:
     """Launch parallel ConvRot INT8 quantization after per-head H4 reduce."""
+    recip_scale = plan.accel_backend == "hip"
     with device_context(rot_buf.device):
         if needs_stride64:
             static_scale_arg = (
@@ -395,8 +408,10 @@ def _launch_parallel_convrot_quantize(
                 num_groups,
                 NUM_GROUPS_PAD=num_groups_pad,
                 HAS_STATIC_SCALE=convrot_input_scale is not None,
+                ACCEL_BACKEND=plan.accel_backend,
+                RECIP_SCALE=recip_scale,
                 num_warps=min(8, max(2, num_groups_pad // 2)),
-                **stages.quant_stride64_kwargs,
+                **plan.quant_stride64_kwargs,
             )
             return
         _quantize_convrot_groups_kernel[(total_tokens * q_heads,)](
@@ -407,12 +422,14 @@ def _launch_parallel_convrot_quantize(
             q_heads,
             NUM_HEADS_PAD=triton.next_power_of_2(q_heads),
             D=head_dim,
+            ACCEL_BACKEND=plan.accel_backend,
+            RECIP_SCALE=recip_scale,
             num_warps=1,
-            **stages.quant_groups_kwargs,
+            **plan.quant_groups_kwargs,
         )
 
 
-def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
+def run_trellis_kv_attention_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
     key_scale: torch.Tensor,
@@ -512,146 +529,36 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
         is_sparse and has_query_offset and ((sparse_left >= 0) or (sparse_right >= 0))
     )
 
-    gqa = q_heads // kv_heads
-    pack_gqa_tail = seq_q < 64
-    h_eff_tail = kv_heads if pack_gqa_tail else q_heads
-    m_real_tail = (gqa * seq_q) if pack_gqa_tail else seq_q
-
-    blks4_per_page = page_tokens // TRELLIS_KV_SPARSE_BLOCK_TOKENS
-    max_valid_blk = (max_pages if page_table is not None else num_pool_pages) * blks4_per_page
-    wants_union = (
-        has_frozen
-        and 0 < max_valid_blk <= (1 << 27)
-        and (sparse_per_query_routes or (has_sparse_window and seq_q > 1))
-    )
-    union_cfg = (
-        resolved_backend.select_sparse_union_schedule(
-            dev,
-            head_dim=head_dim,
-            gqa=gqa,
-            seq_q=seq_q,
-            max_blocks=max_blocks,
-            per_query=sparse_per_query_routes,
-        )
-        if wants_union
-        else None
-    )
-    use_sparse_union = union_cfg is not None
-
-    use_per_query_frozen = is_sparse and (
-        sparse_per_query_routes or (has_sparse_window and seq_q > 1)
-    )
-    pack_gqa_frozen = True if use_per_query_frozen else pack_gqa_tail
-    h_eff_frozen = kv_heads if use_per_query_frozen else h_eff_tail
-    m_real_frozen = (
-        union_cfg[1] if union_cfg is not None else (gqa if use_per_query_frozen else m_real_tail)
-    )
-
-    plan = resolved_backend.plan_attention(dev, head_dim, m_real_frozen, m_real_tail)
-
-    m_pad = 1
-    m_out = 1
-    m_pad_per_q = 1
-    m_out_per_q = 1
-    m_blocks = 0
-    frozen_group_q = 1
-    u_cap = max_blocks
-    n_union_groups = 1
-    needs_fallback = False
-    use_hash_union = False
-    fallback_plan: AttentionPlan | None = None
-    eff_split_k = 1
-    if has_frozen:
-        tile_tok = plan.tile_tokens
-        tile_blks4 = tile_tok // TRELLIS_KV_SPARSE_BLOCK_TOKENS
-        use_compact_m_out = (plan.block_m == 16) and (not use_sparse_union)
-        if union_cfg is not None:
-            frozen_group_q, _union_bm, max_union_ratio = union_cfg
-            n_union_groups = triton.cdiv(seq_q, frozen_group_q)
-            u_cap = min(frozen_group_q * max_blocks, max_union_ratio * max_blocks)
-            hash_cfg = plan.sparse_union_hash
-            use_hash_union = bool(
-                sparse_per_query_routes and hash_cfg is not None and u_cap <= hash_cfg.max_ucap
-            )
-            needs_fallback = sparse_per_query_routes and (
-                (u_cap < (frozen_group_q * max_blocks))
-                or (use_hash_union and hash_cfg is not None and max_blocks > hash_cfg.max_dups)
-            )
-            if needs_fallback:
-                fallback_plan = resolved_backend.plan_attention(dev, head_dim, gqa, m_real_tail)
-            m_pad_per_q = plan.block_m
-            m_out_per_q = m_pad_per_q
-            m_blocks = n_union_groups
-            # Trailing 16 guard rows keep MODE 0 fallback's 16-row Q loads strictly in-bounds.
-            m_pad = n_union_groups * plan.block_m + (16 if needs_fallback else 0)
-            m_out = m_pad
-        elif use_per_query_frozen:
-            m_blocks_per_q = triton.cdiv(gqa, plan.block_m)
-            m_pad_per_q = m_blocks_per_q * plan.block_m
-            m_out_per_q = gqa if use_compact_m_out else m_pad_per_q
-            m_blocks = seq_q * m_blocks_per_q
-            m_pad = seq_q * m_pad_per_q
-            m_out = seq_q * m_out_per_q
-        else:
-            m_pad = triton.cdiv(m_real_frozen, plan.block_m) * plan.block_m
-            m_out = m_real_frozen if use_compact_m_out else m_pad
-            m_blocks = m_pad // plan.block_m
-
-        if is_sparse:
-            hint_blks = (
-                max_blocks
-                if active_pages_hint <= 0
-                else min(
-                    max_blocks,
-                    int(active_pages_hint) * (page_tokens // TRELLIS_KV_SPARSE_BLOCK_TOKENS),
-                )
-            )
-            est_blks = (
-                min(u_cap, max(hint_blks, hint_blks + (hint_blks // 2)))
-                if (use_sparse_union and sparse_per_query_routes)
-                else hint_blks
-            )
-            total_tiles = max(1, triton.cdiv(est_blks, tile_blks4))
-        else:
-            hint_pages = (
-                max_pages if active_pages_hint <= 0 else min(max_pages, int(active_pages_hint))
-            )
-            if frozen_left >= 0:
-                hint_pages = min(
-                    hint_pages,
-                    triton.cdiv(seq_q + frozen_left, page_tokens),
-                )
-            total_tiles = max(1, triton.cdiv(max(1, hint_pages) * page_tokens, tile_tok))
-
-        base_ctas = batch * h_eff_frozen * m_blocks
-        bytes_per_split = batch * h_eff_frozen * m_out * head_dim * 4
-        eff_split_k = plan.select_split_k(base_ctas, total_tiles, bytes_per_split)
-
-    total_tokens = batch * seq_q
-    total_rows = total_tokens * q_heads
     use_fused_convrot = is_convrot and ((convrot_group_size <= head_dim) or (in_features <= 4096))
     needs_stride64 = use_fused_convrot and (convrot_group_size == 256) and (head_dim == 128)
     needs_rot_buf = use_fused_convrot and ((convrot_input_scale is None) or needs_stride64)
 
-    stages = plan.configure_stages(
-        AttentionStageInputs(
+    plan = resolved_backend.plan_attention(
+        dev,
+        AttentionInputs(
+            batch=batch,
+            seq_q=seq_q,
+            q_heads=q_heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            page_tokens=page_tokens,
+            max_pages=max_pages,
+            max_blocks=max_blocks,
+            tail_cap=tail_cap,
             has_frozen=has_frozen,
             has_tail=has_tail,
-            seq_q=seq_q,
-            tail_cap=tail_cap,
-            total_tokens=total_tokens,
-            total_rows=total_rows,
-            q_heads=q_heads,
-            eff_split_k=eff_split_k,
-            use_sparse_union=use_sparse_union,
-            needs_fallback=needs_fallback,
+            is_sparse=is_sparse,
+            sparse_per_query=sparse_per_query_routes,
+            has_sparse_window=has_sparse_window,
+            active_pages_hint=int(active_pages_hint),
+            frozen_left=frozen_left,
             use_fused_convrot=use_fused_convrot,
             needs_rot_buf=needs_rot_buf,
-        )
+        ),
     )
-    use_fused_small_tail = stages.use_fused_small_tail
+    use_fused_small_tail = plan.use_fused_small_tail
     launch_separate_tail = has_tail and (not use_fused_small_tail)
-    use_last_cta_quant = stages.use_last_cta_quant
+    use_last_cta_quant = plan.use_last_cta_quant
     use_parallel_quant = needs_rot_buf and (not use_last_cta_quant)
 
     out_rot = final_out
@@ -707,9 +614,9 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
 
         zero_done_in_prep = use_last_cta_quant and (has_frozen or use_sparse_tail_mask)
         if zero_done_in_prep:
-            done_cnt = torch.empty((total_tokens,), dtype=torch.int32, device=dev)
+            done_cnt = torch.empty((plan.total_tokens,), dtype=torch.int32, device=dev)
         elif use_last_cta_quant:
-            done_cnt = torch.zeros((total_tokens,), dtype=torch.int32, device=dev)
+            done_cnt = torch.zeros((plan.total_tokens,), dtype=torch.int32, device=dev)
         else:
             done_cnt = dummy_i32
 
@@ -729,7 +636,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 q_heads,
                 kv_heads,
                 seq_q,
-                m_pad,
+                plan.m_pad,
                 scale,
                 q_ctas,
                 np_arg,
@@ -744,37 +651,44 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 max_pages,
                 orig_route.max_blocks,
                 tail_mask_words,
-                GQA=gqa,
-                PACK_GQA=has_frozen and pack_gqa_frozen,
+                GQA=plan.gqa,
+                PACK_GQA=has_frozen and plan.pack_gqa_frozen,
                 D=head_dim,
-                PACK_PER_QUERY=has_frozen and use_per_query_frozen,
-                M_PAD_PER_Q=m_pad_per_q,
-                FROZEN_GROUP_Q=frozen_group_q,
+                PACK_PER_QUERY=has_frozen and plan.use_per_query_frozen,
+                M_PAD_PER_Q=plan.m_pad_per_q,
+                FROZEN_GROUP_Q=plan.frozen_group_q,
                 HAS_Q_PREP=has_frozen,
                 HAS_TAIL_MASK=use_sparse_tail_mask,
                 SPARSE_PER_HEAD=tail_mask_per_head,
                 SPARSE_PER_QUERY=tail_mask_per_query,
-                BLKS4_PER_PAGE=blks4_per_page,
+                BLKS4_PER_PAGE=plan.blks4_per_page,
                 done_cnt_ptr=done_cnt,
-                total_tokens=total_tokens,
+                total_tokens=plan.total_tokens,
                 ZERO_DONE_CNT=zero_done_in_prep,
                 num_warps=1,
-                **stages.prep_kwargs,
+                **plan.prep_kwargs,
             )
 
         if has_frozen:
+            assert plan.frozen_pass is not None
             q_int8 = torch.empty(
-                (batch, h_eff_frozen, m_pad, head_dim), dtype=torch.int8, device=dev
+                (batch, plan.h_eff_frozen, plan.m_pad, head_dim), dtype=torch.int8, device=dev
             )
-            q_scale = torch.empty((batch, h_eff_frozen, m_pad), dtype=torch.float32, device=dev)
+            q_scale = torch.empty(
+                (batch, plan.h_eff_frozen, plan.m_pad), dtype=torch.float32, device=dev
+            )
             out_rot = torch.empty(
-                (batch, h_eff_frozen, eff_split_k, m_out, head_dim), dtype=torch.float32, device=dev
+                (batch, plan.h_eff_frozen, plan.eff_split_k, plan.m_out, head_dim),
+                dtype=torch.float32,
+                device=dev,
             )
             lse = torch.empty(
-                (batch, h_eff_frozen, eff_split_k, m_out), dtype=torch.float32, device=dev
+                (batch, plan.h_eff_frozen, plan.eff_split_k, plan.m_out),
+                dtype=torch.float32,
+                device=dev,
             )
 
-            _launch_prep_and_tail(query, q_int8, q_scale, batch * h_eff_frozen * m_pad)
+            _launch_prep_and_tail(query, q_int8, q_scale, batch * plan.h_eff_frozen * plan.m_pad)
 
             has_page_table = page_table is not None
             pt_arg = page_table if page_table is not None else dummy_i32
@@ -788,16 +702,16 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
             eff_frozen_right = sparse_right if is_sparse else frozen_right
 
             active_route = orig_route
-            if use_sparse_union:
+            if plan.use_sparse_union:
                 active_route = _build_sparse_union_buffers(
                     dev=dev,
                     batch=batch,
                     kv_heads=kv_heads,
                     seq_q=seq_q,
-                    max_valid_blk=max_valid_blk,
-                    frozen_group_q=frozen_group_q,
-                    n_union_groups=n_union_groups,
-                    u_cap=u_cap,
+                    max_valid_blk=plan.max_valid_blk,
+                    frozen_group_q=plan.frozen_group_q,
+                    n_union_groups=plan.n_union_groups,
+                    u_cap=plan.u_cap,
                     sparse_per_head=sparse_per_head,
                     sparse_per_query=sparse_per_query_routes,
                     orig=orig_route,
@@ -808,11 +722,9 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     has_q_offsets=query_offsets is not None,
                     np_arg=np_arg,
                     max_pages=max_pages,
-                    blks4_per_page=blks4_per_page,
+                    blks4_per_page=plan.blks4_per_page,
                     has_frozen_page_cap=has_frozen_page_cap,
                     plan=plan,
-                    sparse_union_max_warps=stages.sparse_union_max_warps,
-                    use_hash_union=use_hash_union,
                 )
 
             k_bs_s0 = _stride_if(key_bitstreams, 0, num_pool_pages > 1)
@@ -820,16 +732,15 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
             v_bs_s0 = _stride_if(value_bitstreams, 0, num_pool_pages > 1)
             v_sc_s0 = _stride_if(value_scale, 0, num_pool_pages > 1)
 
-            passes: list[tuple[AttentionPlan, bool]] = [(plan, False)]
-            if needs_fallback:
-                assert fallback_plan is not None
-                passes.append((fallback_plan, True))
+            passes: list[tuple[FrozenPassPlan, bool]] = [(plan.frozen_pass, False)]
+            if plan.fallback_pass is not None:
+                passes.append((plan.fallback_pass, True))
 
-            for run_plan, is_fb in passes:
-                use_u = use_sparse_union and (not is_fb)
+            for run_pass, is_fb in passes:
+                use_u = plan.use_sparse_union and (not is_fb)
                 route = orig_route if is_fb else active_route
-                run_plan.frozen_kernel[
-                    (seq_q if is_fb else m_blocks, batch * h_eff_frozen, eff_split_k)
+                run_pass.kernel[
+                    (seq_q if is_fb else plan.m_blocks, batch * plan.h_eff_frozen, plan.eff_split_k)
                 ](
                     q_int8,
                     q_scale,
@@ -860,7 +771,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     route.nb_sh,
                     route.nb_sq,
                     seq_q,
-                    m_pad,
+                    plan.m_pad,
                     num_pool_pages,
                     max_pages,
                     route.max_blocks,
@@ -868,37 +779,36 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     eff_frozen_left,
                     eff_frozen_right,
                     q_off_scalar_arg,
-                    eff_split_k,
-                    h_eff_frozen,
-                    n_union_groups,
-                    GQA=gqa,
-                    PACK_GQA=True if is_fb else pack_gqa_frozen,
+                    plan.eff_split_k,
+                    plan.h_eff_frozen,
+                    plan.n_union_groups,
+                    GQA=plan.gqa,
+                    PACK_GQA=True if is_fb else plan.pack_gqa_frozen,
                     HAS_PAGE_TABLE=has_page_table,
                     IS_SPARSE_BLK4=True if is_fb else is_sparse,
                     SPARSE_PER_HEAD=sparse_per_head,
-                    SPARSE_PER_QUERY=True if is_fb else use_per_query_frozen,
+                    SPARSE_PER_QUERY=True if is_fb else plan.use_per_query_frozen,
                     HAS_Q_OFFSETS=(not use_u) and (query_offsets is not None),
                     HAS_WIN_LEFT=(not use_u) and (eff_frozen_left >= 0),
                     HAS_WIN_RIGHT=(not use_u) and (eff_frozen_right >= 0),
                     HAS_TAIL_LEN=has_tail_len,
-                    BLOCK_M=run_plan.block_m,
+                    BLOCK_M=run_pass.block_m,
                     HEAD_DIM=head_dim,
                     PAGE_TOK=page_tokens,
                     K_BPW=key_bpw,
                     V_BPW=value_bpw,
                     HAS_UNION_MASK=use_u,
-                    SPARSE_GROUP_Q=frozen_group_q,
+                    SPARSE_GROUP_Q=plan.frozen_group_q,
                     IS_FALLBACK_M0=is_fb,
-                    FALLBACK_M_PAD=plan.block_m if is_fb else 1,
+                    FALLBACK_M_PAD=plan.frozen_pass.block_m if is_fb else 1,
                     HAS_FROZEN_PAGE_CAP=has_frozen_page_cap,
-                    **({} if is_fb else stages.frozen_launch_kwargs),
-                    **run_plan.frozen_kwargs,
+                    **run_pass.kwargs,
                 )
         elif use_sparse_tail_mask:
             _launch_prep_and_tail(dummy_i32, dummy_i32, dummy_i32, 0)
 
-        m_pad_tail = 1
-        tail_split_k = 1
+        m_pad_tail = plan.m_pad_tail
+        tail_split_k = plan.tail_split_k
         tail_out = final_out
         tail_lse = final_lse
 
@@ -906,28 +816,17 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
             assert tail_key is not None
             assert tail_value is not None
             assert tail_len is not None
-            block_m_t = plan.tail_block_m
-            block_n_t = plan.tail_block_n
-            m_pad_tail = triton.cdiv(m_real_tail, block_m_t) * block_m_t
-            m_blocks_t = m_pad_tail // block_m_t
-            tail_tiles = triton.cdiv(tail_cap, block_n_t)
-            base_ctas_t = batch * h_eff_tail * m_blocks_t
-            tail_split_k = min(
-                max(1, tail_tiles),
-                16,
-                max(1, triton.cdiv(plan.tail_target_ctas, max(1, base_ctas_t))),
-            )
-            if use_sparse_tail_mask:
-                tail_split_k = max(tail_split_k, triton.cdiv(tail_tiles, 128 // block_n_t))
             tail_out = torch.empty(
-                (batch, h_eff_tail, tail_split_k, m_pad_tail, head_dim),
+                (batch, plan.h_eff_tail, tail_split_k, m_pad_tail, head_dim),
                 dtype=torch.float32,
                 device=dev,
             )
             tail_lse = torch.empty(
-                (batch, h_eff_tail, tail_split_k, m_pad_tail), dtype=torch.float32, device=dev
+                (batch, plan.h_eff_tail, tail_split_k, m_pad_tail),
+                dtype=torch.float32,
+                device=dev,
             )
-            _live_tail_attn_kernel[(m_blocks_t, batch * h_eff_tail, tail_split_k)](
+            _live_tail_attn_kernel[(plan.m_blocks_tail, batch * plan.h_eff_tail, tail_split_k)](
                 query,
                 tail_key,
                 tail_value,
@@ -947,7 +846,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 tail_cap,
                 m_pad_tail,
                 tail_split_k,
-                h_eff_tail,
+                plan.h_eff_tail,
                 scale,
                 tail_left,
                 tail_right,
@@ -956,19 +855,19 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 tm_sh,
                 tm_sq,
                 tail_mask_words,
-                GQA=gqa,
-                PACK_GQA=pack_gqa_tail,
+                GQA=plan.gqa,
+                PACK_GQA=plan.pack_gqa_tail,
                 HAS_LEFT=tail_left >= 0,
                 HAS_RIGHT=tail_right >= 0,
-                BLOCK_M=block_m_t,
-                BLOCK_N=block_n_t,
+                BLOCK_M=plan.tail_block_m,
+                BLOCK_N=plan.tail_block_n,
                 D=head_dim,
                 SPARSE_TAIL=use_sparse_tail_mask,
                 SPARSE_PER_HEAD=tail_mask_per_head,
                 SPARSE_PER_QUERY=tail_mask_per_query,
                 num_warps=plan.tail_num_warps,
                 num_stages=plan.tail_num_stages,
-                **stages.tail_launch_kwargs,
+                **plan.tail_kwargs,
             )
 
         sinks_arg = sinks if sinks is not None else final_lse
@@ -984,28 +883,11 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
 
         reduce_out_rot = out_rot
         reduce_lse = lse
-        reduce_m_out = m_out
-        reduce_split_k = eff_split_k
+        reduce_m_out = plan.m_out
+        reduce_split_k = plan.eff_split_k
         reduce_frozen_flat = False
-        if stages.run_pre_reduce is not None:
-            reduce_out_rot, reduce_lse, reduce_split_k = stages.run_pre_reduce(
-                PreReduceInputs(
-                    out_rot=out_rot,
-                    lse=lse,
-                    q_heads=q_heads,
-                    kv_heads=kv_heads,
-                    seq_q=seq_q,
-                    m_out=m_out,
-                    eff_split_k=eff_split_k,
-                    total_rows=total_rows,
-                    head_dim=head_dim,
-                    gqa=gqa,
-                    pack_gqa=pack_gqa_tail,
-                    frozen_per_query=use_per_query_frozen,
-                    m_pad_per_q=m_out_per_q,
-                    frozen_group_q=frozen_group_q,
-                )
-            )
+        if plan.run_pre_reduce is not None:
+            reduce_out_rot, reduce_lse, reduce_split_k = plan.run_pre_reduce(out_rot, lse)
             reduce_m_out = 1
             reduce_frozen_flat = True
 
@@ -1050,17 +932,17 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
             else final_out
         )
         rot_buf = (
-            torch.empty((total_rows, head_dim), dtype=torch.float32, device=dev)
+            torch.empty((plan.total_rows, head_dim), dtype=torch.float32, device=dev)
             if needs_rot_buf
             else final_qscale
         )
         grp_amax = (
-            torch.empty((total_tokens, q_heads), dtype=torch.float32, device=dev)
+            torch.empty((plan.total_tokens, q_heads), dtype=torch.float32, device=dev)
             if (needs_rot_buf and (not needs_stride64))
             else final_qscale
         )
         static_scale_arg = convrot_input_scale if convrot_input_scale is not None else final_qscale
-        _split_kv_reduce_unrotate_kernel[(total_rows,)](
+        _split_kv_reduce_unrotate_kernel[(plan.total_rows,)](
             reduce_out_rot,
             reduce_lse,
             tail_out,
@@ -1076,15 +958,15 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
             reduce_split_k,
             m_pad_tail,
             tail_split_k,
-            GQA=gqa,
-            PACK_GQA=pack_gqa_tail,
+            GQA=plan.gqa,
+            PACK_GQA=plan.pack_gqa_tail,
             D=head_dim,
             HAS_FROZEN=has_frozen,
             HAS_TAIL=has_tail,
             HAS_SINKS=has_sinks,
-            FROZEN_PER_QUERY=use_per_query_frozen,
-            M_PAD_PER_Q=m_out_per_q,
-            FROZEN_GROUP_Q=frozen_group_q,
+            FROZEN_PER_QUERY=plan.use_per_query_frozen,
+            M_PAD_PER_Q=plan.m_out_per_q,
+            FROZEN_GROUP_Q=plan.frozen_group_q,
             FROZEN_FLAT=reduce_frozen_flat,
             gate_ptr=gate_arg,
             gate_sb=gate_sb,
@@ -1104,8 +986,12 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
             HAS_STATIC_SCALE=use_fused_convrot and (convrot_input_scale is not None),
             USE_LAST_CTA_QUANT=use_last_cta_quant,
             NUM_HEADS_PAD=triton.next_power_of_2(q_heads) if use_last_cta_quant else 1,
+            BLOCK_S=plan.reduce_block_s,
+            ACCEL_BACKEND=plan.accel_backend,
+            RECIP_SCALE=plan.accel_backend == "hip",
+            num_warps=plan.reduce_num_warps,
             **fused_tail_kwargs,
-            **stages.reduce_kwargs,
+            **plan.reduce_kwargs,
         )
         if use_parallel_quant:
             _launch_parallel_convrot_quantize(
@@ -1114,17 +1000,17 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 convrot_input_scale=convrot_input_scale,
                 final_out=final_out,
                 final_qscale=final_qscale,
-                total_tokens=total_tokens,
+                total_tokens=plan.total_tokens,
                 q_heads=q_heads,
                 head_dim=head_dim,
                 needs_stride64=needs_stride64,
-                stages=stages,
+                plan=plan,
             )
         elif is_convrot and (not use_fused_convrot):
             rotate_quantize_input(
-                reduce_dst.reshape(total_tokens, in_features),
-                final_out.reshape(total_tokens, in_features),
-                final_qscale.reshape(total_tokens),
+                reduce_dst.reshape(plan.total_tokens, in_features),
+                final_out.reshape(plan.total_tokens, in_features),
+                final_qscale.reshape(plan.total_tokens),
                 convrot_group_size,
                 input_scale=convrot_input_scale,
             )
@@ -1133,10 +1019,11 @@ def run_trellis_kv_attention_dispatch(  # noqa: C901, PLR0912, PLR0913, PLR0915
 
 
 __all__ = [
+    "AttentionInputs",
     "AttentionPlan",
-    "AttentionStageConfig",
     "EncoderPlan",
-    "SparseUnionHashConfig",
+    "FrozenPassPlan",
+    "HashUnionPlan",
     "TrellisKVBackend",
     "_resolve_decode_windows",
     "freeze_trellis_kv_pages_dispatch",

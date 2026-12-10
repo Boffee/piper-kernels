@@ -2,7 +2,7 @@
 
 # Gluon JIT kernels use uppercase constexpr conventions, wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: ANN001, ANN202, N803, N806, PLR0913, PLR0915, PLR0917
+# ruff: noqa: N803, N806, PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from .._sparse_union_gluon import (
+from ..._sparse_union_gluon import (
     _EMPTY_HASH_KEY,
     _compute_union_window_bounds,
     _count_valid_8keys,
@@ -20,26 +20,6 @@ from .._sparse_union_gluon import (
 )
 from .attention_helpers import _ID_SHARED
 from .isa import lds_v4_u32, shared_address, sts_u32, sts_v4_u32
-from .policy import (
-    NVIDIA_SPARSE_UNION_HASH_CAP_32K,
-    NVIDIA_SPARSE_UNION_HASH_CAP_64K,
-    NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K,
-    NVIDIA_SPARSE_UNION_HASH_WARPS,
-)
-
-
-def select_nvidia_sparse_union_hash_kwargs(u_cap: int) -> dict[str, object]:
-    """Select 32 KB (4096-slot) or 64 KB (8192-slot) SMEM hash-table launch kwargs for ``u_cap``."""
-    hash_cap = (
-        NVIDIA_SPARSE_UNION_HASH_CAP_32K
-        if u_cap <= NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K
-        else NVIDIA_SPARSE_UNION_HASH_CAP_64K
-    )
-    return {
-        "HASH_CAP": hash_cap,
-        "NUM_WARPS": NVIDIA_SPARSE_UNION_HASH_WARPS,
-        "num_warps": NVIDIA_SPARSE_UNION_HASH_WARPS,
-    }
 
 
 @gluon.jit
@@ -341,7 +321,4 @@ def _build_sparse_union_hash_nvidia_kernel(
         )  # fmt: skip
 
 
-__all__ = [
-    "_build_sparse_union_hash_nvidia_kernel",
-    "select_nvidia_sparse_union_hash_kwargs",
-]
+__all__ = ["_build_sparse_union_hash_nvidia_kernel"]

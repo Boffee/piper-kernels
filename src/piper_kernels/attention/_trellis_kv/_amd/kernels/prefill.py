@@ -1,8 +1,8 @@
-"""RDNA4 Gluon MODE 1 (cooperative multi-warp) Trellis V=1 L=11 prefill kernel."""
+"""AMD gfx1200/gfx1201 Gluon MODE 1 (cooperative multi-warp) Trellis V=1 L=11 prefill kernel."""
 
 # Gluon JIT kernels use uppercase constexpr conventions, wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: ANN001, ANN202, ARG001, N803, N806, PLR0912, PLR0913, PLR0915, PLR0917
+# ruff: noqa: ARG001, N803, N806, PLR0912, PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -17,11 +17,11 @@ from .attention_helpers import (
     _barrier_signal,
     _barrier_wait,
     _compute_dense_window_tile_bounds,
-    _compute_sparse_window_bounds_rdna4,
+    _compute_sparse_window_bounds_amd,
     _decode_k4_16_dot4,
     _exp_sum_pack_8_lds,
     _gload_b128_u32x4,
-    _hoist_rdna4_consts,
+    _hoist_amd_consts,
     _init_acc8_pinned,
     _lds_load_4u32,
     _lds_load_quad_256,
@@ -33,7 +33,7 @@ from .attention_helpers import (
     _pack_f32x2,
     _pack_u32x2,
     _resolve_eff_max_pages,
-    _resolve_tile_tokens_rdna4,
+    _resolve_tile_tokens_amd,
     _scale_mask_8_vopd,
     _sched_barrier,
     _swizzle4_nowait,
@@ -320,7 +320,7 @@ def _store_acc8_tuple_out(
 
 
 @gluon.jit
-def _trellis_prefill_m1_rdna4_kernel(  # noqa: C901 - multi-mode Gluon prefill kernel
+def _trellis_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill kernel
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32
@@ -383,7 +383,7 @@ def _trellis_prefill_m1_rdna4_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     FALLBACK_M_PAD: gl.constexpr = 1,
     HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
-    """RDNA4 cooperative multi-warp prefill kernel (BLOCK_M = 64 / 128 / 256)."""
+    """AMD gfx120x cooperative multi-warp prefill kernel (BLOCK_M = 64 / 128 / 256)."""
     HAS_WINDOW: gl.constexpr = (not IS_SPARSE_BLK4) and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
     HAS_SPARSE_WINDOW: gl.constexpr = (
         (not HAS_UNION_MASK) and IS_SPARSE_BLK4 and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
@@ -463,7 +463,7 @@ def _trellis_prefill_m1_rdna4_kernel(  # noqa: C901 - multi-mode Gluon prefill k
         active_items = active_pages * PAGE_TOK
         total_tiles = (active_items + 63) // 64
 
-    sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds_rdna4(
+    sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds_amd(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
         HAS_SPARSE_WINDOW, HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
@@ -477,7 +477,7 @@ def _trellis_prefill_m1_rdna4_kernel(  # noqa: C901 - multi-mode Gluon prefill k
         k_lo_clamped = k_lo_clamped - half * 8
         k_hi_clamped = k_hi_clamped - half * 8
 
-    s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, s_p400, s_neginf, s_neg_bias = _hoist_rdna4_consts(
+    s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, s_p400, s_neginf, s_neg_bias = _hoist_amd_consts(
         L_BITS
     )
 
@@ -605,7 +605,7 @@ def _trellis_prefill_m1_rdna4_kernel(  # noqa: C901 - multi-mode Gluon prefill k
 
     for tile_idx in range(t_start, t_end):
         if not FAST_PREFETCH:
-            tok_valid, page_id, tok_in_page, raw_um = _resolve_tile_tokens_rdna4(
+            tok_valid, page_id, tok_in_page, raw_um = _resolve_tile_tokens_amd(
                 tile_idx, w_tok, lane16, active_items, eff_max_pages, num_pool_pages,
                 bt_row, pt_row, pt_sp, um_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
                 IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
@@ -924,4 +924,4 @@ def _trellis_prefill_m1_rdna4_kernel(  # noqa: C901 - multi-mode Gluon prefill k
     gl.store(lse_ptr + lse_split_base, lse_val, mask=half == 0)
 
 
-__all__ = ["_trellis_prefill_m1_rdna4_kernel"]
+__all__ = ["_trellis_prefill_m1_amd_kernel"]

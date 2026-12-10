@@ -6,12 +6,14 @@ Module map:
   validation, and custom_op registrations.
 - ``dispatch.py``: shared vendor-neutral host orchestration (chunking, scratch buffers, windows,
   live tail, Split-KV reduction) and NVIDIA/AMD backend routing.
-- ``contracts.py``: leaf backend plan and stage-configuration contracts.
+- ``contracts.py``: 1-shot backend plan and input contracts plus shared codebook constants.
+- ``_planning.py``: shared Triton-free pure integer geometry and stage preparation.
+- ``_tuning.py``: shared Triton-free rule types, matchers, and physical sparse-union clamps.
 - ``_overlap.py``: aliasing / storage-overlap guards shared with ``_ops.py``.
 - ``triton.py``: vendor-neutral Triton helpers (RHT pack, query prep, live tail, Split-KV reduce).
 - ``reference.py``: PyTorch reference encoder and paged/sparse attention oracle.
-- ``_nvidia/``: NVIDIA SM8x/SM12x Gluon backend (entry point: ``_nvidia/backend.py``).
-- ``_amd/``: AMD RDNA4 Gluon backend (entry point: ``_amd/backend.py``).
+- ``_nvidia/``: NVIDIA SM8x/SM12x 3-pillar backend (``tuning/``, ``backend.py``, ``kernels/``).
+- ``_amd/``: AMD gfx1200/gfx1201 3-pillar backend (``tuning/``, ``backend.py``, ``kernels/``).
 """
 
 from __future__ import annotations

@@ -1,36 +1,27 @@
-"""RDNA4 Gluon fused V=1 L=11 (2-6 bpw) circular Viterbi + paged traceback KV encoder."""
+"""AMD gfx1200/gfx1201 Gluon fused V=1 L=11 (2-6 bpw) circular Viterbi + paged traceback kernel."""
 
 # Gluon/Triton JIT kernels use uppercase constexpr conventions and wide pointer signatures.
-# ruff: noqa: ANN001, ANN202, N803, N806, PLR0912, PLR0913, PLR0915, PLR0917
+# ruff: noqa: N803, N806, PLR0912, PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
-
-from functools import partial
 
 import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_context, device_sm_count
+from piper_kernels._triton.runtime import device_context
 
-from ..contracts import (
+from ...contracts import (
     TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
     TRELLIS_KV_CODE_HASH_MULTIPLIER,
     TRELLIS_KV_INV_CODE_SCALE,
     TRELLIS_KV_STATE_BITS,
-    EncoderPlan,
 )
 
 _ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 _CODE_HASH_MUL = gl.constexpr(TRELLIS_KV_CODE_HASH_MULTIPLIER)
-_WGP_LDS_BYTES = 65536
-_L2_BUDGET_BYTES = 32 * 1024 * 1024
-
-
-def _v1_threads(cap: int) -> int:
-    return min(max(32, cap), 256)
 
 
 @gluon.jit
@@ -62,7 +53,7 @@ def _lds_issue_q2(q_base, qa_off: gl.constexpr, qb_off: gl.constexpr):
 
 
 @gluon.jit
-def _rdna4_4pair_cost_lds(w0, w1, w2, w3, q_h2, p0, p1, p2, p3, wait_cnt: gl.constexpr):
+def _amd_4pair_cost_lds(w0, w1, w2, w3, q_h2, p0, p1, p2, p3, wait_cnt: gl.constexpr):
     return gl.inline_asm_elementwise(
         asm=(
             f"s_wait_dscnt 0x{wait_cnt:x};\n\t"
@@ -84,7 +75,7 @@ def _rdna4_4pair_cost_lds(w0, w1, w2, w3, q_h2, p0, p1, p2, p3, wait_cnt: gl.con
 
 
 @gluon.jit
-def _rdna4_4pair_cost_readlane_pair(
+def _amd_4pair_cost_readlane_pair(
     w0, w1, w2, w3, qa, qb, c0, c1, c2, c3, lane_imm: gl.constexpr, wait_cnt: gl.constexpr
 ):
     """L=11, K=6 (CAP=32, M<K): 1x readlane into SGPRs shared across both (2k, 2k+1)."""
@@ -122,7 +113,7 @@ def _rdna4_4pair_cost_readlane_pair(
 
 
 @gluon.jit
-def _rdna4_tag_8(d0, d1, d2, d3, a_const: gl.constexpr):
+def _amd_tag_8(d0, d1, d2, d3, a_const: gl.constexpr):
     if a_const == 0:
         asm_str: gl.constexpr = (
             "v_lshlrev_b32 $0, 16, $8;\n\tv_lshlrev_b32 $2, 16, $9;\n\t"
@@ -152,7 +143,7 @@ def _rdna4_tag_8(d0, d1, d2, d3, a_const: gl.constexpr):
 
 
 @gluon.jit
-def _rdna4_tag_min2_4(d0, d1, k0, k1, k2, k3, a_const: gl.constexpr):
+def _amd_tag_min2_4(d0, d1, k0, k1, k2, k3, a_const: gl.constexpr):
     return gl.inline_asm_elementwise(
         asm=(
             f"v_lshl_or_b32 $0, $4, 16, {a_const};\n\t"
@@ -171,7 +162,7 @@ def _rdna4_tag_min2_4(d0, d1, k0, k1, k2, k3, a_const: gl.constexpr):
 
 
 @gluon.jit
-def _rdna4_tag_min3_4(d0, d1, b0, b1, b2, b3, k0, k1, k2, k3, a_const: gl.constexpr):
+def _amd_tag_min3_4(d0, d1, b0, b1, b2, b3, k0, k1, k2, k3, a_const: gl.constexpr):
     return gl.inline_asm_elementwise(
         asm=(
             f"v_lshl_or_b32 $0, $4, 16, {a_const};\n\t"
@@ -262,7 +253,7 @@ def _wave32_min_u32_4(a, b, c, d):
 
 
 @gluon.jit
-def _sync_global_bp_rdna4(THREADS: gl.constexpr, WAIT_LDS: gl.constexpr = False):
+def _sync_global_bp_amd(THREADS: gl.constexpr, WAIT_LDS: gl.constexpr = False):
     """Order global BP stores (and optional LDS stores) across all waves under LDS-only fences."""
     if THREADS > 32:
         prefix: gl.constexpr = "s_wait_dscnt 0x0;\n\t" if WAIT_LDS else ""
@@ -282,7 +273,7 @@ def _sync_global_bp_rdna4(THREADS: gl.constexpr, WAIT_LDS: gl.constexpr = False)
 
 
 @gluon.jit
-def _load_bp_action_rdna4(
+def _load_bp_action_amd(
     bp_slot_base,
     t_step,
     j,
@@ -343,7 +334,7 @@ def _pack_8_bytes_u64(b0, b1, b2, b3, b4, b5, b6, b7):
 
 
 @gluon.jit
-def _viterbi_step_rdna4(
+def _viterbi_step_amd(
     w0,
     w1,
     w2,
@@ -391,7 +382,7 @@ def _viterbi_step_rdna4(
                 qa_nxt, qb_nxt = _lds_issue_q2(
                     q_base_0, (a0 + 2) * Q_STRIDE_BYTES, (a0 + 3) * Q_STRIDE_BYTES
                 )
-            da0, da1, da2, da3, db0, db1, db2, db3 = _rdna4_4pair_cost_readlane_pair(
+            da0, da1, da2, da3, db0, db1, db2, db3 = _amd_4pair_cost_readlane_pair(
                 w0,
                 w1,
                 w2,
@@ -405,13 +396,13 @@ def _viterbi_step_rdna4(
                 a0 // 2,
                 2 if a0 < NA - 2 else 0,
             )
-            k0, k1, k2, k3, k4, k5, k6, k7 = _rdna4_tag_8(da0, da1, da2, da3, a0)
+            k0, k1, k2, k3, k4, k5, k6, k7 = _amd_tag_8(da0, da1, da2, da3, a0)
             if a0 == 0:
-                b0, b1, b2, b3 = _rdna4_tag_min2_4(db0, db1, k0, k1, k2, k3, a0 + 1)
-                b4, b5, b6, b7 = _rdna4_tag_min2_4(db2, db3, k4, k5, k6, k7, a0 + 1)
+                b0, b1, b2, b3 = _amd_tag_min2_4(db0, db1, k0, k1, k2, k3, a0 + 1)
+                b4, b5, b6, b7 = _amd_tag_min2_4(db2, db3, k4, k5, k6, k7, a0 + 1)
             else:
-                b0, b1, b2, b3 = _rdna4_tag_min3_4(db0, db1, b0, b1, b2, b3, k0, k1, k2, k3, a0 + 1)
-                b4, b5, b6, b7 = _rdna4_tag_min3_4(db2, db3, b4, b5, b6, b7, k4, k5, k6, k7, a0 + 1)
+                b0, b1, b2, b3 = _amd_tag_min3_4(db0, db1, b0, b1, b2, b3, k0, k1, k2, k3, a0 + 1)
+                b4, b5, b6, b7 = _amd_tag_min3_4(db2, db3, b4, b5, b6, b7, k4, k5, k6, k7, a0 + 1)
             if a0 < NA - 2:
                 qa_cur, qb_cur = qa_nxt, qb_nxt
 
@@ -447,7 +438,7 @@ def _viterbi_step_rdna4(
                 p1 = (p01_e >> 32).to(gl.uint32)
                 p2 = p23_e.to(gl.uint32)
                 p3 = (p23_e >> 32).to(gl.uint32)
-                da0, da1, da2, da3 = _rdna4_4pair_cost_lds(w0, w1, w2, w3, q_e, p0, p1, p2, p3, 3)
+                da0, da1, da2, da3 = _amd_4pair_cost_lds(w0, w1, w2, w3, q_e, p0, p1, p2, p3, 3)
                 if a0 < NA - 2:
                     q_e, p01_e, p23_e = _lds_issue_qp(
                         q_base,
@@ -455,13 +446,13 @@ def _viterbi_step_rdna4(
                         (a0 + 2) * Q_STRIDE_BYTES,
                         (a0 + 2) * P_STRIDE_BYTES,
                     )
-                k0, k1, k2, k3, k4, k5, k6, k7 = _rdna4_tag_8(da0, da1, da2, da3, a0)
+                k0, k1, k2, k3, k4, k5, k6, k7 = _amd_tag_8(da0, da1, da2, da3, a0)
 
                 po0 = p01_o.to(gl.uint32)
                 po1 = (p01_o >> 32).to(gl.uint32)
                 po2 = p23_o.to(gl.uint32)
                 po3 = (p23_o >> 32).to(gl.uint32)
-                db0, db1, db2, db3 = _rdna4_4pair_cost_lds(
+                db0, db1, db2, db3 = _amd_4pair_cost_lds(
                     w0, w1, w2, w3, q_o, po0, po1, po2, po3, 3 if a0 < NA - 2 else 0
                 )
                 if a0 < NA - 2:
@@ -472,13 +463,13 @@ def _viterbi_step_rdna4(
                         (a0 + 3) * P_STRIDE_BYTES,
                     )
                 if a0 == 0:
-                    b0, b1, b2, b3 = _rdna4_tag_min2_4(db0, db1, k0, k1, k2, k3, a0 + 1)
-                    b4, b5, b6, b7 = _rdna4_tag_min2_4(db2, db3, k4, k5, k6, k7, a0 + 1)
+                    b0, b1, b2, b3 = _amd_tag_min2_4(db0, db1, k0, k1, k2, k3, a0 + 1)
+                    b4, b5, b6, b7 = _amd_tag_min2_4(db2, db3, k4, k5, k6, k7, a0 + 1)
                 else:
-                    b0, b1, b2, b3 = _rdna4_tag_min3_4(
+                    b0, b1, b2, b3 = _amd_tag_min3_4(
                         db0, db1, b0, b1, b2, b3, k0, k1, k2, k3, a0 + 1
                     )
-                    b4, b5, b6, b7 = _rdna4_tag_min3_4(
+                    b4, b5, b6, b7 = _amd_tag_min3_4(
                         db2, db3, b4, b5, b6, b7, k4, k5, k6, k7, a0 + 1
                     )
 
@@ -511,7 +502,7 @@ def _viterbi_step_rdna4(
 
 
 @gluon.jit
-def _v1_viterbi_encode_paged_rdna4_kernel(  # noqa: C901 - fused Viterbi + traceback kernel
+def _v1_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + traceback kernel
     w_pairs_u64_ptr,  # [(2,) num_groups, D, 2] uint64
     q0_h2_ptr,  # [2048] uint32
     bp_ptr,  # [grid_slots, T, BP_STEP_STRIDE] u16 (K=2) or u32 (K=3..6)
@@ -549,7 +540,7 @@ def _v1_viterbi_encode_paged_rdna4_kernel(  # noqa: C901 - fused Viterbi + trace
     USE_READLANE: gl.constexpr,
     FUSE_KV: gl.constexpr = False,
 ):
-    """Persistent RDNA4 circular tail-biting Viterbi DP + fused paged traceback encoder."""
+    """Persistent gfx120x circular tail-biting Viterbi DP + fused paged traceback encoder."""
     cta_id = gl.program_id(0).to(gl.int64)
     W_GRP: gl.constexpr = THREADS // 32
     TOKS_PER_WARP: gl.constexpr = 8 // W_GRP
@@ -642,7 +633,7 @@ def _v1_viterbi_encode_paged_rdna4_kernel(  # noqa: C901 - fused Viterbi + trace
                 w01_nxt = gl.load(w_grp_base + t_nxt * 2 + 0)
                 w23_nxt = gl.load(w_grp_base + t_nxt * 2 + 1)
                 write_bp = (pass_id != 0) | (step >= SPAN)
-                c0_reg, c1_reg, c2_reg, c3_reg = _viterbi_step_rdna4(
+                c0_reg, c1_reg, c2_reg, c3_reg = _viterbi_step_amd(
                     w01_cur.to(gl.uint32),
                     (w01_cur >> 32).to(gl.uint32),
                     w23_cur.to(gl.uint32),
@@ -716,7 +707,7 @@ def _v1_viterbi_encode_paged_rdna4_kernel(  # noqa: C901 - fused Viterbi + trace
                         (),
                         is_pure=False,
                     )
-                    _sync_global_bp_rdna4(THREADS, True)
+                    _sync_global_bp_amd(THREADS, True)
                     best = gl.inline_asm_elementwise(
                         "ds_load_b32 $0, $1 offset:0;\n\ts_wait_dscnt 0x0;",
                         "=v,v",
@@ -737,12 +728,12 @@ def _v1_viterbi_encode_paged_rdna4_kernel(  # noqa: C901 - fused Viterbi + trace
                         best = gl.minimum(best, cand)
                     mine = best
                 else:
-                    _sync_global_bp_rdna4(THREADS, False)
+                    _sync_global_bp_amd(THREADS, False)
 
                 j_pin = (mine & 0xFFFF).to(gl.int32)
                 for step_tb in range(SPAN):
                     t_tb = SPAN - 1 - step_tb
-                    a_tb = _load_bp_action_rdna4(
+                    a_tb = _load_bp_action_amd(
                         bp_slot_base,
                         t_tb,
                         j_pin,
@@ -841,7 +832,7 @@ def _v1_viterbi_encode_paged_rdna4_kernel(  # noqa: C901 - fused Viterbi + trace
                         gl.barrier()
 
         # Order Pass 1 global BP stores before parallel-wave paged traceback loads.
-        _sync_global_bp_rdna4(THREADS, False)
+        _sync_global_bp_amd(THREADS, False)
 
         tok_global = grp_idx * 8 + sub.to(gl.int64)
         in_tok = tok_global < total_tokens
@@ -875,7 +866,7 @@ def _v1_viterbi_encode_paged_rdna4_kernel(  # noqa: C901 - fused Viterbi + trace
             x_val = gl.load(x_rot_t_ptr + x_grp_base + elem * 64, mask=active, other=0.0).to(
                 gl.float32
             )
-            a = _load_bp_action_rdna4(
+            a = _load_bp_action_amd(
                 bp_slot_base,
                 t_fwd,
                 j,
@@ -944,9 +935,17 @@ def _v1_viterbi_encode_paged_rdna4_kernel(  # noqa: C901 - fused Viterbi + trace
         gl.inline_asm("", ("v",), [q_lds], (), is_pure=False)
 
 
-def _launch_fused_rdna4_viterbi(
-    bpw: int,
+def _v1_threads(cap: int) -> int:
+    """Return Wave32 CTA thread count for a Viterbi state capacity ``cap``."""
+    return min(max(32, cap), 256)
+
+
+def launch_viterbi_encode_amd(
     *,
+    bpw: int,
+    wgp_lds_bytes: int,
+    l2_budget_mb: int,
+    num_wgps: int,
     w_pairs_u64: torch.Tensor,
     q0_h2: torch.Tensor,
     x_rot_t: torch.Tensor,
@@ -968,7 +967,7 @@ def _launch_fused_rdna4_viterbi(
     v_bs_s0: int = 0,
     v_sc_s0: int = 0,
 ) -> None:
-    """Size persistent Infinity-Cache-bounded BP slots and launch fused RDNA4 Viterbi."""
+    """Size persistent Infinity-Cache-bounded BP slots and launch fused AMD Viterbi."""
     fuse_kv = v_bitstreams is not None
     v_bs_arg = v_bitstreams if v_bitstreams is not None else bitstreams
     v_sc_arg = v_scales if v_scales is not None else scales
@@ -981,16 +980,14 @@ def _launch_fused_rdna4_viterbi(
     bp_dtype = torch.uint16 if bpw == 2 else torch.uint32
     bp_step_stride = cap * (2 if bpw > 4 else 1)
     lds_bytes = (1 << l_bits) * 4 + (0 if use_readlane else (2 * cap * 16))
-    # On RDNA4 ROCm, multi_processor_count reports WGPs (each with 64 KB LDS and 2 CUs).
-    num_wgps = max(1, device_sm_count(dev))
-    ctas_per_wgp = max(1, min(_WGP_LDS_BYTES // lds_bytes, 1024 // threads))
+    ctas_per_wgp = max(1, min(wgp_lds_bytes // lds_bytes, 1024 // threads))
     bp_bytes_per_grp = head_dim * bp_step_stride * bp_dtype.itemsize
-    max_slots_by_l2 = max(num_wgps, _L2_BUDGET_BYTES // max(1, bp_bytes_per_grp))
+    max_slots_by_l2 = max(num_wgps, (l2_budget_mb * 1024 * 1024) // max(1, bp_bytes_per_grp))
     total_groups = (2 * num_groups) if fuse_kv else num_groups
     grid_ctas = max(1, min(total_groups, num_wgps * ctas_per_wgp, max_slots_by_l2))
     bp = torch.empty((grid_ctas, head_dim, bp_step_stride), dtype=bp_dtype, device=dev)
     with device_context(dev):
-        _v1_viterbi_encode_paged_rdna4_kernel[(grid_ctas,)](
+        _v1_viterbi_encode_paged_amd_kernel[(grid_ctas,)](
             w_pairs_u64,
             q0_h2,
             bp,
@@ -1032,9 +1029,4 @@ def _launch_fused_rdna4_viterbi(
         )
 
 
-def plan_encoder_rdna4(_device: torch.device, bpw: int) -> EncoderPlan:
-    """Build the fused RDNA4 encoder plan for ``dispatch.freeze_trellis_kv_pages_dispatch``."""
-    return EncoderPlan(
-        rht_num_warps=4,
-        run_fused=partial(_launch_fused_rdna4_viterbi, bpw),
-    )
+__all__ = ["_v1_viterbi_encode_paged_amd_kernel", "launch_viterbi_encode_amd"]

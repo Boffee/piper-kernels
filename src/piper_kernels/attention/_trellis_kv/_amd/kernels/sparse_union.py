@@ -1,8 +1,8 @@
-"""RDNA4 Gluon lock-free LDS hash-table sparse block union kernel."""
+"""AMD gfx1200/gfx1201 Gluon lock-free LDS hash-table sparse block union kernel."""
 
 # Gluon JIT kernels use uppercase constexpr conventions, wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: ANN001, ANN202, N803, N806, PLR0913, PLR0915, PLR0917
+# ruff: noqa: N803, N806, PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from .._sparse_union_gluon import (
+from ..._sparse_union_gluon import (
     _EMPTY_HASH_KEY,
     _compute_union_window_bounds,
     _count_valid_8keys,
@@ -25,15 +25,9 @@ from .attention_helpers import (
     _wait_dscnt0,
 )
 
-# Maximum union capacity dispatched to the 4096-slot (32 KB LDS) hash table (~62.5% load factor).
-RDNA4_SPARSE_UNION_HASH_CAP = 4096
-RDNA4_SPARSE_UNION_HASH_MAX_UCAP = 2560
-RDNA4_SPARSE_UNION_HASH_MAX_DUPS = 32
-RDNA4_SPARSE_UNION_HASH_WARPS = 16
-
 
 @gluon.jit
-def _hash_insert_rdna4(
+def _hash_insert_amd(
     smem_addr,
     active_u32,
     key_in,
@@ -111,7 +105,7 @@ def _hash_insert_rdna4(
 
 
 @gluon.jit
-def _build_sparse_union_hash_rdna4_kernel(
+def _build_sparse_union_hash_amd_kernel(
     bt_ptr,
     nb_ptr,
     q_offsets_ptr,
@@ -144,7 +138,7 @@ def _build_sparse_union_hash_rdna4_kernel(
     BLKS4_PER_PAGE: gl.constexpr = 16,
     HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
-    """Build exact duplicate-preserving per-query block unions in 32 KB LDS on RDNA4.
+    """Build exact duplicate-preserving per-query block unions in 32 KB LDS on AMD gfx120x.
 
     Supports ``G_Q <= 16`` (``MASK_WORDS = 2``: 4x packed ``uint16`` token masks) and
     ``16 < G_Q <= 32`` (``MASK_WORDS = 4``: 4x ``uint32`` per-token masks) for
@@ -206,9 +200,7 @@ def _build_sparse_union_hash_rdna4_kernel(
             bt_bh_base, nb_b_base, bt_sq, nb_sq, q0, q_loc, slot, seq_q,
             max_blocks, eff_max_valid_blk, lo_b, hi_b, one_v, G_Q, HAS_WIN_LEFT, HAS_WIN_RIGHT,
         )  # fmt: skip
-        th_ovf = _hash_insert_rdna4(
-            smem_addr, valid_u32, key, q_bit, th_ovf, HASH_CAP, MASK_LDS_OFF
-        )
+        th_ovf = _hash_insert_amd(smem_addr, valid_u32, key, q_bit, th_ovf, HASH_CAP, MASK_LDS_OFF)
         slot = slot + s_step
         wrap = slot >= max_blocks
         slot = gl.where(wrap, slot - max_blocks, slot)
@@ -300,10 +292,4 @@ def _build_sparse_union_hash_rdna4_kernel(
     )  # fmt: skip
 
 
-__all__ = [
-    "RDNA4_SPARSE_UNION_HASH_CAP",
-    "RDNA4_SPARSE_UNION_HASH_MAX_DUPS",
-    "RDNA4_SPARSE_UNION_HASH_MAX_UCAP",
-    "RDNA4_SPARSE_UNION_HASH_WARPS",
-    "_build_sparse_union_hash_rdna4_kernel",
-]
+__all__ = ["_build_sparse_union_hash_amd_kernel"]
