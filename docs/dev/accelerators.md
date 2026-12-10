@@ -84,7 +84,8 @@ control plane, per-accelerator compute & tuning**:
   (docstring-only `__init__.py`), while simple ops use a single `scripts/autotune/<op>.py`. CPU
   CI exhaustively validates every stage's search space, active families, and writable-stage
   production coverage against `validate_tuning(...)` across every GPU in `ARCH_TUNINGS`
-  (`test_autotune_engine.py`) and enforces plugin hygiene
+  (`test_autotune_engine.py`) and enforces plugin & import hygiene — docstring-only `__init__.py`,
+  zero inline imports or `TYPE_CHECKING`, and no direct `do_bench`/file writes
   (`test_autotune_plugins_follow_model_c_hygiene`). Run `python -m scripts.autotune --list` to
   inspect stages + `tuning.json` coverage,
   `python -m scripts.autotune --describe <op> [--arch sm120|gfx1201]` to print resolved bounds and

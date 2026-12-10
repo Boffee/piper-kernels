@@ -5,20 +5,61 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import MISSING, fields, is_dataclass
+from dataclasses import MISSING, dataclass, field, fields, is_dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import triton
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-if TYPE_CHECKING:
-    from .engine import StageReport, TournamentConfig
-
+_EMPTY_COUNTS: Mapping[str, int] = MappingProxyType({})
 _COMPACT_RULE_LIMIT = 160
+
+
+@dataclass(frozen=True, slots=True)
+class TournamentConfig:
+    """Timing and pruning controls for the coarse-to-fine GPU tournament."""
+
+    coarse_warmup_ms: int = 5
+    coarse_rep_ms: int = 15
+    fine_warmup_ms: int = 20
+    fine_rep_ms: int = 80
+    top_k: int = 3
+    coarse_margin: float = 1.15
+    stability_pct: float = 0.02
+    require_zero_spill: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ShapeResult[ShapeT, CfgT]:
+    """Winning config, latency comparison, spill count, and rejection summary for one shape."""
+
+    shape: ShapeT
+    winner: CfgT
+    winner_ms: float
+    winner_spills: int | None
+    prod_cfg: CfgT | None
+    prod_ms: float | None
+    evaluated: int
+    rejected: Mapping[str, int] = field(default=_EMPTY_COUNTS)
+
+
+@dataclass(frozen=True, slots=True)
+class StageReport[ShapeT, CfgT]:
+    """Complete sweep results and wall-clock breakdown for one operator stage."""
+
+    name: str
+    results: tuple[ShapeResult[ShapeT, CfgT], ...]
+    prep_s: float
+    coarse_s: float
+    fine_s: float
+
+    @property
+    def total_s(self) -> float:
+        return self.prep_s + self.coarse_s + self.fine_s
 
 
 def to_json_data(

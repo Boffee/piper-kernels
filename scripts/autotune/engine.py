@@ -30,6 +30,9 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
 from ._io import (
+    ShapeResult,
+    StageReport,
+    TournamentConfig,
     format_dataclass_literal,
     make_provenance,
     report_to_dict,
@@ -61,20 +64,6 @@ _AMD_SPILL_PATTERNS = (
 
 class UnsupportedCandidateError(ValueError):
     """Signal that a candidate is intentionally unsupported for a shape (skip cleanly)."""
-
-
-@dataclass(frozen=True, slots=True)
-class TournamentConfig:
-    """Timing and pruning controls for the coarse-to-fine GPU tournament."""
-
-    coarse_warmup_ms: int = 5
-    coarse_rep_ms: int = 15
-    fine_warmup_ms: int = 20
-    fine_rep_ms: int = 80
-    top_k: int = 3
-    coarse_margin: float = 1.15
-    stability_pct: float = 0.02
-    require_zero_spill: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,35 +116,6 @@ class StageDefinition[ShapeT, CfgT]:
     @property
     def has_refine(self) -> bool:
         return any(isinstance(entry, CandidateFamily) and entry.has_refine for entry in self.space)
-
-
-@dataclass(frozen=True, slots=True)
-class ShapeResult[ShapeT, CfgT]:
-    """Winning config, latency comparison, spill count, and rejection summary for one shape."""
-
-    shape: ShapeT
-    winner: CfgT
-    winner_ms: float
-    winner_spills: int | None
-    prod_cfg: CfgT | None
-    prod_ms: float | None
-    evaluated: int
-    rejected: Mapping[str, int] = field(default=_EMPTY_COUNTS)
-
-
-@dataclass(frozen=True, slots=True)
-class StageReport[ShapeT, CfgT]:
-    """Complete sweep results and wall-clock breakdown for one operator stage."""
-
-    name: str
-    results: tuple[ShapeResult[ShapeT, CfgT], ...]
-    prep_s: float
-    coarse_s: float
-    fine_s: float
-
-    @property
-    def total_s(self) -> float:
-        return self.prep_s + self.coarse_s + self.fine_s
 
 
 def default_allclose(ref: torch.Tensor, out: torch.Tensor) -> bool:
