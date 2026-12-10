@@ -213,6 +213,16 @@ _MAX_INTERNAL_IMPORT_CYCLES = 6
 _MAX_INFERENCE_HOST_READBACK_FILES = 3
 _MAX_HOST_FILE_LEVEL_NOQA = 5
 
+# Import-hygiene ratchets in src/piper_kernels/ (lower monotonically as cleanup lands).
+# - Internal TYPE_CHECKING: external `torch`/`torch.*` guards in pure-CPU planners/contracts
+#   are allowed; internal `piper_kernels`/relative TYPE_CHECKING imports hide cycles.
+# - Inline imports: sanctioned lazy `._nvidia.backend`/`._amd.backend` imports inside shared
+#   `dispatch.py` are allowed; all other inline imports (PLC0415) are ratcheted.
+_MAX_INTERNAL_TYPE_CHECKING_FILES = 5
+_MAX_INTERNAL_TYPE_CHECKING_IMPORTS = 7
+_MAX_SRC_INLINE_IMPORT_FILES = 16
+_MAX_SRC_INLINE_IMPORTS = 66
+
 # Path-based vendor-wall ratchets (lower monotonically as features seal _nvidia/_amd).
 _MAX_SHARED_ARCH_PREDICATE_FILES = 18
 _MAX_SHARED_ARCH_PREDICATE_HITS = 39
@@ -1003,6 +1013,45 @@ def test_architecture_detectors_catch_violations() -> None:
         "BACKEND = make_backend()\n"
     )
     assert _vendor_backend_purity_violations(good_backend) == []
+
+
+def test_import_hygiene_detectors_catch_violations() -> None:
+    """Verify internal TYPE_CHECKING and inline-import detectors catch regressions cleanly."""
+    tc_source = (
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    import torch\n"
+        "    from torch._ops import OpOverload\n"
+        "    import piper_kernels.ops._linear\n"
+        "    from .tensor import Foo\n"
+        "    from piper_kernels.attention._ops import bar\n"
+    )
+    assert _internal_type_checking_imports(tc_source) == [
+        (5, "piper_kernels.ops._linear"),
+        (6, ".tensor"),
+        (7, "piper_kernels.attention._ops"),
+    ]
+    assert _internal_type_checking_imports("if TYPE_CHECKING:\n    import torch\n") == []
+
+    inline_src = (
+        "import os\n"
+        "def outer():\n"
+        "    from ._nvidia.backend import BACKEND\n"
+        "    from ._amd.backend import BACKEND\n"
+        "    from ._nvidia.kernels import k\n"
+        "    def inner():\n"
+        "        import sys\n"
+    )
+    assert _inline_import_hits(inline_src) == [
+        (3, "._nvidia.backend"),
+        (4, "._amd.backend"),
+        (5, "._nvidia.kernels"),
+        (7, "sys"),
+    ]
+    assert _inline_import_hits(inline_src, allow_dispatch_vendor_backend=True) == [
+        (5, "._nvidia.kernels"),
+        (7, "sys"),
+    ]
 
 
 def test_four_role_detectors_catch_violations() -> None:
@@ -1955,6 +2004,123 @@ def test_all_tuning_tables_satisfy_invariants() -> None:
             validator(table, arch=arch_name)
 
 
+def _internal_type_checking_imports(
+    source: str, filename: str = "<string>"
+) -> list[tuple[int, str]]:
+    """Return sorted ``(lineno, module)`` internal imports inside ``if TYPE_CHECKING:`` blocks."""
+    tree = ast.parse(source, filename=filename)
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.If) and _is_type_checking_guard(node)):
+            continue
+        for stmt in node.body:
+            for child in ast.walk(stmt):
+                if isinstance(child, ast.Import):
+                    for alias in child.names:
+                        if alias.name == "piper_kernels" or alias.name.startswith("piper_kernels."):
+                            hits.append((child.lineno, alias.name))
+                elif isinstance(child, ast.ImportFrom):
+                    mod = child.module or ""
+                    if (
+                        child.level > 0
+                        or mod == "piper_kernels"
+                        or mod.startswith("piper_kernels.")
+                    ):
+                        hits.append((child.lineno, ("." * child.level) + mod))
+    return sorted(hits)
+
+
+def _inline_import_hits(
+    source: str,
+    filename: str = "<string>",
+    *,
+    allow_dispatch_vendor_backend: bool = False,
+) -> list[tuple[int, str]]:
+    """Return sorted ``(lineno, module)`` imports nested inside function/method bodies."""
+    tree = ast.parse(source, filename=filename)
+    hits: list[tuple[int, str]] = []
+
+    def _visit(node: ast.AST, depth: int) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            depth += 1
+        elif depth > 0 and isinstance(node, ast.Import):
+            for alias in node.names:
+                hits.append((node.lineno, alias.name))
+            return
+        elif depth > 0 and isinstance(node, ast.ImportFrom):
+            if (
+                allow_dispatch_vendor_backend
+                and node.level == 1
+                and node.module in ("_nvidia.backend", "_amd.backend")
+            ):
+                return
+            hits.append((node.lineno, ("." * node.level) + (node.module or "")))
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit(child, depth)
+
+    _visit(tree, 0)
+    return sorted(hits)
+
+
+def test_no_new_internal_type_checking_imports() -> None:
+    """Ratchet internal TYPE_CHECKING in src/ and ban TYPE_CHECKING in scripts/ and benchmarks/."""
+    offenders: dict[str, list[tuple[int, str]]] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        hits = _internal_type_checking_imports(path.read_text(encoding="utf-8"), str(path))
+        if hits:
+            offenders[path.relative_to(_SRC_ROOT).as_posix()] = hits
+
+    total_imports = sum(len(v) for v in offenders.values())
+    assert len(offenders) <= _MAX_INTERNAL_TYPE_CHECKING_FILES, (
+        f"src/ files with internal TYPE_CHECKING imports grew to {len(offenders)} "
+        f"(max {_MAX_INTERNAL_TYPE_CHECKING_FILES}); fix module layering instead of hiding "
+        f"cycles behind TYPE_CHECKING: {sorted(offenders)}"
+    )
+    assert total_imports <= _MAX_INTERNAL_TYPE_CHECKING_IMPORTS, (
+        f"src/ internal TYPE_CHECKING imports grew to {total_imports} "
+        f"(max {_MAX_INTERNAL_TYPE_CHECKING_IMPORTS}); fix module layering instead of hiding "
+        f"cycles behind TYPE_CHECKING: {offenders}"
+    )
+
+    tool_tc: list[str] = []
+    for root in (_SCRIPTS_ROOT, _BENCHMARKS_ROOT):
+        for path in _iter_python_files(root):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.If) and _is_type_checking_guard(node):
+                    tool_tc.append(f"{path.relative_to(_REPO_ROOT).as_posix()}:{node.lineno}")
+    assert not tool_tc, (
+        "scripts/ and benchmarks/ must not use TYPE_CHECKING guards "
+        f"(keep imports acyclic and top-level): {tool_tc}"
+    )
+
+
+def test_no_new_inline_imports() -> None:
+    """Ratchet inline imports in src/ (exempting sanctioned dispatch.py vendor backend doors)."""
+    offenders: dict[str, list[tuple[int, str]]] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        hits = _inline_import_hits(
+            path.read_text(encoding="utf-8"),
+            str(path),
+            allow_dispatch_vendor_backend=(path.name == "dispatch.py"),
+        )
+        if hits:
+            offenders[path.relative_to(_SRC_ROOT).as_posix()] = hits
+
+    total_imports = sum(len(v) for v in offenders.values())
+    assert len(offenders) <= _MAX_SRC_INLINE_IMPORT_FILES, (
+        f"src/ files with non-dispatch inline imports grew to {len(offenders)} "
+        f"(max {_MAX_SRC_INLINE_IMPORT_FILES}); keep imports top-level (only dispatch.py "
+        f"lazy ._nvidia.backend / ._amd.backend doors are exempt): {sorted(offenders)}"
+    )
+    assert total_imports <= _MAX_SRC_INLINE_IMPORTS, (
+        f"src/ non-dispatch inline imports grew to {total_imports} "
+        f"(max {_MAX_SRC_INLINE_IMPORTS}); keep imports top-level (only dispatch.py "
+        f"lazy ._nvidia.backend / ._amd.backend doors are exempt): {offenders}"
+    )
+
+
 def _autotune_import_hygiene_violations(source: str, filename: str = "<string>") -> list[str]:
     """Ensure scripts/autotune/ modules use clean acyclic top-level imports only."""
     tree = ast.parse(source, filename=filename)
@@ -1966,13 +2132,8 @@ def _autotune_import_hygiene_violations(source: str, filename: str = "<string>")
             a.name == "TYPE_CHECKING" for a in node.names
         ):
             issues.append(f"L{node.lineno}: TYPE_CHECKING import (fix layering instead)")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for child in ast.walk(node):
-                if isinstance(child, (ast.Import, ast.ImportFrom)):
-                    issues.append(
-                        f"L{child.lineno}: inline import inside {node.name}() "
-                        "(keep imports top-level)"
-                    )
+    for lineno, mod in _inline_import_hits(source, filename):
+        issues.append(f"L{lineno}: inline import of {mod!r} (keep imports top-level)")
     return issues
 
 
