@@ -16,6 +16,7 @@ import re
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Hashable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, ModuleType
@@ -39,6 +40,7 @@ from ._io import (
     write_json_run,
     write_tuning_stage,
 )
+from ._precompile import PrecompilePool, default_compile_workers, is_capturing
 from ._space import (
     CandidateFamily,
     CandidateValidator,
@@ -148,6 +150,10 @@ def triton_spills(
     probes = (run_once,) if callable(run_once) else tuple(run_once)
     if not probes:
         raise ValueError("triton_spills requires at least one probe callable")
+    if is_capturing():
+        for probe in probes:
+            probe()
+        return 0
     worst = 0
     jit: Any = kernel
     orig_run = jit.run
@@ -278,6 +284,277 @@ def _screen[ShapeT, CfgT](
             state.rejected["unsupported"] += 1
 
 
+def _normalize_runners[CfgT](
+    raw: CandidateRunner[CfgT] | Sequence[CandidateRunner[CfgT]],
+) -> tuple[CandidateRunner[CfgT], ...]:
+    return (raw,) if callable(raw) else tuple(raw)
+
+
+def _precompile_candidates[ShapeT, CfgT](
+    pool: PrecompilePool,
+    defn: StageDefinition[ShapeT, CfgT],
+    harness: StageHarness[ShapeT, CfgT],
+    shape: ShapeT,
+    runners: Sequence[CandidateRunner[CfgT]],
+    candidates: Sequence[CfgT],
+    seen_spill_keys: set[Hashable],
+) -> float:
+    """Capture and parallel-compile unique uncached Triton/Gluon kernels for one shape."""
+    t0 = time.perf_counter()
+    probes: list[Callable[[], object]] = []
+    for cand in candidates:
+        for runner in runners:
+            probes.append(lambda r=runner, c=cand: r(c))
+        if harness.spills is not None:
+            if defn.spill_key is not None:
+                key = defn.spill_key(shape, cand)
+                if key in seen_spill_keys:
+                    continue
+                seen_spill_keys.add(key)
+            spills_fn = harness.spills
+            probes.append(lambda sp=spills_fn, s=shape, c=cand: sp(s, c))
+    jobs = pool.capture(probes, skip_errors=(OutOfResources, UnsupportedCandidateError))
+    pool.compile_jobs(jobs)
+    return time.perf_counter() - t0
+
+
+def _precompile_stage[ShapeT, CfgT](
+    pool: PrecompilePool,
+    defn: StageDefinition[ShapeT, CfgT],
+    harness: StageHarness[ShapeT, CfgT],
+    target: AcceleratorTarget,
+    shapes: Sequence[ShapeT],
+    arch_tuning: object,
+    validator: CandidateValidator[ShapeT, CfgT] | None,
+) -> float:
+    """Capture and parallel-compile all uncached coarse + spill kernels across every shape."""
+    t0 = time.perf_counter()
+    seen_spill_keys: set[Hashable] = set()
+    jobs = []
+    seen_hashes: set[str] = set()
+    for shape in shapes:
+        runners = _normalize_runners(harness.runners(shape))
+        core, _ = expand_coarse_space(defn.space, target, shape, validator=validator)
+        prod = defn.prod_cfg(arch_tuning, shape) if defn.prod_cfg is not None else None
+        if prod is not None and prod not in core:
+            core.append(prod)
+        probes: list[Callable[[], object]] = []
+        for cand in core:
+            for runner in runners:
+                probes.append(lambda r=runner, c=cand: r(c))
+            if harness.spills is not None:
+                if defn.spill_key is not None:
+                    key = defn.spill_key(shape, cand)
+                    if key in seen_spill_keys:
+                        continue
+                    seen_spill_keys.add(key)
+                spills_fn = harness.spills
+                probes.append(lambda sp=spills_fn, s=shape, c=cand: sp(s, c))
+        for job in pool.capture(probes, skip_errors=(OutOfResources, UnsupportedCandidateError)):
+            if job.cache_hash not in seen_hashes:
+                seen_hashes.add(job.cache_hash)
+                jobs.append(job)
+    pool.compile_jobs(jobs)
+    return time.perf_counter() - t0
+
+
+def _select_finalists[CfgT](
+    ranked: Sequence[tuple[float, CfgT]],
+    runners: Sequence[CandidateRunner[CfgT]],
+    refs: Sequence[torch.Tensor | None],
+    *,
+    prod: CfgT | None,
+    anchor_idx: int | None,
+    check_fn: Callable[[torch.Tensor, torch.Tensor], bool],
+    state: _ScreenState[CfgT],
+    opts: TournamentConfig,
+) -> list[CfgT]:
+    """Select top-k finalists within ``coarse_margin``, verifying full multi-runner parity."""
+    non_anchor = (
+        [(runners[i], refs[i]) for i in range(len(runners)) if i != anchor_idx]
+        if anchor_idx is not None
+        else []
+    )
+    non_anchor_runners = [r for r, _ in non_anchor]
+    non_anchor_refs = [ref for _, ref in non_anchor]
+
+    finalists: list[CfgT] = []
+    best_valid: float | None = None
+    for ms, cand in ranked:
+        if best_valid is not None and ms > best_valid * opts.coarse_margin:
+            break
+        if non_anchor and cand != prod:
+            try:
+                ok = _verify_candidate(non_anchor_runners, non_anchor_refs, cand, check_fn)
+            except OutOfResources:
+                state.coarse[cand] = None
+                state.rejected["oom"] += 1
+                continue
+            except UnsupportedCandidateError:
+                state.coarse[cand] = None
+                state.rejected["unsupported"] += 1
+                continue
+            if not ok:
+                state.coarse[cand] = None
+                state.rejected["parity"] += 1
+                continue
+        if best_valid is None:
+            best_valid = ms
+        finalists.append(cand)
+        if len(finalists) >= opts.top_k:
+            break
+    if prod is not None and state.coarse.get(prod) is not None and prod not in finalists:
+        finalists.append(prod)
+    return finalists
+
+
+@dataclass(slots=True)
+class _TuneContext[ShapeT, CfgT]:
+    defn: StageDefinition[ShapeT, CfgT]
+    harness: StageHarness[ShapeT, CfgT]
+    target: AcceleratorTarget
+    report_name: str
+    arch_tuning: object
+    validator: CandidateValidator[ShapeT, CfgT] | None
+    spill_memo: dict[Hashable, int | None]
+    refine_spill_seen: set[Hashable]
+    active_pool: PrecompilePool | None
+    use_precompile: bool
+    opts: TournamentConfig
+    bench_fn: Callable[[Callable[[], object], int, int], float] | None
+
+
+def _tune_one_shape[ShapeT, CfgT](
+    ctx: _TuneContext[ShapeT, CfgT],
+    shape: ShapeT,
+) -> tuple[ShapeResult[ShapeT, CfgT], float, float, float, float]:
+    """Run prep, coarse/refine screening, and fine scoring for a single shape."""
+    defn, harness, target, opts = ctx.defn, ctx.harness, ctx.target, ctx.opts
+    pre_s = 0.0
+    check_fn = harness.check or default_allclose
+
+    t0 = time.perf_counter()
+    runners = _normalize_runners(harness.runners(shape))
+    prod = defn.prod_cfg(ctx.arch_tuning, shape) if defn.prod_cfg is not None else None
+    refs: list[torch.Tensor | None] = [None] * len(runners)
+    if prod is not None:
+        for idx, runner in enumerate(runners):
+            ref_val = runner(prod)
+            torch.cuda.synchronize()
+            if isinstance(ref_val, torch.Tensor):
+                refs[idx] = ref_val.clone()
+    prep_s = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    state: _ScreenState[CfgT] = _ScreenState()
+    core, _ = expand_coarse_space(defn.space, target, shape, validator=ctx.validator)
+    if not core:
+        raise RuntimeError(
+            f"Search space produced 0 legal candidates for {ctx.report_name} shape={shape}"
+        )
+    if prod is not None and prod not in core:
+        core.append(prod)
+
+    anchor_idx = len(runners) // 2 if (opts.coarse_anchor_only and len(runners) > 1) else None
+    coarse_runners = (runners[anchor_idx],) if anchor_idx is not None else runners
+    coarse_refs = (refs[anchor_idx],) if anchor_idx is not None else refs
+    _screen(
+        defn,
+        harness,
+        shape,
+        coarse_runners,
+        coarse_refs,
+        core,
+        state,
+        spill_memo=ctx.spill_memo,
+        opts=opts,
+        bench_fn=ctx.bench_fn,
+    )
+
+    if defn.has_refine:
+        valid = sorted(
+            ((ms, c) for c, ms in state.coarse.items() if ms is not None),
+            key=lambda x: x[0],
+        )
+        refined = expand_refine_space(
+            defn.space,
+            target,
+            shape,
+            [c for _, c in valid[: opts.top_k]],
+            validator=ctx.validator,
+        )
+        unseen = [c for c in refined if c not in state.coarse]
+        if ctx.use_precompile and ctx.active_pool is not None and unseen:
+            pre_dt = _precompile_candidates(
+                ctx.active_pool, defn, harness, shape, runners, unseen, ctx.refine_spill_seen
+            )
+            pre_s += pre_dt
+            t1 += pre_dt
+        _screen(
+            defn,
+            harness,
+            shape,
+            coarse_runners,
+            coarse_refs,
+            refined,
+            state,
+            spill_memo=ctx.spill_memo,
+            opts=opts,
+            bench_fn=ctx.bench_fn,
+        )
+    coarse_s = time.perf_counter() - t1
+
+    t2 = time.perf_counter()
+    ranked = sorted(
+        ((ms, c) for c, ms in state.coarse.items() if ms is not None),
+        key=lambda x: x[0],
+    )
+    finalists = _select_finalists(
+        ranked,
+        runners,
+        refs,
+        prod=prod,
+        anchor_idx=anchor_idx,
+        check_fn=check_fn,
+        state=state,
+        opts=opts,
+    )
+    if not finalists:
+        raise RuntimeError(
+            f"No valid candidate passed for {ctx.report_name} shape={shape} "
+            f"(rejected={dict(state.rejected)})"
+        )
+    fine = {
+        c: _score(
+            runners,
+            c,
+            warmup_ms=opts.fine_warmup_ms,
+            rep_ms=opts.fine_rep_ms,
+            bench_fn=ctx.bench_fn,
+        )
+        for c in finalists
+    }
+    fine_s = time.perf_counter() - t2
+
+    best_cfg = min(fine, key=lambda c: fine[c])
+    best_ms = fine[best_cfg]
+    prod_ms = fine.get(prod) if prod is not None else None
+    if prod is not None and prod_ms is not None and prod_ms <= best_ms * (1.0 + opts.stability_pct):
+        best_cfg, best_ms = prod, prod_ms
+
+    result = ShapeResult(
+        shape=shape,
+        winner=best_cfg,
+        winner_ms=best_ms,
+        winner_spills=state.spills.get(best_cfg),
+        prod_cfg=prod,
+        prod_ms=prod_ms,
+        evaluated=len(state.coarse),
+        rejected=MappingProxyType(dict(state.rejected)) if state.rejected else _EMPTY_COUNTS,
+    )
+    return result, pre_s, prep_s, coarse_s, fine_s
+
+
 def tune_stage[ShapeT, CfgT](
     defn: StageDefinition[ShapeT, CfgT],
     harness: StageHarness[ShapeT, CfgT],
@@ -285,132 +562,53 @@ def tune_stage[ShapeT, CfgT](
     config: TournamentConfig | None = None,
     *,
     bench_fn: Callable[[Callable[[], object], int, int], float] | None = None,
+    compile_pool: PrecompilePool | None = None,
 ) -> StageReport[ShapeT, CfgT]:
     """Run 2-step coarse-then-fine tournament autotuning across every shape in ``defn``."""
     opts = TournamentConfig() if config is None else config
-    prep_s = coarse_s = fine_s = 0.0
+    precompile_s = prep_s = coarse_s = fine_s = 0.0
     results: list[ShapeResult[ShapeT, CfgT]] = []
-    spill_memo: dict[Hashable, int | None] = {}
     tuning_mod: Any = defn.tuning
     arch_tuning: Any = tuning_mod.resolve_arch_tuning(target) if tuning_mod is not None else None
     report_name = f"{defn.stage_id} ({target.backend}:{target.architecture})"
     shapes = defn.resolve_shapes(target)
     validator = _make_candidate_validator(defn, target)
+    workers = default_compile_workers() if opts.compile_workers is None else opts.compile_workers
+    use_precompile = bench_fn is None and workers > 1
 
-    for shape in shapes:
-        t0 = time.perf_counter()
-        shape_runners = harness.runners(shape)
-        runners: tuple[CandidateRunner[CfgT], ...] = (
-            (shape_runners,) if callable(shape_runners) else tuple(shape_runners)
-        )
-        prod = defn.prod_cfg(arch_tuning, shape) if defn.prod_cfg is not None else None
-        refs: list[torch.Tensor | None] = [None] * len(runners)
-        if prod is not None:
-            for idx, runner in enumerate(runners):
-                ref_val = runner(prod)
-                torch.cuda.synchronize()
-                if isinstance(ref_val, torch.Tensor):
-                    refs[idx] = ref_val.clone()
-        prep_s += time.perf_counter() - t0
-
-        t1 = time.perf_counter()
-        state: _ScreenState[CfgT] = _ScreenState()
-        core, _ = expand_coarse_space(defn.space, target, shape, validator=validator)
-        if not core:
-            raise RuntimeError(
-                f"Search space produced 0 legal candidates for {report_name} shape={shape}"
+    pool_ctx = (
+        nullcontext(compile_pool)
+        if compile_pool is not None
+        else (PrecompilePool(max_workers=workers) if use_precompile else nullcontext(None))
+    )
+    with pool_ctx as active_pool:
+        if use_precompile and active_pool is not None:
+            precompile_s += _precompile_stage(
+                active_pool, defn, harness, target, shapes, arch_tuning, validator
             )
-        if prod is not None and prod not in core:
-            core.append(prod)
-        _screen(
-            defn,
-            harness,
-            shape,
-            runners,
-            refs,
-            core,
-            state,
-            spill_memo=spill_memo,
+        ctx = _TuneContext(
+            defn=defn,
+            harness=harness,
+            target=target,
+            report_name=report_name,
+            arch_tuning=arch_tuning,
+            validator=validator,
+            spill_memo={},
+            refine_spill_seen=set(),
+            active_pool=active_pool,
+            use_precompile=use_precompile,
             opts=opts,
             bench_fn=bench_fn,
         )
+        for shape in shapes:
+            res, pre_dt, prep_dt, coarse_dt, fine_dt = _tune_one_shape(ctx, shape)
+            results.append(res)
+            precompile_s += pre_dt
+            prep_s += prep_dt
+            coarse_s += coarse_dt
+            fine_s += fine_dt
 
-        if defn.has_refine:
-            valid = sorted(
-                ((ms, c) for c, ms in state.coarse.items() if ms is not None), key=lambda x: x[0]
-            )
-            refined = expand_refine_space(
-                defn.space,
-                target,
-                shape,
-                [c for _, c in valid[: opts.top_k]],
-                validator=validator,
-            )
-            _screen(
-                defn,
-                harness,
-                shape,
-                runners,
-                refs,
-                refined,
-                state,
-                spill_memo=spill_memo,
-                opts=opts,
-                bench_fn=bench_fn,
-            )
-        coarse_s += time.perf_counter() - t1
-
-        t2 = time.perf_counter()
-        ranked = sorted(
-            ((ms, c) for c, ms in state.coarse.items() if ms is not None), key=lambda x: x[0]
-        )
-        if not ranked:
-            raise RuntimeError(
-                f"No valid candidate passed for {report_name} shape={shape} "
-                f"(rejected={dict(state.rejected)})"
-            )
-        best_coarse = ranked[0][0]
-        finalists = [c for ms, c in ranked if ms <= best_coarse * opts.coarse_margin][: opts.top_k]
-        if prod is not None and state.coarse.get(prod) is not None and prod not in finalists:
-            finalists.append(prod)
-        fine = {
-            c: _score(
-                runners,
-                c,
-                warmup_ms=opts.fine_warmup_ms,
-                rep_ms=opts.fine_rep_ms,
-                bench_fn=bench_fn,
-            )
-            for c in finalists
-        }
-        fine_s += time.perf_counter() - t2
-
-        best_cfg = min(fine, key=lambda c: fine[c])
-        best_ms = fine[best_cfg]
-        prod_ms = fine.get(prod) if prod is not None else None
-        if (
-            prod is not None
-            and prod_ms is not None
-            and prod_ms <= best_ms * (1.0 + opts.stability_pct)
-        ):
-            best_cfg, best_ms = prod, prod_ms
-
-        results.append(
-            ShapeResult(
-                shape=shape,
-                winner=best_cfg,
-                winner_ms=best_ms,
-                winner_spills=state.spills.get(best_cfg),
-                prod_cfg=prod,
-                prod_ms=prod_ms,
-                evaluated=len(state.coarse),
-                rejected=MappingProxyType(dict(state.rejected))
-                if state.rejected
-                else _EMPTY_COUNTS,
-            )
-        )
-
-    return StageReport(report_name, tuple(results), prep_s, coarse_s, fine_s)
+    return StageReport(report_name, tuple(results), prep_s, coarse_s, fine_s, precompile_s)
 
 
 def run_stage[ShapeT, CfgT](
@@ -418,10 +616,12 @@ def run_stage[ShapeT, CfgT](
     dev: torch.device,
     target: AcceleratorTarget,
     config: TournamentConfig | None = None,
+    *,
+    compile_pool: PrecompilePool | None = None,
 ) -> StageReport[ShapeT, CfgT]:
     """Prepare ``defn`` on ``dev`` and run the full coarse-to-fine tournament."""
     harness = defn.prepare(dev, target)
-    return tune_stage(defn, harness, target, config)
+    return tune_stage(defn, harness, target, config, compile_pool=compile_pool)
 
 
 def compress_rules[ShapeT, KeyT: Hashable, CfgT](
@@ -452,8 +652,8 @@ def format_report[ShapeT, CfgT](report: StageReport[ShapeT, CfgT]) -> str:
     """Format one stage sweep summary table with speedups, spill counts, and rejections."""
     lines = [
         f"=== {report.name} "
-        f"(total={report.total_s:.1f}s | prep={report.prep_s:.1f}s, "
-        f"coarse={report.coarse_s:.1f}s, fine={report.fine_s:.1f}s) ==="
+        f"(total={report.total_s:.1f}s | precompile={report.precompile_s:.1f}s, "
+        f"prep={report.prep_s:.1f}s, coarse={report.coarse_s:.1f}s, fine={report.fine_s:.1f}s) ==="
     ]
     for r in report.results:
         speedup = (r.prod_ms / r.winner_ms) if r.prod_ms else 1.0
@@ -800,6 +1000,7 @@ __all__ = [
     "CandidateRunner",
     "FixedCandidate",
     "Guard",
+    "PrecompilePool",
     "Refine",
     "RulesBuilder",
     "ShapeResult",
@@ -811,6 +1012,7 @@ __all__ = [
     "UnsupportedCandidateError",
     "compress_rules",
     "default_allclose",
+    "default_compile_workers",
     "describe_stage_space",
     "discover_plugins",
     "expand_coarse_space",

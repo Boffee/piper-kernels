@@ -360,17 +360,22 @@ def _validate_nvidia_frozen_cfg(
     if cfg.maxnreg is not None and not 64 <= cfg.maxnreg <= 255:
         raise ValueError(f"Invalid maxnreg in NVIDIA frozen config {cfg}")
     if isinstance(cfg, DecodeM0Config):
-        if cfg.bm != 16 or cfg.warps not in (2, 4):
+        expected_tile = 32 if d == 256 else cfg.warps * 32
+        valid_warps = (2,) if d == 256 else (2, 4)
+        if cfg.bm != 16 or cfg.warps not in valid_warps or cfg.tile != expected_tile:
             raise ValueError(f"Invalid NVIDIA DecodeM0Config for d={d}: {cfg}")
         if is_sm8x and cfg.pdl:
             raise ValueError(f"DecodeM0Config.pdl requires SM12x, invalid for {arch}")
     elif isinstance(cfg, PrefillM1WSConfig):
         if is_sm8x:
             raise ValueError(f"PrefillM1WSConfig requires SM12x, invalid for {arch}")
-        if cfg.bm not in (64, 128) or cfg.warps not in (4, 8):
+        expected_warps = 4 if (d == 128 and cfg.bm == 64) else 8
+        if cfg.bm not in (64, 128) or cfg.warps != expected_warps or cfg.tile != 64:
             raise ValueError(f"Invalid NVIDIA PrefillM1WSConfig for d={d}: {cfg}")
-    elif cfg.bm not in (64, 128) or cfg.warps not in (4, 8):
-        raise ValueError(f"Invalid NVIDIA PrefillM1Config for d={d}: {cfg}")
+    else:
+        expected_warps = 4 if (d == 128 and cfg.bm == 64) else 8
+        if cfg.bm not in (64, 128) or cfg.warps != expected_warps or cfg.tile != 64:
+            raise ValueError(f"Invalid NVIDIA PrefillM1Config for d={d}: {cfg}")
 
 
 def _validate_nvidia_frozen(tuning: FrozenTuning, *, arch: str | None) -> None:

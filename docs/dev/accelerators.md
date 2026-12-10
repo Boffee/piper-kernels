@@ -91,7 +91,9 @@ control plane, per-accelerator compute & tuning**:
   `python -m scripts.autotune --describe <op> [--arch sm120|gfx1201]` to print resolved bounds and
   production coverage on CPU, or
   `python -m scripts.autotune <op> --require-zero-spill --write --json artifacts/tune.json`
-  to tune on hardware, validate invariants, stamp provenance, and update `tuning.json`.
+  to tune on hardware (auto pre-compiling uncached Triton/Gluon kernels across pure-CPU worker
+  processes via `--workers` and using anchor-first coarse screening unless `--exhaustive-coarse`
+  is passed), validate invariants, stamp provenance, and update `tuning.json`.
   Standardize new operator tuning here and retire legacy `benchmarks/tune_*.py` scripts as
   those ops migrate.
 - **Zero-cost cross-feature fusion:** When two features need the same `@triton.jit` or

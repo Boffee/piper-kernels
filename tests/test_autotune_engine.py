@@ -365,7 +365,7 @@ def test_tune_stage_tracks_rejections_clones_refs_and_memoizes_spills(
         defn,
         harness,
         target,
-        engine.TournamentConfig(require_zero_spill=True),
+        engine.TournamentConfig(require_zero_spill=True, coarse_anchor_only=False),
         bench_fn=_fake_bench,
     )
     res = report.results[0]
@@ -422,6 +422,78 @@ def test_tune_stage_tracks_rejections_clones_refs_and_memoizes_spills(
     )
     engine.tune_stage(memo_defn, memo_harness, target, bench_fn=_fake_bench)
     assert spill_calls == [(128, c_prod), (256, c_prod)]
+
+
+def test_anchor_coarse_screening_verifies_full_parity_in_fine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify anchor-first coarse cuts runner calls and still enforces full multi-runner parity."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    target = AcceleratorTarget("cuda", "sm120")
+
+    c_prod = _SampleCfg(bm=16, warps=2)
+    c_bad_non_anchor = _SampleCfg(bm=32, warps=2)
+    c_fast_valid = _SampleCfg(bm=64, warps=4)
+    c_slow = _SampleCfg(bm=128, warps=8)
+    latencies = {c_prod: 10.0, c_bad_non_anchor: 2.0, c_fast_valid: 5.0, c_slow: 20.0}
+
+    calls: list[tuple[int, _SampleCfg]] = []
+
+    def _r0(cfg: _SampleCfg) -> torch.Tensor:
+        calls.append((0, cfg))
+        return torch.full((4,), 9.0 if cfg == c_bad_non_anchor else 1.0, dtype=torch.float32)
+
+    def _r1(cfg: _SampleCfg) -> torch.Tensor:
+        calls.append((1, cfg))
+        return torch.ones(4, dtype=torch.float32)
+
+    def _r2(cfg: _SampleCfg) -> torch.Tensor:
+        calls.append((2, cfg))
+        return torch.ones(4, dtype=torch.float32)
+
+    def _fake_bench(fn: object, _warmup: int, _rep: int) -> float:
+        assert callable(fn)
+        before = len(calls)
+        fn()
+        cfg = calls[before][1]
+        return latencies[cfg]
+
+    defn = engine.StageDefinition(
+        stage_id="synthetic.anchor",
+        backends=("cuda",),
+        description="Anchor-first screening test",
+        shapes=((128, 16),),
+        space=(
+            engine.CandidateFamily(
+                _SampleCfg,
+                axes={("bm", "warps"): ((16, 2), (32, 2), (64, 4), (128, 8))},
+            ),
+        ),
+        prod_cfg=lambda _arch, _s: c_prod,
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: []),
+    )
+    harness = engine.StageHarness(runners=lambda _s: [_r0, _r1, _r2])
+    report = engine.tune_stage(
+        defn,
+        harness,
+        target,
+        engine.TournamentConfig(coarse_anchor_only=True, top_k=2),
+        bench_fn=_fake_bench,
+    )
+    res = report.results[0]
+    # c_bad_non_anchor passed anchor (_r1) fastest, but failed _r0 parity in fine -> c_fast_valid
+    assert res.winner == c_fast_valid
+    assert dict(res.rejected) == {"parity": 1}
+    # c_slow was only ever screened on the anchor runner (_r1), never on _r0 or _r2.
+    assert [idx for idx, cfg in calls if cfg == c_slow] == [1, 1]
+
+    # PrecompilePool(max_workers=1) is a clean no-op on CPU.
+    with engine.PrecompilePool(max_workers=1) as pool:
+        assert pool.capture([lambda: None]) == []
+        stats = pool.compile_jobs([])
+        assert stats.captured == 0
+        assert stats.compiled == 0
+        assert stats.failed == 0
 
 
 def test_declarative_search_space_schema_refine_legality_and_describe() -> None:
@@ -582,10 +654,10 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
     assert "Production coverage: 16/16" in nv_desc
     partial_frozen = engine.replace(cuda_stages[0], shapes=((128, 16),))
     partial_desc = engine.describe_stage_space(partial_frozen, AcceleratorTarget("cuda", "sm120"))
-    assert "5 coarse / 15 total candidates" in partial_desc
+    assert "28 coarse / 84 total candidates" in partial_desc
     amd_desc = engine.describe_stage_space(hip_stages[1], AcceleratorTarget("hip", "gfx1201"))
     assert "TailConfig" in amd_desc
-    assert "Production coverage: 12/12" in amd_desc
+    assert "Production coverage: 14/14" in amd_desc
 
     # Every .rules table in trellis_kv tuning.json has an autotune stage (0 manual-only).
     coverage = engine.stage_coverage_summary()
