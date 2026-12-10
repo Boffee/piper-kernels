@@ -1,4 +1,4 @@
-"""CPU unit tests for the offline autotuner engine and Layer 0 JSON tuning loader."""
+"""CPU unit tests for Model C offline autotuner engine, JSON loader, and plugin search spaces."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from scripts.autotune import engine
+from scripts.autotune.trellis_kv import nvidia as nv_stages
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _NVIDIA_TUNING_JSON = (
@@ -67,7 +68,7 @@ def test_format_dataclass_literal_and_rule_compression() -> None:
     c16 = _SampleCfg(bm=16, warps=2)
     c64 = _SampleCfg(bm=64, warps=4)
     c128 = _SampleCfg(bm=128, warps=8)
-    report = engine.GridTuneReport(
+    report = engine.StageReport(
         name="sample",
         results=(
             engine.ShapeResult((128, 1), c16, 1.0, 0, c16, 1.0, 4),
@@ -135,12 +136,10 @@ def test_tuning_json_inherits_provenance_strict_validation_and_dir_layout(tmp_pa
             ),
         ),
     )
-    # Child inherits rules via deep-merge while overriding pdl and stage.budget.
     assert loaded["child"] == _MiniArch(
         pdl=True,
         stage=_MiniStage(budget=128, rules=loaded["base"].stage.rules),
     )
-    # Non-object provenance fails cleanly on load.
     bad_prov = tmp_path / "bad_prov.json"
     bad_prov.write_text(
         json.dumps(
@@ -157,7 +156,6 @@ def test_tuning_json_inherits_provenance_strict_validation_and_dir_layout(tmp_pa
     with pytest.raises(ValueError, match="provenance"):
         engine.load_arch_tunings(bad_prov, _MiniArch, tag_types=tags)
 
-    # Directory layout (<dir>/<arch>.json) works identically for read and write.
     split_dir = tmp_path / "tuning_dir"
     split_dir.mkdir()
     root_data = json.loads(single_file.read_text(encoding="utf-8"))
@@ -189,7 +187,6 @@ def test_tuning_json_inherits_provenance_strict_validation_and_dir_layout(tmp_pa
     assert reloaded_dir["child"].stage.budget == 128
     assert reloaded_dir["base"].stage.rules == loaded["base"].stage.rules
 
-    # Strict validation catches cycles, unknown fields, bool-as-int, and bad union kinds.
     cycle_file = tmp_path / "cycle.json"
     cycle_file.write_text(
         json.dumps({"a": {"inherits": "b"}, "b": {"inherits": "a"}}),
@@ -234,13 +231,10 @@ def test_write_stage_rules_validates_and_updates_json_in_place(tmp_path: Path) -
     """Verify write_stage_rules updates tuning.json with provenance and rejects invalid tables."""
     cuda_stages = engine.select_stages(["trellis_kv"], target=AcceleratorTarget("cuda", "sm120"))
     nv_frozen = cuda_stages[0]
-    from scripts.autotune import trellis_kv as tkv_tune  # noqa: PLC0415
-
-    nv_t = tkv_tune.nv_tuning
+    nv_t = nv_stages.nv_tuning
     dest = tmp_path / "tuning.json"
     shutil.copy(_NVIDIA_TUNING_JSON, dest)
 
-    # Invalid table (missing d=256 catch-all) fails BEFORE touching disk.
     before = dest.read_text(encoding="utf-8")
     bad_rules = (
         nv_t.Rule(
@@ -254,7 +248,6 @@ def test_write_stage_rules_validates_and_updates_json_in_place(tmp_path: Path) -
         )
     assert dest.read_text(encoding="utf-8") == before
 
-    # Valid update on sm121 keeps inherits="sm120" and records sm121-only provenance.
     sm120_rules = nv_t.ARCH_TUNINGS["sm120"].frozen.rules
     out_path, changed = engine.write_stage_rules(
         nv_frozen,
@@ -270,7 +263,6 @@ def test_write_stage_rules_validates_and_updates_json_in_place(tmp_path: Path) -
     assert written["sm121"]["provenance"]["frozen"]["gpu"] == "DGX Spark"
     assert "frozen" not in written["sm120"].get("provenance", {})
 
-    # Re-writing identical rules + provenance is idempotent.
     _, changed_again = engine.write_stage_rules(
         nv_frozen,
         AcceleratorTarget("cuda", "sm121"),
@@ -325,12 +317,13 @@ def test_triton_spills_reports_cached_hits_and_rejects_unlaunched_probes(
         engine.triton_spills(fake, [])
 
 
-def test_tune_stage_grid_tracks_rejections_clones_refs_and_memoizes_spills(
+def test_tune_stage_tracks_rejections_clones_refs_and_memoizes_spills(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """Verify screening catches expected skips, checks all runners, clones refs, and memoizes."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    target = AcceleratorTarget("cuda", "sm120")
 
     def _fake_bench(fn: object, _warmup: int, _rep: int) -> float:
         assert callable(fn)
@@ -348,21 +341,32 @@ def test_tune_stage_grid_tracks_rejections_clones_refs_and_memoizes_spills(
         return torch.full((4,), 9.0 if cfg.bm == 64 else 1.0, dtype=torch.float32)
 
     c_prod = _SampleCfg(bm=16, warps=2)
-    c_bad_inplace = _SampleCfg(bm=32, warps=2)
-    c_bad_second = _SampleCfg(bm=64, warps=4)
     c_spilling = _SampleCfg(bm=128, warps=8)
-    c_unsup = _SampleCfg(bm=99, warps=2)
 
-    spec = engine.StageSpec(
-        name="synthetic",
-        shapes=[(128, 16)],
-        candidates=lambda _s: [c_prod, c_bad_inplace, c_bad_second, c_spilling, c_unsup],
-        bind=lambda _s: [_inplace_runner, _second_runner],
-        production_cfg=lambda _s: c_prod,
+    defn = engine.StageDefinition(
+        stage_id="synthetic.stage",
+        backends=("cuda",),
+        description="Synthetic stage",
+        shapes=((128, 16),),
+        space=(
+            engine.CandidateFamily(
+                _SampleCfg,
+                axes={("bm", "warps"): ((16, 2), (32, 2), (64, 4), (128, 8), (99, 2))},
+            ),
+        ),
+        prod_cfg=lambda _arch, _s: c_prod,
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: []),
+    )
+    harness = engine.StageHarness(
+        runners=lambda _s: [_inplace_runner, _second_runner],
         spills=lambda _s, c: 8 if c == c_spilling else 0,
     )
-    report = engine.tune_stage_grid(
-        spec, engine.TournamentConfig(require_zero_spill=True), bench_fn=_fake_bench
+    report = engine.tune_stage(
+        defn,
+        harness,
+        target,
+        engine.TournamentConfig(require_zero_spill=True),
+        bench_fn=_fake_bench,
     )
     res = report.results[0]
     assert res.winner == c_prod
@@ -372,7 +376,7 @@ def test_tune_stage_grid_tracks_rejections_clones_refs_and_memoizes_spills(
     json_path = tmp_path / "run.json"
     engine.write_json_run(
         json_path,
-        target=AcceleratorTarget("cuda", "sm120"),
+        target=target,
         gpu_name="Fake GPU",
         opts=engine.TournamentConfig(require_zero_spill=True),
         stages=[engine.report_to_dict(report, stage_id="synthetic.stage", rules=[c_prod])],
@@ -382,15 +386,20 @@ def test_tune_stage_grid_tracks_rejections_clones_refs_and_memoizes_spills(
     assert payload["stages"][0]["results"][0]["rejected"]["parity"] == 2
     assert payload["stages"][0]["rules"] == [{"bm": 16, "warps": 2}]
 
-    broken_spec = engine.StageSpec(
-        name="broken_probe",
-        shapes=[(128, 16)],
-        candidates=lambda _s: [c_prod],
-        bind=lambda _s: lambda _c: torch.zeros(1),
+    broken_defn = engine.StageDefinition(
+        stage_id="synthetic.broken",
+        backends=("cuda",),
+        description="Broken probe",
+        shapes=lambda _t: [(128, 16)],
+        space=(engine.FixedCandidate(c_prod, reason="single probe candidate"),),
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: lambda _c: torch.zeros(1)),
+    )
+    broken_harness = engine.StageHarness(
+        runners=lambda _s: lambda _c: torch.zeros(1),
         spills=lambda _s, _c: (_ for _ in ()).throw(RuntimeError("Spill probe did not launch")),
     )
     with pytest.raises(RuntimeError, match="did not launch"):
-        engine.tune_stage_grid(broken_spec, bench_fn=_fake_bench)
+        engine.tune_stage(broken_defn, broken_harness, target, bench_fn=_fake_bench)
 
     spill_calls: list[tuple[int, _SampleCfg]] = []
 
@@ -398,37 +407,209 @@ def test_tune_stage_grid_tracks_rejections_clones_refs_and_memoizes_spills(
         spill_calls.append((shape[0], cfg))
         return 0
 
-    memo_spec = engine.StageSpec(
-        name="memo",
-        shapes=[(128, 8), (128, 16), (128, 64), (256, 8), (256, 64)],
-        candidates=lambda _s: [c_prod],
-        bind=lambda _s: lambda _c: torch.zeros(1),
-        spills=_counting_spills,
+    memo_defn = engine.StageDefinition(
+        stage_id="synthetic.memo",
+        backends=("cuda",),
+        description="Memo spill",
+        shapes=lambda _t: [(128, 8), (128, 16), (128, 64), (256, 8), (256, 64)],
+        space=(engine.FixedCandidate(c_prod, reason="single memo candidate"),),
         spill_key=lambda s, c: (s[0], c),
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: lambda _c: torch.zeros(1)),
     )
-    engine.tune_stage_grid(memo_spec, bench_fn=_fake_bench)
+    memo_harness = engine.StageHarness(
+        runners=lambda _s: lambda _c: torch.zeros(1),
+        spills=_counting_spills,
+    )
+    engine.tune_stage(memo_defn, memo_harness, target, bench_fn=_fake_bench)
     assert spill_calls == [(128, c_prod), (256, c_prod)]
 
 
-def test_autotune_registry_discovers_and_filters_stages() -> None:
-    """Verify @register_stage auto-discovery, backend filtering, and writable metadata."""
+def test_declarative_search_space_schema_refine_legality_and_describe() -> None:
+    """Verify schema checks, coupled/refine axes, ValueError-only filtering, and describe."""
+    target = AcceleratorTarget("cuda", "sm120")
+
+    # Fail-fast import-time schema validation on CandidateFamily, Refine, Guard, FixedCandidate.
+    with pytest.raises(ValueError, match="unknown field"):
+        engine.CandidateFamily(_SampleCfg, axes={"bm": 16, "warps": 2, "typo": 1})
+    with pytest.raises(ValueError, match="missing required"):
+        engine.CandidateFamily(_SampleCfg, axes={"bm": (16, 32)})
+    with pytest.raises(ValueError, match="duplicate field"):
+        engine.CandidateFamily(_SampleCfg, axes={"bm": 16, ("bm", "warps"): ((16, 2),)})
+    with pytest.raises(ValueError, match="both axes and derive"):
+        engine.CandidateFamily(
+            _SampleCfg,
+            axes={"bm": 16, "warps": 2},
+            derive={"warps": lambda _t, _s, _f: 2},
+        )
+    with pytest.raises(ValueError, match="immutability"):
+        engine.CandidateFamily(_SampleCfg, axes={"bm": [16, 32], "warps": 2})
+    with pytest.raises(ValueError, match="2-tuples"):
+        engine.CandidateFamily(_SampleCfg, axes={("bm", "warps"): ((16, 2, 3),)})
+    with pytest.raises(ValueError, match="not in values"):
+        engine.Refine((4, 6, 8), coarse=10)
+    with pytest.raises(ValueError, match="non-empty"):
+        engine.Guard("   ", lambda _t, _s: True)
+    with pytest.raises(ValueError, match="non-empty"):
+        engine.FixedCandidate(None, reason="")
+
+    # Coupled axes + Refine + ValueError-only legality filter + non-ValueError bug propagation.
+    space = (
+        engine.CandidateFamily(
+            _SampleCfg,
+            axes={
+                "bm": (16, 32),
+                "warps": engine.Refine((1, 2, 4, 8), coarse=4),
+                "pdl": (False, True),
+            },
+            where=(
+                engine.Guard(
+                    "not (bm=32 and pdl=True)", lambda _t, _s, c: not (c.bm == 32 and c.pdl)
+                ),
+            ),
+        ),
+    )
+
+    def _legality_filter(_t: AcceleratorTarget, _s: int, cfg: _SampleCfg) -> None:
+        if cfg.bm == 16 and cfg.warps > 4:
+            raise ValueError("bm=16 does not support >4 warps")
+
+    core, exps = engine.expand_coarse_space(space, target, 128, validator=_legality_filter)
+    assert core == [
+        _SampleCfg(bm=16, warps=4, pdl=False),
+        _SampleCfg(bm=16, warps=4, pdl=True),
+        _SampleCfg(bm=32, warps=4, pdl=False),
+    ]
+    assert exps[0].raw_count == 4
+    assert exps[0].legal_count == 4
+    assert len(exps[0].candidates) == 3
+
+    # Refine respects legality filter AND handles prod finalists with non-seed refined axis values.
+    refined = engine.expand_refine_space(
+        space,
+        target,
+        128,
+        [_SampleCfg(bm=16, warps=2, pdl=False)],
+        validator=_legality_filter,
+    )
+    assert refined == [
+        _SampleCfg(bm=16, warps=1, pdl=False),
+        _SampleCfg(bm=16, warps=2, pdl=False),
+        _SampleCfg(bm=16, warps=4, pdl=False),
+    ]
+
+    # Non-ValueError errors in validator (code bugs) must crash loudly rather than filter silently.
+    def _buggy_validator(_t: AcceleratorTarget, _s: int, _cfg: _SampleCfg) -> None:
+        raise TypeError("unexpected internal bug")
+
+    with pytest.raises(TypeError, match="unexpected internal bug"):
+        engine.expand_coarse_space(space, target, 128, validator=_buggy_validator)
+
+    # Dead active family and writable production-coverage drift both fail CPU validation.
+    dead_stage = engine.StageDefinition(
+        stage_id="synthetic.dead_family",
+        backends=("cuda",),
+        description="Dead family",
+        tuning=nv_stages.nv_tuning,
+        rules_field=None,
+        shapes=lambda _t: [(128, 16)],
+        space=(
+            engine.FixedCandidate(
+                nv_stages.nv_tuning.TailConfig(16, 32, 4, 2), reason="valid baseline"
+            ),
+            engine.CandidateFamily(
+                nv_stages.nv_tuning.TailConfig,
+                axes={"bm": 16, "bn": 32, "warps": 4, "stages": 2},
+                where=(engine.Guard("impossible guard", lambda _t, _s, _c: False),),
+            ),
+        ),
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: lambda _c: None),
+    )
+    with pytest.raises(ValueError, match="produced 0 legal kept candidates"):
+        engine.validate_stage_space(dead_stage)
+
+    drift_stage = engine.StageDefinition(
+        stage_id="synthetic.prod_drift",
+        backends=("cuda",),
+        description="Prod drift",
+        tuning=nv_stages.nv_tuning,
+        rules_field="reduce",
+        shapes=(4, 8, 16, 32),
+        space=(
+            engine.CandidateFamily(
+                nv_stages.nv_tuning.ReduceConfig,
+                axes={"block_s": (4, 8, 16, 32), "warps": (1, 2)},
+            ),
+        ),
+        prod_cfg=lambda arch, sk: nv_stages.nv_tuning.match_split_k_rule(
+            arch.reduce.rules, has_frozen=True, split_k=sk
+        ),
+        build_rules=nv_stages.build_reduce_rules,
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: lambda _c: None),
+    )
+    with pytest.raises(ValueError, match="outside the declared search space"):
+        engine.validate_stage_space(drift_stage)
+
+
+def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
+    """Exhaustively validate every registered stage's search space on every GPU arch (CPU-only)."""
+    all_stages = engine.discover_plugins()
     hip_stages = engine.select_stages(["trellis_kv"], target=AcceleratorTarget("hip", "gfx1201"))
     cuda_stages = engine.select_stages(["trellis_kv"], target=AcceleratorTarget("cuda", "sm120"))
+
     assert [s.stage_id for s in hip_stages] == [
         "trellis_kv.frozen",
         "trellis_kv.tail",
+        "trellis_kv.reduce",
         "trellis_kv.sparse_union",
     ]
     assert [s.stage_id for s in cuda_stages] == [
         "trellis_kv.frozen",
         "trellis_kv.tail",
+        "trellis_kv.reduce",
+        "trellis_kv.sparse_union",
+        "trellis_kv.encoder",
     ]
-    assert [s.is_writable for s in hip_stages] == [True, True, False]
-    assert [s.is_writable for s in cuda_stages] == [True, True]
 
-    for stage in (*hip_stages[:2], *cuda_stages):
-        assert stage.tuning is not None
-        assert stage.tuning.TUNING_DATA_PATH.is_file()
+    # Every candidate across every arch in ARCH_TUNINGS must satisfy validate_tuning(),
+    # every active family must produce >=1 candidate, and writable prod configs must be covered.
+    for defn in all_stages:
+        engine.validate_stage_space(defn)
 
+    # --describe formatting succeeds on CPU for both NVIDIA and AMD stages,
+    # including partial-shape subsets (must not drop candidates on missing catch-all dims).
+    nv_desc = engine.describe_stage_space(cuda_stages[0], AcceleratorTarget("cuda", "sm120"))
+    assert "PrefillM1WSConfig" in nv_desc
+    assert "Production coverage: 16/16" in nv_desc
+    partial_frozen = engine.replace(cuda_stages[0], shapes=((128, 16),))
+    partial_desc = engine.describe_stage_space(partial_frozen, AcceleratorTarget("cuda", "sm120"))
+    assert "5 coarse / 15 total candidates" in partial_desc
+    amd_desc = engine.describe_stage_space(hip_stages[1], AcceleratorTarget("hip", "gfx1201"))
+    assert "TailConfig" in amd_desc
+    assert "Production coverage: 12/12" in amd_desc
+
+    # Every .rules table in trellis_kv tuning.json has an autotune stage (0 manual-only).
+    coverage = engine.stage_coverage_summary()
+    trellis_cov = [row for row in coverage if "_trellis_kv" in row[0]]
+    assert trellis_cov
+    assert all(status != "manual-only" for _, _, status in trellis_cov), (
+        f"Uncovered trellis_kv tuning.json rules stages: {trellis_cov}"
+    )
+
+    # Duplicate registrations and invalid stage attributes fail loudly.
+    with pytest.raises(ValueError, match="Duplicate"):
+        engine.register_stage(cuda_stages[0])
+    with pytest.raises(ValueError, match="no attribute"):
+        engine.register_stage(
+            engine.StageDefinition(
+                stage_id="synthetic.bad_attr",
+                backends=("cuda",),
+                description="Invalid stage attr",
+                tuning=nv_stages.nv_tuning,
+                rules_field="does_not_exist",
+                shapes=lambda _t: [(128, 16)],
+                space=(engine.FixedCandidate(1, reason="dummy"),),
+                prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: lambda _c: None),
+            )
+        )
     with pytest.raises(ValueError, match="Unknown selector"):
         engine.select_stages(["nonexistent_op"], target=AcceleratorTarget("hip", "gfx1201"))

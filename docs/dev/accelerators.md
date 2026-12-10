@@ -74,15 +74,25 @@ control plane, per-accelerator compute & tuning**:
     helpers in `_planning.py`).
   - `*Backend`: single vendor front door with 1-shot `plan_*` methods (`contracts.py`,
     `backend.py`).
-- **Offline autotuning (`scripts/autotune/`):** Register op stages with
-  `@register_stage("<op>.<stage>", backends=..., tuning=..., stage=...)`, then run
-  `python -m scripts.autotune --list` or
+- **Offline autotuning (`scripts/autotune/`, Model C two-phase stages):** Register stages with
+  `register_stage(StageDefinition(...))` separating pure-CPU search definitions (`shapes`,
+  declarative `space` of `CandidateFamily` / `FixedCandidate` / `Refine` / `Guard` entries,
+  `prod_cfg`, `rules_field`) from the lazy GPU `prepare(dev, target) -> StageHarness` harness.
+  Physical/ABI legality is filtered automatically via `validate_tuning` (catching `ValueError`
+  only); heuristic filters use `when` / `where` `Guard(reason, predicate)` rationales. Multi-stage
+  ops mirror `src/` as `scripts/autotune/<op>/{__init__.py, _harness.py, amd.py, nvidia.py}`
+  (docstring-only `__init__.py`), while simple ops use a single `scripts/autotune/<op>.py`. CPU
+  CI exhaustively validates every stage's search space, active families, and writable-stage
+  production coverage against `validate_tuning(...)` across every GPU in `ARCH_TUNINGS`
+  (`test_autotune_engine.py`) and enforces plugin hygiene
+  (`test_autotune_plugins_follow_model_c_hygiene`). Run `python -m scripts.autotune --list` to
+  inspect stages + `tuning.json` coverage,
+  `python -m scripts.autotune --describe <op> [--arch sm120|gfx1201]` to print resolved bounds and
+  production coverage on CPU, or
   `python -m scripts.autotune <op> --require-zero-spill --write --json artifacts/tune.json`
-  to benchmark candidates through production `dispatch.py` + `make_backend(arch)`, validate
-  invariants via `validate_tuning(...)` before touching disk, stamp hardware/Triton/git
-  provenance, and update the active GPU's rules inside `tuning.json` (with automatic reload
-  verification). Standardize new operator tuning here and retire legacy `benchmarks/tune_*.py`
-  scripts as those ops migrate.
+  to tune on hardware, validate invariants, stamp provenance, and update `tuning.json`.
+  Standardize new operator tuning here and retire legacy `benchmarks/tune_*.py` scripts as
+  those ops migrate.
 - **Zero-cost cross-feature fusion:** When two features need the same `@triton.jit` or
   `@gluon.jit` device helper for fusion speed, promote that helper into a Layer 0 shared
   toolbox module (`_triton/`, `_residual/`, `_input_activations/`, etc.). Triton compiles

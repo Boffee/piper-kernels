@@ -1955,6 +1955,48 @@ def test_all_tuning_tables_satisfy_invariants() -> None:
             validator(table, arch=arch_name)
 
 
+def _autotune_plugin_hygiene_violations(source: str, filename: str = "<string>") -> list[str]:
+    """Ensure autotune plugins delegate timing and JSON writes to engine.py / _io.py."""
+    tree = ast.parse(source, filename=filename)
+    issues: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            name = (
+                fn.attr
+                if isinstance(fn, ast.Attribute)
+                else (fn.id if isinstance(fn, ast.Name) else "")
+            )
+            if name == "do_bench":
+                issues.append(f"L{node.lineno}: direct do_bench() call (use engine tournament)")
+            elif name in ("write_text", "write_bytes", "dump"):
+                issues.append(f"L{node.lineno}: direct file write {name}() (use engine/_io)")
+    return issues
+
+
+def test_autotune_plugins_follow_model_c_hygiene() -> None:
+    """Keep scripts/autotune/ plugins clean (docstring-only __init__, zero direct bench/writes)."""
+    autotune_root = _SCRIPTS_ROOT / "autotune"
+    core_files = {"engine.py", "_io.py", "_space.py", "__main__.py"}
+    offenders: dict[str, list[str]] = {}
+    for path in sorted(_iter_python_files(autotune_root)):
+        rel = path.relative_to(_REPO_ROOT).as_posix()
+        source = path.read_text(encoding="utf-8")
+        if path.name == "__init__.py":
+            issues = _vendor_init_docstring_only_violations(source, rel)
+        elif path.parent == autotune_root and path.name in core_files:
+            continue
+        else:
+            issues = _autotune_plugin_hygiene_violations(source, rel)
+        if issues:
+            offenders[rel] = issues
+
+    assert not offenders, (
+        "scripts/autotune/ plugins must keep __init__.py docstring-only and delegate timing/"
+        f"JSON writes to engine.py / _io.py: {offenders}"
+    )
+
+
 def _find_broken_piper_imports(path: Path) -> list[str]:
     rel = path.relative_to(_REPO_ROOT).as_posix()
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
