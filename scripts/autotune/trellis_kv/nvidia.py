@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
+from functools import cache
+from typing import Any
 
 import torch
 
@@ -37,20 +39,21 @@ from ._harness import (
     SPARSE_UNION_SHAPES,
     TAIL_SHAPES,
     build_reduce_rules,
-    make_pool,
-    make_q,
+    make_frozen_spill_probe,
     match_sparse_union_prod,
     prepare_frozen_stage,
     prepare_reduce_stage,
     prepare_sparse_union_stage,
     prepare_tail_stage,
-    run_attn,
 )
 
 _HASH_UCAP = nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K
-_ENCODER_SHAPES: tuple[tuple[str, int, int], ...] = tuple(
-    ("smem", bpw, d) for bpw in (2, 3, 4, 5, 6) for d in (128, 256)
-) + tuple(("throughput", bpw, 128) for bpw in (2, 3, 4, 5, 6))
+_ENCODER_SHAPES: tuple[tuple[str, int, int], ...] = (
+    tuple(("smem", bpw, d) for bpw in (2, 3, 4, 5, 6) for d in (128, 256))
+    + tuple(("small_1pair", bpw, 128) for bpw in (2, 3, 4, 5, 6))
+    + tuple(("medium_1pair", bpw, 128) for bpw in (2, 3, 4, 5, 6))
+    + tuple(("throughput", bpw, 128) for bpw in (2, 3, 4, 5, 6))
+)
 
 
 def _bitonic_pad(target: AcceleratorTarget) -> int:
@@ -78,41 +81,33 @@ def _prepare_frozen(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], nv_tuning.FrozenConfig]:
     prod = nv_tuning.resolve_arch_tuning(target)
-    pools_bpw6 = {d: make_pool(dev, d, 2, bpw=6) for d in (128, 256)}
-    probe_pages = (
-        torch.arange(2, dtype=torch.int32, device=dev).unsqueeze(0),
-        torch.tensor([2], dtype=torch.int32, device=dev),
-        2,
-    )
-    probe_q = {d: make_q(dev, d, 64, 150) for d in (128, 256)}
 
+    @cache
     def make_be(d: int, cfg: nv_tuning.FrozenConfig) -> nv_backend.NvidiaBackend:
         return nv_backend.make_backend(
             replace(prod, frozen=replace(prod.frozen, rules=(Rule(d=d, cfg=cfg),)))
         )
 
-    def spills(shape: tuple[int, int], cfg: nv_tuning.FrozenConfig) -> int:
-        d = shape[0]
-        return triton_spills(
-            _frozen_kernel(cfg),
-            lambda: run_attn(
-                probe_q[d],
-                pool=pools_bpw6[d],
-                pages=probe_pages,
-                window=(64, 0),
-                bpw=6,
-                backend=make_be(d, cfg),
-            ),
-        )
-
+    spills = make_frozen_spill_probe(dev, kernel_for_cfg=_frozen_kernel, make_be=make_be)
     return prepare_frozen_stage(dev, make_be=make_be, spills_fn=spills)
+
+
+_PREFILL_AXES: Mapping[str | tuple[str, ...], Any] = {
+    "bm": (64, 128),
+    "tile": 64,
+    "maxnreg": (None, 128, 168, 255),
+    "ctas": Refine((1, 2, 4), coarse=lambda _t, s, _v: 2 if s[0] == 128 else 1),
+}
+_PREFILL_DERIVE: Mapping[str, Any] = {
+    "warps": lambda _t, s, f: 4 if (s[0] == 128 and f["bm"] == 64) else 8
+}
 
 
 FROZEN = register_stage(
     StageDefinition(
         stage_id="trellis_kv.frozen",
         backends=("cuda",),
-        description="Tune NVIDIA frozen.rules across 2k/8k/32k with bpw=6 windowed spill checks.",
+        description="Tune NVIDIA frozen.rules across 2k/8k/32k x bpw=(4,6) with bpw=6 spills.",
         tuning=nv_tuning,
         rules_field="frozen",
         shapes=tuple((d, m) for d in (128, 256) for m in (1, 8, 16, 32, 64, 128, 256, 512)),
@@ -122,41 +117,38 @@ FROZEN = register_stage(
                 when=Guard("decode kernel targets small M (<=32)", lambda _t, s: s[1] <= 32),
                 axes={
                     "bm": 16,
-                    "warps": 2,
-                    "tile": lambda _t, s: (64 if s[0] == 128 else 32,),
+                    "warps": (2, 4),
+                    "maxnreg": (128, 168, 255),
+                    "pdl": lambda t, _s: (False, True) if t.is_sm12x else (False,),
                     "ctas": Refine((4, 6, 8), coarse=lambda t, _s, _v: 6 if t.is_sm12x else 4),
-                    ("maxnreg", "pdl"): lambda t, _s: (
-                        ((168, True),) if t.is_sm12x else ((255, False),)
-                    ),
                 },
+                derive={"tile": lambda _t, s, f: 32 if s[0] == 256 else f["warps"] * 32},
             ),
             CandidateFamily(
                 nv_tuning.PrefillM1Config,
-                axes={
-                    ("bm", "warps", "maxnreg"): lambda _t, s: (
-                        ((64, 4, 255), (128, 8, None))
-                        if s[0] == 128
-                        else ((64, 8, None), (128, 8, None))
-                    ),
-                    "tile": 64,
-                    "ctas": Refine((1, 2, 4), coarse=lambda _t, s, _v: 2 if s[0] == 128 else 1),
-                },
+                when=Guard("prefill kernel targets M >= 16", lambda _t, s: s[1] >= 16),
+                axes=_PREFILL_AXES,
+                derive=_PREFILL_DERIVE,
             ),
             CandidateFamily(
                 nv_tuning.PrefillM1WSConfig,
-                when=Guard("warp-specialized TMA prefill requires SM12x", lambda t, _s: t.is_sm12x),
-                axes={
-                    ("bm", "warps", "maxnreg"): lambda _t, s: (
-                        ((64, 4, 128), (128, 8, None))
-                        if s[0] == 128
-                        else ((64, 8, None), (128, 8, None))
-                    ),
-                    "tile": 64,
-                    "ctas": Refine((1, 2, 4), coarse=lambda _t, s, _v: 2 if s[0] == 128 else 1),
-                },
+                when=Guard(
+                    "warp-specialized TMA prefill requires SM12x and M >= 16",
+                    lambda t, s: t.is_sm12x and s[1] >= 16,
+                ),
+                axes=_PREFILL_AXES,
+                derive=_PREFILL_DERIVE,
             ),
         ),
-        spill_key=lambda s, c: (s[0], c),
+        spill_key=lambda s, c: (
+            s[0],
+            type(c),
+            c.bm,
+            c.warps,
+            c.tile,
+            c.maxnreg,
+            getattr(c, "pdl", False),
+        ),
         prod_cfg=lambda arch, s: nv_tuning.match_rule(arch.frozen.rules, head_dim=s[0], m=s[1]),
         prepare=_prepare_frozen,
     )
@@ -174,10 +166,9 @@ def _prepare_tail(
     prod = nv_tuning.resolve_arch_tuning(target)
     return prepare_tail_stage(
         dev,
-        make_be=lambda d, cfg: nv_backend.make_backend(
-            replace(
-                prod,
-                tail=replace(prod.tail, fused_max_cap=0, rules=(Rule(d=d, cfg=cfg),)),
+        make_be=cache(
+            lambda d, cfg: nv_backend.make_backend(
+                replace(prod, tail=replace(prod.tail, fused_max_cap=0, rules=(Rule(d=d, cfg=cfg),)))
             )
         ),
     )
@@ -187,7 +178,7 @@ TAIL = register_stage(
     StageDefinition(
         stage_id="trellis_kv.tail",
         backends=("cuda",),
-        description="Tune NVIDIA tail.rules with worst-case 3-regime sparse+window spill checks.",
+        description="Tune NVIDIA tail.rules across tail_len=64/256 with 3-regime spill checks.",
         tuning=nv_tuning,
         rules_field="tail",
         shapes=TAIL_SHAPES,
@@ -224,7 +215,7 @@ REDUCE = register_stage(
     StageDefinition(
         stage_id="trellis_kv.reduce",
         backends=("cuda",),
-        description="Tune NVIDIA reduce.rules (BLOCK_S, warps) across split_k=4..32 (D=128/256).",
+        description="Tune NVIDIA reduce.rules across decode+prefill and D=128/256 with spills.",
         tuning=nv_tuning,
         rules_field="reduce",
         shapes=REDUCE_SHAPES,
@@ -234,6 +225,7 @@ REDUCE = register_stage(
                 axes={"block_s": (4, 8, 16, 32), "warps": (1, 2, 4, 8)},
             ),
         ),
+        spill_key=lambda _s, c: c,
         prod_cfg=lambda arch, sk: nv_tuning.match_split_k_rule(
             arch.reduce.rules, has_frozen=True, split_k=sk
         ),
@@ -250,12 +242,12 @@ REDUCE = register_stage(
 
 def _validate_sparse_cand(
     _target: AcceleratorTarget,
-    _shape: tuple[int, int, int, int],
+    shape: tuple[bool, int, int, int, int],
     cfg: SparseUnionConfig,
 ) -> None:
     validate_sparse_union_tuning(
         nv_tuning.SparseUnionTuning(
-            max_warps=16, rules=(nv_tuning.SparseUnionRule(per_query=True, cfg=cfg),)
+            max_warps=16, rules=(nv_tuning.SparseUnionRule(per_query=shape[0], cfg=cfg),)
         ),
         allowed_bms=(64, 128),
         max_hash_ucap=_HASH_UCAP,
@@ -265,17 +257,19 @@ def _validate_sparse_cand(
 
 def _prepare_sparse_union(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, int, int, int], SparseUnionConfig]:
+) -> StageHarness[tuple[bool, int, int, int, int], SparseUnionConfig]:
     prod = nv_tuning.resolve_arch_tuning(target)
     return prepare_sparse_union_stage(
         dev,
-        make_be=lambda cfg: nv_backend.make_backend(
-            replace(
-                prod,
-                sparse_union=replace(
-                    prod.sparse_union,
-                    rules=(nv_tuning.SparseUnionRule(per_query=True, cfg=cfg),),
-                ),
+        make_be=cache(
+            lambda pq, cfg: nv_backend.make_backend(
+                replace(
+                    prod,
+                    sparse_union=replace(
+                        prod.sparse_union,
+                        rules=(nv_tuning.SparseUnionRule(per_query=pq, cfg=cfg),),
+                    ),
+                )
             )
         ),
     )
@@ -285,7 +279,7 @@ SPARSE_UNION = register_stage(
     StageDefinition(
         stage_id="trellis_kv.sparse_union",
         backends=("cuda",),
-        description="Tune NVIDIA per-query sparse_union across low- and moderate-drift regimes.",
+        description="Tune NVIDIA per-query and shared sparse_union across gqa=4/8/16.",
         tuning=nv_tuning,
         rules_field=None,
         shapes=SPARSE_UNION_SHAPES,
@@ -294,9 +288,11 @@ SPARSE_UNION = register_stage(
             CandidateFamily(
                 nv_tuning.SparseUnionHashConfig,
                 when=Guard(
-                    "requires >=2x block budget within NVIDIA hash u_cap (5120) "
+                    "per-query hash requires >=2x block budget within NVIDIA u_cap (5120) "
                     "and >=2 grouped queries",
-                    lambda _t, s: s[3] * 2 <= _HASH_UCAP and min(32, 128 // s[1], s[2]) >= 2,
+                    lambda _t, s: (
+                        s[0] and s[4] * 2 <= _HASH_UCAP and min(32, 128 // s[2], s[3]) >= 2
+                    ),
                 ),
                 axes={
                     "bm": (64, 128),
@@ -304,7 +300,7 @@ SPARSE_UNION = register_stage(
                     "max_ucap": _HASH_UCAP,
                     "max_ratio": Refine(
                         lambda _t, s: tuple(
-                            r for r in (2, 3, 4, 5, 6, 8) if r * s[3] <= _HASH_UCAP
+                            r for r in (2, 3, 4, 5, 6, 8) if r * s[4] <= _HASH_UCAP
                         ),
                         coarse=lambda _t, _s, vals: vals[-1],
                     ),
@@ -314,9 +310,11 @@ SPARSE_UNION = register_stage(
             CandidateFamily(
                 nv_tuning.SparseUnionBitonicConfig,
                 when=Guard(
-                    "requires >=2x block budget within bitonic pad cap (4096 SM80 / 8192 other) "
-                    "and >=2 grouped queries",
-                    lambda t, s: s[3] * 2 <= _bitonic_pad(t) and min(16, 64 // s[1], s[2]) >= 2,
+                    "per-query bitonic requires >=2x block budget within pad cap "
+                    "(4096 SM80 / 8192 other) and >=2 grouped queries",
+                    lambda t, s: (
+                        s[0] and s[4] * 2 <= _bitonic_pad(t) and min(16, 64 // s[2], s[3]) >= 2
+                    ),
                 ),
                 axes={
                     "bm": 64,
@@ -324,6 +322,15 @@ SPARSE_UNION = register_stage(
                     "max_ratio": 2,
                     "max_pad": lambda t, _s: (_bitonic_pad(t),),
                 },
+            ),
+            CandidateFamily(
+                nv_tuning.SparseUnionSharedConfig,
+                when=Guard(
+                    "shared-mask union applies when per_query=False with >=2 grouped queries",
+                    lambda _t, s: (not s[0]) and min(32, 128 // s[2], s[3]) >= 2,
+                ),
+                axes={"bm": (64, 128), "max_gq": (16, 32)},
+                where=(SPARSE_UNION_MIN_GROUP_GUARD,),
             ),
         ),
         prod_cfg=match_sparse_union_prod,
@@ -334,7 +341,7 @@ SPARSE_UNION = register_stage(
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA Viterbi KV encoder (report-only across SMEM 1-pair & 4-pair throughput tiers)
+# NVIDIA Viterbi KV encoder (report-only across SMEM, 1-pair small/med, & 4-pair tiers)
 # ---------------------------------------------------------------------------
 
 
@@ -345,6 +352,15 @@ def _encoder_prod_cfg(
     if tier == "smem":
         return nv_tuning.match_encoder_rule(
             arch.encoder, bpw=bpw, head_dim=d, total_pairs=128, num_sms=170
+        )
+    if tier == "small_1pair":
+        pps = 4 if bpw == 2 else 7
+        return nv_tuning.match_encoder_rule(
+            arch.encoder, bpw=bpw, head_dim=256, total_pairs=pps * 170, num_sms=170
+        )
+    if tier == "medium_1pair":
+        return nv_tuning.match_encoder_rule(
+            arch.encoder, bpw=bpw, head_dim=256, total_pairs=30 * 170, num_sms=170
         )
     return nv_tuning.match_throughput_encoder(arch.encoder, bpw=bpw)
 
@@ -361,6 +377,12 @@ def _validate_encoder_cand(
             nv_tuning.EncoderRule(bpw=bpw, d=d, max_pps=cfg.ctas, cfg=cfg),
             *base.encoder.rules,
         )
+    elif tier in ("small_1pair", "medium_1pair"):
+        max_pps = 8 if tier == "small_1pair" else 50
+        rules = (
+            nv_tuning.EncoderRule(bpw=bpw, max_pps=max_pps, cfg=cfg),
+            *base.encoder.rules,
+        )
     else:
         rules = tuple(
             replace(r, cfg=cfg) if (r.bpw == bpw and r.d is None and r.max_pps is None) else r
@@ -375,7 +397,18 @@ def _prepare_encoder(
 ) -> StageHarness[tuple[str, int, int], nv_tuning.EncoderConfig]:
     prod = nv_tuning.resolve_arch_tuning(target)
     sms = max(1, device_sm_count(dev))
-    tp_pages = max(64, (100 * sms + 127) // 128)
+
+    def _pages_for_pps(pps: int, floor: int) -> int:
+        return max(floor, (pps * sms + 127) // 128)
+
+    @cache
+    def make_be(bpw: int, cfg: nv_tuning.EncoderConfig) -> nv_backend.NvidiaBackend:
+        return nv_backend.make_backend(
+            replace(
+                prod,
+                encoder=replace(prod.encoder, rules=(nv_tuning.EncoderRule(bpw=bpw, cfg=cfg),)),
+            )
+        )
 
     def _runner(
         num_pages: int, d: int, bpw: int
@@ -389,12 +422,6 @@ def _prepare_encoder(
         )
 
         def _run(cfg: nv_tuning.EncoderConfig) -> torch.Tensor:
-            be = nv_backend.make_backend(
-                replace(
-                    prod,
-                    encoder=replace(prod.encoder, rules=(nv_tuning.EncoderRule(bpw=bpw, cfg=cfg),)),
-                )
-            )
             freeze_trellis_kv_pages_dispatch(
                 k,
                 v,
@@ -405,24 +432,32 @@ def _prepare_encoder(
                 pool.value_scale,
                 key_bpw=bpw,
                 value_bpw=bpw,
-                backend=be,
+                backend=make_be(bpw, cfg),
             )
             return pool.key_bitstreams
 
         return _run
 
+    @cache
+    def _spill_runner(d: int, bpw: int) -> Callable[[nv_tuning.EncoderConfig], torch.Tensor]:
+        return _runner(1, d, bpw)
+
     def runners(
         shape: tuple[str, int, int],
     ) -> list[Callable[[nv_tuning.EncoderConfig], torch.Tensor]]:
         tier, bpw, d = shape
-        return (
-            [_runner(1, d, bpw)]
-            if tier == "smem"
-            else [_runner(tp_pages, hd, bpw) for hd in (128, 256)]
-        )
+        if tier == "smem":
+            return [_runner(1, d, bpw)]
+        if tier == "small_1pair":
+            pages = _pages_for_pps(4 if bpw == 2 else 7, 4)
+        elif tier == "medium_1pair":
+            pages = _pages_for_pps(30, 16)
+        else:
+            pages = _pages_for_pps(100, 64)
+        return [_runner(pages, hd, bpw) for hd in (128, 256)]
 
     def spills(shape: tuple[str, int, int], cfg: nv_tuning.EncoderConfig) -> int:
-        run = _runner(1, shape[2], shape[1])
+        run = _spill_runner(shape[2], shape[1])
         return triton_spills(nv_kernels._v1_viterbi_encode_paged_nvidia_kernel, lambda: run(cfg))
 
     return StageHarness(
@@ -436,7 +471,7 @@ ENCODER = register_stage(
     StageDefinition(
         stage_id="trellis_kv.encoder",
         backends=("cuda",),
-        description="Tune NVIDIA Viterbi encoder SMEM 1-pair and 4-pair throughput tiers.",
+        description="Tune NVIDIA Viterbi encoder SMEM, 1-pair small/med, and 4-pair tiers.",
         tuning=nv_tuning,
         rules_field=None,
         shapes=_ENCODER_SHAPES,
@@ -462,9 +497,27 @@ ENCODER = register_stage(
             ),
             CandidateFamily(
                 nv_tuning.EncoderConfig,
+                name="EncoderConfig[1pair]",
+                when=Guard(
+                    "1-pair non-SMEM small/medium batch tiers",
+                    lambda _t, s: s[0] in ("small_1pair", "medium_1pair"),
+                ),
+                axes={
+                    "pairs": 1,
+                    "smem_bp": False,
+                    "thr": (32, 64, 128),
+                    "grps": (1, 2, 4),
+                    "dbuf": (False, True),
+                    "ctas": Refine((6, 8, 10, 12), coarse=8),
+                },
+                derive={"st": lambda _t, s, f: (1 << (11 - s[1])) // f["thr"]},
+            ),
+            CandidateFamily(
+                nv_tuning.EncoderConfig,
                 name="EncoderConfig[throughput]",
                 when=Guard(
-                    "4-pair large-batch throughput tier", lambda _t, s: s[0] == "throughput"
+                    "4-pair kernel competes on medium_1pair and throughput tiers",
+                    lambda _t, s: s[0] in ("medium_1pair", "throughput"),
                 ),
                 axes={
                     "pairs": 4,
@@ -477,7 +530,16 @@ ENCODER = register_stage(
                 derive={"st": lambda _t, s, f: (1 << (11 - s[1])) // f["thr"]},
             ),
         ),
-        spill_key=lambda s, c: (s[1], s[2], c),
+        spill_key=lambda s, c: (
+            s[1],
+            s[2],
+            c.thr,
+            c.st,
+            c.grps,
+            c.pairs,
+            c.smem_bp,
+            c.dbuf,
+        ),
         prod_cfg=_encoder_prod_cfg,
         validate_candidate=_validate_encoder_cand,
         prepare=_prepare_encoder,

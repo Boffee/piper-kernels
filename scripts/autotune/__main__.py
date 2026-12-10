@@ -12,23 +12,29 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
 import torch
+from triton import knobs
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._io import to_json_data
 from .engine import (
+    PrecompilePool,
     StageDefinition,
     TournamentConfig,
+    default_compile_workers,
     describe_stage_space,
     discover_plugins,
+    ephemeral_triton_cache,
     format_report,
     make_provenance,
     match_stage_selectors,
@@ -119,8 +125,7 @@ def _print_describe(selectors: Sequence[str], *, arch: str | None, run_all: bool
         sys.stdout.write(describe_stage_space(defn, target) + "\n")
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    """Run the universal offline autotuner CLI."""
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m scripts.autotune")
     parser.add_argument("selectors", nargs="*", help="Op or stage names (e.g. trellis_kv.tail).")
     parser.add_argument("--list", action="store_true", help="List registered stages and exit.")
@@ -141,12 +146,33 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--require-zero-spill", action="store_true", help="Drop spilling candidates."
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="CPU workers for parallel Triton pre-compile (default: auto, 1 to disable).",
+    )
+    parser.add_argument(
+        "--exhaustive-coarse",
+        action="store_true",
+        help="Benchmark all workload runners during coarse screening instead of anchor-only.",
+    )
+    parser.add_argument(
+        "--persist-cache",
+        action="store_true",
+        help="Keep compiled kernels in persistent TRITON_CACHE_DIR instead of a tmpfs/temp dir.",
+    )
+    parser.add_argument(
         "--json",
         type=Path,
         default=None,
         help="Optional path to save a provenance-tagged JSON summary of this run.",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Run the universal offline autotuner CLI."""
+    args = _build_parser().parse_args(argv)
     if args.list:
         _print_list()
         return
@@ -160,7 +186,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             "No CUDA/ROCm GPU detected. Use --list or --describe to inspect registered stages."
         )
     dev, target, gpu_name = active
-    opts = TournamentConfig(require_zero_spill=args.require_zero_spill)
+    workers = default_compile_workers() if args.workers is None else max(1, args.workers)
+    opts = TournamentConfig(
+        require_zero_spill=args.require_zero_spill,
+        coarse_anchor_only=not args.exhaustive_coarse,
+        compile_workers=workers,
+    )
     try:
         stages = select_stages(args.selectors, target=target, run_all=args.all)
     except ValueError as exc:
@@ -168,17 +199,30 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not stages:
         raise SystemExit(f"No stages matched {args.selectors!r} on {target.backend}.")
 
-    sys.stdout.write(
-        f"Autotuning {[s.stage_id for s in stages]} on {gpu_name} "
-        f"({target.backend}:{target.architecture}, zero_spill={opts.require_zero_spill}, "
-        f"write={args.write})\n\n"
+    use_ephemeral = not args.persist_cache and not os.environ.get("TRITON_CACHE_DIR")
+    cache_ctx = (
+        ephemeral_triton_cache(store_binary_only=(target.backend == "cuda"))
+        if use_ephemeral
+        else nullcontext(Path(str(knobs.cache.dir)))
     )
+
     t0 = time.perf_counter()
     prov = make_provenance(gpu_name=gpu_name, target=target)
     json_stages: list[dict[str, Any]] = []
-    with torch.inference_mode():
+    with (
+        torch.inference_mode(),
+        cache_ctx as cache_dir,
+        PrecompilePool(max_workers=workers) as compile_pool,
+    ):
+        cache_tag = "ephemeral" if use_ephemeral else "persistent"
+        sys.stdout.write(
+            f"Autotuning {[s.stage_id for s in stages]} on {gpu_name} "
+            f"({target.backend}:{target.architecture}, zero_spill={opts.require_zero_spill}, "
+            f"workers={workers}, anchor_coarse={opts.coarse_anchor_only}, "
+            f"cache={cache_tag}:{cache_dir}, write={args.write})\n\n"
+        )
         for defn in stages:
-            report = run_stage(defn, dev, target, opts)
+            report = run_stage(defn, dev, target, opts, compile_pool=compile_pool)
             sys.stdout.write(format_report(report) + "\n")
             rules: tuple[Any, ...] | None = None
             tag_types = getattr(defn.tuning, "TAG_TYPES", MappingProxyType({}))

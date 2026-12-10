@@ -23,14 +23,16 @@ _COMPACT_RULE_LIMIT = 160
 class TournamentConfig:
     """Timing and pruning controls for the coarse-to-fine GPU tournament."""
 
-    coarse_warmup_ms: int = 5
-    coarse_rep_ms: int = 15
-    fine_warmup_ms: int = 20
-    fine_rep_ms: int = 80
+    coarse_warmup_ms: int = 2
+    coarse_rep_ms: int = 5
+    fine_warmup_ms: int = 5
+    fine_rep_ms: int = 20
     top_k: int = 3
     coarse_margin: float = 1.15
     stability_pct: float = 0.02
     require_zero_spill: bool = False
+    coarse_anchor_only: bool = True
+    compile_workers: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,10 +58,11 @@ class StageReport[ShapeT, CfgT]:
     prep_s: float
     coarse_s: float
     fine_s: float
+    precompile_s: float = 0.0
 
     @property
     def total_s(self) -> float:
-        return self.prep_s + self.coarse_s + self.fine_s
+        return self.precompile_s + self.prep_s + self.coarse_s + self.fine_s
 
 
 def to_json_data(
@@ -255,6 +258,7 @@ def report_to_dict(
         "name": report.name,
         "timing_s": {
             "total": round(report.total_s, 3),
+            "precompile": round(report.precompile_s, 3),
             "prep": round(report.prep_s, 3),
             "coarse": round(report.coarse_s, 3),
             "fine": round(report.fine_s, 3),
