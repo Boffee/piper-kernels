@@ -20,7 +20,7 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
 
-from ._pool import (
+from .contracts import (
     TRELLIS_KV_CODE_HASH_MULTIPLIER,
     TRELLIS_KV_CODE_OFFSET,
     TRELLIS_KV_INV_CODE_SCALE,

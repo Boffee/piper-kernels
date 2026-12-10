@@ -1140,3 +1140,68 @@ def test_trellis_kv_amd_viterbi_encoder_gfx1200_smoke() -> None:
         "gfx1200", head_dim=256, bpw=4, page_tokens=4, fuse_kv=True
     )
     _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)
+
+
+def test_trellis_kv_amd_stage_config() -> None:
+    """Verify RDNA4 stage config owns fused-tail cap, last-CTA quant, LDS fences, and 0 PDL."""
+    stage_inputs_cls = _trellis_amd.attention.AttentionStageInputs
+    configure = _trellis_amd.attention._configure_rdna4_stages
+
+    m1_cfg = configure(
+        stage_inputs_cls(
+            has_frozen=True,
+            has_tail=True,
+            seq_q=1,
+            tail_cap=64,
+            total_tokens=1,
+            total_rows=16,
+            q_heads=16,
+            eff_split_k=32,
+            use_sparse_union=False,
+            needs_fallback=False,
+            use_fused_convrot=True,
+            needs_rot_buf=True,
+        )
+    )
+    assert m1_cfg.use_fused_small_tail is True
+    assert m1_cfg.use_last_cta_quant is True
+    assert m1_cfg.sparse_union_max_warps == 8
+    assert m1_cfg.run_pre_reduce is None
+    assert m1_cfg.prep_kwargs == {}
+    assert m1_cfg.frozen_launch_kwargs == {}
+    assert m1_cfg.tail_launch_kwargs == {}
+    assert m1_cfg.reduce_kwargs == {
+        "BLOCK_S": 32,
+        "num_warps": 8,
+        "ACCEL_BACKEND": "hip",
+        "RECIP_SCALE": True,
+        **amd_compiler_workarounds.lds_only_fence_options(True),
+    }
+    assert m1_cfg.quant_stride64_kwargs == {
+        "ACCEL_BACKEND": "hip",
+        "RECIP_SCALE": True,
+        **amd_compiler_workarounds.lds_only_fence_options(True),
+    }
+    assert m1_cfg.quant_groups_kwargs == {"ACCEL_BACKEND": "hip", "RECIP_SCALE": True}
+
+    # seq_q > 1 caps fused tail at 16, and total_tokens > 16 switches to parallel quant.
+    batch_cfg = configure(
+        stage_inputs_cls(
+            has_frozen=True,
+            has_tail=True,
+            seq_q=4,
+            tail_cap=32,
+            total_tokens=32,
+            total_rows=512,
+            q_heads=16,
+            eff_split_k=4,
+            use_sparse_union=False,
+            needs_fallback=False,
+            use_fused_convrot=True,
+            needs_rot_buf=True,
+        )
+    )
+    assert batch_cfg.use_fused_small_tail is False
+    assert batch_cfg.use_last_cta_quant is False
+    assert batch_cfg.reduce_kwargs["BLOCK_S"] == 4
+    assert batch_cfg.reduce_kwargs["num_warps"] == 1

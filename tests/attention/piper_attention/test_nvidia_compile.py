@@ -1394,3 +1394,141 @@ def test_trellis_kv_nvidia_d256_qwen4_prefill_zero_spills(architecture: int, bpw
         assert compiled.asm["cubin"]
         assert spills == 0
         assert compiled.metadata.shared <= 99 * 1024
+
+
+def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
+    """Verify NVIDIA SM8x/SM12x stage config owns PDL wiring, 2-stage reduce, and fused-tail cap."""
+    stage_inputs_cls = _trellis_nvidia.attention.AttentionStageInputs
+    configure = _trellis_nvidia.attention._configure_nvidia_stages
+
+    # SM12x MODE 0 decode with fused small tail: prep -> frozen -> reduce PDL chain, no stage-1.
+    sm12_fused = configure(
+        stage_inputs_cls(
+            has_frozen=True,
+            has_tail=True,
+            seq_q=1,
+            tail_cap=16,
+            total_tokens=1,
+            total_rows=16,
+            q_heads=16,
+            eff_split_k=32,
+            use_sparse_union=False,
+            needs_fallback=False,
+            use_fused_convrot=True,
+            needs_rot_buf=True,
+        ),
+        supports_pdl=True,
+        supports_decode_pdl=True,
+        reduce_stage1_max_rows=85,
+    )
+    assert sm12_fused.use_fused_small_tail is True
+    assert sm12_fused.use_last_cta_quant is False
+    assert sm12_fused.sparse_union_max_warps == 16
+    assert sm12_fused.run_pre_reduce is None
+    assert sm12_fused.prep_kwargs == {"PDL_LAUNCH_DEPENDENTS": True, "PDL_MAX_GRID_X": 256}
+    assert sm12_fused.frozen_launch_kwargs == {
+        "PDL_WAIT": True,
+        "PDL_LAUNCH_DEPENDENTS": True,
+        "launch_pdl": True,
+    }
+    assert sm12_fused.tail_launch_kwargs == {"launch_pdl": True}
+    assert sm12_fused.reduce_kwargs == {
+        "BLOCK_S": 32,
+        "num_warps": 4,
+        "ACCEL_BACKEND": "cuda",
+        "RECIP_SCALE": False,
+        "PDL_WAIT": True,
+        "launch_pdl": True,
+        "PDL_LAUNCH_DEPENDENTS": True,
+        "PDL_MAX_GRID_X": 128,
+    }
+    assert sm12_fused.quant_stride64_kwargs["PDL_WAIT"] is True
+    assert sm12_fused.quant_stride64_kwargs["launch_pdl"] is True
+    assert sm12_fused.quant_groups_kwargs["PDL_MAX_GRID_X"] == 128
+
+    # SM12x MODE 0 with eff_split_k > 64 and low row count activates 2-stage reduce.
+    sm12_stage1 = configure(
+        stage_inputs_cls(
+            has_frozen=True,
+            has_tail=True,
+            seq_q=1,
+            tail_cap=32,
+            total_tokens=1,
+            total_rows=16,
+            q_heads=16,
+            eff_split_k=128,
+            use_sparse_union=False,
+            needs_fallback=False,
+            use_fused_convrot=False,
+            needs_rot_buf=False,
+        ),
+        supports_pdl=True,
+        supports_decode_pdl=True,
+        reduce_stage1_max_rows=85,
+    )
+    assert sm12_stage1.use_fused_small_tail is False
+    assert sm12_stage1.run_pre_reduce is not None
+    # eff_split_k=128 -> 4 chunks of 32 -> final reduce uses BLOCK_S=4, num_warps=1, PDL_WAIT=True.
+    assert sm12_stage1.reduce_kwargs == {
+        "BLOCK_S": 4,
+        "num_warps": 1,
+        "ACCEL_BACKEND": "cuda",
+        "RECIP_SCALE": False,
+        "PDL_WAIT": True,
+        "launch_pdl": True,
+    }
+
+    # SM8x disables all PDL kwargs while keeping stage-1 reduce active.
+    sm8_stage1 = configure(
+        stage_inputs_cls(
+            has_frozen=True,
+            has_tail=False,
+            seq_q=1,
+            tail_cap=0,
+            total_tokens=1,
+            total_rows=16,
+            q_heads=16,
+            eff_split_k=128,
+            use_sparse_union=False,
+            needs_fallback=False,
+            use_fused_convrot=True,
+            needs_rot_buf=True,
+        ),
+        supports_pdl=False,
+        supports_decode_pdl=False,
+        reduce_stage1_max_rows=40,
+    )
+    assert sm8_stage1.run_pre_reduce is not None
+    assert sm8_stage1.prep_kwargs == {}
+    assert sm8_stage1.frozen_launch_kwargs == {}
+    assert sm8_stage1.tail_launch_kwargs == {}
+    assert "PDL_WAIT" not in sm8_stage1.reduce_kwargs
+    assert "launch_pdl" not in sm8_stage1.quant_groups_kwargs
+
+    # Live-tail-only ConvRot on SM12x disables decode PDL wait but keeps epilogue PDL launch.
+    sm12_tail_only = configure(
+        stage_inputs_cls(
+            has_frozen=False,
+            has_tail=True,
+            seq_q=1,
+            tail_cap=16,
+            total_tokens=1,
+            total_rows=16,
+            q_heads=16,
+            eff_split_k=1,
+            use_sparse_union=False,
+            needs_fallback=False,
+            use_fused_convrot=True,
+            needs_rot_buf=True,
+        ),
+        supports_pdl=True,
+        supports_decode_pdl=True,
+        reduce_stage1_max_rows=85,
+    )
+    assert sm12_tail_only.prep_kwargs == {}
+    assert sm12_tail_only.frozen_launch_kwargs == {}
+    assert sm12_tail_only.tail_launch_kwargs == {}
+    assert sm12_tail_only.run_pre_reduce is None
+    assert "PDL_WAIT" not in sm12_tail_only.reduce_kwargs
+    assert sm12_tail_only.reduce_kwargs["PDL_LAUNCH_DEPENDENTS"] is True
+    assert sm12_tail_only.quant_groups_kwargs["launch_pdl"] is True

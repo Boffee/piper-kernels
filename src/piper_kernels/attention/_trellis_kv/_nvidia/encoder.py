@@ -946,7 +946,7 @@ def _launch_fused_nvidia_viterbi(
 
 
 def plan_encoder_nvidia(device: torch.device, bpw: int) -> EncoderPlan:
-    """Build the NVIDIA SM8x/SM12x fused encoder plan for ``freeze_trellis_kv_pages_driver``."""
+    """Build the NVIDIA SM8x/SM12x fused encoder plan for ``freeze_trellis_kv_pages_dispatch``."""
     target = AcceleratorTarget.from_device(device)
     schedule = select_encoder_schedule(target, bpw=bpw)
     return EncoderPlan(

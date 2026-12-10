@@ -10,15 +10,19 @@ Module map:
 - ``prefill_kernel.py``: MODE 1 (cooperative prefill / MTP) Gluon attention kernel.
 - ``prefill_ws_kernel.py``: SM12x warp-specialized ping-pong MODE 1 Gluon attention kernel.
 - ``sparse_union.py``: SM80+ lock-free SMEM hash-table sparse block union Gluon kernel.
-- ``attention.py``: NVIDIA attention plan builder and frozen-kernel launch hook.
+- ``attention.py``: NVIDIA attention plan builder, stage configuration, and stage-1 reduce.
+- ``backend.py``: single NVIDIA front door imported by shared ``dispatch.py``.
 """
 
-from . import attention, encoder, policy, sparse_union
+from . import attention, backend, encoder, policy, sparse_union
 from .attention import plan_attention_nvidia
+from .backend import BACKEND
 from .encoder import plan_encoder_nvidia
 
 __all__ = [
+    "BACKEND",
     "attention",
+    "backend",
     "encoder",
     "plan_attention_nvidia",
     "plan_encoder_nvidia",
