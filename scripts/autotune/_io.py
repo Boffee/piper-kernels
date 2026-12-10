@@ -1,15 +1,65 @@
-"""Offline JSON serialization, compact table formatting, and stage-update writer for autotuning."""
+"""Offline JSON serialization, compact table formatting, and run-artifact writers for autotuning."""
 
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import MISSING, fields, is_dataclass
+from dataclasses import MISSING, dataclass, field, fields, is_dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+import torch
+import triton
+
+from piper_kernels._triton.targets import AcceleratorTarget
+
+_EMPTY_COUNTS: Mapping[str, int] = MappingProxyType({})
 _COMPACT_RULE_LIMIT = 160
+
+
+@dataclass(frozen=True, slots=True)
+class TournamentConfig:
+    """Timing and pruning controls for the coarse-to-fine GPU tournament."""
+
+    coarse_warmup_ms: int = 5
+    coarse_rep_ms: int = 15
+    fine_warmup_ms: int = 20
+    fine_rep_ms: int = 80
+    top_k: int = 3
+    coarse_margin: float = 1.15
+    stability_pct: float = 0.02
+    require_zero_spill: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ShapeResult[ShapeT, CfgT]:
+    """Winning config, latency comparison, spill count, and rejection summary for one shape."""
+
+    shape: ShapeT
+    winner: CfgT
+    winner_ms: float
+    winner_spills: int | None
+    prod_cfg: CfgT | None
+    prod_ms: float | None
+    evaluated: int
+    rejected: Mapping[str, int] = field(default=_EMPTY_COUNTS)
+
+
+@dataclass(frozen=True, slots=True)
+class StageReport[ShapeT, CfgT]:
+    """Complete sweep results and wall-clock breakdown for one operator stage."""
+
+    name: str
+    results: tuple[ShapeResult[ShapeT, CfgT], ...]
+    prep_s: float
+    coarse_s: float
+    fine_s: float
+
+    @property
+    def total_s(self) -> float:
+        return self.prep_s + self.coarse_s + self.fine_s
 
 
 def to_json_data(
@@ -150,3 +200,102 @@ def write_tuning_stage(
         return False
     source.write_text(updated, encoding="utf-8")
     return True
+
+
+def format_dataclass_literal(value: object) -> str:
+    """Format a dataclass literal omitting fields equal to their default value."""
+    if not is_dataclass(value) or isinstance(value, type):
+        return repr(value)
+    parts = [
+        f"{f.name}={format_dataclass_literal(getattr(value, f.name))}"
+        for f in fields(value)
+        if f.repr and not (f.default is not MISSING and getattr(value, f.name) == f.default)
+    ]
+    return f"{type(value).__name__}({', '.join(parts)})"
+
+
+def _git_sha(cwd: Path) -> str | None:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip() or None
+    except OSError, subprocess.SubprocessError:
+        return None
+
+
+def make_provenance(*, gpu_name: str, target: AcceleratorTarget) -> dict[str, Any]:
+    """Build a compact provenance stamp recording hardware, runtime versions, and git SHA."""
+    prov: dict[str, Any] = {
+        "source": "autotuned",
+        "gpu": gpu_name,
+        "arch": target.architecture,
+        "torch": torch.__version__,
+        "triton": triton.__version__,
+    }
+    if sha := _git_sha(Path(__file__).resolve().parents[2]):
+        prov["git"] = sha
+    return prov
+
+
+def report_to_dict(
+    report: StageReport[Any, Any],
+    *,
+    stage_id: str,
+    rules: Sequence[object] | None = None,
+    tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
+) -> dict[str, Any]:
+    """Serialize one stage report into a JSON-friendly provenance dictionary."""
+    return {
+        "stage_id": stage_id,
+        "name": report.name,
+        "timing_s": {
+            "total": round(report.total_s, 3),
+            "prep": round(report.prep_s, 3),
+            "coarse": round(report.coarse_s, 3),
+            "fine": round(report.fine_s, 3),
+        },
+        "results": [
+            {
+                "shape": list(r.shape) if isinstance(r.shape, tuple) else r.shape,
+                "winner": format_dataclass_literal(r.winner),
+                "winner_us": round(r.winner_ms * 1000, 3),
+                "winner_spills": r.winner_spills,
+                "prod": None if r.prod_cfg is None else format_dataclass_literal(r.prod_cfg),
+                "prod_us": None if r.prod_ms is None else round(r.prod_ms * 1000, 3),
+                "evaluated": r.evaluated,
+                "rejected": dict(r.rejected),
+            }
+            for r in report.results
+        ],
+        "rules": None if rules is None else [to_json_data(r, tag_types=tag_types) for r in rules],
+    }
+
+
+def write_json_run(
+    path: Path,
+    *,
+    target: AcceleratorTarget,
+    gpu_name: str,
+    opts: TournamentConfig,
+    stages: Sequence[Mapping[str, Any]],
+) -> None:
+    """Write a provenance-tagged JSON summary of an offline autotuning run."""
+    payload = {
+        "environment": {
+            "gpu_name": gpu_name,
+            "backend": target.backend,
+            "architecture": target.architecture,
+            "torch_version": torch.__version__,
+            "triton_version": triton.__version__,
+            "git_sha": _git_sha(Path(__file__).resolve().parents[2]),
+        },
+        "config": {f.name: getattr(opts, f.name) for f in fields(opts)},
+        "stages": list(stages),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

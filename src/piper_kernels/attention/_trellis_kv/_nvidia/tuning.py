@@ -251,9 +251,7 @@ def match_reduce_rule(
 def _validate_encoder_config(cfg: EncoderConfig, bpw: int) -> EncoderConfig:
     cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
     if cfg.thr * cfg.st != cap:
-        raise AssertionError(
-            f"Encoder geometry mismatch for bpw={bpw}: {cfg.thr} * {cfg.st} != {cap}"
-        )
+        raise ValueError(f"Encoder geometry mismatch for bpw={bpw}: {cfg.thr} * {cfg.st} != {cap}")
     return cfg
 
 
@@ -328,12 +326,18 @@ def _validate_nvidia_encoder(enc: EncoderTuning, *, arch: str | None) -> None:
             raise ValueError(f"Unsupported encoder head_dim={rule.d}")
         cfg = _validate_encoder_config(rule.cfg, rule.bpw)
         threads = cfg.grps * cfg.thr
+        valid_st = (
+            ((4,) if rule.bpw <= 4 else (1, 2))
+            if cfg.pairs == 4
+            else ((1, 2, 4) if rule.bpw <= 4 else (1, 2))
+        )
         if (
             cfg.thr % 32 != 0
             or threads % 32 != 0
             or not 32 <= threads <= 128
             or cfg.grps < 1
             or (cfg.grps > 1 and cfg.thr != 32)
+            or cfg.st not in valid_st
             or cfg.ctas < 1
         ):
             raise ValueError(f"Invalid NVIDIA EncoderConfig for bpw={rule.bpw}: {cfg}")

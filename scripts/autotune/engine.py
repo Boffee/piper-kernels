@@ -1,17 +1,22 @@
-"""Op-agnostic offline GPU autotuner: tournament timing, spill probe, JSON writer, and registry."""
+"""Op-agnostic offline GPU autotuner: Model C two-phase stages, declarative spaces, JSON I/O.
+
+Model C separates every autotunable stage into two clean phases:
+1. ``StageDefinition`` (pure CPU — shapes, declarative ``space``, ``prod_cfg`` lookup, rules).
+   Because it never allocates GPU tensors, CPU CI exhaustively validates every search space
+   against ``validate_tuning`` across every supported GPU architecture.
+2. ``StageHarness`` (lazy GPU harness returned by ``prepare(dev, target)`` only during GPU runs).
+"""
 
 from __future__ import annotations
 
 import importlib
-import json
 import math
 import pkgutil
 import re
-import subprocess
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from dataclasses import MISSING, dataclass, field, fields, is_dataclass, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, ModuleType
 from typing import Any
@@ -24,11 +29,30 @@ from triton.runtime.errors import OutOfResources
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
-from ._io import to_json_data, write_tuning_stage
+from ._io import (
+    ShapeResult,
+    StageReport,
+    TournamentConfig,
+    format_dataclass_literal,
+    make_provenance,
+    report_to_dict,
+    write_json_run,
+    write_tuning_stage,
+)
+from ._space import (
+    CandidateFamily,
+    CandidateValidator,
+    FixedCandidate,
+    Guard,
+    Refine,
+    SpaceEntry,
+    expand_coarse_space,
+    expand_refine_space,
+    format_space_description,
+)
 
 type CandidateRunner[CfgT] = Callable[[CfgT], Any]
-type StageBuilder = Callable[[torch.device, AcceleratorTarget], StageSpec[Any, Any]]
-type RulesBuilder = Callable[[GridTuneReport[Any, Any]], tuple[Any, ...]]
+type RulesBuilder = Callable[[StageReport[Any, Any]], tuple[Any, ...]]
 
 _EMPTY_COUNTS: Mapping[str, int] = MappingProxyType({})
 _AMD_SPILL_PATTERNS = (
@@ -43,61 +67,55 @@ class UnsupportedCandidateError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
-class TournamentConfig:
-    """Timing and pruning controls for the coarse-to-fine GPU tournament."""
+class StageHarness[ShapeT, CfgT]:
+    """GPU benchmark harness created lazily by ``StageDefinition.prepare(dev, target)``."""
 
-    coarse_warmup_ms: int = 5
-    coarse_rep_ms: int = 15
-    fine_warmup_ms: int = 20
-    fine_rep_ms: int = 80
-    top_k: int = 3
-    coarse_margin: float = 1.15
-    stability_pct: float = 0.02
-    require_zero_spill: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class StageSpec[ShapeT, CfgT]:
-    """Minimal plugin contract: ``bind(shape)`` returns ``run(cfg)`` (or runners for geomean)."""
-
-    name: str
-    shapes: Sequence[ShapeT]
-    candidates: Callable[[ShapeT], Sequence[CfgT]]
-    bind: Callable[[ShapeT], CandidateRunner[CfgT] | Sequence[CandidateRunner[CfgT]]]
-    production_cfg: Callable[[ShapeT], CfgT] | None = None
-    refine: Callable[[ShapeT, Sequence[CfgT]], Sequence[CfgT]] | None = None
-    check: Callable[[torch.Tensor, torch.Tensor], bool] | None = None
+    runners: Callable[[ShapeT], CandidateRunner[CfgT] | Sequence[CandidateRunner[CfgT]]]
     spills: Callable[[ShapeT, CfgT], int | None] | None = None
+    check: Callable[[torch.Tensor, torch.Tensor], bool] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StageDefinition[ShapeT, CfgT]:
+    """Pure-CPU autotune stage contract paired with a lazy GPU ``prepare`` harness."""
+
+    stage_id: str
+    backends: tuple[str, ...]
+    description: str
+    shapes: Sequence[ShapeT] | Callable[[AcceleratorTarget], Sequence[ShapeT]]
+    space: tuple[SpaceEntry[Any], ...]
+    prepare: Callable[[torch.device, AcceleratorTarget], StageHarness[ShapeT, CfgT]]
+    prod_cfg: Callable[[Any, ShapeT], CfgT] | None = None
     spill_key: Callable[[ShapeT, CfgT], Hashable] | None = None
+    tuning: ModuleType | None = None
+    rules_field: str | None = None
+    build_rules: RulesBuilder | None = None
+    validate_candidate: Callable[[AcceleratorTarget, ShapeT, CfgT], None] | None = None
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.space, tuple) or not self.space:
+            raise ValueError(f"stage {self.stage_id!r}: space must be a non-empty tuple")
+        for entry in self.space:
+            if not isinstance(entry, (CandidateFamily, FixedCandidate)):
+                raise ValueError(
+                    f"stage {self.stage_id!r}: space entries must be CandidateFamily or "
+                    f"FixedCandidate, got {entry!r}"
+                )
 
-@dataclass(frozen=True, slots=True)
-class ShapeResult[ShapeT, CfgT]:
-    """Winning config, latency comparison, spill count, and rejection summary for one shape."""
-
-    shape: ShapeT
-    winner: CfgT
-    winner_ms: float
-    winner_spills: int | None
-    prod_cfg: CfgT | None
-    prod_ms: float | None
-    evaluated: int
-    rejected: Mapping[str, int] = field(default=_EMPTY_COUNTS)
-
-
-@dataclass(frozen=True, slots=True)
-class GridTuneReport[ShapeT, CfgT]:
-    """Complete sweep results and wall-clock breakdown for one operator stage."""
-
-    name: str
-    results: tuple[ShapeResult[ShapeT, CfgT], ...]
-    prep_s: float
-    coarse_s: float
-    fine_s: float
+    def resolve_shapes(self, target: AcceleratorTarget) -> list[ShapeT]:
+        return list(self.shapes(target) if callable(self.shapes) else self.shapes)
 
     @property
-    def total_s(self) -> float:
-        return self.prep_s + self.coarse_s + self.fine_s
+    def op(self) -> str:
+        return self.stage_id.partition(".")[0]
+
+    @property
+    def is_writable(self) -> bool:
+        return self.tuning is not None and self.rules_field is not None
+
+    @property
+    def has_refine(self) -> bool:
+        return any(isinstance(entry, CandidateFamily) and entry.has_refine for entry in self.space)
 
 
 def default_allclose(ref: torch.Tensor, out: torch.Tensor) -> bool:
@@ -210,7 +228,8 @@ class _ScreenState[CfgT]:
 
 
 def _screen[ShapeT, CfgT](
-    spec: StageSpec[ShapeT, CfgT],
+    defn: StageDefinition[ShapeT, CfgT],
+    harness: StageHarness[ShapeT, CfgT],
     shape: ShapeT,
     runners: Sequence[CandidateRunner[CfgT]],
     refs: Sequence[torch.Tensor | None],
@@ -221,20 +240,20 @@ def _screen[ShapeT, CfgT](
     opts: TournamentConfig,
     bench_fn: Callable[[Callable[[], object], int, int], float] | None = None,
 ) -> None:
-    check_fn = spec.check or default_allclose
+    check_fn = harness.check or default_allclose
     for cand in candidates:
         if cand in state.coarse:
             continue
         try:
-            if spec.spills is None:
+            if harness.spills is None:
                 sp = None
-            elif spec.spill_key is not None:
-                memo_key = spec.spill_key(shape, cand)
+            elif defn.spill_key is not None:
+                memo_key = defn.spill_key(shape, cand)
                 if memo_key not in spill_memo:
-                    spill_memo[memo_key] = spec.spills(shape, cand)
+                    spill_memo[memo_key] = harness.spills(shape, cand)
                 sp = spill_memo[memo_key]
             else:
-                sp = spec.spills(shape, cand)
+                sp = harness.spills(shape, cand)
             state.spills[cand] = sp
             if opts.require_zero_spill and sp is not None and sp > 0:
                 state.coarse[cand] = None
@@ -259,23 +278,32 @@ def _screen[ShapeT, CfgT](
             state.rejected["unsupported"] += 1
 
 
-def tune_stage_grid[ShapeT, CfgT](
-    spec: StageSpec[ShapeT, CfgT],
+def tune_stage[ShapeT, CfgT](
+    defn: StageDefinition[ShapeT, CfgT],
+    harness: StageHarness[ShapeT, CfgT],
+    target: AcceleratorTarget,
     config: TournamentConfig | None = None,
     *,
     bench_fn: Callable[[Callable[[], object], int, int], float] | None = None,
-) -> GridTuneReport[ShapeT, CfgT]:
-    """Run 2-step coarse-then-fine tournament autotuning across every shape in ``spec``."""
+) -> StageReport[ShapeT, CfgT]:
+    """Run 2-step coarse-then-fine tournament autotuning across every shape in ``defn``."""
     opts = TournamentConfig() if config is None else config
     prep_s = coarse_s = fine_s = 0.0
     results: list[ShapeResult[ShapeT, CfgT]] = []
     spill_memo: dict[Hashable, int | None] = {}
+    tuning_mod: Any = defn.tuning
+    arch_tuning: Any = tuning_mod.resolve_arch_tuning(target) if tuning_mod is not None else None
+    report_name = f"{defn.stage_id} ({target.backend}:{target.architecture})"
+    shapes = defn.resolve_shapes(target)
+    validator = _make_candidate_validator(defn, target)
 
-    for shape in spec.shapes:
+    for shape in shapes:
         t0 = time.perf_counter()
-        bound = spec.bind(shape)
-        runners: tuple[CandidateRunner[CfgT], ...] = (bound,) if callable(bound) else tuple(bound)
-        prod = spec.production_cfg(shape) if spec.production_cfg is not None else None
+        shape_runners = harness.runners(shape)
+        runners: tuple[CandidateRunner[CfgT], ...] = (
+            (shape_runners,) if callable(shape_runners) else tuple(shape_runners)
+        )
+        prod = defn.prod_cfg(arch_tuning, shape) if defn.prod_cfg is not None else None
         refs: list[torch.Tensor | None] = [None] * len(runners)
         if prod is not None:
             for idx, runner in enumerate(runners):
@@ -287,11 +315,16 @@ def tune_stage_grid[ShapeT, CfgT](
 
         t1 = time.perf_counter()
         state: _ScreenState[CfgT] = _ScreenState()
-        core = list(spec.candidates(shape))
+        core, _ = expand_coarse_space(defn.space, target, shape, validator=validator)
+        if not core:
+            raise RuntimeError(
+                f"Search space produced 0 legal candidates for {report_name} shape={shape}"
+            )
         if prod is not None and prod not in core:
             core.append(prod)
         _screen(
-            spec,
+            defn,
+            harness,
             shape,
             runners,
             refs,
@@ -302,13 +335,20 @@ def tune_stage_grid[ShapeT, CfgT](
             bench_fn=bench_fn,
         )
 
-        if spec.refine is not None:
+        if defn.has_refine:
             valid = sorted(
                 ((ms, c) for c, ms in state.coarse.items() if ms is not None), key=lambda x: x[0]
             )
-            refined = spec.refine(shape, [c for _, c in valid[: opts.top_k]])
+            refined = expand_refine_space(
+                defn.space,
+                target,
+                shape,
+                [c for _, c in valid[: opts.top_k]],
+                validator=validator,
+            )
             _screen(
-                spec,
+                defn,
+                harness,
                 shape,
                 runners,
                 refs,
@@ -326,7 +366,7 @@ def tune_stage_grid[ShapeT, CfgT](
         )
         if not ranked:
             raise RuntimeError(
-                f"No valid candidate passed for {spec.name} shape={shape} "
+                f"No valid candidate passed for {report_name} shape={shape} "
                 f"(rejected={dict(state.rejected)})"
             )
         best_coarse = ranked[0][0]
@@ -370,7 +410,18 @@ def tune_stage_grid[ShapeT, CfgT](
             )
         )
 
-    return GridTuneReport(spec.name, tuple(results), prep_s, coarse_s, fine_s)
+    return StageReport(report_name, tuple(results), prep_s, coarse_s, fine_s)
+
+
+def run_stage[ShapeT, CfgT](
+    defn: StageDefinition[ShapeT, CfgT],
+    dev: torch.device,
+    target: AcceleratorTarget,
+    config: TournamentConfig | None = None,
+) -> StageReport[ShapeT, CfgT]:
+    """Prepare ``defn`` on ``dev`` and run the full coarse-to-fine tournament."""
+    harness = defn.prepare(dev, target)
+    return tune_stage(defn, harness, target, config)
 
 
 def compress_rules[ShapeT, KeyT: Hashable, CfgT](
@@ -397,19 +448,7 @@ def compress_rules[ShapeT, KeyT: Hashable, CfgT](
     return compressed
 
 
-def format_dataclass_literal(value: object) -> str:
-    """Format a dataclass literal omitting fields equal to their default value."""
-    if not is_dataclass(value) or isinstance(value, type):
-        return repr(value)
-    parts = [
-        f"{f.name}={format_dataclass_literal(getattr(value, f.name))}"
-        for f in fields(value)
-        if f.repr and not (f.default is not MISSING and getattr(value, f.name) == f.default)
-    ]
-    return f"{type(value).__name__}({', '.join(parts)})"
-
-
-def format_report[ShapeT, CfgT](report: GridTuneReport[ShapeT, CfgT]) -> str:
+def format_report[ShapeT, CfgT](report: StageReport[ShapeT, CfgT]) -> str:
     """Format one stage sweep summary table with speedups, spill counts, and rejections."""
     lines = [
         f"=== {report.name} "
@@ -433,108 +472,8 @@ def format_report[ShapeT, CfgT](report: GridTuneReport[ShapeT, CfgT]) -> str:
     return "\n".join(lines)
 
 
-def _git_sha(cwd: Path) -> str | None:
-    try:
-        res = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return res.stdout.strip() or None
-    except OSError, subprocess.SubprocessError:
-        return None
-
-
-def make_provenance(
-    *,
-    gpu_name: str,
-    target: AcceleratorTarget,
-) -> dict[str, Any]:
-    """Build a compact provenance stamp recording hardware, runtime versions, and git SHA."""
-    prov: dict[str, Any] = {
-        "source": "autotuned",
-        "gpu": gpu_name,
-        "arch": target.architecture,
-        "torch": torch.__version__,
-        "triton": triton.__version__,
-    }
-    if sha := _git_sha(Path(__file__).resolve().parents[2]):
-        prov["git"] = sha
-    return prov
-
-
-def report_to_dict(
-    report: GridTuneReport[Any, Any],
-    *,
-    stage_id: str,
-    rules: Sequence[object] | None = None,
-    tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
-) -> dict[str, Any]:
-    """Serialize one stage report into a JSON-friendly provenance dictionary."""
-    return {
-        "stage_id": stage_id,
-        "name": report.name,
-        "timing_s": {
-            "total": round(report.total_s, 3),
-            "prep": round(report.prep_s, 3),
-            "coarse": round(report.coarse_s, 3),
-            "fine": round(report.fine_s, 3),
-        },
-        "results": [
-            {
-                "shape": list(r.shape) if isinstance(r.shape, tuple) else r.shape,
-                "winner": format_dataclass_literal(r.winner),
-                "winner_us": round(r.winner_ms * 1000, 3),
-                "winner_spills": r.winner_spills,
-                "prod": None if r.prod_cfg is None else format_dataclass_literal(r.prod_cfg),
-                "prod_us": None if r.prod_ms is None else round(r.prod_ms * 1000, 3),
-                "evaluated": r.evaluated,
-                "rejected": dict(r.rejected),
-            }
-            for r in report.results
-        ],
-        "rules": None if rules is None else [to_json_data(r, tag_types=tag_types) for r in rules],
-    }
-
-
-def write_json_run(
-    path: Path,
-    *,
-    target: AcceleratorTarget,
-    gpu_name: str,
-    opts: TournamentConfig,
-    stages: Sequence[Mapping[str, Any]],
-) -> None:
-    """Write a provenance-tagged JSON summary of an offline autotuning run."""
-    payload = {
-        "environment": {
-            "gpu_name": gpu_name,
-            "backend": target.backend,
-            "architecture": target.architecture,
-            "torch_version": torch.__version__,
-            "triton_version": triton.__version__,
-            "git_sha": _git_sha(Path(__file__).resolve().parents[2]),
-        },
-        "config": {
-            "coarse_warmup_ms": opts.coarse_warmup_ms,
-            "coarse_rep_ms": opts.coarse_rep_ms,
-            "fine_warmup_ms": opts.fine_warmup_ms,
-            "fine_rep_ms": opts.fine_rep_ms,
-            "top_k": opts.top_k,
-            "coarse_margin": opts.coarse_margin,
-            "stability_pct": opts.stability_pct,
-            "require_zero_spill": opts.require_zero_spill,
-        },
-        "stages": list(stages),
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-
-
 # ---------------------------------------------------------------------------
-# Tuning-module integration (arch lookup, invariant validation, JSON writes)
+# Tuning-module integration, JSON writes, and CPU search-space validation
 # ---------------------------------------------------------------------------
 
 
@@ -551,31 +490,31 @@ def resolve_tuning_arch(tuning_mod: ModuleType, target: AcceleratorTarget) -> st
     raise KeyError(f"Could not match resolved tuning for {target} in {tuning_mod.__name__}")
 
 
-def _build_dm_rules(tuning_mod: ModuleType, report: GridTuneReport[Any, Any]) -> tuple[Any, ...]:
+def _build_dm_rules(tuning_mod: ModuleType, report: StageReport[Any, Any]) -> tuple[Any, ...]:
     mod: Any = tuning_mod
     rows = compress_rules(report.results, exact_key=lambda s: s[0], range_key=lambda s: s[1])
     return tuple(mod.Rule(d=d, max_m=max_m, cfg=cfg) for d, max_m, cfg in rows)
 
 
 def validate_stage_rules(
-    reg: RegisteredStage,
+    defn: StageDefinition[Any, Any],
     target: AcceleratorTarget,
     rules: Sequence[object],
 ) -> str:
-    """Validate ``rules`` against ``reg.tuning.validate_tuning`` and return the resolved arch."""
-    if reg.tuning is None or reg.stage is None:
-        raise ValueError(f"Stage {reg.stage_id!r} is report-only (no tuning module bound)")
-    mod: Any = reg.tuning
-    arch_name = resolve_tuning_arch(reg.tuning, target)
+    """Validate ``rules`` against ``defn.tuning.validate_tuning`` and return the resolved arch."""
+    if defn.tuning is None or defn.rules_field is None:
+        raise ValueError(f"Stage {defn.stage_id!r} is report-only (no tuning module bound)")
+    mod: Any = defn.tuning
+    arch_name = resolve_tuning_arch(defn.tuning, target)
     base = mod.ARCH_TUNINGS[arch_name]
-    stage_obj = getattr(base, reg.stage)
-    candidate = replace(base, **{reg.stage: replace(stage_obj, rules=tuple(rules))})
+    stage_obj = getattr(base, defn.rules_field)
+    candidate = replace(base, **{defn.rules_field: replace(stage_obj, rules=tuple(rules))})
     mod.validate_tuning(candidate, arch=arch_name)
     return arch_name
 
 
 def write_stage_rules(
-    reg: RegisteredStage,
+    defn: StageDefinition[Any, Any],
     target: AcceleratorTarget,
     rules: Sequence[object],
     *,
@@ -583,16 +522,16 @@ def write_stage_rules(
     dest_override: Path | None = None,
 ) -> tuple[Path, bool]:
     """Validate ``rules`` and update ``tuning.json`` (or ``tuning/<arch>.json``) in place."""
-    if reg.tuning is None or reg.stage is None:
-        raise ValueError(f"Stage {reg.stage_id!r} is report-only (no tuning module bound)")
-    arch_name = validate_stage_rules(reg, target, rules)
-    mod: Any = reg.tuning
+    if defn.tuning is None or defn.rules_field is None:
+        raise ValueError(f"Stage {defn.stage_id!r} is report-only (no tuning module bound)")
+    arch_name = validate_stage_rules(defn, target, rules)
+    mod: Any = defn.tuning
     dest: Path = mod.TUNING_DATA_PATH if dest_override is None else dest_override
     tag_types: Mapping[str, type[Any]] = getattr(mod, "TAG_TYPES", MappingProxyType({}))
     changed = write_tuning_stage(
         dest,
         arch_name,
-        reg.stage,
+        defn.rules_field,
         rules,
         tag_types=tag_types,
         provenance=provenance,
@@ -603,90 +542,249 @@ def write_stage_rules(
     return dest, changed
 
 
+def _effective_build_rules(defn: StageDefinition[Any, Any]) -> RulesBuilder | None:
+    if defn.build_rules is not None:
+        return defn.build_rules
+    if defn.is_writable and defn.tuning is not None:
+        tuning_mod = defn.tuning
+        return lambda report, m=tuning_mod: _build_dm_rules(m, report)
+    return None
+
+
+def _make_candidate_validator[ShapeT, CfgT](
+    defn: StageDefinition[ShapeT, CfgT],
+    target: AcceleratorTarget,
+) -> CandidateValidator[ShapeT, CfgT] | None:
+    """Return a single-candidate legality validator backed by ``validate_tuning``."""
+    if defn.validate_candidate is not None:
+        return defn.validate_candidate
+    rules_fn = _effective_build_rules(defn)
+    if not defn.is_writable or rules_fn is None or defn.tuning is None or defn.rules_field is None:
+        return None
+    mod: Any = defn.tuning
+    arch_name = resolve_tuning_arch(defn.tuning, target)
+    base_stage = getattr(mod.ARCH_TUNINGS[arch_name], defn.rules_field)
+    base_rules: tuple[object, ...] = tuple(base_stage.rules)
+
+    def _validate(tgt: AcceleratorTarget, shape: ShapeT, cfg: CfgT) -> None:
+        single_report = StageReport(
+            defn.stage_id,
+            (ShapeResult(shape, cfg, 1.0, 0, None, None, 1),),
+            0.0,
+            0.0,
+            0.0,
+        )
+        single_rules = rules_fn(single_report)
+        validate_stage_rules(defn, tgt, (*single_rules, *base_rules))
+
+    return _validate
+
+
+def _validate_shape_space(
+    defn: StageDefinition[Any, Any],
+    target: AcceleratorTarget,
+    base_table: object,
+    shape: object,
+    arch_name: str,
+    validator: CandidateValidator[Any, Any] | None,
+) -> tuple[list[Any], int]:
+    core, exps = expand_coarse_space(defn.space, target, shape, validator=validator)
+    if not core:
+        raise ValueError(f"{defn.stage_id} ({arch_name}) shape={shape}: search space empty")
+    full_set = set(core)
+    for entry, exp in zip(defn.space, exps, strict=True):
+        if exp.active and not exp.candidates:
+            raise ValueError(
+                f"{defn.stage_id} ({arch_name}) shape={shape}: active family {entry.label!r} "
+                f"produced 0 legal kept candidates (raw={exp.raw_count}, legal={exp.legal_count})"
+            )
+        if isinstance(entry, CandidateFamily) and entry.has_refine and exp.active:
+            fam_refined = expand_refine_space(
+                (entry,), target, shape, exp.candidates, validator=validator
+            )
+            if not fam_refined:
+                raise ValueError(
+                    f"{defn.stage_id} ({arch_name}) shape={shape}: active refine family "
+                    f"{entry.label!r} produced 0 legal refined candidates"
+                )
+            full_set.update(fam_refined)
+    if defn.prod_cfg is not None:
+        prod = defn.prod_cfg(base_table, shape)
+        if validator is not None:
+            validator(target, shape, prod)
+        if defn.is_writable and prod not in full_set:
+            raise ValueError(
+                f"{defn.stage_id} ({arch_name}) shape={shape}: production config {prod!r} "
+                "is outside the declared search space"
+            )
+    return core, len(full_set)
+
+
+def validate_stage_space(defn: StageDefinition[Any, Any]) -> None:
+    """Exhaustively validate ``defn``'s pure-CPU search space across every supported GPU arch."""
+    if defn.tuning is None:
+        return
+    mod: Any = defn.tuning
+    backend = defn.backends[0]
+    rules_fn = _effective_build_rules(defn)
+    for arch_name, base_table in mod.ARCH_TUNINGS.items():
+        target = AcceleratorTarget(backend=backend, architecture=arch_name)
+        shapes = defn.resolve_shapes(target)
+        if not shapes:
+            raise ValueError(f"{defn.stage_id} ({arch_name}): shapes resolved empty")
+        validator = _make_candidate_validator(defn, target)
+        sample_results: list[ShapeResult[Any, Any]] = []
+        for shape in shapes:
+            core, total_count = _validate_shape_space(
+                defn, target, base_table, shape, arch_name, validator
+            )
+            sample_results.append(ShapeResult(shape, core[0], 1.0, 0, None, None, total_count))
+        if defn.is_writable and rules_fn is not None:
+            fake_report = StageReport(defn.stage_id, tuple(sample_results), 0.0, 0.0, 0.0)
+            validate_stage_rules(defn, target, rules_fn(fake_report))
+
+
+def describe_stage_space(defn: StageDefinition[Any, Any], target: AcceleratorTarget) -> str:
+    """Evaluate ``defn.space`` on CPU for ``target`` and format a readable spec sheet."""
+    shapes = defn.resolve_shapes(target)
+    validator = _make_candidate_validator(defn, target)
+    prod_by_shape: dict[Any, Any] | None = None
+    if defn.prod_cfg is not None and defn.tuning is not None:
+        mod: Any = defn.tuning
+        arch_tuning = mod.resolve_arch_tuning(target)
+        prod_by_shape = {s: defn.prod_cfg(arch_tuning, s) for s in shapes}
+    dest_label = f" -> {defn.rules_field}.rules" if defn.is_writable else " (report-only)"
+    return format_space_description(
+        stage_id=defn.stage_id,
+        target=target,
+        dest_label=dest_label,
+        shapes=shapes,
+        space=defn.space,
+        validator=validator,
+        prod_by_shape=prod_by_shape,
+    )
+
+
+def stage_coverage_summary() -> list[tuple[str, str, str]]:
+    """Return ``(module_label, stage_name, status)`` across all modern ``tuning.py`` modules."""
+    stages = discover_plugins()
+    registered: dict[tuple[str, str], str] = {}
+    for s in stages:
+        if s.tuning is not None:
+            key = (s.tuning.__name__, s.rules_field or s.stage_id.partition(".")[2])
+            registered[key] = "writable" if s.is_writable else "report-only"
+
+    src_root = Path(__file__).resolve().parents[2] / "src" / "piper_kernels"
+    rows: list[tuple[str, str, str]] = []
+    for path in sorted(src_root.rglob("tuning.py")):
+        rel = path.relative_to(src_root)
+        if len(rel.parts) < 2 or rel.parts[-2] not in ("_nvidia", "_amd"):
+            continue
+        mod_name = "piper_kernels." + ".".join((*rel.parts[:-1], "tuning"))
+        mod: Any = importlib.import_module(mod_name)
+        arch_tunings = getattr(mod, "ARCH_TUNINGS", None)
+        if not isinstance(arch_tunings, Mapping) or not arch_tunings:
+            continue
+        sample = next(iter(arch_tunings.values()))
+        label = "/".join(rel.parts[:-1])
+        for f in fields(sample):
+            sub = getattr(sample, f.name)
+            if is_dataclass(sub) and hasattr(sub, "rules"):
+                status = registered.get((mod_name, f.name), "manual-only")
+                rows.append((label, f.name, status))
+    return rows
+
+
 # ---------------------------------------------------------------------------
-# Stage decorator registry & plugin auto-discovery
+# Stage registry & recursive plugin auto-discovery
 # ---------------------------------------------------------------------------
 
-
-@dataclass(frozen=True, slots=True)
-class RegisteredStage:
-    """Metadata and hooks for one registered autotunable stage."""
-
-    stage_id: str
-    op: str
-    backends: tuple[str, ...]
-    build: StageBuilder
-    tuning: ModuleType | None = None
-    stage: str | None = None
-    build_rules: RulesBuilder | None = None
-    description: str = ""
-
-    @property
-    def is_writable(self) -> bool:
-        return self.tuning is not None and self.stage is not None
-
-
-_REGISTRY: list[RegisteredStage] = []
+_REGISTRY: list[StageDefinition[Any, Any]] = []
+_REGISTERED_KEYS: set[tuple[str, str]] = set()
 _DISCOVERED = False
 
 
-def register_stage(
-    stage_id: str,
-    *,
-    backends: Sequence[str],
-    tuning: ModuleType | None = None,
-    stage: str | None = None,
-    build_rules: RulesBuilder | None = None,
-) -> Callable[[StageBuilder], StageBuilder]:
-    """Register a stage builder under ``"<op>.<stage>"`` for ``backends``."""
-    op, sep, stage_name = stage_id.partition(".")
+def register_stage[ShapeT, CfgT](
+    defn: StageDefinition[ShapeT, CfgT],
+) -> StageDefinition[ShapeT, CfgT]:
+    """Validate and register a Model C ``StageDefinition`` (rejecting duplicate entries)."""
+    op, sep, stage_name = defn.stage_id.partition(".")
     if not sep or not op or not stage_name:
-        raise ValueError(f"stage_id must have form '<op>.<stage>', got {stage_id!r}")
-    if (tuning is None) != (stage is None):
-        raise ValueError("register_stage requires both 'tuning' and 'stage' together, or neither")
-    norm = tuple(b.strip().lower() for b in backends)
-    rules_fn: RulesBuilder | None
-    if build_rules is not None:
-        rules_fn = build_rules
-    elif tuning is not None:
-        rules_fn = lambda report, m=tuning: _build_dm_rules(m, report)  # noqa: E731
-    else:
-        rules_fn = None
+        raise ValueError(f"stage_id must have form '<op>.<stage>', got {defn.stage_id!r}")
+    if not defn.backends:
+        raise ValueError(f"stage {defn.stage_id!r} must declare at least one backend")
+    norm_backends = tuple(b.strip().lower() for b in defn.backends)
+    for b in norm_backends:
+        key = (defn.stage_id, b)
+        if key in _REGISTERED_KEYS:
+            raise ValueError(f"Duplicate autotune stage registration for {key!r}")
 
-    def decorator(fn: StageBuilder) -> StageBuilder:
-        doc = fn.__doc__.strip().splitlines()[0] if fn.__doc__ else ""
-        _REGISTRY.append(
-            RegisteredStage(
-                stage_id=stage_id,
-                op=op,
-                backends=norm,
-                build=fn,
-                tuning=tuning,
-                stage=stage,
-                build_rules=rules_fn,
-                description=doc,
-            )
-        )
-        return fn
+    if defn.rules_field is not None and defn.tuning is None:
+        raise ValueError(f"stage {defn.stage_id!r}: 'rules_field' requires 'tuning' to be set")
+    if defn.tuning is not None and defn.rules_field is not None:
+        arch_tunings: Any = getattr(defn.tuning, "ARCH_TUNINGS", None)
+        if not isinstance(arch_tunings, Mapping) or not arch_tunings:
+            raise ValueError(f"{defn.tuning.__name__} must export non-empty ARCH_TUNINGS")
+        for arch_name, table in arch_tunings.items():
+            if not hasattr(table, defn.rules_field):
+                raise ValueError(
+                    f"stage {defn.stage_id!r}: {defn.tuning.__name__}.ARCH_TUNINGS[{arch_name!r}] "
+                    f"has no attribute {defn.rules_field!r}"
+                )
 
-    return decorator
+    normalized = replace(defn, backends=norm_backends, build_rules=_effective_build_rules(defn))
+    for b in norm_backends:
+        _REGISTERED_KEYS.add((normalized.stage_id, b))
+    _REGISTRY.append(normalized)
+    return normalized
 
 
-def discover_plugins() -> tuple[RegisteredStage, ...]:
-    """Auto-import every op plugin under ``scripts/autotune/`` once."""
+def discover_plugins() -> tuple[StageDefinition[Any, Any], ...]:
+    """Auto-import every flat plugin or plugin subpackage under ``scripts/autotune/`` once."""
     global _DISCOVERED  # noqa: PLW0603
     if not _DISCOVERED:
         pkg_dir = Path(__file__).resolve().parent
         for mod in sorted(pkgutil.iter_modules([str(pkg_dir)]), key=lambda m: m.name):
-            if not mod.name.startswith("_") and mod.name != "engine":
+            if mod.name.startswith("_") or mod.name == "engine":
+                continue
+            if mod.ispkg:
+                sub_dir = pkg_dir / mod.name
+                for sub in sorted(pkgutil.iter_modules([str(sub_dir)]), key=lambda m: m.name):
+                    if not sub.name.startswith("_"):
+                        importlib.import_module(f"{__package__}.{mod.name}.{sub.name}")
+            else:
                 importlib.import_module(f"{__package__}.{mod.name}")
         _DISCOVERED = True
     return tuple(_REGISTRY)
 
 
+def match_stage_selectors(
+    stages: Sequence[StageDefinition[Any, Any]],
+    selectors: Sequence[str],
+    *,
+    known_stages: Sequence[StageDefinition[Any, Any]] | None = None,
+) -> list[StageDefinition[Any, Any]]:
+    """Validate ``selectors`` against ``known_stages`` and return matching stages in order."""
+    pool = stages if known_stages is None else known_stages
+    known = {s.stage_id for s in pool} | {s.op for s in pool}
+    tokens = [tok for raw in selectors if (tok := raw.strip())]
+    for tok in tokens:
+        if tok not in known:
+            raise ValueError(f"Unknown selector {tok!r}. Known: {sorted(known)}")
+    out: list[StageDefinition[Any, Any]] = []
+    seen: set[tuple[str, tuple[str, ...]]] = set()
+    for tok in tokens:
+        for s in stages:
+            key = (s.stage_id, s.backends)
+            if tok in {s.stage_id, s.op} and key not in seen:
+                seen.add(key)
+                out.append(s)
+    return out
+
+
 def select_stages(
     selectors: Sequence[str], *, target: AcceleratorTarget, run_all: bool = False
-) -> list[RegisteredStage]:
+) -> list[StageDefinition[Any, Any]]:
     """Resolve op/stage selectors against stages compatible with ``target.backend``."""
     all_stages = discover_plugins()
     compat = [s for s in all_stages if target.backend in s.backends]
@@ -694,13 +792,45 @@ def select_stages(
         return compat
     if not selectors:
         raise ValueError("Pass '<op>' / '<op>.<stage>' selectors, or --all / --list.")
-    known = {s.stage_id for s in all_stages} | {s.op for s in all_stages}
-    out: list[RegisteredStage] = []
-    for raw in selectors:
-        tok = raw.strip()
-        if tok and tok not in known:
-            raise ValueError(f"Unknown selector {tok!r}. Known: {sorted(known)}")
-        for s in compat:
-            if tok in {s.stage_id, s.op} and s not in out:
-                out.append(s)
-    return out
+    return match_stage_selectors(compat, selectors, known_stages=all_stages)
+
+
+__all__ = [
+    "CandidateFamily",
+    "CandidateRunner",
+    "FixedCandidate",
+    "Guard",
+    "Refine",
+    "RulesBuilder",
+    "ShapeResult",
+    "SpaceEntry",
+    "StageDefinition",
+    "StageHarness",
+    "StageReport",
+    "TournamentConfig",
+    "UnsupportedCandidateError",
+    "compress_rules",
+    "default_allclose",
+    "describe_stage_space",
+    "discover_plugins",
+    "expand_coarse_space",
+    "expand_refine_space",
+    "format_dataclass_literal",
+    "format_report",
+    "load_arch_tunings",
+    "make_provenance",
+    "match_stage_selectors",
+    "register_stage",
+    "report_to_dict",
+    "resolve_tuning_arch",
+    "run_stage",
+    "select_stages",
+    "stage_coverage_summary",
+    "triton_spills",
+    "tune_stage",
+    "validate_stage_rules",
+    "validate_stage_space",
+    "write_json_run",
+    "write_stage_rules",
+    "write_tuning_stage",
+]

@@ -2,6 +2,7 @@
 
 Examples:
     PYTHONPATH=src python -m scripts.autotune --list
+    PYTHONPATH=src python -m scripts.autotune --describe trellis_kv.tail --arch sm120
     HIP_VISIBLE_DEVICES=0 PYTHONPATH=src python -m scripts.autotune \
         trellis_kv.tail --require-zero-spill
     PYTHONPATH=src python -m scripts.autotune trellis_kv --write --json artifacts/tune.json
@@ -24,13 +25,17 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._io import to_json_data
 from .engine import (
+    StageDefinition,
     TournamentConfig,
+    describe_stage_space,
     discover_plugins,
     format_report,
     make_provenance,
+    match_stage_selectors,
     report_to_dict,
+    run_stage,
     select_stages,
-    tune_stage_grid,
+    stage_coverage_summary,
     write_json_run,
     write_stage_rules,
 )
@@ -56,10 +61,62 @@ def _print_list() -> None:
         compat = (
             "" if backend is None else (" [compatible]" if backend in s.backends else " [other]")
         )
-        dest = f" -> {s.stage}.rules" if s.is_writable else " (report)"
+        dest = f" -> {s.rules_field}.rules" if s.is_writable else " (report)"
         sys.stdout.write(f"  {s.stage_id:<26s} ({','.join(s.backends)}){dest}{compat}\n")
         if s.description:
             sys.stdout.write(f"      {s.description}\n")
+
+    coverage = stage_coverage_summary()
+    if coverage:
+        sys.stdout.write("\nTuning table coverage (all tuning.json *.rules stages):\n")
+        for label, stage_name, status in coverage:
+            sys.stdout.write(f"  {label:<40s} {stage_name:<16s} [{status}]\n")
+
+
+def _default_arch_for_stage(defn: StageDefinition[Any, Any]) -> str:
+    if defn.tuning is not None:
+        arch_tunings: Any = getattr(defn.tuning, "ARCH_TUNINGS", None)
+        if arch_tunings:
+            return str(next(iter(arch_tunings)))
+    return "default"
+
+
+def _resolve_describe_pairs(
+    selectors: Sequence[str],
+    *,
+    arch: str | None,
+    run_all: bool,
+) -> list[tuple[StageDefinition[Any, Any], AcceleratorTarget]]:
+    all_stages = discover_plugins()
+    matched = match_stage_selectors(all_stages, selectors) if selectors else list(all_stages)
+    active = _active_gpu()
+    pairs: list[tuple[StageDefinition[Any, Any], AcceleratorTarget]] = []
+    for s in matched:
+        if arch is not None:
+            arch_tunings: Any = getattr(s.tuning, "ARCH_TUNINGS", None) if s.tuning else None
+            if arch_tunings and arch not in arch_tunings:
+                continue
+            pairs.append((s, AcceleratorTarget(backend=s.backends[0], architecture=arch)))
+        elif active is not None and active[1].backend in s.backends:
+            pairs.append((s, active[1]))
+        elif active is None or run_all:
+            arch_name = _default_arch_for_stage(s)
+            pairs.append((s, AcceleratorTarget(backend=s.backends[0], architecture=arch_name)))
+    return pairs
+
+
+def _print_describe(selectors: Sequence[str], *, arch: str | None, run_all: bool) -> None:
+    try:
+        pairs = _resolve_describe_pairs(selectors, arch=arch, run_all=run_all)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if not pairs:
+        hint = f" for --arch {arch!r}" if arch else ""
+        raise SystemExit(f"No stages matched {list(selectors)!r}{hint}.")
+    for idx, (defn, target) in enumerate(pairs):
+        if idx:
+            sys.stdout.write("\n")
+        sys.stdout.write(describe_stage_space(defn, target) + "\n")
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -67,7 +124,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m scripts.autotune")
     parser.add_argument("selectors", nargs="*", help="Op or stage names (e.g. trellis_kv.tail).")
     parser.add_argument("--list", action="store_true", help="List registered stages and exit.")
-    parser.add_argument("--all", action="store_true", help="Tune all compatible stages.")
+    parser.add_argument(
+        "--describe",
+        action="store_true",
+        help="Print declarative search space, bounds, guards, and prod coverage (CPU).",
+    )
+    parser.add_argument(
+        "--arch",
+        type=str,
+        default=None,
+        help="Target architecture key for --describe (e.g. sm120, sm86, gfx1201).",
+    )
+    parser.add_argument("--all", action="store_true", help="Tune/describe all compatible stages.")
     parser.add_argument("--write", action="store_true", help="Update tuning JSON table in place.")
     parser.add_argument(
         "--require-zero-spill", action="store_true", help="Drop spilling candidates."
@@ -82,10 +150,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.list:
         _print_list()
         return
+    if args.describe:
+        _print_describe(args.selectors, arch=args.arch, run_all=args.all)
+        return
 
     active = _active_gpu()
     if active is None:
-        raise SystemExit("No CUDA/ROCm GPU detected. Use --list to inspect registered stages.")
+        raise SystemExit(
+            "No CUDA/ROCm GPU detected. Use --list or --describe to inspect registered stages."
+        )
     dev, target, gpu_name = active
     opts = TournamentConfig(require_zero_spill=args.require_zero_spill)
     try:
@@ -104,25 +177,25 @@ def main(argv: Sequence[str] | None = None) -> None:
     prov = make_provenance(gpu_name=gpu_name, target=target)
     json_stages: list[dict[str, Any]] = []
     with torch.inference_mode():
-        for reg in stages:
-            report = tune_stage_grid(reg.build(dev, target), opts)
+        for defn in stages:
+            report = run_stage(defn, dev, target, opts)
             sys.stdout.write(format_report(report) + "\n")
             rules: tuple[Any, ...] | None = None
-            tag_types = getattr(reg.tuning, "TAG_TYPES", MappingProxyType({}))
-            if reg.build_rules is not None:
-                rules = reg.build_rules(report)
-                sys.stdout.write(f"\n{reg.stage or 'rules'}:\n")
+            tag_types = getattr(defn.tuning, "TAG_TYPES", MappingProxyType({}))
+            if defn.build_rules is not None:
+                rules = defn.build_rules(report)
+                sys.stdout.write(f"\n{defn.rules_field or 'rules'}:\n")
                 for rule in rules:
                     sys.stdout.write(f"    {json.dumps(to_json_data(rule, tag_types=tag_types))}\n")
-                if args.write and reg.is_writable:
-                    dest, changed = write_stage_rules(reg, target, rules, provenance=prov)
+                if args.write and defn.is_writable:
+                    dest, changed = write_stage_rules(defn, target, rules, provenance=prov)
                     sys.stdout.write(
-                        f"[{'UPDATED' if changed else 'UNCHANGED'}] {dest}::{reg.stage}\n"
+                        f"[{'UPDATED' if changed else 'UNCHANGED'}] {dest}::{defn.rules_field}\n"
                     )
             elif args.write:
-                sys.stdout.write(f"[SKIP WRITE] {reg.stage_id} emits a report only.\n")
+                sys.stdout.write(f"[SKIP WRITE] {defn.stage_id} emits a report only.\n")
             json_stages.append(
-                report_to_dict(report, stage_id=reg.stage_id, rules=rules, tag_types=tag_types)
+                report_to_dict(report, stage_id=defn.stage_id, rules=rules, tag_types=tag_types)
             )
             sys.stdout.write("\n")
     if args.json is not None:

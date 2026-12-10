@@ -1955,6 +1955,76 @@ def test_all_tuning_tables_satisfy_invariants() -> None:
             validator(table, arch=arch_name)
 
 
+def _autotune_import_hygiene_violations(source: str, filename: str = "<string>") -> list[str]:
+    """Ensure scripts/autotune/ modules use clean acyclic top-level imports only."""
+    tree = ast.parse(source, filename=filename)
+    issues: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and _is_type_checking_guard(node):
+            issues.append(f"L{node.lineno}: TYPE_CHECKING guard (fix layering instead)")
+        elif isinstance(node, ast.ImportFrom) and any(
+            a.name == "TYPE_CHECKING" for a in node.names
+        ):
+            issues.append(f"L{node.lineno}: TYPE_CHECKING import (fix layering instead)")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for child in ast.walk(node):
+                if isinstance(child, (ast.Import, ast.ImportFrom)):
+                    issues.append(
+                        f"L{child.lineno}: inline import inside {node.name}() "
+                        "(keep imports top-level)"
+                    )
+    return issues
+
+
+def _autotune_plugin_hygiene_violations(source: str, filename: str = "<string>") -> list[str]:
+    """Ensure autotune plugins delegate timing and JSON writes to engine.py / _io.py."""
+    tree = ast.parse(source, filename=filename)
+    issues: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            name = (
+                fn.attr
+                if isinstance(fn, ast.Attribute)
+                else (fn.id if isinstance(fn, ast.Name) else "")
+            )
+            if name == "do_bench":
+                issues.append(f"L{node.lineno}: direct do_bench() call (use engine tournament)")
+            elif name in ("write_text", "write_bytes", "dump"):
+                issues.append(f"L{node.lineno}: direct file write {name}() (use engine/_io)")
+    return issues
+
+
+def test_autotune_plugins_follow_model_c_hygiene() -> None:
+    """Enforce autotune hygiene: docstring __init__, top-level imports, zero TYPE_CHECKING."""
+    assert _autotune_import_hygiene_violations(
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import os\n"
+    )
+    assert _autotune_import_hygiene_violations("def f():\n    import os\n")
+    assert _autotune_import_hygiene_violations("import os\ndef f():\n    return os\n") == []
+
+    autotune_root = _SCRIPTS_ROOT / "autotune"
+    core_files = {"engine.py", "_io.py", "_space.py", "__main__.py"}
+    offenders: dict[str, list[str]] = {}
+    for path in sorted(_iter_python_files(autotune_root)):
+        rel = path.relative_to(_REPO_ROOT).as_posix()
+        source = path.read_text(encoding="utf-8")
+        if path.name == "__init__.py":
+            issues = _vendor_init_docstring_only_violations(source, rel)
+        else:
+            issues = _autotune_import_hygiene_violations(source, rel)
+            if not (path.parent == autotune_root and path.name in core_files):
+                issues.extend(_autotune_plugin_hygiene_violations(source, rel))
+        if issues:
+            offenders[rel] = issues
+
+    assert not offenders, (
+        "scripts/autotune/ must keep __init__.py docstring-only, keep imports top-level "
+        "(no inline imports or TYPE_CHECKING), and delegate timing/JSON writes to "
+        f"engine.py / _io.py: {offenders}"
+    )
+
+
 def _find_broken_piper_imports(path: Path) -> list[str]:
     rel = path.relative_to(_REPO_ROOT).as_posix()
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
