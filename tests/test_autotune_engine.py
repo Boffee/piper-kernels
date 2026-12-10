@@ -489,11 +489,7 @@ def test_anchor_coarse_screening_verifies_full_parity_in_fine(
 
     # PrecompilePool(max_workers=1) is a clean no-op on CPU.
     with engine.PrecompilePool(max_workers=1) as pool:
-        assert pool.capture([lambda: None]) == []
-        stats = pool.compile_jobs([])
-        assert stats.captured == 0
-        assert stats.compiled == 0
-        assert stats.failed == 0
+        assert pool.precompile([lambda: None]) == 0
 
 
 def test_declarative_search_space_schema_refine_legality_and_describe() -> None:

@@ -2165,7 +2165,14 @@ def test_autotune_plugins_follow_model_c_hygiene() -> None:
     assert _autotune_import_hygiene_violations("import os\ndef f():\n    return os\n") == []
 
     autotune_root = _SCRIPTS_ROOT / "autotune"
-    core_files = {"engine.py", "_io.py", "_precompile.py", "_space.py", "__main__.py"}
+    core_files = {
+        "engine.py",
+        "_io.py",
+        "_precompile.py",
+        "_registry.py",
+        "_space.py",
+        "__main__.py",
+    }
     offenders: dict[str, list[str]] = {}
     for path in sorted(_iter_python_files(autotune_root)):
         rel = path.relative_to(_REPO_ROOT).as_posix()

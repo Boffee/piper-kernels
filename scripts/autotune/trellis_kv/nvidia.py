@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from functools import cache
+from typing import Any
 
 import torch
 
@@ -91,6 +92,17 @@ def _prepare_frozen(
     return prepare_frozen_stage(dev, make_be=make_be, spills_fn=spills)
 
 
+_PREFILL_AXES: Mapping[str | tuple[str, ...], Any] = {
+    "bm": (64, 128),
+    "tile": 64,
+    "maxnreg": (None, 128, 168, 255),
+    "ctas": Refine((1, 2, 4), coarse=lambda _t, s, _v: 2 if s[0] == 128 else 1),
+}
+_PREFILL_DERIVE: Mapping[str, Any] = {
+    "warps": lambda _t, s, f: 4 if (s[0] == 128 and f["bm"] == 64) else 8
+}
+
+
 FROZEN = register_stage(
     StageDefinition(
         stage_id="trellis_kv.frozen",
@@ -115,13 +127,8 @@ FROZEN = register_stage(
             CandidateFamily(
                 nv_tuning.PrefillM1Config,
                 when=Guard("prefill kernel targets M >= 16", lambda _t, s: s[1] >= 16),
-                axes={
-                    "bm": (64, 128),
-                    "tile": 64,
-                    "maxnreg": (None, 128, 168, 255),
-                    "ctas": Refine((1, 2, 4), coarse=lambda _t, s, _v: 2 if s[0] == 128 else 1),
-                },
-                derive={"warps": lambda _t, s, f: 4 if (s[0] == 128 and f["bm"] == 64) else 8},
+                axes=_PREFILL_AXES,
+                derive=_PREFILL_DERIVE,
             ),
             CandidateFamily(
                 nv_tuning.PrefillM1WSConfig,
@@ -129,13 +136,8 @@ FROZEN = register_stage(
                     "warp-specialized TMA prefill requires SM12x and M >= 16",
                     lambda t, s: t.is_sm12x and s[1] >= 16,
                 ),
-                axes={
-                    "bm": (64, 128),
-                    "tile": 64,
-                    "maxnreg": (None, 128, 168, 255),
-                    "ctas": Refine((1, 2, 4), coarse=lambda _t, s, _v: 2 if s[0] == 128 else 1),
-                },
-                derive={"warps": lambda _t, s, f: 4 if (s[0] == 128 and f["bm"] == 64) else 8},
+                axes=_PREFILL_AXES,
+                derive=_PREFILL_DERIVE,
             ),
         ),
         spill_key=lambda s, c: (
@@ -162,17 +164,14 @@ def _prepare_tail(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], TailConfig]:
     prod = nv_tuning.resolve_arch_tuning(target)
-
-    @cache
-    def make_be(d: int, cfg: TailConfig) -> nv_backend.NvidiaBackend:
-        return nv_backend.make_backend(
-            replace(
-                prod,
-                tail=replace(prod.tail, fused_max_cap=0, rules=(Rule(d=d, cfg=cfg),)),
+    return prepare_tail_stage(
+        dev,
+        make_be=cache(
+            lambda d, cfg: nv_backend.make_backend(
+                replace(prod, tail=replace(prod.tail, fused_max_cap=0, rules=(Rule(d=d, cfg=cfg),)))
             )
-        )
-
-    return prepare_tail_stage(dev, make_be=make_be)
+        ),
+    )
 
 
 TAIL = register_stage(
@@ -260,20 +259,20 @@ def _prepare_sparse_union(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[bool, int, int, int, int], SparseUnionConfig]:
     prod = nv_tuning.resolve_arch_tuning(target)
-
-    @cache
-    def make_be(per_query: bool, cfg: SparseUnionConfig) -> nv_backend.NvidiaBackend:
-        return nv_backend.make_backend(
-            replace(
-                prod,
-                sparse_union=replace(
-                    prod.sparse_union,
-                    rules=(nv_tuning.SparseUnionRule(per_query=per_query, cfg=cfg),),
-                ),
+    return prepare_sparse_union_stage(
+        dev,
+        make_be=cache(
+            lambda pq, cfg: nv_backend.make_backend(
+                replace(
+                    prod,
+                    sparse_union=replace(
+                        prod.sparse_union,
+                        rules=(nv_tuning.SparseUnionRule(per_query=pq, cfg=cfg),),
+                    ),
+                )
             )
-        )
-
-    return prepare_sparse_union_stage(dev, make_be=make_be)
+        ),
+    )
 
 
 SPARSE_UNION = register_stage(

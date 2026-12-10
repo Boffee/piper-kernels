@@ -115,22 +115,22 @@ def _prepare_tail(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], TailConfig]:
     prod = amd_tuning.resolve_arch_tuning(target)
-
-    @cache
-    def make_be(d: int, cfg: TailConfig) -> amd_backend.AmdBackend:
-        return amd_backend.make_backend(
-            replace(
-                prod,
-                tail=replace(
-                    prod.tail,
-                    fused_max_cap=0,
-                    fused_max_cap_m1=0,
-                    rules=(Rule(d=d, cfg=cfg),),
-                ),
+    return prepare_tail_stage(
+        dev,
+        make_be=cache(
+            lambda d, cfg: amd_backend.make_backend(
+                replace(
+                    prod,
+                    tail=replace(
+                        prod.tail,
+                        fused_max_cap=0,
+                        fused_max_cap_m1=0,
+                        rules=(Rule(d=d, cfg=cfg),),
+                    ),
+                )
             )
-        )
-
-    return prepare_tail_stage(dev, make_be=make_be)
+        ),
+    )
 
 
 TAIL = register_stage(
@@ -219,20 +219,20 @@ def _prepare_sparse_union(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[bool, int, int, int, int], SparseUnionConfig]:
     prod = amd_tuning.resolve_arch_tuning(target)
-
-    @cache
-    def make_be(per_query: bool, cfg: SparseUnionConfig) -> amd_backend.AmdBackend:
-        return amd_backend.make_backend(
-            replace(
-                prod,
-                sparse_union=replace(
-                    prod.sparse_union,
-                    rules=(amd_tuning.SparseUnionRule(per_query=per_query, cfg=cfg),),
-                ),
+    return prepare_sparse_union_stage(
+        dev,
+        make_be=cache(
+            lambda pq, cfg: amd_backend.make_backend(
+                replace(
+                    prod,
+                    sparse_union=replace(
+                        prod.sparse_union,
+                        rules=(amd_tuning.SparseUnionRule(per_query=pq, cfg=cfg),),
+                    ),
+                )
             )
-        )
-
-    return prepare_sparse_union_stage(dev, make_be=make_be)
+        ),
+    )
 
 
 SPARSE_UNION = register_stage(

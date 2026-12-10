@@ -25,9 +25,9 @@ class TournamentConfig:
 
     coarse_warmup_ms: int = 2
     coarse_rep_ms: int = 5
-    fine_warmup_ms: int = 10
-    fine_rep_ms: int = 30
-    top_k: int = 4
+    fine_warmup_ms: int = 5
+    fine_rep_ms: int = 20
+    top_k: int = 3
     coarse_margin: float = 1.15
     stability_pct: float = 0.02
     require_zero_spill: bool = False

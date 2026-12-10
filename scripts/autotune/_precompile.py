@@ -1,9 +1,8 @@
 """Pure-CPU multi-process Triton/Gluon pre-compilation for offline autotuning.
 
-Captures unique uncached ``@triton.jit`` and ``@gluon.jit`` kernel compilations with zero
-GPU kernel launches (via ``warmup=True``), deduplicates by Triton's exact disk cache hash,
-and compiles missing binaries across spawned pure-CPU worker processes (zero CUDA/ROCm
-contexts, zero GPU VRAM) so the main GPU benchmarking loop hits the disk cache immediately.
+Dry-runs candidate probes with ``warmup=True`` (zero GPU kernel launches), deduplicates by
+Triton's exact disk-cache hash across all shapes in one pass, and compiles missing binaries
+across spawned pure-CPU workers (zero CUDA/ROCm contexts, zero GPU VRAM).
 """
 
 from __future__ import annotations
@@ -14,8 +13,7 @@ import multiprocessing
 import os
 import pickle
 import sys
-import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -39,7 +37,7 @@ def default_compile_workers() -> int:
 
 
 def is_capturing() -> bool:
-    """Return True while ``PrecompilePool.capture`` is dry-running probes with zero GPU launches."""
+    """Return True while ``PrecompilePool`` is dry-running probes with zero GPU launches."""
     return _CAPTURING.get()
 
 
@@ -58,16 +56,6 @@ class CompileJob:
     options: dict[str, Any]
 
 
-@dataclass(frozen=True, slots=True)
-class PrecompileStats:
-    """Summary of one parallel pre-compilation batch."""
-
-    captured: int = 0
-    compiled: int = 0
-    failed: int = 0
-    elapsed_s: float = 0.0
-
-
 def _worker_init(cache_dir: str, extra_sys_path: tuple[str, ...], stage_hook: object) -> None:
     """Configure spawned pure-CPU worker's sys.path, Triton cache dir, and stage hooks."""
     for entry in reversed(extra_sys_path):
@@ -80,62 +68,52 @@ def _worker_init(cache_dir: str, extra_sys_path: tuple[str, ...], stage_hook: ob
         runtime_knobs.add_stages_inspection_hook = stage_hook
 
 
-def _resolve_jit(module_name: str, qualname: str) -> object:
-    obj: object = importlib.import_module(module_name)
-    for part in qualname.split("."):
-        obj = getattr(obj, part)
-    return obj
-
-
-def _compile_one(job: CompileJob) -> tuple[str, bool, str | None]:
+def _compile_one(job: CompileJob) -> bool:
     """Compile one Triton/Gluon specialization into the shared disk cache (CPU-only)."""
     try:
-        jit_fn: Any = _resolve_jit(job.module, job.qualname)
+        jit_fn: Any = importlib.import_module(job.module)
+        for part in job.qualname.split("."):
+            jit_fn = getattr(jit_fn, part)
         ast_cls = GluonASTSource if job.is_gluon else ASTSource
         src = ast_cls(jit_fn, job.signature, job.constexprs, job.attrs)
         triton.compile(src, target=job.target, options=job.options)
-        return job.cache_hash, True, None
-    except Exception as exc:
-        return job.cache_hash, False, f"{type(exc).__name__}: {exc}"
+        return True
+    except Exception:
+        return False
 
 
-def _active_stage_hook() -> tuple[object, bool]:
-    """Return ``(stage_hook, pickleable)`` for Triton's compiler-stage inspection hook."""
-    runtime_knobs: Any = knobs.runtime
-    hook = getattr(runtime_knobs, "add_stages_inspection_hook", None)
+def _pickleable_stage_hook() -> tuple[object, bool]:
+    """Return ``(stage_hook, ok)`` for Triton's compiler-stage inspection hook."""
+    hook = getattr(knobs.runtime, "add_stages_inspection_hook", None)
     if hook is None:
         return None, True
     try:
         pickle.dumps(hook)
         return hook, True
     except Exception:
-        return hook, False
+        return None, False
 
 
-def _compute_disk_cache_hash(
+def _disk_cache_hash(
     src: object,
     backend: object,
     options: object,
     env_vars: dict[str, str],
 ) -> tuple[str, bool]:
-    """Return ``(cache_hash, already_cached_on_disk)`` matching ``triton.compile``."""
+    """Return ``(cache_hash, already_on_disk)`` matching ``triton.compile``."""
     src_any: Any = src
     backend_any: Any = backend
     options_any: Any = options
-    extra_options = src_any.parse_options()
-    parsed_opts = backend_any.parse_options(dict(options_any.__dict__, **extra_options))
+    parsed_opts = backend_any.parse_options(dict(options_any.__dict__, **src_any.parse_options()))
     key = get_cache_key(src_any, backend_any, parsed_opts, env_vars=env_vars)
-    runtime_knobs: Any = knobs.runtime
-    hook = getattr(runtime_knobs, "add_stages_inspection_hook", None)
+    hook = getattr(knobs.runtime, "add_stages_inspection_hook", None)
     if hook is not None:
-        inspect_stages_key, _ = hook()
-        key += inspect_stages_key
+        key += hook()[0]
     cache_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
     if knobs.compilation.always_compile:
         return cache_hash, False
-    fn_cache_manager = get_cache_manager(cache_hash)
     metadata_filename = f"{src_any.name[:150]}.json"
-    metadata_group = fn_cache_manager.get_group(metadata_filename) or {}
+    metadata_group = get_cache_manager(cache_hash).get_group(metadata_filename) or {}
     return cache_hash, metadata_group.get(metadata_filename) is not None
 
 
@@ -159,19 +137,11 @@ class PrecompilePool:
             self._executor.shutdown(wait=True)
             self._executor = None
 
-    def capture(
+    def _capture(
         self,
         probes: Iterable[Callable[[], object]],
-        *,
-        skip_errors: tuple[type[BaseException], ...] = (OutOfResources,),
+        skip_errors: tuple[type[BaseException], ...],
     ) -> list[CompileJob]:
-        """Dry-run ``probes`` with zero GPU launches and return unique uncached ``CompileJob``s."""
-        if self.max_workers <= 1:
-            return []
-        _, hook_pickleable = _active_stage_hook()
-        if not hook_pickleable:
-            return []
-
         env_vars = get_cache_invalidating_env_vars()
         seen_mem: set[tuple[int, object]] = set()
         jobs: dict[str, CompileJob] = {}
@@ -181,11 +151,7 @@ class PrecompilePool:
         orig_run = jit_cls.run
         orig_do_compile = jit_cls._do_compile
 
-        def _warmup_only_run(
-            jit_self: object,
-            *args: object,
-            **kwargs: object,
-        ) -> object:
+        def _warmup_only_run(jit_self: object, *args: object, **kwargs: object) -> object:
             kwargs["warmup"] = True
             return orig_run(jit_self, *args, **kwargs)
 
@@ -205,14 +171,14 @@ class PrecompilePool:
             seen_mem.add(mem_key)
 
             jit_any: Any = jit_self
-            qualname = getattr(jit_any.fn, "__qualname__", "")
             module = getattr(jit_any.fn, "__module__", "")
+            qualname = getattr(jit_any.fn, "__qualname__", "")
             if not module or not qualname or "<locals>" in qualname:
                 return None
 
             _, _, tgt, backend, _ = jit_any.device_caches[device]
             src = jit_any.ASTSource(jit_any, signature, constexprs, attrs)
-            cache_hash, on_disk = _compute_disk_cache_hash(src, backend, options, env_vars)
+            cache_hash, on_disk = _disk_cache_hash(src, backend, options, env_vars)
             if on_disk or cache_hash in attempted or cache_hash in jobs:
                 return None
 
@@ -251,54 +217,37 @@ class PrecompilePool:
 
         return list(jobs.values())
 
-    def compile_jobs(self, jobs: Sequence[CompileJob]) -> PrecompileStats:
-        """Compile uncached ``jobs`` across spawned pure-CPU workers into Triton's disk cache."""
-        pending = [job for job in jobs if job.cache_hash not in self._attempted]
-        if not pending or self.max_workers <= 1:
-            return PrecompileStats(captured=len(pending))
-        if self._executor is None and len(pending) < 2:
-            return PrecompileStats(captured=len(pending))
+    def precompile(
+        self,
+        probes: Iterable[Callable[[], object]],
+        *,
+        skip_errors: tuple[type[BaseException], ...] = (OutOfResources,),
+    ) -> int:
+        """Capture and compile unique uncached kernels for ``probes``; return count compiled."""
+        if self.max_workers <= 1:
+            return 0
+        stage_hook, hook_ok = _pickleable_stage_hook()
+        if not hook_ok:
+            return 0
+        jobs = self._capture(probes, skip_errors)
+        if not jobs or (self._executor is None and len(jobs) < 2):
+            return 0
 
-        stage_hook, hook_pickleable = _active_stage_hook()
-        if not hook_pickleable:
-            return PrecompileStats(captured=len(pending))
-
-        for job in pending:
-            self._attempted.add(job.cache_hash)
-
-        t0 = time.perf_counter()
+        self._attempted.update(job.cache_hash for job in jobs)
         if self._executor is None:
-            cache_dir = str(knobs.cache.dir)
-            extra_sys_path = tuple(p for p in sys.path if p)
-            ctx = multiprocessing.get_context("spawn")
             self._executor = ProcessPoolExecutor(
                 max_workers=self.max_workers,
-                mp_context=ctx,
+                mp_context=multiprocessing.get_context("spawn"),
                 initializer=_worker_init,
-                initargs=(cache_dir, extra_sys_path, stage_hook),
+                initargs=(str(knobs.cache.dir), tuple(p for p in sys.path if p), stage_hook),
             )
-
-        compiled = 0
-        failed = 0
-        futures = [self._executor.submit(_compile_one, job) for job in pending]
-        for fut in as_completed(futures):
-            _, ok, _ = fut.result()
-            if ok:
-                compiled += 1
-            else:
-                failed += 1
-        return PrecompileStats(
-            captured=len(pending),
-            compiled=compiled,
-            failed=failed,
-            elapsed_s=time.perf_counter() - t0,
-        )
+        futures = [self._executor.submit(_compile_one, job) for job in jobs]
+        return sum(1 for fut in as_completed(futures) if fut.result())
 
 
 __all__ = [
     "CompileJob",
     "PrecompilePool",
-    "PrecompileStats",
     "default_compile_workers",
     "is_capturing",
 ]
