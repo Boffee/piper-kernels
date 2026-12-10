@@ -9,7 +9,10 @@ import ast
 import difflib
 import importlib
 import inspect
+import io
 import os
+import re
+import tokenize
 import types
 import typing
 from pathlib import Path
@@ -952,6 +955,50 @@ def test_architecture_detectors_catch_violations() -> None:
         == []
     )
 
+    # 3-pillar tuning purity detector self-tests.
+    assert _tuning_purity_violations(
+        "import torch\nfrom ..contracts import AttentionPlan\n",
+        Path("attention/_trellis_kv/_nvidia/tuning/_common.py"),
+        {"piper_kernels.attention._trellis_kv.contracts.AttentionPlan"},
+    )
+    assert _tuning_purity_violations(
+        "from ._common import Rule\ndef helper(): return 1\n",
+        Path("attention/_trellis_kv/_nvidia/tuning/sm120.py"),
+        set(),
+    )
+    assert (
+        _tuning_purity_violations(
+            "from __future__ import annotations\nfrom ._common import Rule\nTUNING = ()\n",
+            Path("attention/_trellis_kv/_nvidia/tuning/sm120.py"),
+            set(),
+        )
+        == []
+    )
+
+    # 3-pillar vendor backend purity detector self-tests.
+    bad_backend = (
+        "# pyright: reportArgumentType=false\n"
+        "import torch\n"
+        "def run(t):\n"
+        "    if t.is_sm12x:\n"
+        "        with device_context(dev): pass\n"
+    )
+    backend_issues = _vendor_backend_purity_violations(bad_backend)
+    assert any("pyright" in msg for msg in backend_issues)
+    assert any("torch" in msg for msg in backend_issues)
+    assert any("device_context" in msg for msg in backend_issues)
+    assert any("arch predicate" in msg for msg in backend_issues)
+    assert any("BACKEND" in msg for msg in backend_issues)
+    assert any("make_backend" in msg for msg in backend_issues)
+    good_backend = (
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    import torch\n"
+        "def make_backend(arch=None): return arch\n"
+        "BACKEND = make_backend()\n"
+    )
+    assert _vendor_backend_purity_violations(good_backend) == []
+
 
 def test_every_native_launch_and_descriptor_has_an_explicit_device_context() -> None:
     """Audit native launch ownership across src/ without importing optional dependencies."""
@@ -1482,6 +1529,216 @@ def test_tuning_and_policy_modules_are_triton_free() -> None:
     )
 
 
+_BANNED_TUNING_MODULES = frozenset({"kernels", "dispatch", "_planning", "triton"})
+_BANNED_TUNING_CONTRACT_SUFFIXES = ("Plan", "Inputs", "Backend")
+_PER_GPU_BANNED_NODES = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.If,
+    ast.IfExp,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.Match,
+)
+_TYPE_IGNORE_COMMENT_RE = re.compile(r"#\s*(?:pyright\s*:|type\s*:\s*ignore)")
+
+
+def _is_type_checking_guard(node: ast.If) -> bool:
+    test = node.test
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _is_per_gpu_tuning_table(rel: Path) -> bool:
+    return "tuning" in rel.parts[:-1] and not rel.stem.startswith("_")
+
+
+def _has_top_level_assignment(tree: ast.Module, name: str) -> bool:
+    return any(
+        (
+            isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)
+        )
+        or (isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == name)
+        for n in tree.body
+    )
+
+
+def _per_gpu_table_violations(tree: ast.Module) -> list[str]:
+    issues: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            issues.append(f"L{node.lineno}: per-GPU table may only import from ._common")
+        elif isinstance(node, ast.ImportFrom):
+            is_future = node.level == 0 and node.module == "__future__"
+            is_common = node.level == 1 and node.module == "_common"
+            if not (is_future or is_common):
+                issues.append(f"L{node.lineno}: per-GPU table may only import from ._common")
+    for node in ast.walk(tree):
+        if isinstance(node, _PER_GPU_BANNED_NODES):
+            issues.append(
+                f"L{node.lineno}: per-GPU table must be pure data (found {type(node).__name__})"
+            )
+    if not _has_top_level_assignment(tree, "TUNING"):
+        issues.append("missing top-level TUNING table assignment")
+    return issues
+
+
+def _tuning_purity_violations(
+    source: str,
+    rel: Path,
+    import_targets: set[str],
+) -> list[str]:
+    """Return 3-pillar purity violations for a modern tuning/ or _tuning.py module."""
+    tree = ast.parse(source, filename=rel.as_posix())
+    issues: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "torch" or alias.name.startswith("torch."):
+                    issues.append(f"L{node.lineno}: forbidden torch import ({alias.name})")
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module
+            and (node.module == "torch" or node.module.startswith("torch."))
+        ):
+            issues.append(f"L{node.lineno}: forbidden torch import ({node.module})")
+
+    for target in sorted(import_targets):
+        parts = target.split(".")
+        if any(part in _BANNED_TUNING_MODULES for part in parts):
+            issues.append(f"forbidden runtime import ({target})")
+        if "contracts" in parts and parts[-1].endswith(_BANNED_TUNING_CONTRACT_SUFFIXES):
+            issues.append(f"forbidden plan/backend contract import ({target})")
+
+    if _is_per_gpu_tuning_table(rel):
+        issues.extend(_per_gpu_table_violations(tree))
+    return issues
+
+
+def _runtime_torch_imports(tree: ast.Module) -> list[int]:
+    """Return line numbers of ``torch`` imports outside ``if TYPE_CHECKING:`` guards."""
+    lines: list[int] = []
+
+    def _visit(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.If) and _is_type_checking_guard(stmt):
+                _visit(stmt.orelse)
+                continue
+            if isinstance(stmt, ast.Import):
+                if any(a.name == "torch" or a.name.startswith("torch.") for a in stmt.names):
+                    lines.append(stmt.lineno)
+            elif (
+                isinstance(stmt, ast.ImportFrom)
+                and stmt.level == 0
+                and stmt.module
+                and (stmt.module == "torch" or stmt.module.startswith("torch."))
+            ):
+                lines.append(stmt.lineno)
+            else:
+                for child_field in ("body", "orelse", "finalbody"):
+                    child = getattr(stmt, child_field, None)
+                    if isinstance(child, list) and child and isinstance(child[0], ast.stmt):
+                        _visit(child)
+                for handler in getattr(stmt, "handlers", ()):
+                    _visit(handler.body)
+                for case in getattr(stmt, "cases", ()):
+                    _visit(case.body)
+
+    _visit(tree.body)
+    return lines
+
+
+def _has_type_ignore_comment(source: str) -> bool:
+    return any(
+        tok.type == tokenize.COMMENT and _TYPE_IGNORE_COMMENT_RE.search(tok.string)
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline)
+    )
+
+
+def _vendor_backend_purity_violations(source: str, filename: str = "<string>") -> list[str]:
+    """Return 3-pillar purity violations for a vendor ``backend.py`` module."""
+    tree = ast.parse(source, filename=filename)
+    issues: list[str] = []
+    if _has_jit_decorator(tree):
+        issues.append("contains @jit/@autotune kernel decorator (move kernels into kernels/)")
+    if _has_type_ignore_comment(source):
+        issues.append(
+            "contains # pyright:/# type: ignore directive (move dynamic launches into kernels/)"
+        )
+    for lineno in _runtime_torch_imports(tree):
+        issues.append(f"L{lineno}: runtime torch import (guard under TYPE_CHECKING)")
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Name) and node.id == "device_context") or (
+            isinstance(node, ast.Attribute) and node.attr == "device_context"
+        ):
+            issues.append(
+                f"L{node.lineno}: references device_context (move launches into kernels/)"
+            )
+    for lineno, attr in _shared_arch_predicate_hits(source, filename):
+        issues.append(f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/")
+    if not _has_top_level_assignment(tree, "BACKEND"):
+        issues.append("missing top-level BACKEND singleton")
+    has_factory = any(
+        isinstance(n, ast.FunctionDef) and n.name == "make_backend" for n in tree.body
+    )
+    if not has_factory:
+        issues.append("missing top-level make_backend(arch=None) factory")
+    return issues
+
+
+def test_tuning_modules_are_pure_data() -> None:
+    """Enforce zero-crossing tuning/ purity (no torch/kernels/plans; pure-data per-GPU tables)."""
+    violations: dict[str, list[str]] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        is_modern_tuning = rel.stem in ("tuning", "_tuning") or any(
+            part in ("tuning", "_tuning") for part in rel.parts[:-1]
+        )
+        if not is_modern_tuning:
+            continue
+        issues = _tuning_purity_violations(
+            path.read_text(encoding="utf-8"),
+            rel,
+            _resolve_src_import_targets(path),
+        )
+        if issues:
+            violations[rel.as_posix()] = issues
+
+    assert not violations, (
+        "Modern tuning/ and _tuning.py modules must stay pure data (no torch, kernels/, "
+        "dispatch, or *Plan/*Inputs/*Backend imports; per-GPU tables must contain no functions "
+        f"or control flow — see docs/dev/accelerators.md): {violations}"
+    )
+
+
+def test_vendor_backends_are_pure_planners() -> None:
+    """Keep vendor backend.py modules pure 1-shot planners bridging tuning/ to kernels/."""
+    violations: dict[str, list[str]] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        if (
+            rel.name != "backend.py"
+            or len(rel.parts) < 2
+            or rel.parts[-2] not in ("_nvidia", "_amd")
+        ):
+            continue
+        issues = _vendor_backend_purity_violations(path.read_text(encoding="utf-8"), rel.as_posix())
+        if issues:
+            violations[rel.as_posix()] = issues
+
+    assert not violations, (
+        "Vendor backend.py modules must remain pure planners (zero JIT kernels, zero "
+        "device_context/runtime torch launches, zero # pyright ignores, zero arch predicates, "
+        f"exporting BACKEND + make_backend — see docs/dev/accelerators.md): {violations}"
+    )
+
+
 def test_kernel_packages_do_not_import_tuning() -> None:
     """Keep pure GPU kernel packages free of tuning imports (only backend bridges them)."""
     violations: list[tuple[str, str]] = []
@@ -1499,6 +1756,25 @@ def test_kernel_packages_do_not_import_tuning() -> None:
     assert not violations, (
         "Pure GPU kernel packages under kernels/ must not import tuning modules; "
         f"bridge tuning -> kernels in backend.py instead: {violations}"
+    )
+
+
+def test_vendor_kernels_have_no_arch_predicates() -> None:
+    """Keep hardware-architecture predicates out of vendor kernels/ (route via tuning/ instead)."""
+    offenders: dict[str, list[tuple[int, str]]] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        if "kernels" not in rel.parts[:-1] or not any(
+            part in ("_nvidia", "_amd") for part in rel.parts[:-1]
+        ):
+            continue
+        hits = _shared_arch_predicate_hits(path.read_text(encoding="utf-8"), rel.as_posix())
+        if hits:
+            offenders[rel.as_posix()] = hits
+
+    assert not offenders, (
+        "Vendor kernels/ packages must not branch on hardware-arch predicates; select kernel "
+        f"variants and knobs in tuning/ + backend.py instead: {offenders}"
     )
 
 

@@ -58,7 +58,7 @@ addopts = ["-n", "auto", "--dist", "worksteal"]
 markers = [
     "gpu: requires a compatible accelerator (CUDA or ROCm, depending on the test)",
 ]
-pythonpath = ["benchmarks"]
+pythonpath = ["benchmarks", "."]
 testpaths = ["tests"]
 
 [tool.ruff]
@@ -112,7 +112,7 @@ max-args = 10
 known-first-party = ["piper_kernels"]
 
 [tool.pyright]
-include = ["src/piper_kernels", "benchmarks"]
+include = ["src/piper_kernels", "benchmarks", "scripts"]
 exclude = ["tests"]
 pythonVersion = "3.14"
 typeCheckingMode = "standard"

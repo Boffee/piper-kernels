@@ -35,17 +35,22 @@ control plane, per-accelerator compute & tuning**:
   2. **Single front door into `_nvidia/` and `_amd/`:** shared code may only enter a vendor
      folder through `backend.py`, `__init__.py`, or Triton-free `tuning.py` / `tuning/`
      (legacy `policy.py`)—never reaching directly into internal kernel or `isa.py` modules.
-  3. **Three-pillar vendor layout & zero-crossing walls:**
+  3. **Three-pillar vendor layout & zero-crossing walls (all zero-allowlist in `tests/test_architecture.py`):**
      - `tuning/` (or `tuning.py`): pure static per-GPU data (`*Config`, `*Rule`, `*Tuning`) —
-       strictly **zero Triton imports** and **zero `contracts.py` plan classes**. Owns 100% of
-       performance knobs and hardware scratch/residency budgets.
+       strictly **zero Triton/torch/kernels/dispatch imports** and **zero `contracts.py`
+       `*Plan`/`*Inputs`/`*Backend` imports**, with pure-data per-GPU table files (`sm120.py`,
+       `gfx1201.py`, …; no functions or control flow, exporting `TUNING`), enforced by
+       `test_tuning_modules_are_pure_data`. Owns 100% of performance knobs and hardware
+       scratch/residency budgets.
      - `kernels/`: pure `@triton.jit` / `@gluon.jit` / ISA GPU compute plus any mechanical
        kernel-ABI scratchpad/bit-packing launcher taking primitive ints — strictly **zero
-       `tuning/` imports** (enforced by `test_kernel_packages_do_not_import_tuning`).
-     - `backend.py`: the **only** host bridge resolving `tuning/` into 1-shot `contracts.py`
-       `*Plan` objects and binding `kernels/` (flat backend class exposing
-       `BACKEND = make_backend()` and `make_backend(arch)` for zero-monkeypatch offline
-       autotuning and pure-CPU `.plan(...)` testing).
+       `tuning/` imports** (`test_kernel_packages_do_not_import_tuning`) and **zero
+       hardware-arch predicates** (`test_vendor_kernels_have_no_arch_predicates`).
+     - `backend.py`: pure 1-shot planner bridging `tuning/` into `contracts.py` `*Plan`
+       objects and binding `kernels/` — strictly **zero `@jit` decorators, zero
+       `device_context`/runtime `torch` imports, zero `# pyright:` silences, and zero
+       hardware-arch predicates**, exporting `BACKEND` and `make_backend(arch=None)`
+       (`test_vendor_backends_are_pure_planners`).
   4. **No sideways vendor imports:** never import another feature's `_nvidia/` or `_amd/`
      folder.
 - **Strict 4-concept naming inside operator packages:**
