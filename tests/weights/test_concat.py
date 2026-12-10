@@ -116,8 +116,9 @@ def _assert_owning_and_metadata(result: QuantizedWeight, sources: list[Quantized
     assert result.dtype is first.dtype
     assert result.device == first.device
     assert result.shape == (sum(w.shape[0] for w in sources), first.shape[1])
-    assert result.__tensor_flatten__() == first.__tensor_flatten__()
     names, _ = result.__tensor_flatten__()
+    assert names == first.__tensor_flatten__()[0]
+    assert result.as_storage()[1] == first.as_storage()[1]
     for name in names:
         out_tensor = getattr(result, name)
         assert out_tensor.is_contiguous()

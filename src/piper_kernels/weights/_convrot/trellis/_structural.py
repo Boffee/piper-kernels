@@ -118,6 +118,50 @@ def _gather_variable_row_blocks(
     return out
 
 
+def _shard_uniform_trellis(
+    weight: ConvRotTrellisTensor,
+    *,
+    uniform_w: int,
+    blocks_per_row: int,
+    dim: int,
+    start: int,
+    length: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    from .tensor import _materialize_uniform_row_offsets  # noqa: PLC0415
+
+    rows = int(weight.block_scales.shape[0])
+    if dim == 0:
+        row_bytes = uniform_w * blocks_per_row
+        bitstreams = weight.bitstreams.narrow(0, start * row_bytes, length * row_bytes).clone(
+            memory_format=torch.contiguous_format
+        )
+        block_scales = weight.block_scales.narrow(0, start, length)
+        scale = weight.scale.narrow(0, start, length)
+        row_offsets = _materialize_uniform_row_offsets(length, uniform_w, like=bitstreams)
+        return bitstreams, block_scales, scale, row_offsets, uniform_w
+
+    block_start = start // weight.block_size
+    block_length = length // weight.block_size
+    out_uniform_w = uniform_w
+    if block_length == 0:
+        out_uniform_w = 0
+        bitstreams = weight.bitstreams.new_empty((0,))
+        row_offsets = _materialize_uniform_row_offsets(rows, 0, like=bitstreams)
+    elif rows == 0 or blocks_per_row == 0:
+        bitstreams = weight.bitstreams.new_empty((0,))
+        row_offsets = weight.row_offsets.clone(memory_format=torch.contiguous_format)
+    else:
+        bitstreams = (
+            weight.bitstreams.view(rows, blocks_per_row, uniform_w)
+            .narrow(1, block_start, block_length)
+            .clone(memory_format=torch.contiguous_format)
+            .reshape(-1)
+        )
+        row_offsets = weight.row_offsets.clone(memory_format=torch.contiguous_format)
+    block_scales = weight.block_scales.narrow(1, block_start, block_length)
+    return bitstreams, block_scales, weight.scale, row_offsets, out_uniform_w
+
+
 def shard_trellis_weight(
     weight: ConvRotTrellisTensor,
     dim: int,
@@ -149,7 +193,18 @@ def shard_trellis_weight(
     _, metadata = weight.__tensor_flatten__()
     blocks_per_row = int(weight.block_scales.shape[1])
     bitstream_bytes = int(weight.bitstreams.numel())
-    if dim == 0:
+    uniform_w = weight._uniform_bytes_per_block
+    out_uniform_w = uniform_w
+    if uniform_w is not None:
+        bitstreams, block_scales, scale, row_offsets, out_uniform_w = _shard_uniform_trellis(
+            weight,
+            uniform_w=uniform_w,
+            blocks_per_row=blocks_per_row,
+            dim=dim,
+            start=start,
+            length=length,
+        )
+    elif dim == 0:
         offsets_cpu, _ = _read_row_offsets_cpu(
             weight.row_offsets,
             blocks_per_row=blocks_per_row,
@@ -199,6 +254,10 @@ def shard_trellis_weight(
         tensors["act_per_tensor_scale"] = weight.act_per_tensor_scale.clone(
             memory_format=torch.contiguous_format
         )
+    if out_uniform_w is None:
+        metadata.pop("_uniform_bytes_per_block", None)
+    else:
+        metadata["_uniform_bytes_per_block"] = out_uniform_w
     return cast(
         "ConvRotTrellisTensor",
         type(weight).__tensor_unflatten__(tensors, metadata, None, None),
@@ -242,6 +301,12 @@ def concat_trellis_rows(
     first = weights[0]
     device = first.device
     _, metadata = first.__tensor_flatten__()
+    uniform_widths = {w._uniform_bytes_per_block for w in weights}
+    shared_uniform_w: int | None = (
+        first._uniform_bytes_per_block
+        if len(uniform_widths) == 1 and first._uniform_bytes_per_block is not None
+        else None
+    )
     act_scale = merge_act_per_tensor_scales(
         [w.act_per_tensor_scale for w in weights], prefix=cls.__name__
     )
@@ -252,7 +317,16 @@ def concat_trellis_rows(
         or detect_fake_mode() is not None
         or any(isinstance(w.bitstreams, FakeTensor) for w in weights)
     )
-    if is_unmaterialized:
+    if shared_uniform_w is not None:
+        from .tensor import _materialize_uniform_row_offsets  # noqa: PLC0415
+
+        if total_rows * shared_uniform_w > _INT32_MAX:
+            raise ValueError("ConvRot Trellis concatenated row_offsets exceed int32 range")
+        bitstreams = _cat_or_clone([w.bitstreams for w in weights])
+        row_offsets = _materialize_uniform_row_offsets(
+            total_rows, shared_uniform_w, like=bitstreams
+        )
+    elif is_unmaterialized:
         bitstreams = _cat_or_clone([w.bitstreams for w in weights])
         row_offsets = first.row_offsets.new_empty((total_rows + 1,))
     else:
@@ -297,6 +371,9 @@ def concat_trellis_rows(
     }
     if act_scale is not None:
         tensors["act_per_tensor_scale"] = act_scale
+    metadata.pop("_uniform_bytes_per_block", None)
+    if shared_uniform_w is not None:
+        metadata["_uniform_bytes_per_block"] = shared_uniform_w
     return cast(
         "ConvRotTrellisTensor",
         cls.__tensor_unflatten__(tensors, metadata, None, None),

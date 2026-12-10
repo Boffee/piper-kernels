@@ -236,7 +236,7 @@ class ConvRotTrellisTensor(QuantizedWeight):
   attr transposed: bool
   attr variable_storage_slots: tuple
   classmethod from_hp(cls, hp_tensor: torch.Tensor, *, group_size: int, code_bits: float | torch.Tensor, block_size: int | None = None, hessian: torch.Tensor | TrellisHessian | None = None, hessian_damping: float | None = None, act_per_tensor_scale: torch.Tensor | None = None) -> ConvRotTrellisTensor
-  classmethod from_quantized(cls, bitstreams: torch.Tensor, block_scales: torch.Tensor, scale: torch.Tensor, row_offsets: torch.Tensor, *, block_size: int, group_size: int, logical_dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None, slot_offsets: torch.Tensor | None = None) -> ConvRotTrellisTensor
+  classmethod from_quantized(cls, bitstreams: torch.Tensor, block_scales: torch.Tensor, scale: torch.Tensor, row_offsets: torch.Tensor | None = None, *, block_size: int, group_size: int, logical_dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None, slot_offsets: torch.Tensor | None = None) -> ConvRotTrellisTensor
   def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> ColSlicePlan
   def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor
   def empty_active(self, target_type: type[torch.Tensor], *, device: torch.device | str) -> torch.Tensor

@@ -7,6 +7,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.weights`: added uniform Trellis storage support on `ConvRotTrellisTensor`
+  (omitting `row_offsets` and 3-D `slot_offsets`, storing 2-D `[out, row_bytes]` or 3-D
+  `[num_slots, out, row_bytes]` `bitstreams` including zero-copy outer-strided 1-DMA slabs) with
+  O(1) `TrellisLayout.from_storage` rate derivation, zero-CPU-I/O `validate_cpu_slots` /
+  `row_slice_plan` / `col_slice_plan` / `shard_quantized_weight`, automatic uniform export from
+  scalar `from_hp(..., code_bits=float)`, and zero GPU kernel or metadata schema changes.
 - `piper_kernels.attention`: added KV-only mode (`query=None`) to `prepare_attention_qkv`
   so MTP KV-only catchup and MTP prefill can run fused K-norm, partial split-half RoPE,
   and flat/paged K/V scatter (returning `None` or `k_out` when `return_k=True`) without

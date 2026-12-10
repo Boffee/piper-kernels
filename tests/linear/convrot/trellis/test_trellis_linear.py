@@ -448,9 +448,9 @@ def test_boundary_validation_and_autograd_rejection() -> None:
             torch.stack((bitstreams, bitstreams), dim=-1)[..., 0],
             block_scales,
             scale,
-            offsets,
             block_size=128,
             group_size=64,
+            row_offsets=offsets,
         )
 
     weight = ConvRotTrellisTensor.from_quantized(
