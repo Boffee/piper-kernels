@@ -674,6 +674,7 @@ def _trellis_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode ke
         warp_sync()
 
     COMPACT_PER_Q: gl.constexpr = (not IS_FALLBACK_M0) and IS_SPARSE_BLK4 and SPARSE_PER_QUERY
+    COMPACT_MULTI_BLK: gl.constexpr = COMPACT_PER_Q and (M_BLOCKS_PER_Q > 1)
     OUT_M_STEP: gl.constexpr = GQA if COMPACT_PER_Q else BLOCK_M
     m_out_stride = M_pad if IS_FALLBACK_M0 else ((GQA * seq_q) if PACK_GQA else seq_q)
 
@@ -703,12 +704,19 @@ def _trellis_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode ke
         SPARSE_GROUP_Q,
         FALLBACK_M_PAD,
         GQA,
+        False,
+        COMPACT_MULTI_BLK,
+        M_BLOCKS_PER_Q,
+        BLOCK_M,
     )
-    m_limit = (
-        GQA
-        if (IS_FALLBACK_M0 or COMPACT_PER_Q)
-        else (m_out_stride - m_block_e.to(gl.int32) * BLOCK_M)
-    )
+    if IS_FALLBACK_M0:
+        m_limit = GQA
+    elif COMPACT_MULTI_BLK:
+        m_limit = GQA - (m_block_e % M_BLOCKS_PER_Q).to(gl.int32) * BLOCK_M
+    elif COMPACT_PER_Q:
+        m_limit = GQA
+    else:
+        m_limit = m_out_stride - m_block_e.to(gl.int32) * BLOCK_M
 
     if (not SPLIT_D) and NUM_WARPS > 1:
         gl.barrier()
@@ -765,11 +773,16 @@ def _trellis_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode ke
 
         sc0 = my_w0 * inv_g0
         sc1 = my_w1 * inv_g1
-        m_row_tile_e = (
-            ((m_block_e // SPARSE_GROUP_Q) * FALLBACK_M_PAD + (m_block_e % SPARSE_GROUP_Q) * GQA)
-            if IS_FALLBACK_M0
-            else (m_block_e * OUT_M_STEP)
-        )
+        if IS_FALLBACK_M0:
+            m_row_tile_e = (m_block_e // SPARSE_GROUP_Q) * FALLBACK_M_PAD + (
+                m_block_e % SPARSE_GROUP_Q
+            ) * GQA
+        elif COMPACT_MULTI_BLK:
+            m_row_tile_e = (m_block_e // M_BLOCKS_PER_Q) * GQA + (
+                m_block_e % M_BLOCKS_PER_Q
+            ) * BLOCK_M
+        else:
+            m_row_tile_e = m_block_e * OUT_M_STEP
         out_tile_base = (split_base + m_row_tile_e) * HEAD_DIM
         gl.barrier()
 

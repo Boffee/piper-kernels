@@ -11,7 +11,7 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.runtime import device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._planning import build_attention_plan, prepare_attention_stages
+from .._planning import build_attention_plan, cdiv, prepare_attention_stages
 from ..contracts import (
     TRELLIS_KV_STATE_BITS,
     AttentionInputs,
@@ -24,14 +24,15 @@ from .kernels import (
     _build_sparse_union_hash_amd_kernel,
     _trellis_decode_m0_amd_kernel,
     _trellis_prefill_m1_amd_kernel,
-    launch_viterbi_encode_amd,
 )
+from .launch import launch_viterbi_encode_amd
 from .tuning import (
     AMD_SPARSE_UNION_HASH_CAP,
     AMD_SPARSE_UNION_HASH_MAX_DUPS,
     AMD_SPARSE_UNION_HASH_WARPS,
     AmdArchTuning,
     DecodeM0Config,
+    EncoderTuning,
     FrozenConfig,
     PrefillM1Config,
     match_reduce_rule,
@@ -98,10 +99,18 @@ class AmdBackend:
         *,
         bpw: int,
         num_wgps: int,
+        head_dim: int = 128,
+        total_tokens: int = 64,
+        fuse_kv: bool = True,
     ) -> EncoderPlan:
         """Resolve an AMD Viterbi encoder plan for a pinned ``arch`` (CPU-testable)."""
-        return self._plan_encoder_for_arch(
-            self._pinned_arch("plan_encoder_for_wgps"), num_wgps, bpw
+        return self._plan_encoder(
+            self._pinned_arch("plan_encoder_for_wgps").encoder,
+            num_wgps,
+            bpw=bpw,
+            head_dim=head_dim,
+            total_tokens=total_tokens,
+            fuse_kv=fuse_kv,
         )
 
     def plan_encoder(
@@ -114,26 +123,54 @@ class AmdBackend:
         fuse_kv: bool,
     ) -> EncoderPlan:
         """Resolve AMD Viterbi encoder plan in one shot."""
-        del head_dim, total_tokens, fuse_kv
-        return self._plan_encoder_for_arch(
-            self._arch_for(device), max(1, device_sm_count(device)), bpw
+        return self._plan_encoder(
+            self._arch_for(device).encoder,
+            max(1, device_sm_count(device)),
+            bpw=bpw,
+            head_dim=head_dim,
+            total_tokens=total_tokens,
+            fuse_kv=fuse_kv,
         )
 
     @staticmethod
-    def _plan_encoder_for_arch(
-        arch: AmdArchTuning,
+    def _plan_encoder(
+        enc: EncoderTuning,
         num_wgps: int,
+        *,
         bpw: int,
+        head_dim: int,
+        total_tokens: int,
+        fuse_kv: bool,
     ) -> EncoderPlan:
-        enc = arch.encoder
+        wgps = max(1, num_wgps)
+        l_bits = TRELLIS_KV_STATE_BITS
+        m_bits = l_bits - bpw
+        cap = 1 << m_bits
+        threads = min(max(32, cap), 256)
+        use_readlane = (m_bits < bpw) and (cap == 32)
+        bp_itemsize = 2 if bpw == 2 else 4
+        bp_step_stride = cap * (2 if bpw > 4 else 1)
+        lds_bytes = (1 << l_bits) * 4 + (0 if use_readlane else (2 * cap * 16))
+        ctas_per_wgp = max(1, min(enc.wgp_lds_bytes // lds_bytes, enc.wgp_max_threads // threads))
+        bp_bytes_per_grp = head_dim * bp_step_stride * bp_itemsize
+        max_slots_by_l2 = max(wgps, (enc.l2_budget_mb * 1024 * 1024) // max(1, bp_bytes_per_grp))
+        num_groups = cdiv(total_tokens, 8)
+        total_groups = (2 * num_groups) if fuse_kv else num_groups
+        grid_ctas = max(1, min(total_groups, wgps * ctas_per_wgp, max_slots_by_l2))
+        num_warps = threads // 32
         return EncoderPlan(
             rht_num_warps=enc.rht_num_warps,
+            grid_ctas=grid_ctas,
+            num_warps=num_warps,
             run_fused=partial(
                 launch_viterbi_encode_amd,
                 bpw=bpw,
-                wgp_lds_bytes=enc.wgp_lds_bytes,
-                l2_budget_mb=enc.l2_budget_mb,
-                num_wgps=max(1, num_wgps),
+                cap=cap,
+                threads=threads,
+                use_readlane=use_readlane,
+                bp_step_stride=bp_step_stride,
+                grid_ctas=grid_ctas,
+                num_warps=num_warps,
             ),
         )
 
@@ -198,6 +235,7 @@ class AmdBackend:
             reduce_block_s=reduce_block_s,
             reduce_num_warps=reduce_num_warps,
             use_last_cta_quant=use_last_cta_quant,
+            recip_scale=True,
             reduce_kwargs=_LDS_FENCE_OPTS,
             quant_stride64_kwargs=_LDS_FENCE_OPTS,
         )

@@ -31,6 +31,8 @@ class EncoderPlan:
     """1-shot backend plan for one Trellis KV page-freeze call."""
 
     rht_num_warps: int
+    grid_ctas: int
+    num_warps: int
     run_fused: Callable[..., None]
 
 
@@ -120,6 +122,7 @@ class AttentionPlan:
     reduce_block_s: int
     reduce_num_warps: int
     use_last_cta_quant: bool
+    recip_scale: bool = False
     # Optional vendor-only compiler/PDL extras and optional 2-stage pre-reduce
     prep_kwargs: Mapping[str, object] = EMPTY_KWARGS
     tail_kwargs: Mapping[str, object] = EMPTY_KWARGS

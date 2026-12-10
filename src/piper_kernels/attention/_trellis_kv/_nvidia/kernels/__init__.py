@@ -16,7 +16,7 @@ from . import (
     sparse_union,
 )
 from .decode import _trellis_decode_m0_nvidia_kernel
-from .encoder import _v1_viterbi_encode_paged_nvidia_kernel, launch_viterbi_encode_nvidia
+from .encoder import _v1_viterbi_encode_paged_nvidia_kernel
 from .prefill import _trellis_prefill_m1_nvidia_kernel
 from .prefill_ws import _trellis_prefill_m1_ws_sm12x_nvidia_kernel
 from .sparse_union import _build_sparse_union_hash_nvidia_kernel
@@ -31,7 +31,6 @@ __all__ = [
     "decode",
     "encoder",
     "isa",
-    "launch_viterbi_encode_nvidia",
     "prefill",
     "prefill_helpers",
     "prefill_ws",

@@ -221,6 +221,66 @@ def match_sparse_union(
     return clamp_sparse_union(cfg, gqa=gqa, seq_q=seq_q, max_blocks=max_blocks)
 
 
+def is_power_of_2(n: int) -> bool:
+    """Return whether ``n`` is a positive power of 2."""
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def validate_tail_rules(rules: tuple[Rule[TailConfig], ...], *, vendor: str) -> None:
+    """Validate catch-all completeness and physical bounds for shared ``TailConfig`` rules."""
+    for d in (128, 256):
+        t_rules = [r for r in rules if r.d == d]
+        if not any(r.max_m is None for r in t_rules):
+            raise ValueError(f"tail.rules missing catch-all (max_m=None) rule for d={d}")
+        for r in t_rules:
+            c = r.cfg
+            if (
+                c.bm not in (16, 32, 64)
+                or c.bn not in (16, 32, 64)
+                or not is_power_of_2(c.warps)
+                or c.stages < 1
+            ):
+                raise ValueError(f"Invalid {vendor} TailConfig for d={d}: {c}")
+
+
+def validate_sparse_union_tuning(
+    su: SparseUnionTuning,
+    *,
+    allowed_bms: tuple[int, ...],
+    max_hash_ucap: int,
+    vendor: str,
+) -> None:
+    """Validate warp bounds and SMEM/LDS hash or bitonic limits for ``SparseUnionTuning``."""
+    if su.max_warps < 1 or su.max_warps > 16 or not is_power_of_2(su.max_warps):
+        raise ValueError(
+            f"sparse_union.max_warps must be a power of 2 in 1..16, got {su.max_warps}"
+        )
+    for rule in su.rules:
+        match rule.cfg:
+            case None:
+                pass
+            case SparseUnionHashConfig(bm=bm, max_gq=gq, max_ratio=mr, max_ucap=cap):
+                if (
+                    bm not in allowed_bms
+                    or not 2 <= gq <= 32
+                    or mr < 2
+                    or not 1 <= cap <= max_hash_ucap
+                ):
+                    raise ValueError(f"Invalid {vendor} SparseUnionHashConfig: {rule.cfg}")
+            case SparseUnionBitonicConfig(bm=bm, max_gq=gq, max_ratio=mr, max_pad=pad):
+                if (
+                    bm not in allowed_bms
+                    or not 2 <= gq <= 16
+                    or mr < 2
+                    or pad < 32
+                    or not is_power_of_2(pad)
+                ):
+                    raise ValueError(f"Invalid {vendor} SparseUnionBitonicConfig: {rule.cfg}")
+            case SparseUnionSharedConfig(bm=bm, max_gq=gq, min_rows=min_rows):
+                if bm not in allowed_bms or not 2 <= gq <= 32 or min_rows < 1:
+                    raise ValueError(f"Invalid {vendor} SparseUnionSharedConfig: {rule.cfg}")
+
+
 __all__ = [
     "ReduceRule",
     "Rule",
@@ -233,8 +293,11 @@ __all__ = [
     "TailConfig",
     "clamp_sparse_union",
     "in_bounds",
+    "is_power_of_2",
     "match_rule",
     "match_sparse_union",
     "match_sparse_union_config",
     "match_split_k_rule",
+    "validate_sparse_union_tuning",
+    "validate_tail_rules",
 ]

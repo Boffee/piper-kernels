@@ -13,6 +13,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from .._planning import build_attention_plan, cdiv, prepare_attention_stages
 from ..contracts import (
     EMPTY_KWARGS,
+    TRELLIS_KV_STATE_BITS,
     AttentionInputs,
     AttentionPlan,
     EncoderPlan,
@@ -25,8 +26,8 @@ from .kernels import (
     _trellis_decode_m0_nvidia_kernel,
     _trellis_prefill_m1_nvidia_kernel,
     _trellis_prefill_m1_ws_sm12x_nvidia_kernel,
-    launch_viterbi_encode_nvidia,
 )
+from .launch import launch_viterbi_encode_nvidia
 from .tuning import (
     NVIDIA_SPARSE_UNION_HASH_CAP_32K,
     NVIDIA_SPARSE_UNION_HASH_CAP_64K,
@@ -34,6 +35,7 @@ from .tuning import (
     NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K,
     NVIDIA_SPARSE_UNION_HASH_WARPS,
     DecodeM0Config,
+    EncoderTuning,
     FrozenConfig,
     NvidiaArchTuning,
     PrefillM1Config,
@@ -190,8 +192,8 @@ class NvidiaBackend:
         num_sms: int,
     ) -> EncoderPlan:
         """Resolve an NVIDIA Viterbi encoder plan for a pinned ``arch`` (CPU-testable)."""
-        return self._plan_encoder_for_arch(
-            self._pinned_arch("plan_encoder_for_sms"),
+        return self._plan_encoder(
+            self._pinned_arch("plan_encoder_for_sms").encoder,
             num_sms,
             bpw=bpw,
             head_dim=head_dim,
@@ -209,8 +211,8 @@ class NvidiaBackend:
         fuse_kv: bool,
     ) -> EncoderPlan:
         """Resolve NVIDIA Viterbi encoder config and launcher in one shot."""
-        return self._plan_encoder_for_arch(
-            self._arch_for(device),
+        return self._plan_encoder(
+            self._arch_for(device).encoder,
             max(1, device_sm_count(device)),
             bpw=bpw,
             head_dim=head_dim,
@@ -219,8 +221,8 @@ class NvidiaBackend:
         )
 
     @staticmethod
-    def _plan_encoder_for_arch(
-        arch: NvidiaArchTuning,
+    def _plan_encoder(
+        enc: EncoderTuning,
         num_sms: int,
         *,
         bpw: int,
@@ -229,7 +231,6 @@ class NvidiaBackend:
         fuse_kv: bool,
     ) -> EncoderPlan:
         sms = max(1, num_sms)
-        enc = arch.encoder
         total_pairs = total_tokens if fuse_kv else (total_tokens // 2)
         cfg = match_encoder_rule(
             enc,
@@ -238,20 +239,48 @@ class NvidiaBackend:
             total_pairs=total_pairs,
             num_sms=sms,
         )
+        cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
+        bp_mode = 0 if bpw == 2 else (1 if bpw <= 4 else 2)
+        if cfg.pairs == 1:
+            num_grps_per_side = total_tokens // 2
+            bp_step_u32 = (
+                (cap // 8) if bp_mode == 0 else ((cap // 4) if bp_mode == 1 else (cap // 2))
+            )
+        else:
+            num_grps_per_side = cdiv(total_tokens, 8)
+            bp_step_u32 = (cap // 2) if bp_mode == 0 else (cap if bp_mode == 1 else cap * 2)
+        total_grps = (2 * num_grps_per_side) if fuse_kv else num_grps_per_side
+        needed_ctas = cdiv(total_grps, cfg.grps)
+        if cfg.smem_bp:
+            grid_ctas = needed_ctas
+        else:
+            bp_bytes_per_grp = head_dim * bp_step_u32 * 4
+            max_ctas_per_sm_by_mem = (enc.l2_budget_mb * 1024 * 1024) // max(
+                1, sms * bp_bytes_per_grp * cfg.grps
+            )
+            ctas_per_sm = max(1, min(cfg.ctas, max_ctas_per_sm_by_mem))
+            grid_ctas = min(needed_ctas, sms * ctas_per_sm)
+        grid_slots = grid_ctas * cfg.grps
+        num_warps = (cfg.grps * cfg.thr) // 32
         return EncoderPlan(
             rht_num_warps=enc.rht_num_warps,
+            grid_ctas=grid_ctas,
+            num_warps=num_warps,
             run_fused=partial(
                 launch_viterbi_encode_nvidia,
                 bpw=bpw,
+                cap=cap,
                 grps=cfg.grps,
                 thr=cfg.thr,
                 st=cfg.st,
                 pairs=cfg.pairs,
                 smem_bp=cfg.smem_bp,
                 dbuf=cfg.dbuf,
-                target_ctas=cfg.ctas,
-                l2_budget_mb=enc.l2_budget_mb,
-                num_sms=sms,
+                bp_step_u32=bp_step_u32,
+                num_grps_per_side=num_grps_per_side,
+                grid_ctas=grid_ctas,
+                grid_slots=grid_slots,
+                num_warps=num_warps,
             ),
         )
 

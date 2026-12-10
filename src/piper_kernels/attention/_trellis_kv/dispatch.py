@@ -392,7 +392,6 @@ def _launch_parallel_convrot_quantize(
     plan: AttentionPlan,
 ) -> None:
     """Launch parallel ConvRot INT8 quantization after per-head H4 reduce."""
-    recip_scale = plan.accel_backend == "hip"
     with device_context(rot_buf.device):
         if needs_stride64:
             static_scale_arg = (
@@ -409,7 +408,7 @@ def _launch_parallel_convrot_quantize(
                 NUM_GROUPS_PAD=num_groups_pad,
                 HAS_STATIC_SCALE=convrot_input_scale is not None,
                 ACCEL_BACKEND=plan.accel_backend,
-                RECIP_SCALE=recip_scale,
+                RECIP_SCALE=plan.recip_scale,
                 num_warps=min(8, max(2, num_groups_pad // 2)),
                 **plan.quant_stride64_kwargs,
             )
@@ -423,7 +422,7 @@ def _launch_parallel_convrot_quantize(
             NUM_HEADS_PAD=triton.next_power_of_2(q_heads),
             D=head_dim,
             ACCEL_BACKEND=plan.accel_backend,
-            RECIP_SCALE=recip_scale,
+            RECIP_SCALE=plan.recip_scale,
             num_warps=1,
             **plan.quant_groups_kwargs,
         )
@@ -988,7 +987,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
             NUM_HEADS_PAD=triton.next_power_of_2(q_heads) if use_last_cta_quant else 1,
             BLOCK_S=plan.reduce_block_s,
             ACCEL_BACKEND=plan.accel_backend,
-            RECIP_SCALE=plan.accel_backend == "hip",
+            RECIP_SCALE=plan.recip_scale,
             num_warps=plan.reduce_num_warps,
             **fused_tail_kwargs,
             **plan.reduce_kwargs,

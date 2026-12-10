@@ -6,19 +6,10 @@
 
 from __future__ import annotations
 
-import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_context
-
-from ...contracts import (
-    TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
-    TRELLIS_KV_CODE_HASH_MULTIPLIER,
-    TRELLIS_KV_INV_CODE_SCALE,
-    TRELLIS_KV_STATE_BITS,
-)
+from ...contracts import TRELLIS_KV_CODE_HASH_MULTIPLIER
 
 _ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 _CODE_HASH_MUL = gl.constexpr(TRELLIS_KV_CODE_HASH_MULTIPLIER)
@@ -935,98 +926,4 @@ def _v1_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + traceba
         gl.inline_asm("", ("v",), [q_lds], (), is_pure=False)
 
 
-def _v1_threads(cap: int) -> int:
-    """Return Wave32 CTA thread count for a Viterbi state capacity ``cap``."""
-    return min(max(32, cap), 256)
-
-
-def launch_viterbi_encode_amd(
-    *,
-    bpw: int,
-    wgp_lds_bytes: int,
-    l2_budget_mb: int,
-    num_wgps: int,
-    w_pairs_u64: torch.Tensor,
-    q0_h2: torch.Tensor,
-    x_rot_t: torch.Tensor,
-    x_rms: torch.Tensor,
-    page_ids: torch.Tensor,
-    bitstreams: torch.Tensor,
-    scales: torch.Tensor,
-    bs_s0: int,
-    sc_s0: int,
-    num_groups: int,
-    total_tokens: int,
-    num_pool_pages: int,
-    kv_heads: int,
-    page_tokens: int,
-    head_dim: int,
-    is_value: bool,
-    v_bitstreams: torch.Tensor | None = None,
-    v_scales: torch.Tensor | None = None,
-    v_bs_s0: int = 0,
-    v_sc_s0: int = 0,
-) -> None:
-    """Size persistent Infinity-Cache-bounded BP slots and launch fused AMD Viterbi."""
-    fuse_kv = v_bitstreams is not None
-    v_bs_arg = v_bitstreams if v_bitstreams is not None else bitstreams
-    v_sc_arg = v_scales if v_scales is not None else scales
-    dev = w_pairs_u64.device
-    l_bits = TRELLIS_KV_STATE_BITS
-    m_bits = l_bits - bpw
-    cap = 1 << m_bits
-    threads = _v1_threads(cap)
-    use_readlane = (m_bits < bpw) and (cap == 32)
-    bp_dtype = torch.uint16 if bpw == 2 else torch.uint32
-    bp_step_stride = cap * (2 if bpw > 4 else 1)
-    lds_bytes = (1 << l_bits) * 4 + (0 if use_readlane else (2 * cap * 16))
-    ctas_per_wgp = max(1, min(wgp_lds_bytes // lds_bytes, 1024 // threads))
-    bp_bytes_per_grp = head_dim * bp_step_stride * bp_dtype.itemsize
-    max_slots_by_l2 = max(num_wgps, (l2_budget_mb * 1024 * 1024) // max(1, bp_bytes_per_grp))
-    total_groups = (2 * num_groups) if fuse_kv else num_groups
-    grid_ctas = max(1, min(total_groups, num_wgps * ctas_per_wgp, max_slots_by_l2))
-    bp = torch.empty((grid_ctas, head_dim, bp_step_stride), dtype=bp_dtype, device=dev)
-    with device_context(dev):
-        _v1_viterbi_encode_paged_amd_kernel[(grid_ctas,)](
-            w_pairs_u64,
-            q0_h2,
-            bp,
-            x_rot_t,
-            x_rms,
-            page_ids,
-            bitstreams,
-            scales,
-            v_bs_arg,
-            v_sc_arg,
-            bs_s0,
-            sc_s0,
-            v_bs_s0,
-            v_sc_s0,
-            w_pairs_u64.stride(0) if fuse_kv else 0,
-            x_rot_t.stride(0) if fuse_kv else 0,
-            x_rms.stride(0) if fuse_kv else 0,
-            num_groups,
-            total_tokens,
-            grid_ctas,
-            num_pool_pages,
-            kv_heads,
-            PAGE_TOK=page_tokens,
-            T=head_dim,
-            L=l_bits,
-            K=bpw,
-            CAP=cap,
-            NA=1 << bpw,
-            SPAN=TRELLIS_KV_CIRCULAR_OVERLAP_SPANS[bpw],
-            WPB=(bpw * head_dim) // 32,
-            INV_SCALE=TRELLIS_KV_INV_CODE_SCALE,
-            IS_VALUE=is_value,
-            THREADS=threads,
-            STATES_PER_TH=cap // threads,
-            USE_READLANE=use_readlane,
-            FUSE_KV=fuse_kv,
-            num_warps=threads // 32,
-            **lds_only_fence_options(True),
-        )
-
-
-__all__ = ["_v1_viterbi_encode_paged_amd_kernel", "launch_viterbi_encode_amd"]
+__all__ = ["_v1_viterbi_encode_paged_amd_kernel"]

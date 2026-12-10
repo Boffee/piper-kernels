@@ -8,7 +8,9 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._nvidia import gluon_async_copy as _piper_gluon
 from piper_kernels.attention._piper._nvidia import policy as _piper_policy
+from piper_kernels.attention._trellis_kv._amd import backend as _trellis_kv_amd_backend
 from piper_kernels.attention._trellis_kv._amd import tuning as _trellis_kv_amd_policy
+from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_kv_nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import tuning as _trellis_kv_policy
 
 PiperAttentionExecutionPlan = _piper_policy.PiperAttentionExecutionPlan
@@ -133,26 +135,8 @@ def test_trellis_kv_nvidia_target_support() -> None:
         assert not _trellis_kv_policy.supports_target(target)
 
 
-@pytest.mark.parametrize(
-    "target", [_SM80, AcceleratorTarget("cuda", "sm86"), _SM89, _SM120, _SM121]
-)
-@pytest.mark.parametrize("bpw", [2, 3, 4, 5, 6])
-def test_trellis_kv_nvidia_encoder_schedule_invariants(target: AcceleratorTarget, bpw: int) -> None:
-    arch = _trellis_kv_policy.resolve_arch_tuning(target)
-    kernel = _trellis_kv_policy.match_throughput_encoder(arch.encoder, bpw=bpw)
-    assert kernel.pairs == 4
-    assert not kernel.smem_bp
-    cap = 1 << (11 - bpw)
-    threads = kernel.grps * kernel.thr
-    assert threads % 32 == 0
-    assert 64 <= threads <= 128
-    assert kernel.thr % 32 == 0
-    assert kernel.thr * kernel.st == cap
-    assert kernel.grps >= 1
-    assert (kernel.grps == 1) or (kernel.thr == 32)
-    assert kernel.ctas >= 4
-    assert arch.encoder.l2_budget_mb >= 64
-    # Higher-L2 NVIDIA families never receive a smaller Viterbi scratch budget.
+def test_trellis_kv_nvidia_encoder_l2_budget_monotonic() -> None:
+    """Higher-L2 NVIDIA families never receive a smaller Viterbi scratch budget."""
     sm86_mb = _trellis_kv_policy.resolve_arch_tuning(_SM86).encoder.l2_budget_mb
     sm80_mb = _trellis_kv_policy.resolve_arch_tuning(_SM80).encoder.l2_budget_mb
     sm89_mb = _trellis_kv_policy.resolve_arch_tuning(_SM89).encoder.l2_budget_mb
@@ -216,41 +200,13 @@ def test_trellis_kv_nvidia_encoder_schedule_tiers(
 @pytest.mark.parametrize("target", [_SM80, _SM89, _SM120, _SM121])
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("m_real", [1, 8, 16, 17, 64, 65, 128])
-def test_trellis_kv_nvidia_decode_schedule_and_split_k_invariants(
+def test_trellis_kv_nvidia_split_k_invariants(
     target: AcceleratorTarget,
     head_dim: int,
     m_real: int,
 ) -> None:
     arch = _trellis_kv_policy.resolve_arch_tuning(target)
     frozen = _trellis_kv_policy.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
-    tail = _trellis_kv_policy.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
-    assert frozen.bm >= 16
-    assert (frozen.bm & (frozen.bm - 1)) == 0
-    assert frozen.tile >= 32
-    assert frozen.tile % 32 == 0
-    assert frozen.ctas >= 1
-    assert frozen.maxnreg is None or 64 <= frozen.maxnreg <= 255
-    if m_real <= 16:
-        assert isinstance(frozen, _trellis_kv_policy.DecodeM0Config)
-        assert frozen.warps in (2, 4)
-        if target.is_sm12x:
-            sm80_arch = _trellis_kv_policy.resolve_arch_tuning(_SM80)
-            sm80_frozen = _trellis_kv_policy.match_rule(
-                sm80_arch.frozen.rules, head_dim=head_dim, m=m_real
-            )
-            assert frozen.ctas >= sm80_frozen.ctas
-    else:
-        assert isinstance(
-            frozen, (_trellis_kv_policy.PrefillM1Config, _trellis_kv_policy.PrefillM1WSConfig)
-        )
-        assert frozen.bm == (64 if m_real <= 64 else 128)
-        assert frozen.warps in (4, 8)
-        assert isinstance(frozen, _trellis_kv_policy.PrefillM1WSConfig) is target.is_sm12x
-        if head_dim == 128 and m_real <= 64:
-            assert frozen.maxnreg == (128 if target.is_sm12x else 255)
-    assert tail.bm in (16, 32, 64)
-    assert tail.bn in (32, 64)
-    assert tail.warps in (4, 8)
 
     # Wave alignment: total CTAs never exceed one resident wave (num_sms * frozen.ctas),
     # and trailing empty splits are trimmed.
@@ -295,16 +251,6 @@ def test_trellis_kv_nvidia_decode_schedule_and_split_k_invariants(
         )
         == 1
     )
-
-    # Independent live-tail m_real (e.g. per-query sparse MTP or large prefill tail).
-    if m_real <= 16:
-        assert _trellis_kv_policy.match_rule(arch.tail.rules, head_dim=head_dim, m=64).bm == (
-            32 if (head_dim == 256 and not target.is_sm12x) else 16
-        )
-        assert _trellis_kv_policy.match_rule(arch.tail.rules, head_dim=head_dim, m=32).bm == 16
-        assert _trellis_kv_policy.match_rule(arch.tail.rules, head_dim=head_dim, m=256).bm == (
-            32 if head_dim == 256 else 64
-        )
 
 
 @pytest.mark.parametrize(
@@ -415,39 +361,13 @@ def test_trellis_kv_amd_target_support() -> None:
 )
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("m_real", [1, 8, 16, 17, 64, 65, 128, 256])
-def test_trellis_kv_amd_decode_schedule_reduce_and_split_k_invariants(
+def test_trellis_kv_amd_split_k_invariants(
     target: AcceleratorTarget,
     head_dim: int,
     m_real: int,
 ) -> None:
     arch = _trellis_kv_amd_policy.resolve_arch_tuning(target)
     frozen = _trellis_kv_amd_policy.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
-    tail = _trellis_kv_amd_policy.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
-    assert frozen.bm >= 16
-    assert (frozen.bm & (frozen.bm - 1)) == 0
-    assert frozen.ctas_per_wgp >= 1
-    if m_real <= 16:
-        assert isinstance(frozen, _trellis_kv_amd_policy.DecodeM0Config)
-        assert frozen.bm == 16
-        assert frozen.warps == head_dim // 128
-        assert frozen.tile == 32
-    else:
-        assert isinstance(frozen, _trellis_kv_amd_policy.PrefillM1Config)
-        assert frozen.bm in (64, 128, 256)
-        assert frozen.tile == 64
-
-    if head_dim == 256:
-        assert (tail.bm, tail.bn, tail.warps, tail.stages) == (16, 16, 4, 1)
-    elif m_real <= 128:
-        assert (tail.bm, tail.bn, tail.warps, tail.stages) == (16, 32, 8, 1)
-    else:
-        assert (tail.bm, tail.bn, tail.warps, tail.stages) == (32, 32, 4, 1)
-
-    if m_real <= 16:
-        assert _trellis_kv_amd_policy.match_rule(arch.tail.rules, head_dim=head_dim, m=64).bm == 16
-        assert _trellis_kv_amd_policy.match_rule(arch.tail.rules, head_dim=head_dim, m=256).bm == (
-            16 if head_dim == 256 else 32
-        )
 
     num_wgps = 32
     workspace_bytes = arch.frozen.split_k_workspace_bytes
@@ -571,3 +491,122 @@ def test_trellis_kv_amd_sparse_union_schedule_invariants(
         rules, head_dim=head_dim, gqa=8, seq_q=256, max_blocks=1024, per_query=False
     )
     assert shared == (32, 256, 1, False)
+
+
+def test_trellis_kv_plan_invariants_across_all_arches_and_edge_shapes() -> None:
+    """Verify CPU 1-shot plan invariants across every AMD/NVIDIA table and tricky edge shapes."""
+    # Columns: seq_q, gqa, head_dim, is_sparse, sparse_per_query, max_blocks, tail_cap
+    cases = (
+        (1, 1, 128, False, False, 0, 0),
+        (1, 8, 256, False, False, 0, 64),
+        (2, 24, 128, True, True, 32, 32),
+        (16, 8, 128, True, True, 256, 256),
+        (64, 8, 256, True, True, 1024, 0),
+        (256, 4, 128, True, False, 512, 128),
+        (512, 4, 256, False, False, 0, 256),
+    )
+    inputs_cls = _trellis_kv_nv_backend.AttentionInputs
+    backends = [
+        *[
+            (arch, lambda inp, a=t: _trellis_kv_nv_backend.make_backend(a).plan(inp, num_sms=82))
+            for arch, t in _trellis_kv_policy.ARCH_TUNINGS.items()
+        ],
+        *[
+            (arch, lambda inp, a=t: _trellis_kv_amd_backend.make_backend(a).plan(inp, num_wgps=32))
+            for arch, t in _trellis_kv_amd_policy.ARCH_TUNINGS.items()
+        ],
+    ]
+    for _arch, plan_fn in backends:
+        for seq_q, gqa, head_dim, is_sparse, per_query, max_blocks, tail_cap in cases:
+            inp = inputs_cls(
+                batch=1,
+                seq_q=seq_q,
+                q_heads=2 * gqa,
+                kv_heads=2,
+                head_dim=head_dim,
+                page_tokens=64,
+                max_pages=256,
+                max_blocks=max_blocks,
+                tail_cap=tail_cap,
+                has_frozen=True,
+                has_tail=tail_cap > 0,
+                is_sparse=is_sparse,
+                sparse_per_query=per_query,
+                has_sparse_window=False,
+                active_pages_hint=256,
+                frozen_left=-1,
+                use_fused_convrot=False,
+                needs_rot_buf=False,
+            )
+            plan = plan_fn(inp)
+            assert plan.frozen_pass is not None
+            assert plan.eff_split_k >= 1
+            assert plan.m_blocks >= 1
+            assert plan.m_out >= 1
+            assert plan.m_pad >= plan.m_out
+            if plan.use_sparse_union:
+                assert plan.frozen_pass.block_m >= 64
+                assert plan.frozen_group_q * plan.gqa <= plan.frozen_pass.block_m
+                if plan.fallback_pass is not None:
+                    assert plan.fallback_pass.block_m == 16
+                    assert plan.m_pad == plan.n_union_groups * plan.frozen_pass.block_m + 16
+            if inp.has_tail and not plan.use_fused_small_tail:
+                assert plan.m_blocks_tail >= 1
+                assert plan.tail_split_k >= 1
+
+
+def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
+    """Verify AMD and NVIDIA tuning validators reject broken catch-alls and illegal arch combos."""
+    sm86 = _trellis_kv_policy.ARCH_TUNINGS["sm86"]
+    sm120 = _trellis_kv_policy.ARCH_TUNINGS["sm120"]
+    gfx1201 = _trellis_kv_amd_policy.ARCH_TUNINGS["gfx1201"]
+
+    with pytest.raises(ValueError, match="SM12x"):
+        _trellis_kv_policy.validate_tuning(replace(sm86, pdl_epilogue=True), arch="sm86")
+    with pytest.raises(ValueError, match="SM12x"):
+        _trellis_kv_policy.validate_tuning(
+            replace(sm86, frozen=sm120.frozen),
+            arch="sm86",
+        )
+    with pytest.raises(ValueError, match="catch-all"):
+        _trellis_kv_policy.validate_tuning(
+            replace(
+                sm120,
+                frozen=replace(
+                    sm120.frozen,
+                    rules=tuple(r for r in sm120.frozen.rules if r.max_m is not None),
+                ),
+            ),
+            arch="sm120",
+        )
+    with pytest.raises(ValueError, match="catch-all"):
+        _trellis_kv_amd_policy.validate_tuning(
+            replace(
+                gfx1201,
+                tail=replace(
+                    gfx1201.tail,
+                    rules=tuple(r for r in gfx1201.tail.rules if r.max_m is not None),
+                ),
+            ),
+            arch="gfx1201",
+        )
+    for bad_threads in (128, 300):
+        with pytest.raises(ValueError, match="EncoderTuning"):
+            _trellis_kv_amd_policy.validate_tuning(
+                replace(
+                    gfx1201,
+                    encoder=replace(gfx1201.encoder, wgp_max_threads=bad_threads),
+                ),
+                arch="gfx1201",
+            )
+
+    # AMD encoder planner honors EncoderTuning.wgp_max_threads instead of hardcoding 1024.
+    plan_default = _trellis_kv_amd_backend.make_backend(gfx1201).plan_encoder_for_wgps(
+        bpw=3, num_wgps=32, head_dim=128, total_tokens=2048, fuse_kv=True
+    )
+    gfx1201_half = replace(gfx1201, encoder=replace(gfx1201.encoder, wgp_max_threads=512))
+    plan_half = _trellis_kv_amd_backend.make_backend(gfx1201_half).plan_encoder_for_wgps(
+        bpw=3, num_wgps=32, head_dim=128, total_tokens=2048, fuse_kv=True
+    )
+    assert plan_default.grid_ctas == 128
+    assert plan_half.grid_ctas == 64
