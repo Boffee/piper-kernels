@@ -733,8 +733,8 @@ def _capture_compile_asts(
     return {name: cast(ASTSource, src) for name, src in compiled.items()}
 
 
-def _assert_gluon_w8a8_contract(
-    sched: nvidia_backend.NvidiaGluonW8A8Launch | None,
+def _assert_gemm_contract(
+    sched: nvidia_backend.NvidiaGemmLaunch | None,
     rows: int,
     out_features: int,
     block_size: int,
@@ -755,8 +755,8 @@ def _assert_gluon_w8a8_contract(
     assert ((sched.split_k - 1) * rows + padded_rows) * out_features < 2**31
 
 
-def _assert_w8a8_gemv_contract(
-    sched: nvidia_backend.NvidiaW8A8GemvLaunch | None,
+def _assert_gemv_contract(
+    sched: nvidia_backend.NvidiaGemvLaunch | None,
     rows: int,
     out_features: int,
 ) -> None:
@@ -795,8 +795,8 @@ def test_rdna4_trellis_policy_contract() -> None:
                             input_dtype=torch.bfloat16,
                             num_sms=32,
                         )
-                        has_gemv = "gemv_int8" in kernels
-                        has_wmma = "gluon_w8a8" in kernels
+                        has_gemv = "gemv" in kernels
+                        has_wmma = "gemm" in kernels
                         assert has_gemv ^ has_wmma, (
                             f"{arch} bs={block_size} {out_features}x{in_features} M={rows}: "
                             f"keys={sorted(kernels)}"
@@ -823,8 +823,8 @@ def test_rdna4_trellis_policy_contract() -> None:
             input_dtype=torch.bfloat16,
             num_sms=32,
         )
-        assert "gemv_int8" in k8
-        assert "gluon_w8a8" in k9
+        assert "gemv" in k8
+        assert "gemm" in k9
 
     # Shallow-K wide-N bs=256 (e.g. shared_dn 2048x512): fast_bpr2 at M=1, GEMV at M=4, WMMA at M=5.
     k1_shallow = _capture_compile_asts(
@@ -836,9 +836,9 @@ def test_rdna4_trellis_policy_contract() -> None:
         input_dtype=torch.bfloat16,
         num_sms=32,
     )
-    assert "gemv_int8" in k1_shallow
-    fast_bpr2_idx = (k1_shallow["gemv_int8"].fn.arg_names.index("fast_bpr2"),)
-    assert k1_shallow["gemv_int8"].constants[fast_bpr2_idx] is True
+    assert "gemv" in k1_shallow
+    fast_bpr2_idx = (k1_shallow["gemv"].fn.arg_names.index("fast_bpr2"),)
+    assert k1_shallow["gemv"].constants[fast_bpr2_idx] is True
     k4_shallow = _capture_compile_asts(
         gfx1201,
         rows=4,
@@ -848,8 +848,8 @@ def test_rdna4_trellis_policy_contract() -> None:
         input_dtype=torch.bfloat16,
         num_sms=32,
     )
-    assert "gemv_int8" in k4_shallow
-    assert k4_shallow["gemv_int8"].constants[fast_bpr2_idx] is False
+    assert "gemv" in k4_shallow
+    assert k4_shallow["gemv"].constants[fast_bpr2_idx] is False
     k5_shallow = _capture_compile_asts(
         gfx1201,
         rows=5,
@@ -859,7 +859,7 @@ def test_rdna4_trellis_policy_contract() -> None:
         input_dtype=torch.bfloat16,
         num_sms=32,
     )
-    assert "gluon_w8a8" in k5_shallow
+    assert "gemm" in k5_shallow
 
     # Wide-N bs=128 hands off to WMMA at M = 5; wide-N bs=64 hands off at M = 2.
     k5_bs128 = _capture_compile_asts(
@@ -871,7 +871,7 @@ def test_rdna4_trellis_policy_contract() -> None:
         input_dtype=torch.bfloat16,
         num_sms=32,
     )
-    assert "gluon_w8a8" in k5_bs128
+    assert "gemm" in k5_bs128
     k2_bs64 = _capture_compile_asts(
         gfx1201,
         rows=2,
@@ -881,22 +881,22 @@ def test_rdna4_trellis_policy_contract() -> None:
         input_dtype=torch.bfloat16,
         num_sms=32,
     )
-    assert "gluon_w8a8" in k2_bs64
+    assert "gemm" in k2_bs64
 
     # Validate AMD tuning invariants reject out-of-bounds rules or missing catch-all.
     gfx_table = amd_tuning.ARCH_TUNINGS["gfx1201"]
     with pytest.raises(ValueError, match="catch-all"):
         amd_tuning.validate_tuning(
-            replace(gfx_table, gluon=replace(gfx_table.gluon, rules=gfx_table.gluon.rules[:-1])),
+            replace(gfx_table, gemm=replace(gfx_table.gemm, rules=gfx_table.gemm.rules[:-1])),
             arch="gfx1201",
         )
-    with pytest.raises(ValueError, match="int8_gemv"):
+    with pytest.raises(ValueError, match="gemv"):
         amd_tuning.validate_tuning(
-            replace(gfx_table, int8_gemv=replace(gfx_table.int8_gemv, wave_grid_pad_offset=-1)),
+            replace(gfx_table, gemv=replace(gfx_table.gemv, wave_grid_pad_offset=-1)),
             arch="gfx1201",
         )
 
-    # AMD 1-shot plan_prepared resolves wave-cliff-padded grid_n for INT8 GEMV directly.
+    # AMD 1-shot plan_prepared resolves wave-cliff-padded grid_n for GEMV directly.
     amd_plan = amd_backend.BACKEND.plan_prepared(
         amd_backend.LinearPlanInputs(
             target=AcceleratorTarget("hip", "gfx1201"),
@@ -908,13 +908,13 @@ def test_rdna4_trellis_policy_contract() -> None:
         )
     )
     assert amd_plan.kernel is not None
-    assert amd_plan.kernel.name == "gemv_int8"
-    assert isinstance(amd_plan.kernel.config, amd_backend.AmdInt8GemvLaunch)
+    assert amd_plan.kernel.name == "gemv"
+    assert isinstance(amd_plan.kernel.config, amd_backend.AmdGemvLaunch)
     assert amd_plan.kernel.config.grid_n == 2304
 
 
 def _assert_nvidia_gemv_schedule(
-    sched: nvidia_backend.NvidiaW8A8GemvLaunch,
+    sched: nvidia_backend.NvidiaGemvLaunch,
     *,
     cc: int,
     rows: int,
@@ -983,7 +983,7 @@ def _plan_nvidia_gemv(
     block_size: int,
     stream_bytes: int | None = None,
     has_bias: bool = False,
-) -> nvidia_backend.NvidiaW8A8GemvLaunch | None:
+) -> nvidia_backend.NvidiaGemvLaunch | None:
     plan = nvidia_backend.BACKEND.plan_prepared(
         nvidia_backend.LinearPlanInputs(
             target=accel,
@@ -997,13 +997,13 @@ def _plan_nvidia_gemv(
             has_bias=has_bias,
         )
     )
-    if plan.kernel is None or plan.kernel.name != "gemv_w8a8":
+    if plan.kernel is None or plan.kernel.name != "gemv":
         return None
-    assert isinstance(plan.kernel.config, nvidia_backend.NvidiaW8A8GemvLaunch)
+    assert isinstance(plan.kernel.config, nvidia_backend.NvidiaGemvLaunch)
     return plan.kernel.config
 
 
-def _plan_nvidia_gluon(
+def _plan_nvidia_gemm(
     accel: AcceleratorTarget,
     num_sms: int,
     rows: int,
@@ -1012,7 +1012,7 @@ def _plan_nvidia_gluon(
     in_features: int,
     block_size: int,
     stream_bytes: int | None = None,
-) -> nvidia_backend.NvidiaGluonW8A8Launch | None:
+) -> nvidia_backend.NvidiaGemmLaunch | None:
     plan = nvidia_backend.BACKEND.plan_prepared(
         nvidia_backend.LinearPlanInputs(
             target=accel,
@@ -1025,9 +1025,9 @@ def _plan_nvidia_gluon(
             min_stream_bytes=stream_bytes,
         )
     )
-    if plan.kernel is None or plan.kernel.name != "gluon_w8a8":
+    if plan.kernel is None or plan.kernel.name != "gemm":
         return None
-    assert isinstance(plan.kernel.config, nvidia_backend.NvidiaGluonW8A8Launch)
+    assert isinstance(plan.kernel.config, nvidia_backend.NvidiaGemmLaunch)
     return plan.kernel.config
 
 
@@ -1035,7 +1035,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
     sm120_arch = nvidia_tuning.resolve_arch_tuning(AcceleratorTarget("cuda", "sm120"))
     assert sm120_arch is not None
     assert sm120_arch.gemv.max_rows == 8
-    assert sm120_arch.gluon.max_rows == 256
+    assert sm120_arch.gemm.max_rows == 256
 
     def _check_gemv(accel: AcceleratorTarget, cc: int) -> None:
         for rows in (1, 2, 3, 4, 5, 8):
@@ -1054,7 +1054,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                         in_features=in_features,
                         block_size=block_size,
                     )
-                    _assert_w8a8_gemv_contract(sched, rows, out_features)
+                    _assert_gemv_contract(sched, rows, out_features)
                     assert sched is not None
                     _assert_nvidia_gemv_schedule(
                         sched,
@@ -1085,7 +1085,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                 in_features=in_f,
                 block_size=256,
             )
-            _assert_w8a8_gemv_contract(sched_k, 1, out_f)
+            _assert_gemv_contract(sched_k, 1, out_f)
             assert sched_k is not None
             assert (in_f // 256) % sched_k.warps_k == 0
             assert (sched_k.rows_per_warp, sched_k.warps_n, sched_k.warps_k) == (
@@ -1115,14 +1115,14 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                 is None
             )
 
-    def _check_gluon(accel: AcceleratorTarget, cc: int) -> None:
+    def _check_gemm(accel: AcceleratorTarget, cc: int) -> None:
         arch = nvidia_tuning.resolve_arch_tuning(accel)
         assert arch is not None
-        assert nvidia_tuning.gluon_w8a8_max_rows(arch) == (128 if cc == 89 else 256)
-        assert nvidia_tuning.gluon_w8a8_max_rows(arch, out_features=4096, in_features=4096) == (
+        assert nvidia_tuning.gemm_max_rows(arch) == (128 if cc == 89 else 256)
+        assert nvidia_tuning.gemm_max_rows(arch, out_features=4096, in_features=4096) == (
             128 if cc == 89 else 256
         )
-        assert nvidia_tuning.gluon_w8a8_max_rows(arch, out_features=14336, in_features=4096) == 256
+        assert nvidia_tuning.gemm_max_rows(arch, out_features=14336, in_features=4096) == 256
         for rows in (9, 16, 32, 64, 96, 128, 192, 256):
             for block_size, in_features in (
                 (64, 4096),
@@ -1133,10 +1133,10 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                 for out_features in (4096, 14336):
                     if out_features == 14336 and in_features == 14336:
                         continue
-                    shape_max_rows = nvidia_tuning.gluon_w8a8_max_rows(
+                    shape_max_rows = nvidia_tuning.gemm_max_rows(
                         arch, out_features=out_features, in_features=in_features
                     )
-                    sched = _plan_nvidia_gluon(
+                    sched = _plan_nvidia_gemm(
                         accel,
                         170,
                         rows,
@@ -1147,7 +1147,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                     if rows > shape_max_rows:
                         assert sched is None
                         continue
-                    _assert_gluon_w8a8_contract(sched, rows, out_features, block_size)
+                    _assert_gemm_contract(sched, rows, out_features, block_size)
                     assert sched is not None
                     exp_mr = 128 if (cc in (89, 120, 121) and block_size == 256) else None
                     assert sched.maxnreg == exp_mr
@@ -1164,7 +1164,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
             (16, 64, 512, 256, 4),
         ):
             assert (
-                _plan_nvidia_gluon(
+                _plan_nvidia_gemm(
                     accel,
                     170,
                     rows,
@@ -1179,7 +1179,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
     for cc in (80, 86, 89, 90, 120, 121):
         accel = AcceleratorTarget("cuda", f"sm{cc}")
         _check_gemv(accel, cc)
-        _check_gluon(accel, cc)
+        _check_gemm(accel, cc)
 
     other = AcceleratorTarget("cuda", "sm75")
     assert (
@@ -1194,7 +1194,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
         is None
     )
     assert (
-        _plan_nvidia_gluon(
+        _plan_nvidia_gemm(
             other,
             68,
             16,
@@ -1230,7 +1230,7 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
         )
     )
     assert multi_plan is not None
-    assert isinstance(multi_plan.config, nvidia_backend.NvidiaW8A8GemvLaunch)
+    assert isinstance(multi_plan.config, nvidia_backend.NvidiaGemvLaunch)
     assert multi_plan.config.maxnreg is None
 
     for sm8x in ("sm80", "sm86", "sm89"):
@@ -1486,7 +1486,7 @@ def test_trellis_multi_gemv_compiles_without_spills(
         num_sms=64,
         num_projs=num_projs,
     )
-    expected_key = "gemv_int8_multi" if target.backend == "hip" else "gemv_w8a8_multi"
+    expected_key = "gemv_multi"
     assert expected_key in kernels
     if target.backend == "cuda":
         assert ("griddepcontrol.wait" in kernels[expected_key].asm["ptx"]) is (
@@ -1503,18 +1503,18 @@ def test_trellis_multi_gemv_compiles_without_spills(
         "expected_key",
     ),
     [
-        (1, 14336, 4096, 256, "gemv_w8a8"),
-        (1, 512, 4096, 256, "gemv_w8a8"),
-        (1, 1024, 4096, 256, "gemv_w8a8"),
-        (2, 4096, 4096, 256, "gemv_w8a8"),
-        (1, 4096, 4096, 256, "gemv_w8a8"),
-        (4, 4096, 2688, 128, "gemv_w8a8"),
-        (8, 4096, 14336, 256, "gemv_w8a8"),
-        (8, 64, 65536, 256, "gemv_w8a8"),
-        (1, 4096, 4096, 128, "gemv_w8a8"),
-        (4, 1024, 512, 64, "gemv_w8a8"),
-        (17, 64, 256, 128, "gluon_w8a8"),
-        (1, 77, 512, 256, "gemv_w8a8"),
+        (1, 14336, 4096, 256, "gemv"),
+        (1, 512, 4096, 256, "gemv"),
+        (1, 1024, 4096, 256, "gemv"),
+        (2, 4096, 4096, 256, "gemv"),
+        (1, 4096, 4096, 256, "gemv"),
+        (4, 4096, 2688, 128, "gemv"),
+        (8, 4096, 14336, 256, "gemv"),
+        (8, 64, 65536, 256, "gemv"),
+        (1, 4096, 4096, 128, "gemv"),
+        (4, 1024, 512, 64, "gemv"),
+        (17, 64, 256, 128, "gemm"),
+        (1, 77, 512, 256, "gemv"),
         (1, 256, 256, 16, "decode"),
         (1, 64, 512, 32, "decode"),
     ],
@@ -1568,14 +1568,14 @@ def test_trellis_sm120_regimes_compile_without_spills(
         "expected_key",
     ),
     [
-        (1, 14336, 4096, 256, "gemv_int8"),
-        (2, 4096, 4096, 256, "gemv_int8"),
-        (4, 4096, 2688, 128, "gemv_int8"),
-        (8, 4096, 4096, 256, "gemv_int8"),
-        (8, 14336, 4096, 256, "gemv_int8"),
-        (8, 4096, 14336, 256, "gemv_int8"),
-        (8, 64, 65536, 128, "gemv_int8"),
-        (4, 77, 512, 32, "gemv_int8"),
+        (1, 14336, 4096, 256, "gemv"),
+        (2, 4096, 4096, 256, "gemv"),
+        (4, 4096, 2688, 128, "gemv"),
+        (8, 4096, 4096, 256, "gemv"),
+        (8, 14336, 4096, 256, "gemv"),
+        (8, 4096, 14336, 256, "gemv"),
+        (8, 64, 65536, 128, "gemv"),
+        (4, 77, 512, 32, "gemv"),
         (16, 77, 128, 32, "decode"),
     ],
     ids=[
@@ -1677,11 +1677,11 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
         bias_dtype=bias_dtype,
         num_sms=32,
     )
-    assert "gluon_w8a8" in kernels
-    amdgcn = kernels["gluon_w8a8"].asm["amdgcn"]
+    assert "gemm" in kernels
+    amdgcn = kernels["gemm"].asm["amdgcn"]
     sgpr_spill = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
-    assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} gluon_w8a8"
-    assert int(sgpr_spill.group(1)) == 0, f"{arch} gluon_w8a8 spilled {sgpr_spill.group(1)} SGPRs"
+    assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} gemm"
+    assert int(sgpr_spill.group(1)) == 0, f"{arch} gemm spilled {sgpr_spill.group(1)} SGPRs"
     assert "v_wmma_i32_16x16x16_iu8" in amdgcn
     assert "v_mul_u32_u24" in amdgcn
     assert "v_dot4_i32_i8" in amdgcn
@@ -1750,16 +1750,16 @@ def test_trellis_rdna4_gluon_w8a8_splitk_and_highcta_compile_without_spills(
         bias_dtype=bias_dtype,
         num_sms=32,
     )
-    assert "gluon_w8a8" in kernels
-    assert ("gluon_w8a8_reduce" in kernels) is expect_gluon_splitk
-    for key in ("gluon_w8a8", "gluon_w8a8_reduce"):
+    assert "gemm" in kernels
+    assert ("gemm_reduce" in kernels) is expect_gluon_splitk
+    for key in ("gemm", "gemm_reduce"):
         if key not in kernels:
             continue
         amdgcn = kernels[key].asm["amdgcn"]
         sgpr_spill = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
         assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} {key}"
         assert int(sgpr_spill.group(1)) == 0, f"{arch} {key} spilled {sgpr_spill.group(1)} SGPRs"
-    gluon_asm = kernels["gluon_w8a8"].asm["amdgcn"]
+    gluon_asm = kernels["gemm"].asm["amdgcn"]
     for instr in (
         "v_wmma_i32_16x16x16_iu8",
         "v_mul_u32_u24",
@@ -1819,8 +1819,8 @@ def test_trellis_gluon_w8a8_excludes_ineligible_configs(
         bias_dtype=torch.bfloat16,
         num_sms=170 if target.backend == "cuda" else 64,
     )
-    assert "gluon_w8a8" not in kernels
-    assert "gluon_w8a8_reduce" not in kernels
+    assert "gemm" not in kernels
+    assert "gemm_reduce" not in kernels
 
 
 @pytest.mark.parametrize(
@@ -1920,9 +1920,9 @@ def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
         bias_dtype=bias_dtype,
         num_sms=170,
     )
-    assert "gluon_w8a8" in kernels
-    assert ("gluon_w8a8_reduce" in kernels) is expect_gluon_splitk
-    ptx = kernels["gluon_w8a8"].asm["ptx"]
+    assert "gemm" in kernels
+    assert ("gemm_reduce" in kernels) is expect_gluon_splitk
+    ptx = kernels["gemm"].asm["ptx"]
     assert "mma.sync.aligned" in ptx
     assert "shfl.sync.idx.b32" in ptx
     assert "dp4a.s32.s32" in ptx
@@ -2087,16 +2087,16 @@ def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
         bias_dtype=bias_dtype,
         num_sms=170,
     )
-    assert "gemv_w8a8" in kernels
+    assert "gemv" in kernels
     assert "gemv_fp16" not in kernels
-    assert ("gluon_w8a8_reduce" in kernels) is expect_w8a8_splitk
-    ptx = kernels["gemv_w8a8"].asm["ptx"]
+    assert ("gemv_reduce" in kernels) is expect_w8a8_splitk
+    ptx = kernels["gemv"].asm["ptx"]
     if expect_warps_k == 1:
-        assert kernels["gemv_w8a8"].metadata.shared == 0
+        assert kernels["gemv"].metadata.shared == 0
         assert ".shared" not in ptx
         assert "bar.sync" not in ptx
     else:
-        assert kernels["gemv_w8a8"].metadata.shared == 4 * expect_warps_k
+        assert kernels["gemv"].metadata.shared == 4 * expect_warps_k
         assert "bar.sync" in ptx
     assert "shfl.sync.idx.b32" in ptx
     assert "dp4a.s32.s32" in ptx
@@ -2165,12 +2165,12 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
         bias_dtype=bias_dtype,
         num_sms=32,
     )
-    assert "gemv_int8" in kernels
-    assert ("gemv_int8_reduce" in kernels) == expect_splitk
-    amdgcn = kernels["gemv_int8"].asm["amdgcn"]
+    assert "gemv" in kernels
+    assert ("gemv_reduce" in kernels) == expect_splitk
+    amdgcn = kernels["gemv"].asm["amdgcn"]
     sgpr_spill = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
-    assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} gemv_int8"
-    assert int(sgpr_spill.group(1)) == 0, f"{arch} gemv_int8 spilled {sgpr_spill.group(1)} SGPRs"
+    assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} gemv"
+    assert int(sgpr_spill.group(1)) == 0, f"{arch} gemv spilled {sgpr_spill.group(1)} SGPRs"
     lds = re.search(r"\.group_segment_fixed_size:\s*(\d+)", amdgcn)
     assert lds is not None
     assert int(lds.group(1)) == 0
@@ -2193,52 +2193,11 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
             marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
             id="rdna4-m9",
         ),
-        pytest.param(GPUTarget("cuda", 89, 32), 2, torch.bfloat16, 256, id="cuda-89"),
-        pytest.param(
-            GPUTarget("cuda", 120, 32),
-            2,
-            torch.bfloat16,
-            256,
-            id="sm120-bf16-uses-w8a8-gemv",
-        ),
-    ],
-)
-def test_trellis_fast_gemv_excludes_ineligible_configs(
-    target: GPUTarget,
-    rows: int,
-    input_dtype: torch.dtype,
-    block_size: int,
-) -> None:
-    kernels = compile_trellis_kernels(
-        target,
-        rows=rows,
-        out_features=128,
-        input_features=block_size * 4 if block_size >= 64 else block_size * 3,
-        block_size=block_size,
-        input_dtype=input_dtype,
-        bias_dtype=input_dtype,
-        num_sms=170 if target.backend == "cuda" else 64,
-    )
-    assert "gemv_fp16" not in kernels
-    assert "gemv_int8" not in kernels
-
-
-@pytest.mark.parametrize(
-    ("target", "rows", "input_dtype", "block_size"),
-    [
-        pytest.param(
-            GPUTarget("hip", "gfx1201", 32),
-            2,
-            torch.bfloat16,
-            256,
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-            id="rdna4-gfx1201",
-        ),
         pytest.param(GPUTarget("cuda", 120, 32), 2, torch.bfloat16, 32, id="sm120-bs32"),
         pytest.param(GPUTarget("cuda", 120, 32), 9, torch.bfloat16, 256, id="sm120-m9"),
     ],
 )
-def test_trellis_w8a8_gemv_excludes_ineligible_configs(
+def test_trellis_gemv_excludes_ineligible_configs(
     target: GPUTarget,
     rows: int,
     input_dtype: torch.dtype,
@@ -2254,7 +2213,8 @@ def test_trellis_w8a8_gemv_excludes_ineligible_configs(
         bias_dtype=input_dtype,
         num_sms=170 if target.backend == "cuda" else 64,
     )
-    assert "gemv_w8a8" not in kernels
+    assert "gemv" not in kernels
+    assert "gemv_reduce" not in kernels
 
 
 # ---------------------------------------------------------------------------
@@ -4347,8 +4307,8 @@ def test_rdna4_fused_rotquant_gemv_offline_compile_zero_spills(
         bias_dtype=bias_dtype,
         num_sms=32 if arch == "gfx1200" else 64,
     )
-    assert "fused_rotquant_gemv" in kernels
-    amdgcn = kernels["fused_rotquant_gemv"].asm["amdgcn"]
+    assert "gemv_fused" in kernels
+    amdgcn = kernels["gemv_fused"].asm["amdgcn"]
     assert "v_dot4_i32_i8" in amdgcn
     assert "ds_bpermute_b32" in amdgcn
 
@@ -4372,7 +4332,7 @@ def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
             input_dtype=torch.bfloat16,
             num_sms=64,
         )
-        assert "fused_rotquant_gemv" not in kernels, (rows, out_f, in_f, bs)
+        assert "gemv_fused" not in kernels, (rows, out_f, in_f, bs)
 
 
 @pytest.mark.gpu
@@ -4549,23 +4509,23 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
 @pytest.mark.parametrize(
     ("rows", "out_features", "in_features", "dtype", "bias_dtype", "num_projs", "expected_key"),
     [
-        (1, 256, 8192, torch.bfloat16, None, 1, "gemv_int8_multiwarp"),
-        (4, 256, 8192, torch.bfloat16, torch.float32, 1, "gemv_int8_multiwarp"),
-        (1, 256, 4096, torch.float16, torch.float16, 1, "gemv_int8_multiwarp"),
-        (1, 256, 3072, torch.bfloat16, None, 1, "gemv_int8_multiwarp"),
-        (1, 256, 16384, torch.bfloat16, torch.bfloat16, 1, "gemv_int8_multiwarp"),
-        (1, 2048, 4096, torch.bfloat16, None, 1, "gemv_int8_multiwarp"),
-        (4, 2048, 4096, torch.bfloat16, torch.float32, 1, "gemv_int8_multiwarp"),
-        (1, 2048, 1024, torch.float16, torch.float16, 1, "gemv_int8_multiwarp"),
-        (1, 2048, 3072, torch.bfloat16, None, 1, "gemv_int8_multiwarp"),
-        (1, 4096, 4096, torch.bfloat16, torch.bfloat16, 1, "gemv_int8_multiwarp"),
-        (1, 8192, 2048, torch.float32, torch.float32, 1, "gemv_int8_multiwarp"),
-        (1, 2048, 8192, torch.bfloat16, None, 1, "gemv_int8_multiwarp"),
-        (1, 2048, 6144, torch.bfloat16, torch.bfloat16, 1, "gemv_int8_multiwarp"),
-        (1, 5120, 2048, torch.bfloat16, None, 3, "gemv_int8_multi_lds"),
-        (1, 10240, 2048, torch.bfloat16, torch.bfloat16, 3, "gemv_int8_multi_lds"),
-        (1, 9216, 2048, torch.float16, torch.float32, 4, "gemv_int8_multi_lds"),
-        (4, 4096, 4096, torch.bfloat16, None, 2, "gemv_int8_multi_lds"),
+        (1, 256, 8192, torch.bfloat16, None, 1, "gemv_multiwarp"),
+        (4, 256, 8192, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
+        (1, 256, 4096, torch.float16, torch.float16, 1, "gemv_multiwarp"),
+        (1, 256, 3072, torch.bfloat16, None, 1, "gemv_multiwarp"),
+        (1, 256, 16384, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
+        (1, 2048, 4096, torch.bfloat16, None, 1, "gemv_multiwarp"),
+        (4, 2048, 4096, torch.bfloat16, torch.float32, 1, "gemv_multiwarp"),
+        (1, 2048, 1024, torch.float16, torch.float16, 1, "gemv_multiwarp"),
+        (1, 2048, 3072, torch.bfloat16, None, 1, "gemv_multiwarp"),
+        (1, 4096, 4096, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
+        (1, 8192, 2048, torch.float32, torch.float32, 1, "gemv_multiwarp"),
+        (1, 2048, 8192, torch.bfloat16, None, 1, "gemv_multiwarp"),
+        (1, 2048, 6144, torch.bfloat16, torch.bfloat16, 1, "gemv_multiwarp"),
+        (1, 5120, 2048, torch.bfloat16, None, 3, "gemv_multi_lds"),
+        (1, 10240, 2048, torch.bfloat16, torch.bfloat16, 3, "gemv_multi_lds"),
+        (1, 9216, 2048, torch.float16, torch.float32, 4, "gemv_multi_lds"),
+        (4, 4096, 4096, torch.bfloat16, None, 2, "gemv_multi_lds"),
     ],
     ids=[
         "splitk-256x8192-m1-bf16",
@@ -4638,8 +4598,8 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
             num_sms=32,
             num_projs=num_projs,
         )
-        assert "gemv_int8_multiwarp" not in kernels, (rows, out_f, in_f, bs, num_projs)
-        assert "gemv_int8_multi_lds" not in kernels, (rows, out_f, in_f, bs, num_projs)
+        assert "gemv_multiwarp" not in kernels, (rows, out_f, in_f, bs, num_projs)
+        assert "gemv_multi_lds" not in kernels, (rows, out_f, in_f, bs, num_projs)
 
     # Split-K vs LDS cutoff (N <= 16 * num_wgps) scales with WGP count across RDNA4 SKUs.
     for arch, num_wgps, out_f, expected_name in (
@@ -4658,7 +4618,7 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
             input_dtype=torch.bfloat16,
             num_sms=num_wgps,
         )
-        assert ks["gemv_int8_multiwarp"].fn.__name__ == expected_name
+        assert ks["gemv_multiwarp"].fn.__name__ == expected_name
 
 
 @pytest.mark.gpu

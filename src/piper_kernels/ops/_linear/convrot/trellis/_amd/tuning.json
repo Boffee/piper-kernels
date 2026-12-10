@@ -1,14 +1,14 @@
 {
   "gfx1200": {
     "provenance": {"source": "manual"},
-    "int8_gemv": {
+    "gemv": {
       "rules": [
         {"block_size": 256, "max_in_features": 1024, "min_out_features": 1024, "cfg": {"max_rows": 4}},
         {"block_size": 128, "min_out_features": 2049, "cfg": {"max_rows": 4}},
         {"block_size": 64, "min_out_features": 2049, "cfg": {"max_rows": 1}}
       ]
     },
-    "gluon": {
+    "gemm": {
       "use_int8_accumulator_seed": false,
       "rules": [
         {"max_rows": 16, "div128": true, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "num_warps": 4, "block_k": 128, "num_stages": 2, "evict_b": true, "group_m": 0}},
@@ -32,7 +32,7 @@
   "gfx1201": {
     "inherits": "gfx1200",
     "provenance": {"source": "manual"},
-    "gluon": {"use_int8_accumulator_seed": true},
+    "gemm": {"use_int8_accumulator_seed": true},
     "scratch": {
       "large_bytes": 67108864,
       "large_min_rows": 256,

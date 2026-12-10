@@ -6,6 +6,7 @@ without explicit justification and review.
 """
 
 import ast
+import dataclasses
 import difflib
 import importlib
 import inspect
@@ -1115,6 +1116,80 @@ def test_four_role_detectors_catch_violations() -> None:
         "piper_kernels.attention._trellis_kv._amd.backend", "_frozen_pass"
     )
 
+    # 4-role framework suffix detectors.
+    assert _four_role_class_suffix_violations("class BadSchedule: pass\n", "tuning")
+    assert (
+        _four_role_class_suffix_violations(
+            "class FooConfig: pass\nclass FooRule: pass\n"
+            "class FooTuning: pass\nclass _Priv: pass\n",
+            "tuning",
+        )
+        == []
+    )
+    assert _four_role_class_suffix_violations("class BadSpec: pass\n", "launch")
+    assert _four_role_class_suffix_violations("class FooLaunch: pass\n", "launch") == []
+    assert _four_role_class_suffix_violations("class BadPolicy: pass\n", "backend")
+    assert _four_role_class_suffix_violations("class AmdBackend: pass\n", "backend") == []
+    assert _four_role_class_suffix_violations("class BadConfig: pass\n", "contracts")
+    assert _four_role_class_suffix_violations("class BadSchedule: pass\n", "contracts")
+    assert (
+        _four_role_class_suffix_violations(
+            "class FooInputs: pass\nclass FooPlan: pass\nclass FooBackend: pass\n",
+            "contracts",
+        )
+        == []
+    )
+
+    # Contract-owned stage vocabulary detectors.
+    assert (
+        _stage_vocabulary_violations(
+            frozenset({"gemv", "gemm"}),
+            {"_amd": frozenset({"scratch"}), "_nvidia": frozenset({"use_pdl"})},
+            {"_amd": {"gemv", "gemm", "scratch"}, "_nvidia": {"gemv", "gemm", "use_pdl"}},
+        )
+        == []
+    )
+    assert any(
+        "undeclared" in msg
+        for msg in _stage_vocabulary_violations(
+            frozenset({"gemm"}),
+            {"_amd": frozenset(), "_nvidia": frozenset()},
+            {"_amd": {"int8_gemv", "gemm"}, "_nvidia": {"gemv", "gemm"}},
+        )
+    )
+    assert any(
+        "promote" in msg
+        for msg in _stage_vocabulary_violations(
+            frozenset({"gemm"}),
+            {"_amd": frozenset({"gemv"}), "_nvidia": frozenset({"gemv"})},
+            {"_amd": {"gemv", "gemm"}, "_nvidia": {"gemv", "gemm"}},
+        )
+    )
+    assert any(
+        "both SHARED_STAGES and VENDOR_STAGES" in msg
+        for msg in _stage_vocabulary_violations(
+            frozenset({"gemm"}),
+            {"_amd": frozenset({"gemm"})},
+            {"_amd": {"gemm"}},
+        )
+    )
+    assert any(
+        "stale" in msg
+        for msg in _stage_vocabulary_violations(
+            frozenset({"gemm"}),
+            {"_amd": frozenset({"old_knob"})},
+            {"_amd": {"gemm"}},
+        )
+    )
+    assert any(
+        "missing SHARED_STAGES" in msg
+        for msg in _stage_vocabulary_violations(
+            frozenset({"gemv", "gemm"}),
+            {"_amd": frozenset(), "_nvidia": frozenset()},
+            {"_amd": {"gemm"}, "_nvidia": {"gemv", "gemm"}},
+        )
+    )
+
 
 def test_every_native_launch_and_descriptor_has_an_explicit_device_context() -> None:
     """Audit native launch ownership across src/ without importing optional dependencies."""
@@ -1984,16 +2059,148 @@ def test_migrated_vendor_inits_are_docstring_only() -> None:
     )
 
 
-def test_all_tuning_tables_satisfy_invariants() -> None:
-    """Auto-discover every vendor tuning module and validate every JSON-backed GPU table."""
-    tuning_io = importlib.import_module("piper_kernels._tuning_io")
-    tuning_modules: list[str] = []
+_TUNING_CLASS_SUFFIXES = ("Config", "Rule", "Tuning")
+_LAUNCH_CLASS_SUFFIXES = ("Launch",)
+_BACKEND_CLASS_SUFFIXES = ("Backend",)
+_BANNED_CONTRACTS_CLASS_SUFFIXES = ("Config", "Rule", "Tuning", "Schedule", "Launch")
+
+
+def _discover_four_role_features() -> dict[Path, dict[str, str]]:
+    """Map migrated 4-role feature roots (relative to ``_SRC_ROOT``) to ``{vendor: tuning_mod}``."""
+    features: dict[Path, dict[str, str]] = {}
     for path in sorted(_iter_python_files(_SRC_ROOT)):
         rel = path.relative_to(_SRC_ROOT)
         if rel.name == "tuning.py" and len(rel.parts) >= 2 and rel.parts[-2] in ("_nvidia", "_amd"):
-            tuning_modules.append("piper_kernels." + ".".join((*rel.parts[:-1], "tuning")))
-        elif rel.name == "__init__.py" and rel.parent.name == "tuning":
-            tuning_modules.append("piper_kernels." + ".".join(rel.parent.parts))
+            vendor = rel.parts[-2]
+            feature = Path(*rel.parts[:-2])
+            mod_name = "piper_kernels." + ".".join((*rel.parts[:-1], "tuning"))
+            features.setdefault(feature, {})[vendor] = mod_name
+        elif (
+            rel.name == "__init__.py"
+            and rel.parent.name == "tuning"
+            and len(rel.parts) >= 3
+            and rel.parts[-3] in ("_nvidia", "_amd")
+        ):
+            vendor = rel.parts[-3]
+            feature = Path(*rel.parts[:-3])
+            mod_name = "piper_kernels." + ".".join(rel.parent.parts)
+            features.setdefault(feature, {})[vendor] = mod_name
+    return features
+
+
+def _four_role_class_suffix_violations(
+    source: str, role: str, filename: str = "<string>"
+) -> list[str]:
+    """Return class-naming violations against the 4-role framework suffix contract."""
+    tree = ast.parse(source, filename=filename)
+    issues: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef) or node.name.startswith("_"):
+            continue
+        if role == "tuning" and not node.name.endswith(_TUNING_CLASS_SUFFIXES):
+            issues.append(
+                f"L{node.lineno}: public tuning class {node.name!r} must end in "
+                f"{_TUNING_CLASS_SUFFIXES}"
+            )
+        elif role == "launch" and not node.name.endswith(_LAUNCH_CLASS_SUFFIXES):
+            issues.append(
+                f"L{node.lineno}: public launch class {node.name!r} must end in "
+                f"{_LAUNCH_CLASS_SUFFIXES}"
+            )
+        elif role == "backend" and not node.name.endswith(_BACKEND_CLASS_SUFFIXES):
+            issues.append(
+                f"L{node.lineno}: public backend class {node.name!r} must end in "
+                f"{_BACKEND_CLASS_SUFFIXES}"
+            )
+        elif role == "contracts" and node.name.endswith(_BANNED_CONTRACTS_CLASS_SUFFIXES):
+            issues.append(
+                f"L{node.lineno}: public contract class {node.name!r} must not end in "
+                f"{_BANNED_CONTRACTS_CLASS_SUFFIXES}"
+            )
+    return issues
+
+
+def _is_valid_stage_name(name: object) -> bool:
+    return (
+        isinstance(name, str)
+        and name.isidentifier()
+        and name == name.lower()
+        and not name.startswith("_")
+    )
+
+
+def _stage_vocabulary_violations(
+    shared_stages: object,
+    vendor_declared: typing.Mapping[str, object],
+    vendor_fields: typing.Mapping[str, set[str]],
+) -> list[str]:
+    """Validate contract-owned ``SHARED_STAGES`` and disjoint ``VENDOR_STAGES`` across vendors."""
+    issues: list[str] = []
+    if (
+        not isinstance(shared_stages, frozenset)
+        or not shared_stages
+        or not all(_is_valid_stage_name(s) for s in shared_stages)
+    ):
+        return [
+            f"contracts.SHARED_STAGES must be a non-empty frozenset of lowercase identifiers, "
+            f"got {shared_stages!r}"
+        ]
+
+    parsed_vendor: dict[str, frozenset[str]] = {}
+    for vendor in sorted(vendor_declared):
+        declared = vendor_declared[vendor]
+        if not isinstance(declared, frozenset) or not all(
+            _is_valid_stage_name(s) for s in declared
+        ):
+            issues.append(
+                f"{vendor}/tuning.py VENDOR_STAGES must be a frozenset of lowercase identifiers, "
+                f"got {declared!r}"
+            )
+            continue
+        parsed_vendor[vendor] = declared
+        fields = vendor_fields[vendor]
+        both = shared_stages & declared
+        if both:
+            issues.append(
+                f"{vendor}: stages in both SHARED_STAGES and VENDOR_STAGES: {sorted(both)}"
+            )
+        undeclared = fields - (shared_stages | declared)
+        if undeclared:
+            issues.append(
+                f"{vendor}: undeclared ArchTuning / tuning.json fields {sorted(undeclared)} "
+                "(add to contracts.SHARED_STAGES if cross-vendor or tuning.VENDOR_STAGES if "
+                "vendor-only)"
+            )
+        stale = declared - fields
+        if stale:
+            issues.append(
+                f"{vendor}: stale VENDOR_STAGES not present on ArchTuning: {sorted(stale)}"
+            )
+        missing_shared = shared_stages - fields
+        if missing_shared:
+            issues.append(
+                f"{vendor}: missing SHARED_STAGES on ArchTuning: {sorted(missing_shared)}"
+            )
+
+    vendors = sorted(parsed_vendor)
+    for idx, v1 in enumerate(vendors):
+        for v2 in vendors[idx + 1 :]:
+            overlap = parsed_vendor[v1] & parsed_vendor[v2]
+            if overlap:
+                issues.append(
+                    f"{v1} and {v2} both declare VENDOR_STAGES {sorted(overlap)}; "
+                    "promote shared stages into contracts.SHARED_STAGES"
+                )
+    return issues
+
+
+def test_all_tuning_tables_satisfy_invariants() -> None:
+    """Auto-discover every vendor tuning module and validate every JSON-backed GPU table."""
+    tuning_io = importlib.import_module("piper_kernels._tuning_io")
+    features = _discover_four_role_features()
+    tuning_modules = [
+        mod_name for vendors in features.values() for mod_name in sorted(vendors.values())
+    ]
     assert tuning_modules, "Expected at least one modern vendor tuning.py under src/piper_kernels/"
 
     for mod_name in tuning_modules:
@@ -2016,6 +2223,82 @@ def test_all_tuning_tables_satisfy_invariants() -> None:
         )
         for arch_name, table in arch_tunings.items():
             validator(table, arch=arch_name)
+
+
+def test_four_role_role_suffixes() -> None:
+    """Enforce framework role suffixes across all migrated 4-role features (zero allowlist)."""
+    features = _discover_four_role_features()
+    assert features, "Expected at least one migrated 4-role feature under src/piper_kernels/"
+
+    offenders: dict[str, list[str]] = {}
+    for feature_rel in sorted(features):
+        feature_dir = _SRC_ROOT / feature_rel
+        role_files: list[tuple[Path, str]] = []
+        for candidate, role in (
+            (feature_dir / "contracts.py", "contracts"),
+            (feature_dir / "_tuning.py", "tuning"),
+        ):
+            if candidate.exists():
+                role_files.append((candidate, role))
+        for vendor in ("_amd", "_nvidia"):
+            vdir = feature_dir / vendor
+            if not vdir.exists():
+                continue
+            for candidate, role in (
+                (vdir / "tuning.py", "tuning"),
+                (vdir / "launch.py", "launch"),
+                (vdir / "backend.py", "backend"),
+            ):
+                if candidate.exists():
+                    role_files.append((candidate, role))
+            for sub_name, role in (("tuning", "tuning"), ("launch", "launch")):
+                sub_dir = vdir / sub_name
+                if sub_dir.is_dir():
+                    role_files.extend((p, role) for p in sorted(_iter_python_files(sub_dir)))
+
+        for path, role in role_files:
+            rel = path.relative_to(_SRC_ROOT).as_posix()
+            issues = _four_role_class_suffix_violations(
+                path.read_text(encoding="utf-8"), role, filename=rel
+            )
+            if issues:
+                offenders[rel] = issues
+
+    assert not offenders, (
+        "Migrated 4-role features must follow framework class suffixes "
+        "(tuning: *Config/*Rule/*Tuning, launch: *Launch, backend: *Backend, "
+        f"contracts: no *Config/*Rule/*Tuning/*Schedule/*Launch): {offenders}"
+    )
+
+
+def test_four_role_stage_vocabulary() -> None:
+    """Verify every 4-role feature owns SHARED_STAGES in contracts.py + disjoint VENDOR_STAGES."""
+    features = _discover_four_role_features()
+    assert features, "Expected at least one migrated 4-role feature under src/piper_kernels/"
+
+    offenders: dict[str, list[str]] = {}
+    for feature_rel, vendor_mods in sorted(features.items()):
+        contracts_mod_name = "piper_kernels." + ".".join((*feature_rel.parts, "contracts"))
+        contracts_mod = importlib.import_module(contracts_mod_name)
+        shared_stages = getattr(contracts_mod, "SHARED_STAGES", None)
+
+        vendor_declared: dict[str, object] = {}
+        vendor_fields: dict[str, set[str]] = {}
+        for vendor, mod_name in sorted(vendor_mods.items()):
+            mod = importlib.import_module(mod_name)
+            vendor_declared[vendor] = getattr(mod, "VENDOR_STAGES", frozenset())
+            sample = next(iter(mod.ARCH_TUNINGS.values()))
+            vendor_fields[vendor] = {f.name for f in dataclasses.fields(type(sample))}
+
+        issues = _stage_vocabulary_violations(shared_stages, vendor_declared, vendor_fields)
+        if issues:
+            offenders[feature_rel.as_posix()] = issues
+
+    assert not offenders, (
+        "Migrated 4-role features must declare cross-vendor stage names once in "
+        "contracts.SHARED_STAGES and keep vendor-only knobs in disjoint tuning.VENDOR_STAGES "
+        f"(see docs/dev/accelerators.md): {offenders}"
+    )
 
 
 def _internal_type_checking_imports(

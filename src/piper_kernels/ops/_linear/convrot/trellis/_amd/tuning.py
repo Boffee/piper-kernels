@@ -18,14 +18,14 @@ _VALID_BLOCK_SIZES = (16, 32, 64, 128, 256)
 
 @dataclass(frozen=True, slots=True)
 class AmdGemvBoundaryConfig:
-    """Static batch-size crossover leaf for AMD INT8 GEMV vs Gluon WMMA."""
+    """Static batch-size crossover leaf for AMD W8A8 GEMV vs WMMA GEMM."""
 
     max_rows: int
 
 
 @dataclass(frozen=True, slots=True)
 class AmdGemvMaxRowsRule:
-    """First-match rule narrowing the AMD INT8 GEMV vs Gluon WMMA batch crossover."""
+    """First-match rule narrowing the AMD W8A8 GEMV vs WMMA GEMM batch crossover."""
 
     block_size: int
     cfg: AmdGemvBoundaryConfig
@@ -34,8 +34,8 @@ class AmdGemvMaxRowsRule:
 
 
 @dataclass(frozen=True, slots=True)
-class AmdInt8GemvTuning:
-    """Static parameters and crossover rule table for AMD wave32 INT8 GEMV."""
+class AmdGemvTuning:
+    """Static parameters and crossover rule table for AMD wave32 W8A8 GEMV."""
 
     rules: tuple[AmdGemvMaxRowsRule, ...]
     max_rows: int = 8
@@ -45,8 +45,8 @@ class AmdInt8GemvTuning:
 
 
 @dataclass(frozen=True, slots=True)
-class AmdGluonTileConfig:
-    """Static tile leaf knobs for AMD Gluon LDS W8A8 WMMA."""
+class AmdGemmTileConfig:
+    """Static tile leaf knobs for AMD LDS W8A8 WMMA GEMM."""
 
     block_m: int
     block_n: int
@@ -59,20 +59,20 @@ class AmdGluonTileConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class AmdGluonTileRule:
-    """First-match tile rule for AMD Gluon LDS W8A8 WMMA."""
+class AmdGemmTileRule:
+    """First-match tile rule for AMD LDS W8A8 WMMA GEMM."""
 
-    cfg: AmdGluonTileConfig
+    cfg: AmdGemmTileConfig
     max_rows: int | None = None
     div128: bool | None = None
     max_out_features_lt: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class AmdGluonTuning:
-    """Static parameters and tile rule table for AMD Gluon LDS W8A8 WMMA."""
+class AmdGemmTuning:
+    """Static parameters and tile rule table for AMD LDS W8A8 WMMA GEMM."""
 
-    rules: tuple[AmdGluonTileRule, ...]
+    rules: tuple[AmdGemmTileRule, ...]
     use_int8_accumulator_seed: bool = False
     max_rows: int = 512
     splitk_max_rows: int = 32
@@ -96,8 +96,8 @@ class AmdScratchTuning:
 class AmdArchTuning:
     """Complete per-GPU AMD tuning table for ConvRot Trellis linear."""
 
-    int8_gemv: AmdInt8GemvTuning
-    gluon: AmdGluonTuning
+    gemv: AmdGemvTuning
+    gemm: AmdGemmTuning
     scratch: AmdScratchTuning
 
 
@@ -108,35 +108,35 @@ def _is_power_of_2(n: int) -> bool:
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and table-completeness invariants for an AMD tuning table."""
     label = arch or "amd"
-    ig = tuning.int8_gemv
+    gv = tuning.gemv
     if (
-        not 1 <= ig.max_rows <= 8
-        or ig.unroll_k <= 0
-        or ig.wave_grid_pad_offset < 0
-        or ig.wide_m_max_pad_n < 0
+        not 1 <= gv.max_rows <= 8
+        or gv.unroll_k <= 0
+        or gv.wave_grid_pad_offset < 0
+        or gv.wide_m_max_pad_n < 0
     ):
-        raise ValueError(f"{label}: invalid int8_gemv bounds: {ig}")
-    for rule in ig.rules:
+        raise ValueError(f"{label}: invalid gemv bounds: {gv}")
+    for rule in gv.rules:
         if (
             rule.block_size not in _VALID_BLOCK_SIZES
-            or not 1 <= rule.cfg.max_rows <= ig.max_rows
+            or not 1 <= rule.cfg.max_rows <= gv.max_rows
             or rule.min_out_features < 0
             or (rule.max_in_features is not None and rule.max_in_features <= 0)
         ):
-            raise ValueError(f"{label}: int8_gemv.rules entry out of bounds: {rule}")
+            raise ValueError(f"{label}: gemv.rules entry out of bounds: {rule}")
 
-    g = tuning.gluon
+    gm = tuning.gemm
     if (
-        g.max_rows <= ig.max_rows
-        or g.splitk_max < 1
-        or g.splitk_max_rows < 0
-        or g.splitk_min_in_features < 0
-        or g.splitk_min_blocks_per_row <= 0
-        or g.splitk_target_warps_per_sm <= 0
-        or not g.rules
+        gm.max_rows <= gv.max_rows
+        or gm.splitk_max < 1
+        or gm.splitk_max_rows < 0
+        or gm.splitk_min_in_features < 0
+        or gm.splitk_min_blocks_per_row <= 0
+        or gm.splitk_target_warps_per_sm <= 0
+        or not gm.rules
     ):
-        raise ValueError(f"{label}: invalid gluon bounds or empty rules: {g}")
-    for rule in g.rules:
+        raise ValueError(f"{label}: invalid gemm bounds or empty rules: {gm}")
+    for rule in gm.rules:
         cfg = rule.cfg
         if (
             not _is_power_of_2(cfg.block_m)
@@ -149,10 +149,10 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
             or cfg.num_stages <= 0
             or cfg.group_m < 0
         ):
-            raise ValueError(f"{label}: invalid AmdGluonTileRule {rule}")
-    last = g.rules[-1]
+            raise ValueError(f"{label}: invalid AmdGemmTileRule {rule}")
+    last = gm.rules[-1]
     if last.max_rows is not None or last.div128 is not None or last.max_out_features_lt is not None:
-        raise ValueError(f"{label}: gluon.rules must end with an unconditional catch-all rule")
+        raise ValueError(f"{label}: gemm.rules must end with an unconditional catch-all rule")
 
     sc = tuning.scratch
     if (
@@ -165,6 +165,7 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
+VENDOR_STAGES: frozenset[str] = frozenset({"scratch"})
 ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, AmdArchTuning)
 
 
@@ -184,49 +185,50 @@ def match_gemv_max_rows(
     in_features: int,
     block_size: int,
 ) -> int:
-    """Resolve the AMD INT8 GEMV vs Gluon W8A8 batch-size boundary."""
-    for rule in tuning.int8_gemv.rules:
+    """Resolve the AMD W8A8 GEMV vs WMMA GEMM batch-size boundary."""
+    for rule in tuning.gemv.rules:
         if (
             rule.block_size == block_size
             and out_features >= rule.min_out_features
             and (rule.max_in_features is None or in_features <= rule.max_in_features)
         ):
             return rule.cfg.max_rows
-    return tuning.int8_gemv.max_rows
+    return tuning.gemv.max_rows
 
 
-def match_gluon_tile(
+def match_gemm_tile(
     tuning: AmdArchTuning,
     *,
     rows: int,
     block_size: int,
     out_features: int,
-) -> AmdGluonTileConfig:
-    """Match the first AMD Gluon LDS W8A8 tile config for ``(rows, block_size, out_features)``."""
+) -> AmdGemmTileConfig:
+    """Match the first AMD LDS W8A8 WMMA tile config for ``(rows, block_size, out_features)``."""
     div128 = block_size % 128 == 0
-    for rule in tuning.gluon.rules:
+    for rule in tuning.gemm.rules:
         if (
             (rule.max_rows is None or rows <= rule.max_rows)
             and (rule.div128 is None or rule.div128 == div128)
             and (rule.max_out_features_lt is None or out_features < rule.max_out_features_lt)
         ):
             return rule.cfg
-    return tuning.gluon.rules[-1].cfg
+    return tuning.gemm.rules[-1].cfg
 
 
 __all__ = [
     "ARCH_TUNINGS",
     "TUNING_DATA_PATH",
+    "VENDOR_STAGES",
     "AmdArchTuning",
+    "AmdGemmTileConfig",
+    "AmdGemmTileRule",
+    "AmdGemmTuning",
     "AmdGemvBoundaryConfig",
     "AmdGemvMaxRowsRule",
-    "AmdGluonTileConfig",
-    "AmdGluonTileRule",
-    "AmdGluonTuning",
-    "AmdInt8GemvTuning",
+    "AmdGemvTuning",
     "AmdScratchTuning",
+    "match_gemm_tile",
     "match_gemv_max_rows",
-    "match_gluon_tile",
     "resolve_arch_tuning",
     "validate_tuning",
 ]

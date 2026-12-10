@@ -15,8 +15,8 @@ from piper_kernels._tuning_io import load_arch_tunings
 
 
 @dataclass(frozen=True, slots=True)
-class NvidiaGluonRegimeConfig:
-    """Static leaf knobs for one NVIDIA Gluon SMEM W8A8 ``mma_v2`` batch regime."""
+class NvidiaGemmRegimeConfig:
+    """Static leaf knobs for one NVIDIA SMEM W8A8 ``mma_v2`` GEMM batch regime."""
 
     block_m: int
     block_n: int
@@ -28,16 +28,16 @@ class NvidiaGluonRegimeConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class NvidiaGluonRule:
-    """First-match batch-size regime rule for NVIDIA Gluon SMEM W8A8 ``mma_v2``."""
+class NvidiaGemmRule:
+    """First-match batch-size regime rule for NVIDIA SMEM W8A8 ``mma_v2`` GEMM."""
 
     max_rows: int
-    cfg: NvidiaGluonRegimeConfig
+    cfg: NvidiaGemmRegimeConfig
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaGemvTuning:
-    """Per-GPU NVIDIA Gluon ``dp4a`` W8A8 GEMV tuning overrides."""
+    """Per-GPU NVIDIA ``dp4a`` W8A8 GEMV tuning overrides."""
 
     max_rows: int = 8
     warps_k_cap_large_m: int = 4
@@ -55,10 +55,10 @@ class NvidiaGemvTuning:
 
 
 @dataclass(frozen=True, slots=True)
-class NvidiaGluonTuning:
-    """Per-GPU parameters and regime rule table for NVIDIA Gluon SMEM W8A8 ``mma_v2``."""
+class NvidiaGemmTuning:
+    """Per-GPU parameters and regime rule table for NVIDIA SMEM W8A8 ``mma_v2`` GEMM."""
 
-    rules: tuple[NvidiaGluonRule, ...]
+    rules: tuple[NvidiaGemmRule, ...]
     max_rows: int = 256
     l2_small_weight_max_rows: int | None = None
     l2_small_weight_bytes: int = 32 * 1024 * 1024
@@ -70,7 +70,7 @@ class NvidiaArchTuning:
     """Complete per-GPU NVIDIA tuning table for ConvRot Trellis linear."""
 
     use_pdl: bool
-    gluon: NvidiaGluonTuning
+    gemm: NvidiaGemmTuning
     gemv: NvidiaGemvTuning = field(default_factory=NvidiaGemvTuning)
     tma_large_weight_decoded_bytes: int | None = None
 
@@ -114,20 +114,20 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
     ):
         _check_maxnreg(val, label=label, field_name=name)
 
-    g = tuning.gluon
+    gm = tuning.gemm
     if (
-        g.max_rows <= gv.max_rows
-        or g.l2_small_weight_bytes < 0
+        gm.max_rows <= gv.max_rows
+        or gm.l2_small_weight_bytes < 0
         or (
-            g.l2_small_weight_max_rows is not None
-            and not gv.max_rows < g.l2_small_weight_max_rows <= g.max_rows
+            gm.l2_small_weight_max_rows is not None
+            and not gv.max_rows < gm.l2_small_weight_max_rows <= gm.max_rows
         )
-        or not g.rules
+        or not gm.rules
     ):
-        raise ValueError(f"{label}: invalid gluon bounds or empty rules: {g}")
-    _check_maxnreg(g.bs256_maxnreg, label=label, field_name="gluon.bs256_maxnreg")
+        raise ValueError(f"{label}: invalid gemm bounds or empty rules: {gm}")
+    _check_maxnreg(gm.bs256_maxnreg, label=label, field_name="gemm.bs256_maxnreg")
     prev_max_rows = 0
-    for rule in g.rules:
+    for rule in gm.rules:
         cfg = rule.cfg
         if (
             rule.max_rows <= prev_max_rows
@@ -140,13 +140,14 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
             or cfg.max_split_k <= 0
             or cfg.max_part_bytes <= 0
         ):
-            raise ValueError(f"{label}: invalid NvidiaGluonRule {rule}")
+            raise ValueError(f"{label}: invalid NvidiaGemmRule {rule}")
         prev_max_rows = rule.max_rows
-    if g.rules[-1].max_rows < g.max_rows:
-        raise ValueError(f"{label}: gluon.rules must cover up to gluon.max_rows={g.max_rows}")
+    if gm.rules[-1].max_rows < gm.max_rows:
+        raise ValueError(f"{label}: gemm.rules must cover up to gemm.max_rows={gm.max_rows}")
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
+VENDOR_STAGES: frozenset[str] = frozenset({"use_pdl", "tma_large_weight_decoded_bytes"})
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
 
 
@@ -165,32 +166,33 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     return ARCH_TUNINGS["sm80"]
 
 
-def gluon_w8a8_max_rows(
+def gemm_max_rows(
     arch: NvidiaArchTuning,
     *,
     out_features: int | None = None,
     in_features: int | None = None,
 ) -> int:
-    """Return the maximum batch rows routed to fused Gluon SMEM W8A8 on ``arch``."""
-    g = arch.gluon
-    if g.l2_small_weight_max_rows is not None and (
+    """Return the maximum batch rows routed to fused SMEM W8A8 ``mma_v2`` GEMM on ``arch``."""
+    gm = arch.gemm
+    if gm.l2_small_weight_max_rows is not None and (
         out_features is None
         or in_features is None
-        or out_features * in_features <= g.l2_small_weight_bytes
+        or out_features * in_features <= gm.l2_small_weight_bytes
     ):
-        return g.l2_small_weight_max_rows
-    return g.max_rows
+        return gm.l2_small_weight_max_rows
+    return gm.max_rows
 
 
 __all__ = [
     "ARCH_TUNINGS",
     "TUNING_DATA_PATH",
+    "VENDOR_STAGES",
     "NvidiaArchTuning",
+    "NvidiaGemmRegimeConfig",
+    "NvidiaGemmRule",
+    "NvidiaGemmTuning",
     "NvidiaGemvTuning",
-    "NvidiaGluonRegimeConfig",
-    "NvidiaGluonRule",
-    "NvidiaGluonTuning",
-    "gluon_w8a8_max_rows",
+    "gemm_max_rows",
     "resolve_arch_tuning",
     "validate_tuning",
 ]

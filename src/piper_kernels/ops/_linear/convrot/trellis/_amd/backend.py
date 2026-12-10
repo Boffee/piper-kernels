@@ -25,30 +25,30 @@ from ..contracts import (
 )
 from .launch import (
     AmdFusedRotQuantLaunch,
-    AmdGluonW8A8Launch,
-    AmdInt8GemvLaunch,
+    AmdGemmLaunch,
+    AmdGemvLaunch,
     AmdMultiWarpLaunch,
     AmdMultiWarpLdsLaunch,
     AmdMultiWarpSplitkLaunch,
-    compile_fused_rotquant_gemv,
-    compile_gluon_w8a8,
-    compile_int8_gemv,
-    compile_int8_multi_gemv,
-    compile_int8_multi_lds_gemv,
-    compile_int8_multiwarp_lds_gemv,
-    compile_int8_multiwarp_splitk_gemv,
-    launch_fused_rotquant_gemv,
-    launch_w8a8,
-    launch_w8a8_gemv,
-    launch_w8a8_multi_gemv,
-    launch_w8a8_multi_lds_gemv,
-    launch_w8a8_multiwarp_lds_gemv,
-    launch_w8a8_multiwarp_splitk_gemv,
+    compile_gemm,
+    compile_gemv,
+    compile_gemv_fused,
+    compile_gemv_multi,
+    compile_gemv_multi_lds,
+    compile_gemv_multiwarp_lds,
+    compile_gemv_multiwarp_splitk,
+    launch_gemm,
+    launch_gemv,
+    launch_gemv_fused,
+    launch_gemv_multi,
+    launch_gemv_multi_lds,
+    launch_gemv_multiwarp_lds,
+    launch_gemv_multiwarp_splitk,
 )
 from .tuning import (
     AmdArchTuning,
+    match_gemm_tile,
     match_gemv_max_rows,
-    match_gluon_tile,
     resolve_arch_tuning,
 )
 
@@ -155,7 +155,7 @@ def _multiwarp_aligned(inp: LinearPlanInputs, spec: AmdMultiWarpLaunch) -> bool:
     )
 
 
-def _resolve_int8_gemv_grid_n(
+def _resolve_gemv_grid_n(
     arch: AmdArchTuning,
     out_features: int,
     *,
@@ -163,16 +163,16 @@ def _resolve_int8_gemv_grid_n(
     num_warps: int,
     is_splitk: bool,
 ) -> int:
-    ig = arch.int8_gemv
-    if num_warps != 1 or is_splitk or (block_m > 4 and out_features > ig.wide_m_max_pad_n):
+    gv = arch.gemv
+    if num_warps != 1 or is_splitk or (block_m > 4 and out_features > gv.wide_m_max_pad_n):
         return out_features
-    return dodge_rdna4_wave_cliff(out_features, 1, pad_ctas=ig.wave_grid_pad_offset)
+    return dodge_rdna4_wave_cliff(out_features, 1, pad_ctas=gv.wave_grid_pad_offset)
 
 
-def _select_int8_gemv_launch(
+def _select_gemv_launch(
     arch: AmdArchTuning,
     inp: LinearPlanInputs,
-) -> AmdInt8GemvLaunch | None:
+) -> AmdGemvLaunch | None:
     max_rows = match_gemv_max_rows(
         arch,
         out_features=inp.out_features,
@@ -210,18 +210,18 @@ def _select_int8_gemv_launch(
         block_m,
         block_n=1,
     )
-    grid_n = _resolve_int8_gemv_grid_n(
+    grid_n = _resolve_gemv_grid_n(
         arch, inp.out_features, block_m=block_m, num_warps=1, is_splitk=split_k > 1
     )
-    return AmdInt8GemvLaunch(
+    return AmdGemvLaunch(
         block_m=block_m,
         grid_n=grid_n,
         split_k=split_k,
-        unroll_k=arch.int8_gemv.unroll_k,
+        unroll_k=arch.gemv.unroll_k,
     )
 
 
-def _int8_gemv_aligned(inp: LinearPlanInputs, *, is_multi: bool) -> bool:
+def _gemv_aligned(inp: LinearPlanInputs, *, is_multi: bool) -> bool:
     x_align = 8 if inp.block_size == 256 else 4
     if inp.x_ptr_align < x_align or inp.bs_ptr_align < 4:
         return False
@@ -276,11 +276,11 @@ def _select_fused_rotquant_launch(
     )
 
 
-def _select_gluon_launch(
+def _select_gemm_launch(
     arch: AmdArchTuning,
     inp: LinearPlanInputs,
-) -> AmdGluonW8A8Launch | None:
-    g = arch.gluon
+) -> AmdGemmLaunch | None:
+    gm = arch.gemm
     gemv_max_rows = match_gemv_max_rows(
         arch,
         out_features=inp.out_features,
@@ -288,7 +288,7 @@ def _select_gluon_launch(
         block_size=inp.block_size,
     )
     if (
-        not gemv_max_rows < inp.rows <= g.max_rows
+        not gemv_max_rows < inp.rows <= gm.max_rows
         or inp.block_size not in (64, 128, 256)
         or inp.out_features <= 0
         or inp.in_features <= 0
@@ -309,7 +309,7 @@ def _select_gluon_launch(
     if weight_bytes >= 2**31:
         return None
 
-    tile = match_gluon_tile(
+    tile = match_gemm_tile(
         arch,
         rows=inp.rows,
         block_size=inp.block_size,
@@ -325,22 +325,22 @@ def _select_gluon_launch(
             k_tiles=blocks_per_row,
             weight_bytes=weight_bytes,
             min_weight_bytes=INT8_MIN_SPLITK_WEIGHT_BYTES,
-            max_split_k=g.splitk_max,
-            cta_multiplier=g.splitk_target_warps_per_sm // tile.num_warps,
-            min_k_tiles=g.splitk_min_blocks_per_row,
+            max_split_k=gm.splitk_max,
+            cta_multiplier=gm.splitk_target_warps_per_sm // tile.num_warps,
+            min_k_tiles=gm.splitk_min_blocks_per_row,
             min_tiles_per_split=4,
             round_up=True,
         )
         if (
-            inp.rows <= g.splitk_max_rows
+            inp.rows <= gm.splitk_max_rows
             and inp.num_sms > 0
-            and inp.in_features >= g.splitk_min_in_features
+            and inp.in_features >= gm.splitk_min_in_features
         )
         else 1
     )
 
     accumulator_seed = 0
-    if g.use_int8_accumulator_seed:
+    if gm.use_int8_accumulator_seed:
         blks_per_split = (blocks_per_row + split_k - 1) // split_k
         split_reduction = (
             inp.in_features
@@ -354,7 +354,7 @@ def _select_gluon_launch(
         ):
             accumulator_seed = RDNA4_INT8_ACCUMULATOR_SEED
 
-    return AmdGluonW8A8Launch(
+    return AmdGemmLaunch(
         block_m=tile.block_m,
         block_n=tile.block_n,
         warps_m=tile.warps_m,
@@ -401,9 +401,7 @@ class AmdBackend:
             or (inp.min_stream_bytes is not None and inp.min_stream_bytes < 8)
         ):
             return None
-        return KernelPlan(
-            "fused_rotquant_gemv", partial(launch_fused_rotquant_gemv, spec=spec), spec
-        )
+        return KernelPlan("gemv_fused", partial(launch_gemv_fused, spec=spec), spec)
 
     def plan_prepared(self, inp: LinearPlanInputs) -> PreparedLinearPlan:
         arch = self._resolve_arch(inp)
@@ -414,28 +412,28 @@ class AmdBackend:
         mw = _select_multiwarp_launch(inp, is_multi=False)
         if mw is not None and _multiwarp_aligned(inp, mw):
             fn = (
-                partial(launch_w8a8_multiwarp_splitk_gemv, spec=mw)
+                partial(launch_gemv_multiwarp_splitk, spec=mw)
                 if isinstance(mw, AmdMultiWarpSplitkLaunch)
-                else partial(launch_w8a8_multiwarp_lds_gemv, spec=mw)
+                else partial(launch_gemv_multiwarp_lds, spec=mw)
             )
-            return PreparedLinearPlan(KernelPlan("gemv_int8_multiwarp", fn, mw), budget)
+            return PreparedLinearPlan(KernelPlan("gemv_multiwarp", fn, mw), budget)
 
-        gemv = _select_int8_gemv_launch(arch, inp)
-        if gemv is not None and _int8_gemv_aligned(inp, is_multi=False):
+        gemv = _select_gemv_launch(arch, inp)
+        if gemv is not None and _gemv_aligned(inp, is_multi=False):
             return PreparedLinearPlan(
-                KernelPlan("gemv_int8", partial(launch_w8a8_gemv, spec=gemv), gemv),
+                KernelPlan("gemv", partial(launch_gemv, spec=gemv), gemv),
                 budget,
             )
 
-        gluon = _select_gluon_launch(arch, inp)
+        gemm = _select_gemm_launch(arch, inp)
         if (
-            gluon is not None
+            gemm is not None
             and inp.x_ptr_align >= 16
             and inp.bs_ptr_align >= 4
             and inp.bs_len_align >= 4
         ):
             return PreparedLinearPlan(
-                KernelPlan("gluon_w8a8", partial(launch_w8a8, spec=gluon), gluon),
+                KernelPlan("gemm", partial(launch_gemm, spec=gemm), gemm),
                 budget,
             )
 
@@ -448,13 +446,11 @@ class AmdBackend:
 
         mw = _select_multiwarp_launch(inp, is_multi=True)
         if isinstance(mw, AmdMultiWarpLdsLaunch) and _multiwarp_aligned(inp, mw):
-            return KernelPlan(
-                "gemv_int8_multi_lds", partial(launch_w8a8_multi_lds_gemv, spec=mw), mw
-            )
+            return KernelPlan("gemv_multi_lds", partial(launch_gemv_multi_lds, spec=mw), mw)
 
-        gemv = _select_int8_gemv_launch(arch, inp)
-        if gemv is not None and gemv.split_k == 1 and _int8_gemv_aligned(inp, is_multi=True):
-            return KernelPlan("gemv_int8_multi", partial(launch_w8a8_multi_gemv, spec=gemv), gemv)
+        gemv = _select_gemv_launch(arch, inp)
+        if gemv is not None and gemv.split_k == 1 and _gemv_aligned(inp, is_multi=True):
+            return KernelPlan("gemv_multi", partial(launch_gemv_multi, spec=gemv), gemv)
         return None
 
     def plan_compile_candidates(self, inp: LinearPlanInputs) -> tuple[CompileCandidate, ...]:
@@ -469,9 +465,9 @@ class AmdBackend:
             if isinstance(mw, AmdMultiWarpLdsLaunch):
                 candidates.append(
                     CompileCandidate(
-                        "gemv_int8_multi_lds",
+                        "gemv_multi_lds",
                         partial(
-                            compile_int8_multi_lds_gemv,
+                            compile_gemv_multi_lds,
                             spec=mw,
                             num_projs=inp.num_projs,
                             blocks_per_row=blocks_per_row,
@@ -479,13 +475,13 @@ class AmdBackend:
                         mw,
                     )
                 )
-            gemv = _select_int8_gemv_launch(arch, inp)
+            gemv = _select_gemv_launch(arch, inp)
             if gemv is not None and gemv.split_k == 1:
                 candidates.append(
                     CompileCandidate(
-                        "gemv_int8_multi",
+                        "gemv_multi",
                         partial(
-                            compile_int8_multi_gemv,
+                            compile_gemv_multi,
                             spec=gemv,
                             num_projs=inp.num_projs,
                             block_size=inp.block_size,
@@ -499,27 +495,25 @@ class AmdBackend:
         mw = _select_multiwarp_launch(inp, is_multi=False)
         if mw is not None:
             compile_mw = (
-                partial(compile_int8_multiwarp_splitk_gemv, spec=mw)
+                partial(compile_gemv_multiwarp_splitk, spec=mw)
                 if isinstance(mw, AmdMultiWarpSplitkLaunch)
-                else partial(
-                    compile_int8_multiwarp_lds_gemv, spec=mw, blocks_per_row=blocks_per_row
-                )
+                else partial(compile_gemv_multiwarp_lds, spec=mw, blocks_per_row=blocks_per_row)
             )
-            candidates.append(CompileCandidate("gemv_int8_multiwarp", compile_mw, mw))
+            candidates.append(CompileCandidate("gemv_multiwarp", compile_mw, mw))
 
-        gemv = _select_int8_gemv_launch(arch, inp)
+        gemv = _select_gemv_launch(arch, inp)
         if gemv is not None:
             candidates.append(
                 CompileCandidate(
-                    "gemv_int8",
+                    "gemv",
                     partial(
-                        compile_int8_gemv,
+                        compile_gemv,
                         spec=gemv,
                         block_size=inp.block_size,
                         fast_bpr2=blocks_per_row == 2,
                     ),
                     gemv,
-                    reduce_key="gemv_int8_reduce" if gemv.split_k > 1 else None,
+                    reduce_key="gemv_reduce" if gemv.split_k > 1 else None,
                 )
             )
 
@@ -527,20 +521,20 @@ class AmdBackend:
         if rq is not None:
             candidates.append(
                 CompileCandidate(
-                    "fused_rotquant_gemv",
-                    partial(compile_fused_rotquant_gemv, spec=rq, in_features=inp.in_features),
+                    "gemv_fused",
+                    partial(compile_gemv_fused, spec=rq, in_features=inp.in_features),
                     rq,
                 )
             )
 
-        gluon = _select_gluon_launch(arch, inp)
-        if gluon is not None:
+        gemm = _select_gemm_launch(arch, inp)
+        if gemm is not None:
             candidates.append(
                 CompileCandidate(
-                    "gluon_w8a8",
-                    partial(compile_gluon_w8a8, spec=gluon, block_size=inp.block_size),
-                    gluon,
-                    reduce_key="gluon_w8a8_reduce" if gluon.split_k > 1 else None,
+                    "gemm",
+                    partial(compile_gemm, spec=gemm, block_size=inp.block_size),
+                    gemm,
+                    reduce_key="gemm_reduce" if gemm.split_k > 1 else None,
                 )
             )
 
@@ -558,8 +552,8 @@ __all__ = [
     "BACKEND",
     "AmdBackend",
     "AmdFusedRotQuantLaunch",
-    "AmdGluonW8A8Launch",
-    "AmdInt8GemvLaunch",
+    "AmdGemmLaunch",
+    "AmdGemvLaunch",
     "AmdMultiWarpLaunch",
     "AmdMultiWarpLdsLaunch",
     "AmdMultiWarpSplitkLaunch",

@@ -40,7 +40,7 @@ from .kernels import (
 
 
 @dataclass(frozen=True, slots=True)
-class AmdInt8GemvLaunch:
+class AmdGemvLaunch:
     """Resolved AMD wave32 ``v_dot4_i32_i8`` W8A8 GEMV launch spec."""
 
     block_m: int
@@ -83,8 +83,8 @@ class AmdFusedRotQuantLaunch:
 
 
 @dataclass(frozen=True, slots=True)
-class AmdGluonW8A8Launch:
-    """Resolved AMD Gluon LDS W8A8 WMMA launch spec."""
+class AmdGemmLaunch:
+    """Resolved AMD LDS W8A8 WMMA GEMM launch spec."""
 
     block_m: int
     block_n: int
@@ -179,7 +179,7 @@ def _multiwarp_single_signature(out_ty: str, bias_ty: str) -> dict[str, str]:
     }
 
 
-def launch_fused_rotquant_gemv(
+def launch_gemv_fused(
     input_2d: torch.Tensor,
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
@@ -213,7 +213,7 @@ def launch_fused_rotquant_gemv(
         )
 
 
-def compile_fused_rotquant_gemv(
+def compile_gemv_fused(
     target: GPUTarget,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
@@ -251,7 +251,7 @@ def compile_fused_rotquant_gemv(
     )
 
 
-def launch_w8a8_gemv(
+def launch_gemv(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
@@ -261,9 +261,9 @@ def launch_w8a8_gemv(
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
-    spec: AmdInt8GemvLaunch,
+    spec: AmdGemvLaunch,
 ) -> None:
-    """Launch AMD Gluon INT8 ``v_dot4_i32_i8`` W8A8 GEMV."""
+    """Launch AMD wave32 ``v_dot4_i32_i8`` W8A8 GEMV."""
     m, in_features = input_qdata.shape
     n, blocks_per_row = block_scales.shape
     is_splitk = spec.split_k > 1
@@ -310,17 +310,17 @@ def launch_w8a8_gemv(
             )
 
 
-def compile_int8_gemv(
+def compile_gemv(
     target: GPUTarget,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
     *,
-    spec: AmdInt8GemvLaunch,
+    spec: AmdGemvLaunch,
     block_size: int,
     fast_bpr2: bool = False,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the AMD Gluon INT8 ``v_dot4_i32_i8`` W8A8 GEMV kernel offline."""
+    """Compile the AMD wave32 ``v_dot4_i32_i8`` W8A8 GEMV kernel offline."""
     is_splitk = spec.split_k > 1
     out_ty = "*i32" if is_splitk else TRITON_FLOAT_POINTER_TYPES[input_dtype]
     has_bias = (not is_splitk) and (bias_dtype is not None)
@@ -357,12 +357,12 @@ def compile_int8_gemv(
     )
 
 
-def launch_w8a8_multi_gemv(
+def launch_gemv_multi(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     slots: TrellisMultiGemvSlots,
     *,
-    spec: AmdInt8GemvLaunch,
+    spec: AmdGemvLaunch,
 ) -> None:
     """Launch fused AMD multi-projection W8A8 GEMV across 2..4 aligned siblings."""
     grid = (spec.grid_n, triton.cdiv(slots.m, spec.block_m))
@@ -383,13 +383,13 @@ def launch_w8a8_multi_gemv(
         )
 
 
-def compile_int8_multi_gemv(
+def compile_gemv_multi(
     target: GPUTarget,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
     *,
-    spec: AmdInt8GemvLaunch,
+    spec: AmdGemvLaunch,
     num_projs: int,
     block_size: int,
     fast_bpr2: bool = False,
@@ -413,7 +413,7 @@ def compile_int8_multi_gemv(
     )
 
 
-def launch_w8a8_multiwarp_splitk_gemv(
+def launch_gemv_multiwarp_splitk(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
@@ -449,7 +449,7 @@ def launch_w8a8_multiwarp_splitk_gemv(
         )
 
 
-def compile_int8_multiwarp_splitk_gemv(
+def compile_gemv_multiwarp_splitk(
     target: GPUTarget,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
@@ -474,7 +474,7 @@ def compile_int8_multiwarp_splitk_gemv(
     )
 
 
-def launch_w8a8_multiwarp_lds_gemv(
+def launch_gemv_multiwarp_lds(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
@@ -513,7 +513,7 @@ def launch_w8a8_multiwarp_lds_gemv(
         )
 
 
-def compile_int8_multiwarp_lds_gemv(
+def compile_gemv_multiwarp_lds(
     target: GPUTarget,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
@@ -540,7 +540,7 @@ def compile_int8_multiwarp_lds_gemv(
     )
 
 
-def launch_w8a8_multi_lds_gemv(
+def launch_gemv_multi_lds(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     slots: TrellisMultiGemvSlots,
@@ -568,7 +568,7 @@ def launch_w8a8_multi_lds_gemv(
         )
 
 
-def compile_int8_multi_lds_gemv(
+def compile_gemv_multi_lds(
     target: GPUTarget,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
@@ -597,7 +597,7 @@ def compile_int8_multi_lds_gemv(
     )
 
 
-def launch_w8a8(
+def launch_gemm(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
@@ -607,9 +607,9 @@ def launch_w8a8(
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
-    spec: AmdGluonW8A8Launch,
+    spec: AmdGemmLaunch,
 ) -> None:
-    """Launch the AMD Gluon LDS W8A8 WMMA kernel."""
+    """Launch the AMD LDS W8A8 WMMA GEMM kernel."""
     m, in_features = input_qdata.shape
     n, blocks_per_row = block_scales.shape
     m_tiles = triton.cdiv(m, spec.block_m)
@@ -673,16 +673,16 @@ def launch_w8a8(
             )
 
 
-def compile_gluon_w8a8(
+def compile_gemm(
     target: GPUTarget,
     input_dtype: torch.dtype,
     bias_dtype: torch.dtype | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
     *,
-    spec: AmdGluonW8A8Launch,
+    spec: AmdGemmLaunch,
     block_size: int,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the AMD Gluon LDS W8A8 WMMA kernel offline."""
+    """Compile the AMD LDS W8A8 WMMA GEMM kernel offline."""
     write_raw_int32 = spec.split_k > 1
     out_ty, bias_ty = ("*i32", "*i32") if write_raw_int32 else _float_tys(input_dtype, bias_dtype)
     sig: dict[str, str] = {
@@ -724,23 +724,23 @@ def compile_gluon_w8a8(
 
 __all__ = [
     "AmdFusedRotQuantLaunch",
-    "AmdGluonW8A8Launch",
-    "AmdInt8GemvLaunch",
+    "AmdGemmLaunch",
+    "AmdGemvLaunch",
     "AmdMultiWarpLaunch",
     "AmdMultiWarpLdsLaunch",
     "AmdMultiWarpSplitkLaunch",
-    "compile_fused_rotquant_gemv",
-    "compile_gluon_w8a8",
-    "compile_int8_gemv",
-    "compile_int8_multi_gemv",
-    "compile_int8_multi_lds_gemv",
-    "compile_int8_multiwarp_lds_gemv",
-    "compile_int8_multiwarp_splitk_gemv",
-    "launch_fused_rotquant_gemv",
-    "launch_w8a8",
-    "launch_w8a8_gemv",
-    "launch_w8a8_multi_gemv",
-    "launch_w8a8_multi_lds_gemv",
-    "launch_w8a8_multiwarp_lds_gemv",
-    "launch_w8a8_multiwarp_splitk_gemv",
+    "compile_gemm",
+    "compile_gemv",
+    "compile_gemv_fused",
+    "compile_gemv_multi",
+    "compile_gemv_multi_lds",
+    "compile_gemv_multiwarp_lds",
+    "compile_gemv_multiwarp_splitk",
+    "launch_gemm",
+    "launch_gemv",
+    "launch_gemv_fused",
+    "launch_gemv_multi",
+    "launch_gemv_multi_lds",
+    "launch_gemv_multiwarp_lds",
+    "launch_gemv_multiwarp_splitk",
 ]

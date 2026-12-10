@@ -191,6 +191,9 @@ class NvidiaArchTuning:
 # ---------------------------------------------------------------------------
 
 TUNING_DATA_PATH = Path(__file__).with_suffix(".json")
+VENDOR_STAGES: frozenset[str] = frozenset(
+    {"pdl_epilogue", "pdl_max_prep_grid_x", "pdl_max_epilogue_tokens"}
+)
 TAG_TYPES: Mapping[str, type] = MappingProxyType(
     {
         "decode_m0": DecodeM0Config,
