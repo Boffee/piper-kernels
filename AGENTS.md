@@ -30,10 +30,13 @@ Match rigor to blast radius, following the one-way layer graph and fire doors en
   Move shared `@triton.jit` / `@gluon.jit` fusion helpers to `L0` (zero runtime speed
   cost); never push one op's or vendor's quirk downward into shared core.
 - **Tier 3 — Leaf features & accelerator compute** (`<domain>/_<feature>/`, `_nvidia/`,
-  `_amd/`): physically isolated behind feature fire doors (never import sideways into
-  another feature's private/`_nvidia`/`_amd` files). Share API, validation, `reference.py`,
-  and host orchestration once; freely split vendor tuning (`policy.py`), raw ISA (`isa.py`),
-  and perf-critical compute kernels into `_nvidia/` and `_amd/`.
+  `_amd/`): physically isolated behind feature fire doors and vendor walls (never import
+  sideways into another feature's private/`_nvidia`/`_amd` files, never bypass a vendor
+  folder's `backend.py`/`tuning.py` seam, and keep hardware-arch predicates inside
+  `_nvidia/`/`_amd/`). Share API (`ops.py`), validation, `reference.py`, and host
+  orchestration (`dispatch.py`) once; freely split vendor entry points (`backend.py`),
+  Triton-free tuning (`tuning.py`, legacy `policy.py`), raw ISA (`isa.py`), and
+  perf-critical compute kernels into `_nvidia/` and `_amd/`.
 
 ## Stop and ask before inventing machinery
 
