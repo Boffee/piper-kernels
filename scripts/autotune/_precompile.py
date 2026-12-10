@@ -12,11 +12,15 @@ import importlib
 import multiprocessing
 import os
 import pickle
+import shutil
 import sys
-from collections.abc import Callable, Iterable
+import tempfile
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import triton
@@ -29,6 +33,35 @@ from triton.runtime.errors import OutOfResources
 from triton.runtime.jit import JITFunction
 
 _CAPTURING: ContextVar[bool] = ContextVar("autotune_precompile_capturing", default=False)
+_MIN_SHM_FREE_BYTES = 4 * 1024**3
+
+
+def _pick_tmp_cache_root() -> Path | None:
+    """Prefer Linux tmpfs (/dev/shm) when writable with >=4 GiB free; else default tempdir."""
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
+        try:
+            if shutil.disk_usage(shm).free >= _MIN_SHM_FREE_BYTES:
+                return shm
+        except OSError:
+            return None
+    return None
+
+
+@contextmanager
+def ephemeral_triton_cache(*, store_binary_only: bool = False) -> Iterator[Path]:
+    """Point Triton's disk cache at an auto-cleaned tmpfs/tempdir for throwaway tuning runs."""
+    with (
+        tempfile.TemporaryDirectory(
+            prefix="piper_autotune_triton_", dir=_pick_tmp_cache_root()
+        ) as tmp,
+        knobs.cache.scope(),
+        knobs.compilation.scope(),
+    ):
+        knobs.cache.dir = tmp
+        if store_binary_only and "TRITON_STORE_BINARY_ONLY" not in os.environ:
+            knobs.compilation.store_binary_only = True
+        yield Path(tmp)
 
 
 def default_compile_workers() -> int:
@@ -249,5 +282,6 @@ __all__ = [
     "CompileJob",
     "PrecompilePool",
     "default_compile_workers",
+    "ephemeral_triton_cache",
     "is_capturing",
 ]

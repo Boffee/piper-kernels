@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from triton import knobs
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from scripts.autotune import engine
@@ -309,6 +311,8 @@ def test_triton_spills_reports_cached_hits_and_rejects_unlaunched_probes(
         [lambda: fake.run("clean"), lambda: fake.run("spilling")],
     )
     assert worst == 4
+    # Restoring must not leave an instance-bound 'run' shadowing class-level patching.
+    assert "run" not in fake.__dict__
 
     with pytest.raises(RuntimeError, match="did not launch"):
         engine.triton_spills(fake, lambda: None)
@@ -490,6 +494,24 @@ def test_anchor_coarse_screening_verifies_full_parity_in_fine(
     # PrecompilePool(max_workers=1) is a clean no-op on CPU.
     with engine.PrecompilePool(max_workers=1) as pool:
         assert pool.precompile([lambda: None]) == 0
+
+    # ephemeral_triton_cache isolates TRITON_CACHE_DIR / binary-only knobs and cleans up on exit.
+    orig_cache_env = os.environ.get("TRITON_CACHE_DIR")
+    orig_cache_knob = knobs.cache.dir
+    orig_bin_env = os.environ.get("TRITON_STORE_BINARY_ONLY")
+    orig_bin_knob = knobs.compilation.store_binary_only
+    with engine.ephemeral_triton_cache(store_binary_only=True) as tmp_cache:
+        assert tmp_cache.is_dir()
+        assert os.environ["TRITON_CACHE_DIR"] == str(tmp_cache)
+        assert str(knobs.cache.dir) == str(tmp_cache)
+        if orig_bin_env is None:
+            assert os.environ["TRITON_STORE_BINARY_ONLY"] == "1"
+            assert knobs.compilation.store_binary_only is True
+    assert not tmp_cache.exists()
+    assert os.environ.get("TRITON_CACHE_DIR") == orig_cache_env
+    assert knobs.cache.dir == orig_cache_knob
+    assert os.environ.get("TRITON_STORE_BINARY_ONLY") == orig_bin_env
+    assert knobs.compilation.store_binary_only == orig_bin_knob
 
 
 def test_declarative_search_space_schema_refine_legality_and_describe() -> None:

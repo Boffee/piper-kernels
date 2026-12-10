@@ -39,7 +39,12 @@ from ._io import (
     write_json_run,
     write_tuning_stage,
 )
-from ._precompile import PrecompilePool, default_compile_workers, is_capturing
+from ._precompile import (
+    PrecompilePool,
+    default_compile_workers,
+    ephemeral_triton_cache,
+    is_capturing,
+)
 from ._registry import (
     CandidateRunner,
     RulesBuilder,
@@ -117,6 +122,7 @@ def triton_spills(
         return 0
     worst = 0
     jit: Any = kernel
+    has_own_run = "run" in getattr(jit, "__dict__", {})
     orig_run = jit.run
     for probe in probes:
         launched: list[object] = []
@@ -136,7 +142,10 @@ def triton_spills(
             probe()
             torch.cuda.synchronize()
         finally:
-            jit.run = orig_run
+            if has_own_run:
+                jit.run = orig_run
+            else:
+                del jit.run
         if not launched:
             raise RuntimeError(
                 f"Spill probe did not launch {getattr(kernel, '__name__', kernel)!r}"
@@ -582,6 +591,7 @@ __all__ = [
     "default_compile_workers",
     "describe_stage_space",
     "discover_plugins",
+    "ephemeral_triton_cache",
     "expand_coarse_space",
     "expand_refine_space",
     "format_dataclass_literal",

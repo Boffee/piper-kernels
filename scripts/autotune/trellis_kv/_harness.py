@@ -130,6 +130,8 @@ def run_attn(
     sparse: tuple[torch.Tensor, torch.Tensor] | None = None,
     tail: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     window: tuple[int, int] = (-1, -1),
+    is_causal: bool = False,
+    query_offset_scalar: int = -1,
     bpw: int = 4,
 ) -> torch.Tensor:
     """Invoke production ``run_trellis_kv_attention_dispatch`` with an injected backend."""
@@ -165,10 +167,11 @@ def run_attn(
         tail_len=tlen,
         sinks=None,
         scale=1.0 / math.sqrt(q.shape[-1]),
-        is_causal=False,
+        is_causal=is_causal,
         active_pages_hint=hint,
         window_left=window[0],
         window_right=window[1],
+        query_offset_scalar=query_offset_scalar,
         key_bpw=bpw,
         value_bpw=bpw,
         backend=backend,
@@ -362,14 +365,23 @@ def prepare_sparse_union_stage(
         )
         base = torch.arange(max_blocks, dtype=torch.int32, device=dev)
         if not per_query:
-            bt = base.view(1, 1, max_blocks).expand(1, KV_HEADS, max_blocks).contiguous()
+            # Shared-mask union activates only with a bounded sparse window + query offsets.
+            # Place blocks at the end of the page cache so causal masking spans the diagonal.
+            total_blks = num_pages * 16
+            shared_base = torch.arange(
+                total_blks - max_blocks, total_blks, dtype=torch.int32, device=dev
+            )
+            bt = shared_base.view(1, 1, max_blocks).expand(1, KV_HEADS, max_blocks).contiguous()
             nb = torch.tensor([max_blocks], dtype=torch.int32, device=dev)
+            q_offset = num_pages * 64 - seq_q
             return [
                 lambda cfg: run_attn(
                     q,
                     pool=pools[d],
                     pages=pages,
                     sparse=(bt, nb),
+                    is_causal=True,
+                    query_offset_scalar=q_offset,
                     backend=make_be(False, cfg),
                 )
             ]

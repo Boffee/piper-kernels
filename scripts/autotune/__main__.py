@@ -12,14 +12,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
 import torch
+from triton import knobs
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
@@ -31,6 +34,7 @@ from .engine import (
     default_compile_workers,
     describe_stage_space,
     discover_plugins,
+    ephemeral_triton_cache,
     format_report,
     make_provenance,
     match_stage_selectors,
@@ -153,6 +157,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Benchmark all workload runners during coarse screening instead of anchor-only.",
     )
     parser.add_argument(
+        "--persist-cache",
+        action="store_true",
+        help="Keep compiled kernels in persistent TRITON_CACHE_DIR instead of a tmpfs/temp dir.",
+    )
+    parser.add_argument(
         "--json",
         type=Path,
         default=None,
@@ -190,15 +199,28 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not stages:
         raise SystemExit(f"No stages matched {args.selectors!r} on {target.backend}.")
 
-    sys.stdout.write(
-        f"Autotuning {[s.stage_id for s in stages]} on {gpu_name} "
-        f"({target.backend}:{target.architecture}, zero_spill={opts.require_zero_spill}, "
-        f"workers={workers}, anchor_coarse={opts.coarse_anchor_only}, write={args.write})\n\n"
+    use_ephemeral = not args.persist_cache and not os.environ.get("TRITON_CACHE_DIR")
+    cache_ctx = (
+        ephemeral_triton_cache(store_binary_only=(target.backend == "cuda"))
+        if use_ephemeral
+        else nullcontext(Path(str(knobs.cache.dir)))
     )
+
     t0 = time.perf_counter()
     prov = make_provenance(gpu_name=gpu_name, target=target)
     json_stages: list[dict[str, Any]] = []
-    with torch.inference_mode(), PrecompilePool(max_workers=workers) as compile_pool:
+    with (
+        torch.inference_mode(),
+        cache_ctx as cache_dir,
+        PrecompilePool(max_workers=workers) as compile_pool,
+    ):
+        cache_tag = "ephemeral" if use_ephemeral else "persistent"
+        sys.stdout.write(
+            f"Autotuning {[s.stage_id for s in stages]} on {gpu_name} "
+            f"({target.backend}:{target.architecture}, zero_spill={opts.require_zero_spill}, "
+            f"workers={workers}, anchor_coarse={opts.coarse_anchor_only}, "
+            f"cache={cache_tag}:{cache_dir}, write={args.write})\n\n"
+        )
         for defn in stages:
             report = run_stage(defn, dev, target, opts, compile_pool=compile_pool)
             sys.stdout.write(format_report(report) + "\n")
