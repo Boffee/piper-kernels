@@ -38,7 +38,7 @@ from ._pool import (
     _validate_trellis_pool_tensors,
     supports_trellis_kv,
 )
-from .driver import freeze_trellis_kv_pages_driver, run_trellis_kv_attention_driver
+from .dispatch import freeze_trellis_kv_pages_dispatch, run_trellis_kv_attention_dispatch
 
 _SINK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -182,7 +182,7 @@ def _trellis_kv_freeze_pages_op(
         )
     if key.device.type == "meta" or key.shape[0] == 0 or key_bitstreams.shape[0] == 0:
         return
-    freeze_trellis_kv_pages_driver(
+    freeze_trellis_kv_pages_dispatch(
         key,
         value,
         page_ids,
@@ -688,7 +688,7 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
         )
     if query.device.type == "meta" or query.shape[0] == 0:
         return _alloc_decode_outputs(query, convrot_group_size)
-    return run_trellis_kv_attention_driver(
+    return run_trellis_kv_attention_dispatch(
         query,
         key_bitstreams,
         key_scale,

@@ -1033,7 +1033,7 @@ def _launch_fused_rdna4_viterbi(
 
 
 def plan_encoder_rdna4(_device: torch.device, bpw: int) -> EncoderPlan:
-    """Build the fused RDNA4 encoder plan for ``driver.freeze_trellis_kv_pages_driver``."""
+    """Build the fused RDNA4 encoder plan for ``dispatch.freeze_trellis_kv_pages_dispatch``."""
     return EncoderPlan(
         rht_num_warps=4,
         run_fused=partial(_launch_fused_rdna4_viterbi, bpw),
