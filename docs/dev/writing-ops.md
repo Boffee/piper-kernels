@@ -15,20 +15,26 @@ src/piper_kernels/<domain>/_<feature>/
 ├── __init__.py          # Short plain-English map docstring + exports to <domain>/__init__.py
 ├── ops.py               # Thin public API, docstring, @custom_op + register_fake
 ├── validation.py        # Pure-Python metadata, shape, aliasing, and mutability checks
+├── contracts.py         # Optional: vendor-neutral dataclasses & stage protocols
+├── dispatch.py          # Optional: shared host orchestration (chunking, buffers, vendor routing)
 ├── reference.py         # Simple, slow PyTorch math ("the answer key" for parity tests)
-├── driver.py            # Optional: pure-Python chunking / scratch-buffer orchestration
 ├── kernels/             # Or kernels.py if tiny: shared @triton.jit kernels, 1 file per stage
-├── _nvidia/             # Vendor tuning (policy.py), inline PTX (isa.py), NVIDIA compute kernels
-├── _amd/                # Vendor tuning (policy.py), inline GCN (isa.py), AMD compute kernels
+├── _nvidia/             # Single entry point (backend.py), Triton-free tuning.py, isa.py, kernels
+├── _amd/                # Single entry point (backend.py), Triton-free tuning.py, isa.py, kernels
 └── <domain_file>.py     # Optional: genuinely specialized state (e.g., cache.py, pool.py, layout.py)
 ```
 
-- **Keep files focused:** Prefer splitting multi-concern Python modules (around ~600 lines)
-  and multi-stage GPU kernel files (around ~1000 lines) by role or stage rather than stacking
-  unrelated code in one mega-file.
-- **Stick to canonical names:** Use `ops.py`, `validation.py`, `reference.py`, `driver.py`,
-  `policy.py`, `kernels/`, and `isa.py` instead of inventing synonyms (`_functional.py`,
-  `_schedule.py`, `_plan.py`, `dispatch.py`).
+- **Keep files focused (enforce walls, not mega-files):** Prefer splitting multi-concern
+  Python modules (around ~600 lines) and multi-stage GPU kernel files (around ~1000 lines)
+  by role or stage rather than stacking unrelated code in one mega-file. `dispatch.py`,
+  `backend.py`, and `tuning.py` may delegate to private helpers or subpackages inside their
+  own folder whenever a file grows large.
+- **Stick to canonical names:** Use `ops.py`, `validation.py`, `contracts.py`,
+  `dispatch.py`, `reference.py`, `kernels/`, and `_nvidia`/`_amd` with `backend.py`,
+  `tuning.py`, and `isa.py` for new and refactored features instead of inventing synonyms
+  (`_functional.py`, `_schedule.py`, `_plan.py`, `driver.py`, `policy.py`). Older features
+  using legacy names (`driver.py`, `triton.py`, `_backend.py`, `policy.py`) migrate
+  gradually as they are touched.
 - **Keep every `__init__.py` documented:** Required by `tests/test_architecture.py`; give
   each feature's `__init__.py` a short plain-English summary of what it does and which file
   owns what.

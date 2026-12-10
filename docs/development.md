@@ -30,8 +30,8 @@ without Inductor FX passes.
 
 1. **Front door (`ops.py`):** Public signature, docstring, and `custom_op` / `register_fake`.
 2. **Bouncer (`validation.py`):** Validates shapes, dtypes, devices, and aliasing once in Python.
-3. **Orchestration (`driver.py`, when multi-step):** Shared Python chunking and scratch buffers.
-4. **Hardware tuning (`_nvidia/policy.py`, `_amd/policy.py`):** Pure-Python GPU schedule selection.
+3. **Orchestration (`dispatch.py`, legacy `driver.py`/`triton.py`):** Shared Python chunking, scratch buffers, and coarse vendor routing.
+4. **Vendor backend (`_nvidia/backend.py`, `_amd/backend.py`) & tuning (`tuning.py`, legacy `policy.py`):** Single vendor entry point plus Triton-free GPU schedule selection.
 5. **Compute kernels (`kernels/`, `_nvidia/`, `_amd/`):** Triton/Gluon kernels wrapped in `device_context`.
 
 ### Where things live today

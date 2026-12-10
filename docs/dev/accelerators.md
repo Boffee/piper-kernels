@@ -20,16 +20,23 @@ control plane, per-accelerator compute & tuning**:
 
 | Always shared (write once) | Split per accelerator (`_nvidia/` & `_amd/`) |
 |---|---|
-| Public API & `custom_op` (`ops.py`) | **Tuning & schedules (`policy.py`)** — always separate per vendor and importable without Triton (`select_execution_plan` / `default_execution_plan`). |
-| Boundary validation (`validation.py`) | **Raw hardware primitives (`isa.py`)** — inline PTX / AMDGCN, bit-packing, LDS/barrier helpers. |
-| Portable math spec (`reference.py`) | **Perf-critical compute kernels** (`gluon_tma.py`, `gluon_async_copy.py`, `gemv_w8a8.py`, `attention.py`) — split cleanly by vendor (or GPU generation) whenever memory pipelines, MMA instructions, or register layouts diverge. |
-| Host chunking, scratch buffers & target routing (`driver.py`) | *(Exception)* Simple, memory-bound Triton loops whose algorithm is genuinely identical across NVIDIA and AMD (e.g., norms, pointwise ops) stay in one shared `kernels/` file parameterized by vendor `policy.py` knobs (`tl.constexpr`). |
+| Public API & `custom_op` (`ops.py`) | **Vendor entry point (`backend.py`)** — single front door that `dispatch.py` imports; binds tuning + kernels into vendor-neutral stage launchers (may delegate to smaller internal files/subpackages). |
+| Boundary validation (`validation.py`) & vendor-neutral protocols (`contracts.py`) | **Tuning & schedules (`tuning.py`, legacy `policy.py`)** — always separate per vendor and strictly Triton-free (enforced by `tests/test_architecture.py`). |
+| Portable math spec (`reference.py`) | **Raw hardware primitives (`isa.py`)** — inline PTX / AMDGCN, bit-packing, LDS/barrier helpers. |
+| Host chunking, scratch buffers & coarse vendor routing (`dispatch.py`, legacy `driver.py`/`triton.py`) | **Perf-critical compute kernels** (`gluon_tma.py`, `gluon_async_copy.py`, `gemv_w8a8.py`, `attention.py`) — split cleanly by vendor (or GPU generation) whenever memory pipelines, MMA instructions, or register layouts diverge. *(Exception)* Simple, memory-bound Triton loops whose algorithm is genuinely identical across NVIDIA and AMD stay in one shared `kernels/` file parameterized by vendor `tuning.py` knobs (`tl.constexpr`). |
 
 - **Why this matters:** Edge-case, shape, and aliasing fixes land once for every GPU in the
   shared orchestration layer, while NVIDIA and AMD kernels stay clean, fast, and readable
   without tangles of `if nvidia: ... else: ...` branches.
-- **No sideways vendor imports:** Never import another feature's `_nvidia/` or `_amd/`
-  folder (blocked by `tests/test_architecture.py`).
+- **Enforced vendor walls (`tests/test_architecture.py`):**
+  1. **No architecture predicates in shared code:** keep `is_sm12x`, `is_cuda_capability`,
+     `cuda_capability*`, `is_hip_architecture`, `supports_pdl`, etc. inside `_nvidia/`,
+     `_amd/`, and Layer 0 `_triton/`. Shared `dispatch.py` does coarse vendor routing only.
+  2. **Single front door into `_nvidia/` and `_amd/`:** shared code may only enter a vendor
+     folder through `backend.py`, `__init__.py`, or Triton-free `tuning.py` (legacy
+     `policy.py`)—never reaching directly into internal kernel or `isa.py` modules.
+  3. **No sideways vendor imports:** never import another feature's `_nvidia/` or `_amd/`
+     folder, and never import `triton` inside `tuning.py`/`policy.py`.
 - **Zero-cost cross-feature fusion:** When two features need the same `@triton.jit` or
   `@gluon.jit` device helper for fusion speed, promote that helper into a Layer 0 shared
   toolbox module (`_triton/`, `_residual/`, `_input_activations/`, etc.). Triton compiles

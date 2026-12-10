@@ -208,6 +208,27 @@ _MAX_INTERNAL_IMPORT_CYCLES = 6
 _MAX_INFERENCE_HOST_READBACK_FILES = 3
 _MAX_HOST_FILE_LEVEL_NOQA = 5
 
+# Path-based vendor-wall ratchets (lower monotonically as features seal _nvidia/_amd).
+_MAX_SHARED_ARCH_PREDICATE_FILES = 19
+_MAX_SHARED_ARCH_PREDICATE_HITS = 41
+_MAX_VENDOR_DOOR_BYPASS_FILES = 19
+_MAX_VENDOR_DOOR_BYPASS_EDGES = 47
+
+_SHARED_ARCH_PREDICATE_ATTRS = frozenset(
+    {
+        "is_sm12x",
+        "is_cuda_capability",
+        "cuda_capability",
+        "cuda_capability_at_least",
+        "is_hip_architecture",
+        "is_architecture",
+        "supports_pdl",
+        "supports_uint8_int8_mma",
+    }
+)
+# Allowed public entry points into _nvidia/ and _amd/ from outside the vendor folder.
+_ALLOWED_VENDOR_ENTRY_MODULES = frozenset({"backend", "tuning", "policy", "_policy"})
+
 _PUBLIC_API_SNAPSHOT_PATH = _TESTS_ROOT / "public_api_snapshot.txt"
 _PUBLIC_DUNDERS = frozenset(
     {
@@ -905,6 +926,32 @@ def test_architecture_detectors_catch_violations() -> None:
     ]
     assert _host_readback_calls("x.to(device=dev)\n") == []
 
+    assert _shared_arch_predicate_hits(
+        "if target.is_sm12x or target.supports_pdl or target.is_cuda_capability(8, 9): pass\n"
+    ) == [(1, "is_cuda_capability"), (1, "is_sm12x"), (1, "supports_pdl")]
+    assert (
+        _shared_arch_predicate_hits("if target.is_amd_hip or target.is_nvidia_cuda: pass\n") == []
+    )
+
+    assert _vendor_door_bypass_targets(
+        Path("ops/_moe/dispatch.py"),
+        {
+            "piper_kernels.ops._moe._nvidia.gemv_w8a8",
+            "piper_kernels.ops._moe._nvidia.policy",
+            "piper_kernels.ops._moe._nvidia.backend",
+            "piper_kernels.ops._moe._nvidia.tuning",
+            "piper_kernels.ops._moe._nvidia.non_module_symbol",
+        },
+    ) == {"ops._moe._nvidia.gemv_w8a8"}
+
+    assert _triton_imports_in_source(
+        "import triton\nimport triton.language as tl\nfrom triton.experimental import gluon\n"
+    ) == [(1, "triton"), (2, "triton.language"), (3, "triton.experimental")]
+    assert (
+        _triton_imports_in_source("from piper_kernels._triton.targets import AcceleratorTarget\n")
+        == []
+    )
+
 
 def test_every_native_launch_and_descriptor_has_an_explicit_device_context() -> None:
     """Audit native launch ownership across src/ without importing optional dependencies."""
@@ -1309,6 +1356,129 @@ def test_no_new_host_file_level_ruff_noqa() -> None:
         f"Non-JIT host files with file-level `# ruff: noqa` grew to {len(host_noqa_files)} "
         f"(max {_MAX_HOST_FILE_LEVEL_NOQA}); use narrow per-function `# noqa` with a reason "
         f"instead: {host_noqa_files}"
+    )
+
+
+def _shared_arch_predicate_hits(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
+    """Return sorted ``(lineno, attr)`` hits for hardware-architecture predicates."""
+    tree = ast.parse(source, filename=filename)
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in _SHARED_ARCH_PREDICATE_ATTRS:
+            hits.append((node.lineno, node.attr))
+    return sorted(hits)
+
+
+def _vendor_door_bypass_targets(
+    src_rel: Path,
+    import_targets: set[str],
+    src_root: Path = _SRC_ROOT,
+) -> set[str]:
+    """Return vendor internal submodules imported directly from outside that vendor folder."""
+    src_vendor = next((part for part in src_rel.parts if part in ("_nvidia", "_amd")), None)
+    bypasses: set[str] = set()
+    for target in import_targets:
+        parts = target.split(".")[1:]
+        for idx, part in enumerate(parts):
+            if part not in ("_nvidia", "_amd"):
+                continue
+            if src_vendor == part:
+                break
+            sub = parts[idx + 1] if idx + 1 < len(parts) else None
+            vendor_dir = src_root.joinpath(*parts[: idx + 1])
+            if (
+                sub is not None
+                and sub not in _ALLOWED_VENDOR_ENTRY_MODULES
+                and ((vendor_dir / f"{sub}.py").is_file() or (vendor_dir / sub).is_dir())
+            ):
+                bypasses.add(".".join(parts[: idx + 2]))
+            break
+    return bypasses
+
+
+def _triton_imports_in_source(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
+    """Return sorted ``(lineno, module)`` imports referencing the ``triton`` package."""
+    tree = ast.parse(source, filename=filename)
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "triton" or alias.name.startswith("triton."):
+                    hits.append((node.lineno, alias.name))
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module
+            and (node.module == "triton" or node.module.startswith("triton."))
+        ):
+            hits.append((node.lineno, node.module))
+    return sorted(hits)
+
+
+def test_no_new_arch_predicates_outside_vendor_folders() -> None:
+    """Keep hardware-architecture predicates inside _nvidia/, _amd/, and Layer 0 _triton/."""
+    offenders: dict[str, list[tuple[int, str]]] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        if rel.parts[0] == "_triton" or any(part in ("_nvidia", "_amd") for part in rel.parts):
+            continue
+        hits = _shared_arch_predicate_hits(path.read_text(encoding="utf-8"), str(path))
+        if hits:
+            offenders[rel.as_posix()] = hits
+
+    total_hits = sum(len(v) for v in offenders.values())
+    assert len(offenders) <= _MAX_SHARED_ARCH_PREDICATE_FILES, (
+        f"Shared files with hardware-architecture predicates grew to {len(offenders)} "
+        f"(max {_MAX_SHARED_ARCH_PREDICATE_FILES}); move arch/feature checks into _nvidia/ or "
+        f"_amd/ (see docs/dev/accelerators.md): {sorted(offenders)}"
+    )
+    assert total_hits <= _MAX_SHARED_ARCH_PREDICATE_HITS, (
+        f"Hardware-architecture predicate hits outside vendor folders grew to {total_hits} "
+        f"(max {_MAX_SHARED_ARCH_PREDICATE_HITS}); move arch/feature checks into _nvidia/ or "
+        f"_amd/ (see docs/dev/accelerators.md): {sorted(offenders)}"
+    )
+
+
+def test_no_new_vendor_door_bypasses() -> None:
+    """Require shared code to enter _nvidia/ and _amd/ through backend/tuning/policy seams."""
+    offenders: dict[str, list[str]] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        if rel.parts[0] == "_triton":
+            continue
+        bypasses = _vendor_door_bypass_targets(rel, _resolve_src_import_targets(path))
+        if bypasses:
+            offenders[rel.as_posix()] = sorted(bypasses)
+
+    total_edges = sum(len(v) for v in offenders.values())
+    assert len(offenders) <= _MAX_VENDOR_DOOR_BYPASS_FILES, (
+        f"Files bypassing vendor backend/tuning entry points grew to {len(offenders)} "
+        f"(max {_MAX_VENDOR_DOOR_BYPASS_FILES}); import _nvidia/_amd via backend.py, "
+        f"__init__.py, or tuning.py (see docs/dev/accelerators.md): {sorted(offenders)}"
+    )
+    assert total_edges <= _MAX_VENDOR_DOOR_BYPASS_EDGES, (
+        f"Vendor-submodule bypass edges grew to {total_edges} "
+        f"(max {_MAX_VENDOR_DOOR_BYPASS_EDGES}); import _nvidia/_amd via backend.py, "
+        f"__init__.py, or tuning.py (see docs/dev/accelerators.md): {offenders}"
+    )
+
+
+def test_tuning_and_policy_modules_are_triton_free() -> None:
+    """Keep all tuning.py and legacy policy.py modules importable without Triton."""
+    violations: list[tuple[str, int, str]] = []
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        is_tuning = rel.stem in ("tuning", "_tuning", "policy", "_policy") or any(
+            part in ("tuning", "_tuning") for part in rel.parts[:-1]
+        )
+        if not is_tuning:
+            continue
+        for lineno, mod in _triton_imports_in_source(path.read_text(encoding="utf-8"), str(path)):
+            violations.append((rel.as_posix(), lineno, mod))
+
+    assert not violations, (
+        "Tuning/policy modules must stay Triton-free for fast CPU testing "
+        f"(see docs/dev/accelerators.md): {violations}"
     )
 
 
