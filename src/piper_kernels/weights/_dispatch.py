@@ -190,10 +190,7 @@ def validate_row_slice_bounds(
         expected_names=expected_cpu_slots,
         operation="row_slice_plan",
     )
-    _, attributes = weight.__tensor_flatten__()
-    metadata: dict[str, object] = {
-        key: value for key, value in attributes.items() if key != "transposed"
-    }
+    metadata: dict[str, object] = dict(weight._export_metadata())
     return rows, cols, validated_cpu, metadata
 
 
@@ -232,10 +229,7 @@ def validate_col_slice_bounds(
         expected_names=expected_cpu_slots,
         operation="col_slice_plan",
     )
-    _, attributes = weight.__tensor_flatten__()
-    metadata: dict[str, object] = {
-        key: value for key, value in attributes.items() if key != "transposed"
-    }
+    metadata: dict[str, object] = dict(weight._export_metadata())
     return rows, cols, validated_cpu, metadata
 
 
@@ -447,10 +441,12 @@ def _copy_dispatch(
             f"{tuple(src_weight.shape)}"
         )
 
-    _, dst_attrs = dst_weight.__tensor_flatten__()
-    _, src_attrs = src_weight.__tensor_flatten__()
-    dst_meta = {k: v for k, v in dst_attrs.items() if k not in _IGNORED_COPY_METADATA}
-    src_meta = {k: v for k, v in src_attrs.items() if k not in _IGNORED_COPY_METADATA}
+    dst_meta = {
+        k: v for k, v in dst_weight._export_metadata().items() if k not in _IGNORED_COPY_METADATA
+    }
+    src_meta = {
+        k: v for k, v in src_weight._export_metadata().items() if k not in _IGNORED_COPY_METADATA
+    }
     if dst_meta != src_meta:
         raise NotImplementedError(
             f"quantized metadata mismatch in {type(dst_weight).__name__} copy_: "
@@ -509,7 +505,7 @@ def _validate_cat_weights(
     device = first.device
     dtype = first.dtype
     in_features = first.shape[1]
-    _, first_attrs = first.__tensor_flatten__()
+    first_attrs = first._export_metadata()
     for weight in weights:
         weight._validate_storage_for_export()
         if weight.device != device:
@@ -525,7 +521,7 @@ def _validate_cat_weights(
                 f"{cls.__name__} cat requires matching in_features {in_features}, "
                 f"got {weight.shape[1]}"
             )
-        _, attrs = weight.__tensor_flatten__()
+        attrs = weight._export_metadata()
         if attrs != first_attrs:
             raise ValueError(
                 f"{cls.__name__} cat requires matching quantization metadata: "
@@ -844,14 +840,23 @@ class QuantizedWeight(torch.Tensor):
         names, _ = self.__tensor_flatten__()
         return {name: getattr(self, name) for name in names}
 
+    def _export_metadata(self) -> dict[str, Any]:
+        if not hasattr(self, "tensor_attribute_names"):
+            _, attributes = self.__tensor_flatten__()
+            return {k: v for k, v in attributes.items() if k != "transposed"}
+        metadata: dict[str, Any] = {
+            name: getattr(self, name) for name in self.tensor_attribute_names
+        }
+        for name in self.optional_tensor_attribute_names:
+            if name != "transposed":
+                metadata[name] = getattr(self, name)
+        return metadata
+
     def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
         """Return canonical zero-copy storage tensors and plain metadata for transport."""
         require_untransposed(self, "as_storage")
         self._validate_storage_for_export()
-        _, attributes = self.__tensor_flatten__()
-        tensors = self._export_storage_tensors()
-        metadata = {key: value for key, value in attributes.items() if key != "transposed"}
-        return tensors, metadata
+        return self._export_storage_tensors(), self._export_metadata()
 
     @classmethod
     def _parse_storage_tensors(

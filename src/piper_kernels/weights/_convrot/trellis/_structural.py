@@ -254,12 +254,14 @@ def shard_trellis_weight(
         tensors["act_per_tensor_scale"] = weight.act_per_tensor_scale.clone(
             memory_format=torch.contiguous_format
         )
-    result = cast(
+    if out_uniform_w is None:
+        metadata.pop("_uniform_bytes_per_block", None)
+    else:
+        metadata["_uniform_bytes_per_block"] = out_uniform_w
+    return cast(
         "ConvRotTrellisTensor",
         type(weight).__tensor_unflatten__(tensors, metadata, None, None),
     )
-    result._uniform_bytes_per_block = out_uniform_w
-    return result
 
 
 def _cat_or_clone(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -369,12 +371,13 @@ def concat_trellis_rows(
     }
     if act_scale is not None:
         tensors["act_per_tensor_scale"] = act_scale
-    result = cast(
+    metadata.pop("_uniform_bytes_per_block", None)
+    if shared_uniform_w is not None:
+        metadata["_uniform_bytes_per_block"] = shared_uniform_w
+    return cast(
         "ConvRotTrellisTensor",
         cls.__tensor_unflatten__(tensors, metadata, None, None),
     )
-    result._uniform_bytes_per_block = shared_uniform_w
-    return result
 
 
 __all__ = ["concat_trellis_rows", "shard_trellis_weight"]

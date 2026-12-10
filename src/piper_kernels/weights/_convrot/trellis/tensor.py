@@ -745,15 +745,37 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         tensor._uniform_bytes_per_block = uniform_w
         return cast(ConvRotTrellisTensor, tensor)
 
-    def _apply_fn_to_data(self, fn: Callable[[torch.Tensor], torch.Tensor]) -> Self:
-        result = super()._apply_fn_to_data(fn)
-        result._uniform_bytes_per_block = self._uniform_bytes_per_block
-        return result
+    def __tensor_flatten__(self) -> tuple[list[str], dict[str, Any]]:
+        tensor_names, attributes = super().__tensor_flatten__()
+        if self._uniform_bytes_per_block is not None:
+            attributes["_uniform_bytes_per_block"] = self._uniform_bytes_per_block
+        return tensor_names, attributes
 
-    def _rebuild_with_logical_dtype(self, dtype: torch.dtype) -> Self:
-        result = super()._rebuild_with_logical_dtype(dtype)
-        result._uniform_bytes_per_block = self._uniform_bytes_per_block
-        return result
+    @classmethod
+    def __tensor_unflatten__(
+        cls,
+        tensor_data_dict: Mapping[str, torch.Tensor],
+        tensor_attributes: Mapping[str, Any],
+        outer_size: object = None,
+        outer_stride: object = None,
+    ) -> Self:
+        del outer_size, outer_stride
+        return cast(
+            Self,
+            cls(
+                tensor_data_dict["bitstreams"],
+                tensor_data_dict["block_scales"],
+                tensor_data_dict["scale"],
+                tensor_attributes["block_size"],
+                tensor_attributes["group_size"],
+                tensor_attributes["dtype"],
+                row_offsets=tensor_data_dict.get("row_offsets"),
+                act_per_tensor_scale=tensor_data_dict.get("act_per_tensor_scale"),
+                slot_offsets=tensor_data_dict.get("slot_offsets"),
+                transposed=tensor_attributes["transposed"],
+                _uniform_bytes_per_block=tensor_attributes.get("_uniform_bytes_per_block"),
+            ),
+        )
 
     def __setstate__(self, state: object) -> None:
         super().__setstate__(state)

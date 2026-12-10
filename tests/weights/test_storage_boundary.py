@@ -2105,6 +2105,54 @@ def test_trellis_uniform_cat_copy_and_empty_shapes_cpu() -> None:
     empty_cols.validate_cpu_slots({})
 
 
+def test_trellis_uniform_preserves_layout_through_flatten_and_fake_tensor() -> None:
+    uniform_2d, _ = _make_uniform_trellis_2d(
+        rows=16, blocks_per_row=2, block_size=256, bytes_per_block=112, with_act_scale=True
+    )
+    meta_2d = uniform_2d.as_storage()[1]
+    with FakeTensorMode() as fake_mode:
+        fake_2d = fake_mode.from_tensor(uniform_2d)
+        assert "row_offsets" not in fake_2d.as_storage()[0]
+        assert fake_2d.as_storage()[1] == meta_2d
+        assert "row_offsets" not in fake_2d.row_slice_plan(2, 6).slots
+        assert "row_offsets" not in fake_2d.col_slice_plan(0, 256).slots
+    flat_names, flat_attrs = uniform_2d.__tensor_flatten__()
+    rebuilt_2d = ConvRotTrellisTensor.__tensor_unflatten__(
+        {n: getattr(uniform_2d, n) for n in flat_names}, flat_attrs
+    )
+    assert "row_offsets" not in rebuilt_2d.as_storage()[0]
+    assert rebuilt_2d.as_storage()[1] == meta_2d
+    assert "row_offsets" not in rebuilt_2d.row_slice_plan(2, 6).slots
+    torch.testing.assert_close(rebuilt_2d.dequantize(), uniform_2d.dequantize(), rtol=0, atol=0)
+
+    # 3-D outer-strided uniform slab also preserves uniform export through flatten & FakeTensor.
+    gen = torch.Generator().manual_seed(305)
+    bs_3d = torch.randint(0, 256, (3, 8, 224), dtype=torch.uint8, generator=gen)
+    bscales_3d = torch.randint(1, 64, (3, 8, 2), dtype=torch.uint8, generator=gen)
+    scale_3d = torch.rand((3, 8, 1), dtype=torch.float32, generator=gen) * 0.05 + 0.01
+    _, views = _pack_uniform_trellis_3d_slab(bs_3d, bscales_3d, scale_3d)
+    uniform_3d = ConvRotTrellisTensor.from_storage(
+        views, {"block_size": 256, "group_size": 64, "dtype": torch.bfloat16}
+    )
+    meta_3d = uniform_3d.as_storage()[1]
+    with FakeTensorMode() as fake_mode:
+        fake_3d = fake_mode.from_tensor(uniform_3d)
+        fake_3d_st, fake_3d_meta = fake_3d.as_storage()
+        assert "row_offsets" not in fake_3d_st
+        assert "slot_offsets" not in fake_3d_st
+        assert fake_3d_st["bitstreams"].shape == (3, 8, 224)
+        assert fake_3d_meta == meta_3d
+    names_3d, attrs_3d = uniform_3d.__tensor_flatten__()
+    rebuilt_3d = ConvRotTrellisTensor.__tensor_unflatten__(
+        {n: getattr(uniform_3d, n) for n in names_3d}, attrs_3d
+    )
+    rebuilt_3d_st, _ = rebuilt_3d.as_storage()
+    assert "row_offsets" not in rebuilt_3d_st
+    assert "slot_offsets" not in rebuilt_3d_st
+    assert rebuilt_3d_st["bitstreams"].stride() == views["bitstreams"].stride()
+    torch.testing.assert_close(rebuilt_3d.dequantize(), uniform_3d.dequantize(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(("block_size", "bytes_per_block"), [(64, 28), (256, 112)])
 def test_trellis_uniform_3d_contiguous_and_strided_slab_cpu(
     block_size: int,
