@@ -1,0 +1,91 @@
+{
+  "gfx1200": {
+    "provenance": {"source": "manual"},
+    "encoder": {"rht_num_warps": 4, "wgp_lds_bytes": 65536, "l2_budget_mb": 32},
+    "sparse_union": {
+      "max_warps": 8,
+      "rules": [
+        {"per_query": true, "max_gqa": 4, "min_seq_q": 256, "max_blocks": 256, "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 4, "max_ucap": 2560}},
+        {"per_query": true, "max_gqa": 6, "min_seq_q": 16, "max_blocks": 1280, "cfg": {"kind": "hash", "bm": 64, "max_gq": 16, "max_ratio": 8, "max_ucap": 2560}},
+        {
+          "per_query": true,
+          "min_gqa": 7,
+          "max_gqa": 16,
+          "min_seq_q": 16,
+          "max_blocks": 1280,
+          "cfg": {"kind": "hash", "bm": 128, "max_gq": 16, "max_ratio": 8, "max_ucap": 2560}
+        },
+        {"per_query": true, "max_gqa": 16, "min_seq_q": 16, "max_blocks": 4096, "cfg": {"kind": "bitonic", "bm": 64, "max_gq": 16, "max_ratio": 2, "max_pad": 8192}},
+        {"per_query": false, "max_gqa": 16, "min_seq_q": 256, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 256, "max_gq": 32}},
+        {"per_query": false, "max_gqa": 16, "min_seq_q": 128, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 128, "max_gq": 16}},
+        {"per_query": false, "max_gqa": 16, "min_seq_q": 2, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 64, "max_gq": 16}}
+      ]
+    },
+    "frozen": {
+      "split_k_workspace_bytes": 67108864,
+      "cus_per_wgp": 2,
+      "rules": [
+        {"d": 128, "max_m": 16, "cfg": {"kind": "decode_m0", "bm": 16, "warps": 1, "tile": 32, "ctas_per_wgp": 8}},
+        {"d": 128, "max_m": 64, "cfg": {"kind": "prefill_m1", "bm": 64, "warps": 4, "tile": 64, "ctas_per_wgp": 4}},
+        {"d": 128, "max_m": 128, "cfg": {"kind": "prefill_m1", "bm": 128, "warps": 8, "tile": 64, "ctas_per_wgp": 2}},
+        {"d": 128, "cfg": {"kind": "prefill_m1", "bm": 256, "warps": 16, "tile": 64, "ctas_per_wgp": 1}},
+        {"d": 256, "max_m": 16, "cfg": {"kind": "decode_m0", "bm": 16, "warps": 2, "tile": 32, "ctas_per_wgp": 8}},
+        {"d": 256, "max_m": 64, "cfg": {"kind": "prefill_m1", "bm": 64, "warps": 4, "tile": 64, "ctas_per_wgp": 4}},
+        {"d": 256, "max_m": 128, "cfg": {"kind": "prefill_m1", "bm": 128, "warps": 8, "tile": 64, "ctas_per_wgp": 2}},
+        {"d": 256, "cfg": {"kind": "prefill_m1", "bm": 256, "warps": 16, "tile": 64, "ctas_per_wgp": 1}}
+      ]
+    },
+    "tail": {
+      "fused_max_seq_q": 8,
+      "fused_max_cap_m1": 64,
+      "fused_max_cap": 16,
+      "ctas_per_wgp": 4,
+      "rules": [
+        {"d": 128, "max_m": 128, "cfg": {"bm": 16, "bn": 32, "warps": 8, "stages": 1}},
+        {"d": 128, "cfg": {"bm": 32, "bn": 32, "warps": 4, "stages": 1}},
+        {"d": 256, "cfg": {"bm": 16, "bn": 16, "warps": 4, "stages": 1}}
+      ]
+    },
+    "reduce": {
+      "rules": [
+        {"max_split_k": 4, "cfg": {"block_s": 4, "warps": 1, "last_cta_warps": 4}},
+        {"max_split_k": 8, "cfg": {"block_s": 8, "warps": 2, "last_cta_warps": 4}},
+        {"max_split_k": 16, "cfg": {"block_s": 16, "warps": 8, "last_cta_warps": 8}},
+        {"cfg": {"block_s": 32, "warps": 8, "last_cta_warps": 8}}
+      ]
+    },
+    "quant": {"last_cta_max_tokens": 16}
+  },
+  "gfx1201": {
+    "inherits": "gfx1200",
+    "provenance": {"sparse_union": {"source": "autotuned", "notes": "gfx1201 d=128 gqa=7..16 rule"}},
+    "sparse_union": {
+      "rules": [
+        {"per_query": true, "max_gqa": 4, "min_seq_q": 256, "max_blocks": 256, "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 4, "max_ucap": 2560}},
+        {
+          "per_query": true,
+          "d": 128,
+          "min_gqa": 7,
+          "max_gqa": 16,
+          "min_seq_q": 16,
+          "max_seq_q": 64,
+          "max_blocks": 256,
+          "cfg": {"kind": "hash", "bm": 64, "max_gq": 16, "max_ratio": 5, "max_ucap": 2560}
+        },
+        {"per_query": true, "max_gqa": 6, "min_seq_q": 16, "max_blocks": 1280, "cfg": {"kind": "hash", "bm": 64, "max_gq": 16, "max_ratio": 8, "max_ucap": 2560}},
+        {
+          "per_query": true,
+          "min_gqa": 7,
+          "max_gqa": 16,
+          "min_seq_q": 16,
+          "max_blocks": 1280,
+          "cfg": {"kind": "hash", "bm": 128, "max_gq": 16, "max_ratio": 8, "max_ucap": 2560}
+        },
+        {"per_query": true, "max_gqa": 16, "min_seq_q": 16, "max_blocks": 4096, "cfg": {"kind": "bitonic", "bm": 64, "max_gq": 16, "max_ratio": 2, "max_pad": 8192}},
+        {"per_query": false, "max_gqa": 16, "min_seq_q": 256, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 256, "max_gq": 32}},
+        {"per_query": false, "max_gqa": 16, "min_seq_q": 128, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 128, "max_gq": 16}},
+        {"per_query": false, "max_gqa": 16, "min_seq_q": 2, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 64, "max_gq": 16}}
+      ]
+    }
+  }
+}

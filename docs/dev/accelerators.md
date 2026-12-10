@@ -35,36 +35,54 @@ control plane, per-accelerator compute & tuning**:
   2. **Single front door into `_nvidia/` and `_amd/`:** shared code may only enter a vendor
      folder through `backend.py`, `__init__.py`, or Triton-free `tuning.py` / `tuning/`
      (legacy `policy.py`)—never reaching directly into internal kernel or `isa.py` modules.
-  3. **Three-pillar vendor layout & zero-crossing walls (all zero-allowlist in `tests/test_architecture.py`):**
-     - `tuning/` (or `tuning.py`): pure static per-GPU data (`*Config`, `*Rule`, `*Tuning`) —
-       strictly **zero Triton/torch/kernels/dispatch imports** and **zero `contracts.py`
-       `*Plan`/`*Inputs`/`*Backend` imports**, with pure-data per-GPU table files (`sm120.py`,
-       `gfx1201.py`, …; no functions or control flow, exporting `TUNING`), enforced by
-       `test_tuning_modules_are_pure_data`. Owns 100% of performance knobs and hardware
-       scratch/residency budgets.
-     - `kernels/`: pure `@triton.jit` / `@gluon.jit` / ISA GPU compute plus any mechanical
-       kernel-ABI scratchpad/bit-packing launcher taking primitive ints — strictly **zero
-       `tuning/` imports** (`test_kernel_packages_do_not_import_tuning`) and **zero
-       hardware-arch predicates** (`test_vendor_kernels_have_no_arch_predicates`).
-     - `backend.py`: pure 1-shot planner bridging `tuning/` into `contracts.py` `*Plan`
-       objects and binding `kernels/` — strictly **zero `@jit` decorators, zero
-       `device_context`/runtime `torch` imports, zero `# pyright:` silences, and zero
+  3. **Four-role vendor layout & zero-crossing walls (all zero-allowlist in `tests/test_architecture.py`):**
+     - `tuning.py` + `tuning.json` *(or `tuning/<arch>.json` if an op grows large)*: clean
+       code-vs-data split. `tuning.py` owns the typed `*Config`/`*Rule`/`*Tuning` dataclasses,
+       wave/residency helpers, `validate_tuning(tuning, *, arch=None)` invariant validator,
+       `TUNING_DATA_PATH`, and `ARCH_TUNINGS` (loaded once via `piper_kernels._tuning_io`) —
+       strictly **zero Triton/torch/kernels/launch/dispatch imports** and **zero `contracts.py`
+       `*Plan`/`*Inputs`/`*Backend` imports** (`test_tuning_modules_are_pure_data`).
+       `tuning.json` holds purely declarative per-GPU tables with `"inherits"` overrides (no
+       copied clones between GPUs) and per-stage `"provenance"`, auto-validated repo-wide by
+       `test_all_tuning_tables_satisfy_invariants`. Only real physical, ABI, and completeness
+       invariants belong in `validate_tuning` (never historical performance preferences).
+     - `backend.py`: pure 1-shot CPU-testable planner bridging `tuning.py` into `contracts.py`
+       `*Plan` objects and binding `launch.py`/`kernels/` — strictly **zero `@jit` decorators,
+       zero `device_context`/runtime `torch` imports, zero `# pyright:` silences, and zero
        hardware-arch predicates**, exporting `BACKEND` and `make_backend(arch=None)`
        (`test_vendor_backends_are_pure_planners`).
+     - `launch.py` *(optional — only when vendor scratchpads or launch ABIs diverge from shared
+       `dispatch.py`)*: thin mechanical runner taking already-planned primitives/plans,
+       allocating vendor scratch buffers, wrapping launches in `device_context`, and invoking
+       `kernels/` — strictly **zero `@jit` decorators, zero `tuning`/`backend.py` imports,
+       and zero hardware-arch predicates** (`test_vendor_launchers_are_thin_runners`).
+     - `kernels/`: 100% pure `@triton.jit` / `@gluon.jit` / ISA GPU compute — strictly **zero
+       runtime `torch` imports, zero `device_context`, zero `tuning`/`backend.py`/`launch.py`
+       imports, and zero hardware-arch predicates** (`test_vendor_kernels_are_pure_gpu_compute`,
+       `test_kernel_packages_do_not_import_tuning`).
+     - `__init__.py` (vendor root): stays docstring-only (no imports, no `__getattr__`) so
+       callers use plain direct submodule imports and importing `tuning` never loads Triton or
+       GPU kernels (`test_migrated_vendor_inits_are_docstring_only`).
   4. **No sideways vendor imports:** never import another feature's `_nvidia/` or `_amd/`
      folder.
 - **Strict 4-concept naming inside operator packages:**
-  - `*Config`: static leaf knobs for one GPU kernel/algorithm (lives in `tuning/`).
-  - `*Rule` / `*Tuning`: static per-GPU lookup table (`gfx1201.py`, `sm120.py`, … in `tuning/`).
+  - `*Config`: static leaf knobs for one GPU kernel/algorithm (defined in `tuning.py`).
+  - `*Rule` / `*Tuning`: typed per-GPU lookup table loaded from `tuning.json` (or
+    `tuning/<arch>.json`).
   - `*Plan` / `*Inputs`: 1-shot dynamic per-call decisions exchanged between `backend.py` and
     vendor-blind `dispatch.py` (lives in `contracts.py`, using shared pure integer geometry
     helpers in `_planning.py`).
   - `*Backend`: single vendor front door with 1-shot `plan_*` methods (`contracts.py`,
     `backend.py`).
-- **Offline autotuning (`scripts/autotune/`):** Register op stages with `@register_stage(...)`
-  and run `python -m scripts.autotune --list` or `python -m scripts.autotune <op> --write`
-  to benchmark candidates through production `dispatch.py` + `make_backend(arch)` and splice
-  compressed `Rule(...)` rows back into the active GPU's typed `.py` tuning file.
+- **Offline autotuning (`scripts/autotune/`):** Register op stages with
+  `@register_stage("<op>.<stage>", backends=..., tuning=..., stage=...)`, then run
+  `python -m scripts.autotune --list` or
+  `python -m scripts.autotune <op> --require-zero-spill --write --json artifacts/tune.json`
+  to benchmark candidates through production `dispatch.py` + `make_backend(arch)`, validate
+  invariants via `validate_tuning(...)` before touching disk, stamp hardware/Triton/git
+  provenance, and update the active GPU's rules inside `tuning.json` (with automatic reload
+  verification). Standardize new operator tuning here and retire legacy `benchmarks/tune_*.py`
+  scripts as those ops migrate.
 - **Zero-cost cross-feature fusion:** When two features need the same `@triton.jit` or
   `@gluon.jit` device helper for fusion speed, promote that helper into a Layer 0 shared
   toolbox module (`_triton/`, `_residual/`, `_input_activations/`, etc.). Triton compiles

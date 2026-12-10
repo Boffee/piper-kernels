@@ -24,8 +24,8 @@ Keep tests narrow, local, and lazily importing backends; share one parametrized 
 across orthogonal formats and variants instead of cloned test directories.
 
 - **Allowed imports:** Public APIs, feature `reference.py` modules (the single authoritative
-  math oracle—do not duplicate references in `tests/`), and `piper_kernels._triton.targets`
-  (`AcceleratorTarget`).
+  math oracle—do not duplicate references in `tests/`), `piper_kernels._triton.targets`
+  (`AcceleratorTarget`), and public exports of migrated vendor `tuning/` and `backend.py` seams.
 - **Avoid whitebox coupling:** Do not import internal GPU plumbing/dispatch, monkeypatch
   private globals, assert hardcoded tile tuples, or inspect `src/` ASTs outside
   `tests/test_architecture.py`. Keep performance timings in `benchmarks/`.
@@ -60,4 +60,4 @@ across orthogonal formats and variants instead of cloned test directories.
 | Package docs | Every package `__init__.py` carries an overview docstring |
 | `custom_op` manifest & FX ban | All `custom_op`s listed in `_REGISTERED_CUSTOM_OPS`; zero Inductor FX passes |
 | Runtime safety | Every native Triton/Gluon launch wrapped in `device_context`; no raw `math.isfinite`/`isnan`/`isinf` in `src/` |
-| Test & script hygiene | No new private-plumbing test imports (exempting `*.reference` and `_triton.targets`), private monkeypatches, `always_compile`, AST tests, or broken `scripts/` imports |
+| Test & script hygiene | No new private-plumbing test imports (exempting `*.reference`, `_triton.targets`, and public vendor `tuning`/`backend` seams), private monkeypatches, `always_compile`, AST tests, or broken `scripts/` imports |

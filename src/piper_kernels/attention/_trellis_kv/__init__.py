@@ -12,8 +12,10 @@ Module map:
 - ``_overlap.py``: aliasing / storage-overlap guards shared with ``_ops.py``.
 - ``triton.py``: vendor-neutral Triton helpers (RHT pack, query prep, live tail, Split-KV reduce).
 - ``reference.py``: PyTorch reference encoder and paged/sparse attention oracle.
-- ``_nvidia/``: NVIDIA SM8x/SM12x 3-pillar backend (``tuning/``, ``backend.py``, ``kernels/``).
-- ``_amd/``: AMD gfx1200/gfx1201 3-pillar backend (``tuning/``, ``backend.py``, ``kernels/``).
+- ``_nvidia/``: NVIDIA SM8x/SM12x 4-role backend (``tuning.py`` + ``tuning.json``, ``backend.py``,
+  ``launch.py``, ``kernels/``).
+- ``_amd/``: AMD gfx1200/gfx1201 4-role backend (``tuning.py`` + ``tuning.json``, ``backend.py``,
+  ``launch.py``, ``kernels/``).
 """
 
 from __future__ import annotations

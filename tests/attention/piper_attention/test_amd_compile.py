@@ -18,9 +18,11 @@ from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import _compile
 from piper_kernels.attention._piper._amd import gluon as amd_gluon
-from piper_kernels.attention._trellis_kv import _amd as _trellis_amd
 from piper_kernels.attention._trellis_kv import _pool as _trellis_pool
 from piper_kernels.attention._trellis_kv import triton as _trellis_triton
+from piper_kernels.attention._trellis_kv._amd import backend as _trellis_amd_backend
+from piper_kernels.attention._trellis_kv._amd import kernels as _trellis_amd_kernels
+from piper_kernels.attention._trellis_kv._amd import tuning as _trellis_amd_tuning
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
 
@@ -315,7 +317,7 @@ _TRELLIS_M0_AMD_SIG: dict[str, str] = {
 _TRELLIS_M0_AMD_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(16)}
 
 
-def _compile_trellis_m0_amd(
+def _compile_trellis_m0_amd(  # noqa: PLR0913 - test helper parameters
     architecture: str,
     *,
     head_dim: int,
@@ -327,15 +329,16 @@ def _compile_trellis_m0_amd(
     is_fallback: bool = False,
     page_tokens: int = 64,
     has_page_table: bool = True,
+    gqa: int = 8,
 ):
-    arch = _trellis_amd.tuning.resolve_arch_tuning(AcceleratorTarget("hip", architecture))
-    frozen = _trellis_amd.tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=8)
+    arch = _trellis_amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", architecture))
+    frozen = _trellis_amd_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=8)
     return triton.compile(
         GluonASTSource(
-            _trellis_amd.kernels._trellis_decode_m0_amd_kernel,
+            _trellis_amd_kernels._trellis_decode_m0_amd_kernel,
             _TRELLIS_M0_AMD_SIG,
             constexprs={
-                "GQA": 8,
+                "GQA": gqa,
                 "PACK_GQA": True,
                 "HAS_PAGE_TABLE": has_page_table,
                 "IS_SPARSE_BLK4": sparse,
@@ -430,6 +433,22 @@ def test_trellis_kv_amd_decode_m0_compile_zero_spills(
     )
 
 
+def test_trellis_kv_amd_decode_m0_multi_block_per_query_zero_spills() -> None:
+    """Verify MODE 0 sparse per-query with GQA > 16 (M_BLOCKS_PER_Q > 1) compiles cleanly."""
+    for head_dim in (128, 256):
+        compiled = _compile_trellis_m0_amd(
+            "gfx1201",
+            head_dim=head_dim,
+            k_bpw=4,
+            v_bpw=4,
+            sparse=True,
+            per_query=True,
+            windowed=False,
+            gqa=24,
+        )
+        _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True)
+
+
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
     target = GPUTarget("hip", "gfx1201", 32)
@@ -467,9 +486,9 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
     }
     tail_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
     seen_tail_cfgs: set[tuple[int, int, int, int]] = set()
-    arch = _trellis_amd.tuning.resolve_arch_tuning(acc_target)
+    arch = _trellis_amd_tuning.resolve_arch_tuning(acc_target)
     for m_real in (8, 64, 256):
-        tail = _trellis_amd.tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
+        tail = _trellis_amd_tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
         cfg = (tail.bm, tail.bn, tail.warps, tail.stages)
         if cfg in seen_tail_cfgs:
             continue
@@ -596,18 +615,18 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
         }
         compiled_uh = triton.compile(
             GluonASTSource(
-                _trellis_amd.kernels._build_sparse_union_hash_amd_kernel,
+                _trellis_amd_kernels._build_sparse_union_hash_amd_kernel,
                 union_sig,
                 constexprs={
                     "G_Q": 16,
-                    "HASH_CAP": _trellis_amd.tuning.AMD_SPARSE_UNION_HASH_CAP,
+                    "HASH_CAP": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_CAP,
                     "MASK_WORDS": 2,
                     "SPARSE_PER_HEAD": True,
                     "H_KV": 4,
                     "HAS_Q_OFFSETS": True,
                     "HAS_WIN_LEFT": True,
                     "HAS_WIN_RIGHT": True,
-                    "NUM_WARPS": _trellis_amd.tuning.AMD_SPARSE_UNION_HASH_WARPS,
+                    "NUM_WARPS": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_WARPS,
                     "BLKS4_PER_PAGE": 16,
                     "HAS_FROZEN_PAGE_CAP": True,
                 },
@@ -615,7 +634,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
             ),
             target=target,
             options={
-                "num_warps": _trellis_amd.tuning.AMD_SPARSE_UNION_HASH_WARPS,
+                "num_warps": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_WARPS,
                 **amd_compiler_workarounds.lds_only_fence_options(True),
             },
         )
@@ -623,7 +642,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
 
         compiled_m1 = triton.compile(
             GluonASTSource(
-                _trellis_amd.kernels._trellis_prefill_m1_amd_kernel,
+                _trellis_amd_kernels._trellis_prefill_m1_amd_kernel,
                 _TRELLIS_M0_AMD_SIG,
                 constexprs={
                     "GQA": 8,
@@ -1047,7 +1066,15 @@ def _compile_trellis_encoder_amd(
     l_bits = _trellis_pool.TRELLIS_KV_STATE_BITS
     m_bits = l_bits - bpw
     cap = 1 << m_bits
-    threads = _trellis_amd.kernels.encoder._v1_threads(cap)
+    arch_tuning = _trellis_amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", architecture))
+    enc_plan = _trellis_amd_backend.make_backend(arch_tuning).plan_encoder_for_wgps(
+        bpw=bpw,
+        head_dim=head_dim,
+        total_tokens=page_tokens * 2,
+        fuse_kv=fuse_kv,
+        num_wgps=32,
+    )
+    threads = enc_plan.num_warps * 32
     sig = {
         "w_pairs_u64_ptr": "*u64",
         "q0_h2_ptr": "*u32",
@@ -1074,7 +1101,7 @@ def _compile_trellis_encoder_amd(
     }
     return triton.compile(
         GluonASTSource(
-            _trellis_amd.kernels._v1_viterbi_encode_paged_amd_kernel,
+            _trellis_amd_kernels._v1_viterbi_encode_paged_amd_kernel,
             sig,
             constexprs={
                 "PAGE_TOK": page_tokens,
@@ -1136,9 +1163,9 @@ def test_trellis_kv_amd_viterbi_encoder_gfx1200_smoke() -> None:
 
 def test_trellis_kv_amd_stage_config() -> None:
     """Verify AMD gfx120x 1-shot plan owns fused-tail cap, last-CTA quant, LDS fences, and 0 PDL."""
-    inputs_cls = _trellis_amd.backend.AttentionInputs
-    amd_be = _trellis_amd.backend.make_backend(
-        _trellis_amd.tuning.resolve_arch_tuning(AcceleratorTarget("hip", "gfx1201"))
+    inputs_cls = _trellis_amd_backend.AttentionInputs
+    amd_be = _trellis_amd_backend.make_backend(
+        _trellis_amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", "gfx1201"))
     )
 
     m1_plan = amd_be.plan(
@@ -1269,10 +1296,14 @@ def test_trellis_kv_amd_stage_config() -> None:
     assert bitonic_plan.bitonic_union_warps == 8
     assert bitonic_plan.fallback_pass is not None
 
-    # 1-shot encoder planning resolves budgets from EncoderTuning cleanly on CPU.
-    enc_plan = amd_be.plan_encoder_for_wgps(bpw=4, num_wgps=32)
+    # 1-shot encoder planning resolves grid sizing and warps cleanly on CPU.
+    enc_plan = amd_be.plan_encoder_for_wgps(
+        bpw=4, head_dim=128, total_tokens=1024, fuse_kv=True, num_wgps=32
+    )
     assert enc_plan.rht_num_warps == 4
+    assert enc_plan.num_warps == 4
+    assert 1 <= enc_plan.grid_ctas <= 32 * 8
     assert isinstance(enc_plan.run_fused, functools.partial)
-    assert enc_plan.run_fused.keywords["wgp_lds_bytes"] == 65536
-    assert enc_plan.run_fused.keywords["l2_budget_mb"] == 32
-    assert enc_plan.run_fused.keywords["num_wgps"] == 32
+    assert enc_plan.run_fused.keywords["grid_ctas"] == enc_plan.grid_ctas
+    assert enc_plan.run_fused.keywords["num_warps"] == enc_plan.num_warps
+    assert enc_plan.run_fused.keywords["bp_step_stride"] == 128

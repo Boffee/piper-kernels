@@ -6,18 +6,10 @@
 
 from __future__ import annotations
 
-import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.runtime import device_context
-
-from ...contracts import (
-    TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
-    TRELLIS_KV_CODE_HASH_MULTIPLIER,
-    TRELLIS_KV_INV_CODE_SCALE,
-    TRELLIS_KV_STATE_BITS,
-)
+from ...contracts import TRELLIS_KV_CODE_HASH_MULTIPLIER
 from .isa import (
     dp4a_fix8_rnd,
     lds_f16_to_f32_if,
@@ -822,117 +814,4 @@ def _v1_viterbi_encode_paged_nvidia_kernel(  # noqa: C901 - fused Viterbi + trac
         gl.inline_asm("", ("r", "r"), [q_smem, ws_smem], (), is_pure=False)
 
 
-def launch_viterbi_encode_nvidia(
-    *,
-    bpw: int,
-    grps: int,
-    thr: int,
-    st: int,
-    pairs: int,
-    smem_bp: bool,
-    dbuf: bool,
-    target_ctas: int,
-    l2_budget_mb: int,
-    num_sms: int,
-    w_pairs_u64: torch.Tensor,
-    q0_h2: torch.Tensor,
-    x_rot_t: torch.Tensor,
-    x_rms: torch.Tensor,
-    page_ids: torch.Tensor,
-    bitstreams: torch.Tensor,
-    scales: torch.Tensor,
-    bs_s0: int,
-    sc_s0: int,
-    num_groups: int,
-    total_tokens: int,
-    num_pool_pages: int,
-    kv_heads: int,
-    page_tokens: int,
-    head_dim: int,
-    is_value: bool,
-    v_bitstreams: torch.Tensor | None = None,
-    v_scales: torch.Tensor | None = None,
-    v_bs_s0: int = 0,
-    v_sc_s0: int = 0,
-) -> None:
-    """Size backpointer scratchpad/views and launch the fused NVIDIA Viterbi kernel."""
-    fuse_kv = v_bitstreams is not None
-    v_bs_arg = v_bitstreams if v_bitstreams is not None else bitstreams
-    v_sc_arg = v_scales if v_scales is not None else scales
-    dev = w_pairs_u64.device
-    l_bits = TRELLIS_KV_STATE_BITS
-    cap = 1 << (l_bits - bpw)
-    bp_mode = 0 if bpw == 2 else (1 if bpw <= 4 else 2)
-    if pairs == 1:
-        num_grps_per_side = total_tokens // 2
-        bp_step_u32 = (cap // 8) if bp_mode == 0 else ((cap // 4) if bp_mode == 1 else (cap // 2))
-        w_arg = w_pairs_u64.view(torch.uint32)
-    else:
-        num_grps_per_side = num_groups
-        bp_step_u32 = (cap // 2) if bp_mode == 0 else (cap if bp_mode == 1 else cap * 2)
-        w_arg = w_pairs_u64
-
-    total_grps = (2 * num_grps_per_side) if fuse_kv else num_grps_per_side
-    needed_ctas = (total_grps + grps - 1) // grps
-    if smem_bp:
-        grid_ctas = needed_ctas
-        grid_slots = grid_ctas * grps
-        bp_u32 = torch.empty((1,), dtype=torch.uint32, device=dev)
-        x_rot_arg = x_rot_t.view(torch.uint32)
-    else:
-        bp_bytes_per_grp = head_dim * bp_step_u32 * 4
-        max_ctas_per_sm_by_mem = (l2_budget_mb * 1024 * 1024) // max(
-            1, num_sms * bp_bytes_per_grp * grps
-        )
-        ctas_per_sm = max(1, min(target_ctas, max_ctas_per_sm_by_mem))
-        grid_ctas = min(needed_ctas, num_sms * ctas_per_sm)
-        grid_slots = grid_ctas * grps
-        bp_u32 = torch.empty((grid_slots, head_dim, bp_step_u32), dtype=torch.uint32, device=dev)
-        x_rot_arg = x_rot_t
-
-    with device_context(dev):
-        _v1_viterbi_encode_paged_nvidia_kernel[(grid_ctas,)](
-            w_arg,
-            q0_h2,
-            bp_u32,
-            x_rot_arg,
-            x_rms,
-            page_ids,
-            bitstreams,
-            scales,
-            v_bs_arg,
-            v_sc_arg,
-            bs_s0,
-            sc_s0,
-            v_bs_s0,
-            v_sc_s0,
-            w_arg.stride(0) if fuse_kv else 0,
-            x_rot_arg.stride(0) if fuse_kv else 0,
-            x_rms.stride(0) if fuse_kv else 0,
-            num_grps_per_side,
-            total_tokens,
-            grid_slots,
-            num_pool_pages,
-            kv_heads,
-            PAGE_TOK=page_tokens,
-            T=head_dim,
-            L=l_bits,
-            K=bpw,
-            CAP=cap,
-            NA=1 << bpw,
-            SPAN=TRELLIS_KV_CIRCULAR_OVERLAP_SPANS[bpw],
-            WPB=(bpw * head_dim) // 32,
-            INV_SCALE=TRELLIS_KV_INV_CODE_SCALE,
-            IS_VALUE=is_value,
-            GROUPS_PER_CTA=grps,
-            GRP_THREADS=thr,
-            STATES_PER_TH=st,
-            DOUBLE_BUF=dbuf,
-            PAIRS_PER_GRP=pairs,
-            USE_SMEM_BP=smem_bp,
-            FUSE_KV=fuse_kv,
-            num_warps=(grps * thr) // 32,
-        )
-
-
-__all__ = ["_v1_viterbi_encode_paged_nvidia_kernel", "launch_viterbi_encode_nvidia"]
+__all__ = ["_v1_viterbi_encode_paged_nvidia_kernel"]

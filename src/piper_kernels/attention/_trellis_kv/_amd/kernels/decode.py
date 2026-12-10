@@ -2,7 +2,7 @@
 
 # Gluon JIT kernels use uppercase constexpr conventions, wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: ARG001, N803, N806, PLR0915
+# ruff: noqa: ARG001, N803, N806, PLR0912, PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -584,12 +584,19 @@ def _trellis_decode_m0_amd_kernel(
     COMPACT_PER_Q: gl.constexpr = (not IS_FALLBACK_M0) and IS_SPARSE_BLK4 and SPARSE_PER_QUERY
     OUT_M_STEP: gl.constexpr = GQA if COMPACT_PER_Q else BLOCK_M
     m_out_stride = M_pad if IS_FALLBACK_M0 else ((GQA * seq_q) if PACK_GQA else seq_q)
-    out_m_row = q_row_base if IS_FALLBACK_M0 else (m_block * OUT_M_STEP + lane16.to(gl.int64))
-    m_limit = (
-        GQA
-        if (IS_FALLBACK_M0 or COMPACT_PER_Q)
-        else (m_out_stride - m_block.to(gl.int32) * BLOCK_M)
-    )
+    if IS_FALLBACK_M0:
+        out_m_row = q_row_base
+        m_limit = GQA
+    elif COMPACT_PER_Q and (M_BLOCKS_PER_Q > 1):
+        sub_blk = m_block % M_BLOCKS_PER_Q
+        out_m_row = (m_block // M_BLOCKS_PER_Q) * GQA + sub_blk * BLOCK_M + lane16.to(gl.int64)
+        m_limit = GQA - sub_blk.to(gl.int32) * BLOCK_M
+    elif COMPACT_PER_Q:
+        out_m_row = m_block * OUT_M_STEP + lane16.to(gl.int64)
+        m_limit = GQA
+    else:
+        out_m_row = m_block * OUT_M_STEP + lane16.to(gl.int64)
+        m_limit = m_out_stride - m_block.to(gl.int32) * BLOCK_M
     m_ok = lane16 < m_limit
 
     out_row_base = ((bh_eff * split_k + split_id) * m_out_stride + out_m_row) * HEAD_DIM

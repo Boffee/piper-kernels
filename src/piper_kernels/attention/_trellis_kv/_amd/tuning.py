@@ -1,13 +1,21 @@
-"""AMD gfx1200/gfx1201 Trellis KV concrete kernel configs, stage tables, and WGP wave math.
+"""AMD gfx1200/gfx1201 Trellis KV tuning schema, wave math, invariants, and JSON table loader.
 
-All tuned configs and rule tables live in the per-GPU modules (``gfx1200.py``, ``gfx1201.py``).
+Per-GPU tuning data lives in sibling ``tuning.json`` (loaded once at import time into frozen
+typed dataclasses via :func:`piper_kernels._tuning_io.load_arch_tunings`).
 """
 
 from __future__ import annotations
 
+import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
 
-from ..._tuning import (
+from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._tuning_io import load_arch_tunings
+
+from .._tuning import (
     ReduceRule,
     Rule,
     SparseUnionBitonicConfig,
@@ -18,9 +26,12 @@ from ..._tuning import (
     SparseUnionTuning,
     TailConfig,
     clamp_sparse_union,
+    is_power_of_2,
     match_rule,
     match_sparse_union,
     match_split_k_rule,
+    validate_sparse_union_tuning,
+    validate_tail_rules,
 )
 
 # Maximum union capacity dispatched to the 4096-slot (32 KB LDS) hash table (~62.5% load factor).
@@ -83,6 +94,7 @@ class EncoderTuning:
     rht_num_warps: int
     wgp_lds_bytes: int
     l2_budget_mb: int
+    wgp_max_threads: int = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +145,37 @@ class AmdArchTuning:
 
 
 # ---------------------------------------------------------------------------
+# Declarative JSON table loading and target routing
+# ---------------------------------------------------------------------------
+
+TUNING_DATA_PATH = Path(__file__).with_suffix(".json")
+TAG_TYPES: Mapping[str, type] = MappingProxyType(
+    {
+        "decode_m0": DecodeM0Config,
+        "prefill_m1": PrefillM1Config,
+        "hash": SparseUnionHashConfig,
+        "bitonic": SparseUnionBitonicConfig,
+        "shared": SparseUnionSharedConfig,
+    }
+)
+ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(
+    TUNING_DATA_PATH, AmdArchTuning, tag_types=TAG_TYPES
+)
+
+
+def supports_target(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` supports native AMD gfx1200/gfx1201 Trellis KV kernels."""
+    return sys.platform in ("linux", "win32") and target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+
+
+def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning:
+    """Resolve the self-contained tuning table for an AMD gfx1200/gfx1201 target."""
+    if target.is_hip_architecture("gfx1200"):
+        return ARCH_TUNINGS["gfx1200"]
+    return ARCH_TUNINGS["gfx1201"]
+
+
+# ---------------------------------------------------------------------------
 # AMD reduce selector and WGP-aligned Split-K wave math
 # ---------------------------------------------------------------------------
 
@@ -167,12 +210,8 @@ def select_split_k(
     max_splits = min(total_tiles, frozen.max_splits, mem_cap_splits)
     match frozen:
         case DecodeM0Config():
-            # Unified MODE 0 (1w D=128 / 2w Split-D D=256) has zero epilogue barriers and
-            # 32 tok/tile, so 1 tile/split up to full WGP residency cleanly saturates CUs.
             desired = min(max(1, max_splits), max(1, target_ctas // base_ctas))
         case PrefillM1Config() as prefill:
-            # MODE 1 cooperative prefill amortizes LDS setup across >=min_tiles_per_cu_split
-            # up to 1 CTA/CU (>=min_tiles_per_full_split for deeper residency).
             one_per_cu = max(1, num_wgps * cus_per_wgp)
             splits_for_cu = min(
                 max(1, total_tiles // prefill.min_tiles_per_cu_split),
@@ -187,11 +226,85 @@ def select_split_k(
     return max(1, (total_tiles + tiles_per_split - 1) // tiles_per_split)
 
 
+# ---------------------------------------------------------------------------
+# Physical, ABI, and completeness invariant validation
+# ---------------------------------------------------------------------------
+
+
+def _validate_amd_frozen(tuning: FrozenTuning) -> None:
+    if tuning.split_k_workspace_bytes < 1 or tuning.cus_per_wgp < 1:
+        raise ValueError("frozen workspace bytes and cus_per_wgp must be >= 1")
+    for d in (128, 256):
+        d_rules = [r for r in tuning.rules if r.d == d]
+        if not any(r.max_m is None for r in d_rules):
+            raise ValueError(f"frozen.rules missing catch-all (max_m=None) rule for d={d}")
+        for r in d_rules:
+            cfg = r.cfg
+            if cfg.ctas_per_wgp < 1 or cfg.max_splits < 1:
+                raise ValueError(f"Invalid residency/splits in AMD frozen rule {r}")
+            if isinstance(cfg, DecodeM0Config):
+                if cfg.bm != 16 or cfg.tile != 32 or cfg.warps != d // 128:
+                    raise ValueError(f"Invalid AMD DecodeM0Config for d={d}: {cfg}")
+            elif (
+                cfg.bm not in (64, 128, 256)
+                or cfg.tile != 64
+                or cfg.warps != cfg.bm // 16
+                or cfg.min_tiles_per_cu_split < 1
+                or cfg.min_tiles_per_full_split < 1
+            ):
+                raise ValueError(f"Invalid AMD PrefillM1Config for d={d}: {cfg}")
+
+
+def _validate_amd_tail_and_reduce(tail: TailTuning, reduce: ReduceTuning) -> None:
+    if tail.fused_max_seq_q < 0 or tail.fused_max_cap < 0 or tail.fused_max_cap_m1 < 0:
+        raise ValueError("tail fused caps must be >= 0")
+    if tail.ctas_per_wgp < 1 or tail.max_splits < 1:
+        raise ValueError("tail.ctas_per_wgp and tail.max_splits must be >= 1")
+    validate_tail_rules(tail.rules, vendor="AMD")
+    if not any(r.max_split_k is None for r in reduce.rules):
+        raise ValueError("reduce.rules missing catch-all (max_split_k=None) rule")
+    for r in reduce.rules:
+        rc = r.cfg
+        if (
+            not is_power_of_2(rc.block_s)
+            or not is_power_of_2(rc.warps)
+            or not is_power_of_2(rc.last_cta_warps)
+        ):
+            raise ValueError(f"Invalid AMD ReduceConfig: {rc}")
+
+
+def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
+    """Validate physical, ABI, and completeness invariants for an AMD Trellis KV table."""
+    del arch
+    enc = tuning.encoder
+    if (
+        not is_power_of_2(enc.rht_num_warps)
+        or enc.wgp_lds_bytes < 65536
+        or enc.l2_budget_mb < 1
+        or enc.wgp_max_threads < 256
+        or enc.wgp_max_threads % 32 != 0
+    ):
+        raise ValueError(f"Invalid AMD EncoderTuning: {enc}")
+    _validate_amd_frozen(tuning.frozen)
+    _validate_amd_tail_and_reduce(tuning.tail, tuning.reduce)
+    validate_sparse_union_tuning(
+        tuning.sparse_union,
+        allowed_bms=(64, 128, 256),
+        max_hash_ucap=AMD_SPARSE_UNION_HASH_MAX_UCAP,
+        vendor="AMD",
+    )
+    if tuning.quant.last_cta_max_tokens < 0:
+        raise ValueError("quant.last_cta_max_tokens must be >= 0")
+
+
 __all__ = [
     "AMD_SPARSE_UNION_HASH_CAP",
     "AMD_SPARSE_UNION_HASH_MAX_DUPS",
     "AMD_SPARSE_UNION_HASH_MAX_UCAP",
     "AMD_SPARSE_UNION_HASH_WARPS",
+    "ARCH_TUNINGS",
+    "TAG_TYPES",
+    "TUNING_DATA_PATH",
     "AmdArchTuning",
     "DecodeM0Config",
     "EncoderTuning",
@@ -215,5 +328,8 @@ __all__ = [
     "match_reduce_rule",
     "match_rule",
     "match_sparse_union",
+    "resolve_arch_tuning",
     "select_split_k",
+    "supports_target",
+    "validate_tuning",
 ]

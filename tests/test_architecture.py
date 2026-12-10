@@ -98,10 +98,11 @@ _L0_SHARED_MODULES = frozenset(
         "_source_hash",
         "_stochastic_quantization",
         "_triton",
+        "_tuning_io",
         "_validation",
     }
 )
-_ZERO_INTERNAL_DEP_MODULES = frozenset({"_triton", "_validation"})
+_ZERO_INTERNAL_DEP_MODULES = frozenset({"_triton", "_tuning_io", "_validation"})
 _DOMAIN_LAYERS: dict[str, int] = {
     **dict.fromkeys(_L0_SHARED_MODULES, 0),
     "weights": 1,
@@ -123,6 +124,7 @@ _SHARED_INTERNAL_TOOLBOXES = frozenset(
         "piper_kernels._source_hash",
         "piper_kernels._stochastic_quantization",
         "piper_kernels._triton",
+        "piper_kernels._tuning_io",
         "piper_kernels._validation",
         "piper_kernels.attention._kernels",
         "piper_kernels.attention._validation",
@@ -198,9 +200,9 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "benchmarks/tune_piper_attention.py": 3,
 }
 
-# Legacy private-plumbing imports in tests/ (exempting *.reference and _triton.targets).
+# Legacy private-plumbing imports in tests/ (exempting reference, targets, vendor tuning/backend).
 _MAX_TEST_PRIVATE_IMPORT_FILES = 103
-_MAX_TEST_PRIVATE_IMPORTS = 337
+_MAX_TEST_PRIVATE_IMPORTS = 335
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
 _MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 12
@@ -349,7 +351,7 @@ def _private_feature_target(parts: tuple[str, ...]) -> str | None:
 
 
 def _is_exempt_test_import(module: str, imported_name: str | None = None) -> bool:
-    """Allow tests to import authoritative reference.py specs and AcceleratorTarget."""
+    """Allow tests to import reference.py, AcceleratorTarget, and vendor tuning/backend seams."""
     parts = module.split(".")
     if parts[0] != "piper_kernels":
         return True
@@ -359,7 +361,12 @@ def _is_exempt_test_import(module: str, imported_name: str | None = None) -> boo
         return True
     if parts[-1] in ("reference", "_reference"):
         return imported_name is None or not imported_name.startswith("_")
-    return imported_name in ("reference", "_reference")
+    if imported_name in ("reference", "_reference"):
+        return True
+    # Vendor tuning/ and backend.py are explicit CPU-testable seams (public symbols only).
+    if len(parts) >= 2 and parts[-2] in ("_nvidia", "_amd") and parts[-1] in ("tuning", "backend"):
+        return imported_name is None or not imported_name.startswith("_")
+    return parts[-1] in ("_nvidia", "_amd") and imported_name in ("tuning", "backend")
 
 
 def _count_private_piper_imports(path: Path, *, exempt_test_contracts: bool = False) -> int:
@@ -811,7 +818,7 @@ def test_benchmark_private_import_ratchet() -> None:
 
 
 def test_test_private_import_ratchet() -> None:
-    """Bound whitebox coupling to private plumbing in tests/ (exempting reference & targets)."""
+    """Bound whitebox coupling to private plumbing in tests/ (exempting blessed test seams)."""
     actual_by_file: dict[str, int] = {}
     for path in _iter_python_files(_TESTS_ROOT):
         count = _count_private_piper_imports(path, exempt_test_contracts=True)
@@ -824,12 +831,14 @@ def test_test_private_import_ratchet() -> None:
     assert total_files <= _MAX_TEST_PRIVATE_IMPORT_FILES, (
         f"Files importing private piper_kernels plumbing grew to {total_files} "
         f"(max {_MAX_TEST_PRIVATE_IMPORT_FILES}); tests may import public APIs, *.reference, "
-        "and piper_kernels._triton.targets (see docs/dev/testing-and-bugs.md#writing-tests)."
+        "piper_kernels._triton.targets, and public vendor tuning/backend seams "
+        "(see docs/dev/testing-and-bugs.md#writing-tests)."
     )
     assert total_imports <= _MAX_TEST_PRIVATE_IMPORTS, (
         f"Private piper_kernels plumbing imports in tests/ grew to {total_imports} "
         f"(max {_MAX_TEST_PRIVATE_IMPORTS}); tests may import public APIs, *.reference, "
-        "and piper_kernels._triton.targets (see docs/dev/testing-and-bugs.md#writing-tests)."
+        "piper_kernels._triton.targets, and public vendor tuning/backend seams "
+        "(see docs/dev/testing-and-bugs.md#writing-tests)."
     )
 
 
@@ -955,22 +964,18 @@ def test_architecture_detectors_catch_violations() -> None:
         == []
     )
 
-    # 3-pillar tuning purity detector self-tests.
+    # 4-role tuning purity detector self-tests.
     assert _tuning_purity_violations(
         "import torch\nfrom ..contracts import AttentionPlan\n",
-        Path("attention/_trellis_kv/_nvidia/tuning/_common.py"),
+        Path("attention/_trellis_kv/_nvidia/tuning.py"),
         {"piper_kernels.attention._trellis_kv.contracts.AttentionPlan"},
-    )
-    assert _tuning_purity_violations(
-        "from ._common import Rule\ndef helper(): return 1\n",
-        Path("attention/_trellis_kv/_nvidia/tuning/sm120.py"),
-        set(),
     )
     assert (
         _tuning_purity_violations(
-            "from __future__ import annotations\nfrom ._common import Rule\nTUNING = ()\n",
-            Path("attention/_trellis_kv/_nvidia/tuning/sm120.py"),
-            set(),
+            "from __future__ import annotations\n"
+            "from piper_kernels._tuning_io import load_arch_tunings\n",
+            Path("attention/_trellis_kv/_nvidia/tuning.py"),
+            {"piper_kernels._tuning_io.load_arch_tunings"},
         )
         == []
     )
@@ -998,6 +1003,55 @@ def test_architecture_detectors_catch_violations() -> None:
         "BACKEND = make_backend()\n"
     )
     assert _vendor_backend_purity_violations(good_backend) == []
+
+
+def test_four_role_detectors_catch_violations() -> None:
+    """Verify 4-role vendor launcher, pure GPU kernel, and docstring-only __init__ detectors."""
+    bad_launcher = (
+        "from . import tuning\n"
+        "import triton\n"
+        "@triton.jit\n"
+        "def k(): pass\n"
+        "def run(t):\n"
+        "    return t.is_sm12x\n"
+    )
+    launcher_issues = _vendor_launcher_purity_violations(
+        bad_launcher, {"piper_kernels.attention._trellis_kv._nvidia.tuning"}
+    )
+    assert any("@jit" in msg for msg in launcher_issues)
+    assert any("tuning" in msg for msg in launcher_issues)
+    assert any("arch predicate" in msg for msg in launcher_issues)
+    assert _vendor_launcher_purity_violations("import torch\ndef launch(): pass\n", set()) == []
+
+    bad_kernel = (
+        "import torch\n"
+        "def launch(t, dev):\n"
+        "    if t.is_sm12x:\n"
+        "        with device_context(dev): pass\n"
+    )
+    kernel_issues = _vendor_kernel_purity_violations(
+        bad_kernel, {"piper_kernels.attention._trellis_kv._nvidia.launch"}
+    )
+    assert any("torch" in msg for msg in kernel_issues)
+    assert any("device_context" in msg for msg in kernel_issues)
+    assert any("arch predicate" in msg for msg in kernel_issues)
+    assert any("launch" in msg for msg in kernel_issues)
+    assert _vendor_kernel_purity_violations("from triton.experimental import gluon\n", set()) == []
+
+    assert _vendor_init_docstring_only_violations("from . import backend, kernels, tuning\n")
+    assert _vendor_init_docstring_only_violations('"""Doc."""\ndef __getattr__(n): return n\n')
+    assert _vendor_init_docstring_only_violations('"""Docstring-only vendor root."""\n') == []
+
+    # Vendor tuning/backend public seams are exempt in tests; kernels/launch/privates stay counted.
+    assert _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd", "tuning")
+    assert _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd", "backend")
+    assert _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd.tuning", "ARCH_TUNINGS")
+    assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd", "kernels")
+    assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd", "launch")
+    assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd.tuning", "_common")
+    assert not _is_exempt_test_import(
+        "piper_kernels.attention._trellis_kv._amd.backend", "_frozen_pass"
+    )
 
 
 def test_every_native_launch_and_descriptor_has_an_explicit_device_context() -> None:
@@ -1529,20 +1583,10 @@ def test_tuning_and_policy_modules_are_triton_free() -> None:
     )
 
 
-_BANNED_TUNING_MODULES = frozenset({"kernels", "dispatch", "_planning", "triton"})
-_BANNED_TUNING_CONTRACT_SUFFIXES = ("Plan", "Inputs", "Backend")
-_PER_GPU_BANNED_NODES = (
-    ast.FunctionDef,
-    ast.AsyncFunctionDef,
-    ast.ClassDef,
-    ast.Lambda,
-    ast.If,
-    ast.IfExp,
-    ast.For,
-    ast.AsyncFor,
-    ast.While,
-    ast.Match,
+_BANNED_TUNING_MODULES = frozenset(
+    {"kernels", "launch", "dispatch", "driver", "_planning", "triton", "ops", "_ops"}
 )
+_BANNED_TUNING_CONTRACT_SUFFIXES = ("Plan", "Inputs", "Backend")
 _TYPE_IGNORE_COMMENT_RE = re.compile(r"#\s*(?:pyright\s*:|type\s*:\s*ignore)")
 
 
@@ -1551,10 +1595,6 @@ def _is_type_checking_guard(node: ast.If) -> bool:
     return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
         isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
     )
-
-
-def _is_per_gpu_tuning_table(rel: Path) -> bool:
-    return "tuning" in rel.parts[:-1] and not rel.stem.startswith("_")
 
 
 def _has_top_level_assignment(tree: ast.Module, name: str) -> bool:
@@ -1568,32 +1608,12 @@ def _has_top_level_assignment(tree: ast.Module, name: str) -> bool:
     )
 
 
-def _per_gpu_table_violations(tree: ast.Module) -> list[str]:
-    issues: list[str] = []
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            issues.append(f"L{node.lineno}: per-GPU table may only import from ._common")
-        elif isinstance(node, ast.ImportFrom):
-            is_future = node.level == 0 and node.module == "__future__"
-            is_common = node.level == 1 and node.module == "_common"
-            if not (is_future or is_common):
-                issues.append(f"L{node.lineno}: per-GPU table may only import from ._common")
-    for node in ast.walk(tree):
-        if isinstance(node, _PER_GPU_BANNED_NODES):
-            issues.append(
-                f"L{node.lineno}: per-GPU table must be pure data (found {type(node).__name__})"
-            )
-    if not _has_top_level_assignment(tree, "TUNING"):
-        issues.append("missing top-level TUNING table assignment")
-    return issues
-
-
 def _tuning_purity_violations(
     source: str,
     rel: Path,
     import_targets: set[str],
 ) -> list[str]:
-    """Return 3-pillar purity violations for a modern tuning/ or _tuning.py module."""
+    """Return purity violations for a modern tuning.py / _tuning.py module."""
     tree = ast.parse(source, filename=rel.as_posix())
     issues: list[str] = []
     for node in ast.walk(tree):
@@ -1616,8 +1636,6 @@ def _tuning_purity_violations(
         if "contracts" in parts and parts[-1].endswith(_BANNED_TUNING_CONTRACT_SUFFIXES):
             issues.append(f"forbidden plan/backend contract import ({target})")
 
-    if _is_per_gpu_tuning_table(rel):
-        issues.extend(_per_gpu_table_violations(tree))
     return issues
 
 
@@ -1669,7 +1687,7 @@ def _vendor_backend_purity_violations(source: str, filename: str = "<string>") -
         issues.append("contains @jit/@autotune kernel decorator (move kernels into kernels/)")
     if _has_type_ignore_comment(source):
         issues.append(
-            "contains # pyright:/# type: ignore directive (move dynamic launches into kernels/)"
+            "contains # pyright:/# type: ignore directive (move dynamic launches into launch.py)"
         )
     for lineno in _runtime_torch_imports(tree):
         issues.append(f"L{lineno}: runtime torch import (guard under TYPE_CHECKING)")
@@ -1678,7 +1696,7 @@ def _vendor_backend_purity_violations(source: str, filename: str = "<string>") -
             isinstance(node, ast.Attribute) and node.attr == "device_context"
         ):
             issues.append(
-                f"L{node.lineno}: references device_context (move launches into kernels/)"
+                f"L{node.lineno}: references device_context (move launches into launch.py)"
             )
     for lineno, attr in _shared_arch_predicate_hits(source, filename):
         issues.append(f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/")
@@ -1693,7 +1711,7 @@ def _vendor_backend_purity_violations(source: str, filename: str = "<string>") -
 
 
 def test_tuning_modules_are_pure_data() -> None:
-    """Enforce zero-crossing tuning/ purity (no torch/kernels/plans; pure-data per-GPU tables)."""
+    """Enforce zero-crossing tuning.py purity (no torch, kernels, dispatch, or plan imports)."""
     violations: dict[str, list[str]] = {}
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
@@ -1711,9 +1729,9 @@ def test_tuning_modules_are_pure_data() -> None:
             violations[rel.as_posix()] = issues
 
     assert not violations, (
-        "Modern tuning/ and _tuning.py modules must stay pure data (no torch, kernels/, "
-        "dispatch, or *Plan/*Inputs/*Backend imports; per-GPU tables must contain no functions "
-        f"or control flow — see docs/dev/accelerators.md): {violations}"
+        "Modern tuning.py and _tuning.py modules must stay Triton/torch/runtime-free "
+        "(no torch, kernels/, dispatch, or *Plan/*Inputs/*Backend imports — see "
+        f"docs/dev/accelerators.md): {violations}"
     )
 
 
@@ -1759,23 +1777,182 @@ def test_kernel_packages_do_not_import_tuning() -> None:
     )
 
 
-def test_vendor_kernels_have_no_arch_predicates() -> None:
-    """Keep hardware-architecture predicates out of vendor kernels/ (route via tuning/ instead)."""
-    offenders: dict[str, list[tuple[int, str]]] = {}
+_BANNED_LAUNCHER_IMPORTS = frozenset({"tuning", "_tuning", "policy", "_policy", "backend"})
+_BANNED_VENDOR_KERNEL_IMPORTS = frozenset(
+    {"tuning", "_tuning", "policy", "_policy", "backend", "launch"}
+)
+
+
+def _vendor_launcher_purity_violations(
+    source: str,
+    import_targets: set[str],
+    filename: str = "<string>",
+) -> list[str]:
+    """Return 4-role purity violations for a vendor ``launch.py`` module."""
+    tree = ast.parse(source, filename=filename)
+    issues: list[str] = []
+    if _has_jit_decorator(tree):
+        issues.append("contains @jit/@autotune kernel decorator (move GPU code into kernels/)")
+    for target in sorted(import_targets):
+        if any(part in _BANNED_LAUNCHER_IMPORTS for part in target.split(".")):
+            issues.append(f"forbidden planner/tuning import ({target})")
+    for lineno, attr in _shared_arch_predicate_hits(source, filename):
+        issues.append(f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/")
+    return issues
+
+
+def _vendor_kernel_purity_violations(
+    source: str,
+    import_targets: set[str],
+    filename: str = "<string>",
+) -> list[str]:
+    """Return 4-role purity violations for a pure GPU compute module under vendor ``kernels/``."""
+    tree = ast.parse(source, filename=filename)
+    issues: list[str] = []
+    for lineno in _runtime_torch_imports(tree):
+        issues.append(f"L{lineno}: runtime torch import (move host launchers into launch.py)")
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Name) and node.id == "device_context") or (
+            isinstance(node, ast.Attribute) and node.attr == "device_context"
+        ):
+            issues.append(
+                f"L{node.lineno}: references device_context (move host launchers into launch.py)"
+            )
+    for target in sorted(import_targets):
+        if any(part in _BANNED_VENDOR_KERNEL_IMPORTS for part in target.split(".")):
+            issues.append(f"forbidden host/tuning import ({target})")
+    for lineno, attr in _shared_arch_predicate_hits(source, filename):
+        issues.append(f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/")
+    return issues
+
+
+def _vendor_init_docstring_only_violations(source: str, filename: str = "<string>") -> list[str]:
+    """Ensure migrated vendor ``__init__.py`` stays docstring-only (no imports or __getattr__)."""
+    tree = ast.parse(source, filename=filename)
+    issues: list[str] = []
+    for idx, stmt in enumerate(tree.body):
+        is_docstring = (
+            idx == 0
+            and isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        )
+        if not is_docstring:
+            issues.append(
+                f"L{stmt.lineno}: vendor __init__.py must be docstring-only "
+                f"(found {type(stmt).__name__}); import submodules directly"
+            )
+    return issues
+
+
+def test_vendor_launchers_are_thin_runners() -> None:
+    """Keep vendor launch.py modules thin mechanical runners (no @jit, tuning, or arch checks)."""
+    violations: dict[str, list[str]] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        is_vendor_launch = (
+            rel.name == "launch.py" and len(rel.parts) >= 2 and rel.parts[-2] in ("_nvidia", "_amd")
+        ) or (
+            "launch" in rel.parts[:-1]
+            and any(part in ("_nvidia", "_amd") for part in rel.parts[:-1])
+        )
+        if not is_vendor_launch:
+            continue
+        issues = _vendor_launcher_purity_violations(
+            path.read_text(encoding="utf-8"),
+            _resolve_src_import_targets(path),
+            rel.as_posix(),
+        )
+        if issues:
+            violations[rel.as_posix()] = issues
+
+    assert not violations, (
+        "Vendor launch.py modules must stay thin mechanical runners (no @jit kernels, "
+        "no tuning/backend imports, no arch predicates — see docs/dev/accelerators.md): "
+        f"{violations}"
+    )
+
+
+def test_vendor_kernels_are_pure_gpu_compute() -> None:
+    """Keep vendor kernels/ 100% pure GPU compute (no torch, device_context, tuning, or arch)."""
+    offenders: dict[str, list[str]] = {}
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
         if "kernels" not in rel.parts[:-1] or not any(
             part in ("_nvidia", "_amd") for part in rel.parts[:-1]
         ):
             continue
-        hits = _shared_arch_predicate_hits(path.read_text(encoding="utf-8"), rel.as_posix())
-        if hits:
-            offenders[rel.as_posix()] = hits
+        issues = _vendor_kernel_purity_violations(
+            path.read_text(encoding="utf-8"),
+            _resolve_src_import_targets(path),
+            rel.as_posix(),
+        )
+        if issues:
+            offenders[rel.as_posix()] = issues
 
     assert not offenders, (
-        "Vendor kernels/ packages must not branch on hardware-arch predicates; select kernel "
-        f"variants and knobs in tuning/ + backend.py instead: {offenders}"
+        "Vendor kernels/ packages must stay pure GPU compute (zero torch, zero device_context, "
+        "zero tuning/backend/launch imports, zero arch predicates — see docs/dev/accelerators.md): "
+        f"{offenders}"
     )
+
+
+def test_migrated_vendor_inits_are_docstring_only() -> None:
+    """Ensure migrated vendor __init__.py roots stay docstring-only (no imports or __getattr__)."""
+    offenders: dict[str, list[str]] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        if (
+            rel.name != "__init__.py"
+            or len(rel.parts) < 2
+            or rel.parts[-2] not in ("_nvidia", "_amd")
+            or not (path.parent / "backend.py").is_file()
+        ):
+            continue
+        issues = _vendor_init_docstring_only_violations(
+            path.read_text(encoding="utf-8"), rel.as_posix()
+        )
+        if issues:
+            offenders[rel.as_posix()] = issues
+
+    assert not offenders, (
+        "Migrated vendor __init__.py roots must be docstring-only so callers use plain direct "
+        f"submodule imports and tuning stays Triton-free: {offenders}"
+    )
+
+
+def test_all_tuning_tables_satisfy_invariants() -> None:
+    """Auto-discover every vendor tuning module and validate every JSON-backed GPU table."""
+    tuning_io = importlib.import_module("piper_kernels._tuning_io")
+    tuning_modules: list[str] = []
+    for path in sorted(_iter_python_files(_SRC_ROOT)):
+        rel = path.relative_to(_SRC_ROOT)
+        if rel.name == "tuning.py" and len(rel.parts) >= 2 and rel.parts[-2] in ("_nvidia", "_amd"):
+            tuning_modules.append("piper_kernels." + ".".join((*rel.parts[:-1], "tuning")))
+        elif rel.name == "__init__.py" and rel.parent.name == "tuning":
+            tuning_modules.append("piper_kernels." + ".".join(rel.parent.parts))
+    assert tuning_modules, "Expected at least one modern vendor tuning.py under src/piper_kernels/"
+
+    for mod_name in tuning_modules:
+        mod = importlib.import_module(mod_name)
+        data_path = getattr(mod, "TUNING_DATA_PATH", None)
+        arch_tunings = getattr(mod, "ARCH_TUNINGS", None)
+        validator = getattr(mod, "validate_tuning", None)
+        assert isinstance(data_path, Path), f"{mod_name} must export a Path TUNING_DATA_PATH"
+        assert data_path.exists(), f"{mod_name}.TUNING_DATA_PATH does not exist: {data_path}"
+        assert isinstance(arch_tunings, typing.Mapping), (
+            f"{mod_name} must export an ARCH_TUNINGS mapping"
+        )
+        assert arch_tunings, f"{mod_name}.ARCH_TUNINGS must not be empty"
+        assert callable(validator), f"{mod_name} must export a callable validate_tuning(arch)"
+
+        raw_tables = tuning_io.read_raw_tuning_tables(data_path)
+        assert set(arch_tunings) == set(raw_tables), (
+            f"{mod_name}.ARCH_TUNINGS keys {sorted(arch_tunings)} must match JSON entries "
+            f"{sorted(raw_tables)} in {data_path}"
+        )
+        for arch_name, table in arch_tunings.items():
+            validator(table, arch=arch_name)
 
 
 def _find_broken_piper_imports(path: Path) -> list[str]:

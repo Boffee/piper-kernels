@@ -4,27 +4,35 @@ Examples:
     PYTHONPATH=src python -m scripts.autotune --list
     HIP_VISIBLE_DEVICES=0 PYTHONPATH=src python -m scripts.autotune \
         trellis_kv.tail --require-zero-spill
-    HIP_VISIBLE_DEVICES=0 PYTHONPATH=src python -m scripts.autotune trellis_kv --write
+    PYTHONPATH=src python -m scripts.autotune trellis_kv --write --json artifacts/tune.json
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from collections.abc import Sequence
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
+from ._io import to_json_data
 from .engine import (
     TournamentConfig,
     discover_plugins,
     format_report,
+    make_provenance,
+    report_to_dict,
     select_stages,
     tune_stage_grid,
-    update_python_tuple,
+    write_json_run,
+    write_stage_rules,
 )
 
 
@@ -48,7 +56,7 @@ def _print_list() -> None:
         compat = (
             "" if backend is None else (" [compatible]" if backend in s.backends else " [other]")
         )
-        dest = f" -> {s.table}" if (s.table and s.target_file) else " (report)"
+        dest = f" -> {s.stage}.rules" if s.is_writable else " (report)"
         sys.stdout.write(f"  {s.stage_id:<26s} ({','.join(s.backends)}){dest}{compat}\n")
         if s.description:
             sys.stdout.write(f"      {s.description}\n")
@@ -60,10 +68,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("selectors", nargs="*", help="Op or stage names (e.g. trellis_kv.tail).")
     parser.add_argument("--list", action="store_true", help="List registered stages and exit.")
     parser.add_argument("--all", action="store_true", help="Tune all compatible stages.")
-    parser.add_argument("--write", action="store_true", help="Patch GPU tuning .py table in place.")
-    parser.add_argument("--no-format", action="store_true", help="Skip ruff format after --write.")
+    parser.add_argument("--write", action="store_true", help="Update tuning JSON table in place.")
     parser.add_argument(
         "--require-zero-spill", action="store_true", help="Drop spilling candidates."
+    )
+    parser.add_argument(
+        "--json",
+        type=Path,
+        default=None,
+        help="Optional path to save a provenance-tagged JSON summary of this run.",
     )
     args = parser.parse_args(argv)
     if args.list:
@@ -88,25 +101,39 @@ def main(argv: Sequence[str] | None = None) -> None:
         f"write={args.write})\n\n"
     )
     t0 = time.perf_counter()
+    prov = make_provenance(gpu_name=gpu_name, target=target)
+    json_stages: list[dict[str, Any]] = []
     with torch.inference_mode():
         for reg in stages:
             report = tune_stage_grid(reg.build(dev, target), opts)
             sys.stdout.write(format_report(report) + "\n")
-            if reg.format_rules is not None:
-                lines = reg.format_rules(report)
-                sys.stdout.write(f"\n{reg.table or 'RULES'}:\n")
-                sys.stdout.writelines(f"    {line},\n" for line in lines)
-                if args.write and reg.table and reg.target_file is not None:
-                    dest = reg.target_file(target)
-                    changed = update_python_tuple(
-                        dest, reg.table, lines, format_with_ruff=not args.no_format
-                    )
+            rules: tuple[Any, ...] | None = None
+            tag_types = getattr(reg.tuning, "TAG_TYPES", MappingProxyType({}))
+            if reg.build_rules is not None:
+                rules = reg.build_rules(report)
+                sys.stdout.write(f"\n{reg.stage or 'rules'}:\n")
+                for rule in rules:
+                    sys.stdout.write(f"    {json.dumps(to_json_data(rule, tag_types=tag_types))}\n")
+                if args.write and reg.is_writable:
+                    dest, changed = write_stage_rules(reg, target, rules, provenance=prov)
                     sys.stdout.write(
-                        f"[{'UPDATED' if changed else 'UNCHANGED'}] {dest}::{reg.table}\n"
+                        f"[{'UPDATED' if changed else 'UNCHANGED'}] {dest}::{reg.stage}\n"
                     )
             elif args.write:
                 sys.stdout.write(f"[SKIP WRITE] {reg.stage_id} emits a report only.\n")
+            json_stages.append(
+                report_to_dict(report, stage_id=reg.stage_id, rules=rules, tag_types=tag_types)
+            )
             sys.stdout.write("\n")
+    if args.json is not None:
+        write_json_run(
+            args.json,
+            target=target,
+            gpu_name=gpu_name,
+            opts=opts,
+            stages=json_stages,
+        )
+        sys.stdout.write(f"[WROTE JSON] {args.json}\n")
     sys.stdout.write(f"TOTAL: {time.perf_counter() - t0:.1f}s\n")
 
 
