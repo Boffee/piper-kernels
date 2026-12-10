@@ -2061,8 +2061,12 @@ def test_trellis_uniform_cat_copy_and_empty_shapes_cpu() -> None:
         atol=0,
     )
 
-    # copy_ from variable-row with identical byte total clears uniform flag so export stays exact.
+    # copy_ enforces storage layout match before mutating (protecting detached/dtype aliases)
+    # and copies same-rate uniform storage cleanly without touching row_offsets.
     dst = u_a.to(copy=True)
+    alias = dst.detach()
+    dtype_view = dst.to(dtype=torch.float16)
+    orig_deq = dst.dequantize()
     var_widths = torch.tensor([24, 40, 24, 40, 24, 40, 24, 40], dtype=torch.int32)
     var_offsets = torch.zeros(9, dtype=torch.int32)
     var_offsets[1:] = var_widths.cumsum(0)
@@ -2077,9 +2081,17 @@ def test_trellis_uniform_cat_copy_and_empty_shapes_cpu() -> None:
     )
     assert var_same_bytes.shape == dst.shape
     assert var_same_bytes.bitstreams.shape == dst.bitstreams.shape
-    dst.copy_(var_same_bytes)
-    assert "row_offsets" in dst.as_storage()[0]
-    torch.testing.assert_close(dst.dequantize(), var_same_bytes.dequantize(), rtol=0, atol=0)
+    with pytest.raises(ValueError, match="storage tensors do not match"):
+        dst.copy_(var_same_bytes)
+    with pytest.raises(ValueError, match="storage tensors do not match"):
+        var_same_bytes.copy_(dst)
+    for wrapper in (dst, alias, dtype_view):
+        assert "row_offsets" not in wrapper.as_storage()[0]
+    torch.testing.assert_close(alias.dequantize(), orig_deq, rtol=0, atol=0)
+    u_a2, _ = _make_uniform_trellis_2d(rows=8, blocks_per_row=2, bytes_per_block=32, seed=204)
+    dst.copy_(u_a2)
+    assert "row_offsets" not in alias.as_storage()[0]
+    torch.testing.assert_close(alias.dequantize(), u_a2.dequantize(), rtol=0, atol=0)
 
     # Empty out=0 and in=0 round-trips.
     empty_rows, _ = _make_uniform_trellis_2d(rows=0, blocks_per_row=2, bytes_per_block=32)
@@ -2162,6 +2174,10 @@ def test_trellis_uniform_3d_contiguous_and_strided_slab_cpu(
     swapped_deq = strided.dequantize()
     torch.testing.assert_close(swapped_deq[0], ref_deq[2], rtol=0, atol=0)
     torch.testing.assert_close(swapped_deq[2], ref_deq[0], rtol=0, atol=0)
+
+    # Uniform 3-D copy_ between contiguous and strided slab restores original values cleanly.
+    strided.copy_(contig)
+    torch.testing.assert_close(strided.dequantize(), ref_deq, rtol=0, atol=0)
 
     # Meta and empty 3-D uniform round-trips.
     meta_views = {k: torch.empty_like(v, device="meta") for k, v in c_tensors.items()}

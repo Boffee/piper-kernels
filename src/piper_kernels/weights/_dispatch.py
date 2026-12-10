@@ -474,7 +474,6 @@ def _copy_dispatch(
         src_val = src_tensors[name]
         if dst_val is not src_val:
             dst_val.copy_(src_val, non_blocking=non_blocking)
-    dst_weight._on_copied_from(src_weight)
     return cast(torch.Tensor, dst_weight)
 
 
@@ -1001,11 +1000,7 @@ class QuantizedWeight(torch.Tensor):
     def _copy_storage_tensors(self, operation: str) -> dict[str, torch.Tensor]:
         require_untransposed(self, operation)
         self._validate_storage_for_export()
-        names, _ = self.__tensor_flatten__()
-        return {name: getattr(self, name) for name in names}
-
-    def _on_copied_from(self, src: QuantizedWeight) -> None:
-        del src
+        return self._export_storage_tensors()
 
     def _transpose(self) -> Self:
         raise NotImplementedError

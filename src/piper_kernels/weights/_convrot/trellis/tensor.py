@@ -58,25 +58,6 @@ _SUPPORTED_LOGICAL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _INT32_MAX = (1 << 31) - 1
 
 
-def _validate_bitstream_ptr_alignment(bitstreams: torch.Tensor, *, prefix: str) -> None:
-    if bitstreams.storage_offset() % 4 != 0:
-        raise ValueError(
-            f"{prefix} bitstreams storage offset must be 4-byte aligned, "
-            f"got {bitstreams.storage_offset()}"
-        )
-    if (
-        bitstreams.device.type != "meta"
-        and not torch.compiler.is_compiling()
-        and not isinstance(bitstreams, FakeTensor)
-        and detect_fake_mode() is None
-        and bitstreams.numel() > 0
-        and bitstreams.data_ptr() % 4 != 0
-    ):
-        raise ValueError(
-            f"{prefix} bitstreams data pointer must be 4-byte aligned, got {bitstreams.data_ptr()}"
-        )
-
-
 def _resolve_block_size(
     block_size: int | None,
     blocks_per_row: int,
@@ -96,7 +77,22 @@ def validate_bitstream_alignment(bitstreams: torch.Tensor, *, prefix: str) -> No
         raise ValueError(
             f"{prefix} bitstreams byte length must be a multiple of 4, got {bitstreams.shape[0]}"
         )
-    _validate_bitstream_ptr_alignment(bitstreams, prefix=prefix)
+    if bitstreams.storage_offset() % 4 != 0:
+        raise ValueError(
+            f"{prefix} bitstreams storage offset must be 4-byte aligned, "
+            f"got {bitstreams.storage_offset()}"
+        )
+    if (
+        bitstreams.device.type != "meta"
+        and not torch.compiler.is_compiling()
+        and not isinstance(bitstreams, FakeTensor)
+        and detect_fake_mode() is None
+        and bitstreams.numel() > 0
+        and bitstreams.data_ptr() % 4 != 0
+    ):
+        raise ValueError(
+            f"{prefix} bitstreams data pointer must be 4-byte aligned, got {bitstreams.data_ptr()}"
+        )
 
 
 def _derive_uniform_bytes_per_block(
@@ -107,6 +103,7 @@ def _derive_uniform_bytes_per_block(
     *,
     prefix: str,
 ) -> int:
+    resolved = validate_block_size(block_size)
     if blocks_per_row == 0:
         if row_bytes != 0:
             raise ValueError(
@@ -120,7 +117,7 @@ def _derive_uniform_bytes_per_block(
             f"blocks_per_row ({blocks_per_row})"
         )
     bytes_per_block = row_bytes // blocks_per_row
-    TrellisLayout.from_storage(block_size, bytes_per_block)
+    TrellisLayout.from_storage(resolved, bytes_per_block)
     if rows * bytes_per_block > _INT32_MAX:
         raise ValueError(
             f"{prefix} uniform row_offsets exceed int32 range ({rows} * {bytes_per_block})"
@@ -138,10 +135,14 @@ def _materialize_uniform_row_offsets(
     if like.device.type == "meta" or isinstance(like, FakeTensor):
         shape = (rows + 1,) if num_slots is None else (num_slots, rows + 1)
         return like.new_empty(shape, dtype=torch.int32)
-    base = torch.arange(rows + 1, dtype=torch.int32, device=like.device) * bytes_per_block
-    if num_slots is None:
-        return base
-    return base.unsqueeze(0).expand(num_slots, -1).contiguous()
+    base = (
+        torch.zeros((rows + 1,), dtype=torch.int32, device=like.device)
+        if bytes_per_block == 0
+        else torch.arange(
+            0, rows * bytes_per_block + 1, bytes_per_block, dtype=torch.int32, device=like.device
+        )
+    )
+    return base if num_slots is None else base.unsqueeze(0).expand(num_slots, -1).contiguous()
 
 
 def _materialize_uniform_slot_offsets(
@@ -154,147 +155,8 @@ def _materialize_uniform_slot_offsets(
         return like.new_empty((num_slots,), dtype=torch.int64)
     if num_slots == 0 or slot_stride == 0:
         return torch.zeros((num_slots,), dtype=torch.int64, device=like.device)
-    return torch.arange(num_slots, dtype=torch.int64, device=like.device) * slot_stride
-
-
-def _validate_uniform_common(
-    tensors: tuple[torch.Tensor, ...],
-    block_size: int,
-    group_size: int,
-    dtype: torch.dtype,
-    *,
-    prefix: str,
-) -> int:
-    validate_group_size(group_size)
-    resolved_block_size = validate_block_size(block_size)
-    if dtype not in _SUPPORTED_LOGICAL_DTYPES:
-        raise ValueError(
-            f"ConvRot Trellis logical dtype must be float16, bfloat16, or float32, got {dtype}"
-        )
-    if any(tensor.layout is not torch.strided for tensor in tensors):
-        raise ValueError(f"{prefix} weight storage must use strided layout")
-    if not torch.compiler.is_compiling() and any(
-        tensor.is_neg() or tensor.is_conj() for tensor in tensors
-    ):
-        raise ValueError(f"{prefix} weight storage must not use negated or conjugated views")
-    device = tensors[0].device
-    if any(tensor.device != device for tensor in tensors[1:]):
-        raise ValueError(
-            f"{prefix} weight tensors must share a device, "
-            f"got {tuple(tensor.device for tensor in tensors)}"
-        )
-    return resolved_block_size
-
-
-def _validate_and_unpack_uniform_2d(
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    block_size: int,
-    group_size: int,
-    dtype: torch.dtype,
-    *,
-    act_per_tensor_scale: torch.Tensor | None,
-    require_contiguous: bool,
-    allow_1d_scale: bool,
-) -> tuple[int, int, int, torch.Tensor, torch.Tensor, torch.Tensor]:
-    prefix = "ConvRot Trellis"
-    tensors = (bitstreams, block_scales, scale)
-    resolved_block_size = _validate_uniform_common(
-        tensors, block_size, group_size, dtype, prefix=prefix
-    )
-    if block_scales.dtype is not torch.uint8 or block_scales.ndim != 2:
-        raise ValueError(
-            f"{prefix} block_scales must be a 2-D uint8 tensor "
-            f"[out, blocks], got {block_scales.dtype} {tuple(block_scales.shape)}"
-        )
-    rows, blocks_per_row = block_scales.shape
-    if bitstreams.dtype is not torch.uint8 or bitstreams.ndim != 2 or bitstreams.shape[0] != rows:
-        raise ValueError(
-            f"{prefix} uniform bitstreams without row_offsets must be a 2-D uint8 tensor "
-            f"[{rows}, row_bytes] (pass row_offsets for 1-D variable-row bitstreams), "
-            f"got {bitstreams.dtype} {tuple(bitstreams.shape)}"
-        )
-    expected_shapes = ((rows,), (rows, 1)) if allow_1d_scale else ((rows, 1),)
-    if tuple(scale.shape) not in expected_shapes:
-        shape_desc = f"({rows},) or ({rows}, 1)" if allow_1d_scale else f"{(rows, 1)}"
-        raise ValueError(f"{prefix} scale must have shape {shape_desc}, got {tuple(scale.shape)}")
-    if scale.dtype is not torch.float32:
-        raise ValueError(f"{prefix} scale must be float32, got {scale.dtype}")
-    validate_activation_scale(act_per_tensor_scale, bitstreams.device, prefix=prefix)
-    if require_contiguous and any(not tensor.is_contiguous() for tensor in tensors):
-        raise ValueError(
-            f"{prefix} storage tensors must be contiguous; "
-            "use from_quantized to canonicalize storage"
-        )
-    row_bytes = int(bitstreams.shape[1])
-    bytes_per_block = _derive_uniform_bytes_per_block(
-        resolved_block_size, rows, blocks_per_row, row_bytes, prefix=prefix
-    )
-    in_features = blocks_per_row * resolved_block_size
-    if in_features % group_size:
-        raise ValueError(
-            f"{prefix} in_features {in_features} is not divisible by group size {group_size}"
-        )
-    canonical_bs = bitstreams if bitstreams.is_contiguous() else bitstreams.contiguous()
-    _validate_bitstream_ptr_alignment(canonical_bs, prefix=prefix)
-    flat_bs = canonical_bs.reshape(-1)
-    row_offsets = _materialize_uniform_row_offsets(rows, bytes_per_block, like=flat_bs)
-    canonical_scale = scale if scale.ndim == 2 else scale.view(rows, 1)
-    return rows, in_features, bytes_per_block, flat_bs, canonical_scale, row_offsets
-
-
-def _validate_uniform_3d_tensors(
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    block_size: int,
-    group_size: int,
-    dtype: torch.dtype,
-    *,
-    act_per_tensor_scale: torch.Tensor | None,
-    require_contiguous: bool,
-) -> tuple[int, int, int, int, int]:
-    prefix = "ConvRot Trellis 3-D"
-    if act_per_tensor_scale is not None:
-        raise ValueError(f"{prefix} weights do not support act_per_tensor_scale")
-    tensors = (bitstreams, block_scales, scale)
-    resolved_block_size = _validate_uniform_common(
-        tensors, block_size, group_size, dtype, prefix=prefix
-    )
-    if block_scales.dtype is not torch.uint8 or block_scales.ndim != 3:
-        raise ValueError(
-            f"{prefix} block_scales must be a 3-D uint8 tensor "
-            f"[num_slots, out, blocks], got {block_scales.dtype} {tuple(block_scales.shape)}"
-        )
-    num_slots, rows, blocks_per_row = block_scales.shape
-    if (
-        bitstreams.dtype is not torch.uint8
-        or bitstreams.ndim != 3
-        or bitstreams.shape[0] != num_slots
-        or bitstreams.shape[1] != rows
-    ):
-        raise ValueError(
-            f"{prefix} uniform bitstreams without row_offsets must be a 3-D uint8 tensor "
-            f"[{(num_slots, rows)}, row_bytes] (pass row_offsets and slot_offsets for 1-D "
-            f"variable-row bitstreams), got {bitstreams.dtype} {tuple(bitstreams.shape)}"
-        )
-    if scale.dtype is not torch.float32 or tuple(scale.shape) != (num_slots, rows, 1):
-        raise ValueError(
-            f"{prefix} scale must be float32 with shape {(num_slots, rows, 1)}, "
-            f"got {scale.dtype} {tuple(scale.shape)}"
-        )
-    if require_contiguous and not all(is_slot_contiguous(tensor) for tensor in tensors):
-        raise ValueError(
-            f"{prefix} per-slot tensors must be contiguous within each slot; "
-            "use from_quantized to canonicalize storage"
-        )
-    return (
-        resolved_block_size,
-        int(num_slots),
-        int(rows),
-        int(blocks_per_row),
-        int(bitstreams.shape[2]),
+    return torch.arange(
+        0, num_slots * slot_stride, slot_stride, dtype=torch.int64, device=like.device
     )
 
 
@@ -304,85 +166,86 @@ def _unpack_uniform_3d_bitstreams(
     num_slots: int,
     slot_bytes: int,
     block_size: int,
-) -> tuple[torch.Tensor, torch.Tensor, int | None]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     prefix = "ConvRot Trellis 3-D"
-    canonical_bs = bitstreams if is_slot_contiguous(bitstreams) else bitstreams.contiguous()
-    _validate_bitstream_ptr_alignment(canonical_bs, prefix=prefix)
     if num_slots == 0 or slot_bytes == 0:
-        flat_bs = canonical_bs.reshape(-1)
-        slot_offsets = _materialize_uniform_slot_offsets(num_slots, 0, like=flat_bs)
-        return flat_bs, slot_offsets, None
+        flat_bs = bitstreams.reshape(-1)
+        return flat_bs, _materialize_uniform_slot_offsets(num_slots, 0, like=flat_bs)
     slot_align = 8 if block_size == 256 else 4
-    if canonical_bs.is_contiguous():
+    if bitstreams.is_contiguous():
         slot_stride = slot_bytes
-        flat_bs = canonical_bs.reshape(-1)
-        uniform_slot_stride: int | None = None
+        flat_bs = bitstreams.reshape(-1)
     else:
-        slot_stride = int(canonical_bs.stride(0))
-        arena_bytes = (num_slots - 1) * slot_stride + slot_bytes
-        if arena_bytes % 4 != 0:
-            raise ValueError(
-                f"{prefix} bitstreams byte length must be a multiple of 4, got {arena_bytes}"
-            )
-        flat_bs = torch.as_strided(canonical_bs, (arena_bytes,), (1,))
-        uniform_slot_stride = slot_stride
+        slot_stride = int(bitstreams.stride(0))
+        flat_bs = torch.as_strided(bitstreams, ((num_slots - 1) * slot_stride + slot_bytes,), (1,))
     if num_slots > 1 and slot_stride % slot_align != 0:
         raise ValueError(
             f"{prefix} uniform slot byte stride ({slot_stride}) for block size "
             f"{block_size} must be a multiple of {slot_align}"
         )
-    slot_offsets = _materialize_uniform_slot_offsets(num_slots, slot_stride, like=flat_bs)
-    return flat_bs, slot_offsets, uniform_slot_stride
+    return flat_bs, _materialize_uniform_slot_offsets(num_slots, slot_stride, like=flat_bs)
 
 
-def _validate_and_unpack_uniform_3d(
+def _unpack_uniform_bitstreams(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
-    scale: torch.Tensor,
     block_size: int,
-    group_size: int,
-    dtype: torch.dtype,
     *,
-    act_per_tensor_scale: torch.Tensor | None,
+    is_stacked: bool,
     require_contiguous: bool,
-) -> tuple[int, int, int, int, int | None, torch.Tensor, torch.Tensor, torch.Tensor]:
-    resolved_block_size, num_slots, rows, blocks_per_row, row_bytes = _validate_uniform_3d_tensors(
-        bitstreams,
-        block_scales,
-        scale,
-        block_size,
-        group_size,
-        dtype,
-        act_per_tensor_scale=act_per_tensor_scale,
-        require_contiguous=require_contiguous,
+) -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Validate uniform N-D bitstreams and materialize 1-D bitstreams + derived offsets."""
+    prefix = "ConvRot Trellis 3-D" if is_stacked else "ConvRot Trellis"
+    ndim = 3 if is_stacked else 2
+    if bitstreams.layout is not torch.strided:
+        raise ValueError(f"{prefix} weight storage must use strided layout")
+    if block_scales.dtype is not torch.uint8 or block_scales.ndim != ndim:
+        shape_hint = "[num_slots, out, blocks]" if is_stacked else "[out, blocks]"
+        raise ValueError(
+            f"{prefix} block_scales must be a {ndim}-D uint8 tensor {shape_hint}, "
+            f"got {block_scales.dtype} {tuple(block_scales.shape)}"
+        )
+    leading = block_scales.shape[:-1]
+    if (
+        bitstreams.dtype is not torch.uint8
+        or bitstreams.ndim != ndim
+        or bitstreams.shape[:-1] != leading
+    ):
+        var_hint = "row_offsets and slot_offsets" if is_stacked else "row_offsets"
+        lead_desc = f"{tuple(leading)}" if is_stacked else f"{leading[0]}"
+        raise ValueError(
+            f"{prefix} uniform bitstreams without row_offsets must be a {ndim}-D uint8 tensor "
+            f"[{lead_desc}, row_bytes] (pass {var_hint} for 1-D variable-row bitstreams), "
+            f"got {bitstreams.dtype} {tuple(bitstreams.shape)}"
+        )
+    is_canon = is_slot_contiguous(bitstreams) if is_stacked else bitstreams.is_contiguous()
+    if require_contiguous and not is_canon:
+        msg = (
+            f"{prefix} per-slot tensors must be contiguous within each slot; "
+            if is_stacked
+            else f"{prefix} storage tensors must be contiguous; "
+        )
+        raise ValueError(f"{msg}use from_quantized to canonicalize storage")
+    rows, blocks_per_row, row_bytes = (
+        int(leading[-1]),
+        int(block_scales.shape[-1]),
+        int(bitstreams.shape[-1]),
     )
     bytes_per_block = _derive_uniform_bytes_per_block(
-        resolved_block_size, rows, blocks_per_row, row_bytes, prefix="ConvRot Trellis 3-D"
+        block_size, rows, blocks_per_row, row_bytes, prefix=prefix
     )
-    in_features = blocks_per_row * resolved_block_size
-    if in_features % group_size:
-        raise ValueError(
-            f"ConvRot Trellis in_features {in_features} is not divisible by group size {group_size}"
+    canonical_bs = bitstreams if is_canon else bitstreams.contiguous()
+    num_slots = int(leading[0]) if is_stacked else None
+    if num_slots is None:
+        flat_bs, slot_offsets = canonical_bs.reshape(-1), None
+    else:
+        flat_bs, slot_offsets = _unpack_uniform_3d_bitstreams(
+            canonical_bs, num_slots=num_slots, slot_bytes=rows * row_bytes, block_size=block_size
         )
-    flat_bs, slot_offsets, uniform_slot_stride = _unpack_uniform_3d_bitstreams(
-        bitstreams,
-        num_slots=num_slots,
-        slot_bytes=rows * row_bytes,
-        block_size=resolved_block_size,
-    )
     row_offsets = _materialize_uniform_row_offsets(
         rows, bytes_per_block, like=flat_bs, num_slots=num_slots
     )
-    return (
-        num_slots,
-        rows,
-        in_features,
-        bytes_per_block,
-        uniform_slot_stride,
-        flat_bs,
-        row_offsets,
-        slot_offsets,
-    )
+    return bytes_per_block, flat_bs, row_offsets, slot_offsets
 
 
 def validate_trellis_tensors(
@@ -653,6 +516,11 @@ def validate_stacked_storage(
     return num_slots, rows, in_features
 
 
+def _canonicalize_storage_tensor(tensor: torch.Tensor, *, stacked_slot: bool) -> torch.Tensor:
+    ok = is_slot_contiguous(tensor) if stacked_slot else tensor.is_contiguous()
+    return tensor if ok else tensor.contiguous()
+
+
 def _resolve_trellis_init(
     bitstreams: torch.Tensor,
     block_scales: torch.Tensor,
@@ -663,82 +531,35 @@ def _resolve_trellis_init(
     row_offsets: torch.Tensor | None,
     act_per_tensor_scale: torch.Tensor | None,
     slot_offsets: torch.Tensor | None,
-    transposed: bool,
+    *,
+    require_contiguous: bool = True,
 ) -> tuple[
-    tuple[int, ...],
+    int | None,
     int,
+    int,
+    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor | None,
     int | None,
-    int | None,
 ]:
-    if type(transposed) is not bool:
-        raise TypeError("ConvRot Trellis transposed must be bool")
     is_stacked = block_scales.ndim == 3
-    if is_stacked and transposed:
-        raise NotImplementedError("ConvRot Trellis transpose requires a 2-D weight")
+    uniform_w: int | None = None
     if row_offsets is None:
         if slot_offsets is not None:
             raise ValueError(
                 "ConvRot Trellis uniform weights without row_offsets do not accept slot_offsets"
             )
-        if is_stacked:
-            (
-                num_slots,
-                rows,
-                in_features,
-                uniform_w,
-                uniform_stride,
-                flat_bs,
-                derived_offsets,
-                derived_slot_offsets,
-            ) = _validate_and_unpack_uniform_3d(
-                bitstreams,
-                block_scales,
-                scale,
-                block_size,
-                group_size,
-                dtype,
-                act_per_tensor_scale=act_per_tensor_scale,
-                require_contiguous=True,
-            )
-            return (
-                (num_slots, rows, in_features),
-                in_features,
-                flat_bs,
-                scale,
-                derived_offsets,
-                derived_slot_offsets,
-                uniform_w,
-                uniform_stride,
-            )
-        rows, in_features, uniform_w, flat_bs, canonical_scale, derived_offsets = (
-            _validate_and_unpack_uniform_2d(
-                bitstreams,
-                block_scales,
-                scale,
-                block_size,
-                group_size,
-                dtype,
-                act_per_tensor_scale=act_per_tensor_scale,
-                require_contiguous=True,
-                allow_1d_scale=False,
-            )
-        )
-        logical_shape: tuple[int, ...] = (in_features, rows) if transposed else (rows, in_features)
-        return (
-            logical_shape,
-            in_features,
-            flat_bs,
-            canonical_scale,
-            derived_offsets,
-            None,
-            uniform_w,
-            None,
+        uniform_w, bitstreams, row_offsets, slot_offsets = _unpack_uniform_bitstreams(
+            bitstreams,
+            block_scales,
+            block_size,
+            is_stacked=is_stacked,
+            require_contiguous=require_contiguous,
         )
     if is_stacked:
+        num_slots: int | None
         num_slots, rows, in_features = validate_stacked_storage(
             bitstreams,
             block_scales,
@@ -749,33 +570,41 @@ def _resolve_trellis_init(
             group_size,
             dtype,
             act_per_tensor_scale=act_per_tensor_scale,
-            require_contiguous=True,
+            require_contiguous=require_contiguous,
         )
-        return (
-            (num_slots, rows, in_features),
-            in_features,
+    else:
+        if slot_offsets is not None:
+            raise ValueError("ConvRot Trellis 2-D weights do not accept slot_offsets")
+        num_slots = None
+        rows, in_features = validate_storage(
             bitstreams,
+            block_scales,
             scale,
             row_offsets,
-            slot_offsets,
-            None,
-            None,
+            block_size,
+            group_size,
+            dtype,
+            act_per_tensor_scale=act_per_tensor_scale,
+            require_contiguous=require_contiguous,
         )
-    if slot_offsets is not None:
-        raise ValueError("ConvRot Trellis 2-D weights do not accept slot_offsets")
-    rows, in_features = validate_storage(
+    if not require_contiguous:
+        bitstreams = _canonicalize_storage_tensor(bitstreams, stacked_slot=False)
+        block_scales = _canonicalize_storage_tensor(block_scales, stacked_slot=is_stacked)
+        scale = _canonicalize_storage_tensor(scale, stacked_slot=is_stacked)
+        row_offsets = _canonicalize_storage_tensor(row_offsets, stacked_slot=is_stacked)
+        if slot_offsets is not None:
+            slot_offsets = _canonicalize_storage_tensor(slot_offsets, stacked_slot=False)
+    return (
+        num_slots,
+        rows,
+        in_features,
         bitstreams,
         block_scales,
         scale,
         row_offsets,
-        block_size,
-        group_size,
-        dtype,
-        act_per_tensor_scale=act_per_tensor_scale,
-        require_contiguous=True,
+        slot_offsets,
+        uniform_w,
     )
-    logical_shape = (in_features, rows) if transposed else (rows, in_features)
-    return logical_shape, in_features, bitstreams, scale, row_offsets, None, None, None
 
 
 class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -832,7 +661,6 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
     slot_offsets: torch.Tensor | None = None
     transposed: bool = False
     _uniform_bytes_per_block: int | None = None
-    _uniform_slot_stride: int | None = None
 
     def __new__(
         cls,
@@ -849,21 +677,24 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         *,
         _validate: bool = True,
         _uniform_bytes_per_block: int | None = None,
-        _uniform_slot_stride: int | None = None,
     ) -> ConvRotTrellisTensor:
         is_stacked = block_scales.ndim == 3
         uniform_w = _uniform_bytes_per_block
-        uniform_stride = _uniform_slot_stride
         if _validate:
+            if type(transposed) is not bool:
+                raise TypeError("ConvRot Trellis transposed must be bool")
+            if is_stacked and transposed:
+                raise NotImplementedError("ConvRot Trellis transpose requires a 2-D weight")
             (
-                logical_shape,
+                num_slots,
+                rows,
                 in_features,
                 bitstreams,
+                block_scales,
                 scale,
                 row_offsets,
                 slot_offsets,
                 resolved_uniform_w,
-                resolved_uniform_stride,
             ) = _resolve_trellis_init(
                 bitstreams,
                 block_scales,
@@ -874,11 +705,15 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
                 row_offsets,
                 act_per_tensor_scale,
                 slot_offsets,
-                transposed,
+                require_contiguous=True,
             )
             if resolved_uniform_w is not None:
                 uniform_w = resolved_uniform_w
-                uniform_stride = resolved_uniform_stride
+            logical_shape: tuple[int, ...] = (
+                (num_slots, rows, in_features)
+                if num_slots is not None
+                else ((in_features, rows) if transposed else (rows, in_features))
+            )
         elif is_stacked:
             assert row_offsets is not None
             num_slots, rows, blocks = block_scales.shape
@@ -908,61 +743,41 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         tensor.slot_offsets = slot_offsets
         tensor.transposed = transposed
         tensor._uniform_bytes_per_block = uniform_w
-        tensor._uniform_slot_stride = uniform_stride
         return cast(ConvRotTrellisTensor, tensor)
 
     def _apply_fn_to_data(self, fn: Callable[[torch.Tensor], torch.Tensor]) -> Self:
         result = super()._apply_fn_to_data(fn)
         result._uniform_bytes_per_block = self._uniform_bytes_per_block
-        result._uniform_slot_stride = self._uniform_slot_stride
         return result
 
     def _rebuild_with_logical_dtype(self, dtype: torch.dtype) -> Self:
         result = super()._rebuild_with_logical_dtype(dtype)
         result._uniform_bytes_per_block = self._uniform_bytes_per_block
-        result._uniform_slot_stride = self._uniform_slot_stride
         return result
-
-    def _on_copied_from(self, src: QuantizedWeight) -> None:
-        if (
-            not isinstance(src, ConvRotTrellisTensor)
-            or self._uniform_bytes_per_block != src._uniform_bytes_per_block
-        ):
-            self._uniform_bytes_per_block = None
-            self._uniform_slot_stride = None
 
     def __setstate__(self, state: object) -> None:
         super().__setstate__(state)
         if "_uniform_bytes_per_block" not in self.__dict__:
             self._uniform_bytes_per_block = None
-        if "_uniform_slot_stride" not in self.__dict__:
-            self._uniform_slot_stride = None
 
     def _export_storage_tensors(self) -> dict[str, torch.Tensor]:
         if self._uniform_bytes_per_block is None:
             return super()._export_storage_tensors()
+        leading = tuple(int(d) for d in self.block_scales.shape[:-1])
+        row_bytes = self._uniform_bytes_per_block * int(self.block_scales.shape[-1])
         if self.ndim == 3:
-            num_slots, rows, blocks_per_row = (
-                int(self.block_scales.shape[0]),
-                int(self.block_scales.shape[1]),
-                int(self.block_scales.shape[2]),
-            )
-            row_bytes = self._uniform_bytes_per_block * blocks_per_row
-            if self._uniform_slot_stride is not None and num_slots > 0 and rows * row_bytes > 0:
+            num_slots, rows = leading
+            slot_bytes = rows * row_bytes
+            arena_bytes = int(self.bitstreams.shape[0])
+            if num_slots > 1 and slot_bytes > 0 and arena_bytes > num_slots * slot_bytes:
+                slot_stride = (arena_bytes - slot_bytes) // (num_slots - 1)
                 bs_view = torch.as_strided(
-                    self.bitstreams,
-                    (num_slots, rows, row_bytes),
-                    (self._uniform_slot_stride, row_bytes, 1),
+                    self.bitstreams, (num_slots, rows, row_bytes), (slot_stride, row_bytes, 1)
                 )
             else:
                 bs_view = self.bitstreams.view(num_slots, rows, row_bytes)
         else:
-            rows, blocks_per_row = (
-                int(self.block_scales.shape[0]),
-                int(self.block_scales.shape[1]),
-            )
-            row_bytes = self._uniform_bytes_per_block * blocks_per_row
-            bs_view = self.bitstreams.view(rows, row_bytes)
+            bs_view = self.bitstreams.view(leading[0], row_bytes)
         tensors: dict[str, torch.Tensor] = {
             "bitstreams": bs_view,
             "block_scales": self.block_scales,
@@ -991,7 +806,6 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
             slot_offsets=None,
             transposed=not self.transposed,
             _uniform_bytes_per_block=self._uniform_bytes_per_block,
-            _uniform_slot_stride=self._uniform_slot_stride,
         )
 
     @classmethod
@@ -1025,134 +839,46 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         """
         if scale.layout is not torch.strided:
             raise ValueError("ConvRot Trellis weight storage must use strided layout")
-        if row_offsets is None:
-            if slot_offsets is not None:
-                raise ValueError(
-                    "ConvRot Trellis uniform weights without row_offsets do not accept slot_offsets"
-                )
-            if block_scales.ndim == 3:
-                canonical_scale = scale.unsqueeze(2) if scale.ndim == 2 else scale
-                (
-                    _,
-                    _,
-                    _,
-                    uniform_w,
-                    uniform_stride,
-                    flat_bs,
-                    derived_offsets,
-                    derived_slot_offsets,
-                ) = _validate_and_unpack_uniform_3d(
-                    bitstreams,
-                    block_scales,
-                    canonical_scale,
-                    block_size,
-                    group_size,
-                    logical_dtype,
-                    act_per_tensor_scale=act_per_tensor_scale,
-                    require_contiguous=False,
-                )
-                return cls(
-                    flat_bs,
-                    block_scales if is_slot_contiguous(block_scales) else block_scales.contiguous(),
-                    (
-                        canonical_scale
-                        if is_slot_contiguous(canonical_scale)
-                        else canonical_scale.contiguous()
-                    ),
-                    block_size,
-                    group_size,
-                    logical_dtype,
-                    row_offsets=derived_offsets,
-                    act_per_tensor_scale=None,
-                    slot_offsets=derived_slot_offsets,
-                    _validate=False,
-                    _uniform_bytes_per_block=uniform_w,
-                    _uniform_slot_stride=uniform_stride,
-                )
-            _, _, uniform_w, flat_bs, canonical_scale, derived_offsets = (
-                _validate_and_unpack_uniform_2d(
-                    bitstreams,
-                    block_scales,
-                    scale,
-                    block_size,
-                    group_size,
-                    logical_dtype,
-                    act_per_tensor_scale=act_per_tensor_scale,
-                    require_contiguous=False,
-                    allow_1d_scale=True,
-                )
-            )
-            return cls(
-                flat_bs,
-                block_scales.contiguous(),
-                canonical_scale.contiguous(),
-                block_size,
-                group_size,
-                logical_dtype,
-                row_offsets=derived_offsets,
-                act_per_tensor_scale=act_per_tensor_scale,
-                slot_offsets=None,
-                _validate=False,
-                _uniform_bytes_per_block=uniform_w,
-            )
-        if block_scales.ndim == 3:
-            canonical_scale = scale.unsqueeze(2) if scale.ndim == 2 else scale
-            validate_stacked_storage(
-                bitstreams,
-                block_scales,
-                canonical_scale,
-                row_offsets,
-                slot_offsets,
-                block_size,
-                group_size,
-                logical_dtype,
-                act_per_tensor_scale=act_per_tensor_scale,
-                require_contiguous=False,
-            )
-            assert slot_offsets is not None
-            return cls(
-                bitstreams.contiguous(),
-                block_scales if is_slot_contiguous(block_scales) else block_scales.contiguous(),
-                (
-                    canonical_scale
-                    if is_slot_contiguous(canonical_scale)
-                    else canonical_scale.contiguous()
-                ),
-                block_size,
-                group_size,
-                logical_dtype,
-                row_offsets=(
-                    row_offsets if is_slot_contiguous(row_offsets) else row_offsets.contiguous()
-                ),
-                act_per_tensor_scale=None,
-                slot_offsets=slot_offsets.contiguous(),
-                _validate=False,
-            )
-        if slot_offsets is not None:
-            raise ValueError("ConvRot Trellis 2-D weights do not accept slot_offsets")
-        canonical_scale = scale.view(-1, 1) if scale.ndim == 1 else scale
-        validate_storage(
+        is_stacked = block_scales.ndim == 3
+        canonical_scale = (
+            scale.unsqueeze(2)
+            if is_stacked and scale.ndim == 2
+            else (scale.view(-1, 1) if not is_stacked and scale.ndim == 1 else scale)
+        )
+        (
+            _,
+            _,
+            _,
+            canon_bs,
+            canon_bscales,
+            canon_scale,
+            canon_offsets,
+            canon_slot_offsets,
+            uniform_w,
+        ) = _resolve_trellis_init(
             bitstreams,
             block_scales,
             canonical_scale,
-            row_offsets,
             block_size,
             group_size,
             logical_dtype,
-            act_per_tensor_scale=act_per_tensor_scale,
+            row_offsets,
+            act_per_tensor_scale,
+            slot_offsets,
             require_contiguous=False,
         )
         return cls(
-            bitstreams.contiguous(),
-            block_scales.contiguous(),
-            canonical_scale.contiguous(),
+            canon_bs,
+            canon_bscales,
+            canon_scale,
             block_size,
             group_size,
             logical_dtype,
-            row_offsets=row_offsets.contiguous(),
+            row_offsets=canon_offsets,
             act_per_tensor_scale=act_per_tensor_scale,
-            slot_offsets=None,
+            slot_offsets=canon_slot_offsets,
             _validate=False,
+            _uniform_bytes_per_block=uniform_w,
         )
 
     @classmethod
@@ -1581,31 +1307,22 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         )
         length = end - start
         blocks_per_row = int(self.block_scales.shape[1])
-        if self._uniform_bytes_per_block is not None:
-            row_bytes = self._uniform_bytes_per_block * blocks_per_row
-            slots: dict[str, SlotSpan | None] = {
-                "bitstreams": SlotSpan(start * row_bytes, (length, row_bytes)),
-                "block_scales": SlotSpan(start * blocks_per_row, (length, blocks_per_row)),
-                "scale": SlotSpan(start, (length, 1)),
-            }
-            if self.act_per_tensor_scale is not None:
-                slots["act_per_tensor_scale"] = None
-            return RowSlicePlan(slots=slots, metadata=metadata)
-        offsets_cpu = self._validate_cpu_row_offsets(
-            validated_cpu["row_offsets"], operation="row_slice_plan"
-        )
-        offset, byte_length = row_slice_byte_range(
-            offsets_cpu,
-            blocks_per_row=blocks_per_row,
-            start=start,
-            length=length,
-        )
-        slots = {
-            "bitstreams": SlotSpan(offset, (byte_length,)),
+        slots: dict[str, SlotSpan | None] = {
             "block_scales": SlotSpan(start * blocks_per_row, (length, blocks_per_row)),
             "scale": SlotSpan(start, (length, 1)),
-            "row_offsets": SlotSpan(start, (length + 1,)),
         }
+        if self._uniform_bytes_per_block is not None:
+            row_bytes = self._uniform_bytes_per_block * blocks_per_row
+            slots["bitstreams"] = SlotSpan(start * row_bytes, (length, row_bytes))
+        else:
+            offsets_cpu = self._validate_cpu_row_offsets(
+                validated_cpu["row_offsets"], operation="row_slice_plan"
+            )
+            offset, byte_length = row_slice_byte_range(
+                offsets_cpu, blocks_per_row=blocks_per_row, start=start, length=length
+            )
+            slots["bitstreams"] = SlotSpan(offset, (byte_length,))
+            slots["row_offsets"] = SlotSpan(start, (length + 1,))
         if self.act_per_tensor_scale is not None:
             slots["act_per_tensor_scale"] = None
         return RowSlicePlan(slots=slots, metadata=metadata)
