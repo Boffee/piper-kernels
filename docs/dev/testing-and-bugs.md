@@ -60,4 +60,5 @@ across orthogonal formats and variants instead of cloned test directories.
 | Package docs | Every package `__init__.py` carries an overview docstring |
 | `custom_op` manifest & FX ban | All `custom_op`s listed in `_REGISTERED_CUSTOM_OPS`; zero Inductor FX passes |
 | Runtime safety | Every native Triton/Gluon launch wrapped in `device_context`; no raw `math.isfinite`/`isnan`/`isinf` in `src/` |
+| Import hygiene | No new internal `TYPE_CHECKING` imports in `src/` (external `torch` guards in pure-CPU planners/contracts allowed; zero `TYPE_CHECKING` in `scripts/` & `benchmarks/`); no new inline imports (`# noqa: PLC0415`) in `src/` outside sanctioned `dispatch.py` lazy `._nvidia.backend`/`._amd.backend` doors |
 | Test & script hygiene | No new private-plumbing test imports (exempting `*.reference`, `_triton.targets`, and public vendor `tuning`/`backend` seams), private monkeypatches, `always_compile`, AST tests, or broken `scripts/` imports |
