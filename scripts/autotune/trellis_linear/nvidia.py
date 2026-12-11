@@ -28,7 +28,12 @@ from ..engine import (
     resolve_tuning_arch,
     triton_spills,
 )
-from ._harness import PreparedLinearFixture, fixture_plan_inputs, make_prepared_fixture
+from ._harness import (
+    PreparedLinearFixture,
+    fixture_plan_inputs,
+    make_cached_plan_runner,
+    make_prepared_fixture,
+)
 
 # Representative LLM GEMM projections: square, wide-N gate+up, wide-K down, and bs=128 large.
 _NVIDIA_GEMM_WORKLOADS: tuple[tuple[int, int, int], ...] = (
@@ -52,6 +57,15 @@ _NVIDIA_GEMV_SHAPES: tuple[tuple[int, int, int, int], ...] = tuple(
     )
     for m in (1, 2, 4, 8)
 ) + tuple((128, m, n, 4096) for n in (1024, 4096, 12288) for m in (1, 4, 8))
+
+# Canonical SM counts per arch key for pure-CPU prod_cfg lookup (until PR 3 adds gemv.rules).
+_CANONICAL_NV_SMS: dict[str, int] = {
+    "sm80": 108,
+    "sm86": 84,
+    "sm89": 128,
+    "sm120": 170,
+    "sm121": 48,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +130,7 @@ def _prepare_nv_gemm(
         bs: make_prepared_fixture(
             dev, rows=64, out_features=1024, in_features=2048, block_size=bs, seed=700 + bs
         )
-        for bs in (256, 128)
+        for bs in (256, 128, 64)
     }
 
     def spills(_rows: int, cfg: nv_tuning.NvidiaGemmRegimeConfig) -> int:
@@ -124,11 +138,12 @@ def _prepare_nv_gemm(
         split_ks = (1, 2) if cfg.max_split_k > 1 else (1,)
         for bs, fix in spill_fixtures.items():
             maxnreg = prod.gemm.bs256_maxnreg if bs == 256 else None
+            block_k = 128 if bs in (128, 256) else 64
             for sk in split_ks:
                 spec = nv_launch.NvidiaGemmLaunch(
                     block_m=cfg.block_m,
                     block_n=cfg.block_n,
-                    block_k=128,
+                    block_k=block_k,
                     warps_m=cfg.warps_m,
                     warps_n=cfg.warps_n,
                     split_k=sk,
@@ -150,43 +165,19 @@ def _prepare_nv_gemm(
         return triton_spills(nv_kernels.trellis_gluon_w8a8_kernel, probes)
 
     def runners(rows: int) -> list[Callable[[nv_tuning.NvidiaGemmRegimeConfig], torch.Tensor]]:
-        pairs = [
-            (
-                fix := make_prepared_fixture(
-                    dev,
-                    rows=rows,
-                    out_features=n,
-                    in_features=k,
-                    block_size=bs,
-                    seed=100 + rows + n + k + bs,
-                ),
-                fixture_plan_inputs(target, fix, num_sms=num_sms),
+        out: list[Callable[[nv_tuning.NvidiaGemmRegimeConfig], torch.Tensor]] = []
+        for n, k, bs in _NVIDIA_GEMM_WORKLOADS:
+            fix = make_prepared_fixture(
+                dev,
+                rows=rows,
+                out_features=n,
+                in_features=k,
+                block_size=bs,
+                seed=100 + rows + n + k + bs,
             )
-            for n, k, bs in _NVIDIA_GEMM_WORKLOADS
-        ]
-
-        def _make_run(
-            fix: PreparedLinearFixture, inp: LinearPlanInputs
-        ) -> Callable[[nv_tuning.NvidiaGemmRegimeConfig], torch.Tensor]:
-            def _run(cfg: nv_tuning.NvidiaGemmRegimeConfig) -> torch.Tensor:
-                plan = make_be(cfg).plan_prepared(inp)
-                if plan.kernel is None:
-                    raise RuntimeError(f"NVIDIA GEMM candidate {cfg} did not plan for {inp}")
-                plan.kernel.launch(
-                    fix.input_qdata,
-                    fix.input_scale,
-                    fix.bitstreams,
-                    fix.block_scales,
-                    fix.scale,
-                    fix.row_offsets,
-                    None,
-                    fix.output,
-                )
-                return fix.output
-
-            return _run
-
-        return [_make_run(fix, inp) for fix, inp in pairs]
+            inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
+            out.append(make_cached_plan_runner(make_be, fix, inp, label="NVIDIA GEMM"))
+        return out
 
     return StageHarness(runners=runners, spills=spills)
 
@@ -196,7 +187,7 @@ GEMM = register_stage(
         stage_id="trellis_linear.gemm",
         backends=("cuda",),
         description=(
-            "Tune NVIDIA gemm.rules across M=16..256 and 4 LLM shapes with bs=256/128 ptxas spills."
+            "Tune NVIDIA gemm.rules across M=16..256 and 4 LLM shapes with bs=256/128/64 spills."
         ),
         tuning=nv_tuning,
         rules_field="gemm",
@@ -205,30 +196,22 @@ GEMM = register_stage(
             CandidateFamily(
                 nv_tuning.NvidiaGemmRegimeConfig,
                 axes={
-                    "block_m": lambda _t, m: (
-                        (16,)
-                        if m <= 16
-                        else ((16, 32) if m <= 32 else ((32, 64) if m <= 64 else (64, 128)))
-                    ),
+                    "block_m": (16, 32, 64, 128),
                     "block_n": (32, 64, 128),
                     "warps_m": (1, 2, 4),
                     "warps_n": (2, 4),
-                    "cta_mult": Refine(
-                        (1, 2, 3, 4, 8),
-                        coarse=lambda _t, m, _v: (
-                            8 if m <= 16 else (4 if m <= 32 else (3 if m <= 64 else 1))
-                        ),
-                    ),
-                    "max_split_k": Refine(
-                        (1, 2, 4, 8),
-                        coarse=lambda _t, m, _v: 8 if m <= 16 else (4 if m <= 64 else 2),
-                    ),
+                    "cta_mult": Refine((1, 2, 3, 4, 8), coarse=4),
+                    "max_split_k": Refine((1, 2, 4, 8), coarse=4),
                     "max_part_bytes": Refine(
                         (16 * 1024 * 1024, 32 * 1024 * 1024),
-                        coarse=lambda _t, m, _v: 32 * 1024 * 1024 if m == 64 else 16 * 1024 * 1024,
+                        coarse=16 * 1024 * 1024,
                     ),
                 },
                 where=(
+                    Guard(
+                        "block_m <= rows (avoid zero-padded dummy M-tiles)",
+                        lambda _t, m, c: c.block_m <= m,
+                    ),
                     Guard(
                         "total warps in 4..16 (optimal SMEM/occupancy envelope)",
                         lambda _t, _m, c: 4 <= c.warps_m * c.warps_n <= 16,
@@ -261,25 +244,28 @@ class NvidiaGemvCandidate:
     maxnreg: int | None = None
 
 
-def _canonical_nv_sms(arch: nv_tuning.NvidiaArchTuning) -> int:
-    if arch.use_pdl:
-        return 170 if arch.scratch.tma_large_weight_decoded_bytes is not None else 48
-    if arch.gemv.max_rpw_bs128 == 2:
-        return 128
-    return 108
+def _arch_key_for_table(arch: nv_tuning.NvidiaArchTuning) -> str:
+    for name, table in nv_tuning.ARCH_TUNINGS.items():
+        if table is arch:
+            return name
+    for name, table in nv_tuning.ARCH_TUNINGS.items():
+        if table == arch:
+            return name
+    return "sm120" if arch.use_pdl else "sm80"
 
 
 def _match_nv_gemv_prod(
     arch: nv_tuning.NvidiaArchTuning, shape: tuple[int, int, int, int]
 ) -> NvidiaGemvCandidate:
     bs, rows, n, k = shape
+    arch_key = _arch_key_for_table(arch)
     inp = LinearPlanInputs(
-        target=AcceleratorTarget("cuda", "sm120" if arch.use_pdl else "sm80"),
+        target=AcceleratorTarget("cuda", arch_key),
         rows=rows,
         out_features=n,
         in_features=k,
         block_size=bs,
-        num_sms=_canonical_nv_sms(arch),
+        num_sms=_CANONICAL_NV_SMS.get(arch_key, 108),
     )
     plan = nv_backend.make_backend(arch).plan_prepared(inp)
     if plan.kernel is None or not isinstance(plan.kernel.config, nv_launch.NvidiaGemvLaunch):
@@ -338,7 +324,12 @@ def _prepare_nv_gemv(
     @cache
     def _spill_fixture(bs: int, rows: int) -> PreparedLinearFixture:
         return make_prepared_fixture(
-            dev, rows=rows, out_features=1024, in_features=4096, block_size=bs, seed=900 + bs + rows
+            dev,
+            rows=rows,
+            out_features=1024,
+            in_features=4096,
+            block_size=bs,
+            seed=900 + bs + rows,
         )
 
     def spills(shape: tuple[int, int, int, int], cfg: NvidiaGemvCandidate) -> int:

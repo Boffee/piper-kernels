@@ -12,11 +12,12 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.trellis._amd import kernels as amd_kernels
+from piper_kernels.ops._linear.convrot.trellis._amd import launch as amd_launch
 from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
-from piper_kernels.ops._linear.convrot.trellis.contracts import LinearPlanInputs
 
 from ..engine import (
     CandidateFamily,
+    Guard,
     Refine,
     StageDefinition,
     StageHarness,
@@ -26,15 +27,20 @@ from ..engine import (
     resolve_tuning_arch,
     triton_spills,
 )
-from ._harness import PreparedLinearFixture, fixture_plan_inputs, make_prepared_fixture
+from ._harness import (
+    PreparedLinearFixture,
+    fixture_plan_inputs,
+    make_cached_plan_runner,
+    make_prepared_fixture,
+)
 
-# (rows, div128, is_catchall) mirroring the 14 rule tiers in _amd/tuning.json:
-# - rows <= 384: split by div128 (block_size=256 vs block_size=64)
-# - rows == 512: narrow-N div128=True (N < 4096) vs catch-all (wide-N / div128=False)
-_AMD_GEMM_SHAPES: tuple[tuple[int, bool, bool], ...] = (
-    *((r, div128, False) for r in (16, 32, 64, 128, 256, 384) for div128 in (True, False)),
-    (512, True, False),
-    (512, False, True),
+# (rows, tier) mirroring the 14 rule tiers in _amd/tuning.json:
+# - rows <= 384: "div128" (block_size=128/256) vs "non_div128" (block_size=64)
+# - rows == 512: "div128" (narrow-N < 4096) vs "catchall" (wide-N & non-div128)
+_AMD_GEMM_SHAPES: tuple[tuple[int, str], ...] = (
+    *((r, tier) for r in (16, 32, 64, 128, 256, 384) for tier in ("div128", "non_div128")),
+    (512, "div128"),
+    (512, "catchall"),
 )
 
 # (block_size, out_features, in_features) regimes for the AMD GEMV vs WMMA GEMM max_rows crossover.
@@ -56,18 +62,18 @@ _AMD_GEMV_SHAPES: tuple[tuple[int, int, int], ...] = (
 
 
 def _match_amd_gemm_prod(
-    arch: amd_tuning.AmdArchTuning, shape: tuple[int, bool, bool]
+    arch: amd_tuning.AmdArchTuning, shape: tuple[int, str]
 ) -> amd_tuning.AmdGemmTileConfig:
-    rows, div128, is_catchall = shape
-    block_size = 256 if div128 else 64
-    out_features = 4096 if is_catchall else 2048
+    rows, tier = shape
+    block_size = 256 if tier == "div128" else 64
+    out_features = 4096 if tier == "catchall" else 2048
     return amd_tuning.match_gemm_tile(
         arch, rows=rows, block_size=block_size, out_features=out_features
     )
 
 
 def build_amd_gemm_rules(
-    report: StageReport[tuple[int, bool, bool], amd_tuning.AmdGemmTileConfig],
+    report: StageReport[tuple[int, str], amd_tuning.AmdGemmTileConfig],
 ) -> tuple[amd_tuning.AmdGemmTileRule, ...]:
     """Compress winning AMD WMMA tile configs into minimal ordered ``AmdGemmTileRule`` rows."""
     finite_res = [r for r in report.results if r.shape[0] <= 384]
@@ -76,16 +82,16 @@ def build_amd_gemm_rules(
     finite_rules = [
         amd_tuning.AmdGemmTileRule(
             max_rows=max_finite_m if bound is None else bound,
-            div128=div128,
+            div128=(tier == "div128"),
             cfg=cfg,
         )
-        for div128, bound, cfg in compressed
+        for tier, bound, cfg in compressed
     ]
     finite_rules.sort(key=lambda r: (r.max_rows or 0, not bool(r.div128)))
 
     by_shape = {r.shape: r.winner for r in report.results}
-    catchall_cfg = by_shape.get((512, False, True), report.results[-1].winner)
-    narrow_cfg = by_shape.get((512, True, False))
+    catchall_cfg = by_shape.get((512, "catchall"), report.results[-1].winner)
+    narrow_cfg = by_shape.get((512, "div128"))
     tail_rules: list[amd_tuning.AmdGemmTileRule] = []
     if narrow_cfg is not None and narrow_cfg != catchall_cfg:
         tail_rules.append(
@@ -97,19 +103,19 @@ def build_amd_gemm_rules(
 
 def _validate_amd_gemm_cand(
     target: AcceleratorTarget,
-    shape: tuple[int, bool, bool],
+    shape: tuple[int, str],
     cfg: amd_tuning.AmdGemmTileConfig,
 ) -> None:
     base = amd_tuning.resolve_arch_tuning(target)
     if base is None:
         raise ValueError(f"Unsupported AMD target {target}")
     arch_name = resolve_tuning_arch(amd_tuning, target)
-    rows, div128, is_catchall = shape
-    if is_catchall:
+    rows, tier = shape
+    if tier == "catchall":
         rules = (amd_tuning.AmdGemmTileRule(cfg=cfg),)
     elif rows <= 384:
         rules = (
-            amd_tuning.AmdGemmTileRule(max_rows=rows, div128=div128, cfg=cfg),
+            amd_tuning.AmdGemmTileRule(max_rows=rows, div128=(tier == "div128"), cfg=cfg),
             base.gemm.rules[-1],
         )
     else:
@@ -123,18 +129,17 @@ def _validate_amd_gemm_cand(
     )
 
 
-def _amd_gemm_workloads(shape: tuple[int, bool, bool]) -> tuple[tuple[int, int, int], ...]:
-    _rows, div128, is_catchall = shape
-    if is_catchall:
+def _amd_gemm_workloads(tier: str) -> tuple[tuple[int, int, int], ...]:
+    if tier == "catchall":
         return ((4096, 4096, 256), (4096, 4096, 64), (8192, 4096, 256))
-    if div128:
+    if tier == "div128":
         return ((2048, 4096, 256), (2048, 8192, 256), (2048, 4096, 128))
     return ((4096, 4096, 64), (4096, 8192, 64))
 
 
 def _prepare_amd_gemm(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, bool, bool], amd_tuning.AmdGemmTileConfig]:
+) -> StageHarness[tuple[int, str], amd_tuning.AmdGemmTileConfig]:
     prod = amd_tuning.resolve_arch_tuning(target)
     if prod is None:
         raise ValueError(f"Unsupported AMD target {target}")
@@ -149,88 +154,78 @@ def _prepare_amd_gemm(
             )
         )
 
-    spill_fixtures: dict[bool, PreparedLinearFixture] = {
-        True: make_prepared_fixture(
-            dev, rows=64, out_features=1024, in_features=2048, block_size=256, seed=710
-        ),
-        False: make_prepared_fixture(
-            dev, rows=64, out_features=1024, in_features=2048, block_size=64, seed=711
-        ),
+    spill_fixtures: dict[int, PreparedLinearFixture] = {
+        bs: make_prepared_fixture(
+            dev, rows=64, out_features=1024, in_features=2048, block_size=bs, seed=710 + bs
+        )
+        for bs in (256, 128, 64)
     }
 
-    def spills(shape: tuple[int, bool, bool], cfg: amd_tuning.AmdGemmTileConfig) -> int:
-        div128 = shape[1] and not shape[2]
-        fix = spill_fixtures[div128]
-        inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
-        plan = make_be(cfg).plan_prepared(inp)
-        if plan.kernel is None:
-            raise RuntimeError(f"AMD GEMM candidate {cfg} did not plan for spill probe")
-        kernel_fn = plan.kernel.launch
-        return triton_spills(
-            amd_kernels.trellis_gluon_w8a8_kernel,
-            lambda: kernel_fn(
-                fix.input_qdata,
-                fix.input_scale,
-                fix.bitstreams,
-                fix.block_scales,
-                fix.scale,
-                fix.row_offsets,
-                None,
-                fix.output,
-            ),
+    def spills(shape: tuple[int, str], cfg: amd_tuning.AmdGemmTileConfig) -> int:
+        rows, tier = shape
+        # Probe every block_size + split_k specialization reachable by this rule tier
+        # (including k_chunks=4 bs=256 on catchall and write_raw_int32 split_k=2 when rows<=32).
+        block_sizes = (
+            (256, 64) if tier == "catchall" else ((256, 128) if tier == "div128" else (64,))
         )
+        split_ks = (1, 2) if rows <= prod.gemm.splitk_max_rows else (1,)
+        probes: list[Callable[[], object]] = []
+        for bs in block_sizes:
+            fix = spill_fixtures[bs]
+            for sk in split_ks:
+                spec = amd_launch.AmdGemmLaunch(
+                    block_m=cfg.block_m,
+                    block_n=cfg.block_n,
+                    warps_m=cfg.warps_m,
+                    num_warps=cfg.num_warps,
+                    block_k=cfg.block_k,
+                    split_k=sk,
+                    group_m=0 if sk > 1 else cfg.group_m,
+                    num_stages=cfg.num_stages,
+                    evict_b=cfg.evict_b,
+                )
+                probes.append(
+                    lambda f=fix, s=spec: amd_launch.launch_gemm(
+                        f.input_qdata,
+                        f.input_scale,
+                        f.bitstreams,
+                        f.block_scales,
+                        f.scale,
+                        f.row_offsets,
+                        None,
+                        f.output,
+                        spec=s,
+                    )
+                )
+        return triton_spills(amd_kernels.trellis_gluon_w8a8_kernel, probes)
 
     def runners(
-        shape: tuple[int, bool, bool],
+        shape: tuple[int, str],
     ) -> list[Callable[[amd_tuning.AmdGemmTileConfig], torch.Tensor]]:
-        rows = shape[0]
-        pairs = [
-            (
-                fix := make_prepared_fixture(
-                    dev,
-                    rows=rows,
-                    out_features=n,
-                    in_features=k,
-                    block_size=bs,
-                    seed=200 + rows + n + k + bs,
-                ),
-                fixture_plan_inputs(target, fix, num_sms=num_sms),
+        rows, tier = shape
+        out: list[Callable[[amd_tuning.AmdGemmTileConfig], torch.Tensor]] = []
+        for n, k, bs in _amd_gemm_workloads(tier):
+            fix = make_prepared_fixture(
+                dev,
+                rows=rows,
+                out_features=n,
+                in_features=k,
+                block_size=bs,
+                seed=200 + rows + n + k + bs,
             )
-            for n, k, bs in _amd_gemm_workloads(shape)
-        ]
-
-        def _make_run(
-            fix: PreparedLinearFixture, inp: LinearPlanInputs
-        ) -> Callable[[amd_tuning.AmdGemmTileConfig], torch.Tensor]:
-            def _run(cfg: amd_tuning.AmdGemmTileConfig) -> torch.Tensor:
-                plan = make_be(cfg).plan_prepared(inp)
-                if plan.kernel is None:
-                    raise RuntimeError(f"AMD GEMM candidate {cfg} did not plan for {inp}")
-                plan.kernel.launch(
-                    fix.input_qdata,
-                    fix.input_scale,
-                    fix.bitstreams,
-                    fix.block_scales,
-                    fix.scale,
-                    fix.row_offsets,
-                    None,
-                    fix.output,
-                )
-                return fix.output
-
-            return _run
-
-        return [_make_run(fix, inp) for fix, inp in pairs]
+            inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
+            out.append(make_cached_plan_runner(make_be, fix, inp, label="AMD GEMM"))
+        return out
 
     return StageHarness(runners=runners, spills=spills)
 
 
 GEMM = register_stage(
-    StageDefinition[tuple[int, bool, bool], amd_tuning.AmdGemmTileConfig](
+    StageDefinition[tuple[int, str], amd_tuning.AmdGemmTileConfig](
         stage_id="trellis_linear.gemm",
         backends=("hip",),
         description=(
-            "Tune AMD gemm.rules across M=16..512 and div128/non-div128 regimes with spill checks."
+            "Tune AMD gemm.rules across M=16..512 and div128/non_div128/catchall with spill checks."
         ),
         tuning=amd_tuning,
         rules_field="gemm",
@@ -239,23 +234,7 @@ GEMM = register_stage(
             CandidateFamily(
                 amd_tuning.AmdGemmTileConfig,
                 axes={
-                    "block_m": lambda _t, s: (
-                        (16,)
-                        if s[0] <= 16
-                        else (
-                            (16, 32)
-                            if s[0] <= 32
-                            else (
-                                (32, 64)
-                                if s[0] <= 64
-                                else (
-                                    (64, 128)
-                                    if s[0] <= 128
-                                    else ((128, 256) if s[0] <= 384 else (256, 512))
-                                )
-                            )
-                        )
-                    ),
+                    "block_m": (16, 32, 64, 128, 256, 512),
                     "block_n": (32, 64, 128),
                     ("num_warps", "warps_m"): (
                         (4, 1),
@@ -266,18 +245,22 @@ GEMM = register_stage(
                         (16, 8),
                         (32, 16),
                     ),
-                    "block_k": lambda _t, s: (128,) if (s[1] and not s[2]) else (64,),
-                    "num_stages": lambda _t, s: (1,) if s[2] else (1, 2),
-                    "evict_b": Refine((False, True), coarse=lambda _t, s, _v: s[0] <= 64),
-                    "group_m": Refine(
-                        (0, 4, 8),
-                        coarse=lambda _t, s, _v: 0 if s[0] <= 64 else (4 if s[0] <= 384 else 8),
-                    ),
+                    "block_k": lambda _t, s: (128,) if s[1] == "div128" else (64,),
+                    "num_stages": lambda _t, s: (1,) if s[1] == "catchall" else (1, 2),
+                    "evict_b": Refine((False, True), coarse=False),
+                    "group_m": Refine((0, 4, 8), coarse=0),
                 },
+                where=(
+                    Guard(
+                        "block_m <= rows (avoid zero-padded dummy M-tiles)",
+                        lambda _t, s, c: c.block_m <= s[0],
+                    ),
+                ),
             ),
         ),
         spill_key=lambda s, c: (
-            s[1] and not s[2],
+            s[1],
+            s[0] <= 32,
             c.block_m,
             c.block_n,
             c.warps_m,
@@ -349,43 +332,23 @@ def _prepare_amd_gemv(
         shape: tuple[int, int, int],
     ) -> list[Callable[[amd_tuning.AmdGemvBoundaryConfig], torch.Tensor]]:
         bs, n, k = shape
-        pairs = [
-            (
-                fix := make_prepared_fixture(
-                    dev,
-                    rows=m,
-                    out_features=n,
-                    in_features=k,
-                    block_size=bs,
-                    seed=400 + m + bs + n + k,
-                ),
-                fixture_plan_inputs(target, fix, num_sms=num_sms),
+        out: list[Callable[[amd_tuning.AmdGemvBoundaryConfig], torch.Tensor]] = []
+        for m in (2, 4, 6, 8):
+            fix = make_prepared_fixture(
+                dev,
+                rows=m,
+                out_features=n,
+                in_features=k,
+                block_size=bs,
+                seed=400 + m + bs + n + k,
             )
-            for m in (2, 4, 6, 8)
-        ]
-
-        def _make_run(
-            fix: PreparedLinearFixture, inp: LinearPlanInputs
-        ) -> Callable[[amd_tuning.AmdGemvBoundaryConfig], torch.Tensor]:
-            def _run(cfg: amd_tuning.AmdGemvBoundaryConfig) -> torch.Tensor:
-                plan = make_be(bs, cfg).plan_prepared(inp)
-                if plan.kernel is None:
-                    raise RuntimeError(f"AMD GEMV boundary {cfg} did not plan for {inp}")
-                plan.kernel.launch(
-                    fix.input_qdata,
-                    fix.input_scale,
-                    fix.bitstreams,
-                    fix.block_scales,
-                    fix.scale,
-                    fix.row_offsets,
-                    None,
-                    fix.output,
+            inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
+            out.append(
+                make_cached_plan_runner(
+                    lambda cfg, _bs=bs: make_be(_bs, cfg), fix, inp, label="AMD GEMV"
                 )
-                return fix.output
-
-            return _run
-
-        return [_make_run(fix, inp) for fix, inp in pairs]
+            )
+        return out
 
     return StageHarness(runners=runners)
 

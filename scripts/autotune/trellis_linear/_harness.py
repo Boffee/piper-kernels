@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear.convrot.trellis.contracts import LinearPlanInputs
+from piper_kernels.ops._linear.convrot.trellis.contracts import (
+    LinearPlanInputs,
+    PreparedLaunchFn,
+    TrellisLinearBackend,
+)
 from piper_kernels.weights.trellis import TrellisLayout
 
 
@@ -104,8 +110,41 @@ def fixture_plan_inputs(
     )
 
 
+def make_cached_plan_runner[CfgT](
+    make_be: Callable[[CfgT], TrellisLinearBackend],
+    fix: PreparedLinearFixture,
+    inp: LinearPlanInputs,
+    *,
+    label: str,
+) -> Callable[[CfgT], torch.Tensor]:
+    """Return a runner that caches ``plan_prepared`` outside timed ``do_bench`` loops."""
+
+    @cache
+    def _resolve_launch(cfg: CfgT) -> PreparedLaunchFn:
+        plan = make_be(cfg).plan_prepared(inp)
+        if plan.kernel is None:
+            raise RuntimeError(f"{label} candidate {cfg} did not plan for {inp}")
+        return plan.kernel.launch
+
+    def _run(cfg: CfgT) -> torch.Tensor:
+        _resolve_launch(cfg)(
+            fix.input_qdata,
+            fix.input_scale,
+            fix.bitstreams,
+            fix.block_scales,
+            fix.scale,
+            fix.row_offsets,
+            None,
+            fix.output,
+        )
+        return fix.output
+
+    return _run
+
+
 __all__ = [
     "PreparedLinearFixture",
     "fixture_plan_inputs",
+    "make_cached_plan_runner",
     "make_prepared_fixture",
 ]
