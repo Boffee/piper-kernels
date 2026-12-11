@@ -809,6 +809,9 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
     nv_lin_desc = engine.describe_stage_space(cuda_linear[0], AcceleratorTarget("cuda", "sm120"))
     assert "NvidiaGemmRegimeConfig" in nv_lin_desc
     assert "Production coverage: 5/5" in nv_lin_desc
+    nv_gemv_desc = engine.describe_stage_space(cuda_linear[1], AcceleratorTarget("cuda", "sm120"))
+    assert "NvidiaGemvConfig" in nv_gemv_desc
+    assert "Production coverage: 48/48" in nv_gemv_desc
     amd_lin_desc = engine.describe_stage_space(hip_linear[0], AcceleratorTarget("hip", "gfx1201"))
     assert "AmdGemmTileConfig" in amd_lin_desc
     assert "Production coverage: 14/14" in amd_lin_desc
@@ -824,6 +827,7 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
         ("ops/_linear/convrot/trellis/_amd", "gemv", "report-only"),
         ("ops/_linear/convrot/trellis/_amd", "gemm", "writable"),
         ("ops/_linear/convrot/trellis/_nvidia", "gemm", "writable"),
+        ("ops/_linear/convrot/trellis/_nvidia", "gemv", "writable"),
     ]
 
     # Duplicate registrations and invalid stage attributes fail loudly.
@@ -899,16 +903,17 @@ def test_harness_prod_cfg_override_and_nv_gemv_sm_baseline(
     assert report.results[0].prod_cfg == c_live_prod
     assert report.results[0].winner == c_live_prod
 
-    # NVIDIA GEMV live harness resolves baseline using device_sm_count(dev) (84 vs 170 SMs).
-    probe_shape = (256, 1, 1024, 4096)
-    monkeypatch.setattr(nv_linear_stages, "device_sm_count", lambda _dev: 84)
-    harness_84 = nv_linear_stages.GEMV.prepare(torch.device("cpu"), sm120)
-    assert harness_84.prod_cfg is not None
-    monkeypatch.setattr(nv_linear_stages, "device_sm_count", lambda _dev: 170)
-    harness_170 = nv_linear_stages.GEMV.prepare(torch.device("cpu"), sm120)
-    assert harness_170.prod_cfg is not None
-    assert harness_84.prod_cfg(probe_shape).warps_k == 2
-    assert harness_170.prod_cfg(probe_shape).warps_k == 4
+    # Declarative NVIDIA GEMV rules scale cleanly with live SM count via max_n_per_sm.
+    sm120_arch = nv_linear_stages.nv_tuning.ARCH_TUNINGS["sm120"]
+    cfg_170 = nv_linear_stages.nv_tuning.match_gemv_config(
+        sm120_arch, block_size=256, rows=1, out_features=1024, num_sms=170
+    )
+    cfg_32 = nv_linear_stages.nv_tuning.match_gemv_config(
+        sm120_arch, block_size=256, rows=1, out_features=1024, num_sms=32
+    )
+    assert cfg_170 != cfg_32
+    assert cfg_170.warps_k > 1
+    assert cfg_32.warps_k == 1
 
 
 def test_amd_gemm_spill_probes_cover_specializations(

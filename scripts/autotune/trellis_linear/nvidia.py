@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import cache
 
 import torch
@@ -14,7 +14,6 @@ from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nv_back
 from piper_kernels.ops._linear.convrot.trellis._nvidia import kernels as nv_kernels
 from piper_kernels.ops._linear.convrot.trellis._nvidia import launch as nv_launch
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nv_tuning
-from piper_kernels.ops._linear.convrot.trellis.contracts import LinearPlanInputs
 
 from ..engine import (
     CandidateFamily,
@@ -44,28 +43,15 @@ _NVIDIA_GEMM_WORKLOADS: tuple[tuple[int, int, int], ...] = (
 )
 _NVIDIA_GEMM_SHAPES: tuple[int, ...] = (16, 32, 64, 128, 256)
 
-# Decode GEMV sweep shapes: (block_size, rows, out_features, in_features) covering low/mid/high-N
-# and narrow/wide-K regimes to inform the follow-up declarative gemv.rules table.
-_NVIDIA_GEMV_SHAPES: tuple[tuple[int, int, int, int], ...] = tuple(
-    (256, m, n, k)
-    for n, k in (
-        (1024, 4096),
-        (4096, 4096),
-        (4096, 8192),
-        (12288, 4096),
-        (12288, 8192),
-    )
-    for m in (1, 2, 4, 8)
-) + tuple((128, m, n, 4096) for n in (1024, 4096, 12288) for m in (1, 4, 8))
-
-# Canonical SM counts per arch key for pure-CPU prod_cfg lookup (until PR 3 adds gemv.rules).
-_CANONICAL_NV_SMS: dict[str, int] = {
-    "sm80": 108,
-    "sm86": 84,
-    "sm89": 128,
-    "sm120": 170,
-    "sm121": 48,
-}
+# Decode GEMV rule buckets: (block_size, rows, max_n_per_sm) covering all 3 block sizes,
+# batch regimes 1..8, and tiny/low/mid/high-N output parallelism tiers (None = catch-all).
+_NVIDIA_GEMV_N_PER_SM_TIERS: tuple[int | None, ...] = (2, 8, 32, None)
+_NVIDIA_GEMV_SHAPES: tuple[tuple[int, int, int | None], ...] = tuple(
+    (bs, rows, n_per_sm)
+    for bs in (256, 128, 64)
+    for n_per_sm in _NVIDIA_GEMV_N_PER_SM_TIERS
+    for rows in (1, 2, 4, 8)
+)
 
 
 # ---------------------------------------------------------------------------
@@ -225,202 +211,224 @@ GEMM = register_stage(
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA dp4a W8A8 GEMV (report-only sweep to design clean gemv.rules)
+# NVIDIA dp4a W8A8 GEMV (writable -> gemv.rules)
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
-class NvidiaGemvCandidate:
-    """Candidate leaf knobs for NVIDIA ``dp4a`` W8A8 GEMV exploration."""
-
-    warps_n: int
-    rows_per_warp: int
-    warps_k: int
-    split_k: int
-    maxnreg: int | None = None
-
-
-def _arch_key_for_table(arch: nv_tuning.NvidiaArchTuning) -> str:
-    for name, table in nv_tuning.ARCH_TUNINGS.items():
-        if table is arch:
-            return name
-    for name, table in nv_tuning.ARCH_TUNINGS.items():
-        if table == arch:
-            return name
-    return "sm120" if arch.use_pdl else "sm80"
-
-
-def _resolve_nv_gemv_prod(
-    arch: nv_tuning.NvidiaArchTuning,
-    arch_key: str,
-    num_sms: int,
-    shape: tuple[int, int, int, int],
-) -> NvidiaGemvCandidate:
-    bs, rows, n, k = shape
-    inp = LinearPlanInputs(
-        target=AcceleratorTarget("cuda", arch_key),
-        rows=rows,
-        out_features=n,
-        in_features=k,
-        block_size=bs,
-        num_sms=num_sms,
-    )
-    plan = nv_backend.make_backend(arch).plan_prepared(inp)
-    if plan.kernel is None or not isinstance(plan.kernel.config, nv_launch.NvidiaGemvLaunch):
-        raise RuntimeError(f"Production NVIDIA GEMV failed to plan for {shape}")
-    spec = plan.kernel.config
-    return NvidiaGemvCandidate(
-        warps_n=spec.warps_n,
-        rows_per_warp=spec.rows_per_warp,
-        warps_k=spec.warps_k,
-        split_k=spec.split_k,
-        maxnreg=spec.maxnreg,
-    )
-
-
 def _match_nv_gemv_prod(
-    arch: nv_tuning.NvidiaArchTuning, shape: tuple[int, int, int, int]
-) -> NvidiaGemvCandidate:
-    arch_key = _arch_key_for_table(arch)
-    return _resolve_nv_gemv_prod(arch, arch_key, _CANONICAL_NV_SMS.get(arch_key, 108), shape)
+    arch: nv_tuning.NvidiaArchTuning, shape: tuple[int, int, int | None]
+) -> nv_tuning.NvidiaGemvConfig:
+    bs, rows, n_per_sm = shape
+    return nv_tuning.match_gemv_config(
+        arch,
+        block_size=bs,
+        rows=rows,
+        out_features=10_000 if n_per_sm is None else n_per_sm,
+        num_sms=1,
+    )
+
+
+def build_nvidia_gemv_rules(
+    report: StageReport[tuple[int, int, int | None], nv_tuning.NvidiaGemvConfig],
+) -> tuple[nv_tuning.NvidiaGemvRule, ...]:
+    """Compress winning ``(block_size, rows, max_n_per_sm)`` configs into minimal rules."""
+    compressed = compress_rules(
+        report.results,
+        exact_key=lambda s: (s[0], s[2]),
+        range_key=lambda s: s[1],
+    )
+    by_group: dict[tuple[int, int | None], list[tuple[int | None, nv_tuning.NvidiaGemvConfig]]] = {}
+    for group_key, bound, cfg in compressed:
+        by_group.setdefault(group_key, []).append((bound, cfg))
+
+    ordered_groups = sorted(
+        by_group,
+        key=lambda g: (-g[0], 1 if g[1] is None else 0, 0 if g[1] is None else g[1]),
+    )
+    rules: list[nv_tuning.NvidiaGemvRule] = []
+    for idx, group_key in enumerate(ordered_groups):
+        bs, n_per_sm = group_key
+        entries = by_group[group_key]
+        # Drop an entire finite n_per_sm tier if it matches the next tier's unconditional cfg.
+        if (
+            n_per_sm is not None
+            and len(entries) == 1
+            and entries[0][0] is None
+            and idx + 1 < len(ordered_groups)
+            and ordered_groups[idx + 1][0] == bs
+            and len(by_group[ordered_groups[idx + 1]]) == 1
+            and by_group[ordered_groups[idx + 1]][0] == entries[0]
+        ):
+            continue
+        for bound, cfg in entries:
+            rules.append(
+                nv_tuning.NvidiaGemvRule(
+                    block_size=bs,
+                    max_rows=bound,
+                    max_n_per_sm=n_per_sm,
+                    cfg=cfg,
+                )
+            )
+    if not rules:
+        raise ValueError("build_nvidia_gemv_rules received empty results")
+    # Promote the final rule to the unconditional catch-all required by validate_tuning().
+    rules[-1] = nv_tuning.NvidiaGemvRule(cfg=rules[-1].cfg)
+    return tuple(rules)
 
 
 def _validate_nv_gemv_cand(
-    _target: AcceleratorTarget,
-    shape: tuple[int, int, int, int],
-    cfg: NvidiaGemvCandidate,
+    target: AcceleratorTarget,
+    shape: tuple[int, int, int | None],
+    cfg: nv_tuning.NvidiaGemvConfig,
 ) -> None:
-    bs, _rows, _n, k = shape
-    bpr = k // bs
-    if cfg.warps_n not in (1, 2, 4) or cfg.rows_per_warp not in (1, 2, 4):
-        raise ValueError(f"Invalid GEMV warp/rpw shape {cfg}")
-    if cfg.warps_k not in (1, 2, 4, 8, 16) or cfg.split_k not in (1, 2, 4, 8):
-        raise ValueError(f"Invalid GEMV warps_k/split_k {cfg}")
-    if cfg.warps_k > 1 and (cfg.warps_n != 1 or bpr % cfg.warps_k != 0 or bpr < cfg.warps_k):
-        raise ValueError(f"K-parallel GEMV requires warps_n=1 and bpr%warps_k==0: {cfg}")
-    if cfg.split_k > 1 and (bpr // cfg.warps_k) < cfg.split_k:
-        raise ValueError(f"Split-K GEMV requires at least one K block per split: {cfg}")
-    if cfg.maxnreg is not None and not 32 <= cfg.maxnreg <= 255:
-        raise ValueError(f"Invalid maxnreg={cfg.maxnreg}")
+    base = nv_tuning.resolve_arch_tuning(target)
+    if base is None:
+        raise ValueError(f"Unsupported NVIDIA target {target}")
+    arch_name = resolve_tuning_arch(nv_tuning, target)
+    bs, rows, n_per_sm = shape
+    rule = nv_tuning.NvidiaGemvRule(block_size=bs, max_rows=rows, max_n_per_sm=n_per_sm, cfg=cfg)
+    nv_tuning.validate_tuning(
+        replace(base, gemv=replace(base.gemv, rules=(rule, base.gemv.rules[-1]))),
+        arch=arch_name,
+    )
+
+
+def _nv_gemv_out_features(n_per_sm: int | None, num_sms: int) -> int:
+    if n_per_sm is None:
+        return max(4096, ((72 * num_sms + 512) // 1024) * 1024)
+    target_n = int(0.75 * n_per_sm * num_sms)
+    rounded = max(64, ((target_n + 32) // 64) * 64)
+    return min(rounded, n_per_sm * num_sms)
+
+
+def _nv_gemv_ks(block_size: int, n_per_sm: int | None) -> tuple[int, ...]:
+    if n_per_sm == 2:
+        # Include bpr=256 (k_tiles=16 at warps_k=16) so tiny-N actually exercises Split-K.
+        return (32 * block_size, 256 * block_size)
+    if block_size == 256:
+        return (4096, 8192)
+    if block_size == 128:
+        return (4096, 8192)
+    return (2048, 4096)
 
 
 def _prepare_nv_gemv(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, int, int, int], NvidiaGemvCandidate]:
+) -> StageHarness[tuple[int, int, int | None], nv_tuning.NvidiaGemvConfig]:
     prod = nv_tuning.resolve_arch_tuning(target)
     if prod is None:
         raise ValueError(f"Unsupported NVIDIA target {target}")
-    arch_key = resolve_tuning_arch(nv_tuning, target)
     num_sms = max(1, device_sm_count(dev))
 
-    def _to_launch(rows: int, cfg: NvidiaGemvCandidate) -> nv_launch.NvidiaGemvLaunch:
+    @cache
+    def make_be(cfg: nv_tuning.NvidiaGemvConfig) -> nv_backend.NvidiaBackend:
+        return nv_backend.make_backend(
+            replace(prod, gemv=replace(prod.gemv, rules=(nv_tuning.NvidiaGemvRule(cfg=cfg),)))
+        )
+
+    @cache
+    def _spill_fixture(bs: int, rows: int) -> tuple[PreparedLinearFixture, torch.Tensor]:
+        fix = make_prepared_fixture(
+            dev,
+            rows=rows,
+            out_features=256,
+            in_features=max(4096, 32 * bs),
+            block_size=bs,
+            seed=900 + bs + rows,
+        )
+        bias = torch.zeros(256, device=dev, dtype=torch.bfloat16)
+        return fix, bias
+
+    def spills(shape: tuple[int, int, int | None], cfg: nv_tuning.NvidiaGemvConfig) -> int:
+        bs, rows, _ = shape
+        fix, bias = _spill_fixture(bs, rows)
         num_warps = cfg.warps_k if cfg.warps_k > 1 else cfg.warps_n
-        return nv_launch.NvidiaGemvLaunch(
+        base_spec = nv_launch.NvidiaGemvLaunch(
             block_m=rows,
             block_k=128,
             num_warps=num_warps,
             rows_per_warp=cfg.rows_per_warp,
-            split_k=cfg.split_k,
+            split_k=1,
             warps_k=cfg.warps_k,
             maxnreg=cfg.maxnreg,
             use_pdl=prod.use_pdl,
         )
-
-    @cache
-    def _spill_fixture(bs: int, rows: int) -> PreparedLinearFixture:
-        return make_prepared_fixture(
-            dev,
-            rows=rows,
-            out_features=1024,
-            in_features=4096,
-            block_size=bs,
-            seed=900 + bs + rows,
-        )
-
-    def spills(shape: tuple[int, int, int, int], cfg: NvidiaGemvCandidate) -> int:
-        bs, rows, _, _ = shape
-        fix = _spill_fixture(bs, rows)
-        spec = _to_launch(rows, cfg)
-        return triton_spills(
-            nv_kernels.trellis_dp4a_w8a8_gemv_kernel,
-            lambda: nv_launch.launch_gemv(
-                fix.input_qdata,
-                fix.input_scale,
-                fix.bitstreams,
-                fix.block_scales,
-                fix.scale,
-                fix.row_offsets,
-                None,
-                fix.output,
-                spec=spec,
-            ),
-        )
+        # Probe unbiased (with cfg.maxnreg), biased (maxnreg=None per _gemv_effective_spec),
+        # and split_k=2 when max_split_k > 1 so every compiled GEMV specialization is zero-spill.
+        probe_cases: list[tuple[torch.Tensor | None, nv_launch.NvidiaGemvLaunch]] = [
+            (None, base_spec),
+            (bias, replace(base_spec, maxnreg=None)),
+        ]
+        if cfg.max_split_k > 1:
+            probe_cases.append((None, replace(base_spec, split_k=2)))
+        probes: list[Callable[[], object]] = [
+            lambda f=fix, b=probe_bias, s=spec: nv_launch.launch_gemv(
+                f.input_qdata,
+                f.input_scale,
+                f.bitstreams,
+                f.block_scales,
+                f.scale,
+                f.row_offsets,
+                b,
+                f.output,
+                spec=s,
+            )
+            for probe_bias, spec in probe_cases
+        ]
+        return triton_spills(nv_kernels.trellis_dp4a_w8a8_gemv_kernel, probes)
 
     def runners(
-        shape: tuple[int, int, int, int],
-    ) -> list[Callable[[NvidiaGemvCandidate], torch.Tensor]]:
-        bs, rows, n, k = shape
-        fix = make_prepared_fixture(
-            dev, rows=rows, out_features=n, in_features=k, block_size=bs, seed=300 + bs + rows + n
-        )
-
-        def _run(cfg: NvidiaGemvCandidate) -> torch.Tensor:
-            nv_launch.launch_gemv(
-                fix.input_qdata,
-                fix.input_scale,
-                fix.bitstreams,
-                fix.block_scales,
-                fix.scale,
-                fix.row_offsets,
-                None,
-                fix.output,
-                spec=_to_launch(rows, cfg),
+        shape: tuple[int, int, int | None],
+    ) -> list[Callable[[nv_tuning.NvidiaGemvConfig], torch.Tensor]]:
+        bs, rows, n_per_sm = shape
+        out_features = _nv_gemv_out_features(n_per_sm, num_sms)
+        out: list[Callable[[nv_tuning.NvidiaGemvConfig], torch.Tensor]] = []
+        for k in _nv_gemv_ks(bs, n_per_sm):
+            fix = make_prepared_fixture(
+                dev,
+                rows=rows,
+                out_features=out_features,
+                in_features=k,
+                block_size=bs,
+                seed=300 + bs + rows + out_features + k,
             )
-            return fix.output
+            inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
+            out.append(make_cached_plan_runner(make_be, fix, inp, label="NVIDIA GEMV"))
+        return out
 
-        return [_run]
-
-    return StageHarness(
-        runners=runners,
-        spills=spills,
-        prod_cfg=lambda shape: _resolve_nv_gemv_prod(prod, arch_key, num_sms, shape),
-    )
+    return StageHarness(runners=runners, spills=spills)
 
 
 GEMV = register_stage(
-    StageDefinition(
+    StageDefinition[tuple[int, int, int | None], nv_tuning.NvidiaGemvConfig](
         stage_id="trellis_linear.gemv",
         backends=("cuda",),
         description=(
-            "Sweep NVIDIA dp4a GEMV (warps_n, rpw, warps_k, split_k, maxnreg) with ptxas spills."
+            "Tune NVIDIA gemv.rules across bs=64/128/256, M=1..8, and n_per_sm tiers with spills."
         ),
         tuning=nv_tuning,
-        rules_field=None,
+        rules_field="gemv",
         shapes=_NVIDIA_GEMV_SHAPES,
         space=(
             CandidateFamily(
-                NvidiaGemvCandidate,
-                name="NvidiaGemvCandidate[row_parallel]",
+                nv_tuning.NvidiaGemvConfig,
+                name="NvidiaGemvConfig[row_parallel]",
                 axes={
                     "warps_n": (1, 2, 4),
                     "rows_per_warp": (1, 2, 4),
                     "warps_k": 1,
-                    "split_k": Refine((1, 2, 4), coarse=1),
+                    "max_split_k": (1, 2, 4),
                     "maxnreg": Refine((None, 64, 80, 96), coarse=None),
                 },
             ),
             CandidateFamily(
-                NvidiaGemvCandidate,
-                name="NvidiaGemvCandidate[k_parallel]",
-                when=Guard(
-                    "blocks_per_row must be even for K-parallel warps",
-                    lambda _t, s: (s[3] // s[0]) % 2 == 0,
-                ),
+                nv_tuning.NvidiaGemvConfig,
+                name="NvidiaGemvConfig[k_parallel]",
                 axes={
                     "warps_n": 1,
                     "rows_per_warp": (1, 2, 4),
                     "warps_k": (2, 4, 8, 16),
-                    "split_k": Refine((1, 2, 4), coarse=1),
+                    "max_split_k": (1, 2, 4),
                     "maxnreg": Refine((None, 64, 80, 96), coarse=None),
                 },
             ),
@@ -431,10 +439,11 @@ GEMV = register_stage(
             c.warps_n,
             c.rows_per_warp,
             c.warps_k,
-            c.split_k > 1,
+            c.max_split_k > 1,
             c.maxnreg,
         ),
         prod_cfg=_match_nv_gemv_prod,
+        build_rules=build_nvidia_gemv_rules,
         validate_candidate=_validate_nv_gemv_cand,
         prepare=_prepare_nv_gemv,
     )

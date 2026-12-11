@@ -35,17 +35,16 @@ from .launch import (
 from .tuning import (
     NvidiaArchTuning,
     gemm_max_rows,
+    match_gemv_config,
     resolve_arch_tuning,
 )
 
-# Fixed NVIDIA kernel ABI and scheduling invariants (shared across SM80..SM121).
+# Fixed NVIDIA kernel ABI and mechanical Split-K safety thresholds (shared across SM80..SM121).
 _GEMV_BLOCK_K = 128
-_GEMV_MIN_CTAS_PER_SM = 12
-_GEMV_WARPS_K_MAX_ROWS_PER_SM = 16
-_GEMV_WARPS_K_TARGET_WARPS_PER_SM = 24
-_GEMV_WARPS_N2_MAX_ROWS_PER_SM = 32
-_GEMV_WARPS_N2_WIDE_MIN_BLOCKS = 32
 _GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES = 512 * 1024
+_GEMV_SPLITK_CTA_MULT = 16
+_GEMV_SPLITK_MIN_K_TILES = 16
+_GEMV_SPLITK_MIN_TILES_PER_SPLIT = 4
 _GEMM_MIN_K_PER_SPLIT = 1024
 _GEMM_HIGH_TILE_SPLITK_MIN_WEIGHT_BYTES = 4 * 1024 * 1024
 
@@ -88,116 +87,6 @@ def _scratch_budget(arch: NvidiaArchTuning | None, inp: LinearPlanInputs) -> int
     return TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES
 
 
-def _select_gemv_warps_k(
-    arch: NvidiaArchTuning,
-    num_sms: int,
-    rows: int,
-    *,
-    out_features: int,
-    blocks_per_row: int,
-) -> int:
-    sms = max(1, num_sms)
-    low_n_cap = sms * (_GEMV_WARPS_K_MAX_ROWS_PER_SM if rows <= 4 else _GEMV_MIN_CTAS_PER_SM)
-    if out_features >= low_n_cap:
-        return 1
-    target_warps = sms * (_GEMV_WARPS_K_TARGET_WARPS_PER_SM if rows <= 4 else _GEMV_MIN_CTAS_PER_SM)
-    wk_cap = (
-        16
-        if (out_features < sms and rows <= 4)
-        else (8 if rows <= 4 else arch.gemv.warps_k_cap_large_m)
-    )
-    max_wk = min(wk_cap, blocks_per_row // 2, blocks_per_row & -blocks_per_row)
-    warps_k = 1
-    while warps_k * 2 <= max_wk and out_features * warps_k < target_warps:
-        warps_k *= 2
-    return warps_k
-
-
-def _select_gemv_rpw_and_split_k(
-    num_sms: int,
-    rows: int,
-    *,
-    out_features: int,
-    blocks_per_row: int,
-    block_size: int,
-    max_rpw: int,
-    warps_k: int,
-) -> tuple[int, int]:
-    sms = max(1, num_sms)
-    if warps_k > 1:
-        rows_per_warp = 1
-        n_tiles = out_features * warps_k
-        k_tiles = blocks_per_row // warps_k
-        if n_tiles >= sms * 8 or k_tiles < 16:
-            return 1, 1
-    else:
-        min_ctas = sms * _GEMV_MIN_CTAS_PER_SM
-        if (out_features + max_rpw - 1) // max_rpw >= min_ctas:
-            return max_rpw, 1
-        if max_rpw >= 4 and (out_features + 1) // 2 >= min_ctas:
-            return 2, 1
-        if block_size == 256:
-            rows_per_warp = 1
-            if out_features >= min_ctas:
-                return 1, 1
-        else:
-            rows_per_warp = max_rpw
-        n_tiles = (out_features + rows_per_warp - 1) // rows_per_warp
-        k_tiles = blocks_per_row
-
-    max_sk = min(
-        4 if rows == 1 else 8,
-        max(1, (32 * 1024 * 1024) // max(1, rows * out_features * 4)),
-        max(1, (2**31 - 1) // max(1, rows * out_features)),
-    )
-    if max_sk <= 1:
-        raw_sk = 1
-    elif warps_k > 1 or block_size == 256:
-        very_low_n = warps_k > 1 or n_tiles < sms * 4
-        raw_sk = select_split_k(
-            num_sms,
-            output_tiles=n_tiles,
-            k_tiles=k_tiles,
-            weight_bytes=out_features * blocks_per_row * (block_size // 2),
-            min_weight_bytes=(
-                _GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES
-                if (warps_k > 1 or n_tiles < sms * 2)
-                else TRELLIS_SPLITK_MIN_WEIGHT_BYTES
-            ),
-            max_split_k=max_sk,
-            cta_multiplier=16,
-            min_k_tiles=16 if very_low_n else 32,
-            min_tiles_per_split=4 if very_low_n else 16,
-            round_up=False,
-        )
-    else:
-        raw_sk = select_split_k(
-            num_sms,
-            output_tiles=n_tiles,
-            k_tiles=k_tiles,
-            weight_bytes=out_features * blocks_per_row * (block_size // 2),
-            min_weight_bytes=TRELLIS_SPLITK_MIN_WEIGHT_BYTES,
-            max_split_k=max_sk,
-            cta_multiplier=32,
-            min_k_tiles=8,
-            min_tiles_per_split=2,
-            round_up=False,
-        )
-    split_k = 1 << (max(1, raw_sk).bit_length() - 1)
-    if warps_k == 1 and block_size != 256 and split_k == 1 and n_tiles < sms * 2:
-        rows_per_warp = 1
-    return rows_per_warp, split_k
-
-
-def _max_rpw(arch: NvidiaArchTuning, *, rows: int, block_size: int) -> int:
-    gv = arch.gemv
-    if block_size == 256:
-        return gv.max_rpw_bs256_small_m if rows <= 4 else gv.max_rpw_bs256_large_m
-    if block_size == 128:
-        return gv.max_rpw_bs128
-    return 4 if rows <= 4 else 2
-
-
 def _select_gemv_launch(
     arch: NvidiaArchTuning,
     inp: LinearPlanInputs,
@@ -222,65 +111,56 @@ def _select_gemv_launch(
     ):
         return None
 
-    warps_k = _select_gemv_warps_k(
+    cfg = match_gemv_config(
         arch,
-        inp.num_sms,
-        inp.rows,
-        out_features=inp.out_features,
-        blocks_per_row=blocks_per_row,
-    )
-    sms = max(1, inp.num_sms)
-    if warps_k == 1 and gv.enable_warps_n2_bs256 and inp.block_size == 256:
-        if inp.rows <= 2 and (
-            sms * _GEMV_WARPS_K_MAX_ROWS_PER_SM
-            <= inp.out_features
-            <= sms * _GEMV_WARPS_N2_MAX_ROWS_PER_SM
-        ):
-            return NvidiaGemvLaunch(
-                block_m=inp.rows,
-                block_k=_GEMV_BLOCK_K,
-                num_warps=2,
-                rows_per_warp=1,
-                split_k=1,
-                warps_k=1,
-                maxnreg=gv.warps_n2_maxnreg_m12,
-                use_pdl=arch.use_pdl,
-            )
-        if inp.out_features > sms * _GEMV_WARPS_N2_MAX_ROWS_PER_SM and (
-            (inp.rows <= 2 and blocks_per_row >= _GEMV_WARPS_N2_WIDE_MIN_BLOCKS)
-            or inp.rows in (3, 4)
-        ):
-            return NvidiaGemvLaunch(
-                block_m=inp.rows,
-                block_k=_GEMV_BLOCK_K,
-                num_warps=2,
-                rows_per_warp=2,
-                split_k=1,
-                warps_k=1,
-                maxnreg=gv.warps_n2_maxnreg_m12 if inp.rows <= 2 else gv.warps_n2_maxnreg_m34,
-                use_pdl=arch.use_pdl,
-            )
-
-    rows_per_warp, split_k = _select_gemv_rpw_and_split_k(
-        inp.num_sms,
-        inp.rows,
-        out_features=inp.out_features,
-        blocks_per_row=blocks_per_row,
         block_size=inp.block_size,
-        max_rpw=_max_rpw(arch, rows=inp.rows, block_size=inp.block_size),
-        warps_k=warps_k,
+        rows=inp.rows,
+        out_features=inp.out_features,
+        num_sms=inp.num_sms,
     )
-    maxnreg: int | None = None
-    if inp.block_size == 256:
-        if warps_k > 1:
-            maxnreg = gv.maxnreg_bs256_wk_m1 if inp.rows == 1 else gv.maxnreg_bs256_wk_m2p
-    elif inp.block_size == 128:
-        maxnreg = gv.maxnreg_bs128_small_m if inp.rows <= 4 else gv.maxnreg_bs128_large_m
+    # Mechanically clamp warps_k to the largest power-of-2 divisor of blocks_per_row.
+    warps_k = min(cfg.warps_k, blocks_per_row & -blocks_per_row)
+    num_warps = warps_k if warps_k > 1 else cfg.warps_n
+    # Drop tuned rpw/maxnreg if warps_k had to clamp down from the certified rule config
+    # (avoids register spills on reduced warps_k lowerings and recovers CTA parallelism).
+    clamped_wk = warps_k != cfg.warps_k
+    rows_per_warp = 1 if clamped_wk else cfg.rows_per_warp
+    maxnreg = None if clamped_wk else cfg.maxnreg
+
+    block_n = (1 if warps_k > 1 else cfg.warps_n) * rows_per_warp
+    n_tiles = (inp.out_features + block_n - 1) // block_n
+    k_tiles = blocks_per_row // warps_k
+    max_sk_safe = min(
+        cfg.max_split_k,
+        max(1, (32 * 1024 * 1024) // max(1, inp.rows * inp.out_features * 4)),
+        max(1, (2**31 - 1) // max(1, inp.rows * inp.out_features)),
+    )
+    if max_sk_safe <= 1:
+        split_k = 1
+    else:
+        sms = max(1, inp.num_sms)
+        raw_sk = select_split_k(
+            sms,
+            output_tiles=n_tiles,
+            k_tiles=k_tiles,
+            weight_bytes=inp.out_features * blocks_per_row * (inp.block_size // 2),
+            min_weight_bytes=(
+                _GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES
+                if (warps_k > 1 or n_tiles < sms * 2)
+                else TRELLIS_SPLITK_MIN_WEIGHT_BYTES
+            ),
+            max_split_k=max_sk_safe,
+            cta_multiplier=_GEMV_SPLITK_CTA_MULT,
+            min_k_tiles=_GEMV_SPLITK_MIN_K_TILES,
+            min_tiles_per_split=_GEMV_SPLITK_MIN_TILES_PER_SPLIT,
+            round_up=False,
+        )
+        split_k = 1 << (max(1, raw_sk).bit_length() - 1)
 
     return NvidiaGemvLaunch(
         block_m=inp.rows,
         block_k=_GEMV_BLOCK_K,
-        num_warps=warps_k,
+        num_warps=num_warps,
         rows_per_warp=rows_per_warp,
         split_k=split_k,
         warps_k=warps_k,
@@ -398,17 +278,9 @@ def _gemv_effective_spec(spec: NvidiaGemvLaunch, *, has_bias: bool) -> NvidiaGem
     return _with_maxnreg(spec, spec.maxnreg if (spec.split_k > 1 or not has_bias) else None)
 
 
-def _multi_gemv_effective_spec(
-    arch: NvidiaArchTuning,
-    spec: NvidiaGemvLaunch,
-    *,
-    block_size: int,
-    bias_mask: int,
-) -> NvidiaGemvLaunch:
-    uncap = bias_mask != 0 or (
-        arch.gemv.uncap_multi_bs128_m1 and block_size == 128 and spec.block_m == 1
-    )
-    return _with_maxnreg(spec, None if uncap else spec.maxnreg)
+def _multi_gemv_effective_spec(spec: NvidiaGemvLaunch) -> NvidiaGemvLaunch:
+    # Multi-projection GEMV carries 2-4x pointer sets; drop single-projection maxnreg caps.
+    return _with_maxnreg(spec, None)
 
 
 class NvidiaBackend:
@@ -460,9 +332,7 @@ class NvidiaBackend:
         gemv = _select_gemv_launch(arch, inp)
         if gemv is None or gemv.split_k != 1 or not _gemv_aligned(inp, gemv):
             return None
-        spec = _multi_gemv_effective_spec(
-            arch, gemv, block_size=inp.block_size, bias_mask=inp.bias_mask
-        )
+        spec = _multi_gemv_effective_spec(gemv)
         return KernelPlan("gemv_multi", partial(launch_gemv_multi, spec=spec), spec)
 
     def plan_compile_candidates(self, inp: LinearPlanInputs) -> tuple[CompileCandidate, ...]:
@@ -474,9 +344,7 @@ class NvidiaBackend:
         if inp.num_projs > 1:
             gemv = _select_gemv_launch(arch, inp)
             if gemv is not None and gemv.split_k == 1:
-                spec = _multi_gemv_effective_spec(
-                    arch, gemv, block_size=inp.block_size, bias_mask=inp.bias_mask
-                )
+                spec = _multi_gemv_effective_spec(gemv)
                 candidates.append(
                     CompileCandidate(
                         "gemv_multi",
