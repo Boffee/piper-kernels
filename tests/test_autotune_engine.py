@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 import triton
+import triton.language as tl
 from triton import knobs
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.targets import RDNA4_INT8_ACCUMULATOR_SEED, AcceleratorTarget
@@ -1058,3 +1062,49 @@ def test_stage_coarse_anchor_only_false_screens_all_runners(
     )
     assert report.results[0].winner == cfg_a
     assert {0, 1}.issubset(set(seen_runners))
+
+
+@triton.jit
+def _noop_ast_probe_kernel(x_ptr, block: tl.constexpr):
+    offs = tl.arange(0, block)
+    tl.store(x_ptr + offs, tl.load(x_ptr + offs))
+
+
+def test_precompile_capture_intercepts_triton_compile_ast_source(tmp_path: Path) -> None:
+    """Verify PrecompilePool._capture intercepts triton.compile(ASTSource) and reuses sidecars."""
+    gpu_target = GPUTarget("cuda", 89, 32)
+    sig = {"x_ptr": "*fp32"}
+    consts = {"block": 32}
+    attrs = {(0,): [["tt.divisibility", 16]]}
+    opts = {"num_warps": 1, "num_stages": 1}
+
+    def _compile_probe() -> object:
+        return triton.compile(
+            ASTSource(_noop_ast_probe_kernel, sig, consts, attrs),
+            target=gpu_target,
+            options=opts,
+        )
+
+    with knobs.cache.scope():
+        knobs.cache.dir = str(tmp_path)
+        pool = _precompile.PrecompilePool(max_workers=2)
+        results: list[object] = []
+        jobs = pool._capture(
+            [lambda: results.append(_compile_probe()), lambda: results.append(_compile_probe())],
+            skip_errors=(),
+        )
+        assert results == [None, None]
+        assert len(jobs) == 1
+        assert jobs[0].qualname == "_noop_ast_probe_kernel"
+        assert jobs[0].signature == sig
+
+        if sys.platform == "linux":
+            # Compiling through _compile_one writes both the Triton cache entry and CUDA sidecar
+            # with the exact same cache hash so subsequent captures skip it.
+            assert _precompile._compile_one(jobs[0]) is True
+            assert _precompile.read_cuda_spill_stores(jobs[0].cache_hash) == 0
+            assert pool._capture([_compile_probe], skip_errors=()) == []
+            compiled = _compile_probe()
+            assert compiled is not None
+            assert getattr(compiled, "hash", None) == jobs[0].cache_hash
+            assert engine.compiled_spills(compiled) == 0

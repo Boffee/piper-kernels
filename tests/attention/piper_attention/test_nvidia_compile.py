@@ -497,7 +497,7 @@ def test_trellis_kv_nvidia_viterbi_small_n_tiers_zero_spills(
         total_pairs=total_pairs,
         num_sms=170,
     )
-    expected_pairs = 4 if (architecture == 120 and bpw == 5 and total_pairs == 4096) else 1
+    expected_pairs = 4 if (architecture in (89, 120) and bpw == 5 and total_pairs == 4096) else 1
     assert enc.pairs == expected_pairs
     compiled, spills = _compile_trellis_encoder_nvidia(
         architecture,

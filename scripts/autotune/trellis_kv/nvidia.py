@@ -166,6 +166,7 @@ def _prepare_tail(
     prod = nv_tuning.resolve_arch_tuning(target)
     return prepare_tail_stage(
         dev,
+        target,
         make_be=cache(
             lambda d, cfg: nv_backend.make_backend(
                 replace(prod, tail=replace(prod.tail, fused_max_cap=0, rules=(Rule(d=d, cfg=cfg),)))
@@ -199,7 +200,7 @@ TAIL = register_stage(
                 ),
             ),
         ),
-        spill_key=lambda s, c: (s[0], c),
+        spill_key=lambda s, c: (s[0], s[1] <= 64, c),
         prod_cfg=lambda arch, s: nv_tuning.match_rule(arch.tail.rules, head_dim=s[0], m=s[1]),
         prepare=_prepare_tail,
     )
