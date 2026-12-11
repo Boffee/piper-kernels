@@ -127,6 +127,55 @@ def _single_w8a8_signature(
     }
 
 
+def _gemv_constexprs(
+    spec: NvidiaGemvLaunch, *, block_size: int, has_bias: bool
+) -> dict[str, object]:
+    is_splitk = spec.split_k > 1
+    return {
+        "block_m": spec.block_m,
+        "block_k": spec.block_k,
+        "block_size": block_size,
+        "rows_per_warp": spec.rows_per_warp,
+        "num_warps_cfg": spec.num_warps,
+        "has_bias": (not is_splitk) and has_bias,
+        "is_splitk": is_splitk,
+        "warps_k": spec.warps_k,
+        "pdl_wait": spec.use_pdl,
+    }
+
+
+def _gemv_multi_constexprs(
+    spec: NvidiaGemvLaunch, *, num_projs: int, block_size: int, bias_mask: int
+) -> dict[str, object]:
+    return {
+        "num_projs": num_projs,
+        "block_m": spec.block_m,
+        "block_k": spec.block_k,
+        "block_size": block_size,
+        "rows_per_warp": spec.rows_per_warp,
+        "num_warps_cfg": spec.num_warps,
+        "bias_mask": bias_mask,
+        "warps_k": spec.warps_k,
+        "pdl_wait": spec.use_pdl,
+    }
+
+
+def _gemm_constexprs(
+    spec: NvidiaGemmLaunch, *, block_size: int, has_bias: bool
+) -> dict[str, object]:
+    is_splitk = spec.split_k > 1
+    return {
+        "block_m": spec.block_m,
+        "block_n": spec.block_n,
+        "block_k": spec.block_k,
+        "warps_m": spec.warps_m,
+        "warps_n": spec.warps_n,
+        "block_size": block_size,
+        "has_bias": (not is_splitk) and has_bias,
+        "is_splitk": is_splitk,
+    }
+
+
 def launch_gemv(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
@@ -145,6 +194,9 @@ def launch_gemv(
     is_splitk = spec.split_k > 1
     n_tiles = triton.cdiv(n, spec.block_n)
     grid: tuple[int, ...] = (n_tiles, spec.split_k) if is_splitk else (n_tiles,)
+    constexprs = _gemv_constexprs(
+        spec, block_size=in_features // blocks_per_row, has_bias=bias is not None
+    )
     launch_opts = gluon_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=spec.use_pdl)
 
     with device_context(input_qdata.device):
@@ -167,15 +219,7 @@ def launch_gemv(
             blocks_per_row,
             bitstreams.numel(),
             spec.split_k,
-            block_m=spec.block_m,
-            block_k=spec.block_k,
-            block_size=in_features // blocks_per_row,
-            rows_per_warp=spec.rows_per_warp,
-            num_warps_cfg=spec.num_warps,
-            has_bias=(not is_splitk) and (bias is not None),
-            is_splitk=is_splitk,
-            warps_k=spec.warps_k,
-            pdl_wait=spec.use_pdl,
+            **constexprs,
             **launch_opts,
         )
         if partial is not None:
@@ -202,23 +246,12 @@ def compile_gemv(
     block_size: int,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ ``dp4a`` W8A8 GEMV kernel offline."""
-    is_splitk = spec.split_k > 1
     return _compile_gluon(
         trellis_dp4a_w8a8_gemv_kernel,
         _single_w8a8_signature(
-            "x_u32_ptr", "*u32", "x_scale_ptr", input_dtype, bias_dtype, is_splitk=is_splitk
+            "x_u32_ptr", "*u32", "x_scale_ptr", input_dtype, bias_dtype, is_splitk=spec.split_k > 1
         ),
-        {
-            "block_m": spec.block_m,
-            "block_k": spec.block_k,
-            "block_size": block_size,
-            "rows_per_warp": spec.rows_per_warp,
-            "num_warps_cfg": spec.num_warps,
-            "has_bias": (not is_splitk) and (bias_dtype is not None),
-            "is_splitk": is_splitk,
-            "warps_k": spec.warps_k,
-            "pdl_wait": spec.use_pdl,
-        },
+        _gemv_constexprs(spec, block_size=block_size, has_bias=bias_dtype is not None),
         target=target,
         num_warps=spec.num_warps,
         maxnreg=spec.maxnreg,
@@ -236,6 +269,9 @@ def launch_gemv_multi(
 ) -> None:
     """Launch SM80+ ``dp4a`` W8A8 GEMV across 2..4 aligned siblings."""
     total_tiles = sum(triton.cdiv(n, spec.block_n) for n in slots.ns[: slots.num_projs])
+    constexprs = _gemv_multi_constexprs(
+        spec, num_projs=slots.num_projs, block_size=slots.block_size, bias_mask=slots.bias_mask
+    )
     launch_opts = gluon_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=spec.use_pdl)
     proj_args = [
         arg
@@ -258,15 +294,7 @@ def launch_gemv_multi(
             *proj_args,
             slots.m,
             slots.blocks_per_row,
-            num_projs=slots.num_projs,
-            block_m=spec.block_m,
-            block_k=spec.block_k,
-            block_size=slots.block_size,
-            rows_per_warp=spec.rows_per_warp,
-            num_warps_cfg=spec.num_warps,
-            bias_mask=slots.bias_mask,
-            warps_k=spec.warps_k,
-            pdl_wait=spec.use_pdl,
+            **constexprs,
             **launch_opts,
         )
 
@@ -299,20 +327,13 @@ def compile_gemv_multi(
             }
         )
     sig.update({"m": "i32", "blocks_per_row": "i32"})
+    bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
     return _compile_gluon(
         trellis_dp4a_w8a8_multi_gemv_kernel,
         sig,
-        {
-            "num_projs": num_projs,
-            "block_m": spec.block_m,
-            "block_k": spec.block_k,
-            "block_size": block_size,
-            "rows_per_warp": spec.rows_per_warp,
-            "num_warps_cfg": spec.num_warps,
-            "bias_mask": ((1 << num_projs) - 1) if bias_dtype is not None else 0,
-            "warps_k": spec.warps_k,
-            "pdl_wait": spec.use_pdl,
-        },
+        _gemv_multi_constexprs(
+            spec, num_projs=num_projs, block_size=block_size, bias_mask=bias_mask
+        ),
         target=target,
         num_warps=spec.num_warps,
         maxnreg=spec.maxnreg,
@@ -339,6 +360,9 @@ def launch_gemm(
     tiles = triton.cdiv(m, spec.block_m) * triton.cdiv(n, spec.block_n)
     is_splitk = spec.split_k > 1
     grid: tuple[int, ...] = (spec.split_k, tiles) if is_splitk else (tiles,)
+    constexprs = _gemm_constexprs(
+        spec, block_size=in_features // blocks_per_row, has_bias=bias is not None
+    )
 
     with device_context(input_qdata.device):
         partial = (
@@ -360,14 +384,7 @@ def launch_gemm(
             blocks_per_row,
             bitstreams.numel(),
             spec.split_k,
-            block_m=spec.block_m,
-            block_n=spec.block_n,
-            block_k=spec.block_k,
-            warps_m=spec.warps_m,
-            warps_n=spec.warps_n,
-            block_size=in_features // blocks_per_row,
-            has_bias=(not is_splitk) and (bias is not None),
-            is_splitk=is_splitk,
+            **constexprs,
             **gluon_w8a8_launch_opts(spec.num_warps, spec.maxnreg),
         )
         if partial is not None:
@@ -394,22 +411,12 @@ def compile_gemm(
     block_size: int,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ SMEM W8A8 ``mma_v2`` GEMM kernel offline."""
-    is_splitk = spec.split_k > 1
     return _compile_gluon(
         trellis_gluon_w8a8_kernel,
         _single_w8a8_signature(
-            "a_ptr", "*i8", "a_scale_ptr", input_dtype, bias_dtype, is_splitk=is_splitk
+            "a_ptr", "*i8", "a_scale_ptr", input_dtype, bias_dtype, is_splitk=spec.split_k > 1
         ),
-        {
-            "block_m": spec.block_m,
-            "block_n": spec.block_n,
-            "block_k": spec.block_k,
-            "warps_m": spec.warps_m,
-            "warps_n": spec.warps_n,
-            "block_size": block_size,
-            "has_bias": (not is_splitk) and (bias_dtype is not None),
-            "is_splitk": is_splitk,
-        },
+        _gemm_constexprs(spec, block_size=block_size, has_bias=bias_dtype is not None),
         target=target,
         num_warps=spec.num_warps,
         maxnreg=spec.maxnreg,

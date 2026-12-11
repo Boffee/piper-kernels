@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from triton.compiler import ASTSource
 
 MAX_MULTI_GEMV_PROJS = 4
-SHARED_STAGES: frozenset[str] = frozenset({"gemv", "gemm"})
+SHARED_STAGES: frozenset[str] = frozenset({"gemv", "gemm", "scratch"})
 TRELLIS_GEMV_MAX_SPLITK_ROWS = 8
 TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES = 32 * 1024 * 1024
 TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES = 64 * 1024 * 1024
