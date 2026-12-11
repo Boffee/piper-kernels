@@ -1121,7 +1121,7 @@ def test_convrot_int8_linear_rule_compression() -> None:
         nv_int8_stages.GEMM, AcceleratorTarget("cuda", "sm120")
     )
     assert "NvidiaGemmConfig[gluon_tma]" in nv_int8_desc
-    assert "Production coverage: 36/36" in nv_int8_desc
+    assert "Production coverage: 40/40" in nv_int8_desc
     amd_int8_desc = engine.describe_stage_space(
         amd_int8_stages.GEMM, AcceleratorTarget("hip", "gfx1201")
     )
@@ -1160,6 +1160,36 @@ def test_convrot_int8_linear_rule_compression() -> None:
         nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=16, max_out_features=64, cfg=nv_small),
         nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=None, max_out_features=64, cfg=nv_med),
         nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=16, max_out_features=None, cfg=nv_small),
+        nv_int8_stages.nv_tuning.NvidiaGemmRule(cfg=nv_tma),
+    )
+
+    # Smoothing repairs isolated non-monotonic block_m dips, Gluon wave cliffs, and A->B->A ties.
+    nv_triton_128 = nv_int8_stages.nv_tuning.NvidiaGemmConfig(
+        "triton", 128, 128, 64, 4, 3, 0, True, False
+    )
+    nv_tma_g0 = nv_int8_stages.nv_tuning.NvidiaGemmConfig(
+        "gluon_tma", 128, 256, 64, 8, 3, 0, False, True
+    )
+    noisy_report = engine.StageReport(
+        name="convrot_int8_linear.gemm",
+        results=(
+            engine.ShapeResult((64, 4096), nv_small, 1.0, 0, nv_small, 1.0, 1),
+            engine.ShapeResult((128, 4096), nv_med, 1.0, 0, nv_med, 1.0, 1),
+            engine.ShapeResult((256, 4096), nv_small, 1.0, 0, nv_small, 1.0, 1),
+            engine.ShapeResult((512, 4096), nv_med, 1.0, 0, nv_med, 1.0, 1),
+            engine.ShapeResult((1024, 4096), nv_tma, 1.0, 0, nv_tma, 1.0, 1),
+            engine.ShapeResult((2048, 4096), nv_tma_g0, 1.0, 0, nv_tma_g0, 1.0, 1),
+            engine.ShapeResult((4096, 4096), nv_triton_128, 1.0, 0, nv_triton_128, 1.0, 1),
+            engine.ShapeResult((8192, 4096), nv_tma, 1.0, 0, nv_tma, 1.0, 1),
+        ),
+        prep_s=0.0,
+        coarse_s=0.0,
+        fine_s=0.0,
+    )
+    smoothed = nv_int8_stages.build_nvidia_gemm_rules(noisy_report)
+    assert smoothed == (
+        nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=64, max_out_features=4096, cfg=nv_small),
+        nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=512, max_out_features=4096, cfg=nv_med),
         nv_int8_stages.nv_tuning.NvidiaGemmRule(cfg=nv_tma),
     )
 

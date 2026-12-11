@@ -22,7 +22,6 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
-    compress_rules,
     register_stage,
     resolve_tuning_arch,
     triton_spills,
@@ -32,7 +31,7 @@ from ._harness import PreparedLinearFixture, make_prepared_fixture
 # (rows, max_out_features) 2-D sweep grid:
 # - finite max_out_features tiers cover narrow routers (64), GQA K/V (1024), and hidden (4096)
 # - None catch-all tier covers wide FFN / large-model outputs (8192, 14336)
-_NVIDIA_ROW_TIERS: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
+_NVIDIA_ROW_TIERS: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
 _NVIDIA_OUT_TIERS: tuple[int | None, ...] = (64, 1024, 4096, None)
 _NVIDIA_GEMM_SHAPES: tuple[tuple[int, int | None], ...] = tuple(
     (rows, out_tier) for out_tier in _NVIDIA_OUT_TIERS for rows in _NVIDIA_ROW_TIERS
@@ -58,18 +57,69 @@ def _match_nv_gemm_prod(
     return nv_tuning.match_gemm_config(arch, rows=rows, out_features=probe_n)
 
 
+def _smooth_nvidia_tier(
+    entries: list[tuple[int, nv_tuning.NvidiaGemmConfig]],
+) -> list[tuple[int, nv_tuning.NvidiaGemmConfig]]:
+    """Enforce monotonic ``block_m`` (<=3 tiles) and remove wave-cliff or 1-point flip-flops."""
+    if len(entries) <= 1:
+        return entries
+    rows = [r for r, _ in entries]
+    cfgs = [c for _, c in entries]
+
+    # 1. Once a tier enters a native Gluon pipeline that wins steady-state large-M, keep it
+    #    instead of dipping back to Triton on an intermediate wave-cliff point (which silently
+    #    disables fused Gluon SwiGLU epilogues for that exact prefill length).
+    steady = cfgs[-1]
+    if steady.kernel != "triton":
+        first_steady = next(i for i, c in enumerate(cfgs) if c.kernel == steady.kernel)
+        for i in range(first_steady + 1, len(cfgs) - 1):
+            if cfgs[i].kernel == "triton":
+                cfgs[i] = steady
+
+    # 2. Enforce monotonically non-decreasing block_m as rows grow so sub-us noise ties never
+    #    create non-monotonic tile zigzags (preferring the preceding lower-M neighbor's tile).
+    for i in range(1, len(cfgs)):
+        if cfgs[i].block_m < cfgs[i - 1].block_m:
+            cfgs[i] = cfgs[i - 1]
+
+    # 3. Collapse isolated 1-point A -> B -> A ties (e.g. w=4/2/4 or group_m=16/0/16 noise).
+    for i in range(1, len(cfgs) - 1):
+        if cfgs[i - 1] == cfgs[i + 1] and cfgs[i] != cfgs[i - 1]:
+            cfgs[i] = cfgs[i - 1]
+
+    # 4. Cap distinct block_m tiles per output-width tier at <= 3 to bound compiled kernel cache.
+    while len({c.block_m for c in cfgs}) > 3:
+        distinct = sorted({c.block_m for c in cfgs})
+        interior = distinct[1:-1]
+        drop_bm = min(interior, key=lambda bm: sum(1 for c in cfgs if c.block_m == bm))
+        for i, c in enumerate(cfgs):
+            if c.block_m == drop_bm:
+                cfgs[i] = cfgs[i - 1] if i > 0 else cfgs[i + 1]
+
+    return list(zip(rows, cfgs, strict=True))
+
+
 def build_nvidia_gemm_rules(
     report: StageReport[tuple[int, int | None], nv_tuning.NvidiaGemmConfig],
 ) -> tuple[nv_tuning.NvidiaGemmRule, ...]:
     """Compress 2-D ``(rows, max_out_features)`` winners into minimal first-match rules."""
-    compressed = compress_rules(
-        report.results,
-        exact_key=lambda s: s[1],
-        range_key=lambda s: s[0],
-    )
+    raw_by_tier: dict[int | None, list[tuple[int, nv_tuning.NvidiaGemmConfig]]] = {}
+    for res in report.results:
+        rows, out_tier = res.shape
+        raw_by_tier.setdefault(out_tier, []).append((rows, res.winner))
+
     by_tier: dict[int | None, list[tuple[int | None, nv_tuning.NvidiaGemmConfig]]] = {}
-    for out_tier, max_rows, cfg in compressed:
-        by_tier.setdefault(out_tier, []).append((max_rows, cfg))
+    for out_tier, entries in raw_by_tier.items():
+        smoothed = _smooth_nvidia_tier(sorted(entries, key=lambda item: item[0]))
+        runs: list[tuple[int, nv_tuning.NvidiaGemmConfig]] = []
+        for bound, cfg in smoothed:
+            if runs and runs[-1][1] == cfg:
+                runs[-1] = (bound, cfg)
+            else:
+                runs.append((bound, cfg))
+        by_tier[out_tier] = [
+            (None if idx == len(runs) - 1 else bound, cfg) for idx, (bound, cfg) in enumerate(runs)
+        ]
 
     ordered_tiers = sorted(
         by_tier,
@@ -248,11 +298,23 @@ GEMM = register_stage(
                     "num_warps": (2, 4, 8),
                     "num_stages": Refine((2, 3, 4), coarse=3),
                     "group_m": Refine((0, 8, 16), coarse=0),
-                    ("specialize_m", "explicit_bias_fma"): Refine(
-                        ((False, False), (False, True), (True, False), (True, True)),
-                        coarse=(False, True),
+                    "specialize_m": lambda t, _s: (True,) if t.is_sm12x else (False,),
+                },
+                derive={
+                    "explicit_bias_fma": lambda _t, _s, f: (
+                        bool(f["group_m"]) or not f["specialize_m"]
                     ),
                 },
+                where=(
+                    Guard(
+                        "16-row tiles target SM8x or narrow N<=64 routers",
+                        lambda t, s, c: c.block_m != 16 or (not t.is_sm12x) or s[1] == 64,
+                    ),
+                    Guard(
+                        "L2 tile swizzling (group_m > 0) only applies to large 128-row tiles",
+                        lambda _t, _s, c: c.group_m == 0 or c.block_m >= 128,
+                    ),
+                ),
             ),
             CandidateFamily(
                 nv_tuning.NvidiaGemmConfig,

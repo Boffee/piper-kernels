@@ -195,6 +195,15 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
         ):
             raise ValueError(f"{label}: invalid NvidiaGemmRule bounds {rule}")
         validate_gemm_config(rule.cfg, arch=arch)
+        if (
+            rule.cfg.kernel == "triton"
+            and (rule.cfg.group_m > 0 or not rule.cfg.specialize_m)
+            and not rule.cfg.explicit_bias_fma
+        ):
+            raise ValueError(
+                f"{label}: Triton per-tile-tail rules (group_m > 0 or specialize_m=False) "
+                f"require explicit_bias_fma=True for single-rounding bias parity: {rule.cfg}"
+            )
     last = gm.rules[-1]
     if last.max_rows is not None or last.max_out_features is not None:
         raise ValueError(f"{label}: gemm.rules must end with an unconditional catch-all rule")

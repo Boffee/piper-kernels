@@ -153,7 +153,7 @@ def test_matmul_uses_one_launch_and_only_metadata(monkeypatch, backend, target, 
 
 @pytest.mark.parametrize(
     ("architecture", "rows", "block_m"),
-    [("sm120", None, 128), ("sm120", 1280, 64), ("sm89", None, 128), ("sm86", 256, 64)],
+    [("sm120", None, 128), ("sm120", 512, 64), ("sm89", None, 128), ("sm86", 256, 64)],
 )
 def test_nvidia_planner_needs_no_device_properties_with_explicit_target(
     monkeypatch, architecture, rows, block_m
