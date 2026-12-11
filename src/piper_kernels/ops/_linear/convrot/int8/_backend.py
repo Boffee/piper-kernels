@@ -58,6 +58,50 @@ class PreparationBackend(Protocol):
     ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
+class _PreparationKernels(Protocol):
+    def fused_rotate_quantize_input(  # noqa: PLR0913
+        self,
+        input: torch.Tensor,  # noqa: A002
+        input_qdata: torch.Tensor,
+        row_scales: torch.Tensor,
+        group_size: int,
+        *,
+        activation_fn: str | None = None,
+        input_scale: torch.Tensor | None = None,
+        up_first: bool = False,
+        gate_bound: float | None = None,
+        up_bound: float | None = None,
+        gate_alpha: float | None = None,
+        up_bias: float | None = None,
+        num_warps: int,
+        target: AcceleratorTarget | None = None,
+    ) -> None: ...
+
+    def split_rotate_quantize_input(
+        self,
+        input: torch.Tensor,  # noqa: A002
+        input_qdata: torch.Tensor,
+        row_scales: torch.Tensor,
+        group_size: int,
+        *,
+        activation: ActivationSpec,
+        input_scale: torch.Tensor | None = None,
+        target: AcceleratorTarget | None = None,
+        streaming_min_rows: int = 128,
+    ) -> None: ...
+
+    def quantize_input(
+        self,
+        rotated: torch.Tensor,
+        input_qdata: torch.Tensor,
+        row_scales: torch.Tensor,
+        *,
+        input_scale: torch.Tensor | None = None,
+        num_warps: int,
+        target: AcceleratorTarget | None = None,
+    ) -> None: ...
+
+
 # Non-fused rows wider than this threshold use split-K / streaming-K tiling so
 # large reductions (e.g., K > 16384 on AMD or K > 49152 on NVIDIA) avoid huge
 # whole-row quantization tiles and unbounded FP32 workspaces while keeping
@@ -119,8 +163,14 @@ class LinearBackend:
     Neither operation may write beyond the supplied output views.
     """
 
-    def __init__(self, vendor: Int8VendorBackend) -> None:
+    def __init__(
+        self,
+        vendor: Int8VendorBackend,
+        *,
+        prep_kernels: _PreparationKernels = _convrot_int8_triton,
+    ) -> None:
         self.vendor = vendor
+        self._prep_kernels = prep_kernels
 
     def default_execution_plan(
         self,
@@ -203,7 +253,7 @@ class LinearBackend:
         if m == 0:
             return result
         if execution_plan.fuse_rotation_quantization:
-            self.vendor.fused_rotate_quantize_input(
+            self._prep_kernels.fused_rotate_quantize_input(
                 input_2d,
                 input_qdata,
                 row_scales,
@@ -219,7 +269,7 @@ class LinearBackend:
                 target=target,
             )
         elif in_features > _SPLIT_K_PREPARATION_MIN_WIDTH:
-            _convrot_int8_triton.split_rotate_quantize_input(
+            self._prep_kernels.split_rotate_quantize_input(
                 input_2d,
                 input_qdata,
                 row_scales,
@@ -244,7 +294,7 @@ class LinearBackend:
                 group_size,
                 num_warps=execution_plan.rotation_num_warps,
             )
-            self.vendor.quantize_input(
+            self._prep_kernels.quantize_input(
                 rotated,
                 input_qdata,
                 row_scales,
@@ -713,6 +763,8 @@ class LinearBackend:
         target = AcceleratorTarget.from_device(input_qdata.device) if target is None else target
         plan = self.default_execution_plan(weight_qdata, target=target, rows=m)
         output = residual_add.output.view(-1, n)[row_offset : row_offset + m]
+        if not m or not n:
+            return output.view(*leading_shape, n)
         if self.vendor.try_launch_prepared_residual(
             ResidualOperands(
                 input_qdata=input_qdata.reshape(m, k),

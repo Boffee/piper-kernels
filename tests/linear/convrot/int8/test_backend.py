@@ -404,17 +404,17 @@ def test_backend_owns_plans_and_forwards_preparation_and_projection_buffers(
     output = torch.empty(rows, 2 * columns + 4)[:, 2:-2]
     fake_vendor = SimpleNamespace(
         select_execution_plan=backend.vendor.select_execution_plan,
-        fused_rotate_quantize_input=Mock(),
         launch_prepared_linear=Mock(),
     )
-    implementation = _backend.LinearBackend(fake_vendor)  # type: ignore[arg-type]
+    fake_prep = SimpleNamespace(fused_rotate_quantize_input=Mock())
+    implementation = _backend.LinearBackend(fake_vendor, prep_kernels=fake_prep)  # type: ignore[arg-type]
 
     input_scale = torch.tensor(0.02) if static else None
     assert (
         implementation.prepare_input(value, 16, "swiglu", input_scale, out=prepared, target=target)
         is prepared
     )
-    prep_call = fake_vendor.fused_rotate_quantize_input.call_args
+    prep_call = fake_prep.fused_rotate_quantize_input.call_args
     assert [t.data_ptr() for t in prep_call.args[:3]] == [
         value.data_ptr(),
         prepared[0].data_ptr(),
@@ -663,7 +663,7 @@ def test_shared_fused_launcher_rejects_unsupported_target_before_mutating(target
     value = torch.empty(2, 512)
     qdata, scale = torch.full((2, 512), 99, dtype=torch.int8), torch.full((2,), -99.0)
     with pytest.raises(ValueError, match="preparation has no optimized policy"):
-        nvidia.vendor.fused_rotate_quantize_input(
+        nvidia._prep_kernels.fused_rotate_quantize_input(
             value, qdata, scale, 16, num_warps=4, target=target
         )
     assert (qdata == 99).all()
@@ -822,11 +822,13 @@ def test_validated_operations_launch_gpu_kernels(operation):
 def test_backend_rejects_noncontiguous_3d_out_and_skips_empty_preparation() -> None:
     fake_vendor = SimpleNamespace(
         select_execution_plan=nvidia.vendor.select_execution_plan,
-        fused_rotate_quantize_input=Mock(),
-        quantize_input=Mock(),
         launch_prepared_linear=Mock(),
     )
-    implementation = _backend.LinearBackend(fake_vendor)  # type: ignore[arg-type]
+    fake_prep = SimpleNamespace(
+        fused_rotate_quantize_input=Mock(),
+        quantize_input=Mock(),
+    )
+    implementation = _backend.LinearBackend(fake_vendor, prep_kernels=fake_prep)  # type: ignore[arg-type]
     target = AcceleratorTarget("cuda", "sm120")
     weight = torch.empty(8, 32, dtype=torch.int8)
     plan = implementation.default_execution_plan(weight, target=target, rows=6)
@@ -874,7 +876,7 @@ def test_backend_rejects_noncontiguous_3d_out_and_skips_empty_preparation() -> N
                 target=target,
                 out=bad_prep,
             )
-    fake_vendor.fused_rotate_quantize_input.assert_not_called()
+    fake_prep.fused_rotate_quantize_input.assert_not_called()
 
     empty_q, empty_s = implementation.prepare_input_with_plan(
         torch.empty(0, 32),
@@ -899,5 +901,5 @@ def test_backend_rejects_noncontiguous_3d_out_and_skips_empty_preparation() -> N
         )
         is provided
     )
-    fake_vendor.fused_rotate_quantize_input.assert_not_called()
-    fake_vendor.quantize_input.assert_not_called()
+    fake_prep.fused_rotate_quantize_input.assert_not_called()
+    fake_prep.quantize_input.assert_not_called()

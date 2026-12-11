@@ -13,10 +13,6 @@ import triton
 from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton._nvidia_gluon_int8 import build_matrix_descriptor
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights._convrot.int8.triton import (
-    fused_rotate_quantize_input,
-    quantize_input,
-)
 
 from ..contracts import (
     GemmOperands,
@@ -26,7 +22,6 @@ from ..contracts import (
     SwigluOperands,
 )
 from ..triton import (
-    dynamic_m_int8_matmul_kernel,
     int8_residual_matmul_kernel,
     launch_int8_matmul,
 )
@@ -494,9 +489,7 @@ def launch_dp4a_multi_gemv(operands: MultiGemmOperands) -> None:
 __all__ = [
     "NvidiaGemmLaunch",
     "dp4a_operands_aligned",
-    "dynamic_m_int8_matmul_kernel",
     "dynamic_m_int8_residual_matmul_kernel",
-    "fused_rotate_quantize_input",
     "int8_residual_matmul_kernel",
     "launch_dp4a_gemv",
     "launch_dp4a_multi_gemv",
@@ -509,5 +502,4 @@ __all__ = [
     "launch_triton_matmul",
     "launch_triton_residual_matmul",
     "operands_aligned",
-    "quantize_input",
 ]

@@ -70,7 +70,7 @@ def test_shared_plan_rejects_invalid_launch_dimensions(value):
 def test_supported_nvidia_targets_keep_the_existing_schedule(architecture, in_features):
     target = AcceleratorTarget("cuda", architecture)
 
-    assert nvidia_policy.select_execution_plan(
+    assert nvidia_policy.BACKEND.select_execution_plan(
         target, in_features=in_features
     ) == nvidia_policy.baseline_execution_plan(in_features=in_features)
 
@@ -89,7 +89,7 @@ def test_supported_nvidia_targets_keep_the_existing_schedule(architecture, in_fe
 )
 def test_execution_planning_rejects_unsupported_targets(target):
     with pytest.raises(ValueError, match="no optimized policy"):
-        nvidia_policy.select_execution_plan(target, in_features=512)
+        nvidia_policy.BACKEND.select_execution_plan(target, in_features=512)
 
 
 @pytest.mark.parametrize(
@@ -113,7 +113,7 @@ def test_execution_planning_rejects_unsupported_targets(target):
 )
 def test_fused_preparation_chunking_and_fusion_extent_contracts(in_features: int) -> None:
     chunks = fused_preparation_chunks(in_features)
-    plan = nvidia_policy.select_execution_plan(_SM120, in_features=in_features)
+    plan = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=in_features)
     _assert_valid_nvidia_schedule(plan)
 
     if in_features > 32_768:
@@ -135,7 +135,7 @@ def test_fused_preparation_chunking_and_fusion_extent_contracts(in_features: int
 
 
 def test_shape_free_defaults_select_expected_kernel_families() -> None:
-    sm120 = nvidia_policy.select_execution_plan(_SM120, in_features=512)
+    sm120 = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
     baseline = nvidia_policy.baseline_execution_plan(in_features=512)
     _assert_valid_nvidia_schedule(sm120)
     _assert_valid_nvidia_schedule(baseline)
@@ -148,14 +148,14 @@ def test_shape_free_defaults_select_expected_kernel_families() -> None:
 
 def test_sm120_shape_aware_regimes_preserve_preparation() -> None:
     for k in (512, 5_376, 14_336):
-        default = nvidia_policy.select_execution_plan(_SM120, in_features=k)
-        small = nvidia_policy.select_execution_plan(
+        default = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=k)
+        small = nvidia_policy.BACKEND.select_execution_plan(
             _SM120, in_features=k, rows=16, out_features=1024
         )
-        narrow = nvidia_policy.select_execution_plan(
+        narrow = nvidia_policy.BACKEND.select_execution_plan(
             _SM120, in_features=k, rows=100_000, out_features=64
         )
-        large = nvidia_policy.select_execution_plan(
+        large = nvidia_policy.BACKEND.select_execution_plan(
             _SM120, in_features=k, rows=8_192, out_features=4_096
         )
 
@@ -174,7 +174,7 @@ def test_sm120_shape_aware_regimes_preserve_preparation() -> None:
 @pytest.mark.parametrize("out_features", [16, 64, 65, 257, 1024, 3072, 5376, 14336])
 def test_shape_aware_schedule_is_monotonic_in_rows(out_features):
     blocks = [
-        nvidia_policy.select_execution_plan(
+        nvidia_policy.BACKEND.select_execution_plan(
             _SM120,
             in_features=2048,
             out_features=out_features,
@@ -190,9 +190,9 @@ def test_shape_aware_schedule_is_monotonic_in_rows(out_features):
 @pytest.mark.parametrize("architecture", ["sm90", "sm100"])
 def test_shape_aware_schedule_keeps_unmeasured_targets_unchanged(architecture):
     target = AcceleratorTarget("cuda", architecture)
-    assert nvidia_policy.select_execution_plan(
+    assert nvidia_policy.BACKEND.select_execution_plan(
         target, in_features=3072, rows=128, out_features=2048
-    ) == nvidia_policy.select_execution_plan(target, in_features=3072)
+    ) == nvidia_policy.BACKEND.select_execution_plan(target, in_features=3072)
 
 
 @pytest.mark.parametrize("architecture", ["sm120", "sm86"])
@@ -200,7 +200,7 @@ def test_shape_aware_schedule_keeps_unmeasured_targets_unchanged(architecture):
 def test_matmul_selection_is_independent_of_preparation_width(architecture, rows, out_features):
     target = AcceleratorTarget("cuda", architecture)
     plans = [
-        nvidia_policy.select_execution_plan(
+        nvidia_policy.BACKEND.select_execution_plan(
             target, in_features=k, rows=rows, out_features=out_features
         )
         for k in (512, 5376, 14336, 28672, 49408)
@@ -217,21 +217,21 @@ def test_matmul_selection_is_independent_of_preparation_width(architecture, rows
 @pytest.mark.parametrize("architecture", _SM8X_ARCHITECTURES)
 def test_sm8x_regimes_never_use_tma_and_preserve_preparation(architecture):
     target = AcceleratorTarget("cuda", architecture)
-    sm120_prep = nvidia_policy.select_execution_plan(_SM120, in_features=5376)
+    sm120_prep = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=5376)
 
-    small = nvidia_policy.select_execution_plan(
+    small = nvidia_policy.BACKEND.select_execution_plan(
         target, in_features=5376, rows=16, out_features=1024
     )
-    narrow = nvidia_policy.select_execution_plan(
+    narrow = nvidia_policy.BACKEND.select_execution_plan(
         target, in_features=5376, rows=100_000, out_features=128
     )
-    medium_wide = nvidia_policy.select_execution_plan(
+    medium_wide = nvidia_policy.BACKEND.select_execution_plan(
         target, in_features=5376, rows=4096, out_features=1024
     )
-    large_wide = nvidia_policy.select_execution_plan(
+    large_wide = nvidia_policy.BACKEND.select_execution_plan(
         target, in_features=5376, rows=4096, out_features=16384
     )
-    shape_free = nvidia_policy.select_execution_plan(target, in_features=5376)
+    shape_free = nvidia_policy.BACKEND.select_execution_plan(target, in_features=5376)
 
     for plan in (small, narrow, medium_wide, large_wide, shape_free):
         assert isinstance(plan, LinearExecutionPlan)
@@ -255,7 +255,7 @@ def test_all_sm8x_architectures_share_the_same_schedule():
     shapes = [(None, None), (16, 1024), (256, 2048), (4096, 128), (32768, 16384)]
     for rows, out_features in shapes:
         plans = [
-            nvidia_policy.select_execution_plan(
+            nvidia_policy.BACKEND.select_execution_plan(
                 AcceleratorTarget("cuda", arch),
                 in_features=5376,
                 rows=rows,
@@ -274,7 +274,7 @@ def test_sm8x_layer_steps_through_at_most_three_tiles_as_rows_grow(out_features)
     target = AcceleratorTarget("cuda", "sm89")
     rows = [*range(1, 9000), *(2**power + d for power in range(14, 21) for d in (-1, 0, 1))]
     schedules = [
-        nvidia_policy.select_execution_plan(
+        nvidia_policy.BACKEND.select_execution_plan(
             target, in_features=2048, rows=row, out_features=out_features
         )
         for row in rows
@@ -288,9 +288,9 @@ def test_sm8x_layer_steps_through_at_most_three_tiles_as_rows_grow(out_features)
 @pytest.mark.parametrize("in_features", [16, 512, 1_024, 2_048, 5_376, 14_336, 28_672, 49_408])
 def test_sm8x_preparation_depends_only_on_in_features(architecture, in_features):
     target = AcceleratorTarget("cuda", architecture)
-    sm120 = nvidia_policy.select_execution_plan(_SM120, in_features=in_features)
+    sm120 = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=in_features)
     plans = [
-        nvidia_policy.select_execution_plan(
+        nvidia_policy.BACKEND.select_execution_plan(
             target, in_features=in_features, rows=rows, out_features=n
         )
         for rows, n in ((None, None), (1, 64), (256, 1024), (8192, 4096))
@@ -308,7 +308,7 @@ def test_sm8x_preparation_depends_only_on_in_features(architecture, in_features)
 
 @pytest.mark.parametrize("architecture", ["sm89", "sm120"])
 def test_one_warp_preparation_is_an_explicit_nvidia_option(architecture):
-    plan = nvidia_policy.select_execution_plan(
+    plan = nvidia_policy.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", architecture), in_features=512
     )
     assert (
@@ -329,7 +329,9 @@ def test_one_warp_preparation_is_an_explicit_nvidia_option(architecture):
 )
 def test_sm8x_plan_rejects_unsupported_kernel_tiles(changes):
     # The shape-free SM8x plan uses the Gluon async-copy kernel with fixed tile contracts.
-    plan = nvidia_policy.select_execution_plan(AcceleratorTarget("cuda", "sm89"), in_features=512)
+    plan = nvidia_policy.BACKEND.select_execution_plan(
+        AcceleratorTarget("cuda", "sm89"), in_features=512
+    )
 
     with pytest.raises(ValueError, match="ConvRot async-copy"):
         nvidia_policy.validate_execution_plan(replace(plan, **changes))
@@ -337,14 +339,16 @@ def test_sm8x_plan_rejects_unsupported_kernel_tiles(changes):
 
 @pytest.mark.parametrize("group_m", [-1, 1, 4, 32, True, False, 8.0, 16.0])
 def test_sm8x_plan_rejects_invalid_group_m(group_m):
-    plan = nvidia_policy.select_execution_plan(AcceleratorTarget("cuda", "sm89"), in_features=512)
+    plan = nvidia_policy.BACKEND.select_execution_plan(
+        AcceleratorTarget("cuda", "sm89"), in_features=512
+    )
 
     with pytest.raises(ValueError, match="group_m"):
         nvidia_policy.validate_execution_plan(replace(plan, matmul_group_m=group_m))
 
 
 def test_execution_plan_serializes_flat_tuning_fields() -> None:
-    plan = nvidia_policy.select_execution_plan(_SM120, in_features=512)
+    plan = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
     baseline = nvidia_policy.baseline_execution_plan(in_features=512)
 
     for candidate in (plan, baseline):
@@ -394,7 +398,7 @@ def test_execution_plan_rejects_invalid_matmul_launch_choices(
 
 
 def test_execution_plan_rejects_invalid_fused_warp_count() -> None:
-    plan = nvidia_policy.select_execution_plan(_SM120, in_features=512)
+    plan = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
 
     with pytest.raises(ValueError, match="ConvRot"):
         nvidia_policy.validate_execution_plan(replace(plan, fused_num_warps=3))
@@ -419,7 +423,7 @@ def test_kernel_selection_is_independent_of_tile_replacement() -> None:
     with pytest.raises(ValueError, match="async-copy GEMM requires"):
         nvidia_policy.validate_execution_plan(replace(gluon, matmul_block_n=64))
 
-    tma = nvidia_policy.select_execution_plan(_SM120, in_features=512)
+    tma = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
     assert (
         nvidia_policy.validate_execution_plan(replace(tma, matmul_group_m=8)).matmul_kernel
         == "gluon_tma"
@@ -482,21 +486,21 @@ def test_supports_nvidia_epilogues_cover_16bit_schedules(dtype, architecture, ke
             matmul_num_warps=4,
         )
     elif kernel == "gluon_tma":
-        plan = nvidia_policy.select_execution_plan(_SM120, in_features=512)
+        plan = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
     else:
         plan = base
     is_16bit = dtype in (torch.float16, torch.bfloat16)
     is_sm12x = architecture in ("sm120", "sm121")
     is_sm8x = architecture.startswith("sm8")
     target = AcceleratorTarget("cuda", architecture)
-    assert nvidia_policy.supports_residual_epilogue(target, plan, dtype) is (
+    assert nvidia_policy.BACKEND.supports_residual_epilogue(target, plan, dtype) is (
         is_16bit
         and (
             (is_sm12x and kernel in ("triton", "gluon_tma"))
             or (is_sm8x and kernel == "gluon_async_copy")
         )
     )
-    assert nvidia_policy.supports_swiglu_epilogue(target, plan, dtype) is (
+    assert nvidia_policy.BACKEND.supports_swiglu_epilogue(target, plan, dtype) is (
         is_16bit
         and (
             (is_sm12x and kernel in ("gluon_tma", "gluon_async_copy"))
@@ -510,7 +514,7 @@ def test_supports_nvidia_epilogues_cover_16bit_schedules(dtype, architecture, ke
     [{"matmul_kernel": "unknown"}, {"triton_specialize_m": 1}, {"triton_explicit_bias_fma": 0}],
 )
 def test_execution_plan_rejects_invalid_implementation_options(changes) -> None:
-    plan = nvidia_policy.select_execution_plan(_SM120, in_features=512)
+    plan = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
     with pytest.raises(ValueError, match="ConvRot"):
         replace(plan, **changes)
 
@@ -525,7 +529,7 @@ def test_execution_plan_rejects_invalid_implementation_options(changes) -> None:
 def test_execution_plan_rejects_invalid_split_launch_choices(
     changes: dict[str, int],
 ) -> None:
-    plan = nvidia_policy.select_execution_plan(_SM120, in_features=512)
+    plan = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
 
     with pytest.raises(ValueError, match="ConvRot"):
         nvidia_policy.validate_execution_plan(replace(plan, **changes))

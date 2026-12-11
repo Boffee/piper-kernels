@@ -185,7 +185,7 @@ def test_fused_rotation_quantization_matches_fp32_rotation_exactly(
     expected_qdata = torch.empty_like(activation, dtype=torch.int8)
     expected_scale = torch.empty(rows, dtype=torch.float32, device="cuda")
     convrot_backend.rotate_input(activation, rotated, 256, num_warps=4)
-    int8_nvidia.vendor.quantize_input(
+    int8_nvidia._prep_kernels.quantize_input(
         rotated,
         expected_qdata,
         expected_scale,
@@ -194,12 +194,12 @@ def test_fused_rotation_quantization_matches_fp32_rotation_exactly(
 
     actual_qdata = torch.empty_like(expected_qdata)
     actual_scale = torch.empty_like(expected_scale)
-    int8_nvidia.vendor.fused_rotate_quantize_input(
+    int8_nvidia._prep_kernels.fused_rotate_quantize_input(
         activation,
         actual_qdata,
         actual_scale,
         256,
-        num_warps=nvidia_policy.select_execution_plan(
+        num_warps=nvidia_policy.BACKEND.select_execution_plan(
             AcceleratorTarget.from_device(activation.device), in_features=in_features
         ).fused_num_warps,
     )
@@ -232,7 +232,7 @@ def test_fused_swiglu_preparation_matches_materialized_path(
     expected_qdata = torch.empty_like(activation, dtype=torch.int8)
     expected_scale = torch.empty(rows, dtype=torch.float32, device="cuda")
     convrot_backend.rotate_input(activation, rotated, 256, num_warps=4)
-    int8_nvidia.vendor.quantize_input(
+    int8_nvidia._prep_kernels.quantize_input(
         rotated,
         expected_qdata,
         expected_scale,
@@ -241,14 +241,14 @@ def test_fused_swiglu_preparation_matches_materialized_path(
 
     actual_qdata = torch.empty_like(expected_qdata)
     actual_scale = torch.empty_like(expected_scale)
-    int8_nvidia.vendor.fused_rotate_quantize_input(
+    int8_nvidia._prep_kernels.fused_rotate_quantize_input(
         raw_activation,
         actual_qdata,
         actual_scale,
         256,
         activation_fn="swiglu",
         up_first=up_first,
-        num_warps=nvidia_policy.select_execution_plan(
+        num_warps=nvidia_policy.BACKEND.select_execution_plan(
             AcceleratorTarget.from_device(activation.device), in_features=in_features
         ).fused_num_warps,
     )
@@ -283,7 +283,7 @@ def test_fused_gelu_tanh_preparation_matches_materialized_path(
     expected_qdata = torch.empty_like(activated_input, dtype=torch.int8)
     expected_scale = torch.empty(rows, dtype=torch.float32, device="cuda")
     convrot_backend.rotate_input(activated_input, rotated, 256, num_warps=4)
-    int8_nvidia.vendor.quantize_input(
+    int8_nvidia._prep_kernels.quantize_input(
         rotated,
         expected_qdata,
         expected_scale,
@@ -292,13 +292,13 @@ def test_fused_gelu_tanh_preparation_matches_materialized_path(
 
     actual_qdata = torch.empty_like(expected_qdata)
     actual_scale = torch.empty_like(expected_scale)
-    int8_nvidia.vendor.fused_rotate_quantize_input(
+    int8_nvidia._prep_kernels.fused_rotate_quantize_input(
         raw_input,
         actual_qdata,
         actual_scale,
         256,
         activation_fn="gelu_tanh",
-        num_warps=nvidia_policy.select_execution_plan(
+        num_warps=nvidia_policy.BACKEND.select_execution_plan(
             AcceleratorTarget.from_device(raw_input.device), in_features=in_features
         ).fused_num_warps,
     )
@@ -566,7 +566,7 @@ def test_fused_preparation_keeps_rotation_beyond_fp16_range(activation_fn):
         maximum = 131072.0
     output = torch.empty((1, 256), device="cuda", dtype=torch.int8)
     scale = torch.empty(1, device="cuda")
-    int8_nvidia.vendor.fused_rotate_quantize_input(
+    int8_nvidia._prep_kernels.fused_rotate_quantize_input(
         activation,
         output,
         scale,
@@ -755,7 +755,7 @@ def test_sm120_tma_gemm_matches_baseline_across_tails_dtypes_and_paired(
         "launch_enter_hook",
         lambda metadata: launched.append(metadata.get()["name"]),
     )
-    tma_plan = nvidia_policy.select_execution_plan(
+    tma_plan = nvidia_policy.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm120"), in_features=k
     )
     assert tma_plan.matmul_kernel == "gluon_tma"
@@ -1012,7 +1012,7 @@ def test_sm8x_schedules_match_base_schedule_with_tails(rows, k, n, dtype, paired
     width = n * (2 if paired else 1)
     storage = torch.full((1, rows, width + 13), 42, device="cuda", dtype=dtype)
     out = storage[..., :width]
-    selected = nvidia_policy.select_execution_plan(
+    selected = nvidia_policy.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm89"), in_features=k, rows=rows, out_features=n
     )
     actual = int8_nvidia.execute_prepared_linear(*args, selected, out=out, second_projection=second)
@@ -1023,7 +1023,7 @@ def test_sm8x_schedules_match_base_schedule_with_tails(rows, k, n, dtype, paired
     # Small, medium, and large Triton tiles, then the 128- and 256-row Gluon tiles.
     classes = ((1, 64), (256, 1024), (8192, 128), (2048, 1024), (8192, 4096))
     for class_rows, class_n in classes:
-        plan = nvidia_policy.select_execution_plan(
+        plan = nvidia_policy.BACKEND.select_execution_plan(
             AcceleratorTarget("cuda", "sm89"),
             in_features=k,
             rows=class_rows,
@@ -1425,7 +1425,7 @@ def test_sm8x_one_warp_preparation_stays_within_one_code(
     width = in_features * (2 if activation_fn == "swiglu" else 1)
     value = (torch.randn(rows, width, device="cuda") * 4).to(dtype)
     input_scale = torch.tensor(0.05, device="cuda") if static else None
-    base = nvidia_policy.select_execution_plan(
+    base = nvidia_policy.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm120"), in_features=in_features
     )
     expected_qdata, expected_scale = int8_nvidia.prepare_input_with_plan(
@@ -1469,7 +1469,7 @@ def test_fused_preparation_validates_input_width_from_qdata(
     input_scale = torch.empty(rows, dtype=torch.float32)
 
     with pytest.raises(ValueError, match=f"must have shape \\({rows}, {expected_width}\\)"):
-        int8_nvidia.vendor.fused_rotate_quantize_input(
+        int8_nvidia._prep_kernels.fused_rotate_quantize_input(
             activation,
             input_qdata,
             input_scale,
@@ -1486,7 +1486,7 @@ def test_fused_preparation_rejects_unsupported_row_width() -> None:
     input_scale = torch.empty(rows, dtype=torch.float32)
 
     with pytest.raises(ValueError, match=f"does not support row width {in_features}"):
-        int8_nvidia.vendor.fused_rotate_quantize_input(
+        int8_nvidia._prep_kernels.fused_rotate_quantize_input(
             activation,
             input_qdata,
             input_scale,

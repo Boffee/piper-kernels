@@ -13,10 +13,6 @@ from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights._convrot.int8.triton import (
-    fused_rotate_quantize_input,
-    quantize_input,
-)
 
 from ..contracts import (
     GemmOperands,
@@ -37,7 +33,6 @@ class AmdPairedLaunch:
     """Resolved AMD RDNA4 paired/SwiGLU GEMM launch parameters."""
 
     accumulator_seed: int
-    use_lds_only_fences: bool
     fuse_swiglu: bool = False
 
 
@@ -48,7 +43,6 @@ class AmdResidualLaunch:
     block_n: int
     block_k: int
     accumulator_seed: int
-    use_lds_only_fences: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,15 +50,11 @@ class AmdSharedLaunch:
     """Resolved AMD RDNA4 shared Triton INT8 GEMM launch parameters."""
 
     plan: LinearExecutionPlan
-    group_m: int
-    use_lds_only_fences: bool
     target: AcceleratorTarget
 
 
-def amd_matmul_compiler_options(*, use_lds_only_fences: bool = True) -> dict[str, object]:
+def amd_matmul_compiler_options() -> dict[str, object]:
     """Return RDNA4 scheduling and LDS-only barrier attributes."""
-    if not use_lds_only_fences:
-        return {}
     fence_attrs = amd_compiler_workarounds.lds_only_fence_options(True).get("llvm_fn_attrs", ())
     assert isinstance(fence_attrs, tuple)
     return {
@@ -76,52 +66,14 @@ def amd_matmul_compiler_options(*, use_lds_only_fences: bool = True) -> dict[str
     }
 
 
-def launch_paired_matmul(operands: GemmOperands, spec: AmdPairedLaunch) -> None:
-    """Launch the RDNA4 paired dual-accumulator INT8 GEMM kernel."""
-    m, k = operands.input_qdata.shape
-    n = operands.weight_qdata.shape[0]
-    act = ActivationSpec(activation_fn="swiglu")
-    output_tiles = triton.cdiv(m, 128) * (n // 128)
-    with device_context(operands.input_qdata.device):
-        _paired_int8_matmul_kernel[(output_tiles,)](
-            operands.input_qdata,
-            operands.weight_qdata,
-            operands.output,
-            operands.input_scale,
-            operands.weight_scale,
-            operands.bias if operands.bias is not None else operands.output,
-            operands.second_weight,
-            operands.second_scale,
-            operands.second_bias if operands.second_bias is not None else operands.output,
-            m,
-            operands.output.stride(0),
-            act.gate_bound_value,
-            act.up_bound_value,
-            act.gate_alpha_value * LOG2E_FLOAT,
-            act.up_bias_value,
-            n=n,
-            k=k,
-            has_bias=operands.bias is not None,
-            second_has_bias=operands.second_bias is not None,
-            full_rows=m % 128 == 0,
-            accumulator_seed=spec.accumulator_seed,
-            fuse_swiglu=False,
-            is_clamped=act.is_clamped,
-            has_affine=act.has_affine,
-            **amd_matmul_compiler_options(use_lds_only_fences=spec.use_lds_only_fences),
-            num_stages=2,
-            num_warps=8,
-        )
-
-
-def launch_swiglu_matmul(operands: SwigluOperands, spec: AmdPairedLaunch) -> None:
-    """Launch the RDNA4 dual-accumulator fused SwiGLU INT8 GEMM kernel."""
+def launch_paired_matmul(operands: GemmOperands | SwigluOperands, spec: AmdPairedLaunch) -> None:
+    """Launch the RDNA4 paired dual-accumulator INT8 GEMM (with optional fused SwiGLU)."""
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
     act = (
-        ActivationSpec(activation_fn="swiglu")
-        if operands.activation_spec is None
-        else operands.activation_spec
+        operands.activation_spec
+        if isinstance(operands, SwigluOperands) and operands.activation_spec is not None
+        else ActivationSpec(activation_fn="swiglu")
     )
     output_tiles = triton.cdiv(m, 128) * (n // 128)
     with device_context(operands.input_qdata.device):
@@ -147,10 +99,10 @@ def launch_swiglu_matmul(operands: SwigluOperands, spec: AmdPairedLaunch) -> Non
             second_has_bias=operands.second_bias is not None,
             full_rows=m % 128 == 0,
             accumulator_seed=spec.accumulator_seed,
-            fuse_swiglu=True,
+            fuse_swiglu=spec.fuse_swiglu,
             is_clamped=act.is_clamped,
             has_affine=act.has_affine,
-            **amd_matmul_compiler_options(use_lds_only_fences=spec.use_lds_only_fences),
+            **amd_matmul_compiler_options(),
             num_stages=2,
             num_warps=8,
         )
@@ -193,7 +145,7 @@ def launch_residual_matmul(operands: ResidualOperands, spec: AmdResidualLaunch) 
             has_reusable_update=reusable is not None,
             python_indexing=residual_add.python_indexing,
             accumulator_seed=spec.accumulator_seed,
-            **amd_matmul_compiler_options(use_lds_only_fences=spec.use_lds_only_fences),
+            **amd_matmul_compiler_options(),
             num_stages=2,
             num_warps=8,
         )
@@ -213,9 +165,9 @@ def launch_shared_matmul(operands: GemmOperands, spec: AmdSharedLaunch) -> None:
         operands.second_bias,
         paired=operands.paired,
         execution_plan=spec.plan,
-        group_m=spec.group_m,
+        group_m=spec.plan.matmul_group_m,
         target=spec.target,
-        compiler_options=amd_matmul_compiler_options(use_lds_only_fences=spec.use_lds_only_fences),
+        compiler_options=amd_matmul_compiler_options(),
     )
 
 
@@ -224,10 +176,7 @@ __all__ = [
     "AmdResidualLaunch",
     "AmdSharedLaunch",
     "amd_matmul_compiler_options",
-    "fused_rotate_quantize_input",
     "launch_paired_matmul",
     "launch_residual_matmul",
     "launch_shared_matmul",
-    "launch_swiglu_matmul",
-    "quantize_input",
 ]

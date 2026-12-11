@@ -26,7 +26,7 @@ gluon_tma = nv_kernels
 @pytest.mark.parametrize("static", [False, True])
 def test_nvidia_preparation_compiles_without_a_device(architecture, static):
     target = AcceleratorTarget("cuda", f"sm{architecture}")
-    plan = policy.select_execution_plan(target, in_features=5376)
+    plan = policy.BACKEND.select_execution_plan(target, in_features=5376)
     chunks = fused_preparation_chunks(5376)
     assert chunks is not None
     chunk_count, chunk_size = chunks
@@ -253,7 +253,7 @@ def test_nvidia_wide_k_preparation_sm80_and_sm121_smoke_compile():
 @pytest.mark.parametrize("architecture", [80, 89, 120])
 @pytest.mark.parametrize("aligned_nk", [False, True])
 def test_nvidia_paired_projection_compiles_to_matrix_instructions(architecture, aligned_nk):
-    plan = policy.select_execution_plan(
+    plan = policy.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", f"sm{architecture}"), in_features=512
     )
     compiled = _compile_int8_matmul(
@@ -297,7 +297,7 @@ _SM8X_SHARED_MEMORY_LIMIT = 99 * 1024
 def test_sm8x_schedules_compile_within_consumer_shared_memory(
     architecture, rows, out_features, aligned
 ):
-    plan = policy.select_execution_plan(
+    plan = policy.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm89"),
         in_features=5376,
         rows=rows,
@@ -906,7 +906,7 @@ def _compile_nvidia_splitk_kernels(
 ) -> dict[str, tuple[triton.compiler.CompiledKernel, int]]:
     target = GPUTarget("cuda", architecture, 32)
     accel_target = AcceleratorTarget.from_compiler_target(target)
-    plan = policy.select_execution_plan(
+    plan = policy.BACKEND.select_execution_plan(
         accel_target, in_features=in_features, rows=rows, out_features=out_features
     )
     if plan.matmul_kernel in ("gluon_async_copy", "gluon_tma"):

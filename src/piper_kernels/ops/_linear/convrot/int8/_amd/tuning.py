@@ -54,7 +54,6 @@ class AmdGemmTuning:
     rules: tuple[AmdGemmRule, ...]
     enable_128m_fast_path: bool = False
     use_int8_accumulator_seed: bool = False
-    use_lds_only_fences: bool = True
     wide_k_min_tiles: int = 64
 
 

@@ -154,35 +154,6 @@ class Int8VendorBackend(Protocol):
         out_features: int | None = None,
     ) -> LinearExecutionPlan: ...
 
-    def fused_rotate_quantize_input(  # noqa: PLR0913
-        self,
-        input: torch.Tensor,  # noqa: A002
-        input_qdata: torch.Tensor,
-        row_scales: torch.Tensor,
-        group_size: int,
-        *,
-        activation_fn: str | None = None,
-        input_scale: torch.Tensor | None = None,
-        up_first: bool = False,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-        num_warps: int,
-        target: AcceleratorTarget | None = None,
-    ) -> None: ...
-
-    def quantize_input(
-        self,
-        rotated: torch.Tensor,
-        input_qdata: torch.Tensor,
-        row_scales: torch.Tensor,
-        *,
-        input_scale: torch.Tensor | None = None,
-        num_warps: int,
-        target: AcceleratorTarget | None = None,
-    ) -> None: ...
-
     def launch_prepared_linear(
         self,
         operands: GemmOperands,

@@ -23,10 +23,12 @@ from piper_kernels.ops._linear.convrot.int8 import (
     _generic,
     reference,
 )
-from piper_kernels.ops._linear.convrot.int8._amd import backend as policy
+from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend
 from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8 import _update as int8_updates
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
+
+policy = amd_backend.BACKEND
 
 pytestmark = pytest.mark.skipif(
     sys.platform not in ("linux", "win32"), reason="requires Linux or Windows ROCm"
@@ -120,7 +122,7 @@ def test_amd_matmul_selects_wide_k_for_aligned_strides(
         AcceleratorTarget("hip", architecture), in_features=width, rows=rows, out_features=outputs
     )
     assert (plan.matmul_block_n, plan.matmul_block_k) == expected_nk
-    assert policy.matmul_group_m(plan) == 8
+    assert plan.matmul_group_m == 8
 
 
 def test_gfx1201_short_batch_matmul_schedules():
@@ -133,11 +135,11 @@ def test_gfx1201_short_batch_matmul_schedules():
     for rows, plan in short_plans.items():
         # Every short batch up to 64 rows stays on one ungrouped M tile so weights stream once.
         assert plan.matmul_block_m >= rows
-        assert policy.matmul_group_m(plan) == 0
+        assert plan.matmul_group_m == 0
 
     wide_plan = policy.select_execution_plan(gfx1201, in_features=5376, rows=65, out_features=14336)
     assert wide_plan.matmul_block_m == 128
-    assert policy.matmul_group_m(wide_plan) == 8
+    assert wide_plan.matmul_group_m == 8
     assert (
         short_plans[16].matmul_block_m
         < short_plans[17].matmul_block_m
@@ -152,7 +154,7 @@ def test_gfx1201_short_batch_matmul_schedules():
             gfx1201, in_features=8192, rows=rows, out_features=outputs
         )
         assert plan.matmul_block_m == 128
-        assert policy.matmul_group_m(plan) == 8
+        assert plan.matmul_group_m == 8
 
     assert policy.select_execution_plan(
         gfx1200, in_features=5376, rows=32, out_features=5376
