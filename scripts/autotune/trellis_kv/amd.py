@@ -6,8 +6,12 @@ from dataclasses import replace
 from functools import cache
 
 import torch
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention._trellis_kv import triton as trellis_triton
 from piper_kernels.attention._trellis_kv._amd import backend as amd_backend
 from piper_kernels.attention._trellis_kv._amd import kernels as amd_kernels
 from piper_kernels.attention._trellis_kv._amd import tuning as amd_tuning
@@ -18,6 +22,7 @@ from piper_kernels.attention._trellis_kv._tuning import (
     validate_sparse_union_tuning,
 )
 
+from .._precompile import is_capturing
 from ..engine import (
     CandidateFamily,
     FixedCandidate,
@@ -25,6 +30,7 @@ from ..engine import (
     Refine,
     StageDefinition,
     StageHarness,
+    compiled_spills,
     register_stage,
 )
 from ._harness import (
@@ -111,11 +117,74 @@ FROZEN = register_stage(
 # ---------------------------------------------------------------------------
 
 
+_TAIL_I64_SIG: dict[str, str] = {
+    "q_ptr": "*bf16",
+    "tk_ptr": "*bf16",
+    "tv_ptr": "*bf16",
+    "tail_len_ptr": "*i32",
+    "tail_out_ptr": "*fp32",
+    "tail_lse_ptr": "*fp32",
+    "q_sb": "i64",
+    "q_sh": "i64",
+    "q_ss": "i64",
+    "tk_sb": "i64",
+    "tk_sh": "i64",
+    "tk_st": "i64",
+    "tv_sb": "i64",
+    "tv_sh": "i64",
+    "tv_st": "i64",
+    "seq_q": "i32",
+    "tail_cap": "i32",
+    "M_pad_tail": "i32",
+    "tail_split_k": "i32",
+    "H_eff": "i32",
+    "sm_scale": "fp32",
+    "tail_left": "i64",
+    "tail_right": "i64",
+    "tail_mask_ptr": "*i32",
+    "tm_sb": "i64",
+    "tm_sh": "i64",
+    "tm_sq": "i64",
+    "mask_words": "i32",
+}
+_TAIL_I64_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
+
+
+def _tail_i64_spills(arch: str, d: int, cfg: TailConfig) -> int:
+    """Compile worst-case i64 (no pointer_range=32) tail regimes matching test_amd_compile.py."""
+    gpu_target = GPUTarget("hip", arch, 32)
+    worst = 0
+    for sparse_tail, sparse_pq in ((False, False), (True, False), (True, True)):
+        compiled = triton.compile(
+            ASTSource(
+                trellis_triton._live_tail_attn_kernel,
+                _TAIL_I64_SIG,
+                constexprs={
+                    "GQA": 8,
+                    "PACK_GQA": True,
+                    "HAS_LEFT": True,
+                    "HAS_RIGHT": True,
+                    "BLOCK_M": cfg.bm,
+                    "BLOCK_N": cfg.bn,
+                    "D": d,
+                    "SPARSE_TAIL": sparse_tail,
+                    "SPARSE_PER_HEAD": sparse_tail,
+                    "SPARSE_PER_QUERY": sparse_pq,
+                },
+                attrs=_TAIL_I64_ATTRS,
+            ),
+            target=gpu_target,
+            options={"num_warps": cfg.warps, "num_stages": cfg.stages},
+        )
+        worst = max(worst, compiled_spills(compiled, include_amd_sgpr=True))
+    return worst
+
+
 def _prepare_tail(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], TailConfig]:
     prod = amd_tuning.resolve_arch_tuning(target)
-    return prepare_tail_stage(
+    base = prepare_tail_stage(
         dev,
         make_be=cache(
             lambda d, cfg: amd_backend.make_backend(
@@ -131,6 +200,15 @@ def _prepare_tail(
             )
         ),
     )
+    arch = "gfx1200" if target.is_hip_architecture("gfx1200") else "gfx1201"
+
+    def spills(shape: tuple[int, int], cfg: TailConfig) -> int:
+        rt_spills = base.spills(shape, cfg) if base.spills is not None else 0
+        if is_capturing():
+            return 0
+        return max(rt_spills or 0, _tail_i64_spills(arch, shape[0], cfg))
+
+    return StageHarness(runners=base.runners, check=base.check, spills=spills)
 
 
 TAIL = register_stage(

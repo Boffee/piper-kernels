@@ -487,7 +487,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
     tail_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
     seen_tail_cfgs: set[tuple[int, int, int, int]] = set()
     arch = _trellis_amd_tuning.resolve_arch_tuning(acc_target)
-    for m_real in (8, 64, 256):
+    for m_real in (1, 8, 64, 256):
         tail = _trellis_amd_tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
         cfg = (tail.bm, tail.bn, tail.warps, tail.stages)
         if cfg in seen_tail_cfgs:
@@ -1198,8 +1198,8 @@ def test_trellis_kv_amd_stage_config() -> None:
     assert m1_plan.run_pre_reduce is None
     assert m1_plan.prep_kwargs == {}
     assert m1_plan.tail_kwargs == {}
-    assert m1_plan.reduce_block_s == 32
-    assert m1_plan.reduce_num_warps == 8
+    assert m1_plan.reduce_block_s == 8
+    assert m1_plan.reduce_num_warps == 4
     assert m1_plan.reduce_kwargs == amd_compiler_workarounds.lds_only_fence_options(True)
     assert m1_plan.quant_stride64_kwargs == amd_compiler_workarounds.lds_only_fence_options(True)
     assert m1_plan.quant_groups_kwargs == {}

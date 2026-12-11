@@ -414,7 +414,7 @@ def test_trellis_kv_amd_split_k_invariants(
         == 1
     )
 
-    if m_real <= 16:
+    if isinstance(frozen, _trellis_kv_amd_policy.DecodeM0Config):
         # Unified MODE 0 (32 tok/tile): K=256 blocks (1024 tokens -> 32 tiles) fills 1 CTA/CU
         # (sk=32) and K=512 blocks (2048 tokens -> 64 tiles) fills 2 CTAs/CU (sk=64) for both D.
         k256_tiles = 1024 // frozen.tile

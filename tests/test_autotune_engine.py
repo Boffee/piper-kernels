@@ -297,16 +297,45 @@ def test_triton_spills_reports_cached_hits_and_rejects_unlaunched_probes(
         n_spills=0,
         asm={"amdgcn": "vgpr_spill_count: 0\nsgpr_spill_count: 0\n"},
     )
+    # Register-only SGPR->VGPR-lane spills leave private_segment at 0 and are not scratch spills.
+    compiled_sgpr_lane = SimpleNamespace(
+        metadata=SimpleNamespace(global_scratch_size=0),
+        n_spills=0,
+        asm={
+            "amdgcn": (
+                "vgpr_spill_count: 0\nsgpr_spill_count: 4\namdhsa_private_segment_fixed_size 0\n"
+            )
+        },
+    )
+    compiled_priv_spill = SimpleNamespace(
+        metadata=SimpleNamespace(global_scratch_size=0),
+        n_spills=0,
+        asm={
+            "amdgcn": (
+                "vgpr_spill_count: 0\nsgpr_spill_count: 4\namdhsa_private_segment_fixed_size 16\n"
+            )
+        },
+    )
     compiled_spilling = SimpleNamespace(
         metadata=SimpleNamespace(global_scratch_size=0),
         n_spills=0,
         asm={"amdgcn": "vgpr_spill_count: 4\nsgpr_spill_count: 0\n"},
     )
-    fake = _FakeKernel({"clean": compiled_clean, "spilling": compiled_spilling})
+    fake = _FakeKernel(
+        {
+            "clean": compiled_clean,
+            "sgpr_lane": compiled_sgpr_lane,
+            "priv_spill": compiled_priv_spill,
+            "spilling": compiled_spilling,
+        }
+    )
 
     s1 = engine.triton_spills(fake, lambda: fake.run("spilling"))
     s2 = engine.triton_spills(fake, lambda: fake.run("spilling"))
     assert s1 == s2 == 4
+    assert engine.triton_spills(fake, lambda: fake.run("sgpr_lane")) == 0
+    assert engine.compiled_spills(compiled_sgpr_lane, include_amd_sgpr=True) == 4
+    assert engine.triton_spills(fake, lambda: fake.run("priv_spill")) == 16
 
     worst = engine.triton_spills(
         fake,

@@ -76,11 +76,14 @@ from ._space import (
 )
 
 _EMPTY_COUNTS: Mapping[str, int] = MappingProxyType({})
+# Track real AMDGPU VGPR/scratch spills: LLVM spills excess SGPRs into free VGPR lanes with
+# zero scratch memory (``amdhsa_private_segment_fixed_size == 0``), whereas any SGPR spill to
+# scratch raises ``amdhsa_private_segment_fixed_size > 0``.
 _AMD_SPILL_PATTERNS = (
     r"vgpr_spill[^:]*:\s*(\d+)",
-    r"sgpr_spill[^:]*:\s*(\d+)",
     r"amdhsa_private_segment_fixed_size\s+(\d+)",
 )
+_AMD_SGPR_SPILL_PATTERN = r"sgpr_spill[^:]*:\s*(\d+)"
 
 
 class UnsupportedCandidateError(ValueError):
@@ -94,14 +97,18 @@ def default_allclose(ref: torch.Tensor, out: torch.Tensor) -> bool:
     )
 
 
-def _compiled_spills(compiled: object) -> int:
+def compiled_spills(compiled: object, *, include_amd_sgpr: bool = False) -> int:
+    """Return observed register/scratch spills for a compiled Triton/Gluon kernel."""
     cuda_spills = cuda_spill_stores(compiled)
     if cuda_spills is not None:
         return cuda_spills
     spills = int(getattr(getattr(compiled, "metadata", None), "global_scratch_size", 0) or 0)
     spills += int(getattr(compiled, "n_spills", 0) or 0)
     amdgcn = getattr(compiled, "asm", {}).get("amdgcn", "")
-    for pat in _AMD_SPILL_PATTERNS:
+    patterns = (
+        (*_AMD_SPILL_PATTERNS, _AMD_SGPR_SPILL_PATTERN) if include_amd_sgpr else _AMD_SPILL_PATTERNS
+    )
+    for pat in patterns:
         m = re.search(pat, amdgcn)
         if m:
             spills += int(m.group(1))
@@ -154,7 +161,7 @@ def triton_spills(
             raise RuntimeError(
                 f"Spill probe did not launch {getattr(kernel, '__name__', kernel)!r}"
             )
-        worst = max(worst, *(_compiled_spills(compiled) for compiled in launched))
+        worst = max(worst, *(compiled_spills(compiled) for compiled in launched))
     return worst
 
 
@@ -590,6 +597,7 @@ __all__ = [
     "StageReport",
     "TournamentConfig",
     "UnsupportedCandidateError",
+    "compiled_spills",
     "compress_rules",
     "default_allclose",
     "default_compile_workers",
