@@ -784,7 +784,16 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
                 f"{sorted(allowed_stages)} for {defn.tuning.__name__}"
             )
 
-    # --describe formatting succeeds on CPU for both NVIDIA and AMD stages,
+    hip_linear = engine.select_stages(
+        ["trellis_linear"], target=AcceleratorTarget("hip", "gfx1201")
+    )
+    cuda_linear = engine.select_stages(
+        ["trellis_linear"], target=AcceleratorTarget("cuda", "sm120")
+    )
+    assert [s.stage_id for s in hip_linear] == ["trellis_linear.gemm", "trellis_linear.gemv"]
+    assert [s.stage_id for s in cuda_linear] == ["trellis_linear.gemm", "trellis_linear.gemv"]
+
+    # --describe formatting succeeds on CPU for both trellis_kv and trellis_linear stages,
     # including partial-shape subsets (must not drop candidates on missing catch-all dims).
     nv_desc = engine.describe_stage_space(cuda_stages[0], AcceleratorTarget("cuda", "sm120"))
     assert "PrefillM1WSConfig" in nv_desc
@@ -795,21 +804,24 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
     amd_desc = engine.describe_stage_space(hip_stages[1], AcceleratorTarget("hip", "gfx1201"))
     assert "TailConfig" in amd_desc
     assert "Production coverage: 14/14" in amd_desc
+    nv_lin_desc = engine.describe_stage_space(cuda_linear[0], AcceleratorTarget("cuda", "sm120"))
+    assert "NvidiaGemmRegimeConfig" in nv_lin_desc
+    assert "Production coverage: 5/5" in nv_lin_desc
+    amd_lin_desc = engine.describe_stage_space(hip_linear[0], AcceleratorTarget("hip", "gfx1201"))
+    assert "AmdGemmTileConfig" in amd_lin_desc
+    assert "Production coverage: 14/14" in amd_lin_desc
 
-    # Every .rules table in trellis_kv tuning.json has an autotune stage (0 manual-only).
+    # Every .rules table across all modern tuning.json files has an autotune stage (0 manual-only).
     coverage = engine.stage_coverage_summary()
-    trellis_cov = [row for row in coverage if "_trellis_kv" in row[0]]
-    assert trellis_cov
-    assert all(status != "manual-only" for _, _, status in trellis_cov), (
-        f"Uncovered trellis_kv tuning.json rules stages: {trellis_cov}"
+    assert coverage
+    assert all(status != "manual-only" for _, _, status in coverage), (
+        f"Uncovered tuning.json rules stages: {coverage}"
     )
-
-    # Trellis linear tuning.json *.rules tables are auto-discovered for Model C readiness.
-    linear_cov = [(label, stage) for label, stage, _ in coverage if "convrot/trellis" in label]
+    linear_cov = [row for row in coverage if "convrot/trellis" in row[0]]
     assert linear_cov == [
-        ("ops/_linear/convrot/trellis/_amd", "gemv"),
-        ("ops/_linear/convrot/trellis/_amd", "gemm"),
-        ("ops/_linear/convrot/trellis/_nvidia", "gemm"),
+        ("ops/_linear/convrot/trellis/_amd", "gemv", "report-only"),
+        ("ops/_linear/convrot/trellis/_amd", "gemm", "writable"),
+        ("ops/_linear/convrot/trellis/_nvidia", "gemm", "writable"),
     ]
 
     # Duplicate registrations and invalid stage attributes fail loudly.
