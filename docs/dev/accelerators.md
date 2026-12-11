@@ -68,18 +68,26 @@ control plane, per-accelerator compute & tuning**:
      folder.
 - **Strict framework naming & contract-owned stage vocabulary inside 4-role packages**
   (all zero-allowlist in `tests/test_architecture.py`):
-  - **Canonical feature layout** (`test_four_role_feature_layout`): every migrated 4-role feature
-    standardizes on `contracts.py` + `dispatch.py` and retires legacy `_backend.py`, `driver.py`,
-    and `policy.py` / `_policy.py` files (both at the feature root and inside `_nvidia/`/`_amd/`).
-  - **Role suffixes** (`test_four_role_role_suffixes`):
+  - **Canonical feature layout & exports** (`test_four_role_feature_layout`): every migrated 4-role
+    feature standardizes on `contracts.py` + `dispatch.py`, retires legacy `_backend.py`,
+    `driver.py`, and `policy.py` / `_policy.py` files, declares explicit `__all__` on all core
+    4-role modules (`contracts.py`, `dispatch.py`, `tuning.py`, `backend.py`, `launch.py`,
+    `kernels/__init__.py`), and exports public (no leading `_`) GPU kernel names from vendor
+    `kernels/__init__.__all__` (internal device helpers stay `_private`).
+  - **Role suffixes & vendor prefixes** (`test_four_role_role_suffixes`,
+    `test_vendor_launchers_are_thin_runners`):
     - `tuning.py` / `_tuning.py`: public classes end in `*Config` (static leaf knobs), `*Rule`,
-      or `*Tuning` (`*ArchTuning` for the per-GPU root table loaded from `tuning.json`).
-    - `launch.py`: public classes end in `*Launch` (resolved dynamic launch specs).
-    - `backend.py`: exports `BACKEND`, `make_backend(arch=None)`, and `*Backend`.
-    - `contracts.py`: vendor-neutral `*Plan` / `*Inputs` (CPU shapes, zero tensors) / `*Operands`
-      (runtime GPU tensor bundles) / `*Backend`, with statically typed callbacks — zero untyped
-      `Callable[..., ...]` (`test_four_role_contracts_are_statically_typed`) and never `*Config`,
-      `*Rule`, `*Tuning`, `*Schedule`, or `*Launch`.
+      or `*Tuning` (`*ArchTuning` for the per-GPU root table loaded from `tuning.json`). Inside
+      `_nvidia/` and `_amd/`, public classes start with `Nvidia*` / `Amd*`, and `tuning.py`
+      exports `TUNING_DATA_PATH`, `ARCH_TUNINGS`, `VENDOR_STAGES`, `supports_target`,
+      `resolve_arch_tuning`, and `validate_tuning`.
+    - `launch.py`: public classes match `[Nvidia|Amd]*Launch` (resolved dynamic launch specs), and
+      public launcher functions omit redundant `nvidia_`/`amd_`/`_nvidia`/`_amd` prefixes/suffixes.
+    - `backend.py`: exports `BACKEND`, `make_backend(arch=None)`, and `[Nvidia|Amd]*Backend`.
+    - `contracts.py`: vendor-neutral classes end in `*Inputs` (CPU shapes, zero tensors),
+      `*Operands` (runtime GPU tensor bundles), `*Plan`, `*Backend`, or `*Candidate`, with
+      statically typed callbacks — zero untyped `Callable[..., ...]`
+      (`test_four_role_contracts_are_statically_typed`).
   - **Contract-owned stage vocabulary** (`test_four_role_stage_vocabulary`):
     - `contracts.py` declares `SHARED_STAGES: frozenset[str]` once for all cross-vendor stages
       (e.g. `{"gemv", "gemm", "scratch"}` or `{"encoder", "sparse_union", "frozen", "tail", "reduce"}`).

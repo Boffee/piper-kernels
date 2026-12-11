@@ -405,7 +405,7 @@ def test_trellis_kv_amd_split_k_invariants(
         == 1
     )
 
-    if isinstance(frozen, _trellis_kv_amd_policy.DecodeM0Config):
+    if isinstance(frozen, _trellis_kv_amd_policy.AmdDecodeM0Config):
         # Unified MODE 0 (32 tok/tile): K=256 blocks (1024 tokens -> 32 tiles) fills 1 CTA/CU
         # (sk=32) and K=512 blocks (2048 tokens -> 64 tiles) fills 2 CTAs/CU (sk=64) for both D.
         k256_tiles = 1024 // frozen.tile
@@ -582,7 +582,7 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
             arch="gfx1201",
         )
     for bad_threads in (128, 300):
-        with pytest.raises(ValueError, match="EncoderTuning"):
+        with pytest.raises(ValueError, match="AmdEncoderTuning"):
             _trellis_kv_amd_policy.validate_tuning(
                 replace(
                     gfx1201,
@@ -591,7 +591,7 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
                 arch="gfx1201",
             )
 
-    # AMD encoder planner honors EncoderTuning.wgp_max_threads instead of hardcoding 1024.
+    # AMD encoder planner honors AmdEncoderTuning.wgp_max_threads instead of hardcoding 1024.
     plan_default = _trellis_kv_amd_backend.make_backend(gfx1201).plan_encoder_for_wgps(
         bpw=3, num_wgps=32, head_dim=128, total_tokens=2048, fuse_kv=True
     )

@@ -52,7 +52,7 @@ NVIDIA_SPARSE_UNION_HASH_WARPS = 16
 
 
 @dataclass(frozen=True, slots=True)
-class DecodeM0Config:
+class NvidiaDecodeM0Config:
     """NVIDIA MODE 0 (low-M Split-N / Split-D) frozen-KV decode kernel config."""
 
     bm: int
@@ -65,7 +65,7 @@ class DecodeM0Config:
 
 
 @dataclass(frozen=True, slots=True)
-class PrefillM1Config:
+class NvidiaPrefillM1Config:
     """NVIDIA SM8x synchronous MODE 1 (cooperative prefill/MTP) kernel config."""
 
     bm: int
@@ -77,7 +77,7 @@ class PrefillM1Config:
 
 
 @dataclass(frozen=True, slots=True)
-class PrefillM1WSConfig:
+class NvidiaPrefillM1WSConfig:
     """NVIDIA SM12x warp-specialized ping-pong MODE 1 prefill/MTP kernel config."""
 
     bm: int
@@ -88,11 +88,11 @@ class PrefillM1WSConfig:
     max_splits: int = 256
 
 
-type FrozenConfig = DecodeM0Config | PrefillM1Config | PrefillM1WSConfig
+type NvidiaFrozenConfig = NvidiaDecodeM0Config | NvidiaPrefillM1Config | NvidiaPrefillM1WSConfig
 
 
 @dataclass(frozen=True, slots=True)
-class ReduceConfig:
+class NvidiaReduceConfig:
     """NVIDIA Split-KV unrotate reduction kernel ``(BLOCK_S, num_warps)`` config."""
 
     block_s: int
@@ -100,7 +100,7 @@ class ReduceConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class EncoderConfig:
+class NvidiaEncoderConfig:
     """NVIDIA fused circular Viterbi + paged traceback encoder kernel config."""
 
     thr: int
@@ -113,17 +113,17 @@ class EncoderConfig:
 
     def __post_init__(self) -> None:
         if self.pairs not in (1, 4):
-            raise ValueError(f"EncoderConfig.pairs must be 1 or 4, got {self.pairs}")
+            raise ValueError(f"NvidiaEncoderConfig.pairs must be 1 or 4, got {self.pairs}")
         if self.smem_bp and (self.grps != 1 or self.pairs != 1):
-            raise ValueError("EncoderConfig with smem_bp=True requires grps=1 and pairs=1")
+            raise ValueError("NvidiaEncoderConfig with smem_bp=True requires grps=1 and pairs=1")
 
 
 @dataclass(frozen=True, slots=True)
-class EncoderRule:
+class NvidiaEncoderRule:
     """Flat first-match-wins Viterbi encoder rule over ``(bpw, d, total_pairs / num_sms)``."""
 
     bpw: int
-    cfg: EncoderConfig
+    cfg: NvidiaEncoderConfig
     d: int | None = None
     max_pps: int | None = None
 
@@ -134,24 +134,24 @@ class EncoderRule:
 
 
 @dataclass(frozen=True, slots=True)
-class EncoderTuning:
+class NvidiaEncoderTuning:
     """Encoder RHT warps, L2 scratch budget, and first-match rule table."""
 
     rht_num_warps: int
     l2_budget_mb: int
-    rules: tuple[EncoderRule, ...]
+    rules: tuple[NvidiaEncoderRule, ...]
 
 
 @dataclass(frozen=True, slots=True)
-class FrozenTuning:
+class NvidiaFrozenTuning:
     """Frozen attention workspace cap and per-head_dim kernel rule table."""
 
     split_k_workspace_bytes: int
-    rules: tuple[Rule[FrozenConfig], ...]
+    rules: tuple[Rule[NvidiaFrozenConfig], ...]
 
 
 @dataclass(frozen=True, slots=True)
-class TailTuning:
+class NvidiaTailTuning:
     """Live-tail fused-cap thresholds, SM residency, and separate-tail rule table."""
 
     fused_max_seq_q: int
@@ -162,12 +162,12 @@ class TailTuning:
 
 
 @dataclass(frozen=True, slots=True)
-class ReduceTuning:
+class NvidiaReduceTuning:
     """Split-KV reduction two-stage cutoffs and unrotate rule table."""
 
     stage1_min_split_k: int
     stage1_chunk_s: int
-    rules: tuple[ReduceRule[ReduceConfig], ...]
+    rules: tuple[ReduceRule[NvidiaReduceConfig], ...]
     stage1_warps: int = 4
     stage1_max_rows_div: int = 2
 
@@ -177,11 +177,11 @@ class NvidiaArchTuning:
     """Complete, self-contained tuning profile for one NVIDIA architecture."""
 
     pdl_epilogue: bool
-    encoder: EncoderTuning
+    encoder: NvidiaEncoderTuning
     sparse_union: SparseUnionTuning
-    frozen: FrozenTuning
-    tail: TailTuning
-    reduce: ReduceTuning
+    frozen: NvidiaFrozenTuning
+    tail: NvidiaTailTuning
+    reduce: NvidiaReduceTuning
     pdl_max_prep_grid_x: int = 256
     pdl_max_epilogue_tokens: int = 8
 
@@ -196,9 +196,9 @@ VENDOR_STAGES: frozenset[str] = frozenset(
 )
 TAG_TYPES: Mapping[str, type] = MappingProxyType(
     {
-        "decode_m0": DecodeM0Config,
-        "prefill_m1": PrefillM1Config,
-        "prefill_m1_ws": PrefillM1WSConfig,
+        "decode_m0": NvidiaDecodeM0Config,
+        "prefill_m1": NvidiaPrefillM1Config,
+        "prefill_m1_ws": NvidiaPrefillM1WSConfig,
         "hash": SparseUnionHashConfig,
         "bitonic": SparseUnionBitonicConfig,
         "shared": SparseUnionSharedConfig,
@@ -242,23 +242,23 @@ def smem_bytes_for_1pair_bp(bpw: int, head_dim: int, double_buf: bool) -> int:
 
 
 def match_reduce_rule(
-    tuning: ReduceTuning,
+    tuning: NvidiaReduceTuning,
     *,
     has_frozen: bool,
     reduce_split_k: int,
-) -> ReduceConfig:
+) -> NvidiaReduceConfig:
     """Return the first Split-KV reduction rule matching ``reduce_split_k``."""
     return match_split_k_rule(tuning.rules, has_frozen=has_frozen, split_k=reduce_split_k)
 
 
-def _validate_encoder_config(cfg: EncoderConfig, bpw: int) -> EncoderConfig:
+def _validate_encoder_config(cfg: NvidiaEncoderConfig, bpw: int) -> NvidiaEncoderConfig:
     cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
     if cfg.thr * cfg.st != cap:
         raise ValueError(f"Encoder geometry mismatch for bpw={bpw}: {cfg.thr} * {cfg.st} != {cap}")
     return cfg
 
 
-def match_throughput_encoder(tuning: EncoderTuning, *, bpw: int) -> EncoderConfig:
+def match_throughput_encoder(tuning: NvidiaEncoderTuning, *, bpw: int) -> NvidiaEncoderConfig:
     """Return the catch-all large-batch throughput encoder config for ``bpw``."""
     for rule in tuning.rules:
         if rule.bpw == bpw and rule.d is None and rule.max_pps is None:
@@ -267,13 +267,13 @@ def match_throughput_encoder(tuning: EncoderTuning, *, bpw: int) -> EncoderConfi
 
 
 def match_encoder_rule(
-    tuning: EncoderTuning,
+    tuning: NvidiaEncoderTuning,
     *,
     bpw: int,
     head_dim: int,
     total_pairs: int,
     num_sms: int,
-) -> EncoderConfig:
+) -> NvidiaEncoderConfig:
     """Return the first Viterbi encoder config matching ``(bpw, head_dim, pairs / num_sms)``."""
     if total_pairs <= 0 or num_sms <= 0:
         return match_throughput_encoder(tuning, bpw=bpw)
@@ -288,7 +288,7 @@ def match_encoder_rule(
 
 
 def select_split_k(
-    frozen: FrozenConfig,
+    frozen: NvidiaFrozenConfig,
     *,
     workspace_bytes: int,
     base_ctas: int,
@@ -312,10 +312,10 @@ def select_split_k(
 # ---------------------------------------------------------------------------
 
 
-def _validate_nvidia_encoder(enc: EncoderTuning, *, arch: str | None) -> None:
+def _validate_nvidia_encoder(enc: NvidiaEncoderTuning, *, arch: str | None) -> None:
     smem_cap = 163_840 if arch == "sm80" else 98_304
     if not is_power_of_2(enc.rht_num_warps) or enc.l2_budget_mb < 1:
-        raise ValueError(f"Invalid NVIDIA EncoderTuning: {enc}")
+        raise ValueError(f"Invalid NVIDIA NvidiaEncoderTuning: {enc}")
     for bpw in (2, 3, 4, 5, 6):
         tp = match_throughput_encoder(enc, bpw=bpw)
         if tp.pairs != 4 or tp.smem_bp:
@@ -343,7 +343,7 @@ def _validate_nvidia_encoder(enc: EncoderTuning, *, arch: str | None) -> None:
             or cfg.st not in valid_st
             or cfg.ctas < 1
         ):
-            raise ValueError(f"Invalid NVIDIA EncoderConfig for bpw={rule.bpw}: {cfg}")
+            raise ValueError(f"Invalid NVIDIA NvidiaEncoderConfig for bpw={rule.bpw}: {cfg}")
         if cfg.smem_bp and arch is not None:
             dims = (rule.d,) if rule.d is not None else (128, 256)
             for d in dims:
@@ -356,32 +356,32 @@ def _validate_nvidia_encoder(enc: EncoderTuning, *, arch: str | None) -> None:
 
 
 def _validate_nvidia_frozen_cfg(
-    d: int, cfg: FrozenConfig, *, is_sm8x: bool, arch: str | None
+    d: int, cfg: NvidiaFrozenConfig, *, is_sm8x: bool, arch: str | None
 ) -> None:
     if cfg.ctas < 1 or cfg.max_splits < 1 or cfg.tile < 32 or cfg.tile % 32 != 0:
         raise ValueError(f"Invalid NVIDIA frozen config for d={d}: {cfg}")
     if cfg.maxnreg is not None and not 64 <= cfg.maxnreg <= 255:
         raise ValueError(f"Invalid maxnreg in NVIDIA frozen config {cfg}")
-    if isinstance(cfg, DecodeM0Config):
+    if isinstance(cfg, NvidiaDecodeM0Config):
         expected_tile = 32 if d == 256 else cfg.warps * 32
         valid_warps = (2,) if d == 256 else (2, 4)
         if cfg.bm != 16 or cfg.warps not in valid_warps or cfg.tile != expected_tile:
-            raise ValueError(f"Invalid NVIDIA DecodeM0Config for d={d}: {cfg}")
+            raise ValueError(f"Invalid NVIDIA NvidiaDecodeM0Config for d={d}: {cfg}")
         if is_sm8x and cfg.pdl:
-            raise ValueError(f"DecodeM0Config.pdl requires SM12x, invalid for {arch}")
-    elif isinstance(cfg, PrefillM1WSConfig):
+            raise ValueError(f"NvidiaDecodeM0Config.pdl requires SM12x, invalid for {arch}")
+    elif isinstance(cfg, NvidiaPrefillM1WSConfig):
         if is_sm8x:
-            raise ValueError(f"PrefillM1WSConfig requires SM12x, invalid for {arch}")
+            raise ValueError(f"NvidiaPrefillM1WSConfig requires SM12x, invalid for {arch}")
         expected_warps = 4 if (d == 128 and cfg.bm == 64) else 8
         if cfg.bm not in (64, 128) or cfg.warps != expected_warps or cfg.tile != 64:
-            raise ValueError(f"Invalid NVIDIA PrefillM1WSConfig for d={d}: {cfg}")
+            raise ValueError(f"Invalid NVIDIA NvidiaPrefillM1WSConfig for d={d}: {cfg}")
     else:
         expected_warps = 4 if (d == 128 and cfg.bm == 64) else 8
         if cfg.bm not in (64, 128) or cfg.warps != expected_warps or cfg.tile != 64:
-            raise ValueError(f"Invalid NVIDIA PrefillM1Config for d={d}: {cfg}")
+            raise ValueError(f"Invalid NVIDIA NvidiaPrefillM1Config for d={d}: {cfg}")
 
 
-def _validate_nvidia_frozen(tuning: FrozenTuning, *, arch: str | None) -> None:
+def _validate_nvidia_frozen(tuning: NvidiaFrozenTuning, *, arch: str | None) -> None:
     is_sm8x = arch is not None and arch.startswith("sm8")
     if tuning.split_k_workspace_bytes < 1:
         raise ValueError("frozen.split_k_workspace_bytes must be >= 1")
@@ -393,7 +393,7 @@ def _validate_nvidia_frozen(tuning: FrozenTuning, *, arch: str | None) -> None:
             _validate_nvidia_frozen_cfg(d, r.cfg, is_sm8x=is_sm8x, arch=arch)
 
 
-def _validate_nvidia_tail_and_reduce(tail: TailTuning, red: ReduceTuning) -> None:
+def _validate_nvidia_tail_and_reduce(tail: NvidiaTailTuning, red: NvidiaReduceTuning) -> None:
     if tail.fused_max_seq_q < 0 or tail.fused_max_cap < 0:
         raise ValueError("tail fused caps must be >= 0")
     if tail.ctas_per_sm < 1 or tail.max_splits < 1:
@@ -405,12 +405,12 @@ def _validate_nvidia_tail_and_reduce(tail: TailTuning, red: ReduceTuning) -> Non
         or red.stage1_warps < 1
         or red.stage1_max_rows_div < 1
     ):
-        raise ValueError("Invalid NVIDIA ReduceTuning stage1 parameters")
+        raise ValueError("Invalid NVIDIA NvidiaReduceTuning stage1 parameters")
     if not any(r.max_split_k is None for r in red.rules):
         raise ValueError("reduce.rules missing catch-all (max_split_k=None) rule")
     for r in red.rules:
         if not is_power_of_2(r.cfg.block_s) or not is_power_of_2(r.cfg.warps):
-            raise ValueError(f"Invalid NVIDIA ReduceConfig: {r.cfg}")
+            raise ValueError(f"Invalid NVIDIA NvidiaReduceConfig: {r.cfg}")
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
@@ -440,18 +440,20 @@ __all__ = [
     "NVIDIA_SPARSE_UNION_HASH_WARPS",
     "TAG_TYPES",
     "TUNING_DATA_PATH",
-    "DecodeM0Config",
-    "EncoderConfig",
-    "EncoderRule",
-    "EncoderTuning",
-    "FrozenConfig",
-    "FrozenTuning",
+    "VENDOR_STAGES",
     "NvidiaArchTuning",
-    "PrefillM1Config",
-    "PrefillM1WSConfig",
-    "ReduceConfig",
+    "NvidiaDecodeM0Config",
+    "NvidiaEncoderConfig",
+    "NvidiaEncoderRule",
+    "NvidiaEncoderTuning",
+    "NvidiaFrozenConfig",
+    "NvidiaFrozenTuning",
+    "NvidiaPrefillM1Config",
+    "NvidiaPrefillM1WSConfig",
+    "NvidiaReduceConfig",
+    "NvidiaReduceTuning",
+    "NvidiaTailTuning",
     "ReduceRule",
-    "ReduceTuning",
     "Rule",
     "SparseUnionBitonicConfig",
     "SparseUnionConfig",
@@ -460,7 +462,6 @@ __all__ = [
     "SparseUnionSharedConfig",
     "SparseUnionTuning",
     "TailConfig",
-    "TailTuning",
     "clamp_sparse_union",
     "match_encoder_rule",
     "match_reduce_rule",

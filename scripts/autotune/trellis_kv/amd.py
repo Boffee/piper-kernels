@@ -49,19 +49,19 @@ _HASH_UCAP = amd_tuning.AMD_SPARSE_UNION_HASH_MAX_UCAP
 # ---------------------------------------------------------------------------
 
 
-def _frozen_kernel(cfg: amd_tuning.FrozenConfig) -> object:
-    if isinstance(cfg, amd_tuning.DecodeM0Config):
-        return amd_kernels._trellis_decode_m0_amd_kernel
-    return amd_kernels._trellis_prefill_m1_amd_kernel
+def _frozen_kernel(cfg: amd_tuning.AmdFrozenConfig) -> object:
+    if isinstance(cfg, amd_tuning.AmdDecodeM0Config):
+        return amd_kernels.trellis_decode_m0_amd_kernel
+    return amd_kernels.trellis_prefill_m1_amd_kernel
 
 
 def _prepare_frozen(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, int], amd_tuning.FrozenConfig]:
+) -> StageHarness[tuple[int, int], amd_tuning.AmdFrozenConfig]:
     prod = amd_tuning.resolve_arch_tuning(target)
 
     @cache
-    def make_be(d: int, cfg: amd_tuning.FrozenConfig) -> amd_backend.AmdBackend:
+    def make_be(d: int, cfg: amd_tuning.AmdFrozenConfig) -> amd_backend.AmdBackend:
         return amd_backend.make_backend(
             replace(prod, frozen=replace(prod.frozen, rules=(Rule(d=d, cfg=cfg),)))
         )
@@ -80,7 +80,7 @@ FROZEN = register_stage(
         shapes=tuple((d, m) for d in (128, 256) for m in (1, 8, 16, 32, 64, 128, 256)),
         space=(
             CandidateFamily(
-                amd_tuning.DecodeM0Config,
+                amd_tuning.AmdDecodeM0Config,
                 when=Guard("decode kernel targets small M (<=32)", lambda _t, s: s[1] <= 32),
                 axes={
                     "bm": 16,
@@ -90,7 +90,7 @@ FROZEN = register_stage(
                 },
             ),
             CandidateFamily(
-                amd_tuning.PrefillM1Config,
+                amd_tuning.AmdPrefillM1Config,
                 when=Guard("prefill kernel targets M >= 16", lambda _t, s: s[1] >= 16),
                 axes={
                     ("bm", "warps"): ((64, 4), (128, 8), (256, 16)),
@@ -181,7 +181,7 @@ REDUCE = register_stage(
         shapes=REDUCE_SHAPES,
         space=(
             CandidateFamily(
-                amd_tuning.ReduceConfig,
+                amd_tuning.AmdReduceConfig,
                 axes={"block_s": (4, 8, 16, 32), "warps": (1, 2, 4, 8)},
                 derive={"last_cta_warps": lambda _t, _s, f: max(4, f["warps"])},
             ),

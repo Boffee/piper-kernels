@@ -69,21 +69,21 @@ def _encoder_smem_cap(target: AcceleratorTarget) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _frozen_kernel(cfg: nv_tuning.FrozenConfig) -> object:
-    if isinstance(cfg, nv_tuning.DecodeM0Config):
-        return nv_kernels._trellis_decode_m0_nvidia_kernel
-    if isinstance(cfg, nv_tuning.PrefillM1WSConfig):
-        return nv_kernels._trellis_prefill_m1_ws_sm12x_nvidia_kernel
-    return nv_kernels._trellis_prefill_m1_nvidia_kernel
+def _frozen_kernel(cfg: nv_tuning.NvidiaFrozenConfig) -> object:
+    if isinstance(cfg, nv_tuning.NvidiaDecodeM0Config):
+        return nv_kernels.trellis_decode_m0_nvidia_kernel
+    if isinstance(cfg, nv_tuning.NvidiaPrefillM1WSConfig):
+        return nv_kernels.trellis_prefill_m1_ws_sm12x_nvidia_kernel
+    return nv_kernels.trellis_prefill_m1_nvidia_kernel
 
 
 def _prepare_frozen(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, int], nv_tuning.FrozenConfig]:
+) -> StageHarness[tuple[int, int], nv_tuning.NvidiaFrozenConfig]:
     prod = nv_tuning.resolve_arch_tuning(target)
 
     @cache
-    def make_be(d: int, cfg: nv_tuning.FrozenConfig) -> nv_backend.NvidiaBackend:
+    def make_be(d: int, cfg: nv_tuning.NvidiaFrozenConfig) -> nv_backend.NvidiaBackend:
         return nv_backend.make_backend(
             replace(prod, frozen=replace(prod.frozen, rules=(Rule(d=d, cfg=cfg),)))
         )
@@ -113,7 +113,7 @@ FROZEN = register_stage(
         shapes=tuple((d, m) for d in (128, 256) for m in (1, 8, 16, 32, 64, 128, 256, 512)),
         space=(
             CandidateFamily(
-                nv_tuning.DecodeM0Config,
+                nv_tuning.NvidiaDecodeM0Config,
                 when=Guard("decode kernel targets small M (<=32)", lambda _t, s: s[1] <= 32),
                 axes={
                     "bm": 16,
@@ -125,13 +125,13 @@ FROZEN = register_stage(
                 derive={"tile": lambda _t, s, f: 32 if s[0] == 256 else f["warps"] * 32},
             ),
             CandidateFamily(
-                nv_tuning.PrefillM1Config,
+                nv_tuning.NvidiaPrefillM1Config,
                 when=Guard("prefill kernel targets M >= 16", lambda _t, s: s[1] >= 16),
                 axes=_PREFILL_AXES,
                 derive=_PREFILL_DERIVE,
             ),
             CandidateFamily(
-                nv_tuning.PrefillM1WSConfig,
+                nv_tuning.NvidiaPrefillM1WSConfig,
                 when=Guard(
                     "warp-specialized TMA prefill requires SM12x and M >= 16",
                     lambda t, s: t.is_sm12x and s[1] >= 16,
@@ -222,7 +222,7 @@ REDUCE = register_stage(
         shapes=REDUCE_SHAPES,
         space=(
             CandidateFamily(
-                nv_tuning.ReduceConfig,
+                nv_tuning.NvidiaReduceConfig,
                 axes={"block_s": (4, 8, 16, 32), "warps": (1, 2, 4, 8)},
             ),
         ),
@@ -348,7 +348,7 @@ SPARSE_UNION = register_stage(
 
 def _encoder_prod_cfg(
     arch: nv_tuning.NvidiaArchTuning, shape: tuple[str, int, int]
-) -> nv_tuning.EncoderConfig:
+) -> nv_tuning.NvidiaEncoderConfig:
     tier, bpw, d = shape
     if tier == "smem":
         return nv_tuning.match_encoder_rule(
@@ -369,19 +369,19 @@ def _encoder_prod_cfg(
 def _validate_encoder_cand(
     target: AcceleratorTarget,
     shape: tuple[str, int, int],
-    cfg: nv_tuning.EncoderConfig,
+    cfg: nv_tuning.NvidiaEncoderConfig,
 ) -> None:
     tier, bpw, d = shape
     base = nv_tuning.resolve_arch_tuning(target)
     if tier == "smem":
         rules = (
-            nv_tuning.EncoderRule(bpw=bpw, d=d, max_pps=cfg.ctas, cfg=cfg),
+            nv_tuning.NvidiaEncoderRule(bpw=bpw, d=d, max_pps=cfg.ctas, cfg=cfg),
             *base.encoder.rules,
         )
     elif tier in ("small_1pair", "medium_1pair"):
         max_pps = 8 if tier == "small_1pair" else 50
         rules = (
-            nv_tuning.EncoderRule(bpw=bpw, max_pps=max_pps, cfg=cfg),
+            nv_tuning.NvidiaEncoderRule(bpw=bpw, max_pps=max_pps, cfg=cfg),
             *base.encoder.rules,
         )
     else:
@@ -395,7 +395,7 @@ def _validate_encoder_cand(
 
 def _prepare_encoder(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[str, int, int], nv_tuning.EncoderConfig]:
+) -> StageHarness[tuple[str, int, int], nv_tuning.NvidiaEncoderConfig]:
     prod = nv_tuning.resolve_arch_tuning(target)
     sms = max(1, device_sm_count(dev))
 
@@ -403,17 +403,19 @@ def _prepare_encoder(
         return max(floor, (pps * sms + 127) // 128)
 
     @cache
-    def make_be(bpw: int, cfg: nv_tuning.EncoderConfig) -> nv_backend.NvidiaBackend:
+    def make_be(bpw: int, cfg: nv_tuning.NvidiaEncoderConfig) -> nv_backend.NvidiaBackend:
         return nv_backend.make_backend(
             replace(
                 prod,
-                encoder=replace(prod.encoder, rules=(nv_tuning.EncoderRule(bpw=bpw, cfg=cfg),)),
+                encoder=replace(
+                    prod.encoder, rules=(nv_tuning.NvidiaEncoderRule(bpw=bpw, cfg=cfg),)
+                ),
             )
         )
 
     def _runner(
         num_pages: int, d: int, bpw: int
-    ) -> Callable[[nv_tuning.EncoderConfig], torch.Tensor]:
+    ) -> Callable[[nv_tuning.NvidiaEncoderConfig], torch.Tensor]:
         gen = torch.Generator(device=dev).manual_seed(500 + num_pages + d + bpw)
         k = torch.randn((num_pages, 64, 2, d), generator=gen, device=dev, dtype=torch.bfloat16)
         v = torch.randn((num_pages, 64, 2, d), generator=gen, device=dev, dtype=torch.bfloat16)
@@ -422,7 +424,7 @@ def _prepare_encoder(
             num_pages, 2, d, page_tokens=64, key_bpw=bpw, value_bpw=bpw, device=dev
         )
 
-        def _run(cfg: nv_tuning.EncoderConfig) -> torch.Tensor:
+        def _run(cfg: nv_tuning.NvidiaEncoderConfig) -> torch.Tensor:
             freeze_trellis_kv_pages_dispatch(
                 k,
                 v,
@@ -440,12 +442,12 @@ def _prepare_encoder(
         return _run
 
     @cache
-    def _spill_runner(d: int, bpw: int) -> Callable[[nv_tuning.EncoderConfig], torch.Tensor]:
+    def _spill_runner(d: int, bpw: int) -> Callable[[nv_tuning.NvidiaEncoderConfig], torch.Tensor]:
         return _runner(1, d, bpw)
 
     def runners(
         shape: tuple[str, int, int],
-    ) -> list[Callable[[nv_tuning.EncoderConfig], torch.Tensor]]:
+    ) -> list[Callable[[nv_tuning.NvidiaEncoderConfig], torch.Tensor]]:
         tier, bpw, d = shape
         if tier == "smem":
             return [_runner(1, d, bpw)]
@@ -457,9 +459,9 @@ def _prepare_encoder(
             pages = _pages_for_pps(100, 64)
         return [_runner(pages, hd, bpw) for hd in (128, 256)]
 
-    def spills(shape: tuple[str, int, int], cfg: nv_tuning.EncoderConfig) -> int:
+    def spills(shape: tuple[str, int, int], cfg: nv_tuning.NvidiaEncoderConfig) -> int:
         run = _spill_runner(shape[2], shape[1])
-        return triton_spills(nv_kernels._v1_viterbi_encode_paged_nvidia_kernel, lambda: run(cfg))
+        return triton_spills(nv_kernels.v1_viterbi_encode_paged_nvidia_kernel, lambda: run(cfg))
 
     return StageHarness(
         runners=runners,
@@ -478,8 +480,8 @@ ENCODER = register_stage(
         shapes=_ENCODER_SHAPES,
         space=(
             CandidateFamily(
-                nv_tuning.EncoderConfig,
-                name="EncoderConfig[smem]",
+                nv_tuning.NvidiaEncoderConfig,
+                name="NvidiaEncoderConfig[smem]",
                 when=Guard("1-pair in-SMEM backpointer tier", lambda _t, s: s[0] == "smem"),
                 axes={
                     "pairs": 1,
@@ -497,8 +499,8 @@ ENCODER = register_stage(
                 },
             ),
             CandidateFamily(
-                nv_tuning.EncoderConfig,
-                name="EncoderConfig[1pair]",
+                nv_tuning.NvidiaEncoderConfig,
+                name="NvidiaEncoderConfig[1pair]",
                 when=Guard(
                     "1-pair non-SMEM small/medium batch tiers",
                     lambda _t, s: s[0] in ("small_1pair", "medium_1pair"),
@@ -514,8 +516,8 @@ ENCODER = register_stage(
                 derive={"st": lambda _t, s, f: (1 << (11 - s[1])) // f["thr"]},
             ),
             CandidateFamily(
-                nv_tuning.EncoderConfig,
-                name="EncoderConfig[throughput]",
+                nv_tuning.NvidiaEncoderConfig,
+                name="NvidiaEncoderConfig[throughput]",
                 when=Guard(
                     "4-pair kernel competes on medium_1pair and throughput tiers",
                     lambda _t, s: s[0] in ("medium_1pair", "throughput"),

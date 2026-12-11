@@ -17,7 +17,7 @@ from ..contracts import (
     TRELLIS_KV_STATE_BITS,
     EncoderOperands,
 )
-from .kernels import _v1_viterbi_encode_paged_nvidia_kernel
+from .kernels import v1_viterbi_encode_paged_nvidia_kernel
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +39,7 @@ class NvidiaEncoderLaunch:
     num_warps: int
 
 
-def launch_viterbi_encode_nvidia(
+def launch_viterbi_encode(
     operands: EncoderOperands,
     *,
     spec: NvidiaEncoderLaunch,
@@ -60,7 +60,7 @@ def launch_viterbi_encode_nvidia(
         x_rot_arg = operands.x_rot_t
 
     with device_context(dev):
-        _v1_viterbi_encode_paged_nvidia_kernel[(spec.grid_ctas,)](
+        v1_viterbi_encode_paged_nvidia_kernel[(spec.grid_ctas,)](
             w_arg,
             operands.q0_h2,
             bp_u32,
@@ -104,4 +104,4 @@ def launch_viterbi_encode_nvidia(
         )
 
 
-__all__ = ["NvidiaEncoderLaunch", "launch_viterbi_encode_nvidia"]
+__all__ = ["NvidiaEncoderLaunch", "launch_viterbi_encode"]

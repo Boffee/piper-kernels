@@ -252,7 +252,7 @@ def test_write_stage_rules_validates_and_updates_json_in_place(tmp_path: Path) -
     bad_rules = (
         nv_t.Rule(
             d=128,
-            cfg=nv_t.DecodeM0Config(bm=16, warps=2, tile=64, ctas=6, maxnreg=168, pdl=True),
+            cfg=nv_t.NvidiaDecodeM0Config(bm=16, warps=2, tile=64, ctas=6, maxnreg=168, pdl=True),
         ),
     )
     with pytest.raises(ValueError, match="d=256"):
@@ -776,7 +776,7 @@ def test_declarative_search_space_schema_refine_legality_and_describe() -> None:
         shapes=(4, 8, 16, 32),
         space=(
             engine.CandidateFamily(
-                nv_stages.nv_tuning.ReduceConfig,
+                nv_stages.nv_tuning.NvidiaReduceConfig,
                 axes={"block_s": (4, 8, 16, 32), "warps": (1, 2)},
             ),
         ),
@@ -844,7 +844,7 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
     sm120 = AcceleratorTarget("cuda", "sm120")
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     for stage_defn, tgt, token, cov in (
-        (cuda_stages[0], sm120, "PrefillM1WSConfig", "16/16"),
+        (cuda_stages[0], sm120, "NvidiaPrefillM1WSConfig", "16/16"),
         (hip_stages[1], gfx1201, "TailConfig", "14/14"),
         (cuda_linear[0], sm120, "NvidiaGemmRegimeConfig", "5/5"),
         (cuda_linear[1], sm120, "NvidiaGemvConfig", "48/48"),

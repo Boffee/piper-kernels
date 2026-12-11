@@ -285,7 +285,7 @@ def _merge_store_row_half(
 
 
 @gluon.jit
-def _trellis_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode kernel
+def trellis_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode kernel
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32
@@ -804,4 +804,4 @@ def _trellis_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode ke
         )  # fmt: skip
 
 
-__all__ = ["_trellis_decode_m0_nvidia_kernel"]
+__all__ = ["trellis_decode_m0_nvidia_kernel"]

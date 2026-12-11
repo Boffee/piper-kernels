@@ -493,7 +493,7 @@ def _viterbi_step_amd(
 
 
 @gluon.jit
-def _v1_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + traceback kernel
+def v1_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + traceback kernel
     w_pairs_u64_ptr,  # [(2,) num_groups, D, 2] uint64
     q0_h2_ptr,  # [2048] uint32
     bp_ptr,  # [grid_slots, T, BP_STEP_STRIDE] u16 (K=2) or u32 (K=3..6)
@@ -926,4 +926,4 @@ def _v1_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + traceba
         gl.inline_asm("", ("v",), [q_lds], (), is_pure=False)
 
 
-__all__ = ["_v1_viterbi_encode_paged_amd_kernel"]
+__all__ = ["v1_viterbi_encode_paged_amd_kernel"]

@@ -351,7 +351,7 @@ def _compile_trellis_encoder_nvidia(
     head_dim: int,
     bpw: int,
     page_tokens: int,
-    enc: _trellis_nvidia_tuning.EncoderConfig,
+    enc: _trellis_nvidia_tuning.NvidiaEncoderConfig,
     fuse_kv: bool,
 ):
     target = GPUTarget("cuda", architecture, 32)
@@ -405,7 +405,7 @@ def _compile_trellis_encoder_nvidia(
     }
     return compile_with_spill_stores(
         GluonASTSource(
-            _trellis_nvidia_kernels._v1_viterbi_encode_paged_nvidia_kernel,
+            _trellis_nvidia_kernels.v1_viterbi_encode_paged_nvidia_kernel,
             signature,
             constexprs=constants,
             attrs=attrs,
@@ -517,12 +517,12 @@ def test_trellis_kv_nvidia_viterbi_small_n_tiers_zero_spills(
         assert "ld.shared.b16" in compiled.asm["ptx"]
 
 
-def _select_trellis_decode_kernel(frozen: _trellis_nvidia_tuning.FrozenConfig):
-    if isinstance(frozen, _trellis_nvidia_tuning.DecodeM0Config):
-        return _trellis_nvidia_kernels._trellis_decode_m0_nvidia_kernel
-    if isinstance(frozen, _trellis_nvidia_tuning.PrefillM1WSConfig):
-        return _trellis_nvidia_kernels._trellis_prefill_m1_ws_sm12x_nvidia_kernel
-    return _trellis_nvidia_kernels._trellis_prefill_m1_nvidia_kernel
+def _select_trellis_decode_kernel(frozen: _trellis_nvidia_tuning.NvidiaFrozenConfig):
+    if isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config):
+        return _trellis_nvidia_kernels.trellis_decode_m0_nvidia_kernel
+    if isinstance(frozen, _trellis_nvidia_tuning.NvidiaPrefillM1WSConfig):
+        return _trellis_nvidia_kernels.trellis_prefill_m1_ws_sm12x_nvidia_kernel
+    return _trellis_nvidia_kernels.trellis_prefill_m1_nvidia_kernel
 
 
 @pytest.mark.parametrize("architecture", _TRELLIS_KV_NVIDIA_ARCHS)
@@ -575,7 +575,7 @@ def test_trellis_kv_nvidia_decode_zero_spills(
         AcceleratorTarget("cuda", f"sm{architecture}")
     )
     frozen = _trellis_nvidia_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
-    is_m0 = isinstance(frozen, _trellis_nvidia_tuning.DecodeM0Config)
+    is_m0 = isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config)
     constants = {
         "GQA": m_real if per_query else 4,
         "PACK_GQA": True if per_query else (m_real < 64),
@@ -629,7 +629,7 @@ def test_trellis_kv_nvidia_decode_zero_spills(
     else:
         assert "ldmatrix.sync.aligned.m8n8.x4.shared.b16" in compiled.asm["ptx"]
         assert "st.shared.v4.u32" in compiled.asm["ptx"]
-        if isinstance(frozen, _trellis_nvidia_tuning.PrefillM1WSConfig):
+        if isinstance(frozen, _trellis_nvidia_tuning.NvidiaPrefillM1WSConfig):
             assert "setmaxnreg." in compiled.asm["ptx"]
             assert "mbarrier.try_wait." in compiled.asm["ptx"]
 
@@ -1161,7 +1161,7 @@ def test_trellis_kv_nvidia_sparse_union_and_fallback_zero_spills(architecture: i
     ):
         compiled_h, spills_h = compile_with_spill_stores(
             GluonASTSource(
-                _trellis_nvidia_kernels._build_sparse_union_hash_nvidia_kernel,
+                _trellis_nvidia_kernels.build_sparse_union_hash_nvidia_kernel,
                 _TRELLIS_KV_UNION_SIG,
                 constexprs={
                     "G_Q": g_q,
@@ -1236,7 +1236,7 @@ def test_trellis_kv_nvidia_sparse_union_and_fallback_zero_spills(architecture: i
             "FALLBACK_M_PAD": fb_mpad,
             "HAS_FROZEN_PAGE_CAP": True,
         }
-        if isinstance(frozen, _trellis_nvidia_tuning.DecodeM0Config):
+        if isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config):
             consts["PDL_WAIT"] = False
             consts["PDL_LAUNCH_DEPENDENTS"] = False
         opts: dict[str, object] = {"num_warps": frozen.warps}
@@ -1260,7 +1260,7 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(architecture
     for hash_cap, g_q, mask_words in ((4096, 16, 2), (8192, 32, 4)):
         compiled_h, spills_h = compile_with_spill_stores(
             GluonASTSource(
-                _trellis_nvidia_kernels._build_sparse_union_hash_nvidia_kernel,
+                _trellis_nvidia_kernels.build_sparse_union_hash_nvidia_kernel,
                 _TRELLIS_KV_UNION_SIG,
                 constexprs={
                     "G_Q": g_q,
@@ -1337,8 +1337,8 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(architecture
 def test_trellis_kv_nvidia_prefill_split_k_do_not_specialize() -> None:
     """Keep split_k unspecialized so split_k=1 does not fold anti-spill zero_mask barriers."""
     for kernel in (
-        _trellis_nvidia_kernels._trellis_prefill_m1_nvidia_kernel,
-        _trellis_nvidia_kernels._trellis_prefill_m1_ws_sm12x_nvidia_kernel,
+        _trellis_nvidia_kernels.trellis_prefill_m1_nvidia_kernel,
+        _trellis_nvidia_kernels.trellis_prefill_m1_ws_sm12x_nvidia_kernel,
     ):
         assert "split_k" in kernel.do_not_specialize
 
@@ -1723,9 +1723,9 @@ def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None
                 nv_t.Rule(
                     d=256,
                     max_m=16,
-                    cfg=nv_t.DecodeM0Config(bm=16, warps=2, tile=32, ctas=4, maxnreg=255),
+                    cfg=nv_t.NvidiaDecodeM0Config(bm=16, warps=2, tile=32, ctas=4, maxnreg=255),
                 ),
-                nv_t.Rule(d=256, cfg=nv_t.PrefillM1Config(bm=64, warps=8, tile=64, ctas=1)),
+                nv_t.Rule(d=256, cfg=nv_t.NvidiaPrefillM1Config(bm=64, warps=8, tile=64, ctas=1)),
             ),
         ),
     )
@@ -1766,7 +1766,8 @@ def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None
             sm86_arch.frozen,
             rules=(
                 nv_t.Rule(
-                    d=256, cfg=nv_t.DecodeM0Config(bm=16, warps=2, tile=32, ctas=4, maxnreg=255)
+                    d=256,
+                    cfg=nv_t.NvidiaDecodeM0Config(bm=16, warps=2, tile=32, ctas=4, maxnreg=255),
                 ),
             ),
         ),
@@ -1808,12 +1809,12 @@ def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None
                 nv_t.Rule(
                     d=256,
                     max_m=1,
-                    cfg=nv_t.DecodeM0Config(bm=16, warps=2, tile=32, ctas=4, maxnreg=255),
+                    cfg=nv_t.NvidiaDecodeM0Config(bm=16, warps=2, tile=32, ctas=4, maxnreg=255),
                 ),
                 nv_t.Rule(
-                    d=256, max_m=64, cfg=nv_t.PrefillM1Config(bm=64, warps=8, tile=64, ctas=1)
+                    d=256, max_m=64, cfg=nv_t.NvidiaPrefillM1Config(bm=64, warps=8, tile=64, ctas=1)
                 ),
-                nv_t.Rule(d=256, cfg=nv_t.PrefillM1Config(bm=128, warps=8, tile=64, ctas=1)),
+                nv_t.Rule(d=256, cfg=nv_t.NvidiaPrefillM1Config(bm=128, warps=8, tile=64, ctas=1)),
             ),
         ),
     )
@@ -1841,14 +1842,16 @@ def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None
     assert fb_plan.use_sparse_union is True
     assert fb_plan.fallback_pass is not None
     assert fb_plan.fallback_pass.block_m == 16
-    assert fb_plan.fallback_pass.kernel is _trellis_nvidia_kernels._trellis_decode_m0_nvidia_kernel
+    assert fb_plan.fallback_pass.kernel is _trellis_nvidia_kernels.trellis_decode_m0_nvidia_kernel
 
     # If FROZEN_RULES has zero MODE 0 rules at all, union with overflow disables safely.
     no_m0_arch = replace(
         sm86_arch,
         frozen=replace(
             sm86_arch.frozen,
-            rules=(nv_t.Rule(d=256, cfg=nv_t.PrefillM1Config(bm=128, warps=8, tile=64, ctas=1)),),
+            rules=(
+                nv_t.Rule(d=256, cfg=nv_t.NvidiaPrefillM1Config(bm=128, warps=8, tile=64, ctas=1)),
+            ),
         ),
     )
     no_m0_plan = _trellis_nvidia_backend.make_backend(no_m0_arch).plan(sparse_inp, num_sms=82)
@@ -1863,7 +1866,7 @@ def test_trellis_kv_nvidia_decode_m0_multi_block_per_query_zero_spills(head_dim:
     target = GPUTarget("cuda", 120, 32)
     arch = _trellis_nvidia_tuning.ARCH_TUNINGS["sm120"]
     frozen = _trellis_nvidia_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=8)
-    assert isinstance(frozen, _trellis_nvidia_tuning.DecodeM0Config)
+    assert isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config)
     constants = {
         "GQA": 24,
         "PACK_GQA": True,
@@ -1892,7 +1895,7 @@ def test_trellis_kv_nvidia_decode_m0_multi_block_per_query_zero_spills(head_dim:
     attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(16)}
     compiled, spills = compile_with_spill_stores(
         GluonASTSource(
-            _trellis_nvidia_kernels._trellis_decode_m0_nvidia_kernel,
+            _trellis_nvidia_kernels.trellis_decode_m0_nvidia_kernel,
             _TRELLIS_KV_DECODE_SIG,
             constexprs=constants,
             attrs=attrs,

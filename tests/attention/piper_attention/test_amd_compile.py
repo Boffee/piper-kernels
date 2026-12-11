@@ -334,7 +334,7 @@ def _compile_trellis_m0_amd(  # noqa: PLR0913 - test helper parameters
     frozen = _trellis_amd_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=8)
     return triton.compile(
         GluonASTSource(
-            _trellis_amd_kernels._trellis_decode_m0_amd_kernel,
+            _trellis_amd_kernels.trellis_decode_m0_amd_kernel,
             _TRELLIS_M0_AMD_SIG,
             constexprs={
                 "GQA": gqa,
@@ -614,7 +614,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
         }
         compiled_uh = triton.compile(
             GluonASTSource(
-                _trellis_amd_kernels._build_sparse_union_hash_amd_kernel,
+                _trellis_amd_kernels.build_sparse_union_hash_amd_kernel,
                 union_sig,
                 constexprs={
                     "G_Q": 16,
@@ -641,7 +641,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
 
         compiled_m1 = triton.compile(
             GluonASTSource(
-                _trellis_amd_kernels._trellis_prefill_m1_amd_kernel,
+                _trellis_amd_kernels.trellis_prefill_m1_amd_kernel,
                 _TRELLIS_M0_AMD_SIG,
                 constexprs={
                     "GQA": 8,
@@ -1100,7 +1100,7 @@ def _compile_trellis_encoder_amd(
     }
     return triton.compile(
         GluonASTSource(
-            _trellis_amd_kernels._v1_viterbi_encode_paged_amd_kernel,
+            _trellis_amd_kernels.v1_viterbi_encode_paged_amd_kernel,
             sig,
             constexprs={
                 "PAGE_TOK": page_tokens,

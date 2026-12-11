@@ -27,7 +27,7 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._amd.gluon_w8a8 import gluon_w8a8_compiler_options
 
 from .._splitk_reduce import launch_w8a8_splitk_reduce
-from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvSlots
+from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvOperands
 from .kernels import (
     trellis_fused_rotquant_gemv_kernel,
     trellis_gluon_w8a8_kernel,
@@ -128,7 +128,7 @@ def _float_tys(input_dtype: torch.dtype, bias_dtype: torch.dtype | None) -> tupl
     return out_ty, out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
 
 
-def _multi_proj_args(slots: TrellisMultiGemvSlots) -> list[object]:
+def _multi_proj_args(slots: TrellisMultiGemvOperands) -> list[object]:
     return [
         arg
         for i in range(MAX_MULTI_GEMV_PROJS)
@@ -445,7 +445,7 @@ def compile_gemv(
 def launch_gemv_multi(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
-    slots: TrellisMultiGemvSlots,
+    slots: TrellisMultiGemvOperands,
     *,
     spec: AmdGemvLaunch,
 ) -> None:
@@ -618,7 +618,7 @@ def compile_gemv_multiwarp_lds(
 def launch_gemv_multi_lds(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
-    slots: TrellisMultiGemvSlots,
+    slots: TrellisMultiGemvOperands,
     *,
     spec: AmdGemvLdsLaunch,
 ) -> None:

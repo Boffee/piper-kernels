@@ -196,9 +196,14 @@ VENDOR_STAGES: frozenset[str] = frozenset({"use_pdl"})
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
 
 
+def supports_target(target: AcceleratorTarget) -> bool:
+    """Return whether the NVIDIA ConvRot Trellis linear implementation supports ``target``."""
+    return target.is_nvidia_cuda and target.cuda_capability_at_least(8, 0)
+
+
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     """Resolve the per-GPU NVIDIA tuning table for ``target``, or ``None`` if unsupported."""
-    if not target.is_nvidia_cuda or not target.cuda_capability_at_least(8, 0):
+    if not supports_target(target):
         return None
     if target.is_cuda_capability(12, 1):
         return ARCH_TUNINGS["sm121"]
@@ -263,5 +268,6 @@ __all__ = [
     "gemm_max_rows",
     "match_gemv_config",
     "resolve_arch_tuning",
+    "supports_target",
     "validate_tuning",
 ]

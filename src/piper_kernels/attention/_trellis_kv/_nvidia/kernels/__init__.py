@@ -15,19 +15,15 @@ from . import (
     prefill_ws,
     sparse_union,
 )
-from .decode import _trellis_decode_m0_nvidia_kernel
-from .encoder import _v1_viterbi_encode_paged_nvidia_kernel
-from .prefill import _trellis_prefill_m1_nvidia_kernel
-from .prefill_ws import _trellis_prefill_m1_ws_sm12x_nvidia_kernel
-from .sparse_union import _build_sparse_union_hash_nvidia_kernel
+from .decode import trellis_decode_m0_nvidia_kernel
+from .encoder import v1_viterbi_encode_paged_nvidia_kernel
+from .prefill import trellis_prefill_m1_nvidia_kernel
+from .prefill_ws import trellis_prefill_m1_ws_sm12x_nvidia_kernel
+from .sparse_union import build_sparse_union_hash_nvidia_kernel
 
 __all__ = [
-    "_build_sparse_union_hash_nvidia_kernel",
-    "_trellis_decode_m0_nvidia_kernel",
-    "_trellis_prefill_m1_nvidia_kernel",
-    "_trellis_prefill_m1_ws_sm12x_nvidia_kernel",
-    "_v1_viterbi_encode_paged_nvidia_kernel",
     "attention_helpers",
+    "build_sparse_union_hash_nvidia_kernel",
     "decode",
     "encoder",
     "isa",
@@ -35,4 +31,8 @@ __all__ = [
     "prefill_helpers",
     "prefill_ws",
     "sparse_union",
+    "trellis_decode_m0_nvidia_kernel",
+    "trellis_prefill_m1_nvidia_kernel",
+    "trellis_prefill_m1_ws_sm12x_nvidia_kernel",
+    "v1_viterbi_encode_paged_nvidia_kernel",
 ]
