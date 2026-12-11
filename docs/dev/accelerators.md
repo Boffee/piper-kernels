@@ -52,10 +52,11 @@ control plane, per-accelerator compute & tuning**:
        hardware-arch predicates**, exporting `BACKEND` and `make_backend(arch=None)`
        (`test_vendor_backends_are_pure_planners`).
      - `launch.py` *(optional — only when vendor scratchpads or launch ABIs diverge from shared
-       `dispatch.py`)*: thin mechanical runner taking already-planned primitives/plans,
-       allocating vendor scratch buffers, wrapping launches in `device_context`, and invoking
-       `kernels/` — strictly **zero `@jit` decorators, zero `tuning`/`backend.py` imports,
-       and zero hardware-arch predicates** (`test_vendor_launchers_are_thin_runners`).
+       `dispatch.py`)*: thin mechanical runner taking already-planned `*Launch` specs and runtime
+       operands, allocating vendor scratch buffers, wrapping launches in `device_context`, and
+       invoking `kernels/` — strictly **zero `@jit` decorators, zero `tuning`/`backend.py` imports,
+       zero hardware-arch predicates, and zero `PLR0913`/`PLR0917` arg-limit `# noqa`
+       suppressions** (`test_vendor_launchers_are_thin_runners`).
      - `kernels/`: 100% pure `@triton.jit` / `@gluon.jit` / ISA GPU compute — strictly **zero
        runtime `torch` imports, zero `device_context`, zero `tuning`/`backend.py`/`launch.py`
        imports, and zero hardware-arch predicates** (`test_vendor_kernels_are_pure_gpu_compute`,
@@ -72,13 +73,15 @@ control plane, per-accelerator compute & tuning**:
       or `*Tuning` (`*ArchTuning` for the per-GPU root table loaded from `tuning.json`).
     - `launch.py`: public classes end in `*Launch` (resolved dynamic launch specs).
     - `backend.py`: exports `BACKEND`, `make_backend(arch=None)`, and `*Backend`.
-    - `contracts.py`: vendor-neutral `*Plan` / `*Inputs` / `*Backend` (never `*Config`, `*Rule`,
-      `*Tuning`, `*Schedule`, or `*Launch`).
+    - `contracts.py`: vendor-neutral `*Plan` / `*Inputs` (CPU shapes, zero tensors) / `*Operands`
+      (runtime GPU tensor bundles) / `*Backend`, with statically typed callbacks — zero untyped
+      `Callable[..., ...]` (`test_four_role_contracts_are_statically_typed`) and never `*Config`,
+      `*Rule`, `*Tuning`, `*Schedule`, or `*Launch`.
   - **Contract-owned stage vocabulary** (`test_four_role_stage_vocabulary`):
     - `contracts.py` declares `SHARED_STAGES: frozenset[str]` once for all cross-vendor stages
-      (e.g. `{"gemv", "gemm"}` or `{"encoder", "sparse_union", "frozen", "tail", "reduce"}`).
+      (e.g. `{"gemv", "gemm", "scratch"}` or `{"encoder", "sparse_union", "frozen", "tail", "reduce"}`).
     - Each vendor's `tuning.py` optionally declares `VENDOR_STAGES: frozenset[str]` for genuine
-      single-vendor sections/knobs (e.g. `scratch`, `use_pdl`, `quant`, `pdl_epilogue`).
+      single-vendor sections/knobs (e.g. `use_pdl`, `quant`, `pdl_epilogue`).
     - Every field on `*ArchTuning` (and therefore every `tuning.json` section and Model C
       autotune stage) must belong to `SHARED_STAGES | VENDOR_STAGES`; `_amd` and `_nvidia`
       `VENDOR_STAGES` must stay disjoint (when both vendors adopt the same stage, promote it to

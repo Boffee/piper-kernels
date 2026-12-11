@@ -1075,7 +1075,7 @@ def test_four_role_detectors_catch_violations() -> None:
         "import triton\n"
         "@triton.jit\n"
         "def k(): pass\n"
-        "def run(t):\n"
+        "def run(t):  # noqa: PLR0913\n"
         "    return t.is_sm12x\n"
     )
     launcher_issues = _vendor_launcher_purity_violations(
@@ -1084,6 +1084,7 @@ def test_four_role_detectors_catch_violations() -> None:
     assert any("@jit" in msg for msg in launcher_issues)
     assert any("tuning" in msg for msg in launcher_issues)
     assert any("arch predicate" in msg for msg in launcher_issues)
+    assert any("PLR0913" in msg for msg in launcher_issues)
     assert _vendor_launcher_purity_violations("import torch\ndef launch(): pass\n", set()) == []
 
     bad_kernel = (
@@ -1134,9 +1135,18 @@ def test_four_role_detectors_catch_violations() -> None:
     assert _four_role_class_suffix_violations("class BadSchedule: pass\n", "contracts")
     assert (
         _four_role_class_suffix_violations(
-            "class FooInputs: pass\nclass FooPlan: pass\nclass FooBackend: pass\n",
+            "class FooInputs: pass\nclass FooOperands: pass\n"
+            "class FooPlan: pass\nclass FooBackend: pass\n",
             "contracts",
         )
+        == []
+    )
+
+    # Untyped Callable[..., ...] detector for 4-role contracts.py.
+    assert _untyped_callable_hits("from collections.abc import Callable\nx: Callable[..., None]\n")
+    assert _untyped_callable_hits('x: "Callable[..., int]"\n')
+    assert (
+        _untyped_callable_hits("from collections.abc import Callable\nx: Callable[[int], None]\n")
         == []
     )
 
@@ -1919,6 +1929,7 @@ _BANNED_LAUNCHER_IMPORTS = frozenset({"tuning", "_tuning", "policy", "_policy", 
 _BANNED_VENDOR_KERNEL_IMPORTS = frozenset(
     {"tuning", "_tuning", "policy", "_policy", "backend", "launch"}
 )
+_NOQA_ARG_LIMIT_RE = re.compile(r"\bnoqa\b.*\bPLR091[37]\b")
 
 
 def _vendor_launcher_purity_violations(
@@ -1936,6 +1947,12 @@ def _vendor_launcher_purity_violations(
             issues.append(f"forbidden planner/tuning import ({target})")
     for lineno, attr in _shared_arch_predicate_hits(source, filename):
         issues.append(f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/")
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        if tok.type == tokenize.COMMENT and _NOQA_ARG_LIMIT_RE.search(tok.string):
+            issues.append(
+                f"L{tok.start[0]}: PLR0913/PLR0917 suppression in launch.py "
+                "(bundle planner knobs in a *Launch dataclass and tensors in contracts *Operands)"
+            )
     return issues
 
 
@@ -2268,6 +2285,70 @@ def test_four_role_role_suffixes() -> None:
         "Migrated 4-role features must follow framework class suffixes "
         "(tuning: *Config/*Rule/*Tuning, launch: *Launch, backend: *Backend, "
         f"contracts: no *Config/*Rule/*Tuning/*Schedule/*Launch): {offenders}"
+    )
+
+
+def _is_untyped_callable_subscript(node: ast.Subscript) -> bool:
+    base = node.value
+    is_callable = (isinstance(base, ast.Name) and base.id == "Callable") or (
+        isinstance(base, ast.Attribute) and base.attr == "Callable"
+    )
+    if not is_callable:
+        return False
+    slc = node.slice
+    return (
+        isinstance(slc, ast.Tuple)
+        and bool(slc.elts)
+        and isinstance(slc.elts[0], ast.Constant)
+        and slc.elts[0].value is Ellipsis
+    )
+
+
+def _untyped_callable_hits(source: str, filename: str = "<string>") -> list[int]:
+    """Return sorted line numbers of untyped ``Callable[..., ...]`` annotations in ``source``."""
+    tree = ast.parse(source, filename=filename)
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and _is_untyped_callable_subscript(node):
+            lines.append(node.lineno)
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and "Callable" in node.value
+            and "..." in node.value
+        ):
+            try:
+                inner = ast.parse(node.value, mode="eval")
+            except SyntaxError:
+                continue
+            if any(
+                isinstance(child, ast.Subscript) and _is_untyped_callable_subscript(child)
+                for child in ast.walk(inner)
+            ):
+                lines.append(node.lineno)
+    return sorted(lines)
+
+
+def test_four_role_contracts_are_statically_typed() -> None:
+    """Ban untyped ``Callable[..., ...]`` callbacks in migrated 4-role ``contracts.py`` files."""
+    features = _discover_four_role_features()
+    assert features, "Expected at least one migrated 4-role feature under src/piper_kernels/"
+
+    offenders: dict[str, list[int]] = {}
+    for feature_rel in sorted(features):
+        contracts_path = _SRC_ROOT / feature_rel / "contracts.py"
+        if not contracts_path.exists():
+            continue
+        hits = _untyped_callable_hits(
+            contracts_path.read_text(encoding="utf-8"), str(contracts_path)
+        )
+        if hits:
+            offenders[contracts_path.relative_to(_SRC_ROOT).as_posix()] = hits
+
+    assert not offenders, (
+        "Migrated 4-role contracts.py modules must statically type plan callbacks "
+        "(use typed *Operands dataclasses instead of Callable[..., ...]): "
+        f"{offenders}"
     )
 
 
