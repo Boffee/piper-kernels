@@ -196,10 +196,10 @@ GEMM = register_stage(
             CandidateFamily(
                 nv_tuning.NvidiaGemmRegimeConfig,
                 axes={
-                    "block_m": (16, 32, 64, 128),
-                    "block_n": (32, 64, 128),
-                    "warps_m": (1, 2, 4),
-                    "warps_n": (2, 4),
+                    "block_m": (16, 32, 64, 128, 256),
+                    "block_n": (32, 64, 128, 256),
+                    "warps_m": (1, 2, 4, 8),
+                    "warps_n": (1, 2, 4),
                     "cta_mult": Refine((1, 2, 3, 4, 8), coarse=4),
                     "max_split_k": Refine((1, 2, 4, 8), coarse=4),
                     "max_part_bytes": Refine(
@@ -211,10 +211,6 @@ GEMM = register_stage(
                     Guard(
                         "block_m <= rows (avoid zero-padded dummy M-tiles)",
                         lambda _t, m, c: c.block_m <= m,
-                    ),
-                    Guard(
-                        "total warps in 4..16 (optimal SMEM/occupancy envelope)",
-                        lambda _t, _m, c: 4 <= c.warps_m * c.warps_n <= 16,
                     ),
                 ),
             ),
@@ -254,18 +250,20 @@ def _arch_key_for_table(arch: nv_tuning.NvidiaArchTuning) -> str:
     return "sm120" if arch.use_pdl else "sm80"
 
 
-def _match_nv_gemv_prod(
-    arch: nv_tuning.NvidiaArchTuning, shape: tuple[int, int, int, int]
+def _resolve_nv_gemv_prod(
+    arch: nv_tuning.NvidiaArchTuning,
+    arch_key: str,
+    num_sms: int,
+    shape: tuple[int, int, int, int],
 ) -> NvidiaGemvCandidate:
     bs, rows, n, k = shape
-    arch_key = _arch_key_for_table(arch)
     inp = LinearPlanInputs(
         target=AcceleratorTarget("cuda", arch_key),
         rows=rows,
         out_features=n,
         in_features=k,
         block_size=bs,
-        num_sms=_CANONICAL_NV_SMS.get(arch_key, 108),
+        num_sms=num_sms,
     )
     plan = nv_backend.make_backend(arch).plan_prepared(inp)
     if plan.kernel is None or not isinstance(plan.kernel.config, nv_launch.NvidiaGemvLaunch):
@@ -280,6 +278,13 @@ def _match_nv_gemv_prod(
     )
 
 
+def _match_nv_gemv_prod(
+    arch: nv_tuning.NvidiaArchTuning, shape: tuple[int, int, int, int]
+) -> NvidiaGemvCandidate:
+    arch_key = _arch_key_for_table(arch)
+    return _resolve_nv_gemv_prod(arch, arch_key, _CANONICAL_NV_SMS.get(arch_key, 108), shape)
+
+
 def _validate_nv_gemv_cand(
     _target: AcceleratorTarget,
     shape: tuple[int, int, int, int],
@@ -287,16 +292,14 @@ def _validate_nv_gemv_cand(
 ) -> None:
     bs, _rows, _n, k = shape
     bpr = k // bs
-    if cfg.warps_n not in (1, 2) or cfg.rows_per_warp not in (1, 2, 4):
+    if cfg.warps_n not in (1, 2, 4) or cfg.rows_per_warp not in (1, 2, 4):
         raise ValueError(f"Invalid GEMV warp/rpw shape {cfg}")
     if cfg.warps_k not in (1, 2, 4, 8, 16) or cfg.split_k not in (1, 2, 4, 8):
         raise ValueError(f"Invalid GEMV warps_k/split_k {cfg}")
-    if cfg.warps_k > 1 and (
-        cfg.warps_n != 1 or cfg.rows_per_warp != 1 or bpr % cfg.warps_k != 0 or bpr < cfg.warps_k
-    ):
-        raise ValueError(f"K-parallel GEMV requires warps_n=1, rpw=1, bpr%warps_k==0: {cfg}")
-    if cfg.split_k > 1 and (cfg.warps_n != 1 or (bpr // cfg.warps_k) < cfg.split_k):
-        raise ValueError(f"Split-K GEMV requires warps_n=1 and enough K blocks: {cfg}")
+    if cfg.warps_k > 1 and (cfg.warps_n != 1 or bpr % cfg.warps_k != 0 or bpr < cfg.warps_k):
+        raise ValueError(f"K-parallel GEMV requires warps_n=1 and bpr%warps_k==0: {cfg}")
+    if cfg.split_k > 1 and (bpr // cfg.warps_k) < cfg.split_k:
+        raise ValueError(f"Split-K GEMV requires at least one K block per split: {cfg}")
     if cfg.maxnreg is not None and not 32 <= cfg.maxnreg <= 255:
         raise ValueError(f"Invalid maxnreg={cfg.maxnreg}")
 
@@ -307,6 +310,8 @@ def _prepare_nv_gemv(
     prod = nv_tuning.resolve_arch_tuning(target)
     if prod is None:
         raise ValueError(f"Unsupported NVIDIA target {target}")
+    arch_key = resolve_tuning_arch(nv_tuning, target)
+    num_sms = max(1, device_sm_count(dev))
 
     def _to_launch(rows: int, cfg: NvidiaGemvCandidate) -> nv_launch.NvidiaGemvLaunch:
         num_warps = cfg.warps_k if cfg.warps_k > 1 else cfg.warps_n
@@ -375,7 +380,11 @@ def _prepare_nv_gemv(
 
         return [_run]
 
-    return StageHarness(runners=runners, spills=spills)
+    return StageHarness(
+        runners=runners,
+        spills=spills,
+        prod_cfg=lambda shape: _resolve_nv_gemv_prod(prod, arch_key, num_sms, shape),
+    )
 
 
 GEMV = register_stage(
@@ -393,36 +402,24 @@ GEMV = register_stage(
                 NvidiaGemvCandidate,
                 name="NvidiaGemvCandidate[row_parallel]",
                 axes={
-                    "warps_n": (1, 2),
+                    "warps_n": (1, 2, 4),
                     "rows_per_warp": (1, 2, 4),
                     "warps_k": 1,
                     "split_k": Refine((1, 2, 4), coarse=1),
                     "maxnreg": Refine((None, 64, 80, 96), coarse=None),
                 },
-                where=(
-                    Guard(
-                        "block_n = warps_n * rows_per_warp <= 4 and split_k requires warps_n == 1",
-                        lambda _t, _s, c: (
-                            c.warps_n * c.rows_per_warp <= 4 and (c.split_k == 1 or c.warps_n == 1)
-                        ),
-                    ),
-                ),
             ),
             CandidateFamily(
                 NvidiaGemvCandidate,
                 name="NvidiaGemvCandidate[k_parallel]",
                 when=Guard(
-                    "K-parallel warps target low/mid-N (<= 4096) with >= 4 K blocks",
-                    lambda _t, s: s[2] <= 4096 and (s[3] // s[0]) >= 4,
+                    "blocks_per_row must be even for K-parallel warps",
+                    lambda _t, s: (s[3] // s[0]) % 2 == 0,
                 ),
                 axes={
                     "warps_n": 1,
-                    "rows_per_warp": 1,
-                    "warps_k": lambda _t, s: tuple(
-                        wk
-                        for wk in (2, 4, 8, 16)
-                        if (s[3] // s[0]) % wk == 0 and (s[3] // s[0]) >= 2 * wk
-                    ),
+                    "rows_per_warp": (1, 2, 4),
+                    "warps_k": (2, 4, 8, 16),
                     "split_k": Refine((1, 2, 4), coarse=1),
                     "maxnreg": Refine((None, 64, 80, 96), coarse=None),
                 },

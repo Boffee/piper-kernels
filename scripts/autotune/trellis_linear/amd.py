@@ -8,7 +8,7 @@ from functools import cache
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import RDNA4_INT8_ACCUMULATOR_SEED, AcceleratorTarget
 from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.trellis._amd import kernels as amd_kernels
@@ -41,6 +41,10 @@ _AMD_GEMM_SHAPES: tuple[tuple[int, str], ...] = (
     *((r, tier) for r in (16, 32, 64, 128, 256, 384) for tier in ("div128", "non_div128")),
     (512, "div128"),
     (512, "catchall"),
+)
+
+_AMD_SPLITK_ROW_CUTOFFS: tuple[int, ...] = tuple(
+    sorted({a.gemm.splitk_max_rows for a in amd_tuning.ARCH_TUNINGS.values()})
 )
 
 # (block_size, out_features, in_features) regimes for the AMD GEMV vs WMMA GEMM max_rows crossover.
@@ -163,40 +167,44 @@ def _prepare_amd_gemm(
 
     def spills(shape: tuple[int, str], cfg: amd_tuning.AmdGemmTileConfig) -> int:
         rows, tier = shape
-        # Probe every block_size + split_k specialization reachable by this rule tier
-        # (including k_chunks=4 bs=256 on catchall and write_raw_int32 split_k=2 when rows<=32).
+        # Probe every block_size, split_k, and accumulator_seed specialization reachable by this
+        # rule tier (including k_chunks=4 bs=256 on catchall, write_raw_int32 split_k=2 for small M,
+        # and RDNA4_INT8_ACCUMULATOR_SEED on gfx1201 K>=4096 workloads).
         block_sizes = (
             (256, 64) if tier == "catchall" else ((256, 128) if tier == "div128" else (64,))
         )
         split_ks = (1, 2) if rows <= prod.gemm.splitk_max_rows else (1,)
+        seeds = (0, RDNA4_INT8_ACCUMULATOR_SEED) if prod.gemm.use_int8_accumulator_seed else (0,)
         probes: list[Callable[[], object]] = []
         for bs in block_sizes:
             fix = spill_fixtures[bs]
             for sk in split_ks:
-                spec = amd_launch.AmdGemmLaunch(
-                    block_m=cfg.block_m,
-                    block_n=cfg.block_n,
-                    warps_m=cfg.warps_m,
-                    num_warps=cfg.num_warps,
-                    block_k=cfg.block_k,
-                    split_k=sk,
-                    group_m=0 if sk > 1 else cfg.group_m,
-                    num_stages=cfg.num_stages,
-                    evict_b=cfg.evict_b,
-                )
-                probes.append(
-                    lambda f=fix, s=spec: amd_launch.launch_gemm(
-                        f.input_qdata,
-                        f.input_scale,
-                        f.bitstreams,
-                        f.block_scales,
-                        f.scale,
-                        f.row_offsets,
-                        None,
-                        f.output,
-                        spec=s,
+                for seed in seeds:
+                    spec = amd_launch.AmdGemmLaunch(
+                        block_m=cfg.block_m,
+                        block_n=cfg.block_n,
+                        warps_m=cfg.warps_m,
+                        num_warps=cfg.num_warps,
+                        block_k=cfg.block_k,
+                        split_k=sk,
+                        group_m=0 if sk > 1 else cfg.group_m,
+                        num_stages=cfg.num_stages,
+                        evict_b=cfg.evict_b,
+                        accumulator_seed=seed,
                     )
-                )
+                    probes.append(
+                        lambda f=fix, s=spec: amd_launch.launch_gemm(
+                            f.input_qdata,
+                            f.input_scale,
+                            f.bitstreams,
+                            f.block_scales,
+                            f.scale,
+                            f.row_offsets,
+                            None,
+                            f.output,
+                            spec=s,
+                        )
+                    )
         return triton_spills(amd_kernels.trellis_gluon_w8a8_kernel, probes)
 
     def runners(
@@ -235,18 +243,20 @@ GEMM = register_stage(
                 amd_tuning.AmdGemmTileConfig,
                 axes={
                     "block_m": (16, 32, 64, 128, 256, 512),
-                    "block_n": (32, 64, 128),
+                    "block_n": (32, 64, 128, 256),
                     ("num_warps", "warps_m"): (
                         (4, 1),
                         (4, 2),
+                        (8, 1),
                         (8, 2),
                         (8, 4),
                         (16, 4),
                         (16, 8),
+                        (32, 8),
                         (32, 16),
                     ),
-                    "block_k": lambda _t, s: (128,) if s[1] == "div128" else (64,),
-                    "num_stages": lambda _t, s: (1,) if s[1] == "catchall" else (1, 2),
+                    "block_k": (64, 128),
+                    "num_stages": (1, 2),
                     "evict_b": Refine((False, True), coarse=False),
                     "group_m": Refine((0, 4, 8), coarse=0),
                 },
@@ -255,12 +265,16 @@ GEMM = register_stage(
                         "block_m <= rows (avoid zero-padded dummy M-tiles)",
                         lambda _t, s, c: c.block_m <= s[0],
                     ),
+                    Guard(
+                        "block_k <= 64 when bs=64 can match (block_size // block_k >= 1)",
+                        lambda _t, s, c: s[1] == "div128" or c.block_k <= 64,
+                    ),
                 ),
             ),
         ),
         spill_key=lambda s, c: (
             s[1],
-            s[0] <= 32,
+            tuple(s[0] <= cutoff for cutoff in _AMD_SPLITK_ROW_CUTOFFS),
             c.block_m,
             c.block_n,
             c.warps_m,
