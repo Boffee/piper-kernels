@@ -57,10 +57,9 @@ in-place weight updates), GPU-driven Triton collectives
 (`piper_kernels.collectives`), and GPU-driven fixed-slot caches
 (`piper_kernels.cache`) require a [supported GPU](#supported-accelerators)
 and raise `ValueError` on CPU or unsupported GPUs before mutating caller-owned
-outputs, KV pools, or state. Top-level `piper_kernels` exports the primary forward-pass
-operators alongside the five domain namespaces (`attention`, `cache`, `collectives`,
-`ops`, `weights`); weight formats, storage/sharding protocols, and format codecs
-live under `piper_kernels.weights` (`weights.trellis`). CPU
+outputs, KV pools, or state. Top-level `piper_kernels` exports the five canonical domain
+namespaces (`attention`, `cache`, `collectives`, `ops`, `weights`, with `weights.trellis`
+under `weights`); import operators, containers, and types directly from their owning domain. CPU
 support is retained for weight storage/offload (`ConvRotInt8Tensor.from_hp`,
 `from_quantized`, `from_storage`, `as_storage`, `dequantize`, sharding,
 row-slice planning, pinning), `TrellisKVPagePool` / `trellis_kv_storage_specs`
@@ -75,7 +74,7 @@ RDNA4). Inputs use `[batch, sequence, heads, head_dim]` layout:
 
 ```python
 import torch
-from piper_kernels import piper_attention
+from piper_kernels.attention import piper_attention
 
 device = "cuda"
 query, key, value = (

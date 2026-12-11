@@ -7,7 +7,7 @@ import torch
 from _accelerators import exact_sm120_available
 from lib.sparse_piper import reference_prepared_query
 
-from piper_kernels import SparsePiperAttention
+from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import (
     _backend,

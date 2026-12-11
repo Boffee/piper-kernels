@@ -19,8 +19,6 @@ from piper_kernels._rms_norm.reference import (
     rms_norm_reference,
 )
 
-type ConvActivation = Literal["none", "silu"]
-
 
 def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
     if torch.amp.is_autocast_available(device.type):
@@ -198,7 +196,7 @@ def causal_conv1d_reference(
     bias: torch.Tensor | None = None,
     *,
     dilation: int = 1,
-    activation: ConvActivation = "none",
+    activation: Literal["silu"] | None = None,
     conv_state: torch.Tensor | None = None,
     conv_state_pos: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
@@ -340,7 +338,7 @@ def _apply_gdn_conv_reference(
     conv_state_pos: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     conv_dilation: int,
-    conv_activation: ConvActivation,
+    conv_activation: Literal["silu"] | None,
     commit: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     query, key, value = qkv_tensors
@@ -403,7 +401,7 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
     conv_state: torch.Tensor | None = None,
     conv_state_pos: torch.Tensor | None = None,
     conv_dilation: int = 1,
-    conv_activation: ConvActivation = "silu",
+    conv_activation: Literal["silu"] | None = "silu",
 ) -> torch.Tensor:
     """Step-by-step FP32-accumulated reference for Gated DeltaNet (independent of WY algebra)."""
     batch, seq_len, h_k, d_k = query.shape
@@ -551,7 +549,6 @@ def softplus_decay_gates_reference(
 
 
 __all__ = [
-    "ConvActivation",
     "NormGateType",
     "ResidualScaleMode",
     "causal_conv1d_reference",

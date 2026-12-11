@@ -621,17 +621,16 @@ def update_sparse_indexer_keys_(  # noqa: C901, PLR0912, PLR0915
     sin: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
-    norm_weight_offset: float = 1.0,
+    norm_weight_offset: float = 0.0,
     valid_tokens: torch.Tensor | None = None,
     commit: bool = True,
 ) -> torch.Tensor:
     """Compress raw indexer keys in ``k_group``-token blocks into ``cache`` in place.
 
-    Implements Qwen4's exact compression order: averages raw un-normed, un-rotated keys across
-    each complete ``k_group``-token block in FP32 first, then applies optional RMSNorm
-    (``norm_weight_offset + norm_weight``, default ``norm_weight_offset=1.0`` for Qwen4
-    zero-centered weights) and optional group-start split-half M-RoPE using the first token's
-    ``(cos, sin)`` of that block.
+    Averages raw un-normed, un-rotated keys across each complete ``k_group``-token block in
+    FP32 first, then applies optional RMSNorm (``norm_weight_offset + norm_weight``, default
+    ``norm_weight_offset=0.0``; pass ``1.0`` for zero-centered ``1 + weight``) and optional
+    group-start split-half M-RoPE using the first token's ``(cos, sin)`` of that block.
 
     Maintains the ``0..k_group - 1`` partial open-group raw keys and group-start ``(cos, sin)``
     in ``cache`` across incremental decode steps. For speculative MTP verification, pass
@@ -648,8 +647,8 @@ def update_sparse_indexer_keys_(  # noqa: C901, PLR0912, PLR0915
         sin: Optional rotary sines matching ``cos`` in shape, dtype, and device.
         norm_weight: Optional 1-D RMSNorm weight of shape ``[head_dim]`` on ``cache.device``.
         norm_eps: Nonnegative finite RMSNorm epsilon (default ``1e-6``).
-        norm_weight_offset: Additive offset applied to ``norm_weight`` (default ``1.0`` for Qwen4
-            zero-centered ``1 + weight``; pass ``0.0`` for standard RMSNorm).
+        norm_weight_offset: Additive offset applied to ``norm_weight`` (default ``0.0`` for
+            standard RMSNorm; pass ``1.0`` for zero-centered ``1 + weight``).
         valid_tokens: Optional contiguous 1-D ``int32`` tensor of shape ``[batch]`` on
             ``cache.device`` giving per-batch valid token counts in ``[0, seq_len]`` (useful
             for CUDA-Graph-safe MTP acceptance commits).

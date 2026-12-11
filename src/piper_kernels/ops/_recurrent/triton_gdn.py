@@ -24,6 +24,7 @@ of ``g = -exp(a_log) * softplus(a + dt_bias)`` and ``beta = sigmoid(b)``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 import triton
@@ -42,7 +43,6 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from ._amd import policy as _amd_policy
 from ._nvidia import policy as _nvidia_policy
 from ._schedule import GdnChunkSchedule, GdnRecurrentSchedule, GdnRecurrentWorkload
-from .reference import ConvActivation
 from .triton_conv1d import _ring_wrap, causal_conv1d_triton
 
 _CHUNK_SIZE = 64
@@ -1677,7 +1677,7 @@ def _launch_gdn_recurrent(
     conv_bias: torch.Tensor | None = None,
     conv_state: torch.Tensor | None = None,
     conv_state_pos: torch.Tensor | None = None,
-    conv_activation: ConvActivation = "silu",
+    conv_activation: Literal["silu"] | None = "silu",
 ) -> tuple[torch.Tensor, bool]:
     batch, _, h_k, d_k = query.shape
     h_v = value.shape[2]
@@ -2314,7 +2314,7 @@ def gated_delta_net_triton(
     conv_state: torch.Tensor | None = None,
     conv_state_pos: torch.Tensor | None = None,
     conv_dilation: int = 1,
-    conv_activation: ConvActivation = "silu",
+    conv_activation: Literal["silu"] | None = "silu",
 ) -> torch.Tensor:
     """Launch pure-Triton Gated DeltaNet kernels on ``query.device``."""
     batch, seq_len, h_k, d_k = query.shape

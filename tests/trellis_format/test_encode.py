@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
 
-from piper_kernels import moe_ffn
+from piper_kernels.ops import moe_ffn
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from piper_kernels.weights.trellis import (
     TrellisHessian,

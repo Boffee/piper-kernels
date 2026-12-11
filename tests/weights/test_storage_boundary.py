@@ -541,6 +541,7 @@ def _make_meta_trellis(
 def test_weights_public_contract_exports_and_meta_no_cuda_init() -> None:
     assert set(weights_pkg.__all__) == {
         "ColSlicePlan",
+        "ColSliceSlot",
         "ConvRotInt8Tensor",
         "ConvRotTrellisTensor",
         "GatherSlotSpan",

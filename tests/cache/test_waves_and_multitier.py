@@ -518,7 +518,7 @@ def test_wave_validation_and_cpu_guard() -> None:
     hits = torch.zeros((8,), dtype=torch.int64)
     step = torch.zeros((1,), dtype=torch.int64)
     ewma_state = torch.zeros((8,), dtype=torch.int64)
-    cpu_cache = SlotCache(
+    cpu_cache = SlotCache._create(
         slabs=(),
         num_items=8,
         num_resident=4,
@@ -540,7 +540,7 @@ def test_wave_validation_and_cpu_guard() -> None:
     assert torch.all(ewma == 0)
 
     ewma_grad = torch.zeros((8,), dtype=torch.float32, requires_grad=True)
-    grad_cache = SlotCache(
+    grad_cache = SlotCache._create(
         slabs=(),
         num_items=8,
         num_resident=4,

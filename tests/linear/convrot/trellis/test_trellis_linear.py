@@ -31,8 +31,8 @@ from torch.profiler import ProfilerActivity, profile
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels import linear, linear_projections, prepare_input
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops import linear, linear_projections, prepare_input
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
 from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning

@@ -9,7 +9,7 @@ import torch
 import triton
 from _accelerators import sm8x_available
 
-from piper_kernels import SparsePiperAttention
+from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import (
     _backend,

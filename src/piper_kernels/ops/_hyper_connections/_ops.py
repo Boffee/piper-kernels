@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import overload
+from typing import Literal, overload
 
 import torch
 from torch._guards import detect_fake_mode
@@ -15,7 +15,6 @@ from . import triton as hc_triton
 from .kernels import hc_prepare as hc_prepare_kernels
 from .kernels import hc_prepare_int8 as hc_prepare_int8_kernels
 from .reference import (
-    HCActivation,
     hc_gate_mix_reference,
     hc_prepare_reference,
     mhc_combine_reference,
@@ -61,39 +60,42 @@ def _check_runtime_mode(
     return is_compiling, can_triton
 
 
-def hc_gate_mix(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    """Compute FP32-accumulated ``(sigmoid(gate) * x).mean(dim=-2)`` over Hyper-Connection streams.
+def hc_gate_mix(
+    gate: torch.Tensor,
+    input: torch.Tensor,  # noqa: A002 - match torch.nn.functional input naming
+) -> torch.Tensor:
+    """Compute FP32-accumulated ``(sigmoid(gate) * input).mean(dim=-2)`` over HC streams.
 
     Args:
         gate: Gate logits of shape ``[..., num_groups, hidden_dim]`` or flattened
-            ``[..., num_groups * hidden_dim]`` on ``x.device`` with dtype matching ``x``
-            or ``float32``.
-        x: Stream activations (typically grouped-normed hidden states) of shape
+            ``[..., num_groups * hidden_dim]`` on ``input.device`` with dtype matching
+            ``input`` or ``float32``.
+        input: Stream activations (typically grouped-normed hidden states) of shape
             ``[..., num_groups, hidden_dim]`` in ``float16``, ``bfloat16``, or ``float32``
             with ``num_groups >= 1``.
 
     Returns:
-        Mixed activations of shape ``[..., hidden_dim]`` in ``x.dtype``. Runs a single
+        Mixed activations of shape ``[..., hidden_dim]`` in ``input.dtype``. Runs a single
         fused Triton kernel on supported GPUs (eager, CUDA Graph, and ``torch.compile``),
         with GPU PyTorch fallback for autograd and non-Triton layouts.
     """
-    validate_hc_gate_mix(gate, x)
-    if x.device.type not in ("cuda", "meta"):
-        raise ValueError(f"hc_gate_mix requires a supported CUDA or ROCm GPU, got {x.device}")
-    out_shape = (*x.shape[:-2], x.shape[-1])
-    all_tensors = (gate, x)
+    validate_hc_gate_mix(gate, input)
+    if input.device.type not in ("cuda", "meta"):
+        raise ValueError(f"hc_gate_mix requires a supported CUDA or ROCm GPU, got {input.device}")
+    out_shape = (*input.shape[:-2], input.shape[-1])
+    all_tensors = (gate, input)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
-    if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
-        return torch.empty(out_shape, dtype=x.dtype, device=x.device)
+    if (input.device.type == "meta" or input.numel() == 0) and not needs_grad:
+        return torch.empty(out_shape, dtype=input.dtype, device=input.device)
     is_compiling, can_triton = _check_runtime_mode(
-        x.device, all_tensors, op_name="hc_gate_mix", needs_grad=needs_grad
+        input.device, all_tensors, op_name="hc_gate_mix", needs_grad=needs_grad
     )
-    if can_triton and hc_triton.can_launch_hc_gate_mix(gate, x):
+    if can_triton and hc_triton.can_launch_hc_gate_mix(gate, input):
         if is_compiling:
-            x = torch.resolve_neg(torch.resolve_conj(x))
+            input = torch.resolve_neg(torch.resolve_conj(input))  # noqa: A001
             gate = torch.resolve_neg(torch.resolve_conj(gate))
-        return hc_triton.hc_gate_mix_triton(gate, x)
-    return hc_gate_mix_reference(gate, x)
+        return hc_triton.hc_gate_mix_triton(gate, input)
+    return hc_gate_mix_reference(gate, input)
 
 
 def _collect_quant_check_tensors(
@@ -138,7 +140,7 @@ def _call_hc_prepare_reference(
     up_bias: torch.Tensor | None,
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
-    activation: HCActivation,
+    activation: Literal["silu"] | None,
     prologue: HcPrologue | None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     if prologue is None:
@@ -188,7 +190,7 @@ def _hc_prepare_convrot_int8(
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
     spec: HcPrepareSpec,
-    activation: HCActivation,
+    activation: Literal["silu"] | None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     prologue = spec.prologue
     stream_source = x if prologue is None else prologue.stream_source(x)
@@ -252,7 +254,7 @@ def _hc_prepare_convrot_int8(
 
 @overload
 def hc_prepare(
-    x: torch.Tensor,
+    input: torch.Tensor,
     down_weight: torch.Tensor,
     up_weight: torch.Tensor,
     *,
@@ -260,7 +262,7 @@ def hc_prepare(
     up_bias: torch.Tensor | None = None,
     inject_weight: None = None,
     inject_bias: None = None,
-    activation: HCActivation = "silu",
+    activation: Literal["silu"] | None = "silu",
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -274,7 +276,7 @@ def hc_prepare(
 
 @overload
 def hc_prepare(
-    x: torch.Tensor,
+    input: torch.Tensor,
     down_weight: torch.Tensor,
     up_weight: torch.Tensor,
     *,
@@ -282,7 +284,7 @@ def hc_prepare(
     up_bias: torch.Tensor | None = None,
     inject_weight: torch.Tensor,
     inject_bias: torch.Tensor | None = None,
-    activation: HCActivation = "silu",
+    activation: Literal["silu"] | None = "silu",
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -296,7 +298,7 @@ def hc_prepare(
 
 @overload
 def hc_prepare(
-    x: torch.Tensor,
+    input: torch.Tensor,
     down_weight: torch.Tensor,
     up_weight: torch.Tensor,
     *,
@@ -304,7 +306,7 @@ def hc_prepare(
     up_bias: torch.Tensor | None = None,
     inject_weight: torch.Tensor | None = None,
     inject_bias: torch.Tensor | None = None,
-    activation: HCActivation = "silu",
+    activation: Literal["silu"] | None = "silu",
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -317,7 +319,7 @@ def hc_prepare(
 
 
 def hc_prepare(  # noqa: PLR0913
-    x: torch.Tensor,
+    input: torch.Tensor,  # noqa: A002 - match torch.nn.functional input naming
     down_weight: torch.Tensor,
     up_weight: torch.Tensor,
     *,
@@ -325,7 +327,7 @@ def hc_prepare(  # noqa: PLR0913
     up_bias: torch.Tensor | None = None,
     inject_weight: torch.Tensor | None = None,
     inject_bias: torch.Tensor | None = None,
-    activation: HCActivation = "silu",
+    activation: Literal["silu"] | None = "silu",
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -337,7 +339,7 @@ def hc_prepare(  # noqa: PLR0913
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Compute fused low-rank gated Hyper-Connections stream mixing (and optional write gates).
 
-    Given multi-stream activations ``x`` of shape ``[..., G, H]`` (or previous branch
+    Given multi-stream activations ``input`` of shape ``[..., G, H]`` (or previous branch
     outputs ``[..., H]`` together with in-place multi-stream ``residual`` ``[..., G, H]``
     and ``residual_scale`` ``[..., G]``), optionally updates ``residual`` in place and
     applies per-stream RMSNorm (matching :func:`~piper_kernels.ops.rms_norm`), then
@@ -348,34 +350,36 @@ def hc_prepare(  # noqa: PLR0913
     the down-projection pass and returns ``(branch_in, inject_logits)``.
 
     Args:
-        x: Multi-stream activations ``[..., num_streams, hidden_dim]``, or branch outputs
+        input: Multi-stream activations ``[..., num_streams, hidden_dim]``, or branch outputs
             ``[..., hidden_dim]`` when ``residual_scale`` is provided (broadcast across
             streams), in ``float16``, ``bfloat16``, or ``float32``.
         down_weight: Low-rank down-projection weight ``[rank, num_streams * hidden_dim]``
-            matching ``x.dtype`` or in ``float32``, or a 2-D untransposed
-            :class:`~piper_kernels.weights.ConvRotInt8Tensor` with logical dtype ``x.dtype``.
+            matching ``input.dtype`` or in ``float32``, or a 2-D untransposed
+            :class:`~piper_kernels.weights.ConvRotInt8Tensor` with logical dtype ``input.dtype``.
         up_weight: Low-rank up-projection weight ``[num_streams * hidden_dim, rank]``
-            matching ``down_weight``'s format (dense matching ``x.dtype`` / ``float32``,
-            or :class:`~piper_kernels.weights.ConvRotInt8Tensor` with logical dtype ``x.dtype``).
-        down_bias: Optional additive bias ``[rank]`` matching ``x.dtype`` or ``float32``.
-        up_bias: Optional additive bias ``[num_streams * hidden_dim]`` matching ``x.dtype``
+            matching ``down_weight``'s format (dense matching ``input.dtype`` / ``float32``,
+            or :class:`~piper_kernels.weights.ConvRotInt8Tensor` with logical dtype
+            ``input.dtype``).
+        down_bias: Optional additive bias ``[rank]`` matching ``input.dtype`` or ``float32``.
+        up_bias: Optional additive bias ``[num_streams * hidden_dim]`` matching ``input.dtype``
             or ``float32``.
         inject_weight: Optional residual-write gate weight
-            ``[num_streams, num_streams * hidden_dim]`` matching ``x.dtype`` or ``float32``
+            ``[num_streams, num_streams * hidden_dim]`` matching ``input.dtype`` or ``float32``
             (or a :class:`~piper_kernels.weights.ConvRotInt8Tensor` when ``down_weight`` and
             ``up_weight`` are :class:`~piper_kernels.weights.ConvRotInt8Tensor`).
         inject_bias: Optional additive bias ``[num_streams]`` for ``inject_weight``
             (requires ``inject_weight``).
         activation: Bottleneck activation applied after ``down_weight`` (``"silu"`` or
-            ``"none"``, default ``"silu"``).
+            ``None``, default ``"silu"``).
         residual: Optional in-place multi-stream residual buffer ``[..., num_streams, hidden_dim]``
-            matching ``x.dtype`` and ``x.device`` (inference-only; updated in place before
+            matching ``input.dtype`` and ``input.device`` (inference-only; updated in place before
             normalization and stream mixing).
         residual_scale: Optional per-stream residual write scale ``[..., num_streams]``
-            (requires ``residual``; broadcasts ``x`` ``[..., hidden_dim]`` across streams).
+            (requires ``residual``; broadcasts ``input`` ``[..., hidden_dim]`` across streams).
         residual_scale_mode: ``"identity"`` (default) or ``"hc_sigmoid"``
             (``2 * sigmoid(residual_scale / num_streams)``).
-        residual_aux: Optional auxiliary branch delta matching ``x`` shape (requires ``residual``).
+        residual_aux: Optional auxiliary branch delta matching ``input`` shape (requires
+            ``residual``).
         residual_aux_gate: Optional scalar gate ``[...]`` or ``[..., 1]`` applied as
             ``sigmoid(residual_aux_gate) * residual_aux`` (requires ``residual_aux``).
         norm_weight: Optional 1-D ``[hidden_dim]`` or 2-D ``[num_streams, hidden_dim]``
@@ -386,10 +390,11 @@ def hc_prepare(  # noqa: PLR0913
             (e.g. ``1.0`` for zero-centered RMSNorm; requires ``norm_weight``).
 
     Returns:
-        ``branch_in`` of shape ``[..., hidden_dim]`` in ``x.dtype`` when ``inject_weight``
+        ``branch_in`` of shape ``[..., hidden_dim]`` in ``input.dtype`` when ``inject_weight``
         is ``None``, or ``(branch_in, inject_logits)`` with ``inject_logits`` of shape
-        ``[..., num_streams]`` in ``x.dtype`` when ``inject_weight`` is provided.
+        ``[..., num_streams]`` in ``input.dtype`` when ``inject_weight`` is provided.
     """
+    x = input
     spec = validate_hc_prepare(
         x,
         down_weight,
@@ -494,7 +499,7 @@ def hc_prepare(  # noqa: PLR0913
 
 
 def mhc_prepare(
-    x: torch.Tensor,
+    input: torch.Tensor,  # noqa: A002 - match torch.nn.functional input naming
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
     *,
@@ -506,10 +511,10 @@ def mhc_prepare(
     """Compute Manifold-Constrained Hyper-Connections (mHC) routing coefficients and branch input.
 
     Fuses flat ``RMSNorm(G * H)`` + routing projection ``[G * (G + 2), G * H]`` in a
-    single read of ``x`` (never materializing a normalized ``[..., G, H]`` copy), runs
+    single read of ``input`` (never materializing a normalized ``[..., G, H]`` copy), runs
     register-resident ``sinkhorn_iters`` Sinkhorn-Knopp normalization on each token's
     ``[G, G]`` residual mixing matrix, and collapses streams into the branch input
-    ``sum_g(h_pre[..., g] * x[..., g, :])``.
+    ``sum_g(h_pre[..., g] * input[..., g, :])``.
 
     Models with separate per-channel ``norm_weight`` and per-head ``alpha_*`` scalars
     should fold them into ``weight`` once at load time
@@ -518,11 +523,11 @@ def mhc_prepare(
     folded ``weight`` in ``float32`` preserves full FP32 accuracy at tensor-core speed.
 
     Args:
-        x: Multi-stream residual tensor ``[..., num_streams, hidden_dim]`` in
+        input: Multi-stream residual tensor ``[..., num_streams, hidden_dim]`` in
             ``float16``, ``bfloat16``, or ``float32``.
-        weight: Routing projection weight ``[G * (G + 2), G * H]`` matching ``x.dtype``
+        weight: Routing projection weight ``[G * (G + 2), G * H]`` matching ``input.dtype``
             or in ``float32`` with row layout ``[pre (G) | post (G) | res (G * G)]``.
-        bias: Optional packed additive logit bias ``[G * (G + 2)]`` matching ``x.dtype``
+        bias: Optional packed additive logit bias ``[G * (G + 2)]`` matching ``input.dtype``
             or in ``float32`` with the same ``[pre | post | res]`` layout.
         norm_eps: Positive finite epsilon added inside flat RMSNorm (default ``1e-6``).
         sinkhorn_iters: Number of alternating row/column Sinkhorn-Knopp steps
@@ -532,10 +537,11 @@ def mhc_prepare(
 
     Returns:
         ``(branch_in, h_res, h_post)`` where ``branch_in`` has shape ``[..., H]`` in
-        ``x.dtype``, ``h_res`` has shape ``[..., G, G]`` in ``float32``, and ``h_post``
+        ``input.dtype``, ``h_res`` has shape ``[..., G, G]`` in ``float32``, and ``h_post``
         has shape ``[..., G]`` in ``float32`` (matching :func:`mhc_combine` argument
         order).
     """
+    x = input
     resolved_norm_eps, resolved_iters, resolved_sinkhorn_eps, resolved_post_scale = (
         validate_mhc_prepare(
             x,
@@ -589,38 +595,39 @@ def mhc_prepare(
 
 
 def mhc_combine(
-    x: torch.Tensor,
+    input: torch.Tensor,  # noqa: A002 - match torch.nn.functional input naming
     branch_out: torch.Tensor,
     h_res: torch.Tensor,
     h_post: torch.Tensor,
     *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute fused FP32-accumulated ``h_res @ x + h_post * branch_out`` over mHC streams.
+    """Compute fused FP32-accumulated ``h_res @ input + h_post * branch_out`` over mHC streams.
 
     Supports both out-of-place (``out=None`` or disjoint ``out``) and zero-extra-VRAM
-    in-place (``out=x``) stream updates.
+    in-place (``out=input``) stream updates.
 
     Args:
-        x: Multi-stream residual tensor ``[..., num_streams, hidden_dim]`` in
+        input: Multi-stream residual tensor ``[..., num_streams, hidden_dim]`` in
             ``float16``, ``bfloat16``, or ``float32``.
-        branch_out: Sublayer output tensor ``[..., hidden_dim]`` matching ``x.dtype``
+        branch_out: Sublayer output tensor ``[..., hidden_dim]`` matching ``input.dtype``
             or ``float32``.
         h_res: Per-token stream mixing matrix ``[..., num_streams, num_streams]`` in
-            ``float32`` or ``x.dtype``.
+            ``float32`` or ``input.dtype``.
         h_post: Per-token write-back weights ``[..., num_streams]`` in ``float32``
-            or ``x.dtype``.
+            or ``input.dtype``.
         out: Optional caller-owned destination tensor ``[..., num_streams, hidden_dim]``
-            in ``x.dtype``. Must be non-overlapping internally, disjoint from
-            ``branch_out``, ``h_res``, and ``h_post``, and either disjoint from ``x``
-            or an identical full alias of ``x``. Eager calls validate these aliasing
+            in ``input.dtype``. Must be non-overlapping internally, disjoint from
+            ``branch_out``, ``h_res``, and ``h_post``, and either disjoint from ``input``
+            or an identical full alias of ``input``. Eager calls validate these aliasing
             and mutability constraints up front; under ``torch.compile``, callers must
             uphold them as preconditions (matching :func:`rms_norm`).
 
     Returns:
-        Updated multi-stream tensor ``[..., num_streams, hidden_dim]`` in ``x.dtype``
+        Updated multi-stream tensor ``[..., num_streams, hidden_dim]`` in ``input.dtype``
         (``out`` when provided).
     """
+    x = input
     validate_mhc_combine(x, branch_out, h_res, h_post, out=out)
     if x.device.type not in ("cuda", "meta"):
         raise ValueError(f"mhc_combine requires a supported CUDA or ROCm GPU, got {x.device}")
@@ -643,7 +650,6 @@ def mhc_combine(
 
 
 __all__ = [
-    "HCActivation",
     "hc_gate_mix",
     "hc_prepare",
     "mhc_combine",

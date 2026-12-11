@@ -51,7 +51,7 @@ def parse_input_activation(activation_fn: str, *, name: str = "FFN") -> InputAct
     """Validate and narrow a required input-activation name."""
     if activation_fn not in _INPUT_ACTIVATIONS:
         raise ValueError(
-            f"{name} activation_fn must be 'gelu_tanh' or 'swiglu', got {activation_fn!r}"
+            f"{name} activation must be 'gelu_tanh' or 'swiglu', got {activation_fn!r}"
         )
     return cast(InputActivation, activation_fn)
 
@@ -146,7 +146,7 @@ def validate_activation_spec(
     """Validate and normalize activation name, half order, bounds, slope, and up bias."""
     if require_activation:
         if activation_fn is None:
-            raise ValueError(f"{name} activation_fn must be 'gelu_tanh' or 'swiglu', got None")
+            raise ValueError(f"{name} activation must be 'gelu_tanh' or 'swiglu', got None")
         parsed: InputActivation | None = parse_input_activation(activation_fn, name=name)
     else:
         validate_input_activation(activation_fn)
@@ -168,20 +168,18 @@ def validate_activation_spec(
 
     if parsed != "swiglu":
         if gate_bound is not None or up_bound is not None:
-            raise ValueError(
-                f"{name} activation_fn={parsed!r} does not accept gate_bound or up_bound"
-            )
+            raise ValueError(f"{name} activation={parsed!r} does not accept gate_bound or up_bound")
         if resolved_alpha is not None:
             _require_default_scalar(
                 resolved_alpha,
                 1.0,
-                f"{name} activation_fn={parsed!r} does not accept gate_alpha != 1.0",
+                f"{name} activation={parsed!r} does not accept gate_alpha != 1.0",
             )
         if resolved_bias is not None:
             _require_default_scalar(
                 resolved_bias,
                 0.0,
-                f"{name} activation_fn={parsed!r} does not accept up_bias != 0.0",
+                f"{name} activation={parsed!r} does not accept up_bias != 0.0",
             )
         return ActivationSpec(activation_fn=parsed, up_first=up_first)
 

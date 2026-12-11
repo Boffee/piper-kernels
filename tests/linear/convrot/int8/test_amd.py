@@ -379,7 +379,7 @@ def test_amd_public_linear_matches_reference(group_size, dtype, activation):
         qdata, scale, group_size=group_size, logical_dtype=dtype
     )
     ensure_convrot_int8_linear_ops()
-    (actual,) = linear_projections(value, [(weight, bias)], activation_fn=activation)
+    (actual,) = linear_projections(value, [(weight, bias)], activation=activation)
     prepared = torch.ops.piper_kernels.convrot_int8_prepare_input(value, group_size, activation)
     expected = reference.linear_prepared(*prepared, qdata, scale, dtype, bias)
     torch.testing.assert_close(actual, expected, rtol=2 * torch.finfo(dtype).eps, atol=1e-6)

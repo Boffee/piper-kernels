@@ -113,7 +113,7 @@ def test_dense_conv3d_matches_explicit_pytorch(
         norm_bias=norm_bias,
         norm_groups=norm_groups,
         norm_eps=1e-6,
-        activation_fn=activation_fn,
+        activation=activation_fn,
         residual=residual,
     )
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
@@ -137,7 +137,7 @@ def test_dense_conv3d_norm_dtypes_and_mixed_fp32_affine(dtype: torch.dtype) -> N
         norm_bias=norm_bias,
         norm_groups=4,
         norm_eps=1e-5,
-        activation_fn="silu",
+        activation="silu",
     )
     expected = _dense_reference(
         x,
@@ -172,7 +172,7 @@ def test_dense_conv3d_supports_autograd() -> None:
         norm_bias=norm_bias,
         norm_groups=4,
         norm_eps=1e-5,
-        activation_fn="silu",
+        activation="silu",
         residual=residual,
     )
     actual_grads = torch.autograd.grad(
@@ -210,7 +210,7 @@ def test_dense_conv3d_meta_and_dynamic_compile() -> None:
         norm_weight=nw_meta,
         norm_bias=nb_meta,
         norm_groups=4,
-        activation_fn="silu",
+        activation="silu",
     )
     assert out_meta.shape == (2, 4, 5, 3, 3)
     assert out_meta.device.type == "meta"
@@ -228,7 +228,7 @@ def test_dense_conv3d_meta_and_dynamic_compile() -> None:
             norm_weight=nw,
             norm_bias=nb,
             norm_groups=4,
-            activation_fn="silu",
+            activation="silu",
         )
 
     compiled = torch.compile(run, backend="eager", fullgraph=True, dynamic=True)
@@ -250,15 +250,15 @@ def test_dense_conv3d_meta_and_dynamic_compile() -> None:
         ({"padding": (1, 1, 1, 1, 2)}, ValueError, "padding"),
         ({"padding": "reflect"}, TypeError, "padding"),
         ({"spatial_padding_mode": "replicate"}, ValueError, "spatial_padding_mode"),
-        ({"activation_fn": "gelu"}, ValueError, "activation_fn"),
-        ({"activation_fn": "silu"}, ValueError, "requires norm_weight"),
+        ({"activation": "gelu"}, ValueError, "activation"),
+        ({"activation": "silu"}, ValueError, "requires norm_weight"),
         (
             {"norm_weight": torch.ones(8), "norm_bias": torch.zeros(8), "norm_groups": 4},
             ValueError,
-            "requires activation_fn='silu'",
+            "requires activation='silu'",
         ),
         (
-            {"norm_weight": torch.ones(8), "activation_fn": "silu"},
+            {"norm_weight": torch.ones(8), "activation": "silu"},
             ValueError,
             "together",
         ),
@@ -268,7 +268,7 @@ def test_dense_conv3d_meta_and_dynamic_compile() -> None:
                 "norm_bias": torch.zeros(8),
                 "norm_groups": 4,
                 "norm_eps": 0.0,
-                "activation_fn": "silu",
+                "activation": "silu",
             },
             ValueError,
             "epsilon",
@@ -278,7 +278,7 @@ def test_dense_conv3d_meta_and_dynamic_compile() -> None:
                 "norm_weight": torch.ones(8),
                 "norm_bias": torch.zeros(8),
                 "norm_groups": 3,
-                "activation_fn": "silu",
+                "activation": "silu",
             },
             ValueError,
             "divide 8 channels",

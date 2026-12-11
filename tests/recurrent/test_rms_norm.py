@@ -14,13 +14,12 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels import rms_norm
 from piper_kernels._rms_norm import triton as rms_norm_triton
 from piper_kernels._rms_norm.reference import (
     apply_residual_combine_reference,
     rms_norm_reference,
 )
-from piper_kernels.ops import NormGateType, ResidualScaleMode
+from piper_kernels.ops import NormGateType, ResidualScaleMode, rms_norm
 
 rms_norm_kernel = rms_norm_triton.rms_norm_kernel
 

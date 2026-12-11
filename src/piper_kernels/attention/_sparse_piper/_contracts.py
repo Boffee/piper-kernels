@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 
 import torch
 from torch._custom_class_base import CustomClassBase
@@ -37,13 +37,17 @@ def validate_output_dtype(dtype: torch.dtype) -> None:
 
 
 # Device-independent routing policy names and static operator modes.
+type SparseRouting = Literal["mean", "minmax"]
 _MINMAX_ROUTING = 0
 _MEAN_ROUTING = 1
-_ROUTING_MODE_BY_NAME = {
+_ROUTING_MODE_BY_NAME: dict[str, int] = {
     "minmax": _MINMAX_ROUTING,
     "mean": _MEAN_ROUTING,
 }
-_ROUTING_NAME_BY_MODE = {mode: name for name, mode in _ROUTING_MODE_BY_NAME.items()}
+_ROUTING_NAME_BY_MODE: dict[int, SparseRouting] = {
+    _MINMAX_ROUTING: "minmax",
+    _MEAN_ROUTING: "mean",
+}
 
 
 def is_valid_routing_mode(routing_mode: object) -> bool:

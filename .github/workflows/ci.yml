@@ -98,9 +98,9 @@ jobs:
           path: ${{ env.TORCHINDUCTOR_CACHE_DIR }}
           # Each source revision can save new entries; Inductor's own cache keys
           # invalidate changed graphs when restoring an earlier same-ISA snapshot.
-          key: inductor-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler-target.outputs.isa }}-py314-torch-${{ steps.compiler-target.outputs.torch }}-triton-${{ steps.compiler-target.outputs.triton }}-${{ hashFiles('src/**/*.py') }}
+          key: inductor-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler-target.outputs.isa }}-py314-torch-${{ steps.compiler-target.outputs.torch }}-triton-${{ steps.compiler-target.outputs.triton }}-${{ hashFiles('src/**/*.py') }}
           restore-keys: |
-            inductor-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler-target.outputs.isa }}-py314-torch-${{ steps.compiler-target.outputs.torch }}-triton-${{ steps.compiler-target.outputs.triton }}-
+            inductor-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler-target.outputs.isa }}-py314-torch-${{ steps.compiler-target.outputs.torch }}-triton-${{ steps.compiler-target.outputs.triton }}-
 
       - name: Test portable backends
         env:

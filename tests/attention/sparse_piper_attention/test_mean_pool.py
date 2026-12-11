@@ -4,7 +4,7 @@ import pytest
 import torch
 from _accelerators import sparse_piper_native_available
 
-from piper_kernels import SparsePiperAttention, sparse_piper_coarse_residual
+from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
 
 from ._coarse_reference import mean_pool_block_values
 

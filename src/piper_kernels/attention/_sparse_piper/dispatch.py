@@ -22,6 +22,7 @@ from ._budget import (
 from ._contracts import (
     _ROUTING_NAME_BY_MODE,
     SUPPORTED_DTYPES,
+    SparseRouting,
     _SparsePiperRatioProfile,
     normalize_per_query_routes,
     routing_mode_from_name,
@@ -51,7 +52,7 @@ class SparsePiperAttention(torch.nn.Module):
         self,
         head_keep_ratios: float | Sequence[float] | torch.Tensor,
         *,
-        routing: str = "minmax",
+        routing: SparseRouting = "minmax",
     ) -> None:
         super().__init__()
         self._ratio_profile = _normalize_ratio_profile(head_keep_ratios)
@@ -63,7 +64,7 @@ class SparsePiperAttention(torch.nn.Module):
         return tuple(units / _RATIO_SCALE for units in self._ratio_profile.units)
 
     @property
-    def routing(self) -> str:
+    def routing(self) -> SparseRouting:
         """Return the block-routing policy selected for this module."""
         return _ROUTING_NAME_BY_MODE[self._routing_mode]
 

@@ -18,9 +18,10 @@ def _inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return query, torch.randn_like(query), torch.randn_like(query)
 
 
-def test_package_root_exports_attention() -> None:
-    assert piper_kernels.piper_attention is piper_attention
-    assert "piper_attention" in piper_kernels.__all__
+def test_package_attention_exports_piper_attention() -> None:
+    assert piper_kernels.attention.piper_attention is piper_attention
+    assert "piper_attention" in piper_kernels.attention.__all__
+    assert not hasattr(piper_kernels, "piper_attention")
 
 
 def test_public_api_rejects_cpu_and_supports_meta() -> None:

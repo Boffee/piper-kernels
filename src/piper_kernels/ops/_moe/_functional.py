@@ -242,7 +242,7 @@ def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routi
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
-    activation_fn: InputActivation = "swiglu",
+    activation: InputActivation = "swiglu",
     up_first: bool = False,
     gate_bound: float | None = None,
     up_bound: float | None = None,
@@ -271,7 +271,7 @@ def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routi
     storage, logical_dtype, hidden_size, device, weight_format = _extract_weight_storage(
         gate_up_weight,
         down_weight,
-        activation_fn=activation_fn,
+        activation_fn=activation,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,

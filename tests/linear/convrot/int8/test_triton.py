@@ -1532,9 +1532,9 @@ def test_fused_swiglu_linear_matches_materialized_path(
         256,
         bias,
     ).to(dtype)
-    (actual_default,) = linear_projections(raw_gate_up, [(weight, bias)], activation_fn="swiglu")
+    (actual_default,) = linear_projections(raw_gate_up, [(weight, bias)], activation="swiglu")
     (actual_up_first,) = linear_projections(
-        raw_up_gate, [(weight, bias)], activation_fn="swiglu", up_first=True
+        raw_up_gate, [(weight, bias)], activation="swiglu", up_first=True
     )
 
     assert torch.equal(actual_default, actual_up_first)
@@ -1710,12 +1710,12 @@ def test_cuda_linear_accepts_noncontiguous_vector_bias(
         (expected,) = linear_projections(
             activation,
             [(weight, bias.contiguous())],
-            activation_fn=input_activation,
+            activation=input_activation,
         )
         (actual,) = linear_projections(
             activation,
             [(weight, bias)],
-            activation_fn=input_activation,
+            activation=input_activation,
         )
 
     assert torch.equal(actual, expected)
@@ -1804,7 +1804,7 @@ def test_swiglu_linear_runs_under_fullgraph_compile_with_noncontiguous_input(row
     assert not raw_activation.is_contiguous()
 
     def call(value: torch.Tensor) -> torch.Tensor:
-        return linear_projections(value, [weight], activation_fn="swiglu")[0]
+        return linear_projections(value, [weight], activation="swiglu")[0]
 
     expected = call(raw_activation)
     actual = torch.compile(call, fullgraph=True)(raw_activation)

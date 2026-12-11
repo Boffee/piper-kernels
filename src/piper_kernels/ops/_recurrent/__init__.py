@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from ._gdn_ops import gated_delta_net, softplus_decay_gates
 from ._ops import (
-    ConvActivation,
     NormGateType,
     ResidualScaleMode,
     causal_conv1d,
@@ -12,7 +11,6 @@ from ._ops import (
 )
 
 __all__ = [
-    "ConvActivation",
     "NormGateType",
     "ResidualScaleMode",
     "causal_conv1d",

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from piper_kernels._input_activations import PreparedActivation
+from piper_kernels._input_activations import InputActivation, PreparedActivation
 from piper_kernels._rms_norm import NormGateType, ResidualScaleMode, rms_norm
 
 from ._conv3d._ops import SpatialPaddingMode, conv3d
 from ._ffn._ops import ffn
 from ._hyper_connections._ops import (
-    HCActivation,
     hc_gate_mix,
     hc_prepare,
     mhc_combine,
@@ -23,15 +22,11 @@ from ._linear._ops import (
 from ._moe._functional import moe_ffn
 from ._moe_router import MoERouterScoring, moe_router
 from ._recurrent._gdn_ops import gated_delta_net, softplus_decay_gates
-from ._recurrent._ops import (
-    ConvActivation,
-    causal_conv1d,
-)
+from ._recurrent._ops import causal_conv1d
 from ._sampling import speculative_verify, top_k_top_p_sample
 
 __all__ = [
-    "ConvActivation",
-    "HCActivation",
+    "InputActivation",
     "LinearProjectionSpec",
     "MoERouterScoring",
     "NormGateType",

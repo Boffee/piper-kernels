@@ -200,7 +200,7 @@ def test_public_convolution_rejects_autograd_before_custom_op_dispatch(fused, gr
                 norm_bias=torch.zeros(64),
                 norm_groups=8,
                 norm_eps=1e-6,
-                activation_fn="silu",
+                activation="silu",
                 residual=tensors["residual"],
             )
         return conv3d(
@@ -232,7 +232,7 @@ def test_public_fusion_rejects_trainable_normalization(gradient):
             norm_bias=affine["bias"],
             norm_groups=8,
             norm_eps=1e-6,
-            activation_fn="silu",
+            activation="silu",
         )
 
 
@@ -394,7 +394,7 @@ def test_triton_group_norm_silu_conv3d_matches_reference(channels, height, width
             norm_bias=norm_bias,
             norm_groups=32,
             norm_eps=1e-6,
-            activation_fn="silu",
+            activation="silu",
         )
         expected = reference.group_norm_silu_conv3d(
             input,
@@ -537,7 +537,7 @@ def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
                 norm_bias=norm_bias,
                 norm_groups=32,
                 norm_eps=1e-6,
-                activation_fn="silu",
+                activation="silu",
             )
             expected = reference.group_norm_silu_conv3d(*norm, *operands, residual=None, **flags)
         else:
@@ -587,7 +587,7 @@ def test_triton_conv3d_inductor_fullgraph_dynamic_compile(fused: bool, with_resi
                 norm_bias=norm_bias,
                 norm_groups=8,
                 norm_eps=1e-6,
-                activation_fn="silu",
+                activation="silu",
                 residual=residual,
             )
         return conv3d(

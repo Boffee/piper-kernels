@@ -7,8 +7,8 @@ from typing import Protocol
 
 import torch
 
-from piper_kernels import SparsePiperAttention, piper_attention
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention import SparsePiperAttention, piper_attention
 from piper_kernels.attention._piper import _backend as piper_attention_backend
 from piper_kernels.attention._sparse_piper._backend import (
     require_attention_backend,

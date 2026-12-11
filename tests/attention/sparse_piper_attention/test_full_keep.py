@@ -5,7 +5,7 @@ import torch
 from _accelerators import forbid_triton_driver, sparse_piper_native_available
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels import SparsePiperAttention, sparse_piper_coarse_residual
+from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
 from piper_kernels.attention._sparse_piper import (
     _backend,
     _routing,

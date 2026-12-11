@@ -163,7 +163,7 @@ def _check_norm_options(  # noqa: PLR0913
         return False, False
     if activation_fn is not None or up_first:
         raise ValueError(
-            "Cannot combine residual, norm_*, or input_gate options with activation_fn or up_first"
+            "Cannot combine residual, norm_*, or input_gate options with activation or up_first"
         )
     for name, tensor in (
         ("residual", residual),
@@ -1248,7 +1248,7 @@ def prepare_input(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     weight: torch.Tensor,
     *,
-    activation_fn: InputActivation | None = None,
+    activation: InputActivation | None = None,
     up_first: bool = False,
     gate_bound: float | None = None,
     up_bound: float | None = None,
@@ -1277,11 +1277,11 @@ def prepare_input(  # noqa: PLR0913
 
     When ``residual`` and/or any ``norm_*`` option (``norm_weight``, ``norm_eps``,
     ``norm_weight_offset``, ``norm_gate``) is provided (mutually exclusive with
-    ``activation_fn``/``up_first`` and ``input_gate``), applies optional in-place
+    ``activation``/``up_first`` and ``input_gate``), applies optional in-place
     FP32-accumulated residual addition (``residual = (residual + input).to(residual.dtype)``,
     inference-only) and optional generalized RMSNorm before encoding the snapshot.
     Alternatively, optional ``input_gate`` (mutually exclusive with ``norm_*`` and
-    ``activation_fn``/``up_first``) applies ungated ``x * sigmoid(input_gate)``
+    ``activation``/``up_first``) applies ungated ``x * sigmoid(input_gate)``
     (``input_gate_type="sigmoid"``) or ``x * silu(input_gate)``
     (``input_gate_type="silu"``) in FP32 (or FP64 for FP64 dense inputs) right
     before encoding, supporting elementwise ``[..., K]`` or per-group scalar
@@ -1302,7 +1302,7 @@ def prepare_input(  # noqa: PLR0913
     """
     validated_input = _validate_input_metadata(input, "prepare_input")
     activation_spec = validate_activation_spec(
-        activation_fn,
+        activation,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
@@ -1325,7 +1325,7 @@ def prepare_input(  # noqa: PLR0913
     is_stacked = isinstance(weight, torch.Tensor) and weight.ndim == 3
     if is_stacked:
         if activation_spec.activation_fn is not None:
-            raise ValueError("MoE input preparation does not support activation_fn")
+            raise ValueError("MoE input preparation does not support activation")
         if activation_spec.up_first:
             raise ValueError("MoE input preparation does not support up_first=True")
         _validate_stacked_prepare_weight(weight)
@@ -2087,7 +2087,7 @@ def linear_projections(  # noqa: PLR0913
     input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     projections: Sequence[LinearProjectionSpec],
     *,
-    activation_fn: InputActivation | None = None,
+    activation: InputActivation | None = None,
     up_first: bool = False,
     gate_bound: float | None = None,
     up_bound: float | None = None,
@@ -2107,7 +2107,7 @@ def linear_projections(  # noqa: PLR0913
     """Run multiple sibling linear projections sharing ``input`` with shared preparation.
 
     ``input`` may be a dense floating-point tensor or an already-prepared
-    :class:`PreparedActivation` (mutually exclusive with ``activation_fn``,
+    :class:`PreparedActivation` (mutually exclusive with ``activation``,
     ``up_first``, ``residual``, ``norm_*``, ``input_gate``, and ``mailbox``).
     Each element of ``projections`` is either a 2-D weight tensor or a
     ``(weight, bias)`` tuple. Sibling weights sharing the same preparation contract
@@ -2130,7 +2130,7 @@ def linear_projections(  # noqa: PLR0913
             any(
                 opt is not None
                 for opt in (
-                    activation_fn,
+                    activation,
                     gate_bound,
                     up_bound,
                     gate_alpha,
@@ -2148,7 +2148,7 @@ def linear_projections(  # noqa: PLR0913
             or up_first
         ):
             raise ValueError(
-                "Cannot combine PreparedActivation input with activation_fn, up_first, "
+                "Cannot combine PreparedActivation input with activation, up_first, "
                 "residual, norm_*, input_gate, or mailbox options"
             )
         return _run_prepared_linear_projections(input, projections)
@@ -2156,7 +2156,7 @@ def linear_projections(  # noqa: PLR0913
     if isinstance(projections, torch.Tensor):
         raise TypeError("projections must be a sequence of weights or (weight, bias) pairs")
     activation_spec = validate_activation_spec(
-        activation_fn,
+        activation,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,

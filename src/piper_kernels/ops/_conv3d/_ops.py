@@ -61,21 +61,21 @@ def _validate_pre_conv_options(
     norm_weight: torch.Tensor | None,
     norm_bias: torch.Tensor | None,
     norm_groups: int | None,
-    activation_fn: Literal["silu"] | None,
+    activation: Literal["silu"] | None,
 ) -> bool:
-    if activation_fn is not None and activation_fn != "silu":
-        raise ValueError(f"Conv3D activation_fn must be 'silu' or None, got {activation_fn!r}")
+    if activation is not None and activation != "silu":
+        raise ValueError(f"Conv3D activation must be 'silu' or None, got {activation!r}")
     present = (norm_weight is not None, norm_bias is not None, norm_groups is not None)
     if any(present) and not all(present):
         raise ValueError(
             "Conv3D framewise GroupNorm requires norm_weight, norm_bias, and norm_groups together"
         )
     has_norm = all(present)
-    if has_norm and activation_fn != "silu":
-        raise ValueError("Conv3D framewise GroupNorm requires activation_fn='silu'")
-    if not has_norm and activation_fn is not None:
+    if has_norm and activation != "silu":
+        raise ValueError("Conv3D framewise GroupNorm requires activation='silu'")
+    if not has_norm and activation is not None:
         raise ValueError(
-            "Conv3D activation_fn='silu' requires norm_weight, norm_bias, and norm_groups"
+            "Conv3D activation='silu' requires norm_weight, norm_bias, and norm_groups"
         )
     if has_norm and (isinstance(norm_groups, bool) or type(norm_groups) is not int):
         raise TypeError("Conv3D norm_groups must be an integer")
@@ -247,13 +247,13 @@ def conv3d(  # noqa: PLR0913
     bias: torch.Tensor | None = None,
     *,
     stride: int | tuple[int, int, int] = (1, 1, 1),
-    padding: int | tuple[int, int, int] | Padding = (0, 0, 0),
+    padding: int | tuple[int, int, int] | tuple[int, int, int, int, int, int] = (0, 0, 0),
     spatial_padding_mode: SpatialPaddingMode = "zeros",
     norm_weight: torch.Tensor | None = None,
     norm_bias: torch.Tensor | None = None,
     norm_groups: int | None = None,
     norm_eps: float = 1e-5,
-    activation_fn: Literal["silu"] | None = None,
+    activation: Literal["silu"] | None = None,
     residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply a 3-D convolution across dense floating-point or quantized weights.
@@ -272,7 +272,7 @@ def conv3d(  # noqa: PLR0913
     Temporal borders always zero-pad; spatial borders use ``spatial_padding_mode``
     (``"zeros"`` or ``"reflect"``). Optionally fuses framewise GroupNorm + SiLU
     (normalizing each ``(N, T)`` frame over ``(C // norm_groups, H, W)``) when
-    ``norm_weight``, ``norm_bias``, ``norm_groups``, and ``activation_fn="silu"``
+    ``norm_weight``, ``norm_bias``, ``norm_groups``, and ``activation="silu"``
     are supplied together, and optionally adds ``residual`` to the output.
     """
     if not isinstance(input, torch.Tensor):
@@ -296,7 +296,7 @@ def conv3d(  # noqa: PLR0913
             f"got {spatial_padding_mode!r}"
         )
     spatial_reflection = spatial_padding_mode == "reflect" and any(pads[:4])
-    has_norm = _validate_pre_conv_options(norm_weight, norm_bias, norm_groups, activation_fn)
+    has_norm = _validate_pre_conv_options(norm_weight, norm_bias, norm_groups, activation)
 
     if isinstance(weight, ConvRotInt8Tensor):
         if weight.ndim != 5:

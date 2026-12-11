@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Iterator
 from contextvars import ContextVar
+from typing import Literal
 
 import torch
 from torch._guards import detect_fake_mode
@@ -26,10 +27,8 @@ from piper_kernels._validation import (
 )
 
 from . import triton_conv1d
-from .reference import ConvActivation
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-_VALID_CONV_ACTIVATIONS = frozenset({"none", "silu"})
 
 _VALIDATED_CONV1D: ContextVar[tuple[int, ...] | None] = ContextVar(
     "piper_causal_conv1d_validated_state", default=None
@@ -220,7 +219,7 @@ def _validate_causal_conv1d(
     weight: torch.Tensor,
     bias: torch.Tensor | None,
     dilation: int,
-    activation: str,
+    activation: str | None,
     conv_state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     commit: bool,
@@ -234,11 +233,8 @@ def _validate_causal_conv1d(
         torch._check(dilation >= 1, lambda: "causal_conv1d dilation must be >= 1")
     elif dilation < 1:
         raise ValueError(f"causal_conv1d dilation must be >= 1, got {dilation}")
-    if activation not in _VALID_CONV_ACTIVATIONS:
-        raise ValueError(
-            f"causal_conv1d activation must be one of {sorted(_VALID_CONV_ACTIVATIONS)}, "
-            f"got {activation!r}"
-        )
+    if activation is not None and activation != "silu":
+        raise ValueError(f"causal_conv1d activation must be 'silu' or None, got {activation!r}")
 
     _require_strided(x, name="x")
     if x.ndim != 3:
@@ -292,16 +288,17 @@ def _validate_causal_conv1d(
 
 @torch.library.custom_op("piper_kernels::causal_conv1d", mutates_args=("conv_state",))
 def _causal_conv1d_op(
-    x: torch.Tensor,
+    input: torch.Tensor,  # noqa: A002 - match torch.nn.functional input naming
     weight: torch.Tensor,
     bias: torch.Tensor | None,
     dilation: int,
-    activation: str,
+    activation: str | None,
     conv_state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     commit: bool,
     conv_state_pos: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    x = input
     tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices)
     cached = _VALIDATED_CONV1D.get()
     if cached is not None:
@@ -328,7 +325,7 @@ def _causal_conv1d_op(
     if not runtime.supports_device(x.device):
         raise ValueError(f"causal_conv1d requires a supported CUDA or ROCm GPU, got {x.device}")
 
-    act: ConvActivation = "silu" if activation == "silu" else "none"
+    act: Literal["silu"] | None = "silu" if activation == "silu" else None
     return triton_conv1d.causal_conv1d_triton(
         x,
         weight_2d,
@@ -344,16 +341,17 @@ def _causal_conv1d_op(
 
 @_causal_conv1d_op.register_fake
 def _causal_conv1d_fake(
-    x: torch.Tensor,
+    input: torch.Tensor,  # noqa: A002 - match custom_op schema
     weight: torch.Tensor,
     bias: torch.Tensor | None,
     dilation: int,
-    activation: str,
+    activation: str | None,
     conv_state: torch.Tensor | None,
     state_indices: torch.Tensor | None,
     commit: bool,
     conv_state_pos: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    x = input
     tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices)
     _reject_autograd(*tensors, operator="causal_conv1d")
     _validate_causal_conv1d(
@@ -371,12 +369,12 @@ def _causal_conv1d_fake(
 
 
 def causal_conv1d(
-    x: torch.Tensor,
+    input: torch.Tensor,  # noqa: A002 - match torch.nn.functional.conv1d
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
     *,
     dilation: int = 1,
-    activation: ConvActivation = "none",
+    activation: Literal["silu"] | None = None,
     conv_state: torch.Tensor | None = None,
     conv_state_pos: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
@@ -385,17 +383,17 @@ def causal_conv1d(
     """Apply parameterized causal depthwise 1-D convolution with optional state caching.
 
     Args:
-        x: Input activations of shape ``[batch, seq_len, channels]`` in ``float16``,
+        input: Input activations of shape ``[batch, seq_len, channels]`` in ``float16``,
             ``bfloat16``, or ``float32`` (arbitrary strides supported; fastest when
-            ``x.stride(-1) == 1``).
+            ``input.stride(-1) == 1``).
         weight: Depthwise convolution weights of shape ``[channels, kernel_size]`` or
-            ``[channels, 1, kernel_size]`` (``nn.Conv1d`` layout) on ``x.device`` with
-            dtype matching ``x`` or ``float32``.
-        bias: Optional bias of shape ``[channels]`` on ``x.device`` with dtype matching
-            ``x`` or ``float32``.
-        dilation: Positive integer tap spacing (``1`` for GDN/Mamba, ``3`` for Qwen4 PLE).
-        activation: Optional fused elementwise activation (``"none"`` or ``"silu"``).
-        conv_state: Optional caller-owned state buffer in ``x.dtype`` with contiguous
+            ``[channels, 1, kernel_size]`` (``nn.Conv1d`` layout) on ``input.device`` with
+            dtype matching ``input`` or ``float32``.
+        bias: Optional bias of shape ``[channels]`` on ``input.device`` with dtype matching
+            ``input`` or ``float32``.
+        dilation: Positive integer tap spacing (``1`` for GDN/Mamba, ``3`` for PLE).
+        activation: Optional fused elementwise activation (``"silu"`` or ``None``).
+        conv_state: Optional caller-owned state buffer in ``input.dtype`` with contiguous
             channels and non-overlapping slots. When ``conv_state_pos`` is ``None``,
             acts as a shift buffer of shape ``[num_slots, (kernel_size - 1) * dilation, channels]``.
             When ``conv_state_pos`` is provided, acts as a circular ring buffer of shape
@@ -418,13 +416,14 @@ def causal_conv1d(
             precondition to avoid inference-time content scans or host readbacks; duplicate
             out-of-range guard slots are allowed). When ``None``, row ``b`` maps to
             ``conv_state[b]``.
-        commit: When ``True`` (default), advance ``conv_state`` through ``x``. When
-            ``False``, evaluate ``x`` read-only without mutating ``conv_state``.
+        commit: When ``True`` (default), advance ``conv_state`` through ``input``. When
+            ``False``, evaluate ``input`` read-only without mutating ``conv_state``.
 
     Returns:
-        Convolved activations of shape ``[batch, seq_len, channels]`` in ``x.dtype``.
+        Convolved activations of shape ``[batch, seq_len, channels]`` in ``input.dtype``.
         Accumulates in FP32 and never issues host readbacks or synchronizations.
     """
+    x = input
     tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices)
     _reject_autograd(*tensors, operator="causal_conv1d")
     _validate_causal_conv1d(
@@ -467,7 +466,6 @@ def causal_conv1d(
 
 
 __all__ = [
-    "ConvActivation",
     "NormGateType",
     "ResidualScaleMode",
     "causal_conv1d",

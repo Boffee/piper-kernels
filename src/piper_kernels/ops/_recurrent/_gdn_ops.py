@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Iterator
 from contextvars import ContextVar
+from typing import Literal
 
 import torch
 from torch._guards import detect_fake_mode
@@ -16,7 +17,6 @@ from piper_kernels._validation import validate_finite_float, validate_nonnegativ
 from . import triton_gdn
 from ._ops import (
     _SUPPORTED_DTYPES,
-    _VALID_CONV_ACTIVATIONS,
     _is_fake_or_compiling,
     _reject_autograd,
     _require_strided,
@@ -25,7 +25,7 @@ from ._ops import (
     _validate_conv_weight_bias,
     _validate_int32_1d,
 )
-from .reference import ConvActivation, softplus_decay_gates_reference
+from .reference import softplus_decay_gates_reference
 
 _VALIDATED_GDN: ContextVar[tuple[int, ...] | None] = ContextVar(
     "piper_gated_delta_net_validated_state", default=None
@@ -315,7 +315,7 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
     conv_state: torch.Tensor | None,
     conv_state_pos: torch.Tensor | None,
     conv_dilation: int,
-    conv_activation: str,
+    conv_activation: str | None,
     *,
     has_pending: bool,
     dims: tuple[
@@ -335,10 +335,9 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
         torch._check(conv_dilation >= 1, lambda: "gated_delta_net conv_dilation must be >= 1")
     elif conv_dilation < 1:
         raise ValueError(f"gated_delta_net conv_dilation must be >= 1, got {conv_dilation}")
-    if conv_activation not in _VALID_CONV_ACTIVATIONS:
+    if conv_activation is not None and conv_activation != "silu":
         raise ValueError(
-            f"gated_delta_net conv_activation must be one of {sorted(_VALID_CONV_ACTIVATIONS)}, "
-            f"got {conv_activation!r}"
+            f"gated_delta_net conv_activation must be 'silu' or None, got {conv_activation!r}"
         )
     if conv_weight is None:
         if any(t is not None for t in (conv_bias, conv_state, conv_state_pos)):
@@ -420,7 +419,7 @@ def _validate_gated_delta_net(  # noqa: PLR0913, PLR0917 - mirrors custom_op sch
     conv_state: torch.Tensor | None = None,
     conv_state_pos: torch.Tensor | None = None,
     conv_dilation: int = 1,
-    conv_activation: str = "silu",
+    conv_activation: str | None = "silu",
 ) -> tuple[float | None, float, float | None, float | None, torch.Tensor | None]:
     """Validate all ``gated_delta_net`` metadata before mutating any state."""
     if not isinstance(use_qk_l2norm, bool):
@@ -561,7 +560,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
     conv_state: torch.Tensor | None = None,
     conv_state_pos: torch.Tensor | None = None,
     conv_dilation: int = 1,
-    conv_activation: str = "silu",
+    conv_activation: str | None = "silu",
 ) -> torch.Tensor:
     tensors = (
         query,
@@ -645,7 +644,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
             f"gated_delta_net requires 1 <= d_k <= 256 for Triton execution, got d_k={d_k}"
         )
     gate_type: NormGateType = "silu" if norm_gate_type == "silu" else "sigmoid"
-    conv_act: ConvActivation = "silu" if conv_activation == "silu" else "none"
+    conv_act: Literal["silu"] | None = "silu" if conv_activation == "silu" else None
     return triton_gdn.gated_delta_net_triton(
         query,
         key,
@@ -709,7 +708,7 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     conv_state: torch.Tensor | None = None,
     conv_state_pos: torch.Tensor | None = None,
     conv_dilation: int = 1,
-    conv_activation: str = "silu",
+    conv_activation: str | None = "silu",
 ) -> torch.Tensor:
     tensors = (
         query,
@@ -802,7 +801,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
     conv_state: torch.Tensor | None = None,
     conv_state_pos: torch.Tensor | None = None,
     conv_dilation: int = 1,
-    conv_activation: ConvActivation = "silu",
+    conv_activation: Literal["silu"] | None = "silu",
 ) -> torch.Tensor:
     """Apply Gated DeltaNet recurrence across decode, MTP verify, and chunked prefill.
 
@@ -890,7 +889,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         conv_dilation: Positive integer tap spacing for fused ``causal_conv1d``;
             defaults to ``1``.
         conv_activation: Activation applied after fused ``causal_conv1d`` (``"silu"``
-            or ``"none"``; defaults to ``"silu"``).
+            or ``None``; defaults to ``"silu"``).
 
     Returns:
         Output activations of shape ``[batch, seq_len, h_v, d_v]`` in ``query.dtype``.

@@ -14,12 +14,12 @@ from _accelerators import (
     sparse_piper_native_available,
 )
 
-from piper_kernels import (
+from piper_kernels.attention import (
     SparsePiperAttention,
+    merge_attention_lse,
     piper_attention,
     projected_attention,
 )
-from piper_kernels.attention import merge_attention_lse
 from piper_kernels.attention._piper.reference import reference_piper_attention
 from piper_kernels.attention._sparse_piper.reference import (
     PackedRoutes,

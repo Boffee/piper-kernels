@@ -140,7 +140,7 @@ def test_native_dispatch_and_graph_capture_use_live_scale(fused, channels):
                 norm_bias=norm_bias,
                 norm_groups=8,
                 norm_eps=1e-6,
-                activation_fn="silu",
+                activation="silu",
             )
         return conv3d(
             activation,
@@ -285,7 +285,7 @@ def test_dynamic_fullgraph_convolution(fused):
                 norm_bias=norm_bias,
                 norm_groups=8,
                 norm_eps=1e-6,
-                activation_fn="silu",
+                activation="silu",
             )
         return conv3d(
             activation,

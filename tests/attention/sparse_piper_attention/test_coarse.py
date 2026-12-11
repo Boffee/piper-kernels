@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from piper_kernels import SparsePiperAttention, sparse_piper_coarse_residual
+from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
 
 from ._coarse_reference import coarse_attention_residual, mean_pool_block_values
 

@@ -27,7 +27,7 @@ def linear(
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
     group_size: int,
-    activation_fn: str | None = None,
+    activation: str | None = None,
     input_scale: torch.Tensor | None = None,
     up_first: bool = False,
     gate_bound: float | None = None,
@@ -37,7 +37,7 @@ def linear(
 ) -> torch.Tensor:
     """Dispatch the stable linear operation to a supported implementation."""
     act = validate_activation_spec(
-        activation_fn,
+        activation,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
@@ -67,7 +67,7 @@ def _linear_fake(
     weight_scale: torch.Tensor,
     _bias: torch.Tensor | None,
     _group_size: int,
-    activation_fn: str | None = None,
+    activation: str | None = None,
     _input_scale: torch.Tensor | None = None,
     up_first: bool = False,
     gate_bound: float | None = None,
@@ -76,7 +76,7 @@ def _linear_fake(
     up_bias: float | None = None,
 ) -> torch.Tensor:
     validate_activation_spec(
-        activation_fn,
+        activation,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
@@ -90,7 +90,7 @@ def _linear_fake(
 def prepare_input(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     group_size: int,
-    activation_fn: str | None = None,
+    activation: str | None = None,
     input_scale: torch.Tensor | None = None,
     up_first: bool = False,
     gate_bound: float | None = None,
@@ -100,7 +100,7 @@ def prepare_input(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch the stable prepare_input operation to a supported implementation."""
     act = validate_activation_spec(
-        activation_fn,
+        activation,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
@@ -124,7 +124,7 @@ def prepare_input(
 def _prepare_input_fake(
     input: torch.Tensor,  # noqa: A002
     _group_size: int,
-    activation_fn: str | None = None,
+    activation: str | None = None,
     _input_scale: torch.Tensor | None = None,
     up_first: bool = False,
     gate_bound: float | None = None,
@@ -133,7 +133,7 @@ def _prepare_input_fake(
     up_bias: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     act = validate_activation_spec(
-        activation_fn,
+        activation,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,

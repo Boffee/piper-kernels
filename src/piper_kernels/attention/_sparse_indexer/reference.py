@@ -228,11 +228,11 @@ def update_sparse_indexer_keys_reference_(  # noqa: PLR0912, PLR0915
     sin: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
-    norm_weight_offset: float = 1.0,
+    norm_weight_offset: float = 0.0,
     valid_tokens: torch.Tensor | None = None,
     commit: bool = True,
 ) -> torch.Tensor:
-    """Portable FP32 reference for Qwen4 ``mean(k_group) -> RMSNorm -> group-start RoPE`` update."""
+    """Portable FP32 reference for ``mean(k_group) -> RMSNorm -> group-start RoPE`` update."""
     dev = raw_keys.device
     batch, seq_len, head_dim = raw_keys.shape
     k_group = cache.k_group

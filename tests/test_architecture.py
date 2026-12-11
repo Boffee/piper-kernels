@@ -611,10 +611,10 @@ def test_strict_public_package_surface() -> None:
 
     for sym in root_mod.__all__:
         obj = getattr(root_mod, sym)
-        if not isinstance(obj, types.ModuleType):
-            assert id(obj) in domain_symbol_ids, (
-                f"Top-level piper_kernels.{sym} must also have a canonical domain export"
-            )
+        assert isinstance(obj, types.ModuleType), (
+            f"Top-level piper_kernels.__all__ must export domain namespaces only "
+            f"(found non-module {sym!r}); import symbols from their canonical domain."
+        )
 
 
 def test_registered_custom_ops_and_no_fx_passes() -> None:
@@ -1608,6 +1608,309 @@ def test_public_api_and_custom_op_schemas_match_snapshot() -> None:
             "  UPDATE_API_SNAPSHOT=1 uv run pytest tests/test_architecture.py\n\n"
             f"{diff}"
         )
+
+
+def _public_callables(pkg_name: str, sym: str, obj: object) -> list[tuple[str, object]]:
+    if inspect.isfunction(obj):
+        return [(f"{pkg_name}.{sym}", obj)]
+    if not inspect.isclass(obj):
+        return []
+    result: list[tuple[str, object]] = []
+    for attr_name, attr_val in obj.__dict__.items():
+        if attr_name.startswith("_") and attr_name not in ("__init__", "__new__"):
+            continue
+        if attr_name == "__new__" and issubclass(obj, tuple):
+            continue
+        fn = (
+            attr_val.__func__
+            if isinstance(attr_val, (classmethod, staticmethod))
+            else (attr_val.fget if isinstance(attr_val, property) else attr_val)
+        )
+        if callable(fn):
+            result.append((f"{pkg_name}.{sym}.{attr_name}", fn))
+    return result
+
+
+def _collect_public_exports_and_private_params() -> tuple[set[str], list[str]]:
+    exported: set[str] = set()
+    private_param_leaks: list[str] = []
+    for init_rel in sorted(_PUBLIC_PACKAGE_INITS):
+        pkg_name = ".".join(Path(init_rel).relative_to("src").parts[:-1])
+        mod = importlib.import_module(pkg_name)
+        for sym in mod.__all__:
+            exported.add(sym)
+            obj = getattr(mod, sym)
+            if isinstance(obj, types.ModuleType):
+                continue
+            for qname, fn in _public_callables(pkg_name, sym, obj):
+                try:
+                    sig = inspect.signature(fn)
+                except TypeError, ValueError:
+                    continue
+                private_param_leaks.extend(
+                    f"{qname}({pname})" for pname in sig.parameters if pname.startswith("_")
+                )
+    return exported, private_param_leaks
+
+
+def test_public_api_signatures_are_self_contained() -> None:
+    """Block private parameter/type leaks and unexported type aliases in public APIs."""
+    exported, private_param_leaks = _collect_public_exports_and_private_params()
+    assert not private_param_leaks, (
+        "Public API callables must not expose private '_'-prefixed parameters: "
+        f"{sorted(private_param_leaks)}"
+    )
+
+    py_snapshot = _render_public_api_snapshot().split("[custom_ops]", 1)[0]
+    std_types = {
+        "Any",
+        "Callable",
+        "ClassVar",
+        "False",
+        "Iterator",
+        "Literal",
+        "Mapping",
+        "Module",
+        "None",
+        "NoneType",
+        "Self",
+        "Sequence",
+        "SymInt",
+        "Tensor",
+        "True",
+        "Weight",
+    }
+    private_type_leaks: list[str] = []
+    unexported_type_refs: list[str] = []
+    for line in py_snapshot.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(("def ", "classmethod ", "property ", "field ", "type ")):
+            continue
+        cleaned = re.sub(r"'[^']*'|\"[^\"]*\"", "", stripped)
+        private_type_leaks.extend(
+            f"{tok} in {stripped}"
+            for tok in re.findall(r"\b_[A-Za-z][A-Za-z0-9_]*\b", cleaned)
+            if not (tok.startswith("__") and tok.endswith("__"))
+        )
+        unexported_type_refs.extend(
+            f"{tok} in {stripped}"
+            for tok in re.findall(r"\b[A-Z][A-Za-z0-9_]+\b", cleaned)
+            if tok not in exported and tok not in std_types and not tok.isupper()
+        )
+
+    assert not private_type_leaks, (
+        f"Public API snapshot leaks private '_'-prefixed names: {private_type_leaks}"
+    )
+    assert not unexported_type_refs, (
+        "Public API signatures reference unexported type names (export in __all__ or inline): "
+        f"{unexported_type_refs}"
+    )
+
+
+def test_versioning_md_lists_all_public_packages() -> None:
+    """Keep VERSIONING.md compatibility package list synchronized with _PUBLIC_PACKAGE_INITS."""
+    versioning_text = (_REPO_ROOT / "VERSIONING.md").read_text(encoding="utf-8")
+    documented = set(re.findall(r"`(piper_kernels(?:\.[a-z_][a-z0-9_]*)*)`", versioning_text))
+    expected = {".".join(Path(p).relative_to("src").parts[:-1]) for p in _PUBLIC_PACKAGE_INITS}
+    assert documented == expected, (
+        "VERSIONING.md public package list drifted from _PUBLIC_PACKAGE_INITS: "
+        f"missing={sorted(expected - documented)}, extra={sorted(documented - expected)}"
+    )
+
+
+def _callable_convention_violations(qname: str, sig: inspect.Signature) -> list[str]:
+    issues: list[str] = []
+    for pname, param in sig.parameters.items():
+        if pname == "activation_fn":
+            issues.append(f"{qname}: banned parameter 'activation_fn' (use 'activation')")
+        if pname == "x":
+            issues.append(f"{qname}: banned parameter 'x' (use 'input')")
+        if param.default == "none":
+            issues.append(f"{qname}({pname}): banned 'none' sentinel default (use None)")
+        if pname in ("norm_weight_offset", "weight_offset") and param.default not in (
+            inspect.Parameter.empty,
+            0.0,
+            None,
+        ):
+            issues.append(
+                f"{qname}({pname}): norm weight offset default must be 0.0 or None, "
+                f"got {param.default!r}"
+            )
+        if (
+            qname.endswith(".empty")
+            and pname == "device"
+            and param.default not in (inspect.Parameter.empty, None)
+        ):
+            issues.append(
+                f"{qname}(device): .empty() device default must be None, got {param.default!r}"
+            )
+    return issues
+
+
+def _snapshot_convention_violations(snapshot: str) -> list[str]:
+    issues: list[str] = []
+    in_custom_ops = False
+    for line in snapshot.splitlines():
+        stripped = line.strip()
+        if stripped == "[custom_ops]":
+            in_custom_ops = True
+            continue
+        if re.search(r"['\"]none['\"]", stripped, flags=re.IGNORECASE):
+            issues.append(f"banned 'none' sentinel in {stripped}")
+        if re.search(r"\bactivation_fn\b", stripped):
+            issues.append(f"banned 'activation_fn' in {stripped}")
+        if in_custom_ops and re.search(
+            r"\b(?:norm_)?weight_offset=(?!(?:0(?:\.0?)?|None)(?:[,)]|$))[^,)]+", stripped
+        ):
+            issues.append(f"non-zero weight_offset default in {stripped}")
+    return issues
+
+
+def test_public_api_conventions() -> None:
+    """Enforce zero-allowlist naming and default conventions across public APIs and custom_ops."""
+
+    def _bad_op(x, activation_fn="none", norm_weight_offset=1.0):
+        return x, activation_fn, norm_weight_offset
+
+    def _bad_empty(device="cuda"):
+        return device
+
+    bad_callable = _callable_convention_violations("pkg.bad", inspect.signature(_bad_op))
+    assert len(bad_callable) == 4
+    assert _callable_convention_violations("pkg.Cls.empty", inspect.signature(_bad_empty))
+    bad_snap = _snapshot_convention_violations(
+        "def f(activation: Literal['none', 'silu'] = 'none')\n"
+        "[custom_ops]\n"
+        "piper_kernels::ok(Tensor input, float norm_weight_offset=0., float? weight_offset=None)\n"
+        'piper_kernels::bad(Tensor input, str activation_fn="none", float norm_weight_offset=1.)\n'
+        "piper_kernels::bad2(Tensor input, float weight_offset=0.5)\n"
+    )
+    assert len(bad_snap) == 5
+
+    issues: list[str] = []
+    for init_rel in sorted(_PUBLIC_PACKAGE_INITS):
+        pkg_name = ".".join(Path(init_rel).relative_to("src").parts[:-1])
+        mod = importlib.import_module(pkg_name)
+        for sym in mod.__all__:
+            obj = getattr(mod, sym)
+            if isinstance(obj, types.ModuleType):
+                continue
+            for qname, fn in _public_callables(pkg_name, sym, obj):
+                try:
+                    sig = inspect.signature(fn)
+                except TypeError, ValueError:
+                    continue
+                issues.extend(_callable_convention_violations(qname, sig))
+    issues.extend(_snapshot_convention_violations(_render_public_api_snapshot()))
+    assert not issues, f"Public API convention violations: {issues}"
+
+
+def _strip_markdown_code(text: str) -> str:
+    """Remove fenced code blocks and inline code spans from Markdown text."""
+    lines: list[str] = []
+    fence: tuple[str, int] | None = None
+    for line in text.splitlines():
+        match = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if match:
+            marker = match.group(1)
+            if fence is None:
+                fence = (marker[0], len(marker))
+                continue
+            if marker[0] == fence[0] and len(marker) >= fence[1]:
+                fence = None
+                continue
+        if fence is None:
+            lines.append(re.sub(r"`[^`]*`", "", line))
+    return "\n".join(lines)
+
+
+def _markdown_heading_slugs(text: str) -> set[str]:
+    """Compute GitHub-compatible heading anchor slugs for a Markdown document."""
+    counts: dict[str, int] = {}
+    slugs: set[str] = set()
+    fence: tuple[str, int] | None = None
+    for line in text.splitlines():
+        fence_match = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if fence is None:
+                fence = (marker[0], len(marker))
+            elif marker[0] == fence[0] and len(marker) >= fence[1]:
+                fence = None
+            continue
+        if fence is not None:
+            continue
+        heading_match = re.match(r"^\s*#{1,6}\s+(.+?)\s*$", line)
+        if not heading_match:
+            continue
+        raw = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", heading_match.group(1))
+        raw = raw.replace("`", "").strip().lower()
+        slug = re.sub(r"[^\w\- ]", "", raw).replace(" ", "-")
+        seen = counts.get(slug, 0)
+        counts[slug] = seen + 1
+        slugs.add(slug if seen == 0 else f"{slug}-{seen}")
+    return slugs
+
+
+def _markdown_link_violations(
+    md_path: Path,
+    text: str,
+    repo_root: Path,
+    slug_cache: dict[Path, set[str]],
+) -> list[str]:
+    """Return broken relative file paths and missing Markdown heading anchors in ``md_path``."""
+    issues: list[str] = []
+    rel_src = md_path.resolve().relative_to(repo_root).as_posix()
+    for match in re.finditer(r"!?\[[^\]]*\]\(([^)]+)\)", _strip_markdown_code(text)):
+        target = match.group(1).strip().split()[0].strip("<>")
+        if not target or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
+            continue
+        rel_path, _, anchor = target.partition("#")
+        resolved = (md_path.parent / rel_path).resolve() if rel_path else md_path.resolve()
+        if not resolved.is_relative_to(repo_root) or not resolved.exists():
+            issues.append(f"{rel_src}: broken link {target!r}")
+            continue
+        if anchor and resolved.is_file() and resolved.suffix.lower() == ".md":
+            if resolved not in slug_cache:
+                slug_cache[resolved] = _markdown_heading_slugs(resolved.read_text(encoding="utf-8"))
+            if anchor not in slug_cache[resolved]:
+                issues.append(f"{rel_src}: missing anchor #{anchor} in {target!r}")
+    return issues
+
+
+def test_markdown_links_and_anchors(tmp_path: Path) -> None:
+    """Verify every relative Markdown link and #anchor across repo docs resolves."""
+    synth_root = tmp_path.resolve()
+    target_doc = synth_root / "target.md"
+    target_doc.write_text("# Foo\n\n## Foo\n", encoding="utf-8")
+    sample_doc = synth_root / "sample.md"
+    sample_text = (
+        "[ok](target.md#foo-1) [ext](https://example.com/nope)\n"
+        "```md\n[ignored](missing.md)\n```\n"
+        "[bad file](missing.md) [bad anchor](target.md#nope)\n"
+    )
+    sample_doc.write_text(sample_text, encoding="utf-8")
+    synth_issues = _markdown_link_violations(sample_doc, sample_text, synth_root, {})
+    assert len(synth_issues) == 2
+
+    repo_root = _REPO_ROOT.resolve()
+    md_files = sorted(
+        {
+            *_REPO_ROOT.glob("*.md"),
+            *(_REPO_ROOT / "docs").rglob("*.md"),
+            *(_REPO_ROOT / ".github").rglob("*.md"),
+        }
+    )
+    assert md_files, "Expected repo Markdown files to check"
+    slug_cache: dict[Path, set[str]] = {}
+    issues = [
+        issue
+        for md_path in md_files
+        for issue in _markdown_link_violations(
+            md_path, md_path.read_text(encoding="utf-8"), repo_root, slug_cache
+        )
+    ]
+    assert not issues, f"Broken Markdown links or heading anchors: {issues}"
 
 
 def test_no_new_internal_import_cycles() -> None:

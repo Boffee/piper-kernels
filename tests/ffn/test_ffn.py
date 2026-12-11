@@ -60,7 +60,7 @@ def _reference_ffn(  # noqa: PLR0913
     *,
     gate_up_bias: torch.Tensor | None = None,
     down_bias: torch.Tensor | None = None,
-    activation_fn: str = "swiglu",
+    activation: str = "swiglu",
     up_first: bool = False,
     gate_bound: float | None = None,
     up_bound: float | None = None,
@@ -76,7 +76,7 @@ def _reference_ffn(  # noqa: PLR0913
         down_weight, (ConvRotInt8Tensor, ConvRotTrellisTensor)
     ):
         projected = F.linear(x, gate_up_weight, gate_up_bias)
-        if activation_fn == "gelu_tanh":
+        if activation == "gelu_tanh":
             activated = F.gelu(projected.float(), approximate="tanh")
         else:
             first, second = projected.float().chunk(2, dim=-1)
@@ -95,7 +95,7 @@ def _reference_ffn(  # noqa: PLR0913
         prep_act = prepare_input(
             projected,
             down_weight,
-            activation_fn=activation_fn,  # type: ignore[arg-type]
+            activation=activation,  # type: ignore[arg-type]
             up_first=up_first,
             gate_bound=gate_bound,
             up_bound=up_bound,
@@ -313,7 +313,7 @@ def test_cpu_dense_ffn_matches_reference(
         down,
         gate_up_bias=gu_bias,
         down_bias=down_bias,
-        activation_fn=activation_fn,  # type: ignore[arg-type]
+        activation=activation_fn,  # type: ignore[arg-type]
         up_first=up_first,
         chunk_rows=chunk_rows,
     )
@@ -323,7 +323,7 @@ def test_cpu_dense_ffn_matches_reference(
         down,
         gate_up_bias=gu_bias,
         down_bias=down_bias,
-        activation_fn=activation_fn,
+        activation=activation_fn,
         up_first=up_first,
     )
     tol = 1e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-5
@@ -509,7 +509,7 @@ def test_gpu_quantized_and_mixed_ffn_with_indexed_gate_matches_reference(
             down,
             gate_up_bias=gu_bias,
             down_bias=down_bias,
-            activation_fn=activation_fn,  # type: ignore[arg-type]
+            activation=activation_fn,  # type: ignore[arg-type]
             up_first=up_first,
             residual=residual,
             residual_gate=gate,
@@ -521,7 +521,7 @@ def test_gpu_quantized_and_mixed_ffn_with_indexed_gate_matches_reference(
             down,
             gate_up_bias=gu_bias,
             down_bias=down_bias,
-            activation_fn=activation_fn,
+            activation=activation_fn,
             up_first=up_first,
             residual=residual,
             residual_gate=gate,
@@ -612,7 +612,7 @@ def test_validation_errors_and_no_mutation_on_failure() -> None:
     with pytest.raises(ValueError, match="non-scalar floating-point"):
         ffn(torch.ones(2, 64, dtype=torch.int32), gu, down)
     with pytest.raises(ValueError, match="activation"):
-        ffn(x, gu, down, activation_fn="relu")  # type: ignore[arg-type]
+        ffn(x, gu, down, activation="relu")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="up_first"):
         ffn(x, gu, down, up_first=1)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="chunk_rows"):
@@ -626,7 +626,7 @@ def test_validation_errors_and_no_mutation_on_failure() -> None:
     with pytest.raises(ValueError, match="features"):
         ffn(torch.randn(2, 32, dtype=torch.bfloat16), gu, down)
     with pytest.raises(ValueError, match="gate_up_weight"):
-        ffn(x, gu, down, activation_fn="gelu_tanh")
+        ffn(x, gu, down, activation="gelu_tanh")
     with pytest.raises(ValueError, match="logical dtype"):
         ffn(x.float(), gu, down)
     with pytest.raises(ValueError, match="gate_up bias"):
@@ -760,7 +760,7 @@ def test_gpu_convrot_int8_ffn_matches_reference(
             down,
             gate_up_bias=gu_bias,
             down_bias=down_bias,
-            activation_fn=activation_fn,  # type: ignore[arg-type]
+            activation=activation_fn,  # type: ignore[arg-type]
             up_first=up_first,
             chunk_rows=chunk_rows,
         )
@@ -770,7 +770,7 @@ def test_gpu_convrot_int8_ffn_matches_reference(
             down,
             gate_up_bias=gu_bias,
             down_bias=down_bias,
-            activation_fn=activation_fn,
+            activation=activation_fn,
             up_first=up_first,
         )
     rel_l2 = ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
@@ -897,7 +897,7 @@ def test_gpu_convrot_trellis_ffn_matches_reference(
             down,
             gate_up_bias=gu_bias,
             down_bias=down_bias,
-            activation_fn=activation_fn,
+            activation=activation_fn,
             up_first=up_first,
             residual=residual.clone(),
         )
@@ -907,7 +907,7 @@ def test_gpu_convrot_trellis_ffn_matches_reference(
             down,
             gate_up_bias=gu_bias,
             down_bias=down_bias,
-            activation_fn=activation_fn,  # type: ignore[arg-type]
+            activation=activation_fn,  # type: ignore[arg-type]
             up_first=up_first,
             residual=residual,
             out=residual,
@@ -1459,15 +1459,15 @@ def test_ffn_prepared_input_dense_cpu_matches_direct(activation_fn: str) -> None
     res = torch.randn(3, 2, out_features, dtype=torch.bfloat16) * 0.25
     prep = prepare_input(x, gu)
 
-    expected = ffn(x, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
-    actual = ffn(prep, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
+    expected = ffn(x, gu, down, activation=activation_fn)  # type: ignore[arg-type]
+    actual = ffn(prep, gu, down, activation=activation_fn)  # type: ignore[arg-type]
     assert torch.equal(actual, expected)
 
     expected_res = ffn(
         x,
         gu,
         down,
-        activation_fn=activation_fn,  # type: ignore[arg-type]
+        activation=activation_fn,  # type: ignore[arg-type]
         residual=res,
         chunk_rows=2,
     )
@@ -1475,7 +1475,7 @@ def test_ffn_prepared_input_dense_cpu_matches_direct(activation_fn: str) -> None
         prep,
         gu,
         down,
-        activation_fn=activation_fn,  # type: ignore[arg-type]
+        activation=activation_fn,  # type: ignore[arg-type]
         residual=res,
         chunk_rows=2,
     )
@@ -1512,15 +1512,15 @@ def test_ffn_prepared_input_quantized_gpu_matches_direct(
     res = torch.randn(3, 2, out_features, device=device, dtype=torch.bfloat16) * 0.25
     with torch.no_grad():
         prep = prepare_input(x, gu)
-        expected = ffn(x, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
-        actual = ffn(prep, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
+        expected = ffn(x, gu, down, activation=activation_fn)  # type: ignore[arg-type]
+        actual = ffn(prep, gu, down, activation=activation_fn)  # type: ignore[arg-type]
         assert torch.equal(actual, expected)
 
         expected_res = ffn(
             x,
             gu,
             down,
-            activation_fn=activation_fn,  # type: ignore[arg-type]
+            activation=activation_fn,  # type: ignore[arg-type]
             residual=res,
             chunk_rows=2,
         )
@@ -1528,7 +1528,7 @@ def test_ffn_prepared_input_quantized_gpu_matches_direct(
             prep,
             gu,
             down,
-            activation_fn=activation_fn,  # type: ignore[arg-type]
+            activation=activation_fn,  # type: ignore[arg-type]
             residual=res,
             chunk_rows=2,
         )
@@ -1660,12 +1660,12 @@ def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
     prep = prepare_input(x, gu)
 
     # Eager (chunked + unchunked + residual in-place) matches direct execution bit-for-bit.
-    expected = ffn(x, gu, down, activation_fn=activation_fn, chunk_rows=4)  # type: ignore[arg-type]
+    expected = ffn(x, gu, down, activation=activation_fn, chunk_rows=4)  # type: ignore[arg-type]
     actual = ffn(
         prep,
         gu,
         down,
-        activation_fn=activation_fn,  # type: ignore[arg-type]
+        activation=activation_fn,  # type: ignore[arg-type]
         chunk_rows=4,
     )
     assert torch.equal(actual, expected)
@@ -1676,7 +1676,7 @@ def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
         x,
         gu,
         down,
-        activation_fn=activation_fn,  # type: ignore[arg-type]
+        activation=activation_fn,  # type: ignore[arg-type]
         residual=res_direct,
         out=res_direct,
     )
@@ -1684,7 +1684,7 @@ def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
         prep,
         gu,
         down,
-        activation_fn=activation_fn,  # type: ignore[arg-type]
+        activation=activation_fn,  # type: ignore[arg-type]
         residual=res_prep,
         out=res_prep,
     )
@@ -1707,9 +1707,9 @@ def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
             triton.knobs.runtime.launch_enter_hook.remove(_hook)
         return len([n for n in launched if any(tok in n.lower() for tok in ("rotate", "quantize"))])
 
-    direct_preps = _count_prep_launches(lambda: ffn(x, gu, down, activation_fn=activation_fn))  # type: ignore[arg-type]
+    direct_preps = _count_prep_launches(lambda: ffn(x, gu, down, activation=activation_fn))  # type: ignore[arg-type]
     reused_preps = _count_prep_launches(
-        lambda: ffn(prep, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
+        lambda: ffn(prep, gu, down, activation=activation_fn)  # type: ignore[arg-type]
     )
     assert reused_preps == direct_preps - 1
 
@@ -1717,20 +1717,20 @@ def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
     @torch.compile(fullgraph=True, dynamic=True)
     def compiled_plain(inp: torch.Tensor) -> torch.Tensor:
         p = prepare_input(inp, gu)
-        return ffn(p, gu, down, activation_fn=activation_fn)  # type: ignore[arg-type]
+        return ffn(p, gu, down, activation=activation_fn)  # type: ignore[arg-type]
 
     @torch.compile(fullgraph=True, dynamic=True)
     def compiled_res(inp: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
         p = prepare_input(inp, gu)
-        return ffn(p, gu, down, activation_fn=activation_fn, residual=base)  # type: ignore[arg-type]
+        return ffn(p, gu, down, activation=activation_fn, residual=base)  # type: ignore[arg-type]
 
     for rows in (3, 9):
         xi = torch.randn(rows, in_features, device=device, dtype=torch.bfloat16) * 0.25
         bi = torch.randn(rows, out_features, device=device, dtype=torch.bfloat16) * 0.25
-        assert torch.equal(compiled_plain(xi), ffn(xi, gu, down, activation_fn=activation_fn))  # type: ignore[arg-type]
+        assert torch.equal(compiled_plain(xi), ffn(xi, gu, down, activation=activation_fn))  # type: ignore[arg-type]
         assert torch.equal(
             compiled_res(xi, bi),
-            ffn(xi, gu, down, activation_fn=activation_fn, residual=bi),  # type: ignore[arg-type]
+            ffn(xi, gu, down, activation=activation_fn, residual=bi),  # type: ignore[arg-type]
         )
 
 
@@ -1760,7 +1760,7 @@ def test_cpu_dense_ffn_parameterized_swiglu_parity_and_autograd(
     gu_bias = (torch.randn(2 * intermediate, dtype=torch.float32) * 0.25).requires_grad_(True)
     down_bias = (torch.randn(out_features, dtype=torch.float32) * 0.25).requires_grad_(True)
     act_kw: dict[str, object] = {
-        "activation_fn": "swiglu",
+        "activation": "swiglu",
         "up_first": up_first,
         "gate_bound": gate_bound,
         "up_bound": up_bound,
@@ -1781,7 +1781,7 @@ def test_cpu_dense_ffn_parameterized_swiglu_parity_and_autograd(
         down.detach(),
         gate_up_bias=gu_bias.detach(),
         down_bias=down_bias.detach(),
-        activation_fn="swiglu",
+        activation="swiglu",
         up_first=up_first,
     )
     assert float((actual.detach() - plain).abs().max().item()) > 1.0
@@ -1825,7 +1825,7 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_unfused_and_linear_projection
             (None, None, 1.5, 0.5),
         ):
             act_kw: dict[str, object] = {
-                "activation_fn": "swiglu",
+                "activation": "swiglu",
                 "up_first": up_first,
                 "gate_bound": g_b,
                 "up_bound": u_b,
@@ -1847,7 +1847,12 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_unfused_and_linear_projection
                 down_small.scale,
                 down_small.group_size,
                 down_bias_s,
-                **act_kw,  # type: ignore[arg-type]
+                activation_fn="swiglu",
+                up_first=up_first,
+                gate_bound=g_b,
+                up_bound=u_b,
+                gate_alpha=alpha,
+                up_bias=bias,
             )
             ref_s = (res_small.float() + down_ref_s.float()).to(dtype)
             torch.testing.assert_close(out_s, ref_s, rtol=tol[0], atol=tol[1])
@@ -1916,7 +1921,7 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_fused_epilogue(
             kw: dict[str, object] = {
                 "gate_up_bias": gu_bias_b,
                 "down_bias": down_bias_b,
-                "activation_fn": "swiglu",
+                "activation": "swiglu",
                 "up_first": up_first,
                 "gate_bound": g_b,
                 "up_bound": u_b,
@@ -1946,7 +1951,7 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_fused_epilogue(
             down_big,
             gate_up_bias=gu_bias_b,
             down_bias=down_bias_b,
-            activation_fn="swiglu",
+            activation="swiglu",
             up_first=up_first,
         )
         assert first_out is not None
@@ -1966,7 +1971,7 @@ def test_gpu_parameterized_swiglu_ffn_trellis_compile_opcheck_and_graph() -> Non
     gu_tr = _make_weight("convrot_trellis", 512, 256, dtype=dtype, device="cuda", seed=1723)
     down_tr = _make_weight("convrot_trellis", 256, 256, dtype=dtype, device="cuda", seed=1724)
     gpt_oss: dict[str, object] = {
-        "activation_fn": "swiglu",
+        "activation": "swiglu",
         "gate_bound": 7.0,
         "up_bound": 7.0,
         "gate_alpha": 1.702,
@@ -1994,7 +1999,7 @@ def test_gpu_parameterized_swiglu_ffn_trellis_compile_opcheck_and_graph() -> Non
                         inp,
                         gu_i8,
                         down_i8,
-                        activation_fn="swiglu",
+                        activation="swiglu",
                         gate_bound=7.0,
                         up_bound=7.0,
                         gate_alpha=1.702,
@@ -2006,9 +2011,9 @@ def test_gpu_parameterized_swiglu_ffn_trellis_compile_opcheck_and_graph() -> Non
 
                 @torch.compile(backend=counter, fullgraph=True, dynamic=True)
                 def compiled_fn(inp: torch.Tensor) -> torch.Tensor:
-                    return ffn(inp, gu_i8, down_i8, activation_fn="swiglu")
+                    return ffn(inp, gu_i8, down_i8, activation="swiglu")
 
-                ref_kw = {"activation_fn": "swiglu"}
+                ref_kw = {"activation": "swiglu"}
 
             for rows in (5, 19, 144):
                 xi = torch.randn(rows, 256, device=device, dtype=dtype) * 2.5
@@ -2029,7 +2034,7 @@ def test_gpu_parameterized_swiglu_ffn_trellis_compile_opcheck_and_graph() -> Non
                 inp,
                 gu_i8,
                 down_i8,
-                activation_fn="swiglu",
+                activation="swiglu",
                 gate_bound=g_b,
                 up_bound=u_b,
                 gate_alpha=alpha,
@@ -2048,7 +2053,7 @@ def test_gpu_parameterized_swiglu_ffn_trellis_compile_opcheck_and_graph() -> Non
                     xi,
                     gu_i8,
                     down_i8,
-                    activation_fn="swiglu",
+                    activation="swiglu",
                     gate_bound=g_b,
                     up_bound=u_b,
                     gate_alpha=alpha,

@@ -8,7 +8,7 @@ import pytest
 import torch
 from _accelerators import rdna4_available, sparse_piper_native_available
 
-from piper_kernels import SparsePiperAttention
+from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels._grid import select_block_grid
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as qk_quantization
 from piper_kernels.attention._sparse_piper import (

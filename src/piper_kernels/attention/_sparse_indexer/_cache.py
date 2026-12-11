@@ -335,7 +335,7 @@ class SparseIndexerKeyCache:
         dtype: torch.dtype = torch.bfloat16,
         tail_dtype: torch.dtype | None = None,
         rope_dtype: torch.dtype | None = None,
-        device: torch.device | str = "cuda",
+        device: torch.device | str | None = None,
     ) -> SparseIndexerKeyCache:
         """Allocate a zero-initialized ``SparseIndexerKeyCache``."""
         batch_size = validate_nonnegative_int(
@@ -369,7 +369,9 @@ class SparseIndexerKeyCache:
                 f"rope_dtype must be float16, bfloat16, or float32, got {resolved_rope_dtype}"
             )
 
-        target_device = torch.device(device)
+        if device is not None and not isinstance(device, (torch.device, str)):
+            raise TypeError(f"device must be torch.device, str, or None, got {device!r}")
+        target_device = torch.device("cpu" if device is None else device)
         pooled_keys = torch.empty(
             (batch_size, max_blocks, resolved_d), dtype=dtype, device=target_device
         )

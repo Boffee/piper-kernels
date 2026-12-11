@@ -13,8 +13,8 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels import causal_conv1d, gated_delta_net, softplus_decay_gates
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops import causal_conv1d, gated_delta_net, softplus_decay_gates
 from piper_kernels.ops._recurrent import triton_gdn
 from piper_kernels.ops._recurrent.reference import (
     gated_delta_net_reference,
@@ -2762,7 +2762,7 @@ def test_gdn_fused_conv_multi_step_read_only_overflow_and_edge_modes(device: str
                 conv_weight=cw,
                 conv_state=cs4,
                 conv_state_pos=pos,
-                conv_activation="none",
+                conv_activation=None,
             )
         )
         assert launched3 == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], launched3
@@ -2776,7 +2776,7 @@ def test_gdn_fused_conv_multi_step_read_only_overflow_and_edge_modes(device: str
             conv_weight=cw,
             conv_state=cs4_ref,
             conv_state_pos=pos,
-            conv_activation="none",
+            conv_activation=None,
         )
         torch.testing.assert_close(out3, ref3, atol=2e-2, rtol=2e-2)
         assert torch.equal(cs4, cs4_ref)

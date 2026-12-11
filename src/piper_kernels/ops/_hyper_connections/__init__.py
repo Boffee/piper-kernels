@@ -15,10 +15,9 @@ File map:
 
 from __future__ import annotations
 
-from ._ops import HCActivation, hc_gate_mix, hc_prepare, mhc_combine, mhc_prepare
+from ._ops import hc_gate_mix, hc_prepare, mhc_combine, mhc_prepare
 
 __all__ = [
-    "HCActivation",
     "hc_gate_mix",
     "hc_prepare",
     "mhc_combine",

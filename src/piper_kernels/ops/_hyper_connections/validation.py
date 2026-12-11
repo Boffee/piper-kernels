@@ -27,7 +27,6 @@ from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
 
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-_VALID_HC_ACTIVATIONS = frozenset({"silu", "none"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,11 +457,8 @@ def validate_hc_prepare(  # noqa: PLR0913
         dtype=dtype,
         valid_shapes=((num_streams,),),
     )
-    if not isinstance(activation, str) or activation not in _VALID_HC_ACTIVATIONS:
-        raise ValueError(
-            f"hc_prepare activation must be one of {sorted(_VALID_HC_ACTIVATIONS)}, "
-            f"got {activation!r}"
-        )
+    if activation is not None and activation != "silu":
+        raise ValueError(f"hc_prepare activation must be 'silu' or None, got {activation!r}")
     return HcPrepareSpec(use_silu=activation == "silu", prologue=prologue)
 
 

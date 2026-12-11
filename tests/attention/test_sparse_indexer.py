@@ -47,7 +47,7 @@ def _reference_compress_sequence(
     sin: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
-    norm_weight_offset: float = 1.0,
+    norm_weight_offset: float = 0.0,
 ) -> torch.Tensor:
     """Run authoritative ``update_sparse_indexer_keys_reference_`` over ``[B, S, D]``."""
     batch, seq_len, d_idx = raw_keys.shape

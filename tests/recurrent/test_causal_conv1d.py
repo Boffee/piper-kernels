@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+from typing import Literal
 
 import pytest
 import torch
@@ -14,8 +15,7 @@ from torch.nn import functional as F  # noqa: N812
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels import causal_conv1d
-from piper_kernels.ops import ConvActivation
+from piper_kernels.ops import causal_conv1d
 from piper_kernels.ops._recurrent.reference import causal_conv1d_reference
 from piper_kernels.ops._recurrent.triton_conv1d import (
     causal_conv1d_commit_state_kernel,
@@ -46,7 +46,7 @@ def _torch_conv1d_ground_truth(
     bias: torch.Tensor | None,
     *,
     dilation: int,
-    activation: ConvActivation,
+    activation: Literal["silu"] | None,
 ) -> torch.Tensor:
     """Independent ``F.conv1d`` oracle for stateless causal depthwise convolution."""
     w = weight.squeeze(1) if weight.ndim == 3 else weight
@@ -73,9 +73,9 @@ def _torch_conv1d_ground_truth(
     ("kernel_size", "dilation", "activation", "with_bias", "weight_3d"),
     [
         pytest.param(4, 1, "silu", True, True, id="gdn-k4-d1-silu-bias"),
-        pytest.param(4, 3, "none", False, False, id="ple-k4-d3-none"),
+        pytest.param(4, 3, None, False, False, id="ple-k4-d3-none"),
         pytest.param(1, 1, "silu", True, False, id="pointwise-k1-d1"),
-        pytest.param(3, 5, "none", True, False, id="wide-k3-d5"),
+        pytest.param(3, 5, None, True, False, id="wide-k3-d5"),
     ],
 )
 @pytest.mark.parametrize("seq_len", [1, 4, 16, 64, 137])
@@ -84,7 +84,7 @@ def test_causal_conv1d_matches_torch_conv1d_and_reference(
     dtype: torch.dtype,
     kernel_size: int,
     dilation: int,
-    activation: ConvActivation,
+    activation: Literal["silu"] | None,
     with_bias: bool,
     weight_3d: bool,
     seq_len: int,
@@ -108,11 +108,11 @@ def test_causal_conv1d_matches_torch_conv1d_and_reference(
 
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("dilation", [1, 3], ids=["d1-gdn", "d3-ple"])
-@pytest.mark.parametrize("activation", ["none", "silu"])
+@pytest.mark.parametrize("activation", [None, "silu"])
 def test_causal_conv1d_streaming_and_readonly_verify_match_full_prefill(
     device: str,
     dilation: int,
-    activation: ConvActivation,
+    activation: Literal["silu"] | None,
 ) -> None:
     torch.manual_seed(202 + dilation)
     batch, total_len, channels, kernel_size = 3, 41, 192, 4
@@ -235,7 +235,7 @@ def test_causal_conv1d_opcheck_meta_and_empty_edges(device: str) -> None:
     op = torch.ops.piper_kernels.causal_conv1d.default
     with torch.inference_mode():
         torch.library.opcheck(op, (x, w, bias, dilation, "silu", None, None, True))
-        torch.library.opcheck(op, (x, w, bias, dilation, "none", state.clone(), None, True))
+        torch.library.opcheck(op, (x, w, bias, dilation, None, state.clone(), None, True))
         torch.library.opcheck(op, (x, w, None, dilation, "silu", state.clone(), None, False))
 
         # Empty batch, empty seq_len, and empty 0-slot pool.
@@ -600,7 +600,7 @@ def test_causal_conv1d_ring_validation_and_meta() -> None:
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(
     ("dilation", "ring_size", "activation"),
-    [(1, 4, "silu"), (1, 5, "none"), (3, 10, "silu")],
+    [(1, 4, "silu"), (1, 5, None), (3, 10, "silu")],
 )
 def test_causal_conv1d_ring_buffer_prefill_decode_and_opcheck(
     device: str,

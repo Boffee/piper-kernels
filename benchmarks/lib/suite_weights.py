@@ -201,8 +201,8 @@ def _ffn_launch(
         return run
     from piper_kernels.ops import ffn
 
-    activation_fn = "gelu_tanh" if case.activation == "gelu" else "swiglu"
-    return partial(ffn, source, gate_up, down, activation_fn=activation_fn)
+    activation = "gelu_tanh" if case.activation == "gelu" else "swiglu"
+    return partial(ffn, source, gate_up, down, activation=activation)
 
 
 def _ffn(case: FFNCase, device: torch.device, format_name: WeightFormat) -> Operation:
@@ -341,7 +341,7 @@ def _conv3d(case: Conv3DCase, device: torch.device, format_name: WeightFormat) -
                     norm_bias=norm_bias,
                     norm_groups=32,
                     norm_eps=1e-6,
-                    activation_fn="silu",
+                    activation="silu",
                 )
             return conv3d(
                 activation,

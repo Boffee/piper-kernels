@@ -13,13 +13,13 @@ speculative full-prefix ring commits without host readbacks.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 import triton
 import triton.language as tl
 
 from piper_kernels._triton.runtime import device_context
-
-from .reference import ConvActivation
 
 _STEP_MAX_SEQ_LEN = 16
 # 16x64/16x128 keeps SM80/SM89/SM120/RDNA4 prefill tiles spill-free while keeping
@@ -559,7 +559,7 @@ def causal_conv1d_triton(
     bias: torch.Tensor | None,
     *,
     dilation: int,
-    activation: ConvActivation,
+    activation: Literal["silu"] | None,
     conv_state: torch.Tensor | None,
     conv_state_pos: torch.Tensor | None = None,
     state_indices: torch.Tensor | None,

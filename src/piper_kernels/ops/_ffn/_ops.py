@@ -732,7 +732,7 @@ def _run_generic_ffn_slice(
     prepared_act = prepare_input(
         projected,
         down_weight,
-        activation_fn=activation_fn,
+        activation=activation_fn,
         up_first=activation_spec.up_first,
         gate_bound=activation_spec.gate_bound,
         up_bound=activation_spec.up_bound,
@@ -1210,7 +1210,7 @@ def ffn(  # noqa: PLR0913
     *,
     gate_up_bias: torch.Tensor | None = None,
     down_bias: torch.Tensor | None = None,
-    activation_fn: InputActivation = "swiglu",
+    activation: InputActivation = "swiglu",
     up_first: bool = False,
     gate_bound: float | None = None,
     up_bound: float | None = None,
@@ -1234,7 +1234,7 @@ def ffn(  # noqa: PLR0913
     ``ConvRotInt8Tensor``, and ``ConvRotTrellisTensor``, including mixed
     ``gate_up`` / ``down`` combinations.
 
-    For ``activation_fn="swiglu"`` (default), ``gate_up_weight`` has shape
+    For ``activation="swiglu"`` (default), ``gate_up_weight`` has shape
     ``[2 * I, H]``, ordered as ``[gate | up]`` when ``up_first=False`` (default)
     or ``[up | gate]`` when ``up_first=True``. Optional SwiGLU parameters apply
     in FP32: ``gate_bound`` caps ``gate = min(gate, gate_bound)``, ``up_bound``
@@ -1243,7 +1243,7 @@ def ffn(  # noqa: PLR0913
     ``up`` (default ``0.0``), evaluating
     ``(up + up_bias) * (gate * sigmoid(gate_alpha * gate))`` (e.g.
     ``gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0`` for
-    GPT-OSS / MAGI-2 SwiGLU). For ``activation_fn="gelu_tanh"``,
+    GPT-OSS / MAGI-2 SwiGLU). For ``activation="gelu_tanh"``,
     ``gate_up_weight`` has shape ``[I, H]``.
 
     When ``residual`` is provided, returns ``residual + ffn(input)`` (or
@@ -1257,7 +1257,7 @@ def ffn(  # noqa: PLR0913
         down_weight,
         gate_up_bias=gate_up_bias,
         down_bias=down_bias,
-        activation_fn=activation_fn,
+        activation_fn=activation,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,

@@ -39,7 +39,7 @@ def _call_linear(
     return linear_projections(
         activation,
         [(weight, bias)],
-        activation_fn=input_activation,  # type: ignore[arg-type]
+        activation=input_activation,  # type: ignore[arg-type]
     )[0]
 
 
@@ -236,7 +236,7 @@ def test_operations_revalidate_canonical_storage_layout(
             return linear_projections(
                 torch.empty(3, 64),
                 [weight],
-                activation_fn="swiglu",
+                activation="swiglu",
             )[0]
         if operation == "addmm":
             return weight.addmm_(torch.empty(7, 3), torch.empty(3, 32))

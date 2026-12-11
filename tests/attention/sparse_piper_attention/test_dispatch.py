@@ -6,7 +6,7 @@ from _accelerators import sparse_piper_native_available
 from _compile_capture import TargetCapturePass
 
 import piper_kernels
-from piper_kernels import SparsePiperAttention
+from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._sparse_piper.reference import reference_sparse_piper_attention
 
 
@@ -24,7 +24,8 @@ def _inputs(
 
 
 def test_public_api_exports_sparse_attention_backend() -> None:
-    assert piper_kernels.SparsePiperAttention is SparsePiperAttention
+    assert piper_kernels.attention.SparsePiperAttention is SparsePiperAttention
+    assert not hasattr(piper_kernels, "SparsePiperAttention")
 
 
 @pytest.mark.gpu

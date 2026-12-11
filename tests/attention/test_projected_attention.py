@@ -1,4 +1,4 @@
-"""Contract and parity tests for ``piper_kernels.projected_attention``."""
+"""Contract and parity tests for ``piper_kernels.attention.projected_attention``."""
 
 from __future__ import annotations
 
@@ -12,8 +12,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional
 from torch.utils._python_dispatch import TorchDispatchMode
 
-import piper_kernels
-from piper_kernels import (
+from piper_kernels.attention import (
     SparsePiperAttention,
     piper_attention,
     projected_attention,
@@ -1626,7 +1625,7 @@ def test_gpu_torch_compile_dynamic_dense_and_sparse() -> None:
 
     @torch.compile(fullgraph=True, dynamic=True)
     def compiled_dense(inp: torch.Tensor, c: torch.Tensor, sn: torch.Tensor) -> torch.Tensor:
-        return piper_kernels.projected_attention(
+        return projected_attention(
             inp,
             qw,
             kw,
@@ -1646,7 +1645,7 @@ def test_gpu_torch_compile_dynamic_dense_and_sparse() -> None:
 
     @torch.compile(fullgraph=True, dynamic=True)
     def compiled_sparse(inp: torch.Tensor, c: torch.Tensor, sn: torch.Tensor) -> torch.Tensor:
-        return piper_kernels.projected_attention(
+        return projected_attention(
             inp,
             qw,
             kw,
@@ -2003,7 +2002,7 @@ def test_gpu_dense_weights_explicit_attention_backends(
     # 4) Dense weights + attention="piper" compiles dynamically with fullgraph=True.
     @torch.compile(fullgraph=True, dynamic=True)
     def compiled_dense_piper(inp: torch.Tensor, c: torch.Tensor, sn: torch.Tensor) -> torch.Tensor:
-        return piper_kernels.projected_attention(
+        return projected_attention(
             inp,
             qw,
             kw,
@@ -2136,7 +2135,7 @@ def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
         # 3) ConvRotInt8 + attention="sdpa" compiles dynamically with fullgraph=True.
         @torch.compile(fullgraph=True, dynamic=True)
         def compiled_i8_sdpa(inp: torch.Tensor, c: torch.Tensor, sn: torch.Tensor) -> torch.Tensor:
-            return piper_kernels.projected_attention(
+            return projected_attention(
                 inp,
                 qw_i8,
                 kw_i8,
@@ -2279,7 +2278,7 @@ def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
         sn: torch.Tensor,
         res_out: torch.Tensor,
     ) -> torch.Tensor:
-        return piper_kernels.projected_attention(
+        return projected_attention(
             inp,
             qw,
             kw,
@@ -2382,7 +2381,7 @@ def test_gpu_sparse_vsa_projected_attention_out_inductor_single_compile(
         block_lengths: torch.Tensor,
         res_out: torch.Tensor,
     ) -> torch.Tensor:
-        return piper_kernels.projected_attention(
+        return projected_attention(
             inp,
             qw,
             kw,
@@ -2573,7 +2572,7 @@ def test_gpu_convrot_int8_sparse_gqa_output_op_and_dynamic_compile(
         sn: torch.Tensor,
         ag: torch.Tensor,
     ) -> torch.Tensor:
-        return piper_kernels.projected_attention(
+        return projected_attention(
             inp,
             qw,
             kw,
@@ -2673,7 +2672,7 @@ def test_gpu_torch_compile_dynamic_auto_chunk_rows_varying_batch_and_seq(
         sn: torch.Tensor,
         res: torch.Tensor,
     ) -> torch.Tensor:
-        return piper_kernels.projected_attention(
+        return projected_attention(
             inp,
             qw,
             kw,

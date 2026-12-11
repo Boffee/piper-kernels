@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field
+from dataclasses import fields as dataclass_fields
 from typing import Literal, cast
 
 import torch
@@ -495,12 +496,13 @@ def _build_tier_table(
     return torch.tensor([h_lo, h_hi, r_lo, r_hi], dtype=torch.int32, device=device)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class SlotCache:
     """Caller-owned pinned-host <-> device slot cache handle.
 
-    Callers rely on ``item_to_slot`` (and ``item_to_host`` in ``exclusive`` mode) as the
-    stable seam; remaining directory state is opaque and managed by ``piper_kernels.cache``.
+    Construct via :meth:`empty` or :meth:`from_tensors`. Callers rely on
+    ``item_to_slot`` (and ``item_to_host`` in ``exclusive`` mode) as the stable seam;
+    remaining directory state is opaque and managed by ``piper_kernels.cache``.
     """
 
     slabs: tuple[TieredSlab, ...]
@@ -520,6 +522,24 @@ class SlotCache:
     tier_resident_counts: tuple[int, ...] = ()
     tier_host_counts: tuple[int, ...] = ()
     _tier_table: torch.Tensor | None = None
+
+    def __init__(self) -> None:
+        raise TypeError("Construct SlotCache via SlotCache.empty() or SlotCache.from_tensors()")
+
+    @classmethod
+    def _create(cls, **kwargs: object) -> SlotCache:
+        inst = object.__new__(cls)
+        for name, default in _SLOT_CACHE_FIELD_DEFAULTS:
+            if name in kwargs:
+                val = kwargs.pop(name)
+            elif default is not MISSING:
+                val = default
+            else:
+                raise TypeError(f"SlotCache._create missing required field {name!r}")
+            object.__setattr__(inst, name, val)
+        if kwargs:
+            raise TypeError(f"SlotCache._create got unexpected fields {sorted(kwargs)}")
+        return inst
 
     @property
     def device(self) -> torch.device:
@@ -659,7 +679,7 @@ class SlotCache:
             device=device,
             force=any(s.tier_slot_bytes is not None for s in slab_tuple),
         )
-        return cls(
+        return cls._create(
             slabs=slab_tuple,
             num_items=specs.num_items,
             num_resident=specs.num_resident,
@@ -806,6 +826,11 @@ class SlotCache:
             self._step,
             *self._policy_tensors,
         )
+
+
+_SLOT_CACHE_FIELD_DEFAULTS: tuple[tuple[str, object], ...] = tuple(
+    (f.name, f.default) for f in dataclass_fields(SlotCache)
+)
 
 
 __all__ = [
