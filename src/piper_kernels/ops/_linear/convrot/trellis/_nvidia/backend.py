@@ -48,26 +48,29 @@ _GEMV_WARPS_N2_WIDE_MIN_BLOCKS = 32
 _GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES = 512 * 1024
 _GEMM_MIN_K_PER_SPLIT = 1024
 _GEMM_HIGH_TILE_SPLITK_MIN_WEIGHT_BYTES = 4 * 1024 * 1024
-_SM120_LARGE_WEIGHT_MAX_SMALL_BATCH = 128
-_SM120_TMA_MIN_PRODUCT = 128 * 72
 
 
-def _chunk_uses_gluon_tma(rows: int, chunk_rows: int) -> bool:
+def _chunk_uses_gluon_tma(rows: int, chunk_rows: int, *, min_row_tile_product: int) -> bool:
     return (
-        rows > 32
-        and chunk_rows > 64
-        and rows * ((chunk_rows + 255) // 256) >= _SM120_TMA_MIN_PRODUCT
+        rows > 32 and chunk_rows > 64 and rows * ((chunk_rows + 255) // 256) >= min_row_tile_product
     )
 
 
 def _scratch_budget(arch: NvidiaArchTuning | None, inp: LinearPlanInputs) -> int:
     if arch is None or inp.rows >= TRELLIS_LARGE_SCRATCH_MIN_ROWS:
         return default_w8a8_scratch_budget(inp.rows)
-    tma_threshold = arch.tma_large_weight_decoded_bytes
-    if tma_threshold is None or inp.in_features <= 0 or inp.out_features <= 0:
+    sc = arch.scratch
+    tma_threshold = sc.tma_large_weight_decoded_bytes
+    if (
+        tma_threshold is None
+        or sc.tma_large_weight_max_small_batch is None
+        or sc.tma_min_row_tile_product is None
+        or inp.in_features <= 0
+        or inp.out_features <= 0
+    ):
         return TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES
     decoded_bytes = inp.out_features * inp.in_features
-    if decoded_bytes > tma_threshold and inp.rows <= _SM120_LARGE_WEIGHT_MAX_SMALL_BATCH:
+    if decoded_bytes > tma_threshold and inp.rows <= sc.tma_large_weight_max_small_batch:
         return TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES
     if decoded_bytes <= TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES or decoded_bytes > tma_threshold:
         chunk_default = w8a8_chunk_rows(
@@ -76,8 +79,10 @@ def _scratch_budget(arch: NvidiaArchTuning | None, inp: LinearPlanInputs) -> int
         chunk_large = w8a8_chunk_rows(
             TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES, inp.out_features, inp.in_features
         )
-        if not _chunk_uses_gluon_tma(inp.rows, chunk_default) and _chunk_uses_gluon_tma(
-            inp.rows, chunk_large
+        if not _chunk_uses_gluon_tma(
+            inp.rows, chunk_default, min_row_tile_product=sc.tma_min_row_tile_product
+        ) and _chunk_uses_gluon_tma(
+            inp.rows, chunk_large, min_row_tile_product=sc.tma_min_row_tile_product
         ):
             return TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES
     return TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES

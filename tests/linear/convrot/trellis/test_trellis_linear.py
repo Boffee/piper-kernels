@@ -883,7 +883,7 @@ def test_rdna4_trellis_policy_contract() -> None:
     )
     assert "gemm" in k2_bs64
 
-    # Validate AMD tuning invariants reject out-of-bounds rules or missing catch-all.
+    # Validate AMD tuning invariants reject invalid WMMA/LDS tiles or missing catch-all.
     gfx_table = amd_tuning.ARCH_TUNINGS["gfx1201"]
     with pytest.raises(ValueError, match="catch-all"):
         amd_tuning.validate_tuning(
@@ -895,6 +895,45 @@ def test_rdna4_trellis_policy_contract() -> None:
             replace(gfx_table, gemv=replace(gfx_table.gemv, wave_grid_pad_offset=-1)),
             arch="gfx1201",
         )
+    base_rule = gfx_table.gemm.rules[0]
+    catchall_rule = gfx_table.gemm.rules[-1]
+    for bad_rule in (
+        # Illegal WMMA warp shape (16 warps only supports warps_m in {4, 8}).
+        replace(base_rule, cfg=replace(base_rule.cfg, num_warps=16, warps_m=2, block_n=64)),
+        # WMMA M-warp minimum: block_m < 16 * warps_m.
+        replace(base_rule, cfg=replace(base_rule.cfg, block_m=16, warps_m=2, num_warps=4)),
+        # Hard rows_per_thread >= 2 static_assert: block_n < 4 * num_warps.
+        replace(
+            base_rule, cfg=replace(base_rule.cfg, block_m=64, block_n=32, warps_m=4, num_warps=16)
+        ),
+        # Catch-all with block_k=64 and num_stages=2 violates k_chunks<=2 at block_size=256.
+        replace(
+            catchall_rule, cfg=replace(catchall_rule.cfg, block_m=128, block_n=128, num_stages=2)
+        ),
+        # RDNA4 64 KiB LDS overflow: 2 * (256 + 64) * 128 = 81,920 > 65,536.
+        replace(
+            base_rule,
+            cfg=replace(
+                base_rule.cfg,
+                block_m=256,
+                block_n=64,
+                warps_m=8,
+                num_warps=16,
+                block_k=128,
+                num_stages=2,
+            ),
+        ),
+    ):
+        bad_rules = (
+            (*gfx_table.gemm.rules[:-1], bad_rule)
+            if bad_rule.max_rows is None
+            else (bad_rule, *gfx_table.gemm.rules[1:])
+        )
+        with pytest.raises(ValueError, match="AmdGemmTileRule"):
+            amd_tuning.validate_tuning(
+                replace(gfx_table, gemm=replace(gfx_table.gemm, rules=bad_rules)),
+                arch="gfx1201",
+            )
 
     # AMD 1-shot plan_prepared resolves wave-cliff-padded grid_n for GEMV directly.
     amd_plan = amd_backend.BACKEND.plan_prepared(
@@ -1239,6 +1278,62 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
                 replace(nvidia_tuning.ARCH_TUNINGS[sm8x], use_pdl=True),
                 arch=sm8x,
             )
+
+    # NVIDIA physical/ABI invariants: mma_v2 warp minimums, opt-in SMEM cap, and scratch thresholds.
+    nv_base_rule = sm120_arch.gemm.rules[0]
+    for bad_cfg in (
+        # mma_v2 m16n8k32 M-warp minimum: block_m < 16 * warps_m.
+        replace(nv_base_rule.cfg, block_m=16, warps_m=2, warps_n=2),
+        # mma_v2 m16n8k32 N-warp minimum: block_n < 8 * warps_n.
+        replace(nv_base_rule.cfg, block_m=16, block_n=16, warps_m=1, warps_n=4),
+        # Double-buffered SMEM overflow on SM120: 2 * (256 + 256) * 128 = 131,072 > 98,304.
+        replace(nv_base_rule.cfg, block_m=256, block_n=256, warps_m=4, warps_n=4),
+    ):
+        bad_rules = (replace(nv_base_rule, cfg=bad_cfg), *sm120_arch.gemm.rules[1:])
+        with pytest.raises(ValueError, match="NvidiaGemmRule"):
+            nvidia_tuning.validate_tuning(
+                replace(sm120_arch, gemm=replace(sm120_arch.gemm, rules=bad_rules)),
+                arch="sm120",
+            )
+    # The same 128 KiB double-buffered tile fits SM80's 160 KiB opt-in SMEM cap.
+    sm80_arch = nvidia_tuning.ARCH_TUNINGS["sm80"]
+    sm80_128k_rule = replace(
+        sm80_arch.gemm.rules[0],
+        cfg=replace(sm80_arch.gemm.rules[0].cfg, block_m=256, block_n=256, warps_m=4, warps_n=4),
+    )
+    nvidia_tuning.validate_tuning(
+        replace(
+            sm80_arch,
+            gemm=replace(sm80_arch.gemm, rules=(sm80_128k_rule, *sm80_arch.gemm.rules[1:])),
+        ),
+        arch="sm80",
+    )
+    with pytest.raises(ValueError, match="scratch"):
+        nvidia_tuning.validate_tuning(
+            replace(
+                sm120_arch,
+                scratch=nvidia_tuning.NvidiaScratchTuning(
+                    tma_large_weight_decoded_bytes=128 * 1024 * 1024
+                ),
+            ),
+            arch="sm120",
+        )
+    # SM120 enables 64 MiB large-weight TMA scratch; SM121 inherits SM120 but disables it.
+    large_scratch_inp = nvidia_backend.LinearPlanInputs(
+        target=sm120,
+        rows=512,
+        out_features=32768,
+        in_features=8192,
+        block_size=256,
+        num_sms=170,
+    )
+    assert (
+        nvidia_backend.BACKEND.plan_prepared(large_scratch_inp).scratch_budget == 64 * 1024 * 1024
+    )
+    sm121_plan = nvidia_backend.BACKEND.plan_prepared(
+        replace(large_scratch_inp, target=AcceleratorTarget("cuda", "sm121"))
+    )
+    assert sm121_plan.scratch_budget == 32 * 1024 * 1024
 
     misaligned = nvidia_backend.BACKEND.plan_prepared(
         nvidia_backend.LinearPlanInputs(

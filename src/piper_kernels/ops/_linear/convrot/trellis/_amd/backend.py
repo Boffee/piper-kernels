@@ -485,7 +485,7 @@ class AmdBackend:
                             spec=gemv,
                             num_projs=inp.num_projs,
                             block_size=inp.block_size,
-                            fast_bpr2=blocks_per_row == 2,
+                            blocks_per_row=blocks_per_row,
                         ),
                         gemv,
                     )
@@ -510,7 +510,7 @@ class AmdBackend:
                         compile_gemv,
                         spec=gemv,
                         block_size=inp.block_size,
-                        fast_bpr2=blocks_per_row == 2,
+                        blocks_per_row=blocks_per_row,
                     ),
                     gemv,
                     reduce_key="gemv_reduce" if gemv.split_k > 1 else None,

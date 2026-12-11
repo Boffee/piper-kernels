@@ -66,13 +66,27 @@ class NvidiaGemmTuning:
 
 
 @dataclass(frozen=True, slots=True)
+class NvidiaScratchTuning:
+    """Per-GPU scratch-decode budget overrides for NVIDIA TMA/W8A8 chunking."""
+
+    tma_large_weight_decoded_bytes: int | None = None
+    tma_large_weight_max_small_batch: int | None = None
+    tma_min_row_tile_product: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class NvidiaArchTuning:
     """Complete per-GPU NVIDIA tuning table for ConvRot Trellis linear."""
 
     use_pdl: bool
     gemm: NvidiaGemmTuning
     gemv: NvidiaGemvTuning = field(default_factory=NvidiaGemvTuning)
-    tma_large_weight_decoded_bytes: int | None = None
+    scratch: NvidiaScratchTuning = field(default_factory=NvidiaScratchTuning)
+
+
+_MAX_GEMM_BLOCK_K = 128
+_SM80_OPTIN_SMEM_BYTES = 163_840
+_DEFAULT_OPTIN_SMEM_BYTES = 98_304
 
 
 def _is_power_of_2(n: int) -> bool:
@@ -89,14 +103,20 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
     label = arch or "nvidia"
     if arch is not None and not arch.startswith("sm12") and tuning.use_pdl:
         raise ValueError(f"{label}: use_pdl=True requires SM12x hardware")
-    if (
-        tuning.tma_large_weight_decoded_bytes is not None
-        and tuning.tma_large_weight_decoded_bytes <= 0
-    ):
-        raise ValueError(
-            f"{label}: invalid tma_large_weight_decoded_bytes="
-            f"{tuning.tma_large_weight_decoded_bytes}"
-        )
+    sc = tuning.scratch
+    if sc.tma_large_weight_decoded_bytes is not None:
+        if (
+            sc.tma_large_weight_decoded_bytes <= 0
+            or sc.tma_large_weight_max_small_batch is None
+            or sc.tma_large_weight_max_small_batch <= 0
+            or sc.tma_min_row_tile_product is None
+            or sc.tma_min_row_tile_product <= 0
+        ):
+            raise ValueError(f"{label}: invalid scratch TMA tuning {sc}")
+    elif (
+        sc.tma_large_weight_max_small_batch is not None and sc.tma_large_weight_max_small_batch <= 0
+    ) or (sc.tma_min_row_tile_product is not None and sc.tma_min_row_tile_product <= 0):
+        raise ValueError(f"{label}: invalid scratch thresholds {sc}")
 
     gv = tuning.gemv
     if not 1 <= gv.max_rows <= 8 or not _is_power_of_2(gv.warps_k_cap_large_m):
@@ -126,9 +146,11 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
     ):
         raise ValueError(f"{label}: invalid gemm bounds or empty rules: {gm}")
     _check_maxnreg(gm.bs256_maxnreg, label=label, field_name="gemm.bs256_maxnreg")
+    smem_cap = _SM80_OPTIN_SMEM_BYTES if arch == "sm80" else _DEFAULT_OPTIN_SMEM_BYTES
     prev_max_rows = 0
     for rule in gm.rules:
         cfg = rule.cfg
+        smem_bytes = 2 * (cfg.block_m + cfg.block_n) * _MAX_GEMM_BLOCK_K
         if (
             rule.max_rows <= prev_max_rows
             or not _is_power_of_2(cfg.block_m)
@@ -136,6 +158,9 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
             or not _is_power_of_2(cfg.warps_m)
             or not _is_power_of_2(cfg.warps_n)
             or cfg.warps_m * cfg.warps_n > 32
+            or cfg.block_m < 16 * cfg.warps_m
+            or cfg.block_n < max(16, 8 * cfg.warps_n)
+            or smem_bytes > smem_cap
             or cfg.cta_mult <= 0
             or cfg.max_split_k <= 0
             or cfg.max_part_bytes <= 0
@@ -147,7 +172,7 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
-VENDOR_STAGES: frozenset[str] = frozenset({"use_pdl", "tma_large_weight_decoded_bytes"})
+VENDOR_STAGES: frozenset[str] = frozenset({"use_pdl"})
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
 
 
@@ -192,6 +217,7 @@ __all__ = [
     "NvidiaGemmRule",
     "NvidiaGemmTuning",
     "NvidiaGemvTuning",
+    "NvidiaScratchTuning",
     "gemm_max_rows",
     "resolve_arch_tuning",
     "validate_tuning",

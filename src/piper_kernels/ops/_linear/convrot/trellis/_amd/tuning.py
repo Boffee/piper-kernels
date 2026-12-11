@@ -14,6 +14,10 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
 _VALID_BLOCK_SIZES = (16, 32, 64, 128, 256)
+_RDNA4_LDS_CAP_BYTES = 65_536
+_VALID_WMMA_WARP_SHAPES: frozenset[tuple[int, int]] = frozenset(
+    {(4, 1), (4, 2), (8, 1), (8, 2), (8, 4), (16, 4), (16, 8), (32, 8), (32, 16)}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,15 +142,19 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
         raise ValueError(f"{label}: invalid gemm bounds or empty rules: {gm}")
     for rule in gm.rules:
         cfg = rule.cfg
+        lds_bytes = cfg.num_stages * (cfg.block_m + cfg.block_n) * cfg.block_k
         if (
-            not _is_power_of_2(cfg.block_m)
+            (rule.max_rows is not None and rule.max_rows <= 0)
+            or (rule.max_out_features_lt is not None and rule.max_out_features_lt <= 0)
+            or not _is_power_of_2(cfg.block_m)
             or not _is_power_of_2(cfg.block_n)
             or cfg.block_k not in (64, 128)
-            or not _is_power_of_2(cfg.warps_m)
-            or not _is_power_of_2(cfg.num_warps)
-            or cfg.warps_m > cfg.num_warps
-            or cfg.num_warps > 32
-            or cfg.num_stages <= 0
+            or (cfg.num_warps, cfg.warps_m) not in _VALID_WMMA_WARP_SHAPES
+            or cfg.block_m < 16 * cfg.warps_m
+            or cfg.block_n < max(16, 4 * cfg.num_warps)
+            or cfg.num_stages not in (1, 2)
+            or (rule.div128 is not False and cfg.block_k == 64 and cfg.num_stages > 1)
+            or lds_bytes > _RDNA4_LDS_CAP_BYTES
             or cfg.group_m < 0
         ):
             raise ValueError(f"{label}: invalid AmdGemmTileRule {rule}")
@@ -165,7 +173,6 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
-VENDOR_STAGES: frozenset[str] = frozenset({"scratch"})
 ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, AmdArchTuning)
 
 
@@ -218,7 +225,6 @@ def match_gemm_tile(
 __all__ = [
     "ARCH_TUNINGS",
     "TUNING_DATA_PATH",
-    "VENDOR_STAGES",
     "AmdArchTuning",
     "AmdGemmTileConfig",
     "AmdGemmTileRule",

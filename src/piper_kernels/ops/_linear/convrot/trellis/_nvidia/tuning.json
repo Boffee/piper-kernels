@@ -25,7 +25,7 @@
     "inherits": "sm80",
     "provenance": {"source": "manual"},
     "use_pdl": true,
-    "tma_large_weight_decoded_bytes": 134217728,
+    "scratch": {"tma_large_weight_decoded_bytes": 134217728, "tma_large_weight_max_small_batch": 128, "tma_min_row_tile_product": 9216},
     "gemv": {
       "warps_k_cap_large_m": 8,
       "enable_warps_n2_bs256": true,
@@ -43,6 +43,6 @@
   "sm121": {
     "inherits": "sm120",
     "provenance": {"source": "manual"},
-    "tma_large_weight_decoded_bytes": null
+    "scratch": {"tma_large_weight_decoded_bytes": null}
   }
 }
