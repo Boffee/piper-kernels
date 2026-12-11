@@ -23,6 +23,7 @@ from .launch import AmdPairedLaunch, AmdResidualLaunch, AmdSharedLaunch
 from .tuning import (
     AmdArchTuning,
     accumulator_seed,
+    is_full_vgpr_gemm_tile,
     match_gemm_config,
     resolve_arch_tuning,
     select_multi_gemm_config,
@@ -270,7 +271,20 @@ class AmdBackend:
                 ),
             )
             return
-        launch.launch_shared_gemm(operands, AmdSharedLaunch(plan=execution_plan, target=resolved))
+        full_vgpr_tile = is_full_vgpr_gemm_tile(
+            execution_plan.gemm_block_m,
+            execution_plan.gemm_block_n,
+            execution_plan.gemm_num_warps,
+        )
+        launch.launch_shared_gemm(
+            operands,
+            AmdSharedLaunch(
+                plan=execution_plan,
+                target=resolved,
+                aligned_m=False if full_vgpr_tile else None,
+                per_tile_tail=False if full_vgpr_tile else None,
+            ),
+        )
 
     def supports_prepared_swiglu(
         self,

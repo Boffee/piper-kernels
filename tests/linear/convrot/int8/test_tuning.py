@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nvidia_tuning
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
@@ -571,3 +572,71 @@ def test_validate_tuning_requires_explicit_bias_fma_for_per_tile_tail_triton(
     )
     with pytest.raises(ValueError, match="explicit_bias_fma=True"):
         nvidia_tuning.validate_tuning(bad_table, arch="sm120")
+
+
+@pytest.mark.parametrize(
+    ("bad_cfg", "match"),
+    [
+        (amd_tuning.AmdGemmConfig(128, 256, 64, 4, 2, 8), "VGPRs/lane"),
+        (amd_tuning.AmdGemmConfig(128, 256, 256, 8, 2, 8), "64 KiB LDS"),
+        (amd_tuning.AmdGemmConfig(16, 64, 256, 4, 2, 8), "block_m >= 128"),
+    ],
+)
+def test_amd_validate_gemm_config_rejects_physical_overflows(
+    bad_cfg: amd_tuning.AmdGemmConfig, match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        amd_tuning.validate_gemm_config(bad_cfg, arch="gfx1201")
+
+
+@pytest.mark.parametrize(
+    ("bad_rule", "match"),
+    [
+        (
+            amd_tuning.AmdGemmRule(
+                max_rows=16, cfg=amd_tuning.AmdGemmConfig(128, 256, 64, 8, 2, 8)
+            ),
+            "short-batch",
+        ),
+        (
+            amd_tuning.AmdGemmRule(max_rows=64, cfg=amd_tuning.AmdGemmConfig(32, 32, 256, 8, 3, 0)),
+            "short-batch",
+        ),
+        (
+            amd_tuning.AmdGemmRule(
+                max_rows=32, cfg=amd_tuning.AmdGemmConfig(128, 64, 128, 4, 2, 0)
+            ),
+            "short-batch",
+        ),
+        (
+            amd_tuning.AmdGemmRule(
+                max_rows=16,
+                wide_k_8192=True,
+                cfg=amd_tuning.AmdGemmConfig(16, 64, 256, 4, 2, 0),
+            ),
+            "short-batch",
+        ),
+        (
+            amd_tuning.AmdGemmRule(
+                max_rows=256, cfg=amd_tuning.AmdGemmConfig(128, 64, 128, 4, 2, 8)
+            ),
+            "enable_128m_fast_path",
+        ),
+        (
+            amd_tuning.AmdGemmRule(
+                wide_k_8192=True, cfg=amd_tuning.AmdGemmConfig(128, 64, 128, 8, 2, 8)
+            ),
+            "enable_128m_fast_path",
+        ),
+    ],
+)
+def test_amd_validate_tuning_rejects_short_batch_and_fast_path_violations(
+    bad_rule: amd_tuning.AmdGemmRule, match: str
+) -> None:
+    gfx1201 = amd_tuning.ARCH_TUNINGS["gfx1201"]
+    bad_table = replace(
+        gfx1201,
+        gemm=replace(gfx1201.gemm, rules=(bad_rule, gfx1201.gemm.rules[-1])),
+    )
+    with pytest.raises(ValueError, match=match):
+        amd_tuning.validate_tuning(bad_table, arch="gfx1201")

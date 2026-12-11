@@ -209,14 +209,24 @@ def mock_cuda_target(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: capability)
 
 
-def mock_rocm_target(monkeypatch: pytest.MonkeyPatch, architecture: str = "gfx1201") -> None:
+def mock_rocm_target(monkeypatch: pytest.MonkeyPatch, architecture: str | None = "gfx1201") -> None:
     """Stub PyTorch's HIP properties probe and device guard for FakeTensor / CPU tests."""
+    if isinstance(architecture, str) and architecture.startswith("gfx"):
+        digits = architecture.removeprefix("gfx")
+        if len(digits) >= 3 and digits[:-2].isdigit() and digits[-2].isdigit():
+            major, minor = int(digits[:-2]), int(digits[-2])
+        else:
+            major, minor = 0, 0
+    else:
+        major, minor = 0, 0
     monkeypatch.setattr(torch.version, "hip", "7.0")
     monkeypatch.setattr(torch.cuda, "device", lambda _device=None: nullcontext())
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
-        lambda _device=None: SimpleNamespace(gcnArchName=architecture),
+        lambda _device=None: SimpleNamespace(
+            gcnArchName=architecture, name=architecture or "", major=major, minor=minor
+        ),
     )
 
 
