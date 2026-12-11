@@ -28,11 +28,15 @@ from piper_kernels.weights._convrot import triton as _convrot_triton
 from piper_kernels.weights._convrot.int8 import triton as _convrot_int8_triton
 
 from . import _generic, _multi_triton
-from ._amd import policy as amd_policy
-from ._amd import triton as _amd_kernels
-from ._nvidia import policy as nvidia_policy
-from ._nvidia import triton as _nvidia_kernels
-from ._plan import LinearExecutionPlan
+from ._amd.backend import BACKEND as _AMD_VENDOR
+from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
+from .contracts import (
+    GemmOperands,
+    Int8VendorBackend,
+    LinearExecutionPlan,
+    ResidualOperands,
+    SwigluOperands,
+)
 
 
 class PreparationBackend(Protocol):
@@ -52,111 +56,6 @@ class PreparationBackend(Protocol):
         up_bias: float | None = None,
         out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]: ...
-
-
-class _LinearPolicy(Protocol):
-    def supports_target(self, target: AcceleratorTarget) -> bool: ...
-
-    def select_execution_plan(
-        self,
-        target: AcceleratorTarget,
-        *,
-        in_features: int,
-        rows: int | None = None,
-        out_features: int | None = None,
-    ) -> LinearExecutionPlan: ...
-
-
-class _LinearKernels(Protocol):
-    def fused_rotate_quantize_input(  # noqa: PLR0913
-        self,
-        input: torch.Tensor,  # noqa: A002
-        input_qdata: torch.Tensor,
-        row_scales: torch.Tensor,
-        group_size: int,
-        *,
-        activation_fn: str | None = None,
-        input_scale: torch.Tensor | None = None,
-        up_first: bool = False,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-        num_warps: int,
-        target: AcceleratorTarget | None = None,
-    ) -> None: ...
-
-    def quantize_input(
-        self,
-        rotated: torch.Tensor,
-        input_qdata: torch.Tensor,
-        row_scales: torch.Tensor,
-        *,
-        input_scale: torch.Tensor | None = None,
-        num_warps: int,
-        target: AcceleratorTarget | None = None,
-    ) -> None: ...
-
-    def launch_prepared_linear(  # noqa: PLR0913
-        self,
-        input_qdata: torch.Tensor,
-        input_scale: torch.Tensor,
-        weight_qdata: torch.Tensor,
-        weight_scale: torch.Tensor,
-        bias: torch.Tensor | None,
-        output: torch.Tensor,
-        second_weight: torch.Tensor,
-        second_scale: torch.Tensor,
-        second_bias: torch.Tensor | None,
-        *,
-        paired: bool,
-        logical_dtype: torch.dtype,
-        execution_plan: LinearExecutionPlan,
-        target: AcceleratorTarget | None = None,
-    ) -> None: ...
-
-    def supports_prepared_swiglu(
-        self,
-        weight_qdata: torch.Tensor,
-        second_weight: torch.Tensor,
-        logical_dtype: torch.dtype,
-        *,
-        rows: int | None = None,
-        execution_plan: LinearExecutionPlan,
-        target: AcceleratorTarget,
-    ) -> bool: ...
-
-    def try_launch_prepared_swiglu(  # noqa: PLR0913
-        self,
-        input_qdata: torch.Tensor,
-        input_scale: torch.Tensor,
-        weight_qdata: torch.Tensor,
-        weight_scale: torch.Tensor,
-        bias: torch.Tensor | None,
-        output: torch.Tensor,
-        second_weight: torch.Tensor,
-        second_scale: torch.Tensor,
-        second_bias: torch.Tensor | None,
-        *,
-        activation_spec: ActivationSpec | None = None,
-        execution_plan: LinearExecutionPlan,
-        target: AcceleratorTarget,
-    ) -> bool: ...
-
-    def try_launch_prepared_residual(
-        self,
-        input_qdata: torch.Tensor,
-        input_scale: torch.Tensor,
-        weight_qdata: torch.Tensor,
-        weight_scale: torch.Tensor,
-        bias: torch.Tensor | None,
-        output: torch.Tensor,
-        residual_add: ResidualAdd,
-        *,
-        row_offset: int,
-        execution_plan: LinearExecutionPlan,
-        target: AcceleratorTarget,
-    ) -> bool: ...
 
 
 # Non-fused rows wider than this threshold use split-K / streaming-K tiling so
@@ -220,9 +119,8 @@ class LinearBackend:
     Neither operation may write beyond the supplied output views.
     """
 
-    def __init__(self, policy: _LinearPolicy, kernels: _LinearKernels) -> None:
-        self.policy = policy
-        self.kernels = kernels
+    def __init__(self, vendor: Int8VendorBackend) -> None:
+        self.vendor = vendor
 
     def default_execution_plan(
         self,
@@ -233,7 +131,7 @@ class LinearBackend:
     ) -> LinearExecutionPlan:
         """Resolve production policy, accepting an explicit target for offline tuning."""
         target = AcceleratorTarget.from_device(weight_qdata.device) if target is None else target
-        return self.policy.select_execution_plan(
+        return self.vendor.select_execution_plan(
             target,
             in_features=weight_qdata.shape[1],
             rows=rows,
@@ -305,7 +203,7 @@ class LinearBackend:
         if m == 0:
             return result
         if execution_plan.fuse_rotation_quantization:
-            self.kernels.fused_rotate_quantize_input(
+            self.vendor.fused_rotate_quantize_input(
                 input_2d,
                 input_qdata,
                 row_scales,
@@ -346,7 +244,7 @@ class LinearBackend:
                 group_size,
                 num_warps=execution_plan.rotation_num_warps,
             )
-            self.kernels.quantize_input(
+            self.vendor.quantize_input(
                 rotated,
                 input_qdata,
                 row_scales,
@@ -400,17 +298,19 @@ class LinearBackend:
             return result
         input_qdata_2d = input_qdata.reshape(m, k)
         input_scale_1d = input_scale.reshape(m)
-        self.kernels.launch_prepared_linear(
-            input_qdata_2d,
-            input_scale_1d,
-            weight_qdata,
-            weight_scale,
-            bias,
-            output,
-            second_weight,
-            second_scale,
-            second_bias,
-            paired=paired,
+        self.vendor.launch_prepared_linear(
+            GemmOperands(
+                input_qdata=input_qdata_2d,
+                input_scale=input_scale_1d,
+                weight_qdata=weight_qdata,
+                weight_scale=weight_scale,
+                bias=bias,
+                output=output,
+                second_weight=second_weight,
+                second_scale=second_scale,
+                second_bias=second_bias,
+                paired=paired,
+            ),
             logical_dtype=logical_dtype,
             execution_plan=execution_plan,
             target=target,
@@ -547,7 +447,7 @@ class LinearBackend:
         )
         in_features = input.shape[-1] // input_activation_width(spec.activation_fn)
         target = AcceleratorTarget.from_device(input.device) if target is None else target
-        plan = self.policy.select_execution_plan(target, in_features=in_features)
+        plan = self.vendor.select_execution_plan(target, in_features=in_features)
         return self.prepare_input_with_plan(
             input,
             in_features,
@@ -684,7 +584,7 @@ class LinearBackend:
             if execution_plan is not None
             else self.default_execution_plan(weight_qdata, target=target, rows=rows)
         )
-        return self.kernels.supports_prepared_swiglu(
+        return self.vendor.supports_prepared_swiglu(
             weight_qdata,
             second_weight,
             logical_dtype,
@@ -738,17 +638,19 @@ class LinearBackend:
             if execution_plan is not None
             else self.default_execution_plan(weight_qdata, target=target, rows=m)
         )
-        if self.kernels.try_launch_prepared_swiglu(
-            input_qdata.reshape(m, k),
-            input_scale.reshape(m),
-            weight_qdata,
-            weight_scale,
-            bias,
-            output,
-            second_weight,
-            second_scale,
-            second_bias,
-            activation_spec=spec,
+        if self.vendor.try_launch_prepared_swiglu(
+            SwigluOperands(
+                input_qdata=input_qdata.reshape(m, k),
+                input_scale=input_scale.reshape(m),
+                weight_qdata=weight_qdata,
+                weight_scale=weight_scale,
+                bias=bias,
+                output=output,
+                second_weight=second_weight,
+                second_scale=second_scale,
+                second_bias=second_bias,
+                activation_spec=spec,
+            ),
             execution_plan=plan,
             target=target,
         ):
@@ -811,15 +713,17 @@ class LinearBackend:
         target = AcceleratorTarget.from_device(input_qdata.device) if target is None else target
         plan = self.default_execution_plan(weight_qdata, target=target, rows=m)
         output = residual_add.output.view(-1, n)[row_offset : row_offset + m]
-        if self.kernels.try_launch_prepared_residual(
-            input_qdata.reshape(m, k),
-            input_scale.reshape(m),
-            weight_qdata,
-            weight_scale,
-            bias,
-            output,
-            residual_add,
-            row_offset=row_offset,
+        if self.vendor.try_launch_prepared_residual(
+            ResidualOperands(
+                input_qdata=input_qdata.reshape(m, k),
+                input_scale=input_scale.reshape(m),
+                weight_qdata=weight_qdata,
+                weight_scale=weight_scale,
+                bias=bias,
+                output=output,
+                residual_add=residual_add,
+                row_offset=row_offset,
+            ),
             execution_plan=plan,
             target=target,
         ):
@@ -839,15 +743,15 @@ class LinearBackend:
 
 
 # Dynamic backend slots accept test doubles in unit tests.
-_nvidia_backend: Any = LinearBackend(nvidia_policy, _nvidia_kernels)
-_amd_backend: Any = LinearBackend(amd_policy, _amd_kernels)
+_nvidia_backend: Any = LinearBackend(_NVIDIA_VENDOR)
+_amd_backend: Any = LinearBackend(_AMD_VENDOR)
 
 
 def select_linear_backend_for_target(target: AcceleratorTarget) -> LinearBackend | None:
     """Select the optimized backend for an explicit accelerator target, or None."""
-    if nvidia_policy.supports_target(target):
+    if _NVIDIA_VENDOR.supports_target(target):
         return _nvidia_backend
-    return _amd_backend if amd_policy.supports_target(target) else None
+    return _amd_backend if _AMD_VENDOR.supports_target(target) else None
 
 
 def select_linear_backend(

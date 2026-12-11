@@ -1,101 +1,20 @@
-"""NVIDIA SM8x zero-SMEM Gluon ``dp4a`` decode GEMV for ConvRot INT8 (``M = 1..4``).
-
-Streams 16-byte vectorized weight slices with ``evict_first`` directly into registers
-and accumulates exact INT32 products via ``dp4a.s32.s32`` (4 warps / 4 output rows per
-CTA, zero shared memory, zero Split-K partial buffers). Handles single/paired linear
-and 2..4 sibling multi-projections with dynamic ``M`` so one compiled kernel serves
-``M = 1..4``.
-"""
+"""Pure GPU zero-SMEM Gluon ``dp4a`` decode GEMV kernels for NVIDIA SM8x ConvRot INT8."""
 
 # Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
-import torch
-import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
-
-from .policy import NvidiaExecutionPlan
-
-SM8X_DP4A_GEMV_MAX_ROWS = 4
-SM8X_DP4A_GEMV_MIN_OUT = 2048
-SM8X_DP4A_GEMV_MIN_WEIGHT_BYTES = 8 * 1024 * 1024
-
-_WARPS_N = 4
-_VEC_U32 = 4
-_STEP_U32 = 32 * _VEC_U32  # 128 u32 = 512 INT8 elements per K step per warp.
-_GL_WARPS_N = gl.constexpr(_WARPS_N)
-_GL_VEC_U32 = gl.constexpr(_VEC_U32)
-_GL_STEP_U32 = gl.constexpr(_STEP_U32)
-
-
-def _operands_eligible(
-    m: int,
-    total_n: int,
-    k: int,
-    operands: Sequence[torch.Tensor],
-) -> bool:
-    if (
-        not 1 <= m <= SM8X_DP4A_GEMV_MAX_ROWS
-        or total_n < SM8X_DP4A_GEMV_MIN_OUT
-        or k < 16
-        or k % 16 != 0
-        or total_n * k < SM8X_DP4A_GEMV_MIN_WEIGHT_BYTES
-    ):
-        return False
-    return all(
-        t.dtype is torch.int8 and t.is_contiguous() and t.data_ptr() % 16 == 0 for t in operands
-    )
-
-
-def can_use_sm8x_dp4a_gemv(
-    target: AcceleratorTarget | None,
-    plan: NvidiaExecutionPlan,
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    second_weight: torch.Tensor,
-    *,
-    paired: bool,
-) -> bool:
-    """Return True when SM8x ``_SM8X_SMALL`` decode should use zero-SMEM Gluon ``dp4a`` GEMV."""
-    if (
-        input_qdata.device.type != "cuda"
-        or plan.matmul_kernel != "triton"
-        or plan.matmul_block_m != 16
-        or plan.matmul_block_n != 64
-        or plan.matmul_specialize_m
-        or not plan.matmul_explicit_bias_fma
-    ):
-        return False
-    resolved = AcceleratorTarget.from_device(input_qdata.device) if target is None else target
-    if not resolved.is_cuda_capability(8):
-        return False
-    m, k = input_qdata.shape
-    total_n = weight_qdata.shape[0] * (2 if paired else 1)
-    operands = (input_qdata, weight_qdata, second_weight) if paired else (input_qdata, weight_qdata)
-    return _operands_eligible(m, total_n, k, operands)
-
-
-def can_use_sm8x_multi_dp4a_gemv(
-    target: AcceleratorTarget,
-    input_qdata: torch.Tensor,
-    weight_qdata: Sequence[torch.Tensor],
-) -> bool:
-    """Return True when SM8x multi-projection decode (M=1..4) should use Gluon ``dp4a`` GEMV."""
-    if input_qdata.device.type != "cuda" or not target.is_cuda_capability(8):
-        return False
-    m, k = input_qdata.shape
-    total_n = sum(w.shape[0] for w in weight_qdata)
-    return _operands_eligible(m, total_n, k, (input_qdata, *weight_qdata))
+GEMV_WARPS_N = 4
+GEMV_VEC_U32 = 4
+GEMV_STEP_U32 = 32 * GEMV_VEC_U32  # 128 u32 = 512 INT8 elements per K step per warp.
+_GL_WARPS_N = gl.constexpr(GEMV_WARPS_N)
+_GL_VEC_U32 = gl.constexpr(GEMV_VEC_U32)
+_GL_STEP_U32 = gl.constexpr(GEMV_STEP_U32)
 
 
 @gluon.jit
@@ -390,89 +309,3 @@ def _int8_dp4a_multi_gemv_kernel(
         apply_bias,
         o0_ptr.dtype.element_ty,
     )
-
-
-def launch_int8_dp4a_gemv(
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    output: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None,
-    second_weight: torch.Tensor,
-    second_scale: torch.Tensor,
-    second_bias: torch.Tensor | None,
-    *,
-    paired: bool,
-) -> None:
-    """Launch SM8x zero-SMEM Gluon ``dp4a`` GEMV for ``M = 1..4``."""
-    m, k = input_qdata.shape
-    n = weight_qdata.shape[0]
-    k_u32 = k // 4
-    grid = (triton.cdiv(n, _WARPS_N) * (2 if paired else 1),)
-    with device_context(input_qdata.device):
-        _int8_dp4a_gemv_kernel[grid](
-            input_qdata.view(torch.uint32),
-            weight_qdata.view(torch.uint32),
-            output,
-            input_scale,
-            weight_scale.reshape(-1),
-            bias if bias is not None else output,
-            second_weight.view(torch.uint32),
-            second_scale.reshape(-1),
-            second_bias if second_bias is not None else output,
-            m,
-            n,
-            k_u32,
-            output.stride(0),
-            bias is not None,
-            paired,
-            second_bias is not None,
-            n % _WARPS_N != 0,
-            k_u32 % _STEP_U32 != 0,
-            num_warps=_WARPS_N,
-        )
-
-
-def launch_int8_dp4a_multi_gemv(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    packed: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int], ...],
-    ns: tuple[int, ...],
-    num_projs: int,
-    bias_mask: int,
-) -> None:
-    """Launch SM8x zero-SMEM Gluon ``dp4a`` multi-projection GEMV for ``M = 1..4``."""
-    m, k = input_qdata.shape
-    k_u32 = k // 4
-    total_tiles = sum(triton.cdiv(n, _WARPS_N) for n in ns[:num_projs])
-    u32_packed = tuple((w.view(torch.uint32), s, b, o, n) for w, s, b, o, n in packed)
-    p0, p1, p2, p3 = u32_packed
-    with device_context(input_qdata.device):
-        _int8_dp4a_multi_gemv_kernel[(total_tiles,)](
-            input_qdata.view(torch.uint32),
-            input_scale,
-            *p0,
-            *p1,
-            *p2,
-            *p3,
-            m,
-            k_u32,
-            num_projs,
-            bias_mask,
-            k_u32 % _STEP_U32 != 0,
-            num_warps=_WARPS_N,
-        )
-
-
-__all__ = [
-    "SM8X_DP4A_GEMV_MAX_ROWS",
-    "SM8X_DP4A_GEMV_MIN_OUT",
-    "SM8X_DP4A_GEMV_MIN_WEIGHT_BYTES",
-    "_int8_dp4a_gemv_kernel",
-    "_int8_dp4a_multi_gemv_kernel",
-    "can_use_sm8x_dp4a_gemv",
-    "can_use_sm8x_multi_dp4a_gemv",
-    "launch_int8_dp4a_gemv",
-    "launch_int8_dp4a_multi_gemv",
-]

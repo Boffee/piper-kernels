@@ -844,7 +844,7 @@ def _dispatch_int8_prefill_chunks(
     up_prep_plan = (
         None
         if prepared_scale is not None
-        else int8_backend.policy.select_execution_plan(ctx.target, in_features=ctx.hidden_size)
+        else int8_backend.vendor.select_execution_plan(ctx.target, in_features=ctx.hidden_size)
     )
     for start in range(0, rows, chunk_rows):
         end = min(start + chunk_rows, rows)
@@ -919,7 +919,7 @@ def _dispatch_w8a8_gemv_chunks(
     up_prep_plan = (
         None
         if prepared_scale is not None
-        else int8_backend.policy.select_execution_plan(ctx.target, in_features=ctx.hidden_size)
+        else int8_backend.vendor.select_execution_plan(ctx.target, in_features=ctx.hidden_size)
     )
     inp_q_2d, inp_s_1d = _prepare_int8_input_gpu(
         input_2d,

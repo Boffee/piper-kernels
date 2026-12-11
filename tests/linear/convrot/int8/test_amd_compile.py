@@ -15,8 +15,8 @@ from triton.compiler import ASTSource
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8 import triton as kernels
-from piper_kernels.ops._linear.convrot.int8._amd import policy
-from piper_kernels.ops._linear.convrot.int8._amd import triton as amd
+from piper_kernels.ops._linear.convrot.int8._amd import backend as policy
+from piper_kernels.ops._linear.convrot.int8._amd import launch as amd
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
@@ -67,7 +67,7 @@ def test_amd_paired_projection_compiles_to_matrix_instructions(architecture, ali
         options={
             "num_warps": plan.matmul_num_warps,
             "num_stages": plan.matmul_num_stages,
-            **amd._amd_matmul_compiler_options(target),
+            **amd.amd_matmul_compiler_options(use_lds_only_fences=True),
         },
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
@@ -131,7 +131,7 @@ def test_rdna4_h3_projection_schedule_compiles(aligned_nk):
         plan,
         aligned_nk=aligned_nk,
         group_m=0,
-        options=amd._amd_matmul_compiler_options(target),
+        options=amd.amd_matmul_compiler_options(use_lds_only_fences=True),
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
 
@@ -145,7 +145,7 @@ def test_gfx1200_projection_target_smoke_compiles():
         plan,
         aligned_nk=True,
         group_m=policy.matmul_group_m(plan),
-        options=amd._amd_matmul_compiler_options(target),
+        options=amd.amd_matmul_compiler_options(use_lds_only_fences=True),
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
 
@@ -157,7 +157,7 @@ def test_gfx1200_projection_target_smoke_compiles():
 def test_rdna4_projection_barriers_fence_only_lds():
     target = AcceleratorTarget("hip", "gfx1201")
     plan = policy.select_execution_plan(target, in_features=5_120)
-    options = amd._amd_matmul_compiler_options(target)
+    options = amd.amd_matmul_compiler_options(use_lds_only_fences=True)
     lds_only = amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS
     global_fences = {
         "llvm_fn_attrs": tuple(item for item in options["llvm_fn_attrs"] if item not in lds_only)
@@ -473,7 +473,6 @@ def test_amd_wide_k_preparation_up_first_and_gfx1200_smoke_compile():
 def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
     output_type, fuse_swiglu, full_rows, has_bias, is_clamped, has_affine
 ):
-    target = AcceleratorTarget("hip", "gfx1201")
     source = ASTSource(
         amd._paired_int8_matmul_kernel,
         {
@@ -512,7 +511,11 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
     compiled = triton.compile(
         source,
         target=GPUTarget("hip", "gfx1201", 32),
-        options={"num_warps": 8, "num_stages": 2, **amd._amd_matmul_compiler_options(target)},
+        options={
+            "num_warps": 8,
+            "num_stages": 2,
+            **amd.amd_matmul_compiler_options(use_lds_only_fences=True),
+        },
     )
     asm = compiled.asm["amdgcn"]
     assert "v_wmma_i32" in asm
@@ -535,7 +538,6 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
 def test_rdna4_residual_matmul_compiles_with_bounded_spills(
     block_n, block_k, features, width, full_rows, reusable
 ):
-    target = AcceleratorTarget("hip", "gfx1201")
     source = ASTSource(
         amd._amd_int8_residual_matmul_kernel,
         {
@@ -574,7 +576,11 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
     compiled = triton.compile(
         source,
         target=GPUTarget("hip", "gfx1201", 32),
-        options={"num_warps": 8, "num_stages": 2, **amd._amd_matmul_compiler_options(target)},
+        options={
+            "num_warps": 8,
+            "num_stages": 2,
+            **amd.amd_matmul_compiler_options(use_lds_only_fences=True),
+        },
     )
     asm = compiled.asm["amdgcn"]
     assert "v_wmma_i32" in asm
@@ -658,7 +664,7 @@ def _compile_amd_splitk_kernels(
         options={
             "num_warps": plan.matmul_num_warps,
             "num_stages": plan.matmul_num_stages,
-            **amd._amd_matmul_compiler_options(target),
+            **amd.amd_matmul_compiler_options(use_lds_only_fences=True),
         },
     )
     second_has_bias = paired and second_bias_ty is not None

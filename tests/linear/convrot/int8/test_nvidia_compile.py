@@ -11,14 +11,15 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8 import triton as kernels
-from piper_kernels.ops._linear.convrot.int8._nvidia import triton as nvidia_kernels
+from piper_kernels.ops._linear.convrot.int8._nvidia import backend as policy
+from piper_kernels.ops._linear.convrot.int8._nvidia import kernels as nv_kernels
+from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
-gemv = nvidia_kernels.gemv
-gluon = nvidia_kernels.gluon_async_copy
-gluon_tma = nvidia_kernels.gluon_tma
-policy = nvidia_kernels.policy
+gemv = nv_kernels
+gluon = nv_kernels
+gluon_tma = nv_kernels
 
 
 @pytest.mark.parametrize("architecture", [80, 89, 120])
@@ -302,7 +303,7 @@ def test_sm8x_schedules_compile_within_consumer_shared_memory(
         rows=rows,
         out_features=out_features,
     )
-    assert isinstance(plan, policy.NvidiaExecutionPlan)
+    assert isinstance(plan, LinearExecutionPlan)
     compiled = _compile_int8_matmul(
         plan,
         architecture,
@@ -643,9 +644,9 @@ def _async_copy_swiglu_source(  # noqa: PLR0913 - mirrors kernel constexpr test 
     group_m: int = 8,
     is_clamped: bool = False,
     has_affine: bool = False,
-    block_n: int = gluon._SWIGLU_BLOCK_N,
-    warps_m: int = gluon._SWIGLU_WARPS_M,
-    warps_n: int = gluon._WARPS_N,
+    block_n: int = gluon.ASYNC_COPY_SWIGLU_BLOCK_N,
+    warps_m: int = gluon.ASYNC_COPY_SWIGLU_WARPS_M,
+    warps_n: int = gluon.ASYNC_COPY_WARPS_N,
 ):
     kernel = gluon._int8_swiglu_matmul_kernel
     signature = {
@@ -695,7 +696,7 @@ def _assert_async_copy_swiglu_zero_spills(architecture: int, source: GluonASTSou
     compiled, spill_stores = compile_with_spill_stores(
         source,
         GPUTarget("cuda", architecture, 32),
-        {"num_warps": gluon._SWIGLU_NUM_WARPS},
+        {"num_warps": gluon.ASYNC_COPY_SWIGLU_NUM_WARPS},
     )
     assert compiled.asm["cubin"]
     assert "mma.sync" in compiled.asm["ptx"]
@@ -1236,7 +1237,7 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
             },
         ),
         target,
-        {"num_warps": gemv._WARPS_N},
+        {"num_warps": gemv.GEMV_WARPS_N},
     )
     assert compiled.asm["cubin"]
     assert "dp4a.s32.s32" in compiled.asm["ptx"]
@@ -1283,7 +1284,7 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
                 constexprs={"num_projs": 4, "bias_mask": 0b1011, "k_masked": k_masked},
             ),
             target,
-            {"num_warps": gemv._WARPS_N},
+            {"num_warps": gemv.GEMV_WARPS_N},
         )
         assert m_compiled.asm["cubin"]
         assert "dp4a.s32.s32" in m_compiled.asm["ptx"]

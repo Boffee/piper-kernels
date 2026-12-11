@@ -24,7 +24,7 @@ from piper_kernels.ops._linear._splitk import (
     select_int8_split_k_for_tiles,
 )
 
-from ._plan import LinearExecutionPlan
+from .contracts import LinearExecutionPlan
 
 _INT8_SPLITK_MAX_ROWS = 16
 INT8_SPLITK_REDUCE_BLOCK_N = 256

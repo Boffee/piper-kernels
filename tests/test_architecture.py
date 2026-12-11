@@ -197,13 +197,12 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "benchmarks/lib/suite_attention.py": 8,
     "benchmarks/lib/suite_pipeline.py": 5,
     "benchmarks/lib/suite_weights.py": 4,
-    "benchmarks/tune_convrot_int8_linear.py": 3,
     "benchmarks/tune_piper_attention.py": 3,
 }
 
 # Legacy private-plumbing imports in tests/ (exempting reference, targets, vendor tuning/backend).
-_MAX_TEST_PRIVATE_IMPORT_FILES = 103
-_MAX_TEST_PRIVATE_IMPORTS = 334
+_MAX_TEST_PRIVATE_IMPORT_FILES = 102
+_MAX_TEST_PRIVATE_IMPORTS = 330
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
 _MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 12
@@ -221,14 +220,14 @@ _MAX_HOST_FILE_LEVEL_NOQA = 5
 #   `dispatch.py` are allowed; all other inline imports (PLC0415) are ratcheted.
 _MAX_INTERNAL_TYPE_CHECKING_FILES = 5
 _MAX_INTERNAL_TYPE_CHECKING_IMPORTS = 7
-_MAX_SRC_INLINE_IMPORT_FILES = 14
-_MAX_SRC_INLINE_IMPORTS = 41
+_MAX_SRC_INLINE_IMPORT_FILES = 13
+_MAX_SRC_INLINE_IMPORTS = 40
 
 # Path-based vendor-wall ratchets (lower monotonically as features seal _nvidia/_amd).
 _MAX_SHARED_ARCH_PREDICATE_FILES = 17
-_MAX_SHARED_ARCH_PREDICATE_HITS = 37
-_MAX_VENDOR_DOOR_BYPASS_FILES = 16
-_MAX_VENDOR_DOOR_BYPASS_EDGES = 31
+_MAX_SHARED_ARCH_PREDICATE_HITS = 36
+_MAX_VENDOR_DOOR_BYPASS_FILES = 14
+_MAX_VENDOR_DOOR_BYPASS_EDGES = 28
 
 _SHARED_ARCH_PREDICATE_ATTRS = frozenset(
     {

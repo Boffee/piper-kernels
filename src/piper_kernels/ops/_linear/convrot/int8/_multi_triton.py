@@ -23,6 +23,8 @@ from piper_kernels._triton.targets import (
     rdna4_int8_accumulator_seed,
 )
 
+from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
+from .contracts import MultiGemmOperands
 from .triton import _accumulate_int8_tile
 
 MAX_INT8_MULTI_PROJS = 4
@@ -337,14 +339,19 @@ def try_launch_int8_multi_chunk(
     (p0, p1, p2, p3), ns, bias_mask = validated
     num_projs = len(weight_qdata)
     total_n = sum(ns[:num_projs])
-    if target.is_cuda_capability(8):
-        from ._nvidia import gemv as nvidia_gemv  # noqa: PLC0415
-
-        if nvidia_gemv.can_use_sm8x_multi_dp4a_gemv(target, input_qdata, weight_qdata):
-            nvidia_gemv.launch_int8_dp4a_multi_gemv(
-                input_qdata, input_scale, (p0, p1, p2, p3), ns, num_projs, bias_mask
-            )
-            return True
+    if _NVIDIA_VENDOR.try_launch_multi_gemv(
+        target,
+        weight_qdata,
+        MultiGemmOperands(
+            input_qdata=input_qdata,
+            input_scale=input_scale,
+            packed=(p0, p1, p2, p3),
+            ns=ns,
+            num_projs=num_projs,
+            bias_mask=bias_mask,
+        ),
+    ):
+        return True
     block_m, block_n, block_k, num_warps, num_stages, explicit_bias_fma = (
         _select_multi_matmul_config(target)
     )

@@ -23,9 +23,10 @@ from piper_kernels.ops._linear.convrot.int8 import (
     _generic,
     reference,
 )
-from piper_kernels.ops._linear.convrot.int8._amd import policy
+from piper_kernels.ops._linear.convrot.int8._amd import backend as policy
 from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8 import _update as int8_updates
+from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
 pytestmark = pytest.mark.skipif(
     sys.platform not in ("linux", "win32"), reason="requires Linux or Windows ROCm"
@@ -79,7 +80,7 @@ def test_amd_unvalidated_arch_falls_back_to_generic_preparation(monkeypatch):
 @pytest.mark.parametrize("width", [256, 2048, 4096, 5376, 8192, 9216, 12288, 16384, 32768, 49152])
 def test_rdna4_preparation_policy(width):
     plan = policy.select_execution_plan(AcceleratorTarget("hip", "gfx1201"), in_features=width)
-    chunks = policy.fused_preparation_chunks(width)
+    chunks = fused_preparation_chunks(width)
     assert plan.fuse_rotation_quantization is (width <= 32768)
     if width <= 32768:
         assert chunks is not None
