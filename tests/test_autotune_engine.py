@@ -832,29 +832,31 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
     cuda_linear = engine.select_stages(
         ["trellis_linear"], target=AcceleratorTarget("cuda", "sm120")
     )
-    assert [s.stage_id for s in hip_linear] == ["trellis_linear.gemm", "trellis_linear.gemv"]
+    assert [s.stage_id for s in hip_linear] == [
+        "trellis_linear.gemm",
+        "trellis_linear.gemv",
+        "trellis_linear.gemv_fused",
+    ]
     assert [s.stage_id for s in cuda_linear] == ["trellis_linear.gemm", "trellis_linear.gemv"]
 
     # --describe formatting succeeds on CPU for both trellis_kv and trellis_linear stages,
     # including partial-shape subsets (must not drop candidates on missing catch-all dims).
-    nv_desc = engine.describe_stage_space(cuda_stages[0], AcceleratorTarget("cuda", "sm120"))
-    assert "PrefillM1WSConfig" in nv_desc
-    assert "Production coverage: 16/16" in nv_desc
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    for stage_defn, tgt, token, cov in (
+        (cuda_stages[0], sm120, "PrefillM1WSConfig", "16/16"),
+        (hip_stages[1], gfx1201, "TailConfig", "14/14"),
+        (cuda_linear[0], sm120, "NvidiaGemmRegimeConfig", "5/5"),
+        (cuda_linear[1], sm120, "NvidiaGemvConfig", "48/48"),
+        (hip_linear[0], gfx1201, "AmdGemmTileConfig", "14/14"),
+        (hip_linear[1], gfx1201, "AmdGemvSplitkConfig", "13/13"),
+        (hip_linear[2], gfx1201, "AmdGemvFusedConfig", "20/20"),
+    ):
+        desc = engine.describe_stage_space(stage_defn, tgt)
+        assert token in desc
+        assert f"Production coverage: {cov}" in desc
     partial_frozen = engine.replace(cuda_stages[0], shapes=((128, 16),))
-    partial_desc = engine.describe_stage_space(partial_frozen, AcceleratorTarget("cuda", "sm120"))
-    assert "28 coarse / 84 total candidates" in partial_desc
-    amd_desc = engine.describe_stage_space(hip_stages[1], AcceleratorTarget("hip", "gfx1201"))
-    assert "TailConfig" in amd_desc
-    assert "Production coverage: 14/14" in amd_desc
-    nv_lin_desc = engine.describe_stage_space(cuda_linear[0], AcceleratorTarget("cuda", "sm120"))
-    assert "NvidiaGemmRegimeConfig" in nv_lin_desc
-    assert "Production coverage: 5/5" in nv_lin_desc
-    nv_gemv_desc = engine.describe_stage_space(cuda_linear[1], AcceleratorTarget("cuda", "sm120"))
-    assert "NvidiaGemvConfig" in nv_gemv_desc
-    assert "Production coverage: 48/48" in nv_gemv_desc
-    amd_lin_desc = engine.describe_stage_space(hip_linear[0], AcceleratorTarget("hip", "gfx1201"))
-    assert "AmdGemmTileConfig" in amd_lin_desc
-    assert "Production coverage: 14/14" in amd_lin_desc
+    assert "28 coarse / 84 total candidates" in engine.describe_stage_space(partial_frozen, sm120)
 
     # Every .rules table across all modern tuning.json files has an autotune stage (0 manual-only).
     coverage = engine.stage_coverage_summary()
@@ -864,7 +866,8 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
     )
     linear_cov = [row for row in coverage if "convrot/trellis" in row[0]]
     assert linear_cov == [
-        ("ops/_linear/convrot/trellis/_amd", "gemv", "report-only"),
+        ("ops/_linear/convrot/trellis/_amd", "gemv", "writable"),
+        ("ops/_linear/convrot/trellis/_amd", "gemv_fused", "writable"),
         ("ops/_linear/convrot/trellis/_amd", "gemm", "writable"),
         ("ops/_linear/convrot/trellis/_nvidia", "gemm", "writable"),
         ("ops/_linear/convrot/trellis/_nvidia", "gemv", "writable"),
@@ -1181,3 +1184,126 @@ def test_convrot_int8_linear_rule_compression() -> None:
         amd_int8_stages.amd_tuning.AmdGemmRule(wide_k_8192=True, cfg=amd_wide),
         amd_int8_stages.amd_tuning.AmdGemmRule(cfg=amd_base),
     )
+
+
+def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing() -> None:
+    """Verify build_amd_gemv_rules and build_amd_gemv_fused_rules round-trip every tier cleanly."""
+    amd_tuning = amd_linear_stages.amd_tuning
+    base = amd_tuning.ARCH_TUNINGS["gfx1201"]
+
+    # 1. Prepared GEMV: distinct winners across (bs, rows, n_per_sm, max_k) must not shadow each
+    #    other, M>1 K<=4096 LDS rules omit redundant max_in_features=4096 and automatically cover
+    #    multi-proj M=1 K>4096 (allow_splitk=False), and matching wave tiers collapse to catch-all.
+    gemv_results = []
+    for shape in amd_linear_stages.GEMV.shapes:
+        bs, rows, n_tier, max_k = shape
+        if bs == 256 and rows <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS:
+            if rows > 1 and max_k == 4096:
+                cfg: amd_tuning.AmdGemvConfig = amd_tuning.AmdGemvLdsConfig(
+                    num_warps=4 if rows == 4 else 8,
+                    rows_per_warp=1,
+                )
+            elif rows == 1 and max_k == 2048 and n_tier is None:
+                cfg = amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=2)
+            elif rows == 1 and max_k is None:
+                cfg = amd_tuning.AmdGemvSplitkConfig(warps_k=8 if n_tier == 128 else 4)
+            else:
+                cfg = amd_tuning.AmdGemvSplitkConfig(warps_k=8)
+        elif bs == 128:
+            cfg = amd_tuning.AmdGemvWaveConfig(unroll_k=4, max_split_k=8 if n_tier == 4 else 1)
+        else:
+            cfg = amd_tuning.AmdGemvWaveConfig(unroll_k=2, max_split_k=8 if n_tier == 4 else 1)
+        gemv_results.append(
+            engine.ShapeResult(
+                shape=shape,
+                winner=cfg,
+                winner_ms=0.01,
+                winner_spills=0,
+                prod_cfg=cfg,
+                prod_ms=0.01,
+                evaluated=1,
+            )
+        )
+    gemv_report = engine.StageReport(
+        name="trellis_linear.gemv (hip:gfx1201)",
+        results=tuple(gemv_results),
+        prep_s=0.0,
+        coarse_s=0.0,
+        fine_s=0.0,
+    )
+    built_gemv = amd_linear_stages.build_amd_gemv_rules(gemv_report)
+    # 7 multiwarp rules + 4 wave rules (bs=256 & bs=64 share the universal tail).
+    assert len(built_gemv) == 11
+    rebuilt_arch = engine.replace(base, gemv=engine.replace(base.gemv, rules=built_gemv))
+    amd_tuning.validate_tuning(rebuilt_arch, arch="gfx1201")
+    for res in gemv_results:
+        matched = amd_linear_stages._match_amd_gemv_prod(rebuilt_arch, res.shape)
+        assert matched == res.winner, (res.shape, matched, res.winner)
+    # Multi-projection M=1 deep-K (allow_splitk=False, bpr=32) resolves to LDS without a hack rule.
+    multi_deep = amd_tuning.match_gemv_config(
+        rebuilt_arch,
+        block_size=256,
+        rows=1,
+        out_features=4096,
+        in_features=8192,
+        num_sms=32,
+        allow_splitk=False,
+    )
+    assert isinstance(multi_deep, amd_tuning.AmdGemvLdsConfig)
+
+    # 2. Fused rotquant GEMV: distinct winners across (K, rows, n_per_sm) round-trip cleanly.
+    fused_results = []
+    for idx, shape in enumerate(amd_linear_stages.GEMV_FUSED.shapes):
+        k, rows, n_tier = shape
+        nw = 16 if (k == 1024 or (k == 2048 and rows <= 2) or (k == 4096 and rows == 1)) else 32
+        rpw = (1, 2, 4, 8, 12)[(idx + rows) % 5]
+        fcfg = amd_tuning.AmdGemvFusedConfig(num_warps=nw, rows_per_warp=rpw)
+        fused_results.append(
+            engine.ShapeResult(
+                shape=shape,
+                winner=fcfg,
+                winner_ms=0.01,
+                winner_spills=0,
+                prod_cfg=fcfg,
+                prod_ms=0.01,
+                evaluated=1,
+            )
+        )
+    fused_report = engine.StageReport(
+        name="trellis_linear.gemv_fused (hip:gfx1201)",
+        results=tuple(fused_results),
+        prep_s=0.0,
+        coarse_s=0.0,
+        fine_s=0.0,
+    )
+    built_fused = amd_linear_stages.build_amd_gemv_fused_rules(fused_report)
+    rebuilt_fused_arch = engine.replace(
+        base, gemv_fused=engine.replace(base.gemv_fused, rules=built_fused)
+    )
+    amd_tuning.validate_tuning(rebuilt_fused_arch, arch="gfx1201")
+    for res in fused_results:
+        matched_f = amd_linear_stages._match_amd_gemv_fused_prod(rebuilt_fused_arch, res.shape)
+        assert matched_f == res.winner, (res.shape, matched_f, res.winner)
+
+    # 3. Shared prune_subsumed_rules keeps NVIDIA GEMV rule building lossless across all 48 shapes.
+    nv_tuning = nv_linear_stages.nv_tuning
+    sm120 = nv_tuning.ARCH_TUNINGS["sm120"]
+    nv_results = tuple(
+        engine.ShapeResult(
+            shape=shape,
+            winner=nv_linear_stages._match_nv_gemv_prod(sm120, shape),
+            winner_ms=0.01,
+            winner_spills=0,
+            prod_cfg=nv_linear_stages._match_nv_gemv_prod(sm120, shape),
+            prod_ms=0.01,
+            evaluated=1,
+        )
+        for shape in nv_linear_stages.GEMV.shapes
+    )
+    nv_built = nv_linear_stages.build_nvidia_gemv_rules(
+        engine.StageReport("trellis_linear.gemv (cuda:sm120)", nv_results, 0.0, 0.0, 0.0)
+    )
+    nv_rebuilt = engine.replace(sm120, gemv=engine.replace(sm120.gemv, rules=nv_built))
+    nv_tuning.validate_tuning(nv_rebuilt, arch="sm120")
+    for res in nv_results:
+        assert nv_linear_stages._match_nv_gemv_prod(nv_rebuilt, res.shape) == res.winner

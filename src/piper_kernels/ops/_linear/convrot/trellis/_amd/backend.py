@@ -14,6 +14,8 @@ from piper_kernels.ops._linear._splitk import INT8_MIN_SPLITK_WEIGHT_BYTES, sele
 from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_bytes_bounds
 
 from ..contracts import (
+    TRELLIS_GEMV_MAX_SPLITK_ROWS,
+    TRELLIS_SPLITK_MIN_WEIGHT_BYTES,
     CompileCandidate,
     KernelPlan,
     LinearPlanInputs,
@@ -21,15 +23,14 @@ from ..contracts import (
     PreparedLinearPlan,
     UnpreparedLaunchFn,
     default_w8a8_scratch_budget,
-    select_generic_split_k,
 )
 from .launch import (
-    AmdFusedRotQuantLaunch,
     AmdGemmLaunch,
+    AmdGemvFusedLaunch,
     AmdGemvLaunch,
-    AmdMultiWarpLaunch,
-    AmdMultiWarpLdsLaunch,
-    AmdMultiWarpSplitkLaunch,
+    AmdGemvLdsLaunch,
+    AmdGemvMultiWarpLaunch,
+    AmdGemvSplitkLaunch,
     compile_gemm,
     compile_gemv,
     compile_gemv_fused,
@@ -46,113 +47,49 @@ from .launch import (
     launch_gemv_multiwarp_splitk,
 )
 from .tuning import (
+    GEMV_FUSED_IN_FEATURES,
+    GEMV_FUSED_MAX_OUT_FEATURES,
+    GEMV_FUSED_MAX_ROWS,
     AmdArchTuning,
+    AmdGemvLdsConfig,
+    AmdGemvSplitkConfig,
+    AmdGemvWaveConfig,
+    clamp_lds_warps,
+    gemv_block_m,
     match_gemm_tile,
+    match_gemv_config,
+    match_gemv_fused_config,
     match_gemv_max_rows,
     resolve_arch_tuning,
+    resolve_splitk_warps,
 )
 
-# Fixed RDNA4 kernel ABI and wave-slot geometry constraints (not per-SKU tuning knobs).
-_MULTIWARP_MAX_ROWS = 4
-_MULTIWARP_MAX_OUT_FEATURES = 16384
-_WAVES_PER_WGP = 64
-_MULTIWARP_SPLITK_MAX_ROWS_PER_WGP = 16
-_MULTIWARP_SPLITK_BPW = (2, 3, 4)
-_MULTIWARP_SPLITK_WARPS = (2, 4, 8, 16)
-_MULTIWARP_LDS_BPR = (4, 8, 12, 16, 24, 32)
-_FUSED_ROTQUANT_MAX_ROWS = 4
-_FUSED_ROTQUANT_IN_FEATURES = (1024, 2048, 4096)
-_FUSED_ROTQUANT_MAX_OUT_FEATURES = 16384
+# Single-warp wave32 GEMV Split-K occupancy target (4 x 64 wave-slots/WGP; capped by rule).
+_WAVE_GEMV_SPLITK_CTA_MULT = 256
+_WAVE_GEMV_MAX_PART_BYTES = 32 * 1024 * 1024
 
 
-def _select_multiwarp_splitk_warps(out_features: int, blocks_per_row: int, num_sms: int) -> int:
-    if out_features > _MULTIWARP_SPLITK_MAX_ROWS_PER_WGP * num_sms:
-        return 0
-    target_waves = _WAVES_PER_WGP * num_sms
-    chosen_wk = 0
-    for wk in _MULTIWARP_SPLITK_WARPS:
-        if blocks_per_row % wk == 0 and (blocks_per_row // wk) in _MULTIWARP_SPLITK_BPW:
-            chosen_wk = wk
-            if out_features * wk >= target_waves:
-                break
-    return chosen_wk
-
-
-def _select_multiwarp_launch(
-    inp: LinearPlanInputs,
-    *,
-    is_multi: bool,
-) -> AmdMultiWarpLaunch | None:
-    if (
-        inp.num_sms <= 0
-        or not 1 <= inp.rows <= _MULTIWARP_MAX_ROWS
-        or not 1 <= inp.out_features <= _MULTIWARP_MAX_OUT_FEATURES
-        or inp.block_size != 256
-        or inp.in_features <= 0
-        or inp.in_features % inp.block_size != 0
-        or inp.rows * (inp.in_features // 4) >= 2**31
-        or inp.rows * inp.out_features >= 2**31
-        or (
-            inp.stream_bytes is not None
-            and (
-                inp.stream_bytes < 8
-                or inp.stream_bytes % 4 != 0
-                or (inp.stream_bytes >> 2) >= 2**31
-            )
-        )
-    ):
-        return None
-
-    blocks_per_row = inp.in_features // inp.block_size
-    block_m = 1 if inp.rows == 1 else (2 if inp.rows == 2 else 4)
-
-    splitk_wk = (
-        0
-        if is_multi
-        else _select_multiwarp_splitk_warps(inp.out_features, blocks_per_row, inp.num_sms)
-    )
-    if splitk_wk > 0:
-        return AmdMultiWarpSplitkLaunch(
-            block_m=block_m,
-            num_warps=splitk_wk,
-            bpw_k=blocks_per_row // splitk_wk,
-        )
-
-    if blocks_per_row not in _MULTIWARP_LDS_BPR or (blocks_per_row > 16 and block_m > 1):
-        return None
-
-    num_warps = 4 if blocks_per_row == 4 else 8
-    use_rpw2 = (
-        block_m == 1
-        and blocks_per_row >= 8
-        and (
-            (
-                (blocks_per_row >= 16 and inp.out_features >= 128 * inp.num_sms)
-                or inp.out_features >= 256 * inp.num_sms
-            )
-            if is_multi
-            else (
-                inp.out_features >= 128 * inp.num_sms
-                or (blocks_per_row >= 24 and inp.out_features >= 64 * inp.num_sms)
-            )
-        )
-    )
-    return AmdMultiWarpLdsLaunch(
-        block_m=block_m,
-        num_warps=num_warps,
-        rows_per_warp=2 if use_rpw2 else 1,
-    )
-
-
-def _multiwarp_aligned(inp: LinearPlanInputs, spec: AmdMultiWarpLaunch) -> bool:
-    need_bscale_u32 = isinstance(spec, AmdMultiWarpLdsLaunch) or spec.bpw_k == 4
+def _multiwarp_base_aligned(inp: LinearPlanInputs) -> bool:
     return (
         inp.x_ptr_align >= 8
         and inp.bs_ptr_align >= 8
         and inp.bs_len_align >= 8
         and (inp.min_stream_bytes is None or inp.min_stream_bytes >= 8)
-        and (not need_bscale_u32 or inp.bscale_ptr_align >= 4)
     )
+
+
+def _multiwarp_bscale_aligned(inp: LinearPlanInputs, spec: AmdGemvMultiWarpLaunch) -> bool:
+    need_bscale_u32 = isinstance(spec, AmdGemvLdsLaunch) or spec.bpw_k == 4
+    return not need_bscale_u32 or inp.bscale_ptr_align >= 4
+
+
+def _gemv_aligned(inp: LinearPlanInputs, *, is_multi: bool) -> bool:
+    x_align = 8 if inp.block_size == 256 else 4
+    if inp.x_ptr_align < x_align or inp.bs_ptr_align < 4:
+        return False
+    if inp.min_stream_bytes is not None and inp.min_stream_bytes < 4:
+        return False
+    return is_multi or inp.bs_len_align >= 4
 
 
 def _resolve_gemv_grid_n(
@@ -169,10 +106,8 @@ def _resolve_gemv_grid_n(
     return dodge_rdna4_wave_cliff(out_features, 1, pad_ctas=gv.wave_grid_pad_offset)
 
 
-def _select_gemv_launch(
-    arch: AmdArchTuning,
-    inp: LinearPlanInputs,
-) -> AmdGemvLaunch | None:
+def _gemv_common_valid(arch: AmdArchTuning, inp: LinearPlanInputs) -> tuple[int, int] | None:
+    """Validate shared AMD prepared GEMV bounds; return ``(blocks_per_row, weight_bytes)``."""
     max_rows = match_gemv_max_rows(
         arch,
         out_features=inp.out_features,
@@ -199,17 +134,40 @@ def _select_gemv_launch(
         weight_bytes = inp.out_features * blocks_per_row * (inp.block_size // 2)
         if weight_bytes < 4 or (weight_bytes >> 2) >= 2**31:
             return None
+    return blocks_per_row, weight_bytes
 
-    block_m = 1 if inp.rows == 1 else (2 if inp.rows == 2 else (4 if inp.rows <= 4 else 8))
-    split_k = select_generic_split_k(
-        inp.num_sms,
-        inp.rows,
-        inp.out_features,
-        blocks_per_row,
-        weight_bytes,
-        block_m,
-        block_n=1,
+
+def _build_wave_launch(
+    arch: AmdArchTuning,
+    inp: LinearPlanInputs,
+    cfg: AmdGemvWaveConfig,
+    *,
+    blocks_per_row: int,
+    weight_bytes: int,
+    allow_splitk: bool,
+) -> AmdGemvLaunch:
+    block_m = gemv_block_m(inp.rows)
+    max_sk_safe = min(
+        cfg.max_split_k,
+        max(1, _WAVE_GEMV_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4)),
+        max(1, (2**31 - 1) // max(1, inp.rows * inp.out_features)),
     )
+    if not allow_splitk or inp.rows > TRELLIS_GEMV_MAX_SPLITK_ROWS or max_sk_safe <= 1:
+        split_k = 1
+    else:
+        output_tiles = inp.out_features * ((inp.rows + block_m - 1) // block_m)
+        split_k = select_split_k(
+            inp.num_sms,
+            output_tiles=output_tiles,
+            k_tiles=blocks_per_row,
+            weight_bytes=weight_bytes,
+            min_weight_bytes=TRELLIS_SPLITK_MIN_WEIGHT_BYTES,
+            max_split_k=max_sk_safe,
+            cta_multiplier=_WAVE_GEMV_SPLITK_CTA_MULT,
+            min_k_tiles=4,
+            min_tiles_per_split=2,
+            round_up=False,
+        )
     grid_n = _resolve_gemv_grid_n(
         arch, inp.out_features, block_m=block_m, num_warps=1, is_splitk=split_k > 1
     )
@@ -217,31 +175,89 @@ def _select_gemv_launch(
         block_m=block_m,
         grid_n=grid_n,
         split_k=split_k,
-        unroll_k=arch.gemv.unroll_k,
+        unroll_k=cfg.unroll_k,
     )
 
 
-def _gemv_aligned(inp: LinearPlanInputs, *, is_multi: bool) -> bool:
-    x_align = 8 if inp.block_size == 256 else 4
-    if inp.x_ptr_align < x_align or inp.bs_ptr_align < 4:
-        return False
-    if inp.min_stream_bytes is not None and inp.min_stream_bytes < 4:
-        return False
-    return is_multi or inp.bs_len_align >= 4
+def _resolve_gemv_spec(
+    arch: AmdArchTuning,
+    inp: LinearPlanInputs,
+    bounds: tuple[int, int],
+    *,
+    is_multi: bool,
+    allow_multiwarp: bool,
+) -> AmdGemvMultiWarpLaunch | AmdGemvLaunch:
+    """Resolve AMD prepared GEMV launch spec mechanically from pre-validated ``bounds``."""
+    blocks_per_row, weight_bytes = bounds
+    allow_mw = allow_multiwarp and (inp.stream_bytes is None or inp.stream_bytes >= 8)
+    cfg = match_gemv_config(
+        arch,
+        block_size=inp.block_size,
+        rows=inp.rows,
+        out_features=inp.out_features,
+        in_features=inp.in_features,
+        num_sms=inp.num_sms,
+        allow_splitk=allow_mw and not is_multi,
+        allow_lds=allow_mw,
+    )
+    if isinstance(cfg, AmdGemvSplitkConfig):
+        wk = resolve_splitk_warps(blocks_per_row, cfg.warps_k)
+        return AmdGemvSplitkLaunch(
+            block_m=gemv_block_m(inp.rows),
+            num_warps=wk,
+            bpw_k=blocks_per_row // wk,
+        )
+    if isinstance(cfg, AmdGemvLdsConfig):
+        return AmdGemvLdsLaunch(
+            block_m=gemv_block_m(inp.rows),
+            num_warps=clamp_lds_warps(blocks_per_row, cfg.num_warps),
+            rows_per_warp=cfg.rows_per_warp,
+        )
+    return _build_wave_launch(
+        arch,
+        inp,
+        cfg,
+        blocks_per_row=blocks_per_row,
+        weight_bytes=weight_bytes,
+        allow_splitk=not is_multi,
+    )
 
 
-def _select_fused_rotquant_launch(
+def _select_gemv_launch(
+    arch: AmdArchTuning,
+    inp: LinearPlanInputs,
+    *,
+    is_multi: bool,
+) -> AmdGemvMultiWarpLaunch | AmdGemvLaunch | None:
+    """Validate bounds once and resolve an alignment-legal AMD prepared GEMV launch spec."""
+    bounds = _gemv_common_valid(arch, inp)
+    if bounds is None:
+        return None
+    spec = _resolve_gemv_spec(
+        arch, inp, bounds, is_multi=is_multi, allow_multiwarp=_multiwarp_base_aligned(inp)
+    )
+    if isinstance(spec, (AmdGemvSplitkLaunch, AmdGemvLdsLaunch)):
+        if _multiwarp_bscale_aligned(inp, spec):
+            return spec
+        spec = _resolve_gemv_spec(arch, inp, bounds, is_multi=is_multi, allow_multiwarp=False)
+    return (
+        spec if isinstance(spec, AmdGemvLaunch) and _gemv_aligned(inp, is_multi=is_multi) else None
+    )
+
+
+def _select_gemv_fused_launch(
+    arch: AmdArchTuning,
     inp: LinearPlanInputs,
     *,
     group_size: int,
-) -> AmdFusedRotQuantLaunch | None:
+) -> AmdGemvFusedLaunch | None:
     if (
         inp.num_sms <= 0
-        or not 1 <= inp.rows <= _FUSED_ROTQUANT_MAX_ROWS
-        or not 1 <= inp.out_features <= _FUSED_ROTQUANT_MAX_OUT_FEATURES
+        or not 1 <= inp.rows <= GEMV_FUSED_MAX_ROWS
+        or not 1 <= inp.out_features <= GEMV_FUSED_MAX_OUT_FEATURES
         or inp.block_size != 256
         or group_size != 256
-        or inp.in_features not in _FUSED_ROTQUANT_IN_FEATURES
+        or inp.in_features not in GEMV_FUSED_IN_FEATURES
         or inp.rows * inp.in_features >= 2**31
         or inp.rows * inp.out_features >= 2**31
     ):
@@ -251,28 +267,20 @@ def _select_fused_rotquant_launch(
     ):
         return None
 
-    block_m = 1 if inp.rows == 1 else (2 if inp.rows == 2 else 4)
-    num_wgps = max(1, inp.num_sms // 2)
-    num_warps = (
-        16 if (inp.in_features == 1024 or (inp.in_features == 4096 and block_m == 1)) else 32
+    cfg = match_gemv_fused_config(
+        arch,
+        in_features=inp.in_features,
+        rows=inp.rows,
+        out_features=inp.out_features,
+        num_sms=inp.num_sms,
     )
-    if inp.in_features == 4096 and block_m == 1:
-        rows_per_warp = 1
-    else:
-        target_ctas = (
-            num_wgps
-            if (inp.in_features == 4096 and inp.out_features <= 2 * num_warps * num_wgps)
-            else 2 * num_wgps
-        )
-        rows_per_warp = max(
-            1, (inp.out_features + num_warps * target_ctas - 1) // (num_warps * target_ctas)
-        )
-    ctas = (inp.out_features + num_warps * rows_per_warp - 1) // (num_warps * rows_per_warp)
-    return AmdFusedRotQuantLaunch(
-        block_m=block_m,
-        num_warps=num_warps,
-        rows_per_warp=rows_per_warp,
-        grid_n=dodge_rdna4_wave_cliff(ctas, num_warps),
+    cta_n = cfg.num_warps * cfg.rows_per_warp
+    ctas = (inp.out_features + cta_n - 1) // cta_n
+    return AmdGemvFusedLaunch(
+        block_m=gemv_block_m(inp.rows),
+        num_warps=cfg.num_warps,
+        rows_per_warp=cfg.rows_per_warp,
+        grid_n=dodge_rdna4_wave_cliff(ctas, cfg.num_warps),
     )
 
 
@@ -391,9 +399,10 @@ class AmdBackend:
         return self._arch if self._arch is not None else resolve_arch_tuning(inp.target)
 
     def plan_unprepared(self, inp: LinearPlanInputs) -> KernelPlan[UnpreparedLaunchFn] | None:
-        if self._resolve_arch(inp) is None:
+        arch = self._resolve_arch(inp)
+        if arch is None:
             return None
-        spec = _select_fused_rotquant_launch(inp, group_size=inp.group_size)
+        spec = _select_gemv_fused_launch(arch, inp, group_size=inp.group_size)
         if (
             spec is None
             or inp.bs_ptr_align < 8
@@ -409,19 +418,22 @@ class AmdBackend:
         if arch is None:
             return PreparedLinearPlan(kernel=None, scratch_budget=budget)
 
-        mw = _select_multiwarp_launch(inp, is_multi=False)
-        if mw is not None and _multiwarp_aligned(inp, mw):
-            fn = (
-                partial(launch_gemv_multiwarp_splitk, spec=mw)
-                if isinstance(mw, AmdMultiWarpSplitkLaunch)
-                else partial(launch_gemv_multiwarp_lds, spec=mw)
-            )
-            return PreparedLinearPlan(KernelPlan("gemv_multiwarp", fn, mw), budget)
-
-        gemv = _select_gemv_launch(arch, inp)
-        if gemv is not None and _gemv_aligned(inp, is_multi=False):
+        spec = _select_gemv_launch(arch, inp, is_multi=False)
+        if isinstance(spec, AmdGemvSplitkLaunch):
             return PreparedLinearPlan(
-                KernelPlan("gemv", partial(launch_gemv, spec=gemv), gemv),
+                KernelPlan(
+                    "gemv_multiwarp", partial(launch_gemv_multiwarp_splitk, spec=spec), spec
+                ),
+                budget,
+            )
+        if isinstance(spec, AmdGemvLdsLaunch):
+            return PreparedLinearPlan(
+                KernelPlan("gemv_multiwarp", partial(launch_gemv_multiwarp_lds, spec=spec), spec),
+                budget,
+            )
+        if isinstance(spec, AmdGemvLaunch):
+            return PreparedLinearPlan(
+                KernelPlan("gemv", partial(launch_gemv, spec=spec), spec),
                 budget,
             )
 
@@ -444,13 +456,11 @@ class AmdBackend:
         if arch is None or inp.block_size <= 0:
             return None
 
-        mw = _select_multiwarp_launch(inp, is_multi=True)
-        if isinstance(mw, AmdMultiWarpLdsLaunch) and _multiwarp_aligned(inp, mw):
-            return KernelPlan("gemv_multi_lds", partial(launch_gemv_multi_lds, spec=mw), mw)
-
-        gemv = _select_gemv_launch(arch, inp)
-        if gemv is not None and gemv.split_k == 1 and _gemv_aligned(inp, is_multi=True):
-            return KernelPlan("gemv_multi", partial(launch_gemv_multi, spec=gemv), gemv)
+        spec = _select_gemv_launch(arch, inp, is_multi=True)
+        if isinstance(spec, AmdGemvLdsLaunch):
+            return KernelPlan("gemv_multi_lds", partial(launch_gemv_multi_lds, spec=spec), spec)
+        if isinstance(spec, AmdGemvLaunch):
+            return KernelPlan("gemv_multi", partial(launch_gemv_multi, spec=spec), spec)
         return None
 
     def plan_compile_candidates(self, inp: LinearPlanInputs) -> tuple[CompileCandidate, ...]:
@@ -459,65 +469,77 @@ class AmdBackend:
             return ()
         blocks_per_row = inp.in_features // inp.block_size
         candidates: list[CompileCandidate] = []
+        bounds = _gemv_common_valid(arch, inp)
 
         if inp.num_projs > 1:
-            mw = _select_multiwarp_launch(inp, is_multi=True)
-            if isinstance(mw, AmdMultiWarpLdsLaunch):
-                candidates.append(
-                    CompileCandidate(
-                        "gemv_multi_lds",
-                        partial(
-                            compile_gemv_multi_lds,
-                            spec=mw,
-                            num_projs=inp.num_projs,
-                            blocks_per_row=blocks_per_row,
-                        ),
-                        mw,
+            if bounds is not None:
+                spec = _resolve_gemv_spec(arch, inp, bounds, is_multi=True, allow_multiwarp=True)
+                if isinstance(spec, AmdGemvLdsLaunch):
+                    candidates.append(
+                        CompileCandidate(
+                            "gemv_multi_lds",
+                            partial(
+                                compile_gemv_multi_lds,
+                                spec=spec,
+                                num_projs=inp.num_projs,
+                                blocks_per_row=blocks_per_row,
+                            ),
+                            spec,
+                        )
+                    )
+                wave = (
+                    spec
+                    if isinstance(spec, AmdGemvLaunch)
+                    else _resolve_gemv_spec(arch, inp, bounds, is_multi=True, allow_multiwarp=False)
+                )
+                if isinstance(wave, AmdGemvLaunch):
+                    candidates.append(
+                        CompileCandidate(
+                            "gemv_multi",
+                            partial(
+                                compile_gemv_multi,
+                                spec=wave,
+                                num_projs=inp.num_projs,
+                                block_size=inp.block_size,
+                                blocks_per_row=blocks_per_row,
+                            ),
+                            wave,
+                        )
+                    )
+            return tuple(candidates)
+
+        if bounds is not None:
+            spec = _resolve_gemv_spec(arch, inp, bounds, is_multi=False, allow_multiwarp=True)
+            if isinstance(spec, (AmdGemvSplitkLaunch, AmdGemvLdsLaunch)):
+                compile_mw = (
+                    partial(compile_gemv_multiwarp_splitk, spec=spec)
+                    if isinstance(spec, AmdGemvSplitkLaunch)
+                    else partial(
+                        compile_gemv_multiwarp_lds, spec=spec, blocks_per_row=blocks_per_row
                     )
                 )
-            gemv = _select_gemv_launch(arch, inp)
-            if gemv is not None and gemv.split_k == 1:
+                candidates.append(CompileCandidate("gemv_multiwarp", compile_mw, spec))
+            wave = (
+                spec
+                if isinstance(spec, AmdGemvLaunch)
+                else _resolve_gemv_spec(arch, inp, bounds, is_multi=False, allow_multiwarp=False)
+            )
+            if isinstance(wave, AmdGemvLaunch):
                 candidates.append(
                     CompileCandidate(
-                        "gemv_multi",
+                        "gemv",
                         partial(
-                            compile_gemv_multi,
-                            spec=gemv,
-                            num_projs=inp.num_projs,
+                            compile_gemv,
+                            spec=wave,
                             block_size=inp.block_size,
                             blocks_per_row=blocks_per_row,
                         ),
-                        gemv,
+                        wave,
+                        reduce_key="gemv_reduce" if wave.split_k > 1 else None,
                     )
                 )
-            return tuple(candidates)
 
-        mw = _select_multiwarp_launch(inp, is_multi=False)
-        if mw is not None:
-            compile_mw = (
-                partial(compile_gemv_multiwarp_splitk, spec=mw)
-                if isinstance(mw, AmdMultiWarpSplitkLaunch)
-                else partial(compile_gemv_multiwarp_lds, spec=mw, blocks_per_row=blocks_per_row)
-            )
-            candidates.append(CompileCandidate("gemv_multiwarp", compile_mw, mw))
-
-        gemv = _select_gemv_launch(arch, inp)
-        if gemv is not None:
-            candidates.append(
-                CompileCandidate(
-                    "gemv",
-                    partial(
-                        compile_gemv,
-                        spec=gemv,
-                        block_size=inp.block_size,
-                        blocks_per_row=blocks_per_row,
-                    ),
-                    gemv,
-                    reduce_key="gemv_reduce" if gemv.split_k > 1 else None,
-                )
-            )
-
-        rq = _select_fused_rotquant_launch(inp, group_size=inp.group_size or inp.block_size)
+        rq = _select_gemv_fused_launch(arch, inp, group_size=inp.group_size or inp.block_size)
         if rq is not None:
             candidates.append(
                 CompileCandidate(
@@ -551,12 +573,12 @@ BACKEND = make_backend()
 __all__ = [
     "BACKEND",
     "AmdBackend",
-    "AmdFusedRotQuantLaunch",
     "AmdGemmLaunch",
+    "AmdGemvFusedLaunch",
     "AmdGemvLaunch",
-    "AmdMultiWarpLaunch",
-    "AmdMultiWarpLdsLaunch",
-    "AmdMultiWarpSplitkLaunch",
+    "AmdGemvLdsLaunch",
+    "AmdGemvMultiWarpLaunch",
+    "AmdGemvSplitkLaunch",
     "LinearPlanInputs",
     "make_backend",
 ]
