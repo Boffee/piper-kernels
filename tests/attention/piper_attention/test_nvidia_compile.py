@@ -475,6 +475,7 @@ def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
         pytest.param(256, 3, 64, 1024, True, id="l2_1p_d256_k3"),
         pytest.param(256, 4, 64, 512, True, id="l2_1p_g1_d256_k4"),
         pytest.param(256, 4, 64, 4096, True, id="l2_1p_g4_d256_k4"),
+        pytest.param(256, 5, 64, 1024, True, id="l2_1p_small_d256_k5"),
         pytest.param(256, 5, 64, 4096, True, id="l2_1p_g4_d256_k5"),
         pytest.param(256, 6, 64, 1024, True, id="l2_1p_g1_d256_k6"),
     ],
@@ -497,7 +498,8 @@ def test_trellis_kv_nvidia_viterbi_small_n_tiers_zero_spills(
         total_pairs=total_pairs,
         num_sms=170,
     )
-    assert enc.pairs == 1
+    expected_pairs = 4 if (architecture == 120 and bpw == 5 and total_pairs == 4096) else 1
+    assert enc.pairs == expected_pairs
     compiled, spills = _compile_trellis_encoder_nvidia(
         architecture,
         head_dim=head_dim,
@@ -726,7 +728,7 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
     }
     tail_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
     arch = _trellis_nvidia_tuning.resolve_arch_tuning(acc_target)
-    for m_real in (8, 64, 256):
+    for m_real in (8, 64, 128, 256):
         tail = _trellis_nvidia_tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
         for sparse_tail, sparse_pq in (
             (False, False),

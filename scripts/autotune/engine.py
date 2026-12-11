@@ -41,6 +41,7 @@ from ._io import (
 )
 from ._precompile import (
     PrecompilePool,
+    cuda_spill_stores,
     default_compile_workers,
     ephemeral_triton_cache,
     is_capturing,
@@ -94,6 +95,9 @@ def default_allclose(ref: torch.Tensor, out: torch.Tensor) -> bool:
 
 
 def _compiled_spills(compiled: object) -> int:
+    cuda_spills = cuda_spill_stores(compiled)
+    if cuda_spills is not None:
+        return cuda_spills
     spills = int(getattr(getattr(compiled, "metadata", None), "global_scratch_size", 0) or 0)
     spills += int(getattr(compiled, "n_spills", 0) or 0)
     amdgcn = getattr(compiled, "asm", {}).get("amdgcn", "")

@@ -9,24 +9,29 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import io
+import json
 import multiprocessing
 import os
 import pickle
+import re
 import shutil
 import sys
 import tempfile
+import uuid
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
 import triton
 from triton import knobs
+from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
-from triton.compiler.compiler import get_cache_invalidating_env_vars, get_cache_key
+from triton.compiler.compiler import get_cache_invalidating_env_vars, get_cache_key, make_backend
 from triton.experimental.gluon._runtime import GluonASTSource, GluonJITFunction
 from triton.runtime.cache import get_cache_manager
 from triton.runtime.errors import OutOfResources
@@ -34,6 +39,8 @@ from triton.runtime.jit import JITFunction
 
 _CAPTURING: ContextVar[bool] = ContextVar("autotune_precompile_capturing", default=False)
 _MIN_SHM_FREE_BYTES = 4 * 1024**3
+_PTXAS_SPILL_SIDECAR = "ptxas_spill_stores.json"
+_PTXAS_SPILL_PATTERN = re.compile(r"(\d+) bytes spill stores")
 
 
 def _pick_tmp_cache_root() -> Path | None:
@@ -101,6 +108,100 @@ def _worker_init(cache_dir: str, extra_sys_path: tuple[str, ...], stage_hook: ob
         runtime_knobs.add_stages_inspection_hook = stage_hook
 
 
+def _sidecar_path(kernel_hash: str) -> Path | None:
+    cache_dir = knobs.cache.dir
+    return Path(cache_dir) / kernel_hash / _PTXAS_SPILL_SIDECAR if cache_dir else None
+
+
+def read_cuda_spill_stores(kernel_hash: str) -> int | None:
+    """Read cached ``ptxas -v`` spill-store bytes from the Triton cache sidecar if present."""
+    path = _sidecar_path(kernel_hash)
+    if path is None:
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("triton_version") != triton.__version__:
+        return None
+    val = payload.get("spill_store_bytes")
+    return val if (isinstance(val, int) and not isinstance(val, bool) and val >= 0) else None
+
+
+def _write_cuda_spill_stores(kernel_hash: str, spill_bytes: int) -> None:
+    path = _sidecar_path(kernel_hash)
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    try:
+        tmp_path.write_text(
+            json.dumps({"triton_version": triton.__version__, "spill_store_bytes": spill_bytes}),
+            encoding="utf-8",
+        )
+        tmp_path.replace(path)
+    except OSError:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+
+
+def _parse_ptxas_spill_stores(ptxas_log: str) -> int | None:
+    matches = _PTXAS_SPILL_PATTERN.findall(ptxas_log)
+    return max(int(m) for m in matches) if matches else None
+
+
+def _compile_cuda_with_spill_sidecar(
+    src: object,
+    target: object,
+    options: dict[str, Any],
+    *,
+    force: bool = False,
+) -> int | None:
+    """Compile one CUDA Triton/Gluon source, ensuring its ``ptxas_spill_stores.json`` sidecar."""
+    src_any: Any = src
+    target_any: Any = target
+    log = io.StringIO()
+    with knobs.compilation.scope(), knobs.nvidia.scope(), redirect_stdout(log):
+        if force:
+            knobs.compilation.always_compile = True
+        knobs.nvidia.dump_ptxas_log = True
+        compiled = triton.compile(src_any, target=target_any, options=options)
+    spills = _parse_ptxas_spill_stores(log.getvalue())
+    if spills is None and not force:
+        cached = read_cuda_spill_stores(compiled.hash)
+        if cached is not None:
+            return cached
+        return _compile_cuda_with_spill_sidecar(src_any, target_any, options, force=True)
+    if spills is not None:
+        _write_cuda_spill_stores(compiled.hash, spills)
+    return spills
+
+
+def cuda_spill_stores(compiled: object) -> int | None:
+    """Return real NVIDIA ``ptxas -v`` spill-store bytes for a CUDA ``CompiledKernel``."""
+    meta: Any = getattr(compiled, "metadata", None)
+    target = getattr(meta, "target", None)
+    if getattr(target, "backend", None) != "cuda":
+        return None
+    kernel_hash = getattr(compiled, "hash", None)
+    if isinstance(kernel_hash, str):
+        cached = read_cuda_spill_stores(kernel_hash)
+        if cached is not None:
+            return cached
+    src = getattr(compiled, "src", None)
+    if src is None or not isinstance(target, GPUTarget):
+        return None
+    meta_dict = meta._asdict()
+    default_opts: Any = make_backend(target).parse_options({})
+    valid_opt_names = {f.name for f in fields(default_opts)}
+    opts = {
+        k: tuple(meta_dict[k]) if isinstance(meta_dict[k], list) else meta_dict[k]
+        for k in valid_opt_names
+        if k in meta_dict
+    }
+    return _compile_cuda_with_spill_sidecar(src, target, opts, force=True)
+
+
 def _compile_one(job: CompileJob) -> bool:
     """Compile one Triton/Gluon specialization into the shared disk cache (CPU-only)."""
     try:
@@ -109,7 +210,10 @@ def _compile_one(job: CompileJob) -> bool:
             jit_fn = getattr(jit_fn, part)
         ast_cls = GluonASTSource if job.is_gluon else ASTSource
         src = ast_cls(jit_fn, job.signature, job.constexprs, job.attrs)
-        triton.compile(src, target=job.target, options=job.options)
+        if getattr(job.target, "backend", None) == "cuda":
+            _compile_cuda_with_spill_sidecar(src, job.target, job.options)
+        else:
+            triton.compile(src, target=job.target, options=job.options)
         return True
     except Exception:
         return False
@@ -212,7 +316,11 @@ class PrecompilePool:
             _, _, tgt, backend, _ = jit_any.device_caches[device]
             src = jit_any.ASTSource(jit_any, signature, constexprs, attrs)
             cache_hash, on_disk = _disk_cache_hash(src, backend, options, env_vars)
-            if on_disk or cache_hash in attempted or cache_hash in jobs:
+            cached = on_disk and (
+                getattr(tgt, "backend", None) != "cuda"
+                or read_cuda_spill_stores(cache_hash) is not None
+            )
+            if cached or cache_hash in attempted or cache_hash in jobs:
                 return None
 
             options_any: Any = options
@@ -281,7 +389,9 @@ class PrecompilePool:
 __all__ = [
     "CompileJob",
     "PrecompilePool",
+    "cuda_spill_stores",
     "default_compile_workers",
     "ephemeral_triton_cache",
     "is_capturing",
+    "read_cuda_spill_stores",
 ]

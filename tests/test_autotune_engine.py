@@ -12,10 +12,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import triton
 from triton import knobs
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from scripts.autotune import engine
+from scripts.autotune import _precompile, engine
 from scripts.autotune.trellis_kv import nvidia as nv_stages
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -320,6 +321,83 @@ def test_triton_spills_reports_cached_hits_and_rejects_unlaunched_probes(
 
     with pytest.raises(ValueError, match="at least one probe"):
         engine.triton_spills(fake, [])
+
+
+def test_cuda_ptxas_spill_sidecar_parsing_and_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify CUDA spill detection parses ptxas logs, validates sidecars, and overrides n_spills."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    assert _precompile._parse_ptxas_spill_stores("") is None
+    assert (
+        _precompile._parse_ptxas_spill_stores(
+            "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+        )
+        == 0
+    )
+    assert (
+        _precompile._parse_ptxas_spill_stores(
+            "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+            "128 bytes stack frame, 104 bytes spill stores, 96 bytes spill loads\n"
+        )
+        == 104
+    )
+
+    with knobs.cache.scope():
+        knobs.cache.dir = str(tmp_path)
+        assert _precompile.read_cuda_spill_stores("missing_hash") is None
+
+        # Valid sidecar (zero spills overrides false-positive n_spills=2).
+        _precompile._write_cuda_spill_stores("clean_hash", 0)
+        assert _precompile.read_cuda_spill_stores("clean_hash") == 0
+        # Valid sidecar (104B spills overrides false-negative n_spills=0).
+        _precompile._write_cuda_spill_stores("spill_hash", 104)
+        assert _precompile.read_cuda_spill_stores("spill_hash") == 104
+
+        # Corrupt / stale / invalid sidecars are ignored safely.
+        for bad_hash, content in (
+            ("corrupt_hash", "{not valid json"),
+            ("stale_ver", json.dumps({"triton_version": "0.0.0-old", "spill_store_bytes": 0})),
+            (
+                "bool_val",
+                json.dumps({"triton_version": triton.__version__, "spill_store_bytes": True}),
+            ),
+            (
+                "neg_val",
+                json.dumps({"triton_version": triton.__version__, "spill_store_bytes": -4}),
+            ),
+        ):
+            sidecar = tmp_path / bad_hash / _precompile._PTXAS_SPILL_SIDECAR
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
+            sidecar.write_text(content, encoding="utf-8")
+            assert _precompile.read_cuda_spill_stores(bad_hash) is None
+
+        cuda_target = SimpleNamespace(backend="cuda")
+        clean_cuda = SimpleNamespace(
+            hash="clean_hash",
+            metadata=SimpleNamespace(target=cuda_target, global_scratch_size=0),
+            n_spills=2,
+            src=None,
+            asm={},
+        )
+        spilling_cuda = SimpleNamespace(
+            hash="spill_hash",
+            metadata=SimpleNamespace(target=cuda_target, global_scratch_size=0),
+            n_spills=0,
+            src=None,
+            asm={},
+        )
+
+        class _FakeCudaKernel:
+            __name__ = "fake_cuda"
+
+            def run(self, obj: object) -> object:
+                return obj
+
+        fake = _FakeCudaKernel()
+        assert engine.triton_spills(fake, lambda: fake.run(clean_cuda)) == 0
+        assert engine.triton_spills(fake, lambda: fake.run(spilling_cuda)) == 104
 
 
 def test_tune_stage_tracks_rejections_clones_refs_and_memoizes_spills(
