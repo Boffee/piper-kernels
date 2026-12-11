@@ -57,6 +57,7 @@ class StageDefinition[ShapeT, CfgT]:
     rules_field: str | None = None
     build_rules: RulesBuilder | None = None
     validate_candidate: Callable[[AcceleratorTarget, ShapeT, CfgT], None] | None = None
+    coarse_anchor_only: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.space, tuple) or not self.space:
