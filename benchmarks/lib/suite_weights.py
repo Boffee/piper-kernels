@@ -62,9 +62,9 @@ def _support(
     if device.type != "cuda" or not torch.cuda.is_available():
         return "native implementation requires a supported CUDA or ROCm accelerator"
     if convolution:
-        from piper_kernels.ops._conv3d.convrot.int8 import _policy
+        from piper_kernels.ops._conv3d.convrot.int8 import dispatch
 
-        supported = _policy.supports_target(AcceleratorTarget.from_device(device))
+        supported = dispatch.supports_target(AcceleratorTarget.from_device(device))
     else:
         from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 

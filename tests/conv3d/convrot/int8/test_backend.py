@@ -1,7 +1,8 @@
-"""Convolution dispatch and unified target launch policy contracts."""
+"""Convolution dispatch and unified target execution-plan contracts."""
 
 import math
 import sys
+from dataclasses import replace
 from functools import partial
 
 import pytest
@@ -11,20 +12,42 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._conv3d.convrot.int8 import (
-    _ops,
-    _policy,
+    contracts,
+    dispatch,
 )
+from piper_kernels.ops._conv3d.convrot.int8._amd import backend as amd_backend
+from piper_kernels.ops._conv3d.convrot.int8._amd import tuning as amd_tuning
+from piper_kernels.ops._conv3d.convrot.int8._nvidia import backend as nv_backend
+from piper_kernels.ops._conv3d.convrot.int8._nvidia import tuning as nv_tuning
 
-_plan = partial(
-    _policy.select_execution_plan,
-    channels=128,
-    outputs=128,
-    input_rows=1024,
-    output_rows=1024,
-    output_height=16,
-    weight_aligned=True,
-    group_norm=False,
-)
+
+def _plan(
+    target: AcceleratorTarget,
+    *,
+    channels: int = 128,
+    outputs: int = 128,
+    input_rows: int = 1024,
+    output_rows: int = 1024,
+    output_height: int = 16,
+    weight_aligned: bool = True,
+    group_norm: bool = False,
+    convolution_plan: contracts.ConvolutionPlan | None = None,
+) -> contracts.ConvolutionExecutionPlan:
+    return dispatch.select_execution_plan(
+        target,
+        contracts.Conv3dPlanInputs(
+            channels=channels,
+            outputs=outputs,
+            input_rows=input_rows,
+            output_rows=output_rows,
+            output_height=output_height,
+            weight_aligned=weight_aligned,
+            group_norm=group_norm,
+        ),
+        convolution_plan=convolution_plan,
+    )
+
+
 SM120 = partial(_plan, AcceleratorTarget("cuda", "sm120"))
 SM8X = partial(_plan, AcceleratorTarget("cuda", "sm89"))
 RDNA4 = partial(_plan, AcceleratorTarget("hip", "gfx1201"))
@@ -50,10 +73,10 @@ RDNA4 = partial(_plan, AcceleratorTarget("hip", "gfx1201"))
     ],
 )
 @pytest.mark.parametrize("platform", ["linux", "win32", "darwin"])
-def test_target_policy_selection(monkeypatch, target, supported, platform):
+def test_target_support_selection(monkeypatch, target, supported, platform):
     monkeypatch.setattr(sys, "platform", platform)
     expected = supported and not (target.is_amd_hip and platform not in ("linux", "win32"))
-    assert _policy.supports_target(target) is expected
+    assert dispatch.supports_target(target) is expected
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -73,61 +96,57 @@ def test_custom_op_rejects_cpu_and_unsupported_gpu(monkeypatch, fused):
     )
     args = (*base, torch.ones(64), torch.zeros(64), 8, 1e-6) if fused else base
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        _ops._conv3d_op(*args)
+        torch.ops.piper_kernels.convrot_int8_conv3d.default(*args)
 
     mock_cuda_target(monkeypatch, (7, 5))
     with FakeTensorMode():
         operand = torch.empty(0, device="cuda:0")
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        _ops._require_native_backend(operand)
+        dispatch.require_target(operand)
 
 
-def test_sm120_convolution_schedule_contracts():
+def test_sm120_convolution_plan_contracts():
     for channels in (64, 128, 256, 512, 1024, 2048):
         for outputs in (32, 64, 128, 256, 384, 512, 1024):
             for rows in (16, 128, 1280, 5040, 20160, 293760):
                 plan = SM120(channels=channels, outputs=outputs, output_rows=rows)
-                schedule = plan.convolution
-                assert (
-                    schedule == SM120(channels=128, outputs=outputs, output_rows=rows).convolution
-                )
+                conv = plan.convolution
+                assert conv == SM120(channels=128, outputs=outputs, output_rows=rows).convolution
                 assert not plan.lds_only_fences
                 assert plan.accumulator_seed == 0
-                for size in (schedule.block_m, schedule.block_n, schedule.block_k):
+                for size in (conv.block_m, conv.block_n, conv.block_k):
                     assert size > 0
                     assert size & (size - 1) == 0
-                assert schedule.block_m >= 16
-                assert schedule.block_n >= 16
-                assert 32 <= schedule.block_k <= 27 * channels
-                assert schedule.num_warps in (2, 4, 8)
-                assert schedule.num_stages >= 2
+                assert conv.block_m >= 16
+                assert conv.block_n >= 16
+                assert 32 <= conv.block_k <= 27 * channels
+                assert conv.num_warps in (2, 4, 8)
+                assert conv.num_stages >= 2
                 if outputs <= 64:
-                    assert schedule.block_n <= 64
+                    assert conv.block_n <= 64
                 if rows < 128:
-                    assert schedule.block_m <= 64
+                    assert conv.block_m <= 64
                 if plan.use_weight_descriptor:
-                    assert outputs % schedule.block_n == 0
+                    assert outputs % conv.block_n == 0
                     assert (27 * channels) % 16 == 0
 
 
-def test_nvidia_preparation_schedule_contracts():
+def test_nvidia_preparation_plan_contracts():
     for channels in (64, 128, 256, 512, 1024, 2048, 4096):
         for rows in (64, 1024, 5000, 200_000):
             for group_norm in (False, True):
-                schedule = SM120(
-                    channels=channels, input_rows=rows, group_norm=group_norm
-                ).preparation
+                prep = SM120(channels=channels, input_rows=rows, group_norm=group_norm).preparation
                 assert (
-                    schedule
+                    prep
                     == SM8X(channels=channels, input_rows=rows, group_norm=group_norm).preparation
                 )
-                assert schedule.block_m > 0
-                assert schedule.block_m & (schedule.block_m - 1) == 0
-                assert schedule.block_m * channels <= 32768
-                assert schedule.num_warps in (4, 8)
+                assert prep.block_m > 0
+                assert prep.block_m & (prep.block_m - 1) == 0
+                assert prep.block_m * channels <= 32768
+                assert prep.num_warps in (4, 8)
                 if channels <= 128:
                     wide = SM120(channels=1024, input_rows=rows, group_norm=group_norm).preparation
-                    assert schedule.block_m > wide.block_m
+                    assert prep.block_m > wide.block_m
 
 
 @pytest.mark.parametrize(
@@ -144,7 +163,7 @@ def test_nvidia_preparation_schedule_contracts():
         (64, 64, 256, True, False),
     ],
 )
-def test_nvidia_descriptor_policy(channels, outputs, height, aligned, expected):
+def test_nvidia_descriptor_tuning(channels, outputs, height, aligned, expected):
     assert (
         SM120(
             channels=channels, outputs=outputs, output_height=height, weight_aligned=aligned
@@ -157,13 +176,13 @@ def test_nvidia_descriptor_policy(channels, outputs, height, aligned, expected):
 
 
 @pytest.mark.parametrize("architecture", ["sm80", "sm86", "sm87", "sm89"])
-def test_nvidia_selects_sm8x_policy_for_the_family(architecture):
+def test_nvidia_selects_sm8x_tuning_for_the_family(architecture):
     assert _plan(AcceleratorTarget("cuda", architecture)) == SM8X()
 
 
 @pytest.mark.parametrize("target", [AcceleratorTarget("cuda", "sm90"), AcceleratorTarget("cpu")])
-def test_policy_rejects_unsupported_targets(target):
-    with pytest.raises(ValueError, match="no native policy"):
+def test_dispatch_rejects_unsupported_targets(target):
+    with pytest.raises(ValueError, match="no optimized tuning"):
         _plan(target)
 
 
@@ -180,8 +199,10 @@ def test_policy_rejects_unsupported_targets(target):
         (64, 7, 1_000_000, (32, 32, 128, 2, 3)),
     ],
 )
-def test_sm8x_convolution_policy_uses_measured_tiles(channels, outputs, rows, expected):
-    assert SM8X(channels=channels, outputs=outputs, output_rows=rows).convolution == expected
+def test_sm8x_convolution_tuning_uses_measured_tiles(channels, outputs, rows, expected):
+    assert SM8X(channels=channels, outputs=outputs, output_rows=rows).convolution == (
+        contracts.ConvolutionPlan(*expected)
+    )
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -189,7 +210,7 @@ def test_strided_execution_selects_preparation_from_input_rows(fused):
     # 200,000 input rows cross the large-input preparation regime; 3,150 output rows do not.
     activation = torch.empty(1, 256, 1, 1, 1).expand(1, 256, 1, 400, 500)
     weight = torch.empty(256, 3, 3, 3, 256, dtype=torch.int8)
-    plan = _policy.default_execution_plan(
+    plan = dispatch.default_execution_plan(
         activation,
         weight,
         (1, 8, 8),
@@ -217,7 +238,7 @@ def test_tuning_tile_recomputes_descriptor_eligibility(architecture, aligned, bl
     storage = torch.empty(192 * 27 * 128 + 1, dtype=torch.int8)
     weight = (storage[:-1] if aligned else storage[1:]).view(192, 3, 3, 3, 128)
     select = partial(
-        _policy.default_execution_plan,
+        dispatch.default_execution_plan,
         activation,
         weight,
         (1, 1, 1),
@@ -226,8 +247,8 @@ def test_tuning_tile_recomputes_descriptor_eligibility(architecture, aligned, bl
         padding=(1, 1, 1, 1, 2, 0),
     )
     production = select()
-    tile = _policy.ConvolutionSchedule(64, block_n, 128, 4, 3)
-    candidate = select(convolution_schedule=tile)
+    tile = contracts.ConvolutionPlan(64, block_n, 128, 4, 3)
+    candidate = select(convolution_plan=tile)
     assert candidate.convolution == tile
     assert candidate.preparation == production.preparation
     assert not production.use_weight_descriptor
@@ -236,83 +257,80 @@ def test_tuning_tile_recomputes_descriptor_eligibility(architecture, aligned, bl
     )
 
 
-def test_amd_policy_rejects_unsupported_platform(monkeypatch):
+def test_amd_tuning_rejects_unsupported_platform(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
-    assert not _policy.supports_target(AcceleratorTarget("hip", "gfx1201"))
+    assert not dispatch.supports_target(AcceleratorTarget("hip", "gfx1201"))
 
 
 @pytest.mark.parametrize("channels", [64, 128, 256, 512, 1024, 2048, 4096])
 def test_amd_preparation_bounds_rotation_tile_and_never_uses_descriptors(channels):
     for fused in (False, True):
-        schedule = RDNA4(channels=channels, input_rows=32768, group_norm=fused).preparation
-        assert schedule.block_m * channels <= 4096
-        assert schedule.block_m > 0
-        assert schedule == RDNA4(channels=channels, input_rows=16, group_norm=fused).preparation
+        prep = RDNA4(channels=channels, input_rows=32768, group_norm=fused).preparation
+        assert prep.block_m * channels <= 4096
+        assert prep.block_m > 0
+        assert prep == RDNA4(channels=channels, input_rows=16, group_norm=fused).preparation
     assert not RDNA4(channels=channels, outputs=256, output_height=256).use_weight_descriptor
 
 
-def test_amd_convolution_schedule_contracts():
+def test_amd_convolution_plan_contracts():
     for channels in (64, 128, 256, 512, 1024):
         for outputs in (32, 64, 128, 256, 384, 512, 1024, 16384):
             for rows in (18, 64, 192, 1024, 3072, 8192, 40960):
                 plan = RDNA4(channels=channels, outputs=outputs, output_rows=rows)
-                schedule = plan.convolution
+                conv = plan.convolution
                 assert plan.lds_only_fences
                 assert not plan.use_weight_descriptor
-                assert schedule.num_stages == 2
-                assert schedule.num_warps in (4, 8)
-                if schedule.block_n == 256:
+                assert conv.num_stages == 2
+                assert conv.num_warps in (4, 8)
+                if conv.block_n == 256:
                     assert outputs % 256 == 0
-                if schedule.block_m == 128:
-                    assert (
-                        math.ceil(rows / schedule.block_m) * math.ceil(outputs / schedule.block_n)
-                        >= 64
-                    )
+                if conv.block_m == 128:
+                    assert math.ceil(rows / conv.block_m) * math.ceil(outputs / conv.block_n) >= 64
                 if rows < 128:
-                    assert schedule.block_m <= 64
+                    assert conv.block_m <= 64
                 if outputs < 64 or rows < 64:
-                    assert schedule.block_n == 64
+                    assert conv.block_n == 64
 
 
 def test_convolution_accumulator_seed_contracts():
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     gfx1200 = AcceleratorTarget("hip", "gfx1200")
-    tile_64 = _policy.ConvolutionSchedule(64, 64, 64, 4, 2)
-    wide_tile = _policy.ConvolutionSchedule(128, 256, 64, 8, 2)
-    # 64-tile minimum and 4096-element reduction minimum checked with explicit schedules.
+    tile_64 = contracts.ConvolutionPlan(64, 64, 64, 4, 2)
+    wide_tile = contracts.ConvolutionPlan(128, 256, 64, 8, 2)
+    # 64-tile minimum and 4096-element reduction minimum checked with explicit plans.
     assert (
         _plan(
-            gfx1201, channels=256, outputs=64, output_rows=4032, convolution_schedule=tile_64
+            gfx1201, channels=256, outputs=64, output_rows=4032, convolution_plan=tile_64
         ).accumulator_seed
         == 0
     )
     assert (
         _plan(
-            gfx1201, channels=256, outputs=64, output_rows=4096, convolution_schedule=tile_64
+            gfx1201, channels=256, outputs=64, output_rows=4096, convolution_plan=tile_64
         ).accumulator_seed
         == 0x155555
     )
     assert (
         _plan(
-            gfx1201, channels=256, outputs=256, output_rows=4096, convolution_schedule=wide_tile
+            gfx1201, channels=256, outputs=256, output_rows=4096, convolution_plan=wide_tile
         ).accumulator_seed
         == 0
     )
     assert (
         _plan(
-            gfx1201, channels=256, outputs=256, output_rows=8192, convolution_schedule=wide_tile
+            gfx1201, channels=256, outputs=256, output_rows=8192, convolution_plan=wide_tile
         ).accumulator_seed
         == 0x155555
     )
     assert (
         _plan(
-            gfx1201, channels=128, outputs=256, output_rows=8192, convolution_schedule=wide_tile
+            gfx1201, channels=128, outputs=256, output_rows=8192, convolution_plan=wide_tile
         ).accumulator_seed
         == 0
     )
     assert (
         _plan(
-            gfx1201, channels=152, outputs=256, output_rows=8192, convolution_schedule=wide_tile
+            gfx1201, channels=152, outputs=256, output_rows=8192, convolution_plan=wide_tile
         ).accumulator_seed
         == 0x155555
     )
@@ -320,19 +338,84 @@ def test_convolution_accumulator_seed_contracts():
     assert _plan(gfx1200, channels=256, outputs=256, output_rows=8192).accumulator_seed == 0
     assert (
         _plan(
-            gfx1200, channels=256, outputs=256, output_rows=8192, convolution_schedule=wide_tile
+            gfx1200, channels=256, outputs=256, output_rows=8192, convolution_plan=wide_tile
         ).accumulator_seed
         == 0
     )
     assert (
         SM120(
-            channels=256, outputs=256, output_rows=8192, convolution_schedule=wide_tile
+            channels=256, outputs=256, output_rows=8192, convolution_plan=wide_tile
         ).accumulator_seed
         == 0
     )
     assert (
         SM8X(
-            channels=256, outputs=256, output_rows=8192, convolution_schedule=wide_tile
+            channels=256, outputs=256, output_rows=8192, convolution_plan=wide_tile
         ).accumulator_seed
         == 0
     )
+
+
+def test_make_backend_execution_plan_overrides():
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    custom_nv = replace(
+        nv_tuning.ARCH_TUNINGS["sm120"],
+        preparation=nv_tuning.NvidiaPreparationTuning(
+            rules=(
+                nv_tuning.NvidiaPreparationRule(
+                    cfg=nv_tuning.NvidiaPreparationConfig(block_m=8, num_warps=4)
+                ),
+            )
+        ),
+        convolution=replace(
+            nv_tuning.ARCH_TUNINGS["sm120"].convolution,
+            rules=(
+                nv_tuning.NvidiaConvolutionRule(
+                    cfg=nv_tuning.NvidiaConvolutionConfig(64, 64, 64, 4, 2)
+                ),
+            ),
+        ),
+    )
+    nv_plan = nv_backend.make_backend(custom_nv).select_execution_plan(
+        sm120,
+        contracts.Conv3dPlanInputs(
+            channels=128,
+            outputs=256,
+            input_rows=1024,
+            output_rows=1024,
+            output_height=16,
+            weight_aligned=True,
+            group_norm=False,
+        ),
+    )
+    assert nv_plan.preparation == contracts.PreparationPlan(8, 4)
+    assert nv_plan.convolution == contracts.ConvolutionPlan(64, 64, 64, 4, 2)
+    assert nv_plan.use_weight_descriptor is True
+
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    custom_amd = replace(
+        amd_tuning.ARCH_TUNINGS["gfx1201"],
+        convolution=replace(
+            amd_tuning.ARCH_TUNINGS["gfx1201"].convolution,
+            use_int8_accumulator_seed=False,
+            rules=(
+                amd_tuning.AmdConvolutionRule(
+                    cfg=amd_tuning.AmdConvolutionConfig(64, 64, 64, 4, 2)
+                ),
+            ),
+        ),
+    )
+    amd_plan = amd_backend.make_backend(custom_amd).select_execution_plan(
+        gfx1201,
+        contracts.Conv3dPlanInputs(
+            channels=256,
+            outputs=256,
+            input_rows=8192,
+            output_rows=8192,
+            output_height=32,
+            weight_aligned=True,
+            group_norm=False,
+        ),
+    )
+    assert amd_plan.accumulator_seed == 0
+    assert amd_plan.convolution == contracts.ConvolutionPlan(64, 64, 64, 4, 2)

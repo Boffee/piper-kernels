@@ -353,7 +353,7 @@ Temporal borders always zero-pad; spatial borders use `spatial_padding_mode`
 under autocast and returns FP16 on supported GPUs; dense `torch.Tensor` weights
 run standard PyTorch ops with autograd. Both `F.conv3d` and
 `piper_kernels.ops.conv3d` work under `torch.compile` directly. See the
-[Conv3D implementation](../src/piper_kernels/ops/_conv3d/convrot/int8/triton.py).
+[Conv3D implementation](../src/piper_kernels/ops/_conv3d/convrot/int8/kernels.py).
 The sections below (updates, trellis, sharding) cover 2-D weights only.
 
 ## Compile a model

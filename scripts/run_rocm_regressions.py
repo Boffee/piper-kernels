@@ -61,7 +61,7 @@ def _check_environment() -> None:
     )
     from piper_kernels.attention._piper import _backend as dense  # noqa: PLC0415
     from piper_kernels.attention._sparse_piper import _backend as attention  # noqa: PLC0415
-    from piper_kernels.ops._conv3d.convrot.int8 import _ops as convolution  # noqa: PLC0415
+    from piper_kernels.ops._conv3d.convrot.int8 import dispatch as convolution  # noqa: PLC0415
     from piper_kernels.ops._linear.convrot.int8 import dispatch as linear  # noqa: PLC0415
 
     if (
@@ -84,7 +84,7 @@ def _check_environment() -> None:
     probe = torch.empty(0, device="cuda")
     if dense.select_backend(target) is None:
         raise SystemExit("ROCm regressions require a native dense Piper backend.")
-    if convolution._select_native_backend(probe) is None:
+    if not convolution.supports_target(target):
         raise SystemExit("ROCm regressions require a native ConvRot INT8 Conv3D backend.")
     if linear.select_linear_backend(probe) is None or fusion.select_output_backend(probe) is None:
         raise SystemExit("ROCm regressions require native INT8 linear and sparse output backends.")

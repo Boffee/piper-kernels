@@ -13,7 +13,7 @@ from piper_kernels.weights._dispatch import QuantizedWeight
 
 from .convrot.int8 import _functional as _convrot_functional  # noqa: F401
 from .convrot.int8 import _ops as convrot_ops
-from .convrot.int8._policy import Padding
+from .convrot.int8.contracts import Padding
 
 type SpatialPaddingMode = Literal["zeros", "reflect"]
 

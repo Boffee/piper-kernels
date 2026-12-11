@@ -9,7 +9,8 @@ from piper_kernels.ops import (
     conv3d,
 )
 from piper_kernels.ops._conv3d.convrot.int8 import (
-    _policy,
+    contracts,
+    dispatch,
     reference,
 )
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -22,7 +23,7 @@ _CAUSAL_PADDING: dict[str, tuple[tuple[int, int, int, int, int, int], SpatialPad
 
 
 def _native_available() -> bool:
-    return torch.cuda.is_available() and _policy.supports_target(
+    return torch.cuda.is_available() and dispatch.supports_target(
         AcceleratorTarget.from_device(torch.device("cuda"))
     )
 
@@ -419,24 +420,24 @@ def test_triton_group_norm_silu_conv3d_matches_reference(channels, height, width
 @pytest.mark.gpu
 @pytest.mark.skipif(not _native_available(), reason="requires a native Conv3D backend")
 def test_group_norm_preserves_small_variance_at_large_frame_offsets():
-    from piper_kernels.ops._conv3d.convrot.int8 import triton as backend  # noqa: PLC0415
-
     torch.manual_seed(31415)
     offsets = torch.tensor([1000.0, -1000.0], device="cuda").view(1, 1, 2, 1, 1)
     activation = (offsets + 0.5 * torch.randn(1, 128, 2, 33, 35, device="cuda")).half()
     weight, bias = torch.ones(128, device="cuda"), torch.zeros(128, device="cuda")
     target = AcceleratorTarget.from_device(activation.device)
-    plan = _policy.select_execution_plan(
+    plan = dispatch.select_execution_plan(
         target,
-        channels=128,
-        outputs=128,
-        input_rows=2 * 33 * 35,
-        output_rows=2 * 33 * 35,
-        output_height=33,
-        weight_aligned=True,
-        group_norm=True,
+        contracts.Conv3dPlanInputs(
+            channels=128,
+            outputs=128,
+            input_rows=2 * 33 * 35,
+            output_rows=2 * 33 * 35,
+            output_height=33,
+            weight_aligned=True,
+            group_norm=True,
+        ),
     )
-    actual = backend._prepare_group_norm_silu_input(
+    actual = dispatch.prepare_group_norm_silu_input(
         activation,
         weight,
         bias,
@@ -444,7 +445,7 @@ def test_group_norm_preserves_small_variance_at_large_frame_offsets():
         1e-6,
         64,
         torch.tensor(0.02, device="cuda"),
-        schedule=plan.preparation,
+        plan=plan.preparation,
         accelerator_backend=target.backend,
     )
     expected = reference._prepare_group_norm_silu_input(
@@ -492,8 +493,6 @@ def _nvidia_native_available() -> bool:
 def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
     shape, outputs, padding_key, stride, fused, tile
 ):
-    from piper_kernels.ops._conv3d.convrot.int8 import triton as backend  # noqa: PLC0415
-
     torch.manual_seed(2718)
     channels = shape[1]
     activation = torch.randn(shape, device="cuda", dtype=torch.float16)
@@ -506,7 +505,7 @@ def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
     operands = (weight.qdata, weight.scale, bias, group_size, weight.act_per_tensor_scale, stride)
     flags = {"padding": pads, "spatial_reflection": mode == "reflect"}
     norm = (activation, norm_weight, norm_bias, 32, 1e-6)
-    sm8x = _policy.default_execution_plan(
+    sm8x = dispatch.default_execution_plan(
         activation,
         weight.qdata,
         stride,
@@ -514,17 +513,30 @@ def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
         group_norm=fused,
         padding=pads,
     )
-    assert sm8x.convolution == tile
+    assert sm8x.convolution == contracts.ConvolutionPlan(*tile)
 
+    conv_operands = contracts.Conv3dOperands(
+        weight_qdata=weight.qdata,
+        weight_scale=weight.scale,
+        bias=bias,
+        input_scale=weight.act_per_tensor_scale,
+        stride=stride,
+        padding=pads,
+        spatial_reflection=mode == "reflect",
+        residual=None,
+    )
     with torch.no_grad():
         if fused:
-            actual = backend.group_norm_silu_conv3d(
-                *norm,
-                *operands,
+            actual = dispatch.group_norm_silu_conv3d(
+                activation,
+                conv_operands,
+                group_size=group_size,
+                norm_weight=norm_weight,
+                norm_bias=norm_bias,
+                norm_groups=32,
+                norm_epsilon=1e-6,
                 execution_plan=sm8x,
-                accelerator_backend="cuda",
-                residual=None,
-                **flags,
+                target=AcceleratorTarget("cuda", "sm89"),
             )
             production = conv3d(
                 activation,
@@ -541,13 +553,12 @@ def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
             )
             expected = reference.group_norm_silu_conv3d(*norm, *operands, residual=None, **flags)
         else:
-            actual = backend.conv3d(
+            actual = dispatch.conv3d(
                 activation,
-                *operands,
+                conv_operands,
+                group_size=group_size,
                 execution_plan=sm8x,
-                accelerator_backend="cuda",
-                residual=None,
-                **flags,
+                target=AcceleratorTarget("cuda", "sm89"),
             )
             production = conv3d(
                 activation,
