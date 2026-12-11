@@ -23,6 +23,7 @@ from ..engine import (
     StageHarness,
     StageReport,
     compress_rules,
+    prune_subsumed_rules,
     register_stage,
     resolve_tuning_arch,
     triton_spills,
@@ -237,38 +238,25 @@ def build_nvidia_gemv_rules(
         exact_key=lambda s: (s[0], s[2]),
         range_key=lambda s: s[1],
     )
-    by_group: dict[tuple[int, int | None], list[tuple[int | None, nv_tuning.NvidiaGemvConfig]]] = {}
-    for group_key, bound, cfg in compressed:
-        by_group.setdefault(group_key, []).append((bound, cfg))
-
-    ordered_groups = sorted(
-        by_group,
-        key=lambda g: (-g[0], 1 if g[1] is None else 0, 0 if g[1] is None else g[1]),
+    ordered = sorted(
+        compressed,
+        key=lambda row: (
+            -row[0][0],
+            1 if row[0][1] is None else 0,
+            0 if row[0][1] is None else row[0][1],
+            1 if row[1] is None else 0,
+            0 if row[1] is None else row[1],
+        ),
     )
-    rules: list[nv_tuning.NvidiaGemvRule] = []
-    for idx, group_key in enumerate(ordered_groups):
-        bs, n_per_sm = group_key
-        entries = by_group[group_key]
-        # Drop an entire finite n_per_sm tier if it matches the next tier's unconditional cfg.
-        if (
-            n_per_sm is not None
-            and len(entries) == 1
-            and entries[0][0] is None
-            and idx + 1 < len(ordered_groups)
-            and ordered_groups[idx + 1][0] == bs
-            and len(by_group[ordered_groups[idx + 1]]) == 1
-            and by_group[ordered_groups[idx + 1]][0] == entries[0]
-        ):
-            continue
-        for bound, cfg in entries:
-            rules.append(
-                nv_tuning.NvidiaGemvRule(
-                    block_size=bs,
-                    max_rows=bound,
-                    max_n_per_sm=n_per_sm,
-                    cfg=cfg,
-                )
-            )
+    rules = prune_subsumed_rules(
+        [
+            nv_tuning.NvidiaGemvRule(block_size=bs, max_rows=bound, max_n_per_sm=n_per_sm, cfg=cfg)
+            for (bs, n_per_sm), bound, cfg in ordered
+        ],
+        exact=lambda r: r.block_size,
+        bounds=lambda r: (r.max_rows, r.max_n_per_sm),
+        cfg=lambda r: r.cfg,
+    )
     if not rules:
         raise ValueError("build_nvidia_gemv_rules received empty results")
     # Promote the final rule to the unconditional catch-all required by validate_tuning().

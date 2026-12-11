@@ -109,6 +109,42 @@ def compress_rules[ShapeT, KeyT: Hashable, CfgT](
     return compressed
 
 
+def _bound_le(narrow: int | None, broad: int | None) -> bool:
+    return broad is None or (narrow is not None and narrow <= broad)
+
+
+def prune_subsumed_rules[RuleT](
+    rules: Sequence[RuleT],
+    *,
+    exact: Callable[[RuleT], Hashable],
+    bounds: Callable[[RuleT], tuple[int | None, ...]],
+    cfg: Callable[[RuleT], object],
+) -> list[RuleT]:
+    """Drop any rule immediately followed by a broader rule with identical ``exact`` and ``cfg``.
+
+    Each element of ``bounds(rule)`` is an upper bound (``None`` means unbounded / catch-all).
+    Iterates to a fixed point so multi-dimensional subsumption chains collapse cleanly.
+    """
+    out = list(rules)
+    changed = True
+    while changed:
+        changed = False
+        pruned: list[RuleT] = []
+        for idx, rule in enumerate(out):
+            if idx + 1 < len(out):
+                nxt = out[idx + 1]
+                if (
+                    exact(rule) == exact(nxt)
+                    and cfg(rule) == cfg(nxt)
+                    and all(_bound_le(a, b) for a, b in zip(bounds(rule), bounds(nxt), strict=True))
+                ):
+                    changed = True
+                    continue
+            pruned.append(rule)
+        out = pruned
+    return out
+
+
 def resolve_tuning_arch(tuning_mod: ModuleType, target: AcceleratorTarget) -> str:
     """Resolve ``target`` to its canonical architecture key in ``tuning_mod.ARCH_TUNINGS``."""
     mod: Any = tuning_mod
@@ -433,6 +469,7 @@ __all__ = [
     "discover_plugins",
     "make_candidate_validator",
     "match_stage_selectors",
+    "prune_subsumed_rules",
     "register_stage",
     "resolve_tuning_arch",
     "select_stages",

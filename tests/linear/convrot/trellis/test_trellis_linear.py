@@ -935,6 +935,74 @@ def test_rdna4_trellis_policy_contract() -> None:
                 arch="gfx1201",
             )
 
+    # Validate AMD GEMV & fused-GEMV declarative table invariants.
+    with pytest.raises(ValueError, match="catch-all"):
+        amd_tuning.validate_tuning(
+            replace(gfx_table, gemv=replace(gfx_table.gemv, rules=gfx_table.gemv.rules[:-1])),
+            arch="gfx1201",
+        )
+    wave_catchall = gfx_table.gemv.rules[-1]
+    for bad_gemv_rule in (
+        amd_tuning.AmdGemvRule(
+            block_size=128, max_rows=1, cfg=amd_tuning.AmdGemvSplitkConfig(warps_k=8)
+        ),
+        amd_tuning.AmdGemvRule(
+            block_size=256, max_rows=8, cfg=amd_tuning.AmdGemvSplitkConfig(warps_k=8)
+        ),
+        amd_tuning.AmdGemvRule(
+            block_size=256, max_rows=1, cfg=amd_tuning.AmdGemvSplitkConfig(warps_k=6)
+        ),
+        amd_tuning.AmdGemvRule(
+            block_size=256, max_rows=None, cfg=amd_tuning.AmdGemvLdsConfig(num_warps=8)
+        ),
+        amd_tuning.AmdGemvRule(
+            block_size=256,
+            max_rows=2,
+            cfg=amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=8),
+        ),
+        amd_tuning.AmdGemvRule(
+            block_size=256, cfg=amd_tuning.AmdGemvWaveConfig(unroll_k=8, max_split_k=1)
+        ),
+    ):
+        with pytest.raises(ValueError, match="AmdGemv"):
+            amd_tuning.validate_tuning(
+                replace(
+                    gfx_table,
+                    gemv=replace(gfx_table.gemv, rules=(bad_gemv_rule, wave_catchall)),
+                ),
+                arch="gfx1201",
+            )
+    # Fused rotquant GEMV: enforce 2-pass ABI limit (K=4096 M=4 requires 32 warps) and K catch-alls.
+    with pytest.raises(ValueError, match="2-pass ABI"):
+        amd_tuning.validate_tuning(
+            replace(
+                gfx_table,
+                gemv_fused=replace(
+                    gfx_table.gemv_fused,
+                    rules=(
+                        amd_tuning.AmdGemvFusedRule(
+                            in_features=4096,
+                            max_rows=4,
+                            cfg=amd_tuning.AmdGemvFusedConfig(num_warps=16, rows_per_warp=2),
+                        ),
+                        *gfx_table.gemv_fused.rules,
+                    ),
+                ),
+            ),
+            arch="gfx1201",
+        )
+    with pytest.raises(ValueError, match="missing catch-all"):
+        amd_tuning.validate_tuning(
+            replace(
+                gfx_table,
+                gemv_fused=replace(
+                    gfx_table.gemv_fused,
+                    rules=tuple(r for r in gfx_table.gemv_fused.rules if r.in_features != 4096),
+                ),
+            ),
+            arch="gfx1201",
+        )
+
     # AMD 1-shot plan_prepared resolves wave-cliff-padded grid_n for GEMV directly.
     amd_plan = amd_backend.BACKEND.plan_prepared(
         amd_backend.LinearPlanInputs(
@@ -950,6 +1018,18 @@ def test_rdna4_trellis_policy_contract() -> None:
     assert amd_plan.kernel.name == "gemv"
     assert isinstance(amd_plan.kernel.config, amd_backend.AmdGemvLaunch)
     assert amd_plan.kernel.config.grid_n == 2304
+    pinned_amd = amd_backend.make_backend(amd_tuning.ARCH_TUNINGS["gfx1200"]).plan_prepared(
+        amd_backend.LinearPlanInputs(
+            target=AcceleratorTarget("hip", "gfx1201"),
+            rows=1,
+            out_features=2048,
+            in_features=4096,
+            block_size=256,
+            num_sms=32,
+        )
+    )
+    assert pinned_amd.kernel is not None
+    assert isinstance(pinned_amd.kernel.config, amd_backend.AmdGemvLdsLaunch)
 
 
 def _assert_nvidia_gemv_schedule(
@@ -4749,7 +4829,7 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         (1, 2048, 4096, 128, 1),
         (1, 2048, 512, 256, 1),
         (1, 2048, 768, 256, 1),
-        (2, 2048, 8192, 256, 1),
+        (2, 2048, 5120, 256, 1),
         (1, 20480, 2048, 256, 2),
         (2, 4096, 8192, 256, 2),
     ):
@@ -4766,19 +4846,34 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         assert "gemv_multiwarp" not in kernels, (rows, out_f, in_f, bs, num_projs)
         assert "gemv_multi_lds" not in kernels, (rows, out_f, in_f, bs, num_projs)
 
-    # Split-K vs LDS cutoff (N <= 16 * num_wgps) scales with WGP count across RDNA4 SKUs.
-    for arch, num_wgps, out_f, expected_name in (
-        ("gfx1201", 32, 512, "trellis_int8_dot4_splitk_gemv_kernel"),
-        ("gfx1201", 28, 512, "trellis_int8_dot4_lds_gemv_kernel"),
-        ("gfx1200", 16, 512, "trellis_int8_dot4_lds_gemv_kernel"),
-        ("gfx1200", 16, 256, "trellis_int8_dot4_splitk_gemv_kernel"),
-        ("gfx1200", 14, 256, "trellis_int8_dot4_lds_gemv_kernel"),
+    # Multi-warp N/SM rule tiers scale with WGP count across RDNA4 SKUs.
+    for arch, num_wgps, out_f, in_f, expected_name in (
+        ("gfx1200", 16, 512, 4096, "trellis_int8_dot4_lds_gemv_kernel"),
+        ("gfx1200", 16, 256, 4096, "trellis_int8_dot4_splitk_gemv_kernel"),
+        ("gfx1200", 14, 256, 4096, "trellis_int8_dot4_lds_gemv_kernel"),
+        ("gfx1201", 32, 512, 4096, "trellis_int8_dot4_splitk_gemv_kernel"),
+        ("gfx1201", 32, 2048, 2048, "trellis_int8_dot4_lds_gemv_kernel"),
     ):
         ks = _capture_compile_asts(
             GPUTarget("hip", arch, 32),
             rows=1,
             out_features=out_f,
-            input_features=4096,
+            input_features=in_f,
+            block_size=256,
+            input_dtype=torch.bfloat16,
+            num_sms=num_wgps,
+        )
+        assert ks["gemv_multiwarp"].fn.__name__ == expected_name
+    # Verify gfx1201 declarative N/SM boundary shifts with WGP count on M=1 K=2048 (n_per_sm=16).
+    for num_wgps, expected_name in (
+        (32, "trellis_int8_dot4_splitk_gemv_kernel"),
+        (28, "trellis_int8_dot4_lds_gemv_kernel"),
+    ):
+        ks = _capture_compile_asts(
+            GPUTarget("hip", "gfx1201", 32),
+            rows=1,
+            out_features=512,
+            input_features=2048,
             block_size=256,
             input_dtype=torch.bfloat16,
             num_sms=num_wgps,
@@ -4789,25 +4884,25 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
 @pytest.mark.gpu
 @pytest.mark.skipif(not rdna4_available(), reason="requires supported RDNA4 GPU")
 @pytest.mark.parametrize(
-    ("out_features", "in_features", "rows", "dtype", "expected_kernel"),
+    ("out_features", "in_features", "rows", "dtype"),
     [
-        (256, 8192, 1, torch.bfloat16, None),
-        (256, 8192, 3, torch.bfloat16, None),
-        (256, 4096, 1, torch.float16, None),
-        (256, 4096, 4, torch.float32, None),
-        (512, 4096, 1, torch.bfloat16, None),
-        (256, 3072, 1, torch.bfloat16, None),
-        (17, 2048, 2, torch.bfloat16, "trellis_int8_dot4_splitk_gemv_kernel"),
-        (128, 8192, 3, torch.bfloat16, "trellis_int8_dot4_splitk_gemv_kernel"),
-        (2048, 4096, 1, torch.bfloat16, "trellis_int8_dot4_lds_gemv_kernel"),
-        (2048, 4096, 3, torch.bfloat16, "trellis_int8_dot4_lds_gemv_kernel"),
-        (2048, 4096, 4, torch.float16, "trellis_int8_dot4_lds_gemv_kernel"),
-        (2051, 1024, 1, torch.bfloat16, "trellis_int8_dot4_lds_gemv_kernel"),
-        (1024, 3072, 1, torch.bfloat16, "trellis_int8_dot4_lds_gemv_kernel"),
-        (4096, 4096, 1, torch.bfloat16, "trellis_int8_dot4_lds_gemv_kernel"),
-        (8192, 2048, 1, torch.float32, "trellis_int8_dot4_lds_gemv_kernel"),
-        (2048, 8192, 1, torch.bfloat16, "trellis_int8_dot4_lds_gemv_kernel"),
-        (2048, 6144, 1, torch.bfloat16, "trellis_int8_dot4_lds_gemv_kernel"),
+        (256, 8192, 1, torch.bfloat16),
+        (256, 8192, 3, torch.bfloat16),
+        (256, 4096, 1, torch.float16),
+        (256, 4096, 4, torch.float32),
+        (512, 4096, 1, torch.bfloat16),
+        (256, 3072, 1, torch.bfloat16),
+        (17, 2048, 2, torch.bfloat16),
+        (128, 8192, 3, torch.bfloat16),
+        (2048, 4096, 1, torch.bfloat16),
+        (2048, 4096, 3, torch.bfloat16),
+        (2048, 4096, 4, torch.float16),
+        (2051, 1024, 1, torch.bfloat16),
+        (1024, 3072, 1, torch.bfloat16),
+        (4096, 4096, 1, torch.bfloat16),
+        (8192, 2048, 1, torch.float32),
+        (2048, 8192, 1, torch.bfloat16),
+        (2048, 6144, 1, torch.bfloat16),
     ],
     ids=[
         "wgp-scaled-256x8192-m1-bf16",
@@ -4834,7 +4929,6 @@ def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
     in_features: int,
     rows: int,
     dtype: torch.dtype,
-    expected_kernel: str | None,
 ) -> None:
     weight = _make_weight(
         out_features,
@@ -4866,11 +4960,19 @@ def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
         biases.append(torch.randn(out_features, dtype=torch.float32, device="cuda") * 0.05)
 
     num_wgps = torch.cuda.get_device_properties(x.device).multi_processor_count
-    if expected_kernel is not None:
-        resolved_kernel = expected_kernel
-    elif out_features <= 16 * num_wgps:
+    arch = amd_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(x.device))
+    assert arch is not None
+    matched = amd_tuning.match_gemv_config(
+        arch,
+        block_size=256,
+        rows=rows,
+        out_features=out_features,
+        in_features=in_features,
+        num_sms=num_wgps,
+    )
+    if isinstance(matched, amd_tuning.AmdGemvSplitkConfig):
         resolved_kernel = "trellis_int8_dot4_splitk_gemv_kernel"
-    elif in_features // 256 <= 16 or rows == 1:
+    elif isinstance(matched, amd_tuning.AmdGemvLdsConfig):
         resolved_kernel = "trellis_int8_dot4_lds_gemv_kernel"
     else:
         resolved_kernel = "trellis_int8_dot4_gemv_kernel"
@@ -4889,7 +4991,7 @@ def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
 def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
     # 1. Non-zero row_offsets[0] slice invariance on both Split-K and LDS kernels.
     for out_features, in_features, expected_kernel, sl_start, sl_end in (
-        (128, 4096, "trellis_int8_dot4_splitk_gemv_kernel", 13, 109),
+        (128, 8192, "trellis_int8_dot4_splitk_gemv_kernel", 13, 109),
         (2048, 4096, "trellis_int8_dot4_lds_gemv_kernel", 19, 1061),
     ):
         weight = _make_weight(

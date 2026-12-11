@@ -52,7 +52,7 @@ class AmdGemvLaunch:
 
 
 @dataclass(frozen=True, slots=True)
-class AmdMultiWarpSplitkLaunch:
+class AmdGemvSplitkLaunch:
     """Resolved AMD multi-warp in-CTA Split-K prepared INT8 GEMV launch spec."""
 
     block_m: int
@@ -61,7 +61,7 @@ class AmdMultiWarpSplitkLaunch:
 
 
 @dataclass(frozen=True, slots=True)
-class AmdMultiWarpLdsLaunch:
+class AmdGemvLdsLaunch:
     """Resolved AMD multi-warp LDS-cached prepared INT8 GEMV launch spec."""
 
     block_m: int
@@ -69,11 +69,11 @@ class AmdMultiWarpLdsLaunch:
     rows_per_warp: int = 1
 
 
-type AmdMultiWarpLaunch = AmdMultiWarpSplitkLaunch | AmdMultiWarpLdsLaunch
+type AmdGemvMultiWarpLaunch = AmdGemvSplitkLaunch | AmdGemvLdsLaunch
 
 
 @dataclass(frozen=True, slots=True)
-class AmdFusedRotQuantLaunch:
+class AmdGemvFusedLaunch:
     """Resolved AMD single-launch ConvRot H4(256) + INT8 quant + Trellis GEMV launch spec."""
 
     block_m: int
@@ -180,7 +180,7 @@ def _multiwarp_single_signature(out_ty: str, bias_ty: str) -> dict[str, str]:
 
 
 def _gemv_fused_constexprs(
-    spec: AmdFusedRotQuantLaunch, *, in_features: int, has_bias: bool
+    spec: AmdGemvFusedLaunch, *, in_features: int, has_bias: bool
 ) -> dict[str, object]:
     return {
         "in_features": in_features,
@@ -222,9 +222,7 @@ def _gemv_multi_constexprs(
     }
 
 
-def _multiwarp_splitk_constexprs(
-    spec: AmdMultiWarpSplitkLaunch, *, has_bias: bool
-) -> dict[str, object]:
+def _multiwarp_splitk_constexprs(spec: AmdGemvSplitkLaunch, *, has_bias: bool) -> dict[str, object]:
     return {
         "warps_k": spec.num_warps,
         "bpw_k": spec.bpw_k,
@@ -234,7 +232,7 @@ def _multiwarp_splitk_constexprs(
 
 
 def _multiwarp_lds_constexprs(
-    spec: AmdMultiWarpLdsLaunch, *, blocks_per_row: int, has_bias: bool
+    spec: AmdGemvLdsLaunch, *, blocks_per_row: int, has_bias: bool
 ) -> dict[str, object]:
     return {
         "nw": spec.num_warps,
@@ -246,7 +244,7 @@ def _multiwarp_lds_constexprs(
 
 
 def _multi_lds_constexprs(
-    spec: AmdMultiWarpLdsLaunch, *, num_projs: int, blocks_per_row: int, bias_mask: int
+    spec: AmdGemvLdsLaunch, *, num_projs: int, blocks_per_row: int, bias_mask: int
 ) -> dict[str, object]:
     return {
         "num_projs": num_projs,
@@ -285,7 +283,7 @@ def launch_gemv_fused(
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
-    spec: AmdFusedRotQuantLaunch,
+    spec: AmdGemvFusedLaunch,
 ) -> None:
     """Launch the single-kernel AMD fused rotate+quant+Trellis GEMV."""
     rows, in_features = input_2d.shape
@@ -314,7 +312,7 @@ def compile_gemv_fused(
     bias_dtype: torch.dtype | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
     *,
-    spec: AmdFusedRotQuantLaunch,
+    spec: AmdGemvFusedLaunch,
     in_features: int,
 ) -> triton.compiler.CompiledKernel:
     """Compile the AMD single-launch fused rotate+quant+Trellis GEMV offline."""
@@ -512,7 +510,7 @@ def launch_gemv_multiwarp_splitk(
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
-    spec: AmdMultiWarpSplitkLaunch,
+    spec: AmdGemvSplitkLaunch,
 ) -> None:
     """Launch AMD multi-warp in-CTA Split-K prepared Trellis GEMV."""
     n = block_scales.shape[0]
@@ -542,7 +540,7 @@ def compile_gemv_multiwarp_splitk(
     bias_dtype: torch.dtype | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
     *,
-    spec: AmdMultiWarpSplitkLaunch,
+    spec: AmdGemvSplitkLaunch,
 ) -> triton.compiler.CompiledKernel:
     """Compile the AMD multi-warp in-CTA Split-K prepared Trellis GEMV kernel offline."""
     out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
@@ -566,7 +564,7 @@ def launch_gemv_multiwarp_lds(
     bias: torch.Tensor | None,
     output: torch.Tensor,
     *,
-    spec: AmdMultiWarpLdsLaunch,
+    spec: AmdGemvLdsLaunch,
 ) -> None:
     """Launch AMD multi-warp LDS-cached prepared Trellis GEMV."""
     n, blocks_per_row = block_scales.shape
@@ -600,7 +598,7 @@ def compile_gemv_multiwarp_lds(
     bias_dtype: torch.dtype | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
     *,
-    spec: AmdMultiWarpLdsLaunch,
+    spec: AmdGemvLdsLaunch,
     blocks_per_row: int,
 ) -> triton.compiler.CompiledKernel:
     """Compile the AMD multi-warp LDS-cached prepared Trellis GEMV kernel offline."""
@@ -622,7 +620,7 @@ def launch_gemv_multi_lds(
     input_scale: torch.Tensor,
     slots: TrellisMultiGemvSlots,
     *,
-    spec: AmdMultiWarpLdsLaunch,
+    spec: AmdGemvLdsLaunch,
 ) -> None:
     """Launch AMD multi-warp LDS-cached ``x_q`` GEMV across 2..4 sibling projections."""
     cta_n = spec.num_warps * spec.rows_per_warp
@@ -652,7 +650,7 @@ def compile_gemv_multi_lds(
     bias_dtype: torch.dtype | None = None,
     compile_fn: TritonCompileFn = default_triton_compile,
     *,
-    spec: AmdMultiWarpLdsLaunch,
+    spec: AmdGemvLdsLaunch,
     num_projs: int,
     blocks_per_row: int,
 ) -> triton.compiler.CompiledKernel:
@@ -776,12 +774,12 @@ def compile_gemm(
 
 
 __all__ = [
-    "AmdFusedRotQuantLaunch",
     "AmdGemmLaunch",
+    "AmdGemvFusedLaunch",
     "AmdGemvLaunch",
-    "AmdMultiWarpLaunch",
-    "AmdMultiWarpLdsLaunch",
-    "AmdMultiWarpSplitkLaunch",
+    "AmdGemvLdsLaunch",
+    "AmdGemvMultiWarpLaunch",
+    "AmdGemvSplitkLaunch",
     "compile_gemm",
     "compile_gemv",
     "compile_gemv_fused",

@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear._splitk import select_split_k
 
 if TYPE_CHECKING:
     import torch
@@ -22,34 +21,6 @@ TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES = 32 * 1024 * 1024
 TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES = 64 * 1024 * 1024
 TRELLIS_LARGE_SCRATCH_MIN_ROWS = 1024
 TRELLIS_SPLITK_MIN_WEIGHT_BYTES = 2 * 1024 * 1024
-_TRELLIS_SPLITK_MAX = 8
-
-
-def select_generic_split_k(
-    num_sms: int,
-    rows: int,
-    out_features: int,
-    blocks_per_row: int,
-    weight_bytes: int,
-    block_m: int,
-    *,
-    block_n: int = 1,
-) -> int:
-    """Compute generic Split-K factor for bounded small-batch Trellis GEMV."""
-    if rows > TRELLIS_GEMV_MAX_SPLITK_ROWS:
-        return 1
-    output_tiles = ((out_features + block_n - 1) // block_n) * ((rows + block_m - 1) // block_m)
-    return select_split_k(
-        num_sms,
-        output_tiles=output_tiles,
-        k_tiles=blocks_per_row,
-        weight_bytes=weight_bytes,
-        min_weight_bytes=TRELLIS_SPLITK_MIN_WEIGHT_BYTES,
-        max_split_k=_TRELLIS_SPLITK_MAX,
-        cta_multiplier=4,
-        min_k_tiles=4,
-        min_tiles_per_split=2,
-    )
 
 
 def default_w8a8_scratch_budget(rows: int) -> int:
@@ -213,6 +184,5 @@ __all__ = [
     "TrellisMultiGemvSlots",
     "UnpreparedLaunchFn",
     "default_w8a8_scratch_budget",
-    "select_generic_split_k",
     "w8a8_chunk_rows",
 ]
