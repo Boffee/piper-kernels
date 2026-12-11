@@ -1,6 +1,5 @@
 """Offline smoke coverage after separating NVIDIA dense Piper execution."""
 
-import functools
 import re
 import sys
 from collections.abc import Callable
@@ -1694,19 +1693,19 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
     assert enc_small.rht_num_warps == 4
     assert enc_small.num_warps == 2
     assert enc_small.grid_ctas == 128
-    assert isinstance(enc_small.run_fused, functools.partial)
-    assert enc_small.run_fused.keywords["smem_bp"] is True
-    assert enc_small.run_fused.keywords["pairs"] == 1
-    assert enc_small.run_fused.keywords["grid_ctas"] == enc_small.grid_ctas
+    assert isinstance(enc_small.launch, _trellis_nvidia_backend.NvidiaEncoderLaunch)
+    assert enc_small.launch.smem_bp is True
+    assert enc_small.launch.pairs == 1
+    assert enc_small.launch.grid_ctas == enc_small.grid_ctas
     enc_large = sm120_be.plan_encoder_for_sms(
         bpw=4, head_dim=128, total_tokens=32768, fuse_kv=True, num_sms=170
     )
     assert enc_large.num_warps == 4
     assert 1 <= enc_large.grid_ctas <= 170 * 5
-    assert isinstance(enc_large.run_fused, functools.partial)
-    assert enc_large.run_fused.keywords["smem_bp"] is False
-    assert enc_large.run_fused.keywords["pairs"] == 4
-    assert enc_large.run_fused.keywords["grid_ctas"] == enc_large.grid_ctas
+    assert isinstance(enc_large.launch, _trellis_nvidia_backend.NvidiaEncoderLaunch)
+    assert enc_large.launch.smem_bp is False
+    assert enc_large.launch.pairs == 4
+    assert enc_large.launch.grid_ctas == enc_large.grid_ctas
 
 
 def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None:

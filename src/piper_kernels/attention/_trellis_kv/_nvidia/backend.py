@@ -27,7 +27,7 @@ from .kernels import (
     _trellis_prefill_m1_nvidia_kernel,
     _trellis_prefill_m1_ws_sm12x_nvidia_kernel,
 )
-from .launch import launch_viterbi_encode_nvidia
+from .launch import NvidiaEncoderLaunch, launch_viterbi_encode_nvidia
 from .tuning import (
     NVIDIA_SPARSE_UNION_HASH_CAP_32K,
     NVIDIA_SPARSE_UNION_HASH_CAP_64K,
@@ -262,26 +262,27 @@ class NvidiaBackend:
             grid_ctas = min(needed_ctas, sms * ctas_per_sm)
         grid_slots = grid_ctas * cfg.grps
         num_warps = (cfg.grps * cfg.thr) // 32
+        spec = NvidiaEncoderLaunch(
+            bpw=bpw,
+            cap=cap,
+            grps=cfg.grps,
+            thr=cfg.thr,
+            st=cfg.st,
+            pairs=cfg.pairs,
+            smem_bp=cfg.smem_bp,
+            dbuf=cfg.dbuf,
+            bp_step_u32=bp_step_u32,
+            num_grps_per_side=num_grps_per_side,
+            grid_ctas=grid_ctas,
+            grid_slots=grid_slots,
+            num_warps=num_warps,
+        )
         return EncoderPlan(
             rht_num_warps=enc.rht_num_warps,
             grid_ctas=grid_ctas,
             num_warps=num_warps,
-            run_fused=partial(
-                launch_viterbi_encode_nvidia,
-                bpw=bpw,
-                cap=cap,
-                grps=cfg.grps,
-                thr=cfg.thr,
-                st=cfg.st,
-                pairs=cfg.pairs,
-                smem_bp=cfg.smem_bp,
-                dbuf=cfg.dbuf,
-                bp_step_u32=bp_step_u32,
-                num_grps_per_side=num_grps_per_side,
-                grid_ctas=grid_ctas,
-                grid_slots=grid_slots,
-                num_warps=num_warps,
-            ),
+            run_fused=partial(launch_viterbi_encode_nvidia, spec=spec),
+            launch=spec,
         )
 
     def plan(self, inputs: AttentionInputs, *, num_sms: int) -> AttentionPlan:
@@ -420,5 +421,6 @@ BACKEND = make_backend()
 __all__ = [
     "BACKEND",
     "NvidiaBackend",
+    "NvidiaEncoderLaunch",
     "make_backend",
 ]

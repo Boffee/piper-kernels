@@ -25,7 +25,7 @@ from .kernels import (
     _trellis_decode_m0_amd_kernel,
     _trellis_prefill_m1_amd_kernel,
 )
-from .launch import launch_viterbi_encode_amd
+from .launch import AmdEncoderLaunch, launch_viterbi_encode_amd
 from .tuning import (
     AMD_SPARSE_UNION_HASH_CAP,
     AMD_SPARSE_UNION_HASH_MAX_DUPS,
@@ -158,20 +158,21 @@ class AmdBackend:
         total_groups = (2 * num_groups) if fuse_kv else num_groups
         grid_ctas = max(1, min(total_groups, wgps * ctas_per_wgp, max_slots_by_l2))
         num_warps = threads // 32
+        spec = AmdEncoderLaunch(
+            bpw=bpw,
+            cap=cap,
+            threads=threads,
+            use_readlane=use_readlane,
+            bp_step_stride=bp_step_stride,
+            grid_ctas=grid_ctas,
+            num_warps=num_warps,
+        )
         return EncoderPlan(
             rht_num_warps=enc.rht_num_warps,
             grid_ctas=grid_ctas,
             num_warps=num_warps,
-            run_fused=partial(
-                launch_viterbi_encode_amd,
-                bpw=bpw,
-                cap=cap,
-                threads=threads,
-                use_readlane=use_readlane,
-                bp_step_stride=bp_step_stride,
-                grid_ctas=grid_ctas,
-                num_warps=num_warps,
-            ),
+            run_fused=partial(launch_viterbi_encode_amd, spec=spec),
+            launch=spec,
         )
 
     def plan(self, inputs: AttentionInputs, *, num_wgps: int) -> AttentionPlan:
@@ -251,5 +252,6 @@ BACKEND = make_backend()
 __all__ = [
     "BACKEND",
     "AmdBackend",
+    "AmdEncoderLaunch",
     "make_backend",
 ]

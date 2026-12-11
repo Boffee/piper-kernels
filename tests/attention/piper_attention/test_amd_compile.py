@@ -1,6 +1,5 @@
 """Offline coverage of dense RDNA4 signed QK and mixed-sign PV lowering."""
 
-import functools
 import re
 import subprocess
 import sys
@@ -1303,7 +1302,7 @@ def test_trellis_kv_amd_stage_config() -> None:
     assert enc_plan.rht_num_warps == 4
     assert enc_plan.num_warps == 4
     assert 1 <= enc_plan.grid_ctas <= 32 * 8
-    assert isinstance(enc_plan.run_fused, functools.partial)
-    assert enc_plan.run_fused.keywords["grid_ctas"] == enc_plan.grid_ctas
-    assert enc_plan.run_fused.keywords["num_warps"] == enc_plan.num_warps
-    assert enc_plan.run_fused.keywords["bp_step_stride"] == 128
+    assert isinstance(enc_plan.launch, _trellis_amd_backend.AmdEncoderLaunch)
+    assert enc_plan.launch.grid_ctas == enc_plan.grid_ctas
+    assert enc_plan.launch.num_warps == enc_plan.num_warps
+    assert enc_plan.launch.bp_step_stride == 128

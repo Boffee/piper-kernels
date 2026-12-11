@@ -28,13 +28,40 @@ SHARED_STAGES: frozenset[str] = frozenset({"encoder", "sparse_union", "frozen", 
 
 
 @dataclass(frozen=True, slots=True)
+class EncoderOperands:
+    """Validated runtime GPU tensors and geometry for one fused Trellis KV Viterbi encode."""
+
+    w_pairs_u64: torch.Tensor
+    q0_h2: torch.Tensor
+    x_rot_t: torch.Tensor
+    x_rms: torch.Tensor
+    page_ids: torch.Tensor
+    bitstreams: torch.Tensor
+    scales: torch.Tensor
+    bs_s0: int
+    sc_s0: int
+    num_groups: int
+    total_tokens: int
+    num_pool_pages: int
+    kv_heads: int
+    page_tokens: int
+    head_dim: int
+    is_value: bool
+    v_bitstreams: torch.Tensor | None = None
+    v_scales: torch.Tensor | None = None
+    v_bs_s0: int = 0
+    v_sc_s0: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class EncoderPlan:
     """1-shot backend plan for one Trellis KV page-freeze call."""
 
     rht_num_warps: int
     grid_ctas: int
     num_warps: int
-    run_fused: Callable[..., None]
+    run_fused: Callable[[EncoderOperands], None]
+    launch: object = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +195,7 @@ __all__ = [
     "TRELLIS_KV_STATE_BITS",
     "AttentionInputs",
     "AttentionPlan",
+    "EncoderOperands",
     "EncoderPlan",
     "FrozenPassPlan",
     "HashUnionPlan",
