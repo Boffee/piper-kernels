@@ -339,7 +339,7 @@ def store_value_tile(
         valid_rows = tl.reshape(grouped_valid, (block_m,))
     else:
         valid_rows = sequence_offsets < logical_sequence_length
-    quantized, value_scale_multiplier, value_mean = quantize_value_tile(  # pyright: ignore[reportGeneralTypeIssues]
+    quantized, value_scale_multiplier, value_mean = quantize_value_tile(
         values,
         valid_rows,
         heads_per_program,

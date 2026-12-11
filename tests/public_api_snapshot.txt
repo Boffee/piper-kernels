@@ -167,15 +167,16 @@ type LinearProjectionSpec = torch.Tensor | tuple[torch.Tensor, torch.Tensor | No
 type MoERouterScoring = Literal['softmax', 'sigmoid']
 type NormGateType = Literal['silu', 'sigmoid']
 class PreparedActivation:
-  def __init__(self, format: Literal['dense', 'convrot_int8'], data: torch.Tensor, logical_dtype: torch.dtype, leading_shape: tuple[int | torch.SymInt, ...], in_features: int | torch.SymInt, scale: torch.Tensor | None = None, group_size: int = 0, input_scale_source: torch.Tensor | None = None) -> None
+  def __init__(self, format: PreparedActivationFormat, data: torch.Tensor, logical_dtype: torch.dtype, leading_shape: tuple[int | torch.SymInt, ...], in_features: int | torch.SymInt, scale: torch.Tensor | None = None, group_size: int = 0, input_scale_source: torch.Tensor | None = None) -> None
   field data: torch.Tensor
-  field format: Literal['dense', 'convrot_int8']
+  field format: PreparedActivationFormat
   field group_size: int
   field in_features: int | torch.SymInt
   field input_scale_source: torch.Tensor | None
   field leading_shape: tuple[int | torch.SymInt, ...]
   field logical_dtype: torch.dtype
   field scale: torch.Tensor | None
+type PreparedActivationFormat = Literal['dense', 'convrot_int8']
 type ResidualScaleMode = Literal['identity', 'hc_sigmoid']
 type SpatialPaddingMode = Literal['zeros', 'reflect']
 def causal_conv1d(input: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None, *, dilation: int = 1, activation: Literal['silu'] | None = None, conv_state: torch.Tensor | None = None, conv_state_pos: torch.Tensor | None = None, state_indices: torch.Tensor | None = None, commit: bool = True) -> torch.Tensor
@@ -240,7 +241,7 @@ class ConvRotTrellisTensor(QuantizedWeight):
   classmethod from_quantized(cls, bitstreams: torch.Tensor, block_scales: torch.Tensor, scale: torch.Tensor, row_offsets: torch.Tensor | None = None, *, block_size: int, group_size: int, logical_dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None, slot_offsets: torch.Tensor | None = None) -> ConvRotTrellisTensor
   def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> ColSlicePlan
   def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor
-  def empty_active(self, target_type: type[torch.Tensor], *, device: torch.device | str) -> torch.Tensor
+  def empty_active(self, target_type: type[TargetTensor], *, device: torch.device | str) -> TargetTensor
   def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> RowSlicePlan
   def transcode_into(self, target: torch.Tensor) -> None
   def validate_cpu_slots(self, cpu_slots: Mapping[str, torch.Tensor]) -> None
@@ -273,13 +274,13 @@ class QuantizedWeight(Tensor):
   attr optional_tensor_data_names: tuple
   attr transposed: bool
   attr variable_storage_slots: tuple
-  classmethod from_storage(cls, tensors: Mapping[str, torch.Tensor], metadata: Mapping[str, Any]) -> Self
-  classmethod implements(cls, aten_ops: object | Sequence[object]) -> Callable[[Callable[..., Any]], Callable[..., Any]]
-  classmethod implements_torch_function(cls, torch_fns: object | Sequence[object]) -> Callable[[Callable[..., Any]], Callable[..., Any]]
+  classmethod from_storage(cls, tensors: Mapping[str, torch.Tensor], metadata: Mapping[str, object]) -> Self
+  classmethod implements(cls, aten_ops: object | Sequence[object]) -> Callable[[Fn], Fn]
+  classmethod implements_torch_function(cls, torch_fns: object | Sequence[object]) -> Callable[[Fn], Fn]
   def __init__(self, *args: object, **kwargs: object) -> None
-  def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, Any]]
+  def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, object]]
   def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> ColSlicePlan
-  def empty_active(self, target_type: type[torch.Tensor], *, device: torch.device | str) -> torch.Tensor
+  def empty_active(self, target_type: type[TargetTensor], *, device: torch.device | str) -> TargetTensor
   def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> RowSlicePlan
   def to(self, *args: object, **kwargs: object) -> Self
   def transcode_into(self, target: torch.Tensor) -> None
@@ -322,18 +323,19 @@ class WeightCapabilities:
   field addmm_update: bool
   field column_sharding: bool
   field direct_execution: bool
+type WeightFormatId = Literal['convrot_int8', 'convrot_trellis']
 class WeightMetadataSpec:
-  def __init__(self, format: str, weight_type: type[QuantizedWeight], metadata: Mapping[str, Any]) -> None
-  def to_json_dict(self) -> dict[str, Any]
-  field format: str
-  field metadata: Mapping[str, Any]
+  def __init__(self, format: WeightFormatId, weight_type: type[QuantizedWeight], metadata: Mapping[str, object]) -> None
+  def to_json_dict(self) -> dict[str, object]
+  field format: WeightFormatId
+  field metadata: Mapping[str, object]
   field weight_type: type[QuantizedWeight]
   property cpu_validated_slots -> tuple[str, ...]
   property optional_slots -> tuple[str, ...]
   property required_slots -> tuple[str, ...]
   property variable_storage_slots -> tuple[tuple[str, str], ...]
-def decode_weight_metadata(payload: Mapping[str, Any]) -> WeightMetadataSpec
-def encode_weight_metadata(weight: QuantizedWeight | type[QuantizedWeight] | WeightMetadataSpec, metadata: Mapping[str, Any] | None = None) -> dict[str, Any]
+def decode_weight_metadata(payload: Mapping[str, object]) -> WeightMetadataSpec
+def encode_weight_metadata(weight: QuantizedWeight | type[QuantizedWeight] | WeightMetadataSpec, metadata: Mapping[str, object] | None = None) -> dict[str, object]
 def resolve_weight_format(format_id: str) -> type[QuantizedWeight]
 def shard_quantized_weight(weight: Weight, *, dim: int, start: int, length: int) -> Weight
 module trellis -> piper_kernels.weights.trellis

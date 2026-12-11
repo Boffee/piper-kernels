@@ -145,7 +145,7 @@ def _query_kernel(
         grouped = gl.reshape(smoothed, [groups, _GL_QUERY_SCALE_ROWS, _GL_HEAD_DIM])
         raw_scale = fragments.int8_scale(gl.max(gl.max(gl.abs(grouped), axis=2), axis=1))
         if mask_rows:
-            group_layout: gl.constexpr = raw_scale.type.layout  # pyright: ignore[reportAttributeAccessIssue]
+            group_layout: gl.constexpr = raw_scale.type.layout
             group_starts = first_row + gl.arange(0, groups, group_layout) * _GL_QUERY_SCALE_ROWS
             group_valid = group_starts < query_sequence_end
             raw_scale = gl.where(group_valid, raw_scale, 1.0)

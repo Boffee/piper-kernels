@@ -179,7 +179,7 @@ class CaptureFusion(CustomInferenceAwareGraphPass):
             if str(node.target) != self.output_target:
                 continue
             # FX targets expose their schema dynamically; contain that introspection here.
-            schema = cast(Any, node.target)._schema
+            schema = node.target._schema
             index = next(
                 i
                 for i, argument in enumerate(schema.arguments)

@@ -1643,6 +1643,7 @@ def _collect_public_exports_and_private_params() -> tuple[set[str], list[str]]:
             if isinstance(obj, types.ModuleType):
                 continue
             for qname, fn in _public_callables(pkg_name, sym, obj):
+                exported.update(tp.__name__ for tp in getattr(fn, "__type_params__", ()))
                 try:
                     sig = inspect.signature(fn)
                 except TypeError, ValueError:
@@ -1663,7 +1664,6 @@ def test_public_api_signatures_are_self_contained() -> None:
 
     py_snapshot = _render_public_api_snapshot().split("[custom_ops]", 1)[0]
     std_types = {
-        "Any",
         "Callable",
         "ClassVar",
         "False",
@@ -1678,7 +1678,6 @@ def test_public_api_signatures_are_self_contained() -> None:
         "SymInt",
         "Tensor",
         "True",
-        "Weight",
     }
     private_type_leaks: list[str] = []
     unexported_type_refs: list[str] = []

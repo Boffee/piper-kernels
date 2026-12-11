@@ -247,10 +247,7 @@ def register_update_ops(cls: type[QuantizedWeight], *, format_name: str) -> None
             raise TypeError(
                 f"{format_name} addmm_ weight must be {cls.__name__}, got {type(weight)}"
             )
-        return cast(
-            torch.Tensor,
-            weight.addmm_(mat1, mat2, beta=kwargs.get("beta", 1), alpha=kwargs.get("alpha", 1)),
-        )
+        return weight.addmm_(mat1, mat2, beta=kwargs.get("beta", 1), alpha=kwargs.get("alpha", 1))
 
     def _add_dispatch(
         _func: Callable[..., torch.Tensor],
@@ -261,7 +258,7 @@ def register_update_ops(cls: type[QuantizedWeight], *, format_name: str) -> None
         weight, update = args
         if not isinstance(weight, cls) or not isinstance(weight, UpdatableWeightMixin):
             raise TypeError(f"{format_name} add_ weight must be {cls.__name__}, got {type(weight)}")
-        return cast(torch.Tensor, weight.add_(update, alpha=kwargs.get("alpha", 1)))
+        return weight.add_(update, alpha=kwargs.get("alpha", 1))
 
     cls.implements(torch.ops.aten.addmm_.default)(_addmm_dispatch)
     cls.implements(torch.ops.aten.add_.Tensor)(_add_dispatch)

@@ -630,9 +630,9 @@ qkv_weight = torch.cat([w_q, w_k, w_v], dim=0)
 Both quantized weight formats subclass `piper_kernels.weights.QuantizedWeight`,
 which exposes a format-independent zero-copy transport, metadata leaf codec, capability,
 row/column-slicing, and transcoding boundary (exporting `QuantizedWeight`,
-`WeightCapabilities`, `WeightMetadataSpec`, `SUPPORTED_WEIGHT_FORMATS`,
+`WeightCapabilities`, `WeightFormatId`, `WeightMetadataSpec`, `SUPPORTED_WEIGHT_FORMATS`,
 `resolve_weight_format`, `encode_weight_metadata`, `decode_weight_metadata`, `SlotSpan`,
-`StridedSlotSpan`, `GatherSlotSpan`, `RowSlicePlan`, and `ColSlicePlan` from
+`StridedSlotSpan`, `GatherSlotSpan`, `RowSlicePlan`, `ColSlicePlan`, and `ColSliceSlot` from
 `piper_kernels.weights`):
 
 - `tensors, metadata = weight.as_storage()` validates untransposed contiguous

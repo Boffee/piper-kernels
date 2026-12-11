@@ -89,7 +89,7 @@ def _quantize_value_per_tile_kernel(
         head_dim,
         block_n,
     )
-    quantized, value_scale_multiplier, value_mean = sparse_piper_kernels.quantize_value_tile(  # pyright: ignore[reportGeneralTypeIssues]
+    quantized, value_scale_multiplier, value_mean = sparse_piper_kernels.quantize_value_tile(
         tl.reshape(value, (block_n, 1, head_dim)),
         valid_rows,
         tl.constexpr(1),

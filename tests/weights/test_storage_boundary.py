@@ -552,6 +552,7 @@ def test_weights_public_contract_exports_and_meta_no_cuda_init() -> None:
         "SlotSpan",
         "StridedSlotSpan",
         "WeightCapabilities",
+        "WeightFormatId",
         "WeightMetadataSpec",
         "decode_weight_metadata",
         "encode_weight_metadata",

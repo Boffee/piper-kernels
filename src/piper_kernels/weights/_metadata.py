@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
+from typing import Literal, overload
 
 import torch
 
@@ -14,6 +14,8 @@ from ._convrot.int8.tensor import ConvRotInt8Tensor
 from ._convrot.trellis.tensor import ConvRotTrellisTensor
 from ._dispatch import QuantizedWeight
 from .trellis._layout import validate_block_size
+
+type WeightFormatId = Literal["convrot_int8", "convrot_trellis"]
 
 _DTYPE_TO_NAME: Mapping[torch.dtype, str] = MappingProxyType(
     {
@@ -27,12 +29,24 @@ _NAME_TO_DTYPE: Mapping[str, torch.dtype] = MappingProxyType(
 )
 _FORMAT_REGISTRY: Mapping[str, type[QuantizedWeight]] = MappingProxyType(
     {
-        ConvRotInt8Tensor.format_id: ConvRotInt8Tensor,
-        ConvRotTrellisTensor.format_id: ConvRotTrellisTensor,
+        "convrot_int8": ConvRotInt8Tensor,
+        "convrot_trellis": ConvRotTrellisTensor,
     }
 )
 
-SUPPORTED_WEIGHT_FORMATS: tuple[str, ...] = tuple(_FORMAT_REGISTRY)
+SUPPORTED_WEIGHT_FORMATS: tuple[WeightFormatId, ...] = ("convrot_int8", "convrot_trellis")
+
+
+@overload
+def resolve_weight_format(format_id: Literal["convrot_int8"]) -> type[ConvRotInt8Tensor]: ...
+
+
+@overload
+def resolve_weight_format(format_id: Literal["convrot_trellis"]) -> type[ConvRotTrellisTensor]: ...
+
+
+@overload
+def resolve_weight_format(format_id: str) -> type[QuantizedWeight]: ...
 
 
 def resolve_weight_format(format_id: str) -> type[QuantizedWeight]:
@@ -48,11 +62,14 @@ def resolve_weight_format(format_id: str) -> type[QuantizedWeight]:
     return weight_type
 
 
-def _require_registered_type(weight_type: object) -> tuple[str, type[QuantizedWeight]]:
+def _require_registered_type(weight_type: object) -> tuple[WeightFormatId, type[QuantizedWeight]]:
     if not (isinstance(weight_type, type) and issubclass(weight_type, QuantizedWeight)):
         raise TypeError(f"expected a QuantizedWeight subclass, got {type(weight_type).__name__}")
     format_id = weight_type.format_id
-    if not format_id or _FORMAT_REGISTRY.get(format_id) is not weight_type:
+    if (
+        format_id not in ("convrot_int8", "convrot_trellis")
+        or _FORMAT_REGISTRY.get(format_id) is not weight_type
+    ):
         raise ValueError(f"{weight_type.__name__} is not a registered quantized weight format")
     return format_id, weight_type
 
@@ -92,10 +109,10 @@ def _validate_dtype_field(
 
 def _validate_and_normalize(
     weight_type: type[QuantizedWeight],
-    raw_metadata: Mapping[str, Any],
+    raw_metadata: Mapping[str, object],
     *,
     from_json: bool,
-) -> tuple[str, dict[str, Any], dict[str, Any]]:
+) -> tuple[WeightFormatId, dict[str, object], dict[str, object]]:
     format_id, resolved_type = _require_registered_type(weight_type)
     if not isinstance(raw_metadata, Mapping):
         raise TypeError(
@@ -115,8 +132,8 @@ def _validate_and_normalize(
     if extra:
         raise ValueError(f"{format_id!r} metadata received unexpected fields: {extra}")
 
-    runtime_meta: dict[str, Any] = {}
-    json_meta: dict[str, Any] = {"format": format_id}
+    runtime_meta: dict[str, object] = {}
+    json_meta: dict[str, object] = {"format": format_id}
     for key in expected_keys:
         raw_value = raw_metadata[key]
         if key == "dtype":
@@ -136,9 +153,9 @@ def _validate_and_normalize(
 class WeightMetadataSpec:
     """Validated, hashable single-weight metadata bridging JSON leaves and ``from_storage``."""
 
-    format: str
+    format: WeightFormatId
     weight_type: type[QuantizedWeight]
-    metadata: Mapping[str, Any]
+    metadata: Mapping[str, object]
 
     def __post_init__(self) -> None:
         format_id, runtime_meta, _ = _validate_and_normalize(
@@ -174,15 +191,15 @@ class WeightMetadataSpec:
         """``(payload_slot, offset_slot)`` pairs for variable-byte 3-D arena storage."""
         return self.weight_type.variable_storage_slots
 
-    def to_json_dict(self) -> dict[str, Any]:
+    def to_json_dict(self) -> dict[str, object]:
         """Return a deterministic JSON-serializable leaf dict for this weight."""
         return encode_weight_metadata(self)
 
 
 def encode_weight_metadata(
     weight: QuantizedWeight | type[QuantizedWeight] | WeightMetadataSpec,
-    metadata: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
+    metadata: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     """Encode a single quantized weight's format and attributes into a JSON-safe dict.
 
     Accepts a concrete or ``meta`` :class:`QuantizedWeight` instance (validating
@@ -219,7 +236,7 @@ def encode_weight_metadata(
     )
 
 
-def decode_weight_metadata(payload: Mapping[str, Any]) -> WeightMetadataSpec:
+def decode_weight_metadata(payload: Mapping[str, object]) -> WeightMetadataSpec:
     """Strictly validate and decode a single JSON-safe quantized weight metadata leaf."""
     if not isinstance(payload, Mapping):
         raise TypeError(
@@ -245,6 +262,7 @@ def decode_weight_metadata(payload: Mapping[str, Any]) -> WeightMetadataSpec:
 
 __all__ = [
     "SUPPORTED_WEIGHT_FORMATS",
+    "WeightFormatId",
     "WeightMetadataSpec",
     "decode_weight_metadata",
     "encode_weight_metadata",

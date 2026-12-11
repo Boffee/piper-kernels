@@ -290,7 +290,7 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
             name: value.clone(memory_format=torch.contiguous_format)
             for name, value in tensors.items()
         }
-        return cast(Self, type(self).__tensor_unflatten__(tensors, metadata, None, None))
+        return type(self).__tensor_unflatten__(tensors, metadata, None, None)
 
     @classmethod
     def _concat_rows(cls, weights: Sequence[QuantizedWeight]) -> Self:
@@ -308,7 +308,7 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         )
         if act_scale is not None:
             tensors["act_per_tensor_scale"] = act_scale
-        return cast(Self, cls.__tensor_unflatten__(tensors, metadata, None, None))
+        return cls.__tensor_unflatten__(tensors, metadata, None, None)
 
     def _require_matrix(self, operation: str) -> None:
         if self.ndim != 2:

@@ -521,7 +521,7 @@ def _canonicalize_storage_tensor(tensor: torch.Tensor, *, stacked_slot: bool) ->
     return tensor if ok else tensor.contiguous()
 
 
-class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatibleMethodOverride]
+class ConvRotTrellisTensor(QuantizedWeight):
     """Trellis v4 coded ConvRot weight for 2-D linear/embedding and 3-D stacked MoE execution.
 
     Supports two storage layouts on disk/transport (zero extra metadata keys):
@@ -759,7 +759,7 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         )
         if weight._uniform_bytes_per_block is None:
             weight._uniform_bytes_per_block = tensor_attributes.get("_uniform_bytes_per_block")
-        return cast(Self, weight)
+        return weight
 
     def __setstate__(self, state: object) -> None:
         super().__setstate__(state)
@@ -1407,12 +1407,12 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
             slots["act_per_tensor_scale"] = None
         return ColSlicePlan(slots=slots, metadata=metadata)
 
-    def empty_active(
+    def empty_active[TargetTensor: torch.Tensor](
         self,
-        target_type: type[torch.Tensor],
+        target_type: type[TargetTensor],
         *,
         device: torch.device | str,
-    ) -> torch.Tensor:
+    ) -> TargetTensor:
         """Allocate an uninitialized ``ConvRotInt8Tensor`` matching this Trellis weight."""
         self._require_matrix("empty_active")
         target_device = validate_empty_active_args(self, target_type, device)
@@ -1428,12 +1428,15 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
             if self.act_per_tensor_scale is None
             else torch.empty((), dtype=torch.float32, device=target_device)
         )
-        return ConvRotInt8Tensor(
-            qdata,
-            scale,
-            self.group_size,
-            self.dtype,
-            act_per_tensor_scale=act_scale,
+        return cast(
+            TargetTensor,
+            ConvRotInt8Tensor(
+                qdata,
+                scale,
+                self.group_size,
+                self.dtype,
+                act_per_tensor_scale=act_scale,
+            ),
         )
 
     def transcode_into(self, target: torch.Tensor) -> None:

@@ -116,7 +116,7 @@ def _estimate_block_scales_kernel(
     amax = tl.max(w_abs, axis=0)
     u_scale = tl.maximum(amax, _MIN_SCALE_TL)
     u_abs = w_abs / u_scale
-    u_amax = amax / u_scale  # pyright: ignore[reportOperatorIssue]
+    u_amax = amax / u_scale
     u_rms = tl.sqrt(tl.sum(u_abs * u_abs, axis=0) / block_size)
     u_floor = _MIN_SCALE_TL / u_scale
     u_lo = tl.maximum(u_rms * 0.85, u_floor)

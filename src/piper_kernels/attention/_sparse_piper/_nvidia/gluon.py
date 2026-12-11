@@ -352,7 +352,7 @@ def _compute_pair_k_bias_d128(
     mask_route_load: gl.constexpr = False,
 ):
     """Refresh the 8-pair D128 SMEM K-bias cache on boundaries and return one pair."""
-    local_pair = pair_index % _K_BIAS_GROUP_PAIRS  # pyright: ignore[reportOperatorIssue]
+    local_pair = pair_index % _K_BIAS_GROUP_PAIRS
     if local_pair == 0:
         _compute_k_bias_batch_d128(
             query_0,
@@ -748,14 +748,12 @@ def _accumulate_value_mean_step_d128(
     mma_layout: gl.constexpr,
 ):
     """Record one pair's V-mean metadata and flush 32-tile chunks or the final tail."""
-    local_pair = pair_index % _VALUE_MEAN_GROUP_PAIRS  # pyright: ignore[reportOperatorIssue]
+    local_pair = pair_index % _VALUE_MEAN_GROUP_PAIRS
     store_tile_column(tile_masses_shared, mass_0, local_pair * 2)
     store_tile_column(tile_masses_shared, mass_1, local_pair * 2 + 1)
     store_tile_column(pair_max_shared, block_max, local_pair)
     if is_final_pair:
-        chunk_offset = (
-            pair_index // _VALUE_MEAN_GROUP_PAIRS  # pyright: ignore[reportOperatorIssue]
-        ) * _VALUE_MEAN_GROUP_TILES
+        chunk_offset = (pair_index // _VALUE_MEAN_GROUP_PAIRS) * _VALUE_MEAN_GROUP_TILES
         accumulator_0, accumulator_1 = _accumulate_chunk_value_means_d128(
             accumulator_0,
             accumulator_1,

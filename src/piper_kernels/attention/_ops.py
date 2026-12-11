@@ -498,9 +498,7 @@ def _validate_sparse_routing(
         if not _is_positive_int(spec.coarse_key_blocks):
             raise ValueError("projected_attention coarse_key_blocks must be positive or None")
         max_coarse_blocks = (
-            cast(int, spec.block_lengths.numel())
-            if spec.block_lengths is not None
-            else query_blocks
+            spec.block_lengths.numel() if spec.block_lengths is not None else query_blocks
         )
         _check_block_bound(
             spec.coarse_key_blocks,
@@ -528,7 +526,7 @@ def _parse_attention_backend(attention: object) -> ProjectedAttentionBackend:
         raise ValueError(
             f"projected_attention attention must be 'piper' or 'sdpa', got {attention!r}"
         )
-    return cast(ProjectedAttentionBackend, attention)
+    return attention
 
 
 def _validate_piper_dense_backend(
@@ -849,7 +847,7 @@ def _apply_qk_norm_rope(
         )
     if cos is not None:
         assert sin is not None
-        rotary_dim = cast(int, cos.shape[1])
+        rotary_dim = cos.shape[1]
         calc_dtype = torch.float32 if out.dtype in _ACTIVATION_DTYPES else out.dtype
         rotary = out[..., :rotary_dim].to(dtype=calc_dtype)
         first, second = rotary.chunk(2, dim=-1)
@@ -1082,7 +1080,7 @@ def _run_general_single_slice(
                 k,
                 v,
                 gate_tensor,
-                routing=cast(Literal["mean", "minmax"], sparse_spec.module.routing),
+                routing=sparse_spec.module.routing,
                 coarse_scale=sparse_spec.coarse_scale,
                 coarse_key_blocks=sparse_spec.coarse_key_blocks,
                 block_lengths=sparse_spec.block_lengths,

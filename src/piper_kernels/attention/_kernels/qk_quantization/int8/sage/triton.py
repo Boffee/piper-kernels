@@ -47,7 +47,7 @@ def _hadamard_stage(
     head_dim: tl.constexpr,
     butterfly_distance: tl.constexpr,
 ):
-    rows: tl.constexpr = values.shape[0]  # pyright: ignore[reportAssignmentType]
+    rows: tl.constexpr = values.shape[0]
     outer: tl.constexpr = head_dim // (2 * butterfly_distance)
     grouped = tl.reshape(values, (rows, outer, 2, butterfly_distance))
     pairs = tl.permute(grouped, (0, 1, 3, 2))
@@ -250,7 +250,7 @@ def quantize_tile_centered_key_tile(
         2,
         _maximum_and_minimum,
     )
-    rotated_midpoint = 0.5 * (rotated_max + rotated_min)  # pyright: ignore[reportOperatorIssue]
+    rotated_midpoint = 0.5 * (rotated_max + rotated_min)
     rotated_center = tl.where(has_valid, rotated_midpoint, 0.0)
     centered = tl.where(valid_mask, grouped - rotated_center[:, :, None, :], 0.0)
     maximum = tl.max(tl.max(tl.abs(centered), axis=3), axis=2)

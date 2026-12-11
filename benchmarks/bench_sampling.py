@@ -27,7 +27,7 @@ def _capture_launched_kernels(fn: Callable[[], object]) -> list[str]:
     try:
         fn()
     finally:
-        runtime_knobs.launch_enter_hook = prev  # type: ignore[assignment]
+        runtime_knobs.launch_enter_hook = prev
     return launched
 
 

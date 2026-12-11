@@ -11,6 +11,7 @@ import torch
 from piper_kernels._validation import validate_finite_float, validate_positive_finite_float
 
 type InputActivation = Literal["gelu_tanh", "swiglu"]
+type PreparedActivationFormat = Literal["dense", "convrot_int8"]
 
 GELU_TANH_CUBIC_COEFFICIENT = 0.044715
 GELU_TANH_SCALE_COEFFICIENT = 0.7978845608028654
@@ -53,7 +54,7 @@ def parse_input_activation(activation_fn: str, *, name: str = "FFN") -> InputAct
         raise ValueError(
             f"{name} activation must be 'gelu_tanh' or 'swiglu', got {activation_fn!r}"
         )
-    return cast(InputActivation, activation_fn)
+    return activation_fn
 
 
 def input_activation_width(activation_fn: str | None) -> int:
@@ -66,7 +67,7 @@ def input_activation_width(activation_fn: str | None) -> int:
 class PreparedActivation:
     """Reusable prepared activation snapshot shared across linear, FFN, MoE, and attention ops."""
 
-    format: Literal["dense", "convrot_int8"]
+    format: PreparedActivationFormat
     data: torch.Tensor
     logical_dtype: torch.dtype
     leading_shape: tuple[int | torch.SymInt, ...]

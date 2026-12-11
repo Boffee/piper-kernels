@@ -18,6 +18,7 @@ from ._dispatch import (
 )
 from ._metadata import (
     SUPPORTED_WEIGHT_FORMATS,
+    WeightFormatId,
     WeightMetadataSpec,
     decode_weight_metadata,
     encode_weight_metadata,
@@ -38,6 +39,7 @@ __all__ = [
     "SlotSpan",
     "StridedSlotSpan",
     "WeightCapabilities",
+    "WeightFormatId",
     "WeightMetadataSpec",
     "decode_weight_metadata",
     "encode_weight_metadata",

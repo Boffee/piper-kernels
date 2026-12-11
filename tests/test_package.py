@@ -4,6 +4,7 @@ import importlib
 import subprocess
 import sys
 import textwrap
+import typing
 
 import pytest
 import torch
@@ -26,6 +27,7 @@ from piper_kernels.attention import (
 )
 from piper_kernels.cache import SlotCache
 from piper_kernels.ops import (
+    PreparedActivationFormat,
     causal_conv1d,
     conv3d,
     ffn,
@@ -41,6 +43,7 @@ from piper_kernels.ops import (
 )
 from piper_kernels.weights import (
     SUPPORTED_GROUP_SIZES,
+    SUPPORTED_WEIGHT_FORMATS,
     ColSlicePlan,
     ColSliceSlot,
     ConvRotInt8Tensor,
@@ -51,6 +54,8 @@ from piper_kernels.weights import (
     SlotSpan,
     StridedSlotSpan,
     WeightCapabilities,
+    WeightFormatId,
+    resolve_weight_format,
     shard_quantized_weight,
 )
 
@@ -88,6 +93,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "MoERouterScoring",
         "NormGateType",
         "PreparedActivation",
+        "PreparedActivationFormat",
         "ResidualScaleMode",
         "SpatialPaddingMode",
         "causal_conv1d",
@@ -121,6 +127,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "SlotSpan",
         "StridedSlotSpan",
         "WeightCapabilities",
+        "WeightFormatId",
         "WeightMetadataSpec",
         "decode_weight_metadata",
         "encode_weight_metadata",
@@ -290,6 +297,10 @@ def test_public_package_exports_and_canonical_identities() -> None:
 
     default_idx_cache = SparseIndexerKeyCache.empty(1, 4, 64)
     assert default_idx_cache.device == torch.device("cpu")
+    assert typing.get_args(WeightFormatId.__value__) == SUPPORTED_WEIGHT_FORMATS
+    assert typing.get_args(PreparedActivationFormat.__value__) == ("dense", "convrot_int8")
+    assert resolve_weight_format("convrot_int8") is ConvRotInt8Tensor
+    assert resolve_weight_format("convrot_trellis") is ConvRotTrellisTensor
 
     with pytest.raises(ValueError, match="'silu' or None"):
         causal_conv1d(

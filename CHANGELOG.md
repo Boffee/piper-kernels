@@ -23,6 +23,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   properties with `int | torch.SymInt`, updated `VERSIONING.md` to cover all seven public
   packages (adding `piper_kernels.cache`), and added an architecture guardrail enforcing
   self-contained public signatures.
+- Tightened public typing to eliminate all `Any` from the seven public packages: added and exported
+  `WeightFormatId` in `piper_kernels.weights` (with overloaded `resolve_weight_format` narrowing
+  literal format IDs) and `PreparedActivationFormat` in `piper_kernels.ops`, parameterized
+  `QuantizedWeight.empty_active` / `ConvRotTrellisTensor.empty_active` generically over
+  `target_type`, tightened public storage/metadata mappings to `Mapping[str, object]` /
+  `dict[str, object]`, and banned `Any` in the public API guardrail.
 
 ### Changed
 

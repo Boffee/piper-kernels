@@ -132,7 +132,7 @@ def _summarize_blocks(
             mean = _summarize_block_means(block_values, None, row_valid, mask_rows)
             return values, mean, mean, row_valid
         if mask_rows:
-            block_valid_layout: gl.constexpr = gl.SliceLayout(2, block_values.type.layout)  # pyright: ignore[reportAttributeAccessIssue]
+            block_valid_layout: gl.constexpr = gl.SliceLayout(2, block_values.type.layout)
             block_valid = gl.convert_layout(
                 gl.reshape(row_valid, [blocks, _GL_TILE_ROWS]), block_valid_layout
             )[:, :, None]
@@ -256,7 +256,7 @@ def _query_kernel(
     )
     raw_scale = fragments.int8_scale(gl.max(gl.max(gl.abs(smoothed), axis=2), axis=1))
     if mask_rows:
-        group_layout: gl.constexpr = raw_scale.type.layout  # pyright: ignore[reportAttributeAccessIssue]
+        group_layout: gl.constexpr = raw_scale.type.layout
         group_starts = first_row + gl.arange(0, groups, group_layout) * _GL_QUERY_SCALE_ROWS
         group_valid = _valid_rows(
             group_starts,
@@ -443,7 +443,7 @@ def _key_kernel(
         fragments.signed_hadamard(values, features), [tiles, _GL_TILE_ROWS, _GL_HEAD_DIM]
     )
     if mask_rows:
-        row_mask_layout: gl.constexpr = gl.SliceLayout(2, rotated.type.layout)  # pyright: ignore[reportAttributeAccessIssue]
+        row_mask_layout: gl.constexpr = gl.SliceLayout(2, rotated.type.layout)
         tile_row_valid = gl.convert_layout(
             gl.reshape(row_valid, [tiles, _GL_TILE_ROWS]), row_mask_layout
         )[:, :, None]
