@@ -202,7 +202,7 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
 
 # Legacy private-plumbing imports in tests/ (exempting reference, targets, vendor tuning/backend).
 _MAX_TEST_PRIVATE_IMPORT_FILES = 102
-_MAX_TEST_PRIVATE_IMPORTS = 330
+_MAX_TEST_PRIVATE_IMPORTS = 329
 
 # Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
 _MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 12
@@ -1100,6 +1100,26 @@ def test_four_role_detectors_catch_violations() -> None:
     assert any("arch predicate" in msg for msg in kernel_issues)
     assert any("launch" in msg for msg in kernel_issues)
     assert _vendor_kernel_purity_violations("from triton.experimental import gluon\n", set()) == []
+
+    shared_kernel_issues = _shared_kernel_purity_violations(
+        bad_kernel,
+        {
+            "piper_kernels.ops._conv3d.convrot.int8.dispatch",
+            "piper_kernels.ops._conv3d.convrot.int8.contracts.ConvolutionPlan",
+        },
+    )
+    assert any("torch" in msg for msg in shared_kernel_issues)
+    assert any("device_context" in msg for msg in shared_kernel_issues)
+    assert any("arch predicate" in msg for msg in shared_kernel_issues)
+    assert any("dispatch" in msg for msg in shared_kernel_issues)
+    assert any("ConvolutionPlan" in msg for msg in shared_kernel_issues)
+    assert (
+        _shared_kernel_purity_violations(
+            "import triton\nimport triton.language as tl\n",
+            {"piper_kernels.weights._convrot.triton"},
+        )
+        == []
+    )
 
     assert _vendor_init_docstring_only_violations("from . import backend, kernels, tuning\n")
     assert _vendor_init_docstring_only_violations('"""Doc."""\ndef __getattr__(n): return n\n')
@@ -2083,7 +2103,7 @@ def test_tuning_and_policy_modules_are_triton_free() -> None:
 _BANNED_TUNING_MODULES = frozenset(
     {"kernels", "launch", "dispatch", "driver", "_planning", "triton", "ops", "_ops"}
 )
-_BANNED_TUNING_CONTRACT_SUFFIXES = ("Plan", "Inputs", "Backend")
+_BANNED_TUNING_CONTRACT_SUFFIXES = ("Plan", "Inputs", "Operands", "Backend")
 _TYPE_IGNORE_COMMENT_RE = re.compile(r"#\s*(?:pyright\s*:|type\s*:\s*ignore)")
 
 
@@ -2279,6 +2299,10 @@ _BANNED_LAUNCHER_IMPORTS = frozenset({"tuning", "_tuning", "policy", "_policy", 
 _BANNED_VENDOR_KERNEL_IMPORTS = frozenset(
     {"tuning", "_tuning", "policy", "_policy", "backend", "launch"}
 )
+_BANNED_SHARED_KERNEL_IMPORTS = frozenset(
+    {"tuning", "_tuning", "policy", "_policy", "backend", "launch", "dispatch", "_ops", "ops"}
+)
+_BANNED_SHARED_KERNEL_CONTRACT_SUFFIXES = ("Plan", "Inputs", "Operands", "Backend", "Candidate")
 _NOQA_ARG_LIMIT_RE = re.compile(r"\bnoqa\b.*\bPLR091[37]\b")
 
 
@@ -2387,6 +2411,65 @@ def test_vendor_launchers_are_thin_runners() -> None:
         "Vendor launch.py modules must stay thin mechanical runners (no @jit kernels, "
         "no tuning/backend imports, no arch predicates — see docs/dev/accelerators.md): "
         f"{violations}"
+    )
+
+
+def _shared_kernel_purity_violations(
+    source: str,
+    import_targets: set[str],
+    filename: str = "<string>",
+) -> list[str]:
+    """Return 4-role purity violations for a shared ``kernels.py`` or ``kernels/`` module."""
+    tree = ast.parse(source, filename=filename)
+    issues: list[str] = []
+    for lineno in _runtime_torch_imports(tree):
+        issues.append(f"L{lineno}: runtime torch import (move host launches into dispatch.py)")
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Name) and node.id == "device_context") or (
+            isinstance(node, ast.Attribute) and node.attr == "device_context"
+        ):
+            issues.append(
+                f"L{node.lineno}: references device_context (move host launches into dispatch.py)"
+            )
+    for target in sorted(import_targets):
+        parts = target.split(".")
+        # Skip ``piper_kernels.<domain>`` so ``piper_kernels.ops.*`` is distinct from ``ops.py``.
+        if any(part in _BANNED_SHARED_KERNEL_IMPORTS for part in parts[2:]):
+            issues.append(f"forbidden host/tuning import ({target})")
+        if "contracts" in parts and parts[-1].endswith(_BANNED_SHARED_KERNEL_CONTRACT_SUFFIXES):
+            issues.append(f"forbidden host contract import ({target})")
+    for lineno, attr in _shared_arch_predicate_hits(source, filename):
+        issues.append(f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/")
+    return issues
+
+
+def test_four_role_shared_kernels_are_pure_gpu_compute() -> None:
+    """Keep 4-role shared kernels.py / kernels/ pure GPU compute (no torch, dispatch, or arch)."""
+    features = _discover_four_role_features()
+    assert features, "Expected at least one migrated 4-role feature under src/piper_kernels/"
+
+    offenders: dict[str, list[str]] = {}
+    for feature_rel in sorted(features):
+        feature_dir = _SRC_ROOT / feature_rel
+        kernel_paths: list[Path] = []
+        if (feature_dir / "kernels.py").is_file():
+            kernel_paths.append(feature_dir / "kernels.py")
+        if (feature_dir / "kernels").is_dir():
+            kernel_paths.extend(sorted(_iter_python_files(feature_dir / "kernels")))
+        for path in kernel_paths:
+            rel = path.relative_to(_SRC_ROOT)
+            issues = _shared_kernel_purity_violations(
+                path.read_text(encoding="utf-8"),
+                _resolve_src_import_targets(path),
+                rel.as_posix(),
+            )
+            if issues:
+                offenders[rel.as_posix()] = issues
+
+    assert not offenders, (
+        "Migrated 4-role shared kernels.py / kernels/ modules must stay pure GPU compute "
+        "(zero torch, zero device_context, zero tuning/backend/dispatch/ops/*Plan imports, "
+        f"zero arch predicates — see docs/dev/accelerators.md): {offenders}"
     )
 
 
@@ -2935,9 +3018,44 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
                 filename=str(req_path),
             )
         )
-    for legacy in ("_backend.py", "driver.py", "policy.py", "_policy.py"):
+    for legacy in (
+        "_backend.py",
+        "driver.py",
+        "policy.py",
+        "_policy.py",
+        "_schedule.py",
+        "_plan.py",
+    ):
         if (feature_dir / legacy).exists():
             issues.append(f"legacy {legacy} must be retired in migrated 4-role features")
+    shared_kernels_entry = (
+        feature_dir / "kernels.py"
+        if (feature_dir / "kernels.py").is_file()
+        else (
+            feature_dir / "kernels" / "__init__.py"
+            if (feature_dir / "kernels" / "__init__.py").is_file()
+            else None
+        )
+    )
+    if shared_kernels_entry is not None:
+        if (feature_dir / "triton.py").exists():
+            issues.append(
+                "legacy triton.py must be retired once shared kernels.py or kernels/ is present"
+            )
+        shared_source = shared_kernels_entry.read_text(encoding="utf-8")
+        entry_rel = shared_kernels_entry.relative_to(feature_dir).as_posix()
+        issues.extend(
+            f"{entry_rel}: {msg}"
+            for msg in _public_all_exports_violations(
+                shared_source, require_public=True, filename=str(shared_kernels_entry)
+            )
+        )
+        issues.extend(
+            f"{entry_rel}: {msg}"
+            for msg in _vendor_kernels_export_violations(
+                shared_source, set(), filename=str(shared_kernels_entry)
+            )
+        )
     shared_jit_kernels = _shared_feature_jit_kernel_names(feature_dir)
     for vendor in ("_amd", "_nvidia"):
         vdir = feature_dir / vendor

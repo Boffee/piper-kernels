@@ -1,4 +1,4 @@
-"""Shared ConvRot INT8 convolution kernels and execution-plan launch mechanics.
+"""Pure Triton GPU kernels for ConvRot INT8 3x3x3 convolution and input preparation.
 
 Arithmetic invariants:
 - GroupNorm statistics, affine transforms, SiLU, Hadamard rotation, rescaling,
@@ -11,13 +11,6 @@ Arithmetic invariants:
   or reflection (each reflection amount strictly smaller than its dimension).
   Kernel loads synthesize boundaries directly so preparation runs only on
   original pixels without materializing padded activations.
-
-Target schedules (selected in ``_policy.py``):
-- NVIDIA SM120 uses optional 16-byte-aligned weight TMA descriptors; SM8x uses
-  pointer loads and narrower tiles to avoid SM120 register pressure; RDNA4
-  (``gfx1200``/``gfx1201``) uses HIP rounding, pointer loads, LDS-only barrier
-  fences, and ``0x155555`` INT32 accumulator seeding on ``gfx1201``. Checkpoints
-  move across targets without scale conversion.
 """
 
 # Triton specializes Python literals as constexpr arguments inside JIT functions.
@@ -25,21 +18,17 @@ Target schedules (selected in ``_policy.py``):
 
 from __future__ import annotations
 
-import torch
 import triton
 import triton.language as tl
-from triton.tools.tensor_descriptor import TensorDescriptor
 
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights._convrot import triton as rotation_backend
 from piper_kernels.weights._convrot.int8 import triton as int8_kernels
 
-from ._policy import ConvolutionExecutionPlan, PreparationSchedule, output_shape
+GROUP_NORM_STATS_BLOCK = 4096
 
 
 @triton.jit
-def _prepare_channelwise_kernel(
+def prepare_channelwise_kernel(
     input_ptr,
     output_ptr,
     token_count,
@@ -111,7 +100,7 @@ def _prepare_channelwise_kernel(
 
 
 @triton.jit
-def _group_norm_partial_stats_kernel(
+def group_norm_partial_stats_kernel(
     input_ptr,
     partial_mean_ptr,
     partial_m2_ptr,
@@ -159,7 +148,7 @@ def _group_norm_partial_stats_kernel(
 
 
 @triton.jit
-def _group_norm_finalize_stats_kernel(
+def group_norm_finalize_stats_kernel(
     partial_mean_ptr,
     partial_m2_ptr,
     mean_ptr,
@@ -170,6 +159,7 @@ def _group_norm_finalize_stats_kernel(
     stats_block: tl.constexpr,
     epsilon: tl.constexpr,
 ):
+    """Merge per-chunk GroupNorm mean and M2 partials into framewise mean and rstd."""
     stats_row = tl.program_id(0)
     offsets = tl.arange(0, finalize_block)
     valid = offsets < chunk_count
@@ -185,7 +175,7 @@ def _group_norm_finalize_stats_kernel(
 
 
 @triton.jit
-def _conv3d_kernel(  # noqa: PLR0915
+def conv3d_kernel(  # noqa: PLR0915
     input_ptr,
     weight_ptr,
     weight_scale_ptr,
@@ -343,299 +333,10 @@ def _conv3d_kernel(  # noqa: PLR0915
     )
 
 
-def _prepare_input(
-    input,  # noqa: A002
-    group_size,
-    input_scale,
-    *,
-    schedule: PreparationSchedule,
-    accelerator_backend: str,
-    norm_weight=None,
-    norm_bias=None,
-    mean=None,
-    rstd=None,
-    norm_groups: int = 1,
-):
-    batch, channels, frames, height, width = input.shape
-    token_volume = frames * height * width
-    token_count = batch * token_volume
-    qdata = torch.empty(
-        (batch, frames, height, width, channels),
-        device=input.device,
-        dtype=torch.int8,
-    )
-    block_m, num_warps = schedule
-    has_group_norm = norm_weight is not None and norm_bias is not None
-    with device_context(input.device):
-        _prepare_channelwise_kernel[(triton.cdiv(token_count, block_m),)](
-            input,
-            qdata,
-            token_count,
-            token_volume=token_volume,
-            input_height=height,
-            input_width=width,
-            stride_batch=input.stride(0),
-            stride_channel=input.stride(1),
-            stride_frame=input.stride(2),
-            stride_height=input.stride(3),
-            stride_width=input.stride(4),
-            channels=channels,
-            group_size=group_size,
-            input_scale=input_scale,
-            accelerator_backend=accelerator_backend,
-            block_m=block_m,
-            has_group_norm_silu=has_group_norm,
-            affine_weight_ptr=norm_weight,
-            affine_bias_ptr=norm_bias,
-            mean_ptr=mean,
-            rstd_ptr=rstd,
-            affine_weight_stride=norm_weight.stride(0) if norm_weight is not None else 1,
-            affine_bias_stride=norm_bias.stride(0) if norm_bias is not None else 1,
-            frames=frames if has_group_norm else 1,
-            groups=norm_groups if has_group_norm else 1,
-            channels_per_group=(channels // norm_groups) if has_group_norm else 1,
-            num_warps=num_warps,
-        )
-    return qdata
-
-
-def _prepare_group_norm_silu_input(
-    input,  # noqa: A002
-    norm_weight,
-    norm_bias,
-    norm_groups,
-    norm_epsilon,
-    group_size,
-    input_scale,
-    *,
-    schedule: PreparationSchedule,
-    accelerator_backend: str,
-):
-    batch, channels, frames, height, width = input.shape
-    channels_per_group = channels // norm_groups
-    reduction_size = channels_per_group * height * width
-    stats_rows = batch * frames * norm_groups
-    stats_block = 4096
-    chunk_count = int(triton.cdiv(reduction_size, stats_block))
-    partial_mean = torch.empty(
-        (stats_rows, chunk_count),
-        device=input.device,
-        dtype=torch.float32,
-    )
-    partial_m2 = torch.empty_like(partial_mean)
-    mean = torch.empty(stats_rows, device=input.device, dtype=torch.float32)
-    rstd = torch.empty_like(mean)
-    with device_context(input.device):
-        _group_norm_partial_stats_kernel[(stats_rows, chunk_count)](
-            input,
-            partial_mean,
-            partial_m2,
-            spatial_size=height * width,
-            input_width=width,
-            frames=frames,
-            groups=norm_groups,
-            channels_per_group=channels_per_group,
-            stride_batch=input.stride(0),
-            stride_channel=input.stride(1),
-            stride_frame=input.stride(2),
-            stride_height=input.stride(3),
-            stride_width=input.stride(4),
-            stats_block=stats_block,
-            num_warps=8,
-        )
-        finalize_block = triton.next_power_of_2(chunk_count)
-        _group_norm_finalize_stats_kernel[(stats_rows,)](
-            partial_mean,
-            partial_m2,
-            mean,
-            rstd,
-            reduction_size=reduction_size,
-            chunk_count=chunk_count,
-            finalize_block=finalize_block,
-            stats_block=stats_block,
-            epsilon=norm_epsilon,
-            num_warps=4,
-        )
-    return _prepare_input(
-        input,
-        group_size,
-        input_scale,
-        schedule=schedule,
-        accelerator_backend=accelerator_backend,
-        norm_weight=norm_weight,
-        norm_bias=norm_bias,
-        mean=mean,
-        rstd=rstd,
-        norm_groups=norm_groups,
-    )
-
-
-def _conv3d_prepared(
-    input_qdata,
-    weight_qdata,
-    weight_scale,
-    bias,
-    input_scale,
-    stride,
-    *,
-    execution_plan: ConvolutionExecutionPlan,
-    padding,
-    spatial_reflection,
-    residual,
-):
-    batch, input_frames, input_height, input_width, input_channels = input_qdata.shape
-    output_channels = weight_qdata.shape[0]
-    shape = output_shape(
-        (batch, input_channels, input_frames, input_height, input_width),
-        output_channels,
-        stride,
-        padding,
-    )
-    _, _, output_frames, output_height, output_width = shape
-    output = torch.empty(shape, device=input_qdata.device, dtype=torch.float16)
-    bias_pointer = bias if bias is not None else output
-    residual_pointer = residual if residual is not None else output
-    residual_strides = residual.stride() if residual is not None else output.stride()
-    rows = batch * output_frames * output_height * output_width
-    schedule = execution_plan.convolution
-    use_weight_descriptor = execution_plan.use_weight_descriptor
-    with device_context(input_qdata.device):
-        weight_argument = (
-            TensorDescriptor(
-                base=weight_qdata,
-                shape=[output_channels, 27 * input_channels],
-                strides=[27 * input_channels, 1],
-                block_shape=[schedule.block_n, schedule.block_k],
-            )
-            if use_weight_descriptor
-            else weight_qdata
-        )
-        _conv3d_kernel[
-            (triton.cdiv(rows, schedule.block_m), triton.cdiv(output_channels, schedule.block_n))
-        ](
-            input_qdata,
-            weight_argument,
-            weight_scale,
-            bias_pointer,
-            residual_pointer,
-            output,
-            rows,
-            output_channels,
-            input_scale,
-            input_channels=input_channels,
-            input_frames=input_frames,
-            input_height=input_height,
-            input_width=input_width,
-            output_frames=output_frames,
-            output_height=output_height,
-            output_width=output_width,
-            stride_frames=stride[0],
-            stride_height=stride[1],
-            stride_width=stride[2],
-            block_m=schedule.block_m,
-            block_n=schedule.block_n,
-            block_k=schedule.block_k,
-            bias_stride=bias.stride(0) if bias is not None else 1,
-            has_bias=bias is not None,
-            has_residual=residual is not None,
-            residual_contiguous=residual is not None and residual.is_contiguous(),
-            padding_front=padding[4],
-            padding_top=padding[2],
-            padding_left=padding[0],
-            spatial_reflection=spatial_reflection,
-            use_weight_descriptor=use_weight_descriptor,
-            residual_stride_batch=residual_strides[0],
-            residual_stride_channel=residual_strides[1],
-            residual_stride_frame=residual_strides[2],
-            residual_stride_height=residual_strides[3],
-            residual_stride_width=residual_strides[4],
-            loop_num_stages=schedule.num_stages,
-            accumulator_seed=execution_plan.accumulator_seed,
-            num_warps=schedule.num_warps,
-            num_stages=schedule.num_stages,
-            **lds_only_fence_options(execution_plan.lds_only_fences),
-        )
-    return output
-
-
-def conv3d(
-    input,  # noqa: A002
-    weight_qdata,
-    weight_scale,
-    bias,
-    group_size,
-    input_scale,
-    stride,
-    *,
-    execution_plan: ConvolutionExecutionPlan,
-    accelerator_backend: str,
-    padding,
-    spatial_reflection,
-    residual,
-):
-    prepared = _prepare_input(
-        input,
-        group_size,
-        input_scale,
-        schedule=execution_plan.preparation,
-        accelerator_backend=accelerator_backend,
-    )
-    return _conv3d_prepared(
-        prepared,
-        weight_qdata,
-        weight_scale,
-        bias,
-        input_scale,
-        stride,
-        execution_plan=execution_plan,
-        padding=padding,
-        spatial_reflection=spatial_reflection,
-        residual=residual,
-    )
-
-
-def group_norm_silu_conv3d(
-    input,  # noqa: A002
-    norm_weight,
-    norm_bias,
-    norm_groups,
-    norm_epsilon,
-    weight_qdata,
-    weight_scale,
-    bias,
-    group_size,
-    input_scale,
-    stride,
-    *,
-    execution_plan: ConvolutionExecutionPlan,
-    accelerator_backend: str,
-    padding,
-    spatial_reflection,
-    residual,
-):
-    prepared = _prepare_group_norm_silu_input(
-        input,
-        norm_weight,
-        norm_bias,
-        norm_groups,
-        norm_epsilon,
-        group_size,
-        input_scale,
-        schedule=execution_plan.preparation,
-        accelerator_backend=accelerator_backend,
-    )
-    return _conv3d_prepared(
-        prepared,
-        weight_qdata,
-        weight_scale,
-        bias,
-        input_scale,
-        stride,
-        execution_plan=execution_plan,
-        padding=padding,
-        spatial_reflection=spatial_reflection,
-        residual=residual,
-    )
-
-
-__all__ = ["conv3d", "group_norm_silu_conv3d"]
+__all__ = [
+    "GROUP_NORM_STATS_BLOCK",
+    "conv3d_kernel",
+    "group_norm_finalize_stats_kernel",
+    "group_norm_partial_stats_kernel",
+    "prepare_channelwise_kernel",
+]

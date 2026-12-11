@@ -7,7 +7,7 @@ from torch.nn import functional
 
 from piper_kernels.weights._convrot._rotation import rotate_groups
 
-from ._policy import Padding
+from .contracts import Padding
 
 
 def _prepare_input(

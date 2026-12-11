@@ -12,16 +12,14 @@ from typing import cast
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import validate_positive_finite_float
 from piper_kernels.weights._convrot.int8._quantization import (
     validate_activation_scale,
     validate_storage,
 )
 
-from . import _policy
-from . import triton as _triton_backend
-from ._policy import Padding, output_shape
+from . import dispatch
+from .contracts import Conv3dOperands, Padding, output_shape
 
 
 def _validate_weight(
@@ -178,23 +176,6 @@ def _validate_inference(tensors: Sequence[torch.Tensor | None]) -> None:
         raise RuntimeError("ConvRot INT8 Conv3D is inference-only and does not support autograd")
 
 
-def _select_native_backend(input: torch.Tensor) -> tuple[object, AcceleratorTarget] | None:  # noqa: A002
-    """Return the shared Triton module and target when supported, else None."""
-    target = AcceleratorTarget.from_device(input.device)
-    if not _policy.supports_target(target):
-        return None
-    return _triton_backend, target
-
-
-def _require_native_backend(input: torch.Tensor) -> AcceleratorTarget:  # noqa: A002
-    native = _select_native_backend(input)
-    if native is None:
-        raise ValueError(
-            f"ConvRot INT8 Conv3D requires a supported CUDA or ROCm GPU, got {input.device}"
-        )
-    return native[1]
-
-
 @torch.library.custom_op(
     "piper_kernels::convrot_int8_conv3d",
     mutates_args=(),
@@ -226,52 +207,29 @@ def _conv3d_op(  # noqa: PLR0913, PLR0917
             "ConvRot INT8 Conv3D framewise GroupNorm requires norm_weight, norm_bias, "
             "and positive norm_groups"
         )
-    stride_tuple = cast(tuple[int, int, int], tuple(stride))
-    padding_tuple = cast(Padding, tuple(padding))
-    target = _require_native_backend(input)
-    plan = _policy.default_execution_plan(
-        input,
-        weight_qdata,
-        stride_tuple,
-        group_norm=has_norm,
-        padding=padding_tuple,
-        target=target,
+    operands = Conv3dOperands(
+        weight_qdata=weight_qdata,
+        weight_scale=weight_scale,
+        bias=bias,
+        input_scale=input_scale,
+        stride=cast(tuple[int, int, int], tuple(stride)),
+        padding=cast(Padding, tuple(padding)),
+        spatial_reflection=spatial_reflection,
+        residual=residual,
     )
     if has_norm:
         assert norm_weight is not None
         assert norm_bias is not None
-        return _triton_backend.group_norm_silu_conv3d(
+        return dispatch.group_norm_silu_conv3d(
             input,
-            norm_weight,
-            norm_bias,
-            norm_groups,
-            norm_epsilon,
-            weight_qdata,
-            weight_scale,
-            bias,
-            group_size,
-            input_scale,
-            stride_tuple,
-            execution_plan=plan,
-            accelerator_backend=target.backend,
-            padding=padding_tuple,
-            spatial_reflection=spatial_reflection,
-            residual=residual,
+            operands,
+            group_size=group_size,
+            norm_weight=norm_weight,
+            norm_bias=norm_bias,
+            norm_groups=norm_groups,
+            norm_epsilon=norm_epsilon,
         )
-    return _triton_backend.conv3d(
-        input,
-        weight_qdata,
-        weight_scale,
-        bias,
-        group_size,
-        input_scale,
-        stride_tuple,
-        execution_plan=plan,
-        accelerator_backend=target.backend,
-        padding=padding_tuple,
-        spatial_reflection=spatial_reflection,
-        residual=residual,
-    )
+    return dispatch.conv3d(input, operands, group_size=group_size)
 
 
 @_conv3d_op.register_fake

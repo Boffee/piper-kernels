@@ -22,6 +22,8 @@ from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.targets import RDNA4_INT8_ACCUMULATOR_SEED, AcceleratorTarget
 from scripts.autotune import _precompile, engine
+from scripts.autotune.convrot_int8_conv3d import amd as amd_conv3d_stages
+from scripts.autotune.convrot_int8_conv3d import nvidia as nv_conv3d_stages
 from scripts.autotune.convrot_int8_linear import amd as amd_int8_stages
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_stages
 from scripts.autotune.trellis_kv import nvidia as nv_stages
@@ -1137,6 +1139,10 @@ def test_convrot_int8_linear_rule_compression() -> None:
             assert core, (amd_arch, shape)
     int8_cov = [row for row in engine.stage_coverage_summary() if "convrot/int8" in row[0]]
     assert int8_cov == [
+        ("ops/_conv3d/convrot/int8/_amd", "preparation", "writable"),
+        ("ops/_conv3d/convrot/int8/_amd", "convolution", "writable"),
+        ("ops/_conv3d/convrot/int8/_nvidia", "preparation", "writable"),
+        ("ops/_conv3d/convrot/int8/_nvidia", "convolution", "writable"),
         ("ops/_linear/convrot/int8/_amd", "gemm", "writable"),
         ("ops/_linear/convrot/int8/_nvidia", "gemm", "writable"),
     ]
@@ -1345,3 +1351,123 @@ def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing
     nv_tuning.validate_tuning(nv_rebuilt, arch="sm120")
     for res in nv_results:
         assert nv_linear_stages._match_nv_gemv_prod(nv_rebuilt, res.shape) == res.winner
+
+
+def test_convrot_int8_conv3d_rule_compression() -> None:
+    """Verify ConvRot INT8 Conv3D autotune describe, 100% coverage, and lossless rule builders."""
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+
+    for stage_defn, tgt, token, cov in (
+        (nv_conv3d_stages.PREPARATION, sm120, "NvidiaPreparationConfig", "16/16"),
+        (nv_conv3d_stages.CONVOLUTION, sm120, "NvidiaConvolutionConfig", "24/24"),
+        (nv_conv3d_stages.CONVOLUTION, sm89, "NvidiaConvolutionConfig", "24/24"),
+        (amd_conv3d_stages.PREPARATION, gfx1201, "AmdPreparationConfig", "5/5"),
+        (amd_conv3d_stages.CONVOLUTION, gfx1201, "AmdConvolutionConfig", "25/25"),
+    ):
+        desc = engine.describe_stage_space(stage_defn, tgt)
+        assert token in desc
+        assert f"Production coverage: {cov}" in desc
+
+    # Round-trip NVIDIA preparation and convolution production winners through rule builders.
+    nv_sm120 = nv_conv3d_stages.nv_tuning.ARCH_TUNINGS["sm120"]
+    nv_prep_results = tuple(
+        engine.ShapeResult(
+            shape=shape,
+            winner=nv_conv3d_stages._match_nvidia_preparation_prod(nv_sm120, shape),
+            winner_ms=0.1,
+            winner_spills=0,
+            prod_cfg=nv_conv3d_stages._match_nvidia_preparation_prod(nv_sm120, shape),
+            prod_ms=0.1,
+            evaluated=1,
+        )
+        for shape in nv_conv3d_stages.PREPARATION.shapes
+    )
+    nv_prep_rules = nv_conv3d_stages.build_nvidia_preparation_rules(
+        engine.StageReport("convrot_int8_conv3d.preparation", nv_prep_results, 0.0, 0.0, 0.0)
+    )
+    nv_prep_rebuilt = engine.replace(
+        nv_sm120, preparation=engine.replace(nv_sm120.preparation, rules=nv_prep_rules)
+    )
+    nv_conv3d_stages.nv_tuning.validate_tuning(nv_prep_rebuilt, arch="sm120")
+    for res in nv_prep_results:
+        assert (
+            nv_conv3d_stages._match_nvidia_preparation_prod(nv_prep_rebuilt, res.shape)
+            == res.winner
+        )
+
+    nv_conv_results = tuple(
+        engine.ShapeResult(
+            shape=shape,
+            winner=nv_conv3d_stages._match_nvidia_convolution_prod(nv_sm120, shape),
+            winner_ms=0.1,
+            winner_spills=0,
+            prod_cfg=nv_conv3d_stages._match_nvidia_convolution_prod(nv_sm120, shape),
+            prod_ms=0.1,
+            evaluated=1,
+        )
+        for shape in nv_conv3d_stages.CONVOLUTION.shapes
+    )
+    nv_conv_rules = nv_conv3d_stages.build_nvidia_convolution_rules(
+        engine.StageReport("convrot_int8_conv3d.convolution", nv_conv_results, 0.0, 0.0, 0.0)
+    )
+    nv_conv_rebuilt = engine.replace(
+        nv_sm120, convolution=engine.replace(nv_sm120.convolution, rules=nv_conv_rules)
+    )
+    nv_conv3d_stages.nv_tuning.validate_tuning(nv_conv_rebuilt, arch="sm120")
+    for res in nv_conv_results:
+        assert (
+            nv_conv3d_stages._match_nvidia_convolution_prod(nv_conv_rebuilt, res.shape)
+            == res.winner
+        )
+
+    # Round-trip AMD preparation and convolution production winners through rule builders.
+    amd_1201 = amd_conv3d_stages.amd_tuning.ARCH_TUNINGS["gfx1201"]
+    amd_prep_results = tuple(
+        engine.ShapeResult(
+            shape=shape,
+            winner=amd_conv3d_stages._match_amd_preparation_prod(amd_1201, shape),
+            winner_ms=0.1,
+            winner_spills=0,
+            prod_cfg=amd_conv3d_stages._match_amd_preparation_prod(amd_1201, shape),
+            prod_ms=0.1,
+            evaluated=1,
+        )
+        for shape in amd_conv3d_stages.PREPARATION.shapes
+    )
+    amd_prep_rules = amd_conv3d_stages.build_amd_preparation_rules(
+        engine.StageReport("convrot_int8_conv3d.preparation", amd_prep_results, 0.0, 0.0, 0.0)
+    )
+    amd_prep_rebuilt = engine.replace(
+        amd_1201, preparation=engine.replace(amd_1201.preparation, rules=amd_prep_rules)
+    )
+    amd_conv3d_stages.amd_tuning.validate_tuning(amd_prep_rebuilt, arch="gfx1201")
+    for res in amd_prep_results:
+        assert (
+            amd_conv3d_stages._match_amd_preparation_prod(amd_prep_rebuilt, res.shape) == res.winner
+        )
+
+    amd_conv_results = tuple(
+        engine.ShapeResult(
+            shape=shape,
+            winner=amd_conv3d_stages._match_amd_convolution_prod(amd_1201, shape),
+            winner_ms=0.1,
+            winner_spills=0,
+            prod_cfg=amd_conv3d_stages._match_amd_convolution_prod(amd_1201, shape),
+            prod_ms=0.1,
+            evaluated=1,
+        )
+        for shape in amd_conv3d_stages.CONVOLUTION.shapes
+    )
+    amd_conv_rules = amd_conv3d_stages.build_amd_convolution_rules(
+        engine.StageReport("convrot_int8_conv3d.convolution", amd_conv_results, 0.0, 0.0, 0.0)
+    )
+    amd_conv_rebuilt = engine.replace(
+        amd_1201, convolution=engine.replace(amd_1201.convolution, rules=amd_conv_rules)
+    )
+    amd_conv3d_stages.amd_tuning.validate_tuning(amd_conv_rebuilt, arch="gfx1201")
+    for res in amd_conv_results:
+        assert (
+            amd_conv3d_stages._match_amd_convolution_prod(amd_conv_rebuilt, res.shape) == res.winner
+        )

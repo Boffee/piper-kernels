@@ -7,12 +7,14 @@ import torch
 from _accelerators import rdna4_available
 from torch.nn import functional
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import conv3d
 from piper_kernels.ops._conv3d.convrot.int8 import (
-    _policy,
+    contracts,
+    dispatch,
     reference,
 )
-from piper_kernels.ops._conv3d.convrot.int8 import triton as shared
+from piper_kernels.ops._conv3d.convrot.int8._amd import backend as amd_backend
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _CAUSAL_PADDING = {
@@ -48,19 +50,21 @@ def test_preparation_matches_reference(channels, group_size, dtype):
     activation[:, :, 0, 0, 1] = -32
     activation = activation.transpose(3, 4)
     scale = torch.tensor(0.125, device="cuda")
-    schedule = _policy._amd_preparation_schedule(channels)
-    actual = shared._prepare_input(
-        activation, group_size, scale, schedule=schedule, accelerator_backend="hip"
+    plan = amd_backend.BACKEND.select_preparation_plan(
+        AcceleratorTarget("hip", "gfx1201"), channels=channels
+    )
+    actual = dispatch.prepare_input(
+        activation, group_size, scale, plan=plan, accelerator_backend="hip"
     )
     expected = reference._prepare_input(activation, group_size, scale)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     assert actual.min() == -128
     assert actual.max() == 127
-    actual = shared._prepare_input(
+    actual = dispatch.prepare_input(
         torch.zeros_like(activation),
         group_size,
         scale,
-        schedule=schedule,
+        plan=plan,
         accelerator_backend="hip",
     )
     assert torch.count_nonzero(actual) == 0
@@ -79,23 +83,25 @@ def test_prepared_convolution_matches_exact_integer_accumulation(channels, paddi
     weight_scale = torch.full((outputs, 1), 0.004, device="cuda")
     stride = (2, 2, 1)
     pads = _CAUSAL_PADDING[padding]
-    actual = shared._conv3d_prepared(
+    actual = dispatch.conv3d_prepared(
         prepared,
-        weight,
-        weight_scale,
-        None,
-        input_scale,
-        stride,
-        execution_plan=_policy.default_execution_plan(
+        contracts.Conv3dOperands(
+            weight_qdata=weight,
+            weight_scale=weight_scale,
+            bias=None,
+            input_scale=input_scale,
+            stride=stride,
+            padding=pads,
+            spatial_reflection=padding != "none",
+            residual=None,
+        ),
+        execution_plan=dispatch.default_execution_plan(
             prepared.permute(0, 4, 1, 2, 3),
             weight,
             stride,
             group_norm=False,
             padding=pads,
         ),
-        padding=pads,
-        spatial_reflection=padding != "none",
-        residual=None,
     )
     padded = prepared.permute(0, 4, 1, 2, 3).float()
     if padding != "none":
@@ -197,7 +203,7 @@ def test_wide_seeded_convolution_matches_exact_integer_accumulation(channels, fu
             (batch, outputs, frames, height, width), 0.5, device="cuda", dtype=torch.float16
         )
     pads = _CAUSAL_PADDING["reflect"]
-    production_plan = _policy.default_execution_plan(
+    production_plan = dispatch.default_execution_plan(
         prepared.permute(0, 4, 1, 2, 3),
         weight,
         (1, 1, 1),
@@ -206,45 +212,23 @@ def test_wide_seeded_convolution_matches_exact_integer_accumulation(channels, fu
     )
     wide_seeded_plan = replace(
         production_plan,
-        convolution=_policy.ConvolutionSchedule(128, 256, 64, 8, 2),
+        convolution=contracts.ConvolutionPlan(128, 256, 64, 8, 2),
         accumulator_seed=0x155555,
     )
     wide_unseeded_plan = replace(wide_seeded_plan, accumulator_seed=0)
-    kwargs = {
-        "padding": pads,
-        "spatial_reflection": True,
-        "residual": residual,
-    }
-    seeded = shared._conv3d_prepared(
-        prepared,
-        weight,
-        weight_scale,
-        bias,
-        input_scale,
-        (1, 1, 1),
-        execution_plan=wide_seeded_plan,
-        **kwargs,
+    operands = contracts.Conv3dOperands(
+        weight_qdata=weight,
+        weight_scale=weight_scale,
+        bias=bias,
+        input_scale=input_scale,
+        stride=(1, 1, 1),
+        padding=pads,
+        spatial_reflection=True,
+        residual=residual,
     )
-    unseeded = shared._conv3d_prepared(
-        prepared,
-        weight,
-        weight_scale,
-        bias,
-        input_scale,
-        (1, 1, 1),
-        execution_plan=wide_unseeded_plan,
-        **kwargs,
-    )
-    production = shared._conv3d_prepared(
-        prepared,
-        weight,
-        weight_scale,
-        bias,
-        input_scale,
-        (1, 1, 1),
-        execution_plan=production_plan,
-        **kwargs,
-    )
+    seeded = dispatch.conv3d_prepared(prepared, operands, execution_plan=wide_seeded_plan)
+    unseeded = dispatch.conv3d_prepared(prepared, operands, execution_plan=wide_unseeded_plan)
+    production = dispatch.conv3d_prepared(prepared, operands, execution_plan=production_plan)
     torch.testing.assert_close(seeded, unseeded, atol=0, rtol=0)
     padded = functional.pad(
         prepared.permute(0, 4, 1, 2, 3).float(), (1, 1, 1, 1, 0, 0), mode="reflect"

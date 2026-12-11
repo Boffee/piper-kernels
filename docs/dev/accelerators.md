@@ -57,10 +57,16 @@ control plane, per-accelerator compute & tuning**:
        invoking `kernels/` — strictly **zero `@jit` decorators, zero `tuning`/`backend.py` imports,
        zero hardware-arch predicates, and zero `PLR0913`/`PLR0917` arg-limit `# noqa`
        suppressions** (`test_vendor_launchers_are_thin_runners`).
-     - `kernels/`: 100% pure `@triton.jit` / `@gluon.jit` / ISA GPU compute — strictly **zero
+     - `kernels/` *(optional when all GPU kernels live in shared `kernels.py` or `kernels/`)*: 100%
+       pure `@triton.jit` / `@gluon.jit` / ISA GPU compute — strictly **zero
        runtime `torch` imports, zero `device_context`, zero `tuning`/`backend.py`/`launch.py`
        imports, and zero hardware-arch predicates** (`test_vendor_kernels_are_pure_gpu_compute`,
-       `test_kernel_packages_do_not_import_tuning`).
+       `test_kernel_packages_do_not_import_tuning`). Shared-kernel 4-role features place pure
+       `@triton.jit` / `@gluon.jit` compute in top-level `kernels.py` or `kernels/` (retiring
+       legacy `triton.py`, exporting only public `*_kernel` functions and `ALL_CAPS` ABI constants,
+       and obeying the same zero-`torch` / zero-`device_context` / zero-`dispatch`/`tuning`/`*Plan`
+       purity wall via `test_four_role_shared_kernels_are_pure_gpu_compute`), while `dispatch.py`
+       owns shared host buffer allocation, `device_context` launches, and vendor routing.
      - `__init__.py` (vendor root): stays docstring-only (no imports, no `__getattr__`) so
        callers use plain direct submodule imports and importing `tuning` never loads Triton or
        GPU kernels (`test_migrated_vendor_inits_are_docstring_only`).
@@ -72,7 +78,8 @@ control plane, per-accelerator compute & tuning**:
     `test_four_role_features_have_zero_legacy_escapes`): every migrated 4-role feature
     standardizes on `contracts.py` + `dispatch.py` (stateless functions by default; only wrap in
     an adapter class when external domains inject it), retires legacy `_backend.py`, `driver.py`,
-    and `policy.py` / `_policy.py` files, and maintains **zero** shared arch predicates outside
+    `policy.py` / `_policy.py`, `_schedule.py`, and `_plan.py` files, and maintains **zero** shared
+    arch predicates outside
     `_nvidia/`/`_amd/`, **zero** non-dispatch inline imports, and **zero** internal `TYPE_CHECKING`
     imports. All 6 public seam modules (`contracts.py`, `dispatch.py`, `tuning.py`, `backend.py`,
     `launch.py`, `kernels/__init__.py`) declare explicit `__all__` (private helper modules such as

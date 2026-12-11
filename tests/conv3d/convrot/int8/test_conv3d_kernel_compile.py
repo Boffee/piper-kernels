@@ -12,8 +12,19 @@ from triton.compiler import ASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._conv3d.convrot.int8 import _policy
-from piper_kernels.ops._conv3d.convrot.int8 import triton as kernels
+from piper_kernels.ops._conv3d.convrot.int8 import contracts, kernels
+from piper_kernels.ops._conv3d.convrot.int8._amd import backend as amd_backend
+from piper_kernels.ops._conv3d.convrot.int8._nvidia import backend as nv_backend
+
+
+def _select_plan(
+    target: AcceleratorTarget,
+    inputs: contracts.Conv3dPlanInputs,
+    *,
+    convolution_plan: contracts.ConvolutionPlan | None = None,
+) -> contracts.ConvolutionExecutionPlan:
+    vendor = amd_backend.BACKEND if target.is_amd_hip else nv_backend.BACKEND
+    return vendor.select_execution_plan(target, inputs, convolution_plan=convolution_plan)
 
 
 def _conv3d_source(
@@ -30,7 +41,7 @@ def _conv3d_source(
     accumulator_seed=0,
 ):
     return ASTSource(
-        kernels._conv3d_kernel,
+        kernels.conv3d_kernel,
         {
             "input_ptr": "*i8",
             "weight_ptr": "*i8",
@@ -89,18 +100,20 @@ def _compile_conv3d(
     rows,
     has_bias,
     has_residual,
-    convolution_schedule=None,
+    convolution_plan=None,
 ):
-    plan = _policy.select_execution_plan(
+    plan = _select_plan(
         AcceleratorTarget.from_compiler_target(target),
-        channels=channels,
-        outputs=outputs,
-        input_rows=rows,
-        output_rows=rows,
-        output_height=17,
-        weight_aligned=True,
-        group_norm=False,
-        convolution_schedule=convolution_schedule,
+        contracts.Conv3dPlanInputs(
+            channels=channels,
+            outputs=outputs,
+            input_rows=rows,
+            output_rows=rows,
+            output_height=17,
+            weight_aligned=True,
+            group_norm=False,
+        ),
+        convolution_plan=convolution_plan,
     )
     schedule = plan.convolution
     # Cover ordinary valid convolution as well as causal spatial reflection
@@ -163,15 +176,17 @@ def test_convolution_compiles_to_integer_matrix_instructions(channels, rows, tar
 def test_sm120_contiguous_residual_avoids_uncoalesced_spills():
     target = GPUTarget("cuda", 120, 32)
     rows = 5 * 68 * 120
-    plan = _policy.select_execution_plan(
+    plan = _select_plan(
         AcceleratorTarget.from_compiler_target(target),
-        channels=512,
-        outputs=512,
-        input_rows=rows,
-        output_rows=rows,
-        output_height=68,
-        weight_aligned=True,
-        group_norm=False,
+        contracts.Conv3dPlanInputs(
+            channels=512,
+            outputs=512,
+            input_rows=rows,
+            output_rows=rows,
+            output_height=68,
+            weight_aligned=True,
+            group_norm=False,
+        ),
     )
     schedule = plan.convolution
     assert schedule.block_m == 128
@@ -206,7 +221,7 @@ def test_amd_seeded_convolution_compile_invariants():
         rows=16384,
         has_bias=False,
         has_residual=False,
-        convolution_schedule=_policy.ConvolutionSchedule(128, 256, 64, 8, 2),
+        convolution_plan=contracts.ConvolutionPlan(128, 256, 64, 8, 2),
     )
     assert wide_plan.accumulator_seed == 0x155555
     assert "v_wmma_i32" in wide_compiled.asm["amdgcn"]
@@ -226,7 +241,7 @@ def test_amd_seeded_convolution_compile_invariants():
         rows=16384,
         has_bias=False,
         has_residual=False,
-        convolution_schedule=_policy.ConvolutionSchedule(128, 128, 64, 8, 2),
+        convolution_plan=contracts.ConvolutionPlan(128, 128, 64, 8, 2),
     )
     assert medium_plan.accumulator_seed == 0x155555
     assert "v_wmma_i32" in medium_compiled.asm["amdgcn"]
@@ -258,7 +273,9 @@ def test_amd_seeded_convolution_compile_invariants():
 @pytest.mark.parametrize("dtype", ["fp16", "fp32"])
 @pytest.mark.parametrize("fused", [False, True])
 def test_amd_preparation_compiles_without_intermediate_rounding(channels, dtype, fused):
-    schedule = _policy._amd_preparation_schedule(channels)
+    schedule = amd_backend.BACKEND.select_preparation_plan(
+        AcceleratorTarget("hip", "gfx1201"), channels=channels
+    )
     signature = {
         "input_ptr": f"*{dtype}",
         "output_ptr": "*i8",
@@ -304,7 +321,7 @@ def test_amd_preparation_compiles_without_intermediate_rounding(channels, dtype,
             }
         )
     source = ASTSource(
-        kernels._prepare_channelwise_kernel,
+        kernels.prepare_channelwise_kernel,
         signature,
         constexprs=constants,
     )

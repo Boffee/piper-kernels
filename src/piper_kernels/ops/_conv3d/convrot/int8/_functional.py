@@ -9,7 +9,7 @@ from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 
 from . import _ops
 from ._ops import _validate_common, _validate_inference
-from ._policy import Padding
+from .contracts import Padding
 
 
 class _Conv3dArguments(NamedTuple):

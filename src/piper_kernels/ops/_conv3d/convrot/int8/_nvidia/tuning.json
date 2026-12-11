@@ -1,0 +1,51 @@
+{
+  "sm80": {
+    "provenance": {"source": "manual"},
+    "preparation": {
+      "rules": [
+        {"max_channels": 128, "cfg": {"block_m": 64, "num_warps": 4}},
+        {"max_channels": 256, "max_rows": 199999, "group_norm": true, "cfg": {"block_m": 16, "num_warps": 4}},
+        {"max_channels": 256, "group_norm": true, "cfg": {"block_m": 32, "num_warps": 4}},
+        {"max_channels": 256, "max_rows": 199999, "cfg": {"block_m": 32, "num_warps": 8}},
+        {"max_channels": 256, "cfg": {"block_m": 64, "num_warps": 4}},
+        {"max_channels": 512, "max_rows": 4999, "cfg": {"block_m": 8, "num_warps": 8}},
+        {"max_channels": 512, "cfg": {"block_m": 16, "num_warps": 8}},
+        {"cfg": {"block_m": 8, "num_warps": 8}}
+      ]
+    },
+    "convolution": {
+      "rules": [
+        {"max_outputs": 64, "cfg": {"block_m": 32, "block_n": 32, "block_k": 128, "num_warps": 2, "num_stages": 3}},
+        {"max_rows": 2047, "cfg": {"block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 3}},
+        {"cfg": {"block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 4, "num_stages": 3}}
+      ]
+    }
+  },
+  "sm86": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  },
+  "sm89": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  },
+  "sm120": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"},
+    "convolution": {
+      "descriptor_channels": [128, 256],
+      "descriptor_min_height": 256,
+      "descriptor_min_outputs": 129,
+      "rules": [
+        {"max_outputs": 64, "min_rows": 128, "min_tiles": 128, "cfg": {"block_m": 128, "block_n": 64, "block_k": 64, "num_warps": 4, "num_stages": 3}},
+        {"max_outputs": 64, "cfg": {"block_m": 64, "block_n": 64, "block_k": 64, "num_warps": 4, "num_stages": 3}},
+        {"min_rows": 128, "min_tiles": 128, "cfg": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 4, "num_stages": 3}},
+        {"cfg": {"block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 4, "num_stages": 3}}
+      ]
+    }
+  },
+  "sm121": {
+    "inherits": "sm120",
+    "provenance": {"source": "manual"}
+  }
+}
