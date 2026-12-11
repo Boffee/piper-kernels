@@ -5,6 +5,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.0rc6] - 2026-12-11
+
+Sixth release candidate for `0.10.0` standardizing public APIs, domain namespaces, and zero-`Any`
+static typing across all seven public packages, adding uniform Trellis storage without
+`row_offsets` on `ConvRotTrellisTensor`, KV-only `prepare_attention_qkv` (`query=None`), and
+full-prefix circular ring commits across `causal_conv1d` and `gated_delta_net`, optimizing small-`N`
+`freeze_trellis_kv_pages_`, GPU sampling/verification, and single-launch `cache_plan_waves_`, and
+migrating `trellis_kv`, `trellis_linear`, and `convrot_int8` linear to the 4-role vendor layout
+with zero-spill autotuned SM89, SM120, and RDNA4 (`gfx1201`) schedules.
+
 ### Added
 
 - `piper_kernels.weights`: added uniform Trellis storage support on `ConvRotTrellisTensor`
@@ -22,13 +32,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `piper_kernels.weights`), replaced private `_SymInt` return annotations on `TrellisKVPagePool`
   properties with `int | torch.SymInt`, updated `VERSIONING.md` to cover all seven public
   packages (adding `piper_kernels.cache`), and added an architecture guardrail enforcing
-  self-contained public signatures.
+  self-contained public signatures (#660).
 - Tightened public typing to eliminate all `Any` from the seven public packages: added and exported
   `WeightFormatId` in `piper_kernels.weights` (with overloaded `resolve_weight_format` narrowing
   literal format IDs) and `PreparedActivationFormat` in `piper_kernels.ops`, parameterized
   `QuantizedWeight.empty_active` / `ConvRotTrellisTensor.empty_active` generically over
   `target_type`, tightened public storage/metadata mappings to `Mapping[str, object]` /
-  `dict[str, object]`, and banned `Any` in the public API guardrail.
+  `dict[str, object]`, and banned `Any` in the public API guardrail (#661).
 
 ### Changed
 
@@ -37,7 +47,7 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   the 15 legacy top-level op re-exports (`SparsePiperAttention`, `piper_attention`,
   `projected_attention`, `sparse_piper_coarse_residual`, `causal_conv1d`, `conv3d`, `ffn`,
   `gated_delta_net`, `linear`, `linear_projections`, `moe_ffn`, `moe_router`, `prepare_input`,
-  `rms_norm`, `softplus_decay_gates`) so every symbol has one canonical domain import path.
+  `rms_norm`, `softplus_decay_gates`) so every symbol has one canonical domain import path (#660).
 - **Breaking (`piper_kernels.ops`):** unified activation parameters and sentinels across all
   operators and `torch.library` custom-op schemas:
   - renamed `activation_fn` to `activation` on `conv3d`, `ffn`, `linear_projections`,
@@ -47,15 +57,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
     (`conv_activation`), and `hc_prepare` (`Literal["silu"] | None`), removing the duplicate
     `ConvActivation` and `HCActivation` aliases;
   - standardized the primary tensor argument name from `x` to `input` across `causal_conv1d`,
-    `hc_gate_mix`, `hc_prepare`, `mhc_combine`, `mhc_prepare`, and `rms_norm`.
+    `hc_gate_mix`, `hc_prepare`, `mhc_combine`, `mhc_prepare`, and `rms_norm` (#660).
 - **Breaking (`piper_kernels.attention`):** changed `update_sparse_indexer_keys_`
   `norm_weight_offset` default from `1.0` to `0.0` (matching every other RMSNorm operator; pass
   `norm_weight_offset=1.0` explicitly for zero-centered `1 + weight` models), and standardized
   `SparseIndexerKeyCache.empty(..., device=None)` to default to CPU (matching
-  `TrellisKVPagePool.empty` and `torch.empty`).
+  `TrellisKVPagePool.empty` and `torch.empty`) (#660).
 - **Breaking (`piper_kernels.cache`, `piper_kernels.weights`):** hid internal `_`-prefixed
   constructor parameters from `SlotCache.__init__` (construct via `SlotCache.empty()` or
-  `SlotCache.from_tensors()`) and `ConvRotTrellisTensor.__new__`.
+  `SlotCache.from_tensors()`) and `ConvRotTrellisTensor.__new__` (#660).
 - **Breaking (`piper_kernels.ops`):** replaced `causal_conv1d`'s `pending_x` / `pending_len`
   deferred-replay arguments with full-prefix circular ring commits across `causal_conv1d`
   (GDN `dilation=1` and PLE `dilation=3`) and fused `gated_delta_net`: whenever
@@ -2684,7 +2694,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc5...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc6...HEAD
+[0.10.0rc6]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc5...v0.10.0rc6
 [0.10.0rc5]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc4...v0.10.0rc5
 [0.10.0rc4]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc3...v0.10.0rc4
 [0.10.0rc3]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc2...v0.10.0rc3
