@@ -7,6 +7,7 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
+from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nvidia_tuning
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
@@ -168,7 +169,7 @@ def test_sm120_shape_aware_regimes_preserve_preparation() -> None:
         assert narrow.gemm_kernel == "triton"
         assert large.gemm_kernel == "gluon_tma"
         assert small.gemm_block_m < large.gemm_block_m
-        assert narrow.gemm_block_m < large.gemm_block_m
+        assert narrow.gemm_block_n < large.gemm_block_n
 
 
 @pytest.mark.parametrize("out_features", [16, 64, 65, 257, 1024, 3072, 5376, 14336])
@@ -540,3 +541,33 @@ def test_execution_plan_rejects_invalid_split_launch_choices(
 
     with pytest.raises(ValueError, match="ConvRot"):
         nvidia_backend.BACKEND.validate_execution_plan(replace(plan, **changes))
+
+
+@pytest.mark.parametrize(
+    ("group_m", "specialize_m"),
+    [(8, True), (0, False)],
+)
+def test_validate_tuning_requires_explicit_bias_fma_for_per_tile_tail_triton(
+    group_m: int, specialize_m: bool
+) -> None:
+    sm120 = nvidia_tuning.ARCH_TUNINGS["sm120"]
+    bad_cfg = nvidia_tuning.NvidiaGemmConfig(
+        kernel="triton",
+        block_m=128,
+        block_n=64,
+        block_k=128,
+        num_warps=4,
+        num_stages=4,
+        group_m=group_m,
+        specialize_m=specialize_m,
+        explicit_bias_fma=False,
+    )
+    bad_table = replace(
+        sm120,
+        gemm=replace(
+            sm120.gemm,
+            rules=(nvidia_tuning.NvidiaGemmRule(max_rows=256, cfg=bad_cfg), sm120.gemm.rules[-1]),
+        ),
+    )
+    with pytest.raises(ValueError, match="explicit_bias_fma=True"):
+        nvidia_tuning.validate_tuning(bad_table, arch="sm120")
