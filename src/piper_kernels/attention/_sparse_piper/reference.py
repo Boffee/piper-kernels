@@ -223,10 +223,12 @@ def _resolve_reference_routes(
     )
     force_block_mask = (
         None
-        if force_block_indices is None or layout.keeps_all_blocks(sparse_key_blocks)
+        if force_block_indices is None
+        or force_block_counts is None
+        or layout.keeps_all_blocks(sparse_key_blocks)
         else build_portable_force_block_bitmask(
             force_block_indices,
-            force_block_counts,  # type: ignore[arg-type]
+            force_block_counts,
             sparse_key_blocks,
         )
     )

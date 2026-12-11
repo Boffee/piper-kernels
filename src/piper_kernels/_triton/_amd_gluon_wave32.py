@@ -11,7 +11,8 @@ with zero weight-format coupling.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from typing import Protocol
 
 import triton
 from triton.backends.compiler import GPUTarget
@@ -132,8 +133,12 @@ def load_xq_smem_m(
             _store_xq_smem_lane(smem_xq, xq_u64, m3, off_t, 3 * smem_bpr + bp * nw, nw, k_u64)
 
 
+class _GluonJITKernel(Protocol):
+    arg_names: Sequence[str]
+
+
 def compile_rdna4_lds_gluon_kernel(
-    kernel: object,
+    kernel: _GluonJITKernel,
     target: GPUTarget,
     signature: Mapping[str, str],
     constexprs: Mapping[str, object],
@@ -142,7 +147,7 @@ def compile_rdna4_lds_gluon_kernel(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile an RDNA4 LDS Gluon kernel offline with pointer divisibility and LDS-only fences."""
-    arg_names = kernel.arg_names  # type: ignore[attr-defined]
+    arg_names = kernel.arg_names
     attrs = {
         (arg_names.index(name),): [["tt.divisibility", 16]]
         for name, ty in signature.items()

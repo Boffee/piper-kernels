@@ -6,6 +6,7 @@ Kept Triton-free so portable CPU and offline checks work without importing Trito
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterable, Sized
 
 import torch
 from torch._guards import detect_fake_mode
@@ -57,17 +58,19 @@ def require_bool(value: object, *, name: str) -> bool:
 
 def validate_int_in_range(
     value: object, *, name: str, minimum: int, maximum: int = INT64_MAX
-) -> int:
+) -> int | torch.SymInt:
     """Validate an integer or ``SymInt`` within ``[minimum, maximum]``."""
     if isinstance(value, bool) or not isinstance(value, (int, torch.SymInt)):
         raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
     sym = isinstance(value, torch.SymInt) or torch.compiler.is_compiling()
     _check(value >= minimum, f"{name} must be >= {minimum}", is_fake=sym)
     _check(value <= maximum, f"{name} must be <= {maximum}", is_fake=sym)
-    return value  # type: ignore[return-value]
+    return value
 
 
-def require_positive_aligned_bytes(value: object, *, name: str, maximum: int = INT64_MAX) -> int:
+def require_positive_aligned_bytes(
+    value: object, *, name: str, maximum: int = INT64_MAX
+) -> int | torch.SymInt:
     resolved = validate_int_in_range(
         value, name=name, minimum=SLOT_BYTES_ALIGNMENT, maximum=maximum
     )
@@ -83,11 +86,11 @@ def require_positive_aligned_bytes(value: object, *, name: str, maximum: int = I
 def _require_nonempty_sequence(value: object, *, name: str) -> tuple[object, ...]:
     if (
         isinstance(value, (str, bytes, torch.Tensor))
-        or not hasattr(value, "__iter__")
-        or not hasattr(value, "__len__")
+        or not isinstance(value, Iterable)
+        or not isinstance(value, Sized)
     ):
         raise TypeError(f"{name} must be a non-empty sequence of integers")
-    seq = tuple(value)  # type: ignore[arg-type]
+    seq = tuple(value)
     if not seq:
         raise ValueError(f"{name} must be non-empty")
     return seq
@@ -172,10 +175,10 @@ def _validate_slab_layout(
     offsets: object,
     *,
     name: str,
-    slot_bytes: int | None,
+    slot_bytes: int | torch.SymInt | None,
     expected_slots: int | None,
     is_fake: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None, int, int, int]:
+) -> tuple[torch.Tensor, torch.Tensor | None, int, int | torch.SymInt, int]:
     if offsets is None:
         if checked.ndim != 2:
             raise ValueError(
@@ -225,12 +228,12 @@ def validate_slab_side(
     name: str,
     expected_device_type: str,
     expected_device: torch.device | None,
-    slot_bytes: int | None,
+    slot_bytes: int | torch.SymInt | None,
     expected_slots: int | None,
     require_pinned: bool,
     check_mutable: bool,
     is_fake: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None, int, int, int]:
+) -> tuple[torch.Tensor, torch.Tensor | None, int, int | torch.SymInt, int]:
     """Validate one side (host or device) of a ``TieredSlab``.
 
     Returns ``(tensor, offsets, num_slots, slot_bytes, row_stride_bytes)``.

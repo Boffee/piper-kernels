@@ -159,7 +159,7 @@ def validate_moe_router_scoring(scoring: str) -> MoERouterScoring:
         raise TypeError(f"moe_router scoring must be a str, got {type(scoring).__name__}")
     if scoring not in SUPPORTED_SCORING:
         raise ValueError(f"moe_router scoring must be one of {SUPPORTED_SCORING}, got {scoring!r}")
-    return cast(MoERouterScoring, scoring)
+    return scoring
 
 
 def validate_moe_router(

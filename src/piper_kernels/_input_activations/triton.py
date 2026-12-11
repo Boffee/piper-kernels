@@ -39,7 +39,7 @@ def gelu_tanh(
     )
     if accelerator_backend == "hip":
         # Identity 0.5 * x * (1 + tanh(u)) == x / (1 + exp(-2u)); avoids slow OCML libdevice.tanh.
-        result = values / (1.0 + tl.exp(-2.0 * inner))  # pyright: ignore[reportOperatorIssue]
+        result = values / (1.0 + tl.exp(-2.0 * inner))
     else:
         tanh_inner = _tanh_approx(inner) if accelerator_backend == "cuda" else libdevice.tanh(inner)
         result = 0.5 * values * (1.0 + tanh_inner)  # pyright: ignore[reportOperatorIssue]

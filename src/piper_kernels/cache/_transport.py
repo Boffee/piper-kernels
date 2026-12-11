@@ -28,7 +28,7 @@ class UvaSlabTransfer:
     device: torch.Tensor
     host_offsets: torch.Tensor | None
     device_offsets: torch.Tensor | None
-    slot_bytes: int
+    slot_bytes: int | torch.SymInt
     host_stride: int
     dev_stride: int
     tier_bytes: torch.Tensor | None = None
@@ -366,7 +366,7 @@ def launch_uva_put(
     device: torch.Tensor,
     host_offsets: torch.Tensor | None,
     device_offsets: torch.Tensor | None,
-    slot_bytes: int,
+    slot_bytes: int | torch.SymInt,
     src_row_stride_bytes: int,
     host_row_stride_bytes: int,
     device_row_stride_bytes: int,

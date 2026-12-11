@@ -217,7 +217,7 @@ def compute_pair_k_bias(
     mask_route_load: gl.constexpr = False,
 ):
     """Refresh the 8-pair K-bias batch on boundaries and return this pair's biases."""
-    local_pair = pair_index % _K_BIAS_GROUP_PAIRS  # pyright: ignore[reportOperatorIssue]
+    local_pair = pair_index % _K_BIAS_GROUP_PAIRS
     if local_pair == 0:
         bias_batch = _compute_k_bias_batch(
             query,

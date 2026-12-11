@@ -56,7 +56,7 @@ def triton_version() -> tuple[int, int]:
     return parse_triton_version(triton.__version__)
 
 
-def device_context(device: torch.device) -> AbstractContextManager:
+def device_context(device: torch.device) -> AbstractContextManager[object]:
     """Use the framework's device guard without naming a vendor."""
     if device.type in ("cpu", "meta"):
         return nullcontext()

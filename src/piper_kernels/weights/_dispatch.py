@@ -405,11 +405,8 @@ def _to_copy_dispatch(
     moved = (
         tensor
         if metadata_only
-        else cast(
-            QuantizedWeight,
-            tensor._apply_fn_to_data(
-                lambda value: func(value, device=device, non_blocking=non_blocking)
-            ),
+        else tensor._apply_fn_to_data(
+            lambda value: func(value, device=device, non_blocking=non_blocking)
         )
     )
     if dtype is not moved.dtype:
@@ -601,14 +598,14 @@ class QuantizedWeight(torch.Tensor):
                 cls._TORCH_FN_TABLE.update(parent._TORCH_FN_TABLE)
 
     @classmethod
-    def implements(
+    def implements[Fn: Callable[..., object]](
         cls,
         aten_ops: object | Sequence[object],
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    ) -> Callable[[Fn], Fn]:
         """Register an ATen operator handler for this quantized weight subclass."""
         ops = aten_ops if isinstance(aten_ops, (list, tuple)) else [aten_ops]
 
-        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def decorator(fn: Fn) -> Fn:
             for op in ops:
                 cls._ATEN_OP_TABLE[op] = fn
             return fn
@@ -616,14 +613,14 @@ class QuantizedWeight(torch.Tensor):
         return decorator
 
     @classmethod
-    def implements_torch_function(
+    def implements_torch_function[Fn: Callable[..., object]](
         cls,
         torch_fns: object | Sequence[object],
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    ) -> Callable[[Fn], Fn]:
         """Register a ``__torch_function__`` handler for this quantized weight subclass."""
         fns = torch_fns if isinstance(torch_fns, (list, tuple)) else [torch_fns]
 
-        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def decorator(fn: Fn) -> Fn:
             for fn_key in fns:
                 cls._TORCH_FN_TABLE[fn_key] = fn
             return fn
@@ -631,7 +628,7 @@ class QuantizedWeight(torch.Tensor):
         return decorator
 
     @classmethod
-    def __torch_function__(  # pyright: ignore[reportIncompatibleMethodOverride]
+    def __torch_function__(
         cls,
         func: Callable[..., Any],
         types: tuple[type, ...],
@@ -647,7 +644,7 @@ class QuantizedWeight(torch.Tensor):
             return func(*args, **resolved_kwargs)
 
     @classmethod
-    def __torch_dispatch__(  # pyright: ignore[reportIncompatibleMethodOverride]
+    def __torch_dispatch__(
         cls,
         func: OpOverload,
         types: tuple[type, ...],
@@ -816,12 +813,12 @@ class QuantizedWeight(torch.Tensor):
         del start, end, cpu_slots
         raise NotImplementedError(f"{type(self).__name__} does not implement column slicing")
 
-    def empty_active(
+    def empty_active[TargetTensor: torch.Tensor](
         self,
-        target_type: type[torch.Tensor],
+        target_type: type[TargetTensor],
         *,
         device: torch.device | str,
-    ) -> torch.Tensor:
+    ) -> TargetTensor:
         """Allocate an uninitialized active target tensor compatible with ``transcode_into``.
 
         ``target_type=torch.Tensor`` denotes a contiguous dense tensor in this weight's
@@ -840,11 +837,11 @@ class QuantizedWeight(torch.Tensor):
         names, _ = self.__tensor_flatten__()
         return {name: getattr(self, name) for name in names}
 
-    def _export_metadata(self) -> dict[str, Any]:
+    def _export_metadata(self) -> dict[str, object]:
         if not hasattr(self, "tensor_attribute_names"):
             _, attributes = self.__tensor_flatten__()
             return {k: v for k, v in attributes.items() if k != "transposed"}
-        metadata: dict[str, Any] = {
+        metadata: dict[str, object] = {
             name: getattr(self, name) for name in self.tensor_attribute_names
         }
         for name in self.optional_tensor_attribute_names:
@@ -852,7 +849,7 @@ class QuantizedWeight(torch.Tensor):
                 metadata[name] = getattr(self, name)
         return metadata
 
-    def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, object]]:
         """Return canonical zero-copy storage tensors and plain metadata for transport."""
         require_untransposed(self, "as_storage")
         self._validate_storage_for_export()
@@ -935,7 +932,7 @@ class QuantizedWeight(torch.Tensor):
     def from_storage(
         cls,
         tensors: Mapping[str, torch.Tensor],
-        metadata: Mapping[str, Any],
+        metadata: Mapping[str, object],
     ) -> Self:
         """Reconstruct an untransposed quantized weight zero-copy from storage buffers."""
         if cls is QuantizedWeight or not hasattr(cls, "tensor_data_names"):
@@ -1021,7 +1018,7 @@ class QuantizedWeight(torch.Tensor):
         del weights
         raise NotImplementedError(f"{cls.__name__} does not implement row concatenation")
 
-    def to(self, *args: object, **kwargs: object) -> Self:  # pyright: ignore[reportIncompatibleMethodOverride]
+    def to(self, *args: object, **kwargs: object) -> Self:
         """Preserve explicit-copy semantics hidden by ``aten._to_copy``."""
         self._validate_memory_format(kwargs.get("memory_format"))
         explicit_copy_args = _explicit_to_copy_args(args, kwargs)

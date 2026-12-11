@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, dataclass, field
 from dataclasses import fields as dataclass_fields
-from typing import Literal, cast
+from typing import Literal
 
 import torch
 
@@ -180,7 +180,7 @@ def _validate_mode_policy(mode: object, policy: object) -> tuple[CacheMode, Cach
         raise ValueError(f"mode must be one of {_SUPPORTED_MODES}, got {mode!r}")
     if policy not in _SUPPORTED_POLICIES:
         raise ValueError(f"policy must be one of {_SUPPORTED_POLICIES}, got {policy!r}")
-    return cast(CacheMode, mode), cast(CachePolicy, policy)
+    return mode, policy
 
 
 def slot_cache_storage_specs(

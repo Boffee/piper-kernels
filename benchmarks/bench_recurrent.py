@@ -79,7 +79,7 @@ def _bench_conv1d(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                     x_,
                     w_,
                     dilation=d_,
-                    activation=a_,  # type: ignore[arg-type]
+                    activation=a_,
                     conv_state=s_,
                     conv_state_pos=p_,
                     commit=True,
@@ -92,7 +92,7 @@ def _bench_conv1d(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                         x_,
                         w_,
                         dilation=d_,
-                        activation=a_,  # type: ignore[arg-type]
+                        activation=a_,
                         conv_state=s_,
                         conv_state_pos=p_,
                         commit=True,
@@ -132,7 +132,7 @@ def _bench_rms_norm(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                     x_,
                     w_,
                     gate=g_,
-                    gate_type=gt_,  # type: ignore[arg-type]
+                    gate_type=gt_,
                 ),
                 cudagraph=cudagraph,
             )
@@ -141,7 +141,7 @@ def _bench_rms_norm(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                     x_,
                     w_,
                     gate=g_,
-                    gate_type=gt_,  # type: ignore[arg-type]
+                    gate_type=gt_,
                 ),
                 warmup=5,
                 iters=25,

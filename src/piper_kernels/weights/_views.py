@@ -77,7 +77,7 @@ def _as_strided_dispatch(
         and tuple(strides) == tuple(reversed(tensor.stride()))
         and (offset is None or offset == tensor.storage_offset())
     ):
-        viewed = cast("QuantizedWeight", tensor)._transpose()
+        viewed = tensor._transpose()
         return cast(torch.Tensor, return_and_correct_aliasing(func, args, kwargs, viewed))
     if (
         tuple(shape) != tuple(tensor.shape)

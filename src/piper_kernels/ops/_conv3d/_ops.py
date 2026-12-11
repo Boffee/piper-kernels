@@ -27,7 +27,7 @@ def _normalize_stride(stride: int | tuple[int, int, int]) -> tuple[int, int, int
         raise TypeError("Conv3D stride must be an integer or a 3-tuple of integers")
     if len(values) != 3 or any(type(item) is not int or item <= 0 for item in values):
         raise ValueError(f"Conv3D stride must contain three positive integers, got {stride!r}")
-    return cast(tuple[int, int, int], values)
+    return values
 
 
 def _normalize_padding(
@@ -52,7 +52,7 @@ def _normalize_padding(
     if any(type(item) is not int or item < 0 for item in values):
         raise ValueError(f"Conv3D padding entries must be nonnegative integers, got {padding!r}")
     if len(values) == 3:
-        pad_t, pad_h, pad_w = cast(tuple[int, int, int], values)
+        pad_t, pad_h, pad_w = values
         return (pad_w, pad_w, pad_h, pad_h, pad_t, pad_t)
     return cast(Padding, values)
 

@@ -99,7 +99,7 @@ def project_rmsnorm_rope_tile(
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
-    round_rsqrt_to_nearest: tl.constexpr = False,  # pyright: ignore[reportArgumentType]
+    round_rsqrt_to_nearest: tl.constexpr = False,
     bias_ptr=None,
 ):
     """Return one FP32 normalized and rotated projection tile."""

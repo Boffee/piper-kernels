@@ -484,7 +484,7 @@ def _resolve_coarse_key_blocks(plan: _AttentionPlan) -> int | None:
     if sp.coarse_key_blocks is not None:
         return sp.coarse_key_blocks
     if sp.block_lengths is not None:
-        return cast(int, sp.block_lengths.numel())
+        return sp.block_lengths.numel()
     return cast(int, (plan.seq_q + 63) // 64)
 
 

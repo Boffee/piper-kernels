@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from piper_kernels._input_activations import InputActivation, PreparedActivation
+from piper_kernels._input_activations import (
+    InputActivation,
+    PreparedActivation,
+    PreparedActivationFormat,
+)
 from piper_kernels._rms_norm import NormGateType, ResidualScaleMode, rms_norm
 
 from ._conv3d._ops import SpatialPaddingMode, conv3d
@@ -31,6 +35,7 @@ __all__ = [
     "MoERouterScoring",
     "NormGateType",
     "PreparedActivation",
+    "PreparedActivationFormat",
     "ResidualScaleMode",
     "SpatialPaddingMode",
     "causal_conv1d",

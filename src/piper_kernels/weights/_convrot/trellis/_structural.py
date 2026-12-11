@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import torch
 from torch._guards import detect_fake_mode
@@ -258,10 +258,7 @@ def shard_trellis_weight(
         metadata.pop("_uniform_bytes_per_block", None)
     else:
         metadata["_uniform_bytes_per_block"] = out_uniform_w
-    return cast(
-        "ConvRotTrellisTensor",
-        type(weight).__tensor_unflatten__(tensors, metadata, None, None),
-    )
+    return type(weight).__tensor_unflatten__(tensors, metadata, None, None)
 
 
 def _cat_or_clone(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -374,10 +371,7 @@ def concat_trellis_rows(
     metadata.pop("_uniform_bytes_per_block", None)
     if shared_uniform_w is not None:
         metadata["_uniform_bytes_per_block"] = shared_uniform_w
-    return cast(
-        "ConvRotTrellisTensor",
-        cls.__tensor_unflatten__(tensors, metadata, None, None),
-    )
+    return cls.__tensor_unflatten__(tensors, metadata, None, None)
 
 
 __all__ = ["concat_trellis_rows", "shard_trellis_weight"]
