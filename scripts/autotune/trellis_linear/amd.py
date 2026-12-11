@@ -133,12 +133,28 @@ def _validate_amd_gemm_cand(
     )
 
 
-def _amd_gemm_workloads(tier: str) -> tuple[tuple[int, int, int], ...]:
+def _amd_gemm_workloads(rows: int, tier: str) -> tuple[tuple[int, int, int], ...]:
     if tier == "catchall":
-        return ((4096, 4096, 256), (4096, 4096, 64), (8192, 4096, 256))
+        return (
+            (8192, 4096, 256),
+            (4096, 8192, 256),
+            (4096, 4096, 256),
+            (4096, 4096, 64),
+        )
     if tier == "div128":
-        return ((2048, 4096, 256), (2048, 8192, 256), (2048, 4096, 128))
-    return ((4096, 4096, 64), (4096, 8192, 64))
+        if rows > 384:
+            # Matches the narrow-N (out_features < 4096) div128 rule tier.
+            return ((2048, 4096, 256), (2048, 8192, 256), (2048, 4096, 128))
+        # Ordered with square (4096, 4096, 256) at anchor index len // 2.
+        # (2048, 8192, 256) exercises M<=32 Split-K alongside square, wide-N, and bs=128.
+        return (
+            (2048, 8192, 256),
+            (8192, 4096, 256),
+            (4096, 4096, 256),
+            (4096, 4096, 128),
+        )
+    # Ordered with square (4096, 4096, 64) at anchor index len // 2.
+    return ((8192, 4096, 64), (4096, 4096, 64), (2048, 8192, 64))
 
 
 def _prepare_amd_gemm(
@@ -205,14 +221,14 @@ def _prepare_amd_gemm(
                             spec=s,
                         )
                     )
-        return triton_spills(amd_kernels.trellis_gluon_w8a8_kernel, probes)
+        return triton_spills(amd_kernels.trellis_gluon_w8a8_kernel, probes, include_amd_sgpr=True)
 
     def runners(
         shape: tuple[int, str],
     ) -> list[Callable[[amd_tuning.AmdGemmTileConfig], torch.Tensor]]:
         rows, tier = shape
         out: list[Callable[[amd_tuning.AmdGemmTileConfig], torch.Tensor]] = []
-        for n, k, bs in _amd_gemm_workloads(tier):
+        for n, k, bs in _amd_gemm_workloads(rows, tier):
             fix = make_prepared_fixture(
                 dev,
                 rows=rows,
@@ -268,6 +284,10 @@ GEMM = register_stage(
                     Guard(
                         "block_k <= 64 when bs=64 can match (block_size // block_k >= 1)",
                         lambda _t, s, c: s[1] == "div128" or c.block_k <= 64,
+                    ),
+                    Guard(
+                        "accumulator VGPRs/lane <= 64 (RDNA4 wave32 256-VGPR file; >=128 spills)",
+                        lambda _t, _s, c: (c.block_m * c.block_n) // (32 * c.num_warps) <= 64,
                     ),
                 ),
             ),
@@ -386,5 +406,6 @@ GEMV = register_stage(
         prod_cfg=_match_amd_gemv_prod,
         validate_candidate=_validate_amd_gemv_cand,
         prepare=_prepare_amd_gemv,
+        coarse_anchor_only=False,
     )
 )

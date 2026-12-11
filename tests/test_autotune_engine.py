@@ -14,6 +14,7 @@ import pytest
 import torch
 import triton
 from triton import knobs
+from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.targets import RDNA4_INT8_ACCUMULATOR_SEED, AcceleratorTarget
 from scripts.autotune import _precompile, engine
@@ -336,6 +337,7 @@ def test_triton_spills_reports_cached_hits_and_rejects_unlaunched_probes(
     s2 = engine.triton_spills(fake, lambda: fake.run("spilling"))
     assert s1 == s2 == 4
     assert engine.triton_spills(fake, lambda: fake.run("sgpr_lane")) == 0
+    assert engine.triton_spills(fake, lambda: fake.run("sgpr_lane"), include_amd_sgpr=True) == 4
     assert engine.compiled_spills(compiled_sgpr_lane, include_amd_sgpr=True) == 4
     assert engine.triton_spills(fake, lambda: fake.run("priv_spill")) == 16
 
@@ -352,6 +354,38 @@ def test_triton_spills_reports_cached_hits_and_rejects_unlaunched_probes(
 
     with pytest.raises(ValueError, match="at least one probe"):
         engine.triton_spills(fake, [])
+
+    # Real Triton JITFunction probes must force warmup=True (zero GPU launches, zero sync).
+    class _FakeJit(JITFunction):
+        def __init__(self, compiled: object) -> None:
+            self._compiled = compiled
+            self.__name__ = "fake_jit"
+
+    seen_warmups: list[bool] = []
+    orig_jit_run = JITFunction.run
+
+    def _stub_jit_run(jit_self: object, *_args: object, **kwargs: object) -> object:
+        seen_warmups.append(bool(kwargs.get("warmup", False)))
+        return jit_self._compiled  # type: ignore[attr-defined]
+
+    def _fail_sync() -> None:
+        raise AssertionError("JITFunction spill probe must not synchronize GPU")
+
+    monkeypatch.setattr(JITFunction, "run", _stub_jit_run)
+    monkeypatch.setattr(torch.cuda, "synchronize", _fail_sync)
+    jit_target = _FakeJit(compiled_sgpr_lane)
+    jit_helper = _FakeJit(compiled_spilling)
+    assert (
+        engine.triton_spills(
+            jit_target,
+            lambda: (jit_target.run(warmup=False), jit_helper.run(warmup=False)),
+            include_amd_sgpr=True,
+        )
+        == 4
+    )
+    assert seen_warmups == [True, True]
+    assert JITFunction.run is _stub_jit_run
+    monkeypatch.setattr(JITFunction, "run", orig_jit_run)
 
 
 def test_cuda_ptxas_spill_sidecar_parsing_and_precedence(
@@ -938,7 +972,12 @@ def test_amd_gemm_spill_probes_cover_specializations(
     def _fake_launch_gemm(*_args: object, spec: object, **_kwargs: object) -> None:
         launched_specs.append((spec.block_k, spec.split_k, spec.accumulator_seed))  # type: ignore[attr-defined]
 
-    def _fake_triton_spills(_kernel: object, probes: object) -> int:
+    seen_sgpr_flags: list[bool] = []
+
+    def _fake_triton_spills(
+        _kernel: object, probes: object, *, include_amd_sgpr: bool = False
+    ) -> int:
+        seen_sgpr_flags.append(include_amd_sgpr)
         assert isinstance(probes, list)
         for p in probes:
             p()
@@ -965,3 +1004,57 @@ def test_amd_gemm_spill_probes_cover_specializations(
     assert {sk for _, sk, _ in launched_specs} == {1}
     assert {seed for _, _, seed in launched_specs} == {0}
     assert len(launched_specs) == 2  # 2 block_sizes (256, 64) x 1 split_k x 1 seed
+    assert seen_sgpr_flags == [True, True]
+
+
+def test_stage_coarse_anchor_only_false_screens_all_runners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify StageDefinition(coarse_anchor_only=False) prevents anchor-tie drops."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    seen_runners: list[int] = []
+    # Two candidates tie on runner[1] (anchor), but cfg_a wins cleanly on runner[0].
+    cfg_a = _SampleCfg(bm=16, warps=2)
+    cfg_b = _SampleCfg(bm=32, warps=4)
+    times = {
+        (0, cfg_a): 1.0,
+        (0, cfg_b): 4.0,
+        (1, cfg_a): 2.0,
+        (1, cfg_b): 1.9,
+    }
+    last_call: list[tuple[int, _SampleCfg]] = []
+
+    def _make_runner(idx: int):
+        def _run(cfg: _SampleCfg) -> torch.Tensor:
+            seen_runners.append(idx)
+            last_call.append((idx, cfg))
+            return torch.ones(4, dtype=torch.float32)
+
+        return _run
+
+    def _fake_bench(fn: object, _warmup: int, _rep: int) -> float:
+        assert callable(fn)
+        fn()
+        return times[last_call[-1]]
+
+    defn = engine.StageDefinition(
+        stage_id="synthetic.no_anchor",
+        backends=("hip",),
+        description="Multi-regime crossover stage",
+        shapes=(0,),
+        space=(engine.CandidateFamily(_SampleCfg, axes={("bm", "warps"): ((16, 2), (32, 4))}),),
+        prepare=lambda _d, _t: engine.StageHarness(
+            runners=lambda _s: [_make_runner(0), _make_runner(1)]
+        ),
+        coarse_anchor_only=False,
+    )
+    harness = defn.prepare(torch.device("cpu"), AcceleratorTarget("hip", "gfx1201"))
+    report = engine.tune_stage(
+        defn,
+        harness,
+        AcceleratorTarget("hip", "gfx1201"),
+        engine.TournamentConfig(top_k=1, coarse_anchor_only=True),
+        bench_fn=_fake_bench,
+    )
+    assert report.results[0].winner == cfg_a
+    assert {0, 1}.issubset(set(seen_runners))

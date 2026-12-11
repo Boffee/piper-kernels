@@ -25,6 +25,7 @@ import torch
 import triton
 import triton.testing
 from triton.runtime.errors import OutOfResources
+from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
@@ -118,11 +119,16 @@ def compiled_spills(compiled: object, *, include_amd_sgpr: bool = False) -> int:
 def triton_spills(
     kernel: object,
     run_once: Callable[[], object] | Sequence[Callable[[], object]],
+    *,
+    include_amd_sgpr: bool = False,
 ) -> int:
-    """Run probe(s) and return max register/scratch spills observed on ``kernel`` launches.
+    """Inspect max register/scratch spills observed on ``kernel`` compilations.
 
-    Intercepts ``kernel.run`` so cached kernel hits report their true spill count, and
-    raises ``RuntimeError`` if a probe finishes without launching ``kernel``.
+    For real Triton/Gluon ``JITFunction`` kernels, forces ``warmup=True`` on
+    ``JITFunction.run`` so spill probes inspect compiled metadata/ISA with zero GPU
+    launches (preventing high-spill candidates from exhausting device scratch or
+    faulting before rejection) while still reporting cached hits accurately. Raises
+    ``RuntimeError`` if a probe finishes without invoking ``kernel``.
     """
     probes = (run_once,) if callable(run_once) else tuple(run_once)
     if not probes:
@@ -132,11 +138,44 @@ def triton_spills(
             probe()
         return 0
     worst = 0
+    if isinstance(kernel, JITFunction):
+        jit_cls: Any = JITFunction
+        orig_cls_run = jit_cls.run
+        for probe in probes:
+            launched: list[object] = []
+
+            def _recording_jit_run(
+                jit_self: object,
+                *args: object,
+                _launched: list[object] = launched,
+                **kwargs: object,
+            ) -> object:
+                kwargs["warmup"] = True
+                compiled = orig_cls_run(jit_self, *args, **kwargs)
+                if jit_self is kernel and compiled is not None:
+                    _launched.append(compiled)
+                return compiled
+
+            jit_cls.run = _recording_jit_run
+            try:
+                probe()
+            finally:
+                jit_cls.run = orig_cls_run
+            if not launched:
+                raise RuntimeError(
+                    f"Spill probe did not launch {getattr(kernel, '__name__', kernel)!r}"
+                )
+            worst = max(
+                worst,
+                *(compiled_spills(c, include_amd_sgpr=include_amd_sgpr) for c in launched),
+            )
+        return worst
+
     jit: Any = kernel
     has_own_run = "run" in getattr(jit, "__dict__", {})
     orig_run = jit.run
     for probe in probes:
-        launched: list[object] = []
+        launched = []
 
         def _recording_run(
             *args: object,
@@ -161,7 +200,10 @@ def triton_spills(
             raise RuntimeError(
                 f"Spill probe did not launch {getattr(kernel, '__name__', kernel)!r}"
             )
-        worst = max(worst, *(compiled_spills(compiled) for compiled in launched))
+        worst = max(
+            worst,
+            *(compiled_spills(c, include_amd_sgpr=include_amd_sgpr) for c in launched),
+        )
     return worst
 
 
@@ -385,7 +427,11 @@ def _tune_one_shape[ShapeT, CfgT](
 
     t1 = time.perf_counter()
     state: _ScreenState[CfgT] = _ScreenState()
-    anchor_idx = len(runners) // 2 if (opts.coarse_anchor_only and len(runners) > 1) else None
+    anchor_idx = (
+        len(runners) // 2
+        if (defn.coarse_anchor_only and opts.coarse_anchor_only and len(runners) > 1)
+        else None
+    )
     coarse_runners = (runners[anchor_idx],) if anchor_idx is not None else runners
     coarse_refs = (refs[anchor_idx],) if anchor_idx is not None else refs
     _screen(ctx, shape, coarse_runners, coarse_refs, core, state)
