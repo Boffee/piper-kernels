@@ -58,10 +58,22 @@
   },
   "gfx1201": {
     "inherits": "gfx1200",
-    "provenance": {"sparse_union": {"source": "autotuned", "notes": "gfx1201 d=128 gqa=7..16 rule"}},
+    "provenance": {
+      "sparse_union": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "e3f7b467"},
+      "frozen": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "e3f7b467"},
+      "tail": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "e3f7b467"},
+      "reduce": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "e3f7b467"}
+    },
     "sparse_union": {
       "rules": [
-        {"per_query": true, "max_gqa": 4, "min_seq_q": 256, "max_blocks": 256, "cfg": {"kind": "hash", "bm": 128, "max_gq": 32, "max_ratio": 4, "max_ucap": 2560}},
+        {
+          "per_query": true,
+          "d": 256,
+          "max_gqa": 4,
+          "min_seq_q": 256,
+          "max_blocks": 256,
+          "cfg": {"kind": "hash", "bm": 128, "max_gq": 16, "max_ratio": 5, "max_ucap": 2560}
+        },
         {
           "per_query": true,
           "d": 128,
@@ -83,8 +95,40 @@
         },
         {"per_query": true, "max_gqa": 16, "min_seq_q": 16, "max_blocks": 4096, "cfg": {"kind": "bitonic", "bm": 64, "max_gq": 16, "max_ratio": 2, "max_pad": 8192}},
         {"per_query": false, "max_gqa": 16, "min_seq_q": 256, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 256, "max_gq": 32}},
-        {"per_query": false, "max_gqa": 16, "min_seq_q": 128, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 128, "max_gq": 16}},
+        {"per_query": false, "min_gqa": 7, "max_gqa": 16, "min_seq_q": 64, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 256, "max_gq": 32}},
+        {"per_query": false, "max_gqa": 16, "min_seq_q": 64, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 128, "max_gq": 32}},
         {"per_query": false, "max_gqa": 16, "min_seq_q": 2, "max_blocks": 8192, "cfg": {"kind": "shared", "bm": 64, "max_gq": 16}}
+      ]
+    },
+    "frozen": {
+      "rules": [
+        {"d": 128, "max_m": 8, "cfg": {"kind": "decode_m0", "bm": 16, "warps": 1, "tile": 32, "ctas_per_wgp": 8}},
+        {"d": 128, "max_m": 64, "cfg": {"kind": "prefill_m1", "bm": 64, "warps": 4, "tile": 64, "ctas_per_wgp": 4}},
+        {"d": 128, "max_m": 128, "cfg": {"kind": "prefill_m1", "bm": 128, "warps": 8, "tile": 64, "ctas_per_wgp": 4}},
+        {"d": 128, "cfg": {"kind": "prefill_m1", "bm": 256, "warps": 16, "tile": 64, "ctas_per_wgp": 1}},
+        {"d": 256, "max_m": 1, "cfg": {"kind": "decode_m0", "bm": 16, "warps": 2, "tile": 32, "ctas_per_wgp": 8}},
+        {"d": 256, "max_m": 8, "cfg": {"kind": "decode_m0", "bm": 16, "warps": 2, "tile": 32, "ctas_per_wgp": 6}},
+        {"d": 256, "max_m": 16, "cfg": {"kind": "decode_m0", "bm": 16, "warps": 2, "tile": 32, "ctas_per_wgp": 4}},
+        {"d": 256, "max_m": 64, "cfg": {"kind": "prefill_m1", "bm": 64, "warps": 4, "tile": 64, "ctas_per_wgp": 4}},
+        {"d": 256, "max_m": 128, "cfg": {"kind": "prefill_m1", "bm": 128, "warps": 8, "tile": 64, "ctas_per_wgp": 2}},
+        {"d": 256, "cfg": {"kind": "prefill_m1", "bm": 256, "warps": 16, "tile": 64, "ctas_per_wgp": 1}}
+      ]
+    },
+    "tail": {
+      "rules": [
+        {"d": 128, "max_m": 1, "cfg": {"bm": 16, "bn": 16, "warps": 8, "stages": 1}},
+        {"d": 128, "max_m": 32, "cfg": {"bm": 16, "bn": 32, "warps": 8, "stages": 1}},
+        {"d": 128, "cfg": {"bm": 32, "bn": 32, "warps": 4, "stages": 1}},
+        {"d": 256, "max_m": 1, "cfg": {"bm": 16, "bn": 16, "warps": 8, "stages": 1}},
+        {"d": 256, "cfg": {"bm": 16, "bn": 16, "warps": 4, "stages": 1}}
+      ]
+    },
+    "reduce": {
+      "rules": [
+        {"max_split_k": 4, "cfg": {"block_s": 4, "warps": 1, "last_cta_warps": 4}},
+        {"max_split_k": 8, "cfg": {"block_s": 8, "warps": 2, "last_cta_warps": 4}},
+        {"max_split_k": 16, "cfg": {"block_s": 16, "warps": 1, "last_cta_warps": 4}},
+        {"cfg": {"block_s": 8, "warps": 2, "last_cta_warps": 4}}
       ]
     }
   }
