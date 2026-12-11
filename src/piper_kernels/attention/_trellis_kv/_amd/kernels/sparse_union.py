@@ -105,7 +105,7 @@ def _hash_insert_amd(
 
 
 @gluon.jit
-def _build_sparse_union_hash_amd_kernel(
+def build_sparse_union_hash_amd_kernel(
     bt_ptr,
     nb_ptr,
     q_offsets_ptr,
@@ -292,4 +292,4 @@ def _build_sparse_union_hash_amd_kernel(
     )  # fmt: skip
 
 
-__all__ = ["_build_sparse_union_hash_amd_kernel"]
+__all__ = ["build_sparse_union_hash_amd_kernel"]

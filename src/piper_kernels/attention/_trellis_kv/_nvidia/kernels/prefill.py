@@ -46,7 +46,7 @@ from .prefill_helpers import (
 
 
 @gluon.jit(do_not_specialize=["split_k"])
-def _trellis_prefill_m1_nvidia_kernel(
+def trellis_prefill_m1_nvidia_kernel(
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32
@@ -401,4 +401,4 @@ def _trellis_prefill_m1_nvidia_kernel(
     )  # fmt: skip
 
 
-__all__ = ["_trellis_prefill_m1_nvidia_kernel"]
+__all__ = ["trellis_prefill_m1_nvidia_kernel"]

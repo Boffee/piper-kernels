@@ -22,24 +22,24 @@ from ..contracts import (
 )
 from ..triton import launch_split_kv_reduce_stage1
 from .kernels import (
-    _build_sparse_union_hash_nvidia_kernel,
-    _trellis_decode_m0_nvidia_kernel,
-    _trellis_prefill_m1_nvidia_kernel,
-    _trellis_prefill_m1_ws_sm12x_nvidia_kernel,
+    build_sparse_union_hash_nvidia_kernel,
+    trellis_decode_m0_nvidia_kernel,
+    trellis_prefill_m1_nvidia_kernel,
+    trellis_prefill_m1_ws_sm12x_nvidia_kernel,
 )
-from .launch import NvidiaEncoderLaunch, launch_viterbi_encode_nvidia
+from .launch import NvidiaEncoderLaunch, launch_viterbi_encode
 from .tuning import (
     NVIDIA_SPARSE_UNION_HASH_CAP_32K,
     NVIDIA_SPARSE_UNION_HASH_CAP_64K,
     NVIDIA_SPARSE_UNION_HASH_MAX_DUPS,
     NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K,
     NVIDIA_SPARSE_UNION_HASH_WARPS,
-    DecodeM0Config,
-    EncoderTuning,
-    FrozenConfig,
     NvidiaArchTuning,
-    PrefillM1Config,
-    PrefillM1WSConfig,
+    NvidiaDecodeM0Config,
+    NvidiaEncoderTuning,
+    NvidiaFrozenConfig,
+    NvidiaPrefillM1Config,
+    NvidiaPrefillM1WSConfig,
     match_encoder_rule,
     match_reduce_rule,
     resolve_arch_tuning,
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     import torch
 
 _HASH_UNION_32K = HashUnionPlan(
-    kernel=_build_sparse_union_hash_nvidia_kernel,
+    kernel=build_sparse_union_hash_nvidia_kernel,
     kwargs=MappingProxyType(
         {
             "HASH_CAP": NVIDIA_SPARSE_UNION_HASH_CAP_32K,
@@ -60,7 +60,7 @@ _HASH_UNION_32K = HashUnionPlan(
     ),
 )
 _HASH_UNION_64K = HashUnionPlan(
-    kernel=_build_sparse_union_hash_nvidia_kernel,
+    kernel=build_sparse_union_hash_nvidia_kernel,
     kwargs=MappingProxyType(
         {
             "HASH_CAP": NVIDIA_SPARSE_UNION_HASH_CAP_64K,
@@ -72,17 +72,17 @@ _HASH_UNION_64K = HashUnionPlan(
 
 
 def _frozen_pass(
-    cfg: FrozenConfig,
+    cfg: NvidiaFrozenConfig,
     *,
     pdl_kwargs: Mapping[str, object] = EMPTY_KWARGS,
 ) -> FrozenPassPlan:
     match cfg:
-        case DecodeM0Config():
-            kernel = _trellis_decode_m0_nvidia_kernel
-        case PrefillM1WSConfig():
-            kernel = _trellis_prefill_m1_ws_sm12x_nvidia_kernel
-        case PrefillM1Config():
-            kernel = _trellis_prefill_m1_nvidia_kernel
+        case NvidiaDecodeM0Config():
+            kernel = trellis_decode_m0_nvidia_kernel
+        case NvidiaPrefillM1WSConfig():
+            kernel = trellis_prefill_m1_ws_sm12x_nvidia_kernel
+        case NvidiaPrefillM1Config():
+            kernel = trellis_prefill_m1_nvidia_kernel
     kwargs: dict[str, object] = {"NUM_WARPS": cfg.warps, "num_warps": cfg.warps}
     if cfg.maxnreg is not None:
         kwargs["maxnreg"] = cfg.maxnreg
@@ -173,7 +173,11 @@ class NvidiaBackend:
     def _arch_for(self, device: torch.device) -> NvidiaArchTuning:
         if self._arch is not None:
             return self._arch
-        return resolve_arch_tuning(AcceleratorTarget.from_device(device))
+        target = AcceleratorTarget.from_device(device)
+        arch = resolve_arch_tuning(target)
+        if arch is None:
+            raise ValueError(f"Unsupported NVIDIA Trellis KV target: {target}")
+        return arch
 
     def _pinned_arch(self, method: str) -> NvidiaArchTuning:
         if self._arch is None:
@@ -222,7 +226,7 @@ class NvidiaBackend:
 
     @staticmethod
     def _plan_encoder(
-        enc: EncoderTuning,
+        enc: NvidiaEncoderTuning,
         num_sms: int,
         *,
         bpw: int,
@@ -281,7 +285,7 @@ class NvidiaBackend:
             rht_num_warps=enc.rht_num_warps,
             grid_ctas=grid_ctas,
             num_warps=num_warps,
-            run_fused=partial(launch_viterbi_encode_nvidia, spec=spec),
+            run_fused=partial(launch_viterbi_encode, spec=spec),
             launch=spec,
         )
 
@@ -334,7 +338,9 @@ class NvidiaBackend:
             else None
         )
 
-        supports_decode_pdl = isinstance(prep.frozen_cfg, DecodeM0Config) and prep.frozen_cfg.pdl
+        supports_decode_pdl = (
+            isinstance(prep.frozen_cfg, NvidiaDecodeM0Config) and prep.frozen_cfg.pdl
+        )
         use_decode_pdl = (
             inp.has_frozen
             and supports_decode_pdl

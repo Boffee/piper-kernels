@@ -22,7 +22,7 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
 
 from .._splitk_reduce import launch_w8a8_splitk_reduce
-from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvSlots
+from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvOperands
 from .kernels import (
     trellis_dp4a_w8a8_gemv_kernel,
     trellis_dp4a_w8a8_multi_gemv_kernel,
@@ -263,7 +263,7 @@ def compile_gemv(
 def launch_gemv_multi(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
-    slots: TrellisMultiGemvSlots,
+    slots: TrellisMultiGemvOperands,
     *,
     spec: NvidiaGemvLaunch,
 ) -> None:

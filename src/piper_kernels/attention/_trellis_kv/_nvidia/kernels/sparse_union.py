@@ -167,7 +167,7 @@ def _load_count_8slots_v4(
 
 
 @gluon.jit
-def _build_sparse_union_hash_nvidia_kernel(
+def build_sparse_union_hash_nvidia_kernel(
     bt_ptr,
     nb_ptr,
     q_offsets_ptr,
@@ -321,4 +321,4 @@ def _build_sparse_union_hash_nvidia_kernel(
         )  # fmt: skip
 
 
-__all__ = ["_build_sparse_union_hash_nvidia_kernel"]
+__all__ = ["build_sparse_union_hash_nvidia_kernel"]

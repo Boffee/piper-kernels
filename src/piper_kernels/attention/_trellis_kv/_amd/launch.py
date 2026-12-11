@@ -18,7 +18,7 @@ from ..contracts import (
     TRELLIS_KV_STATE_BITS,
     EncoderOperands,
 )
-from .kernels import _v1_viterbi_encode_paged_amd_kernel
+from .kernels import v1_viterbi_encode_paged_amd_kernel
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,7 +34,7 @@ class AmdEncoderLaunch:
     num_warps: int
 
 
-def launch_viterbi_encode_amd(
+def launch_viterbi_encode(
     operands: EncoderOperands,
     *,
     spec: AmdEncoderLaunch,
@@ -49,7 +49,7 @@ def launch_viterbi_encode_amd(
         (spec.grid_ctas, operands.head_dim, spec.bp_step_stride), dtype=bp_dtype, device=dev
     )
     with device_context(dev):
-        _v1_viterbi_encode_paged_amd_kernel[(spec.grid_ctas,)](
+        v1_viterbi_encode_paged_amd_kernel[(spec.grid_ctas,)](
             operands.w_pairs_u64,
             operands.q0_h2,
             bp,
@@ -91,4 +91,4 @@ def launch_viterbi_encode_amd(
         )
 
 
-__all__ = ["AmdEncoderLaunch", "launch_viterbi_encode_amd"]
+__all__ = ["AmdEncoderLaunch", "launch_viterbi_encode"]

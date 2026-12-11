@@ -42,7 +42,7 @@ def w8a8_chunk_rows(budget: int, out_features: int, in_features: int) -> int:
 
 
 @dataclass(frozen=True, slots=True)
-class TrellisMultiGemvSlots:
+class TrellisMultiGemvOperands:
     """Validated and 4-slot-padded operands for fused vendor multi-projection W8A8 GEMV."""
 
     num_projs: int
@@ -89,7 +89,7 @@ type PreparedLaunchFn = Callable[
     None,
 ]
 type MultiLaunchFn = Callable[
-    ["torch.Tensor", "torch.Tensor", TrellisMultiGemvSlots],
+    ["torch.Tensor", "torch.Tensor", TrellisMultiGemvOperands],
     None,
 ]
 type CompileCallback = Callable[
@@ -181,7 +181,7 @@ __all__ = [
     "PreparedLaunchFn",
     "PreparedLinearPlan",
     "TrellisLinearBackend",
-    "TrellisMultiGemvSlots",
+    "TrellisMultiGemvOperands",
     "UnpreparedLaunchFn",
     "default_w8a8_scratch_budget",
     "w8a8_chunk_rows",

@@ -26,7 +26,7 @@ from .contracts import (
     MAX_MULTI_GEMV_PROJS,
     LinearPlanInputs,
     TrellisLinearBackend,
-    TrellisMultiGemvSlots,
+    TrellisMultiGemvOperands,
     default_w8a8_scratch_budget,
     w8a8_chunk_rows,
 )
@@ -422,7 +422,7 @@ def _prepare_multi_gemv_slots(
     outputs: Sequence[torch.Tensor],
     *,
     block_size: int,
-) -> TrellisMultiGemvSlots | None:
+) -> TrellisMultiGemvOperands | None:
     """Validate sibling W8A8 operands once and pack 4 padded slots for vendor GEMV."""
     num_projs = len(bitstreams)
     if not 2 <= num_projs <= MAX_MULTI_GEMV_PROJS or not _is_valid_w8a8_input(
@@ -488,7 +488,7 @@ def _prepare_multi_gemv_slots(
         ns.append(0)
         bs_bytes.append(bs_bytes[-1])
 
-    return TrellisMultiGemvSlots(
+    return TrellisMultiGemvOperands(
         num_projs=num_projs,
         m=rows,
         in_features=in_features,

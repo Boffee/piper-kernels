@@ -220,12 +220,12 @@ _MAX_HOST_FILE_LEVEL_NOQA = 5
 #   `dispatch.py` are allowed; all other inline imports (PLC0415) are ratcheted.
 _MAX_INTERNAL_TYPE_CHECKING_FILES = 5
 _MAX_INTERNAL_TYPE_CHECKING_IMPORTS = 6
-_MAX_SRC_INLINE_IMPORT_FILES = 13
-_MAX_SRC_INLINE_IMPORTS = 40
+_MAX_SRC_INLINE_IMPORT_FILES = 12
+_MAX_SRC_INLINE_IMPORTS = 39
 
 # Path-based vendor-wall ratchets (lower monotonically as features seal _nvidia/_amd).
-_MAX_SHARED_ARCH_PREDICATE_FILES = 17
-_MAX_SHARED_ARCH_PREDICATE_HITS = 36
+_MAX_SHARED_ARCH_PREDICATE_FILES = 16
+_MAX_SHARED_ARCH_PREDICATE_HITS = 32
 _MAX_VENDOR_DOOR_BYPASS_FILES = 14
 _MAX_VENDOR_DOOR_BYPASS_EDGES = 28
 
@@ -1116,7 +1116,9 @@ def test_four_role_detectors_catch_violations() -> None:
         "piper_kernels.attention._trellis_kv._amd.backend", "_frozen_pass"
     )
 
-    # 4-role framework suffix detectors.
+
+def test_four_role_naming_detectors_catch_violations() -> None:
+    """Verify 4-role class suffix/prefix, launcher naming, __all__, and stage vocabulary rules."""
     assert _four_role_class_suffix_violations("class BadSchedule: pass\n", "tuning")
     assert (
         _four_role_class_suffix_violations(
@@ -1126,20 +1128,44 @@ def test_four_role_detectors_catch_violations() -> None:
         )
         == []
     )
+    assert _four_role_class_suffix_violations("class FooConfig: pass\n", "tuning", vendor="_nvidia")
+    assert _four_role_class_suffix_violations("class FooLaunch: pass\n", "launch", vendor="_amd")
+    assert (
+        _four_role_class_suffix_violations(
+            "class NvidiaFooConfig: pass\nclass NvidiaFooRule: pass\n",
+            "tuning",
+            vendor="_nvidia",
+        )
+        == []
+    )
     assert _four_role_class_suffix_violations("class BadSpec: pass\n", "launch")
-    assert _four_role_class_suffix_violations("class FooLaunch: pass\n", "launch") == []
+    assert (
+        _four_role_class_suffix_violations("class AmdFooLaunch: pass\n", "launch", vendor="_amd")
+        == []
+    )
     assert _four_role_class_suffix_violations("class BadPolicy: pass\n", "backend")
-    assert _four_role_class_suffix_violations("class AmdBackend: pass\n", "backend") == []
+    assert (
+        _four_role_class_suffix_violations("class AmdBackend: pass\n", "backend", vendor="_amd")
+        == []
+    )
     assert _four_role_class_suffix_violations("class BadConfig: pass\n", "contracts")
     assert _four_role_class_suffix_violations("class BadSchedule: pass\n", "contracts")
+    assert _four_role_class_suffix_violations("class MultiGemvSlots: pass\n", "contracts")
     assert (
         _four_role_class_suffix_violations(
             "class FooInputs: pass\nclass FooOperands: pass\n"
-            "class FooPlan: pass\nclass FooBackend: pass\n",
+            "class FooPlan: pass\nclass FooBackend: pass\nclass FooCandidate: pass\n",
             "contracts",
         )
         == []
     )
+    assert _vendor_launcher_purity_violations("def launch_foo_nvidia(): pass\n", set())
+    assert _vendor_launcher_purity_violations("def amd_compiler_opts(): pass\n", set())
+    assert _public_all_exports_violations('__all__ = ["_private_kernel"]\n', require_public=True)
+    assert (
+        _public_all_exports_violations('__all__ = ["public_kernel"]\n', require_public=True) == []
+    )
+    assert _public_all_exports_violations("x = 1\n", require_public=False)
 
     # Untyped Callable[..., ...] detector for 4-role contracts.py.
     assert _untyped_callable_hits("from collections.abc import Callable\nx: Callable[..., None]\n")
@@ -1189,6 +1215,26 @@ def test_four_role_detectors_catch_violations() -> None:
             {"_amd": frozenset({"old_knob"})},
             {"_amd": {"gemm"}},
         )
+    )
+
+
+def test_four_role_boundary_detectors_catch_violations() -> None:
+    """Verify vendor backend top-level and kernels/__init__ export/collision detectors."""
+    assert _vendor_backend_toplevel_fn_violations("def validate_plan(): pass\n")
+    assert (
+        _vendor_backend_toplevel_fn_violations("def make_backend(): pass\ndef _h(): pass\n") == []
+    )
+
+    assert _vendor_kernels_export_violations('__all__ = ["decode"]\n', set())
+    assert _vendor_kernels_export_violations('__all__ = ["_priv_kernel"]\n', set())
+    assert _vendor_kernels_export_violations(
+        '__all__ = ["int8_gemm_kernel"]\n', {"int8_gemm_kernel"}
+    )
+    assert (
+        _vendor_kernels_export_violations(
+            '__all__ = ["TMA_BLOCK_M", "int8_tma_gemm_kernel"]\n', {"int8_gemm_kernel"}
+        )
+        == []
     )
     assert any(
         "missing SHARED_STAGES" in msg
@@ -1502,21 +1548,24 @@ def _build_src_module_graph() -> dict[str, set[str]]:
     return adjacency
 
 
+def _is_jit_decorator(dec: ast.expr) -> bool:
+    if isinstance(dec, ast.Attribute) and dec.attr == "jit":
+        return True
+    return (
+        isinstance(dec, ast.Call)
+        and isinstance(dec.func, ast.Attribute)
+        and dec.func.attr in ("jit", "autotune")
+    )
+
+
 def _has_jit_decorator(tree: ast.AST) -> bool:
     """Classify modules containing Triton/Gluon JIT kernels by decorator rather than filename."""
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for dec in node.decorator_list:
-            if isinstance(dec, ast.Attribute) and dec.attr == "jit":
-                return True
-            if (
-                isinstance(dec, ast.Call)
-                and isinstance(dec.func, ast.Attribute)
-                and dec.func.attr in ("jit", "autotune")
-            ):
-                return True
-    return False
+    return any(
+        _is_jit_decorator(dec)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for dec in node.decorator_list
+    )
 
 
 def _host_readback_calls(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
@@ -1946,6 +1995,18 @@ def _vendor_launcher_purity_violations(
             issues.append(f"forbidden planner/tuning import ({target})")
     for lineno, attr in _shared_arch_predicate_hits(source, filename):
         issues.append(f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/")
+    for node in tree.body:
+        if (
+            isinstance(node, ast.FunctionDef)
+            and not node.name.startswith("_")
+            and (
+                node.name.startswith(("nvidia_", "amd_")) or node.name.endswith(("_nvidia", "_amd"))
+            )
+        ):
+            issues.append(
+                f"L{node.lineno}: redundant vendor prefix/suffix on launcher function "
+                f"{node.name!r} (vendor is already encoded by the folder)"
+            )
     for tok in tokenize.generate_tokens(io.StringIO(source).readline):
         if tok.type == tokenize.COMMENT and _NOQA_ARG_LIMIT_RE.search(tok.string):
             issues.append(
@@ -2078,7 +2139,104 @@ def test_migrated_vendor_inits_are_docstring_only() -> None:
 _TUNING_CLASS_SUFFIXES = ("Config", "Rule", "Tuning")
 _LAUNCH_CLASS_SUFFIXES = ("Launch",)
 _BACKEND_CLASS_SUFFIXES = ("Backend",)
-_BANNED_CONTRACTS_CLASS_SUFFIXES = ("Config", "Rule", "Tuning", "Schedule", "Launch")
+_CONTRACTS_CLASS_SUFFIXES = ("Inputs", "Operands", "Plan", "Backend", "Candidate")
+_VENDOR_CLASS_PREFIXES: dict[str, str] = {"_nvidia": "Nvidia", "_amd": "Amd"}
+
+
+def _public_all_exports_violations(
+    source: str, *, require_public: bool, filename: str = "<string>"
+) -> list[str]:
+    """Verify explicit ``__all__`` (and optionally ban leading-underscore exported names)."""
+    tree = ast.parse(source, filename=filename)
+    all_node: ast.expr | None = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+        ):
+            all_node = node.value
+            break
+    if all_node is None:
+        return ["missing explicit __all__"]
+    if not require_public:
+        return []
+    if not isinstance(all_node, (ast.List, ast.Tuple)):
+        return ["__all__ must be a literal list or tuple of strings"]
+    issues: list[str] = []
+    for elt in all_node.elts:
+        if (
+            isinstance(elt, ast.Constant)
+            and isinstance(elt.value, str)
+            and elt.value.startswith("_")
+        ):
+            issues.append(f"exported name {elt.value!r} in __all__ must not start with '_'")
+    return issues
+
+
+def _vendor_backend_toplevel_fn_violations(source: str, filename: str = "<string>") -> list[str]:
+    """Require vendor ``backend.py`` public top-level functions to be strictly ``make_backend``."""
+    tree = ast.parse(source, filename=filename)
+    return [
+        f"L{node.lineno}: unexpected public top-level function {node.name!r} "
+        "(keep helpers private or methods on the *Backend class; only make_backend is top-level)"
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and not node.name.startswith("_")
+        and node.name != "make_backend"
+    ]
+
+
+def _vendor_kernels_export_violations(
+    source: str,
+    shared_jit_kernels: set[str],
+    filename: str = "<string>",
+) -> list[str]:
+    """Require vendor ``kernels/__init__.__all__`` to export only kernels or ALL_CAPS constants."""
+    tree = ast.parse(source, filename=filename)
+    all_node: ast.expr | None = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+        ):
+            all_node = node.value
+            break
+    if not isinstance(all_node, (ast.List, ast.Tuple)):
+        return []
+    issues: list[str] = []
+    for elt in all_node.elts:
+        if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+            continue
+        name = elt.value
+        if name.startswith("_"):
+            issues.append(f"exported name {name!r} in __all__ must not start with '_'")
+            continue
+        is_abi_const = name.isupper()
+        is_kernel = name.endswith("_kernel")
+        if not (is_abi_const or is_kernel):
+            issues.append(
+                f"exported name {name!r} in kernels/__init__.__all__ must end with '_kernel' "
+                "or be an ALL_CAPS ABI constant (do not re-export submodules or helpers)"
+            )
+        elif is_kernel and name in shared_jit_kernels:
+            issues.append(
+                f"exported vendor kernel {name!r} collides with a shared @jit kernel in the same "
+                "feature (disambiguate for profiler and launch-hook readability)"
+            )
+    return issues
+
+
+def _shared_feature_jit_kernel_names(feature_dir: Path) -> set[str]:
+    """Return ``@jit`` kernel names defined in shared (non-vendor) files of ``feature_dir``."""
+    names: set[str] = set()
+    for path in _iter_python_files(feature_dir):
+        if any(part in ("_nvidia", "_amd") for part in path.relative_to(feature_dir).parts):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                _is_jit_decorator(dec) for dec in node.decorator_list
+            ):
+                names.add(node.name)
+    return names
 
 
 def _discover_four_role_features() -> dict[Path, dict[str, str]]:
@@ -2105,14 +2263,24 @@ def _discover_four_role_features() -> dict[Path, dict[str, str]]:
 
 
 def _four_role_class_suffix_violations(
-    source: str, role: str, filename: str = "<string>"
+    source: str,
+    role: str,
+    *,
+    vendor: str | None = None,
+    filename: str = "<string>",
 ) -> list[str]:
-    """Return class-naming violations against the 4-role framework suffix contract."""
+    """Return class-naming violations against the 4-role framework suffix & vendor-prefix rules."""
     tree = ast.parse(source, filename=filename)
     issues: list[str] = []
+    vendor_prefix = _VENDOR_CLASS_PREFIXES.get(vendor) if vendor is not None else None
     for node in tree.body:
         if not isinstance(node, ast.ClassDef) or node.name.startswith("_"):
             continue
+        if vendor_prefix is not None and not node.name.startswith(vendor_prefix):
+            issues.append(
+                f"L{node.lineno}: public {vendor} {role} class {node.name!r} must start with "
+                f"{vendor_prefix!r}"
+            )
         if role == "tuning" and not node.name.endswith(_TUNING_CLASS_SUFFIXES):
             issues.append(
                 f"L{node.lineno}: public tuning class {node.name!r} must end in "
@@ -2128,10 +2296,10 @@ def _four_role_class_suffix_violations(
                 f"L{node.lineno}: public backend class {node.name!r} must end in "
                 f"{_BACKEND_CLASS_SUFFIXES}"
             )
-        elif role == "contracts" and node.name.endswith(_BANNED_CONTRACTS_CLASS_SUFFIXES):
+        elif role == "contracts" and not node.name.endswith(_CONTRACTS_CLASS_SUFFIXES):
             issues.append(
-                f"L{node.lineno}: public contract class {node.name!r} must not end in "
-                f"{_BANNED_CONTRACTS_CLASS_SUFFIXES}"
+                f"L{node.lineno}: public contract class {node.name!r} must end in "
+                f"{_CONTRACTS_CLASS_SUFFIXES}"
             )
     return issues
 
@@ -2213,17 +2381,21 @@ def _stage_vocabulary_violations(
 def test_all_tuning_tables_satisfy_invariants() -> None:
     """Auto-discover every vendor tuning module and validate every JSON-backed GPU table."""
     tuning_io = importlib.import_module("piper_kernels._tuning_io")
+    target_cls = importlib.import_module("piper_kernels._triton.targets").AcceleratorTarget
     features = _discover_four_role_features()
     tuning_modules = [
         mod_name for vendors in features.values() for mod_name in sorted(vendors.values())
     ]
     assert tuning_modules, "Expected at least one modern vendor tuning.py under src/piper_kernels/"
 
+    cpu_target = target_cls("cpu", "cpu")
     for mod_name in tuning_modules:
         mod = importlib.import_module(mod_name)
         data_path = getattr(mod, "TUNING_DATA_PATH", None)
         arch_tunings = getattr(mod, "ARCH_TUNINGS", None)
         validator = getattr(mod, "validate_tuning", None)
+        supports_target = getattr(mod, "supports_target", None)
+        resolve_arch = getattr(mod, "resolve_arch_tuning", None)
         assert isinstance(data_path, Path), f"{mod_name} must export a Path TUNING_DATA_PATH"
         assert data_path.exists(), f"{mod_name}.TUNING_DATA_PATH does not exist: {data_path}"
         assert isinstance(arch_tunings, typing.Mapping), (
@@ -2231,12 +2403,35 @@ def test_all_tuning_tables_satisfy_invariants() -> None:
         )
         assert arch_tunings, f"{mod_name}.ARCH_TUNINGS must not be empty"
         assert callable(validator), f"{mod_name} must export a callable validate_tuning(arch)"
+        assert callable(supports_target), (
+            f"{mod_name} must export a callable supports_target(target)"
+        )
+        assert callable(resolve_arch), (
+            f"{mod_name} must export a callable resolve_arch_tuning(target)"
+        )
+
+        other_vendor = (
+            target_cls("hip", "gfx1201") if "._nvidia." in mod_name else target_cls("cuda", "sm120")
+        )
+        for unsupported in (cpu_target, other_vendor):
+            assert not supports_target(unsupported), (
+                f"{mod_name}.supports_target({unsupported}) must return False"
+            )
+            assert resolve_arch(unsupported) is None, (
+                f"{mod_name}.resolve_arch_tuning({unsupported}) must return None when unsupported"
+            )
 
         raw_tables = tuning_io.read_raw_tuning_tables(data_path)
         assert set(arch_tunings) == set(raw_tables), (
             f"{mod_name}.ARCH_TUNINGS keys {sorted(arch_tunings)} must match JSON entries "
             f"{sorted(raw_tables)} in {data_path}"
         )
+        for arch_name, raw_entry in raw_tables.items():
+            prov = raw_entry.get("provenance")
+            assert isinstance(prov, dict), (
+                f"{data_path}:{arch_name} must declare a 'provenance' object"
+            )
+            assert prov, f"{data_path}:{arch_name} must declare a non-empty 'provenance' object"
         for arch_name, table in arch_tunings.items():
             validator(table, arch=arch_name)
 
@@ -2249,13 +2444,13 @@ def test_four_role_role_suffixes() -> None:
     offenders: dict[str, list[str]] = {}
     for feature_rel in sorted(features):
         feature_dir = _SRC_ROOT / feature_rel
-        role_files: list[tuple[Path, str]] = []
+        role_files: list[tuple[Path, str, str | None]] = []
         for candidate, role in (
             (feature_dir / "contracts.py", "contracts"),
             (feature_dir / "_tuning.py", "tuning"),
         ):
             if candidate.exists():
-                role_files.append((candidate, role))
+                role_files.append((candidate, role, None))
         for vendor in ("_amd", "_nvidia"):
             vdir = feature_dir / vendor
             if not vdir.exists():
@@ -2266,24 +2461,27 @@ def test_four_role_role_suffixes() -> None:
                 (vdir / "backend.py", "backend"),
             ):
                 if candidate.exists():
-                    role_files.append((candidate, role))
+                    role_files.append((candidate, role, vendor))
             for sub_name, role in (("tuning", "tuning"), ("launch", "launch")):
                 sub_dir = vdir / sub_name
                 if sub_dir.is_dir():
-                    role_files.extend((p, role) for p in sorted(_iter_python_files(sub_dir)))
+                    role_files.extend(
+                        (p, role, vendor) for p in sorted(_iter_python_files(sub_dir))
+                    )
 
-        for path, role in role_files:
+        for path, role, vendor in role_files:
             rel = path.relative_to(_SRC_ROOT).as_posix()
             issues = _four_role_class_suffix_violations(
-                path.read_text(encoding="utf-8"), role, filename=rel
+                path.read_text(encoding="utf-8"), role, vendor=vendor, filename=rel
             )
             if issues:
                 offenders[rel] = issues
 
     assert not offenders, (
-        "Migrated 4-role features must follow framework class suffixes "
-        "(tuning: *Config/*Rule/*Tuning, launch: *Launch, backend: *Backend, "
-        f"contracts: no *Config/*Rule/*Tuning/*Schedule/*Launch): {offenders}"
+        "Migrated 4-role features must follow framework class suffixes & vendor prefixes "
+        "(tuning: [Nvidia|Amd]*Config/*Rule/*Tuning, launch: [Nvidia|Amd]*Launch, "
+        "backend: [Nvidia|Amd]*Backend, "
+        f"contracts: *Inputs/*Operands/*Plan/*Backend/*Candidate): {offenders}"
     )
 
 
@@ -2366,7 +2564,7 @@ def test_four_role_stage_vocabulary() -> None:
         vendor_fields: dict[str, set[str]] = {}
         for vendor, mod_name in sorted(vendor_mods.items()):
             mod = importlib.import_module(mod_name)
-            vendor_declared[vendor] = getattr(mod, "VENDOR_STAGES", frozenset())
+            vendor_declared[vendor] = getattr(mod, "VENDOR_STAGES", None)
             sample = next(iter(mod.ARCH_TUNINGS.values()))
             vendor_fields[vendor] = {f.name for f in dataclasses.fields(type(sample))}
 
@@ -2381,35 +2579,126 @@ def test_four_role_stage_vocabulary() -> None:
     )
 
 
+def _vendor_seam_violations(vdir: Path, vendor: str, shared_jit_kernels: set[str]) -> list[str]:
+    """Check one vendor directory's retired files, core ``__all__``, backend fns, and kernels."""
+    issues = [
+        f"legacy {vendor}/{legacy} must be retired"
+        for legacy in ("policy.py", "_policy.py", "_backend.py")
+        if (vdir / legacy).exists()
+    ]
+    for core_rel, req_public in (
+        ("tuning.py", False),
+        ("backend.py", False),
+        ("launch.py", False),
+        ("kernels/__init__.py", True),
+    ):
+        core_path = vdir / core_rel
+        if not core_path.is_file():
+            continue
+        source = core_path.read_text(encoding="utf-8")
+        issues.extend(
+            f"{vendor}/{core_rel}: {msg}"
+            for msg in _public_all_exports_violations(
+                source, require_public=req_public, filename=str(core_path)
+            )
+        )
+        if core_rel == "backend.py":
+            issues.extend(
+                f"{vendor}/backend.py: {msg}"
+                for msg in _vendor_backend_toplevel_fn_violations(source, filename=str(core_path))
+            )
+        elif core_rel == "kernels/__init__.py":
+            issues.extend(
+                f"{vendor}/kernels/__init__.py: {msg}"
+                for msg in _vendor_kernels_export_violations(
+                    source, shared_jit_kernels, filename=str(core_path)
+                )
+            )
+    return issues
+
+
+def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
+    """Check canonical contracts/dispatch layout, retired legacy files, and core ``__all__``."""
+    issues: list[str] = []
+    for required in ("contracts.py", "dispatch.py"):
+        req_path = feature_dir / required
+        if not req_path.is_file():
+            issues.append(f"missing {required}")
+            continue
+        issues.extend(
+            f"{required}: {msg}"
+            for msg in _public_all_exports_violations(
+                req_path.read_text(encoding="utf-8"),
+                require_public=False,
+                filename=str(req_path),
+            )
+        )
+    for legacy in ("_backend.py", "driver.py", "policy.py", "_policy.py"):
+        if (feature_dir / legacy).exists():
+            issues.append(f"legacy {legacy} must be retired in migrated 4-role features")
+    shared_jit_kernels = _shared_feature_jit_kernel_names(feature_dir)
+    for vendor in ("_amd", "_nvidia"):
+        vdir = feature_dir / vendor
+        if vdir.exists():
+            issues.extend(_vendor_seam_violations(vdir, vendor, shared_jit_kernels))
+    return issues
+
+
 def test_four_role_feature_layout() -> None:
     """Enforce canonical dispatch.py / contracts.py naming (no legacy _backend/driver/policy)."""
     features = _discover_four_role_features()
     assert features, "Expected at least one migrated 4-role feature under src/piper_kernels/"
 
-    legacy_names = ("_backend.py", "driver.py", "policy.py", "_policy.py")
     offenders: dict[str, list[str]] = {}
     for feature_rel in sorted(features):
-        feature_dir = _SRC_ROOT / feature_rel
-        issues: list[str] = []
-        for required in ("contracts.py", "dispatch.py"):
-            if not (feature_dir / required).is_file():
-                issues.append(f"missing {required}")
-        for legacy in legacy_names:
-            if (feature_dir / legacy).exists():
-                issues.append(f"legacy {legacy} must be retired in migrated 4-role features")
-        for vendor in ("_amd", "_nvidia"):
-            vdir = feature_dir / vendor
-            if not vdir.exists():
-                continue
-            for legacy in ("policy.py", "_policy.py", "_backend.py"):
-                if (vdir / legacy).exists():
-                    issues.append(f"legacy {vendor}/{legacy} must be retired")
+        issues = _four_role_feature_layout_violations(_SRC_ROOT / feature_rel)
         if issues:
             offenders[feature_rel.as_posix()] = issues
 
     assert not offenders, (
-        "Migrated 4-role features must standardize on contracts.py + dispatch.py with no "
-        f"legacy _backend/driver/policy files (see docs/dev/accelerators.md): {offenders}"
+        "Migrated 4-role features must standardize on contracts.py + dispatch.py with explicit "
+        "__all__, make_backend-only top-level backend functions, kernel-only/collision-free "
+        "vendor kernels/__init__.__all__, and no legacy _backend/driver/policy files "
+        f"(see docs/dev/accelerators.md): {offenders}"
+    )
+
+
+def test_four_role_features_have_zero_legacy_escapes() -> None:
+    """Zero-allowlist: 4-role features have 0 shared arch predicates, inline/TYPE_CHECKING hacks."""
+    features = _discover_four_role_features()
+    assert features, "Expected at least one migrated 4-role feature under src/piper_kernels/"
+
+    offenders: dict[str, list[str]] = {}
+    for feature_rel in sorted(features):
+        feature_dir = _SRC_ROOT / feature_rel
+        for path in _iter_python_files(feature_dir):
+            rel = path.relative_to(_SRC_ROOT)
+            source = path.read_text(encoding="utf-8")
+            issues: list[str] = []
+            if not any(part in ("_nvidia", "_amd") for part in path.relative_to(feature_dir).parts):
+                issues.extend(
+                    f"L{ln}: shared arch predicate .{attr}"
+                    for ln, attr in _shared_arch_predicate_hits(source, str(path))
+                )
+            issues.extend(
+                f"L{ln}: non-dispatch inline import {mod!r}"
+                for ln, mod in _inline_import_hits(
+                    source,
+                    str(path),
+                    allow_dispatch_vendor_backend=(path.name == "dispatch.py"),
+                )
+            )
+            issues.extend(
+                f"L{ln}: internal TYPE_CHECKING import {mod!r}"
+                for ln, mod in _internal_type_checking_imports(source, str(path))
+            )
+            if issues:
+                offenders[rel.as_posix()] = issues
+
+    assert not offenders, (
+        "Migrated 4-role features must have zero shared arch predicates outside _nvidia/_amd, "
+        "zero non-dispatch inline imports, and zero internal TYPE_CHECKING imports "
+        f"(see docs/dev/accelerators.md): {offenders}"
     )
 
 

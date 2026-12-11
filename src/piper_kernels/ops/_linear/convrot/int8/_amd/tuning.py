@@ -152,6 +152,15 @@ def accumulator_seed(arch: AmdArchTuning, in_features: int, output_tiles: int) -
     return 0
 
 
+def select_multi_gemm_config(
+    target: AcceleratorTarget,
+) -> tuple[int, int, int, int, int, bool] | None:
+    """Return AMD RDNA4 multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
+    if target.is_hip_architecture(*GFX120X_ARCHITECTURES):
+        return (16, 64, 256, 4, 2, False)
+    return None
+
+
 __all__ = [
     "ARCH_TUNINGS",
     "GEMM_BLOCK_VALUES",
@@ -168,6 +177,7 @@ __all__ = [
     "accumulator_seed",
     "match_gemm_config",
     "resolve_arch_tuning",
+    "select_multi_gemm_config",
     "supports_target",
     "validate_gemm_config",
     "validate_tuning",

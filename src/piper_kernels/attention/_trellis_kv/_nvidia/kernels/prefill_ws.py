@@ -515,7 +515,7 @@ def _m1_ws_consumer(
 
 
 @gluon.jit(do_not_specialize=["split_k"])
-def _trellis_prefill_m1_ws_sm12x_nvidia_kernel(
+def trellis_prefill_m1_ws_sm12x_nvidia_kernel(
     q_int8_ptr,
     q_scale_ptr,
     k_bs_ptr,
@@ -703,4 +703,4 @@ def _trellis_prefill_m1_ws_sm12x_nvidia_kernel(
         mbarrier.invalidate(empty_bar.index(s))
 
 
-__all__ = ["_trellis_prefill_m1_ws_sm12x_nvidia_kernel"]
+__all__ = ["trellis_prefill_m1_ws_sm12x_nvidia_kernel"]

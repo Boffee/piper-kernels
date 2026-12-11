@@ -245,6 +245,17 @@ def match_gemm_config(
     return arch.gemm.rules[-1].cfg
 
 
+def select_multi_gemm_config(
+    target: AcceleratorTarget,
+) -> tuple[int, int, int, int, int, bool] | None:
+    """Return NVIDIA multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
+    if target.is_sm12x:
+        return (32, 64, 128, 8, 4, False)
+    if target.is_nvidia_cuda and target.is_cuda_capability(8):
+        return (16, 64, 128, 4, 4, True)
+    return None
+
+
 __all__ = [
     "ARCH_TUNINGS",
     "ASYNC_COPY_VALID_TILES",
@@ -270,6 +281,7 @@ __all__ = [
     "NvidiaGemvTuning",
     "match_gemm_config",
     "resolve_arch_tuning",
+    "select_multi_gemm_config",
     "supports_target",
     "validate_gemm_config",
     "validate_tuning",

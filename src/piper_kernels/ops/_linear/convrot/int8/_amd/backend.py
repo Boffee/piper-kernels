@@ -21,13 +21,11 @@ from ..contracts import (
 from . import launch
 from .launch import AmdPairedLaunch, AmdResidualLaunch, AmdSharedLaunch
 from .tuning import (
-    PREP_NUM_WARPS_VALUES,
     AmdArchTuning,
-    AmdGemmConfig,
     accumulator_seed,
     match_gemm_config,
     resolve_arch_tuning,
-    validate_gemm_config,
+    select_multi_gemm_config,
 )
 from .tuning import supports_target as _tuning_supports_target
 
@@ -37,27 +35,6 @@ if TYPE_CHECKING:
 
 def _is_fp16_or_bf16(dtype: torch.dtype) -> bool:
     return dtype.is_floating_point and dtype.itemsize == 2
-
-
-def validate_execution_plan(
-    plan: LinearExecutionPlan, *, arch: str | None = None
-) -> LinearExecutionPlan:
-    """Validate AMD wave32 preparation warp limits and GEMM tile constraints for ``plan``."""
-    for name in ("fused_num_warps", "rotation_num_warps", "quantization_num_warps"):
-        if getattr(plan, name) not in PREP_NUM_WARPS_VALUES:
-            raise ValueError(f"AMD {name} must be a power of two from 1 through 32")
-    validate_gemm_config(
-        AmdGemmConfig(
-            block_m=plan.gemm_block_m,
-            block_n=plan.gemm_block_n,
-            block_k=plan.gemm_block_k,
-            num_warps=plan.gemm_num_warps,
-            num_stages=plan.gemm_num_stages,
-            group_m=plan.gemm_group_m,
-        ),
-        arch=arch,
-    )
-    return plan
 
 
 def _supports_rdna4_128m_fast_path(
@@ -402,6 +379,20 @@ class AmdBackend:
         del target, weight_qdata, operands
         return False
 
+    def multi_gemm_config(
+        self, target: AcceleratorTarget
+    ) -> tuple[int, int, int, int, int, bool] | None:
+        """Return AMD RDNA4 multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
+        return select_multi_gemm_config(target)
+
+    def multi_compiler_options(
+        self, target: AcceleratorTarget, *, is_gemm: bool
+    ) -> dict[str, object]:
+        """Return RDNA4 compiler options for multi-projection GEMV/GEMM, or ``{}``."""
+        if select_multi_gemm_config(target) is None:
+            return {}
+        return launch.multi_compiler_options(is_gemm=is_gemm)
+
 
 def make_backend(arch: AmdArchTuning | None = None) -> AmdBackend:
     """Build an AMD backend, either resolving tuning per-target or pinned to ``arch``."""
@@ -417,5 +408,4 @@ __all__ = [
     "AmdResidualLaunch",
     "AmdSharedLaunch",
     "make_backend",
-    "validate_execution_plan",
 ]

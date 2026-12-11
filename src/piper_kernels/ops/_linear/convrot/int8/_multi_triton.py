@@ -10,19 +10,15 @@ import triton.language as tl
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.primitives import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import (
-    GFX120X_ARCHITECTURES,
-    AcceleratorTarget,
-    rdna4_int8_accumulator_seed,
-)
+from piper_kernels._triton.targets import AcceleratorTarget
 
+from ._amd.backend import BACKEND as _AMD_VENDOR
 from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
 from .contracts import MultiGemmOperands
 from .triton import _accumulate_int8_tile
@@ -30,6 +26,7 @@ from .triton import _accumulate_int8_tile
 MAX_INT8_MULTI_PROJS = 4
 MAX_INT8_MULTI_GEMV_ROWS = 2
 MAX_INT8_MULTI_GEMM_ROWS = 16
+_DEFAULT_MULTI_GEMM_CONFIG = (16, 64, 128, 4, 4, False)
 
 
 @triton.jit(do_not_specialize=["n0", "n1", "n2", "n3"])
@@ -229,30 +226,15 @@ def int8_multi_gemm_kernel(
     )
 
 
-def _amd_multi_compiler_options(
-    target: AcceleratorTarget,
-    *,
-    is_gemm: bool,
-) -> dict[str, object]:
-    if not target.is_hip_architecture(*GFX120X_ARCHITECTURES):
-        return {}
-    fence_opts = lds_only_fence_options(True)
-    if not is_gemm:
-        return fence_opts
-    fence_attrs = fence_opts.get("llvm_fn_attrs", ())
-    assert isinstance(fence_attrs, tuple)
-    return {"llvm_fn_attrs": (("amdgpu-sched-strategy", "iterative-ilp"), *fence_attrs)}
-
-
 def _select_multi_gemm_config(
     target: AcceleratorTarget,
 ) -> tuple[int, int, int, int, int, bool]:
     """Return ``(block_m, block_n, block_k, num_warps, num_stages, explicit_bias_fma)``."""
-    if target.is_hip_architecture(*GFX120X_ARCHITECTURES):
-        return (16, 64, 256, 4, 2, False)
-    if target.is_sm12x:
-        return (32, 64, 128, 8, 4, False)
-    return (16, 64, 128, 4, 4, target.is_nvidia_cuda and target.is_cuda_capability(8))
+    return (
+        _AMD_VENDOR.multi_gemm_config(target)
+        or _NVIDIA_VENDOR.multi_gemm_config(target)
+        or _DEFAULT_MULTI_GEMM_CONFIG
+    )
 
 
 def _validate_and_pack_chunk(
@@ -359,7 +341,7 @@ def try_launch_int8_multi_chunk(
     if rows <= MAX_INT8_MULTI_GEMV_ROWS:
         gemv_bk = min(512, max(64, triton.next_power_of_2(in_features)))
         gemv_warps = 2 if (rows == 1 and total_n > 2048) else 1
-        opts = _amd_multi_compiler_options(target, is_gemm=False)
+        opts = _AMD_VENDOR.multi_compiler_options(target, is_gemm=False)
         with device_context(input_qdata.device):
             int8_multi_gemv_kernel[(total_n,)](
                 input_qdata,
@@ -384,12 +366,10 @@ def try_launch_int8_multi_chunk(
     m_tiles = triton.cdiv(rows, block_m)
     total_n_tiles = sum(triton.cdiv(n, block_n) for n in ns[:num_projs])
     aligned_nk = (in_features % block_k == 0) and all(n % block_n == 0 for n in ns[:num_projs])
-    accumulator_seed = (
-        rdna4_int8_accumulator_seed(target, in_features, m_tiles * total_n_tiles)
-        if target.is_amd_hip
-        else 0
+    accumulator_seed = _AMD_VENDOR.gemm_accumulator_seed(
+        target, in_features, m_tiles * total_n_tiles
     )
-    opts = _amd_multi_compiler_options(target, is_gemm=True)
+    opts = _AMD_VENDOR.multi_compiler_options(target, is_gemm=True)
     with device_context(input_qdata.device):
         int8_multi_gemm_kernel[(m_tiles, total_n_tiles)](
             input_qdata,
@@ -467,7 +447,7 @@ def compile_int8_multi_kernel(
         }
         opts: dict[str, object] = {
             "num_warps": 2 if rows == 1 else 1,
-            **_amd_multi_compiler_options(accel, is_gemm=False),
+            **_AMD_VENDOR.multi_compiler_options(accel, is_gemm=False),
         }
         return compile_fn(ASTSource(int8_multi_gemv_kernel, sig, consts, attrs), target, opts)
 
@@ -486,12 +466,12 @@ def compile_int8_multi_kernel(
         "aligned_nk": aligned_nk,
         "bias_mask": bias_mask,
         "explicit_bias_fma": explicit_bias_fma,
-        "accumulator_seed": rdna4_int8_accumulator_seed(accel, 2048, 64) if accel.is_amd_hip else 0,
+        "accumulator_seed": _AMD_VENDOR.gemm_accumulator_seed(accel, 2048, 64),
     }
     opts = {
         "num_warps": num_warps,
         "num_stages": num_stages,
-        **_amd_multi_compiler_options(accel, is_gemm=True),
+        **_AMD_VENDOR.multi_compiler_options(accel, is_gemm=True),
     }
     return compile_fn(ASTSource(int8_multi_gemm_kernel, sig, consts, attrs), target, opts)
 

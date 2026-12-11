@@ -21,20 +21,20 @@ from ..contracts import (
     HashUnionPlan,
 )
 from .kernels import (
-    _build_sparse_union_hash_amd_kernel,
-    _trellis_decode_m0_amd_kernel,
-    _trellis_prefill_m1_amd_kernel,
+    build_sparse_union_hash_amd_kernel,
+    trellis_decode_m0_amd_kernel,
+    trellis_prefill_m1_amd_kernel,
 )
-from .launch import AmdEncoderLaunch, launch_viterbi_encode_amd
+from .launch import AmdEncoderLaunch, launch_viterbi_encode
 from .tuning import (
     AMD_SPARSE_UNION_HASH_CAP,
     AMD_SPARSE_UNION_HASH_MAX_DUPS,
     AMD_SPARSE_UNION_HASH_WARPS,
     AmdArchTuning,
-    DecodeM0Config,
-    EncoderTuning,
-    FrozenConfig,
-    PrefillM1Config,
+    AmdDecodeM0Config,
+    AmdEncoderTuning,
+    AmdFrozenConfig,
+    AmdPrefillM1Config,
     match_reduce_rule,
     resolve_arch_tuning,
     select_split_k,
@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 
 _LDS_FENCE_OPTS: Mapping[str, object] = MappingProxyType(lds_only_fence_options(True))
 _HASH_UNION_PLAN = HashUnionPlan(
-    kernel=_build_sparse_union_hash_amd_kernel,
+    kernel=build_sparse_union_hash_amd_kernel,
     kwargs=MappingProxyType(
         {
             "HASH_CAP": AMD_SPARSE_UNION_HASH_CAP,
@@ -58,12 +58,12 @@ _HASH_UNION_PLAN = HashUnionPlan(
 )
 
 
-def _frozen_pass(cfg: FrozenConfig) -> FrozenPassPlan:
+def _frozen_pass(cfg: AmdFrozenConfig) -> FrozenPassPlan:
     match cfg:
-        case DecodeM0Config():
-            kernel = _trellis_decode_m0_amd_kernel
-        case PrefillM1Config():
-            kernel = _trellis_prefill_m1_amd_kernel
+        case AmdDecodeM0Config():
+            kernel = trellis_decode_m0_amd_kernel
+        case AmdPrefillM1Config():
+            kernel = trellis_prefill_m1_amd_kernel
     return FrozenPassPlan(
         kernel=kernel,
         block_m=cfg.bm,
@@ -85,7 +85,11 @@ class AmdBackend:
     def _arch_for(self, device: torch.device) -> AmdArchTuning:
         if self._arch is not None:
             return self._arch
-        return resolve_arch_tuning(AcceleratorTarget.from_device(device))
+        target = AcceleratorTarget.from_device(device)
+        arch = resolve_arch_tuning(target)
+        if arch is None:
+            raise ValueError(f"Unsupported AMD Trellis KV target: {target}")
+        return arch
 
     def _pinned_arch(self, method: str) -> AmdArchTuning:
         if self._arch is None:
@@ -134,7 +138,7 @@ class AmdBackend:
 
     @staticmethod
     def _plan_encoder(
-        enc: EncoderTuning,
+        enc: AmdEncoderTuning,
         num_wgps: int,
         *,
         bpw: int,
@@ -171,7 +175,7 @@ class AmdBackend:
             rht_num_warps=enc.rht_num_warps,
             grid_ctas=grid_ctas,
             num_warps=num_warps,
-            run_fused=partial(launch_viterbi_encode_amd, spec=spec),
+            run_fused=partial(launch_viterbi_encode, spec=spec),
             launch=spec,
         )
 

@@ -47,7 +47,7 @@ AMD_SPARSE_UNION_HASH_WARPS = 16
 
 
 @dataclass(frozen=True, slots=True)
-class DecodeM0Config:
+class AmdDecodeM0Config:
     """AMD gfx1200/gfx1201 MODE 0 (Split-N/Split-D low-M decode) frozen-KV kernel config."""
 
     bm: int
@@ -58,7 +58,7 @@ class DecodeM0Config:
 
 
 @dataclass(frozen=True, slots=True)
-class PrefillM1Config:
+class AmdPrefillM1Config:
     """AMD gfx1200/gfx1201 MODE 1 (cooperative multi-warp prefill/MTP) kernel config."""
 
     bm: int
@@ -70,11 +70,11 @@ class PrefillM1Config:
     min_tiles_per_full_split: int = 4
 
 
-type FrozenConfig = DecodeM0Config | PrefillM1Config
+type AmdFrozenConfig = AmdDecodeM0Config | AmdPrefillM1Config
 
 
 @dataclass(frozen=True, slots=True)
-class ReduceConfig:
+class AmdReduceConfig:
     """AMD Split-KV unrotate reduction kernel ``(BLOCK_S, num_warps)`` config."""
 
     block_s: int
@@ -88,7 +88,7 @@ class ReduceConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class EncoderTuning:
+class AmdEncoderTuning:
     """AMD gfx1200/gfx1201 Viterbi encoder RHT warps and WGP/Infinity-Cache budgets."""
 
     rht_num_warps: int
@@ -98,16 +98,16 @@ class EncoderTuning:
 
 
 @dataclass(frozen=True, slots=True)
-class FrozenTuning:
+class AmdFrozenTuning:
     """Frozen attention workspace cap, CU/WGP ratio, and per-head_dim rule table."""
 
     split_k_workspace_bytes: int
     cus_per_wgp: int
-    rules: tuple[Rule[FrozenConfig], ...]
+    rules: tuple[Rule[AmdFrozenConfig], ...]
 
 
 @dataclass(frozen=True, slots=True)
-class TailTuning:
+class AmdTailTuning:
     """Live-tail fused-cap thresholds, WGP residency, and separate-tail rule table."""
 
     fused_max_seq_q: int
@@ -119,14 +119,14 @@ class TailTuning:
 
 
 @dataclass(frozen=True, slots=True)
-class ReduceTuning:
+class AmdReduceTuning:
     """Split-KV reduction unrotate rule table."""
 
-    rules: tuple[ReduceRule[ReduceConfig], ...]
+    rules: tuple[ReduceRule[AmdReduceConfig], ...]
 
 
 @dataclass(frozen=True, slots=True)
-class QuantTuning:
+class AmdQuantTuning:
     """ConvRot quantization last-CTA vs parallel cutoff."""
 
     last_cta_max_tokens: int
@@ -136,24 +136,24 @@ class QuantTuning:
 class AmdArchTuning:
     """Complete, self-contained tuning profile for one AMD GPU architecture."""
 
-    encoder: EncoderTuning
+    encoder: AmdEncoderTuning
     sparse_union: SparseUnionTuning
-    frozen: FrozenTuning
-    tail: TailTuning
-    reduce: ReduceTuning
-    quant: QuantTuning
+    frozen: AmdFrozenTuning
+    tail: AmdTailTuning
+    reduce: AmdReduceTuning
+    quant: AmdQuantTuning
 
 
 # ---------------------------------------------------------------------------
 # Declarative JSON table loading and target routing
 # ---------------------------------------------------------------------------
 
-TUNING_DATA_PATH = Path(__file__).with_suffix(".json")
+TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 VENDOR_STAGES: frozenset[str] = frozenset({"quant"})
 TAG_TYPES: Mapping[str, type] = MappingProxyType(
     {
-        "decode_m0": DecodeM0Config,
-        "prefill_m1": PrefillM1Config,
+        "decode_m0": AmdDecodeM0Config,
+        "prefill_m1": AmdPrefillM1Config,
         "hash": SparseUnionHashConfig,
         "bitonic": SparseUnionBitonicConfig,
         "shared": SparseUnionSharedConfig,
@@ -169,8 +169,10 @@ def supports_target(target: AcceleratorTarget) -> bool:
     return sys.platform in ("linux", "win32") and target.is_hip_architecture(*GFX120X_ARCHITECTURES)
 
 
-def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning:
-    """Resolve the self-contained tuning table for an AMD gfx1200/gfx1201 target."""
+def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
+    """Resolve the self-contained tuning table for an AMD gfx1200/gfx1201 target, or ``None``."""
+    if not supports_target(target):
+        return None
     if target.is_hip_architecture("gfx1200"):
         return ARCH_TUNINGS["gfx1200"]
     return ARCH_TUNINGS["gfx1201"]
@@ -182,7 +184,7 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning:
 
 
 def match_reduce_rule(
-    tuning: ReduceTuning,
+    tuning: AmdReduceTuning,
     *,
     has_frozen: bool,
     eff_split_k: int,
@@ -194,7 +196,7 @@ def match_reduce_rule(
 
 
 def select_split_k(
-    frozen: FrozenConfig,
+    frozen: AmdFrozenConfig,
     *,
     workspace_bytes: int,
     cus_per_wgp: int,
@@ -210,9 +212,9 @@ def select_split_k(
         return 1
     max_splits = min(total_tiles, frozen.max_splits, mem_cap_splits)
     match frozen:
-        case DecodeM0Config():
+        case AmdDecodeM0Config():
             desired = min(max(1, max_splits), max(1, target_ctas // base_ctas))
-        case PrefillM1Config() as prefill:
+        case AmdPrefillM1Config() as prefill:
             one_per_cu = max(1, num_wgps * cus_per_wgp)
             splits_for_cu = min(
                 max(1, total_tiles // prefill.min_tiles_per_cu_split),
@@ -232,7 +234,7 @@ def select_split_k(
 # ---------------------------------------------------------------------------
 
 
-def _validate_amd_frozen(tuning: FrozenTuning) -> None:
+def _validate_amd_frozen(tuning: AmdFrozenTuning) -> None:
     if tuning.split_k_workspace_bytes < 1 or tuning.cus_per_wgp < 1:
         raise ValueError("frozen workspace bytes and cus_per_wgp must be >= 1")
     for d in (128, 256):
@@ -243,9 +245,9 @@ def _validate_amd_frozen(tuning: FrozenTuning) -> None:
             cfg = r.cfg
             if cfg.ctas_per_wgp < 1 or cfg.max_splits < 1:
                 raise ValueError(f"Invalid residency/splits in AMD frozen rule {r}")
-            if isinstance(cfg, DecodeM0Config):
+            if isinstance(cfg, AmdDecodeM0Config):
                 if cfg.bm != 16 or cfg.tile != 32 or cfg.warps != d // 128:
-                    raise ValueError(f"Invalid AMD DecodeM0Config for d={d}: {cfg}")
+                    raise ValueError(f"Invalid AMD AmdDecodeM0Config for d={d}: {cfg}")
             elif (
                 cfg.bm not in (64, 128, 256)
                 or cfg.tile != 64
@@ -253,10 +255,10 @@ def _validate_amd_frozen(tuning: FrozenTuning) -> None:
                 or cfg.min_tiles_per_cu_split < 1
                 or cfg.min_tiles_per_full_split < 1
             ):
-                raise ValueError(f"Invalid AMD PrefillM1Config for d={d}: {cfg}")
+                raise ValueError(f"Invalid AMD AmdPrefillM1Config for d={d}: {cfg}")
 
 
-def _validate_amd_tail_and_reduce(tail: TailTuning, reduce: ReduceTuning) -> None:
+def _validate_amd_tail_and_reduce(tail: AmdTailTuning, reduce: AmdReduceTuning) -> None:
     if tail.fused_max_seq_q < 0 or tail.fused_max_cap < 0 or tail.fused_max_cap_m1 < 0:
         raise ValueError("tail fused caps must be >= 0")
     if tail.ctas_per_wgp < 1 or tail.max_splits < 1:
@@ -271,7 +273,7 @@ def _validate_amd_tail_and_reduce(tail: TailTuning, reduce: ReduceTuning) -> Non
             or not is_power_of_2(rc.warps)
             or not is_power_of_2(rc.last_cta_warps)
         ):
-            raise ValueError(f"Invalid AMD ReduceConfig: {rc}")
+            raise ValueError(f"Invalid AMD AmdReduceConfig: {rc}")
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
@@ -285,7 +287,7 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
         or enc.wgp_max_threads < 256
         or enc.wgp_max_threads % 32 != 0
     ):
-        raise ValueError(f"Invalid AMD EncoderTuning: {enc}")
+        raise ValueError(f"Invalid AMD AmdEncoderTuning: {enc}")
     _validate_amd_frozen(tuning.frozen)
     _validate_amd_tail_and_reduce(tuning.tail, tuning.reduce)
     validate_sparse_union_tuning(
@@ -306,16 +308,18 @@ __all__ = [
     "ARCH_TUNINGS",
     "TAG_TYPES",
     "TUNING_DATA_PATH",
+    "VENDOR_STAGES",
     "AmdArchTuning",
-    "DecodeM0Config",
-    "EncoderTuning",
-    "FrozenConfig",
-    "FrozenTuning",
-    "PrefillM1Config",
-    "QuantTuning",
-    "ReduceConfig",
+    "AmdDecodeM0Config",
+    "AmdEncoderTuning",
+    "AmdFrozenConfig",
+    "AmdFrozenTuning",
+    "AmdPrefillM1Config",
+    "AmdQuantTuning",
+    "AmdReduceConfig",
+    "AmdReduceTuning",
+    "AmdTailTuning",
     "ReduceRule",
-    "ReduceTuning",
     "Rule",
     "SparseUnionBitonicConfig",
     "SparseUnionConfig",
@@ -324,7 +328,6 @@ __all__ = [
     "SparseUnionSharedConfig",
     "SparseUnionTuning",
     "TailConfig",
-    "TailTuning",
     "clamp_sparse_union",
     "match_reduce_rule",
     "match_rule",

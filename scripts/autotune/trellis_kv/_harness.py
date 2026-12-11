@@ -582,3 +582,25 @@ def prepare_reduce_stage(
         return triton_spills(reduce_kernel, [lambda fn=fn: fn(cfg) for fn in spill_probes.values()])
 
     return StageHarness(runners=runners, spills=spills)
+
+
+__all__ = [
+    "FROZEN_BPWS",
+    "FROZEN_PAGE_COUNTS",
+    "KV_HEADS",
+    "REDUCE_SHAPES",
+    "SPARSE_UNION_MIN_GROUP_GUARD",
+    "SPARSE_UNION_SHAPES",
+    "TAIL_LENS",
+    "TAIL_SHAPES",
+    "build_reduce_rules",
+    "make_frozen_spill_probe",
+    "make_pool",
+    "make_q",
+    "match_sparse_union_prod",
+    "prepare_frozen_stage",
+    "prepare_reduce_stage",
+    "prepare_sparse_union_stage",
+    "prepare_tail_stage",
+    "run_attn",
+]

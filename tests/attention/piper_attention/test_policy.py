@@ -9,9 +9,9 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._nvidia import gluon_async_copy as _piper_gluon
 from piper_kernels.attention._piper._nvidia import policy as _piper_policy
 from piper_kernels.attention._trellis_kv._amd import backend as _trellis_kv_amd_backend
-from piper_kernels.attention._trellis_kv._amd import tuning as _trellis_kv_amd_policy
+from piper_kernels.attention._trellis_kv._amd import tuning as _trellis_kv_amd_tuning
 from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_kv_nv_backend
-from piper_kernels.attention._trellis_kv._nvidia import tuning as _trellis_kv_policy
+from piper_kernels.attention._trellis_kv._nvidia import tuning as _trellis_kv_nv_tuning
 
 PiperAttentionExecutionPlan = _piper_policy.PiperAttentionExecutionPlan
 select_execution_plan = _piper_policy.select_execution_plan
@@ -123,7 +123,9 @@ def test_execution_plan_rejects_invalid_launch_choices(
 
 def test_trellis_kv_nvidia_target_support() -> None:
     for arch in ("sm80", "sm86", "sm89", "sm120", "sm121"):
-        assert _trellis_kv_policy.supports_target(AcceleratorTarget("cuda", arch))
+        target = AcceleratorTarget("cuda", arch)
+        assert _trellis_kv_nv_tuning.supports_target(target)
+        assert _trellis_kv_nv_tuning.resolve_arch_tuning(target) is not None
     for target in (
         AcceleratorTarget("cuda", "sm75"),
         AcceleratorTarget("cuda", "sm90"),
@@ -132,15 +134,24 @@ def test_trellis_kv_nvidia_target_support() -> None:
         AcceleratorTarget("hip", "gfx1201"),
         AcceleratorTarget("hip", "gfx942"),
     ):
-        assert not _trellis_kv_policy.supports_target(target)
+        assert not _trellis_kv_nv_tuning.supports_target(target)
+        assert _trellis_kv_nv_tuning.resolve_arch_tuning(target) is None
 
 
 def test_trellis_kv_nvidia_encoder_l2_budget_monotonic() -> None:
     """Higher-L2 NVIDIA families never receive a smaller Viterbi scratch budget."""
-    sm86_mb = _trellis_kv_policy.resolve_arch_tuning(_SM86).encoder.l2_budget_mb
-    sm80_mb = _trellis_kv_policy.resolve_arch_tuning(_SM80).encoder.l2_budget_mb
-    sm89_mb = _trellis_kv_policy.resolve_arch_tuning(_SM89).encoder.l2_budget_mb
-    sm120_mb = _trellis_kv_policy.resolve_arch_tuning(_SM120).encoder.l2_budget_mb
+    sm86 = _trellis_kv_nv_tuning.resolve_arch_tuning(_SM86)
+    sm80 = _trellis_kv_nv_tuning.resolve_arch_tuning(_SM80)
+    sm89 = _trellis_kv_nv_tuning.resolve_arch_tuning(_SM89)
+    sm120 = _trellis_kv_nv_tuning.resolve_arch_tuning(_SM120)
+    assert sm86 is not None
+    assert sm80 is not None
+    assert sm89 is not None
+    assert sm120 is not None
+    sm86_mb = sm86.encoder.l2_budget_mb
+    sm80_mb = sm80.encoder.l2_budget_mb
+    sm89_mb = sm89.encoder.l2_budget_mb
+    sm120_mb = sm120.encoder.l2_budget_mb
     assert 64 <= sm86_mb <= sm80_mb <= sm89_mb <= sm120_mb
 
 
@@ -153,17 +164,19 @@ def test_trellis_kv_nvidia_encoder_schedule_tiers(
     cap = 1 << (11 - bpw)
     num_sms = 170
     smem_cap = 163_840 if target.is_cuda_capability(8, 0) else 98_304
-    encoder_stage = _trellis_kv_policy.resolve_arch_tuning(target).encoder
+    arch = _trellis_kv_nv_tuning.resolve_arch_tuning(target)
+    assert arch is not None
+    encoder_stage = arch.encoder
 
     # Tier 1: small N (1 page = 128 pairs across K+V) fits in 1 resident SMEM wave.
-    s_small = _trellis_kv_policy.match_encoder_rule(
+    s_small = _trellis_kv_nv_tuning.match_encoder_rule(
         encoder_stage, bpw=bpw, head_dim=head_dim, total_pairs=128, num_sms=num_sms
     )
     assert s_small.smem_bp
     assert s_small.pairs == 1
     assert s_small.grps == 1
     assert s_small.thr * s_small.st == cap
-    smem_bytes = _trellis_kv_policy.smem_bytes_for_1pair_bp(bpw, head_dim, s_small.dbuf)
+    smem_bytes = _trellis_kv_nv_tuning.smem_bytes_for_1pair_bp(bpw, head_dim, s_small.dbuf)
     assert smem_bytes * s_small.ctas <= smem_cap
 
     # Tier 2: medium N uses 1-pair L2 BP when a matching L2 1-pair rule exists above Tier 1.
@@ -181,7 +194,7 @@ def test_trellis_kv_nvidia_encoder_schedule_tiers(
         default=0,
     )
     if med_pairs <= l2_1p_max_pps * num_sms:
-        s_med = _trellis_kv_policy.match_encoder_rule(
+        s_med = _trellis_kv_nv_tuning.match_encoder_rule(
             encoder_stage, bpw=bpw, head_dim=head_dim, total_pairs=med_pairs, num_sms=num_sms
         )
         assert not s_med.smem_bp
@@ -189,12 +202,12 @@ def test_trellis_kv_nvidia_encoder_schedule_tiers(
         assert s_med.thr * s_med.st == cap
 
     # Tier 3: large prefill switches back to the 4-pair throughput geometry.
-    s_large = _trellis_kv_policy.match_encoder_rule(
+    s_large = _trellis_kv_nv_tuning.match_encoder_rule(
         encoder_stage, bpw=bpw, head_dim=head_dim, total_pairs=100 * num_sms, num_sms=num_sms
     )
     assert not s_large.smem_bp
     assert s_large.pairs == 4
-    assert s_large == _trellis_kv_policy.match_throughput_encoder(encoder_stage, bpw=bpw)
+    assert s_large == _trellis_kv_nv_tuning.match_throughput_encoder(encoder_stage, bpw=bpw)
 
 
 @pytest.mark.parametrize("target", [_SM80, _SM89, _SM120, _SM121])
@@ -205,15 +218,16 @@ def test_trellis_kv_nvidia_split_k_invariants(
     head_dim: int,
     m_real: int,
 ) -> None:
-    arch = _trellis_kv_policy.resolve_arch_tuning(target)
-    frozen = _trellis_kv_policy.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
+    arch = _trellis_kv_nv_tuning.resolve_arch_tuning(target)
+    assert arch is not None
+    frozen = _trellis_kv_nv_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
 
     # Wave alignment: total CTAs never exceed one resident wave (num_sms * frozen.ctas),
     # and trailing empty splits are trimmed.
     num_sms = 170
     workspace_bytes = arch.frozen.split_k_workspace_bytes
     for base_ctas, total_tiles in ((2, 2048), (8, 1024), (8, 64), (24, 512), (1024, 512)):
-        sk = _trellis_kv_policy.select_split_k(
+        sk = _trellis_kv_nv_tuning.select_split_k(
             frozen,
             workspace_bytes=workspace_bytes,
             base_ctas=base_ctas,
@@ -231,7 +245,7 @@ def test_trellis_kv_nvidia_split_k_invariants(
 
     # 64 MiB Split-KV workspace cap bounds split_k on large batches.
     huge_split_bytes = 32 * 1024 * 1024
-    capped = _trellis_kv_policy.select_split_k(
+    capped = _trellis_kv_nv_tuning.select_split_k(
         frozen,
         workspace_bytes=workspace_bytes,
         base_ctas=2,
@@ -241,7 +255,7 @@ def test_trellis_kv_nvidia_split_k_invariants(
     )
     assert capped <= 2
     assert (
-        _trellis_kv_policy.select_split_k(
+        _trellis_kv_nv_tuning.select_split_k(
             frozen,
             workspace_bytes=workspace_bytes,
             base_ctas=8,
@@ -261,15 +275,17 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
     target: AcceleratorTarget,
     head_dim: int,
 ) -> None:
-    rules = _trellis_kv_policy.resolve_arch_tuning(target).sparse_union.rules
-    max_hash_ucap = _trellis_kv_policy.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K
+    arch = _trellis_kv_nv_tuning.resolve_arch_tuning(target)
+    assert arch is not None
+    rules = arch.sparse_union.rules
+    max_hash_ucap = _trellis_kv_nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K
     max_hash_blks = max_hash_ucap // 2
     max_pad = 4096 if target.is_cuda_capability(8, 0) else 8192
 
     for gqa in (1, 2, 3, 4, 6, 8, 12, 16):
         for seq_q in (16, 64, 128, 1024):
             for max_blocks in (12, 256, 512, 1024, 2048, 2560, 2600, 4096):
-                sched = _trellis_kv_policy.match_sparse_union(
+                sched = _trellis_kv_nv_tuning.match_sparse_union(
                     rules,
                     head_dim=head_dim,
                     gqa=gqa,
@@ -292,7 +308,7 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
                         # Common topk<=512 stays inside the 32 KB (3 CTAs/SM) hash-union tier.
                         assert (
                             min(group_q, max_ratio) * max_blocks
-                            <= _trellis_kv_policy.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K
+                            <= _trellis_kv_nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K
                         )
                 elif target.is_cuda_capability(8, 0):
                     assert sched is None
@@ -308,7 +324,7 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
 
     # Per-query topk=1024/2048 at GQA=2/4/8 keeps full BLOCK_M occupancy (no underfilled tiles).
     for gqa_chk, blks_chk in ((4, 1024), (4, 2048), (8, 2048), (2, 1024)):
-        full = _trellis_kv_policy.match_sparse_union(
+        full = _trellis_kv_nv_tuning.match_sparse_union(
             rules, head_dim=head_dim, gqa=gqa_chk, seq_q=256, max_blocks=blks_chk, per_query=True
         )
         assert full is not None
@@ -316,7 +332,7 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
         assert is_hash is True
         assert grp_q * gqa_chk == bm
     # High-GQA D=256 per-query sparse unlocks non-Split-D BLOCK_M=128 (MASK_WORDS=2) on SM86+.
-    d256_gqa8 = _trellis_kv_policy.match_sparse_union(
+    d256_gqa8 = _trellis_kv_nv_tuning.match_sparse_union(
         rules, head_dim=head_dim, gqa=8, seq_q=256, max_blocks=1024, per_query=True
     )
     if head_dim == 256 and not target.is_cuda_capability(8, 0):
@@ -325,7 +341,7 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
         assert d256_gqa8 == (8, 64, 4, True)
 
     # 1-D shared sparse routes unlock G_Q=32 / BM=128 on SM86+ (D=128 & D=256) for seq_q >= 128.
-    shared_sched = _trellis_kv_policy.match_sparse_union(
+    shared_sched = _trellis_kv_nv_tuning.match_sparse_union(
         rules, head_dim=head_dim, gqa=4, seq_q=256, max_blocks=1024, per_query=False
     )
     if not target.is_cuda_capability(8, 0):
@@ -336,14 +352,17 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
 
 def test_trellis_kv_amd_target_support() -> None:
     for arch in ("gfx1200", "gfx1201"):
-        assert _trellis_kv_amd_policy.supports_target(AcceleratorTarget("hip", arch))
+        target = AcceleratorTarget("hip", arch)
+        assert _trellis_kv_amd_tuning.supports_target(target)
+        assert _trellis_kv_amd_tuning.resolve_arch_tuning(target) is not None
     for target in (
         AcceleratorTarget("hip", "gfx1100"),
         AcceleratorTarget("hip", "gfx942"),
         AcceleratorTarget("cuda", "sm120"),
         AcceleratorTarget("cpu", "cpu"),
     ):
-        assert not _trellis_kv_amd_policy.supports_target(target)
+        assert not _trellis_kv_amd_tuning.supports_target(target)
+        assert _trellis_kv_amd_tuning.resolve_arch_tuning(target) is None
 
 
 @pytest.mark.parametrize(
@@ -357,14 +376,15 @@ def test_trellis_kv_amd_split_k_invariants(
     head_dim: int,
     m_real: int,
 ) -> None:
-    arch = _trellis_kv_amd_policy.resolve_arch_tuning(target)
-    frozen = _trellis_kv_amd_policy.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
+    arch = _trellis_kv_amd_tuning.resolve_arch_tuning(target)
+    assert arch is not None
+    frozen = _trellis_kv_amd_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
 
     num_wgps = 32
     workspace_bytes = arch.frozen.split_k_workspace_bytes
     cus_per_wgp = arch.frozen.cus_per_wgp
     for base_ctas, total_tiles in ((2, 1024), (3, 2048), (4, 256), (8, 32), (512, 256)):
-        sk = _trellis_kv_amd_policy.select_split_k(
+        sk = _trellis_kv_amd_tuning.select_split_k(
             frozen,
             workspace_bytes=workspace_bytes,
             cus_per_wgp=cus_per_wgp,
@@ -381,7 +401,7 @@ def test_trellis_kv_amd_split_k_invariants(
             assert (sk - 1) * tiles_per_split < total_tiles
 
     assert (
-        _trellis_kv_amd_policy.select_split_k(
+        _trellis_kv_amd_tuning.select_split_k(
             frozen,
             workspace_bytes=workspace_bytes,
             cus_per_wgp=cus_per_wgp,
@@ -393,7 +413,7 @@ def test_trellis_kv_amd_split_k_invariants(
         <= 2
     )
     assert (
-        _trellis_kv_amd_policy.select_split_k(
+        _trellis_kv_amd_tuning.select_split_k(
             frozen,
             workspace_bytes=workspace_bytes,
             cus_per_wgp=cus_per_wgp,
@@ -405,12 +425,12 @@ def test_trellis_kv_amd_split_k_invariants(
         == 1
     )
 
-    if isinstance(frozen, _trellis_kv_amd_policy.DecodeM0Config):
+    if isinstance(frozen, _trellis_kv_amd_tuning.AmdDecodeM0Config):
         # Unified MODE 0 (32 tok/tile): K=256 blocks (1024 tokens -> 32 tiles) fills 1 CTA/CU
         # (sk=32) and K=512 blocks (2048 tokens -> 64 tiles) fills 2 CTAs/CU (sk=64) for both D.
         k256_tiles = 1024 // frozen.tile
         k512_tiles = 2048 // frozen.tile
-        sk_k256 = _trellis_kv_amd_policy.select_split_k(
+        sk_k256 = _trellis_kv_amd_tuning.select_split_k(
             frozen,
             workspace_bytes=workspace_bytes,
             cus_per_wgp=cus_per_wgp,
@@ -419,7 +439,7 @@ def test_trellis_kv_amd_split_k_invariants(
             num_wgps=num_wgps,
             bytes_per_split=2 * min(m_real, frozen.bm) * head_dim * 4,
         )
-        sk_k512 = _trellis_kv_amd_policy.select_split_k(
+        sk_k512 = _trellis_kv_amd_tuning.select_split_k(
             frozen,
             workspace_bytes=workspace_bytes,
             cus_per_wgp=cus_per_wgp,
@@ -441,14 +461,16 @@ def test_trellis_kv_amd_sparse_union_schedule_invariants(
     target: AcceleratorTarget,
     head_dim: int,
 ) -> None:
-    rules = _trellis_kv_amd_policy.resolve_arch_tuning(target).sparse_union.rules
-    max_hash_ucap = _trellis_kv_amd_policy.AMD_SPARSE_UNION_HASH_MAX_UCAP
+    arch = _trellis_kv_amd_tuning.resolve_arch_tuning(target)
+    assert arch is not None
+    rules = arch.sparse_union.rules
+    max_hash_ucap = _trellis_kv_amd_tuning.AMD_SPARSE_UNION_HASH_MAX_UCAP
     max_hash_blks = max_hash_ucap // 2
 
     for gqa in (1, 2, 3, 4, 6, 8, 12, 16):
         for seq_q in (16, 64, 128, 256, 1024):
             for max_blocks in (12, 256, 512, 1024, 1280, 2048, 4096):
-                sched = _trellis_kv_amd_policy.match_sparse_union(
+                sched = _trellis_kv_amd_tuning.match_sparse_union(
                     rules,
                     head_dim=head_dim,
                     gqa=gqa,
@@ -473,12 +495,12 @@ def test_trellis_kv_amd_sparse_union_schedule_invariants(
 
     # Shared-route 1-D windowing returns ratio=1 and skips tiny seq_q * gqa <= 16 cases.
     assert (
-        _trellis_kv_amd_policy.match_sparse_union(
+        _trellis_kv_amd_tuning.match_sparse_union(
             rules, head_dim=head_dim, gqa=4, seq_q=4, max_blocks=512, per_query=False
         )
         is None
     )
-    shared = _trellis_kv_amd_policy.match_sparse_union(
+    shared = _trellis_kv_amd_tuning.match_sparse_union(
         rules, head_dim=head_dim, gqa=8, seq_q=256, max_blocks=1024, per_query=False
     )
     assert shared == (32, 256, 1, False)
@@ -500,11 +522,11 @@ def test_trellis_kv_plan_invariants_across_all_arches_and_edge_shapes() -> None:
     backends = [
         *[
             (arch, lambda inp, a=t: _trellis_kv_nv_backend.make_backend(a).plan(inp, num_sms=82))
-            for arch, t in _trellis_kv_policy.ARCH_TUNINGS.items()
+            for arch, t in _trellis_kv_nv_tuning.ARCH_TUNINGS.items()
         ],
         *[
             (arch, lambda inp, a=t: _trellis_kv_amd_backend.make_backend(a).plan(inp, num_wgps=32))
-            for arch, t in _trellis_kv_amd_policy.ARCH_TUNINGS.items()
+            for arch, t in _trellis_kv_amd_tuning.ARCH_TUNINGS.items()
         ],
     ]
     for _arch, plan_fn in backends:
@@ -548,19 +570,19 @@ def test_trellis_kv_plan_invariants_across_all_arches_and_edge_shapes() -> None:
 
 def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
     """Verify AMD and NVIDIA tuning validators reject broken catch-alls and illegal arch combos."""
-    sm86 = _trellis_kv_policy.ARCH_TUNINGS["sm86"]
-    sm120 = _trellis_kv_policy.ARCH_TUNINGS["sm120"]
-    gfx1201 = _trellis_kv_amd_policy.ARCH_TUNINGS["gfx1201"]
+    sm86 = _trellis_kv_nv_tuning.ARCH_TUNINGS["sm86"]
+    sm120 = _trellis_kv_nv_tuning.ARCH_TUNINGS["sm120"]
+    gfx1201 = _trellis_kv_amd_tuning.ARCH_TUNINGS["gfx1201"]
 
     with pytest.raises(ValueError, match="SM12x"):
-        _trellis_kv_policy.validate_tuning(replace(sm86, pdl_epilogue=True), arch="sm86")
+        _trellis_kv_nv_tuning.validate_tuning(replace(sm86, pdl_epilogue=True), arch="sm86")
     with pytest.raises(ValueError, match="SM12x"):
-        _trellis_kv_policy.validate_tuning(
+        _trellis_kv_nv_tuning.validate_tuning(
             replace(sm86, frozen=sm120.frozen),
             arch="sm86",
         )
     with pytest.raises(ValueError, match="catch-all"):
-        _trellis_kv_policy.validate_tuning(
+        _trellis_kv_nv_tuning.validate_tuning(
             replace(
                 sm120,
                 frozen=replace(
@@ -571,7 +593,7 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
             arch="sm120",
         )
     with pytest.raises(ValueError, match="catch-all"):
-        _trellis_kv_amd_policy.validate_tuning(
+        _trellis_kv_amd_tuning.validate_tuning(
             replace(
                 gfx1201,
                 tail=replace(
@@ -582,8 +604,8 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
             arch="gfx1201",
         )
     for bad_threads in (128, 300):
-        with pytest.raises(ValueError, match="EncoderTuning"):
-            _trellis_kv_amd_policy.validate_tuning(
+        with pytest.raises(ValueError, match="AmdEncoderTuning"):
+            _trellis_kv_amd_tuning.validate_tuning(
                 replace(
                     gfx1201,
                     encoder=replace(gfx1201.encoder, wgp_max_threads=bad_threads),
@@ -591,7 +613,7 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
                 arch="gfx1201",
             )
 
-    # AMD encoder planner honors EncoderTuning.wgp_max_threads instead of hardcoding 1024.
+    # AMD encoder planner honors AmdEncoderTuning.wgp_max_threads instead of hardcoding 1024.
     plan_default = _trellis_kv_amd_backend.make_backend(gfx1201).plan_encoder_for_wgps(
         bpw=3, num_wgps=32, head_dim=128, total_tokens=2048, fuse_kv=True
     )
