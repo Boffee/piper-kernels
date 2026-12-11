@@ -15,9 +15,11 @@ import torch
 import triton
 from triton import knobs
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import RDNA4_INT8_ACCUMULATOR_SEED, AcceleratorTarget
 from scripts.autotune import _precompile, engine
 from scripts.autotune.trellis_kv import nvidia as nv_stages
+from scripts.autotune.trellis_linear import amd as amd_linear_stages
+from scripts.autotune.trellis_linear import nvidia as nv_linear_stages
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _NVIDIA_TUNING_JSON = (
@@ -784,7 +786,16 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
                 f"{sorted(allowed_stages)} for {defn.tuning.__name__}"
             )
 
-    # --describe formatting succeeds on CPU for both NVIDIA and AMD stages,
+    hip_linear = engine.select_stages(
+        ["trellis_linear"], target=AcceleratorTarget("hip", "gfx1201")
+    )
+    cuda_linear = engine.select_stages(
+        ["trellis_linear"], target=AcceleratorTarget("cuda", "sm120")
+    )
+    assert [s.stage_id for s in hip_linear] == ["trellis_linear.gemm", "trellis_linear.gemv"]
+    assert [s.stage_id for s in cuda_linear] == ["trellis_linear.gemm", "trellis_linear.gemv"]
+
+    # --describe formatting succeeds on CPU for both trellis_kv and trellis_linear stages,
     # including partial-shape subsets (must not drop candidates on missing catch-all dims).
     nv_desc = engine.describe_stage_space(cuda_stages[0], AcceleratorTarget("cuda", "sm120"))
     assert "PrefillM1WSConfig" in nv_desc
@@ -795,21 +806,24 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
     amd_desc = engine.describe_stage_space(hip_stages[1], AcceleratorTarget("hip", "gfx1201"))
     assert "TailConfig" in amd_desc
     assert "Production coverage: 14/14" in amd_desc
+    nv_lin_desc = engine.describe_stage_space(cuda_linear[0], AcceleratorTarget("cuda", "sm120"))
+    assert "NvidiaGemmRegimeConfig" in nv_lin_desc
+    assert "Production coverage: 5/5" in nv_lin_desc
+    amd_lin_desc = engine.describe_stage_space(hip_linear[0], AcceleratorTarget("hip", "gfx1201"))
+    assert "AmdGemmTileConfig" in amd_lin_desc
+    assert "Production coverage: 14/14" in amd_lin_desc
 
-    # Every .rules table in trellis_kv tuning.json has an autotune stage (0 manual-only).
+    # Every .rules table across all modern tuning.json files has an autotune stage (0 manual-only).
     coverage = engine.stage_coverage_summary()
-    trellis_cov = [row for row in coverage if "_trellis_kv" in row[0]]
-    assert trellis_cov
-    assert all(status != "manual-only" for _, _, status in trellis_cov), (
-        f"Uncovered trellis_kv tuning.json rules stages: {trellis_cov}"
+    assert coverage
+    assert all(status != "manual-only" for _, _, status in coverage), (
+        f"Uncovered tuning.json rules stages: {coverage}"
     )
-
-    # Trellis linear tuning.json *.rules tables are auto-discovered for Model C readiness.
-    linear_cov = [(label, stage) for label, stage, _ in coverage if "convrot/trellis" in label]
+    linear_cov = [row for row in coverage if "convrot/trellis" in row[0]]
     assert linear_cov == [
-        ("ops/_linear/convrot/trellis/_amd", "gemv"),
-        ("ops/_linear/convrot/trellis/_amd", "gemm"),
-        ("ops/_linear/convrot/trellis/_nvidia", "gemm"),
+        ("ops/_linear/convrot/trellis/_amd", "gemv", "report-only"),
+        ("ops/_linear/convrot/trellis/_amd", "gemm", "writable"),
+        ("ops/_linear/convrot/trellis/_nvidia", "gemm", "writable"),
     ]
 
     # Duplicate registrations and invalid stage attributes fail loudly.
@@ -830,3 +844,119 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
         )
     with pytest.raises(ValueError, match="Unknown selector"):
         engine.select_stages(["nonexistent_op"], target=AcceleratorTarget("hip", "gfx1201"))
+
+
+def test_harness_prod_cfg_override_and_nv_gemv_sm_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify StageHarness.prod_cfg overrides StageDefinition.prod_cfg and honors live GPU SMs."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    sm120 = AcceleratorTarget("cuda", "sm120")
+
+    c_cpu_default = _SampleCfg(bm=16, warps=2)
+    c_live_prod = _SampleCfg(bm=32, warps=4)
+    c_other = _SampleCfg(bm=64, warps=4)
+    seen_order: list[_SampleCfg] = []
+
+    def _runner(cfg: _SampleCfg) -> torch.Tensor:
+        seen_order.append(cfg)
+        return torch.ones(4, dtype=torch.float32)
+
+    latencies = {c_cpu_default: 10.0, c_live_prod: 5.05, c_other: 5.0}
+
+    def _fake_bench(fn: object, _warmup: int, _rep: int) -> float:
+        assert callable(fn)
+        before = len(seen_order)
+        fn()
+        return latencies[seen_order[before]]
+
+    defn = engine.StageDefinition(
+        stage_id="synthetic.live_prod",
+        backends=("cuda",),
+        description="Live prod_cfg override test",
+        shapes=((128, 16),),
+        space=(
+            engine.CandidateFamily(
+                _SampleCfg,
+                axes={("bm", "warps"): ((16, 2), (32, 4), (64, 4))},
+            ),
+        ),
+        prod_cfg=lambda _arch, _s: c_cpu_default,
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: _runner),
+    )
+    harness = engine.StageHarness(
+        runners=lambda _s: _runner,
+        prod_cfg=lambda _s: c_live_prod,
+    )
+    report = engine.tune_stage(
+        defn,
+        harness,
+        sm120,
+        engine.TournamentConfig(stability_pct=0.02),
+        bench_fn=_fake_bench,
+    )
+    # Within 2% stability band of c_live_prod (5.05 vs 5.0), winner stays c_live_prod.
+    assert report.results[0].prod_cfg == c_live_prod
+    assert report.results[0].winner == c_live_prod
+
+    # NVIDIA GEMV live harness resolves baseline using device_sm_count(dev) (84 vs 170 SMs).
+    probe_shape = (256, 1, 1024, 4096)
+    monkeypatch.setattr(nv_linear_stages, "device_sm_count", lambda _dev: 84)
+    harness_84 = nv_linear_stages.GEMV.prepare(torch.device("cpu"), sm120)
+    assert harness_84.prod_cfg is not None
+    monkeypatch.setattr(nv_linear_stages, "device_sm_count", lambda _dev: 170)
+    harness_170 = nv_linear_stages.GEMV.prepare(torch.device("cpu"), sm120)
+    assert harness_170.prod_cfg is not None
+    assert harness_84.prod_cfg(probe_shape).warps_k == 2
+    assert harness_170.prod_cfg(probe_shape).warps_k == 4
+
+
+def test_amd_gemm_spill_probes_cover_specializations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AMD GEMM spill callback probes block_size, split_k, and gfx1201 accumulator_seed."""
+
+    def _fake_fixture(_dev: torch.device, *, block_size: int, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            input_qdata=None,
+            input_scale=None,
+            bitstreams=None,
+            block_scales=None,
+            scale=None,
+            row_offsets=None,
+            output=None,
+            block_size=block_size,
+        )
+
+    launched_specs: list[tuple[int, int, int]] = []
+
+    def _fake_launch_gemm(*_args: object, spec: object, **_kwargs: object) -> None:
+        launched_specs.append((spec.block_k, spec.split_k, spec.accumulator_seed))  # type: ignore[attr-defined]
+
+    def _fake_triton_spills(_kernel: object, probes: object) -> int:
+        assert isinstance(probes, list)
+        for p in probes:
+            p()
+        return 0
+
+    monkeypatch.setattr(amd_linear_stages, "device_sm_count", lambda _dev: 32)
+    monkeypatch.setattr(amd_linear_stages, "make_prepared_fixture", _fake_fixture)
+    monkeypatch.setattr(amd_linear_stages.amd_launch, "launch_gemm", _fake_launch_gemm)
+    monkeypatch.setattr(amd_linear_stages, "triton_spills", _fake_triton_spills)
+
+    sample_tile = amd_linear_stages.amd_tuning.ARCH_TUNINGS["gfx1201"].gemm.rules[0].cfg
+    cpu = torch.device("cpu")
+    h_1201 = amd_linear_stages.GEMM.prepare(cpu, AcceleratorTarget("hip", "gfx1201"))
+    assert h_1201.spills is not None
+    h_1201.spills((16, "div128"), sample_tile)
+    assert {sk for _, sk, _ in launched_specs} == {1, 2}
+    assert {seed for _, _, seed in launched_specs} == {0, RDNA4_INT8_ACCUMULATOR_SEED}
+    assert len(launched_specs) == 8  # 2 block_sizes (256, 128) x 2 split_ks x 2 seeds
+
+    launched_specs.clear()
+    h_1200 = amd_linear_stages.GEMM.prepare(cpu, AcceleratorTarget("hip", "gfx1200"))
+    assert h_1200.spills is not None
+    h_1200.spills((64, "catchall"), sample_tile)
+    assert {sk for _, sk, _ in launched_specs} == {1}
+    assert {seed for _, _, seed in launched_specs} == {0}
+    assert len(launched_specs) == 2  # 2 block_sizes (256, 64) x 1 split_k x 1 seed

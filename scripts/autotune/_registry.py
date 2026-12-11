@@ -38,6 +38,7 @@ class StageHarness[ShapeT, CfgT]:
     runners: Callable[[ShapeT], CandidateRunner[CfgT] | Sequence[CandidateRunner[CfgT]]]
     spills: Callable[[ShapeT, CfgT], int | None] | None = None
     check: Callable[[torch.Tensor, torch.Tensor], bool] | None = None
+    prod_cfg: Callable[[ShapeT], CfgT] | None = None
 
 
 @dataclass(frozen=True, slots=True)

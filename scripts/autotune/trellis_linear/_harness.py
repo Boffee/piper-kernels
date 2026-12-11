@@ -1,0 +1,150 @@
+"""Shared synthetic W8A8 GPU workload builders for ConvRot Trellis linear autotuning."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import cache
+
+import torch
+
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._linear.convrot.trellis.contracts import (
+    LinearPlanInputs,
+    PreparedLaunchFn,
+    TrellisLinearBackend,
+)
+from piper_kernels.weights.trellis import TrellisLayout
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedLinearFixture:
+    """Deterministic synthetic prepared W8A8 Trellis linear tensors on a target GPU."""
+
+    input_qdata: torch.Tensor
+    input_scale: torch.Tensor
+    bitstreams: torch.Tensor
+    block_scales: torch.Tensor
+    scale: torch.Tensor
+    row_offsets: torch.Tensor
+    output: torch.Tensor
+    block_size: int
+
+
+def _align16(value: int) -> int:
+    if value % 16 == 0:
+        return 16
+    if value % 8 == 0:
+        return 8
+    if value % 4 == 0:
+        return 4
+    return 1
+
+
+def make_prepared_fixture(
+    dev: torch.device,
+    *,
+    rows: int,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    code_bits: float = 4.0,
+    dtype: torch.dtype = torch.bfloat16,
+    seed: int = 101,
+) -> PreparedLinearFixture:
+    """Allocate deterministic prepared INT8 activations and 4-bpw Trellis weights on ``dev``."""
+    blocks_per_row = in_features // block_size
+    bytes_per_block = TrellisLayout.from_code_bits(block_size, code_bits).bytes_per_block
+    gen = torch.Generator(device=dev).manual_seed(seed)
+
+    input_qdata = torch.randint(
+        -127, 128, (rows, in_features), generator=gen, device=dev, dtype=torch.int8
+    )
+    input_scale = torch.rand((rows,), generator=gen, device=dev, dtype=torch.float32) * 0.02 + 0.01
+    block_scales = torch.randint(
+        1, 64, (out_features, blocks_per_row), generator=gen, device=dev, dtype=torch.uint8
+    )
+    scale = (
+        torch.rand((out_features, 1), generator=gen, device=dev, dtype=torch.float32) * 0.002
+        + 0.0003
+    ) / max(1.0, (in_features / 256.0) ** 0.5)
+    row_offsets = torch.arange(out_features + 1, device=dev, dtype=torch.int32) * bytes_per_block
+    total_bytes = out_features * blocks_per_row * bytes_per_block
+    bitstreams = torch.randint(0, 256, (total_bytes,), generator=gen, device=dev, dtype=torch.uint8)
+    output = torch.empty((rows, out_features), device=dev, dtype=dtype)
+    return PreparedLinearFixture(
+        input_qdata=input_qdata,
+        input_scale=input_scale,
+        bitstreams=bitstreams,
+        block_scales=block_scales,
+        scale=scale,
+        row_offsets=row_offsets,
+        output=output,
+        block_size=block_size,
+    )
+
+
+def fixture_plan_inputs(
+    target: AcceleratorTarget,
+    fixture: PreparedLinearFixture,
+    *,
+    num_sms: int,
+) -> LinearPlanInputs:
+    """Build exact ``LinearPlanInputs`` matching ``fixture``'s GPU tensor alignment."""
+    rows, in_features = fixture.input_qdata.shape
+    out_features = fixture.block_scales.shape[0]
+    stream_bytes = fixture.bitstreams.numel()
+    return LinearPlanInputs(
+        target=target,
+        rows=rows,
+        out_features=out_features,
+        in_features=in_features,
+        block_size=fixture.block_size,
+        num_sms=num_sms,
+        stream_bytes=stream_bytes,
+        min_stream_bytes=stream_bytes,
+        x_ptr_align=_align16(fixture.input_qdata.data_ptr()),
+        bs_ptr_align=_align16(fixture.bitstreams.data_ptr()),
+        bs_len_align=_align16(stream_bytes),
+        bscale_ptr_align=_align16(fixture.block_scales.data_ptr()),
+    )
+
+
+def make_cached_plan_runner[CfgT](
+    make_be: Callable[[CfgT], TrellisLinearBackend],
+    fix: PreparedLinearFixture,
+    inp: LinearPlanInputs,
+    *,
+    label: str,
+) -> Callable[[CfgT], torch.Tensor]:
+    """Return a runner that caches ``plan_prepared`` outside timed ``do_bench`` loops."""
+
+    @cache
+    def _resolve_launch(cfg: CfgT) -> PreparedLaunchFn:
+        plan = make_be(cfg).plan_prepared(inp)
+        if plan.kernel is None:
+            raise RuntimeError(f"{label} candidate {cfg} did not plan for {inp}")
+        return plan.kernel.launch
+
+    def _run(cfg: CfgT) -> torch.Tensor:
+        _resolve_launch(cfg)(
+            fix.input_qdata,
+            fix.input_scale,
+            fix.bitstreams,
+            fix.block_scales,
+            fix.scale,
+            fix.row_offsets,
+            None,
+            fix.output,
+        )
+        return fix.output
+
+    return _run
+
+
+__all__ = [
+    "PreparedLinearFixture",
+    "fixture_plan_inputs",
+    "make_cached_plan_runner",
+    "make_prepared_fixture",
+]
