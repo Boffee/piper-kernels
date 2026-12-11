@@ -6,8 +6,8 @@ import torch
 from piper_kernels import piper_attention
 from piper_kernels._triton import runtime
 from piper_kernels.ops._linear.convrot.int8 import (
-    _backend,
     _generic,
+    dispatch,
 )
 from piper_kernels.weights import ConvRotInt8Tensor
 
@@ -42,7 +42,7 @@ def test_operations_use_operand_device_and_its_current_stream(execution_device, 
                 else (None, None)
             )
             backend = (
-                _backend.select_linear_backend(value) if operation == "paired_projection" else None
+                dispatch.select_linear_backend(value) if operation == "paired_projection" else None
             )
             if operation == "paired_projection" and backend is None:
                 pytest.skip("requires a tuned INT8 matrix backend")

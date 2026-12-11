@@ -11,7 +11,7 @@ from _oracles import apply_activation
 from piper_kernels.attention._convrot_int8_sparse_piper import output as sparse_output
 from piper_kernels.ops._ffn._convrot_int8 import convrot_int8_ffn_op
 from piper_kernels.ops._linear.convrot.int8 import (
-    _backend,
+    dispatch,
     reference,
 )
 
@@ -61,7 +61,7 @@ def operations(monkeypatch):
         supports_prepared_swiglu=Mock(return_value=False),
     )
     select = Mock(return_value=backend)
-    monkeypatch.setattr(_backend, "require_linear_backend", select)
+    monkeypatch.setattr(dispatch, "require_linear_backend", select)
     return backend, select
 
 

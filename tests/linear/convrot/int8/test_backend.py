@@ -21,16 +21,16 @@ from piper_kernels import _residual
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import linear_projections
 from piper_kernels.ops._linear.convrot.int8 import (
-    _backend,
     _functional,
 )
+from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import triton as linear_triton
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend_mod
 from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8 import _update
 
-nvidia = _backend._nvidia_backend
-amd = _backend._amd_backend
+nvidia = int8_dispatch._nvidia_backend
+amd = int8_dispatch._amd_backend
 nvidia_launch = nvidia_backend_mod.launch
 
 
@@ -65,8 +65,8 @@ def _ensure_convrot_int8_update_ops() -> None:
 )
 def test_select_backend_preserves_supported_targets(monkeypatch, target, platform, expected):
     monkeypatch.setattr(sys, "platform", platform)
-    assert _backend.select_linear_backend_for_target(target) is expected
-    assert _backend.select_linear_backend(torch.empty(1)) is None
+    assert int8_dispatch.select_linear_backend_for_target(target) is expected
+    assert int8_dispatch.select_linear_backend(torch.empty(1)) is None
 
 
 @pytest.mark.parametrize(
@@ -101,11 +101,11 @@ def test_matmul_uses_one_launch_and_only_metadata(monkeypatch, backend, target, 
     kernel = MagicMock()
     gluon_launch = Mock()
     tma_launch = Mock()
-    monkeypatch.setattr(linear_triton, "int8_matmul_kernel", kernel)
-    monkeypatch.setattr(linear_triton, "dynamic_m_int8_matmul_kernel", kernel)
+    monkeypatch.setattr(linear_triton, "int8_gemm_kernel", kernel)
+    monkeypatch.setattr(linear_triton, "dynamic_m_int8_gemm_kernel", kernel)
     if backend is nvidia:
-        monkeypatch.setattr(nvidia_launch, "launch_gluon_async_copy_matmul", gluon_launch)
-        monkeypatch.setattr(nvidia_launch, "launch_gluon_tma_matmul", tma_launch)
+        monkeypatch.setattr(nvidia_launch, "launch_gluon_async_copy_gemm", gluon_launch)
+        monkeypatch.setattr(nvidia_launch, "launch_gluon_tma_gemm", tma_launch)
     value = torch.empty(m, k, device="meta", dtype=torch.int8)
     weight = torch.empty(n, k, device="meta", dtype=torch.int8)
     row_scale = torch.empty(m, device="meta")
@@ -115,7 +115,7 @@ def test_matmul_uses_one_launch_and_only_metadata(monkeypatch, backend, target, 
         value, row_scale, weight, scale, None, torch.bfloat16, plan, target=target
     )
     assert result.shape == (m, n)
-    plan_kernel = getattr(plan, "matmul_kernel", "triton")
+    plan_kernel = getattr(plan, "gemm_kernel", "triton")
     if plan_kernel in ("gluon_tma", "gluon_async_copy"):
         launched, unused_launches = (
             (tma_launch, (gluon_launch,))
@@ -131,8 +131,8 @@ def test_matmul_uses_one_launch_and_only_metadata(monkeypatch, backend, target, 
             launched.assert_called_once()
             ops, spec = launched.call_args.args
             assert ops.paired is False
-            assert spec.block_m == plan.matmul_block_m
-            assert spec.block_n == plan.matmul_block_n
+            assert spec.block_m == plan.gemm_block_m
+            assert spec.block_n == plan.gemm_block_n
         return
 
     gluon_launch.assert_not_called()
@@ -140,15 +140,15 @@ def test_matmul_uses_one_launch_and_only_metadata(monkeypatch, backend, target, 
     if not m or not n:
         kernel.__getitem__.assert_not_called()
     else:
-        row_tiles = (m + plan.matmul_block_m - 1) // plan.matmul_block_m
-        column_tiles = (n + plan.matmul_block_n - 1) // plan.matmul_block_n
+        row_tiles = (m + plan.gemm_block_m - 1) // plan.gemm_block_m
+        column_tiles = (n + plan.gemm_block_n - 1) // plan.gemm_block_n
         assert kernel.__getitem__.call_args_list == [call((row_tiles * column_tiles,))]
         kernel.__getitem__.return_value.assert_called_once()
         flags = kernel.__getitem__.return_value.call_args.kwargs
         # SM8x branches per tile instead of specializing on aligned M.
         sm8x = target.is_cuda_capability(8)
-        assert flags["aligned_m"] == (not sm8x and m % plan.matmul_block_m == 0)
-        assert flags["aligned_nk"] == (n % plan.matmul_block_n == k % plan.matmul_block_k == 0)
+        assert flags["aligned_m"] == (not sm8x and m % plan.gemm_block_m == 0)
+        assert flags["aligned_nk"] == (n % plan.gemm_block_n == k % plan.gemm_block_k == 0)
 
 
 @pytest.mark.parametrize(
@@ -164,7 +164,7 @@ def test_nvidia_planner_needs_no_device_properties_with_explicit_target(
     plan = nvidia.default_execution_plan(
         weight, target=AcceleratorTarget("cuda", architecture), rows=rows
     )
-    assert plan.matmul_block_m == block_m
+    assert plan.gemm_block_m == block_m
     properties.assert_not_called()
 
 
@@ -174,8 +174,8 @@ def test_triton_tail_scheduling_is_independent_of_bias_rounding(
     monkeypatch, specialize_m, explicit_bias_fma
 ):
     kernel = MagicMock()
-    monkeypatch.setattr(linear_triton, "int8_matmul_kernel", kernel)
-    monkeypatch.setattr(linear_triton, "dynamic_m_int8_matmul_kernel", kernel)
+    monkeypatch.setattr(linear_triton, "int8_gemm_kernel", kernel)
+    monkeypatch.setattr(linear_triton, "dynamic_m_int8_gemm_kernel", kernel)
     value = torch.empty(33, 256, device="meta", dtype=torch.int8)
     weight = torch.empty(64, 256, device="meta", dtype=torch.int8)
     plan = replace(
@@ -216,8 +216,8 @@ def test_nvidia_launch_grouping_follows_the_plan(
 ):
     target = AcceleratorTarget("cuda", architecture)
     kernel = MagicMock()
-    monkeypatch.setattr(linear_triton, "int8_matmul_kernel", kernel)
-    monkeypatch.setattr(linear_triton, "dynamic_m_int8_matmul_kernel", kernel)
+    monkeypatch.setattr(linear_triton, "int8_gemm_kernel", kernel)
+    monkeypatch.setattr(linear_triton, "dynamic_m_int8_gemm_kernel", kernel)
     k = 1024
     value = torch.empty(rows, k, device="meta", dtype=torch.int8)
     weight = torch.empty(n, k, device="meta", dtype=torch.int8)
@@ -226,13 +226,13 @@ def test_nvidia_launch_grouping_follows_the_plan(
         block_m, block_n, block_k, num_warps, num_stages = tile
         plan = replace(
             plan,
-            matmul_block_m=block_m,
-            matmul_block_n=block_n,
-            matmul_block_k=block_k,
-            matmul_num_warps=num_warps,
-            matmul_num_stages=num_stages,
-            matmul_group_m=group_m,
-            matmul_kernel="triton",
+            gemm_block_m=block_m,
+            gemm_block_n=block_n,
+            gemm_block_k=block_k,
+            gemm_num_warps=num_warps,
+            gemm_num_stages=num_stages,
+            gemm_group_m=group_m,
+            gemm_kernel="triton",
         )
     second = (weight, torch.empty(n, 1, device="meta"), None) if paired else None
     nvidia.execute_prepared_linear(
@@ -245,8 +245,8 @@ def test_nvidia_launch_grouping_follows_the_plan(
         plan,
         second_projection=second,
     )
-    row_tiles = (rows + plan.matmul_block_m - 1) // plan.matmul_block_m
-    column_tiles = (n + plan.matmul_block_n - 1) // plan.matmul_block_n * (2 if paired else 1)
+    row_tiles = (rows + plan.gemm_block_m - 1) // plan.gemm_block_m
+    column_tiles = (n + plan.gemm_block_n - 1) // plan.gemm_block_n * (2 if paired else 1)
     grid = (row_tiles * column_tiles,) if group_m else (row_tiles, column_tiles)
     assert kernel.__getitem__.call_args_list == [call(grid)]
     assert kernel.__getitem__.return_value.call_args.kwargs["group_m"] == group_m
@@ -263,9 +263,9 @@ def test_sm8x_wide_projections_launch_the_gluon_kernel(
     target = AcceleratorTarget("cuda", "sm89")
     kernel = MagicMock()
     gluon_launch = Mock()
-    monkeypatch.setattr(linear_triton, "int8_matmul_kernel", kernel)
-    monkeypatch.setattr(linear_triton, "dynamic_m_int8_matmul_kernel", kernel)
-    monkeypatch.setattr(nvidia_launch, "launch_gluon_async_copy_matmul", gluon_launch)
+    monkeypatch.setattr(linear_triton, "int8_gemm_kernel", kernel)
+    monkeypatch.setattr(linear_triton, "dynamic_m_int8_gemm_kernel", kernel)
+    monkeypatch.setattr(nvidia_launch, "launch_gluon_async_copy_gemm", gluon_launch)
     k = 1024
     value = torch.empty(rows, k, device="meta", dtype=torch.int8)
     weight = torch.empty(n, k, device="meta", dtype=torch.int8)
@@ -281,17 +281,17 @@ def test_sm8x_wide_projections_launch_the_gluon_kernel(
         plan,
         second_projection=second,
     )
-    assert plan.matmul_kernel == "gluon_async_copy"
-    assert plan.matmul_block_m == block_m
-    assert plan.matmul_block_n == block_n
-    assert plan.matmul_num_warps == num_warps
+    assert plan.gemm_kernel == "gluon_async_copy"
+    assert plan.gemm_block_m == block_m
+    assert plan.gemm_block_n == block_n
+    assert plan.gemm_num_warps == num_warps
     kernel.__getitem__.assert_not_called()
     gluon_launch.assert_called_once()
     ops, spec = gluon_launch.call_args.args
     assert ops.paired is paired
-    assert spec.block_m == plan.matmul_block_m
-    assert spec.block_n == plan.matmul_block_n
-    assert spec.num_warps == plan.matmul_num_warps
+    assert spec.block_m == plan.gemm_block_m
+    assert spec.block_n == plan.gemm_block_n
+    assert spec.num_warps == plan.gemm_num_warps
 
 
 @pytest.mark.parametrize("paired", [False, True])
@@ -300,9 +300,9 @@ def test_sm120_large_projections_launch_tma_or_fall_back_to_grouped_triton(monke
     target = AcceleratorTarget("cuda", "sm120")
     triton_kernel = MagicMock()
     tma_launch = Mock()
-    monkeypatch.setattr(linear_triton, "int8_matmul_kernel", triton_kernel)
-    monkeypatch.setattr(linear_triton, "dynamic_m_int8_matmul_kernel", triton_kernel)
-    monkeypatch.setattr(nvidia_launch, "launch_gluon_tma_matmul", tma_launch)
+    monkeypatch.setattr(linear_triton, "int8_gemm_kernel", triton_kernel)
+    monkeypatch.setattr(linear_triton, "dynamic_m_int8_gemm_kernel", triton_kernel)
+    monkeypatch.setattr(nvidia_launch, "launch_gluon_tma_gemm", tma_launch)
     rows, n = 4096, 1000
     value = torch.empty(rows, k, device="meta", dtype=torch.int8)
     weight = torch.empty(n, k, device="meta", dtype=torch.int8)
@@ -318,13 +318,13 @@ def test_sm120_large_projections_launch_tma_or_fall_back_to_grouped_triton(monke
         plan,
         second_projection=second,
     )
-    assert plan.matmul_kernel == "gluon_tma"
+    assert plan.gemm_kernel == "gluon_tma"
     if k % 16 == 0:
         triton_kernel.__getitem__.assert_not_called()
         tma_launch.assert_called_once()
         ops, spec = tma_launch.call_args.args
         assert ops.paired is paired
-        assert spec.group_m == plan.matmul_group_m
+        assert spec.group_m == plan.gemm_group_m
     else:
         tma_launch.assert_not_called()
         tiles = (rows + 127) // 128 * ((n + 63) // 64) * (2 if paired else 1)
@@ -337,9 +337,9 @@ def test_sm120_large_residual_launches_tma_or_falls_back_when_unaligned(monkeypa
     target = AcceleratorTarget("cuda", "sm120")
     triton_residual = MagicMock()
     tma_residual_launch = Mock()
-    monkeypatch.setattr(nvidia_launch, "int8_residual_matmul_kernel", triton_residual)
-    monkeypatch.setattr(nvidia_launch, "dynamic_m_int8_residual_matmul_kernel", triton_residual)
-    monkeypatch.setattr(nvidia_launch, "launch_gluon_tma_residual_matmul", tma_residual_launch)
+    monkeypatch.setattr(nvidia_launch, "int8_residual_gemm_kernel", triton_residual)
+    monkeypatch.setattr(nvidia_launch, "dynamic_m_int8_residual_gemm_kernel", triton_residual)
+    monkeypatch.setattr(nvidia_launch, "launch_gluon_tma_residual_gemm", tma_residual_launch)
     rows, n = 1024, 2560
     value = torch.empty(rows, k, device="meta", dtype=torch.int8)
     weight = torch.empty(n, k, device="meta", dtype=torch.int8)
@@ -407,7 +407,7 @@ def test_backend_owns_plans_and_forwards_preparation_and_projection_buffers(
         launch_prepared_linear=Mock(),
     )
     fake_prep = SimpleNamespace(fused_rotate_quantize_input=Mock())
-    implementation = _backend.LinearBackend(fake_vendor, prep_kernels=fake_prep)  # type: ignore[arg-type]
+    implementation = int8_dispatch.LinearBackend(fake_vendor, prep_kernels=fake_prep)  # type: ignore[arg-type]
 
     input_scale = torch.tensor(0.02) if static else None
     assert (
@@ -502,7 +502,7 @@ def test_backend_prepared_swiglu_falls_back_when_kernels_decline() -> None:
         try_launch_prepared_swiglu=Mock(return_value=False),
         launch_prepared_linear=Mock(side_effect=fake_paired_launch),
     )
-    implementation = _backend.LinearBackend(fake_vendor)  # type: ignore[arg-type]
+    implementation = int8_dispatch.LinearBackend(fake_vendor)  # type: ignore[arg-type]
     target = AcceleratorTarget("cuda", "sm89")
     plan = implementation.default_execution_plan(weight, target=target, rows=rows)
     assert not implementation.supports_prepared_swiglu(
@@ -687,7 +687,7 @@ def _assert_validated_linear_calls_selected_implementation(monkeypatch, execute,
         bias = torch.ones(7, device="cuda:0")
         expected_output = torch.ones(3, 7, device="cuda:0")
         execute.return_value = expected_output
-        monkeypatch.setattr(_backend, "_nvidia_backend", implementation)
+        monkeypatch.setattr(int8_dispatch, "_nvidia_backend", implementation)
         mock_cuda_target(monkeypatch, (12, 0))
         with RecordCustomOp():
             _functional.linear(
@@ -828,7 +828,7 @@ def test_backend_rejects_noncontiguous_3d_out_and_skips_empty_preparation() -> N
         fused_rotate_quantize_input=Mock(),
         quantize_input=Mock(),
     )
-    implementation = _backend.LinearBackend(fake_vendor, prep_kernels=fake_prep)  # type: ignore[arg-type]
+    implementation = int8_dispatch.LinearBackend(fake_vendor, prep_kernels=fake_prep)  # type: ignore[arg-type]
     target = AcceleratorTarget("cuda", "sm120")
     weight = torch.empty(8, 32, dtype=torch.int8)
     plan = implementation.default_execution_plan(weight, target=target, rows=6)

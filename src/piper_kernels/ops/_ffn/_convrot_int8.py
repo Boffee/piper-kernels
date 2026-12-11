@@ -24,7 +24,7 @@ from piper_kernels._input_activations import (
 )
 from piper_kernels._residual import ResidualAdd, validate_residual_add
 from piper_kernels.ops._linear import _bias
-from piper_kernels.ops._linear.convrot.int8 import _backend
+from piper_kernels.ops._linear.convrot.int8 import dispatch as _backend
 from piper_kernels.weights._convrot.int8._quantization import (
     validate_activation_scale,
     validate_storage,

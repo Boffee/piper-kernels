@@ -32,7 +32,7 @@ from piper_kernels.ops._linear._ops import (
     linear,
     prepare_input,
 )
-from piper_kernels.ops._linear.convrot.int8 import _backend as int8_backend
+from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend
 from piper_kernels.weights._convrot.int8._quantization import (
     validate_activation_scale,
     validate_storage,

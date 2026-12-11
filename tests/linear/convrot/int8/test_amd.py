@@ -19,16 +19,16 @@ from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import linear_projections
 from piper_kernels.ops._linear.convrot.int8 import (
-    _backend,
     _generic,
     reference,
 )
-from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend
+from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
+from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8 import _update as int8_updates
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
-policy = amd_backend.BACKEND
+amd_backend = amd_backend_mod.BACKEND
 
 pytestmark = pytest.mark.skipif(
     sys.platform not in ("linux", "win32"), reason="requires Linux or Windows ROCm"
@@ -48,7 +48,7 @@ def test_amd_selection_and_independent_auxiliary_support(monkeypatch, architectu
     mock_triton_driver(monkeypatch, backend="hip", arch=architecture)
     value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
     supported = platform in ("linux", "win32")
-    assert (_backend.select_linear_backend(value) is not None) is supported
+    assert (int8_dispatch.select_linear_backend(value) is not None) is supported
     assert int8_updates._use_triton(value)
 
 
@@ -66,22 +66,22 @@ def test_amd_selection_and_independent_auxiliary_support(monkeypatch, architectu
     ],
 )
 def test_amd_policy_rejects_unvalidated_targets(target):
-    assert not policy.supports_target(target)
-    with pytest.raises(ValueError, match="no optimized policy"):
-        policy.select_execution_plan(target, in_features=256)
+    assert not amd_backend.supports_target(target)
+    with pytest.raises(ValueError, match="no optimized tuning"):
+        amd_backend.select_execution_plan(target, in_features=256)
 
 
 def test_amd_unvalidated_arch_falls_back_to_generic_preparation(monkeypatch):
     mock_rocm_target(monkeypatch, "gfx1036")
     value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
-    assert _backend.select_linear_backend(value) is None
-    assert _backend.select_preparation_backend(value) is _generic
+    assert int8_dispatch.select_linear_backend(value) is None
+    assert int8_dispatch.select_preparation_backend(value) is _generic
     assert int8_updates._use_triton(value)
 
 
 @pytest.mark.parametrize("width", [256, 2048, 4096, 5376, 8192, 9216, 12288, 16384, 32768, 49152])
 def test_rdna4_preparation_policy(width):
-    plan = policy.select_execution_plan(AcceleratorTarget("hip", "gfx1201"), in_features=width)
+    plan = amd_backend.select_execution_plan(AcceleratorTarget("hip", "gfx1201"), in_features=width)
     chunks = fused_preparation_chunks(width)
     assert plan.fuse_rotation_quantization is (width <= 32768)
     if width <= 32768:
@@ -97,10 +97,10 @@ def test_rdna4_preparation_policy(width):
         assert chunks is None
     assert 1 <= plan.fused_num_warps <= 16
     assert (plan.fused_num_warps & (plan.fused_num_warps - 1)) == 0
-    assert plan.matmul_block_m > 0
-    assert plan.matmul_block_n > 0
-    assert plan.matmul_block_k > 0
-    assert plan.matmul_num_stages >= 1
+    assert plan.gemm_block_m > 0
+    assert plan.gemm_block_n > 0
+    assert plan.gemm_block_k > 0
+    assert plan.gemm_num_stages >= 1
 
 
 @pytest.mark.parametrize(
@@ -118,58 +118,62 @@ def test_rdna4_preparation_policy(width):
 def test_amd_matmul_selects_wide_k_for_aligned_strides(
     architecture, rows, outputs, width, expected_nk
 ):
-    plan = policy.select_execution_plan(
+    plan = amd_backend.select_execution_plan(
         AcceleratorTarget("hip", architecture), in_features=width, rows=rows, out_features=outputs
     )
-    assert (plan.matmul_block_n, plan.matmul_block_k) == expected_nk
-    assert plan.matmul_group_m == 8
+    assert (plan.gemm_block_n, plan.gemm_block_k) == expected_nk
+    assert plan.gemm_group_m == 8
 
 
 def test_gfx1201_short_batch_matmul_schedules():
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     gfx1200 = AcceleratorTarget("hip", "gfx1200")
     short_plans = {
-        rows: policy.select_execution_plan(gfx1201, in_features=5376, rows=rows, out_features=14336)
+        rows: amd_backend.select_execution_plan(
+            gfx1201, in_features=5376, rows=rows, out_features=14336
+        )
         for rows in (1, 16, 17, 32, 33, 64)
     }
     for rows, plan in short_plans.items():
         # Every short batch up to 64 rows stays on one ungrouped M tile so weights stream once.
-        assert plan.matmul_block_m >= rows
-        assert plan.matmul_group_m == 0
+        assert plan.gemm_block_m >= rows
+        assert plan.gemm_group_m == 0
 
-    wide_plan = policy.select_execution_plan(gfx1201, in_features=5376, rows=65, out_features=14336)
-    assert wide_plan.matmul_block_m == 128
-    assert wide_plan.matmul_group_m == 8
+    wide_plan = amd_backend.select_execution_plan(
+        gfx1201, in_features=5376, rows=65, out_features=14336
+    )
+    assert wide_plan.gemm_block_m == 128
+    assert wide_plan.gemm_group_m == 8
     assert (
-        short_plans[16].matmul_block_m
-        < short_plans[17].matmul_block_m
-        == short_plans[32].matmul_block_m
-        < short_plans[33].matmul_block_m
-        == short_plans[64].matmul_block_m
-        < wide_plan.matmul_block_m
+        short_plans[16].gemm_block_m
+        < short_plans[17].gemm_block_m
+        == short_plans[32].gemm_block_m
+        < short_plans[33].gemm_block_m
+        == short_plans[64].gemm_block_m
+        < wide_plan.gemm_block_m
     )
 
     for rows, outputs in ((128, 5376), (128, 8192), (129, 5376)):
-        plan = policy.select_execution_plan(
+        plan = amd_backend.select_execution_plan(
             gfx1201, in_features=8192, rows=rows, out_features=outputs
         )
-        assert plan.matmul_block_m == 128
-        assert plan.matmul_group_m == 8
+        assert plan.gemm_block_m == 128
+        assert plan.gemm_group_m == 8
 
-    assert policy.select_execution_plan(
+    assert amd_backend.select_execution_plan(
         gfx1200, in_features=5376, rows=32, out_features=5376
-    ) == policy.select_execution_plan(gfx1200, in_features=5376)
+    ) == amd_backend.select_execution_plan(gfx1200, in_features=5376)
 
 
 def test_gfx1201_accumulator_seed_fits_every_int8_partial_sum():
     target = AcceleratorTarget("hip", "gfx1201")
-    seed = policy.matmul_accumulator_seed(target, 4096, 64)
+    seed = amd_backend.gemm_accumulator_seed(target, 4096, 64)
     assert seed > 0
-    assert policy.matmul_accumulator_seed(target, 4096, 63) == 0
+    assert amd_backend.gemm_accumulator_seed(target, 4096, 63) == 0
     last_safe_width = (2**31 - 1 - seed) // (128 * 128)
-    assert policy.matmul_accumulator_seed(target, last_safe_width, 64) == seed
-    assert policy.matmul_accumulator_seed(target, last_safe_width + 1, 64) == 0
-    assert policy.matmul_accumulator_seed(AcceleratorTarget("hip", "gfx1200"), 4096, 64) == 0
+    assert amd_backend.gemm_accumulator_seed(target, last_safe_width, 64) == seed
+    assert amd_backend.gemm_accumulator_seed(target, last_safe_width + 1, 64) == 0
+    assert amd_backend.gemm_accumulator_seed(AcceleratorTarget("hip", "gfx1200"), 4096, 64) == 0
 
 
 @pytest.mark.parametrize(
@@ -191,9 +195,11 @@ def test_gfx1201_paired_matmul_selection_boundaries(
     arch, dtype, rows, outputs, width, stride, expected
 ):
     target = AcceleratorTarget("hip", arch)
-    plan = policy.select_execution_plan(target, in_features=width, rows=rows, out_features=outputs)
+    plan = amd_backend.select_execution_plan(
+        target, in_features=width, rows=rows, out_features=outputs
+    )
     assert (
-        policy.supports_paired_matmul(
+        amd_backend.supports_paired_gemm(
             target,
             plan,
             dtype,
@@ -209,10 +215,10 @@ def test_gfx1201_paired_matmul_selection_boundaries(
 def test_gfx1201_paired_matmul_respects_custom_plan():
     target = AcceleratorTarget("hip", "gfx1201")
     plan = replace(
-        policy.select_execution_plan(target, in_features=5376, rows=4096, out_features=14336),
-        matmul_block_n=128,
+        amd_backend.select_execution_plan(target, in_features=5376, rows=4096, out_features=14336),
+        gemm_block_n=128,
     )
-    assert not policy.supports_paired_matmul(
+    assert not amd_backend.supports_paired_gemm(
         target,
         plan,
         torch.bfloat16,
@@ -240,11 +246,11 @@ def test_gfx1201_paired_matmul_respects_custom_plan():
 )
 def test_gfx1201_swiglu_epilogue_selection_boundaries(arch, dtype, rows, outputs, width, expected):
     target = AcceleratorTarget("hip", arch)
-    plan = policy.select_execution_plan(
+    plan = amd_backend.select_execution_plan(
         target, in_features=width, rows=4096 if rows is None else rows, out_features=outputs
     )
     assert (
-        policy.supports_swiglu_epilogue(
+        amd_backend.supports_swiglu_epilogue(
             target,
             plan,
             dtype,
@@ -267,7 +273,7 @@ def test_amd_projection_recovers_integer_sum_before_fp32_rounding():
     b[:, :2048] = -64
     a[:, 2048] = 1
     b[:, 2048] = -1
-    amd = _backend.require_linear_backend(a)
+    amd = int8_dispatch.require_linear_backend(a)
     result = amd.linear_prepared(
         a, torch.ones(1024, device="cuda"), b, torch.ones(2048, device="cuda"), None, torch.float32
     )
@@ -312,7 +318,7 @@ def test_amd_projection_crosses_cache_group_and_tail_boundaries(rows, width, col
         (rows, columns * len(weights) + 7), float("nan"), device="cuda", dtype=torch.bfloat16
     )
     output = storage[:, : columns * len(weights)]
-    amd = _backend.require_linear_backend(qdata)
+    amd = int8_dispatch.require_linear_backend(qdata)
     actual = amd.linear_prepared(
         qdata,
         scale,
@@ -342,7 +348,7 @@ def test_amd_preparation_matches_rotation_and_populates_storage(dtype, width, ac
         torch.empty(2, 3, width, device="cuda", dtype=torch.int8),
         torch.empty(2, 3, device="cuda"),
     )
-    implementation = _backend.require_linear_backend(value)
+    implementation = int8_dispatch.require_linear_backend(value)
     actual = implementation.prepare_input(value, 256, activation, out=output)
     activated = apply_activation(value, activation)
     rotated = rotate_groups(activated.float(), 256)
@@ -468,7 +474,7 @@ def test_amd_short_batch_projections_match_reference(rows, paired):
     dtype = torch.bfloat16
     x = torch.randn((rows, width), device="cuda", dtype=dtype)
     qdata, scale = torch.ops.piper_kernels.convrot_int8_prepare_input(x, 256)
-    amd = _backend.require_linear_backend(qdata)
+    amd = int8_dispatch.require_linear_backend(qdata)
     weights = [
         (
             torch.randint(-127, 128, (columns, width), device="cuda", dtype=torch.int8),
@@ -522,7 +528,7 @@ def test_gfx1201_swiglu_fallback_boundaries_match_reference(rows, width, columns
         )
         for _ in range(2)
     ]
-    amd = _backend.require_linear_backend(qdata)
+    amd = int8_dispatch.require_linear_backend(qdata)
     assert (
         amd.supports_prepared_swiglu(weights[0][0], weights[1][0], dtype, rows=rows)
         is expected_fused
@@ -571,7 +577,7 @@ def test_amd_wide_k_split_k_preparation_matches_reference_and_preserves_storage(
         "launch_enter_hook",
         lambda metadata: launched.append(metadata.get()["name"]),
     )
-    implementation = _backend.require_linear_backend(value)
+    implementation = int8_dispatch.require_linear_backend(value)
     actual = implementation.prepare_input(
         value,
         group_size,
@@ -645,7 +651,7 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
         s_storage[3:-4].reshape(stream_rows),
     )
     launched.clear()
-    implementation = _backend.require_linear_backend(stream_x)
+    implementation = int8_dispatch.require_linear_backend(stream_x)
     actual_stream = implementation.prepare_input(
         stream_x, group_size, "swiglu", up_first=True, out=stream_out
     )

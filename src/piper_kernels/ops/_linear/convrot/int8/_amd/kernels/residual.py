@@ -77,7 +77,7 @@ def _store_amd_residual_half(
 
 
 @triton.jit(do_not_specialize=["m", "row_offset", "gate_rows", "reusable_gate_rows"])
-def _amd_int8_residual_matmul_kernel(
+def amd_int8_residual_gemm_kernel(
     input_ptr,
     weight_ptr,
     output_ptr,

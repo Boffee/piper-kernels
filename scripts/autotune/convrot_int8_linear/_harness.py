@@ -10,7 +10,7 @@ from piper_kernels.ops._linear.convrot.int8.contracts import GemmOperands
 
 
 @dataclass(frozen=True, slots=True)
-class PreparedInt8Fixture:
+class PreparedLinearFixture:
     """Deterministic synthetic prepared W8A8 ConvRot INT8 tensors on a target GPU."""
 
     operands: GemmOperands
@@ -18,7 +18,7 @@ class PreparedInt8Fixture:
     dtype: torch.dtype
 
 
-def make_prepared_int8_fixture(
+def make_prepared_fixture(
     dev: torch.device,
     *,
     rows: int,
@@ -26,7 +26,7 @@ def make_prepared_int8_fixture(
     in_features: int,
     dtype: torch.dtype = torch.bfloat16,
     seed: int = 101,
-) -> PreparedInt8Fixture:
+) -> PreparedLinearFixture:
     """Allocate deterministic prepared INT8 activations, weights, scales, and bias on ``dev``."""
     gen = torch.Generator(device=dev).manual_seed(seed)
     input_qdata = torch.randint(
@@ -65,10 +65,10 @@ def make_prepared_int8_fixture(
         second_bias=None,
         paired=False,
     )
-    return PreparedInt8Fixture(operands=operands, bias_operands=bias_operands, dtype=dtype)
+    return PreparedLinearFixture(operands=operands, bias_operands=bias_operands, dtype=dtype)
 
 
 __all__ = [
-    "PreparedInt8Fixture",
-    "make_prepared_int8_fixture",
+    "PreparedLinearFixture",
+    "make_prepared_fixture",
 ]

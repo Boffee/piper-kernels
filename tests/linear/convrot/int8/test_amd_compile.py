@@ -15,11 +15,11 @@ from triton.compiler import ASTSource
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8 import triton as kernels
-from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend
+from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8._amd import launch as amd
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 
-policy = amd_backend.BACKEND
+amd_backend = amd_backend_mod.BACKEND
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
 
@@ -29,10 +29,10 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is
 def test_amd_paired_projection_compiles_to_matrix_instructions(architecture, aligned_nk):
     target = AcceleratorTarget("hip", architecture)
     width = 8_192
-    plan = policy.select_execution_plan(target, in_features=width)
-    group_m = plan.matmul_group_m
+    plan = amd_backend.select_execution_plan(target, in_features=width)
+    group_m = plan.gemm_group_m
     source = ASTSource(
-        kernels.int8_matmul_kernel,
+        kernels.int8_gemm_kernel,
         {
             "input_ptr": "*i8",
             "weight_ptr": "*i8",
@@ -49,9 +49,9 @@ def test_amd_paired_projection_compiles_to_matrix_instructions(architecture, ali
             "output_row_stride": "i32",
         },
         constexprs={
-            "block_m": plan.matmul_block_m,
-            "block_n": plan.matmul_block_n,
-            "block_k": plan.matmul_block_k,
+            "block_m": plan.gemm_block_m,
+            "block_n": plan.gemm_block_n,
+            "block_k": plan.gemm_block_k,
             "has_bias": True,
             "paired": True,
             "second_has_bias": True,
@@ -60,16 +60,16 @@ def test_amd_paired_projection_compiles_to_matrix_instructions(architecture, ali
             "group_m": group_m,
             "explicit_bias_fma": False,
             "per_tile_tail": bool(group_m),
-            "accumulator_seed": policy.matmul_accumulator_seed(target, width, 64),
+            "accumulator_seed": amd_backend.gemm_accumulator_seed(target, width, 64),
         },
     )
     compiled = triton.compile(
         source,
         target=GPUTarget("hip", architecture, 32),
         options={
-            "num_warps": plan.matmul_num_warps,
-            "num_stages": plan.matmul_num_stages,
-            **amd.amd_matmul_compiler_options(),
+            "num_warps": plan.gemm_num_warps,
+            "num_stages": plan.gemm_num_stages,
+            **amd.amd_gemm_compiler_options(),
         },
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
@@ -77,7 +77,7 @@ def test_amd_paired_projection_compiles_to_matrix_instructions(architecture, ali
 
 def _compile_rdna4_projection(architecture, plan, *, aligned_nk, group_m, options):
     source = ASTSource(
-        kernels.int8_matmul_kernel,
+        kernels.int8_gemm_kernel,
         {
             "input_ptr": "*i8",
             "weight_ptr": "*i8",
@@ -94,9 +94,9 @@ def _compile_rdna4_projection(architecture, plan, *, aligned_nk, group_m, option
             "output_row_stride": "i32",
         },
         constexprs={
-            "block_m": plan.matmul_block_m,
-            "block_n": plan.matmul_block_n,
-            "block_k": plan.matmul_block_k,
+            "block_m": plan.gemm_block_m,
+            "block_n": plan.gemm_block_n,
+            "block_k": plan.gemm_block_k,
             "has_bias": False,
             "paired": False,
             "second_has_bias": False,
@@ -105,7 +105,7 @@ def _compile_rdna4_projection(architecture, plan, *, aligned_nk, group_m, option
             "group_m": group_m,
             "explicit_bias_fma": False,
             "per_tile_tail": bool(group_m),
-            "accumulator_seed": policy.matmul_accumulator_seed(
+            "accumulator_seed": amd_backend.gemm_accumulator_seed(
                 AcceleratorTarget("hip", architecture), 8192, 64
             ),
         },
@@ -114,8 +114,8 @@ def _compile_rdna4_projection(architecture, plan, *, aligned_nk, group_m, option
         source,
         target=GPUTarget("hip", architecture, 32),
         options={
-            "num_warps": plan.matmul_num_warps,
-            "num_stages": plan.matmul_num_stages,
+            "num_warps": plan.gemm_num_warps,
+            "num_stages": plan.gemm_num_stages,
             **options,
         },
     )
@@ -125,15 +125,15 @@ def _compile_rdna4_projection(architecture, plan, *, aligned_nk, group_m, option
 def test_rdna4_h3_projection_schedule_compiles(aligned_nk):
     target = AcceleratorTarget("hip", "gfx1201")
     plan = replace(
-        policy.select_execution_plan(target, in_features=8_192),
-        matmul_block_n=128,
+        amd_backend.select_execution_plan(target, in_features=8_192),
+        gemm_block_n=128,
     )
     compiled = _compile_rdna4_projection(
         "gfx1201",
         plan,
         aligned_nk=aligned_nk,
         group_m=0,
-        options=amd.amd_matmul_compiler_options(),
+        options=amd.amd_gemm_compiler_options(),
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
 
@@ -141,13 +141,13 @@ def test_rdna4_h3_projection_schedule_compiles(aligned_nk):
 def test_gfx1200_projection_target_smoke_compiles():
     """Keep lightweight offline gfx1200 target wiring without duplicating RDNA4 matrices."""
     target = AcceleratorTarget("hip", "gfx1200")
-    plan = policy.select_execution_plan(target, in_features=8_192)
+    plan = amd_backend.select_execution_plan(target, in_features=8_192)
     compiled = _compile_rdna4_projection(
         "gfx1200",
         plan,
         aligned_nk=True,
-        group_m=plan.matmul_group_m,
-        options=amd.amd_matmul_compiler_options(),
+        group_m=plan.gemm_group_m,
+        options=amd.amd_gemm_compiler_options(),
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
 
@@ -158,8 +158,8 @@ def test_gfx1200_projection_target_smoke_compiles():
 )
 def test_rdna4_projection_barriers_fence_only_lds():
     target = AcceleratorTarget("hip", "gfx1201")
-    plan = policy.select_execution_plan(target, in_features=5_120)
-    options = amd.amd_matmul_compiler_options()
+    plan = amd_backend.select_execution_plan(target, in_features=5_120)
+    options = amd.amd_gemm_compiler_options()
     lds_only = amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS
     global_fences = {
         "llvm_fn_attrs": tuple(item for item in options["llvm_fn_attrs"] if item not in lds_only)
@@ -169,7 +169,7 @@ def test_rdna4_projection_barriers_fence_only_lds():
         "gfx1201",
         plan,
         aligned_nk=True,
-        group_m=plan.matmul_group_m,
+        group_m=plan.gemm_group_m,
     )
     # The first check fails if Triton stops fencing global memory at its LDS
     # barriers: then retire the workaround as amd_compiler_workarounds describes.
@@ -194,7 +194,9 @@ def test_rdna4_projection_barriers_fence_only_lds():
 )
 @pytest.mark.parametrize("static", [False, True])
 def test_amd_activated_preparation_compiles(architecture, width, dtype, activation, static):
-    plan = policy.select_execution_plan(AcceleratorTarget("hip", architecture), in_features=width)
+    plan = amd_backend.select_execution_plan(
+        AcceleratorTarget("hip", architecture), in_features=width
+    )
     chunks = kernels_weights.fused_preparation_chunks(width)
     assert chunks is not None
     chunk_count, chunk_size = chunks
@@ -476,7 +478,7 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
     output_type, fuse_swiglu, full_rows, has_bias, is_clamped, has_affine
 ):
     source = ASTSource(
-        amd._paired_int8_matmul_kernel,
+        amd.amd_paired_int8_gemm_kernel,
         {
             "input_ptr": "*i8",
             "weight_ptr": "*i8",
@@ -516,7 +518,7 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
         options={
             "num_warps": 8,
             "num_stages": 2,
-            **amd.amd_matmul_compiler_options(),
+            **amd.amd_gemm_compiler_options(),
         },
     )
     asm = compiled.asm["amdgcn"]
@@ -541,7 +543,7 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
     block_n, block_k, features, width, full_rows, reusable
 ):
     source = ASTSource(
-        amd._amd_int8_residual_matmul_kernel,
+        amd.amd_int8_residual_gemm_kernel,
         {
             "input_ptr": "*i8",
             "weight_ptr": "*i8",
@@ -581,7 +583,7 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
         options={
             "num_warps": 8,
             "num_stages": 2,
-            **amd.amd_matmul_compiler_options(),
+            **amd.amd_gemm_compiler_options(),
         },
     )
     asm = compiled.asm["amdgcn"]
@@ -608,18 +610,18 @@ def _compile_amd_splitk_kernels(
     num_sms: int = 64,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     target = AcceleratorTarget("hip", architecture)
-    plan = policy.select_execution_plan(
+    plan = amd_backend.select_execution_plan(
         target, in_features=in_features, rows=rows, out_features=out_features
     )
-    group_m = plan.matmul_group_m
+    group_m = plan.gemm_group_m
     split_k = kernels.select_int8_split_k(
         num_sms,
         rows=rows,
         out_features=out_features,
         in_features=in_features,
-        block_m=plan.matmul_block_m,
-        block_n=plan.matmul_block_n,
-        block_k=plan.matmul_block_k,
+        block_m=plan.gemm_block_m,
+        block_n=plan.gemm_block_n,
+        block_k=plan.gemm_block_k,
         paired=paired,
         group_m=group_m,
     )
@@ -630,16 +632,16 @@ def _compile_amd_splitk_kernels(
         rows=rows,
         out_features=out_features,
         in_features=in_features,
-        block_m=plan.matmul_block_m,
-        block_n=plan.matmul_block_n,
-        block_k=plan.matmul_block_k,
+        block_m=plan.gemm_block_m,
+        block_n=plan.gemm_block_n,
+        block_k=plan.gemm_block_k,
         paired=paired,
         split_k=split_k,
     )
     hip_target = GPUTarget("hip", architecture, warp_size)
     matmul_compiled = triton.compile(
         ASTSource(
-            kernels.int8_matmul_splitk_kernel,
+            kernels.int8_gemm_splitk_kernel,
             {
                 "input_ptr": "*i8",
                 "weight_ptr": "*i8",
@@ -651,22 +653,21 @@ def _compile_amd_splitk_kernels(
                 "split_k": "i32",
             },
             constexprs={
-                "block_m": plan.matmul_block_m,
-                "block_n": plan.matmul_block_n,
-                "block_k": plan.matmul_block_k,
+                "block_m": plan.gemm_block_m,
+                "block_n": plan.gemm_block_n,
+                "block_k": plan.gemm_block_k,
                 "paired": paired,
                 "aligned_nk": (
-                    out_features % plan.matmul_block_n == 0
-                    and in_features % plan.matmul_block_k == 0
+                    out_features % plan.gemm_block_n == 0 and in_features % plan.gemm_block_k == 0
                 ),
                 "accumulator_seed": accumulator_seed,
             },
         ),
         target=hip_target,
         options={
-            "num_warps": plan.matmul_num_warps,
-            "num_stages": plan.matmul_num_stages,
-            **amd.amd_matmul_compiler_options(),
+            "num_warps": plan.gemm_num_warps,
+            "num_stages": plan.gemm_num_stages,
+            **amd.amd_gemm_compiler_options(),
         },
     )
     second_has_bias = paired and second_bias_ty is not None

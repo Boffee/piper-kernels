@@ -1,6 +1,6 @@
 """Shared host orchestration and target selection for ConvRot INT8 linear execution.
 
-Vendor modules supply policy selection and GPU kernel launchers; shared buffer
+Vendor modules supply tuning selection and GPU kernel launchers; shared buffer
 allocation, operand reshaping, validation, and residual-epilogue fallback live
 once in :class:`LinearBackend`.
 """
@@ -32,7 +32,7 @@ from ._amd.backend import BACKEND as _AMD_VENDOR
 from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
 from .contracts import (
     GemmOperands,
-    Int8VendorBackend,
+    Int8LinearBackend,
     LinearExecutionPlan,
     ResidualOperands,
     SwigluOperands,
@@ -149,7 +149,7 @@ def _prepare_output_view(
 
 
 class LinearBackend:
-    """Shared host orchestration bound to one accelerator policy and kernel launcher.
+    """Shared host orchestration bound to one accelerator backend and kernel launcher.
 
     Prepared inputs contain contiguous INT8 data of shape ``[..., K]`` and FP32
     row scales of shape ``[...]``. Preparation depends on input width, dtype,
@@ -165,7 +165,7 @@ class LinearBackend:
 
     def __init__(
         self,
-        vendor: Int8VendorBackend,
+        vendor: Int8LinearBackend,
         *,
         prep_kernels: _PreparationKernels = _convrot_int8_triton,
     ) -> None:
@@ -179,7 +179,7 @@ class LinearBackend:
         target: AcceleratorTarget | None = None,
         rows: int | None = None,
     ) -> LinearExecutionPlan:
-        """Resolve production policy, accepting an explicit target for offline tuning."""
+        """Resolve production tuning, accepting an explicit target for offline tuning."""
         target = AcceleratorTarget.from_device(weight_qdata.device) if target is None else target
         return self.vendor.select_execution_plan(
             target,
@@ -582,7 +582,7 @@ class LinearBackend:
             if (
                 len(chunk) >= 2
                 and in_features > 0
-                and rows <= _multi_triton.MAX_INT8_MULTI_MATMUL_ROWS
+                and rows <= _multi_triton.MAX_INT8_MULTI_GEMM_ROWS
             ):
                 chunk_outs = [
                     torch.empty(

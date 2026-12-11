@@ -496,7 +496,7 @@ def _project_async_copy_tile(
 
 
 @gluon.jit(do_not_specialize=["m"])
-def _int8_matmul_kernel(
+def int8_async_copy_gemm_kernel(
     input_ptr,
     weight_ptr,
     output_ptr,
@@ -565,7 +565,7 @@ def _int8_matmul_kernel(
 
 
 @gluon.jit(do_not_specialize=["m", "residual_row_offset"])
-def _int8_residual_matmul_kernel(
+def int8_async_copy_residual_gemm_kernel(
     input_ptr,
     weight_ptr,
     output_ptr,
@@ -650,7 +650,7 @@ def _int8_residual_matmul_kernel(
 
 
 @gluon.jit(do_not_specialize=["m", "gate_bound", "up_bound", "gate_alpha", "up_bias"])
-def _int8_swiglu_matmul_kernel(
+def int8_async_copy_swiglu_gemm_kernel(
     input_ptr,
     weight_ptr,
     second_weight_ptr,

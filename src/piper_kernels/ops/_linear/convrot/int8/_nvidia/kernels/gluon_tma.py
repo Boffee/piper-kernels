@@ -113,7 +113,7 @@ def _project_tma_tile(
 
 
 @gluon.jit(do_not_specialize=["m"])
-def _int8_tma_matmul_kernel(
+def int8_tma_gemm_kernel(
     input_descriptor,
     weight_descriptor,
     second_weight_descriptor,
@@ -172,7 +172,7 @@ def _int8_tma_matmul_kernel(
 
 
 @gluon.jit(do_not_specialize=["m", "residual_row_offset"])
-def _int8_tma_residual_matmul_kernel(
+def int8_tma_residual_gemm_kernel(
     input_descriptor,
     weight_descriptor,
     output_ptr,
@@ -244,7 +244,7 @@ def _int8_tma_residual_matmul_kernel(
 
 
 @gluon.jit(do_not_specialize=["m", "gate_bound", "up_bound", "gate_alpha", "up_bias"])
-def _int8_tma_swiglu_matmul_kernel(
+def int8_tma_swiglu_gemm_kernel(
     input_descriptor,
     weight_descriptor,
     second_weight_descriptor,

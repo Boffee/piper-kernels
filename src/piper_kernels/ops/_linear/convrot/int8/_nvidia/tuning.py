@@ -16,13 +16,13 @@ from piper_kernels._tuning_io import load_arch_tunings
 FUSED_NUM_WARPS_VALUES = (1, 2, 4, 8, 16)
 ROTATION_NUM_WARPS_VALUES = (1, 2, 4, 8)
 QUANTIZATION_NUM_WARPS_VALUES = (1, 2, 4, 8)
-MATMUL_BLOCK_M_VALUES = (16, 32, 64, 128)
-MATMUL_BLOCK_N_VALUES = (16, 32, 64, 128, 256)
-MATMUL_BLOCK_K_VALUES = (32, 64, 128)
-MATMUL_NUM_WARPS_VALUES = (2, 4, 8)
-MATMUL_NUM_STAGES_VALUES = (1, 2, 3, 4)
-MATMUL_GROUP_M_VALUES = (0, 8, 16)
-MATMUL_KERNEL_VALUES: tuple[str, ...] = ("triton", "gluon_async_copy", "gluon_tma")
+GEMM_BLOCK_M_VALUES = (16, 32, 64, 128)
+GEMM_BLOCK_N_VALUES = (16, 32, 64, 128, 256)
+GEMM_BLOCK_K_VALUES = (32, 64, 128)
+GEMM_NUM_WARPS_VALUES = (2, 4, 8)
+GEMM_NUM_STAGES_VALUES = (1, 2, 3, 4)
+GEMM_GROUP_M_VALUES = (0, 8, 16)
+GEMM_KERNEL_VALUES: tuple[str, ...] = ("triton", "gluon_async_copy", "gluon_tma")
 ASYNC_COPY_VALID_TILES = ((128, 128), (256, 128), (128, 256))
 
 
@@ -116,27 +116,27 @@ BASELINE_ARCH_TUNING = NvidiaArchTuning(
 
 
 def _validate_triton_gemm_config(cfg: NvidiaGemmConfig) -> None:
-    if cfg.block_m not in MATMUL_BLOCK_M_VALUES:
-        raise ValueError(f"ConvRot Triton matmul block_m must be {_choices(MATMUL_BLOCK_M_VALUES)}")
-    if cfg.block_n not in MATMUL_BLOCK_N_VALUES:
-        raise ValueError(f"ConvRot matmul block_n must be {_choices(MATMUL_BLOCK_N_VALUES)}")
-    if cfg.block_k not in MATMUL_BLOCK_K_VALUES:
-        raise ValueError(f"ConvRot matmul block_k must be {_choices(MATMUL_BLOCK_K_VALUES)}")
-    if cfg.num_warps not in MATMUL_NUM_WARPS_VALUES:
-        raise ValueError(f"ConvRot matmul num_warps must be {_choices(MATMUL_NUM_WARPS_VALUES)}")
-    if cfg.num_stages not in MATMUL_NUM_STAGES_VALUES:
-        raise ValueError(f"ConvRot matmul num_stages must be {_choices(MATMUL_NUM_STAGES_VALUES)}")
+    if cfg.block_m not in GEMM_BLOCK_M_VALUES:
+        raise ValueError(f"ConvRot Triton GEMM block_m must be {_choices(GEMM_BLOCK_M_VALUES)}")
+    if cfg.block_n not in GEMM_BLOCK_N_VALUES:
+        raise ValueError(f"ConvRot GEMM block_n must be {_choices(GEMM_BLOCK_N_VALUES)}")
+    if cfg.block_k not in GEMM_BLOCK_K_VALUES:
+        raise ValueError(f"ConvRot GEMM block_k must be {_choices(GEMM_BLOCK_K_VALUES)}")
+    if cfg.num_warps not in GEMM_NUM_WARPS_VALUES:
+        raise ValueError(f"ConvRot GEMM num_warps must be {_choices(GEMM_NUM_WARPS_VALUES)}")
+    if cfg.num_stages not in GEMM_NUM_STAGES_VALUES:
+        raise ValueError(f"ConvRot GEMM num_stages must be {_choices(GEMM_NUM_STAGES_VALUES)}")
 
 
 def validate_gemm_config(cfg: NvidiaGemmConfig, *, arch: str | None = None) -> None:
     """Validate physical kernel capabilities for one NVIDIA ConvRot INT8 GEMM config."""
     label = arch or "nvidia"
-    if cfg.kernel not in MATMUL_KERNEL_VALUES:
-        raise ValueError("ConvRot matmul kernel must be triton, gluon_async_copy, or gluon_tma")
+    if cfg.kernel not in GEMM_KERNEL_VALUES:
+        raise ValueError("ConvRot GEMM kernel must be triton, gluon_async_copy, or gluon_tma")
     if arch is not None and not arch.startswith("sm12") and cfg.kernel == "gluon_tma":
         raise ValueError(f"{label}: gluon_tma requires SM12x hardware")
-    if type(cfg.group_m) is not int or cfg.group_m not in MATMUL_GROUP_M_VALUES:
-        raise ValueError(f"ConvRot matmul group_m must be {_choices(MATMUL_GROUP_M_VALUES)}")
+    if type(cfg.group_m) is not int or cfg.group_m not in GEMM_GROUP_M_VALUES:
+        raise ValueError(f"ConvRot GEMM group_m must be {_choices(GEMM_GROUP_M_VALUES)}")
     for name in ("specialize_m", "explicit_bias_fma"):
         if not isinstance(getattr(cfg, name), bool):
             raise ValueError(f"ConvRot {name} must be boolean")
@@ -185,7 +185,7 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
         raise ValueError(f"{label}: gemm.fallback must be a triton config, got {gm.fallback}")
     validate_gemm_config(gm.fallback, arch=arch)
     for kname in (*gm.residual_kernels, *gm.swiglu_kernels):
-        if kname not in MATMUL_KERNEL_VALUES:
+        if kname not in GEMM_KERNEL_VALUES:
             raise ValueError(f"{label}: unknown epilogue kernel {kname!r}")
         if arch is not None and not arch.startswith("sm12") and kname == "gluon_tma":
             raise ValueError(f"{label}: gluon_tma epilogue requires SM12x hardware")
@@ -251,14 +251,14 @@ __all__ = [
     "BASELINE_ARCH_TUNING",
     "BASELINE_GEMM_CONFIG",
     "FUSED_NUM_WARPS_VALUES",
+    "GEMM_BLOCK_K_VALUES",
+    "GEMM_BLOCK_M_VALUES",
+    "GEMM_BLOCK_N_VALUES",
+    "GEMM_GROUP_M_VALUES",
+    "GEMM_KERNEL_VALUES",
+    "GEMM_NUM_STAGES_VALUES",
+    "GEMM_NUM_WARPS_VALUES",
     "GROUPED_TRITON_FALLBACK",
-    "MATMUL_BLOCK_K_VALUES",
-    "MATMUL_BLOCK_M_VALUES",
-    "MATMUL_BLOCK_N_VALUES",
-    "MATMUL_GROUP_M_VALUES",
-    "MATMUL_KERNEL_VALUES",
-    "MATMUL_NUM_STAGES_VALUES",
-    "MATMUL_NUM_WARPS_VALUES",
     "QUANTIZATION_NUM_WARPS_VALUES",
     "ROTATION_NUM_WARPS_VALUES",
     "TUNING_DATA_PATH",

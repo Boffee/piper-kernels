@@ -24,13 +24,13 @@ class LinearExecutionPlan:
     fused_num_warps: int
     rotation_num_warps: int
     quantization_num_warps: int
-    matmul_block_m: int
-    matmul_block_n: int
-    matmul_block_k: int
-    matmul_num_warps: int = 4
-    matmul_num_stages: int = 3
-    matmul_group_m: int = 0
-    matmul_kernel: str = "triton"
+    gemm_block_m: int
+    gemm_block_n: int
+    gemm_block_k: int
+    gemm_num_warps: int = 4
+    gemm_num_stages: int = 3
+    gemm_group_m: int = 0
+    gemm_kernel: str = "triton"
     triton_specialize_m: bool = True
     triton_explicit_bias_fma: bool = False
 
@@ -40,18 +40,18 @@ class LinearExecutionPlan:
         for name in ("triton_specialize_m", "triton_explicit_bias_fma"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"ConvRot {name} must be boolean")
-        if isinstance(self.matmul_group_m, bool) or not isinstance(self.matmul_group_m, int):
-            raise ValueError("ConvRot matmul_group_m must be an integer")
-        if self.matmul_group_m < 0:
-            raise ValueError("ConvRot matmul_group_m must be non-negative")
-        if self.matmul_kernel not in ("triton", "gluon_async_copy", "gluon_tma"):
-            raise ValueError("ConvRot matmul kernel must be triton, gluon_async_copy, or gluon_tma")
+        if isinstance(self.gemm_group_m, bool) or not isinstance(self.gemm_group_m, int):
+            raise ValueError("ConvRot gemm_group_m must be an integer")
+        if self.gemm_group_m < 0:
+            raise ValueError("ConvRot gemm_group_m must be non-negative")
+        if self.gemm_kernel not in ("triton", "gluon_async_copy", "gluon_tma"):
+            raise ValueError("ConvRot gemm kernel must be triton, gluon_async_copy, or gluon_tma")
         for field_info in fields(LinearExecutionPlan):
             name = field_info.name
             if name in (
                 "fuse_rotation_quantization",
-                "matmul_group_m",
-                "matmul_kernel",
+                "gemm_group_m",
+                "gemm_kernel",
                 "triton_specialize_m",
                 "triton_explicit_bias_fma",
             ):
@@ -61,15 +61,15 @@ class LinearExecutionPlan:
                 raise ValueError(f"ConvRot launch dimension {name} must be a positive integer")
 
     @property
-    def matmul_specialize_m(self) -> bool:
+    def gemm_specialize_m(self) -> bool:
         """Return whether the selected implementation specializes on the row count."""
-        return self.matmul_kernel == "triton" and self.triton_specialize_m
+        return self.gemm_kernel == "triton" and self.triton_specialize_m
 
     @property
-    def matmul_explicit_bias_fma(self) -> bool:
+    def gemm_explicit_bias_fma(self) -> bool:
         """Return whether the selected implementation uses explicit bias FMAs."""
         return (
-            self.matmul_kernel in ("gluon_async_copy", "gluon_tma") or self.triton_explicit_bias_fma
+            self.gemm_kernel in ("gluon_async_copy", "gluon_tma") or self.triton_explicit_bias_fma
         )
 
     def as_dict(self) -> dict[str, int | bool | str]:
@@ -77,8 +77,8 @@ class LinearExecutionPlan:
         choices = asdict(self)
         del choices["triton_specialize_m"], choices["triton_explicit_bias_fma"]
         return choices | {
-            "matmul_specialize_m": self.matmul_specialize_m,
-            "matmul_explicit_bias_fma": self.matmul_explicit_bias_fma,
+            "gemm_specialize_m": self.gemm_specialize_m,
+            "gemm_explicit_bias_fma": self.gemm_explicit_bias_fma,
         }
 
 
@@ -140,7 +140,7 @@ class ResidualOperands:
     row_offset: int
 
 
-class Int8VendorBackend(Protocol):
+class Int8LinearBackend(Protocol):
     """Vendor-neutral planner + launcher protocol bridged by ``LinearBackend``."""
 
     def supports_target(self, target: AcceleratorTarget) -> bool: ...
@@ -201,7 +201,7 @@ class Int8VendorBackend(Protocol):
 __all__ = [
     "SHARED_STAGES",
     "GemmOperands",
-    "Int8VendorBackend",
+    "Int8LinearBackend",
     "LinearExecutionPlan",
     "MultiGemmOperands",
     "ResidualOperands",

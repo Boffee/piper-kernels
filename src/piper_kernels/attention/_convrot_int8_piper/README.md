@@ -105,8 +105,8 @@ uses its separate window buffers (two when several windows overlap projection).
 The linear backend owns the residual addition: a native GEMM epilogue adds the
 projection directly into the residual, while the fallback first writes a bounded
 projection scratch window. Each add rounds `base` once per window row;
-see [`LinearBackend.linear_prepared_residual`](../../ops/_linear/convrot/int8/_backend.py)
-and the [SM120 TMA residual epilogue](../../ops/_linear/convrot/int8/_nvidia/gluon_tma.py)
+see [`LinearBackend.linear_prepared_residual`](../../ops/_linear/convrot/int8/dispatch.py)
+and the [SM120 TMA residual epilogue](../../ops/_linear/convrot/int8/_nvidia/kernels/gluon_tma.py)
 for numerical and backend details.
 
 When `head_slices > 1`, `projected_attention` invokes K projection, V projection, and

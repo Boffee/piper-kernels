@@ -22,7 +22,7 @@ from piper_kernels.weights._convrot.int8._quantization import (
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import require_untransposed
 
-from . import _backend, _ops
+from . import _ops, dispatch
 
 
 def _validate_linear(
@@ -113,7 +113,7 @@ def linear(  # noqa: PLR0913
             act.gate_alpha,
             act.up_bias,
         )
-    backend = _backend.require_linear_backend(input)
+    backend = dispatch.require_linear_backend(input)
     if is_compiling:
         return _ops.linear(
             input,

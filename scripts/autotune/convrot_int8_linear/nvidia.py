@@ -27,7 +27,7 @@ from ..engine import (
     resolve_tuning_arch,
     triton_spills,
 )
-from ._harness import PreparedInt8Fixture, make_prepared_int8_fixture
+from ._harness import PreparedLinearFixture, make_prepared_fixture
 
 # (rows, max_out_features) 2-D sweep grid:
 # - finite max_out_features tiers cover narrow routers (64), GQA K/V (1024), and hidden (4096)
@@ -144,8 +144,8 @@ def _prepare_nv_gemm(
         return make_be(cfg).select_execution_plan(target, in_features=in_features)
 
     @cache
-    def _spill_fixture(m: int, n: int, k: int) -> PreparedInt8Fixture:
-        return make_prepared_int8_fixture(
+    def _spill_fixture(m: int, n: int, k: int) -> PreparedLinearFixture:
+        return make_prepared_fixture(
             dev, rows=m, out_features=n, in_features=k, seed=700 + m + n + k
         )
 
@@ -160,7 +160,7 @@ def _prepare_nv_gemm(
                 )
                 for ops in (fix.operands, fix.bias_operands)
             ]
-            return triton_spills(nv_kernels._int8_tma_matmul_kernel, probes)
+            return triton_spills(nv_kernels.int8_tma_gemm_kernel, probes)
 
         if cfg.kernel == "gluon_async_copy":
             probes = []
@@ -173,12 +173,12 @@ def _prepare_nv_gemm(
                             o, logical_dtype=f.dtype, execution_plan=p, target=target
                         )
                     )
-            return triton_spills(nv_kernels._int8_matmul_kernel, probes)
+            return triton_spills(nv_kernels.int8_async_copy_gemm_kernel, probes)
 
         kernel = (
-            shared_triton.int8_matmul_kernel
+            shared_triton.int8_gemm_kernel
             if cfg.specialize_m
-            else shared_triton.dynamic_m_int8_matmul_kernel
+            else shared_triton.dynamic_m_int8_gemm_kernel
         )
         # Probe both aligned and ragged M/N/K plus biased/unbiased specializations.
         m_vals = (cfg.block_m, cfg.block_m + 1) if cfg.specialize_m else (max(32, cfg.block_m),)
@@ -201,12 +201,12 @@ def _prepare_nv_gemm(
         rows, out_tier = shape
         out: list[Callable[[nv_tuning.NvidiaGemmConfig], torch.Tensor]] = []
         for n, k in _nvidia_gemm_workloads(out_tier):
-            fix = make_prepared_int8_fixture(
+            fix = make_prepared_fixture(
                 dev, rows=rows, out_features=n, in_features=k, seed=100 + rows + n + k
             )
 
             def _make_runner(
-                f: PreparedInt8Fixture = fix, width: int = k
+                f: PreparedLinearFixture = fix, width: int = k
             ) -> Callable[[nv_tuning.NvidiaGemmConfig], torch.Tensor]:
                 def _run(cfg: nv_tuning.NvidiaGemmConfig) -> torch.Tensor:
                     make_be(cfg).launch_prepared_linear(

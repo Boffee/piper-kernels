@@ -67,13 +67,13 @@ def _gemm_config_to_plan(in_features: int, cfg: NvidiaGemmConfig) -> LinearExecu
         fused_num_warps=fused_num_warps,
         rotation_num_warps=4,
         quantization_num_warps=8,
-        matmul_block_m=cfg.block_m,
-        matmul_block_n=cfg.block_n,
-        matmul_block_k=cfg.block_k,
-        matmul_num_warps=cfg.num_warps,
-        matmul_num_stages=cfg.num_stages,
-        matmul_group_m=cfg.group_m,
-        matmul_kernel=cfg.kernel,
+        gemm_block_m=cfg.block_m,
+        gemm_block_n=cfg.block_n,
+        gemm_block_k=cfg.block_k,
+        gemm_num_warps=cfg.num_warps,
+        gemm_num_stages=cfg.num_stages,
+        gemm_group_m=cfg.group_m,
+        gemm_kernel=cfg.kernel,
         triton_specialize_m=cfg.specialize_m,
         triton_explicit_bias_fma=cfg.explicit_bias_fma,
     )
@@ -82,13 +82,13 @@ def _gemm_config_to_plan(in_features: int, cfg: NvidiaGemmConfig) -> LinearExecu
 def _replace_gemm_config(plan: LinearExecutionPlan, cfg: NvidiaGemmConfig) -> LinearExecutionPlan:
     return replace(
         plan,
-        matmul_block_m=cfg.block_m,
-        matmul_block_n=cfg.block_n,
-        matmul_block_k=cfg.block_k,
-        matmul_num_warps=cfg.num_warps,
-        matmul_num_stages=cfg.num_stages,
-        matmul_group_m=cfg.group_m,
-        matmul_kernel=cfg.kernel,
+        gemm_block_m=cfg.block_m,
+        gemm_block_n=cfg.block_n,
+        gemm_block_k=cfg.block_k,
+        gemm_num_warps=cfg.num_warps,
+        gemm_num_stages=cfg.num_stages,
+        gemm_group_m=cfg.group_m,
+        gemm_kernel=cfg.kernel,
         triton_specialize_m=cfg.specialize_m,
         triton_explicit_bias_fma=cfg.explicit_bias_fma,
     )
@@ -96,14 +96,14 @@ def _replace_gemm_config(plan: LinearExecutionPlan, cfg: NvidiaGemmConfig) -> Li
 
 def _plan_to_launch(plan: LinearExecutionPlan) -> NvidiaGemmLaunch:
     return NvidiaGemmLaunch(
-        block_m=plan.matmul_block_m,
-        block_n=plan.matmul_block_n,
-        block_k=plan.matmul_block_k,
-        num_warps=plan.matmul_num_warps,
-        num_stages=plan.matmul_num_stages,
-        group_m=plan.matmul_group_m,
-        specialize_m=plan.matmul_specialize_m,
-        explicit_bias_fma=plan.matmul_explicit_bias_fma,
+        block_m=plan.gemm_block_m,
+        block_n=plan.gemm_block_n,
+        block_k=plan.gemm_block_k,
+        num_warps=plan.gemm_num_warps,
+        num_stages=plan.gemm_num_stages,
+        group_m=plan.gemm_group_m,
+        specialize_m=plan.gemm_specialize_m,
+        explicit_bias_fma=plan.gemm_explicit_bias_fma,
     )
 
 
@@ -126,13 +126,13 @@ def validate_execution_plan(
         )
     validate_gemm_config(
         NvidiaGemmConfig(
-            kernel=plan.matmul_kernel,
-            block_m=plan.matmul_block_m,
-            block_n=plan.matmul_block_n,
-            block_k=plan.matmul_block_k,
-            num_warps=plan.matmul_num_warps,
-            num_stages=plan.matmul_num_stages,
-            group_m=plan.matmul_group_m,
+            kernel=plan.gemm_kernel,
+            block_m=plan.gemm_block_m,
+            block_n=plan.gemm_block_n,
+            block_k=plan.gemm_block_k,
+            num_warps=plan.gemm_num_warps,
+            num_stages=plan.gemm_num_stages,
+            group_m=plan.gemm_group_m,
             specialize_m=plan.triton_specialize_m,
             explicit_bias_fma=plan.triton_explicit_bias_fma,
         ),
@@ -177,7 +177,7 @@ class NvidiaBackend:
         """Select preparation and a concrete GEMM schedule, then build one execution plan."""
         arch = self._resolve_arch(target)
         if arch is None:
-            raise ValueError(f"ConvRot INT8 execution has no optimized policy for {target}")
+            raise ValueError(f"ConvRot INT8 execution has no optimized tuning for {target}")
         cfg = match_gemm_config(arch, rows=rows, out_features=out_features)
         return _gemm_config_to_plan(in_features, cfg)
 
@@ -191,7 +191,7 @@ class NvidiaBackend:
         if not _is_fp16_or_bf16(logical_dtype):
             return False
         arch = self._resolve_arch(target)
-        return arch is not None and plan.matmul_kernel in arch.gemm.residual_kernels
+        return arch is not None and plan.gemm_kernel in arch.gemm.residual_kernels
 
     def supports_swiglu_epilogue(
         self,
@@ -203,7 +203,7 @@ class NvidiaBackend:
         if not _is_fp16_or_bf16(logical_dtype):
             return False
         arch = self._resolve_arch(target)
-        return arch is not None and plan.matmul_kernel in arch.gemm.swiglu_kernels
+        return arch is not None and plan.gemm_kernel in arch.gemm.swiglu_kernels
 
     def _can_use_dp4a_gemv(
         self,
@@ -214,11 +214,11 @@ class NvidiaBackend:
         m, k = operands.input_qdata.shape
         if (
             m > 4
-            or plan.matmul_block_m != 16
-            or plan.matmul_block_n != 64
-            or plan.matmul_kernel != "triton"
-            or plan.matmul_specialize_m
-            or not plan.matmul_explicit_bias_fma
+            or plan.gemm_block_m != 16
+            or plan.gemm_block_n != 64
+            or plan.gemm_kernel != "triton"
+            or plan.gemm_specialize_m
+            or not plan.gemm_explicit_bias_fma
             or operands.input_qdata.device.type != "cuda"
         ):
             return False
@@ -250,7 +250,7 @@ class NvidiaBackend:
         if self._can_use_dp4a_gemv(target, plan, operands):
             launch.launch_dp4a_gemv(operands)
             return
-        if plan.matmul_kernel != "triton":
+        if plan.gemm_kernel != "triton":
             aligned_tensors = (
                 (operands.input_qdata, operands.weight_qdata, operands.second_weight)
                 if operands.paired
@@ -258,13 +258,13 @@ class NvidiaBackend:
             )
             if launch.operands_aligned(*aligned_tensors):
                 spec = _plan_to_launch(plan)
-                if plan.matmul_kernel == "gluon_tma":
-                    launch.launch_gluon_tma_matmul(operands, spec)
+                if plan.gemm_kernel == "gluon_tma":
+                    launch.launch_gluon_tma_gemm(operands, spec)
                 else:
-                    launch.launch_gluon_async_copy_matmul(operands, spec)
+                    launch.launch_gluon_async_copy_gemm(operands, spec)
                 return
             plan = grouped_triton_plan(plan)
-        launch.launch_triton_matmul(operands, plan)
+        launch.launch_triton_gemm(operands, plan)
 
     def supports_prepared_swiglu(
         self,
@@ -297,10 +297,10 @@ class NvidiaBackend:
         ):
             return False
         spec = _plan_to_launch(execution_plan)
-        if execution_plan.matmul_kernel == "gluon_tma":
-            launch.launch_gluon_tma_swiglu_matmul(operands, spec)
+        if execution_plan.gemm_kernel == "gluon_tma":
+            launch.launch_gluon_tma_swiglu_gemm(operands, spec)
         else:
-            launch.launch_gluon_async_copy_swiglu_matmul(operands, spec)
+            launch.launch_gluon_async_copy_swiglu_gemm(operands, spec)
         return True
 
     def try_launch_prepared_residual(
@@ -315,20 +315,20 @@ class NvidiaBackend:
             return False
         arch = self._resolve_arch(target)
         plan = execution_plan
-        if arch is None or plan.matmul_kernel not in arch.gemm.residual_kernels:
+        if arch is None or plan.gemm_kernel not in arch.gemm.residual_kernels:
             return False
-        if plan.matmul_kernel != "triton":
+        if plan.gemm_kernel != "triton":
             if launch.operands_aligned(operands.input_qdata, operands.weight_qdata):
                 spec = _plan_to_launch(plan)
-                if plan.matmul_kernel == "gluon_tma":
-                    launch.launch_gluon_tma_residual_matmul(operands, spec)
+                if plan.gemm_kernel == "gluon_tma":
+                    launch.launch_gluon_tma_residual_gemm(operands, spec)
                 else:
-                    launch.launch_gluon_async_copy_residual_matmul(operands, spec)
+                    launch.launch_gluon_async_copy_residual_gemm(operands, spec)
                 return True
             if "triton" not in arch.gemm.residual_kernels:
                 return False
             plan = _replace_gemm_config(plan, arch.gemm.fallback)
-        launch.launch_triton_residual_matmul(operands, _plan_to_launch(plan))
+        launch.launch_triton_residual_gemm(operands, _plan_to_launch(plan))
         return True
 
     def try_launch_multi_gemv(

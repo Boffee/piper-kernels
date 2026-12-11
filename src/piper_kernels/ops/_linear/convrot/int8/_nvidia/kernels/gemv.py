@@ -154,7 +154,7 @@ def _store_dp4a_4rows(
 
 
 @gluon.jit(do_not_specialize=["m"])
-def _int8_dp4a_gemv_kernel(
+def int8_dp4a_gemv_kernel(
     x_u32_ptr,
     w_u32_ptr,
     output_ptr,
@@ -224,7 +224,7 @@ def _int8_dp4a_gemv_kernel(
 
 
 @gluon.jit(do_not_specialize=["m", "n0", "n1", "n2", "n3"])
-def _int8_dp4a_multi_gemv_kernel(
+def int8_dp4a_multi_gemv_kernel(
     x_u32_ptr,
     x_scale_ptr,
     w0_ptr,

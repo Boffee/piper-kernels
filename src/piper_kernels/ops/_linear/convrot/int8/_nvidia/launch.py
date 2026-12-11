@@ -22,8 +22,8 @@ from ..contracts import (
     SwigluOperands,
 )
 from ..triton import (
-    int8_residual_matmul_kernel,
-    launch_int8_matmul,
+    int8_residual_gemm_kernel,
+    launch_int8_gemm,
 )
 from .kernels import (
     ASYNC_COPY_SWIGLU_BLOCK_N,
@@ -41,15 +41,15 @@ from .kernels import (
     TMA_MAX_STAGES,
     TMA_NUM_WARPS,
     TMA_SWIGLU_BLOCK_N,
-    _int8_dp4a_gemv_kernel,
-    _int8_dp4a_multi_gemv_kernel,
-    _int8_matmul_kernel,
-    _int8_residual_matmul_kernel,
-    _int8_swiglu_matmul_kernel,
-    _int8_tma_matmul_kernel,
-    _int8_tma_residual_matmul_kernel,
-    _int8_tma_swiglu_matmul_kernel,
-    dynamic_m_int8_residual_matmul_kernel,
+    dynamic_m_int8_residual_gemm_kernel,
+    int8_async_copy_gemm_kernel,
+    int8_async_copy_residual_gemm_kernel,
+    int8_async_copy_swiglu_gemm_kernel,
+    int8_dp4a_gemv_kernel,
+    int8_dp4a_multi_gemv_kernel,
+    int8_tma_gemm_kernel,
+    int8_tma_residual_gemm_kernel,
+    int8_tma_swiglu_gemm_kernel,
 )
 
 
@@ -97,9 +97,9 @@ def _compute_tma_k_schedule(k: int) -> tuple[int, int, int]:
     return stages, refill_tiles // stages, refill_tiles % stages
 
 
-def launch_triton_matmul(operands: GemmOperands, plan: LinearExecutionPlan) -> None:
+def launch_triton_gemm(operands: GemmOperands, plan: LinearExecutionPlan) -> None:
     """Launch the shared Triton INT8 GEMM kernel under NVIDIA execution options."""
-    launch_int8_matmul(
+    launch_int8_gemm(
         operands.input_qdata,
         operands.weight_qdata,
         operands.output,
@@ -111,13 +111,13 @@ def launch_triton_matmul(operands: GemmOperands, plan: LinearExecutionPlan) -> N
         operands.second_bias,
         paired=operands.paired,
         execution_plan=plan,
-        group_m=plan.matmul_group_m,
-        specialize_m=plan.matmul_specialize_m,
-        explicit_bias_fma=plan.matmul_explicit_bias_fma,
+        group_m=plan.gemm_group_m,
+        specialize_m=plan.gemm_specialize_m,
+        explicit_bias_fma=plan.gemm_explicit_bias_fma,
     )
 
 
-def launch_triton_residual_matmul(operands: ResidualOperands, spec: NvidiaGemmLaunch) -> None:
+def launch_triton_residual_gemm(operands: ResidualOperands, spec: NvidiaGemmLaunch) -> None:
     """Project into validated residual storage using the shared Triton residual kernel."""
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
@@ -125,9 +125,7 @@ def launch_triton_residual_matmul(operands: ResidualOperands, spec: NvidiaGemmLa
     row_block_count = triton.cdiv(m, spec.block_m)
     group_m = spec.group_m
     grid = (row_block_count * num_n_tiles,) if group_m else (row_block_count, num_n_tiles)
-    kernel = (
-        int8_residual_matmul_kernel if spec.specialize_m else dynamic_m_int8_residual_matmul_kernel
-    )
+    kernel = int8_residual_gemm_kernel if spec.specialize_m else dynamic_m_int8_residual_gemm_kernel
     residual_add = operands.residual_add
     gate = residual_add.gate
     reusable = residual_add.reusable
@@ -170,7 +168,7 @@ def launch_triton_residual_matmul(operands: ResidualOperands, spec: NvidiaGemmLa
         )
 
 
-def launch_gluon_async_copy_matmul(operands: GemmOperands, spec: NvidiaGemmLaunch) -> None:
+def launch_gluon_async_copy_gemm(operands: GemmOperands, spec: NvidiaGemmLaunch) -> None:
     """Launch one async-copy Gluon GEMM over ``[m, k]`` inputs and ``[n, k]`` weights."""
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
@@ -179,7 +177,7 @@ def launch_gluon_async_copy_matmul(operands: GemmOperands, spec: NvidiaGemmLaunc
         triton.cdiv(m, spec.block_m) * triton.cdiv(n, spec.block_n) * (2 if operands.paired else 1),
     )
     with device_context(operands.input_qdata.device):
-        _int8_matmul_kernel[grid](
+        int8_async_copy_gemm_kernel[grid](
             operands.input_qdata,
             operands.weight_qdata,
             operands.output,
@@ -208,7 +206,7 @@ def launch_gluon_async_copy_matmul(operands: GemmOperands, spec: NvidiaGemmLaunc
         )
 
 
-def launch_gluon_async_copy_residual_matmul(
+def launch_gluon_async_copy_residual_gemm(
     operands: ResidualOperands, spec: NvidiaGemmLaunch
 ) -> None:
     """Launch one 16-bit async-copy Gluon GEMM with fused residual epilogue."""
@@ -221,7 +219,7 @@ def launch_gluon_async_copy_residual_matmul(
     reusable_gate = None if reusable is None else reusable.gate
     grid = (triton.cdiv(m, spec.block_m) * triton.cdiv(n, spec.block_n),)
     with device_context(operands.input_qdata.device):
-        _int8_residual_matmul_kernel[grid](
+        int8_async_copy_residual_gemm_kernel[grid](
             operands.input_qdata,
             operands.weight_qdata,
             operands.output,
@@ -255,7 +253,7 @@ def launch_gluon_async_copy_residual_matmul(
         )
 
 
-def launch_gluon_async_copy_swiglu_matmul(operands: SwigluOperands, spec: NvidiaGemmLaunch) -> None:
+def launch_gluon_async_copy_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunch) -> None:
     """Launch one dual-accumulator async-copy Gluon GEMM with fused 16-bit SwiGLU."""
     act = (
         ActivationSpec(activation_fn="swiglu")
@@ -272,7 +270,7 @@ def launch_gluon_async_copy_swiglu_matmul(operands: SwigluOperands, spec: Nvidia
     stages = min(spec.num_stages, 3) if wide_n else spec.num_stages
     grid = (triton.cdiv(m, spec.block_m) * triton.cdiv(n, block_n),)
     with device_context(operands.input_qdata.device):
-        _int8_swiglu_matmul_kernel[grid](
+        int8_async_copy_swiglu_gemm_kernel[grid](
             operands.input_qdata,
             operands.weight_qdata,
             operands.second_weight,
@@ -306,7 +304,7 @@ def launch_gluon_async_copy_swiglu_matmul(operands: SwigluOperands, spec: Nvidia
         )
 
 
-def launch_gluon_tma_matmul(operands: GemmOperands, spec: NvidiaGemmLaunch) -> None:
+def launch_gluon_tma_gemm(operands: GemmOperands, spec: NvidiaGemmLaunch) -> None:
     """Launch one TMA Gluon GEMM over ``[m, k]`` inputs and ``[n, k]`` weights."""
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
@@ -322,7 +320,7 @@ def launch_gluon_tma_matmul(operands: GemmOperands, spec: NvidiaGemmLaunch) -> N
         triton.cdiv(m, TMA_BLOCK_M) * triton.cdiv(n, TMA_BLOCK_N) * (2 if operands.paired else 1),
     )
     with device_context(operands.input_qdata.device):
-        _int8_tma_matmul_kernel[grid](
+        int8_tma_gemm_kernel[grid](
             input_descriptor,
             weight_descriptor,
             second_weight_descriptor,
@@ -346,7 +344,7 @@ def launch_gluon_tma_matmul(operands: GemmOperands, spec: NvidiaGemmLaunch) -> N
         )
 
 
-def launch_gluon_tma_residual_matmul(operands: ResidualOperands, spec: NvidiaGemmLaunch) -> None:
+def launch_gluon_tma_residual_gemm(operands: ResidualOperands, spec: NvidiaGemmLaunch) -> None:
     """Project into validated residual storage under a TMA native-epilogue plan."""
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
@@ -359,7 +357,7 @@ def launch_gluon_tma_residual_matmul(operands: ResidualOperands, spec: NvidiaGem
     reusable_gate = operands.output if reusable is None else reusable.gate
     grid = (triton.cdiv(m, TMA_BLOCK_M) * triton.cdiv(n, TMA_BLOCK_N),)
     with device_context(operands.input_qdata.device):
-        _int8_tma_residual_matmul_kernel[grid](
+        int8_tma_residual_gemm_kernel[grid](
             input_descriptor,
             weight_descriptor,
             operands.output,
@@ -388,7 +386,7 @@ def launch_gluon_tma_residual_matmul(operands: ResidualOperands, spec: NvidiaGem
         )
 
 
-def launch_gluon_tma_swiglu_matmul(operands: SwigluOperands, spec: NvidiaGemmLaunch) -> None:
+def launch_gluon_tma_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunch) -> None:
     """Launch one dual-accumulator SM120 TMA GEMM with fused BF16/FP16 SwiGLU."""
     act = (
         ActivationSpec(activation_fn="swiglu")
@@ -403,7 +401,7 @@ def launch_gluon_tma_swiglu_matmul(operands: SwigluOperands, spec: NvidiaGemmLau
     second_weight_descriptor = build_matrix_descriptor(operands.second_weight, TMA_SWIGLU_BLOCK_N)
     grid = (triton.cdiv(m, TMA_BLOCK_M) * triton.cdiv(n, TMA_SWIGLU_BLOCK_N),)
     with device_context(operands.input_qdata.device):
-        _int8_tma_swiglu_matmul_kernel[grid](
+        int8_tma_swiglu_gemm_kernel[grid](
             input_descriptor,
             weight_descriptor,
             second_weight_descriptor,
@@ -439,7 +437,7 @@ def launch_dp4a_gemv(operands: GemmOperands) -> None:
     k_u32 = k // 4
     grid = (triton.cdiv(n, GEMV_WARPS_N) * (2 if operands.paired else 1),)
     with device_context(operands.input_qdata.device):
-        _int8_dp4a_gemv_kernel[grid](
+        int8_dp4a_gemv_kernel[grid](
             operands.input_qdata.view(torch.uint32),
             operands.weight_qdata.view(torch.uint32),
             operands.output,
@@ -470,7 +468,7 @@ def launch_dp4a_multi_gemv(operands: MultiGemmOperands) -> None:
     u32_packed = tuple((w.view(torch.uint32), s, b, o, n) for w, s, b, o, n in operands.packed)
     p0, p1, p2, p3 = u32_packed
     with device_context(operands.input_qdata.device):
-        _int8_dp4a_multi_gemv_kernel[(total_tiles,)](
+        int8_dp4a_multi_gemv_kernel[(total_tiles,)](
             operands.input_qdata.view(torch.uint32),
             operands.input_scale,
             *p0,
@@ -489,17 +487,17 @@ def launch_dp4a_multi_gemv(operands: MultiGemmOperands) -> None:
 __all__ = [
     "NvidiaGemmLaunch",
     "dp4a_operands_aligned",
-    "dynamic_m_int8_residual_matmul_kernel",
-    "int8_residual_matmul_kernel",
+    "dynamic_m_int8_residual_gemm_kernel",
+    "int8_residual_gemm_kernel",
     "launch_dp4a_gemv",
     "launch_dp4a_multi_gemv",
-    "launch_gluon_async_copy_matmul",
-    "launch_gluon_async_copy_residual_matmul",
-    "launch_gluon_async_copy_swiglu_matmul",
-    "launch_gluon_tma_matmul",
-    "launch_gluon_tma_residual_matmul",
-    "launch_gluon_tma_swiglu_matmul",
-    "launch_triton_matmul",
-    "launch_triton_residual_matmul",
+    "launch_gluon_async_copy_gemm",
+    "launch_gluon_async_copy_residual_gemm",
+    "launch_gluon_async_copy_swiglu_gemm",
+    "launch_gluon_tma_gemm",
+    "launch_gluon_tma_residual_gemm",
+    "launch_gluon_tma_swiglu_gemm",
+    "launch_triton_gemm",
+    "launch_triton_residual_gemm",
     "operands_aligned",
 ]

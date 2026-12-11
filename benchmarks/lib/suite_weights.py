@@ -66,7 +66,7 @@ def _support(
 
         supported = _policy.supports_target(AcceleratorTarget.from_device(device))
     else:
-        from piper_kernels.ops._linear.convrot.int8 import _backend as linear_backend
+        from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 
         supported = linear_backend.select_linear_backend(torch.empty(0, device=device)) is not None
     return None if supported else "no native ConvRot INT8 backend for this accelerator"

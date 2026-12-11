@@ -2,19 +2,12 @@
 
 from .paired import (
     LOG2E_FLOAT,
-    _amd_fast_swiglu,
-    _amd_rcp_f32,
-    _fence_register_value,
-    _paired_int8_matmul_kernel,
+    amd_paired_int8_gemm_kernel,
 )
-from .residual import _amd_int8_residual_matmul_kernel, _store_amd_residual_half
+from .residual import amd_int8_residual_gemm_kernel
 
 __all__ = [
     "LOG2E_FLOAT",
-    "_amd_fast_swiglu",
-    "_amd_int8_residual_matmul_kernel",
-    "_amd_rcp_f32",
-    "_fence_register_value",
-    "_paired_int8_matmul_kernel",
-    "_store_amd_residual_half",
+    "amd_int8_residual_gemm_kernel",
+    "amd_paired_int8_gemm_kernel",
 ]

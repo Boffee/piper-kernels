@@ -26,7 +26,7 @@ from ..engine import (
     resolve_tuning_arch,
     triton_spills,
 )
-from ._harness import PreparedInt8Fixture, make_prepared_int8_fixture
+from ._harness import PreparedLinearFixture, make_prepared_fixture
 
 # (rows, wide_k_8192) sweep grid matching AmdGemmRule axes:
 # - rows <= 64 short batches + large rows at standard K
@@ -119,8 +119,8 @@ def _prepare_amd_gemm(
         return make_be(cfg).select_execution_plan(target, in_features=in_features)
 
     @cache
-    def _spill_fixture(m: int, n: int, k: int) -> PreparedInt8Fixture:
-        return make_prepared_int8_fixture(
+    def _spill_fixture(m: int, n: int, k: int) -> PreparedLinearFixture:
+        return make_prepared_fixture(
             dev, rows=m, out_features=n, in_features=k, seed=720 + m + n + k
         )
 
@@ -141,7 +141,7 @@ def _prepare_amd_gemm(
                         o, logical_dtype=f.dtype, execution_plan=p, target=target
                     )
                 )
-        return triton_spills(shared_triton.int8_matmul_kernel, probes, include_amd_sgpr=True)
+        return triton_spills(shared_triton.int8_gemm_kernel, probes, include_amd_sgpr=True)
 
     def runners(
         shape: tuple[int, bool],
@@ -149,12 +149,12 @@ def _prepare_amd_gemm(
         rows, wide_k_8192 = shape
         out: list[Callable[[amd_tuning.AmdGemmConfig], torch.Tensor]] = []
         for n, k in _amd_gemm_workloads(wide_k_8192):
-            fix = make_prepared_int8_fixture(
+            fix = make_prepared_fixture(
                 dev, rows=rows, out_features=n, in_features=k, seed=200 + rows + n + k
             )
 
             def _make_runner(
-                f: PreparedInt8Fixture = fix, width: int = k
+                f: PreparedLinearFixture = fix, width: int = k
             ) -> Callable[[amd_tuning.AmdGemmConfig], torch.Tensor]:
                 def _run(cfg: amd_tuning.AmdGemmConfig) -> torch.Tensor:
                     make_be(cfg).launch_prepared_linear(

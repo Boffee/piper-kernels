@@ -20,10 +20,10 @@ from piper_kernels._triton.targets import (
 from piper_kernels._tuning_io import load_arch_tunings
 
 PREP_NUM_WARPS_VALUES = (1, 2, 4, 8, 16, 32)
-MATMUL_BLOCK_VALUES = (16, 32, 64, 128, 256)
-MATMUL_NUM_WARPS_VALUES = (4, 8)
-MATMUL_NUM_STAGES_VALUES = (1, 2, 3, 4)
-MATMUL_GROUP_M_VALUES = (0, 8)
+GEMM_BLOCK_VALUES = (16, 32, 64, 128, 256)
+GEMM_NUM_WARPS_VALUES = (4, 8)
+GEMM_NUM_STAGES_VALUES = (1, 2, 3, 4)
+GEMM_GROUP_M_VALUES = (0, 8)
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,16 +68,14 @@ def validate_gemm_config(cfg: AmdGemmConfig, *, arch: str | None = None) -> None
     """Validate physical tile, warp, stage, and grouping bounds for an AMD GEMM config."""
     label = arch or "amd"
     for name in ("block_m", "block_n", "block_k"):
-        if getattr(cfg, name) not in MATMUL_BLOCK_VALUES:
-            raise ValueError(
-                f"{label}: AMD matmul_{name} must be a power of two from 16 through 256"
-            )
-    if cfg.num_warps not in MATMUL_NUM_WARPS_VALUES:
-        raise ValueError(f"{label}: AMD matmul_num_warps must be 4 or 8")
-    if cfg.num_stages not in MATMUL_NUM_STAGES_VALUES:
-        raise ValueError(f"{label}: AMD matmul_num_stages must be 1, 2, 3, or 4")
-    if type(cfg.group_m) is not int or cfg.group_m not in MATMUL_GROUP_M_VALUES:
-        raise ValueError(f"{label}: AMD matmul_group_m must be 0 or 8")
+        if getattr(cfg, name) not in GEMM_BLOCK_VALUES:
+            raise ValueError(f"{label}: AMD gemm_{name} must be a power of two from 16 through 256")
+    if cfg.num_warps not in GEMM_NUM_WARPS_VALUES:
+        raise ValueError(f"{label}: AMD gemm_num_warps must be 4 or 8")
+    if cfg.num_stages not in GEMM_NUM_STAGES_VALUES:
+        raise ValueError(f"{label}: AMD gemm_num_stages must be 1, 2, 3, or 4")
+    if type(cfg.group_m) is not int or cfg.group_m not in GEMM_GROUP_M_VALUES:
+        raise ValueError(f"{label}: AMD gemm_group_m must be 0 or 8")
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
@@ -156,10 +154,10 @@ def accumulator_seed(arch: AmdArchTuning, in_features: int, output_tiles: int) -
 
 __all__ = [
     "ARCH_TUNINGS",
-    "MATMUL_BLOCK_VALUES",
-    "MATMUL_GROUP_M_VALUES",
-    "MATMUL_NUM_STAGES_VALUES",
-    "MATMUL_NUM_WARPS_VALUES",
+    "GEMM_BLOCK_VALUES",
+    "GEMM_GROUP_M_VALUES",
+    "GEMM_NUM_STAGES_VALUES",
+    "GEMM_NUM_WARPS_VALUES",
     "PREP_NUM_WARPS_VALUES",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",

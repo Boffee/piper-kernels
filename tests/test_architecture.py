@@ -219,7 +219,7 @@ _MAX_HOST_FILE_LEVEL_NOQA = 5
 # - Inline imports: sanctioned lazy `._nvidia.backend`/`._amd.backend` imports inside shared
 #   `dispatch.py` are allowed; all other inline imports (PLC0415) are ratcheted.
 _MAX_INTERNAL_TYPE_CHECKING_FILES = 5
-_MAX_INTERNAL_TYPE_CHECKING_IMPORTS = 7
+_MAX_INTERNAL_TYPE_CHECKING_IMPORTS = 6
 _MAX_SRC_INLINE_IMPORT_FILES = 13
 _MAX_SRC_INLINE_IMPORTS = 40
 
@@ -2378,6 +2378,38 @@ def test_four_role_stage_vocabulary() -> None:
         "Migrated 4-role features must declare cross-vendor stage names once in "
         "contracts.SHARED_STAGES and keep vendor-only knobs in disjoint tuning.VENDOR_STAGES "
         f"(see docs/dev/accelerators.md): {offenders}"
+    )
+
+
+def test_four_role_feature_layout() -> None:
+    """Enforce canonical dispatch.py / contracts.py naming (no legacy _backend/driver/policy)."""
+    features = _discover_four_role_features()
+    assert features, "Expected at least one migrated 4-role feature under src/piper_kernels/"
+
+    legacy_names = ("_backend.py", "driver.py", "policy.py", "_policy.py")
+    offenders: dict[str, list[str]] = {}
+    for feature_rel in sorted(features):
+        feature_dir = _SRC_ROOT / feature_rel
+        issues: list[str] = []
+        for required in ("contracts.py", "dispatch.py"):
+            if not (feature_dir / required).is_file():
+                issues.append(f"missing {required}")
+        for legacy in legacy_names:
+            if (feature_dir / legacy).exists():
+                issues.append(f"legacy {legacy} must be retired in migrated 4-role features")
+        for vendor in ("_amd", "_nvidia"):
+            vdir = feature_dir / vendor
+            if not vdir.exists():
+                continue
+            for legacy in ("policy.py", "_policy.py", "_backend.py"):
+                if (vdir / legacy).exists():
+                    issues.append(f"legacy {vendor}/{legacy} must be retired")
+        if issues:
+            offenders[feature_rel.as_posix()] = issues
+
+    assert not offenders, (
+        "Migrated 4-role features must standardize on contracts.py + dispatch.py with no "
+        f"legacy _backend/driver/policy files (see docs/dev/accelerators.md): {offenders}"
     )
 
 

@@ -20,11 +20,11 @@ from ..contracts import (
     ResidualOperands,
     SwigluOperands,
 )
-from ..triton import launch_int8_matmul
+from ..triton import launch_int8_gemm
 from .kernels import (
     LOG2E_FLOAT,
-    _amd_int8_residual_matmul_kernel,
-    _paired_int8_matmul_kernel,
+    amd_int8_residual_gemm_kernel,
+    amd_paired_int8_gemm_kernel,
 )
 
 
@@ -53,7 +53,7 @@ class AmdSharedLaunch:
     target: AcceleratorTarget
 
 
-def amd_matmul_compiler_options() -> dict[str, object]:
+def amd_gemm_compiler_options() -> dict[str, object]:
     """Return RDNA4 scheduling and LDS-only barrier attributes."""
     fence_attrs = amd_compiler_workarounds.lds_only_fence_options(True).get("llvm_fn_attrs", ())
     assert isinstance(fence_attrs, tuple)
@@ -66,7 +66,7 @@ def amd_matmul_compiler_options() -> dict[str, object]:
     }
 
 
-def launch_paired_matmul(operands: GemmOperands | SwigluOperands, spec: AmdPairedLaunch) -> None:
+def launch_paired_gemm(operands: GemmOperands | SwigluOperands, spec: AmdPairedLaunch) -> None:
     """Launch the RDNA4 paired dual-accumulator INT8 GEMM (with optional fused SwiGLU)."""
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
@@ -77,7 +77,7 @@ def launch_paired_matmul(operands: GemmOperands | SwigluOperands, spec: AmdPaire
     )
     output_tiles = triton.cdiv(m, 128) * (n // 128)
     with device_context(operands.input_qdata.device):
-        _paired_int8_matmul_kernel[(output_tiles,)](
+        amd_paired_int8_gemm_kernel[(output_tiles,)](
             operands.input_qdata,
             operands.weight_qdata,
             operands.output,
@@ -102,13 +102,13 @@ def launch_paired_matmul(operands: GemmOperands | SwigluOperands, spec: AmdPaire
             fuse_swiglu=spec.fuse_swiglu,
             is_clamped=act.is_clamped,
             has_affine=act.has_affine,
-            **amd_matmul_compiler_options(),
+            **amd_gemm_compiler_options(),
             num_stages=2,
             num_warps=8,
         )
 
 
-def launch_residual_matmul(operands: ResidualOperands, spec: AmdResidualLaunch) -> None:
+def launch_residual_gemm(operands: ResidualOperands, spec: AmdResidualLaunch) -> None:
     """Launch the RDNA4 fused residual INT8 GEMM kernel."""
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
@@ -119,7 +119,7 @@ def launch_residual_matmul(operands: ResidualOperands, spec: AmdResidualLaunch) 
     reusable = residual_add.reusable
     reusable_gate = gate if reusable is None else reusable.gate
     with device_context(operands.input_qdata.device):
-        _amd_int8_residual_matmul_kernel[(output_tiles,)](
+        amd_int8_residual_gemm_kernel[(output_tiles,)](
             operands.input_qdata,
             operands.weight_qdata,
             operands.output,
@@ -145,15 +145,15 @@ def launch_residual_matmul(operands: ResidualOperands, spec: AmdResidualLaunch) 
             has_reusable_update=reusable is not None,
             python_indexing=residual_add.python_indexing,
             accumulator_seed=spec.accumulator_seed,
-            **amd_matmul_compiler_options(),
+            **amd_gemm_compiler_options(),
             num_stages=2,
             num_warps=8,
         )
 
 
-def launch_shared_matmul(operands: GemmOperands, spec: AmdSharedLaunch) -> None:
+def launch_shared_gemm(operands: GemmOperands, spec: AmdSharedLaunch) -> None:
     """Launch the shared Triton INT8 GEMM kernel under AMD RDNA4 options."""
-    launch_int8_matmul(
+    launch_int8_gemm(
         operands.input_qdata,
         operands.weight_qdata,
         operands.output,
@@ -165,9 +165,9 @@ def launch_shared_matmul(operands: GemmOperands, spec: AmdSharedLaunch) -> None:
         operands.second_bias,
         paired=operands.paired,
         execution_plan=spec.plan,
-        group_m=spec.plan.matmul_group_m,
+        group_m=spec.plan.gemm_group_m,
         target=spec.target,
-        compiler_options=amd_matmul_compiler_options(),
+        compiler_options=amd_gemm_compiler_options(),
     )
 
 
@@ -175,8 +175,8 @@ __all__ = [
     "AmdPairedLaunch",
     "AmdResidualLaunch",
     "AmdSharedLaunch",
-    "amd_matmul_compiler_options",
-    "launch_paired_matmul",
-    "launch_residual_matmul",
-    "launch_shared_matmul",
+    "amd_gemm_compiler_options",
+    "launch_paired_gemm",
+    "launch_residual_gemm",
+    "launch_shared_gemm",
 ]

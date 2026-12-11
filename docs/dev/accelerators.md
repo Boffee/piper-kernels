@@ -68,6 +68,9 @@ control plane, per-accelerator compute & tuning**:
      folder.
 - **Strict framework naming & contract-owned stage vocabulary inside 4-role packages**
   (all zero-allowlist in `tests/test_architecture.py`):
+  - **Canonical feature layout** (`test_four_role_feature_layout`): every migrated 4-role feature
+    standardizes on `contracts.py` + `dispatch.py` and retires legacy `_backend.py`, `driver.py`,
+    and `policy.py` / `_policy.py` files (both at the feature root and inside `_nvidia/`/`_amd/`).
   - **Role suffixes** (`test_four_role_role_suffixes`):
     - `tuning.py` / `_tuning.py`: public classes end in `*Config` (static leaf knobs), `*Rule`,
       or `*Tuning` (`*ArchTuning` for the per-GPU root table loaded from `tuning.json`).

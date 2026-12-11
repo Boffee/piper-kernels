@@ -48,12 +48,12 @@ def validate_execution_plan(
             raise ValueError(f"AMD {name} must be a power of two from 1 through 32")
     validate_gemm_config(
         AmdGemmConfig(
-            block_m=plan.matmul_block_m,
-            block_n=plan.matmul_block_n,
-            block_k=plan.matmul_block_k,
-            num_warps=plan.matmul_num_warps,
-            num_stages=plan.matmul_num_stages,
-            group_m=plan.matmul_group_m,
+            block_m=plan.gemm_block_m,
+            block_n=plan.gemm_block_n,
+            block_k=plan.gemm_block_k,
+            num_warps=plan.gemm_num_warps,
+            num_stages=plan.gemm_num_stages,
+            group_m=plan.gemm_group_m,
         ),
         arch=arch,
     )
@@ -73,9 +73,9 @@ def _supports_rdna4_128m_fast_path(
     if (
         arch is None
         or not arch.gemm.enable_128m_fast_path
-        or plan.matmul_block_m != 128
-        or plan.matmul_num_warps != 8
-        or plan.matmul_num_stages != 2
+        or plan.gemm_block_m != 128
+        or plan.gemm_num_warps != 8
+        or plan.gemm_num_stages != 2
         or out_features <= 0
         or in_features <= 0
         or in_features * out_features >= 2**31
@@ -101,7 +101,7 @@ def _supports_paired_tile(
     output_row_bytes: int,
 ) -> bool:
     return (
-        (plan.matmul_block_n, plan.matmul_block_k) == (256, 64)
+        (plan.gemm_block_n, plan.gemm_block_k) == (256, 64)
         and out_features % 128 == 0
         and in_features % 64 == 0
         and _supports_rdna4_128m_fast_path(
@@ -126,9 +126,9 @@ def _supports_residual_tile(
 ) -> bool:
     return (
         _is_fp16_or_bf16(logical_dtype)
-        and (plan.matmul_block_n, plan.matmul_block_k) in ((128, 128), (256, 64))
-        and out_features % plan.matmul_block_n == 0
-        and in_features % plan.matmul_block_k == 0
+        and (plan.gemm_block_n, plan.gemm_block_k) in ((128, 128), (256, 64))
+        and out_features % plan.gemm_block_n == 0
+        and in_features % plan.gemm_block_k == 0
         and _supports_rdna4_128m_fast_path(
             arch,
             plan,
@@ -155,7 +155,7 @@ class AmdBackend:
         """Select supported RDNA4 HIP architectures on Linux and Windows."""
         return _tuning_supports_target(target)
 
-    def matmul_accumulator_seed(
+    def gemm_accumulator_seed(
         self, target: AcceleratorTarget, in_features: int, output_tiles: int
     ) -> int:
         """Return the ``0x155555`` zero-crossing seed for long INT8 reductions when enabled."""
@@ -173,7 +173,7 @@ class AmdBackend:
         """Select preparation by input width and GEMM tiling by operand shape."""
         arch = self._resolve_arch(target)
         if arch is None:
-            raise ValueError(f"ConvRot INT8 execution has no optimized policy for {target}")
+            raise ValueError(f"ConvRot INT8 execution has no optimized tuning for {target}")
         if in_features <= 0:
             raise ValueError("ConvRot preparation row width must be positive")
         fused_chunks = fused_preparation_chunks(in_features)
@@ -184,15 +184,15 @@ class AmdBackend:
             fused_num_warps=fused_num_warps,
             rotation_num_warps=4,
             quantization_num_warps=4,
-            matmul_block_m=cfg.block_m,
-            matmul_block_n=cfg.block_n,
-            matmul_block_k=cfg.block_k,
-            matmul_num_warps=cfg.num_warps,
-            matmul_num_stages=cfg.num_stages,
-            matmul_group_m=cfg.group_m,
+            gemm_block_m=cfg.block_m,
+            gemm_block_n=cfg.block_n,
+            gemm_block_k=cfg.block_k,
+            gemm_num_warps=cfg.num_warps,
+            gemm_num_stages=cfg.num_stages,
+            gemm_group_m=cfg.group_m,
         )
 
-    def supports_paired_matmul(
+    def supports_paired_gemm(
         self,
         target: AcceleratorTarget,
         plan: LinearExecutionPlan,
@@ -285,7 +285,7 @@ class AmdBackend:
             )
         ):
             output_tiles = ((m + 127) // 128) * (n // 128)
-            launch.launch_paired_matmul(
+            launch.launch_paired_gemm(
                 operands,
                 AmdPairedLaunch(
                     accumulator_seed=accumulator_seed(arch, k, output_tiles),
@@ -293,7 +293,7 @@ class AmdBackend:
                 ),
             )
             return
-        launch.launch_shared_matmul(operands, AmdSharedLaunch(plan=execution_plan, target=resolved))
+        launch.launch_shared_gemm(operands, AmdSharedLaunch(plan=execution_plan, target=resolved))
 
     def supports_prepared_swiglu(
         self,
@@ -352,7 +352,7 @@ class AmdBackend:
         ):
             return False
         output_tiles = ((m + 127) // 128) * (n // 128)
-        launch.launch_paired_matmul(
+        launch.launch_paired_gemm(
             operands,
             AmdPairedLaunch(
                 accumulator_seed=accumulator_seed(arch, k, output_tiles),
@@ -381,12 +381,12 @@ class AmdBackend:
             out_features=n,
         ):
             return False
-        output_tiles = ((m + 127) // 128) * (n // execution_plan.matmul_block_n)
-        launch.launch_residual_matmul(
+        output_tiles = ((m + 127) // 128) * (n // execution_plan.gemm_block_n)
+        launch.launch_residual_gemm(
             operands,
             AmdResidualLaunch(
-                block_n=execution_plan.matmul_block_n,
-                block_k=execution_plan.matmul_block_k,
+                block_n=execution_plan.gemm_block_n,
+                block_k=execution_plan.gemm_block_k,
                 accumulator_seed=accumulator_seed(arch, k, output_tiles),
             ),
         )

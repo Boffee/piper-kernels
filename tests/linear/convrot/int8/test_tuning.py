@@ -1,4 +1,4 @@
-"""Host-side execution-plan policy tests for INT8 ConvRot."""
+"""Host-side execution-plan tuning tests for INT8 ConvRot."""
 
 from dataclasses import fields, replace
 
@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_policy
+from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
@@ -25,12 +25,12 @@ def _is_power_of_two(value: int) -> bool:
 
 
 def _assert_valid_nvidia_schedule(plan: LinearExecutionPlan) -> None:
-    nvidia_policy.validate_execution_plan(plan)
-    assert _is_power_of_two(plan.matmul_block_m)
-    assert _is_power_of_two(plan.matmul_block_n)
-    assert _is_power_of_two(plan.matmul_block_k)
-    assert plan.matmul_num_warps in (2, 4, 8)
-    assert 1 <= plan.matmul_num_stages <= 4
+    nvidia_backend.validate_execution_plan(plan)
+    assert _is_power_of_two(plan.gemm_block_m)
+    assert _is_power_of_two(plan.gemm_block_n)
+    assert _is_power_of_two(plan.gemm_block_k)
+    assert plan.gemm_num_warps in (2, 4, 8)
+    assert 1 <= plan.gemm_num_stages <= 4
     assert plan.fused_num_warps in (1, 2, 4, 8, 16)
     assert plan.rotation_num_warps in (1, 2, 4, 8)
     assert plan.quantization_num_warps in (1, 2, 4, 8)
@@ -42,13 +42,13 @@ def test_shared_plan_does_not_impose_nvidia_warp_limits():
         fused_num_warps=32,
         rotation_num_warps=4,
         quantization_num_warps=4,
-        matmul_block_m=64,
-        matmul_block_n=64,
-        matmul_block_k=64,
+        gemm_block_m=64,
+        gemm_block_n=64,
+        gemm_block_k=64,
     )
     assert shared.fused_num_warps == 32
     with pytest.raises(ValueError, match="fused preparation num_warps"):
-        nvidia_policy.validate_execution_plan(shared)
+        nvidia_backend.validate_execution_plan(shared)
 
 
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, 4.0])
@@ -59,9 +59,9 @@ def test_shared_plan_rejects_invalid_launch_dimensions(value):
             fused_num_warps=value,
             rotation_num_warps=4,
             quantization_num_warps=4,
-            matmul_block_m=64,
-            matmul_block_n=64,
-            matmul_block_k=64,
+            gemm_block_m=64,
+            gemm_block_n=64,
+            gemm_block_k=64,
         )
 
 
@@ -70,9 +70,9 @@ def test_shared_plan_rejects_invalid_launch_dimensions(value):
 def test_supported_nvidia_targets_keep_the_existing_schedule(architecture, in_features):
     target = AcceleratorTarget("cuda", architecture)
 
-    assert nvidia_policy.BACKEND.select_execution_plan(
+    assert nvidia_backend.BACKEND.select_execution_plan(
         target, in_features=in_features
-    ) == nvidia_policy.baseline_execution_plan(in_features=in_features)
+    ) == nvidia_backend.baseline_execution_plan(in_features=in_features)
 
 
 @pytest.mark.parametrize(
@@ -88,8 +88,8 @@ def test_supported_nvidia_targets_keep_the_existing_schedule(architecture, in_fe
     ],
 )
 def test_execution_planning_rejects_unsupported_targets(target):
-    with pytest.raises(ValueError, match="no optimized policy"):
-        nvidia_policy.BACKEND.select_execution_plan(target, in_features=512)
+    with pytest.raises(ValueError, match="no optimized tuning"):
+        nvidia_backend.BACKEND.select_execution_plan(target, in_features=512)
 
 
 @pytest.mark.parametrize(
@@ -113,7 +113,7 @@ def test_execution_planning_rejects_unsupported_targets(target):
 )
 def test_fused_preparation_chunking_and_fusion_extent_contracts(in_features: int) -> None:
     chunks = fused_preparation_chunks(in_features)
-    plan = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=in_features)
+    plan = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=in_features)
     _assert_valid_nvidia_schedule(plan)
 
     if in_features > 32_768:
@@ -135,27 +135,27 @@ def test_fused_preparation_chunking_and_fusion_extent_contracts(in_features: int
 
 
 def test_shape_free_defaults_select_expected_kernel_families() -> None:
-    sm120 = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
-    baseline = nvidia_policy.baseline_execution_plan(in_features=512)
+    sm120 = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=512)
+    baseline = nvidia_backend.baseline_execution_plan(in_features=512)
     _assert_valid_nvidia_schedule(sm120)
     _assert_valid_nvidia_schedule(baseline)
 
-    assert sm120.matmul_kernel == "gluon_tma"
-    assert sm120.matmul_specialize_m is False
-    assert sm120.matmul_explicit_bias_fma is True
-    assert baseline.matmul_kernel == "triton"
+    assert sm120.gemm_kernel == "gluon_tma"
+    assert sm120.gemm_specialize_m is False
+    assert sm120.gemm_explicit_bias_fma is True
+    assert baseline.gemm_kernel == "triton"
 
 
 def test_sm120_shape_aware_regimes_preserve_preparation() -> None:
     for k in (512, 5_376, 14_336):
-        default = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=k)
-        small = nvidia_policy.BACKEND.select_execution_plan(
+        default = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=k)
+        small = nvidia_backend.BACKEND.select_execution_plan(
             _SM120, in_features=k, rows=16, out_features=1024
         )
-        narrow = nvidia_policy.BACKEND.select_execution_plan(
+        narrow = nvidia_backend.BACKEND.select_execution_plan(
             _SM120, in_features=k, rows=100_000, out_features=64
         )
-        large = nvidia_policy.BACKEND.select_execution_plan(
+        large = nvidia_backend.BACKEND.select_execution_plan(
             _SM120, in_features=k, rows=8_192, out_features=4_096
         )
 
@@ -164,22 +164,22 @@ def test_sm120_shape_aware_regimes_preserve_preparation() -> None:
             for field_name in _PREPARATION_FIELDS:
                 assert getattr(plan, field_name) == getattr(default, field_name)
 
-        assert small.matmul_kernel == "triton"
-        assert narrow.matmul_kernel == "triton"
-        assert large.matmul_kernel == "gluon_tma"
-        assert small.matmul_block_m < large.matmul_block_m
-        assert narrow.matmul_block_m < large.matmul_block_m
+        assert small.gemm_kernel == "triton"
+        assert narrow.gemm_kernel == "triton"
+        assert large.gemm_kernel == "gluon_tma"
+        assert small.gemm_block_m < large.gemm_block_m
+        assert narrow.gemm_block_m < large.gemm_block_m
 
 
 @pytest.mark.parametrize("out_features", [16, 64, 65, 257, 1024, 3072, 5376, 14336])
 def test_shape_aware_schedule_is_monotonic_in_rows(out_features):
     blocks = [
-        nvidia_policy.BACKEND.select_execution_plan(
+        nvidia_backend.BACKEND.select_execution_plan(
             _SM120,
             in_features=2048,
             out_features=out_features,
             rows=rows,
-        ).matmul_block_m
+        ).gemm_block_m
         for rows in (*range(1, 4097), 8192, 16384, 32768, 100000)
     ]
     assert blocks == sorted(blocks)
@@ -190,26 +190,26 @@ def test_shape_aware_schedule_is_monotonic_in_rows(out_features):
 @pytest.mark.parametrize("architecture", ["sm90", "sm100"])
 def test_shape_aware_schedule_keeps_unmeasured_targets_unchanged(architecture):
     target = AcceleratorTarget("cuda", architecture)
-    assert nvidia_policy.BACKEND.select_execution_plan(
+    assert nvidia_backend.BACKEND.select_execution_plan(
         target, in_features=3072, rows=128, out_features=2048
-    ) == nvidia_policy.BACKEND.select_execution_plan(target, in_features=3072)
+    ) == nvidia_backend.BACKEND.select_execution_plan(target, in_features=3072)
 
 
 @pytest.mark.parametrize("architecture", ["sm120", "sm86"])
 @pytest.mark.parametrize(("rows", "out_features"), [(None, None), (128, 2048), (8192, 4096)])
-def test_matmul_selection_is_independent_of_preparation_width(architecture, rows, out_features):
+def test_gemm_selection_is_independent_of_preparation_width(architecture, rows, out_features):
     target = AcceleratorTarget("cuda", architecture)
     plans = [
-        nvidia_policy.BACKEND.select_execution_plan(
+        nvidia_backend.BACKEND.select_execution_plan(
             target, in_features=k, rows=rows, out_features=out_features
         )
         for k in (512, 5376, 14336, 28672, 49408)
     ]
-    matmul_choices = [
-        {name: value for name, value in plan.as_dict().items() if name.startswith("matmul_")}
+    gemm_choices = [
+        {name: value for name, value in plan.as_dict().items() if name.startswith("gemm_")}
         for plan in plans
     ]
-    assert all(choices == matmul_choices[0] for choices in matmul_choices)
+    assert all(choices == gemm_choices[0] for choices in gemm_choices)
     assert len({plan.fused_num_warps for plan in plans}) > 1
     assert {plan.fuse_rotation_quantization for plan in plans} == {True, False}
 
@@ -217,45 +217,45 @@ def test_matmul_selection_is_independent_of_preparation_width(architecture, rows
 @pytest.mark.parametrize("architecture", _SM8X_ARCHITECTURES)
 def test_sm8x_regimes_never_use_tma_and_preserve_preparation(architecture):
     target = AcceleratorTarget("cuda", architecture)
-    sm120_prep = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=5376)
+    sm120_prep = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=5376)
 
-    small = nvidia_policy.BACKEND.select_execution_plan(
+    small = nvidia_backend.BACKEND.select_execution_plan(
         target, in_features=5376, rows=16, out_features=1024
     )
-    narrow = nvidia_policy.BACKEND.select_execution_plan(
+    narrow = nvidia_backend.BACKEND.select_execution_plan(
         target, in_features=5376, rows=100_000, out_features=128
     )
-    medium_wide = nvidia_policy.BACKEND.select_execution_plan(
+    medium_wide = nvidia_backend.BACKEND.select_execution_plan(
         target, in_features=5376, rows=4096, out_features=1024
     )
-    large_wide = nvidia_policy.BACKEND.select_execution_plan(
+    large_wide = nvidia_backend.BACKEND.select_execution_plan(
         target, in_features=5376, rows=4096, out_features=16384
     )
-    shape_free = nvidia_policy.BACKEND.select_execution_plan(target, in_features=5376)
+    shape_free = nvidia_backend.BACKEND.select_execution_plan(target, in_features=5376)
 
     for plan in (small, narrow, medium_wide, large_wide, shape_free):
         assert isinstance(plan, LinearExecutionPlan)
         _assert_valid_nvidia_schedule(plan)
-        assert plan.matmul_kernel != "gluon_tma"
-        assert plan.matmul_specialize_m is False
-        assert plan.matmul_explicit_bias_fma is True
+        assert plan.gemm_kernel != "gluon_tma"
+        assert plan.gemm_specialize_m is False
+        assert plan.gemm_explicit_bias_fma is True
         for field_name in _PREPARATION_FIELDS:
             assert getattr(plan, field_name) == getattr(sm120_prep, field_name)
 
-    assert small.matmul_kernel == "triton"
-    assert narrow.matmul_kernel == "triton"
-    assert medium_wide.matmul_kernel == "gluon_async_copy"
-    assert large_wide.matmul_kernel == "gluon_async_copy"
-    assert shape_free.matmul_kernel == "gluon_async_copy"
-    assert shape_free.matmul_group_m > 0
-    assert small.matmul_block_m < medium_wide.matmul_block_m <= large_wide.matmul_block_m
+    assert small.gemm_kernel == "triton"
+    assert narrow.gemm_kernel == "triton"
+    assert medium_wide.gemm_kernel == "gluon_async_copy"
+    assert large_wide.gemm_kernel == "gluon_async_copy"
+    assert shape_free.gemm_kernel == "gluon_async_copy"
+    assert shape_free.gemm_group_m > 0
+    assert small.gemm_block_m < medium_wide.gemm_block_m <= large_wide.gemm_block_m
 
 
 def test_all_sm8x_architectures_share_the_same_schedule():
     shapes = [(None, None), (16, 1024), (256, 2048), (4096, 128), (32768, 16384)]
     for rows, out_features in shapes:
         plans = [
-            nvidia_policy.BACKEND.select_execution_plan(
+            nvidia_backend.BACKEND.select_execution_plan(
                 AcceleratorTarget("cuda", arch),
                 in_features=5376,
                 rows=rows,
@@ -274,12 +274,12 @@ def test_sm8x_layer_steps_through_at_most_three_tiles_as_rows_grow(out_features)
     target = AcceleratorTarget("cuda", "sm89")
     rows = [*range(1, 9000), *(2**power + d for power in range(14, 21) for d in (-1, 0, 1))]
     schedules = [
-        nvidia_policy.BACKEND.select_execution_plan(
+        nvidia_backend.BACKEND.select_execution_plan(
             target, in_features=2048, rows=row, out_features=out_features
         )
         for row in rows
     ]
-    block_m = [plan.matmul_block_m for plan in schedules]
+    block_m = [plan.gemm_block_m for plan in schedules]
     assert block_m == sorted(block_m)
     assert len(set(schedules)) <= 3
 
@@ -288,9 +288,9 @@ def test_sm8x_layer_steps_through_at_most_three_tiles_as_rows_grow(out_features)
 @pytest.mark.parametrize("in_features", [16, 512, 1_024, 2_048, 5_376, 14_336, 28_672, 49_408])
 def test_sm8x_preparation_depends_only_on_in_features(architecture, in_features):
     target = AcceleratorTarget("cuda", architecture)
-    sm120 = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=in_features)
+    sm120 = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=in_features)
     plans = [
-        nvidia_policy.BACKEND.select_execution_plan(
+        nvidia_backend.BACKEND.select_execution_plan(
             target, in_features=in_features, rows=rows, out_features=n
         )
         for rows, n in ((None, None), (1, 64), (256, 1024), (8192, 4096))
@@ -308,48 +308,49 @@ def test_sm8x_preparation_depends_only_on_in_features(architecture, in_features)
 
 @pytest.mark.parametrize("architecture", ["sm89", "sm120"])
 def test_one_warp_preparation_is_an_explicit_nvidia_option(architecture):
-    plan = nvidia_policy.BACKEND.select_execution_plan(
+    plan = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", architecture), in_features=512
     )
     assert (
-        nvidia_policy.validate_execution_plan(replace(plan, fused_num_warps=1)).fused_num_warps == 1
+        nvidia_backend.validate_execution_plan(replace(plan, fused_num_warps=1)).fused_num_warps
+        == 1
     )
     with pytest.raises(ValueError, match="must be 1, 2, 4, 8, or 16"):
-        nvidia_policy.validate_execution_plan(replace(plan, fused_num_warps=3))
+        nvidia_backend.validate_execution_plan(replace(plan, fused_num_warps=3))
 
 
 @pytest.mark.parametrize(
     "changes",
     [
-        {"matmul_block_k": 128},
-        {"matmul_block_n": 64},
-        {"matmul_num_warps": 4},
-        {"matmul_num_stages": 2},
+        {"gemm_block_k": 128},
+        {"gemm_block_n": 64},
+        {"gemm_num_warps": 4},
+        {"gemm_num_stages": 2},
     ],
 )
 def test_sm8x_plan_rejects_unsupported_kernel_tiles(changes):
     # The shape-free SM8x plan uses the Gluon async-copy kernel with fixed tile contracts.
-    plan = nvidia_policy.BACKEND.select_execution_plan(
+    plan = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm89"), in_features=512
     )
 
     with pytest.raises(ValueError, match="ConvRot async-copy"):
-        nvidia_policy.validate_execution_plan(replace(plan, **changes))
+        nvidia_backend.validate_execution_plan(replace(plan, **changes))
 
 
 @pytest.mark.parametrize("group_m", [-1, 1, 4, 32, True, False, 8.0, 16.0])
 def test_sm8x_plan_rejects_invalid_group_m(group_m):
-    plan = nvidia_policy.BACKEND.select_execution_plan(
+    plan = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm89"), in_features=512
     )
 
     with pytest.raises(ValueError, match="group_m"):
-        nvidia_policy.validate_execution_plan(replace(plan, matmul_group_m=group_m))
+        nvidia_backend.validate_execution_plan(replace(plan, gemm_group_m=group_m))
 
 
 def test_execution_plan_serializes_flat_tuning_fields() -> None:
-    plan = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
-    baseline = nvidia_policy.baseline_execution_plan(in_features=512)
+    plan = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=512)
+    baseline = nvidia_backend.baseline_execution_plan(in_features=512)
 
     for candidate in (plan, baseline):
         serialized = candidate.as_dict()
@@ -359,28 +360,28 @@ def test_execution_plan_serializes_flat_tuning_fields() -> None:
             if field_info.name in ("triton_specialize_m", "triton_explicit_bias_fma"):
                 continue
             assert serialized[field_info.name] == getattr(candidate, field_info.name)
-        assert serialized["matmul_kernel"] == candidate.matmul_kernel
-        assert serialized["matmul_group_m"] == candidate.matmul_group_m
-        assert serialized["matmul_specialize_m"] is candidate.matmul_specialize_m
-        assert serialized["matmul_explicit_bias_fma"] is candidate.matmul_explicit_bias_fma
-    assert plan.as_dict()["matmul_kernel"] == "gluon_tma"
-    assert baseline.as_dict()["matmul_kernel"] == "triton"
+        assert serialized["gemm_kernel"] == candidate.gemm_kernel
+        assert serialized["gemm_group_m"] == candidate.gemm_group_m
+        assert serialized["gemm_specialize_m"] is candidate.gemm_specialize_m
+        assert serialized["gemm_explicit_bias_fma"] is candidate.gemm_explicit_bias_fma
+    assert plan.as_dict()["gemm_kernel"] == "gluon_tma"
+    assert baseline.as_dict()["gemm_kernel"] == "triton"
 
 
 @pytest.mark.parametrize(
     "changes",
     [
-        {"matmul_block_m": 8},
-        {"matmul_block_m": 256},
-        {"matmul_block_n": 512},
-        {"matmul_block_n": 128.0},
-        {"matmul_block_k": 16},
-        {"matmul_num_warps": 16},
-        {"matmul_num_warps": True},
-        {"matmul_num_stages": 5},
+        {"gemm_block_m": 8},
+        {"gemm_block_m": 256},
+        {"gemm_block_n": 512},
+        {"gemm_block_n": 128.0},
+        {"gemm_block_k": 16},
+        {"gemm_num_warps": 16},
+        {"gemm_num_warps": True},
+        {"gemm_num_stages": 5},
     ],
 )
-def test_execution_plan_rejects_invalid_matmul_launch_choices(
+def test_execution_plan_rejects_invalid_gemm_launch_choices(
     changes: dict[str, int],
 ) -> None:
     plan = LinearExecutionPlan(
@@ -388,55 +389,55 @@ def test_execution_plan_rejects_invalid_matmul_launch_choices(
         fused_num_warps=4,
         rotation_num_warps=4,
         quantization_num_warps=8,
-        matmul_block_m=64,
-        matmul_block_n=128,
-        matmul_block_k=32,
+        gemm_block_m=64,
+        gemm_block_n=128,
+        gemm_block_k=32,
     )
 
     with pytest.raises(ValueError, match="ConvRot"):
-        nvidia_policy.validate_execution_plan(replace(plan, **changes))
+        nvidia_backend.validate_execution_plan(replace(plan, **changes))
 
 
 def test_execution_plan_rejects_invalid_fused_warp_count() -> None:
-    plan = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
+    plan = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=512)
 
     with pytest.raises(ValueError, match="ConvRot"):
-        nvidia_policy.validate_execution_plan(replace(plan, fused_num_warps=3))
+        nvidia_backend.validate_execution_plan(replace(plan, fused_num_warps=3))
 
 
 def test_kernel_selection_is_independent_of_tile_replacement() -> None:
-    baseline = nvidia_policy.baseline_execution_plan(in_features=512)
+    baseline = nvidia_backend.baseline_execution_plan(in_features=512)
     triton = replace(
         baseline,
-        matmul_block_m=128,
-        matmul_block_n=128,
-        matmul_block_k=64,
-        matmul_num_warps=4,
-        matmul_num_stages=3,
+        gemm_block_m=128,
+        gemm_block_n=128,
+        gemm_block_k=64,
+        gemm_num_warps=4,
+        gemm_num_stages=3,
     )
-    assert triton.matmul_kernel == "triton"
-    gluon = nvidia_policy.validate_execution_plan(replace(triton, matmul_kernel="gluon_async_copy"))
+    assert triton.gemm_kernel == "triton"
+    gluon = nvidia_backend.validate_execution_plan(replace(triton, gemm_kernel="gluon_async_copy"))
     assert (
-        nvidia_policy.validate_execution_plan(replace(gluon, matmul_num_stages=4)).matmul_kernel
+        nvidia_backend.validate_execution_plan(replace(gluon, gemm_num_stages=4)).gemm_kernel
         == "gluon_async_copy"
     )
     with pytest.raises(ValueError, match="async-copy GEMM requires"):
-        nvidia_policy.validate_execution_plan(replace(gluon, matmul_block_n=64))
+        nvidia_backend.validate_execution_plan(replace(gluon, gemm_block_n=64))
 
-    tma = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
+    tma = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=512)
     assert (
-        nvidia_policy.validate_execution_plan(replace(tma, matmul_group_m=8)).matmul_kernel
+        nvidia_backend.validate_execution_plan(replace(tma, gemm_group_m=8)).gemm_kernel
         == "gluon_tma"
     )
     for invalid in (
-        {"matmul_block_m": 256},
-        {"matmul_block_n": 128},
-        {"matmul_block_k": 128},
-        {"matmul_num_warps": 4},
-        {"matmul_num_stages": 4},
+        {"gemm_block_m": 256},
+        {"gemm_block_n": 128},
+        {"gemm_block_k": 128},
+        {"gemm_num_warps": 4},
+        {"gemm_num_stages": 4},
     ):
         with pytest.raises(ValueError, match="TMA GEMM requires"):
-            nvidia_policy.validate_execution_plan(replace(tma, **invalid))
+            nvidia_backend.validate_execution_plan(replace(tma, **invalid))
 
 
 @pytest.mark.parametrize("kernel", ["gluon_async_copy", "gluon_tma"])
@@ -446,61 +447,61 @@ def test_gluon_reports_effective_behavior_and_preserves_triton_options(
     kernel, specialize_m, explicit_bias_fma
 ) -> None:
     tile = (
-        {"matmul_block_n": 128, "matmul_block_k": 64, "matmul_num_warps": 4}
+        {"gemm_block_n": 128, "gemm_block_k": 64, "gemm_num_warps": 4}
         if kernel == "gluon_async_copy"
-        else {"matmul_block_k": 64}
+        else {"gemm_block_k": 64}
     )
     triton = replace(
-        nvidia_policy.baseline_execution_plan(in_features=512),
+        nvidia_backend.baseline_execution_plan(in_features=512),
         **tile,
         triton_specialize_m=specialize_m,
         triton_explicit_bias_fma=explicit_bias_fma,
     )
-    gluon = replace(triton, matmul_kernel=kernel)
+    gluon = replace(triton, gemm_kernel=kernel)
 
-    assert gluon.matmul_specialize_m is False
-    assert gluon.matmul_explicit_bias_fma is True
+    assert gluon.gemm_specialize_m is False
+    assert gluon.gemm_explicit_bias_fma is True
     assert gluon.as_dict() == triton.as_dict() | {
-        "matmul_kernel": kernel,
-        "matmul_specialize_m": False,
-        "matmul_explicit_bias_fma": True,
+        "gemm_kernel": kernel,
+        "gemm_specialize_m": False,
+        "gemm_explicit_bias_fma": True,
     }
-    assert replace(gluon, matmul_kernel="triton") == triton
-    fallback = nvidia_policy.grouped_triton_plan(gluon)
-    assert fallback.matmul_kernel == "triton"
-    assert fallback.matmul_specialize_m is False
-    assert fallback.matmul_explicit_bias_fma is True
+    assert replace(gluon, gemm_kernel="triton") == triton
+    fallback = nvidia_backend.grouped_triton_plan(gluon)
+    assert fallback.gemm_kernel == "triton"
+    assert fallback.gemm_specialize_m is False
+    assert fallback.gemm_explicit_bias_fma is True
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("architecture", [*_SM8X_ARCHITECTURES, "sm90", "sm120", "sm121"])
 @pytest.mark.parametrize("kernel", ["triton", "gluon_async_copy", "gluon_tma"])
 def test_supports_nvidia_epilogues_cover_16bit_schedules(dtype, architecture, kernel) -> None:
-    base = nvidia_policy.baseline_execution_plan(in_features=512)
+    base = nvidia_backend.baseline_execution_plan(in_features=512)
     if kernel == "gluon_async_copy":
         plan = replace(
             base,
-            matmul_kernel=kernel,
-            matmul_block_n=128,
-            matmul_block_k=64,
-            matmul_num_warps=4,
+            gemm_kernel=kernel,
+            gemm_block_n=128,
+            gemm_block_k=64,
+            gemm_num_warps=4,
         )
     elif kernel == "gluon_tma":
-        plan = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
+        plan = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=512)
     else:
         plan = base
     is_16bit = dtype in (torch.float16, torch.bfloat16)
     is_sm12x = architecture in ("sm120", "sm121")
     is_sm8x = architecture.startswith("sm8")
     target = AcceleratorTarget("cuda", architecture)
-    assert nvidia_policy.BACKEND.supports_residual_epilogue(target, plan, dtype) is (
+    assert nvidia_backend.BACKEND.supports_residual_epilogue(target, plan, dtype) is (
         is_16bit
         and (
             (is_sm12x and kernel in ("triton", "gluon_tma"))
             or (is_sm8x and kernel == "gluon_async_copy")
         )
     )
-    assert nvidia_policy.BACKEND.supports_swiglu_epilogue(target, plan, dtype) is (
+    assert nvidia_backend.BACKEND.supports_swiglu_epilogue(target, plan, dtype) is (
         is_16bit
         and (
             (is_sm12x and kernel in ("gluon_tma", "gluon_async_copy"))
@@ -511,10 +512,10 @@ def test_supports_nvidia_epilogues_cover_16bit_schedules(dtype, architecture, ke
 
 @pytest.mark.parametrize(
     "changes",
-    [{"matmul_kernel": "unknown"}, {"triton_specialize_m": 1}, {"triton_explicit_bias_fma": 0}],
+    [{"gemm_kernel": "unknown"}, {"triton_specialize_m": 1}, {"triton_explicit_bias_fma": 0}],
 )
 def test_execution_plan_rejects_invalid_implementation_options(changes) -> None:
-    plan = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
+    plan = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=512)
     with pytest.raises(ValueError, match="ConvRot"):
         replace(plan, **changes)
 
@@ -529,7 +530,7 @@ def test_execution_plan_rejects_invalid_implementation_options(changes) -> None:
 def test_execution_plan_rejects_invalid_split_launch_choices(
     changes: dict[str, int],
 ) -> None:
-    plan = nvidia_policy.BACKEND.select_execution_plan(_SM120, in_features=512)
+    plan = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=512)
 
     with pytest.raises(ValueError, match="ConvRot"):
-        nvidia_policy.validate_execution_plan(replace(plan, **changes))
+        nvidia_backend.validate_execution_plan(replace(plan, **changes))

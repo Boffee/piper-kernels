@@ -29,8 +29,8 @@ from piper_kernels.attention._piper import _backend as dense_attn_backend
 from piper_kernels.attention._piper import _quantized_dispatch as dense_quantized_dispatch
 from piper_kernels.attention._sparse_piper import _backend as sparse_attn_backend
 from piper_kernels.attention._sparse_piper._contracts import slice_force_blocks_for_heads
-from piper_kernels.ops._linear.convrot.int8 import _backend as int8_linear_backend
 from piper_kernels.ops._linear.convrot.int8 import _ops as int8_linear_ops
+from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_linear_backend
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 
 if TYPE_CHECKING:

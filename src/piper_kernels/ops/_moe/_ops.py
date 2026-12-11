@@ -19,7 +19,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import require_strided
-from piper_kernels.ops._linear.convrot.int8 import _backend as int8_backend
+from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend
 from piper_kernels.weights._convrot._rotation import validate_group_size
 from piper_kernels.weights._convrot.trellis.tensor import validate_bitstream_alignment
 from piper_kernels.weights._dispatch import is_slot_contiguous as _is_slot_contiguous

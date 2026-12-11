@@ -5,7 +5,7 @@ import torch
 from _accelerators import exact_gfx1201_available, exact_sm120_available, sm8x_available
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.ops._linear.convrot.int8._backend import require_linear_backend
+from piper_kernels.ops._linear.convrot.int8.dispatch import require_linear_backend
 
 
 @pytest.mark.gpu

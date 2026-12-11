@@ -7,7 +7,7 @@ import torch
 from piper_kernels._residual import ResidualAdd
 from piper_kernels.attention._fusion._output import ChunkProjector
 from piper_kernels.ops._linear import _bias
-from piper_kernels.ops._linear.convrot.int8._backend import LinearBackend
+from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
 from piper_kernels.weights._convrot.int8 import triton as convrot_int8_triton
 from piper_kernels.weights._convrot.int8._quantization import validate_storage
 

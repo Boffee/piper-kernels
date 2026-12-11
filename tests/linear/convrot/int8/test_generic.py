@@ -15,9 +15,9 @@ from _accelerators import (
 from _oracles import apply_activation, rotate_groups
 
 from piper_kernels.ops._linear.convrot.int8 import (
-    _backend,
     _generic,
     _ops,
+    dispatch,
     reference,
 )
 from piper_kernels.ops._linear.convrot.int8._generic import triton as generic_triton
@@ -43,7 +43,7 @@ def test_generic_update_selection_does_not_query_architecture(monkeypatch, devic
     forbid_device_probes(monkeypatch, "architecture queried")
     assert int8_updates._use_triton(value)
     if device != "cuda":
-        assert _backend.select_preparation_backend(value) is _generic
+        assert dispatch.select_preparation_backend(value) is _generic
 
 
 def test_generic_package_exports_preparation():

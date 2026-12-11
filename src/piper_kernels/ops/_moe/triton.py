@@ -21,7 +21,9 @@ from piper_kernels._triton.targets import (
     rdna4_int8_accumulator_seed,
 )
 from piper_kernels.ops._linear._splitk import device_sm_count
-from piper_kernels.ops._linear.convrot.int8 import _backend as int8_backend_mod
+from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend_mod
+from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
+from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
 from piper_kernels.weights.trellis._triton import decode_slots_int8_out
 
 from . import _int8_gemv_gluon, _int8_triton, _policy, _schedule, _unquantized_triton
@@ -41,8 +43,6 @@ from ._routing_triton import (
 from .contracts import _MoEOperands, _MoEWeightStorage
 
 if TYPE_CHECKING:
-    from piper_kernels.ops._linear.convrot.int8._backend import LinearBackend, LinearExecutionPlan
-
     from ._amd.policy import Rdna4MoeGluonW8A8Schedule
     from ._nvidia.policy import NvidiaMoeGluonW8A8Schedule
 

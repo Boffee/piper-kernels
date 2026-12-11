@@ -13,8 +13,10 @@ from triton.experimental.gluon.nvidia import hopper
 from piper_kernels._residual import ResidualAdd, ReusableUpdate
 from piper_kernels._residual import triton as residual_kernels
 from piper_kernels.ops._linear.convrot.int8 import (
-    _backend,
     _generic,
+)
+from piper_kernels.ops._linear.convrot.int8 import (
+    dispatch as int8_dispatch,
 )
 from piper_kernels.ops._linear.convrot.int8 import triton as linear_int8_triton
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
@@ -22,8 +24,8 @@ from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_bac
 from piper_kernels.weights._convrot import triton as rotation
 from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
 
-amd = _backend._amd_backend
-nvidia = _backend._nvidia_backend
+amd = int8_dispatch._amd_backend
+nvidia = int8_dispatch._nvidia_backend
 
 
 @pytest.fixture
@@ -166,11 +168,11 @@ def test_fused_int8_merge_restores_device_after_all_passes(launches, width, fail
 def test_prepared_paired_projection_owns_context_for_all_launches(launches, backend, fail):
     launches.backend = "hip" if backend is amd else "cuda"
     launches.fail = fail
-    launches.watch(linear_int8_triton, "int8_matmul_kernel")
+    launches.watch(linear_int8_triton, "int8_gemm_kernel")
     if backend is nvidia:
-        launches.watch(linear_int8_triton, "dynamic_m_int8_matmul_kernel")
+        launches.watch(linear_int8_triton, "dynamic_m_int8_gemm_kernel")
     else:
-        launches.watch(amd_backend_mod.launch, "_paired_int8_matmul_kernel")
+        launches.watch(amd_backend_mod.launch, "amd_paired_int8_gemm_kernel")
     with FakeTensorMode():
         value = torch.empty(129, 256, dtype=torch.int8, device="cuda:0")
         scale = torch.empty(129, device=value.device)
@@ -203,17 +205,17 @@ def test_prepared_paired_projection_owns_context_for_all_launches(launches, back
 def test_prepared_residual_projection_owns_context_for_all_launches(launches, backend, dtype, fail):
     launches.backend = "hip" if backend is amd else "cuda"
     launches.fail = fail
-    launches.watch(linear_int8_triton, "int8_matmul_kernel")
+    launches.watch(linear_int8_triton, "int8_gemm_kernel")
     launches.watch(residual_kernels, "_residual_add_kernel")
     if backend is nvidia:
-        launches.watch(linear_int8_triton, "dynamic_m_int8_matmul_kernel")
+        launches.watch(linear_int8_triton, "dynamic_m_int8_gemm_kernel")
         for name in (
-            "int8_residual_matmul_kernel",
-            "dynamic_m_int8_residual_matmul_kernel",
+            "int8_residual_gemm_kernel",
+            "dynamic_m_int8_residual_gemm_kernel",
         ):
             launches.watch(nvidia_backend_mod.launch, name)
     else:
-        launches.watch(amd_backend_mod.launch, "_amd_int8_residual_matmul_kernel")
+        launches.watch(amd_backend_mod.launch, "amd_int8_residual_gemm_kernel")
     with FakeTensorMode():
         value = torch.empty(129, 256, dtype=torch.int8, device="cuda:0")
         scale = torch.empty(129, device=value.device)
@@ -241,15 +243,15 @@ def test_prepared_residual_projection_owns_context_for_all_launches(launches, ba
             assert result.dtype == dtype
     if backend is amd:
         if dtype is torch.bfloat16:
-            assert launches.calls == ["_amd_int8_residual_matmul_kernel"]
+            assert launches.calls == ["amd_int8_residual_gemm_kernel"]
         else:
-            expected = ["int8_matmul_kernel"]
+            expected = ["int8_gemm_kernel"]
             if not fail:
                 expected.append("_residual_add_kernel")
             assert launches.calls == expected
     elif dtype is torch.bfloat16:
         assert len(launches.calls) == 1
-        assert launches.calls[0].endswith("int8_residual_matmul_kernel")
+        assert launches.calls[0].endswith("int8_residual_gemm_kernel")
     else:
         assert len(launches.calls) == (1 if fail else 2)
         if not fail:
@@ -270,8 +272,8 @@ def test_sm120_tma_projections_and_residual_own_device_context(launches, monkeyp
         return real_validate_block_shape(block_shape)
 
     monkeypatch.setattr(hopper, "validate_block_shape", record_descriptor_context)
-    launches.watch(nvidia_backend_mod.launch, "_int8_tma_matmul_kernel")
-    launches.watch(nvidia_backend_mod.launch, "_int8_tma_residual_matmul_kernel")
+    launches.watch(nvidia_backend_mod.launch, "int8_tma_gemm_kernel")
+    launches.watch(nvidia_backend_mod.launch, "int8_tma_residual_gemm_kernel")
     with FakeTensorMode():
         rows, k, n = 2304, 256, 1024
         value = torch.empty(rows, k, dtype=torch.int8, device="cuda:0")
@@ -295,7 +297,7 @@ def test_sm120_tma_projections_and_residual_own_device_context(launches, monkeyp
         with error_context:
             nvidia.linear_prepared_residual(value, scale, weight, weight_scale, None, residual)
     assert descriptor_contexts == [0, 0, 0, 0, 0]
-    assert launches.calls == ["_int8_tma_matmul_kernel", "_int8_tma_residual_matmul_kernel"]
+    assert launches.calls == ["int8_tma_gemm_kernel", "int8_tma_residual_gemm_kernel"]
     assert launches.current == 1
 
 

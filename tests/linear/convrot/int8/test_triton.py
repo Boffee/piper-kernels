@@ -12,16 +12,16 @@ from torch import nn
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import linear_projections
-from piper_kernels.ops._linear.convrot.int8 import _backend
+from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import triton as int8_kernels
-from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_policy
+from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.int8.reference import linear, linear_prepared
 from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot import triton as convrot_backend
 
 from ._legacy_matmul import legacy_matmul
 
-int8_nvidia = _backend.select_linear_backend_for_target(AcceleratorTarget("cuda", "sm120"))
+int8_nvidia = int8_dispatch.select_linear_backend_for_target(AcceleratorTarget("cuda", "sm120"))
 assert int8_nvidia is not None
 
 
@@ -199,7 +199,7 @@ def test_fused_rotation_quantization_matches_fp32_rotation_exactly(
         actual_qdata,
         actual_scale,
         256,
-        num_warps=nvidia_policy.BACKEND.select_execution_plan(
+        num_warps=nvidia_backend.BACKEND.select_execution_plan(
             AcceleratorTarget.from_device(activation.device), in_features=in_features
         ).fused_num_warps,
     )
@@ -248,7 +248,7 @@ def test_fused_swiglu_preparation_matches_materialized_path(
         256,
         activation_fn="swiglu",
         up_first=up_first,
-        num_warps=nvidia_policy.BACKEND.select_execution_plan(
+        num_warps=nvidia_backend.BACKEND.select_execution_plan(
             AcceleratorTarget.from_device(activation.device), in_features=in_features
         ).fused_num_warps,
     )
@@ -298,7 +298,7 @@ def test_fused_gelu_tanh_preparation_matches_materialized_path(
         actual_scale,
         256,
         activation_fn="gelu_tanh",
-        num_warps=nvidia_policy.BACKEND.select_execution_plan(
+        num_warps=nvidia_backend.BACKEND.select_execution_plan(
             AcceleratorTarget.from_device(raw_input.device), in_features=in_features
         ).fused_num_warps,
     )
@@ -319,8 +319,8 @@ def test_default_linear_execution_plan_accepts_explicit_target_for_meta_weight()
     plan = int8_nvidia.default_execution_plan(qdata, target=AcceleratorTarget("cuda", "sm120"))
 
     assert plan.fuse_rotation_quantization
-    assert plan.matmul_block_m == 128
-    assert plan.matmul_block_n == 256
+    assert plan.gemm_block_m == 128
+    assert plan.gemm_block_n == 256
 
 
 @pytest.mark.gpu
@@ -400,12 +400,12 @@ def test_injected_linear_execution_plan_matches_reference(activation_fn: str | N
     candidate = replace(
         production,
         fuse_rotation_quantization=False,
-        matmul_kernel="triton",
-        matmul_group_m=0,
-        matmul_block_m=16,
-        matmul_block_n=32,
-        matmul_block_k=64,
-        matmul_num_stages=2,
+        gemm_kernel="triton",
+        gemm_group_m=0,
+        gemm_block_m=16,
+        gemm_block_n=32,
+        gemm_block_k=64,
+        gemm_num_stages=2,
     )
 
     actual = int8_nvidia.run_linear(
@@ -627,11 +627,11 @@ def test_sm120_large_matmul_matches_reference(
 
     plan = int8_nvidia.default_execution_plan(qdata)
     assert (
-        plan.matmul_kernel,
-        plan.matmul_block_m,
-        plan.matmul_block_n,
-        plan.matmul_block_k,
-        plan.matmul_num_warps,
+        plan.gemm_kernel,
+        plan.gemm_block_m,
+        plan.gemm_block_n,
+        plan.gemm_block_k,
+        plan.gemm_num_warps,
     ) == ("gluon_tma", 128, 256, 64, 8)
 
     actual = int8_nvidia.run_linear(
@@ -694,7 +694,7 @@ def test_per_tile_tail_matches_split_with_bias_and_strided_output(rows, k, n, dt
             torch.rand(n, 1, device="cuda") * 0.01,
             torch.randn(n, device="cuda", dtype=torch.float16),
         )
-    plan = nvidia_policy.baseline_execution_plan(in_features=k)
+    plan = nvidia_backend.baseline_execution_plan(in_features=k)
     args = (value, row_scale, weight, scale, bias, dtype, plan)
     width = n * (2 if paired else 1)
     expected = torch.empty((1, rows, width), device="cuda", dtype=dtype)
@@ -743,8 +743,8 @@ def test_sm120_tma_gemm_matches_baseline_across_tails_dtypes_and_paired(
             if second_bias_dtype is None
             else torch.randn(n, device="cuda", dtype=second_bias_dtype),
         )
-    reference_plan = nvidia_policy.grouped_triton_plan(
-        nvidia_policy.baseline_execution_plan(in_features=k)
+    reference_plan = nvidia_backend.grouped_triton_plan(
+        nvidia_backend.baseline_execution_plan(in_features=k)
     )
     expected = int8_nvidia.execute_prepared_linear(
         value, row_scale, weight, scale, bias, dtype, reference_plan, second_projection=second
@@ -755,14 +755,14 @@ def test_sm120_tma_gemm_matches_baseline_across_tails_dtypes_and_paired(
         "launch_enter_hook",
         lambda metadata: launched.append(metadata.get()["name"]),
     )
-    tma_plan = nvidia_policy.BACKEND.select_execution_plan(
+    tma_plan = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm120"), in_features=k
     )
-    assert tma_plan.matmul_kernel == "gluon_tma"
+    assert tma_plan.gemm_kernel == "gluon_tma"
     width = n * (2 if paired else 1)
     group_ms = (0, 8, 16) if k == 208 and paired and bias_dtype is not None else (16,)
     for group_m in group_ms:
-        plan = replace(tma_plan, matmul_group_m=group_m)
+        plan = replace(tma_plan, gemm_group_m=group_m)
         storage = torch.full((rows, width + 16), 42, device="cuda", dtype=dtype)
         out = storage[:, :width]
         actual = int8_nvidia.execute_prepared_linear(
@@ -771,7 +771,7 @@ def test_sm120_tma_gemm_matches_baseline_across_tails_dtypes_and_paired(
         assert actual is out
         assert torch.equal(actual, expected)
         assert torch.all(storage[:, width:] == 42)
-    assert launched.count("_int8_tma_matmul_kernel") == len(group_ms)
+    assert launched.count("int8_tma_gemm_kernel") == len(group_ms)
 
 
 @pytest.mark.gpu
@@ -783,7 +783,7 @@ def test_sm120_tma_gemm_compiles_once_across_row_counts(monkeypatch):
     def record(metadata):
         nonlocal launches
         meta = metadata.get()
-        if meta["name"] == "_int8_tma_matmul_kernel":
+        if meta["name"] == "int8_tma_gemm_kernel":
             launches += 1
             functions.add(meta["function"])
 
@@ -798,7 +798,7 @@ def test_sm120_tma_gemm_compiles_once_across_row_counts(monkeypatch):
         plan = int8_nvidia.default_execution_plan(
             weight, target=AcceleratorTarget("cuda", "sm120"), rows=rows
         )
-        assert plan.matmul_kernel == "gluon_tma"
+        assert plan.gemm_kernel == "gluon_tma"
         int8_nvidia.execute_prepared_linear(
             value, row_scale, weight, scale, None, torch.bfloat16, plan
         )
@@ -837,9 +837,9 @@ def test_sm120_tma_gemm_falls_back_for_unaligned_operands(monkeypatch, case):
     plan = int8_nvidia.default_execution_plan(
         weight, target=AcceleratorTarget("cuda", "sm120"), rows=rows
     )
-    assert plan.matmul_kernel == "gluon_tma"
-    reference_plan = nvidia_policy.grouped_triton_plan(
-        nvidia_policy.baseline_execution_plan(in_features=k)
+    assert plan.gemm_kernel == "gluon_tma"
+    reference_plan = nvidia_backend.grouped_triton_plan(
+        nvidia_backend.baseline_execution_plan(in_features=k)
     )
     expected = int8_nvidia.execute_prepared_linear(
         value,
@@ -867,8 +867,8 @@ def test_sm120_tma_gemm_falls_back_for_unaligned_operands(monkeypatch, case):
         plan,
         second_projection=second,
     )
-    assert [name for name in launched if name == "_int8_tma_matmul_kernel"] == (
-        ["_int8_tma_matmul_kernel"] if case == "aligned" else []
+    assert [name for name in launched if name == "int8_tma_gemm_kernel"] == (
+        ["int8_tma_gemm_kernel"] if case == "aligned" else []
     )
     assert torch.equal(actual, expected)
 
@@ -889,7 +889,7 @@ def test_sm120_tma_gemm_supports_cuda_graph_capture_and_replay(monkeypatch):
     plan = int8_nvidia.default_execution_plan(
         weight, target=AcceleratorTarget("cuda", "sm120"), rows=rows
     )
-    assert plan.matmul_kernel == "gluon_tma"
+    assert plan.gemm_kernel == "gluon_tma"
     launched: list[str] = []
     monkeypatch.setattr(
         triton.knobs.runtime,
@@ -929,14 +929,14 @@ def test_sm120_tma_gemm_supports_cuda_graph_capture_and_replay(monkeypatch):
             out=out_paired,
             second_projection=second,
         )
-    assert launched.count("_int8_tma_matmul_kernel") == 4
+    assert launched.count("int8_tma_gemm_kernel") == 4
     out_plain.zero_()
     out_paired.zero_()
     value.random_(-127, 128)
     graph.replay()
     torch.cuda.synchronize()
-    reference_plan = nvidia_policy.grouped_triton_plan(
-        nvidia_policy.baseline_execution_plan(in_features=k)
+    reference_plan = nvidia_backend.grouped_triton_plan(
+        nvidia_backend.baseline_execution_plan(in_features=k)
     )
     expected_plain = int8_nvidia.execute_prepared_linear(
         value, row_scale, weight, scale, bias, torch.bfloat16, reference_plan
@@ -1006,13 +1006,13 @@ def test_sm8x_schedules_match_base_schedule_with_tails(rows, k, n, dtype, paired
             if second_bias_dtype is None
             else torch.randn(n, device="cuda", dtype=second_bias_dtype),
         )
-    base = nvidia_policy.baseline_execution_plan(in_features=k)
+    base = nvidia_backend.baseline_execution_plan(in_features=k)
     args = (value, row_scale, weight, scale, bias, dtype)
     expected = int8_nvidia.execute_prepared_linear(*args, base, second_projection=second)
     width = n * (2 if paired else 1)
     storage = torch.full((1, rows, width + 13), 42, device="cuda", dtype=dtype)
     out = storage[..., :width]
-    selected = nvidia_policy.BACKEND.select_execution_plan(
+    selected = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm89"), in_features=k, rows=rows, out_features=n
     )
     actual = int8_nvidia.execute_prepared_linear(*args, selected, out=out, second_projection=second)
@@ -1023,7 +1023,7 @@ def test_sm8x_schedules_match_base_schedule_with_tails(rows, k, n, dtype, paired
     # Small, medium, and large Triton tiles, then the 128- and 256-row Gluon tiles.
     classes = ((1, 64), (256, 1024), (8192, 128), (2048, 1024), (8192, 4096))
     for class_rows, class_n in classes:
-        plan = nvidia_policy.BACKEND.select_execution_plan(
+        plan = nvidia_backend.BACKEND.select_execution_plan(
             AcceleratorTarget("cuda", "sm89"),
             in_features=k,
             rows=class_rows,
@@ -1059,11 +1059,11 @@ def test_sm8x_layer_compiles_at_most_three_gemms_across_row_counts(monkeypatch, 
         int8_nvidia.execute_prepared_linear(
             value, row_scale, weight, scale, None, torch.bfloat16, plan
         )
-        tiles.add((plan.matmul_block_m, plan.matmul_block_n))
-    unsplit_compiled = len(launched.get("int8_matmul_kernel", ())) + len(
-        launched.get("_int8_matmul_kernel", ())
+        tiles.add((plan.gemm_block_m, plan.gemm_block_n))
+    unsplit_compiled = len(launched.get("int8_gemm_kernel", ())) + len(
+        launched.get("int8_async_copy_gemm_kernel", ())
     )
-    splitk_compiled = len(launched.get("int8_matmul_splitk_kernel", ()))
+    splitk_compiled = len(launched.get("int8_gemm_splitk_kernel", ()))
     reduce_compiled = len(launched.get("int8_splitk_reduce_kernel", ()))
     assert len(tiles) == 3
     assert unsplit_compiled <= 3
@@ -1090,15 +1090,15 @@ def test_sm8x_gluon_gemm_matches_base_schedule_with_any_grouping(n, group_m):
     scale = torch.rand(n, 1, device="cuda") * 0.01
     bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
     args = (value, row_scale, weight, scale, bias, torch.bfloat16)
-    base = nvidia_policy.baseline_execution_plan(in_features=k)
+    base = nvidia_backend.baseline_execution_plan(in_features=k)
     plan = replace(
         int8_nvidia.default_execution_plan(
             weight, target=AcceleratorTarget("cuda", "sm89"), rows=rows
         ),
-        matmul_group_m=group_m,
+        gemm_group_m=group_m,
     )
 
-    assert plan.matmul_kernel == "gluon_async_copy"
+    assert plan.gemm_kernel == "gluon_async_copy"
     actual = int8_nvidia.execute_prepared_linear(*args, plan)
     assert torch.equal(actual, int8_nvidia.execute_prepared_linear(*args, base))
 
@@ -1117,7 +1117,7 @@ def test_sm8x_gluon_gemm_falls_back_for_unaligned_operands(monkeypatch, offset, 
     scale = torch.rand(n, 1, device="cuda") * 0.01
     bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
     args = (value, row_scale, weight, scale, bias, torch.bfloat16)
-    base = nvidia_policy.baseline_execution_plan(in_features=k)
+    base = nvidia_backend.baseline_execution_plan(in_features=k)
     plan = int8_nvidia.default_execution_plan(
         weight, target=AcceleratorTarget("cuda", "sm89"), rows=rows
     )
@@ -1130,8 +1130,8 @@ def test_sm8x_gluon_gemm_falls_back_for_unaligned_operands(monkeypatch, offset, 
 
     actual = int8_nvidia.execute_prepared_linear(*args, plan)
 
-    assert plan.matmul_kernel == "gluon_async_copy"
-    assert ("_int8_matmul_kernel" in launched) is (offset == 0 and k % 16 == 0)
+    assert plan.gemm_kernel == "gluon_async_copy"
+    assert ("int8_async_copy_gemm_kernel" in launched) is (offset == 0 and k % 16 == 0)
     assert torch.equal(actual, int8_nvidia.execute_prepared_linear(*args, base))
 
 
@@ -1159,15 +1159,15 @@ def test_explicit_async_copy_plan_preserves_paired_fma_on_unaligned_operand(unal
         torch.rand(n, 1, device="cuda") * 0.01,
         torch.randn(n, device="cuda", dtype=torch.float16),
     )
-    base = nvidia_policy.baseline_execution_plan(in_features=k)
+    base = nvidia_backend.baseline_execution_plan(in_features=k)
     plan = replace(
         base,
-        matmul_kernel="gluon_async_copy",
-        matmul_block_m=128,
-        matmul_block_n=128,
-        matmul_block_k=64,
-        matmul_num_warps=4,
-        matmul_num_stages=3,
+        gemm_kernel="gluon_async_copy",
+        gemm_block_m=128,
+        gemm_block_n=128,
+        gemm_block_k=64,
+        gemm_num_warps=4,
+        gemm_num_stages=3,
     )
     args = (value, row_scale, weight, scale, bias, torch.float32)
     actual = int8_nvidia.execute_prepared_linear(*args, plan, second_projection=second)
@@ -1209,9 +1209,9 @@ def test_sm8x_async_copy_swiglu_matches_paired_reference(
         int8_nvidia.default_execution_plan(
             weights[0], target=AcceleratorTarget("cuda", "sm89"), rows=rows
         ),
-        matmul_group_m=group_m,
+        gemm_group_m=group_m,
     )
-    assert plan.matmul_kernel == "gluon_async_copy"
+    assert plan.gemm_kernel == "gluon_async_copy"
     target = AcceleratorTarget("cuda", "sm89")
     assert int8_nvidia.supports_prepared_swiglu(
         weights[0], weights[1], dtype, execution_plan=plan, target=target
@@ -1293,12 +1293,12 @@ def test_sm8x_async_copy_swiglu_dispatches_medium_large_and_auto_target(monkeypa
         s = [torch.rand(width, device="cuda") * 0.01 for _ in range(2)]
         second = (w[1], s[1], None)
         plan = int8_nvidia.default_execution_plan(w[0], target=target, rows=rows)
-        assert plan.matmul_kernel == "gluon_async_copy"
+        assert plan.gemm_kernel == "gluon_async_copy"
         launched.clear()
         actual = int8_nvidia.linear_prepared_swiglu(
             qdata, scale, w[0], s[0], None, second, dtype, execution_plan=plan, target=target
         )
-        assert "_int8_swiglu_matmul_kernel" in launched
+        assert "int8_async_copy_swiglu_gemm_kernel" in launched
         paired = int8_nvidia.execute_prepared_linear(
             qdata, scale, w[0], s[0], None, dtype, plan, second_projection=second, target=target
         )
@@ -1318,7 +1318,7 @@ def test_sm8x_async_copy_swiglu_dispatches_medium_large_and_auto_target(monkeypa
         auto_actual = int8_nvidia.linear_prepared_swiglu(
             qdata, scale, w[0], s[0], None, second, dtype, execution_plan=plan
         )
-        assert "_int8_swiglu_matmul_kernel" in launched
+        assert "int8_async_copy_swiglu_gemm_kernel" in launched
         torch.testing.assert_close(auto_actual, actual, rtol=0, atol=0)
 
 
@@ -1380,7 +1380,7 @@ def test_sm8x_async_copy_swiglu_falls_back_on_fp32_and_unaligned_operands(monkey
             execution_plan=plan,
             target=target,
         )
-        assert "_int8_swiglu_matmul_kernel" not in launched
+        assert "int8_async_copy_swiglu_gemm_kernel" not in launched
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     assert_fallback(qdata, weights[0], weights[1], torch.float32)
@@ -1425,7 +1425,7 @@ def test_sm8x_one_warp_preparation_stays_within_one_code(
     width = in_features * (2 if activation_fn == "swiglu" else 1)
     value = (torch.randn(rows, width, device="cuda") * 4).to(dtype)
     input_scale = torch.tensor(0.05, device="cuda") if static else None
-    base = nvidia_policy.BACKEND.select_execution_plan(
+    base = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm120"), in_features=in_features
     )
     expected_qdata, expected_scale = int8_nvidia.prepare_input_with_plan(

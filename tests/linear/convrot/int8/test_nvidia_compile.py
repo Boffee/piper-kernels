@@ -11,7 +11,7 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8 import triton as kernels
-from piper_kernels.ops._linear.convrot.int8._nvidia import backend as policy
+from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import kernels as nv_kernels
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
@@ -26,7 +26,7 @@ gluon_tma = nv_kernels
 @pytest.mark.parametrize("static", [False, True])
 def test_nvidia_preparation_compiles_without_a_device(architecture, static):
     target = AcceleratorTarget("cuda", f"sm{architecture}")
-    plan = policy.BACKEND.select_execution_plan(target, in_features=5376)
+    plan = nvidia_backend.BACKEND.select_execution_plan(target, in_features=5376)
     chunks = fused_preparation_chunks(5376)
     assert chunks is not None
     chunk_count, chunk_size = chunks
@@ -253,7 +253,7 @@ def test_nvidia_wide_k_preparation_sm80_and_sm121_smoke_compile():
 @pytest.mark.parametrize("architecture", [80, 89, 120])
 @pytest.mark.parametrize("aligned_nk", [False, True])
 def test_nvidia_paired_projection_compiles_to_matrix_instructions(architecture, aligned_nk):
-    plan = policy.BACKEND.select_execution_plan(
+    plan = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", f"sm{architecture}"), in_features=512
     )
     compiled = _compile_int8_matmul(
@@ -271,7 +271,7 @@ def test_nvidia_paired_projection_compiles_to_matrix_instructions(architecture, 
 
 @pytest.mark.parametrize("aligned_nk", [False, True])
 def test_sm120_baseline_triton_paired_projection_compiles_to_matrix_instructions(aligned_nk):
-    plan = policy.baseline_execution_plan(in_features=512)
+    plan = nvidia_backend.baseline_execution_plan(in_features=512)
     compiled = _compile_int8_matmul(
         plan,
         120,
@@ -297,7 +297,7 @@ _SM8X_SHARED_MEMORY_LIMIT = 99 * 1024
 def test_sm8x_schedules_compile_within_consumer_shared_memory(
     architecture, rows, out_features, aligned
 ):
-    plan = policy.BACKEND.select_execution_plan(
+    plan = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm89"),
         in_features=5376,
         rows=rows,
@@ -313,7 +313,7 @@ def test_sm8x_schedules_compile_within_consumer_shared_memory(
         # SM8x launches branch on ragged M per tile instead of specializing on it.
         aligned_m=False,
         aligned_nk=aligned,
-        group_m=plan.matmul_group_m,
+        group_m=plan.gemm_group_m,
     )
     assert "mma.sync" in compiled.asm["ptx"]
     assert compiled.metadata.shared <= _SM8X_SHARED_MEMORY_LIMIT
@@ -338,7 +338,7 @@ def _tma_matmul_source(
     group_m: int,
     divisible_stride: bool,
 ):
-    kernel = gluon_tma._int8_tma_matmul_kernel
+    kernel = gluon_tma.int8_tma_gemm_kernel
     signature = {
         "input_descriptor": _TMA_A_DESCRIPTOR,
         "weight_descriptor": _TMA_B_DESCRIPTOR,
@@ -430,7 +430,7 @@ def _tma_residual_source(
     stages: int,
     tail_refills: int,
 ):
-    kernel = gluon_tma._int8_tma_residual_matmul_kernel
+    kernel = gluon_tma.int8_tma_residual_gemm_kernel
     signature = {
         "input_descriptor": _TMA_A_DESCRIPTOR,
         "weight_descriptor": _TMA_B_DESCRIPTOR,
@@ -521,7 +521,7 @@ def _tma_swiglu_source(
     is_clamped: bool = False,
     has_affine: bool = False,
 ):
-    kernel = gluon_tma._int8_tma_swiglu_matmul_kernel
+    kernel = gluon_tma.int8_tma_swiglu_gemm_kernel
     signature = {
         "input_descriptor": _TMA_A_DESCRIPTOR,
         "weight_descriptor": _TMA_A_DESCRIPTOR,
@@ -648,7 +648,7 @@ def _async_copy_swiglu_source(  # noqa: PLR0913 - mirrors kernel constexpr test 
     warps_m: int = gluon.ASYNC_COPY_SWIGLU_WARPS_M,
     warps_n: int = gluon.ASYNC_COPY_WARPS_N,
 ):
-    kernel = gluon._int8_swiglu_matmul_kernel
+    kernel = gluon.int8_async_copy_swiglu_gemm_kernel
     signature = {
         "input_ptr": "*i8",
         "weight_ptr": "*i8",
@@ -813,57 +813,55 @@ def _compile_int8_matmul(
     }
     flags = {"has_bias": True, "paired": paired, "second_has_bias": paired}
     target = GPUTarget("cuda", architecture, 32)
-    if plan.matmul_kernel == "gluon_tma":
+    if plan.gemm_kernel == "gluon_tma":
         source = _tma_matmul_source(
             output=output,
             bias=biases[0],
             paired=paired,
-            stages=plan.matmul_num_stages,
+            stages=plan.gemm_num_stages,
             tail_refills=0,
-            group_m=plan.matmul_group_m,
+            group_m=plan.gemm_group_m,
             divisible_stride=aligned_nk,
         )
         # Keep biases[1] for mixed bias dtype coverage on second_bias_ptr.
         source.signature["second_bias_ptr"] = biases[1]
-        compiled = triton.compile(
-            source, target=target, options={"num_warps": plan.matmul_num_warps}
-        )
+        compiled = triton.compile(source, target=target, options={"num_warps": plan.gemm_num_warps})
         assert "cp.async.bulk.tensor" in compiled.asm["ptx"]
         return compiled
-    if plan.matmul_kernel == "gluon_async_copy":
+    if plan.gemm_kernel == "gluon_async_copy":
         # Runtime specialization marks 16-byte-aligned INT8 operands and K, which the
         # launcher requires before selecting the Gluon GEMM.
-        kernel = gluon._int8_matmul_kernel
+        kernel = gluon.int8_async_copy_gemm_kernel
         aligned = ("input_ptr", "weight_ptr", "second_weight_ptr", "k")
         source = GluonASTSource(
             kernel,
             signature,
             attrs={(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in aligned},
             constexprs={
-                "block_m": plan.matmul_block_m,
-                "block_n": plan.matmul_block_n,
-                "block_k": plan.matmul_block_k,
-                "stages": plan.matmul_num_stages,
-                "group_m": plan.matmul_group_m,
-                "warps_m": plan.matmul_block_m // 64,
-                "warps_n": plan.matmul_block_n // 64,
+                "block_m": plan.gemm_block_m,
+                "block_n": plan.gemm_block_n,
+                "block_k": plan.gemm_block_k,
+                "stages": plan.gemm_num_stages,
+                "group_m": plan.gemm_group_m,
+                "warps_m": plan.gemm_block_m // 64,
+                "warps_n": plan.gemm_block_n // 64,
                 "whole_k_tiles": aligned_nk,
                 **flags,
             },
         )
-        return triton.compile(source, target=target, options={"num_warps": plan.matmul_num_warps})
+        return triton.compile(source, target=target, options={"num_warps": plan.gemm_num_warps})
     source = ASTSource(
-        kernels.int8_matmul_kernel,
+        kernels.int8_gemm_kernel,
         signature,
         constexprs={
-            "block_m": plan.matmul_block_m,
-            "block_n": plan.matmul_block_n,
-            "block_k": plan.matmul_block_k,
+            "block_m": plan.gemm_block_m,
+            "block_n": plan.gemm_block_n,
+            "block_k": plan.gemm_block_k,
             "aligned_m": aligned_m,
             "aligned_nk": aligned_nk,
             "group_m": group_m,
-            "explicit_bias_fma": plan.matmul_explicit_bias_fma,
-            "per_tile_tail": bool(group_m) or not plan.matmul_specialize_m,
+            "explicit_bias_fma": plan.gemm_explicit_bias_fma,
+            "per_tile_tail": bool(group_m) or not plan.gemm_specialize_m,
             "accumulator_seed": 0,
             **flags,
         },
@@ -871,7 +869,7 @@ def _compile_int8_matmul(
     return triton.compile(
         source,
         target=target,
-        options={"num_warps": plan.matmul_num_warps, "num_stages": plan.matmul_num_stages},
+        options={"num_warps": plan.gemm_num_warps, "num_stages": plan.gemm_num_stages},
     )
 
 
@@ -906,28 +904,28 @@ def _compile_nvidia_splitk_kernels(
 ) -> dict[str, tuple[triton.compiler.CompiledKernel, int]]:
     target = GPUTarget("cuda", architecture, 32)
     accel_target = AcceleratorTarget.from_compiler_target(target)
-    plan = policy.BACKEND.select_execution_plan(
+    plan = nvidia_backend.BACKEND.select_execution_plan(
         accel_target, in_features=in_features, rows=rows, out_features=out_features
     )
-    if plan.matmul_kernel in ("gluon_async_copy", "gluon_tma"):
-        plan = policy.grouped_triton_plan(plan)
+    if plan.gemm_kernel in ("gluon_async_copy", "gluon_tma"):
+        plan = nvidia_backend.grouped_triton_plan(plan)
     split_k = kernels.select_int8_split_k(
         num_sms,
         rows=rows,
         out_features=out_features,
         in_features=in_features,
-        block_m=plan.matmul_block_m,
-        block_n=plan.matmul_block_n,
-        block_k=plan.matmul_block_k,
+        block_m=plan.gemm_block_m,
+        block_n=plan.gemm_block_n,
+        block_k=plan.gemm_block_k,
         paired=paired,
-        group_m=plan.matmul_group_m,
+        group_m=plan.gemm_group_m,
     )
     if split_k <= 1:
         return {}
     matmul_attrs, reduce_attrs = _splitk_attrs(out_features, in_features, paired=paired)
     matmul_compiled = compile_with_spill_stores(
         ASTSource(
-            kernels.int8_matmul_splitk_kernel,
+            kernels.int8_gemm_splitk_kernel,
             {
                 "input_ptr": "*i8",
                 "weight_ptr": "*i8",
@@ -940,19 +938,18 @@ def _compile_nvidia_splitk_kernels(
             },
             attrs=matmul_attrs,
             constexprs={
-                "block_m": plan.matmul_block_m,
-                "block_n": plan.matmul_block_n,
-                "block_k": plan.matmul_block_k,
+                "block_m": plan.gemm_block_m,
+                "block_n": plan.gemm_block_n,
+                "block_k": plan.gemm_block_k,
                 "paired": paired,
                 "aligned_nk": (
-                    out_features % plan.matmul_block_n == 0
-                    and in_features % plan.matmul_block_k == 0
+                    out_features % plan.gemm_block_n == 0 and in_features % plan.gemm_block_k == 0
                 ),
                 "accumulator_seed": 0,
             },
         ),
         target,
-        {"num_warps": plan.matmul_num_warps, "num_stages": plan.matmul_num_stages},
+        {"num_warps": plan.gemm_num_warps, "num_stages": plan.gemm_num_stages},
     )
     has_bias = bias_ty is not None
     second_has_bias = paired and second_bias_ty is not None
@@ -981,7 +978,7 @@ def _compile_nvidia_splitk_kernels(
                 "has_bias": has_bias,
                 "paired": paired,
                 "second_has_bias": second_has_bias,
-                "explicit_bias_fma": plan.matmul_explicit_bias_fma,
+                "explicit_bias_fma": plan.gemm_explicit_bias_fma,
             },
         ),
         target,
@@ -1147,7 +1144,7 @@ def test_async_copy_wide_128x128_swiglu_compiles_without_spills(architecture, ou
 def test_async_copy_residual_compiles_without_spills(
     architecture, block_m, block_n, stages, group_m, reusable
 ):
-    kernel = gluon._int8_residual_matmul_kernel
+    kernel = gluon.int8_async_copy_residual_gemm_kernel
     warps_m, warps_n = block_m // 64, block_n // 64
     signature = {
         "input_ptr": "*i8",
@@ -1203,7 +1200,7 @@ def test_async_copy_residual_compiles_without_spills(
 @pytest.mark.parametrize("k_masked", [False, True])
 def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_masked):
     target = GPUTarget("cuda", architecture, 32)
-    kernel = gemv._int8_dp4a_gemv_kernel
+    kernel = gemv.int8_dp4a_gemv_kernel
     sig = {
         "x_u32_ptr": "*u32",
         "w_u32_ptr": "*u32",
@@ -1245,7 +1242,7 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
     assert spills == 0
 
     if not paired:
-        m_kern = gemv._int8_dp4a_multi_gemv_kernel
+        m_kern = gemv.int8_dp4a_multi_gemv_kernel
         m_sig = {
             "x_u32_ptr": "*u32",
             "x_scale_ptr": "*fp32",
