@@ -18,7 +18,6 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels import linear, linear_projections, prepare_input
 from piper_kernels.collectives import (
     CollectiveMailbox,
     CollectiveTransport,
@@ -31,6 +30,7 @@ from piper_kernels.collectives import (
 )
 from piper_kernels.collectives import _triton as collective_triton
 from piper_kernels.collectives._reference import all_reduce_reference
+from piper_kernels.ops import linear, linear_projections, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
 from ._helpers import (
@@ -1332,7 +1332,7 @@ def test_cold_process_same_device_concurrent_launch() -> None:
     gpu_idx = SUPPORTED_GPUS[0]
     script = f"""
 import threading, torch
-from piper_kernels import prepare_input
+from piper_kernels.ops import prepare_input
 from piper_kernels.collectives import (
     CollectiveMailbox, all_gather, all_reduce, barrier, collective_mailbox_specs, reduce_scatter
 )

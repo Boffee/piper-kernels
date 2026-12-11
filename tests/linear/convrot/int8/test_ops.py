@@ -179,7 +179,7 @@ def test_eager_validated_linear_uses_shared_op(
         lambda metadata: launched.append(metadata.get()["name"]),
     )
 
-    (actual,) = linear_projections(value, [(weight, bias)], activation_fn=activation_fn)
+    (actual,) = linear_projections(value, [(weight, bias)], activation=activation_fn)
     expected = reference.linear(
         value, weight.qdata, weight.scale, group_size, bias, activation_fn=activation_fn
     )
@@ -194,7 +194,7 @@ def test_convrot_int8_linear_rejects_cpu(activation_fn):
     if activation_fn == "swiglu":
         value = torch.cat((value, value / 2), dim=-1)
     with pytest.raises(ValueError, match="require a supported CUDA or ROCm GPU"):
-        linear_projections(value, [(weight, bias)], activation_fn=activation_fn)
+        linear_projections(value, [(weight, bias)], activation=activation_fn)
 
 
 @pytest.mark.parametrize("device", ["cpu", "meta"])

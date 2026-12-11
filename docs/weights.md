@@ -76,8 +76,8 @@ activation scale. Numerical values are caller preconditions, not runtime scans;
 see the [validation contract](dev/writing-ops.md#validation-contract).
 
 For explicit activated linears, call `linear_projections` (or `prepare_input` +
-`linear`) from `piper_kernels` / `piper_kernels.ops`. Its
-`activation_fn="gelu_tanh"` applies tanh-approximate GELU; `"swiglu"` consumes
+`linear`) from `piper_kernels.ops`. Its
+`activation="gelu_tanh"` applies tanh-approximate GELU; `"swiglu"` consumes
 `[..., 2 * in_features]` ordered as `[gate | up]` by default (`up_first=False`)
 or `[up | gate]` when `up_first=True`, with optional FP32 parameters
 `gate_bound` (`gate = min(gate, gate_bound)`), `up_bound`
@@ -85,7 +85,7 @@ or `[up | gate]` when `up_first=True`, with optional FP32 parameters
 `1.0`), and `up_bias` (additive up offset, default `0.0`), evaluating
 `(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` (for example,
 `gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0` for GPT-OSS /
-MAGI-2 SwiGLU). Omitting `activation_fn` is ordinary linear. Fused preparation
+MAGI-2 SwiGLU). Omitting `activation` is ordinary linear. Fused preparation
 uses FP32 arithmetic and may choose neighboring INT8 codes compared with
 separately materialized low-precision activations.
 
@@ -116,12 +116,12 @@ renormalization and transposed weights raise `NotImplementedError`.
 
 ## Run a feed-forward network (FFN)
 
-`piper_kernels.ffn` (canonically `piper_kernels.ops.ffn`) runs a unified feed-forward network across dense floating-point
+`piper_kernels.ops.ffn` runs a unified feed-forward network across dense floating-point
 weights, `ConvRotInt8Tensor`, and `ConvRotTrellisTensor`, including mixed `gate_up`/`down`
 weight formats on plain local tensors (callers manage sharding and collectives outside
 `ffn`).
 
-For `activation_fn="swiglu"` (default), `gate_up_weight` is a single fused
+For `activation="swiglu"` (default), `gate_up_weight` is a single fused
 `[2 * I, H]` matrix ordered as `[gate | up]` when `up_first=False` (default) or
 `[up | gate]` when `up_first=True`. Optional SwiGLU parameters (`gate_bound`,
 `up_bound`, `gate_alpha`, `up_bias`, all `float | None = None`) clamp
@@ -129,11 +129,11 @@ For `activation_fn="swiglu"` (default), `gate_up_weight` is a single fused
 set and evaluate `(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` in FP32
 (defaults `gate_alpha=1.0`, `up_bias=0.0`; e.g. `gate_bound=7.0, up_bound=7.0,
 gate_alpha=1.702, up_bias=1.0` for GPT-OSS / MAGI-2). For
-`activation_fn="gelu_tanh"`, `gate_up_weight` has shape `[I, H]`.
+`activation="gelu_tanh"`, `gate_up_weight` has shape `[I, H]`.
 
 ```python
 import torch
-from piper_kernels import ffn
+from piper_kernels.ops import ffn
 from piper_kernels.weights import ConvRotInt8Tensor
 
 gate_up = ConvRotInt8Tensor.from_hp(
@@ -167,7 +167,7 @@ Plain dense `torch.Tensor` weights run standard PyTorch `F.linear` on CPU, GPU, 
 
 ## Run an unquantized or quantized MoE FFN
 
-`piper_kernels.ops.moe_ffn` (also re-exported as `piper_kernels.moe_ffn`) provides offload-first
+`piper_kernels.ops.moe_ffn` provides offload-first
 single-token (`M = 1`), small-batch, and prefill (`M > 1`) execution across 3-D stacked
 `[num_slots, out, in]` weights passed directly as `gate_up_weight` and `down_weight`:
 plain floating-point `torch.Tensor` (FP16/BF16/FP32), 3-D `ConvRotInt8Tensor`, or 3-D
@@ -255,7 +255,7 @@ with torch.inference_mode():
         down_weight,
         topk_ids,
         topk_weights,
-        activation_fn="swiglu",
+        activation="swiglu",
         up_first=False,
         expert_to_slot=expert_to_slot,  # negative or out-of-range slots skip cleanly on-device
         out=residual_out,
@@ -266,9 +266,9 @@ assert torch.isfinite(output).all()
 ```
 
 Set `up_first=True` when checkpoints pack `[up | gate]` halves instead of the default
-`[gate | up]` layout, pass `activation_fn="gelu_tanh"` for `tanh`-GELU experts without a paired gate
+`[gate | up]` layout, pass `activation="gelu_tanh"` for `tanh`-GELU experts without a paired gate
 projection, or pass optional `gate_bound`, `up_bound`, `gate_alpha` (default `1.0`), and `up_bias`
-(default `0.0`) with `activation_fn="swiglu"` across all MoE formats and `up_first` orders to
+(default `0.0`) with `activation="swiglu"` across all MoE formats and `up_first` orders to
 evaluate `(up + up_bias) * (gate * sigmoid(gate_alpha * gate))` after optional
 `gate = min(gate, gate_bound)` and `up = clamp(up, -up_bound, up_bound)` clamping (for example,
 `gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0` for GPT-OSS / MAGI-2; passing bounds
@@ -325,11 +325,10 @@ output). Results approximate floating-point convolution.
 
 For asymmetric or causal padding, spatial reflection borders, optional fused
 framewise GroupNorm + SiLU, or fused residual addition across dense floating-point
-or static-scale `ConvRotInt8Tensor` weights, call `piper_kernels.conv3d`
-(canonically `piper_kernels.ops.conv3d`) directly:
+or static-scale `ConvRotInt8Tensor` weights, call `piper_kernels.ops.conv3d` directly:
 
 ```python
-from piper_kernels import conv3d
+from piper_kernels.ops import conv3d
 
 # Causal 3x3x3 convolution with 2 zero-padded past frames and symmetric spatial reflection
 output = conv3d(
@@ -341,7 +340,7 @@ output = conv3d(
     norm_bias=norm_bias,
     norm_groups=32,
     norm_eps=1e-6,
-    activation_fn="silu",
+    activation="silu",
     residual=residual,
 )
 ```
@@ -353,7 +352,7 @@ Temporal borders always zero-pad; spatial borders use `spatial_padding_mode`
 `height`/`width`). `ConvRotInt8Tensor` execution retains FP32 input precision
 under autocast and returns FP16 on supported GPUs; dense `torch.Tensor` weights
 run standard PyTorch ops with autograd. Both `F.conv3d` and
-`piper_kernels.conv3d` work under `torch.compile` directly. See the
+`piper_kernels.ops.conv3d` work under `torch.compile` directly. See the
 [Conv3D implementation](../src/piper_kernels/ops/_conv3d/convrot/int8/triton.py).
 The sections below (updates, trellis, sharding) cover 2-D weights only.
 
@@ -363,13 +362,12 @@ All operators work with `torch.compile` directly without custom Inductor
 compiler options:
 
 - **Shared linear preparation & fused activations**: call
-  `piper_kernels.{prepare_input, linear, linear_projections}`
-  (canonically in `piper_kernels.ops`).
-- **Fused FFN & residual updates**: call `piper_kernels.ffn(..., residual=h, out=h)`.
+  `piper_kernels.ops.{prepare_input, linear, linear_projections}`.
+- **Fused FFN & residual updates**: call `piper_kernels.ops.ffn(..., residual=h, out=h)`.
 - **Fused attention & residual updates**: call
-  `piper_kernels.projected_attention(...)` (see
+  `piper_kernels.attention.projected_attention(...)` (see
   [projected attention](attention.md#projected-attention)).
-- **Fused Conv3D**: call `piper_kernels.conv3d(...)`.
+- **Fused Conv3D**: call `piper_kernels.ops.conv3d(...)`.
 
 Static INT8 weights bypass AOTAutograd's persistent disk cache (Inductor caching
 and graph reuse remain enabled). There is no hidden prepared-weight cache.
@@ -481,7 +479,7 @@ see [trellis format details](../src/piper_kernels/weights/trellis/README.md).
 
 When multiple sibling projections, dense FFNs, or routed MoE waves read the same activation
 (such as Q/K/V, gate/up, or router + shared expert + routed experts in an MoE block), use
-`prepare_input` (canonically in `piper_kernels.ops` and re-exported at top-level `piper_kernels`)
+`prepare_input` (exported from `piper_kernels.ops`)
 to rotate and quantize the activation once and reuse the resulting `PreparedActivation` across
 compatible weights:
 
@@ -505,16 +503,16 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
 
 - Supported targets for `prepare_input` are dense floating-point 2-D or 3-D `torch.Tensor`,
   2-D or 3-D `ConvRotInt8Tensor`, and 2-D or 3-D `ConvRotTrellisTensor`.
-- `prepare_input` (for 2-D linear weights) and `linear_projections` also accept `activation_fn`
+- `prepare_input` (for 2-D linear weights) and `linear_projections` also accept `activation`
   (`None`, `"gelu_tanh"`, or `"swiglu"`), `up_first: bool = False`, and optional SwiGLU parameters
   `gate_bound`, `up_bound`, `gate_alpha`, and `up_bias` (all `float | None = None`), fusing
   activation, rotation, and quantization into a single preparation pass where supported.
 - `prepare_input` (for both 2-D linear and 3-D stacked MoE weights) and `linear_projections` also
   accept optional fused pre-norm and in-place residual-add parameters (`residual`, `norm_weight`,
   `norm_eps`, `norm_weight_offset`, `norm_gate`, `norm_gate_type`), mutually exclusive with
-  `activation_fn`/`up_first` and `input_gate`, or optional ungated input gating (`input_gate`,
+  `activation`/`up_first` and `input_gate`, or optional ungated input gating (`input_gate`,
   `input_gate_type` in `{"sigmoid", "silu"}`, defaulting to `"sigmoid"`, mutually exclusive with
-  `norm_*` and `activation_fn`/`up_first`) as well as optional GPU collective parameters (`mailbox`,
+  `norm_*` and `activation`/`up_first`) as well as optional GPU collective parameters (`mailbox`,
   `collective_timeout_ns`) for single-node tensor parallelism (`prepare_input` also accepts
   `norm_out` to materialize the pre-rotation normalized hidden state for MoE routers or
   Hyper-Connections stream mixing while emitting the rotated INT8 snapshot for projections).
@@ -530,7 +528,7 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   `residual` is provided (inference-only), `residual` is updated in place to
   `(residual.float() + x.float()).to(residual.dtype)` (where `x` is the all-reduced tensor when
   `mailbox` is provided) before normalization and encoding, matching
-  `piper_kernels.rms_norm(..., residual=residual)` (`residual` and `norm_out` must have no internal
+  `piper_kernels.ops.rms_norm(..., residual=residual)` (`residual` and `norm_out` must have no internal
   element aliasing and must not overlap weights, biases, `norm_weight`, `norm_gate`, each other, or
   partially-overlapping views of `input`; an identical full alias with `input` is allowed). On
   supported GPUs, 2-D and 3-D `ConvRotInt8Tensor` and `ConvRotTrellisTensor` weights
@@ -548,10 +546,10 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   grouped 2-D `weight: [G, H]` and optional multi-stream `residual_scale` (`[..., G]`,
   `residual_scale_mode` in `{"identity", "hc_sigmoid"}`), `residual_aux`, and `residual_aux_gate`
   to fuse in-place stream residual combine + grouped RMSNorm in one kernel,
-  `piper_kernels.ops.hc_gate_mix(gate, x)` computes FP32-accumulated
-  `(sigmoid(gate) * x).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
+  `piper_kernels.ops.hc_gate_mix(gate, input)` computes FP32-accumulated
+  `(sigmoid(gate) * input).mean(dim=-2)` over `[..., G, H]` streams (accepting `[..., G, H]` or
   flattened `[..., G * H]` gates), and
-  `piper_kernels.ops.hc_prepare(x, down_weight, up_weight, *, down_bias=None, up_bias=None, inject_weight=None, inject_bias=None, activation="silu", residual=None, residual_scale=None, residual_scale_mode="identity", residual_aux=None, residual_aux_gate=None, norm_weight=None, norm_eps=None, norm_weight_offset=None)`
+  `piper_kernels.ops.hc_prepare(input, down_weight, up_weight, *, down_bias=None, up_bias=None, inject_weight=None, inject_bias=None, activation="silu", residual=None, residual_scale=None, residual_scale_mode="identity", residual_aux=None, residual_aux_gate=None, norm_weight=None, norm_eps=None, norm_weight_offset=None)`
   optionally fuses the same in-place stream `residual` combine (`residual_scale`,
   `residual_scale_mode` in `{"identity", "hc_sigmoid"}`, `residual_aux`, `residual_aux_gate`)
   and per-stream `RMSNorm` (`norm_weight` 1-D `[H]` or grouped 2-D `[G, H]`, `norm_eps`,
@@ -577,8 +575,8 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   weights prepare the exact same dynamic rotated INT8 `(int8, float32)` snapshot
   (`format="convrot_int8"`) as dynamic 2-D and 3-D `ConvRotInt8Tensor` weights with matching
   `group_size`. A single `prepare_input` call can be passed directly as `input` to `linear`,
-  `linear_projections`, `piper_kernels.ffn`, `piper_kernels.moe_ffn`, and
-  `piper_kernels.projected_attention` with bit-exact parity. Quantized
+  `linear_projections`, `piper_kernels.ops.ffn`, `piper_kernels.ops.moe_ffn`, and
+  `piper_kernels.attention.projected_attention` with bit-exact parity. Quantized
   input preparation and fused `norm_*` options raise `ValueError` on CPU without mutating
   `residual`.
 - `linear_projections` validates all sibling operands up front, deduplicates preparation
@@ -601,7 +599,8 @@ row_shard = shard_quantized_weight(int8_weight, dim=0, start=0, length=64)
 `dim=0` splits output rows at any nonempty interval (for zero-materialization Direct I/O row or
 column reads from disk, use `weight.row_slice_plan(...)` / `weight.col_slice_plan(...)` below).
 `dim=1` aligns both `start` and `length` to ConvRot groups and Trellis `block_size`.
-`ConvRotTrellisTensor` sharding requires materialized `row_offsets` (not `device="meta"`).
+Variable-row `ConvRotTrellisTensor` sharding requires materialized `row_offsets` (not
+`device="meta"`); uniform `ConvRotTrellisTensor` weights shard on `device="meta"` as well.
 Direct narrow/slice views are unsupported. Distributed sharding,
 collectives, and multi-device orchestration live outside `piper_kernels`.
 

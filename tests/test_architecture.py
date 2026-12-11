@@ -611,10 +611,10 @@ def test_strict_public_package_surface() -> None:
 
     for sym in root_mod.__all__:
         obj = getattr(root_mod, sym)
-        if not isinstance(obj, types.ModuleType):
-            assert id(obj) in domain_symbol_ids, (
-                f"Top-level piper_kernels.{sym} must also have a canonical domain export"
-            )
+        assert isinstance(obj, types.ModuleType), (
+            f"Top-level piper_kernels.__all__ must export domain namespaces only "
+            f"(found non-module {sym!r}); import symbols from their canonical domain."
+        )
 
 
 def test_registered_custom_ops_and_no_fx_passes() -> None:
@@ -1608,6 +1608,103 @@ def test_public_api_and_custom_op_schemas_match_snapshot() -> None:
             "  UPDATE_API_SNAPSHOT=1 uv run pytest tests/test_architecture.py\n\n"
             f"{diff}"
         )
+
+
+def _public_callables(pkg_name: str, sym: str, obj: object) -> list[tuple[str, object]]:
+    if inspect.isfunction(obj):
+        return [(f"{pkg_name}.{sym}", obj)]
+    if not inspect.isclass(obj):
+        return []
+    result: list[tuple[str, object]] = []
+    for attr_name, attr_val in obj.__dict__.items():
+        if attr_name.startswith("_") and attr_name not in ("__init__", "__new__"):
+            continue
+        if attr_name == "__new__" and issubclass(obj, tuple):
+            continue
+        fn = (
+            attr_val.__func__
+            if isinstance(attr_val, (classmethod, staticmethod))
+            else (attr_val.fget if isinstance(attr_val, property) else attr_val)
+        )
+        if callable(fn):
+            result.append((f"{pkg_name}.{sym}.{attr_name}", fn))
+    return result
+
+
+def _collect_public_exports_and_private_params() -> tuple[set[str], list[str]]:
+    exported: set[str] = set()
+    private_param_leaks: list[str] = []
+    for init_rel in sorted(_PUBLIC_PACKAGE_INITS):
+        pkg_name = ".".join(Path(init_rel).relative_to("src").parts[:-1])
+        mod = importlib.import_module(pkg_name)
+        for sym in mod.__all__:
+            exported.add(sym)
+            obj = getattr(mod, sym)
+            if isinstance(obj, types.ModuleType):
+                continue
+            for qname, fn in _public_callables(pkg_name, sym, obj):
+                try:
+                    sig = inspect.signature(fn)
+                except TypeError, ValueError:
+                    continue
+                private_param_leaks.extend(
+                    f"{qname}({pname})" for pname in sig.parameters if pname.startswith("_")
+                )
+    return exported, private_param_leaks
+
+
+def test_public_api_signatures_are_self_contained() -> None:
+    """Block private parameter/type leaks and unexported type aliases in public APIs."""
+    exported, private_param_leaks = _collect_public_exports_and_private_params()
+    assert not private_param_leaks, (
+        "Public API callables must not expose private '_'-prefixed parameters: "
+        f"{sorted(private_param_leaks)}"
+    )
+
+    py_snapshot = _render_public_api_snapshot().split("[custom_ops]", 1)[0]
+    std_types = {
+        "Any",
+        "Callable",
+        "ClassVar",
+        "False",
+        "Iterator",
+        "Literal",
+        "Mapping",
+        "Module",
+        "None",
+        "NoneType",
+        "Self",
+        "Sequence",
+        "SymInt",
+        "Tensor",
+        "True",
+        "Weight",
+    }
+    private_type_leaks: list[str] = []
+    unexported_type_refs: list[str] = []
+    for line in py_snapshot.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(("def ", "classmethod ", "property ", "field ", "type ")):
+            continue
+        cleaned = re.sub(r"'[^']*'|\"[^\"]*\"", "", stripped)
+        private_type_leaks.extend(
+            f"{tok} in {stripped}"
+            for tok in re.findall(r"\b_[A-Za-z][A-Za-z0-9_]*\b", cleaned)
+            if not (tok.startswith("__") and tok.endswith("__"))
+        )
+        unexported_type_refs.extend(
+            f"{tok} in {stripped}"
+            for tok in re.findall(r"\b[A-Z][A-Za-z0-9_]+\b", cleaned)
+            if tok not in exported and tok not in std_types and not tok.isupper()
+        )
+
+    assert not private_type_leaks, (
+        f"Public API snapshot leaks private '_'-prefixed names: {private_type_leaks}"
+    )
+    assert not unexported_type_refs, (
+        "Public API signatures reference unexported type names (export in __all__ or inline): "
+        f"{unexported_type_refs}"
+    )
 
 
 def test_no_new_internal_import_cycles() -> None:

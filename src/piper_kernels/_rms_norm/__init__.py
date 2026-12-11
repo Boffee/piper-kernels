@@ -458,7 +458,7 @@ def rms_norm_impl(  # noqa: PLR0913
 
 
 def rms_norm(  # noqa: PLR0913
-    x: torch.Tensor,
+    input: torch.Tensor,  # noqa: A002 - match torch.nn.functional.rms_norm
     weight: torch.Tensor | None = None,
     *,
     gate: torch.Tensor | None = None,
@@ -480,12 +480,12 @@ def rms_norm(  # noqa: PLR0913
     ``weight_offset=1.0``; defaults to ``0.0``), gated RMSNorm (``gate_type="silu"``
     or ``"sigmoid"``), and fused in-place residual addition (inference-only):
 
-    - Plain residual (``residual_scale=None``): ``residual`` has shape matching ``x``
+    - Plain residual (``residual_scale=None``): ``residual`` has shape matching ``input``
       and is updated in place to ``(residual + delta).to(residual.dtype)``, where
-      ``delta = x`` (or ``x + residual_aux`` / ``x + sigmoid(residual_aux_gate) *
+      ``delta = input`` (or ``input + residual_aux`` / ``input + sigmoid(residual_aux_gate) *
       residual_aux`` when ``residual_aux`` is provided).
     - Scaled multi-stream residual (``residual_scale`` of shape ``[..., num_groups]``):
-      ``residual`` has shape ``[..., num_groups, hidden_dim]``, ``x`` (and optional
+      ``residual`` has shape ``[..., num_groups, hidden_dim]``, ``input`` (and optional
       ``residual_aux``) has shape ``[..., hidden_dim]`` broadcast across streams, and
       ``residual`` is updated in place to ``(residual + scale * delta).to(residual.dtype)``
       where ``scale = residual_scale`` (``residual_scale_mode="identity"``) or
@@ -493,14 +493,14 @@ def rms_norm(  # noqa: PLR0913
 
     Callers supplying ``residual`` must ensure its elements do not internally alias
     and its storage is disjoint from read inputs and partially-overlapping views of
-    ``x`` (an identical full alias ``residual is x`` is allowed when
+    ``input`` (an identical full alias ``residual is input`` is allowed when
     ``residual_scale=None``); these aliasing preconditions are not scanned at runtime.
     Runs a single fused Triton kernel on supported GPUs (eager, CUDA Graph, and
     ``torch.compile``), with GPU PyTorch fallback for autograd (when ``residual=None``)
     and non-Triton layouts.
     """
     return rms_norm_impl(
-        x,
+        input,
         weight,
         gate=gate,
         gate_type=gate_type,

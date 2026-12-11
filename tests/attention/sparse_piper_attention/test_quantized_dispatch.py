@@ -5,7 +5,7 @@ import torch
 from _accelerators import sparse_piper_native_available
 from lib.sparse_piper import reference_value_storage
 
-from piper_kernels import SparsePiperAttention
+from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels.sparse_piper.layout import (
     QUERY_SCALE_ROWS,
     TILE_ROWS,

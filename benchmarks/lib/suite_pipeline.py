@@ -16,8 +16,8 @@ import torch
 from torch._inductor.custom_graph_pass import CustomInferenceAwareGraphPass
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels import SparsePiperAttention, piper_attention, projected_attention
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention import SparsePiperAttention, piper_attention, projected_attention
 from piper_kernels.attention._piper import _backend as dense_attention_backend
 
 from .cases import PipelineCase

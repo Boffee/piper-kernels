@@ -662,7 +662,7 @@ class LinearBackend:
         spec = ActivationSpec(activation_fn="swiglu") if activation is None else activation
         if not spec.is_gated:
             raise ValueError(
-                f"prepared INT8 SwiGLU requires activation_fn='swiglu', got {spec.activation_fn!r}"
+                f"prepared INT8 SwiGLU requires activation='swiglu', got {spec.activation_fn!r}"
             )
         leading_shape = input_qdata.shape[:-1]
         m = math.prod(leading_shape)

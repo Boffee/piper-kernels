@@ -13,7 +13,7 @@ from _accelerators import (
     sparse_piper_native_available,
 )
 
-from piper_kernels import (
+from piper_kernels.attention import (
     SparsePiperAttention,
     piper_attention,
     sparse_piper_coarse_residual,
@@ -303,7 +303,7 @@ def test_conv3d_group_norm_silu_compiles_with_dynamic_epsilon() -> None:
             norm_bias=norm_bias,
             norm_groups=4,
             norm_eps=epsilon,
-            activation_fn="silu",
+            activation="silu",
         )
 
     compiled = torch.compile(run, backend="eager", fullgraph=True, dynamic=True)
@@ -334,7 +334,7 @@ def test_conv3d_group_norm_silu_rejects_invalid_epsilon_eager_and_dynamic() -> N
             norm_bias=norm_bias,
             norm_groups=4,
             norm_eps=epsilon,
-            activation_fn="silu",
+            activation="silu",
         )
 
     _assert_rejects_invalid_positive_scalars(
@@ -359,7 +359,7 @@ def test_dense_conv3d_group_norm_silu_dynamic_epsilon_and_rejection() -> None:
             norm_bias=norm_bias,
             norm_groups=4,
             norm_eps=epsilon,
-            activation_fn="silu",
+            activation="silu",
         )
 
     compiled = torch.compile(run, backend="eager", fullgraph=True, dynamic=True)

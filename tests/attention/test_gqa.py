@@ -5,7 +5,7 @@ import torch
 from _compile_capture import TargetCapturePass
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels import SparsePiperAttention, piper_attention
+from piper_kernels.attention import SparsePiperAttention, piper_attention
 
 
 @pytest.fixture(params=[pytest.param("cuda", marks=pytest.mark.gpu)])

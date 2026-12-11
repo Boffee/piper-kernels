@@ -591,27 +591,27 @@ class TrellisKVPagePool:
         )
 
     @property
-    def num_pages(self) -> _SymInt:
+    def num_pages(self) -> int | torch.SymInt:
         """Number of KV pages addressed along dimension 0."""
         return self.key_bitstreams.shape[0]
 
     @property
-    def kv_heads(self) -> _SymInt:
+    def kv_heads(self) -> int | torch.SymInt:
         """Number of KV heads stored per page."""
         return self.key_bitstreams.shape[1]
 
     @property
-    def page_tokens(self) -> _SymInt:
+    def page_tokens(self) -> int | torch.SymInt:
         """Number of tokens stored per page (4, 16, 32, or 64)."""
         return self.key_bitstreams.shape[2]
 
     @property
-    def key_bpw(self) -> _SymInt:
+    def key_bpw(self) -> int | torch.SymInt:
         """Key Trellis quantization rate in bits per weight (2..6)."""
         return (self.key_bitstreams.shape[3] * 32) // self.head_dim
 
     @property
-    def value_bpw(self) -> _SymInt:
+    def value_bpw(self) -> int | torch.SymInt:
         """Value Trellis quantization rate in bits per weight (2..6)."""
         return (self.value_bitstreams.shape[3] * 32) // self.head_dim
 

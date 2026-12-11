@@ -13,7 +13,7 @@ from _accelerators import (
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels import SparsePiperAttention, projected_attention
+from piper_kernels.attention import SparsePiperAttention, projected_attention
 from piper_kernels.attention._sparse_piper.reference import (
     reference_exact_sparse_attention,
     reference_sparse_piper_attention,

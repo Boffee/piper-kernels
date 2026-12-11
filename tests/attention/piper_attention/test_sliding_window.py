@@ -7,8 +7,7 @@ import torch
 import triton
 from _accelerators import piper_attention_native_available
 
-from piper_kernels import piper_attention
-from piper_kernels.attention import merge_attention_lse
+from piper_kernels.attention import merge_attention_lse, piper_attention
 
 _REQUIRES_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 _REQUIRES_NATIVE_PIPER = pytest.mark.skipif(

@@ -15,8 +15,8 @@ from _accelerators import (
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels import piper_attention
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention import piper_attention
 from piper_kernels.attention._piper import (
     _backend,
     _validation,

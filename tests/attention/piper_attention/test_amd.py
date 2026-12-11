@@ -7,7 +7,7 @@ import torch
 from _accelerators import rdna4_available
 from _compile_capture import TargetCapturePass
 
-from piper_kernels import piper_attention
+from piper_kernels.attention import piper_attention
 from piper_kernels.attention._piper._amd import gluon as amd_gluon
 from piper_kernels.attention._piper.reference import reference_piper_attention
 

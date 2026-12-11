@@ -12,21 +12,51 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `[num_slots, out, row_bytes]` `bitstreams` including zero-copy outer-strided 1-DMA slabs) with
   O(1) `TrellisLayout.from_storage` rate derivation, zero-CPU-I/O `validate_cpu_slots` /
   `row_slice_plan` / `col_slice_plan` / `shard_quantized_weight`, automatic uniform export from
-  scalar `from_hp(..., code_bits=float)`, and zero GPU kernel or metadata schema changes.
+  scalar `from_hp(..., code_bits=float)`, and zero GPU kernel or metadata schema changes (#642).
 - `piper_kernels.attention`: added KV-only mode (`query=None`) to `prepare_attention_qkv`
   so MTP KV-only catchup and MTP prefill can run fused K-norm, partial split-half RoPE,
   and flat/paged K/V scatter (returning `None` or `k_out` when `return_k=True`) without
-  allocating a dummy `query` tensor (#607).
+  allocating a dummy `query` tensor (#607, #630).
+- Exported missing public typing aliases used in public signatures (`SparseRouting` in
+  `piper_kernels.attention`, `InputActivation` in `piper_kernels.ops`, and `ColSliceSlot` in
+  `piper_kernels.weights`), replaced private `_SymInt` return annotations on `TrellisKVPagePool`
+  properties with `int | torch.SymInt`, updated `VERSIONING.md` to cover all seven public
+  packages (adding `piper_kernels.cache`), and added an architecture guardrail enforcing
+  self-contained public signatures.
 
 ### Changed
 
+- **Breaking (`piper_kernels`):** top-level `piper_kernels.__all__` now exports only the five
+  canonical domain namespaces (`attention`, `cache`, `collectives`, `ops`, `weights`); removed
+  the 15 legacy top-level op re-exports (`SparsePiperAttention`, `piper_attention`,
+  `projected_attention`, `sparse_piper_coarse_residual`, `causal_conv1d`, `conv3d`, `ffn`,
+  `gated_delta_net`, `linear`, `linear_projections`, `moe_ffn`, `moe_router`, `prepare_input`,
+  `rms_norm`, `softplus_decay_gates`) so every symbol has one canonical domain import path.
+- **Breaking (`piper_kernels.ops`):** unified activation parameters and sentinels across all
+  operators and `torch.library` custom-op schemas:
+  - renamed `activation_fn` to `activation` on `conv3d`, `ffn`, `linear_projections`,
+    `moe_ffn`, `prepare_input`, and the corresponding `piper_kernels::*` schemas (clear any
+    persistent `TORCHINDUCTOR_CACHE_DIR` when upgrading across custom-op schema renames);
+  - replaced string `"none"` with `None` on `causal_conv1d`, `gated_delta_net`
+    (`conv_activation`), and `hc_prepare` (`Literal["silu"] | None`), removing the duplicate
+    `ConvActivation` and `HCActivation` aliases;
+  - standardized the primary tensor argument name from `x` to `input` across `causal_conv1d`,
+    `hc_gate_mix`, `hc_prepare`, `mhc_combine`, `mhc_prepare`, and `rms_norm`.
+- **Breaking (`piper_kernels.attention`):** changed `update_sparse_indexer_keys_`
+  `norm_weight_offset` default from `1.0` to `0.0` (matching every other RMSNorm operator; pass
+  `norm_weight_offset=1.0` explicitly for zero-centered `1 + weight` models), and standardized
+  `SparseIndexerKeyCache.empty(..., device=None)` to default to CPU (matching
+  `TrellisKVPagePool.empty` and `torch.empty`).
+- **Breaking (`piper_kernels.cache`, `piper_kernels.weights`):** hid internal `_`-prefixed
+  constructor parameters from `SlotCache.__init__` (construct via `SlotCache.empty()` or
+  `SlotCache.from_tensors()`) and `ConvRotTrellisTensor.__new__`.
 - **Breaking (`piper_kernels.ops`):** replaced `causal_conv1d`'s `pending_x` / `pending_len`
   deferred-replay arguments with full-prefix circular ring commits across `causal_conv1d`
   (GDN `dilation=1` and PLE `dilation=3`) and fused `gated_delta_net`: whenever
   `ring_size >= state_len + seq_len`, `commit=True` writes every token into disjoint free
   ring slots without overwriting prior history so speculative MTP callers commit any
   accepted prefix `0..V` via `conv_state_pos += n_acc` with zero pending conv buffers or
-  replay (#607).
+  replay (#607, #636).
 
 ### Performance
 
@@ -37,7 +67,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   NVIDIA encoder tiers — cutting 10-layer `bpw=4, D=256, H_kv=2, PT=64` RTX 5090 latency
   from `6.00 ms` to `0.73 ms` (`8.2x`) at `N=1`, `0.75 ms` (`8.0x`) at `N=2`, `1.33 ms`
   (`4.5x`) at `N=4`, `2.84 ms` (`2.1x`) at `N=16`, and `9.35 ms` (`1.21x`) at `N=64` with
-  bit-exact parity and zero spills across all 7 targets (#607).
+  bit-exact parity and zero spills across all 7 targets (#607, #633).
+- `piper_kernels.ops`: added a 1-pass / partial-compaction fast path and radix/4-way fallback
+  to `top_k_top_p_sample` and `speculative_verify` (#625, #626, #632).
+- `piper_kernels.cache`: fused `cache_plan_waves_` into a single-launch `O(K)` Triton kernel
+  (#629).
+- `piper_kernels.ops`: added multi-warp batched RDNA4 Trellis MoE decode kernels (#621) and
+  NVIDIA short-K unroll + tuple-simplified Trellis W8A8 MoE GEMV (#628).
+- Migrated `trellis_kv`, `trellis_linear`, and `convrot_int8` linear to the 4-role vendor layout
+  with declarative JSON tuning tables and autotuned SM89, SM120, and RDNA4 (`gfx1201`) schedules
+  with zero register spills (#641, #643, #648, #649, #653, #654, #655, #656, #657, #659).
 
 ## [0.10.0rc5] - 2026-12-09
 

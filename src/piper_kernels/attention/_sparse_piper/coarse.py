@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Literal
-
 import torch
 
 from piper_kernels._validation import validate_positive_finite_float
@@ -11,6 +9,7 @@ from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS as _B
 
 from ._contracts import (
     _ROUTING_NAME_BY_MODE,
+    SparseRouting,
     _disable_autocast,
     routing_mode_from_name,
     valid_block_rows,
@@ -308,7 +307,7 @@ def sparse_piper_coarse_residual(
     value: torch.Tensor,
     coarse_gate: torch.Tensor,
     *,
-    routing: Literal["mean", "minmax"],
+    routing: SparseRouting,
     coarse_key_blocks: int | None = None,
     coarse_scale: float,
     block_lengths: torch.Tensor | None = None,

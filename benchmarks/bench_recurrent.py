@@ -61,9 +61,9 @@ def _bench_conv1d(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
         ("GDN decode M=1", 1, 1, 8192, 4, 1, "silu", 0),
         ("GDN MTP verify K=4 (ring8)", 1, 4, 8192, 4, 1, "silu", 8),
         ("GDN prefill T=2048", 1, 2048, 8192, 4, 1, "silu", 0),
-        ("PLE decode M=1 (d=3)", 1, 1, 160, 4, 3, "none", 0),
-        ("PLE MTP verify K=4 (d=3, r16)", 1, 4, 160, 4, 3, "none", 16),
-        ("PLE prefill T=2048 (d=3)", 1, 2048, 160, 4, 3, "none", 0),
+        ("PLE decode M=1 (d=3)", 1, 1, 160, 4, 3, None, 0),
+        ("PLE MTP verify K=4 (d=3, r16)", 1, 4, 160, 4, 3, None, 16),
+        ("PLE prefill T=2048 (d=3)", 1, 2048, 160, 4, 3, None, 0),
     ]
     for label, batch, seq_len, channels, k, d, act, ring_size in cases:
         state_len = (k - 1) * d

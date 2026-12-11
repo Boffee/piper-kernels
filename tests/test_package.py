@@ -16,27 +16,33 @@ import piper_kernels.collectives
 import piper_kernels.ops
 import piper_kernels.weights
 import piper_kernels.weights.trellis
-from piper_kernels import (
+from piper_kernels.attention import (
+    SparseIndexerKeyCache,
     SparsePiperAttention,
+    merge_attention_lse,
+    piper_attention,
+    projected_attention,
+    sparse_piper_coarse_residual,
+)
+from piper_kernels.cache import SlotCache
+from piper_kernels.ops import (
     causal_conv1d,
     conv3d,
     ffn,
     gated_delta_net,
+    hc_prepare,
     linear,
     linear_projections,
     moe_ffn,
     moe_router,
-    piper_attention,
     prepare_input,
-    projected_attention,
     rms_norm,
     softplus_decay_gates,
-    sparse_piper_coarse_residual,
 )
-from piper_kernels.attention import merge_attention_lse
 from piper_kernels.weights import (
     SUPPORTED_GROUP_SIZES,
     ColSlicePlan,
+    ColSliceSlot,
     ConvRotInt8Tensor,
     ConvRotTrellisTensor,
     GatherSlotSpan,
@@ -52,25 +58,10 @@ from piper_kernels.weights import (
 def test_public_package_exports_and_canonical_identities() -> None:
     assert piper_kernels.__name__ == "piper_kernels"
     assert piper_kernels.__all__ == [
-        "SparsePiperAttention",
         "attention",
         "cache",
-        "causal_conv1d",
         "collectives",
-        "conv3d",
-        "ffn",
-        "gated_delta_net",
-        "linear",
-        "linear_projections",
-        "moe_ffn",
-        "moe_router",
         "ops",
-        "piper_attention",
-        "prepare_input",
-        "projected_attention",
-        "rms_norm",
-        "softplus_decay_gates",
-        "sparse_piper_coarse_residual",
         "weights",
     ]
 
@@ -78,6 +69,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "ProjectedAttentionBackend",
         "SparseIndexerKeyCache",
         "SparsePiperAttention",
+        "SparseRouting",
         "TrellisKVPagePool",
         "freeze_trellis_kv_pages_",
         "merge_attention_lse",
@@ -91,8 +83,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "update_sparse_indexer_keys_",
     ]
     assert piper_kernels.ops.__all__ == [
-        "ConvActivation",
-        "HCActivation",
+        "InputActivation",
         "LinearProjectionSpec",
         "MoERouterScoring",
         "NormGateType",
@@ -121,6 +112,7 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "SUPPORTED_GROUP_SIZES",
         "SUPPORTED_WEIGHT_FORMATS",
         "ColSlicePlan",
+        "ColSliceSlot",
         "ConvRotInt8Tensor",
         "ConvRotTrellisTensor",
         "GatherSlotSpan",
@@ -170,15 +162,15 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "slot_cache_storage_specs",
     ]
 
-    # Top-level headline ops are exact re-exports from their canonical domain module.
+    # Operators live exclusively in their canonical domain modules (no top-level re-exports).
     for name, obj in (
         ("SparsePiperAttention", SparsePiperAttention),
         ("piper_attention", piper_attention),
         ("projected_attention", projected_attention),
         ("sparse_piper_coarse_residual", sparse_piper_coarse_residual),
     ):
-        assert getattr(piper_kernels, name) is obj
         assert getattr(piper_kernels.attention, name) is obj
+        assert not hasattr(piper_kernels, name)
 
     for name, obj in (
         ("causal_conv1d", causal_conv1d),
@@ -193,11 +185,12 @@ def test_public_package_exports_and_canonical_identities() -> None:
         ("rms_norm", rms_norm),
         ("softplus_decay_gates", softplus_decay_gates),
     ):
-        assert getattr(piper_kernels, name) is obj
         assert getattr(piper_kernels.ops, name) is obj
+        assert not hasattr(piper_kernels, name)
 
     for name, obj in (
         ("ColSlicePlan", ColSlicePlan),
+        ("ColSliceSlot", ColSliceSlot),
         ("ConvRotInt8Tensor", ConvRotInt8Tensor),
         ("ConvRotTrellisTensor", ConvRotTrellisTensor),
         ("GatherSlotSpan", GatherSlotSpan),
@@ -282,6 +275,8 @@ def test_public_package_exports_and_canonical_identities() -> None:
     ):
         assert not hasattr(piper_kernels.attention, attr)
     for attr in (
+        "ConvActivation",
+        "HCActivation",
         "convrot_int8_linear",
         "convrot_trellis_linear",
         "linear_prepared",
@@ -289,6 +284,35 @@ def test_public_package_exports_and_canonical_identities() -> None:
         "PreparedInputFormat",
     ):
         assert not hasattr(piper_kernels.ops, attr)
+
+    with pytest.raises(TypeError, match=r"SlotCache\.empty"):
+        SlotCache()
+
+    default_idx_cache = SparseIndexerKeyCache.empty(1, 4, 64)
+    assert default_idx_cache.device == torch.device("cpu")
+
+    with pytest.raises(ValueError, match="'silu' or None"):
+        causal_conv1d(
+            torch.zeros(1, 4, 8),
+            torch.zeros(8, 3),
+            activation="none",  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="'silu' or None"):
+        hc_prepare(
+            torch.zeros(1, 2, 8),
+            torch.zeros(4, 16),
+            torch.zeros(16, 4),
+            activation="none",  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="'silu' or None"):
+        gated_delta_net(
+            torch.zeros(1, 1, 1, 8),
+            torch.zeros(1, 1, 1, 8),
+            torch.zeros(1, 1, 1, 8),
+            None,
+            torch.zeros(1, 1, 1),
+            conv_activation="none",  # type: ignore[arg-type]
+        )
 
 
 def test_import_avoids_cuda_probes_is_torchao_free_and_rejects_cpu_compute() -> None:
@@ -320,6 +344,7 @@ def test_import_avoids_cuda_probes_is_torchao_free_and_rejects_cpu_compute() -> 
     torch.cuda.get_device_properties = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
 
     import piper_kernels
+    from piper_kernels.ops import prepare_input
     from piper_kernels.weights import ConvRotInt8Tensor
 
     weight = ConvRotInt8Tensor.from_quantized(
@@ -332,7 +357,7 @@ def test_import_avoids_cuda_probes_is_torchao_free_and_rejects_cpu_compute() -> 
     scale_before = weight.scale.clone()
     for call in (
         lambda: F.linear(torch.ones(2, 32), weight),
-        lambda: piper_kernels.prepare_input(torch.ones(2, 32), weight),
+        lambda: prepare_input(torch.ones(2, 32), weight),
         lambda: weight.add_(torch.ones(7, 32)),
         lambda: weight.addmm_(torch.ones(7, 2), torch.ones(2, 32)),
     ):

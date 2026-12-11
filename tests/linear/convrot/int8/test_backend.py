@@ -801,7 +801,7 @@ def test_validated_operations_launch_gpu_kernels(operation):
         if operation == "linear":
             activation = torch.randn(3, 128, device="cuda", dtype=torch.bfloat16)
             bias = torch.randn(32, device="cuda", dtype=torch.bfloat16)
-            (output,) = linear_projections(activation, [(weight, bias)], activation_fn="swiglu")
+            (output,) = linear_projections(activation, [(weight, bias)], activation="swiglu")
             assert output.shape == (3, 32)
             assert output.isfinite().all()
         elif operation == "add_":

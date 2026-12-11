@@ -6,7 +6,7 @@ import pytest
 import torch
 from _accelerators import rdna4_available
 
-from piper_kernels import piper_attention
+from piper_kernels.attention import piper_attention
 from piper_kernels.weights import ConvRotInt8Tensor
 
 from .test_query import _launch_query_projection

@@ -495,12 +495,13 @@ def _build_tier_table(
     return torch.tensor([h_lo, h_hi, r_lo, r_hi], dtype=torch.int32, device=device)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class SlotCache:
     """Caller-owned pinned-host <-> device slot cache handle.
 
-    Callers rely on ``item_to_slot`` (and ``item_to_host`` in ``exclusive`` mode) as the
-    stable seam; remaining directory state is opaque and managed by ``piper_kernels.cache``.
+    Construct via :meth:`empty` or :meth:`from_tensors`. Callers rely on
+    ``item_to_slot`` (and ``item_to_host`` in ``exclusive`` mode) as the stable seam;
+    remaining directory state is opaque and managed by ``piper_kernels.cache``.
     """
 
     slabs: tuple[TieredSlab, ...]
@@ -520,6 +521,51 @@ class SlotCache:
     tier_resident_counts: tuple[int, ...] = ()
     tier_host_counts: tuple[int, ...] = ()
     _tier_table: torch.Tensor | None = None
+
+    def __init__(self) -> None:
+        raise TypeError("Construct SlotCache via SlotCache.empty() or SlotCache.from_tensors()")
+
+    @classmethod
+    def _create(  # noqa: PLR0913 - internal frozen-slot constructor mirroring dataclass fields
+        cls,
+        *,
+        slabs: tuple[TieredSlab, ...],
+        num_items: int,
+        num_resident: int,
+        num_scratch: int,
+        num_host_slots: int,
+        mode: CacheMode,
+        policy: CachePolicy,
+        slot_base: int,
+        item_to_slot: torch.Tensor,
+        item_to_host: torch.Tensor,
+        slot_to_item: torch.Tensor,
+        scratch_items: torch.Tensor,
+        step: torch.Tensor,
+        policy_tensors: tuple[torch.Tensor, ...],
+        tier_resident_counts: tuple[int, ...] = (),
+        tier_host_counts: tuple[int, ...] = (),
+        tier_table: torch.Tensor | None = None,
+    ) -> SlotCache:
+        inst = object.__new__(cls)
+        object.__setattr__(inst, "slabs", slabs)
+        object.__setattr__(inst, "num_items", num_items)
+        object.__setattr__(inst, "num_resident", num_resident)
+        object.__setattr__(inst, "num_scratch", num_scratch)
+        object.__setattr__(inst, "num_host_slots", num_host_slots)
+        object.__setattr__(inst, "mode", mode)
+        object.__setattr__(inst, "policy", policy)
+        object.__setattr__(inst, "slot_base", slot_base)
+        object.__setattr__(inst, "item_to_slot", item_to_slot)
+        object.__setattr__(inst, "item_to_host", item_to_host)
+        object.__setattr__(inst, "_slot_to_item", slot_to_item)
+        object.__setattr__(inst, "_scratch_items", scratch_items)
+        object.__setattr__(inst, "_step", step)
+        object.__setattr__(inst, "_policy_tensors", policy_tensors)
+        object.__setattr__(inst, "tier_resident_counts", tier_resident_counts)
+        object.__setattr__(inst, "tier_host_counts", tier_host_counts)
+        object.__setattr__(inst, "_tier_table", tier_table)
+        return inst
 
     @property
     def device(self) -> torch.device:
@@ -659,7 +705,7 @@ class SlotCache:
             device=device,
             force=any(s.tier_slot_bytes is not None for s in slab_tuple),
         )
-        return cls(
+        return cls._create(
             slabs=slab_tuple,
             num_items=specs.num_items,
             num_resident=specs.num_resident,
@@ -670,13 +716,13 @@ class SlotCache:
             slot_base=resolved_base,
             item_to_slot=tensors["item_to_slot"],
             item_to_host=tensors["item_to_host"],
-            _slot_to_item=tensors["slot_to_item"],
-            _scratch_items=tensors["scratch_items"],
-            _step=tensors["step"],
-            _policy_tensors=policy_tensors,
+            slot_to_item=tensors["slot_to_item"],
+            scratch_items=tensors["scratch_items"],
+            step=tensors["step"],
+            policy_tensors=policy_tensors,
             tier_resident_counts=res_counts,
             tier_host_counts=host_counts,
-            _tier_table=tier_table,
+            tier_table=tier_table,
         )
 
     @classmethod

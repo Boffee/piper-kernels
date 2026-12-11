@@ -5,7 +5,7 @@ import torch
 from _accelerators import mock_cuda_target, uint8_int8_mma_available
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels import piper_attention
+from piper_kernels.attention import piper_attention
 from piper_kernels.attention._piper import _quantization as piper_quantization
 from piper_kernels.attention._piper._nvidia import gluon_async_copy as piper_attention_backend
 

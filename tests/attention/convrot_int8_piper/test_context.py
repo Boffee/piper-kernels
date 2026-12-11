@@ -5,8 +5,8 @@ import torch
 from _accelerators import forbid_device_probes
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels import piper_attention
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention import piper_attention
 from piper_kernels.attention._convrot_int8_piper import (
     key,
     output,

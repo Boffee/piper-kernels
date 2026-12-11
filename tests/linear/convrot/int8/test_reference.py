@@ -172,7 +172,7 @@ def test_cpu_public_linear_rejects_non_bool_up_first() -> None:
         linear_projections(
             activation,
             [weight],
-            activation_fn="swiglu",
+            activation="swiglu",
             up_first=1,  # type: ignore[arg-type]
         )
 
@@ -231,7 +231,7 @@ def test_public_linear_supports_keyword_arguments() -> None:
     (actual,) = linear_projections(
         input_tensor,
         [(weight, bias)],
-        activation_fn="swiglu",
+        activation="swiglu",
     )
 
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
@@ -247,7 +247,7 @@ def test_public_linear_propagates_meta_metadata() -> None:
     activation = torch.empty(2, 7, 64, dtype=torch.bfloat16, device="meta")
     bias = torch.empty(11, dtype=torch.bfloat16, device="meta")
 
-    (result,) = linear_projections(activation, [(weight, bias)], activation_fn="swiglu")
+    (result,) = linear_projections(activation, [(weight, bias)], activation="swiglu")
 
     assert result.shape == (2, 7, 11)
     assert result.dtype is torch.bfloat16
@@ -263,7 +263,7 @@ def test_public_linear_supports_fake_tensors() -> None:
             logical_dtype=torch.float32,
         )
         activation = torch.empty(2, 7, 64, device="cuda")
-        (result,) = linear_projections(activation, [weight], activation_fn="swiglu")
+        (result,) = linear_projections(activation, [weight], activation="swiglu")
 
     assert isinstance(result, FakeTensor)
     assert result.shape == (2, 7, 11)
@@ -290,7 +290,7 @@ def test_meta_linear_and_input_activation_run_under_torch_compile() -> None:
         (fused,) = linear_projections(
             value,
             [(convrot_weight, linear_bias)],
-            activation_fn="swiglu",
+            activation="swiglu",
         )
         return regular, fused
 
@@ -322,7 +322,7 @@ def test_public_linear_runs_under_torch_compile(activation_fn: str) -> None:
         return linear_projections(
             value,
             [(convrot_weight, linear_bias)],
-            activation_fn=activation_fn,  # type: ignore[arg-type]
+            activation=activation_fn,  # type: ignore[arg-type]
         )[0]
 
     expected = apply_activation(activation, weight, bias)
@@ -342,7 +342,7 @@ def test_public_linear_rejects_unknown_activation() -> None:
         linear_projections(
             torch.randn(7, 64),
             [weight],
-            activation_fn="gelu",  # type: ignore[arg-type]
+            activation="gelu",  # type: ignore[arg-type]
         )
 
 
@@ -367,7 +367,7 @@ def test_public_linear_rejects_wrong_raw_width(activation: torch.Tensor) -> None
     weight = ConvRotInt8Tensor.from_hp(torch.randn(11, 32), group_size=16)
 
     with pytest.raises(ValueError, match=r"(features, expected 64|non-scalar)"):
-        linear_projections(activation, [weight], activation_fn="swiglu")
+        linear_projections(activation, [weight], activation="swiglu")
 
 
 def test_dynamic_quantize_rows_handles_underflowing_float16_scale() -> None:
@@ -411,7 +411,7 @@ def test_parameterized_swiglu_reference_semantics_and_validation() -> None:
             (actual,) = linear_projections(
                 packed,
                 [eye],
-                activation_fn="swiglu",
+                activation="swiglu",
                 up_first=up_first,
                 gate_bound=g_bound,
                 up_bound=u_bound,
@@ -425,26 +425,26 @@ def test_parameterized_swiglu_reference_semantics_and_validation() -> None:
 
     # 2) Validation rules for bounds, gate_alpha, up_bias, and unsupported activation names.
     with pytest.raises(ValueError, match="unsupported input activation"):
-        linear_projections(packed_gate_first, [eye], activation_fn="swiglu_clamped")  # type: ignore[arg-type]
+        linear_projections(packed_gate_first, [eye], activation="swiglu_clamped")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="does not accept gate_bound or up_bound"):
-        linear_projections(gate.unsqueeze(0), [eye], activation_fn="gelu_tanh", gate_bound=7.0)
+        linear_projections(gate.unsqueeze(0), [eye], activation="gelu_tanh", gate_bound=7.0)
     with pytest.raises(ValueError, match="does not accept gate_bound or up_bound"):
-        linear_projections(gate.unsqueeze(0), [eye], activation_fn=None, up_bound=7.0)
+        linear_projections(gate.unsqueeze(0), [eye], activation=None, up_bound=7.0)
     with pytest.raises(ValueError, match="does not accept gate_alpha"):
-        linear_projections(gate.unsqueeze(0), [eye], activation_fn="gelu_tanh", gate_alpha=1.702)
+        linear_projections(gate.unsqueeze(0), [eye], activation="gelu_tanh", gate_alpha=1.702)
     with pytest.raises(ValueError, match="does not accept up_bias"):
-        linear_projections(gate.unsqueeze(0), [eye], activation_fn=None, up_bias=1.0)
+        linear_projections(gate.unsqueeze(0), [eye], activation=None, up_bias=1.0)
     with pytest.raises(ValueError, match="gate_bound must be finite and positive"):
-        linear_projections(packed_gate_first, [eye], activation_fn="swiglu", gate_bound=0.0)
+        linear_projections(packed_gate_first, [eye], activation="swiglu", gate_bound=0.0)
     with pytest.raises(ValueError, match="gate_alpha must be finite and positive"):
-        linear_projections(packed_gate_first, [eye], activation_fn="swiglu", gate_alpha=0.0)
+        linear_projections(packed_gate_first, [eye], activation="swiglu", gate_alpha=0.0)
     with pytest.raises(ValueError, match="up_bias must be finite"):
-        linear_projections(packed_gate_first, [eye], activation_fn="swiglu", up_bias=float("nan"))
+        linear_projections(packed_gate_first, [eye], activation="swiglu", up_bias=float("nan"))
     with pytest.raises(TypeError, match="gate_alpha"):
         linear_projections(
             packed_gate_first,
             [eye],
-            activation_fn="swiglu",
+            activation="swiglu",
             gate_alpha=True,  # type: ignore[arg-type]
         )
 

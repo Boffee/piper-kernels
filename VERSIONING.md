@@ -17,10 +17,10 @@ The package is pre-1.0 while its operator interfaces are being established:
 After 1.0, patch releases contain compatible fixes, minor releases add backward-compatible
 features, and major releases contain breaking changes.
 
-Public compatibility includes the six public packages (`piper_kernels`,
-`piper_kernels.attention`, `piper_kernels.ops`, `piper_kernels.weights`,
-`piper_kernels.weights.trellis`, and `piper_kernels.collectives`) and their
-`__all__` exports, tensor constructors
+Public compatibility includes the seven public packages (`piper_kernels`,
+`piper_kernels.attention`, `piper_kernels.cache`, `piper_kernels.collectives`,
+`piper_kernels.ops`, `piper_kernels.weights`, and `piper_kernels.weights.trellis`)
+and their `__all__` exports, tensor constructors
 and methods, documented storage attributes, accepted shapes and dtypes,
 mutation and dispatch behavior, and serialized packed-storage conventions.
 Every other file and subpackage under `src/piper_kernels/` starts with an

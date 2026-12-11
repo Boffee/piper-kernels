@@ -674,57 +674,72 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         act_per_tensor_scale: torch.Tensor | None = None,
         slot_offsets: torch.Tensor | None = None,
         transposed: bool = False,
+    ) -> ConvRotTrellisTensor:
+        if type(transposed) is not bool:
+            raise TypeError("ConvRot Trellis transposed must be bool")
+        if block_scales.ndim == 3 and transposed:
+            raise NotImplementedError("ConvRot Trellis transpose requires a 2-D weight")
+        (
+            _,
+            _,
+            _,
+            canon_bs,
+            canon_bscales,
+            canon_scale,
+            canon_offsets,
+            canon_slot_offsets,
+            uniform_w,
+        ) = _resolve_trellis_init(
+            bitstreams,
+            block_scales,
+            scale,
+            block_size,
+            group_size,
+            dtype,
+            row_offsets,
+            act_per_tensor_scale,
+            slot_offsets,
+            require_contiguous=True,
+        )
+        return cls._wrap_unchecked(
+            canon_bs,
+            canon_bscales,
+            canon_scale,
+            canon_offsets,
+            block_size,
+            group_size,
+            dtype,
+            act_per_tensor_scale=act_per_tensor_scale,
+            slot_offsets=canon_slot_offsets,
+            transposed=transposed,
+            uniform_bytes_per_block=uniform_w,
+        )
+
+    @classmethod
+    def _wrap_unchecked(  # noqa: PLR0913 - mirrors ConvRotTrellisTensor storage slots
+        cls,
+        bitstreams: torch.Tensor,
+        block_scales: torch.Tensor,
+        scale: torch.Tensor,
+        row_offsets: torch.Tensor,
+        block_size: int,
+        group_size: int,
+        dtype: torch.dtype,
         *,
-        _validate: bool = True,
-        _uniform_bytes_per_block: int | None = None,
+        act_per_tensor_scale: torch.Tensor | None = None,
+        slot_offsets: torch.Tensor | None = None,
+        transposed: bool = False,
+        uniform_bytes_per_block: int | None = None,
     ) -> ConvRotTrellisTensor:
         is_stacked = block_scales.ndim == 3
-        uniform_w = _uniform_bytes_per_block
-        if _validate:
-            if type(transposed) is not bool:
-                raise TypeError("ConvRot Trellis transposed must be bool")
-            if is_stacked and transposed:
-                raise NotImplementedError("ConvRot Trellis transpose requires a 2-D weight")
-            (
-                num_slots,
-                rows,
-                in_features,
-                bitstreams,
-                block_scales,
-                scale,
-                row_offsets,
-                slot_offsets,
-                resolved_uniform_w,
-            ) = _resolve_trellis_init(
-                bitstreams,
-                block_scales,
-                scale,
-                block_size,
-                group_size,
-                dtype,
-                row_offsets,
-                act_per_tensor_scale,
-                slot_offsets,
-                require_contiguous=True,
-            )
-            if resolved_uniform_w is not None:
-                uniform_w = resolved_uniform_w
-            logical_shape: tuple[int, ...] = (
-                (num_slots, rows, in_features)
-                if num_slots is not None
-                else ((in_features, rows) if transposed else (rows, in_features))
-            )
-        elif is_stacked:
-            assert row_offsets is not None
+        if is_stacked:
             num_slots, rows, blocks = block_scales.shape
             in_features = blocks * block_size
-            logical_shape = (num_slots, rows, in_features)
+            logical_shape: tuple[int, ...] = (num_slots, rows, in_features)
         else:
-            assert row_offsets is not None
             rows = block_scales.shape[0]
             in_features = block_scales.shape[1] * block_size
             logical_shape = (in_features, rows) if transposed else (rows, in_features)
-        assert row_offsets is not None
         tensor = torch.Tensor._make_wrapper_subclass(
             cls,
             logical_shape,
@@ -742,7 +757,7 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         tensor.act_per_tensor_scale = act_per_tensor_scale
         tensor.slot_offsets = slot_offsets
         tensor.transposed = transposed
-        tensor._uniform_bytes_per_block = uniform_w
+        tensor._uniform_bytes_per_block = uniform_bytes_per_block
         return cast(ConvRotTrellisTensor, tensor)
 
     def __tensor_flatten__(self) -> tuple[list[str], dict[str, Any]]:
@@ -760,22 +775,21 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
         outer_stride: object = None,
     ) -> Self:
         del outer_size, outer_stride
-        return cast(
-            Self,
-            cls(
-                tensor_data_dict["bitstreams"],
-                tensor_data_dict["block_scales"],
-                tensor_data_dict["scale"],
-                tensor_attributes["block_size"],
-                tensor_attributes["group_size"],
-                tensor_attributes["dtype"],
-                row_offsets=tensor_data_dict.get("row_offsets"),
-                act_per_tensor_scale=tensor_data_dict.get("act_per_tensor_scale"),
-                slot_offsets=tensor_data_dict.get("slot_offsets"),
-                transposed=tensor_attributes["transposed"],
-                _uniform_bytes_per_block=tensor_attributes.get("_uniform_bytes_per_block"),
-            ),
+        weight = cls(
+            tensor_data_dict["bitstreams"],
+            tensor_data_dict["block_scales"],
+            tensor_data_dict["scale"],
+            tensor_attributes["block_size"],
+            tensor_attributes["group_size"],
+            tensor_attributes["dtype"],
+            row_offsets=tensor_data_dict.get("row_offsets"),
+            act_per_tensor_scale=tensor_data_dict.get("act_per_tensor_scale"),
+            slot_offsets=tensor_data_dict.get("slot_offsets"),
+            transposed=tensor_attributes["transposed"],
         )
+        if weight._uniform_bytes_per_block is None:
+            weight._uniform_bytes_per_block = tensor_attributes.get("_uniform_bytes_per_block")
+        return cast(Self, weight)
 
     def __setstate__(self, state: object) -> None:
         super().__setstate__(state)
@@ -816,18 +830,21 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
     def _transpose(self) -> Self:
         """Reverse the logical axes while retaining canonical rowwise storage."""
         self._require_matrix("transpose")
-        return type(self)(
-            self.bitstreams,
-            self.block_scales,
-            self.scale,
-            self.block_size,
-            self.group_size,
-            self.dtype,
-            row_offsets=self.row_offsets,
-            act_per_tensor_scale=self.act_per_tensor_scale,
-            slot_offsets=None,
-            transposed=not self.transposed,
-            _uniform_bytes_per_block=self._uniform_bytes_per_block,
+        return cast(
+            Self,
+            type(self)._wrap_unchecked(
+                self.bitstreams,
+                self.block_scales,
+                self.scale,
+                self.row_offsets,
+                self.block_size,
+                self.group_size,
+                self.dtype,
+                act_per_tensor_scale=self.act_per_tensor_scale,
+                slot_offsets=None,
+                transposed=not self.transposed,
+                uniform_bytes_per_block=self._uniform_bytes_per_block,
+            ),
         )
 
     @classmethod
@@ -889,18 +906,17 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
             slot_offsets,
             require_contiguous=False,
         )
-        return cls(
+        return cls._wrap_unchecked(
             canon_bs,
             canon_bscales,
             canon_scale,
+            canon_offsets,
             block_size,
             group_size,
             logical_dtype,
-            row_offsets=canon_offsets,
             act_per_tensor_scale=act_per_tensor_scale,
             slot_offsets=canon_slot_offsets,
-            _validate=False,
-            _uniform_bytes_per_block=uniform_w,
+            uniform_bytes_per_block=uniform_w,
         )
 
     @classmethod
@@ -961,18 +977,17 @@ class ConvRotTrellisTensor(QuantizedWeight):  # pyright: ignore[reportIncompatib
                 if blocks_per_row == 0
                 else TrellisLayout.from_code_bits(resolved_block_size, code_bits).bytes_per_block
             )
-        return cls(
+        return cls._wrap_unchecked(
             bitstreams,
             block_scales,
             scale,
+            row_offsets,
             resolved_block_size,
             group_size,
             source.dtype,
-            row_offsets=row_offsets,
             act_per_tensor_scale=act_per_tensor_scale,
             slot_offsets=slot_offsets,
-            _validate=False,
-            _uniform_bytes_per_block=uniform_w,
+            uniform_bytes_per_block=uniform_w,
         )
 
     def _decode_rows_to_int8(

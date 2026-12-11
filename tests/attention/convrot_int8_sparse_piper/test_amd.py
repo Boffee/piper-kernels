@@ -8,7 +8,7 @@ import torch
 import triton
 from _accelerators import ensure_convrot_int8_linear_ops
 
-from piper_kernels import SparsePiperAttention
+from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._convrot_int8_sparse_piper import (
     _backend,
     key,

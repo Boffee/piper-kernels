@@ -5,7 +5,7 @@ import torch
 from _accelerators import sparse_piper_native_available
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels import SparsePiperAttention
+from piper_kernels.attention import SparsePiperAttention
 
 
 def test_h3_ratio_profile_resolves_exact_physical_budget() -> None:

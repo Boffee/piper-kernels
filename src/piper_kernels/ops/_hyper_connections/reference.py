@@ -21,8 +21,6 @@ from piper_kernels._rms_norm.reference import (
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
-type HCActivation = Literal["silu", "none"]
-
 
 def _weight_as_fp32(weight: torch.Tensor) -> torch.Tensor:
     if isinstance(weight, ConvRotInt8Tensor):
@@ -69,7 +67,7 @@ def hc_prepare_reference(
     up_bias: torch.Tensor | None = None,
     inject_weight: None = None,
     inject_bias: None = None,
-    activation: HCActivation = "silu",
+    activation: Literal["silu"] | None = "silu",
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -91,7 +89,7 @@ def hc_prepare_reference(
     up_bias: torch.Tensor | None = None,
     inject_weight: torch.Tensor,
     inject_bias: torch.Tensor | None = None,
-    activation: HCActivation = "silu",
+    activation: Literal["silu"] | None = "silu",
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -113,7 +111,7 @@ def hc_prepare_reference(
     up_bias: torch.Tensor | None = None,
     inject_weight: torch.Tensor | None = None,
     inject_bias: torch.Tensor | None = None,
-    activation: HCActivation = "silu",
+    activation: Literal["silu"] | None = "silu",
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -134,7 +132,7 @@ def hc_prepare_reference(  # noqa: PLR0913
     up_bias: torch.Tensor | None = None,
     inject_weight: torch.Tensor | None = None,
     inject_bias: torch.Tensor | None = None,
-    activation: HCActivation = "silu",
+    activation: Literal["silu"] | None = "silu",
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -268,7 +266,6 @@ def mhc_combine_reference(
 
 
 __all__ = [
-    "HCActivation",
     "hc_gate_mix_reference",
     "hc_prepare_reference",
     "mhc_combine_reference",

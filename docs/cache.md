@@ -16,7 +16,7 @@ CPU or unsupported GPUs before mutating caller-owned storage.
 
 ## Public surface
 
-Exported from `piper_kernels.cache` (not re-exported at top-level `piper_kernels`):
+Exported from `piper_kernels.cache`:
 
 | Symbol | Purpose |
 |---|---|

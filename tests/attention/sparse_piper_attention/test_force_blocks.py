@@ -6,7 +6,7 @@ import pytest
 import torch
 from _accelerators import sparse_piper_native_available
 
-from piper_kernels import SparsePiperAttention
+from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._sparse_piper import _backend
 from piper_kernels.attention._sparse_piper._budget import _ResolvedRouteLayout
 from piper_kernels.attention._sparse_piper._contracts import validate_force_blocks

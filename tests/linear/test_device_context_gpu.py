@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-from piper_kernels import piper_attention
 from piper_kernels._triton import runtime
+from piper_kernels.attention import piper_attention
 from piper_kernels.ops._linear.convrot.int8 import (
     _generic,
     dispatch,

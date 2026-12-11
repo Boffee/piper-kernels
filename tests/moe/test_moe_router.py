@@ -12,8 +12,16 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from triton import knobs as triton_knobs
 
-from piper_kernels import ffn, linear, moe_ffn, moe_router, prepare_input
-from piper_kernels.ops import MoERouterScoring, PreparedActivation, rms_norm
+from piper_kernels.ops import (
+    MoERouterScoring,
+    PreparedActivation,
+    ffn,
+    linear,
+    moe_ffn,
+    moe_router,
+    prepare_input,
+    rms_norm,
+)
 from piper_kernels.ops._moe_router.reference import (
     moe_router_reference,
     moe_router_topk_reference,

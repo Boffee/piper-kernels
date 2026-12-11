@@ -1132,9 +1132,7 @@ def test_hc_prepare_amd_policy_schedules() -> None:
     [
         pytest.param(1, 4, 2048, 256, torch.bfloat16, True, False, "silu", id="qwen4-m1-bf16-inj"),
         pytest.param(4, 4, 2048, 256, torch.bfloat16, True, True, "silu", id="qwen4-m4-bf16-bias"),
-        pytest.param(
-            16, 4, 2560, 256, torch.bfloat16, False, False, "none", id="qwen4-27b-m16-none"
-        ),
+        pytest.param(16, 4, 2560, 256, torch.bfloat16, False, False, None, id="qwen4-27b-m16-none"),
         pytest.param(32, 4, 512, 128, torch.float16, True, True, "silu", id="m32-fp16"),
         pytest.param(64, 4, 512, 128, torch.bfloat16, True, True, "silu", id="prefill-m64-bf16"),
         pytest.param(1, 4, 256, 384, torch.bfloat16, True, True, "silu", id="m1-wide-rank384"),
@@ -1144,7 +1142,7 @@ def test_hc_prepare_amd_policy_schedules() -> None:
         pytest.param(1, 1, 128, 64, torch.bfloat16, True, True, "silu", id="m1-g1"),
         pytest.param(3, 6, 128, 48, torch.bfloat16, False, True, "silu", id="m3-g6"),
         pytest.param(1, 4, 256, 64, torch.float32, True, True, "silu", id="m1-fp32"),
-        pytest.param(4, 4, 256, 64, torch.float32, True, False, "none", id="m4-fp32-ref"),
+        pytest.param(4, 4, 256, 64, torch.float32, True, False, None, id="m4-fp32-ref"),
     ],
 )
 def test_hc_prepare_parity_and_launch_paths(
@@ -1429,7 +1427,7 @@ def test_hc_prepare_bf16_fp32_bias_precision(device: str) -> None:
                     up_bias=bu,
                     inject_weight=wi,
                     inject_bias=bi,
-                    activation="none",
+                    activation=None,
                 )
             )
             ref_u, ref_i = hc_prepare_reference(
@@ -1439,7 +1437,7 @@ def test_hc_prepare_bf16_fp32_bias_precision(device: str) -> None:
                 up_bias=b_up,
                 inject_weight=w_inj,
                 inject_bias=b_inj,
-                activation="none",
+                activation=None,
             )
         if rows > 32:
             assert launches == ["hc_gate_mix_kernel"]
@@ -1644,7 +1642,7 @@ def test_hc_prepare_meta_fake_empty_and_validation() -> None:
         hc_prepare(cx, cwd, torch.randn(flat_dim, rank - 1, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="inject_bias requires inject_weight"):
         hc_prepare(cx, cwd, cwu, inject_bias=torch.randn(num_streams, dtype=torch.bfloat16))
-    with pytest.raises(ValueError, match="activation must be one of"):
+    with pytest.raises(ValueError, match="activation must be 'silu' or None"):
         hc_prepare(cx, cwd, cwu, activation="gelu")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="inject_weight shape"):
         hc_prepare(
@@ -2465,7 +2463,7 @@ def test_hc_prepare_int8_sm8x_policy_schedules() -> None:
             id="m1-max-r1024-gs256",
         ),
         pytest.param(
-            1, 4, 256, 64, torch.bfloat16, (64, 16), "none", True, "none", id="m1-mixed-gs-none"
+            1, 4, 256, 64, torch.bfloat16, (64, 16), "none", True, None, id="m1-mixed-gs-none"
         ),
         pytest.param(
             1, 3, 192, 96, torch.float16, (16, 16), "dense", True, "silu", id="m1-g3-fp16"
@@ -2506,7 +2504,7 @@ def test_hc_prepare_int8_sm8x_policy_schedules() -> None:
             id="m32-rank80-dense-inj",
         ),
         pytest.param(
-            64, 4, 512, 128, torch.bfloat16, (64, 64), "dense", False, "none", id="m64-bf16-tc"
+            64, 4, 512, 128, torch.bfloat16, (64, 64), "dense", False, None, id="m64-bf16-tc"
         ),
         pytest.param(
             128, 4, 512, 256, torch.bfloat16, (64, 64), "dense", True, "silu", id="m128-bf16-tc"

@@ -4,7 +4,7 @@ import pytest
 import torch
 from _accelerators import sparse_piper_native_available
 
-from piper_kernels import SparsePiperAttention, sparse_piper_coarse_residual
+from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
 from piper_kernels.attention._sparse_piper._budget import (
     _normalize_head_keep_ratios,
     _resolve_route_layout,

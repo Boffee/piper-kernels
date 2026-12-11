@@ -324,7 +324,7 @@ def _call_moe(
         weights.down,
         topk_ids,
         topk_weights,
-        activation_fn=weights.activation_fn,
+        activation=weights.activation_fn,
         up_first=weights.up_first,
         gate_bound=weights.gate_bound,
         up_bound=weights.up_bound,
@@ -1582,7 +1582,7 @@ def test_cpu_inference_mode_and_direct_custom_ops() -> None:
     weights = _make_trellis_moe_weights(2, 64, 64, group_size=16, dtype=torch.float16, seed=130)
     trellis_kwargs = {
         "group_size": weights.group_size,
-        "activation_fn": weights.activation_fn,
+        "activation": weights.activation_fn,
         "up_first": weights.up_first,
         "gate_up_block_scales": weights.gate_up_block_scales,
         "down_block_scales": weights.down_block_scales,
@@ -7205,7 +7205,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 dn_gelu,
                 ids,
                 wts,
-                activation_fn="gelu_tanh",
+                activation="gelu_tanh",
                 gate_bound=bad_pair[0],
                 up_bound=bad_pair[1],
             )
@@ -7219,7 +7219,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 w_base.down_qdata,
                 w_base.down_scale,
                 group_size=64,
-                activation_fn="gelu_tanh",
+                activation="gelu_tanh",
                 gate_bound=bad_pair[0],
                 up_bound=bad_pair[1],
             )
@@ -7232,14 +7232,14 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             )
 
     # swiglu accepts independent positive finite bounds and rejects invalid values / removed names.
-    with pytest.raises(ValueError, match="activation_fn"):
+    with pytest.raises(ValueError, match="activation"):
         moe_ffn(
             x,
             w_base.gate_up,
             w_base.down,
             ids,
             wts,
-            activation_fn="swiglu_clamped",  # type: ignore[arg-type]
+            activation="swiglu_clamped",  # type: ignore[arg-type]
             gate_bound=2.0,
             up_bound=2.0,
         )
@@ -7256,7 +7256,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             ),
             torch.empty((2, 2), dtype=torch.int64, device="meta"),
             torch.empty((2, 2), dtype=torch.float32, device="meta"),
-            activation_fn="swiglu",
+            activation="swiglu",
             gate_bound=ok_pair[0],
             up_bound=ok_pair[1],
         )
@@ -7270,7 +7270,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 w_base.down,
                 ids,
                 wts,
-                activation_fn="swiglu",
+                activation="swiglu",
                 gate_bound=bad_val,
                 up_bound=2.0,
             )
@@ -7297,7 +7297,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 w_base.down,
                 ids,
                 wts,
-                activation_fn="swiglu",
+                activation="swiglu",
                 gate_bound=bad_type,  # type: ignore[arg-type]
                 up_bound=2.0,
             )
@@ -7317,7 +7317,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             w_base.down_scale,
             out,
             group_size=64,
-            activation_fn="swiglu",
+            activation="swiglu",
             gate_bound=-2.0,
             up_bound=2.0,
         )
@@ -7337,7 +7337,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 w_base.down_scale,
                 inf_out,
                 group_size=64,
-                activation_fn="swiglu",
+                activation="swiglu",
                 gate_bound=-2.0,
                 up_bound=2.0,
             )
@@ -7347,11 +7347,11 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
     lin_w = ConvRotInt8Tensor.from_hp(torch.randn(32, 64, dtype=torch.float32), group_size=64)
     lin_x = torch.randn(2, 128, dtype=torch.float32)
     with pytest.raises(ValueError, match="unsupported input activation"):
-        prepare_input(lin_x, lin_w, activation_fn="swiglu_clamped")  # type: ignore[arg-type]
+        prepare_input(lin_x, lin_w, activation="swiglu_clamped")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="unsupported input activation"):
         torch.ops.piper_kernels.convrot_int8_prepare_input(lin_x, 64, "swiglu_clamped")
     with pytest.raises(ValueError, match="unsupported input activation"):
-        prepare_input(lin_x, lin_w, activation_fn="swiglu_unknown")  # type: ignore[arg-type]
+        prepare_input(lin_x, lin_w, activation="swiglu_unknown")  # type: ignore[arg-type]
 
 
 def test_swiglu_clamped_faketensor_all_formats() -> None:
@@ -7526,7 +7526,7 @@ def test_swiglu_clamped_symfloat_dynamic_compile() -> None:
             weights.down_qdata,
             weights.down_scale,
             group_size=64,
-            activation_fn="swiglu",
+            activation="swiglu",
             up_first=False,
             gate_bound=bound,
             up_bound=bound,
@@ -8096,7 +8096,7 @@ def _assert_moe_custom_ops_pass_opcheck(device: str) -> None:
     min_kwargs = {"group_size": w.group_size}
     full_kwargs = {
         "group_size": w.group_size,
-        "activation_fn": "swiglu",
+        "activation": "swiglu",
         "up_first": False,
         "active_slots_hint": 2,
         "gate_bound": 3.0,

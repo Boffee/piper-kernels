@@ -10,7 +10,7 @@ from _accelerators import ensure_convrot_int8_linear_ops
 from lib.sparse_piper import reference_value_storage
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels import SparsePiperAttention
+from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._convrot_int8_sparse_piper import (
     key,
     query,

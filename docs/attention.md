@@ -35,7 +35,7 @@ or AMD RDNA4). CPU and unsupported GPUs raise `ValueError`.
 
 ```python
 import torch
-from piper_kernels import piper_attention
+from piper_kernels.attention import piper_attention
 
 device = "cuda"
 q = torch.randn(1, 65, 4, 64, device=device, dtype=torch.float16)
@@ -91,7 +91,7 @@ ratio per **query** head.
 
 ```python
 import torch
-from piper_kernels import SparsePiperAttention
+from piper_kernels.attention import SparsePiperAttention
 
 device = "cuda"
 q = torch.randn(1, 193, 4, 64, device=device, dtype=torch.bfloat16)
@@ -385,7 +385,9 @@ q = torch.randn(1, 4, 16, 256, device=device, dtype=torch.bfloat16)
 
 with torch.inference_mode():
     # Averages raw keys across k_group=4 first, then 1+w RMSNorm, then group-start RoPE.
-    num_blocks = update_sparse_indexer_keys_(raw_k, cache, cos=cos, sin=sin, norm_weight=k_norm_w)
+    num_blocks = update_sparse_indexer_keys_(
+        raw_k, cache, cos=cos, sin=sin, norm_weight=k_norm_w, norm_weight_offset=1.0
+    )
     block_ids, block_counts, tail_starts, tail_lengths = sparse_indexer_topk(
         q,
         cache.pooled_keys,
@@ -404,7 +406,7 @@ Key contracts:
   un-normed, un-rotated `raw_keys` (`[batch, seq_len, head_dim]`, `float16`/`bfloat16`/
   `float32`, `1 <= head_dim <= 256`) over each complete `k_group`-token group in FP32,
   then applies optional RMSNorm (`norm_weight_offset + norm_weight`, defaulting to
-  `norm_weight_offset=1.0`) and optional split-half group-start RoPE (`cos`, `sin` of shape
+  `norm_weight_offset=0.0`; pass `1.0` for zero-centered `1 + weight`) and optional split-half group-start RoPE (`cos`, `sin` of shape
   `[1 or batch, seq_len, rope_dim]` for even `rope_dim <= head_dim`), maintaining the
   `0..k_group - 1` open-group tail and group-start `(cos, sin)` in `cache`. For
   speculative MTP verification, pass `commit=False` to write speculative completed blocks
@@ -531,14 +533,15 @@ Key contracts:
 
 ## Projected attention
 
-`projected_attention` (exported from `piper_kernels` and `piper_kernels.attention`) runs a
+`projected_attention` (exported from `piper_kernels.attention`) runs a
 complete stateless attention block—Q/K/V projections, optional per-head Q/K RMSNorm and
 split-half RoPE, dense or sparse attention, output projection, and optional gated/indexed
 residual updates—behind one format-polymorphic call without FX graph pattern matching:
 
 ```python
 import torch
-from piper_kernels import SparsePiperAttention, prepare_input, projected_attention
+from piper_kernels.attention import SparsePiperAttention, projected_attention
+from piper_kernels.ops import prepare_input
 
 # Dense or cross-attention with ConvRotInt8Tensor / ConvRotTrellisTensor / dense weights:
 prep = prepare_input(hidden, q_weight, norm_weight=attn_norm_weight, norm_eps=1e-5)
@@ -639,7 +642,7 @@ buffers, pass `residual=hidden, residual_gate=..., residual_gate_indices=..., ou
 (and optionally `head_slices=2` to halve active K/V memory; ignored on `ConvRotTrellisTensor`
 weights so callers do not need to branch on weight format) directly to
 `projected_attention`. ConvRot INT8 fused attention uses fused 16-bit
-[residual epilogues](../src/piper_kernels/ops/_linear/convrot/int8/_nvidia/gluon_tma.py)
+[residual epilogues](../src/piper_kernels/ops/_linear/convrot/int8/_nvidia/kernels/gluon_tma.py)
 on SM12x and RDNA4; see the
 [fusion internals](../src/piper_kernels/attention/_convrot_int8_piper/README.md)
 for storage contracts, bounded-window internals, and head slicing.
