@@ -14,6 +14,7 @@ from triton.compiler import ASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._linear.convrot.int8 import _multi_triton
 from piper_kernels.ops._linear.convrot.int8 import triton as kernels
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8._amd import launch as amd
@@ -831,7 +832,7 @@ def test_amd_multi_projection_compiles_without_spills(
     bias_dtype: torch.dtype | None,
     aligned_nk: bool,
 ) -> None:
-    compiled = kernels.compile_int8_multi_kernel(
+    compiled = _multi_triton.compile_int8_multi_kernel(
         GPUTarget("hip", architecture, 32),
         rows=rows,
         num_projs=num_projs,

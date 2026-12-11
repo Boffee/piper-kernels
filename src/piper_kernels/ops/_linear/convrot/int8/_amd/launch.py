@@ -66,6 +66,15 @@ def gemm_compiler_options() -> dict[str, object]:
     }
 
 
+def multi_compiler_options(*, is_gemm: bool) -> dict[str, object]:
+    """Return RDNA4 compiler options for multi-projection GEMV or small-batch GEMM."""
+    return (
+        gemm_compiler_options()
+        if is_gemm
+        else amd_compiler_workarounds.lds_only_fence_options(True)
+    )
+
+
 def launch_paired_gemm(operands: GemmOperands | SwigluOperands, spec: AmdPairedLaunch) -> None:
     """Launch the RDNA4 paired dual-accumulator INT8 GEMM (with optional fused SwiGLU)."""
     m, k = operands.input_qdata.shape
@@ -179,4 +188,5 @@ __all__ = [
     "launch_paired_gemm",
     "launch_residual_gemm",
     "launch_shared_gemm",
+    "multi_compiler_options",
 ]

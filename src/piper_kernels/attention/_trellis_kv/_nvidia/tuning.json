@@ -317,5 +317,5 @@
       ]
     }
   },
-  "sm121": {"inherits": "sm120"}
+  "sm121": {"inherits": "sm120", "provenance": {"source": "manual"}}
 }

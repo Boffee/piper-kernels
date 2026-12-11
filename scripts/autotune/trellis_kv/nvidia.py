@@ -81,6 +81,7 @@ def _prepare_frozen(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], nv_tuning.NvidiaFrozenConfig]:
     prod = nv_tuning.resolve_arch_tuning(target)
+    assert prod is not None
 
     @cache
     def make_be(d: int, cfg: nv_tuning.NvidiaFrozenConfig) -> nv_backend.NvidiaBackend:
@@ -164,6 +165,7 @@ def _prepare_tail(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], TailConfig]:
     prod = nv_tuning.resolve_arch_tuning(target)
+    assert prod is not None
     return prepare_tail_stage(
         dev,
         target,
@@ -260,6 +262,7 @@ def _prepare_sparse_union(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[bool, int, int, int, int], SparseUnionConfig]:
     prod = nv_tuning.resolve_arch_tuning(target)
+    assert prod is not None
     return prepare_sparse_union_stage(
         dev,
         make_be=cache(
@@ -373,6 +376,7 @@ def _validate_encoder_cand(
 ) -> None:
     tier, bpw, d = shape
     base = nv_tuning.resolve_arch_tuning(target)
+    assert base is not None
     if tier == "smem":
         rules = (
             nv_tuning.NvidiaEncoderRule(bpw=bpw, d=d, max_pps=cfg.ctas, cfg=cfg),
@@ -397,6 +401,7 @@ def _prepare_encoder(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[str, int, int], nv_tuning.NvidiaEncoderConfig]:
     prod = nv_tuning.resolve_arch_tuning(target)
+    assert prod is not None
     sms = max(1, device_sm_count(dev))
 
     def _pages_for_pps(pps: int, floor: int) -> int:

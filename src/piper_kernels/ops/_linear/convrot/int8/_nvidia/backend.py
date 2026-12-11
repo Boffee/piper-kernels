@@ -32,6 +32,7 @@ from .tuning import (
     NvidiaGemvTuning,
     match_gemm_config,
     resolve_arch_tuning,
+    select_multi_gemm_config,
     validate_gemm_config,
 )
 from .tuning import supports_target as _tuning_supports_target
@@ -107,50 +108,6 @@ def _plan_to_launch(plan: LinearExecutionPlan) -> NvidiaGemmLaunch:
     )
 
 
-def validate_execution_plan(
-    plan: LinearExecutionPlan, *, arch: str | None = None
-) -> LinearExecutionPlan:
-    """Validate NVIDIA preparation warp limits and GEMM kernel capabilities for ``plan``."""
-    if plan.fused_num_warps not in FUSED_NUM_WARPS_VALUES:
-        raise ValueError(
-            f"ConvRot fused preparation num_warps must be {_choices(FUSED_NUM_WARPS_VALUES)}"
-        )
-    if plan.rotation_num_warps not in ROTATION_NUM_WARPS_VALUES:
-        raise ValueError(
-            f"ConvRot split rotation num_warps must be {_choices(ROTATION_NUM_WARPS_VALUES)}"
-        )
-    if plan.quantization_num_warps not in QUANTIZATION_NUM_WARPS_VALUES:
-        raise ValueError(
-            "ConvRot split quantization num_warps must be "
-            f"{_choices(QUANTIZATION_NUM_WARPS_VALUES)}"
-        )
-    validate_gemm_config(
-        NvidiaGemmConfig(
-            kernel=plan.gemm_kernel,
-            block_m=plan.gemm_block_m,
-            block_n=plan.gemm_block_n,
-            block_k=plan.gemm_block_k,
-            num_warps=plan.gemm_num_warps,
-            num_stages=plan.gemm_num_stages,
-            group_m=plan.gemm_group_m,
-            specialize_m=plan.triton_specialize_m,
-            explicit_bias_fma=plan.triton_explicit_bias_fma,
-        ),
-        arch=arch,
-    )
-    return plan
-
-
-def baseline_execution_plan(*, in_features: int) -> LinearExecutionPlan:
-    """Build the historical fixed schedule for explicit benchmark comparisons."""
-    return _gemm_config_to_plan(in_features, BASELINE_GEMM_CONFIG)
-
-
-def grouped_triton_plan(plan: LinearExecutionPlan) -> LinearExecutionPlan:
-    """Keep preparation while selecting the rounding-compatible alignment fallback."""
-    return _replace_gemm_config(plan, GROUPED_TRITON_FALLBACK)
-
-
 class NvidiaBackend:
     """1-shot NVIDIA planner and launcher bound to ``tuning.json`` (or an explicit override)."""
 
@@ -180,6 +137,50 @@ class NvidiaBackend:
             raise ValueError(f"ConvRot INT8 execution has no optimized tuning for {target}")
         cfg = match_gemm_config(arch, rows=rows, out_features=out_features)
         return _gemm_config_to_plan(in_features, cfg)
+
+    @staticmethod
+    def validate_execution_plan(
+        plan: LinearExecutionPlan, *, arch: str | None = None
+    ) -> LinearExecutionPlan:
+        """Validate NVIDIA preparation warp limits and GEMM kernel capabilities for ``plan``."""
+        if plan.fused_num_warps not in FUSED_NUM_WARPS_VALUES:
+            raise ValueError(
+                f"ConvRot fused preparation num_warps must be {_choices(FUSED_NUM_WARPS_VALUES)}"
+            )
+        if plan.rotation_num_warps not in ROTATION_NUM_WARPS_VALUES:
+            raise ValueError(
+                f"ConvRot split rotation num_warps must be {_choices(ROTATION_NUM_WARPS_VALUES)}"
+            )
+        if plan.quantization_num_warps not in QUANTIZATION_NUM_WARPS_VALUES:
+            raise ValueError(
+                "ConvRot split quantization num_warps must be "
+                f"{_choices(QUANTIZATION_NUM_WARPS_VALUES)}"
+            )
+        validate_gemm_config(
+            NvidiaGemmConfig(
+                kernel=plan.gemm_kernel,
+                block_m=plan.gemm_block_m,
+                block_n=plan.gemm_block_n,
+                block_k=plan.gemm_block_k,
+                num_warps=plan.gemm_num_warps,
+                num_stages=plan.gemm_num_stages,
+                group_m=plan.gemm_group_m,
+                specialize_m=plan.triton_specialize_m,
+                explicit_bias_fma=plan.triton_explicit_bias_fma,
+            ),
+            arch=arch,
+        )
+        return plan
+
+    @staticmethod
+    def baseline_execution_plan(*, in_features: int) -> LinearExecutionPlan:
+        """Build the historical fixed schedule for explicit benchmark comparisons."""
+        return _gemm_config_to_plan(in_features, BASELINE_GEMM_CONFIG)
+
+    @staticmethod
+    def grouped_triton_plan(plan: LinearExecutionPlan) -> LinearExecutionPlan:
+        """Keep preparation while selecting the rounding-compatible alignment fallback."""
+        return _replace_gemm_config(plan, GROUPED_TRITON_FALLBACK)
 
     def supports_residual_epilogue(
         self,
@@ -263,7 +264,7 @@ class NvidiaBackend:
                 else:
                     launch.launch_gluon_async_copy_gemm(operands, spec)
                 return
-            plan = grouped_triton_plan(plan)
+            plan = self.grouped_triton_plan(plan)
         launch.launch_triton_gemm(operands, plan)
 
     def supports_prepared_swiglu(
@@ -350,6 +351,12 @@ class NvidiaBackend:
         launch.launch_dp4a_multi_gemv(operands)
         return True
 
+    def multi_gemm_config(
+        self, target: AcceleratorTarget
+    ) -> tuple[int, int, int, int, int, bool] | None:
+        """Return NVIDIA multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
+        return select_multi_gemm_config(target)
+
 
 def make_backend(arch: NvidiaArchTuning | None = None) -> NvidiaBackend:
     """Build an NVIDIA backend, either resolving tuning per-target or pinned to ``arch``."""
@@ -362,8 +369,5 @@ __all__ = [
     "BACKEND",
     "NvidiaBackend",
     "NvidiaGemmLaunch",
-    "baseline_execution_plan",
-    "grouped_triton_plan",
     "make_backend",
-    "validate_execution_plan",
 ]

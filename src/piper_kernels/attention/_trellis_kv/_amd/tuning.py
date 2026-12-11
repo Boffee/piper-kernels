@@ -148,7 +148,7 @@ class AmdArchTuning:
 # Declarative JSON table loading and target routing
 # ---------------------------------------------------------------------------
 
-TUNING_DATA_PATH = Path(__file__).with_suffix(".json")
+TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 VENDOR_STAGES: frozenset[str] = frozenset({"quant"})
 TAG_TYPES: Mapping[str, type] = MappingProxyType(
     {
@@ -169,8 +169,10 @@ def supports_target(target: AcceleratorTarget) -> bool:
     return sys.platform in ("linux", "win32") and target.is_hip_architecture(*GFX120X_ARCHITECTURES)
 
 
-def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning:
-    """Resolve the self-contained tuning table for an AMD gfx1200/gfx1201 target."""
+def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
+    """Resolve the self-contained tuning table for an AMD gfx1200/gfx1201 target, or ``None``."""
+    if not supports_target(target):
+        return None
     if target.is_hip_architecture("gfx1200"):
         return ARCH_TUNINGS["gfx1200"]
     return ARCH_TUNINGS["gfx1201"]

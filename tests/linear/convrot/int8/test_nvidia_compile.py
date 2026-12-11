@@ -10,12 +10,11 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._linear.convrot.int8 import _multi_triton
 from piper_kernels.ops._linear.convrot.int8 import triton as kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import kernels as nv_kernels
-from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
-from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
 gemv = nv_kernels
 gluon = nv_kernels
@@ -27,9 +26,8 @@ gluon_tma = nv_kernels
 def test_nvidia_preparation_compiles_without_a_device(architecture, static):
     target = AcceleratorTarget("cuda", f"sm{architecture}")
     plan = nvidia_backend.BACKEND.select_execution_plan(target, in_features=5376)
-    chunks = fused_preparation_chunks(5376)
-    assert chunks is not None
-    chunk_count, chunk_size = chunks
+    chunk_count, chunk_size = 3, 2048
+    assert plan.fused_num_warps == chunk_size // 256
     source = ASTSource(
         kernels_weights.rotate_quantize_rows_kernel,
         {
@@ -271,7 +269,7 @@ def test_nvidia_paired_projection_compiles_to_matrix_instructions(architecture, 
 
 @pytest.mark.parametrize("aligned_nk", [False, True])
 def test_sm120_baseline_triton_paired_projection_compiles_to_matrix_instructions(aligned_nk):
-    plan = nvidia_backend.baseline_execution_plan(in_features=512)
+    plan = nvidia_backend.BACKEND.baseline_execution_plan(in_features=512)
     compiled = _compile_int8_matmul(
         plan,
         120,
@@ -303,7 +301,7 @@ def test_sm8x_schedules_compile_within_consumer_shared_memory(
         rows=rows,
         out_features=out_features,
     )
-    assert isinstance(plan, LinearExecutionPlan)
+    nvidia_backend.BACKEND.validate_execution_plan(plan)
     compiled = _compile_int8_matmul(
         plan,
         architecture,
@@ -908,7 +906,7 @@ def _compile_nvidia_splitk_kernels(
         accel_target, in_features=in_features, rows=rows, out_features=out_features
     )
     if plan.gemm_kernel in ("gluon_async_copy", "gluon_tma"):
-        plan = nvidia_backend.grouped_triton_plan(plan)
+        plan = nvidia_backend.BACKEND.grouped_triton_plan(plan)
     split_k = kernels.select_int8_split_k(
         num_sms,
         rows=rows,
@@ -1099,7 +1097,7 @@ def test_nvidia_multi_projection_compiles_without_spills(
         spills_holder.append(spills)
         return compiled
 
-    compiled = kernels.compile_int8_multi_kernel(
+    compiled = _multi_triton.compile_int8_multi_kernel(
         GPUTarget("cuda", architecture, 32),
         rows=rows,
         num_projs=num_projs,

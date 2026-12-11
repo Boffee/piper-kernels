@@ -173,7 +173,11 @@ class NvidiaBackend:
     def _arch_for(self, device: torch.device) -> NvidiaArchTuning:
         if self._arch is not None:
             return self._arch
-        return resolve_arch_tuning(AcceleratorTarget.from_device(device))
+        target = AcceleratorTarget.from_device(device)
+        arch = resolve_arch_tuning(target)
+        if arch is None:
+            raise ValueError(f"Unsupported NVIDIA Trellis KV target: {target}")
+        return arch
 
     def _pinned_arch(self, method: str) -> NvidiaArchTuning:
         if self._arch is None:

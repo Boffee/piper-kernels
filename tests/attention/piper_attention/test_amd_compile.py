@@ -331,6 +331,7 @@ def _compile_trellis_m0_amd(  # noqa: PLR0913 - test helper parameters
     gqa: int = 8,
 ):
     arch = _trellis_amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", architecture))
+    assert arch is not None
     frozen = _trellis_amd_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=8)
     return triton.compile(
         GluonASTSource(
@@ -486,6 +487,7 @@ def test_trellis_kv_amd_helper_kernels_zero_spills(head_dim: int) -> None:
     tail_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
     seen_tail_cfgs: set[tuple[int, int, int, int]] = set()
     arch = _trellis_amd_tuning.resolve_arch_tuning(acc_target)
+    assert arch is not None
     for m_real in (1, 8, 64, 256):
         tail = _trellis_amd_tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
         cfg = (tail.bm, tail.bn, tail.warps, tail.stages)

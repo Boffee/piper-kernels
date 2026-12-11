@@ -694,7 +694,7 @@ def test_per_tile_tail_matches_split_with_bias_and_strided_output(rows, k, n, dt
             torch.rand(n, 1, device="cuda") * 0.01,
             torch.randn(n, device="cuda", dtype=torch.float16),
         )
-    plan = nvidia_backend.baseline_execution_plan(in_features=k)
+    plan = nvidia_backend.BACKEND.baseline_execution_plan(in_features=k)
     args = (value, row_scale, weight, scale, bias, dtype, plan)
     width = n * (2 if paired else 1)
     expected = torch.empty((1, rows, width), device="cuda", dtype=dtype)
@@ -743,8 +743,8 @@ def test_sm120_tma_gemm_matches_baseline_across_tails_dtypes_and_paired(
             if second_bias_dtype is None
             else torch.randn(n, device="cuda", dtype=second_bias_dtype),
         )
-    reference_plan = nvidia_backend.grouped_triton_plan(
-        nvidia_backend.baseline_execution_plan(in_features=k)
+    reference_plan = nvidia_backend.BACKEND.grouped_triton_plan(
+        nvidia_backend.BACKEND.baseline_execution_plan(in_features=k)
     )
     expected = int8_nvidia.execute_prepared_linear(
         value, row_scale, weight, scale, bias, dtype, reference_plan, second_projection=second
@@ -838,8 +838,8 @@ def test_sm120_tma_gemm_falls_back_for_unaligned_operands(monkeypatch, case):
         weight, target=AcceleratorTarget("cuda", "sm120"), rows=rows
     )
     assert plan.gemm_kernel == "gluon_tma"
-    reference_plan = nvidia_backend.grouped_triton_plan(
-        nvidia_backend.baseline_execution_plan(in_features=k)
+    reference_plan = nvidia_backend.BACKEND.grouped_triton_plan(
+        nvidia_backend.BACKEND.baseline_execution_plan(in_features=k)
     )
     expected = int8_nvidia.execute_prepared_linear(
         value,
@@ -935,8 +935,8 @@ def test_sm120_tma_gemm_supports_cuda_graph_capture_and_replay(monkeypatch):
     value.random_(-127, 128)
     graph.replay()
     torch.cuda.synchronize()
-    reference_plan = nvidia_backend.grouped_triton_plan(
-        nvidia_backend.baseline_execution_plan(in_features=k)
+    reference_plan = nvidia_backend.BACKEND.grouped_triton_plan(
+        nvidia_backend.BACKEND.baseline_execution_plan(in_features=k)
     )
     expected_plain = int8_nvidia.execute_prepared_linear(
         value, row_scale, weight, scale, bias, torch.bfloat16, reference_plan
@@ -1006,7 +1006,7 @@ def test_sm8x_schedules_match_base_schedule_with_tails(rows, k, n, dtype, paired
             if second_bias_dtype is None
             else torch.randn(n, device="cuda", dtype=second_bias_dtype),
         )
-    base = nvidia_backend.baseline_execution_plan(in_features=k)
+    base = nvidia_backend.BACKEND.baseline_execution_plan(in_features=k)
     args = (value, row_scale, weight, scale, bias, dtype)
     expected = int8_nvidia.execute_prepared_linear(*args, base, second_projection=second)
     width = n * (2 if paired else 1)
@@ -1090,7 +1090,7 @@ def test_sm8x_gluon_gemm_matches_base_schedule_with_any_grouping(n, group_m):
     scale = torch.rand(n, 1, device="cuda") * 0.01
     bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
     args = (value, row_scale, weight, scale, bias, torch.bfloat16)
-    base = nvidia_backend.baseline_execution_plan(in_features=k)
+    base = nvidia_backend.BACKEND.baseline_execution_plan(in_features=k)
     plan = replace(
         int8_nvidia.default_execution_plan(
             weight, target=AcceleratorTarget("cuda", "sm89"), rows=rows
@@ -1117,7 +1117,7 @@ def test_sm8x_gluon_gemm_falls_back_for_unaligned_operands(monkeypatch, offset, 
     scale = torch.rand(n, 1, device="cuda") * 0.01
     bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
     args = (value, row_scale, weight, scale, bias, torch.bfloat16)
-    base = nvidia_backend.baseline_execution_plan(in_features=k)
+    base = nvidia_backend.BACKEND.baseline_execution_plan(in_features=k)
     plan = int8_nvidia.default_execution_plan(
         weight, target=AcceleratorTarget("cuda", "sm89"), rows=rows
     )
@@ -1159,7 +1159,7 @@ def test_explicit_async_copy_plan_preserves_paired_fma_on_unaligned_operand(unal
         torch.rand(n, 1, device="cuda") * 0.01,
         torch.randn(n, device="cuda", dtype=torch.float16),
     )
-    base = nvidia_backend.baseline_execution_plan(in_features=k)
+    base = nvidia_backend.BACKEND.baseline_execution_plan(in_features=k)
     plan = replace(
         base,
         gemm_kernel="gluon_async_copy",

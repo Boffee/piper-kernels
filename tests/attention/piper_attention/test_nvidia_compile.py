@@ -437,9 +437,11 @@ def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
     bpw: int,
     page_tokens: int,
 ) -> None:
-    encoder_stage = _trellis_nvidia_tuning.resolve_arch_tuning(
+    arch = _trellis_nvidia_tuning.resolve_arch_tuning(
         AcceleratorTarget("cuda", f"sm{architecture}")
-    ).encoder
+    )
+    assert arch is not None
+    encoder_stage = arch.encoder
     enc = _trellis_nvidia_tuning.match_throughput_encoder(encoder_stage, bpw=bpw)
     compiled, spills = _compile_trellis_encoder_nvidia(
         architecture,
@@ -487,9 +489,11 @@ def test_trellis_kv_nvidia_viterbi_small_n_tiers_zero_spills(
     total_pairs: int,
     fuse_kv: bool,
 ) -> None:
-    encoder_stage = _trellis_nvidia_tuning.resolve_arch_tuning(
+    arch = _trellis_nvidia_tuning.resolve_arch_tuning(
         AcceleratorTarget("cuda", f"sm{architecture}")
-    ).encoder
+    )
+    assert arch is not None
+    encoder_stage = arch.encoder
     enc = _trellis_nvidia_tuning.match_encoder_rule(
         encoder_stage,
         bpw=bpw,
@@ -574,6 +578,7 @@ def test_trellis_kv_nvidia_decode_zero_spills(
     arch = _trellis_nvidia_tuning.resolve_arch_tuning(
         AcceleratorTarget("cuda", f"sm{architecture}")
     )
+    assert arch is not None
     frozen = _trellis_nvidia_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
     is_m0 = isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config)
     constants = {
@@ -727,6 +732,7 @@ def test_trellis_kv_nvidia_helper_kernels_zero_spills(architecture: int, head_di
     }
     tail_attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
     arch = _trellis_nvidia_tuning.resolve_arch_tuning(acc_target)
+    assert arch is not None
     for m_real in (8, 64, 128, 256):
         tail = _trellis_nvidia_tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
         for sparse_tail, sparse_pq in (
@@ -1210,6 +1216,7 @@ def test_trellis_kv_nvidia_sparse_union_and_fallback_zero_spills(architecture: i
             ]
         )
     arch = _trellis_nvidia_tuning.resolve_arch_tuning(acc_target)
+    assert arch is not None
     for head_dim, m_real, bpw, hum, spq, hwin, gq, is_fb, fb_mpad in decode_cases:
         frozen = _trellis_nvidia_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
         kern = _select_trellis_decode_kernel(frozen)
@@ -1285,6 +1292,7 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(architecture
 
     attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(16)}
     arch = _trellis_nvidia_tuning.resolve_arch_tuning(acc_target)
+    assert arch is not None
     for head_dim, m_real, bpw in (
         (128, 64, 4),
         (128, 64, 6),
@@ -1365,6 +1373,7 @@ def test_trellis_kv_nvidia_d256_qwen4_prefill_zero_spills(architecture: int, bpw
             ]
         )
     arch = _trellis_nvidia_tuning.resolve_arch_tuning(acc_target)
+    assert arch is not None
     for m_real, gqa, is_sparse, has_union, has_win_right, group_q in cases:
         frozen = _trellis_nvidia_tuning.match_rule(arch.frozen.rules, head_dim=256, m=m_real)
         kern = _select_trellis_decode_kernel(frozen)
@@ -1712,6 +1721,7 @@ def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None
     """Verify sparse-union grouping shrinks (or disables) when frozen rules pick a smaller bm."""
     inputs_cls = _trellis_nvidia_backend.AttentionInputs
     sm86_arch = _trellis_nvidia_tuning.resolve_arch_tuning(AcceleratorTarget("cuda", "sm86"))
+    assert sm86_arch is not None
     nv_t = _trellis_nvidia_tuning
 
     # Tuned FROZEN_RULES picks bm=64 at d=256, m=128 while union wants group_q=16, block_m=128.

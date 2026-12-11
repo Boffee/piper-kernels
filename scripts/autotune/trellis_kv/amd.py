@@ -59,6 +59,7 @@ def _prepare_frozen(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], amd_tuning.AmdFrozenConfig]:
     prod = amd_tuning.resolve_arch_tuning(target)
+    assert prod is not None
 
     @cache
     def make_be(d: int, cfg: amd_tuning.AmdFrozenConfig) -> amd_backend.AmdBackend:
@@ -115,6 +116,7 @@ def _prepare_tail(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], TailConfig]:
     prod = amd_tuning.resolve_arch_tuning(target)
+    assert prod is not None
     return prepare_tail_stage(
         dev,
         target,
@@ -220,6 +222,7 @@ def _prepare_sparse_union(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[bool, int, int, int, int], SparseUnionConfig]:
     prod = amd_tuning.resolve_arch_tuning(target)
+    assert prod is not None
     return prepare_sparse_union_stage(
         dev,
         make_be=cache(

@@ -190,7 +190,7 @@ class NvidiaArchTuning:
 # Declarative JSON table loading and target routing
 # ---------------------------------------------------------------------------
 
-TUNING_DATA_PATH = Path(__file__).with_suffix(".json")
+TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 VENDOR_STAGES: frozenset[str] = frozenset(
     {"pdl_epilogue", "pdl_max_prep_grid_x", "pdl_max_epilogue_tokens"}
 )
@@ -214,8 +214,10 @@ def supports_target(target: AcceleratorTarget) -> bool:
     return target.supports_uint8_int8_mma
 
 
-def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning:
-    """Resolve the self-contained tuning table for an NVIDIA SM8x/SM12x target."""
+def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
+    """Resolve the self-contained tuning table for an NVIDIA SM8x/SM12x target, or ``None``."""
+    if not supports_target(target):
+        return None
     if target.is_cuda_capability(12, 1):
         return ARCH_TUNINGS["sm121"]
     if target.is_sm12x:
