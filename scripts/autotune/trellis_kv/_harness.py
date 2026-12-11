@@ -7,6 +7,9 @@ from collections.abc import Callable
 from typing import Any, Protocol
 
 import torch
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
@@ -26,7 +29,14 @@ from piper_kernels.attention._trellis_kv.dispatch import (
     run_trellis_kv_attention_dispatch,
 )
 
-from ..engine import Guard, StageHarness, StageReport, compress_rules, triton_spills
+from ..engine import (
+    Guard,
+    StageHarness,
+    StageReport,
+    compiled_spills,
+    compress_rules,
+    triton_spills,
+)
 
 KV_HEADS = 4
 FROZEN_PAGE_COUNTS = (32, 128, 512)
@@ -292,18 +302,100 @@ def _make_tail_probes(
     return {d: tuple(_one(d, seq_q) for seq_q in (1, 2, 64)) for d in (128, 256)}
 
 
+_TAIL_I64_SIG: dict[str, str] = {
+    "q_ptr": "*bf16",
+    "tk_ptr": "*bf16",
+    "tv_ptr": "*bf16",
+    "tail_len_ptr": "*i32",
+    "tail_out_ptr": "*fp32",
+    "tail_lse_ptr": "*fp32",
+    "q_sb": "i64",
+    "q_sh": "i64",
+    "q_ss": "i64",
+    "tk_sb": "i64",
+    "tk_sh": "i64",
+    "tk_st": "i64",
+    "tv_sb": "i64",
+    "tv_sh": "i64",
+    "tv_st": "i64",
+    "seq_q": "i32",
+    "tail_cap": "i32",
+    "M_pad_tail": "i32",
+    "tail_split_k": "i32",
+    "H_eff": "i32",
+    "sm_scale": "fp32",
+    "tail_left": "i64",
+    "tail_right": "i64",
+    "tail_mask_ptr": "*i32",
+    "tm_sb": "i64",
+    "tm_sh": "i64",
+    "tm_sq": "i64",
+    "mask_words": "i32",
+}
+_TAIL_I64_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
+
+
+def _tail_i64_spills(
+    target: AcceleratorTarget,
+    shape: tuple[int, int],
+    cfg: TailConfig,
+) -> int:
+    """Compile general-i64 live-tail regimes matching offline zero-spill compile tests."""
+    d, m = shape
+    is_hip = target.backend == "hip"
+    if is_hip:
+        arch = "gfx1200" if target.is_hip_architecture("gfx1200") else "gfx1201"
+        gpu_target = GPUTarget("hip", arch, 32)
+        gqa, pack_modes = 8, (True,)
+    else:
+        cap = target.cuda_capability
+        assert cap is not None
+        gpu_target = GPUTarget("cuda", cap[0] * 10 + cap[1], 32)
+        gqa, pack_modes = 4, ((True, False) if m <= 64 else (False,))
+
+    worst = 0
+    options: dict[str, Any] = {"num_warps": cfg.warps, "num_stages": cfg.stages}
+    for pack_gqa in pack_modes:
+        for sparse_tail, sparse_pq in ((False, False), (True, False), (True, True)):
+            compiled = triton.compile(
+                ASTSource(
+                    trellis_triton._live_tail_attn_kernel,
+                    _TAIL_I64_SIG,
+                    constexprs={
+                        "GQA": gqa,
+                        "PACK_GQA": pack_gqa,
+                        "HAS_LEFT": True,
+                        "HAS_RIGHT": True,
+                        "BLOCK_M": cfg.bm,
+                        "BLOCK_N": cfg.bn,
+                        "D": d,
+                        "SPARSE_TAIL": sparse_tail,
+                        "SPARSE_PER_HEAD": sparse_tail,
+                        "SPARSE_PER_QUERY": sparse_pq,
+                    },
+                    attrs=_TAIL_I64_ATTRS,
+                ),
+                target=gpu_target,
+                options=options,
+            )
+            if compiled is not None:
+                worst = max(worst, compiled_spills(compiled, include_amd_sgpr=is_hip))
+    return worst
+
+
 def prepare_tail_stage(
     dev: torch.device,
+    target: AcceleratorTarget,
     *,
     make_be: Callable[[int, TailConfig], TrellisKVBackend],
 ) -> StageHarness[tuple[int, int], TailConfig]:
-    """Bind short+long (64/256) live-tail runners and 3-regime sparse+window spill probes."""
+    """Bind short+long (64/256) live-tail runners and runtime + general-i64 spill probes."""
     probe_inputs = _make_tail_probes(dev)
     empty_pages = (None, torch.zeros((1,), dtype=torch.int32, device=dev), 0)
 
     def spills(shape: tuple[int, int], cfg: TailConfig) -> int:
         be = make_be(shape[0], cfg)
-        return triton_spills(
+        rt_spills = triton_spills(
             trellis_triton._live_tail_attn_kernel,
             [
                 lambda q_p=q_p, tail_p=tail_p, sparse_p=sparse_p: run_attn(
@@ -317,6 +409,7 @@ def prepare_tail_stage(
                 for q_p, tail_p, sparse_p in probe_inputs[shape[0]]
             ],
         )
+        return max(rt_spills, _tail_i64_spills(target, shape, cfg))
 
     def runners(shape: tuple[int, int]) -> list[Callable[[TailConfig], torch.Tensor]]:
         d, m = shape

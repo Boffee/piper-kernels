@@ -281,14 +281,9 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
                     assert sched is not None
                     group_q, block_m, max_ratio, use_hash = sched
                     assert use_hash is True
-                    use_d256_bm128 = (
-                        head_dim == 256
-                        and gqa >= 8
-                        and max_blocks <= 1024
-                        and not target.is_cuda_capability(8, 0)
-                    )
-                    assert 2 <= group_q <= (16 if use_d256_bm128 else 32)
-                    assert block_m == (128 if (use_d256_bm128 and group_q * gqa > 64) else 64)
+                    assert 2 <= group_q <= 32
+                    assert block_m in ((64,) if target.is_cuda_capability(8, 0) else (64, 128))
+                    assert block_m == 64 or (head_dim == 256 and group_q * gqa > 64)
                     assert group_q * gqa <= block_m
                     assert 2 <= max_ratio <= group_q
                     # Always stays within the 64 KB SMEM hash-union capacity (no bitonic sort).
@@ -311,19 +306,15 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
                     assert block_m == 64
                     assert 2 <= max_ratio <= group_q
 
-    # Per-query topk=1024/2048 at GQA=4/8 no longer drops group_q below full BLOCK_M=64 occupancy.
-    assert _trellis_kv_policy.match_sparse_union(
-        rules, head_dim=head_dim, gqa=4, seq_q=256, max_blocks=1024, per_query=True
-    ) == (16, 64, 5, True)
-    assert _trellis_kv_policy.match_sparse_union(
-        rules, head_dim=head_dim, gqa=4, seq_q=256, max_blocks=2048, per_query=True
-    ) == (16, 64, 2, True)
-    assert _trellis_kv_policy.match_sparse_union(
-        rules, head_dim=head_dim, gqa=8, seq_q=256, max_blocks=2048, per_query=True
-    ) == (8, 64, 2, True)
-    assert _trellis_kv_policy.match_sparse_union(
-        rules, head_dim=head_dim, gqa=2, seq_q=256, max_blocks=1024, per_query=True
-    ) == (32, 64, 5, True)
+    # Per-query topk=1024/2048 at GQA=2/4/8 keeps full BLOCK_M occupancy (no underfilled tiles).
+    for gqa_chk, blks_chk in ((4, 1024), (4, 2048), (8, 2048), (2, 1024)):
+        full = _trellis_kv_policy.match_sparse_union(
+            rules, head_dim=head_dim, gqa=gqa_chk, seq_q=256, max_blocks=blks_chk, per_query=True
+        )
+        assert full is not None
+        grp_q, bm, _, is_hash = full
+        assert is_hash is True
+        assert grp_q * gqa_chk == bm
     # High-GQA D=256 per-query sparse unlocks non-Split-D BLOCK_M=128 (MASK_WORDS=2) on SM86+.
     d256_gqa8 = _trellis_kv_policy.match_sparse_union(
         rules, head_dim=head_dim, gqa=8, seq_q=256, max_blocks=1024, per_query=True

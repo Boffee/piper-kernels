@@ -19,7 +19,7 @@ import shutil
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager, redirect_stdout, suppress
 from contextvars import ContextVar
@@ -240,8 +240,10 @@ def _disk_cache_hash(
     """Return ``(cache_hash, already_on_disk)`` matching ``triton.compile``."""
     src_any: Any = src
     backend_any: Any = backend
-    options_any: Any = options
-    parsed_opts = backend_any.parse_options(dict(options_any.__dict__, **src_any.parse_options()))
+    raw_opts = (
+        dict(options) if isinstance(options, Mapping) else dict(getattr(options, "__dict__", {}))
+    )
+    parsed_opts = backend_any.parse_options({**raw_opts, **src_any.parse_options()})
     key = get_cache_key(src_any, backend_any, parsed_opts, env_vars=env_vars)
     hook = getattr(knobs.runtime, "add_stages_inspection_hook", None)
     if hook is not None:
@@ -252,6 +254,49 @@ def _disk_cache_hash(
     metadata_filename = f"{src_any.name[:150]}.json"
     metadata_group = get_cache_manager(cache_hash).get_group(metadata_filename) or {}
     return cache_hash, metadata_group.get(metadata_filename) is not None
+
+
+def _build_compile_job(
+    src: object,
+    tgt: object,
+    backend: object,
+    options: object,
+    *,
+    env_vars: dict[str, str],
+    skip_hashes: set[str],
+) -> CompileJob | None:
+    """Build a pickleable ``CompileJob`` for an uncached Triton/Gluon ``ASTSource``."""
+    src_any: Any = src
+    jit_fn = src_any.fn
+    module = getattr(jit_fn.fn, "__module__", "")
+    qualname = getattr(jit_fn.fn, "__qualname__", "")
+    if not module or not qualname or "<locals>" in qualname:
+        return None
+    cache_hash, on_disk = _disk_cache_hash(src, backend, options, env_vars)
+    cached = on_disk and (
+        getattr(tgt, "backend", None) != "cuda" or read_cuda_spill_stores(cache_hash) is not None
+    )
+    if cached or cache_hash in skip_hashes:
+        return None
+    raw_opts = (
+        dict(options) if isinstance(options, Mapping) else dict(getattr(options, "__dict__", {}))
+    )
+    job = CompileJob(
+        cache_hash=cache_hash,
+        module=module,
+        qualname=qualname,
+        is_gluon=isinstance(jit_fn, GluonJITFunction),
+        signature=dict(src_any.signature),
+        constexprs=dict(src_any.constants),
+        attrs=dict(src_any.attrs),
+        target=tgt,
+        options=raw_opts,
+    )
+    try:
+        pickle.dumps(job)
+    except Exception:
+        return None
+    return job
 
 
 class PrecompilePool:
@@ -282,15 +327,25 @@ class PrecompilePool:
         env_vars = get_cache_invalidating_env_vars()
         seen_mem: set[tuple[int, object]] = set()
         jobs: dict[str, CompileJob] = {}
-        attempted = self._attempted
+        skip_hashes = set(self._attempted)
 
         jit_cls: Any = JITFunction
+        triton_mod: Any = triton
         orig_run = jit_cls.run
         orig_do_compile = jit_cls._do_compile
+        orig_compile = triton_mod.compile
 
         def _warmup_only_run(jit_self: object, *args: object, **kwargs: object) -> object:
             kwargs["warmup"] = True
             return orig_run(jit_self, *args, **kwargs)
+
+        def _enqueue(src: object, tgt: object, backend: object, options: object) -> None:
+            job = _build_compile_job(
+                src, tgt, backend, options, env_vars=env_vars, skip_hashes=skip_hashes
+            )
+            if job is not None:
+                skip_hashes.add(job.cache_hash)
+                jobs[job.cache_hash] = job
 
         def _capture_do_compile(
             jit_self: object,
@@ -306,45 +361,30 @@ class PrecompilePool:
             if mem_key in seen_mem:
                 return None
             seen_mem.add(mem_key)
-
             jit_any: Any = jit_self
-            module = getattr(jit_any.fn, "__module__", "")
-            qualname = getattr(jit_any.fn, "__qualname__", "")
-            if not module or not qualname or "<locals>" in qualname:
-                return None
-
             _, _, tgt, backend, _ = jit_any.device_caches[device]
             src = jit_any.ASTSource(jit_any, signature, constexprs, attrs)
-            cache_hash, on_disk = _disk_cache_hash(src, backend, options, env_vars)
-            cached = on_disk and (
-                getattr(tgt, "backend", None) != "cuda"
-                or read_cuda_spill_stores(cache_hash) is not None
-            )
-            if cached or cache_hash in attempted or cache_hash in jobs:
-                return None
+            _enqueue(src, tgt, backend, options)
+            return None
 
-            options_any: Any = options
-            job = CompileJob(
-                cache_hash=cache_hash,
-                module=module,
-                qualname=qualname,
-                is_gluon=isinstance(jit_self, GluonJITFunction),
-                signature=signature,
-                constexprs=constexprs,
-                attrs=attrs,
-                target=tgt,
-                options=dict(options_any.__dict__),
-            )
-            try:
-                pickle.dumps(job)
-            except Exception:
-                return None
-            jobs[cache_hash] = job
+        def _capture_triton_compile(
+            src: object,
+            target: object = None,
+            options: object = None,
+            *args: object,
+            **kwargs: object,
+        ) -> object:
+            if not isinstance(src, (ASTSource, GluonASTSource)) or not isinstance(
+                target, GPUTarget
+            ):
+                return orig_compile(src, target, options, *args, **kwargs)
+            _enqueue(src, target, make_backend(target), options or {})
             return None
 
         token = _CAPTURING.set(True)
         jit_cls.run = _warmup_only_run
         jit_cls._do_compile = _capture_do_compile
+        triton_mod.compile = _capture_triton_compile
         try:
             for probe in probes:
                 try:
@@ -354,6 +394,7 @@ class PrecompilePool:
         finally:
             jit_cls.run = orig_run
             jit_cls._do_compile = orig_do_compile
+            triton_mod.compile = orig_compile
             _CAPTURING.reset(token)
 
         return list(jobs.values())
