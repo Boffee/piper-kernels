@@ -7,7 +7,7 @@ typed dataclasses via :func:`piper_kernels._tuning_io.load_arch_tunings`).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -36,22 +36,32 @@ class NvidiaGemmRule:
 
 
 @dataclass(frozen=True, slots=True)
-class NvidiaGemvTuning:
-    """Per-GPU NVIDIA ``dp4a`` W8A8 GEMV tuning overrides."""
+class NvidiaGemvConfig:
+    """Static leaf knobs for one NVIDIA ``dp4a`` W8A8 GEMV regime."""
 
+    warps_n: int
+    rows_per_warp: int
+    warps_k: int = 1
+    max_split_k: int = 1
+    maxnreg: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NvidiaGemvRule:
+    """First-match workload rule for NVIDIA ``dp4a`` W8A8 GEMV."""
+
+    cfg: NvidiaGemvConfig
+    block_size: int | None = None
+    max_rows: int | None = None
+    max_n_per_sm: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NvidiaGemvTuning:
+    """Per-GPU parameters and regime rule table for NVIDIA ``dp4a`` W8A8 GEMV."""
+
+    rules: tuple[NvidiaGemvRule, ...]
     max_rows: int = 8
-    warps_k_cap_large_m: int = 4
-    enable_warps_n2_bs256: bool = False
-    max_rpw_bs128: int = 4
-    max_rpw_bs256_small_m: int = 4
-    max_rpw_bs256_large_m: int = 2
-    warps_n2_maxnreg_m12: int | None = None
-    warps_n2_maxnreg_m34: int | None = None
-    maxnreg_bs256_wk_m1: int | None = None
-    maxnreg_bs256_wk_m2p: int | None = None
-    maxnreg_bs128_small_m: int | None = None
-    maxnreg_bs128_large_m: int | None = None
-    uncap_multi_bs128_m1: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,10 +90,11 @@ class NvidiaArchTuning:
 
     use_pdl: bool
     gemm: NvidiaGemmTuning
-    gemv: NvidiaGemvTuning = field(default_factory=NvidiaGemvTuning)
-    scratch: NvidiaScratchTuning = field(default_factory=NvidiaScratchTuning)
+    gemv: NvidiaGemvTuning
+    scratch: NvidiaScratchTuning = NvidiaScratchTuning()
 
 
+_VALID_GEMV_BLOCK_SIZES = (64, 128, 256)
 _MAX_GEMM_BLOCK_K = 128
 _SM80_OPTIN_SMEM_BYTES = 163_840
 _DEFAULT_OPTIN_SMEM_BYTES = 98_304
@@ -119,20 +130,29 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
         raise ValueError(f"{label}: invalid scratch thresholds {sc}")
 
     gv = tuning.gemv
-    if not 1 <= gv.max_rows <= 8 or not _is_power_of_2(gv.warps_k_cap_large_m):
-        raise ValueError(f"{label}: invalid gemv bounds {gv}")
-    for rpw in (gv.max_rpw_bs128, gv.max_rpw_bs256_small_m, gv.max_rpw_bs256_large_m):
-        if rpw not in (1, 2, 4):
-            raise ValueError(f"{label}: gemv max_rpw must be in (1, 2, 4), got {rpw}")
-    for name, val in (
-        ("warps_n2_maxnreg_m12", gv.warps_n2_maxnreg_m12),
-        ("warps_n2_maxnreg_m34", gv.warps_n2_maxnreg_m34),
-        ("maxnreg_bs256_wk_m1", gv.maxnreg_bs256_wk_m1),
-        ("maxnreg_bs256_wk_m2p", gv.maxnreg_bs256_wk_m2p),
-        ("maxnreg_bs128_small_m", gv.maxnreg_bs128_small_m),
-        ("maxnreg_bs128_large_m", gv.maxnreg_bs128_large_m),
+    if not 1 <= gv.max_rows <= 8 or not gv.rules:
+        raise ValueError(f"{label}: invalid gemv bounds or empty rules: {gv}")
+    for rule in gv.rules:
+        cfg = rule.cfg
+        if (
+            (rule.block_size is not None and rule.block_size not in _VALID_GEMV_BLOCK_SIZES)
+            or (rule.max_rows is not None and not 1 <= rule.max_rows <= gv.max_rows)
+            or (rule.max_n_per_sm is not None and rule.max_n_per_sm <= 0)
+            or cfg.warps_n not in (1, 2, 4)
+            or cfg.rows_per_warp not in (1, 2, 4)
+            or cfg.warps_k not in (1, 2, 4, 8, 16)
+            or (cfg.warps_k > 1 and cfg.warps_n != 1)
+            or cfg.max_split_k not in (1, 2, 4, 8)
+        ):
+            raise ValueError(f"{label}: invalid NvidiaGemvRule {rule}")
+        _check_maxnreg(cfg.maxnreg, label=label, field_name="gemv.rule.cfg.maxnreg")
+    last_gemv = gv.rules[-1]
+    if (
+        last_gemv.block_size is not None
+        or last_gemv.max_rows is not None
+        or last_gemv.max_n_per_sm is not None
     ):
-        _check_maxnreg(val, label=label, field_name=name)
+        raise ValueError(f"{label}: gemv.rules must end with an unconditional catch-all rule")
 
     gm = tuning.gemm
     if (
@@ -191,6 +211,26 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     return ARCH_TUNINGS["sm80"]
 
 
+def match_gemv_config(
+    arch: NvidiaArchTuning,
+    *,
+    block_size: int,
+    rows: int,
+    out_features: int,
+    num_sms: int,
+) -> NvidiaGemvConfig:
+    """Match the first NVIDIA ``dp4a`` W8A8 GEMV config for ``(block_size, rows, N, SMs)``."""
+    sms = max(1, num_sms)
+    for rule in arch.gemv.rules:
+        if (
+            (rule.block_size is None or rule.block_size == block_size)
+            and (rule.max_rows is None or rows <= rule.max_rows)
+            and (rule.max_n_per_sm is None or out_features <= rule.max_n_per_sm * sms)
+        ):
+            return rule.cfg
+    return arch.gemv.rules[-1].cfg
+
+
 def gemm_max_rows(
     arch: NvidiaArchTuning,
     *,
@@ -216,9 +256,12 @@ __all__ = [
     "NvidiaGemmRegimeConfig",
     "NvidiaGemmRule",
     "NvidiaGemmTuning",
+    "NvidiaGemvConfig",
+    "NvidiaGemvRule",
     "NvidiaGemvTuning",
     "NvidiaScratchTuning",
     "gemm_max_rows",
+    "match_gemv_config",
     "resolve_arch_tuning",
     "validate_tuning",
 ]

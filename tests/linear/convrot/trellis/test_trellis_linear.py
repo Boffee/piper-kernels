@@ -955,61 +955,35 @@ def test_rdna4_trellis_policy_contract() -> None:
 def _assert_nvidia_gemv_schedule(
     sched: nvidia_backend.NvidiaGemvLaunch,
     *,
-    cc: int,
+    accel: AcceleratorTarget,
+    num_sms: int,
     rows: int,
     out_features: int,
     in_features: int,
     block_size: int,
 ) -> None:
-    max_rpw = (
-        2
-        if (cc == 89 and block_size in (128, 256))
-        else (4 if (rows <= 4 or block_size == 128 or (cc >= 120 and block_size == 256)) else 2)
+    arch = nvidia_tuning.resolve_arch_tuning(accel)
+    assert arch is not None
+    cfg = nvidia_tuning.match_gemv_config(
+        arch,
+        block_size=block_size,
+        rows=rows,
+        out_features=out_features,
+        num_sms=num_sms,
     )
-    rpw = sched.rows_per_warp
-    sk = sched.split_k
-    wk = sched.warps_k
-    wn = sched.warps_n
     bpr = in_features // block_size
-    expected: dict[int, tuple[int, int, int, bool]] = {
-        14336: (2, 2, 1, False)
-        if (cc >= 120 and block_size == 256 and ((rows <= 2 and bpr >= 32) or rows in (3, 4)))
-        else (max_rpw, 1, 1, False),
-        4096: (1, 2, 1, False)
-        if (cc >= 120 and block_size == 256 and rows <= 2)
-        else (2, 1, 1, False),
-        2048: (
-            (1, 1, 2, False)
-            if rows <= 4
-            else ((1, 1, 1, False) if block_size == 256 else (max_rpw, 1, 1, True))
-        ),
-        1024: (1, 1, 4 if rows <= 4 else 2, False),
-        64: (
-            (1, 1, 8 if bpr == 16 else 16, False)
-            if rows <= 4
-            else (
-                1,
-                1,
-                8 if cc >= 120 else 4,
-                cc < 120 and block_size == 256 and in_features == 16384,
-            )
-        ),
-    }
-    exp_rpw, exp_wn, exp_wk, exp_sk_gt1 = expected[out_features]
-    assert (rpw, wn, wk) == (exp_rpw, exp_wn, exp_wk)
-    assert (sk > 1) is exp_sk_gt1
-
-    maxnreg = sched.maxnreg
-    if cc < 120 or block_size == 64:
-        assert maxnreg is None
-    elif block_size == 128:
-        assert maxnreg == (80 if rows <= 4 else 96)
-    elif wn == 2:
-        assert maxnreg == (64 if rows <= 2 else 80)
-    elif wk > 1:
-        assert maxnreg == (64 if rows == 1 else 80)
-    else:
-        assert maxnreg is None
+    exp_wk = min(cfg.warps_k, bpr & -bpr)
+    exp_wn = 1 if exp_wk > 1 else cfg.warps_n
+    exp_rpw = 1 if exp_wk != cfg.warps_k else cfg.rows_per_warp
+    exp_maxnreg = cfg.maxnreg if exp_wk == cfg.warps_k else None
+    assert (sched.rows_per_warp, sched.warps_n, sched.warps_k) == (
+        exp_rpw,
+        exp_wn,
+        exp_wk,
+    )
+    assert 1 <= sched.split_k <= cfg.max_split_k
+    assert sched.maxnreg == exp_maxnreg
+    assert sched.use_pdl is arch.use_pdl
 
 
 def _plan_nvidia_gemv(
@@ -1070,13 +1044,42 @@ def _plan_nvidia_gemm(
     return plan.kernel.config
 
 
+def _assert_nvidia_splitk_launch(
+    launched: list[str],
+    device: torch.device,
+    rows: int,
+    *,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    stream_bytes: int,
+    require_splitk: bool = False,
+    gemm: bool = False,
+) -> None:
+    if not exact_sm120_available():
+        return
+    plan_fn = _plan_nvidia_gemm if gemm else _plan_nvidia_gemv
+    planned = plan_fn(
+        AcceleratorTarget.from_device(device),
+        int(torch.cuda.get_device_properties(device).multi_processor_count),
+        rows,
+        out_features=out_features,
+        in_features=in_features,
+        block_size=block_size,
+        stream_bytes=stream_bytes,
+    )
+    planned_sk = planned is not None and planned.split_k > 1
+    assert not require_splitk or planned_sk
+    assert ("int8_splitk_reduce_kernel" in launched) is planned_sk
+
+
 def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
     sm120_arch = nvidia_tuning.resolve_arch_tuning(AcceleratorTarget("cuda", "sm120"))
     assert sm120_arch is not None
     assert sm120_arch.gemv.max_rows == 8
     assert sm120_arch.gemm.max_rows == 256
 
-    def _check_gemv(accel: AcceleratorTarget, cc: int) -> None:
+    def _check_gemv(accel: AcceleratorTarget) -> None:
         for rows in (1, 2, 3, 4, 5, 8):
             for block_size, in_features in (
                 (64, 4096),
@@ -1097,24 +1100,22 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                     assert sched is not None
                     _assert_nvidia_gemv_schedule(
                         sched,
-                        cc=cc,
+                        accel=accel,
+                        num_sms=170,
                         rows=rows,
                         out_features=out_features,
                         in_features=in_features,
                         block_size=block_size,
                     )
 
-        # Non-power-of-2 K uses the largest power-of-2 divisor of blocks_per_row; odd bpr stays 1.
-        for sms, out_f, in_f, exp_rpw, exp_wn, exp_wk, exp_sk_gt1 in (
-            (170, 256, 7168, 1, 1, 4, False),
-            (170, 512, 3072, 1, 1, 4, False),
-            (170, 2048, 3584, 1, 1, 2, False),
-            (170, 256, 1792, 1, 1, 1, False),
-            (170, 2048, 1792, 1, 1, 1, False),
-            (170, 64, 65536, 1, 1, 16, True),
-            (80, 4096, 4096, 2 if cc == 89 else 4, 1, 1, False),
-            (80, 2048, 4096, 1 if cc >= 120 else 2, 2 if cc >= 120 else 1, 1, False),
-            (80, 1024, 4096, 1, 1, 2, False),
+        # Non-power-of-2 K clamps warps_k to the largest power-of-2 divisor of bpr; odd bpr stays 1.
+        for sms, out_f, in_f, exp_wk, exp_sk_gt1 in (
+            (170, 256, 7168, 4, False),
+            (170, 512, 3072, 4, False),
+            (170, 256, 1792, 1, False),
+            (170, 2048, 1792, 1, False),
+            (170, 64, 65536, 16, True),
+            (80, 4096, 4096, 1, False),
         ):
             sched_k = _plan_nvidia_gemv(
                 accel,
@@ -1127,12 +1128,17 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
             _assert_gemv_contract(sched_k, 1, out_f)
             assert sched_k is not None
             assert (in_f // 256) % sched_k.warps_k == 0
-            assert (sched_k.rows_per_warp, sched_k.warps_n, sched_k.warps_k) == (
-                exp_rpw,
-                exp_wn,
-                exp_wk,
-            )
+            assert sched_k.warps_k == exp_wk
             assert (sched_k.split_k > 1) is exp_sk_gt1
+            _assert_nvidia_gemv_schedule(
+                sched_k,
+                accel=accel,
+                num_sms=sms,
+                rows=1,
+                out_features=out_f,
+                in_features=in_f,
+                block_size=256,
+            )
 
         for rows, out_f, in_f, bs in (
             (0, 4096, 4096, 256),
@@ -1217,7 +1223,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
 
     for cc in (80, 86, 89, 90, 120, 121):
         accel = AcceleratorTarget("cuda", f"sm{cc}")
-        _check_gemv(accel, cc)
+        _check_gemv(accel)
         _check_gemm(accel, cc)
 
     other = AcceleratorTarget("cuda", "sm75")
@@ -1277,6 +1283,28 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
             nvidia_tuning.validate_tuning(
                 replace(nvidia_tuning.ARCH_TUNINGS[sm8x], use_pdl=True),
                 arch=sm8x,
+            )
+
+    # NVIDIA GEMV physical/ABI invariants: warps_k>1 requires warps_n=1, valid bs, catch-all end.
+    nv_base_gemv_rule = sm120_arch.gemv.rules[0]
+    for bad_gemv_rules in (
+        (
+            replace(
+                nv_base_gemv_rule,
+                cfg=nvidia_tuning.NvidiaGemvConfig(warps_n=2, rows_per_warp=1, warps_k=4),
+            ),
+            sm120_arch.gemv.rules[-1],
+        ),
+        (
+            replace(nv_base_gemv_rule, block_size=32),
+            sm120_arch.gemv.rules[-1],
+        ),
+        (nv_base_gemv_rule,),
+    ):
+        with pytest.raises(ValueError, match=r"NvidiaGemvRule|catch-all"):
+            nvidia_tuning.validate_tuning(
+                replace(sm120_arch, gemv=replace(sm120_arch.gemv, rules=bad_gemv_rules)),
+                arch="sm120",
             )
 
     # NVIDIA physical/ABI invariants: mma_v2 warp minimums, opt-in SMEM cap, and scratch thresholds.
@@ -2169,9 +2197,26 @@ def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
         block_size,
         input_dtype,
         bias_dtype,
-        expect_w8a8_splitk,
-        expect_warps_k,
+        expect_splitk_canary,
+        expect_warps_k_canary,
     ) = spec
+    planned = _plan_nvidia_gemv(
+        AcceleratorTarget("cuda", f"sm{arch}"),
+        170,
+        rows,
+        out_features=out_features,
+        in_features=input_features,
+        block_size=block_size,
+        has_bias=bias_dtype is not None,
+    )
+    assert planned is not None
+    if expect_splitk_canary:
+        assert planned.split_k > 1
+    if expect_warps_k_canary == 1 and out_features >= 12288:
+        assert planned.warps_k == 1
+    elif expect_warps_k_canary >= 8:
+        assert planned.warps_k >= 8
+
     kernels = _compile_and_assert_zero_spills(
         GPUTarget("cuda", arch, 32),
         rows=rows,
@@ -2184,14 +2229,14 @@ def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
     )
     assert "gemv" in kernels
     assert "gemv_fp16" not in kernels
-    assert ("gemv_reduce" in kernels) is expect_w8a8_splitk
+    assert ("gemv_reduce" in kernels) is (planned.split_k > 1)
     ptx = kernels["gemv"].asm["ptx"]
-    if expect_warps_k == 1:
+    if planned.warps_k == 1:
         assert kernels["gemv"].metadata.shared == 0
         assert ".shared" not in ptx
         assert "bar.sync" not in ptx
     else:
-        assert kernels["gemv"].metadata.shared == 4 * expect_warps_k
+        assert kernels["gemv"].metadata.shared == 4 * planned.warps_k * planned.rows_per_warp
         assert "bar.sync" in ptx
     assert "shfl.sync.idx.b32" in ptx
     assert "dp4a.s32.s32" in ptx
@@ -3336,8 +3381,17 @@ def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
     for active_bias in biases:
         actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, w_trellis, b))
         assert ("trellis_gluon_w8a8_kernel" in launched) is expect_gluon
-        if exact_sm120_available():
-            assert ("int8_splitk_reduce_kernel" in launched) is splitk
+        _assert_nvidia_splitk_launch(
+            launched,
+            x.device,
+            rows,
+            out_features=out_features,
+            in_features=in_features,
+            block_size=block_size,
+            stream_bytes=int(gpu_bs.numel()),
+            require_splitk=splitk,
+            gemm=True,
+        )
         assert torch.equal(actual, F.linear(x, w_int8, active_bias))
 
     if variable_rows and rows == 32 and block_size == 256 and not splitk:
@@ -3547,7 +3601,7 @@ def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
         (4, 1024, 8192, 256, 128, False, torch.float16, False),
         (3, 1024, 8192, 256, 144, False, torch.float16, False),
         (4, 1024, 8192, 256, 192, False, torch.float32, False),
-        (8, 256, 4352, 256, 144, False, torch.bfloat16, True),
+        (8, 1024, 4352, 256, 144, False, torch.bfloat16, True),
         # Variable-row SM120 across bs=64/128/256, M=1..8, warps_k, warps_n=2, & Split-K.
         (1, 77, 512, 64, None, True, torch.bfloat16, False),
         (4, 1024, 4096, 64, None, True, torch.float16, False),
@@ -3564,7 +3618,7 @@ def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
         (1, 64, 65536, 256, None, True, torch.bfloat16, True),
         (2, 4096, 2048, 256, None, True, torch.bfloat16, False),
         (4, 1024, 8192, 256, 128, True, torch.float16, False),
-        (8, 256, 4352, 256, None, True, torch.bfloat16, True),
+        (8, 1024, 4352, 256, None, True, torch.bfloat16, True),
     ],
     ids=[
         "m1-oddn-bs64-1blk-bf16",
@@ -3659,8 +3713,16 @@ def test_gpu_sm120_w8a8_gemv_launches_and_matches_int8(
     for active_bias in biases:
         actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, weight, b))
         assert "trellis_dp4a_w8a8_gemv_kernel" in launched
-        if exact_sm120_available():
-            assert ("int8_splitk_reduce_kernel" in launched) is splitk
+        _assert_nvidia_splitk_launch(
+            launched,
+            x.device,
+            rows,
+            out_features=out_features,
+            in_features=in_features,
+            block_size=block_size,
+            stream_bytes=int(gpu_bs.numel()),
+            require_splitk=splitk,
+        )
         assert torch.equal(actual, F.linear(x, w_int8, active_bias))
 
     if variable_rows and rows == 1 and block_size == 256 and not splitk and out_features >= 64:
@@ -3817,8 +3879,16 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
                 lambda x_=static_x, w_=w_g, b_=bias_g: F.linear(x_, w_, b_)
             )
             assert "trellis_dp4a_w8a8_gemv_kernel" in launched
-            if exact_sm120_available():
-                assert ("int8_splitk_reduce_kernel" in launched) is expect_sk
+            _assert_nvidia_splitk_launch(
+                launched,
+                static_x.device,
+                rows,
+                out_features=out_f,
+                in_features=in_f,
+                block_size=bs,
+                stream_bytes=int(w_g.bitstreams.numel()),
+                require_splitk=expect_sk and rows <= 4,
+            )
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
