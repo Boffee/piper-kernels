@@ -13,12 +13,12 @@ import triton.language as tl
 from piper_kernels.ops._linear.convrot.int8.triton import scaled_int8_matmul
 
 
-class _MatmulPlan(Protocol):
-    matmul_block_m: int
-    matmul_block_n: int
-    matmul_block_k: int
-    matmul_num_warps: int
-    matmul_num_stages: int
+class _GemmPlan(Protocol):
+    gemm_block_m: int
+    gemm_block_n: int
+    gemm_block_k: int
+    gemm_num_warps: int
+    gemm_num_stages: int
 
 
 @triton.jit
@@ -124,7 +124,7 @@ def legacy_matmul(
     weight: torch.Tensor,
     scale: torch.Tensor,
     out: torch.Tensor,
-    plan: _MatmulPlan,
+    plan: _GemmPlan,
     *,
     bias: torch.Tensor | None = None,
     second_projection: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
@@ -137,8 +137,8 @@ def legacy_matmul(
     second_weight, second_scale, second_bias = (
         (weight, scale, None) if second_projection is None else second_projection
     )
-    group_m = 16 if (plan.matmul_block_m, plan.matmul_block_n) == (128, 256) else 0
-    num_n_tiles = triton.cdiv(n, plan.matmul_block_n) * (2 if paired else 1)
+    group_m = 16 if (plan.gemm_block_m, plan.gemm_block_n) == (128, 256) else 0
+    num_n_tiles = triton.cdiv(n, plan.gemm_block_n) * (2 if paired else 1)
     if not m or not n:
         return out
 
@@ -159,25 +159,23 @@ def legacy_matmul(
             k,
             out.stride(-2),
             offset,
-            block_m=plan.matmul_block_m,
-            block_n=plan.matmul_block_n,
-            block_k=plan.matmul_block_k,
+            block_m=plan.gemm_block_m,
+            block_n=plan.gemm_block_n,
+            block_k=plan.gemm_block_k,
             has_bias=bias is not None,
             paired=paired,
             second_has_bias=second_bias is not None,
-            aligned_tiles=aligned_m
-            and n % plan.matmul_block_n == 0
-            and k % plan.matmul_block_k == 0,
+            aligned_tiles=aligned_m and n % plan.gemm_block_n == 0 and k % plan.gemm_block_k == 0,
             group_m=group_m,
-            num_warps=plan.matmul_num_warps,
-            num_stages=plan.matmul_num_stages,
+            num_warps=plan.gemm_num_warps,
+            num_stages=plan.gemm_num_stages,
         )
 
     if split_tail and group_m:
-        if m // plan.matmul_block_m:
-            launch(m // plan.matmul_block_m, 0, aligned_m=True)
-        if m % plan.matmul_block_m:
-            launch(1, m // plan.matmul_block_m, aligned_m=False)
+        if m // plan.gemm_block_m:
+            launch(m // plan.gemm_block_m, 0, aligned_m=True)
+        if m % plan.gemm_block_m:
+            launch(1, m // plan.gemm_block_m, aligned_m=False)
     else:
-        launch(triton.cdiv(m, plan.matmul_block_m), 0, aligned_m=m % plan.matmul_block_m == 0)
+        launch(triton.cdiv(m, plan.gemm_block_m), 0, aligned_m=m % plan.gemm_block_m == 0)
     return out

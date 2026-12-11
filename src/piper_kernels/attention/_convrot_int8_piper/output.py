@@ -13,7 +13,7 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import
 )
 from piper_kernels.attention._piper import _quantized_dispatch as attention
 from piper_kernels.attention._validation import validate_attention_gate, validate_attention_sinks
-from piper_kernels.ops._linear.convrot.int8 import _backend as linear_backend
+from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 from piper_kernels.weights._convrot.int8._quantization import validate_activation_scale
 
 from . import _backend, _schedule, query

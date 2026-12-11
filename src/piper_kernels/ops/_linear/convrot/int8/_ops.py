@@ -17,7 +17,7 @@ from piper_kernels._input_activations import (
 )
 from piper_kernels._validation import reject_autograd
 
-from . import _backend
+from . import dispatch
 
 
 @torch.library.custom_op("piper_kernels::convrot_int8_linear", mutates_args=())
@@ -44,7 +44,7 @@ def linear(
         gate_alpha=gate_alpha,
         up_bias=up_bias,
     )
-    return _backend.require_linear_backend(input).linear(
+    return dispatch.require_linear_backend(input).linear(
         input,
         weight_qdata,
         weight_scale,
@@ -107,7 +107,7 @@ def prepare_input(
         gate_alpha=gate_alpha,
         up_bias=up_bias,
     )
-    return _backend.select_preparation_backend(input).prepare_input(
+    return dispatch.select_preparation_backend(input).prepare_input(
         input,
         group_size,
         act.activation_fn,
@@ -157,7 +157,7 @@ def linear_prepared(
     logical_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Dispatch the stable linear_prepared operation to a supported implementation."""
-    return _backend.require_linear_backend(input_qdata).linear_prepared(
+    return dispatch.require_linear_backend(input_qdata).linear_prepared(
         input_qdata, input_scale, weight_qdata, weight_scale, bias, logical_dtype
     )
 
@@ -223,7 +223,7 @@ def linear_projections(
             input_qdata.new_empty((*leading, wq.shape[0]), dtype=logical_dtype)
             for wq in weight_qdata
         ]
-    return _backend.require_linear_backend(input_qdata).linear_prepared_multi(
+    return dispatch.require_linear_backend(input_qdata).linear_prepared_multi(
         input_qdata,
         input_scale,
         weight_qdata,

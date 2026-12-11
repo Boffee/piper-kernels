@@ -24,7 +24,7 @@ from piper_kernels.ops._linear._splitk import (
     select_int8_split_k_for_tiles,
 )
 
-from ._plan import LinearExecutionPlan
+from .contracts import LinearExecutionPlan
 
 _INT8_SPLITK_MAX_ROWS = 16
 INT8_SPLITK_REDUCE_BLOCK_N = 256
@@ -427,7 +427,7 @@ def _store_tile(
 
 
 @triton.jit
-def int8_matmul_kernel(
+def int8_gemm_kernel(
     input_ptr,
     weight_ptr,
     output_ptr,
@@ -495,11 +495,11 @@ def int8_matmul_kernel(
 
 
 # A runtime M and per-tile tail branch keep one compiled kernel per schedule.
-dynamic_m_int8_matmul_kernel = triton.jit(do_not_specialize=["m"])(int8_matmul_kernel.fn)
+dynamic_m_int8_gemm_kernel = triton.jit(do_not_specialize=["m"])(int8_gemm_kernel.fn)
 
 
 @triton.jit
-def int8_residual_matmul_kernel(
+def int8_residual_gemm_kernel(
     input_ptr,
     weight_ptr,
     output_ptr,
@@ -682,7 +682,7 @@ def select_int8_split_k(
 
 
 @triton.jit(do_not_specialize=["m", "split_k"])
-def int8_matmul_splitk_kernel(
+def int8_gemm_splitk_kernel(
     input_ptr,
     weight_ptr,
     second_weight_ptr,
@@ -807,7 +807,7 @@ def int8_splitk_reduce_kernel(
     tl.store(output_ptr + row * output_row_stride + col_offs_i64, result, mask=n_valid)
 
 
-def launch_int8_matmul_splitk(
+def launch_int8_gemm_splitk(
     input_qdata: torch.Tensor,
     weight_qdata: torch.Tensor,
     output: torch.Tensor,
@@ -839,7 +839,7 @@ def launch_int8_matmul_splitk(
     reduce_tiles = triton.cdiv(n, INT8_SPLITK_REDUCE_BLOCK_N) * (2 if paired else 1)
     extra_options = {} if compiler_options is None else dict(compiler_options)
     with device_context(input_qdata.device):
-        int8_matmul_splitk_kernel[(m_tiles, n_tiles, split_k)](
+        int8_gemm_splitk_kernel[(m_tiles, n_tiles, split_k)](
             input_qdata,
             weight_qdata,
             second_weight,
@@ -879,7 +879,7 @@ def launch_int8_matmul_splitk(
         )
 
 
-def try_launch_int8_matmul_splitk(
+def try_launch_int8_gemm_splitk(
     input_qdata: torch.Tensor,
     weight_qdata: torch.Tensor,
     output: torch.Tensor,
@@ -936,7 +936,7 @@ def try_launch_int8_matmul_splitk(
         paired=paired,
         split_k=split_k,
     )
-    launch_int8_matmul_splitk(
+    launch_int8_gemm_splitk(
         input_qdata,
         weight_qdata,
         output,
@@ -983,7 +983,7 @@ def splitk_accumulator_seed(
     return rdna4_int8_accumulator_seed(target, split_reduction, output_tiles * split_k)
 
 
-def launch_int8_matmul(
+def launch_int8_gemm(
     input_qdata: torch.Tensor,
     weight_qdata: torch.Tensor,
     output: torch.Tensor,
@@ -1006,7 +1006,7 @@ def launch_int8_matmul(
     plan = execution_plan
     m, k = input_qdata.shape
     n = weight_qdata.shape[0]
-    if try_launch_int8_matmul_splitk(
+    if try_launch_int8_gemm_splitk(
         input_qdata,
         weight_qdata,
         output,
@@ -1017,22 +1017,22 @@ def launch_int8_matmul(
         second_scale,
         second_bias,
         paired=paired,
-        block_m=plan.matmul_block_m,
-        block_n=plan.matmul_block_n,
-        block_k=plan.matmul_block_k,
+        block_m=plan.gemm_block_m,
+        block_n=plan.gemm_block_n,
+        block_k=plan.gemm_block_k,
         group_m=group_m,
         explicit_bias_fma=explicit_bias_fma,
-        num_warps=plan.matmul_num_warps,
-        num_stages=plan.matmul_num_stages,
+        num_warps=plan.gemm_num_warps,
+        num_stages=plan.gemm_num_stages,
         target=target,
         compiler_options=compiler_options,
     ):
         return
-    num_n_tiles = triton.cdiv(n, plan.matmul_block_n) * (2 if paired else 1)
-    row_block_count = triton.cdiv(m, plan.matmul_block_m)
+    num_n_tiles = triton.cdiv(n, plan.gemm_block_n) * (2 if paired else 1)
+    row_block_count = triton.cdiv(m, plan.gemm_block_m)
     output_tiles = row_block_count * num_n_tiles
     grid = (output_tiles,) if group_m else (row_block_count, num_n_tiles)
-    kernel = int8_matmul_kernel if specialize_m else dynamic_m_int8_matmul_kernel
+    kernel = int8_gemm_kernel if specialize_m else dynamic_m_int8_gemm_kernel
     accumulator_seed = (
         rdna4_int8_accumulator_seed(target, k, output_tiles)
         if target is not None and target.is_amd_hip
@@ -1054,21 +1054,21 @@ def launch_int8_matmul(
             n,
             k,
             output.stride(0),
-            block_m=plan.matmul_block_m,
-            block_n=plan.matmul_block_n,
-            block_k=plan.matmul_block_k,
+            block_m=plan.gemm_block_m,
+            block_n=plan.gemm_block_n,
+            block_k=plan.gemm_block_k,
             has_bias=bias is not None,
             paired=paired,
             second_has_bias=second_bias is not None,
-            aligned_m=specialize_m and m % plan.matmul_block_m == 0,
-            aligned_nk=n % plan.matmul_block_n == 0 and k % plan.matmul_block_k == 0,
+            aligned_m=specialize_m and m % plan.gemm_block_m == 0,
+            aligned_nk=n % plan.gemm_block_n == 0 and k % plan.gemm_block_k == 0,
             group_m=group_m,
             explicit_bias_fma=explicit_bias_fma,
             per_tile_tail=bool(group_m) or not specialize_m,
             accumulator_seed=accumulator_seed,
             **extra_options,
-            num_stages=plan.matmul_num_stages,
-            num_warps=plan.matmul_num_warps,
+            num_stages=plan.gemm_num_stages,
+            num_warps=plan.gemm_num_warps,
         )
 
 
@@ -1095,3 +1095,20 @@ def compile_int8_multi_kernel(
         aligned_nk=aligned_nk,
         **extra,
     )
+
+
+__all__ = [
+    "INT8_SPLITK_REDUCE_BLOCK_N",
+    "compile_int8_multi_kernel",
+    "dynamic_m_int8_gemm_kernel",
+    "int8_gemm_kernel",
+    "int8_gemm_splitk_kernel",
+    "int8_residual_gemm_kernel",
+    "int8_splitk_reduce_kernel",
+    "launch_int8_gemm",
+    "launch_int8_gemm_splitk",
+    "scaled_int8_matmul",
+    "select_int8_split_k",
+    "splitk_accumulator_seed",
+    "try_launch_int8_gemm_splitk",
+]

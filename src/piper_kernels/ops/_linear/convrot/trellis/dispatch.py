@@ -19,7 +19,7 @@ from piper_kernels.ops._linear._dispatch import (
     group_multi_projection_chunks,
 )
 from piper_kernels.ops._linear._splitk import device_sm_count
-from piper_kernels.ops._linear.convrot.int8 import _backend as convrot_int8_backend
+from piper_kernels.ops._linear.convrot.int8 import dispatch as convrot_int8_backend
 from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out
 
 from .contracts import (

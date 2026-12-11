@@ -1,0 +1,421 @@
+"""AMD RDNA4 1-shot planner backend bridging ``tuning.json`` to ``launch.py``."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.weights._convrot.int8._packing import (
+    fused_preparation_chunks,
+    fused_preparation_warps,
+)
+
+from ..contracts import (
+    GemmOperands,
+    LinearExecutionPlan,
+    MultiGemmOperands,
+    ResidualOperands,
+    SwigluOperands,
+)
+from . import launch
+from .launch import AmdPairedLaunch, AmdResidualLaunch, AmdSharedLaunch
+from .tuning import (
+    PREP_NUM_WARPS_VALUES,
+    AmdArchTuning,
+    AmdGemmConfig,
+    accumulator_seed,
+    match_gemm_config,
+    resolve_arch_tuning,
+    validate_gemm_config,
+)
+from .tuning import supports_target as _tuning_supports_target
+
+if TYPE_CHECKING:
+    import torch
+
+
+def _is_fp16_or_bf16(dtype: torch.dtype) -> bool:
+    return dtype.is_floating_point and dtype.itemsize == 2
+
+
+def validate_execution_plan(
+    plan: LinearExecutionPlan, *, arch: str | None = None
+) -> LinearExecutionPlan:
+    """Validate AMD wave32 preparation warp limits and GEMM tile constraints for ``plan``."""
+    for name in ("fused_num_warps", "rotation_num_warps", "quantization_num_warps"):
+        if getattr(plan, name) not in PREP_NUM_WARPS_VALUES:
+            raise ValueError(f"AMD {name} must be a power of two from 1 through 32")
+    validate_gemm_config(
+        AmdGemmConfig(
+            block_m=plan.gemm_block_m,
+            block_n=plan.gemm_block_n,
+            block_k=plan.gemm_block_k,
+            num_warps=plan.gemm_num_warps,
+            num_stages=plan.gemm_num_stages,
+            group_m=plan.gemm_group_m,
+        ),
+        arch=arch,
+    )
+    return plan
+
+
+def _supports_rdna4_128m_fast_path(
+    arch: AmdArchTuning | None,
+    plan: LinearExecutionPlan,
+    *,
+    in_features: int,
+    out_features: int,
+    rows: int | None = None,
+    output_row_bytes: int | None = None,
+) -> bool:
+    """Check shared RDNA4 128-row schedule and signed-INT32 SRD byte bounds."""
+    if (
+        arch is None
+        or not arch.gemm.enable_128m_fast_path
+        or plan.gemm_block_m != 128
+        or plan.gemm_num_warps != 8
+        or plan.gemm_num_stages != 2
+        or out_features <= 0
+        or in_features <= 0
+        or in_features * out_features >= 2**31
+    ):
+        return False
+    if rows is None:
+        return True
+    if rows <= 64 or output_row_bytes is None:
+        return False
+    padded_rows = (rows + 127) // 128 * 128
+    # Keep input, weight, and output byte/element offsets within signed INT32
+    # so AMDGPU lowers memory ops to SRD buffer instructions.
+    return padded_rows * max(in_features, output_row_bytes) < 2**31
+
+
+def _supports_paired_tile(
+    arch: AmdArchTuning | None,
+    plan: LinearExecutionPlan,
+    *,
+    in_features: int,
+    out_features: int,
+    rows: int | None,
+    output_row_bytes: int,
+) -> bool:
+    return (
+        (plan.gemm_block_n, plan.gemm_block_k) == (256, 64)
+        and out_features % 128 == 0
+        and in_features % 64 == 0
+        and _supports_rdna4_128m_fast_path(
+            arch,
+            plan,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+            output_row_bytes=output_row_bytes,
+        )
+    )
+
+
+def _supports_residual_tile(
+    arch: AmdArchTuning | None,
+    plan: LinearExecutionPlan,
+    logical_dtype: torch.dtype,
+    *,
+    rows: int,
+    in_features: int,
+    out_features: int,
+) -> bool:
+    return (
+        _is_fp16_or_bf16(logical_dtype)
+        and (plan.gemm_block_n, plan.gemm_block_k) in ((128, 128), (256, 64))
+        and out_features % plan.gemm_block_n == 0
+        and in_features % plan.gemm_block_k == 0
+        and _supports_rdna4_128m_fast_path(
+            arch,
+            plan,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+            output_row_bytes=logical_dtype.itemsize * out_features,
+        )
+    )
+
+
+class AmdBackend:
+    """1-shot AMD RDNA4 planner and launcher bound to ``tuning.json`` (or an override)."""
+
+    def __init__(self, arch: AmdArchTuning | None = None) -> None:
+        self._arch = arch
+
+    def _resolve_arch(self, target: AcceleratorTarget) -> AmdArchTuning | None:
+        if self._arch is not None:
+            return self._arch if _tuning_supports_target(target) else None
+        return resolve_arch_tuning(target)
+
+    def supports_target(self, target: AcceleratorTarget) -> bool:
+        """Select supported RDNA4 HIP architectures on Linux and Windows."""
+        return _tuning_supports_target(target)
+
+    def gemm_accumulator_seed(
+        self, target: AcceleratorTarget, in_features: int, output_tiles: int
+    ) -> int:
+        """Return the ``0x155555`` zero-crossing seed for long INT8 reductions when enabled."""
+        arch = self._resolve_arch(target)
+        return 0 if arch is None else accumulator_seed(arch, in_features, output_tiles)
+
+    def select_execution_plan(
+        self,
+        target: AcceleratorTarget,
+        *,
+        in_features: int,
+        rows: int | None = None,
+        out_features: int | None = None,
+    ) -> LinearExecutionPlan:
+        """Select preparation by input width and GEMM tiling by operand shape."""
+        arch = self._resolve_arch(target)
+        if arch is None:
+            raise ValueError(f"ConvRot INT8 execution has no optimized tuning for {target}")
+        if in_features <= 0:
+            raise ValueError("ConvRot preparation row width must be positive")
+        fused_chunks = fused_preparation_chunks(in_features)
+        fused_num_warps = 4 if fused_chunks is None else fused_preparation_warps(fused_chunks[1])
+        cfg = match_gemm_config(arch, in_features=in_features, rows=rows, out_features=out_features)
+        return LinearExecutionPlan(
+            fuse_rotation_quantization=fused_chunks is not None,
+            fused_num_warps=fused_num_warps,
+            rotation_num_warps=4,
+            quantization_num_warps=4,
+            gemm_block_m=cfg.block_m,
+            gemm_block_n=cfg.block_n,
+            gemm_block_k=cfg.block_k,
+            gemm_num_warps=cfg.num_warps,
+            gemm_num_stages=cfg.num_stages,
+            gemm_group_m=cfg.group_m,
+        )
+
+    def supports_paired_gemm(
+        self,
+        target: AcceleratorTarget,
+        plan: LinearExecutionPlan,
+        logical_dtype: torch.dtype,
+        *,
+        rows: int,
+        in_features: int,
+        out_features: int,
+        output_row_stride: int,
+    ) -> bool:
+        """Select the shared-activation dual-accumulator GEMM on enabled RDNA4 GPUs."""
+        return _supports_paired_tile(
+            self._resolve_arch(target),
+            plan,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+            output_row_bytes=logical_dtype.itemsize * output_row_stride,
+        )
+
+    def supports_swiglu_epilogue(
+        self,
+        target: AcceleratorTarget,
+        plan: LinearExecutionPlan,
+        logical_dtype: torch.dtype,
+        *,
+        in_features: int,
+        out_features: int,
+        rows: int | None = None,
+        output_row_stride: int | None = None,
+    ) -> bool:
+        """Return whether aligned RDNA4 16-bit paired GEMMs fuse the SwiGLU epilogue."""
+        if not _is_fp16_or_bf16(logical_dtype):
+            return False
+        stride = out_features if output_row_stride is None else output_row_stride
+        return _supports_paired_tile(
+            self._resolve_arch(target),
+            plan,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+            output_row_bytes=logical_dtype.itemsize * stride,
+        )
+
+    def supports_residual_epilogue(
+        self,
+        target: AcceleratorTarget,
+        plan: LinearExecutionPlan,
+        logical_dtype: torch.dtype,
+        *,
+        rows: int,
+        in_features: int,
+        out_features: int,
+    ) -> bool:
+        """Return whether aligned RDNA4 16-bit GEMMs fuse the residual epilogue."""
+        return _supports_residual_tile(
+            self._resolve_arch(target),
+            plan,
+            logical_dtype,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+        )
+
+    def launch_prepared_linear(
+        self,
+        operands: GemmOperands,
+        *,
+        logical_dtype: torch.dtype,
+        execution_plan: LinearExecutionPlan,
+        target: AcceleratorTarget | None = None,
+    ) -> None:
+        """Launch RDNA4 paired SRD GEMM or shared INT8 GEMM for validated 2-D operands."""
+        m, k = operands.input_qdata.shape
+        n = operands.weight_qdata.shape[0]
+        resolved = (
+            AcceleratorTarget.from_device(operands.input_qdata.device) if target is None else target
+        )
+        arch = self._resolve_arch(resolved)
+        if (
+            operands.paired
+            and arch is not None
+            and _supports_paired_tile(
+                arch,
+                execution_plan,
+                rows=m,
+                in_features=k,
+                out_features=n,
+                output_row_bytes=logical_dtype.itemsize * operands.output.stride(0),
+            )
+        ):
+            output_tiles = ((m + 127) // 128) * (n // 128)
+            launch.launch_paired_gemm(
+                operands,
+                AmdPairedLaunch(
+                    accumulator_seed=accumulator_seed(arch, k, output_tiles),
+                    fuse_swiglu=False,
+                ),
+            )
+            return
+        launch.launch_shared_gemm(operands, AmdSharedLaunch(plan=execution_plan, target=resolved))
+
+    def supports_prepared_swiglu(
+        self,
+        weight_qdata: torch.Tensor,
+        second_weight: torch.Tensor,
+        logical_dtype: torch.dtype,
+        *,
+        rows: int | None = None,
+        execution_plan: LinearExecutionPlan,
+        target: AcceleratorTarget,
+    ) -> bool:
+        """Return whether paired INT8 projections can fuse SwiGLU on this target."""
+        if (
+            weight_qdata.ndim != 2
+            or second_weight.shape != weight_qdata.shape
+            or not weight_qdata.is_contiguous()
+            or not second_weight.is_contiguous()
+        ):
+            return False
+        out_features, in_features = weight_qdata.shape
+        return self.supports_swiglu_epilogue(
+            target,
+            execution_plan,
+            logical_dtype,
+            in_features=in_features,
+            out_features=out_features,
+            rows=rows,
+        )
+
+    def try_launch_prepared_swiglu(
+        self,
+        operands: SwigluOperands,
+        *,
+        execution_plan: LinearExecutionPlan,
+        target: AcceleratorTarget,
+    ) -> bool:
+        """Launch fused RDNA4 SwiGLU GEMM when supported; return False for fallback."""
+        if (
+            not _is_fp16_or_bf16(operands.output.dtype)
+            or not operands.input_qdata.is_contiguous()
+            or not operands.weight_qdata.is_contiguous()
+            or not operands.second_weight.is_contiguous()
+            or operands.second_weight.shape != operands.weight_qdata.shape
+        ):
+            return False
+        m, k = operands.input_qdata.shape
+        n = operands.weight_qdata.shape[0]
+        arch = self._resolve_arch(target)
+        if arch is None or not _supports_paired_tile(
+            arch,
+            execution_plan,
+            rows=m,
+            in_features=k,
+            out_features=n,
+            output_row_bytes=operands.output.dtype.itemsize * operands.output.stride(0),
+        ):
+            return False
+        output_tiles = ((m + 127) // 128) * (n // 128)
+        launch.launch_paired_gemm(
+            operands,
+            AmdPairedLaunch(
+                accumulator_seed=accumulator_seed(arch, k, output_tiles),
+                fuse_swiglu=True,
+            ),
+        )
+        return True
+
+    def try_launch_prepared_residual(
+        self,
+        operands: ResidualOperands,
+        *,
+        execution_plan: LinearExecutionPlan,
+        target: AcceleratorTarget,
+    ) -> bool:
+        """Launch the RDNA4 fused residual GEMM when supported; return False for fallback."""
+        m, k = operands.input_qdata.shape
+        n = operands.weight_qdata.shape[0]
+        arch = self._resolve_arch(target)
+        if arch is None or not _supports_residual_tile(
+            arch,
+            execution_plan,
+            operands.residual_add.base.dtype,
+            rows=m,
+            in_features=k,
+            out_features=n,
+        ):
+            return False
+        output_tiles = ((m + 127) // 128) * (n // execution_plan.gemm_block_n)
+        launch.launch_residual_gemm(
+            operands,
+            AmdResidualLaunch(
+                block_n=execution_plan.gemm_block_n,
+                block_k=execution_plan.gemm_block_k,
+                accumulator_seed=accumulator_seed(arch, k, output_tiles),
+            ),
+        )
+        return True
+
+    def try_launch_multi_gemv(
+        self,
+        target: AcceleratorTarget,
+        weight_qdata: Sequence[torch.Tensor],
+        operands: MultiGemmOperands,
+    ) -> bool:
+        """AMD uses the shared multi-projection Triton kernels."""
+        del target, weight_qdata, operands
+        return False
+
+
+def make_backend(arch: AmdArchTuning | None = None) -> AmdBackend:
+    """Build an AMD backend, either resolving tuning per-target or pinned to ``arch``."""
+    return AmdBackend(arch)
+
+
+BACKEND = make_backend()
+
+__all__ = [
+    "BACKEND",
+    "AmdBackend",
+    "AmdPairedLaunch",
+    "AmdResidualLaunch",
+    "AmdSharedLaunch",
+    "make_backend",
+    "validate_execution_plan",
+]

@@ -62,7 +62,7 @@ def _check_environment() -> None:
     from piper_kernels.attention._piper import _backend as dense  # noqa: PLC0415
     from piper_kernels.attention._sparse_piper import _backend as attention  # noqa: PLC0415
     from piper_kernels.ops._conv3d.convrot.int8 import _ops as convolution  # noqa: PLC0415
-    from piper_kernels.ops._linear.convrot.int8 import _backend as linear  # noqa: PLC0415
+    from piper_kernels.ops._linear.convrot.int8 import dispatch as linear  # noqa: PLC0415
 
     if (
         sys.platform not in ("linux", "win32")

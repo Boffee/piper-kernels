@@ -1,60 +1,37 @@
-"""NVIDIA async-copy Gluon GEMM for ConvRot INT8 projections.
-
-The kernel follows the CUTLASS SM80 INT8 schedule: 16-byte ``cp.async`` copies into
-swizzled shared memory, ``ldmatrix`` operands, and m16n8k32 INT8 MMAs with 64x64 warp tiles.
-Each pipeline stage has its own shared-memory allocation and stage indices stay static, so
-the barrier analysis inserts one barrier per K tile instead of two. Interior tiles whose K
-tiles are whole skip per-element copy masks; edge tiles zero-fill rows and K columns outside the
-problem. The kernel does not specialize on M, so one compiled kernel serves every row count.
-Accumulation is exact INT32, and the epilogue computes
-``(acc * input_scale) * weight_scale`` with bias added through explicit FMAs, which matches
-the shared Triton arithmetic bitwise. The implementation runs on SM8x and SM120;
-architecture policies choose when to use it.
-"""
+"""Pure GPU NVIDIA async-copy Gluon GEMM kernels for ConvRot INT8."""
 
 # Gluon exposes low-level signatures that are not fully modeled by type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportIndexIssue=false, reportOperatorIssue=false, reportGeneralTypeIssues=false
 
 from __future__ import annotations
 
-import torch
-import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._input_activations.gluon import swiglu
-from piper_kernels._residual import ResidualAdd
-from piper_kernels._triton._nvidia_gluon_int8 import (
-    _accumulate,
-    _accumulate_pair,
-)
-from piper_kernels._triton.runtime import device_context
-
-from .policy import NvidiaExecutionPlan
+from piper_kernels._triton._nvidia_gluon_int8 import _accumulate, _accumulate_pair
 
 # Warp tiles are 64x64, so 128x128 uses 2x2 warps, 256x128 uses 4x2, and 128x256 uses 2x4.
-_WARPS_N = 2
+ASYNC_COPY_WARPS_N = 2
 # ``cp.async`` moves at most 16 bytes per thread and instruction.
 _COPY_BYTES = 16
 # Dual-accumulator async-copy SwiGLU splits 128/256 columns into paired 64/128-col halves.
-_SWIGLU_BLOCK_N = 64
-_SWIGLU_WIDE_BLOCK_N = 128
-_SWIGLU_WARPS_M = 4
-_SWIGLU_WIDE_WARPS_M = 2
-_SWIGLU_WIDE_WARPS_N = 4
-_SWIGLU_NUM_WARPS = _SWIGLU_WARPS_M * _WARPS_N
+ASYNC_COPY_SWIGLU_BLOCK_N = 64
+ASYNC_COPY_SWIGLU_WIDE_BLOCK_N = 128
+ASYNC_COPY_SWIGLU_WARPS_M = 4
+ASYNC_COPY_SWIGLU_WIDE_WARPS_M = 2
+ASYNC_COPY_SWIGLU_WIDE_WARPS_N = 4
+ASYNC_COPY_SWIGLU_NUM_WARPS = ASYNC_COPY_SWIGLU_WARPS_M * ASYNC_COPY_WARPS_N
 _SWIGLU_MMA_K = 32
 _SWIGLU_CHUNK_M = 32
 # Stage rounded 16-bit projections in 32-row SMEM chunks so residual epilogues stay spill-free.
 _RESIDUAL_CHUNK_M = 32
 
-_GL_WARPS_N = gl.constexpr(_WARPS_N)
+_GL_WARPS_N = gl.constexpr(ASYNC_COPY_WARPS_N)
 _GL_COPY_BYTES = gl.constexpr(_COPY_BYTES)
-_GL_SWIGLU_BLOCK_N = gl.constexpr(_SWIGLU_BLOCK_N)
-_GL_SWIGLU_WARPS_M = gl.constexpr(_SWIGLU_WARPS_M)
+_GL_SWIGLU_BLOCK_N = gl.constexpr(ASYNC_COPY_SWIGLU_BLOCK_N)
+_GL_SWIGLU_WARPS_M = gl.constexpr(ASYNC_COPY_SWIGLU_WARPS_M)
 _GL_SWIGLU_MMA_K = gl.constexpr(_SWIGLU_MMA_K)
 _GL_SWIGLU_CHUNK_M = gl.constexpr(_SWIGLU_CHUNK_M)
 _GL_RESIDUAL_CHUNK_M = gl.constexpr(_RESIDUAL_CHUNK_M)
@@ -519,7 +496,7 @@ def _project_async_copy_tile(
 
 
 @gluon.jit(do_not_specialize=["m"])
-def _int8_matmul_kernel(
+def int8_async_copy_gemm_kernel(
     input_ptr,
     weight_ptr,
     output_ptr,
@@ -588,7 +565,7 @@ def _int8_matmul_kernel(
 
 
 @gluon.jit(do_not_specialize=["m", "residual_row_offset"])
-def _int8_residual_matmul_kernel(
+def int8_async_copy_residual_gemm_kernel(
     input_ptr,
     weight_ptr,
     output_ptr,
@@ -673,7 +650,7 @@ def _int8_residual_matmul_kernel(
 
 
 @gluon.jit(do_not_specialize=["m", "gate_bound", "up_bound", "gate_alpha", "up_bias"])
-def _int8_swiglu_matmul_kernel(
+def int8_async_copy_swiglu_gemm_kernel(
     input_ptr,
     weight_ptr,
     second_weight_ptr,
@@ -704,12 +681,7 @@ def _int8_swiglu_matmul_kernel(
     warps_m: gl.constexpr = _GL_SWIGLU_WARPS_M,
     warps_n: gl.constexpr = _GL_WARPS_N,
 ):
-    """Project paired async-copy INT8 weights and fuse 16-bit SwiGLU without spills.
-
-    Uses 8 warps and K32 MMA slices so 128x64, 256x64, and 128x128 schedules stay
-    spill-free across SM80/SM86/SM89/SM120 while reusing pipeline shared memory
-    across 32-row SwiGLU chunks and preserving the 16-bit rounding boundary.
-    """
+    """Project paired async-copy INT8 weights and fuse 16-bit SwiGLU without spills."""
     three_or_four: gl.constexpr = stages == 3 or stages == 4  # noqa: PLR1714
     gl.static_assert(three_or_four, "Async-copy GEMM uses three or four stages")
     gl.static_assert(
@@ -806,173 +778,15 @@ def _int8_swiglu_matmul_kernel(
     )
 
 
-def launch_int8_matmul(
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    output: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None,
-    second_weight: torch.Tensor,
-    second_scale: torch.Tensor,
-    second_bias: torch.Tensor | None,
-    *,
-    paired: bool,
-    execution_plan: NvidiaExecutionPlan,
-) -> None:
-    """Launch one Gluon GEMM over ``[m, k]`` inputs and ``[n, k]`` weights."""
-    plan = execution_plan
-    m, k = input_qdata.shape
-    n = weight_qdata.shape[0]
-    block_m, block_n, block_k = plan.matmul_block_m, plan.matmul_block_n, plan.matmul_block_k
-    warps_m, warps_n = block_m // 64, block_n // 64
-    num_warps = plan.matmul_num_warps
-    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n) * (2 if paired else 1),)
-    with device_context(input_qdata.device):
-        _int8_matmul_kernel[grid](
-            input_qdata,
-            weight_qdata,
-            output,
-            input_scale,
-            weight_scale,
-            bias if bias is not None else output,
-            second_weight,
-            second_scale,
-            second_bias if second_bias is not None else output,
-            m,
-            n,
-            k,
-            output.stride(0),
-            block_m,
-            block_n,
-            block_k,
-            plan.matmul_num_stages,
-            plan.matmul_group_m,
-            warps_m,
-            bias is not None,
-            paired,
-            second_bias is not None,
-            k % block_k == 0,
-            warps_n,
-            num_warps=num_warps,
-        )
-
-
-def launch_int8_residual_matmul(
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    output: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None,
-    residual_add: ResidualAdd,
-    *,
-    row_offset: int,
-    execution_plan: NvidiaExecutionPlan,
-) -> None:
-    """Launch one 16-bit async-copy Gluon GEMM with fused residual epilogue."""
-    plan = execution_plan
-    m, k = input_qdata.shape
-    n = weight_qdata.shape[0]
-    block_m, block_n, block_k = plan.matmul_block_m, plan.matmul_block_n, plan.matmul_block_k
-    warps_m, warps_n = block_m // 64, block_n // 64
-    num_warps = plan.matmul_num_warps
-    gate = residual_add.gate
-    reusable = residual_add.reusable
-    reusable_gate = None if reusable is None else reusable.gate
-    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
-    with device_context(input_qdata.device):
-        _int8_residual_matmul_kernel[grid](
-            input_qdata,
-            weight_qdata,
-            output,
-            input_scale,
-            weight_scale,
-            bias if bias is not None else output,
-            m,
-            n,
-            k,
-            residual_add.base.view(-1, n)[row_offset:],
-            gate,
-            residual_add.gate_indices,
-            reusable_gate if reusable_gate is not None else gate,
-            row_offset,
-            gate.shape[0],
-            0 if reusable_gate is None else reusable_gate.shape[0],
-            block_m,
-            block_n,
-            block_k,
-            plan.matmul_num_stages,
-            plan.matmul_group_m,
-            warps_m,
-            warps_n,
-            bias is not None,
-            k % block_k == 0,
-            gate.stride(0),
-            0 if reusable_gate is None else reusable_gate.stride(0),
-            reusable is not None,
-            residual_add.python_indexing,
-            num_warps=num_warps,
-        )
-
-
-def launch_int8_swiglu_matmul(
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    output: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None,
-    second_weight: torch.Tensor,
-    second_scale: torch.Tensor,
-    second_bias: torch.Tensor | None,
-    *,
-    activation_spec: ActivationSpec | None = None,
-    execution_plan: NvidiaExecutionPlan,
-) -> None:
-    """Launch one dual-accumulator async-copy Gluon GEMM with fused 16-bit SwiGLU."""
-    plan = execution_plan
-    spec = ActivationSpec(activation_fn="swiglu") if activation_spec is None else activation_spec
-    m, k = input_qdata.shape
-    n = weight_qdata.shape[0]
-    block_m, block_k = plan.matmul_block_m, plan.matmul_block_k
-    wide_n = plan.matmul_block_n == 256
-    block_n = _SWIGLU_WIDE_BLOCK_N if wide_n else _SWIGLU_BLOCK_N
-    warps_m = _SWIGLU_WIDE_WARPS_M if wide_n else _SWIGLU_WARPS_M
-    warps_n = _SWIGLU_WIDE_WARPS_N if wide_n else _WARPS_N
-    # 128x128 dual-accumulator SwiGLU uses 72 KiB at 3 stages (fits SM86/SM89 99 KiB SMEM).
-    stages = min(plan.matmul_num_stages, 3) if wide_n else plan.matmul_num_stages
-    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
-    with device_context(input_qdata.device):
-        _int8_swiglu_matmul_kernel[grid](
-            input_qdata,
-            weight_qdata,
-            second_weight,
-            output,
-            input_scale,
-            weight_scale,
-            bias if bias is not None else output,
-            second_scale,
-            second_bias if second_bias is not None else output,
-            m,
-            n,
-            k,
-            output.stride(0),
-            spec.gate_bound_value,
-            spec.up_bound_value,
-            spec.gate_alpha_value,
-            spec.up_bias_value,
-            block_m,
-            block_k,
-            stages,
-            plan.matmul_group_m,
-            bias is not None,
-            second_bias is not None,
-            k % block_k == 0,
-            spec.is_clamped,
-            spec.has_affine,
-            block_n,
-            warps_m,
-            warps_n,
-            num_warps=_SWIGLU_NUM_WARPS,
-        )
+__all__ = [
+    "ASYNC_COPY_SWIGLU_BLOCK_N",
+    "ASYNC_COPY_SWIGLU_NUM_WARPS",
+    "ASYNC_COPY_SWIGLU_WARPS_M",
+    "ASYNC_COPY_SWIGLU_WIDE_BLOCK_N",
+    "ASYNC_COPY_SWIGLU_WIDE_WARPS_M",
+    "ASYNC_COPY_SWIGLU_WIDE_WARPS_N",
+    "ASYNC_COPY_WARPS_N",
+    "int8_async_copy_gemm_kernel",
+    "int8_async_copy_residual_gemm_kernel",
+    "int8_async_copy_swiglu_gemm_kernel",
+]

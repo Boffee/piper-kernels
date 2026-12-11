@@ -22,6 +22,8 @@ from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.targets import RDNA4_INT8_ACCUMULATOR_SEED, AcceleratorTarget
 from scripts.autotune import _precompile, engine
+from scripts.autotune.convrot_int8_linear import amd as amd_int8_stages
+from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_stages
 from scripts.autotune.trellis_kv import nvidia as nv_stages
 from scripts.autotune.trellis_linear import amd as amd_linear_stages
 from scripts.autotune.trellis_linear import nvidia as nv_linear_stages
@@ -1108,3 +1110,74 @@ def test_precompile_capture_intercepts_triton_compile_ast_source(tmp_path: Path)
             assert compiled is not None
             assert getattr(compiled, "hash", None) == jobs[0].cache_hash
             assert engine.compiled_spills(compiled) == 0
+
+
+def test_convrot_int8_linear_rule_compression() -> None:
+    """Verify ConvRot INT8 autotune describe, coverage, and 2-D/AMD rule compression."""
+    nv_int8_desc = engine.describe_stage_space(
+        nv_int8_stages.GEMM, AcceleratorTarget("cuda", "sm120")
+    )
+    assert "NvidiaGemmConfig[gluon_tma]" in nv_int8_desc
+    assert "Production coverage: 36/36" in nv_int8_desc
+    amd_int8_desc = engine.describe_stage_space(
+        amd_int8_stages.GEMM, AcceleratorTarget("hip", "gfx1201")
+    )
+    assert "AmdGemmConfig" in amd_int8_desc
+    assert "Production coverage: 8/8" in amd_int8_desc
+    int8_cov = [row for row in engine.stage_coverage_summary() if "convrot/int8" in row[0]]
+    assert int8_cov == [
+        ("ops/_linear/convrot/int8/_amd", "gemm", "writable"),
+        ("ops/_linear/convrot/int8/_nvidia", "gemm", "writable"),
+    ]
+
+    nv_small = nv_int8_stages.nv_tuning.NvidiaGemmConfig(
+        "triton", 32, 64, 128, 8, 4, 0, True, False
+    )
+    nv_med = nv_int8_stages.nv_tuning.NvidiaGemmConfig("triton", 64, 64, 128, 4, 3, 0, True, False)
+    nv_tma = nv_int8_stages.nv_tuning.NvidiaGemmConfig(
+        "gluon_tma", 128, 256, 64, 8, 3, 16, False, True
+    )
+    nv_report = engine.StageReport(
+        name="convrot_int8_linear.gemm",
+        results=(
+            engine.ShapeResult((16, 64), nv_small, 1.0, 0, nv_small, 1.0, 1),
+            engine.ShapeResult((1024, 64), nv_med, 1.0, 0, nv_med, 1.0, 1),
+            # Tier 4096 matches catch-all None identically -> deduplicated automatically.
+            engine.ShapeResult((16, 4096), nv_small, 1.0, 0, nv_small, 1.0, 1),
+            engine.ShapeResult((1024, 4096), nv_tma, 1.0, 0, nv_tma, 1.0, 1),
+            engine.ShapeResult((16, None), nv_small, 1.0, 0, nv_small, 1.0, 1),
+            engine.ShapeResult((1024, None), nv_tma, 1.0, 0, nv_tma, 1.0, 1),
+        ),
+        prep_s=0.0,
+        coarse_s=0.0,
+        fine_s=0.0,
+    )
+    nv_rules = nv_int8_stages.build_nvidia_gemm_rules(nv_report)
+    assert nv_rules == (
+        nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=16, max_out_features=64, cfg=nv_small),
+        nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=None, max_out_features=64, cfg=nv_med),
+        nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=16, max_out_features=None, cfg=nv_small),
+        nv_int8_stages.nv_tuning.NvidiaGemmRule(cfg=nv_tma),
+    )
+
+    amd_s = amd_int8_stages.amd_tuning.AmdGemmConfig(16, 64, 256, 4, 2, 0)
+    amd_wide = amd_int8_stages.amd_tuning.AmdGemmConfig(128, 128, 128, 8, 2, 8)
+    amd_base = amd_int8_stages.amd_tuning.AmdGemmConfig(128, 256, 64, 8, 2, 8)
+    amd_report = engine.StageReport(
+        name="convrot_int8_linear.gemm",
+        results=(
+            engine.ShapeResult((16, False), amd_s, 1.0, 0, amd_s, 1.0, 1),
+            engine.ShapeResult((128, False), amd_base, 1.0, 0, amd_base, 1.0, 1),
+            engine.ShapeResult((1024, False), amd_base, 1.0, 0, amd_base, 1.0, 1),
+            engine.ShapeResult((1024, True), amd_wide, 1.0, 0, amd_wide, 1.0, 1),
+        ),
+        prep_s=0.0,
+        coarse_s=0.0,
+        fine_s=0.0,
+    )
+    amd_rules = amd_int8_stages.build_amd_gemm_rules(amd_report)
+    assert amd_rules == (
+        amd_int8_stages.amd_tuning.AmdGemmRule(max_rows=16, cfg=amd_s),
+        amd_int8_stages.amd_tuning.AmdGemmRule(wide_k_8192=True, cfg=amd_wide),
+        amd_int8_stages.amd_tuning.AmdGemmRule(cfg=amd_base),
+    )

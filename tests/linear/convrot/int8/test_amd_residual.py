@@ -11,8 +11,10 @@ from _accelerators import mock_rocm_target
 from piper_kernels import _residual
 from piper_kernels._residual import triton as residual_kernels
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear.convrot.int8 import _backend
-from piper_kernels.ops._linear.convrot.int8._amd import policy
+from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
+from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
+
+amd_backend = amd_backend_mod.BACKEND
 
 _ROCM_GFX1201 = (
     sys.platform in ("linux", "win32")
@@ -44,15 +46,17 @@ def test_gfx1201_residual_epilogue_selection_boundaries(
 ):
     target = AcceleratorTarget("hip", arch)
     plan = replace(
-        policy.select_execution_plan(target, in_features=width, rows=rows, out_features=features),
-        matmul_block_m=128,
-        matmul_block_n=block_n,
-        matmul_block_k=block_k,
-        matmul_num_warps=8,
-        matmul_num_stages=2,
+        amd_backend.select_execution_plan(
+            target, in_features=width, rows=rows, out_features=features
+        ),
+        gemm_block_m=128,
+        gemm_block_n=block_n,
+        gemm_block_k=block_k,
+        gemm_num_warps=8,
+        gemm_num_stages=2,
     )
     assert (
-        policy.supports_residual_epilogue(
+        amd_backend.supports_residual_epilogue(
             target,
             plan,
             dtype,
@@ -117,7 +121,7 @@ def test_amd_residual_projection_preserves_math_and_storage(
     original_base = residual.base.clone()
     original_output = residual.output.clone()
     qdata, scales, weight, weight_scales, bias, _ = args
-    amd = _backend.require_linear_backend(qdata)
+    amd = int8_dispatch.require_linear_backend(qdata)
     # Double precision supplies an independent oracle for integer accumulation,
     # dequantization, and the residual arithmetic before the final storage cast.
     projection = (qdata.double() @ weight.double().T) * scales.double()[:, None]
@@ -163,7 +167,7 @@ def test_amd_residual_projection_preserves_math_and_storage(
     if residual.reusable is not None:
         torch.testing.assert_close(residual.base, original_base, rtol=0, atol=0)
     if fused:
-        assert "_amd_int8_residual_matmul_kernel" in launched
+        assert "amd_int8_residual_gemm_kernel" in launched
         assert "_residual_add_kernel" not in launched
     else:
         assert "_residual_add_kernel" in launched
@@ -177,7 +181,7 @@ def test_amd_fused_residual_preserves_projection_rounding(dtype):
     weight = torch.ones((256, 128), device="cuda", dtype=torch.int8)
     scale = torch.ones(128, device="cuda")
     weight_scale = torch.full((256, 1), 1.0002 / 128, device="cuda")
-    amd = _backend.require_linear_backend(qdata)
+    amd = int8_dispatch.require_linear_backend(qdata)
     # A unit gate keeps the product exact, so only projection rounding decides the sum.
     residual = _residual.ResidualAdd(
         torch.full((128, 256), -1.0, device="cuda", dtype=dtype),
@@ -197,7 +201,7 @@ def test_amd_fused_residual_preserves_projection_rounding(dtype):
 @pytest.mark.parametrize("kind", ["gated", "two"])
 def test_amd_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
     args, residual, start = _case(torch.bfloat16, 129, 256, 512, kind, torch.float32)
-    amd = _backend.require_linear_backend(args[0])
+    amd = int8_dispatch.require_linear_backend(args[0])
     reference = _clone_residual(residual)
     projection = amd.linear_prepared(*args)
     rows, features = projection.shape

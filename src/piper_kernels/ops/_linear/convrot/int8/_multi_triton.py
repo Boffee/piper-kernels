@@ -23,11 +23,13 @@ from piper_kernels._triton.targets import (
     rdna4_int8_accumulator_seed,
 )
 
+from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
+from .contracts import MultiGemmOperands
 from .triton import _accumulate_int8_tile
 
 MAX_INT8_MULTI_PROJS = 4
 MAX_INT8_MULTI_GEMV_ROWS = 2
-MAX_INT8_MULTI_MATMUL_ROWS = 16
+MAX_INT8_MULTI_GEMM_ROWS = 16
 
 
 @triton.jit(do_not_specialize=["n0", "n1", "n2", "n3"])
@@ -118,7 +120,7 @@ def int8_multi_gemv_kernel(
 
 
 @triton.jit(do_not_specialize=["m"])
-def int8_multi_matmul_kernel(
+def int8_multi_gemm_kernel(
     x_ptr,
     x_scale_ptr,
     w0_ptr,
@@ -230,19 +232,19 @@ def int8_multi_matmul_kernel(
 def _amd_multi_compiler_options(
     target: AcceleratorTarget,
     *,
-    is_matmul: bool,
+    is_gemm: bool,
 ) -> dict[str, object]:
     if not target.is_hip_architecture(*GFX120X_ARCHITECTURES):
         return {}
     fence_opts = lds_only_fence_options(True)
-    if not is_matmul:
+    if not is_gemm:
         return fence_opts
     fence_attrs = fence_opts.get("llvm_fn_attrs", ())
     assert isinstance(fence_attrs, tuple)
     return {"llvm_fn_attrs": (("amdgpu-sched-strategy", "iterative-ilp"), *fence_attrs)}
 
 
-def _select_multi_matmul_config(
+def _select_multi_gemm_config(
     target: AcceleratorTarget,
 ) -> tuple[int, int, int, int, int, bool]:
     """Return ``(block_m, block_n, block_k, num_warps, num_stages, explicit_bias_fma)``."""
@@ -327,9 +329,9 @@ def try_launch_int8_multi_chunk(
     *,
     target: AcceleratorTarget,
 ) -> bool:
-    """Launch fused INT8 multi-GEMV (M=1..2) or multi-matmul (M=3..16) across 2..4 siblings."""
+    """Launch fused INT8 multi-GEMV (M=1..2) or multi-GEMM (M=3..16) across 2..4 siblings."""
     rows, in_features = input_qdata.shape
-    if not 1 <= rows <= MAX_INT8_MULTI_MATMUL_ROWS or in_features <= 0:
+    if not 1 <= rows <= MAX_INT8_MULTI_GEMM_ROWS or in_features <= 0:
         return False
     validated = _validate_and_pack_chunk(in_features, weight_qdata, weight_scales, biases, outputs)
     if validated is None:
@@ -337,22 +339,27 @@ def try_launch_int8_multi_chunk(
     (p0, p1, p2, p3), ns, bias_mask = validated
     num_projs = len(weight_qdata)
     total_n = sum(ns[:num_projs])
-    if target.is_cuda_capability(8):
-        from ._nvidia import gemv as nvidia_gemv  # noqa: PLC0415
-
-        if nvidia_gemv.can_use_sm8x_multi_dp4a_gemv(target, input_qdata, weight_qdata):
-            nvidia_gemv.launch_int8_dp4a_multi_gemv(
-                input_qdata, input_scale, (p0, p1, p2, p3), ns, num_projs, bias_mask
-            )
-            return True
-    block_m, block_n, block_k, num_warps, num_stages, explicit_bias_fma = (
-        _select_multi_matmul_config(target)
+    if _NVIDIA_VENDOR.try_launch_multi_gemv(
+        target,
+        weight_qdata,
+        MultiGemmOperands(
+            input_qdata=input_qdata,
+            input_scale=input_scale,
+            packed=(p0, p1, p2, p3),
+            ns=ns,
+            num_projs=num_projs,
+            bias_mask=bias_mask,
+        ),
+    ):
+        return True
+    block_m, block_n, block_k, num_warps, num_stages, explicit_bias_fma = _select_multi_gemm_config(
+        target
     )
 
     if rows <= MAX_INT8_MULTI_GEMV_ROWS:
         gemv_bk = min(512, max(64, triton.next_power_of_2(in_features)))
         gemv_warps = 2 if (rows == 1 and total_n > 2048) else 1
-        opts = _amd_multi_compiler_options(target, is_matmul=False)
+        opts = _amd_multi_compiler_options(target, is_gemm=False)
         with device_context(input_qdata.device):
             int8_multi_gemv_kernel[(total_n,)](
                 input_qdata,
@@ -382,9 +389,9 @@ def try_launch_int8_multi_chunk(
         if target.is_amd_hip
         else 0
     )
-    opts = _amd_multi_compiler_options(target, is_matmul=True)
+    opts = _amd_multi_compiler_options(target, is_gemm=True)
     with device_context(input_qdata.device):
-        int8_multi_matmul_kernel[(m_tiles, total_n_tiles)](
+        int8_multi_gemm_kernel[(m_tiles, total_n_tiles)](
             input_qdata,
             input_scale,
             *p0,
@@ -419,17 +426,17 @@ def compile_int8_multi_kernel(
     aligned_nk: bool = True,
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
-    """Compile the ConvRot INT8 multi-projection GEMV (M<=2) or matmul (M=3..16) offline."""
-    if not 1 <= rows <= MAX_INT8_MULTI_MATMUL_ROWS:
-        raise ValueError(f"rows must be in 1..{MAX_INT8_MULTI_MATMUL_ROWS}, got {rows}")
+    """Compile the ConvRot INT8 multi-projection GEMV (M<=2) or GEMM (M=3..16) offline."""
+    if not 1 <= rows <= MAX_INT8_MULTI_GEMM_ROWS:
+        raise ValueError(f"rows must be in 1..{MAX_INT8_MULTI_GEMM_ROWS}, got {rows}")
     if not 2 <= num_projs <= MAX_INT8_MULTI_PROJS:
         raise ValueError(f"num_projs must be in 2..{MAX_INT8_MULTI_PROJS}, got {num_projs}")
     out_ty = TRITON_FLOAT_POINTER_TYPES[input_dtype]
     bias_ty = out_ty if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
     bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
     accel = AcceleratorTarget.from_compiler_target(target)
-    block_m, block_n, block_k, num_warps, num_stages, explicit_bias_fma = (
-        _select_multi_matmul_config(accel)
+    block_m, block_n, block_k, num_warps, num_stages, explicit_bias_fma = _select_multi_gemm_config(
+        accel
     )
 
     sig: dict[str, str] = {"x_ptr": "*i8", "x_scale_ptr": "*fp32"}
@@ -460,13 +467,13 @@ def compile_int8_multi_kernel(
         }
         opts: dict[str, object] = {
             "num_warps": 2 if rows == 1 else 1,
-            **_amd_multi_compiler_options(accel, is_matmul=False),
+            **_amd_multi_compiler_options(accel, is_gemm=False),
         }
         return compile_fn(ASTSource(int8_multi_gemv_kernel, sig, consts, attrs), target, opts)
 
     sig.update({"m": "i32", "k": "i32"})
     attrs = {
-        (int8_multi_matmul_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
+        (int8_multi_gemm_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
         for name, ty in sig.items()
         if ty.startswith("*") or name in ("n0", "n1", "n2", "n3", "k")
     }
@@ -484,17 +491,17 @@ def compile_int8_multi_kernel(
     opts = {
         "num_warps": num_warps,
         "num_stages": num_stages,
-        **_amd_multi_compiler_options(accel, is_matmul=True),
+        **_amd_multi_compiler_options(accel, is_gemm=True),
     }
-    return compile_fn(ASTSource(int8_multi_matmul_kernel, sig, consts, attrs), target, opts)
+    return compile_fn(ASTSource(int8_multi_gemm_kernel, sig, consts, attrs), target, opts)
 
 
 __all__ = [
+    "MAX_INT8_MULTI_GEMM_ROWS",
     "MAX_INT8_MULTI_GEMV_ROWS",
-    "MAX_INT8_MULTI_MATMUL_ROWS",
     "MAX_INT8_MULTI_PROJS",
     "compile_int8_multi_kernel",
+    "int8_multi_gemm_kernel",
     "int8_multi_gemv_kernel",
-    "int8_multi_matmul_kernel",
     "try_launch_int8_multi_chunk",
 ]

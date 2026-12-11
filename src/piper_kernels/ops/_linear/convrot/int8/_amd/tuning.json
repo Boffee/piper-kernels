@@ -1,0 +1,29 @@
+{
+  "gfx1200": {
+    "provenance": {"source": "manual"},
+    "gemm": {
+      "enable_128m_fast_path": false,
+      "use_int8_accumulator_seed": false,
+      "wide_k_min_tiles": 64,
+      "rules": [
+        {"cfg": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 2, "group_m": 8}}
+      ]
+    }
+  },
+  "gfx1201": {
+    "inherits": "gfx1200",
+    "provenance": {"source": "manual"},
+    "gemm": {
+      "enable_128m_fast_path": true,
+      "use_int8_accumulator_seed": true,
+      "wide_k_min_tiles": 64,
+      "rules": [
+        {"max_rows": 16, "cfg": {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4, "num_stages": 2, "group_m": 0}},
+        {"max_rows": 32, "cfg": {"block_m": 32, "block_n": 128, "block_k": 64, "num_warps": 4, "num_stages": 2, "group_m": 0}},
+        {"max_rows": 64, "cfg": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 4, "num_stages": 2, "group_m": 0}},
+        {"wide_k_8192": true, "cfg": {"block_m": 128, "block_n": 128, "block_k": 128, "num_warps": 8, "num_stages": 2, "group_m": 8}},
+        {"cfg": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 2, "group_m": 8}}
+      ]
+    }
+  }
+}

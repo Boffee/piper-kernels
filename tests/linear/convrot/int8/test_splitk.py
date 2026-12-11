@@ -202,7 +202,7 @@ def test_gpu_splitk_public_linear_launches_splitk_kernels() -> None:
     F.linear(activation, weight)
     actual, launched = _record_triton_launches(lambda: F.linear(activation, weight))
 
-    assert "int8_matmul_splitk_kernel" in launched
+    assert "int8_gemm_splitk_kernel" in launched
     assert "int8_splitk_reduce_kernel" in launched
 
     prepared_q, prepared_scale = torch.ops.piper_kernels.convrot_int8_prepare_input(activation, 256)
@@ -260,7 +260,7 @@ def test_gpu_splitk_exact_integer_sum_matches_reference() -> None:
             input_q, input_scale, weight_q, weight_scale, None, torch.float32
         )
     )
-    assert "int8_matmul_splitk_kernel" in launched
+    assert "int8_gemm_splitk_kernel" in launched
     assert "int8_splitk_reduce_kernel" in launched
     expected = reference.linear_prepared(
         input_q.cpu(), input_scale.cpu(), weight_q.cpu(), weight_scale.cpu(), torch.float32, None

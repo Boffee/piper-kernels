@@ -18,9 +18,9 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.ops import linear_projections
 from piper_kernels.ops._linear.convrot.int8 import (
-    _backend,
     _functional,
     _ops,
+    dispatch,
     reference,
 )
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -210,7 +210,7 @@ def test_linear_storage_entrypoint_rejects_convolution_weights(device):
 
 def test_compiled_prepared_linear_resolves_backend_at_execution(monkeypatch):
     selected = [_RecordingBackend()]
-    monkeypatch.setattr(_backend, "select_linear_backend", lambda value: selected[0])
+    monkeypatch.setattr(dispatch, "select_linear_backend", lambda value: selected[0])
     value, weight, bias = _operands()
 
     def two_projections(x, w_qdata, w_scale, bias):
