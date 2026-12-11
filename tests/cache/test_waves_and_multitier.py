@@ -529,10 +529,10 @@ def test_wave_validation_and_cpu_guard() -> None:
         slot_base=0,
         item_to_slot=i2s,
         item_to_host=i2h,
-        slot_to_item=s2i,
-        scratch_items=scr,
-        step=step,
-        policy_tensors=(ewma, hits, ewma_state),
+        _slot_to_item=s2i,
+        _scratch_items=scr,
+        _step=step,
+        _policy_tensors=(ewma, hits, ewma_state),
     )
     with pytest.raises(ValueError, match="CUDA or ROCm GPU"):
         cache_plan_waves_(torch.tensor([0, 1], dtype=torch.int32), cpu_cache)
@@ -551,10 +551,10 @@ def test_wave_validation_and_cpu_guard() -> None:
         slot_base=0,
         item_to_slot=i2s,
         item_to_host=i2h,
-        slot_to_item=s2i,
-        scratch_items=scr,
-        step=step,
-        policy_tensors=(ewma_grad, hits, ewma_state),
+        _slot_to_item=s2i,
+        _scratch_items=scr,
+        _step=step,
+        _policy_tensors=(ewma_grad, hits, ewma_state),
     )
     with torch.enable_grad(), pytest.raises(RuntimeError, match="autograd"):
         cache_plan_waves_(torch.tensor([0, 1], dtype=torch.int32), grad_cache)

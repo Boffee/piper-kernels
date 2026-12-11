@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field
+from dataclasses import fields as dataclass_fields
 from typing import Literal, cast
 
 import torch
@@ -526,45 +527,18 @@ class SlotCache:
         raise TypeError("Construct SlotCache via SlotCache.empty() or SlotCache.from_tensors()")
 
     @classmethod
-    def _create(  # noqa: PLR0913 - internal frozen-slot constructor mirroring dataclass fields
-        cls,
-        *,
-        slabs: tuple[TieredSlab, ...],
-        num_items: int,
-        num_resident: int,
-        num_scratch: int,
-        num_host_slots: int,
-        mode: CacheMode,
-        policy: CachePolicy,
-        slot_base: int,
-        item_to_slot: torch.Tensor,
-        item_to_host: torch.Tensor,
-        slot_to_item: torch.Tensor,
-        scratch_items: torch.Tensor,
-        step: torch.Tensor,
-        policy_tensors: tuple[torch.Tensor, ...],
-        tier_resident_counts: tuple[int, ...] = (),
-        tier_host_counts: tuple[int, ...] = (),
-        tier_table: torch.Tensor | None = None,
-    ) -> SlotCache:
+    def _create(cls, **kwargs: object) -> SlotCache:
         inst = object.__new__(cls)
-        object.__setattr__(inst, "slabs", slabs)
-        object.__setattr__(inst, "num_items", num_items)
-        object.__setattr__(inst, "num_resident", num_resident)
-        object.__setattr__(inst, "num_scratch", num_scratch)
-        object.__setattr__(inst, "num_host_slots", num_host_slots)
-        object.__setattr__(inst, "mode", mode)
-        object.__setattr__(inst, "policy", policy)
-        object.__setattr__(inst, "slot_base", slot_base)
-        object.__setattr__(inst, "item_to_slot", item_to_slot)
-        object.__setattr__(inst, "item_to_host", item_to_host)
-        object.__setattr__(inst, "_slot_to_item", slot_to_item)
-        object.__setattr__(inst, "_scratch_items", scratch_items)
-        object.__setattr__(inst, "_step", step)
-        object.__setattr__(inst, "_policy_tensors", policy_tensors)
-        object.__setattr__(inst, "tier_resident_counts", tier_resident_counts)
-        object.__setattr__(inst, "tier_host_counts", tier_host_counts)
-        object.__setattr__(inst, "_tier_table", tier_table)
+        for name, default in _SLOT_CACHE_FIELD_DEFAULTS:
+            if name in kwargs:
+                val = kwargs.pop(name)
+            elif default is not MISSING:
+                val = default
+            else:
+                raise TypeError(f"SlotCache._create missing required field {name!r}")
+            object.__setattr__(inst, name, val)
+        if kwargs:
+            raise TypeError(f"SlotCache._create got unexpected fields {sorted(kwargs)}")
         return inst
 
     @property
@@ -716,13 +690,13 @@ class SlotCache:
             slot_base=resolved_base,
             item_to_slot=tensors["item_to_slot"],
             item_to_host=tensors["item_to_host"],
-            slot_to_item=tensors["slot_to_item"],
-            scratch_items=tensors["scratch_items"],
-            step=tensors["step"],
-            policy_tensors=policy_tensors,
+            _slot_to_item=tensors["slot_to_item"],
+            _scratch_items=tensors["scratch_items"],
+            _step=tensors["step"],
+            _policy_tensors=policy_tensors,
             tier_resident_counts=res_counts,
             tier_host_counts=host_counts,
-            tier_table=tier_table,
+            _tier_table=tier_table,
         )
 
     @classmethod
@@ -852,6 +826,11 @@ class SlotCache:
             self._step,
             *self._policy_tensors,
         )
+
+
+_SLOT_CACHE_FIELD_DEFAULTS: tuple[tuple[str, object], ...] = tuple(
+    (f.name, f.default) for f in dataclass_fields(SlotCache)
+)
 
 
 __all__ = [
