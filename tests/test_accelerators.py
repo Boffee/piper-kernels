@@ -51,8 +51,13 @@ def test_target_mocks_accept_zero_or_one_device_args_and_stub_device_guard(monke
 
     mock_rocm_target(monkeypatch, "gfx1201")
     assert torch.version.hip == "7.0"
-    assert torch.cuda.get_device_properties().gcnArchName == "gfx1201"
+    props = torch.cuda.get_device_properties()
+    assert props.gcnArchName == "gfx1201"
+    assert (props.major, props.minor) == (12, 0)
     assert torch.cuda.get_device_properties(torch.device("cuda:0")).gcnArchName == "gfx1201"
+    mock_rocm_target(monkeypatch, "gfx1036")
+    props_1036 = torch.cuda.get_device_properties()
+    assert (props_1036.major, props_1036.minor) == (10, 3)
     with torch.cuda.device(torch.device("cuda:0")):
         pass
 

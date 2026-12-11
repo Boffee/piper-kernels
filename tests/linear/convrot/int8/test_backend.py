@@ -145,9 +145,16 @@ def test_matmul_uses_one_launch_and_only_metadata(monkeypatch, backend, target, 
         assert kernel.__getitem__.call_args_list == [call((row_tiles * column_tiles,))]
         kernel.__getitem__.return_value.assert_called_once()
         flags = kernel.__getitem__.return_value.call_args.kwargs
-        # SM8x branches per tile instead of specializing on aligned M.
+        # SM8x branches per tile, and 128-VGPR/lane AMD tiles disable aligned_m / per_tile_tail
+        # specialization to stay zero-spill under iterative-ilp.
         sm8x = target.is_cuda_capability(8)
-        assert flags["aligned_m"] == (not sm8x and m % plan.gemm_block_m == 0)
+        amd_full_vgpr = (
+            target.is_amd_hip
+            and (plan.gemm_block_m * plan.gemm_block_n) // (32 * plan.gemm_num_warps) >= 128
+        )
+        assert flags["aligned_m"] == (not sm8x and not amd_full_vgpr and m % plan.gemm_block_m == 0)
+        if amd_full_vgpr:
+            assert flags["per_tile_tail"] is False
         assert flags["aligned_nk"] == (n % plan.gemm_block_n == k % plan.gemm_block_k == 0)
 
 

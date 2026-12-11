@@ -9,6 +9,7 @@ from functools import cache
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import triton as shared_triton
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
@@ -29,24 +30,55 @@ from ..engine import (
 from ._harness import PreparedLinearFixture, make_prepared_fixture
 
 # (rows, wide_k_8192) sweep grid matching AmdGemmRule axes:
-# - rows <= 64 short batches + large rows at standard K
-# - (1024, True) tests 8192-multiple K with >= 64 output tiles
+# - rows <= 64 short batches (including M=1..16 Split-K decode)
+# - rows > 64 medium/steady-state prefill batches at standard K up to 4096
+# - (4096, True) tests 8192-multiple K with >= 64 output tiles
 _AMD_GEMM_SHAPES: tuple[tuple[int, bool], ...] = (
     (16, False),
     (32, False),
     (64, False),
     (128, False),
     (256, False),
-    (512, False),
     (1024, False),
-    (1024, True),
+    (4096, False),
+    (4096, True),
 )
 
 
-def _amd_gemm_workloads(wide_k_8192: bool) -> tuple[tuple[int, int], ...]:
+def _amd_gemm_workloads(rows: int, wide_k_8192: bool) -> tuple[tuple[int, int, int], ...]:
     if wide_k_8192:
-        return ((4096, 8192), (8192, 8192))
-    return ((4096, 4096), (14336, 5376))
+        return ((rows, 2048, 8192), (rows, 4096, 8192), (rows, 6144, 16384))
+    if rows <= 16:
+        return (
+            (1, 4096, 4096),
+            (1, 2048, 8192),
+            (4, 4096, 4096),
+            (16, 1024, 4096),
+            (16, 4096, 4096),
+            (16, 14336, 5376),
+        )
+    if rows <= 64:
+        return (
+            (rows, 1024, 4096),
+            (rows, 4096, 4096),
+            (rows, 14336, 5376),
+            (rows, 4096, 14336),
+        )
+    return ((rows, 4096, 4096), (rows, 14336, 5376), (rows, 4096, 14336))
+
+
+def _matches_short_batch_row_tile(
+    target: AcceleratorTarget,
+    shape: tuple[int, bool],
+    cfg: amd_tuning.AmdGemmConfig,
+) -> bool:
+    rows, _ = shape
+    if rows > 64:
+        return True
+    arch = amd_tuning.resolve_arch_tuning(target)
+    if arch is None or not arch.gemm.enable_128m_fast_path:
+        return True
+    return cfg.block_m == rows
 
 
 def _match_amd_gemm_prod(
@@ -124,6 +156,8 @@ def _prepare_amd_gemm(
             dev, rows=m, out_features=n, in_features=k, seed=720 + m + n + k
         )
 
+    num_sms = device_sm_count(dev)
+
     def spills(_shape: tuple[int, bool], cfg: amd_tuning.AmdGemmConfig) -> int:
         be = make_be(cfg)
         # Probe both short K (seed=0) and long K=4096 with >=64 tiles (accumulator_seed=0x155555 on
@@ -141,16 +175,44 @@ def _prepare_amd_gemm(
                         o, logical_dtype=f.dtype, execution_plan=p, target=target
                     )
                 )
-        return triton_spills(shared_triton.int8_gemm_kernel, probes, include_amd_sgpr=True)
+        gemm_spills = triton_spills(shared_triton.int8_gemm_kernel, probes, include_amd_sgpr=True)
+        splitk_spills = 0
+        if (
+            cfg.block_m <= 16
+            and cfg.group_m == 0
+            and shared_triton.select_int8_split_k(
+                num_sms,
+                rows=1,
+                out_features=512,
+                in_features=16384,
+                block_m=cfg.block_m,
+                block_n=cfg.block_n,
+                block_k=cfg.block_k,
+                group_m=0,
+            )
+            > 1
+        ):
+            fix_sk = _spill_fixture(1, 512, 16384)
+            plan_sk = resolve_plan(cfg, 16384)
+            sk_probes: list[Callable[[], object]] = [
+                lambda f=fix_sk, o=ops, p=plan_sk: be.launch_prepared_linear(
+                    o, logical_dtype=f.dtype, execution_plan=p, target=target
+                )
+                for ops in (fix_sk.operands, fix_sk.bias_operands)
+            ]
+            splitk_spills = triton_spills(
+                shared_triton.int8_gemm_splitk_kernel, sk_probes, include_amd_sgpr=True
+            )
+        return max(gemm_spills, splitk_spills)
 
     def runners(
         shape: tuple[int, bool],
     ) -> list[Callable[[amd_tuning.AmdGemmConfig], torch.Tensor]]:
         rows, wide_k_8192 = shape
         out: list[Callable[[amd_tuning.AmdGemmConfig], torch.Tensor]] = []
-        for n, k in _amd_gemm_workloads(wide_k_8192):
+        for m, n, k in _amd_gemm_workloads(rows, wide_k_8192):
             fix = make_prepared_fixture(
-                dev, rows=rows, out_features=n, in_features=k, seed=200 + rows + n + k
+                dev, rows=m, out_features=n, in_features=k, seed=200 + m + n + k
             )
 
             def _make_runner(
@@ -193,12 +255,12 @@ GEMM = register_stage(
                     "block_k": (32, 64, 128, 256),
                     "num_warps": (4, 8),
                     "num_stages": Refine((1, 2, 3), coarse=2),
-                    "group_m": Refine((0, 8), coarse=8),
+                    "group_m": (0, 8),
                 },
                 where=(
                     Guard(
-                        "accumulator VGPRs/lane <= 128 (RDNA4 wave32 256-VGPR file)",
-                        lambda _t, _s, c: (c.block_m * c.block_n) // (32 * c.num_warps) <= 128,
+                        "fast-path short batches (rows <= 64) match exact row-tier block_m",
+                        _matches_short_batch_row_tile,
                     ),
                 ),
             ),
@@ -215,5 +277,6 @@ GEMM = register_stage(
         build_rules=build_amd_gemm_rules,
         validate_candidate=_validate_amd_gemm_cand,
         prepare=_prepare_amd_gemm,
+        coarse_anchor_only=False,
     )
 )

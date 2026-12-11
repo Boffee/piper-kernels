@@ -18,6 +18,7 @@ from piper_kernels.ops._linear.convrot.int8 import _multi_triton
 from piper_kernels.ops._linear.convrot.int8 import triton as kernels
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8._amd import launch as amd
+from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 
 amd_backend = amd_backend_mod.BACKEND
@@ -176,6 +177,70 @@ def test_rdna4_projection_barriers_fence_only_lds():
     # barriers: then retire the workaround as amd_compiler_workarounds describes.
     assert "global_inv" in compile_projection(options=global_fences).asm["amdgcn"]
     assert "global_inv" not in compile_projection(options=options).asm["amdgcn"]
+
+
+@pytest.mark.parametrize("aligned_nk", [True, False])
+def test_gfx1201_production_gemm_rules_compile_without_spills(aligned_nk: bool) -> None:
+    """Verify every gfx1201 production GEMM rule compiles with zero VGPR/SGPR/scratch spills."""
+    target = AcceleratorTarget("hip", "gfx1201")
+    seen: set[amd_tuning.AmdGemmConfig] = set()
+    # ConvRot INT8 in_features (k, arg 11) is always divisible by group_size >= 16.
+    ptr_attrs = {(i,): [["tt.divisibility", 16]] for i in (*range(9), 11)}
+    if aligned_nk:
+        ptr_attrs[(10,)] = [["tt.divisibility", 16]]
+    for rule in amd_tuning.ARCH_TUNINGS["gfx1201"].gemm.rules:
+        cfg = rule.cfg
+        if cfg in seen:
+            continue
+        seen.add(cfg)
+        full_vgpr_tile = amd_tuning.is_full_vgpr_gemm_tile(cfg.block_m, cfg.block_n, cfg.num_warps)
+        source = ASTSource(
+            kernels.int8_gemm_kernel,
+            {
+                "input_ptr": "*i8",
+                "weight_ptr": "*i8",
+                "output_ptr": "*bf16",
+                "input_scale_ptr": "*fp32",
+                "weight_scale_ptr": "*fp32",
+                "bias_ptr": "*bf16",
+                "second_weight_ptr": "*i8",
+                "second_scale_ptr": "*fp32",
+                "second_bias_ptr": "*bf16",
+                "m": "i32",
+                "n": "i32",
+                "k": "i32",
+                "output_row_stride": "i32",
+            },
+            constexprs={
+                "block_m": cfg.block_m,
+                "block_n": cfg.block_n,
+                "block_k": cfg.block_k,
+                "has_bias": True,
+                "paired": False,
+                "second_has_bias": False,
+                "aligned_m": False if full_vgpr_tile else aligned_nk,
+                "aligned_nk": aligned_nk,
+                "group_m": cfg.group_m,
+                "explicit_bias_fma": False,
+                "per_tile_tail": False if full_vgpr_tile else bool(cfg.group_m),
+                "accumulator_seed": amd_backend.gemm_accumulator_seed(target, 4096, 64),
+            },
+            attrs=ptr_attrs,
+        )
+        compiled = triton.compile(
+            source,
+            target=GPUTarget("hip", "gfx1201", 32),
+            options={
+                "num_warps": cfg.num_warps,
+                "num_stages": cfg.num_stages,
+                **amd.gemm_compiler_options(),
+            },
+        )
+        amdgcn = compiled.asm["amdgcn"]
+        assert "v_wmma_i32" in amdgcn
+        assert ".vgpr_spill_count: 0" in amdgcn, (cfg, aligned_nk)
+        assert ".sgpr_spill_count: 0" in amdgcn, (cfg, aligned_nk)
+        assert ".private_segment_fixed_size: 0" in amdgcn, (cfg, aligned_nk)
 
 
 @pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])

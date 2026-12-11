@@ -51,6 +51,8 @@ class AmdSharedLaunch:
 
     plan: LinearExecutionPlan
     target: AcceleratorTarget
+    aligned_m: bool | None = None
+    per_tile_tail: bool | None = None
 
 
 def gemm_compiler_options() -> dict[str, object]:
@@ -175,6 +177,8 @@ def launch_shared_gemm(operands: GemmOperands, spec: AmdSharedLaunch) -> None:
         paired=operands.paired,
         execution_plan=spec.plan,
         group_m=spec.plan.gemm_group_m,
+        aligned_m=spec.aligned_m,
+        per_tile_tail=spec.per_tile_tail,
         target=spec.target,
         compiler_options=gemm_compiler_options(),
     )

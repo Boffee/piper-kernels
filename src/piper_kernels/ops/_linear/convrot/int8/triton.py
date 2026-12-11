@@ -999,6 +999,8 @@ def launch_int8_gemm(
     group_m: int = 0,
     specialize_m: bool = True,
     explicit_bias_fma: bool = False,
+    aligned_m: bool | None = None,
+    per_tile_tail: bool | None = None,
     target: AcceleratorTarget | None = None,
     compiler_options: Mapping[str, Any] | None = None,
 ) -> None:
@@ -1038,6 +1040,12 @@ def launch_int8_gemm(
         if target is not None and target.is_amd_hip
         else 0
     )
+    resolved_aligned_m = (
+        (specialize_m and m % plan.gemm_block_m == 0) if aligned_m is None else aligned_m
+    )
+    resolved_per_tile_tail = (
+        (bool(group_m) or not specialize_m) if per_tile_tail is None else per_tile_tail
+    )
     extra_options = {} if compiler_options is None else dict(compiler_options)
     with device_context(input_qdata.device):
         kernel[grid](
@@ -1060,11 +1068,11 @@ def launch_int8_gemm(
             has_bias=bias is not None,
             paired=paired,
             second_has_bias=second_bias is not None,
-            aligned_m=specialize_m and m % plan.gemm_block_m == 0,
+            aligned_m=resolved_aligned_m,
             aligned_nk=n % plan.gemm_block_n == 0 and k % plan.gemm_block_k == 0,
             group_m=group_m,
             explicit_bias_fma=explicit_bias_fma,
-            per_tile_tail=bool(group_m) or not specialize_m,
+            per_tile_tail=resolved_per_tile_tail,
             accumulator_seed=accumulator_seed,
             **extra_options,
             num_stages=plan.gemm_num_stages,

@@ -1127,6 +1127,14 @@ def test_convrot_int8_linear_rule_compression() -> None:
     )
     assert "AmdGemmConfig" in amd_int8_desc
     assert "Production coverage: 8/8" in amd_int8_desc
+    for amd_arch in ("gfx1201", "gfx1200"):
+        amd_target = AcceleratorTarget("hip", amd_arch)
+        validator = engine.make_candidate_validator(amd_int8_stages.GEMM, amd_target)
+        for shape in amd_int8_stages.GEMM.shapes:
+            core, _ = engine.expand_coarse_space(
+                amd_int8_stages.GEMM.space, amd_target, shape, validator=validator
+            )
+            assert core, (amd_arch, shape)
     int8_cov = [row for row in engine.stage_coverage_summary() if "convrot/int8" in row[0]]
     assert int8_cov == [
         ("ops/_linear/convrot/int8/_amd", "gemm", "writable"),
