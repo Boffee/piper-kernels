@@ -69,7 +69,7 @@ def test_amd_paired_projection_compiles_to_matrix_instructions(architecture, ali
         options={
             "num_warps": plan.gemm_num_warps,
             "num_stages": plan.gemm_num_stages,
-            **amd.amd_gemm_compiler_options(),
+            **amd.gemm_compiler_options(),
         },
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
@@ -133,7 +133,7 @@ def test_rdna4_h3_projection_schedule_compiles(aligned_nk):
         plan,
         aligned_nk=aligned_nk,
         group_m=0,
-        options=amd.amd_gemm_compiler_options(),
+        options=amd.gemm_compiler_options(),
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
 
@@ -147,7 +147,7 @@ def test_gfx1200_projection_target_smoke_compiles():
         plan,
         aligned_nk=True,
         group_m=plan.gemm_group_m,
-        options=amd.amd_gemm_compiler_options(),
+        options=amd.gemm_compiler_options(),
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
 
@@ -159,7 +159,7 @@ def test_gfx1200_projection_target_smoke_compiles():
 def test_rdna4_projection_barriers_fence_only_lds():
     target = AcceleratorTarget("hip", "gfx1201")
     plan = amd_backend.select_execution_plan(target, in_features=5_120)
-    options = amd.amd_gemm_compiler_options()
+    options = amd.gemm_compiler_options()
     lds_only = amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS
     global_fences = {
         "llvm_fn_attrs": tuple(item for item in options["llvm_fn_attrs"] if item not in lds_only)
@@ -518,7 +518,7 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
         options={
             "num_warps": 8,
             "num_stages": 2,
-            **amd.amd_gemm_compiler_options(),
+            **amd.gemm_compiler_options(),
         },
     )
     asm = compiled.asm["amdgcn"]
@@ -583,7 +583,7 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
         options={
             "num_warps": 8,
             "num_stages": 2,
-            **amd.amd_gemm_compiler_options(),
+            **amd.gemm_compiler_options(),
         },
     )
     asm = compiled.asm["amdgcn"]
@@ -667,7 +667,7 @@ def _compile_amd_splitk_kernels(
         options={
             "num_warps": plan.gemm_num_warps,
             "num_stages": plan.gemm_num_stages,
-            **amd.amd_gemm_compiler_options(),
+            **amd.gemm_compiler_options(),
         },
     )
     second_has_bias = paired and second_bias_ty is not None

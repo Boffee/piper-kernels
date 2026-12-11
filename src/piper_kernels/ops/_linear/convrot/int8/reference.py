@@ -91,3 +91,10 @@ def linear(  # noqa: PLR0913
         input.dtype,
         bias,
     )
+
+
+__all__ = [
+    "linear",
+    "linear_prepared",
+    "prepare_input",
+]

@@ -827,3 +827,13 @@ def require_linear_backend(input: torch.Tensor) -> LinearBackend:  # noqa: A002
 def select_preparation_backend(input: torch.Tensor) -> PreparationBackend:  # noqa: A002
     """Prefer tuned preparation, with generic execution on other devices."""
     return select_linear_backend(input) or _generic
+
+
+__all__ = [
+    "LinearBackend",
+    "PreparationBackend",
+    "require_linear_backend",
+    "select_linear_backend",
+    "select_linear_backend_for_target",
+    "select_preparation_backend",
+]

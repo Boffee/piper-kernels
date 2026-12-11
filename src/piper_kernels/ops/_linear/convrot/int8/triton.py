@@ -1095,3 +1095,20 @@ def compile_int8_multi_kernel(
         aligned_nk=aligned_nk,
         **extra,
     )
+
+
+__all__ = [
+    "INT8_SPLITK_REDUCE_BLOCK_N",
+    "compile_int8_multi_kernel",
+    "dynamic_m_int8_gemm_kernel",
+    "int8_gemm_kernel",
+    "int8_gemm_splitk_kernel",
+    "int8_residual_gemm_kernel",
+    "int8_splitk_reduce_kernel",
+    "launch_int8_gemm",
+    "launch_int8_gemm_splitk",
+    "scaled_int8_matmul",
+    "select_int8_split_k",
+    "splitk_accumulator_seed",
+    "try_launch_int8_gemm_splitk",
+]

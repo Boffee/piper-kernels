@@ -318,3 +318,16 @@ def int8_tma_swiglu_gemm_kernel(
         is_clamped=is_clamped,
         has_affine=has_affine,
     )
+
+
+__all__ = [
+    "TMA_BLOCK_K",
+    "TMA_BLOCK_M",
+    "TMA_BLOCK_N",
+    "TMA_MAX_STAGES",
+    "TMA_NUM_WARPS",
+    "TMA_SWIGLU_BLOCK_N",
+    "int8_tma_gemm_kernel",
+    "int8_tma_residual_gemm_kernel",
+    "int8_tma_swiglu_gemm_kernel",
+]

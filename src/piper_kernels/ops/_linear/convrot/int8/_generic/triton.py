@@ -16,3 +16,6 @@ def prepare_input(input, group_size, input_scale=None, *, out):  # noqa: A002
     rotate_input(value, rotated, group_size, num_warps=4)
     quantize_input(rotated, out[0], out[1], input_scale=input_scale, num_warps=4)
     return out
+
+
+__all__ = ["prepare_input"]

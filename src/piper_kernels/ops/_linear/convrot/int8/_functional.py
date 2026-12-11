@@ -173,3 +173,9 @@ def linear_dispatch(
         bias,
         input_scale=converted_weight.act_per_tensor_scale,
     )
+
+
+__all__ = [
+    "linear",
+    "linear_dispatch",
+]

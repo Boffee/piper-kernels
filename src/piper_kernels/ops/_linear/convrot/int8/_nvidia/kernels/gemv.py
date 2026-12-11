@@ -309,3 +309,12 @@ def int8_dp4a_multi_gemv_kernel(
         apply_bias,
         o0_ptr.dtype.element_ty,
     )
+
+
+__all__ = [
+    "GEMV_STEP_U32",
+    "GEMV_VEC_U32",
+    "GEMV_WARPS_N",
+    "int8_dp4a_gemv_kernel",
+    "int8_dp4a_multi_gemv_kernel",
+]

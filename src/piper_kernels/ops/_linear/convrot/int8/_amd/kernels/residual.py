@@ -174,3 +174,6 @@ def amd_int8_residual_gemm_kernel(
             tl.constexpr(False),
             *epilogue_args,
         )
+
+
+__all__ = ["amd_int8_residual_gemm_kernel"]

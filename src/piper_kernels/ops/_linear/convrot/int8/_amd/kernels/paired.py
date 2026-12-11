@@ -141,3 +141,9 @@ def amd_paired_int8_gemm_kernel(
     else:
         tl.store(dest + n, second_result, mask=valid_rows)
         tl.store(dest, first_result, mask=valid_rows)
+
+
+__all__ = [
+    "LOG2E_FLOAT",
+    "amd_paired_int8_gemm_kernel",
+]

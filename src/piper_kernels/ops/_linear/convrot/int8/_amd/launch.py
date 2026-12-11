@@ -53,7 +53,7 @@ class AmdSharedLaunch:
     target: AcceleratorTarget
 
 
-def amd_gemm_compiler_options() -> dict[str, object]:
+def gemm_compiler_options() -> dict[str, object]:
     """Return RDNA4 scheduling and LDS-only barrier attributes."""
     fence_attrs = amd_compiler_workarounds.lds_only_fence_options(True).get("llvm_fn_attrs", ())
     assert isinstance(fence_attrs, tuple)
@@ -102,7 +102,7 @@ def launch_paired_gemm(operands: GemmOperands | SwigluOperands, spec: AmdPairedL
             fuse_swiglu=spec.fuse_swiglu,
             is_clamped=act.is_clamped,
             has_affine=act.has_affine,
-            **amd_gemm_compiler_options(),
+            **gemm_compiler_options(),
             num_stages=2,
             num_warps=8,
         )
@@ -145,7 +145,7 @@ def launch_residual_gemm(operands: ResidualOperands, spec: AmdResidualLaunch) ->
             has_reusable_update=reusable is not None,
             python_indexing=residual_add.python_indexing,
             accumulator_seed=spec.accumulator_seed,
-            **amd_gemm_compiler_options(),
+            **gemm_compiler_options(),
             num_stages=2,
             num_warps=8,
         )
@@ -167,7 +167,7 @@ def launch_shared_gemm(operands: GemmOperands, spec: AmdSharedLaunch) -> None:
         execution_plan=spec.plan,
         group_m=spec.plan.gemm_group_m,
         target=spec.target,
-        compiler_options=amd_gemm_compiler_options(),
+        compiler_options=gemm_compiler_options(),
     )
 
 
@@ -175,7 +175,7 @@ __all__ = [
     "AmdPairedLaunch",
     "AmdResidualLaunch",
     "AmdSharedLaunch",
-    "amd_gemm_compiler_options",
+    "gemm_compiler_options",
     "launch_paired_gemm",
     "launch_residual_gemm",
     "launch_shared_gemm",

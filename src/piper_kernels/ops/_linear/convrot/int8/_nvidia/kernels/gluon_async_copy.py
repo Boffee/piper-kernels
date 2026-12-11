@@ -776,3 +776,17 @@ def int8_async_copy_swiglu_gemm_kernel(
         is_clamped=is_clamped,
         has_affine=has_affine,
     )
+
+
+__all__ = [
+    "ASYNC_COPY_SWIGLU_BLOCK_N",
+    "ASYNC_COPY_SWIGLU_NUM_WARPS",
+    "ASYNC_COPY_SWIGLU_WARPS_M",
+    "ASYNC_COPY_SWIGLU_WIDE_BLOCK_N",
+    "ASYNC_COPY_SWIGLU_WIDE_WARPS_M",
+    "ASYNC_COPY_SWIGLU_WIDE_WARPS_N",
+    "ASYNC_COPY_WARPS_N",
+    "int8_async_copy_gemm_kernel",
+    "int8_async_copy_residual_gemm_kernel",
+    "int8_async_copy_swiglu_gemm_kernel",
+]
