@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from torch.autograd import forward_ad
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import (
@@ -235,6 +236,16 @@ def test_public_fusion_rejects_trainable_normalization(gradient):
             norm_eps=1e-6,
             activation="silu",
         )
+
+
+def test_conv3d_rejects_forward_mode_ad() -> None:
+    pads, mode = _CAUSAL_PADDING["reflect"]
+    x = torch.zeros(1, 64, 1, 3, 3, dtype=torch.float16)
+    w = _packed(torch.zeros(4, 3, 3, 3, 64, dtype=torch.int8), torch.ones(4))
+    with forward_ad.dual_level(), torch.no_grad():
+        dual_x = forward_ad.make_dual(x, torch.ones_like(x))
+        with pytest.raises(RuntimeError, match=r"is inference-only and does not support autograd"):
+            conv3d(dual_x, w, padding=pads, spatial_padding_mode=mode)
 
 
 @pytest.mark.gpu

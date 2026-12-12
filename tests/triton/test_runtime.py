@@ -8,7 +8,7 @@ import pytest
 import torch
 import triton
 
-from piper_kernels._triton import runtime
+from piper_kernels._triton import runtime, targets
 
 
 @pytest.fixture
@@ -151,3 +151,7 @@ def test_parse_triton_version_extracts_major_minor(raw: str, expected: tuple[int
 
 def test_triton_version_matches_installed_triton() -> None:
     assert runtime.triton_version() == runtime.parse_triton_version(triton.__version__)
+
+
+def test_runtime_reexports_triton_free_device_sm_count() -> None:
+    assert runtime.device_sm_count is targets.device_sm_count

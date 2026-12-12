@@ -10,6 +10,7 @@ import torch
 from _accelerators import rdna4_available, sm8x_available, sm12x_available
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -466,6 +467,12 @@ def test_autograd_and_aliasing_validation_on_cpu_tensors() -> None:
     q = torch.randn(1, 2, 4, 64, dtype=torch.float32, requires_grad=True)
     with pytest.raises(RuntimeError, match="does not support autograd"):
         prepare_attention_qkv(q, cos=cos_f, sin=sin_f)
+
+    q_plain = torch.randn(1, 2, 4, 64, dtype=torch.float32)
+    with forward_ad.dual_level(), torch.no_grad():
+        dual_q = forward_ad.make_dual(q_plain, torch.ones_like(q_plain))
+        with pytest.raises(RuntimeError, match=r"is inference-only and does not support autograd"):
+            prepare_attention_qkv(dual_q, cos=cos_f, sin=sin_f)
 
     kv_shared = torch.zeros(1, 8, 2, 64, dtype=torch.bfloat16)
     q_bf = torch.randn(1, 2, 4, 64, dtype=torch.bfloat16)

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import Iterator
-from contextvars import ContextVar
 from typing import Literal, NoReturn, overload
 
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._validation import validate_positive_finite_float
+from piper_kernels._validation import (
+    INT64_MAX,
+    PrevalidationSlot,
+    is_fake_or_compiling,
+    reject_autograd,
+    validate_positive_finite_float,
+)
 from piper_kernels.weights._convrot._prepare import (
     validate_prepare_for_weight,
     wrap_prepared_activation,
@@ -20,10 +23,7 @@ from ._overlap import _SymInt
 from ._pool import TrellisKVPagePool
 from .dispatch import freeze_trellis_kv_pages_dispatch, run_trellis_kv_attention_dispatch
 from .validation import (
-    INT64_MAX,
-    is_fake_or_compiling,
     normalize_window_arg,
-    reject_autograd,
     require_bool,
     require_int,
     require_tensor,
@@ -32,49 +32,19 @@ from .validation import (
     validate_trellis_freeze_before_mutating,
 )
 
-_VALIDATED_TRELLIS_FREEZE: ContextVar[tuple[tuple[int, ...], tuple[_SymInt, _SymInt]] | None] = (
-    ContextVar("trellis_kv_freeze_pages_validated_state", default=None)
+_PREVALIDATED_TRELLIS_FREEZE: PrevalidationSlot[tuple[_SymInt, _SymInt]] = PrevalidationSlot(
+    "trellis_kv_freeze_pages_validated_state"
 )
-_VALIDATED_TRELLIS_DECODE: ContextVar[
-    tuple[tuple[int, ...], tuple[_SymInt, _SymInt, float]] | None
-] = ContextVar("trellis_kv_decode_validated_state", default=None)
-_TRELLIS_DECODE_AUTOGRAD_CHECKED: ContextVar[tuple[int, ...] | None] = ContextVar(
-    "trellis_kv_decode_autograd_checked", default=None
+_PREVALIDATED_TRELLIS_DECODE: PrevalidationSlot[tuple[_SymInt, _SymInt, float]] = PrevalidationSlot(
+    "trellis_kv_decode_validated_state"
 )
-
-
-@contextlib.contextmanager
-def _prevalidated_trellis_decode(
-    tensors: tuple[torch.Tensor, ...],
-    validated: tuple[_SymInt, _SymInt, float] | None,
-) -> Iterator[None]:
-    if validated is None:
-        yield
-        return
-    token = _VALIDATED_TRELLIS_DECODE.set((tuple(id(tensor) for tensor in tensors), validated))
-    try:
-        yield
-    finally:
-        _VALIDATED_TRELLIS_DECODE.reset(token)
+_AUTODISPATCHED_TRELLIS_DECODE: PrevalidationSlot[bool] = PrevalidationSlot(
+    "trellis_kv_decode_autograd_checked"
+)
 
 
 def _reject_trellis_neg_or_conj_views(*_args: object, **_kwargs: object) -> NoReturn:
     raise ValueError("operators on TrellisKVPagePool must not use negated or conjugated views")
-
-
-@contextlib.contextmanager
-def _prevalidated_trellis_freeze(
-    tensors: tuple[torch.Tensor, ...],
-    rates: tuple[_SymInt, _SymInt] | None,
-) -> Iterator[None]:
-    if rates is None:
-        yield
-        return
-    token = _VALIDATED_TRELLIS_FREEZE.set((tuple(id(tensor) for tensor in tensors), rates))
-    try:
-        yield
-    finally:
-        _VALIDATED_TRELLIS_FREEZE.reset(token)
 
 
 @torch.library.custom_op(
@@ -104,11 +74,9 @@ def _trellis_kv_freeze_pages_op(
         value_scale,
         page_ids,
     )
-    cached = _VALIDATED_TRELLIS_FREEZE.get()
+    cached = _PREVALIDATED_TRELLIS_FREEZE.consume(tensors)
     if cached is not None:
-        _VALIDATED_TRELLIS_FREEZE.set(None)
-    if cached is not None and cached[0] == tuple(id(tensor) for tensor in tensors):
-        key_bpw, value_bpw = cached[1]
+        key_bpw, value_bpw = cached
     else:
         reject_autograd(*tensors, operator="freeze_trellis_kv_pages_")
         key_bpw, value_bpw = validate_trellis_freeze_before_mutating(
@@ -178,7 +146,7 @@ def _trellis_kv_freeze_pages_autograd(
         if is_fake_or_compiling(tensors)
         else validate_trellis_freeze_before_mutating(*tensors, check_target=True)
     )
-    with _prevalidated_trellis_freeze(tensors, rates), torch._C._AutoDispatchBelowAutograd():
+    with _PREVALIDATED_TRELLIS_FREEZE.bind(tensors, rates), torch._C._AutoDispatchBelowAutograd():
         torch.ops.piper_kernels.trellis_kv_freeze_pages_.default(*tensors)
 
 
@@ -220,7 +188,7 @@ def freeze_trellis_kv_pages_(
     )
     if not is_fake_or_compiling(tensors) and torch.is_inference_mode_enabled():
         rates = validate_trellis_freeze_before_mutating(*tensors, check_target=True)
-        with _prevalidated_trellis_freeze(tensors, rates):
+        with _PREVALIDATED_TRELLIS_FREEZE.bind(tensors, rates):
             torch.ops.piper_kernels.trellis_kv_freeze_pages_.default(*tensors)
         return
     torch.ops.piper_kernels.trellis_kv_freeze_pages_.default(*tensors)
@@ -297,17 +265,12 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
         attn_gate,
         convrot_input_scale,
     )
-    tensor_ids = tuple(id(t) for t in non_null_tensors)
-    cached = _VALIDATED_TRELLIS_DECODE.get()
+    cached = _PREVALIDATED_TRELLIS_DECODE.consume(non_null_tensors)
+    autograd_checked = _AUTODISPATCHED_TRELLIS_DECODE.consume(non_null_tensors) is True
     if cached is not None:
-        _VALIDATED_TRELLIS_DECODE.set(None)
-    checked_ids = _TRELLIS_DECODE_AUTOGRAD_CHECKED.get()
-    if checked_ids is not None:
-        _TRELLIS_DECODE_AUTOGRAD_CHECKED.set(None)
-    if cached is not None and cached[0] == tensor_ids:
-        key_bpw, value_bpw, resolved_scale = cached[1]
+        key_bpw, value_bpw, resolved_scale = cached
     else:
-        if checked_ids != tensor_ids:
+        if not autograd_checked:
             reject_autograd(*non_null_tensors, operator="trellis_attention_decode")
         key_bpw, value_bpw, resolved_scale = validate_trellis_decode_inputs(
             query,
@@ -484,66 +447,38 @@ def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
         attn_gate,
         convrot_input_scale,
     )
-    tensor_ids = tuple(id(t) for t in non_null_tensors)
-    cached = _VALIDATED_TRELLIS_DECODE.get()
-    if cached is not None and cached[0] == tensor_ids:
-        with torch._C._AutoDispatchBelowAutograd():
-            return torch.ops.piper_kernels.trellis_attention_decode.default(
-                query,
-                key_bitstreams,
-                key_scale,
-                value_bitstreams,
-                value_scale,
-                page_table,
-                num_pages,
-                block_indices,
-                num_blocks,
-                tail_key,
-                tail_value,
-                tail_len,
-                sinks,
-                scale,
-                is_causal,
-                active_pages_hint,
-                window_left,
-                window_right,
-                query_offsets,
-                query_offset_scalar,
-                attn_gate,
-                convrot_group_size,
-                convrot_input_scale,
-            )
-    reject_autograd(*non_null_tensors, operator="trellis_attention_decode")
-    token = _TRELLIS_DECODE_AUTOGRAD_CHECKED.set(tensor_ids)
-    try:
-        with torch._C._AutoDispatchBelowAutograd():
-            return torch.ops.piper_kernels.trellis_attention_decode.default(
-                query,
-                key_bitstreams,
-                key_scale,
-                value_bitstreams,
-                value_scale,
-                page_table,
-                num_pages,
-                block_indices,
-                num_blocks,
-                tail_key,
-                tail_value,
-                tail_len,
-                sinks,
-                scale,
-                is_causal,
-                active_pages_hint,
-                window_left,
-                window_right,
-                query_offsets,
-                query_offset_scalar,
-                attn_gate,
-                convrot_group_size,
-                convrot_input_scale,
-            )
-    finally:
-        _TRELLIS_DECODE_AUTOGRAD_CHECKED.reset(token)
+    already_validated = _PREVALIDATED_TRELLIS_DECODE.matches(non_null_tensors)
+    if not already_validated:
+        reject_autograd(*non_null_tensors, operator="trellis_attention_decode")
+    with (
+        _AUTODISPATCHED_TRELLIS_DECODE.bind(non_null_tensors, None if already_validated else True),
+        torch._C._AutoDispatchBelowAutograd(),
+    ):
+        return torch.ops.piper_kernels.trellis_attention_decode.default(
+            query,
+            key_bitstreams,
+            key_scale,
+            value_bitstreams,
+            value_scale,
+            page_table,
+            num_pages,
+            block_indices,
+            num_blocks,
+            tail_key,
+            tail_value,
+            tail_len,
+            sinks,
+            scale,
+            is_causal,
+            active_pages_hint,
+            window_left,
+            window_right,
+            query_offsets,
+            query_offset_scalar,
+            attn_gate,
+            convrot_group_size,
+            convrot_input_scale,
+        )
 
 
 for _view_key in ("Negative", "Conjugate"):
@@ -838,7 +773,7 @@ def trellis_attention_decode(  # noqa: PLR0913
             convrot_input_scale,
             check_target=True,
         )
-    with _prevalidated_trellis_decode(non_null_tensors, validated):
+    with _PREVALIDATED_TRELLIS_DECODE.bind(non_null_tensors, validated):
         output, lse, qscale = torch.ops.piper_kernels.trellis_attention_decode.default(
             query,
             *pool_bufs,

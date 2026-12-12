@@ -13,6 +13,7 @@ from piper_kernels._triton.targets import (
     SUPPORTED_AMD_ARCHITECTURES,
     SUPPORTED_NVIDIA_ARCHITECTURES,
     AcceleratorTarget,
+    device_sm_count,
     gfx1201_int8_accumulator_seed,
     int8_accumulator_seed_for_width,
 )
@@ -252,3 +253,36 @@ def test_gfx1201_int8_accumulator_seed_thresholds() -> None:
         )
         == 0
     )
+
+
+def test_device_sm_count_cpu_and_meta_avoid_cuda_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_probe(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("CPU/meta device_sm_count must not probe torch.cuda")
+
+    monkeypatch.setattr(torch.cuda, "is_available", unexpected_probe)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", unexpected_probe)
+
+    assert device_sm_count(torch.device("cpu")) == 0
+    assert device_sm_count(torch.device("meta")) == 0
+
+
+def test_device_sm_count_caches_eager_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+    synthetic_index = 127
+
+    def fake_props(device_index: int) -> SimpleNamespace:
+        calls.append(device_index)
+        return SimpleNamespace(multi_processor_count=128)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", fake_props)
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert device_sm_count(torch.device("cuda", synthetic_index)) == 128
+    assert device_sm_count(torch.device("cuda", synthetic_index)) == 128
+    assert calls == [synthetic_index, synthetic_index]
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    assert device_sm_count(torch.device("cuda", synthetic_index)) == 128
+    assert device_sm_count(synthetic_index) == 128
+    assert calls == [synthetic_index, synthetic_index, synthetic_index]

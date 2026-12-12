@@ -6,10 +6,8 @@ Kept free of Triton imports so CPU/meta validation stays portable.
 from __future__ import annotations
 
 import torch
-from torch._guards import detect_fake_mode
-from torch.autograd import forward_ad
 
-from piper_kernels._validation import validate_positive_finite_float
+from piper_kernels._validation import INT64_MAX, validate_positive_finite_float
 from piper_kernels.attention._validation import validate_attention_gate
 from piper_kernels.weights._convrot._prepare import validate_convrot_prep_args
 
@@ -23,7 +21,6 @@ from ._pool import (
     supports_trellis_kv,
 )
 
-INT64_MAX = (1 << 63) - 1
 _SUPPORTED_KEY_DTYPES = (torch.float16, torch.bfloat16)
 _SINK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _TRELLIS_POOL_FIELD_NAMES = (
@@ -37,27 +34,6 @@ require_bool = _require_bool
 require_int = _require_int
 require_tensor = _require_tensor
 require_tensors = _require_tensors
-
-
-def is_fake_or_compiling(tensors: tuple[torch.Tensor, ...]) -> bool:
-    """Return whether validation is running under Dynamo compilation or FakeTensor tracing."""
-    return torch.compiler.is_compiling() or detect_fake_mode(tensors) is not None
-
-
-def reject_autograd(
-    *tensors: torch.Tensor | None,
-    operator: str,
-) -> None:
-    """Reject reverse-mode and forward-mode autograd tensors for inference-only Trellis KV ops."""
-    has_reverse_grad = torch.is_grad_enabled() and any(
-        isinstance(tensor, torch.Tensor) and tensor.requires_grad for tensor in tensors
-    )
-    has_forward_grad = any(
-        isinstance(tensor, torch.Tensor) and forward_ad.unpack_dual(tensor).tangent is not None
-        for tensor in tensors
-    )
-    if has_reverse_grad or has_forward_grad:
-        raise RuntimeError(f"{operator} is inference-only and does not support autograd")
 
 
 def normalize_window_arg(value: int | None, *, name: str) -> _SymInt:
@@ -642,10 +618,7 @@ def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
 
 
 __all__ = [
-    "INT64_MAX",
-    "is_fake_or_compiling",
     "normalize_window_arg",
-    "reject_autograd",
     "require_bool",
     "require_int",
     "require_tensor",

@@ -93,15 +93,20 @@ control plane, per-accelerator compute & tuning**:
     in `__init__.py`/`tuning.py`/`tuning.json`/`backend.py`/`launch.py` plus optional
     `kernels/`/`tuning/`/`launch/`), retires legacy `_ops.py` / `*_ops.py`, `_validation.py`,
     `_functional.py`, `_backend.py`, `_policy.py`, `_schedule.py`, and `_plan.py` files, keeps
-    `ops.py` and `validation.py` free of Triton/`@jit`/`device_context`/vendor-internal imports (with one-way `ops.py -> validation.py`), and maintains **zero** shared arch
-    predicates outside `_nvidia/`/`_amd/`, **zero** non-dispatch inline imports, and **zero**
-    internal `TYPE_CHECKING` imports. All 8 public seam modules (`ops.py`, `validation.py`,
-    `contracts.py`, `dispatch.py`, `tuning.py`, `backend.py`, `launch.py`, `kernels/__init__.py`,
-    plus optional shared `_tuning.py`) declare explicit public `__all__` (private helper modules
-    such as `isa.py` or `attention_helpers.py` do not). Vendor `kernels/__init__.__all__` exports
-    only public `*_kernel` functions (disambiguated so they never collide with shared
-    `kernels.py` / `kernels/` kernels in profiler traces) and `ALL_CAPS` ABI constants — never
-    internal submodules or `_private` helpers.
+    `ops.py` and `validation.py` free of Triton/`@jit`/`device_context`/vendor-internal
+    imports (with strict one-way `ops.py -> validation.py` and `ops.py -> dispatch.py`, so
+    `validation.py` never imports `ops.py` or `dispatch.py`), and maintains **zero** shared
+    arch predicates outside `_nvidia/`/`_amd/`, **zero** non-dispatch inline imports
+    (`dispatch.py` may lazy-import `._nvidia.backend` / `._amd.backend` so importing one
+    vendor path does not load the other vendor's kernels), and **zero** internal
+    `TYPE_CHECKING` imports. All 8 public seam modules (`ops.py`, `validation.py`,
+    `contracts.py`, `dispatch.py`, `tuning.py`, `backend.py`, `launch.py`,
+    `kernels/__init__.py`, plus optional shared `_tuning.py` and `_launch.py`) declare
+    explicit public `__all__` (private helper modules such as `isa.py` or
+    `attention_helpers.py` do not). Vendor `kernels/__init__.__all__` exports only public
+    `*_kernel` functions (disambiguated so they never collide with shared `kernels.py` /
+    `kernels/` kernels in profiler traces) and `ALL_CAPS` ABI constants — never internal
+    submodules or `_private` helpers.
   - **Role suffixes, vendor prefixes & entry points** (`test_four_role_role_suffixes`,
     `test_all_tuning_tables_satisfy_invariants`, `test_vendor_launchers_are_thin_runners`):
     - `tuning.py` / `_tuning.py`: public classes end in `*Config` (static leaf knobs), `*Rule`,
@@ -113,8 +118,10 @@ control plane, per-accelerator compute & tuning**:
       inheritance mechanism — no Python `if/elif` family wildcard fallbacks and no redundant
       `supports_target` wrapper on `tuning.py`/`backend.py`/`contracts.py`), and
       `validate_tuning`.
-    - `launch.py`: public classes match `[Nvidia|Amd]*Launch` (resolved dynamic launch specs), and
-      public launcher functions omit redundant `nvidia_`/`amd_`/`_nvidia`/`_amd` prefixes/suffixes.
+    - `launch.py`: public classes match `[Nvidia|Amd]*Launch` (resolved dynamic launch specs),
+      public launcher functions omit redundant `nvidia_`/`amd_`/`_nvidia`/`_amd` prefixes/
+      suffixes, and `launch.__all__` (plus optional shared `_launch.__all__`) never re-exports
+      `*_kernel` symbols (keep `@jit` kernels in `kernels/`).
     - `backend.py`: exports `BACKEND`, `make_backend(arch=None)` (the **only** public top-level
       function), and `[Nvidia|Amd]*Backend`.
     - `contracts.py`: vendor-neutral classes end in `*Inputs` (CPU shapes, zero tensors),

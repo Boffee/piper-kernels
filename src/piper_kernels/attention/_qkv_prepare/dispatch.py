@@ -12,37 +12,17 @@ from piper_kernels._triton.runtime import device_context, device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._amd.backend import BACKEND as _AMD_VENDOR
-from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
 from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
-from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
 from .contracts import QKVPrepareOperands, QKVPreparePlan, next_power_of_2
 from .kernels import prepare_attention_qkv_kernel
 
 _MAX_GRID_Y = 65535
-_CACHED_TARGETS: dict[int, AcceleratorTarget] = {}
-
-
-def _cached_target(device: torch.device) -> AcceleratorTarget:
-    idx = int(device.index) if device.index is not None else torch.cuda.current_device()
-    target = _CACHED_TARGETS.get(idx)
-    if target is None:
-        target = AcceleratorTarget.from_device(device)
-        _CACHED_TARGETS[idx] = target
-    return target
 
 
 def _batch_seq_strides(tensor: torch.Tensor) -> tuple[int, int]:
     if tensor.ndim == 1:
         return 0, tensor.stride(0)
     return (0 if tensor.shape[0] == 1 else tensor.stride(0)), tensor.stride(1)
-
-
-def supports_device_target(device: torch.device) -> bool:
-    """Return True when ``device``'s cached target supports ``prepare_attention_qkv``."""
-    if device.type != "cuda":
-        return False
-    target = _cached_target(device)
-    return (_resolve_nvidia_tuning(target) or _resolve_amd_tuning(target)) is not None
 
 
 def select_plan(
@@ -279,7 +259,7 @@ def prepare_attention_qkv_dispatch(  # noqa: PLR0913 - mirrors validated custom_
     has_value_cache = value is not None and v_cache is not None
     total_heads = q_heads + (kv_heads if has_key else 0) + (kv_heads if has_value_cache else 0)
     plan = select_plan(
-        _cached_target(device),
+        AcceleratorTarget.from_device(device),
         total_tokens=total_tokens,
         total_heads=total_heads,
         head_dim=head_dim,
@@ -312,5 +292,4 @@ __all__ = [
     "launch_prepare_attention_qkv",
     "prepare_attention_qkv_dispatch",
     "select_plan",
-    "supports_device_target",
 ]
