@@ -61,6 +61,7 @@ RDNA4 = partial(_plan, AcceleratorTarget("hip", "gfx1201"))
         (AcceleratorTarget("cuda", "sm89"), True),
         (AcceleratorTarget("cuda", "sm86"), True),
         (AcceleratorTarget("cuda", "sm80"), True),
+        (AcceleratorTarget("cuda", "sm87"), False),
         (AcceleratorTarget("cuda", "sm90"), False),
         (AcceleratorTarget("cuda", "sm100"), False),
         (AcceleratorTarget("cuda", "sm75"), False),
@@ -185,12 +186,20 @@ def test_nvidia_descriptor_tuning(channels, outputs, height, aligned, expected):
     ).use_weight_descriptor
 
 
-@pytest.mark.parametrize("architecture", ["sm80", "sm86", "sm87", "sm89"])
+@pytest.mark.parametrize("architecture", ["sm80", "sm86", "sm89"])
 def test_nvidia_selects_sm8x_tuning_for_the_family(architecture):
     assert _plan(AcceleratorTarget("cuda", architecture)) == SM8X()
 
 
-@pytest.mark.parametrize("target", [AcceleratorTarget("cuda", "sm90"), AcceleratorTarget("cpu")])
+@pytest.mark.parametrize(
+    "target",
+    [
+        AcceleratorTarget("cuda", "sm87"),
+        AcceleratorTarget("cuda", "sm90"),
+        AcceleratorTarget("cuda", "sm100"),
+        AcceleratorTarget("cpu"),
+    ],
+)
 def test_dispatch_rejects_unsupported_targets(target):
     with pytest.raises(ValueError, match="no optimized tuning"):
         _plan(target)

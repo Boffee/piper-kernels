@@ -398,6 +398,11 @@ def resolve_trellis_gluon_w8a8_schedule(
     )
 
 
+def supports_target(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` is an explicitly supported NVIDIA GPU for MoE kernels."""
+    return target.is_supported_nvidia_cuda
+
+
 def trellis_prefill_scratch_bytes(target: AcceleratorTarget) -> int:
     """Return bounded Trellis MoE prefill INT8 scratch budget matching target cache capacity."""
     return (

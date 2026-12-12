@@ -14,8 +14,8 @@ for its model runtime.
 ## Supported accelerators
 
 - **Inference** (all operators, attention, MoE, Conv3D, recurrent/norms):
-  **NVIDIA SM8x** (SM80, SM86, SM87, SM89), **NVIDIA SM12x** (SM120, SM121), and
-  **AMD RDNA4 (`gfx1200`, `gfx1201`)** on **Linux** and **64-bit Windows**.
+  **NVIDIA SM8x** (`sm80`, `sm86`, `sm89`), **NVIDIA SM12x** (`sm120`, `sm121`), and
+  **AMD RDNA4** (`gfx1200`, `gfx1201`) on **Linux** and **64-bit Windows**.
   Single-node collectives (`piper_kernels.collectives`) are supported on **Linux**
   across those same GPUs.
 - **Checkpoint quantization (`from_hp`):**

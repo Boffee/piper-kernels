@@ -8,7 +8,7 @@ from functools import cache
 
 import torch
 
-from piper_kernels._triton.targets import RDNA4_INT8_ACCUMULATOR_SEED, AcceleratorTarget
+from piper_kernels._triton.targets import GFX1201_INT8_ACCUMULATOR_SEED, AcceleratorTarget
 from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.trellis._amd import kernels as amd_kernels
@@ -200,12 +200,12 @@ def _prepare_amd_gemm(
         rows, tier = shape
         # Probe every block_size, split_k, and accumulator_seed specialization reachable by this
         # rule tier (including k_chunks=4 bs=256 on catchall, write_raw_int32 split_k=2 for small M,
-        # and RDNA4_INT8_ACCUMULATOR_SEED on gfx1201 K>=4096 workloads).
+        # and GFX1201_INT8_ACCUMULATOR_SEED on gfx1201 K>=4096 workloads).
         block_sizes = (
             (256, 64) if tier == "catchall" else ((256, 128) if tier == "div128" else (64,))
         )
         split_ks = (1, 2) if rows <= prod.gemm.splitk_max_rows else (1,)
-        seeds = (0, RDNA4_INT8_ACCUMULATOR_SEED) if prod.gemm.use_int8_accumulator_seed else (0,)
+        seeds = (0, GFX1201_INT8_ACCUMULATOR_SEED) if prod.gemm.use_int8_accumulator_seed else (0,)
         probes: list[Callable[[], object]] = []
         for bs in block_sizes:
             fix = spill_fixtures[bs]

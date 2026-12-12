@@ -33,7 +33,7 @@ def test_nvidia_validate_tuning_rejects_invalid_tables() -> None:
             ),
             arch="sm120",
         )
-    with pytest.raises(ValueError, match="require SM12x"):
+    with pytest.raises(ValueError, match="require TMA"):
         nv_tuning.validate_tuning(
             replace(
                 sm80,

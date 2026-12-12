@@ -13,7 +13,7 @@ from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
 _SM120 = AcceleratorTarget("cuda", "sm120")
-_SM8X_ARCHITECTURES = ["sm80", "sm86", "sm87", "sm89"]
+_SM8X_ARCHITECTURES = ["sm80", "sm86", "sm89"]
 _PREPARATION_FIELDS = (
     "fuse_rotation_quantization",
     "fused_num_warps",
@@ -67,16 +67,6 @@ def test_shared_plan_rejects_invalid_launch_dimensions(value):
         )
 
 
-@pytest.mark.parametrize("architecture", ["sm90", "sm100"])
-@pytest.mark.parametrize("in_features", [512, 5_376, 14_336, 28_672, 49_152, 49_408])
-def test_supported_nvidia_targets_keep_the_existing_schedule(architecture, in_features):
-    target = AcceleratorTarget("cuda", architecture)
-
-    assert nvidia_backend.BACKEND.select_execution_plan(
-        target, in_features=in_features
-    ) == nvidia_backend.BACKEND.baseline_execution_plan(in_features=in_features)
-
-
 @pytest.mark.parametrize(
     "target",
     [
@@ -86,6 +76,9 @@ def test_supported_nvidia_targets_keep_the_existing_schedule(architecture, in_fe
         AcceleratorTarget("hip", "gfx942"),
         AcceleratorTarget("cuda", "sm70"),
         AcceleratorTarget("cuda", "sm75"),
+        AcceleratorTarget("cuda", "sm87"),
+        AcceleratorTarget("cuda", "sm90"),
+        AcceleratorTarget("cuda", "sm100"),
         AcceleratorTarget("cuda"),
     ],
 )
@@ -189,14 +182,6 @@ def test_shape_aware_schedule_is_monotonic_in_rows(out_features):
     assert len(set(blocks)) <= 3
 
 
-@pytest.mark.parametrize("architecture", ["sm90", "sm100"])
-def test_shape_aware_schedule_keeps_unmeasured_targets_unchanged(architecture):
-    target = AcceleratorTarget("cuda", architecture)
-    assert nvidia_backend.BACKEND.select_execution_plan(
-        target, in_features=3072, rows=128, out_features=2048
-    ) == nvidia_backend.BACKEND.select_execution_plan(target, in_features=3072)
-
-
 @pytest.mark.parametrize("architecture", ["sm120", "sm86"])
 @pytest.mark.parametrize(("rows", "out_features"), [(None, None), (128, 2048), (8192, 4096)])
 def test_gemm_selection_is_independent_of_preparation_width(architecture, rows, out_features):
@@ -263,7 +248,7 @@ def test_all_sm8x_architectures_share_the_same_schedule():
                 rows=rows,
                 out_features=out_features,
             )
-            for arch in ("sm80", "sm86", "sm87")
+            for arch in ("sm80", "sm86")
         ]
         assert all(plan == plans[0] for plan in plans)
     assert nvidia_tuning.ARCH_TUNINGS["sm89"] != nvidia_tuning.ARCH_TUNINGS["sm80"]
@@ -483,7 +468,7 @@ def test_gluon_reports_effective_behavior_and_preserves_triton_options(
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("architecture", [*_SM8X_ARCHITECTURES, "sm90", "sm120", "sm121"])
+@pytest.mark.parametrize("architecture", [*_SM8X_ARCHITECTURES, "sm87", "sm90", "sm120", "sm121"])
 @pytest.mark.parametrize("kernel", ["triton", "gluon_async_copy", "gluon_tma"])
 def test_supports_nvidia_epilogues_cover_16bit_schedules(dtype, architecture, kernel) -> None:
     base = nvidia_backend.BACKEND.baseline_execution_plan(in_features=512)
@@ -501,7 +486,7 @@ def test_supports_nvidia_epilogues_cover_16bit_schedules(dtype, architecture, ke
         plan = base
     is_16bit = dtype in (torch.float16, torch.bfloat16)
     is_sm12x = architecture in ("sm120", "sm121")
-    is_sm8x = architecture.startswith("sm8")
+    is_sm8x = architecture in ("sm80", "sm86", "sm89")
     target = AcceleratorTarget("cuda", architecture)
     assert nvidia_backend.BACKEND.supports_residual_epilogue(target, plan, dtype) is (
         is_16bit

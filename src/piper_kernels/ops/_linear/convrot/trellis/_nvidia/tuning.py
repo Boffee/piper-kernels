@@ -96,7 +96,6 @@ class NvidiaArchTuning:
 
 _VALID_GEMV_BLOCK_SIZES = (64, 128, 256)
 _MAX_GEMM_BLOCK_K = 128
-_SM80_OPTIN_SMEM_BYTES = 163_840
 _DEFAULT_OPTIN_SMEM_BYTES = 98_304
 
 
@@ -112,8 +111,8 @@ def _check_maxnreg(val: int | None, *, label: str, field_name: str) -> None:
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and table-completeness invariants for an NVIDIA tuning table."""
     label = arch or "nvidia"
-    if arch is not None and not arch.startswith("sm12") and tuning.use_pdl:
-        raise ValueError(f"{label}: use_pdl=True requires SM12x hardware")
+    if arch is not None and not AcceleratorTarget("cuda", arch).supports_pdl and tuning.use_pdl:
+        raise ValueError(f"{label}: use_pdl=True requires PDL hardware")
     sc = tuning.scratch
     if sc.tma_large_weight_decoded_bytes is not None:
         if (
@@ -166,7 +165,9 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
     ):
         raise ValueError(f"{label}: invalid gemm bounds or empty rules: {gm}")
     _check_maxnreg(gm.bs256_maxnreg, label=label, field_name="gemm.bs256_maxnreg")
-    smem_cap = _SM80_OPTIN_SMEM_BYTES if arch == "sm80" else _DEFAULT_OPTIN_SMEM_BYTES
+    smem_cap = (
+        AcceleratorTarget("cuda", arch).max_shared_mem_bytes if arch is not None else None
+    ) or _DEFAULT_OPTIN_SMEM_BYTES
     prev_max_rows = 0
     for rule in gm.rules:
         cfg = rule.cfg
@@ -197,23 +198,15 @@ ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PAT
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether the NVIDIA ConvRot Trellis linear implementation supports ``target``."""
-    return target.is_nvidia_cuda and target.cuda_capability_at_least(8, 0)
+    """Return whether ``target`` is a supported NVIDIA GPU in ``ARCH_TUNINGS``."""
+    return target.is_supported_nvidia_cuda and target.architecture in ARCH_TUNINGS
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     """Resolve the per-GPU NVIDIA tuning table for ``target``, or ``None`` if unsupported."""
-    if not supports_target(target):
+    if not supports_target(target) or target.architecture is None:
         return None
-    if target.is_cuda_capability(12, 1):
-        return ARCH_TUNINGS["sm121"]
-    if target.is_sm12x:
-        return ARCH_TUNINGS["sm120"]
-    if target.is_cuda_capability(8, 9):
-        return ARCH_TUNINGS["sm89"]
-    if target.is_cuda_capability(8, 6):
-        return ARCH_TUNINGS["sm86"]
-    return ARCH_TUNINGS["sm80"]
+    return ARCH_TUNINGS[target.architecture]
 
 
 def match_gemv_config(

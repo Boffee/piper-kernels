@@ -1280,7 +1280,7 @@ def test_sm120_square_decode_compiles_splitk() -> None:
 @pytest.mark.parametrize(
     ("architecture", "rows", "out_features", "in_features", "num_sms"),
     [
-        (90, 1, 512, 16384, 128),
+        (80, 1, 8192, 16384, 108),
         (120, 32, 512, 16384, 170),
         (120, 64, 512, 16384, 170),
         (120, 1, 512, 512, 170),
@@ -1304,6 +1304,18 @@ def test_nvidia_non_splitk_workloads_skip_splitk_compilation(
         )
         == {}
     )
+
+
+@pytest.mark.parametrize("architecture", [87, 90, 100])
+def test_nvidia_splitk_compile_rejects_unsupported_targets(architecture: int) -> None:
+    with pytest.raises(ValueError, match="no optimized tuning"):
+        _compile_nvidia_splitk_kernels(
+            architecture,
+            rows=1,
+            out_features=512,
+            in_features=16384,
+            num_sms=128,
+        )
 
 
 _MULTI_PROJECTION_CONFIGS = (

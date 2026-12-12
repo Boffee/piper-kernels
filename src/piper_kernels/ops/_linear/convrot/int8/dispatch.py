@@ -794,6 +794,8 @@ class LinearBackend:
     ) -> bool:
         """Return whether paired INT8 inputs can fuse SwiGLU into the projection."""
         target = AcceleratorTarget.from_device(weight_qdata.device) if target is None else target
+        if execution_plan is None and not self.vendor.supports_target(target):
+            return False
         plan = (
             execution_plan
             if execution_plan is not None

@@ -43,9 +43,11 @@ def _ensure_convrot_int8_update_ops() -> None:
         (AcceleratorTarget("cuda", "sm70"), "linux", None),
         (AcceleratorTarget("cuda", "sm75"), "linux", None),
         (AcceleratorTarget("cuda", "sm80"), "linux", nvidia),
+        (AcceleratorTarget("cuda", "sm86"), "linux", nvidia),
+        (AcceleratorTarget("cuda", "sm87"), "linux", None),
         (AcceleratorTarget("cuda", "sm89"), "linux", nvidia),
-        (AcceleratorTarget("cuda", "sm90"), "linux", nvidia),
-        (AcceleratorTarget("cuda", "sm100"), "linux", nvidia),
+        (AcceleratorTarget("cuda", "sm90"), "linux", None),
+        (AcceleratorTarget("cuda", "sm100"), "linux", None),
         (AcceleratorTarget("cuda", "sm120"), "linux", nvidia),
         (AcceleratorTarget("cuda", "sm121"), "linux", nvidia),
         (AcceleratorTarget("cuda"), "linux", None),
@@ -206,7 +208,7 @@ def test_triton_tail_scheduling_is_independent_of_bias_rounding(
     ("architecture", "rows", "n", "tile", "group_m"),
     [
         # Production and explicit schedules both carry grouping in their plan.
-        ("sm90", 4096, 1000, None, 16),
+        ("sm80", 8192, 96, None, 16),
         ("sm120", 4096, 1000, (128, 128, 128, 4, 2), 0),
         ("sm120", 64, 1000, None, 0),
         ("sm89", 8192, 96, None, 8),
@@ -579,6 +581,13 @@ def test_nvidia_supports_prepared_swiglu_covers_sm8x_and_sm120_alignment() -> No
     )
     assert not nvidia.supports_prepared_swiglu(
         large_weight, large_weight, torch.bfloat16, rows=1029, target=sm90
+    )
+    assert not nvidia.supports_prepared_swiglu(
+        large_weight,
+        large_weight,
+        torch.bfloat16,
+        rows=1029,
+        target=AcceleratorTarget("cuda", "sm87"),
     )
     assert not nvidia.supports_prepared_swiglu(
         medium_weight, medium_weight, torch.bfloat16, rows=16, target=sm89

@@ -8,9 +8,11 @@ kernel performance.
 ## Supported targets
 
 See [README — Supported accelerators](../../README.md#supported-accelerators). Kernels target
-consumer GPUs: **NVIDIA SM8x/SM12x** and **AMD RDNA4 (`gfx1200`, `gfx1201`)** on Linux and
-64-bit Windows. Do not add legacy fallbacks for older GPUs (`sm75`, `gfx9xx`, `gfx11xx`) and
-do not advertise datacenter SM90/SM100 support.
+explicit canonical consumer GPU architectures defined in `piper_kernels._triton.targets`:
+`SUPPORTED_NVIDIA_ARCHITECTURES = ("sm80", "sm86", "sm89", "sm120", "sm121")` and
+`SUPPORTED_AMD_ARCHITECTURES = ("gfx1200", "gfx1201")` on Linux and 64-bit Windows. Do not add
+legacy fallbacks for older GPUs (`sm75`, `gfx9xx`, `gfx11xx`), do not wildcard unlisted chips
+(`sm87`, `sm122`), and do not advertise datacenter `sm90`/`sm100` support.
 
 ## The golden rule: share orchestration, split perf-critical compute
 
@@ -29,9 +31,12 @@ control plane, per-accelerator compute & tuning**:
   shared orchestration layer, while NVIDIA and AMD kernels stay clean, fast, and readable
   without tangles of `if nvidia: ... else: ...` branches.
 - **Enforced vendor walls (`tests/test_architecture.py`):**
-  1. **No architecture predicates in shared code:** keep `is_sm12x`, `is_cuda_capability`,
-     `cuda_capability*`, `is_hip_architecture`, `supports_pdl`, etc. inside `_nvidia/`,
-     `_amd/`, and Layer 0 `_triton/`. Shared `dispatch.py` does coarse vendor routing only.
+  1. **No architecture predicates in shared code:** keep `AcceleratorTarget` hardware/capability
+     predicates (`is_supported_*`, `accelerator_spec`, `supports_tma`, `supports_pdl`,
+     `supports_warp_specialization`, `supports_uint8_int8_mma`, `supports_wmma_iu8`,
+     `max_shared_mem_bytes`, `cus_per_unit`, and legacy `is_sm12x`/`is_cuda_capability`/
+     `cuda_capability*`/`is_hip_architecture`) inside `_nvidia/`, `_amd/`, and Layer 0 `_triton/`.
+     Shared `dispatch.py` does coarse vendor routing only.
   2. **Single front door into `_nvidia/` and `_amd/`:** shared code may only enter a vendor
      folder through `backend.py`, `__init__.py`, or Triton-free `tuning.py` / `tuning/`
      (legacy `policy.py`)—never reaching directly into internal kernel or `isa.py` modules.
@@ -103,8 +108,11 @@ control plane, per-accelerator compute & tuning**:
       or `*Tuning` (`*ArchTuning` for the per-GPU root table loaded from `tuning.json`, where every
       GPU entry must carry `"provenance"`). Inside `_nvidia/` and `_amd/`, public classes start
       with `Nvidia*` / `Amd*`, and `tuning.py` exports `TUNING_DATA_PATH`, `ARCH_TUNINGS`,
-      `VENDOR_STAGES`, `supports_target`, `resolve_arch_tuning` (returning `None` whenever
-      `not supports_target(target)`), and `validate_tuning`.
+      `VENDOR_STAGES`, `supports_target`, `resolve_arch_tuning` (matching exact canonical
+      `ARCH_TUNINGS` keys via `target.is_supported_nvidia_cuda` / `target.is_supported_amd_hip`
+      with `"inherits"` in `tuning.json` as the sole inheritance mechanism — no Python `if/elif`
+      family wildcard fallbacks — and returning `None` whenever `not supports_target(target)`),
+      and `validate_tuning`.
     - `launch.py`: public classes match `[Nvidia|Amd]*Launch` (resolved dynamic launch specs), and
       public launcher functions omit redundant `nvidia_`/`amd_`/`_nvidia`/`_amd` prefixes/suffixes.
     - `backend.py`: exports `BACKEND`, `make_backend(arch=None)` (the **only** public top-level
@@ -160,6 +168,9 @@ control plane, per-accelerator compute & tuning**:
 
 - Select backends via `AcceleratorTarget` from `piper_kernels._triton.targets`—never raw
   `torch.cuda.get_device_capability()` alone (AMD ROCm RX 9070 XT reports CUDA `(12, 0)`).
+  Gate hardware features and physical limits on explicit capability/spec properties
+  (`supports_tma`, `supports_pdl`, `supports_warp_specialization`, `max_shared_mem_bytes`,
+  `cus_per_unit`, and chip-exact `gfx1201_int8_accumulator_seed`) rather than family wildcards.
 - Wrap every native Triton/Gluon launch and `TensorDescriptor` call in `device_context`
   (enforced by `tests/test_architecture.py`).
 - Fail fast with `ValueError` on unsupported GPUs before mutating caller storage.

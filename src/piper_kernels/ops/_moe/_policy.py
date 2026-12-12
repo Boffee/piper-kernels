@@ -312,6 +312,11 @@ def _select_trellis_gluon_w8a8_schedule(
     return None
 
 
+def supports_moe_target(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` supports native GPU MoE kernel execution."""
+    return _nvidia_policy.supports_target(target) or _amd_policy.supports_target(target)
+
+
 def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - shared runtime/compile gluon prefill
     target: AcceleratorTarget,
     *,
@@ -329,7 +334,7 @@ def select_trellis_gluon_prefill_pair(  # noqa: PLR0913 - shared runtime/compile
     down_eligible: bool = True,
 ) -> TrellisGluonPrefillPlan | None:
     """Resolve aligned fused Gluon W8A8 prefill schedules and bucket tile height for ``target``."""
-    if not (target.is_amd_hip or target.cuda_capability_at_least(8, 0)):
+    if not supports_moe_target(target):
         return None
 
     def _select_proj(

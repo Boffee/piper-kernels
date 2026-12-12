@@ -6,15 +6,13 @@ typed dataclasses via :func:`piper_kernels._tuning_io.load_arch_tunings`).
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from piper_kernels._triton.targets import (
-    GFX120X_ARCHITECTURES,
-    RDNA4_INT8_ACCUMULATOR_SEED,
-    RDNA4_INT8_ACCUMULATOR_SEED_MIN_REDUCTION,
+    GFX1201_INT8_ACCUMULATOR_SEED,
+    GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION,
     AcceleratorTarget,
 )
 from piper_kernels._tuning_io import load_arch_tunings
@@ -223,19 +221,15 @@ ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, 
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
-    """gfx1201 has runtime coverage; gfx1200 also has offline compilation coverage."""
-    return sys.platform in ("linux", "win32") and target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+    """Return whether ``target`` is a supported Linux/Windows AMD GPU in ``ARCH_TUNINGS``."""
+    return target.is_supported_amd_hip and target.architecture in ARCH_TUNINGS
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
-    """Resolve the per-GPU AMD RDNA4 tuning table for ``target``, or ``None`` if unsupported."""
-    if not supports_target(target):
+    """Resolve the per-GPU AMD tuning table for ``target``, or ``None`` if unsupported."""
+    if not supports_target(target) or target.architecture is None:
         return None
-    if target.is_hip_architecture("gfx1201"):
-        return ARCH_TUNINGS["gfx1201"]
-    if target.is_hip_architecture("gfx1200"):
-        return ARCH_TUNINGS["gfx1200"]
-    return None
+    return ARCH_TUNINGS[target.architecture]
 
 
 def match_preparation_config(arch: AmdArchTuning, *, channels: int) -> AmdPreparationConfig:
@@ -273,11 +267,11 @@ def match_convolution_config(
 
 def accumulator_seed(arch: AmdArchTuning, reduction_width: int, output_tiles: int) -> int:
     """Return the ``0x155555`` zero-crossing seed for long INT8 reductions when enabled."""
-    seed = RDNA4_INT8_ACCUMULATOR_SEED
+    seed = GFX1201_INT8_ACCUMULATOR_SEED
     if (
         arch.convolution.use_int8_accumulator_seed
         and output_tiles >= arch.convolution.min_full_grid_tiles
-        and RDNA4_INT8_ACCUMULATOR_SEED_MIN_REDUCTION
+        and GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION
         <= reduction_width
         <= (2**31 - 1 - seed) // (128 * 128)
     ):

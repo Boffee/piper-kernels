@@ -18,7 +18,7 @@ from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
-    rdna4_int8_accumulator_seed,
+    gfx1201_int8_accumulator_seed,
 )
 from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend_mod
@@ -732,10 +732,10 @@ def _run_int8_prefill_chunk(
     expected_tiles = _schedule.expected_bucket_tiles(
         num_pairs, ctx.num_slots, ctx.active_slots_hint, block_m=bucket_block_m, batched=True
     )
-    up_seed = rdna4_int8_accumulator_seed(
+    up_seed = gfx1201_int8_accumulator_seed(
         ctx.target, ctx.hidden_size, expected_tiles * triton.cdiv(ctx.gate_up_out, up_block_n)
     )
-    down_seed = rdna4_int8_accumulator_seed(
+    down_seed = gfx1201_int8_accumulator_seed(
         ctx.target,
         ctx.intermediate_size,
         expected_tiles * triton.cdiv(ctx.hidden_size, down_block_n),

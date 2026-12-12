@@ -575,9 +575,9 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
     sm120 = _trellis_kv_nv_tuning.ARCH_TUNINGS["sm120"]
     gfx1201 = _trellis_kv_amd_tuning.ARCH_TUNINGS["gfx1201"]
 
-    with pytest.raises(ValueError, match="SM12x"):
+    with pytest.raises(ValueError, match="requires PDL"):
         _trellis_kv_nv_tuning.validate_tuning(replace(sm86, pdl_epilogue=True), arch="sm86")
-    with pytest.raises(ValueError, match="SM12x"):
+    with pytest.raises(ValueError, match=r"requires (PDL|warp specialization)"):
         _trellis_kv_nv_tuning.validate_tuning(
             replace(sm86, frozen=sm120.frozen),
             arch="sm86",

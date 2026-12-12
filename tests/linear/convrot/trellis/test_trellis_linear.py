@@ -1301,34 +1301,35 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                 is None
             )
 
-    for cc in (80, 86, 89, 90, 120, 121):
+    for cc in (80, 86, 89, 120, 121):
         accel = AcceleratorTarget("cuda", f"sm{cc}")
         _check_gemv(accel)
         _check_gemm(accel, cc)
 
-    other = AcceleratorTarget("cuda", "sm75")
-    assert (
-        _plan_nvidia_gemv(
-            other,
-            68,
-            2,
-            out_features=4096,
-            in_features=4096,
-            block_size=256,
+    for unsupported_arch in ("sm75", "sm87", "sm90", "sm100"):
+        other = AcceleratorTarget("cuda", unsupported_arch)
+        assert (
+            _plan_nvidia_gemv(
+                other,
+                68,
+                2,
+                out_features=4096,
+                in_features=4096,
+                block_size=256,
+            )
+            is None
         )
-        is None
-    )
-    assert (
-        _plan_nvidia_gemm(
-            other,
-            68,
-            16,
-            out_features=4096,
-            in_features=4096,
-            block_size=256,
+        assert (
+            _plan_nvidia_gemm(
+                other,
+                68,
+                16,
+                out_features=4096,
+                in_features=4096,
+                block_size=256,
+            )
+            is None
         )
-        is None
-    )
 
 
 def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
@@ -1360,7 +1361,7 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
     assert multi_cfg.maxnreg is None
 
     for sm8x in ("sm80", "sm86", "sm89"):
-        with pytest.raises(ValueError, match="SM12x"):
+        with pytest.raises(ValueError, match="requires PDL"):
             nvidia_tuning.validate_tuning(
                 replace(nvidia_tuning.ARCH_TUNINGS[sm8x], use_pdl=True),
                 arch=sm8x,

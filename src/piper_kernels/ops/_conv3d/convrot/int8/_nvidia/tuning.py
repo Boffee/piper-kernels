@@ -158,8 +158,12 @@ def _validate_convolution_tuning(conv: NvidiaConvolutionTuning, *, arch: str | N
     for ch in conv.descriptor_channels:
         if type(ch) is not int or ch not in CONV3D_CHANNELS_VALUES:
             raise ValueError(f"{label}: invalid descriptor channel {ch!r}")
-    if arch is not None and not arch.startswith("sm12") and conv.descriptor_channels:
-        raise ValueError(f"{label}: weight TMA descriptors require SM12x hardware")
+    if (
+        arch is not None
+        and not AcceleratorTarget("cuda", arch).supports_tma
+        and conv.descriptor_channels
+    ):
+        raise ValueError(f"{label}: weight TMA descriptors require TMA hardware")
     if type(conv.descriptor_min_height) is not int or conv.descriptor_min_height <= 0:
         raise ValueError(f"{label}: descriptor_min_height must be a positive integer")
     if type(conv.descriptor_min_outputs) is not int or conv.descriptor_min_outputs <= 0:
@@ -194,23 +198,15 @@ ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PAT
 
 
 def supports_target(target: AcceleratorTarget) -> bool:
-    """Enable NVIDIA SM12x and SM8x (SM80, SM86, SM87, SM89, SM120, SM121)."""
-    return target.is_sm12x or target.is_cuda_capability(8)
+    """Return whether ``target`` is a supported NVIDIA GPU in ``ARCH_TUNINGS``."""
+    return target.is_supported_nvidia_cuda and target.architecture in ARCH_TUNINGS
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     """Resolve the per-GPU NVIDIA tuning table for ``target``, or ``None`` if unsupported."""
-    if not supports_target(target):
+    if not supports_target(target) or target.architecture is None:
         return None
-    if target.is_cuda_capability(12, 1):
-        return ARCH_TUNINGS["sm121"]
-    if target.is_sm12x:
-        return ARCH_TUNINGS["sm120"]
-    if target.is_cuda_capability(8, 9):
-        return ARCH_TUNINGS["sm89"]
-    if target.is_cuda_capability(8, 6):
-        return ARCH_TUNINGS["sm86"]
-    return ARCH_TUNINGS["sm80"]
+    return ARCH_TUNINGS[target.architecture]
 
 
 def match_preparation_config(

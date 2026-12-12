@@ -17,7 +17,7 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
-    rdna4_int8_accumulator_seed,
+    gfx1201_int8_accumulator_seed,
 )
 from piper_kernels.weights.trellis._layout import validate_block_size
 from piper_kernels.weights.trellis._triton import _decode_stream_flags, decode_slots_int8_kernel
@@ -325,7 +325,7 @@ def _compile_int8_prefill(
         ("int8_grouped_up", cfg.out_ty, cfg.gate_up_out, cfg.hidden_size, True),
         ("int8_grouped_down", "*fp32", cfg.hidden_size, cfg.intermediate_size, False),
     ):
-        seed = rdna4_int8_accumulator_seed(
+        seed = gfx1201_int8_accumulator_seed(
             cfg.accel, in_f, expected_tiles * triton.cdiv(out_f, sched.block_n)
         )
         div16_ints = tuple(
@@ -865,9 +865,10 @@ def _validate_compile_weight_format(
 ) -> None:
     if weight_format not in _SUPPORTED_WEIGHT_FORMATS:
         raise ValueError(f"Unsupported MoE weight_format {weight_format!r}")
-    if not accel.supports_trellis_moe:
+    if not _policy.supports_moe_target(accel):
         raise ValueError(
-            f"MoE ({weight_format}) requires NVIDIA SM80+ or AMD RDNA4 GPU, got {accel}"
+            f"MoE ({weight_format}) requires a supported NVIDIA "
+            f"(SM80/SM86/SM89/SM120/SM121) or AMD (gfx1200/gfx1201) GPU, got {accel}"
         )
     if weight_format == "unquantized":
         if group_size != 0:
