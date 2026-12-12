@@ -476,3 +476,10 @@ GEMV = register_stage(
         prepare=_prepare_nv_gemv,
     )
 )
+
+__all__ = [
+    "GEMM",
+    "GEMV",
+    "build_nvidia_gemm_rules",
+    "build_nvidia_gemv_rules",
+]

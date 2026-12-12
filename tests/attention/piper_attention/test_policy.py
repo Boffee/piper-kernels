@@ -12,6 +12,7 @@ from piper_kernels.attention._trellis_kv._amd import backend as _trellis_kv_amd_
 from piper_kernels.attention._trellis_kv._amd import tuning as _trellis_kv_amd_tuning
 from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_kv_nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import tuning as _trellis_kv_nv_tuning
+from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 
 PiperAttentionExecutionPlan = _piper_policy.PiperAttentionExecutionPlan
 select_execution_plan = _piper_policy.select_execution_plan
@@ -518,7 +519,7 @@ def test_trellis_kv_plan_invariants_across_all_arches_and_edge_shapes() -> None:
         (256, 4, 128, True, False, 512, 128),
         (512, 4, 256, False, False, 0, 256),
     )
-    inputs_cls = _trellis_kv_nv_backend.AttentionInputs
+    inputs_cls = AttentionInputs
     backends = [
         *[
             (arch, lambda inp, a=t: _trellis_kv_nv_backend.make_backend(a).plan(inp, num_sms=82))

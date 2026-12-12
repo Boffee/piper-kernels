@@ -418,8 +418,5 @@ BACKEND = make_backend()
 __all__ = [
     "BACKEND",
     "AmdBackend",
-    "AmdPairedLaunch",
-    "AmdResidualLaunch",
-    "AmdSharedLaunch",
     "make_backend",
 ]

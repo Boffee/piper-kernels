@@ -39,6 +39,7 @@ from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.trellis._compile import compile_trellis_kernels
 from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nvidia_tuning
+from piper_kernels.ops._linear.convrot.trellis.contracts import LinearPlanInputs
 from piper_kernels.ops._linear.convrot.trellis.dispatch import linear as triton_trellis_linear
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from piper_kernels.weights.trellis import (
@@ -734,7 +735,7 @@ def _capture_compile_asts(
 
 
 def _assert_gemm_contract(
-    sched: nvidia_backend.NvidiaGemmLaunch | None,
+    sched: Any,
     rows: int,
     out_features: int,
     block_size: int,
@@ -756,7 +757,7 @@ def _assert_gemm_contract(
 
 
 def _assert_gemv_contract(
-    sched: nvidia_backend.NvidiaGemvLaunch | None,
+    sched: Any,
     rows: int,
     out_features: int,
 ) -> None:
@@ -862,7 +863,7 @@ def test_rdna4_trellis_policy_contract() -> None:
     assert "gemm" in k5_shallow
 
     # Wide-N bs=128 hands off to WMMA at M = 5; wide-N bs=64 hands off at M = 2.
-    k5_bs128 = _capture_compile_asts(
+    assert "gemm" in _capture_compile_asts(
         gfx1201,
         rows=5,
         out_features=4096,
@@ -871,8 +872,7 @@ def test_rdna4_trellis_policy_contract() -> None:
         input_dtype=torch.bfloat16,
         num_sms=32,
     )
-    assert "gemm" in k5_bs128
-    k2_bs64 = _capture_compile_asts(
+    assert "gemm" in _capture_compile_asts(
         gfx1201,
         rows=2,
         out_features=4096,
@@ -881,7 +881,6 @@ def test_rdna4_trellis_policy_contract() -> None:
         input_dtype=torch.bfloat16,
         num_sms=32,
     )
-    assert "gemm" in k2_bs64
 
     # Validate AMD tuning invariants reject invalid WMMA/LDS tiles or missing catch-all.
     gfx_table = amd_tuning.ARCH_TUNINGS["gfx1201"]
@@ -1005,7 +1004,7 @@ def test_rdna4_trellis_policy_contract() -> None:
 
     # AMD 1-shot plan_prepared resolves wave-cliff-padded grid_n for GEMV directly.
     amd_plan = amd_backend.BACKEND.plan_prepared(
-        amd_backend.LinearPlanInputs(
+        LinearPlanInputs(
             target=AcceleratorTarget("hip", "gfx1201"),
             rows=1,
             out_features=2048,
@@ -1016,10 +1015,11 @@ def test_rdna4_trellis_policy_contract() -> None:
     )
     assert amd_plan.kernel is not None
     assert amd_plan.kernel.name == "gemv"
-    assert isinstance(amd_plan.kernel.config, amd_backend.AmdGemvLaunch)
-    assert amd_plan.kernel.config.grid_n == 2304
+    amd_cfg: Any = amd_plan.kernel.config
+    assert type(amd_cfg).__name__ == "AmdGemvLaunch"
+    assert amd_cfg.grid_n == 2304
     pinned_amd = amd_backend.make_backend(amd_tuning.ARCH_TUNINGS["gfx1200"]).plan_prepared(
-        amd_backend.LinearPlanInputs(
+        LinearPlanInputs(
             target=AcceleratorTarget("hip", "gfx1201"),
             rows=1,
             out_features=2048,
@@ -1029,11 +1029,11 @@ def test_rdna4_trellis_policy_contract() -> None:
         )
     )
     assert pinned_amd.kernel is not None
-    assert isinstance(pinned_amd.kernel.config, amd_backend.AmdGemvLdsLaunch)
+    assert type(pinned_amd.kernel.config).__name__ == "AmdGemvLdsLaunch"
 
 
 def _assert_nvidia_gemv_schedule(
-    sched: nvidia_backend.NvidiaGemvLaunch,
+    sched: Any,
     *,
     accel: AcceleratorTarget,
     num_sms: int,
@@ -1076,9 +1076,9 @@ def _plan_nvidia_gemv(
     block_size: int,
     stream_bytes: int | None = None,
     has_bias: bool = False,
-) -> nvidia_backend.NvidiaGemvLaunch | None:
+) -> Any:
     plan = nvidia_backend.BACKEND.plan_prepared(
-        nvidia_backend.LinearPlanInputs(
+        LinearPlanInputs(
             target=accel,
             rows=rows,
             out_features=out_features,
@@ -1092,7 +1092,7 @@ def _plan_nvidia_gemv(
     )
     if plan.kernel is None or plan.kernel.name != "gemv":
         return None
-    assert isinstance(plan.kernel.config, nvidia_backend.NvidiaGemvLaunch)
+    assert type(plan.kernel.config).__name__ == "NvidiaGemvLaunch"
     return plan.kernel.config
 
 
@@ -1105,9 +1105,9 @@ def _plan_nvidia_gemm(
     in_features: int,
     block_size: int,
     stream_bytes: int | None = None,
-) -> nvidia_backend.NvidiaGemmLaunch | None:
+) -> Any:
     plan = nvidia_backend.BACKEND.plan_prepared(
-        nvidia_backend.LinearPlanInputs(
+        LinearPlanInputs(
             target=accel,
             rows=rows,
             out_features=out_features,
@@ -1120,7 +1120,7 @@ def _plan_nvidia_gemm(
     )
     if plan.kernel is None or plan.kernel.name != "gemm":
         return None
-    assert isinstance(plan.kernel.config, nvidia_backend.NvidiaGemmLaunch)
+    assert type(plan.kernel.config).__name__ == "NvidiaGemmLaunch"
     return plan.kernel.config
 
 
@@ -1344,7 +1344,7 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
     assert biased_cfg.maxnreg is None
 
     multi_plan = nvidia_backend.BACKEND.plan_multi(
-        nvidia_backend.LinearPlanInputs(
+        LinearPlanInputs(
             target=sm120,
             rows=1,
             out_features=8192,
@@ -1355,8 +1355,9 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
         )
     )
     assert multi_plan is not None
-    assert isinstance(multi_plan.config, nvidia_backend.NvidiaGemvLaunch)
-    assert multi_plan.config.maxnreg is None
+    multi_cfg: Any = multi_plan.config
+    assert type(multi_cfg).__name__ == "NvidiaGemvLaunch"
+    assert multi_cfg.maxnreg is None
 
     for sm8x in ("sm80", "sm86", "sm89"):
         with pytest.raises(ValueError, match="SM12x"):
@@ -1427,7 +1428,7 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
             arch="sm120",
         )
     # SM120 enables 64 MiB large-weight TMA scratch; SM121 inherits SM120 but disables it.
-    large_scratch_inp = nvidia_backend.LinearPlanInputs(
+    large_scratch_inp = LinearPlanInputs(
         target=sm120,
         rows=512,
         out_features=32768,
@@ -1444,7 +1445,7 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
     assert sm121_plan.scratch_budget == 32 * 1024 * 1024
 
     misaligned = nvidia_backend.BACKEND.plan_prepared(
-        nvidia_backend.LinearPlanInputs(
+        LinearPlanInputs(
             target=sm120,
             rows=1,
             out_features=4096,
@@ -1456,7 +1457,7 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
     )
     assert misaligned.kernel is None
     pinned = nvidia_backend.make_backend(sm120_arch).plan_prepared(
-        nvidia_backend.LinearPlanInputs(
+        LinearPlanInputs(
             target=AcceleratorTarget("cuda", "sm80"),
             rows=1,
             out_features=4096,

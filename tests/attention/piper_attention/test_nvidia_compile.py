@@ -32,6 +32,7 @@ from piper_kernels.attention._trellis_kv import triton as _trellis_triton
 from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_nvidia_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as _trellis_nvidia_kernels
 from piper_kernels.attention._trellis_kv._nvidia import tuning as _trellis_nvidia_tuning
+from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 
 from ._trellis_compile_specs import (
     CONVROT_REDUCE_SIG,
@@ -1587,7 +1588,7 @@ def test_trellis_kv_nvidia_d256_qwen4_prefill_zero_spills(
 
 def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     """Verify NVIDIA SM8x/SM12x 1-shot plan owns PDL wiring, 2-stage reduce, and fused-tail cap."""
-    inputs_cls = _trellis_nvidia_backend.AttentionInputs
+    inputs_cls = AttentionInputs
     sm120_be = _trellis_nvidia_backend.make_backend(
         _trellis_nvidia_tuning.resolve_arch_tuning(AcceleratorTarget("cuda", "sm120"))
     )
@@ -1690,7 +1691,7 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
 
 def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
     """Verify NVIDIA 1-shot plan handles 32K/64K hash, bitonic fallback, and encoder rules."""
-    inputs_cls = _trellis_nvidia_backend.AttentionInputs
+    inputs_cls = AttentionInputs
     sm120_be = _trellis_nvidia_backend.make_backend(
         _trellis_nvidia_tuning.resolve_arch_tuning(AcceleratorTarget("cuda", "sm120"))
     )
@@ -1779,19 +1780,21 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
     assert enc_small.rht_num_warps == 4
     assert enc_small.num_warps == 2
     assert enc_small.grid_ctas == 128
-    assert isinstance(enc_small.launch, _trellis_nvidia_backend.NvidiaEncoderLaunch)
-    assert enc_small.launch.smem_bp is True
-    assert enc_small.launch.pairs == 1
-    assert enc_small.launch.grid_ctas == enc_small.grid_ctas
+    small_launch: Any = enc_small.launch
+    assert type(small_launch).__name__ == "NvidiaEncoderLaunch"
+    assert small_launch.smem_bp is True
+    assert small_launch.pairs == 1
+    assert small_launch.grid_ctas == enc_small.grid_ctas
     enc_large = sm120_be.plan_encoder_for_sms(
         bpw=4, head_dim=128, total_tokens=32768, fuse_kv=True, num_sms=170
     )
     assert enc_large.num_warps == 4
     assert 1 <= enc_large.grid_ctas <= 170 * 5
-    assert isinstance(enc_large.launch, _trellis_nvidia_backend.NvidiaEncoderLaunch)
-    assert enc_large.launch.smem_bp is False
-    assert enc_large.launch.pairs == 4
-    assert enc_large.launch.grid_ctas == enc_large.grid_ctas
+    large_launch: Any = enc_large.launch
+    assert type(large_launch).__name__ == "NvidiaEncoderLaunch"
+    assert large_launch.smem_bp is False
+    assert large_launch.pairs == 4
+    assert large_launch.grid_ctas == enc_large.grid_ctas
 
 
 def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None:
@@ -1800,7 +1803,7 @@ def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None
     assert sm86_arch is not None
     nv_t = _trellis_nvidia_tuning
     sparse_inp = make_attention_inputs(
-        _trellis_nvidia_backend.AttentionInputs,
+        AttentionInputs,
         seq_q=16,
         head_dim=256,
         max_pages=256,

@@ -506,3 +506,11 @@ ENCODER = register_stage(
         prepare=_prepare_encoder,
     )
 )
+
+__all__ = [
+    "ENCODER",
+    "FROZEN",
+    "REDUCE",
+    "SPARSE_UNION",
+    "TAIL",
+]

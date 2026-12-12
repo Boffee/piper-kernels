@@ -337,3 +337,8 @@ GEMM = register_stage(
         prepare=_prepare_nv_gemm,
     )
 )
+
+__all__ = [
+    "GEMM",
+    "build_nvidia_gemm_rules",
+]

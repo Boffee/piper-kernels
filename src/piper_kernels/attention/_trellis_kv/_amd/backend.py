@@ -256,6 +256,5 @@ BACKEND = make_backend()
 __all__ = [
     "BACKEND",
     "AmdBackend",
-    "AmdEncoderLaunch",
     "make_backend",
 ]
