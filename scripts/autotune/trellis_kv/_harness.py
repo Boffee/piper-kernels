@@ -18,10 +18,16 @@ from piper_kernels.attention import TrellisKVPagePool
 from piper_kernels.attention._trellis_kv import triton as trellis_triton
 from piper_kernels.attention._trellis_kv._tuning import (
     ReduceRule,
+    Rule,
+    SparseUnionBitonicConfig,
     SparseUnionConfig,
+    SparseUnionHashConfig,
+    SparseUnionRule,
+    SparseUnionSharedConfig,
     SparseUnionTuning,
     TailConfig,
     match_sparse_union_config,
+    validate_sparse_union_tuning,
 )
 from piper_kernels.attention._trellis_kv.contracts import TrellisKVBackend
 from piper_kernels.attention._trellis_kv.dispatch import (
@@ -30,7 +36,11 @@ from piper_kernels.attention._trellis_kv.dispatch import (
 )
 
 from ..engine import (
+    CandidateFamily,
+    FixedCandidate,
     Guard,
+    Refine,
+    SpaceEntry,
     StageHarness,
     StageReport,
     compiled_spills,
@@ -65,10 +75,114 @@ SPARSE_UNION_MIN_GROUP_GUARD = Guard(
 )
 
 
+def build_dm_rules[CfgT](report: StageReport[tuple[int, int], CfgT]) -> tuple[Rule[CfgT], ...]:
+    """Compress winning ``(head_dim, m)`` attention configs into minimal ``Rule`` rows."""
+    rows = compress_rules(report.results, exact_key=lambda s: s[0], range_key=lambda s: s[1])
+    return tuple(Rule(d=d, max_m=max_m, cfg=cfg) for d, max_m, cfg in rows)
+
+
 def build_reduce_rules[CfgT](report: StageReport[int, CfgT]) -> tuple[ReduceRule[CfgT], ...]:
     """Compress winning Split-KV reduction configs into minimal ``ReduceRule`` rows."""
     rows = compress_rules(report.results, exact_key=lambda _s: 0, range_key=lambda s: s)
     return tuple(ReduceRule(max_split_k=max_sk, cfg=cfg) for _, max_sk, cfg in rows)
+
+
+def make_sparse_union_validator(
+    *,
+    vendor: str,
+    max_warps: int,
+    allowed_bms: tuple[int, ...],
+    max_hash_ucap: int,
+) -> Callable[[AcceleratorTarget, tuple[bool, int, int, int, int], SparseUnionConfig], None]:
+    """Build a single-candidate legality validator for ``trellis_kv.sparse_union``."""
+
+    def _validate(
+        _target: AcceleratorTarget,
+        shape: tuple[bool, int, int, int, int],
+        cfg: SparseUnionConfig,
+    ) -> None:
+        validate_sparse_union_tuning(
+            SparseUnionTuning(
+                max_warps=max_warps,
+                rules=(SparseUnionRule(per_query=shape[0], cfg=cfg),),
+            ),
+            allowed_bms=allowed_bms,
+            max_hash_ucap=max_hash_ucap,
+            vendor=vendor,
+        )
+
+    return _validate
+
+
+def build_sparse_union_space(
+    *,
+    vendor: str,
+    allowed_bms: tuple[int, ...],
+    max_hash_ucap: int,
+    bitonic_max_pad: int | Callable[[AcceleratorTarget], int],
+    bitonic_pad_label: str,
+) -> tuple[SpaceEntry[Any], ...]:
+    """Build the shared 4-family search space for ``trellis_kv.sparse_union``."""
+    max_bm = max(allowed_bms)
+    pad_fn: Callable[[AcceleratorTarget], int]
+    if isinstance(bitonic_max_pad, int):
+        fixed_pad = bitonic_max_pad
+
+        def _fixed_pad(_target: AcceleratorTarget, /) -> int:
+            return fixed_pad
+
+        pad_fn = _fixed_pad
+        max_pad_axis: Any = fixed_pad
+    else:
+        pad_cb = bitonic_max_pad
+        pad_fn = pad_cb
+
+        def _max_pad_axis(target: AcceleratorTarget, _shape: object) -> tuple[int, ...]:
+            return (pad_cb(target),)
+
+        max_pad_axis = _max_pad_axis
+
+    return (
+        FixedCandidate(None, reason="baseline without sparse block union"),
+        CandidateFamily(
+            SparseUnionHashConfig,
+            when=Guard(
+                f"per-query hash requires >=2x block budget within {vendor} u_cap "
+                f"({max_hash_ucap}) and >=2 grouped queries",
+                lambda _t, s: (
+                    s[0] and s[4] * 2 <= max_hash_ucap and min(32, max_bm // s[2], s[3]) >= 2
+                ),
+            ),
+            axes={
+                "bm": allowed_bms,
+                "max_gq": (16, 32),
+                "max_ucap": max_hash_ucap,
+                "max_ratio": Refine(
+                    lambda _t, s: tuple(r for r in (2, 3, 4, 5, 6, 8) if r * s[4] <= max_hash_ucap),
+                    coarse=lambda _t, _s, vals: vals[-1],
+                ),
+            },
+            where=(SPARSE_UNION_MIN_GROUP_GUARD,),
+        ),
+        CandidateFamily(
+            SparseUnionBitonicConfig,
+            when=Guard(
+                f"per-query bitonic requires >=2x block budget within pad cap "
+                f"({bitonic_pad_label}) and >=2 grouped queries",
+                lambda t, s: s[0] and s[4] * 2 <= pad_fn(t) and min(16, 64 // s[2], s[3]) >= 2,
+            ),
+            axes={"bm": 64, "max_gq": 16, "max_ratio": 2, "max_pad": max_pad_axis},
+        ),
+        CandidateFamily(
+            SparseUnionSharedConfig,
+            when=Guard(
+                "shared-mask union applies when per_query=False with >=2 grouped queries",
+                lambda _t, s: (not s[0]) and min(32, max_bm // s[2], s[3]) >= 2,
+            ),
+            axes={"bm": allowed_bms, "max_gq": (16, 32)},
+            where=(SPARSE_UNION_MIN_GROUP_GUARD,),
+        ),
+    )
 
 
 class _HasSparseUnion(Protocol):
@@ -593,10 +707,13 @@ __all__ = [
     "SPARSE_UNION_SHAPES",
     "TAIL_LENS",
     "TAIL_SHAPES",
+    "build_dm_rules",
     "build_reduce_rules",
+    "build_sparse_union_space",
     "make_frozen_spill_probe",
     "make_pool",
     "make_q",
+    "make_sparse_union_validator",
     "match_sparse_union_prod",
     "prepare_frozen_stage",
     "prepare_reduce_stage",

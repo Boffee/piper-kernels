@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cache
 
 import torch
@@ -27,9 +27,10 @@ from .engine import (
     StageDefinition,
     StageHarness,
     StageReport,
+    collapse_interior_ties,
+    collapse_runs,
     prune_subsumed_rules,
     register_stage,
-    resolve_tuning_arch,
     triton_spills,
 )
 
@@ -78,21 +79,12 @@ def build_prepare_rules(
     by_d: dict[int, list[tuple[int | None, PrepareConfig]]] = {}
     for d, entries in raw_by_d.items():
         ordered = sorted(entries, key=lambda item: item[0])
-        toks = [t for t, _ in ordered]
-        cfgs = [c for _, c in ordered]
-        # Collapse isolated 1-point interior ties (A -> B -> A) caused by sub-us timer jitter.
-        for i in range(1, len(cfgs) - 1):
-            if cfgs[i - 1] == cfgs[i + 1] and cfgs[i] != cfgs[i - 1]:
-                cfgs[i] = cfgs[i - 1]
-        runs: list[tuple[int, PrepareConfig]] = []
-        for bound, cfg in zip(toks, cfgs, strict=True):
-            if runs and runs[-1][1] == cfg:
-                runs[-1] = (bound, cfg)
-            else:
-                runs.append((bound, cfg))
-        by_d[d] = [
-            (None if idx == len(runs) - 1 else bound, cfg) for idx, (bound, cfg) in enumerate(runs)
-        ]
+        smoothed = zip(
+            (tok for tok, _ in ordered),
+            collapse_interior_ties([cfg for _, cfg in ordered]),
+            strict=True,
+        )
+        by_d[d] = collapse_runs(smoothed)
 
     ordered_d = sorted(by_d)
     rules: list[PrepareRule] = []
@@ -162,38 +154,6 @@ def _make_fixture(
             paged=True,
             return_k=False,
         )
-    )
-
-
-def _validate_nv_cand(
-    target: AcceleratorTarget,
-    shape: tuple[int, int],
-    cfg: PrepareConfig,
-) -> None:
-    base = nv_tuning.resolve_arch_tuning(target)
-    if base is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-    arch_name = resolve_tuning_arch(nv_tuning, target)
-    rule = PrepareRule(max_head_dim=shape[0], max_tokens=shape[1], cfg=cfg)
-    nv_tuning.validate_tuning(
-        replace(base, prepare=replace(base.prepare, rules=(rule, base.prepare.rules[-1]))),
-        arch=arch_name,
-    )
-
-
-def _validate_amd_cand(
-    target: AcceleratorTarget,
-    shape: tuple[int, int],
-    cfg: PrepareConfig,
-) -> None:
-    base = amd_tuning.resolve_arch_tuning(target)
-    if base is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    arch_name = resolve_tuning_arch(amd_tuning, target)
-    rule = PrepareRule(max_head_dim=shape[0], max_tokens=shape[1], cfg=cfg)
-    amd_tuning.validate_tuning(
-        replace(base, prepare=replace(base.prepare, rules=(rule, base.prepare.rules[-1]))),
-        arch=arch_name,
     )
 
 
@@ -307,7 +267,7 @@ CUDA_PREPARE = register_stage(
             arch.prepare.rules, head_dim=s[0], total_tokens=s[1]
         ),
         build_rules=build_prepare_rules,
-        validate_candidate=_validate_nv_cand,
+        candidate_rule=lambda s, c: PrepareRule(max_head_dim=s[0], max_tokens=s[1], cfg=c),
         prepare=_prepare_nv,
         coarse_anchor_only=False,
     )
@@ -330,7 +290,7 @@ HIP_PREPARE = register_stage(
             arch.prepare.rules, head_dim=s[0], total_tokens=s[1]
         ),
         build_rules=build_prepare_rules,
-        validate_candidate=_validate_amd_cand,
+        candidate_rule=lambda s, c: PrepareRule(max_head_dim=s[0], max_tokens=s[1], cfg=c),
         prepare=_prepare_amd,
         coarse_anchor_only=False,
     )

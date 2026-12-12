@@ -2,23 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import replace
 from functools import cache
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._conv3d.convrot.int8 import dispatch, kernels
 from piper_kernels.ops._conv3d.convrot.int8._amd import backend as amd_backend
 from piper_kernels.ops._conv3d.convrot.int8._amd import tuning as amd_tuning
-from piper_kernels.ops._conv3d.convrot.int8.contracts import (
-    Conv3dPlanInputs,
-    ConvolutionExecutionPlan,
-    ConvolutionPlan,
-    PreparationPlan,
-    tile_count,
-)
+from piper_kernels.ops._conv3d.convrot.int8.contracts import PreparationPlan, tile_count
 
 from ..engine import (
     CandidateFamily,
@@ -27,18 +19,12 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
-    default_int8_parity,
+    collapse_interior_ties,
+    collapse_runs,
+    prune_identical_tiers,
     register_stage,
-    resolve_tuning_arch,
-    triton_spills,
 )
-from ._harness import (
-    PreparationFixture,
-    PreparedConv3dFixture,
-    make_preparation_fixture,
-    make_prepared_conv3d_fixture,
-    spatial_dims_for_rows,
-)
+from ._harness import build_convolution_harness, build_preparation_harness
 
 type AmdPreparationShape = int | None
 type AmdConvolutionShape = tuple[int, int | None]
@@ -84,128 +70,31 @@ def build_amd_preparation_rules(
     report: StageReport[AmdPreparationShape, amd_tuning.AmdPreparationConfig],
 ) -> tuple[amd_tuning.AmdPreparationRule, ...]:
     """Compress winning AMD preparation configs across channel tiers into minimal rules."""
-    ordered = sorted(
-        ((res.shape, res.winner) for res in report.results),
-        key=lambda item: (1 if item[0] is None else 0, item[0] or 0),
-    )
-    runs: list[tuple[int | None, amd_tuning.AmdPreparationConfig]] = []
-    for ch_tier, cfg in ordered:
-        if runs and runs[-1][1] == cfg:
-            runs[-1] = (ch_tier, cfg)
-        else:
-            runs.append((ch_tier, cfg))
-    if not runs:
+    if not report.results:
         raise ValueError("build_amd_preparation_rules received empty results")
-    return tuple(
-        amd_tuning.AmdPreparationRule(
-            max_channels=None if idx == len(runs) - 1 else ch_tier,
-            cfg=cfg,
-        )
-        for idx, (ch_tier, cfg) in enumerate(runs)
-    )
-
-
-def _validate_amd_preparation_cand(
-    target: AcceleratorTarget,
-    shape: AmdPreparationShape,
-    cfg: amd_tuning.AmdPreparationConfig,
-) -> None:
-    base = amd_tuning.resolve_arch_tuning(target)
-    if base is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    arch_name = resolve_tuning_arch(amd_tuning, target)
-    rule = amd_tuning.AmdPreparationRule(max_channels=shape, cfg=cfg)
-    amd_tuning.validate_tuning(
-        replace(
-            base,
-            preparation=replace(base.preparation, rules=(rule, base.preparation.rules[-1])),
-        ),
-        arch=arch_name,
-    )
+    runs = collapse_runs((res.shape, res.winner) for res in report.results)
+    return tuple(amd_tuning.AmdPreparationRule(max_channels=ch, cfg=cfg) for ch, cfg in runs)
 
 
 def _prepare_amd_preparation(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[AmdPreparationShape, amd_tuning.AmdPreparationConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
+    if amd_tuning.resolve_arch_tuning(target) is None:
         raise ValueError(f"Unsupported AMD target {target}")
-
-    @cache
-    def _spill_fixture(channels: int, group_norm: bool) -> PreparationFixture:
-        # Use odd non-power-of-two spatial dims so constexpr division is not folded to bit shifts.
-        return make_preparation_fixture(
-            dev,
-            channels=channels,
-            frames=3,
-            height=17,
-            width=19,
-            group_norm=group_norm,
-            seed=620 + channels + int(group_norm),
-        )
-
-    def _run_fixture(fix: PreparationFixture, cfg: amd_tuning.AmdPreparationConfig) -> torch.Tensor:
-        plan = PreparationPlan(block_m=cfg.block_m, num_warps=cfg.num_warps)
-        if fix.norm_weight is not None and fix.norm_bias is not None:
-            return dispatch.prepare_group_norm_silu_input(
-                fix.activation,
-                fix.norm_weight,
-                fix.norm_bias,
-                fix.norm_groups,
-                fix.norm_epsilon,
-                fix.group_size,
-                fix.input_scale,
-                plan=plan,
-                accelerator_backend="hip",
-            )
-        return dispatch.prepare_input(
-            fix.activation,
-            fix.group_size,
-            fix.input_scale,
-            plan=plan,
-            accelerator_backend="hip",
-        )
-
-    def spills(shape: AmdPreparationShape, cfg: amd_tuning.AmdPreparationConfig) -> int:
-        channels = _amd_preparation_probe_channels(shape)
-        fixtures = [_spill_fixture(channels, gn) for gn in (False, True)]
-        probes = [lambda f=fix, c=cfg: _run_fixture(f, c) for fix in fixtures]
-        return triton_spills(
-            kernels.prepare_channelwise_kernel,
-            probes,
-            include_amd_sgpr=True,
-        )
-
-    def runners(
-        shape: AmdPreparationShape,
-    ) -> list[Callable[[amd_tuning.AmdPreparationConfig], torch.Tensor]]:
-        channels = _amd_preparation_probe_channels(shape)
-        out: list[Callable[[amd_tuning.AmdPreparationConfig], torch.Tensor]] = []
-        for idx, (ch, rows) in enumerate(_amd_preparation_workloads(channels)):
-            frames, height, width = spatial_dims_for_rows(rows)
-            for gn in (False, True):
-                fix = make_preparation_fixture(
-                    dev,
-                    channels=ch,
-                    frames=frames,
-                    height=height,
-                    width=width,
-                    group_norm=gn,
-                    seed=120 + ch + rows + int(gn) + idx,
-                )
-
-                def _make_runner(
-                    f: PreparationFixture = fix,
-                ) -> Callable[[amd_tuning.AmdPreparationConfig], torch.Tensor]:
-                    return lambda cfg: _run_fixture(f, cfg)
-
-                out.append(_make_runner())
-        return out
-
-    return StageHarness(
-        runners=runners,
-        spills=spills,
-        check=default_int8_parity,
+    return build_preparation_harness(
+        dev,
+        target,
+        to_plan=lambda c: PreparationPlan(block_m=c.block_m, num_warps=c.num_warps),
+        spill_specs=lambda s: (
+            (_amd_preparation_probe_channels(s), False),
+            (_amd_preparation_probe_channels(s), True),
+        ),
+        workload_specs=lambda s: [
+            (ch, rows, gn)
+            for ch, rows in _amd_preparation_workloads(_amd_preparation_probe_channels(s))
+            for gn in (False, True)
+        ],
+        seed_base=120,
     )
 
 
@@ -297,13 +186,13 @@ def _smooth_amd_convolution_tier(
 ) -> list[tuple[int, amd_tuning.AmdConvolutionConfig]]:
     """Collapse isolated 1-point interior tie flip-flops across adjacent row tiers."""
     ordered = sorted(entries, key=lambda item: item[0])
-    if len(ordered) <= 2:
-        return ordered
-    cfgs = [cfg for _, cfg in ordered]
-    for idx in range(1, len(cfgs) - 1):
-        if cfgs[idx - 1] == cfgs[idx + 1] and cfgs[idx] != cfgs[idx - 1]:
-            cfgs[idx] = cfgs[idx - 1]
-    return [(bound, cfg) for (bound, _), cfg in zip(ordered, cfgs, strict=True)]
+    return list(
+        zip(
+            (bound for bound, _ in ordered),
+            collapse_interior_ties([cfg for _, cfg in ordered]),
+            strict=True,
+        )
+    )
 
 
 def build_amd_convolution_rules(
@@ -315,33 +204,13 @@ def build_amd_convolution_rules(
         rows, out_tier = res.shape
         raw_by_tier.setdefault(out_tier, []).append((rows, res.winner))
 
-    by_tier: dict[int | None, list[tuple[int | None, amd_tuning.AmdConvolutionConfig]]] = {}
-    for out_tier, entries in raw_by_tier.items():
-        ordered = _smooth_amd_convolution_tier(entries)
-        runs: list[tuple[int, amd_tuning.AmdConvolutionConfig]] = []
-        for bound, cfg in ordered:
-            effective_bound = 127 if bound < 128 else bound
-            if runs and runs[-1][1] == cfg:
-                runs[-1] = (effective_bound, cfg)
-            else:
-                runs.append((effective_bound, cfg))
-        by_tier[out_tier] = [
-            (None if idx == len(runs) - 1 else bound, cfg) for idx, (bound, cfg) in enumerate(runs)
-        ]
-
-    ordered_tiers = sorted(by_tier, key=lambda t: (1 if t is None else 0, t or 0))
-    kept_tiers = [
-        tier
-        for idx, tier in enumerate(ordered_tiers)
-        if not (
-            tier is not None
-            and idx + 1 < len(ordered_tiers)
-            and by_tier[tier] == by_tier[ordered_tiers[idx + 1]]
-        )
-    ]
+    by_tier = {
+        out_tier: collapse_runs(_smooth_amd_convolution_tier(entries), min_bound=127)
+        for out_tier, entries in raw_by_tier.items()
+    }
 
     rules: list[amd_tuning.AmdConvolutionRule] = []
-    for tier in kept_tiers:
+    for tier in prune_identical_tiers(by_tier):
         for max_rows, cfg in by_tier[tier]:
             rules.append(_amd_convolution_rule(max_rows, tier, cfg))
         if tier == 64 and rules and _is_guarded_convolution_rule(rules[-1]):
@@ -359,33 +228,6 @@ def build_amd_convolution_rules(
 
     _append_amd_convolution_fallbacks(rules, report)
     return tuple(rules)
-
-
-def _validate_amd_convolution_cand(
-    target: AcceleratorTarget,
-    shape: AmdConvolutionShape,
-    cfg: amd_tuning.AmdConvolutionConfig,
-) -> None:
-    base = amd_tuning.resolve_arch_tuning(target)
-    if base is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    arch_name = resolve_tuning_arch(amd_tuning, target)
-    rows, out_tier = shape
-    rule = amd_tuning.AmdConvolutionRule(
-        max_rows=rows,
-        max_outputs=out_tier,
-        min_rows=128 if cfg.block_m == 128 else None,
-        min_tiles=64 if cfg.block_m == 128 else None,
-        require_aligned_n=(cfg.block_n == 256),
-        cfg=cfg,
-    )
-    amd_tuning.validate_tuning(
-        replace(
-            base,
-            convolution=replace(base.convolution, rules=(rule, base.convolution.rules[-1])),
-        ),
-        arch=arch_name,
-    )
 
 
 def _prepare_amd_convolution(
@@ -412,99 +254,25 @@ def _prepare_amd_convolution(
             )
         )
 
-    def resolve_plan(
-        cfg: amd_tuning.AmdConvolutionConfig, fix: PreparedConv3dFixture
-    ) -> ConvolutionExecutionPlan:
-        rows = fix.frames * fix.height * fix.width
-        return make_be(cfg).select_execution_plan(
-            target,
-            Conv3dPlanInputs(
-                channels=fix.channels,
-                outputs=fix.outputs,
-                input_rows=rows,
-                output_rows=rows,
-                output_height=fix.height,
-                weight_aligned=True,
-                group_norm=False,
-            ),
-            convolution_plan=ConvolutionPlan(
-                block_m=cfg.block_m,
-                block_n=cfg.block_n,
-                block_k=cfg.block_k,
-                num_warps=cfg.num_warps,
-                num_stages=cfg.num_stages,
-            ),
-        )
-
-    @cache
-    def _spill_fixture(
-        channels: int,
-        outputs: int,
-        frames: int,
-        height: int,
-        width: int,
-        with_bias_and_residual: bool,
-    ) -> PreparedConv3dFixture:
-        return make_prepared_conv3d_fixture(
-            dev,
-            channels=channels,
-            outputs=outputs,
-            frames=frames,
-            height=height,
-            width=width,
-            with_bias_and_residual=with_bias_and_residual,
-            seed=720 + channels + outputs + frames + int(with_bias_and_residual),
-        )
-
-    def _run_fixture(
-        fix: PreparedConv3dFixture, cfg: amd_tuning.AmdConvolutionConfig
-    ) -> torch.Tensor:
-        return dispatch.conv3d_prepared(
-            fix.input_qdata,
-            fix.operands,
-            execution_plan=resolve_plan(cfg, fix),
-        )
-
-    def spills(_shape: AmdConvolutionShape, cfg: amd_tuning.AmdConvolutionConfig) -> int:
+    def spill_specs(
+        cfg: amd_tuning.AmdConvolutionConfig,
+    ) -> list[tuple[int, int, int, int, int]]:
         # Non-power-of-two spatial dims with volume % 4 == 0 prevent constexpr division
         # folding while keeping FP16 NCTHW channel strides 8-byte aligned on RDNA4.
-        probe_specs = [(64, max(128, cfg.block_n), 3, 17, 20)]
+        specs = [(64, max(128, cfg.block_n), 3, 17, 20)]
         if prod.convolution.use_int8_accumulator_seed:
-            probe_specs.append((256, max(256, cfg.block_n), 7, 29, 44))
-        probes: list[Callable[[], object]] = []
-        for channels, outputs, frames, height, width in probe_specs:
-            for with_epilogue in (False, True):
-                fix = _spill_fixture(channels, outputs, frames, height, width, with_epilogue)
-                probes.append(lambda f=fix, c=cfg: _run_fixture(f, c))
-        return triton_spills(kernels.conv3d_kernel, probes, include_amd_sgpr=True)
+            specs.append((256, max(256, cfg.block_n), 7, 29, 44))
+        return specs
 
-    def runners(
-        shape: AmdConvolutionShape,
-    ) -> list[Callable[[amd_tuning.AmdConvolutionConfig], torch.Tensor]]:
-        rows, out_tier = shape
-        frames, height, width = spatial_dims_for_rows(rows)
-        out: list[Callable[[amd_tuning.AmdConvolutionConfig], torch.Tensor]] = []
-        for idx, (outputs, channels) in enumerate(_amd_convolution_workloads(out_tier)):
-            fix = make_prepared_conv3d_fixture(
-                dev,
-                channels=channels,
-                outputs=outputs,
-                frames=frames,
-                height=height,
-                width=width,
-                with_bias_and_residual=(idx == 1),
-                seed=220 + rows + outputs + channels + idx,
-            )
-
-            def _make_runner(
-                f: PreparedConv3dFixture = fix,
-            ) -> Callable[[amd_tuning.AmdConvolutionConfig], torch.Tensor]:
-                return lambda cfg: _run_fixture(f, cfg)
-
-            out.append(_make_runner())
-        return out
-
-    return StageHarness(runners=runners, spills=spills)
+    return build_convolution_harness(
+        dev,
+        target,
+        make_backend_for_cfg=make_be,
+        spill_probe_specs=spill_specs,
+        workloads_for_tier=_amd_convolution_workloads,
+        epilogue_on_second_workload=True,
+        seed_base=220,
+    )
 
 
 PREPARATION = register_stage(
@@ -530,7 +298,7 @@ PREPARATION = register_stage(
         spill_key=lambda s, c: (_amd_preparation_probe_channels(s), c),
         prod_cfg=_match_amd_preparation_prod,
         build_rules=build_amd_preparation_rules,
-        validate_candidate=_validate_amd_preparation_cand,
+        candidate_rule=lambda s, c: amd_tuning.AmdPreparationRule(max_channels=s, cfg=c),
         prepare=_prepare_amd_preparation,
     )
 )
@@ -589,7 +357,7 @@ CONVOLUTION = register_stage(
         spill_key=lambda _s, c: c,
         prod_cfg=_match_amd_convolution_prod,
         build_rules=build_amd_convolution_rules,
-        validate_candidate=_validate_amd_convolution_cand,
+        candidate_rule=lambda s, c: _amd_convolution_rule(s[0], s[1], c),
         prepare=_prepare_amd_convolution,
     )
 )
