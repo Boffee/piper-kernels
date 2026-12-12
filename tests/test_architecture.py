@@ -3255,10 +3255,66 @@ def _autotune_import_hygiene_violations(source: str, filename: str = "<string>")
     return issues
 
 
-def _autotune_plugin_hygiene_violations(source: str, filename: str = "<string>") -> list[str]:
-    """Ensure autotune plugins delegate timing and JSON writes to engine.py / _io.py."""
+def _autotune_vendor_isolation_violations(
+    tree: ast.Module,
+    vendor_file: str,
+) -> list[str]:
+    """Ensure ``amd.py`` and ``nvidia.py`` autotune modules never import the opposite vendor."""
+    banned_vendor_mod = "_nvidia" if vendor_file == "amd.py" else "_amd"
+    banned_sibling = "nvidia" if vendor_file == "amd.py" else "amd"
+    issues: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if banned_vendor_mod in parts or (
+                    parts[:2] == ["scripts", "autotune"] and banned_sibling in parts[2:]
+                ):
+                    issues.append(
+                        f"L{node.lineno}: {vendor_file} must not import {alias.name!r} "
+                        "(cross-vendor isolation)"
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            parts = mod.split(".") if mod else []
+            imported_names = {alias.name for alias in node.names}
+            cross_src = banned_vendor_mod in parts or banned_vendor_mod in imported_names
+            cross_sibling = (
+                node.level == 1
+                and (mod == banned_sibling or (not mod and banned_sibling in imported_names))
+            ) or (parts[:2] == ["scripts", "autotune"] and banned_sibling in parts[2:])
+            if cross_src or cross_sibling:
+                issues.append(
+                    f"L{node.lineno}: {vendor_file} must not import from {mod or '.'!r} "
+                    "(cross-vendor isolation)"
+                )
+    return issues
+
+
+def _autotune_plugin_hygiene_violations(
+    source: str,
+    filename: str = "<string>",
+    *,
+    vendor_file: str | None = None,
+) -> list[str]:
+    """Ensure autotune plugins delegate timing/writes, isolate vendors, and export no kernels."""
     tree = ast.parse(source, filename=filename)
     issues: list[str] = []
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
+            and isinstance(node.value, (ast.List, ast.Tuple))
+        ):
+            for elt in node.value.elts:
+                if (
+                    isinstance(elt, ast.Constant)
+                    and isinstance(elt.value, str)
+                    and elt.value.endswith("_kernel")
+                ):
+                    issues.append(
+                        f"L{node.lineno}: __all__ must not re-export src kernel {elt.value!r}"
+                    )
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             fn = node.func
@@ -3271,16 +3327,64 @@ def _autotune_plugin_hygiene_violations(source: str, filename: str = "<string>")
                 issues.append(f"L{node.lineno}: direct do_bench() call (use engine tournament)")
             elif name in ("write_text", "write_bytes", "dump"):
                 issues.append(f"L{node.lineno}: direct file write {name}() (use engine/_io)")
+    if vendor_file in ("amd.py", "nvidia.py"):
+        issues.extend(_autotune_vendor_isolation_violations(tree, vendor_file))
     return issues
 
 
+def _autotune_subpackage_layout_violations(autotune_root: Path) -> dict[str, list[str]]:
+    """Enforce canonical ``__init__.py``/``amd.py``/``nvidia.py``/``_*.py`` subpackage layout."""
+    allowed_subpkg_files = {"__init__.py", "amd.py", "nvidia.py"}
+    offenders: dict[str, list[str]] = {}
+    for entry in sorted(autotune_root.iterdir()):
+        if not entry.is_dir() or entry.name == "__pycache__":
+            continue
+        rel_dir = entry.relative_to(_REPO_ROOT).as_posix()
+        dir_issues: list[str] = []
+        if entry.name.startswith("_"):
+            dir_issues.append("autotune subpackage directory must not start with '_'")
+        for child in sorted(entry.iterdir()):
+            if child.name == "__pycache__":
+                continue
+            if child.is_dir():
+                dir_issues.append(f"unexpected nested directory {child.name!r}")
+            elif (
+                child.suffix == ".py"
+                and child.name not in allowed_subpkg_files
+                and not child.name.startswith("_")
+            ):
+                dir_issues.append(
+                    f"unexpected subpackage module {child.name!r} "
+                    "(only __init__.py, amd.py, nvidia.py, and _*.py helpers are allowed)"
+                )
+        if dir_issues:
+            offenders[rel_dir] = dir_issues
+    return offenders
+
+
 def test_autotune_plugins_follow_model_c_hygiene() -> None:
-    """Enforce autotune hygiene: docstring __init__, top-level imports, zero TYPE_CHECKING."""
+    """Enforce autotune hygiene: layout, vendor isolation, top-level imports, no kernel exports."""
     assert _autotune_import_hygiene_violations(
         "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import os\n"
     )
     assert _autotune_import_hygiene_violations("def f():\n    import os\n")
     assert _autotune_import_hygiene_violations("import os\ndef f():\n    return os\n") == []
+    assert _autotune_plugin_hygiene_violations('__all__ = ["foo_kernel"]\n')
+    assert _autotune_plugin_hygiene_violations(
+        "from piper_kernels.ops._linear.convrot.int8._nvidia import tuning\n",
+        vendor_file="amd.py",
+    )
+    assert _autotune_plugin_hygiene_violations(
+        "from . import amd\n",
+        vendor_file="nvidia.py",
+    )
+    assert (
+        _autotune_plugin_hygiene_violations(
+            "from piper_kernels.ops._linear.convrot.int8._amd import tuning\n",
+            vendor_file="amd.py",
+        )
+        == []
+    )
 
     autotune_root = _SCRIPTS_ROOT / "autotune"
     core_files = {
@@ -3291,7 +3395,7 @@ def test_autotune_plugins_follow_model_c_hygiene() -> None:
         "_space.py",
         "__main__.py",
     }
-    offenders: dict[str, list[str]] = {}
+    offenders = _autotune_subpackage_layout_violations(autotune_root)
     for path in sorted(_iter_python_files(autotune_root)):
         rel = path.relative_to(_REPO_ROOT).as_posix()
         source = path.read_text(encoding="utf-8")
@@ -3300,14 +3404,65 @@ def test_autotune_plugins_follow_model_c_hygiene() -> None:
         else:
             issues = _autotune_import_hygiene_violations(source, rel)
             if not (path.parent == autotune_root and path.name in core_files):
-                issues.extend(_autotune_plugin_hygiene_violations(source, rel))
+                vendor_file = path.name if path.parent != autotune_root else None
+                issues.extend(
+                    _autotune_plugin_hygiene_violations(source, rel, vendor_file=vendor_file)
+                )
         if issues:
             offenders[rel] = issues
 
     assert not offenders, (
         "scripts/autotune/ must keep __init__.py docstring-only, keep imports top-level "
-        "(no inline imports or TYPE_CHECKING), and delegate timing/JSON writes to "
+        "(no inline imports or TYPE_CHECKING), enforce canonical subpackage layout & vendor "
+        "isolation, never re-export *_kernel symbols, and delegate timing/JSON writes to "
         f"engine.py / _io.py: {offenders}"
+    )
+
+
+_TESTS_ALLOWED_TO_IMPORT_SCRIPTS = frozenset(
+    {"tests/test_autotune_engine.py", "tests/test_architecture.py"}
+)
+
+
+def _scripts_import_hits(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
+    """Return sorted ``(lineno, module)`` imports referencing ``scripts`` or ``scripts.*``."""
+    tree = ast.parse(source, filename=filename)
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "scripts" or alias.name.startswith("scripts."):
+                    hits.append((node.lineno, alias.name))
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module
+            and (node.module == "scripts" or node.module.startswith("scripts."))
+        ):
+            hits.append((node.lineno, node.module))
+    return sorted(hits)
+
+
+def test_operator_tests_do_not_import_scripts() -> None:
+    """Keep operator tests on public APIs & exempt seams (no scripts.* backdoor imports)."""
+    assert _scripts_import_hits("from scripts.autotune import qkv_prepare\n") == [
+        (1, "scripts.autotune")
+    ]
+    assert _scripts_import_hits("import scripts\n") == [(1, "scripts")]
+    assert _scripts_import_hits("import torch\n") == []
+
+    offenders: dict[str, list[tuple[int, str]]] = {}
+    for path in _iter_python_files(_TESTS_ROOT):
+        rel = path.relative_to(_REPO_ROOT).as_posix()
+        if rel in _TESTS_ALLOWED_TO_IMPORT_SCRIPTS:
+            continue
+        hits = _scripts_import_hits(path.read_text(encoding="utf-8"), rel)
+        if hits:
+            offenders[rel] = hits
+
+    assert not offenders, (
+        "Operator tests under tests/ must not import scripts.* (only test_autotune_engine.py "
+        f"and test_architecture.py may import scripts/): {offenders}"
     )
 
 

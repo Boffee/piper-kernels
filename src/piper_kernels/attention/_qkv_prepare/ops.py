@@ -11,7 +11,7 @@ import torch
 
 from piper_kernels._triton import runtime
 
-from .kernels import launch_prepare_attention_qkv
+from .dispatch import prepare_attention_qkv_dispatch
 from .validation import (
     is_fake_or_compiling,
     supports_qkv_prepare_target,
@@ -144,7 +144,7 @@ def _prepare_attention_qkv_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op req
         return _empty_outputs(query, key, return_k=return_k)
 
     _verify_runtime_device(device, target_checked=target_checked)
-    return launch_prepare_attention_qkv(
+    return prepare_attention_qkv_dispatch(
         query,
         key,
         cos=cos,

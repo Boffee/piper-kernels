@@ -1,1 +1,1 @@
-"""AMD RDNA4 (``gfx1200``/``gfx1201``) scheduling policies for ``prepare_attention_qkv``."""
+"""AMD RDNA4 tuning tables and planner backend for ``prepare_attention_qkv``."""
