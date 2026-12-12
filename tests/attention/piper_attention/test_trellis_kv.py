@@ -49,10 +49,7 @@ _OPCHECK_UTILS = (
 _TRELLIS_KV_GPU_AVAILABLE = rdna4_available() or sm8x_available() or sm12x_available()
 _REQUIRE_TRELLIS_KV_GPU = pytest.mark.skipif(
     not _TRELLIS_KV_GPU_AVAILABLE,
-    reason=(
-        "TrellisKVPagePool compute kernels require an NVIDIA SM8x/SM12x or "
-        "AMD RDNA4 (gfx1200/gfx1201) GPU"
-    ),
+    reason="TrellisKVPagePool compute kernels require a supported CUDA or ROCm GPU",
 )
 
 
@@ -366,7 +363,7 @@ def test_trellis_cpu_rejection_autograd_views_and_inference_mode() -> None:
     k = torch.randn(1, 64, 2, 128, dtype=torch.bfloat16)
     v = torch.randn(1, 64, 2, 128, dtype=torch.bfloat16)
     pids = torch.tensor([0], dtype=torch.int32)
-    with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4"):
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
         freeze_trellis_kv_pages_(k, v, pool, pids)
     assert [buf._version for buf in pool.buffers()] == versions_before
     for buf, snap in zip(pool.buffers(), snapshots, strict=True):
@@ -374,7 +371,7 @@ def test_trellis_cpu_rejection_autograd_views_and_inference_mode() -> None:
 
     q = torch.randn(1, 2, 4, 128, dtype=torch.bfloat16)
     npages = torch.tensor([1], dtype=torch.int32)
-    with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4"):
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
         trellis_attention_decode(q, pool, None, npages)
 
     # Autograd rejection (reverse and forward AD)
@@ -554,7 +551,7 @@ def test_trellis_meta_and_fake_tensor_tracing() -> None:
 
 
 # ---------------------------------------------------------------------------
-# GPU Hardware Tests (NVIDIA SM8x/SM12x and AMD RDNA4)
+# GPU Hardware Tests (Supported NVIDIA CUDA and AMD ROCm GPUs)
 # ---------------------------------------------------------------------------
 @pytest.mark.gpu
 @_REQUIRE_TRELLIS_KV_GPU
@@ -1681,7 +1678,7 @@ def test_trellis_per_query_sparse_and_query_offset_rejections(dev_name: str) -> 
     np_1d = torch.empty((2,), dtype=torch.int32, device=dev)
 
     if dev.type == "cpu":
-        with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4"):
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
             trellis_attention_decode(
                 q, pool, pt, block_indices=bi_3d, num_blocks=nb_2d, query_offset=0
             )
@@ -3729,7 +3726,7 @@ def test_trellis_decode_gate_and_prepare_for_validation() -> None:
     cw = ConvRotInt8Tensor.from_hp(
         torch.randn((256, 4 * 128), dtype=torch.bfloat16), group_size=256
     )
-    with pytest.raises(ValueError, match="requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU"):
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
         trellis_attention_decode(
             cq, cpool, None, cnp, attn_gate=torch.randn_like(cq), prepare_for=cw
         )
@@ -4140,7 +4137,7 @@ def test_trellis_decode_prepare_for_compile_and_graph() -> None:
         torch.testing.assert_close(y_c2, y_ref2, atol=0, rtol=0)
         torch.testing.assert_close(l_c2, l_ref2, atol=0, rtol=0)
 
-        # CUDA/HIP Graph capture & replay with mutated num_blocks + live tail (exercises SM12x PDL).
+        # CUDA/HIP Graph capture & replay with mutated num_blocks + live tail (exercises PDL).
         q_gr = _make_peaky_query(rk, 1, 16, 1, seed=9720)
         bi_gr, nb_gr = bi[:1, 0].contiguous(), torch.tensor([12], dtype=torch.int32, device=dev)
         g_gr = torch.randn((1, 1, 16, 256), dtype=torch.bfloat16, device=dev)

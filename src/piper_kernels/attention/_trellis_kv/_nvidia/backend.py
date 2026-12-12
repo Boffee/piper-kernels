@@ -1,4 +1,4 @@
-"""NVIDIA SM8x/SM12x host backend bridging ``tuning/`` to pure Gluon ``kernels/``."""
+"""NVIDIA CUDA host backend bridging ``tuning/`` to pure Gluon ``kernels/``."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from .kernels import (
     build_sparse_union_hash_nvidia_kernel,
     trellis_decode_m0_nvidia_kernel,
     trellis_prefill_m1_nvidia_kernel,
-    trellis_prefill_m1_ws_sm12x_nvidia_kernel,
+    trellis_prefill_m1_ws_nvidia_kernel,
 )
 from .launch import (
     NvidiaEncoderLaunch,
@@ -84,7 +84,7 @@ def _frozen_pass(
         case NvidiaDecodeM0Config():
             kernel = trellis_decode_m0_nvidia_kernel
         case NvidiaPrefillM1WSConfig():
-            kernel = trellis_prefill_m1_ws_sm12x_nvidia_kernel
+            kernel = trellis_prefill_m1_ws_nvidia_kernel
         case NvidiaPrefillM1Config():
             kernel = trellis_prefill_m1_nvidia_kernel
     kwargs: dict[str, object] = {"NUM_WARPS": cfg.warps, "num_warps": cfg.warps}
@@ -113,7 +113,7 @@ def _build_pdl_kwargs(
     Mapping[str, object],
     Mapping[str, object],
 ]:
-    """Build SM12x Programmatic Dependent Launch edge kwargs (empty mappings when disabled)."""
+    """Build Programmatic Dependent Launch edge kwargs (empty mappings when disabled)."""
     decode_pdl_to_reduce = use_decode_pdl and (not launch_separate_tail) and (not needs_stage1)
     reduce_pdl_wait = (needs_stage1 and pdl_epilogue) or decode_pdl_to_reduce
 
@@ -169,7 +169,7 @@ def _build_pdl_kwargs(
 
 
 class NvidiaBackend:
-    """Flat 1-shot NVIDIA SM8x/SM12x Trellis KV planner backend."""
+    """Flat 1-shot NVIDIA CUDA Trellis KV planner backend."""
 
     def __init__(self, arch: NvidiaArchTuning | None = None) -> None:
         self._arch = arch

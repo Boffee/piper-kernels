@@ -1,4 +1,4 @@
-"""NVIDIA SM8x/SM12x Trellis KV tuning schema, wave math, invariants, and JSON table loader.
+"""NVIDIA CUDA Trellis KV tuning schema, wave math, invariants, and JSON table loader.
 
 Per-GPU tuning data lives in sibling ``tuning.json`` (loaded once at import time into frozen
 typed dataclasses via :func:`piper_kernels._tuning_io.load_arch_tunings`).
@@ -29,8 +29,11 @@ from .._tuning import (
     match_rule,
     match_sparse_union,
     match_split_k_rule,
+    validate_head_dim_rules,
+    validate_reduce_catchall,
     validate_sparse_union_tuning,
     validate_tail_rules,
+    wave_align_split_k,
 )
 from ..contracts import TRELLIS_KV_STATE_BITS
 
@@ -66,7 +69,7 @@ class NvidiaDecodeM0Config:
 
 @dataclass(frozen=True, slots=True)
 class NvidiaPrefillM1Config:
-    """NVIDIA SM8x synchronous MODE 1 (cooperative prefill/MTP) kernel config."""
+    """NVIDIA synchronous MODE 1 (cooperative prefill/MTP) kernel config."""
 
     bm: int
     warps: int
@@ -78,7 +81,7 @@ class NvidiaPrefillM1Config:
 
 @dataclass(frozen=True, slots=True)
 class NvidiaPrefillM1WSConfig:
-    """NVIDIA SM12x warp-specialized ping-pong MODE 1 prefill/MTP kernel config."""
+    """NVIDIA TMA warp-specialized ping-pong MODE 1 prefill/MTP kernel config."""
 
     bm: int
     warps: int
@@ -284,14 +287,14 @@ def select_split_k(
     bytes_per_split: int,
 ) -> int:
     """Compute wave-aligned Split-KV count bounded by SM residency and ``workspace_bytes``."""
-    target_ctas = max(1, num_sms * frozen.ctas)
-    mem_cap_splits = max(1, workspace_bytes // max(1, bytes_per_split))
-    if base_ctas <= 0 or total_tiles <= 1 or base_ctas >= target_ctas:
-        return 1
-    max_splits = min(total_tiles, frozen.max_splits, mem_cap_splits)
-    desired = min(max(1, max_splits), max(1, target_ctas // base_ctas))
-    tiles_per_split = (total_tiles + desired - 1) // desired
-    return max(1, (total_tiles + tiles_per_split - 1) // tiles_per_split)
+    return wave_align_split_k(
+        total_tiles=total_tiles,
+        base_ctas=base_ctas,
+        target_ctas=max(1, num_sms * frozen.ctas),
+        max_cfg_splits=frozen.max_splits,
+        workspace_bytes=workspace_bytes,
+        bytes_per_split=bytes_per_split,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -374,10 +377,7 @@ def _validate_nvidia_frozen(tuning: NvidiaFrozenTuning, *, arch: str | None) -> 
     target = AcceleratorTarget("cuda", arch) if arch is not None else None
     if tuning.split_k_workspace_bytes < 1:
         raise ValueError("frozen.split_k_workspace_bytes must be >= 1")
-    for d in (128, 256):
-        d_rules = [r for r in tuning.rules if r.d == d]
-        if not any(r.max_m is None for r in d_rules):
-            raise ValueError(f"frozen.rules missing catch-all (max_m=None) rule for d={d}")
+    for d, d_rules in validate_head_dim_rules(tuning.rules, stage="frozen").items():
         for r in d_rules:
             _validate_nvidia_frozen_cfg(d, r.cfg, target=target, arch=arch)
 
@@ -395,8 +395,7 @@ def _validate_nvidia_tail_and_reduce(tail: NvidiaTailTuning, red: NvidiaReduceTu
         or red.stage1_max_rows_div < 1
     ):
         raise ValueError("Invalid NVIDIA NvidiaReduceTuning stage1 parameters")
-    if not any(r.max_split_k is None for r in red.rules):
-        raise ValueError("reduce.rules missing catch-all (max_split_k=None) rule")
+    validate_reduce_catchall(red.rules)
     for r in red.rules:
         if not is_power_of_2(r.cfg.block_s) or not is_power_of_2(r.cfg.warps):
             raise ValueError(f"Invalid NVIDIA NvidiaReduceConfig: {r.cfg}")

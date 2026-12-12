@@ -29,8 +29,11 @@ from .._tuning import (
     match_rule,
     match_sparse_union,
     match_split_k_rule,
+    validate_head_dim_rules,
+    validate_reduce_catchall,
     validate_sparse_union_tuning,
     validate_tail_rules,
+    wave_align_split_k,
 )
 
 # Maximum union capacity dispatched to the 4096-slot (32 KB LDS) hash table (~62.5% load factor).
@@ -38,6 +41,7 @@ AMD_SPARSE_UNION_HASH_CAP = 4096
 AMD_SPARSE_UNION_HASH_MAX_UCAP = 2560
 AMD_SPARSE_UNION_HASH_MAX_DUPS = 32
 AMD_SPARSE_UNION_HASH_WARPS = 16
+_AMD_CUS_PER_WGP = 2
 
 
 # ---------------------------------------------------------------------------
@@ -88,20 +92,18 @@ class AmdReduceConfig:
 
 @dataclass(frozen=True, slots=True)
 class AmdEncoderTuning:
-    """AMD gfx1200/gfx1201 Viterbi encoder RHT warps and WGP/Infinity-Cache budgets."""
+    """AMD gfx1200/gfx1201 Viterbi encoder RHT warps, L2 budget, and WGP thread cap."""
 
     rht_num_warps: int
-    wgp_lds_bytes: int
     l2_budget_mb: int
     wgp_max_threads: int = 1024
 
 
 @dataclass(frozen=True, slots=True)
 class AmdFrozenTuning:
-    """Frozen attention workspace cap, CU/WGP ratio, and per-head_dim rule table."""
+    """Frozen attention workspace cap and per-head_dim rule table."""
 
     split_k_workspace_bytes: int
-    cus_per_wgp: int
     rules: tuple[Rule[AmdFrozenConfig], ...]
 
 
@@ -189,7 +191,6 @@ def select_split_k(
     frozen: AmdFrozenConfig,
     *,
     workspace_bytes: int,
-    cus_per_wgp: int,
     base_ctas: int,
     total_tiles: int,
     num_wgps: int,
@@ -197,26 +198,27 @@ def select_split_k(
 ) -> int:
     """Compute residency-aware Split-KV count bounded by tile work and ``workspace_bytes``."""
     target_ctas = max(1, num_wgps * frozen.ctas_per_wgp)
-    mem_cap_splits = max(1, workspace_bytes // max(1, bytes_per_split))
-    if base_ctas <= 0 or total_tiles <= 1 or base_ctas >= target_ctas:
-        return 1
-    max_splits = min(total_tiles, frozen.max_splits, mem_cap_splits)
-    match frozen:
-        case AmdDecodeM0Config():
-            desired = min(max(1, max_splits), max(1, target_ctas // base_ctas))
-        case AmdPrefillM1Config() as prefill:
-            one_per_cu = max(1, num_wgps * cus_per_wgp)
-            splits_for_cu = min(
-                max(1, total_tiles // prefill.min_tiles_per_cu_split),
-                max(1, one_per_cu // base_ctas),
-            )
-            splits_for_full = min(
-                max(1, total_tiles // prefill.min_tiles_per_full_split),
-                max(1, target_ctas // base_ctas),
-            )
-            desired = min(max(1, max_splits), max(splits_for_cu, splits_for_full))
-    tiles_per_split = (total_tiles + desired - 1) // desired
-    return max(1, (total_tiles + tiles_per_split - 1) // tiles_per_split)
+    desired_splits: int | None = None
+    if isinstance(frozen, AmdPrefillM1Config) and base_ctas > 0:
+        one_per_cu = max(1, num_wgps * _AMD_CUS_PER_WGP)
+        splits_for_cu = min(
+            max(1, total_tiles // frozen.min_tiles_per_cu_split),
+            max(1, one_per_cu // base_ctas),
+        )
+        splits_for_full = min(
+            max(1, total_tiles // frozen.min_tiles_per_full_split),
+            max(1, target_ctas // base_ctas),
+        )
+        desired_splits = max(splits_for_cu, splits_for_full)
+    return wave_align_split_k(
+        total_tiles=total_tiles,
+        base_ctas=base_ctas,
+        target_ctas=target_ctas,
+        max_cfg_splits=frozen.max_splits,
+        workspace_bytes=workspace_bytes,
+        bytes_per_split=bytes_per_split,
+        desired_splits=desired_splits,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -225,12 +227,9 @@ def select_split_k(
 
 
 def _validate_amd_frozen(tuning: AmdFrozenTuning) -> None:
-    if tuning.split_k_workspace_bytes < 1 or tuning.cus_per_wgp < 1:
-        raise ValueError("frozen workspace bytes and cus_per_wgp must be >= 1")
-    for d in (128, 256):
-        d_rules = [r for r in tuning.rules if r.d == d]
-        if not any(r.max_m is None for r in d_rules):
-            raise ValueError(f"frozen.rules missing catch-all (max_m=None) rule for d={d}")
+    if tuning.split_k_workspace_bytes < 1:
+        raise ValueError("frozen.split_k_workspace_bytes must be >= 1")
+    for d, d_rules in validate_head_dim_rules(tuning.rules, stage="frozen").items():
         for r in d_rules:
             cfg = r.cfg
             if cfg.ctas_per_wgp < 1 or cfg.max_splits < 1:
@@ -254,8 +253,7 @@ def _validate_amd_tail_and_reduce(tail: AmdTailTuning, reduce: AmdReduceTuning) 
     if tail.ctas_per_wgp < 1 or tail.max_splits < 1:
         raise ValueError("tail.ctas_per_wgp and tail.max_splits must be >= 1")
     validate_tail_rules(tail.rules, vendor="AMD")
-    if not any(r.max_split_k is None for r in reduce.rules):
-        raise ValueError("reduce.rules missing catch-all (max_split_k=None) rule")
+    validate_reduce_catchall(reduce.rules)
     for r in reduce.rules:
         rc = r.cfg
         if (
@@ -272,7 +270,6 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     enc = tuning.encoder
     if (
         not is_power_of_2(enc.rht_num_warps)
-        or enc.wgp_lds_bytes < 65536
         or enc.l2_budget_mb < 1
         or enc.wgp_max_threads < 256
         or enc.wgp_max_threads % 32 != 0

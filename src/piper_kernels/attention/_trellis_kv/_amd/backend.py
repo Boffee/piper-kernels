@@ -43,6 +43,7 @@ from .tuning import (
 if TYPE_CHECKING:
     import torch
 
+_AMD_WGP_LDS_BYTES = 65_536
 _LDS_FENCE_OPTS: Mapping[str, object] = MappingProxyType(lds_only_fence_options(True))
 _HASH_UNION_PLAN = HashUnionPlan(
     kernel=build_sparse_union_hash_amd_kernel,
@@ -155,7 +156,7 @@ class AmdBackend:
         bp_itemsize = 2 if bpw == 2 else 4
         bp_step_stride = cap * (2 if bpw > 4 else 1)
         lds_bytes = (1 << l_bits) * 4 + (0 if use_readlane else (2 * cap * 16))
-        ctas_per_wgp = max(1, min(enc.wgp_lds_bytes // lds_bytes, enc.wgp_max_threads // threads))
+        ctas_per_wgp = max(1, min(_AMD_WGP_LDS_BYTES // lds_bytes, enc.wgp_max_threads // threads))
         bp_bytes_per_grp = head_dim * bp_step_stride * bp_itemsize
         max_slots_by_l2 = max(wgps, (enc.l2_budget_mb * 1024 * 1024) // max(1, bp_bytes_per_grp))
         num_groups = cdiv(total_tokens, 8)
@@ -210,7 +211,6 @@ class AmdBackend:
             select_split_k(
                 prep.frozen_cfg,
                 workspace_bytes=arch.frozen.split_k_workspace_bytes,
-                cus_per_wgp=arch.frozen.cus_per_wgp,
                 base_ctas=prep.frozen.base_ctas,
                 total_tiles=prep.frozen.total_tiles,
                 num_wgps=wgps,

@@ -1,7 +1,7 @@
 {
   "gfx1200": {
     "provenance": {"source": "manual"},
-    "encoder": {"rht_num_warps": 4, "wgp_lds_bytes": 65536, "l2_budget_mb": 32},
+    "encoder": {"rht_num_warps": 4, "l2_budget_mb": 32},
     "sparse_union": {
       "max_warps": 8,
       "rules": [
@@ -23,7 +23,6 @@
     },
     "frozen": {
       "split_k_workspace_bytes": 67108864,
-      "cus_per_wgp": 2,
       "rules": [
         {"d": 128, "max_m": 16, "cfg": {"kind": "decode_m0", "bm": 16, "warps": 1, "tile": 32, "ctas_per_wgp": 8}},
         {"d": 128, "max_m": 64, "cfg": {"kind": "prefill_m1", "bm": 64, "warps": 4, "tile": 64, "ctas_per_wgp": 4}},

@@ -1,4 +1,4 @@
-"""Thin mechanical NVIDIA SM8x/SM12x kernel launchers (zero tuning or sizing heuristics)."""
+"""Thin mechanical NVIDIA CUDA kernel launchers (zero tuning or sizing heuristics)."""
 
 # Triton/Gluon JITFunction grid launches pass constexprs and compiler kwargs dynamically.
 # pyright: reportArgumentType=false, reportCallIssue=false
@@ -23,7 +23,7 @@ from .kernels import v1_viterbi_encode_paged_nvidia_kernel
 
 @dataclass(frozen=True, slots=True)
 class NvidiaEncoderLaunch:
-    """Resolved NVIDIA SM8x/SM12x fused circular Viterbi encoder launch spec."""
+    """Resolved NVIDIA CUDA fused circular Viterbi encoder launch spec."""
 
     bpw: int
     cap: int
@@ -107,7 +107,7 @@ def launch_viterbi_encode(
 
 @dataclass(frozen=True, slots=True)
 class NvidiaStage1ReduceLaunch:
-    """Resolved NVIDIA SM8x/SM12x two-stage Split-KV reduction stage-1 launch spec."""
+    """Resolved NVIDIA CUDA two-stage Split-KV reduction stage-1 launch spec."""
 
     q_heads: int
     kv_heads: int

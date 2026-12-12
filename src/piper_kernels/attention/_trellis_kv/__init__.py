@@ -15,7 +15,7 @@ Module map:
 - ``kernels/``: pure GPU shared Triton and Gluon compute kernels (RHT pack, query prep,
   live tail, Split-KV reduce, sparse union helpers).
 - ``reference.py``: PyTorch reference encoder and paged/sparse attention oracle.
-- ``_nvidia/``: NVIDIA SM8x/SM12x 4-role backend (``tuning.py`` + ``tuning.json``, ``backend.py``,
+- ``_nvidia/``: NVIDIA CUDA 4-role backend (``tuning.py`` + ``tuning.json``, ``backend.py``,
   ``launch.py``, ``kernels/``).
 - ``_amd/``: AMD gfx1200/gfx1201 4-role backend (``tuning.py`` + ``tuning.json``, ``backend.py``,
   ``launch.py``, ``kernels/``).

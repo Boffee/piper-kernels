@@ -1,4 +1,4 @@
-"""NVIDIA SM12x warp-specialized ping-pong MODE 1 Trellis KV prefill kernel.
+"""NVIDIA TMA warp-specialized ping-pong MODE 1 Trellis KV prefill kernel.
 
 Uses Triton Gluon ``gl.warp_specialize`` with dynamic ``setmaxnreg`` reallocation and
 ``mbarrier`` ring synchronization to overlap INT32 Trellis KV decoding + 4x4 V-transpose
@@ -515,7 +515,7 @@ def _m1_ws_consumer(
 
 
 @gluon.jit(do_not_specialize=["split_k"])
-def trellis_prefill_m1_ws_sm12x_nvidia_kernel(
+def trellis_prefill_m1_ws_nvidia_kernel(
     q_int8_ptr,
     q_scale_ptr,
     k_bs_ptr,
@@ -578,7 +578,7 @@ def trellis_prefill_m1_ws_sm12x_nvidia_kernel(
     FALLBACK_M_PAD: gl.constexpr = 1,
     HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
-    """SM12x warp-specialized MODE 1 prefill kernel (8w/12w D=128, 12w/16w D=256)."""
+    """TMA warp-specialized MODE 1 prefill kernel (8w/12w D=128, 12w/16w D=256)."""
     _ = (union_cnt_ptr, n_union_groups, NUM_WARPS, IS_FALLBACK_M0, FALLBACK_M_PAD)
     IS_D256: gl.constexpr = HEAD_DIM == 256
     FULL_D256: gl.constexpr = IS_D256 and (BLOCK_M == 128)
@@ -703,4 +703,4 @@ def trellis_prefill_m1_ws_sm12x_nvidia_kernel(
         mbarrier.invalidate(empty_bar.index(s))
 
 
-__all__ = ["trellis_prefill_m1_ws_sm12x_nvidia_kernel"]
+__all__ = ["trellis_prefill_m1_ws_nvidia_kernel"]

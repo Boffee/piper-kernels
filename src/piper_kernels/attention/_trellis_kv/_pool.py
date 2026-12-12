@@ -6,12 +6,8 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._triton import runtime
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import require_int_in_range
 
-from ._amd import tuning as _amd_tuning
-from ._nvidia import tuning as _nvidia_tuning
 from ._overlap import (
     _slot_spans_overlap,
     _SymInt,
@@ -75,29 +71,6 @@ def _require_bool(value: object, *, name: str) -> bool:
     if not isinstance(value, bool):
         raise TypeError(f"{name} must be a bool, got {_describe_invalid_value(value)}")
     return value
-
-
-def supports_amd_trellis_kv(device: torch.device) -> bool:
-    """Return True when ``device`` is a supported AMD gfx1200/gfx1201 GPU."""
-    if device.type != "cuda":
-        return False
-    if not runtime.supports_device(device):
-        return False
-    return _amd_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(device)) is not None
-
-
-def supports_nvidia_trellis_kv(device: torch.device) -> bool:
-    """Return True when ``device`` is a supported NVIDIA SM8x/SM12x GPU."""
-    if device.type != "cuda":
-        return False
-    if not runtime.supports_device(device):
-        return False
-    return _nvidia_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(device)) is not None
-
-
-def supports_trellis_kv(device: torch.device) -> bool:
-    """Return True when ``device`` supports native Trellis KV compute kernels."""
-    return supports_nvidia_trellis_kv(device) or supports_amd_trellis_kv(device)
 
 
 def _validate_rate_and_dims(
@@ -449,8 +422,5 @@ __all__ = [
     "TRELLIS_KV_SUPPORTED_HEAD_DIMS",
     "TRELLIS_KV_SUPPORTED_PAGE_TOKENS",
     "TrellisKVPagePool",
-    "supports_amd_trellis_kv",
-    "supports_nvidia_trellis_kv",
-    "supports_trellis_kv",
     "trellis_kv_storage_specs",
 ]

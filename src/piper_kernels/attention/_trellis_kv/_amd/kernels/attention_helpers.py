@@ -147,13 +147,13 @@ def _wait_dscnt0():
 
 @gluon.jit
 def _barrier_signal():
-    """Split-phase gfx120x workgroup barrier signal (overlaps compute before _barrier_wait)."""
+    """Split-phase AMD gfx1200/gfx1201 workgroup barrier signal (overlaps compute before wait)."""
     gl.inline_asm("s_barrier_signal -1;", (), [], (), is_pure=False)
 
 
 @gluon.jit
 def _barrier_wait():
-    """Split-phase gfx120x workgroup barrier wait."""
+    """Split-phase AMD gfx1200/gfx1201 workgroup barrier wait."""
     gl.inline_asm("s_barrier_wait -1;", (), [], (), is_pure=False)
 
 

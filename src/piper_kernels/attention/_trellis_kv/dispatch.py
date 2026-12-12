@@ -12,14 +12,13 @@ from functools import cache
 import torch
 import triton
 
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8.triton import rotate_quantize_input
 
+from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
+from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
 from ._overlap import _SymInt
-from ._pool import (
-    supports_amd_trellis_kv,
-    supports_nvidia_trellis_kv,
-)
 from .contracts import (
     TRELLIS_KV_CODE_HASH_MULTIPLIER,
     TRELLIS_KV_CODE_OFFSET,
@@ -86,17 +85,29 @@ def _stride_if(tensor: torch.Tensor | None, dim: int, active: bool) -> int:
     return tensor.stride(dim) if (tensor is not None and active) else 0
 
 
+@cache
+def _get_nvidia_backend() -> TrellisKVBackend:
+    from ._nvidia.backend import BACKEND  # noqa: PLC0415
+
+    return BACKEND
+
+
+@cache
+def _get_amd_backend() -> TrellisKVBackend:
+    from ._amd.backend import BACKEND  # noqa: PLC0415
+
+    return BACKEND
+
+
 def _resolve_backend(device: torch.device, *, op_name: str) -> TrellisKVBackend:
     """Resolve the active vendor backend through its single ``backend.py`` front door."""
-    if supports_nvidia_trellis_kv(device):
-        from ._nvidia.backend import BACKEND  # noqa: PLC0415
-
-        return BACKEND
-    if supports_amd_trellis_kv(device):
-        from ._amd.backend import BACKEND  # noqa: PLC0415
-
-        return BACKEND
-    raise ValueError(f"{op_name} requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}")
+    if device.type == "cuda" and supports_device(device):
+        target = AcceleratorTarget.from_device(device)
+        if _resolve_nvidia_tuning(target) is not None:
+            return _get_nvidia_backend()
+        if _resolve_amd_tuning(target) is not None:
+            return _get_amd_backend()
+    raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
 
 
 def _encode_pages(
@@ -382,25 +393,655 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
     )
 
 
-def _alloc_sparse_tail_mask(
+@dataclass(frozen=True, slots=True)
+class _SparseTailMask:
+    """Allocated (or inactive dummy) sparse live-tail 4-token block bitmask buffer."""
+
+    buf: torch.Tensor
+    sb: int
+    sh: int
+    sq: int
+    words: int
+    ctas: int
+    active: bool
+    per_head: bool
+    per_query: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _TailRuntime:
+    """Live-tail tensors and resolved window bounds for one attention call."""
+
+    key: torch.Tensor | None
+    value: torch.Tensor | None
+    length: torch.Tensor | None
+    left: int
+    right: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ConvRotEpilogue:
+    """Resolved ConvRot INT8 epilogue flags and operands for the reduce/quantize stage."""
+
+    is_convrot: bool
+    use_fused: bool
+    needs_stride64: bool
+    needs_rot_buf: bool
+    use_last_cta: bool
+    group_size: int
+    input_scale: torch.Tensor | None
+
+
+@dataclass(frozen=True, slots=True)
+class _DispatchContext:
+    """Shared validated tensors, geometry, and 1-shot plan for one attention dispatch."""
+
+    dev: torch.device
+    query: torch.Tensor
+    batch: int
+    seq_q: int
+    q_heads: int
+    kv_heads: int
+    head_dim: int
+    page_tokens: int
+    num_pool_pages: int
+    max_pages: int
+    tail_cap: int
+    scale: float
+    has_frozen: bool
+    has_tail: bool
+    is_sparse: bool
+    sparse_per_head: bool
+    sparse_per_query: bool
+    has_frozen_page_cap: bool
+    dummy_i32: torch.Tensor
+    np_arg: torch.Tensor
+    orig_route: _SparseRouteBuffers
+    tail_mask: _SparseTailMask
+    done_cnt: torch.Tensor
+    zero_done_in_prep: bool
+    plan: AttentionPlan
+
+
+def _prepare_sparse_tail_mask(
     *,
     dev: torch.device,
     batch: int,
     seq_q: int,
     kv_heads: int,
     tail_cap: int,
+    active: bool,
     per_query: bool,
     per_head: bool,
-) -> tuple[torch.Tensor, int, int, int, int, int]:
-    """Allocate sparse live-tail bitmask buffer and return ``(buf, sb, sh, sq, words, ctas)``."""
+    dummy_i32: torch.Tensor,
+) -> _SparseTailMask:
+    """Allocate the sparse live-tail bitmask buffer when active, else return a dummy descriptor."""
+    if not active:
+        return _SparseTailMask(
+            buf=dummy_i32,
+            sb=0,
+            sh=0,
+            sq=0,
+            words=0,
+            ctas=0,
+            active=False,
+            per_head=False,
+            per_query=False,
+        )
     mask_words = triton.cdiv(tail_cap // TRELLIS_KV_SPARSE_BLOCK_TOKENS, 32)
     tm_q = seq_q if per_query else 1
     tm_h = kv_heads if per_head else 1
-    tail_mask_buf = torch.empty((batch, tm_q, tm_h, mask_words), dtype=torch.int32, device=dev)
-    tm_sb = _stride_if(tail_mask_buf, 0, batch > 1)
-    tm_sq = _stride_if(tail_mask_buf, 1, per_query and seq_q > 1)
-    tm_sh = _stride_if(tail_mask_buf, 2, per_head and kv_heads > 1)
-    return tail_mask_buf, tm_sb, tm_sh, tm_sq, mask_words, mask_words * batch * tm_q * tm_h
+    buf = torch.empty((batch, tm_q, tm_h, mask_words), dtype=torch.int32, device=dev)
+    return _SparseTailMask(
+        buf=buf,
+        sb=_stride_if(buf, 0, batch > 1),
+        sh=_stride_if(buf, 2, per_head and kv_heads > 1),
+        sq=_stride_if(buf, 1, per_query and seq_q > 1),
+        words=mask_words,
+        ctas=mask_words * batch * tm_q * tm_h,
+        active=True,
+        per_head=per_head,
+        per_query=per_query,
+    )
+
+
+def _fill_empty_attention_outputs(
+    final_out: torch.Tensor,
+    final_lse: torch.Tensor,
+    final_qscale: torch.Tensor,
+    *,
+    is_convrot: bool,
+    convrot_input_scale: torch.Tensor | None,
+    sinks: torch.Tensor | None,
+    batch: int,
+    seq_q: int,
+    q_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Populate zeroed outputs and sink/(-inf) LSE when neither frozen pages nor tail exist."""
+    final_out.zero_()
+    if is_convrot:
+        if convrot_input_scale is not None:
+            final_qscale.copy_(
+                convrot_input_scale.to(torch.float32).reshape(1, 1).expand(batch, seq_q)
+            )
+        else:
+            final_qscale.zero_()
+    if sinks is not None:
+        final_lse.copy_(sinks.to(torch.float32).view(1, 1, q_heads).expand(batch, seq_q, q_heads))
+    else:
+        final_lse.fill_(-float("inf"))
+    return final_out, final_lse, final_qscale
+
+
+def _make_orig_sparse_route(
+    block_indices: torch.Tensor | None,
+    num_blocks: torch.Tensor | None,
+    dummy_i32: torch.Tensor,
+    *,
+    batch: int,
+    kv_heads: int,
+    seq_q: int,
+    max_blocks: int,
+    sparse_per_head: bool,
+    sparse_per_query: bool,
+) -> _SparseRouteBuffers:
+    """Build stride-aware sparse block-route descriptors for original input buffers."""
+    return _SparseRouteBuffers(
+        bt=block_indices if block_indices is not None else dummy_i32,
+        nb=num_blocks if num_blocks is not None else dummy_i32,
+        union_mask=dummy_i32,
+        union_cnt=dummy_i32,
+        bt_s0=_stride_if(block_indices, 0, batch > 1),
+        bt_s1=_stride_if(
+            block_indices,
+            2 if sparse_per_query else 1,
+            sparse_per_head and kv_heads > 1,
+        ),
+        bt_sq=_stride_if(block_indices, 1, sparse_per_query and seq_q > 1),
+        nb_sb=_stride_if(num_blocks, 0, batch > 1),
+        nb_sh=0,
+        nb_sq=_stride_if(num_blocks, 1, sparse_per_query and seq_q > 1),
+        max_blocks=max_blocks,
+    )
+
+
+def _alloc_attention_outputs(
+    query: torch.Tensor,
+    *,
+    is_convrot: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Allocate ``(final_out, final_lse, final_qscale)`` on ``query.device``."""
+    batch, seq_q, q_heads, head_dim = query.shape
+    dev = query.device
+    final_lse = torch.empty((batch, seq_q, q_heads), dtype=torch.float32, device=dev)
+    if is_convrot:
+        final_out = torch.empty((batch, seq_q, q_heads * head_dim), dtype=torch.int8, device=dev)
+        final_qscale = torch.empty((batch, seq_q), dtype=torch.float32, device=dev)
+        return final_out, final_lse, final_qscale
+    final_out = torch.empty((batch, seq_q, q_heads, head_dim), dtype=query.dtype, device=dev)
+    final_qscale = torch.empty((0,), dtype=torch.float32, device=dev)
+    return final_out, final_lse, final_qscale
+
+
+def _alloc_done_cnt(
+    dev: torch.device,
+    total_tokens: int,
+    *,
+    use_last_cta: bool,
+    zero_in_prep: bool,
+    dummy_i32: torch.Tensor,
+) -> torch.Tensor:
+    """Allocate the last-CTA completion counter when fused ConvRot quant is active."""
+    if zero_in_prep:
+        return torch.empty((total_tokens,), dtype=torch.int32, device=dev)
+    if use_last_cta:
+        return torch.zeros((total_tokens,), dtype=torch.int32, device=dev)
+    return dummy_i32
+
+
+def _launch_query_prep(
+    ctx: _DispatchContext,
+    q_in: torch.Tensor,
+    qi8: torch.Tensor,
+    qsc: torch.Tensor,
+    q_ctas: int,
+) -> None:
+    """Launch fused signed-RHT INT8 query prep and/or sparse live-tail bitmask packing."""
+    plan = ctx.plan
+    tm = ctx.tail_mask
+    orig = ctx.orig_route
+    with device_context(ctx.dev):
+        prep_query_int8_kernel[(q_ctas + tm.ctas,)](
+            q_in,
+            qi8,
+            qsc,
+            _stride_if(q_in, 0, ctx.has_frozen and ctx.batch > 1),
+            _stride_if(q_in, 2, ctx.has_frozen and ctx.q_heads > 1),
+            _stride_if(q_in, 1, ctx.has_frozen and ctx.seq_q > 1),
+            ctx.q_heads,
+            ctx.kv_heads,
+            ctx.seq_q,
+            plan.m_pad,
+            ctx.scale,
+            q_ctas,
+            ctx.np_arg,
+            orig.bt,
+            orig.nb,
+            tm.buf,
+            orig.bt_s0,
+            orig.bt_s1,
+            orig.bt_sq,
+            orig.nb_sb,
+            orig.nb_sq,
+            ctx.max_pages,
+            orig.max_blocks,
+            tm.words,
+            GQA=plan.gqa,
+            PACK_GQA=ctx.has_frozen and plan.pack_gqa_frozen,
+            D=ctx.head_dim,
+            PACK_PER_QUERY=ctx.has_frozen and plan.use_per_query_frozen,
+            M_PAD_PER_Q=plan.m_pad_per_q,
+            FROZEN_GROUP_Q=plan.frozen_group_q,
+            HAS_Q_PREP=ctx.has_frozen,
+            HAS_TAIL_MASK=tm.active,
+            SPARSE_PER_HEAD=tm.per_head,
+            SPARSE_PER_QUERY=tm.per_query,
+            BLKS4_PER_PAGE=plan.blks4_per_page,
+            done_cnt_ptr=ctx.done_cnt,
+            total_tokens=plan.total_tokens,
+            ZERO_DONE_CNT=ctx.zero_done_in_prep,
+            num_warps=1,
+            **plan.prep_kwargs,
+        )
+
+
+def _run_frozen_stage(
+    ctx: _DispatchContext,
+    pool_bufs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    *,
+    page_table: torch.Tensor | None,
+    tail_len: torch.Tensor | None,
+    query_offsets: torch.Tensor | None,
+    q_off_scalar: int,
+    eff_frozen_left: int,
+    eff_frozen_right: int,
+    key_bpw: int,
+    value_bpw: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run query prep, optional sparse-union build, and primary/fallback frozen KV passes."""
+    plan = ctx.plan
+    assert plan.frozen_pass is not None
+    key_bitstreams, key_scale, value_bitstreams, value_scale = pool_bufs
+    q_int8 = torch.empty(
+        (ctx.batch, plan.h_eff_frozen, plan.m_pad, ctx.head_dim), dtype=torch.int8, device=ctx.dev
+    )
+    q_scale = torch.empty(
+        (ctx.batch, plan.h_eff_frozen, plan.m_pad), dtype=torch.float32, device=ctx.dev
+    )
+    out_rot = torch.empty(
+        (ctx.batch, plan.h_eff_frozen, plan.eff_split_k, plan.m_out, ctx.head_dim),
+        dtype=torch.float32,
+        device=ctx.dev,
+    )
+    lse = torch.empty(
+        (ctx.batch, plan.h_eff_frozen, plan.eff_split_k, plan.m_out),
+        dtype=torch.float32,
+        device=ctx.dev,
+    )
+    _launch_query_prep(ctx, ctx.query, q_int8, q_scale, ctx.batch * plan.h_eff_frozen * plan.m_pad)
+
+    has_page_table = page_table is not None
+    pt_arg = page_table if page_table is not None else ctx.dummy_i32
+    pt_sb = _stride_if(page_table, 0, ctx.batch > 1)
+    pt_sp = _stride_if(page_table, 1, ctx.max_pages > 1)
+    tail_len_arg = tail_len if tail_len is not None else ctx.dummy_i32
+    has_tail_len = tail_len is not None and ctx.tail_cap > 0
+    q_offsets_arg = query_offsets if query_offsets is not None else ctx.dummy_i32
+    q_off_scalar_arg = max(0, q_off_scalar)
+
+    active_route = ctx.orig_route
+    if plan.use_sparse_union:
+        active_route = _build_sparse_union_buffers(
+            dev=ctx.dev,
+            batch=ctx.batch,
+            kv_heads=ctx.kv_heads,
+            seq_q=ctx.seq_q,
+            max_valid_blk=plan.max_valid_blk,
+            frozen_group_q=plan.frozen_group_q,
+            n_union_groups=plan.n_union_groups,
+            u_cap=plan.u_cap,
+            sparse_per_head=ctx.sparse_per_head,
+            sparse_per_query=ctx.sparse_per_query,
+            orig=ctx.orig_route,
+            q_offsets_arg=q_offsets_arg,
+            win_left=eff_frozen_left,
+            win_right=eff_frozen_right,
+            q_offset_scalar=q_off_scalar_arg,
+            has_q_offsets=query_offsets is not None,
+            np_arg=ctx.np_arg,
+            max_pages=ctx.max_pages,
+            blks4_per_page=plan.blks4_per_page,
+            has_frozen_page_cap=ctx.has_frozen_page_cap,
+            plan=plan,
+        )
+
+    k_bs_s0 = _stride_if(key_bitstreams, 0, ctx.num_pool_pages > 1)
+    k_sc_s0 = _stride_if(key_scale, 0, ctx.num_pool_pages > 1)
+    v_bs_s0 = _stride_if(value_bitstreams, 0, ctx.num_pool_pages > 1)
+    v_sc_s0 = _stride_if(value_scale, 0, ctx.num_pool_pages > 1)
+
+    passes: list[tuple[FrozenPassPlan, bool]] = [(plan.frozen_pass, False)]
+    if plan.fallback_pass is not None:
+        passes.append((plan.fallback_pass, True))
+
+    with device_context(ctx.dev):
+        for run_pass, is_fb in passes:
+            use_u = plan.use_sparse_union and (not is_fb)
+            route = ctx.orig_route if is_fb else active_route
+            run_pass.kernel[
+                (
+                    ctx.seq_q if is_fb else plan.m_blocks,
+                    ctx.batch * plan.h_eff_frozen,
+                    plan.eff_split_k,
+                )
+            ](
+                q_int8,
+                q_scale,
+                key_bitstreams,
+                key_scale,
+                value_bitstreams,
+                value_scale,
+                pt_arg,
+                ctx.np_arg,
+                route.bt,
+                route.nb,
+                tail_len_arg,
+                q_offsets_arg,
+                active_route.union_mask if use_u else ctx.dummy_i32,
+                active_route.union_cnt if is_fb else ctx.dummy_i32,
+                out_rot,
+                lse,
+                k_bs_s0,
+                k_sc_s0,
+                v_bs_s0,
+                v_sc_s0,
+                pt_sb,
+                pt_sp,
+                route.bt_s0,
+                route.bt_s1,
+                route.bt_sq,
+                route.nb_sb,
+                route.nb_sh,
+                route.nb_sq,
+                ctx.seq_q,
+                plan.m_pad,
+                ctx.num_pool_pages,
+                ctx.max_pages,
+                route.max_blocks,
+                ctx.tail_cap,
+                eff_frozen_left,
+                eff_frozen_right,
+                q_off_scalar_arg,
+                plan.eff_split_k,
+                plan.h_eff_frozen,
+                plan.n_union_groups,
+                GQA=plan.gqa,
+                PACK_GQA=True if is_fb else plan.pack_gqa_frozen,
+                HAS_PAGE_TABLE=has_page_table,
+                IS_SPARSE_BLK4=True if is_fb else ctx.is_sparse,
+                SPARSE_PER_HEAD=ctx.sparse_per_head,
+                SPARSE_PER_QUERY=True if is_fb else plan.use_per_query_frozen,
+                HAS_Q_OFFSETS=(not use_u) and (query_offsets is not None),
+                HAS_WIN_LEFT=(not use_u) and (eff_frozen_left >= 0),
+                HAS_WIN_RIGHT=(not use_u) and (eff_frozen_right >= 0),
+                HAS_TAIL_LEN=has_tail_len,
+                BLOCK_M=run_pass.block_m,
+                HEAD_DIM=ctx.head_dim,
+                PAGE_TOK=ctx.page_tokens,
+                K_BPW=key_bpw,
+                V_BPW=value_bpw,
+                HAS_UNION_MASK=use_u,
+                SPARSE_GROUP_Q=plan.frozen_group_q,
+                IS_FALLBACK_M0=is_fb,
+                FALLBACK_M_PAD=plan.frozen_pass.block_m if is_fb else 1,
+                HAS_FROZEN_PAGE_CAP=ctx.has_frozen_page_cap,
+                **run_pass.kwargs,
+            )
+    return out_rot, lse
+
+
+def _run_separate_tail_stage(
+    ctx: _DispatchContext,
+    tail: _TailRuntime,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate split-K buffers and run the separate FlashAttention live-tail kernel."""
+    assert tail.key is not None
+    assert tail.value is not None
+    assert tail.length is not None
+    plan = ctx.plan
+    tm = ctx.tail_mask
+    tail_out = torch.empty(
+        (ctx.batch, plan.h_eff_tail, plan.tail_split_k, plan.m_pad_tail, ctx.head_dim),
+        dtype=torch.float32,
+        device=ctx.dev,
+    )
+    tail_lse = torch.empty(
+        (ctx.batch, plan.h_eff_tail, plan.tail_split_k, plan.m_pad_tail),
+        dtype=torch.float32,
+        device=ctx.dev,
+    )
+    with device_context(ctx.dev):
+        live_tail_attn_kernel[(plan.m_blocks_tail, ctx.batch * plan.h_eff_tail, plan.tail_split_k)](
+            ctx.query,
+            tail.key,
+            tail.value,
+            tail.length,
+            tail_out,
+            tail_lse,
+            _stride_if(ctx.query, 0, ctx.batch > 1),
+            _stride_if(ctx.query, 2, ctx.q_heads > 1),
+            _stride_if(ctx.query, 1, ctx.seq_q > 1),
+            _stride_if(tail.key, 0, ctx.batch > 1),
+            _stride_if(tail.key, 2, ctx.kv_heads > 1),
+            _stride_if(tail.key, 1, ctx.tail_cap > 1),
+            _stride_if(tail.value, 0, ctx.batch > 1),
+            _stride_if(tail.value, 2, ctx.kv_heads > 1),
+            _stride_if(tail.value, 1, ctx.tail_cap > 1),
+            ctx.seq_q,
+            ctx.tail_cap,
+            plan.m_pad_tail,
+            plan.tail_split_k,
+            plan.h_eff_tail,
+            ctx.scale,
+            tail.left,
+            tail.right,
+            tm.buf,
+            tm.sb,
+            tm.sh,
+            tm.sq,
+            tm.words,
+            GQA=plan.gqa,
+            PACK_GQA=plan.pack_gqa_tail,
+            HAS_LEFT=tail.left >= 0,
+            HAS_RIGHT=tail.right >= 0,
+            BLOCK_M=plan.tail_block_m,
+            BLOCK_N=plan.tail_block_n,
+            D=ctx.head_dim,
+            SPARSE_TAIL=tm.active,
+            SPARSE_PER_HEAD=tm.per_head,
+            SPARSE_PER_QUERY=tm.per_query,
+            num_warps=plan.tail_num_warps,
+            num_stages=plan.tail_num_stages,
+            **plan.tail_kwargs,
+        )
+    return tail_out, tail_lse
+
+
+def _build_fused_tail_kwargs(ctx: _DispatchContext, tail: _TailRuntime) -> dict[str, object]:
+    """Build fused small-tail keyword arguments passed into ``split_kv_reduce_unrotate_kernel``."""
+    assert tail.key is not None
+    assert tail.value is not None
+    assert tail.length is not None
+    tm = ctx.tail_mask
+    return {
+        "q_ptr": ctx.query,
+        "tk_ptr": tail.key,
+        "tv_ptr": tail.value,
+        "tail_len_ptr": tail.length,
+        "tail_mask_ptr": tm.buf if tm.active else None,
+        "q_sb": _stride_if(ctx.query, 0, ctx.batch > 1),
+        "q_sh": _stride_if(ctx.query, 2, ctx.q_heads > 1),
+        "q_ss": _stride_if(ctx.query, 1, ctx.seq_q > 1),
+        "tk_sb": _stride_if(tail.key, 0, ctx.batch > 1),
+        "tk_sh": _stride_if(tail.key, 2, ctx.kv_heads > 1),
+        "tk_st": _stride_if(tail.key, 1, ctx.tail_cap > 1),
+        "tv_sb": _stride_if(tail.value, 0, ctx.batch > 1),
+        "tv_sh": _stride_if(tail.value, 2, ctx.kv_heads > 1),
+        "tv_st": _stride_if(tail.value, 1, ctx.tail_cap > 1),
+        "tm_sb": tm.sb,
+        "tm_sh": tm.sh,
+        "tm_sq": tm.sq,
+        "tail_cap": ctx.tail_cap,
+        "sm_scale_log2": ctx.scale * math.log2(math.e),
+        "tail_left": tail.left,
+        "tail_right": tail.right,
+        "FUSED_TAIL": True,
+        "HAS_TAIL_LEFT": tail.left >= 0,
+        "HAS_TAIL_RIGHT": tail.right >= 0,
+        "SPARSE_TAIL": tm.active,
+        "SPARSE_PER_HEAD": tm.per_head,
+        "SPARSE_PER_QUERY": tm.per_query,
+    }
+
+
+def _run_reduce_and_epilogue_stage(
+    ctx: _DispatchContext,
+    *,
+    frozen_bufs: tuple[torch.Tensor, torch.Tensor],
+    tail_bufs: tuple[torch.Tensor, torch.Tensor],
+    final_bufs: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    tail: _TailRuntime,
+    sinks: torch.Tensor | None,
+    attn_gate: torch.Tensor | None,
+    epilogue: _ConvRotEpilogue,
+) -> None:
+    """Run optional pre-reduce, Split-KV unrotate/reduce, and ConvRot INT8 quantization."""
+    plan = ctx.plan
+    out_rot, lse = frozen_bufs
+    tail_out, tail_lse = tail_bufs
+    final_out, final_lse, final_qscale = final_bufs
+
+    sinks_arg = sinks if sinks is not None else final_lse
+    sinks_stride = _stride_if(sinks, 0, ctx.q_heads > 1)
+    has_gate = attn_gate is not None
+    gate_arg = attn_gate if attn_gate is not None else final_lse
+    gate_is_scalar = bool(attn_gate is not None and attn_gate.shape[-1] == 1)
+    gate_sd = _stride_if(attn_gate, 3, not gate_is_scalar)
+
+    reduce_out_rot, reduce_lse = out_rot, lse
+    reduce_m_out = plan.m_out
+    reduce_split_k = plan.eff_split_k
+    reduce_frozen_flat = False
+    if plan.run_pre_reduce is not None:
+        reduce_out_rot, reduce_lse, reduce_split_k = plan.run_pre_reduce(out_rot, lse)
+        reduce_m_out = 1
+        reduce_frozen_flat = True
+
+    fused_tail_kwargs = _build_fused_tail_kwargs(ctx, tail) if plan.use_fused_small_tail else {}
+    reduce_dst = (
+        torch.empty(
+            (ctx.batch, ctx.seq_q, ctx.q_heads, ctx.head_dim),
+            dtype=ctx.query.dtype,
+            device=ctx.dev,
+        )
+        if (epilogue.is_convrot and not epilogue.use_fused)
+        else final_out
+    )
+    rot_buf = (
+        torch.empty((plan.total_rows, ctx.head_dim), dtype=torch.float32, device=ctx.dev)
+        if epilogue.needs_rot_buf
+        else final_qscale
+    )
+    grp_amax = (
+        torch.empty((plan.total_tokens, ctx.q_heads), dtype=torch.float32, device=ctx.dev)
+        if (epilogue.needs_rot_buf and (not epilogue.needs_stride64))
+        else final_qscale
+    )
+    static_scale_arg = epilogue.input_scale if epilogue.input_scale is not None else final_qscale
+    with device_context(ctx.dev):
+        split_kv_reduce_unrotate_kernel[(plan.total_rows,)](
+            reduce_out_rot,
+            reduce_lse,
+            tail_out,
+            tail_lse,
+            sinks_arg,
+            reduce_dst,
+            final_lse,
+            sinks_stride,
+            ctx.q_heads,
+            ctx.kv_heads,
+            ctx.seq_q,
+            reduce_m_out,
+            reduce_split_k,
+            plan.m_pad_tail,
+            plan.tail_split_k,
+            GQA=plan.gqa,
+            PACK_GQA=plan.pack_gqa_tail,
+            D=ctx.head_dim,
+            HAS_FROZEN=ctx.has_frozen,
+            HAS_TAIL=ctx.has_tail,
+            HAS_SINKS=sinks is not None,
+            FROZEN_PER_QUERY=plan.use_per_query_frozen,
+            M_PAD_PER_Q=plan.m_out_per_q,
+            FROZEN_GROUP_Q=plan.frozen_group_q,
+            FROZEN_FLAT=reduce_frozen_flat,
+            gate_ptr=gate_arg,
+            gate_sb=_stride_if(attn_gate, 0, ctx.batch > 1),
+            gate_sq=_stride_if(attn_gate, 1, ctx.seq_q > 1),
+            gate_sh=_stride_if(attn_gate, 2, ctx.q_heads > 1),
+            gate_sd=gate_sd,
+            HAS_GATE=has_gate,
+            GATE_IS_SCALAR=gate_is_scalar,
+            GATE_CONTIG_D=gate_is_scalar or (gate_sd == 1),
+            rot_buf_ptr=rot_buf,
+            grp_amax_ptr=grp_amax,
+            done_cnt_ptr=ctx.done_cnt,
+            static_scale_ptr=static_scale_arg,
+            scale_ptr=final_qscale,
+            CONVROT_H4_GROUPS=min(epilogue.group_size, ctx.head_dim) if epilogue.use_fused else 0,
+            NEEDS_STRIDE64=epilogue.needs_stride64,
+            HAS_STATIC_SCALE=epilogue.use_fused and (epilogue.input_scale is not None),
+            USE_LAST_CTA_QUANT=epilogue.use_last_cta,
+            NUM_HEADS_PAD=triton.next_power_of_2(ctx.q_heads) if epilogue.use_last_cta else 1,
+            BLOCK_S=plan.reduce_block_s,
+            ACCEL_BACKEND=plan.accel_backend,
+            RECIP_SCALE=plan.recip_scale,
+            num_warps=plan.reduce_num_warps,
+            **fused_tail_kwargs,
+            **plan.reduce_kwargs,
+        )
+    if epilogue.needs_rot_buf and (not epilogue.use_last_cta):
+        _launch_parallel_convrot_quantize(
+            rot_buf=rot_buf,
+            grp_amax=grp_amax,
+            convrot_input_scale=epilogue.input_scale,
+            final_out=final_out,
+            final_qscale=final_qscale,
+            total_tokens=plan.total_tokens,
+            q_heads=ctx.q_heads,
+            head_dim=ctx.head_dim,
+            needs_stride64=epilogue.needs_stride64,
+            plan=plan,
+        )
+    elif epilogue.is_convrot and (not epilogue.use_fused):
+        in_features = ctx.q_heads * ctx.head_dim
+        rotate_quantize_input(
+            reduce_dst.reshape(plan.total_tokens, in_features),
+            final_out.reshape(plan.total_tokens, in_features),
+            final_qscale.reshape(plan.total_tokens),
+            epilogue.group_size,
+            input_scale=epilogue.input_scale,
+        )
 
 
 def _launch_parallel_convrot_quantize(
@@ -453,7 +1094,7 @@ def _launch_parallel_convrot_quantize(
         )
 
 
-def run_trellis_kv_attention_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
+def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
     query: torch.Tensor,
     key_bitstreams: torch.Tensor,
     key_scale: torch.Tensor,
@@ -493,22 +1134,16 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
     is_convrot = convrot_group_size > 0
     in_features = q_heads * head_dim
 
-    final_lse = torch.empty((batch, seq_q, q_heads), dtype=torch.float32, device=dev)
-    if is_convrot:
-        final_out = torch.empty((batch, seq_q, in_features), dtype=torch.int8, device=dev)
-        final_qscale = torch.empty((batch, seq_q), dtype=torch.float32, device=dev)
-    else:
-        final_out = torch.empty((batch, seq_q, q_heads, head_dim), dtype=query.dtype, device=dev)
-        final_qscale = torch.empty((0,), dtype=torch.float32, device=dev)
+    final_out, final_lse, final_qscale = _alloc_attention_outputs(query, is_convrot=is_convrot)
     if batch == 0:
         return final_out, final_lse, final_qscale
 
     is_sparse = block_indices is not None
-    sparse_per_query_routes = bool(is_sparse and num_blocks is not None and num_blocks.ndim == 2)
+    sparse_per_query = bool(is_sparse and num_blocks is not None and num_blocks.ndim == 2)
     sparse_per_head = bool(
         is_sparse
         and block_indices is not None
-        and block_indices.ndim == (4 if sparse_per_query_routes else 3)
+        and block_indices.ndim == (4 if sparse_per_query else 3)
     )
     max_pages = int(page_table.shape[1]) if page_table is not None else num_pool_pages
     max_blocks = int(block_indices.shape[-1]) if block_indices is not None else 0
@@ -518,24 +1153,18 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
     has_tail = (
         tail_key is not None and tail_value is not None and tail_len is not None and tail_cap > 0
     )
-    has_sinks = sinks is not None
-
     if not has_frozen and not has_tail:
-        final_out.zero_()
-        if is_convrot:
-            if convrot_input_scale is not None:
-                final_qscale.copy_(
-                    convrot_input_scale.to(torch.float32).reshape(1, 1).expand(batch, seq_q)
-                )
-            else:
-                final_qscale.zero_()
-        if sinks is not None:
-            final_lse.copy_(
-                sinks.to(torch.float32).view(1, 1, q_heads).expand(batch, seq_q, q_heads)
-            )
-        else:
-            final_lse.fill_(-float("inf"))
-        return final_out, final_lse, final_qscale
+        return _fill_empty_attention_outputs(
+            final_out,
+            final_lse,
+            final_qscale,
+            is_convrot=is_convrot,
+            convrot_input_scale=convrot_input_scale,
+            sinks=sinks,
+            batch=batch,
+            seq_q=seq_q,
+            q_heads=q_heads,
+        )
 
     frozen_left, frozen_right, tail_left, tail_right = _resolve_decode_windows(
         has_tail=has_tail,
@@ -572,7 +1201,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
             has_frozen=has_frozen,
             has_tail=has_tail,
             is_sparse=is_sparse,
-            sparse_per_query=sparse_per_query_routes,
+            sparse_per_query=sparse_per_query,
             has_sparse_window=has_sparse_window,
             active_pages_hint=int(active_pages_hint),
             frozen_left=frozen_left,
@@ -580,464 +1209,119 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
             needs_rot_buf=needs_rot_buf,
         ),
     )
-    use_fused_small_tail = plan.use_fused_small_tail
-    launch_separate_tail = has_tail and (not use_fused_small_tail)
-    use_last_cta_quant = plan.use_last_cta_quant
-    use_parallel_quant = needs_rot_buf and (not use_last_cta_quant)
-
-    out_rot = final_out
-    lse = final_lse
-
     dummy_i32 = (
         num_blocks if num_blocks is not None else (num_pages if num_pages is not None else tail_len)
     )
     assert dummy_i32 is not None
-    np_arg = num_pages if num_pages is not None else dummy_i32
-    orig_route = _SparseRouteBuffers(
-        bt=block_indices if block_indices is not None else dummy_i32,
-        nb=num_blocks if num_blocks is not None else dummy_i32,
-        union_mask=dummy_i32,
-        union_cnt=dummy_i32,
-        bt_s0=_stride_if(block_indices, 0, batch > 1),
-        bt_s1=_stride_if(
-            block_indices,
-            2 if sparse_per_query_routes else 1,
-            sparse_per_head and kv_heads > 1,
-        ),
-        bt_sq=_stride_if(
-            block_indices,
-            1,
-            sparse_per_query_routes and seq_q > 1,
-        ),
-        nb_sb=_stride_if(num_blocks, 0, batch > 1),
-        nb_sh=0,
-        nb_sq=_stride_if(num_blocks, 1, sparse_per_query_routes and seq_q > 1),
+    orig_route = _make_orig_sparse_route(
+        block_indices,
+        num_blocks,
+        dummy_i32,
+        batch=batch,
+        kv_heads=kv_heads,
+        seq_q=seq_q,
         max_blocks=max_blocks,
+        sparse_per_head=sparse_per_head,
+        sparse_per_query=sparse_per_query,
+    )
+    epilogue = _ConvRotEpilogue(
+        is_convrot=is_convrot,
+        use_fused=use_fused_convrot,
+        needs_stride64=needs_stride64,
+        needs_rot_buf=needs_rot_buf,
+        use_last_cta=plan.use_last_cta_quant,
+        group_size=convrot_group_size,
+        input_scale=convrot_input_scale,
+    )
+    tail = _TailRuntime(
+        key=tail_key, value=tail_value, length=tail_len, left=tail_left, right=tail_right
     )
 
-    has_frozen_page_cap = is_sparse and (num_pages is not None)
     with device_context(dev):
         use_sparse_tail_mask = (
             has_tail and is_sparse and (tail_cap >= TRELLIS_KV_SPARSE_BLOCK_TOKENS)
         )
-        tail_mask_per_query = use_sparse_tail_mask and sparse_per_query_routes and (seq_q > 1)
-        tail_mask_per_head = use_sparse_tail_mask and sparse_per_head
-        tail_mask_arg, tm_sb, tm_sh, tm_sq, tail_mask_words, tail_mask_ctas = (
-            _alloc_sparse_tail_mask(
-                dev=dev,
-                batch=batch,
-                seq_q=seq_q,
-                kv_heads=kv_heads,
-                tail_cap=tail_cap,
-                per_query=tail_mask_per_query,
-                per_head=tail_mask_per_head,
-            )
-            if use_sparse_tail_mask
-            else (dummy_i32, 0, 0, 0, 0, 0)
+        tail_mask = _prepare_sparse_tail_mask(
+            dev=dev,
+            batch=batch,
+            seq_q=seq_q,
+            kv_heads=kv_heads,
+            tail_cap=tail_cap,
+            active=use_sparse_tail_mask,
+            per_query=use_sparse_tail_mask and sparse_per_query and (seq_q > 1),
+            per_head=use_sparse_tail_mask and sparse_per_head,
+            dummy_i32=dummy_i32,
+        )
+        zero_done_in_prep = epilogue.use_last_cta and (has_frozen or tail_mask.active)
+        done_cnt = _alloc_done_cnt(
+            dev,
+            plan.total_tokens,
+            use_last_cta=epilogue.use_last_cta,
+            zero_in_prep=zero_done_in_prep,
+            dummy_i32=dummy_i32,
         )
 
-        zero_done_in_prep = use_last_cta_quant and (has_frozen or use_sparse_tail_mask)
-        if zero_done_in_prep:
-            done_cnt = torch.empty((plan.total_tokens,), dtype=torch.int32, device=dev)
-        elif use_last_cta_quant:
-            done_cnt = torch.zeros((plan.total_tokens,), dtype=torch.int32, device=dev)
-        else:
-            done_cnt = dummy_i32
-
-        def _launch_prep_and_tail(
-            q_in: torch.Tensor,
-            qi8: torch.Tensor,
-            qsc: torch.Tensor,
-            q_ctas: int,
-        ) -> None:
-            prep_query_int8_kernel[(q_ctas + tail_mask_ctas,)](
-                q_in,
-                qi8,
-                qsc,
-                _stride_if(q_in, 0, has_frozen and batch > 1),
-                _stride_if(q_in, 2, has_frozen and q_heads > 1),
-                _stride_if(q_in, 1, has_frozen and seq_q > 1),
-                q_heads,
-                kv_heads,
-                seq_q,
-                plan.m_pad,
-                scale,
-                q_ctas,
-                np_arg,
-                orig_route.bt,
-                orig_route.nb,
-                tail_mask_arg,
-                orig_route.bt_s0,
-                orig_route.bt_s1,
-                orig_route.bt_sq,
-                orig_route.nb_sb,
-                orig_route.nb_sq,
-                max_pages,
-                orig_route.max_blocks,
-                tail_mask_words,
-                GQA=plan.gqa,
-                PACK_GQA=has_frozen and plan.pack_gqa_frozen,
-                D=head_dim,
-                PACK_PER_QUERY=has_frozen and plan.use_per_query_frozen,
-                M_PAD_PER_Q=plan.m_pad_per_q,
-                FROZEN_GROUP_Q=plan.frozen_group_q,
-                HAS_Q_PREP=has_frozen,
-                HAS_TAIL_MASK=use_sparse_tail_mask,
-                SPARSE_PER_HEAD=tail_mask_per_head,
-                SPARSE_PER_QUERY=tail_mask_per_query,
-                BLKS4_PER_PAGE=plan.blks4_per_page,
-                done_cnt_ptr=done_cnt,
-                total_tokens=plan.total_tokens,
-                ZERO_DONE_CNT=zero_done_in_prep,
-                num_warps=1,
-                **plan.prep_kwargs,
-            )
+        ctx = _DispatchContext(
+            dev=dev,
+            query=query,
+            batch=batch,
+            seq_q=seq_q,
+            q_heads=q_heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            page_tokens=page_tokens,
+            num_pool_pages=num_pool_pages,
+            max_pages=max_pages,
+            tail_cap=tail_cap,
+            scale=scale,
+            has_frozen=has_frozen,
+            has_tail=has_tail,
+            is_sparse=is_sparse,
+            sparse_per_head=sparse_per_head,
+            sparse_per_query=sparse_per_query,
+            has_frozen_page_cap=is_sparse and (num_pages is not None),
+            dummy_i32=dummy_i32,
+            np_arg=num_pages if num_pages is not None else dummy_i32,
+            orig_route=orig_route,
+            tail_mask=tail_mask,
+            done_cnt=done_cnt,
+            zero_done_in_prep=zero_done_in_prep,
+            plan=plan,
+        )
 
         if has_frozen:
-            assert plan.frozen_pass is not None
-            q_int8 = torch.empty(
-                (batch, plan.h_eff_frozen, plan.m_pad, head_dim), dtype=torch.int8, device=dev
+            frozen_bufs = _run_frozen_stage(
+                ctx,
+                (key_bitstreams, key_scale, value_bitstreams, value_scale),
+                page_table=page_table,
+                tail_len=tail_len,
+                query_offsets=query_offsets,
+                q_off_scalar=q_off_scalar_int,
+                eff_frozen_left=sparse_left if is_sparse else frozen_left,
+                eff_frozen_right=sparse_right if is_sparse else frozen_right,
+                key_bpw=key_bpw,
+                value_bpw=value_bpw,
             )
-            q_scale = torch.empty(
-                (batch, plan.h_eff_frozen, plan.m_pad), dtype=torch.float32, device=dev
-            )
-            out_rot = torch.empty(
-                (batch, plan.h_eff_frozen, plan.eff_split_k, plan.m_out, head_dim),
-                dtype=torch.float32,
-                device=dev,
-            )
-            lse = torch.empty(
-                (batch, plan.h_eff_frozen, plan.eff_split_k, plan.m_out),
-                dtype=torch.float32,
-                device=dev,
-            )
+        else:
+            if tail_mask.active:
+                _launch_query_prep(ctx, dummy_i32, dummy_i32, dummy_i32, 0)
+            frozen_bufs = (final_out, final_lse)
 
-            _launch_prep_and_tail(query, q_int8, q_scale, batch * plan.h_eff_frozen * plan.m_pad)
-
-            has_page_table = page_table is not None
-            pt_arg = page_table if page_table is not None else dummy_i32
-            pt_sb = _stride_if(page_table, 0, batch > 1)
-            pt_sp = _stride_if(page_table, 1, max_pages > 1)
-            tail_len_arg = tail_len if tail_len is not None else dummy_i32
-            has_tail_len = tail_len is not None and tail_cap > 0
-            q_offsets_arg = query_offsets if query_offsets is not None else dummy_i32
-            q_off_scalar_arg = max(0, q_off_scalar_int)
-            eff_frozen_left = sparse_left if is_sparse else frozen_left
-            eff_frozen_right = sparse_right if is_sparse else frozen_right
-
-            active_route = orig_route
-            if plan.use_sparse_union:
-                active_route = _build_sparse_union_buffers(
-                    dev=dev,
-                    batch=batch,
-                    kv_heads=kv_heads,
-                    seq_q=seq_q,
-                    max_valid_blk=plan.max_valid_blk,
-                    frozen_group_q=plan.frozen_group_q,
-                    n_union_groups=plan.n_union_groups,
-                    u_cap=plan.u_cap,
-                    sparse_per_head=sparse_per_head,
-                    sparse_per_query=sparse_per_query_routes,
-                    orig=orig_route,
-                    q_offsets_arg=q_offsets_arg,
-                    win_left=eff_frozen_left,
-                    win_right=eff_frozen_right,
-                    q_offset_scalar=q_off_scalar_arg,
-                    has_q_offsets=query_offsets is not None,
-                    np_arg=np_arg,
-                    max_pages=max_pages,
-                    blks4_per_page=plan.blks4_per_page,
-                    has_frozen_page_cap=has_frozen_page_cap,
-                    plan=plan,
-                )
-
-            k_bs_s0 = _stride_if(key_bitstreams, 0, num_pool_pages > 1)
-            k_sc_s0 = _stride_if(key_scale, 0, num_pool_pages > 1)
-            v_bs_s0 = _stride_if(value_bitstreams, 0, num_pool_pages > 1)
-            v_sc_s0 = _stride_if(value_scale, 0, num_pool_pages > 1)
-
-            passes: list[tuple[FrozenPassPlan, bool]] = [(plan.frozen_pass, False)]
-            if plan.fallback_pass is not None:
-                passes.append((plan.fallback_pass, True))
-
-            for run_pass, is_fb in passes:
-                use_u = plan.use_sparse_union and (not is_fb)
-                route = orig_route if is_fb else active_route
-                run_pass.kernel[
-                    (seq_q if is_fb else plan.m_blocks, batch * plan.h_eff_frozen, plan.eff_split_k)
-                ](
-                    q_int8,
-                    q_scale,
-                    key_bitstreams,
-                    key_scale,
-                    value_bitstreams,
-                    value_scale,
-                    pt_arg,
-                    np_arg,
-                    route.bt,
-                    route.nb,
-                    tail_len_arg,
-                    q_offsets_arg,
-                    active_route.union_mask if use_u else dummy_i32,
-                    active_route.union_cnt if is_fb else dummy_i32,
-                    out_rot,
-                    lse,
-                    k_bs_s0,
-                    k_sc_s0,
-                    v_bs_s0,
-                    v_sc_s0,
-                    pt_sb,
-                    pt_sp,
-                    route.bt_s0,
-                    route.bt_s1,
-                    route.bt_sq,
-                    route.nb_sb,
-                    route.nb_sh,
-                    route.nb_sq,
-                    seq_q,
-                    plan.m_pad,
-                    num_pool_pages,
-                    max_pages,
-                    route.max_blocks,
-                    tail_cap,
-                    eff_frozen_left,
-                    eff_frozen_right,
-                    q_off_scalar_arg,
-                    plan.eff_split_k,
-                    plan.h_eff_frozen,
-                    plan.n_union_groups,
-                    GQA=plan.gqa,
-                    PACK_GQA=True if is_fb else plan.pack_gqa_frozen,
-                    HAS_PAGE_TABLE=has_page_table,
-                    IS_SPARSE_BLK4=True if is_fb else is_sparse,
-                    SPARSE_PER_HEAD=sparse_per_head,
-                    SPARSE_PER_QUERY=True if is_fb else plan.use_per_query_frozen,
-                    HAS_Q_OFFSETS=(not use_u) and (query_offsets is not None),
-                    HAS_WIN_LEFT=(not use_u) and (eff_frozen_left >= 0),
-                    HAS_WIN_RIGHT=(not use_u) and (eff_frozen_right >= 0),
-                    HAS_TAIL_LEN=has_tail_len,
-                    BLOCK_M=run_pass.block_m,
-                    HEAD_DIM=head_dim,
-                    PAGE_TOK=page_tokens,
-                    K_BPW=key_bpw,
-                    V_BPW=value_bpw,
-                    HAS_UNION_MASK=use_u,
-                    SPARSE_GROUP_Q=plan.frozen_group_q,
-                    IS_FALLBACK_M0=is_fb,
-                    FALLBACK_M_PAD=plan.frozen_pass.block_m if is_fb else 1,
-                    HAS_FROZEN_PAGE_CAP=has_frozen_page_cap,
-                    **run_pass.kwargs,
-                )
-        elif use_sparse_tail_mask:
-            _launch_prep_and_tail(dummy_i32, dummy_i32, dummy_i32, 0)
-
-        m_pad_tail = plan.m_pad_tail
-        tail_split_k = plan.tail_split_k
-        tail_out = final_out
-        tail_lse = final_lse
-
-        if launch_separate_tail:
-            assert tail_key is not None
-            assert tail_value is not None
-            assert tail_len is not None
-            tail_out = torch.empty(
-                (batch, plan.h_eff_tail, tail_split_k, m_pad_tail, head_dim),
-                dtype=torch.float32,
-                device=dev,
-            )
-            tail_lse = torch.empty(
-                (batch, plan.h_eff_tail, tail_split_k, m_pad_tail),
-                dtype=torch.float32,
-                device=dev,
-            )
-            live_tail_attn_kernel[(plan.m_blocks_tail, batch * plan.h_eff_tail, tail_split_k)](
-                query,
-                tail_key,
-                tail_value,
-                tail_len,
-                tail_out,
-                tail_lse,
-                _stride_if(query, 0, batch > 1),
-                _stride_if(query, 2, q_heads > 1),
-                _stride_if(query, 1, seq_q > 1),
-                _stride_if(tail_key, 0, batch > 1),
-                _stride_if(tail_key, 2, kv_heads > 1),
-                _stride_if(tail_key, 1, tail_cap > 1),
-                _stride_if(tail_value, 0, batch > 1),
-                _stride_if(tail_value, 2, kv_heads > 1),
-                _stride_if(tail_value, 1, tail_cap > 1),
-                seq_q,
-                tail_cap,
-                m_pad_tail,
-                tail_split_k,
-                plan.h_eff_tail,
-                scale,
-                tail_left,
-                tail_right,
-                tail_mask_arg,
-                tm_sb,
-                tm_sh,
-                tm_sq,
-                tail_mask_words,
-                GQA=plan.gqa,
-                PACK_GQA=plan.pack_gqa_tail,
-                HAS_LEFT=tail_left >= 0,
-                HAS_RIGHT=tail_right >= 0,
-                BLOCK_M=plan.tail_block_m,
-                BLOCK_N=plan.tail_block_n,
-                D=head_dim,
-                SPARSE_TAIL=use_sparse_tail_mask,
-                SPARSE_PER_HEAD=tail_mask_per_head,
-                SPARSE_PER_QUERY=tail_mask_per_query,
-                num_warps=plan.tail_num_warps,
-                num_stages=plan.tail_num_stages,
-                **plan.tail_kwargs,
-            )
-
-        sinks_arg = sinks if sinks is not None else final_lse
-        sinks_stride = _stride_if(sinks, 0, q_heads > 1)
-        has_gate = attn_gate is not None
-        gate_arg = attn_gate if attn_gate is not None else final_lse
-        gate_is_scalar = bool(attn_gate is not None and attn_gate.shape[-1] == 1)
-        gate_sb = _stride_if(attn_gate, 0, batch > 1)
-        gate_sq = _stride_if(attn_gate, 1, seq_q > 1)
-        gate_sh = _stride_if(attn_gate, 2, q_heads > 1)
-        gate_sd = _stride_if(attn_gate, 3, not gate_is_scalar)
-        gate_contig_d = gate_is_scalar or (gate_sd == 1)
-
-        reduce_out_rot = out_rot
-        reduce_lse = lse
-        reduce_m_out = plan.m_out
-        reduce_split_k = plan.eff_split_k
-        reduce_frozen_flat = False
-        if plan.run_pre_reduce is not None:
-            reduce_out_rot, reduce_lse, reduce_split_k = plan.run_pre_reduce(out_rot, lse)
-            reduce_m_out = 1
-            reduce_frozen_flat = True
-
-        fused_tail_kwargs: dict[str, object] = {}
-        if use_fused_small_tail:
-            assert tail_key is not None
-            assert tail_value is not None
-            assert tail_len is not None
-            fused_tail_kwargs = {
-                "q_ptr": query,
-                "tk_ptr": tail_key,
-                "tv_ptr": tail_value,
-                "tail_len_ptr": tail_len,
-                "tail_mask_ptr": tail_mask_arg if use_sparse_tail_mask else None,
-                "q_sb": _stride_if(query, 0, batch > 1),
-                "q_sh": _stride_if(query, 2, q_heads > 1),
-                "q_ss": _stride_if(query, 1, seq_q > 1),
-                "tk_sb": _stride_if(tail_key, 0, batch > 1),
-                "tk_sh": _stride_if(tail_key, 2, kv_heads > 1),
-                "tk_st": _stride_if(tail_key, 1, tail_cap > 1),
-                "tv_sb": _stride_if(tail_value, 0, batch > 1),
-                "tv_sh": _stride_if(tail_value, 2, kv_heads > 1),
-                "tv_st": _stride_if(tail_value, 1, tail_cap > 1),
-                "tm_sb": tm_sb,
-                "tm_sh": tm_sh,
-                "tm_sq": tm_sq,
-                "tail_cap": tail_cap,
-                "sm_scale_log2": scale * math.log2(math.e),
-                "tail_left": tail_left,
-                "tail_right": tail_right,
-                "FUSED_TAIL": True,
-                "HAS_TAIL_LEFT": tail_left >= 0,
-                "HAS_TAIL_RIGHT": tail_right >= 0,
-                "SPARSE_TAIL": use_sparse_tail_mask,
-                "SPARSE_PER_HEAD": tail_mask_per_head,
-                "SPARSE_PER_QUERY": tail_mask_per_query,
-            }
-
-        reduce_dst = (
-            torch.empty((batch, seq_q, q_heads, head_dim), dtype=query.dtype, device=dev)
-            if (is_convrot and not use_fused_convrot)
-            else final_out
+        tail_bufs = (
+            _run_separate_tail_stage(ctx, tail)
+            if (has_tail and (not plan.use_fused_small_tail))
+            else (final_out, final_lse)
         )
-        rot_buf = (
-            torch.empty((plan.total_rows, head_dim), dtype=torch.float32, device=dev)
-            if needs_rot_buf
-            else final_qscale
+        _run_reduce_and_epilogue_stage(
+            ctx,
+            frozen_bufs=frozen_bufs,
+            tail_bufs=tail_bufs,
+            final_bufs=(final_out, final_lse, final_qscale),
+            tail=tail,
+            sinks=sinks,
+            attn_gate=attn_gate,
+            epilogue=epilogue,
         )
-        grp_amax = (
-            torch.empty((plan.total_tokens, q_heads), dtype=torch.float32, device=dev)
-            if (needs_rot_buf and (not needs_stride64))
-            else final_qscale
-        )
-        static_scale_arg = convrot_input_scale if convrot_input_scale is not None else final_qscale
-        split_kv_reduce_unrotate_kernel[(plan.total_rows,)](
-            reduce_out_rot,
-            reduce_lse,
-            tail_out,
-            tail_lse,
-            sinks_arg,
-            reduce_dst,
-            final_lse,
-            sinks_stride,
-            q_heads,
-            kv_heads,
-            seq_q,
-            reduce_m_out,
-            reduce_split_k,
-            m_pad_tail,
-            tail_split_k,
-            GQA=plan.gqa,
-            PACK_GQA=plan.pack_gqa_tail,
-            D=head_dim,
-            HAS_FROZEN=has_frozen,
-            HAS_TAIL=has_tail,
-            HAS_SINKS=has_sinks,
-            FROZEN_PER_QUERY=plan.use_per_query_frozen,
-            M_PAD_PER_Q=plan.m_out_per_q,
-            FROZEN_GROUP_Q=plan.frozen_group_q,
-            FROZEN_FLAT=reduce_frozen_flat,
-            gate_ptr=gate_arg,
-            gate_sb=gate_sb,
-            gate_sq=gate_sq,
-            gate_sh=gate_sh,
-            gate_sd=gate_sd,
-            HAS_GATE=has_gate,
-            GATE_IS_SCALAR=gate_is_scalar,
-            GATE_CONTIG_D=gate_contig_d,
-            rot_buf_ptr=rot_buf,
-            grp_amax_ptr=grp_amax,
-            done_cnt_ptr=done_cnt,
-            static_scale_ptr=static_scale_arg,
-            scale_ptr=final_qscale,
-            CONVROT_H4_GROUPS=min(convrot_group_size, head_dim) if use_fused_convrot else 0,
-            NEEDS_STRIDE64=needs_stride64,
-            HAS_STATIC_SCALE=use_fused_convrot and (convrot_input_scale is not None),
-            USE_LAST_CTA_QUANT=use_last_cta_quant,
-            NUM_HEADS_PAD=triton.next_power_of_2(q_heads) if use_last_cta_quant else 1,
-            BLOCK_S=plan.reduce_block_s,
-            ACCEL_BACKEND=plan.accel_backend,
-            RECIP_SCALE=plan.recip_scale,
-            num_warps=plan.reduce_num_warps,
-            **fused_tail_kwargs,
-            **plan.reduce_kwargs,
-        )
-        if use_parallel_quant:
-            _launch_parallel_convrot_quantize(
-                rot_buf=rot_buf,
-                grp_amax=grp_amax,
-                convrot_input_scale=convrot_input_scale,
-                final_out=final_out,
-                final_qscale=final_qscale,
-                total_tokens=plan.total_tokens,
-                q_heads=q_heads,
-                head_dim=head_dim,
-                needs_stride64=needs_stride64,
-                plan=plan,
-            )
-        elif is_convrot and (not use_fused_convrot):
-            rotate_quantize_input(
-                reduce_dst.reshape(plan.total_tokens, in_features),
-                final_out.reshape(plan.total_tokens, in_features),
-                final_qscale.reshape(plan.total_tokens),
-                convrot_group_size,
-                input_scale=convrot_input_scale,
-            )
 
     return final_out, final_lse, final_qscale
 

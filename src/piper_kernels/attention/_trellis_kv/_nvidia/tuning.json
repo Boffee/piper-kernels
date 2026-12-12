@@ -235,7 +235,7 @@
     "inherits": "sm86",
     "provenance": {
       "source": "manual",
-      "notes": "SM12x PDL chains, WS MODE 1, 256 MiB L2; tail/sparse_union/encoder autotuned on RTX 5090",
+      "notes": "PDL chains, WS MODE 1, 256 MiB L2; tail/sparse_union/encoder autotuned on RTX 5090",
       "tail": {"source": "autotuned", "gpu": "NVIDIA GeForce RTX 5090", "arch": "sm120", "torch": "2.15.0+cu132", "triton": "3.9.0", "git": "c9f32e97"},
       "sparse_union": {"source": "autotuned", "gpu": "NVIDIA GeForce RTX 5090", "arch": "sm120", "torch": "2.15.0+cu132", "triton": "3.9.0", "git": "c9f32e97"},
       "encoder": {"source": "autotuned", "gpu": "NVIDIA GeForce RTX 5090", "arch": "sm120", "torch": "2.15.0+cu132", "triton": "3.9.0", "git": "c9f32e97"}

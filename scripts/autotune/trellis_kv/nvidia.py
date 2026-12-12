@@ -1,4 +1,4 @@
-"""NVIDIA SM8x/SM12x Model C autotuning stage definitions for Trellis KV attention."""
+"""NVIDIA Model C autotuning stage definitions for Trellis KV attention."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import torch
 from piper_kernels._triton.runtime import device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import TrellisKVPagePool
+from piper_kernels.attention._trellis_kv import kernels as trellis_kernels
 from piper_kernels.attention._trellis_kv._nvidia import backend as nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as nv_kernels
 from piper_kernels.attention._trellis_kv._nvidia import tuning as nv_tuning
@@ -25,6 +26,7 @@ from piper_kernels.attention._trellis_kv.dispatch import freeze_trellis_kv_pages
 
 from ..engine import (
     CandidateFamily,
+    FixedCandidate,
     Guard,
     Refine,
     StageDefinition,
@@ -35,6 +37,7 @@ from ..engine import (
     triton_spills,
 )
 from ._harness import (
+    KV_HEADS,
     REDUCE_SHAPES,
     SPARSE_UNION_SHAPES,
     TAIL_SHAPES,
@@ -43,11 +46,13 @@ from ._harness import (
     build_sparse_union_rules,
     build_sparse_union_space,
     make_frozen_spill_probe,
+    make_pool,
     match_sparse_union_prod,
     prepare_frozen_stage,
     prepare_reduce_stage,
     prepare_sparse_union_stage,
     prepare_tail_stage,
+    run_attn,
 )
 
 _HASH_UCAP = nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K
@@ -76,7 +81,7 @@ def _frozen_kernel(cfg: nv_tuning.NvidiaFrozenConfig) -> object:
     if isinstance(cfg, nv_tuning.NvidiaDecodeM0Config):
         return nv_kernels.trellis_decode_m0_nvidia_kernel
     if isinstance(cfg, nv_tuning.NvidiaPrefillM1WSConfig):
-        return nv_kernels.trellis_prefill_m1_ws_sm12x_nvidia_kernel
+        return nv_kernels.trellis_prefill_m1_ws_nvidia_kernel
     return nv_kernels.trellis_prefill_m1_nvidia_kernel
 
 
@@ -537,9 +542,272 @@ ENCODER = register_stage(
     )
 )
 
+
+# ---------------------------------------------------------------------------
+# NVIDIA PDL epilogue & grid-cap thresholds (writable -> vendor PDL fields)
+# ---------------------------------------------------------------------------
+
+_NV_PDL_EPILOGUE_WORKLOADS: tuple[tuple[int, int, int], ...] = (
+    (1, 128, 32),
+    (1, 128, 512),
+    (4, 256, 128),
+    (8, 128, 128),
+)
+_NV_PDL_PREP_BATCHES: tuple[int, ...] = (1, 2, 4, 8, 16)
+
+
+def _make_nv_pdl_q(dev: torch.device, seq_q: int, seed: int, *, batch: int = 1) -> torch.Tensor:
+    gen = torch.Generator(device=dev).manual_seed(seed)
+    return torch.randn(
+        (batch, seq_q, KV_HEADS * 8, 128), generator=gen, device=dev, dtype=torch.bfloat16
+    )
+
+
+def _prepare_pdl_epilogue(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, bool]:
+    prod = nv_tuning.resolve_arch_tuning(target)
+    assert prod is not None
+    pools = {pages: make_pool(dev, 128, pages) for pages in (32, 128, 512)}
+    np_by_pages = {
+        pages: torch.tensor([pages], dtype=torch.int32, device=dev) for pages in (32, 128, 512)
+    }
+
+    @cache
+    def make_be(on: bool) -> nv_backend.NvidiaBackend:
+        return nv_backend.make_backend(replace(prod, pdl_epilogue=on))
+
+    q_probe = _make_nv_pdl_q(dev, 1, 700)
+
+    def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:
+        out: list[Callable[[bool], torch.Tensor]] = []
+        for idx, (seq_q, gs, pages) in enumerate(_NV_PDL_EPILOGUE_WORKLOADS):
+            q = _make_nv_pdl_q(dev, seq_q, 710 + idx)
+
+            def _make_runner(
+                q_in: torch.Tensor = q,
+                group_size: int = gs,
+                num_pages: int = pages,
+            ) -> Callable[[bool], torch.Tensor]:
+                def _run(on: bool) -> torch.Tensor:
+                    return run_attn(
+                        q_in,
+                        backend=make_be(on),
+                        pool=pools[num_pages],
+                        pages=(None, np_by_pages[num_pages], num_pages),
+                        convrot_group_size=group_size,
+                    )
+
+                return _run
+
+            out.append(_make_runner())
+        return out
+
+    def spills(_shape: str, on: bool) -> int:
+        if not on:
+            return 0
+        be = make_be(True)
+        probes: list[Callable[[], object]] = [
+            lambda group_size=gs: run_attn(
+                q_probe,
+                backend=be,
+                pool=pools[32],
+                pages=(None, np_by_pages[32], 32),
+                convrot_group_size=group_size,
+            )
+            for gs in (128, 256)
+        ]
+        return triton_spills(trellis_kernels.split_kv_reduce_unrotate_kernel, probes)
+
+    return StageHarness(runners=runners, spills=spills)
+
+
+PDL_EPILOGUE = register_stage(
+    StageDefinition[str, bool](
+        stage_id="trellis_kv.pdl_epilogue",
+        backends=("cuda",),
+        description="Tune NVIDIA pdl_epilogue flag for Split-KV reduce -> ConvRot quant overlap.",
+        tuning=nv_tuning,
+        patch_field="pdl_epilogue",
+        shapes=("pdl_epilogue",),
+        space=(
+            FixedCandidate(False, reason="standard epilogue launch (PDL disabled)"),
+            FixedCandidate(
+                True,
+                reason="PDL gdc_wait + gdc_launch_dependents epilogue",
+                when=Guard("requires hardware PDL support", lambda t, _s: t.supports_pdl),
+            ),
+        ),
+        spill_key=lambda _s, on: on,
+        prod_cfg=lambda arch, _s: arch.pdl_epilogue,
+        build_patch=lambda rep: rep.results[0].winner,
+        candidate_patch=lambda _s, on: on,
+        prepare=_prepare_pdl_epilogue,
+        coarse_anchor_only=False,
+    )
+)
+
+
+def _prepare_pdl_max_prep_grid_x(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[str, int]:
+    prod = nv_tuning.resolve_arch_tuning(target)
+    assert prod is not None
+    pool = make_pool(dev, 128, 64)
+    np_by_batch = {
+        batch: torch.full((batch,), 64, dtype=torch.int32, device=dev)
+        for batch in _NV_PDL_PREP_BATCHES
+    }
+
+    @cache
+    def make_be(cap: int) -> nv_backend.NvidiaBackend:
+        return nv_backend.make_backend(replace(prod, pdl_max_prep_grid_x=cap))
+
+    q_probe = _make_nv_pdl_q(dev, 1, 740)
+
+    def runners(_shape: str) -> list[Callable[[int], torch.Tensor]]:
+        out: list[Callable[[int], torch.Tensor]] = []
+        for idx, batch in enumerate(_NV_PDL_PREP_BATCHES):
+            q = _make_nv_pdl_q(dev, 1, 750 + idx, batch=batch)
+            np_ = np_by_batch[batch]
+
+            def _make_runner(
+                q_in: torch.Tensor = q,
+                np_in: torch.Tensor = np_,
+            ) -> Callable[[int], torch.Tensor]:
+                def _run(cap: int) -> torch.Tensor:
+                    return run_attn(q_in, backend=make_be(cap), pool=pool, pages=(None, np_in, 64))
+
+                return _run
+
+            out.append(_make_runner())
+        return out
+
+    def spills(_shape: str, cap: int) -> int:
+        if not target.supports_pdl:
+            return 0
+        be = make_be(cap)
+        return triton_spills(
+            trellis_kernels.prep_query_int8_kernel,
+            lambda: run_attn(q_probe, backend=be, pool=pool, pages=(None, np_by_batch[1], 64)),
+        )
+
+    return StageHarness(runners=runners, spills=spills)
+
+
+PDL_MAX_PREP_GRID_X = register_stage(
+    StageDefinition[str, int](
+        stage_id="trellis_kv.pdl_max_prep_grid_x",
+        backends=("cuda",),
+        description="Tune NVIDIA pdl_max_prep_grid_x cutoff for query-prep PDL overlap.",
+        tuning=nv_tuning,
+        patch_field="pdl_max_prep_grid_x",
+        shapes=("pdl_max_prep_grid_x",),
+        space=(
+            FixedCandidate(256, reason="default single-wave prep PDL grid cap"),
+            *(
+                FixedCandidate(
+                    v,
+                    reason=f"prep PDL grid cap {v}",
+                    when=Guard("requires hardware PDL support", lambda t, _s: t.supports_pdl),
+                )
+                for v in (64, 128, 512)
+            ),
+        ),
+        spill_key=lambda _s, _v: True,
+        prod_cfg=lambda arch, _s: arch.pdl_max_prep_grid_x,
+        build_patch=lambda rep: rep.results[0].winner,
+        candidate_patch=lambda _s, v: v,
+        prepare=_prepare_pdl_max_prep_grid_x,
+        coarse_anchor_only=False,
+    )
+)
+
+
+def _prepare_pdl_max_epilogue_tokens(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[str, int]:
+    prod = nv_tuning.resolve_arch_tuning(target)
+    assert prod is not None
+    pool = make_pool(dev, 128, 64)
+    np_ = torch.tensor([64], dtype=torch.int32, device=dev)
+
+    @cache
+    def make_be(cap: int) -> nv_backend.NvidiaBackend:
+        return nv_backend.make_backend(replace(prod, pdl_max_epilogue_tokens=cap))
+
+    q_probe = _make_nv_pdl_q(dev, 1, 780)
+
+    def runners(_shape: str) -> list[Callable[[int], torch.Tensor]]:
+        out: list[Callable[[int], torch.Tensor]] = []
+        for idx, seq_q in enumerate((1, 4, 8, 16, 32)):
+            q = _make_nv_pdl_q(dev, seq_q, 790 + idx)
+
+            def _make_runner(q_in: torch.Tensor = q) -> Callable[[int], torch.Tensor]:
+                def _run(cap: int) -> torch.Tensor:
+                    return run_attn(
+                        q_in,
+                        backend=make_be(cap),
+                        pool=pool,
+                        pages=(None, np_, 64),
+                        convrot_group_size=128,
+                    )
+
+                return _run
+
+            out.append(_make_runner())
+        return out
+
+    def spills(_shape: str, cap: int) -> int:
+        if not target.supports_pdl:
+            return 0
+        be = make_be(cap)
+        return triton_spills(
+            trellis_kernels.split_kv_reduce_unrotate_kernel,
+            lambda: run_attn(
+                q_probe,
+                backend=be,
+                pool=pool,
+                pages=(None, np_, 64),
+                convrot_group_size=128,
+            ),
+        )
+
+    return StageHarness(runners=runners, spills=spills)
+
+
+PDL_MAX_EPILOGUE_TOKENS = register_stage(
+    StageDefinition[str, int](
+        stage_id="trellis_kv.pdl_max_epilogue_tokens",
+        backends=("cuda",),
+        description="Tune NVIDIA pdl_max_epilogue_tokens cutoff for ConvRot epilogue PDL overlap.",
+        tuning=nv_tuning,
+        patch_field="pdl_max_epilogue_tokens",
+        shapes=("pdl_max_epilogue_tokens",),
+        space=(
+            FixedCandidate(8, reason="default decode/MTP epilogue PDL token cap"),
+            *(
+                FixedCandidate(
+                    v,
+                    reason=f"epilogue PDL token cap {v}",
+                    when=Guard("requires hardware PDL support", lambda t, _s: t.supports_pdl),
+                )
+                for v in (4, 16, 32)
+            ),
+        ),
+        spill_key=lambda _s, _v: True,
+        prod_cfg=lambda arch, _s: arch.pdl_max_epilogue_tokens,
+        build_patch=lambda rep: rep.results[0].winner,
+        candidate_patch=lambda _s, v: v,
+        prepare=_prepare_pdl_max_epilogue_tokens,
+        coarse_anchor_only=False,
+    )
+)
+
 __all__ = [
     "ENCODER",
     "FROZEN",
+    "PDL_EPILOGUE",
+    "PDL_MAX_EPILOGUE_TOKENS",
+    "PDL_MAX_PREP_GRID_X",
     "REDUCE",
     "SPARSE_UNION",
     "TAIL",

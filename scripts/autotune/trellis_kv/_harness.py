@@ -472,23 +472,21 @@ def run_attn(
     window: tuple[int, int] = (-1, -1),
     is_causal: bool = False,
     query_offset_scalar: int = -1,
-    bpw: int = 4,
+    convrot_group_size: int = 0,
 ) -> torch.Tensor:
     """Invoke production ``run_trellis_kv_attention_dispatch`` with an injected backend."""
     dev = q.device
     if pool is None:
+        key_bpw = value_bpw = 4
         kv_heads = int(tail[0].shape[2]) if tail is not None else KV_HEADS
-        wpb = (bpw * q.shape[-1]) // 32
+        wpb = (4 * q.shape[-1]) // 32
         empty_bs = torch.empty((0, kv_heads, 64, wpb), dtype=torch.uint32, device=dev)
         empty_sc = torch.empty((0, kv_heads, 64), dtype=torch.float32, device=dev)
         k_bs, k_sc, v_bs, v_sc = empty_bs, empty_sc, empty_bs, empty_sc
     else:
-        k_bs, k_sc, v_bs, v_sc = (
-            pool.key_bitstreams,
-            pool.key_scale,
-            pool.value_bitstreams,
-            pool.value_scale,
-        )
+        key_bpw = int(pool.key_bpw)
+        value_bpw = int(pool.value_bpw)
+        k_bs, k_sc, v_bs, v_sc = pool.buffers()
     pt, np_, hint = pages if pages is not None else (None, None, 0)
     bt, nb = sparse if sparse is not None else (None, None)
     tk, tv, tlen = tail if tail is not None else (None, None, None)
@@ -512,8 +510,9 @@ def run_attn(
         window_left=window[0],
         window_right=window[1],
         query_offset_scalar=query_offset_scalar,
-        key_bpw=bpw,
-        value_bpw=bpw,
+        convrot_group_size=convrot_group_size,
+        key_bpw=key_bpw,
+        value_bpw=value_bpw,
         backend=backend,
     )
     return out
@@ -543,7 +542,6 @@ def make_frozen_spill_probe[CfgT](
                 pool=pools_bpw6[d],
                 pages=probe_pages,
                 window=(64, 0),
-                bpw=6,
                 backend=make_be(d, cfg),
             ),
         )
@@ -581,7 +579,7 @@ def prepare_frozen_stage[CfgT](
         ]
         return [
             lambda cfg, bpw=bpw, w=w: run_attn(
-                q, pool=pools[(d, bpw)], pages=w, bpw=bpw, backend=make_be(d, cfg)
+                q, pool=pools[(d, bpw)], pages=w, backend=make_be(d, cfg)
             )
             for bpw, w in workloads
         ]
@@ -673,14 +671,12 @@ def _tail_i64_spills(
     """Compile general-i64 live-tail regimes matching offline zero-spill compile tests."""
     d, m = shape
     is_hip = target.backend == "hip"
+    assert target.architecture is not None
     if is_hip:
-        arch = "gfx1200" if target.is_hip_architecture("gfx1200") else "gfx1201"
-        gpu_target = GPUTarget("hip", arch, 32)
+        gpu_target = GPUTarget("hip", target.architecture, 32)
         gqa, pack_modes = 8, (True,)
     else:
-        cap = target.cuda_capability
-        assert cap is not None
-        gpu_target = GPUTarget("cuda", cap[0] * 10 + cap[1], 32)
+        gpu_target = GPUTarget("cuda", int(target.architecture.removeprefix("sm")), 32)
         gqa, pack_modes = 4, ((True, False) if m <= 64 else (False,))
 
     worst = 0

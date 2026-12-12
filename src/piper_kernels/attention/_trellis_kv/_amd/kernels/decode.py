@@ -339,7 +339,7 @@ def trellis_decode_m0_amd_kernel(
     FALLBACK_M_PAD: gl.constexpr = 1,
     HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
-    """Unified gfx120x MODE 0 decode/MTP/fallback: 1w D=128 (2 KB LDS, 0 bar) & 2w Split-D D=256."""
+    """Unified gfx1200/gfx1201 MODE 0 decode/MTP/fallback: 1w D=128 (2 KB LDS) & 2w D=256."""
     SPLIT_D: gl.constexpr = HEAD_DIM == 256
     NUM_WARPS: gl.constexpr = 2 if SPLIT_D else 1
     THREADS: gl.constexpr = NUM_WARPS * 32

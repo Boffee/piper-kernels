@@ -27,12 +27,14 @@ from piper_kernels.attention._piper import (
 )
 from piper_kernels.attention._piper._nvidia.gluon_async_copy import _dense_piper_attention_kernel
 from piper_kernels.attention._piper._nvidia.policy import select_execution_plan
-from piper_kernels.attention._trellis_kv import _pool as _trellis_pool
 from piper_kernels.attention._trellis_kv import kernels as _trellis_triton
 from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_nvidia_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as _trellis_nvidia_kernels
 from piper_kernels.attention._trellis_kv._nvidia import tuning as _trellis_nvidia_tuning
-from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
+from piper_kernels.attention._trellis_kv.contracts import (
+    TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
+    AttentionInputs,
+)
 
 from ._trellis_compile_specs import (
     CONVROT_REDUCE_SIG,
@@ -560,7 +562,7 @@ def _compile_trellis_encoder_nvidia(
         "K": bpw,
         "CAP": 1 << (11 - bpw),
         "NA": 1 << bpw,
-        "SPAN": _trellis_pool.TRELLIS_KV_CIRCULAR_OVERLAP_SPANS[bpw],
+        "SPAN": TRELLIS_KV_CIRCULAR_OVERLAP_SPANS[bpw],
         "WPB": (bpw * head_dim) // 32,
         "INV_SCALE": 256.0 / (147.800537109375 * 63),
         "IS_VALUE": True,
@@ -681,7 +683,7 @@ def _select_trellis_decode_kernel(frozen: _trellis_nvidia_tuning.NvidiaFrozenCon
     if isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config):
         return _trellis_nvidia_kernels.trellis_decode_m0_nvidia_kernel
     if isinstance(frozen, _trellis_nvidia_tuning.NvidiaPrefillM1WSConfig):
-        return _trellis_nvidia_kernels.trellis_prefill_m1_ws_sm12x_nvidia_kernel
+        return _trellis_nvidia_kernels.trellis_prefill_m1_ws_nvidia_kernel
     return _trellis_nvidia_kernels.trellis_prefill_m1_nvidia_kernel
 
 
@@ -1514,7 +1516,7 @@ def test_trellis_kv_nvidia_prefill_split_k_do_not_specialize() -> None:
     """Keep split_k unspecialized so split_k=1 does not fold anti-spill zero_mask barriers."""
     for kernel in (
         _trellis_nvidia_kernels.trellis_prefill_m1_nvidia_kernel,
-        _trellis_nvidia_kernels.trellis_prefill_m1_ws_sm12x_nvidia_kernel,
+        _trellis_nvidia_kernels.trellis_prefill_m1_ws_nvidia_kernel,
     ):
         assert "split_k" in kernel.do_not_specialize
 

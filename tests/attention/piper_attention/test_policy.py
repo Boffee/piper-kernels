@@ -380,12 +380,10 @@ def test_trellis_kv_amd_split_k_invariants(
 
     num_wgps = 32
     workspace_bytes = arch.frozen.split_k_workspace_bytes
-    cus_per_wgp = arch.frozen.cus_per_wgp
     for base_ctas, total_tiles in ((2, 1024), (3, 2048), (4, 256), (8, 32), (512, 256)):
         sk = _trellis_kv_amd_tuning.select_split_k(
             frozen,
             workspace_bytes=workspace_bytes,
-            cus_per_wgp=cus_per_wgp,
             base_ctas=base_ctas,
             total_tiles=total_tiles,
             num_wgps=num_wgps,
@@ -402,7 +400,6 @@ def test_trellis_kv_amd_split_k_invariants(
         _trellis_kv_amd_tuning.select_split_k(
             frozen,
             workspace_bytes=workspace_bytes,
-            cus_per_wgp=cus_per_wgp,
             base_ctas=2,
             total_tiles=1024,
             num_wgps=num_wgps,
@@ -414,7 +411,6 @@ def test_trellis_kv_amd_split_k_invariants(
         _trellis_kv_amd_tuning.select_split_k(
             frozen,
             workspace_bytes=workspace_bytes,
-            cus_per_wgp=cus_per_wgp,
             base_ctas=4,
             total_tiles=1,
             num_wgps=num_wgps,
@@ -431,7 +427,6 @@ def test_trellis_kv_amd_split_k_invariants(
         sk_k256 = _trellis_kv_amd_tuning.select_split_k(
             frozen,
             workspace_bytes=workspace_bytes,
-            cus_per_wgp=cus_per_wgp,
             base_ctas=2,
             total_tiles=k256_tiles,
             num_wgps=num_wgps,
@@ -440,7 +435,6 @@ def test_trellis_kv_amd_split_k_invariants(
         sk_k512 = _trellis_kv_amd_tuning.select_split_k(
             frozen,
             workspace_bytes=workspace_bytes,
-            cus_per_wgp=cus_per_wgp,
             base_ctas=2,
             total_tiles=k512_tiles,
             num_wgps=num_wgps,

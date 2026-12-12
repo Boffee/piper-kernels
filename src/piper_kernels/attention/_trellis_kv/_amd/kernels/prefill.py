@@ -383,7 +383,7 @@ def trellis_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill kern
     FALLBACK_M_PAD: gl.constexpr = 1,
     HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
-    """AMD gfx120x cooperative multi-warp prefill kernel (BLOCK_M = 64 / 128 / 256)."""
+    """AMD gfx1200/gfx1201 cooperative multi-warp prefill kernel (BLOCK_M = 64 / 128 / 256)."""
     HAS_WINDOW: gl.constexpr = (not IS_SPARSE_BLK4) and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
     HAS_SPARSE_WINDOW: gl.constexpr = (
         (not HAS_UNION_MASK) and IS_SPARSE_BLK4 and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
