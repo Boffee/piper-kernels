@@ -147,48 +147,42 @@ def test_compiler_hook_rewrites_only_opted_in_kernels(
     assert rewritten(stages["llir"](None, {}))  # type: ignore[operator]
 
 
-@pytest.mark.parametrize(
-    ("hip_version", "triton_version", "triton_3_9", "lds_only_fences", "registered"),
-    [
+def test_import_applies_workarounds_by_triton_release() -> None:
+    cases = [
         ("7.15", "3.9.0", True, True, True),
         ("7.15", "3.10.0+gitabc", True, True, True),
         ("7.15", "3.8.0", False, False, False),
         (None, "3.9.0", True, True, False),
-    ],
-)
-def test_import_applies_workarounds_by_triton_release(
-    hip_version: str | None,
-    triton_version: str,
-    triton_3_9: bool,
-    lds_only_fences: bool,
-    registered: bool,
-) -> None:
+    ]
     script = f"""
+import importlib
+import sys
 import torch
 import triton
 from triton import knobs
 
-torch.version.hip = {hip_version!r}
-torch.version.cuda = None  # ROCm and CPU builds; CUDA builds also register mixed_int8
-triton.__version__ = {triton_version!r}
-
 def previous(*args):
     return 'previous', 'previous-hash'
 
-knobs.runtime.add_stages_inspection_hook = previous
-from piper_kernels._triton import amd_compiler_workarounds as workarounds
+for hip_version, triton_version, triton_3_9, lds_only_fences, registered in {cases!r}:
+    sys.modules.pop('piper_kernels._triton.amd_compiler_workarounds', None)
+    torch.version.hip = hip_version
+    torch.version.cuda = None  # ROCm and CPU builds; CUDA builds also register mixed_int8
+    triton.__version__ = triton_version
+    knobs.runtime.add_stages_inspection_hook = previous
+    workarounds = importlib.import_module('piper_kernels._triton.amd_compiler_workarounds')
 
-assert workarounds.USE_SCALAR_FMA is {triton_3_9!r}
-assert bool(workarounds.UNPINNED_WARP_PIPELINE_ATTRS) is {triton_3_9!r}
-assert bool(workarounds.LDS_ONLY_FENCE_ATTRS) is {lds_only_fences!r}
-hook = knobs.runtime.add_stages_inspection_hook
-if {registered!r}:
-    assert isinstance(hook, workarounds._StageHook)
-    assert hook.previous is previous
-    workarounds._register()
-    assert knobs.runtime.add_stages_inspection_hook is hook
-else:
-    assert hook is previous
+    assert workarounds.USE_SCALAR_FMA is triton_3_9
+    assert bool(workarounds.UNPINNED_WARP_PIPELINE_ATTRS) is triton_3_9
+    assert bool(workarounds.LDS_ONLY_FENCE_ATTRS) is lds_only_fences
+    hook = knobs.runtime.add_stages_inspection_hook
+    if registered:
+        assert isinstance(hook, workarounds._StageHook)
+        assert hook.previous is previous
+        workarounds._register()
+        assert knobs.runtime.add_stages_inspection_hook is hook
+    else:
+        assert hook is previous
 """
     result = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, check=False

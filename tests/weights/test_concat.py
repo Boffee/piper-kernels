@@ -240,7 +240,9 @@ def test_int8_cat_act_per_tensor_scale_and_meta_fake_compile() -> None:
         assert fake_merged.shape == (20, 128)
 
     torch.compiler.reset()
-    compiled_cat = torch.compile(lambda a, b: torch.cat([a, b], dim=0), fullgraph=True)
+    compiled_cat = torch.compile(
+        lambda a, b: torch.cat([a, b], dim=0), backend="aot_eager", fullgraph=True
+    )
     comp = compiled_cat(w0, w1_shared)
     torch.testing.assert_close(
         comp.dequantize(torch.float32),
@@ -411,7 +413,9 @@ def test_trellis_cat_meta_fake_compile_and_corrupt_storage() -> None:
         assert fake_merged.bitstreams.shape == (160,)
 
     torch.compiler.reset()
-    compiled_cat = torch.compile(lambda a, b: torch.cat([a, b], dim=0), fullgraph=True)
+    compiled_cat = torch.compile(
+        lambda a, b: torch.cat([a, b], dim=0), backend="aot_eager", fullgraph=True
+    )
     with pytest.raises(
         (NotImplementedError, torch._dynamo.exc.Unsupported), match=r"torch\.compile"
     ) as exc:

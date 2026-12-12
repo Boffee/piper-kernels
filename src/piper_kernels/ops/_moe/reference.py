@@ -93,6 +93,12 @@ def _decode_trellis_slot(
     )
 
 
+def _select_rows(tensor: torch.Tensor, row_sel: slice | torch.Tensor) -> torch.Tensor:
+    if isinstance(row_sel, slice):
+        return tensor[row_sel]
+    return torch.index_select(tensor, 0, row_sel)
+
+
 def _make_slot_evaluator(
     input_2d: torch.Tensor,
     gate_up_qdata: torch.Tensor,
@@ -112,7 +118,7 @@ def _make_slot_evaluator(
     down_slot_offsets: torch.Tensor | None,
     gate_up_block_size: int,
     down_block_size: int,
-) -> Callable[[int, torch.Tensor], torch.Tensor]:
+) -> Callable[[slice | torch.Tensor, torch.Tensor], torch.Tensor]:
     rows, hidden_size = input_2d.shape
     if gate_up_block_scales is not None:
         assert down_block_scales is not None
@@ -127,7 +133,7 @@ def _make_slot_evaluator(
         else:
             active_2d = rotate_groups(input_2d.float(), group_size)
 
-        def eval_trellis(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
+        def eval_trellis(row_sel: slice | torch.Tensor, safe_slot_1d: torch.Tensor) -> torch.Tensor:
             up_q = _decode_trellis_slot(
                 gate_up_qdata,
                 gate_up_block_scales,
@@ -138,7 +144,7 @@ def _make_slot_evaluator(
             )
             up_s = torch.index_select(gate_up_scale, 0, safe_slot_1d).squeeze(0)
             up_w = up_q.float() * up_s.unsqueeze(1)
-            mid = active_2d[row_index : row_index + 1].float() @ up_w.t()
+            mid = _select_rows(active_2d, row_sel).float() @ up_w.t()
             activated = apply_activation_spec(mid, activation).to(logical_dtype)
             act_rot = rotate_groups(activated.float(), group_size)
             down_q = _decode_trellis_slot(
@@ -157,12 +163,12 @@ def _make_slot_evaluator(
 
     if gate_up_qdata.is_floating_point():
 
-        def eval_unquantized(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
+        def eval_unquantized(
+            row_sel: slice | torch.Tensor, safe_slot_1d: torch.Tensor
+        ) -> torch.Tensor:
             up_w = torch.index_select(gate_up_qdata, 0, safe_slot_1d).squeeze(0)
             down_w = torch.index_select(down_qdata, 0, safe_slot_1d).squeeze(0)
-            mid = torch.nn.functional.linear(
-                input_2d[row_index : row_index + 1].float(), up_w.float()
-            )
+            mid = torch.nn.functional.linear(_select_rows(input_2d, row_sel).float(), up_w.float())
             activated = apply_activation_spec(mid, activation).to(logical_dtype)
             return torch.nn.functional.linear(activated.float(), down_w.float())
 
@@ -177,14 +183,14 @@ def _make_slot_evaluator(
         input_q_2d = input_2d.reshape(rows, hidden_size)
         input_s_1d = prepared_scale.reshape(rows)
 
-    def eval_int8(row_index: int, safe_slot_1d: torch.Tensor) -> torch.Tensor:
+    def eval_int8(row_sel: slice | torch.Tensor, safe_slot_1d: torch.Tensor) -> torch.Tensor:
         up_q = torch.index_select(gate_up_qdata, 0, safe_slot_1d).squeeze(0)
         up_s = torch.index_select(gate_up_scale, 0, safe_slot_1d).squeeze(0)
         down_q_w = torch.index_select(down_qdata, 0, safe_slot_1d).squeeze(0)
         down_s_w = torch.index_select(down_scale, 0, safe_slot_1d).squeeze(0)
         mid = int8_ref.linear_prepared(
-            input_q_2d[row_index : row_index + 1],
-            input_s_1d[row_index : row_index + 1],
+            _select_rows(input_q_2d, row_sel),
+            _select_rows(input_s_1d, row_sel),
             up_q,
             up_s,
             logical_dtype,
@@ -200,6 +206,49 @@ def _make_slot_evaluator(
         )
 
     return eval_int8
+
+
+def _run_slot_batched_reference(
+    eval_slot: Callable[[slice | torch.Tensor, torch.Tensor], torch.Tensor],
+    *,
+    topk_ids_2d: torch.Tensor,
+    topk_weights_2d: torch.Tensor,
+    expert_to_slot: torch.Tensor | None,
+    out_2d: torch.Tensor,
+    out_dtype: torch.dtype,
+    num_slots: int,
+    num_experts: int,
+    accumulate: bool,
+) -> None:
+    rows, hidden_size = out_2d.shape
+    device = out_2d.device
+    expert_i64 = topk_ids_2d.to(torch.int64)
+    if expert_to_slot is None:
+        slots_2d = expert_i64
+        in_range = torch.ones_like(expert_i64, dtype=torch.bool)
+    else:
+        in_range = (expert_i64 >= 0) & (expert_i64 < num_experts)
+        safe_exp = torch.where(in_range, expert_i64, 0)
+        slots_2d = expert_to_slot[safe_exp].to(torch.int64)
+    is_hit_2d = in_range & (slots_2d >= 0) & (slots_2d < num_slots)
+    accumulated_2d = torch.zeros((rows, hidden_size), device=device, dtype=torch.float32)
+    had_hit_1d = is_hit_2d.any(dim=1)
+    for slot_idx in range(num_slots):
+        hits = torch.nonzero(is_hit_2d & (slots_2d == slot_idx), as_tuple=False)
+        if hits.shape[0] == 0:
+            continue
+        hit_rows = hits[:, 0]
+        hit_ks = hits[:, 1]
+        safe_slot_1d = torch.tensor([slot_idx], device=device, dtype=torch.int64)
+        expert_out = eval_slot(hit_rows, safe_slot_1d)
+        router_weights = topk_weights_2d[hit_rows, hit_ks].float().unsqueeze(-1)
+        accumulated_2d.index_add_(0, hit_rows, expert_out.float() * router_weights)
+
+    if accumulate:
+        updated_2d = (out_2d.float() + accumulated_2d).to(out_dtype)
+        out_2d.copy_(torch.where(had_hit_1d.unsqueeze(-1), updated_2d, out_2d))
+    else:
+        out_2d.copy_(accumulated_2d.to(out_dtype))
 
 
 def moe_ffn_reference(
@@ -278,16 +327,35 @@ def moe_ffn_reference(
         topk_ids_2d = topk_ids.reshape(rows, top_k)
         topk_weights_2d = topk_weights.reshape(rows, top_k)
 
+        if (
+            input.device.type != "meta"
+            and not torch.compiler.is_compiling()
+            and not (input.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
+        ):
+            _run_slot_batched_reference(
+                eval_slot,
+                topk_ids_2d=topk_ids_2d,
+                topk_weights_2d=topk_weights_2d,
+                expert_to_slot=expert_to_slot,
+                out_2d=out_2d,
+                out_dtype=out_dtype,
+                num_slots=num_slots,
+                num_experts=num_experts,
+                accumulate=accumulate,
+            )
+            return result
+
         for row_index in range(rows):
             accumulated = torch.zeros((hidden_size,), device=input.device, dtype=torch.float32)
             had_hit = torch.zeros((), device=input.device, dtype=torch.bool)
+            row_slice = slice(row_index, row_index + 1)
             for k_index in range(top_k):
                 safe_slot_1d, is_hit = _resolve_slot_tensor(
                     topk_ids_2d[row_index, k_index], expert_to_slot, num_slots
                 )
                 if input.device.type == "cpu" and not bool(is_hit):
                     continue
-                expert_out = eval_slot(row_index, safe_slot_1d)
+                expert_out = eval_slot(row_slice, safe_slot_1d)
                 router_weight = topk_weights_2d[row_index, k_index].float()
                 accumulated = accumulated + torch.where(
                     is_hit,

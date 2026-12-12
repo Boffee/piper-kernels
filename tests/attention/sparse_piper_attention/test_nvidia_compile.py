@@ -156,7 +156,7 @@ def test_sm120_d128_recurrence_keeps_two_cta_smem_and_low_spills(
     assert "PIPER_RESCALE_DONE" in compiled.asm["ptx"]
     assert compiled.metadata.shared <= _SM120_TWO_CTA_SHARED_MEMORY_LIMIT
     assert spill_store_bytes <= max_spill_bytes
-    assert stack_frame_bytes(compiled.asm["cubin"]) <= max_spill_bytes
+    assert stack_frame_bytes(compiled) <= max_spill_bytes
 
 
 @pytest.mark.parametrize(
@@ -208,7 +208,7 @@ def test_sm120_d64_schedules_compile_within_budgets(
     assert "piper_attention_u8s8_dot_marker" not in compiled.asm["ptx"]
     assert "PIPER_RESCALE_DONE" in compiled.asm["ptx"]
     assert compiled.metadata.shared <= _SM120_TWO_CTA_SHARED_MEMORY_LIMIT
-    assert stack_frame_bytes(compiled.asm["cubin"]) <= ATTENTION_STACK_BUDGET_BYTES
+    assert stack_frame_bytes(compiled) <= ATTENTION_STACK_BUDGET_BYTES
 
 
 @pytest.mark.parametrize("architecture", [80, 89])
@@ -254,7 +254,7 @@ def test_sm8x_async_copy_kernels_compile_within_stack_budget(monkeypatch, archit
     assert ".s32.s8.s8.s32" in compiled.asm["ptx"]
     assert ".s32.u8.s8.s32" in compiled.asm["ptx"]
     assert "piper_attention_u8s8_dot_marker" not in compiled.asm["ptx"]
-    assert stack_frame_bytes(compiled.asm["cubin"]) <= ATTENTION_STACK_BUDGET_BYTES
+    assert stack_frame_bytes(compiled) <= ATTENTION_STACK_BUDGET_BYTES
 
 
 @pytest.mark.parametrize(
@@ -311,7 +311,7 @@ def test_nvidia_sparse_sinks_compile_within_budgets(monkeypatch, architecture, h
     assert "piper_attention_u8s8_dot_marker" not in compiled.asm["ptx"]
     if use_tma:
         assert compiled.metadata.shared <= _SM120_TWO_CTA_SHARED_MEMORY_LIMIT
-    assert stack_frame_bytes(compiled.asm["cubin"]) <= ATTENTION_STACK_BUDGET_BYTES
+    assert stack_frame_bytes(compiled) <= ATTENTION_STACK_BUDGET_BYTES
 
 
 @pytest.mark.parametrize(
@@ -374,4 +374,4 @@ def test_nvidia_sparse_per_query_routes_compile_within_budgets(
     assert "piper_attention_u8s8_dot_marker" not in compiled.asm["ptx"]
     if use_tma:
         assert compiled.metadata.shared <= _SM120_TWO_CTA_SHARED_MEMORY_LIMIT
-    assert stack_frame_bytes(compiled.asm["cubin"]) <= ATTENTION_STACK_BUDGET_BYTES
+    assert stack_frame_bytes(compiled) <= ATTENTION_STACK_BUDGET_BYTES

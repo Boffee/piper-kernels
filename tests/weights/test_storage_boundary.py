@@ -287,6 +287,7 @@ def test_stable_cache_key_changes_with_package_source(tmp_path: Path) -> None:
         package,
         ignore=shutil.ignore_patterns("__pycache__"),
     )
+    ops_file = package / "ops" / "_linear" / "convrot" / "int8" / "_ops.py"
     script = """
 import pathlib, sys
 sys.path.insert(0, sys.argv[1])
@@ -314,29 +315,21 @@ weights = (
         logical_dtype=torch.bfloat16,
     ),
 )
-for weight in weights:
-    print(weight._stable_hash_for_caching())
+before = [weight._stable_hash_for_caching() for weight in weights]
+ops_file = pathlib.Path(sys.argv[2])
+ops_file.write_text(ops_file.read_text(encoding="utf-8") + "\\n", encoding="utf-8")
+sys.modules["piper_kernels.weights._dispatch"]._package_source_hash.cache_clear()
+after = [weight._stable_hash_for_caching() for weight in weights]
+assert len(before) == len(after) == 2
+for prev, curr in zip(before, after, strict=True):
+    assert curr != prev
 """
-    before = subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path)],
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(ops_file)],
         check=True,
         capture_output=True,
         text=True,
-    ).stdout.splitlines()
-
-    ops_file = package / "ops" / "_linear" / "convrot" / "int8" / "_ops.py"
-    ops_file.write_text(ops_file.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-
-    after = subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path)],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.splitlines()
-
-    assert len(before) == len(after) == 2
-    for prev, curr in zip(before, after, strict=True):
-        assert curr != prev
+    )
 
 
 @pytest.mark.gpu
@@ -561,43 +554,28 @@ def test_weights_public_contract_exports_and_meta_no_cuda_init() -> None:
         "trellis",
     }
 
-    # Verify meta-only probing never initializes CUDA in a cold subprocess.
-    script = """
-import json
-import torch
-from piper_kernels.weights import (
-    ConvRotInt8Tensor,
-    ConvRotTrellisTensor,
-    QuantizedWeight,
-    RowSlicePlan,
-    SlotSpan,
-    WeightCapabilities,
-    decode_weight_metadata,
-    encode_weight_metadata,
-)
-
-trellis = ConvRotTrellisTensor.from_storage(
-    {
-        "bitstreams": torch.empty((4 * 4 * 12,), dtype=torch.uint8, device="meta"),
-        "block_scales": torch.empty((4, 4), dtype=torch.uint8, device="meta"),
-        "scale": torch.empty((4, 1), dtype=torch.float32, device="meta"),
-        "row_offsets": torch.empty((5,), dtype=torch.int32, device="meta"),
-        "act_per_tensor_scale": torch.empty((), dtype=torch.float32, device="meta"),
-    },
-    {"block_size": 16, "group_size": 16, "dtype": torch.bfloat16},
-)
-leaf = json.loads(json.dumps(encode_weight_metadata(trellis)))
-spec = decode_weight_metadata(leaf)
-assert spec.weight_type is ConvRotTrellisTensor
-cpu_offsets = torch.arange(0, 5 * 12, 12, dtype=torch.int32)
-trellis.validate_cpu_slots({"row_offsets": cpu_offsets})
-t_plan = trellis.row_slice_plan(1, 3, cpu_slots={"row_offsets": cpu_offsets})
-assert t_plan.slots["act_per_tensor_scale"] is None
-t_active = trellis.empty_active(ConvRotInt8Tensor, device="meta")
-assert isinstance(t_active, ConvRotInt8Tensor) and t_active.act_per_tensor_scale is not None
-assert not torch.cuda.is_initialized()
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
+    # Meta-only contract verification (cold-process zero-CUDA-init isolation is verified in
+    # tests/triton/test_optional_dependencies.py).
+    trellis = ConvRotTrellisTensor.from_storage(
+        {
+            "bitstreams": torch.empty((4 * 4 * 12,), dtype=torch.uint8, device="meta"),
+            "block_scales": torch.empty((4, 4), dtype=torch.uint8, device="meta"),
+            "scale": torch.empty((4, 1), dtype=torch.float32, device="meta"),
+            "row_offsets": torch.empty((5,), dtype=torch.int32, device="meta"),
+            "act_per_tensor_scale": torch.empty((), dtype=torch.float32, device="meta"),
+        },
+        {"block_size": 16, "group_size": 16, "dtype": torch.bfloat16},
+    )
+    leaf = json.loads(json.dumps(encode_weight_metadata(trellis)))
+    spec = decode_weight_metadata(leaf)
+    assert spec.weight_type is ConvRotTrellisTensor
+    cpu_offsets = torch.arange(0, 5 * 12, 12, dtype=torch.int32)
+    trellis.validate_cpu_slots({"row_offsets": cpu_offsets})
+    t_plan = trellis.row_slice_plan(1, 3, cpu_slots={"row_offsets": cpu_offsets})
+    assert t_plan.slots["act_per_tensor_scale"] is None
+    t_active = trellis.empty_active(ConvRotInt8Tensor, device="meta")
+    assert isinstance(t_active, ConvRotInt8Tensor)
+    assert t_active.act_per_tensor_scale is not None
 
 
 def test_capabilities_int8_and_trellis_meta_and_cpu() -> None:

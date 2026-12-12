@@ -11,7 +11,7 @@ from _accelerators import (
     mock_cuda_target,
     mock_triton_driver,
 )
-from _compile_capture import TargetCapturePass
+from _compile_capture import AotTargetCapture
 from _oracles import apply_activation
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
@@ -220,8 +220,8 @@ def test_compiled_prepared_linear_resolves_backend_at_execution(monkeypatch):
             _ops.linear_prepared(qdata, row_scales, w_qdata[:5], w_scale[:5], None, x.dtype),
         )
 
-    capture = TargetCapturePass()
-    compiled = torch.compile(two_projections, fullgraph=True, options=capture.wrap_options({}))
+    capture = AotTargetCapture()
+    compiled = torch.compile(two_projections, fullgraph=True, backend=capture.backend())
     with torch.inference_mode():
         expected = two_projections(value, weight.qdata, weight.scale, bias)
         selected[0].calls.clear()

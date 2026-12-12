@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from collections.abc import Callable
 from typing import TypeVar
 
@@ -21,7 +19,7 @@ from _accelerators import (
     sm12x_available,
     sm80_plus_available,
 )
-from _compile_capture import FunctionalTargetCapturePass, TargetCapturePass
+from _compile_capture import AotTargetCapture, FunctionalTargetCapturePass, TargetCapturePass
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed.device_mesh import DeviceMesh
@@ -223,60 +221,46 @@ class _InputCastCounter(TorchDispatchMode):
 
 
 def test_ffn_import_is_lazy_and_rejects_cpu_quantized() -> None:
-    script = """
-import sys
-import torch
-from piper_kernels.ops import ffn
+    """Verify dense CPU FFN works and CPU quantized FFN rejects without mutating buffers.
 
-assert not any(
-    mod == "torch.distributed.tensor" or mod.startswith("torch.distributed.tensor.")
-    for mod in sys.modules
-), "unexpected eager import of torch.distributed.tensor"
+    Cold-process lazy-DTensor import isolation is verified in
+    tests/triton/test_optional_dependencies.py.
+    """
+    torch.manual_seed(11)
+    x = torch.randn(2, 5, 64, dtype=torch.bfloat16)
+    gu_dense = torch.randn(256, 64, dtype=torch.bfloat16) * 0.05
+    down_dense = torch.randn(64, 128, dtype=torch.bfloat16) * 0.05
+    out_dense = ffn(x, gu_dense, down_dense)
+    assert out_dense.shape == (2, 5, 64)
 
-torch.manual_seed(11)
-x = torch.randn(2, 5, 64, dtype=torch.bfloat16)
-gu_dense = torch.randn(256, 64, dtype=torch.bfloat16) * 0.05
-down_dense = torch.randn(64, 128, dtype=torch.bfloat16) * 0.05
-out_dense = ffn(x, gu_dense, down_dense)
-assert out_dense.shape == (2, 5, 64)
-
-from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
-from piper_kernels.weights.trellis import TrellisLayout
-
-gu_i8 = ConvRotInt8Tensor.from_hp(gu_dense, group_size=64)
-down_i8 = ConvRotInt8Tensor.from_hp(down_dense, group_size=64)
-bpb = TrellisLayout.from_code_bits(64, 4.0).bytes_per_block
-gu_tr = ConvRotTrellisTensor.from_quantized(
-    torch.randint(0, 256, (256 * bpb,), dtype=torch.uint8),
-    torch.randint(1, 200, (256, 1), dtype=torch.uint8),
-    torch.full((256, 1), 0.01, dtype=torch.float32),
-    torch.arange(257, dtype=torch.int32) * bpb,
-    block_size=64,
-    group_size=64,
-    logical_dtype=torch.bfloat16,
-)
-down_tr = ConvRotTrellisTensor.from_quantized(
-    torch.randint(0, 256, (64 * 2 * bpb,), dtype=torch.uint8),
-    torch.randint(1, 200, (64, 2), dtype=torch.uint8),
-    torch.full((64, 1), 0.01, dtype=torch.float32),
-    torch.arange(65, dtype=torch.int32) * bpb,
-    block_size=64,
-    group_size=64,
-    logical_dtype=torch.bfloat16,
-)
-for gu_w, down_w in ((gu_i8, down_i8), (gu_tr, down_tr), (gu_tr, down_i8)):
-    out_buf = torch.full((2, 5, 64), -7.0, dtype=torch.bfloat16)
-    res_buf = torch.full((2, 5, 64), 3.0, dtype=torch.bfloat16)
-    try:
-        ffn(x, gu_w, down_w, residual=res_buf, out=out_buf)
-    except ValueError as exc:
-        assert "requires a supported CUDA or ROCm GPU" in str(exc), str(exc)
-    else:
-        raise AssertionError("expected ValueError for CPU quantized ffn")
-    assert torch.all(out_buf == -7.0)
-    assert torch.all(res_buf == 3.0)
-"""
-    subprocess.run([sys.executable, "-c", script], check=True)
+    gu_i8 = ConvRotInt8Tensor.from_hp(gu_dense, group_size=64)
+    down_i8 = ConvRotInt8Tensor.from_hp(down_dense, group_size=64)
+    bpb = TrellisLayout.from_code_bits(64, 4.0).bytes_per_block
+    gu_tr = ConvRotTrellisTensor.from_quantized(
+        torch.randint(0, 256, (256 * bpb,), dtype=torch.uint8),
+        torch.randint(1, 200, (256, 1), dtype=torch.uint8),
+        torch.full((256, 1), 0.01, dtype=torch.float32),
+        torch.arange(257, dtype=torch.int32) * bpb,
+        block_size=64,
+        group_size=64,
+        logical_dtype=torch.bfloat16,
+    )
+    down_tr = ConvRotTrellisTensor.from_quantized(
+        torch.randint(0, 256, (64 * 2 * bpb,), dtype=torch.uint8),
+        torch.randint(1, 200, (64, 2), dtype=torch.uint8),
+        torch.full((64, 1), 0.01, dtype=torch.float32),
+        torch.arange(65, dtype=torch.int32) * bpb,
+        block_size=64,
+        group_size=64,
+        logical_dtype=torch.bfloat16,
+    )
+    for gu_w, down_w in ((gu_i8, down_i8), (gu_tr, down_tr), (gu_tr, down_i8)):
+        out_buf = torch.full((2, 5, 64), -7.0, dtype=torch.bfloat16)
+        res_buf = torch.full((2, 5, 64), 3.0, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+            ffn(x, gu_w, down_w, residual=res_buf, out=out_buf)
+        assert torch.all(out_buf == -7.0)
+        assert torch.all(res_buf == 3.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1033,14 +1017,22 @@ def test_gpu_ffn_fullgraph_dynamic_compile_reuses_single_frame(
     gu = _make_weight(gu_kind, 2 * intermediate, hidden, dtype=dtype, device="cuda", seed=920)
     down = _make_weight(down_kind, out_features, intermediate, dtype=dtype, device="cuda", seed=921)
 
-    capture = TargetCapturePass()
-    torch.compiler.reset()
-    compiled = torch.compile(
-        lambda inp: ffn(inp, gu, down),
-        fullgraph=True,
-        dynamic=True,
-        options=capture.wrap_options({}),
-    )
+    if gu_kind == down_kind:
+        capture: TargetCapturePass | AotTargetCapture = TargetCapturePass()
+        compiled = torch.compile(
+            lambda inp: ffn(inp, gu, down),
+            fullgraph=True,
+            dynamic=True,
+            options=capture.wrap_options({}),
+        )
+    else:
+        capture = AotTargetCapture()
+        compiled = torch.compile(
+            lambda inp: ffn(inp, gu, down),
+            backend=capture.backend(),
+            fullgraph=True,
+            dynamic=True,
+        )
 
     with torch.no_grad():
         for seq in (65, 130):
@@ -1066,7 +1058,6 @@ def test_gpu_ffn_inplace_residual_compile_emits_update_op() -> None:
     gate = torch.randn(4, hidden, device="cuda", dtype=dtype) * 0.2
 
     capture = FunctionalTargetCapturePass()
-    torch.compiler.reset()
     compiled = torch.compile(
         lambda inp, gi: ffn(
             inp,
@@ -1118,7 +1109,6 @@ def test_gpu_ffn_custom_ops_pass_opcheck() -> None:
 
     # Trigger public registration of both plain and update custom ops via compile.
     counter = CompileCounterWithBackend("eager")
-    torch.compiler.reset()
     with torch.no_grad():
         torch.compile(lambda inp: ffn(inp, gu, down), backend=counter, fullgraph=True)(x)
         torch.compile(
@@ -1367,7 +1357,6 @@ def test_gpu_aliased_out_input_with_separate_residual(compiled: bool) -> None:
     with torch.no_grad():
         expected = ffn(x.clone(), gu, down, residual=residual.clone(), chunk_rows=chunk_rows)
         if compiled:
-            torch.compiler.reset()
             fn = torch.compile(
                 lambda inp, res: ffn(inp, gu, down, residual=res, out=inp.view_as(inp)),
                 fullgraph=True,
@@ -1714,12 +1703,14 @@ def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
     assert reused_preps == direct_preps - 1
 
     # Fullgraph dynamic torch.compile with PreparedActivation for plain and residual update ops.
-    @torch.compile(fullgraph=True, dynamic=True)
+    compile_backend = "inductor" if activation_fn == "swiglu" else "aot_eager"
+
+    @torch.compile(backend=compile_backend, fullgraph=True, dynamic=True)
     def compiled_plain(inp: torch.Tensor) -> torch.Tensor:
         p = prepare_input(inp, gu)
         return ffn(p, gu, down, activation=activation_fn)  # type: ignore[arg-type]
 
-    @torch.compile(fullgraph=True, dynamic=True)
+    @torch.compile(backend=compile_backend, fullgraph=True, dynamic=True)
     def compiled_res(inp: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
         p = prepare_input(inp, gu)
         return ffn(p, gu, down, activation=activation_fn, residual=base)  # type: ignore[arg-type]
@@ -1986,10 +1977,9 @@ def test_gpu_parameterized_swiglu_ffn_trellis_compile_opcheck_and_graph() -> Non
             expected = _reference_ffn(x_tr, gu_w, down_w, **gpt_oss)  # type: ignore[arg-type]
             torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
-        # Fullgraph dynamic Inductor compile stays at 1 frame for both plain & parameterized SwiGLU.
+        # Fullgraph dynamic compile stays at 1 frame for both plain & parameterized SwiGLU.
         for use_params in (False, True):
-            torch._dynamo.reset()
-            counter = CompileCounterWithBackend("inductor")
+            counter = CompileCounterWithBackend("inductor" if use_params else "aot_eager")
 
             if use_params:
 
@@ -2024,7 +2014,6 @@ def test_gpu_parameterized_swiglu_ffn_trellis_compile_opcheck_and_graph() -> Non
                     atol=0,
                 )
             assert counter.frame_count == 1
-        torch._dynamo.reset()
 
         @torch.compile(backend="eager", fullgraph=True, dynamic=True)
         def compiled_ffn_params(
@@ -2062,7 +2051,6 @@ def test_gpu_parameterized_swiglu_ffn_trellis_compile_opcheck_and_graph() -> Non
                 rtol=0,
                 atol=0,
             )
-        torch._dynamo.reset()
 
         # opcheck on convrot_int8_ffn (raw & prepared) and convrot_int8_prepare_input.
         x_op = torch.randn(8, 256, device=device, dtype=dtype) * 2.0

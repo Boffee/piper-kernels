@@ -129,7 +129,9 @@ def test_dense_amd_gfx1200_smoke_compilation():
 
 
 def _compile_llvm_ir_with_scalar_fma(scalar_fma: bool, head_dim: int = 128) -> str:
-    """Compile in a fresh process: Triton keys kernels on globals at first compile."""
+    """Compile in-process when matching the active global; isolate overrides in a subprocess."""
+    if scalar_fma is amd_compiler_workarounds.USE_SCALAR_FMA:
+        return _compile_dense_kernel(head_dim=head_dim).asm["llir"]
     tests_root = Path(__file__).resolve().parents[2]
     script = f"""
 import sys

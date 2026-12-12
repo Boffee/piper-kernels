@@ -1,9 +1,6 @@
 """Package-boundary and public-export smoke tests."""
 
 import importlib
-import subprocess
-import sys
-import textwrap
 import typing
 
 import pytest
@@ -326,38 +323,24 @@ def test_public_package_exports_and_canonical_identities() -> None:
         )
 
 
-def test_import_avoids_cuda_probes_is_torchao_free_and_rejects_cpu_compute() -> None:
-    script = """
-    import builtins
-    import importlib.util
-    import torch
-    import torch.nn.functional as F
+def test_import_avoids_cuda_probes_is_torchao_free_and_rejects_cpu_compute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify CPU quantized compute rejects cleanly without CUDA probes or mutation.
 
-    original_import = builtins.__import__
-    original_find_spec = importlib.util.find_spec
-
-    def guarded_import(name, *args, **kwargs):
-        if name == "torchao" or name.startswith("torchao."):
-            raise ModuleNotFoundError(f"{name} intentionally unavailable", name=name)
-        return original_import(name, *args, **kwargs)
-
-    def guarded_find_spec(name, *args, **kwargs):
-        if name == "torchao" or name.startswith("torchao."):
-            return None
-        return original_find_spec(name, *args, **kwargs)
-
-    builtins.__import__ = guarded_import
-    importlib.util.find_spec = guarded_find_spec
-
-    orig_cap = torch.cuda.get_device_capability
-    orig_prop = torch.cuda.get_device_properties
-    torch.cuda.get_device_capability = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
-    torch.cuda.get_device_properties = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
-
-    import piper_kernels
-    from piper_kernels.ops import prepare_input
-    from piper_kernels.weights import ConvRotInt8Tensor
-
+    Cold-process import isolation (torchao-free, lazy DTensor, zero CUDA init) is
+    verified in tests/triton/test_optional_dependencies.py.
+    """
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("probe")),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("probe")),
+    )
     weight = ConvRotInt8Tensor.from_quantized(
         torch.ones(7, 32, dtype=torch.int8),
         torch.ones(7, 1),
@@ -372,19 +355,11 @@ def test_import_avoids_cuda_probes_is_torchao_free_and_rejects_cpu_compute() -> 
         lambda: weight.add_(torch.ones(7, 32)),
         lambda: weight.addmm_(torch.ones(7, 2), torch.ones(2, 32)),
     ):
-        try:
+        with pytest.raises(ValueError, match=r"CUDA|GPU|device|CPU|supported"):
             call()
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("expected ValueError on CPU compute")
     assert torch.equal(weight.qdata, qdata_before)
     assert torch.equal(weight.scale, scale_before)
     assert hasattr(torch.ops.piper_kernels, "convrot_int8_prepare_input")
-
-    torch.cuda.get_device_capability, torch.cuda.get_device_properties = orig_cap, orig_prop
-    """
-    subprocess.run([sys.executable, "-c", textwrap.dedent(script)], check=True)
 
 
 def test_merge_attention_lse_cpu_contract() -> None:

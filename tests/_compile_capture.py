@@ -1,7 +1,31 @@
 """Inductor capture pass shared by compiler-integration tests."""
 
 import torch
+from torch._dynamo.backends.common import aot_autograd
 from torch._inductor.custom_graph_pass import CustomInferenceAwareGraphPass
+
+
+class AotTargetCapture:
+    """Record post-AOTAutograd call targets without invoking Inductor C++ codegen."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.targets: list[object] = []
+
+    def backend(self) -> object:
+        def _fw_compiler(
+            gm: torch.fx.GraphModule, _example_inputs: list[object]
+        ) -> torch.fx.GraphModule:
+            self.calls += 1
+            self.targets = [node.target for node in gm.graph.nodes if node.op == "call_function"]
+            return gm
+
+        return aot_autograd(fw_compiler=_fw_compiler)
+
+    @property
+    def target_names(self) -> list[str]:
+        """Qualified names of the recorded targets, for string matching."""
+        return [str(target) for target in self.targets]
 
 
 class TargetCapturePass(CustomInferenceAwareGraphPass):
