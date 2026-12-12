@@ -226,12 +226,51 @@ def is_power_of_2(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
 
 
+def wave_align_split_k(
+    *,
+    total_tiles: int,
+    base_ctas: int,
+    target_ctas: int,
+    max_cfg_splits: int,
+    workspace_bytes: int,
+    bytes_per_split: int,
+    desired_splits: int | None = None,
+) -> int:
+    """Clamp and wave-align Split-KV count within tile, residency, and workspace bounds."""
+    if base_ctas <= 0 or total_tiles <= 1 or base_ctas >= target_ctas:
+        return 1
+    mem_cap_splits = max(1, workspace_bytes // max(1, bytes_per_split))
+    max_splits = min(total_tiles, max_cfg_splits, mem_cap_splits)
+    raw_desired = max(1, target_ctas // base_ctas) if desired_splits is None else desired_splits
+    desired = min(max(1, max_splits), max(1, raw_desired))
+    tiles_per_split = (total_tiles + desired - 1) // desired
+    return max(1, (total_tiles + tiles_per_split - 1) // tiles_per_split)
+
+
+def validate_head_dim_rules[T](
+    rules: tuple[Rule[T], ...],
+    *,
+    stage: str,
+) -> dict[int, list[Rule[T]]]:
+    """Validate catch-all ``max_m=None`` completeness for ``d in (128, 256)`` and group by ``d``."""
+    grouped: dict[int, list[Rule[T]]] = {}
+    for d in (128, 256):
+        d_rules = [r for r in rules if r.d == d]
+        if not any(r.max_m is None for r in d_rules):
+            raise ValueError(f"{stage}.rules missing catch-all (max_m=None) rule for d={d}")
+        grouped[d] = d_rules
+    return grouped
+
+
+def validate_reduce_catchall[T](rules: tuple[ReduceRule[T], ...]) -> None:
+    """Validate that ``reduce.rules`` contains a catch-all ``max_split_k=None`` rule."""
+    if not any(r.max_split_k is None for r in rules):
+        raise ValueError("reduce.rules missing catch-all (max_split_k=None) rule")
+
+
 def validate_tail_rules(rules: tuple[Rule[TailConfig], ...], *, vendor: str) -> None:
     """Validate catch-all completeness and physical bounds for shared ``TailConfig`` rules."""
-    for d in (128, 256):
-        t_rules = [r for r in rules if r.d == d]
-        if not any(r.max_m is None for r in t_rules):
-            raise ValueError(f"tail.rules missing catch-all (max_m=None) rule for d={d}")
+    for d, t_rules in validate_head_dim_rules(rules, stage="tail").items():
         for r in t_rules:
             c = r.cfg
             if (
@@ -298,6 +337,9 @@ __all__ = [
     "match_sparse_union",
     "match_sparse_union_config",
     "match_split_k_rule",
+    "validate_head_dim_rules",
+    "validate_reduce_catchall",
     "validate_sparse_union_tuning",
     "validate_tail_rules",
+    "wave_align_split_k",
 ]

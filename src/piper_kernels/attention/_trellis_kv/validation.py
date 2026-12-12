@@ -138,64 +138,6 @@ def _validate_freeze_kv_input(
         raise ValueError(f"{name} must have shape {expected_shape}, got {tuple(tensor.shape)}")
 
 
-def _validate_freeze_common(
-    key: torch.Tensor,
-    value: torch.Tensor,
-    slot_ids: torch.Tensor,
-    *,
-    pool_field_names: tuple[str, ...],
-    pool_tensors: tuple[torch.Tensor, ...],
-    device: torch.device,
-    kv_heads: _SymInt,
-    head_dim: _SymInt,
-    tokens_per_slot: _SymInt,
-    ids_name: str,
-) -> None:
-    if not torch.is_inference_mode_enabled():
-        for pool_name, pool_tensor in zip(pool_field_names, pool_tensors, strict=True):
-            if pool_tensor.is_inference():
-                raise RuntimeError(
-                    f"Inplace update to inference tensor {pool_name} outside InferenceMode "
-                    "is not allowed."
-                )
-
-    require_tensors((("key", key), ("value", value), (ids_name, slot_ids)))
-    if key.ndim != 4:
-        raise ValueError(
-            f"key must have shape [num_new, {tokens_per_slot}, kv_heads, head_dim], "
-            f"got {tuple(key.shape)}"
-        )
-
-    num_new = key.shape[0]
-    _validate_freeze_kv_input(
-        key,
-        name="key",
-        device=device,
-        kv_heads=kv_heads,
-        head_dim=head_dim,
-        num_new=num_new,
-        tokens_per_slot=tokens_per_slot,
-    )
-    _validate_freeze_kv_input(
-        value,
-        name="value",
-        device=device,
-        kv_heads=kv_heads,
-        head_dim=head_dim,
-        num_new=num_new,
-        tokens_per_slot=tokens_per_slot,
-    )
-    if value.dtype is not key.dtype:
-        raise ValueError(f"key ({key.dtype}) and value ({value.dtype}) must share a dtype")
-    _validate_int32_1d(slot_ids, name=ids_name, device=device, length=num_new)
-
-    if not torch.compiler.is_compiling():
-        for read_name, read_tensor in (("key", key), ("value", value), (ids_name, slot_ids)):
-            for pool_name, pool_tensor in zip(pool_field_names, pool_tensors, strict=True):
-                if _input_overlaps_pool_tensor(read_tensor, pool_tensor):
-                    raise ValueError(f"{read_name} must not overlap {pool_name} in storage")
-
-
 def validate_trellis_freeze_before_mutating(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -223,23 +165,44 @@ def validate_trellis_freeze_before_mutating(
         head_dim=head_dim,
     )
     device = key_bitstreams.device
-    _validate_freeze_common(
+    pool_tensors = (key_bitstreams, key_scale, value_bitstreams, value_scale)
+    if not torch.is_inference_mode_enabled():
+        for pool_name, pool_tensor in zip(_TRELLIS_POOL_FIELD_NAMES, pool_tensors, strict=True):
+            if pool_tensor.is_inference():
+                raise RuntimeError(
+                    f"Inplace update to inference tensor {pool_name} outside InferenceMode "
+                    "is not allowed."
+                )
+
+    num_new = key.shape[0]
+    _validate_freeze_kv_input(
         key,
-        value,
-        page_ids,
-        pool_field_names=_TRELLIS_POOL_FIELD_NAMES,
-        pool_tensors=(
-            key_bitstreams,
-            key_scale,
-            value_bitstreams,
-            value_scale,
-        ),
+        name="key",
         device=device,
         kv_heads=kv_heads,
         head_dim=head_dim,
+        num_new=num_new,
         tokens_per_slot=page_tokens,
-        ids_name="page_ids",
     )
+    _validate_freeze_kv_input(
+        value,
+        name="value",
+        device=device,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        num_new=num_new,
+        tokens_per_slot=page_tokens,
+    )
+    if value.dtype is not key.dtype:
+        raise ValueError(f"key ({key.dtype}) and value ({value.dtype}) must share a dtype")
+    _validate_int32_1d(page_ids, name="page_ids", device=device, length=num_new)
+
+    if not torch.compiler.is_compiling():
+        for read_name, read_tensor in (("key", key), ("value", value), ("page_ids", page_ids)):
+            for pool_name, pool_tensor in zip(_TRELLIS_POOL_FIELD_NAMES, pool_tensors, strict=True):
+                if _input_overlaps_pool_tensor(read_tensor, pool_tensor):
+                    raise ValueError(f"{read_name} must not overlap {pool_name} in storage")
+
     _require_supported_trellis_kv_device(
         device, op_name="freeze_trellis_kv_pages_", check_target=check_target
     )
@@ -502,6 +465,7 @@ def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
     convrot_input_scale: torch.Tensor | None = None,
     *,
     check_target: bool,
+    scalars_validated: bool = False,
 ) -> tuple[_SymInt, _SymInt, float]:
     """Validate all inputs for ``trellis_attention_decode`` and return ``(k_bpw, v_bpw, scale)``."""
     require_tensor(query, name="query")
@@ -564,52 +528,54 @@ def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
         device=device,
         check_autograd=False,
     )
-    validate_convrot_prep_args(
-        convrot_group_size,
-        convrot_input_scale,
-        operator="trellis_attention_decode",
-        in_features=query.shape[2] * head_dim,
-        device=device,
-        in_features_label="q_heads * head_dim",
-    )
-
-    resolved_scale = (
-        float(query.shape[-1]) ** -0.5
-        if scale is None
-        else validate_positive_finite_float(
-            scale,
-            "trellis_attention_decode scale must be finite and positive",
+    if not scalars_validated:
+        validate_convrot_prep_args(
+            convrot_group_size,
+            convrot_input_scale,
+            operator="trellis_attention_decode",
+            in_features=query.shape[2] * head_dim,
+            device=device,
+            in_features_label="q_heads * head_dim",
         )
-    )
-    require_bool(is_causal, name="is_causal")
-    require_int(
-        active_pages_hint,
-        name="active_pages_hint",
-        minimum=0,
-        maximum=INT64_MAX,
-        allow_symint=True,
-    )
-    require_int(
-        window_left,
-        name="window_left",
-        minimum=-1,
-        maximum=INT64_MAX,
-        allow_symint=True,
-    )
-    require_int(
-        window_right,
-        name="window_right",
-        minimum=-1,
-        maximum=INT64_MAX,
-        allow_symint=True,
-    )
-    require_int(
-        query_offset_scalar,
-        name="query_offset",
-        minimum=-1,
-        maximum=INT64_MAX,
-        allow_symint=True,
-    )
+        resolved_scale = (
+            float(query.shape[-1]) ** -0.5
+            if scale is None
+            else validate_positive_finite_float(
+                scale,
+                "trellis_attention_decode scale must be finite and positive",
+            )
+        )
+        require_bool(is_causal, name="is_causal")
+        require_int(
+            active_pages_hint,
+            name="active_pages_hint",
+            minimum=0,
+            maximum=INT64_MAX,
+            allow_symint=True,
+        )
+        require_int(
+            window_left,
+            name="window_left",
+            minimum=-1,
+            maximum=INT64_MAX,
+            allow_symint=True,
+        )
+        require_int(
+            window_right,
+            name="window_right",
+            minimum=-1,
+            maximum=INT64_MAX,
+            allow_symint=True,
+        )
+        require_int(
+            query_offset_scalar,
+            name="query_offset",
+            minimum=-1,
+            maximum=INT64_MAX,
+            allow_symint=True,
+        )
+    else:
+        resolved_scale = float(query.shape[-1]) ** -0.5 if scale is None else scale
     has_scalar_offset = (
         True if isinstance(query_offset_scalar, torch.SymInt) else query_offset_scalar >= 0
     )
