@@ -214,3 +214,32 @@ def gfx1201_int8_accumulator_seed(
     if not target.is_hip_architecture("gfx1201"):
         return 0
     return int8_accumulator_seed_for_width(reduction_width, output_tiles)
+
+
+_SM_COUNT_CACHE: dict[int, int] = {}
+
+
+def device_sm_count(device: torch.device | int) -> int:
+    """Return cached multiprocessor count for a CUDA/ROCm device, or ``0`` if unavailable."""
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return 0
+        if device.index is not None:
+            device_index = int(device.index)
+        elif not torch.cuda.is_available():
+            return 0
+        else:
+            device_index = torch.cuda.current_device()
+    else:
+        device_index = int(device)
+    cached = _SM_COUNT_CACHE.get(device_index)
+    if cached is not None:
+        return cached
+    if not torch.cuda.is_available():
+        return 0
+    count = getattr(torch.cuda.get_device_properties(device_index), "multi_processor_count", None)
+    if type(count) is not int or count <= 0:
+        return 0
+    if not torch.compiler.is_compiling():
+        _SM_COUNT_CACHE[device_index] = count
+    return count

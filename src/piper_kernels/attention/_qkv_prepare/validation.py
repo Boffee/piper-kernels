@@ -8,6 +8,7 @@ from __future__ import annotations
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     check_tensor_mutability,
     reject_autograd,
@@ -19,20 +20,14 @@ from piper_kernels._validation import (
 )
 
 from .contracts import MAX_HEAD_DIM
-from .dispatch import supports_device_target
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _INDEX_DTYPES = (torch.int32, torch.int64)
 
 
-def is_fake_or_compiling(tensors: tuple[torch.Tensor, ...]) -> bool:
-    """Return whether validation is running under Dynamo compilation or FakeTensor tracing."""
-    return torch.compiler.is_compiling() or any(isinstance(t, FakeTensor) for t in tensors)
-
-
 def supports_qkv_prepare_target(device: torch.device) -> bool:
     """Return True when ``device``'s accelerator target supports ``prepare_attention_qkv``."""
-    return supports_device_target(device)
+    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
 
 
 def _require_bool(value: object, *, name: str) -> None:
@@ -449,7 +444,6 @@ def validate_prepare_attention_qkv_inputs(  # noqa: PLR0912, PLR0913, PLR0917
 
 
 __all__ = [
-    "is_fake_or_compiling",
     "supports_qkv_prepare_target",
     "validate_prepare_attention_qkv_inputs",
 ]

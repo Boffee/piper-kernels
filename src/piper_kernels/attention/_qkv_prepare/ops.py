@@ -2,25 +2,22 @@
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import Iterator
-from contextvars import ContextVar
 from typing import Literal, overload
 
 import torch
 
 from piper_kernels._triton import runtime
+from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling
 
 from .dispatch import prepare_attention_qkv_dispatch
 from .validation import (
-    is_fake_or_compiling,
     supports_qkv_prepare_target,
     validate_prepare_attention_qkv_inputs,
 )
 
 _VERIFIED_RUNTIME_DEVICES: set[int] = set()
-_VALIDATED_QKV_PREPARE: ContextVar[tuple[tuple[int, ...], tuple[float, float]] | None] = ContextVar(
-    "prepare_attention_qkv_validated_state", default=None
+_PREVALIDATED_QKV: PrevalidationSlot[tuple[float, float]] = PrevalidationSlot(
+    "prepare_attention_qkv_validated_state"
 )
 
 
@@ -36,17 +33,6 @@ def _verify_runtime_device(device: torch.device, *, target_checked: bool) -> Non
         )
     if target_checked or supports_qkv_prepare_target(device):
         _VERIFIED_RUNTIME_DEVICES.add(idx)
-
-
-@contextlib.contextmanager
-def _prevalidated(
-    tensors: tuple[torch.Tensor, ...], resolved: tuple[float, float]
-) -> Iterator[None]:
-    token = _VALIDATED_QKV_PREPARE.set((tuple(id(t) for t in tensors), resolved))
-    try:
-        yield
-    finally:
-        _VALIDATED_QKV_PREPARE.reset(token)
 
 
 def _empty_outputs(
@@ -109,12 +95,9 @@ def _prepare_attention_qkv_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op req
         )
         if t is not None
     )
-    tensor_ids = tuple(id(t) for t in non_null)
-    cached = _VALIDATED_QKV_PREPARE.get()
+    cached = _PREVALIDATED_QKV.consume(non_null)
     if cached is not None:
-        _VALIDATED_QKV_PREPARE.set(None)
-    if cached is not None and cached[0] == tensor_ids:
-        resolved_eps, resolved_offset = cached[1]
+        resolved_eps, resolved_offset = cached
         target_checked = True
     else:
         target_checked = not is_fake_or_compiling(non_null)
@@ -374,11 +357,8 @@ def prepare_attention_qkv(  # noqa: PLR0913
         paged,
         return_k,
     )
-    if torch.compiler.is_compiling():
+    with _PREVALIDATED_QKV.bind(non_null, resolved):
         q_out, k_out = _prepare_attention_qkv_op(*op_args)
-    else:
-        with _prevalidated(non_null, resolved):
-            q_out, k_out = _prepare_attention_qkv_op(*op_args)
     if query is None:
         return k_out if return_k else None
     return (q_out, k_out) if return_k else q_out

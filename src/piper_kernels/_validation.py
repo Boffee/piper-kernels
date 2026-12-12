@@ -6,13 +6,18 @@ and optional-dependency suites can import it anywhere.
 
 from __future__ import annotations
 
+import contextlib
 import decimal
 import math
 import numbers
+from collections.abc import Iterator, Sequence
+from contextvars import ContextVar
 from typing import cast
 
 import torch
+from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
+from torch.autograd import forward_ad
 
 _MAX_FINITE_FLOAT_INT = (1 << 1024) - (1 << 970) - 1
 INT64_MAX = (1 << 63) - 1
@@ -161,11 +166,67 @@ def require_int_in_range(
 
 
 def reject_autograd(*tensors: torch.Tensor | None, operator: str) -> None:
-    """Raise RuntimeError when grad mode is active and any tensor requires gradients."""
-    if torch.is_grad_enabled() and any(
+    """Raise RuntimeError when reverse-mode or forward-mode autograd tracks any tensor."""
+    has_reverse_grad = torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad for t in tensors
-    ):
-        raise RuntimeError(f"{operator} does not support autograd; wrap calls in inference_mode()")
+    )
+    has_forward_grad = any(
+        isinstance(t, torch.Tensor) and forward_ad.unpack_dual(t).tangent is not None
+        for t in tensors
+    )
+    if has_reverse_grad or has_forward_grad:
+        raise RuntimeError(
+            f"{operator} is inference-only and does not support autograd; "
+            "wrap calls in inference_mode()"
+        )
+
+
+def is_fake_or_compiling(tensors: Sequence[torch.Tensor | None]) -> bool:
+    """Return whether execution is under Dynamo compilation or FakeTensor tracing."""
+    if torch.compiler.is_compiling():
+        return True
+    non_null = [t for t in tensors if isinstance(t, torch.Tensor)]
+    return bool(non_null) and (
+        any(isinstance(t, FakeTensor) for t in non_null) or detect_fake_mode(non_null) is not None
+    )
+
+
+def _tensor_id_key(tensors: Sequence[torch.Tensor | None]) -> tuple[int, ...]:
+    return tuple(id(t) for t in tensors if t is not None)
+
+
+class PrevalidationSlot[T]:
+    """One-shot thread/task-local handoff from a public wrapper into a ``custom_op`` body."""
+
+    __slots__ = ("_var",)
+
+    def __init__(self, name: str) -> None:
+        self._var: ContextVar[tuple[tuple[int, ...], T] | None] = ContextVar(name, default=None)
+
+    @contextlib.contextmanager
+    def bind(self, tensors: Sequence[torch.Tensor | None], value: T | None) -> Iterator[None]:
+        """Bind ``value`` to ``tensors``' object IDs for one eager ``custom_op`` call."""
+        if value is None or torch.compiler.is_compiling():
+            yield
+            return
+        token = self._var.set((_tensor_id_key(tensors), value))
+        try:
+            yield
+        finally:
+            self._var.reset(token)
+
+    def matches(self, tensors: Sequence[torch.Tensor | None]) -> bool:
+        """Return whether a bound value is active for ``tensors`` without consuming it."""
+        cached = self._var.get()
+        return cached is not None and cached[0] == _tensor_id_key(tensors)
+
+    def consume(self, tensors: Sequence[torch.Tensor | None]) -> T | None:
+        """Pop any active bound value and return it when ``tensors`` match, else ``None``."""
+        cached = self._var.get()
+        if cached is None:
+            return None
+        self._var.set(None)
+        return cached[1] if cached[0] == _tensor_id_key(tensors) else None
 
 
 def require_strided(tensor: object, *, name: str, allow_neg_conj: bool = False) -> torch.Tensor:
@@ -260,7 +321,9 @@ def tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 __all__ = [
     "INT64_MAX",
+    "PrevalidationSlot",
     "check_tensor_mutability",
+    "is_fake_or_compiling",
     "reject_autograd",
     "require_int_in_range",
     "require_strided",

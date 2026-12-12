@@ -14,21 +14,39 @@ changed from the file list alone:
 src/piper_kernels/<domain>/_<feature>/
 ├── __init__.py          # Short plain-English map docstring + exports to <domain>/__init__.py
 ├── ops.py               # Thin public API, docstring, @custom_op + register_fake
-├── validation.py        # Pure-Python metadata, shape, aliasing, and mutability checks
-├── contracts.py         # Optional: vendor-neutral dataclasses & stage protocols
-├── dispatch.py          # Optional: shared host orchestration (chunking, buffers, vendor routing)
+├── validation.py        # Pure-Python metadata, shape, aliasing, and mutability checks (Triton-free)
+├── contracts.py         # Vendor-neutral dataclasses, stage vocabulary & backend protocols
+├── dispatch.py          # Shared host orchestration (chunking, buffers, vendor routing)
 ├── reference.py         # Simple, slow PyTorch math ("the answer key" for parity tests)
 ├── kernels/             # Or kernels.py if tiny: shared @triton.jit kernels, 1 file per stage
-├── _nvidia/             # Single entry point (backend.py), Triton-free tuning.py, isa.py, kernels
-├── _amd/                # Single entry point (backend.py), Triton-free tuning.py, isa.py, kernels
-└── <domain_file>.py     # Optional: genuinely specialized state (e.g., cache.py, pool.py, layout.py)
+├── _nvidia/             # Single entry point (backend.py), Triton-free tuning.py, launch.py, kernels/
+├── _amd/                # Single entry point (backend.py), Triton-free tuning.py, launch.py, kernels/
+└── _<domain_file>.py    # Optional private helper/state (e.g., _pool.py, _overlap.py, _tuning.py, _launch.py)
 ```
 
+- **Two official 4-role reference templates:**
+  - **Vendor-divergent / multi-kernel ops:**
+    [`ops/_linear/convrot/trellis`](../../src/piper_kernels/ops/_linear/convrot/trellis) (and
+    stateful pool variant
+    [`attention/_trellis_kv`](../../src/piper_kernels/attention/_trellis_kv)), with per-vendor
+    `_{nvidia,amd}/{tuning.py, tuning.json, backend.py, launch.py, kernels/}` and lazy inline
+    `from ._{nvidia,amd}.backend import BACKEND` inside `dispatch.py` so importing one vendor
+    path never loads the other vendor's Triton/Gluon kernels.
+  - **Shared-kernel ops:**
+    [`attention/_qkv_prepare`](../../src/piper_kernels/attention/_qkv_prepare) (and
+    [`ops/_conv3d/convrot/int8`](../../src/piper_kernels/ops/_conv3d/convrot/int8)), with a
+    shared `kernels.py` or `kernels/` parameterized by `tl.constexpr`, `dispatch.py` owning
+    `device_context` launches, and lightweight Triton-free
+    `_{nvidia,amd}/{tuning.py, tuning.json, backend.py}` (no vendor `launch.py` or `kernels/`).
 - **Keep files focused (enforce walls, not mega-files):** Prefer splitting multi-concern
   Python modules (around ~600 lines) and multi-stage GPU kernel files (around ~1000 lines)
   by role or stage rather than stacking unrelated code in one mega-file. `dispatch.py`,
   `backend.py`, and `tuning.py` may delegate to private helpers or subpackages inside their
-  own folder whenever a file grows large.
+  own folder whenever a file grows large. Public root modules in 4-role features are locked
+  to `__init__.py`, `ops.py`, `validation.py`, `contracts.py`, `dispatch.py`, `reference.py`,
+  and `kernels.py`; any extra feature-root helper or state file must start with `_` (and
+  retired names `_ops.py`, `*_ops.py`, `_validation.py`, `_functional.py`, `_backend.py`,
+  `_policy.py`, `_schedule.py`, `_plan.py` are banned by `tests/test_architecture.py`).
 - **Stick to canonical names:** Use `ops.py`, `validation.py`, `contracts.py`,
   `dispatch.py`, `reference.py`, `kernels/`, and `_nvidia`/`_amd` with `backend.py`,
   `tuning.py`, and `isa.py` for new and refactored features instead of inventing synonyms
@@ -56,10 +74,17 @@ Applies across inference, dispatch, compiler/fake paths, and weight wrapping (vi
 device moves included):
 
 - Validate metadata (`shape`, `dtype`, `device`, strides, flags, Python config) once at
-  the owning boundary; internal stages rely on upstream contracts.
-- Route scalar float/int finiteness checks through
-  [`_validation.py`](../../src/piper_kernels/_validation.py) so `torch.compile` keeps
-  `SymFloat`/`SymInt` symbolic (raw `math.isfinite`/`isnan`/`isinf` is blocked in `src/`).
+  the owning boundary; internal stages rely on upstream contracts. Keep `ops.py ->
+  validation.py` strictly one-way and Triton-free (`validation.py` never imports `ops.py`,
+  `dispatch.py`, `tuning.py`, `backend.py`, `launch.py`, or `kernels`).
+- Reuse shared Layer 0 front-door and validation helpers in
+  [`_validation.py`](../../src/piper_kernels/_validation.py): scalar finiteness checks so
+  `torch.compile` keeps `SymFloat`/`SymInt` symbolic (raw `math.isfinite`/`isnan`/`isinf`
+  is blocked in `src/`), `reject_autograd` (blocks both reverse-mode and forward-mode AD),
+  `is_fake_or_compiling`, and `PrevalidationSlot` (one-shot eager wrapper → `custom_op`
+  handoff without double validation). For Triton-free multiprocessor counts, use
+  `device_sm_count` from
+  [`_triton/targets.py`](../../src/piper_kernels/_triton/targets.py).
 - Numerical tensor contents (such as finite positive static scales) are caller
   preconditions: never add host readbacks (`.item()`, `.cpu()`, `bool(tensor)`),
   synchronizations, scans, validation kernels, or extra allocations on inference,

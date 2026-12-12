@@ -7,7 +7,7 @@ from typing import NamedTuple, cast
 
 import torch
 
-from piper_kernels._validation import validate_positive_finite_float
+from piper_kernels._validation import reject_autograd, validate_positive_finite_float
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8._quantization import (
     validate_activation_scale,
@@ -276,10 +276,7 @@ def validate_optional_norm(
 
 def validate_inference(tensors: Sequence[torch.Tensor | None]) -> None:
     """Reject autograd at the public boundary, before custom-op redispatch disables it."""
-    if torch.is_grad_enabled() and any(
-        tensor is not None and tensor.requires_grad for tensor in tensors
-    ):
-        raise RuntimeError("ConvRot INT8 Conv3D is inference-only and does not support autograd")
+    reject_autograd(*tensors, operator="ConvRot INT8 Conv3D")
 
 
 __all__ = [

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import torch
-
-from piper_kernels._triton.targets import AcceleratorTarget, gfx1201_int8_accumulator_seed
-
-_SM_COUNT_CACHE: dict[int, int] = {}
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    device_sm_count,
+    gfx1201_int8_accumulator_seed,
+)
 
 # Largest K avoiding signed int32 wrap on 128 x 128 worst-case int8 products.
 INT8_MAX_REDUCTION_WIDTH = (2**31 - 1) // (128 * 128)
@@ -16,31 +16,6 @@ INT8_MIN_SPLITK_WEIGHT_BYTES = 8 * 1024 * 1024
 INT8_SPLITK_MIN_K_TILES = 8
 INT8_SPLITK_MIN_TILES_PER_SPLIT = 4
 INT8_SPLITK_PARTIAL_RATIO_DIVISOR = 64
-
-
-def device_sm_count(device: torch.device | int) -> int:
-    """Return cached multiprocessor count for a CUDA/ROCm device, or ``0`` if unavailable."""
-    if isinstance(device, torch.device):
-        if device.type != "cuda":
-            return 0
-        if device.index is not None:
-            device_index = int(device.index)
-        elif not torch.cuda.is_available():
-            return 0
-        else:
-            device_index = torch.cuda.current_device()
-    else:
-        device_index = int(device)
-    cached = _SM_COUNT_CACHE.get(device_index)
-    if cached is not None:
-        return cached
-    if not torch.cuda.is_available():
-        return 0
-    count = getattr(torch.cuda.get_device_properties(device_index), "multi_processor_count", None)
-    if type(count) is not int or count <= 0:
-        return 0
-    _SM_COUNT_CACHE[device_index] = count
-    return count
 
 
 def select_split_k(

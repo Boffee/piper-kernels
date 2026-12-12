@@ -470,8 +470,6 @@ def launch_dp4a_multi_gemv(operands: MultiGemmOperands) -> None:
 __all__ = [
     "NvidiaGemmLaunch",
     "dp4a_operands_aligned",
-    "dynamic_m_int8_residual_gemm_kernel",
-    "int8_residual_gemm_kernel",
     "launch_dp4a_gemv",
     "launch_dp4a_multi_gemv",
     "launch_gluon_async_copy_gemm",

@@ -1626,6 +1626,8 @@ def test_four_role_boundary_detectors_catch_violations() -> None:
         )
         == []
     )
+    assert _launcher_all_violations('__all__ = ["int8_gemm_kernel", "launch_gemm"]\n')
+    assert _launcher_all_violations('__all__ = ["NvidiaGemmLaunch", "launch_gemm"]\n') == []
     bad_ops_src = "import triton\n@triton.jit\ndef k(): pass\nwith device_context(dev): pass\n"
     ops_issues = _four_role_ops_validation_purity_violations(
         bad_ops_src,
@@ -1636,10 +1638,23 @@ def test_four_role_boundary_detectors_catch_violations() -> None:
     assert any("@jit" in msg for msg in ops_issues)
     assert any("device_context" in msg for msg in ops_issues)
     assert any("backend" in msg for msg in ops_issues)
+    assert (
+        _four_role_ops_validation_purity_violations(
+            "import torch\n",
+            role="ops",
+            import_targets={"piper_kernels.attention._qkv_prepare.dispatch"},
+        )
+        == []
+    )
     assert _four_role_ops_validation_purity_violations(
         "import torch\n",
         role="validation",
         import_targets={"piper_kernels.ops._linear.convrot.int8.ops"},
+    )
+    assert _four_role_ops_validation_purity_violations(
+        "import torch\n",
+        role="validation",
+        import_targets={"piper_kernels.attention._qkv_prepare.dispatch"},
     )
     assert (
         _four_role_ops_validation_purity_violations(
@@ -3167,6 +3182,19 @@ def _vendor_backend_all_violations(
     return issues
 
 
+def _launcher_all_violations(source: str, filename: str = "<string>") -> list[str]:
+    """Forbid ``*_kernel`` re-exports in ``launch.__all__`` / ``_launch.__all__``."""
+    names, _ = _parse_literal_all(_parse_source_ast(source, filename))
+    if names is None:
+        return []
+    return [
+        f"unexpected kernel re-export {name!r} in __all__ "
+        "(export *Launch specs and host launcher/compiler helpers; keep @jit kernels in kernels/)"
+        for name in names
+        if name.endswith("_kernel")
+    ]
+
+
 def _vendor_kernels_export_violations(
     source: str,
     shared_jit_kernels: set[str],
@@ -3653,6 +3681,11 @@ def _vendor_seam_violations(vdir: Path, vendor: str, shared_jit_kernels: set[str
                 f"{vendor}/backend.py: {msg}"
                 for msg in _vendor_backend_all_violations(source, vendor, filename=str(core_path))
             )
+        elif core_rel == "launch.py":
+            issues.extend(
+                f"{vendor}/launch.py: {msg}"
+                for msg in _launcher_all_violations(source, filename=str(core_path))
+            )
         elif core_rel == "kernels/__init__.py":
             issues.extend(
                 f"{vendor}/kernels/__init__.py: {msg}"
@@ -3683,7 +3716,7 @@ def _four_role_ops_validation_purity_violations(
         for lineno in _device_context_lines(tree)
     )
     banned = (
-        _BANNED_OPS_VALIDATION_MODULES | {"ops", "_ops"}
+        _BANNED_OPS_VALIDATION_MODULES | {"ops", "_ops", "dispatch"}
         if role == "validation"
         else _BANNED_OPS_VALIDATION_MODULES
     )
@@ -3800,6 +3833,23 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
             for msg in _public_all_exports_violations(
                 _read_text(shared_tuning_path),
                 filename=str(shared_tuning_path),
+            )
+        )
+    shared_launch_path = feature_dir / "_launch.py"
+    if shared_launch_path.is_file():
+        shared_launch_source = _read_text(shared_launch_path)
+        issues.extend(
+            f"_launch.py: {msg}"
+            for msg in _public_all_exports_violations(
+                shared_launch_source,
+                filename=str(shared_launch_path),
+            )
+        )
+        issues.extend(
+            f"_launch.py: {msg}"
+            for msg in _launcher_all_violations(
+                shared_launch_source,
+                filename=str(shared_launch_path),
             )
         )
     issues.extend(_four_role_root_entry_violations(feature_dir))
