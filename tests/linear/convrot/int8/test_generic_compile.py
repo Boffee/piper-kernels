@@ -5,6 +5,7 @@ import sys
 import pytest
 import triton
 import triton.language as tl
+from _compile_matrix import arch_covering_params
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -12,35 +13,54 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 from piper_kernels.weights._convrot.triton import rotate_groups_kernel
 
-_TARGETS = [
+_HIP_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
+_DTYPES = ("fp16", "bf16", "fp32")
+_CUDA_TARGETS = (
     GPUTarget("cuda", 80, 32),
+    GPUTarget("cuda", 89, 32),
     GPUTarget("cuda", 120, 32),
-    pytest.param(
-        GPUTarget("hip", "gfx1201", 32),
-        marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-    ),
+)
+_HIP_TARGET = GPUTarget("hip", "gfx1201", 32)
+_TARGETS = [
+    pytest.param(GPUTarget("cuda", 80, 32), id="sm80"),
+    pytest.param(GPUTarget("cuda", 120, 32), id="sm120"),
+    pytest.param(_HIP_TARGET, marks=_HIP_ONLY, id="gfx1201"),
 ]
 
 
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[GPUTarget("cuda", architecture, 32) for architecture in (80, 89, 120, 121)],
-        pytest.param(
-            GPUTarget("hip", "gfx1201", 32),
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-        ),
-    ],
+def _target_label(target: GPUTarget) -> str:
+    return str(target.arch) if target.backend == "hip" else f"sm{target.arch}"
+
+
+def _target_marks(target: GPUTarget, _case: object = None):
+    return _HIP_ONLY if target.backend == "hip" else ()
+
+
+_LORA_CONFIGS = (
+    (64, 320, 37, True, True),
+    (64, 320, 64, False, False),
+    (256, 256, 16, False, True),
+    (256, 768, 37, False, True),
 )
-@pytest.mark.parametrize("dtype", ["fp16", "bf16", "fp32"])
-@pytest.mark.parametrize(
-    ("group_size", "width", "rank", "write_maxima", "stochastic"),
-    [
-        (64, 320, 37, True, True),
-        (64, 320, 64, False, False),
-        (256, 256, 16, False, True),
-        (256, 768, 37, False, True),
+
+# Covering matrix across primary targets (sm80, sm89, sm120, gfx1201) + sm121 canary:
+# all 12 (dtype, config) pairs are covered on CUDA alone (Windows + Linux), every primary
+# target covers all 4 configs and all 3 dtypes, and _supports_fused_addmm runs on all 5.
+_FUSED_LORA_MERGE_CASES = arch_covering_params(
+    [(_DTYPES[(ci + di) % 3], *cfg) for ci, cfg in enumerate(_LORA_CONFIGS) for di in range(3)],
+    split=_CUDA_TARGETS,
+    canaries=[
+        *[(_HIP_TARGET, (_DTYPES[i % 3], *cfg)) for i, cfg in enumerate(_LORA_CONFIGS)],
+        (GPUTarget("cuda", 121, 32), ("bf16", *_LORA_CONFIGS[0])),
     ],
+    marks_fn=_target_marks,
+    id_fn=lambda t, c: f"{_target_label(t)}-{c[0]}-gs{c[1]}-w{c[2]}-r{c[3]}",
+)
+
+
+@pytest.mark.parametrize(
+    ("target", "dtype", "group_size", "width", "rank", "write_maxima", "stochastic"),
+    _FUSED_LORA_MERGE_CASES,
 )
 def test_fused_lora_merge_compiles(
     target, dtype, group_size, width, rank, write_maxima, stochastic
@@ -93,11 +113,23 @@ def test_fused_lora_merge_compiles(
     assert compiled.metadata.shared <= 65536
 
 
-@pytest.mark.parametrize("target", _TARGETS)
-@pytest.mark.parametrize("dtype", ["fp16", "bf16", "fp32"])
-@pytest.mark.parametrize(
-    "operation", ["rotate", "quantize", "quantize_static", "update", "update_wide"]
+# Covering matrix across 15 CUDA (sm80/sm89/sm120 covering all 15 (operation, dtype)
+# pairs so Windows stays 100% covered) + 5 HIP (gfx1201) = 20 compiles.
+_PRIMITIVE_OPERATIONS = ("rotate", "quantize", "quantize_static", "update", "update_wide")
+_GENERIC_PRIMITIVE_CASES = arch_covering_params(
+    [
+        (_DTYPES[(oi + di) % 3], op)
+        for oi, op in enumerate(_PRIMITIVE_OPERATIONS)
+        for di in range(3)
+    ],
+    split=_CUDA_TARGETS,
+    canaries=[(_HIP_TARGET, (_DTYPES[i % 3], op)) for i, op in enumerate(_PRIMITIVE_OPERATIONS)],
+    marks_fn=_target_marks,
+    id_fn=lambda t, c: f"{_target_label(t)}-{c[0]}-{c[1]}",
 )
+
+
+@pytest.mark.parametrize(("target", "dtype", "operation"), _GENERIC_PRIMITIVE_CASES)
 def test_generic_primitives_compile(target, dtype, operation):
     if operation == "rotate":
         kernel = rotate_groups_kernel

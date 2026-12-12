@@ -1,0 +1,264 @@
+"""Shared Triton/Gluon kernel signatures and alignment attrs for Trellis KV compile tests."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any
+
+
+def build_sig(groups: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """Build a Triton ASTSource signature from ``(type_str, 'arg1 arg2 ...')`` pairs."""
+    return {name: ty for ty, names in groups for name in names.split()}
+
+
+def div16_attrs(indices: Iterable[int]) -> dict[tuple[int], list[list[object]]]:
+    """Build ``tt.divisibility = 16`` ASTSource pointer attributes for ``indices``."""
+    return {(idx,): [["tt.divisibility", 16]] for idx in indices}
+
+
+DECODE_SIG: dict[str, str] = build_sig(
+    (
+        ("*i8", "q_int8_ptr"),
+        ("*u32", "k_bs_ptr v_bs_ptr"),
+        ("*fp32", "q_scale_ptr k_scale_ptr v_scale_ptr out_rot_ptr lse_ptr"),
+        (
+            "*i32",
+            "page_table_ptr num_pages_ptr blk_table_ptr num_blocks_ptr "
+            "tail_len_ptr q_offsets_ptr union_mask_ptr union_cnt_ptr",
+        ),
+        (
+            "i64",
+            "k_bs_s0 k_sc_s0 v_bs_s0 v_sc_s0 pt_sb pt_sp bt_s0 bt_s1 bt_sq "
+            "nb_sb nb_sh nb_sq window_left window_right q_offset_scalar",
+        ),
+        (
+            "i32",
+            "seq_q M_pad num_pool_pages max_pages max_blocks tail_cap split_k H_eff n_union_groups",
+        ),
+    )
+)
+DECODE_ATTRS = div16_attrs(range(16))
+
+FUSED_TAIL_SIG: dict[str, str] = build_sig(
+    (
+        ("*bf16", "q_ptr tk_ptr tv_ptr"),
+        ("*i32", "tail_len_ptr tail_mask_ptr"),
+        (
+            "i64",
+            "q_sb q_sh q_ss tk_sb tk_sh tk_st tv_sb tv_sh tv_st "
+            "tm_sb tm_sh tm_sq tail_left tail_right",
+        ),
+        ("i32", "tail_cap"),
+        ("fp32", "sm_scale_log2"),
+    )
+)
+
+REDUCE_SIG: dict[str, str] = {
+    **build_sig(
+        (
+            (
+                "*fp32",
+                "out_rot_ptr lse_ptr tail_out_ptr tail_lse_ptr sinks_ptr "
+                "final_lse_ptr rot_buf_ptr grp_amax_ptr static_scale_ptr scale_ptr",
+            ),
+            ("*bf16", "final_out_ptr gate_ptr"),
+            ("*i32", "done_cnt_ptr"),
+            ("i64", "gate_sb gate_sq gate_sh gate_sd"),
+            ("i32", "sinks_stride Hq Hkv seq_q M_pad split_k M_pad_tail tail_split_k"),
+        )
+    ),
+    **FUSED_TAIL_SIG,
+}
+REDUCE_AMD_SIG: dict[str, str] = {**REDUCE_SIG, "sinks_stride": "i64"}
+CONVROT_REDUCE_SIG: dict[str, str] = {**REDUCE_SIG, "final_out_ptr": "*i8"}
+CONVROT_REDUCE_AMD_SIG: dict[str, str] = {**REDUCE_AMD_SIG, "final_out_ptr": "*i8"}
+REDUCE_ATTRS = div16_attrs(range(7))
+
+LIVE_TAIL_SIG: dict[str, str] = build_sig(
+    (
+        ("*bf16", "q_ptr tk_ptr tv_ptr"),
+        ("*i32", "tail_len_ptr tail_mask_ptr"),
+        ("*fp32", "tail_out_ptr tail_lse_ptr"),
+        (
+            "i64",
+            "q_sb q_sh q_ss tk_sb tk_sh tk_st tv_sb tv_sh tv_st "
+            "tail_left tail_right tm_sb tm_sh tm_sq",
+        ),
+        ("i32", "seq_q tail_cap M_pad_tail tail_split_k H_eff mask_words"),
+        ("fp32", "sm_scale"),
+    )
+)
+LIVE_TAIL_ATTRS = div16_attrs(range(6))
+LIVE_TAIL_SPARSE_MODES = ((False, False), (True, False), (True, True))
+
+PREP_Q_SIG: dict[str, str] = build_sig(
+    (
+        ("*bf16", "q_ptr"),
+        ("*i8", "q_int8_ptr"),
+        ("*fp32", "q_scale_ptr"),
+        ("*i32", "num_pages_ptr bt_ptr nb_ptr tail_mask_ptr done_cnt_ptr"),
+        ("i64", "q_sb q_sh q_ss q_prep_ctas bt_sb bt_sh bt_sq nb_sb nb_sq"),
+        ("i32", "Hq Hkv seq_q M_pad max_pages max_blocks tail_mask_words total_tokens"),
+        ("fp32", "sm_scale"),
+    )
+)
+PREP_Q_ATTRS = div16_attrs((0, 1, 2, 12, 13, 14, 15))
+
+STAGE1_SIG: dict[str, str] = build_sig(
+    (
+        ("*fp32", "out_rot_ptr lse_ptr mid_out_ptr mid_lse_ptr"),
+        ("i32", "Hq Hkv seq_q M_pad split_k num_chunks"),
+    )
+)
+STAGE1_ATTRS = div16_attrs(range(4))
+
+QUANT_GROUPS_SIG: dict[str, str] = build_sig(
+    (("*fp32", "rot_buf_ptr grp_amax_ptr scale_ptr"), ("*i8", "qdata_ptr"), ("i32", "Hq"))
+)
+QUANT_STRIDE64_SIG: dict[str, str] = build_sig(
+    (
+        ("*fp32", "rot_buf_ptr static_scale_ptr scale_ptr"),
+        ("*i8", "qdata_ptr"),
+        ("i32", "num_groups"),
+    )
+)
+QUANT_ATTRS = div16_attrs(range(4))
+
+UNION_SIG: dict[str, str] = build_sig(
+    (
+        ("*i32", "bt_ptr nb_ptr q_offsets_ptr out_blk_ptr out_mask_ptr out_cnt_ptr num_pages_ptr"),
+        ("i64", "bt_sb bt_sh bt_sq nb_sb nb_sq win_left win_right q_offset_scalar"),
+        ("i32", "seq_q max_blocks max_valid_blk u_cap max_pages"),
+    )
+)
+UNION_ATTRS = div16_attrs(range(6))
+
+
+def unique_tail_rule_probes(
+    rules: Sequence[Any],
+    match_rule: Callable[..., Any],
+) -> list[tuple[int, int]]:
+    """Return one ``(head_dim, m_real)`` probe per distinct ``(head_dim, TailConfig)`` rule."""
+    probes: list[tuple[int, int]] = []
+    for head_dim in (128, 256):
+        prev_max_m = 0
+        seen: set[Any] = set()
+        for rule in rules:
+            if rule.d != head_dim:
+                continue
+            if rule.max_m is None:
+                m_real = max(256, prev_max_m + 1)
+            else:
+                m_real = 8 if prev_max_m < 8 <= rule.max_m else rule.max_m
+                prev_max_m = max(prev_max_m, rule.max_m)
+            assert match_rule(rules, head_dim=head_dim, m=m_real) == rule.cfg
+            if rule.cfg not in seen:
+                seen.add(rule.cfg)
+                probes.append((head_dim, m_real))
+    return probes
+
+
+def decode_constexprs(
+    *,
+    head_dim: int,
+    block_m: int,
+    k_bpw: int,
+    v_bpw: int,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """Build Trellis decode/prefill Gluon constexprs with shared defaults."""
+    consts: dict[str, Any] = {
+        "GQA": 8,
+        "PACK_GQA": True,
+        "HAS_PAGE_TABLE": True,
+        "IS_SPARSE_BLK4": False,
+        "SPARSE_PER_HEAD": False,
+        "SPARSE_PER_QUERY": False,
+        "HAS_Q_OFFSETS": False,
+        "HAS_WIN_LEFT": False,
+        "HAS_WIN_RIGHT": False,
+        "HAS_TAIL_LEN": False,
+        "BLOCK_M": block_m,
+        "HEAD_DIM": head_dim,
+        "PAGE_TOK": 64,
+        "K_BPW": k_bpw,
+        "V_BPW": v_bpw,
+        "HAS_UNION_MASK": False,
+        "SPARSE_GROUP_Q": 1,
+        "IS_FALLBACK_M0": False,
+        "FALLBACK_M_PAD": 1,
+        "HAS_FROZEN_PAGE_CAP": False,
+    }
+    consts.update(overrides)
+    return consts
+
+
+def reduce_constexprs(
+    *,
+    backend: str,
+    head_dim: int,
+    block_s: int,
+    fused_tail: bool,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """Build ``_split_kv_reduce_unrotate_kernel`` constexprs with shared defaults."""
+    consts: dict[str, Any] = {
+        "GQA": 8,
+        "PACK_GQA": True,
+        "D": head_dim,
+        "HAS_FROZEN": True,
+        "HAS_TAIL": True,
+        "HAS_SINKS": True,
+        "BLOCK_S": block_s,
+        "FROZEN_PER_QUERY": False,
+        "M_PAD_PER_Q": 1,
+        "FROZEN_GROUP_Q": 1,
+        "FROZEN_FLAT": False,
+        "HAS_GATE": True,
+        "GATE_IS_SCALAR": False,
+        "GATE_CONTIG_D": True,
+        "CONVROT_H4_GROUPS": 0,
+        "NEEDS_STRIDE64": False,
+        "HAS_STATIC_SCALE": False,
+        "USE_LAST_CTA_QUANT": False,
+        "NUM_HEADS_PAD": 1,
+        "ACCEL_BACKEND": backend,
+        "RECIP_SCALE": backend == "hip",
+        "PDL_WAIT": False,
+        "PDL_LAUNCH_DEPENDENTS": False,
+        "PDL_MAX_GRID_X": 0,
+        "FUSED_TAIL": fused_tail,
+        "HAS_TAIL_LEFT": fused_tail,
+        "HAS_TAIL_RIGHT": fused_tail,
+        "SPARSE_TAIL": fused_tail,
+        "SPARSE_PER_HEAD": fused_tail,
+        "SPARSE_PER_QUERY": fused_tail,
+    }
+    consts.update(overrides)
+    return consts
+
+
+def make_attention_inputs(inputs_cls: Any, **overrides: Any) -> Any:
+    """Construct a Trellis ``AttentionInputs`` with compact defaults and per-test overrides."""
+    fields: dict[str, Any] = {
+        "batch": 1,
+        "seq_q": 1,
+        "q_heads": 16,
+        "kv_heads": 2,
+        "head_dim": 128,
+        "page_tokens": 64,
+        "max_pages": 0,
+        "max_blocks": 0,
+        "tail_cap": 0,
+        "has_frozen": True,
+        "has_tail": False,
+        "is_sparse": False,
+        "sparse_per_query": False,
+        "has_sparse_window": False,
+        "active_pages_hint": 0,
+        "frozen_left": -1,
+        "use_fused_convrot": False,
+        "needs_rot_buf": False,
+    }
+    fields.update(overrides)
+    return inputs_cls(**fields)

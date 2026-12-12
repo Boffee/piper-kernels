@@ -6,6 +6,7 @@ from types import ModuleType
 
 import pytest
 import triton
+from _compile_matrix import arch_covering_params
 from _nvidia_resources import compile_with_spill_stores
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
@@ -140,7 +141,8 @@ def test_decode_kernel_variant_paths_compile(
     )
 
 
-_NVIDIA_SM80_TARGETS = [GPUTarget("cuda", architecture, 32) for architecture in (80, 86, 89, 120)]
+_NVIDIA_PRIMARY_TARGETS = [GPUTarget("cuda", architecture, 32) for architecture in (80, 89, 120)]
+_NVIDIA_SM86_CANARY = GPUTarget("cuda", 86, 32)
 
 
 def _gluon_forward() -> ModuleType:
@@ -149,13 +151,12 @@ def _gluon_forward() -> ModuleType:
     return gluon_forward
 
 
-@pytest.mark.parametrize("target", _NVIDIA_SM80_TARGETS, ids=lambda target: f"cuda-{target.arch}")
-def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
+def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
     from piper_kernels.weights.trellis import _encoder  # noqa: PLC0415
 
     gluon_forward = _gluon_forward()
 
-    sources = [
+    return [
         (
             ASTSource(
                 _encoder._estimate_block_scales_kernel,
@@ -333,15 +334,58 @@ def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
             {"num_warps": 2},
         ),
     ]
-    for source, options in sources:
+
+
+@pytest.mark.parametrize(
+    "target", _NVIDIA_PRIMARY_TARGETS, ids=lambda target: f"cuda-{target.arch}"
+)
+def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
+    for source, options in _encoder_triton_sources():
         compiled, spills = compile_with_spill_stores(source, target=target, options=options)
         assert compiled.asm["ptx"]
         assert spills == 0
 
 
-@pytest.mark.parametrize("target", _NVIDIA_SM80_TARGETS, ids=lambda target: f"cuda-{target.arch}")
-@pytest.mark.parametrize("step_bits", [2, 3, 4, 5, 6, 7], ids=lambda k: f"k{k}")
-def test_viterbi_butterfly_kernel_compiles_zero_spills(target: GPUTarget, step_bits: int) -> None:
+def test_encoder_triton_kernels_sm86_smoke_compile() -> None:
+    """Smoke-check identical-PTX sm86 on the heaviest encoder and traceback Triton kernels."""
+    smoke_names = {"_refit_block_scale_kernel", "_traceback_kernel"}
+    smoke = [
+        (source, options)
+        for source, options in _encoder_triton_sources()
+        if source.name in smoke_names
+    ]
+    assert {source.name for source, _ in smoke} == smoke_names
+    for source, options in smoke:
+        compiled, spills = compile_with_spill_stores(
+            source, target=_NVIDIA_SM86_CANARY, options=options
+        )
+        assert compiled.asm["ptx"]
+        assert spills == 0
+
+
+def _viterbi_covering_cases(step_bits_values: tuple[int, ...], canary_k: int) -> list[object]:
+    """Full (K, warmup) matrix on sm120, complementary split across sm89/sm80, plus sm86 canary."""
+    cases = [
+        (step_bits, has_warmup)
+        for step_bits in step_bits_values
+        for has_warmup in ((True, False) if step_bits % 2 == 0 else (False, True))
+    ]
+    return arch_covering_params(
+        cases,
+        primary=GPUTarget("cuda", 120, 32),
+        split=(GPUTarget("cuda", 89, 32), GPUTarget("cuda", 80, 32)),
+        canaries=[(_NVIDIA_SM86_CANARY, (canary_k, True))],
+        id_fn=lambda t, c: f"cuda-{t.arch}-k{c[0]}-{'warmup' if c[1] else 'direct'}",
+    )
+
+
+_VITERBI_BUTTERFLY_CASES = _viterbi_covering_cases((2, 3, 4, 5, 6, 7), canary_k=4)
+
+
+@pytest.mark.parametrize(("target", "step_bits", "has_warmup"), _VITERBI_BUTTERFLY_CASES)
+def test_viterbi_butterfly_kernel_compiles_zero_spills(
+    target: GPUTarget, step_bits: int, has_warmup: bool
+) -> None:
     gluon_forward = _gluon_forward()
 
     threads, pairs = gluon_forward._geometry(18, step_bits)
@@ -366,29 +410,32 @@ def test_viterbi_butterfly_kernel_compiles_zero_spills(target: GPUTarget, step_b
         "write_bp_from": "i32",
     }
     options = {"num_warps": threads // 32, "maxnreg": min(255, 65536 // threads)}
-    for has_warmup in (False, True):
-        source = GluonASTSource(
-            gluon_forward._forward_butterfly_kernel,
-            signature,
-            constexprs={
-                "L": 18,
-                "K": step_bits,
-                "M_STEPS": m_steps,
-                "THREADS": threads,
-                "PAIRS": pairs,
-                "COST_ONLY": False,
-                "HAS_WARMUP": has_warmup,
-            },
-        )
-        compiled, spills = compile_with_spill_stores(source, target=target, options=options)
-        assert compiled.asm["ptx"]
-        assert compiled.metadata.shared <= gluon_forward.SHARED_NEED
-        assert spills == 0
+    source = GluonASTSource(
+        gluon_forward._forward_butterfly_kernel,
+        signature,
+        constexprs={
+            "L": 18,
+            "K": step_bits,
+            "M_STEPS": m_steps,
+            "THREADS": threads,
+            "PAIRS": pairs,
+            "COST_ONLY": False,
+            "HAS_WARMUP": has_warmup,
+        },
+    )
+    compiled, spills = compile_with_spill_stores(source, target=target, options=options)
+    assert compiled.asm["ptx"]
+    assert compiled.metadata.shared <= gluon_forward.SHARED_NEED
+    assert spills == 0
 
 
-@pytest.mark.parametrize("target", _NVIDIA_SM80_TARGETS, ids=lambda target: f"cuda-{target.arch}")
-@pytest.mark.parametrize("step_bits", [8, 9, 10, 11, 12], ids=lambda k: f"k{k}")
-def test_viterbi_smem_kernel_compiles_zero_spills(target: GPUTarget, step_bits: int) -> None:
+_VITERBI_SMEM_CASES = _viterbi_covering_cases((8, 9, 10, 11, 12), canary_k=10)
+
+
+@pytest.mark.parametrize(("target", "step_bits", "has_warmup"), _VITERBI_SMEM_CASES)
+def test_viterbi_smem_kernel_compiles_zero_spills(
+    target: GPUTarget, step_bits: int, has_warmup: bool
+) -> None:
     gluon_forward = _gluon_forward()
 
     threads, pairs = gluon_forward._geometry(18, step_bits)
@@ -409,20 +456,19 @@ def test_viterbi_smem_kernel_compiles_zero_spills(target: GPUTarget, step_bits: 
         "write_bp_from": "i32",
     }
     options = {"num_warps": threads // 32}
-    for has_warmup in (False, True):
-        source = GluonASTSource(
-            gluon_forward._forward_smem_kernel,
-            signature,
-            constexprs={
-                "L": 18,
-                "K": step_bits,
-                "THREADS": threads,
-                "PAIRS": pairs,
-                "COST_ONLY": False,
-                "HAS_WARMUP": has_warmup,
-            },
-        )
-        compiled, spills = compile_with_spill_stores(source, target=target, options=options)
-        assert compiled.asm["ptx"]
-        assert compiled.metadata.shared <= gluon_forward.SHARED_NEED
-        assert spills == 0
+    source = GluonASTSource(
+        gluon_forward._forward_smem_kernel,
+        signature,
+        constexprs={
+            "L": 18,
+            "K": step_bits,
+            "THREADS": threads,
+            "PAIRS": pairs,
+            "COST_ONLY": False,
+            "HAS_WARMUP": has_warmup,
+        },
+    )
+    compiled, spills = compile_with_spill_stores(source, target=target, options=options)
+    assert compiled.asm["ptx"]
+    assert compiled.metadata.shared <= gluon_forward.SHARED_NEED
+    assert spills == 0

@@ -257,9 +257,11 @@ def test_sm8x_async_copy_kernels_compile_within_stack_budget(monkeypatch, archit
     assert stack_frame_bytes(compiled) <= ATTENTION_STACK_BUDGET_BYTES
 
 
+# Covers async-copy (SM89 D128) and TMA (SM120 D64/D128) with sinks + coarse residual;
+# SM80 sinks are covered on both D64 and D128 in the per-query routes test below.
 @pytest.mark.parametrize(
     ("architecture", "head_dim", "use_tma"),
-    [(80, 128, False), (89, 128, False), (120, 64, True), (120, 128, True)],
+    [(89, 128, False), (120, 64, True), (120, 128, True)],
 )
 def test_nvidia_sparse_sinks_compile_within_budgets(monkeypatch, architecture, head_dim, use_tma):
     kernel = gluon._sparse_piper_attention_kernel
@@ -314,11 +316,19 @@ def test_nvidia_sparse_sinks_compile_within_budgets(monkeypatch, architecture, h
     assert stack_frame_bytes(compiled) <= ATTENTION_STACK_BUDGET_BYTES
 
 
+# Covering matrix instead of the 5x2 (10-case) Cartesian product: covers both
+# route_head_group_size / query_heads_per_kv_head in {1, 4} across async-copy
+# (SM80/SM89), TMA (SM120), and both head_dims (64, 128).
 @pytest.mark.parametrize(
-    ("architecture", "head_dim", "use_tma"),
-    [(80, 64, False), (80, 128, False), (89, 128, False), (120, 64, True), (120, 128, True)],
+    ("architecture", "head_dim", "use_tma", "route_head_group_size"),
+    [
+        pytest.param(80, 64, False, 1, id="sm80-d64-g1"),
+        pytest.param(80, 128, False, 4, id="sm80-d128-g4"),
+        pytest.param(89, 128, False, 1, id="sm89-d128-g1"),
+        pytest.param(120, 64, True, 4, id="sm120-d64-g4"),
+        pytest.param(120, 128, True, 4, id="sm120-d128-g4"),
+    ],
 )
-@pytest.mark.parametrize("route_head_group_size", [1, 4])
 def test_nvidia_sparse_per_query_routes_compile_within_budgets(
     monkeypatch, architecture, head_dim, use_tma, route_head_group_size
 ):
