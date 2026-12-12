@@ -8,8 +8,11 @@ from functools import cache
 
 import torch
 
-from piper_kernels._triton.targets import GFX1201_INT8_ACCUMULATOR_SEED, AcceleratorTarget
-from piper_kernels.ops._linear._splitk import device_sm_count
+from piper_kernels._triton.targets import (
+    GFX1201_INT8_ACCUMULATOR_SEED,
+    AcceleratorTarget,
+    device_sm_count,
+)
 from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.trellis._amd import kernels as amd_kernels
 from piper_kernels.ops._linear.convrot.trellis._amd import launch as amd_launch

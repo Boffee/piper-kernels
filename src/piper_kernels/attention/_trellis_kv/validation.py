@@ -7,14 +7,17 @@ from __future__ import annotations
 
 import torch
 
-from piper_kernels._validation import INT64_MAX, validate_positive_finite_float
+from piper_kernels._validation import (
+    INT64_MAX,
+    require_int_in_range,
+    validate_positive_finite_float,
+)
 from piper_kernels.attention._validation import validate_attention_gate
 from piper_kernels.weights._convrot._prepare import validate_convrot_prep_args
 
 from ._overlap import _input_overlaps_pool_tensor, _SymInt
 from ._pool import (
     _require_bool,
-    _require_int,
     _require_tensor,
     _require_tensors,
     _validate_trellis_pool_tensors,
@@ -31,7 +34,7 @@ _TRELLIS_POOL_FIELD_NAMES = (
 )
 
 require_bool = _require_bool
-require_int = _require_int
+require_int = require_int_in_range
 require_tensor = _require_tensor
 require_tensors = _require_tensors
 

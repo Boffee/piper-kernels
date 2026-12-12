@@ -9,8 +9,8 @@ from typing import Protocol
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear._splitk import device_sm_count, select_int8_split_k
+from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels.ops._linear._splitk import select_int8_split_k
 from piper_kernels.ops._linear.convrot.int8 import kernels as shared_kernels
 from piper_kernels.ops._linear.convrot.int8.contracts import (
     GemmOperands,

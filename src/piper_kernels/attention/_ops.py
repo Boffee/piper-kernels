@@ -20,7 +20,7 @@ from torch.nn import functional
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._residual import apply_optional_residual
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._validation import validate_positive_finite_float
+from piper_kernels._validation import tensors_may_overlap, validate_positive_finite_float
 from piper_kernels.attention._piper import _backend as _piper_backend
 from piper_kernels.attention._piper.dispatch import piper_attention
 from piper_kernels.attention._sparse_piper._contracts import (
@@ -88,23 +88,7 @@ def _dense_tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
         base_a = a._base if a._base is not None else a
         base_b = b._base if b._base is not None else b
         return base_a is base_b
-    if a.numel() == 0 or b.numel() == 0:
-        return False
-    pa = a.untyped_storage().data_ptr()
-    pb = b.untyped_storage().data_ptr()
-    if pa == 0 or pb == 0 or pa != pb:
-        return False
-    ea = a.element_size()
-    eb = b.element_size()
-    a_start = a.storage_offset() * ea
-    b_start = b.storage_offset() * eb
-    a_span = (
-        sum((size - 1) * stride for size, stride in zip(a.shape, a.stride(), strict=True)) * ea + ea
-    )
-    b_span = (
-        sum((size - 1) * stride for size, stride in zip(b.shape, b.stride(), strict=True)) * eb + eb
-    )
-    return bool(a_start < b_start + b_span and b_start < a_start + a_span)
+    return tensors_may_overlap(a, b)
 
 
 def _tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:

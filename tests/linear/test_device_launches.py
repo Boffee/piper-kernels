@@ -121,6 +121,12 @@ def test_generic_operations_keep_triton_on_noncurrent_gpu(launches, operation, m
         qdata = torch.empty_like(value, dtype=torch.int8)
         scale = torch.empty(2, 1, device=value.device)
         if operation == "prepare_input":
+            with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+                _generic.prepare_input(value, 256)
+            assert launches.calls == []
+            assert launches.current == 1
+            launches.arch = 80
+            monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (8, 0))
             _generic.prepare_input(value, 256)
         elif operation == "add_":
             int8_weight_triton.add_(qdata, scale, value, 256, 1.0, 0.5)

@@ -23,9 +23,8 @@ from piper_kernels._input_activations import (
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual.triton import apply_residual_add
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops._linear._dispatch import group_multi_projection_chunks
-from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.weights._convrot import triton as _convrot_triton
 from piper_kernels.weights._convrot.int8 import triton as _convrot_int8_triton
 

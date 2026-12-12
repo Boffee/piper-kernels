@@ -5,9 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._validation import validate_nonnegative_int
+from piper_kernels._validation import tensors_may_overlap, validate_nonnegative_int
 
 type _SymInt = int | torch.SymInt
 
@@ -76,37 +75,13 @@ def _check_no_internal_overlap(tensor: torch.Tensor, *, name: str) -> None:
         min_next_stride = stride_val * dim_size
 
 
-def _tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Conservatively test whether two concrete strided tensors share overlapping storage bytes."""
-    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
-        return False
-    if (
-        torch.compiler.is_compiling()
-        or isinstance(a, FakeTensor)
-        or isinstance(b, FakeTensor)
-        or a.device.type == "meta"
-    ):
-        return False
-    pa = a.untyped_storage().data_ptr()
-    pb = b.untyped_storage().data_ptr()
-    if pa == 0 or pb == 0 or pa != pb:
-        return False
-    ea = a.element_size()
-    eb = b.element_size()
-    a_start = a.storage_offset() * ea
-    b_start = b.storage_offset() * eb
-    a_span = sum((s - 1) * st for s, st in zip(a.shape, a.stride(), strict=True) if s > 0) * ea + ea
-    b_span = sum((s - 1) * st for s, st in zip(b.shape, b.stride(), strict=True) if s > 0) * eb + eb
-    return bool(a_start < b_start + b_span and b_start < a_start + a_span)
-
-
 def _check_disjoint_tensors(named_tensors: tuple[tuple[str, torch.Tensor | None], ...]) -> None:
     present = [(name, tensor) for name, tensor in named_tensors if tensor is not None]
     for i in range(len(present)):
         name_a, tensor_a = present[i]
         for j in range(i + 1, len(present)):
             name_b, tensor_b = present[j]
-            if _tensors_may_overlap(tensor_a, tensor_b):
+            if tensors_may_overlap(tensor_a, tensor_b):
                 raise ValueError(f"{name_a} and {name_b} must not overlap in storage")
 
 

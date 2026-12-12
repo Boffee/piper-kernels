@@ -14,6 +14,7 @@ import triton.language as tl
 from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._validation import require_int_in_range, tensors_may_overlap
 
 from ._triton import warmup_mailbox_kernels
 
@@ -77,39 +78,6 @@ def _resolve_probe_device(device: torch.device | str | int | None) -> torch.devi
     if resolved.type == "cuda" and resolved.index is None and torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
     return resolved
-
-
-def _require_int(
-    value: object,
-    *,
-    name: str,
-    minimum: int,
-    maximum: int | None = None,
-) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
-    if value < minimum:
-        raise ValueError(f"{name} must be >= {minimum}, got {value}")
-    if maximum is not None and value > maximum:
-        raise ValueError(f"{name} must be <= {maximum}, got {value}")
-    return value
-
-
-def _tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Conservatively check whether two contiguous tensors share overlapping storage."""
-    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
-        return False
-    if isinstance(a, FakeTensor) or isinstance(b, FakeTensor) or a.device.type == "meta":
-        return False
-    pa = a.untyped_storage().data_ptr()
-    pb = b.untyped_storage().data_ptr()
-    if pa == 0 or pb == 0 or pa != pb:
-        return False
-    a_start = a.storage_offset() * a.element_size()
-    b_start = b.storage_offset() * b.element_size()
-    a_end = a_start + a.numel() * a.element_size()
-    b_end = b_start + b.numel() * b.element_size()
-    return bool(a_start < b_end and b_start < a_end)
 
 
 def _validate_control_tensor(
@@ -285,7 +253,7 @@ def collective_mailbox_specs(
             per rank; larger counts add chunk-pipelining headroom.
         max_blocks: Maximum Triton thread blocks launched per collective (1 to 64).
     """
-    validated_world = _require_int(
+    validated_world = require_int_in_range(
         world_size,
         name="world_size",
         minimum=_MIN_WORLD_SIZE,
@@ -293,7 +261,7 @@ def collective_mailbox_specs(
     )
     if transport not in _SUPPORTED_TRANSPORTS:
         raise ValueError(f"transport must be one of {_SUPPORTED_TRANSPORTS}, got {transport!r}")
-    validated_slot_bytes = _require_int(
+    validated_slot_bytes = require_int_in_range(
         slot_bytes,
         name="slot_bytes",
         minimum=_MIN_SLOT_BYTES,
@@ -302,12 +270,12 @@ def collective_mailbox_specs(
         raise ValueError(
             f"slot_bytes must be a multiple of {_SLOT_BYTES_ALIGNMENT}, got {validated_slot_bytes}"
         )
-    validated_num_slots = _require_int(
+    validated_num_slots = require_int_in_range(
         num_slots,
         name="num_slots",
         minimum=_MIN_NUM_SLOTS,
     )
-    validated_max_blocks = _require_int(
+    validated_max_blocks = require_int_in_range(
         max_blocks,
         name="max_blocks",
         minimum=_MIN_MAX_BLOCKS,
@@ -400,7 +368,7 @@ class CollectiveMailbox:
             raise TypeError(
                 f"allow_unvalidated must be a bool, got {type(allow_unvalidated).__name__}"
             )
-        validated_rank = _require_int(
+        validated_rank = require_int_in_range(
             rank,
             name="rank",
             minimum=0,
@@ -442,7 +410,7 @@ class CollectiveMailbox:
             expected_shape=specs.state_shape,
             device=resolved_device,
         )
-        if _tensors_may_overlap(validated_state, validated_data_ptrs) or _tensors_may_overlap(
+        if tensors_may_overlap(validated_state, validated_data_ptrs) or tensors_may_overlap(
             validated_state, validated_flag_ptrs
         ):
             raise ValueError("state must not alias data_ptrs or flag_ptrs")
@@ -450,7 +418,7 @@ class CollectiveMailbox:
         if timeout_ns is None:
             resolved_timeout_ns = capabilities.default_timeout_ns
         else:
-            resolved_timeout_ns = _require_int(
+            resolved_timeout_ns = require_int_in_range(
                 timeout_ns, name="timeout_ns", minimum=0, maximum=_MAX_INT64
             )
 

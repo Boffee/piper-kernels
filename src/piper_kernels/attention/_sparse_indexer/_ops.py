@@ -13,6 +13,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._triton import runtime
 from piper_kernels._validation import (
+    tensors_may_overlap,
     validate_finite_float,
     validate_nonnegative_int,
     validate_positive_finite_float,
@@ -27,7 +28,6 @@ from ._cache import (
     _require_positive_int,
     _require_strided_tensor,
     _SymInt,
-    _tensors_may_overlap,
 )
 from .driver import sparse_indexer_topk_triton, update_sparse_indexer_keys_triton_
 
@@ -808,7 +808,7 @@ def update_sparse_indexer_keys_(  # noqa: C901, PLR0912, PLR0915
             ("norm_weight", norm_weight),
             ("valid_tokens", valid_tokens),
         ):
-            if in_tensor is not None and _tensors_may_overlap(in_tensor, mut_tensor):
+            if in_tensor is not None and tensors_may_overlap(in_tensor, mut_tensor):
                 raise ValueError(f"{in_name} must not overlap {mut_name} in storage")
 
     if device.type not in ("cuda", "meta"):
