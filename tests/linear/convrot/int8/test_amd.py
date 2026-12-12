@@ -24,6 +24,7 @@ from piper_kernels.ops._linear.convrot.int8 import (
 )
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
+from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8 import _update as int8_updates
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
@@ -66,7 +67,7 @@ def test_amd_selection_and_independent_auxiliary_support(monkeypatch, architectu
     ],
 )
 def test_amd_policy_rejects_unvalidated_targets(target):
-    assert not amd_backend.supports_target(target)
+    assert amd_tuning.resolve_arch_tuning(target) is None
     with pytest.raises(ValueError, match="no optimized tuning"):
         amd_backend.select_execution_plan(target, in_features=256)
 

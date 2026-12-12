@@ -415,24 +415,18 @@ _VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {
 
 _SHARED_ARCH_PREDICATE_ATTRS = frozenset(
     {
-        "accelerator_spec",
         "cuda_capability",
         "cuda_capability_at_least",
-        "cus_per_unit",
         "is_architecture",
         "is_cuda_capability",
         "is_hip_architecture",
+        "is_known_architecture",
         "is_sm12x",
-        "is_supported_amd_hip",
-        "is_supported_nvidia_cuda",
-        "is_supported_target",
         "max_shared_mem_bytes",
-        "max_threads_per_cta",
+        "resolve_tuning",
         "supports_pdl",
         "supports_tma",
         "supports_uint8_int8_mma",
-        "supports_warp_specialization",
-        "supports_wmma_iu8",
     }
 )
 # Allowed public entry points into _nvidia/ and _amd/ from outside the vendor folder.
@@ -3384,7 +3378,6 @@ def test_all_tuning_tables_satisfy_invariants() -> None:
         data_path = getattr(mod, "TUNING_DATA_PATH", None)
         arch_tunings = getattr(mod, "ARCH_TUNINGS", None)
         validator = getattr(mod, "validate_tuning", None)
-        supports_target = getattr(mod, "supports_target", None)
         resolve_arch = getattr(mod, "resolve_arch_tuning", None)
         assert isinstance(data_path, Path), f"{mod_name} must export a Path TUNING_DATA_PATH"
         assert data_path.exists(), f"{mod_name}.TUNING_DATA_PATH does not exist: {data_path}"
@@ -3393,11 +3386,11 @@ def test_all_tuning_tables_satisfy_invariants() -> None:
         )
         assert arch_tunings, f"{mod_name}.ARCH_TUNINGS must not be empty"
         assert callable(validator), f"{mod_name} must export a callable validate_tuning(arch)"
-        assert callable(supports_target), (
-            f"{mod_name} must export a callable supports_target(target)"
-        )
         assert callable(resolve_arch), (
             f"{mod_name} must export a callable resolve_arch_tuning(target)"
+        )
+        assert not hasattr(mod, "supports_target"), (
+            f"{mod_name} must not export redundant supports_target; use resolve_arch_tuning"
         )
 
         is_nvidia = "._nvidia." in mod_name
@@ -3409,9 +3402,6 @@ def test_all_tuning_tables_satisfy_invariants() -> None:
 
         other_vendor = target_cls("hip", "gfx1201") if is_nvidia else target_cls("cuda", "sm120")
         for unsupported in (*unlisted_targets, other_vendor):
-            assert not supports_target(unsupported), (
-                f"{mod_name}.supports_target({unsupported}) must return False"
-            )
             assert resolve_arch(unsupported) is None, (
                 f"{mod_name}.resolve_arch_tuning({unsupported}) must return None when unsupported"
             )
@@ -3420,9 +3410,6 @@ def test_all_tuning_tables_satisfy_invariants() -> None:
         if is_nvidia or sys.platform in supported_amd_platforms:
             for arch_name, expected_table in arch_tunings.items():
                 listed = target_cls(backend, arch_name)
-                assert supports_target(listed), (
-                    f"{mod_name}.supports_target({listed}) must return True"
-                )
                 assert resolve_arch(listed) is expected_table, (
                     f"{mod_name}.resolve_arch_tuning({listed}) must resolve exact "
                     f"ARCH_TUNINGS[{arch_name!r}]"
@@ -3787,6 +3774,10 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
             f"{required}: {msg}"
             for msg in _public_all_exports_violations(source, filename=str(req_path))
         )
+        if required == "contracts.py" and "def supports_target(" in source:
+            issues.append(
+                "contracts.py: do not define redundant supports_target on 4-role protocols"
+            )
         if required in ("ops.py", "validation.py"):
             targets = (
                 _resolve_src_import_targets(req_path)
@@ -3842,6 +3833,12 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
         vdir = feature_dir / vendor
         if vdir.exists():
             issues.extend(_vendor_seam_violations(vdir, vendor, shared_jit_kernels))
+            backend_path = vdir / "backend.py"
+            if backend_path.is_file() and "def supports_target(" in _read_text(backend_path):
+                issues.append(
+                    f"{vendor}/backend.py: do not define redundant supports_target; "
+                    "use tuning.resolve_arch_tuning"
+                )
     return issues
 
 

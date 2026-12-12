@@ -197,16 +197,9 @@ VENDOR_STAGES: frozenset[str] = frozenset({"use_pdl"})
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` is a supported NVIDIA GPU in ``ARCH_TUNINGS``."""
-    return target.is_supported_nvidia_cuda and target.architecture in ARCH_TUNINGS
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     """Resolve the per-GPU NVIDIA tuning table for ``target``, or ``None`` if unsupported."""
-    if not supports_target(target) or target.architecture is None:
-        return None
-    return ARCH_TUNINGS[target.architecture]
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 def match_gemv_config(
@@ -261,6 +254,5 @@ __all__ = [
     "gemm_max_rows",
     "match_gemv_config",
     "resolve_arch_tuning",
-    "supports_target",
     "validate_tuning",
 ]

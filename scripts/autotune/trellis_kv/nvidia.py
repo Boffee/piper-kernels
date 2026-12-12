@@ -124,7 +124,7 @@ FROZEN = register_stage(
                     "pdl": lambda t, _s: (False, True) if t.supports_pdl else (False,),
                     "ctas": Refine(
                         (4, 6, 8),
-                        coarse=lambda t, _s, _v: 6 if t.supports_warp_specialization else 4,
+                        coarse=lambda t, _s, _v: 6 if t.supports_tma else 4,
                     ),
                 },
                 derive={"tile": lambda _t, s, f: 32 if s[0] == 256 else f["warps"] * 32},
@@ -138,8 +138,8 @@ FROZEN = register_stage(
             CandidateFamily(
                 nv_tuning.NvidiaPrefillM1WSConfig,
                 when=Guard(
-                    "warp-specialized TMA prefill requires warp specialization and M >= 16",
-                    lambda t, s: t.supports_warp_specialization and s[1] >= 16,
+                    "warp-specialized TMA prefill requires TMA hardware and M >= 16",
+                    lambda t, s: t.supports_tma and s[1] >= 16,
                 ),
                 axes=_PREFILL_AXES,
                 derive=_PREFILL_DERIVE,

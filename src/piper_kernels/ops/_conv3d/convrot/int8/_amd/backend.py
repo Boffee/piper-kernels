@@ -18,7 +18,6 @@ from .tuning import (
     match_preparation_config,
     resolve_arch_tuning,
 )
-from .tuning import supports_target as _tuning_supports_target
 
 
 class AmdBackend:
@@ -28,13 +27,8 @@ class AmdBackend:
         self._arch = arch
 
     def _resolve_arch(self, target: AcceleratorTarget) -> AmdArchTuning | None:
-        if self._arch is not None:
-            return self._arch if _tuning_supports_target(target) else None
-        return resolve_arch_tuning(target)
-
-    def supports_target(self, target: AcceleratorTarget) -> bool:
-        """Return whether the AMD RDNA4 ConvRot INT8 Conv3D planner supports ``target``."""
-        return _tuning_supports_target(target)
+        resolved = resolve_arch_tuning(target)
+        return None if resolved is None else (resolved if self._arch is None else self._arch)
 
     def select_preparation_plan(
         self, target: AcceleratorTarget, *, channels: int

@@ -145,8 +145,6 @@ class ResidualOperands:
 class Int8LinearBackend(Protocol):
     """Vendor-neutral planner + launcher protocol bridged by ``LinearBackend``."""
 
-    def supports_target(self, target: AcceleratorTarget) -> bool: ...
-
     def select_execution_plan(
         self,
         target: AcceleratorTarget,

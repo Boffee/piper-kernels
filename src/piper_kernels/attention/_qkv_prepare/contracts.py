@@ -66,8 +66,6 @@ class QKVPrepareOperands:
 class QKVPrepareBackend(Protocol):
     """Vendor planner protocol resolving shape/occupancy metadata to ``QKVPreparePlan``."""
 
-    def supports_target(self, target: AcceleratorTarget) -> bool: ...
-
     def select_plan(
         self,
         target: AcceleratorTarget,

@@ -11,9 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from piper_kernels._triton.targets import (
-    GFX1201_INT8_ACCUMULATOR_SEED,
-    GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION,
     AcceleratorTarget,
+    int8_accumulator_seed_for_width,
 )
 from piper_kernels._tuning_io import load_arch_tunings
 
@@ -158,16 +157,9 @@ VENDOR_STAGES: frozenset[str] = frozenset()
 ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, AmdArchTuning)
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` is a supported Linux/Windows AMD GPU in ``ARCH_TUNINGS``."""
-    return target.is_supported_amd_hip and target.architecture in ARCH_TUNINGS
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
     """Resolve the per-GPU AMD tuning table for ``target``, or ``None`` if unsupported."""
-    if not supports_target(target) or target.architecture is None:
-        return None
-    return ARCH_TUNINGS[target.architecture]
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 def match_gemm_config(
@@ -192,23 +184,18 @@ def match_gemm_config(
 
 def accumulator_seed(arch: AmdArchTuning, in_features: int, output_tiles: int) -> int:
     """Return the ``0x155555`` zero-crossing seed for long INT8 reductions when enabled."""
-    seed = GFX1201_INT8_ACCUMULATOR_SEED
-    if (
-        arch.gemm.use_int8_accumulator_seed
-        and output_tiles >= arch.gemm.wide_k_min_tiles
-        and GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION
-        <= in_features
-        <= (2**31 - 1 - seed) // (128 * 128)
-    ):
-        return seed
-    return 0
+    if not arch.gemm.use_int8_accumulator_seed:
+        return 0
+    return int8_accumulator_seed_for_width(
+        in_features, output_tiles, min_tiles=arch.gemm.wide_k_min_tiles
+    )
 
 
 def select_multi_gemm_config(
     target: AcceleratorTarget,
 ) -> tuple[int, int, int, int, int, bool] | None:
     """Return AMD multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
-    if supports_target(target):
+    if resolve_arch_tuning(target) is not None:
         return (16, 64, 256, 4, 2, False)
     return None
 
@@ -231,7 +218,6 @@ __all__ = [
     "match_gemm_config",
     "resolve_arch_tuning",
     "select_multi_gemm_config",
-    "supports_target",
     "validate_gemm_config",
     "validate_tuning",
 ]

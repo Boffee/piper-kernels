@@ -865,7 +865,7 @@ def _validate_compile_weight_format(
 ) -> None:
     if weight_format not in _SUPPORTED_WEIGHT_FORMATS:
         raise ValueError(f"Unsupported MoE weight_format {weight_format!r}")
-    if not _policy.supports_moe_target(accel):
+    if not accel.is_supported:
         raise ValueError(
             f"MoE ({weight_format}) requires a supported NVIDIA "
             f"(SM80/SM86/SM89/SM120/SM121) or AMD (gfx1200/gfx1201) GPU, got {accel}"

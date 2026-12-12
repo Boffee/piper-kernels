@@ -356,16 +356,9 @@ ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(
 )
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` is a supported Linux/Windows AMD GPU in ``ARCH_TUNINGS``."""
-    return target.is_supported_amd_hip and target.architecture in ARCH_TUNINGS
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
     """Resolve the per-GPU AMD tuning table for ``target``, or ``None`` if unsupported."""
-    if not supports_target(target) or target.architecture is None:
-        return None
-    return ARCH_TUNINGS[target.architecture]
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 def match_gemv_max_rows(
@@ -521,6 +514,5 @@ __all__ = [
     "match_gemv_max_rows",
     "resolve_arch_tuning",
     "resolve_splitk_warps",
-    "supports_target",
     "validate_tuning",
 ]

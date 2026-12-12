@@ -163,16 +163,9 @@ ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(
 )
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` is a supported Linux/Windows AMD GPU in ``ARCH_TUNINGS``."""
-    return target.is_supported_amd_hip and target.architecture in ARCH_TUNINGS
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
     """Resolve the self-contained tuning table for a supported AMD target, or ``None``."""
-    if not supports_target(target) or target.architecture is None:
-        return None
-    return ARCH_TUNINGS[target.architecture]
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 # ---------------------------------------------------------------------------
@@ -331,6 +324,5 @@ __all__ = [
     "match_sparse_union",
     "resolve_arch_tuning",
     "select_split_k",
-    "supports_target",
     "validate_tuning",
 ]

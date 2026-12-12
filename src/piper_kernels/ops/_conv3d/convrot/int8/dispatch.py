@@ -21,7 +21,9 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from . import kernels
 from ._amd import backend as _amd_backend
+from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
 from ._nvidia import backend as _nvidia_backend
+from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
 from .contracts import (
     Conv3dOperands,
     Conv3dPlanInputs,
@@ -39,7 +41,7 @@ _AMD_VENDOR: Int8Conv3dBackend = _amd_backend.BACKEND
 
 def supports_target(target: AcceleratorTarget) -> bool:
     """Return whether ``target`` has optimized native ConvRot INT8 Conv3D tuning."""
-    return _NVIDIA_VENDOR.supports_target(target) or _AMD_VENDOR.supports_target(target)
+    return (_resolve_nvidia_tuning(target) or _resolve_amd_tuning(target)) is not None
 
 
 def require_target(input: torch.Tensor) -> AcceleratorTarget:  # noqa: A002
@@ -64,13 +66,18 @@ def select_execution_plan(
     and recompute weight-descriptor / accumulator-seed eligibility for the
     candidate's tile shape.
     """
-    for vendor in (_NVIDIA_VENDOR, _AMD_VENDOR):
-        if vendor.supports_target(target):
-            return vendor.select_execution_plan(
-                target,
-                inputs,
-                convolution_plan=convolution_plan,
-            )
+    if target.is_nvidia_cuda:
+        return _NVIDIA_VENDOR.select_execution_plan(
+            target,
+            inputs,
+            convolution_plan=convolution_plan,
+        )
+    if target.is_amd_hip:
+        return _AMD_VENDOR.select_execution_plan(
+            target,
+            inputs,
+            convolution_plan=convolution_plan,
+        )
     raise ValueError(f"ConvRot INT8 Conv3D execution has no optimized tuning for {target}")
 
 

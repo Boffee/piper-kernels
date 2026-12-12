@@ -32,11 +32,11 @@ control plane, per-accelerator compute & tuning**:
   without tangles of `if nvidia: ... else: ...` branches.
 - **Enforced vendor walls (`tests/test_architecture.py`):**
   1. **No architecture predicates in shared code:** keep `AcceleratorTarget` hardware/capability
-     predicates (`is_supported_*`, `accelerator_spec`, `supports_tma`, `supports_pdl`,
-     `supports_warp_specialization`, `supports_uint8_int8_mma`, `supports_wmma_iu8`,
-     `max_shared_mem_bytes`, `cus_per_unit`, and legacy `is_sm12x`/`is_cuda_capability`/
-     `cuda_capability*`/`is_hip_architecture`) inside `_nvidia/`, `_amd/`, and Layer 0 `_triton/`.
-     Shared `dispatch.py` does coarse vendor routing only.
+     predicates (`is_known_architecture`, `resolve_tuning`, `supports_tma`, `supports_pdl`,
+     `supports_uint8_int8_mma`, `max_shared_mem_bytes`, and legacy `is_sm12x`/
+     `is_cuda_capability`/`cuda_capability*`/`is_hip_architecture`) inside `_nvidia/`, `_amd/`,
+     and Layer 0 `_triton/`. Shared `dispatch.py` does coarse vendor routing (`is_nvidia_cuda`,
+     `is_amd_hip`, `is_supported`) only.
   2. **Single front door into `_nvidia/` and `_amd/`:** shared code may only enter a vendor
      folder through `backend.py`, `__init__.py`, or Triton-free `tuning.py` / `tuning/`
      (legacy `policy.py`)—never reaching directly into internal kernel or `isa.py` modules.
@@ -108,11 +108,11 @@ control plane, per-accelerator compute & tuning**:
       or `*Tuning` (`*ArchTuning` for the per-GPU root table loaded from `tuning.json`, where every
       GPU entry must carry `"provenance"`). Inside `_nvidia/` and `_amd/`, public classes start
       with `Nvidia*` / `Amd*`, and `tuning.py` exports `TUNING_DATA_PATH`, `ARCH_TUNINGS`,
-      `VENDOR_STAGES`, `supports_target`, `resolve_arch_tuning` (matching exact canonical
-      `ARCH_TUNINGS` keys via `target.is_supported_nvidia_cuda` / `target.is_supported_amd_hip`
-      with `"inherits"` in `tuning.json` as the sole inheritance mechanism — no Python `if/elif`
-      family wildcard fallbacks — and returning `None` whenever `not supports_target(target)`),
-      and `validate_tuning`.
+      `VENDOR_STAGES`, `resolve_arch_tuning` (a 1-liner delegating to
+      `target.resolve_tuning(ARCH_TUNINGS)` with `"inherits"` in `tuning.json` as the sole
+      inheritance mechanism — no Python `if/elif` family wildcard fallbacks and no redundant
+      `supports_target` wrapper on `tuning.py`/`backend.py`/`contracts.py`), and
+      `validate_tuning`.
     - `launch.py`: public classes match `[Nvidia|Amd]*Launch` (resolved dynamic launch specs), and
       public launcher functions omit redundant `nvidia_`/`amd_`/`_nvidia`/`_amd` prefixes/suffixes.
     - `backend.py`: exports `BACKEND`, `make_backend(arch=None)` (the **only** public top-level
@@ -168,9 +168,10 @@ control plane, per-accelerator compute & tuning**:
 
 - Select backends via `AcceleratorTarget` from `piper_kernels._triton.targets`—never raw
   `torch.cuda.get_device_capability()` alone (AMD ROCm RX 9070 XT reports CUDA `(12, 0)`).
-  Gate hardware features and physical limits on explicit capability/spec properties
-  (`supports_tma`, `supports_pdl`, `supports_warp_specialization`, `max_shared_mem_bytes`,
-  `cus_per_unit`, and chip-exact `gfx1201_int8_accumulator_seed`) rather than family wildcards.
+  Gate hardware features and physical limits on explicit capability properties
+  (`supports_tma`, `supports_pdl`, `supports_uint8_int8_mma`, `max_shared_mem_bytes`, and
+  chip-exact `gfx1201_int8_accumulator_seed` / `int8_accumulator_seed_for_width`) rather than
+  family wildcards.
 - Wrap every native Triton/Gluon launch and `TensorDescriptor` call in `device_context`
   (enforced by `tests/test_architecture.py`).
 - Fail fast with `ValueError` on unsupported GPUs before mutating caller storage.

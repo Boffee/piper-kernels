@@ -125,17 +125,16 @@ def test_execution_plan_rejects_invalid_launch_choices(
 def test_trellis_kv_nvidia_target_support() -> None:
     for arch in ("sm80", "sm86", "sm89", "sm120", "sm121"):
         target = AcceleratorTarget("cuda", arch)
-        assert _trellis_kv_nv_tuning.supports_target(target)
         assert _trellis_kv_nv_tuning.resolve_arch_tuning(target) is not None
     for target in (
         AcceleratorTarget("cuda", "sm75"),
+        AcceleratorTarget("cuda", "sm87"),
         AcceleratorTarget("cuda", "sm90"),
         AcceleratorTarget("cuda", "sm100"),
         AcceleratorTarget("cpu", "cpu"),
         AcceleratorTarget("hip", "gfx1201"),
         AcceleratorTarget("hip", "gfx942"),
     ):
-        assert not _trellis_kv_nv_tuning.supports_target(target)
         assert _trellis_kv_nv_tuning.resolve_arch_tuning(target) is None
 
 
@@ -354,7 +353,6 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
 def test_trellis_kv_amd_target_support() -> None:
     for arch in ("gfx1200", "gfx1201"):
         target = AcceleratorTarget("hip", arch)
-        assert _trellis_kv_amd_tuning.supports_target(target)
         assert _trellis_kv_amd_tuning.resolve_arch_tuning(target) is not None
     for target in (
         AcceleratorTarget("hip", "gfx1100"),
@@ -362,7 +360,6 @@ def test_trellis_kv_amd_target_support() -> None:
         AcceleratorTarget("cuda", "sm120"),
         AcceleratorTarget("cpu", "cpu"),
     ):
-        assert not _trellis_kv_amd_tuning.supports_target(target)
         assert _trellis_kv_amd_tuning.resolve_arch_tuning(target) is None
 
 
@@ -577,7 +574,7 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
 
     with pytest.raises(ValueError, match="requires PDL"):
         _trellis_kv_nv_tuning.validate_tuning(replace(sm86, pdl_epilogue=True), arch="sm86")
-    with pytest.raises(ValueError, match=r"requires (PDL|warp specialization)"):
+    with pytest.raises(ValueError, match=r"requires (PDL|TMA)"):
         _trellis_kv_nv_tuning.validate_tuning(
             replace(sm86, frozen=sm120.frozen),
             arch="sm86",

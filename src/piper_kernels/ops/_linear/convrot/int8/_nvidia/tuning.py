@@ -214,16 +214,9 @@ VENDOR_STAGES: frozenset[str] = frozenset({"gemv"})
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` is a supported NVIDIA GPU in ``ARCH_TUNINGS``."""
-    return target.is_supported_nvidia_cuda and target.architecture in ARCH_TUNINGS
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     """Resolve the per-GPU NVIDIA tuning table for ``target``, or ``None`` if unsupported."""
-    if not supports_target(target) or target.architecture is None:
-        return None
-    return ARCH_TUNINGS[target.architecture]
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 def match_gemm_config(
@@ -247,7 +240,7 @@ def select_multi_gemm_config(
     target: AcceleratorTarget,
 ) -> tuple[int, int, int, int, int, bool] | None:
     """Return NVIDIA multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
-    if not supports_target(target):
+    if resolve_arch_tuning(target) is None:
         return None
     if target.is_sm12x:
         return (32, 64, 128, 8, 4, False)
@@ -281,7 +274,6 @@ __all__ = [
     "match_gemm_config",
     "resolve_arch_tuning",
     "select_multi_gemm_config",
-    "supports_target",
     "validate_gemm_config",
     "validate_tuning",
 ]

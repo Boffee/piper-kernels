@@ -1,4 +1,4 @@
-"""Tests for explicit accelerator specs and hardware capability predicates."""
+"""Tests for explicit accelerator targets, capabilities, and seed helpers."""
 
 import sys
 from types import SimpleNamespace
@@ -7,7 +7,6 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import (
-    ACCELERATOR_SPECS,
     GFX1201_INT8_ACCUMULATOR_SEED,
     GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION,
     GFX1201_MIN_FULL_GRID_TILES,
@@ -15,6 +14,7 @@ from piper_kernels._triton.targets import (
     SUPPORTED_NVIDIA_ARCHITECTURES,
     AcceleratorTarget,
     gfx1201_int8_accumulator_seed,
+    int8_accumulator_seed_for_width,
 )
 
 
@@ -23,21 +23,16 @@ def test_cpu_supports_no_accelerator_features() -> None:
     target = AcceleratorTarget.from_device(device)
 
     assert target == AcceleratorTarget(backend="cpu")
-    assert target.accelerator_spec is None
     assert not target.is_nvidia_cuda
     assert not target.is_amd_hip
-    assert not target.is_supported_nvidia_cuda
-    assert not target.is_supported_amd_hip
-    assert not target.is_supported_target
+    assert not target.is_known_architecture
+    assert not target.is_supported
     assert not target.is_sm12x
     assert not target.supports_tma
     assert not target.supports_pdl
-    assert not target.supports_warp_specialization
     assert not target.supports_uint8_int8_mma
-    assert not target.supports_wmma_iu8
     assert target.max_shared_mem_bytes is None
-    assert target.max_threads_per_cta is None
-    assert target.cus_per_unit is None
+    assert target.resolve_tuning({"cpu": 1}) is None
 
 
 @pytest.mark.parametrize(
@@ -56,7 +51,7 @@ def test_cpu_supports_no_accelerator_features() -> None:
         ((12, 2), False, False, None),
     ],
 )
-def test_nvidia_explicit_accelerator_specs(
+def test_nvidia_explicit_accelerator_capabilities(
     monkeypatch: pytest.MonkeyPatch,
     capability: tuple[int, int],
     supported: bool,
@@ -68,71 +63,57 @@ def test_nvidia_explicit_accelerator_specs(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: capability)
 
     target = AcceleratorTarget.from_device(device)
+    arch = f"sm{capability[0]}{capability[1]}"
 
-    assert target == AcceleratorTarget(
-        backend="cuda",
-        architecture=f"sm{capability[0]}{capability[1]}",
-    )
+    assert target == AcceleratorTarget(backend="cuda", architecture=arch)
     assert target.cuda_capability == capability
     assert target.is_nvidia_cuda
     assert not target.is_amd_hip
-    assert target.is_supported_nvidia_cuda is supported
-    assert target.is_supported_target is supported
-    assert (target.accelerator_spec is not None) is supported
+    assert target.is_known_architecture is supported
+    assert target.is_supported is supported
     assert target.supports_uint8_int8_mma is supported
     assert target.supports_tma is tma_pdl
     assert target.supports_pdl is tma_pdl
-    assert target.supports_warp_specialization is tma_pdl
-    assert not target.supports_wmma_iu8
     assert target.max_shared_mem_bytes == smem_bytes
-    assert target.max_threads_per_cta == (1024 if supported else None)
-    assert target.cus_per_unit == (1 if supported else None)
-
-
-def test_supported_architecture_tables_match_specs() -> None:
-    expected_keys = {
-        *(("cuda", arch) for arch in SUPPORTED_NVIDIA_ARCHITECTURES),
-        *(("hip", arch) for arch in SUPPORTED_AMD_ARCHITECTURES),
-    }
-    assert SUPPORTED_NVIDIA_ARCHITECTURES == ("sm80", "sm86", "sm89", "sm120", "sm121")
-    assert SUPPORTED_AMD_ARCHITECTURES == ("gfx1200", "gfx1201")
-    assert set(ACCELERATOR_SPECS) == expected_keys
-    for (backend, arch), spec in ACCELERATOR_SPECS.items():
-        assert spec.backend == backend
-        assert spec.architecture == arch
+    table = {name: name for name in SUPPORTED_NVIDIA_ARCHITECTURES}
+    assert target.resolve_tuning(table) == (arch if supported else None)
 
 
 @pytest.mark.parametrize("platform", ["linux", "win32", "darwin"])
-def test_amd_platform_and_spec_matching(
+def test_amd_platform_and_tuning_resolution(
     monkeypatch: pytest.MonkeyPatch,
     platform: str,
 ) -> None:
     monkeypatch.setattr(sys, "platform", platform)
     expected_supported = platform in ("linux", "win32")
+    amd_table = {name: name for name in SUPPORTED_AMD_ARCHITECTURES}
+    nv_table = {name: name for name in SUPPORTED_NVIDIA_ARCHITECTURES}
 
     for unsupported_hip in ("gfx90a", "gfx942", "gfx1100", "gfx1151", "gfx1250"):
         target = AcceleratorTarget(backend="hip", architecture=unsupported_hip)
-        assert target.accelerator_spec is None
-        assert not target.is_supported_amd_hip
-        assert not target.is_supported_target
-        assert not target.supports_wmma_iu8
+        assert not target.is_known_architecture
+        assert not target.is_supported
         assert target.max_shared_mem_bytes is None
-        assert target.cus_per_unit is None
+        assert target.resolve_tuning(amd_table) is None
 
     for supported_hip in SUPPORTED_AMD_ARCHITECTURES:
         target = AcceleratorTarget(backend="hip", architecture=supported_hip)
-        assert target.accelerator_spec is not None
-        assert target.is_supported_amd_hip is expected_supported
-        assert target.is_supported_target is expected_supported
-        assert not target.is_supported_nvidia_cuda
-        assert target.supports_wmma_iu8
+        assert target.is_known_architecture
+        assert target.is_supported is expected_supported
         assert not target.supports_tma
         assert not target.supports_pdl
-        assert not target.supports_warp_specialization
         assert not target.supports_uint8_int8_mma
         assert target.max_shared_mem_bytes == 65_536
-        assert target.max_threads_per_cta == 1024
-        assert target.cus_per_unit == 2
+        assert target.resolve_tuning(amd_table) == (supported_hip if expected_supported else None)
+        assert target.resolve_tuning(nv_table) is None
+
+    # Cross-vendor spoofed architectures must never resolve or report known.
+    assert not AcceleratorTarget(backend="hip", architecture="sm120").is_known_architecture
+    assert AcceleratorTarget(backend="hip", architecture="sm120").resolve_tuning(nv_table) is None
+    assert not AcceleratorTarget(backend="cuda", architecture="gfx1201").is_known_architecture
+    assert (
+        AcceleratorTarget(backend="cuda", architecture="gfx1201").resolve_tuning(amd_table) is None
+    )
 
 
 def test_cuda_capability_matching_distinguishes_family_and_exact_target() -> None:
@@ -151,7 +132,6 @@ def test_cuda_capability_matching_distinguishes_family_and_exact_target() -> Non
     assert target.supports_uint8_int8_mma
     assert target.supports_tma
     assert target.supports_pdl
-    assert target.supports_warp_specialization
     assert not AcceleratorTarget(backend="hip").is_cuda_capability(12)
     assert not AcceleratorTarget(backend="hip").cuda_capability_at_least(7, 5)
     for arch, sm12x_expected, supported_expected in (
@@ -168,7 +148,7 @@ def test_cuda_capability_matching_distinguishes_family_and_exact_target() -> Non
     ):
         cuda_target = AcceleratorTarget(backend="cuda", architecture=arch)
         assert cuda_target.is_sm12x is sm12x_expected
-        assert cuda_target.is_supported_nvidia_cuda is supported_expected
+        assert cuda_target.is_supported is supported_expected
 
 
 def test_compiler_target_normalizes_architecture_identity() -> None:
@@ -217,7 +197,6 @@ def test_rocm_preserves_normalized_architecture_without_nvidia_features(
     assert not target.is_sm12x
     assert target.cuda_capability is None
     assert not target.supports_uint8_int8_mma
-    assert target.supports_wmma_iu8
 
 
 def test_gfx1201_int8_accumulator_seed_thresholds() -> None:
@@ -226,6 +205,18 @@ def test_gfx1201_int8_accumulator_seed_thresholds() -> None:
     sm120 = AcceleratorTarget(backend="cuda", architecture="sm120")
     max_safe_k = (2**31 - 1 - GFX1201_INT8_ACCUMULATOR_SEED) // (128 * 128)
 
+    assert (
+        int8_accumulator_seed_for_width(
+            GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION, 32, min_tiles=32
+        )
+        == GFX1201_INT8_ACCUMULATOR_SEED
+    )
+    assert (
+        int8_accumulator_seed_for_width(
+            GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION, 31, min_tiles=32
+        )
+        == 0
+    )
     assert (
         gfx1201_int8_accumulator_seed(
             gfx1201, GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION, GFX1201_MIN_FULL_GRID_TILES

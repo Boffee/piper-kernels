@@ -209,16 +209,9 @@ ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(
 )
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` is a supported NVIDIA GPU in ``ARCH_TUNINGS``."""
-    return target.is_supported_nvidia_cuda and target.architecture in ARCH_TUNINGS
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     """Resolve the self-contained tuning table for a supported NVIDIA target, or ``None``."""
-    if not supports_target(target) or target.architecture is None:
-        return None
-    return ARCH_TUNINGS[target.architecture]
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 # ---------------------------------------------------------------------------
@@ -366,10 +359,8 @@ def _validate_nvidia_frozen_cfg(
         if target is not None and not target.supports_pdl and cfg.pdl:
             raise ValueError(f"NvidiaDecodeM0Config.pdl requires PDL support, invalid for {arch}")
     elif isinstance(cfg, NvidiaPrefillM1WSConfig):
-        if target is not None and not target.supports_warp_specialization:
-            raise ValueError(
-                f"NvidiaPrefillM1WSConfig requires warp specialization, invalid for {arch}"
-            )
+        if target is not None and not target.supports_tma:
+            raise ValueError(f"NvidiaPrefillM1WSConfig requires TMA, invalid for {arch}")
         expected_warps = 4 if (d == 128 and cfg.bm == 64) else 8
         if cfg.bm not in (64, 128) or cfg.warps != expected_warps or cfg.tile != 64:
             raise ValueError(f"Invalid NVIDIA NvidiaPrefillM1WSConfig for d={d}: {cfg}")
@@ -473,6 +464,5 @@ __all__ = [
     "resolve_arch_tuning",
     "select_split_k",
     "smem_bytes_for_1pair_bp",
-    "supports_target",
     "validate_tuning",
 ]

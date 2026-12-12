@@ -5,11 +5,7 @@ from __future__ import annotations
 from functools import partial
 
 from piper_kernels._triton._amd_gluon_wave32 import dodge_rdna4_wave_cliff
-from piper_kernels._triton.targets import (
-    GFX1201_INT8_ACCUMULATOR_SEED,
-    GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION,
-    GFX1201_MIN_FULL_GRID_TILES,
-)
+from piper_kernels._triton.targets import int8_accumulator_seed_for_width
 from piper_kernels.ops._linear._splitk import INT8_MIN_SPLITK_WEIGHT_BYTES, select_split_k
 from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_bytes_bounds
 
@@ -355,12 +351,7 @@ def _select_gemm_launch(
             if split_k <= 1
             else min(inp.in_features, blks_per_split * inp.block_size)
         )
-        max_reduction = (2**31 - 1 - GFX1201_INT8_ACCUMULATOR_SEED) // (128 * 128)
-        if (
-            output_tiles * split_k >= GFX1201_MIN_FULL_GRID_TILES
-            and GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION <= split_reduction <= max_reduction
-        ):
-            accumulator_seed = GFX1201_INT8_ACCUMULATOR_SEED
+        accumulator_seed = int8_accumulator_seed_for_width(split_reduction, output_tiles * split_k)
 
     return AmdGemmLaunch(
         block_m=tile.block_m,

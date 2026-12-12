@@ -6,7 +6,6 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Literal
 
 import torch
 
@@ -21,87 +20,16 @@ GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION = 4096
 # Two output workgroups per WGP on 32-WGP gfx1201.
 GFX1201_MIN_FULL_GRID_TILES = 64
 
-
-@dataclass(frozen=True, slots=True)
-class AcceleratorSpec:
-    """Immutable hardware capabilities and physical limits for one supported GPU architecture."""
-
-    backend: Literal["cuda", "hip"]
-    architecture: str
-    max_shared_mem_bytes: int
-    max_threads_per_cta: int
-    cus_per_unit: int
-    supports_tma: bool = False
-    supports_pdl: bool = False
-    supports_warp_specialization: bool = False
-    supports_uint8_int8_mma: bool = False
-    supports_wmma_iu8: bool = False
-
-
-ACCELERATOR_SPECS: Mapping[tuple[str, str], AcceleratorSpec] = MappingProxyType(
+_BLACKWELL_ARCHITECTURES = frozenset({"sm120", "sm121"})
+_MAX_SHARED_MEM_BYTES: Mapping[str, int] = MappingProxyType(
     {
-        ("cuda", "sm80"): AcceleratorSpec(
-            backend="cuda",
-            architecture="sm80",
-            max_shared_mem_bytes=163_840,
-            max_threads_per_cta=1024,
-            cus_per_unit=1,
-            supports_uint8_int8_mma=True,
-        ),
-        ("cuda", "sm86"): AcceleratorSpec(
-            backend="cuda",
-            architecture="sm86",
-            max_shared_mem_bytes=98_304,
-            max_threads_per_cta=1024,
-            cus_per_unit=1,
-            supports_uint8_int8_mma=True,
-        ),
-        ("cuda", "sm89"): AcceleratorSpec(
-            backend="cuda",
-            architecture="sm89",
-            max_shared_mem_bytes=98_304,
-            max_threads_per_cta=1024,
-            cus_per_unit=1,
-            supports_uint8_int8_mma=True,
-        ),
-        ("cuda", "sm120"): AcceleratorSpec(
-            backend="cuda",
-            architecture="sm120",
-            max_shared_mem_bytes=98_304,
-            max_threads_per_cta=1024,
-            cus_per_unit=1,
-            supports_tma=True,
-            supports_pdl=True,
-            supports_warp_specialization=True,
-            supports_uint8_int8_mma=True,
-        ),
-        ("cuda", "sm121"): AcceleratorSpec(
-            backend="cuda",
-            architecture="sm121",
-            max_shared_mem_bytes=98_304,
-            max_threads_per_cta=1024,
-            cus_per_unit=1,
-            supports_tma=True,
-            supports_pdl=True,
-            supports_warp_specialization=True,
-            supports_uint8_int8_mma=True,
-        ),
-        ("hip", "gfx1200"): AcceleratorSpec(
-            backend="hip",
-            architecture="gfx1200",
-            max_shared_mem_bytes=65_536,
-            max_threads_per_cta=1024,
-            cus_per_unit=2,
-            supports_wmma_iu8=True,
-        ),
-        ("hip", "gfx1201"): AcceleratorSpec(
-            backend="hip",
-            architecture="gfx1201",
-            max_shared_mem_bytes=65_536,
-            max_threads_per_cta=1024,
-            cus_per_unit=2,
-            supports_wmma_iu8=True,
-        ),
+        "sm80": 163_840,
+        "sm86": 98_304,
+        "sm89": 98_304,
+        "sm120": 98_304,
+        "sm121": 98_304,
+        "gfx1200": 65_536,
+        "gfx1201": 65_536,
     }
 )
 
@@ -168,81 +96,51 @@ class AcceleratorTarget:
         return self.backend == "hip"
 
     @property
-    def accelerator_spec(self) -> AcceleratorSpec | None:
-        """Return the immutable hardware spec for this target, or ``None`` if unsupported."""
-        if self.architecture is None:
-            return None
-        return ACCELERATOR_SPECS.get((self.backend, self.architecture))
+    def is_known_architecture(self) -> bool:
+        """Return whether ``(backend, architecture)`` is a canonical target GPU (OS-independent)."""
+        if self.backend == "cuda":
+            return self.architecture in SUPPORTED_NVIDIA_ARCHITECTURES
+        if self.backend == "hip":
+            return self.architecture in SUPPORTED_AMD_ARCHITECTURES
+        return False
 
     @property
-    def is_supported_nvidia_cuda(self) -> bool:
-        """Return whether this target is an explicitly supported NVIDIA CUDA architecture."""
-        return self.is_nvidia_cuda and self.architecture in SUPPORTED_NVIDIA_ARCHITECTURES
-
-    @property
-    def is_supported_amd_hip(self) -> bool:
-        """Return whether this target is an explicitly supported AMD HIP architecture on this OS."""
-        return (
-            sys.platform in SUPPORTED_AMD_PLATFORMS
-            and self.is_amd_hip
-            and self.architecture in SUPPORTED_AMD_ARCHITECTURES
+    def is_supported(self) -> bool:
+        """Return whether this target is a supported GPU on the current host OS."""
+        return self.is_known_architecture and (
+            self.backend != "hip" or sys.platform in SUPPORTED_AMD_PLATFORMS
         )
 
-    @property
-    def is_supported_target(self) -> bool:
-        """Return whether this target is an explicitly supported NVIDIA or AMD accelerator."""
-        return self.is_supported_nvidia_cuda or self.is_supported_amd_hip
+    def resolve_tuning[T](self, tunings: Mapping[str, T]) -> T | None:
+        """Return ``tunings[architecture]`` when this target is supported, else ``None``."""
+        if not self.is_supported or self.architecture is None:
+            return None
+        return tunings.get(self.architecture)
 
     @property
     def supports_tma(self) -> bool:
         """Return whether this target supports NVIDIA Tensor Memory Accelerator (TMA)."""
-        spec = self.accelerator_spec
-        return spec is not None and spec.supports_tma
+        return self.backend == "cuda" and self.architecture in _BLACKWELL_ARCHITECTURES
 
     @property
     def supports_pdl(self) -> bool:
         """Return whether this target supports Programmatic Dependent Launch (PDL)."""
-        spec = self.accelerator_spec
-        return spec is not None and spec.supports_pdl
-
-    @property
-    def supports_warp_specialization(self) -> bool:
-        """Return whether this target supports dynamic register warp specialization."""
-        spec = self.accelerator_spec
-        return spec is not None and spec.supports_warp_specialization
+        return self.backend == "cuda" and self.architecture in _BLACKWELL_ARCHITECTURES
 
     @property
     def supports_uint8_int8_mma(self) -> bool:
         """Return whether Piper Attention's NVIDIA UINT8-by-INT8 MMAv2 lowering is supported."""
-        spec = self.accelerator_spec
-        return spec is not None and spec.supports_uint8_int8_mma
-
-    @property
-    def supports_wmma_iu8(self) -> bool:
-        """Return whether this target supports AMD wave32 INT8/UINT8 WMMA instructions."""
-        spec = self.accelerator_spec
-        return spec is not None and spec.supports_wmma_iu8
+        return self.backend == "cuda" and self.architecture in SUPPORTED_NVIDIA_ARCHITECTURES
 
     @property
     def max_shared_mem_bytes(self) -> int | None:
         """Return the usable per-CTA dynamic shared memory / LDS budget in bytes, or ``None``."""
-        spec = self.accelerator_spec
-        return None if spec is None else spec.max_shared_mem_bytes
-
-    @property
-    def max_threads_per_cta(self) -> int | None:
-        """Return the maximum thread count per CTA / workgroup, or ``None`` if unsupported."""
-        spec = self.accelerator_spec
-        return None if spec is None else spec.max_threads_per_cta
-
-    @property
-    def cus_per_unit(self) -> int | None:
-        """Return compute units per reported multiprocessor (1 SM on CUDA, 2 CUs/WGP on HIP)."""
-        spec = self.accelerator_spec
-        return None if spec is None else spec.cus_per_unit
+        if not self.is_known_architecture or self.architecture is None:
+            return None
+        return _MAX_SHARED_MEM_BYTES[self.architecture]
 
     # Legacy family/capability helpers retained temporarily for unmigrated Waves 2-3 callers;
-    # delete in Wave 4 once all features use explicit AcceleratorSpec/ARCH_TUNINGS lookups.
+    # delete in Wave 4 once all features use explicit target capabilities and ARCH_TUNINGS lookups.
 
     def is_architecture(self, *architectures: str) -> bool:
         """Match one of the exact canonical architecture names."""
@@ -284,6 +182,24 @@ class AcceleratorTarget:
         return self.is_cuda_capability(12)
 
 
+def int8_accumulator_seed_for_width(
+    reduction_width: int,
+    output_tiles: int,
+    *,
+    min_tiles: int = GFX1201_MIN_FULL_GRID_TILES,
+) -> int:
+    """Return ``0x155555`` when ``(reduction_width, output_tiles)`` fits the safe seed window."""
+    seed = GFX1201_INT8_ACCUMULATOR_SEED
+    if (
+        output_tiles >= min_tiles
+        and GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION
+        <= reduction_width
+        <= (2**31 - 1 - seed) // (128 * 128)
+    ):
+        return seed
+    return 0
+
+
 def gfx1201_int8_accumulator_seed(
     target: AcceleratorTarget, reduction_width: int, output_tiles: int
 ) -> int:
@@ -295,13 +211,6 @@ def gfx1201_int8_accumulator_seed(
     RX 9070 XT. Kernels subtract the seed in INT32 before scaling; each INT8 product
     contributes at most ``128 * 128``, bounding the overflow-safe reduction width.
     """
-    seed = GFX1201_INT8_ACCUMULATOR_SEED
-    if (
-        target.is_hip_architecture("gfx1201")
-        and output_tiles >= GFX1201_MIN_FULL_GRID_TILES
-        and GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION
-        <= reduction_width
-        <= (2**31 - 1 - seed) // (128 * 128)
-    ):
-        return seed
-    return 0
+    if not target.is_hip_architecture("gfx1201"):
+        return 0
+    return int8_accumulator_seed_for_width(reduction_width, output_tiles)

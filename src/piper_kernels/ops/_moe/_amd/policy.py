@@ -42,11 +42,6 @@ BATCHED_GENERAL_WARPS = 4
 _GFX1201_COOP_GRID_PAD_CTAS = 4
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` is an explicitly supported AMD GPU for MoE kernels."""
-    return target.is_supported_amd_hip
-
-
 def _use_rdna4_moe_unbatched(
     *,
     batched: bool,
@@ -487,7 +482,6 @@ __all__ = [
     "select_rdna4_int8_decode_plan",
     "select_trellis_int8_decode_plan",
     "select_trellis_int8_gemv_schedule",
-    "supports_target",
     "use_trellis_down_fused_coop",
     "use_trellis_up_swiglu",
 ]

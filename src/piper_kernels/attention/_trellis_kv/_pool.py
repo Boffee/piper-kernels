@@ -105,7 +105,7 @@ def supports_amd_trellis_kv(device: torch.device) -> bool:
         return False
     if not runtime.supports_device(device):
         return False
-    return _amd_tuning.supports_target(AcceleratorTarget.from_device(device))
+    return _amd_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(device)) is not None
 
 
 def supports_nvidia_trellis_kv(device: torch.device) -> bool:
@@ -114,7 +114,7 @@ def supports_nvidia_trellis_kv(device: torch.device) -> bool:
         return False
     if not runtime.supports_device(device):
         return False
-    return _nvidia_tuning.supports_target(AcceleratorTarget.from_device(device))
+    return _nvidia_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(device)) is not None
 
 
 def supports_trellis_kv(device: torch.device) -> bool:
