@@ -200,7 +200,117 @@
   },
   "sm89": {
     "inherits": "sm80",
-    "provenance": {"source": "manual"}
+    "provenance": {
+      "source": "manual",
+      "gemm": {"source": "autotuned", "gpu": "NVIDIA L4", "arch": "sm89", "torch": "2.15.0+cu132", "triton": "3.9.0", "git": "6817c461"}
+    },
+    "gemm": {
+      "rules": [
+        {
+          "max_rows": 32,
+          "max_out_features": 128,
+          "cfg": {"kernel": "triton", "block_m": 16, "block_n": 32, "block_k": 128, "num_warps": 4, "num_stages": 4, "specialize_m": false, "explicit_bias_fma": true}
+        },
+        {
+          "max_rows": 2048,
+          "max_out_features": 128,
+          "cfg": {"kernel": "triton", "block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 4, "specialize_m": false, "explicit_bias_fma": true}
+        },
+        {
+          "max_out_features": 128,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 128,
+            "block_n": 32,
+            "block_k": 64,
+            "num_warps": 4,
+            "num_stages": 4,
+            "group_m": 8,
+            "specialize_m": false,
+            "explicit_bias_fma": true
+          }
+        },
+        {
+          "max_rows": 64,
+          "max_out_features": 1024,
+          "cfg": {"kernel": "triton", "block_m": 16, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 4, "specialize_m": false, "explicit_bias_fma": true}
+        },
+        {
+          "max_rows": 512,
+          "max_out_features": 1024,
+          "cfg": {"kernel": "triton", "block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 3, "specialize_m": false, "explicit_bias_fma": true}
+        },
+        {
+          "max_out_features": 1024,
+          "cfg": {
+            "kernel": "gluon_async_copy",
+            "block_m": 128,
+            "block_n": 256,
+            "block_k": 64,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 16,
+            "specialize_m": false,
+            "explicit_bias_fma": true
+          }
+        },
+        {
+          "max_rows": 32,
+          "max_out_features": 4096,
+          "cfg": {"kernel": "triton", "block_m": 16, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 4, "specialize_m": false, "explicit_bias_fma": true}
+        },
+        {
+          "max_rows": 256,
+          "max_out_features": 4096,
+          "cfg": {"kernel": "triton", "block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 3, "specialize_m": false, "explicit_bias_fma": true}
+        },
+        {
+          "max_out_features": 4096,
+          "cfg": {
+            "kernel": "gluon_async_copy",
+            "block_m": 128,
+            "block_n": 256,
+            "block_k": 64,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 16,
+            "specialize_m": false,
+            "explicit_bias_fma": true
+          }
+        },
+        {
+          "max_rows": 64,
+          "cfg": {"kernel": "triton", "block_m": 16, "block_n": 32, "block_k": 128, "num_warps": 8, "num_stages": 3, "specialize_m": false, "explicit_bias_fma": true}
+        },
+        {
+          "max_rows": 1024,
+          "cfg": {
+            "kernel": "gluon_async_copy",
+            "block_m": 128,
+            "block_n": 256,
+            "block_k": 64,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 16,
+            "specialize_m": false,
+            "explicit_bias_fma": true
+          }
+        },
+        {
+          "cfg": {
+            "kernel": "gluon_async_copy",
+            "block_m": 256,
+            "block_n": 128,
+            "block_k": 64,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 16,
+            "specialize_m": false,
+            "explicit_bias_fma": true
+          }
+        }
+      ]
+    }
   },
   "sm120": {
     "inherits": "sm80",
