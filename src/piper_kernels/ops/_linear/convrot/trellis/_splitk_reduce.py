@@ -13,7 +13,7 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.ops._linear.convrot.int8.triton import (
+from piper_kernels.ops._linear.convrot.int8.kernels import (
     INT8_SPLITK_REDUCE_BLOCK_N,
     int8_splitk_reduce_kernel,
 )

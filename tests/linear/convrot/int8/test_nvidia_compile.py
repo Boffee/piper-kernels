@@ -11,8 +11,9 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear.convrot.int8 import _multi_triton
-from piper_kernels.ops._linear.convrot.int8 import triton as kernels
+from piper_kernels.ops._linear import _splitk
+from piper_kernels.ops._linear.convrot.int8 import _compile as int8_compile
+from piper_kernels.ops._linear.convrot.int8 import kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import kernels as nv_kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nvidia_tuning
@@ -1132,7 +1133,7 @@ def _compile_nvidia_splitk_kernels(
     )
     if plan.gemm_kernel in ("gluon_async_copy", "gluon_tma"):
         plan = nvidia_backend.BACKEND.grouped_triton_plan(plan)
-    split_k = kernels.select_int8_split_k(
+    split_k = _splitk.select_int8_split_k(
         num_sms,
         rows=rows,
         out_features=out_features,
@@ -1345,7 +1346,7 @@ def test_nvidia_multi_projection_compiles_without_spills(
         spills_holder.append(spills)
         return compiled
 
-    compiled = _multi_triton.compile_int8_multi_kernel(
+    compiled = int8_compile.compile_int8_multi_kernel(
         GPUTarget("cuda", architecture, 32),
         rows=rows,
         num_projs=num_projs,

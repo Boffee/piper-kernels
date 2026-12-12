@@ -4843,7 +4843,7 @@ def test_trellis_sparse_tail_opcheck_compile_and_graph() -> None:
 @pytest.mark.gpu
 @_REQUIRE_TRELLIS_KV_GPU
 def test_trellis_sparse_tail_fused_launch_and_tail_only_pool() -> None:
-    """Verify sparse tail mask fuses into _prep_query_int8_kernel and handles 0 frozen pages."""
+    """Verify sparse tail mask fuses into prep_query_int8_kernel and handles 0 frozen pages."""
     dev = torch.device("cuda:0")
     torch.manual_seed(9890)
     batch, kv_heads, gqa, head_dim = 2, 2, 4, 128
@@ -4907,8 +4907,8 @@ def test_trellis_sparse_tail_fused_launch_and_tail_only_pool() -> None:
                     return_lse=True,
                 )
             )
-            assert launches[0] == "_prep_query_int8_kernel"
-            assert launches.count("_prep_query_int8_kernel") == 1
+            assert launches[0] == "prep_query_int8_kernel"
+            assert launches.count("prep_query_int8_kernel") == 1
             assert not any("tail_mask" in name for name in launches)
 
         # Cold-start zero-frozen-pages pool exercises HAS_Q_PREP=False, HAS_TAIL_MASK=True.
@@ -4939,7 +4939,7 @@ def test_trellis_sparse_tail_fused_launch_and_tail_only_pool() -> None:
                 return_lse=True,
             )
         )
-        assert cold_launches[0] == "_prep_query_int8_kernel"
+        assert cold_launches[0] == "prep_query_int8_kernel"
         ref_cold, rlse_cold = trellis_kv_attention_reference(
             q_cold,
             empty_pool,
@@ -5031,7 +5031,7 @@ def test_trellis_fused_small_live_tail_dispatch_and_tail_only(head_dim: int) -> 
                         prepare_for=prep_w,
                     )
                 )
-                assert ("_live_tail_attn_kernel" not in launches) == expect_fused
+                assert ("live_tail_attn_kernel" not in launches) == expect_fused
 
         q1 = torch.randn((batch, 1, q_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.5
         tk16 = torch.randn((batch, 16, kv_heads, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
@@ -5058,7 +5058,7 @@ def test_trellis_fused_small_live_tail_dispatch_and_tail_only(head_dim: int) -> 
                     prepare_for=prep_w,
                 )
             )
-            assert "_live_tail_attn_kernel" not in launches
+            assert "live_tail_attn_kernel" not in launches
             ref_t, rlse_t = trellis_kv_attention_reference(
                 q1,
                 empty_pool,
@@ -5192,7 +5192,7 @@ def test_trellis_fused_small_live_tail_sparse_and_window_parity(head_dim: int) -
                         )
 
                     (out_s, lse_s), launches_s = _record_triton_launches(_call_nc)  # type: ignore[misc]
-                    assert ("_live_tail_attn_kernel" not in launches_s) == (cap_nc <= 16 or is_amd)
+                    assert ("live_tail_attn_kernel" not in launches_s) == (cap_nc <= 16 or is_amd)
                     ref_s, rlse_s = trellis_kv_attention_reference(
                         q_nc,
                         pool,
@@ -5242,7 +5242,7 @@ def test_trellis_fused_small_live_tail_sparse_and_window_parity(head_dim: int) -
                 prepare_for=o_w,
             )
         )
-        assert "_live_tail_attn_kernel" not in launches4
+        assert "live_tail_attn_kernel" not in launches4
         assert isinstance(prep4, PreparedActivation)
         ref4, rlse4 = trellis_kv_attention_reference(
             q4,
@@ -5461,21 +5461,21 @@ def test_trellis_unified_convrot_lockfree_edges_and_graph_stress() -> None:  # n
                 )
             )
             assert isinstance(prep, PreparedActivation)
-            assert "_live_tail_attn_kernel" not in launches
+            assert "live_tail_attn_kernel" not in launches
             needs_s64 = (group_size == 256) and (head_dim == 128)
-            expected_epilogue = ["_split_kv_reduce_unrotate_kernel"]
+            expected_epilogue = ["split_kv_reduce_unrotate_kernel"]
             if not (rdna4_available() or (use_static and (not needs_s64))):
                 expected_epilogue.append(
-                    "_quantize_convrot_stride64_kernel"
+                    "quantize_convrot_stride64_kernel"
                     if needs_s64
-                    else "_quantize_convrot_groups_kernel"
+                    else "quantize_convrot_groups_kernel"
                 )
             assert launches[-len(expected_epilogue) :] == expected_epilogue
             if has_frozen:
                 assert len(launches) == 2 + len(expected_epilogue)
-                assert launches[0] == "_prep_query_int8_kernel"
+                assert launches[0] == "prep_query_int8_kernel"
             else:
-                prefix = ["_prep_query_int8_kernel"] if sparse_tail else []
+                prefix = ["prep_query_int8_kernel"] if sparse_tail else []
                 assert launches == prefix + expected_epilogue
 
             ref, rlse = trellis_kv_attention_reference(
@@ -5661,13 +5661,13 @@ def test_trellis_convrot_large_batch_parallel_quant_parity(head_dim: int) -> Non
             )
         )
         assert isinstance(prep_lb, PreparedActivation)
-        assert "_live_tail_attn_kernel" not in launches_lb
+        assert "live_tail_attn_kernel" not in launches_lb
         expected_q_kern = (
-            "_quantize_convrot_stride64_kernel"
+            "quantize_convrot_stride64_kernel"
             if head_dim == 128
-            else "_quantize_convrot_groups_kernel"
+            else "quantize_convrot_groups_kernel"
         )
-        assert launches_lb[-2:] == ["_split_kv_reduce_unrotate_kernel", expected_q_kern]
+        assert launches_lb[-2:] == ["split_kv_reduce_unrotate_kernel", expected_q_kern]
         ref_lb, rlse_lb = trellis_kv_attention_reference(
             q_lb,
             pool,
@@ -5721,7 +5721,7 @@ def test_trellis_freeze_small_to_large_n_bit_exact_and_fused_launches(
             )
         )
         assert len(launches_large) == 2
-        assert launches_large[0] == "_rht_uncentered_pack_kernel"
+        assert launches_large[0] == "rht_uncentered_pack_kernel"
 
         # Small-N (N=1, Tier 1 SMEM-BP on NVIDIA) and medium-N (N=4, Tier 2 L2 1-pair) must be
         # bit-exact with the large-batch result, and guard/OOB page_ids must stay untouched.
@@ -5750,7 +5750,7 @@ def test_trellis_freeze_small_to_large_n_bit_exact_and_fused_launches(
                 )
             )
             assert len(launches_sub) == 2
-            assert launches_sub[0] == "_rht_uncentered_pack_kernel"
+            assert launches_sub[0] == "rht_uncentered_pack_kernel"
             # Guard slot 0 and skipped slots remain untouched.
             assert torch.all(p_sub.key_bitstreams[0] == 0xDEADBEEF)
             assert torch.all(p_sub.value_bitstreams[0] == 0xCAFEBABE)

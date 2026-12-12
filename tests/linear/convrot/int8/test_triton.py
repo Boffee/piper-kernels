@@ -13,8 +13,8 @@ from torch import nn
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import linear_projections
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
-from piper_kernels.ops._linear.convrot.int8 import triton as int8_kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
+from piper_kernels.ops._linear.convrot.int8.kernels import gemm as int8_kernels
 from piper_kernels.ops._linear.convrot.int8.reference import linear, linear_prepared
 from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot import triton as convrot_backend

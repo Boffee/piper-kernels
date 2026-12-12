@@ -18,7 +18,7 @@ from piper_kernels.ops._linear.convrot.int8 import (
 from piper_kernels.ops._linear.convrot.int8 import (
     dispatch as int8_dispatch,
 )
-from piper_kernels.ops._linear.convrot.int8 import triton as linear_int8_triton
+from piper_kernels.ops._linear.convrot.int8 import kernels as linear_int8_triton
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend_mod
 from piper_kernels.weights._convrot import triton as rotation

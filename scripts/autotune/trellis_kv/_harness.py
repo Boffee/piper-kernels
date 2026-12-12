@@ -15,7 +15,7 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import TrellisKVPagePool
-from piper_kernels.attention._trellis_kv import triton as trellis_triton
+from piper_kernels.attention._trellis_kv import kernels as trellis_kernels
 from piper_kernels.attention._trellis_kv._tuning import (
     ReduceRule,
     Rule,
@@ -386,7 +386,7 @@ def _make_tail_probes(
         ...,
     ],
 ]:
-    # Probe all 3 sparse+window regimes of _live_tail_attn_kernel:
+    # Probe all 3 sparse+window regimes of live_tail_attn_kernel:
     # - seq_q=1:  PACK_GQA=True,  SPARSE_PER_QUERY=False (shared mask)
     # - seq_q=2:  PACK_GQA=True,  SPARSE_PER_QUERY=True  (per-query mask)
     # - seq_q=64: PACK_GQA=False, SPARSE_PER_QUERY=True  (prefill per-query mask)
@@ -473,7 +473,7 @@ def _tail_i64_spills(
         for sparse_tail, sparse_pq in ((False, False), (True, False), (True, True)):
             compiled = triton.compile(
                 ASTSource(
-                    trellis_triton._live_tail_attn_kernel,
+                    trellis_kernels.live_tail_attn_kernel,
                     _TAIL_I64_SIG,
                     constexprs={
                         "GQA": gqa,
@@ -510,7 +510,7 @@ def prepare_tail_stage(
     def spills(shape: tuple[int, int], cfg: TailConfig) -> int:
         be = make_be(shape[0], cfg)
         rt_spills = triton_spills(
-            trellis_triton._live_tail_attn_kernel,
+            trellis_kernels.live_tail_attn_kernel,
             [
                 lambda q_p=q_p, tail_p=tail_p, sparse_p=sparse_p: run_attn(
                     q_p,
@@ -632,10 +632,10 @@ def prepare_reduce_stage(
     dev: torch.device,
     target: AcceleratorTarget,
 ) -> StageHarness[int, Any]:
-    """Bind ``_split_kv_reduce_unrotate_kernel`` across decode+prefill and D=128/256 with spills."""
+    """Bind ``split_kv_reduce_unrotate_kernel`` across decode+prefill and D=128/256 with spills."""
     is_hip = target.backend == "hip"
     extra_kw: dict[str, Any] = lds_only_fence_options(True) if is_hip else {}
-    reduce_kernel: Any = trellis_triton._split_kv_reduce_unrotate_kernel
+    reduce_kernel: Any = trellis_kernels.split_kv_reduce_unrotate_kernel
 
     def _make_runner(split_k: int, seq_q: int, d: int) -> Callable[[_ReduceCfg], torch.Tensor]:
         kv_heads, gqa = KV_HEADS, 8

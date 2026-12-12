@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import cache
 
 import torch
 import triton
@@ -20,7 +21,13 @@ from ._pool import (
     supports_nvidia_trellis_kv,
 )
 from .contracts import (
+    TRELLIS_KV_CODE_HASH_MULTIPLIER,
+    TRELLIS_KV_CODE_OFFSET,
+    TRELLIS_KV_CSCALE,
+    TRELLIS_KV_INV_CODE_SCALE,
+    TRELLIS_KV_MB_FIXED,
     TRELLIS_KV_SPARSE_BLOCK_TOKENS,
+    TRELLIS_KV_STATE_BITS,
     AttentionInputs,
     AttentionPlan,
     EncoderOperands,
@@ -28,18 +35,34 @@ from .contracts import (
     FrozenPassPlan,
     TrellisKVBackend,
 )
-from .triton import (
-    TRELLIS_KV_CSCALE,
-    _build_sparse_block_union_kernel,
-    _live_tail_attn_kernel,
-    _prep_query_int8_kernel,
-    _quantize_convrot_groups_kernel,
-    _quantize_convrot_stride64_kernel,
-    _rht_uncentered_pack_kernel,
-    _split_kv_reduce_unrotate_kernel,
-    get_v1_l11_codebook_h2,
-    scale_mult_for_bpw,
+from .kernels import (
+    build_sparse_block_union_kernel,
+    live_tail_attn_kernel,
+    prep_query_int8_kernel,
+    quantize_convrot_groups_kernel,
+    quantize_convrot_stride64_kernel,
+    rht_uncentered_pack_kernel,
+    split_kv_reduce_unrotate_kernel,
 )
+
+
+def scale_mult_for_bpw(bpw: int) -> float:
+    """Return the per-rate Viterbi target multiplier for ``bpw`` in ``2..6``."""
+    return {2: 1.05, 3: 1.10, 4: 1.15, 5: 1.20, 6: 1.25}[bpw]
+
+
+@cache
+def get_v1_l11_codebook_h2(device: torch.device) -> torch.Tensor:
+    """Build and cache the 2048-entry Fix8+Rnd half2 codebook table (8 KB) on ``device``."""
+    with torch.inference_mode(False), torch.no_grad():
+        st = torch.arange(1 << TRELLIS_KV_STATE_BITS, dtype=torch.int64, device="cpu")
+        h0 = (st * TRELLIS_KV_CODE_HASH_MULTIPLIER) & 0xFFFFFFFF
+        bsum = (h0 & 0xFF) + ((h0 >> 8) & 0xFF) + ((h0 >> 16) & 0xFF) + ((h0 >> 24) & 0xFF)
+        q_int = ((bsum - TRELLIS_KV_CODE_OFFSET) * TRELLIS_KV_MB_FIXED + 128) >> 8
+        q_f = q_int.to(torch.float32) * (TRELLIS_KV_INV_CODE_SCALE * TRELLIS_KV_CSCALE)
+        q_h = q_f.to(torch.float16).view(torch.uint16).to(torch.int64)
+        q_h2 = (q_h | (q_h << 16)).to(torch.uint32)
+        return q_h2.to(device=device)
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +137,7 @@ def _encode_pages(
     raw_v_arg = raw_v if raw_v is not None else raw
 
     with device_context(dev):
-        _rht_uncentered_pack_kernel[((2 if fuse_kv else 1) * num_ctas,)](
+        rht_uncentered_pack_kernel[((2 if fuse_kv else 1) * num_ctas,)](
             raw,
             raw_v_arg,
             page_ids,
@@ -336,7 +359,7 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
                 **hash_cfg.kwargs,
             )
         else:
-            _build_sparse_block_union_kernel[(n_union_groups, union_bh)](
+            build_sparse_block_union_kernel[(n_union_groups, union_bh)](
                 *common_args,
                 N_PAD=plan.bitonic_union_pad,
                 SPARSE_PER_QUERY=sparse_per_query,
@@ -401,7 +424,7 @@ def _launch_parallel_convrot_quantize(
             )
             num_groups = q_heads // 2
             num_groups_pad = triton.next_power_of_2(num_groups)
-            _quantize_convrot_stride64_kernel[(total_tokens,)](
+            quantize_convrot_stride64_kernel[(total_tokens,)](
                 rot_buf,
                 static_scale_arg,
                 final_out,
@@ -415,7 +438,7 @@ def _launch_parallel_convrot_quantize(
                 **plan.quant_stride64_kwargs,
             )
             return
-        _quantize_convrot_groups_kernel[(total_tokens * q_heads,)](
+        quantize_convrot_groups_kernel[(total_tokens * q_heads,)](
             rot_buf,
             grp_amax,
             final_out,
@@ -627,7 +650,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
             qsc: torch.Tensor,
             q_ctas: int,
         ) -> None:
-            _prep_query_int8_kernel[(q_ctas + tail_mask_ctas,)](
+            prep_query_int8_kernel[(q_ctas + tail_mask_ctas,)](
                 q_in,
                 qi8,
                 qsc,
@@ -827,7 +850,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                 dtype=torch.float32,
                 device=dev,
             )
-            _live_tail_attn_kernel[(plan.m_blocks_tail, batch * plan.h_eff_tail, tail_split_k)](
+            live_tail_attn_kernel[(plan.m_blocks_tail, batch * plan.h_eff_tail, tail_split_k)](
                 query,
                 tail_key,
                 tail_value,
@@ -943,7 +966,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
             else final_qscale
         )
         static_scale_arg = convrot_input_scale if convrot_input_scale is not None else final_qscale
-        _split_kv_reduce_unrotate_kernel[(plan.total_rows,)](
+        split_kv_reduce_unrotate_kernel[(plan.total_rows,)](
             reduce_out_rot,
             reduce_lse,
             tail_out,

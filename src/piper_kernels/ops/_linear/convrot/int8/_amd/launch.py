@@ -14,13 +14,13 @@ from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 
+from .._launch import launch_int8_gemm
 from ..contracts import (
     GemmOperands,
     LinearExecutionPlan,
     ResidualOperands,
     SwigluOperands,
 )
-from ..triton import launch_int8_gemm
 from .kernels import (
     LOG2E_FLOAT,
     amd_int8_residual_gemm_kernel,
@@ -165,18 +165,8 @@ def launch_residual_gemm(operands: ResidualOperands, spec: AmdResidualLaunch) ->
 def launch_shared_gemm(operands: GemmOperands, spec: AmdSharedLaunch) -> None:
     """Launch the shared Triton INT8 GEMM kernel under AMD RDNA4 options."""
     launch_int8_gemm(
-        operands.input_qdata,
-        operands.weight_qdata,
-        operands.output,
-        operands.input_scale,
-        operands.weight_scale,
-        operands.bias,
-        operands.second_weight,
-        operands.second_scale,
-        operands.second_bias,
-        paired=operands.paired,
-        execution_plan=spec.plan,
-        group_m=spec.plan.gemm_group_m,
+        operands,
+        spec.plan,
         aligned_m=spec.aligned_m,
         per_tile_tail=spec.per_tile_tail,
         target=spec.target,

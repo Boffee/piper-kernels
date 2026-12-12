@@ -10,8 +10,8 @@ from typing import Protocol
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear._splitk import device_sm_count
-from piper_kernels.ops._linear.convrot.int8 import triton as shared_triton
+from piper_kernels.ops._linear._splitk import device_sm_count, select_int8_split_k
+from piper_kernels.ops._linear.convrot.int8 import kernels as shared_kernels
 from piper_kernels.ops._linear.convrot.int8.contracts import (
     GemmOperands,
     Int8LinearBackend,
@@ -155,7 +155,7 @@ def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
             check_splitk
             and cfg.block_m <= 16
             and cfg.group_m == 0
-            and shared_triton.select_int8_split_k(
+            and select_int8_split_k(
                 num_sms,
                 rows=1,
                 out_features=512,
@@ -170,7 +170,7 @@ def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
             worst = max(
                 worst,
                 triton_spills(
-                    shared_triton.int8_gemm_splitk_kernel,
+                    shared_kernels.int8_gemm_splitk_kernel,
                     _launch_probes(be, cfg, ((1, 512, 16384),)),
                     include_amd_sgpr=include_amd_sgpr,
                 ),
