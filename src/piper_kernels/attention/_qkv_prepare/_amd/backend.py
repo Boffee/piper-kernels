@@ -6,7 +6,6 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from ..contracts import QKVPreparePlan
 from .tuning import AmdArchTuning, match_prepare_config, resolve_arch_tuning
-from .tuning import supports_target as _tuning_supports_target
 
 
 class AmdBackend:
@@ -16,13 +15,8 @@ class AmdBackend:
         self._arch = arch
 
     def _resolve_arch(self, target: AcceleratorTarget) -> AmdArchTuning | None:
-        if self._arch is not None:
-            return self._arch if _tuning_supports_target(target) else None
-        return resolve_arch_tuning(target)
-
-    def supports_target(self, target: AcceleratorTarget) -> bool:
-        """Return whether ``target`` supports native AMD RDNA4 ``prepare_attention_qkv``."""
-        return _tuning_supports_target(target)
+        resolved = resolve_arch_tuning(target)
+        return None if resolved is None else (resolved if self._arch is None else self._arch)
 
     def select_plan(
         self,

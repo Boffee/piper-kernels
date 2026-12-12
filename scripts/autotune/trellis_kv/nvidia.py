@@ -58,11 +58,11 @@ _ENCODER_SHAPES: tuple[tuple[str, int, int], ...] = (
 
 
 def _bitonic_pad(target: AcceleratorTarget) -> int:
-    return 4096 if target.is_cuda_capability(8, 0) else 8192
+    return 4096 if target.architecture == "sm80" else 8192
 
 
 def _encoder_smem_cap(target: AcceleratorTarget) -> int:
-    return 163_840 if target.is_cuda_capability(8, 0) else 98_304
+    return target.max_shared_mem_bytes or 98_304
 
 
 # ---------------------------------------------------------------------------
@@ -121,8 +121,11 @@ FROZEN = register_stage(
                     "bm": 16,
                     "warps": (2, 4),
                     "maxnreg": (128, 168, 255),
-                    "pdl": lambda t, _s: (False, True) if t.is_sm12x else (False,),
-                    "ctas": Refine((4, 6, 8), coarse=lambda t, _s, _v: 6 if t.is_sm12x else 4),
+                    "pdl": lambda t, _s: (False, True) if t.supports_pdl else (False,),
+                    "ctas": Refine(
+                        (4, 6, 8),
+                        coarse=lambda t, _s, _v: 6 if t.supports_tma else 4,
+                    ),
                 },
                 derive={"tile": lambda _t, s, f: 32 if s[0] == 256 else f["warps"] * 32},
             ),
@@ -135,8 +138,8 @@ FROZEN = register_stage(
             CandidateFamily(
                 nv_tuning.NvidiaPrefillM1WSConfig,
                 when=Guard(
-                    "warp-specialized TMA prefill requires SM12x and M >= 16",
-                    lambda t, s: t.is_sm12x and s[1] >= 16,
+                    "warp-specialized TMA prefill requires TMA hardware and M >= 16",
+                    lambda t, s: t.supports_tma and s[1] >= 16,
                 ),
                 axes=_PREFILL_AXES,
                 derive=_PREFILL_DERIVE,

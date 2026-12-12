@@ -6,12 +6,11 @@ typed dataclasses via :func:`piper_kernels._tuning_io.load_arch_tunings`).
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
 from .._tuning import (
@@ -49,18 +48,9 @@ VENDOR_STAGES: frozenset[str] = frozenset()
 ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, AmdArchTuning)
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` supports native AMD RDNA4 ``prepare_attention_qkv``."""
-    return sys.platform in ("linux", "win32") and target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
-    """Resolve the per-GPU AMD RDNA4 tuning table for ``target``, or ``None`` if unsupported."""
-    if not supports_target(target):
-        return None
-    if target.is_hip_architecture("gfx1200"):
-        return ARCH_TUNINGS["gfx1200"]
-    return ARCH_TUNINGS["gfx1201"]
+    """Resolve the per-GPU AMD tuning table for ``target``, or ``None`` if unsupported."""
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 __all__ = [
@@ -75,7 +65,6 @@ __all__ = [
     "PrepareRule",
     "match_prepare_config",
     "resolve_arch_tuning",
-    "supports_target",
     "validate_prepare_config",
     "validate_tuning",
 ]

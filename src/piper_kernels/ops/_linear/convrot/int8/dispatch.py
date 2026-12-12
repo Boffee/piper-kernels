@@ -31,7 +31,9 @@ from piper_kernels.weights._convrot.int8 import triton as _convrot_int8_triton
 
 from . import _generic, kernels
 from ._amd.backend import BACKEND as _AMD_VENDOR
+from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
 from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
+from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
 from .contracts import (
     GemmOperands,
     Int8LinearBackend,
@@ -794,6 +796,12 @@ class LinearBackend:
     ) -> bool:
         """Return whether paired INT8 inputs can fuse SwiGLU into the projection."""
         target = AcceleratorTarget.from_device(weight_qdata.device) if target is None else target
+        if (
+            execution_plan is None
+            and self in (_nvidia_backend, _amd_backend)
+            and select_linear_backend_for_target(target) is not self
+        ):
+            return False
         plan = (
             execution_plan
             if execution_plan is not None
@@ -966,9 +974,9 @@ _amd_backend: Any = LinearBackend(_AMD_VENDOR)
 
 def select_linear_backend_for_target(target: AcceleratorTarget) -> LinearBackend | None:
     """Select the optimized backend for an explicit accelerator target, or None."""
-    if _NVIDIA_VENDOR.supports_target(target):
+    if _resolve_nvidia_tuning(target) is not None:
         return _nvidia_backend
-    return _amd_backend if _AMD_VENDOR.supports_target(target) else None
+    return _amd_backend if _resolve_amd_tuning(target) is not None else None
 
 
 def select_linear_backend(

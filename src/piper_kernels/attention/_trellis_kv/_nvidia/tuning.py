@@ -209,24 +209,9 @@ ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(
 )
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` supports native NVIDIA SM8x/SM12x Trellis KV kernels."""
-    return target.supports_uint8_int8_mma
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
-    """Resolve the self-contained tuning table for an NVIDIA SM8x/SM12x target, or ``None``."""
-    if not supports_target(target):
-        return None
-    if target.is_cuda_capability(12, 1):
-        return ARCH_TUNINGS["sm121"]
-    if target.is_sm12x:
-        return ARCH_TUNINGS["sm120"]
-    if target.is_cuda_capability(8, 9):
-        return ARCH_TUNINGS["sm89"]
-    if target.is_cuda_capability(8, 0):
-        return ARCH_TUNINGS["sm80"]
-    return ARCH_TUNINGS["sm86"]
+    """Resolve the self-contained tuning table for a supported NVIDIA target, or ``None``."""
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 # ---------------------------------------------------------------------------
@@ -315,7 +300,9 @@ def select_split_k(
 
 
 def _validate_nvidia_encoder(enc: NvidiaEncoderTuning, *, arch: str | None) -> None:
-    smem_cap = 163_840 if arch == "sm80" else 98_304
+    smem_cap = (
+        AcceleratorTarget("cuda", arch).max_shared_mem_bytes if arch is not None else None
+    ) or 98_304
     if not is_power_of_2(enc.rht_num_warps) or enc.l2_budget_mb < 1:
         raise ValueError(f"Invalid NVIDIA NvidiaEncoderTuning: {enc}")
     for bpw in (2, 3, 4, 5, 6):
@@ -358,7 +345,7 @@ def _validate_nvidia_encoder(enc: NvidiaEncoderTuning, *, arch: str | None) -> N
 
 
 def _validate_nvidia_frozen_cfg(
-    d: int, cfg: NvidiaFrozenConfig, *, is_sm8x: bool, arch: str | None
+    d: int, cfg: NvidiaFrozenConfig, *, target: AcceleratorTarget | None, arch: str | None
 ) -> None:
     if cfg.ctas < 1 or cfg.max_splits < 1 or cfg.tile < 32 or cfg.tile % 32 != 0:
         raise ValueError(f"Invalid NVIDIA frozen config for d={d}: {cfg}")
@@ -369,11 +356,11 @@ def _validate_nvidia_frozen_cfg(
         valid_warps = (2,) if d == 256 else (2, 4)
         if cfg.bm != 16 or cfg.warps not in valid_warps or cfg.tile != expected_tile:
             raise ValueError(f"Invalid NVIDIA NvidiaDecodeM0Config for d={d}: {cfg}")
-        if is_sm8x and cfg.pdl:
-            raise ValueError(f"NvidiaDecodeM0Config.pdl requires SM12x, invalid for {arch}")
+        if target is not None and not target.supports_pdl and cfg.pdl:
+            raise ValueError(f"NvidiaDecodeM0Config.pdl requires PDL support, invalid for {arch}")
     elif isinstance(cfg, NvidiaPrefillM1WSConfig):
-        if is_sm8x:
-            raise ValueError(f"NvidiaPrefillM1WSConfig requires SM12x, invalid for {arch}")
+        if target is not None and not target.supports_tma:
+            raise ValueError(f"NvidiaPrefillM1WSConfig requires TMA, invalid for {arch}")
         expected_warps = 4 if (d == 128 and cfg.bm == 64) else 8
         if cfg.bm not in (64, 128) or cfg.warps != expected_warps or cfg.tile != 64:
             raise ValueError(f"Invalid NVIDIA NvidiaPrefillM1WSConfig for d={d}: {cfg}")
@@ -384,7 +371,7 @@ def _validate_nvidia_frozen_cfg(
 
 
 def _validate_nvidia_frozen(tuning: NvidiaFrozenTuning, *, arch: str | None) -> None:
-    is_sm8x = arch is not None and arch.startswith("sm8")
+    target = AcceleratorTarget("cuda", arch) if arch is not None else None
     if tuning.split_k_workspace_bytes < 1:
         raise ValueError("frozen.split_k_workspace_bytes must be >= 1")
     for d in (128, 256):
@@ -392,7 +379,7 @@ def _validate_nvidia_frozen(tuning: NvidiaFrozenTuning, *, arch: str | None) -> 
         if not any(r.max_m is None for r in d_rules):
             raise ValueError(f"frozen.rules missing catch-all (max_m=None) rule for d={d}")
         for r in d_rules:
-            _validate_nvidia_frozen_cfg(d, r.cfg, is_sm8x=is_sm8x, arch=arch)
+            _validate_nvidia_frozen_cfg(d, r.cfg, target=target, arch=arch)
 
 
 def _validate_nvidia_tail_and_reduce(tail: NvidiaTailTuning, red: NvidiaReduceTuning) -> None:
@@ -417,8 +404,12 @@ def _validate_nvidia_tail_and_reduce(tail: NvidiaTailTuning, red: NvidiaReduceTu
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and completeness invariants for an NVIDIA Trellis KV table."""
-    if arch is not None and arch.startswith("sm8") and tuning.pdl_epilogue:
-        raise ValueError(f"pdl_epilogue requires SM12x, invalid for arch={arch}")
+    if (
+        arch is not None
+        and not AcceleratorTarget("cuda", arch).supports_pdl
+        and tuning.pdl_epilogue
+    ):
+        raise ValueError(f"pdl_epilogue requires PDL support, invalid for arch={arch}")
     if tuning.pdl_max_prep_grid_x < 1 or tuning.pdl_max_epilogue_tokens < 1:
         raise ValueError("PDL grid/token caps must be >= 1")
     _validate_nvidia_encoder(tuning.encoder, arch=arch)
@@ -473,6 +464,5 @@ __all__ = [
     "resolve_arch_tuning",
     "select_split_k",
     "smem_bytes_for_1pair_bp",
-    "supports_target",
     "validate_tuning",
 ]

@@ -70,10 +70,7 @@ def convrot_int8_w8a8_available(device: torch.device | str | int | None = None) 
     """Return whether ``device`` (default CUDA) supports an optimized ConvRot INT8 W8A8 backend."""
     if not torch.cuda.is_available():
         return False
-    target = AcceleratorTarget.from_device(_resolve_cuda_device(device))
-    return (target.is_nvidia_cuda and target.cuda_capability_at_least(8, 0)) or (
-        sys.platform in ("linux", "win32") and target.is_hip_architecture("gfx1200", "gfx1201")
-    )
+    return AcceleratorTarget.from_device(_resolve_cuda_device(device)).is_supported
 
 
 def exact_gfx1201_available() -> bool:
@@ -95,16 +92,16 @@ def trellis_moe_available() -> bool:
     """Return whether the default GPU supports ConvRot Trellis MoE execution."""
     return (
         torch.cuda.is_available()
-        and AcceleratorTarget.from_device(torch.device("cuda")).supports_trellis_moe
+        and AcceleratorTarget.from_device(torch.device("cuda")).is_supported
     )
 
 
 def trellis_encoder_available() -> bool:
-    """Return whether the default GPU supports GPU Trellis encoding (NVIDIA SM80+, >= 64 KiB)."""
+    """Return whether the default GPU supports GPU Trellis encoding (NVIDIA, >= 64 KiB SMEM)."""
     if not torch.cuda.is_available():
         return False
     target = AcceleratorTarget.from_device(torch.device("cuda"))
-    if not target.is_nvidia_cuda or not target.cuda_capability_at_least(8, 0):
+    if not (target.is_nvidia_cuda and target.is_supported):
         return False
     return (
         torch.cuda.get_device_properties(torch.device("cuda")).shared_memory_per_block_optin

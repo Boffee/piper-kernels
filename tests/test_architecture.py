@@ -14,6 +14,7 @@ import inspect
 import io
 import os
 import re
+import sys
 import tokenize
 import types
 import typing
@@ -389,7 +390,6 @@ _SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {
     "src/piper_kernels/ops/_linear/_multi_gemv_triton.py": 1,
     "src/piper_kernels/ops/_moe/_compile.py": 1,
     "src/piper_kernels/ops/_moe/_int8_triton.py": 2,
-    "src/piper_kernels/ops/_moe/_policy.py": 1,
     "src/piper_kernels/ops/_moe/triton.py": 5,
     "src/piper_kernels/ops/_moe_router/kernels.py": 4,
     "src/piper_kernels/ops/_moe_router/policy.py": 2,
@@ -415,13 +415,17 @@ _VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {
 
 _SHARED_ARCH_PREDICATE_ATTRS = frozenset(
     {
-        "is_sm12x",
-        "is_cuda_capability",
         "cuda_capability",
         "cuda_capability_at_least",
-        "is_hip_architecture",
         "is_architecture",
+        "is_cuda_capability",
+        "is_hip_architecture",
+        "is_known_architecture",
+        "is_sm12x",
+        "max_shared_mem_bytes",
+        "resolve_tuning",
         "supports_pdl",
+        "supports_tma",
         "supports_uint8_int8_mma",
     }
 )
@@ -3352,7 +3356,11 @@ def _stage_vocabulary_violations(
 def test_all_tuning_tables_satisfy_invariants() -> None:
     """Auto-discover every vendor tuning module and validate every JSON-backed GPU table."""
     tuning_io = importlib.import_module("piper_kernels._tuning_io")
-    target_cls = importlib.import_module("piper_kernels._triton.targets").AcceleratorTarget
+    targets_mod = importlib.import_module("piper_kernels._triton.targets")
+    target_cls = targets_mod.AcceleratorTarget
+    supported_nv = set(targets_mod.SUPPORTED_NVIDIA_ARCHITECTURES)
+    supported_amd = set(targets_mod.SUPPORTED_AMD_ARCHITECTURES)
+    supported_amd_platforms = targets_mod.SUPPORTED_AMD_PLATFORMS
     features = _discover_four_role_features()
     tuning_modules = [
         mod_name for vendors in features.values() for mod_name in sorted(vendors.values())
@@ -3360,12 +3368,16 @@ def test_all_tuning_tables_satisfy_invariants() -> None:
     assert tuning_modules, "Expected at least one modern vendor tuning.py under src/piper_kernels/"
 
     cpu_target = target_cls("cpu", "cpu")
+    unlisted_targets = (
+        cpu_target,
+        *(target_cls("cuda", arch) for arch in ("sm75", "sm87", "sm90", "sm100", "sm122")),
+        *(target_cls("hip", arch) for arch in ("gfx942", "gfx1100", "gfx1250")),
+    )
     for mod_name in tuning_modules:
         mod = importlib.import_module(mod_name)
         data_path = getattr(mod, "TUNING_DATA_PATH", None)
         arch_tunings = getattr(mod, "ARCH_TUNINGS", None)
         validator = getattr(mod, "validate_tuning", None)
-        supports_target = getattr(mod, "supports_target", None)
         resolve_arch = getattr(mod, "resolve_arch_tuning", None)
         assert isinstance(data_path, Path), f"{mod_name} must export a Path TUNING_DATA_PATH"
         assert data_path.exists(), f"{mod_name}.TUNING_DATA_PATH does not exist: {data_path}"
@@ -3374,23 +3386,34 @@ def test_all_tuning_tables_satisfy_invariants() -> None:
         )
         assert arch_tunings, f"{mod_name}.ARCH_TUNINGS must not be empty"
         assert callable(validator), f"{mod_name} must export a callable validate_tuning(arch)"
-        assert callable(supports_target), (
-            f"{mod_name} must export a callable supports_target(target)"
-        )
         assert callable(resolve_arch), (
             f"{mod_name} must export a callable resolve_arch_tuning(target)"
         )
-
-        other_vendor = (
-            target_cls("hip", "gfx1201") if "._nvidia." in mod_name else target_cls("cuda", "sm120")
+        assert not hasattr(mod, "supports_target"), (
+            f"{mod_name} must not export redundant supports_target; use resolve_arch_tuning"
         )
-        for unsupported in (cpu_target, other_vendor):
-            assert not supports_target(unsupported), (
-                f"{mod_name}.supports_target({unsupported}) must return False"
-            )
+
+        is_nvidia = "._nvidia." in mod_name
+        allowed_archs = supported_nv if is_nvidia else supported_amd
+        assert set(arch_tunings) <= allowed_archs, (
+            f"{mod_name}.ARCH_TUNINGS contains non-canonical arch keys "
+            f"{sorted(set(arch_tunings) - allowed_archs)} (allowed: {sorted(allowed_archs)})"
+        )
+
+        other_vendor = target_cls("hip", "gfx1201") if is_nvidia else target_cls("cuda", "sm120")
+        for unsupported in (*unlisted_targets, other_vendor):
             assert resolve_arch(unsupported) is None, (
                 f"{mod_name}.resolve_arch_tuning({unsupported}) must return None when unsupported"
             )
+
+        backend = "cuda" if is_nvidia else "hip"
+        if is_nvidia or sys.platform in supported_amd_platforms:
+            for arch_name, expected_table in arch_tunings.items():
+                listed = target_cls(backend, arch_name)
+                assert resolve_arch(listed) is expected_table, (
+                    f"{mod_name}.resolve_arch_tuning({listed}) must resolve exact "
+                    f"ARCH_TUNINGS[{arch_name!r}]"
+                )
 
         raw_tables = tuning_io.read_raw_tuning_tables(data_path)
         assert set(arch_tunings) == set(raw_tables), (
@@ -3579,6 +3602,11 @@ _FOUR_ROLE_ALLOWED_VENDOR_FILES = frozenset(
 )
 
 
+def _is_pycache_only_dir(path: Path) -> bool:
+    """Return whether ``path`` is an orphaned directory containing only ``__pycache__``."""
+    return list(path.iterdir()) == [path / "__pycache__"]
+
+
 def _vendor_entry_violations(vdir: Path, vendor: str) -> list[str]:
     """Require vendor folder entries to belong to the canonical 4-role allowlist."""
     issues: list[str] = []
@@ -3586,6 +3614,8 @@ def _vendor_entry_violations(vdir: Path, vendor: str) -> list[str]:
         if child.name == "__pycache__":
             continue
         if child.is_dir():
+            if _is_pycache_only_dir(child):
+                continue
             if child.name not in _FOUR_ROLE_ALLOWED_VENDOR_DIRS:
                 issues.append(
                     f"unexpected {vendor}/{child.name}/ directory "
@@ -3707,6 +3737,8 @@ def _four_role_root_entry_violations(feature_dir: Path) -> list[str]:
         if child.name == "__pycache__":
             continue
         if child.is_dir():
+            if _is_pycache_only_dir(child):
+                continue
             if child.name not in _FOUR_ROLE_ALLOWED_FEATURE_DIRS:
                 issues.append(
                     f"unexpected {child.name}/ directory in 4-role feature "
@@ -3742,6 +3774,10 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
             f"{required}: {msg}"
             for msg in _public_all_exports_violations(source, filename=str(req_path))
         )
+        if required == "contracts.py" and "def supports_target(" in source:
+            issues.append(
+                "contracts.py: do not define redundant supports_target on 4-role protocols"
+            )
         if required in ("ops.py", "validation.py"):
             targets = (
                 _resolve_src_import_targets(req_path)
@@ -3797,6 +3833,12 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
         vdir = feature_dir / vendor
         if vdir.exists():
             issues.extend(_vendor_seam_violations(vdir, vendor, shared_jit_kernels))
+            backend_path = vdir / "backend.py"
+            if backend_path.is_file() and "def supports_target(" in _read_text(backend_path):
+                issues.append(
+                    f"{vendor}/backend.py: do not define redundant supports_target; "
+                    "use tuning.resolve_arch_tuning"
+                )
     return issues
 
 

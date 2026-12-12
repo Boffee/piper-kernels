@@ -6,16 +6,13 @@ typed dataclasses via :func:`piper_kernels._tuning_io.load_arch_tunings`).
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from piper_kernels._triton.targets import (
-    GFX120X_ARCHITECTURES,
-    RDNA4_INT8_ACCUMULATOR_SEED,
-    RDNA4_INT8_ACCUMULATOR_SEED_MIN_REDUCTION,
     AcceleratorTarget,
+    int8_accumulator_seed_for_width,
 )
 from piper_kernels._tuning_io import load_arch_tunings
 
@@ -160,20 +157,9 @@ VENDOR_STAGES: frozenset[str] = frozenset()
 ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, AmdArchTuning)
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Select supported RDNA4 HIP architectures on Linux and Windows."""
-    return sys.platform in ("linux", "win32") and target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
-    """Resolve the per-GPU AMD RDNA4 tuning table for ``target``, or ``None`` if unsupported."""
-    if not supports_target(target):
-        return None
-    if target.is_hip_architecture("gfx1201"):
-        return ARCH_TUNINGS["gfx1201"]
-    if target.is_hip_architecture("gfx1200"):
-        return ARCH_TUNINGS["gfx1200"]
-    return None
+    """Resolve the per-GPU AMD tuning table for ``target``, or ``None`` if unsupported."""
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 def match_gemm_config(
@@ -198,23 +184,18 @@ def match_gemm_config(
 
 def accumulator_seed(arch: AmdArchTuning, in_features: int, output_tiles: int) -> int:
     """Return the ``0x155555`` zero-crossing seed for long INT8 reductions when enabled."""
-    seed = RDNA4_INT8_ACCUMULATOR_SEED
-    if (
-        arch.gemm.use_int8_accumulator_seed
-        and output_tiles >= arch.gemm.wide_k_min_tiles
-        and RDNA4_INT8_ACCUMULATOR_SEED_MIN_REDUCTION
-        <= in_features
-        <= (2**31 - 1 - seed) // (128 * 128)
-    ):
-        return seed
-    return 0
+    if not arch.gemm.use_int8_accumulator_seed:
+        return 0
+    return int8_accumulator_seed_for_width(
+        in_features, output_tiles, min_tiles=arch.gemm.wide_k_min_tiles
+    )
 
 
 def select_multi_gemm_config(
     target: AcceleratorTarget,
 ) -> tuple[int, int, int, int, int, bool] | None:
-    """Return AMD RDNA4 multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
-    if target.is_hip_architecture(*GFX120X_ARCHITECTURES):
+    """Return AMD multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
+    if resolve_arch_tuning(target) is not None:
         return (16, 64, 256, 4, 2, False)
     return None
 
@@ -237,7 +218,6 @@ __all__ = [
     "match_gemm_config",
     "resolve_arch_tuning",
     "select_multi_gemm_config",
-    "supports_target",
     "validate_gemm_config",
     "validate_tuning",
 ]

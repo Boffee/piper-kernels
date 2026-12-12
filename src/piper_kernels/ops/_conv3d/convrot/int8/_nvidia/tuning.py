@@ -158,8 +158,12 @@ def _validate_convolution_tuning(conv: NvidiaConvolutionTuning, *, arch: str | N
     for ch in conv.descriptor_channels:
         if type(ch) is not int or ch not in CONV3D_CHANNELS_VALUES:
             raise ValueError(f"{label}: invalid descriptor channel {ch!r}")
-    if arch is not None and not arch.startswith("sm12") and conv.descriptor_channels:
-        raise ValueError(f"{label}: weight TMA descriptors require SM12x hardware")
+    if (
+        arch is not None
+        and not AcceleratorTarget("cuda", arch).supports_tma
+        and conv.descriptor_channels
+    ):
+        raise ValueError(f"{label}: weight TMA descriptors require TMA hardware")
     if type(conv.descriptor_min_height) is not int or conv.descriptor_min_height <= 0:
         raise ValueError(f"{label}: descriptor_min_height must be a positive integer")
     if type(conv.descriptor_min_outputs) is not int or conv.descriptor_min_outputs <= 0:
@@ -193,24 +197,9 @@ VENDOR_STAGES: frozenset[str] = frozenset()
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Enable NVIDIA SM12x and SM8x (SM80, SM86, SM87, SM89, SM120, SM121)."""
-    return target.is_sm12x or target.is_cuda_capability(8)
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     """Resolve the per-GPU NVIDIA tuning table for ``target``, or ``None`` if unsupported."""
-    if not supports_target(target):
-        return None
-    if target.is_cuda_capability(12, 1):
-        return ARCH_TUNINGS["sm121"]
-    if target.is_sm12x:
-        return ARCH_TUNINGS["sm120"]
-    if target.is_cuda_capability(8, 9):
-        return ARCH_TUNINGS["sm89"]
-    if target.is_cuda_capability(8, 6):
-        return ARCH_TUNINGS["sm86"]
-    return ARCH_TUNINGS["sm80"]
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 def match_preparation_config(
@@ -294,7 +283,6 @@ __all__ = [
     "match_convolution_config",
     "match_preparation_config",
     "resolve_arch_tuning",
-    "supports_target",
     "use_weight_descriptor",
     "validate_convolution_config",
     "validate_preparation_config",

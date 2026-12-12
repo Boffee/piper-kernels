@@ -33,7 +33,7 @@ from ._amd.warp32 import (
 from ._nvidia.warp32 import dp4a_s32_nvidia, pack4_i8_u32_nvidia, shfl_bfly4_f32
 from .amd_compiler_workarounds import lds_only_fence_options
 from .primitives import int8_scale_from_max, normalize_for_int8, round_to_int8
-from .targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from .targets import AcceleratorTarget
 
 _WARP32_GROUP_SIZES = (16, 64, 256)
 _WARP32_BLOCK_ELEMS = 256
@@ -415,10 +415,7 @@ def supports_warp32_rotation(
 ) -> bool:
     """Return whether ``block_size`` maps 1:1 to 32-lane warp/wave ConvRot on ``target``."""
     return (
-        (
-            target.cuda_capability_at_least(8, 0)
-            or target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-        )
+        target.is_known_architecture
         and group_size in _WARP32_GROUP_SIZES
         and _WARP32_BLOCK_ELEMS <= block_size <= _MAX_WARP32_BLOCK_ELEMS
         and (block_size & (block_size - 1)) == 0

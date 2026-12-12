@@ -106,14 +106,6 @@ GROUPED_TRITON_FALLBACK = NvidiaGemmConfig(
     explicit_bias_fma=True,
 )
 
-BASELINE_ARCH_TUNING = NvidiaArchTuning(
-    gemm=NvidiaGemmTuning(
-        rules=(NvidiaGemmRule(cfg=BASELINE_GEMM_CONFIG),),
-        fallback=GROUPED_TRITON_FALLBACK,
-    ),
-    gemv=NvidiaGemvTuning(max_rows=0),
-)
-
 
 def _validate_triton_gemm_config(cfg: NvidiaGemmConfig) -> None:
     if cfg.block_m not in GEMM_BLOCK_M_VALUES:
@@ -133,8 +125,12 @@ def validate_gemm_config(cfg: NvidiaGemmConfig, *, arch: str | None = None) -> N
     label = arch or "nvidia"
     if cfg.kernel not in GEMM_KERNEL_VALUES:
         raise ValueError("ConvRot GEMM kernel must be triton, gluon_async_copy, or gluon_tma")
-    if arch is not None and not arch.startswith("sm12") and cfg.kernel == "gluon_tma":
-        raise ValueError(f"{label}: gluon_tma requires SM12x hardware")
+    if (
+        arch is not None
+        and not AcceleratorTarget("cuda", arch).supports_tma
+        and cfg.kernel == "gluon_tma"
+    ):
+        raise ValueError(f"{label}: gluon_tma requires TMA hardware")
     if type(cfg.group_m) is not int or cfg.group_m not in GEMM_GROUP_M_VALUES:
         raise ValueError(f"ConvRot GEMM group_m must be {_choices(GEMM_GROUP_M_VALUES)}")
     for name in ("specialize_m", "explicit_bias_fma"):
@@ -174,7 +170,7 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
         not 0 <= gv.max_rows <= 4
         or gv.min_out_features <= 0
         or gv.min_weight_bytes < 0
-        or (arch is not None and not arch.startswith("sm8") and gv.max_rows > 0)
+        or (arch is not None and arch not in ("sm80", "sm86", "sm89") and gv.max_rows > 0)
     ):
         raise ValueError(f"{label}: invalid NvidiaGemvTuning {gv}")
 
@@ -187,8 +183,12 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
     for kname in (*gm.residual_kernels, *gm.swiglu_kernels):
         if kname not in GEMM_KERNEL_VALUES:
             raise ValueError(f"{label}: unknown epilogue kernel {kname!r}")
-        if arch is not None and not arch.startswith("sm12") and kname == "gluon_tma":
-            raise ValueError(f"{label}: gluon_tma epilogue requires SM12x hardware")
+        if (
+            arch is not None
+            and not AcceleratorTarget("cuda", arch).supports_tma
+            and kname == "gluon_tma"
+        ):
+            raise ValueError(f"{label}: gluon_tma epilogue requires TMA hardware")
     for rule in gm.rules:
         if (rule.max_rows is not None and rule.max_rows <= 0) or (
             rule.max_out_features is not None and rule.max_out_features <= 0
@@ -214,27 +214,9 @@ VENDOR_STAGES: frozenset[str] = frozenset({"gemv"})
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether the NVIDIA ConvRot INT8 linear implementation supports ``target``."""
-    return target.cuda_capability_at_least(8, 0)
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     """Resolve the per-GPU NVIDIA tuning table for ``target``, or ``None`` if unsupported."""
-    if not supports_target(target):
-        return None
-    arch_key: str | None = None
-    if target.is_cuda_capability(12, 1):
-        arch_key = "sm121"
-    elif target.is_sm12x:
-        arch_key = "sm120"
-    elif target.is_cuda_capability(8, 9):
-        arch_key = "sm89"
-    elif target.is_cuda_capability(8, 6):
-        arch_key = "sm86"
-    elif target.is_cuda_capability(8):
-        arch_key = "sm80"
-    return ARCH_TUNINGS[arch_key] if arch_key is not None else BASELINE_ARCH_TUNING
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 def match_gemm_config(
@@ -258,7 +240,7 @@ def select_multi_gemm_config(
     target: AcceleratorTarget,
 ) -> tuple[int, int, int, int, int, bool] | None:
     """Return NVIDIA multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
-    if not supports_target(target):
+    if resolve_arch_tuning(target) is None:
         return None
     if target.is_sm12x:
         return (32, 64, 128, 8, 4, False)
@@ -270,7 +252,6 @@ def select_multi_gemm_config(
 __all__ = [
     "ARCH_TUNINGS",
     "ASYNC_COPY_VALID_TILES",
-    "BASELINE_ARCH_TUNING",
     "BASELINE_GEMM_CONFIG",
     "FUSED_NUM_WARPS_VALUES",
     "GEMM_BLOCK_K_VALUES",
@@ -293,7 +274,6 @@ __all__ = [
     "match_gemm_config",
     "resolve_arch_tuning",
     "select_multi_gemm_config",
-    "supports_target",
     "validate_gemm_config",
     "validate_tuning",
 ]

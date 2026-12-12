@@ -12,7 +12,7 @@ import torch
 import triton
 
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget, rdna4_int8_accumulator_seed
+from piper_kernels._triton.targets import AcceleratorTarget, gfx1201_int8_accumulator_seed
 from piper_kernels.ops._linear._splitk import (
     INT8_SPLITK_MAX_ROWS,
     device_sm_count,
@@ -140,7 +140,7 @@ def launch_int8_gemm(
     grid = (output_tiles,) if group_m else (row_block_count, num_n_tiles)
     kernel = kernels.int8_gemm_kernel if specialize_m else kernels.dynamic_m_int8_gemm_kernel
     accumulator_seed = (
-        rdna4_int8_accumulator_seed(target, k, output_tiles)
+        gfx1201_int8_accumulator_seed(target, k, output_tiles)
         if target is not None and target.is_amd_hip
         else 0
     )

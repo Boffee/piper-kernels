@@ -12,7 +12,9 @@ from piper_kernels._triton.runtime import device_context, device_sm_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._amd.backend import BACKEND as _AMD_VENDOR
+from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
 from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
+from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
 from .contracts import QKVPrepareOperands, QKVPreparePlan, next_power_of_2
 from .kernels import prepare_attention_qkv_kernel
 
@@ -35,16 +37,12 @@ def _batch_seq_strides(tensor: torch.Tensor) -> tuple[int, int]:
     return (0 if tensor.shape[0] == 1 else tensor.stride(0)), tensor.stride(1)
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` supports native ``prepare_attention_qkv`` kernels."""
-    return _NVIDIA_VENDOR.supports_target(target) or _AMD_VENDOR.supports_target(target)
-
-
 def supports_device_target(device: torch.device) -> bool:
     """Return True when ``device``'s cached target supports ``prepare_attention_qkv``."""
     if device.type != "cuda":
         return False
-    return supports_target(_cached_target(device))
+    target = _cached_target(device)
+    return (_resolve_nvidia_tuning(target) or _resolve_amd_tuning(target)) is not None
 
 
 def select_plan(
@@ -56,7 +54,7 @@ def select_plan(
     num_sms: int = 0,
 ) -> QKVPreparePlan:
     """Select the accelerator-specific launch plan for ``target``."""
-    if _NVIDIA_VENDOR.supports_target(target):
+    if target.is_nvidia_cuda:
         return _NVIDIA_VENDOR.select_plan(
             target,
             total_tokens=total_tokens,
@@ -64,7 +62,7 @@ def select_plan(
             head_dim=head_dim,
             num_sms=num_sms,
         )
-    if _AMD_VENDOR.supports_target(target):
+    if target.is_amd_hip:
         return _AMD_VENDOR.select_plan(
             target,
             total_tokens=total_tokens,
@@ -315,5 +313,4 @@ __all__ = [
     "prepare_attention_qkv_dispatch",
     "select_plan",
     "supports_device_target",
-    "supports_target",
 ]

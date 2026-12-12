@@ -356,18 +356,9 @@ ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(
 )
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether the AMD ConvRot Trellis linear implementation supports ``target``."""
-    return target.is_hip_architecture("gfx1200", "gfx1201")
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
     """Resolve the per-GPU AMD tuning table for ``target``, or ``None`` if unsupported."""
-    if target.is_hip_architecture("gfx1200"):
-        return ARCH_TUNINGS["gfx1200"]
-    if target.is_hip_architecture("gfx1201"):
-        return ARCH_TUNINGS["gfx1201"]
-    return None
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 def match_gemv_max_rows(
@@ -523,6 +514,5 @@ __all__ = [
     "match_gemv_max_rows",
     "resolve_arch_tuning",
     "resolve_splitk_warps",
-    "supports_target",
     "validate_tuning",
 ]

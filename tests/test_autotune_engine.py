@@ -23,7 +23,7 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.runtime.jit import JITFunction
 
-from piper_kernels._triton.targets import RDNA4_INT8_ACCUMULATOR_SEED, AcceleratorTarget
+from piper_kernels._triton.targets import GFX1201_INT8_ACCUMULATOR_SEED, AcceleratorTarget
 from scripts.autotune import _precompile, engine
 from scripts.autotune import qkv_prepare as qkv_prepare_stages
 from scripts.autotune.convrot_int8_conv3d import amd as amd_conv3d_stages
@@ -1010,7 +1010,7 @@ def test_amd_gemm_spill_probes_cover_specializations(
     assert h_1201.spills is not None
     h_1201.spills((16, "div128"), sample_tile)
     assert {sk for _, sk, _ in launched_specs} == {1, 2}
-    assert {seed for _, _, seed in launched_specs} == {0, RDNA4_INT8_ACCUMULATOR_SEED}
+    assert {seed for _, _, seed in launched_specs} == {0, GFX1201_INT8_ACCUMULATOR_SEED}
     assert len(launched_specs) == 8  # 2 block_sizes (256, 128) x 2 split_ks x 2 seeds
 
     launched_specs.clear()

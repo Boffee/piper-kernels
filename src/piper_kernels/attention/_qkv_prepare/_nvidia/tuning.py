@@ -70,8 +70,12 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
     prep = tuning.prepare
     if type(prep.pdl_max_tokens) is not int or prep.pdl_max_tokens < 0:
         raise ValueError(f"{label}: pdl_max_tokens must be a non-negative int: {prep}")
-    if arch is not None and not arch.startswith("sm12") and prep.pdl_max_tokens > 0:
-        raise ValueError(f"{label}: pdl_max_tokens > 0 requires SM12x PDL support: {prep}")
+    if (
+        arch is not None
+        and not AcceleratorTarget("cuda", arch).supports_pdl
+        and prep.pdl_max_tokens > 0
+    ):
+        raise ValueError(f"{label}: pdl_max_tokens > 0 requires PDL support: {prep}")
     if type(prep.min_ctas_per_sm) is not int or prep.min_ctas_per_sm < 0:
         raise ValueError(f"{label}: min_ctas_per_sm must be a non-negative int: {prep}")
     if type(prep.default_sm_count) is not int or prep.default_sm_count < 1:
@@ -84,24 +88,9 @@ VENDOR_STAGES: frozenset[str] = frozenset()
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` supports native NVIDIA SM8x/SM12x ``prepare_attention_qkv``."""
-    return target.is_nvidia_cuda and target.cuda_capability_at_least(8, 0)
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     """Resolve the per-GPU NVIDIA tuning table for ``target``, or ``None`` if unsupported."""
-    if not supports_target(target):
-        return None
-    if target.is_cuda_capability(12, 1):
-        return ARCH_TUNINGS["sm121"]
-    if target.is_sm12x:
-        return ARCH_TUNINGS["sm120"]
-    if target.is_cuda_capability(8, 9):
-        return ARCH_TUNINGS["sm89"]
-    if target.is_cuda_capability(8, 6):
-        return ARCH_TUNINGS["sm86"]
-    return ARCH_TUNINGS["sm80"]
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 __all__ = [
@@ -117,7 +106,6 @@ __all__ = [
     "clamp_tokens_per_cta",
     "match_prepare_config",
     "resolve_arch_tuning",
-    "supports_target",
     "validate_prepare_config",
     "validate_tuning",
 ]

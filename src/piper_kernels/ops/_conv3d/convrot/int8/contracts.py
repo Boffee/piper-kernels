@@ -90,8 +90,6 @@ class ConvolutionExecutionPlan:
 class Int8Conv3dBackend(Protocol):
     """1-shot vendor planner protocol bridged by ``dispatch.py``."""
 
-    def supports_target(self, target: AcceleratorTarget) -> bool: ...
-
     def select_execution_plan(
         self,
         target: AcceleratorTarget,

@@ -28,7 +28,6 @@ from .tuning import (
     resolve_arch_tuning,
     select_multi_gemm_config,
 )
-from .tuning import supports_target as _tuning_supports_target
 
 if TYPE_CHECKING:
     import torch
@@ -125,13 +124,8 @@ class AmdBackend:
         self._arch = arch
 
     def _resolve_arch(self, target: AcceleratorTarget) -> AmdArchTuning | None:
-        if self._arch is not None:
-            return self._arch if _tuning_supports_target(target) else None
-        return resolve_arch_tuning(target)
-
-    def supports_target(self, target: AcceleratorTarget) -> bool:
-        """Select supported RDNA4 HIP architectures on Linux and Windows."""
-        return _tuning_supports_target(target)
+        resolved = resolve_arch_tuning(target)
+        return None if resolved is None else (resolved if self._arch is None else self._arch)
 
     def gemm_accumulator_seed(
         self, target: AcceleratorTarget, in_features: int, output_tiles: int

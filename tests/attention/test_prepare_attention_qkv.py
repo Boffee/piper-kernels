@@ -1786,7 +1786,7 @@ def test_nvidia_qkv_prepare_planner_preserves_pdl_and_occupancy_clamp() -> None:
 def test_qkv_prepare_validate_tuning_rejects_invalid_tables() -> None:
     """Verify both NVIDIA and AMD validate_tuning reject physical, ABI, and catch-all errors."""
     sm89 = nvidia_tuning.ARCH_TUNINGS["sm89"]
-    with pytest.raises(ValueError, match="SM12x PDL"):
+    with pytest.raises(ValueError, match="requires PDL"):
         nvidia_tuning.validate_tuning(
             replace(sm89, prepare=replace(sm89.prepare, pdl_max_tokens=16)), arch="sm89"
         )

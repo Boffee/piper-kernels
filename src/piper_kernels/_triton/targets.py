@@ -1,16 +1,37 @@
 """Backend-aware hardware facts required by Triton kernels."""
 
+from __future__ import annotations
+
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 import torch
 
-GFX120X_ARCHITECTURES = ("gfx1200", "gfx1201")
+SUPPORTED_NVIDIA_ARCHITECTURES: tuple[str, ...] = ("sm80", "sm86", "sm89", "sm120", "sm121")
+SUPPORTED_AMD_ARCHITECTURES: tuple[str, ...] = ("gfx1200", "gfx1201")
+SUPPORTED_AMD_PLATFORMS: tuple[str, ...] = ("linux", "win32")
+# Deprecated alias retained temporarily for unmigrated Waves 2-3 callers; delete in Wave 4.
+GFX120X_ARCHITECTURES = SUPPORTED_AMD_ARCHITECTURES
 
-RDNA4_INT8_ACCUMULATOR_SEED = 0x155555
-RDNA4_INT8_ACCUMULATOR_SEED_MIN_REDUCTION = 4096
-# Two output workgroups per WGP on 32-WGP RDNA4.
-RDNA4_MIN_FULL_GRID_TILES = 64
+GFX1201_INT8_ACCUMULATOR_SEED = 0x155555
+GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION = 4096
+# Two output workgroups per WGP on 32-WGP gfx1201.
+GFX1201_MIN_FULL_GRID_TILES = 64
+
+_BLACKWELL_ARCHITECTURES = frozenset({"sm120", "sm121"})
+_MAX_SHARED_MEM_BYTES: Mapping[str, int] = MappingProxyType(
+    {
+        "sm80": 163_840,
+        "sm86": 98_304,
+        "sm89": 98_304,
+        "sm120": 98_304,
+        "sm121": 98_304,
+        "gfx1200": 65_536,
+        "gfx1201": 65_536,
+    }
+)
 
 
 def _normalize_architecture(architecture: object | None) -> str | None:
@@ -37,7 +58,7 @@ class AcceleratorTarget:
         )
 
     @classmethod
-    def from_device(cls, device: torch.device) -> "AcceleratorTarget":
+    def from_device(cls, device: torch.device) -> AcceleratorTarget:
         """Resolve ``device`` without requiring Triton to be installed."""
         if device.type != "cuda":
             return cls(backend=device.type)
@@ -51,7 +72,7 @@ class AcceleratorTarget:
         return cls(backend="cuda", architecture=f"sm{major}{minor}")
 
     @classmethod
-    def from_compiler_target(cls, target: object) -> "AcceleratorTarget":
+    def from_compiler_target(cls, target: object) -> AcceleratorTarget:
         """Normalize a compiler target exposing ``backend`` and ``arch``."""
         backend = getattr(target, "backend", None)
         if not isinstance(backend, str):
@@ -73,6 +94,53 @@ class AcceleratorTarget:
     def is_amd_hip(self) -> bool:
         """Return whether this target uses AMD's HIP backend."""
         return self.backend == "hip"
+
+    @property
+    def is_known_architecture(self) -> bool:
+        """Return whether ``(backend, architecture)`` is a canonical target GPU (OS-independent)."""
+        if self.backend == "cuda":
+            return self.architecture in SUPPORTED_NVIDIA_ARCHITECTURES
+        if self.backend == "hip":
+            return self.architecture in SUPPORTED_AMD_ARCHITECTURES
+        return False
+
+    @property
+    def is_supported(self) -> bool:
+        """Return whether this target is a supported GPU on the current host OS."""
+        return self.is_known_architecture and (
+            self.backend != "hip" or sys.platform in SUPPORTED_AMD_PLATFORMS
+        )
+
+    def resolve_tuning[T](self, tunings: Mapping[str, T]) -> T | None:
+        """Return ``tunings[architecture]`` when this target is supported, else ``None``."""
+        if not self.is_supported or self.architecture is None:
+            return None
+        return tunings.get(self.architecture)
+
+    @property
+    def supports_tma(self) -> bool:
+        """Return whether this target supports NVIDIA Tensor Memory Accelerator (TMA)."""
+        return self.backend == "cuda" and self.architecture in _BLACKWELL_ARCHITECTURES
+
+    @property
+    def supports_pdl(self) -> bool:
+        """Return whether this target supports Programmatic Dependent Launch (PDL)."""
+        return self.backend == "cuda" and self.architecture in _BLACKWELL_ARCHITECTURES
+
+    @property
+    def supports_uint8_int8_mma(self) -> bool:
+        """Return whether Piper Attention's NVIDIA UINT8-by-INT8 MMAv2 lowering is supported."""
+        return self.backend == "cuda" and self.architecture in SUPPORTED_NVIDIA_ARCHITECTURES
+
+    @property
+    def max_shared_mem_bytes(self) -> int | None:
+        """Return the usable per-CTA dynamic shared memory / LDS budget in bytes, or ``None``."""
+        if not self.is_known_architecture or self.architecture is None:
+            return None
+        return _MAX_SHARED_MEM_BYTES[self.architecture]
+
+    # Legacy family/capability helpers retained temporarily for unmigrated Waves 2-3 callers;
+    # delete in Wave 4 once all features use explicit target capabilities and ARCH_TUNINGS lookups.
 
     def is_architecture(self, *architectures: str) -> bool:
         """Match one of the exact canonical architecture names."""
@@ -113,27 +181,26 @@ class AcceleratorTarget:
         """Return whether this target is a consumer Blackwell SM12x CUDA GPU."""
         return self.is_cuda_capability(12)
 
-    @property
-    def supports_pdl(self) -> bool:
-        """Return whether this target supports Blackwell SM100+ Programmatic Dependent Launch."""
-        return self.cuda_capability_at_least(10)
 
-    @property
-    def supports_uint8_int8_mma(self) -> bool:
-        """Return whether Piper Attention's NVIDIA UINT8-by-INT8 MMAv2 lowering is supported."""
-        # The packaged compiler hook rewrites the m16n8k32 MMAv2 lowering used by
-        # consumer SM8x and SM12x. Hopper lowers this dot through WGMMA instead.
-        return self.is_cuda_capability(8) or self.is_sm12x
+def int8_accumulator_seed_for_width(
+    reduction_width: int,
+    output_tiles: int,
+    *,
+    min_tiles: int = GFX1201_MIN_FULL_GRID_TILES,
+) -> int:
+    """Return ``0x155555`` when ``(reduction_width, output_tiles)`` fits the safe seed window."""
+    seed = GFX1201_INT8_ACCUMULATOR_SEED
+    if (
+        output_tiles >= min_tiles
+        and GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION
+        <= reduction_width
+        <= (2**31 - 1 - seed) // (128 * 128)
+    ):
+        return seed
+    return 0
 
-    @property
-    def supports_trellis_moe(self) -> bool:
-        """Return whether ConvRot Trellis MoE GPU execution is supported on this target."""
-        return (self.is_nvidia_cuda and self.cuda_capability_at_least(8, 0)) or (
-            sys.platform in ("linux", "win32") and self.is_hip_architecture(*GFX120X_ARCHITECTURES)
-        )
 
-
-def rdna4_int8_accumulator_seed(
+def gfx1201_int8_accumulator_seed(
     target: AcceleratorTarget, reduction_width: int, output_tiles: int
 ) -> int:
     """Return the ``0x155555`` zero-crossing seed for long INT8 reductions on gfx1201.
@@ -144,13 +211,6 @@ def rdna4_int8_accumulator_seed(
     RX 9070 XT. Kernels subtract the seed in INT32 before scaling; each INT8 product
     contributes at most ``128 * 128``, bounding the overflow-safe reduction width.
     """
-    seed = RDNA4_INT8_ACCUMULATOR_SEED
-    if (
-        target.is_hip_architecture("gfx1201")
-        and output_tiles >= RDNA4_MIN_FULL_GRID_TILES
-        and RDNA4_INT8_ACCUMULATOR_SEED_MIN_REDUCTION
-        <= reduction_width
-        <= (2**31 - 1 - seed) // (128 * 128)
-    ):
-        return seed
-    return 0
+    if not target.is_hip_architecture("gfx1201"):
+        return 0
+    return int8_accumulator_seed_for_width(reduction_width, output_tiles)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget, rdna4_int8_accumulator_seed
+from piper_kernels._triton.targets import AcceleratorTarget, gfx1201_int8_accumulator_seed
 
 _SM_COUNT_CACHE: dict[int, int] = {}
 
@@ -135,7 +135,7 @@ def splitk_accumulator_seed(
     k_tiles = (in_features + block_k - 1) // block_k
     max_tiles_per_split = (k_tiles + split_k - 1) // split_k
     split_reduction = min(in_features, max_tiles_per_split * block_k)
-    return rdna4_int8_accumulator_seed(target, split_reduction, output_tiles * split_k)
+    return gfx1201_int8_accumulator_seed(target, split_reduction, output_tiles * split_k)
 
 
 __all__ = [

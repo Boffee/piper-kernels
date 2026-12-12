@@ -19,7 +19,7 @@ from piper_kernels._triton.primitives import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget, rdna4_int8_accumulator_seed
+from piper_kernels._triton.targets import AcceleratorTarget, gfx1201_int8_accumulator_seed
 from piper_kernels.weights.trellis._amd.gluon_w8a8 import (
     gluon_w8a8_compiler_options,
     gluon_w8a8_tile_matmul,
@@ -210,7 +210,7 @@ def compile_moe_gluon_w8a8(
     """Compile the RDNA4 Gluon LDS W8A8 MoE grouped WMMA kernel offline for ``target``."""
     accel = AcceleratorTarget.from_compiler_target(target)
     output_tiles = expected_tiles * triton.cdiv(out_features, schedule.block_n)
-    accumulator_seed = rdna4_int8_accumulator_seed(accel, input_features, output_tiles)
+    accumulator_seed = gfx1201_int8_accumulator_seed(accel, input_features, output_tiles)
     return compile_gluon_kernel(
         trellis_moe_gluon_w8a8_kernel,
         target,

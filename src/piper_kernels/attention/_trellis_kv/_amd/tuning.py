@@ -6,13 +6,12 @@ typed dataclasses via :func:`piper_kernels._tuning_io.load_arch_tunings`).
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
-from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
 from .._tuning import (
@@ -164,18 +163,9 @@ ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(
 )
 
 
-def supports_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` supports native AMD gfx1200/gfx1201 Trellis KV kernels."""
-    return sys.platform in ("linux", "win32") and target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-
-
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
-    """Resolve the self-contained tuning table for an AMD gfx1200/gfx1201 target, or ``None``."""
-    if not supports_target(target):
-        return None
-    if target.is_hip_architecture("gfx1200"):
-        return ARCH_TUNINGS["gfx1200"]
-    return ARCH_TUNINGS["gfx1201"]
+    """Resolve the self-contained tuning table for a supported AMD target, or ``None``."""
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 # ---------------------------------------------------------------------------
@@ -334,6 +324,5 @@ __all__ = [
     "match_sparse_union",
     "resolve_arch_tuning",
     "select_split_k",
-    "supports_target",
     "validate_tuning",
 ]

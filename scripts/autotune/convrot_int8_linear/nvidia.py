@@ -304,7 +304,7 @@ GEMM = register_stage(
             CandidateFamily(
                 nv_tuning.NvidiaGemmConfig,
                 name="NvidiaGemmConfig[gluon_tma]",
-                when=Guard("gluon_tma requires SM12x hardware", lambda t, _s: t.is_sm12x),
+                when=Guard("gluon_tma requires TMA hardware", lambda t, _s: t.supports_tma),
                 axes={
                     "kernel": "gluon_tma",
                     "block_m": 128,
