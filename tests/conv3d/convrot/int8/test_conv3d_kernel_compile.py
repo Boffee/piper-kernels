@@ -14,6 +14,7 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._conv3d.convrot.int8 import contracts, kernels
 from piper_kernels.ops._conv3d.convrot.int8._amd import backend as amd_backend
+from piper_kernels.ops._conv3d.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.ops._conv3d.convrot.int8._nvidia import backend as nv_backend
 from piper_kernels.ops._conv3d.convrot.int8._nvidia import tuning as nv_tuning
 
@@ -86,11 +87,13 @@ def _conv3d_source(
     }
     if runtime_specialized:
         constexprs["residual_stride_width"] = 1
+        out_rows = frames * height * width if causal else (height - 2) * (width - 2)
+        div16_indices = (0, 1, 2, 3, 4, 5, 6, 7) if out_rows % 16 == 0 else (0, 1, 2, 3, 4, 5, 7)
         return ASTSource(
             kernels.conv3d_kernel,
             signature,
             constexprs=constexprs,
-            attrs={(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 7)},
+            attrs={(i,): [["tt.divisibility", 16]] for i in div16_indices},
         )
     return ASTSource(kernels.conv3d_kernel, signature, constexprs=constexprs)
 
@@ -403,6 +406,25 @@ def test_amd_seeded_convolution_compile_invariants():
     if rocm_fences_only_lds():
         assert "global_inv" not in default_compiled.asm["amdgcn"]
 
+    _, wide_epilogue_compiled = _compile_conv3d(
+        target,
+        channels=256,
+        outputs=256,
+        rows=16384,
+        has_bias=True,
+        has_residual=True,
+        convolution_plan=contracts.ConvolutionPlan(128, 256, 64, 8, 2),
+    )
+    assert "v_wmma_i32" in wide_epilogue_compiled.asm["amdgcn"]
+    assert "0x155555" in wide_epilogue_compiled.asm["amdgcn"]
+    epilogue_scratch = re.search(
+        r"amdhsa_private_segment_fixed_size\s+(\d+)\b", wide_epilogue_compiled.asm["amdgcn"]
+    )
+    assert epilogue_scratch is not None
+    assert int(epilogue_scratch.group(1)) <= 768
+    if rocm_fences_only_lds():
+        assert "global_inv" not in wide_epilogue_compiled.asm["amdgcn"]
+
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm requires Linux")
 @pytest.mark.parametrize("channels", [64, 256, 4096])
@@ -426,3 +448,88 @@ def test_amd_preparation_compiles_without_intermediate_rounding(channels, dtype,
     assert compiled.asm["hsaco"]
     assert "arith.truncf" not in compiled.asm["ttir"]
     assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="ROCm requires Linux")
+def test_amd_production_preparation_rules_compile_without_spills() -> None:
+    """Verify every RDNA4 production preparation config compiles with zero VGPR/SGPR spills."""
+    target = GPUTarget("hip", "gfx1201", 32)
+    seen = {
+        (
+            channels,
+            fused,
+            amd_tuning.match_preparation_config(arch_tbl, channels=channels),
+        )
+        for arch_name in ("gfx1200", "gfx1201")
+        for arch_tbl in (amd_tuning.ARCH_TUNINGS[arch_name],)
+        for channels in (64, 128, 256, 512, 1024, 2048, 4096)
+        for fused in (False, True)
+    }
+    for channels, fused, cfg in sorted(seen, key=lambda item: (item[0], item[1], item[2].block_m)):
+        source = _prepare_source(
+            channels=channels,
+            group_size=64 if channels <= 128 else 256,
+            block_m=cfg.block_m,
+            fused=fused,
+            accelerator_backend="hip",
+            runtime_specialized=True,
+        )
+        compiled = triton.compile(source, target=target, options={"num_warps": cfg.num_warps})
+        assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"], (channels, fused, cfg)
+        assert ".sgpr_spill_count: 0" in compiled.asm["amdgcn"], (channels, fused, cfg)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="ROCm requires Linux")
+def test_amd_production_convolution_rules_compile_without_spills() -> None:
+    """Verify every RDNA4 production convolution rule compiles zero-spill on non-pow2 video dims."""
+    target = GPUTarget("hip", "gfx1201", 32)
+    unique_cfgs = {
+        (arch_tbl.convolution.use_int8_accumulator_seed, rule.cfg)
+        for arch_name in ("gfx1200", "gfx1201")
+        for arch_tbl in (amd_tuning.ARCH_TUNINGS[arch_name],)
+        for rule in arch_tbl.convolution.rules
+    }
+    for use_seed, cfg in sorted(
+        unique_cfgs,
+        key=lambda item: (
+            item[0],
+            item[1].block_m,
+            item[1].block_n,
+            item[1].block_k,
+            item[1].num_warps,
+            item[1].num_stages,
+        ),
+    ):
+        seed = 0x155555 if use_seed else 0
+        for spatial in ((5, 68, 120), (7, 29, 44)):
+            source = _conv3d_source(
+                channels=256,
+                spatial=spatial,
+                causal=True,
+                schedule=cfg,
+                has_bias=True,
+                has_residual=True,
+                residual_contiguous=True,
+                accumulator_seed=seed,
+                runtime_specialized=True,
+            )
+            compiled = triton.compile(
+                source,
+                target=target,
+                options={
+                    "num_warps": cfg.num_warps,
+                    "num_stages": cfg.num_stages,
+                    **lds_only_fence_options(True),
+                },
+            )
+            asm = compiled.asm["amdgcn"]
+            assert "v_wmma_i32" in asm, (spatial, use_seed, cfg)
+            assert ".vgpr_spill_count: 0" in asm, (spatial, use_seed, cfg)
+            assert ".sgpr_spill_count: 0" in asm, (spatial, use_seed, cfg)
+            assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", asm), (
+                spatial,
+                use_seed,
+                cfg,
+            )
+            if rocm_fences_only_lds():
+                assert "global_inv" not in asm, (spatial, use_seed, cfg)

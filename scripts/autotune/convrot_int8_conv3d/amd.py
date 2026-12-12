@@ -43,7 +43,7 @@ from ._harness import (
 type AmdPreparationShape = int | None
 type AmdConvolutionShape = tuple[int, int | None]
 
-_AMD_PREPARATION_SHAPES: tuple[AmdPreparationShape, ...] = (256, 512, 1024, 2048, None)
+_AMD_PREPARATION_SHAPES: tuple[AmdPreparationShape, ...] = (128, 256, 512, 1024, 2048, None)
 
 _AMD_CONVOLUTION_ROW_TIERS: tuple[int, ...] = (96, 1280, 5040, 20160, 40800)
 _AMD_CONVOLUTION_OUT_TIERS: tuple[int | None, ...] = (64, 128, 256, 512, None)
@@ -58,16 +58,18 @@ def _amd_preparation_probe_channels(shape: AmdPreparationShape) -> int:
     return 4096 if shape is None else shape
 
 
-def _amd_preparation_rows(channels: int) -> int:
-    if channels <= 256:
-        return 40800
+def _amd_preparation_workloads(channels: int) -> tuple[tuple[int, int], ...]:
+    if channels <= 128:
+        return ((64, 40800), (128, 40800))
+    if channels == 256:
+        return ((256, 40800), (256, 293760))
     if channels == 512:
-        return 20160
+        return ((512, 20160),)
     if channels == 1024:
-        return 5120
+        return ((1024, 5120),)
     if channels == 2048:
-        return 2048
-    return 1024
+        return ((2048, 2048),)
+    return ((channels, 1024),)
 
 
 def _match_amd_preparation_prod(
@@ -178,25 +180,26 @@ def _prepare_amd_preparation(
         shape: AmdPreparationShape,
     ) -> list[Callable[[amd_tuning.AmdPreparationConfig], torch.Tensor]]:
         channels = _amd_preparation_probe_channels(shape)
-        frames, height, width = spatial_dims_for_rows(_amd_preparation_rows(channels))
         out: list[Callable[[amd_tuning.AmdPreparationConfig], torch.Tensor]] = []
-        for gn in (False, True):
-            fix = make_preparation_fixture(
-                dev,
-                channels=channels,
-                frames=frames,
-                height=height,
-                width=width,
-                group_norm=gn,
-                seed=120 + channels + int(gn),
-            )
+        for idx, (ch, rows) in enumerate(_amd_preparation_workloads(channels)):
+            frames, height, width = spatial_dims_for_rows(rows)
+            for gn in (False, True):
+                fix = make_preparation_fixture(
+                    dev,
+                    channels=ch,
+                    frames=frames,
+                    height=height,
+                    width=width,
+                    group_norm=gn,
+                    seed=120 + ch + rows + int(gn) + idx,
+                )
 
-            def _make_runner(
-                f: PreparationFixture = fix,
-            ) -> Callable[[amd_tuning.AmdPreparationConfig], torch.Tensor]:
-                return lambda cfg: _run_fixture(f, cfg)
+                def _make_runner(
+                    f: PreparationFixture = fix,
+                ) -> Callable[[amd_tuning.AmdPreparationConfig], torch.Tensor]:
+                    return lambda cfg: _run_fixture(f, cfg)
 
-            out.append(_make_runner())
+                out.append(_make_runner())
         return out
 
     return StageHarness(
@@ -226,6 +229,83 @@ def _match_amd_convolution_prod(
     return amd_tuning.match_convolution_config(arch, rows=rows, outputs=outputs)
 
 
+def _amd_convolution_rule(
+    max_rows: int | None,
+    max_outputs: int | None,
+    cfg: amd_tuning.AmdConvolutionConfig,
+) -> amd_tuning.AmdConvolutionRule:
+    min_rows = 128 if cfg.block_m == 128 else (64 if cfg.block_n > 64 else None)
+    return amd_tuning.AmdConvolutionRule(
+        max_rows=max_rows,
+        max_outputs=max_outputs,
+        min_rows=min_rows,
+        min_tiles=64 if cfg.block_m == 128 else None,
+        require_aligned_n=(cfg.block_n == 256),
+        cfg=cfg,
+    )
+
+
+def _is_guarded_convolution_rule(rule: amd_tuning.AmdConvolutionRule) -> bool:
+    return (
+        rule.min_rows is not None
+        or rule.min_outputs is not None
+        or rule.min_tiles is not None
+        or rule.require_aligned_n
+    )
+
+
+def _append_amd_convolution_fallbacks(
+    rules: list[amd_tuning.AmdConvolutionRule],
+    report: StageReport[AmdConvolutionShape, amd_tuning.AmdConvolutionConfig],
+) -> None:
+    if rules[-1].require_aligned_n:
+        unaligned_cfg = next(
+            (
+                res.winner
+                for res in reversed(report.results)
+                if res.winner.block_m == 128 and res.winner.block_n == 128
+            ),
+            amd_tuning.AmdConvolutionConfig(128, 128, 64, 8, 2),
+        )
+        rules.append(
+            amd_tuning.AmdConvolutionRule(
+                min_rows=128,
+                min_outputs=128,
+                min_tiles=64,
+                cfg=unaligned_cfg,
+            )
+        )
+    last = rules[-1]
+    if (
+        last.max_rows is not None
+        or last.max_outputs is not None
+        or _is_guarded_convolution_rule(last)
+    ):
+        fallback_cfg = next(
+            (
+                res.winner
+                for res in reversed(report.results)
+                if res.winner.block_n == 64 and res.winner.block_m <= 64
+            ),
+            amd_tuning.AmdConvolutionConfig(32, 64, 64, 4, 2),
+        )
+        rules.append(amd_tuning.AmdConvolutionRule(cfg=fallback_cfg))
+
+
+def _smooth_amd_convolution_tier(
+    entries: list[tuple[int, amd_tuning.AmdConvolutionConfig]],
+) -> list[tuple[int, amd_tuning.AmdConvolutionConfig]]:
+    """Collapse isolated 1-point interior tie flip-flops across adjacent row tiers."""
+    ordered = sorted(entries, key=lambda item: item[0])
+    if len(ordered) <= 2:
+        return ordered
+    cfgs = [cfg for _, cfg in ordered]
+    for idx in range(1, len(cfgs) - 1):
+        if cfgs[idx - 1] == cfgs[idx + 1] and cfgs[idx] != cfgs[idx - 1]:
+            cfgs[idx] = cfgs[idx - 1]
+    return [(bound, cfg) for (bound, _), cfg in zip(ordered, cfgs, strict=True)]
+
+
 def build_amd_convolution_rules(
     report: StageReport[AmdConvolutionShape, amd_tuning.AmdConvolutionConfig],
 ) -> tuple[amd_tuning.AmdConvolutionRule, ...]:
@@ -237,7 +317,7 @@ def build_amd_convolution_rules(
 
     by_tier: dict[int | None, list[tuple[int | None, amd_tuning.AmdConvolutionConfig]]] = {}
     for out_tier, entries in raw_by_tier.items():
-        ordered = sorted(entries, key=lambda item: item[0])
+        ordered = _smooth_amd_convolution_tier(entries)
         runs: list[tuple[int, amd_tuning.AmdConvolutionConfig]] = []
         for bound, cfg in ordered:
             effective_bound = 127 if bound < 128 else bound
@@ -250,53 +330,34 @@ def build_amd_convolution_rules(
         ]
 
     ordered_tiers = sorted(by_tier, key=lambda t: (1 if t is None else 0, t or 0))
-    kept_tiers: list[int | None] = []
-    for idx, tier in enumerate(ordered_tiers):
-        if (
+    kept_tiers = [
+        tier
+        for idx, tier in enumerate(ordered_tiers)
+        if not (
             tier is not None
             and idx + 1 < len(ordered_tiers)
             and by_tier[tier] == by_tier[ordered_tiers[idx + 1]]
-        ):
-            continue
-        kept_tiers.append(tier)
+        )
+    ]
 
     rules: list[amd_tuning.AmdConvolutionRule] = []
     for tier in kept_tiers:
         for max_rows, cfg in by_tier[tier]:
-            require_aligned_n = cfg.block_n == 256
-            min_rows = 128 if cfg.block_m == 128 else None
-            min_tiles = 64 if cfg.block_m == 128 else None
-            rules.append(
-                amd_tuning.AmdConvolutionRule(
-                    max_rows=max_rows,
-                    max_outputs=tier,
-                    min_rows=min_rows,
-                    min_tiles=min_tiles,
-                    require_aligned_n=require_aligned_n,
-                    cfg=cfg,
-                )
+            rules.append(_amd_convolution_rule(max_rows, tier, cfg))
+        if tier == 64 and rules and _is_guarded_convolution_rule(rules[-1]):
+            narrow_cfg = next(
+                (
+                    cfg
+                    for _, cfg in sorted(raw_by_tier[64], key=lambda item: item[0], reverse=True)
+                    if cfg.block_m <= 64 and cfg.block_n == 64
+                ),
+                amd_tuning.AmdConvolutionConfig(32, 64, 64, 4, 2),
             )
+            rules.append(amd_tuning.AmdConvolutionRule(max_outputs=64, cfg=narrow_cfg))
     if not rules:
         raise ValueError("build_amd_convolution_rules received empty results")
 
-    last = rules[-1]
-    if (
-        last.max_rows is not None
-        or last.max_outputs is not None
-        or last.min_rows is not None
-        or last.min_outputs is not None
-        or last.min_tiles is not None
-        or last.require_aligned_n
-    ):
-        fallback_cfg = next(
-            (
-                res.winner
-                for res in reversed(report.results)
-                if res.winner.block_n <= 128 and res.winner.block_m <= 64
-            ),
-            amd_tuning.AmdConvolutionConfig(32, 64, 64, 4, 2),
-        )
-        rules.append(amd_tuning.AmdConvolutionRule(cfg=fallback_cfg))
+    _append_amd_convolution_fallbacks(rules, report)
     return tuple(rules)
 
 
@@ -405,10 +466,11 @@ def _prepare_amd_convolution(
         )
 
     def spills(_shape: AmdConvolutionShape, cfg: amd_tuning.AmdConvolutionConfig) -> int:
-        # Non-power-of-two spatial dims prevent constexpr division strength reduction.
-        probe_specs = [(64, max(128, cfg.block_n), 3, 17, 19)]
+        # Non-power-of-two spatial dims with volume % 4 == 0 prevent constexpr division
+        # folding while keeping FP16 NCTHW channel strides 8-byte aligned on RDNA4.
+        probe_specs = [(64, max(128, cfg.block_n), 3, 17, 20)]
         if prod.convolution.use_int8_accumulator_seed:
-            probe_specs.append((256, max(256, cfg.block_n), 9, 31, 31))
+            probe_specs.append((256, max(256, cfg.block_n), 7, 29, 44))
         probes: list[Callable[[], object]] = []
         for channels, outputs, frames, height, width in probe_specs:
             for with_epilogue in (False, True):
@@ -430,7 +492,7 @@ def _prepare_amd_convolution(
                 frames=frames,
                 height=height,
                 width=width,
-                with_bias_and_residual=False,
+                with_bias_and_residual=(idx == 1),
                 seed=220 + rows + outputs + channels + idx,
             )
 
@@ -492,7 +554,7 @@ CONVOLUTION = register_stage(
                     "block_n": (64, 128, 256),
                     "block_k": (32, 64, 128),
                     "num_warps": (4, 8),
-                    "num_stages": Refine((1, 2, 3), coarse=2),
+                    "num_stages": Refine((2, 3), coarse=2),
                 },
                 where=(
                     Guard(

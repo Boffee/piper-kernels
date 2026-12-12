@@ -175,6 +175,84 @@ def group_norm_finalize_stats_kernel(
 
 
 @triton.jit
+def _store_conv3d_epilogue(
+    accumulator,
+    channel_offsets,
+    valid_channels,
+    valid_rows,
+    output_channels,
+    output_volume: tl.constexpr,
+    batch,
+    output_position,
+    output_frame,
+    output_y,
+    output_x,
+    in_scale,
+    weight_scale_ptr,
+    bias_ptr,
+    bias_stride: tl.constexpr,
+    has_bias: tl.constexpr,
+    has_residual: tl.constexpr,
+    residual_contiguous: tl.constexpr,
+    residual_ptr,
+    residual_stride_batch,
+    residual_stride_channel,
+    residual_stride_frame,
+    residual_stride_height,
+    residual_stride_width,
+    output_ptr,
+    accumulator_seed: tl.constexpr,
+):
+    """Dequantize, apply optional bias/residual in FP32, and store one output column tile."""
+    if accumulator_seed != 0:
+        accumulator -= accumulator_seed
+    output = accumulator.to(tl.float32) * in_scale
+    weight_scale = tl.load(
+        weight_scale_ptr + channel_offsets,
+        mask=valid_channels,
+        other=0.0,
+    )
+    output *= weight_scale[None, :]
+    if has_bias:
+        bias = tl.load(bias_ptr + channel_offsets * bias_stride, mask=valid_channels, other=0.0)
+        output += bias[None, :]
+    output_offset = (
+        batch[:, None].to(tl.int64) * output_channels + channel_offsets[None, :]
+    ) * output_volume + output_position[:, None]
+    mask = valid_rows[:, None] & valid_channels[None, :]
+    if has_residual:
+        if residual_contiguous:
+            residual = tl.load(
+                residual_ptr + output_offset,
+                mask=mask,
+                other=0.0,
+            )
+        else:
+            residual_row = (
+                batch.to(tl.int64) * residual_stride_batch
+                + output_frame.to(tl.int64) * residual_stride_frame
+                + output_y.to(tl.int64) * residual_stride_height
+                + output_x.to(tl.int64) * residual_stride_width
+            )
+            residual_pointers = (
+                residual_ptr
+                + residual_row[:, None]
+                + channel_offsets[None, :].to(tl.int64) * residual_stride_channel
+            )
+            residual = tl.load(
+                residual_pointers,
+                mask=mask,
+                other=0.0,
+            )
+        output += residual.to(tl.float32)
+    tl.store(
+        output_ptr + output_offset,
+        output,
+        mask=mask,
+    )
+
+
+@triton.jit
 def conv3d_kernel(  # noqa: PLR0915
     input_ptr,
     weight_ptr,
@@ -216,10 +294,13 @@ def conv3d_kernel(  # noqa: PLR0915
     accumulator_seed: tl.constexpr,
 ):
     """Apply 3x3x3 ConvRot with explicit padding and one INT32 reduction."""
+    # Split full-VGPR 128x256 residual tiles into two 128x128 accumulators sharing the
+    # activation gather so FP32 output + FP32 residual epilogue fits within 256 VGPRs/lane.
+    split_n: tl.constexpr = tl.constexpr(
+        has_residual and (not use_weight_descriptor) and (block_m >= 128) and (block_n >= 256)
+    )
     row_offsets = tl.program_id(0) * block_m + tl.arange(0, block_m)
-    channel_offsets = tl.program_id(1) * block_n + tl.arange(0, block_n)
     valid_rows = row_offsets < output_rows
-    valid_channels = channel_offsets < output_channels
     output_volume: tl.constexpr = output_frames * output_height * output_width
     batch = row_offsets // output_volume
     output_position = row_offsets % output_volume
@@ -229,7 +310,13 @@ def conv3d_kernel(  # noqa: PLR0915
     output_x = output_spatial % output_width
     reduction: tl.constexpr = 27 * input_channels
     reduction_offsets = tl.arange(0, block_k)
-    accumulator = tl.full((block_m, block_n), accumulator_seed, dtype=tl.int32)
+    tile_n: tl.constexpr = (block_n // 2) if split_n else block_n
+    cols0 = tl.program_id(1) * block_n + tl.arange(0, tile_n)
+    valid_cols0 = cols0 < output_channels
+    acc0 = tl.full((block_m, tile_n), accumulator_seed, dtype=tl.int32)
+    cols1 = cols0 + tile_n
+    valid_cols1 = cols1 < output_channels
+    acc1 = tl.full((block_m, tile_n), accumulator_seed, dtype=tl.int32)
 
     for reduction_start in tl.range(  # pyright: ignore[reportGeneralTypeIssues]
         0,
@@ -271,66 +358,89 @@ def conv3d_kernel(  # noqa: PLR0915
             other=0,
         )
         if use_weight_descriptor:
-            weight_values = weight_ptr.load([tl.program_id(1) * block_n, reduction_start]).T
+            weight_values0 = weight_ptr.load([tl.program_id(1) * block_n, reduction_start]).T
         else:
-            weight_pointers = (
-                weight_ptr + channel_offsets[None, :].to(tl.int64) * reduction + k[:, None]
-            )
-            weight_values = tl.load(
-                weight_pointers,
-                mask=(k[:, None] < reduction) & valid_channels[None, :],
+            weight_pointers0 = weight_ptr + cols0[None, :].to(tl.int64) * reduction + k[:, None]
+            weight_values0 = tl.load(
+                weight_pointers0,
+                mask=(k[:, None] < reduction) & valid_cols0[None, :],
                 other=0,
             )
         if accumulator_seed != 0:
-            accumulator = tl.dot(input_values, weight_values, accumulator)
+            acc0 = tl.dot(input_values, weight_values0, acc0)
         else:
-            accumulator += tl.dot(input_values, weight_values)
+            acc0 += tl.dot(input_values, weight_values0)
+        if split_n:
+            weight_pointers1 = weight_ptr + cols1[None, :].to(tl.int64) * reduction + k[:, None]
+            weight_values1 = tl.load(
+                weight_pointers1,
+                mask=(k[:, None] < reduction) & valid_cols1[None, :],
+                other=0,
+            )
+            if accumulator_seed != 0:
+                acc1 = tl.dot(input_values, weight_values1, acc1)
+            else:
+                acc1 += tl.dot(input_values, weight_values1)
 
-    if accumulator_seed != 0:
-        accumulator -= accumulator_seed
-    output = accumulator.to(tl.float32) * tl.load(input_scale)
-    weight_scale = tl.load(
-        weight_scale_ptr + channel_offsets,
-        mask=valid_channels,
-        other=0.0,
+    in_scale = tl.load(input_scale)
+    _store_conv3d_epilogue(
+        acc0,
+        cols0,
+        valid_cols0,
+        valid_rows,
+        output_channels,
+        output_volume,
+        batch,
+        output_position,
+        output_frame,
+        output_y,
+        output_x,
+        in_scale,
+        weight_scale_ptr,
+        bias_ptr,
+        bias_stride,
+        has_bias,
+        has_residual,
+        residual_contiguous,
+        residual_ptr,
+        residual_stride_batch,
+        residual_stride_channel,
+        residual_stride_frame,
+        residual_stride_height,
+        residual_stride_width,
+        output_ptr,
+        accumulator_seed,
     )
-    output *= weight_scale[None, :]
-    if has_bias:
-        bias = tl.load(bias_ptr + channel_offsets * bias_stride, mask=valid_channels, other=0.0)
-        output += bias[None, :]
-    output_offset = (
-        batch[:, None].to(tl.int64) * output_channels + channel_offsets[None, :]
-    ) * output_volume + output_position[:, None]
-    if has_residual:
-        if residual_contiguous:
-            residual = tl.load(
-                residual_ptr + output_offset,
-                mask=valid_rows[:, None] & valid_channels[None, :],
-                other=0.0,
-            )
-        else:
-            residual_row = (
-                batch.to(tl.int64) * residual_stride_batch
-                + output_frame.to(tl.int64) * residual_stride_frame
-                + output_y.to(tl.int64) * residual_stride_height
-                + output_x.to(tl.int64) * residual_stride_width
-            )
-            residual_pointers = (
-                residual_ptr
-                + residual_row[:, None]
-                + channel_offsets[None, :].to(tl.int64) * residual_stride_channel
-            )
-            residual = tl.load(
-                residual_pointers,
-                mask=valid_rows[:, None] & valid_channels[None, :],
-                other=0.0,
-            )
-        output += residual.to(tl.float32)
-    tl.store(
-        output_ptr + output_offset,
-        output,
-        mask=valid_rows[:, None] & valid_channels[None, :],
-    )
+    if split_n:
+        tl.debug_barrier()
+        _store_conv3d_epilogue(
+            acc1,
+            cols1,
+            valid_cols1,
+            valid_rows,
+            output_channels,
+            output_volume,
+            batch,
+            output_position,
+            output_frame,
+            output_y,
+            output_x,
+            in_scale,
+            weight_scale_ptr,
+            bias_ptr,
+            bias_stride,
+            has_bias,
+            has_residual,
+            residual_contiguous,
+            residual_ptr,
+            residual_stride_batch,
+            residual_stride_channel,
+            residual_stride_frame,
+            residual_stride_height,
+            residual_stride_width,
+            output_ptr,
+            accumulator_seed,
+        )
 
 
 __all__ = [
