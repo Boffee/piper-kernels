@@ -160,7 +160,7 @@ def test_matmul_uses_one_launch_and_only_metadata(monkeypatch, backend, target, 
 
 @pytest.mark.parametrize(
     ("architecture", "rows", "block_m"),
-    [("sm120", None, 128), ("sm120", 512, 64), ("sm89", None, 128), ("sm86", 256, 64)],
+    [("sm120", None, 128), ("sm120", 512, 64), ("sm89", None, 256), ("sm86", 256, 64)],
 )
 def test_nvidia_planner_needs_no_device_properties_with_explicit_target(
     monkeypatch, architecture, rows, block_m
@@ -211,7 +211,7 @@ def test_triton_tail_scheduling_is_independent_of_bias_rounding(
         ("sm90", 4096, 1000, None, 16),
         ("sm120", 4096, 1000, (128, 128, 128, 4, 2), 0),
         ("sm120", 64, 1000, None, 0),
-        ("sm89", 8192, 96, None, 16),
+        ("sm89", 8192, 96, None, 8),
         ("sm89", 256, 1000, None, 0),
         ("sm89", 4, 1000, None, 0),
         ("sm86", 8192, 96, (128, 256, 128, 8, 3), 16),
@@ -261,7 +261,7 @@ def test_nvidia_launch_grouping_follows_the_plan(
 
 @pytest.mark.parametrize(
     ("rows", "n", "block_m", "block_n", "num_warps"),
-    [(4096, 2000, 128, 128, 4), (4096, 8192, 128, 256, 8)],
+    [(4096, 2000, 128, 256, 8), (4096, 8192, 256, 128, 8)],
 )
 @pytest.mark.parametrize("paired", [False, True])
 def test_sm8x_wide_projections_launch_the_gluon_kernel(

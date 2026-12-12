@@ -9,6 +9,7 @@ from functools import cache
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import triton as shared_triton
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nv_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import kernels as nv_kernels
@@ -38,7 +39,9 @@ _NVIDIA_GEMM_SHAPES: tuple[tuple[int, int | None], ...] = tuple(
 )
 
 
-def _nvidia_gemm_workloads(out_tier: int | None) -> tuple[tuple[int, int], ...]:
+def _nvidia_gemm_workloads(
+    out_tier: int | None, *, is_sm8x: bool = False
+) -> tuple[tuple[int, int], ...]:
     """Return representative ``(out_features, in_features)`` pairs for one output-width tier."""
     if out_tier is None:
         return ((14336, 4096), (8192, 8192))
@@ -46,6 +49,8 @@ def _nvidia_gemm_workloads(out_tier: int | None) -> tuple[tuple[int, int], ...]:
         return ((4096, 4096), (4096, 12288))
     if out_tier == 1024:
         return ((1024, 4096), (1024, 8192))
+    if is_sm8x and out_tier == 64:
+        return ((64, 4096), (128, 8192))
     return ((out_tier, 4096), (out_tier, 8192))
 
 
@@ -57,8 +62,72 @@ def _match_nv_gemm_prod(
     return nv_tuning.match_gemm_config(arch, rows=rows, out_features=probe_n)
 
 
+def _cap_tier_block_m(
+    rows: list[int], cfgs: list[nv_tuning.NvidiaGemmConfig], *, limit: int = 3
+) -> None:
+    """Drop lowest-row-weight interior ``block_m`` tiles in place until ``<= limit`` remain."""
+    while len({c.block_m for c in cfgs}) > limit:
+        distinct = sorted({c.block_m for c in cfgs})
+        interior = distinct[1:-1]
+        drop_bm = min(
+            interior,
+            key=lambda bm: (sum(rows[i] for i, c in enumerate(cfgs) if c.block_m == bm), bm),
+        )
+        old = list(cfgs)
+        for i, c in enumerate(old):
+            if c.block_m != drop_bm:
+                continue
+            prev_cfg = next(
+                (old[j] for j in range(i - 1, -1, -1) if old[j].block_m != drop_bm), None
+            )
+            next_cfg = next(
+                (old[j] for j in range(i + 1, len(old)) if old[j].block_m != drop_bm), None
+            )
+            if next_cfg is not None and rows[i] >= next_cfg.block_m and next_cfg.kernel == c.kernel:
+                cfgs[i] = next_cfg
+            elif prev_cfg is not None:
+                cfgs[i] = prev_cfg
+            elif next_cfg is not None:
+                cfgs[i] = next_cfg
+
+
+def _cap_tier_configs(
+    rows: list[int], cfgs: list[nv_tuning.NvidiaGemmConfig], *, limit: int = 3
+) -> None:
+    """Collapse same-``block_m`` sub-variants in place until ``len(set(cfgs)) <= limit``."""
+    while len(set(cfgs)) > limit:
+        by_bm: dict[int, list[int]] = {}
+        for idx, cfg in enumerate(cfgs):
+            by_bm.setdefault(cfg.block_m, []).append(idx)
+        multi_slices = [idxs for idxs in by_bm.values() if len({cfgs[i] for i in idxs}) > 1]
+        if not multi_slices:
+            break
+        idxs = multi_slices[0]
+        protected = {cfgs[-1]}
+        distinct_in_slice = list(dict.fromkeys(cfgs[i] for i in idxs))
+        candidates = [c for c in distinct_in_slice if c not in protected and c != cfgs[0]] or [
+            c for c in distinct_in_slice if c not in protected
+        ]
+        drop_cfg = min(
+            candidates,
+            key=lambda c: (
+                sum(rows[i] for i in idxs if cfgs[i] == c),
+                max(i for i in idxs if cfgs[i] == c),
+            ),
+        )
+        for i in list(idxs):
+            if cfgs[i] == drop_cfg:
+                nearest = min(
+                    (j for j in idxs if cfgs[j] != drop_cfg),
+                    key=lambda j: (abs(j - i), -j),
+                )
+                cfgs[i] = cfgs[nearest]
+
+
 def _smooth_nvidia_tier(
     entries: list[tuple[int, nv_tuning.NvidiaGemmConfig]],
+    *,
+    cap_distinct_configs: bool = False,
 ) -> list[tuple[int, nv_tuning.NvidiaGemmConfig]]:
     """Enforce monotonic ``block_m`` (<=3 tiles) and remove wave-cliff or 1-point flip-flops."""
     if len(entries) <= 1:
@@ -76,9 +145,12 @@ def _smooth_nvidia_tier(
             if cfgs[i].kernel == "triton":
                 cfgs[i] = steady
 
-    # 2. Enforce monotonically non-decreasing block_m as rows grow so sub-us noise ties never
-    #    create non-monotonic tile zigzags (preferring the preceding lower-M neighbor's tile).
-    for i in range(1, len(cfgs)):
+    # 2. Enforce monotonically non-decreasing block_m as rows grow while preserving steady
+    #    cfgs[-1] (clamping any intermediate overshoot > steady.block_m first).
+    for i in range(len(cfgs) - 1):
+        if cfgs[i].block_m > steady.block_m:
+            cfgs[i] = steady
+    for i in range(1, len(cfgs) - 1):
         if cfgs[i].block_m < cfgs[i - 1].block_m:
             cfgs[i] = cfgs[i - 1]
 
@@ -88,13 +160,10 @@ def _smooth_nvidia_tier(
             cfgs[i] = cfgs[i - 1]
 
     # 4. Cap distinct block_m tiles per output-width tier at <= 3 to bound compiled kernel cache.
-    while len({c.block_m for c in cfgs}) > 3:
-        distinct = sorted({c.block_m for c in cfgs})
-        interior = distinct[1:-1]
-        drop_bm = min(interior, key=lambda bm: sum(1 for c in cfgs if c.block_m == bm))
-        for i, c in enumerate(cfgs):
-            if c.block_m == drop_bm:
-                cfgs[i] = cfgs[i - 1] if i > 0 else cfgs[i + 1]
+    _cap_tier_block_m(rows, cfgs, limit=3)
+
+    if cap_distinct_configs:
+        _cap_tier_configs(rows, cfgs, limit=3)
 
     return list(zip(rows, cfgs, strict=True))
 
@@ -108,9 +177,15 @@ def build_nvidia_gemm_rules(
         rows, out_tier = res.shape
         raw_by_tier.setdefault(out_tier, []).append((rows, res.winner))
 
+    is_sm8x = bool(report.results) and all(
+        not r.winner.specialize_m and r.winner.kernel != "gluon_tma" for r in report.results
+    )
     by_tier: dict[int | None, list[tuple[int | None, nv_tuning.NvidiaGemmConfig]]] = {}
     for out_tier, entries in raw_by_tier.items():
-        smoothed = _smooth_nvidia_tier(sorted(entries, key=lambda item: item[0]))
+        smoothed = _smooth_nvidia_tier(
+            sorted(entries, key=lambda item: item[0]),
+            cap_distinct_configs=is_sm8x,
+        )
         runs: list[tuple[int, nv_tuning.NvidiaGemmConfig]] = []
         for bound, cfg in smoothed:
             if runs and runs[-1][1] == cfg:
@@ -139,11 +214,12 @@ def build_nvidia_gemm_rules(
 
     rules: list[nv_tuning.NvidiaGemmRule] = []
     for tier in kept_tiers:
+        rule_out_features = 128 if (is_sm8x and tier == 64) else tier
         for max_rows, cfg in by_tier[tier]:
             rules.append(
                 nv_tuning.NvidiaGemmRule(
                     max_rows=max_rows,
-                    max_out_features=tier,
+                    max_out_features=rule_out_features,
                     cfg=cfg,
                 )
             )
@@ -199,6 +275,8 @@ def _prepare_nv_gemm(
             dev, rows=m, out_features=n, in_features=k, seed=700 + m + n + k
         )
 
+    num_sms = device_sm_count(dev)
+
     def spills(_shape: tuple[int, int | None], cfg: nv_tuning.NvidiaGemmConfig) -> int:
         be = make_be(cfg)
         if cfg.kernel == "gluon_tma":
@@ -243,14 +321,40 @@ def _prepare_nv_gemm(
                             o, logical_dtype=f.dtype, execution_plan=p, target=target
                         )
                     )
-        return triton_spills(kernel, probes)
+        gemm_spills = triton_spills(kernel, probes)
+        splitk_spills = 0
+        if (
+            cfg.block_m <= 16
+            and cfg.group_m == 0
+            and shared_triton.select_int8_split_k(
+                num_sms,
+                rows=1,
+                out_features=512,
+                in_features=16384,
+                block_m=cfg.block_m,
+                block_n=cfg.block_n,
+                block_k=cfg.block_k,
+                group_m=0,
+            )
+            > 1
+        ):
+            fix_sk = _spill_fixture(1, 512, 16384)
+            plan_sk = resolve_plan(cfg, 16384)
+            sk_probes: list[Callable[[], object]] = [
+                lambda f=fix_sk, o=ops, p=plan_sk: be.launch_prepared_linear(
+                    o, logical_dtype=f.dtype, execution_plan=p, target=target
+                )
+                for ops in (fix_sk.operands, fix_sk.bias_operands)
+            ]
+            splitk_spills = triton_spills(shared_triton.int8_gemm_splitk_kernel, sk_probes)
+        return max(gemm_spills, splitk_spills)
 
     def runners(
         shape: tuple[int, int | None],
     ) -> list[Callable[[nv_tuning.NvidiaGemmConfig], torch.Tensor]]:
         rows, out_tier = shape
         out: list[Callable[[nv_tuning.NvidiaGemmConfig], torch.Tensor]] = []
-        for n, k in _nvidia_gemm_workloads(out_tier):
+        for n, k in _nvidia_gemm_workloads(out_tier, is_sm8x=not target.is_sm12x):
             fix = make_prepared_fixture(
                 dev, rows=rows, out_features=n, in_features=k, seed=100 + rows + n + k
             )
@@ -297,7 +401,10 @@ GEMM = register_stage(
                     "block_k": (64, 128),
                     "num_warps": (2, 4, 8),
                     "num_stages": Refine((2, 3, 4), coarse=3),
-                    "group_m": Refine((0, 8, 16), coarse=0),
+                    "group_m": Refine(
+                        (0, 8, 16),
+                        coarse=lambda t, s, _v: 16 if (not t.is_sm12x and s[0] == 8192) else 0,
+                    ),
                     "specialize_m": lambda t, _s: (True,) if t.is_sm12x else (False,),
                 },
                 derive={
@@ -313,6 +420,10 @@ GEMM = register_stage(
                     Guard(
                         "L2 tile swizzling (group_m > 0) only applies to large 128-row tiles",
                         lambda _t, _s, c: c.group_m == 0 or c.block_m >= 128,
+                    ),
+                    Guard(
+                        "SM8x unbounded-M catch-all rules use L2 tile swizzling (group_m > 0)",
+                        lambda t, s, c: t.is_sm12x or s[0] != 8192 or c.group_m > 0,
                     ),
                 ),
             ),
@@ -332,6 +443,12 @@ GEMM = register_stage(
                     "specialize_m": False,
                     "explicit_bias_fma": True,
                 },
+                where=(
+                    Guard(
+                        "SM8x unbounded-M catch-all rules use L2 tile swizzling (group_m > 0)",
+                        lambda t, s, c: t.is_sm12x or s[0] != 8192 or c.group_m > 0,
+                    ),
+                ),
             ),
             CandidateFamily(
                 nv_tuning.NvidiaGemmConfig,

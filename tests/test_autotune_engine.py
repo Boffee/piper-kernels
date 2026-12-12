@@ -1126,6 +1126,14 @@ def test_convrot_int8_linear_rule_compression() -> None:
     )
     assert "NvidiaGemmConfig[gluon_tma]" in nv_int8_desc
     assert "Production coverage: 40/40" in nv_int8_desc
+    for nv_arch in ("sm80", "sm89", "sm120"):
+        nv_target = AcceleratorTarget("cuda", nv_arch)
+        nv_validator = engine.make_candidate_validator(nv_int8_stages.GEMM, nv_target)
+        for shape in nv_int8_stages.GEMM.shapes:
+            core, _ = engine.expand_coarse_space(
+                nv_int8_stages.GEMM.space, nv_target, shape, validator=nv_validator
+            )
+            assert core, (nv_arch, shape)
     amd_int8_desc = engine.describe_stage_space(
         amd_int8_stages.GEMM, AcceleratorTarget("hip", "gfx1201")
     )
@@ -1661,3 +1669,67 @@ def test_autotune_plugin_layout_matches_stage_divergence() -> None:
         "neutral *Config -> flat scripts/autotune/<op>.py; >1 stage or Nvidia*/Amd* *Config -> "
         f"scripts/autotune/<op>/{{__init__.py, amd.py, nvidia.py}}): {offenders}"
     )
+
+
+def test_convrot_int8_sm8x_tier_smoothing_caps_distinct_configs() -> None:
+    """Verify SM8x dynamic-M smoothing caps configs, preserves steady, and maps N<=128."""
+    sm89_desc = engine.describe_stage_space(nv_int8_stages.GEMM, AcceleratorTarget("cuda", "sm89"))
+    assert "Production coverage: 40/40" in sm89_desc
+    assert "NvidiaGemmConfig[gluon_tma] (active on 0/40 shapes)" in sm89_desc
+
+    cfg_cls = nv_int8_stages.nv_tuning.NvidiaGemmConfig
+    c_16_a = cfg_cls("triton", 16, 64, 128, 4, 4, 0, False, True)
+    c_16_b = cfg_cls("triton", 16, 32, 128, 4, 4, 0, False, True)
+    c_32 = cfg_cls("triton", 32, 32, 128, 2, 3, 0, False, True)
+    c_64_a = cfg_cls("triton", 64, 64, 128, 4, 4, 0, False, True)
+    c_64_b = cfg_cls("triton", 64, 128, 128, 4, 3, 0, False, True)
+    c_128_triton = cfg_cls("triton", 128, 64, 128, 4, 3, 16, False, True)
+    c_gluon_256 = cfg_cls("gluon_async_copy", 256, 128, 64, 8, 3, 16, False, True)
+    c_gluon_128 = cfg_cls("gluon_async_copy", 128, 256, 64, 8, 3, 16, False, True)
+
+    sm89_report = engine.StageReport(
+        name="convrot_int8_linear.gemm (cuda:sm89)",
+        results=(
+            # Narrow tier (64) should emit max_out_features=128 on SM8x.
+            engine.ShapeResult((16, 64), c_16_a, 1.0, 0, c_16_a, 1.0, 1),
+            engine.ShapeResult((8192, 64), c_128_triton, 1.0, 0, c_128_triton, 1.0, 1),
+            # Tier 4096: steady cfgs[-1] (bm=128, group_m=16) is preserved over M=2048 bm=256,
+            # and row-weighted capping drops low-work bm=32 rather than demoting M=512..1024.
+            engine.ShapeResult((16, 4096), c_16_b, 1.0, 0, c_16_a, 1.0, 1),
+            engine.ShapeResult((32, 4096), c_16_b, 1.0, 0, c_16_a, 1.0, 1),
+            engine.ShapeResult((64, 4096), c_32, 1.0, 0, c_64_a, 1.0, 1),
+            engine.ShapeResult((128, 4096), c_32, 1.0, 0, c_64_a, 1.0, 1),
+            engine.ShapeResult((256, 4096), c_64_a, 1.0, 0, c_64_a, 1.0, 1),
+            engine.ShapeResult((512, 4096), c_128_triton, 1.0, 0, c_gluon_128, 1.0, 1),
+            engine.ShapeResult((1024, 4096), c_128_triton, 1.0, 0, c_gluon_128, 1.0, 1),
+            engine.ShapeResult((2048, 4096), c_gluon_256, 1.0, 0, c_gluon_128, 1.0, 1),
+            engine.ShapeResult((8192, 4096), c_gluon_128, 1.0, 0, c_gluon_128, 1.0, 1),
+            # Catch-all tier caps same-block_m sub-variants deterministically.
+            engine.ShapeResult((16, None), c_16_a, 1.0, 0, c_16_a, 1.0, 1),
+            engine.ShapeResult((32, None), c_16_b, 1.0, 0, c_16_a, 1.0, 1),
+            engine.ShapeResult((64, None), c_64_a, 1.0, 0, c_64_a, 1.0, 1),
+            engine.ShapeResult((128, None), c_64_b, 1.0, 0, c_64_a, 1.0, 1),
+            engine.ShapeResult((256, None), c_64_a, 1.0, 0, c_64_a, 1.0, 1),
+            engine.ShapeResult((1024, None), c_gluon_128, 1.0, 0, c_gluon_128, 1.0, 1),
+            engine.ShapeResult((8192, None), c_gluon_128, 1.0, 0, c_gluon_128, 1.0, 1),
+        ),
+        prep_s=0.0,
+        coarse_s=0.0,
+        fine_s=0.0,
+    )
+    rules = nv_int8_stages.build_nvidia_gemm_rules(sm89_report)
+    narrow_rules = [r for r in rules if r.max_out_features == 128]
+    assert len(narrow_rules) == 2
+    assert narrow_rules[-1].cfg == c_128_triton
+
+    tier_4096 = [r for r in rules if r.max_out_features == 4096]
+    assert len(tier_4096) <= 3
+    assert [r.cfg.block_m for r in tier_4096] == sorted(r.cfg.block_m for r in tier_4096)
+    assert tier_4096[-1].cfg == c_gluon_128
+    assert all(r.cfg != c_32 for r in tier_4096)
+
+    catch_all = [r for r in rules if r.max_out_features is None]
+    assert len({r.cfg for r in catch_all}) <= 3
+    assert [r.cfg.block_m for r in catch_all] == sorted(r.cfg.block_m for r in catch_all)
+    assert catch_all[0].cfg == c_16_a
+    assert catch_all[-1].cfg == c_gluon_128

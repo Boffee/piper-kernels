@@ -263,9 +263,10 @@ def test_all_sm8x_architectures_share_the_same_schedule():
                 rows=rows,
                 out_features=out_features,
             )
-            for arch in _SM8X_ARCHITECTURES
+            for arch in ("sm80", "sm86", "sm87")
         ]
         assert all(plan == plans[0] for plan in plans)
+    assert nvidia_tuning.ARCH_TUNINGS["sm89"] != nvidia_tuning.ARCH_TUNINGS["sm80"]
 
 
 @pytest.mark.parametrize(
@@ -640,3 +641,50 @@ def test_amd_validate_tuning_rejects_short_batch_and_fast_path_violations(
     )
     with pytest.raises(ValueError, match=match):
         amd_tuning.validate_tuning(bad_table, arch="gfx1201")
+
+
+def test_allow_dp4a_gemv_decoupled_from_entry_gemm_tile() -> None:
+    """Verify SM8x dp4a GEMV eligibility tracks entry-regime plans regardless of GEMM tile shape."""
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    sm89_arch = nvidia_tuning.ARCH_TUNINGS["sm89"]
+    custom_entry = nvidia_tuning.NvidiaGemmConfig(
+        kernel="triton",
+        block_m=32,
+        block_n=64,
+        block_k=128,
+        num_warps=4,
+        num_stages=4,
+        group_m=0,
+        specialize_m=False,
+        explicit_bias_fma=True,
+    )
+    custom_arch = replace(
+        sm89_arch,
+        gemm=replace(
+            sm89_arch.gemm,
+            rules=(
+                nvidia_tuning.NvidiaGemmRule(max_rows=32, cfg=custom_entry),
+                sm89_arch.gemm.rules[-1],
+            ),
+        ),
+    )
+    be = nvidia_backend.make_backend(custom_arch)
+
+    entry_plan = be.select_execution_plan(sm89, in_features=4096, rows=4, out_features=4096)
+    assert entry_plan.gemm_block_m == 32
+    assert entry_plan.allow_dp4a_gemv is True
+
+    large_plan = be.select_execution_plan(sm89, in_features=4096, rows=2048, out_features=4096)
+    assert large_plan.allow_dp4a_gemv is False
+
+    shape_free = be.select_execution_plan(sm89, in_features=4096)
+    assert shape_free.allow_dp4a_gemv is False
+
+    sm120_plan = nvidia_backend.BACKEND.select_execution_plan(
+        _SM120, in_features=4096, rows=4, out_features=4096
+    )
+    assert sm120_plan.allow_dp4a_gemv is False
+    assert nvidia_backend.BACKEND.baseline_execution_plan(in_features=4096).allow_dp4a_gemv is False
+    assert nvidia_backend.BACKEND.grouped_triton_plan(entry_plan).allow_dp4a_gemv is False
+    with pytest.raises(ValueError, match="allow_dp4a_gemv must be boolean"):
+        replace(entry_plan, allow_dp4a_gemv=1)  # type: ignore[arg-type]

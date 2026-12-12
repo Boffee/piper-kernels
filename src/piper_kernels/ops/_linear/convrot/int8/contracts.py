@@ -33,11 +33,12 @@ class LinearExecutionPlan:
     gemm_kernel: str = "triton"
     triton_specialize_m: bool = True
     triton_explicit_bias_fma: bool = False
+    allow_dp4a_gemv: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.fuse_rotation_quantization, bool):
             raise ValueError("ConvRot preparation fusion choice must be boolean")
-        for name in ("triton_specialize_m", "triton_explicit_bias_fma"):
+        for name in ("triton_specialize_m", "triton_explicit_bias_fma", "allow_dp4a_gemv"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"ConvRot {name} must be boolean")
         if isinstance(self.gemm_group_m, bool) or not isinstance(self.gemm_group_m, int):
@@ -54,6 +55,7 @@ class LinearExecutionPlan:
                 "gemm_kernel",
                 "triton_specialize_m",
                 "triton_explicit_bias_fma",
+                "allow_dp4a_gemv",
             ):
                 continue
             value = getattr(self, name)

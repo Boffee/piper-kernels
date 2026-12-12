@@ -60,7 +60,9 @@ def _dp4a_shape_eligible(gv: NvidiaGemvTuning, m: int, total_n: int, k: int) -> 
     )
 
 
-def _gemm_config_to_plan(in_features: int, cfg: NvidiaGemmConfig) -> LinearExecutionPlan:
+def _gemm_config_to_plan(
+    in_features: int, cfg: NvidiaGemmConfig, *, allow_dp4a_gemv: bool = False
+) -> LinearExecutionPlan:
     fused_chunks = fused_preparation_chunks(in_features)
     fused_num_warps = 4 if fused_chunks is None else fused_preparation_warps(fused_chunks[1])
     return LinearExecutionPlan(
@@ -77,6 +79,7 @@ def _gemm_config_to_plan(in_features: int, cfg: NvidiaGemmConfig) -> LinearExecu
         gemm_kernel=cfg.kernel,
         triton_specialize_m=cfg.specialize_m,
         triton_explicit_bias_fma=cfg.explicit_bias_fma,
+        allow_dp4a_gemv=allow_dp4a_gemv,
     )
 
 
@@ -92,6 +95,7 @@ def _replace_gemm_config(plan: LinearExecutionPlan, cfg: NvidiaGemmConfig) -> Li
         gemm_kernel=cfg.kernel,
         triton_specialize_m=cfg.specialize_m,
         triton_explicit_bias_fma=cfg.explicit_bias_fma,
+        allow_dp4a_gemv=False,
     )
 
 
@@ -136,7 +140,13 @@ class NvidiaBackend:
         if arch is None:
             raise ValueError(f"ConvRot INT8 execution has no optimized tuning for {target}")
         cfg = match_gemm_config(arch, rows=rows, out_features=out_features)
-        return _gemm_config_to_plan(in_features, cfg)
+        allow_gemv = (
+            arch.gemv.max_rows > 0
+            and bool(rows)
+            and bool(out_features)
+            and cfg == match_gemm_config(arch, rows=1, out_features=out_features)
+        )
+        return _gemm_config_to_plan(in_features, cfg, allow_dp4a_gemv=allow_gemv)
 
     @staticmethod
     def validate_execution_plan(
@@ -214,9 +224,7 @@ class NvidiaBackend:
     ) -> bool:
         m, k = operands.input_qdata.shape
         if (
-            m > 4
-            or plan.gemm_block_m != 16
-            or plan.gemm_block_n != 64
+            not plan.allow_dp4a_gemv
             or plan.gemm_kernel != "triton"
             or plan.gemm_specialize_m
             or not plan.gemm_explicit_bias_fma

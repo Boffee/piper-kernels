@@ -14,6 +14,7 @@ from piper_kernels.ops._linear.convrot.int8 import _multi_triton
 from piper_kernels.ops._linear.convrot.int8 import triton as kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import kernels as nv_kernels
+from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nvidia_tuning
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 
 gemv = nv_kernels
@@ -417,6 +418,98 @@ def test_sm120_tma_ragged_stride_compiles_without_spills(output, paired):
             divisible_stride=False,
         )
     )
+
+
+@pytest.mark.parametrize(("architecture", "arch_key"), [(89, "sm89"), (120, "sm120")])
+@pytest.mark.parametrize("aligned_nk", [True, False])
+def test_autotuned_nvidia_production_gemm_rules_compile_without_spills(
+    architecture: int, arch_key: str, aligned_nk: bool
+) -> None:
+    """Verify every autotuned sm89/sm120 production GEMM rule compiles with zero spill stores."""
+    target = GPUTarget("cuda", architecture, 32)
+    seen: set[nvidia_tuning.NvidiaGemmConfig] = set()
+    signature = {
+        "input_ptr": "*i8",
+        "weight_ptr": "*i8",
+        "output_ptr": "*bf16",
+        "input_scale_ptr": "*fp32",
+        "weight_scale_ptr": "*fp32",
+        "bias_ptr": "*bf16",
+        "second_weight_ptr": "*i8",
+        "second_scale_ptr": "*fp32",
+        "second_bias_ptr": "*bf16",
+        "m": "i32",
+        "n": "i32",
+        "k": "i32",
+        "output_row_stride": "i32",
+    }
+    ptr_attrs = {(i,): [["tt.divisibility", 16]] for i in (*range(9), 11)}
+    if aligned_nk:
+        ptr_attrs[(10,)] = [["tt.divisibility", 16]]
+    for rule in nvidia_tuning.ARCH_TUNINGS[arch_key].gemm.rules:
+        cfg = rule.cfg
+        if cfg in seen:
+            continue
+        seen.add(cfg)
+        if cfg.kernel == "gluon_tma":
+            source: ASTSource | GluonASTSource = _tma_matmul_source(
+                output="*bf16",
+                bias="*bf16",
+                paired=False,
+                stages=cfg.num_stages,
+                tail_refills=0,
+                group_m=cfg.group_m,
+                divisible_stride=aligned_nk,
+            )
+            options = {"num_warps": cfg.num_warps}
+        elif cfg.kernel == "gluon_async_copy":
+            kernel = gluon.int8_async_copy_gemm_kernel
+            aligned = ("input_ptr", "weight_ptr", "second_weight_ptr", "k")
+            source = GluonASTSource(
+                kernel,
+                signature,
+                attrs={(kernel.arg_names.index(n),): [["tt.divisibility", 16]] for n in aligned},
+                constexprs={
+                    "block_m": cfg.block_m,
+                    "block_n": cfg.block_n,
+                    "block_k": cfg.block_k,
+                    "stages": cfg.num_stages,
+                    "group_m": cfg.group_m,
+                    "warps_m": cfg.block_m // 64,
+                    "warps_n": cfg.block_n // 64,
+                    "whole_k_tiles": aligned_nk,
+                    "has_bias": True,
+                    "paired": False,
+                    "second_has_bias": False,
+                },
+            )
+            options = {"num_warps": cfg.num_warps}
+        else:
+            source = ASTSource(
+                kernels.int8_gemm_kernel,
+                signature,
+                attrs=ptr_attrs,
+                constexprs={
+                    "block_m": cfg.block_m,
+                    "block_n": cfg.block_n,
+                    "block_k": cfg.block_k,
+                    "has_bias": True,
+                    "paired": False,
+                    "second_has_bias": False,
+                    "aligned_m": cfg.specialize_m and aligned_nk,
+                    "aligned_nk": aligned_nk,
+                    "group_m": cfg.group_m,
+                    "explicit_bias_fma": cfg.explicit_bias_fma,
+                    "per_tile_tail": bool(cfg.group_m) or not cfg.specialize_m,
+                    "accumulator_seed": 0,
+                },
+            )
+            options = {"num_warps": cfg.num_warps, "num_stages": cfg.num_stages}
+        compiled, spills = compile_with_spill_stores(source, target, options)
+        assert compiled.asm["cubin"]
+        assert "mma.sync" in compiled.asm["ptx"]
+        assert compiled.metadata.shared <= _SM8X_SHARED_MEMORY_LIMIT
+        assert spills == 0, (arch_key, cfg, aligned_nk)
 
 
 def _tma_residual_source(
