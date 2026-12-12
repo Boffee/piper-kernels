@@ -9,6 +9,7 @@ import pytest
 import torch
 import triton
 from _accelerators import rocm_fences_only_lds
+from _compile_matrix import arch_covering_params
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
@@ -22,6 +23,32 @@ from piper_kernels.attention._trellis_kv import triton as _trellis_triton
 from piper_kernels.attention._trellis_kv._amd import backend as _trellis_amd_backend
 from piper_kernels.attention._trellis_kv._amd import kernels as _trellis_amd_kernels
 from piper_kernels.attention._trellis_kv._amd import tuning as _trellis_amd_tuning
+
+from ._trellis_compile_specs import (
+    CONVROT_REDUCE_AMD_SIG,
+    DECODE_ATTRS,
+    DECODE_SIG,
+    LIVE_TAIL_ATTRS,
+    LIVE_TAIL_SIG,
+    LIVE_TAIL_SPARSE_MODES,
+    PREP_Q_ATTRS,
+    PREP_Q_SIG,
+    QUANT_ATTRS,
+    QUANT_GROUPS_SIG,
+    QUANT_STRIDE64_SIG,
+    REDUCE_AMD_SIG,
+    REDUCE_ATTRS,
+    STAGE1_ATTRS,
+    STAGE1_SIG,
+    UNION_ATTRS,
+    UNION_SIG,
+    build_sig,
+    decode_constexprs,
+    div16_attrs,
+    make_attention_inputs,
+    reduce_constexprs,
+    unique_tail_rule_probes,
+)
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
 
@@ -100,14 +127,23 @@ def _compile_dense_kernel(
 # (bf16, causal=False, wide=False) specializations reused by the scalar-FMA test, and
 # covers highest-pressure (D128, causal=True, wide=True).
 _DENSE_AMD_COMPILE_CASES = [
-    pytest.param(64, False, "bf16", False, id="d64-noncausal-bf16-narrow"),
-    pytest.param(64, False, "fp16", True, id="d64-noncausal-fp16-wide"),
-    pytest.param(64, True, "bf16", True, id="d64-causal-bf16-wide"),
-    pytest.param(64, True, "fp16", False, id="d64-causal-fp16-narrow"),
-    pytest.param(128, False, "bf16", False, id="d128-noncausal-bf16-narrow"),
-    pytest.param(128, False, "fp16", True, id="d128-noncausal-fp16-wide"),
-    pytest.param(128, True, "bf16", True, id="d128-causal-bf16-wide"),
-    pytest.param(128, True, "fp16", False, id="d128-causal-fp16-narrow"),
+    pytest.param(
+        head_dim,
+        causal,
+        dtype,
+        wide,
+        id=(
+            f"d{head_dim}-{'causal' if causal else 'noncausal'}-"
+            f"{dtype}-{'wide' if wide else 'narrow'}"
+        ),
+    )
+    for head_dim in (64, 128)
+    for causal, dtype, wide in (
+        (False, "bf16", False),
+        (False, "fp16", True),
+        (True, "bf16", True),
+        (True, "fp16", False),
+    )
 ]
 
 
@@ -272,12 +308,15 @@ def test_dense_amd_k1024_v1024_compile_zero_spills(
 @pytest.mark.parametrize(
     ("head_dim", "window_mode", "store_lse"),
     [
-        pytest.param(64, "none", False, id="d64-none-nolse"),
-        pytest.param(64, "causal", True, id="d64-causal-lse"),
-        pytest.param(64, "windowed", False, id="d64-windowed-nolse"),
-        pytest.param(128, "none", True, id="d128-none-lse"),
-        pytest.param(128, "causal", False, id="d128-causal-nolse"),
-        pytest.param(128, "windowed", True, id="d128-windowed-lse"),
+        pytest.param(d, wm, lse, id=f"d{d}-{wm}-{'lse' if lse else 'nolse'}")
+        for d, wm, lse in (
+            (64, "none", False),
+            (64, "causal", True),
+            (64, "windowed", False),
+            (128, "none", True),
+            (128, "causal", False),
+            (128, "windowed", True),
+        )
     ],
 )
 def test_dense_amd_sinks_compile_zero_spills(
@@ -304,51 +343,6 @@ def test_dense_amd_k1024_v1024_gfx1200_smoke() -> None:
     assert "global_store_b64" in _assert_zero_spills_amdgcn(value_compiled, check_sgpr_spills=True)
 
 
-_TRELLIS_M0_AMD_SIG: dict[str, str] = {
-    "q_int8_ptr": "*i8",
-    "q_scale_ptr": "*fp32",
-    "k_bs_ptr": "*u32",
-    "k_scale_ptr": "*fp32",
-    "v_bs_ptr": "*u32",
-    "v_scale_ptr": "*fp32",
-    "page_table_ptr": "*i32",
-    "num_pages_ptr": "*i32",
-    "blk_table_ptr": "*i32",
-    "num_blocks_ptr": "*i32",
-    "tail_len_ptr": "*i32",
-    "q_offsets_ptr": "*i32",
-    "union_mask_ptr": "*i32",
-    "union_cnt_ptr": "*i32",
-    "out_rot_ptr": "*fp32",
-    "lse_ptr": "*fp32",
-    "k_bs_s0": "i64",
-    "k_sc_s0": "i64",
-    "v_bs_s0": "i64",
-    "v_sc_s0": "i64",
-    "pt_sb": "i64",
-    "pt_sp": "i64",
-    "bt_s0": "i64",
-    "bt_s1": "i64",
-    "bt_sq": "i64",
-    "nb_sb": "i64",
-    "nb_sh": "i64",
-    "nb_sq": "i64",
-    "seq_q": "i32",
-    "M_pad": "i32",
-    "num_pool_pages": "i32",
-    "max_pages": "i32",
-    "max_blocks": "i32",
-    "tail_cap": "i32",
-    "window_left": "i64",
-    "window_right": "i64",
-    "q_offset_scalar": "i64",
-    "split_k": "i32",
-    "H_eff": "i32",
-    "n_union_groups": "i32",
-}
-_TRELLIS_M0_AMD_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(16)}
-
-
 def _compile_trellis_m0_amd(  # noqa: PLR0913 - test helper parameters
     architecture: str,
     *,
@@ -369,31 +363,28 @@ def _compile_trellis_m0_amd(  # noqa: PLR0913 - test helper parameters
     return triton.compile(
         GluonASTSource(
             _trellis_amd_kernels.trellis_decode_m0_amd_kernel,
-            _TRELLIS_M0_AMD_SIG,
-            constexprs={
-                "GQA": gqa,
-                "PACK_GQA": True,
-                "HAS_PAGE_TABLE": has_page_table,
-                "IS_SPARSE_BLK4": sparse,
-                "SPARSE_PER_HEAD": sparse,
-                "SPARSE_PER_QUERY": per_query,
-                "HAS_Q_OFFSETS": False,
-                "HAS_WIN_LEFT": windowed,
-                "HAS_WIN_RIGHT": windowed,
-                "HAS_TAIL_LEN": windowed,
-                "BLOCK_M": 16,
-                "HEAD_DIM": head_dim,
-                "PAGE_TOK": page_tokens,
-                "K_BPW": k_bpw,
-                "V_BPW": v_bpw,
-                "L_BITS": 11,
-                "HAS_UNION_MASK": False,
-                "SPARSE_GROUP_Q": 8 if is_fallback else 1,
-                "IS_FALLBACK_M0": is_fallback,
-                "FALLBACK_M_PAD": 64 if is_fallback else 1,
-                "HAS_FROZEN_PAGE_CAP": sparse,
-            },
-            attrs=_TRELLIS_M0_AMD_ATTRS,
+            DECODE_SIG,
+            constexprs=decode_constexprs(
+                head_dim=head_dim,
+                block_m=16,
+                k_bpw=k_bpw,
+                v_bpw=v_bpw,
+                GQA=gqa,
+                HAS_PAGE_TABLE=has_page_table,
+                IS_SPARSE_BLK4=sparse,
+                SPARSE_PER_HEAD=sparse,
+                SPARSE_PER_QUERY=per_query,
+                HAS_WIN_LEFT=windowed,
+                HAS_WIN_RIGHT=windowed,
+                HAS_TAIL_LEN=windowed,
+                PAGE_TOK=page_tokens,
+                L_BITS=11,
+                SPARSE_GROUP_Q=8 if is_fallback else 1,
+                IS_FALLBACK_M0=is_fallback,
+                FALLBACK_M_PAD=64 if is_fallback else 1,
+                HAS_FROZEN_PAGE_CAP=sparse,
+            ),
+            attrs=DECODE_ATTRS,
         ),
         target=GPUTarget("hip", architecture, 32),
         options={
@@ -482,58 +473,32 @@ def test_trellis_kv_amd_decode_m0_multi_block_per_query_zero_spills(head_dim: in
     _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True)
 
 
-_FUSED_TAIL_AMD_SIG: dict[str, str] = {
-    "q_ptr": "*bf16",
-    "tk_ptr": "*bf16",
-    "tv_ptr": "*bf16",
-    "tail_len_ptr": "*i32",
-    "tail_mask_ptr": "*i32",
-    "q_sb": "i64",
-    "q_sh": "i64",
-    "q_ss": "i64",
-    "tk_sb": "i64",
-    "tk_sh": "i64",
-    "tk_st": "i64",
-    "tv_sb": "i64",
-    "tv_sh": "i64",
-    "tv_st": "i64",
-    "tm_sb": "i64",
-    "tm_sh": "i64",
-    "tm_sq": "i64",
-    "tail_cap": "i32",
-    "sm_scale_log2": "fp32",
-    "tail_left": "i64",
-    "tail_right": "i64",
-}
-
-_TRELLIS_REDUCE_AMD_SIG: dict[str, str] = {
-    "out_rot_ptr": "*fp32",
-    "lse_ptr": "*fp32",
-    "tail_out_ptr": "*fp32",
-    "tail_lse_ptr": "*fp32",
-    "sinks_ptr": "*fp32",
-    "final_out_ptr": "*bf16",
-    "final_lse_ptr": "*fp32",
-    "sinks_stride": "i64",
-    "Hq": "i32",
-    "Hkv": "i32",
-    "seq_q": "i32",
-    "M_pad": "i32",
-    "split_k": "i32",
-    "M_pad_tail": "i32",
-    "tail_split_k": "i32",
-    "gate_ptr": "*bf16",
-    "gate_sb": "i64",
-    "gate_sq": "i64",
-    "gate_sh": "i64",
-    "gate_sd": "i64",
-    "rot_buf_ptr": "*fp32",
-    "grp_amax_ptr": "*fp32",
-    "done_cnt_ptr": "*i32",
-    "static_scale_ptr": "*fp32",
-    "scale_ptr": "*fp32",
-    **_FUSED_TAIL_AMD_SIG,
-}
+def _compile_reduce_amd(
+    architecture: str,
+    *,
+    head_dim: int,
+    block_s: int,
+    num_warps: int,
+    fused_tail: bool,
+    convrot: bool = False,
+    **const_overrides: object,
+):
+    return triton.compile(
+        ASTSource(
+            _trellis_triton._split_kv_reduce_unrotate_kernel,
+            CONVROT_REDUCE_AMD_SIG if convrot else REDUCE_AMD_SIG,
+            constexprs=reduce_constexprs(
+                backend="hip",
+                head_dim=head_dim,
+                block_s=block_s,
+                fused_tail=fused_tail,
+                **const_overrides,
+            ),
+            attrs=REDUCE_ATTRS,
+        ),
+        target=GPUTarget("hip", architecture, 32),
+        options={"num_warps": num_warps, **amd_compiler_workarounds.lds_only_fence_options(True)},
+    )
 
 
 def _compile_reduce_convrot_amd(
@@ -550,113 +515,32 @@ def _compile_reduce_convrot_amd(
     has_frozen: bool = True,
 ):
     needs_stride64 = (group_size == 256) and (head_dim == 128)
-    use_last_cta_quant = (not static_scale) or needs_stride64
-    convrot_sig = {**_TRELLIS_REDUCE_AMD_SIG, "final_out_ptr": "*i8"}
-    return triton.compile(
-        ASTSource(
-            _trellis_triton._split_kv_reduce_unrotate_kernel,
-            convrot_sig,
-            constexprs={
-                "GQA": 8,
-                "PACK_GQA": True,
-                "D": head_dim,
-                "HAS_FROZEN": has_frozen,
-                "HAS_TAIL": True,
-                "HAS_SINKS": True,
-                "BLOCK_S": block_s,
-                "FROZEN_PER_QUERY": has_frozen and (not frozen_flat),
-                "M_PAD_PER_Q": 16,
-                "FROZEN_GROUP_Q": 8,
-                "FROZEN_FLAT": frozen_flat,
-                "HAS_GATE": True,
-                "GATE_IS_SCALAR": False,
-                "GATE_CONTIG_D": True,
-                "CONVROT_H4_GROUPS": min(group_size, head_dim),
-                "NEEDS_STRIDE64": needs_stride64,
-                "HAS_STATIC_SCALE": static_scale,
-                "USE_LAST_CTA_QUANT": use_last_cta_quant,
-                "NUM_HEADS_PAD": num_heads_pad,
-                "ACCEL_BACKEND": "hip",
-                "RECIP_SCALE": True,
-                "PDL_WAIT": False,
-                "PDL_LAUNCH_DEPENDENTS": False,
-                "PDL_MAX_GRID_X": 0,
-                "FUSED_TAIL": fused_tail,
-                "HAS_TAIL_LEFT": fused_tail,
-                "HAS_TAIL_RIGHT": fused_tail,
-                "SPARSE_TAIL": fused_tail,
-                "SPARSE_PER_HEAD": fused_tail,
-                "SPARSE_PER_QUERY": fused_tail,
-            },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(7)},
-        ),
-        target=GPUTarget("hip", architecture, 32),
-        options={"num_warps": num_warps, **amd_compiler_workarounds.lds_only_fence_options(True)},
+    return _compile_reduce_amd(
+        architecture,
+        head_dim=head_dim,
+        block_s=block_s,
+        num_warps=num_warps,
+        fused_tail=fused_tail,
+        convrot=True,
+        HAS_FROZEN=has_frozen,
+        FROZEN_PER_QUERY=has_frozen and (not frozen_flat),
+        M_PAD_PER_Q=16,
+        FROZEN_GROUP_Q=8,
+        FROZEN_FLAT=frozen_flat,
+        CONVROT_H4_GROUPS=min(group_size, head_dim),
+        NEEDS_STRIDE64=needs_stride64,
+        HAS_STATIC_SCALE=static_scale,
+        USE_LAST_CTA_QUANT=(not static_scale) or needs_stride64,
+        NUM_HEADS_PAD=num_heads_pad,
     )
 
 
-_TRELLIS_LIVE_TAIL_AMD_SIG: dict[str, str] = {
-    "q_ptr": "*bf16",
-    "tk_ptr": "*bf16",
-    "tv_ptr": "*bf16",
-    "tail_len_ptr": "*i32",
-    "tail_out_ptr": "*fp32",
-    "tail_lse_ptr": "*fp32",
-    "q_sb": "i64",
-    "q_sh": "i64",
-    "q_ss": "i64",
-    "tk_sb": "i64",
-    "tk_sh": "i64",
-    "tk_st": "i64",
-    "tv_sb": "i64",
-    "tv_sh": "i64",
-    "tv_st": "i64",
-    "seq_q": "i32",
-    "tail_cap": "i32",
-    "M_pad_tail": "i32",
-    "tail_split_k": "i32",
-    "H_eff": "i32",
-    "sm_scale": "fp32",
-    "tail_left": "i64",
-    "tail_right": "i64",
-    "tail_mask_ptr": "*i32",
-    "tm_sb": "i64",
-    "tm_sh": "i64",
-    "tm_sq": "i64",
-    "mask_words": "i32",
-}
-_TRELLIS_LIVE_TAIL_AMD_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
-
-
-def _unique_amd_tail_rule_probes(
-    rules: tuple[_trellis_amd_tuning.Rule[_trellis_amd_tuning.TailConfig], ...],
-) -> list[tuple[int, int]]:
-    """Derive one ``(head_dim, m_real)`` probe per distinct ``(head_dim, TailConfig)`` rule."""
-    probes: list[tuple[int, int]] = []
-    for head_dim in (128, 256):
-        prev_max_m = 0
-        seen: set[_trellis_amd_tuning.TailConfig] = set()
-        for rule in rules:
-            if rule.d != head_dim:
-                continue
-            if rule.max_m is None:
-                m_real = max(256, prev_max_m + 1)
-            else:
-                m_real = 8 if prev_max_m < 8 <= rule.max_m else rule.max_m
-                prev_max_m = max(prev_max_m, rule.max_m)
-            assert _trellis_amd_tuning.match_rule(rules, head_dim=head_dim, m=m_real) == rule.cfg
-            if rule.cfg not in seen:
-                seen.add(rule.cfg)
-                probes.append((head_dim, m_real))
-    return probes
-
-
-_TRELLIS_LIVE_TAIL_AMD_HEAD_M_RAW = _unique_amd_tail_rule_probes(
-    _trellis_amd_tuning.ARCH_TUNINGS["gfx1201"].tail.rules
-)
 _TRELLIS_LIVE_TAIL_AMD_HEAD_M_CASES = [
     pytest.param(head_dim, m_real, id=f"d{head_dim}-m{m_real}")
-    for head_dim, m_real in _TRELLIS_LIVE_TAIL_AMD_HEAD_M_RAW
+    for head_dim, m_real in unique_tail_rule_probes(
+        _trellis_amd_tuning.ARCH_TUNINGS["gfx1201"].tail.rules,
+        _trellis_amd_tuning.match_rule,
+    )
 ]
 
 
@@ -664,22 +548,22 @@ _TRELLIS_LIVE_TAIL_AMD_HEAD_M_CASES = [
 @pytest.mark.parametrize(
     ("sparse_tail", "sparse_pq"),
     [
-        pytest.param(False, False, id="dense"),
-        pytest.param(True, False, id="sparse"),
-        pytest.param(True, True, id="sparse_pq"),
+        pytest.param(st, pq, id=tag)
+        for (st, pq), tag in zip(
+            LIVE_TAIL_SPARSE_MODES, ("dense", "sparse", "sparse_pq"), strict=True
+        )
     ],
 )
 def test_trellis_kv_amd_live_tail_zero_spills(
     head_dim: int, m_real: int, sparse_tail: bool, sparse_pq: bool
 ) -> None:
-    target = GPUTarget("hip", "gfx1201", 32)
     arch = _trellis_amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", "gfx1201"))
     assert arch is not None
     tail = _trellis_amd_tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
     compiled = triton.compile(
         ASTSource(
             _trellis_triton._live_tail_attn_kernel,
-            _TRELLIS_LIVE_TAIL_AMD_SIG,
+            LIVE_TAIL_SIG,
             constexprs={
                 "GQA": 8,
                 "PACK_GQA": True,
@@ -692,43 +576,12 @@ def test_trellis_kv_amd_live_tail_zero_spills(
                 "SPARSE_PER_HEAD": sparse_tail,
                 "SPARSE_PER_QUERY": sparse_pq,
             },
-            attrs=_TRELLIS_LIVE_TAIL_AMD_ATTRS,
+            attrs=LIVE_TAIL_ATTRS,
         ),
-        target=target,
+        target=GPUTarget("hip", "gfx1201", 32),
         options={"num_warps": tail.warps, "num_stages": tail.stages},
     )
     _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)
-
-
-_TRELLIS_PREP_Q_AMD_SIG: dict[str, str] = {
-    "q_ptr": "*bf16",
-    "q_int8_ptr": "*i8",
-    "q_scale_ptr": "*fp32",
-    "q_sb": "i64",
-    "q_sh": "i64",
-    "q_ss": "i64",
-    "Hq": "i32",
-    "Hkv": "i32",
-    "seq_q": "i32",
-    "M_pad": "i32",
-    "sm_scale": "fp32",
-    "q_prep_ctas": "i64",
-    "num_pages_ptr": "*i32",
-    "bt_ptr": "*i32",
-    "nb_ptr": "*i32",
-    "tail_mask_ptr": "*i32",
-    "bt_sb": "i64",
-    "bt_sh": "i64",
-    "bt_sq": "i64",
-    "nb_sb": "i64",
-    "nb_sq": "i64",
-    "max_pages": "i32",
-    "max_blocks": "i32",
-    "tail_mask_words": "i32",
-    "done_cnt_ptr": "*i32",
-    "total_tokens": "i32",
-}
-_TRELLIS_PREP_Q_AMD_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in (0, 1, 2, 12, 13, 14, 15)}
 
 
 @pytest.mark.parametrize(
@@ -755,7 +608,7 @@ def test_trellis_kv_amd_prep_query_zero_spills(
     compiled_pq = triton.compile(
         ASTSource(
             _trellis_triton._prep_query_int8_kernel,
-            _TRELLIS_PREP_Q_AMD_SIG,
+            PREP_Q_SIG,
             constexprs={
                 "GQA": 8,
                 "PACK_GQA": True,
@@ -772,7 +625,7 @@ def test_trellis_kv_amd_prep_query_zero_spills(
                 "BLKS4_PER_PAGE": 16,
                 "ZERO_DONE_CNT": zero_done,
             },
-            attrs=_TRELLIS_PREP_Q_AMD_ATTRS,
+            attrs=PREP_Q_ATTRS,
         ),
         target=GPUTarget("hip", "gfx1201", 32),
         options={"num_warps": 1},
@@ -781,32 +634,10 @@ def test_trellis_kv_amd_prep_query_zero_spills(
 
 
 def test_trellis_kv_amd_sparse_union_hash_zero_spills() -> None:
-    union_sig = {
-        "bt_ptr": "*i32",
-        "nb_ptr": "*i32",
-        "q_offsets_ptr": "*i32",
-        "out_blk_ptr": "*i32",
-        "out_mask_ptr": "*i32",
-        "out_cnt_ptr": "*i32",
-        "bt_sb": "i64",
-        "bt_sh": "i64",
-        "bt_sq": "i64",
-        "nb_sb": "i64",
-        "nb_sq": "i64",
-        "seq_q": "i32",
-        "max_blocks": "i32",
-        "max_valid_blk": "i32",
-        "u_cap": "i32",
-        "win_left": "i64",
-        "win_right": "i64",
-        "q_offset_scalar": "i64",
-        "num_pages_ptr": "*i32",
-        "max_pages": "i32",
-    }
     compiled_uh = triton.compile(
         GluonASTSource(
             _trellis_amd_kernels.build_sparse_union_hash_amd_kernel,
-            union_sig,
+            UNION_SIG,
             constexprs={
                 "G_Q": 16,
                 "HASH_CAP": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_CAP,
@@ -820,7 +651,7 @@ def test_trellis_kv_amd_sparse_union_hash_zero_spills() -> None:
                 "BLKS4_PER_PAGE": 16,
                 "HAS_FROZEN_PAGE_CAP": True,
             },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(6)},
+            attrs=UNION_ATTRS,
         ),
         target=GPUTarget("hip", "gfx1201", 32),
         options={
@@ -835,31 +666,21 @@ def test_trellis_kv_amd_prefill_m1_union_zero_spills() -> None:
     compiled_m1 = triton.compile(
         GluonASTSource(
             _trellis_amd_kernels.trellis_prefill_m1_amd_kernel,
-            _TRELLIS_M0_AMD_SIG,
-            constexprs={
-                "GQA": 8,
-                "PACK_GQA": True,
-                "HAS_PAGE_TABLE": True,
-                "IS_SPARSE_BLK4": True,
-                "SPARSE_PER_HEAD": True,
-                "SPARSE_PER_QUERY": True,
-                "HAS_Q_OFFSETS": False,
-                "HAS_WIN_LEFT": False,
-                "HAS_WIN_RIGHT": False,
-                "HAS_TAIL_LEN": False,
-                "BLOCK_M": 64,
-                "HEAD_DIM": 128,
-                "PAGE_TOK": 64,
-                "K_BPW": 4,
-                "V_BPW": 4,
-                "L_BITS": 11,
-                "HAS_UNION_MASK": True,
-                "SPARSE_GROUP_Q": 8,
-                "IS_FALLBACK_M0": False,
-                "FALLBACK_M_PAD": 1,
-                "HAS_FROZEN_PAGE_CAP": True,
-            },
-            attrs=_TRELLIS_M0_AMD_ATTRS,
+            DECODE_SIG,
+            constexprs=decode_constexprs(
+                head_dim=128,
+                block_m=64,
+                k_bpw=4,
+                v_bpw=4,
+                IS_SPARSE_BLK4=True,
+                SPARSE_PER_HEAD=True,
+                SPARSE_PER_QUERY=True,
+                L_BITS=11,
+                HAS_UNION_MASK=True,
+                SPARSE_GROUP_Q=8,
+                HAS_FROZEN_PAGE_CAP=True,
+            ),
+            attrs=DECODE_ATTRS,
         ),
         target=GPUTarget("hip", "gfx1201", 32),
         options={"num_warps": 4, **amd_compiler_workarounds.lds_only_fence_options(True)},
@@ -869,22 +690,10 @@ def test_trellis_kv_amd_prefill_m1_union_zero_spills() -> None:
 
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_trellis_kv_amd_split_kv_stage1_zero_spills(head_dim: int) -> None:
-    stage1_sig = {
-        "out_rot_ptr": "*fp32",
-        "lse_ptr": "*fp32",
-        "mid_out_ptr": "*fp32",
-        "mid_lse_ptr": "*fp32",
-        "Hq": "i32",
-        "Hkv": "i32",
-        "seq_q": "i32",
-        "M_pad": "i32",
-        "split_k": "i32",
-        "num_chunks": "i32",
-    }
     compiled_s1 = triton.compile(
         ASTSource(
             _trellis_triton._split_kv_reduce_stage1_kernel,
-            stage1_sig,
+            STAGE1_SIG,
             constexprs={
                 "GQA": 8,
                 "PACK_GQA": True,
@@ -895,7 +704,7 @@ def test_trellis_kv_amd_split_kv_stage1_zero_spills(head_dim: int) -> None:
                 "FROZEN_GROUP_Q": 1,
                 "PDL_LAUNCH_DEPENDENTS": False,
             },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
+            attrs=STAGE1_ATTRS,
         ),
         target=GPUTarget("hip", "gfx1201", 32),
         options={"num_warps": 4},
@@ -906,7 +715,7 @@ def test_trellis_kv_amd_split_kv_stage1_zero_spills(head_dim: int) -> None:
 # Full 11-mode float reduce matrix at highest-pressure D=256, plus a 4-case D=128 covering
 # subset spanning all 4 ReduceConfig tiers (BLOCK_S=4/8/16/32), frozen_per_query, frozen_flat,
 # fused_tail, and tail-only mode.
-_TRELLIS_REDUCE_AMD_D256_MODES = (
+_TRELLIS_REDUCE_AMD_MODES = (
     (False, 1, 1, False, 4, 1, False, False, True),
     (False, 1, 1, True, 4, 1, True, False, True),
     (False, 1, 1, False, 4, 1, True, True, True),
@@ -919,31 +728,15 @@ _TRELLIS_REDUCE_AMD_D256_MODES = (
     (True, 8, 1, False, 32, 8, False, False, True),
     (True, 64, 8, False, 32, 8, True, True, True),
 )
-_TRELLIS_REDUCE_AMD_CASES = [
-    *(
-        pytest.param(
-            256,
-            fpq,
-            mpq,
-            fgq,
-            flat,
-            bs,
-            nw,
-            gate,
-            ftail,
-            hfroz,
-            id=(
-                f"d256-bs{bs}-nw{nw}-fpq{int(fpq)}-"
-                f"flat{int(flat)}-g{int(gate)}-ft{int(ftail)}-fr{int(hfroz)}"
-            ),
-        )
-        for fpq, mpq, fgq, flat, bs, nw, gate, ftail, hfroz in _TRELLIS_REDUCE_AMD_D256_MODES
+_TRELLIS_REDUCE_AMD_CASES = arch_covering_params(
+    _TRELLIS_REDUCE_AMD_MODES,
+    primary=256,
+    canaries=[(128, _TRELLIS_REDUCE_AMD_MODES[i]) for i in (3, 5, 6, 10)],
+    id_fn=lambda d, c: (
+        f"d{d}-bs{c[4]}-nw{c[5]}-fpq{int(c[0])}-flat{int(c[3])}-"
+        f"g{int(c[6])}-ft{int(c[7])}-fr{int(c[8])}"
     ),
-    pytest.param(128, False, 1, 1, False, 4, 1, True, True, False, id="d128-bs4-nw1-tailonly"),
-    pytest.param(128, False, 1, 1, True, 8, 2, True, True, True, id="d128-bs8-nw2-flat-ft"),
-    pytest.param(128, False, 1, 1, False, 16, 8, True, True, True, id="d128-bs16-nw8-ft"),
-    pytest.param(128, True, 64, 8, False, 32, 8, True, True, True, id="d128-bs32-nw8-fpq-gq8-ft"),
-]
+)
 
 
 @pytest.mark.parametrize(
@@ -973,53 +766,25 @@ def test_trellis_kv_amd_reduce_unrotate_zero_spills(
     fused_tail: bool,
     has_frozen: bool,
 ) -> None:
-    compiled_r = triton.compile(
-        ASTSource(
-            _trellis_triton._split_kv_reduce_unrotate_kernel,
-            _TRELLIS_REDUCE_AMD_SIG,
-            constexprs={
-                "GQA": 8,
-                "PACK_GQA": True,
-                "D": head_dim,
-                "HAS_FROZEN": has_frozen,
-                "HAS_TAIL": True,
-                "HAS_SINKS": True,
-                "BLOCK_S": block_s,
-                "FROZEN_PER_QUERY": frozen_per_query,
-                "M_PAD_PER_Q": m_pad_per_q,
-                "FROZEN_GROUP_Q": frozen_group_q,
-                "FROZEN_FLAT": frozen_flat,
-                "HAS_GATE": has_gate,
-                "GATE_IS_SCALAR": False,
-                "GATE_CONTIG_D": True,
-                "CONVROT_H4_GROUPS": 0,
-                "NEEDS_STRIDE64": False,
-                "HAS_STATIC_SCALE": False,
-                "USE_LAST_CTA_QUANT": False,
-                "NUM_HEADS_PAD": 1,
-                "ACCEL_BACKEND": "hip",
-                "RECIP_SCALE": True,
-                "PDL_WAIT": False,
-                "PDL_LAUNCH_DEPENDENTS": False,
-                "PDL_MAX_GRID_X": 0,
-                "FUSED_TAIL": fused_tail,
-                "HAS_TAIL_LEFT": fused_tail,
-                "HAS_TAIL_RIGHT": fused_tail,
-                "SPARSE_TAIL": fused_tail,
-                "SPARSE_PER_HEAD": fused_tail,
-                "SPARSE_PER_QUERY": fused_tail,
-            },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(7)},
-        ),
-        target=GPUTarget("hip", "gfx1201", 32),
-        options={"num_warps": nw, **amd_compiler_workarounds.lds_only_fence_options(True)},
+    compiled_r = _compile_reduce_amd(
+        "gfx1201",
+        head_dim=head_dim,
+        block_s=block_s,
+        num_warps=nw,
+        fused_tail=fused_tail,
+        HAS_FROZEN=has_frozen,
+        FROZEN_PER_QUERY=frozen_per_query,
+        M_PAD_PER_Q=m_pad_per_q,
+        FROZEN_GROUP_Q=frozen_group_q,
+        FROZEN_FLAT=frozen_flat,
+        HAS_GATE=has_gate,
     )
     _assert_zero_spills_amdgcn(compiled_r, check_sgpr_spills=True, check_global_inv=True)
 
 
 # Full 8-mode ConvRot reduce matrix on D=128 (exercises stride-64 handoff across all tiers),
 # plus 4 covering D=256 modes (including static_scale=True with needs_done_cnt=False).
-_TRELLIS_CONVROT_REDUCE_AMD_D128_MODES = (
+_TRELLIS_CONVROT_REDUCE_AMD_MODES = (
     (16, False, 16, 32, 8, False, False, True),
     (64, False, 16, 32, 8, False, True, True),
     (256, False, 16, 32, 8, False, False, True),
@@ -1029,32 +794,14 @@ _TRELLIS_CONVROT_REDUCE_AMD_D128_MODES = (
     (256, True, 16, 32, 8, False, True, True),
     (256, False, 32, 4, 4, False, True, False),
 )
-_TRELLIS_CONVROT_REDUCE_AMD_CASES = [
-    *(
-        pytest.param(
-            128,
-            gs,
-            static_scale,
-            nhp,
-            block_s,
-            nw,
-            frozen_flat,
-            fused_tail,
-            has_frozen,
-            id=(
-                f"d128-gs{gs}-st{int(static_scale)}-hp{nhp}-bs{block_s}-"
-                f"flat{int(frozen_flat)}-ft{int(fused_tail)}-fr{int(has_frozen)}"
-            ),
-        )
-        for gs, static_scale, nhp, block_s, nw, frozen_flat, fused_tail, has_frozen in (
-            _TRELLIS_CONVROT_REDUCE_AMD_D128_MODES
-        )
+_TRELLIS_CONVROT_REDUCE_AMD_CASES = arch_covering_params(
+    _TRELLIS_CONVROT_REDUCE_AMD_MODES,
+    primary=128,
+    canaries=[(256, _TRELLIS_CONVROT_REDUCE_AMD_MODES[i]) for i in (0, 5, 6, 7)],
+    id_fn=lambda d, c: (
+        f"d{d}-gs{c[0]}-st{int(c[1])}-hp{c[2]}-bs{c[3]}-flat{int(c[5])}-ft{int(c[6])}-fr{int(c[7])}"
     ),
-    pytest.param(256, 16, False, 16, 32, 8, False, False, True, id="d256-gs16-dyn"),
-    pytest.param(256, 256, False, 16, 8, 4, True, True, True, id="d256-gs256-flat-ft"),
-    pytest.param(256, 256, True, 16, 32, 8, False, True, True, id="d256-gs256-static-nodone"),
-    pytest.param(256, 256, False, 32, 4, 4, False, True, False, id="d256-gs256-tailonly"),
-]
+)
 
 
 @pytest.mark.parametrize(
@@ -1112,17 +859,10 @@ def test_trellis_kv_amd_convrot_reduce_zero_spills(
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("heads_pad", [16, 32])
 def test_trellis_kv_amd_quantize_convrot_groups_zero_spills(head_dim: int, heads_pad: int) -> None:
-    quant_grp_sig = {
-        "rot_buf_ptr": "*fp32",
-        "grp_amax_ptr": "*fp32",
-        "qdata_ptr": "*i8",
-        "scale_ptr": "*fp32",
-        "Hq": "i32",
-    }
     compiled_qg = triton.compile(
         ASTSource(
             _trellis_triton._quantize_convrot_groups_kernel,
-            quant_grp_sig,
+            QUANT_GROUPS_SIG,
             constexprs={
                 "NUM_HEADS_PAD": heads_pad,
                 "D": head_dim,
@@ -1132,7 +872,7 @@ def test_trellis_kv_amd_quantize_convrot_groups_zero_spills(head_dim: int, heads
                 "PDL_LAUNCH_DEPENDENTS": False,
                 "PDL_MAX_GRID_X": 0,
             },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
+            attrs=QUANT_ATTRS,
         ),
         target=GPUTarget("hip", "gfx1201", 32),
         options={"num_warps": 1},
@@ -1151,17 +891,10 @@ def test_trellis_kv_amd_quantize_convrot_groups_zero_spills(head_dim: int, heads
 def test_trellis_kv_amd_quantize_convrot_stride64_zero_spills(
     groups_pad: int, nw: int, static_scale: bool
 ) -> None:
-    quant_s64_sig = {
-        "rot_buf_ptr": "*fp32",
-        "static_scale_ptr": "*fp32",
-        "qdata_ptr": "*i8",
-        "scale_ptr": "*fp32",
-        "num_groups": "i32",
-    }
     compiled_s64 = triton.compile(
         ASTSource(
             _trellis_triton._quantize_convrot_stride64_kernel,
-            quant_s64_sig,
+            QUANT_STRIDE64_SIG,
             constexprs={
                 "NUM_GROUPS_PAD": groups_pad,
                 "HAS_STATIC_SCALE": static_scale,
@@ -1171,7 +904,7 @@ def test_trellis_kv_amd_quantize_convrot_stride64_zero_spills(
                 "PDL_LAUNCH_DEPENDENTS": False,
                 "PDL_MAX_GRID_X": 0,
             },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
+            attrs=QUANT_ATTRS,
         ),
         target=GPUTarget("hip", "gfx1201", 32),
         options={"num_warps": nw, **amd_compiler_workarounds.lds_only_fence_options(True)},
@@ -1195,46 +928,12 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation(kind: str) -> None:
         _assert_zero_spills_amdgcn(compiled_m0, check_sgpr_spills=True)
         return
     if kind == "reduce_float":
-        compiled_red = triton.compile(
-            ASTSource(
-                _trellis_triton._split_kv_reduce_unrotate_kernel,
-                _TRELLIS_REDUCE_AMD_SIG,
-                constexprs={
-                    "GQA": 8,
-                    "PACK_GQA": True,
-                    "D": 256,
-                    "HAS_FROZEN": True,
-                    "HAS_TAIL": True,
-                    "HAS_SINKS": True,
-                    "BLOCK_S": 32,
-                    "FROZEN_PER_QUERY": False,
-                    "M_PAD_PER_Q": 1,
-                    "FROZEN_GROUP_Q": 1,
-                    "FROZEN_FLAT": False,
-                    "HAS_GATE": True,
-                    "GATE_IS_SCALAR": False,
-                    "GATE_CONTIG_D": True,
-                    "CONVROT_H4_GROUPS": 0,
-                    "NEEDS_STRIDE64": False,
-                    "HAS_STATIC_SCALE": False,
-                    "USE_LAST_CTA_QUANT": False,
-                    "NUM_HEADS_PAD": 1,
-                    "ACCEL_BACKEND": "hip",
-                    "RECIP_SCALE": True,
-                    "PDL_WAIT": False,
-                    "PDL_LAUNCH_DEPENDENTS": False,
-                    "PDL_MAX_GRID_X": 0,
-                    "FUSED_TAIL": True,
-                    "HAS_TAIL_LEFT": True,
-                    "HAS_TAIL_RIGHT": True,
-                    "SPARSE_TAIL": True,
-                    "SPARSE_PER_HEAD": True,
-                    "SPARSE_PER_QUERY": True,
-                },
-                attrs={(idx,): [["tt.divisibility", 16]] for idx in range(7)},
-            ),
-            target=GPUTarget("hip", "gfx1200", 32),
-            options={"num_warps": 8, **amd_compiler_workarounds.lds_only_fence_options(True)},
+        compiled_red = _compile_reduce_amd(
+            "gfx1200",
+            head_dim=256,
+            block_s=32,
+            num_warps=8,
+            fused_tail=True,
         )
         _assert_zero_spills_amdgcn(compiled_red, check_sgpr_spills=True, check_global_inv=True)
         return
@@ -1273,30 +972,21 @@ def _compile_trellis_encoder_amd(
         num_wgps=32,
     )
     threads = enc_plan.num_warps * 32
-    sig = {
-        "w_pairs_u64_ptr": "*u64",
-        "q0_h2_ptr": "*u32",
-        "bp_ptr": "*u16" if bpw == 2 else "*u32",
-        "x_rot_t_ptr": "*fp16",
-        "x_rms_ptr": "*fp32",
-        "page_ids_ptr": "*i32",
-        "k_bs_ptr": "*u32",
-        "k_sc_ptr": "*fp32",
-        "v_bs_ptr": "*u32",
-        "v_sc_ptr": "*fp32",
-        "k_bs_s0": "i64",
-        "k_sc_s0": "i64",
-        "v_bs_s0": "i64",
-        "v_sc_s0": "i64",
-        "w_side_stride": "i64",
-        "x_rot_side_stride": "i64",
-        "x_rms_side_stride": "i64",
-        "num_groups_per_side": "i32",
-        "total_tokens": "i32",
-        "grid_slots": "i32",
-        "num_pool_pages": "i32",
-        "kv_heads": "i32",
-    }
+    sig = build_sig(
+        (
+            ("*u64", "w_pairs_u64_ptr"),
+            ("*u16" if bpw == 2 else "*u32", "bp_ptr"),
+            ("*fp16", "x_rot_t_ptr"),
+            ("*u32", "q0_h2_ptr k_bs_ptr v_bs_ptr"),
+            ("*fp32", "x_rms_ptr k_sc_ptr v_sc_ptr"),
+            ("*i32", "page_ids_ptr"),
+            (
+                "i64",
+                "k_bs_s0 k_sc_s0 v_bs_s0 v_sc_s0 w_side_stride x_rot_side_stride x_rms_side_stride",
+            ),
+            ("i32", "num_groups_per_side total_tokens grid_slots num_pool_pages kv_heads"),
+        )
+    )
     return triton.compile(
         GluonASTSource(
             _trellis_amd_kernels.v1_viterbi_encode_paged_amd_kernel,
@@ -1317,7 +1007,7 @@ def _compile_trellis_encoder_amd(
                 "USE_READLANE": (m_bits < bpw) and (cap == 32),
                 "FUSE_KV": fuse_kv,
             },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(10)},
+            attrs=div16_attrs(range(10)),
         ),
         target=GPUTarget("hip", architecture, 32),
         options={
@@ -1367,23 +1057,12 @@ def test_trellis_kv_amd_stage_config() -> None:
     )
 
     m1_plan = amd_be.plan(
-        inputs_cls(
-            batch=1,
-            seq_q=1,
-            q_heads=16,
-            kv_heads=2,
-            head_dim=128,
-            page_tokens=64,
+        make_attention_inputs(
+            inputs_cls,
             max_pages=16,
-            max_blocks=0,
             tail_cap=64,
-            has_frozen=True,
             has_tail=True,
-            is_sparse=False,
-            sparse_per_query=False,
-            has_sparse_window=False,
             active_pages_hint=16,
-            frozen_left=-1,
             use_fused_convrot=True,
             needs_rot_buf=True,
         ),
@@ -1404,23 +1083,14 @@ def test_trellis_kv_amd_stage_config() -> None:
 
     # seq_q > 1 caps fused tail at 16, and total_tokens > 16 switches to parallel quant.
     batch_plan = amd_be.plan(
-        inputs_cls(
+        make_attention_inputs(
+            inputs_cls,
             batch=8,
             seq_q=4,
-            q_heads=16,
-            kv_heads=2,
-            head_dim=128,
-            page_tokens=64,
             max_pages=4,
-            max_blocks=0,
             tail_cap=32,
-            has_frozen=True,
             has_tail=True,
-            is_sparse=False,
-            sparse_per_query=False,
-            has_sparse_window=False,
             active_pages_hint=4,
-            frozen_left=-1,
             use_fused_convrot=True,
             needs_rot_buf=True,
         ),
@@ -1434,25 +1104,14 @@ def test_trellis_kv_amd_stage_config() -> None:
 
     # Per-query sparse hash union + MODE 0 fallback pass adds 16 trailing guard rows.
     hash_plan = amd_be.plan(
-        inputs_cls(
-            batch=1,
+        make_attention_inputs(
+            inputs_cls,
             seq_q=64,
-            q_heads=16,
-            kv_heads=2,
-            head_dim=128,
-            page_tokens=64,
             max_pages=256,
             max_blocks=256,
-            tail_cap=0,
-            has_frozen=True,
-            has_tail=False,
             is_sparse=True,
             sparse_per_query=True,
-            has_sparse_window=False,
             active_pages_hint=256,
-            frozen_left=-1,
-            use_fused_convrot=False,
-            needs_rot_buf=False,
         ),
         num_wgps=32,
     )
@@ -1466,25 +1125,14 @@ def test_trellis_kv_amd_stage_config() -> None:
 
     # Above 32 KB LDS hash cap: falls cleanly to bitonic union with AMD 8-warp cap.
     bitonic_plan = amd_be.plan(
-        inputs_cls(
-            batch=1,
+        make_attention_inputs(
+            inputs_cls,
             seq_q=64,
-            q_heads=16,
-            kv_heads=2,
-            head_dim=128,
-            page_tokens=64,
             max_pages=512,
             max_blocks=2048,
-            tail_cap=0,
-            has_frozen=True,
-            has_tail=False,
             is_sparse=True,
             sparse_per_query=True,
-            has_sparse_window=False,
             active_pages_hint=512,
-            frozen_left=-1,
-            use_fused_convrot=False,
-            needs_rot_buf=False,
         ),
         num_wgps=32,
     )
@@ -1510,9 +1158,10 @@ def test_trellis_kv_amd_stage_config() -> None:
 def test_trellis_kv_amd_compile_matrices_cover_arch_tunings() -> None:
     """Guard against silent drift when gfx1201 ARCH_TUNINGS tail rules are autotuned."""
     tail_rules = _trellis_amd_tuning.ARCH_TUNINGS["gfx1201"].tail.rules
-    expected_tail = {(r.d, r.cfg) for r in tail_rules}
-    covered_tail = {
-        (d, _trellis_amd_tuning.match_rule(tail_rules, head_dim=d, m=m))
-        for d, m in _TRELLIS_LIVE_TAIL_AMD_HEAD_M_RAW
+    assert {(r.d, r.cfg) for r in tail_rules} == {
+        (
+            p.values[0],
+            _trellis_amd_tuning.match_rule(tail_rules, head_dim=p.values[0], m=p.values[1]),
+        )
+        for p in _TRELLIS_LIVE_TAIL_AMD_HEAD_M_CASES
     }
-    assert covered_tail == expected_tail

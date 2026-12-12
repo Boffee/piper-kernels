@@ -4,10 +4,12 @@ import re
 import sys
 from collections.abc import Callable
 from dataclasses import replace
+from typing import Any
 
 import pytest
 import torch
 import triton
+from _compile_matrix import arch_covering_params, dedupe_by_key, select_covering_cases
 from _nvidia_resources import (
     ATTENTION_STACK_BUDGET_BYTES,
     compile_with_spill_stores,
@@ -30,6 +32,32 @@ from piper_kernels.attention._trellis_kv import triton as _trellis_triton
 from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_nvidia_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as _trellis_nvidia_kernels
 from piper_kernels.attention._trellis_kv._nvidia import tuning as _trellis_nvidia_tuning
+
+from ._trellis_compile_specs import (
+    CONVROT_REDUCE_SIG,
+    DECODE_ATTRS,
+    DECODE_SIG,
+    LIVE_TAIL_ATTRS,
+    LIVE_TAIL_SIG,
+    LIVE_TAIL_SPARSE_MODES,
+    PREP_Q_ATTRS,
+    PREP_Q_SIG,
+    QUANT_ATTRS,
+    QUANT_GROUPS_SIG,
+    QUANT_STRIDE64_SIG,
+    REDUCE_ATTRS,
+    REDUCE_SIG,
+    STAGE1_ATTRS,
+    STAGE1_SIG,
+    UNION_ATTRS,
+    UNION_SIG,
+    build_sig,
+    decode_constexprs,
+    div16_attrs,
+    make_attention_inputs,
+    reduce_constexprs,
+    unique_tail_rule_probes,
+)
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="offline compiler coverage on Linux"
@@ -103,10 +131,7 @@ def _compile_nvidia_gluon_dense(
         if name not in constants
         and (name.endswith(("_ptr", "_storage")) or name.startswith("stride_q"))
     ]
-    attrs = {
-        (_dense_piper_attention_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name in aligned
-    }
+    attrs = div16_attrs(_dense_piper_attention_kernel.arg_names.index(name) for name in aligned)
     options = {"num_warps": 4, "num_stages": 1}
     if plan.max_registers is not None:
         options["maxnreg"] = plan.max_registers
@@ -131,36 +156,27 @@ def _compile_nvidia_gluon_dense(
 # Primary NVIDIA architectures cover distinct dense Gluon codegen paths:
 # - SM80: full-launch pre-quantized/fused paths across D64/D128 and all window modes.
 # - SM89 / SM120: full/strided launches across D64/D128 and window modes (skipping
-#   quantized_query=True at D128, where select_execution_plan ignores quantized_query
-#   and compiles an identical ASTSource to quantized_query=False).
+#   quantized_query=True at D128, where select_execution_plan ignores quantized_query).
 # SM86 compiles identical PTX to SM89 and is covered by a dedicated smoke canary below.
+_DENSE_WINDOW_MODES = (("none", False), ("causal", False), ("windowed", True))
 _NVIDIA_GLUON_DENSE_CASES = [
-    *[
-        pytest.param(
-            80, head_dim, window_mode, store_lse, True, False, id=f"sm80-d{head_dim}-{window_mode}"
-        )
-        for head_dim in (64, 128)
-        for window_mode, store_lse in (("none", False), ("causal", False), ("windowed", True))
-    ],
-    *[
-        pytest.param(
-            arch,
-            head_dim,
-            window_mode,
-            store_lse,
-            full_launch,
-            quantized_query,
-            id=(
-                f"sm{arch}-d{head_dim}-{window_mode}-"
-                f"{'full' if full_launch else 'strided'}-{'qq' if quantized_query else 'fpq'}"
-            ),
-        )
-        for arch in (89, 120)
-        for head_dim in (64, 128)
-        for window_mode, store_lse in (("none", False), ("causal", False), ("windowed", True))
-        for full_launch in (False, True)
-        for quantized_query in ((False, True) if head_dim == 64 else (False,))
-    ],
+    pytest.param(
+        arch,
+        head_dim,
+        window_mode,
+        store_lse,
+        full_launch,
+        quantized_query,
+        id=(
+            f"sm{arch}-d{head_dim}-{window_mode}-"
+            f"{'full' if full_launch else 'strided'}-{'qq' if quantized_query else 'fpq'}"
+        ),
+    )
+    for arch in (80, 89, 120)
+    for head_dim in (64, 128)
+    for window_mode, store_lse in _DENSE_WINDOW_MODES
+    for full_launch in ((True,) if arch == 80 else (False, True))
+    for quantized_query in ((False, True) if arch != 80 and head_dim == 64 else (False,))
 ]
 
 
@@ -223,22 +239,26 @@ def test_nvidia_dense_store_lse_non_windowed_compile(
     )
 
 
-# Covering matrix instead of the 2x2x3x2 (24-case) Cartesian product: covers both
-# architectures (SM89, SM120), both head_dims (64, 128), all 3 window modes (including
-# SM120's D64 block_m=64 windowed plan and SM89's D128 maxnreg=232 plan), and both
-# store_lse flags across every window mode and head_dim.
-_NVIDIA_DENSE_SINK_CASES = [
-    pytest.param(120, 64, "none", False, id="sm120-d64-none-nolse"),
-    pytest.param(120, 64, "causal", True, id="sm120-d64-causal-lse"),
-    pytest.param(120, 64, "windowed", False, id="sm120-d64-windowed-nolse"),
-    pytest.param(120, 128, "none", True, id="sm120-d128-none-lse"),
-    pytest.param(120, 128, "causal", False, id="sm120-d128-causal-nolse"),
-    pytest.param(120, 128, "windowed", True, id="sm120-d128-windowed-lse"),
-    pytest.param(89, 64, "none", True, id="sm89-d64-none-lse"),
-    pytest.param(89, 64, "windowed", True, id="sm89-d64-windowed-lse"),
-    pytest.param(89, 128, "causal", True, id="sm89-d128-causal-lse"),
-    pytest.param(89, 128, "windowed", False, id="sm89-d128-windowed-nolse"),
-]
+# Covering matrix instead of the 2x2x3x2 (24-case) Cartesian product: covers SM89/SM120,
+# D64/D128, all 3 window modes, and both store_lse flags across every window mode and head_dim.
+_NVIDIA_DENSE_SINK_CASES = arch_covering_params(
+    (
+        (64, "none", False),
+        (64, "causal", True),
+        (64, "windowed", False),
+        (128, "none", True),
+        (128, "causal", False),
+        (128, "windowed", True),
+    ),
+    primary=120,
+    canaries=(
+        (89, (64, "none", True)),
+        (89, (64, "windowed", True)),
+        (89, (128, "causal", True)),
+        (89, (128, "windowed", False)),
+    ),
+    id_fn=lambda a, c: f"sm{a}-d{c[0]}-{c[1]}-{'lse' if c[2] else 'nolse'}",
+)
 
 
 @pytest.mark.parametrize(
@@ -261,9 +281,7 @@ def test_nvidia_dense_sinks_compile(monkeypatch, architecture, head_dim, window_
 @pytest.mark.parametrize("architecture", [89, 120])
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_dim):
-    constants = {
-        "head_dim": head_dim,
-    }
+    constants = {"head_dim": head_dim}
     kernel = _quantization._quantize_value_k1024_kernel
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature.update(
@@ -280,41 +298,42 @@ def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_
     assert compiled.asm["cubin"]
 
 
-_MERGE_TARGET_SM80 = GPUTarget("cuda", 80, 32)
-_MERGE_TARGET_SM86 = GPUTarget("cuda", 86, 32)
-_MERGE_TARGET_SM89 = GPUTarget("cuda", 89, 32)
-_MERGE_TARGET_SM120 = GPUTarget("cuda", 120, 32)
-_MERGE_TARGET_SM121 = GPUTarget("cuda", 121, 32)
-_MERGE_TARGET_GFX1201 = GPUTarget("hip", "gfx1201", 32)
+def _merge_case_id(target: GPUTarget, case: tuple[int, bool, bool]) -> str:
+    return (
+        f"{target.backend}-{target.arch}-w{case[0]}-"
+        f"{'contig' if case[1] else 'strided'}-{'sink' if case[2] else 'nosink'}"
+    )
+
 
 # Covering matrix across primary targets (SM80, SM89, SM120, gfx1201) plus worst-case
-# smoke canaries on identical-ISA targets (SM86, SM121), replacing the 6x3x2x2 (72-case)
-# Cartesian product. Preserves the gfx1201 non-contiguous num_waves=8 SGPR exemption and
-# compiles worst-case (num_waves=8, non-contiguous, has_sink=True) on every target.
+# smoke canaries on identical-ISA targets (SM86, SM121), replacing the 6x3x2x2 Cartesian
+# sweep while preserving worst-case (num_waves=8, non-contiguous, has_sink=True) everywhere.
+_MERGE_CORE_MODES = (
+    (1, True, False),
+    (1, False, True),
+    (2, True, True),
+    (2, False, False),
+    (8, True, False),
+    (8, False, True),
+)
 _MERGE_COMPILE_CASES = [
-    pytest.param(_MERGE_TARGET_SM120, 1, True, False, id="cuda-120-w1-contig-nosink"),
-    pytest.param(_MERGE_TARGET_SM120, 1, False, True, id="cuda-120-w1-strided-sink"),
-    pytest.param(_MERGE_TARGET_SM120, 2, True, True, id="cuda-120-w2-contig-sink"),
-    pytest.param(_MERGE_TARGET_SM120, 2, False, False, id="cuda-120-w2-strided-nosink"),
-    pytest.param(_MERGE_TARGET_SM120, 8, True, False, id="cuda-120-w8-contig-nosink"),
-    pytest.param(_MERGE_TARGET_SM120, 8, False, True, id="cuda-120-w8-strided-sink"),
-    pytest.param(_MERGE_TARGET_GFX1201, 1, True, False, id="hip-gfx1201-w1-contig-nosink"),
-    pytest.param(_MERGE_TARGET_GFX1201, 1, False, True, id="hip-gfx1201-w1-strided-sink"),
-    pytest.param(_MERGE_TARGET_GFX1201, 2, True, True, id="hip-gfx1201-w2-contig-sink"),
-    pytest.param(_MERGE_TARGET_GFX1201, 2, False, False, id="hip-gfx1201-w2-strided-nosink"),
-    pytest.param(_MERGE_TARGET_GFX1201, 8, True, True, id="hip-gfx1201-w8-contig-sink"),
-    pytest.param(_MERGE_TARGET_GFX1201, 8, False, False, id="hip-gfx1201-w8-strided-nosink"),
-    pytest.param(_MERGE_TARGET_GFX1201, 8, False, True, id="hip-gfx1201-w8-strided-sink"),
-    pytest.param(_MERGE_TARGET_SM89, 1, True, True, id="cuda-89-w1-contig-sink"),
-    pytest.param(_MERGE_TARGET_SM89, 2, False, False, id="cuda-89-w2-strided-nosink"),
-    pytest.param(_MERGE_TARGET_SM89, 8, True, False, id="cuda-89-w8-contig-nosink"),
-    pytest.param(_MERGE_TARGET_SM89, 8, False, True, id="cuda-89-w8-strided-sink"),
-    pytest.param(_MERGE_TARGET_SM80, 1, False, False, id="cuda-80-w1-strided-nosink"),
-    pytest.param(_MERGE_TARGET_SM80, 2, True, False, id="cuda-80-w2-contig-nosink"),
-    pytest.param(_MERGE_TARGET_SM80, 8, False, True, id="cuda-80-w8-strided-sink"),
-    # Identical-ISA smoke canaries (worst-case 8-wave non-contiguous + sink).
-    pytest.param(_MERGE_TARGET_SM86, 8, False, True, id="cuda-86-w8-strided-sink-smoke"),
-    pytest.param(_MERGE_TARGET_SM121, 8, False, True, id="cuda-121-w8-strided-sink-smoke"),
+    *arch_covering_params(
+        _MERGE_CORE_MODES,
+        primary=GPUTarget("cuda", 120, 32),
+        split=(GPUTarget("cuda", 89, 32), GPUTarget("cuda", 80, 32)),
+        both=(-1,),
+        canaries=(
+            (GPUTarget("cuda", 86, 32), (8, False, True)),
+            (GPUTarget("cuda", 121, 32), (8, False, True)),
+        ),
+        id_fn=_merge_case_id,
+    ),
+    *arch_covering_params(
+        _MERGE_CORE_MODES,
+        primary=GPUTarget("hip", "gfx1201", 32),
+        canaries=((GPUTarget("hip", "gfx1201", 32), (8, False, False)),),
+        id_fn=_merge_case_id,
+    ),
 ]
 
 
@@ -388,49 +407,33 @@ def test_merge_attention_lse_9_target_compile_zero_spills(
     )
 
 
-_TRELLIS_KV_DECODE_SIG: dict[str, str] = {
-    "q_int8_ptr": "*i8",
-    "q_scale_ptr": "*fp32",
-    "k_bs_ptr": "*u32",
-    "k_scale_ptr": "*fp32",
-    "v_bs_ptr": "*u32",
-    "v_scale_ptr": "*fp32",
-    "page_table_ptr": "*i32",
-    "num_pages_ptr": "*i32",
-    "blk_table_ptr": "*i32",
-    "num_blocks_ptr": "*i32",
-    "tail_len_ptr": "*i32",
-    "q_offsets_ptr": "*i32",
-    "union_mask_ptr": "*i32",
-    "union_cnt_ptr": "*i32",
-    "out_rot_ptr": "*fp32",
-    "lse_ptr": "*fp32",
-    "k_bs_s0": "i64",
-    "k_sc_s0": "i64",
-    "v_bs_s0": "i64",
-    "v_sc_s0": "i64",
-    "pt_sb": "i64",
-    "pt_sp": "i64",
-    "bt_s0": "i64",
-    "bt_s1": "i64",
-    "bt_sq": "i64",
-    "nb_sb": "i64",
-    "nb_sh": "i64",
-    "nb_sq": "i64",
-    "seq_q": "i32",
-    "M_pad": "i32",
-    "num_pool_pages": "i32",
-    "max_pages": "i32",
-    "max_blocks": "i32",
-    "tail_cap": "i32",
-    "window_left": "i64",
-    "window_right": "i64",
-    "q_offset_scalar": "i64",
-    "split_k": "i32",
-    "H_eff": "i32",
-    "n_union_groups": "i32",
-}
-_TRELLIS_KV_DECODE_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(16)}
+def _assert_nvidia_zero_spills(
+    source: ASTSource | GluonASTSource,
+    architecture: int,
+    options: dict[str, object],
+    *,
+    expect_ptx: tuple[str, ...] = (),
+    forbid_ptx: tuple[str, ...] = (),
+    pdl_wait: bool | None = None,
+    pdl_launch: bool | None = None,
+):
+    compiled, spills = compile_with_spill_stores(
+        source,
+        target=GPUTarget("cuda", architecture, 32),
+        options=options,
+    )
+    assert compiled.asm["cubin"]
+    assert spills == 0
+    ptx = compiled.asm["ptx"]
+    for snippet in expect_ptx:
+        assert snippet in ptx
+    for snippet in forbid_ptx:
+        assert snippet not in ptx
+    if pdl_wait is not None:
+        assert ("griddepcontrol.wait" in ptx) == pdl_wait
+    if pdl_launch is not None:
+        assert ("griddepcontrol.launch_dependents" in ptx) == pdl_launch
+    return compiled
 
 
 def _encoder_compile_key(
@@ -452,100 +455,76 @@ def _small_n_encoder_probes(
 ) -> dict[tuple[int, int, int, int, int, bool, bool], tuple[int, int, int]]:
     """Map each distinct non-throughput encoder compile key to ``(head_dim, bpw, total_pairs)``."""
     arch = _trellis_nvidia_tuning.ARCH_TUNINGS[arch_name]
-    throughput_keys = {
+    tp_keys = {
         _encoder_compile_key(
-            bpw, _trellis_nvidia_tuning.match_throughput_encoder(arch.encoder, bpw=bpw)
+            b, _trellis_nvidia_tuning.match_throughput_encoder(arch.encoder, bpw=b)
         )
-        for bpw in (2, 3, 4, 5, 6)
+        for b in (2, 3, 4, 5, 6)
     }
     probes: dict[tuple[int, int, int, int, int, bool, bool], tuple[int, int, int]] = {}
     for rule in arch.encoder.rules:
         key = _encoder_compile_key(rule.bpw, rule.cfg)
-        if key in throughput_keys:
+        if key in tp_keys:
             continue
-        total_pairs = rule.max_pps * num_sms if rule.max_pps is not None else 4096
-        dim_candidates = (rule.d,) if rule.d is not None else (256, 128)
-        chosen_dim: int | None = None
-        for head_dim in dim_candidates:
-            matched = _trellis_nvidia_tuning.match_encoder_rule(
-                arch.encoder,
-                bpw=rule.bpw,
-                head_dim=head_dim,
-                total_pairs=total_pairs,
-                num_sms=num_sms,
-            )
-            if matched == rule.cfg:
-                chosen_dim = head_dim
-                break
-        assert chosen_dim is not None, f"Unreachable encoder rule on {arch_name}: {rule}"
-        if key not in probes or (chosen_dim == 256 and probes[key][0] == 128):
-            probes[key] = (chosen_dim, rule.bpw, total_pairs)
+        pairs = rule.max_pps * num_sms if rule.max_pps is not None else 4096
+        dim = next(
+            (
+                d
+                for d in ((rule.d,) if rule.d is not None else (256, 128))
+                if _trellis_nvidia_tuning.match_encoder_rule(
+                    arch.encoder, bpw=rule.bpw, head_dim=d, total_pairs=pairs, num_sms=num_sms
+                )
+                == rule.cfg
+            ),
+            None,
+        )
+        assert dim is not None, f"Unreachable encoder rule on {arch_name}: {rule}"
+        if key not in probes or (dim == 256 and probes[key][0] == 128):
+            probes[key] = (dim, rule.bpw, pairs)
     return probes
 
 
-def _build_small_n_encoder_cases() -> list[tuple[int, int, int, int, int, bool, str]]:
-    """Derive small-N encoder compile cases from ``ARCH_TUNINGS``.
+def _build_small_n_encoder_cases() -> list[Any]:
+    """Derive small-N encoder compile cases from ``ARCH_TUNINGS``."""
+    sm120 = _small_n_encoder_probes("sm120")
+    sm80 = _small_n_encoder_probes("sm80")
+    sm89 = _small_n_encoder_probes("sm89")
 
-    Compiles every distinct non-throughput ``NvidiaEncoderConfig`` on SM120 (plus one
-    ``page_tokens=4, fuse_kv=False`` check), every arch-unique rule on its owning SM8x
-    target (SM80 vs SM89), and splits shared SM80/SM89 configs cleanly across SM8x.
-    """
-    cases: list[tuple[int, int, int, int, int, bool, str]] = []
-    sm120_probes = _small_n_encoder_probes("sm120")
-    for key, (d, bpw, total_pairs) in sm120_probes.items():
-        _, thr, st, grps, _, smem_bp, dbuf = key
-        tag = f"{'smem' if smem_bp else 'l2'}_d{d}_k{bpw}_t{thr}_s{st}_g{grps}_db{int(dbuf)}"
-        cases.append((120, d, bpw, 64, total_pairs, True, f"sm120-{tag}"))
-    # Preserve page_tokens=4 + fuse_kv=False small-N SMEM coverage on SM120.
-    cases.append((120, 256, 4, 4, 64, False, "sm120-smem_d256_k4_pt4_single"))
+    def _param(
+        arch: int,
+        key: tuple[int, int, int, int, int, bool, bool],
+        d: int,
+        bpw: int,
+        pairs: int,
+        pt: int = 64,
+        fuse: bool = True,
+    ):
+        _, thr, st, grps, _, smem, dbuf = key
+        tag = f"sm{arch}-{'smem' if smem else 'l2'}_d{d}_k{bpw}_t{thr}_s{st}_g{grps}_db{int(dbuf)}"
+        return pytest.param(arch, d, bpw, pt, pairs, fuse, id=f"{tag}{'_pt4' if pt == 4 else ''}")
 
-    sm80_probes = _small_n_encoder_probes("sm80")
-    sm89_probes = _small_n_encoder_probes("sm89")
-    shared_idx = 0
-    for key in dict.fromkeys((*sm89_probes, *sm80_probes)):
-        in_80 = key in sm80_probes
-        in_89 = key in sm89_probes
-        if in_89 and not in_80:
-            arch_id = 89
-            d, bpw, total_pairs = sm89_probes[key]
-        elif in_80 and not in_89:
-            arch_id = 80
-            d, bpw, total_pairs = sm80_probes[key]
-        else:
-            arch_id = 89 if shared_idx % 2 == 0 else 80
-            shared_idx += 1
-            d, bpw, total_pairs = (sm89_probes if arch_id == 89 else sm80_probes)[key]
-        _, thr, st, grps, _, smem_bp, dbuf = key
-        pt = 4 if (arch_id == 80 and smem_bp and bpw == 4) else 64
-        fuse_kv = pt != 4
-        tag = f"{'smem' if smem_bp else 'l2'}_d{d}_k{bpw}_t{thr}_s{st}_g{grps}_db{int(dbuf)}"
-        if pt == 4:
-            tag += "_pt4_single"
-        cases.append((arch_id, d, bpw, pt, total_pairs, fuse_kv, f"sm{arch_id}-{tag}"))
-    return cases
+    params: list[Any] = [
+        *(_param(120, k, *probe) for k, probe in sm120.items()),
+        pytest.param(120, 256, 4, 4, 64, False, id="sm120-smem_d256_k4_pt4_single"),
+    ]
+    shared = [k for k in sm89 if k in sm80]
+    for arch, key in (
+        *((89, k) for k in sm89 if k not in sm80),
+        *((80, k) for k in sm80 if k not in sm89),
+        *((89 if i % 2 == 0 else 80, k) for i, k in enumerate(shared)),
+    ):
+        d, bpw, pairs = (sm89 if arch == 89 else sm80)[key]
+        pt = 4 if (arch == 80 and key[5] and bpw == 4) else 64
+        params.append(_param(arch, key, d, bpw, pairs, pt=pt, fuse=pt != 4))
+    return params
 
 
-def _unique_tail_rule_probes(
-    rules: tuple[_trellis_nvidia_tuning.Rule[_trellis_nvidia_tuning.TailConfig], ...],
-) -> list[tuple[int, int]]:
-    """Return one ``(head_dim, m_real)`` probe per distinct ``(head_dim, TailConfig)`` rule."""
-    probes: list[tuple[int, int]] = []
-    for head_dim in (128, 256):
-        prev_max_m = 0
-        seen: set[_trellis_nvidia_tuning.TailConfig] = set()
-        for rule in rules:
-            if rule.d != head_dim:
-                continue
-            if rule.max_m is None:
-                m_real = max(256, prev_max_m + 1)
-            else:
-                m_real = 8 if prev_max_m < 8 <= rule.max_m else rule.max_m
-                prev_max_m = max(prev_max_m, rule.max_m)
-            assert _trellis_nvidia_tuning.match_rule(rules, head_dim=head_dim, m=m_real) == rule.cfg
-            if rule.cfg not in seen:
-                seen.add(rule.cfg)
-                probes.append((head_dim, m_real))
-    return probes
+_ENCODER_BASE_PTX = (
+    "fma.rn.f16x2",
+    "set.lt.u32.f16x2",
+    "redux.sync.min.u32",
+    "dp4a.s32.u32",
+)
 
 
 def _compile_trellis_encoder_nvidia(
@@ -556,69 +535,56 @@ def _compile_trellis_encoder_nvidia(
     page_tokens: int,
     enc: _trellis_nvidia_tuning.NvidiaEncoderConfig,
     fuse_kv: bool,
+    extra_ptx: tuple[str, ...] = (),
 ):
-    target = GPUTarget("cuda", architecture, 32)
-    cap = 1 << (11 - bpw)
-    use_smem_bp = enc.smem_bp
-    pairs_per_group = enc.pairs
-    groups_per_cta = enc.grps
-    signature = {
-        "w_pairs_ptr": "*u32" if pairs_per_group == 1 else "*u64",
-        "q0_h2_ptr": "*u32",
-        "bp_u32_ptr": "*u32",
-        "x_rot_t_ptr": "*u32" if (use_smem_bp and pairs_per_group == 1) else "*fp16",
-        "x_rms_ptr": "*fp32",
-        "page_ids_ptr": "*i32",
-        "k_bs_ptr": "*u32",
-        "k_sc_ptr": "*fp32",
-        "v_bs_ptr": "*u32",
-        "v_sc_ptr": "*fp32",
-        "k_bs_s0": "i64",
-        "k_sc_s0": "i64",
-        "v_bs_s0": "i64",
-        "v_sc_s0": "i64",
-        "w_side_stride": "i64",
-        "x_rot_side_stride": "i64",
-        "x_rms_side_stride": "i64",
-        "num_grps_per_side": "i64",
-        "total_tokens": "i64",
-        "grid_slots": "i64",
-        "num_pool_pages": "i32",
-        "kv_heads": "i32",
-    }
-    attrs = {(idx,): [["tt.divisibility", 16]] for idx in range(10)}
+    signature = build_sig(
+        (
+            ("*u32" if enc.pairs == 1 else "*u64", "w_pairs_ptr"),
+            ("*u32" if (enc.smem_bp and enc.pairs == 1) else "*fp16", "x_rot_t_ptr"),
+            ("*u32", "q0_h2_ptr bp_u32_ptr k_bs_ptr v_bs_ptr"),
+            ("*fp32", "x_rms_ptr k_sc_ptr v_sc_ptr"),
+            ("*i32", "page_ids_ptr"),
+            (
+                "i64",
+                "k_bs_s0 k_sc_s0 v_bs_s0 v_sc_s0 w_side_stride x_rot_side_stride "
+                "x_rms_side_stride num_grps_per_side total_tokens grid_slots",
+            ),
+            ("i32", "num_pool_pages kv_heads"),
+        )
+    )
     constants = {
         "PAGE_TOK": page_tokens,
         "T": head_dim,
         "L": 11,
         "K": bpw,
-        "CAP": cap,
+        "CAP": 1 << (11 - bpw),
         "NA": 1 << bpw,
         "SPAN": _trellis_pool.TRELLIS_KV_CIRCULAR_OVERLAP_SPANS[bpw],
         "WPB": (bpw * head_dim) // 32,
         "INV_SCALE": 256.0 / (147.800537109375 * 63),
         "IS_VALUE": True,
-        "GROUPS_PER_CTA": groups_per_cta,
+        "GROUPS_PER_CTA": enc.grps,
         "GRP_THREADS": enc.thr,
         "STATES_PER_TH": enc.st,
         "DOUBLE_BUF": enc.dbuf,
-        "PAIRS_PER_GRP": pairs_per_group,
-        "USE_SMEM_BP": use_smem_bp,
+        "PAIRS_PER_GRP": enc.pairs,
+        "USE_SMEM_BP": enc.smem_bp,
         "FUSE_KV": fuse_kv,
     }
-    return compile_with_spill_stores(
+    return _assert_nvidia_zero_spills(
         GluonASTSource(
             _trellis_nvidia_kernels.v1_viterbi_encode_paged_nvidia_kernel,
             signature,
             constexprs=constants,
-            attrs=attrs,
+            attrs=div16_attrs(range(10)),
         ),
-        target=target,
-        options={"num_warps": (groups_per_cta * enc.thr) // 32},
+        architecture,
+        {"num_warps": (enc.grps * enc.thr) // 32},
+        expect_ptx=(*_ENCODER_BASE_PTX, *extra_ptx),
     )
 
 
-# Full throughput encoder matrix on SM120; on SM80 and SM89, cover all 5 distinct
+# Full throughput encoder matrix on SM120; on SM80 and SM89, auto-cover all 5 distinct
 # throughput NvidiaEncoderConfig rules (bpw=2..6) across both head_dims and page_tokens=4/64.
 _TRELLIS_ENCODER_FULL_CASES = (
     (128, 2, 64),
@@ -626,32 +592,28 @@ _TRELLIS_ENCODER_FULL_CASES = (
     (128, 4, 64),
     (128, 5, 64),
     (128, 6, 64),
+    (256, 4, 4),
     (256, 2, 64),
     (256, 4, 64),
     (256, 6, 64),
     (128, 4, 4),
-    (256, 4, 4),
 )
-_TRELLIS_ENCODER_SM8X_CASES = (
-    (128, 2, 64),
-    (128, 3, 64),
-    (256, 4, 4),
-    (128, 5, 64),
-    (256, 6, 64),
+_TRELLIS_ENCODER_SM8X_CASES = select_covering_cases(
+    _TRELLIS_ENCODER_FULL_CASES,
+    lambda c: c[1],
+    prefer_new=lambda c: (c[0], c[2]),
 )
-_TRELLIS_ENCODER_RAW_CASES: list[tuple[int, int, int, int]] = [
-    *((120, d, bpw, pt) for d, bpw, pt in _TRELLIS_ENCODER_FULL_CASES),
-    *((arch, d, bpw, pt) for arch in (80, 89) for d, bpw, pt in _TRELLIS_ENCODER_SM8X_CASES),
-]
-_TRELLIS_ENCODER_COMPILE_CASES = [
-    pytest.param(arch, d, bpw, pt, id=f"sm{arch}-d{d}-k{bpw}-pt{pt}")
-    for arch, d, bpw, pt in _TRELLIS_ENCODER_RAW_CASES
-]
+_TRELLIS_ENCODER_CASES = arch_covering_params(
+    _TRELLIS_ENCODER_FULL_CASES,
+    primary=120,
+    canaries=[(a, c) for a in (80, 89) for c in _TRELLIS_ENCODER_SM8X_CASES],
+    id_fn=lambda a, c: f"sm{a}-d{c[0]}-k{c[1]}-pt{c[2]}",
+)
 
 
 @pytest.mark.parametrize(
     ("architecture", "head_dim", "bpw", "page_tokens"),
-    _TRELLIS_ENCODER_COMPILE_CASES,
+    _TRELLIS_ENCODER_CASES,
 )
 def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
     architecture: int,
@@ -663,36 +625,25 @@ def test_trellis_kv_nvidia_viterbi_encoder_zero_spills(
         AcceleratorTarget("cuda", f"sm{architecture}")
     )
     assert arch is not None
-    encoder_stage = arch.encoder
-    enc = _trellis_nvidia_tuning.match_throughput_encoder(encoder_stage, bpw=bpw)
-    compiled, spills = _compile_trellis_encoder_nvidia(
+    enc = _trellis_nvidia_tuning.match_throughput_encoder(arch.encoder, bpw=bpw)
+    expected_stg = "st.global.v2.u32" if bpw in (2, 6) else "st.global.v4.u32"
+    _compile_trellis_encoder_nvidia(
         architecture,
         head_dim=head_dim,
         bpw=bpw,
         page_tokens=page_tokens,
         enc=enc,
         fuse_kv=True,
+        extra_ptx=(expected_stg,),
     )
-    assert compiled.asm["cubin"]
-    assert spills == 0
-    assert "fma.rn.f16x2" in compiled.asm["ptx"]
-    assert "set.lt.u32.f16x2" in compiled.asm["ptx"]
-    assert "redux.sync.min.u32" in compiled.asm["ptx"]
-    assert "dp4a.s32.u32" in compiled.asm["ptx"]
-    expected_stg = "st.global.v2.u32" if bpw in (2, 6) else "st.global.v4.u32"
-    assert expected_stg in compiled.asm["ptx"]
 
 
-_TRELLIS_SMALL_N_RAW_CASES = _build_small_n_encoder_cases()
-_TRELLIS_SMALL_N_COMPILE_CASES = [
-    pytest.param(arch, d, bpw, pt, pairs, fuse_kv, id=cid)
-    for arch, d, bpw, pt, pairs, fuse_kv, cid in _TRELLIS_SMALL_N_RAW_CASES
-]
+_TRELLIS_SMALL_N_CASES = _build_small_n_encoder_cases()
 
 
 @pytest.mark.parametrize(
     ("architecture", "head_dim", "bpw", "page_tokens", "total_pairs", "fuse_kv"),
-    _TRELLIS_SMALL_N_COMPILE_CASES,
+    _TRELLIS_SMALL_N_CASES,
 )
 def test_trellis_kv_nvidia_viterbi_small_n_tiers_zero_spills(
     architecture: int,
@@ -706,31 +657,23 @@ def test_trellis_kv_nvidia_viterbi_small_n_tiers_zero_spills(
         AcceleratorTarget("cuda", f"sm{architecture}")
     )
     assert arch is not None
-    encoder_stage = arch.encoder
     enc = _trellis_nvidia_tuning.match_encoder_rule(
-        encoder_stage,
+        arch.encoder,
         bpw=bpw,
         head_dim=head_dim,
         total_pairs=total_pairs,
         num_sms=170,
     )
     assert enc.pairs == 1
-    compiled, spills = _compile_trellis_encoder_nvidia(
+    _compile_trellis_encoder_nvidia(
         architecture,
         head_dim=head_dim,
         bpw=bpw,
         page_tokens=page_tokens,
         enc=enc,
         fuse_kv=fuse_kv,
+        extra_ptx=("ld.shared.b16",) if enc.smem_bp else (),
     )
-    assert compiled.asm["cubin"]
-    assert spills == 0
-    assert "fma.rn.f16x2" in compiled.asm["ptx"]
-    assert "set.lt.u32.f16x2" in compiled.asm["ptx"]
-    assert "redux.sync.min.u32" in compiled.asm["ptx"]
-    assert "dp4a.s32.u32" in compiled.asm["ptx"]
-    if enc.smem_bp:
-        assert "ld.shared.b16" in compiled.asm["ptx"]
 
 
 def _select_trellis_decode_kernel(frozen: _trellis_nvidia_tuning.NvidiaFrozenConfig):
@@ -741,70 +684,120 @@ def _select_trellis_decode_kernel(frozen: _trellis_nvidia_tuning.NvidiaFrozenCon
     return _trellis_nvidia_kernels.trellis_prefill_m1_nvidia_kernel
 
 
+def _compile_trellis_decode_nvidia(
+    architecture: int,
+    *,
+    head_dim: int,
+    m_real: int,
+    k_bpw: int,
+    v_bpw: int | None = None,
+    m0_pdl: bool = False,
+    expect_ptx: tuple[str, ...] = (),
+    **const_overrides: object,
+):
+    arch = _trellis_nvidia_tuning.resolve_arch_tuning(
+        AcceleratorTarget("cuda", f"sm{architecture}")
+    )
+    assert arch is not None
+    frozen = _trellis_nvidia_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
+    consts = decode_constexprs(
+        head_dim=head_dim,
+        block_m=frozen.bm,
+        k_bpw=k_bpw,
+        v_bpw=k_bpw if v_bpw is None else v_bpw,
+        NUM_WARPS=frozen.warps,
+        **const_overrides,
+    )
+    if isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config):
+        consts["PDL_WAIT"] = m0_pdl
+        consts["PDL_LAUNCH_DEPENDENTS"] = m0_pdl
+    options: dict[str, object] = {"num_warps": frozen.warps}
+    if frozen.maxnreg is not None:
+        options["maxnreg"] = frozen.maxnreg
+    compiled = _assert_nvidia_zero_spills(
+        GluonASTSource(
+            _select_trellis_decode_kernel(frozen),
+            DECODE_SIG,
+            constexprs=consts,
+            attrs=DECODE_ATTRS,
+        ),
+        architecture,
+        options,
+        expect_ptx=expect_ptx,
+    )
+    return compiled, frozen
+
+
 # Full 28-case decode/prefill matrix on SM120 (NvidiaPrefillM1WSConfig + PDL + M0); on SM80 and
-# SM89, a 12-case covering subset compiles every distinct NvidiaFrozenConfig rule per arch
-# (including SM89's m=32 4-warp MODE 0 rule) across D128/D256, k2..k6, mixed k5v3, dense/sparse/
-# per-query/windowed/pt4. Exact parity against ARCH_TUNINGS is asserted in
-# test_trellis_kv_nvidia_compile_matrices_cover_arch_tunings.
-_TRELLIS_DECODE_FULL_CASES: tuple[tuple[str, int, int, int, int, bool, bool, bool, int], ...] = (
-    ("m0_d128_k4_dense", 128, 8, 4, 4, False, False, False, 64),
-    ("m0_d128_k4_pt4_sparse", 128, 8, 4, 4, True, False, False, 4),
-    ("m0_d128_k5_win", 128, 8, 5, 5, False, False, True, 64),
-    ("m0_d128_k6_dense", 128, 8, 6, 6, False, False, False, 64),
-    ("m0_d128_k6_win", 128, 8, 6, 6, False, False, True, 64),
-    ("m0_d128_m12_k6_win", 128, 12, 6, 6, False, False, True, 64),
-    ("m0_d128_k2_sparse", 128, 8, 2, 2, True, False, False, 64),
-    ("m1_d128_bm64_k4", 128, 32, 4, 4, False, False, False, 64),
-    ("m1_d128_bm64_k5_win", 128, 64, 5, 5, False, False, True, 64),
-    ("m1_d128_bm64_k6_win", 128, 64, 6, 6, False, False, True, 64),
-    ("m1_d128_bm128_k4_win", 128, 128, 4, 4, False, False, True, 64),
-    ("m1_d128_bm128_k5v3_win", 128, 128, 5, 3, False, False, True, 64),
-    ("m1_d128_bm128_k6", 128, 128, 6, 6, False, False, False, 64),
-    ("m0_d256_k5_win", 256, 8, 5, 5, False, False, True, 64),
-    ("m0_d256_k6_win", 256, 8, 6, 6, False, False, True, 64),
-    ("m0_d256_k4_spq_win", 256, 8, 4, 4, True, True, True, 64),
-    ("m0_d256_k4_pt4_sparse", 256, 8, 4, 4, True, False, False, 4),
-    ("m0_d256_k6_spq_win", 256, 12, 6, 6, True, True, True, 64),
-    ("m1_d256_k4_spq_win", 256, 32, 4, 4, True, True, True, 64),
-    ("m1_d256_bm64_k3_win", 256, 64, 3, 3, False, False, True, 64),
-    ("m1_d256_bm64_k5_win", 256, 64, 5, 5, False, False, True, 64),
-    ("m1_d256_bm64_k6_win", 256, 64, 6, 6, False, False, True, 64),
-    ("m1_d256_bm128_k2", 256, 128, 2, 2, False, False, False, 64),
-    ("m1_d256_bm128_k4_win", 256, 128, 4, 4, False, False, True, 64),
-    ("m1_d256_bm128_k4_pt4_sparse", 256, 128, 4, 4, True, False, False, 4),
-    ("m1_d256_bm128_k5v3_win", 256, 128, 5, 3, False, False, True, 64),
-    ("m1_d256_bm128_k6", 256, 128, 6, 6, False, False, False, 64),
-    ("m1_d256_bm128_k6_win", 256, 128, 6, 6, False, False, True, 64),
+# SM89, auto-select a minimal covering subset spanning every distinct NvidiaFrozenConfig rule per
+# arch (including SM89's m=32 4-warp MODE 0 rule), all k_bpw=2..6, mixed k5v3, and sparse/win/pt4.
+type _DecodeCase = tuple[int, int, int, int, bool, bool, bool, int]
+_TRELLIS_DECODE_FULL_CASES: tuple[_DecodeCase, ...] = (
+    (128, 8, 4, 4, False, False, False, 64),
+    (128, 8, 4, 4, True, False, False, 4),
+    (128, 8, 5, 5, False, False, True, 64),
+    (128, 8, 6, 6, False, False, False, 64),
+    (128, 8, 6, 6, False, False, True, 64),
+    (128, 12, 6, 6, False, False, True, 64),
+    (128, 8, 2, 2, True, False, False, 64),
+    (128, 32, 4, 4, False, False, False, 64),
+    (128, 64, 5, 5, False, False, True, 64),
+    (128, 64, 6, 6, False, False, True, 64),
+    (128, 128, 4, 4, False, False, True, 64),
+    (128, 128, 5, 3, False, False, True, 64),
+    (128, 128, 6, 6, False, False, False, 64),
+    (256, 8, 5, 5, False, False, True, 64),
+    (256, 8, 6, 6, False, False, True, 64),
+    (256, 8, 4, 4, True, True, True, 64),
+    (256, 8, 4, 4, True, False, False, 4),
+    (256, 12, 6, 6, True, True, True, 64),
+    (256, 32, 4, 4, True, True, True, 64),
+    (256, 64, 3, 3, False, False, True, 64),
+    (256, 64, 5, 5, False, False, True, 64),
+    (256, 64, 6, 6, False, False, True, 64),
+    (256, 128, 2, 2, False, False, False, 64),
+    (256, 128, 4, 4, False, False, True, 64),
+    (256, 128, 4, 4, True, False, False, 4),
+    (256, 128, 5, 3, False, False, True, 64),
+    (256, 128, 6, 6, False, False, False, 64),
+    (256, 128, 6, 6, False, False, True, 64),
 )
-_TRELLIS_DECODE_SM8X_IDS = frozenset(
-    {
-        "m0_d128_k2_sparse",
-        "m0_d128_k4_pt4_sparse",
-        "m0_d128_k6_win",
-        "m1_d128_bm64_k4",
-        "m1_d128_bm64_k6_win",
-        "m1_d128_bm128_k5v3_win",
-        "m0_d256_k4_spq_win",
-        "m0_d256_k6_win",
-        "m1_d256_k4_spq_win",
-        "m1_d256_bm64_k3_win",
-        "m1_d256_bm128_k4_pt4_sparse",
-        "m1_d256_bm128_k6_win",
-    }
+
+
+def _sm8x_decode_cases(arch_id: int) -> list[_DecodeCase]:
+    rules = _trellis_nvidia_tuning.ARCH_TUNINGS[f"sm{arch_id}"].frozen.rules
+    rule_cases = select_covering_cases(
+        _TRELLIS_DECODE_FULL_CASES,
+        lambda c: (
+            c[0],
+            _frozen_compile_key(_trellis_nvidia_tuning.match_rule(rules, head_dim=c[0], m=c[1])),
+        ),
+        prefer_new=lambda c: (c[2] != c[3], c[7] == 4, c[4], c[5], c[6]),
+    )
+    covered_k = {c[2] for c in rule_cases}
+    extra_k = [
+        c
+        for c in select_covering_cases(reversed(_TRELLIS_DECODE_FULL_CASES), lambda c: c[2])
+        if c[2] not in covered_k
+    ]
+    return dedupe_by_key((*rule_cases, *extra_k), lambda c: c)
+
+
+def _decode_case_id(arch: int, c: _DecodeCase) -> str:
+    d, m, k, v, sp, pq, win, pt = c
+    kv = f"k{k}" if k == v else f"k{k}v{v}"
+    flags = "".join(
+        tag for on, tag in ((sp, "_sp"), (pq, "_pq"), (win, "_win"), (pt != 64, f"_pt{pt}")) if on
+    )
+    return f"sm{arch}-d{d}-m{m}-{kv}{flags}"
+
+
+_TRELLIS_DECODE_CASES = arch_covering_params(
+    _TRELLIS_DECODE_FULL_CASES,
+    primary=120,
+    canaries=[(a, c) for a in (80, 89) for c in _sm8x_decode_cases(a)],
+    id_fn=_decode_case_id,
 )
-_TRELLIS_DECODE_RAW_CASES: list[tuple[int, str, int, int, int, int, bool, bool, bool, int]] = [
-    *((120, *case) for case in _TRELLIS_DECODE_FULL_CASES),
-    *(
-        (arch, *case)
-        for arch in (80, 89)
-        for case in _TRELLIS_DECODE_FULL_CASES
-        if case[0] in _TRELLIS_DECODE_SM8X_IDS
-    ),
-]
-_TRELLIS_DECODE_COMPILE_CASES = [
-    pytest.param(arch, d, m, k, v, sp, pq, win, pt, id=f"sm{arch}-{cid}")
-    for arch, cid, d, m, k, v, sp, pq, win, pt in _TRELLIS_DECODE_RAW_CASES
-]
 
 
 @pytest.mark.parametrize(
@@ -819,7 +812,7 @@ _TRELLIS_DECODE_COMPILE_CASES = [
         "windowed",
         "page_tokens",
     ),
-    _TRELLIS_DECODE_COMPILE_CASES,
+    _TRELLIS_DECODE_CASES,
 )
 def test_trellis_kv_nvidia_decode_zero_spills(
     architecture: int,
@@ -832,195 +825,69 @@ def test_trellis_kv_nvidia_decode_zero_spills(
     windowed: bool,
     page_tokens: int,
 ) -> None:
-    target = GPUTarget("cuda", architecture, 32)
-    arch = _trellis_nvidia_tuning.resolve_arch_tuning(
-        AcceleratorTarget("cuda", f"sm{architecture}")
+    compiled, frozen = _compile_trellis_decode_nvidia(
+        architecture,
+        head_dim=head_dim,
+        m_real=m_real,
+        k_bpw=k_bpw,
+        v_bpw=v_bpw,
+        m0_pdl=architecture >= 100,
+        expect_ptx=(".s32.s8.s8.s32", ".s32.u8.s8.s32", "ld.global.cs."),
+        GQA=m_real if per_query else 4,
+        PACK_GQA=True if per_query else (m_real < 64),
+        HAS_PAGE_TABLE=page_tokens != 4,
+        IS_SPARSE_BLK4=sparse,
+        SPARSE_PER_HEAD=sparse,
+        SPARSE_PER_QUERY=per_query,
+        HAS_Q_OFFSETS=sparse and windowed,
+        HAS_WIN_LEFT=windowed,
+        HAS_WIN_RIGHT=windowed,
+        HAS_TAIL_LEN=windowed and not sparse,
+        PAGE_TOK=page_tokens,
+        HAS_FROZEN_PAGE_CAP=sparse,
     )
-    assert arch is not None
-    frozen = _trellis_nvidia_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
-    is_m0 = isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config)
-    constants = {
-        "GQA": m_real if per_query else 4,
-        "PACK_GQA": True if per_query else (m_real < 64),
-        "HAS_PAGE_TABLE": page_tokens != 4,
-        "IS_SPARSE_BLK4": sparse,
-        "SPARSE_PER_HEAD": sparse,
-        "SPARSE_PER_QUERY": per_query,
-        "HAS_Q_OFFSETS": sparse and windowed,
-        "HAS_WIN_LEFT": windowed,
-        "HAS_WIN_RIGHT": windowed,
-        "HAS_TAIL_LEN": windowed and not sparse,
-        "BLOCK_M": frozen.bm,
-        "NUM_WARPS": frozen.warps,
-        "HEAD_DIM": head_dim,
-        "PAGE_TOK": page_tokens,
-        "K_BPW": k_bpw,
-        "V_BPW": v_bpw,
-        "HAS_UNION_MASK": False,
-        "SPARSE_GROUP_Q": 1,
-        "IS_FALLBACK_M0": False,
-        "FALLBACK_M_PAD": 1,
-        "HAS_FROZEN_PAGE_CAP": sparse,
-    }
-    if is_m0:
-        pdl_m0 = architecture >= 100
-        constants["PDL_WAIT"] = pdl_m0
-        constants["PDL_LAUNCH_DEPENDENTS"] = pdl_m0
-    options: dict[str, object] = {"num_warps": frozen.warps}
-    if frozen.maxnreg is not None:
-        options["maxnreg"] = frozen.maxnreg
-    kernel = _select_trellis_decode_kernel(frozen)
-    compiled, spills = compile_with_spill_stores(
-        GluonASTSource(
-            kernel,
-            _TRELLIS_KV_DECODE_SIG,
-            constexprs=constants,
-            attrs=_TRELLIS_KV_DECODE_ATTRS,
-        ),
-        target=target,
-        options=options,
-    )
-    assert compiled.asm["cubin"]
-    assert spills == 0
-    assert ".s32.s8.s8.s32" in compiled.asm["ptx"]
-    assert ".s32.u8.s8.s32" in compiled.asm["ptx"]
-    assert "ld.global.cs." in compiled.asm["ptx"]
-    if is_m0:
-        assert ("griddepcontrol.wait" in compiled.asm["ptx"]) == (architecture >= 100)
-        assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) == (architecture >= 100)
+    ptx = compiled.asm["ptx"]
+    if isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config):
+        assert ("griddepcontrol.wait" in ptx) == (architecture >= 100)
+        assert ("griddepcontrol.launch_dependents" in ptx) == (architecture >= 100)
     else:
-        assert "ldmatrix.sync.aligned.m8n8.x4.shared.b16" in compiled.asm["ptx"]
-        assert "st.shared.v4.u32" in compiled.asm["ptx"]
+        assert "ldmatrix.sync.aligned.m8n8.x4.shared.b16" in ptx
+        assert "st.shared.v4.u32" in ptx
         if isinstance(frozen, _trellis_nvidia_tuning.NvidiaPrefillM1WSConfig):
-            assert "setmaxnreg." in compiled.asm["ptx"]
-            assert "mbarrier.try_wait." in compiled.asm["ptx"]
+            assert "setmaxnreg." in ptx
+            assert "mbarrier.try_wait." in ptx
 
 
-_FUSED_TAIL_NVIDIA_SIG: dict[str, str] = {
-    "q_ptr": "*bf16",
-    "tk_ptr": "*bf16",
-    "tv_ptr": "*bf16",
-    "tail_len_ptr": "*i32",
-    "tail_mask_ptr": "*i32",
-    "q_sb": "i64",
-    "q_sh": "i64",
-    "q_ss": "i64",
-    "tk_sb": "i64",
-    "tk_sh": "i64",
-    "tk_st": "i64",
-    "tv_sb": "i64",
-    "tv_sh": "i64",
-    "tv_st": "i64",
-    "tm_sb": "i64",
-    "tm_sh": "i64",
-    "tm_sq": "i64",
-    "tail_cap": "i32",
-    "sm_scale_log2": "fp32",
-    "tail_left": "i64",
-    "tail_right": "i64",
-}
-
-_TRELLIS_REDUCE_NVIDIA_SIG: dict[str, str] = {
-    "out_rot_ptr": "*fp32",
-    "lse_ptr": "*fp32",
-    "tail_out_ptr": "*fp32",
-    "tail_lse_ptr": "*fp32",
-    "sinks_ptr": "*fp32",
-    "final_out_ptr": "*bf16",
-    "final_lse_ptr": "*fp32",
-    "sinks_stride": "i32",
-    "Hq": "i32",
-    "Hkv": "i32",
-    "seq_q": "i32",
-    "M_pad": "i32",
-    "split_k": "i32",
-    "M_pad_tail": "i32",
-    "tail_split_k": "i32",
-    "gate_ptr": "*bf16",
-    "gate_sb": "i64",
-    "gate_sq": "i64",
-    "gate_sh": "i64",
-    "gate_sd": "i64",
-    "rot_buf_ptr": "*fp32",
-    "grp_amax_ptr": "*fp32",
-    "done_cnt_ptr": "*i32",
-    "static_scale_ptr": "*fp32",
-    "scale_ptr": "*fp32",
-    **_FUSED_TAIL_NVIDIA_SIG,
-}
-
-
-_TRELLIS_REDUCE_NVIDIA_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(7)}
-
-_TRELLIS_LIVE_TAIL_NVIDIA_SIG: dict[str, str] = {
-    "q_ptr": "*bf16",
-    "tk_ptr": "*bf16",
-    "tv_ptr": "*bf16",
-    "tail_len_ptr": "*i32",
-    "tail_out_ptr": "*fp32",
-    "tail_lse_ptr": "*fp32",
-    "q_sb": "i64",
-    "q_sh": "i64",
-    "q_ss": "i64",
-    "tk_sb": "i64",
-    "tk_sh": "i64",
-    "tk_st": "i64",
-    "tv_sb": "i64",
-    "tv_sh": "i64",
-    "tv_st": "i64",
-    "seq_q": "i32",
-    "tail_cap": "i32",
-    "M_pad_tail": "i32",
-    "tail_split_k": "i32",
-    "H_eff": "i32",
-    "sm_scale": "fp32",
-    "tail_left": "i64",
-    "tail_right": "i64",
-    "tail_mask_ptr": "*i32",
-    "tm_sb": "i64",
-    "tm_sh": "i64",
-    "tm_sq": "i64",
-    "mask_words": "i32",
-}
-_TRELLIS_LIVE_TAIL_NVIDIA_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
-
-_TRELLIS_LIVE_TAIL_SPARSE_MODES = ((False, False), (True, False), (True, True))
 # Derive live-tail probes directly from ARCH_TUNINGS so autotuning updates never escape coverage:
 # - SM120 compiles every distinct (head_dim, TailConfig) rule across all 3 sparse modes.
 # - SM80 and SM89 compile every distinct (head_dim, TailConfig) rule while rotating sparse modes.
-_TRELLIS_LIVE_TAIL_NVIDIA_RAW_CASES: list[tuple[int, int, int, bool, bool]] = [
-    *(
-        (120, head_dim, m_real, sparse_tail, sparse_pq)
-        for head_dim, m_real in _unique_tail_rule_probes(
-            _trellis_nvidia_tuning.ARCH_TUNINGS["sm120"].tail.rules
+_TRELLIS_LIVE_TAIL_CASES = arch_covering_params(
+    [
+        (d, m, st, pq)
+        for d, m in unique_tail_rule_probes(
+            _trellis_nvidia_tuning.ARCH_TUNINGS["sm120"].tail.rules,
+            _trellis_nvidia_tuning.match_rule,
         )
-        for sparse_tail, sparse_pq in _TRELLIS_LIVE_TAIL_SPARSE_MODES
-    ),
-    *(
-        (arch, head_dim, m_real, sparse_tail, sparse_pq)
-        for arch in (80, 89)
-        for idx, (head_dim, m_real) in enumerate(
-            _unique_tail_rule_probes(_trellis_nvidia_tuning.ARCH_TUNINGS[f"sm{arch}"].tail.rules)
+        for st, pq in LIVE_TAIL_SPARSE_MODES
+    ],
+    primary=120,
+    canaries=[
+        (a, (d, m, *LIVE_TAIL_SPARSE_MODES[i % 3]))
+        for a in (80, 89)
+        for i, (d, m) in enumerate(
+            unique_tail_rule_probes(
+                _trellis_nvidia_tuning.ARCH_TUNINGS[f"sm{a}"].tail.rules,
+                _trellis_nvidia_tuning.match_rule,
+            )
         )
-        for sparse_tail, sparse_pq in (_TRELLIS_LIVE_TAIL_SPARSE_MODES[idx % 3],)
-    ),
-]
-_TRELLIS_LIVE_TAIL_NVIDIA_CASES = [
-    pytest.param(
-        arch,
-        head_dim,
-        m_real,
-        sparse_tail,
-        sparse_pq,
-        id=f"sm{arch}-d{head_dim}-m{m_real}-st{int(sparse_tail)}-pq{int(sparse_pq)}",
-    )
-    for arch, head_dim, m_real, sparse_tail, sparse_pq in _TRELLIS_LIVE_TAIL_NVIDIA_RAW_CASES
-]
+    ],
+    id_fn=lambda a, c: f"sm{a}-d{c[0]}-m{c[1]}-st{int(c[2])}-pq{int(c[3])}",
+)
 
 
 @pytest.mark.parametrize(
     ("architecture", "head_dim", "m_real", "sparse_tail", "sparse_pq"),
-    _TRELLIS_LIVE_TAIL_NVIDIA_CASES,
+    _TRELLIS_LIVE_TAIL_CASES,
 )
 def test_trellis_kv_nvidia_live_tail_zero_spills(
     architecture: int,
@@ -1029,16 +896,15 @@ def test_trellis_kv_nvidia_live_tail_zero_spills(
     sparse_tail: bool,
     sparse_pq: bool,
 ) -> None:
-    target = GPUTarget("cuda", architecture, 32)
     arch = _trellis_nvidia_tuning.resolve_arch_tuning(
         AcceleratorTarget("cuda", f"sm{architecture}")
     )
     assert arch is not None
     tail = _trellis_nvidia_tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
-    compiled, spills = compile_with_spill_stores(
+    _assert_nvidia_zero_spills(
         ASTSource(
             _trellis_triton._live_tail_attn_kernel,
-            _TRELLIS_LIVE_TAIL_NVIDIA_SIG,
+            LIVE_TAIL_SIG,
             constexprs={
                 "GQA": 4,
                 "PACK_GQA": m_real < 64,
@@ -1051,47 +917,14 @@ def test_trellis_kv_nvidia_live_tail_zero_spills(
                 "SPARSE_PER_HEAD": sparse_tail,
                 "SPARSE_PER_QUERY": sparse_pq,
             },
-            attrs=_TRELLIS_LIVE_TAIL_NVIDIA_ATTRS,
+            attrs=LIVE_TAIL_ATTRS,
         ),
-        target=target,
-        options={"num_warps": tail.warps, "num_stages": tail.stages},
+        architecture,
+        {"num_warps": tail.warps, "num_stages": tail.stages},
     )
-    assert compiled.asm["cubin"]
-    assert spills == 0
 
 
-_TRELLIS_PREP_Q_NVIDIA_SIG: dict[str, str] = {
-    "q_ptr": "*bf16",
-    "q_int8_ptr": "*i8",
-    "q_scale_ptr": "*fp32",
-    "q_sb": "i64",
-    "q_sh": "i64",
-    "q_ss": "i64",
-    "Hq": "i32",
-    "Hkv": "i32",
-    "seq_q": "i32",
-    "M_pad": "i32",
-    "sm_scale": "fp32",
-    "q_prep_ctas": "i64",
-    "num_pages_ptr": "*i32",
-    "bt_ptr": "*i32",
-    "nb_ptr": "*i32",
-    "tail_mask_ptr": "*i32",
-    "bt_sb": "i64",
-    "bt_sh": "i64",
-    "bt_sq": "i64",
-    "nb_sb": "i64",
-    "nb_sq": "i64",
-    "max_pages": "i32",
-    "max_blocks": "i32",
-    "tail_mask_words": "i32",
-    "done_cnt_ptr": "*i32",
-    "total_tokens": "i32",
-}
-_TRELLIS_PREP_Q_NVIDIA_ATTRS = {
-    (idx,): [["tt.divisibility", 16]] for idx in (0, 1, 2, 12, 13, 14, 15)
-}
-_TRELLIS_PREP_Q_SM120_MODES = (
+_TRELLIS_PREP_Q_MODES = (
     (128, True, False, False, False, False),
     (128, True, False, False, False, True),
     (128, True, True, False, False, True),
@@ -1101,51 +934,19 @@ _TRELLIS_PREP_Q_SM120_MODES = (
     (256, True, False, False, False, True),
     (256, True, True, True, True, True),
 )
-_TRELLIS_PREP_Q_SM8X_MODES = (
-    (128, True, False, False, False, True),
-    (128, False, True, True, True, True),
-    (256, True, True, True, True, True),
+_TRELLIS_PREP_Q_CASES = arch_covering_params(
+    _TRELLIS_PREP_Q_MODES,
+    primary=120,
+    canaries=[(a, _TRELLIS_PREP_Q_MODES[i]) for a in (80, 89) for i in (1, 5, 7)],
+    id_fn=lambda a, c: (
+        f"sm{a}-d{c[0]}-q{int(c[1])}-tm{int(c[2])}-pq{int(c[3])}-ph{int(c[4])}-z{int(c[5])}"
+    ),
 )
-_TRELLIS_PREP_Q_NVIDIA_CASES = [
-    *(
-        pytest.param(
-            120,
-            d,
-            has_q,
-            has_tm,
-            spq,
-            sph,
-            zero_done,
-            id=(
-                f"sm120-d{d}-q{int(has_q)}-tm{int(has_tm)}-"
-                f"pq{int(spq)}-ph{int(sph)}-z{int(zero_done)}"
-            ),
-        )
-        for d, has_q, has_tm, spq, sph, zero_done in _TRELLIS_PREP_Q_SM120_MODES
-    ),
-    *(
-        pytest.param(
-            arch,
-            d,
-            has_q,
-            has_tm,
-            spq,
-            sph,
-            zero_done,
-            id=(
-                f"sm{arch}-d{d}-q{int(has_q)}-tm{int(has_tm)}-"
-                f"pq{int(spq)}-ph{int(sph)}-z{int(zero_done)}"
-            ),
-        )
-        for arch in (80, 89)
-        for d, has_q, has_tm, spq, sph, zero_done in _TRELLIS_PREP_Q_SM8X_MODES
-    ),
-]
 
 
 @pytest.mark.parametrize(
     ("architecture", "head_dim", "has_q", "has_tm", "spq", "sph", "zero_done"),
-    _TRELLIS_PREP_Q_NVIDIA_CASES,
+    _TRELLIS_PREP_Q_CASES,
 )
 def test_trellis_kv_nvidia_prep_query_zero_spills(
     architecture: int,
@@ -1156,12 +957,11 @@ def test_trellis_kv_nvidia_prep_query_zero_spills(
     sph: bool,
     zero_done: bool,
 ) -> None:
-    target = GPUTarget("cuda", architecture, 32)
     pdl = architecture >= 100
-    compiled_pq, spills_pq = compile_with_spill_stores(
+    _assert_nvidia_zero_spills(
         ASTSource(
             _trellis_triton._prep_query_int8_kernel,
-            _TRELLIS_PREP_Q_NVIDIA_SIG,
+            PREP_Q_SIG,
             constexprs={
                 "GQA": 8,
                 "PACK_GQA": True,
@@ -1178,52 +978,34 @@ def test_trellis_kv_nvidia_prep_query_zero_spills(
                 "BLKS4_PER_PAGE": 16,
                 "ZERO_DONE_CNT": zero_done,
             },
-            attrs=_TRELLIS_PREP_Q_NVIDIA_ATTRS,
+            attrs=PREP_Q_ATTRS,
         ),
-        target=target,
-        options={"num_warps": 1},
+        architecture,
+        {"num_warps": 1},
+        pdl_launch=pdl and has_q,
     )
-    assert compiled_pq.asm["cubin"]
-    assert spills_pq == 0
-    assert ("griddepcontrol.launch_dependents" in compiled_pq.asm["ptx"]) == (pdl and has_q)
 
 
-_TRELLIS_STAGE1_NVIDIA_SIG: dict[str, str] = {
-    "out_rot_ptr": "*fp32",
-    "lse_ptr": "*fp32",
-    "mid_out_ptr": "*fp32",
-    "mid_lse_ptr": "*fp32",
-    "Hq": "i32",
-    "Hkv": "i32",
-    "seq_q": "i32",
-    "M_pad": "i32",
-    "split_k": "i32",
-    "num_chunks": "i32",
-}
-_TRELLIS_STAGE1_NVIDIA_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(4)}
-_TRELLIS_STAGE1_NVIDIA_CASES = [
-    *(
-        pytest.param(
-            120,
-            head_dim,
-            fpq,
-            mpq,
-            fgq,
-            id=f"sm120-d{head_dim}-fpq{int(fpq)}-gq{fgq}",
-        )
-        for head_dim in (128, 256)
+_TRELLIS_STAGE1_CASES = arch_covering_params(
+    [
+        (d, fpq, mpq, fgq)
+        for d in (128, 256)
         for fpq, mpq, fgq in ((False, 1, 1), (True, 8, 1), (True, 64, 8))
+    ],
+    primary=120,
+    canaries=(
+        (80, (128, False, 1, 1)),
+        (80, (256, True, 64, 8)),
+        (89, (128, True, 8, 1)),
+        (89, (256, True, 64, 8)),
     ),
-    pytest.param(80, 128, False, 1, 1, id="sm80-d128-fpq0-gq1"),
-    pytest.param(80, 256, True, 64, 8, id="sm80-d256-fpq1-gq8"),
-    pytest.param(89, 128, True, 8, 1, id="sm89-d128-fpq1-gq1"),
-    pytest.param(89, 256, True, 64, 8, id="sm89-d256-fpq1-gq8"),
-]
+    id_fn=lambda a, c: f"sm{a}-d{c[0]}-fpq{int(c[1])}-gq{c[3]}",
+)
 
 
 @pytest.mark.parametrize(
     ("architecture", "head_dim", "frozen_per_query", "m_pad_per_q", "frozen_group_q"),
-    _TRELLIS_STAGE1_NVIDIA_CASES,
+    _TRELLIS_STAGE1_CASES,
 )
 def test_trellis_kv_nvidia_split_kv_stage1_zero_spills(
     architecture: int,
@@ -1232,12 +1014,11 @@ def test_trellis_kv_nvidia_split_kv_stage1_zero_spills(
     m_pad_per_q: int,
     frozen_group_q: int,
 ) -> None:
-    target = GPUTarget("cuda", architecture, 32)
     pdl = architecture >= 100
-    compiled, spills = compile_with_spill_stores(
+    _assert_nvidia_zero_spills(
         ASTSource(
             _trellis_triton._split_kv_reduce_stage1_kernel,
-            _TRELLIS_STAGE1_NVIDIA_SIG,
+            STAGE1_SIG,
             constexprs={
                 "GQA": 8,
                 "PACK_GQA": True,
@@ -1248,18 +1029,16 @@ def test_trellis_kv_nvidia_split_kv_stage1_zero_spills(
                 "FROZEN_GROUP_Q": frozen_group_q,
                 "PDL_LAUNCH_DEPENDENTS": pdl,
             },
-            attrs=_TRELLIS_STAGE1_NVIDIA_ATTRS,
+            attrs=STAGE1_ATTRS,
         ),
-        target=target,
-        options={"num_warps": 4},
+        architecture,
+        {"num_warps": 4},
+        pdl_launch=pdl,
     )
-    assert compiled.asm["cubin"]
-    assert spills == 0
-    assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) == pdl
 
 
 type _NvidiaReduceMode = tuple[bool, int, int, bool, int, int, bool, bool, bool]
-_TRELLIS_REDUCE_SM120_MODES: tuple[_NvidiaReduceMode, ...] = (
+_TRELLIS_REDUCE_MODES: tuple[_NvidiaReduceMode, ...] = (
     (False, 1, 1, False, 4, 1, False, False, True),
     (False, 1, 1, True, 4, 1, True, False, True),
     (False, 1, 1, False, 4, 1, True, True, True),
@@ -1274,34 +1053,22 @@ _TRELLIS_REDUCE_SM120_MODES: tuple[_NvidiaReduceMode, ...] = (
 )
 # Representative SM8x modes cover all 4 NvidiaReduceConfig tiers (BLOCK_S=4/8/16/32), both
 # head_dims, frozen_per_query, frozen_flat, has_gate, fused_tail, and tail-only mode.
-_TRELLIS_REDUCE_SM8X_CASES: tuple[tuple[int, _NvidiaReduceMode], ...] = (
-    (128, (False, 1, 1, False, 4, 1, True, True, False)),
-    (128, (False, 1, 1, True, 8, 2, True, True, True)),
-    (256, (False, 1, 1, True, 16, 4, True, True, True)),
-    (256, (True, 64, 8, False, 32, 4, True, True, True)),
+_TRELLIS_REDUCE_CASES = arch_covering_params(
+    [(d, m) for d in (128, 256) for m in _TRELLIS_REDUCE_MODES],
+    primary=120,
+    canaries=[
+        (a, (d, _TRELLIS_REDUCE_MODES[i]))
+        for a in (80, 89)
+        for d, i in ((128, 3), (128, 7), (256, 8), (256, 10))
+    ],
+    id_fn=lambda a, c: (
+        f"sm{a}-d{c[0]}-bs{c[1][4]}-nw{c[1][5]}-fpq{int(c[1][0])}-"
+        f"flat{int(c[1][3])}-g{int(c[1][6])}-ft{int(c[1][7])}-fr{int(c[1][8])}"
+    ),
 )
-_TRELLIS_REDUCE_NVIDIA_RAW_CASES: list[tuple[int, int, _NvidiaReduceMode]] = [
-    *((120, head_dim, mode) for head_dim in (128, 256) for mode in _TRELLIS_REDUCE_SM120_MODES),
-    *((arch, head_dim, mode) for arch in (80, 89) for head_dim, mode in _TRELLIS_REDUCE_SM8X_CASES),
-]
-_TRELLIS_REDUCE_NVIDIA_CASES = [
-    pytest.param(
-        arch,
-        head_dim,
-        mode,
-        id=(
-            f"sm{arch}-d{head_dim}-bs{mode[4]}-nw{mode[5]}-fpq{int(mode[0])}-"
-            f"flat{int(mode[3])}-g{int(mode[6])}-ft{int(mode[7])}-fr{int(mode[8])}"
-        ),
-    )
-    for arch, head_dim, mode in _TRELLIS_REDUCE_NVIDIA_RAW_CASES
-]
 
 
-@pytest.mark.parametrize(
-    ("architecture", "head_dim", "mode"),
-    _TRELLIS_REDUCE_NVIDIA_CASES,
-)
+@pytest.mark.parametrize(("architecture", "head_dim", "mode"), _TRELLIS_REDUCE_CASES)
 def test_trellis_kv_nvidia_reduce_unrotate_zero_spills(
     architecture: int,
     head_dim: int,
@@ -1318,87 +1085,49 @@ def test_trellis_kv_nvidia_reduce_unrotate_zero_spills(
         fused_tail,
         has_frozen,
     ) = mode
-    target = GPUTarget("cuda", architecture, 32)
-    pdl = architecture >= 100
-    compiled, spills = compile_with_spill_stores(
+    _assert_nvidia_zero_spills(
         ASTSource(
             _trellis_triton._split_kv_reduce_unrotate_kernel,
-            _TRELLIS_REDUCE_NVIDIA_SIG,
-            constexprs={
-                "GQA": 4,
-                "PACK_GQA": True,
-                "D": head_dim,
-                "HAS_FROZEN": has_frozen,
-                "HAS_TAIL": True,
-                "HAS_SINKS": True,
-                "BLOCK_S": block_s,
-                "FROZEN_PER_QUERY": frozen_per_query,
-                "M_PAD_PER_Q": m_pad_per_q,
-                "FROZEN_GROUP_Q": frozen_group_q,
-                "FROZEN_FLAT": frozen_flat,
-                "HAS_GATE": has_gate,
-                "GATE_IS_SCALAR": False,
-                "GATE_CONTIG_D": True,
-                "CONVROT_H4_GROUPS": 0,
-                "NEEDS_STRIDE64": False,
-                "HAS_STATIC_SCALE": False,
-                "USE_LAST_CTA_QUANT": False,
-                "NUM_HEADS_PAD": 1,
-                "ACCEL_BACKEND": "cuda",
-                "RECIP_SCALE": False,
-                "PDL_WAIT": (frozen_flat or fused_tail) and pdl,
-                "PDL_LAUNCH_DEPENDENTS": False,
-                "PDL_MAX_GRID_X": 0,
-                "FUSED_TAIL": fused_tail,
-                "HAS_TAIL_LEFT": fused_tail,
-                "HAS_TAIL_RIGHT": fused_tail,
-                "SPARSE_TAIL": fused_tail,
-                "SPARSE_PER_HEAD": fused_tail,
-                "SPARSE_PER_QUERY": fused_tail,
-            },
-            attrs=_TRELLIS_REDUCE_NVIDIA_ATTRS,
+            REDUCE_SIG,
+            constexprs=reduce_constexprs(
+                backend="cuda",
+                head_dim=head_dim,
+                block_s=block_s,
+                fused_tail=fused_tail,
+                GQA=4,
+                HAS_FROZEN=has_frozen,
+                FROZEN_PER_QUERY=frozen_per_query,
+                M_PAD_PER_Q=m_pad_per_q,
+                FROZEN_GROUP_Q=frozen_group_q,
+                FROZEN_FLAT=frozen_flat,
+                HAS_GATE=has_gate,
+                PDL_WAIT=(frozen_flat or fused_tail) and (architecture >= 100),
+            ),
+            attrs=REDUCE_ATTRS,
         ),
-        target=target,
-        options={"num_warps": nw},
+        architecture,
+        {"num_warps": nw},
     )
-    assert compiled.asm["cubin"]
-    assert spills == 0
 
 
-_TRELLIS_QUANT_GROUPS_NVIDIA_SIG: dict[str, str] = {
-    "rot_buf_ptr": "*fp32",
-    "grp_amax_ptr": "*fp32",
-    "qdata_ptr": "*i8",
-    "scale_ptr": "*fp32",
-    "Hq": "i32",
-}
-_TRELLIS_QUANT_GROUPS_NVIDIA_CASES = [
-    *(
-        pytest.param(120, head_dim, heads_pad, id=f"sm120-d{head_dim}-hp{heads_pad}")
-        for head_dim in (128, 256)
-        for heads_pad in (16, 32)
-    ),
-    pytest.param(80, 128, 16, id="sm80-d128-hp16"),
-    pytest.param(80, 256, 32, id="sm80-d256-hp32"),
-    pytest.param(89, 128, 32, id="sm89-d128-hp32"),
-    pytest.param(89, 256, 16, id="sm89-d256-hp16"),
-]
-
-
-@pytest.mark.parametrize(
-    ("architecture", "head_dim", "heads_pad"),
-    _TRELLIS_QUANT_GROUPS_NVIDIA_CASES,
+_TRELLIS_QUANT_GROUPS_CASES = arch_covering_params(
+    ((128, 16), (128, 32), (256, 32), (256, 16)),
+    primary=120,
+    split=(80, 89),
+    id_fn=lambda a, c: f"sm{a}-d{c[0]}-hp{c[1]}",
 )
+
+
+@pytest.mark.parametrize(("architecture", "head_dim", "heads_pad"), _TRELLIS_QUANT_GROUPS_CASES)
 def test_trellis_kv_nvidia_quantize_convrot_groups_zero_spills(
     architecture: int, head_dim: int, heads_pad: int
 ) -> None:
     """Audit zero spills and SM12x PDL PTX for parallel 1-CTA/head ConvRot quantize."""
-    target = GPUTarget("cuda", architecture, 32)
     pdl = architecture >= 100
-    compiled_qg, spills_qg = compile_with_spill_stores(
+    _assert_nvidia_zero_spills(
         ASTSource(
             _trellis_triton._quantize_convrot_groups_kernel,
-            _TRELLIS_QUANT_GROUPS_NVIDIA_SIG,
+            QUANT_GROUPS_SIG,
             constexprs={
                 "NUM_HEADS_PAD": heads_pad,
                 "D": head_dim,
@@ -1408,49 +1137,37 @@ def test_trellis_kv_nvidia_quantize_convrot_groups_zero_spills(
                 "PDL_LAUNCH_DEPENDENTS": pdl,
                 "PDL_MAX_GRID_X": 128,
             },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
+            attrs=QUANT_ATTRS,
         ),
-        target=target,
-        options={"num_warps": 1},
+        architecture,
+        {"num_warps": 1},
+        pdl_wait=pdl,
+        pdl_launch=pdl,
     )
-    assert compiled_qg.asm["cubin"]
-    assert spills_qg == 0
-    assert ("griddepcontrol.wait" in compiled_qg.asm["ptx"]) == pdl
-    assert ("griddepcontrol.launch_dependents" in compiled_qg.asm["ptx"]) == pdl
 
 
-_TRELLIS_QUANT_STRIDE64_NVIDIA_SIG: dict[str, str] = {
-    "rot_buf_ptr": "*fp32",
-    "static_scale_ptr": "*fp32",
-    "qdata_ptr": "*i8",
-    "scale_ptr": "*fp32",
-    "num_groups": "i32",
-}
-_TRELLIS_QUANT_STRIDE64_NVIDIA_CASES = [
-    pytest.param(120, 1, 2, False, id="sm120-g1-nw2-dyn"),
-    pytest.param(120, 8, 4, False, id="sm120-g8-nw4-dyn"),
-    pytest.param(120, 16, 8, True, id="sm120-g16-nw8-static"),
-    pytest.param(80, 1, 2, False, id="sm80-g1-nw2-dyn"),
-    pytest.param(80, 16, 8, True, id="sm80-g16-nw8-static"),
-    pytest.param(89, 8, 4, False, id="sm89-g8-nw4-dyn"),
-    pytest.param(89, 16, 8, True, id="sm89-g16-nw8-static"),
-]
+_TRELLIS_QUANT_STRIDE64_CASES = arch_covering_params(
+    ((1, 2, False), (8, 4, False), (16, 8, True)),
+    primary=120,
+    split=(80, 89),
+    both=(-1,),
+    id_fn=lambda a, c: f"sm{a}-g{c[0]}-nw{c[1]}-{'static' if c[2] else 'dyn'}",
+)
 
 
 @pytest.mark.parametrize(
     ("architecture", "groups_pad", "nw", "static_scale"),
-    _TRELLIS_QUANT_STRIDE64_NVIDIA_CASES,
+    _TRELLIS_QUANT_STRIDE64_CASES,
 )
 def test_trellis_kv_nvidia_quantize_convrot_stride64_zero_spills(
     architecture: int, groups_pad: int, nw: int, static_scale: bool
 ) -> None:
     """Audit zero spills and SM12x PDL PTX for zero-SMEM D=128 stride-64 H4 quantize."""
-    target = GPUTarget("cuda", architecture, 32)
     pdl = architecture >= 100
-    compiled_s64, spills_s64 = compile_with_spill_stores(
+    _assert_nvidia_zero_spills(
         ASTSource(
             _trellis_triton._quantize_convrot_stride64_kernel,
-            _TRELLIS_QUANT_STRIDE64_NVIDIA_SIG,
+            QUANT_STRIDE64_SIG,
             constexprs={
                 "NUM_GROUPS_PAD": groups_pad,
                 "HAS_STATIC_SCALE": static_scale,
@@ -1460,22 +1177,16 @@ def test_trellis_kv_nvidia_quantize_convrot_stride64_zero_spills(
                 "PDL_LAUNCH_DEPENDENTS": pdl,
                 "PDL_MAX_GRID_X": 8,
             },
-            attrs={(idx,): [["tt.divisibility", 16]] for idx in range(4)},
+            attrs=QUANT_ATTRS,
         ),
-        target=target,
-        options={"num_warps": nw},
+        architecture,
+        {"num_warps": nw},
+        pdl_wait=pdl,
+        pdl_launch=pdl,
     )
-    assert compiled_s64.asm["cubin"]
-    assert spills_s64 == 0
-    assert ("griddepcontrol.wait" in compiled_s64.asm["ptx"]) == pdl
-    assert ("griddepcontrol.launch_dependents" in compiled_s64.asm["ptx"]) == pdl
 
 
-_TRELLIS_CONVROT_REDUCE_NVIDIA_SIG: dict[str, str] = {
-    **_TRELLIS_REDUCE_NVIDIA_SIG,
-    "final_out_ptr": "*i8",
-}
-_TRELLIS_CONVROT_REDUCE_SM120_MODES = (
+_TRELLIS_CONVROT_REDUCE_MODES = (
     (16, False, 32, 4, False, False, True),
     (64, False, 32, 4, False, True, True),
     (256, False, 32, 4, False, False, True),
@@ -1484,39 +1195,25 @@ _TRELLIS_CONVROT_REDUCE_SM120_MODES = (
     (256, True, 32, 4, False, True, True),
     (256, False, 4, 1, False, True, False),
 )
-_TRELLIS_CONVROT_REDUCE_NVIDIA_CASES = [
-    *(
-        pytest.param(
-            120,
-            head_dim,
-            gs,
-            static_scale,
-            block_s,
-            nw,
-            frozen_flat,
-            fused_tail,
-            has_frozen,
-            id=(
-                f"sm120-d{head_dim}-gs{gs}-st{int(static_scale)}-bs{block_s}-"
-                f"flat{int(frozen_flat)}-ft{int(fused_tail)}-fr{int(has_frozen)}"
-            ),
-        )
-        for head_dim in (128, 256)
-        for gs, static_scale, block_s, nw, frozen_flat, fused_tail, has_frozen in (
-            _TRELLIS_CONVROT_REDUCE_SM120_MODES
-        )
+# Representative SM80/SM89 subsets cover D128 (gs=64 and stride-64 gs=256), D256 (gs=16/256),
+# static vs dynamic scale, frozen_flat, fused_tail, and tail-only paths.
+_TRELLIS_CONVROT_REDUCE_CASES = arch_covering_params(
+    [(d, *m) for d in (128, 256) for m in _TRELLIS_CONVROT_REDUCE_MODES],
+    primary=120,
+    canaries=[
+        *(
+            (80, (d, *_TRELLIS_CONVROT_REDUCE_MODES[i]))
+            for d, i in ((128, 5), (128, 6), (256, 0), (256, 4))
+        ),
+        *(
+            (89, (d, *_TRELLIS_CONVROT_REDUCE_MODES[i]))
+            for d, i in ((128, 3), (128, 1), (256, 5), (256, 6))
+        ),
+    ],
+    id_fn=lambda a, c: (
+        f"sm{a}-d{c[0]}-gs{c[1]}-st{int(c[2])}-bs{c[3]}-flat{int(c[5])}-ft{int(c[6])}-fr{int(c[7])}"
     ),
-    # Representative SM80/SM89 subsets cover D128 (gs=64 and stride-64 gs=256), D256 (gs=16/256),
-    # static vs dynamic scale, frozen_flat, fused_tail, and tail-only paths.
-    pytest.param(80, 128, 256, True, 32, 4, False, True, True, id="sm80-d128-gs256-static"),
-    pytest.param(80, 128, 256, False, 4, 1, False, True, False, id="sm80-d128-gs256-tailonly"),
-    pytest.param(80, 256, 16, False, 32, 4, False, False, True, id="sm80-d256-gs16-dyn"),
-    pytest.param(80, 256, 256, False, 8, 2, True, True, True, id="sm80-d256-gs256-flat"),
-    pytest.param(89, 128, 256, False, 32, 4, False, True, True, id="sm89-d128-gs256-dyn"),
-    pytest.param(89, 128, 64, False, 32, 4, False, True, True, id="sm89-d128-gs64-dyn"),
-    pytest.param(89, 256, 256, True, 32, 4, False, True, True, id="sm89-d256-gs256-static"),
-    pytest.param(89, 256, 256, False, 4, 1, False, True, False, id="sm89-d256-gs256-tailonly"),
-]
+)
 
 
 @pytest.mark.parametrize(
@@ -1531,7 +1228,7 @@ _TRELLIS_CONVROT_REDUCE_NVIDIA_CASES = [
         "fused_tail",
         "has_frozen",
     ),
-    _TRELLIS_CONVROT_REDUCE_NVIDIA_CASES,
+    _TRELLIS_CONVROT_REDUCE_CASES,
 )
 def test_trellis_kv_nvidia_convrot_reduce_zero_spills(
     architecture: int,
@@ -1545,86 +1242,40 @@ def test_trellis_kv_nvidia_convrot_reduce_zero_spills(
     has_frozen: bool,
 ) -> None:
     """Audit zero spills and SM12x PDL PTX for ConvRot reduce modes on NVIDIA."""
-    target = GPUTarget("cuda", architecture, 32)
     pdl = architecture >= 100
-    needs_stride64 = (gs == 256) and (head_dim == 128)
     pdl_wait = (frozen_flat or (has_frozen and fused_tail)) and pdl
-    compiled_c, spills_c = compile_with_spill_stores(
+    _assert_nvidia_zero_spills(
         ASTSource(
             _trellis_triton._split_kv_reduce_unrotate_kernel,
-            _TRELLIS_CONVROT_REDUCE_NVIDIA_SIG,
-            constexprs={
-                "GQA": 8,
-                "PACK_GQA": True,
-                "D": head_dim,
-                "HAS_FROZEN": has_frozen,
-                "HAS_TAIL": True,
-                "HAS_SINKS": True,
-                "BLOCK_S": block_s,
-                "FROZEN_PER_QUERY": has_frozen and (not frozen_flat),
-                "M_PAD_PER_Q": 16,
-                "FROZEN_GROUP_Q": 8,
-                "FROZEN_FLAT": frozen_flat,
-                "HAS_GATE": True,
-                "GATE_IS_SCALAR": False,
-                "GATE_CONTIG_D": True,
-                "CONVROT_H4_GROUPS": min(gs, head_dim),
-                "NEEDS_STRIDE64": needs_stride64,
-                "HAS_STATIC_SCALE": static_scale,
-                "USE_LAST_CTA_QUANT": False,
-                "NUM_HEADS_PAD": 1,
-                "ACCEL_BACKEND": "cuda",
-                "RECIP_SCALE": False,
-                "PDL_WAIT": pdl_wait,
-                "PDL_LAUNCH_DEPENDENTS": pdl,
-                "PDL_MAX_GRID_X": 128,
-                "FUSED_TAIL": fused_tail,
-                "HAS_TAIL_LEFT": fused_tail,
-                "HAS_TAIL_RIGHT": fused_tail,
-                "SPARSE_TAIL": fused_tail,
-                "SPARSE_PER_HEAD": fused_tail,
-                "SPARSE_PER_QUERY": fused_tail,
-            },
-            attrs=_TRELLIS_REDUCE_NVIDIA_ATTRS,
+            CONVROT_REDUCE_SIG,
+            constexprs=reduce_constexprs(
+                backend="cuda",
+                head_dim=head_dim,
+                block_s=block_s,
+                fused_tail=fused_tail,
+                HAS_FROZEN=has_frozen,
+                FROZEN_PER_QUERY=has_frozen and (not frozen_flat),
+                M_PAD_PER_Q=16,
+                FROZEN_GROUP_Q=8,
+                FROZEN_FLAT=frozen_flat,
+                CONVROT_H4_GROUPS=min(gs, head_dim),
+                NEEDS_STRIDE64=(gs == 256) and (head_dim == 128),
+                HAS_STATIC_SCALE=static_scale,
+                PDL_WAIT=pdl_wait,
+                PDL_LAUNCH_DEPENDENTS=pdl,
+                PDL_MAX_GRID_X=128,
+            ),
+            attrs=REDUCE_ATTRS,
         ),
-        target=target,
-        options={"num_warps": nw},
+        architecture,
+        {"num_warps": nw},
+        forbid_ptx=("atom.global.",),
+        pdl_wait=pdl_wait,
+        pdl_launch=pdl,
     )
-    assert compiled_c.asm["cubin"]
-    assert spills_c == 0
-    ptx = compiled_c.asm["ptx"]
-    assert ("griddepcontrol.launch_dependents" in ptx) == pdl
-    assert ("griddepcontrol.wait" in ptx) == pdl_wait
-    assert "atom.global." not in ptx
 
 
-_TRELLIS_KV_UNION_SIG: dict[str, str] = {
-    "bt_ptr": "*i32",
-    "nb_ptr": "*i32",
-    "q_offsets_ptr": "*i32",
-    "out_blk_ptr": "*i32",
-    "out_mask_ptr": "*i32",
-    "out_cnt_ptr": "*i32",
-    "bt_sb": "i64",
-    "bt_sh": "i64",
-    "bt_sq": "i64",
-    "nb_sb": "i64",
-    "nb_sq": "i64",
-    "seq_q": "i32",
-    "max_blocks": "i32",
-    "max_valid_blk": "i32",
-    "u_cap": "i32",
-    "win_left": "i64",
-    "win_right": "i64",
-    "q_offset_scalar": "i64",
-    "num_pages_ptr": "*i32",
-    "max_pages": "i32",
-}
-
-
-_TRELLIS_KV_UNION_ATTRS = {(idx,): [["tt.divisibility", 16]] for idx in range(6)}
-
-_TRELLIS_BITONIC_UNION_SM120_CASES = (
+_TRELLIS_BITONIC_UNION_MODES = (
     (True, 8, 4096, 16, False),
     (True, 8, 4096, 16, True),
     (False, 8, 1024, 4, True),
@@ -1633,33 +1284,21 @@ _TRELLIS_BITONIC_UNION_SM120_CASES = (
     (True, 16, 8192, 16, True),
     (False, 32, 8192, 16, True),
 )
-_TRELLIS_BITONIC_UNION_NVIDIA_CASES = [
-    *(
-        pytest.param(
-            120,
-            spq,
-            g_q,
-            n_pad,
-            nw,
-            has_win,
-            id=f"sm120-pq{int(spq)}-gq{g_q}-n{n_pad}-w{int(has_win)}",
-        )
-        for spq, g_q, n_pad, nw, has_win in _TRELLIS_BITONIC_UNION_SM120_CASES
-    ),
-    # SM80 caps bitonic union pad at 4096; cover both spq flags, pad sizes, and windowing.
-    pytest.param(80, True, 8, 4096, 16, False, id="sm80-pq1-gq8-n4096-w0"),
-    pytest.param(80, False, 8, 1024, 4, True, id="sm80-pq0-gq8-n1024-w1"),
-    pytest.param(80, False, 32, 4096, 16, True, id="sm80-pq0-gq32-n4096-w1"),
-    # SM89 supports both 4096 and 8192 pads.
-    pytest.param(89, True, 8, 4096, 16, True, id="sm89-pq1-gq8-n4096-w1"),
-    pytest.param(89, True, 16, 8192, 16, False, id="sm89-pq1-gq16-n8192-w0"),
-    pytest.param(89, False, 32, 8192, 16, True, id="sm89-pq0-gq32-n8192-w1"),
-]
+# SM80 caps bitonic union pad at 4096; SM89 supports both 4096 and 8192 pads.
+_TRELLIS_BITONIC_UNION_CASES = arch_covering_params(
+    _TRELLIS_BITONIC_UNION_MODES,
+    primary=120,
+    canaries=[
+        *((80, _TRELLIS_BITONIC_UNION_MODES[i]) for i in (0, 2, 3)),
+        *((89, _TRELLIS_BITONIC_UNION_MODES[i]) for i in (1, 4, 6)),
+    ],
+    id_fn=lambda a, c: f"sm{a}-pq{int(c[0])}-gq{c[1]}-n{c[2]}-w{int(c[4])}",
+)
 
 
 @pytest.mark.parametrize(
     ("architecture", "spq", "g_q", "n_pad", "nw", "has_win"),
-    _TRELLIS_BITONIC_UNION_NVIDIA_CASES,
+    _TRELLIS_BITONIC_UNION_CASES,
 )
 def test_trellis_kv_nvidia_bitonic_union_zero_spills(
     architecture: int,
@@ -1670,11 +1309,10 @@ def test_trellis_kv_nvidia_bitonic_union_zero_spills(
     has_win: bool,
 ) -> None:
     """Audit zero spills for the exact bitonic sparse block-union + folded window builder."""
-    target = GPUTarget("cuda", architecture, 32)
-    compiled_u, spills_u = compile_with_spill_stores(
+    _assert_nvidia_zero_spills(
         ASTSource(
             _trellis_triton._build_sparse_block_union_kernel,
-            _TRELLIS_KV_UNION_SIG,
+            UNION_SIG,
             constexprs={
                 "G_Q": g_q,
                 "N_PAD": n_pad,
@@ -1687,67 +1325,27 @@ def test_trellis_kv_nvidia_bitonic_union_zero_spills(
                 "BLKS4_PER_PAGE": 16,
                 "HAS_FROZEN_PAGE_CAP": has_win,
             },
-            attrs=_TRELLIS_KV_UNION_ATTRS,
+            attrs=UNION_ATTRS,
         ),
-        target=target,
-        options={"num_warps": nw},
+        architecture,
+        {"num_warps": nw},
     )
-    assert compiled_u.asm["cubin"]
-    assert spills_u == 0
 
 
-_TRELLIS_HASH_UNION_SM120_CASES = (
-    (4096, 16, 2, False),
-    (4096, 16, 2, True),
-    (4096, 32, 4, True),
-    (8192, 16, 2, True),
-    (8192, 32, 4, False),
-    (8192, 32, 4, True),
-)
-_TRELLIS_HASH_UNION_NVIDIA_CASES = [
-    *(
-        pytest.param(
-            120,
-            hash_cap,
-            g_q,
-            mask_words,
-            has_win,
-            id=f"sm120-cap{hash_cap}-gq{g_q}-mw{mask_words}-w{int(has_win)}",
-        )
-        for hash_cap, g_q, mask_words, has_win in _TRELLIS_HASH_UNION_SM120_CASES
-    ),
-    *(
-        pytest.param(
-            arch,
-            hash_cap,
-            g_q,
-            mask_words,
-            has_win,
-            id=f"sm{arch}-cap{hash_cap}-gq{g_q}-mw{mask_words}-w{int(has_win)}",
-        )
-        for arch in (80, 89)
-        for hash_cap, g_q, mask_words, has_win in ((4096, 16, 2, False), (8192, 32, 4, True))
-    ),
-]
-
-
-@pytest.mark.parametrize(
-    ("architecture", "hash_cap", "g_q", "mask_words", "has_win"),
-    _TRELLIS_HASH_UNION_NVIDIA_CASES,
-)
-def test_trellis_kv_nvidia_hash_union_zero_spills(
+def _compile_hash_union_nvidia(
     architecture: int,
+    *,
     hash_cap: int,
     g_q: int,
     mask_words: int,
     has_win: bool,
-) -> None:
-    """Audit zero spills for the native SMEM lock-free hash-table sparse union builder."""
-    target = GPUTarget("cuda", architecture, 32)
-    compiled_h, spills_h = compile_with_spill_stores(
+    expect_ptx: tuple[str, ...] = (),
+):
+    warps = _trellis_nvidia_tuning.NVIDIA_SPARSE_UNION_HASH_WARPS
+    return _assert_nvidia_zero_spills(
         GluonASTSource(
             _trellis_nvidia_kernels.build_sparse_union_hash_nvidia_kernel,
-            _TRELLIS_KV_UNION_SIG,
+            UNION_SIG,
             constexprs={
                 "G_Q": g_q,
                 "HASH_CAP": hash_cap,
@@ -1757,23 +1355,61 @@ def test_trellis_kv_nvidia_hash_union_zero_spills(
                 "HAS_Q_OFFSETS": has_win,
                 "HAS_WIN_LEFT": has_win,
                 "HAS_WIN_RIGHT": has_win,
-                "NUM_WARPS": _trellis_nvidia_tuning.NVIDIA_SPARSE_UNION_HASH_WARPS,
+                "NUM_WARPS": warps,
                 "BLKS4_PER_PAGE": 16,
                 "HAS_FROZEN_PAGE_CAP": has_win,
             },
-            attrs=_TRELLIS_KV_UNION_ATTRS,
+            attrs=UNION_ATTRS,
         ),
-        target=target,
-        options={"num_warps": _trellis_nvidia_tuning.NVIDIA_SPARSE_UNION_HASH_WARPS},
+        architecture,
+        {"num_warps": warps},
+        expect_ptx=expect_ptx,
     )
-    assert compiled_h.asm["cubin"]
-    assert spills_h == 0
-    assert "atom.relaxed.cta.shared.cas.b32" in compiled_h.asm["ptx"]
-    assert "atom.relaxed.cta.shared.or.b32" in compiled_h.asm["ptx"]
-    assert "shfl.sync.up.b32" in compiled_h.asm["ptx"]
 
 
-_TRELLIS_UNION_DECODE_SM120_CASES = (
+_TRELLIS_HASH_UNION_MODES = (
+    (4096, 16, 2, False),
+    (4096, 16, 2, True),
+    (4096, 32, 4, True),
+    (8192, 16, 2, True),
+    (8192, 32, 4, False),
+    (8192, 32, 4, True),
+)
+_TRELLIS_HASH_UNION_CASES = arch_covering_params(
+    _TRELLIS_HASH_UNION_MODES,
+    primary=120,
+    canaries=[(a, _TRELLIS_HASH_UNION_MODES[i]) for a in (80, 89) for i in (0, 5)],
+    id_fn=lambda a, c: f"sm{a}-cap{c[0]}-gq{c[1]}-mw{c[2]}-w{int(c[3])}",
+)
+
+
+@pytest.mark.parametrize(
+    ("architecture", "hash_cap", "g_q", "mask_words", "has_win"),
+    _TRELLIS_HASH_UNION_CASES,
+)
+def test_trellis_kv_nvidia_hash_union_zero_spills(
+    architecture: int,
+    hash_cap: int,
+    g_q: int,
+    mask_words: int,
+    has_win: bool,
+) -> None:
+    """Audit zero spills for the native SMEM lock-free hash-table sparse union builder."""
+    _compile_hash_union_nvidia(
+        architecture,
+        hash_cap=hash_cap,
+        g_q=g_q,
+        mask_words=mask_words,
+        has_win=has_win,
+        expect_ptx=(
+            "atom.relaxed.cta.shared.cas.b32",
+            "atom.relaxed.cta.shared.or.b32",
+            "shfl.sync.up.b32",
+        ),
+    )
+
+
+_TRELLIS_UNION_DECODE_MODES = (
     (256, 64, 4, True, True, False, 8, False, 1),
     (256, 64, 6, True, True, False, 8, False, 1),
     (256, 64, 4, True, True, False, 32, False, 1),
@@ -1789,40 +1425,16 @@ _TRELLIS_UNION_DECODE_SM120_CASES = (
     (256, 128, 4, True, True, False, 32, False, 1),
     (256, 128, 6, True, True, False, 32, False, 1),
 )
-_TRELLIS_UNION_DECODE_NVIDIA_CASES = [
-    *(
-        pytest.param(
-            120,
-            d,
-            m,
-            bpw,
-            hum,
-            spq,
-            hwin,
-            gq,
-            is_fb,
-            fb_mpad,
-            id=f"sm120-d{d}-m{m}-k{bpw}-gq{gq}-{'fb' if is_fb else 'union'}",
-        )
-        for d, m, bpw, hum, spq, hwin, gq, is_fb, fb_mpad in _TRELLIS_UNION_DECODE_SM120_CASES
-    ),
-    # SM80 union rules cap at bm=64; cover D128/D256, MASK_WORDS=2/4, bpw=4/6, and MODE 0 fallback.
-    pytest.param(80, 128, 64, 6, True, True, False, 32, False, 1, id="sm80-d128-m64-k6-gq32-union"),
-    pytest.param(80, 128, 8, 6, False, True, True, 8, True, 64, id="sm80-d128-m8-k6-gq8-fb"),
-    pytest.param(80, 256, 64, 6, True, True, False, 8, False, 1, id="sm80-d256-m64-k6-gq8-union"),
-    pytest.param(80, 256, 64, 4, True, True, False, 32, False, 1, id="sm80-d256-m64-k4-gq32-union"),
-    pytest.param(80, 256, 8, 6, False, True, True, 8, True, 64, id="sm80-d256-m8-k6-gq8-fb"),
-    # SM89 covers bm=64 & bm=128 across D128/D256, MASK_WORDS=2/4, and MODE 0 fallback.
-    pytest.param(89, 128, 64, 6, True, True, False, 32, False, 1, id="sm89-d128-m64-k6-gq32-union"),
-    pytest.param(
-        89, 128, 128, 6, True, True, False, 32, False, 1, id="sm89-d128-m128-k6-gq32-union"
-    ),
-    pytest.param(89, 256, 64, 6, True, True, False, 8, False, 1, id="sm89-d256-m64-k6-gq8-union"),
-    pytest.param(
-        89, 256, 128, 6, True, True, False, 32, False, 1, id="sm89-d256-m128-k6-gq32-union"
-    ),
-    pytest.param(89, 256, 8, 6, False, True, True, 8, True, 64, id="sm89-d256-m8-k6-gq8-fb"),
-]
+# SM80 union rules cap at bm=64; SM89 covers bm=64 & bm=128 across D128/D256, MASK_WORDS=2/4, fb.
+_TRELLIS_UNION_DECODE_CASES = arch_covering_params(
+    _TRELLIS_UNION_DECODE_MODES,
+    primary=120,
+    canaries=[
+        *((80, _TRELLIS_UNION_DECODE_MODES[i]) for i in (6, 7, 1, 2, 3)),
+        *((89, _TRELLIS_UNION_DECODE_MODES[i]) for i in (6, 10, 1, 13, 3)),
+    ],
+    id_fn=lambda a, c: f"sm{a}-d{c[0]}-m{c[1]}-k{c[2]}-gq{c[6]}-{'fb' if c[7] else 'union'}",
+)
 
 
 @pytest.mark.parametrize(
@@ -1838,7 +1450,7 @@ _TRELLIS_UNION_DECODE_NVIDIA_CASES = [
         "is_fb",
         "fb_mpad",
     ),
-    _TRELLIS_UNION_DECODE_NVIDIA_CASES,
+    _TRELLIS_UNION_DECODE_CASES,
 )
 def test_trellis_kv_nvidia_union_decode_and_fallback_zero_spills(
     architecture: int,
@@ -1853,51 +1465,24 @@ def test_trellis_kv_nvidia_union_decode_and_fallback_zero_spills(
     fb_mpad: int,
 ) -> None:
     """Audit zero spills for MODE 1 sparse union (MASK_WORDS=2 & 4) and MODE 0 overflow fallback."""
-    target = GPUTarget("cuda", architecture, 32)
-    arch = _trellis_nvidia_tuning.resolve_arch_tuning(
-        AcceleratorTarget("cuda", f"sm{architecture}")
+    _compile_trellis_decode_nvidia(
+        architecture,
+        head_dim=head_dim,
+        m_real=m_real,
+        k_bpw=bpw,
+        PACK_GQA=bool(spq or m_real < 64),
+        IS_SPARSE_BLK4=True,
+        SPARSE_PER_HEAD=True,
+        SPARSE_PER_QUERY=spq,
+        HAS_Q_OFFSETS=hwin,
+        HAS_WIN_LEFT=hwin,
+        HAS_WIN_RIGHT=hwin,
+        HAS_UNION_MASK=hum,
+        SPARSE_GROUP_Q=gq,
+        IS_FALLBACK_M0=is_fb,
+        FALLBACK_M_PAD=fb_mpad,
+        HAS_FROZEN_PAGE_CAP=True,
     )
-    assert arch is not None
-    frozen = _trellis_nvidia_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=m_real)
-    kern = _select_trellis_decode_kernel(frozen)
-    consts = {
-        "GQA": 8,
-        "PACK_GQA": bool(spq or m_real < 64),
-        "HAS_PAGE_TABLE": True,
-        "IS_SPARSE_BLK4": True,
-        "SPARSE_PER_HEAD": True,
-        "SPARSE_PER_QUERY": spq,
-        "HAS_Q_OFFSETS": hwin,
-        "HAS_WIN_LEFT": hwin,
-        "HAS_WIN_RIGHT": hwin,
-        "HAS_TAIL_LEN": False,
-        "BLOCK_M": frozen.bm,
-        "NUM_WARPS": frozen.warps,
-        "HEAD_DIM": head_dim,
-        "PAGE_TOK": 64,
-        "K_BPW": bpw,
-        "V_BPW": bpw,
-        "HAS_UNION_MASK": hum,
-        "SPARSE_GROUP_Q": gq,
-        "IS_FALLBACK_M0": is_fb,
-        "FALLBACK_M_PAD": fb_mpad,
-        "HAS_FROZEN_PAGE_CAP": True,
-    }
-    if isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config):
-        consts["PDL_WAIT"] = False
-        consts["PDL_LAUNCH_DEPENDENTS"] = False
-    opts: dict[str, object] = {"num_warps": frozen.warps}
-    if frozen.maxnreg is not None:
-        opts["maxnreg"] = frozen.maxnreg
-    compiled, spills = compile_with_spill_stores(
-        GluonASTSource(
-            kern, _TRELLIS_KV_DECODE_SIG, constexprs=consts, attrs=_TRELLIS_KV_DECODE_ATTRS
-        ),
-        target=target,
-        options=opts,
-    )
-    assert compiled.asm["cubin"]
-    assert spills == 0
 
 
 @pytest.mark.parametrize("architecture", [86, 121])
@@ -1906,77 +1491,22 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(
     architecture: int, kind: str
 ) -> None:
     """Keep lightweight SM86/SM121 zero-spill smoke canaries for 64K hash and D256 k6 prefill."""
-    target = GPUTarget("cuda", architecture, 32)
     if kind == "hash_union":
-        compiled_h, spills_h = compile_with_spill_stores(
-            GluonASTSource(
-                _trellis_nvidia_kernels.build_sparse_union_hash_nvidia_kernel,
-                _TRELLIS_KV_UNION_SIG,
-                constexprs={
-                    "G_Q": 32,
-                    "HASH_CAP": 8192,
-                    "MASK_WORDS": 4,
-                    "SPARSE_PER_HEAD": True,
-                    "H_KV": 4,
-                    "HAS_Q_OFFSETS": True,
-                    "HAS_WIN_LEFT": True,
-                    "HAS_WIN_RIGHT": True,
-                    "NUM_WARPS": _trellis_nvidia_tuning.NVIDIA_SPARSE_UNION_HASH_WARPS,
-                    "BLKS4_PER_PAGE": 16,
-                    "HAS_FROZEN_PAGE_CAP": True,
-                },
-                attrs=_TRELLIS_KV_UNION_ATTRS,
-            ),
-            target=target,
-            options={"num_warps": _trellis_nvidia_tuning.NVIDIA_SPARSE_UNION_HASH_WARPS},
-        )
-        assert compiled_h.asm["cubin"]
-        assert spills_h == 0
+        _compile_hash_union_nvidia(architecture, hash_cap=8192, g_q=32, mask_words=4, has_win=True)
         return
-
-    arch = _trellis_nvidia_tuning.resolve_arch_tuning(
-        AcceleratorTarget("cuda", f"sm{architecture}")
+    _compile_trellis_decode_nvidia(
+        architecture,
+        head_dim=256,
+        m_real=128,
+        k_bpw=6,
+        GQA=4,
+        IS_SPARSE_BLK4=True,
+        SPARSE_PER_HEAD=True,
+        SPARSE_PER_QUERY=True,
+        HAS_UNION_MASK=True,
+        SPARSE_GROUP_Q=32,
+        HAS_FROZEN_PAGE_CAP=True,
     )
-    assert arch is not None
-    frozen = _trellis_nvidia_tuning.match_rule(arch.frozen.rules, head_dim=256, m=128)
-    opts: dict[str, object] = {"num_warps": frozen.warps}
-    if frozen.maxnreg is not None:
-        opts["maxnreg"] = frozen.maxnreg
-    kern = _select_trellis_decode_kernel(frozen)
-    compiled, spills = compile_with_spill_stores(
-        GluonASTSource(
-            kern,
-            _TRELLIS_KV_DECODE_SIG,
-            constexprs={
-                "GQA": 4,
-                "PACK_GQA": True,
-                "HAS_PAGE_TABLE": True,
-                "IS_SPARSE_BLK4": True,
-                "SPARSE_PER_HEAD": True,
-                "SPARSE_PER_QUERY": True,
-                "HAS_Q_OFFSETS": False,
-                "HAS_WIN_LEFT": False,
-                "HAS_WIN_RIGHT": False,
-                "HAS_TAIL_LEN": False,
-                "BLOCK_M": frozen.bm,
-                "NUM_WARPS": frozen.warps,
-                "HEAD_DIM": 256,
-                "PAGE_TOK": 64,
-                "K_BPW": 6,
-                "V_BPW": 6,
-                "HAS_UNION_MASK": True,
-                "SPARSE_GROUP_Q": 32,
-                "IS_FALLBACK_M0": False,
-                "FALLBACK_M_PAD": 1,
-                "HAS_FROZEN_PAGE_CAP": True,
-            },
-            attrs=_TRELLIS_KV_DECODE_ATTRS,
-        ),
-        target=target,
-        options=opts,
-    )
-    assert compiled.asm["cubin"]
-    assert spills == 0
 
 
 def test_trellis_kv_nvidia_prefill_split_k_do_not_specialize() -> None:
@@ -1991,36 +1521,27 @@ def test_trellis_kv_nvidia_prefill_split_k_do_not_specialize() -> None:
 # Primary architectures (SM120 full bpw=4/5 matrix, SM89 all 4 cases across bpw=4/5,
 # SM80 both causal Split-D & FULL_D256 across bpw=4/5) plus worst-case non-pow2 GQA=12
 # smoke canaries on identical-ISA targets SM86 and SM121.
-_TRELLIS_D256_QWEN4_CASES = [
-    *(
-        pytest.param(
-            120,
-            bpw,
-            m_real,
-            gqa,
-            is_sparse,
-            has_union,
-            has_win_right,
-            group_q,
-            id=f"sm120-k{bpw}-m{m_real}-gqa{gqa}-{'union' if has_union else 'causal'}",
-        )
-        for bpw in (4, 5)
-        for m_real, gqa, is_sparse, has_union, has_win_right, group_q in (
-            (64, 8, False, False, True, 1),
-            (128, 8, False, False, True, 1),
-            (128, 8, True, True, False, 16),
-            (128, 12, True, True, False, 10),
-        )
+_TRELLIS_D256_QWEN4_MODES = (
+    (64, 8, False, False, True, 1),
+    (128, 8, False, False, True, 1),
+    (128, 8, True, True, False, 16),
+    (128, 12, True, True, False, 10),
+)
+_TRELLIS_D256_QWEN4_CASES = arch_covering_params(
+    [(bpw, *m) for bpw in (4, 5) for m in _TRELLIS_D256_QWEN4_MODES],
+    primary=120,
+    canaries=(
+        (89, (5, *_TRELLIS_D256_QWEN4_MODES[0])),
+        (89, (4, *_TRELLIS_D256_QWEN4_MODES[1])),
+        (89, (4, *_TRELLIS_D256_QWEN4_MODES[2])),
+        (89, (5, *_TRELLIS_D256_QWEN4_MODES[3])),
+        (80, (4, *_TRELLIS_D256_QWEN4_MODES[0])),
+        (80, (5, *_TRELLIS_D256_QWEN4_MODES[1])),
+        (86, (5, *_TRELLIS_D256_QWEN4_MODES[3])),
+        (121, (5, *_TRELLIS_D256_QWEN4_MODES[3])),
     ),
-    pytest.param(89, 5, 64, 8, False, False, True, 1, id="sm89-k5-m64-gqa8-causal"),
-    pytest.param(89, 4, 128, 8, False, False, True, 1, id="sm89-k4-m128-gqa8-causal"),
-    pytest.param(89, 4, 128, 8, True, True, False, 16, id="sm89-k4-m128-gqa8-union"),
-    pytest.param(89, 5, 128, 12, True, True, False, 10, id="sm89-k5-m128-gqa12-union"),
-    pytest.param(80, 4, 64, 8, False, False, True, 1, id="sm80-k4-m64-gqa8-causal"),
-    pytest.param(80, 5, 128, 8, False, False, True, 1, id="sm80-k5-m128-gqa8-causal"),
-    pytest.param(86, 5, 128, 12, True, True, False, 10, id="sm86-k5-m128-gqa12-union-smoke"),
-    pytest.param(121, 5, 128, 12, True, True, False, 10, id="sm121-k5-m128-gqa12-union-smoke"),
-]
+    id_fn=lambda a, c: f"sm{a}-k{c[0]}-m{c[1]}-gqa{c[2]}-{'union' if c[4] else 'causal'}",
+)
 
 
 @pytest.mark.parametrize(
@@ -2047,48 +1568,20 @@ def test_trellis_kv_nvidia_d256_qwen4_prefill_zero_spills(
     group_q: int,
 ) -> None:
     """Verify Qwen4 D=256 causal-only and GQA=8/12 union prefill compile with zero spills."""
-    target = GPUTarget("cuda", architecture, 32)
-    arch = _trellis_nvidia_tuning.resolve_arch_tuning(
-        AcceleratorTarget("cuda", f"sm{architecture}")
+    compiled, _ = _compile_trellis_decode_nvidia(
+        architecture,
+        head_dim=256,
+        m_real=m_real,
+        k_bpw=bpw,
+        GQA=gqa,
+        IS_SPARSE_BLK4=is_sparse,
+        SPARSE_PER_HEAD=is_sparse,
+        SPARSE_PER_QUERY=is_sparse,
+        HAS_WIN_RIGHT=has_win_right,
+        HAS_UNION_MASK=has_union,
+        SPARSE_GROUP_Q=group_q,
+        HAS_FROZEN_PAGE_CAP=is_sparse,
     )
-    assert arch is not None
-    frozen = _trellis_nvidia_tuning.match_rule(arch.frozen.rules, head_dim=256, m=m_real)
-    kern = _select_trellis_decode_kernel(frozen)
-    opts: dict[str, object] = {"num_warps": frozen.warps}
-    if frozen.maxnreg is not None:
-        opts["maxnreg"] = frozen.maxnreg
-    consts = {
-        "GQA": gqa,
-        "PACK_GQA": True,
-        "HAS_PAGE_TABLE": True,
-        "IS_SPARSE_BLK4": is_sparse,
-        "SPARSE_PER_HEAD": is_sparse,
-        "SPARSE_PER_QUERY": is_sparse,
-        "HAS_Q_OFFSETS": False,
-        "HAS_WIN_LEFT": False,
-        "HAS_WIN_RIGHT": has_win_right,
-        "HAS_TAIL_LEN": False,
-        "BLOCK_M": frozen.bm,
-        "NUM_WARPS": frozen.warps,
-        "HEAD_DIM": 256,
-        "PAGE_TOK": 64,
-        "K_BPW": bpw,
-        "V_BPW": bpw,
-        "HAS_UNION_MASK": has_union,
-        "SPARSE_GROUP_Q": group_q,
-        "IS_FALLBACK_M0": False,
-        "FALLBACK_M_PAD": 1,
-        "HAS_FROZEN_PAGE_CAP": is_sparse,
-    }
-    compiled, spills = compile_with_spill_stores(
-        GluonASTSource(
-            kern, _TRELLIS_KV_DECODE_SIG, constexprs=consts, attrs=_TRELLIS_KV_DECODE_ATTRS
-        ),
-        target=target,
-        options=opts,
-    )
-    assert compiled.asm["cubin"]
-    assert spills == 0
     assert compiled.metadata.shared <= 99 * 1024
 
 
@@ -2105,23 +1598,12 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     # SM12x MODE 0 decode with fused small tail (32 pages -> eff_split_k=32):
     # prep -> frozen -> reduce PDL chain, no stage-1.
     sm12_fused = sm120_be.plan(
-        inputs_cls(
-            batch=1,
-            seq_q=1,
-            q_heads=16,
-            kv_heads=2,
-            head_dim=128,
-            page_tokens=64,
+        make_attention_inputs(
+            inputs_cls,
             max_pages=32,
-            max_blocks=0,
             tail_cap=16,
-            has_frozen=True,
             has_tail=True,
-            is_sparse=False,
-            sparse_per_query=False,
-            has_sparse_window=False,
             active_pages_hint=32,
-            frozen_left=-1,
             use_fused_convrot=True,
             needs_rot_buf=True,
         ),
@@ -2152,25 +1634,8 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
 
     # SM12x MODE 0 with 128 pages (eff_split_k=128 > 64) and low row count activates 2-stage reduce.
     sm12_stage1 = sm120_be.plan(
-        inputs_cls(
-            batch=1,
-            seq_q=1,
-            q_heads=16,
-            kv_heads=2,
-            head_dim=128,
-            page_tokens=64,
-            max_pages=128,
-            max_blocks=0,
-            tail_cap=32,
-            has_frozen=True,
-            has_tail=True,
-            is_sparse=False,
-            sparse_per_query=False,
-            has_sparse_window=False,
-            active_pages_hint=128,
-            frozen_left=-1,
-            use_fused_convrot=False,
-            needs_rot_buf=False,
+        make_attention_inputs(
+            inputs_cls, max_pages=128, tail_cap=32, has_tail=True, active_pages_hint=128
         ),
         num_sms=170,
     )
@@ -2184,23 +1649,10 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
 
     # SM8x disables all PDL kwargs while keeping stage-1 reduce active.
     sm8_stage1 = sm89_be.plan(
-        inputs_cls(
-            batch=1,
-            seq_q=1,
-            q_heads=16,
-            kv_heads=2,
-            head_dim=128,
-            page_tokens=64,
+        make_attention_inputs(
+            inputs_cls,
             max_pages=128,
-            max_blocks=0,
-            tail_cap=0,
-            has_frozen=True,
-            has_tail=False,
-            is_sparse=False,
-            sparse_per_query=False,
-            has_sparse_window=False,
             active_pages_hint=128,
-            frozen_left=-1,
             use_fused_convrot=True,
             needs_rot_buf=True,
         ),
@@ -2217,23 +1669,11 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
 
     # Live-tail-only ConvRot on SM12x disables decode PDL wait but keeps epilogue PDL launch.
     sm12_tail_only = sm120_be.plan(
-        inputs_cls(
-            batch=1,
-            seq_q=1,
-            q_heads=16,
-            kv_heads=2,
-            head_dim=128,
-            page_tokens=64,
-            max_pages=0,
-            max_blocks=0,
+        make_attention_inputs(
+            inputs_cls,
             tail_cap=16,
             has_frozen=False,
             has_tail=True,
-            is_sparse=False,
-            sparse_per_query=False,
-            has_sparse_window=False,
-            active_pages_hint=0,
-            frozen_left=-1,
             use_fused_convrot=True,
             needs_rot_buf=True,
         ),
@@ -2257,25 +1697,15 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
 
     # 32K SMEM hash table (u_cap <= 2560), MODE 0 fallback guard rows, decode PDL disabled.
     sm12_hash32 = sm120_be.plan(
-        inputs_cls(
-            batch=1,
+        make_attention_inputs(
+            inputs_cls,
             seq_q=64,
             q_heads=8,
-            kv_heads=2,
-            head_dim=128,
-            page_tokens=64,
             max_pages=256,
             max_blocks=256,
-            tail_cap=0,
-            has_frozen=True,
-            has_tail=False,
             is_sparse=True,
             sparse_per_query=True,
-            has_sparse_window=False,
             active_pages_hint=256,
-            frozen_left=-1,
-            use_fused_convrot=False,
-            needs_rot_buf=False,
         ),
         num_sms=170,
     )
@@ -2291,25 +1721,15 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
 
     # 64K SMEM hash table (2560 < u_cap <= 5120).
     sm12_hash64 = sm120_be.plan(
-        inputs_cls(
-            batch=1,
+        make_attention_inputs(
+            inputs_cls,
             seq_q=64,
             q_heads=8,
-            kv_heads=2,
-            head_dim=128,
-            page_tokens=64,
             max_pages=512,
             max_blocks=1024,
-            tail_cap=0,
-            has_frozen=True,
-            has_tail=False,
             is_sparse=True,
             sparse_per_query=True,
-            has_sparse_window=False,
             active_pages_hint=512,
-            frozen_left=-1,
-            use_fused_convrot=False,
-            needs_rot_buf=False,
         ),
         num_sms=170,
     )
@@ -2319,25 +1739,14 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
 
     # Above 64K SMEM hash cap: bitonic union (16-warp cap); ratio == group_q needs no fallback.
     sm12_bitonic_exact = sm120_be.plan(
-        inputs_cls(
-            batch=1,
+        make_attention_inputs(
+            inputs_cls,
             seq_q=64,
-            q_heads=16,
-            kv_heads=2,
-            head_dim=128,
-            page_tokens=64,
             max_pages=512,
             max_blocks=4096,
-            tail_cap=0,
-            has_frozen=True,
-            has_tail=False,
             is_sparse=True,
             sparse_per_query=True,
-            has_sparse_window=False,
             active_pages_hint=512,
-            frozen_left=-1,
-            use_fused_convrot=False,
-            needs_rot_buf=False,
         ),
         num_sms=170,
     )
@@ -2349,25 +1758,14 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
 
     # Bitonic union with group_q=3 > max_ratio=2 activates MODE 0 fallback.
     sm12_bitonic_fb = sm120_be.plan(
-        inputs_cls(
-            batch=1,
+        make_attention_inputs(
+            inputs_cls,
             seq_q=64,
-            q_heads=16,
-            kv_heads=2,
-            head_dim=128,
-            page_tokens=64,
             max_pages=512,
             max_blocks=2600,
-            tail_cap=0,
-            has_frozen=True,
-            has_tail=False,
             is_sparse=True,
             sparse_per_query=True,
-            has_sparse_window=False,
             active_pages_hint=512,
-            frozen_left=-1,
-            use_fused_convrot=False,
-            needs_rot_buf=False,
         ),
         num_sms=170,
     )
@@ -2398,49 +1796,29 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
 
 def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None:
     """Verify sparse-union grouping shrinks (or disables) when frozen rules pick a smaller bm."""
-    inputs_cls = _trellis_nvidia_backend.AttentionInputs
     sm86_arch = _trellis_nvidia_tuning.resolve_arch_tuning(AcceleratorTarget("cuda", "sm86"))
     assert sm86_arch is not None
     nv_t = _trellis_nvidia_tuning
+    sparse_inp = make_attention_inputs(
+        _trellis_nvidia_backend.AttentionInputs,
+        seq_q=16,
+        head_dim=256,
+        max_pages=256,
+        max_blocks=256,
+        is_sparse=True,
+        sparse_per_query=True,
+        active_pages_hint=256,
+    )
+    m0_cfg = nv_t.NvidiaDecodeM0Config(bm=16, warps=2, tile=32, ctas=4, maxnreg=255)
+    m1_bm64 = nv_t.NvidiaPrefillM1Config(bm=64, warps=8, tile=64, ctas=1)
+    m1_bm128 = nv_t.NvidiaPrefillM1Config(bm=128, warps=8, tile=64, ctas=1)
+
+    def _plan_with_rules(rules: tuple[nv_t.Rule[nv_t.NvidiaFrozenConfig], ...]):
+        arch = replace(sm86_arch, frozen=replace(sm86_arch.frozen, rules=rules))
+        return _trellis_nvidia_backend.make_backend(arch).plan(sparse_inp, num_sms=82)
 
     # Tuned FROZEN_RULES picks bm=64 at d=256, m=128 while union wants group_q=16, block_m=128.
-    shrunk_arch = replace(
-        sm86_arch,
-        frozen=replace(
-            sm86_arch.frozen,
-            rules=(
-                nv_t.Rule(
-                    d=256,
-                    max_m=16,
-                    cfg=nv_t.NvidiaDecodeM0Config(bm=16, warps=2, tile=32, ctas=4, maxnreg=255),
-                ),
-                nv_t.Rule(d=256, cfg=nv_t.NvidiaPrefillM1Config(bm=64, warps=8, tile=64, ctas=1)),
-            ),
-        ),
-    )
-    plan = _trellis_nvidia_backend.make_backend(shrunk_arch).plan(
-        inputs_cls(
-            batch=1,
-            seq_q=16,
-            q_heads=16,
-            kv_heads=2,
-            head_dim=256,
-            page_tokens=64,
-            max_pages=256,
-            max_blocks=256,
-            tail_cap=0,
-            has_frozen=True,
-            has_tail=False,
-            is_sparse=True,
-            sparse_per_query=True,
-            has_sparse_window=False,
-            active_pages_hint=256,
-            frozen_left=-1,
-            use_fused_convrot=False,
-            needs_rot_buf=False,
-        ),
-        num_sms=82,
-    )
+    plan = _plan_with_rules((nv_t.Rule(d=256, max_m=16, cfg=m0_cfg), nv_t.Rule(d=256, cfg=m1_bm64)))
     assert plan.use_sparse_union is True
     assert plan.frozen_pass is not None
     assert plan.frozen_pass.block_m == 64
@@ -2449,101 +1827,27 @@ def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None
     assert plan.n_union_groups == 2
 
     # If FROZEN_RULES only yields MODE 0 (bm=16), union disables cleanly and runs per-query.
-    m0_only_arch = replace(
-        sm86_arch,
-        frozen=replace(
-            sm86_arch.frozen,
-            rules=(
-                nv_t.Rule(
-                    d=256,
-                    cfg=nv_t.NvidiaDecodeM0Config(bm=16, warps=2, tile=32, ctas=4, maxnreg=255),
-                ),
-            ),
-        ),
-    )
-    m0_plan = _trellis_nvidia_backend.make_backend(m0_only_arch).plan(
-        inputs_cls(
-            batch=1,
-            seq_q=16,
-            q_heads=16,
-            kv_heads=2,
-            head_dim=256,
-            page_tokens=64,
-            max_pages=256,
-            max_blocks=256,
-            tail_cap=0,
-            has_frozen=True,
-            has_tail=False,
-            is_sparse=True,
-            sparse_per_query=True,
-            has_sparse_window=False,
-            active_pages_hint=256,
-            frozen_left=-1,
-            use_fused_convrot=False,
-            needs_rot_buf=False,
-        ),
-        num_sms=82,
-    )
+    m0_plan = _plan_with_rules((nv_t.Rule(d=256, cfg=m0_cfg),))
     assert m0_plan.use_sparse_union is False
     assert m0_plan.hash_union is None
     assert m0_plan.frozen_pass is not None
     assert m0_plan.frozen_pass.block_m == 16
 
     # If low-M (m=8) picks prefill bm=64 while m=1 has MODE 0 bm=16, fallback still stays MODE 0.
-    prefill_at_m8_arch = replace(
-        sm86_arch,
-        frozen=replace(
-            sm86_arch.frozen,
-            rules=(
-                nv_t.Rule(
-                    d=256,
-                    max_m=1,
-                    cfg=nv_t.NvidiaDecodeM0Config(bm=16, warps=2, tile=32, ctas=4, maxnreg=255),
-                ),
-                nv_t.Rule(
-                    d=256, max_m=64, cfg=nv_t.NvidiaPrefillM1Config(bm=64, warps=8, tile=64, ctas=1)
-                ),
-                nv_t.Rule(d=256, cfg=nv_t.NvidiaPrefillM1Config(bm=128, warps=8, tile=64, ctas=1)),
-            ),
-        ),
+    fb_plan = _plan_with_rules(
+        (
+            nv_t.Rule(d=256, max_m=1, cfg=m0_cfg),
+            nv_t.Rule(d=256, max_m=64, cfg=m1_bm64),
+            nv_t.Rule(d=256, cfg=m1_bm128),
+        )
     )
-    sparse_inp = inputs_cls(
-        batch=1,
-        seq_q=16,
-        q_heads=16,
-        kv_heads=2,
-        head_dim=256,
-        page_tokens=64,
-        max_pages=256,
-        max_blocks=256,
-        tail_cap=0,
-        has_frozen=True,
-        has_tail=False,
-        is_sparse=True,
-        sparse_per_query=True,
-        has_sparse_window=False,
-        active_pages_hint=256,
-        frozen_left=-1,
-        use_fused_convrot=False,
-        needs_rot_buf=False,
-    )
-    fb_plan = _trellis_nvidia_backend.make_backend(prefill_at_m8_arch).plan(sparse_inp, num_sms=82)
     assert fb_plan.use_sparse_union is True
     assert fb_plan.fallback_pass is not None
     assert fb_plan.fallback_pass.block_m == 16
     assert fb_plan.fallback_pass.kernel is _trellis_nvidia_kernels.trellis_decode_m0_nvidia_kernel
 
     # If FROZEN_RULES has zero MODE 0 rules at all, union with overflow disables safely.
-    no_m0_arch = replace(
-        sm86_arch,
-        frozen=replace(
-            sm86_arch.frozen,
-            rules=(
-                nv_t.Rule(d=256, cfg=nv_t.NvidiaPrefillM1Config(bm=128, warps=8, tile=64, ctas=1)),
-            ),
-        ),
-    )
-    no_m0_plan = _trellis_nvidia_backend.make_backend(no_m0_arch).plan(sparse_inp, num_sms=82)
+    no_m0_plan = _plan_with_rules((nv_t.Rule(d=256, cfg=m1_bm128),))
     assert no_m0_plan.use_sparse_union is False
     assert no_m0_plan.hash_union is None
     assert no_m0_plan.fallback_pass is None
@@ -2552,141 +1856,44 @@ def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_trellis_kv_nvidia_decode_m0_multi_block_per_query_zero_spills(head_dim: int) -> None:
     """Verify MODE 0 sparse per-query with GQA > 16 (M_BLOCKS_PER_Q > 1) compiles cleanly."""
-    target = GPUTarget("cuda", 120, 32)
-    arch = _trellis_nvidia_tuning.ARCH_TUNINGS["sm120"]
-    frozen = _trellis_nvidia_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=8)
-    assert isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config)
-    constants = {
-        "GQA": 24,
-        "PACK_GQA": True,
-        "HAS_PAGE_TABLE": True,
-        "IS_SPARSE_BLK4": True,
-        "SPARSE_PER_HEAD": True,
-        "SPARSE_PER_QUERY": True,
-        "HAS_Q_OFFSETS": False,
-        "HAS_WIN_LEFT": False,
-        "HAS_WIN_RIGHT": False,
-        "HAS_TAIL_LEN": False,
-        "BLOCK_M": 16,
-        "NUM_WARPS": frozen.warps,
-        "HEAD_DIM": head_dim,
-        "PAGE_TOK": 64,
-        "K_BPW": 4,
-        "V_BPW": 4,
-        "HAS_UNION_MASK": False,
-        "SPARSE_GROUP_Q": 1,
-        "IS_FALLBACK_M0": False,
-        "FALLBACK_M_PAD": 1,
-        "HAS_FROZEN_PAGE_CAP": True,
-        "PDL_WAIT": True,
-        "PDL_LAUNCH_DEPENDENTS": True,
-    }
-    compiled, spills = compile_with_spill_stores(
-        GluonASTSource(
-            _trellis_nvidia_kernels.trellis_decode_m0_nvidia_kernel,
-            _TRELLIS_KV_DECODE_SIG,
-            constexprs=constants,
-            attrs=_TRELLIS_KV_DECODE_ATTRS,
-        ),
-        target=target,
-        options={"num_warps": frozen.warps, "maxnreg": frozen.maxnreg},
+    _, frozen = _compile_trellis_decode_nvidia(
+        120,
+        head_dim=head_dim,
+        m_real=8,
+        k_bpw=4,
+        m0_pdl=True,
+        GQA=24,
+        IS_SPARSE_BLK4=True,
+        SPARSE_PER_HEAD=True,
+        SPARSE_PER_QUERY=True,
+        HAS_FROZEN_PAGE_CAP=True,
     )
-    assert compiled.asm["cubin"]
-    assert spills == 0
+    assert isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config)
 
 
 def test_trellis_kv_nvidia_compile_matrices_cover_arch_tunings() -> None:
     """Guard against silent drift when ARCH_TUNINGS rules are autotuned."""
-    for arch_id in (80, 89, 120):
-        arch = _trellis_nvidia_tuning.ARCH_TUNINGS[f"sm{arch_id}"]
-
-        # 1. Every throughput encoder bpw (2..6) is covered on each primary architecture.
-        expected_tp_keys = {
-            _encoder_compile_key(
-                bpw, _trellis_nvidia_tuning.match_throughput_encoder(arch.encoder, bpw=bpw)
-            )
-            for bpw in (2, 3, 4, 5, 6)
-        }
-        covered_tp_keys = {
-            _encoder_compile_key(
-                bpw, _trellis_nvidia_tuning.match_throughput_encoder(arch.encoder, bpw=bpw)
-            )
-            for a, _, bpw, _ in _TRELLIS_ENCODER_RAW_CASES
-            if a == arch_id
-        }
-        assert covered_tp_keys == expected_tp_keys
-
-        # 2. Every distinct NvidiaFrozenConfig rule is covered on its exact architecture.
-        expected_frozen = {(r.d, _frozen_compile_key(r.cfg)) for r in arch.frozen.rules}
-        covered_frozen = {
+    nv_t = _trellis_nvidia_tuning
+    for a in (80, 89, 120):
+        arch = nv_t.ARCH_TUNINGS[f"sm{a}"]
+        assert {p.values[2] for p in _TRELLIS_ENCODER_CASES if p.values[0] == a} == {2, 3, 4, 5, 6}
+        assert {(r.d, _frozen_compile_key(r.cfg)) for r in arch.frozen.rules} == {
             (
-                d,
+                p.values[1],
                 _frozen_compile_key(
-                    _trellis_nvidia_tuning.match_rule(arch.frozen.rules, head_dim=d, m=m)
+                    nv_t.match_rule(arch.frozen.rules, head_dim=p.values[1], m=p.values[2])
                 ),
             )
-            for a, _, d, m, *_ in _TRELLIS_DECODE_RAW_CASES
-            if a == arch_id
+            for p in _TRELLIS_DECODE_CASES
+            if p.values[0] == a
         }
-        assert covered_frozen == expected_frozen, (
-            f"sm{arch_id} frozen decode matrix missed ARCH_TUNINGS rules: "
-            f"{expected_frozen - covered_frozen}"
-        )
-
-        # 3. Every distinct TailConfig rule is covered on its exact architecture.
-        expected_tail = {(r.d, r.cfg) for r in arch.tail.rules}
-        covered_tail = {
-            (d, _trellis_nvidia_tuning.match_rule(arch.tail.rules, head_dim=d, m=m))
-            for a, d, m, _, _ in _TRELLIS_LIVE_TAIL_NVIDIA_RAW_CASES
-            if a == arch_id
+        assert {(r.d, r.cfg) for r in arch.tail.rules} == {
+            (p.values[1], nv_t.match_rule(arch.tail.rules, head_dim=p.values[1], m=p.values[2]))
+            for p in _TRELLIS_LIVE_TAIL_CASES
+            if p.values[0] == a
         }
-        assert covered_tail == expected_tail
-
-        # 4. Every distinct NvidiaReduceConfig tier is covered on its exact architecture.
-        expected_reduce = {(r.cfg.block_s, r.cfg.warps) for r in arch.reduce.rules}
-        covered_reduce = {
-            (mode[4], mode[5]) for a, _, mode in _TRELLIS_REDUCE_NVIDIA_RAW_CASES if a == arch_id
+        assert {(r.cfg.block_s, r.cfg.warps) for r in arch.reduce.rules} <= {
+            (p.values[2][4], p.values[2][5]) for p in _TRELLIS_REDUCE_CASES if p.values[0] == a
         }
-        assert expected_reduce <= covered_reduce
-
-    # 5. Every distinct NvidiaEncoderConfig compile key in ARCH_TUNINGS is covered:
-    #    - SM120 covers all of SM120's encoder rules directly.
-    #    - SM80 and SM89 cover arch-unique rules directly and cover every SM8x rule across SM8x.
-    covered_enc_by_arch: dict[int, set[tuple[int, int, int, int, int, bool, bool]]] = {
-        80: set(),
-        89: set(),
-        120: set(),
-    }
-    for arch_id, _, bpw, _ in _TRELLIS_ENCODER_RAW_CASES:
-        enc = _trellis_nvidia_tuning.match_throughput_encoder(
-            _trellis_nvidia_tuning.ARCH_TUNINGS[f"sm{arch_id}"].encoder, bpw=bpw
-        )
-        covered_enc_by_arch[arch_id].add(_encoder_compile_key(bpw, enc))
-    for arch_id, d, bpw, _, total_pairs, _, _ in _TRELLIS_SMALL_N_RAW_CASES:
-        enc = _trellis_nvidia_tuning.match_encoder_rule(
-            _trellis_nvidia_tuning.ARCH_TUNINGS[f"sm{arch_id}"].encoder,
-            bpw=bpw,
-            head_dim=d,
-            total_pairs=total_pairs,
-            num_sms=170,
-        )
-        covered_enc_by_arch[arch_id].add(_encoder_compile_key(bpw, enc))
-
-    expected_sm120_enc = {
-        _encoder_compile_key(r.bpw, r.cfg)
-        for r in _trellis_nvidia_tuning.ARCH_TUNINGS["sm120"].encoder.rules
-    }
-    assert covered_enc_by_arch[120] == expected_sm120_enc
-    expected_sm80_enc = {
-        _encoder_compile_key(r.bpw, r.cfg)
-        for r in _trellis_nvidia_tuning.ARCH_TUNINGS["sm80"].encoder.rules
-    }
-    expected_sm89_enc = {
-        _encoder_compile_key(r.bpw, r.cfg)
-        for r in _trellis_nvidia_tuning.ARCH_TUNINGS["sm89"].encoder.rules
-    }
-    assert (expected_sm80_enc - expected_sm89_enc) <= covered_enc_by_arch[80]
-    assert (expected_sm89_enc - expected_sm80_enc) <= covered_enc_by_arch[89]
-    assert (expected_sm80_enc | expected_sm89_enc) <= (
-        covered_enc_by_arch[80] | covered_enc_by_arch[89]
-    )
+    # Small-N encoder cases derive from ARCH_TUNINGS; verify SM120/SM8x coverage is populated.
+    assert {p.values[0] for p in _TRELLIS_SMALL_N_CASES} == {80, 89, 120}

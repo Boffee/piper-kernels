@@ -5,6 +5,7 @@ import sys
 import pytest
 import triton
 import triton.language as tl
+from _compile_matrix import arch_covering_params
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -13,78 +14,48 @@ from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 from piper_kernels.weights._convrot.triton import rotate_groups_kernel
 
 _HIP_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
-
-_PRIMITIVE_TARGETS = [
-    ("sm80", GPUTarget("cuda", 80, 32), ()),
-    ("sm120", GPUTarget("cuda", 120, 32), ()),
-    ("gfx1201", GPUTarget("hip", "gfx1201", 32), (_HIP_ONLY,)),
-]
+_DTYPES = ("fp16", "bf16", "fp32")
+_CUDA_TARGETS = (
+    GPUTarget("cuda", 80, 32),
+    GPUTarget("cuda", 89, 32),
+    GPUTarget("cuda", 120, 32),
+)
+_HIP_TARGET = GPUTarget("hip", "gfx1201", 32)
 _TARGETS = [
-    pytest.param(target, marks=marks, id=label) for label, target, marks in _PRIMITIVE_TARGETS
+    pytest.param(GPUTarget("cuda", 80, 32), id="sm80"),
+    pytest.param(GPUTarget("cuda", 120, 32), id="sm120"),
+    pytest.param(_HIP_TARGET, marks=_HIP_ONLY, id="gfx1201"),
 ]
 
-_LORA_CONFIGS = [
+
+def _target_label(target: GPUTarget) -> str:
+    return str(target.arch) if target.backend == "hip" else f"sm{target.arch}"
+
+
+def _target_marks(target: GPUTarget, _case: object = None):
+    return _HIP_ONLY if target.backend == "hip" else ()
+
+
+_LORA_CONFIGS = (
     (64, 320, 37, True, True),
     (64, 320, 64, False, False),
     (256, 256, 16, False, True),
     (256, 768, 37, False, True),
-]
+)
 
-# Covering matrix across primary targets (sm80, sm89, sm120, gfx1201) plus an explicit
-# sm121 smoke canary: every primary target compiles all 4 (group_size, width, rank,
-# write_maxima, stochastic) configs and all 3 dtypes; every (dtype, config) pair is
-# covered on CUDA alone (Windows + Linux); _supports_fused_addmm is asserted on all 5.
-_FUSED_LORA_MERGE_CASES = [
-    pytest.param(GPUTarget("cuda", 80, 32), "fp16", *_LORA_CONFIGS[0], id="sm80-fp16-gs64-maxima"),
-    pytest.param(GPUTarget("cuda", 80, 32), "bf16", *_LORA_CONFIGS[1], id="sm80-bf16-gs64-det"),
-    pytest.param(GPUTarget("cuda", 80, 32), "fp32", *_LORA_CONFIGS[2], id="sm80-fp32-gs256-single"),
-    pytest.param(GPUTarget("cuda", 80, 32), "bf16", *_LORA_CONFIGS[3], id="sm80-bf16-gs256-multi"),
-    pytest.param(GPUTarget("cuda", 89, 32), "bf16", *_LORA_CONFIGS[0], id="sm89-bf16-gs64-maxima"),
-    pytest.param(GPUTarget("cuda", 89, 32), "fp32", *_LORA_CONFIGS[1], id="sm89-fp32-gs64-det"),
-    pytest.param(GPUTarget("cuda", 89, 32), "fp16", *_LORA_CONFIGS[2], id="sm89-fp16-gs256-single"),
-    pytest.param(GPUTarget("cuda", 89, 32), "fp32", *_LORA_CONFIGS[3], id="sm89-fp32-gs256-multi"),
-    pytest.param(
-        GPUTarget("cuda", 120, 32), "fp32", *_LORA_CONFIGS[0], id="sm120-fp32-gs64-maxima"
-    ),
-    pytest.param(GPUTarget("cuda", 120, 32), "fp16", *_LORA_CONFIGS[1], id="sm120-fp16-gs64-det"),
-    pytest.param(
-        GPUTarget("cuda", 120, 32), "bf16", *_LORA_CONFIGS[2], id="sm120-bf16-gs256-single"
-    ),
-    pytest.param(
-        GPUTarget("cuda", 120, 32), "fp16", *_LORA_CONFIGS[3], id="sm120-fp16-gs256-multi"
-    ),
-    pytest.param(
-        GPUTarget("hip", "gfx1201", 32),
-        "bf16",
-        *_LORA_CONFIGS[0],
-        marks=_HIP_ONLY,
-        id="gfx1201-bf16-gs64-maxima",
-    ),
-    pytest.param(
-        GPUTarget("hip", "gfx1201", 32),
-        "fp16",
-        *_LORA_CONFIGS[1],
-        marks=_HIP_ONLY,
-        id="gfx1201-fp16-gs64-det",
-    ),
-    pytest.param(
-        GPUTarget("hip", "gfx1201", 32),
-        "fp32",
-        *_LORA_CONFIGS[2],
-        marks=_HIP_ONLY,
-        id="gfx1201-fp32-gs256-single",
-    ),
-    pytest.param(
-        GPUTarget("hip", "gfx1201", 32),
-        "fp16",
-        *_LORA_CONFIGS[3],
-        marks=_HIP_ONLY,
-        id="gfx1201-fp16-gs256-multi",
-    ),
-    pytest.param(
-        GPUTarget("cuda", 121, 32), "bf16", *_LORA_CONFIGS[0], id="sm121-canary-bf16-gs64-maxima"
-    ),
-]
+# Covering matrix across primary targets (sm80, sm89, sm120, gfx1201) + sm121 canary:
+# all 12 (dtype, config) pairs are covered on CUDA alone (Windows + Linux), every primary
+# target covers all 4 configs and all 3 dtypes, and _supports_fused_addmm runs on all 5.
+_FUSED_LORA_MERGE_CASES = arch_covering_params(
+    [(_DTYPES[(ci + di) % 3], *cfg) for ci, cfg in enumerate(_LORA_CONFIGS) for di in range(3)],
+    split=_CUDA_TARGETS,
+    canaries=[
+        *[(_HIP_TARGET, (_DTYPES[i % 3], *cfg)) for i, cfg in enumerate(_LORA_CONFIGS)],
+        (GPUTarget("cuda", 121, 32), ("bf16", *_LORA_CONFIGS[0])),
+    ],
+    marks_fn=_target_marks,
+    id_fn=lambda t, c: f"{_target_label(t)}-{c[0]}-gs{c[1]}-w{c[2]}-r{c[3]}",
+)
 
 
 @pytest.mark.parametrize(
@@ -142,41 +113,20 @@ def test_fused_lora_merge_compiles(
     assert compiled.metadata.shared <= 65536
 
 
-# Covering matrix across 3 targets x 5 operations x 3 dtypes (20 compiles instead of 45):
-# all 15 (operation, dtype) pairs are compiled on CUDA alone (Windows + Linux), and
-# every (target, operation) and (target, dtype) pair is covered on sm80, sm120, and gfx1201.
-_PRIMITIVE_DTYPES = ("fp16", "bf16", "fp32")
+# Covering matrix across 15 CUDA (sm80/sm89/sm120 covering all 15 (operation, dtype)
+# pairs so Windows stays 100% covered) + 5 HIP (gfx1201) = 20 compiles.
 _PRIMITIVE_OPERATIONS = ("rotate", "quantize", "quantize_static", "update", "update_wide")
-_CUDA_PRIMITIVE_TARGETS = _PRIMITIVE_TARGETS[:2]
-_HIP_PRIMITIVE_TARGET = _PRIMITIVE_TARGETS[2]
-_GENERIC_PRIMITIVE_CASES = [
-    *[
-        pytest.param(
-            target,
-            dtype,
-            operation,
-            marks=marks,
-            id=f"{label}-{dtype}-{operation}",
-        )
-        for op_idx, operation in enumerate(_PRIMITIVE_OPERATIONS)
-        for dtype_idx, dtype in enumerate(_PRIMITIVE_DTYPES)
-        for label, target, marks in (
-            _CUDA_PRIMITIVE_TARGETS[(op_idx + dtype_idx) % len(_CUDA_PRIMITIVE_TARGETS)],
-        )
+_GENERIC_PRIMITIVE_CASES = arch_covering_params(
+    [
+        (_DTYPES[(oi + di) % 3], op)
+        for oi, op in enumerate(_PRIMITIVE_OPERATIONS)
+        for di in range(3)
     ],
-    *[
-        pytest.param(
-            target,
-            dtype,
-            operation,
-            marks=marks,
-            id=f"{label}-{dtype}-{operation}",
-        )
-        for label, target, marks in (_HIP_PRIMITIVE_TARGET,)
-        for op_idx, operation in enumerate(_PRIMITIVE_OPERATIONS)
-        for dtype in (_PRIMITIVE_DTYPES[op_idx % len(_PRIMITIVE_DTYPES)],)
-    ],
-]
+    split=_CUDA_TARGETS,
+    canaries=[(_HIP_TARGET, (_DTYPES[i % 3], op)) for i, op in enumerate(_PRIMITIVE_OPERATIONS)],
+    marks_fn=_target_marks,
+    id_fn=lambda t, c: f"{_target_label(t)}-{c[0]}-{c[1]}",
+)
 
 
 @pytest.mark.parametrize(("target", "dtype", "operation"), _GENERIC_PRIMITIVE_CASES)

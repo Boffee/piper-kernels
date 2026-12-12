@@ -3,6 +3,7 @@
 import pytest
 import torch
 import triton
+from _compile_matrix import arch_covering_params, select_covering_cases
 from _nvidia_resources import compile_with_spill_stores
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
@@ -125,21 +126,19 @@ def _assert_nvidia_split_k_compiles_without_spills(
 
 @pytest.mark.parametrize(
     ("architecture", "dtype", "activation", "static"),
-    [
-        # Primary sm120 covers the full (dtype, activation, static) matrix; sm80/sm89
-        # cover every variant and both static/dynamic paths orthogonally (sm121 smoke
-        # lives in test_nvidia_wide_k_preparation_sm80_and_sm121_smoke_compile).
-        (120, "*bf16", None, False),
-        (120, "*bf16", None, True),
-        (120, "*bf16", "swiglu", False),
-        (120, "*bf16", "swiglu", True),
-        (120, "*fp16", "gelu_tanh", False),
-        (120, "*fp16", "gelu_tanh", True),
-        (89, "*bf16", "swiglu", False),
-        (89, "*fp16", "gelu_tanh", True),
-        (80, "*bf16", None, False),
-        (80, "*bf16", "swiglu", True),
-    ],
+    arch_covering_params(
+        (
+            ("*bf16", None, False),
+            ("*bf16", None, True),
+            ("*bf16", "swiglu", True),
+            ("*bf16", "swiglu", False),
+            ("*fp16", "gelu_tanh", False),
+            ("*fp16", "gelu_tanh", True),
+        ),
+        primary=120,
+        split=(89, 80),
+        canaries=[(121, ("*bf16", "swiglu", False))],
+    ),
 )
 def test_nvidia_split_k_preparation_compiles_without_spills(
     architecture, dtype, activation, static
@@ -218,14 +217,12 @@ def _assert_nvidia_streaming_rows_compiles_without_spills(
 
 @pytest.mark.parametrize(
     ("architecture", "dtype", "activation"),
-    [
-        (120, "*bf16", None),
-        (120, "*bf16", "swiglu"),
-        (120, "*fp16", "gelu_tanh"),
-        (89, "*bf16", "swiglu"),
-        (89, "*fp16", "gelu_tanh"),
-        (80, "*bf16", None),
-    ],
+    arch_covering_params(
+        (("*bf16", None), ("*bf16", "swiglu"), ("*fp16", "gelu_tanh")),
+        primary=120,
+        split=(89, 80),
+        canaries=[(121, ("*bf16", "swiglu"))],
+    ),
 )
 def test_nvidia_streaming_rows_preparation_compiles_without_spills(architecture, dtype, activation):
     _assert_nvidia_streaming_rows_compiles_without_spills(
@@ -233,37 +230,16 @@ def test_nvidia_streaming_rows_preparation_compiles_without_spills(architecture,
     )
 
 
-@pytest.mark.parametrize(
-    ("kind", "architecture", "is_clamped", "has_affine"),
-    [
-        pytest.param("split_k", 80, False, False, id="sm80-splitk-swiglu"),
-        pytest.param("streaming", 80, False, False, id="sm80-streaming-swiglu"),
-        pytest.param("split_k", 121, False, False, id="sm121-splitk-swiglu"),
-        pytest.param("streaming", 121, False, False, id="sm121-streaming-swiglu"),
-        pytest.param("split_k", 120, True, True, id="sm120-splitk-param-swiglu"),
-        pytest.param("streaming", 120, True, True, id="sm120-streaming-param-swiglu"),
-    ],
-)
-def test_nvidia_wide_k_preparation_sm80_and_sm121_smoke_compile(
-    kind: str, architecture: int, is_clamped: bool, has_affine: bool
-):
-    """Cover sm80, identical-ISA sm121, and parameterized SwiGLU without Cartesian matrices."""
+@pytest.mark.parametrize("kind", ["split_k", "streaming"])
+def test_nvidia_wide_k_preparation_parameterized_swiglu_compiles_without_spills(kind: str):
+    """Cover clamped + affine SwiGLU wide-K preparation without multiplying the arch matrix."""
     if kind == "split_k":
         _assert_nvidia_split_k_compiles_without_spills(
-            architecture,
-            dtype="*bf16",
-            activation="swiglu",
-            static=False,
-            is_clamped=is_clamped,
-            has_affine=has_affine,
+            120, dtype="*bf16", activation="swiglu", static=False, is_clamped=True, has_affine=True
         )
     else:
         _assert_nvidia_streaming_rows_compiles_without_spills(
-            architecture,
-            dtype="*bf16",
-            activation="swiglu",
-            is_clamped=is_clamped,
-            has_affine=has_affine,
+            120, dtype="*bf16", activation="swiglu", is_clamped=True, has_affine=True
         )
 
 
@@ -306,40 +282,47 @@ def test_sm120_baseline_triton_paired_projection_compiles_to_matrix_instructions
 _SM8X_SHARED_MEMORY_LIMIT = 99 * 1024
 
 
-# Covering matrix across primary [80, 89, 120] plus an sm86 worst-case SMEM canary:
-# selects from sm80's baseline SM8x schedule table (inherited by sm86), covering all 5
-# distinct SM8x schedules (Triton 16x64, 64x64, grouped 128x64, Gluon 128x128x64 3-stage,
-# and wide Gluon 128x256x64 4-stage) with both aligned and unaligned N/K. Autotuned sm89
-# and sm120 production rules are verified separately with zero-spill checks below.
+# Auto-cover every unique sm80/sm86 baseline GEMM schedule (including (8192, 8192) wide Gluon)
+# across primary [89, 80, 120] with both aligned and unaligned N/K, plus an sm86 SMEM canary.
+_SM80_TUNING = nvidia_tuning.ARCH_TUNINGS["sm80"]
+_SM8X_SHAPES = select_covering_cases(
+    [(r, n) for n in (128, 1024, 8192) for r in (1, 128, 8192)],
+    lambda shape: nvidia_tuning.match_gemm_config(
+        _SM80_TUNING, rows=shape[0], out_features=shape[1]
+    ),
+)
+
+
+def _sm8x_schedule_id(arch: int, case: tuple[object, ...]) -> str:
+    return f"sm{arch}-{case[0]}x{case[1]}-{'aligned' if case[2] else 'unaligned'}"
+
+
 _SM8X_SCHEDULE_COMPILE_CASES = [
-    pytest.param(89, 1, 4096, False, id="sm89-small-unaligned"),
-    pytest.param(89, 256, 1024, True, id="sm89-medium-aligned"),
-    pytest.param(89, 8192, 128, False, id="sm89-grouped-unaligned"),
-    pytest.param(89, 2048, 1024, True, id="sm89-gluon128-aligned"),
-    pytest.param(89, 8192, 8192, False, id="sm89-gluon256-unaligned"),
-    pytest.param(89, 8192, 8192, True, id="sm89-gluon256-aligned"),
-    pytest.param(80, 1, 4096, True, id="sm80-small-aligned"),
-    pytest.param(80, 8192, 128, True, id="sm80-grouped-aligned"),
-    pytest.param(80, 2048, 1024, False, id="sm80-gluon128-unaligned"),
-    pytest.param(80, 8192, 8192, True, id="sm80-gluon256-aligned"),
-    pytest.param(120, 256, 1024, False, id="sm120-medium-unaligned"),
-    pytest.param(120, 2048, 1024, True, id="sm120-gluon128-aligned"),
-    pytest.param(120, 8192, 8192, False, id="sm120-gluon256-unaligned"),
-    pytest.param(86, 8192, 8192, True, id="sm86-canary-gluon256"),
+    *arch_covering_params(
+        [(*shape, idx % 3 == 1) for idx, shape in enumerate(_SM8X_SHAPES)],
+        primary=89,
+        canaries=[(89, (*_SM8X_SHAPES[-1], False))],
+        id_fn=_sm8x_schedule_id,
+    ),
+    *arch_covering_params(
+        [(*shape, idx % 3 != 1) for idx, shape in enumerate(_SM8X_SHAPES)],
+        split=(80, 120),
+        both=(-1,),
+        canaries=[(86, (*_SM8X_SHAPES[-1], True))],
+        id_fn=_sm8x_schedule_id,
+    ),
 ]
 
 
 def test_sm8x_schedule_compile_matrix_covers_all_sm80_rules() -> None:
     """Guard that _SM8X_SCHEDULE_COMPILE_CASES hits every unique sm80/sm86 GEMM rule."""
-    sm80 = nvidia_tuning.ARCH_TUNINGS["sm80"]
-    expected = {rule.cfg for rule in sm80.gemm.rules}
-    covered = set()
-    for param in _SM8X_SCHEDULE_COMPILE_CASES:
-        _, rows, out_features, _ = param.values
-        assert isinstance(rows, int)
-        assert isinstance(out_features, int)
-        covered.add(nvidia_tuning.match_gemm_config(sm80, rows=rows, out_features=out_features))
+    expected = {rule.cfg for rule in _SM80_TUNING.gemm.rules}
+    covered = {
+        nvidia_tuning.match_gemm_config(_SM80_TUNING, rows=rows, out_features=out_features)
+        for rows, out_features in _SM8X_SHAPES
+    }
     assert expected <= covered
+    assert _SM8X_SHAPES[-1] == (8192, 8192)
 
 
 @pytest.mark.parametrize(
@@ -440,19 +423,17 @@ def _assert_sm120_tma_zero_spills(source: GluonASTSource) -> None:
 
 # Cover fp16/bf16 orthogonally across every (paired, stages, tail_refills) schedule
 # (both share the 16-bit epilogue/SMEM layout) plus representative 32-bit fp32 cases.
+_TMA_SCHEDULES = ((1, 0), (2, 0), (3, 0), (3, 1), (3, 2))
+
+
 @pytest.mark.parametrize(
     ("output", "paired", "stages", "tail_refills"),
     [
-        ("*bf16", False, 1, 0),
-        ("*fp16", False, 2, 0),
-        ("*bf16", False, 3, 0),
-        ("*fp16", False, 3, 1),
-        ("*bf16", False, 3, 2),
-        ("*fp16", True, 1, 0),
-        ("*bf16", True, 2, 0),
-        ("*fp16", True, 3, 0),
-        ("*bf16", True, 3, 1),
-        ("*fp16", True, 3, 2),
+        *(
+            (("*bf16", "*fp16")[(int(paired) + idx) % 2], paired, stages, tail_refills)
+            for paired in (False, True)
+            for idx, (stages, tail_refills) in enumerate(_TMA_SCHEDULES)
+        ),
         ("*fp32", False, 1, 0),
         ("*fp32", False, 3, 1),
         ("*fp32", True, 2, 0),
@@ -664,14 +645,10 @@ def _tma_residual_source(
 @pytest.mark.parametrize(
     ("output", "has_bias", "reusable", "python_indexing"),
     [
-        ("*bf16", False, False, False),
-        ("*fp16", False, False, True),
-        ("*fp16", False, True, False),
-        ("*bf16", False, True, True),
-        ("*fp16", True, False, False),
-        ("*bf16", True, False, True),
-        ("*bf16", True, True, False),
-        ("*fp16", True, True, True),
+        (("*bf16", "*fp16")[(b + r + p) % 2], b, r, p)
+        for b in (False, True)
+        for r in (False, True)
+        for p in (False, True)
     ],
 )
 def test_sm120_tma_residual_kernel_compiles_without_spills(
@@ -915,18 +892,11 @@ def _assert_async_copy_swiglu_zero_spills(architecture: int, source: GluonASTSou
 @pytest.mark.parametrize(
     ("architecture", "block_m", "stages", "output"),
     [
-        (80, 128, 3, "*bf16"),
-        (80, 128, 4, "*fp16"),
-        (80, 256, 3, "*fp16"),
-        (80, 256, 4, "*bf16"),
-        (89, 128, 3, "*fp16"),
-        (89, 128, 4, "*bf16"),
-        (89, 256, 3, "*bf16"),
-        (89, 256, 4, "*fp16"),
-        (120, 128, 3, "*bf16"),
-        (120, 128, 4, "*fp16"),
-        (120, 256, 3, "*fp16"),
-        (120, 256, 4, "*bf16"),
+        *[
+            (arch, bm, st, ("*bf16", "*fp16")[(ai + si) % 2])
+            for ai, arch in enumerate((80, 89, 120))
+            for si, (bm, st) in enumerate(((128, 3), (128, 4), (256, 3), (256, 4)))
+        ],
         pytest.param(86, 256, 4, "*bf16", id="sm86-canary-256x4"),
     ],
 )
@@ -945,35 +915,16 @@ def test_async_copy_swiglu_schedules_compile_without_spills(architecture, block_
     )
 
 
-# Covering matrix across primary [80, 89, 120] plus an sm86 worst-case smoke canary:
-# every primary target covers all 4 bias combinations, both (128, 3) and (256, 4)
-# schedules, both fp16/bf16 outputs, both whole_k_tiles modes, both divisible_stride
-# modes, and worst-case register pressure (256x4, both-biases, tail-k, ragged-stride).
-_ASYNC_COPY_SWIGLU_VARIANT_CASES = [
-    pytest.param(89, 128, 3, "*bf16", (False, False), True, True, id="sm89-128-bf16-nobias"),
-    pytest.param(89, 128, 3, "*fp16", (True, False), False, True, id="sm89-128-fp16-upbias-tailk"),
-    pytest.param(89, 128, 3, "*bf16", (False, True), True, False, id="sm89-128-bf16-gatebias-rag"),
-    pytest.param(89, 128, 3, "*fp16", (True, True), False, False, id="sm89-128-fp16-both-worst"),
-    pytest.param(
-        89, 256, 4, "*fp16", (False, False), False, False, id="sm89-256-fp16-nobias-worst"
-    ),
-    pytest.param(89, 256, 4, "*bf16", (True, False), True, False, id="sm89-256-bf16-upbias-rag"),
-    pytest.param(
-        89, 256, 4, "*fp16", (False, True), False, True, id="sm89-256-fp16-gatebias-tailk"
-    ),
-    pytest.param(89, 256, 4, "*bf16", (True, True), False, False, id="sm89-256-bf16-both-worst"),
-    pytest.param(80, 128, 3, "*bf16", (False, False), False, True, id="sm80-128-bf16-nobias-tailk"),
-    pytest.param(80, 128, 3, "*fp16", (True, False), True, False, id="sm80-128-fp16-upbias-rag"),
-    pytest.param(80, 256, 4, "*bf16", (False, True), True, True, id="sm80-256-bf16-gatebias"),
-    pytest.param(80, 256, 4, "*bf16", (True, True), False, False, id="sm80-256-bf16-both-worst"),
-    pytest.param(120, 128, 3, "*fp16", (False, False), True, False, id="sm120-128-fp16-nobias-rag"),
-    pytest.param(
-        120, 128, 3, "*bf16", (True, False), False, True, id="sm120-128-bf16-upbias-tailk"
-    ),
-    pytest.param(120, 256, 4, "*fp16", (False, True), True, True, id="sm120-256-fp16-gatebias"),
-    pytest.param(120, 256, 4, "*bf16", (True, True), False, False, id="sm120-256-bf16-both-worst"),
-    pytest.param(86, 256, 4, "*bf16", (True, True), False, False, id="sm86-canary-256-both-worst"),
-]
+_ASYNC_COPY_SWIGLU_VARIANTS = (
+    (128, 3, "*bf16", (False, False), True, True),
+    (128, 3, "*fp16", (True, False), False, True),
+    (128, 3, "*bf16", (False, True), True, False),
+    (128, 3, "*fp16", (True, True), False, False),
+    (256, 4, "*fp16", (False, False), False, False),
+    (256, 4, "*bf16", (True, False), True, False),
+    (256, 4, "*fp16", (False, True), False, True),
+    (256, 4, "*bf16", (True, True), False, False),
+)
 
 
 @pytest.mark.parametrize(
@@ -986,7 +937,13 @@ _ASYNC_COPY_SWIGLU_VARIANT_CASES = [
         "whole_k_tiles",
         "divisible_stride",
     ),
-    _ASYNC_COPY_SWIGLU_VARIANT_CASES,
+    arch_covering_params(
+        _ASYNC_COPY_SWIGLU_VARIANTS,
+        primary=89,
+        split=(80, 120),
+        both=(-1,),
+        canaries=[(86, _ASYNC_COPY_SWIGLU_VARIANTS[-1])],
+    ),
 )
 def test_async_copy_swiglu_variants_compile_without_spills(
     architecture, block_m, stages, output, biases, whole_k_tiles, divisible_stride
@@ -1008,7 +965,7 @@ def test_async_copy_swiglu_variants_compile_without_spills(
 
 @pytest.mark.parametrize(
     ("architecture", "block_m", "stages"),
-    [(80, 128, 3), (89, 128, 3), (89, 256, 4), (120, 256, 4)],
+    arch_covering_params(((128, 3), (256, 4)), primary=89, split=(80, 120)),
 )
 def test_async_copy_swiglu_fp16_tail_ragged_ungrouped_compiles_without_spills(
     architecture, block_m, stages
@@ -1028,15 +985,15 @@ def test_async_copy_swiglu_fp16_tail_ragged_ungrouped_compiles_without_spills(
     )
 
 
-@pytest.mark.parametrize(
-    ("architecture", "output"),
-    [
-        (80, "*fp16"),
-        (89, "*bf16"),
-        (120, "*fp16"),
-        pytest.param(86, "*bf16", id="sm86-canary"),
-    ],
-)
+_ASYNC_COPY_ARCH_OUTPUT_CASES = [
+    (80, "*fp16"),
+    (89, "*bf16"),
+    (120, "*fp16"),
+    pytest.param(86, "*bf16", id="sm86-canary"),
+]
+
+
+@pytest.mark.parametrize(("architecture", "output"), _ASYNC_COPY_ARCH_OUTPUT_CASES)
 def test_async_copy_parameterized_swiglu_compiles_without_spills(architecture, output):
     _assert_async_copy_swiglu_zero_spills(
         architecture,
@@ -1253,20 +1210,22 @@ def _compile_nvidia_splitk_kernels(
     return {"splitk_matmul": matmul_compiled, "splitk_reduce": reduce_compiled}
 
 
+_SPLITK_CASES = (
+    (False, 1, 512, 16384, None, None),
+    (False, 1, 515, 16392, "*fp16", "*fp32"),
+    (True, 1, 515, 16392, "*fp16", "*fp32"),
+    (True, 1, 512, 16384, None, None),
+)
+
+
 @pytest.mark.parametrize(
     ("architecture", "paired", "rows", "out_features", "in_features", "bias_ty", "second_bias_ty"),
-    [
-        # Full matrix on primary sm120, covering split on primary sm80/sm89, plus sm86 canary.
-        (120, False, 1, 512, 16384, None, None),
-        (120, False, 1, 515, 16392, "*fp16", "*fp32"),
-        (120, True, 1, 512, 16384, None, None),
-        (120, True, 1, 515, 16392, "*fp16", "*fp32"),
-        (89, False, 1, 512, 16384, None, None),
-        (89, True, 1, 515, 16392, "*fp16", "*fp32"),
-        (80, False, 1, 515, 16392, "*fp16", "*fp32"),
-        (80, True, 1, 512, 16384, None, None),
-        pytest.param(86, True, 1, 515, 16392, "*fp16", "*fp32", id="sm86-canary-paired-tail"),
-    ],
+    arch_covering_params(
+        _SPLITK_CASES,
+        primary=120,
+        split=(89, 80),
+        canaries=[(86, _SPLITK_CASES[2])],
+    ),
 )
 def test_nvidia_splitk_kernels_compile_within_resources(
     architecture: int,
@@ -1346,27 +1305,31 @@ def test_nvidia_non_splitk_workloads_skip_splitk_compilation(
     )
 
 
-_MULTI_PROJECTION_CONFIGS = [
-    ("gemv-m1-p4", 1, 4, None, True),
-    ("gemv-m2-p3-bias", 2, 3, torch.float32, True),
-    ("matmul-m4-p4-aligned", 4, 4, None, True),
-    ("matmul-m4-p3-tail", 4, 3, torch.float32, False),
-]
+_MULTI_PROJECTION_CONFIGS = (
+    (1, 4, None, True),
+    (2, 3, torch.float32, True),
+    (4, 3, torch.float32, False),
+    (4, 4, None, True),
+)
 
 
 @pytest.mark.parametrize(
     ("architecture", "rows", "num_projs", "bias_dtype", "aligned_nk"),
-    [
-        *[
-            pytest.param(arch, rows, num_projs, bias_dtype, aligned_nk, id=f"sm{arch}-{label}")
-            for arch in (80, 89, 120)
-            for label, rows, num_projs, bias_dtype, aligned_nk in _MULTI_PROJECTION_CONFIGS
+    arch_covering_params(
+        _MULTI_PROJECTION_CONFIGS,
+        primary=120,
+        split=(89, 80),
+        canaries=[
+            (86, _MULTI_PROJECTION_CONFIGS[1]),
+            (86, _MULTI_PROJECTION_CONFIGS[2]),
+            (121, _MULTI_PROJECTION_CONFIGS[1]),
+            (121, _MULTI_PROJECTION_CONFIGS[2]),
         ],
-        pytest.param(86, 2, 3, torch.float32, True, id="sm86-canary-gemv-m2-p3-bias"),
-        pytest.param(86, 4, 3, torch.float32, False, id="sm86-canary-matmul-m4-p3-tail"),
-        pytest.param(121, 2, 3, torch.float32, True, id="sm121-canary-gemv-m2-p3-bias"),
-        pytest.param(121, 4, 3, torch.float32, False, id="sm121-canary-matmul-m4-p3-tail"),
-    ],
+        id_fn=lambda arch, c: (
+            f"sm{arch}-{'gemv' if c[0] <= 2 else 'matmul'}-m{c[0]}-p{c[1]}"
+            f"{'-bias' if c[2] else ''}{'' if c[3] else '-tail'}"
+        ),
+    ),
 )
 def test_nvidia_multi_projection_compiles_without_spills(
     architecture: int,
@@ -1397,15 +1360,7 @@ def test_nvidia_multi_projection_compiles_without_spills(
         assert "mma.sync" in ptx
 
 
-@pytest.mark.parametrize(
-    ("architecture", "output"),
-    [
-        (80, "*fp16"),
-        (89, "*bf16"),
-        (120, "*fp16"),
-        pytest.param(86, "*bf16", id="sm86-canary"),
-    ],
-)
+@pytest.mark.parametrize(("architecture", "output"), _ASYNC_COPY_ARCH_OUTPUT_CASES)
 def test_async_copy_wide_128x128_swiglu_compiles_without_spills(architecture, output):
     _assert_async_copy_swiglu_zero_spills(
         architecture,
@@ -1425,22 +1380,29 @@ def test_async_copy_wide_128x128_swiglu_compiles_without_spills(architecture, ou
     )
 
 
+_ASYNC_COPY_RESIDUAL_CASES = (
+    (128, 128, 3, 8, False),
+    (128, 128, 3, 8, True),
+    (128, 256, 4, 16, False),
+    (128, 256, 4, 16, True),
+    (256, 128, 4, 8, False),
+    (256, 128, 4, 8, True),
+)
+
+
 @pytest.mark.parametrize(
     ("architecture", "block_m", "block_n", "stages", "group_m", "reusable"),
-    [
-        # Full schedule x reusable matrix on primary sm89, covering all 3 schedules and
-        # both reusable modes on primary sm80, plus worst-case sm86 smoke canary.
-        pytest.param(89, 128, 128, 3, 8, False, id="sm89-128x128-gated"),
-        pytest.param(89, 128, 128, 3, 8, True, id="sm89-128x128-two-update"),
-        pytest.param(89, 128, 256, 4, 16, False, id="sm89-128x256-gated"),
-        pytest.param(89, 128, 256, 4, 16, True, id="sm89-128x256-two-update"),
-        pytest.param(89, 256, 128, 4, 8, False, id="sm89-256x128-gated"),
-        pytest.param(89, 256, 128, 4, 8, True, id="sm89-256x128-two-update"),
-        pytest.param(80, 128, 128, 3, 8, False, id="sm80-128x128-gated"),
-        pytest.param(80, 128, 256, 4, 16, True, id="sm80-128x256-two-update"),
-        pytest.param(80, 256, 128, 4, 8, True, id="sm80-256x128-two-update"),
-        pytest.param(86, 128, 256, 4, 16, True, id="sm86-canary-128x256-two-update"),
-    ],
+    arch_covering_params(
+        _ASYNC_COPY_RESIDUAL_CASES,
+        primary=89,
+        canaries=[
+            (80, _ASYNC_COPY_RESIDUAL_CASES[0]),
+            (80, _ASYNC_COPY_RESIDUAL_CASES[3]),
+            (80, _ASYNC_COPY_RESIDUAL_CASES[5]),
+            (86, _ASYNC_COPY_RESIDUAL_CASES[3]),
+        ],
+        id_fn=lambda arch, c: f"sm{arch}-{c[0]}x{c[1]}-{'two-update' if c[4] else 'gated'}",
+    ),
 )
 def test_async_copy_residual_compiles_without_spills(
     architecture, block_m, block_n, stages, group_m, reusable
@@ -1498,15 +1460,12 @@ def test_async_copy_residual_compiles_without_spills(
 
 @pytest.mark.parametrize(
     ("architecture", "paired", "k_masked"),
-    [
-        *[
-            (arch, paired, km)
-            for arch in (80, 89)
-            for paired in (False, True)
-            for km in (False, True)
-        ],
-        pytest.param(86, False, True, id="sm86-canary-single-and-multi-masked"),
-    ],
+    arch_covering_params(
+        [(p, km) for p in (False, True) for km in (False, True)],
+        primary=89,
+        split=(80,),
+        canaries=[(86, (False, True))],
+    ),
 )
 def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_masked):
     target = GPUTarget("cuda", architecture, 32)
@@ -1599,42 +1558,35 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
         assert m_spills == 0
 
 
-_WARP32_ROTATE_QUANTIZE_CONFIGS = [
-    ("plain-k256-gs16-bf16", 256, 1, 16, "*bf16", None),
-    ("plain-k512-gs64-fp16", 512, 1, 64, "*fp16", None),
-    ("plain-k2048-gs256-bf16", 2048, 1, 256, "*bf16", None),
-    ("plain-k2048-gs256-fp32", 2048, 1, 256, "*fp32", None),
-    ("swiglu-k4096-bf16", 4096, 1, 256, "*bf16", "swiglu"),
-    ("gelu-3x2048-bf16", 2048, 3, 256, "*bf16", "gelu_tanh"),
-    ("plain-2x4096-bf16", 4096, 2, 256, "*bf16", None),
-    ("swiglu-3x4096-bf16", 4096, 3, 256, "*bf16", "swiglu"),
-    ("swiglu-4x4096-bf16", 4096, 4, 256, "*bf16", "swiglu"),
-    ("swiglu-8x4096-bf16", 4096, 8, 256, "*bf16", "swiglu"),
-]
+_WARP32_ROTATE_QUANTIZE_CONFIGS = (
+    (256, 1, 16, "*bf16", None),
+    (512, 1, 64, "*fp16", None),
+    (2048, 1, 256, "*bf16", None),
+    (2048, 1, 256, "*fp32", None),
+    (4096, 1, 256, "*bf16", "swiglu"),
+    (2048, 3, 256, "*bf16", "gelu_tanh"),
+    (4096, 2, 256, "*bf16", None),
+    (4096, 3, 256, "*bf16", "swiglu"),
+    (4096, 4, 256, "*bf16", "swiglu"),
+    (4096, 8, 256, "*bf16", "swiglu"),
+)
 
 
 @pytest.mark.parametrize(
     ("architecture", "chunk_size", "num_chunks", "group_size", "dtype", "activation"),
-    [
-        # Full 10-config matrix on sm120 (pdl=True), complementary covering split across
-        # primary sm89/sm80 (pdl=False, worst-case 8x4096 on both), plus sm86/sm121 canaries.
-        *[
-            pytest.param(120, cs, nc, gs, dt, act, id=f"sm120-{label}")
-            for label, cs, nc, gs, dt, act in _WARP32_ROTATE_QUANTIZE_CONFIGS
+    arch_covering_params(
+        _WARP32_ROTATE_QUANTIZE_CONFIGS,
+        primary=120,
+        split=(89, 80),
+        both=(-1,),
+        canaries=[
+            (86, _WARP32_ROTATE_QUANTIZE_CONFIGS[-1]),
+            (121, _WARP32_ROTATE_QUANTIZE_CONFIGS[-1]),
         ],
-        *[
-            pytest.param(89, cs, nc, gs, dt, act, id=f"sm89-{label}")
-            for idx, (label, cs, nc, gs, dt, act) in enumerate(_WARP32_ROTATE_QUANTIZE_CONFIGS)
-            if idx in (0, 1, 3, 5, 6, 9)
-        ],
-        *[
-            pytest.param(80, cs, nc, gs, dt, act, id=f"sm80-{label}")
-            for idx, (label, cs, nc, gs, dt, act) in enumerate(_WARP32_ROTATE_QUANTIZE_CONFIGS)
-            if idx in (2, 4, 7, 8, 9)
-        ],
-        pytest.param(86, 4096, 8, 256, "*bf16", "swiglu", id="sm86-canary-swiglu-8x4096-bf16"),
-        pytest.param(121, 4096, 8, 256, "*bf16", "swiglu", id="sm121-canary-swiglu-8x4096-bf16"),
-    ],
+        id_fn=lambda arch, c: (
+            f"sm{arch}-{c[4] or 'plain'}-{c[1]}x{c[0]}-gs{c[2]}-{c[3].lstrip('*')}"
+        ),
+    ),
 )
 def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
     architecture: int,
@@ -1685,9 +1637,8 @@ def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
     assert spills == 0
 
 
-_WARP32_FUSED_NORM_CONFIGS = [
+_WARP32_FUSED_NORM_CASES = (
     (
-        "res-norm-nout-k2048-bf16",
         1,
         2048,
         256,
@@ -1700,7 +1651,6 @@ _WARP32_FUSED_NORM_CONFIGS = [
         },
     ),
     (
-        "res-norm-offset-k4096-fp16",
         1,
         4096,
         256,
@@ -1713,7 +1663,6 @@ _WARP32_FUSED_NORM_CONFIGS = [
         },
     ),
     (
-        "grp32x128-silu-k4096-bf16",
         32,
         128,
         256,
@@ -1727,7 +1676,6 @@ _WARP32_FUSED_NORM_CONFIGS = [
         },
     ),
     (
-        "input-gate-bcast128-static-k4096",
         1,
         4096,
         256,
@@ -1741,7 +1689,6 @@ _WARP32_FUSED_NORM_CONFIGS = [
         },
     ),
     (
-        "two-pass-wide-k-bf16",
         1,
         2048,
         256,
@@ -1753,39 +1700,24 @@ _WARP32_FUSED_NORM_CONFIGS = [
             "single_pass": False,
         },
     ),
-]
+)
 
 
 @pytest.mark.parametrize(
     ("architecture", "block_g", "block_k", "group_size", "dtype", "flags"),
-    [
-        # Full 5-config matrix on sm120 (pdl=True), complementary covering split across
-        # primary sm89/sm80 (pdl=False, two-pass wide-K on both), plus sm86/sm121 canaries.
-        *[
-            pytest.param(120, bg, bk, gs, dt, fl, id=f"sm120-{label}")
-            for label, bg, bk, gs, dt, fl in _WARP32_FUSED_NORM_CONFIGS
+    arch_covering_params(
+        _WARP32_FUSED_NORM_CASES,
+        primary=120,
+        split=(89, 80),
+        both=(-1,),
+        canaries=[
+            (86, _WARP32_FUSED_NORM_CASES[2]),
+            (121, _WARP32_FUSED_NORM_CASES[2]),
         ],
-        *[
-            pytest.param(89, bg, bk, gs, dt, fl, id=f"sm89-{label}")
-            for idx, (label, bg, bk, gs, dt, fl) in enumerate(_WARP32_FUSED_NORM_CONFIGS)
-            if idx in (0, 2, 4)
-        ],
-        *[
-            pytest.param(80, bg, bk, gs, dt, fl, id=f"sm80-{label}")
-            for idx, (label, bg, bk, gs, dt, fl) in enumerate(_WARP32_FUSED_NORM_CONFIGS)
-            if idx in (1, 3, 4)
-        ],
-        pytest.param(
-            86,
-            *_WARP32_FUSED_NORM_CONFIGS[2][1:],
-            id="sm86-canary-grp32x128-silu-k4096-bf16",
+        id_fn=lambda a, c: (
+            f"sm{a}-g{c[0]}-k{c[1]}-{c[3][1:]}{'' if c[4].get('single_pass', True) else '-2pass'}"
         ),
-        pytest.param(
-            121,
-            *_WARP32_FUSED_NORM_CONFIGS[2][1:],
-            id="sm121-canary-grp32x128-silu-k4096-bf16",
-        ),
-    ],
+    ),
 )
 def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_smem(
     architecture: int,

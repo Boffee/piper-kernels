@@ -9,6 +9,7 @@ import pytest
 import torch
 import triton
 from _accelerators import rocm_fences_only_lds
+from _compile_matrix import arch_covering_params
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -28,11 +29,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is
 
 @pytest.mark.parametrize(
     ("architecture", "aligned_nk"),
-    [
-        pytest.param("gfx1201", False, id="gfx1201-unaligned"),
-        pytest.param("gfx1201", True, id="gfx1201-aligned"),
-        pytest.param("gfx1200", False, id="gfx1200-canary-unaligned"),
-    ],
+    arch_covering_params(((False,), (True,)), primary="gfx1201", canaries=[("gfx1200", (False,))]),
 )
 def test_amd_paired_projection_compiles_to_matrix_instructions(architecture, aligned_nk):
     target = AcceleratorTarget("hip", architecture)
@@ -276,26 +273,30 @@ def test_amd_activated_preparation_policy_matches_across_rdna4():
 
 
 # Full distinct (chunks, dtype, activation) matrix on primary gfx1201 (9216 and 12288 share
-# chunks=(3, 4096)), representative static-scale cases across all activation families, plus
-# explicit gfx1200 smoke canaries for dynamic and static paths.
+# chunks=(3, 4096)), representative static-scale cases, plus gfx1200 dynamic/static canaries.
 @pytest.mark.parametrize(
     ("architecture", "width", "dtype", "activation", "static"),
-    [
-        ("gfx1201", 5376, "*bf16", "swiglu", False),
-        ("gfx1201", 5376, "*bf16", "swiglu", True),
-        ("gfx1201", 8192, "*bf16", "swiglu", False),
-        ("gfx1201", 9216, "*bf16", "swiglu", False),
-        ("gfx1201", 14336, "*bf16", "swiglu", False),
-        ("gfx1201", 11008, "*bf16", "swiglu_param", False),
-        ("gfx1201", 11008, "*bf16", "swiglu_param", True),
-        ("gfx1201", 16384, "*fp16", "gelu_tanh", False),
-        ("gfx1201", 16384, "*fp16", "gelu_tanh", True),
-        ("gfx1201", 16384, "*bf16", "gelu_tanh", False),
-        ("gfx1201", 32768, "*bf16", "swiglu", False),
-        ("gfx1201", 32768, "*bf16", "swiglu", True),
-        pytest.param("gfx1200", 32768, "*bf16", "swiglu", False, id="gfx1200-canary-swiglu-dyn"),
-        pytest.param("gfx1200", 16384, "*bf16", "gelu_tanh", True, id="gfx1200-canary-gelu-static"),
-    ],
+    arch_covering_params(
+        (
+            (5376, "*bf16", "swiglu", False),
+            (5376, "*bf16", "swiglu", True),
+            (8192, "*bf16", "swiglu", False),
+            (9216, "*bf16", "swiglu", False),
+            (14336, "*bf16", "swiglu", False),
+            (11008, "*bf16", "swiglu_param", False),
+            (11008, "*bf16", "swiglu_param", True),
+            (16384, "*fp16", "gelu_tanh", False),
+            (16384, "*fp16", "gelu_tanh", True),
+            (16384, "*bf16", "gelu_tanh", False),
+            (32768, "*bf16", "swiglu", False),
+            (32768, "*bf16", "swiglu", True),
+        ),
+        primary="gfx1201",
+        canaries=[
+            ("gfx1200", (32768, "*bf16", "swiglu", False)),
+            ("gfx1200", (16384, "*bf16", "gelu_tanh", True)),
+        ],
+    ),
 )
 def test_amd_activated_preparation_compiles(architecture, width, dtype, activation, static):
     plan = amd_backend.select_execution_plan(
@@ -359,20 +360,21 @@ def test_amd_activated_preparation_compiles(architecture, width, dtype, activati
         assert "tt.reduce" not in compiled.asm["ttir"]
 
 
-# Full matrix on primary gfx1201; gfx1200 smoke canary lives in
-# test_amd_wide_k_preparation_up_first_and_gfx1200_smoke_compile.
 @pytest.mark.parametrize(
-    ("dtype", "activation"),
-    [
-        ("*bf16", None),
-        ("*bf16", "swiglu"),
-        ("*fp16", "gelu_tanh"),
-    ],
+    ("architecture", "dtype", "activation", "static"),
+    arch_covering_params(
+        [
+            (dt, act, st)
+            for dt, act in (("*bf16", None), ("*bf16", "swiglu"), ("*fp16", "gelu_tanh"))
+            for st in (False, True)
+        ],
+        primary="gfx1201",
+        canaries=[("gfx1200", ("*bf16", "swiglu", False))],
+    ),
 )
-@pytest.mark.parametrize("static", [False, True])
-def test_amd_split_k_preparation_compiles_without_spills(dtype, activation, static):
+def test_amd_split_k_preparation_compiles_without_spills(architecture, dtype, activation, static):
     _assert_amd_split_k_compiles_without_spills(
-        "gfx1201", dtype=dtype, activation=activation, up_first=False, static=static
+        architecture, dtype=dtype, activation=activation, up_first=False, static=static
     )
 
 
@@ -460,19 +462,17 @@ def test_amd_split_k_quantize_rows_compiles_without_spills(architecture):
     assert ".private_segment_fixed_size: 0" in compiled.asm["amdgcn"]
 
 
-# Full matrix on primary gfx1201; gfx1200 smoke canary lives in
-# test_amd_wide_k_preparation_up_first_and_gfx1200_smoke_compile.
 @pytest.mark.parametrize(
-    ("dtype", "activation"),
-    [
-        ("*bf16", None),
-        ("*bf16", "swiglu"),
-        ("*fp16", "gelu_tanh"),
-    ],
+    ("architecture", "dtype", "activation"),
+    arch_covering_params(
+        (("*bf16", None), ("*bf16", "swiglu"), ("*fp16", "gelu_tanh")),
+        primary="gfx1201",
+        canaries=[("gfx1200", ("*bf16", "swiglu"))],
+    ),
 )
-def test_amd_streaming_rows_preparation_compiles_without_spills(dtype, activation):
+def test_amd_streaming_rows_preparation_compiles_without_spills(architecture, dtype, activation):
     _assert_amd_streaming_rows_compiles_without_spills(
-        "gfx1201", dtype=dtype, activation=activation, up_first=False
+        architecture, dtype=dtype, activation=activation, up_first=False
     )
 
 
@@ -522,39 +522,22 @@ def _assert_amd_streaming_rows_compiles_without_spills(
 
 
 @pytest.mark.parametrize(
-    ("kind", "architecture", "up_first", "static", "is_clamped", "has_affine"),
+    ("kind", "up_first", "static", "is_clamped", "has_affine"),
     [
-        pytest.param("split_k", "gfx1201", True, False, False, False, id="gfx1201-splitk-upfirst"),
-        pytest.param(
-            "streaming", "gfx1201", True, False, False, False, id="gfx1201-streaming-upfirst"
-        ),
-        pytest.param(
-            "split_k", "gfx1201", True, False, True, True, id="gfx1201-splitk-upfirst-param"
-        ),
-        pytest.param(
-            "split_k", "gfx1201", False, True, True, True, id="gfx1201-splitk-static-param"
-        ),
-        pytest.param(
-            "streaming", "gfx1201", False, False, True, True, id="gfx1201-streaming-param"
-        ),
-        pytest.param("split_k", "gfx1200", False, False, False, False, id="gfx1200-canary-splitk"),
-        pytest.param(
-            "streaming", "gfx1200", False, False, False, False, id="gfx1200-canary-streaming"
-        ),
+        ("split_k", True, False, False, False),
+        ("streaming", True, False, False, False),
+        ("split_k", True, False, True, True),
+        ("split_k", False, True, True, True),
+        ("streaming", False, False, True, True),
     ],
 )
-def test_amd_wide_k_preparation_up_first_and_gfx1200_smoke_compile(
-    kind: str,
-    architecture: str,
-    up_first: bool,
-    static: bool,
-    is_clamped: bool,
-    has_affine: bool,
+def test_amd_wide_k_preparation_up_first_and_param_swiglu_compile(
+    kind: str, up_first: bool, static: bool, is_clamped: bool, has_affine: bool
 ):
-    """Cover up_first=True, parameterized SwiGLU, and gfx1200 smoke without Cartesian matrices."""
+    """Cover up_first=True and parameterized SwiGLU without Cartesian matrices."""
     if kind == "split_k":
         _assert_amd_split_k_compiles_without_spills(
-            architecture,
+            "gfx1201",
             dtype="*bf16",
             activation="swiglu",
             up_first=up_first,
@@ -564,7 +547,7 @@ def test_amd_wide_k_preparation_up_first_and_gfx1200_smoke_compile(
         )
     else:
         _assert_amd_streaming_rows_compiles_without_spills(
-            architecture,
+            "gfx1201",
             dtype="*bf16",
             activation="swiglu",
             up_first=up_first,
@@ -576,18 +559,13 @@ def test_amd_wide_k_preparation_up_first_and_gfx1200_smoke_compile(
 @pytest.mark.parametrize(
     ("output_type", "fuse_swiglu", "full_rows", "has_bias", "is_clamped", "has_affine"),
     [
-        ("*bf16", False, False, False, False, False),
-        ("*bf16", False, False, True, False, False),
-        ("*bf16", False, True, False, False, False),
-        ("*bf16", False, True, True, False, False),
-        ("*bf16", True, False, False, False, False),
-        ("*bf16", True, True, True, False, False),
-        ("*fp16", True, False, True, False, False),
-        ("*fp16", True, True, False, False, False),
-        ("*bf16", True, False, False, True, True),
-        ("*bf16", True, True, True, True, True),
-        ("*fp16", True, False, True, True, True),
-        ("*fp16", True, True, False, True, True),
+        *(("*bf16", False, fr, hb, False, False) for fr in (False, True) for hb in (False, True)),
+        *(
+            ("*bf16" if fr == hb else "*fp16", True, fr, hb, param, param)
+            for param in (False, True)
+            for fr in (False, True)
+            for hb in (False, True)
+        ),
     ],
 )
 def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
@@ -929,16 +907,22 @@ def test_amd_non_splitk_workloads_skip_splitk_compilation(
     )
 
 
+_AMD_MULTI_PROJ_CASES = (
+    (1, 4, None, True),
+    (2, 3, torch.float32, True),
+    (4, 4, None, True),
+    (4, 3, torch.float32, False),
+)
+
+
 @pytest.mark.parametrize(
     ("architecture", "rows", "num_projs", "bias_dtype", "aligned_nk"),
-    [
-        pytest.param("gfx1201", 1, 4, None, True, id="gfx1201-gemv-m1-p4"),
-        pytest.param("gfx1201", 2, 3, torch.float32, True, id="gfx1201-gemv-m2-p3-bias"),
-        pytest.param("gfx1201", 4, 4, None, True, id="gfx1201-matmul-m4-p4-aligned"),
-        pytest.param("gfx1201", 4, 3, torch.float32, False, id="gfx1201-matmul-m4-p3-tail"),
-        pytest.param("gfx1200", 2, 3, torch.float32, True, id="gfx1200-canary-gemv-m2-p3-bias"),
-        pytest.param("gfx1200", 4, 3, torch.float32, False, id="gfx1200-canary-matmul-m4-p3-tail"),
-    ],
+    arch_covering_params(
+        _AMD_MULTI_PROJ_CASES,
+        primary="gfx1201",
+        canaries=[("gfx1200", _AMD_MULTI_PROJ_CASES[1]), ("gfx1200", _AMD_MULTI_PROJ_CASES[3])],
+        id_fn=lambda a, c: f"{a}-{'gemv' if c[0] <= 2 else 'matmul'}-m{c[0]}-p{c[1]}",
+    ),
 )
 def test_amd_multi_projection_compiles_without_spills(
     architecture: str,
@@ -968,21 +952,26 @@ def test_amd_multi_projection_compiles_without_spills(
         assert "global_inv" not in amdgcn
 
 
+_AMD_WAVE32_ROTATE_QUANTIZE_CASES = (
+    (256, 1, 16, "*bf16", None),
+    (512, 1, 64, "*fp16", None),
+    (2048, 1, 256, "*bf16", None),
+    (4096, 1, 256, "*bf16", "swiglu"),
+    (2048, 3, 256, "*bf16", "gelu_tanh"),
+    (4096, 2, 256, "*bf16", None),
+    (4096, 4, 256, "*bf16", "swiglu"),
+    (4096, 8, 256, "*bf16", "swiglu"),
+)
+
+
 @pytest.mark.parametrize(
     ("architecture", "chunk_size", "num_chunks", "group_size", "dtype", "activation"),
-    [
-        pytest.param("gfx1201", 256, 1, 16, "*bf16", None, id="gfx1201-plain-k256-gs16-bf16"),
-        pytest.param("gfx1201", 512, 1, 64, "*fp16", None, id="gfx1201-plain-k512-gs64-fp16"),
-        pytest.param("gfx1201", 2048, 1, 256, "*bf16", None, id="gfx1201-plain-k2048-gs256-bf16"),
-        pytest.param("gfx1201", 4096, 1, 256, "*bf16", "swiglu", id="gfx1201-swiglu-k4096-bf16"),
-        pytest.param("gfx1201", 2048, 3, 256, "*bf16", "gelu_tanh", id="gfx1201-gelu-3x2048-bf16"),
-        pytest.param("gfx1201", 4096, 2, 256, "*bf16", None, id="gfx1201-plain-2x4096-bf16"),
-        pytest.param("gfx1201", 4096, 4, 256, "*bf16", "swiglu", id="gfx1201-swiglu-4x4096-bf16"),
-        pytest.param("gfx1201", 4096, 8, 256, "*bf16", "swiglu", id="gfx1201-swiglu-8x4096-bf16"),
-        pytest.param(
-            "gfx1200", 4096, 8, 256, "*bf16", "swiglu", id="gfx1200-canary-swiglu-8x4096-bf16"
-        ),
-    ],
+    arch_covering_params(
+        _AMD_WAVE32_ROTATE_QUANTIZE_CASES,
+        primary="gfx1201",
+        canaries=[("gfx1200", _AMD_WAVE32_ROTATE_QUANTIZE_CASES[-1])],
+        id_fn=lambda a, c: f"{a}-{c[4] or 'plain'}-{c[1]}x{c[0]}-gs{c[2]}-{c[3][1:]}",
+    ),
 )
 def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
     architecture: str,
@@ -1039,9 +1028,8 @@ def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
         assert "global_inv" not in amdgcn
 
 
-_AMD_WAVE32_FUSED_NORM_CONFIGS = [
+_AMD_WAVE32_FUSED_NORM_CASES = (
     (
-        "res-norm-nout-k2048-bf16",
         1,
         2048,
         256,
@@ -1054,7 +1042,6 @@ _AMD_WAVE32_FUSED_NORM_CONFIGS = [
         },
     ),
     (
-        "res-norm-offset-k4096-fp16",
         1,
         4096,
         256,
@@ -1067,7 +1054,6 @@ _AMD_WAVE32_FUSED_NORM_CONFIGS = [
         },
     ),
     (
-        "grp32x128-silu-k4096-bf16",
         32,
         128,
         256,
@@ -1081,7 +1067,6 @@ _AMD_WAVE32_FUSED_NORM_CONFIGS = [
         },
     ),
     (
-        "input-gate-bcast128-static-k4096",
         1,
         4096,
         256,
@@ -1095,7 +1080,6 @@ _AMD_WAVE32_FUSED_NORM_CONFIGS = [
         },
     ),
     (
-        "two-pass-wide-k-bf16",
         1,
         2048,
         256,
@@ -1107,22 +1091,19 @@ _AMD_WAVE32_FUSED_NORM_CONFIGS = [
             "single_pass": False,
         },
     ),
-]
+)
 
 
 @pytest.mark.parametrize(
     ("architecture", "block_g", "block_k", "group_size", "dtype", "flags"),
-    [
-        *[
-            pytest.param("gfx1201", bg, bk, gs, dt, fl, id=f"gfx1201-{label}")
-            for label, bg, bk, gs, dt, fl in _AMD_WAVE32_FUSED_NORM_CONFIGS
-        ],
-        pytest.param(
-            "gfx1200",
-            *_AMD_WAVE32_FUSED_NORM_CONFIGS[2][1:],
-            id="gfx1200-canary-grp32x128-silu-k4096-bf16",
+    arch_covering_params(
+        _AMD_WAVE32_FUSED_NORM_CASES,
+        primary="gfx1201",
+        canaries=[("gfx1200", _AMD_WAVE32_FUSED_NORM_CASES[2])],
+        id_fn=lambda a, c: (
+            f"{a}-g{c[0]}-k{c[1]}-{c[3][1:]}{'' if c[4].get('single_pass', True) else '-2pass'}"
         ),
-    ],
+    ),
 )
 def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
     architecture: str,

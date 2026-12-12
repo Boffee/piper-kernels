@@ -6,6 +6,7 @@ import sys
 import pytest
 import triton
 from _accelerators import rocm_fences_only_lds
+from _compile_matrix import dedupe_by_key, select_covering_cases
 from _nvidia_resources import compile_with_spill_stores
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
@@ -226,103 +227,60 @@ def _compile_conv3d(
 
 
 _ROCM_LINUX = pytest.mark.skipif(sys.platform != "linux", reason="ROCm requires Linux")
+_CONV3D_CHANNELS = (64, 128, 256, 512, 1024, 4096)
+_CONV3D_TARGETS = (
+    GPUTarget("cuda", 120, 32),
+    GPUTarget("cuda", 89, 32),
+    GPUTarget("hip", "gfx1201", 32),
+)
 
-# Covering matrix across all distinct (schedule, causal, accumulator_seed != 0,
-# ch < block_k vs ch >= block_k) combinations per target (11 compiles instead of 36).
-# Every channel count in [64, 128, 256, 512, 1024, 4096] appears, and the pure-Python
-# guard test below verifies that no other distinct schedule/seeding/block_k-tail combo
-# is selected.
+
+def _conv3d_matrix_key(item: tuple[int, int, GPUTarget]) -> tuple[object, ...]:
+    channels, rows, target = item
+    plan = _select_plan(
+        AcceleratorTarget.from_compiler_target(target),
+        contracts.Conv3dPlanInputs(channels, 128, rows, rows, 17, True, False),
+    )
+    return (
+        target.backend,
+        str(target.arch),
+        rows,
+        plan.convolution,
+        plan.accumulator_seed != 0,
+        channels < plan.convolution.block_k,
+    )
+
+
+# Covering matrix across all distinct (target, rows, schedule, seeded, ch < block_k)
+# combinations in the 36-case grid, rotating across all 6 channel widths via prefer_new.
+_CONV3D_MATRIX_RAW = select_covering_cases(
+    [
+        (ch, rows, target)
+        for target in _CONV3D_TARGETS
+        for rows in (64, 16384)
+        for ch in _CONV3D_CHANNELS
+    ],
+    _conv3d_matrix_key,
+    prefer_new=lambda item: item[0],
+)
 _CONV3D_MATRIX_CASES = [
-    pytest.param(64, 64, GPUTarget("cuda", 120, 32), id="sm120-c64-valid"),
-    pytest.param(128, 64, GPUTarget("cuda", 120, 32), id="sm120-c128-valid"),
-    pytest.param(4096, 16384, GPUTarget("cuda", 120, 32), id="sm120-c4096-causal"),
-    pytest.param(64, 64, GPUTarget("cuda", 89, 32), id="sm89-c64-valid"),
-    pytest.param(512, 64, GPUTarget("cuda", 89, 32), id="sm89-c512-valid"),
-    pytest.param(64, 16384, GPUTarget("cuda", 89, 32), id="sm89-c64-causal"),
-    pytest.param(1024, 16384, GPUTarget("cuda", 89, 32), id="sm89-c1024-causal"),
     pytest.param(
-        64, 64, GPUTarget("hip", "gfx1201", 32), marks=_ROCM_LINUX, id="gfx1201-c64-valid"
-    ),
-    pytest.param(
-        256, 64, GPUTarget("hip", "gfx1201", 32), marks=_ROCM_LINUX, id="gfx1201-c256-valid"
-    ),
-    pytest.param(
-        128, 16384, GPUTarget("hip", "gfx1201", 32), marks=_ROCM_LINUX, id="gfx1201-c128-causal"
-    ),
-    pytest.param(
-        4096,
-        16384,
-        GPUTarget("hip", "gfx1201", 32),
-        marks=_ROCM_LINUX,
-        id="gfx1201-c4096-causal-seeded",
-    ),
+        ch,
+        rows,
+        target,
+        marks=_ROCM_LINUX if target.backend == "hip" else (),
+        id=(
+            f"{target.arch if target.backend == 'hip' else f'sm{target.arch}'}"
+            f"-c{ch}-{'causal' if rows == 16384 else 'valid'}"
+        ),
+    )
+    for ch, rows, target in _CONV3D_MATRIX_RAW
 ]
 
 
-def test_convolution_compile_matrix_covers_all_selected_schedules() -> None:
-    """Guard that the covering compile matrix exercises every distinct plan and ch<block_k path."""
-    targets = [
-        GPUTarget("cuda", 120, 32),
-        GPUTarget("cuda", 89, 32),
-        GPUTarget("hip", "gfx1201", 32),
-    ]
-    covered: set[tuple[str, str, int, contracts.ConvolutionPlan, bool, bool]] = set()
-    for param in _CONV3D_MATRIX_CASES:
-        channels, rows, target = param.values
-        assert isinstance(channels, int)
-        assert isinstance(rows, int)
-        assert isinstance(target, GPUTarget)
-        if target.backend == "hip" and sys.platform != "linux":
-            continue
-        plan = _select_plan(
-            AcceleratorTarget.from_compiler_target(target),
-            contracts.Conv3dPlanInputs(
-                channels=channels,
-                outputs=128,
-                input_rows=rows,
-                output_rows=rows,
-                output_height=17,
-                weight_aligned=True,
-                group_norm=False,
-            ),
-        )
-        covered.add(
-            (
-                target.backend,
-                str(target.arch),
-                rows,
-                plan.convolution,
-                plan.accumulator_seed != 0,
-                channels < plan.convolution.block_k,
-            )
-        )
-
-    for target in targets:
-        if target.backend == "hip" and sys.platform != "linux":
-            continue
-        for rows in (64, 16384):
-            for channels in (64, 128, 256, 512, 1024, 4096):
-                plan = _select_plan(
-                    AcceleratorTarget.from_compiler_target(target),
-                    contracts.Conv3dPlanInputs(
-                        channels=channels,
-                        outputs=128,
-                        input_rows=rows,
-                        output_rows=rows,
-                        output_height=17,
-                        weight_aligned=True,
-                        group_norm=False,
-                    ),
-                )
-                key = (
-                    target.backend,
-                    str(target.arch),
-                    rows,
-                    plan.convolution,
-                    plan.accumulator_seed != 0,
-                    channels < plan.convolution.block_k,
-                )
-                assert key in covered, f"missing compile coverage for {key} (channels={channels})"
+def test_convolution_compile_matrix_covers_all_channels() -> None:
+    """Guard that the covering schedule matrix exercises every channel width."""
+    assert {ch for ch, _, _ in _CONV3D_MATRIX_RAW} == set(_CONV3D_CHANNELS)
 
 
 @pytest.mark.parametrize(("channels", "rows", "target"), _CONV3D_MATRIX_CASES)
@@ -379,29 +337,30 @@ def test_sm120_contiguous_residual_avoids_uncoalesced_spills():
     assert spill_stores <= 4096
 
 
-_SM120_PRODUCTION_PREP_CASES = [
-    pytest.param(
-        channels,
+def _prep_rule_params(items):
+    return [
+        pytest.param(
+            ch,
+            fused,
+            cfg,
+            id=f"c{ch}-{'fused' if fused else 'plain'}-m{cfg.block_m}-w{cfg.num_warps}",
+        )
+        for ch, fused, cfg in dedupe_by_key(items, lambda item: item)
+    ]
+
+
+_SM120_PRODUCTION_PREP_CASES = _prep_rule_params(
+    (
+        ch,
         fused,
-        cfg,
-        id=f"c{channels}-{'fused' if fused else 'plain'}-m{cfg.block_m}-w{cfg.num_warps}",
+        nv_tuning.match_preparation_config(
+            nv_tuning.ARCH_TUNINGS["sm120"], channels=ch, rows=rows, group_norm=fused
+        ),
     )
-    for channels, fused, cfg in sorted(
-        {
-            (
-                channels,
-                fused,
-                nv_tuning.match_preparation_config(
-                    nv_tuning.ARCH_TUNINGS["sm120"], channels=channels, rows=rows, group_norm=fused
-                ),
-            )
-            for channels in nv_tuning.CONV3D_CHANNELS_VALUES
-            for rows in (512, 5000, 100_000)
-            for fused in (False, True)
-        },
-        key=lambda item: (item[0], item[1], item[2].block_m, item[2].num_warps),
-    )
-]
+    for ch in nv_tuning.CONV3D_CHANNELS_VALUES
+    for fused in (False, True)
+    for rows in (512, 5000, 100_000)
+)
 
 
 @pytest.mark.parametrize(("channels", "fused", "cfg"), _SM120_PRODUCTION_PREP_CASES)
@@ -463,16 +422,13 @@ def test_sm120_production_convolution_rules_compile_invariants(
 
 
 _AMD_WIDE_SEEDED_PLAN = contracts.ConvolutionPlan(128, 256, 64, 8, 2)
-_AMD_DEFAULT_WIDE_CFG = amd_tuning.match_convolution_config(
-    amd_tuning.ARCH_TUNINGS["gfx1201"], rows=16384, outputs=256
-)
 _AMD_DEFAULT_MATCHES_WIDE = (
-    _AMD_DEFAULT_WIDE_CFG.block_m,
-    _AMD_DEFAULT_WIDE_CFG.block_n,
-    _AMD_DEFAULT_WIDE_CFG.block_k,
-    _AMD_DEFAULT_WIDE_CFG.num_warps,
-    _AMD_DEFAULT_WIDE_CFG.num_stages,
-) == (128, 256, 64, 8, 2)
+    _select_plan(
+        AcceleratorTarget("hip", "gfx1201"),
+        contracts.Conv3dPlanInputs(256, 256, 16384, 16384, 17, True, False),
+    ).convolution
+    == _AMD_WIDE_SEEDED_PLAN
+)
 
 _AMD_SEEDED_CONV_CASES = [
     pytest.param(256, False, False, _AMD_WIDE_SEEDED_PLAN, 768, True, id="wide"),
@@ -519,15 +475,7 @@ def test_amd_seeded_convolution_compile_invariants(
     ):
         default_plan = _select_plan(
             AcceleratorTarget.from_compiler_target(target),
-            contracts.Conv3dPlanInputs(
-                channels=256,
-                outputs=outputs,
-                input_rows=16384,
-                output_rows=16384,
-                output_height=17,
-                weight_aligned=True,
-                group_norm=False,
-            ),
+            contracts.Conv3dPlanInputs(256, outputs, 16384, 16384, 17, True, False),
         )
         assert default_plan == plan
     asm = compiled.asm["amdgcn"]
@@ -574,29 +522,12 @@ def test_amd_preparation_compiles_without_intermediate_rounding(channels, dtype,
     assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
 
 
-_AMD_PRODUCTION_PREP_CASES = [
-    pytest.param(
-        channels,
-        fused,
-        cfg,
-        id=f"c{channels}-{'fused' if fused else 'plain'}-m{cfg.block_m}-w{cfg.num_warps}",
-    )
-    for channels, fused, cfg in sorted(
-        {
-            (
-                channels,
-                fused,
-                amd_tuning.match_preparation_config(
-                    amd_tuning.ARCH_TUNINGS[arch_name], channels=channels
-                ),
-            )
-            for arch_name in ("gfx1200", "gfx1201")
-            for channels in (64, 128, 256, 512, 1024, 2048, 4096)
-            for fused in (False, True)
-        },
-        key=lambda item: (item[0], item[1], item[2].block_m, item[2].num_warps),
-    )
-]
+_AMD_PRODUCTION_PREP_CASES = _prep_rule_params(
+    (ch, fused, amd_tuning.match_preparation_config(amd_tuning.ARCH_TUNINGS[arch], channels=ch))
+    for ch in (64, 128, 256, 512, 1024, 2048, 4096)
+    for fused in (False, True)
+    for arch in ("gfx1200", "gfx1201")
+)
 
 
 @_ROCM_LINUX
@@ -632,21 +563,13 @@ _AMD_PRODUCTION_CONV_CASES = [
             f"{spatial[0]}x{spatial[1]}x{spatial[2]}"
         ),
     )
-    for use_seed, cfg in sorted(
-        {
-            (arch_tbl.convolution.use_int8_accumulator_seed, rule.cfg)
-            for arch_name in ("gfx1200", "gfx1201")
-            for arch_tbl in (amd_tuning.ARCH_TUNINGS[arch_name],)
-            for rule in arch_tbl.convolution.rules
-        },
-        key=lambda item: (
-            item[0],
-            item[1].block_m,
-            item[1].block_n,
-            item[1].block_k,
-            item[1].num_warps,
-            item[1].num_stages,
+    for use_seed, cfg in dedupe_by_key(
+        (
+            (amd_tuning.ARCH_TUNINGS[arch].convolution.use_int8_accumulator_seed, rule.cfg)
+            for arch in ("gfx1200", "gfx1201")
+            for rule in amd_tuning.ARCH_TUNINGS[arch].convolution.rules
         ),
+        lambda item: item,
     )
     for spatial in ((5, 68, 120), (7, 29, 44))
 ]

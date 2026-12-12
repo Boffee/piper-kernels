@@ -6,6 +6,7 @@ from types import ModuleType
 
 import pytest
 import triton
+from _compile_matrix import arch_covering_params
 from _nvidia_resources import compile_with_spill_stores
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
@@ -362,46 +363,23 @@ def test_encoder_triton_kernels_sm86_smoke_compile() -> None:
         assert spills == 0
 
 
-# Full (step_bits, has_warmup) matrix on primary sm120, covering matrix across primary
-# sm89/sm80 (every M_STEPS {4, 3, 2, 1} and both warmup modes on both), plus sm86 canary.
-_VITERBI_BUTTERFLY_CASES = [
-    *[
-        pytest.param(
-            GPUTarget("cuda", 120, 32),
-            step_bits,
-            has_warmup,
-            id=f"cuda-120-k{step_bits}-{'warmup' if has_warmup else 'direct'}",
-        )
-        for step_bits in (2, 3, 4, 5, 6, 7)
-        for has_warmup in (False, True)
-    ],
-    *[
-        pytest.param(
-            GPUTarget("cuda", 89, 32),
-            step_bits,
-            has_warmup,
-            id=f"cuda-89-k{step_bits}-{'warmup' if has_warmup else 'direct'}",
-        )
-        for step_bits, has_warmup in (
-            (2, True),
-            (3, False),
-            (4, True),
-            (5, False),
-            (6, True),
-            (7, False),
-        )
-    ],
-    *[
-        pytest.param(
-            GPUTarget("cuda", 80, 32),
-            step_bits,
-            has_warmup,
-            id=f"cuda-80-k{step_bits}-{'warmup' if has_warmup else 'direct'}",
-        )
-        for step_bits, has_warmup in ((2, False), (3, True), (4, False), (7, True))
-    ],
-    pytest.param(_NVIDIA_SM86_CANARY, 4, True, id="cuda-86-canary-k4-warmup"),
-]
+def _viterbi_covering_cases(step_bits_values: tuple[int, ...], canary_k: int) -> list[object]:
+    """Full (K, warmup) matrix on sm120, complementary split across sm89/sm80, plus sm86 canary."""
+    cases = [
+        (step_bits, has_warmup)
+        for step_bits in step_bits_values
+        for has_warmup in ((True, False) if step_bits % 2 == 0 else (False, True))
+    ]
+    return arch_covering_params(
+        cases,
+        primary=GPUTarget("cuda", 120, 32),
+        split=(GPUTarget("cuda", 89, 32), GPUTarget("cuda", 80, 32)),
+        canaries=[(_NVIDIA_SM86_CANARY, (canary_k, True))],
+        id_fn=lambda t, c: f"cuda-{t.arch}-k{c[0]}-{'warmup' if c[1] else 'direct'}",
+    )
+
+
+_VITERBI_BUTTERFLY_CASES = _viterbi_covering_cases((2, 3, 4, 5, 6, 7), canary_k=4)
 
 
 @pytest.mark.parametrize(("target", "step_bits", "has_warmup"), _VITERBI_BUTTERFLY_CASES)
@@ -451,39 +429,7 @@ def test_viterbi_butterfly_kernel_compiles_zero_spills(
     assert spills == 0
 
 
-# Full (step_bits, has_warmup) matrix on primary sm120, covering matrix across primary
-# sm89/sm80 (every K codegen branch: K=8 unchunked, K=9, K=10, K>=11), plus sm86 canary.
-_VITERBI_SMEM_CASES = [
-    *[
-        pytest.param(
-            GPUTarget("cuda", 120, 32),
-            step_bits,
-            has_warmup,
-            id=f"cuda-120-k{step_bits}-{'warmup' if has_warmup else 'direct'}",
-        )
-        for step_bits in (8, 9, 10, 11, 12)
-        for has_warmup in (False, True)
-    ],
-    *[
-        pytest.param(
-            GPUTarget("cuda", 89, 32),
-            step_bits,
-            has_warmup,
-            id=f"cuda-89-k{step_bits}-{'warmup' if has_warmup else 'direct'}",
-        )
-        for step_bits, has_warmup in ((8, False), (9, True), (10, False), (11, True), (12, False))
-    ],
-    *[
-        pytest.param(
-            GPUTarget("cuda", 80, 32),
-            step_bits,
-            has_warmup,
-            id=f"cuda-80-k{step_bits}-{'warmup' if has_warmup else 'direct'}",
-        )
-        for step_bits, has_warmup in ((8, True), (9, False), (10, True), (12, True))
-    ],
-    pytest.param(_NVIDIA_SM86_CANARY, 10, True, id="cuda-86-canary-k10-warmup"),
-]
+_VITERBI_SMEM_CASES = _viterbi_covering_cases((8, 9, 10, 11, 12), canary_k=10)
 
 
 @pytest.mark.parametrize(("target", "step_bits", "has_warmup"), _VITERBI_SMEM_CASES)
