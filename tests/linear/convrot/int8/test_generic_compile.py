@@ -12,35 +12,84 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 from piper_kernels.weights._convrot.triton import rotate_groups_kernel
 
+_HIP_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
+
+_PRIMITIVE_TARGETS = [
+    ("sm80", GPUTarget("cuda", 80, 32), ()),
+    ("sm120", GPUTarget("cuda", 120, 32), ()),
+    ("gfx1201", GPUTarget("hip", "gfx1201", 32), (_HIP_ONLY,)),
+]
 _TARGETS = [
-    GPUTarget("cuda", 80, 32),
-    GPUTarget("cuda", 120, 32),
+    pytest.param(target, marks=marks, id=label) for label, target, marks in _PRIMITIVE_TARGETS
+]
+
+_LORA_CONFIGS = [
+    (64, 320, 37, True, True),
+    (64, 320, 64, False, False),
+    (256, 256, 16, False, True),
+    (256, 768, 37, False, True),
+]
+
+# Covering matrix across primary targets (sm80, sm89, sm120, gfx1201) plus an explicit
+# sm121 smoke canary: every primary target compiles all 4 (group_size, width, rank,
+# write_maxima, stochastic) configs and all 3 dtypes; every (dtype, config) pair is
+# covered on CUDA alone (Windows + Linux); _supports_fused_addmm is asserted on all 5.
+_FUSED_LORA_MERGE_CASES = [
+    pytest.param(GPUTarget("cuda", 80, 32), "fp16", *_LORA_CONFIGS[0], id="sm80-fp16-gs64-maxima"),
+    pytest.param(GPUTarget("cuda", 80, 32), "bf16", *_LORA_CONFIGS[1], id="sm80-bf16-gs64-det"),
+    pytest.param(GPUTarget("cuda", 80, 32), "fp32", *_LORA_CONFIGS[2], id="sm80-fp32-gs256-single"),
+    pytest.param(GPUTarget("cuda", 80, 32), "bf16", *_LORA_CONFIGS[3], id="sm80-bf16-gs256-multi"),
+    pytest.param(GPUTarget("cuda", 89, 32), "bf16", *_LORA_CONFIGS[0], id="sm89-bf16-gs64-maxima"),
+    pytest.param(GPUTarget("cuda", 89, 32), "fp32", *_LORA_CONFIGS[1], id="sm89-fp32-gs64-det"),
+    pytest.param(GPUTarget("cuda", 89, 32), "fp16", *_LORA_CONFIGS[2], id="sm89-fp16-gs256-single"),
+    pytest.param(GPUTarget("cuda", 89, 32), "fp32", *_LORA_CONFIGS[3], id="sm89-fp32-gs256-multi"),
+    pytest.param(
+        GPUTarget("cuda", 120, 32), "fp32", *_LORA_CONFIGS[0], id="sm120-fp32-gs64-maxima"
+    ),
+    pytest.param(GPUTarget("cuda", 120, 32), "fp16", *_LORA_CONFIGS[1], id="sm120-fp16-gs64-det"),
+    pytest.param(
+        GPUTarget("cuda", 120, 32), "bf16", *_LORA_CONFIGS[2], id="sm120-bf16-gs256-single"
+    ),
+    pytest.param(
+        GPUTarget("cuda", 120, 32), "fp16", *_LORA_CONFIGS[3], id="sm120-fp16-gs256-multi"
+    ),
     pytest.param(
         GPUTarget("hip", "gfx1201", 32),
-        marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+        "bf16",
+        *_LORA_CONFIGS[0],
+        marks=_HIP_ONLY,
+        id="gfx1201-bf16-gs64-maxima",
+    ),
+    pytest.param(
+        GPUTarget("hip", "gfx1201", 32),
+        "fp16",
+        *_LORA_CONFIGS[1],
+        marks=_HIP_ONLY,
+        id="gfx1201-fp16-gs64-det",
+    ),
+    pytest.param(
+        GPUTarget("hip", "gfx1201", 32),
+        "fp32",
+        *_LORA_CONFIGS[2],
+        marks=_HIP_ONLY,
+        id="gfx1201-fp32-gs256-single",
+    ),
+    pytest.param(
+        GPUTarget("hip", "gfx1201", 32),
+        "fp16",
+        *_LORA_CONFIGS[3],
+        marks=_HIP_ONLY,
+        id="gfx1201-fp16-gs256-multi",
+    ),
+    pytest.param(
+        GPUTarget("cuda", 121, 32), "bf16", *_LORA_CONFIGS[0], id="sm121-canary-bf16-gs64-maxima"
     ),
 ]
 
 
 @pytest.mark.parametrize(
-    "target",
-    [
-        *[GPUTarget("cuda", architecture, 32) for architecture in (80, 89, 120, 121)],
-        pytest.param(
-            GPUTarget("hip", "gfx1201", 32),
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-        ),
-    ],
-)
-@pytest.mark.parametrize("dtype", ["fp16", "bf16", "fp32"])
-@pytest.mark.parametrize(
-    ("group_size", "width", "rank", "write_maxima", "stochastic"),
-    [
-        (64, 320, 37, True, True),
-        (64, 320, 64, False, False),
-        (256, 256, 16, False, True),
-        (256, 768, 37, False, True),
-    ],
+    ("target", "dtype", "group_size", "width", "rank", "write_maxima", "stochastic"),
+    _FUSED_LORA_MERGE_CASES,
 )
 def test_fused_lora_merge_compiles(
     target, dtype, group_size, width, rank, write_maxima, stochastic
@@ -93,11 +142,44 @@ def test_fused_lora_merge_compiles(
     assert compiled.metadata.shared <= 65536
 
 
-@pytest.mark.parametrize("target", _TARGETS)
-@pytest.mark.parametrize("dtype", ["fp16", "bf16", "fp32"])
-@pytest.mark.parametrize(
-    "operation", ["rotate", "quantize", "quantize_static", "update", "update_wide"]
-)
+# Covering matrix across 3 targets x 5 operations x 3 dtypes (20 compiles instead of 45):
+# all 15 (operation, dtype) pairs are compiled on CUDA alone (Windows + Linux), and
+# every (target, operation) and (target, dtype) pair is covered on sm80, sm120, and gfx1201.
+_PRIMITIVE_DTYPES = ("fp16", "bf16", "fp32")
+_PRIMITIVE_OPERATIONS = ("rotate", "quantize", "quantize_static", "update", "update_wide")
+_CUDA_PRIMITIVE_TARGETS = _PRIMITIVE_TARGETS[:2]
+_HIP_PRIMITIVE_TARGET = _PRIMITIVE_TARGETS[2]
+_GENERIC_PRIMITIVE_CASES = [
+    *[
+        pytest.param(
+            target,
+            dtype,
+            operation,
+            marks=marks,
+            id=f"{label}-{dtype}-{operation}",
+        )
+        for op_idx, operation in enumerate(_PRIMITIVE_OPERATIONS)
+        for dtype_idx, dtype in enumerate(_PRIMITIVE_DTYPES)
+        for label, target, marks in (
+            _CUDA_PRIMITIVE_TARGETS[(op_idx + dtype_idx) % len(_CUDA_PRIMITIVE_TARGETS)],
+        )
+    ],
+    *[
+        pytest.param(
+            target,
+            dtype,
+            operation,
+            marks=marks,
+            id=f"{label}-{dtype}-{operation}",
+        )
+        for label, target, marks in (_HIP_PRIMITIVE_TARGET,)
+        for op_idx, operation in enumerate(_PRIMITIVE_OPERATIONS)
+        for dtype in (_PRIMITIVE_DTYPES[op_idx % len(_PRIMITIVE_DTYPES)],)
+    ],
+]
+
+
+@pytest.mark.parametrize(("target", "dtype", "operation"), _GENERIC_PRIMITIVE_CASES)
 def test_generic_primitives_compile(target, dtype, operation):
     if operation == "rotate":
         kernel = rotate_groups_kernel

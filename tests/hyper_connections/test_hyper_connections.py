@@ -887,25 +887,12 @@ def test_mhc_validation_aliasing_and_cpu_rejection() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("has_inj", "r_fits"),
-    [
-        pytest.param(True, True, id="with-inj-r256"),
-        pytest.param(False, False, id="no-inj-r512"),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[GPUTarget("cuda", arch, 32) for arch in (80, 86, 89, 120, 121)],
-        *[pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in ("gfx1200", "gfx1201")],
-    ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
-)
-def test_hc_prepare_kernels_compile_zero_spills(
+def _assert_hc_prepare_kernels_compile_zero_spills(
     target: GPUTarget,
+    *,
     has_inj: bool,
     r_fits: bool,
+    smoke: bool = False,
 ) -> None:
     is_hip = target.backend == "hip"
     is_sm12x = (not is_hip) and int(target.arch) >= 120
@@ -979,7 +966,7 @@ def test_hc_prepare_kernels_compile_zero_spills(
     _assert_zero_spills(src_up_m1, target, num_warps=4, num_stages=stages)
 
     # 3. hc_down_tc_kernel
-    tc_block_ms = (16, 32) if is_hip else (16,)
+    tc_block_ms = (16,) if smoke else ((16, 32) if is_hip else (16,))
     for bm_tc in tc_block_ms:
         src_dn_tc = ASTSource(
             fn=hc_down_tc_kernel,
@@ -1007,7 +994,8 @@ def test_hc_prepare_kernels_compile_zero_spills(
         _assert_zero_spills(src_dn_tc, target, num_warps=dn_tc_warps, num_stages=stages)
 
     # 4. hc_reduce_act_kernel & 5. hc_up_mix_packed_tc_kernel (both BF16 and scaled FP16)
-    for tc_ptr, has_h_scale in ((ptr, False), ("*fp16", True)):
+    tc_variants = ((ptr, False),) if smoke else ((ptr, False), ("*fp16", True))
+    for tc_ptr, has_h_scale in tc_variants:
         src_red = ASTSource(
             fn=hc_reduce_act_kernel,
             signature={
@@ -1064,6 +1052,43 @@ def test_hc_prepare_kernels_compile_zero_spills(
                 },
             )
             _assert_zero_spills(src_up_tc, target, num_warps=up_tc_warps, num_stages=stages)
+
+
+@pytest.mark.parametrize(
+    ("has_inj", "r_fits"),
+    [
+        pytest.param(True, True, id="with-inj-r256"),
+        pytest.param(False, False, id="no-inj-r512"),
+    ],
+)
+@pytest.mark.parametrize(
+    "target",
+    [
+        *[GPUTarget("cuda", arch, 32) for arch in (80, 89, 120)],
+        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
+    ],
+    ids=lambda t: f"{t.backend}-{t.arch}",
+)
+def test_hc_prepare_kernels_compile_zero_spills(
+    target: GPUTarget,
+    has_inj: bool,
+    r_fits: bool,
+) -> None:
+    _assert_hc_prepare_kernels_compile_zero_spills(target, has_inj=has_inj, r_fits=r_fits)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        GPUTarget("cuda", 86, 32),
+        GPUTarget("cuda", 121, 32),
+        pytest.param(GPUTarget("hip", "gfx1200", 32), marks=_HIP),
+    ],
+    ids=lambda t: f"{t.backend}-{t.arch}",
+)
+def test_hc_prepare_kernels_secondary_targets_smoke_compile_zero_spills(target: GPUTarget) -> None:
+    """Smoke-check identical-ISA secondary targets across all 5 hc_prepare kernel families."""
+    _assert_hc_prepare_kernels_compile_zero_spills(target, has_inj=True, r_fits=True, smoke=True)
 
 
 def test_hc_prepare_amd_policy_schedules() -> None:
@@ -1731,18 +1756,30 @@ def _make_convrot_int8_hc_weights(
     return wd, wu, bd, bu, wi, bi
 
 
+_HC_INT8_M1_NVIDIA_SHAPES = [
+    ("qwen4-35b-dense-inj", 2048, 256, 1),
+    ("qwen4-27b-int8-inj", 2560, 256, 2),
+    ("wide-r512-no-inj", 2048, 512, 0),
+]
+
+
 @pytest.mark.parametrize(
-    ("hidden_dim", "rank", "inject_mode"),
+    ("target", "hidden_dim", "rank", "inject_mode"),
     [
-        pytest.param(2048, 256, 1, id="qwen4-35b-dense-inj"),
-        pytest.param(2560, 256, 2, id="qwen4-27b-int8-inj"),
-        pytest.param(2048, 512, 0, id="wide-r512-no-inj"),
+        *[
+            pytest.param(
+                GPUTarget("cuda", arch, 32),
+                hidden_dim,
+                rank,
+                inject_mode,
+                id=f"cuda-{arch}-{label}",
+            )
+            for arch in (80, 89, 120)
+            for label, hidden_dim, rank, inject_mode in _HC_INT8_M1_NVIDIA_SHAPES
+        ],
+        pytest.param(GPUTarget("cuda", 86, 32), 2560, 256, 2, id="cuda-86-canary-int8-inj"),
+        pytest.param(GPUTarget("cuda", 121, 32), 2560, 256, 2, id="cuda-121-canary-int8-inj"),
     ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [GPUTarget("cuda", arch, 32) for arch in (80, 86, 89, 120, 121)],
-    ids=lambda t: f"{t.backend}-{t.arch}",
 )
 def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
     target: GPUTarget,
@@ -1852,20 +1889,38 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
     assert ("griddepcontrol" in comp_up.asm["ptx"]) is expect_pdl
 
 
+_HC_INT8_M1_AMD_SHAPES = [
+    ("qwen4-35b-dense-inj", 4, 2048, 256, 1, 64),
+    ("qwen4-27b-int8-inj", 4, 2560, 256, 2, 64),
+    ("wide-r512-gs256", 4, 2048, 512, 0, 256),
+    ("g8-packed", 8, 2048, 256, 1, 64),
+    ("g8-r1024-gs16", 8, 300, 1024, 0, 16),
+]
+
+
 @pytest.mark.parametrize(
-    ("num_streams", "hidden_dim", "rank", "inject_mode", "group_size"),
+    ("target", "num_streams", "hidden_dim", "rank", "inject_mode", "group_size"),
     [
-        pytest.param(4, 2048, 256, 1, 64, id="qwen4-35b-dense-inj"),
-        pytest.param(4, 2560, 256, 2, 64, id="qwen4-27b-int8-inj"),
-        pytest.param(4, 2048, 512, 0, 256, id="wide-r512-gs256"),
-        pytest.param(8, 2048, 256, 1, 64, id="g8-packed"),
-        pytest.param(8, 300, 1024, 0, 16, id="g8-r1024-gs16"),
+        *[
+            pytest.param(
+                GPUTarget("hip", "gfx1201", 32),
+                *shape,
+                marks=_HIP,
+                id=f"hip-gfx1201-{label}",
+            )
+            for label, *shape in _HC_INT8_M1_AMD_SHAPES
+        ],
+        pytest.param(
+            GPUTarget("hip", "gfx1200", 32),
+            4,
+            2560,
+            256,
+            2,
+            64,
+            marks=_HIP,
+            id="hip-gfx1200-canary-int8-inj",
+        ),
     ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in GFX120X_ARCHITECTURES],
-    ids=lambda t: f"{t.backend}-{t.arch}",
 )
 def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
     target: GPUTarget,
@@ -1962,21 +2017,18 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
     assert "global_load_b64" in asm_up
 
 
-@pytest.mark.parametrize(
-    ("total_rows", "hidden_dim"),
-    [(16, 2048), (16, 2560), (16, 4096), (32, 2048), (32, 2560)],
-    ids=["m16-h2048", "m16-h2560", "m16-h4096", "m32-h2048", "m32-h2560"],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[GPUTarget("cuda", arch, 32) for arch in (80, 86, 89, 120, 121)],
-        *[pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in ("gfx1200", "gfx1201")],
-    ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
-)
-def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
+_HC_INT8_TC_SHAPES = [
+    pytest.param(16, 2048, id="m16-h2048"),
+    pytest.param(16, 2560, id="m16-h2560"),
+    pytest.param(16, 4096, id="m16-h4096"),
+    pytest.param(32, 2048, id="m32-h2048"),
+    pytest.param(32, 2560, id="m32-h2560"),
+]
+
+
+def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
     target: GPUTarget,
+    *,
     total_rows: int,
     hidden_dim: int,
 ) -> None:
@@ -2176,6 +2228,65 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
         extra_options=hip_opts,
         forbid_global_inv=check_no_global_inv,
     )
+
+
+@pytest.mark.parametrize(("total_rows", "hidden_dim"), _HC_INT8_TC_SHAPES)
+@pytest.mark.parametrize(
+    "target",
+    [
+        *[GPUTarget("cuda", arch, 32) for arch in (80, 89, 120)],
+        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
+    ],
+    ids=lambda t: f"{t.backend}-{t.arch}",
+)
+def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
+    target: GPUTarget,
+    total_rows: int,
+    hidden_dim: int,
+) -> None:
+    _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
+        target, total_rows=total_rows, hidden_dim=hidden_dim
+    )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        GPUTarget("cuda", 86, 32),
+        GPUTarget("cuda", 121, 32),
+        pytest.param(GPUTarget("hip", "gfx1200", 32), marks=_HIP),
+    ],
+    ids=lambda t: f"{t.backend}-{t.arch}",
+)
+def test_hc_prepare_int8_tc_kernels_secondary_targets_smoke_compile_zero_spills(
+    target: GPUTarget,
+) -> None:
+    """Verify Split-K alignment on all 5 shapes and smoke-compile all 4 TC kernels."""
+    accel = AcceleratorTarget.from_compiler_target(target)
+    if accel.is_amd_hip:
+        num_sms = 16 if target.arch == "gfx1200" else 32
+    else:
+        num_sms = 170 if accel.is_sm12x else 80
+    for param in _HC_INT8_TC_SHAPES:
+        total_rows, hidden_dim = param.values
+        sched = hc_triton.select_hc_prepare_int8_tc_schedule(
+            accel,
+            num_sms=num_sms,
+            total_rows=total_rows,
+            num_streams=4,
+            hidden_dim=hidden_dim,
+            rank=256,
+            n_down=260,
+        )
+        flat_dim = 4 * hidden_dim
+        k_per_split = (
+            ((flat_dim + sched.split_k - 1) // sched.split_k + sched.down_block_k - 1)
+            // sched.down_block_k
+            * sched.down_block_k
+        )
+        assert k_per_split <= hidden_dim
+        assert hidden_dim % k_per_split == 0
+    _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(target, total_rows=32, hidden_dim=2560)
 
 
 def test_hc_prepare_int8_policy_schedules() -> None:

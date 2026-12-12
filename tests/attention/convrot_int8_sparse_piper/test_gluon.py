@@ -337,13 +337,38 @@ _ACCEPTED_SPILL_STORES = {
     (80, "query", "bias_without_norm"): 104,
 }
 
-_COMPILE_VARIANTS = [
+_QK_COMPILE_VARIANTS = (
     "full_tiles",
     "full_tiles_mean_routing",
     "masked_tail",
     "mean_routing",
     "block_lengths",
     "bias_without_norm",
+)
+# _value_kernel has no mean_pool_summary or norm_weight_ptr, so routing-summary variants
+# would compile identical ASTSources to full_tiles / masked_tail.
+_VALUE_COMPILE_VARIANTS = (
+    "full_tiles",
+    "masked_tail",
+    "block_lengths",
+    "bias_without_norm",
+)
+_OPERATION_VARIANTS = [
+    *(("query", variant) for variant in _QK_COMPILE_VARIANTS),
+    *(("key", variant) for variant in _QK_COMPILE_VARIANTS),
+    *(("value", variant) for variant in _VALUE_COMPILE_VARIANTS),
+]
+_SM120_TMA_COMPILE_CASES = [
+    *(
+        pytest.param(
+            _INPUT_FEATURES, operation, variant, id=f"k{_INPUT_FEATURES}-{operation}-{variant}"
+        )
+        for operation, variant in _OPERATION_VARIANTS
+    ),
+    # Non-multiple-of-3-stage K-loop smoke coverage at 4096 without doubling all 16 variants.
+    pytest.param(4096, "query", "block_lengths", id="k4096-query-block_lengths-smoke"),
+    pytest.param(4096, "key", "mean_routing", id="k4096-key-mean_routing-smoke"),
+    pytest.param(4096, "value", "bias_without_norm", id="k4096-value-bias_without_norm-smoke"),
 ]
 _TMA_DESCRIPTOR_SIGNATURE = (
     f"tensordesc<i8[128,64],{gl.NVMMASharedLayout.get_default_for([128, 64], gl.int8)!r}>"
@@ -395,10 +420,10 @@ def _compile_sparse_kernel(architecture, operation, variant, *, input_features, 
 
 
 # SM86 and SM87 build the same PTX as SM89; SM80's differs in instruction order.
+# SM120 always dispatches TMA (gluon_tma) in production and is covered below.
 @pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
-@pytest.mark.parametrize("architecture", [80, 89, 120])
-@pytest.mark.parametrize("operation", ["query", "key", "value"])
-@pytest.mark.parametrize("variant", _COMPILE_VARIANTS)
+@pytest.mark.parametrize("architecture", [80, 89])
+@pytest.mark.parametrize(("operation", "variant"), _OPERATION_VARIANTS)
 def test_gluon_kernels_compile_for_two_programs_per_sm(architecture, operation, variant):
     spill_stores = _compile_sparse_kernel(
         architecture, operation, variant, input_features=_INPUT_FEATURES, use_tma=False
@@ -409,9 +434,7 @@ def test_gluon_kernels_compile_for_two_programs_per_sm(architecture, operation, 
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
-@pytest.mark.parametrize("input_features", [_INPUT_FEATURES, 4096])
-@pytest.mark.parametrize("operation", ["query", "key", "value"])
-@pytest.mark.parametrize("variant", _COMPILE_VARIANTS)
+@pytest.mark.parametrize(("input_features", "operation", "variant"), _SM120_TMA_COMPILE_CASES)
 def test_sm120_tma_kernels_compile_for_two_programs_per_sm(input_features, operation, variant):
     spill_stores = _compile_sparse_kernel(
         120, operation, variant, input_features=input_features, use_tma=True

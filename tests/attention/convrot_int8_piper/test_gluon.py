@@ -394,18 +394,29 @@ def _compile_dense_kernel(architecture, operation, variant, *, input_features, u
         assert all("f32" in line and "bf16" in line for line in truncations)
 
 
+_SM120_TMA_COMPILE_CASES = [
+    *(
+        pytest.param(
+            _INPUT_FEATURES, operation, variant, id=f"k{_INPUT_FEATURES}-{operation}-{variant}"
+        )
+        for operation, variant in _COMPILE_VARIANTS
+    ),
+    # Non-multiple-of-3-stage K-loop smoke coverage at 4096 without doubling all 10 variants.
+    pytest.param(4096, "query", "per_warp", id="k4096-query-per_warp-smoke"),
+    pytest.param(4096, "key", "masked_tail", id="k4096-key-masked_tail-smoke"),
+    pytest.param(4096, "value", "bias_without_norm", id="k4096-value-bias_without_norm-smoke"),
+]
+
+
+# SM120 always dispatches TMA (gluon_tma) in production and is covered below.
 @pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
-@pytest.mark.parametrize("architecture", [89, 120])
 @pytest.mark.parametrize(("operation", "variant"), _COMPILE_VARIANTS)
-def test_gluon_kernels_compile_for_two_programs_per_sm(architecture, operation, variant):
-    _compile_dense_kernel(
-        architecture, operation, variant, input_features=_INPUT_FEATURES, use_tma=False
-    )
+def test_gluon_kernels_compile_for_two_programs_per_sm(operation, variant):
+    _compile_dense_kernel(89, operation, variant, input_features=_INPUT_FEATURES, use_tma=False)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
-@pytest.mark.parametrize("input_features", [_INPUT_FEATURES, 4096])
-@pytest.mark.parametrize(("operation", "variant"), _COMPILE_VARIANTS)
+@pytest.mark.parametrize(("input_features", "operation", "variant"), _SM120_TMA_COMPILE_CASES)
 def test_sm120_tma_kernels_compile_for_two_programs_per_sm(input_features, operation, variant):
     _compile_dense_kernel(120, operation, variant, input_features=input_features, use_tma=True)
 

@@ -363,14 +363,15 @@ def _is_rdna4_gpu() -> bool:
 
 
 _SM120_SHARED_MEMORY_LIMIT = 99 * 1024
+# Primary representative ISAs for full offline compile matrices; identical/alias
+# ISAs (sm86 == sm89 PTX, sm121 == sm120 ISA, gfx1200 == gfx1201 ISA) are covered
+# by dedicated smoke canaries below.
 _NVIDIA_TARGETS = [
     GPUTarget("cuda", 80, 32),
-    GPUTarget("cuda", 86, 32),
     GPUTarget("cuda", 89, 32),
     GPUTarget("cuda", 120, 32),
 ]
 _AMD_TARGETS = [
-    ("gfx1200", 32),
     ("gfx1201", 32),
 ]
 
@@ -3964,7 +3965,7 @@ def test_gpu_small_batch_noncurrent_device() -> None:
         )
 
 
-@pytest.mark.parametrize("target", [*_NVIDIA_TARGETS, GPUTarget("cuda", 121, 32)])
+@pytest.mark.parametrize("target", _NVIDIA_TARGETS)
 @pytest.mark.parametrize(("rows", "accumulate"), [(128, False), (256, False), (512, True)])
 def test_offline_nvidia_prefill_compile_zero_spills(
     target: GPUTarget,
@@ -4839,47 +4840,50 @@ def test_offline_rdna4_trellis_dense_batched_compiles_zero_spills(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
+@pytest.mark.parametrize("block_size", [64, 128, 256])
+def test_offline_rdna4_trellis_moe_gluon_tiers_zero_spills(block_size: int) -> None:
+    """Verify RDNA4 Gluon W8A8 compiles zero-spill across all 3 adaptive M-tiers and block sizes."""
+    gfx1201 = GPUTarget("hip", "gfx1201", 32)
+    for rows, top_k, num_slots in (
+        (32, 2, 8),  # low avg_m tier
+        (384, 2, 8),  # mid avg_m tier
+        (1600, 2, 8),  # high avg_m tier
+    ):
+        compiled = moe_triton.compile_moe_kernels(
+            gfx1201,
+            weight_format="convrot_trellis",
+            logical_dtype=torch.bfloat16,
+            rows=rows,
+            top_k=top_k,
+            num_slots=num_slots,
+            hidden_size=256,
+            intermediate_size=256,
+            group_size=64,
+            block_size=block_size,
+        )
+        assert "gather" not in compiled
+        assert {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}.issubset(compiled)
+        assert {
+            "trellis_int8_gemv_up",
+            "trellis_int8_gemv_up_swiglu",
+            "trellis_int8_gemv_down",
+            "trellis_int8_gemv_down_fused",
+        }.isdisjoint(compiled)
+        assert 0 < compiled["trellis_gluon_w8a8_up"].metadata.shared <= 64 * 1024
+        assert 0 < compiled["trellis_gluon_w8a8_down"].metadata.shared <= 64 * 1024
+        _assert_amd_trellis_compiled_kernels(
+            {k: v for k, v in compiled.items() if not k.startswith("int8_grouped")},
+            "gfx1201",
+        )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
 def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
     gfx1201 = GPUTarget("hip", "gfx1201", 32)
-    # 1. Gluon W8A8 all 3 adaptive M-tiers (32/128/256) across bs=64/128/256.
-    for block_size in (64, 128, 256):
-        for rows, top_k, num_slots in (
-            (16, 1, 1),
-            (32, 2, 8),
-            (96, 2, 8),
-            (192, 2, 8),
-            (384, 2, 8),
-            (800, 2, 8),
-            (1600, 2, 8),
-        ):
-            compiled = moe_triton.compile_moe_kernels(
-                gfx1201,
-                weight_format="convrot_trellis",
-                logical_dtype=torch.bfloat16,
-                rows=rows,
-                top_k=top_k,
-                num_slots=num_slots,
-                hidden_size=256,
-                intermediate_size=256,
-                group_size=64,
-                block_size=block_size,
-            )
-            assert "gather" not in compiled
-            assert {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}.issubset(compiled)
-            assert {
-                "trellis_int8_gemv_up",
-                "trellis_int8_gemv_up_swiglu",
-                "trellis_int8_gemv_down",
-                "trellis_int8_gemv_down_fused",
-            }.isdisjoint(compiled)
-            assert 0 < compiled["trellis_gluon_w8a8_up"].metadata.shared <= 64 * 1024
-            assert 0 < compiled["trellis_gluon_w8a8_down"].metadata.shared <= 64 * 1024
-            _assert_amd_trellis_compiled_kernels(
-                {k: v for k, v in compiled.items() if not k.startswith("int8_grouped")},
-                "gfx1201",
-            )
+    plan_fn = moe_triton._policy.plan_trellis_moe_execution
+    from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
 
-    # 2. INT8 v_dot4 GEMV across fp16, fp32, and all power-of-two block sizes (16..256),
+    # 1. INT8 v_dot4 GEMV across fp16, fp32, and all power-of-two block sizes (16..256),
     #    covering unbatched M=1 fused-down and batched M=2/4/8 across 1w/short/general paths.
     for rows, top_k, hidden_size, inter_size, block_size, group_size, dtype in (
         (1, 1, 256, 256, 64, 64, torch.float16),
@@ -4911,8 +4915,39 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
         assert ("bucket" in compiled) == (rows > 1)
         _assert_amd_trellis_compiled_kernels(compiled, "gfx1201")
 
-    # 3. Exclusions on RDNA4: avg_m > 512 prefill and block_size < 64 prefill
+    # 2. Exclusions on RDNA4: avg_m > 512 prefill and block_size < 64 prefill
     #    route cleanly through W8A8 decoded INT8 scratch grouped GEMM.
+    amd_target = from_compiler(gfx1201)
+    for rows, bs in ((2080, 64), (32, 32)):
+        plan = plan_fn(
+            amd_target,
+            rows=rows,
+            top_k=2,
+            num_slots=8,
+            active_slots_hint=0,
+            logical_dtype=torch.bfloat16,
+            hidden_size=256,
+            intermediate_size=256,
+            gate_up_out=512,
+            up_block_size=bs,
+            down_block_size=bs,
+            activation_fn="swiglu",
+        )
+        assert plan.kind == "prefill"
+        gluon = moe_triton._policy.select_trellis_gluon_prefill_pair(
+            amd_target,
+            chunk_rows=plan.chunk_rows,
+            top_k=2,
+            num_slots=8,
+            active_slots_hint=0,
+            fallback_block_m=16,
+            hidden_size=256,
+            intermediate_size=256,
+            gate_up_out=512,
+            up_block_size=bs,
+            down_block_size=bs,
+        )
+        assert gluon is None or (gluon.up_schedule is None and gluon.down_schedule is None)
     fast_keys = {
         "trellis_int8_gemv_up",
         "trellis_int8_gemv_up_swiglu",
@@ -4921,31 +4956,22 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
         "trellis_gluon_w8a8_up",
         "trellis_gluon_w8a8_down",
     }
-    for ex_kwargs in (
-        {
-            "logical_dtype": torch.bfloat16,
-            "rows": 2080,
-            "top_k": 2,
-            "block_size": 64,
-            "group_size": 64,
-        },
-        {
-            "logical_dtype": torch.bfloat16,
-            "rows": 32,
-            "top_k": 2,
-            "hidden_size": 256,
-            "intermediate_size": 256,
-            "group_size": 16,
-            "block_size": 32,
-        },
-    ):
-        compiled_ex = moe_triton.compile_moe_kernels(
-            gfx1201, weight_format="convrot_trellis", num_slots=8, **ex_kwargs
-        )
-        assert fast_keys.isdisjoint(compiled_ex)
-        assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled_ex)
+    compiled_ex = moe_triton.compile_moe_kernels(
+        gfx1201,
+        weight_format="convrot_trellis",
+        num_slots=8,
+        logical_dtype=torch.bfloat16,
+        rows=32,
+        top_k=2,
+        hidden_size=256,
+        intermediate_size=256,
+        group_size=16,
+        block_size=32,
+    )
+    assert fast_keys.isdisjoint(compiled_ex)
+    assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled_ex)
 
-    # 4. Minimal gfx1200 canary (avoid multiplying variant options across identical-ISA targets).
+    # 3. Minimal gfx1200 canary (avoid multiplying variant options across identical-ISA targets).
     gfx1200 = GPUTarget("hip", "gfx1200", 32)
     for rows, expect_keys in (
         (
@@ -4978,12 +5004,91 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
         )
 
 
-def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
-    sm80 = GPUTarget("cuda", 80, 32)
-    sm86 = GPUTarget("cuda", 86, 32)
-    sm89 = GPUTarget("cuda", 89, 32)
-    sm120 = GPUTarget("cuda", 120, 32)
-    sm121 = GPUTarget("cuda", 121, 32)
+@pytest.mark.parametrize(
+    ("arch", "rows", "top_k", "bs", "hidden", "inter", "split_k", "dtype"),
+    [
+        (80, 1, 4, 256, 512, 512, 2, torch.bfloat16),
+        (80, 1, 4, 256, 512, 512, 1, torch.bfloat16),
+        (86, 8, 4, 256, 512, 512, 1, torch.bfloat16),
+        (89, 1, 4, 128, 256, 256, 1, torch.float16),
+        (120, 1, 1, 256, 512, 512, 1, torch.bfloat16),
+        (120, 1, 4, 64, 256, 256, 2, torch.bfloat16),
+        (120, 2, 4, 256, 512, 512, 1, torch.bfloat16),
+        (120, 4, 4, 128, 256, 256, 1, torch.float16),
+        (120, 1, 4, 128, 256, 256, 2, torch.float32),
+        (120, 8, 4, 128, 256, 256, 1, torch.bfloat16),
+        (120, 1, 4, 256, 512, 512, 1, torch.bfloat16),
+        (121, 1, 4, 256, 512, 512, 2, torch.bfloat16),
+    ],
+)
+def test_offline_nvidia_sm12x_trellis_w8a8_decode_fast_paths(
+    arch: int,
+    rows: int,
+    top_k: int,
+    bs: int,
+    hidden: int,
+    inter: int,
+    split_k: int,
+    dtype: torch.dtype,
+) -> None:
+    amd_keys = {
+        "trellis_int8_gemv_up",
+        "trellis_int8_gemv_up_swiglu",
+        "trellis_int8_gemv_down",
+        "trellis_int8_gemv_down_fused",
+    }
+    gluon_keys = {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}
+    compiled = _compile_nvidia_and_assert_clean(
+        GPUTarget("cuda", arch, 32),
+        weight_format="convrot_trellis",
+        logical_dtype=dtype,
+        rows=rows,
+        top_k=top_k,
+        num_slots=16,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        group_size=64,
+        block_size=bs,
+        split_k=split_k,
+    )
+    _assert_sm12x_trellis_compiled_keys(
+        compiled,
+        regime="m1" if rows == 1 else "batched",
+        block_size=bs,
+        split_k=split_k,
+        top_k=top_k,
+        rows=rows,
+    )
+    assert amd_keys.isdisjoint(compiled)
+    assert gluon_keys.isdisjoint(compiled)
+
+
+@pytest.mark.parametrize(
+    ("arch", "rows", "bs", "hidden", "inter", "dtype"),
+    [
+        (80, 32, 64, 256, 256, torch.bfloat16),
+        (80, 512, 256, 512, 512, torch.bfloat16),
+        (86, 128, 128, 256, 256, torch.float16),
+        (89, 512, 256, 512, 512, torch.bfloat16),
+        (120, 16, 256, 512, 512, torch.bfloat16),
+        (120, 32, 64, 256, 256, torch.bfloat16),
+        (120, 128, 128, 256, 256, torch.float16),
+        (120, 128, 256, 512, 512, torch.bfloat16),
+        (120, 256, 128, 256, 256, torch.float32),
+        (120, 256, 256, 512, 512, torch.bfloat16),
+        (120, 512, 256, 512, 512, torch.bfloat16),
+        (120, 1600, 256, 512, 512, torch.bfloat16),
+        (121, 32, 64, 256, 256, torch.bfloat16),
+    ],
+)
+def test_offline_nvidia_sm12x_trellis_w8a8_prefill_fast_paths(
+    arch: int,
+    rows: int,
+    bs: int,
+    hidden: int,
+    inter: int,
+    dtype: torch.dtype,
+) -> None:
     amd_keys = {
         "trellis_int8_gemv_up",
         "trellis_int8_gemv_up_swiglu",
@@ -4997,132 +5102,89 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
         "trellis_w8a8_gemv_down_fused",
     }
     gluon_keys = {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}
+    compiled = _compile_nvidia_and_assert_clean(
+        GPUTarget("cuda", arch, 32),
+        check_int8_mma=True,
+        weight_format="convrot_trellis",
+        logical_dtype=dtype,
+        rows=rows,
+        top_k=2,
+        num_slots=8,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        group_size=64,
+        block_size=bs,
+    )
+    assert "gather" not in compiled
+    assert gluon_keys.issubset(compiled)
+    assert w8a8_gemv_keys.isdisjoint(compiled)
+    assert amd_keys.isdisjoint(compiled)
+    for name in gluon_keys:
+        _assert_sm12x_trellis_gluon_ptx(compiled[name])
 
-    # 1. Eligible SM80+ decode shapes (m1 fused/unfused + sparse/dense batched, bs=64/128/256,
-    #    bf16/fp16/fp32) compile zero-spill dp4a W8A8 MoE GEMV kernels.
-    for target, rows, top_k, bs, hidden, inter, split_k, dtype in (
-        (sm80, 1, 4, 256, 512, 512, 2, torch.bfloat16),
-        (sm80, 1, 4, 256, 512, 512, 1, torch.bfloat16),
-        (sm86, 8, 4, 256, 512, 512, 1, torch.bfloat16),
-        (sm89, 1, 4, 128, 256, 256, 1, torch.float16),
-        (sm120, 1, 1, 256, 512, 512, 1, torch.bfloat16),
-        (sm120, 1, 4, 64, 256, 256, 2, torch.bfloat16),
-        (sm120, 2, 4, 256, 512, 512, 1, torch.bfloat16),
-        (sm120, 4, 4, 128, 256, 256, 1, torch.float16),
-        (sm120, 1, 4, 128, 256, 256, 2, torch.float32),
-        (sm120, 8, 4, 128, 256, 256, 1, torch.bfloat16),
-        (sm120, 1, 4, 256, 512, 512, 1, torch.bfloat16),
-        (sm120, 8, 4, 256, 512, 512, 1, torch.bfloat16),
-        (sm121, 1, 4, 256, 512, 512, 2, torch.bfloat16),
-        (sm121, 1, 4, 256, 512, 512, 1, torch.bfloat16),
-        (sm121, 8, 4, 128, 256, 256, 1, torch.float16),
-    ):
-        compiled = _compile_nvidia_and_assert_clean(
-            target,
-            weight_format="convrot_trellis",
-            logical_dtype=dtype,
-            rows=rows,
-            top_k=top_k,
-            num_slots=16,
-            hidden_size=hidden,
-            intermediate_size=inter,
-            group_size=64,
-            block_size=bs,
-            split_k=split_k,
-        )
-        _assert_sm12x_trellis_compiled_keys(
-            compiled,
-            regime="m1" if rows == 1 else "batched",
-            block_size=bs,
-            split_k=split_k,
-            top_k=top_k,
-            rows=rows,
-        )
-        assert amd_keys.isdisjoint(compiled)
-        assert gluon_keys.isdisjoint(compiled)
 
-    # 2. Eligible SM80+ prefill shapes across all 4 avg_m tiers (16, 32, 64, 128), bs=64..256,
-    #    bf16/fp16/fp32 compile zero-spill Gluon SMEM mma_v2 kernels.
-    for target, rows, bs, hidden, inter, dtype in (
-        (sm80, 32, 64, 256, 256, torch.bfloat16),
-        (sm80, 512, 256, 512, 512, torch.bfloat16),
-        (sm86, 128, 128, 256, 256, torch.float16),
-        (sm89, 512, 256, 512, 512, torch.bfloat16),
-        (sm120, 16, 256, 512, 512, torch.bfloat16),
-        (sm120, 32, 64, 256, 256, torch.bfloat16),
-        (sm120, 128, 128, 256, 256, torch.float16),
-        (sm120, 128, 256, 512, 512, torch.bfloat16),
-        (sm120, 256, 128, 256, 256, torch.float32),
-        (sm120, 256, 256, 512, 512, torch.bfloat16),
-        (sm120, 512, 256, 512, 512, torch.bfloat16),
-        (sm120, 1600, 256, 512, 512, torch.bfloat16),
-        (sm121, 32, 64, 256, 256, torch.bfloat16),
-        (sm121, 512, 128, 256, 256, torch.bfloat16),
-    ):
-        compiled = _compile_nvidia_and_assert_clean(
-            target,
-            check_int8_mma=True,
-            weight_format="convrot_trellis",
-            logical_dtype=dtype,
+def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
+    """Verify SM12x exclusions (avg_m > 512 prefill and block_size < 64) route to scratch."""
+    sm120 = GPUTarget("cuda", 120, 32)
+    plan_fn = moe_triton._policy.plan_trellis_moe_execution
+    nv_target = moe_triton.AcceleratorTarget.from_compiler_target(sm120)
+    for rows, bs in ((2080, 64), (2080, 256), (4, 32), (32, 32), (1, 16)):
+        plan = plan_fn(
+            nv_target,
             rows=rows,
             top_k=2,
             num_slots=8,
-            hidden_size=hidden,
-            intermediate_size=inter,
-            group_size=64,
-            block_size=bs,
+            active_slots_hint=0,
+            logical_dtype=torch.bfloat16,
+            hidden_size=256,
+            intermediate_size=256,
+            gate_up_out=512,
+            up_block_size=bs,
+            down_block_size=bs,
+            activation_fn="swiglu",
         )
-        assert "gather" not in compiled
-        assert gluon_keys.issubset(compiled)
-        assert w8a8_gemv_keys.isdisjoint(compiled)
-        assert amd_keys.isdisjoint(compiled)
-        for name in gluon_keys:
-            _assert_sm12x_trellis_gluon_ptx(compiled[name])
-
-    # 3. Exclusions: avg_m > 512 prefill and block_size < 64 (16/32) fall back to scratch.
-    all_fast = amd_keys | w8a8_gemv_keys | gluon_keys
-    for target, ex_kwargs in (
-        (
-            sm120,
-            {"rows": 2080, "logical_dtype": torch.bfloat16, "block_size": 64, "group_size": 64},
-        ),
-        (
-            sm120,
-            {"rows": 2080, "logical_dtype": torch.bfloat16, "block_size": 256, "group_size": 64},
-        ),
-        (
-            sm120,
-            {
-                "rows": 4,
-                "logical_dtype": torch.bfloat16,
-                "block_size": 32,
-                "hidden_size": 256,
-                "intermediate_size": 256,
-                "group_size": 16,
-            },
-        ),
-        (
-            sm120,
-            {
-                "rows": 32,
-                "logical_dtype": torch.bfloat16,
-                "block_size": 32,
-                "hidden_size": 256,
-                "intermediate_size": 256,
-                "group_size": 16,
-            },
-        ),
-        (sm120, {"rows": 1, "logical_dtype": torch.bfloat16, "block_size": 16, "group_size": 16}),
-    ):
-        compiled_ex = moe_triton.compile_moe_kernels(
-            target,
-            weight_format="convrot_trellis",
+        assert plan.kind == "prefill"
+        gluon = moe_triton._policy.select_trellis_gluon_prefill_pair(
+            nv_target,
+            chunk_rows=plan.chunk_rows,
             top_k=2,
             num_slots=8,
-            **ex_kwargs,
+            active_slots_hint=0,
+            fallback_block_m=16,
+            hidden_size=256,
+            intermediate_size=256,
+            gate_up_out=512,
+            up_block_size=bs,
+            down_block_size=bs,
         )
-        assert all_fast.isdisjoint(compiled_ex)
-        assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled_ex)
+        assert gluon is None or (gluon.up_schedule is None and gluon.down_schedule is None)
+
+    all_fast = {
+        "trellis_int8_gemv_up",
+        "trellis_int8_gemv_up_swiglu",
+        "trellis_int8_gemv_down",
+        "trellis_int8_gemv_down_fused",
+        "trellis_w8a8_gemv_up",
+        "trellis_w8a8_gemv_up_swiglu",
+        "trellis_w8a8_gemv_down",
+        "trellis_w8a8_gemv_down_fused",
+        "trellis_gluon_w8a8_up",
+        "trellis_gluon_w8a8_down",
+    }
+    compiled_ex = moe_triton.compile_moe_kernels(
+        sm120,
+        weight_format="convrot_trellis",
+        top_k=2,
+        num_slots=8,
+        rows=32,
+        logical_dtype=torch.bfloat16,
+        block_size=32,
+        hidden_size=256,
+        intermediate_size=256,
+        group_size=16,
+    )
+    assert all_fast.isdisjoint(compiled_ex)
+    assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled_ex)
 
 
 def test_offline_trellis_compile_validation_errors() -> None:
@@ -7599,8 +7661,16 @@ def test_swiglu_clamped_compile_hashes() -> None:
         assert c_b1[key].hash != c_plain[key].hash
 
 
-@pytest.mark.parametrize("target", _NVIDIA_TARGETS)
-@pytest.mark.parametrize("up_first", [False, True])
+@pytest.mark.parametrize(
+    ("target", "up_first"),
+    [
+        (GPUTarget("cuda", 80, 32), False),
+        (GPUTarget("cuda", 89, 32), True),
+        (GPUTarget("cuda", 120, 32), False),
+        (GPUTarget("cuda", 120, 32), True),
+    ],
+    ids=["sm80-gate-first", "sm89-up-first", "sm120-gate-first", "sm120-up-first"],
+)
 def test_offline_nvidia_swiglu_clamped_and_wide_int8_zero_spills(
     target: GPUTarget,
     up_first: bool,
@@ -7629,30 +7699,32 @@ def test_offline_nvidia_swiglu_clamped_and_wide_int8_zero_spills(
         )
 
     # Wide intermediate_size up to 131_056 must compile activate_quant (+ split pass) cleanly.
-    for inter_size, gs in ((130_816, 256), (131_056, 16)):
-        for act, bounds in (
-            ("swiglu", {"gate_bound": None, "up_bound": None}),
-            ("swiglu", {"gate_bound": 7.0, "up_bound": 7.0}),
-            ("gelu_tanh", {"gate_bound": None, "up_bound": None}),
-        ):
-            for rows in (1, 64):
-                compiled = _compile_nvidia_and_assert_clean(
-                    target,
-                    weight_format="convrot_int8",
-                    logical_dtype=torch.bfloat16,
-                    rows=rows,
-                    top_k=2,
-                    hidden_size=256,
-                    intermediate_size=inter_size,
-                    group_size=gs,
-                    activation_fn=act,
-                    up_first=up_first,
-                    **bounds,
-                )
-                assert "int8_activate_quant" in compiled
-                assert ("int8_activate_quant_split" in compiled) == (rows == 1)
+    wide_cases = (
+        (130_816, 256, "swiglu", {"gate_bound": None, "up_bound": None}, 1),
+        (130_816, 256, "swiglu", {"gate_bound": 7.0, "up_bound": 7.0}, 64),
+        (131_056, 16, "swiglu", {"gate_bound": 7.0, "up_bound": 7.0}, 1),
+        (131_056, 16, "gelu_tanh", {"gate_bound": None, "up_bound": None}, 1),
+        (131_056, 16, "gelu_tanh", {"gate_bound": None, "up_bound": None}, 64),
+    )
+    for inter_size, gs, act, bounds, rows in wide_cases:
+        compiled = _compile_nvidia_and_assert_clean(
+            target,
+            weight_format="convrot_int8",
+            logical_dtype=torch.bfloat16,
+            rows=rows,
+            top_k=2,
+            hidden_size=256,
+            intermediate_size=inter_size,
+            group_size=gs,
+            activation_fn=act,
+            up_first=up_first,
+            **bounds,
+        )
+        assert "int8_activate_quant" in compiled
+        assert ("int8_activate_quant_split" in compiled) == (rows == 1)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
 @pytest.mark.parametrize(("arch", "warp_size"), _AMD_TARGETS)
 @pytest.mark.parametrize("up_first", [False, True])
 def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
@@ -7686,35 +7758,34 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
             check_spills = not name.startswith("int8_grouped")
             _assert_clean_amd_compile(kernel, arch, check_vgpr_spills=check_spills)
 
-    for inter_size, gs in ((130_816, 256), (131_056, 16)):
-        for act, bounds in (
-            ("swiglu", {"gate_bound": None, "up_bound": None}),
-            ("swiglu", {"gate_bound": 7.0, "up_bound": 7.0}),
-            ("gelu_tanh", {"gate_bound": None, "up_bound": None}),
-        ):
-            for rows in (1, 64):
-                compiled = moe_triton.compile_moe_kernels(
-                    target,
-                    weight_format="convrot_int8",
-                    logical_dtype=torch.bfloat16,
-                    rows=rows,
-                    top_k=2,
-                    hidden_size=256,
-                    intermediate_size=inter_size,
-                    group_size=gs,
-                    activation_fn=act,
-                    up_first=up_first,
-                    **bounds,
-                )
-                assert "int8_activate_quant" in compiled
-                assert ("int8_activate_quant_split" in compiled) == (rows == 1)
-                _assert_clean_amd_compile(
-                    compiled["int8_activate_quant"], arch, check_vgpr_spills=True
-                )
-                if rows == 1:
-                    _assert_clean_amd_compile(
-                        compiled["int8_activate_quant_split"], arch, check_vgpr_spills=True
-                    )
+    wide_cases = (
+        (130_816, 256, "swiglu", {"gate_bound": None, "up_bound": None}, 1),
+        (130_816, 256, "swiglu", {"gate_bound": 7.0, "up_bound": 7.0}, 64),
+        (131_056, 16, "swiglu", {"gate_bound": 7.0, "up_bound": 7.0}, 1),
+        (131_056, 16, "gelu_tanh", {"gate_bound": None, "up_bound": None}, 1),
+        (131_056, 16, "gelu_tanh", {"gate_bound": None, "up_bound": None}, 64),
+    )
+    for inter_size, gs, act, bounds, rows in wide_cases:
+        compiled = moe_triton.compile_moe_kernels(
+            target,
+            weight_format="convrot_int8",
+            logical_dtype=torch.bfloat16,
+            rows=rows,
+            top_k=2,
+            hidden_size=256,
+            intermediate_size=inter_size,
+            group_size=gs,
+            activation_fn=act,
+            up_first=up_first,
+            **bounds,
+        )
+        assert "int8_activate_quant" in compiled
+        assert ("int8_activate_quant_split" in compiled) == (rows == 1)
+        _assert_clean_amd_compile(compiled["int8_activate_quant"], arch, check_vgpr_spills=True)
+        if rows == 1:
+            _assert_clean_amd_compile(
+                compiled["int8_activate_quant_split"], arch, check_vgpr_spills=True
+            )
     compiled_wide_trellis = moe_triton.compile_moe_kernels(
         target,
         weight_format="convrot_trellis",
@@ -8794,7 +8865,7 @@ def test_unquantized_moe_reference_matches_oracle(dtype: torch.dtype) -> None:
 @pytest.mark.parametrize(
     "target",
     _NVIDIA_TARGETS,
-    ids=["sm80", "sm86", "sm89", "sm120"],
+    ids=lambda t: f"sm{t.arch}",
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_offline_nvidia_unquantized_moe_compile_zero_spills(
@@ -9167,7 +9238,8 @@ def test_gpu_vectorized_weighted_reduce_topk_edge_cases(weight_format: MoEFormat
             assert torch.signbit(sentinel).all()
 
 
-def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills() -> None:
+def test_nvidia_batched_sparse_variable_trellis_schedule_policy() -> None:
+    """Verify NVIDIA Trellis M=1, batched, and Gluon schedule selection across SM80-SM121."""
     select_sched = moe_triton._policy._nvidia_policy.select_trellis_w8a8_gemv_schedule
     resolve_gluon = moe_triton._policy._nvidia_policy.resolve_trellis_gluon_w8a8_schedule
     from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
@@ -9175,9 +9247,6 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
     for arch in (80, 86, 89, 90, 120, 121):
         gt = GPUTarget("cuda", arch, 32)
         target = from_compiler(gt)
-        # Unbatched M=1: bs=256 unifies on 2 warps / 2 rows/warp across SM80..SM121 (<=72 regs
-        # naturally, 0 spills); SM86 keeps 2 warps (16 CTAs/SM); SM89 uses 1 warp / 2 rows/warp
-        # on bs=128; SM80/SM90 and SM12x bs=128 use 1 warp / 4 rows/warp.
         for block_size in (64, 128, 256):
             m1_sched = select_sched(
                 target,
@@ -9198,9 +9267,6 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
             )
             assert m1_sched.maxnreg is None
 
-        # Unified batched schedule across all NVIDIA GPUs and bs=64/128/256:
-        # always 4 warps uncapped (2 rows/warp up_proj, 4 rows/warp down_proj),
-        # block_m=2 for sparse/M=2 and block_m=4 for dense/M>=3.
         for kwargs, exp_bm in (
             ({"num_pairs": 8, "expected_slots": 32, "block_size": 128}, 2),
             ({"num_pairs": 16, "expected_slots": 32, "block_size": 256}, 2),
@@ -9230,7 +9296,6 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
                 assert batched_sched.rows_per_warp == (4 if is_down else 2)
                 assert batched_sched.maxnreg is None
 
-        # M=1 down caps SM80 bs=256 to 128 regs; other arches remain uncapped.
         for bs in (64, 128, 256):
             m1_dn = select_sched(
                 target,
@@ -9247,7 +9312,6 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
             assert m1_dn is not None
             assert m1_dn.fused_down_maxnreg == (128 if (arch == 80 and bs == 256) else None)
 
-        # SM89 and SM12x Gluon W8A8 set maxnreg=128 on all bs=256 tiles.
         for bs in (64, 128, 256):
             for avg_m in (16, 32, 64, 128):
                 g_sched = resolve_gluon(target, avg_m=avg_m, block_size=bs)
@@ -9255,124 +9319,134 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
                 exp_gluon_mr = 128 if (arch in (89, 120, 121) and bs == 256) else None
                 assert g_sched.maxnreg == exp_gluon_mr
 
-        # Offline zero-spill, zero-SMEM, & 5-stage PDL audit for batched Trellis (bm=2 and bm=4).
-        expect_pdl = arch >= 100
-        for rows in (2, 4):
-            for block_size in (64, 128, 256):
-                compiled = _compile_nvidia_and_assert_clean(
-                    gt,
-                    weight_format="convrot_trellis",
-                    logical_dtype=torch.bfloat16,
-                    rows=rows,
-                    top_k=4,
-                    num_slots=32,
-                    hidden_size=512,
-                    intermediate_size=512,
-                    group_size=64,
-                    block_size=block_size,
-                )
-                assert {
-                    "bucket",
-                    "trellis_w8a8_gemv_up",
-                    "int8_activate_quant",
-                    "trellis_w8a8_gemv_down",
-                    "weighted_reduce",
-                }.issubset(compiled)
-                assert "trellis_w8a8_gemv_up_swiglu" not in compiled
-                assert "trellis_w8a8_gemv_down_fused" not in compiled
-                for proj_key in ("trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down"):
-                    _assert_sm12x_trellis_w8a8_gemv_ptx(compiled[proj_key])
-                    ptx = compiled[proj_key].asm["ptx"]
-                    assert ("griddepcontrol.wait" in ptx) is expect_pdl
-                    assert ("griddepcontrol.launch_dependents" in ptx) is expect_pdl
-                assert (
-                    "griddepcontrol.launch_dependents" in compiled["bucket"].asm["ptx"]
-                ) is expect_pdl
-                assert (
-                    "griddepcontrol.wait" in compiled["int8_activate_quant"].asm["ptx"]
-                ) is expect_pdl
-                assert (
-                    "griddepcontrol.wait" in compiled["weighted_reduce"].asm["ptx"]
-                ) is expect_pdl
 
-
-def test_nvidia_bs256_bm4_down_split_load_occupancy_and_splitk_v2() -> None:
-    """Verify bs=256 dynamic bm=4 down_proj uses u32.cs (<=128r) and short-K bpr<=2 uses v2.u32."""
-    for arch in (80, 86, 89, 90, 120, 121):
-        gt = GPUTarget("cuda", arch, 32)
-        # Dynamic-loop bpr=4: non-Split-K bm=4 down_proj splits pair loads into u32.cs (<=128r),
-        # while up_proj, bm=2, and Split-K stay on full 64-bit v2.u32.
-        for rows in (2, 4):
-            compiled = _compile_nvidia_and_assert_clean(
-                gt,
-                weight_format="convrot_trellis",
-                logical_dtype=torch.bfloat16,
-                rows=rows,
-                top_k=4,
-                num_slots=32,
-                hidden_size=1024,
-                intermediate_size=1024,
-                group_size=64,
-                block_size=256,
-            )
-            up_ptx = compiled["trellis_w8a8_gemv_up"].asm["ptx"]
-            dn_ptx = compiled["trellis_w8a8_gemv_down"].asm["ptx"]
-            assert "ld.global.cs.v2.u32" in up_ptx
-            assert "ld.global.cs.u32" not in up_ptx
-            assert "ld.global.cs.v2.u32" in dn_ptx
-            assert ("ld.global.cs.u32" in dn_ptx) is (rows == 4)
-            if rows == 4:
-                dn_regs = register_count(compiled["trellis_w8a8_gemv_down"])
-                if dn_regs is not None:
-                    assert dn_regs <= 128, f"SM{arch} m4_dn_4r reg cliff: {dn_regs}r"
-
-        # Short-K bpr in {1, 2} (bs=256 and bs=128): unrolled static_bpr stays <=48r/<=64r (0B
-        # spills, 0 SMEM) and keeps full 64-bit v2.u32 loads without split u32.cs.
-        for bs, bpr, max_regs in ((256, 1, 48), (256, 2, 64), (128, 1, 48), (128, 2, 48)):
-            for rows in (2, 4):
-                compiled_sk_bpr = _compile_nvidia_and_assert_clean(
-                    gt,
-                    weight_format="convrot_trellis",
-                    logical_dtype=torch.bfloat16,
-                    rows=rows,
-                    top_k=4,
-                    num_slots=32,
-                    hidden_size=max(512, bs * bpr),
-                    intermediate_size=bs * bpr,
-                    group_size=64,
-                    block_size=bs,
-                )
-                dn_k = compiled_sk_bpr["trellis_w8a8_gemv_down"]
-                assert dn_k.metadata.shared == 0
-                if bs == 256:
-                    dn_ptx = dn_k.asm["ptx"]
-                    assert "ld.global.cs.v2.u32" in dn_ptx
-                    assert "ld.global.cs.u32" not in dn_ptx
-                dn_regs = register_count(dn_k)
-                if dn_regs is not None:
-                    assert dn_regs <= max_regs, (
-                        f"SM{arch} bs={bs} bpr={bpr} rows={rows} reg cap: {dn_regs}r > {max_regs}r"
-                    )
-
-        compiled_sk = _compile_nvidia_and_assert_clean(
+@pytest.mark.parametrize("arch", [80, 89, 120])
+@pytest.mark.parametrize("block_size", [64, 128, 256])
+def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills(
+    arch: int, block_size: int
+) -> None:
+    gt = GPUTarget("cuda", arch, 32)
+    expect_pdl = arch >= 100
+    for rows in (2, 4):
+        compiled = _compile_nvidia_and_assert_clean(
             gt,
             weight_format="convrot_trellis",
             logical_dtype=torch.bfloat16,
-            rows=4,
+            rows=rows,
+            top_k=4,
+            num_slots=32,
+            hidden_size=512,
+            intermediate_size=512,
+            group_size=64,
+            block_size=block_size,
+        )
+        assert {
+            "bucket",
+            "trellis_w8a8_gemv_up",
+            "int8_activate_quant",
+            "trellis_w8a8_gemv_down",
+            "weighted_reduce",
+        }.issubset(compiled)
+        assert "trellis_w8a8_gemv_up_swiglu" not in compiled
+        assert "trellis_w8a8_gemv_down_fused" not in compiled
+        for proj_key in ("trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down"):
+            _assert_sm12x_trellis_w8a8_gemv_ptx(compiled[proj_key])
+            ptx = compiled[proj_key].asm["ptx"]
+            assert ("griddepcontrol.wait" in ptx) is expect_pdl
+            assert ("griddepcontrol.launch_dependents" in ptx) is expect_pdl
+        assert ("griddepcontrol.launch_dependents" in compiled["bucket"].asm["ptx"]) is expect_pdl
+        assert ("griddepcontrol.wait" in compiled["int8_activate_quant"].asm["ptx"]) is expect_pdl
+        assert ("griddepcontrol.wait" in compiled["weighted_reduce"].asm["ptx"]) is expect_pdl
+
+
+@pytest.mark.parametrize("arch", [80, 89, 120])
+def test_nvidia_bs256_bm4_down_split_load_occupancy_and_splitk_v2(arch: int) -> None:
+    """Verify bs=256 dynamic bm=4 down_proj uses u32.cs (<=128r) and short-K bpr<=2 uses v2.u32."""
+    gt = GPUTarget("cuda", arch, 32)
+    # Dynamic-loop bpr=4: non-Split-K bm=4 down_proj splits pair loads into u32.cs (<=128r),
+    # while up_proj, bm=2, and Split-K stay on full 64-bit v2.u32.
+    for rows in (2, 4):
+        compiled = _compile_nvidia_and_assert_clean(
+            gt,
+            weight_format="convrot_trellis",
+            logical_dtype=torch.bfloat16,
+            rows=rows,
             top_k=4,
             num_slots=32,
             hidden_size=1024,
             intermediate_size=1024,
             group_size=64,
             block_size=256,
-            split_k=2,
         )
-        sk_dn_ptx = compiled_sk["trellis_w8a8_gemv_down"].asm["ptx"]
-        assert "ld.global.cs.v2.u32" in sk_dn_ptx
-        assert "ld.global.cs.u32" not in sk_dn_ptx
-        sk_dn_regs = register_count(compiled_sk["trellis_w8a8_gemv_down"])
-        if sk_dn_regs is not None:
-            assert sk_dn_regs <= 128, f"SM{arch} m4_dn_4r splitk reg cliff: {sk_dn_regs}r"
+        up_ptx = compiled["trellis_w8a8_gemv_up"].asm["ptx"]
+        dn_ptx = compiled["trellis_w8a8_gemv_down"].asm["ptx"]
+        assert "ld.global.cs.v2.u32" in up_ptx
+        assert "ld.global.cs.u32" not in up_ptx
+        assert "ld.global.cs.v2.u32" in dn_ptx
+        assert ("ld.global.cs.u32" in dn_ptx) is (rows == 4)
+        if rows == 4:
+            dn_regs = register_count(compiled["trellis_w8a8_gemv_down"])
+            if dn_regs is not None:
+                assert dn_regs <= 128, f"SM{arch} m4_dn_4r reg cliff: {dn_regs}r"
+
+    # Short-K bpr in {1, 2} (bs=256 and bs=128): unrolled static_bpr stays <=48r/<=64r (0B
+    # spills, 0 SMEM) and keeps full 64-bit v2.u32 loads without split u32.cs.
+    short_k_cases = (
+        (
+            (256, 1, 48, 2),
+            (256, 1, 48, 4),
+            (256, 2, 64, 2),
+            (256, 2, 64, 4),
+            (128, 1, 48, 4),
+            (128, 2, 48, 4),
+        )
+        if arch == 120
+        else ((256, 1, 48, 4), (256, 2, 64, 4), (128, 2, 48, 2))
+    )
+    for bs, bpr, max_regs, rows in short_k_cases:
+        compiled_sk_bpr = _compile_nvidia_and_assert_clean(
+            gt,
+            weight_format="convrot_trellis",
+            logical_dtype=torch.bfloat16,
+            rows=rows,
+            top_k=4,
+            num_slots=32,
+            hidden_size=max(512, bs * bpr),
+            intermediate_size=bs * bpr,
+            group_size=64,
+            block_size=bs,
+        )
+        dn_k = compiled_sk_bpr["trellis_w8a8_gemv_down"]
+        assert dn_k.metadata.shared == 0
+        if bs == 256:
+            dn_ptx = dn_k.asm["ptx"]
+            assert "ld.global.cs.v2.u32" in dn_ptx
+            assert "ld.global.cs.u32" not in dn_ptx
+        dn_regs = register_count(dn_k)
+        if dn_regs is not None:
+            assert dn_regs <= max_regs, (
+                f"SM{arch} bs={bs} bpr={bpr} rows={rows} reg cap: {dn_regs}r > {max_regs}r"
+            )
+
+    compiled_sk = _compile_nvidia_and_assert_clean(
+        gt,
+        weight_format="convrot_trellis",
+        logical_dtype=torch.bfloat16,
+        rows=4,
+        top_k=4,
+        num_slots=32,
+        hidden_size=1024,
+        intermediate_size=1024,
+        group_size=64,
+        block_size=256,
+        split_k=2,
+    )
+    sk_dn_ptx = compiled_sk["trellis_w8a8_gemv_down"].asm["ptx"]
+    assert "ld.global.cs.v2.u32" in sk_dn_ptx
+    assert "ld.global.cs.u32" not in sk_dn_ptx
+    sk_dn_regs = register_count(compiled_sk["trellis_w8a8_gemv_down"])
+    if sk_dn_regs is not None:
+        assert sk_dn_regs <= 128, f"SM{arch} m4_dn_4r splitk reg cliff: {sk_dn_regs}r"
 
 
 def _expected_fused_down_plan(arch: int, bs: int, top_k: int) -> tuple[bool, int, int | None]:
@@ -9387,14 +9461,13 @@ def _expected_fused_down_plan(arch: int, bs: int, top_k: int) -> tuple[bool, int
     return True, 0, (128 if (arch == 80 and bs == 256) else None)
 
 
-def test_nvidia_m1_fused_down_tail_coop_schedule_and_offline_zero_spills() -> None:
-    """Verify M=1 fused-down cooperative-tail policy and zero-spill offline builds on SM80-SM121."""
+def test_nvidia_m1_fused_down_tail_coop_schedule_policy() -> None:
+    """Verify M=1 fused-down cooperative-tail policy across SM80-SM121."""
     select_sched = moe_triton._policy._nvidia_policy.select_trellis_w8a8_gemv_schedule
     from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
 
     for arch in (80, 86, 89, 120, 121):
-        gt = GPUTarget("cuda", arch, 32)
-        target = from_compiler(gt)
+        target = from_compiler(GPUTarget("cuda", arch, 32))
         for bs in (64, 128, 256):
             for tk in (2, 3, 6, 8, 9):
                 sched = select_sched(
@@ -9415,32 +9488,44 @@ def test_nvidia_m1_fused_down_tail_coop_schedule_and_offline_zero_spills() -> No
                 assert sched.fused_down_tail_mode == exp_tm
                 assert sched.fused_down_maxnreg == exp_mr
 
-            for tail_top_k in (2, 6, 9):
-                for has_slot_map, accumulate in ((False, False), (True, True)):
-                    spills_dn, dn_compiler = capture_cuda_spill_stores()
-                    compiled = moe_triton.compile_moe_kernels(
-                        gt,
-                        compiler=dn_compiler,
-                        weight_format="convrot_trellis",
-                        logical_dtype=torch.bfloat16,
-                        rows=1,
-                        top_k=tail_top_k,
-                        num_slots=16,
-                        hidden_size=512,
-                        intermediate_size=512,
-                        group_size=64,
-                        block_size=bs,
-                        has_slot_map=has_slot_map,
-                        accumulate=accumulate,
-                    )
-                    assert "trellis_w8a8_gemv_down_fused" in compiled
-                    dn_kernel = compiled["trellis_w8a8_gemv_down_fused"]
-                    assert dn_kernel.asm.get("cubin")
-                    assert spills_dn[dn_kernel.hash] == 0
-                    _assert_sm12x_trellis_w8a8_down_fused_ptx(dn_kernel)
-                    if bs == 256:
-                        for kernel in compiled.values():
-                            assert spills_dn[kernel.hash] == 0
+
+@pytest.mark.parametrize("arch", [80, 89, 120])
+@pytest.mark.parametrize("bs", [64, 128, 256])
+def test_nvidia_m1_fused_down_tail_coop_schedule_and_offline_zero_spills(
+    arch: int, bs: int
+) -> None:
+    """Verify M=1 fused-down cooperative-tail zero-spill offline builds on primary NVIDIA ISAs."""
+    gt = GPUTarget("cuda", arch, 32)
+    cases = (
+        ((2, False, False), (6, False, False), (6, True, True), (9, True, True))
+        if arch == 120
+        else ((2, False, False), (6, True, True), (9, False, False))
+    )
+    for tail_top_k, has_slot_map, accumulate in cases:
+        spills_dn, dn_compiler = capture_cuda_spill_stores()
+        compiled = moe_triton.compile_moe_kernels(
+            gt,
+            compiler=dn_compiler,
+            weight_format="convrot_trellis",
+            logical_dtype=torch.bfloat16,
+            rows=1,
+            top_k=tail_top_k,
+            num_slots=16,
+            hidden_size=512,
+            intermediate_size=512,
+            group_size=64,
+            block_size=bs,
+            has_slot_map=has_slot_map,
+            accumulate=accumulate,
+        )
+        assert "trellis_w8a8_gemv_down_fused" in compiled
+        dn_kernel = compiled["trellis_w8a8_gemv_down_fused"]
+        assert dn_kernel.asm.get("cubin")
+        assert spills_dn[dn_kernel.hash] == 0
+        _assert_sm12x_trellis_w8a8_down_fused_ptx(dn_kernel)
+        if bs == 256:
+            for kernel in compiled.values():
+                assert spills_dn[kernel.hash] == 0
 
 
 @pytest.mark.gpu
@@ -9606,77 +9691,72 @@ def test_gpu_moe_bucket_tokens_inline_neg_one_init_prepoisoned() -> None:
             assert tile_pair_ids.tolist() == exp_pairs
 
 
-def test_nvidia_trellis_midbatch_avgm_dispatch_and_offline_zero_spills() -> None:
+@pytest.mark.parametrize("arch", [80, 89, 120])
+def test_nvidia_trellis_midbatch_avgm_dispatch_and_offline_zero_spills(arch: int) -> None:
     use_batched = moe_triton._policy._nvidia_policy.use_trellis_w8a8_batched_decode
-
-    # Small batches (rows <= 16, pairs <= 1024) stay batched while avg_m <= 2 when Gluon-eligible;
-    # M=1, >1024 pairs, and dense small batches (avg_m > 2) do not.
-    assert not use_batched(
-        rows=1, top_k=8, expected_slots=256, up_block_size=256, down_block_size=256
-    )
-    assert use_batched(rows=16, top_k=2, expected_slots=16, up_block_size=256, down_block_size=256)
-    assert not use_batched(
-        rows=16, top_k=8, expected_slots=4, up_block_size=256, down_block_size=256
-    )
-    assert use_batched(rows=16, top_k=8, expected_slots=4, up_block_size=32, down_block_size=32)
-    assert not use_batched(
-        rows=2, top_k=513, expected_slots=1024, up_block_size=256, down_block_size=256
-    )
-
-    # rows > 16 stays on bucketed dp4a GEMV while avg_m <= 1 (num_pairs <= slots) across all bs.
-    for bs in (64, 128, 256):
-        assert use_batched(
-            rows=24, top_k=8, expected_slots=256, up_block_size=bs, down_block_size=bs
+    if arch == 120:
+        assert not use_batched(
+            rows=1, top_k=8, expected_slots=256, up_block_size=256, down_block_size=256
         )
         assert use_batched(
-            rows=32, top_k=8, expected_slots=256, up_block_size=bs, down_block_size=bs
+            rows=16, top_k=2, expected_slots=16, up_block_size=256, down_block_size=256
         )
         assert not use_batched(
-            rows=33, top_k=8, expected_slots=256, up_block_size=bs, down_block_size=bs
+            rows=16, top_k=8, expected_slots=4, up_block_size=256, down_block_size=256
         )
-    # Respects BUCKET_MAX_PAIRS=1024 cap even when expected_slots is huge.
-    assert not use_batched(
-        rows=200, top_k=8, expected_slots=2048, up_block_size=256, down_block_size=256
-    )
+        assert use_batched(rows=16, top_k=8, expected_slots=4, up_block_size=32, down_block_size=32)
+        assert not use_batched(
+            rows=2, top_k=513, expected_slots=1024, up_block_size=256, down_block_size=256
+        )
+        for bs in (64, 128, 256):
+            assert use_batched(
+                rows=24, top_k=8, expected_slots=256, up_block_size=bs, down_block_size=bs
+            )
+            assert use_batched(
+                rows=32, top_k=8, expected_slots=256, up_block_size=bs, down_block_size=bs
+            )
+            assert not use_batched(
+                rows=33, top_k=8, expected_slots=256, up_block_size=bs, down_block_size=bs
+            )
+        assert not use_batched(
+            rows=200, top_k=8, expected_slots=2048, up_block_size=256, down_block_size=256
+        )
 
     gemv_keys = {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down", "bucket"}
     gluon_keys = {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}
-    for arch in (80, 86, 89, 90, 120, 121):
-        gt = GPUTarget("cuda", arch, 32)
-        # Sparse mid-batch (rows=24/32 -> bm=2) and small dense batch (rows=16 -> bm=4).
-        for rows, num_slots in ((24, 256), (32, 256), (16, 64)):
-            compiled = _compile_nvidia_and_assert_clean(
-                gt,
-                weight_format="convrot_trellis",
-                logical_dtype=torch.bfloat16,
-                rows=rows,
-                top_k=8,
-                num_slots=num_slots,
-                hidden_size=512,
-                intermediate_size=512,
-                group_size=64,
-                block_size=256,
-            )
-            assert gemv_keys.issubset(compiled)
-            assert gluon_keys.isdisjoint(compiled)
-        # High avg_m (via larger rows or active_slots_hint) routes to Gluon prefill.
-        for rows, hint in ((32, 0), (64, 0), (16, 16)):
-            compiled_pf = _compile_nvidia_and_assert_clean(
-                gt,
-                check_int8_mma=True,
-                weight_format="convrot_trellis",
-                logical_dtype=torch.bfloat16,
-                rows=rows,
-                top_k=8,
-                num_slots=128,
-                active_slots_hint=hint,
-                hidden_size=512,
-                intermediate_size=512,
-                group_size=64,
-                block_size=256,
-            )
-            assert gluon_keys.issubset(compiled_pf)
-            assert {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down"}.isdisjoint(compiled_pf)
+    gt = GPUTarget("cuda", arch, 32)
+    for rows, num_slots in ((24, 256), (16, 64)):
+        compiled = _compile_nvidia_and_assert_clean(
+            gt,
+            weight_format="convrot_trellis",
+            logical_dtype=torch.bfloat16,
+            rows=rows,
+            top_k=8,
+            num_slots=num_slots,
+            hidden_size=512,
+            intermediate_size=512,
+            group_size=64,
+            block_size=256,
+        )
+        assert gemv_keys.issubset(compiled)
+        assert gluon_keys.isdisjoint(compiled)
+    for rows, hint in ((32, 0), (16, 16)):
+        compiled_pf = _compile_nvidia_and_assert_clean(
+            gt,
+            check_int8_mma=True,
+            weight_format="convrot_trellis",
+            logical_dtype=torch.bfloat16,
+            rows=rows,
+            top_k=8,
+            num_slots=128,
+            active_slots_hint=hint,
+            hidden_size=512,
+            intermediate_size=512,
+            group_size=64,
+            block_size=256,
+        )
+        assert gluon_keys.issubset(compiled_pf)
+        assert {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down"}.isdisjoint(compiled_pf)
 
 
 def _assert_trellis_cuda_graph_replay(
@@ -9781,10 +9861,7 @@ def test_gpu_sm80_trellis_midbatch_avgm_dispatch_parity_compile_and_cudagraph() 
     _assert_trellis_cuda_graph_replay(weights, w_i8, x20, ids20, wts20)
 
 
-@pytest.mark.parametrize(
-    "target",
-    [*_NVIDIA_TARGETS, GPUTarget("cuda", 121, 32)],
-)
+@pytest.mark.parametrize("target", _NVIDIA_TARGETS)
 def test_offline_nvidia_int8_dp4a_gemv_matrix_and_exclusions(target: GPUTarget) -> None:
     """Verify SM80-SM121 ConvRot INT8 dp4a GEMV compiles spill-free with 128-bit loads."""
     # 1. M=1 fused down + Split-K, bm=4 batched, and bm=8 sparse mid-batch prefill (incl. 1024p).
@@ -10315,7 +10392,7 @@ def test_parameterized_swiglu_moe_compile_hashes_and_offline_targets() -> None:
         assert c_gpt_oss[key].hash == c_custom[key].hash
         assert len({c_plain[key].hash, c_clamped[key].hash, c_gpt_oss[key].hash}) == 3
 
-    # Clean zero-spill offline compile on NVIDIA SM80/SM86/SM89/SM120 and AMD gfx1201/gfx1200.
+    # Clean zero-spill offline compile on primary NVIDIA SM80/SM89/SM120 and AMD gfx1201.
     gpt_oss_kwargs: dict[str, Any] = {
         "activation_fn": "swiglu",
         "gate_bound": 7.0,
@@ -11347,82 +11424,117 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_variable_row_tail_coop() -> No
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
-def test_offline_rdna4_trellis_down_fused_coop_dispatch_and_zero_spills() -> None:
+@pytest.mark.parametrize(("inter_size", "max_vgprs"), [(256, 64), (512, 64), (768, 84)])
+def test_offline_rdna4_trellis_down_fused_coop_dispatch_and_zero_spills(
+    inter_size: int, max_vgprs: int
+) -> None:
     """Verify RDNA4 cooperative down_fused compile dispatch, 0 spills, and <=64 VGPRs."""
     gfx1201 = GPUTarget("hip", "gfx1201", 32)
-    # 1. Eligibility boundaries: bs=256, top_k >= 4, blocks_per_row in 1..3 (inter in 256/512/768).
-    for top_k, block_size, inter_size, expect_coop in (
-        (2, 256, 512, False),
-        (3, 256, 512, False),
-        (9, 128, 256, False),
-        (9, 64, 256, False),
-        (9, 256, 1024, False),
-        (4, 256, 256, True),
-        (5, 256, 512, True),
-        (6, 256, 768, True),
-        (7, 256, 512, True),
-        (8, 256, 512, True),
-        (9, 256, 512, True),
-        (10, 256, 256, True),
+    if inter_size == 256:
+        # 1. Pure-Python policy audit across all 12 eligibility boundaries + non-coop compile.
+        plan_fn = moe_triton._policy.plan_trellis_moe_execution
+        amd_target = moe_triton.AcceleratorTarget.from_compiler_target(gfx1201)
+        for top_k, block_size, inter_b, expect_coop in (
+            (2, 256, 512, False),
+            (3, 256, 512, False),
+            (9, 128, 256, False),
+            (9, 64, 256, False),
+            (9, 256, 1024, False),
+            (4, 256, 256, True),
+            (5, 256, 512, True),
+            (6, 256, 768, True),
+            (7, 256, 512, True),
+            (8, 256, 512, True),
+            (9, 256, 512, True),
+            (10, 256, 256, True),
+        ):
+            plan = plan_fn(
+                amd_target,
+                rows=1,
+                top_k=top_k,
+                num_slots=16,
+                active_slots_hint=0,
+                logical_dtype=torch.bfloat16,
+                hidden_size=2048,
+                intermediate_size=inter_b,
+                gate_up_out=2 * inter_b,
+                up_block_size=block_size,
+                down_block_size=block_size,
+                activation_fn="swiglu",
+            )
+            assert plan.decode_plan is not None
+            assert plan.decode_plan.use_fused_down is True
+            assert (
+                moe_triton._policy._amd_policy.use_trellis_down_fused_coop(
+                    top_k=top_k,
+                    block_size=block_size,
+                    blocks_per_row=inter_b // block_size,
+                )
+                is expect_coop
+            )
+        # Compile representative non-coop boundary + gfx1200 canary.
+        for tgt, tk, bs, inter_c, exp_name in (
+            (gfx1201, 3, 256, 512, "trellis_moe_int8_dot4_down_fused_kernel"),
+            (gfx1201, 9, 256, 1024, "trellis_moe_int8_dot4_down_fused_kernel"),
+            (
+                GPUTarget("hip", "gfx1200", 32),
+                9,
+                256,
+                512,
+                "trellis_moe_int8_dot4_down_fused_coop_kernel",
+            ),
+        ):
+            compiled = moe_triton.compile_moe_kernels(
+                tgt,
+                weight_format="convrot_trellis",
+                logical_dtype=torch.bfloat16,
+                rows=1,
+                top_k=tk,
+                num_slots=16,
+                hidden_size=2048,
+                intermediate_size=inter_c,
+                group_size=64,
+                block_size=bs,
+            )
+            down_k = compiled["trellis_int8_gemv_down_fused"]
+            assert down_k.metadata.name == exp_name
+            _assert_amd_trellis_compiled_kernels(
+                {"trellis_int8_gemv_down_fused": down_k}, str(tgt.arch)
+            )
+
+    # 2. Full gfx1201 audit across bpr in 1..3 (I=256/512/768), slot_map, accumulate, and dtypes.
+    for has_slot_map, accumulate, dtype in (
+        (False, False, torch.bfloat16),
+        (True, True, torch.bfloat16),
+        (False, False, torch.float16),
+        (True, True, torch.float32),
     ):
         compiled = moe_triton.compile_moe_kernels(
             gfx1201,
             weight_format="convrot_trellis",
-            logical_dtype=torch.bfloat16,
+            logical_dtype=dtype,
             rows=1,
-            top_k=top_k,
+            top_k=9,
             num_slots=16,
             hidden_size=2048,
             intermediate_size=inter_size,
             group_size=64,
-            block_size=block_size,
+            block_size=256,
+            has_slot_map=has_slot_map,
+            accumulate=accumulate,
         )
         down_k = compiled["trellis_int8_gemv_down_fused"]
-        expected_name = (
-            "trellis_moe_int8_dot4_down_fused_coop_kernel"
-            if expect_coop
-            else "trellis_moe_int8_dot4_down_fused_kernel"
+        assert down_k.metadata.name == "trellis_moe_int8_dot4_down_fused_coop_kernel"
+        amdgcn = down_k.asm["amdgcn"]
+        spill_match = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
+        vgpr_match = re.search(r"\.vgpr_count:\s*(\d+)", amdgcn)
+        assert spill_match is not None
+        assert int(spill_match.group(1)) == 0, f"gfx1201 I={inter_size} spilled"
+        assert vgpr_match is not None
+        assert int(vgpr_match.group(1)) <= max_vgprs, (
+            f"gfx1201 I={inter_size} vgpr={vgpr_match.group(1)} > {max_vgprs}"
         )
-        assert down_k.metadata.name == expected_name
         _assert_amd_trellis_compiled_kernels({"trellis_int8_gemv_down_fused": down_k}, "gfx1201")
-
-    # 2. Full gfx1200 + gfx1201 audit across bpr in 1..3 (I=256/512/768), slot_map, accumulate,
-    #    and logical dtypes: 0 spills everywhere, and <= 64 VGPRs (32 waves/CU) for bpr in 1..2.
-    for arch in ("gfx1200", "gfx1201"):
-        target = GPUTarget("hip", arch, 32)
-        for inter_size, max_vgprs in ((256, 64), (512, 64), (768, 84)):
-            for has_slot_map, accumulate, dtype in (
-                (False, False, torch.bfloat16),
-                (True, True, torch.bfloat16),
-                (False, False, torch.float16),
-                (True, True, torch.float32),
-            ):
-                compiled = moe_triton.compile_moe_kernels(
-                    target,
-                    weight_format="convrot_trellis",
-                    logical_dtype=dtype,
-                    rows=1,
-                    top_k=9,
-                    num_slots=16,
-                    hidden_size=2048,
-                    intermediate_size=inter_size,
-                    group_size=64,
-                    block_size=256,
-                    has_slot_map=has_slot_map,
-                    accumulate=accumulate,
-                )
-                down_k = compiled["trellis_int8_gemv_down_fused"]
-                assert down_k.metadata.name == "trellis_moe_int8_dot4_down_fused_coop_kernel"
-                amdgcn = down_k.asm["amdgcn"]
-                spill_match = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-                vgpr_match = re.search(r"\.vgpr_count:\s*(\d+)", amdgcn)
-                assert spill_match is not None
-                assert int(spill_match.group(1)) == 0, f"{arch} I={inter_size} spilled"
-                assert vgpr_match is not None
-                assert int(vgpr_match.group(1)) <= max_vgprs, (
-                    f"{arch} I={inter_size} vgpr={vgpr_match.group(1)} > {max_vgprs}"
-                )
-                _assert_amd_trellis_compiled_kernels({"trellis_int8_gemv_down_fused": down_k}, arch)
 
 
 @pytest.mark.gpu
@@ -11698,14 +11810,13 @@ def test_gpu_rdna4_trellis_m1_fused_down_coop_edges_and_compile() -> None:
     _assert_rdna4_4b_aligned_down_falls_back(w_q4, w_q4_i8, dtype, device)
 
 
-def test_nvidia_m1_fused_up_swiglu_schedule_and_offline_zero_spills() -> None:
-    """Verify M=1 fused SwiGLU up_proj schedule gating and 0-spill / 0-SMEM builds on SM80-SM121."""
+def test_nvidia_m1_fused_up_swiglu_schedule_policy() -> None:
+    """Verify M=1 fused SwiGLU up_proj schedule gating across SM80-SM121."""
     plan_fn = moe_triton._policy.plan_trellis_moe_execution
     from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
 
     for arch in (80, 86, 89, 120, 121):
-        gt = GPUTarget("cuda", arch, 32)
-        target = from_compiler(gt)
+        target = from_compiler(GPUTarget("cuda", arch, 32))
         for bs in (64, 128, 256):
             for act_fn in ("swiglu", "gelu_tanh"):
                 for rows in (1, 2):
@@ -11731,50 +11842,65 @@ def test_nvidia_m1_fused_up_swiglu_schedule_and_offline_zero_spills() -> None:
                     assert hasattr(nv_up, "fused_up_maxnreg")
                     assert nv_up.fused_up_maxnreg == (64 if (rows == 1 and arch >= 120) else None)
 
-            # Audit even and odd blocks_per_row (bpr=1, 2, 3), dtypes, slot_map, and clamped/affine.
-            for hidden_mult, dtype, has_slot_map, up_first, clamped in (
-                (2, torch.bfloat16, False, False, False),
-                (3, torch.float16, True, True, True),
-                (1, torch.float32, True, False, False),
-            ):
-                spills_up, up_compiler = capture_cuda_spill_stores()
-                compiled = moe_triton.compile_moe_kernels(
-                    gt,
-                    compiler=up_compiler,
-                    weight_format="convrot_trellis",
-                    logical_dtype=dtype,
-                    rows=1,
-                    top_k=9,
-                    num_slots=16,
-                    hidden_size=hidden_mult * bs,
-                    intermediate_size=bs,
-                    group_size=64,
-                    activation_fn="swiglu",
-                    up_first=up_first,
-                    has_slot_map=has_slot_map,
-                    block_size=bs,
-                    gate_bound=7.0 if clamped else None,
-                    up_bound=7.0 if clamped else None,
-                    gate_alpha=1.25 if clamped else None,
-                    up_bias=0.5 if clamped else None,
-                )
-                assert "trellis_w8a8_gemv_up_swiglu" in compiled
-                assert "trellis_w8a8_gemv_up" not in compiled
-                up_k = compiled["trellis_w8a8_gemv_up_swiglu"]
-                assert up_k.asm.get("cubin")
-                assert spills_up[up_k.hash] == 0
-                _assert_sm12x_trellis_w8a8_gemv_ptx(up_k)
-                expect_pdl = arch >= 100
-                assert ("griddepcontrol.wait" in up_k.asm["ptx"]) is expect_pdl
-                assert ("griddepcontrol.launch_dependents" in up_k.asm["ptx"]) is expect_pdl
-                act_k = compiled["int8_activate_quant"]
-                assert ("griddepcontrol.wait" in act_k.asm["ptx"]) is expect_pdl
-                assert ("griddepcontrol.launch_dependents" in act_k.asm["ptx"]) is expect_pdl
-                dn_k = compiled["trellis_w8a8_gemv_down_fused"]
-                assert spills_up[dn_k.hash] == 0
-                assert ("griddepcontrol.wait" in dn_k.asm["ptx"]) is expect_pdl
 
-            # Non-swiglu (gelu_tanh) stays on the unfused up_proj kernel.
+@pytest.mark.parametrize("arch", [80, 89, 120])
+@pytest.mark.parametrize("bs", [64, 128, 256])
+def test_nvidia_m1_fused_up_swiglu_schedule_and_offline_zero_spills(arch: int, bs: int) -> None:
+    """Verify M=1 fused SwiGLU up_proj 0-spill / 0-SMEM builds on primary NVIDIA ISAs."""
+    gt = GPUTarget("cuda", arch, 32)
+    expect_pdl = arch >= 100
+    variant_cases = (
+        (
+            (2, torch.bfloat16, False, False, False),
+            (3, torch.float16, True, True, True),
+            (1, torch.float32, True, False, False),
+        )
+        if arch == 120
+        else (
+            (2, torch.bfloat16, False, False, False),
+            (3, torch.float16, True, True, True),
+        )
+    )
+    for hidden_mult, dtype, has_slot_map, up_first, clamped in variant_cases:
+        spills_up, up_compiler = capture_cuda_spill_stores()
+        compiled = moe_triton.compile_moe_kernels(
+            gt,
+            compiler=up_compiler,
+            weight_format="convrot_trellis",
+            logical_dtype=dtype,
+            rows=1,
+            top_k=9,
+            num_slots=16,
+            hidden_size=hidden_mult * bs,
+            intermediate_size=bs,
+            group_size=64,
+            activation_fn="swiglu",
+            up_first=up_first,
+            has_slot_map=has_slot_map,
+            block_size=bs,
+            gate_bound=7.0 if clamped else None,
+            up_bound=7.0 if clamped else None,
+            gate_alpha=1.25 if clamped else None,
+            up_bias=0.5 if clamped else None,
+        )
+        assert "trellis_w8a8_gemv_up_swiglu" in compiled
+        assert "trellis_w8a8_gemv_up" not in compiled
+        up_k = compiled["trellis_w8a8_gemv_up_swiglu"]
+        assert up_k.asm.get("cubin")
+        assert spills_up[up_k.hash] == 0
+        _assert_sm12x_trellis_w8a8_gemv_ptx(up_k)
+        assert ("griddepcontrol.wait" in up_k.asm["ptx"]) is expect_pdl
+        assert ("griddepcontrol.launch_dependents" in up_k.asm["ptx"]) is expect_pdl
+        act_k = compiled["int8_activate_quant"]
+        assert ("griddepcontrol.wait" in act_k.asm["ptx"]) is expect_pdl
+        assert ("griddepcontrol.launch_dependents" in act_k.asm["ptx"]) is expect_pdl
+        dn_k = compiled["trellis_w8a8_gemv_down_fused"]
+        assert spills_up[dn_k.hash] == 0
+        assert ("griddepcontrol.wait" in dn_k.asm["ptx"]) is expect_pdl
+
+    if bs == 256:
+        # Non-swiglu (gelu_tanh) stays on the unfused up_proj kernel.
+        if arch == 120:
             compiled_gelu = moe_triton.compile_moe_kernels(
                 gt,
                 weight_format="convrot_trellis",
@@ -12525,73 +12651,88 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
                 f"wave cliff hit for I={inter_size} P={num_pairs}: grid_n={grid_n}, waves={waves}"
             )
 
-    # 3. Full gfx1200 + gfx1201 compile audit across bpr in (4, 8, 12, 16), dtypes, clamped/affine,
-    #    3-D top_k=70_000, and wave32 ds_bpermute_b32 int8_activate_quant.
-    for arch in ("gfx1200", "gfx1201"):
-        gt = GPUTarget("hip", arch, 32)
-        for hidden, inter, max_vgprs, dtype, has_slot_map, up_first, clamped, top_k in (
-            (1024, 256, 64, torch.bfloat16, False, False, False, 9),
-            (2048, 512, 64, torch.bfloat16, True, False, False, 9),
-            (2048, 512, 64, torch.float16, True, True, True, 70_000),
-            (3072, 512, 84, torch.float32, False, True, False, 8),
-            (4096, 512, 84, torch.bfloat16, True, False, True, 6),
-        ):
-            compiled = moe_triton.compile_moe_kernels(
-                gt,
-                weight_format="convrot_trellis",
-                logical_dtype=dtype,
-                rows=1,
-                top_k=top_k,
-                num_slots=16,
-                hidden_size=hidden,
-                intermediate_size=inter,
-                group_size=64,
-                activation_fn="swiglu",
-                up_first=up_first,
-                has_slot_map=has_slot_map,
-                block_size=256,
-                gate_bound=6.0 if clamped else None,
-                up_bound=7.0 if clamped else None,
-                gate_alpha=1.25 if clamped else None,
-                up_bias=0.5 if clamped else None,
-            )
-            assert "trellis_int8_gemv_up_swiglu" in compiled
-            assert "trellis_int8_gemv_up" not in compiled
-            up_k = compiled["trellis_int8_gemv_up_swiglu"]
-            up_asm = up_k.asm["amdgcn"]
-            vgpr_match = re.search(r"\.vgpr_count:\s*(\d+)", up_asm)
-            assert vgpr_match is not None
-            assert int(vgpr_match.group(1)) <= max_vgprs, (
-                f"{arch} H={hidden} vgpr={vgpr_match.group(1)} > {max_vgprs}"
-            )
-            _assert_amd_trellis_compiled_kernels(compiled, arch)
+    # 3. Full gfx1201 compile audit across bpr in (4, 8, 12, 16), dtypes, clamped/affine,
+    #    3-D top_k=70_000, and wave32 ds_bpermute_b32 int8_activate_quant (+ gfx1200 canary).
+    gt = GPUTarget("hip", "gfx1201", 32)
+    for hidden, inter, max_vgprs, dtype, has_slot_map, up_first, clamped, top_k in (
+        (1024, 256, 64, torch.bfloat16, False, False, False, 9),
+        (2048, 512, 64, torch.bfloat16, True, False, False, 9),
+        (2048, 512, 64, torch.float16, True, True, True, 70_000),
+        (3072, 512, 84, torch.float32, False, True, False, 8),
+        (4096, 512, 84, torch.bfloat16, True, False, True, 6),
+    ):
+        compiled = moe_triton.compile_moe_kernels(
+            gt,
+            weight_format="convrot_trellis",
+            logical_dtype=dtype,
+            rows=1,
+            top_k=top_k,
+            num_slots=16,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            group_size=64,
+            activation_fn="swiglu",
+            up_first=up_first,
+            has_slot_map=has_slot_map,
+            block_size=256,
+            gate_bound=6.0 if clamped else None,
+            up_bound=7.0 if clamped else None,
+            gate_alpha=1.25 if clamped else None,
+            up_bias=0.5 if clamped else None,
+        )
+        assert "trellis_int8_gemv_up_swiglu" in compiled
+        assert "trellis_int8_gemv_up" not in compiled
+        up_k = compiled["trellis_int8_gemv_up_swiglu"]
+        up_asm = up_k.asm["amdgcn"]
+        vgpr_match = re.search(r"\.vgpr_count:\s*(\d+)", up_asm)
+        assert vgpr_match is not None
+        assert int(vgpr_match.group(1)) <= max_vgprs, (
+            f"gfx1201 H={hidden} vgpr={vgpr_match.group(1)} > {max_vgprs}"
+        )
+        _assert_amd_trellis_compiled_kernels(compiled, "gfx1201")
 
-            act_k = compiled["int8_activate_quant"]
-            act_asm = act_k.asm["amdgcn"]
-            assert "ds_bpermute_b32" in act_asm
-            assert act_k.metadata.shared <= 64
-            if arch == "gfx1201" and rocm_fences_only_lds():
-                assert "global_inv" not in act_asm
+        act_k = compiled["int8_activate_quant"]
+        act_asm = act_k.asm["amdgcn"]
+        assert "ds_bpermute_b32" in act_asm
+        assert act_k.metadata.shared <= 64
+        if rocm_fences_only_lds():
+            assert "global_inv" not in act_asm
 
-        # Exclusions: gelu_tanh and split_k>1 stay on unfused trellis_int8_gemv_up.
-        for act_fn, split_k in (("gelu_tanh", 1), ("swiglu", 2)):
-            compiled_ex = moe_triton.compile_moe_kernels(
-                gt,
-                weight_format="convrot_trellis",
-                logical_dtype=torch.bfloat16,
-                rows=1,
-                top_k=8,
-                num_slots=16,
-                hidden_size=2048,
-                intermediate_size=512,
-                group_size=64,
-                activation_fn=act_fn,
-                split_k=split_k,
-                block_size=256,
-            )
-            assert "trellis_int8_gemv_up" in compiled_ex
-            assert "trellis_int8_gemv_up_swiglu" not in compiled_ex
-            _assert_amd_trellis_compiled_kernels(compiled_ex, arch)
+    # Exclusions: gelu_tanh and split_k>1 stay on unfused trellis_int8_gemv_up.
+    for act_fn, split_k in (("gelu_tanh", 1), ("swiglu", 2)):
+        compiled_ex = moe_triton.compile_moe_kernels(
+            gt,
+            weight_format="convrot_trellis",
+            logical_dtype=torch.bfloat16,
+            rows=1,
+            top_k=8,
+            num_slots=16,
+            hidden_size=2048,
+            intermediate_size=512,
+            group_size=64,
+            activation_fn=act_fn,
+            split_k=split_k,
+            block_size=256,
+        )
+        assert "trellis_int8_gemv_up" in compiled_ex
+        assert "trellis_int8_gemv_up_swiglu" not in compiled_ex
+        _assert_amd_trellis_compiled_kernels(compiled_ex, "gfx1201")
+
+    canary = moe_triton.compile_moe_kernels(
+        GPUTarget("hip", "gfx1200", 32),
+        weight_format="convrot_trellis",
+        logical_dtype=torch.bfloat16,
+        rows=1,
+        top_k=9,
+        num_slots=16,
+        hidden_size=2048,
+        intermediate_size=512,
+        group_size=64,
+        activation_fn="swiglu",
+        block_size=256,
+    )
+    assert "trellis_int8_gemv_up_swiglu" in canary
+    _assert_amd_trellis_compiled_kernels(canary, "gfx1200")
 
 
 def _assert_rdna4_up_swiglu_strided_and_4b(device: torch.device) -> None:
@@ -12996,62 +13137,129 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
                 f"grid_n={grid_n}, waves={waves}"
             )
 
-    # 3. Offline gfx1200 + gfx1201 compile audit: 0 VGPR/SGPR spills, exact LDS, VGPR caps.
-    for arch in ("gfx1200", "gfx1201"):
-        gt = GPUTarget("hip", arch, 32)
-        compile_cases = (
-            (2, 2048, 256, 256, 1, torch.bfloat16, 4096, 512, 64, 64),
-            (4, 2048, 512, 256, 1, torch.bfloat16, 8192, 512, 64, 64),
-            (4, 1024, 768, 256, 1, torch.float16, 4096, 512, 64, 64),
-            (4, 3072, 1024, 256, 1, torch.float32, 16384, 4096, 96, 64),
-            (2, 4096, 512, 256, 1, torch.bfloat16, 8192, 512, 96, 64),
-            (4, 512, 256, 256, 1, torch.float16, 512, 512, 64, 64),
-            (4, 1280, 512, 256, 2, torch.bfloat16, 0, 0, 64, 64),
-            (2, 512, 256, 128, 1, torch.bfloat16, 0, 0, 64, 64),
-            (4, 512, 256, 64, 1, torch.float32, 0, 0, 64, 64),
+    # 3. Offline gfx1201 compile audit (+ gfx1200 canary): 0 VGPR/SGPR spills, exact LDS, VGPR caps.
+    gt = GPUTarget("hip", "gfx1201", 32)
+    compile_cases = (
+        (2, 2048, 256, 256, 1, torch.bfloat16, 4096, 512, 64, 64),
+        (4, 2048, 512, 256, 1, torch.bfloat16, 8192, 512, 64, 64),
+        (4, 1024, 768, 256, 1, torch.float16, 4096, 512, 64, 64),
+        (4, 3072, 1024, 256, 1, torch.float32, 16384, 4096, 96, 64),
+        (2, 4096, 512, 256, 1, torch.bfloat16, 8192, 512, 96, 64),
+        (4, 512, 256, 256, 1, torch.float16, 512, 512, 64, 64),
+        (4, 1280, 512, 256, 2, torch.bfloat16, 0, 0, 64, 64),
+        (2, 512, 256, 128, 1, torch.bfloat16, 0, 0, 64, 64),
+        (4, 512, 256, 64, 1, torch.float32, 0, 0, 64, 64),
+    )
+    for (
+        rows,
+        hidden,
+        inter,
+        bs,
+        split_k,
+        dtype,
+        exp_up_sh,
+        exp_dn_sh,
+        max_up_v,
+        max_dn_v,
+    ) in compile_cases:
+        compiled = moe_triton.compile_moe_kernels(
+            gt,
+            weight_format="convrot_trellis",
+            logical_dtype=dtype,
+            rows=rows,
+            top_k=9,
+            num_slots=64,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            group_size=64,
+            split_k=split_k,
+            block_size=bs,
         )
-        for (
-            rows,
-            hidden,
-            inter,
-            bs,
-            split_k,
-            dtype,
-            exp_up_sh,
-            exp_dn_sh,
-            max_up_v,
-            max_dn_v,
-        ) in compile_cases:
-            compiled = moe_triton.compile_moe_kernels(
-                gt,
-                weight_format="convrot_trellis",
-                logical_dtype=dtype,
-                rows=rows,
-                top_k=9,
-                num_slots=64,
-                hidden_size=hidden,
-                intermediate_size=inter,
-                group_size=64,
-                split_k=split_k,
-                block_size=bs,
+        up_k = compiled["trellis_int8_gemv_up"]
+        dn_k = compiled["trellis_int8_gemv_down"]
+        assert up_k.metadata.name == "trellis_moe_int8_batched_kernel"
+        assert dn_k.metadata.name == "trellis_moe_int8_batched_kernel"
+        assert up_k.metadata.shared == exp_up_sh
+        assert dn_k.metadata.shared == exp_dn_sh
+        for k_obj, vgpr_cap in ((up_k, max_up_v), (dn_k, max_dn_v)):
+            amdgcn = k_obj.asm["amdgcn"]
+            vgpr_m = re.search(r"\.vgpr_count:\s*(\d+)", amdgcn)
+            sgpr_spill_m = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
+            assert vgpr_m is not None
+            assert int(vgpr_m.group(1)) <= vgpr_cap, (
+                f"gfx1201 {k_obj.metadata.name} vgpr={vgpr_m.group(1)} > {vgpr_cap}"
             )
-            up_k = compiled["trellis_int8_gemv_up"]
-            dn_k = compiled["trellis_int8_gemv_down"]
-            assert up_k.metadata.name == "trellis_moe_int8_batched_kernel"
-            assert dn_k.metadata.name == "trellis_moe_int8_batched_kernel"
-            assert up_k.metadata.shared == exp_up_sh
-            assert dn_k.metadata.shared == exp_dn_sh
-            for k_obj, vgpr_cap in ((up_k, max_up_v), (dn_k, max_dn_v)):
-                amdgcn = k_obj.asm["amdgcn"]
-                vgpr_m = re.search(r"\.vgpr_count:\s*(\d+)", amdgcn)
-                sgpr_spill_m = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
-                assert vgpr_m is not None
-                assert int(vgpr_m.group(1)) <= vgpr_cap, (
-                    f"{arch} {k_obj.metadata.name} vgpr={vgpr_m.group(1)} > {vgpr_cap}"
-                )
-                assert sgpr_spill_m is not None
-                assert int(sgpr_spill_m.group(1)) == 0
-            _assert_amd_trellis_compiled_kernels(compiled, arch)
+            assert sgpr_spill_m is not None
+            assert int(sgpr_spill_m.group(1)) == 0
+        _assert_amd_trellis_compiled_kernels(compiled, "gfx1201")
+
+    canary_batched = moe_triton.compile_moe_kernels(
+        GPUTarget("hip", "gfx1200", 32),
+        weight_format="convrot_trellis",
+        logical_dtype=torch.bfloat16,
+        rows=4,
+        top_k=9,
+        num_slots=64,
+        hidden_size=2048,
+        intermediate_size=512,
+        group_size=64,
+        block_size=256,
+    )
+    assert canary_batched["trellis_int8_gemv_up"].metadata.name == "trellis_moe_int8_batched_kernel"
+    _assert_amd_trellis_compiled_kernels(canary_batched, "gfx1200")
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        GPUTarget("cuda", 86, 32),
+        GPUTarget("cuda", 121, 32),
+        pytest.param(
+            GPUTarget("hip", "gfx1200", 32),
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP is Linux-only"),
+        ),
+    ],
+    ids=["sm86", "sm121", "gfx1200"],
+)
+@pytest.mark.parametrize(
+    ("weight_format", "rows"),
+    [("convrot_int8", 1), ("convrot_int8", 256), ("unquantized", 32)],
+)
+def test_offline_secondary_isa_smoke_canaries(
+    target: GPUTarget,
+    weight_format: Literal["convrot_int8", "unquantized"],
+    rows: int,
+) -> None:
+    """Smoke-check identical/alias ISAs (sm86, sm121, gfx1200) without multiplying matrices."""
+    if target.backend == "cuda":
+        _compile_nvidia_and_assert_clean(
+            target,
+            check_int8_mma=(weight_format == "convrot_int8"),
+            weight_format=weight_format,
+            logical_dtype=torch.bfloat16,
+            rows=rows,
+            top_k=4,
+            num_slots=16,
+            hidden_size=512,
+            intermediate_size=512,
+            group_size=64 if weight_format == "convrot_int8" else 0,
+        )
+    else:
+        compiled = moe_triton.compile_moe_kernels(
+            target,
+            weight_format=weight_format,
+            logical_dtype=torch.bfloat16,
+            rows=rows,
+            top_k=4,
+            num_slots=16,
+            hidden_size=512,
+            intermediate_size=512,
+            group_size=64 if weight_format == "convrot_int8" else 0,
+        )
+        assert compiled
+        for name, kernel in compiled.items():
+            check_spills = not name.startswith("int8_grouped")
+            _assert_clean_amd_compile(kernel, str(target.arch), check_vgpr_spills=check_spills)
 
 
 def _assert_rdna4_batched_edges_compile_and_graph(device: torch.device) -> None:
