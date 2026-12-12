@@ -108,25 +108,26 @@ def _check_maxnreg(val: int | None, *, label: str, field_name: str) -> None:
         raise ValueError(f"{label}: {field_name}={val} must be in 32..255 or None")
 
 
+def _validate_scratch(sc: NvidiaScratchTuning, *, label: str, arch: str | None) -> None:
+    scratch_vals = (
+        sc.tma_large_weight_decoded_bytes,
+        sc.tma_large_weight_max_small_batch,
+        sc.tma_min_row_tile_product,
+    )
+    if all(v is None for v in scratch_vals):
+        return
+    if not all(type(v) is int and v > 0 for v in scratch_vals):
+        raise ValueError(f"{label}: invalid scratch TMA tuning {sc}")
+    if arch is not None and not AcceleratorTarget("cuda", arch).supports_tma:
+        raise ValueError(f"{label}: scratch TMA overrides require TMA hardware")
+
+
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and table-completeness invariants for an NVIDIA tuning table."""
     label = arch or "nvidia"
     if arch is not None and not AcceleratorTarget("cuda", arch).supports_pdl and tuning.use_pdl:
         raise ValueError(f"{label}: use_pdl=True requires PDL hardware")
-    sc = tuning.scratch
-    if sc.tma_large_weight_decoded_bytes is not None:
-        if (
-            sc.tma_large_weight_decoded_bytes <= 0
-            or sc.tma_large_weight_max_small_batch is None
-            or sc.tma_large_weight_max_small_batch <= 0
-            or sc.tma_min_row_tile_product is None
-            or sc.tma_min_row_tile_product <= 0
-        ):
-            raise ValueError(f"{label}: invalid scratch TMA tuning {sc}")
-    elif (
-        sc.tma_large_weight_max_small_batch is not None and sc.tma_large_weight_max_small_batch <= 0
-    ) or (sc.tma_min_row_tile_product is not None and sc.tma_min_row_tile_product <= 0):
-        raise ValueError(f"{label}: invalid scratch thresholds {sc}")
+    _validate_scratch(tuning.scratch, label=label, arch=arch)
 
     gv = tuning.gemv
     if not 1 <= gv.max_rows <= 8 or not gv.rules:

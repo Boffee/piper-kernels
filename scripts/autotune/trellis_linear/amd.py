@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import cache
 
 import torch
@@ -13,6 +13,7 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
     device_sm_count,
 )
+from piper_kernels.ops._linear.convrot.trellis import dispatch as trellis_dispatch
 from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.trellis._amd import kernels as amd_kernels
 from piper_kernels.ops._linear.convrot.trellis._amd import launch as amd_launch
@@ -880,10 +881,118 @@ GEMV_FUSED = register_stage(
     )
 )
 
+
+# ---------------------------------------------------------------------------
+# AMD Infinity Cache Scratch-Decode Budget (writable -> scratch)
+# ---------------------------------------------------------------------------
+
+_AMD_SCRATCH_WORKLOADS: tuple[tuple[int, int, int, int], ...] = (
+    (384, 8192, 12288, 32),
+    (640, 8192, 4096, 256),
+    (640, 8192, 12288, 256),
+)
+
+
+def _prepare_amd_scratch(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[str, amd_tuning.AmdScratchTuning]:
+    prod = amd_tuning.resolve_arch_tuning(target)
+    if prod is None:
+        raise ValueError(f"Unsupported AMD target {target}")
+
+    @cache
+    def make_be(cfg: amd_tuning.AmdScratchTuning) -> amd_backend.AmdBackend:
+        return amd_backend.make_backend(replace(prod, scratch=cfg))
+
+    def runners(_shape: str) -> list[Callable[[amd_tuning.AmdScratchTuning], torch.Tensor]]:
+        out: list[Callable[[amd_tuning.AmdScratchTuning], torch.Tensor]] = []
+        for idx, (rows, n, k, bs) in enumerate(_AMD_SCRATCH_WORKLOADS):
+            fix = make_prepared_fixture(
+                dev,
+                rows=rows,
+                out_features=n,
+                in_features=k,
+                block_size=bs,
+                seed=780 + idx,
+            )
+
+            def _make_runner(
+                f: PreparedLinearFixture = fix,
+            ) -> Callable[[amd_tuning.AmdScratchTuning], torch.Tensor]:
+                def _run(cfg: amd_tuning.AmdScratchTuning) -> torch.Tensor:
+                    return trellis_dispatch.linear_prepared(
+                        f.input_qdata,
+                        f.input_scale,
+                        f.bitstreams,
+                        f.block_scales,
+                        f.scale,
+                        f.row_offsets,
+                        None,
+                        f.block_size,
+                        f.output.dtype,
+                        target=target,
+                        backend=make_be(cfg),
+                    )
+
+                return _run
+
+            out.append(_make_runner())
+        return out
+
+    return StageHarness(runners=runners)
+
+
+SCRATCH = register_stage(
+    StageDefinition[str, amd_tuning.AmdScratchTuning](
+        stage_id="trellis_linear.scratch",
+        backends=("hip",),
+        description=(
+            "Tune AMD scratch decode-budget sizing for Infinity Cache chunked fallback workloads."
+        ),
+        tuning=amd_tuning,
+        patch_field="scratch",
+        shapes=("scratch",),
+        space=(
+            CandidateFamily(
+                amd_tuning.AmdScratchTuning,
+                name="AmdScratchTuning[uniform]",
+                axes={
+                    "default_bytes": (16 * 1024 * 1024, 32 * 1024 * 1024, 64 * 1024 * 1024),
+                    "large_bytes": (16 * 1024 * 1024, 32 * 1024 * 1024, 64 * 1024 * 1024),
+                    "large_min_rows": None,
+                    "large_min_in_features": 0,
+                },
+                where=(
+                    Guard(
+                        "uniform budget keeps large_bytes == default_bytes",
+                        lambda _t, _s, c: c.large_bytes == c.default_bytes,
+                    ),
+                ),
+            ),
+            CandidateFamily(
+                amd_tuning.AmdScratchTuning,
+                name="AmdScratchTuning[tiered]",
+                axes={
+                    "default_bytes": (16 * 1024 * 1024, 32 * 1024 * 1024),
+                    "large_bytes": (64 * 1024 * 1024,),
+                    "large_min_rows": (256, 512, 1024),
+                    "large_min_in_features": (0, 4096, 8192),
+                },
+            ),
+        ),
+        prod_cfg=lambda arch, _s: arch.scratch,
+        build_patch=lambda rep: asdict(rep.results[0].winner),
+        candidate_patch=lambda _s, cfg: asdict(cfg),
+        prepare=_prepare_amd_scratch,
+        coarse_anchor_only=False,
+    )
+)
+
 __all__ = [
     "GEMM",
     "GEMV",
     "GEMV_FUSED",
+    "SCRATCH",
     "build_amd_gemm_rules",
     "build_amd_gemv_fused_rules",
     "build_amd_gemv_rules",

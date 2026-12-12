@@ -13,6 +13,7 @@ from piper_kernels.ops._linear.convrot.trellis.contracts import (
     LinearPlanInputs,
     PreparedLaunchFn,
     TrellisLinearBackend,
+    align16,
 )
 from piper_kernels.weights.trellis import TrellisLayout
 
@@ -29,16 +30,6 @@ class PreparedLinearFixture:
     row_offsets: torch.Tensor
     output: torch.Tensor
     block_size: int
-
-
-def _align16(value: int) -> int:
-    if value % 16 == 0:
-        return 16
-    if value % 8 == 0:
-        return 8
-    if value % 4 == 0:
-        return 4
-    return 1
 
 
 def make_prepared_fixture(
@@ -103,10 +94,10 @@ def fixture_plan_inputs(
         num_sms=num_sms,
         stream_bytes=stream_bytes,
         min_stream_bytes=stream_bytes,
-        x_ptr_align=_align16(fixture.input_qdata.data_ptr()),
-        bs_ptr_align=_align16(fixture.bitstreams.data_ptr()),
-        bs_len_align=_align16(stream_bytes),
-        bscale_ptr_align=_align16(fixture.block_scales.data_ptr()),
+        x_ptr_align=align16(fixture.input_qdata.data_ptr()),
+        bs_ptr_align=align16(fixture.bitstreams.data_ptr()),
+        bs_len_align=align16(stream_bytes),
+        bscale_ptr_align=align16(fixture.block_scales.data_ptr()),
     )
 
 

@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 
+from piper_kernels._validation import reject_autograd
 from piper_kernels.ops._linear import _bias
 
 
@@ -143,15 +144,7 @@ def validate_linear_operands(
         if bias.layout is not torch.strided:
             raise ValueError("ConvRot linear bias must use strided layout")
 
-    if torch.is_grad_enabled() and (
-        input.requires_grad
-        or scale.requires_grad
-        or (extra_grad_tensor is not None and extra_grad_tensor.requires_grad)
-        or (bias is not None and bias.requires_grad)
-    ):
-        raise RuntimeError(
-            "ConvRot linear does not support autograd; detach its inputs or use no_grad"
-        )
+    reject_autograd(input, scale, extra_grad_tensor, bias, operator="ConvRot linear")
     return None if bias is None else bias.contiguous()
 
 

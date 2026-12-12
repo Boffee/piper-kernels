@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import cache
 
 import torch
 from triton.backends.compiler import GPUTarget
 
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels.ops._linear.convrot.int8 import dispatch as convrot_int8_dispatch
+from piper_kernels.ops._linear.convrot.trellis import dispatch as trellis_dispatch
 from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nv_backend
 from piper_kernels.ops._linear.convrot.trellis._nvidia import kernels as nv_kernels
 from piper_kernels.ops._linear.convrot.trellis._nvidia import launch as nv_launch
@@ -18,6 +20,7 @@ from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nv_tunin
 from .._precompile import is_capturing
 from ..engine import (
     CandidateFamily,
+    FixedCandidate,
     Guard,
     Refine,
     StageDefinition,
@@ -25,6 +28,7 @@ from ..engine import (
     StageReport,
     bound_sort_key,
     compiled_spills,
+    compress_crossover_threshold,
     compress_rules,
     prune_subsumed_rules,
     register_stage,
@@ -293,9 +297,9 @@ def _make_multi_gemv_spill_probe(
     target: AcceleratorTarget, *, use_pdl: bool
 ) -> Callable[[int, int, int, int, int], int]:
     """Build a memoized multi-projection GEMV offline spill probe matching CI zero-spill checks."""
-    cap = target.cuda_capability
-    assert cap is not None
-    gpu_target = GPUTarget("cuda", cap[0] * 10 + cap[1], 32)
+    assert target.architecture is not None
+    assert target.architecture.startswith("sm")
+    gpu_target = GPUTarget("cuda", int(target.architecture.removeprefix("sm")), 32)
     captured: set[tuple[int, int, int, int, int]] = set()
     memo: dict[tuple[int, int, int, int, int], int] = {}
 
@@ -476,9 +480,353 @@ GEMV = register_stage(
     )
 )
 
+
+# ---------------------------------------------------------------------------
+# NVIDIA Decode GEMV PDL Flag (writable -> use_pdl)
+# ---------------------------------------------------------------------------
+
+_NVIDIA_PDL_WORKLOADS: tuple[tuple[int, int, int, int], ...] = (
+    (1, 4096, 4096, 256),
+    (2, 4096, 4096, 256),
+    (4, 4096, 4096, 256),
+    (1, 4096, 4096, 128),
+    (4, 4096, 4096, 128),
+)
+
+
+def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, bool]:
+    prod = nv_tuning.resolve_arch_tuning(target)
+    if prod is None:
+        raise ValueError(f"Unsupported NVIDIA target {target}")
+    num_sms = max(1, device_sm_count(dev))
+
+    @cache
+    def make_be(use_pdl: bool) -> nv_backend.NvidiaBackend:
+        return nv_backend.make_backend(replace(prod, use_pdl=use_pdl))
+
+    @cache
+    def _spill_fixture(bs: int, rows: int) -> tuple[PreparedLinearFixture, torch.Tensor]:
+        fix = make_prepared_fixture(
+            dev,
+            rows=rows,
+            out_features=256,
+            in_features=max(4096, 32 * bs),
+            block_size=bs,
+            seed=930 + bs + rows,
+        )
+        return fix, torch.zeros(256, device=dev, dtype=torch.bfloat16)
+
+    def spills(_shape: str, use_pdl: bool) -> int:
+        multi_spills = _make_multi_gemv_spill_probe(target, use_pdl=use_pdl)
+        probes: list[Callable[[], object]] = []
+        worst_multi = 0
+        for bs, rows in ((256, 1), (256, 4), (128, 1), (128, 4)):
+            fix, bias = _spill_fixture(bs, rows)
+            cfg = nv_tuning.match_gemv_config(
+                prod, block_size=bs, rows=rows, out_features=4096, num_sms=num_sms
+            )
+            num_warps = cfg.warps_k if cfg.warps_k > 1 else cfg.warps_n
+            base_spec = nv_launch.NvidiaGemvLaunch(
+                block_m=rows,
+                block_k=128,
+                num_warps=num_warps,
+                rows_per_warp=cfg.rows_per_warp,
+                split_k=1,
+                warps_k=cfg.warps_k,
+                maxnreg=cfg.maxnreg,
+                use_pdl=use_pdl,
+            )
+            for probe_bias, spec in (
+                (None, base_spec),
+                (bias, replace(base_spec, maxnreg=None)),
+            ):
+                probes.append(
+                    lambda f=fix, b=probe_bias, s=spec: nv_launch.launch_gemv(
+                        f.input_qdata,
+                        f.input_scale,
+                        f.bitstreams,
+                        f.block_scales,
+                        f.scale,
+                        f.row_offsets,
+                        b,
+                        f.output,
+                        spec=s,
+                    )
+                )
+            worst_multi = max(
+                worst_multi,
+                multi_spills(bs, rows, num_warps, cfg.rows_per_warp, cfg.warps_k),
+            )
+        single_spills = triton_spills(nv_kernels.trellis_dp4a_w8a8_gemv_kernel, probes)
+        return max(single_spills, worst_multi)
+
+    def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:
+        out: list[Callable[[bool], torch.Tensor]] = []
+        for idx, (rows, n, k, bs) in enumerate(_NVIDIA_PDL_WORKLOADS):
+            gen = torch.Generator(device=dev).manual_seed(500 + idx)
+            x = torch.randn((rows, k), generator=gen, device=dev, dtype=torch.bfloat16) * 0.1
+            int8_be = convrot_int8_dispatch.select_linear_backend(x, target=target)
+            if int8_be is None:
+                raise ValueError(f"Unsupported NVIDIA ConvRot INT8 target {target}")
+            fix = make_prepared_fixture(
+                dev, rows=rows, out_features=n, in_features=k, block_size=bs, seed=510 + idx
+            )
+
+            def _make_runner(
+                inp_x: torch.Tensor = x,
+                f: PreparedLinearFixture = fix,
+                be_int8: convrot_int8_dispatch.LinearBackend = int8_be,
+                block_size: int = bs,
+            ) -> Callable[[bool], torch.Tensor]:
+                def _run(use_pdl: bool) -> torch.Tensor:
+                    q_data, q_scale = be_int8.prepare_input(inp_x, block_size, target=target)
+                    return trellis_dispatch.linear_prepared(
+                        q_data,
+                        q_scale,
+                        f.bitstreams,
+                        f.block_scales,
+                        f.scale,
+                        f.row_offsets,
+                        None,
+                        block_size,
+                        inp_x.dtype,
+                        target=target,
+                        backend=make_be(use_pdl),
+                    )
+
+                return _run
+
+            out.append(_make_runner())
+        return out
+
+    return StageHarness(runners=runners, spills=spills)
+
+
+USE_PDL = register_stage(
+    StageDefinition[str, bool](
+        stage_id="trellis_linear.use_pdl",
+        backends=("cuda",),
+        description=(
+            "Tune NVIDIA top-level use_pdl flag for decode producer->GEMV overlap with spill check."
+        ),
+        tuning=nv_tuning,
+        patch_field="use_pdl",
+        shapes=("decode",),
+        space=(
+            FixedCandidate(False, reason="standard launch (PDL disabled)"),
+            FixedCandidate(
+                True,
+                reason="PDL gdc_wait + gdc_launch_dependents",
+                when=Guard("requires hardware PDL support", lambda t, _s: t.supports_pdl),
+            ),
+        ),
+        spill_key=lambda _s, on: on,
+        prod_cfg=lambda arch, _s: arch.use_pdl,
+        build_patch=lambda rep: rep.results[0].winner,
+        candidate_patch=lambda _s, on: on,
+        prepare=_prepare_nv_use_pdl,
+        coarse_anchor_only=False,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# NVIDIA L2 Small-Weight GEMM Crossover (writable -> gemm.l2_small_weight_max_rows)
+# ---------------------------------------------------------------------------
+
+_NVIDIA_L2_SMALL_WORKLOADS: tuple[tuple[int, int, int], ...] = (
+    (4096, 4096, 256),
+    (4096, 2048, 256),
+    (4096, 4096, 128),
+)
+
+
+def _build_nv_gemm_l2_crossover_patch(
+    report: StageReport[int, bool],
+) -> dict[str, int | None]:
+    cutoff = compress_crossover_threshold(report.results, key=int)
+    max_m = max(r.shape for r in report.results)
+    return {"l2_small_weight_max_rows": None if cutoff >= max_m else max(9, cutoff)}
+
+
+def _prepare_nv_gemm_l2_crossover(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[int, bool]:
+    prod = nv_tuning.resolve_arch_tuning(target)
+    if prod is None:
+        raise ValueError(f"Unsupported NVIDIA target {target}")
+
+    @cache
+    def make_be(rows: int, use_fused: bool) -> nv_backend.NvidiaBackend:
+        limit = None if use_fused else max(9, rows // 2)
+        return nv_backend.make_backend(
+            replace(prod, gemm=replace(prod.gemm, l2_small_weight_max_rows=limit))
+        )
+
+    def runners(rows: int) -> list[Callable[[bool], torch.Tensor]]:
+        out: list[Callable[[bool], torch.Tensor]] = []
+        for idx, (n, k, bs) in enumerate(_NVIDIA_L2_SMALL_WORKLOADS):
+            fix = make_prepared_fixture(
+                dev,
+                rows=rows,
+                out_features=n,
+                in_features=k,
+                block_size=bs,
+                seed=620 + rows + idx,
+            )
+
+            def _make_runner(
+                f: PreparedLinearFixture = fix, m: int = rows
+            ) -> Callable[[bool], torch.Tensor]:
+                def _run(use_fused: bool) -> torch.Tensor:
+                    return trellis_dispatch.linear_prepared(
+                        f.input_qdata,
+                        f.input_scale,
+                        f.bitstreams,
+                        f.block_scales,
+                        f.scale,
+                        f.row_offsets,
+                        None,
+                        f.block_size,
+                        f.output.dtype,
+                        target=target,
+                        backend=make_be(m, use_fused),
+                    )
+
+                return _run
+
+            out.append(_make_runner())
+        return out
+
+    return StageHarness(runners=runners)
+
+
+GEMM_L2_CROSSOVER = register_stage(
+    StageDefinition[int, bool](
+        stage_id="trellis_linear.gemm_l2_crossover",
+        backends=("cuda",),
+        description=(
+            "Tune NVIDIA gemm.l2_small_weight_max_rows crossover for fused GEMM vs scratch decode."
+        ),
+        tuning=nv_tuning,
+        patch_field="gemm",
+        shapes=_NVIDIA_GEMM_SHAPES,
+        space=(
+            FixedCandidate(True, reason="fused SMEM W8A8 GEMM"),
+            FixedCandidate(False, reason="chunked scratch-decode + ConvRot INT8 fallback"),
+        ),
+        prod_cfg=lambda arch, m: (
+            m <= nv_tuning.gemm_max_rows(arch, out_features=4096, in_features=4096)
+        ),
+        build_patch=_build_nv_gemm_l2_crossover_patch,
+        candidate_patch=lambda m, use_fused: {
+            "l2_small_weight_max_rows": (None if m >= 256 else m) if use_fused else max(9, m // 2)
+        },
+        prepare=_prepare_nv_gemm_l2_crossover,
+        coarse_anchor_only=False,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# NVIDIA TMA Scratch-Decode Budget Overrides (writable -> scratch)
+# ---------------------------------------------------------------------------
+
+_NVIDIA_SCRATCH_WORKLOADS: tuple[tuple[int, int, int, int], ...] = tuple(
+    (rows, n, k, bs)
+    for rows in (384, 512, 768)
+    for n, k, bs in ((8192, 4096, 256), (16384, 8192, 256))
+)
+
+
+def _prepare_nv_scratch(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[str, nv_tuning.NvidiaScratchTuning]:
+    prod = nv_tuning.resolve_arch_tuning(target)
+    if prod is None:
+        raise ValueError(f"Unsupported NVIDIA target {target}")
+
+    @cache
+    def make_be(cfg: nv_tuning.NvidiaScratchTuning) -> nv_backend.NvidiaBackend:
+        return nv_backend.make_backend(replace(prod, scratch=cfg))
+
+    def runners(_shape: str) -> list[Callable[[nv_tuning.NvidiaScratchTuning], torch.Tensor]]:
+        out: list[Callable[[nv_tuning.NvidiaScratchTuning], torch.Tensor]] = []
+        for idx, (rows, n, k, bs) in enumerate(_NVIDIA_SCRATCH_WORKLOADS):
+            fix = make_prepared_fixture(
+                dev,
+                rows=rows,
+                out_features=n,
+                in_features=k,
+                block_size=bs,
+                seed=740 + idx,
+            )
+
+            def _make_runner(
+                f: PreparedLinearFixture = fix,
+            ) -> Callable[[nv_tuning.NvidiaScratchTuning], torch.Tensor]:
+                def _run(cfg: nv_tuning.NvidiaScratchTuning) -> torch.Tensor:
+                    return trellis_dispatch.linear_prepared(
+                        f.input_qdata,
+                        f.input_scale,
+                        f.bitstreams,
+                        f.block_scales,
+                        f.scale,
+                        f.row_offsets,
+                        None,
+                        f.block_size,
+                        f.output.dtype,
+                        target=target,
+                        backend=make_be(cfg),
+                    )
+
+                return _run
+
+            out.append(_make_runner())
+        return out
+
+    return StageHarness(runners=runners)
+
+
+SCRATCH = register_stage(
+    StageDefinition[str, nv_tuning.NvidiaScratchTuning](
+        stage_id="trellis_linear.scratch",
+        backends=("cuda",),
+        description=(
+            "Tune NVIDIA scratch TMA decode-budget overrides on chunked fallback workloads."
+        ),
+        tuning=nv_tuning,
+        patch_field="scratch",
+        shapes=("scratch",),
+        space=(
+            FixedCandidate(
+                nv_tuning.NvidiaScratchTuning(),
+                reason="default scratch budget (TMA overrides disabled)",
+            ),
+            CandidateFamily(
+                nv_tuning.NvidiaScratchTuning,
+                when=Guard("requires TMA hardware", lambda t, _s: t.supports_tma),
+                axes={
+                    "tma_large_weight_decoded_bytes": (64 * 1024 * 1024, 128 * 1024 * 1024),
+                    "tma_large_weight_max_small_batch": (64, 128, 256),
+                    "tma_min_row_tile_product": (4608, 9216, 18432),
+                },
+            ),
+        ),
+        prod_cfg=lambda arch, _s: arch.scratch,
+        build_patch=lambda rep: asdict(rep.results[0].winner),
+        candidate_patch=lambda _s, cfg: asdict(cfg),
+        prepare=_prepare_nv_scratch,
+        coarse_anchor_only=False,
+    )
+)
+
 __all__ = [
     "GEMM",
+    "GEMM_L2_CROSSOVER",
     "GEMV",
+    "SCRATCH",
+    "USE_PDL",
     "build_nvidia_gemm_rules",
     "build_nvidia_gemv_rules",
 ]

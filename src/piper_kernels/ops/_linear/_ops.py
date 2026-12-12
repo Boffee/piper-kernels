@@ -741,15 +741,8 @@ def _validate_prepare_metadata(
         raise ValueError(
             f"Linear input must match the weight's logical dtype, got {input_dtype}/{weight_dtype}"
         )
-    if (
-        (weight.ndim == 3 or isinstance(weight, QuantizedWeight))
-        and torch.is_grad_enabled()
-        and input.requires_grad
-    ):
-        raise RuntimeError(
-            "Quantized or MoE input preparation does not support autograd; "
-            "detach inputs or use no_grad"
-        )
+    if weight.ndim == 3 or isinstance(weight, QuantizedWeight):
+        _reject_autograd(input, operator="Quantized or MoE input preparation")
     return in_features, leading_shape, grouped_in_row, flatten_groups
 
 
@@ -1442,12 +1435,7 @@ def _validate_weight_contract(
         weight._require_matrix("linear")
         validate_int8_storage(weight.qdata, weight.scale, weight.group_size, weight_dtype)
         validate_int8_activation_scale(weight.act_per_tensor_scale, device)
-        if torch.is_grad_enabled() and (
-            weight.scale.requires_grad or (bias is not None and bias.requires_grad)
-        ):
-            raise RuntimeError(
-                "ConvRot linear does not support autograd; detach its inputs or use no_grad"
-            )
+        _reject_autograd(weight.scale, bias, operator="ConvRot linear")
         return
     if _is_convrot_trellis(weight):
         validate_trellis_storage(
@@ -1461,14 +1449,7 @@ def _validate_weight_contract(
             act_per_tensor_scale=weight.act_per_tensor_scale,
             require_contiguous=True,
         )
-        if torch.is_grad_enabled() and (
-            weight.scale.requires_grad
-            or weight.block_scales.requires_grad
-            or (bias is not None and bias.requires_grad)
-        ):
-            raise RuntimeError(
-                "ConvRot linear does not support autograd; detach its inputs or use no_grad"
-            )
+        _reject_autograd(weight.scale, weight.block_scales, bias, operator="ConvRot linear")
         return
 
 
@@ -1528,17 +1509,8 @@ def _execute_validated_linear_prepared(
 
     if _is_convrot_trellis(weight):
         assert prepared.scale is not None
-        return trellis_ops.linear(
-            prepared.data,
-            weight.bitstreams,
-            weight.block_scales,
-            weight.scale,
-            weight.row_offsets,
-            canonical_bias,
-            weight.block_size,
-            weight.group_size,
-            prepared.scale,
-            weight.dtype,
+        return trellis_ops.run_prepared_linear(
+            prepared.data, prepared.scale, weight, canonical_bias
         )
 
     return F.linear(prepared.data, weight, canonical_bias)
@@ -1567,10 +1539,7 @@ def _validate_prepared_int8_snapshot(
         or not same_tensor_storage(prepared.input_scale_source, expected_scale_source)
     ):
         raise ValueError(f"Prepared activation is incompatible with {weight_type_name} weight")
-    if torch.is_grad_enabled() and prepared.scale.requires_grad:
-        raise RuntimeError(
-            "ConvRot linear does not support autograd; detach its inputs or use no_grad"
-        )
+    _reject_autograd(prepared.scale, operator="ConvRot linear")
 
 
 def _validate_prepared_dense_snapshot(prepared: PreparedActivation) -> None:
@@ -1816,16 +1785,13 @@ def _execute_batched_projections(
             continue
         prepared = prepared_per_spec[entries[0][0]][1]
         assert prepared.scale is not None
-        batch_outs = trellis_ops.linear_projections(
+        batch_outs = trellis_ops.run_linear_projections(
             prepared.data,
             prepared.scale,
-            [w.bitstreams for _, w, _ in entries],
-            [w.block_scales for _, w, _ in entries],
-            [w.scale for _, w, _ in entries],
-            [w.row_offsets for _, w, _ in entries],
+            [w for _, w, _ in entries],
             [b for _, _, b in entries],
-            block_size,
-            logical_dtype,
+            block_size=block_size,
+            logical_dtype=logical_dtype,
         )
         for (idx, _, _), out in zip(entries, batch_outs, strict=True):
             outputs[idx] = out

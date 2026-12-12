@@ -162,6 +162,10 @@
   "sm121": {
     "inherits": "sm120",
     "provenance": {"source": "manual"},
-    "scratch": {"tma_large_weight_decoded_bytes": null}
+    "scratch": {
+      "tma_large_weight_decoded_bytes": null,
+      "tma_large_weight_max_small_batch": null,
+      "tma_min_row_tile_product": null
+    }
   }
 }

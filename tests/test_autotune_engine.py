@@ -849,8 +849,15 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
         "trellis_linear.gemm",
         "trellis_linear.gemv",
         "trellis_linear.gemv_fused",
+        "trellis_linear.scratch",
     ]
-    assert [s.stage_id for s in cuda_linear] == ["trellis_linear.gemm", "trellis_linear.gemv"]
+    assert [s.stage_id for s in cuda_linear] == [
+        "trellis_linear.gemm",
+        "trellis_linear.gemv",
+        "trellis_linear.use_pdl",
+        "trellis_linear.gemm_l2_crossover",
+        "trellis_linear.scratch",
+    ]
 
     # --describe formatting succeeds on CPU for both trellis_kv and trellis_linear stages,
     # including partial-shape subsets (must not drop candidates on missing catch-all dims).
@@ -861,9 +868,13 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
         (hip_stages[1], gfx1201, "TailConfig", "14/14"),
         (cuda_linear[0], sm120, "NvidiaGemmRegimeConfig", "5/5"),
         (cuda_linear[1], sm120, "NvidiaGemvConfig", "48/48"),
+        (cuda_linear[2], sm120, "PDL", "1/1"),
+        (cuda_linear[3], sm120, "fused SMEM W8A8 GEMM", "5/5"),
+        (cuda_linear[4], sm120, "NvidiaScratchTuning", "1/1"),
         (hip_linear[0], gfx1201, "AmdGemmTileConfig", "14/14"),
         (hip_linear[1], gfx1201, "AmdGemvSplitkConfig", "13/13"),
         (hip_linear[2], gfx1201, "AmdGemvFusedConfig", "20/20"),
+        (hip_linear[3], gfx1201, "AmdScratchTuning", "1/1"),
     ):
         desc = engine.describe_stage_space(stage_defn, tgt)
         assert token in desc
@@ -882,8 +893,11 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
         ("ops/_linear/convrot/trellis/_amd", "gemv", "writable"),
         ("ops/_linear/convrot/trellis/_amd", "gemv_fused", "writable"),
         ("ops/_linear/convrot/trellis/_amd", "gemm", "writable"),
+        ("ops/_linear/convrot/trellis/_amd", "scratch", "writable"),
+        ("ops/_linear/convrot/trellis/_nvidia", "use_pdl", "writable"),
         ("ops/_linear/convrot/trellis/_nvidia", "gemm", "writable"),
         ("ops/_linear/convrot/trellis/_nvidia", "gemv", "writable"),
+        ("ops/_linear/convrot/trellis/_nvidia", "scratch", "writable"),
     ]
 
     # Duplicate registrations and invalid stage attributes fail loudly.
@@ -1933,32 +1947,13 @@ def test_scalar_and_regime_crossover_patch_stages_end_to_end(tmp_path: Path) -> 
     )
     assert not changed_again
 
-    # 2. Top-level scalar stage patching pdl_epilogue directly (validate_tuning filters SM8x True).
-    pdl_epilogue_stage = engine.StageDefinition(
-        stage_id="trellis_kv.pdl_epilogue",
-        backends=("cuda",),
-        description="Tune top-level pdl_epilogue flag",
-        tuning=nv_stages.nv_tuning,
-        patch_field="pdl_epilogue",
-        shapes=("all",),
-        space=(
-            engine.FixedCandidate(False, reason="PDL epilogue off"),
-            engine.FixedCandidate(
-                True,
-                reason="PDL epilogue on",
-                when=engine.Guard("requires PDL support", lambda t, _s: t.supports_pdl),
-            ),
-        ),
-        prod_cfg=lambda arch, _s: arch.pdl_epilogue,
-        build_patch=lambda rep: rep.results[0].winner,
-        candidate_patch=lambda _s, val: val,
-        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
-    )
-    engine.validate_stage_space(pdl_epilogue_stage)
-    nv_dest = tmp_path / "nv_tuning.json"
-    shutil.copy(_NVIDIA_TUNING_JSON, nv_dest)
+    # 2. Top-level scalar stage patching use_pdl directly (validate_tuning filters SM8x True).
+    use_pdl_stage = nv_linear_stages.USE_PDL
+    engine.validate_stage_space(use_pdl_stage)
+    nv_dest = tmp_path / "nv_linear_tuning.json"
+    shutil.copy(nv_linear_stages.nv_tuning.TUNING_DATA_PATH, nv_dest)
     _, changed_nv = engine.write_stage_patch(
-        pdl_epilogue_stage,
+        use_pdl_stage,
         AcceleratorTarget("cuda", "sm120"),
         False,
         provenance={"source": "autotuned", "gpu": "RTX 5090"},
@@ -1966,8 +1961,8 @@ def test_scalar_and_regime_crossover_patch_stages_end_to_end(tmp_path: Path) -> 
     )
     assert changed_nv
     written_nv = json.loads(nv_dest.read_text(encoding="utf-8"))
-    assert written_nv["sm120"]["pdl_epilogue"] is False
-    assert written_nv["sm120"]["provenance"]["pdl_epilogue"]["gpu"] == "RTX 5090"
+    assert written_nv["sm120"]["use_pdl"] is False
+    assert written_nv["sm120"]["provenance"]["use_pdl"]["gpu"] == "RTX 5090"
 
     # 3. StageDefinition guards reject conflicting or incomplete patch_field definitions.
     dummy_space = (engine.FixedCandidate(True, reason="test"),)
@@ -2016,7 +2011,7 @@ def test_patch_contract_rejects_dataclasses_and_preserves_inherits_default_overr
 ) -> None:
     """Verify inherits default-value overrides reload exactly and dataclass patches are rejected."""
     qkv_t = nv_qkv_stages.nv_tuning
-    nv_t = nv_stages.nv_tuning
+    nv_lin_t = nv_linear_stages.nv_tuning
 
     pdl_tokens_stage = nv_qkv_stages.PREPARE_PDL
     qkv_dest = tmp_path / "qkv_inherits.json"
@@ -2042,32 +2037,19 @@ def test_patch_contract_rejects_dataclasses_and_preserves_inherits_default_overr
     assert reloaded_qkv["sm121"].prepare.pdl_max_tokens == 0
     assert reloaded_qkv["sm121"].prepare.rules == sm120_rules
 
-    # Child sm121 inherits sm120 (pdl_epilogue=True); writing default False must shadow parent.
-    pdl_epilogue_stage = engine.StageDefinition(
-        stage_id="trellis_kv.pdl_epilogue",
-        backends=("cuda",),
-        description="Tune top-level pdl_epilogue flag",
-        tuning=nv_t,
-        patch_field="pdl_epilogue",
-        shapes=("all",),
-        space=(engine.FixedCandidate(False, reason="off"),),
-        prod_cfg=lambda arch, _s: arch.pdl_epilogue,
-        build_patch=lambda rep: rep.results[0].winner,
-        candidate_patch=lambda _s, val: val,
-        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
-    )
-    nv_dest = tmp_path / "nv_inherits.json"
-    shutil.copy(_NVIDIA_TUNING_JSON, nv_dest)
-    _, changed_ep = engine.write_stage_patch(
-        pdl_epilogue_stage,
+    # Child sm121 inherits sm120 (use_pdl=True); writing default False must shadow parent.
+    nv_dest = tmp_path / "nv_linear_inherits.json"
+    shutil.copy(nv_lin_t.TUNING_DATA_PATH, nv_dest)
+    _, changed_pdl = engine.write_stage_patch(
+        nv_linear_stages.USE_PDL,
         AcceleratorTarget("cuda", "sm121"),
         False,
         dest_override=nv_dest,
     )
-    assert changed_ep
-    reloaded_nv = engine.load_arch_tunings(nv_dest, nv_t.NvidiaArchTuning, tag_types=nv_t.TAG_TYPES)
-    assert reloaded_nv["sm120"].pdl_epilogue is True
-    assert reloaded_nv["sm121"].pdl_epilogue is False
+    assert changed_pdl
+    reloaded_nv = engine.load_arch_tunings(nv_dest, nv_lin_t.NvidiaArchTuning)
+    assert reloaded_nv["sm120"].use_pdl is True
+    assert reloaded_nv["sm121"].use_pdl is False
 
     # Whole sub-dataclass or nested dataclass patches are rejected (prevents inherits default leak).
     whole_prepare = qkv_t.ARCH_TUNINGS["sm120"].prepare
