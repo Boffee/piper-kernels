@@ -1482,6 +1482,20 @@ def test_convrot_int8_conv3d_rule_compression() -> None:
             amd_conv3d_stages._match_amd_convolution_prod(amd_conv_rebuilt, res.shape) == res.winner
         )
 
+    # INT8 preparation parity permits rare <=1-LSB FP32 tie-crossings and rejects real drift.
+    ref_q = torch.zeros(4096, dtype=torch.int8)
+    assert engine.default_int8_parity(ref_q, ref_q.clone())
+    one_lsb = ref_q.clone()
+    one_lsb[0] = 1
+    assert engine.default_int8_parity(ref_q, one_lsb)
+    two_lsb = ref_q.clone()
+    two_lsb[0] = 2
+    assert not engine.default_int8_parity(ref_q, two_lsb)
+    many_lsb = torch.zeros(1000, dtype=torch.int8)
+    many_lsb_out = many_lsb.clone()
+    many_lsb_out[:10] = 1
+    assert not engine.default_int8_parity(many_lsb, many_lsb_out)
+
 
 def test_qkv_prepare_autotune_describe_and_rule_compression() -> None:
     """Verify qkv_prepare stage discovery, coverage, 2-D compression, and zero-spill probes."""
