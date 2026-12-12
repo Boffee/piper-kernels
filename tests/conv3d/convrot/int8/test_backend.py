@@ -292,7 +292,8 @@ def test_amd_convolution_plan_contracts():
                 conv = plan.convolution
                 assert plan.lds_only_fences
                 assert not plan.use_weight_descriptor
-                assert conv.num_stages == 2
+                assert conv.num_stages >= 2
+                assert conv.num_stages in amd_tuning.CONV_NUM_STAGES_VALUES
                 assert conv.num_warps in (4, 8)
                 if conv.block_n == 256:
                     assert outputs % 256 == 0

@@ -24,12 +24,14 @@ from ..contracts import tile_count
 PREP_BLOCK_M_VALUES = (1, 2, 4, 8, 16, 32)
 PREP_NUM_WARPS_VALUES = (2, 4, 8)
 PREP_MAX_TILE_ELEMENTS = 4096
+PREP_MAX_ELEMENTS_PER_LANE = 32
 CONV_BLOCK_M_VALUES = (16, 32, 64, 128)
 CONV_BLOCK_N_VALUES = (32, 64, 128, 256)
 CONV_BLOCK_K_VALUES = (32, 64, 128, 256)
 CONV_NUM_WARPS_VALUES = (4, 8)
 CONV_NUM_STAGES_VALUES = (1, 2, 3)
 CONV_MAX_ACCUM_VGPRS_PER_LANE = 128
+CONV_MAX_LDS_BYTES = 65_536
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,10 +117,23 @@ def validate_preparation_config(
             f"{label}: preparation tile {cfg.block_m}x{effective_channels} exceeds "
             f"{PREP_MAX_TILE_ELEMENTS} elements"
         )
+    elems_per_lane = (cfg.block_m * effective_channels) // (32 * cfg.num_warps)
+    if elems_per_lane > PREP_MAX_ELEMENTS_PER_LANE:
+        raise ValueError(
+            f"{label}: preparation tile {cfg.block_m}x{effective_channels}/{cfg.num_warps}w "
+            f"needs {elems_per_lane} elements/lane (max {PREP_MAX_ELEMENTS_PER_LANE})"
+        )
+
+
+def _conv_lds_bytes(cfg: AmdConvolutionConfig) -> int:
+    """Return the software-pipelined RDNA4 LDS tile footprint in bytes for ``cfg``."""
+    if cfg.num_stages <= 1:
+        return max(cfg.block_m, cfg.block_n) * cfg.block_k
+    return (cfg.block_m + cfg.block_n) * cfg.block_k * (cfg.num_stages - 1)
 
 
 def validate_convolution_config(cfg: AmdConvolutionConfig, *, arch: str | None = None) -> None:
-    """Validate physical tile, warp, pipeline, and wave32 VGPR bounds for AMD Conv3D."""
+    """Validate physical tile, warp, pipeline, VGPR, and LDS bounds for AMD Conv3D."""
     label = arch or "amd"
     for name, allowed in (
         ("block_m", CONV_BLOCK_M_VALUES),
@@ -135,6 +150,12 @@ def validate_convolution_config(cfg: AmdConvolutionConfig, *, arch: str | None =
         raise ValueError(
             f"{label}: convolution tile {cfg.block_m}x{cfg.block_n}/{cfg.num_warps}w needs "
             f"{accum_vgprs} accumulator VGPRs/lane (max {CONV_MAX_ACCUM_VGPRS_PER_LANE})"
+        )
+    lds_bytes = _conv_lds_bytes(cfg)
+    if lds_bytes > CONV_MAX_LDS_BYTES:
+        raise ValueError(
+            f"{label}: convolution LDS stage footprint {lds_bytes} bytes exceeds "
+            f"RDNA4 64 KiB LDS capacity ({CONV_MAX_LDS_BYTES}): {cfg}"
         )
 
 
@@ -270,9 +291,11 @@ __all__ = [
     "CONV_BLOCK_M_VALUES",
     "CONV_BLOCK_N_VALUES",
     "CONV_MAX_ACCUM_VGPRS_PER_LANE",
+    "CONV_MAX_LDS_BYTES",
     "CONV_NUM_STAGES_VALUES",
     "CONV_NUM_WARPS_VALUES",
     "PREP_BLOCK_M_VALUES",
+    "PREP_MAX_ELEMENTS_PER_LANE",
     "PREP_MAX_TILE_ELEMENTS",
     "PREP_NUM_WARPS_VALUES",
     "TUNING_DATA_PATH",

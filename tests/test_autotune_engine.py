@@ -1373,7 +1373,7 @@ def test_convrot_int8_conv3d_rule_compression() -> None:
         (nv_conv3d_stages.PREPARATION, sm120, "NvidiaPreparationConfig", "16/16"),
         (nv_conv3d_stages.CONVOLUTION, sm120, "NvidiaConvolutionConfig", "24/24"),
         (nv_conv3d_stages.CONVOLUTION, sm89, "NvidiaConvolutionConfig", "24/24"),
-        (amd_conv3d_stages.PREPARATION, gfx1201, "AmdPreparationConfig", "5/5"),
+        (amd_conv3d_stages.PREPARATION, gfx1201, "AmdPreparationConfig", "6/6"),
         (amd_conv3d_stages.CONVOLUTION, gfx1201, "AmdConvolutionConfig", "25/25"),
     ):
         desc = engine.describe_stage_space(stage_defn, tgt)
@@ -1495,6 +1495,68 @@ def test_convrot_int8_conv3d_rule_compression() -> None:
     many_lsb_out = many_lsb.clone()
     many_lsb_out[:10] = 1
     assert not engine.default_int8_parity(many_lsb, many_lsb_out)
+
+
+def test_convrot_int8_conv3d_amd_boundaries_and_zero_spill() -> None:
+    """Verify AMD Conv3D rule-builder boundary contracts and live RDNA4 zero-spill probes."""
+    amd_1201 = amd_conv3d_stages.amd_tuning.ARCH_TUNINGS["gfx1201"]
+    amd_conv_results = tuple(
+        engine.ShapeResult(
+            shape=shape,
+            winner=amd_conv3d_stages._match_amd_convolution_prod(amd_1201, shape),
+            winner_ms=0.1,
+            winner_spills=0,
+            prod_cfg=amd_conv3d_stages._match_amd_convolution_prod(amd_1201, shape),
+            prod_ms=0.1,
+            evaluated=1,
+        )
+        for shape in amd_conv3d_stages.CONVOLUTION.shapes
+    )
+    amd_conv_rules = amd_conv3d_stages.build_amd_convolution_rules(
+        engine.StageReport("convrot_int8_conv3d.convolution", amd_conv_results, 0.0, 0.0, 0.0)
+    )
+    amd_conv_rebuilt = engine.replace(
+        amd_1201, convolution=engine.replace(amd_1201.convolution, rules=amd_conv_rules)
+    )
+    # Narrow outputs / tiny rows keep block_n=64; unaligned outputs (384) keep wide 128-col tiles.
+    assert (
+        amd_conv3d_stages.amd_tuning.match_convolution_config(
+            amd_conv_rebuilt, rows=3072, outputs=32
+        ).block_n
+        == 64
+    )
+    assert (
+        amd_conv3d_stages.amd_tuning.match_convolution_config(
+            amd_conv_rebuilt, rows=18, outputs=384
+        ).block_n
+        == 64
+    )
+    assert (
+        amd_conv3d_stages.amd_tuning.match_convolution_config(
+            amd_conv_rebuilt, rows=20160, outputs=384
+        ).block_n
+        == 128
+    )
+
+    if rdna4_available():
+        dev = torch.device("cuda:0")
+        target = AcceleratorTarget.from_device(dev)
+        prep_harness = amd_conv3d_stages.PREPARATION.prepare(dev, target)
+        conv_harness = amd_conv3d_stages.CONVOLUTION.prepare(dev, target)
+        assert prep_harness.spills is not None
+        assert conv_harness.spills is not None
+        for arch_name in ("gfx1200", "gfx1201"):
+            arch_tbl = amd_conv3d_stages.amd_tuning.ARCH_TUNINGS[arch_name]
+            for prep_rule in arch_tbl.preparation.rules:
+                assert prep_harness.spills(prep_rule.max_channels, prep_rule.cfg) == 0, (
+                    arch_name,
+                    prep_rule,
+                )
+            for conv_rule in arch_tbl.convolution.rules:
+                assert conv_harness.spills((1280, 256), conv_rule.cfg) == 0, (
+                    arch_name,
+                    conv_rule,
+                )
 
 
 def test_qkv_prepare_autotune_describe_and_rule_compression() -> None:

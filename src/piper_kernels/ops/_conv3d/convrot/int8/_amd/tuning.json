@@ -15,7 +15,13 @@
       "use_int8_accumulator_seed": false,
       "min_full_grid_tiles": 64,
       "rules": [
-        {"min_rows": 128, "min_outputs": 256, "min_tiles": 64, "require_aligned_n": true, "cfg": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 2}},
+        {
+          "min_rows": 128,
+          "min_outputs": 256,
+          "min_tiles": 64,
+          "require_aligned_n": true,
+          "cfg": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 2}
+        },
         {"min_rows": 128, "min_outputs": 128, "min_tiles": 64, "cfg": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2}},
         {"min_rows": 64, "min_outputs": 128, "min_tiles": 64, "cfg": {"block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 4, "num_stages": 2}},
         {"min_rows": 128, "min_outputs": 64, "cfg": {"block_m": 64, "block_n": 64, "block_k": 64, "num_warps": 4, "num_stages": 2}},
@@ -25,7 +31,65 @@
   },
   "gfx1201": {
     "inherits": "gfx1200",
-    "provenance": {"source": "manual"},
-    "convolution": {"use_int8_accumulator_seed": true}
+    "provenance": {
+      "source": "manual",
+      "preparation": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "43d7775d"},
+      "convolution": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "43d7775d"}
+    },
+    "convolution": {
+      "use_int8_accumulator_seed": true,
+      "rules": [
+        {"max_rows": 127, "max_outputs": 64, "cfg": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 3}},
+        {"max_rows": 1280, "max_outputs": 64, "cfg": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 2}},
+        {"max_rows": 5040, "max_outputs": 64, "cfg": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 2}},
+        {"max_outputs": 64, "min_rows": 128, "min_tiles": 64, "cfg": {"block_m": 128, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 2}},
+        {"max_outputs": 64, "cfg": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 2}},
+        {"max_rows": 127, "max_outputs": 128, "cfg": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 2}},
+        {"max_rows": 1280, "max_outputs": 128, "cfg": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 2}},
+        {"max_rows": 5040, "max_outputs": 128, "min_rows": 64, "cfg": {"block_m": 32, "block_n": 128, "block_k": 128, "num_warps": 4, "num_stages": 2}},
+        {"max_outputs": 128, "min_rows": 128, "min_tiles": 64, "cfg": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2}},
+        {"max_rows": 127, "max_outputs": 256, "cfg": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 2}},
+        {"max_rows": 1280, "max_outputs": 256, "cfg": {"block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 2}},
+        {"max_rows": 5040, "max_outputs": 256, "min_rows": 64, "cfg": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2}},
+        {
+          "max_outputs": 256,
+          "min_rows": 128,
+          "min_tiles": 64,
+          "require_aligned_n": true,
+          "cfg": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 2}
+        },
+        {"max_rows": 127, "max_outputs": 512, "cfg": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 2}},
+        {"max_rows": 1280, "max_outputs": 512, "min_rows": 64, "cfg": {"block_m": 32, "block_n": 128, "block_k": 128, "num_warps": 4, "num_stages": 2}},
+        {
+          "max_rows": 5040,
+          "max_outputs": 512,
+          "min_rows": 128,
+          "min_tiles": 64,
+          "cfg": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2}
+        },
+        {
+          "max_outputs": 512,
+          "min_rows": 128,
+          "min_tiles": 64,
+          "require_aligned_n": true,
+          "cfg": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 2}
+        },
+        {"max_rows": 127, "cfg": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 2}},
+        {"max_rows": 1280, "min_rows": 64, "cfg": {"block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 4, "num_stages": 2}},
+        {"min_rows": 128, "min_tiles": 64, "require_aligned_n": true, "cfg": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 2}},
+        {"min_rows": 128, "min_outputs": 128, "min_tiles": 64, "cfg": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2}},
+        {"cfg": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 2}}
+      ]
+    },
+    "preparation": {
+      "rules": [
+        {"max_channels": 128, "cfg": {"block_m": 16, "num_warps": 8}},
+        {"max_channels": 256, "cfg": {"block_m": 16, "num_warps": 4}},
+        {"max_channels": 512, "cfg": {"block_m": 4, "num_warps": 8}},
+        {"max_channels": 1024, "cfg": {"block_m": 4, "num_warps": 4}},
+        {"max_channels": 2048, "cfg": {"block_m": 2, "num_warps": 4}},
+        {"cfg": {"block_m": 1, "num_warps": 8}}
+      ]
+    }
   }
 }

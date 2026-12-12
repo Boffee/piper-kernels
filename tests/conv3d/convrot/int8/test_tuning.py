@@ -109,6 +109,17 @@ def test_amd_validate_tuning_rejects_invalid_tables() -> None:
             amd_tuning.AmdConvolutionConfig(128, 256, 64, 4, 2),
             arch="gfx1201",
         )
+    with pytest.raises(ValueError, match="64 KiB LDS"):
+        amd_tuning.validate_convolution_config(
+            amd_tuning.AmdConvolutionConfig(128, 256, 128, 8, 3),
+            arch="gfx1201",
+        )
+    with pytest.raises(ValueError, match="elements/lane"):
+        amd_tuning.validate_preparation_config(
+            amd_tuning.AmdPreparationConfig(block_m=2, num_warps=2),
+            max_channels=2048,
+            arch="gfx1201",
+        )
 
 
 def test_resolve_arch_tuning_and_preparation_plan_overrides() -> None:
