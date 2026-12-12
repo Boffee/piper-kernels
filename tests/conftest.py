@@ -22,14 +22,19 @@ os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
 
 _CUSTOM_OP_DEF_RE = re.compile(r"\n[ \t]*def ")
 _DEF_HEADER_END_RE = re.compile(r":(?:[ \t]*#[^\n]*)?\n")
+_SCOPED_IND_DIR_RE = re.compile(r"^piper-[0-9a-f]{12}$")
 
 
-def _custom_op_schema_digest() -> str:
+def custom_op_schema_digest(src_root: Path | None = None) -> str:
     """Hash custom_op registrations/signatures so schema changes never hit stale FX caches."""
-    src_root = Path(__file__).resolve().parents[1] / "src" / "piper_kernels"
+    root = (
+        src_root
+        if src_root is not None
+        else Path(__file__).resolve().parents[1] / "src" / "piper_kernels"
+    )
     hasher = hashlib.sha256()
-    if src_root.is_dir():
-        for path in sorted(src_root.rglob("*.py")):
+    if root.is_dir():
+        for path in sorted(root.rglob("*.py")):
             if "__pycache__" in path.parts:
                 continue
             try:
@@ -57,13 +62,21 @@ def _custom_op_schema_digest() -> str:
     return hasher.hexdigest()[:12]
 
 
-def _default_inductor_cache_dir() -> None:
-    """Keep Linux pytest Inductor caches on disk, scoped by custom_op schema digest."""
-    if sys.platform != "linux" or os.environ.get("TORCHINDUCTOR_CACHE_DIR"):
+def configure_inductor_cache_dir(*, digest: str | None = None) -> None:
+    """Keep pytest Inductor caches on disk, scoped by custom_op schema digest."""
+    configured = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+    if configured:
+        base_dir = Path(configured)
+    elif sys.platform == "linux":
+        xdg_cache = os.environ.get("XDG_CACHE_HOME")
+        cache_root = Path(xdg_cache) if xdg_cache else Path.home() / ".cache"
+        base_dir = cache_root / "torch" / "inductor"
+    else:
         return
-    xdg_cache = os.environ.get("XDG_CACHE_HOME")
-    cache_root = Path(xdg_cache) if xdg_cache else Path.home() / ".cache"
-    cache_dir = cache_root / "torch" / "inductor" / f"piper-{_custom_op_schema_digest()}"
+    if _SCOPED_IND_DIR_RE.match(base_dir.name):
+        base_dir = base_dir.parent
+    resolved_digest = digest if digest is not None else custom_op_schema_digest()
+    cache_dir = base_dir / f"piper-{resolved_digest}"
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -71,7 +84,7 @@ def _default_inductor_cache_dir() -> None:
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(cache_dir)
 
 
-_default_inductor_cache_dir()
+configure_inductor_cache_dir()
 
 
 @pytest.hookimpl(tryfirst=True, optionalhook=True)

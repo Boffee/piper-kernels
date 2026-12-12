@@ -75,11 +75,12 @@ or `-n0` across mixed offline/GPU file lists.
 
 Triton and PyTorch Inductor manage persistent caches at their default locations
 or via `TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR`. Pytest retains caches
-across runs; on Linux, `tests/conftest.py` defaults `TORCHINDUCTOR_CACHE_DIR` to
-`${XDG_CACHE_HOME:-~/.cache}/torch/inductor` when unset so local pytest runs
-stay off `tmpfs` `/tmp`, while still honoring any explicit
-`TORCHINDUCTOR_CACHE_DIR`. Linux CI persists caches per platform and dependency
-lockfile and prints `--durations=20` for slow cases.
+across runs and scopes `TORCHINDUCTOR_CACHE_DIR` under a
+`piper-<custom_op_digest>` subdirectory (defaulting the base directory on Linux
+to `${XDG_CACHE_HOME:-~/.cache}/torch/inductor` when unset so local runs stay
+off `tmpfs` `/tmp`) so `custom_op` signature changes never hit stale FX caches.
+CI persists compiler caches per platform, host ISA, Torch/Triton versions, and
+`custom_op` schema digest, and prints `--durations=20` for slow cases.
 
 Point both cache variables at a local filesystem supporting executable mappings
 (DLL loading on Windows), with access restricted to the current user; network
