@@ -1,4 +1,4 @@
-"""NVIDIA SM8x/SM12x Trellis KV tuning schema, wave math, invariants, and JSON table loader.
+"""NVIDIA CUDA Trellis KV tuning schema, wave math, invariants, and JSON table loader.
 
 Per-GPU tuning data lives in sibling ``tuning.json`` (loaded once at import time into frozen
 typed dataclasses via :func:`piper_kernels._tuning_io.load_arch_tunings`).
@@ -66,7 +66,7 @@ class NvidiaDecodeM0Config:
 
 @dataclass(frozen=True, slots=True)
 class NvidiaPrefillM1Config:
-    """NVIDIA SM8x synchronous MODE 1 (cooperative prefill/MTP) kernel config."""
+    """NVIDIA synchronous MODE 1 (cooperative prefill/MTP) kernel config."""
 
     bm: int
     warps: int
@@ -78,7 +78,7 @@ class NvidiaPrefillM1Config:
 
 @dataclass(frozen=True, slots=True)
 class NvidiaPrefillM1WSConfig:
-    """NVIDIA SM12x warp-specialized ping-pong MODE 1 prefill/MTP kernel config."""
+    """NVIDIA TMA warp-specialized ping-pong MODE 1 prefill/MTP kernel config."""
 
     bm: int
     warps: int

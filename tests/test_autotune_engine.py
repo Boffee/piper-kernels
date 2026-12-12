@@ -812,6 +812,8 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
         "trellis_kv.tail",
         "trellis_kv.reduce",
         "trellis_kv.sparse_union",
+        "trellis_kv.encoder",
+        "trellis_kv.quant",
     ]
     assert [s.stage_id for s in cuda_stages] == [
         "trellis_kv.frozen",
@@ -819,6 +821,9 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
         "trellis_kv.reduce",
         "trellis_kv.sparse_union",
         "trellis_kv.encoder",
+        "trellis_kv.pdl_epilogue",
+        "trellis_kv.pdl_max_prep_grid_x",
+        "trellis_kv.pdl_max_epilogue_tokens",
     ]
 
     # Every candidate across every arch in ARCH_TUNINGS must satisfy validate_tuning(),
@@ -2136,3 +2141,68 @@ def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
     for runner in runners:
         runner(prod.multi_gemm)
     assert multi_launches == [4, 8, 16, 4, 16]
+
+
+def test_trellis_kv_vendor_stage_spill_probes_and_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AMD quant and NVIDIA PDL epilogue spill probes handle disabled/enabled candidates."""
+    cpu = torch.device("cpu")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+
+    dummy_pool = SimpleNamespace(
+        key_bitstreams=torch.empty((0,), dtype=torch.uint32),
+        key_scale=torch.empty((0,), dtype=torch.float32),
+        value_bitstreams=torch.empty((0,), dtype=torch.uint32),
+        value_scale=torch.empty((0,), dtype=torch.float32),
+    )
+
+    # 1. AMD quant spill probe skips last_cta_max_tokens=0 and probes both group sizes for > 0.
+    amd_probe_groups: list[int] = []
+
+    def _fake_amd_spills(kernel: object, probes: Any, *, include_amd_sgpr: bool = False) -> int:
+        assert kernel is amd_stages.trellis_kernels.split_kv_reduce_unrotate_kernel
+        assert include_amd_sgpr is True
+        for probe in probes:
+            probe()
+        return 0
+
+    def _fake_amd_run_attn(_q: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        amd_probe_groups.append(int(kwargs["convrot_group_size"]))
+        return torch.empty((1,), dtype=torch.int8)
+
+    monkeypatch.setattr(amd_stages, "make_pool", lambda *_args, **_kwargs: dummy_pool)
+    monkeypatch.setattr(amd_stages, "run_attn", _fake_amd_run_attn)
+    monkeypatch.setattr(amd_stages, "triton_spills", _fake_amd_spills)
+
+    quant_harness = amd_stages._prepare_amd_quant(cpu, gfx1201)
+    assert quant_harness.spills is not None
+    assert quant_harness.spills("quant", amd_stages.amd_tuning.AmdQuantTuning(0)) == 0
+    assert amd_probe_groups == []
+    assert quant_harness.spills("quant", amd_stages.amd_tuning.AmdQuantTuning(4)) == 0
+    assert amd_probe_groups == [128, 256]
+
+    # 2. NVIDIA pdl_epilogue spill probe skips False and probes both group sizes for True.
+    nv_probe_groups: list[int] = []
+
+    def _fake_nv_spills(kernel: object, probes: Any, **_kwargs: Any) -> int:
+        assert kernel is nv_stages.trellis_kernels.split_kv_reduce_unrotate_kernel
+        for probe in probes:
+            probe()
+        return 0
+
+    def _fake_nv_run_attn(_q: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        nv_probe_groups.append(int(kwargs["convrot_group_size"]))
+        return torch.empty((1,), dtype=torch.int8)
+
+    monkeypatch.setattr(nv_stages, "make_pool", lambda *_args, **_kwargs: dummy_pool)
+    monkeypatch.setattr(nv_stages, "run_attn", _fake_nv_run_attn)
+    monkeypatch.setattr(nv_stages, "triton_spills", _fake_nv_spills)
+
+    pdl_harness = nv_stages._prepare_pdl_epilogue(cpu, sm120)
+    assert pdl_harness.spills is not None
+    assert pdl_harness.spills("pdl_epilogue", False) == 0
+    assert nv_probe_groups == []
+    assert pdl_harness.spills("pdl_epilogue", True) == 0
+    assert nv_probe_groups == [128, 256]

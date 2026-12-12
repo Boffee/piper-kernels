@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import torch
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     INT64_MAX,
     require_int_in_range,
@@ -21,7 +22,6 @@ from ._pool import (
     _require_tensor,
     _require_tensors,
     _validate_trellis_pool_tensors,
-    supports_trellis_kv,
 )
 
 _SUPPORTED_KEY_DTYPES = (torch.float16, torch.bfloat16)
@@ -32,6 +32,24 @@ _TRELLIS_POOL_FIELD_NAMES = (
     "value_bitstreams",
     "value_scale",
 )
+
+
+def supports_trellis_kv_target(device: torch.device) -> bool:
+    """Return True when ``device``'s accelerator target supports Trellis KV kernels."""
+    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
+
+
+def _require_supported_trellis_kv_device(
+    device: torch.device,
+    *,
+    op_name: str,
+    check_target: bool,
+) -> None:
+    if device.type not in ("cuda", "meta") or (
+        check_target and device.type == "cuda" and not supports_trellis_kv_target(device)
+    ):
+        raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
+
 
 require_bool = _require_bool
 require_int = require_int_in_range
@@ -222,14 +240,9 @@ def validate_trellis_freeze_before_mutating(
         tokens_per_slot=page_tokens,
         ids_name="page_ids",
     )
-    if device.type not in ("cuda", "meta"):
-        raise ValueError(
-            f"freeze_trellis_kv_pages_ requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
-        )
-    if check_target and device.type == "cuda" and not supports_trellis_kv(device):
-        raise ValueError(
-            f"freeze_trellis_kv_pages_ requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
-        )
+    _require_supported_trellis_kv_device(
+        device, op_name="freeze_trellis_kv_pages_", check_target=check_target
+    )
 
     return key_bpw, value_bpw
 
@@ -609,14 +622,9 @@ def validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
             "query_offset is only supported in sparse mode (when block_indices is provided)"
         )
 
-    if device.type not in ("cuda", "meta"):
-        raise ValueError(
-            f"trellis_attention_decode requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
-        )
-    if check_target and device.type == "cuda" and not supports_trellis_kv(device):
-        raise ValueError(
-            f"trellis_attention_decode requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
-        )
+    _require_supported_trellis_kv_device(
+        device, op_name="trellis_attention_decode", check_target=check_target
+    )
     return key_bpw, value_bpw, resolved_scale
 
 
@@ -626,6 +634,7 @@ __all__ = [
     "require_int",
     "require_tensor",
     "require_tensors",
+    "supports_trellis_kv_target",
     "validate_trellis_decode_inputs",
     "validate_trellis_freeze_before_mutating",
 ]

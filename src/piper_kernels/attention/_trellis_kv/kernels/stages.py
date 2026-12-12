@@ -873,7 +873,7 @@ def _fused_small_tail_1d(
 
 @triton.jit
 def _wait_global_stores_amd(accelerator_backend: tl.constexpr):
-    """Drain in-flight global stores before an LDS-only AMD gfx120x workgroup barrier + atomic."""
+    """Drain in-flight global stores before an LDS-only AMD gfx1200/gfx1201 barrier + atomic."""
     if accelerator_backend == "hip":
         tl.inline_asm_elementwise(
             asm="s_wait_storecnt 0x0;",
@@ -1102,9 +1102,9 @@ def split_kv_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton reduce ke
 
     d = tl.arange(0, D)
 
-    # On SM12x PDL (PDL_WAIT=True), fused small live-tail reads only user Q/K/V and prep's
+    # On NVIDIA PDL (PDL_WAIT=True), fused small live-tail reads only user Q/K/V and prep's
     # tail_mask (ready before frozen decode / stage-1), so running it ahead of gdc_wait overlaps
-    # tail work with the primary grid. When PDL_WAIT=False (AMD gfx120x, SM8x), keep it after
+    # tail work with the primary grid. When PDL_WAIT=False (non-PDL targets), keep it after
     # HAS_FROZEN to avoid extra live SGPR pressure across the split-K reduction loop.
     TAIL_BEFORE_WAIT: tl.constexpr = HAS_TAIL and FUSED_TAIL and PDL_WAIT
     TAIL_N_BLK: tl.constexpr = 16 if (BLOCK_S >= 16 and D == 256) else 8

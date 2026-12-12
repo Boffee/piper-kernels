@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import asdict, replace
 from functools import cache
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention import TrellisKVPagePool
+from piper_kernels.attention._trellis_kv import kernels as trellis_kernels
 from piper_kernels.attention._trellis_kv._amd import backend as amd_backend
 from piper_kernels.attention._trellis_kv._amd import kernels as amd_kernels
 from piper_kernels.attention._trellis_kv._amd import tuning as amd_tuning
@@ -17,6 +20,7 @@ from piper_kernels.attention._trellis_kv._tuning import (
     SparseUnionConfig,
     TailConfig,
 )
+from piper_kernels.attention._trellis_kv.dispatch import freeze_trellis_kv_pages_dispatch
 
 from ..engine import (
     CandidateFamily,
@@ -25,8 +29,10 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     register_stage,
+    triton_spills,
 )
 from ._harness import (
+    KV_HEADS,
     REDUCE_SHAPES,
     SPARSE_UNION_SHAPES,
     TAIL_SHAPES,
@@ -35,11 +41,13 @@ from ._harness import (
     build_sparse_union_rules,
     build_sparse_union_space,
     make_frozen_spill_probe,
+    make_pool,
     match_sparse_union_prod,
     prepare_frozen_stage,
     prepare_reduce_stage,
     prepare_sparse_union_stage,
     prepare_tail_stage,
+    run_attn,
 )
 
 _HASH_UCAP = amd_tuning.AMD_SPARSE_UNION_HASH_MAX_UCAP
@@ -252,8 +260,216 @@ SPARSE_UNION = register_stage(
     )
 )
 
+
+# ---------------------------------------------------------------------------
+# AMD Viterbi KV encoder (writable -> encoder)
+# ---------------------------------------------------------------------------
+
+_AMD_ENCODER_WORKLOADS: tuple[tuple[int, int, int], ...] = (
+    (1, 128, 4),
+    (4, 256, 4),
+    (16, 128, 2),
+    (16, 128, 6),
+    (64, 128, 4),
+)
+_AMD_ENCODER_SPILL_PROBES: tuple[tuple[int, int], ...] = ((128, 2), (128, 4), (256, 6))
+
+
+def _prepare_amd_encoder(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[str, amd_tuning.AmdEncoderTuning]:
+    prod = amd_tuning.resolve_arch_tuning(target)
+    assert prod is not None
+
+    @cache
+    def make_be(cfg: amd_tuning.AmdEncoderTuning) -> amd_backend.AmdBackend:
+        return amd_backend.make_backend(replace(prod, encoder=cfg))
+
+    def _runner(
+        num_pages: int, d: int, bpw: int
+    ) -> Callable[[amd_tuning.AmdEncoderTuning], torch.Tensor]:
+        gen = torch.Generator(device=dev).manual_seed(550 + num_pages + d + bpw)
+        k = torch.randn((num_pages, 64, 2, d), generator=gen, device=dev, dtype=torch.bfloat16)
+        v = torch.randn((num_pages, 64, 2, d), generator=gen, device=dev, dtype=torch.bfloat16)
+        pids = torch.arange(num_pages, dtype=torch.int32, device=dev)
+        pool = TrellisKVPagePool.empty(
+            num_pages, 2, d, page_tokens=64, key_bpw=bpw, value_bpw=bpw, device=dev
+        )
+
+        def _run(cfg: amd_tuning.AmdEncoderTuning) -> torch.Tensor:
+            freeze_trellis_kv_pages_dispatch(
+                k,
+                v,
+                pids,
+                pool.key_bitstreams,
+                pool.key_scale,
+                pool.value_bitstreams,
+                pool.value_scale,
+                key_bpw=bpw,
+                value_bpw=bpw,
+                backend=make_be(cfg),
+            )
+            return pool.key_bitstreams
+
+        return _run
+
+    spill_runners = [_runner(1, d, bpw) for d, bpw in _AMD_ENCODER_SPILL_PROBES]
+
+    def runners(_shape: str) -> list[Callable[[amd_tuning.AmdEncoderTuning], torch.Tensor]]:
+        return [_runner(pages, d, bpw) for pages, d, bpw in _AMD_ENCODER_WORKLOADS]
+
+    def spills(_shape: str, cfg: amd_tuning.AmdEncoderTuning) -> int:
+        return triton_spills(
+            amd_kernels.v1_viterbi_encode_paged_amd_kernel,
+            [lambda fn=fn: fn(cfg) for fn in spill_runners],
+            include_amd_sgpr=True,
+        )
+
+    return StageHarness(
+        runners=runners,
+        spills=spills,
+        check=lambda ref, out: bool(torch.equal(ref, out)),
+    )
+
+
+ENCODER = register_stage(
+    StageDefinition[str, amd_tuning.AmdEncoderTuning](
+        stage_id="trellis_kv.encoder",
+        backends=("hip",),
+        description=(
+            "Tune AMD Viterbi encoder rht_num_warps, l2_budget_mb, and wgp_max_threads with spills."
+        ),
+        tuning=amd_tuning,
+        patch_field="encoder",
+        shapes=("encoder",),
+        space=(
+            CandidateFamily(
+                amd_tuning.AmdEncoderTuning,
+                axes={
+                    "rht_num_warps": (2, 4, 8),
+                    "l2_budget_mb": (16, 32, 64),
+                    "wgp_max_threads": (512, 768, 1024),
+                },
+            ),
+        ),
+        spill_key=lambda _s, _c: True,
+        prod_cfg=lambda arch, _s: arch.encoder,
+        build_patch=lambda rep: asdict(rep.results[0].winner),
+        candidate_patch=lambda _s, cfg: asdict(cfg),
+        prepare=_prepare_amd_encoder,
+        coarse_anchor_only=False,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# AMD ConvRot quantization cutoff (writable -> quant)
+# ---------------------------------------------------------------------------
+
+_AMD_QUANT_WORKLOADS: tuple[tuple[int, int], ...] = (
+    (1, 128),
+    (4, 128),
+    (8, 256),
+    (16, 128),
+    (32, 256),
+    (64, 128),
+)
+
+
+def _prepare_amd_quant(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[str, amd_tuning.AmdQuantTuning]:
+    prod = amd_tuning.resolve_arch_tuning(target)
+    assert prod is not None
+    pool = make_pool(dev, 128, 32)
+    np_ = torch.tensor([32], dtype=torch.int32, device=dev)
+
+    @cache
+    def make_be(cfg: amd_tuning.AmdQuantTuning) -> amd_backend.AmdBackend:
+        return amd_backend.make_backend(replace(prod, quant=cfg))
+
+    def _make_q(seq_q: int, seed: int) -> torch.Tensor:
+        gen = torch.Generator(device=dev).manual_seed(seed)
+        return torch.randn(
+            (1, seq_q, KV_HEADS * 8, 128), generator=gen, device=dev, dtype=torch.bfloat16
+        )
+
+    q_probe = _make_q(1, 610)
+
+    def runners(_shape: str) -> list[Callable[[amd_tuning.AmdQuantTuning], torch.Tensor]]:
+        out: list[Callable[[amd_tuning.AmdQuantTuning], torch.Tensor]] = []
+        for idx, (seq_q, gs) in enumerate(_AMD_QUANT_WORKLOADS):
+            q = _make_q(seq_q, 620 + idx)
+
+            def _make_runner(
+                q_in: torch.Tensor = q, group_size: int = gs
+            ) -> Callable[[amd_tuning.AmdQuantTuning], torch.Tensor]:
+                def _run(cfg: amd_tuning.AmdQuantTuning) -> torch.Tensor:
+                    return run_attn(
+                        q_in,
+                        backend=make_be(cfg),
+                        pool=pool,
+                        pages=(None, np_, 32),
+                        convrot_group_size=group_size,
+                    )
+
+                return _run
+
+            out.append(_make_runner())
+        return out
+
+    def spills(_shape: str, cfg: amd_tuning.AmdQuantTuning) -> int:
+        if cfg.last_cta_max_tokens <= 0:
+            return 0
+        be = make_be(cfg)
+        probes: list[Callable[[], object]] = [
+            lambda group_size=gs: run_attn(
+                q_probe,
+                backend=be,
+                pool=pool,
+                pages=(None, np_, 32),
+                convrot_group_size=group_size,
+            )
+            for gs in (128, 256)
+        ]
+        return triton_spills(
+            trellis_kernels.split_kv_reduce_unrotate_kernel,
+            probes,
+            include_amd_sgpr=True,
+        )
+
+    return StageHarness(runners=runners, spills=spills)
+
+
+QUANT = register_stage(
+    StageDefinition[str, amd_tuning.AmdQuantTuning](
+        stage_id="trellis_kv.quant",
+        backends=("hip",),
+        description=(
+            "Tune AMD ConvRot quant.last_cta_max_tokens fused-epilogue vs parallel cutoff."
+        ),
+        tuning=amd_tuning,
+        patch_field="quant",
+        shapes=("quant",),
+        space=(
+            CandidateFamily(
+                amd_tuning.AmdQuantTuning,
+                axes={"last_cta_max_tokens": (0, 4, 8, 16, 32, 64)},
+            ),
+        ),
+        spill_key=lambda _s, c: c.last_cta_max_tokens > 0,
+        prod_cfg=lambda arch, _s: arch.quant,
+        build_patch=lambda rep: asdict(rep.results[0].winner),
+        candidate_patch=lambda _s, cfg: asdict(cfg),
+        prepare=_prepare_amd_quant,
+        coarse_anchor_only=False,
+    )
+)
+
 __all__ = [
+    "ENCODER",
     "FROZEN",
+    "QUANT",
     "REDUCE",
     "SPARSE_UNION",
     "TAIL",

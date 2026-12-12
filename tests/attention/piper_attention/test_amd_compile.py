@@ -19,12 +19,16 @@ from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import _compile
 from piper_kernels.attention._piper._amd import gluon as amd_gluon
-from piper_kernels.attention._trellis_kv import _pool as _trellis_pool
 from piper_kernels.attention._trellis_kv import kernels as _trellis_triton
 from piper_kernels.attention._trellis_kv._amd import backend as _trellis_amd_backend
 from piper_kernels.attention._trellis_kv._amd import kernels as _trellis_amd_kernels
 from piper_kernels.attention._trellis_kv._amd import tuning as _trellis_amd_tuning
-from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
+from piper_kernels.attention._trellis_kv.contracts import (
+    TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
+    TRELLIS_KV_INV_CODE_SCALE,
+    TRELLIS_KV_STATE_BITS,
+    AttentionInputs,
+)
 
 from ._trellis_compile_specs import (
     CONVROT_REDUCE_AMD_SIG,
@@ -962,7 +966,7 @@ def _compile_trellis_encoder_amd(
     page_tokens: int,
     fuse_kv: bool = True,
 ):
-    l_bits = _trellis_pool.TRELLIS_KV_STATE_BITS
+    l_bits = TRELLIS_KV_STATE_BITS
     m_bits = l_bits - bpw
     cap = 1 << m_bits
     arch_tuning = _trellis_amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", architecture))
@@ -1000,9 +1004,9 @@ def _compile_trellis_encoder_amd(
                 "K": bpw,
                 "CAP": cap,
                 "NA": 1 << bpw,
-                "SPAN": _trellis_pool.TRELLIS_KV_CIRCULAR_OVERLAP_SPANS[bpw],
+                "SPAN": TRELLIS_KV_CIRCULAR_OVERLAP_SPANS[bpw],
                 "WPB": (bpw * head_dim) // 32,
-                "INV_SCALE": _trellis_pool.TRELLIS_KV_INV_CODE_SCALE,
+                "INV_SCALE": TRELLIS_KV_INV_CODE_SCALE,
                 "IS_VALUE": False,
                 "THREADS": threads,
                 "STATES_PER_TH": cap // threads,

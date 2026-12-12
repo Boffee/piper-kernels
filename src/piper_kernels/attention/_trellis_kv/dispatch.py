@@ -12,14 +12,13 @@ from functools import cache
 import torch
 import triton
 
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8.triton import rotate_quantize_input
 
+from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
+from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
 from ._overlap import _SymInt
-from ._pool import (
-    supports_amd_trellis_kv,
-    supports_nvidia_trellis_kv,
-)
 from .contracts import (
     TRELLIS_KV_CODE_HASH_MULTIPLIER,
     TRELLIS_KV_CODE_OFFSET,
@@ -86,17 +85,29 @@ def _stride_if(tensor: torch.Tensor | None, dim: int, active: bool) -> int:
     return tensor.stride(dim) if (tensor is not None and active) else 0
 
 
+@cache
+def _get_nvidia_backend() -> TrellisKVBackend:
+    from ._nvidia.backend import BACKEND  # noqa: PLC0415
+
+    return BACKEND
+
+
+@cache
+def _get_amd_backend() -> TrellisKVBackend:
+    from ._amd.backend import BACKEND  # noqa: PLC0415
+
+    return BACKEND
+
+
 def _resolve_backend(device: torch.device, *, op_name: str) -> TrellisKVBackend:
     """Resolve the active vendor backend through its single ``backend.py`` front door."""
-    if supports_nvidia_trellis_kv(device):
-        from ._nvidia.backend import BACKEND  # noqa: PLC0415
-
-        return BACKEND
-    if supports_amd_trellis_kv(device):
-        from ._amd.backend import BACKEND  # noqa: PLC0415
-
-        return BACKEND
-    raise ValueError(f"{op_name} requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}")
+    if device.type == "cuda" and supports_device(device):
+        target = AcceleratorTarget.from_device(device)
+        if _resolve_nvidia_tuning(target) is not None:
+            return _get_nvidia_backend()
+        if _resolve_amd_tuning(target) is not None:
+            return _get_amd_backend()
+    raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
 
 
 def _encode_pages(

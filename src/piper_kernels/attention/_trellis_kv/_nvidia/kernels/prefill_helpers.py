@@ -1,7 +1,7 @@
 """Shared NVIDIA SM80+ Gluon MODE 1 (64-token prefill/MTP) KV staging, QK, softmax, and PV helpers.
 
-Used by both the synchronous SM80+ kernel (``prefill_kernel.py``) and the SM12x
-warp-specialized ping-pong kernel (``prefill_ws_kernel.py``) so all MODE 1 SMEM layouts,
+Used by both the synchronous SM80+ kernel (``prefill.py``) and the TMA
+warp-specialized ping-pong kernel (``prefill_ws.py``) so all MODE 1 SMEM layouts,
 Trellis K/V decode/transpose paths, Split-D QK exchanges, online softmax, and PV updates
 have a single source of truth with zero runtime overhead (all ``@gluon.jit`` helpers inline).
 """

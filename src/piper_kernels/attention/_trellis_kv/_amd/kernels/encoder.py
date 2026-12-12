@@ -531,7 +531,7 @@ def v1_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + tracebac
     USE_READLANE: gl.constexpr,
     FUSE_KV: gl.constexpr = False,
 ):
-    """Persistent gfx120x circular tail-biting Viterbi DP + fused paged traceback encoder."""
+    """Persistent AMD gfx1200/gfx1201 circular tail-biting Viterbi DP + fused paged traceback."""
     cta_id = gl.program_id(0).to(gl.int64)
     W_GRP: gl.constexpr = THREADS // 32
     TOKS_PER_WARP: gl.constexpr = 8 // W_GRP

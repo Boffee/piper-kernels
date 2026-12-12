@@ -1,4 +1,4 @@
-"""NVIDIA SM8x/SM12x Trellis V=1 L=11 uncentered paged & sparse KV backend.
+"""NVIDIA CUDA Trellis V=1 L=11 uncentered paged & sparse KV backend.
 
 Four-role vendor layout (docstring-only package root; import submodules directly):
 - ``tuning.py`` + ``tuning.json``: Triton-free typed tuning schema, invariants, and JSON tables.

@@ -38,6 +38,7 @@ AMD_SPARSE_UNION_HASH_CAP = 4096
 AMD_SPARSE_UNION_HASH_MAX_UCAP = 2560
 AMD_SPARSE_UNION_HASH_MAX_DUPS = 32
 AMD_SPARSE_UNION_HASH_WARPS = 16
+_AMD_CUS_PER_WGP = 2
 
 
 # ---------------------------------------------------------------------------
@@ -88,20 +89,18 @@ class AmdReduceConfig:
 
 @dataclass(frozen=True, slots=True)
 class AmdEncoderTuning:
-    """AMD gfx1200/gfx1201 Viterbi encoder RHT warps and WGP/Infinity-Cache budgets."""
+    """AMD gfx1200/gfx1201 Viterbi encoder RHT warps, L2 budget, and WGP thread cap."""
 
     rht_num_warps: int
-    wgp_lds_bytes: int
     l2_budget_mb: int
     wgp_max_threads: int = 1024
 
 
 @dataclass(frozen=True, slots=True)
 class AmdFrozenTuning:
-    """Frozen attention workspace cap, CU/WGP ratio, and per-head_dim rule table."""
+    """Frozen attention workspace cap and per-head_dim rule table."""
 
     split_k_workspace_bytes: int
-    cus_per_wgp: int
     rules: tuple[Rule[AmdFrozenConfig], ...]
 
 
@@ -189,7 +188,6 @@ def select_split_k(
     frozen: AmdFrozenConfig,
     *,
     workspace_bytes: int,
-    cus_per_wgp: int,
     base_ctas: int,
     total_tiles: int,
     num_wgps: int,
@@ -205,7 +203,7 @@ def select_split_k(
         case AmdDecodeM0Config():
             desired = min(max(1, max_splits), max(1, target_ctas // base_ctas))
         case AmdPrefillM1Config() as prefill:
-            one_per_cu = max(1, num_wgps * cus_per_wgp)
+            one_per_cu = max(1, num_wgps * _AMD_CUS_PER_WGP)
             splits_for_cu = min(
                 max(1, total_tiles // prefill.min_tiles_per_cu_split),
                 max(1, one_per_cu // base_ctas),
@@ -225,8 +223,8 @@ def select_split_k(
 
 
 def _validate_amd_frozen(tuning: AmdFrozenTuning) -> None:
-    if tuning.split_k_workspace_bytes < 1 or tuning.cus_per_wgp < 1:
-        raise ValueError("frozen workspace bytes and cus_per_wgp must be >= 1")
+    if tuning.split_k_workspace_bytes < 1:
+        raise ValueError("frozen.split_k_workspace_bytes must be >= 1")
     for d in (128, 256):
         d_rules = [r for r in tuning.rules if r.d == d]
         if not any(r.max_m is None for r in d_rules):
@@ -272,7 +270,6 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     enc = tuning.encoder
     if (
         not is_power_of_2(enc.rht_num_warps)
-        or enc.wgp_lds_bytes < 65536
         or enc.l2_budget_mb < 1
         or enc.wgp_max_threads < 256
         or enc.wgp_max_threads % 32 != 0

@@ -138,7 +138,7 @@ def build_sparse_union_hash_amd_kernel(
     BLKS4_PER_PAGE: gl.constexpr = 16,
     HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
 ):
-    """Build exact duplicate-preserving per-query block unions in 32 KB LDS on AMD gfx120x.
+    """Build exact duplicate-preserving per-query block unions in 32 KB LDS on AMD gfx1200/gfx1201.
 
     Supports ``G_Q <= 16`` (``MASK_WORDS = 2``: 4x packed ``uint16`` token masks) and
     ``16 < G_Q <= 32`` (``MASK_WORDS = 4``: 4x ``uint32`` per-token masks) for
