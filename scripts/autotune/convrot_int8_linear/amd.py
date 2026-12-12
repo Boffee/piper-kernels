@@ -9,7 +9,7 @@ from functools import cache
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear.convrot.int8 import triton as shared_triton
+from piper_kernels.ops._linear.convrot.int8 import kernels as shared_kernels
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 
@@ -129,7 +129,7 @@ def _prepare_amd_gemm(
         probe_shapes = [(max(64, cfg.block_m), 512, 256), (max(64, cfg.block_m) + 1, 513, 272)]
         if prod.gemm.use_int8_accumulator_seed:
             probe_shapes.append((max(128, cfg.block_m) * 4, max(256, cfg.block_n) * 16, 4096))
-        return ((shared_triton.int8_gemm_kernel, probe_shapes),), True
+        return ((shared_kernels.int8_gemm_kernel, probe_shapes),), True
 
     return build_gemm_harness(
         dev,

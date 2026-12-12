@@ -14,6 +14,7 @@ from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton._nvidia_gluon_int8 import build_matrix_descriptor
 from piper_kernels._triton.runtime import device_context
 
+from .._launch import launch_int8_gemm
 from ..contracts import (
     GemmOperands,
     LinearExecutionPlan,
@@ -21,10 +22,7 @@ from ..contracts import (
     ResidualOperands,
     SwigluOperands,
 )
-from ..triton import (
-    int8_residual_gemm_kernel,
-    launch_int8_gemm,
-)
+from ..kernels import int8_residual_gemm_kernel
 from .kernels import (
     ASYNC_COPY_SWIGLU_BLOCK_N,
     ASYNC_COPY_SWIGLU_NUM_WARPS,
@@ -99,22 +97,7 @@ def _compute_tma_k_schedule(k: int) -> tuple[int, int, int]:
 
 def launch_triton_gemm(operands: GemmOperands, plan: LinearExecutionPlan) -> None:
     """Launch the shared Triton INT8 GEMM kernel under NVIDIA execution options."""
-    launch_int8_gemm(
-        operands.input_qdata,
-        operands.weight_qdata,
-        operands.output,
-        operands.input_scale,
-        operands.weight_scale,
-        operands.bias,
-        operands.second_weight,
-        operands.second_scale,
-        operands.second_bias,
-        paired=operands.paired,
-        execution_plan=plan,
-        group_m=plan.gemm_group_m,
-        specialize_m=plan.gemm_specialize_m,
-        explicit_bias_fma=plan.gemm_explicit_bias_fma,
-    )
+    launch_int8_gemm(operands, plan)
 
 
 def launch_triton_residual_gemm(operands: ResidualOperands, spec: NvidiaGemmLaunch) -> None:

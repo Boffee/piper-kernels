@@ -365,6 +365,20 @@ class NvidiaBackend:
         """Return NVIDIA multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
         return select_multi_gemm_config(target)
 
+    def gemm_accumulator_seed(
+        self, target: AcceleratorTarget, in_features: int, output_tiles: int
+    ) -> int:
+        """NVIDIA INT8 tensor cores do not require an accumulator zero-crossing seed."""
+        del target, in_features, output_tiles
+        return 0
+
+    def multi_compiler_options(
+        self, target: AcceleratorTarget, *, is_gemm: bool
+    ) -> dict[str, object]:
+        """Return NVIDIA compiler options for multi-projection Triton kernels."""
+        del target, is_gemm
+        return {}
+
 
 def make_backend(arch: NvidiaArchTuning | None = None) -> NvidiaBackend:
     """Build an NVIDIA backend, either resolving tuning per-target or pinned to ``arch``."""

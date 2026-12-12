@@ -199,6 +199,18 @@ class Int8LinearBackend(Protocol):
         operands: MultiGemmOperands,
     ) -> bool: ...
 
+    def multi_gemm_config(
+        self, target: AcceleratorTarget
+    ) -> tuple[int, int, int, int, int, bool] | None: ...
+
+    def gemm_accumulator_seed(
+        self, target: AcceleratorTarget, in_features: int, output_tiles: int
+    ) -> int: ...
+
+    def multi_compiler_options(
+        self, target: AcceleratorTarget, *, is_gemm: bool
+    ) -> dict[str, object]: ...
+
 
 __all__ = [
     "SHARED_STAGES",

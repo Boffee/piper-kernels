@@ -20,14 +20,18 @@ from ..contracts import (
     FrozenPassPlan,
     HashUnionPlan,
 )
-from ..triton import launch_split_kv_reduce_stage1
 from .kernels import (
     build_sparse_union_hash_nvidia_kernel,
     trellis_decode_m0_nvidia_kernel,
     trellis_prefill_m1_nvidia_kernel,
     trellis_prefill_m1_ws_sm12x_nvidia_kernel,
 )
-from .launch import NvidiaEncoderLaunch, launch_viterbi_encode
+from .launch import (
+    NvidiaEncoderLaunch,
+    NvidiaStage1ReduceLaunch,
+    launch_split_kv_reduce_stage1,
+    launch_viterbi_encode,
+)
 from .tuning import (
     NVIDIA_SPARSE_UNION_HASH_CAP_32K,
     NVIDIA_SPARSE_UNION_HASH_CAP_64K,
@@ -374,21 +378,24 @@ class NvidiaBackend:
         run_pre_reduce = (
             partial(
                 launch_split_kv_reduce_stage1,
-                q_heads=inp.q_heads,
-                kv_heads=inp.kv_heads,
-                seq_q=inp.seq_q,
-                m_out=fg.m_out,
-                eff_split_k=eff_split_k,
-                total_rows=prep.base.total_rows,
-                head_dim=inp.head_dim,
-                gqa=prep.base.gqa,
-                pack_gqa=prep.base.pack_gqa_tail,
-                frozen_per_query=prep.base.use_per_query_frozen,
-                m_pad_per_q=fg.m_out_per_q,
-                frozen_group_q=fg.frozen_group_q,
-                stage1_chunk_s=arch.reduce.stage1_chunk_s,
-                stage1_warps=arch.reduce.stage1_warps,
-                pdl_launch_dependents=arch.pdl_epilogue,
+                spec=NvidiaStage1ReduceLaunch(
+                    q_heads=inp.q_heads,
+                    kv_heads=inp.kv_heads,
+                    seq_q=inp.seq_q,
+                    m_out=fg.m_out,
+                    eff_split_k=eff_split_k,
+                    num_chunks=reduce_split_k,
+                    total_rows=prep.base.total_rows,
+                    head_dim=inp.head_dim,
+                    gqa=prep.base.gqa,
+                    pack_gqa=prep.base.pack_gqa_tail,
+                    frozen_per_query=prep.base.use_per_query_frozen,
+                    m_pad_per_q=fg.m_out_per_q,
+                    frozen_group_q=fg.frozen_group_q,
+                    stage1_chunk_s=arch.reduce.stage1_chunk_s,
+                    stage1_warps=arch.reduce.stage1_warps,
+                    pdl_launch_dependents=arch.pdl_epilogue,
+                ),
             )
             if needs_stage1
             else None

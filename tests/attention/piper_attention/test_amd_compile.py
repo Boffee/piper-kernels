@@ -20,7 +20,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import _compile
 from piper_kernels.attention._piper._amd import gluon as amd_gluon
 from piper_kernels.attention._trellis_kv import _pool as _trellis_pool
-from piper_kernels.attention._trellis_kv import triton as _trellis_triton
+from piper_kernels.attention._trellis_kv import kernels as _trellis_triton
 from piper_kernels.attention._trellis_kv._amd import backend as _trellis_amd_backend
 from piper_kernels.attention._trellis_kv._amd import kernels as _trellis_amd_kernels
 from piper_kernels.attention._trellis_kv._amd import tuning as _trellis_amd_tuning
@@ -487,7 +487,7 @@ def _compile_reduce_amd(
 ):
     return triton.compile(
         ASTSource(
-            _trellis_triton._split_kv_reduce_unrotate_kernel,
+            _trellis_triton.split_kv_reduce_unrotate_kernel,
             CONVROT_REDUCE_AMD_SIG if convrot else REDUCE_AMD_SIG,
             constexprs=reduce_constexprs(
                 backend="hip",
@@ -564,7 +564,7 @@ def test_trellis_kv_amd_live_tail_zero_spills(
     tail = _trellis_amd_tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
     compiled = triton.compile(
         ASTSource(
-            _trellis_triton._live_tail_attn_kernel,
+            _trellis_triton.live_tail_attn_kernel,
             LIVE_TAIL_SIG,
             constexprs={
                 "GQA": 8,
@@ -609,7 +609,7 @@ def test_trellis_kv_amd_prep_query_zero_spills(
 ) -> None:
     compiled_pq = triton.compile(
         ASTSource(
-            _trellis_triton._prep_query_int8_kernel,
+            _trellis_triton.prep_query_int8_kernel,
             PREP_Q_SIG,
             constexprs={
                 "GQA": 8,
@@ -694,7 +694,7 @@ def test_trellis_kv_amd_prefill_m1_union_zero_spills() -> None:
 def test_trellis_kv_amd_split_kv_stage1_zero_spills(head_dim: int) -> None:
     compiled_s1 = triton.compile(
         ASTSource(
-            _trellis_triton._split_kv_reduce_stage1_kernel,
+            _trellis_triton.split_kv_reduce_stage1_kernel,
             STAGE1_SIG,
             constexprs={
                 "GQA": 8,
@@ -863,7 +863,7 @@ def test_trellis_kv_amd_convrot_reduce_zero_spills(
 def test_trellis_kv_amd_quantize_convrot_groups_zero_spills(head_dim: int, heads_pad: int) -> None:
     compiled_qg = triton.compile(
         ASTSource(
-            _trellis_triton._quantize_convrot_groups_kernel,
+            _trellis_triton.quantize_convrot_groups_kernel,
             QUANT_GROUPS_SIG,
             constexprs={
                 "NUM_HEADS_PAD": heads_pad,
@@ -895,7 +895,7 @@ def test_trellis_kv_amd_quantize_convrot_stride64_zero_spills(
 ) -> None:
     compiled_s64 = triton.compile(
         ASTSource(
-            _trellis_triton._quantize_convrot_stride64_kernel,
+            _trellis_triton.quantize_convrot_stride64_kernel,
             QUANT_STRIDE64_SIG,
             constexprs={
                 "NUM_GROUPS_PAD": groups_pad,

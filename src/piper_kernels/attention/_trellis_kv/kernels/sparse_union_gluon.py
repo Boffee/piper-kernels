@@ -2,7 +2,7 @@
 
 # Gluon JIT helpers use uppercase constexpr conventions, wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: ANN001, ANN202, N803, N806, PLR0913, PLR0917
+# ruff: noqa: N803, N806
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -215,14 +215,3 @@ def _store_union_8slots(
                 gl.store(out_mask_ptr + m_base + j, mv_i32, mask=do_st)
         cur_gid = cur_gid + is_v.to(gl.int64)
     return cur_gid
-
-
-__all__ = [
-    "_EMPTY_HASH_KEY",
-    "_compute_union_window_bounds",
-    "_count_valid_8keys",
-    "_load_union_item",
-    "_resolve_union_max_valid_blk",
-    "_store_union_8slots",
-    "_tok_win_mask_u32",
-]

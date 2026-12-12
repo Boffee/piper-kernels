@@ -28,7 +28,7 @@ from piper_kernels.attention._piper import (
 from piper_kernels.attention._piper._nvidia.gluon_async_copy import _dense_piper_attention_kernel
 from piper_kernels.attention._piper._nvidia.policy import select_execution_plan
 from piper_kernels.attention._trellis_kv import _pool as _trellis_pool
-from piper_kernels.attention._trellis_kv import triton as _trellis_triton
+from piper_kernels.attention._trellis_kv import kernels as _trellis_triton
 from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_nvidia_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as _trellis_nvidia_kernels
 from piper_kernels.attention._trellis_kv._nvidia import tuning as _trellis_nvidia_tuning
@@ -904,7 +904,7 @@ def test_trellis_kv_nvidia_live_tail_zero_spills(
     tail = _trellis_nvidia_tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton._live_tail_attn_kernel,
+            _trellis_triton.live_tail_attn_kernel,
             LIVE_TAIL_SIG,
             constexprs={
                 "GQA": 4,
@@ -961,7 +961,7 @@ def test_trellis_kv_nvidia_prep_query_zero_spills(
     pdl = architecture >= 100
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton._prep_query_int8_kernel,
+            _trellis_triton.prep_query_int8_kernel,
             PREP_Q_SIG,
             constexprs={
                 "GQA": 8,
@@ -1018,7 +1018,7 @@ def test_trellis_kv_nvidia_split_kv_stage1_zero_spills(
     pdl = architecture >= 100
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton._split_kv_reduce_stage1_kernel,
+            _trellis_triton.split_kv_reduce_stage1_kernel,
             STAGE1_SIG,
             constexprs={
                 "GQA": 8,
@@ -1088,7 +1088,7 @@ def test_trellis_kv_nvidia_reduce_unrotate_zero_spills(
     ) = mode
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton._split_kv_reduce_unrotate_kernel,
+            _trellis_triton.split_kv_reduce_unrotate_kernel,
             REDUCE_SIG,
             constexprs=reduce_constexprs(
                 backend="cuda",
@@ -1127,7 +1127,7 @@ def test_trellis_kv_nvidia_quantize_convrot_groups_zero_spills(
     pdl = architecture >= 100
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton._quantize_convrot_groups_kernel,
+            _trellis_triton.quantize_convrot_groups_kernel,
             QUANT_GROUPS_SIG,
             constexprs={
                 "NUM_HEADS_PAD": heads_pad,
@@ -1167,7 +1167,7 @@ def test_trellis_kv_nvidia_quantize_convrot_stride64_zero_spills(
     pdl = architecture >= 100
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton._quantize_convrot_stride64_kernel,
+            _trellis_triton.quantize_convrot_stride64_kernel,
             QUANT_STRIDE64_SIG,
             constexprs={
                 "NUM_GROUPS_PAD": groups_pad,
@@ -1247,7 +1247,7 @@ def test_trellis_kv_nvidia_convrot_reduce_zero_spills(
     pdl_wait = (frozen_flat or (has_frozen and fused_tail)) and pdl
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton._split_kv_reduce_unrotate_kernel,
+            _trellis_triton.split_kv_reduce_unrotate_kernel,
             CONVROT_REDUCE_SIG,
             constexprs=reduce_constexprs(
                 backend="cuda",
@@ -1312,7 +1312,7 @@ def test_trellis_kv_nvidia_bitonic_union_zero_spills(
     """Audit zero spills for the exact bitonic sparse block-union + folded window builder."""
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton._build_sparse_block_union_kernel,
+            _trellis_triton.build_sparse_block_union_kernel,
             UNION_SIG,
             constexprs={
                 "G_Q": g_q,

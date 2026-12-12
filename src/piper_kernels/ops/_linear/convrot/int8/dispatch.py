@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from typing import Any, Protocol
 
 import torch
+import triton
 
 from piper_kernels._input_activations import (
     ActivationSpec,
@@ -21,22 +22,92 @@ from piper_kernels._input_activations import (
 )
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual.triton import apply_residual_add
+from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear._dispatch import group_multi_projection_chunks
 from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.weights._convrot import triton as _convrot_triton
 from piper_kernels.weights._convrot.int8 import triton as _convrot_int8_triton
 
-from . import _generic, _multi_triton
+from . import _generic, kernels
 from ._amd.backend import BACKEND as _AMD_VENDOR
 from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
 from .contracts import (
     GemmOperands,
     Int8LinearBackend,
     LinearExecutionPlan,
+    MultiGemmOperands,
     ResidualOperands,
     SwigluOperands,
 )
+
+MAX_INT8_MULTI_PROJS = 4
+MAX_INT8_MULTI_GEMV_ROWS = 2
+MAX_INT8_MULTI_GEMM_ROWS = 16
+
+
+def _validate_and_pack_chunk(
+    in_features: int,
+    weight_qdata: Sequence[torch.Tensor],
+    weight_scales: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    outputs: Sequence[torch.Tensor],
+) -> (
+    tuple[
+        tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int], ...],
+        tuple[int, ...],
+        int,
+    ]
+    | None
+):
+    """Validate 2..4 sibling INT8 weights/scales/biases and pack 4 padded projection tuples."""
+    num_projs = len(weight_qdata)
+    if not 2 <= num_projs <= MAX_INT8_MULTI_PROJS:
+        return None
+
+    bias_dtype: torch.dtype | None = None
+    dummy_bias: torch.Tensor | None = None
+    bias_mask = 0
+    for idx in range(num_projs):
+        wq = weight_qdata[idx]
+        ws = weight_scales[idx]
+        b = biases[idx]
+        n = wq.shape[0]
+        if (
+            n <= 0
+            or wq.ndim != 2
+            or wq.shape[1] != in_features
+            or wq.dtype is not torch.int8
+            or not wq.is_contiguous()
+            or ws.dtype is not torch.float32
+            or ws.numel() != n
+            or not ws.is_contiguous()
+        ):
+            return None
+        if b is not None:
+            if b.ndim != 1 or b.shape[0] != n or not b.is_contiguous():
+                return None
+            if bias_dtype is None:
+                bias_dtype = b.dtype
+                dummy_bias = b
+            elif b.dtype is not bias_dtype:
+                return None
+            bias_mask |= 1 << idx
+
+    fallback_bias = dummy_bias if dummy_bias is not None else outputs[0]
+    pad_w = list(weight_qdata)
+    pad_s = [s.reshape(-1) for s in weight_scales]
+    pad_b = [b if b is not None else fallback_bias for b in biases]
+    pad_o = list(outputs)
+    ns = [w.shape[0] for w in weight_qdata]
+    while len(pad_w) < MAX_INT8_MULTI_PROJS:
+        pad_w.append(pad_w[-1])
+        pad_s.append(pad_s[-1])
+        pad_b.append(pad_b[-1])
+        pad_o.append(pad_o[-1])
+        ns.append(0)
+    packed = tuple((pad_w[i], pad_s[i], pad_b[i], pad_o[i], ns[i]) for i in range(4))
+    return packed, tuple(ns), bias_mask
 
 
 class PreparationBackend(Protocol):
@@ -576,14 +647,10 @@ class LinearBackend:
         s_1d = input_scale.reshape(rows).contiguous()
 
         for chunk in group_multi_projection_chunks(
-            weight_qdata, biases, max_projs=_multi_triton.MAX_INT8_MULTI_PROJS
+            weight_qdata, biases, max_projs=MAX_INT8_MULTI_PROJS
         ):
             launched = False
-            if (
-                len(chunk) >= 2
-                and in_features > 0
-                and rows <= _multi_triton.MAX_INT8_MULTI_GEMM_ROWS
-            ):
+            if len(chunk) >= 2 and in_features > 0 and rows <= MAX_INT8_MULTI_GEMM_ROWS:
                 chunk_outs = [
                     torch.empty(
                         (rows, weight_qdata[i].shape[0]),
@@ -592,7 +659,7 @@ class LinearBackend:
                     )
                     for i in chunk
                 ]
-                launched = _multi_triton.try_launch_int8_multi_chunk(
+                launched = self._try_launch_multi_chunk(
                     q_2d,
                     s_1d,
                     [weight_qdata[i] for i in chunk],
@@ -616,6 +683,104 @@ class LinearBackend:
                         target=resolved_target,
                     )
         return [out for out in results if out is not None]
+
+    def _try_launch_multi_chunk(
+        self,
+        input_qdata: torch.Tensor,
+        input_scale: torch.Tensor,
+        weight_qdata: Sequence[torch.Tensor],
+        weight_scales: Sequence[torch.Tensor],
+        biases: Sequence[torch.Tensor | None],
+        outputs: Sequence[torch.Tensor],
+        *,
+        target: AcceleratorTarget,
+    ) -> bool:
+        """Launch fused INT8 multi-GEMV (M=1..2) or multi-GEMM (M=3..16) across 2..4 siblings."""
+        rows, in_features = input_qdata.shape
+        validated = (
+            _validate_and_pack_chunk(in_features, weight_qdata, weight_scales, biases, outputs)
+            if 1 <= rows <= MAX_INT8_MULTI_GEMM_ROWS and in_features > 0
+            else None
+        )
+        if validated is None:
+            return False
+        (p0, p1, p2, p3), ns, bias_mask = validated
+        num_projs = len(weight_qdata)
+        total_n = sum(ns[:num_projs])
+        if self.vendor.try_launch_multi_gemv(
+            target,
+            weight_qdata,
+            MultiGemmOperands(
+                input_qdata=input_qdata,
+                input_scale=input_scale,
+                packed=(p0, p1, p2, p3),
+                ns=ns,
+                num_projs=num_projs,
+                bias_mask=bias_mask,
+            ),
+        ):
+            return True
+        cfg = self.vendor.multi_gemm_config(target)
+        if cfg is None:
+            return False
+        block_m, block_n, block_k, num_warps, num_stages, explicit_bias_fma = cfg
+
+        if rows <= MAX_INT8_MULTI_GEMV_ROWS:
+            gemv_bk = min(512, max(64, triton.next_power_of_2(in_features)))
+            gemv_warps = 2 if (rows == 1 and total_n > 2048) else 1
+            opts = self.vendor.multi_compiler_options(target, is_gemm=False)
+            with device_context(input_qdata.device):
+                kernels.int8_multi_gemv_kernel[(total_n,)](
+                    input_qdata,
+                    input_scale,
+                    *p0,
+                    *p1,
+                    *p2,
+                    *p3,
+                    in_features,
+                    num_projs=num_projs,
+                    block_m=rows,
+                    block_k=gemv_bk,
+                    bias_mask=bias_mask,
+                    explicit_bias_fma=explicit_bias_fma,
+                    num_warps=gemv_warps,  # pyright: ignore[reportCallIssue]
+                    **opts,
+                )
+            return True
+
+        if in_features % 16 != 0:
+            return False
+        m_tiles = triton.cdiv(rows, block_m)
+        total_n_tiles = sum(triton.cdiv(n, block_n) for n in ns[:num_projs])
+        aligned_nk = (in_features % block_k == 0) and all(n % block_n == 0 for n in ns[:num_projs])
+        accumulator_seed = self.vendor.gemm_accumulator_seed(
+            target, in_features, m_tiles * total_n_tiles
+        )
+        opts = self.vendor.multi_compiler_options(target, is_gemm=True)
+        with device_context(input_qdata.device):
+            kernels.int8_multi_gemm_kernel[(m_tiles, total_n_tiles)](
+                input_qdata,
+                input_scale,
+                *p0,
+                *p1,
+                *p2,
+                *p3,
+                rows,
+                in_features,
+                num_projs=num_projs,
+                block_m=block_m,
+                block_n=block_n,
+                block_k=block_k,
+                aligned_m=(rows % block_m == 0),
+                aligned_nk=aligned_nk,
+                bias_mask=bias_mask,
+                explicit_bias_fma=explicit_bias_fma,
+                accumulator_seed=accumulator_seed,
+                num_stages=num_stages,  # pyright: ignore[reportCallIssue]
+                num_warps=num_warps,  # pyright: ignore[reportCallIssue]
+                **opts,
+            )
+        return True
 
     def supports_prepared_swiglu(
         self,

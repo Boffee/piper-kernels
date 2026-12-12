@@ -1,19 +1,40 @@
 """Generic activation preparation without a tuned linear backend."""
 
+from __future__ import annotations
+
 import torch
 
 from piper_kernels._input_activations import apply_input_activation, input_activation_width
 from piper_kernels._triton import runtime
 from piper_kernels.weights._convrot._rotation import validate_group_size
 from piper_kernels.weights._convrot.int8._quantization import validate_activation_scale
+from piper_kernels.weights._convrot.int8.triton import quantize_input
+from piper_kernels.weights._convrot.triton import rotate_input
 
-from .. import reference
-from . import triton as _triton_backend
+from . import reference
 
 
 def _use_triton(value: torch.Tensor) -> bool:
     # Bound live row storage; wider GPU rows still work through ordinary PyTorch on GPU.
     return value.numel() != 0 and value.shape[-1] <= 16384 and runtime.supports_device(value.device)
+
+
+def _prepare_input_triton(
+    input: torch.Tensor,  # noqa: A002
+    group_size: int,
+    input_scale: torch.Tensor | None = None,
+    *,
+    out: tuple[torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use separate rotation and row quantization to bound fused live storage."""
+    width = input.shape[-1]
+    value = input.resolve_neg().resolve_conj().reshape(-1, width).contiguous()
+    if value.shape[0] == 0:
+        return out
+    rotated = torch.empty(value.shape, device=value.device, dtype=torch.float32)
+    rotate_input(value, rotated, group_size, num_warps=4)
+    quantize_input(rotated, out[0], out[1], input_scale=input_scale, num_warps=4)
+    return out
 
 
 def prepare_input(
@@ -71,7 +92,7 @@ def prepare_input(
         else:
             out[1].copy_(input_scale)
     elif _use_triton(value):
-        _triton_backend.prepare_input(value, group_size, input_scale, out=out)
+        _prepare_input_triton(value, group_size, input_scale, out=out)
     else:
         prepared = reference.prepare_input(value, group_size, input_scale)
         for output, prepared_value in zip(out, prepared, strict=True):

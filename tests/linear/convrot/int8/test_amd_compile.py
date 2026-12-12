@@ -15,8 +15,8 @@ from triton.compiler import ASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear.convrot.int8 import _multi_triton
-from piper_kernels.ops._linear.convrot.int8 import triton as kernels
+from piper_kernels.ops._linear import _splitk
+from piper_kernels.ops._linear.convrot.int8 import _compile, kernels
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8._amd import launch as amd
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
@@ -708,7 +708,7 @@ def _compile_amd_splitk_kernels(
         target, in_features=in_features, rows=rows, out_features=out_features
     )
     group_m = plan.gemm_group_m
-    split_k = kernels.select_int8_split_k(
+    split_k = _splitk.select_int8_split_k(
         num_sms,
         rows=rows,
         out_features=out_features,
@@ -721,7 +721,7 @@ def _compile_amd_splitk_kernels(
     )
     if split_k <= 1:
         return {}
-    accumulator_seed = kernels.splitk_accumulator_seed(
+    accumulator_seed = _splitk.splitk_accumulator_seed(
         target,
         rows=rows,
         out_features=out_features,
@@ -931,7 +931,7 @@ def test_amd_multi_projection_compiles_without_spills(
     bias_dtype: torch.dtype | None,
     aligned_nk: bool,
 ) -> None:
-    compiled = _multi_triton.compile_int8_multi_kernel(
+    compiled = _compile.compile_int8_multi_kernel(
         GPUTarget("hip", architecture, 32),
         rows=rows,
         num_projs=num_projs,

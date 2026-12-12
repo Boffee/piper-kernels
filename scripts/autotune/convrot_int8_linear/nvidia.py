@@ -9,7 +9,7 @@ from functools import cache
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear.convrot.int8 import triton as shared_triton
+from piper_kernels.ops._linear.convrot.int8 import kernels as shared_kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nv_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import kernels as nv_kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nv_tuning
@@ -189,9 +189,9 @@ def _nvidia_spill_groups(
             (nv_kernels.int8_async_copy_gemm_kernel, ((256, 512, 256), (256, 512, 272))),
         ), False
     kernel = (
-        shared_triton.int8_gemm_kernel
+        shared_kernels.int8_gemm_kernel
         if cfg.specialize_m
-        else shared_triton.dynamic_m_int8_gemm_kernel
+        else shared_kernels.dynamic_m_int8_gemm_kernel
     )
     # Probe both aligned and ragged M/N/K plus biased/unbiased specializations.
     m_vals = (cfg.block_m, cfg.block_m + 1) if cfg.specialize_m else (max(32, cfg.block_m),)

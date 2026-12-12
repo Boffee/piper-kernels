@@ -22,7 +22,7 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
-from piper_kernels.ops._linear.convrot.int8.triton import _accumulate_int8_tile
+from piper_kernels.ops._linear.convrot.int8.kernels.gemm import _accumulate_int8_tile
 from piper_kernels.weights._convrot import triton as convrot_backend
 from piper_kernels.weights._convrot.int8.triton import _quantize_int8
 

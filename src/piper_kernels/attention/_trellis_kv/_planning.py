@@ -333,7 +333,7 @@ def compute_tail_geometry(
     )
     use_sparse_tail_mask = inp.is_sparse and (inp.tail_cap >= TRELLIS_KV_SPARSE_BLOCK_TOKENS)
     if use_sparse_tail_mask:
-        # Each 32-bit tail-mask word covers 32 * 4 = 128 tokens inside _live_tail_attn_kernel.
+        # Each 32-bit tail-mask word covers 32 * 4 = 128 tokens inside live_tail_attn_kernel.
         tail_split_k = max(tail_split_k, cdiv(tail_tiles, max(1, 128 // tail_bn)))
     return m_pad_tail, m_blocks_tail, tail_split_k
 

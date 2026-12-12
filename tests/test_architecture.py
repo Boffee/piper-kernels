@@ -217,10 +217,10 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/attention/fusion/test_output.py": 1,
     "tests/attention/fusion/test_projected_qk_triton.py": 1,
     "tests/attention/piper_attention/test_amd.py": 1,
-    "tests/attention/piper_attention/test_amd_compile.py": 4,
+    "tests/attention/piper_attention/test_amd_compile.py": 3,
     "tests/attention/piper_attention/test_backend.py": 4,
     "tests/attention/piper_attention/test_dispatch.py": 2,
-    "tests/attention/piper_attention/test_nvidia_compile.py": 7,
+    "tests/attention/piper_attention/test_nvidia_compile.py": 6,
     "tests/attention/piper_attention/test_policy.py": 2,
     "tests/attention/piper_attention/test_quantized.py": 2,
     "tests/attention/piper_attention/test_triton.py": 7,
@@ -264,14 +264,14 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/linear/convrot/int8/test_amd_compile.py": 4,
     "tests/linear/convrot/int8/test_amd_residual.py": 3,
     "tests/linear/convrot/int8/test_backend.py": 5,
-    "tests/linear/convrot/int8/test_generic.py": 6,
+    "tests/linear/convrot/int8/test_generic.py": 5,
     "tests/linear/convrot/int8/test_generic_compile.py": 2,
     "tests/linear/convrot/int8/test_nvidia_compile.py": 3,
     "tests/linear/convrot/int8/test_ops.py": 2,
     "tests/linear/convrot/int8/test_paired_projection.py": 1,
     "tests/linear/convrot/int8/test_reference.py": 2,
     "tests/linear/convrot/int8/test_residual.py": 3,
-    "tests/linear/convrot/int8/test_splitk.py": 2,
+    "tests/linear/convrot/int8/test_splitk.py": 1,
     "tests/linear/convrot/int8/test_triton.py": 3,
     "tests/linear/convrot/int8/test_tuning.py": 1,
     "tests/linear/convrot/trellis/test_trellis_linear.py": 2,
@@ -1655,6 +1655,80 @@ def test_four_role_boundary_detectors_catch_violations() -> None:
     )
 
 
+def test_four_role_jit_containment_detector_catches_violations(tmp_path: Path) -> None:
+    """Verify 4-role @jit containment and legacy *triton/*gluon host-file detectors."""
+    assert _is_four_role_kernel_path(Path("kernels.py"))
+    assert _is_four_role_kernel_path(Path("kernels/gemm.py"))
+    assert _is_four_role_kernel_path(Path("_nvidia/kernels/gemm.py"))
+    assert _is_four_role_kernel_path(Path("_amd/kernels/decode.py"))
+    assert not _is_four_role_kernel_path(Path("dispatch.py"))
+    assert not _is_four_role_kernel_path(Path("triton.py"))
+    assert not _is_four_role_kernel_path(Path("_nvidia/launch.py"))
+
+    good_dir = tmp_path / "good_feature"
+    (good_dir / "kernels").mkdir(parents=True)
+    (good_dir / "_nvidia" / "kernels").mkdir(parents=True)
+    (good_dir / "dispatch.py").write_text("def run(): pass\n", encoding="utf-8")
+    (good_dir / "kernels" / "gemm.py").write_text("@triton.jit\ndef k(): pass\n", encoding="utf-8")
+    (good_dir / "_nvidia" / "kernels" / "fast.py").write_text(
+        "@gluon.jit\ndef g(): pass\n", encoding="utf-8"
+    )
+    assert _four_role_jit_containment_violations(good_dir) == []
+
+    bad_dir = tmp_path / "bad_feature"
+    (bad_dir / "kernels").mkdir(parents=True)
+    (bad_dir / "kernels.py").write_text("@triton.jit\ndef k(): pass\n", encoding="utf-8")
+    (bad_dir / "dispatch.py").write_text("@triton.jit\ndef leaked(): pass\n", encoding="utf-8")
+    (bad_dir / "triton.py").write_text("def helper(): pass\n", encoding="utf-8")
+    (bad_dir / "_multi_triton.py").write_text("def helper(): pass\n", encoding="utf-8")
+    (bad_dir / "_union_gluon.py").write_text("@gluon.jit\ndef u(): pass\n", encoding="utf-8")
+    issues = _four_role_jit_containment_violations(bad_dir)
+    assert any("not both" in msg for msg in issues)
+    assert any("dispatch.py" in msg and "@jit" in msg for msg in issues)
+    assert any("triton.py" in msg for msg in issues)
+    assert any("_multi_triton.py" in msg for msg in issues)
+    assert any("_union_gluon.py" in msg and "@jit" in msg for msg in issues)
+
+
+def test_four_role_entry_allowlists_catch_violations(tmp_path: Path) -> None:
+    """Verify positive 4-role feature-root and vendor-folder entry allowlists."""
+    good_feat = tmp_path / "good_layout"
+    (good_feat / "kernels").mkdir(parents=True)
+    (good_feat / "_nvidia" / "kernels").mkdir(parents=True)
+    for name in (
+        "__init__.py",
+        "ops.py",
+        "validation.py",
+        "contracts.py",
+        "dispatch.py",
+        "_launch.py",
+    ):
+        (good_feat / name).write_text("", encoding="utf-8")
+    for name in ("__init__.py", "tuning.py", "tuning.json", "backend.py", "launch.py"):
+        (good_feat / "_nvidia" / name).write_text("", encoding="utf-8")
+    assert _four_role_root_entry_violations(good_feat) == []
+    assert _vendor_entry_violations(good_feat / "_nvidia", "_nvidia") == []
+
+    bad_feat = tmp_path / "bad_layout"
+    (bad_feat / "_generic").mkdir(parents=True)
+    (bad_feat / "_nvidia" / "tuning").mkdir(parents=True)
+    (bad_feat / "utils.py").write_text("", encoding="utf-8")
+    (bad_feat / "_ops.py").write_text("", encoding="utf-8")
+    (bad_feat / "_extra_ops.py").write_text("", encoding="utf-8")
+    (bad_feat / "_nvidia" / "policy.py").write_text("", encoding="utf-8")
+    (bad_feat / "_nvidia" / "helpers.py").write_text("", encoding="utf-8")
+    (bad_feat / "_nvidia" / "tuning.py").write_text("", encoding="utf-8")
+    root_issues = _four_role_root_entry_violations(bad_feat)
+    assert any("_generic/" in msg for msg in root_issues)
+    assert any("utils.py" in msg for msg in root_issues)
+    assert any("_ops.py" in msg for msg in root_issues)
+    assert any("_extra_ops.py" in msg for msg in root_issues)
+    vendor_issues = _vendor_entry_violations(bad_feat / "_nvidia", "_nvidia")
+    assert any("policy.py" in msg for msg in vendor_issues)
+    assert any("helpers.py" in msg for msg in vendor_issues)
+    assert any("not both" in msg for msg in vendor_issues)
+
+
 def test_every_native_launch_and_descriptor_has_an_explicit_device_context() -> None:
     """Audit native launch ownership across src/ without importing optional dependencies."""
     unguarded: list[str] = []
@@ -2494,6 +2568,8 @@ _BANNED_TUNING_MODULES = frozenset(
     {
         "kernels",
         "launch",
+        "_launch",
+        "_compile",
         "dispatch",
         "driver",
         "_planning",
@@ -2730,7 +2806,7 @@ def test_kernel_packages_do_not_import_tuning() -> None:
 
 _BANNED_LAUNCHER_IMPORTS = frozenset({"tuning", "_tuning", "policy", "_policy", "backend"})
 _BANNED_VENDOR_KERNEL_IMPORTS = frozenset(
-    {"tuning", "_tuning", "policy", "_policy", "backend", "launch"}
+    {"tuning", "_tuning", "policy", "_policy", "backend", "launch", "_launch", "_compile"}
 )
 _BANNED_SHARED_KERNEL_IMPORTS = frozenset(
     {
@@ -2740,6 +2816,8 @@ _BANNED_SHARED_KERNEL_IMPORTS = frozenset(
         "_policy",
         "backend",
         "launch",
+        "_launch",
+        "_compile",
         "dispatch",
         "_ops",
         "ops",
@@ -2750,7 +2828,17 @@ _BANNED_SHARED_KERNEL_IMPORTS = frozenset(
     }
 )
 _BANNED_OPS_VALIDATION_MODULES = frozenset(
-    {"kernels", "launch", "backend", "tuning", "_tuning", "policy", "_policy"}
+    {
+        "kernels",
+        "launch",
+        "_launch",
+        "_compile",
+        "backend",
+        "tuning",
+        "_tuning",
+        "policy",
+        "_policy",
+    }
 )
 _BANNED_SHARED_KERNEL_CONTRACT_SUFFIXES = ("Plan", "Inputs", "Operands", "Backend", "Candidate")
 _NOQA_ARG_LIMIT_RE = re.compile(r"\bnoqa\b.*\bPLR091[37]\b")
@@ -3462,13 +3550,61 @@ def test_four_role_stage_vocabulary() -> None:
     )
 
 
+_FOUR_ROLE_ALLOWED_FEATURE_DIRS = frozenset({"_amd", "_nvidia", "kernels"})
+_FOUR_ROLE_ALLOWED_PUBLIC_FEATURE_FILES = frozenset(
+    {
+        "__init__.py",
+        "contracts.py",
+        "dispatch.py",
+        "kernels.py",
+        "ops.py",
+        "reference.py",
+        "validation.py",
+    }
+)
+_FOUR_ROLE_RETIRED_PRIVATE_FILES = frozenset(
+    {
+        "_ops.py",
+        "_validation.py",
+        "_functional.py",
+        "_backend.py",
+        "_policy.py",
+        "_schedule.py",
+        "_plan.py",
+    }
+)
+_FOUR_ROLE_ALLOWED_VENDOR_DIRS = frozenset({"kernels", "launch", "tuning"})
+_FOUR_ROLE_ALLOWED_VENDOR_FILES = frozenset(
+    {"__init__.py", "backend.py", "launch.py", "tuning.json", "tuning.py"}
+)
+
+
+def _vendor_entry_violations(vdir: Path, vendor: str) -> list[str]:
+    """Require vendor folder entries to belong to the canonical 4-role allowlist."""
+    issues: list[str] = []
+    for child in sorted(vdir.iterdir()):
+        if child.name == "__pycache__":
+            continue
+        if child.is_dir():
+            if child.name not in _FOUR_ROLE_ALLOWED_VENDOR_DIRS:
+                issues.append(
+                    f"unexpected {vendor}/{child.name}/ directory "
+                    f"(allowed: {sorted(_FOUR_ROLE_ALLOWED_VENDOR_DIRS)})"
+                )
+        elif child.name not in _FOUR_ROLE_ALLOWED_VENDOR_FILES:
+            issues.append(
+                f"unexpected {vendor}/{child.name} file "
+                f"(allowed: {sorted(_FOUR_ROLE_ALLOWED_VENDOR_FILES)})"
+            )
+    for role in ("tuning", "launch"):
+        if (vdir / f"{role}.py").exists() and (vdir / role).exists():
+            issues.append(f"{vendor}: define either {role}.py or {role}/, not both")
+    return issues
+
+
 def _vendor_seam_violations(vdir: Path, vendor: str, shared_jit_kernels: set[str]) -> list[str]:
-    """Check one vendor directory's retired files, core ``__all__``, backend fns, and kernels."""
-    issues = [
-        f"legacy {vendor}/{legacy} must be retired"
-        for legacy in ("policy.py", "_policy.py", "_backend.py")
-        if (vdir / legacy).exists()
-    ]
+    """Check one vendor directory's entry allowlist, core ``__all__``, backend fns, and kernels."""
+    issues = _vendor_entry_violations(vdir, vendor)
     for core_rel in ("tuning.py", "backend.py", "launch.py", "kernels/__init__.py"):
         core_path = vdir / core_rel
         if not core_path.is_file():
@@ -3531,8 +3667,70 @@ def _four_role_ops_validation_purity_violations(
     return issues
 
 
+def _is_four_role_kernel_path(rel_to_feature: Path) -> bool:
+    """Return whether ``rel_to_feature`` is an authorized 4-role pure GPU kernel module."""
+    parts = rel_to_feature.parts
+    return (
+        rel_to_feature == Path("kernels.py")
+        or parts[0] == "kernels"
+        or (len(parts) >= 3 and parts[0] in ("_nvidia", "_amd") and parts[1] == "kernels")
+    )
+
+
+def _four_role_jit_containment_violations(feature_dir: Path) -> list[str]:
+    """Keep every ``@jit``/``@autotune`` inside ``kernels.py``, ``kernels/``, or vendor kernels."""
+    issues: list[str] = []
+    if (feature_dir / "kernels.py").exists() and (feature_dir / "kernels").exists():
+        issues.append("define either shared kernels.py or kernels/, not both")
+    for path in _iter_python_files(feature_dir):
+        rel = path.relative_to(feature_dir)
+        if _is_four_role_kernel_path(rel):
+            continue
+        rel_posix = rel.as_posix()
+        if path.name == "triton.py" or path.name.endswith(("_triton.py", "_gluon.py")):
+            issues.append(
+                f"{rel_posix}: legacy {path.name} must be split into pure kernels/ and host "
+                "dispatch/launch modules"
+            )
+        if _has_jit_decorator(_parse_source_ast(_read_text(path), str(path))):
+            issues.append(
+                f"{rel_posix}: contains @jit/@autotune outside kernels.py, kernels/, or "
+                "_{nvidia,amd}/kernels/"
+            )
+    return issues
+
+
+def _four_role_root_entry_violations(feature_dir: Path) -> list[str]:
+    """Enforce positive 4-role feature-root allowlist (no ad-hoc public files or extra dirs)."""
+    issues: list[str] = []
+    for child in sorted(feature_dir.iterdir()):
+        if child.name == "__pycache__":
+            continue
+        if child.is_dir():
+            if child.name not in _FOUR_ROLE_ALLOWED_FEATURE_DIRS:
+                issues.append(
+                    f"unexpected {child.name}/ directory in 4-role feature "
+                    f"(allowed: {sorted(_FOUR_ROLE_ALLOWED_FEATURE_DIRS)})"
+                )
+            continue
+        if child.name in _FOUR_ROLE_ALLOWED_PUBLIC_FEATURE_FILES:
+            continue
+        if not child.name.startswith("_"):
+            issues.append(
+                f"unexpected public module {child.name} in 4-role feature "
+                f"(allowed: {sorted(_FOUR_ROLE_ALLOWED_PUBLIC_FEATURE_FILES)})"
+            )
+        elif (
+            child.name in _FOUR_ROLE_RETIRED_PRIVATE_FILES
+            or child.name.endswith("_ops.py")
+            or not child.name.endswith(".py")
+        ):
+            issues.append(f"retired or unsupported private file {child.name} in 4-role feature")
+    return issues
+
+
 def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
-    """Check canonical ops/validation/contracts/dispatch layout, retired files, and ``__all__``."""
+    """Check 4-role ops/validation/contracts/dispatch layout, allowlists, and ``__all__``."""
     issues: list[str] = []
     for required in ("ops.py", "validation.py", "contracts.py", "dispatch.py"):
         req_path = feature_dir / required
@@ -3568,24 +3766,8 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
                 filename=str(shared_tuning_path),
             )
         )
-    legacy_names = (
-        "_ops.py",
-        "_validation.py",
-        "_functional.py",
-        "functional.py",
-        "_backend.py",
-        "driver.py",
-        "policy.py",
-        "_policy.py",
-        "_schedule.py",
-        "_plan.py",
-    )
-    for legacy in legacy_names:
-        if (feature_dir / legacy).exists():
-            issues.append(f"legacy {legacy} must be retired in migrated 4-role features")
-    for child in sorted(feature_dir.iterdir()):
-        if child.is_file() and child.name.endswith("_ops.py") and child.name != "_ops.py":
-            issues.append(f"legacy {child.name} must be consolidated into ops.py")
+    issues.extend(_four_role_root_entry_violations(feature_dir))
+    issues.extend(_four_role_jit_containment_violations(feature_dir))
     shared_kernels_entry = (
         feature_dir / "kernels.py"
         if (feature_dir / "kernels.py").is_file()
@@ -3596,10 +3778,6 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
         )
     )
     if shared_kernels_entry is not None:
-        if (feature_dir / "triton.py").exists():
-            issues.append(
-                "legacy triton.py must be retired once shared kernels.py or kernels/ is present"
-            )
         shared_source = _read_text(shared_kernels_entry)
         entry_rel = shared_kernels_entry.relative_to(feature_dir).as_posix()
         issues.extend(

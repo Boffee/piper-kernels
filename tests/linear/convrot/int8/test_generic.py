@@ -20,7 +20,6 @@ from piper_kernels.ops._linear.convrot.int8 import (
     ops,
     reference,
 )
-from piper_kernels.ops._linear.convrot.int8._generic import triton as generic_triton
 from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8 import _quantization as int8_quantization
 from piper_kernels.weights._convrot.int8 import _update as int8_updates
@@ -209,7 +208,7 @@ def test_empty_triton_preparation_does_not_probe_device(monkeypatch):
     out = (torch.empty(0, 64, dtype=torch.int8), torch.empty(0))
     forbid_device_probes(monkeypatch, "empty GPU preparation queried hardware")
     with forbid_triton_driver("empty GPU preparation touched Triton"):
-        assert generic_triton.prepare_input(torch.empty(0, 64), 16, out=out) is out
+        assert _generic._prepare_input_triton(torch.empty(0, 64), 16, out=out) is out
 
 
 def test_generic_preparation_rejects_cpu():

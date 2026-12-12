@@ -258,11 +258,13 @@ def select_multi_gemm_config(
     target: AcceleratorTarget,
 ) -> tuple[int, int, int, int, int, bool] | None:
     """Return NVIDIA multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
+    if not supports_target(target):
+        return None
     if target.is_sm12x:
         return (32, 64, 128, 8, 4, False)
-    if target.is_nvidia_cuda and target.is_cuda_capability(8):
+    if target.is_cuda_capability(8):
         return (16, 64, 128, 4, 4, True)
-    return None
+    return (16, 64, 128, 4, 4, False)
 
 
 __all__ = [

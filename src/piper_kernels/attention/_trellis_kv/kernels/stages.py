@@ -1,4 +1,4 @@
-"""Shared Triton kernels for uncentered Trellis KV freezing, query prep, tail, and LSE merge."""
+"""Pure shared Triton GPU compute kernels for Trellis KV freeze, prep, tail, and LSE merge."""
 
 # Triton JIT kernels use uppercase constexpr conventions and wide pointer signatures.
 # ruff: noqa: N803, N806, PLR0912, PLR0915
@@ -6,9 +6,6 @@
 
 from __future__ import annotations
 
-from functools import cache
-
-import torch
 import triton
 import triton.language as tl
 
@@ -18,39 +15,10 @@ from piper_kernels._triton.primitives import (
     int8_scale_from_max,
     round_to_int8,
 )
-from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
-
-from .contracts import (
-    TRELLIS_KV_CODE_HASH_MULTIPLIER,
-    TRELLIS_KV_CODE_OFFSET,
-    TRELLIS_KV_INV_CODE_SCALE,
-    TRELLIS_KV_MB_FIXED,
-    TRELLIS_KV_STATE_BITS,
-)
 
 LOG2E: tl.constexpr = tl.constexpr(1.4426950408889634)
 LN2: tl.constexpr = tl.constexpr(0.6931471805599453)
-TRELLIS_KV_CSCALE = 0.5
-
-
-def scale_mult_for_bpw(bpw: int) -> float:
-    """Return the per-rate Viterbi target multiplier for ``bpw`` in ``2..6``."""
-    return {2: 1.05, 3: 1.10, 4: 1.15, 5: 1.20, 6: 1.25}[bpw]
-
-
-@cache
-def get_v1_l11_codebook_h2(device: torch.device) -> torch.Tensor:
-    """Build and cache the 2048-entry Fix8+Rnd half2 codebook table (8 KB) on ``device``."""
-    with torch.inference_mode(False), torch.no_grad():
-        st = torch.arange(1 << TRELLIS_KV_STATE_BITS, dtype=torch.int64, device="cpu")
-        h0 = (st * TRELLIS_KV_CODE_HASH_MULTIPLIER) & 0xFFFFFFFF
-        bsum = (h0 & 0xFF) + ((h0 >> 8) & 0xFF) + ((h0 >> 16) & 0xFF) + ((h0 >> 24) & 0xFF)
-        q_int = ((bsum - TRELLIS_KV_CODE_OFFSET) * TRELLIS_KV_MB_FIXED + 128) >> 8
-        q_f = q_int.to(torch.float32) * (TRELLIS_KV_INV_CODE_SCALE * TRELLIS_KV_CSCALE)
-        q_h = q_f.to(torch.float16).view(torch.uint16).to(torch.int64)
-        q_h2 = (q_h | (q_h << 16)).to(torch.uint32)
-        return q_h2.to(device=device)
 
 
 @triton.jit
@@ -217,7 +185,7 @@ def _rht_uncentered_pack_side(
 
 
 @triton.jit
-def _rht_uncentered_pack_kernel(
+def rht_uncentered_pack_kernel(
     raw_ptr,  # [num_new_pages, page_tokens, kv_heads, D] fp16/bf16 (K when FUSE_KV)
     raw_v_ptr,  # [num_new_pages, page_tokens, kv_heads, D] fp16/bf16 (aliased when not FUSE_KV)
     page_ids_ptr,  # [num_new_pages] int32
@@ -293,7 +261,7 @@ def _or_u32(a, b):
 
 
 @triton.jit
-def _prep_query_int8_kernel(
+def prep_query_int8_kernel(
     q_ptr,  # [B, seq_q, Hq, D] fp16/bf16 (strided outer dims)
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8 contiguous
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 contiguous (pre-scaled by sm_scale * LOG2E)
@@ -473,7 +441,7 @@ def _finalize_lse(m_i, l_i):
 
 
 @triton.jit
-def _live_tail_attn_kernel(
+def live_tail_attn_kernel(
     q_ptr,  # [B, seq_q, Hq, D] fp16/bf16
     tk_ptr,  # [B, tail_cap, Hkv, D] fp16/bf16
     tv_ptr,  # [B, tail_cap, Hkv, D] fp16/bf16
@@ -755,7 +723,7 @@ def _reduce_lse_chunk(
 
 
 @triton.jit
-def _split_kv_reduce_stage1_kernel(
+def split_kv_reduce_stage1_kernel(
     out_rot_ptr,
     lse_ptr,
     mid_out_ptr,
@@ -793,56 +761,6 @@ def _split_kv_reduce_stage1_kernel(
     dst = pid * num_chunks + chunk_id
     tl.store(mid_out_ptr + dst * D + d, out_c)
     tl.store(mid_lse_ptr + dst, lse_c)
-
-
-def launch_split_kv_reduce_stage1(
-    out_rot: torch.Tensor,
-    lse: torch.Tensor,
-    *,
-    q_heads: int,
-    kv_heads: int,
-    seq_q: int,
-    m_out: int,
-    eff_split_k: int,
-    total_rows: int,
-    head_dim: int,
-    gqa: int,
-    pack_gqa: bool,
-    frozen_per_query: bool,
-    m_pad_per_q: int,
-    frozen_group_q: int,
-    stage1_chunk_s: int,
-    stage1_warps: int,
-    pdl_launch_dependents: bool,
-) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """Allocate chunk buffers and launch two-stage Split-KV reduction stage 1."""
-    num_chunks = triton.cdiv(eff_split_k, stage1_chunk_s)
-    dev = out_rot.device
-    mid_out = torch.empty((total_rows, num_chunks, head_dim), dtype=torch.float32, device=dev)
-    mid_lse = torch.empty((total_rows, num_chunks), dtype=torch.float32, device=dev)
-    with device_context(dev):
-        _split_kv_reduce_stage1_kernel[(total_rows, num_chunks)](
-            out_rot,
-            lse,
-            mid_out,
-            mid_lse,
-            q_heads,
-            kv_heads,
-            seq_q,
-            m_out,
-            eff_split_k,
-            num_chunks,
-            GQA=gqa,
-            PACK_GQA=pack_gqa,
-            D=head_dim,
-            CHUNK_S=stage1_chunk_s,
-            FROZEN_PER_QUERY=frozen_per_query,
-            M_PAD_PER_Q=m_pad_per_q,
-            FROZEN_GROUP_Q=frozen_group_q,
-            PDL_LAUNCH_DEPENDENTS=pdl_launch_dependents,
-            num_warps=stage1_warps,
-        )
-    return mid_out, mid_lse, num_chunks
 
 
 @triton.jit
@@ -1081,7 +999,7 @@ def _quantize_convrot_token_last_cta(
 
 
 @triton.jit
-def _split_kv_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton reduce kernel
+def split_kv_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton reduce kernel
     out_rot_ptr,
     lse_ptr,
     tail_out_ptr,
@@ -1373,7 +1291,7 @@ def _split_kv_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton reduce k
 
 
 @triton.jit
-def _quantize_convrot_groups_kernel(
+def quantize_convrot_groups_kernel(
     rot_buf_ptr,  # [total_tokens, Hq, D] fp32 (already ConvRot H4-rotated)
     grp_amax_ptr,  # [total_tokens, Hq] fp32 (per-head absmax)
     qdata_ptr,  # [total_tokens, Hq * D] int8
@@ -1405,7 +1323,7 @@ def _quantize_convrot_groups_kernel(
 
 
 @triton.jit
-def _quantize_convrot_stride64_kernel(
+def quantize_convrot_stride64_kernel(
     rot_buf_ptr,  # [total_tokens, num_groups * 256] fp32 (H4(64) per 128-elem head)
     static_scale_ptr,
     qdata_ptr,  # [total_tokens, num_groups * 256] int8
@@ -1474,7 +1392,7 @@ def _tok_win_mask_i32(
 
 
 @triton.jit
-def _build_sparse_block_union_kernel(
+def build_sparse_block_union_kernel(
     bt_ptr,  # [B, (seq_q,) (Hkv,) max_blocks] int32
     nb_ptr,  # [B, (seq_q,)] int32
     q_offsets_ptr,  # [B] int32 (used when HAS_Q_OFFSETS)
