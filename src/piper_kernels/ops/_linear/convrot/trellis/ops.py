@@ -1,13 +1,21 @@
-"""Stable ConvRot Trellis custom-op schema with runtime backend dispatch."""
+"""ConvRot Trellis linear ``custom_op`` schemas, fake impls, and ``F.linear`` dispatch."""
 
-from collections.abc import Sequence
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from typing import Any
 
 import torch
 
 from piper_kernels._triton import runtime
-from piper_kernels._validation import reject_autograd
+from piper_kernels.weights._convrot.trellis import ConvRotTrellisTensor
 
 from . import dispatch as trellis_dispatch
+from .validation import (
+    validate_linear_dispatch_args,
+    validate_multi_args,
+    validate_prepared_linear_args,
+)
 
 
 @torch.library.custom_op("piper_kernels::convrot_trellis_linear", mutates_args=())
@@ -30,15 +38,9 @@ def linear(
     ``logical_dtype`` selects the floating-point output dtype.
     """
     if input_scale is not None:
-        if input.dtype is not torch.int8:
-            raise ValueError(f"Prepared ConvRot Trellis input must be int8, got {input.dtype}")
-        if logical_dtype not in (torch.float16, torch.bfloat16, torch.float32):
-            raise ValueError(
-                "Prepared ConvRot Trellis linear requires float16, bfloat16, or float32 "
-                f"logical_dtype, got {logical_dtype}"
-            )
+        resolved_dtype = validate_prepared_linear_args(input, logical_dtype, check_input_dtype=True)
         if input.device.type == "meta":
-            return input.new_empty((*input.shape[:-1], block_scales.shape[0]), dtype=logical_dtype)
+            return input.new_empty((*input.shape[:-1], block_scales.shape[0]), dtype=resolved_dtype)
         if not runtime.supports_device(input.device):
             raise ValueError(
                 f"ConvRot Trellis linear requires a supported CUDA or ROCm GPU, got {input.device}"
@@ -52,7 +54,7 @@ def linear(
             row_offsets,
             bias,
             block_size,
-            logical_dtype,
+            resolved_dtype,
         )
     if input.device.type == "meta":
         return input.new_empty((*input.shape[:-1], block_scales.shape[0]))
@@ -86,47 +88,11 @@ def _linear_fake(
     logical_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     if input_scale is not None:
-        if logical_dtype not in (torch.float16, torch.bfloat16, torch.float32):
-            raise ValueError(
-                "Prepared ConvRot Trellis linear requires float16, bfloat16, or float32 "
-                f"logical_dtype, got {logical_dtype}"
-            )
-        return input.new_empty((*input.shape[:-1], block_scales.shape[0]), dtype=logical_dtype)
+        resolved_dtype = validate_prepared_linear_args(
+            input, logical_dtype, check_input_dtype=False
+        )
+        return input.new_empty((*input.shape[:-1], block_scales.shape[0]), dtype=resolved_dtype)
     return input.new_empty((*input.shape[:-1], block_scales.shape[0]))
-
-
-def _validate_trellis_multi_args(
-    input: torch.Tensor,  # noqa: A002
-    input_scale: torch.Tensor,
-    bitstreams: Sequence[torch.Tensor],
-    block_scales: Sequence[torch.Tensor],
-    scales: Sequence[torch.Tensor],
-    row_offsets: Sequence[torch.Tensor],
-    biases: Sequence[torch.Tensor | None],
-    logical_dtype: torch.dtype,
-) -> None:
-    count = len(bitstreams)
-    if (
-        count == 0
-        or len(block_scales) != count
-        or len(scales) != count
-        or len(row_offsets) != count
-        or len(biases) != count
-    ):
-        raise ValueError(
-            "ConvRot Trellis linear_projections requires non-empty matching projection sequences"
-        )
-    if input.dtype is not torch.int8:
-        raise ValueError(f"Prepared ConvRot Trellis input must be int8, got {input.dtype}")
-    if input_scale.dtype is not torch.float32:
-        raise ValueError(
-            f"Prepared ConvRot Trellis input_scale must be float32, got {input_scale.dtype}"
-        )
-    if logical_dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError(
-            "Prepared ConvRot Trellis linear requires float16, bfloat16, or float32 "
-            f"logical_dtype, got {logical_dtype}"
-        )
 
 
 @torch.library.custom_op("piper_kernels::convrot_trellis_linear_projections", mutates_args=())
@@ -142,8 +108,7 @@ def linear_projections(
     logical_dtype: torch.dtype,
 ) -> list[torch.Tensor]:
     """Dispatch sibling prepared ConvRot Trellis linear projections sharing one INT8 activation."""
-    reject_autograd(input_scale, *scales, *block_scales, *biases, operator="ConvRot linear")
-    _validate_trellis_multi_args(
+    validate_multi_args(
         input,
         input_scale,
         bitstreams,
@@ -187,8 +152,7 @@ def _linear_projections_fake(
     _block_size: int,
     logical_dtype: torch.dtype,
 ) -> list[torch.Tensor]:
-    reject_autograd(input_scale, *scales, *block_scales, *biases, operator="ConvRot linear")
-    _validate_trellis_multi_args(
+    validate_multi_args(
         input,
         input_scale,
         bitstreams,
@@ -202,4 +166,30 @@ def _linear_projections_fake(
     return [input.new_empty((*leading, bsc.shape[0]), dtype=logical_dtype) for bsc in block_scales]
 
 
-__all__ = ["linear", "linear_projections"]
+@ConvRotTrellisTensor.implements(torch.ops.aten.linear.default)
+@ConvRotTrellisTensor.implements_torch_function(torch.nn.functional.linear)
+def linear_dispatch(
+    _func: Callable[..., torch.Tensor],
+    _types: tuple[type, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> torch.Tensor:
+    """Apply a ConvRot Trellis linear projection via ``torch.nn.functional.linear``."""
+    converted_input, converted_weight, canonical_bias = validate_linear_dispatch_args(args, kwargs)
+    return linear(
+        converted_input,
+        converted_weight.bitstreams,
+        converted_weight.block_scales,
+        converted_weight.scale,
+        converted_weight.row_offsets,
+        canonical_bias,
+        converted_weight.block_size,
+        converted_weight.group_size,
+    )
+
+
+__all__ = [
+    "linear",
+    "linear_dispatch",
+    "linear_projections",
+]

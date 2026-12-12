@@ -76,15 +76,18 @@ control plane, per-accelerator compute & tuning**:
   (all zero-allowlist in `tests/test_architecture.py`):
   - **Canonical feature layout, exports & hygiene** (`test_four_role_feature_layout`,
     `test_four_role_features_have_zero_legacy_escapes`): every migrated 4-role feature
-    standardizes on `contracts.py` + `dispatch.py` (stateless functions by default; only wrap in
-    an adapter class when external domains inject it), retires legacy `_backend.py`, `driver.py`,
-    `policy.py` / `_policy.py`, `_schedule.py`, and `_plan.py` files, and maintains **zero** shared
-    arch predicates outside
-    `_nvidia/`/`_amd/`, **zero** non-dispatch inline imports, and **zero** internal `TYPE_CHECKING`
-    imports. All 6 public seam modules (`contracts.py`, `dispatch.py`, `tuning.py`, `backend.py`,
-    `launch.py`, `kernels/__init__.py`) declare explicit `__all__` (private helper modules such as
-    `isa.py` or `attention_helpers.py` do not). Vendor `kernels/__init__.__all__` exports only
-    public `*_kernel` functions (disambiguated so they never collide with shared `triton.py`
+    standardizes on `ops.py` + `validation.py` + `contracts.py` + `dispatch.py` (stateless
+    functions by default; only wrap in an adapter class when external domains inject it), retires
+    legacy `_ops.py` / `*_ops.py`, `_validation.py`, `_functional.py` / `functional.py`,
+    `_backend.py`, `driver.py`, `policy.py` / `_policy.py`, `_schedule.py`, and `_plan.py` files,
+    keeps `ops.py` and `validation.py` free of Triton/`@jit`/`device_context`/vendor-internal
+    imports (with one-way `ops.py -> validation.py`), and maintains **zero** shared arch
+    predicates outside `_nvidia/`/`_amd/`, **zero** non-dispatch inline imports, and **zero**
+    internal `TYPE_CHECKING` imports. All 8 public seam modules (`ops.py`, `validation.py`,
+    `contracts.py`, `dispatch.py`, `tuning.py`, `backend.py`, `launch.py`, `kernels/__init__.py`,
+    plus optional shared `_tuning.py`) declare explicit public `__all__` (private helper modules
+    such as `isa.py` or `attention_helpers.py` do not). Vendor `kernels/__init__.__all__` exports
+    only public `*_kernel` functions (disambiguated so they never collide with shared `triton.py`
     kernels in profiler traces) and `ALL_CAPS` ABI constants — never internal submodules or
     `_private` helpers.
   - **Role suffixes, vendor prefixes & entry points** (`test_four_role_role_suffixes`,

@@ -64,11 +64,9 @@ from piper_kernels.weights._dispatch import (
 from . import _bias, _multi_gemv_triton
 from ._dispatch import linear_autocast_dtype
 from ._storage import same_tensor_storage
-from .convrot.int8 import _functional as _int8_functional  # noqa: F401
-from .convrot.int8 import _ops as int8_ops
 from .convrot.int8 import dispatch as int8_backend
-from .convrot.trellis import _functional as _trellis_functional  # noqa: F401
-from .convrot.trellis import _ops as trellis_ops
+from .convrot.int8 import ops as int8_ops
+from .convrot.trellis import ops as trellis_ops
 
 _VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
 _DEFAULT_ACTIVATION = ActivationSpec()

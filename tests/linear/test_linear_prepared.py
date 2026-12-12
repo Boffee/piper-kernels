@@ -32,7 +32,7 @@ from piper_kernels.ops import (
     prepare_input,
     rms_norm,
 )
-from piper_kernels.ops._linear.convrot.int8 import _functional as int8_functional
+from piper_kernels.ops._linear.convrot.int8 import ops as int8_ops
 from piper_kernels.ops._recurrent.reference import rms_norm_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import TrellisLayout
@@ -337,7 +337,7 @@ def test_convrot_int8_prepare_and_projections_gpu(
         o1, o2, o3 = linear_projections(
             x, [(w1, b1), w2, w3], activation=activation_fn, up_first=up_first
         )
-        r1 = int8_functional.linear(
+        r1 = int8_ops.linear(
             x,
             w1.qdata,
             w1.scale,
@@ -348,7 +348,7 @@ def test_convrot_int8_prepare_and_projections_gpu(
             input_scale=w1.act_per_tensor_scale,
             up_first=up_first,
         )
-        r2 = int8_functional.linear(
+        r2 = int8_ops.linear(
             x,
             w2.qdata,
             w2.scale,
@@ -359,7 +359,7 @@ def test_convrot_int8_prepare_and_projections_gpu(
             input_scale=w2.act_per_tensor_scale,
             up_first=up_first,
         )
-        r3 = int8_functional.linear(
+        r3 = int8_ops.linear(
             x,
             w3.qdata,
             w3.scale,
@@ -401,7 +401,7 @@ def test_convrot_trellis_prepare_and_projections_gpu(
     assert prep.format == "convrot_int8"
     out = linear(prep, w_trellis, bias)
     w_trellis_int8 = _decode_trellis_as_int8(w_trellis)
-    expected = int8_functional.linear(
+    expected = int8_ops.linear(
         x,
         w_trellis_int8.qdata,
         w_trellis_int8.scale,
@@ -829,7 +829,7 @@ def test_activated_prepared_linear_gpu(activation_fn: str, up_first: bool) -> No
     )
     assert torch.equal(
         ot,
-        int8_functional.linear(
+        int8_ops.linear(
             x,
             w_trellis_int8.qdata,
             w_trellis_int8.scale,
@@ -843,7 +843,7 @@ def test_activated_prepared_linear_gpu(activation_fn: str, up_first: bool) -> No
     )
     assert torch.equal(
         oi,
-        int8_functional.linear(
+        int8_ops.linear(
             x,
             w_int8.qdata,
             w_int8.scale,

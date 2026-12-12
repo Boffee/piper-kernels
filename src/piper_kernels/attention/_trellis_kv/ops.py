@@ -1,4 +1,4 @@
-"""PyTorch custom operators and boundary validation for Trellis V=1 L=11 KV page pools."""
+"""Public API, ``torch.library.custom_op``, and ``register_fake`` for Trellis V=1 L=11 KV pools."""
 
 from __future__ import annotations
 
@@ -11,36 +11,26 @@ import torch
 
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._validation import validate_positive_finite_float
-from piper_kernels.attention._validation import validate_attention_gate
 from piper_kernels.weights._convrot._prepare import (
-    validate_convrot_prep_args,
     validate_prepare_for_weight,
     wrap_prepared_activation,
 )
 
 from ._overlap import _SymInt
-from ._pool import (
-    _INT64_MAX,
-    _TRELLIS_POOL_FIELD_NAMES,
-    TrellisKVPagePool,
-    _is_fake_or_compiling,
-    _normalize_window_arg,
-    _reject_autograd,
-    _require_bool,
-    _require_int,
-    _require_tensor,
-    _require_tensors,
-    _validate_decode_query,
-    _validate_decode_tail,
-    _validate_freeze_common,
-    _validate_int32_1d,
-    _validate_strided_tensor,
-    _validate_trellis_pool_tensors,
-    supports_trellis_kv,
-)
+from ._pool import TrellisKVPagePool
 from .dispatch import freeze_trellis_kv_pages_dispatch, run_trellis_kv_attention_dispatch
-
-_SINK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+from .validation import (
+    INT64_MAX,
+    is_fake_or_compiling,
+    normalize_window_arg,
+    reject_autograd,
+    require_bool,
+    require_int,
+    require_tensor,
+    require_tensors,
+    validate_trellis_decode_inputs,
+    validate_trellis_freeze_before_mutating,
+)
 
 _VALIDATED_TRELLIS_FREEZE: ContextVar[tuple[tuple[int, ...], tuple[_SymInt, _SymInt]] | None] = (
     ContextVar("trellis_kv_freeze_pages_validated_state", default=None)
@@ -87,61 +77,6 @@ def _prevalidated_trellis_freeze(
         _VALIDATED_TRELLIS_FREEZE.reset(token)
 
 
-def _validate_trellis_freeze_before_mutating(
-    key: torch.Tensor,
-    value: torch.Tensor,
-    key_bitstreams: torch.Tensor,
-    key_scale: torch.Tensor,
-    value_bitstreams: torch.Tensor,
-    value_scale: torch.Tensor,
-    page_ids: torch.Tensor,
-    *,
-    check_target: bool,
-) -> tuple[_SymInt, _SymInt]:
-    _require_tensors((("key", key), ("value", value), ("page_ids", page_ids)))
-    if key.ndim != 4:
-        raise ValueError(
-            f"key must have shape [num_new, page_tokens, kv_heads, head_dim], "
-            f"got {tuple(key.shape)}"
-        )
-    head_dim = key.shape[-1]
-    _, kv_heads, page_tokens, key_bpw, value_bpw = _validate_trellis_pool_tensors(
-        key_bitstreams,
-        key_scale,
-        value_bitstreams,
-        value_scale,
-        head_dim=head_dim,
-    )
-    device = key_bitstreams.device
-    _validate_freeze_common(
-        key,
-        value,
-        page_ids,
-        pool_field_names=_TRELLIS_POOL_FIELD_NAMES,
-        pool_tensors=(
-            key_bitstreams,
-            key_scale,
-            value_bitstreams,
-            value_scale,
-        ),
-        device=device,
-        kv_heads=kv_heads,
-        head_dim=head_dim,
-        tokens_per_slot=page_tokens,
-        ids_name="page_ids",
-    )
-    if device.type not in ("cuda", "meta"):
-        raise ValueError(
-            f"freeze_trellis_kv_pages_ requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
-        )
-    if check_target and device.type == "cuda" and not supports_trellis_kv(device):
-        raise ValueError(
-            f"freeze_trellis_kv_pages_ requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
-        )
-
-    return key_bpw, value_bpw
-
-
 @torch.library.custom_op(
     "piper_kernels::trellis_kv_freeze_pages_",
     mutates_args=(
@@ -175,10 +110,10 @@ def _trellis_kv_freeze_pages_op(
     if cached is not None and cached[0] == tuple(id(tensor) for tensor in tensors):
         key_bpw, value_bpw = cached[1]
     else:
-        _reject_autograd(*tensors, operator="freeze_trellis_kv_pages_")
-        key_bpw, value_bpw = _validate_trellis_freeze_before_mutating(
+        reject_autograd(*tensors, operator="freeze_trellis_kv_pages_")
+        key_bpw, value_bpw = validate_trellis_freeze_before_mutating(
             *tensors,
-            check_target=not _is_fake_or_compiling(tensors),
+            check_target=not is_fake_or_compiling(tensors),
         )
     if key.device.type == "meta" or key.shape[0] == 0 or key_bitstreams.shape[0] == 0:
         return
@@ -214,8 +149,8 @@ def _trellis_kv_freeze_pages_fake(
         value_scale,
         page_ids,
     )
-    _reject_autograd(*tensors, operator="freeze_trellis_kv_pages_")
-    _validate_trellis_freeze_before_mutating(*tensors, check_target=False)
+    reject_autograd(*tensors, operator="freeze_trellis_kv_pages_")
+    validate_trellis_freeze_before_mutating(*tensors, check_target=False)
 
 
 @torch.library.impl("piper_kernels::trellis_kv_freeze_pages_", "Autograd")
@@ -237,11 +172,11 @@ def _trellis_kv_freeze_pages_autograd(
         value_scale,
         page_ids,
     )
-    _reject_autograd(*tensors, operator="freeze_trellis_kv_pages_")
+    reject_autograd(*tensors, operator="freeze_trellis_kv_pages_")
     rates = (
         None
-        if _is_fake_or_compiling(tensors)
-        else _validate_trellis_freeze_before_mutating(*tensors, check_target=True)
+        if is_fake_or_compiling(tensors)
+        else validate_trellis_freeze_before_mutating(*tensors, check_target=True)
     )
     with _prevalidated_trellis_freeze(tensors, rates), torch._C._AutoDispatchBelowAutograd():
         torch.ops.piper_kernels.trellis_kv_freeze_pages_.default(*tensors)
@@ -272,7 +207,7 @@ def freeze_trellis_kv_pages_(
     """
     if not isinstance(pool, TrellisKVPagePool):
         raise TypeError(f"pool must be a TrellisKVPagePool, got {type(pool).__name__}")
-    _require_tensors((("key", key), ("value", value), ("page_ids", page_ids)))
+    require_tensors((("key", key), ("value", value), ("page_ids", page_ids)))
     if key.ndim == 4 and key.shape[-1] != pool.head_dim:
         raise ValueError(
             f"key head_dim ({key.shape[-1]}) must match pool head_dim ({pool.head_dim})"
@@ -283,298 +218,12 @@ def freeze_trellis_kv_pages_(
         *pool.buffers(),
         page_ids,
     )
-    if not _is_fake_or_compiling(tensors) and torch.is_inference_mode_enabled():
-        rates = _validate_trellis_freeze_before_mutating(*tensors, check_target=True)
+    if not is_fake_or_compiling(tensors) and torch.is_inference_mode_enabled():
+        rates = validate_trellis_freeze_before_mutating(*tensors, check_target=True)
         with _prevalidated_trellis_freeze(tensors, rates):
             torch.ops.piper_kernels.trellis_kv_freeze_pages_.default(*tensors)
         return
     torch.ops.piper_kernels.trellis_kv_freeze_pages_.default(*tensors)
-
-
-def _validate_page_table(
-    page_table: torch.Tensor | None,
-    *,
-    device: torch.device,
-    batch: _SymInt,
-) -> None:
-    if page_table is None:
-        return
-    _validate_strided_tensor(
-        page_table,
-        name="page_table",
-        device=device,
-        dtype=torch.int32,
-        dtype_label="int32",
-    )
-    if page_table.ndim != 2 or page_table.shape[0] != batch:
-        raise ValueError(
-            f"page_table must have shape [{batch}, max_pages], got {tuple(page_table.shape)}"
-        )
-
-
-def _validate_sparse_blocks(  # noqa: PLR0912
-    block_indices: torch.Tensor | None,
-    num_blocks: torch.Tensor | None,
-    *,
-    device: torch.device,
-    batch: _SymInt,
-    kv_heads: _SymInt,
-    seq_q: _SymInt,
-) -> None:
-    if (block_indices is None) != (num_blocks is None):
-        raise ValueError("block_indices and num_blocks must both be provided or both omitted")
-    if block_indices is None:
-        return
-    assert num_blocks is not None
-    _validate_strided_tensor(
-        block_indices,
-        name="block_indices",
-        device=device,
-        dtype=torch.int32,
-        dtype_label="int32",
-        last_dim_contiguous=True,
-    )
-    _validate_strided_tensor(
-        num_blocks,
-        name="num_blocks",
-        device=device,
-        dtype=torch.int32,
-        dtype_label="int32",
-    )
-    if num_blocks.ndim == 1:
-        if tuple(num_blocks.shape) != (batch,):
-            raise ValueError(
-                f"num_blocks must have shape ({batch},), got {tuple(num_blocks.shape)}"
-            )
-        if not num_blocks.is_contiguous():
-            raise ValueError("num_blocks must be contiguous")
-        if block_indices.ndim == 2:
-            if block_indices.shape[0] != batch:
-                raise ValueError(
-                    f"2-D block_indices must have shape [{batch}, max_blocks], "
-                    f"got {tuple(block_indices.shape)}"
-                )
-        elif block_indices.ndim == 3:
-            if block_indices.shape[0] != batch or block_indices.shape[1] != kv_heads:
-                raise ValueError(
-                    f"3-D block_indices must have shape [{batch}, {kv_heads}, max_blocks], "
-                    f"got {tuple(block_indices.shape)}"
-                )
-        else:
-            raise ValueError(
-                "block_indices with 1-D num_blocks must have 2 dims [batch, max_blocks] or "
-                f"3 dims [batch, kv_heads, max_blocks], got {tuple(block_indices.shape)}"
-            )
-    elif num_blocks.ndim == 2:
-        if tuple(num_blocks.shape) != (batch, seq_q):
-            raise ValueError(
-                f"2-D num_blocks must have shape ({batch}, {seq_q}), got {tuple(num_blocks.shape)}"
-            )
-        if num_blocks.stride(-1) != 1:
-            raise ValueError("2-D num_blocks last dimension must be contiguous")
-        if block_indices.ndim == 3:
-            if block_indices.shape[0] != batch or block_indices.shape[1] != seq_q:
-                raise ValueError(
-                    f"3-D per-query block_indices must have shape [{batch}, {seq_q}, max_blocks], "
-                    f"got {tuple(block_indices.shape)}"
-                )
-        elif block_indices.ndim == 4:
-            if (
-                block_indices.shape[0] != batch
-                or block_indices.shape[1] != seq_q
-                or block_indices.shape[2] != kv_heads
-            ):
-                raise ValueError(
-                    "4-D per-query block_indices must have shape "
-                    f"[{batch}, {seq_q}, {kv_heads}, max_blocks], got {tuple(block_indices.shape)}"
-                )
-        else:
-            raise ValueError(
-                "block_indices with 2-D num_blocks must have 3 dims [batch, seq_q, max_blocks] or "
-                f"4 dims [batch, seq_q, kv_heads, max_blocks], got {tuple(block_indices.shape)}"
-            )
-    else:
-        raise ValueError(
-            f"num_blocks must have 1 dim [batch] or 2 dims [batch, seq_q], "
-            f"got {tuple(num_blocks.shape)}"
-        )
-
-
-def _validate_sinks(
-    sinks: torch.Tensor | None,
-    *,
-    device: torch.device,
-    q_heads: _SymInt,
-) -> None:
-    if sinks is None:
-        return
-    _validate_strided_tensor(
-        sinks,
-        name="sinks",
-        device=device,
-        dtype=_SINK_DTYPES,
-        dtype_label="float16, bfloat16, or float32",
-        ndim=1,
-        ndim_desc="1 dim [q_heads]",
-    )
-    if sinks.shape[0] != q_heads:
-        raise ValueError(f"sinks must have shape ({q_heads},), got {tuple(sinks.shape)}")
-
-
-def _validate_trellis_decode_inputs(  # noqa: PLR0913, PLR0917
-    query: torch.Tensor,
-    key_bitstreams: torch.Tensor,
-    key_scale: torch.Tensor,
-    value_bitstreams: torch.Tensor,
-    value_scale: torch.Tensor,
-    page_table: torch.Tensor | None,
-    num_pages: torch.Tensor | None,
-    block_indices: torch.Tensor | None,
-    num_blocks: torch.Tensor | None,
-    tail_key: torch.Tensor | None,
-    tail_value: torch.Tensor | None,
-    tail_len: torch.Tensor | None,
-    sinks: torch.Tensor | None,
-    scale: float | None,
-    is_causal: bool,
-    active_pages_hint: _SymInt,
-    window_left: _SymInt,
-    window_right: _SymInt,
-    query_offsets: torch.Tensor | None,
-    query_offset_scalar: _SymInt,
-    attn_gate: torch.Tensor | None = None,
-    convrot_group_size: _SymInt = 0,
-    convrot_input_scale: torch.Tensor | None = None,
-    *,
-    check_target: bool,
-) -> tuple[_SymInt, _SymInt, float]:
-    _require_tensor(query, name="query")
-    if query.ndim != 4:
-        raise ValueError(
-            f"query must have 4 dims [batch, seq_q, q_heads, head_dim], got {tuple(query.shape)}"
-        )
-    head_dim = query.shape[-1]
-    _, kv_heads, _, key_bpw, value_bpw = _validate_trellis_pool_tensors(
-        key_bitstreams,
-        key_scale,
-        value_bitstreams,
-        value_scale,
-        head_dim=head_dim,
-        check_disjoint=False,
-    )
-    device = key_bitstreams.device
-    batch = _validate_decode_query(query, device=device, kv_heads=kv_heads, head_dim=head_dim)
-    seq_q = query.shape[1]
-    _validate_page_table(page_table, device=device, batch=batch)
-    _validate_sparse_blocks(
-        block_indices,
-        num_blocks,
-        device=device,
-        batch=batch,
-        kv_heads=kv_heads,
-        seq_q=seq_q,
-    )
-    if block_indices is None:
-        if num_pages is None:
-            raise ValueError("num_pages is required when block_indices is None")
-        _require_tensor(num_pages, name="num_pages")
-        _validate_int32_1d(num_pages, name="num_pages", device=device, length=batch)
-    elif num_pages is not None:
-        _require_tensor(num_pages, name="num_pages")
-        _validate_int32_1d(num_pages, name="num_pages", device=device, length=batch)
-
-    _validate_decode_tail(
-        tail_key,
-        tail_value,
-        tail_len,
-        device=device,
-        dtype=query.dtype,
-        batch=batch,
-        kv_heads=kv_heads,
-        head_dim=head_dim,
-    )
-    if block_indices is not None and tail_key is not None and num_pages is None:
-        raise ValueError(
-            "num_pages is required when combining sparse block_indices with a live tail"
-        )
-    _validate_sinks(sinks, device=device, q_heads=query.shape[2])
-    validate_attention_gate(
-        "trellis_attention_decode",
-        attn_gate,
-        batch=batch,
-        sequence=seq_q,
-        heads=query.shape[2],
-        head_dim=head_dim,
-        device=device,
-        check_autograd=False,
-    )
-    validate_convrot_prep_args(
-        convrot_group_size,
-        convrot_input_scale,
-        operator="trellis_attention_decode",
-        in_features=query.shape[2] * head_dim,
-        device=device,
-        in_features_label="q_heads * head_dim",
-    )
-
-    resolved_scale = (
-        float(query.shape[-1]) ** -0.5
-        if scale is None
-        else validate_positive_finite_float(
-            scale,
-            "trellis_attention_decode scale must be finite and positive",
-        )
-    )
-    _require_bool(is_causal, name="is_causal")
-    _require_int(
-        active_pages_hint,
-        name="active_pages_hint",
-        minimum=0,
-        maximum=_INT64_MAX,
-        allow_symint=True,
-    )
-    _require_int(
-        window_left,
-        name="window_left",
-        minimum=-1,
-        maximum=_INT64_MAX,
-        allow_symint=True,
-    )
-    _require_int(
-        window_right,
-        name="window_right",
-        minimum=-1,
-        maximum=_INT64_MAX,
-        allow_symint=True,
-    )
-    _require_int(
-        query_offset_scalar,
-        name="query_offset",
-        minimum=-1,
-        maximum=_INT64_MAX,
-        allow_symint=True,
-    )
-    has_scalar_offset = (
-        True if isinstance(query_offset_scalar, torch.SymInt) else query_offset_scalar >= 0
-    )
-    if query_offsets is not None:
-        if has_scalar_offset:
-            raise ValueError("query_offsets and query_offset_scalar must not both be set")
-        _validate_int32_1d(query_offsets, name="query_offset", device=device, length=batch)
-    if (query_offsets is not None or has_scalar_offset) and block_indices is None:
-        raise ValueError(
-            "query_offset is only supported in sparse mode (when block_indices is provided)"
-        )
-
-    if device.type not in ("cuda", "meta"):
-        raise ValueError(
-            f"trellis_attention_decode requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
-        )
-    if check_target and device.type == "cuda" and not supports_trellis_kv(device):
-        raise ValueError(
-            f"trellis_attention_decode requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
-        )
-    return key_bpw, value_bpw, resolved_scale
 
 
 def _alloc_decode_outputs(
@@ -659,8 +308,8 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
         key_bpw, value_bpw, resolved_scale = cached[1]
     else:
         if checked_ids != tensor_ids:
-            _reject_autograd(*non_null_tensors, operator="trellis_attention_decode")
-        key_bpw, value_bpw, resolved_scale = _validate_trellis_decode_inputs(
+            reject_autograd(*non_null_tensors, operator="trellis_attention_decode")
+        key_bpw, value_bpw, resolved_scale = validate_trellis_decode_inputs(
             query,
             key_bitstreams,
             key_scale,
@@ -684,7 +333,7 @@ def _trellis_attention_decode_op(  # noqa: PLR0913, PLR0917
             attn_gate,
             convrot_group_size,
             convrot_input_scale,
-            check_target=not _is_fake_or_compiling(non_null_tensors),
+            check_target=not is_fake_or_compiling(non_null_tensors),
         )
     if query.device.type == "meta" or query.shape[0] == 0:
         return _alloc_decode_outputs(query, convrot_group_size)
@@ -761,8 +410,8 @@ def _trellis_attention_decode_fake(  # noqa: PLR0913, PLR0917
         attn_gate,
         convrot_input_scale,
     )
-    _reject_autograd(*non_null_tensors, operator="trellis_attention_decode")
-    _validate_trellis_decode_inputs(
+    reject_autograd(*non_null_tensors, operator="trellis_attention_decode")
+    validate_trellis_decode_inputs(
         query,
         key_bitstreams,
         key_scale,
@@ -864,7 +513,7 @@ def _trellis_attention_decode_autograd(  # noqa: PLR0913, PLR0917
                 convrot_group_size,
                 convrot_input_scale,
             )
-    _reject_autograd(*non_null_tensors, operator="trellis_attention_decode")
+    reject_autograd(*non_null_tensors, operator="trellis_attention_decode")
     token = _TRELLIS_DECODE_AUTOGRAD_CHECKED.set(tensor_ids)
     try:
         with torch._C._AutoDispatchBelowAutograd():
@@ -1079,31 +728,31 @@ def trellis_attention_decode(  # noqa: PLR0913
     """
     if not isinstance(pool, TrellisKVPagePool):
         raise TypeError(f"pool must be a TrellisKVPagePool, got {type(pool).__name__}")
-    _require_bool(return_lse, name="return_lse")
-    _require_bool(is_causal, name="is_causal")
-    _require_int(
+    require_bool(return_lse, name="return_lse")
+    require_bool(is_causal, name="is_causal")
+    require_int(
         active_pages_hint,
         name="active_pages_hint",
         minimum=0,
-        maximum=_INT64_MAX,
+        maximum=INT64_MAX,
         allow_symint=True,
     )
-    resolved_left = _normalize_window_arg(window_left, name="window_left")
-    resolved_right = _normalize_window_arg(window_right, name="window_right")
+    resolved_left = normalize_window_arg(window_left, name="window_left")
+    resolved_right = normalize_window_arg(window_right, name="window_right")
     q_offsets: torch.Tensor | None = None
     q_offset_scalar: _SymInt = -1
     if isinstance(query_offset, torch.Tensor):
         q_offsets = query_offset
     elif query_offset is not None:
-        q_offset_scalar = _require_int(
+        q_offset_scalar = require_int(
             query_offset,
             name="query_offset",
             minimum=0,
-            maximum=_INT64_MAX,
+            maximum=INT64_MAX,
             allow_symint=True,
         )
-    _require_tensor(query, name="query")
-    _require_tensors(
+    require_tensor(query, name="query")
+    require_tensors(
         (
             ("page_table", page_table),
             ("num_pages", num_pages),
@@ -1164,9 +813,9 @@ def trellis_attention_decode(  # noqa: PLR0913
         convrot_input_scale,
     )
     validated: tuple[_SymInt, _SymInt, float] | None = None
-    if not _is_fake_or_compiling(non_null_tensors):
-        _reject_autograd(*non_null_tensors, operator="trellis_attention_decode")
-        validated = _validate_trellis_decode_inputs(
+    if not is_fake_or_compiling(non_null_tensors):
+        reject_autograd(*non_null_tensors, operator="trellis_attention_decode")
+        validated = validate_trellis_decode_inputs(
             query,
             *pool_bufs,
             page_table,
