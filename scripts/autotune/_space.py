@@ -542,3 +542,20 @@ def format_space_description[ShapeT, CfgT](
         if len(uncovered) > 4:
             lines.append(f"    ... (+{len(uncovered) - 4} more)")
     return "\n".join(lines)
+
+
+__all__ = [
+    "AxisKey",
+    "AxisValues",
+    "CandidateFamily",
+    "CandidateValidator",
+    "DeriveFn",
+    "FamilyExpansion",
+    "FixedCandidate",
+    "Guard",
+    "Refine",
+    "SpaceEntry",
+    "expand_coarse_space",
+    "expand_refine_space",
+    "format_space_description",
+]

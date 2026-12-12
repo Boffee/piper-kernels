@@ -303,3 +303,17 @@ def write_json_run(
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+__all__ = [
+    "ShapeResult",
+    "StageReport",
+    "TournamentConfig",
+    "format_dataclass_literal",
+    "format_tuning_json",
+    "make_provenance",
+    "report_to_dict",
+    "to_json_data",
+    "write_json_run",
+    "write_tuning_stage",
+]

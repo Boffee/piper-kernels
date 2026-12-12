@@ -26,7 +26,6 @@ from .contracts import (
     EncoderOperands,
     EncoderPlan,
     FrozenPassPlan,
-    HashUnionPlan,
     TrellisKVBackend,
 )
 from .triton import (
@@ -1021,13 +1020,6 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
 
 
 __all__ = [
-    "AttentionInputs",
-    "AttentionPlan",
-    "EncoderPlan",
-    "FrozenPassPlan",
-    "HashUnionPlan",
-    "TrellisKVBackend",
-    "_resolve_decode_windows",
     "freeze_trellis_kv_pages_dispatch",
     "run_trellis_kv_attention_dispatch",
 ]

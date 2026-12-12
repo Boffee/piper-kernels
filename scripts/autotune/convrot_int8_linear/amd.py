@@ -191,3 +191,8 @@ GEMM = register_stage(
         coarse_anchor_only=False,
     )
 )
+
+__all__ = [
+    "GEMM",
+    "build_amd_gemm_rules",
+]

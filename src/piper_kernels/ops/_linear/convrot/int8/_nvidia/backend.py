@@ -376,6 +376,5 @@ BACKEND = make_backend()
 __all__ = [
     "BACKEND",
     "NvidiaBackend",
-    "NvidiaGemmLaunch",
     "make_backend",
 ]

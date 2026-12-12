@@ -876,3 +876,12 @@ GEMV_FUSED = register_stage(
         coarse_anchor_only=False,
     )
 )
+
+__all__ = [
+    "GEMM",
+    "GEMV",
+    "GEMV_FUSED",
+    "build_amd_gemm_rules",
+    "build_amd_gemv_fused_rules",
+    "build_amd_gemv_rules",
+]

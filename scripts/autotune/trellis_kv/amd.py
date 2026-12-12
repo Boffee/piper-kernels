@@ -255,3 +255,10 @@ SPARSE_UNION = register_stage(
         prepare=_prepare_sparse_union,
     )
 )
+
+__all__ = [
+    "FROZEN",
+    "REDUCE",
+    "SPARSE_UNION",
+    "TAIL",
+]

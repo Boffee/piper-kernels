@@ -28,11 +28,6 @@ _TESTS_ROOT = _REPO_ROOT / "tests"
 _BENCHMARKS_ROOT = _REPO_ROOT / "benchmarks"
 _SCRIPTS_ROOT = _REPO_ROOT / "scripts"
 
-# Legacy FX/fusion surfaces remain strictly zero (direct format-polymorphic dispatch only).
-_MAX_FUSION_PACKAGES = 0
-_MAX_COMPILER_PASSES = 0
-_MAX_PATTERN_MATCHER_PASSES = 0
-
 # Explicit manifest of all torch.library.custom_op registrations in src/piper_kernels/.
 # Adding or removing a custom_op shows up directly in PR diffs here.
 _REGISTERED_CUSTOM_OPS = frozenset(
@@ -182,13 +177,6 @@ _LEGACY_CROSS_FEATURE_IMPORTS: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
-# Grandfathered imports reaching into another feature's _nvidia/ or _amd/ vendor folder
-# (empty: strictly zero allowed).
-_LEGACY_CROSS_FEATURE_VENDOR_IMPORTS: frozenset[tuple[str, str]] = frozenset()
-
-# Legacy tests that inspect src/ ASTs (empty: zero AST tests outside this file).
-_TEST_AST_ALLOWLIST: frozenset[str] = frozenset()
-
 # Only the ptxas spill-sidecar helper may force a single recovery compile on sidecar miss.
 _TRITON_ALWAYS_COMPILE_ALLOWLIST = frozenset({"tests/_nvidia_resources.py"})
 
@@ -202,34 +190,229 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "benchmarks/tune_piper_attention.py": 3,
 }
 
-# Legacy private-plumbing imports in tests/ (exempting reference, targets, vendor tuning/backend).
-_MAX_TEST_PRIVATE_IMPORT_FILES = 102
-_MAX_TEST_PRIVATE_IMPORTS = 329
+# Legacy private-plumbing imports in tests/ (exempting reference, contracts, targets, vendor
+# tuning/backend, and public kernels/amd_compiler_workarounds in test_*compile*.py).
+# Per-file ceilings keep parallel PRs conflict-free and tighten monotonically.
+_TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
+    "tests/_accelerators.py": 1,
+    "tests/attention/convrot_int8_piper/test_context.py": 8,
+    "tests/attention/convrot_int8_piper/test_context_compile.py": 5,
+    "tests/attention/convrot_int8_piper/test_context_validation.py": 3,
+    "tests/attention/convrot_int8_piper/test_gluon.py": 7,
+    "tests/attention/convrot_int8_piper/test_output.py": 6,
+    "tests/attention/convrot_int8_piper/test_output_schedule.py": 1,
+    "tests/attention/convrot_int8_piper/test_output_validation.py": 1,
+    "tests/attention/convrot_int8_piper/test_query.py": 5,
+    "tests/attention/convrot_int8_piper/test_residual_add.py": 1,
+    "tests/attention/convrot_int8_sparse_piper/_reference.py": 2,
+    "tests/attention/convrot_int8_sparse_piper/test_amd.py": 12,
+    "tests/attention/convrot_int8_sparse_piper/test_attention.py": 5,
+    "tests/attention/convrot_int8_sparse_piper/test_backend.py": 10,
+    "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 9,
+    "tests/attention/convrot_int8_sparse_piper/test_key.py": 2,
+    "tests/attention/convrot_int8_sparse_piper/test_output.py": 1,
+    "tests/attention/convrot_int8_sparse_piper/test_query.py": 2,
+    "tests/attention/convrot_int8_sparse_piper/test_residual_add.py": 1,
+    "tests/attention/convrot_int8_sparse_piper/test_value.py": 3,
+    "tests/attention/fusion/test_output.py": 1,
+    "tests/attention/fusion/test_projected_qk_triton.py": 1,
+    "tests/attention/piper_attention/test_amd.py": 1,
+    "tests/attention/piper_attention/test_amd_compile.py": 4,
+    "tests/attention/piper_attention/test_backend.py": 4,
+    "tests/attention/piper_attention/test_dispatch.py": 2,
+    "tests/attention/piper_attention/test_nvidia_compile.py": 7,
+    "tests/attention/piper_attention/test_policy.py": 2,
+    "tests/attention/piper_attention/test_quantized.py": 2,
+    "tests/attention/piper_attention/test_triton.py": 7,
+    "tests/attention/piper_attention/test_windows.py": 2,
+    "tests/attention/sparse_piper_attention/test_amd_attention.py": 6,
+    "tests/attention/sparse_piper_attention/test_amd_compile.py": 1,
+    "tests/attention/sparse_piper_attention/test_amd_fragments.py": 4,
+    "tests/attention/sparse_piper_attention/test_async_copy.py": 6,
+    "tests/attention/sparse_piper_attention/test_backend.py": 5,
+    "tests/attention/sparse_piper_attention/test_force_blocks.py": 5,
+    "tests/attention/sparse_piper_attention/test_full_keep.py": 5,
+    "tests/attention/sparse_piper_attention/test_gluon.py": 2,
+    "tests/attention/sparse_piper_attention/test_large_operand_offsets.py": 1,
+    "tests/attention/sparse_piper_attention/test_minmax_pool.py": 6,
+    "tests/attention/sparse_piper_attention/test_nvidia_compile.py": 4,
+    "tests/attention/sparse_piper_attention/test_policy.py": 2,
+    "tests/attention/sparse_piper_attention/test_preparation.py": 5,
+    "tests/attention/sparse_piper_attention/test_quantized_dispatch.py": 9,
+    "tests/attention/sparse_piper_attention/test_reference.py": 5,
+    "tests/attention/sparse_piper_attention/test_routes.py": 3,
+    "tests/attention/sparse_piper_attention/test_routes_compile.py": 1,
+    "tests/attention/sparse_piper_attention/test_schedules.py": 6,
+    "tests/attention/sparse_piper_attention/test_scores.py": 3,
+    "tests/attention/sparse_piper_attention/test_scores_compile.py": 3,
+    "tests/attention/sparse_piper_attention/test_skip_dense_routing.py": 5,
+    "tests/attention/sparse_piper_attention/test_tile_offset.py": 1,
+    "tests/attention/test_convrot_int8_backend.py": 3,
+    "tests/attention/test_qk_quantization.py": 1,
+    "tests/benchmark_support/test_sparse_piper.py": 4,
+    "tests/benchmark_support/test_suite_pipeline.py": 2,
+    "tests/benchmark_support/test_tune_piper_attention.py": 1,
+    "tests/collectives/_helpers.py": 1,
+    "tests/collectives/test_all_reduce.py": 1,
+    "tests/collectives/test_collective_ops.py": 1,
+    "tests/conv3d/convrot/int8/test_amd.py": 1,
+    "tests/conv3d/convrot/int8/test_backend.py": 1,
+    "tests/conv3d/convrot/int8/test_ops.py": 1,
+    "tests/hyper_connections/test_hyper_connections.py": 1,
+    "tests/linear/convrot/int8/_legacy_matmul.py": 1,
+    "tests/linear/convrot/int8/test_amd.py": 4,
+    "tests/linear/convrot/int8/test_amd_compile.py": 4,
+    "tests/linear/convrot/int8/test_amd_residual.py": 3,
+    "tests/linear/convrot/int8/test_backend.py": 5,
+    "tests/linear/convrot/int8/test_generic.py": 6,
+    "tests/linear/convrot/int8/test_generic_compile.py": 2,
+    "tests/linear/convrot/int8/test_nvidia_compile.py": 3,
+    "tests/linear/convrot/int8/test_ops.py": 3,
+    "tests/linear/convrot/int8/test_paired_projection.py": 1,
+    "tests/linear/convrot/int8/test_reference.py": 2,
+    "tests/linear/convrot/int8/test_residual.py": 3,
+    "tests/linear/convrot/int8/test_splitk.py": 2,
+    "tests/linear/convrot/int8/test_triton.py": 3,
+    "tests/linear/convrot/int8/test_tuning.py": 1,
+    "tests/linear/convrot/trellis/test_trellis_linear.py": 2,
+    "tests/linear/test_device_context_gpu.py": 3,
+    "tests/linear/test_device_launches.py": 8,
+    "tests/linear/test_linear_prepared.py": 2,
+    "tests/moe/test_moe.py": 1,
+    "tests/recurrent/test_causal_conv1d.py": 3,
+    "tests/recurrent/test_gated_delta_net.py": 1,
+    "tests/recurrent/test_rms_norm.py": 1,
+    "tests/test_residual.py": 3,
+    "tests/test_stochastic_quantization.py": 3,
+    "tests/trellis_format/test_compile.py": 3,
+    "tests/trellis_format/test_decode.py": 1,
+    "tests/trellis_format/test_encode.py": 1,
+    "tests/trellis_format/test_viterbi.py": 1,
+    "tests/triton/test_mixed_int8.py": 5,
+    "tests/triton/test_runtime.py": 1,
+    "tests/triton/test_stochastic_seed_argument.py": 1,
+    "tests/weights/convrot/int8/test_update.py": 5,
+    "tests/weights/convrot/test_rotation.py": 1,
+    "tests/weights/convrot/test_triton.py": 2,
+}
 
-# Legacy private-global monkeypatch totals in tests/ (lower as tests decouple).
-_MAX_TEST_PRIVATE_MONKEYPATCH_FILES = 12
-_MAX_TEST_PRIVATE_MONKEYPATCHES = 42
+# Legacy private-global monkeypatch ceilings in tests/ (lower/delete as tests decouple).
+_TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
+    "tests/attention/convrot_int8_piper/test_context_compile.py": 4,
+    "tests/attention/convrot_int8_piper/test_gluon.py": 4,
+    "tests/attention/convrot_int8_piper/test_query.py": 1,
+    "tests/attention/convrot_int8_sparse_piper/test_amd.py": 1,
+    "tests/attention/convrot_int8_sparse_piper/test_backend.py": 9,
+    "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 2,
+    "tests/attention/piper_attention/test_dispatch.py": 2,
+    "tests/attention/test_convrot_int8_backend.py": 1,
+    "tests/linear/convrot/int8/test_backend.py": 11,
+    "tests/linear/convrot/int8/test_ops.py": 1,
+    "tests/triton/test_amd_compiler_workarounds.py": 2,
+    "tests/weights/convrot/int8/test_update.py": 4,
+}
 
-# Structure-independent architectural ratchets (lower monotonically as cleanup lands).
-_MAX_INTERNAL_IMPORT_CYCLES = 6
-_MAX_INFERENCE_HOST_READBACK_FILES = 3
-_MAX_HOST_FILE_LEVEL_NOQA = 5
+# Legacy internal import cycles in src/piper_kernels/ (delete entries as cycles are broken).
+_LEGACY_INTERNAL_IMPORT_CYCLES: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("piper_kernels._residual", "piper_kernels._residual.triton"),
+        ("piper_kernels.attention._convrot_int8", "piper_kernels.attention._ops"),
+        (
+            "piper_kernels.attention._sparse_piper._contracts",
+            "piper_kernels.attention._sparse_piper._prepared",
+        ),
+        (
+            "piper_kernels.attention._sparse_piper._routing",
+            "piper_kernels.attention._sparse_piper.coarse",
+            "piper_kernels.attention._sparse_piper.dispatch",
+        ),
+        (
+            "piper_kernels.weights._convrot.trellis._structural",
+            "piper_kernels.weights._convrot.trellis.tensor",
+        ),
+    }
+)
 
-# Import-hygiene ratchets in src/piper_kernels/ (lower monotonically as cleanup lands).
+# Legacy inference-path host readback calls (delete entries as readbacks are removed).
+_INFERENCE_HOST_READBACK_MAX: dict[str, int] = {
+    "src/piper_kernels/attention/_sparse_piper/_budget.py": 4,
+    "src/piper_kernels/attention/_sparse_piper/_routing.py": 4,
+    "src/piper_kernels/cache/_cache.py": 1,
+}
+
+# Legacy non-JIT host files with file-level `ruff: noqa` (delete entries on cleanup).
+_HOST_FILE_LEVEL_NOQA_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "src/piper_kernels/cache/_ops.py",
+        "src/piper_kernels/ops/_ffn/_convrot_int8.py",
+        "src/piper_kernels/ops/_linear/convrot/int8/_ops.py",
+        "src/piper_kernels/ops/_moe/_ops.py",
+        "src/piper_kernels/ops/_moe/reference.py",
+    }
+)
+
+# Import-hygiene per-file ceilings in src/piper_kernels/ (lower/delete as cleanup lands).
 # - Internal TYPE_CHECKING: external `torch`/`torch.*` guards in pure-CPU planners/contracts
 #   are allowed; internal `piper_kernels`/relative TYPE_CHECKING imports hide cycles.
 # - Inline imports: sanctioned lazy `._nvidia.backend`/`._amd.backend` imports inside shared
-#   `dispatch.py` are allowed; all other inline imports (PLC0415) are ratcheted.
-_MAX_INTERNAL_TYPE_CHECKING_FILES = 5
-_MAX_INTERNAL_TYPE_CHECKING_IMPORTS = 6
-_MAX_SRC_INLINE_IMPORT_FILES = 12
-_MAX_SRC_INLINE_IMPORTS = 39
+#   `dispatch.py` are allowed; all other inline imports (PLC0415) are ratcheted per file.
+_INTERNAL_TYPE_CHECKING_IMPORT_MAX: dict[str, int] = {
+    "src/piper_kernels/attention/_convrot_int8.py": 1,
+    "src/piper_kernels/attention/_sparse_piper/_contracts.py": 1,
+    "src/piper_kernels/attention/_sparse_piper/_prepared.py": 1,
+    "src/piper_kernels/ops/_moe/triton.py": 2,
+    "src/piper_kernels/weights/_convrot/trellis/_structural.py": 1,
+}
+_SRC_INLINE_IMPORT_MAX: dict[str, int] = {
+    "src/piper_kernels/_residual/__init__.py": 1,
+    "src/piper_kernels/attention/_piper/_compile.py": 1,
+    "src/piper_kernels/attention/_piper/_quantization.py": 2,
+    "src/piper_kernels/attention/_sparse_piper/coarse.py": 3,
+    "src/piper_kernels/ops/_linear/_storage.py": 3,
+    "src/piper_kernels/ops/_moe/_compile.py": 8,
+    "src/piper_kernels/ops/_moe/_ops.py": 1,
+    "src/piper_kernels/ops/_moe/triton.py": 8,
+    "src/piper_kernels/weights/_convrot/int8/tensor.py": 1,
+    "src/piper_kernels/weights/_convrot/trellis/_structural.py": 5,
+    "src/piper_kernels/weights/_convrot/trellis/tensor.py": 2,
+    "src/piper_kernels/weights/trellis/_encode.py": 4,
+}
 
-# Path-based vendor-wall ratchets (lower monotonically as features seal _nvidia/_amd).
-_MAX_SHARED_ARCH_PREDICATE_FILES = 16
-_MAX_SHARED_ARCH_PREDICATE_HITS = 32
-_MAX_VENDOR_DOOR_BYPASS_FILES = 14
-_MAX_VENDOR_DOOR_BYPASS_EDGES = 28
+# Path-based vendor-wall per-file ceilings (delete entries as features seal _nvidia/_amd).
+_SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {
+    "src/piper_kernels/attention/_piper/_backend.py": 1,
+    "src/piper_kernels/cache/_ewma.py": 1,
+    "src/piper_kernels/cache/_s3_fifo.py": 1,
+    "src/piper_kernels/cache/_transport.py": 2,
+    "src/piper_kernels/cache/_validation.py": 2,
+    "src/piper_kernels/collectives/_mailbox.py": 2,
+    "src/piper_kernels/ops/_hyper_connections/kernels/hc_prepare_int8.py": 2,
+    "src/piper_kernels/ops/_linear/_multi_gemv_triton.py": 1,
+    "src/piper_kernels/ops/_moe/_compile.py": 1,
+    "src/piper_kernels/ops/_moe/_int8_triton.py": 2,
+    "src/piper_kernels/ops/_moe/_policy.py": 1,
+    "src/piper_kernels/ops/_moe/triton.py": 5,
+    "src/piper_kernels/ops/_moe_router/kernels.py": 4,
+    "src/piper_kernels/ops/_moe_router/policy.py": 2,
+    "src/piper_kernels/weights/_convrot/int8/triton.py": 4,
+    "src/piper_kernels/weights/trellis/_triton.py": 1,
+}
+_VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {
+    "src/piper_kernels/attention/_convrot_int8_piper/_backend.py": 2,
+    "src/piper_kernels/attention/_convrot_int8_sparse_piper/_backend.py": 2,
+    "src/piper_kernels/attention/_piper/_backend.py": 2,
+    "src/piper_kernels/attention/_piper/_compile.py": 1,
+    "src/piper_kernels/attention/_piper/_quantization.py": 1,
+    "src/piper_kernels/attention/_piper/_quantized_dispatch.py": 2,
+    "src/piper_kernels/attention/_sparse_piper/_backend.py": 2,
+    "src/piper_kernels/ops/_hyper_connections/kernels/hc_prepare_int8.py": 2,
+    "src/piper_kernels/ops/_hyper_connections/triton.py": 2,
+    "src/piper_kernels/ops/_moe/_compile.py": 4,
+    "src/piper_kernels/ops/_moe/triton.py": 4,
+    "src/piper_kernels/weights/trellis/_encode.py": 1,
+    "src/piper_kernels/weights/trellis/_encoder.py": 1,
+    "src/piper_kernels/weights/trellis/_triton.py": 2,
+}
 
 _SHARED_ARCH_PREDICATE_ATTRS = frozenset(
     {
@@ -381,28 +564,47 @@ def _private_feature_target(parts: tuple[str, ...]) -> str | None:
     return None
 
 
-def _is_exempt_test_import(module: str, imported_name: str | None = None) -> bool:
-    """Allow tests to import reference.py, AcceleratorTarget, and vendor tuning/backend seams."""
+def _is_exempt_test_import(
+    module: str,
+    imported_name: str | None = None,
+    *,
+    allow_compile_seams: bool = False,
+) -> bool:
+    """Allow tests to import blessed test seams (plus public kernels in ``test_*compile*.py``)."""
     parts = module.split(".")
     if parts[0] != "piper_kernels":
         return True
-    if module == "piper_kernels._triton.targets" or (
-        module == "piper_kernels._triton" and imported_name == "targets"
-    ):
-        return True
-    if parts[-1] in ("reference", "_reference"):
-        return imported_name is None or not imported_name.startswith("_")
-    if imported_name in ("reference", "_reference"):
-        return True
-    # Vendor tuning/ and backend.py are explicit CPU-testable seams (public symbols only).
-    if len(parts) >= 2 and parts[-2] in ("_nvidia", "_amd") and parts[-1] in ("tuning", "backend"):
-        return imported_name is None or not imported_name.startswith("_")
-    return parts[-1] in ("_nvidia", "_amd") and imported_name in ("tuning", "backend")
+    is_public_symbol = imported_name is None or not imported_name.startswith("_")
+    is_base_seam = (
+        module == "piper_kernels._triton.targets"
+        or (module == "piper_kernels._triton" and imported_name == "targets")
+        or (parts[-1] in ("reference", "_reference", "contracts") and is_public_symbol)
+        or imported_name in ("reference", "_reference", "contracts")
+        or (
+            len(parts) >= 2
+            and parts[-2] in ("_nvidia", "_amd")
+            and parts[-1] in ("tuning", "backend")
+            and is_public_symbol
+        )
+        or (parts[-1] in ("_nvidia", "_amd") and imported_name in ("tuning", "backend"))
+    )
+    if is_base_seam or not allow_compile_seams:
+        return is_base_seam
+    # Offline compile suites (test_*compile*.py) may import public *.kernels and RDNA4 workarounds.
+    return (
+        (module == "piper_kernels._triton.amd_compiler_workarounds" and is_public_symbol)
+        or (module == "piper_kernels._triton" and imported_name == "amd_compiler_workarounds")
+        or (parts[-1] == "kernels" and is_public_symbol)
+        or imported_name == "kernels"
+    )
 
 
 def _count_private_piper_imports(path: Path, *, exempt_test_contracts: bool = False) -> int:
     if "piper_kernels" not in _read_text(path):
         return 0
+    allow_compile_seams = (
+        exempt_test_contracts and path.name.startswith("test_") and "compile" in path.stem
+    )
     tree = _parse_file_ast(path)
     count = 0
     for node in ast.walk(tree):
@@ -410,7 +612,9 @@ def _count_private_piper_imports(path: Path, *, exempt_test_contracts: bool = Fa
             for alias in node.names:
                 parts = alias.name.split(".")
                 if parts[0] == "piper_kernels" and any(part.startswith("_") for part in parts[1:]):
-                    if exempt_test_contracts and _is_exempt_test_import(alias.name):
+                    if exempt_test_contracts and _is_exempt_test_import(
+                        alias.name, allow_compile_seams=allow_compile_seams
+                    ):
                         continue
                     count += 1
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
@@ -421,7 +625,9 @@ def _count_private_piper_imports(path: Path, *, exempt_test_contracts: bool = Fa
             for alias in node.names:
                 if not (module_is_private or alias.name.startswith("_")):
                     continue
-                if exempt_test_contracts and _is_exempt_test_import(node.module, alias.name):
+                if exempt_test_contracts and _is_exempt_test_import(
+                    node.module, alias.name, allow_compile_seams=allow_compile_seams
+                ):
                     continue
                 count += 1
     return count
@@ -535,9 +741,12 @@ def _count_private_monkeypatches_in_source(source: str, filename: str = "<string
     return count
 
 
+_MONKEYPATCH_TOKEN_RE = re.compile(r"\b(?:setattr|delattr|patch)\b")
+
+
 def _count_private_monkeypatches(path: Path) -> int:
     source = _read_text(path)
-    if "setattr" not in source and "delattr" not in source and "patch" not in source:
+    if _MONKEYPATCH_TOKEN_RE.search(source) is None:
         return 0
     return _count_private_monkeypatches_in_source(source, str(path))
 
@@ -660,25 +869,21 @@ def test_registered_custom_ops_and_no_fx_passes() -> None:
     fusion_packages = _fusion_subpackages()
     actual_ops, compiler_passes, pattern_matcher_passes = _collect_src_ops_and_passes()
 
-    assert len(fusion_packages) <= _MAX_FUSION_PACKAGES, (
-        f"Legacy fusions/ subpackages are disallowed: {fusion_packages}"
+    assert not fusion_packages, f"Legacy fusions/ subpackages are disallowed: {fusion_packages}"
+    _assert_exact_allowlist(
+        actual_ops,
+        _REGISTERED_CUSTOM_OPS,
+        label="_REGISTERED_CUSTOM_OPS",
+        guidance=(
+            "justify new torch.library.custom_op registrations (only split when PyTorch's "
+            "schema forces it) and register them in tests/test_architecture.py"
+        ),
     )
-    unexpected_ops = sorted(actual_ops - _REGISTERED_CUSTOM_OPS)
-    assert not unexpected_ops, (
-        "New torch.library.custom_op registrations must be justified (only split when "
-        "PyTorch's schema forces it) and added to _REGISTERED_CUSTOM_OPS in "
-        f"tests/test_architecture.py: {unexpected_ops}"
-    )
-    stale_ops = sorted(_REGISTERED_CUSTOM_OPS - actual_ops)
-    assert not stale_ops, (
-        "Remove deleted custom_ops from _REGISTERED_CUSTOM_OPS in "
-        f"tests/test_architecture.py: {stale_ops}"
-    )
-    assert compiler_passes <= _MAX_COMPILER_PASSES, (
+    assert compiler_passes == 0, (
         f"Inductor FX compiler passes are not used in piper-kernels (found {compiler_passes}); "
         "fused operators dispatch directly through public APIs (see AGENTS.md)."
     )
-    assert pattern_matcher_passes <= _MAX_PATTERN_MATCHER_PASSES, (
+    assert pattern_matcher_passes == 0, (
         f"PatternMatcherPass is not used in piper-kernels (found {pattern_matcher_passes}); "
         "fused operators dispatch directly through public APIs (see AGENTS.md)."
     )
@@ -713,16 +918,14 @@ def test_domain_dependency_layers() -> None:
             ):
                 violations.add((rel_posix, f"piper_kernels.{dst_domain}"))
 
-    unexpected = sorted(violations - _LEGACY_DOMAIN_LAYER_IMPORTS)
-    assert not unexpected, (
-        "Domain layering violation (L0 -> weights/collectives/cache -> ops -> attention, "
-        "no Layer 1 peer edges; move shared GPU helpers to L0 instead): "
-        f"{unexpected}"
-    )
-    stale = sorted(_LEGACY_DOMAIN_LAYER_IMPORTS - violations)
-    assert not stale, (
-        "Tighten _LEGACY_DOMAIN_LAYER_IMPORTS in tests/test_architecture.py by removing "
-        f"resolved violations: {stale}"
+    _assert_exact_allowlist(
+        violations,
+        _LEGACY_DOMAIN_LAYER_IMPORTS,
+        label="_LEGACY_DOMAIN_LAYER_IMPORTS",
+        guidance=(
+            "one-way layers L0 -> weights/collectives/cache -> ops -> attention, no Layer 1 "
+            "peer edges; move shared GPU helpers to L0 instead"
+        ),
     )
 
 
@@ -761,27 +964,18 @@ def test_feature_fire_doors_and_vendor_isolation() -> None:
                         )
                     break
 
-    unexpected_feature = sorted(cross_feature - _LEGACY_CROSS_FEATURE_IMPORTS)
-    assert not unexpected_feature, (
-        "New cross-feature private import blocked (use public domain APIs or promote shared "
-        "GPU/validation building blocks to a Layer 0 toolbox instead; see AGENTS.md): "
-        f"{unexpected_feature}"
+    _assert_exact_allowlist(
+        cross_feature,
+        _LEGACY_CROSS_FEATURE_IMPORTS,
+        label="_LEGACY_CROSS_FEATURE_IMPORTS",
+        guidance=(
+            "use public domain APIs or promote shared GPU/validation building blocks to a "
+            "Layer 0 toolbox instead; see AGENTS.md"
+        ),
     )
-    stale_feature = sorted(_LEGACY_CROSS_FEATURE_IMPORTS - cross_feature)
-    assert not stale_feature, (
-        "Tighten _LEGACY_CROSS_FEATURE_IMPORTS in tests/test_architecture.py by removing "
-        f"resolved edges: {stale_feature}"
-    )
-
-    unexpected_vendor = sorted(vendor_leaks - _LEGACY_CROSS_FEATURE_VENDOR_IMPORTS)
-    assert not unexpected_vendor, (
-        "New cross-feature _nvidia/_amd vendor import blocked (promote shared GPU helpers to a "
-        f"Layer 0 toolbox instead; see docs/dev/accelerators.md): {unexpected_vendor}"
-    )
-    stale_vendor = sorted(_LEGACY_CROSS_FEATURE_VENDOR_IMPORTS - vendor_leaks)
-    assert not stale_vendor, (
-        "Tighten _LEGACY_CROSS_FEATURE_VENDOR_IMPORTS in tests/test_architecture.py by removing "
-        f"resolved edges: {stale_vendor}"
+    assert not vendor_leaks, (
+        "Cross-feature _nvidia/_amd vendor import blocked (promote shared GPU helpers to a "
+        f"Layer 0 toolbox instead; see docs/dev/accelerators.md): {sorted(vendor_leaks)}"
     )
 
 
@@ -802,22 +996,16 @@ def test_package_init_docstrings() -> None:
 
 
 def test_no_new_ast_source_inspection_tests() -> None:
-    """Prevent new tests from AST-parsing internal source modules."""
-    actual = {
+    """Prevent tests outside test_architecture.py from AST-parsing internal source modules."""
+    actual = sorted(
         path.relative_to(_REPO_ROOT).as_posix()
         for path in _iter_python_files(_TESTS_ROOT)
         if path.relative_to(_REPO_ROOT).as_posix() != "tests/test_architecture.py"
         and _imports_ast(path)
-    }
-
-    unexpected = sorted(actual - _TEST_AST_ALLOWLIST)
-    assert not unexpected, (
-        "New AST-based source-inspection tests are disallowed "
-        f"(see docs/dev/testing-and-bugs.md#writing-tests): {unexpected}"
     )
-    stale = sorted(_TEST_AST_ALLOWLIST - actual)
-    assert not stale, (
-        f"Remove cleaned-up files from _TEST_AST_ALLOWLIST in tests/test_architecture.py: {stale}"
+    assert not actual, (
+        "AST-based source-inspection tests are disallowed outside tests/test_architecture.py "
+        f"(see docs/dev/testing-and-bugs.md#writing-tests): {actual}"
     )
 
 
@@ -829,12 +1017,87 @@ def test_no_always_compile_in_tests() -> None:
         if path.relative_to(_REPO_ROOT).as_posix() != "tests/test_architecture.py"
         and _uses_always_compile(path)
     }
-
-    unexpected = sorted(actual - _TRITON_ALWAYS_COMPILE_ALLOWLIST)
-    assert not unexpected, (
-        "Do not disable Triton's compiler cache with always_compile or TRITON_ALWAYS_COMPILE "
-        f"in tests (see docs/dev/testing-and-bugs.md#writing-tests): {unexpected}"
+    _assert_exact_allowlist(
+        actual,
+        _TRITON_ALWAYS_COMPILE_ALLOWLIST,
+        label="_TRITON_ALWAYS_COMPILE_ALLOWLIST",
+        guidance=(
+            "do not disable Triton's compiler cache with always_compile or TRITON_ALWAYS_COMPILE "
+            "in tests; see docs/dev/testing-and-bugs.md#writing-tests"
+        ),
     )
+
+
+def _exact_allowlist_violations(
+    actual: set[typing.Any] | frozenset[typing.Any],
+    allowlist: frozenset[typing.Any],
+    *,
+    label: str,
+    guidance: str,
+) -> list[str]:
+    """Compare an actual item set against an exact allowlist (no unexpected or stale items)."""
+    issues: list[str] = []
+    unexpected = sorted(actual - allowlist)
+    if unexpected:
+        issues.append(f"Unexpected {label} entries ({guidance}): {unexpected}")
+    stale = sorted(allowlist - actual)
+    if stale:
+        issues.append(
+            f"Tighten {label} in tests/test_architecture.py by removing resolved entries: {stale}"
+        )
+    return issues
+
+
+def _assert_exact_allowlist(
+    actual: set[typing.Any] | frozenset[typing.Any],
+    allowlist: frozenset[typing.Any],
+    *,
+    label: str,
+    guidance: str,
+) -> None:
+    """Assert an actual set matches its exact allowlist (zero new and zero stale items)."""
+    issues = _exact_allowlist_violations(actual, allowlist, label=label, guidance=guidance)
+    assert not issues, "\n".join(issues)
+
+
+def _per_file_ratchet_violations(
+    actual: typing.Mapping[str, int],
+    ceiling: typing.Mapping[str, int],
+    *,
+    label: str,
+    guidance: str,
+) -> list[str]:
+    """Compare per-file counts against a sorted ceiling map (no new/exceeded/stale files)."""
+    issues: list[str] = []
+    unexpected = sorted(set(actual) - set(ceiling))
+    if unexpected:
+        issues.append(f"New {label} files not in allowlist ({guidance}): {unexpected}")
+    exceeded = {
+        rel: (count, ceiling[rel])
+        for rel, count in sorted(actual.items())
+        if rel in ceiling and count > ceiling[rel]
+    }
+    if exceeded:
+        issues.append(f"{label} counts exceeded per-file ceilings ({guidance}): {exceeded}")
+    stale = sorted(set(ceiling) - set(actual))
+    if stale:
+        issues.append(
+            f"Tighten {label} allowlist in tests/test_architecture.py by removing "
+            f"cleaned-up files: {stale}"
+        )
+    return issues
+
+
+def _assert_per_file_ratchet(
+    actual: typing.Mapping[str, int],
+    ceiling: typing.Mapping[str, int],
+    *,
+    label: str,
+    guidance: str,
+) -> None:
+    """Assert per-file counts satisfy a conflict-free ceiling map."""
+    issues = _per_file_ratchet_violations(actual, ceiling, label=label, guidance=guidance)
+    assert not issues, "\n".join(issues)
 
 
 def test_benchmark_private_import_ratchet() -> None:
@@ -845,23 +1108,11 @@ def test_benchmark_private_import_ratchet() -> None:
         if count > 0:
             actual_by_file[path.relative_to(_REPO_ROOT).as_posix()] = count
 
-    unexpected = sorted(set(actual_by_file) - set(_BENCHMARK_PRIVATE_IMPORT_MAX))
-    assert not unexpected, (
-        "Benchmarks must use public piper_kernels APIs rather than private '_' internals "
-        f"(see AGENTS.md): {unexpected}"
-    )
-
-    exceeded = {
-        rel: (count, _BENCHMARK_PRIVATE_IMPORT_MAX[rel])
-        for rel, count in sorted(actual_by_file.items())
-        if count > _BENCHMARK_PRIVATE_IMPORT_MAX[rel]
-    }
-    assert not exceeded, f"Benchmark private import counts exceeded ratchet ceilings: {exceeded}"
-
-    stale = sorted(set(_BENCHMARK_PRIVATE_IMPORT_MAX) - set(actual_by_file))
-    assert not stale, (
-        "Tighten _BENCHMARK_PRIVATE_IMPORT_MAX in tests/test_architecture.py by removing "
-        f"cleaned-up files: {stale}"
+    _assert_per_file_ratchet(
+        actual_by_file,
+        _BENCHMARK_PRIVATE_IMPORT_MAX,
+        label="_BENCHMARK_PRIVATE_IMPORT_MAX",
+        guidance="benchmarks must use public piper_kernels APIs; see AGENTS.md",
     )
 
 
@@ -873,20 +1124,16 @@ def test_test_private_import_ratchet() -> None:
         if count > 0:
             actual_by_file[path.relative_to(_REPO_ROOT).as_posix()] = count
 
-    total_files = len(actual_by_file)
-    total_imports = sum(actual_by_file.values())
-
-    assert total_files <= _MAX_TEST_PRIVATE_IMPORT_FILES, (
-        f"Files importing private piper_kernels plumbing grew to {total_files} "
-        f"(max {_MAX_TEST_PRIVATE_IMPORT_FILES}); tests may import public APIs, *.reference, "
-        "piper_kernels._triton.targets, and public vendor tuning/backend seams "
-        "(see docs/dev/testing-and-bugs.md#writing-tests)."
-    )
-    assert total_imports <= _MAX_TEST_PRIVATE_IMPORTS, (
-        f"Private piper_kernels plumbing imports in tests/ grew to {total_imports} "
-        f"(max {_MAX_TEST_PRIVATE_IMPORTS}); tests may import public APIs, *.reference, "
-        "piper_kernels._triton.targets, and public vendor tuning/backend seams "
-        "(see docs/dev/testing-and-bugs.md#writing-tests)."
+    _assert_per_file_ratchet(
+        actual_by_file,
+        _TEST_PRIVATE_IMPORT_MAX,
+        label="_TEST_PRIVATE_IMPORT_MAX",
+        guidance=(
+            "tests may import public APIs, *.reference, *.contracts, "
+            "piper_kernels._triton.targets, public vendor tuning/backend seams, and "
+            "(in test_*compile*.py only) public *.kernels + _triton.amd_compiler_workarounds "
+            "(see docs/dev/testing-and-bugs.md#writing-tests)"
+        ),
     )
 
 
@@ -900,18 +1147,14 @@ def test_private_monkeypatch_ratchet() -> None:
         if count > 0:
             actual_by_file[path.relative_to(_REPO_ROOT).as_posix()] = count
 
-    total_files = len(actual_by_file)
-    total_patches = sum(actual_by_file.values())
-
-    assert total_files <= _MAX_TEST_PRIVATE_MONKEYPATCH_FILES, (
-        f"Files with private-global monkeypatches grew to {total_files} "
-        f"(max {_MAX_TEST_PRIVATE_MONKEYPATCH_FILES}); test observable contracts or use "
-        "explicit dependency injection instead (see docs/dev/testing-and-bugs.md#writing-tests)."
-    )
-    assert total_patches <= _MAX_TEST_PRIVATE_MONKEYPATCHES, (
-        f"Private-global monkeypatches in tests/ grew to {total_patches} "
-        f"(max {_MAX_TEST_PRIVATE_MONKEYPATCHES}); test observable contracts or use "
-        "explicit dependency injection instead (see docs/dev/testing-and-bugs.md#writing-tests)."
+    _assert_per_file_ratchet(
+        actual_by_file,
+        _TEST_PRIVATE_MONKEYPATCH_MAX,
+        label="_TEST_PRIVATE_MONKEYPATCH_MAX",
+        guidance=(
+            "test observable contracts or use explicit dependency injection instead "
+            "(see docs/dev/testing-and-bugs.md#writing-tests)"
+        ),
     )
 
 
@@ -1066,6 +1309,37 @@ def test_architecture_detectors_catch_violations() -> None:
     assert _vendor_backend_purity_violations(good_backend) == []
 
 
+def test_per_file_ratchet_detector_catches_violations() -> None:
+    """Verify per-file ratchet and exact allowlist helpers catch regressions and stale entries."""
+    assert _per_file_ratchet_violations({"a.py": 2}, {"a.py": 2}, label="L", guidance="G") == []
+    assert _per_file_ratchet_violations({"a.py": 1}, {"a.py": 2}, label="L", guidance="G") == []
+    assert any(
+        "New L" in msg
+        for msg in _per_file_ratchet_violations(
+            {"a.py": 1, "b.py": 1}, {"a.py": 1}, label="L", guidance="G"
+        )
+    )
+    assert any(
+        "exceeded" in msg
+        for msg in _per_file_ratchet_violations({"a.py": 3}, {"a.py": 2}, label="L", guidance="G")
+    )
+    assert any(
+        "Tighten L" in msg
+        for msg in _per_file_ratchet_violations({}, {"a.py": 1}, label="L", guidance="G")
+    )
+    assert _exact_allowlist_violations({"a"}, frozenset({"a"}), label="S", guidance="G") == []
+    assert any(
+        "Unexpected S" in msg
+        for msg in _exact_allowlist_violations(
+            {"a", "b"}, frozenset({"a"}), label="S", guidance="G"
+        )
+    )
+    assert any(
+        "Tighten S" in msg
+        for msg in _exact_allowlist_violations(set(), frozenset({"a"}), label="S", guidance="G")
+    )
+
+
 def test_import_hygiene_detectors_catch_violations() -> None:
     """Verify internal TYPE_CHECKING and inline-import detectors catch regressions cleanly."""
     tc_source = (
@@ -1163,7 +1437,13 @@ def test_four_role_detectors_catch_violations() -> None:
     assert _vendor_init_docstring_only_violations('"""Doc."""\ndef __getattr__(n): return n\n')
     assert _vendor_init_docstring_only_violations('"""Docstring-only vendor root."""\n') == []
 
-    # Vendor tuning/backend public seams are exempt in tests; kernels/launch/privates stay counted.
+    # Vendor tuning/backend and feature contracts public seams are exempt; internals stay counted.
+    assert _is_exempt_test_import("piper_kernels.attention._trellis_kv", "contracts")
+    assert _is_exempt_test_import(
+        "piper_kernels.attention._trellis_kv.contracts", "AttentionInputs"
+    )
+    assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv.contracts", "_internal")
+    assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv", "dispatch")
     assert _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd", "tuning")
     assert _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd", "backend")
     assert _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd.tuning", "ARCH_TUNINGS")
@@ -1172,6 +1452,32 @@ def test_four_role_detectors_catch_violations() -> None:
     assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd.tuning", "_common")
     assert not _is_exempt_test_import(
         "piper_kernels.attention._trellis_kv._amd.backend", "_frozen_pass"
+    )
+    # Offline compile suites (test_*compile*.py) also exempt public *.kernels and RDNA4 workarounds.
+    assert _is_exempt_test_import(
+        "piper_kernels.attention._trellis_kv._amd", "kernels", allow_compile_seams=True
+    )
+    assert _is_exempt_test_import(
+        "piper_kernels.ops._conv3d.convrot.int8.kernels",
+        "conv3d_kernel",
+        allow_compile_seams=True,
+    )
+    assert _is_exempt_test_import(
+        "piper_kernels._triton.amd_compiler_workarounds",
+        "lds_only_fence_options",
+        allow_compile_seams=True,
+    )
+    assert not _is_exempt_test_import(
+        "piper_kernels._triton.amd_compiler_workarounds", "lds_only_fence_options"
+    )
+    assert not _is_exempt_test_import(
+        "piper_kernels.ops._conv3d.convrot.int8.kernels", "_private", allow_compile_seams=True
+    )
+    assert not _is_exempt_test_import(
+        "piper_kernels.attention._trellis_kv._amd.kernels._sub", "fn", allow_compile_seams=True
+    )
+    assert not _is_exempt_test_import(
+        "piper_kernels.attention._trellis_kv._amd", "launch", allow_compile_seams=True
     )
 
 
@@ -1219,11 +1525,10 @@ def test_four_role_naming_detectors_catch_violations() -> None:
     )
     assert _vendor_launcher_purity_violations("def launch_foo_nvidia(): pass\n", set())
     assert _vendor_launcher_purity_violations("def amd_compiler_opts(): pass\n", set())
-    assert _public_all_exports_violations('__all__ = ["_private_kernel"]\n', require_public=True)
-    assert (
-        _public_all_exports_violations('__all__ = ["public_kernel"]\n', require_public=True) == []
-    )
-    assert _public_all_exports_violations("x = 1\n", require_public=False)
+    assert _public_all_exports_violations('__all__ = ["_private_kernel"]\n')
+    assert _public_all_exports_violations("__all__ = [123]\n")
+    assert _public_all_exports_violations('__all__ = ["public_kernel"]\n') == []
+    assert _public_all_exports_violations("x = 1\n")
 
     # Untyped Callable[..., ...] detector for 4-role contracts.py.
     assert _untyped_callable_hits("from collections.abc import Callable\nx: Callable[..., None]\n")
@@ -1277,10 +1582,34 @@ def test_four_role_naming_detectors_catch_violations() -> None:
 
 
 def test_four_role_boundary_detectors_catch_violations() -> None:
-    """Verify vendor backend top-level and kernels/__init__ export/collision detectors."""
+    """Verify vendor backend top-level/__all__ and kernels/__init__ export/collision detectors."""
     assert _vendor_backend_toplevel_fn_violations("def validate_plan(): pass\n")
     assert (
         _vendor_backend_toplevel_fn_violations("def make_backend(): pass\ndef _h(): pass\n") == []
+    )
+    assert (
+        _vendor_backend_all_violations(
+            '__all__ = ["BACKEND", "NvidiaBackend", "make_backend"]\n', "_nvidia"
+        )
+        == []
+    )
+    assert (
+        _vendor_backend_all_violations(
+            '__all__ = ["BACKEND", "AmdBackend", "make_backend"]\n', "_amd"
+        )
+        == []
+    )
+    assert _vendor_backend_all_violations(
+        '__all__ = ["BACKEND", "NvidiaBackend", "NvidiaGemmLaunch", "make_backend"]\n',
+        "_nvidia",
+    )
+    assert _vendor_backend_all_violations(
+        '__all__ = ["BACKEND", "LinearPlanInputs", "AmdBackend", "make_backend"]\n',
+        "_amd",
+    )
+    assert _vendor_backend_all_violations('__all__ = ["AmdBackend", "make_backend"]\n', "_amd")
+    assert _vendor_backend_all_violations(
+        '__all__ = ["BACKEND", "AmdBackend", "make_backend"]\n', "_nvidia"
     )
 
     assert _vendor_kernels_export_violations('__all__ = ["decode"]\n', set())
@@ -1971,47 +2300,51 @@ def test_markdown_links_and_anchors(tmp_path: Path) -> None:
 
 
 def test_no_new_internal_import_cycles() -> None:
-    """Keep internal module import cycles monotonically non-increasing across src/."""
-    cycles = _find_import_cycles(_build_src_module_graph())
-    assert len(cycles) <= _MAX_INTERNAL_IMPORT_CYCLES, (
-        f"Internal import cycles grew to {len(cycles)} (max {_MAX_INTERNAL_IMPORT_CYCLES}). "
-        f"Break the cycle (e.g., extract shared contracts/types): {cycles}"
+    """Keep internal module import cycles bounded by an explicit conflict-free allowlist."""
+    cycles = {tuple(sorted(c)) for c in _find_import_cycles(_build_src_module_graph())}
+    _assert_exact_allowlist(
+        cycles,
+        _LEGACY_INTERNAL_IMPORT_CYCLES,
+        label="_LEGACY_INTERNAL_IMPORT_CYCLES",
+        guidance="break the cycle (e.g., extract shared contracts/types)",
     )
 
 
 def test_no_new_host_readbacks_in_inference_modules() -> None:
     """Block new .item()/.cpu()/.tolist()/.numpy() host readbacks outside references & weights/."""
-    offenders: dict[str, list[tuple[int, str]]] = {}
+    offenders: dict[str, int] = {}
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
         if rel.parts[0] == "weights" or rel.stem in ("reference", "_reference"):
             continue
         hits = _host_readback_calls(_read_text(path), str(path))
         if hits:
-            offenders[path.relative_to(_REPO_ROOT).as_posix()] = hits
+            offenders[path.relative_to(_REPO_ROOT).as_posix()] = len(hits)
 
-    assert len(offenders) <= _MAX_INFERENCE_HOST_READBACK_FILES, (
-        f"Inference modules with host-readback calls grew to {len(offenders)} "
-        f"(max {_MAX_INFERENCE_HOST_READBACK_FILES}; avoid .item()/.cpu()/.tolist()/.numpy() "
-        f"on inference paths): {sorted(offenders)}"
+    _assert_per_file_ratchet(
+        offenders,
+        _INFERENCE_HOST_READBACK_MAX,
+        label="_INFERENCE_HOST_READBACK_MAX",
+        guidance="avoid .item()/.cpu()/.tolist()/.numpy() on inference paths",
     )
 
 
 def test_no_new_host_file_level_ruff_noqa() -> None:
     """Prevent new file-level `# ruff: noqa` silences on non-JIT host Python modules."""
-    host_noqa_files: list[str] = []
+    host_noqa_files: set[str] = set()
     for path in _iter_python_files(_SRC_ROOT):
         source = _read_text(path)
         if "# ruff: noqa" not in source:
             continue
         tree = _parse_source_ast(source, str(path))
         if not _has_jit_decorator(tree):
-            host_noqa_files.append(path.relative_to(_REPO_ROOT).as_posix())
+            host_noqa_files.add(path.relative_to(_REPO_ROOT).as_posix())
 
-    assert len(host_noqa_files) <= _MAX_HOST_FILE_LEVEL_NOQA, (
-        f"Non-JIT host files with file-level `# ruff: noqa` grew to {len(host_noqa_files)} "
-        f"(max {_MAX_HOST_FILE_LEVEL_NOQA}); use narrow per-function `# noqa` with a reason "
-        f"instead: {host_noqa_files}"
+    _assert_exact_allowlist(
+        host_noqa_files,
+        _HOST_FILE_LEVEL_NOQA_ALLOWLIST,
+        label="_HOST_FILE_LEVEL_NOQA_ALLOWLIST",
+        guidance="use narrow per-function `# noqa` with a reason instead",
     )
 
 
@@ -2077,49 +2410,42 @@ def _triton_imports_in_source(source: str, filename: str = "<string>") -> list[t
 
 def test_no_new_arch_predicates_outside_vendor_folders() -> None:
     """Keep hardware-architecture predicates inside _nvidia/, _amd/, and Layer 0 _triton/."""
-    offenders: dict[str, list[tuple[int, str]]] = {}
+    offenders: dict[str, int] = {}
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
         if rel.parts[0] == "_triton" or any(part in ("_nvidia", "_amd") for part in rel.parts):
             continue
         hits = _shared_arch_predicate_hits(_read_text(path), str(path))
         if hits:
-            offenders[rel.as_posix()] = hits
+            offenders[path.relative_to(_REPO_ROOT).as_posix()] = len(hits)
 
-    total_hits = sum(len(v) for v in offenders.values())
-    assert len(offenders) <= _MAX_SHARED_ARCH_PREDICATE_FILES, (
-        f"Shared files with hardware-architecture predicates grew to {len(offenders)} "
-        f"(max {_MAX_SHARED_ARCH_PREDICATE_FILES}); move arch/feature checks into _nvidia/ or "
-        f"_amd/ (see docs/dev/accelerators.md): {sorted(offenders)}"
-    )
-    assert total_hits <= _MAX_SHARED_ARCH_PREDICATE_HITS, (
-        f"Hardware-architecture predicate hits outside vendor folders grew to {total_hits} "
-        f"(max {_MAX_SHARED_ARCH_PREDICATE_HITS}); move arch/feature checks into _nvidia/ or "
-        f"_amd/ (see docs/dev/accelerators.md): {sorted(offenders)}"
+    _assert_per_file_ratchet(
+        offenders,
+        _SHARED_ARCH_PREDICATE_MAX,
+        label="_SHARED_ARCH_PREDICATE_MAX",
+        guidance="move arch/feature checks into _nvidia/ or _amd/; see docs/dev/accelerators.md",
     )
 
 
 def test_no_new_vendor_door_bypasses() -> None:
     """Require shared code to enter _nvidia/ and _amd/ through backend/tuning/policy seams."""
-    offenders: dict[str, list[str]] = {}
+    offenders: dict[str, int] = {}
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
         if rel.parts[0] == "_triton":
             continue
         bypasses = _vendor_door_bypass_targets(rel, _resolve_src_import_targets(path))
         if bypasses:
-            offenders[rel.as_posix()] = sorted(bypasses)
+            offenders[path.relative_to(_REPO_ROOT).as_posix()] = len(bypasses)
 
-    total_edges = sum(len(v) for v in offenders.values())
-    assert len(offenders) <= _MAX_VENDOR_DOOR_BYPASS_FILES, (
-        f"Files bypassing vendor backend/tuning entry points grew to {len(offenders)} "
-        f"(max {_MAX_VENDOR_DOOR_BYPASS_FILES}); import _nvidia/_amd via backend.py, "
-        f"__init__.py, or tuning.py (see docs/dev/accelerators.md): {sorted(offenders)}"
-    )
-    assert total_edges <= _MAX_VENDOR_DOOR_BYPASS_EDGES, (
-        f"Vendor-submodule bypass edges grew to {total_edges} "
-        f"(max {_MAX_VENDOR_DOOR_BYPASS_EDGES}); import _nvidia/_amd via backend.py, "
-        f"__init__.py, or tuning.py (see docs/dev/accelerators.md): {offenders}"
+    _assert_per_file_ratchet(
+        offenders,
+        _VENDOR_DOOR_BYPASS_MAX,
+        label="_VENDOR_DOOR_BYPASS_MAX",
+        guidance=(
+            "import _nvidia/_amd via backend.py, __init__.py, or tuning.py; "
+            "see docs/dev/accelerators.md"
+        ),
     )
 
 
@@ -2167,6 +2493,40 @@ def _has_top_level_assignment(tree: ast.Module, name: str) -> bool:
     )
 
 
+def _device_context_lines(tree: ast.Module) -> list[int]:
+    """Return sorted line numbers referencing ``device_context`` in ``tree``."""
+    return sorted(
+        node.lineno
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.Name) and node.id == "device_context")
+        or (isinstance(node, ast.Attribute) and node.attr == "device_context")
+    )
+
+
+def _forbidden_import_target_violations(
+    import_targets: AbstractSet[str],
+    *,
+    banned_modules: AbstractSet[str],
+    import_label: str,
+    banned_contract_suffixes: tuple[str, ...] = (),
+    contract_label: str = "",
+) -> list[str]:
+    """Check resolved ``piper_kernels.*`` import targets against banned modules & contract types."""
+    issues: list[str] = []
+    for target in sorted(import_targets):
+        parts = target.split(".")
+        # Skip ``piper_kernels.<domain>`` so ``piper_kernels.ops.*`` is distinct from ``ops.py``.
+        if any(part in banned_modules for part in parts[2:]):
+            issues.append(f"forbidden {import_label} import ({target})")
+        if (
+            banned_contract_suffixes
+            and "contracts" in parts
+            and parts[-1].endswith(banned_contract_suffixes)
+        ):
+            issues.append(f"forbidden {contract_label} import ({target})")
+    return issues
+
+
 def _tuning_purity_violations(
     source: str,
     rel: Path,
@@ -2188,14 +2548,15 @@ def _tuning_purity_violations(
         ):
             issues.append(f"L{node.lineno}: forbidden torch import ({node.module})")
 
-    for target in sorted(import_targets):
-        parts = target.split(".")
-        # Skip ``piper_kernels.<domain>`` so ``piper_kernels.ops.*`` is distinct from ``ops.py``.
-        if any(part in _BANNED_TUNING_MODULES for part in parts[2:]):
-            issues.append(f"forbidden runtime import ({target})")
-        if "contracts" in parts and parts[-1].endswith(_BANNED_TUNING_CONTRACT_SUFFIXES):
-            issues.append(f"forbidden plan/backend contract import ({target})")
-
+    issues.extend(
+        _forbidden_import_target_violations(
+            import_targets,
+            banned_modules=_BANNED_TUNING_MODULES,
+            import_label="runtime",
+            banned_contract_suffixes=_BANNED_TUNING_CONTRACT_SUFFIXES,
+            contract_label="plan/backend contract",
+        )
+    )
     return issues
 
 
@@ -2251,13 +2612,8 @@ def _vendor_backend_purity_violations(source: str, filename: str = "<string>") -
         )
     for lineno in _runtime_torch_imports(tree):
         issues.append(f"L{lineno}: runtime torch import (guard under TYPE_CHECKING)")
-    for node in ast.walk(tree):
-        if (isinstance(node, ast.Name) and node.id == "device_context") or (
-            isinstance(node, ast.Attribute) and node.attr == "device_context"
-        ):
-            issues.append(
-                f"L{node.lineno}: references device_context (move launches into launch.py)"
-            )
+    for lineno in _device_context_lines(tree):
+        issues.append(f"L{lineno}: references device_context (move launches into launch.py)")
     for lineno, attr in _shared_arch_predicate_hits(source, filename):
         issues.append(f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/")
     if not _has_top_level_assignment(tree, "BACKEND"):
@@ -2384,29 +2740,54 @@ def _vendor_launcher_purity_violations(
     return issues
 
 
+def _pure_gpu_kernel_violations(
+    source: str,
+    import_targets: AbstractSet[str],
+    *,
+    banned_modules: AbstractSet[str],
+    host_target: str,
+    banned_contract_suffixes: tuple[str, ...] = (),
+    filename: str = "<string>",
+) -> list[str]:
+    """Return 4-role purity violations for a pure GPU compute kernel module."""
+    tree = _parse_source_ast(source, filename)
+    issues = [
+        f"L{lineno}: runtime torch import (move host launches into {host_target})"
+        for lineno in _runtime_torch_imports(tree)
+    ]
+    issues.extend(
+        f"L{lineno}: references device_context (move host launches into {host_target})"
+        for lineno in _device_context_lines(tree)
+    )
+    issues.extend(
+        _forbidden_import_target_violations(
+            import_targets,
+            banned_modules=banned_modules,
+            import_label="host/tuning",
+            banned_contract_suffixes=banned_contract_suffixes,
+            contract_label="host contract",
+        )
+    )
+    issues.extend(
+        f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/"
+        for lineno, attr in _shared_arch_predicate_hits(source, filename)
+    )
+    return issues
+
+
 def _vendor_kernel_purity_violations(
     source: str,
     import_targets: AbstractSet[str],
     filename: str = "<string>",
 ) -> list[str]:
     """Return 4-role purity violations for a pure GPU compute module under vendor ``kernels/``."""
-    tree = _parse_source_ast(source, filename)
-    issues: list[str] = []
-    for lineno in _runtime_torch_imports(tree):
-        issues.append(f"L{lineno}: runtime torch import (move host launchers into launch.py)")
-    for node in ast.walk(tree):
-        if (isinstance(node, ast.Name) and node.id == "device_context") or (
-            isinstance(node, ast.Attribute) and node.attr == "device_context"
-        ):
-            issues.append(
-                f"L{node.lineno}: references device_context (move host launchers into launch.py)"
-            )
-    for target in sorted(import_targets):
-        if any(part in _BANNED_VENDOR_KERNEL_IMPORTS for part in target.split(".")):
-            issues.append(f"forbidden host/tuning import ({target})")
-    for lineno, attr in _shared_arch_predicate_hits(source, filename):
-        issues.append(f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/")
-    return issues
+    return _pure_gpu_kernel_violations(
+        source,
+        import_targets,
+        banned_modules=_BANNED_VENDOR_KERNEL_IMPORTS,
+        host_target="launch.py",
+        filename=filename,
+    )
 
 
 def _vendor_init_docstring_only_violations(source: str, filename: str = "<string>") -> list[str]:
@@ -2462,27 +2843,14 @@ def _shared_kernel_purity_violations(
     filename: str = "<string>",
 ) -> list[str]:
     """Return 4-role purity violations for a shared ``kernels.py`` or ``kernels/`` module."""
-    tree = _parse_source_ast(source, filename)
-    issues: list[str] = []
-    for lineno in _runtime_torch_imports(tree):
-        issues.append(f"L{lineno}: runtime torch import (move host launches into dispatch.py)")
-    for node in ast.walk(tree):
-        if (isinstance(node, ast.Name) and node.id == "device_context") or (
-            isinstance(node, ast.Attribute) and node.attr == "device_context"
-        ):
-            issues.append(
-                f"L{node.lineno}: references device_context (move host launches into dispatch.py)"
-            )
-    for target in sorted(import_targets):
-        parts = target.split(".")
-        # Skip ``piper_kernels.<domain>`` so ``piper_kernels.ops.*`` is distinct from ``ops.py``.
-        if any(part in _BANNED_SHARED_KERNEL_IMPORTS for part in parts[2:]):
-            issues.append(f"forbidden host/tuning import ({target})")
-        if "contracts" in parts and parts[-1].endswith(_BANNED_SHARED_KERNEL_CONTRACT_SUFFIXES):
-            issues.append(f"forbidden host contract import ({target})")
-    for lineno, attr in _shared_arch_predicate_hits(source, filename):
-        issues.append(f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/")
-    return issues
+    return _pure_gpu_kernel_violations(
+        source,
+        import_targets,
+        banned_modules=_BANNED_SHARED_KERNEL_IMPORTS,
+        host_target="dispatch.py",
+        banned_contract_suffixes=_BANNED_SHARED_KERNEL_CONTRACT_SUFFIXES,
+        filename=filename,
+    )
 
 
 def test_four_role_shared_kernels_are_pure_gpu_compute() -> None:
@@ -2568,11 +2936,8 @@ _CONTRACTS_CLASS_SUFFIXES = ("Inputs", "Operands", "Plan", "Backend", "Candidate
 _VENDOR_CLASS_PREFIXES: dict[str, str] = {"_nvidia": "Nvidia", "_amd": "Amd"}
 
 
-def _public_all_exports_violations(
-    source: str, *, require_public: bool, filename: str = "<string>"
-) -> list[str]:
-    """Verify explicit ``__all__`` (and optionally ban leading-underscore exported names)."""
-    tree = _parse_source_ast(source, filename)
+def _parse_literal_all(tree: ast.Module) -> tuple[list[str] | None, list[str]]:
+    """Extract top-level ``__all__`` string list/tuple, returning ``(names, structure_issues)``."""
     all_node: ast.expr | None = None
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
@@ -2580,20 +2945,37 @@ def _public_all_exports_violations(
         ):
             all_node = node.value
             break
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "__all__"
+        ):
+            all_node = node.value
+            break
     if all_node is None:
-        return ["missing explicit __all__"]
-    if not require_public:
-        return []
+        return None, ["missing explicit __all__"]
     if not isinstance(all_node, (ast.List, ast.Tuple)):
-        return ["__all__ must be a literal list or tuple of strings"]
+        return None, ["__all__ must be a literal list or tuple of strings"]
+    names: list[str] = []
     issues: list[str] = []
     for elt in all_node.elts:
-        if (
-            isinstance(elt, ast.Constant)
-            and isinstance(elt.value, str)
-            and elt.value.startswith("_")
-        ):
-            issues.append(f"exported name {elt.value!r} in __all__ must not start with '_'")
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+            names.append(elt.value)
+        else:
+            issues.append("__all__ elements must be string literals")
+    return names, issues
+
+
+def _public_all_exports_violations(source: str, filename: str = "<string>") -> list[str]:
+    """Require an explicit literal ``__all__`` with zero leading-underscore exported names."""
+    names, issues = _parse_literal_all(_parse_source_ast(source, filename))
+    if names is None:
+        return issues
+    issues.extend(
+        f"exported name {name!r} in __all__ must not start with '_'"
+        for name in names
+        if name.startswith("_")
+    )
     return issues
 
 
@@ -2610,27 +2992,48 @@ def _vendor_backend_toplevel_fn_violations(source: str, filename: str = "<string
     ]
 
 
+def _vendor_backend_all_violations(
+    source: str,
+    vendor: str,
+    filename: str = "<string>",
+) -> list[str]:
+    """Require vendor ``backend.__all__`` to export only BACKEND, <Vendor>*Backend, make_backend."""
+    names, _ = _parse_literal_all(_parse_source_ast(source, filename))
+    if names is None:
+        return []
+    prefix = _VENDOR_CLASS_PREFIXES[vendor]
+    issues = [
+        f"backend.__all__ must export {required!r}"
+        for required in ("BACKEND", "make_backend")
+        if required not in names
+    ]
+    has_backend_cls = False
+    for name in names:
+        if name in ("BACKEND", "make_backend"):
+            continue
+        if name.startswith(prefix) and name.endswith("Backend"):
+            has_backend_cls = True
+            continue
+        issues.append(
+            f"unexpected export {name!r} in backend.__all__ (only BACKEND, {prefix}*Backend, "
+            "and make_backend; import *Inputs from contracts.py and keep *Launch in launch.py)"
+        )
+    if not has_backend_cls:
+        issues.append(f"backend.__all__ must export a {prefix}*Backend class")
+    return issues
+
+
 def _vendor_kernels_export_violations(
     source: str,
     shared_jit_kernels: set[str],
     filename: str = "<string>",
 ) -> list[str]:
     """Require vendor ``kernels/__init__.__all__`` to export only kernels or ALL_CAPS constants."""
-    tree = _parse_source_ast(source, filename)
-    all_node: ast.expr | None = None
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
-        ):
-            all_node = node.value
-            break
-    if not isinstance(all_node, (ast.List, ast.Tuple)):
+    names, _ = _parse_literal_all(_parse_source_ast(source, filename))
+    if names is None:
         return []
     issues: list[str] = []
-    for elt in all_node.elts:
-        if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
-            continue
-        name = elt.value
+    for name in names:
         if name.startswith("_"):
             issues.append(f"exported name {name!r} in __all__ must not start with '_'")
             continue
@@ -2664,7 +3067,8 @@ def _shared_feature_jit_kernel_names(feature_dir: Path) -> set[str]:
     return names
 
 
-def _discover_four_role_features() -> dict[Path, dict[str, str]]:
+@functools.lru_cache(maxsize=1)
+def _discover_four_role_features() -> typing.Mapping[Path, typing.Mapping[str, str]]:
     """Map migrated 4-role feature roots (relative to ``_SRC_ROOT``) to ``{vendor: tuning_mod}``."""
     features: dict[Path, dict[str, str]] = {}
     for path in sorted(_iter_python_files(_SRC_ROOT)):
@@ -2684,7 +3088,9 @@ def _discover_four_role_features() -> dict[Path, dict[str, str]]:
             feature = Path(*rel.parts[:-3])
             mod_name = "piper_kernels." + ".".join(rel.parent.parts)
             features.setdefault(feature, {})[vendor] = mod_name
-    return features
+    return types.MappingProxyType(
+        {feat: types.MappingProxyType(vendors) for feat, vendors in features.items()}
+    )
 
 
 def _four_role_class_suffix_violations(
@@ -3011,26 +3417,23 @@ def _vendor_seam_violations(vdir: Path, vendor: str, shared_jit_kernels: set[str
         for legacy in ("policy.py", "_policy.py", "_backend.py")
         if (vdir / legacy).exists()
     ]
-    for core_rel, req_public in (
-        ("tuning.py", False),
-        ("backend.py", False),
-        ("launch.py", False),
-        ("kernels/__init__.py", True),
-    ):
+    for core_rel in ("tuning.py", "backend.py", "launch.py", "kernels/__init__.py"):
         core_path = vdir / core_rel
         if not core_path.is_file():
             continue
         source = _read_text(core_path)
         issues.extend(
             f"{vendor}/{core_rel}: {msg}"
-            for msg in _public_all_exports_violations(
-                source, require_public=req_public, filename=str(core_path)
-            )
+            for msg in _public_all_exports_violations(source, filename=str(core_path))
         )
         if core_rel == "backend.py":
             issues.extend(
                 f"{vendor}/backend.py: {msg}"
                 for msg in _vendor_backend_toplevel_fn_violations(source, filename=str(core_path))
+            )
+            issues.extend(
+                f"{vendor}/backend.py: {msg}"
+                for msg in _vendor_backend_all_violations(source, vendor, filename=str(core_path))
             )
         elif core_rel == "kernels/__init__.py":
             issues.extend(
@@ -3052,10 +3455,15 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
             continue
         issues.extend(
             f"{required}: {msg}"
+            for msg in _public_all_exports_violations(_read_text(req_path), filename=str(req_path))
+        )
+    shared_tuning_path = feature_dir / "_tuning.py"
+    if shared_tuning_path.is_file():
+        issues.extend(
+            f"_tuning.py: {msg}"
             for msg in _public_all_exports_violations(
-                _read_text(req_path),
-                require_public=False,
-                filename=str(req_path),
+                _read_text(shared_tuning_path),
+                filename=str(shared_tuning_path),
             )
         )
     for legacy in (
@@ -3087,7 +3495,7 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
         issues.extend(
             f"{entry_rel}: {msg}"
             for msg in _public_all_exports_violations(
-                shared_source, require_public=True, filename=str(shared_kernels_entry)
+                shared_source, filename=str(shared_kernels_entry)
             )
         )
         issues.extend(
@@ -3117,8 +3525,9 @@ def test_four_role_feature_layout() -> None:
 
     assert not offenders, (
         "Migrated 4-role features must standardize on contracts.py + dispatch.py with explicit "
-        "__all__, make_backend-only top-level backend functions, kernel-only/collision-free "
-        "vendor kernels/__init__.__all__, and no legacy _backend/driver/policy files "
+        "public __all__, exact vendor backend.__all__ (BACKEND/<Vendor>*Backend/make_backend), "
+        "make_backend-only top-level backend functions, kernel-only/collision-free vendor "
+        "kernels/__init__.__all__, and no legacy _backend/driver/policy files "
         f"(see docs/dev/accelerators.md): {offenders}"
     )
 
@@ -3225,22 +3634,17 @@ def _inline_import_hits(
 
 def test_no_new_internal_type_checking_imports() -> None:
     """Ratchet internal TYPE_CHECKING in src/ and ban TYPE_CHECKING in scripts/ and benchmarks/."""
-    offenders: dict[str, list[tuple[int, str]]] = {}
+    offenders: dict[str, int] = {}
     for path in _iter_python_files(_SRC_ROOT):
         hits = _internal_type_checking_imports(_read_text(path), str(path))
         if hits:
-            offenders[path.relative_to(_SRC_ROOT).as_posix()] = hits
+            offenders[path.relative_to(_REPO_ROOT).as_posix()] = len(hits)
 
-    total_imports = sum(len(v) for v in offenders.values())
-    assert len(offenders) <= _MAX_INTERNAL_TYPE_CHECKING_FILES, (
-        f"src/ files with internal TYPE_CHECKING imports grew to {len(offenders)} "
-        f"(max {_MAX_INTERNAL_TYPE_CHECKING_FILES}); fix module layering instead of hiding "
-        f"cycles behind TYPE_CHECKING: {sorted(offenders)}"
-    )
-    assert total_imports <= _MAX_INTERNAL_TYPE_CHECKING_IMPORTS, (
-        f"src/ internal TYPE_CHECKING imports grew to {total_imports} "
-        f"(max {_MAX_INTERNAL_TYPE_CHECKING_IMPORTS}); fix module layering instead of hiding "
-        f"cycles behind TYPE_CHECKING: {offenders}"
+    _assert_per_file_ratchet(
+        offenders,
+        _INTERNAL_TYPE_CHECKING_IMPORT_MAX,
+        label="_INTERNAL_TYPE_CHECKING_IMPORT_MAX",
+        guidance="fix module layering instead of hiding cycles behind TYPE_CHECKING",
     )
 
     tool_tc: list[str] = []
@@ -3260,7 +3664,7 @@ def test_no_new_internal_type_checking_imports() -> None:
 
 def test_no_new_inline_imports() -> None:
     """Ratchet inline imports in src/ (exempting sanctioned dispatch.py vendor backend doors)."""
-    offenders: dict[str, list[tuple[int, str]]] = {}
+    offenders: dict[str, int] = {}
     for path in _iter_python_files(_SRC_ROOT):
         hits = _inline_import_hits(
             _read_text(path),
@@ -3268,18 +3672,16 @@ def test_no_new_inline_imports() -> None:
             allow_dispatch_vendor_backend=(path.name == "dispatch.py"),
         )
         if hits:
-            offenders[path.relative_to(_SRC_ROOT).as_posix()] = hits
+            offenders[path.relative_to(_REPO_ROOT).as_posix()] = len(hits)
 
-    total_imports = sum(len(v) for v in offenders.values())
-    assert len(offenders) <= _MAX_SRC_INLINE_IMPORT_FILES, (
-        f"src/ files with non-dispatch inline imports grew to {len(offenders)} "
-        f"(max {_MAX_SRC_INLINE_IMPORT_FILES}); keep imports top-level (only dispatch.py "
-        f"lazy ._nvidia.backend / ._amd.backend doors are exempt): {sorted(offenders)}"
-    )
-    assert total_imports <= _MAX_SRC_INLINE_IMPORTS, (
-        f"src/ non-dispatch inline imports grew to {total_imports} "
-        f"(max {_MAX_SRC_INLINE_IMPORTS}); keep imports top-level (only dispatch.py "
-        f"lazy ._nvidia.backend / ._amd.backend doors are exempt): {offenders}"
+    _assert_per_file_ratchet(
+        offenders,
+        _SRC_INLINE_IMPORT_MAX,
+        label="_SRC_INLINE_IMPORT_MAX",
+        guidance=(
+            "keep imports top-level (only dispatch.py lazy ._nvidia.backend / ._amd.backend "
+            "doors are exempt)"
+        ),
     )
 
 
@@ -3343,22 +3745,12 @@ def _autotune_plugin_hygiene_violations(
 ) -> list[str]:
     """Ensure autotune plugins delegate timing/writes, isolate vendors, and export no kernels."""
     tree = _parse_source_ast(source, filename)
-    issues: list[str] = []
-    for node in tree.body:
-        if (
-            isinstance(node, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
-            and isinstance(node.value, (ast.List, ast.Tuple))
-        ):
-            for elt in node.value.elts:
-                if (
-                    isinstance(elt, ast.Constant)
-                    and isinstance(elt.value, str)
-                    and elt.value.endswith("_kernel")
-                ):
-                    issues.append(
-                        f"L{node.lineno}: __all__ must not re-export src kernel {elt.value!r}"
-                    )
+    names, _ = _parse_literal_all(tree)
+    issues = [
+        f"__all__ must not re-export src kernel {name!r}"
+        for name in (names or ())
+        if name.endswith("_kernel")
+    ]
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             fn = node.func
@@ -3447,6 +3839,8 @@ def test_autotune_plugins_follow_model_c_hygiene() -> None:
             issues = _vendor_init_docstring_only_violations(source, rel)
         else:
             issues = _autotune_import_hygiene_violations(source, rel)
+            if path.name != "__main__.py":
+                issues.extend(_public_all_exports_violations(source, filename=rel))
             if not (path.parent == autotune_root and path.name in core_files):
                 vendor_file = path.name if path.parent != autotune_root else None
                 issues.extend(
@@ -3457,9 +3851,9 @@ def test_autotune_plugins_follow_model_c_hygiene() -> None:
 
     assert not offenders, (
         "scripts/autotune/ must keep __init__.py docstring-only, keep imports top-level "
-        "(no inline imports or TYPE_CHECKING), enforce canonical subpackage layout & vendor "
-        "isolation, never re-export *_kernel symbols, and delegate timing/JSON writes to "
-        f"engine.py / _io.py: {offenders}"
+        "(no inline imports or TYPE_CHECKING), define explicit public __all__ on every module, "
+        "enforce canonical subpackage layout & vendor isolation, never re-export *_kernel "
+        f"symbols, and delegate timing/JSON writes to engine.py / _io.py: {offenders}"
     )
 
 

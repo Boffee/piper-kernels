@@ -24,8 +24,12 @@ Keep tests narrow, local, and lazily importing backends; share one parametrized 
 across orthogonal formats and variants instead of cloned test directories.
 
 - **Allowed imports:** Public APIs, feature `reference.py` modules (the single authoritative
-  math oracle—do not duplicate references in `tests/`), `piper_kernels._triton.targets`
-  (`AcceleratorTarget`), and public exports of migrated vendor `tuning/` and `backend.py` seams.
+  math oracle—do not duplicate references in `tests/`), feature `contracts.py` public types,
+  `piper_kernels._triton.targets` (`AcceleratorTarget`), and public exports of migrated vendor
+  `tuning/` and `backend.py` seams. Offline kernel-compile suites (`test_*compile*.py`) may also
+  import public `*.kernels` exports (`*_kernel` and `ALL_CAPS` ABI constants) and
+  `piper_kernels._triton.amd_compiler_workarounds` for `ASTSource` / `GluonASTSource` spill and
+  ISA checks; regular functional/runtime tests may not.
 - **Avoid whitebox coupling:** Do not import internal GPU plumbing/dispatch, monkeypatch
   private globals, assert hardcoded tile tuples, or inspect `src/` ASTs outside
   `tests/test_architecture.py`. Keep performance timings in `benchmarks/`.
@@ -61,4 +65,4 @@ across orthogonal formats and variants instead of cloned test directories.
 | `custom_op` manifest & FX ban | All `custom_op`s listed in `_REGISTERED_CUSTOM_OPS`; zero Inductor FX passes |
 | Runtime safety | Every native Triton/Gluon launch wrapped in `device_context`; no raw `math.isfinite`/`isnan`/`isinf` in `src/` |
 | Import hygiene | No new internal `TYPE_CHECKING` imports in `src/` (external `torch` guards in pure-CPU planners/contracts allowed; zero `TYPE_CHECKING` in `scripts/` & `benchmarks/`); no new inline imports (`# noqa: PLC0415`) in `src/` outside sanctioned `dispatch.py` lazy `._nvidia.backend`/`._amd.backend` doors |
-| Test & script hygiene | No new private-plumbing test imports (exempting `*.reference`, `_triton.targets`, and public vendor `tuning`/`backend` seams), private monkeypatches, `always_compile`, AST tests, or broken `scripts/` imports |
+| Test & script hygiene | No new private-plumbing test imports (exempting `*.reference`, `*.contracts`, `_triton.targets`, public vendor `tuning`/`backend` seams, and public `*.kernels` + `_triton.amd_compiler_workarounds` in `test_*compile*.py`), private monkeypatches, `always_compile`, AST tests, or broken `scripts/` imports |

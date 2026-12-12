@@ -573,12 +573,5 @@ BACKEND = make_backend()
 __all__ = [
     "BACKEND",
     "AmdBackend",
-    "AmdGemmLaunch",
-    "AmdGemvFusedLaunch",
-    "AmdGemvLaunch",
-    "AmdGemvLdsLaunch",
-    "AmdGemvMultiWarpLaunch",
-    "AmdGemvSplitkLaunch",
-    "LinearPlanInputs",
     "make_backend",
 ]

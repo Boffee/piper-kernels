@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -23,6 +24,7 @@ from piper_kernels.attention._trellis_kv import triton as _trellis_triton
 from piper_kernels.attention._trellis_kv._amd import backend as _trellis_amd_backend
 from piper_kernels.attention._trellis_kv._amd import kernels as _trellis_amd_kernels
 from piper_kernels.attention._trellis_kv._amd import tuning as _trellis_amd_tuning
+from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 
 from ._trellis_compile_specs import (
     CONVROT_REDUCE_AMD_SIG,
@@ -1051,7 +1053,7 @@ def test_trellis_kv_amd_viterbi_encoder_gfx1200_smoke() -> None:
 
 def test_trellis_kv_amd_stage_config() -> None:
     """Verify AMD gfx120x 1-shot plan owns fused-tail cap, last-CTA quant, LDS fences, and 0 PDL."""
-    inputs_cls = _trellis_amd_backend.AttentionInputs
+    inputs_cls = AttentionInputs
     amd_be = _trellis_amd_backend.make_backend(
         _trellis_amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", "gfx1201"))
     )
@@ -1149,10 +1151,11 @@ def test_trellis_kv_amd_stage_config() -> None:
     assert enc_plan.rht_num_warps == 4
     assert enc_plan.num_warps == 4
     assert 1 <= enc_plan.grid_ctas <= 32 * 8
-    assert isinstance(enc_plan.launch, _trellis_amd_backend.AmdEncoderLaunch)
-    assert enc_plan.launch.grid_ctas == enc_plan.grid_ctas
-    assert enc_plan.launch.num_warps == enc_plan.num_warps
-    assert enc_plan.launch.bp_step_stride == 128
+    enc_launch: Any = enc_plan.launch
+    assert type(enc_launch).__name__ == "AmdEncoderLaunch"
+    assert enc_launch.grid_ctas == enc_plan.grid_ctas
+    assert enc_launch.num_warps == enc_plan.num_warps
+    assert enc_launch.bp_step_stride == 128
 
 
 def test_trellis_kv_amd_compile_matrices_cover_arch_tunings() -> None:
