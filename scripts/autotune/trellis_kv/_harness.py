@@ -128,7 +128,11 @@ def _compress_sparse_union_blocks(
                 if not is_last
                 else None
             )
-            ub = (cfg.max_ucap // 2) if not isinstance(nxt_cfg, SparseUnionHashConfig) else blks
+            cap_ub = max(blks, cfg.max_ucap // 2)
+            can_extend = is_last or (
+                not isinstance(nxt_cfg, SparseUnionHashConfig) and cap_ub < blk_tiers[idx + 1]
+            )
+            ub = cap_ub if can_extend else blks
         elif isinstance(cfg, SparseUnionBitonicConfig):
             ub = max(blks, cfg.max_pad // 2) if is_last else blks
         elif isinstance(cfg, SparseUnionSharedConfig):
@@ -200,6 +204,30 @@ def _emit_sparse_union_sq_rules(
     return rules
 
 
+def _trim_sparse_union_d256_runs(
+    raw: list[tuple[int, SparseUnionConfig]],
+    base_sq: list[tuple[int, SparseUnionConfig]],
+) -> list[tuple[int, SparseUnionConfig]]:
+    trimmed = list(raw)
+    base_max_ub = base_sq[-1][0] if base_sq else 0
+    while (
+        trimmed
+        and trimmed[-1][1] is None
+        and (trimmed[-2][0] if len(trimmed) >= 2 else 0) >= base_max_ub
+    ):
+        trimmed.pop()
+    rem = list(base_sq)
+    while (
+        trimmed
+        and rem
+        and trimmed[-1] == rem[-1]
+        and (trimmed[-2][0] if len(trimmed) >= 2 else 0) == (rem[-2][0] if len(rem) >= 2 else 0)
+    ):
+        trimmed.pop()
+        rem.pop()
+    return trimmed
+
+
 def build_sparse_union_rules(
     report: StageReport[tuple[bool, int, int, int, int], SparseUnionConfig],
 ) -> tuple[SparseUnionRule, ...]:
@@ -247,22 +275,21 @@ def build_sparse_union_rules(
                 continue
             min_g = None if idx == 0 else _SPARSE_UNION_GQA_BOUNDS[gqa_tiers[idx - 1]] + 1
             max_g = _SPARSE_UNION_GQA_BOUNDS[gqa]
-            d256_trimmed: dict[int, list[tuple[int, SparseUnionConfig]]] = {}
-            for sq in sq_tiers:
-                raw = _compress_sparse_union_blocks(
-                    by_shape,
-                    blk_tiers,
-                    per_query=pq,
-                    head_dim=256,
-                    gqa=gqa,
-                    seq_q=sq,
-                    keep_trailing_none=True,
+            d256_trimmed = {
+                sq: _trim_sparse_union_d256_runs(
+                    _compress_sparse_union_blocks(
+                        by_shape,
+                        blk_tiers,
+                        per_query=pq,
+                        head_dim=256,
+                        gqa=gqa,
+                        seq_q=sq,
+                        keep_trailing_none=True,
+                    ),
+                    d128_profs[gqa][sq],
                 )
-                base_sq = d128_profs[gqa][sq]
-                while raw and base_sq and raw[-1] == base_sq[-1]:
-                    raw.pop()
-                    base_sq = base_sq[:-1]
-                d256_trimmed[sq] = raw
+                for sq in sq_tiers
+            }
             out.extend(
                 _emit_sparse_union_sq_rules(
                     per_query=pq,

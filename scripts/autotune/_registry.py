@@ -16,7 +16,7 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning_io import load_arch_tunings
 
-from ._io import ShapeResult, StageReport, write_tuning_patch
+from ._io import ShapeResult, StageReport, _validate_atomic_patch_value, write_tuning_patch
 from ._space import (
     CandidateFamily,
     CandidateValidator,
@@ -399,11 +399,12 @@ def apply_stage_patch[ArchT](base_table: ArchT, field_name: str, patch: object) 
     if not hasattr(base_table, field_name):
         raise ValueError(f"{type(base_table).__name__} has no attribute {field_name!r}")
     current = getattr(base_table, field_name)
-    if isinstance(patch, Mapping):
-        if not (is_dataclass(current) and not isinstance(current, type)):
+    label = f"{type(base_table).__name__}.{field_name}"
+    if is_dataclass(current) and not isinstance(current, type):
+        if not isinstance(patch, Mapping):
             raise TypeError(
-                f"{type(base_table).__name__}.{field_name} is {type(current).__name__}, "
-                "cannot apply mapping patch"
+                f"{label} is dataclass {type(current).__name__}; "
+                f"pass a field mapping patch instead of {type(patch).__name__}"
             )
         valid_fields = {f.name for f in fields(current)}
         unknown = sorted(set(patch) - valid_fields)
@@ -412,8 +413,21 @@ def apply_stage_patch[ArchT](base_table: ArchT, field_name: str, patch: object) 
                 f"Unknown field(s) {unknown} for {type(current).__name__} "
                 f"(valid: {sorted(valid_fields)})"
             )
-        return replace(base_table, **{field_name: replace(current, **dict(patch))})  # type: ignore[type-var]
-    return replace(base_table, **{field_name: patch})  # type: ignore[type-var]
+        updates: dict[str, object] = {}
+        for key, val in patch.items():
+            key_str = str(key)
+            _validate_atomic_patch_value(val, label=f"{label}.{key_str}")
+            updates[key_str] = (
+                tuple(val)
+                if isinstance(val, list) and isinstance(getattr(current, key_str), tuple)
+                else val
+            )
+        return replace(base_table, **{field_name: replace(current, **updates)})  # type: ignore[type-var]
+    if isinstance(patch, Mapping):
+        raise TypeError(f"{label} is {type(current).__name__}, cannot apply mapping patch")
+    _validate_atomic_patch_value(patch, label=label)
+    coerced = tuple(patch) if isinstance(patch, list) and isinstance(current, tuple) else patch
+    return replace(base_table, **{field_name: coerced})  # type: ignore[type-var]
 
 
 def build_stage_patch(
@@ -466,10 +480,14 @@ def write_stage_patch(
     """Validate ``patch`` and update ``tuning.json`` (or ``tuning/<arch>.json``) in place."""
     if defn.tuning is None or defn.target_field is None:
         raise ValueError(f"Stage {defn.stage_id!r} is report-only (no tuning module bound)")
-    arch_name = validate_stage_patch(defn, target, patch)
+    arch_name = resolve_tuning_arch(defn.tuning, target)
     mod: Any = defn.tuning
     dest: Path = mod.TUNING_DATA_PATH if dest_override is None else dest_override
     tag_types: Mapping[str, type[Any]] = getattr(mod, "TAG_TYPES", MappingProxyType({}))
+    arch_cls = type(mod.ARCH_TUNINGS[arch_name])
+    before = load_arch_tunings(dest, arch_cls, tag_types=tag_types)[arch_name]
+    expected = apply_stage_patch(before, defn.target_field, patch)
+    mod.validate_tuning(expected, arch=arch_name)
     changed = write_tuning_patch(
         dest,
         arch_name,
@@ -479,9 +497,13 @@ def write_stage_patch(
         provenance=provenance,
         provenance_key=defn.stage_name,
     )
-    if changed:
-        reloaded = load_arch_tunings(dest, type(mod.ARCH_TUNINGS[arch_name]), tag_types=tag_types)
-        mod.validate_tuning(reloaded[arch_name], arch=arch_name)
+    reloaded = load_arch_tunings(dest, arch_cls, tag_types=tag_types)[arch_name]
+    mod.validate_tuning(reloaded, arch=arch_name)
+    if reloaded != expected:
+        raise RuntimeError(
+            f"Persisted tuning mismatch for {defn.stage_id} ({arch_name}) in {dest}: "
+            "reloaded table does not equal expected patched table"
+        )
     return dest, changed
 
 

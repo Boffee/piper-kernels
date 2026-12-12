@@ -139,6 +139,16 @@ def format_tuning_json(data: Mapping[str, Any]) -> str:
     return _format_json_node(dict(data), indent=0) + "\n"
 
 
+def _validate_atomic_patch_value(value: object, *, label: str) -> None:
+    """Require patch leaf values to be atomic JSON scalars or sequences (no dict-merged objects)."""
+    if value is None or isinstance(value, (bool, int, float, str, tuple, list)):
+        return
+    raise TypeError(
+        f"Patch value at {label} must be a JSON scalar or sequence, not {type(value).__name__}; "
+        "use a field mapping for sub-dataclass updates so inherits overrides stay explicit"
+    )
+
+
 def _patch_arch_entry(
     entry: dict[str, Any],
     *,
@@ -155,8 +165,14 @@ def _patch_arch_entry(
         if not isinstance(stage_obj, dict):
             raise ValueError(f"Expected object at {arch}.{stage_key} in {location}")
         for key, val in patch.items():
+            _validate_atomic_patch_value(val, label=f"{arch}.{stage_key}.{key}")
             stage_obj[str(key)] = to_json_data(val, tag_types=tag_types)
     else:
+        _validate_atomic_patch_value(patch, label=f"{arch}.{stage_key}")
+        if isinstance(entry.get(stage_key), dict):
+            raise TypeError(
+                f"{arch}.{stage_key} in {location} is an object; pass a field mapping patch"
+            )
         entry[stage_key] = to_json_data(patch, tag_types=tag_types)
     if provenance is not None:
         prov_obj = entry.setdefault("provenance", {})

@@ -303,6 +303,17 @@ SPARSE_UNION = register_stage(
 # ---------------------------------------------------------------------------
 
 
+def _encoder_batch_tier(tier: str, bpw: int) -> tuple[int, int | None, int]:
+    """Return ``(anchor_pps, max_pps, min_pages)`` for a non-SMEM encoder batch tier."""
+    if tier == "small_1pair":
+        return (4, 4, 4) if bpw == 2 else (7, 8, 4)
+    if tier == "medium_1pair":
+        return (30, 50, 16)
+    if tier == "throughput":
+        return (100, None, 64)
+    raise ValueError(f"Unknown encoder batch tier {tier!r}")
+
+
 def build_encoder_rules(
     report: StageReport[tuple[str, int, int], nv_tuning.NvidiaEncoderConfig],
 ) -> tuple[nv_tuning.NvidiaEncoderRule, ...]:
@@ -317,15 +328,11 @@ def build_encoder_rules(
                     nv_tuning.NvidiaEncoderRule(bpw=bpw, d=d, max_pps=smem_cfg.ctas, cfg=smem_cfg)
                 )
         entries: list[tuple[int | None, nv_tuning.NvidiaEncoderConfig]] = []
-        small_cfg = by_shape.get(("small_1pair", bpw, 128))
-        if small_cfg is not None:
-            entries.append((4 if bpw == 2 else 8, small_cfg))
-        med_cfg = by_shape.get(("medium_1pair", bpw, 128))
-        if med_cfg is not None:
-            entries.append((24 if bpw == 3 else 50, med_cfg))
-        tp_cfg = by_shape.get(("throughput", bpw, 128))
-        if tp_cfg is not None:
-            entries.append((None, tp_cfg))
+        for tier in ("small_1pair", "medium_1pair", "throughput"):
+            tier_cfg = by_shape.get((tier, bpw, 128))
+            if tier_cfg is not None:
+                _, max_pps, _ = _encoder_batch_tier(tier, bpw)
+                entries.append((max_pps, tier_cfg))
         for max_pps, cfg in collapse_runs(entries):
             rules.append(nv_tuning.NvidiaEncoderRule(bpw=bpw, max_pps=max_pps, cfg=cfg))
     return tuple(rules)
@@ -339,16 +346,12 @@ def _encoder_prod_cfg(
         return nv_tuning.match_encoder_rule(
             arch.encoder, bpw=bpw, head_dim=d, total_pairs=128, num_sms=170
         )
-    if tier == "small_1pair":
-        pps = 4 if bpw == 2 else 7
-        return nv_tuning.match_encoder_rule(
-            arch.encoder, bpw=bpw, head_dim=256, total_pairs=pps * 170, num_sms=170
-        )
-    if tier == "medium_1pair":
-        return nv_tuning.match_encoder_rule(
-            arch.encoder, bpw=bpw, head_dim=256, total_pairs=30 * 170, num_sms=170
-        )
-    return nv_tuning.match_throughput_encoder(arch.encoder, bpw=bpw)
+    anchor_pps, max_pps, _ = _encoder_batch_tier(tier, bpw)
+    if max_pps is None:
+        return nv_tuning.match_throughput_encoder(arch.encoder, bpw=bpw)
+    return nv_tuning.match_encoder_rule(
+        arch.encoder, bpw=bpw, head_dim=256, total_pairs=anchor_pps * 170, num_sms=170
+    )
 
 
 def _validate_encoder_cand(
@@ -364,17 +367,18 @@ def _validate_encoder_cand(
             nv_tuning.NvidiaEncoderRule(bpw=bpw, d=d, max_pps=cfg.ctas, cfg=cfg),
             *base.encoder.rules,
         )
-    elif tier in ("small_1pair", "medium_1pair"):
-        max_pps = 8 if tier == "small_1pair" else 50
-        rules = (
-            nv_tuning.NvidiaEncoderRule(bpw=bpw, max_pps=max_pps, cfg=cfg),
-            *base.encoder.rules,
-        )
     else:
-        rules = tuple(
-            replace(r, cfg=cfg) if (r.bpw == bpw and r.d is None and r.max_pps is None) else r
-            for r in base.encoder.rules
-        )
+        _, max_pps, _ = _encoder_batch_tier(tier, bpw)
+        if max_pps is not None:
+            rules = (
+                nv_tuning.NvidiaEncoderRule(bpw=bpw, max_pps=max_pps, cfg=cfg),
+                *base.encoder.rules,
+            )
+        else:
+            rules = tuple(
+                replace(r, cfg=cfg) if (r.bpw == bpw and r.d is None and r.max_pps is None) else r
+                for r in base.encoder.rules
+            )
     candidate = replace(base, encoder=replace(base.encoder, rules=rules))
     nv_tuning.validate_tuning(candidate, arch=target.architecture)
 
@@ -438,12 +442,8 @@ def _prepare_encoder(
         tier, bpw, d = shape
         if tier == "smem":
             return [_runner(1, d, bpw)]
-        if tier == "small_1pair":
-            pages = _pages_for_pps(4 if bpw == 2 else 7, 4)
-        elif tier == "medium_1pair":
-            pages = _pages_for_pps(30, 16)
-        else:
-            pages = _pages_for_pps(100, 64)
+        anchor_pps, _, min_pages = _encoder_batch_tier(tier, bpw)
+        pages = _pages_for_pps(anchor_pps, min_pages)
         return [_runner(pages, hd, bpw) for hd in (128, 256)]
 
     def spills(shape: tuple[str, int, int], cfg: nv_tuning.NvidiaEncoderConfig) -> int:
