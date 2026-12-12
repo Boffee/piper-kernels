@@ -2080,3 +2080,59 @@ def test_patch_contract_rejects_dataclasses_and_preserves_inherits_default_overr
             whole_prepare,
             dest_override=qkv_dest,
         )
+
+
+def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify GEMV spill probes launch dp4a directly and multi_gemm disables GEMV interception."""
+    sm80 = AcceleratorTarget("cuda", "sm80")
+    cpu = torch.device("cpu")
+
+    # 1. GEMV spill probes must launch int8_dp4a_gemv_kernel even for max_rows=1 candidates.
+    gemv_launches: list[object] = []
+
+    def _fake_triton_spills(kernel: object, probes: Any, **_kwargs: Any) -> int:
+        assert kernel is nv_int8_stages.nv_kernels.int8_dp4a_gemv_kernel
+        for probe in probes:
+            probe()
+        return 0
+
+    monkeypatch.setattr(nv_int8_stages, "triton_spills", _fake_triton_spills)
+    monkeypatch.setattr(nv_int8_stages.nv_launch, "launch_dp4a_gemv", gemv_launches.append)
+
+    gemv_harness = nv_int8_stages._prepare_nv_gemv(cpu, sm80)
+    assert gemv_harness.spills is not None
+    disabled_cfg = nv_int8_stages.nv_tuning.NvidiaGemvTuning(
+        max_rows=0, min_out_features=2048, min_weight_bytes=8 * 1024 * 1024
+    )
+    assert gemv_harness.spills("gemv", disabled_cfg) == 0
+    assert gemv_launches == []
+
+    strict_cfg = nv_int8_stages.nv_tuning.NvidiaGemvTuning(
+        max_rows=1, min_out_features=4096, min_weight_bytes=16 * 1024 * 1024
+    )
+    assert gemv_harness.spills("gemv", strict_cfg) == 0
+    assert len(gemv_launches) == 2
+
+    # 2. multi_gemm benchmark runners must disable dp4a multi-GEMV interception on non-TMA GPUs.
+    multi_launches: list[int] = []
+
+    def _forbid_dp4a_multi(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("dp4a multi-GEMV must not intercept multi_gemm benchmark runners")
+
+    def _record_multi(operands: Any, _plan: Any) -> bool:
+        multi_launches.append(int(operands.input_qdata.shape[0]))
+        return True
+
+    monkeypatch.setattr(nv_int8_stages.nv_launch, "dp4a_operands_aligned", lambda *_args: True)
+    monkeypatch.setattr(nv_int8_stages.nv_launch, "launch_dp4a_multi_gemv", _forbid_dp4a_multi)
+    monkeypatch.setattr(nv_int8_stages.nv_backend, "try_launch_int8_multi", _record_multi)
+
+    multi_harness = nv_int8_stages._prepare_nv_multi_gemm(cpu, sm80)
+    prod = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm80"]
+    runners = multi_harness.runners("multi_gemm")
+    assert not callable(runners)
+    for runner in runners:
+        runner(prod.multi_gemm)
+    assert multi_launches == [4, 8, 16, 4, 16]

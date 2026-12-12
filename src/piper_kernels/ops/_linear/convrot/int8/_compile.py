@@ -14,12 +14,12 @@ from piper_kernels._triton.primitives import (
 )
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .dispatch import (
+from .contracts import (
     MAX_INT8_MULTI_GEMM_ROWS,
     MAX_INT8_MULTI_GEMV_ROWS,
     MAX_INT8_MULTI_PROJS,
-    select_linear_backend_for_target,
 )
+from .dispatch import select_linear_backend_for_target
 from .kernels import int8_multi_gemm_kernel, int8_multi_gemv_kernel
 
 
@@ -43,7 +43,11 @@ def compile_int8_multi_kernel(
     bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
     accel = AcceleratorTarget.from_compiler_target(target)
     backend = select_linear_backend_for_target(accel)
-    plan = None if backend is None else backend.vendor.multi_gemm_plan(accel)
+    plan = (
+        None
+        if backend is None
+        else backend.vendor.multi_gemm_plan(accel, in_features=2048, output_tiles=64)
+    )
     if backend is None or plan is None:
         raise ValueError(f"Unsupported ConvRot INT8 multi-projection target: {accel}")
     block_m = plan.block_m
@@ -79,10 +83,9 @@ def compile_int8_multi_kernel(
             "bias_mask": bias_mask,
             "explicit_bias_fma": explicit_bias_fma,
         }
-        opts: dict[str, object] = {
-            "num_warps": 2 if rows == 1 else 1,
-            **backend.vendor.multi_compiler_options(accel, is_gemm=False),
-        }
+        opts: dict[str, object] = {"num_warps": 2 if rows == 1 else 1}
+        if plan.gemv_llvm_fn_attrs:
+            opts["llvm_fn_attrs"] = plan.gemv_llvm_fn_attrs
         return compile_fn(ASTSource(int8_multi_gemv_kernel, sig, consts, attrs), target, opts)
 
     sig.update({"m": "i32", "k": "i32"})
@@ -100,13 +103,14 @@ def compile_int8_multi_kernel(
         "aligned_nk": aligned_nk,
         "bias_mask": bias_mask,
         "explicit_bias_fma": explicit_bias_fma,
-        "accumulator_seed": backend.vendor.gemm_accumulator_seed(accel, 2048, 64),
+        "accumulator_seed": plan.accumulator_seed,
     }
     opts = {
         "num_warps": num_warps,
         "num_stages": num_stages,
-        **backend.vendor.multi_compiler_options(accel, is_gemm=True),
     }
+    if plan.gemm_llvm_fn_attrs:
+        opts["llvm_fn_attrs"] = plan.gemm_llvm_fn_attrs
     return compile_fn(ASTSource(int8_multi_gemm_kernel, sig, consts, attrs), target, opts)
 
 

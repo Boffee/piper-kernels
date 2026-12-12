@@ -32,6 +32,38 @@ _PREVALIDATED_INT8_MULTI: PrevalidationSlot[bool] = PrevalidationSlot(
 )
 
 
+def _require_backend_if_real_or_compiling(
+    tensor: torch.Tensor,
+    non_null: Sequence[torch.Tensor],
+) -> None:
+    if tensor.device.type == "cuda" and (
+        torch.compiler.is_compiling() or not is_fake_or_compiling(non_null)
+    ):
+        dispatch.require_linear_backend(tensor)
+
+
+def _empty_prepared_outputs(
+    input: torch.Tensor,  # noqa: A002
+    act: ActivationSpec,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    input_width = input.shape[-1] // input_activation_width(act.activation_fn)
+    return (
+        input.new_empty((*input.shape[:-1], input_width), dtype=torch.int8),
+        input.new_empty(input.shape[:-1], dtype=torch.float32),
+    )
+
+
+def _empty_multi_outputs(
+    input_qdata: torch.Tensor,
+    weight_qdata: Sequence[torch.Tensor],
+    logical_dtype: torch.dtype,
+) -> list[torch.Tensor]:
+    leading = input_qdata.shape[:-1]
+    return [
+        input_qdata.new_empty((*leading, wq.shape[0]), dtype=logical_dtype) for wq in weight_qdata
+    ]
+
+
 @torch.library.custom_op("piper_kernels::convrot_int8_linear", mutates_args=())
 def convrot_int8_linear(  # noqa: PLR0913, PLR0917
     input: torch.Tensor,  # noqa: A002
@@ -148,11 +180,7 @@ def prepare_input(
         symbolic=is_fake_or_compiling(non_null),
     )
     if input.device.type == "meta":
-        input_width = input.shape[-1] // input_activation_width(act.activation_fn)
-        return (
-            input.new_empty((*input.shape[:-1], input_width), dtype=torch.int8),
-            input.new_empty(input.shape[:-1], dtype=torch.float32),
-        )
+        return _empty_prepared_outputs(input, act)
     return dispatch.require_linear_backend(input).prepare_input(
         input,
         group_size,
@@ -190,11 +218,7 @@ def _prepare_input_fake(
         up_bias=up_bias,
         symbolic=True,
     )
-    input_width = input.shape[-1] // input_activation_width(act.activation_fn)
-    return (
-        input.new_empty((*input.shape[:-1], input_width), dtype=torch.int8),
-        input.new_empty(input.shape[:-1], dtype=torch.float32),
-    )
+    return _empty_prepared_outputs(input, act)
 
 
 @torch.library.custom_op("piper_kernels::convrot_int8_linear_prepared", mutates_args=())
@@ -281,12 +305,8 @@ def linear_projections(
             logical_dtype,
             symbolic=is_fake_or_compiling(non_null),
         )
-    leading = input_qdata.shape[:-1]
     if input_qdata.device.type == "meta":
-        return [
-            input_qdata.new_empty((*leading, wq.shape[0]), dtype=logical_dtype)
-            for wq in weight_qdata
-        ]
+        return _empty_multi_outputs(input_qdata, weight_qdata, logical_dtype)
     return dispatch.require_linear_backend(input_qdata).linear_prepared_multi(
         input_qdata,
         input_scale,
@@ -315,10 +335,7 @@ def _linear_projections_fake(
         logical_dtype,
         symbolic=True,
     )
-    leading = input_qdata.shape[:-1]
-    return [
-        input_qdata.new_empty((*leading, wq.shape[0]), dtype=logical_dtype) for wq in weight_qdata
-    ]
+    return _empty_multi_outputs(input_qdata, weight_qdata, logical_dtype)
 
 
 def run_prepared_linear(
@@ -335,10 +352,7 @@ def run_prepared_linear(
         for t in (input_qdata, input_scale, weight_qdata, weight_scale, canonical_bias)
         if t is not None
     )
-    if input_qdata.device.type == "cuda" and (
-        torch.compiler.is_compiling() or not is_fake_or_compiling(non_null)
-    ):
-        dispatch.require_linear_backend(input_qdata)
+    _require_backend_if_real_or_compiling(input_qdata, non_null)
     with _PREVALIDATED_INT8_PREPARED.bind(non_null, True):
         return linear_prepared(
             input_qdata,
@@ -366,10 +380,7 @@ def run_linear_projections(
         *weight_scales,
         *(b for b in biases if b is not None),
     )
-    if input_qdata.device.type == "cuda" and (
-        torch.compiler.is_compiling() or not is_fake_or_compiling(non_null)
-    ):
-        dispatch.require_linear_backend(input_qdata)
+    _require_backend_if_real_or_compiling(input_qdata, non_null)
     with _PREVALIDATED_INT8_MULTI.bind(non_null, True):
         return linear_projections(
             input_qdata,
@@ -426,8 +437,7 @@ def linear(  # noqa: PLR0913
             f"ConvRot INT8 linear requires a supported CUDA or ROCm GPU, got {input.device}"
         )
     non_null = tuple(t for t in (input, qdata, scale, bias, input_scale) if t is not None)
-    if torch.compiler.is_compiling() or not is_fake_or_compiling(non_null):
-        dispatch.require_linear_backend(input)
+    _require_backend_if_real_or_compiling(input, non_null)
     with _PREVALIDATED_INT8_LINEAR.bind(non_null, act):
         return convrot_int8_linear(
             input,

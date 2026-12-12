@@ -55,26 +55,25 @@ class AmdSharedLaunch:
     per_tile_tail: bool | None = None
 
 
-def gemm_compiler_options() -> dict[str, object]:
-    """Return RDNA4 scheduling and LDS-only barrier attributes."""
+def gemv_llvm_fn_attrs() -> tuple[tuple[str, str], ...]:
+    """Return RDNA4 LDS-only barrier attributes for multi-projection GEMV."""
     fence_attrs = amd_compiler_workarounds.lds_only_fence_options(True).get("llvm_fn_attrs", ())
     assert isinstance(fence_attrs, tuple)
-    return {
-        "llvm_fn_attrs": (
-            ("amdgpu-sched-strategy", "iterative-ilp"),
-            # Barriers here only guard LDS tile reuse, so prefetches need not drain.
-            *fence_attrs,
-        )
-    }
+    return fence_attrs
 
 
-def multi_compiler_options(*, is_gemm: bool) -> dict[str, object]:
-    """Return RDNA4 compiler options for multi-projection GEMV or small-batch GEMM."""
+def gemm_llvm_fn_attrs() -> tuple[tuple[str, str], ...]:
+    """Return RDNA4 scheduling and LDS-only barrier attributes for GEMM."""
     return (
-        gemm_compiler_options()
-        if is_gemm
-        else amd_compiler_workarounds.lds_only_fence_options(True)
+        ("amdgpu-sched-strategy", "iterative-ilp"),
+        # Barriers here only guard LDS tile reuse, so prefetches need not drain.
+        *gemv_llvm_fn_attrs(),
     )
+
+
+def gemm_compiler_options() -> dict[str, object]:
+    """Return RDNA4 scheduling and LDS-only barrier compiler options."""
+    return {"llvm_fn_attrs": gemm_llvm_fn_attrs()}
 
 
 def launch_paired_gemm(operands: GemmOperands | SwigluOperands, spec: AmdPairedLaunch) -> None:
@@ -179,8 +178,9 @@ __all__ = [
     "AmdResidualLaunch",
     "AmdSharedLaunch",
     "gemm_compiler_options",
+    "gemm_llvm_fn_attrs",
+    "gemv_llvm_fn_attrs",
     "launch_paired_gemm",
     "launch_residual_gemm",
     "launch_shared_gemm",
-    "multi_compiler_options",
 ]

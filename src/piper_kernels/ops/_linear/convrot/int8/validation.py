@@ -246,18 +246,13 @@ def validate_prepare_input_op(
     return act
 
 
-def validate_linear_prepared_op(
+def _validate_prepared_activation_and_dtype(
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None,
     logical_dtype: torch.dtype,
     *,
     symbolic: bool,
 ) -> None:
-    """Validate ``piper_kernels::convrot_int8_linear_prepared`` custom-op arguments."""
-    reject_autograd(input_scale, weight_scale, bias, operator="ConvRot linear")
     if input_qdata.ndim == 0 or input_qdata.dtype is not torch.int8:
         raise ValueError(
             "Prepared ConvRot INT8 input must be at least 1-D int8, "
@@ -277,6 +272,21 @@ def validate_linear_prepared_op(
             "Prepared ConvRot INT8 linear requires float16, bfloat16, or float32 "
             f"logical_dtype, got {logical_dtype}"
         )
+    if not symbolic and tuple(input_scale.shape) != tuple(input_qdata.shape[:-1]):
+        raise ValueError(
+            f"Prepared ConvRot INT8 input_scale must have shape {tuple(input_qdata.shape[:-1])}, "
+            f"got {tuple(input_scale.shape)}"
+        )
+
+
+def _validate_prepared_projection(
+    input_qdata: torch.Tensor,
+    weight_qdata: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    symbolic: bool,
+) -> None:
     _validate_weight_scale_static(
         weight_qdata, weight_scale, device=input_qdata.device, symbolic=symbolic
     )
@@ -285,17 +295,29 @@ def validate_linear_prepared_op(
         device=input_qdata.device,
         out_features=None if symbolic else weight_qdata.shape[0],
     )
-    if not symbolic:
-        if tuple(input_scale.shape) != tuple(input_qdata.shape[:-1]):
-            raise ValueError(
-                f"Prepared ConvRot INT8 input_scale must have shape {tuple(input_qdata.shape[:-1])}"
-                f", got {tuple(input_scale.shape)}"
-            )
-        if input_qdata.shape[-1] != weight_qdata.shape[1]:
-            raise ValueError(
-                f"Prepared ConvRot INT8 input has {input_qdata.shape[-1]} features, "
-                f"expected {weight_qdata.shape[1]}"
-            )
+    if not symbolic and input_qdata.shape[-1] != weight_qdata.shape[1]:
+        raise ValueError(
+            f"Prepared ConvRot INT8 input has {input_qdata.shape[-1]} features, "
+            f"expected {weight_qdata.shape[1]}"
+        )
+
+
+def validate_linear_prepared_op(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight_qdata: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    logical_dtype: torch.dtype,
+    *,
+    symbolic: bool,
+) -> None:
+    """Validate ``piper_kernels::convrot_int8_linear_prepared`` custom-op arguments."""
+    reject_autograd(input_scale, weight_scale, bias, operator="ConvRot linear")
+    _validate_prepared_activation_and_dtype(
+        input_qdata, input_scale, logical_dtype, symbolic=symbolic
+    )
+    _validate_prepared_projection(input_qdata, weight_qdata, weight_scale, bias, symbolic=symbolic)
 
 
 def validate_multi_args(
@@ -315,38 +337,11 @@ def validate_multi_args(
         raise ValueError(
             "ConvRot INT8 linear_projections requires non-empty matching projection sequences"
         )
-    if input_qdata.ndim == 0 or input_qdata.dtype is not torch.int8:
-        raise ValueError(f"Prepared ConvRot INT8 input must be int8, got {input_qdata.dtype}")
-    if input_qdata.layout is not torch.strided:
-        raise ValueError("Prepared ConvRot INT8 input must use strided layout")
-    if input_scale.dtype is not torch.float32 or input_scale.ndim != input_qdata.ndim - 1:
-        raise ValueError(
-            f"Prepared ConvRot INT8 input_scale must be float32, got {input_scale.dtype}"
-        )
-    if input_scale.layout is not torch.strided or input_scale.device != input_qdata.device:
-        raise ValueError("Prepared ConvRot INT8 input_scale must be strided on the input device")
-    if logical_dtype not in _SUPPORTED_FLOAT_DTYPES:
-        raise ValueError(
-            "Prepared ConvRot INT8 linear requires float16, bfloat16, or float32 "
-            f"logical_dtype, got {logical_dtype}"
-        )
-    if not symbolic and tuple(input_scale.shape) != tuple(input_qdata.shape[:-1]):
-        raise ValueError(
-            f"Prepared ConvRot INT8 input_scale must have shape {tuple(input_qdata.shape[:-1])}, "
-            f"got {tuple(input_scale.shape)}"
-        )
+    _validate_prepared_activation_and_dtype(
+        input_qdata, input_scale, logical_dtype, symbolic=symbolic
+    )
     for wq, ws, bias in zip(weight_qdata, weight_scales, biases, strict=True):
-        _validate_weight_scale_static(wq, ws, device=input_qdata.device, symbolic=symbolic)
-        _validate_bias_static(
-            bias,
-            device=input_qdata.device,
-            out_features=None if symbolic else wq.shape[0],
-        )
-        if not symbolic and input_qdata.shape[-1] != wq.shape[1]:
-            raise ValueError(
-                f"Prepared ConvRot INT8 input has {input_qdata.shape[-1]} features, "
-                f"expected {wq.shape[1]}"
-            )
+        _validate_prepared_projection(input_qdata, wq, ws, bias, symbolic=symbolic)
 
 
 def validate_linear_dispatch_args(

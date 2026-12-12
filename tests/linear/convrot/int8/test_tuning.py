@@ -13,7 +13,7 @@ from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
 _SM120 = AcceleratorTarget("cuda", "sm120")
-_SM8X_ARCHITECTURES = ["sm80", "sm86", "sm89"]
+_NON_TMA_CUDA_ARCHITECTURES = ["sm80", "sm86", "sm89"]
 _PREPARATION_FIELDS = (
     "fuse_rotation_quantization",
     "fused_num_warps",
@@ -201,8 +201,8 @@ def test_gemm_selection_is_independent_of_preparation_width(architecture, rows, 
     assert {plan.fuse_rotation_quantization for plan in plans} == {True, False}
 
 
-@pytest.mark.parametrize("architecture", _SM8X_ARCHITECTURES)
-def test_sm8x_regimes_never_use_tma_and_preserve_preparation(architecture):
+@pytest.mark.parametrize("architecture", _NON_TMA_CUDA_ARCHITECTURES)
+def test_non_tma_cuda_regimes_never_use_tma_and_preserve_preparation(architecture):
     target = AcceleratorTarget("cuda", architecture)
     sm120_prep = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=5376)
 
@@ -238,7 +238,7 @@ def test_sm8x_regimes_never_use_tma_and_preserve_preparation(architecture):
     assert small.gemm_block_m < medium_wide.gemm_block_m <= large_wide.gemm_block_m
 
 
-def test_all_sm8x_architectures_share_the_same_schedule():
+def test_sm80_and_sm86_share_the_same_schedule():
     shapes = [(None, None), (16, 1024), (256, 2048), (4096, 128), (32768, 16384)]
     for rows, out_features in shapes:
         plans = [
@@ -257,8 +257,8 @@ def test_all_sm8x_architectures_share_the_same_schedule():
 @pytest.mark.parametrize(
     "out_features", [16, 64, 65, 96, 128, 129, 256, 1024, 1025, 3072, 5376, 16384, 65536]
 )
-def test_sm8x_layer_steps_through_at_most_three_tiles_as_rows_grow(out_features):
-    # Each distinct schedule is one compiled GEMM because SM8x launches do not specialize on M.
+def test_non_tma_cuda_layer_steps_through_at_most_three_tiles_as_rows_grow(out_features):
+    # Each distinct schedule is one compiled GEMM because non-TMA CUDA launches do not specialize M.
     target = AcceleratorTarget("cuda", "sm89")
     rows = [*range(1, 9000), *(2**power + d for power in range(14, 21) for d in (-1, 0, 1))]
     schedules = [
@@ -272,9 +272,9 @@ def test_sm8x_layer_steps_through_at_most_three_tiles_as_rows_grow(out_features)
     assert len(set(schedules)) <= 3
 
 
-@pytest.mark.parametrize("architecture", _SM8X_ARCHITECTURES)
+@pytest.mark.parametrize("architecture", _NON_TMA_CUDA_ARCHITECTURES)
 @pytest.mark.parametrize("in_features", [16, 512, 1_024, 2_048, 5_376, 14_336, 28_672, 49_408])
-def test_sm8x_preparation_depends_only_on_in_features(architecture, in_features):
+def test_non_tma_cuda_preparation_depends_only_on_in_features(architecture, in_features):
     target = AcceleratorTarget("cuda", architecture)
     sm120 = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=in_features)
     plans = [
@@ -318,8 +318,8 @@ def test_one_warp_preparation_is_an_explicit_nvidia_option(architecture):
         {"gemm_num_stages": 2},
     ],
 )
-def test_sm8x_plan_rejects_unsupported_kernel_tiles(changes):
-    # The shape-free SM8x plan uses the Gluon async-copy kernel with fixed tile contracts.
+def test_non_tma_cuda_plan_rejects_unsupported_kernel_tiles(changes):
+    # The shape-free non-TMA CUDA plan uses the Gluon async-copy kernel with fixed tile contracts.
     plan = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm89"), in_features=512
     )
@@ -329,7 +329,7 @@ def test_sm8x_plan_rejects_unsupported_kernel_tiles(changes):
 
 
 @pytest.mark.parametrize("group_m", [-1, 1, 4, 32, True, False, 8.0, 16.0])
-def test_sm8x_plan_rejects_invalid_group_m(group_m):
+def test_non_tma_cuda_plan_rejects_invalid_group_m(group_m):
     plan = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm89"), in_features=512
     )
@@ -468,7 +468,9 @@ def test_gluon_reports_effective_behavior_and_preserves_triton_options(
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("architecture", [*_SM8X_ARCHITECTURES, "sm87", "sm90", "sm120", "sm121"])
+@pytest.mark.parametrize(
+    "architecture", [*_NON_TMA_CUDA_ARCHITECTURES, "sm87", "sm90", "sm120", "sm121"]
+)
 @pytest.mark.parametrize("kernel", ["triton", "gluon_async_copy", "gluon_tma"])
 def test_supports_nvidia_epilogues_cover_16bit_schedules(dtype, architecture, kernel) -> None:
     base = nvidia_backend.BACKEND.baseline_execution_plan(in_features=512)
@@ -485,21 +487,21 @@ def test_supports_nvidia_epilogues_cover_16bit_schedules(dtype, architecture, ke
     else:
         plan = base
     is_16bit = dtype in (torch.float16, torch.bfloat16)
-    is_sm12x = architecture in ("sm120", "sm121")
-    is_sm8x = architecture in ("sm80", "sm86", "sm89")
+    has_tma = architecture in ("sm120", "sm121")
+    is_non_tma_cuda = architecture in ("sm80", "sm86", "sm89")
     target = AcceleratorTarget("cuda", architecture)
     assert nvidia_backend.BACKEND.supports_residual_epilogue(target, plan, dtype) is (
         is_16bit
         and (
-            (is_sm12x and kernel in ("triton", "gluon_tma"))
-            or (is_sm8x and kernel == "gluon_async_copy")
+            (has_tma and kernel in ("triton", "gluon_tma"))
+            or (is_non_tma_cuda and kernel == "gluon_async_copy")
         )
     )
     assert nvidia_backend.BACKEND.supports_swiglu_epilogue(target, plan, dtype) is (
         is_16bit
         and (
-            (is_sm12x and kernel in ("gluon_tma", "gluon_async_copy"))
-            or (is_sm8x and kernel == "gluon_async_copy")
+            (has_tma and kernel in ("gluon_tma", "gluon_async_copy"))
+            or (is_non_tma_cuda and kernel == "gluon_async_copy")
         )
     )
 
@@ -629,7 +631,7 @@ def test_amd_validate_tuning_rejects_short_batch_and_fast_path_violations(
 
 
 def test_allow_dp4a_gemv_decoupled_from_entry_gemm_tile() -> None:
-    """Verify SM8x dp4a GEMV eligibility tracks entry-regime plans regardless of GEMM tile shape."""
+    """Verify dp4a GEMV eligibility tracks entry-regime plans regardless of GEMM tile shape."""
     sm89 = AcceleratorTarget("cuda", "sm89")
     sm89_arch = nvidia_tuning.ARCH_TUNINGS["sm89"]
     custom_entry = nvidia_tuning.NvidiaGemmConfig(

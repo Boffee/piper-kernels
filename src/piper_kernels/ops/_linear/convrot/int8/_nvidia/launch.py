@@ -415,7 +415,7 @@ def launch_gluon_tma_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunc
 
 
 def launch_dp4a_gemv(operands: GemmOperands) -> None:
-    """Launch SM8x zero-SMEM Gluon ``dp4a`` GEMV for ``M = 1..4``."""
+    """Launch NVIDIA zero-SMEM Gluon ``dp4a`` GEMV for ``M = 1..4``."""
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
     k_u32 = k // 4
@@ -445,7 +445,7 @@ def launch_dp4a_gemv(operands: GemmOperands) -> None:
 
 
 def launch_dp4a_multi_gemv(operands: MultiGemmOperands) -> None:
-    """Launch SM8x zero-SMEM Gluon ``dp4a`` multi-projection GEMV for ``M = 1..4``."""
+    """Launch NVIDIA zero-SMEM Gluon ``dp4a`` multi-projection GEMV for ``M = 1..4``."""
     m, k = operands.input_qdata.shape
     k_u32 = k // 4
     total_tiles = sum(triton.cdiv(n, GEMV_WARPS_N) for n in operands.ns[: operands.num_projs])

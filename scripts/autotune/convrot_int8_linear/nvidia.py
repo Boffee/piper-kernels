@@ -13,6 +13,7 @@ from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import kernels as shared_kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nv_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import kernels as nv_kernels
+from piper_kernels.ops._linear.convrot.int8._nvidia import launch as nv_launch
 from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nv_tuning
 
 from ..engine import (
@@ -50,7 +51,7 @@ _NVIDIA_GEMM_SHAPES: tuple[tuple[int, int | None], ...] = tuple(
 
 
 def _nvidia_gemm_workloads(
-    out_tier: int | None, *, is_sm8x: bool = False
+    out_tier: int | None, *, non_tma: bool = False
 ) -> tuple[tuple[int, int], ...]:
     """Return representative ``(out_features, in_features)`` pairs for one output-width tier."""
     if out_tier is None:
@@ -59,7 +60,7 @@ def _nvidia_gemm_workloads(
         return ((4096, 4096), (4096, 12288))
     if out_tier == 1024:
         return ((1024, 4096), (1024, 8192))
-    if is_sm8x and out_tier == 64:
+    if non_tma and out_tier == 64:
         return ((64, 4096), (128, 8192))
     return ((out_tier, 4096), (out_tier, 8192))
 
@@ -157,14 +158,14 @@ def build_nvidia_gemm_rules(
         rows, out_tier = res.shape
         raw_by_tier.setdefault(out_tier, []).append((rows, res.winner))
 
-    is_sm8x = bool(report.results) and all(
+    non_tma = bool(report.results) and all(
         not r.winner.specialize_m and r.winner.kernel != "gluon_tma" for r in report.results
     )
     by_tier = {
         out_tier: collapse_runs(
             _smooth_nvidia_tier(
                 sorted(entries, key=lambda item: item[0]),
-                cap_distinct_configs=is_sm8x,
+                cap_distinct_configs=non_tma,
             )
         )
         for out_tier, entries in raw_by_tier.items()
@@ -172,7 +173,7 @@ def build_nvidia_gemm_rules(
 
     rules: list[nv_tuning.NvidiaGemmRule] = []
     for tier in prune_identical_tiers(by_tier):
-        rule_out_features = 128 if (is_sm8x and tier == 64) else tier
+        rule_out_features = 128 if (non_tma and tier == 64) else tier
         for max_rows, cfg in by_tier[tier]:
             rules.append(
                 nv_tuning.NvidiaGemmRule(
@@ -217,7 +218,7 @@ def _prepare_nv_gemm(
 
     @cache
     def make_be(cfg: nv_tuning.NvidiaGemmConfig) -> nv_backend.NvidiaBackend:
-        # Disable SM8x dp4a GEMV interception so GEMM sweeps measure pure GEMM configs.
+        # Disable dp4a GEMV interception so GEMM sweeps measure pure GEMM configs.
         return nv_backend.make_backend(
             replace(
                 prod,
@@ -232,7 +233,7 @@ def _prepare_nv_gemm(
         make_backend_for_cfg=make_be,
         spill_probe_groups=_nvidia_spill_groups,
         workloads_for_shape=lambda s: [
-            (s[0], n, k) for n, k in _nvidia_gemm_workloads(s[1], is_sm8x=not target.supports_tma)
+            (s[0], n, k) for n, k in _nvidia_gemm_workloads(s[1], non_tma=not target.supports_tma)
         ],
         runner_seed_base=100,
         spill_seed_base=700,
@@ -274,7 +275,7 @@ GEMM = register_stage(
                 },
                 where=(
                     Guard(
-                        "16-row tiles target SM8x or narrow N<=64 routers",
+                        "16-row tiles target non-TMA CUDA targets or narrow N<=64 routers",
                         lambda t, s, c: c.block_m != 16 or (not t.supports_tma) or s[1] == 64,
                     ),
                     Guard(
@@ -282,7 +283,7 @@ GEMM = register_stage(
                         lambda _t, _s, c: c.group_m == 0 or c.block_m >= 128,
                     ),
                     Guard(
-                        "SM8x unbounded-M catch-all rules use L2 tile swizzling (group_m > 0)",
+                        "non-TMA unbounded-M catch-all rules use L2 tile swizzling (group_m > 0)",
                         lambda t, s, c: t.supports_tma or s[0] != 8192 or c.group_m > 0,
                     ),
                 ),
@@ -305,7 +306,7 @@ GEMM = register_stage(
                 },
                 where=(
                     Guard(
-                        "SM8x unbounded-M catch-all rules use L2 tile swizzling (group_m > 0)",
+                        "non-TMA unbounded-M catch-all rules use L2 tile swizzling (group_m > 0)",
                         lambda t, s, c: t.supports_tma or s[0] != 8192 or c.group_m > 0,
                     ),
                 ),
@@ -349,7 +350,7 @@ GEMM = register_stage(
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA SM8x dp4a Decode GEMV Thresholds (writable -> gemv)
+# NVIDIA Non-TMA dp4a Decode GEMV Thresholds (writable -> gemv)
 # ---------------------------------------------------------------------------
 
 _NVIDIA_GEMV_WORKLOADS: tuple[tuple[int, int, int], ...] = (
@@ -372,22 +373,13 @@ def _prepare_nv_gemv(
     def make_be(cfg: nv_tuning.NvidiaGemvTuning) -> int8_dispatch.LinearBackend:
         return int8_dispatch.LinearBackend(nv_backend.make_backend(replace(prod, gemv=cfg)))
 
-    spill_fix = make_prepared_fixture(dev, rows=4, out_features=4096, in_features=4096, seed=760)
+    spill_fix = make_prepared_fixture(dev, rows=1, out_features=4096, in_features=4096, seed=760)
 
     def spills(_shape: str, cfg: nv_tuning.NvidiaGemvTuning) -> int:
         if cfg.max_rows <= 0:
             return 0
-        be = make_be(cfg)
         probes: list[Callable[[], object]] = [
-            lambda ops=o: be.linear_prepared(
-                ops.input_qdata,
-                ops.input_scale,
-                ops.weight_qdata,
-                ops.weight_scale,
-                ops.bias,
-                spill_fix.dtype,
-                target=target,
-            )
+            lambda ops=o: nv_launch.launch_dp4a_gemv(ops)
             for o in (spill_fix.operands, spill_fix.bias_operands)
         ]
         return triton_spills(nv_kernels.int8_dp4a_gemv_kernel, probes)
@@ -441,7 +433,7 @@ GEMV = register_stage(
             CandidateFamily(
                 nv_tuning.NvidiaGemvTuning,
                 when=Guard(
-                    "dp4a GEMV targets non-TMA SM8x schedules",
+                    "dp4a GEMV targets non-TMA CUDA schedules",
                     lambda t, _s: not t.supports_tma,
                 ),
                 axes={
@@ -475,7 +467,10 @@ def _prepare_nv_multi_gemm(
 
     @cache
     def make_vendor(cfg: nv_tuning.NvidiaMultiGemmTuning) -> nv_backend.NvidiaBackend:
-        return nv_backend.make_backend(replace(prod, multi_gemm=cfg))
+        # Disable dp4a multi-GEMV interception so sweeps always measure int8_multi_gemm_kernel.
+        return nv_backend.make_backend(
+            replace(prod, gemv=replace(prod.gemv, max_rows=0), multi_gemm=cfg)
+        )
 
     return build_multi_gemm_harness(dev, target, make_backend_for_cfg=make_vendor, seed_base=800)
 

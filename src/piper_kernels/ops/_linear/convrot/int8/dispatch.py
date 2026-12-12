@@ -13,7 +13,6 @@ from functools import cache
 from typing import Protocol
 
 import torch
-import triton
 
 from piper_kernels._input_activations import (
     ActivationSpec,
@@ -23,16 +22,16 @@ from piper_kernels._input_activations import (
 )
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual.triton import apply_residual_add
-from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops._linear._dispatch import group_multi_projection_chunks
 from piper_kernels.weights._convrot import triton as _convrot_triton
 from piper_kernels.weights._convrot.int8 import triton as _convrot_int8_triton
 
-from . import kernels
 from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
 from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
 from .contracts import (
+    MAX_INT8_MULTI_GEMM_ROWS,
+    MAX_INT8_MULTI_PROJS,
     GemmOperands,
     Int8LinearBackend,
     LinearExecutionPlan,
@@ -40,10 +39,6 @@ from .contracts import (
     ResidualOperands,
     SwigluOperands,
 )
-
-MAX_INT8_MULTI_PROJS = 4
-MAX_INT8_MULTI_GEMV_ROWS = 2
-MAX_INT8_MULTI_GEMM_ROWS = 16
 
 
 def _validate_and_pack_chunk(
@@ -171,6 +166,35 @@ def _streaming_preparation_min_rows(target: AcceleratorTarget, num_sms: int) -> 
     return (4 if target.is_amd_hip else 2) * num_sms
 
 
+def _resolve_activation_spec(
+    activation: ActivationSpec | None,
+    activation_fn: str | None,
+    *,
+    up_first: bool,
+    gate_bound: float | None,
+    up_bound: float | None,
+    gate_alpha: float | None,
+    up_bias: float | None,
+) -> ActivationSpec:
+    if activation is not None:
+        return activation
+    return validate_activation_spec(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
+
+
+def _fill_zero_width_scales(row_scales: torch.Tensor, input_scale: torch.Tensor | None) -> None:
+    if input_scale is None:
+        row_scales.fill_(1e-30)
+    else:
+        row_scales.copy_(input_scale)
+
+
 def _prepare_input_buffers(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     in_features: int,
@@ -290,19 +314,21 @@ class LinearBackend:
         in_features: int,
         group_size: int,
         *,
-        activation_fn: str | None,
+        activation_fn: str | None = None,
         input_scale: torch.Tensor | None = None,
         up_first: bool = False,
         gate_bound: float | None = None,
         up_bound: float | None = None,
         gate_alpha: float | None = None,
         up_bias: float | None = None,
+        activation: ActivationSpec | None = None,
         execution_plan: LinearExecutionPlan,
         target: AcceleratorTarget,
         out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Rotate and quantize an input, optionally into caller-owned storage."""
-        spec = validate_activation_spec(
+        spec = _resolve_activation_spec(
+            activation,
             activation_fn,
             up_first=up_first,
             gate_bound=gate_bound,
@@ -314,10 +340,7 @@ class LinearBackend:
         if input_2d.shape[0] == 0:
             return result
         if in_features == 0:
-            if input_scale is None:
-                row_scales.fill_(1e-30)
-            else:
-                row_scales.copy_(input_scale)
+            _fill_zero_width_scales(row_scales, input_scale)
             return result
         if execution_plan.fuse_rotation_quantization:
             self._prep_kernels.fused_rotate_quantize_input(
@@ -434,26 +457,28 @@ class LinearBackend:
         )
         return result
 
-    def run_linear(  # noqa: PLR0913
+    def linear(  # noqa: PLR0913
         self,
         input: torch.Tensor,  # noqa: A002
         weight_qdata: torch.Tensor,
         weight_scale: torch.Tensor,
         bias: torch.Tensor | None,
         group_size: int,
-        *,
         activation_fn: str | None = None,
         input_scale: torch.Tensor | None = None,
+        *,
         up_first: bool = False,
         gate_bound: float | None = None,
         up_bound: float | None = None,
         gate_alpha: float | None = None,
         up_bias: float | None = None,
+        activation: ActivationSpec | None = None,
         execution_plan: LinearExecutionPlan | None = None,
         target: AcceleratorTarget | None = None,
     ) -> torch.Tensor:
-        """Run ConvRot input preparation and INT8 GEMM under one target and plan."""
-        spec = validate_activation_spec(
+        """Run ConvRot input rotation, quantization, and INT8 GEMM."""
+        spec = _resolve_activation_spec(
+            activation,
             activation_fn,
             up_first=up_first,
             gate_bound=gate_bound,
@@ -485,13 +510,8 @@ class LinearBackend:
             input,
             k,
             group_size,
-            activation_fn=spec.activation_fn,
             input_scale=input_scale,
-            up_first=spec.up_first,
-            gate_bound=spec.gate_bound,
-            up_bound=spec.up_bound,
-            gate_alpha=spec.gate_alpha,
-            up_bias=spec.up_bias,
+            activation=spec,
             execution_plan=plan,
             target=target,
         )
@@ -506,38 +526,6 @@ class LinearBackend:
             target=target,
         )
 
-    def linear(  # noqa: PLR0913
-        self,
-        input: torch.Tensor,  # noqa: A002
-        weight_qdata: torch.Tensor,
-        weight_scale: torch.Tensor,
-        bias: torch.Tensor | None,
-        group_size: int,
-        activation_fn: str | None = None,
-        input_scale: torch.Tensor | None = None,
-        *,
-        up_first: bool = False,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-    ) -> torch.Tensor:
-        """Run ConvRot input rotation, quantization, and INT8 GEMM."""
-        return self.run_linear(
-            input,
-            weight_qdata,
-            weight_scale,
-            bias,
-            group_size,
-            activation_fn=activation_fn,
-            input_scale=input_scale,
-            up_first=up_first,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
-        )
-
     def prepare_input(  # noqa: PLR0913
         self,
         input: torch.Tensor,  # noqa: A002 - match linear terminology
@@ -550,11 +538,13 @@ class LinearBackend:
         up_bound: float | None = None,
         gate_alpha: float | None = None,
         up_bias: float | None = None,
+        activation: ActivationSpec | None = None,
         out: tuple[torch.Tensor, torch.Tensor] | None = None,
         target: AcceleratorTarget | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply an optional activation, then rotate and quantize a linear input."""
-        spec = validate_activation_spec(
+        spec = _resolve_activation_spec(
+            activation,
             activation_fn,
             up_first=up_first,
             gate_bound=gate_bound,
@@ -566,10 +556,7 @@ class LinearBackend:
         if in_features == 0:
             result, input_2d, _input_qdata, row_scales = _prepare_input_buffers(input, 0, out)
             if input_2d.shape[0] > 0:
-                if input_scale is None:
-                    row_scales.fill_(1e-30)
-                else:
-                    row_scales.copy_(input_scale)
+                _fill_zero_width_scales(row_scales, input_scale)
             return result
         target = AcceleratorTarget.from_device(input.device) if target is None else target
         plan = self.vendor.select_execution_plan(target, in_features=in_features)
@@ -577,13 +564,8 @@ class LinearBackend:
             input,
             in_features,
             group_size,
-            activation_fn=spec.activation_fn,
             input_scale=input_scale,
-            up_first=spec.up_first,
-            gate_bound=spec.gate_bound,
-            up_bound=spec.up_bound,
-            gate_alpha=spec.gate_alpha,
-            up_bias=spec.up_bias,
+            activation=spec,
             execution_plan=plan,
             target=target,
             out=out,
@@ -709,87 +691,18 @@ class LinearBackend:
         if validated is None:
             return False
         (p0, p1, p2, p3), ns, bias_mask = validated
-        num_projs = len(weight_qdata)
-        total_n = sum(ns[:num_projs])
-        if self.vendor.try_launch_multi_gemv(
-            target,
-            weight_qdata,
+        return self.vendor.try_launch_prepared_multi(
             MultiGemmOperands(
                 input_qdata=input_qdata,
                 input_scale=input_scale,
                 packed=(p0, p1, p2, p3),
                 ns=ns,
-                num_projs=num_projs,
+                num_projs=len(weight_qdata),
                 bias_mask=bias_mask,
             ),
-        ):
-            return True
-        plan = self.vendor.multi_gemm_plan(target)
-        if plan is None:
-            return False
-        block_m = plan.block_m
-        block_n = plan.block_n
-        block_k = plan.block_k
-        num_warps = plan.num_warps
-        num_stages = plan.num_stages
-        explicit_bias_fma = plan.explicit_bias_fma
-
-        if rows <= MAX_INT8_MULTI_GEMV_ROWS:
-            gemv_bk = min(512, max(64, triton.next_power_of_2(in_features)))
-            gemv_warps = 2 if (rows == 1 and total_n > 2048) else 1
-            opts = self.vendor.multi_compiler_options(target, is_gemm=False)
-            with device_context(input_qdata.device):
-                kernels.int8_multi_gemv_kernel[(total_n,)](
-                    input_qdata,
-                    input_scale,
-                    *p0,
-                    *p1,
-                    *p2,
-                    *p3,
-                    in_features,
-                    num_projs=num_projs,
-                    block_m=rows,
-                    block_k=gemv_bk,
-                    bias_mask=bias_mask,
-                    explicit_bias_fma=explicit_bias_fma,
-                    num_warps=gemv_warps,  # pyright: ignore[reportCallIssue]
-                    **opts,
-                )
-            return True
-
-        if in_features % 16 != 0:
-            return False
-        m_tiles = triton.cdiv(rows, block_m)
-        total_n_tiles = sum(triton.cdiv(n, block_n) for n in ns[:num_projs])
-        aligned_nk = (in_features % block_k == 0) and all(n % block_n == 0 for n in ns[:num_projs])
-        accumulator_seed = self.vendor.gemm_accumulator_seed(
-            target, in_features, m_tiles * total_n_tiles
+            weight_qdata=weight_qdata,
+            target=target,
         )
-        opts = self.vendor.multi_compiler_options(target, is_gemm=True)
-        with device_context(input_qdata.device):
-            kernels.int8_multi_gemm_kernel[(m_tiles, total_n_tiles)](
-                input_qdata,
-                input_scale,
-                *p0,
-                *p1,
-                *p2,
-                *p3,
-                rows,
-                in_features,
-                num_projs=num_projs,
-                block_m=block_m,
-                block_n=block_n,
-                block_k=block_k,
-                aligned_m=(rows % block_m == 0),
-                aligned_nk=aligned_nk,
-                bias_mask=bias_mask,
-                explicit_bias_fma=explicit_bias_fma,
-                accumulator_seed=accumulator_seed,
-                num_stages=num_stages,  # pyright: ignore[reportCallIssue]
-                num_warps=num_warps,  # pyright: ignore[reportCallIssue]
-                **opts,
-            )
-        return True
 
     def supports_prepared_swiglu(
         self,

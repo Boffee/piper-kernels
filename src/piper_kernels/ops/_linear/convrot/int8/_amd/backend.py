@@ -11,6 +11,7 @@ from piper_kernels.weights._convrot.int8._packing import (
     fused_preparation_warps,
 )
 
+from .._launch import try_launch_int8_multi
 from ..contracts import (
     GemmOperands,
     LinearExecutionPlan,
@@ -377,17 +378,32 @@ class AmdBackend:
         )
         return True
 
-    def try_launch_multi_gemv(
+    def try_launch_prepared_multi(
+        self,
+        operands: MultiGemmOperands,
+        *,
+        weight_qdata: Sequence[torch.Tensor],
+        target: AcceleratorTarget,
+    ) -> bool:
+        """Launch shared Triton multi-GEMV/GEMM under AMD RDNA4 tuning and attrs."""
+        del weight_qdata
+        arch = self._resolve_arch(target)
+        if arch is None:
+            return False
+        rows, in_features = operands.input_qdata.shape
+        mg = arch.multi_gemm
+        m_tiles = (rows + mg.block_m - 1) // mg.block_m
+        n_tiles = sum((n + mg.block_n - 1) // mg.block_n for n in operands.ns[: operands.num_projs])
+        plan = self.multi_gemm_plan(target, in_features=in_features, output_tiles=m_tiles * n_tiles)
+        return False if plan is None else try_launch_int8_multi(operands, plan)
+
+    def multi_gemm_plan(
         self,
         target: AcceleratorTarget,
-        weight_qdata: Sequence[torch.Tensor],
-        operands: MultiGemmOperands,
-    ) -> bool:
-        """AMD uses the shared multi-projection Triton kernels."""
-        del target, weight_qdata, operands
-        return False
-
-    def multi_gemm_plan(self, target: AcceleratorTarget) -> MultiGemmPlan | None:
+        *,
+        in_features: int = 0,
+        output_tiles: int = 0,
+    ) -> MultiGemmPlan | None:
         """Return resolved AMD RDNA4 multi-GEMM launch plan for ``target``, or ``None``."""
         arch = self._resolve_arch(target)
         if arch is None:
@@ -400,15 +416,10 @@ class AmdBackend:
             num_warps=mg.num_warps,
             num_stages=mg.num_stages,
             explicit_bias_fma=mg.explicit_bias_fma,
+            accumulator_seed=accumulator_seed(arch, in_features, output_tiles),
+            gemm_llvm_fn_attrs=launch.gemm_llvm_fn_attrs(),
+            gemv_llvm_fn_attrs=launch.gemv_llvm_fn_attrs(),
         )
-
-    def multi_compiler_options(
-        self, target: AcceleratorTarget, *, is_gemm: bool
-    ) -> dict[str, object]:
-        """Return RDNA4 compiler options for multi-projection GEMV/GEMM, or ``{}``."""
-        if self._resolve_arch(target) is None:
-            return {}
-        return launch.multi_compiler_options(is_gemm=is_gemm)
 
 
 def make_backend(arch: AmdArchTuning | None = None) -> AmdBackend:

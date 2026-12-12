@@ -408,7 +408,7 @@ def test_injected_linear_execution_plan_matches_reference(activation_fn: str | N
         gemm_num_stages=2,
     )
 
-    actual = int8_nvidia.run_linear(
+    actual = int8_nvidia.linear(
         activation,
         qdata,
         scale,
@@ -634,7 +634,7 @@ def test_sm120_large_matmul_matches_reference(
         plan.gemm_num_warps,
     ) == ("gluon_tma", 128, 256, 64, 8)
 
-    actual = int8_nvidia.run_linear(
+    actual = int8_nvidia.linear(
         activation,
         qdata,
         scale,

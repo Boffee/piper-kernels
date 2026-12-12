@@ -14,11 +14,14 @@ if TYPE_CHECKING:
     import torch
 
 SHARED_STAGES: frozenset[str] = frozenset({"gemm", "multi_gemm"})
+MAX_INT8_MULTI_PROJS = 4
+MAX_INT8_MULTI_GEMV_ROWS = 2
+MAX_INT8_MULTI_GEMM_ROWS = 16
 
 
 @dataclass(frozen=True, slots=True)
 class MultiGemmPlan:
-    """Resolved tile knobs for 2..4-projection INT8 small-batch multi-GEMM (M = 3..16)."""
+    """Resolved tile knobs, seed, and compiler attrs for 2..4-projection INT8 multi-GEMV/GEMM."""
 
     block_m: int
     block_n: int
@@ -26,6 +29,9 @@ class MultiGemmPlan:
     num_warps: int
     num_stages: int
     explicit_bias_fma: bool = False
+    accumulator_seed: int = 0
+    gemm_llvm_fn_attrs: tuple[tuple[str, str], ...] = ()
+    gemv_llvm_fn_attrs: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,25 +208,27 @@ class Int8LinearBackend(Protocol):
         target: AcceleratorTarget,
     ) -> bool: ...
 
-    def try_launch_multi_gemv(
+    def try_launch_prepared_multi(
         self,
-        target: AcceleratorTarget,
-        weight_qdata: Sequence[torch.Tensor],
         operands: MultiGemmOperands,
+        *,
+        weight_qdata: Sequence[torch.Tensor],
+        target: AcceleratorTarget,
     ) -> bool: ...
 
-    def multi_gemm_plan(self, target: AcceleratorTarget) -> MultiGemmPlan | None: ...
-
-    def gemm_accumulator_seed(
-        self, target: AcceleratorTarget, in_features: int, output_tiles: int
-    ) -> int: ...
-
-    def multi_compiler_options(
-        self, target: AcceleratorTarget, *, is_gemm: bool
-    ) -> dict[str, object]: ...
+    def multi_gemm_plan(
+        self,
+        target: AcceleratorTarget,
+        *,
+        in_features: int = 0,
+        output_tiles: int = 0,
+    ) -> MultiGemmPlan | None: ...
 
 
 __all__ = [
+    "MAX_INT8_MULTI_GEMM_ROWS",
+    "MAX_INT8_MULTI_GEMV_ROWS",
+    "MAX_INT8_MULTI_PROJS",
     "SHARED_STAGES",
     "GemmOperands",
     "Int8LinearBackend",

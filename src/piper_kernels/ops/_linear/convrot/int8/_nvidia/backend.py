@@ -12,6 +12,7 @@ from piper_kernels.weights._convrot.int8._packing import (
     fused_preparation_warps,
 )
 
+from .._launch import try_launch_int8_multi
 from ..contracts import (
     GemmOperands,
     LinearExecutionPlan,
@@ -313,7 +314,7 @@ class NvidiaBackend:
         execution_plan: LinearExecutionPlan,
         target: AcceleratorTarget,
     ) -> bool:
-        """Launch an SM8x/SM12x fused residual GEMM when supported; return False for fallback."""
+        """Launch an NVIDIA fused residual GEMM when supported; return False for fallback."""
         if not _is_fp16_or_bf16(operands.residual_add.base.dtype):
             return False
         arch = self._resolve_arch(target)
@@ -334,27 +335,36 @@ class NvidiaBackend:
         launch.launch_triton_residual_gemm(operands, _plan_to_launch(plan))
         return True
 
-    def try_launch_multi_gemv(
+    def try_launch_prepared_multi(
         self,
-        target: AcceleratorTarget,
-        weight_qdata: Sequence[torch.Tensor],
         operands: MultiGemmOperands,
+        *,
+        weight_qdata: Sequence[torch.Tensor],
+        target: AcceleratorTarget,
     ) -> bool:
-        """Launch SM8x zero-SMEM Gluon ``dp4a`` multi-GEMV when eligible; else False."""
+        """Launch NVIDIA ``dp4a`` multi-GEMV or shared Triton multi-GEMV/GEMM."""
         arch = self._resolve_arch(target)
+        if arch is None:
+            return False
         m, k = operands.input_qdata.shape
         total_n = sum(w.shape[0] for w in weight_qdata)
-        if (
-            arch is None
-            or not _dp4a_shape_eligible(arch.gemv, m, total_n, k)
-            or not launch.dp4a_operands_aligned(operands.input_qdata, *weight_qdata)
+        if _dp4a_shape_eligible(arch.gemv, m, total_n, k) and launch.dp4a_operands_aligned(
+            operands.input_qdata, *weight_qdata
         ):
-            return False
-        launch.launch_dp4a_multi_gemv(operands)
-        return True
+            launch.launch_dp4a_multi_gemv(operands)
+            return True
+        plan = self.multi_gemm_plan(target)
+        return False if plan is None else try_launch_int8_multi(operands, plan)
 
-    def multi_gemm_plan(self, target: AcceleratorTarget) -> MultiGemmPlan | None:
+    def multi_gemm_plan(
+        self,
+        target: AcceleratorTarget,
+        *,
+        in_features: int = 0,
+        output_tiles: int = 0,
+    ) -> MultiGemmPlan | None:
         """Return resolved NVIDIA multi-GEMM launch plan for ``target``, or ``None``."""
+        del in_features, output_tiles
         arch = self._resolve_arch(target)
         if arch is None:
             return None
@@ -367,20 +377,6 @@ class NvidiaBackend:
             num_stages=mg.num_stages,
             explicit_bias_fma=mg.explicit_bias_fma,
         )
-
-    def gemm_accumulator_seed(
-        self, target: AcceleratorTarget, in_features: int, output_tiles: int
-    ) -> int:
-        """NVIDIA INT8 tensor cores do not require an accumulator zero-crossing seed."""
-        del target, in_features, output_tiles
-        return 0
-
-    def multi_compiler_options(
-        self, target: AcceleratorTarget, *, is_gemm: bool
-    ) -> dict[str, object]:
-        """Return NVIDIA compiler options for multi-projection Triton kernels."""
-        del target, is_gemm
-        return {}
 
 
 def make_backend(arch: NvidiaArchTuning | None = None) -> NvidiaBackend:
