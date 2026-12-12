@@ -24,6 +24,7 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
+    bound_sort_key,
     compiled_spills,
     compress_rules,
     prune_subsumed_rules,
@@ -250,10 +251,8 @@ def build_nvidia_gemv_rules(
         compressed,
         key=lambda row: (
             -row[0][0],
-            1 if row[0][1] is None else 0,
-            0 if row[0][1] is None else row[0][1],
-            1 if row[1] is None else 0,
-            0 if row[1] is None else row[1],
+            bound_sort_key(row[0][1]),
+            bound_sort_key(row[1]),
         ),
     )
     rules = prune_subsumed_rules(
@@ -270,23 +269,6 @@ def build_nvidia_gemv_rules(
     # Promote the final rule to the unconditional catch-all required by validate_tuning().
     rules[-1] = nv_tuning.NvidiaGemvRule(cfg=rules[-1].cfg)
     return tuple(rules)
-
-
-def _validate_nv_gemv_cand(
-    target: AcceleratorTarget,
-    shape: tuple[int, int, int | None],
-    cfg: nv_tuning.NvidiaGemvConfig,
-) -> None:
-    base = nv_tuning.resolve_arch_tuning(target)
-    if base is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-    arch_name = resolve_tuning_arch(nv_tuning, target)
-    bs, rows, n_per_sm = shape
-    rule = nv_tuning.NvidiaGemvRule(block_size=bs, max_rows=rows, max_n_per_sm=n_per_sm, cfg=cfg)
-    nv_tuning.validate_tuning(
-        replace(base, gemv=replace(base.gemv, rules=(rule, base.gemv.rules[-1]))),
-        arch=arch_name,
-    )
 
 
 def _nv_gemv_out_features(n_per_sm: int | None, num_sms: int) -> int:
@@ -488,7 +470,9 @@ GEMV = register_stage(
         ),
         prod_cfg=_match_nv_gemv_prod,
         build_rules=build_nvidia_gemv_rules,
-        validate_candidate=_validate_nv_gemv_cand,
+        candidate_rule=lambda s, c: nv_tuning.NvidiaGemvRule(
+            block_size=s[0], max_rows=s[1], max_n_per_sm=s[2], cfg=c
+        ),
         prepare=_prepare_nv_gemv,
     )
 )

@@ -2,22 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import replace
 from functools import cache
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._conv3d.convrot.int8 import dispatch, kernels
 from piper_kernels.ops._conv3d.convrot.int8._nvidia import backend as nv_backend
 from piper_kernels.ops._conv3d.convrot.int8._nvidia import tuning as nv_tuning
-from piper_kernels.ops._conv3d.convrot.int8.contracts import (
-    Conv3dPlanInputs,
-    ConvolutionExecutionPlan,
-    ConvolutionPlan,
-    PreparationPlan,
-)
+from piper_kernels.ops._conv3d.convrot.int8.contracts import PreparationPlan
 
 from ..engine import (
     CandidateFamily,
@@ -26,18 +19,14 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
-    default_int8_parity,
+    cap_tier_keys,
+    collapse_interior_ties,
+    collapse_runs,
+    enforce_monotonic_key,
+    prune_identical_tiers,
     register_stage,
-    resolve_tuning_arch,
-    triton_spills,
 )
-from ._harness import (
-    PreparationFixture,
-    PreparedConv3dFixture,
-    make_preparation_fixture,
-    make_prepared_conv3d_fixture,
-    spatial_dims_for_rows,
-)
+from ._harness import build_convolution_harness, build_preparation_harness
 
 # (channels_tier, max_rows_tier, group_norm):
 # - channels_tier=None probes the 4096-channel catch-all tier
@@ -111,19 +100,6 @@ def _match_nvidia_preparation_prod(
     )
 
 
-def _collapse_row_runs[CfgT](
-    entries: list[tuple[int | None, CfgT]],
-) -> list[tuple[int | None, CfgT]]:
-    ordered = sorted(entries, key=lambda item: (1 if item[0] is None else 0, item[0] or 0))
-    runs: list[tuple[int | None, CfgT]] = []
-    for bound, cfg in ordered:
-        if runs and runs[-1][1] == cfg:
-            runs[-1] = (bound, cfg)
-        else:
-            runs.append((bound, cfg))
-    return [(None if idx == len(runs) - 1 else bound, cfg) for idx, (bound, cfg) in enumerate(runs)]
-
-
 def build_nvidia_preparation_rules(
     report: StageReport[NvidiaPreparationShape, nv_tuning.NvidiaPreparationConfig],
 ) -> tuple[nv_tuning.NvidiaPreparationRule, ...]:
@@ -135,7 +111,7 @@ def build_nvidia_preparation_rules(
 
     per_channel: dict[int | None, list[_PreparationEntry]] = {}
     for ch_tier, gn_map in by_ch_gn.items():
-        collapsed = {gn: _collapse_row_runs(entries) for gn, entries in gn_map.items()}
+        collapsed = {gn: collapse_runs(entries) for gn, entries in gn_map.items()}
         if True in collapsed and False in collapsed and collapsed[True] == collapsed[False]:
             per_channel[ch_tier] = [(mr, None, cfg) for mr, cfg in collapsed[False]]
         elif True in collapsed and False in collapsed:
@@ -147,19 +123,8 @@ def build_nvidia_preparation_rules(
             only_runs = next(iter(collapsed.values()))
             per_channel[ch_tier] = [(mr, None, cfg) for mr, cfg in only_runs]
 
-    ordered_tiers = sorted(per_channel, key=lambda t: (1 if t is None else 0, t or 0))
-    kept_tiers: list[int | None] = []
-    for idx, tier in enumerate(ordered_tiers):
-        if (
-            tier is not None
-            and idx + 1 < len(ordered_tiers)
-            and per_channel[tier] == per_channel[ordered_tiers[idx + 1]]
-        ):
-            continue
-        kept_tiers.append(tier)
-
     rules: list[nv_tuning.NvidiaPreparationRule] = []
-    for tier in kept_tiers:
+    for tier in prune_identical_tiers(per_channel):
         for max_rows, gn_flag, cfg in per_channel[tier]:
             rules.append(
                 nv_tuning.NvidiaPreparationRule(
@@ -175,108 +140,20 @@ def build_nvidia_preparation_rules(
     return tuple(rules)
 
 
-def _validate_nvidia_preparation_cand(
-    target: AcceleratorTarget,
-    shape: NvidiaPreparationShape,
-    cfg: nv_tuning.NvidiaPreparationConfig,
-) -> None:
-    base = nv_tuning.resolve_arch_tuning(target)
-    if base is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-    arch_name = resolve_tuning_arch(nv_tuning, target)
-    ch_tier, max_rows, group_norm = shape
-    rule = nv_tuning.NvidiaPreparationRule(
-        max_channels=ch_tier, max_rows=max_rows, group_norm=group_norm, cfg=cfg
-    )
-    nv_tuning.validate_tuning(
-        replace(
-            base,
-            preparation=replace(base.preparation, rules=(rule, base.preparation.rules[-1])),
-        ),
-        arch=arch_name,
-    )
-
-
 def _prepare_nvidia_preparation(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[NvidiaPreparationShape, nv_tuning.NvidiaPreparationConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
+    if nv_tuning.resolve_arch_tuning(target) is None:
         raise ValueError(f"Unsupported NVIDIA target {target}")
-
-    @cache
-    def _spill_fixture(channels: int, group_norm: bool) -> PreparationFixture:
-        # Use odd non-power-of-two spatial dims so constexpr division is not folded to bit shifts.
-        return make_preparation_fixture(
-            dev,
-            channels=channels,
-            frames=3,
-            height=17,
-            width=19,
-            group_norm=group_norm,
-            seed=600 + channels + int(group_norm),
-        )
-
-    def _run_fixture(
-        fix: PreparationFixture, cfg: nv_tuning.NvidiaPreparationConfig
-    ) -> torch.Tensor:
-        plan = PreparationPlan(block_m=cfg.block_m, num_warps=cfg.num_warps)
-        if fix.norm_weight is not None and fix.norm_bias is not None:
-            return dispatch.prepare_group_norm_silu_input(
-                fix.activation,
-                fix.norm_weight,
-                fix.norm_bias,
-                fix.norm_groups,
-                fix.norm_epsilon,
-                fix.group_size,
-                fix.input_scale,
-                plan=plan,
-                accelerator_backend="cuda",
-            )
-        return dispatch.prepare_input(
-            fix.activation,
-            fix.group_size,
-            fix.input_scale,
-            plan=plan,
-            accelerator_backend="cuda",
-        )
-
-    def spills(shape: NvidiaPreparationShape, cfg: nv_tuning.NvidiaPreparationConfig) -> int:
-        channels, _ = _nvidia_preparation_probe_dims(shape)
-        fix = _spill_fixture(channels, shape[2])
-        return triton_spills(
-            kernels.prepare_channelwise_kernel,
-            lambda f=fix, c=cfg: _run_fixture(f, c),
-        )
-
-    def runners(
-        shape: NvidiaPreparationShape,
-    ) -> list[Callable[[nv_tuning.NvidiaPreparationConfig], torch.Tensor]]:
-        out: list[Callable[[nv_tuning.NvidiaPreparationConfig], torch.Tensor]] = []
-        for idx, (channels, rows) in enumerate(_nvidia_preparation_workloads(shape)):
-            frames, height, width = spatial_dims_for_rows(rows)
-            fix = make_preparation_fixture(
-                dev,
-                channels=channels,
-                frames=frames,
-                height=height,
-                width=width,
-                group_norm=shape[2],
-                seed=100 + channels + rows + idx,
-            )
-
-            def _make_runner(
-                f: PreparationFixture = fix,
-            ) -> Callable[[nv_tuning.NvidiaPreparationConfig], torch.Tensor]:
-                return lambda cfg: _run_fixture(f, cfg)
-
-            out.append(_make_runner())
-        return out
-
-    return StageHarness(
-        runners=runners,
-        spills=spills,
-        check=default_int8_parity,
+    return build_preparation_harness(
+        dev,
+        target,
+        to_plan=lambda c: PreparationPlan(block_m=c.block_m, num_warps=c.num_warps),
+        spill_specs=lambda s: ((_nvidia_preparation_probe_dims(s)[0], s[2]),),
+        workload_specs=lambda s: [
+            (ch, rows, s[2]) for ch, rows in _nvidia_preparation_workloads(s)
+        ],
+        seed_base=100,
     )
 
 
@@ -306,20 +183,15 @@ def _smooth_nvidia_convolution_tier(
     if len(entries) <= 1:
         return entries
     rows = [r for r, _ in entries]
-    cfgs = [c for _, c in entries]
-    for i in range(1, len(cfgs)):
-        if cfgs[i].block_m < cfgs[i - 1].block_m:
-            cfgs[i] = cfgs[i - 1]
-    for i in range(1, len(cfgs) - 1):
-        if cfgs[i - 1] == cfgs[i + 1] and cfgs[i] != cfgs[i - 1]:
-            cfgs[i] = cfgs[i - 1]
-    while len({c.block_m for c in cfgs}) > 3:
-        distinct = sorted({c.block_m for c in cfgs})
-        interior = distinct[1:-1]
-        drop_bm = min(interior, key=lambda bm: sum(1 for c in cfgs if c.block_m == bm))
-        for i, c in enumerate(cfgs):
-            if c.block_m == drop_bm:
-                cfgs[i] = cfgs[i - 1] if i > 0 else cfgs[i + 1]
+    cfgs = enforce_monotonic_key([c for _, c in entries], key=lambda c: c.block_m)
+    cfgs = collapse_interior_ties(cfgs)
+    cfgs = cap_tier_keys(
+        rows,
+        cfgs,
+        key=lambda c: c.block_m,
+        limit=3,
+        can_promote=lambda r, _cur, nxt: r >= nxt.block_m,
+    )
     return list(zip(rows, cfgs, strict=True))
 
 
@@ -332,33 +204,16 @@ def build_nvidia_convolution_rules(
         rows, out_tier = res.shape
         raw_by_tier.setdefault(out_tier, []).append((rows, res.winner))
 
-    by_tier: dict[int | None, list[tuple[int | None, nv_tuning.NvidiaConvolutionConfig]]] = {}
-    for out_tier, entries in raw_by_tier.items():
-        smoothed = _smooth_nvidia_convolution_tier(sorted(entries, key=lambda item: item[0]))
-        runs: list[tuple[int, nv_tuning.NvidiaConvolutionConfig]] = []
-        for bound, cfg in smoothed:
-            effective_bound = 127 if bound < 128 else bound
-            if runs and runs[-1][1] == cfg:
-                runs[-1] = (effective_bound, cfg)
-            else:
-                runs.append((effective_bound, cfg))
-        by_tier[out_tier] = [
-            (None if idx == len(runs) - 1 else bound, cfg) for idx, (bound, cfg) in enumerate(runs)
-        ]
-
-    ordered_tiers = sorted(by_tier, key=lambda t: (1 if t is None else 0, t or 0))
-    kept_tiers: list[int | None] = []
-    for idx, tier in enumerate(ordered_tiers):
-        if (
-            tier is not None
-            and idx + 1 < len(ordered_tiers)
-            and by_tier[tier] == by_tier[ordered_tiers[idx + 1]]
-        ):
-            continue
-        kept_tiers.append(tier)
+    by_tier = {
+        out_tier: collapse_runs(
+            _smooth_nvidia_convolution_tier(sorted(entries, key=lambda item: item[0])),
+            min_bound=127,
+        )
+        for out_tier, entries in raw_by_tier.items()
+    }
 
     rules: list[nv_tuning.NvidiaConvolutionRule] = []
-    for tier in kept_tiers:
+    for tier in prune_identical_tiers(by_tier):
         for max_rows, cfg in by_tier[tier]:
             rules.append(
                 nv_tuning.NvidiaConvolutionRule(
@@ -371,26 +226,6 @@ def build_nvidia_convolution_rules(
         raise ValueError("build_nvidia_convolution_rules received empty results")
     rules[-1] = nv_tuning.NvidiaConvolutionRule(cfg=rules[-1].cfg)
     return tuple(rules)
-
-
-def _validate_nvidia_convolution_cand(
-    target: AcceleratorTarget,
-    shape: NvidiaConvolutionShape,
-    cfg: nv_tuning.NvidiaConvolutionConfig,
-) -> None:
-    base = nv_tuning.resolve_arch_tuning(target)
-    if base is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-    arch_name = resolve_tuning_arch(nv_tuning, target)
-    rows, out_tier = shape
-    rule = nv_tuning.NvidiaConvolutionRule(max_rows=rows, max_outputs=out_tier, cfg=cfg)
-    nv_tuning.validate_tuning(
-        replace(
-            base,
-            convolution=replace(base.convolution, rules=(rule, base.convolution.rules[-1])),
-        ),
-        arch=arch_name,
-    )
 
 
 def _prepare_nvidia_convolution(
@@ -411,99 +246,24 @@ def _prepare_nvidia_convolution(
             )
         )
 
-    def resolve_plan(
-        cfg: nv_tuning.NvidiaConvolutionConfig, fix: PreparedConv3dFixture
-    ) -> ConvolutionExecutionPlan:
-        rows = fix.frames * fix.height * fix.width
-        return make_be(cfg).select_execution_plan(
-            target,
-            Conv3dPlanInputs(
-                channels=fix.channels,
-                outputs=fix.outputs,
-                input_rows=rows,
-                output_rows=rows,
-                output_height=fix.height,
-                weight_aligned=fix.operands.weight_qdata.data_ptr() % 16 == 0,
-                group_norm=False,
-            ),
-            convolution_plan=ConvolutionPlan(
-                block_m=cfg.block_m,
-                block_n=cfg.block_n,
-                block_k=cfg.block_k,
-                num_warps=cfg.num_warps,
-                num_stages=cfg.num_stages,
-            ),
-        )
-
-    @cache
-    def _spill_fixture(
-        channels: int,
-        outputs: int,
-        frames: int,
-        height: int,
-        width: int,
-        with_bias_and_residual: bool,
-    ) -> PreparedConv3dFixture:
-        return make_prepared_conv3d_fixture(
-            dev,
-            channels=channels,
-            outputs=outputs,
-            frames=frames,
-            height=height,
-            width=width,
-            with_bias_and_residual=with_bias_and_residual,
-            seed=700 + channels + outputs + height + int(with_bias_and_residual),
-        )
-
-    def _run_fixture(
-        fix: PreparedConv3dFixture, cfg: nv_tuning.NvidiaConvolutionConfig
-    ) -> torch.Tensor:
-        return dispatch.conv3d_prepared(
-            fix.input_qdata,
-            fix.operands,
-            execution_plan=resolve_plan(cfg, fix),
-        )
-
-    def spills(_shape: NvidiaConvolutionShape, cfg: nv_tuning.NvidiaConvolutionConfig) -> int:
+    def spill_specs(
+        cfg: nv_tuning.NvidiaConvolutionConfig,
+    ) -> list[tuple[int, int, int, int, int]]:
         out_width = max(256, cfg.block_n)
         # Non-power-of-two spatial dims prevent constexpr division strength reduction.
-        probe_specs = [(512, out_width, 3, 17, 19)]
+        specs = [(512, out_width, 3, 17, 19)]
         if prod.convolution.descriptor_channels:
-            probe_specs.append((256, out_width, 1, 257, 19))
-        probes: list[Callable[[], object]] = []
-        for channels, outputs, frames, height, width in probe_specs:
-            for with_epilogue in (False, True):
-                fix = _spill_fixture(channels, outputs, frames, height, width, with_epilogue)
-                probes.append(lambda f=fix, c=cfg: _run_fixture(f, c))
-        return triton_spills(kernels.conv3d_kernel, probes)
+            specs.append((256, out_width, 1, 257, 19))
+        return specs
 
-    def runners(
-        shape: NvidiaConvolutionShape,
-    ) -> list[Callable[[nv_tuning.NvidiaConvolutionConfig], torch.Tensor]]:
-        rows, out_tier = shape
-        frames, height, width = spatial_dims_for_rows(rows)
-        out: list[Callable[[nv_tuning.NvidiaConvolutionConfig], torch.Tensor]] = []
-        for idx, (outputs, channels) in enumerate(_nvidia_convolution_workloads(out_tier)):
-            fix = make_prepared_conv3d_fixture(
-                dev,
-                channels=channels,
-                outputs=outputs,
-                frames=frames,
-                height=height,
-                width=width,
-                with_bias_and_residual=False,
-                seed=200 + rows + outputs + channels + idx,
-            )
-
-            def _make_runner(
-                f: PreparedConv3dFixture = fix,
-            ) -> Callable[[nv_tuning.NvidiaConvolutionConfig], torch.Tensor]:
-                return lambda cfg: _run_fixture(f, cfg)
-
-            out.append(_make_runner())
-        return out
-
-    return StageHarness(runners=runners, spills=spills)
+    return build_convolution_harness(
+        dev,
+        target,
+        make_backend_for_cfg=make_be,
+        spill_probe_specs=spill_specs,
+        workloads_for_tier=_nvidia_convolution_workloads,
+        seed_base=200,
+    )
 
 
 PREPARATION = register_stage(
@@ -529,7 +289,9 @@ PREPARATION = register_stage(
         spill_key=lambda s, c: (_nvidia_preparation_probe_dims(s)[0], s[2], c),
         prod_cfg=_match_nvidia_preparation_prod,
         build_rules=build_nvidia_preparation_rules,
-        validate_candidate=_validate_nvidia_preparation_cand,
+        candidate_rule=lambda s, c: nv_tuning.NvidiaPreparationRule(
+            max_channels=s[0], max_rows=s[1], group_norm=s[2], cfg=c
+        ),
         prepare=_prepare_nvidia_preparation,
     )
 )
@@ -577,7 +339,9 @@ CONVOLUTION = register_stage(
         spill_key=lambda _s, c: c,
         prod_cfg=_match_nvidia_convolution_prod,
         build_rules=build_nvidia_convolution_rules,
-        validate_candidate=_validate_nvidia_convolution_cand,
+        candidate_rule=lambda s, c: nv_tuning.NvidiaConvolutionRule(
+            max_rows=s[0], max_outputs=s[1], cfg=c
+        ),
         prepare=_prepare_nvidia_convolution,
     )
 )

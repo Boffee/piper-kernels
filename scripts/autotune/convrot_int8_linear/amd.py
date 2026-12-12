@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Sequence
 from dataclasses import replace
 from functools import cache
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import triton as shared_triton
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
-from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 
 from ..engine import (
     CandidateFamily,
@@ -24,10 +22,8 @@ from ..engine import (
     StageReport,
     compress_rules,
     register_stage,
-    resolve_tuning_arch,
-    triton_spills,
 )
-from ._harness import PreparedLinearFixture, make_prepared_fixture
+from ._harness import KernelProbeGroup, build_gemm_harness
 
 # (rows, wide_k_8192) sweep grid matching AmdGemmRule axes:
 # - rows <= 64 short batches (including M=1..16 Split-K decode)
@@ -112,27 +108,6 @@ def build_amd_gemm_rules(
     return tuple(rules)
 
 
-def _validate_amd_gemm_cand(
-    target: AcceleratorTarget,
-    shape: tuple[int, bool],
-    cfg: amd_tuning.AmdGemmConfig,
-) -> None:
-    base = amd_tuning.resolve_arch_tuning(target)
-    if base is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    arch_name = resolve_tuning_arch(amd_tuning, target)
-    rows, wide_k_8192 = shape
-    rule = (
-        amd_tuning.AmdGemmRule(wide_k_8192=True, cfg=cfg)
-        if wide_k_8192
-        else amd_tuning.AmdGemmRule(max_rows=rows, cfg=cfg)
-    )
-    amd_tuning.validate_tuning(
-        replace(base, gemm=replace(base.gemm, rules=(rule, base.gemm.rules[-1]))),
-        arch=arch_name,
-    )
-
-
 def _prepare_amd_gemm(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, bool], amd_tuning.AmdGemmConfig]:
@@ -146,93 +121,25 @@ def _prepare_amd_gemm(
             replace(prod, gemm=replace(prod.gemm, rules=(amd_tuning.AmdGemmRule(cfg=cfg),)))
         )
 
-    @cache
-    def resolve_plan(cfg: amd_tuning.AmdGemmConfig, in_features: int) -> LinearExecutionPlan:
-        return make_be(cfg).select_execution_plan(target, in_features=in_features)
-
-    @cache
-    def _spill_fixture(m: int, n: int, k: int) -> PreparedLinearFixture:
-        return make_prepared_fixture(
-            dev, rows=m, out_features=n, in_features=k, seed=720 + m + n + k
-        )
-
-    num_sms = device_sm_count(dev)
-
-    def spills(_shape: tuple[int, bool], cfg: amd_tuning.AmdGemmConfig) -> int:
-        be = make_be(cfg)
+    def spill_groups(
+        cfg: amd_tuning.AmdGemmConfig,
+    ) -> tuple[Sequence[KernelProbeGroup], bool]:
         # Probe both short K (seed=0) and long K=4096 with >=64 tiles (accumulator_seed=0x155555 on
         # gfx1201), plus ragged N/K and biased/unbiased variants.
         probe_shapes = [(max(64, cfg.block_m), 512, 256), (max(64, cfg.block_m) + 1, 513, 272)]
         if prod.gemm.use_int8_accumulator_seed:
             probe_shapes.append((max(128, cfg.block_m) * 4, max(256, cfg.block_n) * 16, 4096))
-        probes: list[Callable[[], object]] = []
-        for m, n, k in probe_shapes:
-            fix = _spill_fixture(m, n, k)
-            plan = resolve_plan(cfg, k)
-            for ops in (fix.operands, fix.bias_operands):
-                probes.append(
-                    lambda f=fix, o=ops, p=plan: be.launch_prepared_linear(
-                        o, logical_dtype=f.dtype, execution_plan=p, target=target
-                    )
-                )
-        gemm_spills = triton_spills(shared_triton.int8_gemm_kernel, probes, include_amd_sgpr=True)
-        splitk_spills = 0
-        if (
-            cfg.block_m <= 16
-            and cfg.group_m == 0
-            and shared_triton.select_int8_split_k(
-                num_sms,
-                rows=1,
-                out_features=512,
-                in_features=16384,
-                block_m=cfg.block_m,
-                block_n=cfg.block_n,
-                block_k=cfg.block_k,
-                group_m=0,
-            )
-            > 1
-        ):
-            fix_sk = _spill_fixture(1, 512, 16384)
-            plan_sk = resolve_plan(cfg, 16384)
-            sk_probes: list[Callable[[], object]] = [
-                lambda f=fix_sk, o=ops, p=plan_sk: be.launch_prepared_linear(
-                    o, logical_dtype=f.dtype, execution_plan=p, target=target
-                )
-                for ops in (fix_sk.operands, fix_sk.bias_operands)
-            ]
-            splitk_spills = triton_spills(
-                shared_triton.int8_gemm_splitk_kernel, sk_probes, include_amd_sgpr=True
-            )
-        return max(gemm_spills, splitk_spills)
+        return ((shared_triton.int8_gemm_kernel, probe_shapes),), True
 
-    def runners(
-        shape: tuple[int, bool],
-    ) -> list[Callable[[amd_tuning.AmdGemmConfig], torch.Tensor]]:
-        rows, wide_k_8192 = shape
-        out: list[Callable[[amd_tuning.AmdGemmConfig], torch.Tensor]] = []
-        for m, n, k in _amd_gemm_workloads(rows, wide_k_8192):
-            fix = make_prepared_fixture(
-                dev, rows=m, out_features=n, in_features=k, seed=200 + m + n + k
-            )
-
-            def _make_runner(
-                f: PreparedLinearFixture = fix, width: int = k
-            ) -> Callable[[amd_tuning.AmdGemmConfig], torch.Tensor]:
-                def _run(cfg: amd_tuning.AmdGemmConfig) -> torch.Tensor:
-                    make_be(cfg).launch_prepared_linear(
-                        f.operands,
-                        logical_dtype=f.dtype,
-                        execution_plan=resolve_plan(cfg, width),
-                        target=target,
-                    )
-                    return f.operands.output
-
-                return _run
-
-            out.append(_make_runner())
-        return out
-
-    return StageHarness(runners=runners, spills=spills)
+    return build_gemm_harness(
+        dev,
+        target,
+        make_backend_for_cfg=make_be,
+        spill_probe_groups=spill_groups,
+        workloads_for_shape=lambda s: _amd_gemm_workloads(s[0], s[1]),
+        runner_seed_base=200,
+        spill_seed_base=720,
+    )
 
 
 GEMM = register_stage(
@@ -275,7 +182,11 @@ GEMM = register_stage(
         ),
         prod_cfg=_match_amd_gemm_prod,
         build_rules=build_amd_gemm_rules,
-        validate_candidate=_validate_amd_gemm_cand,
+        candidate_rule=lambda s, c: (
+            amd_tuning.AmdGemmRule(wide_k_8192=True, cfg=c)
+            if s[1]
+            else amd_tuning.AmdGemmRule(max_rows=s[0], cfg=c)
+        ),
         prepare=_prepare_amd_gemm,
         coarse_anchor_only=False,
     )

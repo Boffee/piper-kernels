@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 import pkgutil
 from collections import defaultdict
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, ModuleType
@@ -56,10 +56,41 @@ class StageDefinition[ShapeT, CfgT]:
     tuning: ModuleType | None = None
     rules_field: str | None = None
     build_rules: RulesBuilder | None = None
+    candidate_rule: Callable[[ShapeT, CfgT], object] | None = None
     validate_candidate: Callable[[AcceleratorTarget, ShapeT, CfgT], None] | None = None
     coarse_anchor_only: bool = True
 
     def __post_init__(self) -> None:
+        if self.rules_field is not None and self.tuning is None:
+            raise ValueError(f"stage {self.stage_id!r}: 'rules_field' requires 'tuning' to be set")
+        if self.candidate_rule is not None and self.validate_candidate is not None:
+            raise ValueError(
+                f"stage {self.stage_id!r}: set at most one of candidate_rule and validate_candidate"
+            )
+        if self.candidate_rule is not None and not self.is_writable:
+            raise ValueError(
+                f"stage {self.stage_id!r}: candidate_rule requires writable tuning and rules_field"
+            )
+        if self.tuning is not None and self.rules_field is not None:
+            arch_tunings: Any = getattr(self.tuning, "ARCH_TUNINGS", None)
+            if not isinstance(arch_tunings, Mapping) or not arch_tunings:
+                raise ValueError(f"{self.tuning.__name__} must export non-empty ARCH_TUNINGS")
+            for arch_name, table in arch_tunings.items():
+                if not hasattr(table, self.rules_field):
+                    raise ValueError(
+                        f"stage {self.stage_id!r}: "
+                        f"{self.tuning.__name__}.ARCH_TUNINGS[{arch_name!r}] "
+                        f"has no attribute {self.rules_field!r}"
+                    )
+            if self.build_rules is None:
+                raise ValueError(
+                    f"stage {self.stage_id!r}: writable stage requires explicit build_rules"
+                )
+            if self.candidate_rule is None and self.validate_candidate is None:
+                raise ValueError(
+                    f"stage {self.stage_id!r}: writable stage requires candidate_rule or "
+                    "validate_candidate"
+                )
         if not isinstance(self.space, tuple) or not self.space:
             raise ValueError(f"stage {self.stage_id!r}: space must be a non-empty tuple")
         for entry in self.space:
@@ -85,6 +116,120 @@ class StageDefinition[ShapeT, CfgT]:
         return any(isinstance(entry, CandidateFamily) and entry.has_refine for entry in self.space)
 
 
+def bound_sort_key(bound: int | None) -> tuple[int, int]:
+    """Sort finite upper bounds ascending with ``None`` (unbounded catch-all) last."""
+    return (1, 0) if bound is None else (0, bound)
+
+
+def collapse_interior_ties[CfgT](cfgs: Sequence[CfgT]) -> list[CfgT]:
+    """Collapse isolated 1-point ``A -> B -> A`` interior jitter flips in ``cfgs``."""
+    out = list(cfgs)
+    for idx in range(1, len(out) - 1):
+        if out[idx - 1] == out[idx + 1] and out[idx] != out[idx - 1]:
+            out[idx] = out[idx - 1]
+    return out
+
+
+def enforce_monotonic_key[CfgT](
+    cfgs: Sequence[CfgT],
+    *,
+    key: Callable[[CfgT], int],
+    preserve_last: bool = False,
+) -> list[CfgT]:
+    """Enforce monotonically non-decreasing ``key(cfg)`` across an ordered tier series."""
+    if len(cfgs) <= 1:
+        return list(cfgs)
+    out = list(cfgs)
+    if preserve_last:
+        steady = out[-1]
+        steady_key = key(steady)
+        for idx in range(len(out) - 1):
+            if key(out[idx]) > steady_key:
+                out[idx] = steady
+    stop = len(out) - 1 if preserve_last else len(out)
+    for idx in range(1, stop):
+        if key(out[idx]) < key(out[idx - 1]):
+            out[idx] = out[idx - 1]
+    return out
+
+
+def cap_tier_keys[CfgT](
+    weights: Sequence[int],
+    cfgs: Sequence[CfgT],
+    *,
+    key: Callable[[CfgT], int],
+    limit: int = 3,
+    can_promote: Callable[[int, CfgT, CfgT], bool] | None = None,
+) -> list[CfgT]:
+    """Drop lowest-weight interior ``key(cfg)`` buckets until ``<= limit`` distinct keys remain."""
+    out = list(cfgs)
+    while len({key(c) for c in out}) > limit:
+        distinct = sorted({key(c) for c in out})
+        interior = distinct[1:-1]
+        drop_val = min(
+            interior,
+            key=lambda val: (sum(weights[i] for i, c in enumerate(out) if key(c) == val), val),
+        )
+        old = list(out)
+        for idx, cur in enumerate(old):
+            if key(cur) != drop_val:
+                continue
+            prev_cfg = next(
+                (old[j] for j in range(idx - 1, -1, -1) if key(old[j]) != drop_val), None
+            )
+            next_cfg = next(
+                (old[j] for j in range(idx + 1, len(old)) if key(old[j]) != drop_val), None
+            )
+            if (
+                next_cfg is not None
+                and can_promote is not None
+                and can_promote(weights[idx], cur, next_cfg)
+            ):
+                out[idx] = next_cfg
+            elif prev_cfg is not None:
+                out[idx] = prev_cfg
+            elif next_cfg is not None:
+                out[idx] = next_cfg
+    return out
+
+
+def collapse_runs[CfgT](
+    entries: Iterable[tuple[int | None, CfgT]],
+    *,
+    min_bound: int | None = None,
+) -> list[tuple[int | None, CfgT]]:
+    """Sort ``(bound, cfg)`` pairs, merge adjacent identical ``cfg`` runs, and open the tail."""
+    ordered = sorted(entries, key=lambda item: bound_sort_key(item[0]))
+    runs: list[tuple[int | None, CfgT]] = []
+    for raw_bound, cfg in ordered:
+        bound = (
+            max(min_bound, raw_bound)
+            if (min_bound is not None and raw_bound is not None)
+            else raw_bound
+        )
+        if runs and runs[-1][1] == cfg:
+            runs[-1] = (bound, cfg)
+        else:
+            runs.append((bound, cfg))
+    return [(None if idx == len(runs) - 1 else bound, cfg) for idx, (bound, cfg) in enumerate(runs)]
+
+
+def prune_identical_tiers[ValT](
+    by_tier: Mapping[int | None, Sequence[ValT]],
+) -> list[int | None]:
+    """Order ``int | None`` tiers and drop any finite tier identical to the next wider tier."""
+    ordered = sorted(by_tier, key=bound_sort_key)
+    return [
+        tier
+        for idx, tier in enumerate(ordered)
+        if not (
+            tier is not None
+            and idx + 1 < len(ordered)
+            and list(by_tier[tier]) == list(by_tier[ordered[idx + 1]])
+        )
+    ]
+
+
 def compress_rules[ShapeT, KeyT: Hashable, CfgT](
     results: Sequence[ShapeResult[ShapeT, CfgT]],
     *,
@@ -92,20 +237,13 @@ def compress_rules[ShapeT, KeyT: Hashable, CfgT](
     range_key: Callable[[ShapeT], int],
 ) -> list[tuple[KeyT, int | None, CfgT]]:
     """Collapse consecutive identical winners along ``range_key`` into minimal Rule rows."""
-    by_exact: dict[KeyT, list[tuple[int, CfgT]]] = defaultdict(list)
+    by_exact: dict[KeyT, list[tuple[int | None, CfgT]]] = defaultdict(list)
     for res in results:
         by_exact[exact_key(res.shape)].append((range_key(res.shape), res.winner))
     compressed: list[tuple[KeyT, int | None, CfgT]] = []
     for key, entries in by_exact.items():
-        entries.sort(key=lambda item: item[0])
-        runs: list[tuple[int, CfgT]] = []
-        for bound, cfg in entries:
-            if runs and runs[-1][1] == cfg:
-                runs[-1] = (bound, cfg)
-            else:
-                runs.append((bound, cfg))
-        for idx, (bound, cfg) in enumerate(runs):
-            compressed.append((key, None if idx == len(runs) - 1 else bound, cfg))
+        for bound, cfg in collapse_runs(entries):
+            compressed.append((key, bound, cfg))
     return compressed
 
 
@@ -156,21 +294,6 @@ def resolve_tuning_arch(tuning_mod: ModuleType, target: AcceleratorTarget) -> st
         if table == resolved:
             return str(arch_name)
     raise KeyError(f"Could not match resolved tuning for {target} in {tuning_mod.__name__}")
-
-
-def _build_dm_rules(tuning_mod: ModuleType, report: StageReport[Any, Any]) -> tuple[Any, ...]:
-    mod: Any = tuning_mod
-    rows = compress_rules(report.results, exact_key=lambda s: s[0], range_key=lambda s: s[1])
-    return tuple(mod.Rule(d=d, max_m=max_m, cfg=cfg) for d, max_m, cfg in rows)
-
-
-def _effective_build_rules(defn: StageDefinition[Any, Any]) -> RulesBuilder | None:
-    if defn.build_rules is not None:
-        return defn.build_rules
-    if defn.is_writable and defn.tuning is not None:
-        tuning_mod = defn.tuning
-        return lambda report, m=tuning_mod: _build_dm_rules(m, report)
-    return None
 
 
 def validate_stage_rules(
@@ -226,26 +349,29 @@ def make_candidate_validator[ShapeT, CfgT](
     """Return a single-candidate legality validator backed by ``validate_tuning``."""
     if defn.validate_candidate is not None:
         return defn.validate_candidate
-    rules_fn = _effective_build_rules(defn)
-    if not defn.is_writable or rules_fn is None or defn.tuning is None or defn.rules_field is None:
+    if defn.candidate_rule is None:
         return None
+    assert defn.tuning is not None
+    assert defn.rules_field is not None
     mod: Any = defn.tuning
+    field_name = defn.rules_field
     arch_name = resolve_tuning_arch(defn.tuning, target)
-    base_rules: tuple[object, ...] = tuple(
-        getattr(mod.ARCH_TUNINGS[arch_name], defn.rules_field).rules
-    )
+    base_tbl = mod.ARCH_TUNINGS[arch_name]
+    stage_obj = getattr(base_tbl, field_name)
+    base_rules: tuple[object, ...] = tuple(stage_obj.rules)
+    cand_rule_fn = defn.candidate_rule
 
-    def _validate(tgt: AcceleratorTarget, shape: ShapeT, cfg: CfgT) -> None:
-        single_report = StageReport(
-            defn.stage_id,
-            (ShapeResult(shape, cfg, 1.0, 0, None, None, 1),),
-            0.0,
-            0.0,
-            0.0,
-        )
-        validate_stage_rules(defn, tgt, (*rules_fn(single_report), *base_rules))
+    def _validate_rule(tgt: AcceleratorTarget, shape: ShapeT, cfg: CfgT) -> None:
+        rule = cand_rule_fn(shape, cfg)
+        if tgt == target:
+            candidate_tbl = replace(
+                base_tbl, **{field_name: replace(stage_obj, rules=(rule, *base_rules))}
+            )
+            mod.validate_tuning(candidate_tbl, arch=arch_name)
+        else:
+            validate_stage_rules(defn, tgt, (rule, *base_rules))
 
-    return _validate
+    return _validate_rule
 
 
 def _validate_shape_space(
@@ -294,7 +420,6 @@ def validate_stage_space(defn: StageDefinition[Any, Any]) -> None:
         return
     mod: Any = defn.tuning
     backend = defn.backends[0]
-    rules_fn = _effective_build_rules(defn)
     for arch_name, base_table in mod.ARCH_TUNINGS.items():
         target = AcceleratorTarget(backend=backend, architecture=arch_name)
         shapes = defn.resolve_shapes(target)
@@ -307,9 +432,31 @@ def validate_stage_space(defn: StageDefinition[Any, Any]) -> None:
                 defn, target, base_table, shape, arch_name, validator
             )
             sample_results.append(ShapeResult(shape, core[0], 1.0, 0, None, None, total_count))
-        if defn.is_writable and rules_fn is not None:
+        if defn.is_writable and defn.build_rules is not None:
             fake_report = StageReport(defn.stage_id, tuple(sample_results), 0.0, 0.0, 0.0)
-            validate_stage_rules(defn, target, rules_fn(fake_report))
+            validate_stage_rules(defn, target, defn.build_rules(fake_report))
+            if defn.prod_cfg is not None:
+                assert defn.rules_field is not None
+                prod_results = tuple(
+                    ShapeResult(s, prod, 1.0, 0, prod, 1.0, 1)
+                    for s in shapes
+                    for prod in (defn.prod_cfg(base_table, s),)
+                )
+                prod_rules = tuple(
+                    defn.build_rules(StageReport(defn.stage_id, prod_results, 0.0, 0.0, 0.0))
+                )
+                validate_stage_rules(defn, target, prod_rules)
+                stage_obj = getattr(base_table, defn.rules_field)
+                rebuilt = replace(
+                    base_table, **{defn.rules_field: replace(stage_obj, rules=prod_rules)}
+                )
+                for res in prod_results:
+                    matched = defn.prod_cfg(rebuilt, res.shape)
+                    if matched != res.winner:
+                        raise ValueError(
+                            f"{defn.stage_id} ({arch_name}) shape={res.shape!r}: build_rules "
+                            f"round-trip mismatch (matched {matched!r}, expected {res.winner!r})"
+                        )
 
 
 def describe_stage_space(defn: StageDefinition[Any, Any], target: AcceleratorTarget) -> str:
@@ -383,20 +530,7 @@ def register_stage[ShapeT, CfgT](
         if key in _REGISTERED_KEYS:
             raise ValueError(f"Duplicate autotune stage registration for {key!r}")
 
-    if defn.rules_field is not None and defn.tuning is None:
-        raise ValueError(f"stage {defn.stage_id!r}: 'rules_field' requires 'tuning' to be set")
-    if defn.tuning is not None and defn.rules_field is not None:
-        arch_tunings: Any = getattr(defn.tuning, "ARCH_TUNINGS", None)
-        if not isinstance(arch_tunings, Mapping) or not arch_tunings:
-            raise ValueError(f"{defn.tuning.__name__} must export non-empty ARCH_TUNINGS")
-        for arch_name, table in arch_tunings.items():
-            if not hasattr(table, defn.rules_field):
-                raise ValueError(
-                    f"stage {defn.stage_id!r}: {defn.tuning.__name__}.ARCH_TUNINGS[{arch_name!r}] "
-                    f"has no attribute {defn.rules_field!r}"
-                )
-
-    normalized = replace(defn, backends=norm_backends, build_rules=_effective_build_rules(defn))
+    normalized = replace(defn, backends=norm_backends)
     for b in norm_backends:
         _REGISTERED_KEYS.add((normalized.stage_id, b))
     _REGISTRY.append(normalized)
@@ -464,11 +598,17 @@ __all__ = [
     "RulesBuilder",
     "StageDefinition",
     "StageHarness",
+    "bound_sort_key",
+    "cap_tier_keys",
+    "collapse_interior_ties",
+    "collapse_runs",
     "compress_rules",
     "describe_stage_space",
     "discover_plugins",
+    "enforce_monotonic_key",
     "make_candidate_validator",
     "match_stage_selectors",
+    "prune_identical_tiers",
     "prune_subsumed_rules",
     "register_stage",
     "resolve_tuning_arch",

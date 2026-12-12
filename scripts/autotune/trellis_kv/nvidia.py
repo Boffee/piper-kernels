@@ -16,16 +16,15 @@ from piper_kernels.attention._trellis_kv._nvidia import backend as nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as nv_kernels
 from piper_kernels.attention._trellis_kv._nvidia import tuning as nv_tuning
 from piper_kernels.attention._trellis_kv._tuning import (
+    ReduceRule,
     Rule,
     SparseUnionConfig,
     TailConfig,
-    validate_sparse_union_tuning,
 )
 from piper_kernels.attention._trellis_kv.dispatch import freeze_trellis_kv_pages_dispatch
 
 from ..engine import (
     CandidateFamily,
-    FixedCandidate,
     Guard,
     Refine,
     StageDefinition,
@@ -35,11 +34,13 @@ from ..engine import (
 )
 from ._harness import (
     REDUCE_SHAPES,
-    SPARSE_UNION_MIN_GROUP_GUARD,
     SPARSE_UNION_SHAPES,
     TAIL_SHAPES,
+    build_dm_rules,
     build_reduce_rules,
+    build_sparse_union_space,
     make_frozen_spill_probe,
+    make_sparse_union_validator,
     match_sparse_union_prod,
     prepare_frozen_stage,
     prepare_reduce_stage,
@@ -151,6 +152,8 @@ FROZEN = register_stage(
             getattr(c, "pdl", False),
         ),
         prod_cfg=lambda arch, s: nv_tuning.match_rule(arch.frozen.rules, head_dim=s[0], m=s[1]),
+        build_rules=build_dm_rules,
+        candidate_rule=lambda s, c: Rule(d=s[0], max_m=s[1], cfg=c),
         prepare=_prepare_frozen,
     )
 )
@@ -204,6 +207,8 @@ TAIL = register_stage(
         ),
         spill_key=lambda s, c: (s[0], s[1] <= 64, c),
         prod_cfg=lambda arch, s: nv_tuning.match_rule(arch.tail.rules, head_dim=s[0], m=s[1]),
+        build_rules=build_dm_rules,
+        candidate_rule=lambda s, c: Rule(d=s[0], max_m=s[1], cfg=c),
         prepare=_prepare_tail,
     )
 )
@@ -233,6 +238,7 @@ REDUCE = register_stage(
             arch.reduce.rules, has_frozen=True, split_k=sk
         ),
         build_rules=build_reduce_rules,
+        candidate_rule=lambda sk, c: ReduceRule(max_split_k=sk, cfg=c),
         prepare=prepare_reduce_stage,
     )
 )
@@ -241,21 +247,6 @@ REDUCE = register_stage(
 # ---------------------------------------------------------------------------
 # NVIDIA sparse block union (report-only)
 # ---------------------------------------------------------------------------
-
-
-def _validate_sparse_cand(
-    _target: AcceleratorTarget,
-    shape: tuple[bool, int, int, int, int],
-    cfg: SparseUnionConfig,
-) -> None:
-    validate_sparse_union_tuning(
-        nv_tuning.SparseUnionTuning(
-            max_warps=16, rules=(nv_tuning.SparseUnionRule(per_query=shape[0], cfg=cfg),)
-        ),
-        allowed_bms=(64, 128),
-        max_hash_ucap=_HASH_UCAP,
-        vendor="NVIDIA",
-    )
 
 
 def _prepare_sparse_union(
@@ -287,58 +278,20 @@ SPARSE_UNION = register_stage(
         tuning=nv_tuning,
         rules_field=None,
         shapes=SPARSE_UNION_SHAPES,
-        space=(
-            FixedCandidate(None, reason="baseline without sparse block union"),
-            CandidateFamily(
-                nv_tuning.SparseUnionHashConfig,
-                when=Guard(
-                    "per-query hash requires >=2x block budget within NVIDIA u_cap (5120) "
-                    "and >=2 grouped queries",
-                    lambda _t, s: (
-                        s[0] and s[4] * 2 <= _HASH_UCAP and min(32, 128 // s[2], s[3]) >= 2
-                    ),
-                ),
-                axes={
-                    "bm": (64, 128),
-                    "max_gq": (16, 32),
-                    "max_ucap": _HASH_UCAP,
-                    "max_ratio": Refine(
-                        lambda _t, s: tuple(
-                            r for r in (2, 3, 4, 5, 6, 8) if r * s[4] <= _HASH_UCAP
-                        ),
-                        coarse=lambda _t, _s, vals: vals[-1],
-                    ),
-                },
-                where=(SPARSE_UNION_MIN_GROUP_GUARD,),
-            ),
-            CandidateFamily(
-                nv_tuning.SparseUnionBitonicConfig,
-                when=Guard(
-                    "per-query bitonic requires >=2x block budget within pad cap "
-                    "(4096 SM80 / 8192 other) and >=2 grouped queries",
-                    lambda t, s: (
-                        s[0] and s[4] * 2 <= _bitonic_pad(t) and min(16, 64 // s[2], s[3]) >= 2
-                    ),
-                ),
-                axes={
-                    "bm": 64,
-                    "max_gq": 16,
-                    "max_ratio": 2,
-                    "max_pad": lambda t, _s: (_bitonic_pad(t),),
-                },
-            ),
-            CandidateFamily(
-                nv_tuning.SparseUnionSharedConfig,
-                when=Guard(
-                    "shared-mask union applies when per_query=False with >=2 grouped queries",
-                    lambda _t, s: (not s[0]) and min(32, 128 // s[2], s[3]) >= 2,
-                ),
-                axes={"bm": (64, 128), "max_gq": (16, 32)},
-                where=(SPARSE_UNION_MIN_GROUP_GUARD,),
-            ),
+        space=build_sparse_union_space(
+            vendor="NVIDIA",
+            allowed_bms=(64, 128),
+            max_hash_ucap=_HASH_UCAP,
+            bitonic_max_pad=_bitonic_pad,
+            bitonic_pad_label="4096 SM80 / 8192 other",
         ),
         prod_cfg=match_sparse_union_prod,
-        validate_candidate=_validate_sparse_cand,
+        validate_candidate=make_sparse_union_validator(
+            vendor="NVIDIA",
+            max_warps=16,
+            allowed_bms=(64, 128),
+            max_hash_ucap=_HASH_UCAP,
+        ),
         prepare=_prepare_sparse_union,
     )
 )

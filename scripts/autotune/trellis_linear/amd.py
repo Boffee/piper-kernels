@@ -27,10 +27,10 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
+    bound_sort_key,
     compress_rules,
     prune_subsumed_rules,
     register_stage,
-    resolve_tuning_arch,
     triton_spills,
 )
 from ._harness import (
@@ -136,32 +136,16 @@ def build_amd_gemm_rules(
     return (*finite_rules, *tail_rules)
 
 
-def _validate_amd_gemm_cand(
-    target: AcceleratorTarget,
+def _amd_gemm_candidate_rule(
     shape: tuple[int, str],
     cfg: amd_tuning.AmdGemmTileConfig,
-) -> None:
-    base = amd_tuning.resolve_arch_tuning(target)
-    if base is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    arch_name = resolve_tuning_arch(amd_tuning, target)
+) -> amd_tuning.AmdGemmTileRule:
     rows, tier = shape
     if tier == "catchall":
-        rules = (amd_tuning.AmdGemmTileRule(cfg=cfg),)
-    elif rows <= 384:
-        rules = (
-            amd_tuning.AmdGemmTileRule(max_rows=rows, div128=(tier == "div128"), cfg=cfg),
-            base.gemm.rules[-1],
-        )
-    else:
-        rules = (
-            amd_tuning.AmdGemmTileRule(div128=True, max_out_features_lt=4096, cfg=cfg),
-            base.gemm.rules[-1],
-        )
-    amd_tuning.validate_tuning(
-        replace(base, gemm=replace(base.gemm, rules=rules)),
-        arch=arch_name,
-    )
+        return amd_tuning.AmdGemmTileRule(cfg=cfg)
+    if rows <= 384:
+        return amd_tuning.AmdGemmTileRule(max_rows=rows, div128=(tier == "div128"), cfg=cfg)
+    return amd_tuning.AmdGemmTileRule(div128=True, max_out_features_lt=4096, cfg=cfg)
 
 
 def _amd_gemm_workloads(rows: int, tier: str) -> tuple[tuple[int, int, int], ...]:
@@ -337,7 +321,7 @@ GEMM = register_stage(
         ),
         prod_cfg=_match_amd_gemm_prod,
         build_rules=build_amd_gemm_rules,
-        validate_candidate=_validate_amd_gemm_cand,
+        candidate_rule=_amd_gemm_candidate_rule,
         prepare=_prepare_amd_gemm,
     )
 )
@@ -371,35 +355,12 @@ def _match_amd_gemv_prod(
     )
 
 
-def _validate_amd_gemv_cand(
-    target: AcceleratorTarget,
-    shape: _AmdGemvShape,
-    cfg: amd_tuning.AmdGemvConfig,
-) -> None:
-    base = amd_tuning.resolve_arch_tuning(target)
-    if base is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    arch_name = resolve_tuning_arch(amd_tuning, target)
-    bs, rows, n_per_sm, max_k = shape
-    rule = amd_tuning.AmdGemvRule(
-        block_size=bs, max_rows=rows, max_n_per_sm=n_per_sm, max_in_features=max_k, cfg=cfg
-    )
-    amd_tuning.validate_tuning(
-        replace(base, gemv=replace(base.gemv, rules=(rule, base.gemv.rules[-1]))),
-        arch=arch_name,
-    )
-
-
-def _bound_sort_key(val: int | None) -> tuple[int, int]:
-    return (1, 0) if val is None else (0, val)
-
-
 def _build_multiwarp_gemv_rules(
     mw_res: list[ShapeResult[_AmdGemvShape, amd_tuning.AmdGemvConfig]],
 ) -> list[amd_tuning.AmdGemvRule]:
     ordered = sorted(
         mw_res,
-        key=lambda r: (r.shape[1], _bound_sort_key(r.shape[3]), _bound_sort_key(r.shape[2])),
+        key=lambda r: (r.shape[1], bound_sort_key(r.shape[3]), bound_sort_key(r.shape[2])),
     )
     # For M>1, LDS is already ABI-restricted to bpr<=16 (K<=4096), so omitting max_in_features=4096
     # on M>1 LDS rules keeps M>1 K>4096 falling through to Split-K while also giving multi-proj
@@ -439,7 +400,7 @@ def _build_wave_gemv_rules(
     by_bs: dict[int, list[tuple[int | None, int | None, amd_tuning.AmdGemvConfig]]] = {}
     for (bs, n_tier), bound, cfg in sorted(
         compressed,
-        key=lambda row: (-row[0][0], _bound_sort_key(row[0][1]), _bound_sort_key(row[1])),
+        key=lambda row: (-row[0][0], bound_sort_key(row[0][1]), bound_sort_key(row[1])),
     ):
         by_bs.setdefault(bs, []).append((bound, n_tier, cfg))
     # Prune within each block_size, then emit non-default block_size tiers before the universal
@@ -708,7 +669,9 @@ GEMV = register_stage(
         spill_key=lambda s, c: (s[0], s[1], s[3], c),
         prod_cfg=_match_amd_gemv_prod,
         build_rules=build_amd_gemv_rules,
-        validate_candidate=_validate_amd_gemv_cand,
+        candidate_rule=lambda s, c: amd_tuning.AmdGemvRule(
+            block_size=s[0], max_rows=s[1], max_n_per_sm=s[2], max_in_features=s[3], cfg=c
+        ),
         prepare=_prepare_amd_gemv,
         coarse_anchor_only=False,
     )
@@ -733,25 +696,6 @@ def _match_amd_gemv_fused_prod(
     )
 
 
-def _validate_amd_gemv_fused_cand(
-    target: AcceleratorTarget,
-    shape: tuple[int, int, int | None],
-    cfg: amd_tuning.AmdGemvFusedConfig,
-) -> None:
-    base = amd_tuning.resolve_arch_tuning(target)
-    if base is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    arch_name = resolve_tuning_arch(amd_tuning, target)
-    in_features, rows, n_per_sm = shape
-    rule = amd_tuning.AmdGemvFusedRule(
-        in_features=in_features, max_rows=rows, max_n_per_sm=n_per_sm, cfg=cfg
-    )
-    amd_tuning.validate_tuning(
-        replace(base, gemv_fused=replace(base.gemv_fused, rules=(rule, *base.gemv_fused.rules))),
-        arch=arch_name,
-    )
-
-
 def build_amd_gemv_fused_rules(
     report: StageReport[tuple[int, int, int | None], amd_tuning.AmdGemvFusedConfig],
 ) -> tuple[amd_tuning.AmdGemvFusedRule, ...]:
@@ -763,8 +707,8 @@ def build_amd_gemv_fused_rules(
         report.results,
         key=lambda r: (
             r.shape[0],
-            _bound_sort_key(None if r.shape[1] == max_r_by_k[r.shape[0]] else r.shape[1]),
-            _bound_sort_key(r.shape[2]),
+            bound_sort_key(None if r.shape[1] == max_r_by_k[r.shape[0]] else r.shape[1]),
+            bound_sort_key(r.shape[2]),
         ),
     )
     raw = [
@@ -925,7 +869,9 @@ GEMV_FUSED = register_stage(
         spill_key=lambda s, c: (s[0], s[1], c.num_warps),
         prod_cfg=_match_amd_gemv_fused_prod,
         build_rules=build_amd_gemv_fused_rules,
-        validate_candidate=_validate_amd_gemv_fused_cand,
+        candidate_rule=lambda s, c: amd_tuning.AmdGemvFusedRule(
+            in_features=s[0], max_rows=s[1], max_n_per_sm=s[2], cfg=c
+        ),
         prepare=_prepare_amd_gemv_fused,
         coarse_anchor_only=False,
     )

@@ -7,9 +7,11 @@ import json
 import os
 import shutil
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -788,6 +790,7 @@ def test_declarative_search_space_schema_refine_legality_and_describe() -> None:
             arch.reduce.rules, has_frozen=True, split_k=sk
         ),
         build_rules=nv_stages.build_reduce_rules,
+        candidate_rule=lambda sk, c: nv_stages.nv_tuning.ReduceRule(max_split_k=sk, cfg=c),
         prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: lambda _c: None),
     )
     with pytest.raises(ValueError, match="outside the declared search space"):
@@ -1240,59 +1243,67 @@ def test_convrot_int8_linear_rule_compression() -> None:
     )
 
 
+def _assert_stage_roundtrip[ShapeT, CfgT](
+    defn: engine.StageDefinition[ShapeT, CfgT],
+    target: AcceleratorTarget,
+    winner_for_shape: Callable[[Any, ShapeT], CfgT] | None = None,
+) -> tuple[Any, tuple[Any, ...]]:
+    assert defn.tuning is not None
+    assert defn.rules_field is not None
+    assert defn.prod_cfg is not None
+    assert defn.build_rules is not None
+    arch_name = engine.resolve_tuning_arch(defn.tuning, target)
+    base = defn.tuning.ARCH_TUNINGS[arch_name]
+    pick = defn.prod_cfg if winner_for_shape is None else winner_for_shape
+    results = tuple(
+        engine.ShapeResult(
+            shape=shape,
+            winner=pick(base, shape),
+            winner_ms=0.01,
+            winner_spills=0,
+            prod_cfg=defn.prod_cfg(base, shape),
+            prod_ms=0.01,
+            evaluated=1,
+        )
+        for shape in defn.resolve_shapes(target)
+    )
+    rules = defn.build_rules(engine.StageReport(defn.stage_id, results, 0.0, 0.0, 0.0))
+    engine.validate_stage_rules(defn, target, rules)
+    stage_obj = getattr(base, defn.rules_field)
+    rebuilt = engine.replace(base, **{defn.rules_field: engine.replace(stage_obj, rules=rules)})
+    for res in results:
+        matched = defn.prod_cfg(rebuilt, res.shape)
+        assert matched == res.winner, (arch_name, res.shape, matched, res.winner)
+    return rebuilt, rules
+
+
 def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing() -> None:
     """Verify build_amd_gemv_rules and build_amd_gemv_fused_rules round-trip every tier cleanly."""
     amd_tuning = amd_linear_stages.amd_tuning
-    base = amd_tuning.ARCH_TUNINGS["gfx1201"]
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
 
     # 1. Prepared GEMV: distinct winners across (bs, rows, n_per_sm, max_k) must not shadow each
     #    other, M>1 K<=4096 LDS rules omit redundant max_in_features=4096 and automatically cover
     #    multi-proj M=1 K>4096 (allow_splitk=False), and matching wave tiers collapse to catch-all.
-    gemv_results = []
-    for shape in amd_linear_stages.GEMV.shapes:
+    def _pick_gemv(
+        _base: object, shape: tuple[int, int, int | None, int | None]
+    ) -> amd_tuning.AmdGemvConfig:
         bs, rows, n_tier, max_k = shape
         if bs == 256 and rows <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS:
             if rows > 1 and max_k == 4096:
-                cfg: amd_tuning.AmdGemvConfig = amd_tuning.AmdGemvLdsConfig(
-                    num_warps=4 if rows == 4 else 8,
-                    rows_per_warp=1,
-                )
-            elif rows == 1 and max_k == 2048 and n_tier is None:
-                cfg = amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=2)
-            elif rows == 1 and max_k is None:
-                cfg = amd_tuning.AmdGemvSplitkConfig(warps_k=8 if n_tier == 128 else 4)
-            else:
-                cfg = amd_tuning.AmdGemvSplitkConfig(warps_k=8)
-        elif bs == 128:
-            cfg = amd_tuning.AmdGemvWaveConfig(unroll_k=4, max_split_k=8 if n_tier == 4 else 1)
-        else:
-            cfg = amd_tuning.AmdGemvWaveConfig(unroll_k=2, max_split_k=8 if n_tier == 4 else 1)
-        gemv_results.append(
-            engine.ShapeResult(
-                shape=shape,
-                winner=cfg,
-                winner_ms=0.01,
-                winner_spills=0,
-                prod_cfg=cfg,
-                prod_ms=0.01,
-                evaluated=1,
-            )
-        )
-    gemv_report = engine.StageReport(
-        name="trellis_linear.gemv (hip:gfx1201)",
-        results=tuple(gemv_results),
-        prep_s=0.0,
-        coarse_s=0.0,
-        fine_s=0.0,
-    )
-    built_gemv = amd_linear_stages.build_amd_gemv_rules(gemv_report)
+                return amd_tuning.AmdGemvLdsConfig(num_warps=4 if rows == 4 else 8, rows_per_warp=1)
+            if rows == 1 and max_k == 2048 and n_tier is None:
+                return amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=2)
+            if rows == 1 and max_k is None:
+                return amd_tuning.AmdGemvSplitkConfig(warps_k=8 if n_tier == 128 else 4)
+            return amd_tuning.AmdGemvSplitkConfig(warps_k=8)
+        if bs == 128:
+            return amd_tuning.AmdGemvWaveConfig(unroll_k=4, max_split_k=8 if n_tier == 4 else 1)
+        return amd_tuning.AmdGemvWaveConfig(unroll_k=2, max_split_k=8 if n_tier == 4 else 1)
+
+    rebuilt_arch, built_gemv = _assert_stage_roundtrip(amd_linear_stages.GEMV, gfx1201, _pick_gemv)
     # 7 multiwarp rules + 4 wave rules (bs=256 & bs=64 share the universal tail).
     assert len(built_gemv) == 11
-    rebuilt_arch = engine.replace(base, gemv=engine.replace(base.gemv, rules=built_gemv))
-    amd_tuning.validate_tuning(rebuilt_arch, arch="gfx1201")
-    for res in gemv_results:
-        matched = amd_linear_stages._match_amd_gemv_prod(rebuilt_arch, res.shape)
-        assert matched == res.winner, (res.shape, matched, res.winner)
     # Multi-projection M=1 deep-K (allow_splitk=False, bpr=32) resolves to LDS without a hack rule.
     multi_deep = amd_tuning.match_gemv_config(
         rebuilt_arch,
@@ -1306,65 +1317,21 @@ def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing
     assert isinstance(multi_deep, amd_tuning.AmdGemvLdsConfig)
 
     # 2. Fused rotquant GEMV: distinct winners across (K, rows, n_per_sm) round-trip cleanly.
-    fused_results = []
-    for idx, shape in enumerate(amd_linear_stages.GEMV_FUSED.shapes):
-        k, rows, n_tier = shape
-        nw = 16 if (k == 1024 or (k == 2048 and rows <= 2) or (k == 4096 and rows == 1)) else 32
-        rpw = (1, 2, 4, 8, 12)[(idx + rows) % 5]
-        fcfg = amd_tuning.AmdGemvFusedConfig(num_warps=nw, rows_per_warp=rpw)
-        fused_results.append(
-            engine.ShapeResult(
-                shape=shape,
-                winner=fcfg,
-                winner_ms=0.01,
-                winner_spills=0,
-                prod_cfg=fcfg,
-                prod_ms=0.01,
-                evaluated=1,
-            )
-        )
-    fused_report = engine.StageReport(
-        name="trellis_linear.gemv_fused (hip:gfx1201)",
-        results=tuple(fused_results),
-        prep_s=0.0,
-        coarse_s=0.0,
-        fine_s=0.0,
-    )
-    built_fused = amd_linear_stages.build_amd_gemv_fused_rules(fused_report)
-    rebuilt_fused_arch = engine.replace(
-        base, gemv_fused=engine.replace(base.gemv_fused, rules=built_fused)
-    )
-    amd_tuning.validate_tuning(rebuilt_fused_arch, arch="gfx1201")
-    for res in fused_results:
-        matched_f = amd_linear_stages._match_amd_gemv_fused_prod(rebuilt_fused_arch, res.shape)
-        assert matched_f == res.winner, (res.shape, matched_f, res.winner)
+    fused_idx = {s: idx for idx, s in enumerate(amd_linear_stages.GEMV_FUSED.shapes)}
 
-    # 3. Shared prune_subsumed_rules keeps NVIDIA GEMV rule building lossless across all 48 shapes.
-    nv_tuning = nv_linear_stages.nv_tuning
-    sm120 = nv_tuning.ARCH_TUNINGS["sm120"]
-    nv_results = tuple(
-        engine.ShapeResult(
-            shape=shape,
-            winner=nv_linear_stages._match_nv_gemv_prod(sm120, shape),
-            winner_ms=0.01,
-            winner_spills=0,
-            prod_cfg=nv_linear_stages._match_nv_gemv_prod(sm120, shape),
-            prod_ms=0.01,
-            evaluated=1,
-        )
-        for shape in nv_linear_stages.GEMV.shapes
-    )
-    nv_built = nv_linear_stages.build_nvidia_gemv_rules(
-        engine.StageReport("trellis_linear.gemv (cuda:sm120)", nv_results, 0.0, 0.0, 0.0)
-    )
-    nv_rebuilt = engine.replace(sm120, gemv=engine.replace(sm120.gemv, rules=nv_built))
-    nv_tuning.validate_tuning(nv_rebuilt, arch="sm120")
-    for res in nv_results:
-        assert nv_linear_stages._match_nv_gemv_prod(nv_rebuilt, res.shape) == res.winner
+    def _pick_fused(
+        _base: object, shape: tuple[int, int, int | None]
+    ) -> amd_tuning.AmdGemvFusedConfig:
+        k, rows, _ = shape
+        nw = 16 if (k == 1024 or (k == 2048 and rows <= 2) or (k == 4096 and rows == 1)) else 32
+        rpw = (1, 2, 4, 8, 12)[(fused_idx[shape] + rows) % 5]
+        return amd_tuning.AmdGemvFusedConfig(num_warps=nw, rows_per_warp=rpw)
+
+    _assert_stage_roundtrip(amd_linear_stages.GEMV_FUSED, gfx1201, _pick_fused)
 
 
 def test_convrot_int8_conv3d_rule_compression() -> None:
-    """Verify ConvRot INT8 Conv3D autotune describe, 100% coverage, and lossless rule builders."""
+    """Verify ConvRot INT8 Conv3D autotune describe, 100% coverage, and INT8 parity helper."""
     sm120 = AcceleratorTarget("cuda", "sm120")
     sm89 = AcceleratorTarget("cuda", "sm89")
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
@@ -1379,108 +1346,6 @@ def test_convrot_int8_conv3d_rule_compression() -> None:
         desc = engine.describe_stage_space(stage_defn, tgt)
         assert token in desc
         assert f"Production coverage: {cov}" in desc
-
-    # Round-trip NVIDIA preparation and convolution production winners through rule builders.
-    nv_sm120 = nv_conv3d_stages.nv_tuning.ARCH_TUNINGS["sm120"]
-    nv_prep_results = tuple(
-        engine.ShapeResult(
-            shape=shape,
-            winner=nv_conv3d_stages._match_nvidia_preparation_prod(nv_sm120, shape),
-            winner_ms=0.1,
-            winner_spills=0,
-            prod_cfg=nv_conv3d_stages._match_nvidia_preparation_prod(nv_sm120, shape),
-            prod_ms=0.1,
-            evaluated=1,
-        )
-        for shape in nv_conv3d_stages.PREPARATION.shapes
-    )
-    nv_prep_rules = nv_conv3d_stages.build_nvidia_preparation_rules(
-        engine.StageReport("convrot_int8_conv3d.preparation", nv_prep_results, 0.0, 0.0, 0.0)
-    )
-    nv_prep_rebuilt = engine.replace(
-        nv_sm120, preparation=engine.replace(nv_sm120.preparation, rules=nv_prep_rules)
-    )
-    nv_conv3d_stages.nv_tuning.validate_tuning(nv_prep_rebuilt, arch="sm120")
-    for res in nv_prep_results:
-        assert (
-            nv_conv3d_stages._match_nvidia_preparation_prod(nv_prep_rebuilt, res.shape)
-            == res.winner
-        )
-
-    nv_conv_results = tuple(
-        engine.ShapeResult(
-            shape=shape,
-            winner=nv_conv3d_stages._match_nvidia_convolution_prod(nv_sm120, shape),
-            winner_ms=0.1,
-            winner_spills=0,
-            prod_cfg=nv_conv3d_stages._match_nvidia_convolution_prod(nv_sm120, shape),
-            prod_ms=0.1,
-            evaluated=1,
-        )
-        for shape in nv_conv3d_stages.CONVOLUTION.shapes
-    )
-    nv_conv_rules = nv_conv3d_stages.build_nvidia_convolution_rules(
-        engine.StageReport("convrot_int8_conv3d.convolution", nv_conv_results, 0.0, 0.0, 0.0)
-    )
-    nv_conv_rebuilt = engine.replace(
-        nv_sm120, convolution=engine.replace(nv_sm120.convolution, rules=nv_conv_rules)
-    )
-    nv_conv3d_stages.nv_tuning.validate_tuning(nv_conv_rebuilt, arch="sm120")
-    for res in nv_conv_results:
-        assert (
-            nv_conv3d_stages._match_nvidia_convolution_prod(nv_conv_rebuilt, res.shape)
-            == res.winner
-        )
-
-    # Round-trip AMD preparation and convolution production winners through rule builders.
-    amd_1201 = amd_conv3d_stages.amd_tuning.ARCH_TUNINGS["gfx1201"]
-    amd_prep_results = tuple(
-        engine.ShapeResult(
-            shape=shape,
-            winner=amd_conv3d_stages._match_amd_preparation_prod(amd_1201, shape),
-            winner_ms=0.1,
-            winner_spills=0,
-            prod_cfg=amd_conv3d_stages._match_amd_preparation_prod(amd_1201, shape),
-            prod_ms=0.1,
-            evaluated=1,
-        )
-        for shape in amd_conv3d_stages.PREPARATION.shapes
-    )
-    amd_prep_rules = amd_conv3d_stages.build_amd_preparation_rules(
-        engine.StageReport("convrot_int8_conv3d.preparation", amd_prep_results, 0.0, 0.0, 0.0)
-    )
-    amd_prep_rebuilt = engine.replace(
-        amd_1201, preparation=engine.replace(amd_1201.preparation, rules=amd_prep_rules)
-    )
-    amd_conv3d_stages.amd_tuning.validate_tuning(amd_prep_rebuilt, arch="gfx1201")
-    for res in amd_prep_results:
-        assert (
-            amd_conv3d_stages._match_amd_preparation_prod(amd_prep_rebuilt, res.shape) == res.winner
-        )
-
-    amd_conv_results = tuple(
-        engine.ShapeResult(
-            shape=shape,
-            winner=amd_conv3d_stages._match_amd_convolution_prod(amd_1201, shape),
-            winner_ms=0.1,
-            winner_spills=0,
-            prod_cfg=amd_conv3d_stages._match_amd_convolution_prod(amd_1201, shape),
-            prod_ms=0.1,
-            evaluated=1,
-        )
-        for shape in amd_conv3d_stages.CONVOLUTION.shapes
-    )
-    amd_conv_rules = amd_conv3d_stages.build_amd_convolution_rules(
-        engine.StageReport("convrot_int8_conv3d.convolution", amd_conv_results, 0.0, 0.0, 0.0)
-    )
-    amd_conv_rebuilt = engine.replace(
-        amd_1201, convolution=engine.replace(amd_1201.convolution, rules=amd_conv_rules)
-    )
-    amd_conv3d_stages.amd_tuning.validate_tuning(amd_conv_rebuilt, arch="gfx1201")
-    for res in amd_conv_results:
-        assert (
-            amd_conv3d_stages._match_amd_convolution_prod(amd_conv_rebuilt, res.shape) == res.winner
-        )
 
     # INT8 preparation parity permits rare <=1-LSB FP32 tie-crossings and rejects real drift.
     ref_q = torch.zeros(4096, dtype=torch.int8)
@@ -1499,24 +1364,8 @@ def test_convrot_int8_conv3d_rule_compression() -> None:
 
 def test_convrot_int8_conv3d_amd_boundaries_and_zero_spill() -> None:
     """Verify AMD Conv3D rule-builder boundary contracts and live RDNA4 zero-spill probes."""
-    amd_1201 = amd_conv3d_stages.amd_tuning.ARCH_TUNINGS["gfx1201"]
-    amd_conv_results = tuple(
-        engine.ShapeResult(
-            shape=shape,
-            winner=amd_conv3d_stages._match_amd_convolution_prod(amd_1201, shape),
-            winner_ms=0.1,
-            winner_spills=0,
-            prod_cfg=amd_conv3d_stages._match_amd_convolution_prod(amd_1201, shape),
-            prod_ms=0.1,
-            evaluated=1,
-        )
-        for shape in amd_conv3d_stages.CONVOLUTION.shapes
-    )
-    amd_conv_rules = amd_conv3d_stages.build_amd_convolution_rules(
-        engine.StageReport("convrot_int8_conv3d.convolution", amd_conv_results, 0.0, 0.0, 0.0)
-    )
-    amd_conv_rebuilt = engine.replace(
-        amd_1201, convolution=engine.replace(amd_1201.convolution, rules=amd_conv_rules)
+    amd_conv_rebuilt, _ = _assert_stage_roundtrip(
+        amd_conv3d_stages.CONVOLUTION, AcceleratorTarget("hip", "gfx1201")
     )
     # Narrow outputs / tiny rows keep block_n=64; unaligned outputs (384) keep wide 128-col tiles.
     assert (
@@ -1621,41 +1470,6 @@ def test_qkv_prepare_autotune_describe_and_rule_compression() -> None:
     assert qkv_prepare_stages.match_prepare_config(rules, head_dim=64, total_tokens=256) == c1
     assert qkv_prepare_stages.match_prepare_config(rules, head_dim=128, total_tokens=1) == c4
     assert qkv_prepare_stages.match_prepare_config(rules, head_dim=256, total_tokens=1) == c1
-
-    # Round-trip SM120 and gfx1201 production winners losslessly through build_prepare_rules.
-    for tuning_mod, arch_name, stage_defn in (
-        (qkv_prepare_stages.nv_tuning, "sm120", qkv_prepare_stages.CUDA_PREPARE),
-        (qkv_prepare_stages.amd_tuning, "gfx1201", qkv_prepare_stages.HIP_PREPARE),
-    ):
-        base = tuning_mod.ARCH_TUNINGS[arch_name]
-        prod_results = tuple(
-            engine.ShapeResult(
-                shape=shape,
-                winner=qkv_prepare_stages.match_prepare_config(
-                    base.prepare.rules, head_dim=shape[0], total_tokens=shape[1]
-                ),
-                winner_ms=0.01,
-                winner_spills=0,
-                prod_cfg=qkv_prepare_stages.match_prepare_config(
-                    base.prepare.rules, head_dim=shape[0], total_tokens=shape[1]
-                ),
-                prod_ms=0.01,
-                evaluated=1,
-            )
-            for shape in stage_defn.shapes
-        )
-        rebuilt_rules = qkv_prepare_stages.build_prepare_rules(
-            engine.StageReport("qkv_prepare.prepare", prod_results, 0.0, 0.0, 0.0)
-        )
-        rebuilt_arch = engine.replace(
-            base, prepare=engine.replace(base.prepare, rules=rebuilt_rules)
-        )
-        tuning_mod.validate_tuning(rebuilt_arch, arch=arch_name)
-        for res in prod_results:
-            matched = qkv_prepare_stages.match_prepare_config(
-                rebuilt_arch.prepare.rules, head_dim=res.shape[0], total_tokens=res.shape[1]
-            )
-            assert matched == res.winner, (arch_name, res.shape, matched, res.winner)
 
     if rdna4_available():
         dev = torch.device("cuda:0")
@@ -1809,3 +1623,98 @@ def test_convrot_int8_sm8x_tier_smoothing_caps_distinct_configs() -> None:
     assert [r.cfg.block_m for r in catch_all] == sorted(r.cfg.block_m for r in catch_all)
     assert catch_all[0].cfg == c_16_a
     assert catch_all[-1].cfg == c_gluon_128
+
+
+def test_composable_series_and_candidate_rule_primitives() -> None:
+    """Verify 1-D series smoothing/RLE helpers and StageDefinition.candidate_rule guards."""
+    assert sorted([None, 512, 64, 128], key=engine.bound_sort_key) == [64, 128, 512, None]
+    assert engine.collapse_interior_ties(["a", "b", "a", "c", "d", "c"]) == [
+        "a",
+        "a",
+        "a",
+        "c",
+        "c",
+        "c",
+    ]
+    assert engine.enforce_monotonic_key([16, 64, 32, 128], key=int) == [16, 64, 64, 128]
+    assert engine.enforce_monotonic_key([16, 256, 64, 128], key=int, preserve_last=True) == [
+        16,
+        128,
+        128,
+        128,
+    ]
+    assert engine.cap_tier_keys(
+        [16, 32, 64, 256, 1024],
+        [16, 32, 64, 128, 128],
+        key=int,
+        limit=3,
+        can_promote=lambda w, _cur, nxt: w >= nxt,
+    ) == [16, 16, 64, 128, 128]
+    assert engine.collapse_runs([(96, "a"), (64, "a"), (1280, "b")], min_bound=127) == [
+        (127, "a"),
+        (None, "b"),
+    ]
+    assert engine.collapse_runs([(None, "z"), (256, "z"), (64, "a")]) == [(64, "a"), (None, "z")]
+    assert engine.prune_identical_tiers(
+        {None: [(None, "b")], 64: [(None, "a")], 256: [(None, "b")], 512: [(None, "b")]}
+    ) == [64, None]
+
+    # StageDefinition rejects conflicting or report-only candidate_rule declarations.
+    dummy_space = (engine.FixedCandidate(1, reason="test"),)
+    with pytest.raises(ValueError, match="at most one"):
+        engine.StageDefinition(
+            stage_id="test.conflict",
+            backends=("cuda",),
+            description="conflict test",
+            shapes=(1,),
+            space=dummy_space,
+            prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
+            tuning=nv_conv3d_stages.nv_tuning,
+            rules_field="preparation",
+            candidate_rule=lambda _s, c: c,
+            validate_candidate=lambda _t, _s, _c: None,
+        )
+    with pytest.raises(ValueError, match="writable tuning"):
+        engine.StageDefinition(
+            stage_id="test.report_only",
+            backends=("cuda",),
+            description="report-only test",
+            shapes=(1,),
+            space=dummy_space,
+            prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
+            tuning=nv_conv3d_stages.nv_tuning,
+            rules_field=None,
+            candidate_rule=lambda _s, c: c,
+        )
+    with pytest.raises(ValueError, match="build_rules"):
+        engine.StageDefinition(
+            stage_id="test.no_build_rules",
+            backends=("cuda",),
+            description="missing build_rules test",
+            shapes=(1,),
+            space=dummy_space,
+            prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
+            tuning=nv_conv3d_stages.nv_tuning,
+            rules_field="preparation",
+            candidate_rule=lambda _s, c: c,
+        )
+    with pytest.raises(ValueError, match="candidate_rule or validate_candidate"):
+        engine.StageDefinition(
+            stage_id="test.no_validator",
+            backends=("cuda",),
+            description="missing validator test",
+            shapes=(1,),
+            space=dummy_space,
+            prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
+            tuning=nv_conv3d_stages.nv_tuning,
+            rules_field="preparation",
+            build_rules=lambda _r: (),
+        )
+    lossy_prep = engine.replace(
+        nv_conv3d_stages.PREPARATION,
+        build_rules=lambda report: (
+            nv_conv3d_stages.nv_tuning.NvidiaPreparationRule(cfg=report.results[-1].winner),
+        ),
+    )
+    with pytest.raises(ValueError, match="round-trip mismatch"):
+        engine.validate_stage_space(lossy_prep)

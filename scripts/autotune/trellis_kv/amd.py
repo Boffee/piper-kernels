@@ -12,15 +12,14 @@ from piper_kernels.attention._trellis_kv._amd import backend as amd_backend
 from piper_kernels.attention._trellis_kv._amd import kernels as amd_kernels
 from piper_kernels.attention._trellis_kv._amd import tuning as amd_tuning
 from piper_kernels.attention._trellis_kv._tuning import (
+    ReduceRule,
     Rule,
     SparseUnionConfig,
     TailConfig,
-    validate_sparse_union_tuning,
 )
 
 from ..engine import (
     CandidateFamily,
-    FixedCandidate,
     Guard,
     Refine,
     StageDefinition,
@@ -29,11 +28,13 @@ from ..engine import (
 )
 from ._harness import (
     REDUCE_SHAPES,
-    SPARSE_UNION_MIN_GROUP_GUARD,
     SPARSE_UNION_SHAPES,
     TAIL_SHAPES,
+    build_dm_rules,
     build_reduce_rules,
+    build_sparse_union_space,
     make_frozen_spill_probe,
+    make_sparse_union_validator,
     match_sparse_union_prod,
     prepare_frozen_stage,
     prepare_reduce_stage,
@@ -102,6 +103,8 @@ FROZEN = register_stage(
         ),
         spill_key=lambda s, c: (s[0], type(c), c.bm, c.warps, c.tile),
         prod_cfg=lambda arch, s: amd_tuning.match_rule(arch.frozen.rules, head_dim=s[0], m=s[1]),
+        build_rules=build_dm_rules,
+        candidate_rule=lambda s, c: Rule(d=s[0], max_m=s[1], cfg=c),
         prepare=_prepare_frozen,
     )
 )
@@ -163,6 +166,8 @@ TAIL = register_stage(
         ),
         spill_key=lambda s, c: (s[0], c),
         prod_cfg=lambda arch, s: amd_tuning.match_rule(arch.tail.rules, head_dim=s[0], m=s[1]),
+        build_rules=build_dm_rules,
+        candidate_rule=lambda s, c: Rule(d=s[0], max_m=s[1], cfg=c),
         prepare=_prepare_tail,
     )
 )
@@ -193,6 +198,7 @@ REDUCE = register_stage(
             arch.reduce.rules, has_frozen=True, split_k=sk
         ),
         build_rules=build_reduce_rules,
+        candidate_rule=lambda sk, c: ReduceRule(max_split_k=sk, cfg=c),
         prepare=prepare_reduce_stage,
     )
 )
@@ -201,21 +207,6 @@ REDUCE = register_stage(
 # ---------------------------------------------------------------------------
 # AMD sparse block union (report-only)
 # ---------------------------------------------------------------------------
-
-
-def _validate_sparse_cand(
-    _target: AcceleratorTarget,
-    shape: tuple[bool, int, int, int, int],
-    cfg: SparseUnionConfig,
-) -> None:
-    validate_sparse_union_tuning(
-        amd_tuning.SparseUnionTuning(
-            max_warps=8, rules=(amd_tuning.SparseUnionRule(per_query=shape[0], cfg=cfg),)
-        ),
-        allowed_bms=(64, 128, 256),
-        max_hash_ucap=_HASH_UCAP,
-        vendor="AMD",
-    )
 
 
 def _prepare_sparse_union(
@@ -247,51 +238,20 @@ SPARSE_UNION = register_stage(
         tuning=amd_tuning,
         rules_field=None,
         shapes=SPARSE_UNION_SHAPES,
-        space=(
-            FixedCandidate(None, reason="baseline without sparse block union"),
-            CandidateFamily(
-                amd_tuning.SparseUnionHashConfig,
-                when=Guard(
-                    "per-query hash requires >=2x block budget within AMD u_cap (2560) "
-                    "and >=2 grouped queries",
-                    lambda _t, s: (
-                        s[0] and s[4] * 2 <= _HASH_UCAP and min(32, 256 // s[2], s[3]) >= 2
-                    ),
-                ),
-                axes={
-                    "bm": (64, 128, 256),
-                    "max_gq": (16, 32),
-                    "max_ucap": _HASH_UCAP,
-                    "max_ratio": Refine(
-                        lambda _t, s: tuple(
-                            r for r in (2, 3, 4, 5, 6, 8) if r * s[4] <= _HASH_UCAP
-                        ),
-                        coarse=lambda _t, _s, vals: vals[-1],
-                    ),
-                },
-                where=(SPARSE_UNION_MIN_GROUP_GUARD,),
-            ),
-            CandidateFamily(
-                amd_tuning.SparseUnionBitonicConfig,
-                when=Guard(
-                    "per-query bitonic requires >=2x block budget within pad cap (8192) "
-                    "and >=2 grouped queries",
-                    lambda _t, s: s[0] and s[4] * 2 <= 8192 and min(16, 64 // s[2], s[3]) >= 2,
-                ),
-                axes={"bm": 64, "max_gq": 16, "max_ratio": 2, "max_pad": 8192},
-            ),
-            CandidateFamily(
-                amd_tuning.SparseUnionSharedConfig,
-                when=Guard(
-                    "shared-mask union applies when per_query=False with >=2 grouped queries",
-                    lambda _t, s: (not s[0]) and min(32, 256 // s[2], s[3]) >= 2,
-                ),
-                axes={"bm": (64, 128, 256), "max_gq": (16, 32)},
-                where=(SPARSE_UNION_MIN_GROUP_GUARD,),
-            ),
+        space=build_sparse_union_space(
+            vendor="AMD",
+            allowed_bms=(64, 128, 256),
+            max_hash_ucap=_HASH_UCAP,
+            bitonic_max_pad=8192,
+            bitonic_pad_label="8192",
         ),
         prod_cfg=match_sparse_union_prod,
-        validate_candidate=_validate_sparse_cand,
+        validate_candidate=make_sparse_union_validator(
+            vendor="AMD",
+            max_warps=8,
+            allowed_bms=(64, 128, 256),
+            max_hash_ucap=_HASH_UCAP,
+        ),
         prepare=_prepare_sparse_union,
     )
 )
