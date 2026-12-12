@@ -274,7 +274,7 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/linear/convrot/int8/test_splitk.py": 1,
     "tests/linear/convrot/int8/test_triton.py": 3,
     "tests/linear/convrot/int8/test_tuning.py": 1,
-    "tests/linear/convrot/trellis/test_trellis_linear.py": 2,
+    "tests/linear/convrot/trellis/test_trellis_linear.py": 1,
     "tests/linear/test_device_context_gpu.py": 3,
     "tests/linear/test_device_launches.py": 8,
     "tests/linear/test_linear_prepared.py": 2,
@@ -2856,6 +2856,7 @@ _BANNED_OPS_VALIDATION_MODULES = frozenset(
         "_tuning",
         "policy",
         "_policy",
+        "runtime",
     }
 )
 _BANNED_SHARED_KERNEL_CONTRACT_SUFFIXES = ("Plan", "Inputs", "Operands", "Backend", "Candidate")

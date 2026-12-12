@@ -12,7 +12,9 @@ import math
 from collections.abc import Sequence
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 
+from piper_kernels._triton.runtime import supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops._linear._dispatch import (
     empty_linear_output,
@@ -26,6 +28,7 @@ from .contracts import (
     LinearPlanInputs,
     TrellisLinearBackend,
     TrellisMultiGemvOperands,
+    align16,
     default_w8a8_scratch_budget,
     w8a8_chunk_rows,
 )
@@ -33,14 +36,8 @@ from .contracts import (
 _SUPPORTED_OUTPUT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
-def _align16(value: int) -> int:
-    if value % 16 == 0:
-        return 16
-    if value % 8 == 0:
-        return 8
-    if value % 4 == 0:
-        return 4
-    return 1
+def _tensor_ptr_align16(tensor: torch.Tensor) -> int:
+    return 16 if isinstance(tensor, FakeTensor) else align16(tensor.data_ptr())
 
 
 def select_backend(target: AcceleratorTarget) -> TrellisLinearBackend | None:
@@ -59,14 +56,16 @@ def select_backend(target: AcceleratorTarget) -> TrellisLinearBackend | None:
 def _require_int8_backend(
     tensor: torch.Tensor,
     target: AcceleratorTarget | None,
-    *,
-    label: str,
 ) -> tuple[AcceleratorTarget, convrot_int8_backend.LinearBackend]:
     resolved_target = AcceleratorTarget.from_device(tensor.device) if target is None else target
-    int8_backend = convrot_int8_backend.select_linear_backend(tensor, target=resolved_target)
+    int8_backend = (
+        convrot_int8_backend.select_linear_backend(tensor, target=resolved_target)
+        if resolved_target.is_supported and (target is not None or supports_device(tensor.device))
+        else None
+    )
     if int8_backend is None:
         raise ValueError(
-            f"{label} requires a supported ConvRot INT8 GPU backend, got {tensor.device}"
+            f"ConvRot Trellis linear requires a supported CUDA or ROCm GPU, got {tensor.device}"
         )
     return resolved_target, int8_backend
 
@@ -139,9 +138,9 @@ def _single_plan_inputs(
         stream_bytes=stream_bytes,
         min_stream_bytes=stream_bytes,
         x_ptr_align=x_ptr_align,
-        bs_ptr_align=_align16(bitstreams.data_ptr()),
-        bs_len_align=_align16(stream_bytes),
-        bscale_ptr_align=_align16(block_scales.data_ptr()),
+        bs_ptr_align=_tensor_ptr_align16(bitstreams),
+        bs_len_align=align16(stream_bytes),
+        bscale_ptr_align=_tensor_ptr_align16(block_scales),
         has_bias=bias is not None,
     )
 
@@ -159,6 +158,7 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     *,
     int8_backend: convrot_int8_backend.LinearBackend,
     target: AcceleratorTarget | None = None,
+    backend: TrellisLinearBackend | None = None,
 ) -> torch.Tensor:
     """Execute ConvRot Trellis W8A8 linear on a rotated, quantized INT8 input."""
     out_features, blocks_per_row = block_scales.shape
@@ -179,10 +179,10 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     s_1d = input_scale.reshape(rows).contiguous()
     output = torch.empty((rows, out_features), device=input_qdata.device, dtype=logical_dtype)
 
-    backend = select_backend(resolved_target)
+    resolved_backend = select_backend(resolved_target) if backend is None else backend
     scratch_budget = default_w8a8_scratch_budget(rows)
-    if backend is not None:
-        plan = backend.plan_prepared(
+    if resolved_backend is not None:
+        plan = resolved_backend.plan_prepared(
             _single_plan_inputs(
                 resolved_target,
                 q_2d,
@@ -190,7 +190,7 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
                 block_scales,
                 bias,
                 block_size=block_size,
-                x_ptr_align=_align16(q_2d.data_ptr()),
+                x_ptr_align=_tensor_ptr_align16(q_2d),
             )
         )
         scratch_budget = plan.scratch_budget
@@ -248,7 +248,7 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     return output.reshape(*leading_shape, out_features)
 
 
-def linear_prepared(
+def linear_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     input_qdata: torch.Tensor,
     input_scale: torch.Tensor,
     bitstreams: torch.Tensor,
@@ -260,11 +260,10 @@ def linear_prepared(
     logical_dtype: torch.dtype,
     *,
     target: AcceleratorTarget | None = None,
+    backend: TrellisLinearBackend | None = None,
 ) -> torch.Tensor:
     """Execute ConvRot Trellis W8A8 linear on an already prepared INT8 input."""
-    resolved_target, int8_backend = _require_int8_backend(
-        input_qdata, target, label="Prepared INT8 ConvRot Trellis linear"
-    )
+    resolved_target, int8_backend = _require_int8_backend(input_qdata, target)
     return _linear_w8a8_prepared(
         input_qdata,
         input_scale,
@@ -277,6 +276,7 @@ def linear_prepared(
         logical_dtype,
         int8_backend=int8_backend,
         target=resolved_target,
+        backend=backend,
     )
 
 
@@ -370,8 +370,8 @@ def _linear_w8a8(
         input_2d, group_size, target=resolved_target
     )
     return _linear_w8a8_prepared(
-        input_qdata.reshape(*leading_shape, in_features),
-        input_scale.reshape(leading_shape),
+        input_qdata,
+        input_scale,
         bitstreams,
         block_scales,
         scale,
@@ -381,7 +381,7 @@ def _linear_w8a8(
         input.dtype,
         int8_backend=int8_backend,
         target=resolved_target,
-    )
+    ).reshape(*leading_shape, out_features)
 
 
 def linear(
@@ -395,7 +395,7 @@ def linear(
     group_size: int,
 ) -> torch.Tensor:
     """Execute ConvRot Trellis W8A8 linear via fused kernels or chunked scratch decode."""
-    target, int8_backend = _require_int8_backend(input, None, label="ConvRot Trellis linear")
+    target, int8_backend = _require_int8_backend(input, None)
     return _linear_w8a8(
         input,
         bitstreams,
@@ -552,10 +552,10 @@ def _try_launch_fused_multi_w8a8(
             num_projs=slots.num_projs,
             stream_bytes=slots.total_stream_bytes,
             min_stream_bytes=min(active_bs_bytes),
-            x_ptr_align=_align16(input_qdata.data_ptr()),
-            bs_ptr_align=min(_align16(t.data_ptr()) for t in active_bs),
-            bs_len_align=min(_align16(n) for n in active_bs_bytes),
-            bscale_ptr_align=min(_align16(t.data_ptr()) for t in active_bsc),
+            x_ptr_align=_tensor_ptr_align16(input_qdata),
+            bs_ptr_align=min(_tensor_ptr_align16(t) for t in active_bs),
+            bs_len_align=min(align16(n) for n in active_bs_bytes),
+            bscale_ptr_align=min(_tensor_ptr_align16(t) for t in active_bsc),
             has_bias=slots.bias_mask != 0,
             bias_mask=slots.bias_mask,
         )
@@ -580,9 +580,7 @@ def linear_prepared_multi(
     target: AcceleratorTarget | None = None,
 ) -> list[torch.Tensor]:
     """Execute sibling ConvRot Trellis W8A8 projections on one prepared INT8 activation."""
-    resolved_target, int8_backend = _require_int8_backend(
-        input_qdata, target, label="Prepared INT8 ConvRot Trellis linear"
-    )
+    resolved_target, int8_backend = _require_int8_backend(input_qdata, target)
 
     num_projs = len(bitstreams)
     leading_shape = input_qdata.shape[:-1]

@@ -26,6 +26,8 @@ from _compile_capture import TargetCapturePass
 from _nvidia_resources import capture_cuda_spill_stores
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.autograd import forward_ad
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn import functional as F  # noqa: N812
 from torch.profiler import ProfilerActivity, profile
 from triton.backends.compiler import GPUTarget
@@ -40,7 +42,6 @@ from piper_kernels.ops._linear.convrot.trellis._compile import compile_trellis_k
 from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nvidia_tuning
 from piper_kernels.ops._linear.convrot.trellis.contracts import LinearPlanInputs
-from piper_kernels.ops._linear.convrot.trellis.dispatch import linear as triton_trellis_linear
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from piper_kernels.weights.trellis import (
     TrellisHessian,
@@ -3471,8 +3472,10 @@ def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
     if dtype is not torch.float32:
         biases.append(torch.randn(out_features, dtype=torch.float32, device="cuda"))
 
-    expect_gluon = rows <= (
-        128 if AcceleratorTarget.from_device(x.device).is_cuda_capability(8, 9) else 256
+    nv_arch = nvidia_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(x.device))
+    assert nv_arch is not None
+    expect_gluon = rows <= nvidia_tuning.gemm_max_rows(
+        nv_arch, out_features=out_features, in_features=in_features
     )
     for active_bias in biases:
         actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, w_trellis, b))
@@ -4213,14 +4216,14 @@ def test_gpu_pin_memory_h2d_copy_and_direct_zero_k(variable_rows: bool) -> None:
         atol=1e-6,
     )
 
-    # Direct Triton entrypoints must handle K == 0 cleanly without ZeroDivisionError.
+    # Direct custom-op entrypoints must handle K == 0 cleanly without ZeroDivisionError.
     if not variable_rows:
         empty_w = _make_weight(8, 0, block_size=128, group_size=64, device="cuda", seed=822)
         bias = torch.randn(8, dtype=torch.float32, device="cuda")
         for rows in (1, 16):
             x = torch.empty(rows, 0, dtype=torch.bfloat16, device="cuda")
             assert torch.equal(
-                triton_trellis_linear(
+                torch.ops.piper_kernels.convrot_trellis_linear.default(
                     x,
                     empty_w.bitstreams,
                     empty_w.block_scales,
@@ -4233,7 +4236,7 @@ def test_gpu_pin_memory_h2d_copy_and_direct_zero_k(variable_rows: bool) -> None:
                 torch.zeros(rows, 8, dtype=torch.bfloat16, device="cuda"),
             )
             assert torch.equal(
-                triton_trellis_linear(
+                torch.ops.piper_kernels.convrot_trellis_linear.default(
                     x,
                     empty_w.bitstreams,
                     empty_w.block_scales,
@@ -5619,3 +5622,200 @@ def test_trellis_embedding_rejects_invalid_weights_and_indices() -> None:
     if torch.cuda.is_available():
         with pytest.raises(RuntimeError):
             F.embedding(torch.tensor([0, 1], device="cuda"), table)
+
+
+def test_forward_mode_ad_rejected_on_trellis_linear_entry_points() -> None:
+    weight = _make_weight(8, 256, block_size=128, group_size=64, dtype=torch.bfloat16)
+    x = torch.randn(2, 256, dtype=torch.bfloat16)
+    bias = torch.zeros(8, dtype=torch.float32)
+
+    with forward_ad.dual_level():
+        dual_x = forward_ad.make_dual(x, torch.ones_like(x))
+        dual_bias = forward_ad.make_dual(bias, torch.ones_like(bias))
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            F.linear(dual_x, weight)
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            F.linear(x, weight, dual_bias)
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            linear(dual_x, weight)
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            prepare_input(dual_x, weight)
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            linear_projections(dual_x, [weight, weight])
+
+
+def test_direct_custom_ops_cpu_validation_and_error_precedence() -> None:
+    w0 = _make_weight(8, 256, block_size=128, group_size=64, dtype=torch.bfloat16, seed=1601)
+    w1 = _make_weight(12, 256, block_size=128, group_size=64, dtype=torch.bfloat16, seed=1602)
+    x_cpu = torch.randn(2, 256, dtype=torch.bfloat16)
+    q_cpu = torch.randint(-127, 127, (2, 256), dtype=torch.int8)
+    s_cpu = torch.ones(2, dtype=torch.float32)
+
+    # Metadata errors precede CPU rejection on direct custom_op calls.
+    with pytest.raises(ValueError, match="expected 256"):
+        torch.ops.piper_kernels.convrot_trellis_linear.default(
+            torch.randn(2, 128, dtype=torch.bfloat16),
+            w0.bitstreams,
+            w0.block_scales,
+            w0.scale,
+            w0.row_offsets,
+            None,
+            w0.block_size,
+            w0.group_size,
+        )
+    with pytest.raises(ValueError, match="bias must have shape"):
+        torch.ops.piper_kernels.convrot_trellis_linear.default(
+            x_cpu,
+            w0.bitstreams,
+            w0.block_scales,
+            w0.scale,
+            w0.row_offsets,
+            torch.zeros(3, dtype=torch.float32),
+            w0.block_size,
+            w0.group_size,
+        )
+    with pytest.raises(ValueError, match="logical_dtype"):
+        torch.ops.piper_kernels.convrot_trellis_linear.default(
+            q_cpu,
+            w0.bitstreams,
+            w0.block_scales,
+            w0.scale,
+            w0.row_offsets,
+            None,
+            w0.block_size,
+            w0.group_size,
+            s_cpu,
+            None,
+        )
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        torch.ops.piper_kernels.convrot_trellis_linear.default(
+            x_cpu,
+            w0.bitstreams,
+            w0.block_scales,
+            w0.scale,
+            w0.row_offsets,
+            None,
+            w0.block_size,
+            w0.group_size,
+        )
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        torch.ops.piper_kernels.convrot_trellis_linear.default(
+            q_cpu,
+            w0.bitstreams,
+            w0.block_scales,
+            w0.scale,
+            w0.row_offsets,
+            None,
+            w0.block_size,
+            w0.group_size,
+            s_cpu,
+            torch.bfloat16,
+        )
+    with pytest.raises(ValueError, match="expected 256"):
+        torch.ops.piper_kernels.convrot_trellis_linear_projections.default(
+            torch.randint(-127, 127, (2, 128), dtype=torch.int8),
+            s_cpu,
+            [w0.bitstreams, w1.bitstreams],
+            [w0.block_scales, w1.block_scales],
+            [w0.scale, w1.scale],
+            [w0.row_offsets, w1.row_offsets],
+            [None, None],
+            w0.block_size,
+            torch.bfloat16,
+        )
+    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
+        torch.ops.piper_kernels.convrot_trellis_linear_projections.default(
+            q_cpu,
+            s_cpu,
+            [w0.bitstreams, w1.bitstreams],
+            [w0.block_scales, w1.block_scales],
+            [w0.scale, w1.scale],
+            [w0.row_offsets, w1.row_offsets],
+            [None, None],
+            w0.block_size,
+            torch.bfloat16,
+        )
+
+
+def test_direct_custom_ops_dynamic_symint_fake_tracing() -> None:
+    # Dynamic SymInt FakeTensor tracing must not specialize symbolic dims or block_size/group_size.
+    shape_env = ShapeEnv(specialize_zero_one=False)
+    with FakeTensorMode(shape_env=shape_env):
+        sym_m = shape_env.create_unbacked_symint()
+        sym_n0 = shape_env.create_unbacked_symint()
+        sym_n1 = shape_env.create_unbacked_symint()
+        sym_bpr = shape_env.create_unbacked_symint()
+        sym_bs = shape_env.create_unbacked_symint()
+        sym_gs = shape_env.create_unbacked_symint()
+        sym_k = sym_bpr * sym_bs
+        torch._check(sym_m >= 1)
+        torch._check(sym_n0 >= 1)
+        torch._check(sym_n1 >= 1)
+        torch._check(sym_bpr >= 1)
+        torch._check(sym_bs >= 16)
+        torch._check(sym_gs >= 16)
+
+        x_fake = torch.empty((sym_m, sym_k), dtype=torch.bfloat16, device="cuda")
+        q_fake = torch.empty((sym_m, sym_k), dtype=torch.int8, device="cuda")
+        s_fake = torch.empty((sym_m,), dtype=torch.float32, device="cuda")
+        bs0 = torch.empty((1024,), dtype=torch.uint8, device="cuda")
+        bs1 = torch.empty((1024,), dtype=torch.uint8, device="cuda")
+        bsc0 = torch.empty((sym_n0, sym_bpr), dtype=torch.uint8, device="cuda")
+        bsc1 = torch.empty((sym_n1, sym_bpr), dtype=torch.uint8, device="cuda")
+        sc0 = torch.empty((sym_n0, 1), dtype=torch.float32, device="cuda")
+        sc1 = torch.empty((sym_n1, 1), dtype=torch.float32, device="cuda")
+        ro0 = torch.empty((sym_n0 + 1,), dtype=torch.int32, device="cuda")
+        ro1 = torch.empty((sym_n1 + 1,), dtype=torch.int32, device="cuda")
+        b0 = torch.empty((sym_n0,), dtype=torch.float32, device="cuda")
+
+        out_unprep = torch.ops.piper_kernels.convrot_trellis_linear.default(
+            x_fake, bs0, bsc0, sc0, ro0, b0, sym_bs, sym_gs
+        )
+        assert out_unprep.shape == (sym_m, sym_n0)
+        assert out_unprep.dtype is torch.bfloat16
+
+        out_prep = torch.ops.piper_kernels.convrot_trellis_linear.default(
+            q_fake, bs0, bsc0, sc0, ro0, b0, sym_bs, sym_gs, s_fake, torch.float16
+        )
+        assert out_prep.shape == (sym_m, sym_n0)
+        assert out_prep.dtype is torch.float16
+
+        outs_multi = torch.ops.piper_kernels.convrot_trellis_linear_projections.default(
+            q_fake,
+            s_fake,
+            [bs0, bs1],
+            [bsc0, bsc1],
+            [sc0, sc1],
+            [ro0, ro1],
+            [b0, None],
+            sym_bs,
+            torch.bfloat16,
+        )
+        assert [o.shape for o in outs_multi] == [(sym_m, sym_n0), (sym_m, sym_n1)]
+        assert all(o.dtype is torch.bfloat16 for o in outs_multi)
+
+
+def test_nvidia_scratch_tuning_invariants_and_sm121_clean_default() -> None:
+    assert nvidia_tuning.ARCH_TUNINGS["sm121"].scratch == nvidia_tuning.NvidiaScratchTuning()
+    sm120_base = nvidia_tuning.ARCH_TUNINGS["sm120"]
+    sm89_base = nvidia_tuning.ARCH_TUNINGS["sm89"]
+
+    # Half-populated TMA scratch overrides must fail validation loudly.
+    half_populated = replace(
+        sm120_base,
+        scratch=nvidia_tuning.NvidiaScratchTuning(
+            tma_large_weight_decoded_bytes=None,
+            tma_large_weight_max_small_batch=128,
+            tma_min_row_tile_product=9216,
+        ),
+    )
+    with pytest.raises(ValueError, match="invalid scratch TMA tuning"):
+        nvidia_tuning.validate_tuning(half_populated, arch="sm120")
+
+    # Enabling TMA scratch overrides on pre-TMA SM80/SM89 hardware must fail validation.
+    tma_scratch = sm120_base.scratch
+    for non_tma_arch in ("sm80", "sm89"):
+        with pytest.raises(ValueError, match="scratch TMA overrides require TMA hardware"):
+            nvidia_tuning.validate_tuning(
+                replace(sm89_base, scratch=tma_scratch), arch=non_tma_arch
+            )

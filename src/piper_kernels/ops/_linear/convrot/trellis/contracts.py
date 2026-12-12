@@ -23,6 +23,17 @@ TRELLIS_LARGE_SCRATCH_MIN_ROWS = 1024
 TRELLIS_SPLITK_MIN_WEIGHT_BYTES = 2 * 1024 * 1024
 
 
+def align16(value: int) -> int:
+    """Return the largest alignment in ``{16, 8, 4, 1}`` dividing ``value``."""
+    if value % 16 == 0:
+        return 16
+    if value % 8 == 0:
+        return 8
+    if value % 4 == 0:
+        return 4
+    return 1
+
+
 def default_w8a8_scratch_budget(rows: int) -> int:
     """Return default bounded INT8 scratch decode budget for ``rows``."""
     return (
@@ -183,6 +194,7 @@ __all__ = [
     "TrellisLinearBackend",
     "TrellisMultiGemvOperands",
     "UnpreparedLaunchFn",
+    "align16",
     "default_w8a8_scratch_budget",
     "w8a8_chunk_rows",
 ]
