@@ -15,6 +15,7 @@ import pytest
 import torch
 import triton
 import triton.language as tl
+from _accelerators import rdna4_available
 from triton import knobs
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
@@ -22,6 +23,7 @@ from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.targets import RDNA4_INT8_ACCUMULATOR_SEED, AcceleratorTarget
 from scripts.autotune import _precompile, engine
+from scripts.autotune import qkv_prepare as qkv_prepare_stages
 from scripts.autotune.convrot_int8_conv3d import amd as amd_conv3d_stages
 from scripts.autotune.convrot_int8_conv3d import nvidia as nv_conv3d_stages
 from scripts.autotune.convrot_int8_linear import amd as amd_int8_stages
@@ -1471,3 +1473,191 @@ def test_convrot_int8_conv3d_rule_compression() -> None:
         assert (
             amd_conv3d_stages._match_amd_convolution_prod(amd_conv_rebuilt, res.shape) == res.winner
         )
+
+
+def test_qkv_prepare_autotune_describe_and_rule_compression() -> None:
+    """Verify qkv_prepare stage discovery, coverage, 2-D compression, and zero-spill probes."""
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    gfx1200 = AcceleratorTarget("hip", "gfx1200")
+    assert [s.stage_id for s in engine.select_stages(["qkv_prepare"], target=sm120)] == [
+        "qkv_prepare.prepare"
+    ]
+    assert [s.stage_id for s in engine.select_stages(["qkv_prepare"], target=gfx1201)] == [
+        "qkv_prepare.prepare"
+    ]
+    for stage, tgt in (
+        (qkv_prepare_stages.CUDA_PREPARE, sm120),
+        (qkv_prepare_stages.CUDA_PREPARE, sm89),
+        (qkv_prepare_stages.HIP_PREPARE, gfx1201),
+        (qkv_prepare_stages.HIP_PREPARE, gfx1200),
+    ):
+        desc = engine.describe_stage_space(stage, tgt)
+        assert "PrepareConfig" in desc
+        assert "Production coverage: 30/30" in desc
+
+    qkv_cov = [row for row in engine.stage_coverage_summary() if "_qkv_prepare" in row[0]]
+    assert qkv_cov == [
+        ("attention/_qkv_prepare/_amd", "prepare", "writable"),
+        ("attention/_qkv_prepare/_nvidia", "prepare", "writable"),
+    ]
+
+    # Non-identical d tiers keep their sealing catch-all so smaller d never leaks into wider d's
+    # max_tokens rules, while identical trailing tiers and 1-point interior ties collapse cleanly.
+    c1 = qkv_prepare_stages.PrepareConfig(num_warps=1, tokens_per_cta=1)
+    c2 = qkv_prepare_stages.PrepareConfig(num_warps=2, tokens_per_cta=1)
+    c4 = qkv_prepare_stages.PrepareConfig(num_warps=4, tokens_per_cta=1)
+    c_blip = qkv_prepare_stages.PrepareConfig(num_warps=1, tokens_per_cta=8)
+    synthetic = engine.StageReport(
+        name="qkv_prepare.prepare",
+        results=(
+            engine.ShapeResult((64, 1), c2, 1.0, 0, c1, 1.0, 4),
+            engine.ShapeResult((64, 64), c1, 1.0, 0, c1, 1.0, 16),
+            engine.ShapeResult((64, 256), c_blip, 1.0, 0, c1, 1.0, 16),
+            engine.ShapeResult((64, 1024), c1, 1.0, 0, c1, 1.0, 16),
+            engine.ShapeResult((128, 1), c4, 1.0, 0, c1, 1.0, 4),
+            engine.ShapeResult((128, 64), c1, 1.0, 0, c1, 1.0, 16),
+            engine.ShapeResult((128, 1024), c1, 1.0, 0, c1, 1.0, 16),
+            engine.ShapeResult((256, 1), c1, 1.0, 0, c1, 1.0, 4),
+            engine.ShapeResult((256, 1024), c1, 1.0, 0, c1, 1.0, 16),
+        ),
+        prep_s=0.0,
+        coarse_s=0.0,
+        fine_s=0.0,
+    )
+    rules = qkv_prepare_stages.build_prepare_rules(synthetic)
+    assert rules == (
+        qkv_prepare_stages.PrepareRule(max_head_dim=64, max_tokens=1, cfg=c2),
+        qkv_prepare_stages.PrepareRule(max_head_dim=64, cfg=c1),
+        qkv_prepare_stages.PrepareRule(max_head_dim=128, max_tokens=1, cfg=c4),
+        qkv_prepare_stages.PrepareRule(cfg=c1),
+    )
+    assert qkv_prepare_stages.match_prepare_config(rules, head_dim=64, total_tokens=1) == c2
+    assert qkv_prepare_stages.match_prepare_config(rules, head_dim=64, total_tokens=256) == c1
+    assert qkv_prepare_stages.match_prepare_config(rules, head_dim=128, total_tokens=1) == c4
+    assert qkv_prepare_stages.match_prepare_config(rules, head_dim=256, total_tokens=1) == c1
+
+    # Round-trip SM120 and gfx1201 production winners losslessly through build_prepare_rules.
+    for tuning_mod, arch_name, stage_defn in (
+        (qkv_prepare_stages.nv_tuning, "sm120", qkv_prepare_stages.CUDA_PREPARE),
+        (qkv_prepare_stages.amd_tuning, "gfx1201", qkv_prepare_stages.HIP_PREPARE),
+    ):
+        base = tuning_mod.ARCH_TUNINGS[arch_name]
+        prod_results = tuple(
+            engine.ShapeResult(
+                shape=shape,
+                winner=qkv_prepare_stages.match_prepare_config(
+                    base.prepare.rules, head_dim=shape[0], total_tokens=shape[1]
+                ),
+                winner_ms=0.01,
+                winner_spills=0,
+                prod_cfg=qkv_prepare_stages.match_prepare_config(
+                    base.prepare.rules, head_dim=shape[0], total_tokens=shape[1]
+                ),
+                prod_ms=0.01,
+                evaluated=1,
+            )
+            for shape in stage_defn.shapes
+        )
+        rebuilt_rules = qkv_prepare_stages.build_prepare_rules(
+            engine.StageReport("qkv_prepare.prepare", prod_results, 0.0, 0.0, 0.0)
+        )
+        rebuilt_arch = engine.replace(
+            base, prepare=engine.replace(base.prepare, rules=rebuilt_rules)
+        )
+        tuning_mod.validate_tuning(rebuilt_arch, arch=arch_name)
+        for res in prod_results:
+            matched = qkv_prepare_stages.match_prepare_config(
+                rebuilt_arch.prepare.rules, head_dim=res.shape[0], total_tokens=res.shape[1]
+            )
+            assert matched == res.winner, (arch_name, res.shape, matched, res.winner)
+
+    if rdna4_available():
+        dev = torch.device("cuda:0")
+        target = AcceleratorTarget.from_device(dev)
+        harness = qkv_prepare_stages.HIP_PREPARE.prepare(dev, target)
+        assert harness.spills is not None
+        for rule in qkv_prepare_stages.amd_tuning.ARCH_TUNINGS["gfx1201"].prepare.rules:
+            head_dim = 1024 if rule.max_head_dim is None else rule.max_head_dim
+            assert harness.spills((head_dim, 16), rule.cfg) == 0, (head_dim, rule.cfg)
+
+
+def _module_stages(module_name: str) -> list[engine.StageDefinition[object, object]]:
+    mod = importlib.import_module(module_name)
+    return [val for val in vars(mod).values() if isinstance(val, engine.StageDefinition)]
+
+
+def _check_flat_plugin_layout(
+    op: str,
+    stages: list[engine.StageDefinition[object, object]],
+    flat_path: Path,
+    pkg_dir: Path,
+) -> list[str]:
+    if not flat_path.is_file() or pkg_dir.is_dir():
+        return [f"single-stage shared-config op must live in flat scripts/autotune/{op}.py"]
+    mod_stage_ids = {id(s) for s in _module_stages(f"scripts.autotune.{op}")}
+    missing = [s.stage_id for s in stages if id(s) not in mod_stage_ids]
+    return [f"stages not bound on scripts.autotune.{op}: {missing}"] if missing else []
+
+
+def _check_subpackage_plugin_layout(
+    op: str,
+    stages: list[engine.StageDefinition[object, object]],
+    flat_path: Path,
+    pkg_dir: Path,
+) -> list[str]:
+    if not pkg_dir.is_dir() or flat_path.is_file():
+        return [f"multi-stage/vendor-divergent op must live in scripts/autotune/{op}/"]
+    issues: list[str] = []
+    vendor_stage_ids: dict[str, set[int]] = {}
+    for vendor, backend in (("amd", "hip"), ("nvidia", "cuda")):
+        if not (pkg_dir / f"{vendor}.py").is_file():
+            continue
+        vstages = _module_stages(f"scripts.autotune.{op}.{vendor}")
+        vendor_stage_ids[backend] = {id(st) for st in vstages}
+        for st in vstages:
+            if st.backends != (backend,) or st.op != op:
+                issues.append(f"{vendor}.py registered {st.stage_id} with backends={st.backends!r}")
+    for s in stages:
+        if len(s.backends) != 1 or id(s) not in vendor_stage_ids.get(s.backends[0], set()):
+            issues.append(
+                f"{s.stage_id} ({s.backends}) not registered in matching "
+                f"scripts/autotune/{op}/{{amd,nvidia}}.py"
+            )
+    return issues
+
+
+def test_autotune_plugin_layout_matches_stage_divergence() -> None:
+    """Enforce deterministic 1-file vs. vendor subpackage layout across all autotune ops."""
+    autotune_root = _REPO_ROOT / "scripts" / "autotune"
+    by_op: dict[str, list[engine.StageDefinition[object, object]]] = {}
+    for defn in engine.discover_plugins():
+        by_op.setdefault(defn.op, []).append(defn)
+
+    offenders: dict[str, list[str]] = {}
+    for op, stages in sorted(by_op.items()):
+        distinct_stages = {s.stage_id for s in stages}
+        cfg_classes = {
+            entry.cfg_cls
+            for s in stages
+            for entry in s.space
+            if isinstance(entry, engine.CandidateFamily)
+        }
+        has_vendor_cfg = any(cls.__name__.startswith(("Nvidia", "Amd")) for cls in cfg_classes)
+        needs_subpackage = len(distinct_stages) > 1 or has_vendor_cfg
+        flat_path = autotune_root / f"{op}.py"
+        pkg_dir = autotune_root / op
+        issues = (
+            _check_subpackage_plugin_layout(op, stages, flat_path, pkg_dir)
+            if needs_subpackage
+            else _check_flat_plugin_layout(op, stages, flat_path, pkg_dir)
+        )
+        if issues:
+            offenders[op] = issues
+
+    assert not offenders, (
+        "scripts/autotune/ plugin layout must match stage divergence (1 stage + shared vendor-"
+        "neutral *Config -> flat scripts/autotune/<op>.py; >1 stage or Nvidia*/Amd* *Config -> "
+        f"scripts/autotune/<op>/{{__init__.py, amd.py, nvidia.py}}): {offenders}"
+    )

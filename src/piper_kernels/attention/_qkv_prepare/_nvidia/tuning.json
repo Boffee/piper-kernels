@@ -1,0 +1,39 @@
+{
+  "sm80": {
+    "provenance": {"source": "manual"},
+    "prepare": {
+      "pdl_max_tokens": 0,
+      "min_ctas_per_sm": 14,
+      "default_sm_count": 64,
+      "rules": [
+        {"max_head_dim": 64, "max_tokens": 16, "cfg": {"num_warps": 1}},
+        {"max_head_dim": 64, "cfg": {"num_warps": 1, "tokens_per_cta": 8}},
+        {"max_head_dim": 128, "max_tokens": 16, "cfg": {"num_warps": 1}},
+        {"max_head_dim": 128, "cfg": {"num_warps": 1, "tokens_per_cta": 4}},
+        {"max_head_dim": 256, "max_tokens": 16, "cfg": {"num_warps": 1}},
+        {"max_head_dim": 256, "cfg": {"num_warps": 1, "tokens_per_cta": 2}},
+        {"max_head_dim": 512, "cfg": {"num_warps": 2}},
+        {"cfg": {"num_warps": 4}}
+      ]
+    }
+  },
+  "sm86": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  },
+  "sm89": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  },
+  "sm120": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"},
+    "prepare": {
+      "pdl_max_tokens": 16
+    }
+  },
+  "sm121": {
+    "inherits": "sm120",
+    "provenance": {"source": "manual"}
+  }
+}

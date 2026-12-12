@@ -1,0 +1,28 @@
+{
+  "gfx1200": {
+    "provenance": {"source": "manual"},
+    "prepare": {
+      "rules": [
+        {"max_head_dim": 256, "cfg": {"num_warps": 1}},
+        {"max_head_dim": 512, "cfg": {"num_warps": 2}},
+        {"cfg": {"num_warps": 4}}
+      ]
+    }
+  },
+  "gfx1201": {
+    "inherits": "gfx1200",
+    "provenance": {
+      "source": "manual",
+      "prepare": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "74ffa310"}
+    },
+    "prepare": {
+      "rules": [
+        {"max_head_dim": 64, "max_tokens": 1, "cfg": {"num_warps": 4}},
+        {"max_head_dim": 256, "cfg": {"num_warps": 1}},
+        {"max_head_dim": 512, "max_tokens": 1, "cfg": {"num_warps": 1}},
+        {"max_head_dim": 512, "cfg": {"num_warps": 2}},
+        {"cfg": {"num_warps": 4}}
+      ]
+    }
+  }
+}

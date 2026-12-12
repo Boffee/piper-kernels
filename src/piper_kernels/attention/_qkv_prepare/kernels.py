@@ -12,27 +12,10 @@ SM12x PDL) and AMD RDNA4 (``gfx1200``/``gfx1201``).
 
 from __future__ import annotations
 
-import torch
 import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
-from piper_kernels._triton.runtime import device_context, device_sm_count
-from piper_kernels._triton.targets import AcceleratorTarget
-
-from .policy import next_power_of_2, select_schedule
-
-_MAX_GRID_Y = 65535
-_CACHED_TARGETS: dict[int, AcceleratorTarget] = {}
-
-
-def _cached_target(device: torch.device) -> AcceleratorTarget:
-    idx = int(device.index) if device.index is not None else torch.cuda.current_device()
-    target = _CACHED_TARGETS.get(idx)
-    if target is None:
-        target = AcceleratorTarget.from_device(device)
-        _CACHED_TARGETS[idx] = target
-    return target
 
 
 @triton.jit
@@ -238,7 +221,7 @@ def _run_qk_head_tokens(
         "stride_slots",
     ]
 )
-def _prepare_attention_qkv_kernel(
+def prepare_attention_qkv_kernel(
     q_ptr,
     k_ptr,
     v_ptr,
@@ -443,195 +426,4 @@ def _prepare_attention_qkv_kernel(
                     )
 
 
-def _batch_seq_strides(tensor: torch.Tensor) -> tuple[int, int]:
-    if tensor.ndim == 1:
-        return 0, tensor.stride(0)
-    return (0 if tensor.shape[0] == 1 else tensor.stride(0)), tensor.stride(1)
-
-
-def launch_prepare_attention_qkv(
-    query: torch.Tensor | None,
-    key: torch.Tensor | None,
-    *,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    value: torch.Tensor | None,
-    q_norm_weight: torch.Tensor | None,
-    k_norm_weight: torch.Tensor | None,
-    norm_eps: float,
-    norm_weight_offset: float,
-    positions: torch.Tensor | None,
-    k_cache: torch.Tensor | None,
-    v_cache: torch.Tensor | None,
-    slot_indices: torch.Tensor | None,
-    paged: bool,
-    return_k: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Allocate outputs and launch ``_prepare_attention_qkv_kernel`` in ``device_context``."""
-    primary = query if query is not None else key
-    assert primary is not None
-    batch, seq_len, _, head_dim = primary.shape
-    device = primary.device
-    dtype = primary.dtype
-    has_key = key is not None
-    q_heads = query.shape[2] if query is not None else 0
-    kv_heads = key.shape[2] if key is not None else 0
-
-    if query is not None:
-        q_out = torch.empty((batch, seq_len, q_heads, head_dim), dtype=dtype, device=device)
-    else:
-        q_out = torch.empty((0,), dtype=dtype, device=device)
-    if return_k:
-        assert key is not None
-        k_out = torch.empty((batch, seq_len, kv_heads, head_dim), dtype=key.dtype, device=device)
-    else:
-        k_out = torch.empty((0,), dtype=dtype, device=device)
-
-    total_tokens = batch * seq_len
-    if total_tokens == 0:
-        return q_out, k_out
-
-    has_cache = k_cache is not None
-    has_value_cache = value is not None and v_cache is not None
-    rope_dim = cos.shape[-1]
-    has_pass = rope_dim < head_dim
-    use_positions = positions is not None
-
-    total_heads = q_heads + (kv_heads if has_key else 0) + (kv_heads if has_value_cache else 0)
-    sched = select_schedule(
-        _cached_target(device),
-        total_tokens=total_tokens,
-        total_heads=total_heads,
-        head_dim=head_dim,
-        num_sms=device_sm_count(device),
-    )
-
-    if positions is not None:
-        max_pos = cos.shape[0]
-        stride_cb, stride_cs = 0, cos.stride(0)
-        stride_sb, stride_ss = 0, sin.stride(0)
-        stride_pb, stride_ps = _batch_seq_strides(positions)
-    else:
-        max_pos = 0
-        stride_pb = stride_ps = 0
-        if cos.ndim == 2:
-            stride_cb, stride_cs = 0, cos.stride(0)
-            stride_sb, stride_ss = 0, sin.stride(0)
-        else:
-            stride_cb = 0 if cos.shape[0] == 1 else cos.stride(0)
-            stride_cs = cos.stride(1)
-            stride_sb = 0 if sin.shape[0] == 1 else sin.stride(0)
-            stride_ss = sin.stride(1)
-
-    if k_cache is not None and slot_indices is not None:
-        page_tokens = k_cache.shape[1] if paged else 1
-        total_cache_slots = k_cache.shape[0] * page_tokens if paged else k_cache.shape[1]
-        stride_kc0 = 0 if (not paged and batch == 1) else k_cache.stride(0)
-        stride_kc1, stride_kc2 = k_cache.stride(1), k_cache.stride(2)
-        stride_slotb, stride_slots = _batch_seq_strides(slot_indices)
-    else:
-        page_tokens = 1
-        total_cache_slots = 0
-        stride_kc0 = stride_kc1 = stride_kc2 = stride_slotb = stride_slots = 0
-
-    stride_qb, stride_qs, stride_qh = (
-        (0 if batch == 1 else query.stride(0), query.stride(1), query.stride(2))
-        if query is not None
-        else (0, 0, 0)
-    )
-    stride_kb, stride_ks, stride_kh = (
-        (0 if batch == 1 else key.stride(0), key.stride(1), key.stride(2))
-        if key is not None
-        else (0, 0, 0)
-    )
-    stride_vb, stride_vs, stride_vh = (
-        (0 if batch == 1 else value.stride(0), value.stride(1), value.stride(2))
-        if value is not None
-        else (0, 0, 0)
-    )
-    stride_vc0, stride_vc1, stride_vc2 = (
-        (
-            0 if (not paged and batch == 1) else v_cache.stride(0),
-            v_cache.stride(1),
-            v_cache.stride(2),
-        )
-        if v_cache is not None
-        else (0, 0, 0)
-    )
-
-    tokens_per_cta = max(sched.tokens_per_cta, triton.cdiv(total_tokens, _MAX_GRID_Y))
-    grid = (total_heads, triton.cdiv(total_tokens, tokens_per_cta))
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if sched.use_pdl else {}
-
-    with device_context(device):
-        _prepare_attention_qkv_kernel[grid](
-            query if query is not None else primary,
-            key if key is not None else primary,
-            value if value is not None else primary,
-            q_norm_weight if q_norm_weight is not None else primary,
-            k_norm_weight if k_norm_weight is not None else primary,
-            cos,
-            sin,
-            positions if positions is not None else primary,
-            q_out if query is not None else primary,
-            k_out if return_k else primary,
-            k_cache if k_cache is not None else primary,
-            v_cache if v_cache is not None else primary,
-            slot_indices if slot_indices is not None else primary,
-            seq_len,
-            total_tokens,
-            q_heads,
-            kv_heads,
-            head_dim,
-            rope_dim,
-            max_pos,
-            total_cache_slots,
-            page_tokens,
-            float(norm_eps),
-            float(norm_weight_offset),
-            tokens_per_cta,
-            stride_qb,
-            stride_qs,
-            stride_qh,
-            stride_kb,
-            stride_ks,
-            stride_kh,
-            stride_vb,
-            stride_vs,
-            stride_vh,
-            stride_cb,
-            stride_cs,
-            stride_sb,
-            stride_ss,
-            stride_pb,
-            stride_ps,
-            stride_kc0,
-            stride_kc1,
-            stride_kc2,
-            stride_vc0,
-            stride_vc1,
-            stride_vc2,
-            stride_slotb,
-            stride_slots,
-            HAS_KEY=has_key,
-            HAS_VALUE_CACHE=has_value_cache,
-            HAS_CACHE=has_cache,
-            RETURN_K=return_k,
-            HAS_Q_NORM=q_norm_weight is not None,
-            HAS_K_NORM=k_norm_weight is not None,
-            HAS_PASS=has_pass,
-            USE_POSITIONS=use_positions,
-            PAGED=paged,
-            BLOCK_D=next_power_of_2(head_dim),
-            HALF_ROPE_PAD=max(2, next_power_of_2(rope_dim // 2)),
-            PASS_PAD=next_power_of_2(head_dim - rope_dim) if has_pass else 1,
-            SINGLE_TOKEN=(tokens_per_cta == 1),
-            USE_PDL=sched.use_pdl,
-            num_warps=sched.num_warps,
-            **pdl_opts,
-        )
-
-    return q_out, k_out
-
-
-__all__ = ["_prepare_attention_qkv_kernel", "launch_prepare_attention_qkv"]
+__all__ = ["prepare_attention_qkv_kernel"]

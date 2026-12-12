@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 import torch
@@ -12,11 +12,16 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import (
     TrellisKVPagePool,
     prepare_attention_qkv,
     trellis_attention_decode,
 )
+from piper_kernels.attention._qkv_prepare._amd import backend as amd_backend
+from piper_kernels.attention._qkv_prepare._amd import tuning as amd_tuning
+from piper_kernels.attention._qkv_prepare._nvidia import backend as nvidia_backend
+from piper_kernels.attention._qkv_prepare._nvidia import tuning as nvidia_tuning
 from piper_kernels.attention._qkv_prepare.reference import prepare_attention_qkv_reference
 
 _OPCHECK_UTILS = (
@@ -1703,3 +1708,154 @@ def test_gpu_paged_page_tokens_variants_and_long_seq_grid_cap() -> None:
                 k_cache_l[:, sl], k_sub_ref[:, :sub_len], atol=2e-2, rtol=2e-2
             )
             assert torch.equal(v_cache_l[:, sl], v_sub_ref[:, :sub_len])
+
+
+# ---------------------------------------------------------------------------
+# Pure-CPU 4-role tuning, planner, and offline AMDGPU zero-spill tests
+# ---------------------------------------------------------------------------
+
+
+def test_nvidia_qkv_prepare_planner_preserves_pdl_and_occupancy_clamp() -> None:
+    """Verify NVIDIA SM8x/SM12x tuning tables match PDL, warp, and tokens_per_cta contracts."""
+    sm80 = AcceleratorTarget("cuda", "sm80")
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    sm121 = AcceleratorTarget("cuda", "sm121")
+
+    # SM12x enables PDL on decode/short batches (1..16 tokens); SM8x never enables PDL.
+    for tgt, expect_pdl in ((sm80, False), (sm89, False), (sm120, True), (sm121, True)):
+        dec = nvidia_backend.BACKEND.select_plan(
+            tgt, total_tokens=16, total_heads=48, head_dim=64, num_sms=170
+        )
+        assert (dec.num_warps, dec.tokens_per_cta, dec.use_pdl) == (1, 1, expect_pdl)
+        pref = nvidia_backend.BACKEND.select_plan(
+            tgt, total_tokens=17, total_heads=48, head_dim=64, num_sms=170
+        )
+        assert pref.use_pdl is False
+
+    # Occupancy clamp cascades 8 -> 4 -> 2 -> 1 under min_ctas_per_sm=14 on 170-SM SM120.
+    # target_ctas = 170 * 14 = 2380; total_heads = 48.
+    assert (
+        nvidia_backend.BACKEND.select_plan(
+            sm120, total_tokens=64, total_heads=48, head_dim=64, num_sms=170
+        ).tokens_per_cta
+        == 1
+    )
+    assert (
+        nvidia_backend.BACKEND.select_plan(
+            sm120, total_tokens=100, total_heads=48, head_dim=64, num_sms=170
+        ).tokens_per_cta
+        == 2
+    )
+    assert (
+        nvidia_backend.BACKEND.select_plan(
+            sm120, total_tokens=200, total_heads=48, head_dim=64, num_sms=170
+        ).tokens_per_cta
+        == 4
+    )
+    assert (
+        nvidia_backend.BACKEND.select_plan(
+            sm120, total_tokens=400, total_heads=48, head_dim=64, num_sms=170
+        ).tokens_per_cta
+        == 8
+    )
+
+    # Head-dim tiers cap tokens_per_cta and select warp counts across D=64..1024.
+    assert (
+        nvidia_backend.BACKEND.select_plan(
+            sm89, total_tokens=4096, total_heads=48, head_dim=128, num_sms=64
+        ).tokens_per_cta
+        == 4
+    )
+    assert (
+        nvidia_backend.BACKEND.select_plan(
+            sm89, total_tokens=4096, total_heads=48, head_dim=256, num_sms=64
+        ).tokens_per_cta
+        == 2
+    )
+    p512 = nvidia_backend.BACKEND.select_plan(
+        sm89, total_tokens=4096, total_heads=12, head_dim=512, num_sms=64
+    )
+    assert (p512.num_warps, p512.tokens_per_cta) == (2, 1)
+    p1024 = nvidia_backend.BACKEND.select_plan(
+        sm89, total_tokens=4096, total_heads=6, head_dim=1024, num_sms=64
+    )
+    assert (p1024.num_warps, p1024.tokens_per_cta) == (4, 1)
+
+
+def test_qkv_prepare_validate_tuning_rejects_invalid_tables() -> None:
+    """Verify both NVIDIA and AMD validate_tuning reject physical, ABI, and catch-all errors."""
+    sm89 = nvidia_tuning.ARCH_TUNINGS["sm89"]
+    with pytest.raises(ValueError, match="SM12x PDL"):
+        nvidia_tuning.validate_tuning(
+            replace(sm89, prepare=replace(sm89.prepare, pdl_max_tokens=16)), arch="sm89"
+        )
+    with pytest.raises(ValueError, match="cannot exceed rule max_tokens"):
+        nvidia_tuning.validate_tuning(
+            replace(
+                sm89,
+                prepare=replace(
+                    sm89.prepare,
+                    rules=(
+                        nvidia_tuning.PrepareRule(
+                            max_head_dim=64,
+                            max_tokens=1,
+                            cfg=nvidia_tuning.PrepareConfig(num_warps=1, tokens_per_cta=4),
+                        ),
+                        sm89.prepare.rules[-1],
+                    ),
+                ),
+            ),
+            arch="sm89",
+        )
+    with pytest.raises(ValueError, match="catch-all"):
+        nvidia_tuning.validate_tuning(
+            replace(
+                sm89,
+                prepare=replace(
+                    sm89.prepare,
+                    rules=(
+                        nvidia_tuning.PrepareRule(
+                            max_head_dim=512, cfg=nvidia_tuning.PrepareConfig(num_warps=2)
+                        ),
+                    ),
+                ),
+            ),
+            arch="sm89",
+        )
+
+    gfx1201 = amd_tuning.ARCH_TUNINGS["gfx1201"]
+    with pytest.raises(ValueError, match="num_warps"):
+        amd_tuning.validate_tuning(
+            replace(
+                gfx1201,
+                prepare=replace(
+                    gfx1201.prepare,
+                    rules=(amd_tuning.PrepareRule(cfg=amd_tuning.PrepareConfig(num_warps=16)),),
+                ),
+            ),
+            arch="gfx1201",
+        )
+    with pytest.raises(ValueError, match="max_head_dim"):
+        amd_tuning.validate_tuning(
+            replace(
+                gfx1201,
+                prepare=replace(
+                    gfx1201.prepare,
+                    rules=(
+                        amd_tuning.PrepareRule(
+                            max_head_dim=65, cfg=amd_tuning.PrepareConfig(num_warps=1)
+                        ),
+                        gfx1201.prepare.rules[-1],
+                    ),
+                ),
+            ),
+            arch="gfx1201",
+        )
+
+    # Unsupported targets raise cleanly from both vendor backends.
+    cpu = AcceleratorTarget("cpu", "cpu")
+    with pytest.raises(ValueError, match="NVIDIA"):
+        nvidia_backend.BACKEND.select_plan(cpu, total_tokens=1, total_heads=8, head_dim=64)
+    with pytest.raises(ValueError, match="AMD RDNA4"):
+        amd_backend.BACKEND.select_plan(cpu, total_tokens=1, total_heads=8, head_dim=64)

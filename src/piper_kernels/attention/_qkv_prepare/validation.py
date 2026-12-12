@@ -8,7 +8,6 @@ from __future__ import annotations
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     check_tensor_mutability,
     reject_autograd,
@@ -19,11 +18,11 @@ from piper_kernels._validation import (
     validate_positive_finite_float,
 )
 
-from .policy import MAX_HEAD_DIM, supports_target
+from .contracts import MAX_HEAD_DIM
+from .dispatch import supports_device_target
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _INDEX_DTYPES = (torch.int32, torch.int64)
-_SUPPORTED_DEVICE_INDICES: set[int] = set()
 
 
 def is_fake_or_compiling(tensors: tuple[torch.Tensor, ...]) -> bool:
@@ -33,15 +32,7 @@ def is_fake_or_compiling(tensors: tuple[torch.Tensor, ...]) -> bool:
 
 def supports_qkv_prepare_target(device: torch.device) -> bool:
     """Return True when ``device``'s accelerator target supports ``prepare_attention_qkv``."""
-    if device.type != "cuda":
-        return False
-    idx = int(device.index) if device.index is not None else torch.cuda.current_device()
-    if idx in _SUPPORTED_DEVICE_INDICES:
-        return True
-    ok = supports_target(AcceleratorTarget.from_device(device))
-    if ok:
-        _SUPPORTED_DEVICE_INDICES.add(idx)
-    return ok
+    return supports_device_target(device)
 
 
 def _require_bool(value: object, *, name: str) -> None:

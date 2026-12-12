@@ -119,13 +119,17 @@ control plane, per-accelerator compute & tuning**:
   `prod_cfg`, `rules_field`) from the lazy GPU `prepare(dev, target) -> StageHarness` harness.
   Physical/ABI legality is filtered automatically via `validate_tuning` (catching `ValueError`
   only); heuristic filters use `when` / `where` `Guard(reason, predicate)` rationales. Multi-stage
-  ops mirror `src/` as `scripts/autotune/<op>/{__init__.py, _harness.py, amd.py, nvidia.py}`
-  (docstring-only `__init__.py`), while simple ops use a single `scripts/autotune/<op>.py`. CPU
+  or vendor-divergent (`Nvidia*Config` / `Amd*Config`) ops mirror `src/` as
+  `scripts/autotune/<op>/{__init__.py, _harness.py, amd.py, nvidia.py}` (docstring-only
+  `__init__.py` with strict `amd.py`/`nvidia.py` vendor isolation), while single-stage ops with
+  shared vendor-neutral `*Config` classes use a single flat `scripts/autotune/<op>.py` (enforced
+  deterministically by `test_autotune_engine.py` and `test_architecture.py`). CPU
   CI exhaustively validates every stage's search space, active families, and writable-stage
   production coverage against `validate_tuning(...)` across every GPU in `ARCH_TUNINGS`
   (`test_autotune_engine.py`) and enforces plugin & import hygiene — docstring-only `__init__.py`,
-  zero inline imports or `TYPE_CHECKING`, and no direct `do_bench`/file writes
-  (`test_autotune_plugins_follow_model_c_hygiene`). Run `python -m scripts.autotune --list` to
+  zero inline imports or `TYPE_CHECKING`, no `*_kernel` re-exports, no `scripts.*` imports from
+  operator tests, and no direct `do_bench`/file writes
+  (`test_autotune_plugins_follow_model_c_hygiene`, `test_operator_tests_do_not_import_scripts`). Run `python -m scripts.autotune --list` to
   inspect stages + `tuning.json` coverage,
   `python -m scripts.autotune --describe <op> [--arch sm120|gfx1201]` to print resolved bounds and
   production coverage on CPU, or
