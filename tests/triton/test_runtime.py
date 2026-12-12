@@ -1,5 +1,6 @@
 """Device capability and launch context do not depend on the caller's current GPU."""
 
+import sys
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -84,13 +85,28 @@ def test_probe_inspects_requested_gpu_not_current_gpu(devices, initial):
     ("backend", "architecture", "device_type", "supported"),
     [
         ("cuda", 60, "cuda", False),
-        ("cuda", 70, "cuda", True),
-        ("hip", "gfx1036", "cuda", True),
-        ("hip", "gfx9999", "cuda", True),
-        ("xpu", "future_device", "xpu", True),
+        ("cuda", 70, "cuda", False),
+        ("cuda", 75, "cuda", False),
+        ("cuda", 80, "cuda", True),
+        ("cuda", 86, "cuda", True),
+        ("cuda", 87, "cuda", False),
+        ("cuda", 89, "cuda", True),
+        ("cuda", 90, "cuda", False),
+        ("cuda", 100, "cuda", False),
+        ("cuda", 120, "cuda", True),
+        ("cuda", 121, "cuda", True),
+        ("hip", "gfx1200", "cuda", sys.platform in targets.SUPPORTED_AMD_PLATFORMS),
+        ("hip", "gfx1201", "cuda", sys.platform in targets.SUPPORTED_AMD_PLATFORMS),
+        ("hip", "gfx1201:sramecc-:xnack-", "cuda", sys.platform in targets.SUPPORTED_AMD_PLATFORMS),
+        ("hip", "gfx1036", "cuda", False),
+        ("hip", "gfx1100", "cuda", False),
+        ("hip", "gfx942", "cuda", False),
+        ("hip", "gfx9999", "cuda", False),
+        ("xpu", "future_device", "xpu", False),
+        (None, 120, "cuda", False),
     ],
 )
-def test_probe_uses_compiler_support_not_tuned_model_policy(
+def test_probe_enforces_canonical_supported_accelerator_targets(
     devices, backend, architecture, device_type, supported
 ):
     devices.device_type = device_type

@@ -21,7 +21,6 @@ from torch.autograd import forward_ad
 
 _MAX_FINITE_FLOAT_INT = (1 << 1024) - (1 << 970) - 1
 INT64_MAX = (1 << 63) - 1
-_INT64_MAX = INT64_MAX
 
 
 def _require_real_scalar(
@@ -126,9 +125,9 @@ def validate_nonnegative_int(
         raise TypeError(f"{error_prefix}, got {got}")
     if torch.compiler.is_compiling() or isinstance(value, torch.SymInt):
         torch._check(value >= 0, lambda: message)
-        torch._check(value <= _INT64_MAX, lambda: message)
+        torch._check(value <= INT64_MAX, lambda: message)
         return cast(int, value)
-    if value < 0 or value > _INT64_MAX:
+    if value < 0 or value > INT64_MAX:
         raise ValueError(f"{message}, got {value}")
     return value
 
@@ -152,12 +151,24 @@ def require_int_in_range(
     value: object,
     *,
     name: str,
-    minimum: int,
+    minimum: int = 0,
     maximum: int | None = None,
+    allow_symint: bool = False,
 ) -> int:
-    """Validate an eager Python integer within ``[minimum, maximum]``."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    """Validate an integer (or optional SymInt) within ``[minimum, maximum]``."""
+    allowed = (int, torch.SymInt) if allow_symint else (int,)
+    if isinstance(value, bool) or not isinstance(value, allowed):
+        got = (
+            f"Tensor(shape={tuple(value.shape)}, dtype={value.dtype})"
+            if isinstance(value, torch.Tensor)
+            else type(value).__name__
+        )
+        raise TypeError(f"{name} must be an integer, got {got}")
+    if isinstance(value, torch.SymInt) or (allow_symint and torch.compiler.is_compiling()):
+        torch._check(value >= minimum, lambda: f"{name} must be >= {minimum}")
+        if maximum is not None:
+            torch._check(value <= maximum, lambda: f"{name} must be <= {maximum}")
+        return cast(int, value)
     if value < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {value}")
     if maximum is not None and value > maximum:
@@ -268,12 +279,17 @@ def tensor_storage_key(tensor: torch.Tensor) -> int | None:
     return None if ptr == 0 else int(ptr)
 
 
+def _byte_span_for_key(tensor: torch.Tensor, key: int) -> tuple[int, int, int]:
+    elem_bytes = tensor.element_size()
+    start = int(tensor.storage_offset()) * elem_bytes
+    span = sum((s - 1) * st for s, st in zip(tensor.shape, tensor.stride(), strict=True) if s > 0)
+    return key, start, start + (span + 1) * elem_bytes
+
+
 def storage_byte_span(tensor: torch.Tensor) -> tuple[int, int, int] | None:
     """Return contiguous ``(storage_key, start_byte, end_byte)`` or ``None`` if empty/symbolic."""
-    if tensor.numel() == 0:
-        return None
     key = tensor_storage_key(tensor)
-    if key is None:
+    if key is None or tensor.numel() == 0:
         return None
     start = int(tensor.storage_offset()) * tensor.element_size()
     end = start + int(tensor.numel()) * tensor.element_size()
@@ -282,15 +298,10 @@ def storage_byte_span(tensor: torch.Tensor) -> tuple[int, int, int] | None:
 
 def strided_byte_span(tensor: torch.Tensor) -> tuple[int, int, int] | None:
     """Return conservative ``(storage_key, start_byte, end_byte)`` for any strided tensor."""
-    if tensor.numel() == 0:
-        return None
     key = tensor_storage_key(tensor)
-    if key is None:
+    if key is None or tensor.numel() == 0:
         return None
-    elem_bytes = tensor.element_size()
-    start = int(tensor.storage_offset()) * elem_bytes
-    span = sum((s - 1) * st for s, st in zip(tensor.shape, tensor.stride(), strict=True) if s > 0)
-    return key, start, start + (span + 1) * elem_bytes
+    return _byte_span_for_key(tensor, key)
 
 
 def spans_overlap(a: tuple[int, int, int] | None, b: tuple[int, int, int] | None) -> bool:
@@ -302,21 +313,21 @@ def spans_overlap(a: tuple[int, int, int] | None, b: tuple[int, int, int] | None
 
 def tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Conservatively check whether two concrete strided tensors share overlapping storage."""
-    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+    if (
+        torch.compiler.is_compiling()
+        or isinstance(a, FakeTensor)
+        or isinstance(b, FakeTensor)
+        or a.device != b.device
+        or a.device.type == "meta"
+        or a.numel() == 0
+        or b.numel() == 0
+    ):
         return False
-    if isinstance(a, FakeTensor) or isinstance(b, FakeTensor) or a.device.type == "meta":
+    pa = int(a.untyped_storage().data_ptr())
+    pb = int(b.untyped_storage().data_ptr())
+    if pa == 0 or pa != pb:
         return False
-    pa = a.untyped_storage().data_ptr()
-    pb = b.untyped_storage().data_ptr()
-    if pa == 0 or pb == 0 or pa != pb:
-        return False
-    ea = a.element_size()
-    eb = b.element_size()
-    a_start = a.storage_offset() * ea
-    b_start = b.storage_offset() * eb
-    a_span = sum((s - 1) * st for s, st in zip(a.shape, a.stride(), strict=True) if s > 0) * ea + ea
-    b_span = sum((s - 1) * st for s, st in zip(b.shape, b.stride(), strict=True) if s > 0) * eb + eb
-    return bool(a_start < b_start + b_span and b_start < a_start + a_span)
+    return spans_overlap(_byte_span_for_key(a, pa), _byte_span_for_key(b, pb))
 
 
 __all__ = [

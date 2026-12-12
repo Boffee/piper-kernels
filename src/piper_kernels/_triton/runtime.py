@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.runtime
 
-from piper_kernels._triton.targets import device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 
 
 def parse_triton_version(version: str) -> tuple[int, int]:
@@ -43,7 +43,7 @@ def device_context(device: torch.device) -> AbstractContextManager[object]:
 
 
 def supports_device(device: torch.device) -> bool:
-    """Probe the requested Triton device, independently of the caller's current GPU."""
+    """Probe whether ``device`` is a supported canonical GPU with an active Triton driver."""
     if device.type in ("cpu", "meta"):
         return False
     try:
@@ -54,14 +54,8 @@ def supports_device(device: torch.device) -> bool:
             active_device = active.get_active_torch_device()
             if device.index is not None and getattr(active_device, "index", None) != device.index:
                 return False
-            target = active.get_current_target()
-            backend = getattr(target, "backend", None)
-            architecture = getattr(target, "arch", None)
-            # Compiler baseline, independent of any tuned matrix-operation policy.
-            return isinstance(backend, str) and (
-                backend != "cuda" or (isinstance(architecture, int) and architecture >= 70)
-            )
-    except RuntimeError, AttributeError:
+            return AcceleratorTarget.from_compiler_target(active.get_current_target()).is_supported
+    except RuntimeError, AttributeError, TypeError:
         # Only probing can fail closed. Never catch/retry a kernel failure after
         # an in-place operation may already have mutated its output.
         return False

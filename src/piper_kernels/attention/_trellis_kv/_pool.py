@@ -8,6 +8,7 @@ import torch
 
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._validation import require_int_in_range
 
 from ._amd import tuning as _amd_tuning
 from ._nvidia import tuning as _nvidia_tuning
@@ -76,29 +77,6 @@ def _require_bool(value: object, *, name: str) -> bool:
     return value
 
 
-def _require_int(
-    value: object,
-    *,
-    name: str,
-    minimum: int = 0,
-    maximum: int | None = None,
-    allow_symint: bool = False,
-) -> _SymInt:
-    allowed = (int, torch.SymInt) if allow_symint else (int,)
-    if isinstance(value, bool) or not isinstance(value, allowed):
-        raise TypeError(f"{name} must be an integer, got {_describe_invalid_value(value)}")
-    if isinstance(value, torch.SymInt) or torch.compiler.is_compiling():
-        torch._check(value >= minimum, lambda: f"{name} must be >= {minimum}")
-        if maximum is not None:
-            torch._check(value <= maximum, lambda: f"{name} must be <= {maximum}")
-        return value
-    if value < minimum:
-        raise ValueError(f"{name} must be >= {minimum}, got {value}")
-    if maximum is not None and value > maximum:
-        raise ValueError(f"{name} must be <= {maximum}, got {value}")
-    return value
-
-
 def supports_amd_trellis_kv(device: torch.device) -> bool:
     """Return True when ``device`` is a supported AMD gfx1200/gfx1201 GPU."""
     if device.type != "cuda":
@@ -128,16 +106,16 @@ def _validate_rate_and_dims(
     key_bpw: int,
     value_bpw: int,
 ) -> None:
-    _require_int(head_dim, name="head_dim", minimum=1, allow_symint=True)
+    require_int_in_range(head_dim, name="head_dim", minimum=1, allow_symint=True)
     if head_dim not in TRELLIS_KV_SUPPORTED_HEAD_DIMS:
         supported = ", ".join(map(str, TRELLIS_KV_SUPPORTED_HEAD_DIMS))
         raise ValueError(f"head_dim must be one of {supported}, got {head_dim}")
-    _require_int(page_tokens, name="page_tokens", minimum=1, allow_symint=True)
+    require_int_in_range(page_tokens, name="page_tokens", minimum=1, allow_symint=True)
     if page_tokens not in TRELLIS_KV_SUPPORTED_PAGE_TOKENS:
         supported = ", ".join(map(str, TRELLIS_KV_SUPPORTED_PAGE_TOKENS))
         raise ValueError(f"page_tokens must be one of {supported}, got {page_tokens}")
     for name, bpw in (("key_bpw", key_bpw), ("value_bpw", value_bpw)):
-        _require_int(bpw, name=name, minimum=1)
+        require_int_in_range(bpw, name=name, minimum=1)
         if bpw not in TRELLIS_KV_SUPPORTED_BPW:
             supported = ", ".join(map(str, TRELLIS_KV_SUPPORTED_BPW))
             raise ValueError(f"{name} must be one of {supported}, got {bpw}")
@@ -165,8 +143,8 @@ def trellis_kv_storage_specs(
     Returns:
         Mapping from the 4 ``TrellisKVPagePool`` field names to ``(shape, dtype)`` tuples.
     """
-    _require_int(num_pages, name="num_pages", minimum=0)
-    _require_int(kv_heads, name="kv_heads", minimum=1)
+    require_int_in_range(num_pages, name="num_pages", minimum=0)
+    require_int_in_range(kv_heads, name="kv_heads", minimum=1)
     _validate_rate_and_dims(head_dim, page_tokens, key_bpw, value_bpw)
 
     key_wpb = (key_bpw * head_dim) // 32
@@ -211,7 +189,7 @@ def _validate_trellis_pool_tensors(  # noqa: PLR0912
 
     Returns ``(num_pages, kv_heads, page_tokens, key_bpw, value_bpw)``.
     """
-    _require_int(head_dim, name="head_dim", minimum=1, allow_symint=True)
+    require_int_in_range(head_dim, name="head_dim", minimum=1, allow_symint=True)
     if head_dim not in TRELLIS_KV_SUPPORTED_HEAD_DIMS:
         supported = ", ".join(map(str, TRELLIS_KV_SUPPORTED_HEAD_DIMS))
         raise ValueError(f"head_dim must be one of {supported}, got {head_dim}")

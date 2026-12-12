@@ -12,10 +12,13 @@ import torch
 import triton
 
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget, gfx1201_int8_accumulator_seed
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    device_sm_count,
+    gfx1201_int8_accumulator_seed,
+)
 from piper_kernels.ops._linear._splitk import (
     INT8_SPLITK_MAX_ROWS,
-    device_sm_count,
     select_int8_split_k,
     splitk_accumulator_seed,
 )

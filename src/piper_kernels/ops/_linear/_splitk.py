@@ -1,10 +1,9 @@
-"""Shared Triton-free Split-K sizing and SM-count lookup helpers."""
+"""Shared Triton-free Split-K sizing helpers."""
 
 from __future__ import annotations
 
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
-    device_sm_count,
     gfx1201_int8_accumulator_seed,
 )
 
@@ -121,7 +120,6 @@ __all__ = [
     "INT8_SPLITK_MIN_K_TILES",
     "INT8_SPLITK_MIN_TILES_PER_SPLIT",
     "INT8_SPLITK_PARTIAL_RATIO_DIVISOR",
-    "device_sm_count",
     "select_int8_split_k",
     "select_split_k",
     "splitk_accumulator_seed",

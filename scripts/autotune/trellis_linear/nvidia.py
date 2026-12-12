@@ -9,8 +9,7 @@ from functools import cache
 import torch
 from triton.backends.compiler import GPUTarget
 
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear._splitk import device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nv_backend
 from piper_kernels.ops._linear.convrot.trellis._nvidia import kernels as nv_kernels
 from piper_kernels.ops._linear.convrot.trellis._nvidia import launch as nv_launch

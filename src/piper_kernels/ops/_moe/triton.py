@@ -18,9 +18,9 @@ from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
+    device_sm_count,
     gfx1201_int8_accumulator_seed,
 )
-from piper_kernels.ops._linear._splitk import device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend_mod
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
