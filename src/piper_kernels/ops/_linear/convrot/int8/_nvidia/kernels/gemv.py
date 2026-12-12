@@ -1,4 +1,4 @@
-"""Pure GPU zero-SMEM Gluon ``dp4a`` decode GEMV kernels for NVIDIA SM8x ConvRot INT8."""
+"""Pure GPU zero-SMEM Gluon ``dp4a`` decode GEMV kernels for non-TMA NVIDIA ConvRot INT8."""
 
 # Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false

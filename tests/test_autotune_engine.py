@@ -1170,6 +1170,15 @@ def test_convrot_int8_linear_rule_compression() -> None:
                 amd_int8_stages.GEMM.space, amd_target, shape, validator=validator
             )
             assert core, (amd_arch, shape)
+    for stage_defn, tgt, token in (
+        (nv_int8_stages.GEMV, AcceleratorTarget("cuda", "sm89"), "NvidiaGemvTuning"),
+        (nv_int8_stages.GEMV, AcceleratorTarget("cuda", "sm120"), "dp4a GEMV disabled"),
+        (nv_int8_stages.MULTI_GEMM, AcceleratorTarget("cuda", "sm120"), "NvidiaMultiGemmTuning"),
+        (amd_int8_stages.MULTI_GEMM, AcceleratorTarget("hip", "gfx1201"), "AmdMultiGemmTuning"),
+    ):
+        desc = engine.describe_stage_space(stage_defn, tgt)
+        assert token in desc
+        assert "Production coverage: 1/1" in desc
     int8_cov = [row for row in engine.stage_coverage_summary() if "convrot/int8" in row[0]]
     assert int8_cov == [
         ("ops/_conv3d/convrot/int8/_amd", "preparation", "writable"),
@@ -1177,7 +1186,10 @@ def test_convrot_int8_linear_rule_compression() -> None:
         ("ops/_conv3d/convrot/int8/_nvidia", "preparation", "writable"),
         ("ops/_conv3d/convrot/int8/_nvidia", "convolution", "writable"),
         ("ops/_linear/convrot/int8/_amd", "gemm", "writable"),
+        ("ops/_linear/convrot/int8/_amd", "multi_gemm", "writable"),
         ("ops/_linear/convrot/int8/_nvidia", "gemm", "writable"),
+        ("ops/_linear/convrot/int8/_nvidia", "gemv", "writable"),
+        ("ops/_linear/convrot/int8/_nvidia", "multi_gemm", "writable"),
     ]
 
     nv_small = nv_int8_stages.nv_tuning.NvidiaGemmConfig(
@@ -2068,3 +2080,59 @@ def test_patch_contract_rejects_dataclasses_and_preserves_inherits_default_overr
             whole_prepare,
             dest_override=qkv_dest,
         )
+
+
+def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify GEMV spill probes launch dp4a directly and multi_gemm disables GEMV interception."""
+    sm80 = AcceleratorTarget("cuda", "sm80")
+    cpu = torch.device("cpu")
+
+    # 1. GEMV spill probes must launch int8_dp4a_gemv_kernel even for max_rows=1 candidates.
+    gemv_launches: list[object] = []
+
+    def _fake_triton_spills(kernel: object, probes: Any, **_kwargs: Any) -> int:
+        assert kernel is nv_int8_stages.nv_kernels.int8_dp4a_gemv_kernel
+        for probe in probes:
+            probe()
+        return 0
+
+    monkeypatch.setattr(nv_int8_stages, "triton_spills", _fake_triton_spills)
+    monkeypatch.setattr(nv_int8_stages.nv_launch, "launch_dp4a_gemv", gemv_launches.append)
+
+    gemv_harness = nv_int8_stages._prepare_nv_gemv(cpu, sm80)
+    assert gemv_harness.spills is not None
+    disabled_cfg = nv_int8_stages.nv_tuning.NvidiaGemvTuning(
+        max_rows=0, min_out_features=2048, min_weight_bytes=8 * 1024 * 1024
+    )
+    assert gemv_harness.spills("gemv", disabled_cfg) == 0
+    assert gemv_launches == []
+
+    strict_cfg = nv_int8_stages.nv_tuning.NvidiaGemvTuning(
+        max_rows=1, min_out_features=4096, min_weight_bytes=16 * 1024 * 1024
+    )
+    assert gemv_harness.spills("gemv", strict_cfg) == 0
+    assert len(gemv_launches) == 2
+
+    # 2. multi_gemm benchmark runners must disable dp4a multi-GEMV interception on non-TMA GPUs.
+    multi_launches: list[int] = []
+
+    def _forbid_dp4a_multi(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("dp4a multi-GEMV must not intercept multi_gemm benchmark runners")
+
+    def _record_multi(operands: Any, _plan: Any) -> bool:
+        multi_launches.append(int(operands.input_qdata.shape[0]))
+        return True
+
+    monkeypatch.setattr(nv_int8_stages.nv_launch, "dp4a_operands_aligned", lambda *_args: True)
+    monkeypatch.setattr(nv_int8_stages.nv_launch, "launch_dp4a_multi_gemv", _forbid_dp4a_multi)
+    monkeypatch.setattr(nv_int8_stages.nv_backend, "try_launch_int8_multi", _record_multi)
+
+    multi_harness = nv_int8_stages._prepare_nv_multi_gemm(cpu, sm80)
+    prod = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm80"]
+    runners = multi_harness.runners("multi_gemm")
+    assert not callable(runners)
+    for runner in runners:
+        runner(prod.multi_gemm)
+    assert multi_launches == [4, 8, 16, 4, 16]

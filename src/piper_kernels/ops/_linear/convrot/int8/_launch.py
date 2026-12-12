@@ -24,7 +24,13 @@ from piper_kernels.ops._linear._splitk import (
 )
 
 from . import kernels
-from .contracts import GemmOperands, LinearExecutionPlan
+from .contracts import (
+    MAX_INT8_MULTI_GEMV_ROWS,
+    GemmOperands,
+    LinearExecutionPlan,
+    MultiGemmOperands,
+    MultiGemmPlan,
+)
 
 
 def _try_launch_splitk(
@@ -187,4 +193,71 @@ def launch_int8_gemm(
         )
 
 
-__all__ = ["launch_int8_gemm"]
+def try_launch_int8_multi(operands: MultiGemmOperands, plan: MultiGemmPlan) -> bool:
+    """Launch shared Triton INT8 multi-GEMV (M=1..2) or multi-GEMM (M=3..16) for a resolved plan."""
+    rows, in_features = operands.input_qdata.shape
+    p0, p1, p2, p3 = operands.packed
+    ns = operands.ns
+    num_projs = operands.num_projs
+    bias_mask = operands.bias_mask
+    if rows <= MAX_INT8_MULTI_GEMV_ROWS:
+        total_n = sum(ns[:num_projs])
+        gemv_bk = min(512, max(64, triton.next_power_of_2(in_features)))
+        gemv_warps = 2 if (rows == 1 and total_n > 2048) else 1
+        opts: dict[str, Any] = (
+            {"llvm_fn_attrs": plan.gemv_llvm_fn_attrs} if plan.gemv_llvm_fn_attrs else {}
+        )
+        with device_context(operands.input_qdata.device):
+            kernels.int8_multi_gemv_kernel[(total_n,)](
+                operands.input_qdata,
+                operands.input_scale,
+                *p0,
+                *p1,
+                *p2,
+                *p3,
+                in_features,
+                num_projs=num_projs,
+                block_m=rows,
+                block_k=gemv_bk,
+                bias_mask=bias_mask,
+                explicit_bias_fma=plan.explicit_bias_fma,
+                num_warps=gemv_warps,
+                **opts,
+            )
+        return True
+
+    if in_features % 16 != 0:
+        return False
+    m_tiles = triton.cdiv(rows, plan.block_m)
+    total_n_tiles = sum(triton.cdiv(n, plan.block_n) for n in ns[:num_projs])
+    aligned_nk = (in_features % plan.block_k == 0) and all(
+        n % plan.block_n == 0 for n in ns[:num_projs]
+    )
+    opts = {"llvm_fn_attrs": plan.gemm_llvm_fn_attrs} if plan.gemm_llvm_fn_attrs else {}
+    with device_context(operands.input_qdata.device):
+        kernels.int8_multi_gemm_kernel[(m_tiles, total_n_tiles)](
+            operands.input_qdata,
+            operands.input_scale,
+            *p0,
+            *p1,
+            *p2,
+            *p3,
+            rows,
+            in_features,
+            num_projs=num_projs,
+            block_m=plan.block_m,
+            block_n=plan.block_n,
+            block_k=plan.block_k,
+            aligned_m=(rows % plan.block_m == 0),
+            aligned_nk=aligned_nk,
+            bias_mask=bias_mask,
+            explicit_bias_fma=plan.explicit_bias_fma,
+            accumulator_seed=plan.accumulator_seed,
+            num_stages=plan.num_stages,
+            num_warps=plan.num_warps,
+            **opts,
+        )
+    return True
+
+
+__all__ = ["launch_int8_gemm", "try_launch_int8_multi"]

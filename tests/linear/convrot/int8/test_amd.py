@@ -18,11 +18,8 @@ from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import linear_projections
-from piper_kernels.ops._linear.convrot.int8 import (
-    _generic,
-    reference,
-)
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
+from piper_kernels.ops._linear.convrot.int8 import reference
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -72,11 +69,12 @@ def test_amd_policy_rejects_unvalidated_targets(target):
         amd_backend.select_execution_plan(target, in_features=256)
 
 
-def test_amd_unvalidated_arch_falls_back_to_generic_preparation(monkeypatch):
+def test_amd_unvalidated_arch_rejects_linear_and_preparation(monkeypatch):
     mock_rocm_target(monkeypatch, "gfx1036")
     value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
     assert int8_dispatch.select_linear_backend(value) is None
-    assert int8_dispatch.select_preparation_backend(value) is _generic
+    with pytest.raises(ValueError, match="optimized linear is unavailable"):
+        int8_dispatch.require_linear_backend(value)
     assert int8_updates._use_triton(value)
 
 

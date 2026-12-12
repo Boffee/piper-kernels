@@ -1016,6 +1016,11 @@ def _prepare_convrot_int8(
             "ConvRot INT8 input preparation requires a supported CUDA or ROCm GPU, "
             f"got {input.device}"
         )
+    if input.device.type == "cuda" and (
+        torch.compiler.is_compiling()
+        or not (isinstance(input, FakeTensor) or _is_fake_tensor(input))
+    ):
+        int8_backend.require_linear_backend(input)
     if norm_spec is not None or collective_spec is not None:
         rows = math.prod(leading_shape)
         if (
@@ -1467,29 +1472,7 @@ def _execute_convrot_int8_prepared(
         raise ValueError(
             f"ConvRot INT8 linear requires a supported CUDA or ROCm GPU, got {prepared.data.device}"
         )
-    is_compiling = torch.compiler.is_compiling()
-    if not is_compiling and (
-        isinstance(prepared.data, FakeTensor) or _is_fake_tensor(prepared.data)
-    ):
-        return int8_ops.linear_prepared(
-            prepared.data,
-            prepared.scale,
-            weight.qdata,
-            weight.scale,
-            canonical_bias,
-            prepared.logical_dtype,
-        )
-    backend = int8_backend.require_linear_backend(prepared.data)
-    if is_compiling:
-        return int8_ops.linear_prepared(
-            prepared.data,
-            prepared.scale,
-            weight.qdata,
-            weight.scale,
-            canonical_bias,
-            prepared.logical_dtype,
-        )
-    return backend.linear_prepared(
+    return int8_ops.run_prepared_linear(
         prepared.data,
         prepared.scale,
         weight.qdata,
@@ -1769,7 +1752,7 @@ def _execute_batched_projections(
             continue
         prepared = prepared_per_spec[entries[0][0]][1]
         assert prepared.scale is not None
-        batch_outs = int8_ops.linear_projections(
+        batch_outs = int8_ops.run_linear_projections(
             prepared.data,
             prepared.scale,
             [w.qdata for _, w, _ in entries],

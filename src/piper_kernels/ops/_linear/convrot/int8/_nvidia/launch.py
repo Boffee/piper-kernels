@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import torch
 import triton
+from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._input_activations import ActivationSpec
 from piper_kernels._triton._nvidia_gluon_int8 import build_matrix_descriptor
@@ -72,7 +73,7 @@ def operands_aligned(*operands: torch.Tensor) -> bool:
         and operand.is_contiguous()
         and operand.shape[1] > 0
         and operand.shape[1] % 16 == 0
-        and operand.data_ptr() % 16 == 0
+        and (isinstance(operand, FakeTensor) or operand.data_ptr() % 16 == 0)
         for operand in operands
     )
 
@@ -83,7 +84,7 @@ def dp4a_operands_aligned(*operands: torch.Tensor) -> bool:
         operand.device.type == "cuda"
         and operand.dtype is torch.int8
         and operand.is_contiguous()
-        and operand.data_ptr() % 16 == 0
+        and (isinstance(operand, FakeTensor) or operand.data_ptr() % 16 == 0)
         for operand in operands
     )
 
@@ -414,7 +415,7 @@ def launch_gluon_tma_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunc
 
 
 def launch_dp4a_gemv(operands: GemmOperands) -> None:
-    """Launch SM8x zero-SMEM Gluon ``dp4a`` GEMV for ``M = 1..4``."""
+    """Launch NVIDIA zero-SMEM Gluon ``dp4a`` GEMV for ``M = 1..4``."""
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
     k_u32 = k // 4
@@ -444,7 +445,7 @@ def launch_dp4a_gemv(operands: GemmOperands) -> None:
 
 
 def launch_dp4a_multi_gemv(operands: MultiGemmOperands) -> None:
-    """Launch SM8x zero-SMEM Gluon ``dp4a`` multi-projection GEMV for ``M = 1..4``."""
+    """Launch NVIDIA zero-SMEM Gluon ``dp4a`` multi-projection GEMV for ``M = 1..4``."""
     m, k = operands.input_qdata.shape
     k_u32 = k // 4
     total_tiles = sum(triton.cdiv(n, GEMV_WARPS_N) for n in operands.ns[: operands.num_projs])

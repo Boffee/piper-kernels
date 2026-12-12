@@ -57,10 +57,23 @@ class AmdGemmTuning:
 
 
 @dataclass(frozen=True, slots=True)
+class AmdMultiGemmTuning:
+    """Static tile knobs for AMD RDNA4 2..4-projection INT8 small-batch multi-GEMM (M = 3..16)."""
+
+    block_m: int
+    block_n: int
+    block_k: int
+    num_warps: int
+    num_stages: int
+    explicit_bias_fma: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class AmdArchTuning:
     """Complete per-GPU AMD RDNA4 tuning table for ConvRot INT8 linear."""
 
     gemm: AmdGemmTuning
+    multi_gemm: AmdMultiGemmTuning
 
 
 def _gemm_acc_vgprs(block_m: int, block_n: int, num_warps: int) -> int:
@@ -109,9 +122,25 @@ def validate_gemm_config(cfg: AmdGemmConfig, *, arch: str | None = None) -> None
         )
 
 
+def _validate_multi_gemm(mg: AmdMultiGemmTuning, *, label: str, arch: str | None) -> None:
+    if mg.block_m not in (16, 32) or not isinstance(mg.explicit_bias_fma, bool):
+        raise ValueError(f"{label}: invalid AmdMultiGemmTuning {mg}")
+    validate_gemm_config(
+        AmdGemmConfig(
+            block_m=mg.block_m,
+            block_n=mg.block_n,
+            block_k=mg.block_k,
+            num_warps=mg.num_warps,
+            num_stages=mg.num_stages,
+        ),
+        arch=arch,
+    )
+
+
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and completeness invariants for an AMD RDNA4 INT8 table."""
     label = arch or "amd"
+    _validate_multi_gemm(tuning.multi_gemm, label=label, arch=arch)
     gm = tuning.gemm
     if not gm.rules:
         raise ValueError(f"{label}: gemm.rules must be non-empty")
@@ -191,15 +220,6 @@ def accumulator_seed(arch: AmdArchTuning, in_features: int, output_tiles: int) -
     )
 
 
-def select_multi_gemm_config(
-    target: AcceleratorTarget,
-) -> tuple[int, int, int, int, int, bool] | None:
-    """Return AMD multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
-    if resolve_arch_tuning(target) is not None:
-        return (16, 64, 256, 4, 2, False)
-    return None
-
-
 __all__ = [
     "ARCH_TUNINGS",
     "GEMM_BLOCK_VALUES",
@@ -213,11 +233,11 @@ __all__ = [
     "AmdGemmConfig",
     "AmdGemmRule",
     "AmdGemmTuning",
+    "AmdMultiGemmTuning",
     "accumulator_seed",
     "is_full_vgpr_gemm_tile",
     "match_gemm_config",
     "resolve_arch_tuning",
-    "select_multi_gemm_config",
     "validate_gemm_config",
     "validate_tuning",
 ]

@@ -5,10 +5,7 @@ import torch
 
 from piper_kernels._triton import runtime
 from piper_kernels.attention import piper_attention
-from piper_kernels.ops._linear.convrot.int8 import (
-    _generic,
-    dispatch,
-)
+from piper_kernels.ops._linear.convrot.int8 import dispatch
 from piper_kernels.weights import ConvRotInt8Tensor
 
 pytestmark = [
@@ -34,22 +31,20 @@ def test_operations_use_operand_device_and_its_current_stream(execution_device, 
         stream = torch.cuda.Stream(device=execution_device)
         with torch.cuda.stream(stream):
             value = torch.randn((129, 256), device=execution_device, dtype=torch.bfloat16)
-            qdata, scale = _generic.prepare_input(value, 256)
+            backend = dispatch.select_linear_backend(value)
+            if backend is None:
+                pytest.skip("requires a tuned INT8 matrix backend")
+            qdata, scale = backend.prepare_input(value, 256)
             update = torch.randn_like(value) * 0.01 if operation == "add" else None
             mat1, mat2 = (
                 (value[:, :16].contiguous(), value[:16].contiguous())
                 if operation == "addmm"
                 else (None, None)
             )
-            backend = (
-                dispatch.select_linear_backend(value) if operation == "paired_projection" else None
-            )
-            if operation == "paired_projection" and backend is None:
-                pytest.skip("requires a tuned INT8 matrix backend")
 
             def run():
                 if operation == "prepare":
-                    return _generic.prepare_input(value, 256)
+                    return backend.prepare_input(value, 256)
                 if operation in ("add", "addmm"):
                     output, output_scale = qdata.clone(), scale.clone()
                     weight = ConvRotInt8Tensor.from_quantized(
