@@ -15,6 +15,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._conv3d.convrot.int8 import contracts, kernels
 from piper_kernels.ops._conv3d.convrot.int8._amd import backend as amd_backend
 from piper_kernels.ops._conv3d.convrot.int8._nvidia import backend as nv_backend
+from piper_kernels.ops._conv3d.convrot.int8._nvidia import tuning as nv_tuning
 
 
 def _select_plan(
@@ -30,66 +31,146 @@ def _select_plan(
 def _conv3d_source(
     *,
     channels,
-    frames,
-    height,
-    width,
+    spatial,
     causal,
     schedule,
     has_bias,
     has_residual,
     residual_contiguous,
     accumulator_seed=0,
+    runtime_specialized=False,
 ):
-    return ASTSource(
-        kernels.conv3d_kernel,
-        {
-            "input_ptr": "*i8",
-            "weight_ptr": "*i8",
-            "weight_scale_ptr": "*fp32",
-            "bias_ptr": "*fp16",
-            "residual_ptr": "*fp16",
-            "output_ptr": "*fp16",
-            "output_rows": "i32",
-            "output_channels": "i32",
-            "input_scale": "*fp32",
-            **{
-                f"residual_stride_{axis}": "i64"
-                for axis in (
-                    "batch",
-                    "channel",
-                    "frame",
-                    "height",
-                    "width",
-                )
-            },
-        },
-        constexprs={
-            "input_channels": channels,
-            "input_frames": frames,
-            "input_height": height,
-            "input_width": width,
-            "output_frames": frames if causal else 1,
-            "output_height": height if causal else height - 2,
-            "output_width": width if causal else width - 2,
-            "stride_frames": 1,
-            "stride_height": 1,
-            "stride_width": 1,
-            "block_m": schedule.block_m,
-            "block_n": schedule.block_n,
-            "block_k": schedule.block_k,
-            "bias_stride": 2,
-            "has_bias": has_bias,
-            "has_residual": has_residual,
-            "residual_contiguous": residual_contiguous,
-            "padding_front": 2 if causal else 0,
-            "padding_top": 1 if causal else 0,
-            "padding_left": 1 if causal else 0,
-            "spatial_reflection": causal,
-            "use_weight_descriptor": False,
-            "loop_num_stages": schedule.num_stages,
-            "accumulator_seed": accumulator_seed,
-        },
+    frames, height, width = spatial
+    residual_axes = (
+        ("batch", "channel", "frame", "height")
+        if runtime_specialized
+        else ("batch", "channel", "frame", "height", "width")
     )
+    signature = {
+        "input_ptr": "*i8",
+        "weight_ptr": "*i8",
+        "weight_scale_ptr": "*fp32",
+        "bias_ptr": "*fp16",
+        "residual_ptr": "*fp16",
+        "output_ptr": "*fp16",
+        "output_rows": "i32",
+        "output_channels": "i32",
+        "input_scale": "*fp32",
+        **{f"residual_stride_{axis}": "i64" for axis in residual_axes},
+    }
+    constexprs: dict[str, object] = {
+        "input_channels": channels,
+        "input_frames": frames,
+        "input_height": height,
+        "input_width": width,
+        "output_frames": frames if causal else 1,
+        "output_height": height if causal else height - 2,
+        "output_width": width if causal else width - 2,
+        "stride_frames": 1,
+        "stride_height": 1,
+        "stride_width": 1,
+        "block_m": schedule.block_m,
+        "block_n": schedule.block_n,
+        "block_k": schedule.block_k,
+        "bias_stride": 1 if runtime_specialized else 2,
+        "has_bias": has_bias,
+        "has_residual": has_residual,
+        "residual_contiguous": residual_contiguous,
+        "padding_front": 2 if causal else 0,
+        "padding_top": 1 if causal else 0,
+        "padding_left": 1 if causal else 0,
+        "spatial_reflection": causal,
+        "use_weight_descriptor": False,
+        "loop_num_stages": schedule.num_stages,
+        "accumulator_seed": accumulator_seed,
+    }
+    if runtime_specialized:
+        constexprs["residual_stride_width"] = 1
+        return ASTSource(
+            kernels.conv3d_kernel,
+            signature,
+            constexprs=constexprs,
+            attrs={(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 7)},
+        )
+    return ASTSource(kernels.conv3d_kernel, signature, constexprs=constexprs)
+
+
+def _prepare_source(
+    *,
+    channels: int,
+    group_size: int,
+    block_m: int,
+    fused: bool,
+    accelerator_backend: str,
+    dtype: str = "fp16",
+    runtime_specialized: bool = False,
+) -> ASTSource:
+    stride_axes = (
+        ("batch", "channel", "frame", "height")
+        if runtime_specialized
+        else ("batch", "channel", "frame", "height", "width")
+    )
+    signature = {
+        "input_ptr": f"*{dtype}",
+        "output_ptr": "*i8",
+        "token_count": "i32",
+        "input_scale": "*fp32",
+        **{f"stride_{axis}": "i64" for axis in stride_axes},
+    }
+    constants: dict[str, object] = {
+        "token_volume": 3 * 17 * 19,
+        "input_height": 17,
+        "input_width": 19,
+        "channels": channels,
+        "group_size": group_size,
+        "accelerator_backend": accelerator_backend,
+        "block_m": block_m,
+        "has_group_norm_silu": fused,
+    }
+    if runtime_specialized:
+        constants["stride_width"] = 1
+    attrs: dict[tuple[int, ...], list[list[object]]] = {
+        (0,): [["tt.divisibility", 16]],
+        (1,): [["tt.divisibility", 16]],
+    }
+    if fused:
+        for idx, name in (
+            (17, "affine_weight_ptr"),
+            (18, "affine_bias_ptr"),
+            (19, "mean_ptr"),
+            (20, "rstd_ptr"),
+        ):
+            signature[name] = "*fp32"
+            attrs[(idx,)] = [["tt.divisibility", 16]]
+        affine_stride = 1 if runtime_specialized else 2
+        constants.update(
+            {
+                "affine_weight_stride": affine_stride,
+                "affine_bias_stride": affine_stride,
+                "frames": 3,
+                "groups": 32,
+                "channels_per_group": channels // 32,
+            }
+        )
+    else:
+        constants.update(
+            {
+                "affine_weight_ptr": None,
+                "affine_bias_ptr": None,
+                "mean_ptr": None,
+                "rstd_ptr": None,
+                "affine_weight_stride": 1,
+                "affine_bias_stride": 1,
+                "frames": 1,
+                "groups": 1,
+                "channels_per_group": 1,
+            }
+        )
+    if runtime_specialized:
+        return ASTSource(
+            kernels.prepare_channelwise_kernel, signature, constexprs=constants, attrs=attrs
+        )
+    return ASTSource(kernels.prepare_channelwise_kernel, signature, constexprs=constants)
 
 
 def _compile_conv3d(
@@ -121,9 +202,7 @@ def _compile_conv3d(
     causal = rows == 16384
     source = _conv3d_source(
         channels=channels,
-        frames=3,
-        height=17,
-        width=19,
+        spatial=(3, 17, 19),
         causal=causal,
         schedule=schedule,
         has_bias=has_bias,
@@ -193,9 +272,7 @@ def test_sm120_contiguous_residual_avoids_uncoalesced_spills():
     assert not plan.use_weight_descriptor
     source = _conv3d_source(
         channels=512,
-        frames=5,
-        height=68,
-        width=120,
+        spatial=(5, 68, 120),
         causal=True,
         schedule=schedule,
         has_bias=True,
@@ -209,6 +286,65 @@ def test_sm120_contiguous_residual_avoids_uncoalesced_spills():
         {"num_warps": schedule.num_warps, "num_stages": schedule.num_stages},
     )
     assert spill_stores <= 4096
+
+
+def test_sm120_production_preparation_rules_compile_without_spills() -> None:
+    """Verify every reachable SM120 preparation config compiles with zero register spills."""
+    target = GPUTarget("cuda", 120, 32)
+    sm120 = nv_tuning.ARCH_TUNINGS["sm120"]
+    seen = {
+        (
+            channels,
+            fused,
+            nv_tuning.match_preparation_config(
+                sm120, channels=channels, rows=rows, group_norm=fused
+            ),
+        )
+        for channels in nv_tuning.CONV3D_CHANNELS_VALUES
+        for rows in (512, 5000, 100_000)
+        for fused in (False, True)
+    }
+    for channels, fused, cfg in sorted(seen, key=lambda item: (item[0], item[1], item[2].block_m)):
+        source = _prepare_source(
+            channels=channels,
+            group_size=64 if channels <= 128 else 256,
+            block_m=cfg.block_m,
+            fused=fused,
+            accelerator_backend="cuda",
+            runtime_specialized=True,
+        )
+        _, spill_stores = compile_with_spill_stores(source, target, {"num_warps": cfg.num_warps})
+        assert spill_stores == 0, (channels, fused, cfg)
+
+
+def test_sm120_production_convolution_rules_compile_invariants() -> None:
+    """Verify every SM120 production convolution rule emits INT8 MMA with bounded spills."""
+    target = GPUTarget("cuda", 120, 32)
+    unique_cfgs = dict.fromkeys(
+        rule.cfg for rule in nv_tuning.ARCH_TUNINGS["sm120"].convolution.rules
+    )
+    for cfg in unique_cfgs:
+        source = _conv3d_source(
+            channels=512,
+            spatial=(3, 17, 19),
+            causal=True,
+            schedule=cfg,
+            has_bias=True,
+            has_residual=True,
+            residual_contiguous=True,
+            runtime_specialized=True,
+        )
+        compiled, spill_stores = compile_with_spill_stores(
+            source,
+            target,
+            {"num_warps": cfg.num_warps, "num_stages": cfg.num_stages},
+        )
+        assert "mma.sync" in compiled.asm["ptx"]
+        if cfg.block_m < 128 or cfg.block_n < 128:
+            assert spill_stores == 0, cfg
+        else:
+            # 128x128 4-warp tiles trade <=4096B spills for 2-CTA/SM occupancy.
+            assert spill_stores <= 4096, cfg
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm requires Linux")
@@ -276,54 +412,13 @@ def test_amd_preparation_compiles_without_intermediate_rounding(channels, dtype,
     schedule = amd_backend.BACKEND.select_preparation_plan(
         AcceleratorTarget("hip", "gfx1201"), channels=channels
     )
-    signature = {
-        "input_ptr": f"*{dtype}",
-        "output_ptr": "*i8",
-        "token_count": "i32",
-        "input_scale": "*fp32",
-        **{f"stride_{axis}": "i64" for axis in ("batch", "channel", "frame", "height", "width")},
-    }
-    constants = {
-        "token_volume": 3 * 17 * 19,
-        "input_height": 17,
-        "input_width": 19,
-        "channels": channels,
-        "group_size": 64,
-        "accelerator_backend": "hip",
-        "block_m": schedule.block_m,
-        "has_group_norm_silu": fused,
-    }
-    if fused:
-        signature.update(
-            dict.fromkeys(("affine_weight_ptr", "affine_bias_ptr", "mean_ptr", "rstd_ptr"), "*fp32")
-        )
-        constants.update(
-            {
-                "affine_weight_stride": 2,
-                "affine_bias_stride": 2,
-                "frames": 3,
-                "groups": 32,
-                "channels_per_group": channels // 32,
-            }
-        )
-    else:
-        constants.update(
-            {
-                "affine_weight_ptr": None,
-                "affine_bias_ptr": None,
-                "mean_ptr": None,
-                "rstd_ptr": None,
-                "affine_weight_stride": 1,
-                "affine_bias_stride": 1,
-                "frames": 1,
-                "groups": 1,
-                "channels_per_group": 1,
-            }
-        )
-    source = ASTSource(
-        kernels.prepare_channelwise_kernel,
-        signature,
-        constexprs=constants,
+    source = _prepare_source(
+        channels=channels,
+        group_size=64,
+        block_m=schedule.block_m,
+        fused=fused,
+        accelerator_backend="hip",
+        dtype=dtype,
     )
     compiled = triton.compile(
         source, target=GPUTarget("hip", "gfx1201", 32), options={"num_warps": schedule.num_warps}

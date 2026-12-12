@@ -132,21 +132,31 @@ def test_sm120_convolution_plan_contracts():
 
 
 def test_nvidia_preparation_plan_contracts():
+    sm121 = partial(_plan, AcceleratorTarget("cuda", "sm121"))
     for channels in (64, 128, 256, 512, 1024, 2048, 4096):
         for rows in (64, 1024, 5000, 200_000):
             for group_norm in (False, True):
-                prep = SM120(channels=channels, input_rows=rows, group_norm=group_norm).preparation
                 assert (
-                    prep
-                    == SM8X(channels=channels, input_rows=rows, group_norm=group_norm).preparation
+                    sm121(channels=channels, input_rows=rows, group_norm=group_norm).preparation
+                    == SM120(channels=channels, input_rows=rows, group_norm=group_norm).preparation
                 )
-                assert prep.block_m > 0
-                assert prep.block_m & (prep.block_m - 1) == 0
-                assert prep.block_m * channels <= 32768
-                assert prep.num_warps in (4, 8)
-                if channels <= 128:
-                    wide = SM120(channels=1024, input_rows=rows, group_norm=group_norm).preparation
-                    assert prep.block_m > wide.block_m
+                for select in (SM120, SM8X):
+                    prep = select(
+                        channels=channels, input_rows=rows, group_norm=group_norm
+                    ).preparation
+                    assert prep.block_m > 0
+                    assert prep.block_m & (prep.block_m - 1) == 0
+                    assert prep.block_m * channels <= 32768
+                    assert prep.num_warps in (4, 8)
+                    if channels <= 128:
+                        mid = select(
+                            channels=1024, input_rows=rows, group_norm=group_norm
+                        ).preparation
+                        wide = select(
+                            channels=4096, input_rows=rows, group_norm=group_norm
+                        ).preparation
+                        assert prep.block_m >= mid.block_m
+                        assert prep.block_m > wide.block_m
 
 
 @pytest.mark.parametrize(
@@ -251,7 +261,9 @@ def test_tuning_tile_recomputes_descriptor_eligibility(architecture, aligned, bl
     candidate = select(convolution_plan=tile)
     assert candidate.convolution == tile
     assert candidate.preparation == production.preparation
-    assert not production.use_weight_descriptor
+    assert production.use_weight_descriptor is (
+        architecture == "sm120" and aligned and 192 % production.convolution.block_n == 0
+    )
     assert candidate.use_weight_descriptor is (
         architecture == "sm120" and aligned and block_n == 64
     )

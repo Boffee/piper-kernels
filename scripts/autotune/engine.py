@@ -99,6 +99,16 @@ def default_allclose(ref: torch.Tensor, out: torch.Tensor) -> bool:
     )
 
 
+def default_int8_parity(ref: torch.Tensor, out: torch.Tensor) -> bool:
+    """Default INT8 quantization parity check allowing rare <=1-LSB FP32 tie-crossings."""
+    if out.dtype != ref.dtype or out.shape != ref.shape:
+        return False
+    if torch.equal(ref, out):
+        return True
+    max_diff = int((ref.to(torch.int16) - out.to(torch.int16)).abs().max().item())
+    return max_diff <= 1 and float((ref != out).float().mean().item()) < 1e-3
+
+
 def compiled_spills(compiled: object, *, include_amd_sgpr: bool = False) -> int:
     """Return observed register/scratch spills for a compiled Triton/Gluon kernel."""
     cuda_spills = cuda_spill_stores(compiled)
@@ -652,6 +662,7 @@ __all__ = [
     "compress_rules",
     "default_allclose",
     "default_compile_workers",
+    "default_int8_parity",
     "describe_stage_space",
     "discover_plugins",
     "ephemeral_triton_cache",

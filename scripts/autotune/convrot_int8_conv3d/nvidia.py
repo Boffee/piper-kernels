@@ -26,6 +26,7 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
+    default_int8_parity,
     register_stage,
     resolve_tuning_arch,
     triton_spills,
@@ -205,12 +206,13 @@ def _prepare_nvidia_preparation(
 
     @cache
     def _spill_fixture(channels: int, group_norm: bool) -> PreparationFixture:
+        # Use odd non-power-of-two spatial dims so constexpr division is not folded to bit shifts.
         return make_preparation_fixture(
             dev,
             channels=channels,
-            frames=2,
-            height=16,
-            width=16,
+            frames=3,
+            height=17,
+            width=19,
             group_norm=group_norm,
             seed=600 + channels + int(group_norm),
         )
@@ -274,7 +276,7 @@ def _prepare_nvidia_preparation(
     return StageHarness(
         runners=runners,
         spills=spills,
-        check=lambda ref, out: bool(torch.equal(ref, out)),
+        check=default_int8_parity,
     )
 
 
@@ -464,9 +466,10 @@ def _prepare_nvidia_convolution(
 
     def spills(_shape: NvidiaConvolutionShape, cfg: nv_tuning.NvidiaConvolutionConfig) -> int:
         out_width = max(256, cfg.block_n)
-        probe_specs = [(512, out_width, 2, 16, 16)]
+        # Non-power-of-two spatial dims prevent constexpr division strength reduction.
+        probe_specs = [(512, out_width, 3, 17, 19)]
         if prod.convolution.descriptor_channels:
-            probe_specs.append((256, out_width, 1, 256, 16))
+            probe_specs.append((256, out_width, 1, 257, 19))
         probes: list[Callable[[], object]] = []
         for channels, outputs, frames, height, width in probe_specs:
             for with_epilogue in (False, True):
@@ -518,7 +521,7 @@ PREPARATION = register_stage(
             CandidateFamily(
                 nv_tuning.NvidiaPreparationConfig,
                 axes={
-                    "block_m": (4, 8, 16, 32, 64),
+                    "block_m": (2, 4, 8, 16, 32, 64),
                     "num_warps": (4, 8),
                 },
             ),
@@ -547,7 +550,7 @@ CONVOLUTION = register_stage(
                 nv_tuning.NvidiaConvolutionConfig,
                 axes={
                     "block_m": (32, 64, 128),
-                    "block_n": (32, 64, 128, 256),
+                    "block_n": (32, 64, 128),
                     "block_k": (32, 64, 128),
                     "num_warps": (2, 4, 8),
                     "num_stages": Refine((2, 3, 4), coarse=3),

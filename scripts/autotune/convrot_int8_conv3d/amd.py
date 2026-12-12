@@ -27,6 +27,7 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
+    default_int8_parity,
     register_stage,
     resolve_tuning_arch,
     triton_spills,
@@ -130,12 +131,13 @@ def _prepare_amd_preparation(
 
     @cache
     def _spill_fixture(channels: int, group_norm: bool) -> PreparationFixture:
+        # Use odd non-power-of-two spatial dims so constexpr division is not folded to bit shifts.
         return make_preparation_fixture(
             dev,
             channels=channels,
-            frames=2,
-            height=16,
-            width=16,
+            frames=3,
+            height=17,
+            width=19,
             group_norm=group_norm,
             seed=620 + channels + int(group_norm),
         )
@@ -200,7 +202,7 @@ def _prepare_amd_preparation(
     return StageHarness(
         runners=runners,
         spills=spills,
-        check=lambda ref, out: bool(torch.equal(ref, out)),
+        check=default_int8_parity,
     )
 
 
@@ -403,9 +405,10 @@ def _prepare_amd_convolution(
         )
 
     def spills(_shape: AmdConvolutionShape, cfg: amd_tuning.AmdConvolutionConfig) -> int:
-        probe_specs = [(64, max(128, cfg.block_n), 2, 16, 16)]
+        # Non-power-of-two spatial dims prevent constexpr division strength reduction.
+        probe_specs = [(64, max(128, cfg.block_n), 3, 17, 19)]
         if prod.convolution.use_int8_accumulator_seed:
-            probe_specs.append((256, max(256, cfg.block_n), 8, 32, 32))
+            probe_specs.append((256, max(256, cfg.block_n), 9, 31, 31))
         probes: list[Callable[[], object]] = []
         for channels, outputs, frames, height, width in probe_specs:
             for with_epilogue in (False, True):
