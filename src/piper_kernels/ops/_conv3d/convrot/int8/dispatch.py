@@ -9,14 +9,13 @@ Vendor-specific SM8x/SM12x and RDNA4 tuning tables and 1-shot planners live in
 
 from __future__ import annotations
 
-import math
-
 import torch
 import triton
+from torch._subclasses.fake_tensor import FakeTensor
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from . import kernels
@@ -47,7 +46,7 @@ def supports_target(target: AcceleratorTarget) -> bool:
 def require_target(input: torch.Tensor) -> AcceleratorTarget:  # noqa: A002
     """Resolve and validate a supported CUDA or ROCm target for ``input``."""
     target = AcceleratorTarget.from_device(input.device)
-    if not supports_target(target):
+    if not (supports_target(target) and supports_device(input.device)):
         raise ValueError(
             f"ConvRot INT8 Conv3D requires a supported CUDA or ROCm GPU, got {input.device}"
         )
@@ -93,18 +92,15 @@ def default_execution_plan(
 ) -> ConvolutionExecutionPlan:
     """Resolve the production plan from validated operand metadata."""
     resolved = AcceleratorTarget.from_device(input.device) if target is None else target
-    batch, channels, frames, height, width = input.shape
-    outputs = weight_qdata.shape[0]
-    shape = output_shape(input.shape, outputs, stride, padding)
     return select_execution_plan(
         resolved,
-        Conv3dPlanInputs(
-            channels=channels,
-            outputs=outputs,
-            input_rows=batch * frames * height * width,
-            output_rows=batch * math.prod(shape[2:]),
-            output_height=shape[3],
-            weight_aligned=weight_qdata.data_ptr() % 16 == 0,
+        Conv3dPlanInputs.from_shapes(
+            input.shape,
+            weight_qdata.shape[0],
+            stride,
+            padding,
+            weight_aligned=isinstance(weight_qdata, FakeTensor)
+            or weight_qdata.data_ptr() % 16 == 0,
             group_norm=group_norm,
         ),
         convolution_plan=convolution_plan,

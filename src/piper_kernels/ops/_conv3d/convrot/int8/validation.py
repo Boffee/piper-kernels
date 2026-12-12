@@ -7,6 +7,7 @@ from typing import NamedTuple, cast
 
 import torch
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import reject_autograd, validate_positive_finite_float
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8._quantization import (
@@ -274,6 +275,19 @@ def validate_optional_norm(
     return True
 
 
+def supports_conv3d_target(device: torch.device) -> bool:
+    """Return True when ``device``'s accelerator target supports ConvRot INT8 Conv3D."""
+    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
+
+
+def require_supported_conv3d_device(device: torch.device, *, check_target: bool) -> None:
+    """Reject CPU and unsupported GPU targets before launching or mutating."""
+    if device.type not in ("cuda", "meta") or (
+        check_target and device.type == "cuda" and not supports_conv3d_target(device)
+    ):
+        raise ValueError(f"ConvRot INT8 Conv3D requires a supported CUDA or ROCm GPU, got {device}")
+
+
 def validate_inference(tensors: Sequence[torch.Tensor | None]) -> None:
     """Reject autograd at the public boundary, before custom-op redispatch disables it."""
     reject_autograd(*tensors, operator="ConvRot INT8 Conv3D")
@@ -283,6 +297,8 @@ __all__ = [
     "Conv3dArguments",
     "bind_conv3d_arguments",
     "convolution_parameters",
+    "require_supported_conv3d_device",
+    "supports_conv3d_target",
     "validate_common",
     "validate_inference",
     "validate_norm",

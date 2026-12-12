@@ -10,15 +10,36 @@ import torch
 from _accelerators import mock_cuda_target
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+import piper_kernels.ops  # noqa: F401
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._conv3d.convrot.int8 import (
-    contracts,
-    dispatch,
-)
+from piper_kernels.ops._conv3d.convrot.int8 import contracts
 from piper_kernels.ops._conv3d.convrot.int8._amd import backend as amd_backend
 from piper_kernels.ops._conv3d.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.ops._conv3d.convrot.int8._nvidia import backend as nv_backend
 from piper_kernels.ops._conv3d.convrot.int8._nvidia import tuning as nv_tuning
+
+
+def _supports_target(target: AcceleratorTarget) -> bool:
+    return (
+        nv_tuning.resolve_arch_tuning(target) or amd_tuning.resolve_arch_tuning(target)
+    ) is not None
+
+
+def _select_plan(
+    target: AcceleratorTarget,
+    inputs: contracts.Conv3dPlanInputs,
+    *,
+    convolution_plan: contracts.ConvolutionPlan | None = None,
+) -> contracts.ConvolutionExecutionPlan:
+    if target.is_nvidia_cuda:
+        return nv_backend.BACKEND.select_execution_plan(
+            target, inputs, convolution_plan=convolution_plan
+        )
+    if target.is_amd_hip:
+        return amd_backend.BACKEND.select_execution_plan(
+            target, inputs, convolution_plan=convolution_plan
+        )
+    raise ValueError(f"ConvRot INT8 Conv3D execution has no optimized tuning for {target}")
 
 
 def _plan(
@@ -33,7 +54,7 @@ def _plan(
     group_norm: bool = False,
     convolution_plan: contracts.ConvolutionPlan | None = None,
 ) -> contracts.ConvolutionExecutionPlan:
-    return dispatch.select_execution_plan(
+    return _select_plan(
         target,
         contracts.Conv3dPlanInputs(
             channels=channels,
@@ -77,7 +98,7 @@ RDNA4 = partial(_plan, AcceleratorTarget("hip", "gfx1201"))
 def test_target_support_selection(monkeypatch, target, supported, platform):
     monkeypatch.setattr(sys, "platform", platform)
     expected = supported and not (target.is_amd_hip and platform not in ("linux", "win32"))
-    assert dispatch.supports_target(target) is expected
+    assert _supports_target(target) is expected
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -99,11 +120,39 @@ def test_custom_op_rejects_cpu_and_unsupported_gpu(monkeypatch, fused):
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
         torch.ops.piper_kernels.convrot_int8_conv3d.default(*args)
 
+    # Direct custom_op calls must validate metadata before target/dispatch checks.
+    bad_stride = (*base[:6], [0, 1, 1], *base[7:])
+    with pytest.raises(ValueError, match="stride must contain three positive integers"):
+        torch.ops.piper_kernels.convrot_int8_conv3d.default(*bad_stride)
+
     mock_cuda_target(monkeypatch, (7, 5))
     with FakeTensorMode():
         operand = torch.empty(0, device="cuda:0")
-    with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-        dispatch.require_target(operand)
+        fake_args = tuple(
+            torch.empty(t.shape, dtype=t.dtype, device="cuda:0")
+            if isinstance(t, torch.Tensor)
+            else t
+            for t in args
+        )
+        fake_out = torch.ops.piper_kernels.convrot_int8_conv3d.default(*fake_args)
+    assert fake_out.shape == (1, 4, 1, 3, 3)
+    assert fake_out.dtype is torch.float16
+    assert fake_out.device == torch.device("cuda:0")
+
+    unsupported = AcceleratorTarget.from_device(operand.device)
+    assert not _supports_target(unsupported)
+    with pytest.raises(ValueError, match="no optimized tuning"):
+        nv_backend.BACKEND.select_execution_plan(
+            unsupported,
+            contracts.Conv3dPlanInputs.from_shapes(
+                activation.shape,
+                4,
+                (1, 1, 1),
+                (1, 1, 1, 1, 2, 0),
+                weight_aligned=True,
+                group_norm=fused,
+            ),
+        )
 
 
 def test_sm120_convolution_plan_contracts():
@@ -201,8 +250,19 @@ def test_nvidia_selects_sm8x_tuning_for_the_family(architecture):
     ],
 )
 def test_dispatch_rejects_unsupported_targets(target):
+    inputs = contracts.Conv3dPlanInputs(
+        channels=128,
+        outputs=128,
+        input_rows=1024,
+        output_rows=1024,
+        output_height=16,
+        weight_aligned=True,
+        group_norm=False,
+    )
     with pytest.raises(ValueError, match="no optimized tuning"):
-        _plan(target)
+        nv_backend.BACKEND.select_execution_plan(target, inputs)
+    with pytest.raises(ValueError, match="no optimized tuning"):
+        amd_backend.BACKEND.select_execution_plan(target, inputs)
 
 
 @pytest.mark.parametrize(
@@ -227,16 +287,15 @@ def test_sm8x_convolution_tuning_uses_measured_tiles(channels, outputs, rows, ex
 @pytest.mark.parametrize("fused", [False, True])
 def test_strided_execution_selects_preparation_from_input_rows(fused):
     # 200,000 input rows cross the large-input preparation regime; 3,150 output rows do not.
-    activation = torch.empty(1, 256, 1, 1, 1).expand(1, 256, 1, 400, 500)
-    weight = torch.empty(256, 3, 3, 3, 256, dtype=torch.int8)
-    plan = dispatch.default_execution_plan(
-        activation,
-        weight,
+    inputs = contracts.Conv3dPlanInputs.from_shapes(
+        (1, 256, 1, 400, 500),
+        256,
         (1, 8, 8),
-        target=AcceleratorTarget("cuda", "sm120"),
+        (1, 1, 1, 1, 2, 0),
+        weight_aligned=True,
         group_norm=fused,
-        padding=(1, 1, 1, 1, 2, 0),
     )
+    plan = nv_backend.BACKEND.select_execution_plan(AcceleratorTarget("cuda", "sm120"), inputs)
     expected_input = SM120(
         channels=256, outputs=256, input_rows=200_000, output_rows=200_000, group_norm=fused
     )
@@ -253,21 +312,18 @@ def test_strided_execution_selects_preparation_from_input_rows(fused):
 @pytest.mark.parametrize("aligned", [False, True])
 @pytest.mark.parametrize("block_n", [64, 128, 256])
 def test_tuning_tile_recomputes_descriptor_eligibility(architecture, aligned, block_n):
-    activation = torch.empty(1, 128, 1, 4, 4)
-    storage = torch.empty(192 * 27 * 128 + 1, dtype=torch.int8)
-    weight = (storage[:-1] if aligned else storage[1:]).view(192, 3, 3, 3, 128)
-    select = partial(
-        dispatch.default_execution_plan,
-        activation,
-        weight,
+    target = AcceleratorTarget("cuda", architecture)
+    inputs = contracts.Conv3dPlanInputs.from_shapes(
+        (1, 128, 1, 4, 4),
+        192,
         (1, 1, 1),
-        target=AcceleratorTarget("cuda", architecture),
+        (1, 1, 1, 1, 2, 0),
+        weight_aligned=aligned,
         group_norm=False,
-        padding=(1, 1, 1, 1, 2, 0),
     )
-    production = select()
+    production = nv_backend.BACKEND.select_execution_plan(target, inputs)
     tile = contracts.ConvolutionPlan(64, block_n, 128, 4, 3)
-    candidate = select(convolution_plan=tile)
+    candidate = nv_backend.BACKEND.select_execution_plan(target, inputs, convolution_plan=tile)
     assert candidate.convolution == tile
     assert candidate.preparation == production.preparation
     assert production.use_weight_descriptor is (
@@ -280,7 +336,7 @@ def test_tuning_tile_recomputes_descriptor_eligibility(architecture, aligned, bl
 
 def test_amd_tuning_rejects_unsupported_platform(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
-    assert not dispatch.supports_target(AcceleratorTarget("hip", "gfx1201"))
+    assert amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", "gfx1201")) is None
 
 
 @pytest.mark.parametrize("channels", [64, 128, 256, 512, 1024, 2048, 4096])

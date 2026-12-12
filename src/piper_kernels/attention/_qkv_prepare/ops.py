@@ -6,33 +6,14 @@ from typing import Literal, overload
 
 import torch
 
-from piper_kernels._triton import runtime
 from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling
 
 from .dispatch import prepare_attention_qkv_dispatch
-from .validation import (
-    supports_qkv_prepare_target,
-    validate_prepare_attention_qkv_inputs,
-)
+from .validation import validate_prepare_attention_qkv_inputs
 
-_VERIFIED_RUNTIME_DEVICES: set[int] = set()
 _PREVALIDATED_QKV: PrevalidationSlot[tuple[float, float]] = PrevalidationSlot(
     "prepare_attention_qkv_validated_state"
 )
-
-
-def _verify_runtime_device(device: torch.device, *, target_checked: bool) -> None:
-    idx = int(device.index) if device.index is not None else torch.cuda.current_device()
-    if idx in _VERIFIED_RUNTIME_DEVICES:
-        return
-    if not runtime.supports_device(device) or (
-        not target_checked and not supports_qkv_prepare_target(device)
-    ):
-        raise ValueError(
-            f"prepare_attention_qkv requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
-        )
-    if target_checked or supports_qkv_prepare_target(device):
-        _VERIFIED_RUNTIME_DEVICES.add(idx)
 
 
 def _empty_outputs(
@@ -98,9 +79,7 @@ def _prepare_attention_qkv_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op req
     cached = _PREVALIDATED_QKV.consume(non_null)
     if cached is not None:
         resolved_eps, resolved_offset = cached
-        target_checked = True
     else:
-        target_checked = not is_fake_or_compiling(non_null)
         resolved_eps, resolved_offset = validate_prepare_attention_qkv_inputs(
             query,
             key,
@@ -117,16 +96,14 @@ def _prepare_attention_qkv_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op req
             slot_indices,
             paged,
             return_k,
-            check_target=target_checked,
+            check_target=not is_fake_or_compiling(non_null),
         )
 
     primary = query if query is not None else key
     assert primary is not None
-    device = primary.device
-    if device.type == "meta":
+    if primary.device.type == "meta":
         return _empty_outputs(query, key, return_k=return_k)
 
-    _verify_runtime_device(device, target_checked=target_checked)
     return prepare_attention_qkv_dispatch(
         query,
         key,

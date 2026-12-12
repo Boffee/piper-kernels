@@ -12,7 +12,6 @@ from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from .convrot.int8 import ops as convrot_ops
-from .convrot.int8 import validation as convrot_validation
 from .convrot.int8.contracts import Padding
 
 type SpatialPaddingMode = Literal["zeros", "reflect"]
@@ -299,55 +298,18 @@ def conv3d(  # noqa: PLR0913
     has_norm = _validate_pre_conv_options(norm_weight, norm_bias, norm_groups, activation)
 
     if isinstance(weight, ConvRotInt8Tensor):
-        qdata, scale, group_size, input_scale = convrot_validation.weight_storage(weight)
-        convrot_validation.validate_inference(
-            (weight, input, scale, input_scale, bias, residual, norm_weight, norm_bias)
-        )
-        stride_list = list(stride_tuple)
-        convrot_validation.validate_common(
+        return convrot_ops.run_convrot_int8_conv3d(
             input,
-            qdata,
-            scale,
+            weight,
             bias,
-            group_size,
-            input_scale,
-            stride_list,
-            pads,
-            spatial_reflection,
-            residual,
-        )
-        if has_norm:
-            assert norm_weight is not None
-            assert norm_bias is not None
-            assert norm_groups is not None
-            convrot_validation.validate_norm(input, norm_weight, norm_bias, norm_groups, norm_eps)
-            return convrot_ops.convrot_int8_conv3d(
-                input,
-                qdata,
-                scale,
-                bias,
-                group_size,
-                input_scale,
-                stride_list,
-                list(pads),
-                spatial_reflection,
-                residual,
-                norm_weight,
-                norm_bias,
-                norm_groups,
-                norm_eps,
-            )
-        return convrot_ops.convrot_int8_conv3d(
-            input,
-            qdata,
-            scale,
-            bias,
-            group_size,
-            input_scale,
-            stride_list,
-            list(pads),
-            spatial_reflection,
-            residual,
+            stride=stride_tuple,
+            padding=pads,
+            spatial_reflection=spatial_reflection,
+            residual=residual,
+            norm_weight=norm_weight if has_norm else None,
+            norm_bias=norm_bias if has_norm else None,
+            norm_groups=norm_groups if (has_norm and norm_groups is not None) else 0,
+            norm_epsilon=norm_eps if has_norm else 1e-5,
         )
 
     if isinstance(weight, QuantizedWeight):

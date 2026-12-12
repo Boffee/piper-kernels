@@ -1,4 +1,4 @@
-"""Model C autotuning stage definitions for ``prepare_attention_qkv`` (NVIDIA and AMD)."""
+"""Shared GPU workload harnesses and rule compression for ``prepare_attention_qkv``."""
 
 from __future__ import annotations
 
@@ -9,8 +9,6 @@ from functools import cache
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._qkv_prepare._amd import tuning as amd_tuning
-from piper_kernels.attention._qkv_prepare._nvidia import tuning as nv_tuning
 from piper_kernels.attention._qkv_prepare._tuning import (
     NUM_WARPS_VALUES,
     TOKENS_PER_CTA_VALUES,
@@ -22,26 +20,24 @@ from piper_kernels.attention._qkv_prepare.contracts import QKVPrepareOperands, Q
 from piper_kernels.attention._qkv_prepare.dispatch import launch_prepare_attention_qkv
 from piper_kernels.attention._qkv_prepare.kernels import prepare_attention_qkv_kernel
 
-from .engine import (
+from ..engine import (
     CandidateFamily,
-    StageDefinition,
     StageHarness,
     StageReport,
     collapse_interior_ties,
     collapse_runs,
     prune_subsumed_rules,
-    register_stage,
     triton_spills,
 )
 
-_HEAD_DIMS: tuple[int, ...] = (64, 128, 256, 512, 1024)
-_TOKEN_TIERS: tuple[int, ...] = (1, 16, 64, 256, 1024, 4096)
-_QKV_PREPARE_SHAPES: tuple[tuple[int, int], ...] = tuple(
-    (d, tok) for d in _HEAD_DIMS for tok in _TOKEN_TIERS
+HEAD_DIMS: tuple[int, ...] = (64, 128, 256, 512, 1024)
+TOKEN_TIERS: tuple[int, ...] = (1, 16, 64, 256, 1024, 4096)
+QKV_PREPARE_SHAPES: tuple[tuple[int, int], ...] = tuple(
+    (d, tok) for d in HEAD_DIMS for tok in TOKEN_TIERS
 )
 _PAGE_TOKENS = 16
 
-_SPACE: tuple[CandidateFamily[PrepareConfig], ...] = (
+PREPARE_SPACE: tuple[CandidateFamily[PrepareConfig], ...] = (
     CandidateFamily(
         PrepareConfig,
         axes={
@@ -52,7 +48,7 @@ _SPACE: tuple[CandidateFamily[PrepareConfig], ...] = (
 )
 
 
-def _qkv_workloads(head_dim: int) -> tuple[tuple[int, int, int], ...]:
+def qkv_workloads(head_dim: int) -> tuple[tuple[int, int, int], ...]:
     """Return representative ``(q_heads, kv_heads, rope_dim)`` pairs (full + partial RoPE)."""
     if head_dim <= 64:
         return ((32, 8, 64), (16, 4, 32))
@@ -102,11 +98,13 @@ def build_prepare_rules(
 
 
 @dataclass(frozen=True, slots=True)
-class _QkvFixture:
+class QkvFixture:
+    """Deterministic synthetic operands for ``prepare_attention_qkv`` GPU benchmarking."""
+
     operands: QKVPrepareOperands
 
 
-def _make_fixture(
+def make_qkv_fixture(
     dev: torch.device,
     *,
     tokens: int,
@@ -115,7 +113,8 @@ def _make_fixture(
     head_dim: int,
     rope_dim: int,
     seed: int,
-) -> _QkvFixture:
+) -> QkvFixture:
+    """Allocate a synthetic paged QK-Norm + RoPE + KV-scatter workload on ``dev``."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
     dtype = torch.bfloat16
     q = torch.randn((1, tokens, q_heads, head_dim), generator=gen, dtype=dtype).to(dev)
@@ -134,7 +133,7 @@ def _make_fixture(
     slot_indices = torch.arange(tokens, dtype=torch.int32, device=dev)
     q_out = torch.empty((1, tokens, q_heads, head_dim), dtype=dtype, device=dev)
     k_out = torch.empty((0,), dtype=dtype, device=dev)
-    return _QkvFixture(
+    return QkvFixture(
         operands=QKVPrepareOperands(
             query=q,
             key=k,
@@ -157,17 +156,19 @@ def _make_fixture(
     )
 
 
-def _build_harness(
+def build_prepare_harness(
     dev: torch.device,
     target: AcceleratorTarget,
     *,
     pdl_max_tokens: int,
 ) -> StageHarness[tuple[int, int], PrepareConfig]:
+    """Build a Model C harness for ``qkv_prepare.prepare`` rules on ``dev``."""
+
     @cache
     def _spill_fixture(
         tokens: int, q_heads: int, kv_heads: int, head_dim: int, rope_dim: int
-    ) -> _QkvFixture:
-        return _make_fixture(
+    ) -> QkvFixture:
+        return make_qkv_fixture(
             dev,
             tokens=tokens,
             q_heads=q_heads,
@@ -186,7 +187,7 @@ def _build_harness(
             use_pdl=0 < probe_tokens <= pdl_max_tokens,
         )
         probes: list[Callable[[], object]] = []
-        for qh, kvh, rope_dim in _qkv_workloads(head_dim):
+        for qh, kvh, rope_dim in qkv_workloads(head_dim):
             fix = _spill_fixture(probe_tokens, qh, kvh, head_dim, rope_dim)
             probes.append(lambda f=fix, p=plan: launch_prepare_attention_qkv(f.operands, p))
         return triton_spills(
@@ -199,8 +200,8 @@ def _build_harness(
         head_dim, tokens = shape
         use_pdl = 0 < tokens <= pdl_max_tokens
         out: list[Callable[[PrepareConfig], torch.Tensor]] = []
-        for idx, (qh, kvh, rope_dim) in enumerate(_qkv_workloads(head_dim)):
-            fix = _make_fixture(
+        for idx, (qh, kvh, rope_dim) in enumerate(qkv_workloads(head_dim)):
+            fix = make_qkv_fixture(
                 dev,
                 tokens=tokens,
                 q_heads=qh,
@@ -211,7 +212,7 @@ def _build_harness(
             )
 
             def _make_runner(
-                f: _QkvFixture = fix, pdl: bool = use_pdl
+                f: QkvFixture = fix, pdl: bool = use_pdl
             ) -> Callable[[PrepareConfig], torch.Tensor]:
                 def _run(cfg: PrepareConfig) -> torch.Tensor:
                     launch_prepare_attention_qkv(
@@ -232,72 +233,17 @@ def _build_harness(
     return StageHarness(runners=runners, spills=spills)
 
 
-def _prepare_nv(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, int], PrepareConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-    return _build_harness(dev, target, pdl_max_tokens=prod.prepare.pdl_max_tokens)
-
-
-def _prepare_amd(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, int], PrepareConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    return _build_harness(dev, target, pdl_max_tokens=0)
-
-
-CUDA_PREPARE = register_stage(
-    StageDefinition[tuple[int, int], PrepareConfig](
-        stage_id="qkv_prepare.prepare",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA SM8x/SM12x prepare_attention_qkv (num_warps, tokens_per_cta) rules "
-            "across head_dim 64..1024 and token counts 1..4096."
-        ),
-        tuning=nv_tuning,
-        rules_field="prepare",
-        shapes=_QKV_PREPARE_SHAPES,
-        space=_SPACE,
-        spill_key=lambda s, c: (s[0], c.num_warps, c.tokens_per_cta == 1),
-        prod_cfg=lambda arch, s: match_prepare_config(
-            arch.prepare.rules, head_dim=s[0], total_tokens=s[1]
-        ),
-        build_rules=build_prepare_rules,
-        candidate_rule=lambda s, c: PrepareRule(max_head_dim=s[0], max_tokens=s[1], cfg=c),
-        prepare=_prepare_nv,
-        coarse_anchor_only=False,
-    )
-)
-
-HIP_PREPARE = register_stage(
-    StageDefinition[tuple[int, int], PrepareConfig](
-        stage_id="qkv_prepare.prepare",
-        backends=("hip",),
-        description=(
-            "Tune AMD RDNA4 prepare_attention_qkv (num_warps, tokens_per_cta) rules across "
-            "head_dim 64..1024 and token counts 1..4096 with AMDGPU spill verification."
-        ),
-        tuning=amd_tuning,
-        rules_field="prepare",
-        shapes=_QKV_PREPARE_SHAPES,
-        space=_SPACE,
-        spill_key=lambda s, c: (s[0], c.num_warps, c.tokens_per_cta == 1),
-        prod_cfg=lambda arch, s: match_prepare_config(
-            arch.prepare.rules, head_dim=s[0], total_tokens=s[1]
-        ),
-        build_rules=build_prepare_rules,
-        candidate_rule=lambda s, c: PrepareRule(max_head_dim=s[0], max_tokens=s[1], cfg=c),
-        prepare=_prepare_amd,
-        coarse_anchor_only=False,
-    )
-)
-
 __all__ = [
-    "CUDA_PREPARE",
-    "HIP_PREPARE",
+    "HEAD_DIMS",
+    "PREPARE_SPACE",
+    "QKV_PREPARE_SHAPES",
+    "TOKEN_TIERS",
+    "PrepareConfig",
+    "PrepareRule",
+    "QkvFixture",
+    "build_prepare_harness",
     "build_prepare_rules",
+    "make_qkv_fixture",
+    "match_prepare_config",
+    "qkv_workloads",
 ]
