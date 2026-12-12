@@ -50,9 +50,17 @@ def test_preparation_matches_reference(channels, group_size, dtype):
     activation[:, :, 0, 0, 1] = -32
     activation = activation.transpose(3, 4)
     scale = torch.tensor(0.125, device="cuda")
-    plan = amd_backend.BACKEND.select_preparation_plan(
-        AcceleratorTarget("hip", "gfx1201"), channels=channels
-    )
+    plan = amd_backend.BACKEND.select_execution_plan(
+        AcceleratorTarget("hip", "gfx1201"),
+        contracts.Conv3dPlanInputs.from_shapes(
+            activation.shape,
+            1,
+            (1, 1, 1),
+            (0, 0, 0, 0, 0, 0),
+            weight_aligned=True,
+            group_norm=False,
+        ),
+    ).preparation
     actual = dispatch.prepare_input(
         activation, group_size, scale, plan=plan, accelerator_backend="hip"
     )

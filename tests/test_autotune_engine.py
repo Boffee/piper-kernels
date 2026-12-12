@@ -26,11 +26,13 @@ from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.targets import GFX1201_INT8_ACCUMULATOR_SEED, AcceleratorTarget
 from scripts.autotune import _precompile, engine
-from scripts.autotune import qkv_prepare as qkv_prepare_stages
 from scripts.autotune.convrot_int8_conv3d import amd as amd_conv3d_stages
 from scripts.autotune.convrot_int8_conv3d import nvidia as nv_conv3d_stages
 from scripts.autotune.convrot_int8_linear import amd as amd_int8_stages
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_stages
+from scripts.autotune.qkv_prepare import _harness as qkv_harness
+from scripts.autotune.qkv_prepare import amd as amd_qkv_stages
+from scripts.autotune.qkv_prepare import nvidia as nv_qkv_stages
 from scripts.autotune.trellis_kv import amd as amd_stages
 from scripts.autotune.trellis_kv import nvidia as nv_stages
 from scripts.autotune.trellis_linear import amd as amd_linear_stages
@@ -1419,20 +1421,27 @@ def test_qkv_prepare_autotune_describe_and_rule_compression() -> None:
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     gfx1200 = AcceleratorTarget("hip", "gfx1200")
     assert [s.stage_id for s in engine.select_stages(["qkv_prepare"], target=sm120)] == [
-        "qkv_prepare.prepare"
+        "qkv_prepare.prepare",
+        "qkv_prepare.prepare_pdl",
     ]
     assert [s.stage_id for s in engine.select_stages(["qkv_prepare"], target=gfx1201)] == [
         "qkv_prepare.prepare"
     ]
     for stage, tgt in (
-        (qkv_prepare_stages.CUDA_PREPARE, sm120),
-        (qkv_prepare_stages.CUDA_PREPARE, sm89),
-        (qkv_prepare_stages.HIP_PREPARE, gfx1201),
-        (qkv_prepare_stages.HIP_PREPARE, gfx1200),
+        (nv_qkv_stages.PREPARE, sm120),
+        (nv_qkv_stages.PREPARE, sm89),
+        (amd_qkv_stages.PREPARE, gfx1201),
+        (amd_qkv_stages.PREPARE, gfx1200),
     ):
         desc = engine.describe_stage_space(stage, tgt)
         assert "PrepareConfig" in desc
         assert "Production coverage: 30/30" in desc
+
+    pdl_sm120 = engine.describe_stage_space(nv_qkv_stages.PREPARE_PDL, sm120)
+    assert "-> prepare" in pdl_sm120
+    assert "Production coverage: 6/6" in pdl_sm120
+    pdl_sm89 = engine.describe_stage_space(nv_qkv_stages.PREPARE_PDL, sm89)
+    assert "requires hardware PDL support" in pdl_sm89
 
     qkv_cov = [row for row in engine.stage_coverage_summary() if "_qkv_prepare" in row[0]]
     assert qkv_cov == [
@@ -1442,10 +1451,10 @@ def test_qkv_prepare_autotune_describe_and_rule_compression() -> None:
 
     # Non-identical d tiers keep their sealing catch-all so smaller d never leaks into wider d's
     # max_tokens rules, while identical trailing tiers and 1-point interior ties collapse cleanly.
-    c1 = qkv_prepare_stages.PrepareConfig(num_warps=1, tokens_per_cta=1)
-    c2 = qkv_prepare_stages.PrepareConfig(num_warps=2, tokens_per_cta=1)
-    c4 = qkv_prepare_stages.PrepareConfig(num_warps=4, tokens_per_cta=1)
-    c_blip = qkv_prepare_stages.PrepareConfig(num_warps=1, tokens_per_cta=8)
+    c1 = qkv_harness.PrepareConfig(num_warps=1, tokens_per_cta=1)
+    c2 = qkv_harness.PrepareConfig(num_warps=2, tokens_per_cta=1)
+    c4 = qkv_harness.PrepareConfig(num_warps=4, tokens_per_cta=1)
+    c_blip = qkv_harness.PrepareConfig(num_warps=1, tokens_per_cta=8)
     synthetic = engine.StageReport(
         name="qkv_prepare.prepare",
         results=(
@@ -1463,24 +1472,24 @@ def test_qkv_prepare_autotune_describe_and_rule_compression() -> None:
         coarse_s=0.0,
         fine_s=0.0,
     )
-    rules = qkv_prepare_stages.build_prepare_rules(synthetic)
+    rules = qkv_harness.build_prepare_rules(synthetic)
     assert rules == (
-        qkv_prepare_stages.PrepareRule(max_head_dim=64, max_tokens=1, cfg=c2),
-        qkv_prepare_stages.PrepareRule(max_head_dim=64, cfg=c1),
-        qkv_prepare_stages.PrepareRule(max_head_dim=128, max_tokens=1, cfg=c4),
-        qkv_prepare_stages.PrepareRule(cfg=c1),
+        qkv_harness.PrepareRule(max_head_dim=64, max_tokens=1, cfg=c2),
+        qkv_harness.PrepareRule(max_head_dim=64, cfg=c1),
+        qkv_harness.PrepareRule(max_head_dim=128, max_tokens=1, cfg=c4),
+        qkv_harness.PrepareRule(cfg=c1),
     )
-    assert qkv_prepare_stages.match_prepare_config(rules, head_dim=64, total_tokens=1) == c2
-    assert qkv_prepare_stages.match_prepare_config(rules, head_dim=64, total_tokens=256) == c1
-    assert qkv_prepare_stages.match_prepare_config(rules, head_dim=128, total_tokens=1) == c4
-    assert qkv_prepare_stages.match_prepare_config(rules, head_dim=256, total_tokens=1) == c1
+    assert qkv_harness.match_prepare_config(rules, head_dim=64, total_tokens=1) == c2
+    assert qkv_harness.match_prepare_config(rules, head_dim=64, total_tokens=256) == c1
+    assert qkv_harness.match_prepare_config(rules, head_dim=128, total_tokens=1) == c4
+    assert qkv_harness.match_prepare_config(rules, head_dim=256, total_tokens=1) == c1
 
     if rdna4_available():
         dev = torch.device("cuda:0")
         target = AcceleratorTarget.from_device(dev)
-        harness = qkv_prepare_stages.HIP_PREPARE.prepare(dev, target)
+        harness = amd_qkv_stages.PREPARE.prepare(dev, target)
         assert harness.spills is not None
-        for rule in qkv_prepare_stages.amd_tuning.ARCH_TUNINGS["gfx1201"].prepare.rules:
+        for rule in amd_qkv_stages.amd_tuning.ARCH_TUNINGS["gfx1201"].prepare.rules:
             head_dim = 1024 if rule.max_head_dim is None else rule.max_head_dim
             assert harness.spills((head_dim, 16), rule.cfg) == 0, (head_dim, rule.cfg)
 
@@ -1892,36 +1901,15 @@ def test_scalar_and_regime_crossover_patch_stages_end_to_end(tmp_path: Path) -> 
     )
 
     # 1. Sub-dataclass regime-crossover stage patching prepare.pdl_max_tokens while keeping rules.
-    pdl_tokens_stage = engine.StageDefinition(
-        stage_id="qkv_prepare.prepare_pdl",
-        backends=("cuda",),
-        description="Tune prepare.pdl_max_tokens crossover",
-        tuning=qkv_prepare_stages.nv_tuning,
-        patch_field="prepare",
-        shapes=(16, 32, 64, 128, 256),
-        space=(
-            engine.FixedCandidate(False, reason="PDL disabled"),
-            engine.FixedCandidate(
-                True,
-                reason="PDL enabled",
-                when=engine.Guard("requires PDL support", lambda t, _s: t.supports_pdl),
-            ),
-        ),
-        prod_cfg=lambda arch, tok: tok <= arch.prepare.pdl_max_tokens,
-        build_patch=lambda rep: {
-            "pdl_max_tokens": engine.compress_crossover_threshold(rep.results, key=int)
-        },
-        candidate_patch=lambda tok, on: {"pdl_max_tokens": tok if on else 0},
-        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
-    )
+    pdl_tokens_stage = nv_qkv_stages.PREPARE_PDL
     engine.validate_stage_space(pdl_tokens_stage)
     assert "-> prepare" in engine.describe_stage_space(
         pdl_tokens_stage, AcceleratorTarget("cuda", "sm120")
     )
 
     qkv_dest = tmp_path / "qkv_tuning.json"
-    shutil.copy(qkv_prepare_stages.nv_tuning.TUNING_DATA_PATH, qkv_dest)
-    before_rules = qkv_prepare_stages.nv_tuning.ARCH_TUNINGS["sm120"].prepare.rules
+    shutil.copy(nv_qkv_stages.nv_tuning.TUNING_DATA_PATH, qkv_dest)
+    before_rules = nv_qkv_stages.nv_tuning.ARCH_TUNINGS["sm120"].prepare.rules
     _, changed = engine.write_stage_patch(
         pdl_tokens_stage,
         AcceleratorTarget("cuda", "sm120"),
@@ -1933,7 +1921,7 @@ def test_scalar_and_regime_crossover_patch_stages_end_to_end(tmp_path: Path) -> 
     written_qkv = json.loads(qkv_dest.read_text(encoding="utf-8"))
     assert written_qkv["sm120"]["prepare"]["pdl_max_tokens"] == 128
     assert written_qkv["sm120"]["provenance"]["prepare_pdl"]["gpu"] == "RTX 5090"
-    reloaded_qkv = engine.load_arch_tunings(qkv_dest, qkv_prepare_stages.nv_tuning.NvidiaArchTuning)
+    reloaded_qkv = engine.load_arch_tunings(qkv_dest, nv_qkv_stages.nv_tuning.NvidiaArchTuning)
     assert reloaded_qkv["sm120"].prepare.pdl_max_tokens == 128
     assert reloaded_qkv["sm120"].prepare.rules == before_rules
     _, changed_again = engine.write_stage_patch(
@@ -2027,22 +2015,10 @@ def test_patch_contract_rejects_dataclasses_and_preserves_inherits_default_overr
     tmp_path: Path,
 ) -> None:
     """Verify inherits default-value overrides reload exactly and dataclass patches are rejected."""
-    qkv_t = qkv_prepare_stages.nv_tuning
+    qkv_t = nv_qkv_stages.nv_tuning
     nv_t = nv_stages.nv_tuning
 
-    pdl_tokens_stage = engine.StageDefinition(
-        stage_id="qkv_prepare.prepare_pdl",
-        backends=("cuda",),
-        description="Tune prepare.pdl_max_tokens crossover",
-        tuning=qkv_t,
-        patch_field="prepare",
-        shapes=(16,),
-        space=(engine.FixedCandidate(False, reason="off"),),
-        prod_cfg=lambda arch, tok: tok <= arch.prepare.pdl_max_tokens,
-        build_patch=lambda _rep: {"pdl_max_tokens": 0},
-        candidate_patch=lambda _tok, _on: {"pdl_max_tokens": 0},
-        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
-    )
+    pdl_tokens_stage = nv_qkv_stages.PREPARE_PDL
     qkv_dest = tmp_path / "qkv_inherits.json"
     shutil.copy(qkv_t.TUNING_DATA_PATH, qkv_dest)
     sm120_rules = qkv_t.ARCH_TUNINGS["sm120"].prepare.rules

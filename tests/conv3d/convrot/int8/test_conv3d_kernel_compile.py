@@ -503,9 +503,10 @@ def test_amd_seeded_convolution_compile_invariants(
     ],
 )
 def test_amd_preparation_compiles_without_intermediate_rounding(channels, dtype, fused):
-    schedule = amd_backend.BACKEND.select_preparation_plan(
-        AcceleratorTarget("hip", "gfx1201"), channels=channels
-    )
+    schedule = amd_backend.BACKEND.select_execution_plan(
+        AcceleratorTarget("hip", "gfx1201"),
+        contracts.Conv3dPlanInputs(channels, 128, 1024, 1024, 16, True, fused),
+    ).preparation
     source = _prepare_source(
         channels=channels,
         group_size=64,

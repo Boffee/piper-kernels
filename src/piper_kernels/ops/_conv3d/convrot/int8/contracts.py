@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Protocol
@@ -34,6 +35,30 @@ class Conv3dPlanInputs:
     output_height: int
     weight_aligned: bool
     group_norm: bool
+
+    @classmethod
+    def from_shapes(
+        cls,
+        input_shape: Sequence[int],
+        outputs: int,
+        stride: Sequence[int],
+        padding: Padding,
+        *,
+        weight_aligned: bool,
+        group_norm: bool,
+    ) -> Conv3dPlanInputs:
+        """Build planner inputs from NCTHW input shape, output channels, stride, and padding."""
+        batch, channels, frames, height, width = input_shape
+        shape = output_shape(input_shape, outputs, stride, padding)
+        return cls(
+            channels=channels,
+            outputs=outputs,
+            input_rows=batch * frames * height * width,
+            output_rows=batch * math.prod(shape[2:]),
+            output_height=shape[3],
+            weight_aligned=weight_aligned,
+            group_norm=group_norm,
+        )
 
 
 @dataclass(frozen=True, slots=True)

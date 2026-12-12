@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._conv3d.convrot.int8 import contracts
 from piper_kernels.ops._conv3d.convrot.int8._amd import backend as amd_backend
 from piper_kernels.ops._conv3d.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.ops._conv3d.convrot.int8._nvidia import backend as nv_backend
@@ -144,9 +145,9 @@ def test_resolve_arch_tuning_and_preparation_plan_overrides() -> None:
         ),
     )
     pinned_nv = nv_backend.make_backend(custom_nv)
-    nv_prep = pinned_nv.select_preparation_plan(
-        sm120, channels=128, input_rows=1024, group_norm=False
-    )
+    nv_prep = pinned_nv.select_execution_plan(
+        sm120, contracts.Conv3dPlanInputs(128, 128, 1024, 1024, 16, True, False)
+    ).preparation
     assert (nv_prep.block_m, nv_prep.num_warps) == (8, 4)
 
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
@@ -161,5 +162,7 @@ def test_resolve_arch_tuning_and_preparation_plan_overrides() -> None:
         ),
     )
     pinned_amd = amd_backend.make_backend(custom_amd)
-    amd_prep = pinned_amd.select_preparation_plan(gfx1201, channels=256)
+    amd_prep = pinned_amd.select_execution_plan(
+        gfx1201, contracts.Conv3dPlanInputs(256, 128, 1024, 1024, 16, True, False)
+    ).preparation
     assert (amd_prep.block_m, amd_prep.num_warps) == (1, 8)

@@ -8,7 +8,7 @@ from __future__ import annotations
 import torch
 import triton
 
-from piper_kernels._triton.runtime import device_context, device_sm_count
+from piper_kernels._triton.runtime import device_context, device_sm_count, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._amd.backend import BACKEND as _AMD_VENDOR
@@ -237,6 +237,11 @@ def prepare_attention_qkv_dispatch(  # noqa: PLR0913 - mirrors validated custom_
     assert primary is not None
     batch, seq_len, _, head_dim = primary.shape
     device = primary.device
+    target = AcceleratorTarget.from_device(device)
+    if not (target.is_supported and supports_device(device)):
+        raise ValueError(
+            f"prepare_attention_qkv requires an NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {device}"
+        )
     dtype = primary.dtype
     has_key = key is not None
     q_heads = query.shape[2] if query is not None else 0
@@ -259,7 +264,7 @@ def prepare_attention_qkv_dispatch(  # noqa: PLR0913 - mirrors validated custom_
     has_value_cache = value is not None and v_cache is not None
     total_heads = q_heads + (kv_heads if has_key else 0) + (kv_heads if has_value_cache else 0)
     plan = select_plan(
-        AcceleratorTarget.from_device(device),
+        target,
         total_tokens=total_tokens,
         total_heads=total_heads,
         head_dim=head_dim,

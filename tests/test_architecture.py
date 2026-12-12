@@ -257,7 +257,6 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/collectives/test_all_reduce.py": 1,
     "tests/collectives/test_collective_ops.py": 1,
     "tests/conv3d/convrot/int8/test_amd.py": 1,
-    "tests/conv3d/convrot/int8/test_backend.py": 1,
     "tests/conv3d/convrot/int8/test_ops.py": 1,
     "tests/hyper_connections/test_hyper_connections.py": 1,
     "tests/linear/convrot/int8/_legacy_matmul.py": 1,

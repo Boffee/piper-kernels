@@ -7,6 +7,7 @@ from typing import NamedTuple, cast
 
 import torch
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import reject_autograd, validate_positive_finite_float
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8._quantization import (
@@ -219,14 +220,26 @@ def validate_common(
     return expected_shape
 
 
-def validate_norm(
+def validate_optional_norm(
     input: torch.Tensor,  # noqa: A002
-    norm_weight: torch.Tensor,
-    norm_bias: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    norm_bias: torch.Tensor | None,
     norm_groups: int,
     norm_epsilon: float,
-) -> None:
-    """Validate framewise GroupNorm + SiLU parameters for fused ConvRot INT8 Conv3D."""
+) -> bool:
+    """Validate optional framewise GroupNorm arguments and return whether norm is enabled."""
+    if norm_weight is None and norm_bias is None and norm_groups == 0:
+        return False
+    if (
+        norm_weight is None
+        or norm_bias is None
+        or isinstance(norm_groups, bool)
+        or norm_groups == 0
+    ):
+        raise ValueError(
+            "ConvRot INT8 Conv3D framewise GroupNorm requires norm_weight, norm_bias, "
+            "and positive norm_groups"
+        )
     channels = input.shape[1]
     if norm_groups <= 0 or channels % norm_groups:
         raise ValueError(
@@ -248,30 +261,20 @@ def validate_norm(
         norm_epsilon,
         "Framewise GroupNorm epsilon must be finite and positive",
     )
-
-
-def validate_optional_norm(
-    input: torch.Tensor,  # noqa: A002
-    norm_weight: torch.Tensor | None,
-    norm_bias: torch.Tensor | None,
-    norm_groups: int,
-    norm_epsilon: float,
-) -> bool:
-    """Validate optional framewise GroupNorm arguments and return whether norm is enabled."""
-    if norm_weight is None and norm_bias is None and norm_groups == 0:
-        return False
-    if (
-        norm_weight is None
-        or norm_bias is None
-        or isinstance(norm_groups, bool)
-        or norm_groups == 0
-    ):
-        raise ValueError(
-            "ConvRot INT8 Conv3D framewise GroupNorm requires norm_weight, norm_bias, "
-            "and positive norm_groups"
-        )
-    validate_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
     return True
+
+
+def supports_conv3d_target(device: torch.device) -> bool:
+    """Return True when ``device``'s accelerator target supports ConvRot INT8 Conv3D."""
+    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
+
+
+def require_supported_conv3d_device(device: torch.device, *, check_target: bool) -> None:
+    """Reject CPU and unsupported GPU targets before launching or mutating."""
+    if device.type not in ("cuda", "meta") or (
+        check_target and device.type == "cuda" and not supports_conv3d_target(device)
+    ):
+        raise ValueError(f"ConvRot INT8 Conv3D requires a supported CUDA or ROCm GPU, got {device}")
 
 
 def validate_inference(tensors: Sequence[torch.Tensor | None]) -> None:
@@ -283,9 +286,10 @@ __all__ = [
     "Conv3dArguments",
     "bind_conv3d_arguments",
     "convolution_parameters",
+    "require_supported_conv3d_device",
+    "supports_conv3d_target",
     "validate_common",
     "validate_inference",
-    "validate_norm",
     "validate_optional_norm",
     "weight_storage",
 ]

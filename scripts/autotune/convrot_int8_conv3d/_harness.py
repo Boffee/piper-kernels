@@ -276,7 +276,7 @@ def build_convolution_harness[CfgT: ConvolutionConfigLike](
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    make_backend_for_cfg: Callable[[CfgT], Int8Conv3dBackend],
+    backend: Int8Conv3dBackend,
     spill_probe_specs: Callable[[CfgT], Sequence[tuple[int, int, int, int, int]]],
     workloads_for_tier: Callable[[int | None], Sequence[tuple[int, int]]],
     epilogue_on_second_workload: bool = False,
@@ -285,15 +285,13 @@ def build_convolution_harness[CfgT: ConvolutionConfigLike](
     """Build a shared GPU convolution harness parameterized by vendor backend and probes."""
 
     def resolve_plan(cfg: CfgT, fix: PreparedConv3dFixture) -> ConvolutionExecutionPlan:
-        rows = fix.frames * fix.height * fix.width
-        return make_backend_for_cfg(cfg).select_execution_plan(
+        return backend.select_execution_plan(
             target,
-            Conv3dPlanInputs(
-                channels=fix.channels,
-                outputs=fix.outputs,
-                input_rows=rows,
-                output_rows=rows,
-                output_height=fix.height,
+            Conv3dPlanInputs.from_shapes(
+                (1, fix.channels, fix.frames, fix.height, fix.width),
+                fix.outputs,
+                STRIDE_UNIT,
+                CAUSAL_REFLECT_PADDING,
                 weight_aligned=fix.operands.weight_qdata.data_ptr() % 16 == 0,
                 group_norm=False,
             ),

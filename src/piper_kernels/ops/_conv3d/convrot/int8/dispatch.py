@@ -9,14 +9,13 @@ Vendor-specific SM8x/SM12x and RDNA4 tuning tables and 1-shot planners live in
 
 from __future__ import annotations
 
-import math
-
 import torch
 import triton
+from torch._subclasses.fake_tensor import FakeTensor
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from . import kernels
@@ -47,7 +46,7 @@ def supports_target(target: AcceleratorTarget) -> bool:
 def require_target(input: torch.Tensor) -> AcceleratorTarget:  # noqa: A002
     """Resolve and validate a supported CUDA or ROCm target for ``input``."""
     target = AcceleratorTarget.from_device(input.device)
-    if not supports_target(target):
+    if not (supports_target(target) and supports_device(input.device)):
         raise ValueError(
             f"ConvRot INT8 Conv3D requires a supported CUDA or ROCm GPU, got {input.device}"
         )
@@ -89,25 +88,20 @@ def default_execution_plan(
     group_norm: bool,
     padding: Padding,
     target: AcceleratorTarget | None = None,
-    convolution_plan: ConvolutionPlan | None = None,
 ) -> ConvolutionExecutionPlan:
     """Resolve the production plan from validated operand metadata."""
     resolved = AcceleratorTarget.from_device(input.device) if target is None else target
-    batch, channels, frames, height, width = input.shape
-    outputs = weight_qdata.shape[0]
-    shape = output_shape(input.shape, outputs, stride, padding)
     return select_execution_plan(
         resolved,
-        Conv3dPlanInputs(
-            channels=channels,
-            outputs=outputs,
-            input_rows=batch * frames * height * width,
-            output_rows=batch * math.prod(shape[2:]),
-            output_height=shape[3],
-            weight_aligned=weight_qdata.data_ptr() % 16 == 0,
+        Conv3dPlanInputs.from_shapes(
+            input.shape,
+            weight_qdata.shape[0],
+            stride,
+            padding,
+            weight_aligned=isinstance(weight_qdata, FakeTensor)
+            or weight_qdata.data_ptr() % 16 == 0,
             group_norm=group_norm,
         ),
-        convolution_plan=convolution_plan,
     )
 
 
@@ -345,70 +339,50 @@ def conv3d(
     operands: Conv3dOperands,
     *,
     group_size: int,
+    norm_weight: torch.Tensor | None = None,
+    norm_bias: torch.Tensor | None = None,
+    norm_groups: int = 0,
+    norm_epsilon: float = 1e-5,
     execution_plan: ConvolutionExecutionPlan | None = None,
     target: AcceleratorTarget | None = None,
 ) -> torch.Tensor:
-    """Prepare input activations and run ConvRot INT8 3x3x3 convolution."""
+    """Prepare input activations (with optional GroupNorm+SiLU) and run INT8 3x3x3 conv."""
     resolved = require_target(input) if target is None else target
+    has_norm = norm_weight is not None and norm_bias is not None and norm_groups > 0
     plan = (
         default_execution_plan(
             input,
             operands.weight_qdata,
             operands.stride,
-            group_norm=False,
+            group_norm=has_norm,
             padding=operands.padding,
             target=resolved,
         )
         if execution_plan is None
         else execution_plan
     )
-    prepared = prepare_input(
-        input,
-        group_size,
-        operands.input_scale,
-        plan=plan.preparation,
-        accelerator_backend=resolved.backend,
-    )
-    return conv3d_prepared(prepared, operands, execution_plan=plan)
-
-
-def group_norm_silu_conv3d(
-    input: torch.Tensor,  # noqa: A002
-    operands: Conv3dOperands,
-    *,
-    group_size: int,
-    norm_weight: torch.Tensor,
-    norm_bias: torch.Tensor,
-    norm_groups: int,
-    norm_epsilon: float,
-    execution_plan: ConvolutionExecutionPlan | None = None,
-    target: AcceleratorTarget | None = None,
-) -> torch.Tensor:
-    """Run fused framewise GroupNorm + SiLU input preparation and ConvRot INT8 3x3x3 conv."""
-    resolved = require_target(input) if target is None else target
-    plan = (
-        default_execution_plan(
+    if has_norm:
+        assert norm_weight is not None
+        assert norm_bias is not None
+        prepared = prepare_group_norm_silu_input(
             input,
-            operands.weight_qdata,
-            operands.stride,
-            group_norm=True,
-            padding=operands.padding,
-            target=resolved,
+            norm_weight,
+            norm_bias,
+            norm_groups,
+            norm_epsilon,
+            group_size,
+            operands.input_scale,
+            plan=plan.preparation,
+            accelerator_backend=resolved.backend,
         )
-        if execution_plan is None
-        else execution_plan
-    )
-    prepared = prepare_group_norm_silu_input(
-        input,
-        norm_weight,
-        norm_bias,
-        norm_groups,
-        norm_epsilon,
-        group_size,
-        operands.input_scale,
-        plan=plan.preparation,
-        accelerator_backend=resolved.backend,
-    )
+    else:
+        prepared = prepare_input(
+            input,
+            group_size,
+            operands.input_scale,
+            plan=plan.preparation,
+            accelerator_backend=resolved.backend,
+        )
     return conv3d_prepared(prepared, operands, execution_plan=plan)
 
 
@@ -416,7 +390,6 @@ __all__ = [
     "conv3d",
     "conv3d_prepared",
     "default_execution_plan",
-    "group_norm_silu_conv3d",
     "prepare_group_norm_silu_input",
     "prepare_input",
     "require_target",
