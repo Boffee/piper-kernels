@@ -765,7 +765,6 @@ def test_gpu_mixed_norm_out_narrow_dense_torch_compile_fullgraph_dynamic() -> No
     w_ab = torch.randn((64, in_features), dtype=torch.bfloat16, device=device) * 0.05
     nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
 
-    torch.compiler.reset()
     counter = CompileCounterWithBackend("inductor")
 
     def fn(x: torch.Tensor, res: torch.Tensor) -> tuple[torch.Tensor, ...]:

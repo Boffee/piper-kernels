@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import math
 import re
-import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import Any, Literal
 
 import pytest
@@ -1882,69 +1880,45 @@ def test_faketensor_cuda_prepare_and_moe_ffn_all_formats() -> None:
             assert fout.device.type == "cuda"
 
 
-def test_moe_import_avoids_cuda_probes_and_rejects_cpu_compute() -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    script = """
-import builtins
-import importlib.util
+def test_moe_import_avoids_cuda_probes_and_rejects_cpu_compute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify CPU MoE compute rejects cleanly without CUDA probes or output mutation.
 
-original_import = builtins.__import__
-original_find_spec = importlib.util.find_spec
-
-def guarded_import(name, *args, **kwargs):
-    if name.partition(".")[0] == "torchao":
-        raise ModuleNotFoundError(f"Blocked optional dependency {name}", name=name)
-    return original_import(name, *args, **kwargs)
-
-def guarded_find_spec(name, *args, **kwargs):
-    if name.partition(".")[0] == "torchao":
-        return None
-    return original_find_spec(name, *args, **kwargs)
-
-builtins.__import__ = guarded_import
-importlib.util.find_spec = guarded_find_spec
-
-import torch
-torch.cuda.get_device_capability = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
-torch.cuda.get_device_properties = lambda *_a: (_ for _ in ()).throw(AssertionError("probe"))
-
-from piper_kernels.ops import PreparedActivation, moe_ffn, prepare_input
-from piper_kernels.weights import ConvRotInt8Tensor
-
-assert PreparedActivation.__name__ == "PreparedActivation"
-torch.manual_seed(7)
-gate_up_hp = torch.randn((3, 256, 128), dtype=torch.bfloat16) * 0.1
-down_hp = torch.randn((3, 128, 128), dtype=torch.bfloat16) * 0.1
-gu_int8 = ConvRotInt8Tensor.from_hp(gate_up_hp, group_size=64)
-dn_int8 = ConvRotInt8Tensor.from_hp(down_hp, group_size=64)
-assert gu_int8.shape == (3, 256, 128)
-x = torch.randn((1, 128), dtype=torch.bfloat16)
-topk_ids = torch.tensor([[0, 2, 1]], dtype=torch.int64)
-topk_weights = torch.tensor([[0.5, 0.5, 0.25]], dtype=torch.bfloat16)
-out = torch.full((1, 128), 0.25, dtype=torch.bfloat16)
-out_before = out.clone()
-v_before = out._version
-for call in (
-    lambda: prepare_input(x, gu_int8),
-    lambda: moe_ffn(x, gu_int8, dn_int8, topk_ids, topk_weights, out=out, accumulate=True),
-):
-    try:
-        call()
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("expected ValueError on CPU MoE compute")
-assert torch.equal(out, out_before)
-assert out._version == v_before
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
+    Cold-process import isolation (torchao-free, lazy DTensor, zero CUDA init) is
+    verified in tests/triton/test_optional_dependencies.py.
+    """
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("probe")),
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("probe")),
+    )
+    assert PreparedActivation.__name__ == "PreparedActivation"
+    torch.manual_seed(7)
+    gate_up_hp = torch.randn((3, 256, 128), dtype=torch.bfloat16) * 0.1
+    down_hp = torch.randn((3, 128, 128), dtype=torch.bfloat16) * 0.1
+    gu_int8 = ConvRotInt8Tensor.from_hp(gate_up_hp, group_size=64)
+    dn_int8 = ConvRotInt8Tensor.from_hp(down_hp, group_size=64)
+    assert gu_int8.shape == (3, 256, 128)
+    x = torch.randn((1, 128), dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[0, 2, 1]], dtype=torch.int64)
+    topk_weights = torch.tensor([[0.5, 0.5, 0.25]], dtype=torch.bfloat16)
+    out = torch.full((1, 128), 0.25, dtype=torch.bfloat16)
+    out_before = out.clone()
+    v_before = out._version
+    for call in (
+        lambda: prepare_input(x, gu_int8),
+        lambda: moe_ffn(x, gu_int8, dn_int8, topk_ids, topk_weights, out=out, accumulate=True),
+    ):
+        with pytest.raises(ValueError, match=r"CUDA|GPU|device|CPU|supported"):
+            call()
+    assert torch.equal(out, out_before)
+    assert out._version == v_before
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -9348,7 +9322,7 @@ def test_nvidia_bs256_bm4_down_split_load_occupancy_and_splitk_v2() -> None:
             assert "ld.global.cs.v2.u32" in dn_ptx
             assert ("ld.global.cs.u32" in dn_ptx) is (rows == 4)
             if rows == 4:
-                dn_regs = register_count(compiled["trellis_w8a8_gemv_down"].asm["cubin"])
+                dn_regs = register_count(compiled["trellis_w8a8_gemv_down"])
                 if dn_regs is not None:
                     assert dn_regs <= 128, f"SM{arch} m4_dn_4r reg cliff: {dn_regs}r"
 
@@ -9374,7 +9348,7 @@ def test_nvidia_bs256_bm4_down_split_load_occupancy_and_splitk_v2() -> None:
                     dn_ptx = dn_k.asm["ptx"]
                     assert "ld.global.cs.v2.u32" in dn_ptx
                     assert "ld.global.cs.u32" not in dn_ptx
-                dn_regs = register_count(dn_k.asm["cubin"])
+                dn_regs = register_count(dn_k)
                 if dn_regs is not None:
                     assert dn_regs <= max_regs, (
                         f"SM{arch} bs={bs} bpr={bpr} rows={rows} reg cap: {dn_regs}r > {max_regs}r"
@@ -9396,7 +9370,7 @@ def test_nvidia_bs256_bm4_down_split_load_occupancy_and_splitk_v2() -> None:
         sk_dn_ptx = compiled_sk["trellis_w8a8_gemv_down"].asm["ptx"]
         assert "ld.global.cs.v2.u32" in sk_dn_ptx
         assert "ld.global.cs.u32" not in sk_dn_ptx
-        sk_dn_regs = register_count(compiled_sk["trellis_w8a8_gemv_down"].asm["cubin"])
+        sk_dn_regs = register_count(compiled_sk["trellis_w8a8_gemv_down"])
         if sk_dn_regs is not None:
             assert sk_dn_regs <= 128, f"SM{arch} m4_dn_4r splitk reg cliff: {sk_dn_regs}r"
 

@@ -118,4 +118,4 @@ def test_sm120_minmax_scoring_stays_fp32_without_spills(
     )
     assert compiled.asm["cubin"]
     assert "mma.sync" not in compiled.asm["ptx"]
-    assert stack_frame_bytes(compiled.asm["cubin"]) == 0
+    assert stack_frame_bytes(compiled) == 0

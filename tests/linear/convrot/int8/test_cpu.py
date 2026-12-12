@@ -4,7 +4,7 @@ import math
 
 import pytest
 import torch
-from _compile_capture import TargetCapturePass
+from _compile_capture import AotTargetCapture
 
 from piper_kernels.ops._linear.convrot.int8.reference import linear_prepared
 
@@ -52,10 +52,8 @@ def test_cpu_prepared_linear_compiles_with_int8_operands():
     weight = torch.randint(-128, 128, (11, 64), dtype=torch.int8)
     input_scale = torch.full((2, 7), 0.125)
     weight_scale = torch.full((11, 1), 0.0625)
-    capture = TargetCapturePass()
-    compiled = torch.compile(
-        linear_prepared, fullgraph=True, options={"post_grad_custom_post_pass": capture}
-    )
+    capture = AotTargetCapture()
+    compiled = torch.compile(linear_prepared, fullgraph=True, backend=capture.backend())
 
     with torch.inference_mode():
         actual = compiled(qdata, input_scale, weight, weight_scale, torch.float32)

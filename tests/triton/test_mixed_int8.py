@@ -189,17 +189,13 @@ def test_compiler_hook_composes_cache_identity_and_stage_order() -> None:
     assert stages["llir"](None, {}) == "unmarked"
 
 
-@pytest.mark.parametrize("cuda_build", [False, True])
-def test_import_registers_cuda_hook_without_initializing_a_device(cuda_build):
-    script = f"""
+def test_import_registers_cuda_hook_without_initializing_a_device():
+    script = """
 import importlib
+import sys
 
 import torch
 from triton import knobs
-
-torch.version.cuda = '13.0' if {cuda_build!r} else None
-# ROCm builds also install the RDNA4 compiler-workaround hook; isolate the CUDA hook here.
-torch.version.hip = None
 
 def forbidden(*args, **kwargs):
     raise AssertionError('import must not initialize or probe a device')
@@ -212,21 +208,27 @@ importlib.import_module('triton.runtime.driver')._create_driver = forbidden
 def previous(*args):
     return 'previous', 'previous-hash'
 
-knobs.runtime.add_stages_inspection_hook = previous
-import piper_kernels
-from piper_kernels._triton import mixed_int8
+for cuda_build in (True, False):
+    sys.modules.pop('piper_kernels._triton.mixed_int8', None)
+    torch.version.cuda = '13.0' if cuda_build else None
+    # ROCm builds also install the RDNA4 compiler-workaround hook; isolate the CUDA hook here.
+    torch.version.hip = None
+    knobs.runtime.add_stages_inspection_hook = previous
+    if cuda_build:
+        import piper_kernels  # noqa: F401
+    mixed_int8 = importlib.import_module('piper_kernels._triton.mixed_int8')
 
-hook = knobs.runtime.add_stages_inspection_hook
-if {cuda_build!r}:
-    assert isinstance(hook, mixed_int8._MixedInt8StageHook)
-    assert hook.previous is previous
-    identity = hook()
-    mixed_int8._register_uint8_int8_dot_hook()
-    assert knobs.runtime.add_stages_inspection_hook is hook
-    assert hook() == identity
-else:
-    assert hook is previous
-assert not torch.cuda.is_initialized()
+    hook = knobs.runtime.add_stages_inspection_hook
+    if cuda_build:
+        assert isinstance(hook, mixed_int8._MixedInt8StageHook)
+        assert hook.previous is previous
+        identity = hook()
+        mixed_int8._register_uint8_int8_dot_hook()
+        assert knobs.runtime.add_stages_inspection_hook is hook
+        assert hook() == identity
+    else:
+        assert hook is previous
+    assert not torch.cuda.is_initialized()
 """
     result = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, check=False

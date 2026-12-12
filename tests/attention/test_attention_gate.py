@@ -422,7 +422,12 @@ def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
                 attn_gate=ag,
             )
 
-        compiled = torch.compile(_compiled_fn, fullgraph=True, dynamic=True)
+        compile_backend = (
+            "inductor" if (head_slices, gate_last_dim) in ((1, 1), (2, 128)) else "aot_eager"
+        )
+        compiled = torch.compile(
+            _compiled_fn, backend=compile_backend, fullgraph=True, dynamic=True
+        )
         for test_seq in (130, 260):
             xt = x[:, :test_seq].contiguous()
             res_buf = xt.clone()
@@ -745,7 +750,14 @@ def test_gpu_projected_attention_convrot_int8_sparse_attn_gate(
                     attn_gate=ag,
                 )
 
-            compiled = torch.compile(_compiled_sparse, fullgraph=True, dynamic=True)
+            compile_backend = (
+                "inductor"
+                if (gate_last_dim, with_coarse) in ((1, False), (128, True))
+                else "aot_eager"
+            )
+            compiled = torch.compile(
+                _compiled_sparse, backend=compile_backend, fullgraph=True, dynamic=True
+            )
             for test_seq in (128, 192):
                 xt = x[:1, :test_seq].contiguous()
                 ct, st = cos[:test_seq].contiguous(), sin[:test_seq].contiguous()

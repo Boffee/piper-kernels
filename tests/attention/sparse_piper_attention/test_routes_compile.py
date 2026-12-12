@@ -30,7 +30,7 @@ def _compile_route_kernel(kernel, target: GPUTarget, constants: dict[str, object
     )
     if target.backend == "cuda":
         assert compiled.asm["cubin"]
-        assert stack_frame_bytes(compiled.asm["cubin"]) == 0
+        assert stack_frame_bytes(compiled) == 0
     else:
         assert compiled.asm["hsaco"]
         scratch = re.search(

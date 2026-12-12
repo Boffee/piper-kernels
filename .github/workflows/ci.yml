@@ -114,7 +114,7 @@ jobs:
             export TRITON_CACHE_MANAGER="ci_triton_cache:TrackingFileCacheManager"
             export PIPER_CI_TRITON_TRACK_CACHE_DIR="$TRITON_CACHE_DIR"
           fi
-          uv run pytest --durations=20
+          uv run --no-sync pytest --durations=20
 
       - name: Prune unused Triton cache entries (main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.triton-cache-main.outputs.cache-hit != 'true'
@@ -149,6 +149,7 @@ jobs:
     timeout-minutes: 30
     env:
       CUDA_VISIBLE_DEVICES: ""
+      TRITON_CACHE_DIR: ${{ github.workspace }}/artifacts/triton-cache
 
     steps:
       - name: Check out repository
@@ -169,11 +170,57 @@ jobs:
         run: uv sync --locked --no-dev --group test
 
       - name: Verify Windows Triton selection
-        run: >-
-          uv run --no-sync python -c "from importlib.metadata import version; import triton;
-          assert version('triton-windows').startswith('3.9.');
-          assert triton.__version__.startswith('3.9.')"
+        id: triton-windows
+        shell: bash
+        run: |
+          uv run --no-sync python - <<'PY' >> "$GITHUB_OUTPUT"
+          from importlib.metadata import version
+          import re, triton
+          win_ver = version("triton-windows")
+          assert win_ver.startswith("3.9."), win_ver
+          assert triton.__version__.startswith("3.9."), triton.__version__
+          print("version=" + re.sub(r"[^0-9A-Za-z._-]", "-", win_ver))
+          PY
+
+      - name: Cache compiled Triton kernels (Windows main)
+        id: triton-cache-win-main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.TRITON_CACHE_DIR }}
+          key: triton-win-v1-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-windows.outputs.version }}-${{ hashFiles('src/**/*.py', 'tests/attention/**/*.py', 'tests/triton/**/*.py') }}
+          restore-keys: |
+            triton-win-v1-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-windows.outputs.version }}-
+
+      - name: Restore compiled Triton kernels (Windows PR)
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.TRITON_CACHE_DIR }}
+          key: triton-win-v1-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-windows.outputs.version }}-${{ hashFiles('src/**/*.py', 'tests/attention/**/*.py', 'tests/triton/**/*.py') }}
+          restore-keys: |
+            triton-win-v1-${{ runner.os }}-${{ runner.arch }}-py314-triton-${{ steps.triton-windows.outputs.version }}-
 
       - name: Test portable attention backends and Triton integration
-        run: >-
+        shell: bash
+        env:
+          PIPER_CI_TRACK_TRITON_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.triton-cache-win-main.outputs.cache-hit != 'true' }}
+          PIPER_CI_TRITON_USED_KEYS_DIR: ${{ runner.temp }}/triton-used-keys
+        run: |
+          if [ "$PIPER_CI_TRACK_TRITON_CACHE" = "true" ]; then
+            rm -rf "$PIPER_CI_TRITON_USED_KEYS_DIR"
+            mkdir -p "$PIPER_CI_TRITON_USED_KEYS_DIR"
+            export PYTHONPATH="${GITHUB_WORKSPACE}/scripts${PYTHONPATH:+;$PYTHONPATH}"
+            export TRITON_CACHE_MANAGER="ci_triton_cache:TrackingFileCacheManager"
+            export PIPER_CI_TRITON_TRACK_CACHE_DIR="$TRITON_CACHE_DIR"
+          fi
           uv run --no-sync pytest tests/attention tests/triton -m "not gpu"
+
+      - name: Prune unused Triton cache entries (Windows main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.triton-cache-win-main.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          PIPER_CI_TRITON_USED_KEYS_DIR: ${{ runner.temp }}/triton-used-keys
+        run: >-
+          uv run --no-sync python scripts/ci_triton_cache.py prune
+          "$TRITON_CACHE_DIR" "$PIPER_CI_TRITON_USED_KEYS_DIR"

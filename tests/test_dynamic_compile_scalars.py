@@ -50,16 +50,14 @@ def _assert_rejects_invalid_positive_scalars(
     warm_values: tuple[float, float] = (0.5, 0.25),
 ) -> None:
     """Verify invalid positive floats fail eagerly and under cold/warm dynamic=True compile."""
+    cold = torch.compile(target, backend="eager", fullgraph=True, dynamic=True)
     for bad_value in _INVALID_POSITIVE_FLOATS:
         with pytest.raises(ValueError, match="finite and positive"):
             invoke(target, bad_value)
 
-        torch._dynamo.reset()
-        cold = torch.compile(target, backend="eager", fullgraph=True, dynamic=True)
         with pytest.raises(_COMPILED_REJECTION_ERRORS):
             invoke(cold, bad_value)
 
-    torch._dynamo.reset()
     warm = torch.compile(target, backend="eager", fullgraph=True, dynamic=True)
     for valid_value in warm_values:
         invoke(warm, valid_value)
@@ -154,12 +152,11 @@ def test_dense_attention_compiles_and_rejects_invalid_dynamic_scales() -> None:
         torch._dynamo.mark_static(tensor)
 
     # Eager and cold dynamic=True rejection before warming the graph.
+    cold = torch.compile(attention, backend="eager", fullgraph=True, dynamic=True)
     for bad_scale in _INVALID_POSITIVE_FLOATS:
         with pytest.raises(ValueError, match="finite and positive"):
             attention(query, key, value, scale=bad_scale)
 
-        torch._dynamo.reset()
-        cold = torch.compile(attention, backend="eager", fullgraph=True, dynamic=True)
         with pytest.raises(_COMPILED_REJECTION_ERRORS):
             cold(query, key, value, scale=bad_scale)
 
@@ -168,7 +165,6 @@ def test_dense_attention_compiles_and_rejects_invalid_dynamic_scales() -> None:
             attention(query, key, value, scale=bad_value)
 
     # Dynamic=True compilation across distinct scales, plus warm rejection.
-    torch._dynamo.reset()
     compiled = torch.compile(attention, backend="eager", fullgraph=True, dynamic=True)
 
     outputs: list[torch.Tensor] = []
@@ -198,20 +194,18 @@ def test_piper_attention_compiles_single_graph_with_dynamic_window_bounds_and_ls
     for tensor in (query, key, value):
         torch._dynamo.mark_static(tensor)
 
+    cold = torch.compile(
+        lambda q, k, v, wl: piper_attention(q, k, v, window_left=wl, return_lse=True),
+        backend="eager",
+        fullgraph=True,
+        dynamic=True,
+    )
     for bad_left in (-1, -5):
         with pytest.raises(ValueError, match="nonnegative integer"):
             piper_attention(query, key, value, window_left=bad_left)
-        torch._dynamo.reset()
-        cold = torch.compile(
-            lambda q, k, v, wl: piper_attention(q, k, v, window_left=wl, return_lse=True),
-            backend="eager",
-            fullgraph=True,
-            dynamic=True,
-        )
         with pytest.raises(_COMPILED_REJECTION_ERRORS):
             cold(query, key, value, bad_left)
 
-    torch._dynamo.reset()
     graphs, capture = _capture_backend()
     compiled = torch.compile(
         lambda q, k, v, wl, wr: piper_attention(

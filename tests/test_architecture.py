@@ -8,6 +8,7 @@ without explicit justification and review.
 import ast
 import dataclasses
 import difflib
+import functools
 import importlib
 import inspect
 import io
@@ -16,6 +17,7 @@ import re
 import tokenize
 import types
 import typing
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 import torch
@@ -268,8 +270,26 @@ _PASS_BASE_NAMES = frozenset(
 )
 
 
-def _iter_python_files(directory: Path) -> list[Path]:
-    return sorted(path for path in directory.rglob("*.py") if "__pycache__" not in path.parts)
+@functools.lru_cache(maxsize=None)
+def _iter_python_files(directory: Path) -> tuple[Path, ...]:
+    return tuple(
+        sorted(path for path in directory.rglob("*.py") if "__pycache__" not in path.parts)
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _read_text(path: Path) -> str:
+    return Path.read_text(path, encoding="utf-8")
+
+
+@functools.lru_cache(maxsize=None)
+def _parse_source_ast(source: str, filename: str = "<unknown>") -> ast.Module:
+    return ast.parse(source, filename=filename)
+
+
+@functools.lru_cache(maxsize=None)
+def _parse_file_ast(path: Path) -> ast.Module:
+    return _parse_source_ast(_read_text(path), str(path))
 
 
 def _callable_name(func: ast.expr) -> str:
@@ -298,10 +318,11 @@ def _custom_op_name(node: ast.Call) -> str | None:
     return None
 
 
-def _resolve_src_import_targets(path: Path) -> set[str]:
+@functools.lru_cache(maxsize=None)
+def _resolve_src_import_targets(path: Path) -> frozenset[str]:
     """Return fully-qualified piper_kernels.* module/symbol targets imported by a src file."""
     rel = path.relative_to(_SRC_ROOT)
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    tree = _parse_file_ast(path)
     targets: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -328,7 +349,7 @@ def _resolve_src_import_targets(path: Path) -> set[str]:
                 targets.add(".".join(prefix))
                 for alias in node.names:
                     targets.add(".".join([*prefix, alias.name]))
-    return targets
+    return frozenset(targets)
 
 
 def _feature_owner(parts: tuple[str, ...]) -> str | None:
@@ -380,7 +401,9 @@ def _is_exempt_test_import(module: str, imported_name: str | None = None) -> boo
 
 
 def _count_private_piper_imports(path: Path, *, exempt_test_contracts: bool = False) -> int:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    if "piper_kernels" not in _read_text(path):
+        return 0
+    tree = _parse_file_ast(path)
     count = 0
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -463,7 +486,7 @@ def _expr_is_private_target(expr: ast.expr | None, private_imports: set[str]) ->
 
 def _count_private_monkeypatches_in_source(source: str, filename: str = "<string>") -> int:
     """Count private-global monkeypatch/mock.patch calls in one Python source string."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     private_imports = _private_piper_import_names(tree)
     count = 0
     for node in ast.walk(tree):
@@ -513,11 +536,19 @@ def _count_private_monkeypatches_in_source(source: str, filename: str = "<string
 
 
 def _count_private_monkeypatches(path: Path) -> int:
-    return _count_private_monkeypatches_in_source(path.read_text(encoding="utf-8"), str(path))
+    source = _read_text(path)
+    if "setattr" not in source and "delattr" not in source and "patch" not in source:
+        return 0
+    return _count_private_monkeypatches_in_source(source, str(path))
+
+
+_AST_IMPORT_RE = re.compile(r"\bast\b")
 
 
 def _imports_ast(path: Path) -> bool:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    if _AST_IMPORT_RE.search(_read_text(path)) is None:
+        return False
+    tree = _parse_file_ast(path)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import) and any(alias.name == "ast" for alias in node.names):
             return True
@@ -527,7 +558,10 @@ def _imports_ast(path: Path) -> bool:
 
 
 def _uses_always_compile(path: Path) -> bool:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    source = _read_text(path)
+    if "always_compile" not in source and "TRITON_ALWAYS_COMPILE" not in source:
+        return False
+    tree = _parse_file_ast(path)
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr == "always_compile":
             return True
@@ -544,8 +578,12 @@ def _collect_src_ops_and_passes() -> tuple[set[str], int, int]:
     custom_ops: set[str] = set()
     compiler_passes = 0
     pattern_matcher_passes = 0
+    tokens = ("custom_op", "PatternMatcherPass", *_PASS_BASE_NAMES)
     for path in _iter_python_files(_SRC_ROOT):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        source = _read_text(path)
+        if not any(token in source for token in tokens):
+            continue
+        tree = _parse_file_ast(path)
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 op_name = _custom_op_name(node)
@@ -753,7 +791,7 @@ def test_package_init_docstrings() -> None:
     for path in _iter_python_files(_SRC_ROOT):
         if path.name != "__init__.py":
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = _parse_file_ast(path)
         doc = ast.get_docstring(tree)
         if not doc or not doc.strip():
             missing.append(path.relative_to(_REPO_ROOT).as_posix())
@@ -1301,7 +1339,7 @@ def test_every_native_launch_and_descriptor_has_an_explicit_device_context() -> 
             self.generic_visit(node)
 
     for path in _iter_python_files(_SRC_ROOT):
-        Audit().visit(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
+        Audit().visit(_parse_file_ast(path))
     assert native_calls
     assert not unguarded, unguarded
 
@@ -1556,7 +1594,7 @@ def _build_src_module_graph() -> dict[str, set[str]]:
 
     for path, mod in mod_for_path.items():
         rel = path.relative_to(_SRC_ROOT)
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = _parse_file_ast(path)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 adjacency[mod].update(
@@ -1590,7 +1628,7 @@ def _has_jit_decorator(tree: ast.AST) -> bool:
 
 def _host_readback_calls(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
     """Return ``(lineno, attr)`` hits for host-readback calls (item/cpu/tolist/numpy)."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     hits: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if (
@@ -1948,7 +1986,7 @@ def test_no_new_host_readbacks_in_inference_modules() -> None:
         rel = path.relative_to(_SRC_ROOT)
         if rel.parts[0] == "weights" or rel.stem in ("reference", "_reference"):
             continue
-        hits = _host_readback_calls(path.read_text(encoding="utf-8"), str(path))
+        hits = _host_readback_calls(_read_text(path), str(path))
         if hits:
             offenders[path.relative_to(_REPO_ROOT).as_posix()] = hits
 
@@ -1963,10 +2001,10 @@ def test_no_new_host_file_level_ruff_noqa() -> None:
     """Prevent new file-level `# ruff: noqa` silences on non-JIT host Python modules."""
     host_noqa_files: list[str] = []
     for path in _iter_python_files(_SRC_ROOT):
-        source = path.read_text(encoding="utf-8")
+        source = _read_text(path)
         if "# ruff: noqa" not in source:
             continue
-        tree = ast.parse(source, filename=str(path))
+        tree = _parse_source_ast(source, str(path))
         if not _has_jit_decorator(tree):
             host_noqa_files.append(path.relative_to(_REPO_ROOT).as_posix())
 
@@ -1979,7 +2017,9 @@ def test_no_new_host_file_level_ruff_noqa() -> None:
 
 def _shared_arch_predicate_hits(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
     """Return sorted ``(lineno, attr)`` hits for hardware-architecture predicates."""
-    tree = ast.parse(source, filename=filename)
+    if not any(attr in source for attr in _SHARED_ARCH_PREDICATE_ATTRS):
+        return []
+    tree = _parse_source_ast(source, filename)
     hits: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in _SHARED_ARCH_PREDICATE_ATTRS:
@@ -1989,7 +2029,7 @@ def _shared_arch_predicate_hits(source: str, filename: str = "<string>") -> list
 
 def _vendor_door_bypass_targets(
     src_rel: Path,
-    import_targets: set[str],
+    import_targets: AbstractSet[str],
     src_root: Path = _SRC_ROOT,
 ) -> set[str]:
     """Return vendor internal submodules imported directly from outside that vendor folder."""
@@ -2016,7 +2056,9 @@ def _vendor_door_bypass_targets(
 
 def _triton_imports_in_source(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
     """Return sorted ``(lineno, module)`` imports referencing the ``triton`` package."""
-    tree = ast.parse(source, filename=filename)
+    if "triton" not in source:
+        return []
+    tree = _parse_source_ast(source, filename)
     hits: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -2040,7 +2082,7 @@ def test_no_new_arch_predicates_outside_vendor_folders() -> None:
         rel = path.relative_to(_SRC_ROOT)
         if rel.parts[0] == "_triton" or any(part in ("_nvidia", "_amd") for part in rel.parts):
             continue
-        hits = _shared_arch_predicate_hits(path.read_text(encoding="utf-8"), str(path))
+        hits = _shared_arch_predicate_hits(_read_text(path), str(path))
         if hits:
             offenders[rel.as_posix()] = hits
 
@@ -2091,7 +2133,7 @@ def test_tuning_and_policy_modules_are_triton_free() -> None:
         )
         if not is_tuning:
             continue
-        for lineno, mod in _triton_imports_in_source(path.read_text(encoding="utf-8"), str(path)):
+        for lineno, mod in _triton_imports_in_source(_read_text(path), str(path)):
             violations.append((rel.as_posix(), lineno, mod))
 
     assert not violations, (
@@ -2128,10 +2170,10 @@ def _has_top_level_assignment(tree: ast.Module, name: str) -> bool:
 def _tuning_purity_violations(
     source: str,
     rel: Path,
-    import_targets: set[str],
+    import_targets: AbstractSet[str],
 ) -> list[str]:
     """Return purity violations for a modern tuning.py / _tuning.py module."""
-    tree = ast.parse(source, filename=rel.as_posix())
+    tree = _parse_source_ast(source, rel.as_posix())
     issues: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -2199,7 +2241,7 @@ def _has_type_ignore_comment(source: str) -> bool:
 
 def _vendor_backend_purity_violations(source: str, filename: str = "<string>") -> list[str]:
     """Return 3-pillar purity violations for a vendor ``backend.py`` module."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     issues: list[str] = []
     if _has_jit_decorator(tree):
         issues.append("contains @jit/@autotune kernel decorator (move kernels into kernels/)")
@@ -2239,7 +2281,7 @@ def test_tuning_modules_are_pure_data() -> None:
         if not is_modern_tuning:
             continue
         issues = _tuning_purity_violations(
-            path.read_text(encoding="utf-8"),
+            _read_text(path),
             rel,
             _resolve_src_import_targets(path),
         )
@@ -2264,7 +2306,7 @@ def test_vendor_backends_are_pure_planners() -> None:
             or rel.parts[-2] not in ("_nvidia", "_amd")
         ):
             continue
-        issues = _vendor_backend_purity_violations(path.read_text(encoding="utf-8"), rel.as_posix())
+        issues = _vendor_backend_purity_violations(_read_text(path), rel.as_posix())
         if issues:
             violations[rel.as_posix()] = issues
 
@@ -2308,11 +2350,11 @@ _NOQA_ARG_LIMIT_RE = re.compile(r"\bnoqa\b.*\bPLR091[37]\b")
 
 def _vendor_launcher_purity_violations(
     source: str,
-    import_targets: set[str],
+    import_targets: AbstractSet[str],
     filename: str = "<string>",
 ) -> list[str]:
     """Return 4-role purity violations for a vendor ``launch.py`` module."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     issues: list[str] = []
     if _has_jit_decorator(tree):
         issues.append("contains @jit/@autotune kernel decorator (move GPU code into kernels/)")
@@ -2344,11 +2386,11 @@ def _vendor_launcher_purity_violations(
 
 def _vendor_kernel_purity_violations(
     source: str,
-    import_targets: set[str],
+    import_targets: AbstractSet[str],
     filename: str = "<string>",
 ) -> list[str]:
     """Return 4-role purity violations for a pure GPU compute module under vendor ``kernels/``."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     issues: list[str] = []
     for lineno in _runtime_torch_imports(tree):
         issues.append(f"L{lineno}: runtime torch import (move host launchers into launch.py)")
@@ -2369,7 +2411,7 @@ def _vendor_kernel_purity_violations(
 
 def _vendor_init_docstring_only_violations(source: str, filename: str = "<string>") -> list[str]:
     """Ensure migrated vendor ``__init__.py`` stays docstring-only (no imports or __getattr__)."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     issues: list[str] = []
     for idx, stmt in enumerate(tree.body):
         is_docstring = (
@@ -2400,7 +2442,7 @@ def test_vendor_launchers_are_thin_runners() -> None:
         if not is_vendor_launch:
             continue
         issues = _vendor_launcher_purity_violations(
-            path.read_text(encoding="utf-8"),
+            _read_text(path),
             _resolve_src_import_targets(path),
             rel.as_posix(),
         )
@@ -2416,11 +2458,11 @@ def test_vendor_launchers_are_thin_runners() -> None:
 
 def _shared_kernel_purity_violations(
     source: str,
-    import_targets: set[str],
+    import_targets: AbstractSet[str],
     filename: str = "<string>",
 ) -> list[str]:
     """Return 4-role purity violations for a shared ``kernels.py`` or ``kernels/`` module."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     issues: list[str] = []
     for lineno in _runtime_torch_imports(tree):
         issues.append(f"L{lineno}: runtime torch import (move host launches into dispatch.py)")
@@ -2459,7 +2501,7 @@ def test_four_role_shared_kernels_are_pure_gpu_compute() -> None:
         for path in kernel_paths:
             rel = path.relative_to(_SRC_ROOT)
             issues = _shared_kernel_purity_violations(
-                path.read_text(encoding="utf-8"),
+                _read_text(path),
                 _resolve_src_import_targets(path),
                 rel.as_posix(),
             )
@@ -2483,7 +2525,7 @@ def test_vendor_kernels_are_pure_gpu_compute() -> None:
         ):
             continue
         issues = _vendor_kernel_purity_violations(
-            path.read_text(encoding="utf-8"),
+            _read_text(path),
             _resolve_src_import_targets(path),
             rel.as_posix(),
         )
@@ -2509,9 +2551,7 @@ def test_migrated_vendor_inits_are_docstring_only() -> None:
             or not (path.parent / "backend.py").is_file()
         ):
             continue
-        issues = _vendor_init_docstring_only_violations(
-            path.read_text(encoding="utf-8"), rel.as_posix()
-        )
+        issues = _vendor_init_docstring_only_violations(_read_text(path), rel.as_posix())
         if issues:
             offenders[rel.as_posix()] = issues
 
@@ -2532,7 +2572,7 @@ def _public_all_exports_violations(
     source: str, *, require_public: bool, filename: str = "<string>"
 ) -> list[str]:
     """Verify explicit ``__all__`` (and optionally ban leading-underscore exported names)."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     all_node: ast.expr | None = None
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
@@ -2559,7 +2599,7 @@ def _public_all_exports_violations(
 
 def _vendor_backend_toplevel_fn_violations(source: str, filename: str = "<string>") -> list[str]:
     """Require vendor ``backend.py`` public top-level functions to be strictly ``make_backend``."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     return [
         f"L{node.lineno}: unexpected public top-level function {node.name!r} "
         "(keep helpers private or methods on the *Backend class; only make_backend is top-level)"
@@ -2576,7 +2616,7 @@ def _vendor_kernels_export_violations(
     filename: str = "<string>",
 ) -> list[str]:
     """Require vendor ``kernels/__init__.__all__`` to export only kernels or ALL_CAPS constants."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     all_node: ast.expr | None = None
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
@@ -2615,7 +2655,7 @@ def _shared_feature_jit_kernel_names(feature_dir: Path) -> set[str]:
     for path in _iter_python_files(feature_dir):
         if any(part in ("_nvidia", "_amd") for part in path.relative_to(feature_dir).parts):
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = _parse_file_ast(path)
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
                 _is_jit_decorator(dec) for dec in node.decorator_list
@@ -2655,7 +2695,7 @@ def _four_role_class_suffix_violations(
     filename: str = "<string>",
 ) -> list[str]:
     """Return class-naming violations against the 4-role framework suffix & vendor-prefix rules."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     issues: list[str] = []
     vendor_prefix = _VENDOR_CLASS_PREFIXES.get(vendor) if vendor is not None else None
     for node in tree.body:
@@ -2857,7 +2897,7 @@ def test_four_role_role_suffixes() -> None:
         for path, role, vendor in role_files:
             rel = path.relative_to(_SRC_ROOT).as_posix()
             issues = _four_role_class_suffix_violations(
-                path.read_text(encoding="utf-8"), role, vendor=vendor, filename=rel
+                _read_text(path), role, vendor=vendor, filename=rel
             )
             if issues:
                 offenders[rel] = issues
@@ -2888,7 +2928,9 @@ def _is_untyped_callable_subscript(node: ast.Subscript) -> bool:
 
 def _untyped_callable_hits(source: str, filename: str = "<string>") -> list[int]:
     """Return sorted line numbers of untyped ``Callable[..., ...]`` annotations in ``source``."""
-    tree = ast.parse(source, filename=filename)
+    if "Callable" not in source or "..." not in source:
+        return []
+    tree = _parse_source_ast(source, filename)
     lines: list[int] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Subscript) and _is_untyped_callable_subscript(node):
@@ -2921,9 +2963,7 @@ def test_four_role_contracts_are_statically_typed() -> None:
         contracts_path = _SRC_ROOT / feature_rel / "contracts.py"
         if not contracts_path.exists():
             continue
-        hits = _untyped_callable_hits(
-            contracts_path.read_text(encoding="utf-8"), str(contracts_path)
-        )
+        hits = _untyped_callable_hits(_read_text(contracts_path), str(contracts_path))
         if hits:
             offenders[contracts_path.relative_to(_SRC_ROOT).as_posix()] = hits
 
@@ -2980,7 +3020,7 @@ def _vendor_seam_violations(vdir: Path, vendor: str, shared_jit_kernels: set[str
         core_path = vdir / core_rel
         if not core_path.is_file():
             continue
-        source = core_path.read_text(encoding="utf-8")
+        source = _read_text(core_path)
         issues.extend(
             f"{vendor}/{core_rel}: {msg}"
             for msg in _public_all_exports_violations(
@@ -3013,7 +3053,7 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
         issues.extend(
             f"{required}: {msg}"
             for msg in _public_all_exports_violations(
-                req_path.read_text(encoding="utf-8"),
+                _read_text(req_path),
                 require_public=False,
                 filename=str(req_path),
             )
@@ -3042,7 +3082,7 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
             issues.append(
                 "legacy triton.py must be retired once shared kernels.py or kernels/ is present"
             )
-        shared_source = shared_kernels_entry.read_text(encoding="utf-8")
+        shared_source = _read_text(shared_kernels_entry)
         entry_rel = shared_kernels_entry.relative_to(feature_dir).as_posix()
         issues.extend(
             f"{entry_rel}: {msg}"
@@ -3093,7 +3133,7 @@ def test_four_role_features_have_zero_legacy_escapes() -> None:
         feature_dir = _SRC_ROOT / feature_rel
         for path in _iter_python_files(feature_dir):
             rel = path.relative_to(_SRC_ROOT)
-            source = path.read_text(encoding="utf-8")
+            source = _read_text(path)
             issues: list[str] = []
             if not any(part in ("_nvidia", "_amd") for part in path.relative_to(feature_dir).parts):
                 issues.extend(
@@ -3126,7 +3166,9 @@ def _internal_type_checking_imports(
     source: str, filename: str = "<string>"
 ) -> list[tuple[int, str]]:
     """Return sorted ``(lineno, module)`` internal imports inside ``if TYPE_CHECKING:`` blocks."""
-    tree = ast.parse(source, filename=filename)
+    if "TYPE_CHECKING" not in source:
+        return []
+    tree = _parse_source_ast(source, filename)
     hits: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if not (isinstance(node, ast.If) and _is_type_checking_guard(node)):
@@ -3155,7 +3197,7 @@ def _inline_import_hits(
     allow_dispatch_vendor_backend: bool = False,
 ) -> list[tuple[int, str]]:
     """Return sorted ``(lineno, module)`` imports nested inside function/method bodies."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     hits: list[tuple[int, str]] = []
 
     def _visit(node: ast.AST, depth: int) -> None:
@@ -3185,7 +3227,7 @@ def test_no_new_internal_type_checking_imports() -> None:
     """Ratchet internal TYPE_CHECKING in src/ and ban TYPE_CHECKING in scripts/ and benchmarks/."""
     offenders: dict[str, list[tuple[int, str]]] = {}
     for path in _iter_python_files(_SRC_ROOT):
-        hits = _internal_type_checking_imports(path.read_text(encoding="utf-8"), str(path))
+        hits = _internal_type_checking_imports(_read_text(path), str(path))
         if hits:
             offenders[path.relative_to(_SRC_ROOT).as_posix()] = hits
 
@@ -3204,7 +3246,9 @@ def test_no_new_internal_type_checking_imports() -> None:
     tool_tc: list[str] = []
     for root in (_SCRIPTS_ROOT, _BENCHMARKS_ROOT):
         for path in _iter_python_files(root):
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            if "TYPE_CHECKING" not in _read_text(path):
+                continue
+            tree = _parse_file_ast(path)
             for node in ast.walk(tree):
                 if isinstance(node, ast.If) and _is_type_checking_guard(node):
                     tool_tc.append(f"{path.relative_to(_REPO_ROOT).as_posix()}:{node.lineno}")
@@ -3219,7 +3263,7 @@ def test_no_new_inline_imports() -> None:
     offenders: dict[str, list[tuple[int, str]]] = {}
     for path in _iter_python_files(_SRC_ROOT):
         hits = _inline_import_hits(
-            path.read_text(encoding="utf-8"),
+            _read_text(path),
             str(path),
             allow_dispatch_vendor_backend=(path.name == "dispatch.py"),
         )
@@ -3241,7 +3285,7 @@ def test_no_new_inline_imports() -> None:
 
 def _autotune_import_hygiene_violations(source: str, filename: str = "<string>") -> list[str]:
     """Ensure scripts/autotune/ modules use clean acyclic top-level imports only."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     issues: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.If) and _is_type_checking_guard(node):
@@ -3298,7 +3342,7 @@ def _autotune_plugin_hygiene_violations(
     vendor_file: str | None = None,
 ) -> list[str]:
     """Ensure autotune plugins delegate timing/writes, isolate vendors, and export no kernels."""
-    tree = ast.parse(source, filename=filename)
+    tree = _parse_source_ast(source, filename)
     issues: list[str] = []
     for node in tree.body:
         if (
@@ -3398,7 +3442,7 @@ def test_autotune_plugins_follow_model_c_hygiene() -> None:
     offenders = _autotune_subpackage_layout_violations(autotune_root)
     for path in sorted(_iter_python_files(autotune_root)):
         rel = path.relative_to(_REPO_ROOT).as_posix()
-        source = path.read_text(encoding="utf-8")
+        source = _read_text(path)
         if path.name == "__init__.py":
             issues = _vendor_init_docstring_only_violations(source, rel)
         else:
@@ -3426,7 +3470,9 @@ _TESTS_ALLOWED_TO_IMPORT_SCRIPTS = frozenset(
 
 def _scripts_import_hits(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
     """Return sorted ``(lineno, module)`` imports referencing ``scripts`` or ``scripts.*``."""
-    tree = ast.parse(source, filename=filename)
+    if "scripts" not in source:
+        return []
+    tree = _parse_source_ast(source, filename)
     hits: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -3456,7 +3502,7 @@ def test_operator_tests_do_not_import_scripts() -> None:
         rel = path.relative_to(_REPO_ROOT).as_posix()
         if rel in _TESTS_ALLOWED_TO_IMPORT_SCRIPTS:
             continue
-        hits = _scripts_import_hits(path.read_text(encoding="utf-8"), rel)
+        hits = _scripts_import_hits(_read_text(path), rel)
         if hits:
             offenders[rel] = hits
 
@@ -3467,8 +3513,10 @@ def test_operator_tests_do_not_import_scripts() -> None:
 
 
 def _find_broken_piper_imports(path: Path) -> list[str]:
+    if "piper_kernels" not in _read_text(path):
+        return []
     rel = path.relative_to(_REPO_ROOT).as_posix()
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    tree = _parse_file_ast(path)
     broken: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -3509,7 +3557,7 @@ def test_scripts_imports_and_rocm_suite_resolve() -> None:
     assert not broken_imports, f"Broken piper_kernels imports in scripts/: {broken_imports}"
 
     rocm_script = _SCRIPTS_ROOT / "run_rocm_regressions.py"
-    rocm_tree = ast.parse(rocm_script.read_text(encoding="utf-8"), filename=str(rocm_script))
+    rocm_tree = _parse_file_ast(rocm_script)
     suite_entries: tuple[str, ...] = ()
     for node in rocm_tree.body:
         if isinstance(node, ast.Assign) and any(
@@ -3525,8 +3573,31 @@ def test_scripts_imports_and_rocm_suite_resolve() -> None:
         for rel_path, _, selector in (entry.partition("::"),)
         for target_path in (_REPO_ROOT / rel_path,)
         if not target_path.exists()
-        or (selector and f"def {selector}" not in target_path.read_text(encoding="utf-8"))
+        or (selector and f"def {selector}" not in _read_text(target_path))
     ]
     assert not missing_targets, (
         f"Stale test targets in scripts/run_rocm_regressions.py _SUITE: {missing_targets}"
     )
+
+
+def test_no_torchao_imports_in_src_or_portable_tests() -> None:
+    """Keep src/, tests/attention/, and tests/triton/ strictly free of torchao imports."""
+    roots = (_SRC_ROOT, _TESTS_ROOT / "attention", _TESTS_ROOT / "triton")
+    offenders: list[str] = []
+    for root in roots:
+        for path in _iter_python_files(root):
+            if "torchao" not in _read_text(path):
+                continue
+            tree = _parse_file_ast(path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "torchao" or alias.name.startswith("torchao."):
+                            offenders.append(f"{path.relative_to(_REPO_ROOT)}:{node.lineno}")
+                elif (
+                    isinstance(node, ast.ImportFrom)
+                    and node.module
+                    and (node.module == "torchao" or node.module.startswith("torchao."))
+                ):
+                    offenders.append(f"{path.relative_to(_REPO_ROOT)}:{node.lineno}")
+    assert not offenders, f"Unexpected torchao imports: {offenders}"

@@ -1,5 +1,6 @@
 """Resource usage of offline-compiled NVIDIA kernels."""
 
+import hashlib
 import io
 import json
 import os
@@ -27,7 +28,9 @@ ATTENTION_STACK_BUDGET_BYTES = 128
 PROJECTION_SPILL_STORE_BUDGET_BYTES = 32
 
 _SPILL_STORES_SIDECAR = "ptxas_spill_stores.json"
+_CUBIN_RESOURCES_SIDECAR = "cubin_resources.json"
 _SPILL_STORES_PATTERN = re.compile(r"(\d+) bytes spill stores")
+_CUBIN_RESOURCES_CACHE: dict[str, tuple[int, int] | None] = {}
 
 
 def _dump_resource_usage(cubin: bytes) -> str | None:
@@ -45,23 +48,109 @@ def _dump_resource_usage(cubin: bytes) -> str | None:
         ).stdout
 
 
-def stack_frame_bytes(cubin: bytes) -> int:
-    """Return the per-thread stack frame of a single-kernel cubin, which holds spills."""
-    report = _dump_resource_usage(cubin)
-    assert report is not None, "cuobjdump is required to inspect stack frame bytes"
-    frames = [int(value) for value in re.findall(r"\bSTACK:(\d+)", report)]
-    assert len(frames) == 1, report
-    return frames[0]
+def _resource_sidecar_path(kernel_hash: str) -> Path | None:
+    cache_dir = triton.knobs.cache.dir
+    if not cache_dir:
+        return None
+    return Path(cache_dir) / kernel_hash / _CUBIN_RESOURCES_SIDECAR
 
 
-def register_count(cubin: bytes) -> int | None:
-    """Return registers/thread for a single-kernel cubin, or None if cuobjdump is unavailable."""
+def _read_cached_cubin_resources(path: Path | None, cubin_sha256: str) -> tuple[int, int] | None:
+    if path is None:
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("triton_version") != triton.__version__
+        or payload.get("cubin_sha256") != cubin_sha256
+    ):
+        return None
+    stack_val = payload.get("stack_frame_bytes")
+    reg_val = payload.get("register_count")
+    if (
+        isinstance(stack_val, int)
+        and not isinstance(stack_val, bool)
+        and stack_val >= 0
+        and isinstance(reg_val, int)
+        and not isinstance(reg_val, bool)
+        and reg_val >= 0
+    ):
+        return stack_val, reg_val
+    return None
+
+
+def _write_cached_cubin_resources(
+    path: Path | None, cubin_sha256: str, resources: tuple[int, int]
+) -> None:
+    if path is None:
+        return
+    stack_val, reg_val = resources
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    try:
+        tmp_path.write_text(
+            json.dumps(
+                {
+                    "triton_version": triton.__version__,
+                    "cubin_sha256": cubin_sha256,
+                    "stack_frame_bytes": stack_val,
+                    "register_count": reg_val,
+                }
+            ),
+            encoding="utf-8",
+        )
+        tmp_path.replace(path)
+    except OSError:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        if _read_cached_cubin_resources(path, cubin_sha256) != resources:
+            raise
+
+
+def _inspect_cubin_resources(cubin_or_compiled: bytes | CompiledKernel) -> tuple[int, int] | None:
+    if isinstance(cubin_or_compiled, CompiledKernel):
+        cubin = cubin_or_compiled.asm["cubin"]
+        assert isinstance(cubin, bytes)
+        kernel_hash: str | None = cubin_or_compiled.hash
+    else:
+        cubin = cubin_or_compiled
+        kernel_hash = None
+    cubin_sha256 = hashlib.sha256(cubin).hexdigest()
+    if cubin_sha256 in _CUBIN_RESOURCES_CACHE:
+        return _CUBIN_RESOURCES_CACHE[cubin_sha256]
+    sidecar = _resource_sidecar_path(kernel_hash) if kernel_hash is not None else None
+    cached = _read_cached_cubin_resources(sidecar, cubin_sha256)
+    if cached is not None:
+        _CUBIN_RESOURCES_CACHE[cubin_sha256] = cached
+        return cached
     report = _dump_resource_usage(cubin)
     if report is None:
+        _CUBIN_RESOURCES_CACHE[cubin_sha256] = None
         return None
+    frames = [int(value) for value in re.findall(r"\bSTACK:(\d+)", report)]
     regs = [int(value) for value in re.findall(r"\bREG:(\d+)", report)]
+    assert len(frames) == 1, report
     assert len(regs) == 1, report
-    return regs[0]
+    parsed = (frames[0], regs[0])
+    _CUBIN_RESOURCES_CACHE[cubin_sha256] = parsed
+    _write_cached_cubin_resources(sidecar, cubin_sha256, parsed)
+    return parsed
+
+
+def stack_frame_bytes(cubin_or_compiled: bytes | CompiledKernel) -> int:
+    """Return the per-thread stack frame of a single-kernel cubin, which holds spills."""
+    resources = _inspect_cubin_resources(cubin_or_compiled)
+    assert resources is not None, "cuobjdump is required to inspect stack frame bytes"
+    return resources[0]
+
+
+def register_count(cubin_or_compiled: bytes | CompiledKernel) -> int | None:
+    """Return registers/thread for a single-kernel cubin, or None if cuobjdump is unavailable."""
+    resources = _inspect_cubin_resources(cubin_or_compiled)
+    return None if resources is None else resources[1]
 
 
 def _parse_spill_stores(ptxas_log: str) -> int:

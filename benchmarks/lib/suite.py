@@ -167,6 +167,6 @@ def run_implementation(
         del output, operation
         if record.configuration.get("compiled"):
             torch.compiler.reset()
-        gc.collect()
         if device.type == "cuda":
+            gc.collect()
             torch.cuda.empty_cache()

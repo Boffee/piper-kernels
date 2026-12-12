@@ -1,6 +1,8 @@
 """Repository-wide pytest configuration."""
 
+import hashlib
 import os
+import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -13,15 +15,55 @@ from filelock import FileLock
 # processes; explicit caller settings still take precedence.
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", os.environ["OMP_NUM_THREADS"])
+# Each xdist worker already provides process-level parallelism; letting each
+# worker spawn Inductor's default multi-process compile pool forks dozens of
+# redundant children per worker and slows down GPU test runs.
+os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
+
+_CUSTOM_OP_DEF_RE = re.compile(r"\n[ \t]*def ")
+_DEF_HEADER_END_RE = re.compile(r":(?:[ \t]*#[^\n]*)?\n")
+
+
+def _custom_op_schema_digest() -> str:
+    """Hash custom_op registrations/signatures so schema changes never hit stale FX caches."""
+    src_root = Path(__file__).resolve().parents[1] / "src" / "piper_kernels"
+    hasher = hashlib.sha256()
+    if src_root.is_dir():
+        for path in sorted(src_root.rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                continue
+            if b"custom_op(" not in raw:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            idx = 0
+            while True:
+                pos = text.find("custom_op(", idx)
+                if pos == -1:
+                    break
+                start = text.rfind("\n", 0, pos) + 1
+                def_match = _CUSTOM_OP_DEF_RE.search(text, pos)
+                if def_match is None:
+                    break
+                end_match = _DEF_HEADER_END_RE.search(text, def_match.end())
+                if end_match is None:
+                    break
+                hasher.update(text[start : end_match.start() + 1].encode("utf-8"))
+                hasher.update(b"\0")
+                idx = end_match.end()
+    return hasher.hexdigest()[:12]
 
 
 def _default_inductor_cache_dir() -> None:
-    """Keep Linux pytest Inductor caches on disk instead of tmpfs /tmp."""
+    """Keep Linux pytest Inductor caches on disk, scoped by custom_op schema digest."""
     if sys.platform != "linux" or os.environ.get("TORCHINDUCTOR_CACHE_DIR"):
         return
     xdg_cache = os.environ.get("XDG_CACHE_HOME")
     cache_root = Path(xdg_cache) if xdg_cache else Path.home() / ".cache"
-    cache_dir = cache_root / "torch" / "inductor"
+    cache_dir = cache_root / "torch" / "inductor" / f"piper-{_custom_op_schema_digest()}"
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
