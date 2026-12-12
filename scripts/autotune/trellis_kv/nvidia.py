@@ -29,6 +29,8 @@ from ..engine import (
     Refine,
     StageDefinition,
     StageHarness,
+    StageReport,
+    collapse_runs,
     register_stage,
     triton_spills,
 )
@@ -38,9 +40,9 @@ from ._harness import (
     TAIL_SHAPES,
     build_dm_rules,
     build_reduce_rules,
+    build_sparse_union_rules,
     build_sparse_union_space,
     make_frozen_spill_probe,
-    make_sparse_union_validator,
     match_sparse_union_prod,
     prepare_frozen_stage,
     prepare_reduce_stage,
@@ -248,7 +250,7 @@ REDUCE = register_stage(
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA sparse block union (report-only)
+# NVIDIA sparse block union (writable -> sparse_union.rules)
 # ---------------------------------------------------------------------------
 
 
@@ -277,9 +279,9 @@ SPARSE_UNION = register_stage(
     StageDefinition(
         stage_id="trellis_kv.sparse_union",
         backends=("cuda",),
-        description="Tune NVIDIA per-query and shared sparse_union across gqa=4/8/16.",
+        description="Tune NVIDIA per-query and shared sparse_union.rules across gqa=4/8/16.",
         tuning=nv_tuning,
-        rules_field=None,
+        rules_field="sparse_union",
         shapes=SPARSE_UNION_SHAPES,
         space=build_sparse_union_space(
             vendor="NVIDIA",
@@ -289,20 +291,51 @@ SPARSE_UNION = register_stage(
             bitonic_pad_label="4096 SM80 / 8192 other",
         ),
         prod_cfg=match_sparse_union_prod,
-        validate_candidate=make_sparse_union_validator(
-            vendor="NVIDIA",
-            max_warps=16,
-            allowed_bms=(64, 128),
-            max_hash_ucap=_HASH_UCAP,
-        ),
+        build_rules=build_sparse_union_rules,
+        candidate_rule=lambda s, c: nv_tuning.SparseUnionRule(per_query=s[0], cfg=c),
         prepare=_prepare_sparse_union,
     )
 )
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA Viterbi KV encoder (report-only across SMEM, 1-pair small/med, & 4-pair tiers)
+# NVIDIA Viterbi KV encoder (writable -> encoder.rules)
 # ---------------------------------------------------------------------------
+
+
+def _encoder_batch_tier(tier: str, bpw: int) -> tuple[int, int | None, int]:
+    """Return ``(anchor_pps, max_pps, min_pages)`` for a non-SMEM encoder batch tier."""
+    if tier == "small_1pair":
+        return (4, 4, 4) if bpw == 2 else (7, 8, 4)
+    if tier == "medium_1pair":
+        return (30, 50, 16)
+    if tier == "throughput":
+        return (100, None, 64)
+    raise ValueError(f"Unknown encoder batch tier {tier!r}")
+
+
+def build_encoder_rules(
+    report: StageReport[tuple[str, int, int], nv_tuning.NvidiaEncoderConfig],
+) -> tuple[nv_tuning.NvidiaEncoderRule, ...]:
+    """Compress NVIDIA Viterbi encoder tier winners into minimal ``NvidiaEncoderRule`` rows."""
+    by_shape = {r.shape: r.winner for r in report.results}
+    rules: list[nv_tuning.NvidiaEncoderRule] = []
+    for bpw in (2, 3, 4, 5, 6):
+        for d in (128, 256):
+            smem_cfg = by_shape.get(("smem", bpw, d))
+            if smem_cfg is not None:
+                rules.append(
+                    nv_tuning.NvidiaEncoderRule(bpw=bpw, d=d, max_pps=smem_cfg.ctas, cfg=smem_cfg)
+                )
+        entries: list[tuple[int | None, nv_tuning.NvidiaEncoderConfig]] = []
+        for tier in ("small_1pair", "medium_1pair", "throughput"):
+            tier_cfg = by_shape.get((tier, bpw, 128))
+            if tier_cfg is not None:
+                _, max_pps, _ = _encoder_batch_tier(tier, bpw)
+                entries.append((max_pps, tier_cfg))
+        for max_pps, cfg in collapse_runs(entries):
+            rules.append(nv_tuning.NvidiaEncoderRule(bpw=bpw, max_pps=max_pps, cfg=cfg))
+    return tuple(rules)
 
 
 def _encoder_prod_cfg(
@@ -313,16 +346,12 @@ def _encoder_prod_cfg(
         return nv_tuning.match_encoder_rule(
             arch.encoder, bpw=bpw, head_dim=d, total_pairs=128, num_sms=170
         )
-    if tier == "small_1pair":
-        pps = 4 if bpw == 2 else 7
-        return nv_tuning.match_encoder_rule(
-            arch.encoder, bpw=bpw, head_dim=256, total_pairs=pps * 170, num_sms=170
-        )
-    if tier == "medium_1pair":
-        return nv_tuning.match_encoder_rule(
-            arch.encoder, bpw=bpw, head_dim=256, total_pairs=30 * 170, num_sms=170
-        )
-    return nv_tuning.match_throughput_encoder(arch.encoder, bpw=bpw)
+    anchor_pps, max_pps, _ = _encoder_batch_tier(tier, bpw)
+    if max_pps is None:
+        return nv_tuning.match_throughput_encoder(arch.encoder, bpw=bpw)
+    return nv_tuning.match_encoder_rule(
+        arch.encoder, bpw=bpw, head_dim=256, total_pairs=anchor_pps * 170, num_sms=170
+    )
 
 
 def _validate_encoder_cand(
@@ -338,17 +367,18 @@ def _validate_encoder_cand(
             nv_tuning.NvidiaEncoderRule(bpw=bpw, d=d, max_pps=cfg.ctas, cfg=cfg),
             *base.encoder.rules,
         )
-    elif tier in ("small_1pair", "medium_1pair"):
-        max_pps = 8 if tier == "small_1pair" else 50
-        rules = (
-            nv_tuning.NvidiaEncoderRule(bpw=bpw, max_pps=max_pps, cfg=cfg),
-            *base.encoder.rules,
-        )
     else:
-        rules = tuple(
-            replace(r, cfg=cfg) if (r.bpw == bpw and r.d is None and r.max_pps is None) else r
-            for r in base.encoder.rules
-        )
+        _, max_pps, _ = _encoder_batch_tier(tier, bpw)
+        if max_pps is not None:
+            rules = (
+                nv_tuning.NvidiaEncoderRule(bpw=bpw, max_pps=max_pps, cfg=cfg),
+                *base.encoder.rules,
+            )
+        else:
+            rules = tuple(
+                replace(r, cfg=cfg) if (r.bpw == bpw and r.d is None and r.max_pps is None) else r
+                for r in base.encoder.rules
+            )
     candidate = replace(base, encoder=replace(base.encoder, rules=rules))
     nv_tuning.validate_tuning(candidate, arch=target.architecture)
 
@@ -412,12 +442,8 @@ def _prepare_encoder(
         tier, bpw, d = shape
         if tier == "smem":
             return [_runner(1, d, bpw)]
-        if tier == "small_1pair":
-            pages = _pages_for_pps(4 if bpw == 2 else 7, 4)
-        elif tier == "medium_1pair":
-            pages = _pages_for_pps(30, 16)
-        else:
-            pages = _pages_for_pps(100, 64)
+        anchor_pps, _, min_pages = _encoder_batch_tier(tier, bpw)
+        pages = _pages_for_pps(anchor_pps, min_pages)
         return [_runner(pages, hd, bpw) for hd in (128, 256)]
 
     def spills(shape: tuple[str, int, int], cfg: nv_tuning.NvidiaEncoderConfig) -> int:
@@ -435,9 +461,9 @@ ENCODER = register_stage(
     StageDefinition(
         stage_id="trellis_kv.encoder",
         backends=("cuda",),
-        description="Tune NVIDIA Viterbi encoder SMEM, 1-pair small/med, and 4-pair tiers.",
+        description="Tune NVIDIA Viterbi encoder.rules across SMEM, 1-pair, and 4-pair tiers.",
         tuning=nv_tuning,
-        rules_field=None,
+        rules_field="encoder",
         shapes=_ENCODER_SHAPES,
         space=(
             CandidateFamily(
@@ -505,6 +531,7 @@ ENCODER = register_stage(
             c.dbuf,
         ),
         prod_cfg=_encoder_prod_cfg,
+        build_rules=build_encoder_rules,
         validate_candidate=_validate_encoder_cand,
         prepare=_prepare_encoder,
     )
@@ -516,4 +543,5 @@ __all__ = [
     "REDUCE",
     "SPARSE_UNION",
     "TAIL",
+    "build_encoder_rules",
 ]

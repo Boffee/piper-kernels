@@ -17,6 +17,7 @@ import sys
 import time
 from collections.abc import Sequence
 from contextlib import nullcontext
+from dataclasses import MISSING
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -30,6 +31,7 @@ from ._io import to_json_data
 from .engine import (
     PrecompilePool,
     StageDefinition,
+    StageReport,
     TournamentConfig,
     default_compile_workers,
     describe_stage_space,
@@ -43,6 +45,7 @@ from .engine import (
     select_stages,
     stage_coverage_summary,
     write_json_run,
+    write_stage_patch,
     write_stage_rules,
 )
 
@@ -67,8 +70,7 @@ def _print_list() -> None:
         compat = (
             "" if backend is None else (" [compatible]" if backend in s.backends else " [other]")
         )
-        dest = f" -> {s.rules_field}.rules" if s.is_writable else " (report)"
-        sys.stdout.write(f"  {s.stage_id:<26s} ({','.join(s.backends)}){dest}{compat}\n")
+        sys.stdout.write(f"  {s.stage_id:<26s} ({','.join(s.backends)}){s.dest_label}{compat}\n")
         if s.description:
             sys.stdout.write(f"      {s.description}\n")
 
@@ -170,6 +172,46 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _emit_stage_result(
+    defn: StageDefinition[Any, Any],
+    report: StageReport[Any, Any],
+    target: AcceleratorTarget,
+    *,
+    write: bool,
+    provenance: dict[str, Any],
+) -> dict[str, Any]:
+    """Print, optionally persist, and serialize one tuned stage report."""
+    sys.stdout.write(format_report(report) + "\n")
+    rules: tuple[Any, ...] | None = None
+    patch: object = MISSING
+    tag_types = getattr(defn.tuning, "TAG_TYPES", MappingProxyType({}))
+    if defn.build_rules is not None:
+        rules = defn.build_rules(report)
+        sys.stdout.write(f"\n{defn.rules_field or 'rules'}:\n")
+        for rule in rules:
+            sys.stdout.write(f"    {json.dumps(to_json_data(rule, tag_types=tag_types))}\n")
+        if write and defn.is_writable:
+            dest, changed = write_stage_rules(defn, target, rules, provenance=provenance)
+            sys.stdout.write(
+                f"[{'UPDATED' if changed else 'UNCHANGED'}] {dest}::{defn.rules_field}\n"
+            )
+    elif defn.build_patch is not None:
+        patch = defn.build_patch(report)
+        sys.stdout.write(f"\n{defn.patch_field or 'patch'}:\n")
+        sys.stdout.write(f"    {json.dumps(to_json_data(patch, tag_types=tag_types))}\n")
+        if write and defn.is_writable:
+            dest, changed = write_stage_patch(defn, target, patch, provenance=provenance)
+            sys.stdout.write(
+                f"[{'UPDATED' if changed else 'UNCHANGED'}] {dest}::{defn.patch_field}\n"
+            )
+    elif write:
+        sys.stdout.write(f"[SKIP WRITE] {defn.stage_id} emits a report only.\n")
+    sys.stdout.write("\n")
+    return report_to_dict(
+        report, stage_id=defn.stage_id, rules=rules, patch=patch, tag_types=tag_types
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Run the universal offline autotuner CLI."""
     args = _build_parser().parse_args(argv)
@@ -223,25 +265,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         for defn in stages:
             report = run_stage(defn, dev, target, opts, compile_pool=compile_pool)
-            sys.stdout.write(format_report(report) + "\n")
-            rules: tuple[Any, ...] | None = None
-            tag_types = getattr(defn.tuning, "TAG_TYPES", MappingProxyType({}))
-            if defn.build_rules is not None:
-                rules = defn.build_rules(report)
-                sys.stdout.write(f"\n{defn.rules_field or 'rules'}:\n")
-                for rule in rules:
-                    sys.stdout.write(f"    {json.dumps(to_json_data(rule, tag_types=tag_types))}\n")
-                if args.write and defn.is_writable:
-                    dest, changed = write_stage_rules(defn, target, rules, provenance=prov)
-                    sys.stdout.write(
-                        f"[{'UPDATED' if changed else 'UNCHANGED'}] {dest}::{defn.rules_field}\n"
-                    )
-            elif args.write:
-                sys.stdout.write(f"[SKIP WRITE] {defn.stage_id} emits a report only.\n")
             json_stages.append(
-                report_to_dict(report, stage_id=defn.stage_id, rules=rules, tag_types=tag_types)
+                _emit_stage_result(defn, report, target, write=args.write, provenance=prov)
             )
-            sys.stdout.write("\n")
     if args.json is not None:
         write_json_run(
             args.json,
