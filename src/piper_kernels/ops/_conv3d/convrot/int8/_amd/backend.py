@@ -30,16 +30,6 @@ class AmdBackend:
         resolved = resolve_arch_tuning(target)
         return None if resolved is None else (resolved if self._arch is None else self._arch)
 
-    def select_preparation_plan(
-        self, target: AcceleratorTarget, *, channels: int
-    ) -> PreparationPlan:
-        """Bound the FP32 rotation tile independently of the convolution output width."""
-        arch = self._resolve_arch(target)
-        if arch is None:
-            raise ValueError(f"ConvRot INT8 Conv3D execution has no optimized tuning for {target}")
-        cfg = match_preparation_config(arch, channels=channels)
-        return PreparationPlan(block_m=cfg.block_m, num_warps=cfg.num_warps)
-
     def select_execution_plan(
         self,
         target: AcceleratorTarget,

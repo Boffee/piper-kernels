@@ -29,23 +29,6 @@ class NvidiaBackend:
         resolved = resolve_arch_tuning(target)
         return None if resolved is None else (resolved if self._arch is None else self._arch)
 
-    def select_preparation_plan(
-        self,
-        target: AcceleratorTarget,
-        *,
-        channels: int,
-        input_rows: int,
-        group_norm: bool,
-    ) -> PreparationPlan:
-        """Resolve the NVIDIA preparation tile and warp count for one input shape."""
-        arch = self._resolve_arch(target)
-        if arch is None:
-            raise ValueError(f"ConvRot INT8 Conv3D execution has no optimized tuning for {target}")
-        cfg = match_preparation_config(
-            arch, channels=channels, rows=input_rows, group_norm=group_norm
-        )
-        return PreparationPlan(block_m=cfg.block_m, num_warps=cfg.num_warps)
-
     def select_execution_plan(
         self,
         target: AcceleratorTarget,

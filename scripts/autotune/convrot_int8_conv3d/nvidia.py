@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from functools import cache
-
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -235,17 +232,6 @@ def _prepare_nvidia_convolution(
     if prod is None:
         raise ValueError(f"Unsupported NVIDIA target {target}")
 
-    @cache
-    def make_be(cfg: nv_tuning.NvidiaConvolutionConfig) -> nv_backend.NvidiaBackend:
-        return nv_backend.make_backend(
-            replace(
-                prod,
-                convolution=replace(
-                    prod.convolution, rules=(nv_tuning.NvidiaConvolutionRule(cfg=cfg),)
-                ),
-            )
-        )
-
     def spill_specs(
         cfg: nv_tuning.NvidiaConvolutionConfig,
     ) -> list[tuple[int, int, int, int, int]]:
@@ -259,7 +245,7 @@ def _prepare_nvidia_convolution(
     return build_convolution_harness(
         dev,
         target,
-        make_backend_for_cfg=make_be,
+        backend=nv_backend.BACKEND,
         spill_probe_specs=spill_specs,
         workloads_for_tier=_nvidia_convolution_workloads,
         seed_base=200,

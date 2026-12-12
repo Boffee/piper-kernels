@@ -63,9 +63,7 @@ def convrot_int8_conv3d(  # noqa: PLR0913, PLR0917
         if t is not None
     )
     cached = _PREVALIDATED_CONV3D.consume(non_null)
-    if cached is not None:
-        has_norm = cached
-    else:
+    if cached is None:
         shape = validate_common(
             input,
             weight_qdata,
@@ -78,7 +76,7 @@ def convrot_int8_conv3d(  # noqa: PLR0913, PLR0917
             spatial_reflection,
             residual,
         )
-        has_norm = validate_optional_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
+        validate_optional_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
         require_supported_conv3d_device(
             input.device, check_target=not is_fake_or_compiling(non_null)
         )
@@ -94,19 +92,15 @@ def convrot_int8_conv3d(  # noqa: PLR0913, PLR0917
         spatial_reflection=spatial_reflection,
         residual=residual,
     )
-    if has_norm:
-        assert norm_weight is not None
-        assert norm_bias is not None
-        return dispatch.group_norm_silu_conv3d(
-            input,
-            operands,
-            group_size=group_size,
-            norm_weight=norm_weight,
-            norm_bias=norm_bias,
-            norm_groups=norm_groups,
-            norm_epsilon=norm_epsilon,
-        )
-    return dispatch.conv3d(input, operands, group_size=group_size)
+    return dispatch.conv3d(
+        input,
+        operands,
+        group_size=group_size,
+        norm_weight=norm_weight,
+        norm_bias=norm_bias,
+        norm_groups=norm_groups,
+        norm_epsilon=norm_epsilon,
+    )
 
 
 @convrot_int8_conv3d.register_fake
@@ -143,10 +137,13 @@ def _conv3d_fake(  # noqa: PLR0913, PLR0917
     return input.new_empty(shape, dtype=torch.float16)
 
 
-def run_convrot_int8_conv3d(  # noqa: PLR0913
+def _run_unpacked_conv3d(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002
-    weight: ConvRotInt8Tensor,
-    bias: torch.Tensor | None = None,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    group_size: int,
+    input_scale: torch.Tensor,
     *,
     stride: tuple[int, int, int] = (1, 1, 1),
     padding: Padding = (0, 0, 0, 0, 0, 0),
@@ -157,9 +154,6 @@ def run_convrot_int8_conv3d(  # noqa: PLR0913
     norm_groups: int = 0,
     norm_epsilon: float = 1e-5,
 ) -> torch.Tensor:
-    """Validate and execute ConvRot INT8 Conv3D through the registered ``custom_op``."""
-    qdata, scale, group_size, input_scale = weight_storage(weight)
-    validate_inference((weight, input, scale, input_scale, bias, residual, norm_weight, norm_bias))
     stride_list = list(stride)
     validate_common(
         input,
@@ -173,7 +167,7 @@ def run_convrot_int8_conv3d(  # noqa: PLR0913
         spatial_reflection,
         residual,
     )
-    has_norm = validate_optional_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
+    validate_optional_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
     non_null = tuple(
         t
         for t in (
@@ -189,7 +183,7 @@ def run_convrot_int8_conv3d(  # noqa: PLR0913
         if t is not None
     )
     require_supported_conv3d_device(input.device, check_target=not is_fake_or_compiling(non_null))
-    with _PREVALIDATED_CONV3D.bind(non_null, has_norm):
+    with _PREVALIDATED_CONV3D.bind(non_null, True):
         return convrot_int8_conv3d(
             input,
             qdata,
@@ -208,6 +202,41 @@ def run_convrot_int8_conv3d(  # noqa: PLR0913
         )
 
 
+def run_convrot_int8_conv3d(  # noqa: PLR0913
+    input: torch.Tensor,  # noqa: A002
+    weight: ConvRotInt8Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    stride: tuple[int, int, int] = (1, 1, 1),
+    padding: Padding = (0, 0, 0, 0, 0, 0),
+    spatial_reflection: bool = False,
+    residual: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_bias: torch.Tensor | None = None,
+    norm_groups: int = 0,
+    norm_epsilon: float = 1e-5,
+) -> torch.Tensor:
+    """Validate and execute ConvRot INT8 Conv3D through the registered ``custom_op``."""
+    qdata, scale, group_size, input_scale = weight_storage(weight)
+    validate_inference((weight, input, scale, input_scale, bias, residual, norm_weight, norm_bias))
+    return _run_unpacked_conv3d(
+        input,
+        qdata,
+        scale,
+        bias,
+        group_size,
+        input_scale,
+        stride=stride,
+        padding=padding,
+        spatial_reflection=spatial_reflection,
+        residual=residual,
+        norm_weight=norm_weight,
+        norm_bias=norm_bias,
+        norm_groups=norm_groups,
+        norm_epsilon=norm_epsilon,
+    )
+
+
 def _convrot_int8_conv3d(
     input: torch.Tensor,  # noqa: A002
     weight: ConvRotInt8Tensor,
@@ -221,7 +250,7 @@ def _convrot_int8_conv3d(
     FP16 autocast converts FP32 inputs/bias without repacking weights; BF16
     autocast is unsupported. Execution returns FP16 on every backend.
     """
-    _, scale, _, input_scale = weight_storage(weight)
+    qdata, scale, group_size, input_scale = weight_storage(weight)
     validate_inference((weight, input, scale, input_scale, bias))
     device_type = input.device.type
     if torch.amp.autocast_mode.is_autocast_available(device_type) and torch.is_autocast_enabled(
@@ -234,10 +263,13 @@ def _convrot_int8_conv3d(
             input = input.to(dtype=dtype)  # noqa: A001
         if bias is not None and bias.dtype is torch.float32:
             bias = bias.to(dtype=dtype)
-    return run_convrot_int8_conv3d(
+    return _run_unpacked_conv3d(
         input,
-        weight,
+        qdata,
+        scale,
         bias,
+        group_size,
+        input_scale,
         stride=stride,
         padding=padding,
     )

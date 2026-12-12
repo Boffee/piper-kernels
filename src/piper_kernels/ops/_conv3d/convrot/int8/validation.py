@@ -220,14 +220,26 @@ def validate_common(
     return expected_shape
 
 
-def validate_norm(
+def validate_optional_norm(
     input: torch.Tensor,  # noqa: A002
-    norm_weight: torch.Tensor,
-    norm_bias: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    norm_bias: torch.Tensor | None,
     norm_groups: int,
     norm_epsilon: float,
-) -> None:
-    """Validate framewise GroupNorm + SiLU parameters for fused ConvRot INT8 Conv3D."""
+) -> bool:
+    """Validate optional framewise GroupNorm arguments and return whether norm is enabled."""
+    if norm_weight is None and norm_bias is None and norm_groups == 0:
+        return False
+    if (
+        norm_weight is None
+        or norm_bias is None
+        or isinstance(norm_groups, bool)
+        or norm_groups == 0
+    ):
+        raise ValueError(
+            "ConvRot INT8 Conv3D framewise GroupNorm requires norm_weight, norm_bias, "
+            "and positive norm_groups"
+        )
     channels = input.shape[1]
     if norm_groups <= 0 or channels % norm_groups:
         raise ValueError(
@@ -249,29 +261,6 @@ def validate_norm(
         norm_epsilon,
         "Framewise GroupNorm epsilon must be finite and positive",
     )
-
-
-def validate_optional_norm(
-    input: torch.Tensor,  # noqa: A002
-    norm_weight: torch.Tensor | None,
-    norm_bias: torch.Tensor | None,
-    norm_groups: int,
-    norm_epsilon: float,
-) -> bool:
-    """Validate optional framewise GroupNorm arguments and return whether norm is enabled."""
-    if norm_weight is None and norm_bias is None and norm_groups == 0:
-        return False
-    if (
-        norm_weight is None
-        or norm_bias is None
-        or isinstance(norm_groups, bool)
-        or norm_groups == 0
-    ):
-        raise ValueError(
-            "ConvRot INT8 Conv3D framewise GroupNorm requires norm_weight, norm_bias, "
-            "and positive norm_groups"
-        )
-    validate_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
     return True
 
 
@@ -301,7 +290,6 @@ __all__ = [
     "supports_conv3d_target",
     "validate_common",
     "validate_inference",
-    "validate_norm",
     "validate_optional_norm",
     "weight_storage",
 ]

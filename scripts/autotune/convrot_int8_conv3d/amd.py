@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from functools import cache
-
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -237,23 +234,6 @@ def _prepare_amd_convolution(
     if prod is None:
         raise ValueError(f"Unsupported AMD target {target}")
 
-    @cache
-    def make_be(cfg: amd_tuning.AmdConvolutionConfig) -> amd_backend.AmdBackend:
-        return amd_backend.make_backend(
-            replace(
-                prod,
-                convolution=replace(
-                    prod.convolution,
-                    rules=(
-                        amd_tuning.AmdConvolutionRule(
-                            require_aligned_n=(cfg.block_n == 256), cfg=cfg
-                        ),
-                        prod.convolution.rules[-1],
-                    ),
-                ),
-            )
-        )
-
     def spill_specs(
         cfg: amd_tuning.AmdConvolutionConfig,
     ) -> list[tuple[int, int, int, int, int]]:
@@ -267,7 +247,7 @@ def _prepare_amd_convolution(
     return build_convolution_harness(
         dev,
         target,
-        make_backend_for_cfg=make_be,
+        backend=amd_backend.BACKEND,
         spill_probe_specs=spill_specs,
         workloads_for_tier=_amd_convolution_workloads,
         epilogue_on_second_workload=True,

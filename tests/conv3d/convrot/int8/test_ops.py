@@ -538,7 +538,7 @@ def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
     )
     with torch.no_grad():
         if fused:
-            actual = dispatch.group_norm_silu_conv3d(
+            actual = dispatch.conv3d(
                 activation,
                 conv_operands,
                 group_size=group_size,
