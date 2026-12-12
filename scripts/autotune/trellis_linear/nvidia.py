@@ -7,6 +7,7 @@ from dataclasses import replace
 from functools import cache
 
 import torch
+from triton.backends.compiler import GPUTarget
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear._splitk import device_sm_count
@@ -15,6 +16,7 @@ from piper_kernels.ops._linear.convrot.trellis._nvidia import kernels as nv_kern
 from piper_kernels.ops._linear.convrot.trellis._nvidia import launch as nv_launch
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nv_tuning
 
+from .._precompile import is_capturing
 from ..engine import (
     CandidateFamily,
     Guard,
@@ -22,6 +24,7 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     StageReport,
+    compiled_spills,
     compress_rules,
     prune_subsumed_rules,
     register_stage,
@@ -119,6 +122,7 @@ def _prepare_nv_gemm(
         )
         for bs in (256, 128, 64)
     }
+    spill_bias = torch.zeros(1024, device=dev, dtype=torch.bfloat16)
 
     def spills(_rows: int, cfg: nv_tuning.NvidiaGemmRegimeConfig) -> int:
         probes: list[Callable[[], object]] = []
@@ -136,19 +140,23 @@ def _prepare_nv_gemm(
                     split_k=sk,
                     maxnreg=maxnreg,
                 )
-                probes.append(
-                    lambda f=fix, s=spec: nv_launch.launch_gemm(
-                        f.input_qdata,
-                        f.input_scale,
-                        f.bitstreams,
-                        f.block_scales,
-                        f.scale,
-                        f.row_offsets,
-                        None,
-                        f.output,
-                        spec=s,
-                    )
+                probe_biases: tuple[torch.Tensor | None, ...] = (
+                    (None, spill_bias) if sk == 1 else (None,)
                 )
+                for b in probe_biases:
+                    probes.append(
+                        lambda f=fix, bias_arg=b, s=spec: nv_launch.launch_gemm(
+                            f.input_qdata,
+                            f.input_scale,
+                            f.bitstreams,
+                            f.block_scales,
+                            f.scale,
+                            f.row_offsets,
+                            bias_arg,
+                            f.output,
+                            spec=s,
+                        )
+                    )
         return triton_spills(nv_kernels.trellis_gluon_w8a8_kernel, probes)
 
     def runners(rows: int) -> list[Callable[[nv_tuning.NvidiaGemmRegimeConfig], torch.Tensor]]:
@@ -300,6 +308,52 @@ def _nv_gemv_ks(block_size: int, n_per_sm: int | None) -> tuple[int, ...]:
     return (2048, 4096)
 
 
+def _make_multi_gemv_spill_probe(
+    target: AcceleratorTarget, *, use_pdl: bool
+) -> Callable[[int, int, int, int, int], int]:
+    """Build a memoized multi-projection GEMV offline spill probe matching CI zero-spill checks."""
+    cap = target.cuda_capability
+    assert cap is not None
+    gpu_target = GPUTarget("cuda", cap[0] * 10 + cap[1], 32)
+    captured: set[tuple[int, int, int, int, int]] = set()
+    memo: dict[tuple[int, int, int, int, int], int] = {}
+
+    def _probe(bs: int, rows: int, num_warps: int, rows_per_warp: int, warps_k: int) -> int:
+        key = (bs, rows, num_warps, rows_per_warp, warps_k)
+        capturing = is_capturing()
+        if capturing:
+            if key in captured:
+                return 0
+            captured.add(key)
+        elif key in memo:
+            return memo[key]
+
+        multi_spec = nv_launch.NvidiaGemvLaunch(
+            block_m=rows,
+            block_k=128,
+            num_warps=num_warps,
+            rows_per_warp=rows_per_warp,
+            split_k=1,
+            warps_k=warps_k,
+            maxnreg=None,
+            use_pdl=use_pdl,
+        )
+        compiled = nv_launch.compile_gemv_multi(
+            gpu_target,
+            torch.bfloat16,
+            torch.float32,
+            spec=multi_spec,
+            num_projs=4,
+            block_size=bs,
+        )
+        worst = 0 if compiled is None else compiled_spills(compiled)
+        if not capturing:
+            memo[key] = worst
+        return worst
+
+    return _probe
+
+
 def _prepare_nv_gemv(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int, int | None], nv_tuning.NvidiaGemvConfig]:
@@ -307,6 +361,7 @@ def _prepare_nv_gemv(
     if prod is None:
         raise ValueError(f"Unsupported NVIDIA target {target}")
     num_sms = max(1, device_sm_count(dev))
+    multi_spills = _make_multi_gemv_spill_probe(target, use_pdl=prod.use_pdl)
 
     @cache
     def make_be(cfg: nv_tuning.NvidiaGemvConfig) -> nv_backend.NvidiaBackend:
@@ -363,7 +418,8 @@ def _prepare_nv_gemv(
             )
             for probe_bias, spec in probe_cases
         ]
-        return triton_spills(nv_kernels.trellis_dp4a_w8a8_gemv_kernel, probes)
+        single_spills = triton_spills(nv_kernels.trellis_dp4a_w8a8_gemv_kernel, probes)
+        return max(single_spills, multi_spills(bs, rows, num_warps, cfg.rows_per_warp, cfg.warps_k))
 
     def runners(
         shape: tuple[int, int, int | None],

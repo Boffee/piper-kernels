@@ -1274,7 +1274,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
                         continue
                     _assert_gemm_contract(sched, rows, out_features, block_size)
                     assert sched is not None
-                    exp_mr = 128 if (cc in (89, 120, 121) and block_size == 256) else None
+                    exp_mr = 128 if (cc in (120, 121) and block_size == 256) else None
                     assert sched.maxnreg == exp_mr
 
         for rows, out_f, in_f, bs, stream_bytes in (
@@ -1658,6 +1658,20 @@ def test_trellis_w8a8_compiles_without_spills_secondary_targets(target: GPUTarge
         bias_dtype=torch.bfloat16,
         num_sms=64,
     )
+
+
+def test_trellis_sm89_gemm_compiles_without_spills() -> None:
+    kernels = _compile_and_assert_zero_spills(
+        GPUTarget("cuda", 89, 32),
+        rows=17,
+        out_features=64,
+        input_features=256,
+        block_size=256,
+        input_dtype=torch.bfloat16,
+        bias_dtype=torch.bfloat16,
+        num_sms=58,
+    )
+    assert "gemm" in kernels
 
 
 @pytest.mark.parametrize("target", [*_PRIMARY_ISA_TARGETS, *_SECONDARY_ISA_TARGETS])
@@ -2087,8 +2101,8 @@ def test_trellis_gluon_w8a8_excludes_ineligible_configs(
             id="sm86-m64-bs256-splitk-canary",
         ),
         pytest.param(
-            (89, 128, 14336, 4096, 128, torch.bfloat16, None, False),
-            id="sm89-m128-bs128-unsplit-canary",
+            (89, 128, 14336, 4096, 128, torch.bfloat16, None, True),
+            id="sm89-m128-bs128-splitk-canary",
         ),
         pytest.param(
             (121, 64, 5120, 14336, 256, torch.bfloat16, torch.bfloat16, True),
