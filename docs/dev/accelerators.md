@@ -141,7 +141,10 @@ control plane, per-accelerator compute & tuning**:
 - **Offline autotuning (`scripts/autotune/`, Model C two-phase stages):** Register stages with
   `register_stage(StageDefinition(...))` separating pure-CPU search definitions (`shapes`,
   declarative `space` of `CandidateFamily` / `FixedCandidate` / `Refine` / `Guard` entries,
-  `prod_cfg`, `rules_field`) from the lazy GPU `prepare(dev, target) -> StageHarness` harness.
+  `prod_cfg`, and either `rules_field`/`build_rules`/`candidate_rule` for `.rules` tables or
+  `patch_field`/`build_patch`/`candidate_patch` + `compress_crossover_threshold` for scalar
+  knobs and regime-crossover cutoffs) from the lazy GPU `prepare(dev, target) -> StageHarness`
+  harness. Targets resolve directly to their exact canonical key in `ARCH_TUNINGS`.
   Physical/ABI legality is filtered automatically via `validate_tuning` (catching `ValueError`
   only); heuristic filters use `when` / `where` `Guard(reason, predicate)` rationales. Multi-stage
   or vendor-divergent (`Nvidia*Config` / `Amd*Config`) ops mirror `src/` as
@@ -149,9 +152,9 @@ control plane, per-accelerator compute & tuning**:
   `__init__.py` with strict `amd.py`/`nvidia.py` vendor isolation), while single-stage ops with
   shared vendor-neutral `*Config` classes use a single flat `scripts/autotune/<op>.py` (enforced
   deterministically by `test_autotune_engine.py` and `test_architecture.py`). CPU
-  CI exhaustively validates every stage's search space, active families, and writable-stage
-  production coverage against `validate_tuning(...)` across every GPU in `ARCH_TUNINGS`
-  (`test_autotune_engine.py`) and enforces plugin & import hygiene — docstring-only `__init__.py`,
+  CI exhaustively validates every stage's search space, active families, lossless round-tripping,
+  and 100% writable stage coverage against `validate_tuning(...)` across every GPU in
+  `ARCH_TUNINGS` (`test_autotune_engine.py`) and enforces plugin & import hygiene — docstring-only `__init__.py`,
   zero inline imports or `TYPE_CHECKING`, no `*_kernel` re-exports, no `scripts.*` imports from
   operator tests, and no direct `do_bench`/file writes
   (`test_autotune_plugins_follow_model_c_hygiene`, `test_operator_tests_do_not_import_scripts`). Run `python -m scripts.autotune --list` to

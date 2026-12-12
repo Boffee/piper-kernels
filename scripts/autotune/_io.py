@@ -75,6 +75,8 @@ def to_json_data(
         return value
     if isinstance(value, (tuple, list)):
         return [to_json_data(elem, tag_types=tag_types) for elem in value]
+    if isinstance(value, Mapping):
+        return {str(k): to_json_data(v, tag_types=tag_types) for k, v in value.items()}
     if is_dataclass(value) and not isinstance(value, type):
         cls_to_tag = {cls: tag for tag, cls in tag_types.items()}
         out: dict[str, object] = {}
@@ -142,32 +144,38 @@ def _patch_arch_entry(
     *,
     arch: str,
     stage_key: str,
-    rules_data: list[object],
+    patch: object,
+    tag_types: Mapping[str, type[Any]],
     provenance: Mapping[str, Any] | None,
+    provenance_key: str | None,
     location: Path,
 ) -> None:
-    stage_obj = entry.setdefault(stage_key, {})
-    if not isinstance(stage_obj, dict):
-        raise ValueError(f"Expected object at {arch}.{stage_key} in {location}")
-    stage_obj["rules"] = rules_data
+    if isinstance(patch, Mapping):
+        stage_obj = entry.setdefault(stage_key, {})
+        if not isinstance(stage_obj, dict):
+            raise ValueError(f"Expected object at {arch}.{stage_key} in {location}")
+        for key, val in patch.items():
+            stage_obj[str(key)] = to_json_data(val, tag_types=tag_types)
+    else:
+        entry[stage_key] = to_json_data(patch, tag_types=tag_types)
     if provenance is not None:
         prov_obj = entry.setdefault("provenance", {})
         if not isinstance(prov_obj, dict):
             raise ValueError(f"Expected object at {arch}.provenance in {location}")
-        prov_obj[stage_key] = dict(provenance)
+        prov_obj[provenance_key or stage_key] = dict(provenance)
 
 
-def write_tuning_stage(
+def write_tuning_patch(
     source: Path,
     arch: str,
     stage_key: str,
-    rules: Sequence[object],
+    patch: object,
     *,
     tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
     provenance: Mapping[str, Any] | None = None,
+    provenance_key: str | None = None,
 ) -> bool:
-    """Update ``stage_key.rules`` and provenance in ``tuning.json`` or ``tuning/<arch>.json``."""
-    rules_data = [to_json_data(r, tag_types=tag_types) for r in rules]
+    """Patch ``stage_key`` (sub-field mapping, scalar, or dataclass) and provenance in JSON."""
     if source.is_dir():
         target_file = source / f"{arch}.json"
         original = target_file.read_text(encoding="utf-8") if target_file.is_file() else ""
@@ -176,8 +184,10 @@ def write_tuning_stage(
             entry,
             arch=arch,
             stage_key=stage_key,
-            rules_data=rules_data,
+            patch=patch,
+            tag_types=tag_types,
             provenance=provenance,
+            provenance_key=provenance_key,
             location=target_file,
         )
         updated = format_tuning_json(entry)
@@ -194,8 +204,10 @@ def write_tuning_stage(
         root[arch],
         arch=arch,
         stage_key=stage_key,
-        rules_data=rules_data,
+        patch=patch,
+        tag_types=tag_types,
         provenance=provenance,
+        provenance_key=provenance_key,
         location=source,
     )
     updated = format_tuning_json(root)
@@ -203,6 +215,26 @@ def write_tuning_stage(
         return False
     source.write_text(updated, encoding="utf-8")
     return True
+
+
+def write_tuning_stage(
+    source: Path,
+    arch: str,
+    stage_key: str,
+    rules: Sequence[object],
+    *,
+    tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
+    provenance: Mapping[str, Any] | None = None,
+) -> bool:
+    """Update ``stage_key.rules`` and provenance in ``tuning.json`` or ``tuning/<arch>.json``."""
+    return write_tuning_patch(
+        source,
+        arch,
+        stage_key,
+        {"rules": list(rules)},
+        tag_types=tag_types,
+        provenance=provenance,
+    )
 
 
 def format_dataclass_literal(value: object) -> str:
@@ -250,10 +282,11 @@ def report_to_dict(
     *,
     stage_id: str,
     rules: Sequence[object] | None = None,
+    patch: object = MISSING,
     tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
 ) -> dict[str, Any]:
     """Serialize one stage report into a JSON-friendly provenance dictionary."""
-    return {
+    out: dict[str, Any] = {
         "stage_id": stage_id,
         "name": report.name,
         "timing_s": {
@@ -278,6 +311,9 @@ def report_to_dict(
         ],
         "rules": None if rules is None else [to_json_data(r, tag_types=tag_types) for r in rules],
     }
+    if patch is not MISSING:
+        out["patch"] = to_json_data(patch, tag_types=tag_types)
+    return out
 
 
 def write_json_run(
@@ -315,5 +351,6 @@ __all__ = [
     "report_to_dict",
     "to_json_data",
     "write_json_run",
+    "write_tuning_patch",
     "write_tuning_stage",
 ]

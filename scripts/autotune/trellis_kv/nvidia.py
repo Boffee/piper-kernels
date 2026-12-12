@@ -29,6 +29,8 @@ from ..engine import (
     Refine,
     StageDefinition,
     StageHarness,
+    StageReport,
+    collapse_runs,
     register_stage,
     triton_spills,
 )
@@ -38,9 +40,9 @@ from ._harness import (
     TAIL_SHAPES,
     build_dm_rules,
     build_reduce_rules,
+    build_sparse_union_rules,
     build_sparse_union_space,
     make_frozen_spill_probe,
-    make_sparse_union_validator,
     match_sparse_union_prod,
     prepare_frozen_stage,
     prepare_reduce_stage,
@@ -248,7 +250,7 @@ REDUCE = register_stage(
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA sparse block union (report-only)
+# NVIDIA sparse block union (writable -> sparse_union.rules)
 # ---------------------------------------------------------------------------
 
 
@@ -277,9 +279,9 @@ SPARSE_UNION = register_stage(
     StageDefinition(
         stage_id="trellis_kv.sparse_union",
         backends=("cuda",),
-        description="Tune NVIDIA per-query and shared sparse_union across gqa=4/8/16.",
+        description="Tune NVIDIA per-query and shared sparse_union.rules across gqa=4/8/16.",
         tuning=nv_tuning,
-        rules_field=None,
+        rules_field="sparse_union",
         shapes=SPARSE_UNION_SHAPES,
         space=build_sparse_union_space(
             vendor="NVIDIA",
@@ -289,20 +291,44 @@ SPARSE_UNION = register_stage(
             bitonic_pad_label="4096 SM80 / 8192 other",
         ),
         prod_cfg=match_sparse_union_prod,
-        validate_candidate=make_sparse_union_validator(
-            vendor="NVIDIA",
-            max_warps=16,
-            allowed_bms=(64, 128),
-            max_hash_ucap=_HASH_UCAP,
-        ),
+        build_rules=build_sparse_union_rules,
+        candidate_rule=lambda s, c: nv_tuning.SparseUnionRule(per_query=s[0], cfg=c),
         prepare=_prepare_sparse_union,
     )
 )
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA Viterbi KV encoder (report-only across SMEM, 1-pair small/med, & 4-pair tiers)
+# NVIDIA Viterbi KV encoder (writable -> encoder.rules)
 # ---------------------------------------------------------------------------
+
+
+def build_encoder_rules(
+    report: StageReport[tuple[str, int, int], nv_tuning.NvidiaEncoderConfig],
+) -> tuple[nv_tuning.NvidiaEncoderRule, ...]:
+    """Compress NVIDIA Viterbi encoder tier winners into minimal ``NvidiaEncoderRule`` rows."""
+    by_shape = {r.shape: r.winner for r in report.results}
+    rules: list[nv_tuning.NvidiaEncoderRule] = []
+    for bpw in (2, 3, 4, 5, 6):
+        for d in (128, 256):
+            smem_cfg = by_shape.get(("smem", bpw, d))
+            if smem_cfg is not None:
+                rules.append(
+                    nv_tuning.NvidiaEncoderRule(bpw=bpw, d=d, max_pps=smem_cfg.ctas, cfg=smem_cfg)
+                )
+        entries: list[tuple[int | None, nv_tuning.NvidiaEncoderConfig]] = []
+        small_cfg = by_shape.get(("small_1pair", bpw, 128))
+        if small_cfg is not None:
+            entries.append((4 if bpw == 2 else 8, small_cfg))
+        med_cfg = by_shape.get(("medium_1pair", bpw, 128))
+        if med_cfg is not None:
+            entries.append((24 if bpw == 3 else 50, med_cfg))
+        tp_cfg = by_shape.get(("throughput", bpw, 128))
+        if tp_cfg is not None:
+            entries.append((None, tp_cfg))
+        for max_pps, cfg in collapse_runs(entries):
+            rules.append(nv_tuning.NvidiaEncoderRule(bpw=bpw, max_pps=max_pps, cfg=cfg))
+    return tuple(rules)
 
 
 def _encoder_prod_cfg(
@@ -435,9 +461,9 @@ ENCODER = register_stage(
     StageDefinition(
         stage_id="trellis_kv.encoder",
         backends=("cuda",),
-        description="Tune NVIDIA Viterbi encoder SMEM, 1-pair small/med, and 4-pair tiers.",
+        description="Tune NVIDIA Viterbi encoder.rules across SMEM, 1-pair, and 4-pair tiers.",
         tuning=nv_tuning,
-        rules_field=None,
+        rules_field="encoder",
         shapes=_ENCODER_SHAPES,
         space=(
             CandidateFamily(
@@ -505,6 +531,7 @@ ENCODER = register_stage(
             c.dbuf,
         ),
         prod_cfg=_encoder_prod_cfg,
+        build_rules=build_encoder_rules,
         validate_candidate=_validate_encoder_cand,
         prepare=_prepare_encoder,
     )
@@ -516,4 +543,5 @@ __all__ = [
     "REDUCE",
     "SPARSE_UNION",
     "TAIL",
+    "build_encoder_rules",
 ]

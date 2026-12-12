@@ -32,9 +32,9 @@ from ._harness import (
     TAIL_SHAPES,
     build_dm_rules,
     build_reduce_rules,
+    build_sparse_union_rules,
     build_sparse_union_space,
     make_frozen_spill_probe,
-    make_sparse_union_validator,
     match_sparse_union_prod,
     prepare_frozen_stage,
     prepare_reduce_stage,
@@ -205,7 +205,7 @@ REDUCE = register_stage(
 
 
 # ---------------------------------------------------------------------------
-# AMD sparse block union (report-only)
+# AMD sparse block union (writable -> sparse_union.rules)
 # ---------------------------------------------------------------------------
 
 
@@ -234,9 +234,9 @@ SPARSE_UNION = register_stage(
     StageDefinition(
         stage_id="trellis_kv.sparse_union",
         backends=("hip",),
-        description="Tune AMD per-query and shared sparse_union across gqa=4/8/16.",
+        description="Tune AMD per-query and shared sparse_union.rules across gqa=4/8/16.",
         tuning=amd_tuning,
-        rules_field=None,
+        rules_field="sparse_union",
         shapes=SPARSE_UNION_SHAPES,
         space=build_sparse_union_space(
             vendor="AMD",
@@ -246,12 +246,8 @@ SPARSE_UNION = register_stage(
             bitonic_pad_label="8192",
         ),
         prod_cfg=match_sparse_union_prod,
-        validate_candidate=make_sparse_union_validator(
-            vendor="AMD",
-            max_warps=8,
-            allowed_bms=(64, 128, 256),
-            max_hash_ucap=_HASH_UCAP,
-        ),
+        build_rules=build_sparse_union_rules,
+        candidate_rule=lambda s, c: amd_tuning.SparseUnionRule(per_query=s[0], cfg=c),
         prepare=_prepare_sparse_union,
     )
 )

@@ -30,6 +30,7 @@ from scripts.autotune.convrot_int8_conv3d import amd as amd_conv3d_stages
 from scripts.autotune.convrot_int8_conv3d import nvidia as nv_conv3d_stages
 from scripts.autotune.convrot_int8_linear import amd as amd_int8_stages
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_stages
+from scripts.autotune.trellis_kv import amd as amd_stages
 from scripts.autotune.trellis_kv import nvidia as nv_stages
 from scripts.autotune.trellis_linear import amd as amd_linear_stages
 from scripts.autotune.trellis_linear import nvidia as nv_linear_stages
@@ -818,8 +819,10 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
     ]
 
     # Every candidate across every arch in ARCH_TUNINGS must satisfy validate_tuning(),
-    # every active family must produce >=1 candidate, and writable prod configs must be covered.
+    # every active family must produce >=1 candidate, and every registered stage must be writable
+    # with 100% production coverage and lossless round-tripping.
     for defn in all_stages:
+        assert defn.is_writable, f"Registered autotune stage {defn.stage_id!r} must be writable"
         engine.validate_stage_space(defn)
         if defn.tuning is not None:
             feature_pkg = defn.tuning.__name__.rsplit(".", 2)[0]
@@ -827,7 +830,7 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
             allowed_stages = contracts_mod.SHARED_STAGES | getattr(
                 defn.tuning, "VENDOR_STAGES", frozenset()
             )
-            stage_key = defn.rules_field or defn.stage_id.partition(".")[2]
+            stage_key = defn.target_field or defn.stage_name
             assert stage_key in allowed_stages, (
                 f"Autotune stage {defn.stage_id!r} ({stage_key!r}) not in declared stages "
                 f"{sorted(allowed_stages)} for {defn.tuning.__name__}"
@@ -865,11 +868,11 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
     partial_frozen = engine.replace(cuda_stages[0], shapes=((128, 16),))
     assert "28 coarse / 84 total candidates" in engine.describe_stage_space(partial_frozen, sm120)
 
-    # Every .rules table across all modern tuning.json files has an autotune stage (0 manual-only).
+    # Every .rules table across all modern tuning.json files is writable (0 manual/report-only).
     coverage = engine.stage_coverage_summary()
     assert coverage
-    assert all(status != "manual-only" for _, _, status in coverage), (
-        f"Uncovered tuning.json rules stages: {coverage}"
+    assert all(status == "writable" for _, _, status in coverage), (
+        f"Non-writable tuning.json stages: {coverage}"
     )
     linear_cov = [row for row in coverage if "convrot/trellis" in row[0]]
     assert linear_cov == [
@@ -1247,11 +1250,10 @@ def _assert_stage_roundtrip[ShapeT, CfgT](
     defn: engine.StageDefinition[ShapeT, CfgT],
     target: AcceleratorTarget,
     winner_for_shape: Callable[[Any, ShapeT], CfgT] | None = None,
-) -> tuple[Any, tuple[Any, ...]]:
+) -> tuple[Any, Any]:
     assert defn.tuning is not None
-    assert defn.rules_field is not None
+    assert defn.target_field is not None
     assert defn.prod_cfg is not None
-    assert defn.build_rules is not None
     arch_name = engine.resolve_tuning_arch(defn.tuning, target)
     base = defn.tuning.ARCH_TUNINGS[arch_name]
     pick = defn.prod_cfg if winner_for_shape is None else winner_for_shape
@@ -1267,14 +1269,15 @@ def _assert_stage_roundtrip[ShapeT, CfgT](
         )
         for shape in defn.resolve_shapes(target)
     )
-    rules = defn.build_rules(engine.StageReport(defn.stage_id, results, 0.0, 0.0, 0.0))
-    engine.validate_stage_rules(defn, target, rules)
-    stage_obj = getattr(base, defn.rules_field)
-    rebuilt = engine.replace(base, **{defn.rules_field: engine.replace(stage_obj, rules=rules)})
+    report = engine.StageReport(defn.stage_id, results, 0.0, 0.0, 0.0)
+    patch = engine.build_stage_patch(defn, report)
+    engine.validate_stage_patch(defn, target, patch)
+    rebuilt = engine.apply_stage_patch(base, defn.target_field, patch)
     for res in results:
         matched = defn.prod_cfg(rebuilt, res.shape)
         assert matched == res.winner, (arch_name, res.shape, matched, res.winner)
-    return rebuilt, rules
+    payload = patch["rules"] if defn.rules_field is not None and isinstance(patch, dict) else patch
+    return rebuilt, payload
 
 
 def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing() -> None:
@@ -1718,3 +1721,186 @@ def test_composable_series_and_candidate_rule_primitives() -> None:
     )
     with pytest.raises(ValueError, match="round-trip mismatch"):
         engine.validate_stage_space(lossy_prep)
+
+
+def test_writable_trellis_kv_sparse_union_and_encoder_roundtrip() -> None:
+    """Verify writable trellis_kv sparse_union/encoder builders and direct arch resolution."""
+    assert (
+        engine.resolve_tuning_arch(nv_stages.nv_tuning, AcceleratorTarget("cuda", "sm121"))
+        == "sm121"
+    )
+    with pytest.raises(KeyError, match="Unsupported tuning target"):
+        engine.resolve_tuning_arch(nv_stages.nv_tuning, AcceleratorTarget("cuda", "sm90"))
+
+    for arch in ("gfx1200", "gfx1201"):
+        _assert_stage_roundtrip(amd_stages.SPARSE_UNION, AcceleratorTarget("hip", arch))
+    for arch in ("sm80", "sm89", "sm120"):
+        _assert_stage_roundtrip(nv_stages.SPARSE_UNION, AcceleratorTarget("cuda", arch))
+    for arch in ("sm80", "sm89", "sm120", "sm121"):
+        _assert_stage_roundtrip(nv_stages.ENCODER, AcceleratorTarget("cuda", arch))
+
+
+def test_scalar_and_regime_crossover_patch_stages_end_to_end(tmp_path: Path) -> None:
+    """Verify crossover threshold compression and writable scalar/sub-field patch stages."""
+
+    def _mk_results(
+        pairs: tuple[tuple[int, bool], ...],
+    ) -> tuple[engine.ShapeResult[int, bool], ...]:
+        return tuple(engine.ShapeResult(pt, flag, 1.0, 0, flag, 1.0, 2) for pt, flag in pairs)
+
+    assert engine.compress_crossover_threshold(_mk_results(()), key=int) == 0
+    assert (
+        engine.compress_crossover_threshold(
+            _mk_results(((1, True), (4, True), (16, False), (64, False))), key=int
+        )
+        == 4
+    )
+    assert (
+        engine.compress_crossover_threshold(
+            _mk_results(((1, True), (4, False), (16, True), (64, False))), key=int
+        )
+        == 16
+    )
+    assert (
+        engine.compress_crossover_threshold(
+            _mk_results(((1, False), (4, True), (16, True))), key=int
+        )
+        == 0
+    )
+    assert (
+        engine.compress_crossover_threshold(
+            _mk_results(((1, True), (4, True), (16, True))), key=int
+        )
+        == 16
+    )
+
+    # 1. Sub-dataclass regime-crossover stage patching prepare.pdl_max_tokens while keeping rules.
+    pdl_tokens_stage = engine.StageDefinition(
+        stage_id="qkv_prepare.prepare_pdl",
+        backends=("cuda",),
+        description="Tune prepare.pdl_max_tokens crossover",
+        tuning=qkv_prepare_stages.nv_tuning,
+        patch_field="prepare",
+        shapes=(16, 32, 64, 128, 256),
+        space=(
+            engine.FixedCandidate(False, reason="PDL disabled"),
+            engine.FixedCandidate(
+                True,
+                reason="PDL enabled",
+                when=engine.Guard("requires PDL support", lambda t, _s: t.supports_pdl),
+            ),
+        ),
+        prod_cfg=lambda arch, tok: tok <= arch.prepare.pdl_max_tokens,
+        build_patch=lambda rep: {
+            "pdl_max_tokens": engine.compress_crossover_threshold(rep.results, key=int)
+        },
+        candidate_patch=lambda tok, on: {"pdl_max_tokens": tok if on else 0},
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
+    )
+    engine.validate_stage_space(pdl_tokens_stage)
+    assert "-> prepare" in engine.describe_stage_space(
+        pdl_tokens_stage, AcceleratorTarget("cuda", "sm120")
+    )
+
+    qkv_dest = tmp_path / "qkv_tuning.json"
+    shutil.copy(qkv_prepare_stages.nv_tuning.TUNING_DATA_PATH, qkv_dest)
+    before_rules = qkv_prepare_stages.nv_tuning.ARCH_TUNINGS["sm120"].prepare.rules
+    _, changed = engine.write_stage_patch(
+        pdl_tokens_stage,
+        AcceleratorTarget("cuda", "sm120"),
+        {"pdl_max_tokens": 128},
+        provenance={"source": "autotuned", "gpu": "RTX 5090"},
+        dest_override=qkv_dest,
+    )
+    assert changed
+    written_qkv = json.loads(qkv_dest.read_text(encoding="utf-8"))
+    assert written_qkv["sm120"]["prepare"]["pdl_max_tokens"] == 128
+    assert written_qkv["sm120"]["provenance"]["prepare_pdl"]["gpu"] == "RTX 5090"
+    reloaded_qkv = engine.load_arch_tunings(qkv_dest, qkv_prepare_stages.nv_tuning.NvidiaArchTuning)
+    assert reloaded_qkv["sm120"].prepare.pdl_max_tokens == 128
+    assert reloaded_qkv["sm120"].prepare.rules == before_rules
+    _, changed_again = engine.write_stage_patch(
+        pdl_tokens_stage,
+        AcceleratorTarget("cuda", "sm120"),
+        {"pdl_max_tokens": 128},
+        provenance={"source": "autotuned", "gpu": "RTX 5090"},
+        dest_override=qkv_dest,
+    )
+    assert not changed_again
+
+    # 2. Top-level scalar stage patching pdl_epilogue directly (validate_tuning filters SM8x True).
+    pdl_epilogue_stage = engine.StageDefinition(
+        stage_id="trellis_kv.pdl_epilogue",
+        backends=("cuda",),
+        description="Tune top-level pdl_epilogue flag",
+        tuning=nv_stages.nv_tuning,
+        patch_field="pdl_epilogue",
+        shapes=("all",),
+        space=(
+            engine.FixedCandidate(False, reason="PDL epilogue off"),
+            engine.FixedCandidate(
+                True,
+                reason="PDL epilogue on",
+                when=engine.Guard("requires PDL support", lambda t, _s: t.supports_pdl),
+            ),
+        ),
+        prod_cfg=lambda arch, _s: arch.pdl_epilogue,
+        build_patch=lambda rep: rep.results[0].winner,
+        candidate_patch=lambda _s, val: val,
+        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
+    )
+    engine.validate_stage_space(pdl_epilogue_stage)
+    nv_dest = tmp_path / "nv_tuning.json"
+    shutil.copy(_NVIDIA_TUNING_JSON, nv_dest)
+    _, changed_nv = engine.write_stage_patch(
+        pdl_epilogue_stage,
+        AcceleratorTarget("cuda", "sm120"),
+        False,
+        provenance={"source": "autotuned", "gpu": "RTX 5090"},
+        dest_override=nv_dest,
+    )
+    assert changed_nv
+    written_nv = json.loads(nv_dest.read_text(encoding="utf-8"))
+    assert written_nv["sm120"]["pdl_epilogue"] is False
+    assert written_nv["sm120"]["provenance"]["pdl_epilogue"]["gpu"] == "RTX 5090"
+
+    # 3. StageDefinition guards reject conflicting or incomplete patch_field definitions.
+    dummy_space = (engine.FixedCandidate(True, reason="test"),)
+    with pytest.raises(ValueError, match="at most one of rules_field and patch_field"):
+        engine.StageDefinition(
+            stage_id="test.both_fields",
+            backends=("cuda",),
+            description="both fields",
+            shapes=(1,),
+            space=dummy_space,
+            prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
+            tuning=nv_stages.nv_tuning,
+            rules_field="reduce",
+            patch_field="pdl_epilogue",
+            build_rules=lambda _r: (),
+            candidate_rule=lambda _s, c: c,
+        )
+    with pytest.raises(ValueError, match="build_patch"):
+        engine.StageDefinition(
+            stage_id="test.no_build_patch",
+            backends=("cuda",),
+            description="missing build_patch",
+            shapes=(1,),
+            space=dummy_space,
+            prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
+            tuning=nv_stages.nv_tuning,
+            patch_field="pdl_epilogue",
+            candidate_patch=lambda _s, c: c,
+        )
+    with pytest.raises(ValueError, match="writable tuning and patch_field"):
+        engine.StageDefinition(
+            stage_id="test.patch_report_only",
+            backends=("cuda",),
+            description="patch report-only",
+            shapes=(1,),
+            space=dummy_space,
+            prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: ()),
+            tuning=nv_stages.nv_tuning,
+            patch_field=None,
+            candidate_patch=lambda _s, c: c,
+        )
