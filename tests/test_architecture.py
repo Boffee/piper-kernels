@@ -267,7 +267,7 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/linear/convrot/int8/test_generic.py": 6,
     "tests/linear/convrot/int8/test_generic_compile.py": 2,
     "tests/linear/convrot/int8/test_nvidia_compile.py": 3,
-    "tests/linear/convrot/int8/test_ops.py": 3,
+    "tests/linear/convrot/int8/test_ops.py": 2,
     "tests/linear/convrot/int8/test_paired_projection.py": 1,
     "tests/linear/convrot/int8/test_reference.py": 2,
     "tests/linear/convrot/int8/test_residual.py": 3,
@@ -345,7 +345,6 @@ _HOST_FILE_LEVEL_NOQA_ALLOWLIST: frozenset[str] = frozenset(
     {
         "src/piper_kernels/cache/_ops.py",
         "src/piper_kernels/ops/_ffn/_convrot_int8.py",
-        "src/piper_kernels/ops/_linear/convrot/int8/_ops.py",
         "src/piper_kernels/ops/_moe/_ops.py",
         "src/piper_kernels/ops/_moe/reference.py",
     }
@@ -1623,6 +1622,29 @@ def test_four_role_boundary_detectors_catch_violations() -> None:
         )
         == []
     )
+    bad_ops_src = "import triton\n@triton.jit\ndef k(): pass\nwith device_context(dev): pass\n"
+    ops_issues = _four_role_ops_validation_purity_violations(
+        bad_ops_src,
+        role="ops",
+        import_targets={"piper_kernels.ops._linear.convrot.int8._nvidia.backend"},
+    )
+    assert any("triton" in msg for msg in ops_issues)
+    assert any("@jit" in msg for msg in ops_issues)
+    assert any("device_context" in msg for msg in ops_issues)
+    assert any("backend" in msg for msg in ops_issues)
+    assert _four_role_ops_validation_purity_violations(
+        "import torch\n",
+        role="validation",
+        import_targets={"piper_kernels.ops._linear.convrot.int8.ops"},
+    )
+    assert (
+        _four_role_ops_validation_purity_violations(
+            "import torch\n",
+            role="validation",
+            import_targets={"piper_kernels.ops._linear._dispatch.validate_linear_operands"},
+        )
+        == []
+    )
     assert any(
         "missing SHARED_STAGES" in msg
         for msg in _stage_vocabulary_violations(
@@ -2469,7 +2491,20 @@ def test_tuning_and_policy_modules_are_triton_free() -> None:
 
 
 _BANNED_TUNING_MODULES = frozenset(
-    {"kernels", "launch", "dispatch", "driver", "_planning", "triton", "ops", "_ops"}
+    {
+        "kernels",
+        "launch",
+        "dispatch",
+        "driver",
+        "_planning",
+        "triton",
+        "ops",
+        "_ops",
+        "validation",
+        "_validation",
+        "_functional",
+        "functional",
+    }
 )
 _BANNED_TUNING_CONTRACT_SUFFIXES = ("Plan", "Inputs", "Operands", "Backend")
 _TYPE_IGNORE_COMMENT_RE = re.compile(r"#\s*(?:pyright\s*:|type\s*:\s*ignore)")
@@ -2698,7 +2733,24 @@ _BANNED_VENDOR_KERNEL_IMPORTS = frozenset(
     {"tuning", "_tuning", "policy", "_policy", "backend", "launch"}
 )
 _BANNED_SHARED_KERNEL_IMPORTS = frozenset(
-    {"tuning", "_tuning", "policy", "_policy", "backend", "launch", "dispatch", "_ops", "ops"}
+    {
+        "tuning",
+        "_tuning",
+        "policy",
+        "_policy",
+        "backend",
+        "launch",
+        "dispatch",
+        "_ops",
+        "ops",
+        "validation",
+        "_validation",
+        "_functional",
+        "functional",
+    }
+)
+_BANNED_OPS_VALIDATION_MODULES = frozenset(
+    {"kernels", "launch", "backend", "tuning", "_tuning", "policy", "_policy"}
 )
 _BANNED_SHARED_KERNEL_CONTRACT_SUFFIXES = ("Plan", "Inputs", "Operands", "Backend", "Candidate")
 _NOQA_ARG_LIMIT_RE = re.compile(r"\bnoqa\b.*\bPLR091[37]\b")
@@ -3445,18 +3497,68 @@ def _vendor_seam_violations(vdir: Path, vendor: str, shared_jit_kernels: set[str
     return issues
 
 
+def _four_role_ops_validation_purity_violations(
+    source: str,
+    *,
+    role: str,
+    import_targets: AbstractSet[str],
+    filename: str = "<string>",
+) -> list[str]:
+    """Keep 4-role ``ops.py`` / ``validation.py`` Triton-free, ``@jit``-free, and vendor-walled."""
+    tree = _parse_source_ast(source, filename)
+    issues = [
+        f"L{lineno}: forbidden triton import ({mod})"
+        for lineno, mod in _triton_imports_in_source(source, filename)
+    ]
+    if _has_jit_decorator(tree):
+        issues.append("contains @jit/@autotune kernel decorator (move GPU code into kernels/)")
+    issues.extend(
+        f"L{lineno}: references device_context (move launches into dispatch.py or launch.py)"
+        for lineno in _device_context_lines(tree)
+    )
+    banned = (
+        _BANNED_OPS_VALIDATION_MODULES | {"ops", "_ops"}
+        if role == "validation"
+        else _BANNED_OPS_VALIDATION_MODULES
+    )
+    issues.extend(
+        _forbidden_import_target_violations(
+            import_targets,
+            banned_modules=banned,
+            import_label="layer/vendor",
+        )
+    )
+    return issues
+
+
 def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
-    """Check canonical contracts/dispatch layout, retired legacy files, and core ``__all__``."""
+    """Check canonical ops/validation/contracts/dispatch layout, retired files, and ``__all__``."""
     issues: list[str] = []
-    for required in ("contracts.py", "dispatch.py"):
+    for required in ("ops.py", "validation.py", "contracts.py", "dispatch.py"):
         req_path = feature_dir / required
         if not req_path.is_file():
             issues.append(f"missing {required}")
             continue
+        source = _read_text(req_path)
         issues.extend(
             f"{required}: {msg}"
-            for msg in _public_all_exports_violations(_read_text(req_path), filename=str(req_path))
+            for msg in _public_all_exports_violations(source, filename=str(req_path))
         )
+        if required in ("ops.py", "validation.py"):
+            targets = (
+                _resolve_src_import_targets(req_path)
+                if req_path.is_relative_to(_SRC_ROOT)
+                else frozenset()
+            )
+            issues.extend(
+                f"{required}: {msg}"
+                for msg in _four_role_ops_validation_purity_violations(
+                    source,
+                    role=required.removesuffix(".py"),
+                    import_targets=targets,
+                    filename=str(req_path),
+                )
+            )
     shared_tuning_path = feature_dir / "_tuning.py"
     if shared_tuning_path.is_file():
         issues.extend(
@@ -3466,16 +3568,24 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
                 filename=str(shared_tuning_path),
             )
         )
-    for legacy in (
+    legacy_names = (
+        "_ops.py",
+        "_validation.py",
+        "_functional.py",
+        "functional.py",
         "_backend.py",
         "driver.py",
         "policy.py",
         "_policy.py",
         "_schedule.py",
         "_plan.py",
-    ):
+    )
+    for legacy in legacy_names:
         if (feature_dir / legacy).exists():
             issues.append(f"legacy {legacy} must be retired in migrated 4-role features")
+    for child in sorted(feature_dir.iterdir()):
+        if child.is_file() and child.name.endswith("_ops.py") and child.name != "_ops.py":
+            issues.append(f"legacy {child.name} must be consolidated into ops.py")
     shared_kernels_entry = (
         feature_dir / "kernels.py"
         if (feature_dir / "kernels.py").is_file()
@@ -3513,7 +3623,7 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
 
 
 def test_four_role_feature_layout() -> None:
-    """Enforce canonical dispatch.py / contracts.py naming (no legacy _backend/driver/policy)."""
+    """Enforce canonical ops/validation/contracts/dispatch layout and retired legacy files."""
     features = _discover_four_role_features()
     assert features, "Expected at least one migrated 4-role feature under src/piper_kernels/"
 
@@ -3524,11 +3634,12 @@ def test_four_role_feature_layout() -> None:
             offenders[feature_rel.as_posix()] = issues
 
     assert not offenders, (
-        "Migrated 4-role features must standardize on contracts.py + dispatch.py with explicit "
-        "public __all__, exact vendor backend.__all__ (BACKEND/<Vendor>*Backend/make_backend), "
+        "Migrated 4-role features must standardize on ops.py + validation.py + contracts.py + "
+        "dispatch.py with explicit public __all__, Triton/@jit/device_context-free ops.py & "
+        "validation.py, exact vendor backend.__all__ (BACKEND/<Vendor>*Backend/make_backend), "
         "make_backend-only top-level backend functions, kernel-only/collision-free vendor "
-        "kernels/__init__.__all__, and no legacy _backend/driver/policy files "
-        f"(see docs/dev/accelerators.md): {offenders}"
+        "kernels/__init__.__all__, and no legacy _ops/_validation/_functional/_backend/driver/"
+        f"policy files (see docs/dev/accelerators.md): {offenders}"
     )
 
 

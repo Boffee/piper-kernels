@@ -20,10 +20,8 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from piper_kernels import _residual
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import linear_projections
-from piper_kernels.ops._linear.convrot.int8 import (
-    _functional,
-)
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
+from piper_kernels.ops._linear.convrot.int8 import ops as int8_ops
 from piper_kernels.ops._linear.convrot.int8 import triton as linear_triton
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend_mod
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -697,7 +695,7 @@ def _assert_validated_linear_calls_selected_implementation(monkeypatch, execute,
         monkeypatch.setattr(int8_dispatch, "_nvidia_backend", implementation)
         mock_cuda_target(monkeypatch, (12, 0))
         with RecordCustomOp():
-            _functional.linear(
+            int8_ops.linear(
                 activation, qdata, scale, torch.float32, 16, bias, activation_fn="swiglu"
             )
     assert len(calls) == 1
@@ -709,7 +707,7 @@ def _assert_validated_linear_calls_selected_implementation(monkeypatch, execute,
     )
     assert call_args[4:] == (16, "swiglu")
     assert call_kwargs == {}
-    actual = _functional._ops.linear._init_fn(*call_args, **call_kwargs)
+    actual = int8_ops.convrot_int8_linear._init_fn(*call_args, **call_kwargs)
     assert actual is expected_output
     execute.assert_called_once_with(
         activation,

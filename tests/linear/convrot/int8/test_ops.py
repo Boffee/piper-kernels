@@ -18,9 +18,8 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.ops import linear_projections
 from piper_kernels.ops._linear.convrot.int8 import (
-    _functional,
-    _ops,
     dispatch,
+    ops,
     reference,
 )
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -205,7 +204,7 @@ def test_linear_storage_entrypoint_rejects_convolution_weights(device):
     with pytest.raises(NotImplementedError, match="2-D"):
         F.linear(torch.empty(1, 3, device=device), weight)
     with pytest.raises(ValueError, match="requires 2-D qdata"):
-        _functional.linear(torch.empty(1, 3, device=device), qdata, scale, torch.float32, 64)
+        ops.linear(torch.empty(1, 3, device=device), qdata, scale, torch.float32, 64)
 
 
 def test_compiled_prepared_linear_resolves_backend_at_execution(monkeypatch):
@@ -214,10 +213,10 @@ def test_compiled_prepared_linear_resolves_backend_at_execution(monkeypatch):
     value, weight, bias = _operands()
 
     def two_projections(x, w_qdata, w_scale, bias):
-        qdata, row_scales = _ops.prepare_input(x, 16)
+        qdata, row_scales = ops.prepare_input(x, 16)
         return (
-            _ops.linear_prepared(qdata, row_scales, w_qdata, w_scale, bias, x.dtype),
-            _ops.linear_prepared(qdata, row_scales, w_qdata[:5], w_scale[:5], None, x.dtype),
+            ops.linear_prepared(qdata, row_scales, w_qdata, w_scale, bias, x.dtype),
+            ops.linear_prepared(qdata, row_scales, w_qdata[:5], w_scale[:5], None, x.dtype),
         )
 
     capture = AotTargetCapture()

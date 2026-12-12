@@ -11,8 +11,8 @@ from piper_kernels._validation import validate_positive_finite_float
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
-from .convrot.int8 import _functional as _convrot_functional  # noqa: F401
-from .convrot.int8 import _ops as convrot_ops
+from .convrot.int8 import ops as convrot_ops
+from .convrot.int8 import validation as convrot_validation
 from .convrot.int8.contracts import Padding
 
 type SpatialPaddingMode = Literal["zeros", "reflect"]
@@ -299,19 +299,12 @@ def conv3d(  # noqa: PLR0913
     has_norm = _validate_pre_conv_options(norm_weight, norm_bias, norm_groups, activation)
 
     if isinstance(weight, ConvRotInt8Tensor):
-        if weight.ndim != 5:
-            raise TypeError("ConvRot INT8 Conv3D requires a 5-D ConvRotInt8Tensor weight")
-        if weight.act_per_tensor_scale is None:
-            raise ValueError("ConvRot INT8 Conv3D requires a static activation scale on the weight")
-        qdata = weight.qdata
-        scale = weight.scale
-        group_size = weight.group_size
-        input_scale = weight.act_per_tensor_scale
-        convrot_ops._validate_inference(
+        qdata, scale, group_size, input_scale = convrot_validation.weight_storage(weight)
+        convrot_validation.validate_inference(
             (weight, input, scale, input_scale, bias, residual, norm_weight, norm_bias)
         )
         stride_list = list(stride_tuple)
-        convrot_ops._validate_common(
+        convrot_validation.validate_common(
             input,
             qdata,
             scale,
@@ -327,8 +320,8 @@ def conv3d(  # noqa: PLR0913
             assert norm_weight is not None
             assert norm_bias is not None
             assert norm_groups is not None
-            convrot_ops._validate_norm(input, norm_weight, norm_bias, norm_groups, norm_eps)
-            return convrot_ops._conv3d_op(
+            convrot_validation.validate_norm(input, norm_weight, norm_bias, norm_groups, norm_eps)
+            return convrot_ops.convrot_int8_conv3d(
                 input,
                 qdata,
                 scale,
@@ -344,7 +337,7 @@ def conv3d(  # noqa: PLR0913
                 norm_groups,
                 norm_eps,
             )
-        return convrot_ops._conv3d_op(
+        return convrot_ops.convrot_int8_conv3d(
             input,
             qdata,
             scale,

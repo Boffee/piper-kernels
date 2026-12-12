@@ -16,8 +16,8 @@ from _oracles import apply_activation, rotate_groups
 
 from piper_kernels.ops._linear.convrot.int8 import (
     _generic,
-    _ops,
     dispatch,
+    ops,
     reference,
 )
 from piper_kernels.ops._linear.convrot.int8._generic import triton as generic_triton
@@ -143,11 +143,11 @@ def test_generic_preparation_custom_op_compiles_without_tuned_backend(monkeypatc
         lambda metadata: launched.append(metadata.get()["name"]),
     )
     value = torch.randn(3, 768, device=device)
-    expected = _ops.prepare_input(value, 256)
+    expected = ops.prepare_input(value, 256)
     assert "rotate_quantize_rows_kernel" not in launched
     assert "rotate_groups_kernel" in launched
     assert "quantize_rows_kernel" in launched
-    actual = torch.compile(_ops.prepare_input, fullgraph=True)(value, 256)
+    actual = torch.compile(ops.prepare_input, fullgraph=True)(value, 256)
     for a, b in zip(actual, expected, strict=True):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
 

@@ -1,25 +1,128 @@
-"""Stable ConvRot INT8 convolution schemas, validation, and runtime dispatch.
-
-Fake implementations share the metadata checks run at the functional boundary,
-and runtime execution dispatches directly to the native Triton kernels on
-supported CUDA/ROCm GPUs.
-"""
+"""Pure-Python metadata, shape, layout, and argument validation for ConvRot INT8 Conv3D."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import cast
+from collections.abc import Callable, Mapping, Sequence
+from typing import NamedTuple, cast
 
 import torch
 
 from piper_kernels._validation import validate_positive_finite_float
+from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8._quantization import (
     validate_activation_scale,
     validate_storage,
 )
 
-from . import dispatch
-from .contracts import Conv3dOperands, Padding, output_shape
+from .contracts import Padding, output_shape
+
+
+class Conv3dArguments(NamedTuple):
+    """Unvalidated arguments captured at the Python/ATen dispatch boundary."""
+
+    input: object
+    weight: object
+    bias: object
+    stride: object
+    padding: object
+    dilation: object
+    groups: object
+    transposed: object
+    output_padding: object
+
+
+def _triple(value: object, name: str, *, minimum: int) -> tuple[int, int, int]:
+    if type(value) is int:
+        values = (value, value, value)
+    elif isinstance(value, (tuple, list)):
+        values = tuple(value)
+        if len(values) == 1:
+            values = values * 3
+    else:
+        raise TypeError(f"ConvRot INT8 Conv3D {name} must be an integer or three integers")
+    if len(values) != 3 or any(type(item) is not int or item < minimum for item in values):
+        raise ValueError(f"ConvRot INT8 Conv3D {name} must contain three integers >= {minimum}")
+    return cast(tuple[int, int, int], values)
+
+
+def _bind(
+    names: Sequence[str], args: tuple[object, ...], kwargs: Mapping[str, object]
+) -> dict[str, object]:
+    if len(args) > len(names):
+        raise TypeError("conv3d() received too many positional arguments")
+    bound = dict(zip(names, args, strict=False))
+    for name, value in kwargs.items():
+        if name not in names:
+            raise TypeError(f"conv3d() got an unexpected keyword argument {name!r}")
+        if name in bound:
+            raise TypeError(f"conv3d() got multiple values for argument {name!r}")
+        bound[name] = value
+    for name in ("input", "weight"):
+        if name not in bound:
+            raise TypeError(f"conv3d() missing required argument {name!r}")
+    return bound
+
+
+def bind_conv3d_arguments(
+    func: Callable[..., torch.Tensor], args: tuple[object, ...], kwargs: Mapping[str, object]
+) -> Conv3dArguments:
+    """Bind Python and ATen forms at the semantic operator boundary."""
+    names = ("input", "weight", "bias", "stride", "padding", "dilation")
+    convolution = func in (torch.ops.aten.convolution.default, torch.ops.aten._convolution.default)
+    if convolution:
+        names += ("transposed", "output_padding", "groups")
+        if func is torch.ops.aten._convolution.default:
+            names += ("benchmark", "deterministic", "cudnn_enabled", "allow_tf32")
+    else:
+        names += ("groups",)
+    bound = _bind(names, args, kwargs)
+    return Conv3dArguments(
+        bound["input"],
+        bound["weight"],
+        bound.get("bias"),
+        bound.get("stride", 1),
+        bound.get("padding", 0),
+        bound.get("dilation", 1),
+        bound.get("groups", 1),
+        bound.get("transposed", False),
+        bound.get("output_padding", 0),
+    )
+
+
+def convolution_parameters(bound: Conv3dArguments) -> tuple[tuple[int, int, int], Padding]:
+    """Validate supported configuration and resolve explicit zero padding."""
+    if bound.transposed:
+        raise NotImplementedError("ConvRot INT8 Conv3D does not support transposed convolution")
+    if _triple(bound.output_padding, "output_padding", minimum=0) != (0, 0, 0):
+        raise NotImplementedError("ConvRot INT8 Conv3D does not support output_padding")
+    if bound.groups != 1:
+        raise NotImplementedError("ConvRot INT8 Conv3D requires groups=1")
+    if _triple(bound.dilation, "dilation", minimum=1) != (1, 1, 1):
+        raise NotImplementedError("ConvRot INT8 Conv3D requires dilation=1")
+    stride = _triple(bound.stride, "stride", minimum=1)
+    padding = bound.padding
+    if isinstance(padding, str):
+        if padding == "valid":
+            padding = 0
+        elif padding == "same":
+            if stride != (1, 1, 1):
+                raise ValueError("ConvRot INT8 Conv3D padding='same' requires stride=1")
+            padding = 1
+        else:
+            raise ValueError(f"unsupported ConvRot INT8 Conv3D padding {padding!r}")
+    time, height, width = _triple(padding, "padding", minimum=0)
+    return stride, (width, width, height, height, time, time)
+
+
+def weight_storage(
+    weight: ConvRotInt8Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor]:
+    """Validate and unpack 5-D static-scale ConvRot INT8 Conv3D weight storage."""
+    if not isinstance(weight, ConvRotInt8Tensor) or weight.ndim != 5:
+        raise TypeError("ConvRot INT8 Conv3D requires a 5-D ConvRotInt8Tensor weight")
+    if weight.act_per_tensor_scale is None:
+        raise ValueError("ConvRot INT8 Conv3D requires a static activation scale on the weight")
+    return weight.qdata, weight.scale, weight.group_size, weight.act_per_tensor_scale
 
 
 def _validate_weight(
@@ -57,7 +160,7 @@ def _validate_config(
         raise ValueError("ConvRot INT8 Conv3D padding must contain six nonnegative integers")
 
 
-def _validate_common(
+def validate_common(
     input: torch.Tensor,  # noqa: A002
     weight_qdata: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -69,6 +172,7 @@ def _validate_common(
     spatial_reflection: bool,
     residual: torch.Tensor | None,
 ) -> tuple[int, int, int, int, int]:
+    """Validate ConvRot INT8 Conv3D operands and return the expected output shape."""
     if input.ndim != 5:
         raise ValueError(f"ConvRot INT8 Conv3D input must be NCTHW, got {tuple(input.shape)}")
     if input.dtype not in (torch.float16, torch.float32):
@@ -115,13 +219,14 @@ def _validate_common(
     return expected_shape
 
 
-def _validate_norm(
+def validate_norm(
     input: torch.Tensor,  # noqa: A002
     norm_weight: torch.Tensor,
     norm_bias: torch.Tensor,
     norm_groups: int,
     norm_epsilon: float,
 ) -> None:
+    """Validate framewise GroupNorm + SiLU parameters for fused ConvRot INT8 Conv3D."""
     channels = input.shape[1]
     if norm_groups <= 0 or channels % norm_groups:
         raise ValueError(
@@ -145,13 +250,14 @@ def _validate_norm(
     )
 
 
-def _validate_optional_norm(
+def validate_optional_norm(
     input: torch.Tensor,  # noqa: A002
     norm_weight: torch.Tensor | None,
     norm_bias: torch.Tensor | None,
     norm_groups: int,
     norm_epsilon: float,
 ) -> bool:
+    """Validate optional framewise GroupNorm arguments and return whether norm is enabled."""
     if norm_weight is None and norm_bias is None and norm_groups == 0:
         return False
     if (
@@ -164,11 +270,11 @@ def _validate_optional_norm(
             "ConvRot INT8 Conv3D framewise GroupNorm requires norm_weight, norm_bias, "
             "and positive norm_groups"
         )
-    _validate_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
+    validate_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
     return True
 
 
-def _validate_inference(tensors: Sequence[torch.Tensor | None]) -> None:
+def validate_inference(tensors: Sequence[torch.Tensor | None]) -> None:
     """Reject autograd at the public boundary, before custom-op redispatch disables it."""
     if torch.is_grad_enabled() and any(
         tensor is not None and tensor.requires_grad for tensor in tensors
@@ -176,90 +282,13 @@ def _validate_inference(tensors: Sequence[torch.Tensor | None]) -> None:
         raise RuntimeError("ConvRot INT8 Conv3D is inference-only and does not support autograd")
 
 
-@torch.library.custom_op(
-    "piper_kernels::convrot_int8_conv3d",
-    mutates_args=(),
-)
-def _conv3d_op(  # noqa: PLR0913, PLR0917
-    input: torch.Tensor,  # noqa: A002
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None,
-    group_size: int,
-    input_scale: torch.Tensor,
-    stride: list[int],
-    padding: list[int],
-    spatial_reflection: bool,
-    residual: torch.Tensor | None,
-    norm_weight: torch.Tensor | None = None,
-    norm_bias: torch.Tensor | None = None,
-    norm_groups: int = 0,
-    norm_epsilon: float = 1e-5,
-) -> torch.Tensor:
-    has_norm = norm_weight is not None or norm_bias is not None or norm_groups != 0
-    if has_norm and (
-        norm_weight is None
-        or norm_bias is None
-        or isinstance(norm_groups, bool)
-        or norm_groups <= 0
-    ):
-        raise ValueError(
-            "ConvRot INT8 Conv3D framewise GroupNorm requires norm_weight, norm_bias, "
-            "and positive norm_groups"
-        )
-    operands = Conv3dOperands(
-        weight_qdata=weight_qdata,
-        weight_scale=weight_scale,
-        bias=bias,
-        input_scale=input_scale,
-        stride=cast(tuple[int, int, int], tuple(stride)),
-        padding=cast(Padding, tuple(padding)),
-        spatial_reflection=spatial_reflection,
-        residual=residual,
-    )
-    if has_norm:
-        assert norm_weight is not None
-        assert norm_bias is not None
-        return dispatch.group_norm_silu_conv3d(
-            input,
-            operands,
-            group_size=group_size,
-            norm_weight=norm_weight,
-            norm_bias=norm_bias,
-            norm_groups=norm_groups,
-            norm_epsilon=norm_epsilon,
-        )
-    return dispatch.conv3d(input, operands, group_size=group_size)
-
-
-@_conv3d_op.register_fake
-def _conv3d_fake(  # noqa: PLR0913, PLR0917
-    input: torch.Tensor,  # noqa: A002
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None,
-    group_size: int,
-    input_scale: torch.Tensor,
-    stride: list[int],
-    padding: list[int],
-    spatial_reflection: bool,
-    residual: torch.Tensor | None,
-    norm_weight: torch.Tensor | None = None,
-    norm_bias: torch.Tensor | None = None,
-    norm_groups: int = 0,
-    norm_epsilon: float = 1e-5,
-) -> torch.Tensor:
-    shape = _validate_common(
-        input,
-        weight_qdata,
-        weight_scale,
-        bias,
-        group_size,
-        input_scale,
-        stride,
-        cast(Padding, tuple(padding)),
-        spatial_reflection,
-        residual,
-    )
-    _validate_optional_norm(input, norm_weight, norm_bias, norm_groups, norm_epsilon)
-    return input.new_empty(shape, dtype=torch.float16)
+__all__ = [
+    "Conv3dArguments",
+    "bind_conv3d_arguments",
+    "convolution_parameters",
+    "validate_common",
+    "validate_inference",
+    "validate_norm",
+    "validate_optional_norm",
+    "weight_storage",
+]

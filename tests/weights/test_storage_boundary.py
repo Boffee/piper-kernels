@@ -287,7 +287,7 @@ def test_stable_cache_key_changes_with_package_source(tmp_path: Path) -> None:
         package,
         ignore=shutil.ignore_patterns("__pycache__"),
     )
-    ops_file = package / "ops" / "_linear" / "convrot" / "int8" / "_ops.py"
+    ops_file = package / "ops" / "_linear" / "convrot" / "int8" / "ops.py"
     script = """
 import pathlib, sys
 sys.path.insert(0, sys.argv[1])
