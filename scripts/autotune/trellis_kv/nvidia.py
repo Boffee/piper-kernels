@@ -553,12 +553,13 @@ _NV_PDL_EPILOGUE_WORKLOADS: tuple[tuple[int, int, int], ...] = (
     (4, 256, 128),
     (8, 128, 128),
 )
+_NV_PDL_PREP_BATCHES: tuple[int, ...] = (1, 2, 4, 8, 16)
 
 
-def _make_nv_pdl_q(dev: torch.device, seq_q: int, seed: int) -> torch.Tensor:
+def _make_nv_pdl_q(dev: torch.device, seq_q: int, seed: int, *, batch: int = 1) -> torch.Tensor:
     gen = torch.Generator(device=dev).manual_seed(seed)
     return torch.randn(
-        (1, seq_q, KV_HEADS * 8, 128), generator=gen, device=dev, dtype=torch.bfloat16
+        (batch, seq_q, KV_HEADS * 8, 128), generator=gen, device=dev, dtype=torch.bfloat16
     )
 
 
@@ -651,7 +652,10 @@ def _prepare_pdl_max_prep_grid_x(
     prod = nv_tuning.resolve_arch_tuning(target)
     assert prod is not None
     pool = make_pool(dev, 128, 64)
-    np_ = torch.tensor([64], dtype=torch.int32, device=dev)
+    np_by_batch = {
+        batch: torch.full((batch,), 64, dtype=torch.int32, device=dev)
+        for batch in _NV_PDL_PREP_BATCHES
+    }
 
     @cache
     def make_be(cap: int) -> nv_backend.NvidiaBackend:
@@ -661,12 +665,16 @@ def _prepare_pdl_max_prep_grid_x(
 
     def runners(_shape: str) -> list[Callable[[int], torch.Tensor]]:
         out: list[Callable[[int], torch.Tensor]] = []
-        for idx, seq_q in enumerate((1, 4, 8, 16)):
-            q = _make_nv_pdl_q(dev, seq_q, 750 + idx)
+        for idx, batch in enumerate(_NV_PDL_PREP_BATCHES):
+            q = _make_nv_pdl_q(dev, 1, 750 + idx, batch=batch)
+            np_ = np_by_batch[batch]
 
-            def _make_runner(q_in: torch.Tensor = q) -> Callable[[int], torch.Tensor]:
+            def _make_runner(
+                q_in: torch.Tensor = q,
+                np_in: torch.Tensor = np_,
+            ) -> Callable[[int], torch.Tensor]:
                 def _run(cap: int) -> torch.Tensor:
-                    return run_attn(q_in, backend=make_be(cap), pool=pool, pages=(None, np_, 64))
+                    return run_attn(q_in, backend=make_be(cap), pool=pool, pages=(None, np_in, 64))
 
                 return _run
 
@@ -679,7 +687,7 @@ def _prepare_pdl_max_prep_grid_x(
         be = make_be(cap)
         return triton_spills(
             trellis_kernels.prep_query_int8_kernel,
-            lambda: run_attn(q_probe, backend=be, pool=pool, pages=(None, np_, 64)),
+            lambda: run_attn(q_probe, backend=be, pool=pool, pages=(None, np_by_batch[1], 64)),
         )
 
     return StageHarness(runners=runners, spills=spills)

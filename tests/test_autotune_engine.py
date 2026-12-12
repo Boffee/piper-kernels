@@ -25,6 +25,7 @@ from triton.compiler import ASTSource
 from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.targets import GFX1201_INT8_ACCUMULATOR_SEED, AcceleratorTarget
+from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 from scripts.autotune import _precompile, engine
 from scripts.autotune.convrot_int8_conv3d import amd as amd_conv3d_stages
 from scripts.autotune.convrot_int8_conv3d import nvidia as nv_conv3d_stages
@@ -2206,3 +2207,230 @@ def test_trellis_kv_vendor_stage_spill_probes_and_guards(
     assert nv_probe_groups == []
     assert pdl_harness.spills("pdl_epilogue", True) == 0
     assert nv_probe_groups == [128, 256]
+
+
+def _make_fake_trellis_pool(
+    _dev: torch.device,
+    d: int,
+    num_pages: int,
+    *,
+    bpw: int = 4,
+    kv_heads: int = nv_stages.KV_HEADS,
+) -> SimpleNamespace:
+    wpb = (bpw * d) // 32
+    bs = torch.zeros((1,), dtype=torch.uint32).expand(num_pages, kv_heads, 64, wpb)
+    sc = torch.zeros((1,), dtype=torch.float32).expand(num_pages, kv_heads, 64)
+    return SimpleNamespace(
+        key_bitstreams=bs,
+        key_scale=sc,
+        value_bitstreams=bs,
+        value_scale=sc,
+    )
+
+
+def _plan_trellis_from_run_attn(
+    q: torch.Tensor,
+    *,
+    backend: Any,
+    pool: Any,
+    pages: tuple[torch.Tensor | None, torch.Tensor | None, int],
+    convrot_group_size: int = 0,
+    num_units: int,
+    is_amd: bool,
+) -> Any:
+    pt, np_, hint = pages
+    assert pt is None
+    assert np_ is not None
+    batch, seq_q, q_heads, head_dim = (int(x) for x in q.shape)
+    assert tuple(np_.shape) == (batch,)
+    num_pool_pages, kv_heads, page_tokens, _ = (int(x) for x in pool.key_bitstreams.shape)
+    is_convrot = convrot_group_size > 0
+    use_fused_convrot = is_convrot and (
+        (convrot_group_size <= head_dim) or (q_heads * head_dim <= 4096)
+    )
+    inp = AttentionInputs(
+        batch=batch,
+        seq_q=seq_q,
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        page_tokens=page_tokens,
+        max_pages=num_pool_pages,
+        max_blocks=0,
+        tail_cap=0,
+        has_frozen=True,
+        has_tail=False,
+        is_sparse=False,
+        sparse_per_query=False,
+        has_sparse_window=False,
+        active_pages_hint=hint,
+        frozen_left=-1,
+        use_fused_convrot=use_fused_convrot,
+        needs_rot_buf=use_fused_convrot,
+    )
+    return backend.plan(inp, num_wgps=num_units) if is_amd else backend.plan(inp, num_sms=num_units)
+
+
+def test_trellis_kv_nvidia_pdl_stages_distinguish_all_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify NVIDIA Trellis KV PDL autotune stages distinguish every active candidate."""
+    cpu = torch.device("cpu")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    nv_plans: list[tuple[int, Any]] = []
+
+    def _capture_nv_run_attn(q: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        plan = _plan_trellis_from_run_attn(
+            q,
+            backend=kwargs["backend"],
+            pool=kwargs["pool"],
+            pages=kwargs["pages"],
+            convrot_group_size=int(kwargs.get("convrot_group_size", 0)),
+            num_units=170,
+            is_amd=False,
+        )
+        nv_plans.append((int(q.shape[0]), plan))
+        return torch.empty((1,), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(nv_stages, "make_pool", _make_fake_trellis_pool)
+    monkeypatch.setattr(nv_stages, "run_attn", _capture_nv_run_attn)
+
+    # 1. pdl_max_prep_grid_x: every runner stays in decode PDL and straddles every cap.
+    prep_cands, _ = engine.expand_coarse_space(
+        nv_stages.PDL_MAX_PREP_GRID_X.space, sm120, "pdl_max_prep_grid_x"
+    )
+    assert len(prep_cands) == 4
+    prep_runners = nv_stages._prepare_pdl_max_prep_grid_x(cpu, sm120).runners("pdl_max_prep_grid_x")
+    assert not callable(prep_runners)
+    prep_sigs: dict[int, tuple[bool, ...]] = {}
+    for cap in prep_cands:
+        nv_plans.clear()
+        for runner in prep_runners:
+            runner(cap)
+        fires: list[bool] = []
+        for batch, plan in nv_plans:
+            assert plan.prep_kwargs.get("PDL_LAUNCH_DEPENDENTS") is True
+            prep_grid_x = batch * plan.h_eff_frozen * plan.m_pad
+            fires.append(prep_grid_x <= int(plan.prep_kwargs["PDL_MAX_GRID_X"]))
+        prep_sigs[cap] = tuple(fires)
+    assert prep_sigs == {
+        64: (True, False, False, False, False),
+        128: (True, True, False, False, False),
+        256: (True, True, True, False, False),
+        512: (True, True, True, True, False),
+    }
+
+    # 2. pdl_max_epilogue_tokens: distinct reduce->quant PDL firing vector per cap.
+    epi_tok_cands, _ = engine.expand_coarse_space(
+        nv_stages.PDL_MAX_EPILOGUE_TOKENS.space, sm120, "pdl_max_epilogue_tokens"
+    )
+    assert len(epi_tok_cands) == 4
+    epi_tok_runners = nv_stages._prepare_pdl_max_epilogue_tokens(cpu, sm120).runners(
+        "pdl_max_epilogue_tokens"
+    )
+    assert not callable(epi_tok_runners)
+    epi_tok_sigs: dict[int, tuple[bool, ...]] = {}
+    for cap in epi_tok_cands:
+        nv_plans.clear()
+        for runner in epi_tok_runners:
+            runner(cap)
+        epi_tok_sigs[cap] = tuple(
+            bool(plan.reduce_kwargs.get("PDL_LAUNCH_DEPENDENTS", False))
+            and (plan.total_rows <= int(plan.reduce_kwargs["PDL_MAX_GRID_X"]))
+            for _, plan in nv_plans
+        )
+    assert len(set(epi_tok_sigs.values())) == len(epi_tok_cands)
+
+    # 3. pdl_epilogue: False vs True differ in reduce/quant PDL kwargs.
+    epi_cands, _ = engine.expand_coarse_space(nv_stages.PDL_EPILOGUE.space, sm120, "pdl_epilogue")
+    assert len(epi_cands) == 2
+    epi_runners = nv_stages._prepare_pdl_epilogue(cpu, sm120).runners("pdl_epilogue")
+    assert not callable(epi_runners)
+    epi_sigs: dict[bool, tuple[tuple[bool, bool, bool], ...]] = {}
+    for on in epi_cands:
+        nv_plans.clear()
+        for runner in epi_runners:
+            runner(on)
+        epi_sigs[on] = tuple(
+            (
+                bool(plan.reduce_kwargs.get("PDL_LAUNCH_DEPENDENTS", False)),
+                bool(plan.quant_groups_kwargs.get("PDL_WAIT", False)),
+                bool(plan.quant_stride64_kwargs.get("PDL_WAIT", False)),
+            )
+            for _, plan in nv_plans
+        )
+    assert len(set(epi_sigs.values())) == 2
+
+
+def test_trellis_kv_amd_vendor_stages_distinguish_all_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AMD Trellis KV quant and encoder autotune stages distinguish all candidates."""
+    cpu = torch.device("cpu")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    amd_plans: list[Any] = []
+
+    def _capture_amd_run_attn(q: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        amd_plans.append(
+            _plan_trellis_from_run_attn(
+                q,
+                backend=kwargs["backend"],
+                pool=kwargs["pool"],
+                pages=kwargs["pages"],
+                convrot_group_size=int(kwargs.get("convrot_group_size", 0)),
+                num_units=32,
+                is_amd=True,
+            )
+        )
+        return torch.empty((1,), dtype=torch.int8)
+
+    monkeypatch.setattr(amd_stages, "make_pool", _make_fake_trellis_pool)
+    monkeypatch.setattr(amd_stages, "run_attn", _capture_amd_run_attn)
+
+    quant_cands, _ = engine.expand_coarse_space(amd_stages.QUANT.space, gfx1201, "quant")
+    assert len(quant_cands) == 6
+    quant_runners = amd_stages._prepare_amd_quant(cpu, gfx1201).runners("quant")
+    assert not callable(quant_runners)
+    quant_sigs: dict[Any, tuple[bool, ...]] = {}
+    for cfg in quant_cands:
+        amd_plans.clear()
+        for runner in quant_runners:
+            runner(cfg)
+        quant_sigs[cfg] = tuple(bool(plan.use_last_cta_quant) for plan in amd_plans)
+    assert len(set(quant_sigs.values())) == len(quant_cands)
+
+    for arch_name, num_wgps in (("gfx1200", 28), ("gfx1201", 32)):
+        target = AcceleratorTarget("hip", arch_name)
+        enc_plans: list[tuple[int, int]] = []
+
+        def _capture_amd_freeze(
+            key: torch.Tensor,
+            *_args: Any,
+            key_bpw: int,
+            value_bpw: int,
+            backend: Any,
+            _wgps: int = num_wgps,
+            _out: list[tuple[int, int]] = enc_plans,
+            **_kwargs: Any,
+        ) -> None:
+            enc_plan = backend.plan_encoder_for_wgps(
+                bpw=key_bpw,
+                head_dim=int(key.shape[-1]),
+                total_tokens=int(key.shape[0] * key.shape[1] * key.shape[2]),
+                fuse_kv=(key_bpw == value_bpw),
+                num_wgps=_wgps,
+            )
+            _out.append((int(enc_plan.rht_num_warps), int(enc_plan.grid_ctas)))
+
+        monkeypatch.setattr(amd_stages, "freeze_trellis_kv_pages_dispatch", _capture_amd_freeze)
+        enc_cands, _ = engine.expand_coarse_space(amd_stages.ENCODER.space, target, "encoder")
+        assert len(enc_cands) == 21
+        enc_runners = amd_stages._prepare_amd_encoder(cpu, target).runners("encoder")
+        assert not callable(enc_runners)
+        enc_sigs: dict[Any, tuple[tuple[int, int], ...]] = {}
+        for cfg in enc_cands:
+            enc_plans.clear()
+            for runner in enc_runners:
+                runner(cfg)
+            enc_sigs[cfg] = tuple(enc_plans)
+        assert len(set(enc_sigs.values())) == len(enc_cands)

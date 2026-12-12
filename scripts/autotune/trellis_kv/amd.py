@@ -269,7 +269,10 @@ _AMD_ENCODER_WORKLOADS: tuple[tuple[int, int, int], ...] = (
     (1, 128, 4),
     (4, 256, 4),
     (16, 128, 2),
+    (16, 128, 3),
     (16, 128, 6),
+    (16, 256, 3),
+    (16, 256, 5),
     (64, 128, 4),
 )
 _AMD_ENCODER_SPILL_PROBES: tuple[tuple[int, int], ...] = ((128, 2), (128, 4), (256, 6))
@@ -347,9 +350,15 @@ ENCODER = register_stage(
                 amd_tuning.AmdEncoderTuning,
                 axes={
                     "rht_num_warps": (2, 4, 8),
-                    "l2_budget_mb": (16, 32, 64),
+                    "l2_budget_mb": (16, 24, 32),
                     "wgp_max_threads": (512, 768, 1024),
                 },
+                where=(
+                    Guard(
+                        "28-32 WGP scratch exceeds 24 MiB only when wgp_max_threads >= 1024",
+                        lambda _t, _s, c: c.l2_budget_mb <= 24 or c.wgp_max_threads >= 1024,
+                    ),
+                ),
             ),
         ),
         spill_key=lambda _s, _c: True,
