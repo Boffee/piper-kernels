@@ -75,11 +75,24 @@ class NvidiaGemvTuning:
 
 
 @dataclass(frozen=True, slots=True)
+class NvidiaMultiGemmTuning:
+    """Static tile knobs for NVIDIA 2..4-projection INT8 small-batch multi-GEMM (M = 3..16)."""
+
+    block_m: int
+    block_n: int
+    block_k: int
+    num_warps: int
+    num_stages: int
+    explicit_bias_fma: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class NvidiaArchTuning:
     """Complete per-GPU NVIDIA tuning table for ConvRot INT8 linear."""
 
     gemm: NvidiaGemmTuning
     gemv: NvidiaGemvTuning
+    multi_gemm: NvidiaMultiGemmTuning
 
 
 BASELINE_GEMM_CONFIG = NvidiaGemmConfig(
@@ -162,6 +175,18 @@ def validate_gemm_config(cfg: NvidiaGemmConfig, *, arch: str | None = None) -> N
     _validate_triton_gemm_config(cfg)
 
 
+def _validate_multi_gemm(mg: NvidiaMultiGemmTuning, *, label: str) -> None:
+    if (
+        mg.block_m not in (16, 32)
+        or mg.block_n not in GEMM_BLOCK_N_VALUES
+        or mg.block_k not in GEMM_BLOCK_K_VALUES
+        or mg.num_warps not in GEMM_NUM_WARPS_VALUES
+        or mg.num_stages not in GEMM_NUM_STAGES_VALUES
+        or not isinstance(mg.explicit_bias_fma, bool)
+    ):
+        raise ValueError(f"{label}: invalid NvidiaMultiGemmTuning {mg}")
+
+
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and completeness invariants for an NVIDIA INT8 linear table."""
     label = arch or "nvidia"
@@ -170,9 +195,10 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
         not 0 <= gv.max_rows <= 4
         or gv.min_out_features <= 0
         or gv.min_weight_bytes < 0
-        or (arch is not None and arch not in ("sm80", "sm86", "sm89") and gv.max_rows > 0)
+        or (arch is not None and AcceleratorTarget("cuda", arch).supports_tma and gv.max_rows > 0)
     ):
         raise ValueError(f"{label}: invalid NvidiaGemvTuning {gv}")
+    _validate_multi_gemm(tuning.multi_gemm, label=label)
 
     gm = tuning.gemm
     if not gm.rules:
@@ -236,19 +262,6 @@ def match_gemm_config(
     return arch.gemm.rules[-1].cfg
 
 
-def select_multi_gemm_config(
-    target: AcceleratorTarget,
-) -> tuple[int, int, int, int, int, bool] | None:
-    """Return NVIDIA multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
-    if resolve_arch_tuning(target) is None:
-        return None
-    if target.is_sm12x:
-        return (32, 64, 128, 8, 4, False)
-    if target.is_cuda_capability(8):
-        return (16, 64, 128, 4, 4, True)
-    return (16, 64, 128, 4, 4, False)
-
-
 __all__ = [
     "ARCH_TUNINGS",
     "ASYNC_COPY_VALID_TILES",
@@ -271,9 +284,9 @@ __all__ = [
     "NvidiaGemmRule",
     "NvidiaGemmTuning",
     "NvidiaGemvTuning",
+    "NvidiaMultiGemmTuning",
     "match_gemm_config",
     "resolve_arch_tuning",
-    "select_multi_gemm_config",
     "validate_gemm_config",
     "validate_tuning",
 ]

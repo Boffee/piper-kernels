@@ -16,6 +16,7 @@ from ..contracts import (
     GemmOperands,
     LinearExecutionPlan,
     MultiGemmOperands,
+    MultiGemmPlan,
     ResidualOperands,
     SwigluOperands,
 )
@@ -32,7 +33,6 @@ from .tuning import (
     NvidiaGemvTuning,
     match_gemm_config,
     resolve_arch_tuning,
-    select_multi_gemm_config,
     validate_gemm_config,
 )
 
@@ -353,11 +353,20 @@ class NvidiaBackend:
         launch.launch_dp4a_multi_gemv(operands)
         return True
 
-    def multi_gemm_config(
-        self, target: AcceleratorTarget
-    ) -> tuple[int, int, int, int, int, bool] | None:
-        """Return NVIDIA multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
-        return select_multi_gemm_config(target)
+    def multi_gemm_plan(self, target: AcceleratorTarget) -> MultiGemmPlan | None:
+        """Return resolved NVIDIA multi-GEMM launch plan for ``target``, or ``None``."""
+        arch = self._resolve_arch(target)
+        if arch is None:
+            return None
+        mg = arch.multi_gemm
+        return MultiGemmPlan(
+            block_m=mg.block_m,
+            block_n=mg.block_n,
+            block_k=mg.block_k,
+            num_warps=mg.num_warps,
+            num_stages=mg.num_stages,
+            explicit_bias_fma=mg.explicit_bias_fma,
+        )
 
     def gemm_accumulator_seed(
         self, target: AcceleratorTarget, in_features: int, output_tiles: int

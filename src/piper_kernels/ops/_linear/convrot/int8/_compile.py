@@ -43,10 +43,15 @@ def compile_int8_multi_kernel(
     bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
     accel = AcceleratorTarget.from_compiler_target(target)
     backend = select_linear_backend_for_target(accel)
-    cfg = None if backend is None else backend.vendor.multi_gemm_config(accel)
-    if backend is None or cfg is None:
+    plan = None if backend is None else backend.vendor.multi_gemm_plan(accel)
+    if backend is None or plan is None:
         raise ValueError(f"Unsupported ConvRot INT8 multi-projection target: {accel}")
-    block_m, block_n, block_k, num_warps, num_stages, explicit_bias_fma = cfg
+    block_m = plan.block_m
+    block_n = plan.block_n
+    block_k = plan.block_k
+    num_warps = plan.num_warps
+    num_stages = plan.num_stages
+    explicit_bias_fma = plan.explicit_bias_fma
 
     sig: dict[str, str] = {"x_ptr": "*i8", "x_scale_ptr": "*fp32"}
     for i in range(MAX_INT8_MULTI_PROJS):

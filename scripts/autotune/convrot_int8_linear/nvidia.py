@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, replace
 from functools import cache
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import kernels as shared_kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nv_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import kernels as nv_kernels
@@ -16,6 +17,7 @@ from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nv_tuning
 
 from ..engine import (
     CandidateFamily,
+    FixedCandidate,
     Guard,
     Refine,
     StageDefinition,
@@ -27,8 +29,15 @@ from ..engine import (
     enforce_monotonic_key,
     prune_identical_tiers,
     register_stage,
+    triton_spills,
 )
-from ._harness import KernelProbeGroup, build_gemm_harness
+from ._harness import (
+    KernelProbeGroup,
+    PreparedLinearFixture,
+    build_gemm_harness,
+    build_multi_gemm_harness,
+    make_prepared_fixture,
+)
 
 # (rows, max_out_features) 2-D sweep grid:
 # - finite max_out_features tiers cover narrow routers (64), GQA K/V (1024), and hidden (4096)
@@ -223,7 +232,7 @@ def _prepare_nv_gemm(
         make_backend_for_cfg=make_be,
         spill_probe_groups=_nvidia_spill_groups,
         workloads_for_shape=lambda s: [
-            (s[0], n, k) for n, k in _nvidia_gemm_workloads(s[1], is_sm8x=not target.is_sm12x)
+            (s[0], n, k) for n, k in _nvidia_gemm_workloads(s[1], is_sm8x=not target.supports_tma)
         ],
         runner_seed_base=100,
         spill_seed_base=700,
@@ -254,9 +263,9 @@ GEMM = register_stage(
                     "num_stages": Refine((2, 3, 4), coarse=3),
                     "group_m": Refine(
                         (0, 8, 16),
-                        coarse=lambda t, s, _v: 16 if (not t.is_sm12x and s[0] == 8192) else 0,
+                        coarse=lambda t, s, _v: 16 if (not t.supports_tma and s[0] == 8192) else 0,
                     ),
-                    "specialize_m": lambda t, _s: (True,) if t.is_sm12x else (False,),
+                    "specialize_m": lambda t, _s: (True,) if t.supports_tma else (False,),
                 },
                 derive={
                     "explicit_bias_fma": lambda _t, _s, f: (
@@ -266,7 +275,7 @@ GEMM = register_stage(
                 where=(
                     Guard(
                         "16-row tiles target SM8x or narrow N<=64 routers",
-                        lambda t, s, c: c.block_m != 16 or (not t.is_sm12x) or s[1] == 64,
+                        lambda t, s, c: c.block_m != 16 or (not t.supports_tma) or s[1] == 64,
                     ),
                     Guard(
                         "L2 tile swizzling (group_m > 0) only applies to large 128-row tiles",
@@ -274,7 +283,7 @@ GEMM = register_stage(
                     ),
                     Guard(
                         "SM8x unbounded-M catch-all rules use L2 tile swizzling (group_m > 0)",
-                        lambda t, s, c: t.is_sm12x or s[0] != 8192 or c.group_m > 0,
+                        lambda t, s, c: t.supports_tma or s[0] != 8192 or c.group_m > 0,
                     ),
                 ),
             ),
@@ -297,7 +306,7 @@ GEMM = register_stage(
                 where=(
                     Guard(
                         "SM8x unbounded-M catch-all rules use L2 tile swizzling (group_m > 0)",
-                        lambda t, s, c: t.is_sm12x or s[0] != 8192 or c.group_m > 0,
+                        lambda t, s, c: t.supports_tma or s[0] != 8192 or c.group_m > 0,
                     ),
                 ),
             ),
@@ -338,7 +347,174 @@ GEMM = register_stage(
     )
 )
 
+
+# ---------------------------------------------------------------------------
+# NVIDIA SM8x dp4a Decode GEMV Thresholds (writable -> gemv)
+# ---------------------------------------------------------------------------
+
+_NVIDIA_GEMV_WORKLOADS: tuple[tuple[int, int, int], ...] = (
+    (1, 1024, 4096),
+    (1, 2048, 4096),
+    (1, 4096, 4096),
+    (2, 2048, 4096),
+    (4, 4096, 4096),
+)
+
+
+def _prepare_nv_gemv(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[str, nv_tuning.NvidiaGemvTuning]:
+    prod = nv_tuning.resolve_arch_tuning(target)
+    if prod is None:
+        raise ValueError(f"Unsupported NVIDIA target {target}")
+
+    @cache
+    def make_be(cfg: nv_tuning.NvidiaGemvTuning) -> int8_dispatch.LinearBackend:
+        return int8_dispatch.LinearBackend(nv_backend.make_backend(replace(prod, gemv=cfg)))
+
+    spill_fix = make_prepared_fixture(dev, rows=4, out_features=4096, in_features=4096, seed=760)
+
+    def spills(_shape: str, cfg: nv_tuning.NvidiaGemvTuning) -> int:
+        if cfg.max_rows <= 0:
+            return 0
+        be = make_be(cfg)
+        probes: list[Callable[[], object]] = [
+            lambda ops=o: be.linear_prepared(
+                ops.input_qdata,
+                ops.input_scale,
+                ops.weight_qdata,
+                ops.weight_scale,
+                ops.bias,
+                spill_fix.dtype,
+                target=target,
+            )
+            for o in (spill_fix.operands, spill_fix.bias_operands)
+        ]
+        return triton_spills(nv_kernels.int8_dp4a_gemv_kernel, probes)
+
+    def runners(_shape: str) -> list[Callable[[nv_tuning.NvidiaGemvTuning], torch.Tensor]]:
+        out: list[Callable[[nv_tuning.NvidiaGemvTuning], torch.Tensor]] = []
+        for idx, (rows, n, k) in enumerate(_NVIDIA_GEMV_WORKLOADS):
+            fix = make_prepared_fixture(
+                dev, rows=rows, out_features=n, in_features=k, seed=640 + idx
+            )
+
+            def _make_runner(
+                f: PreparedLinearFixture = fix,
+            ) -> Callable[[nv_tuning.NvidiaGemvTuning], torch.Tensor]:
+                def _run(cfg: nv_tuning.NvidiaGemvTuning) -> torch.Tensor:
+                    return make_be(cfg).linear_prepared(
+                        f.operands.input_qdata,
+                        f.operands.input_scale,
+                        f.operands.weight_qdata,
+                        f.operands.weight_scale,
+                        None,
+                        f.dtype,
+                        target=target,
+                    )
+
+                return _run
+
+            out.append(_make_runner())
+        return out
+
+    return StageHarness(runners=runners, spills=spills)
+
+
+GEMV = register_stage(
+    StageDefinition[str, nv_tuning.NvidiaGemvTuning](
+        stage_id="convrot_int8_linear.gemv",
+        backends=("cuda",),
+        description=(
+            "Tune NVIDIA zero-SMEM Gluon dp4a decode GEMV activation thresholds with spill checks."
+        ),
+        tuning=nv_tuning,
+        patch_field="gemv",
+        shapes=("gemv",),
+        space=(
+            FixedCandidate(
+                nv_tuning.NvidiaGemvTuning(
+                    max_rows=0, min_out_features=2048, min_weight_bytes=8 * 1024 * 1024
+                ),
+                reason="dp4a GEMV disabled (use GEMM schedule)",
+            ),
+            CandidateFamily(
+                nv_tuning.NvidiaGemvTuning,
+                when=Guard(
+                    "dp4a GEMV targets non-TMA SM8x schedules",
+                    lambda t, _s: not t.supports_tma,
+                ),
+                axes={
+                    "max_rows": (1, 2, 4),
+                    "min_out_features": (1024, 2048, 4096),
+                    "min_weight_bytes": (4 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024),
+                },
+            ),
+        ),
+        spill_key=lambda _s, c: c.max_rows > 0,
+        prod_cfg=lambda arch, _s: arch.gemv,
+        build_patch=lambda rep: asdict(rep.results[0].winner),
+        candidate_patch=lambda _s, cfg: asdict(cfg),
+        prepare=_prepare_nv_gemv,
+        coarse_anchor_only=False,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# NVIDIA Multi-Projection Small-Batch GEMM (writable -> multi_gemm)
+# ---------------------------------------------------------------------------
+
+
+def _prepare_nv_multi_gemm(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[str, nv_tuning.NvidiaMultiGemmTuning]:
+    prod = nv_tuning.resolve_arch_tuning(target)
+    if prod is None:
+        raise ValueError(f"Unsupported NVIDIA target {target}")
+
+    @cache
+    def make_vendor(cfg: nv_tuning.NvidiaMultiGemmTuning) -> nv_backend.NvidiaBackend:
+        return nv_backend.make_backend(replace(prod, multi_gemm=cfg))
+
+    return build_multi_gemm_harness(dev, target, make_backend_for_cfg=make_vendor, seed_base=800)
+
+
+MULTI_GEMM = register_stage(
+    StageDefinition[str, nv_tuning.NvidiaMultiGemmTuning](
+        stage_id="convrot_int8_linear.multi_gemm",
+        backends=("cuda",),
+        description=(
+            "Tune NVIDIA 2..4-projection INT8 small-batch multi_gemm tiles with spill checks."
+        ),
+        tuning=nv_tuning,
+        patch_field="multi_gemm",
+        shapes=("multi_gemm",),
+        space=(
+            CandidateFamily(
+                nv_tuning.NvidiaMultiGemmTuning,
+                axes={
+                    "block_m": (16, 32),
+                    "block_n": (32, 64, 128),
+                    "block_k": (64, 128),
+                    "num_warps": (2, 4, 8),
+                    "num_stages": (2, 3, 4),
+                    "explicit_bias_fma": lambda t, _s: (False,) if t.supports_tma else (True,),
+                },
+            ),
+        ),
+        spill_key=lambda _s, c: c,
+        prod_cfg=lambda arch, _s: arch.multi_gemm,
+        build_patch=lambda rep: asdict(rep.results[0].winner),
+        candidate_patch=lambda _s, cfg: asdict(cfg),
+        prepare=_prepare_nv_multi_gemm,
+        coarse_anchor_only=False,
+    )
+)
+
 __all__ = [
     "GEMM",
+    "GEMV",
+    "MULTI_GEMM",
     "build_nvidia_gemm_rules",
 ]

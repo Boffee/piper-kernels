@@ -1170,6 +1170,15 @@ def test_convrot_int8_linear_rule_compression() -> None:
                 amd_int8_stages.GEMM.space, amd_target, shape, validator=validator
             )
             assert core, (amd_arch, shape)
+    for stage_defn, tgt, token in (
+        (nv_int8_stages.GEMV, AcceleratorTarget("cuda", "sm89"), "NvidiaGemvTuning"),
+        (nv_int8_stages.GEMV, AcceleratorTarget("cuda", "sm120"), "dp4a GEMV disabled"),
+        (nv_int8_stages.MULTI_GEMM, AcceleratorTarget("cuda", "sm120"), "NvidiaMultiGemmTuning"),
+        (amd_int8_stages.MULTI_GEMM, AcceleratorTarget("hip", "gfx1201"), "AmdMultiGemmTuning"),
+    ):
+        desc = engine.describe_stage_space(stage_defn, tgt)
+        assert token in desc
+        assert "Production coverage: 1/1" in desc
     int8_cov = [row for row in engine.stage_coverage_summary() if "convrot/int8" in row[0]]
     assert int8_cov == [
         ("ops/_conv3d/convrot/int8/_amd", "preparation", "writable"),
@@ -1177,7 +1186,10 @@ def test_convrot_int8_linear_rule_compression() -> None:
         ("ops/_conv3d/convrot/int8/_nvidia", "preparation", "writable"),
         ("ops/_conv3d/convrot/int8/_nvidia", "convolution", "writable"),
         ("ops/_linear/convrot/int8/_amd", "gemm", "writable"),
+        ("ops/_linear/convrot/int8/_amd", "multi_gemm", "writable"),
         ("ops/_linear/convrot/int8/_nvidia", "gemm", "writable"),
+        ("ops/_linear/convrot/int8/_nvidia", "gemv", "writable"),
+        ("ops/_linear/convrot/int8/_nvidia", "multi_gemm", "writable"),
     ]
 
     nv_small = nv_int8_stages.nv_tuning.NvidiaGemmConfig(

@@ -12,9 +12,7 @@ from triton.experimental.gluon.nvidia import hopper
 
 from piper_kernels._residual import ResidualAdd, ReusableUpdate
 from piper_kernels._residual import triton as residual_kernels
-from piper_kernels.ops._linear.convrot.int8 import (
-    _generic,
-)
+from piper_kernels._triton import runtime
 from piper_kernels.ops._linear.convrot.int8 import (
     dispatch as int8_dispatch,
 )
@@ -24,8 +22,8 @@ from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_bac
 from piper_kernels.weights._convrot import triton as rotation
 from piper_kernels.weights._convrot.int8 import triton as int8_weight_triton
 
-amd = int8_dispatch._amd_backend
-nvidia = int8_dispatch._nvidia_backend
+amd = int8_dispatch.LinearBackend(amd_backend_mod.BACKEND)
+nvidia = int8_dispatch.LinearBackend(nvidia_backend_mod.BACKEND)
 
 
 @pytest.fixture
@@ -98,20 +96,19 @@ def launches(monkeypatch):
     return state
 
 
-def test_generic_operations_accept_supported_noncurrent_gpu(launches):
-    value = SimpleNamespace(device=torch.device("cuda:0"), shape=(2, 256), numel=lambda: 512)
-    assert _generic._use_triton(value)
+def test_runtime_supports_device_accepts_supported_noncurrent_gpu(launches):
+    assert runtime.supports_device(torch.device("cuda:0"))
     assert launches.queries == [0]
     assert launches.current == 1
 
 
 @pytest.mark.parametrize("operation", ["prepare_input", "add_", "addmm_"])
-def test_generic_operations_keep_triton_on_noncurrent_gpu(launches, operation, monkeypatch):
-    # Exercise the bounded fallback independently of the current device's dot support.
+def test_noncurrent_gpu_operations_own_device_context(launches, operation, monkeypatch):
     launches.arch = 75
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 5))
     for module, name in (
         (rotation, "rotate_groups_kernel"),
+        (int8_weight_triton, "rotate_quantize_rows_kernel"),
         (int8_weight_triton, "quantize_rows_kernel"),
         (int8_weight_triton, "requantize_update_rows_kernel"),
     ):
@@ -121,13 +118,13 @@ def test_generic_operations_keep_triton_on_noncurrent_gpu(launches, operation, m
         qdata = torch.empty_like(value, dtype=torch.int8)
         scale = torch.empty(2, 1, device=value.device)
         if operation == "prepare_input":
-            with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
-                _generic.prepare_input(value, 256)
+            with pytest.raises(ValueError, match="optimized linear is unavailable"):
+                int8_dispatch.require_linear_backend(value).prepare_input(value, 256)
             assert launches.calls == []
             assert launches.current == 1
             launches.arch = 80
             monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (8, 0))
-            _generic.prepare_input(value, 256)
+            int8_dispatch.require_linear_backend(value).prepare_input(value, 256)
         elif operation == "add_":
             int8_weight_triton.add_(qdata, scale, value, 256, 1.0, 0.5)
         else:
@@ -140,7 +137,11 @@ def test_generic_operations_keep_triton_on_noncurrent_gpu(launches, operation, m
                 1.0,
                 0.5,
             )
-    assert len(launches.calls) == 2
+    assert launches.calls == (
+        ["rotate_quantize_rows_kernel"]
+        if operation == "prepare_input"
+        else ["rotate_groups_kernel", "requantize_update_rows_kernel"]
+    )
     assert launches.current == 1
 
 

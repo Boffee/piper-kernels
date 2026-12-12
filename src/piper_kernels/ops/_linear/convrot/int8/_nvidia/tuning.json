@@ -2,6 +2,7 @@
   "sm80": {
     "provenance": {"source": "manual"},
     "gemv": {"max_rows": 4, "min_out_features": 2048, "min_weight_bytes": 8388608},
+    "multi_gemm": {"block_m": 16, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 4, "explicit_bias_fma": true},
     "gemm": {
       "fallback": {
         "kernel": "triton",
@@ -319,6 +320,7 @@
       "gemm": {"source": "autotuned", "gpu": "NVIDIA GeForce RTX 5090", "arch": "sm120", "torch": "2.15.0+cu132", "triton": "3.9.0", "git": "da71235c"}
     },
     "gemv": {"max_rows": 0},
+    "multi_gemm": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 4, "explicit_bias_fma": false},
     "gemm": {
       "residual_kernels": ["triton", "gluon_tma"],
       "swiglu_kernels": ["gluon_tma", "gluon_async_copy"],

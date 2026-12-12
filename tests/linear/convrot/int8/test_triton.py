@@ -956,9 +956,10 @@ def test_sm120_tma_gemm_supports_cuda_graph_capture_and_replay(monkeypatch):
 
 
 def _mma_v2_available() -> bool:
-    return torch.cuda.is_available() and AcceleratorTarget.from_device(
-        torch.device("cuda")
-    ).cuda_capability_at_least(8)
+    if not torch.cuda.is_available():
+        return False
+    target = AcceleratorTarget.from_device(torch.device("cuda"))
+    return target.is_nvidia_cuda and target.is_supported
 
 
 @pytest.mark.gpu
@@ -1312,7 +1313,7 @@ def test_sm8x_async_copy_swiglu_dispatches_medium_large_and_auto_target(monkeypa
         )
 
     device_target = AcceleratorTarget.from_device(torch.device("cuda"))
-    if device_target.is_cuda_capability(12, 0) or device_target.is_cuda_capability(8):
+    if device_target.is_nvidia_cuda and device_target.is_supported:
         assert int8_nvidia.supports_prepared_swiglu(w[0], w[1], dtype, execution_plan=plan)
         launched.clear()
         auto_actual = int8_nvidia.linear_prepared_swiglu(

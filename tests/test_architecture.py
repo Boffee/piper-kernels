@@ -260,11 +260,11 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/conv3d/convrot/int8/test_ops.py": 1,
     "tests/hyper_connections/test_hyper_connections.py": 1,
     "tests/linear/convrot/int8/_legacy_matmul.py": 1,
-    "tests/linear/convrot/int8/test_amd.py": 4,
+    "tests/linear/convrot/int8/test_amd.py": 3,
     "tests/linear/convrot/int8/test_amd_compile.py": 4,
     "tests/linear/convrot/int8/test_amd_residual.py": 3,
     "tests/linear/convrot/int8/test_backend.py": 5,
-    "tests/linear/convrot/int8/test_generic.py": 5,
+    "tests/linear/convrot/int8/test_generic.py": 4,
     "tests/linear/convrot/int8/test_generic_compile.py": 2,
     "tests/linear/convrot/int8/test_nvidia_compile.py": 3,
     "tests/linear/convrot/int8/test_ops.py": 2,
@@ -275,7 +275,7 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/linear/convrot/int8/test_triton.py": 3,
     "tests/linear/convrot/int8/test_tuning.py": 1,
     "tests/linear/convrot/trellis/test_trellis_linear.py": 1,
-    "tests/linear/test_device_context_gpu.py": 3,
+    "tests/linear/test_device_context_gpu.py": 2,
     "tests/linear/test_device_launches.py": 8,
     "tests/linear/test_linear_prepared.py": 2,
     "tests/moe/test_moe.py": 1,
@@ -3622,6 +3622,7 @@ _FOUR_ROLE_RETIRED_PRIVATE_FILES = frozenset(
         "_policy.py",
         "_schedule.py",
         "_plan.py",
+        "_generic.py",
     }
 )
 _FOUR_ROLE_ALLOWED_VENDOR_DIRS = frozenset({"kernels", "launch", "tuning"})

@@ -13,7 +13,19 @@ from piper_kernels._triton.targets import AcceleratorTarget
 if TYPE_CHECKING:
     import torch
 
-SHARED_STAGES: frozenset[str] = frozenset({"gemm"})
+SHARED_STAGES: frozenset[str] = frozenset({"gemm", "multi_gemm"})
+
+
+@dataclass(frozen=True, slots=True)
+class MultiGemmPlan:
+    """Resolved tile knobs for 2..4-projection INT8 small-batch multi-GEMM (M = 3..16)."""
+
+    block_m: int
+    block_n: int
+    block_k: int
+    num_warps: int
+    num_stages: int
+    explicit_bias_fma: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,9 +209,7 @@ class Int8LinearBackend(Protocol):
         operands: MultiGemmOperands,
     ) -> bool: ...
 
-    def multi_gemm_config(
-        self, target: AcceleratorTarget
-    ) -> tuple[int, int, int, int, int, bool] | None: ...
+    def multi_gemm_plan(self, target: AcceleratorTarget) -> MultiGemmPlan | None: ...
 
     def gemm_accumulator_seed(
         self, target: AcceleratorTarget, in_features: int, output_tiles: int
@@ -216,6 +226,7 @@ __all__ = [
     "Int8LinearBackend",
     "LinearExecutionPlan",
     "MultiGemmOperands",
+    "MultiGemmPlan",
     "ResidualOperands",
     "SwigluOperands",
 ]

@@ -6,19 +6,29 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels._input_activations import (
-    input_activation_width,
-    validate_activation_spec,
-)
+from piper_kernels._input_activations import ActivationSpec, input_activation_width
+from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from . import dispatch
 from .validation import (
+    validate_convrot_int8_linear_op,
     validate_linear_dispatch_args,
+    validate_linear_prepared_op,
     validate_linear_storage_call,
     validate_multi_args,
+    validate_prepare_input_op,
+)
+
+_PREVALIDATED_INT8_LINEAR: PrevalidationSlot[ActivationSpec] = PrevalidationSlot(
+    "convrot_int8_linear_validated_act"
+)
+_PREVALIDATED_INT8_PREPARED: PrevalidationSlot[bool] = PrevalidationSlot(
+    "convrot_int8_linear_prepared_validated"
+)
+_PREVALIDATED_INT8_MULTI: PrevalidationSlot[bool] = PrevalidationSlot(
+    "convrot_int8_linear_multi_validated"
 )
 
 
@@ -38,14 +48,30 @@ def convrot_int8_linear(  # noqa: PLR0913, PLR0917
     up_bias: float | None = None,
 ) -> torch.Tensor:
     """Dispatch the stable linear operation to a supported implementation."""
-    act = validate_activation_spec(
-        activation,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
+    non_null = tuple(
+        t for t in (input, weight_qdata, weight_scale, bias, input_scale) if t is not None
     )
+    cached_act = _PREVALIDATED_INT8_LINEAR.consume(non_null)
+    if cached_act is not None:
+        act = cached_act
+    else:
+        act = validate_convrot_int8_linear_op(
+            input,
+            weight_qdata,
+            weight_scale,
+            bias,
+            group_size,
+            activation,
+            input_scale,
+            up_first=up_first,
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
+            symbolic=is_fake_or_compiling(non_null),
+        )
+    if input.device.type == "meta":
+        return input.new_empty((*input.shape[:-1], weight_scale.shape[0]))
     return dispatch.require_linear_backend(input).linear(
         input,
         weight_qdata,
@@ -63,27 +89,34 @@ def convrot_int8_linear(  # noqa: PLR0913, PLR0917
 
 
 @convrot_int8_linear.register_fake
-def _linear_fake(
+def _linear_fake(  # noqa: PLR0913, PLR0917
     input: torch.Tensor,  # noqa: A002
-    _weight_qdata: torch.Tensor,
+    weight_qdata: torch.Tensor,
     weight_scale: torch.Tensor,
-    _bias: torch.Tensor | None,
-    _group_size: int,
+    bias: torch.Tensor | None,
+    group_size: int,
     activation: str | None = None,
-    _input_scale: torch.Tensor | None = None,
+    input_scale: torch.Tensor | None = None,
     up_first: bool = False,
     gate_bound: float | None = None,
     up_bound: float | None = None,
     gate_alpha: float | None = None,
     up_bias: float | None = None,
 ) -> torch.Tensor:
-    validate_activation_spec(
+    validate_convrot_int8_linear_op(
+        input,
+        weight_qdata,
+        weight_scale,
+        bias,
+        group_size,
         activation,
+        input_scale,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
         gate_alpha=gate_alpha,
         up_bias=up_bias,
+        symbolic=True,
     )
     return input.new_empty((*input.shape[:-1], weight_scale.shape[0]))
 
@@ -101,15 +134,26 @@ def prepare_input(
     up_bias: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch the stable prepare_input operation to a supported implementation."""
-    act = validate_activation_spec(
+    non_null = (input, input_scale) if input_scale is not None else (input,)
+    act = validate_prepare_input_op(
+        input,
+        group_size,
         activation,
+        input_scale,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
         gate_alpha=gate_alpha,
         up_bias=up_bias,
+        symbolic=is_fake_or_compiling(non_null),
     )
-    return dispatch.select_preparation_backend(input).prepare_input(
+    if input.device.type == "meta":
+        input_width = input.shape[-1] // input_activation_width(act.activation_fn)
+        return (
+            input.new_empty((*input.shape[:-1], input_width), dtype=torch.int8),
+            input.new_empty(input.shape[:-1], dtype=torch.float32),
+        )
+    return dispatch.require_linear_backend(input).prepare_input(
         input,
         group_size,
         act.activation_fn,
@@ -125,22 +169,26 @@ def prepare_input(
 @prepare_input.register_fake
 def _prepare_input_fake(
     input: torch.Tensor,  # noqa: A002
-    _group_size: int,
+    group_size: int,
     activation: str | None = None,
-    _input_scale: torch.Tensor | None = None,
+    input_scale: torch.Tensor | None = None,
     up_first: bool = False,
     gate_bound: float | None = None,
     up_bound: float | None = None,
     gate_alpha: float | None = None,
     up_bias: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    act = validate_activation_spec(
+    act = validate_prepare_input_op(
+        input,
+        group_size,
         activation,
+        input_scale,
         up_first=up_first,
         gate_bound=gate_bound,
         up_bound=up_bound,
         gate_alpha=gate_alpha,
         up_bias=up_bias,
+        symbolic=True,
     )
     input_width = input.shape[-1] // input_activation_width(act.activation_fn)
     return (
@@ -159,6 +207,24 @@ def linear_prepared(
     logical_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Dispatch the stable linear_prepared operation to a supported implementation."""
+    non_null = tuple(
+        t for t in (input_qdata, input_scale, weight_qdata, weight_scale, bias) if t is not None
+    )
+    if _PREVALIDATED_INT8_PREPARED.consume(non_null) is None:
+        validate_linear_prepared_op(
+            input_qdata,
+            input_scale,
+            weight_qdata,
+            weight_scale,
+            bias,
+            logical_dtype,
+            symbolic=is_fake_or_compiling(non_null),
+        )
+    if input_qdata.device.type == "meta":
+        return input_qdata.new_empty(
+            (*input_qdata.shape[:-1], weight_qdata.shape[0]),
+            dtype=logical_dtype,
+        )
     return dispatch.require_linear_backend(input_qdata).linear_prepared(
         input_qdata, input_scale, weight_qdata, weight_scale, bias, logical_dtype
     )
@@ -167,12 +233,21 @@ def linear_prepared(
 @linear_prepared.register_fake
 def _linear_prepared_fake(
     input_qdata: torch.Tensor,
-    _input_scale: torch.Tensor,
+    input_scale: torch.Tensor,
     weight_qdata: torch.Tensor,
-    _weight_scale: torch.Tensor,
-    _bias: torch.Tensor | None,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
     logical_dtype: torch.dtype,
 ) -> torch.Tensor:
+    validate_linear_prepared_op(
+        input_qdata,
+        input_scale,
+        weight_qdata,
+        weight_scale,
+        bias,
+        logical_dtype,
+        symbolic=True,
+    )
     return input_qdata.new_empty(
         (*input_qdata.shape[:-1], weight_qdata.shape[0]),
         dtype=logical_dtype,
@@ -189,9 +264,23 @@ def linear_projections(
     logical_dtype: torch.dtype,
 ) -> list[torch.Tensor]:
     """Dispatch sibling prepared ConvRot INT8 projections sharing one INT8 activation."""
-    validate_multi_args(
-        input_qdata, input_scale, weight_qdata, weight_scales, biases, logical_dtype
+    non_null = (
+        input_qdata,
+        input_scale,
+        *weight_qdata,
+        *weight_scales,
+        *(b for b in biases if b is not None),
     )
+    if _PREVALIDATED_INT8_MULTI.consume(non_null) is None:
+        validate_multi_args(
+            input_qdata,
+            input_scale,
+            weight_qdata,
+            weight_scales,
+            biases,
+            logical_dtype,
+            symbolic=is_fake_or_compiling(non_null),
+        )
     leading = input_qdata.shape[:-1]
     if input_qdata.device.type == "meta":
         return [
@@ -218,12 +307,78 @@ def _linear_projections_fake(
     logical_dtype: torch.dtype,
 ) -> list[torch.Tensor]:
     validate_multi_args(
-        input_qdata, input_scale, weight_qdata, weight_scales, biases, logical_dtype
+        input_qdata,
+        input_scale,
+        weight_qdata,
+        weight_scales,
+        biases,
+        logical_dtype,
+        symbolic=True,
     )
     leading = input_qdata.shape[:-1]
     return [
         input_qdata.new_empty((*leading, wq.shape[0]), dtype=logical_dtype) for wq in weight_qdata
     ]
+
+
+def run_prepared_linear(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight_qdata: torch.Tensor,
+    weight_scale: torch.Tensor,
+    canonical_bias: torch.Tensor | None,
+    logical_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Execute pre-validated prepared ConvRot INT8 linear through the registered custom op."""
+    non_null = tuple(
+        t
+        for t in (input_qdata, input_scale, weight_qdata, weight_scale, canonical_bias)
+        if t is not None
+    )
+    if input_qdata.device.type == "cuda" and (
+        torch.compiler.is_compiling() or not is_fake_or_compiling(non_null)
+    ):
+        dispatch.require_linear_backend(input_qdata)
+    with _PREVALIDATED_INT8_PREPARED.bind(non_null, True):
+        return linear_prepared(
+            input_qdata,
+            input_scale,
+            weight_qdata,
+            weight_scale,
+            canonical_bias,
+            logical_dtype,
+        )
+
+
+def run_linear_projections(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight_qdata: Sequence[torch.Tensor],
+    weight_scales: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    logical_dtype: torch.dtype,
+) -> list[torch.Tensor]:
+    """Execute pre-validated sibling ConvRot INT8 projections via the registered custom op."""
+    non_null = (
+        input_qdata,
+        input_scale,
+        *weight_qdata,
+        *weight_scales,
+        *(b for b in biases if b is not None),
+    )
+    if input_qdata.device.type == "cuda" and (
+        torch.compiler.is_compiling() or not is_fake_or_compiling(non_null)
+    ):
+        dispatch.require_linear_backend(input_qdata)
+    with _PREVALIDATED_INT8_MULTI.bind(non_null, True):
+        return linear_projections(
+            input_qdata,
+            input_scale,
+            weight_qdata,
+            weight_scales,
+            biases,
+            logical_dtype,
+        )
 
 
 def linear(  # noqa: PLR0913
@@ -270,8 +425,10 @@ def linear(  # noqa: PLR0913
         raise ValueError(
             f"ConvRot INT8 linear requires a supported CUDA or ROCm GPU, got {input.device}"
         )
-    is_compiling = torch.compiler.is_compiling()
-    if not is_compiling and isinstance(input, FakeTensor):
+    non_null = tuple(t for t in (input, qdata, scale, bias, input_scale) if t is not None)
+    if torch.compiler.is_compiling() or not is_fake_or_compiling(non_null):
+        dispatch.require_linear_backend(input)
+    with _PREVALIDATED_INT8_LINEAR.bind(non_null, act):
         return convrot_int8_linear(
             input,
             qdata,
@@ -286,36 +443,6 @@ def linear(  # noqa: PLR0913
             act.gate_alpha,
             act.up_bias,
         )
-    backend = dispatch.require_linear_backend(input)
-    if is_compiling:
-        return convrot_int8_linear(
-            input,
-            qdata,
-            scale,
-            bias,
-            group_size,
-            act.activation_fn,
-            input_scale,
-            act.up_first,
-            act.gate_bound,
-            act.up_bound,
-            act.gate_alpha,
-            act.up_bias,
-        )
-    return backend.linear(
-        input,
-        qdata,
-        scale,
-        bias,
-        group_size,
-        act.activation_fn,
-        input_scale,
-        up_first=act.up_first,
-        gate_bound=act.gate_bound,
-        up_bound=act.up_bound,
-        gate_alpha=act.gate_alpha,
-        up_bias=act.up_bias,
-    )
 
 
 @ConvRotInt8Tensor.implements(torch.ops.aten.linear.default)
@@ -346,4 +473,6 @@ __all__ = [
     "linear_prepared",
     "linear_projections",
     "prepare_input",
+    "run_linear_projections",
+    "run_prepared_linear",
 ]

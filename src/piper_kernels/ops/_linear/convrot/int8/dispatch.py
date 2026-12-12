@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any, Protocol
+from functools import cache
+from typing import Protocol
 
 import torch
 import triton
@@ -28,10 +29,8 @@ from piper_kernels.ops._linear._dispatch import group_multi_projection_chunks
 from piper_kernels.weights._convrot import triton as _convrot_triton
 from piper_kernels.weights._convrot.int8 import triton as _convrot_int8_triton
 
-from . import _generic, kernels
-from ._amd.backend import BACKEND as _AMD_VENDOR
+from . import kernels
 from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
-from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
 from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
 from .contracts import (
     GemmOperands,
@@ -111,25 +110,6 @@ def _validate_and_pack_chunk(
     return packed, tuple(ns), bias_mask
 
 
-class PreparationBackend(Protocol):
-    """Input preparation can run without an optimized matrix implementation."""
-
-    def prepare_input(
-        self,
-        input: torch.Tensor,  # noqa: A002
-        group_size: int,
-        activation_fn: str | None = None,
-        input_scale: torch.Tensor | None = None,
-        *,
-        up_first: bool = False,
-        gate_bound: float | None = None,
-        up_bound: float | None = None,
-        gate_alpha: float | None = None,
-        up_bias: float | None = None,
-        out: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]: ...
-
-
 class _PreparationKernels(Protocol):
     def fused_rotate_quantize_input(  # noqa: PLR0913
         self,
@@ -189,6 +169,50 @@ def _streaming_preparation_min_rows(target: AcceleratorTarget, num_sms: int) -> 
     # RDNA4 HIP devices report WGP counts (2 CUs / 4 SIMD32s per WGP),
     # whereas NVIDIA CUDA reports per-SM counts.
     return (4 if target.is_amd_hip else 2) * num_sms
+
+
+def _prepare_input_buffers(
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    in_features: int,
+    out: tuple[torch.Tensor, torch.Tensor] | None,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
+    leading_shape = input.shape[:-1]
+    m = math.prod(leading_shape)
+    input_2d = input.resolve_neg().resolve_conj().reshape(m, input.shape[-1]).contiguous()
+    expected_q_shape = (*leading_shape, in_features)
+    expected_s_shape = tuple(leading_shape)
+    if out is None:
+        input_qdata = torch.empty(
+            (m, in_features),
+            device=input.device,
+            dtype=torch.int8,
+        )
+        row_scales = torch.empty(m, device=input.device, dtype=torch.float32)
+        result = (
+            input_qdata.reshape(expected_q_shape),
+            row_scales.reshape(expected_s_shape),
+        )
+    else:
+        result = out
+        q_out, s_out = result
+        if (
+            q_out.shape != expected_q_shape
+            or q_out.dtype is not torch.int8
+            or q_out.device != input.device
+            or s_out.shape != expected_s_shape
+            or s_out.dtype is not torch.float32
+            or s_out.device != input.device
+        ):
+            raise ValueError(
+                "prepared INT8 input buffers must match expected shapes "
+                f"{expected_q_shape} (int8) and {expected_s_shape} (float32) "
+                f"on device {input.device}"
+            )
+        if not q_out.is_contiguous() or not s_out.is_contiguous():
+            raise ValueError("prepared INT8 input buffers must be contiguous")
+        input_qdata = q_out.view(m, in_features)
+        row_scales = s_out.view(m)
+    return result, input_2d, input_qdata, row_scales
 
 
 def _prepare_output_view(
@@ -286,43 +310,14 @@ class LinearBackend:
             gate_alpha=gate_alpha,
             up_bias=up_bias,
         )
-        input_2d = input.resolve_neg().resolve_conj().reshape(-1, input.shape[-1]).contiguous()
-        m = input_2d.shape[0]
-        leading_shape = input.shape[:-1]
-        expected_q_shape = (*leading_shape, in_features)
-        expected_s_shape = tuple(leading_shape)
-        if out is None:
-            input_qdata = torch.empty(
-                (m, in_features),
-                device=input.device,
-                dtype=torch.int8,
-            )
-            row_scales = torch.empty(m, device=input.device, dtype=torch.float32)
-            result = (
-                input_qdata.reshape(expected_q_shape),
-                row_scales.reshape(expected_s_shape),
-            )
-        else:
-            result = out
-            q_out, s_out = result
-            if (
-                q_out.shape != expected_q_shape
-                or q_out.dtype is not torch.int8
-                or q_out.device != input.device
-                or s_out.shape != expected_s_shape
-                or s_out.dtype is not torch.float32
-                or s_out.device != input.device
-            ):
-                raise ValueError(
-                    "prepared INT8 input buffers must match expected shapes "
-                    f"{expected_q_shape} (int8) and {expected_s_shape} (float32) "
-                    f"on device {input.device}"
-                )
-            if not q_out.is_contiguous() or not s_out.is_contiguous():
-                raise ValueError("prepared INT8 input buffers must be contiguous")
-            input_qdata = q_out.view(m, in_features)
-            row_scales = s_out.view(m)
-        if m == 0:
+        result, input_2d, input_qdata, row_scales = _prepare_input_buffers(input, in_features, out)
+        if input_2d.shape[0] == 0:
+            return result
+        if in_features == 0:
+            if input_scale is None:
+                row_scales.fill_(1e-30)
+            else:
+                row_scales.copy_(input_scale)
             return result
         if execution_plan.fuse_rotation_quantization:
             self._prep_kernels.fused_rotate_quantize_input(
@@ -568,6 +563,14 @@ class LinearBackend:
             up_bias=up_bias,
         )
         in_features = input.shape[-1] // input_activation_width(spec.activation_fn)
+        if in_features == 0:
+            result, input_2d, _input_qdata, row_scales = _prepare_input_buffers(input, 0, out)
+            if input_2d.shape[0] > 0:
+                if input_scale is None:
+                    row_scales.fill_(1e-30)
+                else:
+                    row_scales.copy_(input_scale)
+            return result
         target = AcceleratorTarget.from_device(input.device) if target is None else target
         plan = self.vendor.select_execution_plan(target, in_features=in_features)
         return self.prepare_input_with_plan(
@@ -721,10 +724,15 @@ class LinearBackend:
             ),
         ):
             return True
-        cfg = self.vendor.multi_gemm_config(target)
-        if cfg is None:
+        plan = self.vendor.multi_gemm_plan(target)
+        if plan is None:
             return False
-        block_m, block_n, block_k, num_warps, num_stages, explicit_bias_fma = cfg
+        block_m = plan.block_m
+        block_n = plan.block_n
+        block_k = plan.block_k
+        num_warps = plan.num_warps
+        num_stages = plan.num_stages
+        explicit_bias_fma = plan.explicit_bias_fma
 
         if rows <= MAX_INT8_MULTI_GEMV_ROWS:
             gemv_bk = min(512, max(64, triton.next_power_of_2(in_features)))
@@ -795,17 +803,13 @@ class LinearBackend:
     ) -> bool:
         """Return whether paired INT8 inputs can fuse SwiGLU into the projection."""
         target = AcceleratorTarget.from_device(weight_qdata.device) if target is None else target
-        if (
-            execution_plan is None
-            and self in (_nvidia_backend, _amd_backend)
-            and select_linear_backend_for_target(target) is not self
-        ):
-            return False
-        plan = (
-            execution_plan
-            if execution_plan is not None
-            else self.default_execution_plan(weight_qdata, target=target, rows=rows)
-        )
+        if execution_plan is None:
+            try:
+                plan = self.default_execution_plan(weight_qdata, target=target, rows=rows)
+            except ValueError:
+                return False
+        else:
+            plan = execution_plan
         return self.vendor.supports_prepared_swiglu(
             weight_qdata,
             second_weight,
@@ -966,16 +970,25 @@ class LinearBackend:
         return apply_residual_add(projection, residual_add, row_offset)
 
 
-# Dynamic backend slots accept test doubles in unit tests.
-_nvidia_backend: Any = LinearBackend(_NVIDIA_VENDOR)
-_amd_backend: Any = LinearBackend(_AMD_VENDOR)
+@cache
+def _get_nvidia_backend() -> LinearBackend:
+    from ._nvidia.backend import BACKEND  # noqa: PLC0415
+
+    return LinearBackend(BACKEND)
+
+
+@cache
+def _get_amd_backend() -> LinearBackend:
+    from ._amd.backend import BACKEND  # noqa: PLC0415
+
+    return LinearBackend(BACKEND)
 
 
 def select_linear_backend_for_target(target: AcceleratorTarget) -> LinearBackend | None:
     """Select the optimized backend for an explicit accelerator target, or None."""
     if _resolve_nvidia_tuning(target) is not None:
-        return _nvidia_backend
-    return _amd_backend if _resolve_amd_tuning(target) is not None else None
+        return _get_nvidia_backend()
+    return _get_amd_backend() if _resolve_amd_tuning(target) is not None else None
 
 
 def select_linear_backend(
@@ -996,16 +1009,9 @@ def require_linear_backend(input: torch.Tensor) -> LinearBackend:  # noqa: A002
     return backend
 
 
-def select_preparation_backend(input: torch.Tensor) -> PreparationBackend:  # noqa: A002
-    """Prefer tuned preparation, with generic execution on other devices."""
-    return select_linear_backend(input) or _generic
-
-
 __all__ = [
     "LinearBackend",
-    "PreparationBackend",
     "require_linear_backend",
     "select_linear_backend",
     "select_linear_backend_for_target",
-    "select_preparation_backend",
 ]

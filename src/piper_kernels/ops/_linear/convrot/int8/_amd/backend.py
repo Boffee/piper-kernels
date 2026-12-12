@@ -15,6 +15,7 @@ from ..contracts import (
     GemmOperands,
     LinearExecutionPlan,
     MultiGemmOperands,
+    MultiGemmPlan,
     ResidualOperands,
     SwigluOperands,
 )
@@ -26,7 +27,6 @@ from .tuning import (
     is_full_vgpr_gemm_tile,
     match_gemm_config,
     resolve_arch_tuning,
-    select_multi_gemm_config,
 )
 
 if TYPE_CHECKING:
@@ -387,17 +387,26 @@ class AmdBackend:
         del target, weight_qdata, operands
         return False
 
-    def multi_gemm_config(
-        self, target: AcceleratorTarget
-    ) -> tuple[int, int, int, int, int, bool] | None:
-        """Return AMD RDNA4 multi-GEMM ``(bm, bn, bk, warps, stages, bias_fma)``, or ``None``."""
-        return select_multi_gemm_config(target)
+    def multi_gemm_plan(self, target: AcceleratorTarget) -> MultiGemmPlan | None:
+        """Return resolved AMD RDNA4 multi-GEMM launch plan for ``target``, or ``None``."""
+        arch = self._resolve_arch(target)
+        if arch is None:
+            return None
+        mg = arch.multi_gemm
+        return MultiGemmPlan(
+            block_m=mg.block_m,
+            block_n=mg.block_n,
+            block_k=mg.block_k,
+            num_warps=mg.num_warps,
+            num_stages=mg.num_stages,
+            explicit_bias_fma=mg.explicit_bias_fma,
+        )
 
     def multi_compiler_options(
         self, target: AcceleratorTarget, *, is_gemm: bool
     ) -> dict[str, object]:
         """Return RDNA4 compiler options for multi-projection GEMV/GEMM, or ``{}``."""
-        if select_multi_gemm_config(target) is None:
+        if self._resolve_arch(target) is None:
             return {}
         return launch.multi_compiler_options(is_gemm=is_gemm)
 

@@ -14,9 +14,11 @@ from _accelerators import (
 from _compile_capture import AotTargetCapture
 from _oracles import apply_activation
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.autograd import forward_ad
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels.ops import linear_projections
+from piper_kernels.ops import linear, linear_projections, prepare_input
 from piper_kernels.ops._linear.convrot.int8 import (
     dispatch,
     ops,
@@ -314,3 +316,141 @@ def test_gpu_explicit_optimized_ops_fail_if_target_has_no_implementation(monkeyp
             None,
             16,
         )
+
+
+def test_forward_mode_ad_rejected_on_convrot_int8_entry_points() -> None:
+    ensure_convrot_int8_linear_ops()
+    value, weight, bias = _operands(dtype=torch.bfloat16)
+    q_in = torch.randint(-127, 127, (2, 3, 32), dtype=torch.int8)
+    s_in = torch.ones((2, 3), dtype=torch.float32)
+
+    with forward_ad.dual_level():
+        dual_x = forward_ad.make_dual(value, torch.ones_like(value))
+        dual_bias = forward_ad.make_dual(bias, torch.ones_like(bias))
+        dual_s = forward_ad.make_dual(s_in, torch.ones_like(s_in))
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            F.linear(dual_x, weight)
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            F.linear(value, weight, dual_bias)
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            linear(dual_x, weight)
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            prepare_input(dual_x, weight)
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            linear_projections(dual_x, [weight, weight])
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            torch.ops.piper_kernels.convrot_int8_linear.default(
+                dual_x, weight.qdata, weight.scale, None, 16
+            )
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            torch.ops.piper_kernels.convrot_int8_prepare_input.default(dual_x, 16)
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            torch.ops.piper_kernels.convrot_int8_linear_prepared.default(
+                q_in, dual_s, weight.qdata, weight.scale, None, torch.bfloat16
+            )
+        with pytest.raises(RuntimeError, match="does not support autograd"):
+            torch.ops.piper_kernels.convrot_int8_linear_projections.default(
+                q_in,
+                dual_s,
+                [weight.qdata, weight.qdata],
+                [weight.scale, weight.scale],
+                [None, None],
+                torch.bfloat16,
+            )
+
+
+def test_direct_custom_ops_metadata_validation_precedes_cpu_rejection() -> None:
+    ensure_convrot_int8_linear_ops()
+    value, weight, _bias = _operands(dtype=torch.bfloat16)
+    q_in = torch.randint(-127, 127, (2, 3, 32), dtype=torch.int8)
+    s_in = torch.ones((2, 3), dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="expected 32"):
+        torch.ops.piper_kernels.convrot_int8_linear.default(
+            torch.randn(2, 3, 16, dtype=torch.bfloat16), weight.qdata, weight.scale, None, 16
+        )
+    with pytest.raises(ValueError, match="divisible"):
+        torch.ops.piper_kernels.convrot_int8_prepare_input.default(
+            torch.randn(2, 24, dtype=torch.bfloat16), 16
+        )
+    with pytest.raises(ValueError, match="expected 32"):
+        torch.ops.piper_kernels.convrot_int8_linear_prepared.default(
+            torch.randint(-127, 127, (2, 3, 16), dtype=torch.int8),
+            s_in,
+            weight.qdata,
+            weight.scale,
+            None,
+            torch.bfloat16,
+        )
+    with pytest.raises(ValueError, match="expected 32"):
+        torch.ops.piper_kernels.convrot_int8_linear_projections.default(
+            torch.randint(-127, 127, (2, 3, 16), dtype=torch.int8),
+            s_in,
+            [weight.qdata, weight.qdata],
+            [weight.scale, weight.scale],
+            [None, None],
+            torch.bfloat16,
+        )
+    for call in (
+        lambda: torch.ops.piper_kernels.convrot_int8_linear.default(
+            value, weight.qdata, weight.scale, None, 16
+        ),
+        lambda: torch.ops.piper_kernels.convrot_int8_prepare_input.default(value, 16),
+        lambda: torch.ops.piper_kernels.convrot_int8_linear_prepared.default(
+            q_in, s_in, weight.qdata, weight.scale, None, torch.bfloat16
+        ),
+        lambda: torch.ops.piper_kernels.convrot_int8_linear_projections.default(
+            q_in,
+            s_in,
+            [weight.qdata, weight.qdata],
+            [weight.scale, weight.scale],
+            [None, None],
+            torch.bfloat16,
+        ),
+    ):
+        with pytest.raises(ValueError, match="optimized linear is unavailable"):
+            call()
+
+
+def test_direct_custom_ops_dynamic_symint_fake_tracing() -> None:
+    ensure_convrot_int8_linear_ops()
+    shape_env = ShapeEnv(specialize_zero_one=False)
+    with FakeTensorMode(shape_env=shape_env):
+        sym_m = shape_env.create_unbacked_symint()
+        sym_n0 = shape_env.create_unbacked_symint()
+        sym_n1 = shape_env.create_unbacked_symint()
+        sym_gs = shape_env.create_unbacked_symint()
+        sym_k = sym_gs * 2
+        torch._check(sym_m >= 1)
+        torch._check(sym_n0 >= 1)
+        torch._check(sym_n1 >= 1)
+        torch._check(sym_gs >= 16)
+
+        x_fake = torch.empty((sym_m, sym_k), dtype=torch.bfloat16, device="cuda")
+        w0 = torch.empty((sym_n0, sym_k), dtype=torch.int8, device="cuda")
+        w1 = torch.empty((sym_n1, sym_k), dtype=torch.int8, device="cuda")
+        s0 = torch.empty((sym_n0, 1), dtype=torch.float32, device="cuda")
+        s1 = torch.empty((sym_n1, 1), dtype=torch.float32, device="cuda")
+        b0 = torch.empty((sym_n0,), dtype=torch.float32, device="cuda")
+
+        out_lin = torch.ops.piper_kernels.convrot_int8_linear.default(x_fake, w0, s0, b0, sym_gs)
+        assert out_lin.shape == (sym_m, sym_n0)
+        assert out_lin.dtype is torch.bfloat16
+
+        q_fake, q_scale = torch.ops.piper_kernels.convrot_int8_prepare_input.default(x_fake, sym_gs)
+        assert q_fake.shape == (sym_m, sym_k)
+        assert q_fake.dtype is torch.int8
+        assert q_scale.shape == (sym_m,)
+        assert q_scale.dtype is torch.float32
+
+        out_prep = torch.ops.piper_kernels.convrot_int8_linear_prepared.default(
+            q_fake, q_scale, w0, s0, b0, torch.float16
+        )
+        assert out_prep.shape == (sym_m, sym_n0)
+        assert out_prep.dtype is torch.float16
+
+        outs_multi = torch.ops.piper_kernels.convrot_int8_linear_projections.default(
+            q_fake, q_scale, [w0, w1], [s0, s1], [b0, None], torch.bfloat16
+        )
+        assert [o.shape for o in outs_multi] == [(sym_m, sym_n0), (sym_m, sym_n1)]
+        assert all(o.dtype is torch.bfloat16 for o in outs_multi)

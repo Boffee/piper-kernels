@@ -27,8 +27,8 @@ from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_bac
 from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8 import _update
 
-nvidia = int8_dispatch._nvidia_backend
-amd = int8_dispatch._amd_backend
+nvidia = int8_dispatch._get_nvidia_backend()
+amd = int8_dispatch._get_amd_backend()
 nvidia_launch = nvidia_backend_mod.launch
 
 
@@ -147,12 +147,13 @@ def test_matmul_uses_one_launch_and_only_metadata(monkeypatch, backend, target, 
         flags = kernel.__getitem__.return_value.call_args.kwargs
         # SM8x branches per tile, and 128-VGPR/lane AMD tiles disable aligned_m / per_tile_tail
         # specialization to stay zero-spill under iterative-ilp.
-        sm8x = target.is_cuda_capability(8)
         amd_full_vgpr = (
             target.is_amd_hip
             and (plan.gemm_block_m * plan.gemm_block_n) // (32 * plan.gemm_num_warps) >= 128
         )
-        assert flags["aligned_m"] == (not sm8x and not amd_full_vgpr and m % plan.gemm_block_m == 0)
+        assert flags["aligned_m"] == (
+            plan.gemm_specialize_m and not amd_full_vgpr and m % plan.gemm_block_m == 0
+        )
         if amd_full_vgpr:
             assert flags["per_tile_tail"] is False
         assert flags["aligned_nk"] == (n % plan.gemm_block_n == k % plan.gemm_block_k == 0)
@@ -701,7 +702,7 @@ def _assert_validated_linear_calls_selected_implementation(monkeypatch, execute,
         bias = torch.ones(7, device="cuda:0")
         expected_output = torch.ones(3, 7, device="cuda:0")
         execute.return_value = expected_output
-        monkeypatch.setattr(int8_dispatch, "_nvidia_backend", implementation)
+        monkeypatch.setattr(int8_dispatch, "select_linear_backend", lambda _v: implementation)
         mock_cuda_target(monkeypatch, (12, 0))
         with RecordCustomOp():
             int8_ops.linear(
@@ -796,10 +797,27 @@ def test_validated_operations_call_the_selected_implementation(monkeypatch, oper
         expected_op(*cpu_tensors, *call_args[len(expected_tensors) :], **call_kwargs)
 
 
+def test_nvidia_launch_alignment_guards_fake_tensor_without_data_ptr_warning(
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    with FakeTensorMode():
+        aligned = torch.empty((64, 128), dtype=torch.int8, device="cuda")
+        unaligned_cols = torch.empty((64, 24), dtype=torch.int8, device="cuda")
+        non_contig = torch.empty((64, 256), dtype=torch.int8, device="cuda")[:, ::2]
+        assert nvidia_launch.operands_aligned(aligned)
+        assert not nvidia_launch.operands_aligned(unaligned_cols)
+        assert not nvidia_launch.operands_aligned(non_contig)
+        assert nvidia_launch.dp4a_operands_aligned(aligned)
+        assert not nvidia_launch.dp4a_operands_aligned(non_contig)
+    data_ptr_warnings = [w for w in recwarn if "data pointer of FakeTensor" in str(w.message)]
+    assert data_ptr_warnings == []
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize("operation", ["linear", "add_", "addmm_"])
 def test_validated_operations_launch_gpu_kernels(operation):
+
     if operation == "linear" and not convrot_int8_w8a8_available():
         pytest.skip("requires INT8 linear backend")
     weight = ConvRotInt8Tensor.from_hp(

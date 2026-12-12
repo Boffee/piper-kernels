@@ -1,6 +1,7 @@
 {
   "gfx1200": {
     "provenance": {"source": "manual"},
+    "multi_gemm": {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4, "num_stages": 2, "explicit_bias_fma": false},
     "gemm": {
       "enable_128m_fast_path": false,
       "use_int8_accumulator_seed": false,

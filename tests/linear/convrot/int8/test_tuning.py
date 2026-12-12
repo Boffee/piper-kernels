@@ -673,3 +673,60 @@ def test_allow_dp4a_gemv_decoupled_from_entry_gemm_tile() -> None:
     assert nvidia_backend.BACKEND.grouped_triton_plan(entry_plan).allow_dp4a_gemv is False
     with pytest.raises(ValueError, match="allow_dp4a_gemv must be boolean"):
         replace(entry_plan, allow_dp4a_gemv=1)  # type: ignore[arg-type]
+
+
+def test_multi_gemm_tuning_loaded_from_json_and_validated() -> None:
+    sm80_plan = nvidia_backend.BACKEND.multi_gemm_plan(AcceleratorTarget("cuda", "sm80"))
+    sm89_plan = nvidia_backend.BACKEND.multi_gemm_plan(AcceleratorTarget("cuda", "sm89"))
+    sm120_plan = nvidia_backend.BACKEND.multi_gemm_plan(AcceleratorTarget("cuda", "sm120"))
+    sm121_plan = nvidia_backend.BACKEND.multi_gemm_plan(AcceleratorTarget("cuda", "sm121"))
+    assert sm80_plan == sm89_plan
+    assert sm80_plan is not None
+    assert (
+        sm80_plan.block_m,
+        sm80_plan.block_n,
+        sm80_plan.block_k,
+        sm80_plan.num_warps,
+        sm80_plan.num_stages,
+        sm80_plan.explicit_bias_fma,
+    ) == (16, 64, 128, 4, 4, True)
+    assert sm120_plan == sm121_plan
+    assert sm120_plan is not None
+    assert (
+        sm120_plan.block_m,
+        sm120_plan.block_n,
+        sm120_plan.block_k,
+        sm120_plan.num_warps,
+        sm120_plan.num_stages,
+        sm120_plan.explicit_bias_fma,
+    ) == (32, 64, 128, 8, 4, False)
+    assert nvidia_backend.BACKEND.multi_gemm_plan(AcceleratorTarget("cuda", "sm75")) is None
+
+    assert amd_tuning.ARCH_TUNINGS["gfx1200"].multi_gemm == amd_tuning.AmdMultiGemmTuning(
+        16, 64, 256, 4, 2, False
+    )
+    assert (
+        amd_tuning.ARCH_TUNINGS["gfx1201"].multi_gemm
+        == amd_tuning.ARCH_TUNINGS["gfx1200"].multi_gemm
+    )
+
+    sm120_arch = nvidia_tuning.ARCH_TUNINGS["sm120"]
+    with pytest.raises(ValueError, match="invalid NvidiaMultiGemmTuning"):
+        nvidia_tuning.validate_tuning(
+            replace(sm120_arch, multi_gemm=replace(sm120_arch.multi_gemm, block_m=64)),
+            arch="sm120",
+        )
+    gfx1201_arch = amd_tuning.ARCH_TUNINGS["gfx1201"]
+    with pytest.raises(ValueError, match="invalid AmdMultiGemmTuning"):
+        amd_tuning.validate_tuning(
+            replace(gfx1201_arch, multi_gemm=replace(gfx1201_arch.multi_gemm, block_m=64)),
+            arch="gfx1201",
+        )
+    with pytest.raises(ValueError, match="64 KiB LDS"):
+        amd_tuning.validate_tuning(
+            replace(
+                gfx1201_arch,
+                multi_gemm=amd_tuning.AmdMultiGemmTuning(32, 256, 256, 8, 2, False),
+            ),
+            arch="gfx1201",
+        )

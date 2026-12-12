@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import cache
 
 import torch
@@ -23,7 +23,7 @@ from ..engine import (
     compress_rules,
     register_stage,
 )
-from ._harness import KernelProbeGroup, build_gemm_harness
+from ._harness import KernelProbeGroup, build_gemm_harness, build_multi_gemm_harness
 
 # (rows, wide_k_8192) sweep grid matching AmdGemmRule axes:
 # - rows <= 64 short batches (including M=1..16 Split-K decode)
@@ -192,7 +192,60 @@ GEMM = register_stage(
     )
 )
 
+
+# ---------------------------------------------------------------------------
+# AMD RDNA4 Multi-Projection Small-Batch GEMM (writable -> multi_gemm)
+# ---------------------------------------------------------------------------
+
+
+def _prepare_amd_multi_gemm(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[str, amd_tuning.AmdMultiGemmTuning]:
+    prod = amd_tuning.resolve_arch_tuning(target)
+    if prod is None:
+        raise ValueError(f"Unsupported AMD target {target}")
+
+    @cache
+    def make_vendor(cfg: amd_tuning.AmdMultiGemmTuning) -> amd_backend.AmdBackend:
+        return amd_backend.make_backend(replace(prod, multi_gemm=cfg))
+
+    return build_multi_gemm_harness(dev, target, make_backend_for_cfg=make_vendor, seed_base=840)
+
+
+MULTI_GEMM = register_stage(
+    StageDefinition[str, amd_tuning.AmdMultiGemmTuning](
+        stage_id="convrot_int8_linear.multi_gemm",
+        backends=("hip",),
+        description=(
+            "Tune AMD RDNA4 2..4-projection INT8 small-batch multi_gemm tiles with spill checks."
+        ),
+        tuning=amd_tuning,
+        patch_field="multi_gemm",
+        shapes=("multi_gemm",),
+        space=(
+            CandidateFamily(
+                amd_tuning.AmdMultiGemmTuning,
+                axes={
+                    "block_m": (16, 32),
+                    "block_n": (32, 64, 128),
+                    "block_k": (64, 128, 256),
+                    "num_warps": (4, 8),
+                    "num_stages": (1, 2, 3),
+                    "explicit_bias_fma": False,
+                },
+            ),
+        ),
+        spill_key=lambda _s, c: c,
+        prod_cfg=lambda arch, _s: arch.multi_gemm,
+        build_patch=lambda rep: asdict(rep.results[0].winner),
+        candidate_patch=lambda _s, cfg: asdict(cfg),
+        prepare=_prepare_amd_multi_gemm,
+        coarse_anchor_only=False,
+    )
+)
+
 __all__ = [
     "GEMM",
+    "MULTI_GEMM",
     "build_amd_gemm_rules",
 ]
