@@ -1629,7 +1629,7 @@ def test_four_role_boundary_detectors_catch_violations() -> None:
         _four_role_ops_validation_purity_violations(
             "import torch\n",
             role="validation",
-            import_targets={"piper_kernels.ops._linear._dispatch.validate_linear_operands"},
+            import_targets={"piper_kernels.ops._linear.validation.validate_linear_operands"},
         )
         == []
     )

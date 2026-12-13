@@ -9,7 +9,7 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import is_fake_or_compiling, reject_autograd, require_strided
-from piper_kernels.ops._linear._dispatch import (
+from piper_kernels.ops._linear.validation import (
     apply_linear_autocast,
     bind_linear_arguments,
     validate_linear_operands,

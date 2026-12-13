@@ -18,7 +18,6 @@ from piper_kernels.collectives import CollectiveMailbox
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from . import dispatch
-from ._dispatch import linear_autocast_dtype
 from .validation import (
     LinearProjectionSpec,
     NormSpec,
@@ -26,6 +25,7 @@ from .validation import (
     autocast_effective_dtype,
     cast_for_autocast,
     check_norm_options,
+    linear_autocast_dtype,
     normalize_projection,
     parse_collective_spec,
     parse_norm_spec,

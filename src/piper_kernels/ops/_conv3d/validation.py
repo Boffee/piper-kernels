@@ -1,23 +1,20 @@
-"""Unified 3-D convolution operator across dense and quantized weights."""
+"""Pure-Python stride, padding, GroupNorm, and dense operand validation for ``conv3d``."""
 
 from __future__ import annotations
 
 from typing import Literal, cast
 
 import torch
-from torch.nn import functional
 
 from piper_kernels._validation import validate_positive_finite_float
-from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
-from piper_kernels.weights._dispatch import QuantizedWeight
 
-from .convrot.int8 import ops as convrot_ops
 from .convrot.int8.contracts import Padding
 
 type SpatialPaddingMode = Literal["zeros", "reflect"]
 
 
 def _normalize_stride(stride: int | tuple[int, int, int]) -> tuple[int, int, int]:
+    """Validate and normalize Conv3D stride to a positive 3-tuple ``(T, H, W)``."""
     if type(stride) is int:
         values: tuple[object, ...] = (stride, stride, stride)
     elif isinstance(stride, (tuple, list)):
@@ -61,7 +58,8 @@ def _validate_pre_conv_options(
     norm_bias: torch.Tensor | None,
     norm_groups: int | None,
     activation: Literal["silu"] | None,
-) -> bool:
+) -> None:
+    """Validate optional framewise GroupNorm + SiLU coupling."""
     if activation is not None and activation != "silu":
         raise ValueError(f"Conv3D activation must be 'silu' or None, got {activation!r}")
     present = (norm_weight is not None, norm_bias is not None, norm_groups is not None)
@@ -78,10 +76,49 @@ def _validate_pre_conv_options(
         )
     if has_norm and (isinstance(norm_groups, bool) or type(norm_groups) is not int):
         raise TypeError("Conv3D norm_groups must be an integer")
-    return has_norm
 
 
-def _validate_dense_operands(
+def validate_conv3d_options(  # noqa: PLR0913
+    input: torch.Tensor,  # noqa: A002 - match torch.nn.functional.conv3d
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    stride: int | tuple[int, int, int],
+    padding: int | tuple[int, int, int] | Padding,
+    spatial_padding_mode: SpatialPaddingMode,
+    norm_weight: torch.Tensor | None,
+    norm_bias: torch.Tensor | None,
+    norm_groups: int | None,
+    activation: Literal["silu"] | None,
+    residual: torch.Tensor | None,
+) -> tuple[tuple[int, int, int], Padding, bool]:
+    """Validate front-door Conv3D tensor types, stride, padding, and pre-conv options."""
+    if not isinstance(input, torch.Tensor):
+        raise TypeError("Conv3D input must be a torch.Tensor")
+    if not isinstance(weight, torch.Tensor):
+        raise TypeError("Conv3D weight must be a torch.Tensor")
+    if bias is not None and not isinstance(bias, torch.Tensor):
+        raise TypeError("Conv3D bias must be a torch.Tensor or None")
+    if residual is not None and not isinstance(residual, torch.Tensor):
+        raise TypeError("Conv3D residual must be a torch.Tensor or None")
+    if norm_weight is not None and not isinstance(norm_weight, torch.Tensor):
+        raise TypeError("Conv3D norm_weight must be a torch.Tensor or None")
+    if norm_bias is not None and not isinstance(norm_bias, torch.Tensor):
+        raise TypeError("Conv3D norm_bias must be a torch.Tensor or None")
+
+    stride_tuple = _normalize_stride(stride)
+    pads = _normalize_padding(padding)
+    if spatial_padding_mode not in ("zeros", "reflect"):
+        raise ValueError(
+            f"Conv3D spatial_padding_mode must be 'zeros' or 'reflect', "
+            f"got {spatial_padding_mode!r}"
+        )
+    spatial_reflection = spatial_padding_mode == "reflect" and any(pads[:4])
+    _validate_pre_conv_options(norm_weight, norm_bias, norm_groups, activation)
+    return stride_tuple, pads, spatial_reflection
+
+
+def validate_dense_operands(  # noqa: PLR0912, PLR0913
     input: torch.Tensor,  # noqa: A002
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -89,8 +126,13 @@ def _validate_dense_operands(
     stride: tuple[int, int, int],
     padding: Padding,
     spatial_reflection: bool,
+    norm_weight: torch.Tensor | None,
+    norm_bias: torch.Tensor | None,
+    norm_groups: int | None,
+    norm_eps: float,
     residual: torch.Tensor | None,
 ) -> None:
+    """Validate tensor ranks, devices, dtypes, padding, GroupNorm, and residual for dense Conv3D."""
     if input.ndim != 5 or input.layout is not torch.strided or not input.is_floating_point():
         raise ValueError(
             f"Conv3D input must be a 5-D strided floating-point tensor, got {tuple(input.shape)} "
@@ -146,16 +188,21 @@ def _validate_dense_operands(
             raise ValueError(
                 f"Conv3D residual must have shape {expected_shape}, got {tuple(residual.shape)}"
             )
+    if norm_weight is not None:
+        assert norm_bias is not None
+        assert norm_groups is not None
+        _validate_framewise_group_norm(input, norm_weight, norm_bias, norm_groups, norm_eps)
 
 
-def _apply_framewise_group_norm_silu(
+def _validate_framewise_group_norm(
     input: torch.Tensor,  # noqa: A002
     norm_weight: torch.Tensor,
     norm_bias: torch.Tensor,
     norm_groups: int,
     norm_eps: float,
-) -> torch.Tensor:
-    batch, channels, frames, height, width = input.shape
+) -> None:
+    """Validate dense framewise GroupNorm groups, affine tensors, and epsilon."""
+    channels = input.shape[1]
     if norm_groups <= 0 or channels % norm_groups != 0:
         raise ValueError(
             f"Framewise GroupNorm groups must divide {channels} channels, got {norm_groups}"
@@ -174,160 +221,6 @@ def _apply_framewise_group_norm_silu(
         norm_eps,
         "Framewise GroupNorm epsilon must be finite and positive",
     )
-    norm_dtype = torch.promote_types(
-        input.dtype,
-        torch.promote_types(norm_weight.dtype, norm_bias.dtype),
-    )
-    if norm_dtype in (torch.float16, torch.bfloat16):
-        norm_dtype = torch.float32
-    # Fold frames into batch so GroupNorm normalizes each frame over (C // G, H, W).
-    x_frames = input.permute(0, 2, 1, 3, 4).reshape(batch * frames, channels, height, width)
-    x_frames = functional.group_norm(
-        x_frames.to(dtype=norm_dtype),
-        norm_groups,
-        norm_weight.to(dtype=norm_dtype),
-        norm_bias.to(dtype=norm_dtype),
-        norm_eps,
-    )
-    x_frames = functional.silu(x_frames).to(dtype=input.dtype)
-    return x_frames.reshape(batch, frames, channels, height, width).permute(0, 2, 1, 3, 4)
 
 
-def _dense_conv3d(  # noqa: PLR0913
-    input: torch.Tensor,  # noqa: A002
-    weight: torch.Tensor,
-    bias: torch.Tensor | None,
-    *,
-    stride: tuple[int, int, int],
-    padding: Padding,
-    spatial_reflection: bool,
-    norm_weight: torch.Tensor | None,
-    norm_bias: torch.Tensor | None,
-    norm_groups: int | None,
-    norm_eps: float,
-    residual: torch.Tensor | None,
-) -> torch.Tensor:
-    _validate_dense_operands(
-        input,
-        weight,
-        bias,
-        stride=stride,
-        padding=padding,
-        spatial_reflection=spatial_reflection,
-        residual=residual,
-    )
-    x = input
-    if norm_weight is not None:
-        assert norm_bias is not None
-        assert norm_groups is not None
-        x = _apply_framewise_group_norm_silu(x, norm_weight, norm_bias, norm_groups, norm_eps)
-
-    if spatial_reflection:
-        x = functional.pad(x, (*padding[:4], 0, 0), mode="reflect")
-        if any(padding[4:]):
-            x = functional.pad(x, (0, 0, 0, 0, *padding[4:]))
-        out = functional.conv3d(x, weight, bias, stride=stride, padding=0)
-    elif padding[0] == padding[1] and padding[2] == padding[3] and padding[4] == padding[5]:
-        out = functional.conv3d(
-            x, weight, bias, stride=stride, padding=(padding[4], padding[2], padding[0])
-        )
-    else:
-        x = functional.pad(x, padding)
-        out = functional.conv3d(x, weight, bias, stride=stride, padding=0)
-
-    if residual is not None:
-        out = out + residual
-    return out
-
-
-def conv3d(  # noqa: PLR0913
-    input: torch.Tensor,  # noqa: A002 - match torch.nn.functional.conv3d
-    weight: torch.Tensor,
-    bias: torch.Tensor | None = None,
-    *,
-    stride: int | tuple[int, int, int] = (1, 1, 1),
-    padding: int | tuple[int, int, int] | tuple[int, int, int, int, int, int] = (0, 0, 0),
-    spatial_padding_mode: SpatialPaddingMode = "zeros",
-    norm_weight: torch.Tensor | None = None,
-    norm_bias: torch.Tensor | None = None,
-    norm_groups: int | None = None,
-    norm_eps: float = 1e-5,
-    activation: Literal["silu"] | None = None,
-    residual: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Apply a 3-D convolution across dense floating-point or quantized weights.
-
-    Supports dense 5-D floating-point ``torch.Tensor`` weights (with autograd) and
-    static-scale 5-D ``ConvRotInt8Tensor`` weights (inference-only on supported
-    CUDA/ROCm GPUs, returning ``float16``).
-
-    ``padding`` follows PyTorch conventions:
-    - ``int``: symmetric padding on all six faces ``(p, p, p, p, p, p)``.
-    - 3-tuple ``(T, H, W)``: symmetric padding per axis matching ``F.conv3d``.
-    - 6-tuple ``(W_left, W_right, H_top, H_bottom, T_front, T_back)``: explicit
-      asymmetric padding matching ``F.pad`` (e.g. ``(1, 1, 1, 1, 2, 0)`` for causal
-      3x3x3 video convolution with spatial borders).
-
-    Temporal borders always zero-pad; spatial borders use ``spatial_padding_mode``
-    (``"zeros"`` or ``"reflect"``). Optionally fuses framewise GroupNorm + SiLU
-    (normalizing each ``(N, T)`` frame over ``(C // norm_groups, H, W)``) when
-    ``norm_weight``, ``norm_bias``, ``norm_groups``, and ``activation="silu"``
-    are supplied together, and optionally adds ``residual`` to the output.
-    """
-    if not isinstance(input, torch.Tensor):
-        raise TypeError("Conv3D input must be a torch.Tensor")
-    if not isinstance(weight, torch.Tensor):
-        raise TypeError("Conv3D weight must be a torch.Tensor")
-    if bias is not None and not isinstance(bias, torch.Tensor):
-        raise TypeError("Conv3D bias must be a torch.Tensor or None")
-    if residual is not None and not isinstance(residual, torch.Tensor):
-        raise TypeError("Conv3D residual must be a torch.Tensor or None")
-    if norm_weight is not None and not isinstance(norm_weight, torch.Tensor):
-        raise TypeError("Conv3D norm_weight must be a torch.Tensor or None")
-    if norm_bias is not None and not isinstance(norm_bias, torch.Tensor):
-        raise TypeError("Conv3D norm_bias must be a torch.Tensor or None")
-
-    stride_tuple = _normalize_stride(stride)
-    pads = _normalize_padding(padding)
-    if spatial_padding_mode not in ("zeros", "reflect"):
-        raise ValueError(
-            f"Conv3D spatial_padding_mode must be 'zeros' or 'reflect', "
-            f"got {spatial_padding_mode!r}"
-        )
-    spatial_reflection = spatial_padding_mode == "reflect" and any(pads[:4])
-    has_norm = _validate_pre_conv_options(norm_weight, norm_bias, norm_groups, activation)
-
-    if isinstance(weight, ConvRotInt8Tensor):
-        return convrot_ops.run_convrot_int8_conv3d(
-            input,
-            weight,
-            bias,
-            stride=stride_tuple,
-            padding=pads,
-            spatial_reflection=spatial_reflection,
-            residual=residual,
-            norm_weight=norm_weight if has_norm else None,
-            norm_bias=norm_bias if has_norm else None,
-            norm_groups=norm_groups if (has_norm and norm_groups is not None) else 0,
-            norm_epsilon=norm_eps if has_norm else 1e-5,
-        )
-
-    if isinstance(weight, QuantizedWeight):
-        raise TypeError(f"Conv3D does not support quantized weight type {type(weight).__name__}")
-
-    return _dense_conv3d(
-        input,
-        weight,
-        bias,
-        stride=stride_tuple,
-        padding=pads,
-        spatial_reflection=spatial_reflection,
-        norm_weight=norm_weight,
-        norm_bias=norm_bias,
-        norm_groups=norm_groups,
-        norm_eps=norm_eps,
-        residual=residual,
-    )
-
-
-__all__ = ["SpatialPaddingMode", "conv3d"]
+__all__ = ["SpatialPaddingMode", "validate_conv3d_options", "validate_dense_operands"]

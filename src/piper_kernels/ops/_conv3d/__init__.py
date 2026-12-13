@@ -1,5 +1,13 @@
-"""Unified 3-D convolution operator across dense and quantized weights."""
+"""Unified 3-D convolution operator across dense and quantized weights.
 
-from ._ops import SpatialPaddingMode, conv3d
+Module map:
+- ``ops.py``: Public :func:`conv3d` front door.
+- ``validation.py``: Pure-Python stride, padding, GroupNorm, and dense operand validation.
+- ``dispatch.py``: Dense PyTorch and quantized ConvRot INT8 Conv3D execution dispatch.
+"""
+
+from __future__ import annotations
+
+from .ops import SpatialPaddingMode, conv3d
 
 __all__ = ["SpatialPaddingMode", "conv3d"]

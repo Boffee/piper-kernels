@@ -13,7 +13,7 @@ from piper_kernels._input_activations import (
     validate_activation_spec,
 )
 from piper_kernels._validation import reject_autograd
-from piper_kernels.ops._linear._dispatch import (
+from piper_kernels.ops._linear.validation import (
     apply_linear_autocast,
     bind_linear_arguments,
     validate_linear_operands,
