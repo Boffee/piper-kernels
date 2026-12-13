@@ -1,0 +1,428 @@
+"""CPU unit tests for sparse indexer tuning tables, invariants, and 7-GPU planner parity."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from piper_kernels._triton.targets import (
+    SUPPORTED_AMD_ARCHITECTURES,
+    SUPPORTED_NVIDIA_ARCHITECTURES,
+    AcceleratorTarget,
+)
+from piper_kernels.attention._sparse_indexer._amd import backend as amd_backend
+from piper_kernels.attention._sparse_indexer._amd import tuning as amd_tuning
+from piper_kernels.attention._sparse_indexer._nvidia import backend as nv_backend
+from piper_kernels.attention._sparse_indexer._nvidia import tuning as nv_tuning
+from piper_kernels.attention._sparse_indexer.contracts import (
+    PARALLEL_HIST_MAX_TOP_K,
+    SHARED_STAGES,
+    SINGLE_TILE_MAX_K,
+    SparseIndexerRadixInputs,
+    SparseIndexerRadixPlan,
+    SparseIndexerScoreInputs,
+    SparseIndexerScorePlan,
+    hist_workspace_stride,
+)
+
+_NV_ARCH_SMS: tuple[tuple[str, int], ...] = (
+    ("sm80", 108),
+    ("sm86", 80),
+    ("sm89", 128),
+    ("sm120", 170),
+    ("sm121", 48),
+)
+_AMD_ARCH_WGPS: tuple[tuple[str, int], ...] = (
+    ("gfx1200", 28),
+    ("gfx1201", 32),
+)
+
+
+def test_contracts_constants_and_stage_vocabulary() -> None:
+    """Verify shared stage vocabulary, ABI constants, and histogram stride helper."""
+    assert set(SHARED_STAGES) == {"score", "radix"}
+    assert set(nv_tuning.VENDOR_STAGES) == {"use_pdl"}
+    assert not amd_tuning.VENDOR_STAGES
+    assert PARALLEL_HIST_MAX_TOP_K == 2048
+    assert SINGLE_TILE_MAX_K == 4096
+    assert hist_workspace_stride(10) == 1026
+    assert hist_workspace_stride(11) == 2050
+    assert set(nv_tuning.ARCH_TUNINGS) == set(SUPPORTED_NVIDIA_ARCHITECTURES)
+    assert set(amd_tuning.ARCH_TUNINGS) == set(SUPPORTED_AMD_ARCHITECTURES)
+
+
+def test_nvidia_production_score_plans_across_canonical_gpus() -> None:
+    """Verify bit-exact NVIDIA score plans across sm80/sm86/sm89/sm120/sm121 and all regimes."""
+    for arch, _ in _NV_ARCH_SMS:
+        target = AcceleratorTarget("cuda", arch)
+        expected_h32_warps = 8 if arch == "sm89" else 4
+
+        # FP32 & multi-H (> 64 heads) stay 0-spill at K=64, 4w, 2s.
+        assert nv_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=16, k_blocks=1024, h_idx=4, d_idx=128, is_fp32=True),
+        ) == SparseIndexerScorePlan(
+            block_q=16,
+            block_h=4,
+            block_k=64,
+            block_d=32,
+            num_warps=4,
+            num_stages=2,
+            swap_grid=True,
+        )
+        assert nv_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=8, k_blocks=1024, h_idx=128, d_idx=128, is_int8=True),
+        ) == SparseIndexerScorePlan(
+            block_q=1,
+            block_h=64,
+            block_k=64,
+            block_d=64,
+            num_warps=4,
+            num_stages=2,
+            swap_grid=True,
+        )
+
+        # Tiny K_blocks <= 64 keeps block_k=64 and skips K-reuse.
+        assert nv_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=64, k_blocks=64, h_idx=4, d_idx=128, is_int8=True),
+        ) == SparseIndexerScorePlan(
+            block_q=16,
+            block_h=4,
+            block_k=64,
+            block_d=64,
+            num_warps=4,
+            num_stages=3,
+            swap_grid=True,
+        )
+
+        # Single-H BF16 H=32 prefill: 8 warps on sm89 vs 4 warps on sm80/sm86/sm120/sm121.
+        assert nv_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=16, k_blocks=1024, h_idx=32, d_idx=128),
+        ) == SparseIndexerScorePlan(
+            block_q=2,
+            block_h=32,
+            block_k=128,
+            block_d=32,
+            num_warps=expected_h32_warps,
+            num_stages=3,
+            swap_grid=True,
+        )
+        # Same sm89 8-warp override on INT8 H=32 prefill (M=64 tile).
+        assert nv_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=16, k_blocks=1024, h_idx=32, d_idx=128, is_int8=True),
+        ) == SparseIndexerScorePlan(
+            block_q=2,
+            block_h=32,
+            block_k=128,
+            block_d=64,
+            num_warps=expected_h32_warps,
+            num_stages=3,
+            swap_grid=True,
+        )
+
+        # INT8 H=64 K-reuse Q_SUBS ladder (2, 4, 8, 16) for D <= 128.
+        for q_chunk, expected_q_subs in ((2, 2), (3, 2), (4, 4), (7, 4), (8, 8), (15, 8), (32, 16)):
+            assert nv_backend.BACKEND.plan_score(
+                target,
+                SparseIndexerScoreInputs(
+                    q_chunk=q_chunk, k_blocks=1024, h_idx=64, d_idx=96, is_int8=True
+                ),
+            ) == SparseIndexerScorePlan(
+                block_q=1,
+                block_h=64,
+                block_k=128,
+                block_d=128,
+                num_warps=4,
+                num_stages=2,
+                swap_grid=True,
+                q_subs=expected_q_subs,
+            )
+
+        # INT8 H=4 Qwen4 K-reuse Q_SUBS=2 at q_chunk >= 32, D <= 128.
+        assert nv_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=64, k_blocks=1024, h_idx=4, d_idx=128, is_int8=True),
+        ) == SparseIndexerScorePlan(
+            block_q=16,
+            block_h=4,
+            block_k=128,
+            block_d=128,
+            num_warps=4,
+            num_stages=2,
+            swap_grid=True,
+            q_subs=2,
+        )
+
+        # INT8 H=16 prefill expands block_q to 8 (M=128 -> 8 warps).
+        assert nv_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=8, k_blocks=1024, h_idx=16, d_idx=128, is_int8=True),
+        ) == SparseIndexerScorePlan(
+            block_q=8,
+            block_h=16,
+            block_k=128,
+            block_d=64,
+            num_warps=8,
+            num_stages=3,
+            swap_grid=True,
+        )
+
+        # INT8 D=256 skips single-D-tile K-reuse.
+        assert nv_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=64, k_blocks=1024, h_idx=4, d_idx=256, is_int8=True),
+        ) == SparseIndexerScorePlan(
+            block_q=16,
+            block_h=4,
+            block_k=128,
+            block_d=64,
+            num_warps=4,
+            num_stages=3,
+            swap_grid=True,
+        )
+
+
+def test_nvidia_production_radix_and_pdl_plans_across_canonical_gpus() -> None:
+    """Verify bit-exact NVIDIA radix, fused decode score+hist, and PDL plans on all 5 GPUs."""
+    for arch, num_sms in _NV_ARCH_SMS:
+        target = AcceleratorTarget("cuda", arch)
+        expect_pdl = arch in ("sm120", "sm121")
+
+        # Small-row decode up to K=8192 uses single-tile 1-CTA 16-warp radix, zero workspace.
+        short_plan = nv_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=8192, top_k=256, q_chunk=1),
+            num_sms=num_sms,
+        )
+        assert short_plan == SparseIndexerRadixPlan(
+            use_parallel_hist=False,
+            num_splits=1,
+            cand_cap=0,
+            block_n=1024,
+            finalize_block_n=2048,
+            finalize_reg_cap=2048,
+            hist_warps=8,
+            filter_warps=8,
+            finalize_warps=8,
+            single_cta_block_n=8192,
+            single_cta_reg_cap=2048,
+            single_cta_warps=16,
+            hist_bits=10,
+            fused_score_hist_splits=min(64, max(1, num_sms)),
+            fused_score_hist_max_h=64,
+            fused_score_hist_block_k=128,
+            use_pdl=expect_pdl,
+        )
+
+        # Long DSA decode (top_k=2048, K=131072): parallel 11-bit hist + fused score+hist + PDL.
+        dsa_plan = nv_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=131072, top_k=2048, q_chunk=1),
+            num_sms=num_sms,
+        )
+        assert dsa_plan.use_parallel_hist is True
+        assert dsa_plan.hist_bits == 11
+        assert dsa_plan.block_n == 2048
+        assert dsa_plan.finalize_reg_cap == 4096
+        assert dsa_plan.use_pdl is expect_pdl
+        assert dsa_plan.fused_score_hist_max_h == 64
+        assert dsa_plan.fused_score_hist_block_k == 128
+
+        # High-row prefill disables PDL even on sm120/sm121 and disables Q=1 fusion.
+        prefill_plan = nv_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=64, k_blocks=16384, top_k=256, q_chunk=64),
+            num_sms=num_sms,
+        )
+        assert prefill_plan.use_parallel_hist is False
+        assert prefill_plan.use_pdl is False
+        assert prefill_plan.fused_score_hist_splits == 0
+        assert prefill_plan.filter_warps == 4
+        assert prefill_plan.finalize_warps == 4
+        assert prefill_plan.single_cta_block_n == 2048
+        assert prefill_plan.single_cta_warps == 4
+        assert prefill_plan.cand_cap == 4096
+
+
+def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
+    """Verify bit-exact AMD RDNA4 score (8 MiB L2 threshold) and CU-scaled radix plans."""
+    for arch, num_wgps in _AMD_ARCH_WGPS:
+        target = AcceleratorTarget("hip", arch)
+        eff_cus = num_wgps * 2
+
+        # Exactly 8 MiB key buffer (32768 * 128 * 2 bytes) keeps standard (K, Q) grid order.
+        at_threshold = amd_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=16, k_blocks=32768, h_idx=4, d_idx=128),
+        )
+        assert at_threshold == SparseIndexerScorePlan(
+            block_q=16,
+            block_h=4,
+            block_k=64,
+            block_d=64,
+            num_warps=4,
+            num_stages=2,
+            swap_grid=False,
+        )
+        # Just above 8 MiB switches to swapped (Q, K) grid order for L2/Infinity-Cache K reuse.
+        above_threshold = amd_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=16, k_blocks=32769, h_idx=4, d_idx=128),
+        )
+        assert above_threshold.swap_grid is True
+
+        # FP32 uses 8 warps and max BLOCK_D=32; INT8 uses 4 warps and 1-byte key element size.
+        fp32_plan = amd_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=4, k_blocks=1024, h_idx=4, d_idx=128, is_fp32=True),
+        )
+        assert fp32_plan.num_warps == 8
+        assert fp32_plan.block_d == 32
+        int8_plan = amd_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=16, k_blocks=65536, h_idx=16, d_idx=128, is_int8=True),
+        )
+        assert int8_plan.num_warps == 4
+        assert int8_plan.block_d == 64
+        # 65536 * 128 * 1 byte == 8 MiB -> swap_grid=False.
+        assert int8_plan.swap_grid is False
+
+        # Short single-tile decode (K <= 4096): 1-CTA 8-warp, fused_bk=64.
+        short_radix = amd_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=4096, top_k=128, q_chunk=1),
+            num_sms=num_wgps,
+        )
+        assert short_radix == SparseIndexerRadixPlan(
+            use_parallel_hist=False,
+            num_splits=1,
+            cand_cap=0,
+            block_n=2048,
+            finalize_block_n=1024,
+            finalize_reg_cap=2048,
+            hist_warps=4,
+            filter_warps=4,
+            finalize_warps=8,
+            single_cta_block_n=4096,
+            single_cta_reg_cap=2048,
+            single_cta_warps=8,
+            hist_bits=10,
+            fused_score_hist_splits=eff_cus,
+            fused_score_hist_max_h=16,
+            fused_score_hist_block_k=64,
+        )
+
+        # Medium parallel decode (K=32768): capped at 32 fused splits to avoid atomic contention.
+        med_radix = amd_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=32768, top_k=256, q_chunk=1),
+            num_sms=num_wgps,
+        )
+        assert med_radix.use_parallel_hist is True
+        assert med_radix.num_splits == 16
+        assert med_radix.fused_score_hist_splits == 32
+        assert med_radix.fused_score_hist_block_k == 128
+
+        # Long parallel decode (K=131072): saturates all CUs (56 on gfx1200, 64 on gfx1201).
+        long_radix = amd_backend.BACKEND.plan_radix(
+            target,
+            SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=131072, top_k=256, q_chunk=1),
+            num_sms=num_wgps,
+        )
+        assert long_radix.use_parallel_hist is True
+        assert long_radix.num_splits == eff_cus
+        assert long_radix.fused_score_hist_splits == eff_cus
+
+
+def test_make_backend_overrides_produce_distinct_plans() -> None:
+    """Verify explicit tuning overrides via make_backend alter emitted plans cleanly."""
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    base_nv = nv_tuning.ARCH_TUNINGS["sm120"]
+    alt_nv = nv_backend.make_backend(
+        replace(
+            base_nv,
+            use_pdl=False,
+            score=replace(base_nv.score, single_h_block_k=64, h32_prefill_warps=8),
+            radix=replace(base_nv.radix, small_rows_block_n=2048, hist_bits_large_topk=10),
+        )
+    )
+    score_in = SparseIndexerScoreInputs(q_chunk=16, k_blocks=1024, h_idx=32, d_idx=128)
+    assert nv_backend.BACKEND.plan_score(sm120, score_in) != alt_nv.plan_score(sm120, score_in)
+    radix_in = SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=32768, top_k=2048, q_chunk=1)
+    p_base = nv_backend.BACKEND.plan_radix(sm120, radix_in, num_sms=170)
+    p_alt = alt_nv.plan_radix(sm120, radix_in, num_sms=170)
+    assert p_base.use_pdl is True
+    assert p_alt.use_pdl is False
+    assert p_base.block_n == 1024
+    assert p_alt.block_n == 2048
+    assert p_base.hist_bits == 11
+    assert p_alt.hist_bits == 10
+
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    base_amd = amd_tuning.ARCH_TUNINGS["gfx1201"]
+    alt_amd = amd_backend.make_backend(
+        replace(
+            base_amd,
+            score=replace(base_amd.score, swap_grid_key_bytes_threshold=0, block_k=128),
+            radix=replace(base_amd.radix, parallel_max_rows=8, row1_max_splits=32),
+        )
+    )
+    amd_score_in = SparseIndexerScoreInputs(q_chunk=16, k_blocks=4096, h_idx=4, d_idx=128)
+    assert amd_backend.BACKEND.plan_score(gfx1201, amd_score_in).swap_grid is False
+    assert alt_amd.plan_score(gfx1201, amd_score_in).swap_grid is True
+    amd_radix_in = SparseIndexerRadixInputs(max_chunk_rows=16, k_blocks=16384, top_k=256, q_chunk=1)
+    assert (
+        amd_backend.BACKEND.plan_radix(gfx1201, amd_radix_in, num_sms=32).use_parallel_hist is True
+    )
+    assert alt_amd.plan_radix(gfx1201, amd_radix_in, num_sms=32).use_parallel_hist is False
+
+
+def test_validate_tuning_and_unsupported_target_rejection() -> None:
+    """Verify validate_tuning rejects illegal tables and planners reject unsupported GPUs."""
+    nv_base = nv_tuning.ARCH_TUNINGS["sm80"]
+    with pytest.raises(ValueError, match="use_pdl"):
+        nv_tuning.validate_tuning(replace(nv_base, use_pdl=True), arch="sm80")
+    with pytest.raises(ValueError, match="single_h_block_k"):
+        nv_tuning.validate_tuning(
+            replace(nv_base, score=replace(nv_base.score, single_h_block_k=32)), arch="sm80"
+        )
+    with pytest.raises(ValueError, match="hist_bits_large_topk"):
+        nv_tuning.validate_tuning(
+            replace(nv_base, radix=replace(nv_base.radix, hist_bits_large_topk=12)), arch="sm80"
+        )
+    with pytest.raises(ValueError, match="Unsupported NVIDIA architecture"):
+        nv_tuning.validate_tuning(nv_base, arch="sm90")
+
+    amd_base = amd_tuning.ARCH_TUNINGS["gfx1200"]
+    with pytest.raises(ValueError, match="swap_grid_key_bytes_threshold"):
+        amd_tuning.validate_tuning(
+            replace(amd_base, score=replace(amd_base.score, swap_grid_key_bytes_threshold=-1)),
+            arch="gfx1200",
+        )
+    with pytest.raises(ValueError, match="fused_med_max_splits"):
+        amd_tuning.validate_tuning(
+            replace(
+                amd_base,
+                radix=replace(amd_base.radix, fused_med_max_splits=64, fused_max_cu_splits=32),
+            ),
+            arch="gfx1200",
+        )
+    with pytest.raises(ValueError, match="Unsupported AMD architecture"):
+        amd_tuning.validate_tuning(amd_base, arch="gfx1100")
+
+    unsupported = AcceleratorTarget("cuda", "sm90")
+    assert nv_tuning.resolve_arch_tuning(unsupported) is None
+    assert amd_tuning.resolve_arch_tuning(unsupported) is None
+    with pytest.raises(ValueError, match="no NVIDIA tuning"):
+        nv_backend.BACKEND.plan_score(
+            unsupported, SparseIndexerScoreInputs(q_chunk=1, k_blocks=64, h_idx=4, d_idx=64)
+        )
+    with pytest.raises(ValueError, match="no AMD RDNA4 tuning"):
+        amd_backend.BACKEND.plan_radix(
+            unsupported, SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=64, top_k=16)
+        )

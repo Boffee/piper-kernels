@@ -9,35 +9,33 @@
 from __future__ import annotations
 
 from .compress import (
-    _compress_keys_kernel,
-    _finalize_tail_and_counts_kernel,
+    compress_keys_kernel,
+    finalize_tail_and_counts_kernel,
 )
 from .radix import (
-    _sparse_indexer_radix_1cta_kernel,
-    _sparse_indexer_radix_filter_kernel,
-    _sparse_indexer_radix_finalize_kernel,
-    _sparse_indexer_radix_hist_kernel,
-    _sparse_indexer_short_fill_kernel,
-    _sparse_indexer_zero_hist_kernel,
-    hist_workspace_stride,
+    sparse_indexer_radix_1cta_kernel,
+    sparse_indexer_radix_filter_kernel,
+    sparse_indexer_radix_finalize_kernel,
+    sparse_indexer_radix_hist_kernel,
+    sparse_indexer_short_fill_kernel,
+    sparse_indexer_zero_hist_kernel,
 )
 from .score import (
-    _sparse_indexer_quantize_q_int8_kernel,
-    _sparse_indexer_score_hist_kernel,
-    _sparse_indexer_score_kernel,
+    sparse_indexer_quantize_q_int8_kernel,
+    sparse_indexer_score_hist_kernel,
+    sparse_indexer_score_kernel,
 )
 
 __all__ = [
-    "_compress_keys_kernel",
-    "_finalize_tail_and_counts_kernel",
-    "_sparse_indexer_quantize_q_int8_kernel",
-    "_sparse_indexer_radix_1cta_kernel",
-    "_sparse_indexer_radix_filter_kernel",
-    "_sparse_indexer_radix_finalize_kernel",
-    "_sparse_indexer_radix_hist_kernel",
-    "_sparse_indexer_score_hist_kernel",
-    "_sparse_indexer_score_kernel",
-    "_sparse_indexer_short_fill_kernel",
-    "_sparse_indexer_zero_hist_kernel",
-    "hist_workspace_stride",
+    "compress_keys_kernel",
+    "finalize_tail_and_counts_kernel",
+    "sparse_indexer_quantize_q_int8_kernel",
+    "sparse_indexer_radix_1cta_kernel",
+    "sparse_indexer_radix_filter_kernel",
+    "sparse_indexer_radix_finalize_kernel",
+    "sparse_indexer_radix_hist_kernel",
+    "sparse_indexer_score_hist_kernel",
+    "sparse_indexer_score_kernel",
+    "sparse_indexer_short_fill_kernel",
+    "sparse_indexer_zero_hist_kernel",
 ]

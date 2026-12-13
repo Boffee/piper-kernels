@@ -1,0 +1,117 @@
+"""Shared Triton-free contracts and ABI constants for ``sparse_indexer``."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Protocol
+
+from piper_kernels._triton.targets import AcceleratorTarget
+
+SHARED_STAGES: frozenset[str] = frozenset({"score", "radix"})
+
+# Maximum top_k handled by Stage 3 in-register tl.sort on compacted candidates.
+PARALLEL_HIST_MAX_TOP_K = 2048
+# Maximum K_blocks handled by single-tile 4x8-bit in-register radix (zero candidate workspace).
+SINGLE_TILE_MAX_K = 4096
+
+
+def hist_workspace_stride(hist_bits: int) -> int:
+    """Return int32 row stride ``(1 << hist_bits) + 2`` for parallel radix histogram workspace."""
+    return (1 << hist_bits) + 2
+
+
+@dataclass(frozen=True, slots=True)
+class SparseIndexerScoreInputs:
+    """CPU shape and dtype metadata needed to plan sparse indexer score launches."""
+
+    q_chunk: int
+    k_blocks: int
+    h_idx: int
+    d_idx: int
+    is_int8: bool = False
+    is_fp32: bool = False
+
+    @property
+    def key_element_size(self) -> int:
+        """Return pooled key element size in bytes (1 for int8, 4 for float32, else 2)."""
+        if self.is_int8:
+            return 1
+        return 4 if self.is_fp32 else 2
+
+
+@dataclass(frozen=True, slots=True)
+class SparseIndexerRadixInputs:
+    """CPU shape metadata needed to plan sparse indexer radix top-k launches."""
+
+    max_chunk_rows: int
+    k_blocks: int
+    top_k: int
+    q_chunk: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class SparseIndexerScorePlan:
+    """Resolved launch plan for ``sparse_indexer_score_kernel``."""
+
+    block_q: int
+    block_h: int
+    block_k: int
+    block_d: int
+    num_warps: int
+    num_stages: int
+    swap_grid: bool
+    q_subs: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class SparseIndexerRadixPlan:
+    """Resolved launch plan for sparse indexer radix top-k selection."""
+
+    use_parallel_hist: bool
+    num_splits: int
+    cand_cap: int
+    block_n: int
+    finalize_block_n: int
+    finalize_reg_cap: int
+    hist_warps: int
+    filter_warps: int
+    finalize_warps: int
+    single_cta_block_n: int
+    single_cta_reg_cap: int
+    single_cta_warps: int
+    hist_bits: int = 10
+    fused_score_hist_splits: int = 0
+    fused_score_hist_max_h: int = 0
+    fused_score_hist_block_k: int = 128
+    use_pdl: bool = False
+
+
+class SparseIndexerBackend(Protocol):
+    """Vendor planner protocol resolving score and radix launch plans."""
+
+    def plan_score(
+        self,
+        target: AcceleratorTarget,
+        inputs: SparseIndexerScoreInputs,
+    ) -> SparseIndexerScorePlan: ...
+
+    def plan_radix(
+        self,
+        target: AcceleratorTarget,
+        inputs: SparseIndexerRadixInputs,
+        *,
+        num_sms: int = 0,
+    ) -> SparseIndexerRadixPlan: ...
+
+
+__all__ = [
+    "PARALLEL_HIST_MAX_TOP_K",
+    "SHARED_STAGES",
+    "SINGLE_TILE_MAX_K",
+    "SparseIndexerBackend",
+    "SparseIndexerRadixInputs",
+    "SparseIndexerRadixPlan",
+    "SparseIndexerScoreInputs",
+    "SparseIndexerScorePlan",
+    "hist_workspace_stride",
+]

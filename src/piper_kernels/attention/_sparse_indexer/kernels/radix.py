@@ -16,11 +16,6 @@ from ._common import _as_i64, _load_row_bounds, _row_open_tail
 _SORTABLE_ZERO_U32 = tl.constexpr(0x80000000)
 
 
-def hist_workspace_stride(hist_bits: int) -> int:
-    """Return int32 row stride ``(1 << hist_bits) + 2`` for parallel radix histogram workspace."""
-    return (1 << hist_bits) + 2
-
-
 @triton.jit
 def _zero_hist_row(row_h, NUM_BINS: tl.constexpr):
     """Zero one per-row histogram + metadata slice (``NUM_BINS + 2`` int32s)."""
@@ -31,7 +26,7 @@ def _zero_hist_row(row_h, NUM_BINS: tl.constexpr):
 
 
 @triton.jit
-def _sparse_indexer_zero_hist_kernel(
+def sparse_indexer_zero_hist_kernel(
     hist_ptr,  # [B * Q_chunk, 2^HIST_BITS + 2] int32
     stride_hist_row,
     HIST_BITS: tl.constexpr,
@@ -364,7 +359,7 @@ def _radix_select_id_tiebreak(
 
 
 @triton.jit
-def _sparse_indexer_short_fill_kernel(
+def sparse_indexer_short_fill_kernel(
     q_offsets_ptr,  # [B] int32 or dummy
     num_key_blocks_ptr,  # [B] int32 or dummy
     out_ids_ptr,  # [B, Q, top_k] int32
@@ -445,7 +440,7 @@ def _radix_1cta_single_tile_8bit(
 
 
 @triton.jit
-def _sparse_indexer_radix_1cta_kernel(
+def sparse_indexer_radix_1cta_kernel(
     u_ptr,  # [B, Q_chunk, K_blocks] uint32
     cand_u_ptr,  # [B * Q_chunk, cand_cap] uint32 (or dummy when cand_cap == 0)
     cand_ids_ptr,  # [B * Q_chunk, cand_cap] int32 (or dummy when cand_cap == 0)
@@ -674,7 +669,7 @@ def _sparse_indexer_radix_1cta_kernel(
 
 
 @triton.jit
-def _sparse_indexer_radix_hist_kernel(
+def sparse_indexer_radix_hist_kernel(
     u_ptr,  # [B, Q_chunk, K_blocks] uint32
     q_offsets_ptr,  # [B] int32 or dummy
     num_key_blocks_ptr,  # [B] int32 or dummy
@@ -764,7 +759,7 @@ def _sparse_indexer_radix_hist_kernel(
 
 
 @triton.jit
-def _sparse_indexer_radix_filter_kernel(
+def sparse_indexer_radix_filter_kernel(
     u_ptr,  # [B, Q_chunk, K_blocks] uint32
     q_offsets_ptr,  # [B] int32 or dummy
     num_key_blocks_ptr,  # [B] int32 or dummy
@@ -865,7 +860,7 @@ def _sparse_indexer_radix_filter_kernel(
 
 
 @triton.jit
-def _sparse_indexer_radix_finalize_kernel(
+def sparse_indexer_radix_finalize_kernel(
     u_ptr,  # [B, Q_chunk, K_blocks] uint32 (used only on cand_cap overflow fallback)
     hist_ptr,  # [B * Q_chunk, 2^HIST_BITS + 2] int32 (cleared in place when CLEAR_HIST)
     cand_u_ptr,  # [B * Q_chunk, cand_cap] uint32

@@ -2367,20 +2367,20 @@ def test_update_sparse_indexer_keys_launch_counts() -> None:
             256,
             64,
             (
-                (0, False, ["_compress_keys_kernel"]),
-                (1, False, ["_compress_keys_kernel"]),
-                (4, False, ["_compress_keys_kernel"]),
-                (5, False, ["_compress_keys_kernel"]),
-                (6, False, ["_compress_keys_kernel"]),
-                (16, False, ["_compress_keys_kernel"]),
-                (0, True, ["_compress_keys_kernel"]),
-                (1, True, ["_compress_keys_kernel"]),
-                (4, True, ["_compress_keys_kernel"]),
-                (5, True, ["_compress_keys_kernel"]),
-                (6, True, ["_compress_keys_kernel"]),
-                (8, True, ["_compress_keys_kernel"]),
-                (9, True, ["_compress_keys_kernel", "_finalize_tail_and_counts_kernel"]),
-                (12, True, ["_compress_keys_kernel", "_finalize_tail_and_counts_kernel"]),
+                (0, False, ["compress_keys_kernel"]),
+                (1, False, ["compress_keys_kernel"]),
+                (4, False, ["compress_keys_kernel"]),
+                (5, False, ["compress_keys_kernel"]),
+                (6, False, ["compress_keys_kernel"]),
+                (16, False, ["compress_keys_kernel"]),
+                (0, True, ["compress_keys_kernel"]),
+                (1, True, ["compress_keys_kernel"]),
+                (4, True, ["compress_keys_kernel"]),
+                (5, True, ["compress_keys_kernel"]),
+                (6, True, ["compress_keys_kernel"]),
+                (8, True, ["compress_keys_kernel"]),
+                (9, True, ["compress_keys_kernel", "finalize_tail_and_counts_kernel"]),
+                (12, True, ["compress_keys_kernel", "finalize_tail_and_counts_kernel"]),
             ),
         ),
         (
@@ -2388,12 +2388,12 @@ def test_update_sparse_indexer_keys_launch_counts() -> None:
             128,
             128,
             (
-                (1, False, ["_compress_keys_kernel"]),
-                (6, False, ["_compress_keys_kernel"]),
-                (16, False, ["_compress_keys_kernel"]),
-                (1, True, ["_compress_keys_kernel"]),
-                (2, True, ["_compress_keys_kernel"]),
-                (4, True, ["_compress_keys_kernel", "_finalize_tail_and_counts_kernel"]),
+                (1, False, ["compress_keys_kernel"]),
+                (6, False, ["compress_keys_kernel"]),
+                (16, False, ["compress_keys_kernel"]),
+                (1, True, ["compress_keys_kernel"]),
+                (2, True, ["compress_keys_kernel"]),
+                (4, True, ["compress_keys_kernel", "finalize_tail_and_counts_kernel"]),
             ),
         ),
     ):
@@ -2629,6 +2629,6 @@ def test_update_sparse_indexer_keys_dynamic_compile_commit_and_verify() -> None:
                 assert torch.equal(nb_c, nb_ref)
                 assert torch.equal(cache_c.num_tokens, cache_ref.num_tokens)
                 if not commit:
-                    assert launched == ["_compress_keys_kernel"]
+                    assert launched == ["compress_keys_kernel"]
         assert frames_after_first is not None
         assert counter.frame_count == frames_after_first

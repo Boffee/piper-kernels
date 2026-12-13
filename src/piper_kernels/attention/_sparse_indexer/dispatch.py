@@ -1,38 +1,27 @@
-"""Host-side chunking, scratch workspace, and Triton launch orchestration for sparse indexing."""
+"""Shared host orchestration, vendor routing, and kernel launches for sparse indexing."""
 
 # Triton JITFunction grid launches are dynamically typed at the kernel-launch boundary.
 # pyright: reportArgumentType=false, reportCallIssue=false, reportIndexIssue=false
 
 from __future__ import annotations
 
-from functools import lru_cache
-
 import torch
 import triton
 
-from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 
-from ._amd import policy as _amd_policy
-from ._nvidia import policy as _nvidia_policy
-from .kernels import (
-    _compress_keys_kernel,
-    _finalize_tail_and_counts_kernel,
-    _sparse_indexer_quantize_q_int8_kernel,
-    _sparse_indexer_radix_1cta_kernel,
-    _sparse_indexer_radix_filter_kernel,
-    _sparse_indexer_radix_finalize_kernel,
-    _sparse_indexer_radix_hist_kernel,
-    _sparse_indexer_score_hist_kernel,
-    _sparse_indexer_score_kernel,
-    _sparse_indexer_short_fill_kernel,
-    _sparse_indexer_zero_hist_kernel,
+from . import kernels
+from ._amd.backend import BACKEND as _AMD_VENDOR
+from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
+from ._tuning import next_power_of_2
+from .contracts import (
+    SparseIndexerBackend,
+    SparseIndexerRadixInputs,
+    SparseIndexerRadixPlan,
+    SparseIndexerScoreInputs,
+    SparseIndexerScorePlan,
     hist_workspace_stride,
-)
-from .policy import (
-    next_power_of_2,
-    select_portable_radix_schedule,
-    select_portable_score_schedule,
 )
 
 # Cap transient uint32 score workspace to 64 MiB (16M uint32 entries) so 1M-context prefill
@@ -45,17 +34,50 @@ _MAX_SCORE_WORKSPACE_BYTES = 64 * 1024 * 1024
 _SMALL_COMMIT_MAX_NEW_BLOCKS = 2
 
 
-@lru_cache(maxsize=16)
-def _device_sm_count(device_index: int) -> int:
-    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+def _require_sparse_indexer_target(
+    device: torch.device, *, operator: str = "sparse_indexer_topk"
+) -> AcceleratorTarget:
+    target = AcceleratorTarget.from_device(device)
+    if not (target.is_supported and supports_device(device)):
+        raise ValueError(f"{operator} requires a supported CUDA or ROCm GPU, got {device}")
+    return target
 
 
-@lru_cache(maxsize=16)
-def _device_target(device_index: int) -> AcceleratorTarget:
-    return AcceleratorTarget.from_device(torch.device("cuda", device_index))
+def _resolve_backend(
+    target: AcceleratorTarget,
+    backend: SparseIndexerBackend | None,
+) -> SparseIndexerBackend:
+    if backend is not None:
+        return backend
+    if target.is_nvidia_cuda:
+        return _NVIDIA_VENDOR
+    if target.is_amd_hip:
+        return _AMD_VENDOR
+    raise ValueError(f"sparse_indexer_topk has no native backend for {target}")
 
 
-def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
+def select_score_plan(
+    target: AcceleratorTarget,
+    inputs: SparseIndexerScoreInputs,
+    *,
+    backend: SparseIndexerBackend | None = None,
+) -> SparseIndexerScorePlan:
+    """Resolve the vendor score launch plan for ``target`` and ``inputs``."""
+    return _resolve_backend(target, backend).plan_score(target, inputs)
+
+
+def select_radix_plan(
+    target: AcceleratorTarget,
+    inputs: SparseIndexerRadixInputs,
+    *,
+    num_sms: int = 0,
+    backend: SparseIndexerBackend | None = None,
+) -> SparseIndexerRadixPlan:
+    """Resolve the vendor radix launch plan for ``target`` and ``inputs``."""
+    return _resolve_backend(target, backend).plan_radix(target, inputs, num_sms=num_sms)
+
+
+def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
     query: torch.Tensor,
     key: torch.Tensor,
     top_k: int,
@@ -70,11 +92,14 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
     num_key_blocks: torch.Tensor | None,
     return_open_tail: bool,
     key_scales: torch.Tensor | None = None,
+    backend: SparseIndexerBackend | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Launch fused ReLU-sum scoring + deterministic radix ``topk_per_row`` on GPU."""
+    device = query.device
+    target = _require_sparse_indexer_target(device, operator="sparse_indexer_topk")
+
     batch, seq_q, h_idx, d_idx = query.shape
     k_blocks = key.shape[1]
-    device = query.device
 
     out_ids = torch.empty((batch, seq_q, top_k), dtype=torch.int32, device=device)
     out_counts = torch.empty((batch, seq_q), dtype=torch.int32, device=device)
@@ -97,7 +122,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
     if top_k == 0 or k_blocks <= top_k:
         block_n = min(2048, max(64, next_power_of_2(max(top_k, 1))))
         with device_context(device):
-            _sparse_indexer_short_fill_kernel[(seq_q, batch)](
+            kernels.sparse_indexer_short_fill_kernel[(seq_q, batch)](
                 q_off_buf,
                 nkb_buf,
                 out_ids,
@@ -127,33 +152,25 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
     q_chunk_cap = max(1, max_rows // batch)
     q_chunk_size = min(seq_q, q_chunk_cap)
 
-    dev_idx = 0 if device.index is None else int(device.index)
-    target = _device_target(dev_idx)
-    policy_mod = (
-        _nvidia_policy
-        if _nvidia_policy.supports_target(target)
-        else (_amd_policy if _amd_policy.supports_target(target) else None)
-    )
     is_int8_keys = key.dtype is torch.int8
-    if policy_mod is not None:
-        score_sched = policy_mod.select_score_schedule(
-            target,
+    is_fp32_score = not is_int8_keys and query.dtype is torch.float32
+    score_plan = select_score_plan(
+        target,
+        SparseIndexerScoreInputs(
             q_chunk=q_chunk_size,
             k_blocks=k_blocks,
             h_idx=h_idx,
             d_idx=d_idx,
-            dtype=query.dtype,
-            key_dtype=key.dtype,
-        )
-    else:
-        score_sched = select_portable_score_schedule(
-            q_chunk_size, h_idx, d_idx, query.dtype, key_dtype=key.dtype
-        )
+            is_int8=is_int8_keys,
+            is_fp32=is_fp32_score,
+        ),
+        backend=backend,
+    )
 
-    block_q = score_sched.block_q
-    block_h = score_sched.block_h
-    block_k = score_sched.block_k
-    block_d = score_sched.block_d
+    block_q = score_plan.block_q
+    block_h = score_plan.block_h
+    block_k = score_plan.block_k
+    block_d = score_plan.block_d
     if q_chunk_size > block_q:
         q_chunk_size = (q_chunk_size // block_q) * block_q
 
@@ -167,49 +184,49 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
     use_ieee_dot = query.dtype is torch.float32
 
     max_chunk_rows = batch * q_chunk_size
-    if policy_mod is not None:
-        radix_sched = policy_mod.select_radix_schedule(
-            target,
+    radix_plan = select_radix_plan(
+        target,
+        SparseIndexerRadixInputs(
             max_chunk_rows=max_chunk_rows,
             k_blocks=k_blocks,
             top_k=top_k,
-            num_sms=_device_sm_count(dev_idx),
             q_chunk=q_chunk_size,
-        )
-    else:
-        radix_sched = select_portable_radix_schedule(max_chunk_rows, k_blocks, top_k)
+        ),
+        num_sms=device_sm_count(device),
+        backend=backend,
+    )
 
     top_k_pad = max(16, next_power_of_2(top_k))
     clear_hist = seq_q > q_chunk_size
-    use_pdl = radix_sched.use_pdl and not clear_hist
+    use_pdl = radix_plan.use_pdl and not clear_hist
     pdl_opts: dict[str, object] = {"launch_pdl": True} if use_pdl else {}
 
     # Fused INT8 decode score + inline Q quant (+ post-loop Pass-0 hist when parallel).
     use_fused_score = (
         is_int8_keys
-        and radix_sched.fused_score_hist_splits > 0
-        and h_idx <= radix_sched.fused_score_hist_max_h
+        and radix_plan.fused_score_hist_splits > 0
+        and h_idx <= radix_plan.fused_score_hist_max_h
         and d_idx <= 256
     )
-    use_fused_hist = use_fused_score and radix_sched.use_parallel_hist
+    use_fused_hist = use_fused_score and radix_plan.use_parallel_hist
     use_pdl_zero_hist = use_pdl and use_fused_hist
 
     hist_buf: torch.Tensor | None = None
     cand_u: torch.Tensor | None = None
     cand_ids: torch.Tensor | None = None
-    if radix_sched.use_parallel_hist:
-        hist_shape = (max_chunk_rows, hist_workspace_stride(radix_sched.hist_bits))
+    if radix_plan.use_parallel_hist:
+        hist_shape = (max_chunk_rows, hist_workspace_stride(radix_plan.hist_bits))
         hist_buf = (
             torch.empty(hist_shape, dtype=torch.int32, device=device)
             if use_pdl_zero_hist
             else torch.zeros(hist_shape, dtype=torch.int32, device=device)
         )
-    if radix_sched.cand_cap > 0:
+    if radix_plan.cand_cap > 0:
         cand_u = torch.empty(
-            (max_chunk_rows, radix_sched.cand_cap), dtype=torch.uint32, device=device
+            (max_chunk_rows, radix_plan.cand_cap), dtype=torch.uint32, device=device
         )
         cand_ids = torch.empty(
-            (max_chunk_rows, radix_sched.cand_cap), dtype=torch.int32, device=device
+            (max_chunk_rows, radix_plan.cand_cap), dtype=torch.int32, device=device
         )
 
     score_q = query
@@ -227,7 +244,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
     with device_context(device):
         if is_int8_keys and not use_fused_score:
             q_quant_bd = max(16, next_power_of_2(d_idx))
-            _sparse_indexer_quantize_q_int8_kernel[(seq_q * h_idx, batch)](
+            kernels.sparse_indexer_quantize_q_int8_kernel[(seq_q * h_idx, batch)](
                 query,
                 w_buf,
                 score_q,
@@ -258,10 +275,10 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
             cur_rows = batch * cur_q
 
             if use_pdl_zero_hist and hist_buf is not None:
-                _sparse_indexer_zero_hist_kernel[(cur_rows,)](
+                kernels.sparse_indexer_zero_hist_kernel[(cur_rows,)](
                     hist_buf,
                     hist_buf.stride(0),
-                    HIST_BITS=radix_sched.hist_bits,
+                    HIST_BITS=radix_plan.hist_bits,
                     USE_PDL=True,
                     num_warps=4,
                     **pdl_opts,
@@ -271,15 +288,15 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                 fused_bh = max(16, next_power_of_2(h_idx))
                 fused_d_chunks = 1 if d_idx <= 128 else 4
                 fused_bd = max(32, next_power_of_2(d_idx)) if fused_d_chunks == 1 else 64
-                fused_bk = radix_sched.fused_score_hist_block_k
-                # Zero-spill schedule across SM80-121 & gfx120x: D<=128 uses 4w/2s;
+                fused_bk = radix_plan.fused_score_hist_block_k
+                # Zero-spill schedule across sm80/86/89/120/121 & gfx1200/1201: D<=128 uses 4w/2s;
                 # D>128 (4x64 chunks) uses 4w/1s at BK=64 and 8w/1s at BK=128.
                 fused_warps = 8 if (fused_d_chunks > 1 and fused_bk > 64) else 4
                 fused_stages = 1 if fused_d_chunks > 1 else 2
                 h_arg = hist_buf if hist_buf is not None else out_counts
                 h_stride = hist_buf.stride(0) if hist_buf is not None else 0
-                _sparse_indexer_score_hist_kernel[
-                    (radix_sched.fused_score_hist_splits, cur_q, batch)
+                kernels.sparse_indexer_score_hist_kernel[
+                    (radix_plan.fused_score_hist_splits, cur_q, batch)
                 ](
                     query,
                     key,
@@ -308,7 +325,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     h_idx,
                     d_idx,
                     top_k,
-                    radix_sched.fused_score_hist_splits,
+                    radix_plan.fused_score_hist_splits,
                     k_group,
                     window_left,
                     eff_right,
@@ -318,7 +335,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     HAS_NUM_KEY_BLOCKS=has_nkb,
                     EXACT_H=h_idx == fused_bh,
                     EXACT_D=d_idx == fused_bd * fused_d_chunks,
-                    HIST_BITS=radix_sched.hist_bits,
+                    HIST_BITS=radix_plan.hist_bits,
                     BLOCK_H=fused_bh,
                     BLOCK_K=fused_bk,
                     BLOCK_D=fused_bd,
@@ -332,15 +349,15 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     **pdl_opts,
                 )
             else:
-                q_subs = score_sched.q_subs if (is_int8_keys and d_idx <= block_d) else 1
+                q_subs = score_plan.q_subs if (is_int8_keys and d_idx <= block_d) else 1
                 num_k_tiles = triton.cdiv(k_blocks, block_k)
                 num_q_tiles = triton.cdiv(cur_q, block_q * q_subs)
                 score_grid = (
                     (num_q_tiles, num_k_tiles, batch)
-                    if score_sched.swap_grid
+                    if score_plan.swap_grid
                     else (num_k_tiles, num_q_tiles, batch)
                 )
-                _sparse_indexer_score_kernel[score_grid](
+                kernels.sparse_indexer_score_kernel[score_grid](
                     score_q,
                     key,
                     k_sc_buf,
@@ -378,7 +395,7 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     SINGLE_H_CHUNK=h_idx <= block_h,
                     EXACT_H=h_idx == block_h,
                     EXACT_D=(d_idx % block_d) == 0,
-                    SWAP_GRID=score_sched.swap_grid,
+                    SWAP_GRID=score_plan.swap_grid,
                     BLOCK_Q=block_q,
                     BLOCK_H=block_h,
                     BLOCK_K=block_k,
@@ -386,19 +403,19 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     Q_SUBS=q_subs,
                     WAIT_Q_PDL=is_int8_keys and use_pdl,
                     USE_PDL=use_pdl,
-                    num_warps=score_sched.num_warps,
-                    num_stages=score_sched.num_stages,
+                    num_warps=score_plan.num_warps,
+                    num_stages=score_plan.num_stages,
                     **pdl_opts,
                 )
 
             if (
-                radix_sched.use_parallel_hist
+                radix_plan.use_parallel_hist
                 and hist_buf is not None
                 and cand_u is not None
                 and cand_ids is not None
             ):
                 if not use_fused_hist:
-                    _sparse_indexer_radix_hist_kernel[(radix_sched.num_splits, cur_rows)](
+                    kernels.sparse_indexer_radix_hist_kernel[(radix_plan.num_splits, cur_rows)](
                         u_buf,
                         q_off_buf,
                         nkb_buf,
@@ -411,19 +428,19 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                         cur_q,
                         k_blocks,
                         top_k,
-                        radix_sched.num_splits,
+                        radix_plan.num_splits,
                         k_group,
                         window_left,
                         eff_right,
                         HAS_Q_OFFSETS=has_q_off,
                         HAS_NUM_KEY_BLOCKS=has_nkb,
-                        HIST_BITS=radix_sched.hist_bits,
-                        BLOCK_N=radix_sched.block_n,
+                        HIST_BITS=radix_plan.hist_bits,
+                        BLOCK_N=radix_plan.block_n,
                         USE_PDL=use_pdl,
-                        num_warps=radix_sched.hist_warps,
+                        num_warps=radix_plan.hist_warps,
                         **pdl_opts,
                     )
-                _sparse_indexer_radix_filter_kernel[(radix_sched.num_splits, cur_rows)](
+                kernels.sparse_indexer_radix_filter_kernel[(radix_plan.num_splits, cur_rows)](
                     u_buf,
                     q_off_buf,
                     nkb_buf,
@@ -439,20 +456,20 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     cur_q,
                     k_blocks,
                     top_k,
-                    radix_sched.num_splits,
-                    radix_sched.cand_cap,
+                    radix_plan.num_splits,
+                    radix_plan.cand_cap,
                     k_group,
                     window_left,
                     eff_right,
                     HAS_Q_OFFSETS=has_q_off,
                     HAS_NUM_KEY_BLOCKS=has_nkb,
-                    HIST_BITS=radix_sched.hist_bits,
-                    BLOCK_N=radix_sched.block_n,
+                    HIST_BITS=radix_plan.hist_bits,
+                    BLOCK_N=radix_plan.block_n,
                     USE_PDL=use_pdl,
-                    num_warps=radix_sched.filter_warps,
+                    num_warps=radix_plan.filter_warps,
                     **pdl_opts,
                 )
-                _sparse_indexer_radix_finalize_kernel[(cur_rows,)](
+                kernels.sparse_indexer_radix_finalize_kernel[(cur_rows,)](
                     u_buf,
                     hist_buf,
                     cand_u,
@@ -476,27 +493,27 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     cur_q,
                     k_blocks,
                     top_k,
-                    radix_sched.cand_cap,
+                    radix_plan.cand_cap,
                     k_group,
                     window_left,
                     eff_right,
                     HAS_Q_OFFSETS=has_q_off,
                     HAS_NUM_KEY_BLOCKS=has_nkb,
                     STORE_OPEN_TAIL=return_open_tail,
-                    HIST_BITS=radix_sched.hist_bits,
-                    BLOCK_N=radix_sched.finalize_block_n,
-                    REG_CAP=radix_sched.finalize_reg_cap,
+                    HIST_BITS=radix_plan.hist_bits,
+                    BLOCK_N=radix_plan.finalize_block_n,
+                    REG_CAP=radix_plan.finalize_reg_cap,
                     TOP_K_PAD=top_k_pad,
                     CLEAR_HIST=clear_hist,
                     USE_PDL=use_pdl,
-                    num_warps=radix_sched.finalize_warps,
+                    num_warps=radix_plan.finalize_warps,
                     **pdl_opts,
                 )
             else:
                 cu_1cta = cand_u if cand_u is not None else u_buf
                 ci_1cta = cand_ids if cand_ids is not None else out_ids
                 stride_cand_1cta = cand_u.stride(0) if cand_u is not None else 0
-                _sparse_indexer_radix_1cta_kernel[(cur_rows,)](
+                kernels.sparse_indexer_radix_1cta_kernel[(cur_rows,)](
                     u_buf,
                     cu_1cta,
                     ci_1cta,
@@ -518,26 +535,26 @@ def sparse_indexer_topk_triton(  # noqa: PLR0912, PLR0913, PLR0915
                     cur_q,
                     k_blocks,
                     top_k,
-                    radix_sched.cand_cap,
+                    radix_plan.cand_cap,
                     k_group,
                     window_left,
                     eff_right,
                     HAS_Q_OFFSETS=has_q_off,
                     HAS_NUM_KEY_BLOCKS=has_nkb,
                     STORE_OPEN_TAIL=return_open_tail,
-                    HIST_BITS=radix_sched.hist_bits,
-                    BLOCK_N=radix_sched.single_cta_block_n,
-                    REG_CAP=radix_sched.single_cta_reg_cap,
-                    SINGLE_TILE_8BIT=k_blocks <= radix_sched.single_cta_block_n,
+                    HIST_BITS=radix_plan.hist_bits,
+                    BLOCK_N=radix_plan.single_cta_block_n,
+                    REG_CAP=radix_plan.single_cta_reg_cap,
+                    SINGLE_TILE_8BIT=k_blocks <= radix_plan.single_cta_block_n,
                     USE_PDL=use_pdl,
-                    num_warps=radix_sched.single_cta_warps,
+                    num_warps=radix_plan.single_cta_warps,
                     **pdl_opts,
                 )
 
     return out_ids, out_counts, out_tail_starts, out_tail_lens
 
 
-def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
+def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
     raw_keys: torch.Tensor,
     pooled_keys: torch.Tensor,
     num_tokens: torch.Tensor,
@@ -556,9 +573,12 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
     commit: bool,
 ) -> torch.Tensor:
     """Launch fused Qwen4 block-key compression and open-tail maintenance kernels on GPU."""
+    device = raw_keys.device
+    if not torch.compiler.is_compiling():
+        _require_sparse_indexer_target(device, operator="update_sparse_indexer_keys_")
+
     batch, seq_len, d_idx = raw_keys.shape
     max_blocks = pooled_keys.shape[1]
-    device = raw_keys.device
 
     out_num_blocks = torch.empty((batch,), dtype=torch.int32, device=device)
     if batch == 0:
@@ -602,16 +622,12 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
     max_new_blocks = (
         torch.sym_max(1, raw_max_new_blocks) if is_symbolic_seq else max(1, raw_max_new_blocks)
     )
-    # Non-commit updates never touch tail/num_tokens, so the parallel kernel writes
-    # out_num_blocks from g_idx==0 and finishes in a single launch for any seq_len.
-    # Small commit updates fuse block compression + tail commit into one launch to avoid the
-    # 2-kernel cliff on M=2..8 speculative/small-batch decode commits.
     use_small_commit = (
         commit and not is_symbolic_seq and max_new_blocks <= _SMALL_COMMIT_MAX_NEW_BLOCKS
     )
     compress_grid = (1, batch) if use_small_commit else (max_new_blocks, batch)
     with device_context(device):
-        _compress_keys_kernel[compress_grid](
+        kernels.compress_keys_kernel[compress_grid](
             raw_keys,
             tk_buf,
             pooled_keys,
@@ -655,7 +671,7 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
             num_warps=4,
         )
         if commit and not use_small_commit:
-            _finalize_tail_and_counts_kernel[(batch,)](
+            kernels.finalize_tail_and_counts_kernel[(batch,)](
                 raw_keys,
                 tk_buf,
                 c_buf,
@@ -691,6 +707,8 @@ def update_sparse_indexer_keys_triton_(  # noqa: PLR0913
 
 
 __all__ = [
-    "sparse_indexer_topk_triton",
-    "update_sparse_indexer_keys_triton_",
+    "select_radix_plan",
+    "select_score_plan",
+    "sparse_indexer_topk_dispatch",
+    "update_sparse_indexer_keys_dispatch_",
 ]
