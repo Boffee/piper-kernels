@@ -13,13 +13,21 @@ from torch._guards import detect_fake_mode
 from piper_kernels._triton import runtime
 from piper_kernels._validation import reject_autograd, require_strided, validate_finite_float
 
-from . import triton as triton_norm
+from ._host import (
+    can_launch_rms_norm,
+    collapse_1d_elem_stride,
+    collapse_2d_row_stride,
+    collapse_outer_dims,
+    collapse_outer_dims_with_residual,
+    rms_norm_triton,
+)
 from .reference import (
     NormGateType,
     ResidualScaleMode,
     apply_residual_combine_reference,
     rms_norm_reference,
 )
+from .triton import rms_norm_kernel
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
@@ -394,7 +402,7 @@ def rms_norm_impl(  # noqa: PLR0913
             residual_scale = _resolve_opt(residual_scale)
             residual_aux = _resolve_opt(residual_aux)
             residual_aux_gate = _resolve_opt(residual_aux_gate)
-        if triton_norm.can_launch_rms_norm(
+        if can_launch_rms_norm(
             x,
             gate,
             residual,
@@ -414,7 +422,7 @@ def rms_norm_impl(  # noqa: PLR0913
                 )
                 else None
             )
-            return triton_norm.rms_norm_triton(
+            return rms_norm_triton(
                 x,
                 weight,
                 gate=gate,
@@ -517,9 +525,16 @@ def rms_norm(  # noqa: PLR0913
 __all__ = [
     "NormGateType",
     "ResidualScaleMode",
+    "can_launch_rms_norm",
+    "collapse_1d_elem_stride",
+    "collapse_2d_row_stride",
+    "collapse_outer_dims",
+    "collapse_outer_dims_with_residual",
     "rms_norm",
     "rms_norm_impl",
+    "rms_norm_kernel",
     "rms_norm_reference",
+    "rms_norm_triton",
     "validate_rms_norm",
     "validate_rms_norm_residual",
 ]

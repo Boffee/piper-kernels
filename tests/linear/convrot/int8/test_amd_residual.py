@@ -9,7 +9,6 @@ import triton
 from _accelerators import mock_rocm_target
 
 from piper_kernels import _residual
-from piper_kernels._residual import triton as residual_kernels
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
@@ -137,7 +136,7 @@ def test_amd_residual_projection_preserves_math_and_storage(
     )
     reference = _clone_residual(residual)
     expected = reference.output
-    residual_kernels.apply_residual_add(materialized, reference, start)
+    _residual.apply_residual_add_triton(materialized, reference, start)
     wanted = original_base.view(-1, features)[start : start + rows].double()
     if residual.reusable is not None:
         previous = original_output.view(-1, features)[start : start + rows].double()
@@ -168,9 +167,9 @@ def test_amd_residual_projection_preserves_math_and_storage(
         torch.testing.assert_close(residual.base, original_base, rtol=0, atol=0)
     if fused:
         assert "amd_int8_residual_gemm_kernel" in launched
-        assert "_residual_add_kernel" not in launched
+        assert "residual_add_kernel" not in launched
     else:
-        assert "_residual_add_kernel" in launched
+        assert "residual_add_kernel" in launched
 
 
 @pytest.mark.gpu
@@ -205,7 +204,7 @@ def test_amd_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
     reference = _clone_residual(residual)
     projection = amd.linear_prepared(*args)
     rows, features = projection.shape
-    residual_kernels.apply_residual_add(projection, reference, start)
+    _residual.apply_residual_add_triton(projection, reference, start)
     mock_rocm_target(monkeypatch, "gfx1200")
     launched: list[str] = []
     monkeypatch.setattr(
@@ -223,5 +222,5 @@ def test_amd_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
     )
     assert actual.data_ptr() == output.data_ptr()
     torch.testing.assert_close(residual.output, reference.output, rtol=0, atol=0)
-    assert "_residual_add_kernel" in launched
+    assert "residual_add_kernel" in launched
     assert torch.equal(scratch, projection)

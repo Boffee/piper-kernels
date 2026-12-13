@@ -17,8 +17,8 @@ from piper_kernels._triton.mixed_int8 import (
     MixedInt8DotCompatibilityError,
     install_uint8_int8_dot_hook,
     rewrite_uint8_int8_dot_llvm,
-    uint8_int8_dot,
 )
+from piper_kernels._triton.mixed_int8_kernels import uint8_int8_dot
 
 _MMA_PREFIX = (
     "  {name} = tail call {{ i32, i32, i32, i32 }} asm sideeffect "
@@ -151,9 +151,9 @@ def test_rewrite_rejects_an_unsupported_integer_mma_shape() -> None:
     [
         (None, "active NVIDIA target"),
         (SimpleNamespace(backend="hip", arch="gfx1201"), "got backend 'hip'"),
-        (SimpleNamespace(backend="cuda", arch=75), "SM8x or consumer Blackwell SM12x"),
-        (SimpleNamespace(backend="cuda", arch=90), "SM8x or consumer Blackwell SM12x"),
-        (SimpleNamespace(backend="cuda", arch="sm80"), "SM8x or consumer Blackwell SM12x"),
+        (SimpleNamespace(backend="cuda", arch=75), "SM80/SM86/SM89 or SM120/SM121"),
+        (SimpleNamespace(backend="cuda", arch=90), "SM80/SM86/SM89 or SM120/SM121"),
+        (SimpleNamespace(backend="cuda", arch="sm80"), "SM80/SM86/SM89 or SM120/SM121"),
     ],
 )
 def test_target_validation_fails_clearly(target: object, message: str) -> None:

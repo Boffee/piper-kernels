@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import (
+    arrive_last_cta,
     gdc_launch_dependents,
     gdc_wait,
     int8_scale_from_max,
@@ -872,20 +873,6 @@ def _fused_small_tail_1d(
 
 
 @triton.jit
-def _wait_global_stores_amd(accelerator_backend: tl.constexpr):
-    """Drain in-flight global stores before an LDS-only AMD gfx1200/gfx1201 barrier + atomic."""
-    if accelerator_backend == "hip":
-        tl.inline_asm_elementwise(
-            asm="s_wait_storecnt 0x0;",
-            constraints="=v",
-            args=[],
-            dtype=tl.int32,
-            is_pure=False,
-            pack=1,
-        )
-
-
-@triton.jit
 def _quantize_convrot_stride64_token(
     rot_buf_ptr,
     static_scale_ptr,
@@ -1264,9 +1251,7 @@ def split_kv_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton reduce ke
                     tl.max(tl.abs(out_final), axis=0),
                     cache_modifier=".cg",
                 )
-            _wait_global_stores_amd(ACCEL_BACKEND)
-            done = tl.atomic_add(done_cnt_ptr + tok, 1, sem="acq_rel", scope="gpu")
-            if done == Hq - 1:
+            if arrive_last_cta(done_cnt_ptr + tok, Hq, ACCEL_BACKEND):
                 _quantize_convrot_token_last_cta(
                     rot_buf_ptr,
                     grp_amax_ptr,

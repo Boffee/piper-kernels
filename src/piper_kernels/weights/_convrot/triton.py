@@ -15,8 +15,8 @@ import triton.language as tl
 
 from piper_kernels._input_activations.triton import gelu_tanh, swiglu
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.warp32 import (
-    rotate_hadamard_warp32,
+from piper_kernels._triton.warp32 import rotate_hadamard_warp32
+from piper_kernels._triton.warp32_host import (
     supports_warp32_rotation,
     warp32_launch_config,
     warp32_num_warps,

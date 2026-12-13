@@ -4,14 +4,22 @@ Entry points validate once; internal chunk execution relies on that contract and
 never examines index or gate contents.
 """
 
+# Triton's JIT launcher accepts compile-time options outside its Python signature.
+# pyright: reportCallIssue=false
+
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
 
 import torch
+import triton as _triton
 
-from piper_kernels._triton import runtime as triton_runtime
+from piper_kernels._triton.runtime import device_context, supports_device
+
+from . import triton as _triton_kernels
+
+_EPILOGUE_BLOCK_SIZE = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,16 +161,62 @@ def validate_residual_add(
         raise RuntimeError("residual adds are inference-only and do not support autograd")
 
 
+def apply_residual_add_triton(
+    projection: torch.Tensor,
+    residual_add: ResidualAdd,
+    row_offset: int = 0,
+) -> torch.Tensor:
+    """Add a materialized projection to validated residual rows via Triton.
+
+    ``projection`` is one chunk in the residual's dtype and device: rows in its
+    leading dimensions, which flatten without a copy, and column-contiguous
+    features. It may alias its output at matching element positions.
+    ``row_offset`` locates its rows in the flattened residual and gate indices;
+    the chunk must fit there. The result has ``projection``'s shape.
+    The owning entry point validates the full residual before chunk execution.
+    """
+    features = projection.shape[-1]
+    projection_rows = projection.view(-1, features)
+    rows = projection_rows.shape[0]
+    base = residual_add.base.view(-1, features)[row_offset : row_offset + rows]
+    output = residual_add.output.view(-1, features)[row_offset : row_offset + rows]
+    elements = projection.numel()
+    if elements:
+        gate = residual_add.gate
+        reusable = residual_add.reusable
+        reusable_gate = None if reusable is None else reusable.gate
+        with device_context(projection.device):
+            _triton_kernels.residual_add_kernel[(_triton.cdiv(elements, _EPILOGUE_BLOCK_SIZE),)](
+                projection_rows,
+                base,
+                output,
+                reusable_gate,
+                gate,
+                residual_add.gate_indices,
+                elements,
+                row_offset,
+                features=features,
+                projection_row_stride=projection_rows.stride(0),
+                reusable_gate_row_stride=0 if reusable_gate is None else reusable_gate.stride(0),
+                gate_row_stride=gate.stride(0),
+                reusable_gate_rows=0 if reusable_gate is None else reusable_gate.shape[0],
+                gate_rows=gate.shape[0],
+                has_reusable_update=reusable is not None,
+                python_indexing=residual_add.python_indexing,
+                block_size=_EPILOGUE_BLOCK_SIZE,
+                num_warps=4,
+            )
+    return output.view(projection.shape)
+
+
 def apply_residual_add(
     projection: torch.Tensor,
     residual_add: ResidualAdd,
     row_offset: int = 0,
 ) -> torch.Tensor:
     """Apply a validated ``ResidualAdd`` via Triton when supported or PyTorch otherwise."""
-    if triton_runtime.supports_device(projection.device):
-        from . import triton as triton_residual  # noqa: PLC0415 - cycle breaker
-
-        return triton_residual.apply_residual_add(projection, residual_add, row_offset)
+    if supports_device(projection.device):
+        return apply_residual_add_triton(projection, residual_add, row_offset)
 
     features = projection.shape[-1]
     projection_rows = projection.view(-1, features)

@@ -6,10 +6,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from . import (
-    GELU_TANH_CUBIC_COEFFICIENT,
-    GELU_TANH_SCALE_COEFFICIENT,
-)
+GELU_TANH_CUBIC_COEFFICIENT = 0.044715
+GELU_TANH_SCALE_COEFFICIENT = 0.7978845608028654
 
 _GELU_TANH_CUBIC_COEFFICIENT = tl.constexpr(GELU_TANH_CUBIC_COEFFICIENT)
 _GELU_TANH_SCALE_COEFFICIENT = tl.constexpr(GELU_TANH_SCALE_COEFFICIENT)
@@ -64,3 +62,11 @@ def swiglu(
     if has_affine:
         return (up + up_bias) * (gate / (1.0 + tl.exp(-(gate * gate_alpha))))
     return up * (gate / (1.0 + tl.exp(-gate)))
+
+
+__all__ = [
+    "GELU_TANH_CUBIC_COEFFICIENT",
+    "GELU_TANH_SCALE_COEFFICIENT",
+    "gelu_tanh",
+    "swiglu",
+]

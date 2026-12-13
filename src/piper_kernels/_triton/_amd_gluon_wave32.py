@@ -1,4 +1,4 @@
-"""Format-independent RDNA4 Gluon wave32 layout, fence, LDS staging, and grid helpers.
+"""Format-independent RDNA4 Gluon wave32 layout, fence, and LDS staging primitives.
 
 Layer 0 primitives shared across multi-warp RDNA4 Gluon kernels (linear, MoE, etc.)
 with zero weight-format coupling.
@@ -11,39 +11,8 @@ with zero weight-format coupling.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Protocol
-
-import triton
-from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
-from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
-
-from .amd_compiler_workarounds import lds_only_fence_options
-from .primitives import TritonCompileFn, default_triton_compile
-
-_GFX1201_WAVE_GRID_PERIOD = 2048
-_GFX1201_WAVE_GRID_CLIFF_LO = 2033
-
-
-def dodge_rdna4_wave_cliff(
-    ctas: int,
-    waves_per_cta: int,
-    *,
-    pad_ctas: int | None = None,
-) -> int:
-    """Pad ``ctas`` past gfx1201's 2048-wave occupancy-multiple stall cliffs."""
-    waves = ctas * waves_per_cta
-    lead = _GFX1201_WAVE_GRID_PERIOD - _GFX1201_WAVE_GRID_CLIFF_LO
-    shifted = waves + lead
-    pad = max(2, (32 + waves_per_cta - 1) // waves_per_cta) if pad_ctas is None else pad_ctas
-    if waves >= _GFX1201_WAVE_GRID_CLIFF_LO and (
-        shifted % _GFX1201_WAVE_GRID_PERIOD < lead + pad * waves_per_cta
-    ):
-        cliff_waves = (shifted // _GFX1201_WAVE_GRID_PERIOD) * _GFX1201_WAVE_GRID_PERIOD
-        return (cliff_waves + waves_per_cta - 1) // waves_per_cta + pad
-    return ctas
 
 
 @gluon.jit
@@ -133,40 +102,7 @@ def load_xq_smem_m(
             _store_xq_smem_lane(smem_xq, xq_u64, m3, off_t, 3 * smem_bpr + bp * nw, nw, k_u64)
 
 
-class _GluonJITKernel(Protocol):
-    arg_names: Sequence[str]
-
-
-def compile_rdna4_lds_gluon_kernel(
-    kernel: _GluonJITKernel,
-    target: GPUTarget,
-    signature: Mapping[str, str],
-    constexprs: Mapping[str, object],
-    *,
-    num_warps: int,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile an RDNA4 LDS Gluon kernel offline with pointer divisibility and LDS-only fences."""
-    arg_names = kernel.arg_names
-    attrs = {
-        (arg_names.index(name),): [["tt.divisibility", 16]]
-        for name, ty in signature.items()
-        if ty.startswith("*")
-    }
-    options: dict[str, object] = {
-        "num_warps": num_warps,
-        **lds_only_fence_options(True),
-    }
-    return compile_fn(
-        GluonASTSource(kernel, dict(signature), constexprs=dict(constexprs), attrs=attrs),
-        target,
-        options,
-    )
-
-
 __all__ = [
-    "compile_rdna4_lds_gluon_kernel",
-    "dodge_rdna4_wave_cliff",
     "fence_accs",
     "fence_i32",
     "gluon_wave32_basis",

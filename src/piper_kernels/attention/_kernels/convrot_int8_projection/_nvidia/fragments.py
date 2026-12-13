@@ -32,6 +32,7 @@ from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 from triton.language.extra import libdevice
 
 from piper_kernels._triton import _nvidia_gluon_int8 as linear_gluon
+from piper_kernels._triton import _nvidia_tma as linear_tma
 from piper_kernels._triton._nvidia_gluon_int8 import (
     _accumulate as _accumulate_tiles,
 )
@@ -81,7 +82,7 @@ def resolve_execution_plan(
         head_dim=head_dim,
         rotary_dim=rotary_dim,
         operands_aligned=(
-            linear_gluon.async_copy_operands_aligned(input_qdata, weight_qdata)
+            linear_tma.async_copy_operands_aligned(input_qdata, weight_qdata)
             and input_qdata.is_contiguous()
             and weight_qdata.is_contiguous()
         ),
@@ -96,8 +97,8 @@ def resolve_operands(
     """Return TMA descriptors or raw tensor operands matching ``execution_plan.kernel``."""
     if execution_plan.kernel == "gluon_tma":
         return (
-            linear_gluon.build_matrix_descriptor(input_qdata, BLOCK_M),
-            linear_gluon.build_matrix_descriptor(weight_qdata, HEAD_DIM),
+            linear_tma.build_matrix_descriptor(input_qdata, BLOCK_M),
+            linear_tma.build_matrix_descriptor(weight_qdata, HEAD_DIM),
         )
     if execution_plan.kernel == "gluon_async_copy":
         return input_qdata, weight_qdata

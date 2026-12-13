@@ -1,6 +1,6 @@
 """Shared NVIDIA INT8 Gluon ``cp.async`` and 2D TMA accumulation helpers.
 
-Pure ``@gluon.jit`` tile accumulation and descriptor builders shared across
+Pure ``@gluon.jit`` tile accumulation primitives shared across
 ``ops/_linear/convrot/int8/_nvidia/`` and
 ``attention/_kernels/convrot_int8_projection/_nvidia/`` with zero runtime overhead.
 """
@@ -11,14 +11,10 @@ Pure ``@gluon.jit`` tile accumulation and descriptor builders shared across
 
 from __future__ import annotations
 
-import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 from triton.experimental.gluon.language.nvidia.hopper import mbarrier, tma
-from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
-
-from piper_kernels._triton.runtime import device_context
 
 _TMA_BLOCK_M = 128
 _TMA_BLOCK_N = 256
@@ -546,27 +542,3 @@ def accumulate_tma(
         block_n,
         mma_k,
     )
-
-
-def async_copy_operands_aligned(*operands: torch.Tensor) -> bool:
-    """Return whether INT8 GEMM operands start and step in whole 16-byte copies."""
-    return all(operand.data_ptr() % 16 == 0 and operand.stride(0) % 16 == 0 for operand in operands)
-
-
-def build_matrix_descriptor(
-    matrix: torch.Tensor, block_rows: int = _TMA_BLOCK_M
-) -> TensorDescriptor:
-    """Build a 2D TMA descriptor over contiguous INT8 rows (flattening leading dims)."""
-    if not matrix.is_contiguous():
-        raise ValueError("TMA operands must be contiguous")
-    width = matrix.shape[-1]
-    tile = [block_rows, _TMA_BLOCK_K]
-    layout = gl.NVMMASharedLayout.get_default_for(tile, gl.int8)
-    with device_context(matrix.device):
-        return TensorDescriptor(
-            matrix,
-            [matrix.numel() // width, width],
-            [width, 1],
-            tile,
-            layout,
-        )

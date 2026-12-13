@@ -12,21 +12,6 @@ kernel's launch geometry cannot change which values it samples.
 import triton
 import triton.language as tl
 
-from . import signed_seed
-
-
-def seed_argument(seed: int | None) -> int:
-    """Return a launch-safe signed scalar with an unsigned seed's uint64 bits.
-
-    For a caller launching a kernel directly with the seed it was given. A
-    caller whose seed has already crossed an operator boundary holds the signed
-    form and passes it through, supplying 0 for no seed; narrowing it again
-    would reject it here.
-    """
-    if seed is None:
-        return 0
-    return signed_seed(seed)
-
 
 @triton.jit
 def random_uniform(seed, offsets):
@@ -52,4 +37,4 @@ def stochastic_round_to_int(
     return tl.where(interior & (probability > 0.0), rounded, deterministic)
 
 
-__all__ = ["random_uniform", "seed_argument", "stochastic_round_to_int"]
+__all__ = ["random_uniform", "stochastic_round_to_int"]

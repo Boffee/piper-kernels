@@ -174,7 +174,10 @@ control plane, per-accelerator compute & tuning**:
 - **Zero-cost cross-feature fusion:** When two features need the same `@triton.jit` or
   `@gluon.jit` device helper for fusion speed, promote that helper into a Layer 0 shared
   toolbox module (`_triton/`, `_residual/`, `_input_activations/`, etc.). Triton compiles
-  it into the exact same GPU machine code with zero runtime overhead.
+  it into the exact same GPU machine code with zero runtime overhead. Keep Layer 0
+  `@triton.jit` / `@gluon.jit` modules 100% pure GPU compute (zero `torch`, `device_context`,
+  or host functions; place host launchers/validators in sibling non-`@jit` host modules),
+  enforced by `tests/test_architecture.py`.
 
 ## Target detection & safety
 

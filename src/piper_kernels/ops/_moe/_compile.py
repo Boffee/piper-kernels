@@ -10,7 +10,7 @@ import triton
 from triton.backends.compiler import GPUTarget
 
 from piper_kernels._input_activations import ActivationSpec
-from piper_kernels._triton.primitives import (
+from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
     default_triton_compile,

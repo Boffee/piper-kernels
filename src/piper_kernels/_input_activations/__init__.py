@@ -10,11 +10,16 @@ import torch
 
 from piper_kernels._validation import validate_finite_float, validate_positive_finite_float
 
+from .triton import GELU_TANH_CUBIC_COEFFICIENT, GELU_TANH_SCALE_COEFFICIENT
+
 type InputActivation = Literal["gelu_tanh", "swiglu"]
 type PreparedActivationFormat = Literal["dense", "convrot_int8"]
 
-GELU_TANH_CUBIC_COEFFICIENT = 0.044715
-GELU_TANH_SCALE_COEFFICIENT = 0.7978845608028654
+LOGICAL_DTYPE_KINDS: dict[torch.dtype, str] = {
+    torch.float16: "fp16",
+    torch.bfloat16: "bf16",
+    torch.float32: "fp32",
+}
 
 _INPUT_ACTIVATIONS = ("gelu_tanh", "swiglu")
 _SUPPORTED_INPUT_ACTIVATIONS = (None, *_INPUT_ACTIVATIONS)
@@ -259,6 +264,7 @@ def apply_input_activation(
 __all__ = [
     "GELU_TANH_CUBIC_COEFFICIENT",
     "GELU_TANH_SCALE_COEFFICIENT",
+    "LOGICAL_DTYPE_KINDS",
     "ActivationSpec",
     "InputActivation",
     "PreparedActivation",

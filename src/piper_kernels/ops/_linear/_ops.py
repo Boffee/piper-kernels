@@ -29,7 +29,7 @@ from piper_kernels._rms_norm import (
     validate_rms_norm_residual,
 )
 from piper_kernels._triton import runtime
-from piper_kernels._triton._collectives import can_fuse_all_reduce_rows
+from piper_kernels._triton._collectives_host import can_fuse_all_reduce_rows
 from piper_kernels._validation import (
     INT64_MAX,
     check_tensor_mutability,

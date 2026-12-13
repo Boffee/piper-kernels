@@ -27,12 +27,11 @@ from piper_kernels._triton._collectives import (
     _aligned_ptrs,
     _all_reduce_canonical_sum,
     _all_reduce_single_chunk_exchange,
-    _cdiv,
-    _launch_kernel,
     _peer_src_base,
     _signal_and_poll,
     _tile_offs,
 )
+from piper_kernels._triton._collectives_host import _cdiv, _launch_kernel
 
 _TILE_BYTES = 2048  # 128 threads * 16 bytes (128-bit vector per thread)
 _VEC16_ELEM_BYTES = 4  # int32 view for 16-byte-aligned byte-copy collectives

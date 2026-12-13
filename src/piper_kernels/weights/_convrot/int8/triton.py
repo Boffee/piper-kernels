@@ -20,10 +20,9 @@ from piper_kernels._triton._collectives import (
     _advance_step,
     _all_reduce_canonical_sum,
     _all_reduce_single_chunk_exchange,
-    _cdiv,
-    _launch_kernel,
     _tile_offs,
 )
+from piper_kernels._triton._collectives_host import _cdiv, _launch_kernel
 from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
     int8_scale_from_max,
