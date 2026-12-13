@@ -10,7 +10,7 @@ from piper_kernels.weights._dispatch import QuantizedWeight
 
 from .convrot.int8 import ops as convrot_ops
 from .convrot.int8.contracts import Padding
-from .validation import validate_dense_operands, validate_framewise_group_norm
+from .validation import validate_dense_operands
 
 
 def _apply_framewise_group_norm_silu(
@@ -20,7 +20,6 @@ def _apply_framewise_group_norm_silu(
     norm_groups: int,
     norm_eps: float,
 ) -> torch.Tensor:
-    validate_framewise_group_norm(input, norm_weight, norm_bias, norm_groups, norm_eps)
     batch, channels, frames, height, width = input.shape
     norm_dtype = torch.promote_types(
         input.dtype,
@@ -41,7 +40,7 @@ def _apply_framewise_group_norm_silu(
     return x_frames.reshape(batch, frames, channels, height, width).permute(0, 2, 1, 3, 4)
 
 
-def run_dense_conv3d(  # noqa: PLR0913
+def _run_dense_conv3d(  # noqa: PLR0913
     input: torch.Tensor,  # noqa: A002
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -63,6 +62,10 @@ def run_dense_conv3d(  # noqa: PLR0913
         stride=stride,
         padding=padding,
         spatial_reflection=spatial_reflection,
+        norm_weight=norm_weight,
+        norm_bias=norm_bias,
+        norm_groups=norm_groups,
+        norm_eps=norm_eps,
         residual=residual,
     )
     x = input
@@ -97,7 +100,6 @@ def dispatch_conv3d(  # noqa: PLR0913
     stride: tuple[int, int, int],
     padding: Padding,
     spatial_reflection: bool,
-    has_norm: bool,
     norm_weight: torch.Tensor | None,
     norm_bias: torch.Tensor | None,
     norm_groups: int | None,
@@ -114,16 +116,16 @@ def dispatch_conv3d(  # noqa: PLR0913
             padding=padding,
             spatial_reflection=spatial_reflection,
             residual=residual,
-            norm_weight=norm_weight if has_norm else None,
-            norm_bias=norm_bias if has_norm else None,
-            norm_groups=norm_groups if (has_norm and norm_groups is not None) else 0,
-            norm_epsilon=norm_eps if has_norm else 1e-5,
+            norm_weight=norm_weight,
+            norm_bias=norm_bias,
+            norm_groups=0 if norm_groups is None else norm_groups,
+            norm_epsilon=norm_eps if norm_weight is not None else 1e-5,
         )
 
     if isinstance(weight, QuantizedWeight):
         raise TypeError(f"Conv3D does not support quantized weight type {type(weight).__name__}")
 
-    return run_dense_conv3d(
+    return _run_dense_conv3d(
         input,
         weight,
         bias,
@@ -138,4 +140,4 @@ def dispatch_conv3d(  # noqa: PLR0913
     )
 
 
-__all__ = ["dispatch_conv3d", "run_dense_conv3d"]
+__all__ = ["dispatch_conv3d"]

@@ -44,7 +44,7 @@ def conv3d(  # noqa: PLR0913
     ``norm_weight``, ``norm_bias``, ``norm_groups``, and ``activation="silu"``
     are supplied together, and optionally adds ``residual`` to the output.
     """
-    stride_tuple, pads, spatial_reflection, has_norm = validate_conv3d_options(
+    stride_tuple, pads, spatial_reflection = validate_conv3d_options(
         input,
         weight,
         bias,
@@ -64,7 +64,6 @@ def conv3d(  # noqa: PLR0913
         stride=stride_tuple,
         padding=pads,
         spatial_reflection=spatial_reflection,
-        has_norm=has_norm,
         norm_weight=norm_weight,
         norm_bias=norm_bias,
         norm_groups=norm_groups,

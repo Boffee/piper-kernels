@@ -901,22 +901,13 @@ def apply_linear_autocast(
     dtype = linear_autocast_dtype(input)
     if dtype is None:
         return input, weight, bias
-
     device_type = input.device.type
-
-    def cast_if_eligible(tensor: torch.Tensor) -> torch.Tensor:
-        if (
-            tensor.is_floating_point()
-            and tensor.device.type == device_type
-            and tensor.dtype is not torch.float64
-        ):
-            return tensor.to(dtype=dtype)
-        return tensor
-
     return (
-        cast_if_eligible(input),
-        cast_if_eligible(weight),
-        None if bias is None else cast_if_eligible(bias),
+        cast_for_autocast(input, autocast_effective_dtype(input, device_type, dtype)),
+        cast_for_autocast(weight, autocast_effective_dtype(weight, device_type, dtype)),
+        None
+        if bias is None
+        else cast_for_autocast(bias, autocast_effective_dtype(bias, device_type, dtype)),
     )
 
 
@@ -965,25 +956,13 @@ def validate_linear_operands(
     if input.layout is not torch.strided:
         raise ValueError("ConvRot input must use strided layout")
 
-    if bias is not None:
-        if not isinstance(bias, torch.Tensor):
-            raise TypeError(
-                f"ConvRot linear bias must be a tensor or None, got {type(bias).__name__}"
-            )
-        expected_bias_shape = (out_features,)
-        if tuple(bias.shape) != expected_bias_shape:
-            raise ValueError(
-                f"ConvRot linear bias must have shape {expected_bias_shape}, "
-                f"got {tuple(bias.shape)}"
-            )
-        if bias.device != input.device:
-            raise ValueError(
-                "ConvRot input, weight, and bias must share a device, "
-                f"got {input.device}/{weight_device}/{bias.device}"
-            )
-        _bias.validate_dtype(bias, "ConvRot linear")
-        if bias.layout is not torch.strided:
-            raise ValueError("ConvRot linear bias must use strided layout")
+    validate_bias_metadata(
+        bias,
+        out_features=out_features,
+        device=input.device,
+        bias_dtype=None,
+        name="ConvRot linear",
+    )
 
     _reject_autograd(input, scale, extra_grad_tensor, bias, operator="ConvRot linear")
     return None if bias is None else bias.contiguous()
