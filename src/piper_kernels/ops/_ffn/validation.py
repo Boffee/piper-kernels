@@ -33,8 +33,6 @@ from piper_kernels.weights._dispatch import QuantizedWeight, require_untranspose
 DEFAULT_CHUNK_ROWS = 4_096
 _WORKSPACE_LIMIT_BYTES = 512 * 1_024 * 1_024
 _CHUNK_ROW_GRANULARITY = 128
-_GENERIC_WORKSPACE_LIMIT_BYTES = 512 * 1_024 * 1_024
-_GENERIC_CHUNK_GRANULARITY = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +78,16 @@ def is_convrot_trellis(weight: object) -> TypeGuard[ConvRotTrellisTensor]:
 def cast_dtype(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """Cast ``tensor`` to ``dtype`` when they differ."""
     return tensor if tensor.dtype is dtype else tensor.to(dtype=dtype)
+
+
+def cast_optional_dtype(
+    tensor: torch.Tensor | None,
+    dtype: torch.dtype | None,
+) -> torch.Tensor | None:
+    """Cast an optional ``tensor`` to ``dtype`` when both are present and differ."""
+    if tensor is None or dtype is None or tensor.dtype is dtype:
+        return tensor
+    return tensor.to(dtype=dtype)
 
 
 def default_chunk_rows(
@@ -130,10 +138,10 @@ def generic_default_chunk_rows(
     if not isinstance(projection_features, int) or projection_features < 1:
         return DEFAULT_CHUNK_ROWS
     bytes_per_row = projection_features * logical_dtype.itemsize
-    rows = _GENERIC_WORKSPACE_LIMIT_BYTES // max(bytes_per_row, 1)
+    rows = _WORKSPACE_LIMIT_BYTES // max(bytes_per_row, 1)
     return max(
-        _GENERIC_CHUNK_GRANULARITY,
-        rows // _GENERIC_CHUNK_GRANULARITY * _GENERIC_CHUNK_GRANULARITY,
+        _CHUNK_ROW_GRANULARITY,
+        rows // _CHUNK_ROW_GRANULARITY * _CHUNK_ROW_GRANULARITY,
     )
 
 
@@ -206,7 +214,7 @@ def build_convrot_int8_operands(  # noqa: PLR0913 - bundles flat custom_op schem
     return activation, gate_up, down
 
 
-def resolve_logical_dtype(
+def _resolve_logical_dtype(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     logical_dtype: torch.dtype | None,
     *,
@@ -239,8 +247,8 @@ def validate_convrot_int8_ffn(
     *,
     prepared_scale: torch.Tensor | None = None,
     logical_dtype: torch.dtype | None = None,
-) -> tuple[int, int, int]:
-    """Validate bounded ConvRot INT8 FFN metadata and return its logical dimensions."""
+) -> tuple[int, int, int, torch.dtype]:
+    """Validate bounded ConvRot INT8 FFN metadata and return its dimensions and logical dtype."""
     if input.ndim == 0 or input.layout is not torch.strided or not input.is_contiguous():
         raise ValueError("ConvRot INT8 FFN input must be a non-scalar contiguous strided tensor")
     rows = math.prod(input.shape[:-1])
@@ -253,7 +261,7 @@ def validate_convrot_int8_ffn(
     ):
         raise ValueError("ConvRot INT8 FFN chunk_rows must be a positive integer")
 
-    resolved_dtype = resolve_logical_dtype(
+    resolved_dtype = _resolve_logical_dtype(
         input, logical_dtype, has_prepared=prepared_scale is not None
     )
     if prepared_scale is not None and (
@@ -307,7 +315,7 @@ def validate_convrot_int8_ffn(
     )
     if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in differentiable):
         raise RuntimeError("ConvRot INT8 FFN is inference-only and does not support autograd")
-    return input_features, intermediate_features, output_features
+    return input_features, intermediate_features, output_features, resolved_dtype
 
 
 def _is_dtensor(value: object) -> bool:
@@ -772,11 +780,11 @@ __all__ = [
     "ValidatedFfn",
     "build_convrot_int8_operands",
     "cast_dtype",
+    "cast_optional_dtype",
     "default_chunk_rows",
     "generic_default_chunk_rows",
     "is_convrot_int8",
     "is_convrot_trellis",
-    "resolve_logical_dtype",
     "validate_convrot_int8_ffn",
     "validate_ffn",
 ]

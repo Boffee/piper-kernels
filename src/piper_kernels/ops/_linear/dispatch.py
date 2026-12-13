@@ -68,7 +68,7 @@ type UnquantizedProjectionsOp = Callable[
 ]
 
 
-def is_single_narrow_gemv_eligible(weight: torch.Tensor) -> bool:
+def _is_single_narrow_gemv_eligible(weight: torch.Tensor) -> bool:
     """Return whether a single floating-point sibling may use the narrow decode GEMV."""
     out_features, in_features = weight.shape
     return (
@@ -673,16 +673,7 @@ def _prepare_convrot_int8(
 ) -> PreparedActivation:
     activation_fn = activation_spec.activation_fn
     up_first = activation_spec.up_first
-    if input.device.type not in ("cuda", "meta"):
-        raise ValueError(
-            "ConvRot INT8 input preparation requires a supported CUDA or ROCm GPU, "
-            f"got {input.device}"
-        )
-    if input.device.type == "cuda" and (
-        torch.compiler.is_compiling()
-        or not (isinstance(input, FakeTensor) or _is_fake_tensor(input))
-    ):
-        int8_backend.require_linear_backend(input)
+    require_quantized_linear_device(input, subject="ConvRot INT8 input preparation requires")
     if norm_spec is not None or collective_spec is not None:
         rows = math.prod(leading_shape)
         if (
@@ -901,13 +892,14 @@ def prepare_validated_input(
     )
 
 
-def require_quantized_linear_device(device_tensor: torch.Tensor) -> None:
+def require_quantized_linear_device(
+    device_tensor: torch.Tensor,
+    *,
+    subject: str = "Quantized linear projections require",
+) -> None:
     """Validate that a quantized linear projection runs on a supported GPU or meta device."""
     if device_tensor.device.type not in ("cuda", "meta"):
-        raise ValueError(
-            "Quantized linear projections require a supported CUDA or ROCm GPU, "
-            f"got {device_tensor.device}"
-        )
+        raise ValueError(f"{subject} a supported CUDA or ROCm GPU, got {device_tensor.device}")
     if device_tensor.device.type == "cuda" and (
         torch.compiler.is_compiling()
         or not (isinstance(device_tensor, FakeTensor) or _is_fake_tensor(device_tensor))
@@ -1192,7 +1184,7 @@ def execute_batched_projections(
             outputs[idx] = out
 
     for (_prep_idx, _dtype), entries in float_groups.items():
-        if len(entries) < 2 and not is_single_narrow_gemv_eligible(entries[0][1]):
+        if len(entries) < 2 and not _is_single_narrow_gemv_eligible(entries[0][1]):
             continue
         prepared = prepared_per_spec[entries[0][0]][1]
         batch_outs = run_unquantized_projections(
@@ -1219,7 +1211,6 @@ __all__ = [
     "dispatch_unquantized_linear_projections",
     "execute_batched_projections",
     "execute_validated_linear_prepared",
-    "is_single_narrow_gemv_eligible",
     "prepare_projection_inputs",
     "prepare_validated_input",
     "require_quantized_linear_device",

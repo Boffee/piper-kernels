@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 import torch
 from torch._guards import detect_fake_mode
@@ -15,69 +14,23 @@ from piper_kernels._residual import (
     ResidualAdd,
     apply_residual_add,
     build_fused_residual,
-    can_use_fused_residual,
     prepare_residual_target,
     validate_residual_add,
 )
 from piper_kernels._validation import tensors_may_overlap
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend
 from piper_kernels.ops._linear.ops import linear, prepare_input
-from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from .reference import apply_residual, dense_ffn_slice
 from .validation import (
     LinearOperands,
     ValidatedFfn,
-    default_chunk_rows,
     generic_default_chunk_rows,
     is_convrot_int8,
     is_convrot_trellis,
-    resolve_logical_dtype,
     validate_convrot_int8_ffn,
 )
-
-type CompiledFfnPlainFn = Callable[
-    [
-        torch.Tensor,
-        LinearOperands,
-        LinearOperands,
-        ActivationSpec,
-        int,
-        torch.Tensor | None,
-        torch.dtype | None,
-    ],
-    torch.Tensor,
-]
-type CompiledFfnUpdateFn = Callable[
-    [
-        torch.Tensor,
-        LinearOperands,
-        LinearOperands,
-        ActivationSpec,
-        torch.Tensor,
-        ResidualAdd,
-        int,
-        torch.Tensor | None,
-        torch.dtype | None,
-    ],
-    None,
-]
-
-
-@dataclass(frozen=True, slots=True)
-class _ChunkedFastPath:
-    """Format-specific callbacks plugged into the shared chunked FFN host orchestrator."""
-
-    validate: Callable[[], object]
-    run_eager: Callable[[torch.Tensor | None, ResidualAdd | None], torch.Tensor]
-    run_compiled_plain: Callable[[], torch.Tensor]
-    run_compiled_update: Callable[[torch.Tensor, ResidualAdd], object]
-
-
-def _copy_into(source: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-    out.copy_(source)
-    return out
 
 
 def _tensors_may_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -144,21 +97,21 @@ def protect_aliased_operands(
     # pre-copied from a separate residual, identical contiguous row-aligned storage
     # (e.g. ``ffn(h, gu, down, residual=h, out=h)`` or ``ffn(h, gu, down, out=h)``) is
     # safe because each chunk reads rows ``[start:stop]`` before writing ``[start:stop]``.
+    def _clone_if_overlapping(tensor: torch.Tensor | None) -> torch.Tensor | None:
+        if tensor is not None and _tensors_may_overlap(out, tensor):
+            return tensor.clone(memory_format=torch.contiguous_format)
+        return tensor
+
     protected_input = input
     pre_copies_residual = residual is not None and out is not residual
     if isinstance(protected_input, PreparedActivation):
         prep_data = protected_input.data
-        prep_scale = protected_input.scale
-        changed = False
+        prep_scale = _clone_if_overlapping(protected_input.scale)
         if _tensors_may_overlap(out, prep_data) and (
             pre_copies_residual or not _is_aligned_inplace_pair(out, prep_data)
         ):
             prep_data = prep_data.clone(memory_format=torch.contiguous_format)
-            changed = True
-        if prep_scale is not None and _tensors_may_overlap(out, prep_scale):
-            prep_scale = prep_scale.clone(memory_format=torch.contiguous_format)
-            changed = True
-        if changed:
+        if prep_data is not protected_input.data or prep_scale is not protected_input.scale:
             protected_input = replace(protected_input, data=prep_data, scale=prep_scale)
     elif _tensors_may_overlap(out, protected_input) and (
         pre_copies_residual or not _is_aligned_inplace_pair(out, protected_input)
@@ -171,21 +124,13 @@ def protect_aliased_operands(
         and not _is_aligned_inplace_pair(out, residual)
     ):
         residual = residual.clone(memory_format=torch.contiguous_format)
-    if gate_up_bias is not None and _tensors_may_overlap(out, gate_up_bias):
-        gate_up_bias = gate_up_bias.clone(memory_format=torch.contiguous_format)
-    if down_bias is not None and _tensors_may_overlap(out, down_bias):
-        down_bias = down_bias.clone(memory_format=torch.contiguous_format)
-    if residual_gate is not None and _tensors_may_overlap(out, residual_gate):
-        residual_gate = residual_gate.clone(memory_format=torch.contiguous_format)
-    if residual_gate_indices is not None and _tensors_may_overlap(out, residual_gate_indices):
-        residual_gate_indices = residual_gate_indices.clone(memory_format=torch.contiguous_format)
     return (
         protected_input,
-        gate_up_bias,
-        down_bias,
+        _clone_if_overlapping(gate_up_bias),
+        _clone_if_overlapping(down_bias),
         residual,
-        residual_gate,
-        residual_gate_indices,
+        _clone_if_overlapping(residual_gate),
+        _clone_if_overlapping(residual_gate_indices),
     )
 
 
@@ -302,17 +247,16 @@ def run_chunked_ffn(
     logical_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Project, activate, and down-project row chunks with topology-sized workspaces."""
-    resolved_dtype = resolve_logical_dtype(
-        input, logical_dtype, has_prepared=prepared_scale is not None
-    )
-    input_features, intermediate_features, output_features = validate_convrot_int8_ffn(
-        input,
-        gate_up,
-        down,
-        activation,
-        chunk_rows,
-        prepared_scale=prepared_scale,
-        logical_dtype=resolved_dtype,
+    input_features, intermediate_features, output_features, resolved_dtype = (
+        validate_convrot_int8_ffn(
+            input,
+            gate_up,
+            down,
+            activation,
+            chunk_rows,
+            prepared_scale=prepared_scale,
+            logical_dtype=logical_dtype,
+        )
     )
     if residual_add is not None:
         validate_residual_add(input, residual_add, output_features, dtype=resolved_dtype)
@@ -458,181 +402,6 @@ def run_chunked_ffn(
     return output
 
 
-def _run_chunked_fast_path(
-    contiguous_input: torch.Tensor,
-    ops: _ChunkedFastPath,
-    *,
-    spec: ValidatedFfn,
-    residual: torch.Tensor | None,
-    residual_gate: torch.Tensor | None,
-    residual_gate_indices: torch.Tensor | None,
-    python_indexing: bool,
-    out: torch.Tensor | None,
-) -> torch.Tensor:
-    """Shared host orchestration for bounded-workspace GPU FFN fast paths."""
-    is_compiling = torch.compiler.is_compiling()
-
-    if residual is not None:
-        if can_use_fused_residual(
-            leading_shape=spec.leading_shape,
-            out_features=spec.out_features,
-            residual=residual,
-            residual_gate=residual_gate,
-            residual_gate_indices=residual_gate_indices,
-            out=out,
-        ):
-            ops.validate()
-            target = prepare_residual_target(residual, out)
-            fused_residual = build_fused_residual(
-                target=target,
-                leading_shape=spec.leading_shape,
-                rows=spec.rows,
-                out_features=spec.out_features,
-                residual_gate=residual_gate,
-                residual_gate_indices=residual_gate_indices,
-                python_indexing=python_indexing,
-            )
-            assert fused_residual is not None
-            validate_residual_add(
-                contiguous_input, fused_residual, spec.out_features, dtype=spec.input_dtype
-            )
-            if is_compiling:
-                ops.run_compiled_update(target, fused_residual)
-            else:
-                ops.run_eager(None, fused_residual)
-            return target
-        proj = ops.run_compiled_plain() if is_compiling else ops.run_eager(None, None)
-        return apply_residual(
-            proj,
-            residual=residual,
-            residual_gate=residual_gate,
-            residual_gate_indices=residual_gate_indices,
-            python_indexing=python_indexing,
-            out=out,
-        )
-
-    if is_compiling:
-        result = ops.run_compiled_plain()
-        return result if out is None else _copy_into(result, out)
-
-    if out is not None and out.is_contiguous():
-        return ops.run_eager(out, None)
-    result = ops.run_eager(None, None)
-    return result if out is None else _copy_into(result, out)
-
-
-def run_convrot_int8_fast_path(  # noqa: PLR0913
-    input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
-    gate_up: ConvRotInt8Tensor,
-    down: ConvRotInt8Tensor,
-    gate_up_bias: torch.Tensor | None,
-    down_bias: torch.Tensor | None,
-    *,
-    spec: ValidatedFfn,
-    residual: torch.Tensor | None,
-    residual_gate: torch.Tensor | None,
-    residual_gate_indices: torch.Tensor | None,
-    python_indexing: bool,
-    out: torch.Tensor | None,
-    chunk_rows: int | None,
-    compiled_plain: CompiledFfnPlainFn,
-    compiled_update: CompiledFfnUpdateFn,
-) -> torch.Tensor:
-    """Execute a ConvRot INT8 FFN through the bounded-workspace chunked fast path."""
-    activation_spec = spec.activation_spec
-    activation_fn = activation_spec.activation_fn
-    assert activation_fn is not None
-    if isinstance(input, PreparedActivation):
-        assert input.scale is not None
-        contiguous_input = input.data.contiguous()
-        prepared_scale: torch.Tensor | None = input.scale
-        op_logical_dtype: torch.dtype | None = spec.input_dtype
-    else:
-        contiguous_input = input.contiguous()
-        prepared_scale = None
-        op_logical_dtype = None
-    canonical_gu_bias = None if gate_up_bias is None else gate_up_bias.contiguous()
-    canonical_down_bias = None if down_bias is None else down_bias.contiguous()
-    resolved_chunk_rows = (
-        default_chunk_rows(
-            contiguous_input,
-            gate_up.qdata,
-            down.qdata,
-            activation_fn,
-            adds_residual=residual is not None,
-            logical_dtype=spec.input_dtype,
-        )
-        if chunk_rows is None
-        else chunk_rows
-    )
-    gu_operands = LinearOperands(
-        gate_up.qdata,
-        gate_up.scale,
-        canonical_gu_bias,
-        gate_up.group_size,
-        gate_up.act_per_tensor_scale,
-    )
-    down_operands = LinearOperands(
-        down.qdata,
-        down.scale,
-        canonical_down_bias,
-        down.group_size,
-        down.act_per_tensor_scale,
-    )
-    ops = _ChunkedFastPath(
-        validate=lambda: validate_convrot_int8_ffn(
-            contiguous_input,
-            gu_operands,
-            down_operands,
-            activation_spec,
-            resolved_chunk_rows,
-            prepared_scale=prepared_scale,
-            logical_dtype=spec.input_dtype,
-        ),
-        run_eager=lambda target_out, residual_add: run_chunked_ffn(
-            contiguous_input,
-            gu_operands,
-            down_operands,
-            activation_spec,
-            resolved_chunk_rows,
-            residual_add=residual_add,
-            out=target_out,
-            prepared_scale=prepared_scale,
-            logical_dtype=op_logical_dtype,
-        ),
-        run_compiled_plain=lambda: compiled_plain(
-            contiguous_input,
-            gu_operands,
-            down_operands,
-            activation_spec,
-            resolved_chunk_rows,
-            prepared_scale,
-            op_logical_dtype,
-        ),
-        run_compiled_update=lambda target, fused: compiled_update(
-            contiguous_input,
-            gu_operands,
-            down_operands,
-            activation_spec,
-            target,
-            fused,
-            resolved_chunk_rows,
-            prepared_scale,
-            op_logical_dtype,
-        ),
-    )
-    return _run_chunked_fast_path(
-        contiguous_input,
-        ops,
-        spec=spec,
-        residual=residual,
-        residual_gate=residual_gate,
-        residual_gate_indices=residual_gate_indices,
-        python_indexing=python_indexing,
-        out=out,
-    )
-
-
 def _flatten_ffn_input(
     input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     rows: int,
@@ -672,6 +441,25 @@ def _slice_ffn_input(
         scale=flat_input.scale[start:stop],
         leading_shape=(chunk_len,),
     )
+
+
+def _slice_residual_chunk(
+    residual_2d: torch.Tensor | None,
+    expanded_gate_2d: torch.Tensor | None,
+    residual_gate: torch.Tensor | None,
+    residual_gate_indices: torch.Tensor | None,
+    start: int,
+    stop: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    if residual_2d is None:
+        return None, None, None
+    chunk_gate = (
+        residual_gate
+        if residual_gate_indices is not None
+        else (None if expanded_gate_2d is None else expanded_gate_2d[start:stop])
+    )
+    chunk_indices = None if residual_gate_indices is None else residual_gate_indices[start:stop]
+    return residual_2d[start:stop], chunk_gate, chunk_indices
 
 
 def _run_generic_ffn_slice(
@@ -716,6 +504,47 @@ def _run_generic_ffn_slice(
         up_bias=activation_spec.up_bias,
     )
     return linear(prepared_act, down_weight, down_bias)
+
+
+def _prepare_chunked_output(
+    spec: ValidatedFfn,
+    *,
+    rows: int,
+    residual: torch.Tensor | None,
+    residual_gate: torch.Tensor | None,
+    residual_gate_indices: torch.Tensor | None,
+    python_indexing: bool,
+    out: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, ResidualAdd | None]:
+    if spec.requires_grad:
+        return None, None, None
+    direct_out = out is not None and out.is_contiguous()
+    if residual is not None:
+        target = (
+            prepare_residual_target(residual, out)
+            if (out is None or direct_out)
+            else residual.clone(memory_format=torch.contiguous_format)
+        )
+        fused = build_fused_residual(
+            target=target,
+            leading_shape=spec.leading_shape,
+            rows=rows,
+            out_features=spec.out_features,
+            residual_gate=residual_gate,
+            residual_gate_indices=residual_gate_indices,
+            python_indexing=python_indexing,
+        )
+        return target, (None if fused is not None else target.view(rows, spec.out_features)), fused
+    target = (
+        out
+        if out is not None and direct_out
+        else torch.empty(
+            (*spec.leading_shape, spec.out_features),
+            device=spec.device,
+            dtype=spec.input_dtype,
+        )
+    )
+    return target, target.view(rows, spec.out_features), None
 
 
 def run_generic_ffn(  # noqa: PLR0913
@@ -768,119 +597,25 @@ def run_generic_ffn(  # noqa: PLR0913
     out_features = spec.out_features
     leading_shape = spec.leading_shape
     flat_input = _flatten_ffn_input(input, rows)
-    if spec.requires_grad:
-        residual_2d = None if residual is None else residual.reshape(rows, out_features)
-        expanded_gate_2d = (
-            None
-            if residual_gate is None or residual_gate_indices is not None
-            else residual_gate.expand(*leading_shape, out_features).reshape(rows, out_features)
-        )
-        chunks: list[torch.Tensor] = []
-        for start in range(0, rows, resolved_chunk):
-            stop = min(start + resolved_chunk, rows)
-            chunk_out = _run_generic_ffn_slice(
-                _slice_ffn_input(flat_input, start, stop),
-                gate_up_weight,
-                down_weight,
-                gate_up_bias,
-                down_bias,
-                spec.activation_spec,
-            )
-            chunk_gate = (
-                residual_gate
-                if residual_gate_indices is not None
-                else (None if expanded_gate_2d is None else expanded_gate_2d[start:stop])
-            )
-            chunk_indices = (
-                None if residual_gate_indices is None else residual_gate_indices[start:stop]
-            )
-            chunks.append(
-                apply_residual(
-                    chunk_out,
-                    residual=None if residual_2d is None else residual_2d[start:stop],
-                    residual_gate=chunk_gate,
-                    residual_gate_indices=chunk_indices,
-                    python_indexing=python_indexing,
-                    out=None,
-                )
-            )
-        return torch.cat(chunks, dim=0).reshape(*leading_shape, out_features)
-
-    if residual is not None:
-        direct_out = out is not None and out.is_contiguous()
-        target = (
-            prepare_residual_target(residual, out)
-            if (out is None or direct_out)
-            else residual.clone(memory_format=torch.contiguous_format)
-        )
-        fused_residual = build_fused_residual(
-            target=target,
-            leading_shape=leading_shape,
-            rows=rows,
-            out_features=out_features,
-            residual_gate=residual_gate,
-            residual_gate_indices=residual_gate_indices,
-            python_indexing=python_indexing,
-        )
-        if fused_residual is not None:
-            for start in range(0, rows, resolved_chunk):
-                stop = min(start + resolved_chunk, rows)
-                chunk_out = _run_generic_ffn_slice(
-                    _slice_ffn_input(flat_input, start, stop),
-                    gate_up_weight,
-                    down_weight,
-                    gate_up_bias,
-                    down_bias,
-                    spec.activation_spec,
-                )
-                apply_residual_add(chunk_out, fused_residual, start)
-            return target if (out is None or direct_out) else _copy_into(target, out)
-
-        target_2d = target.view(rows, out_features)
-        residual_2d = residual.reshape(rows, out_features)
-        expanded_gate_2d = (
-            None
-            if residual_gate is None or residual_gate_indices is not None
-            else residual_gate.expand(*leading_shape, out_features).reshape(rows, out_features)
-        )
-        for start in range(0, rows, resolved_chunk):
-            stop = min(start + resolved_chunk, rows)
-            chunk_out = _run_generic_ffn_slice(
-                _slice_ffn_input(flat_input, start, stop),
-                gate_up_weight,
-                down_weight,
-                gate_up_bias,
-                down_bias,
-                spec.activation_spec,
-            )
-            chunk_gate = (
-                residual_gate
-                if residual_gate_indices is not None
-                else (None if expanded_gate_2d is None else expanded_gate_2d[start:stop])
-            )
-            chunk_indices = (
-                None if residual_gate_indices is None else residual_gate_indices[start:stop]
-            )
-            apply_residual(
-                chunk_out,
-                residual=residual_2d[start:stop],
-                residual_gate=chunk_gate,
-                residual_gate_indices=chunk_indices,
-                python_indexing=python_indexing,
-                out=target_2d[start:stop],
-            )
-        return target if (out is None or direct_out) else _copy_into(target, out)
-
-    output = (
-        out
-        if out is not None and out.is_contiguous()
-        else torch.empty(
-            (*leading_shape, out_features),
-            device=spec.device,
-            dtype=spec.input_dtype,
-        )
+    target, target_2d, fused_residual = _prepare_chunked_output(
+        spec,
+        rows=rows,
+        residual=residual,
+        residual_gate=residual_gate,
+        residual_gate_indices=residual_gate_indices,
+        python_indexing=python_indexing,
+        out=out,
     )
-    output_2d = output.view(rows, out_features)
+    chunks: list[torch.Tensor] | None = [] if spec.requires_grad else None
+    residual_2d: torch.Tensor | None = None
+    expanded_gate_2d: torch.Tensor | None = None
+    if residual is not None and fused_residual is None:
+        residual_2d = residual.reshape(rows, out_features)
+        if residual_gate is not None and residual_gate_indices is None:
+            expanded_gate_2d = residual_gate.expand(*leading_shape, out_features).reshape(
+                rows, out_features
+            )
+
     for start in range(0, rows, resolved_chunk):
         stop = min(start + resolved_chunk, rows)
         chunk_out = _run_generic_ffn_slice(
@@ -891,17 +626,41 @@ def run_generic_ffn(  # noqa: PLR0913
             down_bias,
             spec.activation_spec,
         )
-        output_2d[start:stop].copy_(chunk_out)
-    return output if (out is None or output is out) else _copy_into(output, out)
+        if fused_residual is not None:
+            apply_residual_add(chunk_out, fused_residual, start)
+            continue
+        chunk_res, chunk_gate, chunk_indices = _slice_residual_chunk(
+            residual_2d,
+            expanded_gate_2d,
+            residual_gate,
+            residual_gate_indices,
+            start,
+            stop,
+        )
+        chunk_result = apply_residual(
+            chunk_out,
+            residual=chunk_res,
+            residual_gate=chunk_gate,
+            residual_gate_indices=chunk_indices,
+            python_indexing=python_indexing,
+            out=None if target_2d is None else target_2d[start:stop],
+        )
+        if chunks is not None:
+            chunks.append(chunk_result)
+
+    if chunks is not None:
+        return torch.cat(chunks, dim=0).reshape(*leading_shape, out_features)
+    assert target is not None
+    if out is not None and target is not out:
+        out.copy_(target)
+        return out
+    return target
 
 
 __all__ = [
-    "CompiledFfnPlainFn",
-    "CompiledFfnUpdateFn",
     "can_use_convrot_int8_fast_path",
     "protect_aliased_operands",
     "require_quantized_ffn_backend",
     "run_chunked_ffn",
-    "run_convrot_int8_fast_path",
     "run_generic_ffn",
 ]

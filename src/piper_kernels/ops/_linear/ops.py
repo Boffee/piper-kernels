@@ -32,7 +32,6 @@ from .validation import (
     validate_input_metadata,
     validate_multi_linear,
     validate_prepare_metadata,
-    validate_prepared_compatibility,
     validate_prepared_linear_operands,
     validate_projection_siblings,
     validate_stacked_prepare_weight,
@@ -485,5 +484,4 @@ __all__ = [
     "linear_projections",
     "prepare_input",
     "unquantized_linear_projections",
-    "validate_prepared_compatibility",
 ]

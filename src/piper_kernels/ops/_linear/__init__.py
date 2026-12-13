@@ -16,8 +16,8 @@ from .ops import (
     linear,
     linear_projections,
     prepare_input,
-    validate_prepared_compatibility,
 )
+from .validation import validate_prepared_compatibility
 
 __all__ = [
     "LinearProjectionSpec",
