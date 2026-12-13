@@ -28,8 +28,8 @@ from piper_kernels.collectives import (
     collective_mailbox_specs,
     reduce_scatter,
 )
-from piper_kernels.collectives import _triton as collective_triton
-from piper_kernels.collectives._reference import all_reduce_reference
+from piper_kernels.collectives._collectives import kernels as collective_kernels
+from piper_kernels.collectives._collectives.reference import all_reduce_reference
 from piper_kernels.ops import linear, linear_projections, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
@@ -65,13 +65,14 @@ def test_collective_capabilities_nvidia_targets_and_platforms(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
-    for unsupported_cap in ((7, 0), (7, 5)):
+    for unsupported_cap in ((7, 0), (7, 5), (8, 7), (9, 0)):
         mock_cuda_target(monkeypatch, unsupported_cap)
         caps_old = collective_capabilities("cuda:0")
         assert not caps_old.supported
         assert not caps_old.default_enabled
+        assert caps_old.reason is not None
 
-    for capability in ((8, 0), (8, 9), (12, 0), (12, 1)):
+    for capability in ((8, 0), (8, 6), (8, 9), (12, 0), (12, 1)):
         mock_cuda_target(monkeypatch, capability)
         caps = collective_capabilities("cuda:0")
         assert caps.supported
@@ -446,7 +447,7 @@ def test_barrier_kernel_compiles_zero_spills(target: GPUTarget) -> None:
         "num_slots": 2,
         "is_p2p_push": True,
     }
-    source = ASTSource(collective_triton.barrier_kernel, sig, constexprs=constexprs, attrs={})
+    source = ASTSource(collective_kernels.barrier_kernel, sig, constexprs=constexprs, attrs={})
     if target.backend == "hip":
         compiled = triton.compile(source, target=target, options={"num_warps": 1})
         amdgcn = compiled.asm["amdgcn"]
@@ -476,8 +477,8 @@ def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> Non
     wide_i64 = _WideMockTensor(torch.int64)
 
     chunked_binder = create_function_from_signature(
-        collective_triton.chunked_collective_kernel.signature,
-        collective_triton.chunked_collective_kernel.params,
+        collective_kernels.chunked_collective_kernel.signature,
+        collective_kernels.chunked_collective_kernel.params,
         backend,
     )
     _, spec_small, _ = chunked_binder(
@@ -537,8 +538,8 @@ def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> Non
     assert spec_small == spec_wide
 
     barrier_binder = create_function_from_signature(
-        collective_triton.barrier_kernel.signature,
-        collective_triton.barrier_kernel.params,
+        collective_kernels.barrier_kernel.signature,
+        collective_kernels.barrier_kernel.params,
         backend,
     )
     _, b_small, _ = barrier_binder(
@@ -550,8 +551,8 @@ def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> Non
     assert b_small == b_wide
 
     fused_binder = create_function_from_signature(
-        collective_triton.all_reduce_fused_rows_kernel.signature,
-        collective_triton.all_reduce_fused_rows_kernel.params,
+        collective_kernels.all_reduce_fused_rows_kernel.signature,
+        collective_kernels.all_reduce_fused_rows_kernel.params,
         backend,
     )
     _, f_small, _ = fused_binder(
@@ -1336,7 +1337,7 @@ from piper_kernels.ops import prepare_input
 from piper_kernels.collectives import (
     CollectiveMailbox, all_gather, all_reduce, barrier, collective_mailbox_specs, reduce_scatter
 )
-from piper_kernels.collectives._reference import all_reduce_reference
+from piper_kernels.collectives._collectives.reference import all_reduce_reference
 from piper_kernels.weights import ConvRotInt8Tensor
 
 dev = torch.device("cuda", {gpu_idx})

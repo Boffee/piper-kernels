@@ -112,3 +112,10 @@ def all_gather_reference(
         [t.to(device=first.device) for t in tensors],
         dim=resolved_dim,
     ).contiguous()
+
+
+__all__ = [
+    "all_gather_reference",
+    "all_reduce_reference",
+    "reduce_scatter_reference",
+]
