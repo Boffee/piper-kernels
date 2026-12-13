@@ -140,39 +140,9 @@ _SHARED_INTERNAL_TOOLBOXES = frozenset(
 # inside an existing feature never breaks this list; never add new cross-feature edges).
 _LEGACY_CROSS_FEATURE_IMPORTS: frozenset[tuple[str, str]] = frozenset(
     {
-        ("piper_kernels.attention._convrot_int8", "piper_kernels.attention._convrot_int8_piper"),
-        (
-            "piper_kernels.attention._convrot_int8",
-            "piper_kernels.attention._convrot_int8_sparse_piper",
-        ),
-        ("piper_kernels.attention._convrot_int8", "piper_kernels.attention._ops"),
-        ("piper_kernels.attention._convrot_int8", "piper_kernels.attention._piper"),
-        ("piper_kernels.attention._convrot_int8", "piper_kernels.attention._sparse_piper"),
-        ("piper_kernels.attention._convrot_int8", "piper_kernels.ops._linear"),
-        (
-            "piper_kernels.attention._convrot_int8_piper",
-            "piper_kernels.attention._convrot_int8_projection",
-        ),
-        ("piper_kernels.attention._convrot_int8_piper", "piper_kernels.attention._fusion"),
-        ("piper_kernels.attention._convrot_int8_piper", "piper_kernels.attention._piper"),
-        ("piper_kernels.attention._convrot_int8_piper", "piper_kernels.ops._linear"),
-        ("piper_kernels.attention._convrot_int8_projection", "piper_kernels.attention._fusion"),
-        ("piper_kernels.attention._convrot_int8_projection", "piper_kernels.ops._linear"),
-        (
-            "piper_kernels.attention._convrot_int8_sparse_piper",
-            "piper_kernels.attention._convrot_int8_projection",
-        ),
-        ("piper_kernels.attention._convrot_int8_sparse_piper", "piper_kernels.attention._fusion"),
-        (
-            "piper_kernels.attention._convrot_int8_sparse_piper",
-            "piper_kernels.attention._sparse_piper",
-        ),
-        ("piper_kernels.attention._convrot_int8_sparse_piper", "piper_kernels.ops._linear"),
-        ("piper_kernels.attention._fusion", "piper_kernels.attention._sparse_piper"),
-        ("piper_kernels.attention._ops", "piper_kernels.attention._convrot_int8"),
-        ("piper_kernels.attention._ops", "piper_kernels.attention._piper"),
-        ("piper_kernels.attention._ops", "piper_kernels.attention._sparse_piper"),
-        ("piper_kernels.attention._ops", "piper_kernels.ops._linear"),
+        ("piper_kernels.attention._projected", "piper_kernels.attention._piper"),
+        ("piper_kernels.attention._projected", "piper_kernels.attention._sparse_piper"),
+        ("piper_kernels.attention._projected", "piper_kernels.ops._linear"),
         ("piper_kernels.ops._ffn", "piper_kernels.ops._linear"),
         ("piper_kernels.ops._moe", "piper_kernels.ops._linear"),
     }
@@ -196,7 +166,7 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
 _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/_accelerators.py": 1,
     "tests/attention/convrot_int8_piper/test_context.py": 7,
-    "tests/attention/convrot_int8_piper/test_context_compile.py": 5,
+    "tests/attention/convrot_int8_piper/test_context_compile.py": 4,
     "tests/attention/convrot_int8_piper/test_context_validation.py": 3,
     "tests/attention/convrot_int8_piper/test_gluon.py": 7,
     "tests/attention/convrot_int8_piper/test_output.py": 6,
@@ -305,11 +275,7 @@ _TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
 }
 
 # Legacy internal import cycles in src/piper_kernels/ (delete entries as cycles are broken).
-_LEGACY_INTERNAL_IMPORT_CYCLES: frozenset[tuple[str, ...]] = frozenset(
-    {
-        ("piper_kernels.attention._convrot_int8", "piper_kernels.attention._ops"),
-    }
-)
+_LEGACY_INTERNAL_IMPORT_CYCLES: frozenset[tuple[str, ...]] = frozenset()
 
 # Legacy inference-path host readback calls (delete entries as readbacks are removed).
 _INFERENCE_HOST_READBACK_MAX: dict[str, int] = {
@@ -326,9 +292,7 @@ _HOST_FILE_LEVEL_NOQA_ALLOWLIST: frozenset[str] = frozenset()
 #   are allowed; internal `piper_kernels`/relative TYPE_CHECKING imports hide cycles.
 # - Inline imports: sanctioned lazy `._nvidia.backend`/`._amd.backend` imports inside shared
 #   `dispatch.py` are allowed; all other inline imports (PLC0415) are ratcheted per file.
-_INTERNAL_TYPE_CHECKING_IMPORT_MAX: dict[str, int] = {
-    "src/piper_kernels/attention/_convrot_int8.py": 1,
-}
+_INTERNAL_TYPE_CHECKING_IMPORT_MAX: dict[str, int] = {}
 _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
     "src/piper_kernels/ops/_linear/_storage.py": 3,
     "src/piper_kernels/weights/_convrot/int8/tensor.py": 1,
@@ -337,8 +301,8 @@ _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
 # Path-based vendor-wall per-file ceilings (delete entries as features seal _nvidia/_amd).
 _SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {}
 _VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {
-    "src/piper_kernels/attention/_convrot_int8_piper/_backend.py": 2,
-    "src/piper_kernels/attention/_convrot_int8_sparse_piper/_backend.py": 2,
+    "src/piper_kernels/attention/_projected/convrot/int8_piper/_backend.py": 2,
+    "src/piper_kernels/attention/_projected/convrot/int8_sparse_piper/_backend.py": 2,
 }
 
 _SHARED_ARCH_PREDICATE_ATTRS = frozenset(

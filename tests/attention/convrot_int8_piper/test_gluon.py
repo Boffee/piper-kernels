@@ -17,13 +17,13 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton._nvidia import tma as gluon_tma
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._convrot_int8_piper import (
+from piper_kernels.attention._projected.convrot.int8_piper import (
     key,
     query,
     value,
 )
-from piper_kernels.attention._convrot_int8_piper import triton as projection
-from piper_kernels.attention._convrot_int8_piper._nvidia import (
+from piper_kernels.attention._projected.convrot.int8_piper import triton as projection
+from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     gluon,
     policy,
 )
@@ -295,7 +295,7 @@ def test_sm120_tma_launches_use_descriptors_and_skip_empty_batches(monkeypatch, 
     kernel = MagicMock()
     monkeypatch.setattr(gluon, function.__name__, kernel)
     monkeypatch.setattr(torch.cuda, "device", lambda _device=None: nullcontext())
-    monkeypatch.setattr(gluon.shared_projection, "project_value_chunk_means", Mock())
+    monkeypatch.setattr(gluon.projection, "project_value_chunk_means", Mock())
     monkeypatch.setattr(gluon.piper_quantization, "prepare_chunk_centered_key", Mock())
     descriptors = [object(), object()]
     descriptor_builder = Mock(side_effect=descriptors)

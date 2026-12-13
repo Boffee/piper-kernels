@@ -7,15 +7,15 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import piper_attention
-from piper_kernels.attention._convrot_int8_piper import (
-    key,
-    output,
-    value,
-)
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as quantization
 from piper_kernels.attention._piper import dispatch
 from piper_kernels.attention._piper import validation as piper_validation
 from piper_kernels.attention._piper._nvidia import launch as nvidia
+from piper_kernels.attention._projected.convrot.int8_piper import (
+    key,
+    output,
+    value,
+)
 
 from .test_query import _NATIVE, _operands, _qk_quantization
 

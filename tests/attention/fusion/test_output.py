@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 import pytest
 import torch
 
-from piper_kernels.attention._fusion import _output as _output_pipeline
+from piper_kernels.attention._projected import _pipeline as _output_pipeline
 
 run_chunked_attention_output = _output_pipeline.run_chunked_attention_output
 select_workspace_query_chunk_rows = _output_pipeline.select_workspace_query_chunk_rows

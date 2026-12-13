@@ -11,12 +11,12 @@ from lib.sparse_piper import reference_value_storage
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.attention import SparsePiperAttention
-from piper_kernels.attention._convrot_int8_sparse_piper import (
+from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
     key,
     query,
     value,
 )
-from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import dispatch as sparse_dispatch
 
 from ._helpers import projection_available

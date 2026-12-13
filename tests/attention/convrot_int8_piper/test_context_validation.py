@@ -6,11 +6,11 @@ from _accelerators import forbid_device_probes
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels.attention._convrot_int8_piper import (
+from piper_kernels.attention._piper import validation as piper_validation
+from piper_kernels.attention._projected.convrot.int8_piper import (
     key,
     value,
 )
-from piper_kernels.attention._piper import validation as piper_validation
 
 
 class _MetadataOnly(TorchDispatchMode):
