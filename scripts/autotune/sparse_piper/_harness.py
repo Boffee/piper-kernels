@@ -11,6 +11,7 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._sparse_piper._budget import (
     _normalize_head_keep_ratios,
+    _resolve_head_keep_blocks,
     _resolve_route_layout,
     _ResolvedRouteLayout,
 )
@@ -33,7 +34,6 @@ from piper_kernels.attention._sparse_piper.reference import reference_sparse_pip
 from ..engine import StageHarness, triton_spills
 
 _BLOCK_ROWS = 64
-_QUERY_SCALE_ROWS = 32
 _REF_PARITY_MAX_SEQ = 512
 
 
@@ -61,6 +61,41 @@ class AttentionWorkloadSpec:
     skip_dense_routing: bool | None = None
     has_coarse_residual: bool = False
 
+    def attention_inputs(
+        self,
+        target: AcceleratorTarget,
+        base_backend: SparsePiperBackend,
+    ) -> AttentionInputs:
+        """Return the exact planner ``AttentionInputs`` exercised by this workload."""
+        sparse_key_blocks = self.seq // _BLOCK_ROWS
+        storage_seq = ((self.seq + _BLOCK_ROWS - 1) // _BLOCK_ROWS) * _BLOCK_ROWS
+        keep_blocks = _resolve_head_keep_blocks(
+            _normalize_head_keep_ratios((self.keep_ratio,) * self.heads),
+            sparse_key_blocks,
+        )
+        full_keep = all(k == sparse_key_blocks for k in keep_blocks)
+        requested_skip = (
+            base_backend.plan_prep(
+                target,
+                PrepInputs(self.head_dim, self.seq, self.routing_mode),
+            ).skip_dense_routing
+            if self.skip_dense_routing is None
+            else self.skip_dense_routing
+        )
+        skip_dense = requested_skip and full_keep
+        selected_sparse_blocks = 0 if skip_dense else sum(keep_blocks) // self.heads
+        selected_key_rows = (
+            selected_sparse_blocks * _BLOCK_ROWS + storage_seq - sparse_key_blocks * _BLOCK_ROWS
+        )
+        return AttentionInputs(
+            head_dim=self.head_dim,
+            query_rows=storage_seq,
+            key_rows=storage_seq,
+            skip_dense_routing=skip_dense,
+            has_coarse_residual=self.has_coarse_residual,
+            selected_key_rows=selected_key_rows,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class AttentionFixture:
@@ -86,26 +121,8 @@ class PreparedAttentionFixture:
     output_bshd: torch.Tensor
     coarse_output: torch.Tensor | None
     coarse_gate: torch.Tensor | None
+    attention_inputs: AttentionInputs
     raw_fixture: AttentionFixture | None = None
-
-    @property
-    def attention_inputs(self) -> AttentionInputs:
-        """Return the exact planner ``AttentionInputs`` exercised by this fixture."""
-        storage_seq = self.context.key.shape[2]
-        selected_sparse_blocks = self.context.routes_per_query // self.spec.heads
-        selected_key_rows = (
-            selected_sparse_blocks * _BLOCK_ROWS
-            + storage_seq
-            - self.context.sparse_key_blocks * _BLOCK_ROWS
-        )
-        return AttentionInputs(
-            head_dim=self.spec.head_dim,
-            query_rows=storage_seq,
-            key_rows=storage_seq,
-            skip_dense_routing=self.context.routes_per_query == 0,
-            has_coarse_residual=self.coarse_output is not None,
-            selected_key_rows=selected_key_rows,
-        )
 
 
 def make_minmax_score_fixture(
@@ -208,31 +225,46 @@ def make_prepared_attention_fixture(
     seed: int = 200,
 ) -> PreparedAttentionFixture:
     """Pre-prepare quantized Q/K/V, routes, and optional coarse residual once outside timing."""
-    sparse_key_blocks = spec.seq // _BLOCK_ROWS
+    raw_fix = make_attention_fixture(dev, spec, seed=seed)
+    attn_inputs = spec.attention_inputs(target, base_backend)
     query_blocks = (spec.seq + _BLOCK_ROWS - 1) // _BLOCK_ROWS
-    storage_seq = query_blocks * _BLOCK_ROWS
-    ratios = (spec.keep_ratio,) * spec.heads
-    layout = _resolve_route_layout(_normalize_head_keep_ratios(ratios), sparse_key_blocks, dev)
-    requested_skip = (
-        base_backend.plan_prep(
-            target,
-            PrepInputs(spec.head_dim, spec.seq, spec.routing_mode),
-        ).skip_dense_routing
-        if spec.skip_dense_routing is None
-        else spec.skip_dense_routing
-    )
-    use_skip_dense = requested_skip and layout.keeps_all_blocks(sparse_key_blocks)
-    routes_per_query = 0 if use_skip_dense else layout.routes_per_query
+    query_bhsd = raw_fix.query.transpose(1, 2)
+    key_bhsd = raw_fix.key.transpose(1, 2)
+    value_bhsd = raw_fix.value.transpose(1, 2)
 
-    gen = torch.Generator(device="cpu").manual_seed(seed + 77)
-    output_bshd = torch.empty(
-        (spec.batch, spec.seq, spec.heads, spec.head_dim),
-        dtype=torch.bfloat16,
-        device=dev,
+    operands = base_backend.prepare(
+        query_bhsd,
+        raw_fix.scale,
+        sparse_key_blocks=raw_fix.sparse_key_blocks,
+        combined_key=key_bhsd,
+        combined_value=value_bhsd,
+        emit_summaries=False,
     )
+    if attn_inputs.skip_dense_routing:
+        routes_tensor = torch.empty((spec.batch, query_blocks, 0), device=dev, dtype=torch.uint16)
+    else:
+        routes_tensor = packed_routes_from_sequences(
+            query_bhsd,
+            key_bhsd[:, :, : raw_fix.sparse_key_blocks * _BLOCK_ROWS],
+            raw_fix.layout,
+            spec.routing_mode,
+            None,
+            skip_dense_routing=False,
+            validate=False,
+            backend=base_backend,
+        ).indices
+
+    bound = operands.with_routes(
+        routes_tensor,
+        raw_fix.layout.head_keep_blocks,
+        raw_fix.layout.route_head_offsets,
+        bind=lambda ctx: base_backend.bind_context(ctx, target=target),
+    )
+
     coarse_output: torch.Tensor | None = None
     coarse_gate: torch.Tensor | None = None
     if spec.has_coarse_residual:
+        gen = torch.Generator(device="cpu").manual_seed(seed + 77)
         coarse_output = torch.randn(
             (spec.batch, spec.heads, query_blocks, spec.head_dim),
             generator=gen,
@@ -244,135 +276,17 @@ def make_prepared_attention_fixture(
             dtype=torch.bfloat16,
         ).to(dev)
 
-    if dev.type != "cuda":
-        context = PreparedContextOperands(
-            key=torch.zeros(
-                (spec.batch, spec.kv_heads, storage_seq, spec.head_dim),
-                device=dev,
-                dtype=torch.int8,
-            ),
-            value=torch.zeros(
-                base_backend.value_format.shape(
-                    spec.batch, spec.kv_heads, storage_seq, spec.head_dim
-                ),
-                device=dev,
-                dtype=torch.int8,
-            ),
-            value_format=base_backend.value_format,
-            key_scale=torch.ones(
-                (spec.batch, spec.kv_heads, query_blocks), device=dev, dtype=torch.float32
-            ),
-            key_center=torch.zeros(
-                (spec.batch, spec.kv_heads, query_blocks, 2, spec.head_dim),
-                device=dev,
-                dtype=torch.int8,
-            ),
-            key_center_scale=torch.ones(
-                (spec.batch, spec.kv_heads, query_blocks, 2), device=dev, dtype=torch.float32
-            ),
-            value_scale_multiplier=torch.ones(
-                (spec.batch, spec.kv_heads, query_blocks, 1), device=dev, dtype=torch.float32
-            ),
-            value_mean=torch.zeros(
-                (spec.batch, spec.kv_heads, query_blocks, spec.head_dim),
-                device=dev,
-                dtype=torch.bfloat16,
-            ),
-            route_head_offsets=layout.route_head_offsets,
-            head_keep_blocks=layout.head_keep_blocks,
-            routes_per_query=routes_per_query,
-            block_lengths=None,
-            sparse_key_blocks=sparse_key_blocks,
-            sparse_query_blocks=None,
-            logical_sequence_length=spec.seq,
-            num_query_heads=spec.heads,
-        )
-        query_state = PreparedQueryOperands(
-            data=torch.zeros(
-                (spec.batch, spec.heads, storage_seq, spec.head_dim),
-                device=dev,
-                dtype=torch.int8,
-            ),
-            scale=torch.ones(
-                (spec.batch, spec.heads, storage_seq // _QUERY_SCALE_ROWS),
-                device=dev,
-                dtype=torch.float32,
-            ),
-            routes=torch.zeros(
-                (spec.batch, query_blocks, routes_per_query),
-                device=dev,
-                dtype=torch.uint16,
-            ),
-        )
-        return PreparedAttentionFixture(
-            spec=spec,
-            context=context,
-            query=query_state,
-            output_bshd=output_bshd,
-            coarse_output=coarse_output,
-            coarse_gate=coarse_gate,
-            raw_fixture=None,
-        )
-
-    raw_fix = make_attention_fixture(dev, spec, seed=seed)
-    query_bhsd = raw_fix.query.transpose(1, 2)
-    key_bhsd = raw_fix.key.transpose(1, 2)
-    value_bhsd = raw_fix.value.transpose(1, 2)
-    operands = base_backend.prepare(
-        query_bhsd,
-        raw_fix.scale,
-        sparse_key_blocks=sparse_key_blocks,
-        combined_key=key_bhsd,
-        combined_value=value_bhsd,
-        emit_summaries=False,
-    )
-    if use_skip_dense:
-        routes_tensor = torch.empty((spec.batch, query_blocks, 0), device=dev, dtype=torch.uint16)
-    else:
-        routes = packed_routes_from_sequences(
-            query_bhsd,
-            key_bhsd[:, :, : sparse_key_blocks * _BLOCK_ROWS],
-            raw_fix.layout,
-            spec.routing_mode,
-            None,
-            skip_dense_routing=False,
-            validate=False,
-            backend=base_backend,
-        )
-        routes_tensor = routes.indices
-    context = PreparedContextOperands(
-        key=operands.key,
-        value=operands.value,
-        value_format=operands.value_format,
-        key_scale=operands.key_scale,
-        key_center=operands.key_center,
-        key_center_scale=operands.key_center_scale,
-        value_scale_multiplier=operands.value_scale_multiplier,
-        value_mean=operands.value_mean,
-        route_head_offsets=raw_fix.layout.route_head_offsets,
-        head_keep_blocks=raw_fix.layout.head_keep_blocks,
-        routes_per_query=routes_tensor.shape[-1],
-        block_lengths=None,
-        sparse_key_blocks=sparse_key_blocks,
-        sparse_query_blocks=None,
-        logical_sequence_length=spec.seq,
-        num_query_heads=spec.heads,
-    )
-    query_state = PreparedQueryOperands(
-        data=operands.query,
-        scale=operands.query_scale,
-        routes=routes_tensor,
-    )
     return PreparedAttentionFixture(
         spec=spec,
-        context=context,
-        query=query_state,
-        output_bshd=output_bshd,
+        context=bound.context,
+        query=bound.query,
+        output_bshd=torch.empty_like(raw_fix.query),
         coarse_output=coarse_output,
         coarse_gate=coarse_gate,
-        raw_fixture=raw_fix
-        if (spec.seq <= _REF_PARITY_MAX_SEQ and not spec.has_coarse_residual)
-        else None,
+        attention_inputs=attn_inputs,
+        raw_fixture=(
+            raw_fix if (spec.seq <= _REF_PARITY_MAX_SEQ and not spec.has_coarse_residual) else None
+        ),
     )
 
 
@@ -447,6 +361,30 @@ def attention_output_parity(ref: torch.Tensor, out: torch.Tensor) -> bool:
     return bool(rel <= 0.02 and torch.allclose(out_f, ref_f, atol=5e-2, rtol=5e-2))
 
 
+def _make_lazy_reference_checker[KeyT](
+    raw_by_key: dict[KeyT, AttentionFixture],
+    key_fn: Callable[[torch.Tensor], KeyT],
+) -> Callable[[torch.Tensor, torch.Tensor], bool]:
+    """Verify candidate parity against both production baseline and lazy PyTorch reference."""
+    ref_cache: dict[KeyT, torch.Tensor] = {}
+
+    def _check(prod_ref: torch.Tensor, cand_out: torch.Tensor) -> bool:
+        if not attention_output_parity(prod_ref, cand_out):
+            return False
+        key = key_fn(cand_out)
+        raw_fix = raw_by_key.get(key)
+        if raw_fix is not None:
+            ref_out = ref_cache.get(key)
+            if ref_out is None:
+                ref_out = compute_reference_attention(raw_fix)
+                ref_cache[key] = ref_out
+            if not attention_output_parity(ref_out, cand_out):
+                return False
+        return True
+
+    return _check
+
+
 def build_minmax_score_harness[CfgT](
     dev: torch.device,
     target: AcceleratorTarget,
@@ -494,7 +432,6 @@ def build_attention_harness[ShapeT, CfgT](
     is_amd = target.is_amd_hip
     bound_cache: dict[tuple[int, int], BoundAttentionBackend] = {}
     raw_by_ptr: dict[int, AttentionFixture] = {}
-    ref_cache: dict[int, torch.Tensor] = {}
 
     @cache
     def _fixture(spec: AttentionWorkloadSpec) -> PreparedAttentionFixture:
@@ -531,21 +468,11 @@ def build_attention_harness[ShapeT, CfgT](
             out.append(_run)
         return out
 
-    def check(prod_ref: torch.Tensor, cand_out: torch.Tensor) -> bool:
-        if not attention_output_parity(prod_ref, cand_out):
-            return False
-        ptr = cand_out.data_ptr()
-        raw_fix = raw_by_ptr.get(ptr)
-        if raw_fix is not None:
-            ref_out = ref_cache.get(ptr)
-            if ref_out is None:
-                ref_out = compute_reference_attention(raw_fix)
-                ref_cache[ptr] = ref_out
-            if not attention_output_parity(ref_out, cand_out):
-                return False
-        return True
-
-    return StageHarness(runners=runners, spills=spills, check=check)
+    return StageHarness(
+        runners=runners,
+        spills=spills,
+        check=_make_lazy_reference_checker(raw_by_ptr, lambda t: t.data_ptr()),
+    )
 
 
 def build_prep_harness[CfgT](
@@ -558,7 +485,6 @@ def build_prep_harness[CfgT](
 ) -> StageHarness[str, CfgT]:
     """Build a Model C harness timing end-to-end preparation + routing + attention."""
     raw_by_shape: dict[tuple[int, ...], AttentionFixture] = {}
-    ref_cache: dict[tuple[int, ...], torch.Tensor] = {}
 
     @cache
     def _fixture(spec: AttentionWorkloadSpec) -> AttentionFixture:
@@ -584,21 +510,11 @@ def build_prep_harness[CfgT](
             out.append(_run)
         return out
 
-    def check(prod_ref: torch.Tensor, cand_out: torch.Tensor) -> bool:
-        if not attention_output_parity(prod_ref, cand_out):
-            return False
-        shape_key = tuple(cand_out.shape)
-        raw_fix = raw_by_shape.get(shape_key)
-        if raw_fix is not None:
-            ref_out = ref_cache.get(shape_key)
-            if ref_out is None:
-                ref_out = compute_reference_attention(raw_fix)
-                ref_cache[shape_key] = ref_out
-            if not attention_output_parity(ref_out, cand_out):
-                return False
-        return True
-
-    return StageHarness(runners=runners, spills=spills, check=check)
+    return StageHarness(
+        runners=runners,
+        spills=spills,
+        check=_make_lazy_reference_checker(raw_by_shape, lambda t: tuple(t.shape)),
+    )
 
 
 __all__ = [

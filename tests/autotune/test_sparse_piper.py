@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -161,6 +162,24 @@ def test_sparse_piper_autotune_stages_distinguish_all_candidates(
             sigs[cand] = tuple(captured)
         assert len(set(sigs.values())) == len(cands), (target.architecture, stage_defn.stage_id)
 
+    def _fake_prepared_fixture(
+        dev: torch.device,
+        tgt: AcceleratorTarget,
+        spec: sp_harness.AttentionWorkloadSpec,
+        *,
+        base_backend: Any,
+        seed: int = 200,
+    ) -> SimpleNamespace:
+        del seed
+        return SimpleNamespace(
+            spec=spec,
+            attention_inputs=spec.attention_inputs(tgt, base_backend),
+            output_bshd=torch.empty((1, 1, 1, spec.head_dim), dtype=torch.bfloat16, device=dev),
+            raw_fixture=None,
+        )
+
+    monkeypatch.setattr(sp_harness, "make_prepared_attention_fixture", _fake_prepared_fixture)
+
     for target, stage_defn in (
         (AcceleratorTarget("cuda", "sm89"), nv_stages.ATTENTION),
         (AcceleratorTarget("cuda", "sm120"), nv_stages.ATTENTION),
@@ -245,17 +264,12 @@ def test_nvidia_prep_stage_distinguishes_all_candidates_without_timed_validation
 
 def test_nvidia_attention_shapes_preserve_distinct_regimes_and_coarse_residual() -> None:
     sm120 = AcceleratorTarget("cuda", "sm120")
-    cpu = torch.device("cpu")
     seen_inputs: list[contracts.AttentionInputs] = []
-    harness = nv_stages.ATTENTION.prepare(cpu, sm120)
     prod = nv_tuning.ARCH_TUNINGS["sm120"]
 
     for shape in nv_stages.ATTENTION.resolve_shapes(sm120):
         spec = nv_stages._attention_workloads(shape)[0]
-        fix = sp_harness.make_prepared_attention_fixture(
-            cpu, sm120, spec, base_backend=nv_stages.nv_backend.BACKEND
-        )
-        attn_inputs = fix.attention_inputs
+        attn_inputs = spec.attention_inputs(sm120, nv_stages.nv_backend.BACKEND)
         seen_inputs.append(attn_inputs)
         head_dim, skip_dense, has_coarse, seq, selected_rows = shape
         assert attn_inputs.head_dim == head_dim
@@ -263,11 +277,9 @@ def test_nvidia_attention_shapes_preserve_distinct_regimes_and_coarse_residual()
         assert attn_inputs.key_rows == seq
         assert attn_inputs.skip_dense_routing is skip_dense
         assert attn_inputs.has_coarse_residual is has_coarse
-        assert (fix.coarse_output is not None) is has_coarse
-        assert (fix.coarse_gate is not None) is has_coarse
+        assert spec.has_coarse_residual is has_coarse
         if not skip_dense:
             assert attn_inputs.selected_key_rows == selected_rows
-        assert harness.check is not None
         assert nv_tuning.match_attention_rule(
             prod.attention,
             head_dim=attn_inputs.head_dim,
