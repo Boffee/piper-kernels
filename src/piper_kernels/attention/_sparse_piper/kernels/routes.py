@@ -1,23 +1,17 @@
-"""Triton route selection shared by sparse Piper routing policies."""
+"""Pure Triton route-selection kernels for Sparse Piper Attention."""
 
-# Triton's JIT launcher options and tensor return types are not represented in
-# its Python signatures.
+# Triton JIT kernels accept compile-time constexprs outside Python type signatures.
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false
 
 from __future__ import annotations
 
-import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.runtime import device_context
-
-from ._contracts import normalize_shared_force_blocks
-
-_RADIX_BINS = tl.constexpr(256)
-_SELECTOR_TILE = 512
-_SINGLE_LOAD_BLOCK_SIZES = (512, 1024, 2048)
-_RADIX_DO_NOT_SPECIALIZE = (
+RADIX_BINS = tl.constexpr(256)
+SELECTOR_TILE = 512
+SINGLE_LOAD_BLOCK_SIZES: tuple[int, ...] = (512, 1024, 2048)
+RADIX_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "sparse_key_blocks",
     "query_block_offset",
     "score_batch_stride",
@@ -30,16 +24,8 @@ _RADIX_DO_NOT_SPECIALIZE = (
 )
 
 
-def _select_single_load_block_k(sparse_key_blocks: int) -> int | None:
-    """Choose a power-of-two single-load radix width when rows fit without spilling."""
-    for block_k in _SINGLE_LOAD_BLOCK_SIZES:
-        if sparse_key_blocks <= block_k:
-            return block_k
-    return None
-
-
 @triton.jit(do_not_specialize=["capacity", "mask_words", "query_blocks"])
-def _scatter_force_block_bits(
+def scatter_force_block_bits_kernel(
     ids_ptr,
     counts_ptr,
     mask_ptr,
@@ -48,6 +34,7 @@ def _scatter_force_block_bits(
     query_blocks,
     block: tl.constexpr,
 ):
+    """Scatter active forced block IDs into a per-query-block 32-bit bitset."""
     offsets = tl.program_id(0) * block + tl.arange(0, block)
     query = offsets // capacity
     slot = offsets % capacity
@@ -62,28 +49,14 @@ def _scatter_force_block_bits(
     )
 
 
-def build_force_block_bitmask(
-    ids: torch.Tensor, counts: torch.Tensor, sparse_key_blocks: int
-) -> torch.Tensor:
-    """Pack active IDs; membership is shared by every batch and query head."""
-    ids, counts = normalize_shared_force_blocks(ids, counts)
-    with device_context(ids.device):
-        mask = torch.zeros(
-            (ids.shape[0], triton.cdiv(sparse_key_blocks, 32)),
-            dtype=torch.int32,
-            device=ids.device,
-        )
-        if ids.numel():
-            _scatter_force_block_bits[(triton.cdiv(ids.numel(), 256),)](
-                ids,
-                counts,
-                mask,
-                ids.shape[1],
-                mask.shape[1],
-                ids.shape[0],
-                256,  # pyright: ignore[reportArgumentType]
-            )
-    return mask
+@triton.jit
+def _ordered_float_bits(scores):
+    """Map finite FP32 values to unsigned integers with the same ordering."""
+    # Canonicalize signed zero, which compares equal under the reference sort.
+    scores = tl.where(scores == 0.0, 0.0, scores)
+    bits = scores.to(tl.uint32, bitcast=True)
+    sign = bits & 0x80000000
+    return tl.where(sign != 0, ~bits, bits ^ 0x80000000)
 
 
 @triton.jit
@@ -105,44 +78,24 @@ def _route_priority_bits(
 
 
 @triton.jit
-def _fill_full_keep_routes_kernel(
+def fill_full_keep_routes_kernel(
     routes_ptr,
     count,
     sparse_key_blocks: tl.constexpr,
     block: tl.constexpr,
 ):
+    """Write canonical full-keep route indices ``0..sparse_key_blocks-1``."""
     offsets = tl.program_id(0) * block + tl.arange(0, block)
     tl.store(routes_ptr + offsets, offsets % sparse_key_blocks, offsets < count)
-
-
-def fill_full_keep_routes(routes: torch.Tensor, sparse_key_blocks: int) -> None:
-    """Write canonical routes directly, without summaries or top-k selection."""
-    with device_context(routes.device):
-        _fill_full_keep_routes_kernel[(triton.cdiv(routes.numel(), 1024),)](
-            routes,
-            routes.numel(),
-            sparse_key_blocks,  # pyright: ignore[reportArgumentType]
-            1024,  # pyright: ignore[reportArgumentType]
-        )
-
-
-@triton.jit
-def _ordered_float_bits(scores):
-    """Map finite FP32 values to unsigned integers with the same ordering."""
-    # Canonicalize signed zero, which compares equal under the reference sort.
-    scores = tl.where(scores == 0.0, 0.0, scores)
-    bits = scores.to(tl.uint32, bitcast=True)
-    sign = bits & 0x80000000
-    return tl.where(sign != 0, ~bits, bits ^ 0x80000000)
 
 
 @triton.jit
 def _select_radix_digit(histogram, prefix, rank):
     """Resolve the winning descending radix digit and remaining rank."""
-    bins = tl.arange(0, _RADIX_BINS)
+    bins = tl.arange(0, RADIX_BINS)
     descending_counts = tl.flip(histogram, dim=0)
     cumulative = tl.cumsum(descending_counts, axis=0)
-    descending_bin = tl.min(tl.where(cumulative >= rank, bins, _RADIX_BINS), axis=0)
+    descending_bin = tl.min(tl.where(cumulative >= rank, bins, RADIX_BINS), axis=0)
     preceding = tl.sum(
         tl.where(bins < descending_bin, descending_counts, 0),
         axis=0,
@@ -151,7 +104,7 @@ def _select_radix_digit(histogram, prefix, rank):
         tl.where(bins == descending_bin, descending_counts, 0),
         axis=0,
     )
-    chosen_digit = (_RADIX_BINS - 1 - descending_bin).to(tl.uint32)  # pyright: ignore[reportAttributeAccessIssue]
+    chosen_digit = (RADIX_BINS - 1 - descending_bin).to(tl.uint32)  # pyright: ignore[reportAttributeAccessIssue]
     return (prefix << 8) | chosen_digit, rank - preceding, bin_count
 
 
@@ -200,7 +153,7 @@ def _tiled_radix_select_pass(
     has_force: tl.constexpr,
 ):
     """Select one radix byte while streaming a score row in fixed tiles."""
-    histogram = tl.zeros([_RADIX_BINS], tl.int32)
+    histogram = tl.zeros([RADIX_BINS], tl.int32)
     for tile_start in range(0, sparse_key_blocks, selector_tile):
         key_offsets = tile_start + tl.arange(0, selector_tile)
         valid = key_offsets < sparse_key_blocks
@@ -210,7 +163,7 @@ def _tiled_radix_select_pass(
         if shift < 24:
             active &= (ordered_bits >> (shift + 8)) == prefix
         digits = (ordered_bits >> shift) & 0xFF
-        histogram += tl.histogram(digits.to(tl.int32), _RADIX_BINS, mask=active)
+        histogram += tl.histogram(digits.to(tl.int32), RADIX_BINS, mask=active)
 
     return _select_radix_digit(histogram, prefix, rank)
 
@@ -228,12 +181,12 @@ def _in_register_radix_select_pass(
     if shift < 24:
         active &= (ordered_bits >> (shift + 8)) == prefix
     digits = (ordered_bits >> shift) & 0xFF
-    histogram = tl.histogram(digits.to(tl.int32), _RADIX_BINS, mask=active)
+    histogram = tl.histogram(digits.to(tl.int32), RADIX_BINS, mask=active)
     return _select_radix_digit(histogram, prefix, rank)
 
 
-@triton.jit(do_not_specialize=_RADIX_DO_NOT_SPECIALIZE)
-def _tiled_radix_select_packed_routes_kernel(
+@triton.jit(do_not_specialize=RADIX_DO_NOT_SPECIALIZE)
+def tiled_radix_select_packed_routes_kernel(
     scores_ptr,
     routes_ptr,
     head_keep_blocks_ptr,
@@ -279,8 +232,6 @@ def _tiled_radix_select_packed_routes_kernel(
         force_row,
         has_force,
     )
-    # When the threshold digit's bucket count equals the remaining rank, all of
-    # its items belong in top-k so lower bytes cannot affect the selected set.
     if bin_count != rank:
         prefix, rank, bin_count = _tiled_radix_select_pass(
             scores_ptr,
@@ -345,8 +296,8 @@ def _tiled_radix_select_packed_routes_kernel(
         output_offset += tl.sum(selected.to(tl.int32), axis=0)  # pyright: ignore[reportOperatorIssue]
 
 
-@triton.jit(do_not_specialize=_RADIX_DO_NOT_SPECIALIZE)
-def _single_load_radix_select_packed_routes_kernel(
+@triton.jit(do_not_specialize=RADIX_DO_NOT_SPECIALIZE)
+def single_load_radix_select_packed_routes_kernel(
     scores_ptr,
     routes_ptr,
     head_keep_blocks_ptr,
@@ -434,88 +385,3 @@ def _single_load_radix_select_packed_routes_kernel(
         key_offsets,
         mask=selected,
     )
-
-
-def tiled_radix_select_packed_routes(
-    scores: torch.Tensor,
-    routes: torch.Tensor,
-    head_keep_blocks: torch.Tensor,
-    route_head_offsets: torch.Tensor,
-    *,
-    query_block_offset: int,
-    force_block_mask: torch.Tensor | None = None,
-) -> None:
-    """Write exact stable FP32 top-k routes directly into packed UINT16 storage."""
-    if scores.ndim != 4 or scores.stride(-1) != 1 or scores.dtype != torch.float32:
-        raise ValueError("tiled radix selection requires rank-four FP32 scores with dense keys")
-    if routes.ndim != 3 or routes.dtype != torch.uint16 or not routes.is_contiguous():
-        raise ValueError(
-            "packed tiled radix selection requires contiguous rank-three uint16 routes"
-        )
-    if (
-        head_keep_blocks.ndim != 1
-        or head_keep_blocks.shape[0] != scores.shape[1]
-        or head_keep_blocks.dtype != torch.int32
-        or head_keep_blocks.device != routes.device
-        or not head_keep_blocks.is_contiguous()
-    ):
-        raise ValueError("tiled head keep blocks must be a contiguous device int32 head vector")
-    if (
-        route_head_offsets.shape != (scores.shape[1] + 1,)
-        or route_head_offsets.dtype != torch.int32
-        or route_head_offsets.device != routes.device
-        or not route_head_offsets.is_contiguous()
-    ):
-        raise ValueError("packed tiled route head offsets must be a contiguous device int32 vector")
-    if scores.device != routes.device or scores.device.type != "cuda":
-        raise ValueError("tiled scores and routes must share a CUDA device")
-    if not 0 <= query_block_offset <= routes.shape[1] - scores.shape[2]:
-        raise ValueError("tiled query range must fit the packed route output")
-    if routes.shape[0] != scores.shape[0]:
-        raise ValueError("tiled scores and packed routes must share the batch dimension")
-    batch, heads, query_blocks, sparse_key_blocks = scores.shape
-    if force_block_mask is not None and (
-        force_block_mask.shape != (routes.shape[1], triton.cdiv(sparse_key_blocks, 32))
-        or force_block_mask.dtype is not torch.int32
-        or force_block_mask.device != scores.device
-        or not force_block_mask.is_contiguous()
-    ):
-        raise ValueError("forced membership must use contiguous INT32 [query_blocks,key_words]")
-    common_args = (
-        scores,
-        routes,
-        head_keep_blocks,
-        route_head_offsets,
-        head_keep_blocks if force_block_mask is None else force_block_mask,
-        sparse_key_blocks,
-        query_block_offset,
-        scores.stride(0),
-        scores.stride(1),
-        scores.stride(2),
-        routes.stride(0),
-        routes.stride(1),
-        routes.stride(2),
-        0 if force_block_mask is None else force_block_mask.stride(0),
-    )
-    has_force = force_block_mask is not None
-    single_load_block_k = _select_single_load_block_k(sparse_key_blocks)
-    with device_context(scores.device):
-        if single_load_block_k is not None:
-            _single_load_radix_select_packed_routes_kernel[(query_blocks, heads, batch)](
-                *common_args,
-                block_k=single_load_block_k,
-                has_force=has_force,
-                num_warps=4,
-                num_stages=1,
-            )
-        else:
-            _tiled_radix_select_packed_routes_kernel[(query_blocks, heads, batch)](
-                *common_args,
-                selector_tile=_SELECTOR_TILE,
-                has_force=has_force,
-                num_warps=4,
-                num_stages=1,
-            )
-
-
-__all__ = ["tiled_radix_select_packed_routes"]

@@ -3,7 +3,7 @@
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._sparse_piper import _backend as attention_backend
+from piper_kernels.attention._sparse_piper import dispatch as attention_backend
 from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
 

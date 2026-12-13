@@ -26,8 +26,8 @@ from piper_kernels.attention._convrot_int8_sparse_piper import key as sparse_key
 from piper_kernels.attention._convrot_int8_sparse_piper import output as sparse_output
 from piper_kernels.attention._convrot_int8_sparse_piper import value as sparse_value
 from piper_kernels.attention._piper import dispatch as dense_attn_dispatch
-from piper_kernels.attention._sparse_piper import _backend as sparse_attn_backend
-from piper_kernels.attention._sparse_piper._contracts import slice_force_blocks_for_heads
+from piper_kernels.attention._sparse_piper import dispatch as sparse_attn_backend
+from piper_kernels.attention._sparse_piper.validation import slice_force_blocks_for_heads
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_linear_backend
 from piper_kernels.ops._linear.convrot.int8 import ops as int8_linear_ops
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor

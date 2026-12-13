@@ -21,11 +21,14 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import (
-    _backend,
-    _contracts,
+    _budget,
+    _launch,
     _prepared,
-    _quantized_dispatch,
+    contracts,
+    dispatch,
 )
+from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
+from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -57,24 +60,34 @@ def test_attention_selection_uses_operand_target(monkeypatch, head_dim, backend,
         device = "cuda:0"
     with FakeTensorMode():
         query = torch.empty(1, 1, 64, head_dim, device=device)
-        selected = _backend.select_attention_backend(query)
+        selected = dispatch.select_attention_backend(query)
+        skip_dense = dispatch.skip_dense_routing_for(query)
     if kind is None:
         assert selected is None
         return
     assert selected is not None
+    target = AcceleratorTarget.from_device(torch.device(device))
+    plan = selected.plan_attention(
+        target,
+        contracts.AttentionInputs(
+            head_dim=head_dim,
+            query_rows=64,
+            key_rows=64,
+            skip_dense_routing=False,
+            has_coarse_residual=False,
+            selected_key_rows=64,
+        ),
+    )
     if kind == "amd":
+        assert isinstance(selected, amd_backend.AmdBackend)
         assert selected.value_format is ValueFormat.AMD_WMMA
-        assert selected.skip_dense_routing is False
-        assert selected.bind is _backend.amd_gluon.bind_context
+        assert skip_dense is False
+        assert plan.use_tma is False
     else:
+        assert isinstance(selected, nv_backend.NvidiaBackend)
         assert selected.value_format is ValueFormat.TRANSPOSED
-        assert selected.skip_dense_routing is (head_dim == 64)
-        expected_bind = (
-            _backend.nvidia_gluon.bind_tma_context
-            if kind == "tma"
-            else _backend.nvidia_gluon.bind_async_copy_context
-        )
-        assert selected.bind is expected_bind
+        assert skip_dense is (head_dim == 64)
+        assert plan.use_tma is (kind == "tma")
 
 
 def test_fake_dispatch_avoids_hardware_probes(monkeypatch):
@@ -121,10 +134,10 @@ def test_selectors_resolve_operand_device_not_current_device(monkeypatch, is_hip
     with FakeTensorMode():
         tensor = torch.empty(1, 1, 128, 128, device=operand_device, dtype=torch.float32)
         routes = torch.empty(1, 2, 1, device=operand_device, dtype=torch.uint16)
-        assert _backend.select_attention_backend(tensor) is not None
-        assert _backend.select_route_selector(routes) is not None
-        assert _backend.select_minmax_scores(tensor, tensor, tensor) is not None
-        assert _backend.select_sequence_summaries(tensor, tensor) is not None
+        assert dispatch.select_attention_backend(tensor) is not None
+        assert dispatch.select_route_selector(routes) is not None
+        assert dispatch.select_minmax_scores(tensor, tensor, tensor) is not None
+        assert dispatch.select_sequence_summaries(tensor, tensor) is not None
     assert probe.call_count == 4
     assert all(call.args == (operand_device,) for call in probe.call_args_list)
 
@@ -195,10 +208,10 @@ def _quantized_context_arguments(head_dim=128, *, device="cpu"):
         "value": torch.zeros(1, 1, head_dim, 128, device=device, dtype=torch.int8),
         "value_scale_multiplier": torch.ones(1, 1, 2, 1, device=device),
         "value_mean": torch.zeros(1, 1, 2, head_dim, device=device, dtype=torch.bfloat16),
-        "ratio_profile": _contracts._SparsePiperRatioProfile((500_000,)),
+        "ratio_profile": _budget._SparsePiperRatioProfile((500_000,)),
         "sparse_key_blocks": 2,
         "logical_sequence_length": 128,
-        "routing_mode": _contracts._MINMAX_ROUTING,
+        "routing_mode": contracts.MINMAX_ROUTING,
     }
 
 
@@ -248,21 +261,21 @@ def _prepared_attention(
 )
 def test_score_selection_is_independent_and_uses_operand_target(target, supported):
     summary = torch.empty(1, 2, 32, 128)
-    selected = _backend.select_minmax_scores(summary, summary, summary, target=target)
+    selected = dispatch.select_minmax_scores(summary, summary, summary, target=target)
     if not supported:
         assert selected is None
     else:
         assert isinstance(selected, partial)
-        assert selected.func is _backend._score_backend.minmax_scores
-        schedule = selected.keywords["schedule"]
-        assert isinstance(schedule, _contracts.MinmaxScoreSchedule)
-        assert schedule.lds_only_fences is target.is_amd_hip
-        assert schedule.block_m > 0
-        assert schedule.block_m & (schedule.block_m - 1) == 0
-        assert schedule.block_n > 0
-        assert schedule.block_n & (schedule.block_n - 1) == 0
-        assert schedule.block_k > 0
-        assert 128 % schedule.block_k == 0
+        assert selected.func is _launch.minmax_scores
+        plan = selected.keywords["plan"]
+        assert isinstance(plan, contracts.MinmaxScorePlan)
+        assert plan.lds_only_fences is target.is_amd_hip
+        assert plan.block_m > 0
+        assert plan.block_m & (plan.block_m - 1) == 0
+        assert plan.block_n > 0
+        assert plan.block_n & (plan.block_n - 1) == 0
+        assert plan.block_k > 0
+        assert 128 % plan.block_k == 0
 
 
 @pytest.mark.parametrize(
@@ -275,13 +288,13 @@ def test_score_selection_accepts_large_query_chunks(target, query_heads_per_kv_h
     block_ms = []
     for query_blocks in (1, 32, 65, 128, 384, 385):
         query = torch.empty(1, 2 * query_heads_per_kv_head, query_blocks, 128)
-        selected = _backend.select_minmax_scores(query, primary, primary, target=target)
+        selected = dispatch.select_minmax_scores(query, primary, primary, target=target)
         assert isinstance(selected, partial)
-        assert selected.func is _backend._score_backend.minmax_scores
-        schedule = selected.keywords["schedule"]
-        assert isinstance(schedule, _contracts.MinmaxScoreSchedule)
-        assert schedule.lds_only_fences is target.is_amd_hip
-        block_ms.append(schedule.block_m)
+        assert selected.func is _launch.minmax_scores
+        plan = selected.keywords["plan"]
+        assert isinstance(plan, contracts.MinmaxScorePlan)
+        assert plan.lds_only_fences is target.is_amd_hip
+        block_ms.append(plan.block_m)
     assert block_ms == sorted(block_ms)
     assert block_ms[-1] > block_ms[0]
 
@@ -308,25 +321,25 @@ def test_auxiliary_selection_is_independent_of_attention(
 ):
     query = torch.empty(1, 1, 128, 128, dtype=dtype)
     routes = torch.empty(1, 2, 1, dtype=torch.uint16)
-    assert _backend.select_route_selector(routes, target=target) is (
-        _backend._route_backend.tiled_radix_select_packed_routes if routes_supported else None
+    assert dispatch.select_route_selector(routes, target=target) is (
+        _launch.tiled_radix_select_packed_routes if routes_supported else None
     )
-    assert _backend.select_sequence_summaries(query, query, target=target) is (
-        _backend._summary_backend.sequence_block_summaries if summaries_supported else None
+    assert dispatch.select_sequence_summaries(query, query, target=target) is (
+        _launch.sequence_block_summaries if summaries_supported else None
     )
 
 
 def test_fused_operand_preparation_follows_summary_support():
     sm89 = AcceleratorTarget("cuda", "sm89")
     query = torch.empty(1, 1, 128, 128, dtype=torch.bfloat16)
-    selected = _backend.use_fused_operand_preparation(
-        query, query, _contracts._MINMAX_ROUTING, target=sm89
+    selected = dispatch.use_fused_operand_preparation(
+        query, query, contracts.MINMAX_ROUTING, target=sm89
     )
-    assert selected is (_backend.select_sequence_summaries(query, query, target=sm89) is not None)
+    assert selected is (dispatch.select_sequence_summaries(query, query, target=sm89) is not None)
     unsupported = torch.empty(1, 1, 128, 32, dtype=torch.bfloat16)
     assert (
-        _backend.use_fused_operand_preparation(
-            unsupported, unsupported, _contracts._MINMAX_ROUTING, target=sm89
+        dispatch.use_fused_operand_preparation(
+            unsupported, unsupported, contracts.MINMAX_ROUTING, target=sm89
         )
         is False
     )
@@ -337,13 +350,11 @@ def test_mean_pool_routing_keeps_the_separate_summary_pass():
     sm89 = AcceleratorTarget("cuda", "sm89")
     query = torch.empty(1, 1, 128, 128, dtype=torch.bfloat16)
     assert (
-        _backend.use_fused_operand_preparation(query, query, _contracts._MEAN_ROUTING, target=sm89)
+        dispatch.use_fused_operand_preparation(query, query, contracts.MEAN_ROUTING, target=sm89)
         is False
     )
     assert (
-        _backend.use_fused_operand_preparation(
-            query, query, _contracts._MINMAX_ROUTING, target=sm89
-        )
+        dispatch.use_fused_operand_preparation(query, query, contracts.MINMAX_ROUTING, target=sm89)
         is True
     )
 
@@ -367,7 +378,7 @@ def test_score_selection_rejects_unsupported_shapes(monkeypatch, invalid):
         query = torch.empty(1, 2, 3, 128, device="cuda:0", dtype=torch.float32)
         primary = torch.empty(1, 2, 4, 128, device="cuda:0", dtype=torch.float32)
         auxiliary = torch.empty_like(primary)
-        assert _backend.select_minmax_scores(query, primary, auxiliary) is not None
+        assert dispatch.select_minmax_scores(query, primary, auxiliary) is not None
         if invalid == "rank":
             query = query[0]
         elif invalid == "width":
@@ -384,7 +395,7 @@ def test_score_selection_rejects_unsupported_shapes(monkeypatch, invalid):
             query = query[:, :1]
         else:
             auxiliary = auxiliary[:, :, :3]
-        assert _backend.select_minmax_scores(query, primary, auxiliary) is None
+        assert dispatch.select_minmax_scores(query, primary, auxiliary) is None
 
 
 @pytest.mark.parametrize("invalid", ["dtype", "query_stride", "key_stride", "device"])
@@ -404,7 +415,7 @@ def test_score_selection_rejects_unsupported_storage(monkeypatch, invalid):
             primary = torch.empty(1, 2, 4, 256, device="cuda:0", dtype=torch.float32)[..., ::2]
         else:
             auxiliary = auxiliary.to("meta")
-        assert _backend.select_minmax_scores(query, primary, auxiliary) is None
+        assert dispatch.select_minmax_scores(query, primary, auxiliary) is None
 
 
 @pytest.mark.parametrize("operand", [0, 1, 2], ids=["query", "primary", "auxiliary"])
@@ -417,7 +428,7 @@ def test_score_selection_preserves_autograd(monkeypatch, operand):
         ]
         operands[operand].requires_grad_()
         with torch.enable_grad():
-            assert _backend.select_minmax_scores(*operands) is None
+            assert dispatch.select_minmax_scores(*operands) is None
 
 
 @pytest.mark.parametrize(
@@ -428,7 +439,7 @@ def test_summary_selection_preserves_tensor_constraints(monkeypatch, invalid):
     with FakeTensorMode():
         query = torch.empty(1, 1, 128, 128, device="cuda:0", dtype=torch.bfloat16)
         key = torch.empty_like(query)
-        assert _backend.select_sequence_summaries(query, key) is not None
+        assert dispatch.select_sequence_summaries(query, key) is not None
         block_lengths = None
         if invalid == "dtype":
             query, key = query.double(), key.double()
@@ -442,7 +453,7 @@ def test_summary_selection_preserves_tensor_constraints(monkeypatch, invalid):
             key = key.to("meta")
         else:
             block_lengths = torch.empty(4, device="cuda:0", dtype=torch.int32)[::2]
-        assert _backend.select_sequence_summaries(query, key, block_lengths) is None
+        assert dispatch.select_sequence_summaries(query, key, block_lengths) is None
 
 
 @pytest.mark.parametrize("grad_operand", ["query", "key"])
@@ -468,7 +479,7 @@ def test_summary_selection_preserves_autograd(monkeypatch, grad_operand):
             requires_grad=grad_operand == "key",
         )
         with torch.enable_grad():
-            assert _backend.select_sequence_summaries(query, key) is None
+            assert dispatch.select_sequence_summaries(query, key) is None
 
 
 def test_shared_quantized_validation_rejects_cross_device_query():
@@ -536,7 +547,7 @@ def test_quantized_unsupported_backend_rejects_before_allocating_routes(monkeypa
     arguments = _quantized_context_arguments(device="cpu")
     monkeypatch.setattr(torch, "tensor", Mock(side_effect=AssertionError("allocated")))
     with pytest.raises(RuntimeError, match="unavailable on cpu"):
-        _quantized_dispatch._prepare_quantized_sparse_piper_context(**arguments)
+        dispatch.prepare_quantized_sparse_piper_context(**arguments)
 
 
 @pytest.mark.parametrize("value_format", list(ValueFormat))
@@ -549,7 +560,7 @@ def test_context_requires_the_consumers_value_storage(monkeypatch, value_format,
         mock_cuda_target(monkeypatch, (12, 0))
     with forbid_triton_driver("fake context validation must not launch Triton"), FakeTensorMode():
         arguments = _quantized_context_arguments(device="cuda:0")
-        backend = _backend.require_attention_backend(arguments["key"])
+        backend = dispatch.require_attention_backend(arguments["key"])
         assert backend.value_format is value_format
         if value_format is ValueFormat.AMD_WMMA and defect is None:
             # Cross-backend mismatch check stays metadata-only; full AMD binding launches Triton.
@@ -644,21 +655,22 @@ def test_backend_rejects_mismatched_producer_format_before_binding(monkeypatch):
         amd_context = _prepared_attention(
             128, 1, device="cuda:0", value_format=ValueFormat.AMD_WMMA
         ).context
-        nvidia_backend = _backend.require_attention_backend(amd_context.key)
+        nvidia_backend = dispatch.require_attention_backend(amd_context.key)
         with pytest.raises(ValueError, match="requires TRANSPOSED"):
             nvidia_backend.bind_context(amd_context)
 
 
-@pytest.mark.parametrize("binder", ["bind_tma_context", "bind_async_copy_context"])
-def test_nvidia_rejects_d128_empty_routes_before_device_execution(monkeypatch, binder):
-    native = _backend.nvidia_gluon
+@pytest.mark.parametrize("arch", ["sm120", "sm89"])
+def test_nvidia_rejects_d128_empty_routes_before_device_execution(monkeypatch, arch):
     with FakeTensorMode():
         prepared = _prepared_attention(128, 0, device="cuda:0")
         output = torch.empty(1, 1, 128, 128, device="cuda:0", dtype=torch.bfloat16)
     enter_device = Mock(side_effect=AssertionError("unsupported mode reached device execution"))
     monkeypatch.setattr(torch.cuda, "device", enter_device)
     with pytest.raises(ValueError, match="skip_dense_routing requires NVIDIA D64"):
-        getattr(native, binder)(prepared.context)(prepared.query, output)
+        nv_backend.BACKEND.bind_context(prepared.context, target=AcceleratorTarget("cuda", arch))(
+            prepared.query, output
+        )
     enter_device.assert_not_called()
 
 
@@ -667,7 +679,6 @@ def test_nvidia_rejects_d128_empty_routes_before_device_execution(monkeypatch, b
 def test_async_copy_rejects_uncopyable_storage_before_device_execution(
     monkeypatch, operand, defect
 ):
-    native = _backend.nvidia_gluon
     prepared = _prepared_attention(128, 2)
     tensor = {
         "query": prepared.query.data,
@@ -681,6 +692,7 @@ def test_async_copy_rejects_uncopyable_storage_before_device_execution(
     if operand == "query":
         prepared = replace(prepared, query=replace(prepared.query, data=replacement))
     else:
+        assert isinstance(prepared.context, _prepared._PreparedSparsePiperContext)
         prepared = replace(
             prepared,
             launch=_prepared._ContextLauncher(
@@ -693,7 +705,7 @@ def test_async_copy_rejects_uncopyable_storage_before_device_execution(
         forbid_triton_driver("unsupported storage reached device execution"),
         pytest.raises(ValueError, match="16-byte-aligned"),
     ):
-        native.bind_async_copy_context(prepared.context)(
+        nv_backend.BACKEND.bind_context(prepared.context, target=AcceleratorTarget("cuda", "sm89"))(
             prepared.query, torch.empty(1, 1, 128, 128, dtype=torch.bfloat16)
         )
     enter_device.assert_not_called()
@@ -701,9 +713,10 @@ def test_async_copy_rejects_uncopyable_storage_before_device_execution(
 
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_amd_rejects_unsupported_context_before_parameters_or_launch(monkeypatch, head_dim):
-    native = _backend.amd_gluon
     with FakeTensorMode():
-        prepared = _prepared_attention(head_dim, 0, device="cuda:0")
+        prepared = _prepared_attention(
+            head_dim, 0, device="cuda:0", value_format=ValueFormat.AMD_WMMA
+        )
         output = torch.empty(1, 1, 128, head_dim, device="cuda:0", dtype=torch.bfloat16)
     enter_device = Mock(side_effect=AssertionError("unsupported context reached device execution"))
     monkeypatch.setattr(torch.cuda, "device", enter_device)
@@ -711,5 +724,7 @@ def test_amd_rejects_unsupported_context_before_parameters_or_launch(monkeypatch
         forbid_triton_driver("unsupported context reached device execution"),
         pytest.raises(ValueError, match="skip_dense_routing"),
     ):
-        native.bind_context(prepared.context)(prepared.query, output)
+        amd_backend.BACKEND.bind_context(
+            prepared.context, target=AcceleratorTarget("hip", "gfx1201")
+        )(prepared.query, output)
     enter_device.assert_not_called()

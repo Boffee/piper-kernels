@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import torch
 
@@ -16,10 +15,14 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
 )
 from piper_kernels.attention._validation import validate_attention_sinks
 
-from ._contracts import SUPPORTED_DTYPES, validate_force_blocks, validate_sparse_query_blocks
-
-if TYPE_CHECKING:
-    from ._contracts import BindAttention, LaunchAttention
+from .contracts import (
+    BoundAttentionBackend,
+    ContextBinderBackend,
+    PreparedContextOperands,
+    PreparedQueryOperands,
+    ValidatedAttentionOperands,
+)
+from .validation import SUPPORTED_DTYPES, validate_force_blocks, validate_sparse_query_blocks
 
 _DO_NOT_SPECIALIZE_ARGUMENTS = (
     "query_block_offset",
@@ -92,11 +95,11 @@ class _PreparedSparsePiperQuery:
 class _PreparedSparsePiperAttention:
     """Sequence-global context paired with one full or local query range."""
 
-    launch: LaunchAttention
+    launch: BoundAttentionBackend
     query: _PreparedSparsePiperQuery
 
     @property
-    def context(self) -> _PreparedSparsePiperContext:
+    def context(self) -> PreparedContextOperands:
         """The bound launch owns the immutable sequence-global operands."""
         return self.launch.context
 
@@ -135,7 +138,7 @@ class _PreparedSparsePiperOperands:
         head_keep_blocks: torch.Tensor | None,
         route_head_offsets: torch.Tensor | None,
         route_counts: torch.Tensor | None,
-        bind: BindAttention,
+        bind: ContextBinderBackend,
     ) -> _PreparedSparsePiperAttention:
         per_query = route_counts is not None
         context = _PreparedSparsePiperContext(
@@ -171,7 +174,7 @@ class _PreparedSparsePiperOperands:
         head_keep_blocks: torch.Tensor,
         route_head_offsets: torch.Tensor,
         *,
-        bind: BindAttention,
+        bind: ContextBinderBackend,
     ) -> _PreparedSparsePiperAttention:
         """Bind selected routes to these quantized operands."""
         return self._bind(
@@ -187,7 +190,7 @@ class _PreparedSparsePiperOperands:
         routes: torch.Tensor,
         route_counts: torch.Tensor,
         *,
-        bind: BindAttention,
+        bind: ContextBinderBackend,
     ) -> _PreparedSparsePiperAttention:
         """Bind direct INT32 per-query block routes without packed head metadata."""
         return self._bind(
@@ -243,7 +246,7 @@ class _ValidatedAttentionLaunch:
 
 
 def _resolve_query_block_range(
-    query_state: _PreparedSparsePiperQuery,
+    query_state: PreparedQueryOperands,
     query_block_offset: int,
     query_block_count: int | None,
 ) -> tuple[int, int, int]:
@@ -273,8 +276,8 @@ def _resolve_query_block_range(
 
 
 def validate_attention_launch(
-    context: _PreparedSparsePiperContext,
-    query_state: _PreparedSparsePiperQuery,
+    context: PreparedContextOperands,
+    query_state: PreparedQueryOperands,
     output: torch.Tensor,
     query_block_offset: int,
     query_block_count: int | None,
@@ -282,11 +285,7 @@ def validate_attention_launch(
     coarse_gate: torch.Tensor | None,
     sinks: torch.Tensor | None = None,
 ) -> _ValidatedAttentionLaunch:
-    """Validate output, epilogue, and range metadata for prepared operands.
-
-    Context and query storage were validated or produced by preparation. Only
-    caller-supplied launch arguments need validation here.
-    """
+    """Validate output, epilogue, and range metadata for prepared operands."""
     query = query_state.data
     batch, heads, query_storage_sequence_length, head_dim = query.shape
     logical_sequence_length = context.logical_sequence_length
@@ -383,8 +382,6 @@ def validate_attention_launch(
         block_lengths_operand = (
             context.head_keep_blocks if context.block_lengths is None else context.block_lengths
         )
-    # The sparse prefix holds complete blocks; the dense suffix visits a compact
-    # ragged tile last.
     return _ValidatedAttentionLaunch(
         batch=batch,
         heads=heads,
@@ -437,20 +434,20 @@ def validate_attention_launch(
 class _ContextLauncher:
     """Validate each query-window launch against a bound context and dispatch to a backend."""
 
-    context: _PreparedSparsePiperContext
+    context: PreparedContextOperands
     _dispatch: Callable[
         [
-            _PreparedSparsePiperContext,
-            _PreparedSparsePiperQuery,
+            PreparedContextOperands,
+            PreparedQueryOperands,
             torch.Tensor,
-            _ValidatedAttentionLaunch,
+            ValidatedAttentionOperands,
         ],
         None,
     ]
 
     def __call__(
         self,
-        query_state: _PreparedSparsePiperQuery,
+        query_state: PreparedQueryOperands,
         output: torch.Tensor,
         *,
         query_block_offset: int = 0,
@@ -493,13 +490,7 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
     per_query_routes: bool = False,
     num_query_heads: int | None = None,
 ) -> _PreparedSparsePiperContext:
-    """Validate sequence-global quantized K/V storage and routing policy.
-
-    ``block_lengths`` opts into internally padded K64 storage. Each entry gives
-    the valid prefix length in ``[1, 64]`` of one physical block and supersedes
-    ``logical_sequence_length`` for masking. Without it, storage is the padded
-    form of the compact logical sequence with at most one ragged tail.
-    """
+    """Validate sequence-global quantized K/V storage and routing policy."""
     if key.ndim != 4 or key.dtype is not torch.int8:
         raise ValueError(
             "quantized sparse Piper K must be [batch,heads,storage_sequence,D64/D128] INT8"
@@ -543,10 +534,6 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
         or value_mean.dtype is not torch.bfloat16
     ):
         raise ValueError("quantized sparse Piper V mean must be [batch,heads,K64,D64/D128] BF16")
-    # Layout construction owns the value-range invariants documented
-    # above. Inspecting device values here would add a validation kernel or a host
-    # synchronization to every launch; only launch-critical tensor properties
-    # are checked on this hot path.
     if block_lengths is not None and (
         block_lengths.shape != (tile_count,) or block_lengths.dtype is not torch.int32
     ):
@@ -568,8 +555,6 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
         raise ValueError("quantized sparse Piper operands must share a device")
     if any(tensor.layout is not torch.strided or not tensor.is_contiguous() for tensor in tensors):
         raise ValueError("quantized sparse Piper operands must be contiguous strided tensors")
-    # The sparse prefix holds complete blocks, so a compact ragged tile is always
-    # attended after the routes and never routed itself.
     complete_blocks = (
         tile_count if block_lengths is not None else logical_sequence_length // TILE_ROWS
     )
@@ -643,7 +628,7 @@ def _prepare_sparse_piper_query_from_quantized(  # noqa: PLR0912
     query: torch.Tensor,
     query_scale: torch.Tensor,
     routes: torch.Tensor,
-    context: _PreparedSparsePiperContext,
+    context: PreparedContextOperands,
     *,
     global_block_offset: int = 0,
     route_counts: torch.Tensor | None = None,

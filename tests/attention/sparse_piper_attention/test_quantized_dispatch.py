@@ -12,12 +12,12 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
     ValueFormat,
 )
 from piper_kernels.attention._sparse_piper import (
-    _backend,
     _budget,
-    _contracts,
     _prepared,
-    _quantized_dispatch,
     _routing,
+    contracts,
+    dispatch,
+    validation,
 )
 
 from ._coarse_reference import (
@@ -58,7 +58,7 @@ def _run_quantized_sparse_piper_attention(  # noqa: PLR0913, PLR0917
     coarse_key_blocks=None,
     output_dtype=torch.bfloat16,
 ):
-    context = _quantized_dispatch._prepare_quantized_sparse_piper_context(
+    context = dispatch.prepare_quantized_sparse_piper_context(
         key,
         key_scale,
         key_center,
@@ -79,16 +79,16 @@ def _run_quantized_sparse_piper_attention(  # noqa: PLR0913, PLR0917
         force_block_indices=force_block_indices,
         force_block_counts=force_block_counts,
     )
-    prepared, coarse_output = _quantized_dispatch._prepare_quantized_sparse_piper_query(
+    prepared, coarse_output = dispatch.prepare_quantized_sparse_piper_query(
         context, query, query_scale, query_summary, global_block_offset=0
     )
-    sequence_length = _quantized_dispatch._quantized_attention_output_sequence_length(
+    sequence_length = validation.quantized_attention_output_sequence_length(
         query, logical_sequence_length, block_lengths
     )
     output = query.new_empty(
         (query.shape[0], sequence_length, query.shape[1], query.shape[3]), dtype=output_dtype
     )
-    _quantized_dispatch._launch_quantized_sparse_piper_attention(
+    dispatch.launch_quantized_sparse_piper_attention(
         prepared,
         output.transpose(1, 2),
         coarse_output=coarse_output,
@@ -98,11 +98,11 @@ def _run_quantized_sparse_piper_attention(  # noqa: PLR0913, PLR0917
 
 
 def _minmax_pool_block_summaries(query, key, block_lengths=None):
-    return _routing.sequence_block_summaries(query, key, _contracts._MINMAX_ROUTING, block_lengths)
+    return _routing.sequence_block_summaries(query, key, contracts.MINMAX_ROUTING, block_lengths)
 
 
 def _minmax_pool_scores(query_summary, key_max, key_min):
-    return _routing.routing_scores(query_summary, key_max, key_min, _contracts._MINMAX_ROUTING)
+    return _routing.routing_scores(query_summary, key_max, key_min, contracts.MINMAX_ROUTING)
 
 
 def packed_minmax_pool_routes_from_sequences(query, key, layout, block_lengths=None):
@@ -110,7 +110,7 @@ def packed_minmax_pool_routes_from_sequences(query, key, layout, block_lengths=N
         query,
         key,
         layout,
-        _contracts._MINMAX_ROUTING,
+        contracts.MINMAX_ROUTING,
         block_lengths,
     )
 
@@ -159,9 +159,9 @@ def test_coarse_epilogue_rounds_only_after_combining_fine_and_residual(sequence_
         _budget._normalize_head_keep_ratios((1.0,)), blocks, query.device
     )
     routes = _routing.packed_routes_from_sequences(
-        query, key[:, :, : blocks * 64], layout, _contracts._MINMAX_ROUTING
+        query, key[:, :, : blocks * 64], layout, contracts.MINMAX_ROUTING
     )
-    backend = _backend.require_attention_backend(query)
+    backend = dispatch.require_attention_backend(query)
     prepared = backend.prepare(
         query, 128**-0.5, sparse_key_blocks=blocks, combined_key=key, combined_value=value
     ).with_routes(
@@ -211,7 +211,7 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
         query_head_major,
         sparse_key,
     )
-    backend = _backend.require_attention_backend(query_head_major)
+    backend = dispatch.require_attention_backend(query_head_major)
     prepared = backend.prepare(
         query_head_major,
         128**-0.5,
@@ -238,10 +238,10 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
         prepared.context.value,
         prepared.context.value_scale_multiplier,
         prepared.context.value_mean,
-        _contracts._SparsePiperRatioProfile(ratio_units),
+        _budget._SparsePiperRatioProfile(ratio_units),
         sparse_key_blocks,
         sequence_length,
-        _contracts._MINMAX_ROUTING,
+        contracts.MINMAX_ROUTING,
     )
     force_blocks = (
         {
@@ -302,7 +302,7 @@ def _local_query_range(
     not sparse_piper_native_available(),
     reason="requires a native sparse-attention backend",
 )
-@pytest.mark.parametrize("routing_mode", [_contracts._MINMAX_ROUTING, _contracts._MEAN_ROUTING])
+@pytest.mark.parametrize("routing_mode", [contracts.MINMAX_ROUTING, contracts.MEAN_ROUTING])
 def test_quantized_coarse_residual_matches_fp32_composition(
     routing_mode: int,
 ) -> None:
@@ -330,7 +330,7 @@ def test_quantized_coarse_residual_matches_fp32_composition(
         sparse_key,
         layout,
     )
-    backend = _backend.require_attention_backend(query_head_major)
+    backend = dispatch.require_attention_backend(query_head_major)
     prepared = backend.prepare(
         query_head_major,
         128**-0.5,
@@ -343,7 +343,7 @@ def test_quantized_coarse_residual_matches_fp32_composition(
         placeholder_routes.route_head_offsets,
         bind=backend.bind_context,
     )
-    if routing_mode == _contracts._MEAN_ROUTING:
+    if routing_mode == contracts.MEAN_ROUTING:
         query_summary = _sequence_block_means(query_head_major)
         key_summary = _sequence_block_means(key_head_major)
         key_aux = key_summary[:, :, :0]
@@ -367,7 +367,7 @@ def test_quantized_coarse_residual_matches_fp32_composition(
         prepared.context.value,
         prepared.context.value_scale_multiplier,
         prepared.context.value_mean,
-        _contracts._SparsePiperRatioProfile(ratio_units),
+        _budget._SparsePiperRatioProfile(ratio_units),
         sparse_key_blocks,
         shape[1],
         routing_mode,
@@ -434,7 +434,7 @@ def test_query_block_ranges_match_full_launch_and_preserve_guards(
     )
     query_block_count = (sequence_length + 63) // 64
     sparse_query_blocks = query_block_count - 1 if mixed_query_scope else None
-    backend = _backend.require_attention_backend(query_head_major)
+    backend = dispatch.require_attention_backend(query_head_major)
     prepared = backend.prepare(
         query_head_major,
         128**-0.5,
@@ -546,7 +546,7 @@ def _block_length_case(routing_mode: int, head_dim: int):
         key_head_major[:, :, : sparse_key_blocks * 64],
         layout,
     )
-    if routing_mode == _contracts._MEAN_ROUTING:
+    if routing_mode == contracts.MEAN_ROUTING:
         query_summary = _sequence_block_means(query_head_major)
         key_summary = _sequence_block_means(key_head_major)
         key_aux = key_summary[:, :, :0]
@@ -555,7 +555,7 @@ def _block_length_case(routing_mode: int, head_dim: int):
             query_head_major,
             key_head_major,
         )
-    backend = _backend.require_attention_backend(query_head_major)
+    backend = dispatch.require_attention_backend(query_head_major)
     prepared = backend.prepare(
         query_head_major,
         head_dim**-0.5,
@@ -581,7 +581,7 @@ def _block_length_case(routing_mode: int, head_dim: int):
         prepared.context.value,
         prepared.context.value_scale_multiplier,
         prepared.context.value_mean,
-        _contracts._SparsePiperRatioProfile(ratio_units),
+        _budget._SparsePiperRatioProfile(ratio_units),
         sparse_key_blocks,
         storage_sequence_length,
         routing_mode,
@@ -595,7 +595,7 @@ def _block_length_case(routing_mode: int, head_dim: int):
     not sparse_piper_native_available(),
     reason="requires a native sparse-attention backend",
 )
-@pytest.mark.parametrize("routing_mode", [_contracts._MINMAX_ROUTING, _contracts._MEAN_ROUTING])
+@pytest.mark.parametrize("routing_mode", [contracts.MINMAX_ROUTING, contracts.MEAN_ROUTING])
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_block_lengths_mask_internal_key_padding(routing_mode: int, head_dim: int) -> None:
     shape, query, _value, prepared, arguments, block_lengths = _block_length_case(
@@ -664,7 +664,7 @@ def test_block_lengths_mask_internal_key_padding(routing_mode: int, head_dim: in
     not sparse_piper_native_available(),
     reason="requires a native sparse-attention backend",
 )
-@pytest.mark.parametrize("routing_mode", [_contracts._MINMAX_ROUTING, _contracts._MEAN_ROUTING])
+@pytest.mark.parametrize("routing_mode", [contracts.MINMAX_ROUTING, contracts.MEAN_ROUTING])
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_quantized_coarse_residual_supports_internal_block_padding(
     routing_mode: int,
@@ -687,7 +687,7 @@ def test_quantized_coarse_residual_supports_internal_block_padding(
     coarse_key_blocks = block_lengths.numel()
     routing_query_summary = fine_arguments[2]
     routing_key_summary = fine_arguments[7][:, :, :coarse_key_blocks]
-    if routing_mode == _contracts._MEAN_ROUTING:
+    if routing_mode == contracts.MEAN_ROUTING:
         scores = routing_query_summary @ routing_key_summary.mT
     else:
         scores = _minmax_pool_scores(
@@ -740,7 +740,7 @@ def test_mean_pool_summaries_feed_the_common_quantized_attention() -> None:
         key_head_major[:, :, : sparse_key_blocks * 64],
         layout,
     )
-    backend = _backend.require_attention_backend(query_head_major)
+    backend = dispatch.require_attention_backend(query_head_major)
     prepared = backend.prepare(
         query_head_major,
         128**-0.5,
@@ -768,10 +768,10 @@ def test_mean_pool_summaries_feed_the_common_quantized_attention() -> None:
         prepared.context.value,
         prepared.context.value_scale_multiplier,
         prepared.context.value_mean,
-        _contracts._SparsePiperRatioProfile(ratio_units),
+        _budget._SparsePiperRatioProfile(ratio_units),
         sparse_key_blocks,
         shape[1],
-        _contracts._MEAN_ROUTING,
+        contracts.MEAN_ROUTING,
     )
 
     with torch.no_grad():
@@ -840,7 +840,7 @@ def test_tile_centered_kv_token_sharding_invariance() -> None:
     )
 
     scale = head_dim**-0.5
-    backend = _backend.require_attention_backend(query)
+    backend = dispatch.require_attention_backend(query)
     value_concat_dim = 2 if backend.value_format is ValueFormat.AMD_WMMA else 3
     full = backend.prepare(
         query,
@@ -918,7 +918,7 @@ def test_tile_centered_kv_token_sharding_invariance() -> None:
         shard0,
     )
 
-    profile = _contracts._SparsePiperRatioProfile((1,) * heads)
+    profile = _budget._SparsePiperRatioProfile((1,) * heads)
     full_output = _run_quantized_sparse_piper_attention(
         full.query,
         full.query_scale,

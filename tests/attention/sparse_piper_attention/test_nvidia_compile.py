@@ -14,11 +14,13 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.mixed_int8 import _MixedInt8StageHook
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS
-from piper_kernels.attention._sparse_piper._nvidia import (
-    gluon,
-    policy,
+from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
+from piper_kernels.attention._sparse_piper._nvidia.kernels import (
+    nvidia_sparse_piper_attention_kernel,
 )
+from piper_kernels.attention._sparse_piper.contracts import AttentionInputs
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="requires Linux NVIDIA compiler tooling"
@@ -26,6 +28,20 @@ pytestmark = pytest.mark.skipif(
 
 # SM120 has 101,376 B of shared memory per SM; keeping <= 50,688 B allows 2 CTAs/SM.
 _SM120_TWO_CTA_SHARED_MEMORY_LIMIT = 50_688
+
+
+def _sm8x_max_registers(head_dim: int) -> int | None:
+    return nv_backend.BACKEND.plan_attention(
+        AcceleratorTarget("cuda", "sm89"),
+        AttentionInputs(
+            head_dim=head_dim,
+            query_rows=TILE_ROWS,
+            key_rows=TILE_ROWS,
+            skip_dense_routing=False,
+            has_coarse_residual=False,
+            selected_key_rows=TILE_ROWS,
+        ),
+    ).max_registers
 
 
 def _tensor_descriptor_type(rows: int, cols: int) -> str:
@@ -114,7 +130,7 @@ def test_sm120_d128_recurrence_keeps_two_cta_smem_and_low_spills(
     query_heads_per_kv_head,
     max_spill_bytes,
 ):
-    kernel = gluon._sparse_piper_attention_kernel
+    kernel = nvidia_sparse_piper_attention_kernel
     constants = {
         "query_heads_per_kv_head": query_heads_per_kv_head,
         "head_dim": 128,
@@ -166,7 +182,7 @@ def test_sm120_d128_recurrence_keeps_two_cta_smem_and_low_spills(
 def test_sm120_d64_schedules_compile_within_budgets(
     monkeypatch, block_m, mma_warps, skip_dense_routing
 ):
-    kernel = gluon._sparse_piper_attention_kernel
+    kernel = nvidia_sparse_piper_attention_kernel
     constants = {
         "query_heads_per_kv_head": 1,
         "head_dim": 64,
@@ -214,7 +230,7 @@ def test_sm120_d64_schedules_compile_within_budgets(
 @pytest.mark.parametrize("architecture", [80, 89])
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_sm8x_async_copy_kernels_compile_within_stack_budget(monkeypatch, architecture, head_dim):
-    kernel = gluon._sparse_piper_attention_kernel
+    kernel = nvidia_sparse_piper_attention_kernel
     constants = {
         "query_heads_per_kv_head": 3,
         "head_dim": head_dim,
@@ -241,7 +257,7 @@ def test_sm8x_async_copy_kernels_compile_within_stack_budget(monkeypatch, archit
     source = GluonASTSource(
         kernel, signature, constexprs=constants, attrs=_aligned_attrs(kernel, signature)
     )
-    max_registers = policy.select_sm8x_max_registers(head_dim)
+    max_registers = _sm8x_max_registers(head_dim)
     options: dict[str, object] = {"num_warps": 4, "num_stages": 1}
     if max_registers is not None:
         options["maxnreg"] = max_registers
@@ -264,7 +280,7 @@ def test_sm8x_async_copy_kernels_compile_within_stack_budget(monkeypatch, archit
     [(89, 128, False), (120, 64, True), (120, 128, True)],
 )
 def test_nvidia_sparse_sinks_compile_within_budgets(monkeypatch, architecture, head_dim, use_tma):
-    kernel = gluon._sparse_piper_attention_kernel
+    kernel = nvidia_sparse_piper_attention_kernel
     constants = {
         "query_heads_per_kv_head": 1,
         "head_dim": head_dim,
@@ -300,7 +316,7 @@ def test_nvidia_sparse_sinks_compile_within_budgets(monkeypatch, architecture, h
     )
     options: dict[str, object] = {"num_warps": 4, "num_stages": 1}
     if not use_tma:
-        max_registers = policy.select_sm8x_max_registers(head_dim)
+        max_registers = _sm8x_max_registers(head_dim)
         if max_registers is not None:
             options["maxnreg"] = max_registers
     monkeypatch.setattr(
@@ -332,7 +348,7 @@ def test_nvidia_sparse_sinks_compile_within_budgets(monkeypatch, architecture, h
 def test_nvidia_sparse_per_query_routes_compile_within_budgets(
     monkeypatch, architecture, head_dim, use_tma, route_head_group_size
 ):
-    kernel = gluon._sparse_piper_attention_kernel
+    kernel = nvidia_sparse_piper_attention_kernel
     constants = {
         "query_heads_per_kv_head": route_head_group_size,
         "head_dim": head_dim,
@@ -371,7 +387,7 @@ def test_nvidia_sparse_per_query_routes_compile_within_budgets(
     )
     options: dict[str, object] = {"num_warps": 4, "num_stages": 1}
     if not use_tma:
-        max_registers = policy.select_sm8x_max_registers(head_dim)
+        max_registers = _sm8x_max_registers(head_dim)
         if max_registers is not None:
             options["maxnreg"] = max_registers
     monkeypatch.setattr(

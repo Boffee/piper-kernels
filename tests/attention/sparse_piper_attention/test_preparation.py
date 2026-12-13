@@ -12,9 +12,10 @@ from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels._grid import select_block_grid
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as qk_quantization
 from piper_kernels.attention._sparse_piper import (
-    _contracts,
-    _summaries_triton,
+    _launch,
+    contracts,
 )
+from piper_kernels.attention._sparse_piper.kernels import block_summary_kernel
 
 from ._coarse_reference import mean_pool_block_values
 
@@ -38,9 +39,7 @@ def preparation():
     pytest.importorskip("triton")
     if not torch.cuda.is_available():
         pytest.skip("requires a GPU")
-    from piper_kernels.attention._sparse_piper import triton as preparation  # noqa: PLC0415
-
-    return preparation
+    return _launch
 
 
 @pytest.mark.gpu
@@ -76,7 +75,7 @@ def test_fused_preparation_matches_separate_passes(
     masked_query, masked_key, masked_value = query, key, value
     if padded:
         lengths = torch.tensor(([64, 17, 1] * 6)[:17], device="cuda", dtype=torch.int32)
-        valid = _contracts.valid_block_rows(lengths).reshape(1, 1, rows, 1)
+        valid = (torch.arange(64, device="cuda")[None, :] < lengths[:, None]).reshape(1, 1, rows, 1)
         # Invalid storage must never affect statistics, even with non-finite padding.
         query, key, value = (
             torch.where(valid, tensor, float("nan")) for tensor in (query, key, value)
@@ -97,10 +96,10 @@ def test_fused_preparation_matches_separate_passes(
             block_lengths=lengths,
         )
     )
-    expected_summaries = _summaries_triton.sequence_block_summaries(
+    expected_summaries = _launch.sequence_block_summaries(
         masked_query,
         masked_key[:, :, : sparse_key_blocks * 64],
-        _contracts._MINMAX_ROUTING,
+        contracts.MINMAX_ROUTING,
         lengths,
     )
     options = {
@@ -109,10 +108,10 @@ def test_fused_preparation_matches_separate_passes(
         "combined_value": value,
         "block_lengths": lengths,
     }
-    fused = preparation._prepare_sparse_piper_operands(
+    fused = preparation.prepare_sparse_piper_operands(
         query, head_dim**-0.5, emit_summaries=True, **options
     )
-    separate = preparation._prepare_sparse_piper_operands(query, head_dim**-0.5, **options)
+    separate = preparation.prepare_sparse_piper_operands(query, head_dim**-0.5, **options)
     for name, expected in (
         ("query", expected_query),
         ("key", expected_key),
@@ -177,10 +176,10 @@ def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
         triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
     expected_query_kernel = (
-        "_prepare_query_kernel" if rdna4_available() else "_quantize_query_with_summary_kernel"
+        "_prepare_query_kernel" if rdna4_available() else "quantize_query_with_summary_kernel"
     )
     assert any(expected_query_kernel in name for name in launched), launched
-    assert not any("_block_summary_kernel" in name for name in launched), launched
+    assert not any("block_summary_kernel" in name for name in launched), launched
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -199,11 +198,11 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
     import triton  # noqa: PLC0415
 
     launches: dict[str, list[Any]] = {
-        "_quantize_query_with_summary_kernel": [],
-        "_quantize_value_per_tile_kernel": [],
+        "quantize_query_with_summary_kernel": [],
+        "quantize_value_per_tile_kernel": [],
         "quantize_query_per_warp_kernel": [],
         "quantize_key_tile_centered_per_block_kernel": [],
-        "_block_summary_kernel": [],
+        "block_summary_kernel": [],
     }
 
     def record_launch(metadata: Any) -> None:
@@ -236,7 +235,7 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
                     batch, rows, heads // 2, head_dim, device="cuda", dtype=torch.bfloat16
                 ).transpose(1, 2)
             value = torch.zeros_like(key)
-            prepared_ops = preparation._prepare_sparse_piper_operands(
+            prepared_ops = preparation.prepare_sparse_piper_operands(
                 query,
                 head_dim**-0.5,
                 sparse_key_blocks=sparse_key_blocks,
@@ -248,7 +247,7 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
                 query, head_dim**-0.5, grouped=True, storage_query_length=rows
             )
             qk_quantization.prepare_tile_centered_key(key, storage_key_length=rows)
-            _summaries_triton.sequence_block_summaries(query, key, _contracts._MINMAX_ROUTING)
+            _launch.sequence_block_summaries(query, key, contracts.MINMAX_ROUTING)
             assert torch.count_nonzero(prepared_ops.query) == 0
             assert torch.count_nonzero(prepared_ops.key) == 0
             assert torch.count_nonzero(prepared_ops.key_center) == 0
@@ -263,13 +262,13 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
         triton.knobs.runtime.launch_enter_hook.remove(record_launch)
 
     for kernel_name in (
-        "_quantize_query_with_summary_kernel",
-        "_quantize_value_per_tile_kernel",
+        "quantize_query_with_summary_kernel",
+        "quantize_value_per_tile_kernel",
         "quantize_query_per_warp_kernel",
     ):
         assert len(launches[kernel_name]) >= 5, (kernel_name, launches[kernel_name])
         assert len(set(launches[kernel_name])) == 1, (kernel_name, launches[kernel_name])
-    for kernel_name in ("quantize_key_tile_centered_per_block_kernel", "_block_summary_kernel"):
+    for kernel_name in ("quantize_key_tile_centered_per_block_kernel", "block_summary_kernel"):
         assert len(launches[kernel_name]) >= 5, (kernel_name, launches[kernel_name])
         assert 1 <= len(set(launches[kernel_name])) <= 2, (kernel_name, launches[kernel_name])
 
@@ -286,7 +285,7 @@ def test_block_summary_compiles_for_rdna4(head_dim, query_summary, mean_pool_sum
     from triton.backends.compiler import GPUTarget  # noqa: PLC0415
     from triton.compiler import ASTSource  # noqa: PLC0415
 
-    kernel = _summaries_triton._block_summary_kernel
+    kernel = block_summary_kernel
     constants = {
         "block_rows": 64,
         "head_dim": head_dim,

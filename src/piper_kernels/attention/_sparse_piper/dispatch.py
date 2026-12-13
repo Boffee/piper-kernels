@@ -1,284 +1,171 @@
-"""Public orchestration for sparse Piper Attention."""
+"""Host dispatch and quantized-operand orchestration for Sparse Piper Attention."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._validation import validate_positive_finite_float
-from piper_kernels.attention._kernels.sparse_piper.layout import SUPPORTED_HEAD_DIMS
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS as _BLOCK_ROWS
-from piper_kernels.attention._validation import validate_attention_sinks
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention._kernels.sparse_piper.layout import SUPPORTED_HEAD_DIMS, TILE_ROWS
 
-from . import _backend
-from ._budget import (
-    _RATIO_SCALE,
-    _normalize_ratio_profile,
-    _resolve_head_keep_blocks,
-    _resolve_route_layout,
-    _ResolvedRouteLayout,
-)
-from ._contracts import (
-    _ROUTING_NAME_BY_MODE,
-    SUPPORTED_DTYPES,
-    SparseRouting,
-    _SparsePiperRatioProfile,
-    normalize_per_query_routes,
-    routing_mode_from_name,
-    validate_block_lengths,
-    validate_force_blocks,
-    validate_routing_mode,
-    validate_sparse_query_blocks,
+from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
+from ._budget import _resolve_route_layout, _ResolvedRouteLayout, _SparsePiperRatioProfile
+from ._nvidia.tuning import match_skip_dense_routing, match_use_fused_prep
+from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
+from ._prepared import (
+    _prepare_sparse_piper_context_from_quantized,
+    _prepare_sparse_piper_query_from_quantized,
+    _PreparedSparsePiperAttention,
 )
 from ._routing import (
+    _coarse_blocks_from_summaries,
+    _compute_coarse_blocks_unchecked,
+    build_force_block_bitmask,
+    fill_full_keep_routes,
+    packed_routes_and_coarse_from_summaries,
     packed_routes_from_sequences,
     packed_routes_from_summaries,
+    select_minmax_scores,
+    select_route_selector,
+    select_sequence_summaries,
 )
-from .coarse import _compute_coarse_blocks_unchecked
-
-_COARSE_ONLY_RATIO_PROFILE = _SparsePiperRatioProfile(())
-
-
-class SparsePiperAttention(torch.nn.Module):
-    """Sparse attention with an immutable per-query-head ratio profile.
-
-    Replacing this module with another profile of the same head count and routing
-    policy reuses compiled graphs, including compatible projection/output fusions.
-    Ratios are runtime operator inputs; other shape and model guards still apply.
-    """
-
-    def __init__(
-        self,
-        head_keep_ratios: float | Sequence[float] | torch.Tensor,
-        *,
-        routing: SparseRouting = "minmax",
-    ) -> None:
-        super().__init__()
-        self._ratio_profile = _normalize_ratio_profile(head_keep_ratios)
-        self._routing_mode = routing_mode_from_name(routing)
-
-    @property
-    def head_keep_ratios(self) -> tuple[float, ...]:
-        """Return the device-independent semantic ratio profile."""
-        return tuple(units / _RATIO_SCALE for units in self._ratio_profile.units)
-
-    @property
-    def routing(self) -> SparseRouting:
-        """Return the block-routing policy selected for this module."""
-        return _ROUTING_NAME_BY_MODE[self._routing_mode]
-
-    def resolve_head_keep_blocks(
-        self,
-        sparse_key_blocks: int,
-        *,
-        num_heads: int | None = None,
-    ) -> tuple[int, ...]:
-        """Return the physical K64 keep budget for each query head, in head order.
-
-        For score-picked profiles (ratios in ``(0, 1]``), ``sparse_key_blocks``
-        must be an integer in [1, 65536]; budgets retain at least one block per
-        head and exclude the always-dense key suffix. For zero-ratio profiles
-        (exact caller-supplied routes), returns ``0`` per head. For scalar
-        profiles, pass ``num_heads`` to broadcast to that head count (or omit it
-        for a 1-tuple).
-
-        Call this host-only configuration query outside compiled forward calls,
-        using the current module and a concrete sparse prefix size. It allocates
-        no tensors and accesses no device state.
-        """
-        if num_heads is not None:
-            if isinstance(num_heads, bool) or not isinstance(num_heads, int):
-                raise TypeError("num_heads must be an integer or None")
-            if num_heads < 1:
-                raise ValueError("num_heads must be positive")
-            units = self._ratio_profile.expand_units(num_heads)
-        else:
-            units = self._ratio_profile.units
-        return _resolve_head_keep_blocks(units, sparse_key_blocks)
-
-    def forward(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        *,
-        sparse_key_blocks: int,
-        sparse_query_blocks: int | None = None,
-        scale: float | None = None,
-        block_lengths: torch.Tensor | None = None,
-        force_block_indices: torch.Tensor | None = None,
-        force_block_counts: torch.Tensor | None = None,
-        sinks: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Route leading query blocks over a sparse K64 prefix and dense suffix.
-
-        Without ``block_lengths``, Q/K/V use compact FP16, BF16, or FP32
-        ``[batch, sequence, heads, head_dim]`` storage (matching
-        :func:`piper_attention`) and output is returned as contiguous
-        ``[batch, sequence, heads, head_dim]``.
-        Supplying one valid-prefix length per physical K64 block selects
-        internally padded storage and returns that same physical layout; padded
-        query outputs are unspecified.
-        ``sparse_query_blocks`` optionally limits routing to the leading query
-        blocks; all later query blocks attend every key block densely. Query heads
-        may be an integer multiple of the shared K/V head count. Keep ratios and
-        routes belong to query heads; K/V preparation and storage remain shared.
-
-        Experimental fixed-budget forced routing takes contiguous device INT32
-        ``force_block_indices[query_blocks, capacity]`` and
-        ``force_block_counts[query_blocks]``. Each row's active prefix is shared
-        across batches and heads. Counts must lie in [0, capacity]; active block
-        indices must be unique and in [0, sparse_key_blocks). The active count
-        must fit every head's budget from ``resolve_head_keep_blocks``. These
-        value requirements are caller preconditions, not runtime tensor-content
-        checks. Forced blocks consume the existing budget; the remainder is
-        selected by score. Index/count contents may change at fixed shapes without
-        recompiling. Compatible projection/output fusions preserve these runtime
-        inputs, including chunked query execution and the independent coarse
-        residual. Optional ``sinks`` (strided 1-D FP16/BF16/FP32 ``[heads]``)
-        folds natural-log attention sinks into the final FP32 epilogue before any
-        optional coarse residual.
-        """
-        converted_scale = _validate_inputs(
-            query,
-            key,
-            value,
-            self._ratio_profile,
-            sparse_key_blocks=sparse_key_blocks,
-            sparse_query_blocks=sparse_query_blocks,
-            scale=scale,
-            block_lengths=block_lengths,
-            sinks=sinks,
-        )
-        validate_force_blocks(
-            force_block_indices,
-            force_block_counts,
-            query_blocks=(query.shape[1] + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
-            device=query.device,
-            batch=query.shape[0],
-            heads=query.shape[2],
-            allow_per_query_routes=self._ratio_profile.is_zero,
-            required=self._ratio_profile.is_zero,
-        )
-        return _sparse_piper_attention_op(
-            query,
-            key,
-            value,
-            self._ratio_profile,
-            sparse_key_blocks,
-            converted_scale,
-            self._routing_mode,
-            block_lengths,
-            sparse_query_blocks,
-            force_block_indices,
-            force_block_counts,
-            False,
-            sinks,
-        )
+from .contracts import (
+    MEAN_ROUTING,
+    BoundAttentionBackend,
+    PreparedContextOperands,
+    PrepInputs,
+    SparsePiperBackend,
+    validate_routing_mode,
+)
+from .validation import (
+    SUPPORTED_DTYPES,
+    normalize_per_query_routes,
+    validate_coarse_key_blocks,
+    validate_force_blocks,
+)
 
 
-def _validate_sparse_key_blocks(
-    sparse_key_blocks: int,
+def _select_vendor_backend(target: AcceleratorTarget) -> SparsePiperBackend | None:
+    """Resolve the lazy vendor backend door for ``target``."""
+    if resolve_nvidia_tuning(target) is not None:
+        from ._nvidia.backend import BACKEND  # noqa: PLC0415
+
+        return BACKEND
+    if resolve_amd_tuning(target) is not None:
+        from ._amd.backend import BACKEND  # noqa: PLC0415
+
+        return BACKEND
+    return None
+
+
+def select_attention_backend(
+    query: torch.Tensor,
     *,
-    available_sparse_key_blocks: int,
-) -> None:
-    if isinstance(sparse_key_blocks, bool):
-        raise TypeError("sparse_key_blocks must be an integer")
-    if torch.compiler.is_compiling():
-        torch._check(
-            sparse_key_blocks >= 1,
-            lambda: "sparse_key_blocks must be positive",
-        )
-        torch._check(
-            sparse_key_blocks <= available_sparse_key_blocks,
-            lambda: "sparse_key_blocks cannot exceed the sequence block count",
-        )
-        return
-    if not isinstance(sparse_key_blocks, int):
-        raise TypeError("sparse_key_blocks must be an integer")
-    if not 1 <= sparse_key_blocks <= available_sparse_key_blocks:
-        raise ValueError("sparse_key_blocks must fit the sequence block count")
+    target: AcceleratorTarget | None = None,
+) -> SparsePiperBackend | None:
+    """Return the native sparse Piper attention backend for ``query``'s device, or ``None``."""
+    resolved = AcceleratorTarget.from_device(query.device) if target is None else target
+    # Device probes and pre-projection activations do not have an attention head axis.
+    head_dim = query.shape[-1] if query.ndim == 4 else 128
+    if head_dim not in SUPPORTED_HEAD_DIMS:
+        return None
+    return _select_vendor_backend(resolved)
 
 
-def _validate_inputs(
+def require_attention_backend(query: torch.Tensor) -> SparsePiperBackend:
+    """Resolve execution for an already-quantized internal operator."""
+    backend = select_attention_backend(query)
+    if backend is None:
+        raise RuntimeError(
+            f"quantized-input sparse Piper implementation is unavailable on {query.device}"
+        )
+    return backend
+
+
+def skip_dense_routing_for(
+    query: torch.Tensor,
+    *,
+    target: AcceleratorTarget | None = None,
+    backend: SparsePiperBackend | None = None,
+) -> bool:
+    """Return whether full-keep attention skips materializing a route list."""
+    resolved = AcceleratorTarget.from_device(query.device) if target is None else target
+    head_dim = query.shape[-1] if query.ndim == 4 else 128
+    if backend is not None:
+        return backend.skip_dense_routing_for(resolved, head_dim)
+    nv_arch = resolve_nvidia_tuning(resolved)
+    if nv_arch is not None:
+        return match_skip_dense_routing(nv_arch.prep, head_dim=head_dim)
+    return False
+
+
+def use_fused_operand_preparation(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    routing_mode: int,
+    *,
+    target: AcceleratorTarget | None = None,
+    backend: SparsePiperBackend | None = None,
+) -> bool:
+    """Fuse min/max summaries into Q/K quantization on native attention backends."""
+    if routing_mode == MEAN_ROUTING:
+        return False
+    if not (
+        query.device == key.device
+        and query.shape[-1] in SUPPORTED_HEAD_DIMS
+        and key.shape[-1] == query.shape[-1]
+        and query.stride(-1) == 1
+        and key.stride(-1) == 1
+        and query.dtype in SUPPORTED_DTYPES
+        and key.dtype == query.dtype
+    ):
+        return False
+    resolved = AcceleratorTarget.from_device(query.device) if target is None else target
+    if backend is not None:
+        return backend.plan_prep(
+            resolved,
+            PrepInputs(
+                head_dim=query.shape[-1],
+                sequence_length=query.shape[2],
+                routing_mode=routing_mode,
+            ),
+        ).use_fused_prep
+    nv_arch = resolve_nvidia_tuning(resolved)
+    if nv_arch is not None:
+        return match_use_fused_prep(
+            nv_arch.prep,
+            head_dim=query.shape[-1],
+            sequence_length=query.shape[2],
+        )
+    return resolve_amd_tuning(resolved) is not None
+
+
+def run_coarse_blocks(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    ratio_profile: _SparsePiperRatioProfile,
     *,
-    sparse_key_blocks: int,
-    sparse_query_blocks: int | None,
-    scale: float | None,
-    block_lengths: torch.Tensor | None,
-    sinks: torch.Tensor | None = None,
-) -> float:
-    tensors = (query, key, value)
-    if any(tensor.ndim != 4 for tensor in tensors):
-        raise ValueError("sparse Piper Q/K/V must use [batch,sequence,heads,features]")
-    if (
-        query.shape[0] != key.shape[0]
-        or query.shape[1] != key.shape[1]
-        or query.shape[3] != key.shape[3]
-        or key.shape != value.shape
-        or query.shape[2] < 1
-        or key.shape[2] < 1
-        or query.shape[2] % key.shape[2]
-    ):
-        raise ValueError(
-            "sparse Piper requires matching batch/sequence/features "
-            "and query heads divisible by KV heads"
-        )
-    if query.dtype not in SUPPORTED_DTYPES or any(
-        tensor.dtype is not query.dtype for tensor in tensors
-    ):
-        raise ValueError("sparse Piper Q/K/V must share float16, bfloat16, or float32 dtype")
-    if any(tensor.device != query.device for tensor in tensors):
-        raise ValueError("sparse Piper Q/K/V must share a device")
-    if any(tensor.layout is not torch.strided or tensor.stride(-1) != 1 for tensor in tensors):
-        raise ValueError("sparse Piper Q/K/V must have contiguous feature dimensions")
-    if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
-        raise RuntimeError("sparse Piper is inference-only and does not support autograd")
-
-    _batch, sequence, heads, head_dim = query.shape
-    if head_dim not in SUPPORTED_HEAD_DIMS:
-        raise ValueError("sparse Piper requires head_dim=64 or 128")
-    if sequence < 64:
-        raise ValueError("sparse Piper requires at least 64 sequence rows")
-    if not ratio_profile.is_scalar and ratio_profile.num_heads != heads:
-        raise ValueError("sparse Piper ratio profile must contain one value per head")
-    if block_lengths is not None:
-        validate_block_lengths(
-            block_lengths,
-            sequence_length=sequence,
-            device=query.device,
-            context="sparse Piper attention",
-            require_contiguous=True,
-        )
-    _validate_sparse_key_blocks(
-        sparse_key_blocks,
-        available_sparse_key_blocks=sequence // _BLOCK_ROWS,
-    )
-    validate_sparse_query_blocks(
-        sparse_query_blocks,
-        query_blocks=(sequence + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
-        context="sparse Piper",
-    )
-    validate_attention_sinks(
-        "sparse Piper",
-        sinks,
-        heads=heads,
-        device=query.device,
-    )
-    if scale is None:
-        return head_dim**-0.5
-    return validate_positive_finite_float(
-        scale,
-        "sparse Piper scale must be finite and positive",
+    resolved_blocks: int,
+    coarse_scale: float,
+    routing_mode: int,
+    block_lengths: torch.Tensor | None = None,
+    backend: SparsePiperBackend | None = None,
+) -> torch.Tensor:
+    """Compute FP32 block-level coarse attention outputs for validated inputs."""
+    return _compute_coarse_blocks_unchecked(
+        query,
+        key,
+        value,
+        resolved_blocks=resolved_blocks,
+        coarse_scale=coarse_scale,
+        routing_mode=routing_mode,
+        block_lengths=block_lengths,
+        backend=backend,
     )
 
 
-def _run_sparse_piper_attention(  # noqa: PLR0913
+def run_sparse_piper_attention(  # noqa: PLR0913
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -292,10 +179,11 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
     force_block_indices: torch.Tensor | None = None,
     force_block_counts: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    backend: SparsePiperBackend | None = None,
 ) -> torch.Tensor:
-    """Execute validated sparse routing outside Dynamo tracing."""
-    backend = _backend.select_attention_backend(query)
-    if backend is None:
+    """Execute validated sparse routing and native attention outside Dynamo tracing."""
+    resolved_backend = select_attention_backend(query) if backend is None else backend
+    if resolved_backend is None:
         raise ValueError(
             "Sparse Piper Attention requires a supported NVIDIA SM80+ or AMD RDNA4 GPU, "
             f"got {query.device}"
@@ -308,7 +196,7 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
             raise ValueError("zero keep ratio requires force_block_indices and force_block_counts")
         routes_4d, counts_3d = normalize_per_query_routes(force_block_indices, force_block_counts)
         output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
-        prepared = backend.prepare(
+        prepared = resolved_backend.prepare(
             query_bhsd,
             scale,
             sparse_key_blocks=sparse_key_blocks,
@@ -317,22 +205,26 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
             emit_summaries=False,
-        ).with_per_query_routes(routes_4d, counts_3d, bind=backend.bind_context)
+        ).with_per_query_routes(routes_4d, counts_3d, bind=resolved_backend.bind_context)
         prepared.launch(prepared.query, output.transpose(1, 2), sinks=sinks)
         return output
-    sparse_key_rows = sparse_key_blocks * _BLOCK_ROWS
+    skip_dense = skip_dense_routing_for(query, backend=resolved_backend)
+    sparse_key_rows = sparse_key_blocks * TILE_ROWS
     sparse_key = key_bhsd[:, :, :sparse_key_rows]
     force_block_mask = None
     if force_block_indices is not None and not layout.keeps_all_blocks(sparse_key_blocks):
         assert force_block_counts is not None
-        force_block_mask = _backend.build_force_block_bitmask(
+        force_block_mask = build_force_block_bitmask(
             force_block_indices, force_block_counts, sparse_key_blocks
         )
-    # Take min/max routing summaries from the Q/K quantization pass
-    # unless this call keeps every block, which needs no summaries at all.
     fuse_summaries = not layout.keeps_all_blocks(
         sparse_key_blocks
-    ) and _backend.use_fused_operand_preparation(query_bhsd, key_bhsd, routing_mode)
+    ) and use_fused_operand_preparation(
+        query_bhsd,
+        key_bhsd,
+        routing_mode,
+        backend=resolved_backend,
+    )
     if not fuse_summaries:
         routes = packed_routes_from_sequences(
             query_bhsd,
@@ -340,12 +232,13 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
             layout,
             routing_mode,
             block_lengths,
-            skip_dense_routing=backend.skip_dense_routing,
+            skip_dense_routing=skip_dense,
             force_block_mask=force_block_mask,
             validate=False,
+            backend=resolved_backend,
         )
         output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
-        prepared = backend.prepare(
+        prepared = resolved_backend.prepare(
             query_bhsd,
             scale,
             sparse_key_blocks=sparse_key_blocks,
@@ -357,10 +250,10 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
             routes.indices,
             routes.head_keep_blocks,
             routes.route_head_offsets,
-            bind=backend.bind_context,
+            bind=resolved_backend.bind_context,
         )
     else:
-        operands = backend.prepare(
+        operands = resolved_backend.prepare(
             query_bhsd,
             scale,
             sparse_key_blocks=sparse_key_blocks,
@@ -379,112 +272,284 @@ def _run_sparse_piper_attention(  # noqa: PLR0913
             operands.key_aux,
             layout,
             routing_mode,
-            skip_dense_routing=backend.skip_dense_routing,
+            skip_dense_routing=skip_dense,
             force_block_mask=force_block_mask,
             validate=False,
+            backend=resolved_backend,
         )
         prepared = operands.with_routes(
             routes.indices,
             routes.head_keep_blocks,
             routes.route_head_offsets,
-            bind=backend.bind_context,
+            bind=resolved_backend.bind_context,
         )
-        # Release the routing summaries, then allocate the output, so neither
-        # coexists with the other or with routing's scratch storage.
         del operands
         output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     prepared.launch(prepared.query, output.transpose(1, 2), sinks=sinks)
     return output
 
 
-@torch.library.custom_op(
-    "piper_kernels::sparse_piper_attention",
-    mutates_args=(),
-    tags=(torch.Tag.cudagraph_unsafe,),
-)
-def _sparse_piper_attention_op(  # noqa: PLR0913, PLR0917
-    query: torch.Tensor,
+@dataclass(frozen=True, slots=True)
+class PreparedQuantizedSparsePiperContext:
+    """Global sparse-attention state used by independently produced Q chunks."""
+
+    route_layout: _ResolvedRouteLayout | None
+    key_summary: torch.Tensor
+    key_aux: torch.Tensor
+    routing_mode: int
+    launch: BoundAttentionBackend
+    pooled_value: torch.Tensor | None = None
+    coarse_scale: float | None = None
+    force_block_mask: torch.Tensor | None = None
+    per_query_route_indices: torch.Tensor | None = None
+    per_query_route_counts: torch.Tensor | None = None
+
+    @property
+    def kernel_context(self) -> PreparedContextOperands:
+        """Return the underlying validated sequence-global kernel operands."""
+        return self.launch.context
+
+
+def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
     key: torch.Tensor,
+    key_scale: torch.Tensor,
+    key_center: torch.Tensor,
+    key_center_scale: torch.Tensor,
+    key_summary: torch.Tensor,
+    key_aux: torch.Tensor,
     value: torch.Tensor,
+    value_scale_multiplier: torch.Tensor,
+    value_mean: torch.Tensor,
     ratio_profile: _SparsePiperRatioProfile,
     sparse_key_blocks: int,
-    scale: float,
+    logical_sequence_length: int,
     routing_mode: int,
     block_lengths: torch.Tensor | None = None,
+    coarse_scale: float | None = None,
+    coarse_key_blocks: int | None = None,
     sparse_query_blocks: int | None = None,
+    *,
     force_block_indices: torch.Tensor | None = None,
     force_block_counts: torch.Tensor | None = None,
-    coarse_only: bool = False,
-    sinks: torch.Tensor | None = None,
-) -> torch.Tensor:
+    start_head: int = 0,
+    end_head: int | None = None,
+    backend: SparsePiperBackend | None = None,
+) -> PreparedQuantizedSparsePiperContext:
+    """Prepare global K/V and routing state without requiring materialized Q."""
+    resolved_backend = require_attention_backend(key) if backend is None else backend
     validate_routing_mode(routing_mode)
-    if coarse_only:
-        return _compute_coarse_blocks_unchecked(
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
-            resolved_blocks=sparse_key_blocks,
-            coarse_scale=scale,
-            routing_mode=routing_mode,
-            block_lengths=block_lengths,
-        )
-    layout = (
-        None
-        if ratio_profile.is_zero
-        else _resolve_route_layout(
-            ratio_profile.expand_units(query.shape[2]),
+    pooled_value = None
+    if coarse_scale is None and coarse_key_blocks is None:
+        route_key_blocks = sparse_key_blocks
+    else:
+        if coarse_scale is None or coarse_key_blocks is None:
+            raise ValueError("coarse output requires a scale and a key block scope")
+        validate_coarse_key_blocks(
             sparse_key_blocks,
-            query.device,
+            coarse_key_blocks,
+            available_coarse_key_blocks=value_mean.shape[2],
         )
+        route_key_blocks = coarse_key_blocks
+        pooled_value = value_mean[:, :, :route_key_blocks].float()
+    slice_heads = (
+        end_head - start_head
+        if end_head is not None
+        else (key.shape[1] if ratio_profile.is_scalar else ratio_profile.num_heads - start_head)
     )
-    return _run_sparse_piper_attention(
-        query,
+    validate_force_blocks(
+        force_block_indices,
+        force_block_counts,
+        query_blocks=key.shape[2] // TILE_ROWS,
+        device=key.device,
+        batch=key.shape[0],
+        heads=slice_heads,
+        allow_per_query_routes=ratio_profile.is_zero,
+        required=ratio_profile.is_zero,
+    )
+    layout: _ResolvedRouteLayout | None = None
+    force_block_mask: torch.Tensor | None = None
+    routes_4d: torch.Tensor | None = None
+    counts_3d: torch.Tensor | None = None
+    if ratio_profile.is_zero:
+        assert force_block_indices is not None
+        assert force_block_counts is not None
+        routes_4d, counts_3d = normalize_per_query_routes(force_block_indices, force_block_counts)
+        routes_per_query = routes_4d.shape[-1]
+    else:
+        if ratio_profile.is_scalar and start_head != 0:
+            raise ValueError(
+                "scalar sparse Piper ratio profile must be expanded to total query heads "
+                "before slicing"
+            )
+        units = (
+            ratio_profile.expand_units(slice_heads)
+            if ratio_profile.is_scalar
+            else ratio_profile.units
+        )
+        layout = _resolve_route_layout(
+            units,
+            sparse_key_blocks,
+            key.device,
+            start_head=start_head,
+            end_head=end_head,
+        )
+        skip_dense = skip_dense_routing_for(key, backend=resolved_backend)
+        routes_per_query = (
+            0
+            if skip_dense and layout.keeps_all_blocks(sparse_key_blocks)
+            else layout.routes_per_query
+        )
+        if force_block_indices is not None and not layout.keeps_all_blocks(sparse_key_blocks):
+            assert force_block_counts is not None
+            force_block_mask = build_force_block_bitmask(
+                force_block_indices, force_block_counts, sparse_key_blocks
+            )
+    kernel_context = _prepare_sparse_piper_context_from_quantized(
         key,
+        key_scale,
+        key_center,
+        key_center_scale,
         value,
-        layout,
+        value_scale_multiplier,
+        value_mean,
+        None if layout is None else layout.head_keep_blocks,
+        None if layout is None else layout.route_head_offsets,
+        value_format=resolved_backend.value_format,
         sparse_key_blocks=sparse_key_blocks,
-        sparse_query_blocks=sparse_query_blocks,
-        scale=scale,
-        routing_mode=routing_mode,
+        routes_per_query=routes_per_query,
+        logical_sequence_length=logical_sequence_length,
         block_lengths=block_lengths,
-        force_block_indices=force_block_indices,
-        force_block_counts=force_block_counts,
+        sparse_query_blocks=sparse_query_blocks,
+        per_query_routes=ratio_profile.is_zero,
+        num_query_heads=slice_heads,
+    )
+    return PreparedQuantizedSparsePiperContext(
+        route_layout=layout,
+        key_summary=key_summary[:, :, :route_key_blocks],
+        key_aux=key_aux[:, :, :route_key_blocks],
+        routing_mode=routing_mode,
+        launch=resolved_backend.bind_context(kernel_context),
+        pooled_value=pooled_value,
+        coarse_scale=coarse_scale,
+        force_block_mask=force_block_mask,
+        per_query_route_indices=routes_4d,
+        per_query_route_counts=counts_3d,
+    )
+
+
+def prepare_quantized_sparse_piper_query(
+    context: PreparedQuantizedSparsePiperContext,
+    query: torch.Tensor,
+    query_scale: torch.Tensor,
+    query_summary: torch.Tensor,
+    *,
+    global_block_offset: int,
+) -> tuple[_PreparedSparsePiperAttention, torch.Tensor | None]:
+    """Route and prepare one compact Q chunk against global K/V state."""
+    route_counts: torch.Tensor | None = None
+    coarse_output: torch.Tensor | None = None
+    if context.kernel_context.per_query_routes:
+        assert context.per_query_route_indices is not None
+        assert context.per_query_route_counts is not None
+        chunk_slice = slice(global_block_offset, global_block_offset + query.shape[2] // TILE_ROWS)
+        route_indices = context.per_query_route_indices[:, :, chunk_slice]
+        route_counts = context.per_query_route_counts[:, :, chunk_slice]
+        if context.pooled_value is not None:
+            assert context.coarse_scale is not None
+            coarse_output = _coarse_blocks_from_summaries(
+                query_summary,
+                context.key_summary,
+                context.key_aux,
+                context.pooled_value,
+                routing_mode=context.routing_mode,
+                coarse_scale=context.coarse_scale,
+            )
+    else:
+        assert context.route_layout is not None
+        force_block_mask = context.force_block_mask
+        if force_block_mask is not None:
+            force_block_mask = force_block_mask[
+                global_block_offset : global_block_offset + query_summary.shape[2]
+            ]
+        if context.pooled_value is None:
+            routed = packed_routes_from_summaries(
+                query_summary,
+                context.key_summary,
+                context.key_aux,
+                context.route_layout,
+                context.routing_mode,
+                skip_dense_routing=context.kernel_context.routes_per_query == 0,
+                force_block_mask=force_block_mask,
+            )
+        else:
+            assert context.coarse_scale is not None
+            routed_with_coarse = packed_routes_and_coarse_from_summaries(
+                query_summary,
+                context.key_summary,
+                context.key_aux,
+                context.pooled_value,
+                context.route_layout,
+                sparse_key_blocks=context.kernel_context.sparse_key_blocks,
+                coarse_scale=context.coarse_scale,
+                routing_mode=context.routing_mode,
+                skip_dense_routing=context.kernel_context.routes_per_query == 0,
+                force_block_mask=force_block_mask,
+            )
+            routed = routed_with_coarse.routes
+            coarse_output = routed_with_coarse.coarse_output
+        route_indices = routed.indices
+    return (
+        _PreparedSparsePiperAttention(
+            launch=context.launch,
+            query=_prepare_sparse_piper_query_from_quantized(
+                query,
+                query_scale,
+                route_indices,
+                context.kernel_context,
+                global_block_offset=global_block_offset,
+                route_counts=route_counts,
+            ),
+        ),
+        coarse_output,
+    )
+
+
+def launch_quantized_sparse_piper_attention(
+    prepared: _PreparedSparsePiperAttention,
+    output: torch.Tensor,
+    *,
+    query_block_offset: int = 0,
+    query_block_count: int | None = None,
+    coarse_output: torch.Tensor | None = None,
+    coarse_gate: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+) -> None:
+    """Launch a prepared quantized sparse-Piper query range."""
+    prepared.launch(
+        prepared.query,
+        output,
+        query_block_offset=query_block_offset,
+        query_block_count=query_block_count,
+        coarse_output=coarse_output,
+        coarse_gate=coarse_gate,
         sinks=sinks,
     )
 
 
-@_sparse_piper_attention_op.register_fake
-def _sparse_piper_attention_op_fake(
-    query: torch.Tensor,
-    _key: torch.Tensor,
-    _value: torch.Tensor,
-    _ratio_profile: _SparsePiperRatioProfile,
-    _sparse_key_blocks: int,
-    _scale: float,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None = None,
-    _sparse_query_blocks: int | None = None,
-    _force_block_indices: torch.Tensor | None = None,
-    _force_block_counts: torch.Tensor | None = None,
-    coarse_only: bool = False,
-    _sinks: torch.Tensor | None = None,
-) -> torch.Tensor:
-    validate_routing_mode(routing_mode)
-    if coarse_only:
-        batch, seq_len, heads, head_dim = query.shape
-        query_blocks = (
-            block_lengths.numel()
-            if block_lengths is not None
-            else (seq_len + _BLOCK_ROWS - 1) // _BLOCK_ROWS
-        )
-        return torch.empty(
-            (batch, heads, query_blocks, head_dim),
-            device=query.device,
-            dtype=torch.float32,
-        )
-    if query.device.type not in ("cuda", "meta"):
-        raise ValueError(
-            "Sparse Piper Attention requires a supported NVIDIA SM80+ or AMD RDNA4 GPU, "
-            f"got {query.device}"
-        )
-    return torch.empty_like(query, memory_format=torch.contiguous_format)
+__all__ = [
+    "PreparedQuantizedSparsePiperContext",
+    "build_force_block_bitmask",
+    "fill_full_keep_routes",
+    "launch_quantized_sparse_piper_attention",
+    "prepare_quantized_sparse_piper_context",
+    "prepare_quantized_sparse_piper_query",
+    "require_attention_backend",
+    "run_coarse_blocks",
+    "run_sparse_piper_attention",
+    "select_attention_backend",
+    "select_minmax_scores",
+    "select_route_selector",
+    "select_sequence_summaries",
+    "skip_dense_routing_for",
+    "use_fused_operand_preparation",
+]

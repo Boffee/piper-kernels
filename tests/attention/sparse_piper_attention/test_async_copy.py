@@ -12,11 +12,11 @@ from _accelerators import sm8x_available
 from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import (
-    _backend,
     _budget,
-    _contracts,
     _prepared,
     _routing,
+    contracts,
+    dispatch,
 )
 
 pytestmark = [
@@ -34,7 +34,7 @@ def _prepare(
     ratios,
     *,
     kv_heads=None,
-    routing=_contracts._MINMAX_ROUTING,
+    routing=contracts.MINMAX_ROUTING,
     dtype=torch.bfloat16,
     block_lengths=None,
     sparse_query_blocks=None,
@@ -66,7 +66,7 @@ def _prepare(
         block_lengths,
         skip_dense_routing=skip_dense_routing,
     )
-    backend = _backend.require_attention_backend(head_major[0])
+    backend = dispatch.require_attention_backend(head_major[0])
     prepared = backend.prepare(
         head_major[0],
         head_dim**-0.5,
@@ -200,7 +200,7 @@ _FEATURE_CASES = {
 
 @pytest.mark.parametrize("case", sorted(_FEATURE_CASES))
 @pytest.mark.parametrize(
-    "routing", [_contracts._MEAN_ROUTING, _contracts._MINMAX_ROUTING], ids=["mean", "minmax"]
+    "routing", [contracts.MEAN_ROUTING, contracts.MINMAX_ROUTING], ids=["mean", "minmax"]
 )
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_matches_fp64_attention_on_prepared_operands(case, routing, head_dim):
@@ -374,7 +374,7 @@ def test_sm8x_sequence_lengths_share_specialization(head_dim, ratios, sequences)
 
     def record_launch(metadata: Any) -> None:
         info = metadata.get()
-        if info.get("name") == "_sparse_piper_attention_kernel":
+        if info.get("name") == "nvidia_sparse_piper_attention_kernel":
             launched.append(info["function"])
 
     triton.knobs.runtime.launch_enter_hook.add(record_launch)
@@ -442,7 +442,7 @@ def test_last_head_addresses_beyond_signed_32_bit_offsets(head_dim):
         global_block_offset=tiles - 1,
     )
     prepared = _prepared._PreparedSparsePiperAttention(
-        _backend.require_attention_backend(context.key).bind_context(context), query
+        dispatch.require_attention_backend(context.key).bind_context(context), query
     )
     output = torch.empty(1, kv_heads, 64, head_dim, device="cuda", dtype=torch.bfloat16)
     _launch(prepared, output)

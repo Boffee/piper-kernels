@@ -9,7 +9,23 @@ from _accelerators import rocm_fences_only_lds
 from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels.attention._sparse_piper._amd import gluon as amd_gluon
+from piper_kernels._triton.amd_compiler_workarounds import (
+    LDS_ONLY_FENCE_ATTRS,
+    UNPINNED_WARP_PIPELINE_ATTRS,
+)
+from piper_kernels.attention._kernels.piper._amd import quantization as amd_quantization
+from piper_kernels.attention._sparse_piper._amd.kernels import (
+    amd_prepare_key_kernel,
+    amd_prepare_parameters_kernel,
+    amd_prepare_value_kernel,
+    amd_sparse_piper_attention_kernel,
+)
+
+_ATTENTION_LLVM_FN_ATTRS: tuple[tuple[str, str], ...] = (
+    ("target-features", "-cumode"),
+    *UNPINNED_WARP_PIPELINE_ATTRS,
+    *LDS_ONLY_FENCE_ATTRS,
+)
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
 
@@ -27,18 +43,12 @@ def _compile_attention(  # noqa: PLR0913, PLR0917
     per_query_routes=False,
     route_head_group_size=1,
 ):
-    kernel = amd_gluon._sparse_piper_attention_kernel
+    kernel = amd_sparse_piper_attention_kernel
     constants = {
         "head_dim": head_dim,
         "query_heads_per_kv_head": query_heads_per_kv_head,
-        "use_64bit_query_offsets": amd_gluon._requires_64bit_query_offsets(
-            storage_sequence_length,
-            head_dim,
-        ),
-        "use_64bit_context_offsets": amd_gluon._requires_64bit_context_offsets(
-            storage_sequence_length,
-            head_dim,
-        ),
+        "use_64bit_query_offsets": storage_sequence_length * (head_dim // 8) > (1 << 31),
+        "use_64bit_context_offsets": storage_sequence_length * head_dim > (1 << 32),
         "mask_block_lengths": mask_block_lengths,
         "has_dense_query_suffix": has_dense_query_suffix,
         "apply_coarse_residual": apply_coarse_residual,
@@ -83,7 +93,7 @@ def _compile_attention(  # noqa: PLR0913, PLR0917
         options={
             "num_warps": 4,
             "num_stages": 1,
-            "llvm_fn_attrs": amd_gluon._LLVM_FN_ATTRS,
+            "llvm_fn_attrs": _ATTENTION_LLVM_FN_ATTRS,
         },
     )
 
@@ -241,7 +251,7 @@ def test_gqa_amd_compilation(query_heads_per_kv_head):
 
 def test_prepare_parameters_compiles_with_runtime_count():
     """Keep count non-constexpr so parameter folding does not recompile per shape."""
-    kernel = amd_gluon._prepare_parameters
+    kernel = amd_prepare_parameters_kernel
     assert "count" in kernel.do_not_specialize
     signature = {
         "key_scale_ptr": "*fp32",
@@ -270,9 +280,9 @@ def _compile_preparation(
     aligned_16b=True,
 ):
     kernels = {
-        "query": amd_gluon._prepare_query_kernel,
-        "key": amd_gluon._prepare_key_kernel,
-        "value": amd_gluon._prepare_value_kernel,
+        "query": amd_quantization._prepare_query_kernel,
+        "key": amd_prepare_key_kernel,
+        "value": amd_prepare_value_kernel,
     }
     kernel = kernels[kind]
     constants = {
@@ -321,7 +331,7 @@ def _compile_preparation(
         options={
             "num_warps": 8,
             "num_stages": 1,
-            "llvm_fn_attrs": amd_gluon.amd_quantization.PREP_LLVM_FN_ATTRS,
+            "llvm_fn_attrs": amd_quantization.PREP_LLVM_FN_ATTRS,
         },
     )
 

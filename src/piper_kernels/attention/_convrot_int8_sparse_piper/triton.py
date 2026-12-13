@@ -23,7 +23,7 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
     TILE_ROWS,
     ValueFormat,
 )
-from piper_kernels.attention._sparse_piper._contracts import _MEAN_ROUTING
+from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
 
 from ._interfaces import KeyOutput, QueryOutput, ValueOutput
 

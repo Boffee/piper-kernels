@@ -185,7 +185,7 @@ _TRITON_ALWAYS_COMPILE_ALLOWLIST = frozenset({"tests/_nvidia_resources.py"})
 _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "benchmarks/bench_recurrent.py": 1,
     "benchmarks/lib/sparse_piper.py": 1,
-    "benchmarks/lib/suite_attention.py": 8,
+    "benchmarks/lib/suite_attention.py": 7,
     "benchmarks/lib/suite_pipeline.py": 5,
     "benchmarks/lib/suite_weights.py": 4,
 }
@@ -225,27 +225,24 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/attention/piper_attention/test_quantized.py": 1,
     "tests/attention/piper_attention/test_triton.py": 7,
     "tests/attention/piper_attention/test_windows.py": 2,
-    "tests/attention/sparse_piper_attention/test_amd_attention.py": 6,
+    "tests/attention/sparse_piper_attention/test_amd_attention.py": 5,
     "tests/attention/sparse_piper_attention/test_amd_compile.py": 1,
-    "tests/attention/sparse_piper_attention/test_amd_fragments.py": 4,
-    "tests/attention/sparse_piper_attention/test_async_copy.py": 6,
+    "tests/attention/sparse_piper_attention/test_amd_fragments.py": 3,
+    "tests/attention/sparse_piper_attention/test_async_copy.py": 5,
     "tests/attention/sparse_piper_attention/test_backend.py": 5,
     "tests/attention/sparse_piper_attention/test_force_blocks.py": 5,
-    "tests/attention/sparse_piper_attention/test_full_keep.py": 5,
+    "tests/attention/sparse_piper_attention/test_full_keep.py": 4,
     "tests/attention/sparse_piper_attention/test_gluon.py": 2,
     "tests/attention/sparse_piper_attention/test_large_operand_offsets.py": 1,
-    "tests/attention/sparse_piper_attention/test_minmax_pool.py": 6,
-    "tests/attention/sparse_piper_attention/test_nvidia_compile.py": 4,
-    "tests/attention/sparse_piper_attention/test_policy.py": 2,
-    "tests/attention/sparse_piper_attention/test_preparation.py": 5,
-    "tests/attention/sparse_piper_attention/test_quantized_dispatch.py": 9,
-    "tests/attention/sparse_piper_attention/test_reference.py": 5,
+    "tests/attention/sparse_piper_attention/test_minmax_pool.py": 5,
+    "tests/attention/sparse_piper_attention/test_nvidia_compile.py": 2,
+    "tests/attention/sparse_piper_attention/test_preparation.py": 4,
+    "tests/attention/sparse_piper_attention/test_quantized_dispatch.py": 8,
+    "tests/attention/sparse_piper_attention/test_reference.py": 4,
     "tests/attention/sparse_piper_attention/test_routes.py": 3,
-    "tests/attention/sparse_piper_attention/test_routes_compile.py": 1,
-    "tests/attention/sparse_piper_attention/test_schedules.py": 6,
-    "tests/attention/sparse_piper_attention/test_scores.py": 3,
-    "tests/attention/sparse_piper_attention/test_scores_compile.py": 3,
-    "tests/attention/sparse_piper_attention/test_skip_dense_routing.py": 5,
+    "tests/attention/sparse_piper_attention/test_schedules.py": 5,
+    "tests/attention/sparse_piper_attention/test_scores.py": 2,
+    "tests/attention/sparse_piper_attention/test_skip_dense_routing.py": 3,
     "tests/attention/sparse_piper_attention/test_tile_offset.py": 1,
     "tests/attention/test_convrot_int8_backend.py": 3,
     "tests/attention/test_qk_quantization.py": 1,
@@ -311,22 +308,13 @@ _TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
 _LEGACY_INTERNAL_IMPORT_CYCLES: frozenset[tuple[str, ...]] = frozenset(
     {
         ("piper_kernels.attention._convrot_int8", "piper_kernels.attention._ops"),
-        (
-            "piper_kernels.attention._sparse_piper._contracts",
-            "piper_kernels.attention._sparse_piper._prepared",
-        ),
-        (
-            "piper_kernels.attention._sparse_piper._routing",
-            "piper_kernels.attention._sparse_piper.coarse",
-            "piper_kernels.attention._sparse_piper.dispatch",
-        ),
     }
 )
 
 # Legacy inference-path host readback calls (delete entries as readbacks are removed).
 _INFERENCE_HOST_READBACK_MAX: dict[str, int] = {
-    "src/piper_kernels/attention/_sparse_piper/_budget.py": 4,
-    "src/piper_kernels/attention/_sparse_piper/_routing.py": 4,
+    "src/piper_kernels/attention/_sparse_piper/_budget.py": 2,
+    "src/piper_kernels/attention/_sparse_piper/_routing.py": 2,
     "src/piper_kernels/cache/_cache.py": 1,
 }
 
@@ -340,11 +328,8 @@ _HOST_FILE_LEVEL_NOQA_ALLOWLIST: frozenset[str] = frozenset()
 #   `dispatch.py` are allowed; all other inline imports (PLC0415) are ratcheted per file.
 _INTERNAL_TYPE_CHECKING_IMPORT_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_convrot_int8.py": 1,
-    "src/piper_kernels/attention/_sparse_piper/_contracts.py": 1,
-    "src/piper_kernels/attention/_sparse_piper/_prepared.py": 1,
 }
 _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
-    "src/piper_kernels/attention/_sparse_piper/coarse.py": 3,
     "src/piper_kernels/ops/_linear/_storage.py": 3,
     "src/piper_kernels/weights/_convrot/int8/tensor.py": 1,
 }
@@ -354,7 +339,6 @@ _SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {}
 _VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_convrot_int8_piper/_backend.py": 2,
     "src/piper_kernels/attention/_convrot_int8_sparse_piper/_backend.py": 2,
-    "src/piper_kernels/attention/_sparse_piper/_backend.py": 2,
 }
 
 _SHARED_ARCH_PREDICATE_ATTRS = frozenset(

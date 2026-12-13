@@ -11,13 +11,11 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels.attention._sparse_piper._amd.policy import (
-    select_minmax_score_schedule as select_amd_minmax_score_schedule,
-)
-from piper_kernels.attention._sparse_piper._nvidia.policy import (
-    select_sm120_minmax_score_schedule,
-)
-from piper_kernels.attention._sparse_piper._scores_triton import _minmax_scores_kernel
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
+from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
+from piper_kernels.attention._sparse_piper.contracts import MinmaxScoreInputs
+from piper_kernels.attention._sparse_piper.kernels import minmax_scores_kernel
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux compiler tooling")
 
@@ -40,7 +38,7 @@ def _compile_minmax_scores(
         "block_k": block_k,
         "has_score_scale": has_score_scale,
     }
-    signature = {name: "i32" for name in _minmax_scores_kernel.arg_names if name not in constants}
+    signature = {name: "i32" for name in minmax_scores_kernel.arg_names if name not in constants}
     signature.update({name: "*fp32" for name in signature if name.endswith("_ptr")})
     signature["score_scale"] = "fp32"
     attrs = {}
@@ -51,11 +49,11 @@ def _compile_minmax_scores(
         if specialization == "h3_full_chunk":
             aligned.append("query_blocks")
         attrs = {
-            (_minmax_scores_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
+            (minmax_scores_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
             for name in aligned
         }
     compiled = triton.compile(
-        ASTSource(_minmax_scores_kernel, signature, constexprs=constants, attrs=attrs),
+        ASTSource(minmax_scores_kernel, signature, constexprs=constants, attrs=attrs),
         target=target,
         options={"num_warps": 4, "num_stages": 1, **lds_only_fence_options(lds_only_fences)},
     )
@@ -74,7 +72,11 @@ def _compile_minmax_scores(
 def test_minmax_scoring_stays_fp32_without_spills(
     query_blocks, has_score_scale, specialization, query_heads_per_kv_head
 ):
-    schedule = select_amd_minmax_score_schedule(query_blocks)
+    schedule = amd_backend.BACKEND.plan_minmax_score(
+        AcceleratorTarget("hip", "gfx1201"),
+        MinmaxScoreInputs(query_blocks=query_blocks),
+    )
+    assert schedule is not None
     compiled = _compile_minmax_scores(
         GPUTarget("hip", "gfx1201", 32),
         block_m=schedule.block_m,
@@ -106,7 +108,11 @@ def test_minmax_scoring_stays_fp32_without_spills(
 def test_sm120_minmax_scoring_stays_fp32_without_spills(
     query_blocks, has_score_scale, specialization, query_heads_per_kv_head
 ):
-    schedule = select_sm120_minmax_score_schedule(query_blocks)
+    schedule = nv_backend.BACKEND.plan_minmax_score(
+        AcceleratorTarget("cuda", "sm120"),
+        MinmaxScoreInputs(query_blocks=query_blocks),
+    )
+    assert schedule is not None
     compiled = _compile_minmax_scores(
         GPUTarget("cuda", 120, 32),
         block_m=schedule.block_m,

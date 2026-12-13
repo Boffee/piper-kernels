@@ -11,7 +11,7 @@ from triton.experimental.gluon import language as gl
 from piper_kernels.attention._kernels.piper._amd import fragments as amd_fragments
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import _prepared
-from piper_kernels.attention._sparse_piper._amd import gluon as amd_gluon
+from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
 
 _MMA_LAYOUT = amd_fragments.MMA_LAYOUT
 _pack_probabilities = amd_fragments.pack_probabilities
@@ -388,7 +388,7 @@ def _constant_context(batch, heads, sequence, head_dim=128):
         context,
     )
     return _prepared._PreparedSparsePiperAttention(
-        amd_gluon.bind_context(context), query
+        amd_backend.BACKEND.bind_context(context), query
     ), constants.view(batch, heads, 1, 1)
 
 
@@ -398,7 +398,7 @@ def test_bound_context_owns_final_value_buffer_and_reuses_parameters(head_dim):
     # Warm binding above has compiled parameter preparation. Rebinding can
     # allocate the small scale table, but must not allocate another V tensor.
     before = torch.cuda.memory_allocated()
-    bound = amd_gluon.bind_context(prepared.context)
+    bound = amd_backend.BACKEND.bind_context(prepared.context)
     torch.cuda.synchronize()
     extra = torch.cuda.memory_allocated() - before
     expected_parameters_bytes = prepared.context.key_scale.numel() * 4 * torch.float32.itemsize
@@ -423,7 +423,7 @@ def test_bound_context_owns_final_value_buffer_and_reuses_parameters(head_dim):
     assert len(launched_kernels) >= 2
     assert all("prepare_parameters" not in name for name in launched_kernels)
     prepared.context.value.fill_(7)
-    amd_gluon.bind_context(prepared.context)(prepared.query, output)
+    amd_backend.BACKEND.bind_context(prepared.context)(prepared.query, output)
     torch.testing.assert_close(output, torch.full_like(output, 7), rtol=0, atol=0)
 
 
@@ -463,7 +463,7 @@ def test_zero_scales_with_a_routed_partial_tile_are_finite(operand, mixed, head_
     else:
         scale.zero_()
     output = torch.empty((2, 3, 64, head_dim), dtype=torch.bfloat16, device="cuda")
-    amd_gluon.bind_context(prepared.context)(prepared.query, output)
+    amd_backend.BACKEND.bind_context(prepared.context)(prepared.query, output)
     torch.testing.assert_close(output, constants.expand_as(output).to(output.dtype), rtol=0, atol=0)
 
 
@@ -478,5 +478,5 @@ def test_large_batch_local_query_uses_offsets_beyond_signed_int32(batch, head_di
         pytest.skip("requires memory for a >2-GiB INT8 context tensor")
     prepared, constants = _constant_context(batch, heads, sequence, head_dim)
     output = torch.empty((batch, heads, 64, head_dim), dtype=torch.bfloat16, device="cuda")
-    amd_gluon.bind_context(prepared.context)(prepared.query, output)
+    amd_backend.BACKEND.bind_context(prepared.context)(prepared.query, output)
     torch.testing.assert_close(output, constants.expand_as(output).to(output.dtype), rtol=0, atol=0)

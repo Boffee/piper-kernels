@@ -1,0 +1,128 @@
+"""Shared Triton-free and torch-free tuning types and matchers for Sparse Piper."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+MINMAX_BLOCK_M_VALUES: tuple[int, ...] = (32, 64, 128)
+MINMAX_BLOCK_N_VALUES: tuple[int, ...] = (32, 64)
+MINMAX_BLOCK_K_VALUES: tuple[int, ...] = (16, 32)
+SUPPORTED_TUNING_HEAD_DIMS: tuple[int, ...] = (64, 128)
+
+
+@dataclass(frozen=True, slots=True)
+class MinmaxScoreConfig:
+    """Tile dimensions and fence policy for fused FP32 min/max routing scores."""
+
+    block_m: int
+    block_n: int
+    block_k: int
+    lds_only_fences: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class MinmaxScoreRule:
+    """First-match rule selecting a min/max score config by ``query_blocks``."""
+
+    cfg: MinmaxScoreConfig | None
+    max_query_blocks: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MinmaxScoreTuning:
+    """Ordered first-match rule table for fused FP32 min/max routing scores."""
+
+    rules: tuple[MinmaxScoreRule, ...]
+
+
+def is_power_of_2(value: int) -> bool:
+    """Return whether ``value`` is a positive power of two."""
+    return not isinstance(value, bool) and value > 0 and (value & (value - 1)) == 0
+
+
+def match_minmax_score_config(
+    tuning: MinmaxScoreTuning,
+    *,
+    query_blocks: int,
+) -> MinmaxScoreConfig | None:
+    """Return the first ``MinmaxScoreConfig`` (or ``None``) matching ``query_blocks``."""
+    for rule in tuning.rules:
+        if rule.max_query_blocks is None or query_blocks <= rule.max_query_blocks:
+            return rule.cfg
+    raise ValueError(f"No minmax_score rule matched query_blocks={query_blocks}")
+
+
+def validate_minmax_score_config(
+    cfg: MinmaxScoreConfig,
+    *,
+    label: str,
+    require_lds_only_fences: bool | None = None,
+) -> None:
+    """Validate physical tile and fence invariants for a fused min/max score config."""
+    if cfg.block_m not in MINMAX_BLOCK_M_VALUES:
+        raise ValueError(
+            f"{label}: block_m must be one of {MINMAX_BLOCK_M_VALUES}, got {cfg.block_m}"
+        )
+    if cfg.block_n not in MINMAX_BLOCK_N_VALUES:
+        raise ValueError(
+            f"{label}: block_n must be one of {MINMAX_BLOCK_N_VALUES}, got {cfg.block_n}"
+        )
+    if cfg.block_k not in MINMAX_BLOCK_K_VALUES:
+        raise ValueError(
+            f"{label}: block_k must be one of {MINMAX_BLOCK_K_VALUES}, got {cfg.block_k}"
+        )
+    if not isinstance(cfg.lds_only_fences, bool):
+        raise ValueError(f"{label}: lds_only_fences must be a bool, got {cfg.lds_only_fences!r}")
+    if require_lds_only_fences is not None and cfg.lds_only_fences is not require_lds_only_fences:
+        raise ValueError(
+            f"{label}: lds_only_fences must be {require_lds_only_fences}, got {cfg.lds_only_fences}"
+        )
+
+
+def validate_minmax_score_tuning(
+    tuning: MinmaxScoreTuning,
+    *,
+    label: str,
+    allow_disabled: bool,
+    allow_enabled: bool = True,
+    require_lds_only_fences: bool | None = None,
+) -> None:
+    """Validate completeness and config invariants for a ``MinmaxScoreTuning`` table."""
+    if not tuning.rules:
+        raise ValueError(f"{label}: rules must be non-empty")
+    if tuning.rules[-1].max_query_blocks is not None:
+        raise ValueError(f"{label}: final rule must be a catch-all with max_query_blocks=None")
+    for idx, rule in enumerate(tuning.rules):
+        if rule.max_query_blocks is not None and (
+            isinstance(rule.max_query_blocks, bool) or rule.max_query_blocks < 1
+        ):
+            raise ValueError(
+                f"{label}.rules[{idx}]: max_query_blocks must be >= 1, "
+                f"got {rule.max_query_blocks!r}"
+            )
+        if rule.cfg is None:
+            if not allow_disabled:
+                raise ValueError(f"{label}.rules[{idx}]: disabled minmax_score is not allowed")
+        else:
+            if not allow_enabled:
+                raise ValueError(f"{label}.rules[{idx}]: fused minmax_score is not enabled")
+            validate_minmax_score_config(
+                rule.cfg,
+                label=f"{label}.rules[{idx}]",
+                require_lds_only_fences=require_lds_only_fences,
+            )
+
+
+__all__ = [
+    "MINMAX_BLOCK_K_VALUES",
+    "MINMAX_BLOCK_M_VALUES",
+    "MINMAX_BLOCK_N_VALUES",
+    "SUPPORTED_TUNING_HEAD_DIMS",
+    "MinmaxScoreConfig",
+    "MinmaxScoreRule",
+    "MinmaxScoreTuning",
+    "is_power_of_2",
+    "match_minmax_score_config",
+    "validate_minmax_score_config",
+    "validate_minmax_score_tuning",
+]

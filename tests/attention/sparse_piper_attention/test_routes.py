@@ -8,9 +8,9 @@ import torch
 from _accelerators import exact_sm120_available, rdna4_available, sm8x_available
 
 from piper_kernels.attention._sparse_piper import (
-    _backend,
-    _routes_triton,
+    _launch,
     _routing,
+    dispatch,
 )
 
 pytestmark = pytest.mark.gpu
@@ -20,7 +20,7 @@ pytestmark = pytest.mark.gpu
 def route_selector():
     if not (exact_sm120_available() or sm8x_available() or rdna4_available()):
         pytest.skip("requires SM8x, SM120, or RDNA4 route selection")
-    selector = _backend.select_route_selector(torch.empty(0, device="cuda", dtype=torch.uint16))
+    selector = dispatch.select_route_selector(torch.empty(0, device="cuda", dtype=torch.uint16))
     assert selector is not None
     return selector
 
@@ -256,7 +256,7 @@ def test_radix_early_exit_with_forced_tiles_and_extremes(
         torch.tensor(forced_ids, device="cuda", dtype=torch.int32).expand(2, -1).contiguous()
     )
     force_counts = torch.full((2,), len(forced_ids), device="cuda", dtype=torch.int32)
-    force_mask = _routes_triton.build_force_block_bitmask(force_ids, force_counts, key_blocks)
+    force_mask = _launch.build_force_block_bitmask(force_ids, force_counts, key_blocks)
     layout = _layout(counts, "cuda")
     actual = torch.full((1, 2, sum(counts)), 0xA5A5, device="cuda", dtype=torch.uint16)
     route_selector(
