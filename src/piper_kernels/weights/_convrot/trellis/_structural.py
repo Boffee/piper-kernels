@@ -2,17 +2,53 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol, Self
 
 import torch
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 
-from piper_kernels.weights._convrot.int8._quantization import merge_act_per_tensor_scales
+from piper_kernels.weights._convrot._quantization import merge_act_per_tensor_scales
 
-if TYPE_CHECKING:
-    from .tensor import ConvRotTrellisTensor
+from .validation import (
+    _materialize_uniform_row_offsets,
+    row_slice_byte_range,
+    validate_row_offsets_values,
+    validate_storage,
+)
+
+
+class _TrellisWeightLike(Protocol):
+    bitstreams: torch.Tensor
+    block_scales: torch.Tensor
+    scale: torch.Tensor
+    row_offsets: torch.Tensor
+    block_size: int
+    group_size: int
+    act_per_tensor_scale: torch.Tensor | None
+    _uniform_bytes_per_block: int | None
+
+    @property
+    def dtype(self) -> torch.dtype: ...
+
+    @property
+    def device(self) -> torch.device: ...
+
+    @property
+    def shape(self) -> torch.Size: ...
+
+    def __tensor_flatten__(self) -> tuple[list[str], dict[str, Any]]: ...
+
+    @classmethod
+    def __tensor_unflatten__(
+        cls,
+        tensor_data_dict: Mapping[str, torch.Tensor],
+        tensor_attributes: Mapping[str, Any],
+        outer_size: object = None,
+        outer_stride: object = None,
+    ) -> Self: ...
+
 
 _GPU_GATHER_CHUNK_BYTES = 2 * 1024 * 1024
 _INT32_MAX = (1 << 31) - 1
@@ -25,8 +61,6 @@ def _read_row_offsets_cpu(
     bitstream_bytes: int,
     end: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    from .tensor import validate_row_offsets_values  # noqa: PLC0415
-
     if row_offsets.device.type == "meta" or isinstance(row_offsets, FakeTensor):
         raise NotImplementedError(
             "ConvRot Trellis variable-row byte ranges require materialized row_offsets"
@@ -119,7 +153,7 @@ def _gather_variable_row_blocks(
 
 
 def _shard_uniform_trellis(
-    weight: ConvRotTrellisTensor,
+    weight: _TrellisWeightLike,
     *,
     uniform_w: int,
     blocks_per_row: int,
@@ -127,8 +161,6 @@ def _shard_uniform_trellis(
     start: int,
     length: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    from .tensor import _materialize_uniform_row_offsets  # noqa: PLC0415
-
     rows = int(weight.block_scales.shape[0])
     if dim == 0:
         row_bytes = uniform_w * blocks_per_row
@@ -162,15 +194,13 @@ def _shard_uniform_trellis(
     return bitstreams, block_scales, weight.scale, row_offsets, out_uniform_w
 
 
-def shard_trellis_weight(
-    weight: ConvRotTrellisTensor,
+def shard_trellis_weight[T: _TrellisWeightLike](
+    weight: T,
     dim: int,
     start: int,
     length: int,
-) -> ConvRotTrellisTensor:
+) -> T:
     """Copy one aligned row or input-channel partition of a 2-D ConvRot Trellis weight."""
-    from .tensor import row_slice_byte_range, validate_storage  # noqa: PLC0415
-
     if dim == 1 and (start % weight.group_size or length % weight.group_size):
         raise ValueError(
             f"input-channel shards must align to rotation group size {weight.group_size}"
@@ -268,7 +298,7 @@ def _cat_or_clone(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
 
 
 def _fetch_offsets_cpu(
-    weights: Sequence[ConvRotTrellisTensor],
+    weights: Sequence[_TrellisWeightLike],
     device: torch.device,
 ) -> list[torch.Tensor]:
     if device.type == "cpu" or len(weights) == 1:
@@ -282,13 +312,11 @@ def _fetch_offsets_cpu(
     return list(batched.split(lengths))
 
 
-def concat_trellis_rows(
-    cls: type[ConvRotTrellisTensor],
-    weights: Sequence[ConvRotTrellisTensor],
-) -> ConvRotTrellisTensor:
+def concat_trellis_rows[T: _TrellisWeightLike](
+    cls: type[T],
+    weights: Sequence[T],
+) -> T:
     """Concatenate compatible 2-D untransposed ConvRot Trellis weights along ``dim=0``."""
-    from .tensor import validate_row_offsets_values  # noqa: PLC0415
-
     if torch.compiler.is_compiling():
         raise NotImplementedError(
             "ConvRotTrellisTensor cat is not supported inside torch.compile; "
@@ -315,8 +343,6 @@ def concat_trellis_rows(
         or any(isinstance(w.bitstreams, FakeTensor) for w in weights)
     )
     if shared_uniform_w is not None:
-        from .tensor import _materialize_uniform_row_offsets  # noqa: PLC0415
-
         if total_rows * shared_uniform_w > _INT32_MAX:
             raise ValueError("ConvRot Trellis concatenated row_offsets exceed int32 range")
         bitstreams = _cat_or_clone([w.bitstreams for w in weights])

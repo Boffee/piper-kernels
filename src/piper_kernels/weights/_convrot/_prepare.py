@@ -13,11 +13,9 @@ import torch
 
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._validation import reject_autograd, require_strided
+from piper_kernels.weights._convrot._quantization import validate_activation_scale
 from piper_kernels.weights._convrot._rotation import rotate_groups, validate_group_size
-from piper_kernels.weights._convrot.int8._quantization import (
-    dynamic_quantize_rows,
-    validate_activation_scale,
-)
+from piper_kernels.weights._convrot.int8._quantization import dynamic_quantize_rows
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight, is_slot_contiguous

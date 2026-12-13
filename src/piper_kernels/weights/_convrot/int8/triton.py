@@ -31,11 +31,14 @@ from piper_kernels._triton.primitives import (
 from piper_kernels._triton.runtime import cdiv as _cdiv
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.runtime import launch_serialized_kernel as _launch_kernel
-from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._triton.warp32 import convrot_quantize_row_warp32
 from piper_kernels.weights._convrot import triton as convrot_backend
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
+
+from . import _amd as _amd_backend
+from . import _nvidia as _nvidia_backend
 
 _SPLIT_K_BLOCK_K = 1024
 _SPLIT_K_REDUCE_BLOCK = 256
@@ -57,7 +60,20 @@ _shares_storage: Callable[[torch.Tensor, torch.Tensor], bool] = torch._C._is_ali
 
 def _supports_fused_addmm(target: AcceleratorTarget) -> bool:
     """NVIDIA SM80+ (BF16/TF32x3 dots) and AMD RDNA4 (IEEE FP32 dots) share one fused merge."""
-    return target.cuda_capability_at_least(8) or target.is_hip_architecture(*GFX120X_ARCHITECTURES)
+    if target.is_nvidia_cuda:
+        return _nvidia_backend.supports_fused_addmm(target)
+    if target.is_amd_hip:
+        return _amd_backend.supports_fused_addmm(target)
+    return False
+
+
+def _use_pdl(target: AcceleratorTarget) -> bool:
+    """Return whether ConvRot INT8 prep kernels should emit PDL dependent launches."""
+    if target.is_nvidia_cuda:
+        return _nvidia_backend.use_pdl(target)
+    if target.is_amd_hip:
+        return _amd_backend.use_pdl(target)
+    return False
 
 
 @triton.jit
@@ -648,7 +664,7 @@ def fused_rotate_quantize_input(
             up_first=spec.up_first,
             **spec.swiglu_kernel_kwargs(),
             rows=rows_arg,
-            pdl_launch_dependents=resolved.supports_pdl,
+            pdl_launch_dependents=_use_pdl(resolved),
             num_warps=launch_warps,
             **compiler_options,
         )
@@ -1793,7 +1809,7 @@ def rms_norm_rotate_quantize_input(
     use_warp32, num_warps, grid_x, compiler_options = convrot_backend.warp32_launch_config(
         resolved, rows, tile_elems, group_size, default_num_warps=num_warps
     )
-    pdl_launch_dependents = resolved.supports_pdl
+    pdl_launch_dependents = _use_pdl(resolved)
 
     with device_context(input_2d.device):
         rms_norm_rotate_quantize_rows_kernel[(grid_x,)](

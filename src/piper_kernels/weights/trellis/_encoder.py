@@ -46,7 +46,7 @@ from ._layout import (
     VECTOR_DIM,
     TrellisLayout,
 )
-from ._nvidia.gluon_forward import FP16_SCALE, run_viterbi
+from ._nvidia import FP16_SCALE, run_viterbi
 from ._triton import _decode_code_numerator_pair_i32
 
 _MIN_SCALE = 1e-8

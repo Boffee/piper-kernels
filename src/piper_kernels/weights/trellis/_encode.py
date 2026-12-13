@@ -1,4 +1,4 @@
-"""Triton-free orchestration for 2-D and 3-D uniform and variable-row Trellis v4 encoding."""
+"""Host orchestration for 2-D and 3-D uniform and variable-row Trellis v4 encoding."""
 
 from __future__ import annotations
 
@@ -6,9 +6,10 @@ import torch
 
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.weights._convrot._quantization import validate_hp_weight
 from piper_kernels.weights._convrot._rotation import rotate_groups
-from piper_kernels.weights._convrot.int8._quantization import validate_hp_weight
 
+from ._encoder import encode_matrix, encode_variable_matrix, max_encode_chunk_rows
 from ._hessian import TrellisHessian, factorize_rotated_hessian, validate_hessian_argument
 from ._layout import (
     TrellisLayout,
@@ -16,6 +17,7 @@ from ._layout import (
     resolve_code_bits_widths,
     validate_block_size,
 )
+from ._nvidia import supports_encoder_device
 
 _INT32_MAX = (1 << 31) - 1
 
@@ -23,11 +25,11 @@ _INT32_MAX = (1 << 31) - 1
 def _require_encoder_device(device: torch.device) -> None:
     """Raise unless ``device`` is an NVIDIA SM80+ CUDA GPU with Triton 3.9+ Gluon support."""
     target = AcceleratorTarget.from_device(device)
-    supported = target.is_nvidia_cuda and runtime.supports_device(device)
-    if supported:
-        from ._nvidia import gluon_forward  # noqa: PLC0415 - keep NVIDIA Gluon lazy off CUDA
-
-        supported = gluon_forward.supports_device(device)
+    supported = (
+        target.is_nvidia_cuda
+        and runtime.supports_device(device)
+        and supports_encoder_device(device)
+    )
     if not supported:
         raise ValueError(
             "trellis encoding requires an NVIDIA CUDA device (SM80+) with Triton 3.9+, "
@@ -42,8 +44,6 @@ def _encode_chunk(
     group_size: int,
     feedback: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    from ._encoder import encode_matrix  # noqa: PLC0415 - keep Triton/Gluon encoder kernels lazy
-
     rotated = rotate_groups(src_rows.float(), group_size)
     if not bool(torch.isfinite(rotated).all()):
         raise ValueError("trellis encoding requires a finite weight")
@@ -142,8 +142,6 @@ def _encode_variable_rows(
     bitstreams = torch.empty((int(slot_bytes.sum().item()),), dtype=torch.uint8, device=device)
     block_scales = torch.empty((total_rows, blocks), dtype=torch.uint8, device=device)
     scale = torch.empty((total_rows, 1), dtype=torch.float32, device=device)
-
-    from ._encoder import encode_variable_matrix  # noqa: PLC0415 - keep encoder kernels lazy
 
     flat_widths = widths_2d_cpu.reshape(-1)
     chunk_specs = (
@@ -284,8 +282,6 @@ def encode_hp_trellis(
         feedback = _resolve_feedback(
             hessian, damping, group_size=group_size, block_size=resolved_block, device=device
         )
-        from ._encoder import max_encode_chunk_rows  # noqa: PLC0415 - keep encoder lazy
-
         chunk_rows = max_encode_chunk_rows(in_features, has_feedback=feedback is not None)
         flat_source = source.reshape(total_rows, in_features)
         if uniform_width is not None:

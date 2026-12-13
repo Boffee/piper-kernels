@@ -322,10 +322,6 @@ _LEGACY_INTERNAL_IMPORT_CYCLES: frozenset[tuple[str, ...]] = frozenset(
             "piper_kernels.attention._sparse_piper.coarse",
             "piper_kernels.attention._sparse_piper.dispatch",
         ),
-        (
-            "piper_kernels.weights._convrot.trellis._structural",
-            "piper_kernels.weights._convrot.trellis.tensor",
-        ),
     }
 )
 
@@ -348,7 +344,6 @@ _INTERNAL_TYPE_CHECKING_IMPORT_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_convrot_int8.py": 1,
     "src/piper_kernels/attention/_sparse_piper/_contracts.py": 1,
     "src/piper_kernels/attention/_sparse_piper/_prepared.py": 1,
-    "src/piper_kernels/weights/_convrot/trellis/_structural.py": 1,
 }
 _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_piper/_compile.py": 1,
@@ -356,16 +351,11 @@ _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_sparse_piper/coarse.py": 3,
     "src/piper_kernels/ops/_linear/_storage.py": 3,
     "src/piper_kernels/weights/_convrot/int8/tensor.py": 1,
-    "src/piper_kernels/weights/_convrot/trellis/_structural.py": 5,
-    "src/piper_kernels/weights/_convrot/trellis/tensor.py": 2,
-    "src/piper_kernels/weights/trellis/_encode.py": 4,
 }
 
 # Path-based vendor-wall per-file ceilings (delete entries as features seal _nvidia/_amd).
 _SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_piper/_backend.py": 1,
-    "src/piper_kernels/weights/_convrot/int8/triton.py": 4,
-    "src/piper_kernels/weights/trellis/_triton.py": 1,
 }
 _VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_convrot_int8_piper/_backend.py": 2,
@@ -375,9 +365,6 @@ _VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_piper/_quantization.py": 1,
     "src/piper_kernels/attention/_piper/_quantized_dispatch.py": 2,
     "src/piper_kernels/attention/_sparse_piper/_backend.py": 2,
-    "src/piper_kernels/weights/trellis/_encode.py": 1,
-    "src/piper_kernels/weights/trellis/_encoder.py": 1,
-    "src/piper_kernels/weights/trellis/_triton.py": 2,
 }
 
 _SHARED_ARCH_PREDICATE_ATTRS = frozenset(
