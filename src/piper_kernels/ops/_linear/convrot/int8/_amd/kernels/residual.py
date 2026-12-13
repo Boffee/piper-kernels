@@ -7,7 +7,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._residual.triton import add_residual
+from piper_kernels._residual.kernels import add_residual
 
 from .paired import _fence_register_value
 

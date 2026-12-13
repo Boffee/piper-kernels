@@ -176,8 +176,10 @@ control plane, per-accelerator compute & tuning**:
   toolbox module (`_triton/`, `_residual/`, `_input_activations/`, etc.). Triton compiles
   it into the exact same GPU machine code with zero runtime overhead. Keep Layer 0
   `@triton.jit` / `@gluon.jit` modules 100% pure GPU compute (zero `torch`, `device_context`,
-  or host functions; place host launchers/validators in sibling non-`@jit` host modules),
-  enforced by `tests/test_architecture.py`.
+  or host functions), place standalone L0 launchers in `dispatch.py` + `kernels.py` with
+  thin `__init__.py` façades (no kernel launches in `__init__.py`), and put vendor-specific
+  L0 helpers inside `_triton/_nvidia/` and `_triton/_amd/`, all enforced by
+  `tests/test_architecture.py`.
 
 ## Target detection & safety
 

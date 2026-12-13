@@ -18,9 +18,9 @@ from piper_kernels._rms_norm import (
     rms_norm_impl,
 )
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
-from piper_kernels._triton.warp32_host import warp32_launch_config
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from .contracts import (

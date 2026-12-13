@@ -22,7 +22,7 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton._collectives import (
+from piper_kernels._triton.collectives import (
     _advance_step,
     _aligned_ptrs,
     _all_reduce_canonical_sum,
@@ -31,7 +31,8 @@ from piper_kernels._triton._collectives import (
     _signal_and_poll,
     _tile_offs,
 )
-from piper_kernels._triton._collectives_host import _cdiv, _launch_kernel
+from piper_kernels._triton.runtime import cdiv as _cdiv
+from piper_kernels._triton.runtime import launch_serialized_kernel as _launch_kernel
 
 _TILE_BYTES = 2048  # 128 threads * 16 bytes (128-bit vector per thread)
 _VEC16_ELEM_BYTES = 4  # int32 view for 16-byte-aligned byte-copy collectives

@@ -1,14 +1,12 @@
-"""Host grid-padding and launch-configuration helpers for 32-lane warp/wave32 kernels."""
+"""Cross-vendor host grid-geometry and launch-configuration helpers."""
 
 from __future__ import annotations
 
 import torch
 
+from ._amd.grid import rdna4_wave32_grid_x
 from .amd_compiler_workarounds import lds_only_fence_options
 from .targets import AcceleratorTarget
-
-_GFX1201_WAVE_GRID_PERIOD = 2048
-_GFX1201_WAVE_GRID_CLIFF_LO = 2033
 
 _WARP32_GROUP_SIZES = (16, 64, 256)
 _WARP32_BLOCK_ELEMS = 256
@@ -16,30 +14,7 @@ _MAX_WARP32_BLOCK_ELEMS = 4096
 _MAX_WARP32_ROW_CHUNKS = 8
 _MAX_WARP32_ROW_WIDTH = 8192
 
-
-def rdna4_wave32_grid_x(rows: int | torch.SymInt, num_warps: int) -> int | torch.SymInt:
-    """Dodge gfx1201 exact multiples of 2048 waves with a branchless SymInt-safe grid."""
-    step = 2048 // num_warps
-    return rows + (step - 1 - (rows % step)) // (step - 1)
-
-
-def dodge_rdna4_wave_cliff(
-    ctas: int,
-    waves_per_cta: int,
-    *,
-    pad_ctas: int | None = None,
-) -> int:
-    """Pad ``ctas`` past gfx1201's 2048-wave occupancy-multiple stall cliffs."""
-    waves = ctas * waves_per_cta
-    lead = _GFX1201_WAVE_GRID_PERIOD - _GFX1201_WAVE_GRID_CLIFF_LO
-    shifted = waves + lead
-    pad = max(2, (32 + waves_per_cta - 1) // waves_per_cta) if pad_ctas is None else pad_ctas
-    if waves >= _GFX1201_WAVE_GRID_CLIFF_LO and (
-        shifted % _GFX1201_WAVE_GRID_PERIOD < lead + pad * waves_per_cta
-    ):
-        cliff_waves = (shifted // _GFX1201_WAVE_GRID_PERIOD) * _GFX1201_WAVE_GRID_PERIOD
-        return (cliff_waves + waves_per_cta - 1) // waves_per_cta + pad
-    return ctas
+_FUSED_ROW_MAX_WIDTH = 8192
 
 
 def supports_warp32_rotation(
@@ -110,8 +85,24 @@ def warp32_launch_config(
     return True, num_warps, rows, {}
 
 
+def can_fuse_all_reduce_rows(
+    rows: int,
+    row_width: int,
+    elem_bytes: int,
+    *,
+    slot_bytes: int,
+    max_blocks: int,
+) -> bool:
+    """Return whether a ``[rows, row_width]`` payload fits the 1-CTA-per-row fused path."""
+    if rows <= 0 or row_width <= 0 or rows > max_blocks or row_width > _FUSED_ROW_MAX_WIDTH:
+        return False
+    vec_elems = 16 // elem_bytes
+    row_stride_slot = ((row_width + vec_elems - 1) // vec_elems) * vec_elems
+    return rows * row_stride_slot * elem_bytes <= slot_bytes
+
+
 __all__ = [
-    "dodge_rdna4_wave_cliff",
+    "can_fuse_all_reduce_rows",
     "rdna4_wave32_grid_x",
     "supports_warp32_rotation",
     "warp32_launch_config",

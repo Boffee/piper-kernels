@@ -11,7 +11,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.experimental.gluon.nvidia import hopper
 
 from piper_kernels import _residual
-from piper_kernels._residual import triton as residual_kernels
+from piper_kernels._residual import kernels as residual_kernels
 from piper_kernels._triton import runtime
 from piper_kernels.ops._linear.convrot.int8 import (
     dispatch as int8_dispatch,

@@ -9,7 +9,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._rms_norm import NormGateType, rms_norm
-from piper_kernels._triton._collectives_host import can_fuse_all_reduce_rows
+from piper_kernels._triton.grid import can_fuse_all_reduce_rows
 from piper_kernels._validation import (
     INT64_MAX,
     require_int_in_range,

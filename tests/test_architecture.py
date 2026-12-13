@@ -949,10 +949,9 @@ def test_feature_fire_doors_and_vendor_isolation() -> None:
                 if part in ("_nvidia", "_amd"):
                     owner = ".".join(["piper_kernels", *parts[:idx]])
                     is_own_vendor = src_pkg == owner or src_pkg.startswith(owner + ".")
-                    is_shared_toolbox_vendor = (
-                        owner.startswith("piper_kernels.attention._kernels")
-                        or owner == "piper_kernels.weights.trellis"
-                    )
+                    is_shared_toolbox_vendor = owner.startswith(
+                        "piper_kernels.attention._kernels"
+                    ) or owner in ("piper_kernels._triton", "piper_kernels.weights.trellis")
                     if not is_own_vendor and not is_shared_toolbox_vendor:
                         vendor_leaks.add(
                             (src_feature, ".".join(["piper_kernels", *parts[: idx + 1]]))
@@ -3213,6 +3212,82 @@ def test_l0_jit_purity_checker_catches_host_code_and_transitive_imports() -> Non
     assert "non-@jit host function 'launch'" in joined
     assert "class 'Helper'" in joined
     assert "imports non-@jit internal module 'piper_kernels._triton.runtime'" in joined
+
+
+def test_package_inits_do_not_launch_kernels() -> None:
+    """Forbid @jit decorators, device_context, and subscript kernel launches in __init__.py."""
+    offenders: dict[str, list[str]] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        if path.name != "__init__.py":
+            continue
+        rel = path.relative_to(_SRC_ROOT).as_posix()
+        tree = _parse_file_ast(path)
+        issues: list[str] = []
+        if _has_jit_decorator(tree):
+            issues.append("contains @jit/@autotune decorator")
+        for lineno in _device_context_lines(tree):
+            issues.append(f"L{lineno}: references device_context (move launches into dispatch.py)")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript):
+                issues.append(f"L{node.lineno}: native subscript kernel launch in __init__.py")
+        if issues:
+            offenders[rel] = issues
+
+    assert not offenders, (
+        "Package __init__.py modules must stay thin facades/docstrings and never launch GPU "
+        f"kernels or touch device_context (move launchers to dispatch.py): {offenders}"
+    )
+
+
+def test_l0_layout_conventions() -> None:
+    """Enforce Layer 0 file-naming, vendor-folder, and validation purity conventions."""
+    offenders: dict[str, list[str]] = {}
+    triton_root = _SRC_ROOT / "_triton"
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        top = rel.parts[0].removesuffix(".py")
+        if top not in _L0_SHARED_MODULES:
+            continue
+        issues: list[str] = []
+        if rel.stem.endswith(("_host", "_kernels")):
+            issues.append(
+                f"disallowed ad-hoc L0 filename {rel.name!r} "
+                "(use dispatch.py / kernels.py / grid.py / runtime.py or vendor subfolders)"
+            )
+        if path.parent == triton_root and rel.name not in (
+            "__init__.py",
+            "amd_compiler_workarounds.py",
+        ):
+            lower_stem = rel.stem.lower()
+            if "nvidia" in lower_stem or "amd" in lower_stem:
+                issues.append(
+                    f"flat vendor filename {rel.name!r} at _triton/ root "
+                    "(move into _triton/_nvidia/ or _triton/_amd/)"
+                )
+        if rel.name == "validation.py":
+            issues.extend(
+                _four_role_ops_validation_purity_violations(
+                    _read_text(path),
+                    role="validation",
+                    import_targets=_resolve_src_import_targets(path),
+                    filename=rel.as_posix(),
+                )
+            )
+        if issues:
+            offenders[rel.as_posix()] = issues
+
+    for vendor in ("_nvidia", "_amd"):
+        init_path = triton_root / vendor / "__init__.py"
+        rel = init_path.relative_to(_SRC_ROOT).as_posix()
+        issues = _vendor_init_docstring_only_violations(_read_text(init_path), rel)
+        if issues:
+            offenders[rel] = issues
+
+    assert not offenders, (
+        "Layer 0 packages must avoid ad-hoc *_host.py/*_kernels.py and flat vendor filenames, "
+        "keep _triton/_{nvidia,amd}/__init__.py docstring-only, and keep L0 validation.py "
+        f"Triton/device_context/dispatch-free (see docs/dev/accelerators.md): {offenders}"
+    )
 
 
 def test_migrated_vendor_inits_are_docstring_only() -> None:

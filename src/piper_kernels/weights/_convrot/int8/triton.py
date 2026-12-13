@@ -16,20 +16,21 @@ from piper_kernels._input_activations import (
     validate_activation_spec,
 )
 from piper_kernels._stochastic_quantization.triton import stochastic_round_to_int
-from piper_kernels._triton._collectives import (
+from piper_kernels._triton.collectives import (
     _advance_step,
     _all_reduce_canonical_sum,
     _all_reduce_single_chunk_exchange,
     _tile_offs,
 )
-from piper_kernels._triton._collectives_host import _cdiv, _launch_kernel
 from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
     int8_scale_from_max,
     normalize_for_int8,
     round_to_int8,
 )
+from piper_kernels._triton.runtime import cdiv as _cdiv
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.runtime import launch_serialized_kernel as _launch_kernel
 from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels._triton.warp32 import convrot_quantize_row_warp32
 from piper_kernels.weights._convrot import triton as convrot_backend

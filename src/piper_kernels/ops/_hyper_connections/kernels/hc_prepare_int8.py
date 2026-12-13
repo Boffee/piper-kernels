@@ -9,7 +9,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm.triton import (
+from piper_kernels._rms_norm.kernels import (
     apply_rms_scale_and_gate,
     load_with_optional_residual,
 )

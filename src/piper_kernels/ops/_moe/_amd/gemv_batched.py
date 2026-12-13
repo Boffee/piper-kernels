@@ -14,7 +14,7 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton._amd_gluon_wave32 import gluon_wave32_basis, load_xq_smem_m
+from piper_kernels._triton._amd.gluon_wave32 import gluon_wave32_basis, load_xq_smem_m
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,

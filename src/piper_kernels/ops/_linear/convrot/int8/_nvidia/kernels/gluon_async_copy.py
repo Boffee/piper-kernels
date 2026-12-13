@@ -10,7 +10,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._input_activations.gluon import swiglu
-from piper_kernels._triton._nvidia_gluon_int8 import _accumulate, _accumulate_pair
+from piper_kernels._triton._nvidia.gluon_int8 import _accumulate, _accumulate_pair
 
 # Warp tiles are 64x64, so 128x128 uses 2x2 warps, 256x128 uses 4x2, and 128x256 uses 2x4.
 ASYNC_COPY_WARPS_N = 2

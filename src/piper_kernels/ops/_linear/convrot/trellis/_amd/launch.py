@@ -13,6 +13,7 @@ import triton
 from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon import GluonASTSource
 
+from piper_kernels._triton._amd.grid import dodge_rdna4_wave_cliff
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,
@@ -21,7 +22,6 @@ from piper_kernels._triton.compiler import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.warp32_host import dodge_rdna4_wave_cliff
 from piper_kernels.weights.trellis._amd.gluon_w8a8 import gluon_w8a8_compiler_options
 
 from .._splitk_reduce import launch_w8a8_splitk_reduce

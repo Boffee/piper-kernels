@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from functools import partial
 
+from piper_kernels._triton._amd.grid import dodge_rdna4_wave_cliff
 from piper_kernels._triton.targets import int8_accumulator_seed_for_width
-from piper_kernels._triton.warp32_host import dodge_rdna4_wave_cliff
 from piper_kernels.ops._linear._splitk import INT8_MIN_SPLITK_WEIGHT_BYTES, select_split_k
 from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_bytes_bounds
 

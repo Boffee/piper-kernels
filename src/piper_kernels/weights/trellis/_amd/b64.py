@@ -17,7 +17,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton._amd_gluon_wave32 import fence_accs, fence_i32
+from piper_kernels._triton._amd.gluon_wave32 import fence_accs, fence_i32
 
 from .gemv_int8 import gluon_decode_row_groups
 from .isa import gluon_dot4_i32_i8

@@ -13,12 +13,12 @@ from _accelerators import uint8_int8_mma_available
 from _triton_inspection import compiled_artifact
 
 from piper_kernels._triton import mixed_int8
+from piper_kernels._triton._nvidia.mixed_int8 import uint8_int8_dot
 from piper_kernels._triton.mixed_int8 import (
     MixedInt8DotCompatibilityError,
     install_uint8_int8_dot_hook,
     rewrite_uint8_int8_dot_llvm,
 )
-from piper_kernels._triton.mixed_int8_kernels import uint8_int8_dot
 
 _MMA_PREFIX = (
     "  {name} = tail call {{ i32, i32, i32, i32 }} asm sideeffect "

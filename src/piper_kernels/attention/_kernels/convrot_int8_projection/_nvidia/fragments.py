@@ -31,9 +31,9 @@ from triton.experimental.gluon.language.nvidia.hopper import tma
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 from triton.language.extra import libdevice
 
-from piper_kernels._triton import _nvidia_gluon_int8 as linear_gluon
-from piper_kernels._triton import _nvidia_tma as linear_tma
-from piper_kernels._triton._nvidia_gluon_int8 import (
+from piper_kernels._triton._nvidia import gluon_int8 as linear_gluon
+from piper_kernels._triton._nvidia import tma as linear_tma
+from piper_kernels._triton._nvidia.gluon_int8 import (
     _accumulate as _accumulate_tiles,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
