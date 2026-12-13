@@ -1,4 +1,4 @@
-"""Shared K1024/V1024 statistics and quantization for dense Piper Attention.
+"""Pure Triton JIT K1024/V1024 chunk-centering and quantization kernels for dense Piper Attention.
 
 Numerical boundaries:
 - Dense V has an FP32 scale per token (sparse V has one per K64 tile), so a full
@@ -21,33 +21,27 @@ Numerical boundaries:
   ``piper_kernels.attention._convrot_int8_piper``.
 """
 
-# Triton's JIT launcher accepts compile-time options not represented in its
-# Python call signature.
+# Triton JIT kernels do not use Python runtime type annotations or narrow signatures.
 # pyright: reportCallIssue=false
 
-import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     triton as qk_quantization,
 )
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    count_key_scales,
-)
 
 CENTER_CHUNK = 1024
-_BLOCK_N = 64
-_TILES_PER_CHUNK = CENTER_CHUNK // _BLOCK_N
+BLOCK_N = 64
+TILES_PER_CHUNK = CENTER_CHUNK // BLOCK_N
 _TL_CENTER_CHUNK = tl.constexpr(CENTER_CHUNK)
-_TL_BLOCK_N = tl.constexpr(_BLOCK_N)
-_TL_TILES_PER_CHUNK = tl.constexpr(_TILES_PER_CHUNK)
+_TL_BLOCK_N = tl.constexpr(BLOCK_N)
+_TL_TILES_PER_CHUNK = tl.constexpr(TILES_PER_CHUNK)
 _P_UINT8_RANGE = tl.constexpr(255.0)
 _INT8_RANGE = tl.constexpr(127.0)
 _SCALE_EPSILON = tl.constexpr(1e-7)
 # Keep per-chunk mean restoration finite when a constant chunk has tiny residual scale.
-_VALUE_MEAN_SCALE_FLOOR = tl.constexpr(2.0**-80)
+VALUE_MEAN_SCALE_FLOOR = tl.constexpr(2.0**-80)
 
 
 @triton.jit
@@ -142,7 +136,7 @@ def _quantize_key_k1024_body(
         "scale_groups",
     ]
 )
-def _quantize_key_k1024_kernel(
+def quantize_key_k1024_kernel(
     key_ptr,
     output_ptr,
     scale_ptr,
@@ -220,7 +214,7 @@ def _quantize_value_k1024_body(
         value_mean_base + chunk * head_dim + offsets_d,
         value_mean,
     )
-    scale_floor = tl.max(tl.abs(value_mean), axis=0) * _VALUE_MEAN_SCALE_FLOOR
+    scale_floor = tl.max(tl.abs(value_mean), axis=0) * VALUE_MEAN_SCALE_FLOOR
 
     base_tile = chunk * _TL_TILES_PER_CHUNK
     for tile_idx in tl.range(0, active_tiles, disable_licm=True):  # pyright: ignore[reportGeneralTypeIssues]
@@ -254,7 +248,7 @@ def _quantize_value_k1024_body(
         "stride_od",
     ]
 )
-def _quantize_value_k1024_kernel(
+def quantize_value_k1024_kernel(
     value_ptr,
     output_ptr,
     scale_multiplier_ptr,
@@ -296,149 +290,12 @@ def _quantize_value_k1024_kernel(
     )
 
 
-def prepare_chunk_centered_key(
-    key: torch.Tensor,
-    *,
-    grouped: bool,
-    storage_key_length: int,
-    scale_storage_length: int | None = None,
-    out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-    use_amd_gluon: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize K1024-centered keys and return (key_int8, key_scale, key_center)."""
-    if use_amd_gluon and not grouped:
-        raise ValueError("RDNA4 Gluon K1024 preparation requires grouped=True")
-    batch, heads, key_length, head_dim = key.shape
-    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
-    granularity = "per_warp" if grouped else "per_thread"
-    key_shape = (batch, heads, storage_key_length, head_dim)
-    scale_length = key_length if scale_storage_length is None else scale_storage_length
-    scale_count = (
-        count_key_scales(scale_length, granularity)
-        if not grouped
-        else int(triton.cdiv(scale_length, _BLOCK_N))
-    )
-    if out is None:
-        key_int8 = torch.empty(key_shape, device=key.device, dtype=torch.int8)
-        key_scale = torch.empty((batch, heads, scale_count), device=key.device, dtype=torch.float32)
-        key_center = torch.empty(
-            (batch, heads, chunk_count, head_dim), device=key.device, dtype=torch.float32
-        )
-    else:
-        key_int8, key_scale, key_center = out
-    if batch == 0 or heads == 0 or chunk_count == 0:
-        return key_int8, key_scale, key_center
-
-    key_strides = (
-        0 if batch <= 1 else key.stride(0),
-        0 if heads <= 1 else key.stride(1),
-        key.stride(2),
-        0 if batch <= 1 else key_int8.stride(0),
-        0 if heads <= 1 else key_int8.stride(1),
-        key_int8.stride(2),
-        0 if batch <= 1 else key_scale.stride(0),
-        0 if heads <= 1 else key_scale.stride(1),
-        0 if batch <= 1 else key_center.stride(0),
-        0 if heads <= 1 else key_center.stride(1),
-    )
-    if use_amd_gluon:
-        from piper_kernels.attention._kernels.piper._amd import (  # noqa: PLC0415
-            quantization as amd_quantization,
-        )
-
-        amd_quantization.launch_prepare_key_k1024(
-            key,
-            key_int8,
-            key_scale,
-            key_center,
-            storage_key_length=storage_key_length,
-            key_strides=key_strides,
-        )
-        return key_int8, key_scale, key_center
-
-    with device_context(key.device):
-        _quantize_key_k1024_kernel[(chunk_count, heads, batch)](
-            key,
-            key_int8,
-            key_scale,
-            key_center,
-            key_length,
-            storage_key_length,
-            key_scale.shape[2],
-            *key_strides,
-            grouped_qk=grouped,
-            head_dim=head_dim,
-            num_warps=4,
-        )
-    return key_int8, key_scale, key_center
-
-
-def prepare_chunk_centered_value(
-    value: torch.Tensor,
-    *,
-    storage_key_length: int,
-    scale_storage_length: int | None = None,
-    pack_wmma: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize V1024-centered values in one pass without sequence-wide reductions."""
-    batch, heads, key_length, head_dim = value.shape
-    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
-    meta_length = key_length if scale_storage_length is None else scale_storage_length
-    value_shape = (
-        (batch, heads, storage_key_length // _BLOCK_N, head_dim, _BLOCK_N)
-        if pack_wmma
-        else (batch, heads, head_dim, storage_key_length)
-    )
-    value_int8 = torch.empty(value_shape, device=value.device, dtype=torch.int8)
-    value_scale_multiplier = torch.empty(
-        (batch, heads, meta_length), device=value.device, dtype=torch.float32
-    )
-    value_mean = torch.empty(
-        (batch, heads, chunk_count, head_dim), device=value.device, dtype=torch.float32
-    )
-    if batch == 0 or heads == 0 or chunk_count == 0:
-        return value_int8, value_scale_multiplier, value_mean
-
-    value_strides = (
-        0 if batch <= 1 else value.stride(0),
-        0 if heads <= 1 else value.stride(1),
-        value.stride(2),
-        0 if batch <= 1 else value_int8.stride(0),
-        0 if heads <= 1 else value_int8.stride(1),
-        0 if batch <= 1 else value_scale_multiplier.stride(0),
-        0 if heads <= 1 else value_scale_multiplier.stride(1),
-        0 if batch <= 1 else value_mean.stride(0),
-        0 if heads <= 1 else value_mean.stride(1),
-    )
-    if pack_wmma:
-        from piper_kernels.attention._kernels.piper._amd import (  # noqa: PLC0415
-            quantization as amd_quantization,
-        )
-
-        amd_quantization.launch_prepare_value_k1024(
-            value,
-            value_int8,
-            value_scale_multiplier,
-            value_mean,
-            meta_storage_length=meta_length,
-            value_strides=value_strides,
-        )
-        return value_int8, value_scale_multiplier, value_mean
-
-    with device_context(value.device):
-        _quantize_value_k1024_kernel[(chunk_count, heads, batch)](
-            value,
-            value_int8,
-            value_scale_multiplier,
-            value_mean,
-            key_length,
-            storage_key_length,
-            meta_length,
-            *value_strides[:5],
-            value_int8.stride(2),
-            value_int8.stride(3),
-            *value_strides[5:],
-            head_dim=head_dim,
-            num_warps=4,
-        )
-    return value_int8, value_scale_multiplier, value_mean
+__all__ = [
+    "BLOCK_N",
+    "CENTER_CHUNK",
+    "TILES_PER_CHUNK",
+    "VALUE_MEAN_SCALE_FLOOR",
+    "quantize_key_k1024_kernel",
+    "quantize_value_k1024_kernel",
+    "quantize_value_rows",
+]

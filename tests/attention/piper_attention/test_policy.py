@@ -6,17 +6,16 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper._nvidia import gluon_async_copy as _piper_gluon
-from piper_kernels.attention._piper._nvidia import policy as _piper_policy
+from piper_kernels.attention._piper import dispatch as _piper_dispatch
+from piper_kernels.attention._piper.contracts import PiperAttentionExecutionPlan
 from piper_kernels.attention._trellis_kv._amd import backend as _trellis_kv_amd_backend
 from piper_kernels.attention._trellis_kv._amd import tuning as _trellis_kv_amd_tuning
 from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_kv_nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import tuning as _trellis_kv_nv_tuning
 from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 
-PiperAttentionExecutionPlan = _piper_policy.PiperAttentionExecutionPlan
-select_execution_plan = _piper_policy.select_execution_plan
-default_execution_plan = _piper_gluon.default_execution_plan
+select_execution_plan = _piper_dispatch.select_execution_plan
+default_execution_plan = _piper_dispatch.default_execution_plan
 
 _SM80 = AcceleratorTarget(backend="cuda", architecture="sm80")
 _SM86 = AcceleratorTarget(backend="cuda", architecture="sm86")

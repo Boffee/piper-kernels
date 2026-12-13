@@ -21,12 +21,10 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.mixed_int8 import _MixedInt8StageHook
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper import (
-    _compile,
-    _quantization,
-)
-from piper_kernels.attention._piper._nvidia.gluon_async_copy import _dense_piper_attention_kernel
-from piper_kernels.attention._piper._nvidia.policy import select_execution_plan
+from piper_kernels.attention._piper import dispatch as _piper_dispatch
+from piper_kernels.attention._piper import kernels as _piper_kernels
+from piper_kernels.attention._piper._nvidia.kernels import dense_piper_attention_nvidia_kernel
+from piper_kernels.attention._piper.dispatch import select_execution_plan
 from piper_kernels.attention._trellis_kv import kernels as _trellis_triton
 from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_nvidia_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as _trellis_nvidia_kernels
@@ -105,7 +103,9 @@ def _compile_nvidia_gluon_dense(
     if not has_sink:
         constants["sinks_ptr"] = None
     signature = {
-        name: "i32" for name in _dense_piper_attention_kernel.arg_names if name not in constants
+        name: "i32"
+        for name in dense_piper_attention_nvidia_kernel.arg_names
+        if name not in constants
     }
     signature.update(
         query_ptr="*bf16" if plan.fuse_query_quantization else "*i8",
@@ -134,7 +134,9 @@ def _compile_nvidia_gluon_dense(
         if name not in constants
         and (name.endswith(("_ptr", "_storage")) or name.startswith("stride_q"))
     ]
-    attrs = div16_attrs(_dense_piper_attention_kernel.arg_names.index(name) for name in aligned)
+    attrs = div16_attrs(
+        dense_piper_attention_nvidia_kernel.arg_names.index(name) for name in aligned
+    )
     options = {"num_warps": 4, "num_stages": 1}
     if plan.max_registers is not None:
         options["maxnreg"] = plan.max_registers
@@ -143,7 +145,9 @@ def _compile_nvidia_gluon_dense(
         triton.knobs.runtime, "add_stages_inspection_hook", _MixedInt8StageHook(None)
     )
     compiled = triton.compile(
-        GluonASTSource(_dense_piper_attention_kernel, signature, constexprs=constants, attrs=attrs),
+        GluonASTSource(
+            dense_piper_attention_nvidia_kernel, signature, constexprs=constants, attrs=attrs
+        ),
         target=GPUTarget("cuda", architecture, 32),
         options=options,
     )
@@ -285,7 +289,7 @@ def test_nvidia_dense_sinks_compile(monkeypatch, architecture, head_dim, window_
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_dim):
     constants = {"head_dim": head_dim}
-    kernel = _quantization._quantize_value_k1024_kernel
+    kernel = _piper_kernels.quantize_value_k1024_kernel
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature.update(
         value_ptr="*fp16",
@@ -396,7 +400,7 @@ def test_merge_attention_lse_9_target_compile_zero_spills(
         target,
         1,
         lambda compile_fn: (
-            _compile.compile_merge_attention_lse_kernel(
+            _piper_dispatch.compile_merge_attention_lse(
                 target,
                 dtype=torch.bfloat16,
                 head_dim=128 if is_contiguous else 96,

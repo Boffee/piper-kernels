@@ -19,7 +19,7 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import
 )
 from piper_kernels.attention._validation import fold_attention_sink
 
-from ._validation import normalize_window_bounds
+from .validation import normalize_window_bounds
 
 _CENTER_CHUNK = 1024
 _PV_BLOCK = 64
@@ -298,3 +298,6 @@ def reference_piper_attention(  # noqa: PLR0915
     if not return_lse:
         return output
     return output, lse.transpose(1, 2).contiguous()
+
+
+__all__ = ["reference_piper_attention"]

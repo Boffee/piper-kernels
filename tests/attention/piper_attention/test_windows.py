@@ -4,8 +4,8 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper._nvidia import gluon_async_copy as backend
-from piper_kernels.attention._piper._nvidia import policy
+from piper_kernels.attention._piper import dispatch as piper_dispatch
+from piper_kernels.attention._piper._nvidia import launch as backend
 
 
 def _piper_gpu_available():
@@ -33,7 +33,7 @@ def _assert_window_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
 
 
 def _operands(head_dim, causal, *, architecture="sm120", quantized_query=False):
-    plan = policy.select_execution_plan(
+    plan = piper_dispatch.select_execution_plan(
         AcceleratorTarget("cuda", architecture),
         head_dim=head_dim,
         is_causal=causal,
@@ -180,7 +180,7 @@ def test_causal_strided_windows_cover_partial_tails_and_replay_live_queries(
     query = torch.randn(batch, heads, sequence, head_dim, device="cuda", dtype=dtype)
     key = torch.randn(batch, kv_heads, sequence, head_dim, device="cuda", dtype=dtype)
     value = torch.randn_like(key)
-    plan = backend.default_execution_plan(query, True)
+    plan = piper_dispatch.default_execution_plan(query, True)
     prepared = backend.prepare_attention(
         query, key, value, head_dim**-0.5, True, execution_plan=plan
     )

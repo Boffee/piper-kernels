@@ -11,7 +11,8 @@ from piper_kernels.attention._fusion import _output as pipeline
 from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
     resolve_qk_quantization,
 )
-from piper_kernels.attention._piper import _quantized_dispatch as attention
+from piper_kernels.attention._piper import dispatch as attention
+from piper_kernels.attention._piper import validation as attention_validation
 from piper_kernels.attention._validation import validate_attention_gate, validate_attention_sinks
 from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 from piper_kernels.weights._convrot._quantization import validate_activation_scale
@@ -71,7 +72,7 @@ class DenseOutputOperands:
             self.head_dim,
         )
         shape = (batch, heads, sequence, head_dim)
-        attention.validate_quantized_context(
+        attention_validation.validate_quantized_context(
             self.key,
             self.key_scale,
             self.key_center,

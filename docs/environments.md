@@ -44,7 +44,7 @@ Do not use PyTorch's `download.pytorch.org/whl/rocm*` wheels: they are
 Linux-only (no Windows wheels) and their older ROCm runtimes can crash with a
 GPU fault (`HSA_STATUS_ERROR_EXCEPTION`) on out-of-memory instead of raising a
 recoverable OOM error. Attention uses RDNA4 codegen workarounds on Triton 3.9
-([`_amd/gluon.py`](../src/piper_kernels/attention/_piper/_amd/gluon.py)).
+([`_amd/launch.py`](../src/piper_kernels/attention/_piper/_amd/launch.py)).
 
 AMD quantized compute dispatch targets **RDNA4 (`gfx1200`, `gfx1201`)** on Linux and
 Windows (older AMD architectures are unsupported).

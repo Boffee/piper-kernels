@@ -8,7 +8,7 @@ from _accelerators import rdna4_available
 from _compile_capture import TargetCapturePass
 
 from piper_kernels.attention import piper_attention
-from piper_kernels.attention._piper._amd import gluon as amd_gluon
+from piper_kernels.attention._piper._amd import launch as amd_gluon
 from piper_kernels.attention._piper.reference import reference_piper_attention
 
 pytestmark = [
@@ -213,7 +213,7 @@ def test_dynamic_lengths_and_equivalent_gqa_shapes_reuse_kernel_specializations(
     import triton  # noqa: PLC0415 - GPU-only hook keeps CPU collection Triton-free
 
     launches: dict[str, list[Any]] = {
-        "_dense_piper_kernel": [],
+        "dense_piper_attention_amd_kernel": [],
         "_prepare_query_kernel": [],
         "_prepare_key_k1024_kernel": [],
         "_prepare_value_k1024_kernel": [],
@@ -242,8 +242,8 @@ def test_dynamic_lengths_and_equivalent_gqa_shapes_reuse_kernel_specializations(
     finally:
         triton.knobs.runtime.launch_enter_hook.remove(record_launch)
 
-    assert len(launches["_dense_piper_kernel"]) == 5
-    assert len(set(launches["_dense_piper_kernel"])) == 1
+    assert len(launches["dense_piper_attention_amd_kernel"]) == 5
+    assert len(set(launches["dense_piper_attention_amd_kernel"])) == 1
     # Even heads (6 / 2) and odd heads (3 / 1) compile once per head-mask parity for D64.
     assert len(launches["_prepare_query_kernel"]) == 5
     assert 1 <= len(set(launches["_prepare_query_kernel"])) <= 2

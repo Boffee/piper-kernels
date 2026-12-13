@@ -18,18 +18,65 @@ from piper_kernels.attention import piper_attention
 from piper_kernels.attention._kernels.piper._nvidia.fragments import packed_float32_to_uint8
 from piper_kernels.attention._kernels.piper.gluon import conservative_value_log_scale_bound
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as qk_quantization
-from piper_kernels.attention._piper import (
-    _quantization,
-    _quantized_dispatch,
-    _validation,
+from piper_kernels.attention._piper import dispatch as _piper_dispatch
+from piper_kernels.attention._piper import validation as _validation
+from piper_kernels.attention._piper._nvidia import launch as _backend
+from piper_kernels.attention._piper._nvidia.kernels import (
+    attention as _nvidia_attention_kernels,
 )
-from piper_kernels.attention._piper._nvidia import gluon_async_copy as _backend
+from piper_kernels.attention._piper.contracts import PiperAttentionOperands
 from piper_kernels.attention._piper.reference import reference_piper_attention
 
+_quantization = _piper_dispatch
+_quantized_dispatch = _piper_dispatch
 _launch_piper_attention = _backend.launch_attention
 _prepare_piper_attention = _backend.prepare_attention
-_run_piper_attention = _backend.run_attention
-default_execution_plan = _backend.default_execution_plan
+default_execution_plan = _piper_dispatch.default_execution_plan
+
+
+def _run_piper_attention(  # noqa: PLR0913 - test compatibility helper
+    query,
+    key,
+    value,
+    scale,
+    is_causal,
+    *,
+    window_left=None,
+    window_right=None,
+    sinks=None,
+    return_lse=False,
+    execution_plan=None,
+    output=None,
+    lse=None,
+):
+    _, _, window_mode = _validation.normalize_window_bounds(is_causal, window_left, window_right)
+    plan = (
+        execution_plan
+        if execution_plan is not None
+        else default_execution_plan(query, is_causal, window_mode=window_mode)
+    )
+    launch = _backend.NvidiaAttentionLaunch(
+        block_m=plan.block_m,
+        max_registers=plan.max_registers,
+        fuse_query_quantization=plan.fuse_query_quantization,
+        output_ctas_per_sm=plan.output_ctas_per_sm,
+    )
+    return _backend.run_attention(
+        PiperAttentionOperands(
+            query=query,
+            key=key,
+            value=value,
+            scale=scale,
+            is_causal=is_causal,
+            window_left=window_left,
+            window_right=window_right,
+            sinks=sinks,
+            return_lse=return_lse,
+            output=output,
+            lse=lse,
+        ),
+        launch=launch,
+    )
 
 
 def _piper_gpu_available() -> bool:
@@ -298,7 +345,7 @@ def test_gluon_ragged_lengths_reuse_one_specialization() -> None:
 
     def record_launch(metadata: Any) -> None:
         info = metadata.get()
-        if info.get("name") == "_dense_piper_attention_kernel":
+        if info.get("name") == "dense_piper_attention_nvidia_kernel":
             launched.append(info["function"])
 
     triton.knobs.runtime.launch_enter_hook.add(record_launch)
@@ -321,7 +368,7 @@ def test_sequence_lengths_reuse_one_specialization() -> None:
 
     def record_launch(metadata: Any) -> None:
         info = metadata.get()
-        if info.get("name") == "_dense_piper_attention_kernel":
+        if info.get("name") == "dense_piper_attention_nvidia_kernel":
             launched.append(info["function"])
 
     triton.knobs.runtime.launch_enter_hook.add(record_launch)
@@ -363,7 +410,7 @@ def _gluon_query_quantization_kernel(
     offsets = (head * query_length + rows[:, None]) * head_dim + features[None, :]
     valid = (rows < query_length)[:, None]
     values = gl.load(query_ptr + offsets, mask=valid, other=0.0).to(gl.float32)
-    quantized, row_scale = _backend._quantize_query_rows(
+    quantized, row_scale = _nvidia_attention_kernels._quantize_query_rows(
         values, softmax_scale, head_dim, final_layout
     )
     quantized = gl.convert_layout(quantized, layout)
@@ -635,7 +682,7 @@ def test_one_launch_covers_all_query_rows(query_length, head_dim, is_causal) -> 
 
     def _record_launch(metadata) -> None:
         data = metadata.get()
-        if isinstance(data, dict) and data.get("name") == "_dense_piper_attention_kernel":
+        if isinstance(data, dict) and data.get("name") == "dense_piper_attention_nvidia_kernel":
             launches.append(str(data["name"]))
 
     triton.knobs.runtime.launch_enter_hook.add(_record_launch)
@@ -1211,7 +1258,7 @@ def test_sm120_bhsd_and_bshd_outputs_share_vectorized_kernel(
 
     def record_attention_kernel(metadata: Any) -> None:
         info = metadata.get()
-        if info["name"] == "_dense_piper_attention_kernel":
+        if info["name"] == "dense_piper_attention_nvidia_kernel":
             launched_functions.append(info["function"])
 
     with torch.no_grad():
@@ -1223,7 +1270,7 @@ def test_sm120_bhsd_and_bshd_outputs_share_vectorized_kernel(
             _backend.launch_attention_into(ctx, pq, out_bshd.transpose(1, 2))
         finally:
             triton.knobs.runtime.launch_enter_hook.remove(record_attention_kernel)
-        kernel_cache = _backend._dense_piper_attention_kernel.device_caches[
+        kernel_cache = _nvidia_attention_kernels.dense_piper_attention_nvidia_kernel.device_caches[
             torch.cuda.current_device()
         ][0]
         ptx_by_function = {

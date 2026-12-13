@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from ._ops import ProjectedAttentionBackend, projected_attention
-from ._piper._lse_merge import merge_attention_lse
-from ._piper.dispatch import piper_attention
+from ._piper import merge_attention_lse, piper_attention
 from ._qkv_prepare import prepare_attention_qkv
 from ._sparse_indexer import (
     SparseIndexerKeyCache,

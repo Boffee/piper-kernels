@@ -76,9 +76,9 @@ chunk share its local statistics).
 
 Dense Piper requires NVIDIA SM8x/SM12x or AMD RDNA4 (`gfx1200`/`gfx1201`).
 CPU and unsupported GPUs raise `ValueError`. See
-[`_quantization.py`](../src/piper_kernels/attention/_piper/_quantization.py),
-[`_nvidia/policy.py`](../src/piper_kernels/attention/_piper/_nvidia/policy.py),
-and [`_amd/gluon.py`](../src/piper_kernels/attention/_piper/_amd/gluon.py)
+[`kernels/quantization.py`](../src/piper_kernels/attention/_piper/kernels/quantization.py),
+[`_nvidia/tuning.py`](../src/piper_kernels/attention/_piper/_nvidia/tuning.py),
+and [`_amd/kernels/attention.py`](../src/piper_kernels/attention/_piper/_amd/kernels/attention.py)
 for arithmetic, architecture differences, and scheduling.
 
 ## Sparse attention

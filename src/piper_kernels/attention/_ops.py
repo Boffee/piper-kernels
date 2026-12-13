@@ -21,8 +21,8 @@ from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._residual import apply_optional_residual
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import tensors_may_overlap, validate_positive_finite_float
-from piper_kernels.attention._piper import _backend as _piper_backend
-from piper_kernels.attention._piper.dispatch import piper_attention
+from piper_kernels.attention._piper import dispatch as _piper_dispatch
+from piper_kernels.attention._piper import piper_attention
 from piper_kernels.attention._sparse_piper._contracts import (
     slice_force_blocks_for_heads,
     validate_block_lengths,
@@ -540,7 +540,7 @@ def _validate_piper_dense_backend(
             )
         return
     target = AcceleratorTarget.from_device(ref_tensor.device)
-    if _piper_backend.select_backend(target) is None:
+    if not _piper_dispatch.supports_target(target):
         raise ValueError(
             "projected_attention(..., attention='piper') requires a supported "
             f"NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {ref_tensor.device}"

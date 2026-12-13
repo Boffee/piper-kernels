@@ -443,7 +443,7 @@ def test_merge_attention_lse_sinks_edge_cases_and_compile() -> None:
     torch.testing.assert_close(oc, oe, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(lc, le, atol=1e-4, rtol=1e-4)
     assert len(launches) == 1
-    assert "_merge_two_attention_waves_kernel" in launches[0]
+    assert "merge_two_attention_waves_kernel" in launches[0]
 
 
 def test_merge_attention_lse_sinks_gradcheck() -> None:

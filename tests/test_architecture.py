@@ -188,7 +188,6 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "benchmarks/lib/suite_attention.py": 8,
     "benchmarks/lib/suite_pipeline.py": 5,
     "benchmarks/lib/suite_weights.py": 4,
-    "benchmarks/tune_piper_attention.py": 3,
 }
 
 # Legacy private-plumbing imports in tests/ (exempting reference, contracts, targets, vendor
@@ -196,7 +195,7 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
 # Per-file ceilings keep parallel PRs conflict-free and tighten monotonically.
 _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/_accelerators.py": 1,
-    "tests/attention/convrot_int8_piper/test_context.py": 8,
+    "tests/attention/convrot_int8_piper/test_context.py": 7,
     "tests/attention/convrot_int8_piper/test_context_compile.py": 5,
     "tests/attention/convrot_int8_piper/test_context_validation.py": 3,
     "tests/attention/convrot_int8_piper/test_gluon.py": 7,
@@ -218,12 +217,12 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/attention/fusion/test_output.py": 1,
     "tests/attention/fusion/test_projected_qk_triton.py": 1,
     "tests/attention/piper_attention/test_amd.py": 1,
-    "tests/attention/piper_attention/test_amd_compile.py": 2,
+    "tests/attention/piper_attention/test_amd_compile.py": 1,
     "tests/attention/piper_attention/test_backend.py": 4,
     "tests/attention/piper_attention/test_dispatch.py": 2,
-    "tests/attention/piper_attention/test_nvidia_compile.py": 5,
-    "tests/attention/piper_attention/test_policy.py": 2,
-    "tests/attention/piper_attention/test_quantized.py": 2,
+    "tests/attention/piper_attention/test_nvidia_compile.py": 3,
+    "tests/attention/piper_attention/test_policy.py": 1,
+    "tests/attention/piper_attention/test_quantized.py": 1,
     "tests/attention/piper_attention/test_triton.py": 7,
     "tests/attention/piper_attention/test_windows.py": 2,
     "tests/attention/sparse_piper_attention/test_amd_attention.py": 6,
@@ -252,7 +251,6 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/attention/test_qk_quantization.py": 1,
     "tests/benchmark_support/test_sparse_piper.py": 4,
     "tests/benchmark_support/test_suite_pipeline.py": 2,
-    "tests/benchmark_support/test_tune_piper_attention.py": 1,
     "tests/collectives/_helpers.py": 1,
     "tests/collectives/test_all_reduce.py": 1,
     "tests/collectives/test_collective_ops.py": 1,
@@ -346,24 +344,16 @@ _INTERNAL_TYPE_CHECKING_IMPORT_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_sparse_piper/_prepared.py": 1,
 }
 _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
-    "src/piper_kernels/attention/_piper/_compile.py": 1,
-    "src/piper_kernels/attention/_piper/_quantization.py": 2,
     "src/piper_kernels/attention/_sparse_piper/coarse.py": 3,
     "src/piper_kernels/ops/_linear/_storage.py": 3,
     "src/piper_kernels/weights/_convrot/int8/tensor.py": 1,
 }
 
 # Path-based vendor-wall per-file ceilings (delete entries as features seal _nvidia/_amd).
-_SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {
-    "src/piper_kernels/attention/_piper/_backend.py": 1,
-}
+_SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {}
 _VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_convrot_int8_piper/_backend.py": 2,
     "src/piper_kernels/attention/_convrot_int8_sparse_piper/_backend.py": 2,
-    "src/piper_kernels/attention/_piper/_backend.py": 2,
-    "src/piper_kernels/attention/_piper/_compile.py": 1,
-    "src/piper_kernels/attention/_piper/_quantization.py": 1,
-    "src/piper_kernels/attention/_piper/_quantized_dispatch.py": 2,
     "src/piper_kernels/attention/_sparse_piper/_backend.py": 2,
 }
 
@@ -1131,7 +1121,7 @@ def test_architecture_detectors_catch_violations() -> None:
     assert _private_feature_target(("ops", "_linear", "_ops")) == "piper_kernels.ops._linear"
     assert _private_feature_target(("collectives", "_triton")) == "piper_kernels.collectives"
     assert _private_feature_target(("cache", "_ops")) == "piper_kernels.cache"
-    assert _private_feature_target(("attention", "_piper", "_backend")) == (
+    assert _private_feature_target(("attention", "_piper", "dispatch")) == (
         "piper_kernels.attention._piper"
     )
 
@@ -1143,7 +1133,7 @@ def test_architecture_detectors_catch_violations() -> None:
         "piper_kernels.attention._sparse_indexer.reference", "_private_helper"
     )
     assert not _is_exempt_test_import("piper_kernels.ops._moe._ops", "moe_ffn")
-    assert not _is_exempt_test_import("piper_kernels.attention._piper._backend", "select_backend")
+    assert not _is_exempt_test_import("piper_kernels.attention._piper.dispatch", "select_backend")
 
     assert (
         _count_private_monkeypatches_in_source(

@@ -278,7 +278,7 @@ def test_public_ops_dispatch_gluon_and_triton_kernels_on_hardware(operation, gra
     assert gluon_launches.count(expected_gluon) == 2
     assert f"_project_{operation}_kernel" not in gluon_launches
     if operation == "key":
-        assert "_quantize_key_k1024_kernel" in gluon_launches
+        assert "quantize_key_k1024_kernel" in gluon_launches
     elif operation == "value":
         assert "project_prepared_chunk_means_kernel" in gluon_launches
 

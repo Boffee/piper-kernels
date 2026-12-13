@@ -38,7 +38,7 @@ def test_context_launches_compile_for_rdna4(monkeypatch, head_dim, operation):
         bias = torch.empty(3 * head_dim, device="cuda:0", dtype=torch.bfloat16)
         if operation == "key":
             monkeypatch.setattr(
-                projection._quantization,
+                projection._piper_dispatch,
                 "prepare_chunk_centered_key",
                 lambda *args, **kwargs: key._new_outputs(
                     operands[0], (2, 193, 3, head_dim), "per_warp"

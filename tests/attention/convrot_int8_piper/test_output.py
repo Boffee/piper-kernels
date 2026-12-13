@@ -12,7 +12,7 @@ from piper_kernels.attention._convrot_int8_piper import (
     query,
     value,
 )
-from piper_kernels.attention._piper import _quantized_dispatch as dispatch
+from piper_kernels.attention._piper import dispatch
 
 from .test_query import _NATIVE, _launch_query_projection, _operands, _qk_quantization
 

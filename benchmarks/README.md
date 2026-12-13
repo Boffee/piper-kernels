@@ -109,26 +109,24 @@ Record clock/power settings and validate each architecture independently.
 
 ## Offline tuning
 
-The [Piper Attention](tune_piper_attention.py) tuner accepts `--case` from the shared
-catalog (rejecting conflicting workload overrides) and searches implementation-specific
-schedules offline on top of the same `Operation` / `Implementation` harness:
+Offline GPU schedule tuning lives in the Model C autotuner under
+[scripts/autotune/](../scripts/autotune/) (covering dense Piper Attention, ConvRot
+INT8, Trellis linear/KV, MoE, and supporting operators across NVIDIA SM8x/SM12x and
+AMD RDNA4):
 
 ```shell
-uv run python benchmarks/tune_piper_attention.py --case attention-video-low \
-  --block-m 64 128 --num-stages 2 3 --phase operator_end_to_end \
-  --json artifacts/attention-tuning.json
+# Inspect search spaces on CPU without touching an accelerator.
+uv run python -m scripts.autotune piper_attention --describe
+
+# Run a coarse/fine tournament on the active GPU and inspect candidate wins.
+uv run python -m scripts.autotune piper_attention --json artifacts/piper-attention-tuning.json
 ```
 
-ConvRot INT8 and Trellis linear/KV offline tuning lives in the Model C autotuner under
-`scripts/autotune/` (for example, `uv run python -m scripts.autotune convrot_int8_linear`).
-
-Saved tuning records store `case_id` and `catalog_version` at the top level, with
-workload dimensions in `shape`; custom experiments record null catalog metadata.
-Candidate limits and quality gates keep searches explicit; unexpected failures
-propagate. Nothing modifies production policy or enables runtime autotuning.
-Attention schedule searches currently target NVIDIA. Device-event `--phase
-prepared_execution` timings should not be compared directly with the suite's
-synchronized wall time. Use nearby shapes when judging a policy change; see
+Candidate legality, spill checks, and numerical parity gates keep searches explicit;
+unexpected failures propagate. Passing `--write` updates the target architecture's
+declarative `tuning.json` table in place after full invariant validation; default runs
+never modify production policy or enable runtime autotuning. Use nearby shapes when
+judging a policy change; see
 [performance tuning](../docs/dev/accelerators.md#performance-tuning).
 
 The [ROCm workflow](../.github/workflows/rocm.yml) runs the same small cases and
