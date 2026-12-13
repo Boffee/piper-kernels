@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
+from piper_kernels._input_activations import InputActivation
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._moe import dispatch as moe_dispatch
 from piper_kernels.ops._moe._tuning import (
@@ -17,6 +18,7 @@ from piper_kernels.ops._moe._tuning import (
 from piper_kernels.ops._moe.contracts import MoEBackend, MoEOperands, MoEWeightOperands
 from piper_kernels.ops._moe.kernels import (
     int8_moe_activate_quant_kernel,
+    int8_moe_grouped_gemm_kernel,
     moe_m1_weighted_reduce_kernel,
 )
 from piper_kernels.weights.trellis import TrellisLayout
@@ -43,7 +45,7 @@ class MoEWorkloadSpec:
     block_size: int = 256
     group_size: int = 256
     active_slots_hint: int = 0
-    activation: str = "swiglu"
+    activation_fn: InputActivation = "swiglu"
     dtype: torch.dtype = torch.bfloat16
 
 
@@ -100,6 +102,29 @@ EPILOGUE_SPILL_SPECS: tuple[MoEWorkloadSpec, ...] = (
         weight_kind="convrot_int8",
     ),
 )
+
+
+def int8_prefill_workloads(avg_m: int) -> tuple[MoEWorkloadSpec, ...]:
+    """Return synthetic ConvRot INT8 grouped MoE prefill workloads for ``avg_m``."""
+    rows = avg_m * 4
+    return (
+        MoEWorkloadSpec(
+            rows=rows,
+            num_slots=8,
+            hidden_size=2048,
+            intermediate_size=1024,
+            top_k=2,
+            weight_kind="convrot_int8",
+        ),
+        MoEWorkloadSpec(
+            rows=rows,
+            num_slots=8,
+            hidden_size=4096,
+            intermediate_size=2048,
+            top_k=2,
+            weight_kind="convrot_int8",
+        ),
+    )
 
 
 def _make_routing(
@@ -180,7 +205,7 @@ def make_moe_fixture(
         dtype=spec.dtype,
         gen=gen,
     )
-    gate_up_out = spec.intermediate_size * (2 if spec.activation in ("swiglu", "geglu") else 1)
+    gate_up_out = spec.intermediate_size * (2 if spec.activation_fn == "swiglu" else 1)
 
     if spec.weight_kind == "convrot_int8":
         gu_q = torch.randint(
@@ -219,7 +244,7 @@ def make_moe_fixture(
             down_qdata=dn_q,
             down_scale=dn_s,
             group_size=spec.group_size,
-            activation_fn=spec.activation,
+            activation_fn=spec.activation_fn,
         )
     elif spec.weight_kind == "convrot_trellis":
         gu_q, gu_bs, gu_s, gu_ro, gu_so = _make_trellis_projection_tensors(
@@ -244,7 +269,7 @@ def make_moe_fixture(
             down_qdata=dn_q,
             down_scale=dn_s,
             group_size=spec.group_size,
-            activation_fn=spec.activation,
+            activation_fn=spec.activation_fn,
             gate_up_block_scales=gu_bs,
             down_block_scales=dn_bs,
             gate_up_row_offsets=gu_ro,
@@ -286,6 +311,73 @@ def build_int8_prefill_rules(
     """Losslessly compress winning ``avg_m`` INT8 prefill configs into ordered rules."""
     rows = compress_rules(report.results, exact_key=lambda _s: 0, range_key=lambda s: s)
     return tuple(Int8PrefillRule(max_avg_m=bound, cfg=cfg) for _, bound, cfg in rows)
+
+
+def build_int8_prefill_harness(
+    dev: torch.device,
+    *,
+    make_be: Callable[[Int8PrefillConfig], MoEBackend],
+    spill_avg_m: int,
+    seed_spill: int,
+    include_amd_sgpr: bool = False,
+) -> StageHarness[int, Int8PrefillConfig]:
+    """Build the shared ``moe.int8_prefill`` harness probing ``int8_moe_grouped_gemm_kernel``."""
+    spill_fix = make_moe_fixture(dev, int8_prefill_workloads(spill_avg_m)[0], seed=seed_spill)
+
+    def spills(_avg_m: int, cfg: Int8PrefillConfig) -> int:
+        be = make_be(cfg)
+        return triton_spills(
+            int8_moe_grouped_gemm_kernel,
+            [lambda: moe_dispatch.run_moe_ffn(spill_fix.operands, backend=be)],
+            include_amd_sgpr=include_amd_sgpr,
+        )
+
+    def runners(avg_m: int) -> list[Callable[[Int8PrefillConfig], torch.Tensor]]:
+        return [
+            make_moe_runner(make_be, make_moe_fixture(dev, spec, seed=100 + avg_m + idx))
+            for idx, spec in enumerate(int8_prefill_workloads(avg_m))
+        ]
+
+    return StageHarness(runners=runners, spills=spills)
+
+
+def build_trellis_gluon_harness[CfgT](
+    dev: torch.device,
+    *,
+    kernel: object,
+    make_be: Callable[[tuple[bool, int], CfgT], MoEBackend],
+    workloads_for_shape: Callable[[tuple[bool, int]], tuple[MoEWorkloadSpec, ...]],
+    spill_avg_m: int,
+    seed_spill: int,
+    include_amd_sgpr: bool = False,
+) -> StageHarness[tuple[bool, int], CfgT]:
+    """Build the shared ``moe.trellis_gluon`` harness across ``(flag, avg_m)`` shapes."""
+    spill_fixtures = {
+        flag: make_moe_fixture(
+            dev, workloads_for_shape((flag, spill_avg_m))[0], seed=seed_spill + int(flag)
+        )
+        for flag in (True, False)
+    }
+
+    def spills(shape: tuple[bool, int], cfg: CfgT) -> int:
+        be = make_be(shape, cfg)
+        fix = spill_fixtures[shape[0]]
+        return triton_spills(
+            kernel,
+            [lambda: moe_dispatch.run_moe_ffn(fix.operands, backend=be)],
+            include_amd_sgpr=include_amd_sgpr,
+        )
+
+    def runners(shape: tuple[bool, int]) -> list[Callable[[CfgT], torch.Tensor]]:
+        return [
+            make_moe_runner(
+                lambda cfg, s=shape: make_be(s, cfg),
+                make_moe_fixture(dev, spec, seed=400 + int(shape[0]) * 100 + shape[1] + idx),
+            )
+            for idx, spec in enumerate(workloads_for_shape(shape))
+        ]
+
+    return StageHarness(runners=runners, spills=spills)
 
 
 def build_moe_stage_harness[CfgT](
@@ -360,8 +452,11 @@ __all__ = [
     "MoEFixture",
     "MoEWorkloadSpec",
     "build_epilogue_harness",
+    "build_int8_prefill_harness",
     "build_int8_prefill_rules",
     "build_moe_stage_harness",
+    "build_trellis_gluon_harness",
+    "int8_prefill_workloads",
     "make_moe_fixture",
     "make_moe_runner",
 ]

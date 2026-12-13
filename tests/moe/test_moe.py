@@ -7,6 +7,7 @@ import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any, Literal
 
 import pytest
@@ -11774,9 +11775,24 @@ def test_nvidia_m1_fused_up_swiglu_schedule_policy() -> None:
                     assert plan.decode_plan is not None
                     expect_fused = (rows == 1) and (act_fn == "swiglu")
                     assert plan.decode_plan.use_fused_up_swiglu is expect_fused
-                    nv_up: Any = plan.decode_plan.up_spec
-                    assert hasattr(nv_up, "fused_up_maxnreg")
+                    nv_up = nv_be.select_trellis_w8a8_gemv_launch(
+                        target,
+                        batched=(rows > 1),
+                        num_pairs=rows * 8,
+                        expected_slots=16,
+                        out_features=512 if act_fn == "swiglu" else 256,
+                        in_features=512,
+                        block_size=bs,
+                        rows=rows,
+                        is_down=False,
+                    )
+                    assert nv_up is not None
                     assert nv_up.fused_up_maxnreg == (64 if (rows == 1 and arch >= 120) else None)
+                    if expect_fused:
+                        assert isinstance(plan.decode_plan.launch_fused_up, partial)
+                        assert plan.decode_plan.launch_fused_up.keywords["spec"].maxnreg == (
+                            64 if arch >= 120 else None
+                        )
 
 
 @pytest.mark.parametrize("arch", [80, 89, 120])
@@ -13038,8 +13054,11 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
             assert dp.batched is True
             assert dp.use_fused_up_swiglu is False
             assert dp.use_fused_down is False
-            up_spec: Any = dp.up_spec
-            dn_spec: Any = dp.down_spec
+            assert dp.bucket_block_m == exp_bm
+            assert isinstance(dp.launch_up, partial)
+            assert isinstance(dp.launch_down, partial)
+            up_spec: Any = dp.launch_up.keywords["spec"]
+            dn_spec: Any = dp.launch_down.keywords["spec"]
             assert up_spec.block_m == exp_bm
             assert dn_spec.block_m == exp_bm
             assert up_spec.kind == exp_up_kind

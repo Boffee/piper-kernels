@@ -8,6 +8,7 @@ from functools import cache
 
 import torch
 
+from piper_kernels._input_activations import InputActivation
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._moe import dispatch as moe_dispatch
 from piper_kernels.ops._moe._amd import backend as amd_backend
@@ -40,8 +41,10 @@ from ._harness import (
     EPILOGUE_SPACE,
     MoEWorkloadSpec,
     build_epilogue_harness,
+    build_int8_prefill_harness,
     build_int8_prefill_rules,
     build_moe_stage_harness,
+    build_trellis_gluon_harness,
     make_moe_fixture,
     make_moe_runner,
 )
@@ -50,47 +53,16 @@ _RDNA4_LDS_CAP_BYTES = 65_536
 
 _AMD_INT8_PREFILL_SHAPES: tuple[int, ...] = (16, 48, 128)
 
-_AMD_INT8_GEMV_WORKLOADS: tuple[MoEWorkloadSpec, ...] = (
+_AMD_INT8_GEMV_WORKLOADS: tuple[MoEWorkloadSpec, ...] = tuple(
     MoEWorkloadSpec(
-        rows=1,
-        num_slots=16,
+        rows=rows,
+        num_slots=slots,
         hidden_size=2048,
         intermediate_size=1024,
-        top_k=2,
+        top_k=top_k,
         weight_kind="convrot_int8",
-    ),
-    MoEWorkloadSpec(
-        rows=2,
-        num_slots=16,
-        hidden_size=2048,
-        intermediate_size=1024,
-        top_k=2,
-        weight_kind="convrot_int8",
-    ),
-    MoEWorkloadSpec(
-        rows=2,
-        num_slots=16,
-        hidden_size=2048,
-        intermediate_size=1024,
-        top_k=4,
-        weight_kind="convrot_int8",
-    ),
-    MoEWorkloadSpec(
-        rows=4,
-        num_slots=8,
-        hidden_size=2048,
-        intermediate_size=1024,
-        top_k=2,
-        weight_kind="convrot_int8",
-    ),
-    MoEWorkloadSpec(
-        rows=8,
-        num_slots=8,
-        hidden_size=2048,
-        intermediate_size=1024,
-        top_k=2,
-        weight_kind="convrot_int8",
-    ),
+    )
+    for rows, slots, top_k in ((1, 16, 2), (2, 16, 2), (2, 16, 4), (4, 8, 2), (8, 8, 2))
 )
 
 type _AmdTrellisGemvShape = tuple[bool, int, int]
@@ -111,79 +83,26 @@ _AMD_TRELLIS_GLUON_SHAPES: tuple[_AmdTrellisGluonShape, ...] = tuple(
     (div128, avg_m) for div128 in (True, False) for avg_m in (0, 24, 192, 256)
 )
 
-_AMD_COOP_DECODE_WORKLOADS: tuple[MoEWorkloadSpec, ...] = (
+_AMD_COOP_DECODE_WORKLOADS: tuple[MoEWorkloadSpec, ...] = tuple(
     MoEWorkloadSpec(
-        rows=1,
-        num_slots=8,
+        rows=rows,
+        num_slots=slots,
         hidden_size=2048,
-        intermediate_size=512,
-        top_k=2,
+        intermediate_size=inter,
+        top_k=top_k,
         weight_kind="convrot_trellis",
         block_size=256,
-    ),
-    MoEWorkloadSpec(
-        rows=1,
-        num_slots=8,
-        hidden_size=2048,
-        intermediate_size=512,
-        top_k=4,
-        weight_kind="convrot_trellis",
-        block_size=256,
-    ),
-    MoEWorkloadSpec(
-        rows=1,
-        num_slots=8,
-        hidden_size=2048,
-        intermediate_size=768,
-        top_k=4,
-        weight_kind="convrot_trellis",
-        block_size=256,
-    ),
-    MoEWorkloadSpec(
-        rows=1,
-        num_slots=8,
-        hidden_size=2048,
-        intermediate_size=1024,
-        top_k=4,
-        weight_kind="convrot_trellis",
-        block_size=256,
-    ),
-    MoEWorkloadSpec(
-        rows=1,
-        num_slots=8,
-        hidden_size=2048,
-        intermediate_size=768,
-        top_k=8,
-        weight_kind="convrot_trellis",
-        block_size=256,
-    ),
-    MoEWorkloadSpec(
-        rows=1,
-        num_slots=8,
-        hidden_size=2048,
-        intermediate_size=1024,
-        top_k=8,
-        weight_kind="convrot_trellis",
-        block_size=256,
-    ),
-    MoEWorkloadSpec(
-        rows=8,
-        num_slots=2,
-        hidden_size=2048,
-        intermediate_size=1024,
-        top_k=2,
-        weight_kind="convrot_trellis",
-        block_size=256,
-    ),
-    MoEWorkloadSpec(
-        rows=12,
-        num_slots=2,
-        hidden_size=2048,
-        intermediate_size=1024,
-        top_k=2,
-        weight_kind="convrot_trellis",
-        block_size=256,
-    ),
+    )
+    for rows, slots, inter, top_k in (
+        (1, 8, 256, 2),
+        (1, 8, 256, 4),
+        (1, 8, 256, 8),
+        (1, 8, 512, 8),
+        (1, 8, 768, 8),
+        (1, 8, 1024, 8),
+        (8, 2, 1024, 2),
+        (12, 2, 1024, 2),
+    )
 )
 
 _AMD_ACCUM_SEED_WORKLOADS: tuple[MoEWorkloadSpec, ...] = (
@@ -198,65 +117,32 @@ _AMD_ACCUM_SEED_WORKLOADS: tuple[MoEWorkloadSpec, ...] = (
 )
 
 
+def _require_amd_prod(target: AcceleratorTarget) -> amd_tuning.AmdArchTuning:
+    prod = amd_tuning.resolve_arch_tuning(target)
+    if prod is None:
+        raise ValueError(f"Unsupported AMD target {target}")
+    return prod
+
+
 # ---------------------------------------------------------------------------
 # AMD INT8 grouped prefill (writable -> int8_prefill.rules)
 # ---------------------------------------------------------------------------
 
 
-def _amd_int8_prefill_workloads(avg_m: int) -> tuple[MoEWorkloadSpec, ...]:
-    rows = avg_m * 4
-    return (
-        MoEWorkloadSpec(
-            rows=rows,
-            num_slots=8,
-            hidden_size=2048,
-            intermediate_size=1024,
-            top_k=2,
-            weight_kind="convrot_int8",
-        ),
-        MoEWorkloadSpec(
-            rows=rows,
-            num_slots=8,
-            hidden_size=4096,
-            intermediate_size=2048,
-            top_k=2,
-            weight_kind="convrot_int8",
-        ),
-    )
-
-
 def _prepare_amd_int8_prefill(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[int, Int8PrefillConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-
-    @cache
-    def make_be(cfg: Int8PrefillConfig) -> amd_backend.AmdMoEBackend:
-        return amd_backend.make_backend(
+    prod = _require_amd_prod(target)
+    make_be = cache(
+        lambda cfg: amd_backend.make_backend(
             replace(
                 prod, int8_prefill=replace(prod.int8_prefill, rules=(Int8PrefillRule(cfg=cfg),))
             )
         )
-
-    spill_fix = make_moe_fixture(dev, _amd_int8_prefill_workloads(48)[0], seed=801)
-
-    def spills(_avg_m: int, cfg: Int8PrefillConfig) -> int:
-        be = make_be(cfg)
-        return triton_spills(
-            int8_moe_grouped_gemm_kernel,
-            [lambda: moe_dispatch.run_moe_ffn(spill_fix.operands, backend=be)],
-            include_amd_sgpr=True,
-        )
-
-    def runners(avg_m: int) -> list[Callable[[Int8PrefillConfig], torch.Tensor]]:
-        return [
-            make_moe_runner(make_be, make_moe_fixture(dev, spec, seed=100 + avg_m + idx))
-            for idx, spec in enumerate(_amd_int8_prefill_workloads(avg_m))
-        ]
-
-    return StageHarness(runners=runners, spills=spills)
+    )
+    return build_int8_prefill_harness(
+        dev, make_be=make_be, spill_avg_m=48, seed_spill=801, include_amd_sgpr=True
+    )
 
 
 INT8_PREFILL = register_stage(
@@ -311,9 +197,7 @@ INT8_PREFILL = register_stage(
 def _prepare_amd_int8_gemv(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[str, amd_tuning.AmdInt8GemvConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
+    prod = _require_amd_prod(target)
     make_be = cache(lambda cfg: amd_backend.make_backend(replace(prod, int8_gemv=cfg)))
     return build_moe_stage_harness(
         dev,
@@ -420,27 +304,32 @@ def build_amd_trellis_gemv_rules(
 
 def _amd_trellis_gemv_workloads(shape: _AmdTrellisGemvShape) -> tuple[MoEWorkloadSpec, ...]:
     batched, bs, bpr = shape
-    rows = 4 if batched else 1
     width = bs * bpr
-    return (
+    inter = max(bs, width // 2) if (width // 2) % bs == 0 else width
+    group_size = 256 if (width % 256 == 0 and inter % 256 == 0) else 64
+    # Unbatched 1w decode: gelu_tanh routes up_proj to trellis_moe_int8_dot4_gemv_kernel
+    # while swiglu routes down_proj to trellis_moe_int8_dot4_down_fused_kernel (both use unroll_k).
+    acts: tuple[InputActivation, ...] = ("swiglu",) if batched else ("gelu_tanh", "swiglu")
+    return tuple(
         MoEWorkloadSpec(
-            rows=rows,
+            rows=4 if batched else 1,
             num_slots=8,
             hidden_size=width,
-            intermediate_size=max(bs, width // 2) if (width // 2) % bs == 0 else width,
+            intermediate_size=inter,
             top_k=2,
             weight_kind="convrot_trellis",
             block_size=bs,
-        ),
+            group_size=group_size,
+            activation_fn=act,
+        )
+        for act in acts
     )
 
 
 def _prepare_amd_trellis_gemv(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[_AmdTrellisGemvShape, amd_tuning.AmdTrellisGemvConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
+    prod = _require_amd_prod(target)
 
     @cache
     def make_be(
@@ -455,25 +344,39 @@ def _prepare_amd_trellis_gemv(
         )
 
     spill_fixtures = {
-        shape: make_moe_fixture(
-            dev,
-            _amd_trellis_gemv_workloads(shape)[0],
-            seed=820 + idx,
+        shape: tuple(
+            make_moe_fixture(dev, spec, seed=820 + idx * 17 + si)
+            for si, spec in enumerate(_amd_trellis_gemv_workloads(shape))
         )
         for idx, shape in enumerate(_AMD_TRELLIS_GEMV_SHAPES)
     }
-    kernel_by_kind = {
-        "1w": amd_kernels.trellis_moe_int8_dot4_gemv_kernel,
-        "batched_short": amd_kernels.trellis_moe_int8_batched_kernel,
-        "batched_lds": amd_kernels.trellis_moe_int8_batched_kernel,
-        "batched_general": amd_kernels.trellis_moe_int8_batched_kernel,
-    }
 
     def spills(shape: _AmdTrellisGemvShape, cfg: amd_tuning.AmdTrellisGemvConfig) -> int:
+        batched = shape[0]
         be = make_be(shape, cfg)
-        fix = spill_fixtures[shape]
+        fixes = spill_fixtures[shape]
+        if not batched:
+            gelu_fix, swiglu_fix = fixes
+            return max(
+                triton_spills(
+                    amd_kernels.trellis_moe_int8_dot4_gemv_kernel,
+                    [lambda: moe_dispatch.run_moe_ffn(gelu_fix.operands, backend=be)],
+                    include_amd_sgpr=True,
+                ),
+                triton_spills(
+                    amd_kernels.trellis_moe_int8_dot4_down_fused_kernel,
+                    [lambda: moe_dispatch.run_moe_ffn(swiglu_fix.operands, backend=be)],
+                    include_amd_sgpr=True,
+                ),
+            )
+        fix = fixes[0]
+        kernel = (
+            amd_kernels.trellis_moe_int8_dot4_gemv_kernel
+            if cfg.kind == "1w"
+            else amd_kernels.trellis_moe_int8_batched_kernel
+        )
         return triton_spills(
-            kernel_by_kind[cfg.kind],
+            kernel,
             [lambda: moe_dispatch.run_moe_ffn(fix.operands, backend=be)],
             include_amd_sgpr=True,
         )
@@ -630,17 +533,15 @@ def _amd_trellis_gluon_prod(
 
 def _amd_trellis_gluon_workloads(shape: _AmdTrellisGluonShape) -> tuple[MoEWorkloadSpec, ...]:
     div128, avg_m = shape
-    bs = 256 if div128 else 64
-    rows = max(16, avg_m) * 2
     return (
         MoEWorkloadSpec(
-            rows=rows,
+            rows=max(16, avg_m) * 2,
             num_slots=4,
             hidden_size=2048,
             intermediate_size=1024,
             top_k=2,
             weight_kind="convrot_trellis",
-            block_size=bs,
+            block_size=256 if div128 else 64,
         ),
     )
 
@@ -648,9 +549,7 @@ def _amd_trellis_gluon_workloads(shape: _AmdTrellisGluonShape) -> tuple[MoEWorkl
 def _prepare_amd_trellis_gluon(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[_AmdTrellisGluonShape, amd_tuning.AmdTrellisGluonConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
+    prod = _require_amd_prod(target)
 
     @cache
     def make_be(
@@ -670,34 +569,15 @@ def _prepare_amd_trellis_gluon(
             )
         )
 
-    spill_fixtures = {
-        div128: make_moe_fixture(
-            dev, _amd_trellis_gluon_workloads((div128, 24))[0], seed=860 + int(div128)
-        )
-        for div128 in (True, False)
-    }
-
-    def spills(shape: _AmdTrellisGluonShape, cfg: amd_tuning.AmdTrellisGluonConfig) -> int:
-        be = make_be(shape, cfg)
-        fix = spill_fixtures[shape[0]]
-        return triton_spills(
-            amd_kernels.amd_trellis_moe_gluon_w8a8_kernel,
-            [lambda: moe_dispatch.run_moe_ffn(fix.operands, backend=be)],
-            include_amd_sgpr=True,
-        )
-
-    def runners(
-        shape: _AmdTrellisGluonShape,
-    ) -> list[Callable[[amd_tuning.AmdTrellisGluonConfig], torch.Tensor]]:
-        return [
-            make_moe_runner(
-                lambda cfg, s=shape: make_be(s, cfg),
-                make_moe_fixture(dev, spec, seed=400 + int(shape[0]) * 100 + shape[1] + idx),
-            )
-            for idx, spec in enumerate(_amd_trellis_gluon_workloads(shape))
-        ]
-
-    return StageHarness(runners=runners, spills=spills)
+    return build_trellis_gluon_harness(
+        dev,
+        kernel=amd_kernels.amd_trellis_moe_gluon_w8a8_kernel,
+        make_be=make_be,
+        workloads_for_shape=_amd_trellis_gluon_workloads,
+        spill_avg_m=24,
+        seed_spill=860,
+        include_amd_sgpr=True,
+    )
 
 
 TRELLIS_GLUON = register_stage(
@@ -787,9 +667,7 @@ TRELLIS_GLUON = register_stage(
 def _prepare_amd_epilogue(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[str, EpilogueConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
+    prod = _require_amd_prod(target)
     make_be = cache(lambda cfg: amd_backend.make_backend(replace(prod, epilogue=cfg)))
     return build_epilogue_harness(dev, target, make_be=make_be, include_amd_sgpr=True)
 
@@ -824,10 +702,9 @@ EPILOGUE = register_stage(
 def _prepare_amd_coop_decode(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[str, amd_tuning.AmdCoopDecodeConfig]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
+    prod = _require_amd_prod(target)
     make_be = cache(lambda cfg: amd_backend.make_backend(replace(prod, coop_decode=cfg)))
+    # Workload [2] (inter=256 -> bpr=1, top_k=8) satisfies every candidate's coop gate.
     return build_moe_stage_harness(
         dev,
         target,
@@ -863,7 +740,7 @@ COOP_DECODE = register_stage(
                     "max_avg_m": (4, 8, 16),
                     "coop_grid_pad_ctas": (1, 4, 8),
                     "fused_down_coop_min_top_k": (2, 4, 8),
-                    "fused_down_coop_max_bpr": (2, 3, 4),
+                    "fused_down_coop_max_bpr": (1, 2, 3),
                 },
             ),
         ),
@@ -878,17 +755,17 @@ COOP_DECODE = register_stage(
 
 
 # ---------------------------------------------------------------------------
-# AMD GFX1201 INT8 accumulator seed (writable -> use_accumulator_seed)
+# AMD gfx1200/gfx1201 INT8 accumulator seed (writable -> use_int8_accumulator_seed)
 # ---------------------------------------------------------------------------
 
 
 def _prepare_amd_accum_seed(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[str, bool]:
-    prod = amd_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    make_be = cache(lambda on: amd_backend.make_backend(replace(prod, use_accumulator_seed=on)))
+    prod = _require_amd_prod(target)
+    make_be = cache(
+        lambda on: amd_backend.make_backend(replace(prod, use_int8_accumulator_seed=on))
+    )
     return build_moe_stage_harness(
         dev,
         target,
@@ -900,20 +777,26 @@ def _prepare_amd_accum_seed(
     )
 
 
-USE_ACCUMULATOR_SEED = register_stage(
+USE_INT8_ACCUMULATOR_SEED = register_stage(
     StageDefinition[str, bool](
-        stage_id="moe.use_accumulator_seed",
+        stage_id="moe.use_int8_accumulator_seed",
         backends=("hip",),
-        description="Tune AMD RDNA4 INT8 grouped GEMM accumulator carry seed workaround.",
+        description=(
+            "Tune AMD gfx1200/gfx1201 INT8 zero-crossing accumulator seed for sustained "
+            "matrix clocks on wide K."
+        ),
         tuning=amd_tuning,
-        patch_field="use_accumulator_seed",
-        shapes=("use_accumulator_seed",),
+        patch_field="use_int8_accumulator_seed",
+        shapes=("use_int8_accumulator_seed",),
         space=(
-            FixedCandidate(False, reason="zero accumulator seed (no RDNA4 carry workaround)"),
-            FixedCandidate(True, reason="GFX1201 INT8 accumulator seed on K>=4096 grouped prefill"),
+            FixedCandidate(False, reason="zero accumulator seed (default)"),
+            FixedCandidate(
+                True,
+                reason="gfx1200/gfx1201 INT8 zero-crossing accumulator seed on wide K",
+            ),
         ),
         spill_key=lambda _s, on: on,
-        prod_cfg=lambda arch, _s: arch.use_accumulator_seed,
+        prod_cfg=lambda arch, _s: arch.use_int8_accumulator_seed,
         build_patch=lambda rep: rep.results[0].winner,
         candidate_patch=lambda _s, on: on,
         prepare=_prepare_amd_accum_seed,
@@ -929,7 +812,7 @@ __all__ = [
     "INT8_PREFILL",
     "TRELLIS_GEMV",
     "TRELLIS_GLUON",
-    "USE_ACCUMULATOR_SEED",
+    "USE_INT8_ACCUMULATOR_SEED",
     "build_amd_trellis_gemv_rules",
     "build_amd_trellis_gluon_rules",
 ]

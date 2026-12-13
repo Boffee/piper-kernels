@@ -649,6 +649,7 @@ def trellis_moe_int8_dot4_down_fused_coop_kernel(
     per CTA in 1 barrier). Runtime remainder tails handle ``top_k % 4 == 1`` (1 row/warp) and
     ``top_k % 4 == 2`` (2 experts at 2 rows/warp) without multiplying compiled variants.
     """
+    gl.static_assert((bpr == 1) | (bpr == 2) | (bpr == 3))
     n0 = gl.program_id(0) * 4
     if n0 >= out_features:
         return

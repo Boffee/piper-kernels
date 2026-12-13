@@ -11,7 +11,7 @@ import torch
 import triton
 from triton.backends.compiler import GPUTarget
 
-from piper_kernels._input_activations import LOGICAL_DTYPE_KINDS
+from piper_kernels._input_activations import LOGICAL_DTYPE_KINDS, ActivationSpec
 from piper_kernels._triton._amd.grid import dodge_rdna4_wave_cliff
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.compiler import (
@@ -47,9 +47,7 @@ from .kernels import (
     trellis_moe_int8_dot4_up_swiglu_kernel,
 )
 
-_MODE_SHORT = 0
-_MODE_LDS = 1
-_MODE_GENERAL = 2
+_MODE_SHORT, _MODE_LDS, _MODE_GENERAL = 0, 1, 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,317 +96,282 @@ class AmdTrellisGluonLaunch:
 
 
 def resolve_trellis_batched_grid_n(
-    out_features: int,
-    block_n: int,
-    grid_tiles: int,
-    num_warps: int,
-    *,
-    pad_ctas: int = 4,
+    out_features: int, block_n: int, grid_tiles: int, num_warps: int, *, pad_ctas: int = 4
 ) -> int:
     """Resolve batched multi-warp ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
-    raw = cdiv(out_features, block_n)
     tile_waves = max(1, grid_tiles) * num_warps
-    cand = dodge_rdna4_wave_cliff(raw, tile_waves, pad_ctas=max(1, cdiv(16, tile_waves)))
+    cand = dodge_rdna4_wave_cliff(
+        cdiv(out_features, block_n), tile_waves, pad_ctas=max(1, cdiv(16, tile_waves))
+    )
     return dodge_rdna4_wave_cliff(cand, num_warps, pad_ctas=pad_ctas)
 
 
-def resolve_trellis_up_swiglu_grid_n(
-    inter_size: int,
-    num_pairs: int,
-    *,
-    pad_ctas: int = 4,
-) -> int:
+def resolve_trellis_up_swiglu_grid_n(inter_size: int, num_pairs: int, *, pad_ctas: int = 4) -> int:
     """Resolve 4-warp fused ``up_proj`` ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
-    raw = cdiv(inter_size, FUSED_UP_SWIGLU_WARPS)
     pair_waves = max(1, num_pairs) * FUSED_UP_SWIGLU_WARPS
-    cand = dodge_rdna4_wave_cliff(raw, pair_waves, pad_ctas=max(1, cdiv(16, pair_waves)))
+    cand = dodge_rdna4_wave_cliff(
+        cdiv(inter_size, FUSED_UP_SWIGLU_WARPS), pair_waves, pad_ctas=max(1, cdiv(16, pair_waves))
+    )
     return dodge_rdna4_wave_cliff(cand, FUSED_UP_SWIGLU_WARPS, pad_ctas=pad_ctas)
 
 
-def resolve_trellis_down_fused_coop_grid_n(
-    out_features: int,
-    *,
-    pad_ctas: int = 4,
-) -> int:
+def resolve_trellis_down_fused_coop_grid_n(out_features: int, *, pad_ctas: int = 4) -> int:
     """Resolve cooperative 4-warp x 4-row ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
-    raw = cdiv(out_features, FUSED_DOWN_COOP_ROWS_PER_CTA)
-    return dodge_rdna4_wave_cliff(raw, FUSED_DOWN_COOP_WARPS_K, pad_ctas=pad_ctas)
+    return dodge_rdna4_wave_cliff(
+        cdiv(out_features, FUSED_DOWN_COOP_ROWS_PER_CTA),
+        FUSED_DOWN_COOP_WARPS_K,
+        pad_ctas=pad_ctas,
+    )
 
 
-def _resolve_mode_and_warps(
-    spec: AmdTrellisGemvLaunch, blocks_per_row: int, is_splitk: bool
-) -> tuple[int, int, int, int]:
+def _batched_opts(
+    spec: AmdTrellisGemvLaunch, bs: int, bpr: int, is_splitk: bool
+) -> tuple[dict[str, object], dict[str, object], int, int, int]:
     if spec.kind == "batched_short" and not is_splitk:
-        return (
+        mode, bpr_c, nw, bn = (
             _MODE_SHORT,
-            blocks_per_row,
+            bpr,
             BATCHED_SHORT_WARPS,
             BATCHED_SHORT_WARPS * BATCHED_SHORT_ROWS_PER_WARP,
         )
-    if spec.kind == "batched_lds" and not is_splitk:
-        return _MODE_LDS, blocks_per_row, spec.num_warps, spec.block_n
-    return _MODE_GENERAL, 0, 4, 4
+    elif spec.kind == "batched_lds" and not is_splitk:
+        mode, bpr_c, nw, bn = _MODE_LDS, bpr, spec.num_warps, spec.block_n
+    else:
+        mode, bpr_c, nw, bn = _MODE_GENERAL, 0, 4, 4
+    const: dict[str, object] = {
+        "mode": mode,
+        "block_size": bs,
+        "bpr": bpr_c,
+        "block_m": spec.block_m,
+        "nw": nw,
+        "per_expert_input": spec.is_down,
+        "write_raw_int32": spec.is_down or is_splitk,
+        "is_splitk": is_splitk,
+    }
+    return const, {"num_warps": nw, **lds_only_fence_options(True)}, mode, nw, bn
+
+
+def _gemv_1w_const(
+    spec: AmdTrellisGemvLaunch, bs: int, slot_map: bool, is_splitk: bool
+) -> dict[str, object]:
+    return {
+        "block_size": bs,
+        "block_m": spec.block_m,
+        "batched": spec.batched,
+        "has_slot_map": False if spec.batched else slot_map,
+        "per_expert_input": spec.is_down,
+        "is_splitk": spec.is_down or is_splitk,
+        "unroll_k": spec.unroll_k,
+    }
+
+
+def _up_swiglu_opts(
+    bpr: int, slot_map: bool, act: ActivationSpec, dtype: torch.dtype
+) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {
+            "bpr": bpr,
+            "has_slot_map": slot_map,
+            "up_first": act.up_first,
+            "is_clamped": act.is_clamped,
+            "has_affine": act.has_affine,
+            "logical_dtype_kind": LOGICAL_DTYPE_KINDS[dtype],
+        },
+        {"num_warps": FUSED_UP_SWIGLU_WARPS, **lds_only_fence_options(True)},
+    )
+
+
+def _down_fused_opts(
+    spec: AmdTrellisDownFusedLaunch,
+    use_coop: bool,
+    bs: int,
+    bpr: int,
+    slot_map: bool,
+    acc: bool,
+) -> tuple[dict[str, object], dict[str, object]]:
+    if use_coop:
+        return (
+            {"has_slot_map": slot_map, "accumulate": acc, "bpr": bpr},
+            {"num_warps": FUSED_DOWN_COOP_WARPS_K, **lds_only_fence_options(True)},
+        )
+    return (
+        {
+            "block_size": bs,
+            "has_slot_map": slot_map,
+            "accumulate": acc,
+            "unroll_k": spec.unroll_k,
+            "fast_bpr2": bpr == 2,
+        },
+        {"num_warps": spec.num_warps},
+    )
+
+
+def _gluon_opts(
+    spec: AmdTrellisGluonLaunch, seed: int, gather_free: bool
+) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {
+            "block_m": spec.block_m,
+            "block_n": spec.block_n,
+            "block_k": spec.block_k,
+            "warps_m": spec.warps_m,
+            "num_warps_cfg": spec.num_warps,
+            "block_size": spec.block_size,
+            "accumulator_seed": seed,
+            "gather_free": gather_free,
+            "num_stages": spec.num_stages,
+        },
+        {"num_warps": spec.num_warps, **gluon_w8a8_compiler_options()},
+    )
 
 
 def _can_launch_batched_fast(
-    spec: AmdTrellisGemvLaunch,
-    qdata: torch.Tensor,
-    block_size: int,
-    grid_tiles: int,
+    spec: AmdTrellisGemvLaunch, qdata: torch.Tensor, bs: int, grid_tiles: int
 ) -> bool:
     if spec.kind == "1w" or grid_tiles > MAX_GRID_Y or qdata.numel() < 4:
         return False
-    return not (block_size == 256 and (qdata.data_ptr() % 8 != 0 or qdata.numel() < 8))
+    return not (bs == 256 and (qdata.data_ptr() % 8 != 0 or qdata.numel() < 8))
 
 
 def _launch_trellis_batched(
-    operands: TrellisProjLaunchOperands,
-    *,
-    spec: AmdTrellisGemvLaunch,
+    operands: TrellisProjLaunchOperands, spec: AmdTrellisGemvLaunch
 ) -> None:
-    routing = operands.routing
-    assert routing.tile_slots is not None
-    assert routing.tile_pair_ids is not None
-    blocks_per_row = operands.block_scales.shape[2]
-    grid_tiles = routing.tile_slots.shape[0]
-    if operands.out_features <= 0 or grid_tiles <= 0 or blocks_per_row <= 0:
+    r = operands.routing
+    assert r.tile_slots is not None
+    assert r.tile_pair_ids is not None
+    bpr, grid_tiles = operands.block_scales.shape[2], r.tile_slots.shape[0]
+    if operands.out_features <= 0 or grid_tiles <= 0 or bpr <= 0:
         return
-
     is_splitk = operands.split_k > 1
-    mode, bpr_c, nw, block_n = _resolve_mode_and_warps(spec, blocks_per_row, is_splitk)
+    const, opts, mode, nw, bn = _batched_opts(spec, operands.block_size, bpr, is_splitk)
     x_q = operands.x_q
-    x_align = 8 if operands.block_size == 256 else 4
-    if not x_q.is_contiguous() or x_q.data_ptr() % x_align != 0:
+    if not x_q.is_contiguous() or x_q.data_ptr() % (8 if operands.block_size == 256 else 4) != 0:
         x_q = x_q.clone(memory_format=torch.contiguous_format)
-    block_scales = operands.block_scales
-    needs_bscale_contig = block_scales.stride(2) != 1 or block_scales.stride(1) != blocks_per_row
+    bscales = operands.block_scales
+    need_c = bscales.stride(2) != 1 or bscales.stride(1) != bpr
     if mode == _MODE_LDS:
-        needs_bscale_contig = (
-            needs_bscale_contig
-            or block_scales.stride(0) % 4 != 0
-            or block_scales.data_ptr() % 4 != 0
-        )
-    if needs_bscale_contig:
-        block_scales = block_scales.contiguous()
-
+        need_c = need_c or bscales.stride(0) % 4 != 0 or bscales.data_ptr() % 4 != 0
+    if need_c:
+        bscales = bscales.contiguous()
     grid_n = resolve_trellis_batched_grid_n(
-        operands.out_features, block_n, grid_tiles, nw, pad_ctas=spec.coop_grid_pad_ctas
+        operands.out_features, bn, grid_tiles, nw, pad_ctas=spec.coop_grid_pad_ctas
     )
     grid = (grid_n, grid_tiles, operands.split_k) if is_splitk else (grid_n, grid_tiles)
     with device_context(x_q.device):
         trellis_moe_int8_batched_kernel[grid](
-            x_q.view(torch.uint32),
-            operands.x_scale.reshape(-1),
-            operands.qdata,
-            block_scales,
-            operands.row_scale,
-            operands.row_offsets,
-            operands.slot_offsets,
-            routing.tile_slots,
-            routing.tile_pair_ids,
-            operands.output,
-            operands.out_features,
-            operands.qdata.numel(),
-            block_scales.stride(0),
-            operands.row_scale.stride(0),
-            operands.row_offsets.stride(0),
-            routing.top_k,
-            grid_tiles,
-            blocks_per_row,
-            routing.num_pairs,
-            operands.split_k,
-            mode=mode,
-            block_size=operands.block_size,
-            bpr=bpr_c,
-            block_m=spec.block_m,
-            nw=nw,
-            per_expert_input=operands.per_expert_input,
-            write_raw_int32=operands.write_raw_int32,
-            is_splitk=is_splitk,
-            num_warps=nw,
-            **lds_only_fence_options(True),
-        )
+            x_q.view(torch.uint32), operands.x_scale.reshape(-1), operands.qdata, bscales,
+            operands.row_scale, operands.row_offsets, operands.slot_offsets, r.tile_slots,
+            r.tile_pair_ids, operands.output, operands.out_features, operands.qdata.numel(),
+            bscales.stride(0), operands.row_scale.stride(0), operands.row_offsets.stride(0),
+            r.top_k, grid_tiles, bpr, r.num_pairs, operands.split_k, **const, **opts,
+        )  # fmt: skip
 
 
-def launch_trellis_proj(
-    operands: TrellisProjLaunchOperands,
-    *,
-    spec: AmdTrellisGemvLaunch,
-) -> None:
+def launch_trellis_proj(operands: TrellisProjLaunchOperands, *, spec: AmdTrellisGemvLaunch) -> None:
     """Launch the RDNA4 Gluon wave32 ``v_dot4_i32_i8`` W8A8 MoE GEMV kernel."""
-    routing = operands.routing
-    blocks_per_row = operands.block_scales.shape[2]
-
+    r = operands.routing
+    bpr = operands.block_scales.shape[2]
     if operands.batched:
-        assert routing.tile_slots is not None
-        assert routing.tile_pair_ids is not None
-        assert routing.tile_pair_ids.shape[1] == spec.block_m
+        assert r.tile_slots is not None
+        assert r.tile_pair_ids is not None
+        assert r.tile_pair_ids.shape[1] == spec.block_m
         if _can_launch_batched_fast(
-            spec, operands.qdata, operands.block_size, int(routing.tile_slots.shape[0])
+            spec, operands.qdata, operands.block_size, int(r.tile_slots.shape[0])
         ):
-            _launch_trellis_batched(operands, spec=spec)
+            _launch_trellis_batched(operands, spec)
             return
-        grid_tiles = routing.tile_slots.shape[0]
+        grid_tiles = r.tile_slots.shape[0]
     else:
-        grid_tiles = routing.num_pairs
-
+        grid_tiles = r.num_pairs
     x_q = operands.x_q
-    x_align = 8 if operands.block_size == 256 else 4
-    if x_q.data_ptr() % x_align != 0:
+    if x_q.data_ptr() % (8 if operands.block_size == 256 else 4) != 0:
         x_q = x_q.clone()
     grid = moe_2d_tile_grid(
-        operands.out_features,
-        grid_tiles,
-        num_warps=1,
-        is_amd_hip=True,
-        split_k=operands.split_k,
+        operands.out_features, grid_tiles, num_warps=1, is_amd_hip=True, split_k=operands.split_k
     )
+    const = _gemv_1w_const(spec, operands.block_size, r.has_slot_map, operands.split_k > 1)
     with device_context(x_q.device):
         trellis_moe_int8_dot4_gemv_kernel[grid](
-            x_q.view(torch.uint32),
-            operands.x_scale.reshape(-1),
-            operands.qdata,
-            operands.block_scales,
-            operands.row_scale,
-            operands.row_offsets,
-            operands.slot_offsets,
-            None if operands.batched else routing.topk_ids_flat,
-            None if operands.batched else routing.expert_to_slot,
-            routing.tile_slots,
-            routing.tile_pair_ids,
-            operands.output,
-            operands.out_features,
-            blocks_per_row,
-            operands.qdata.numel(),
-            operands.block_scales.stride(0),
-            operands.row_scale.stride(0),
-            operands.row_offsets.stride(0),
-            routing.num_experts,
-            operands.num_slots,
-            routing.num_pairs,
-            routing.top_k,
-            grid_tiles,
-            operands.split_k,
-            block_size=operands.block_size,
-            block_m=spec.block_m,
-            batched=operands.batched,
-            has_slot_map=False if operands.batched else routing.has_slot_map,
-            per_expert_input=operands.per_expert_input,
-            is_splitk=operands.write_raw_int32,
-            unroll_k=spec.unroll_k,
-            num_warps=1,
-        )
+            x_q.view(torch.uint32), operands.x_scale.reshape(-1), operands.qdata,
+            operands.block_scales, operands.row_scale, operands.row_offsets, operands.slot_offsets,
+            None if operands.batched else r.topk_ids_flat,
+            None if operands.batched else r.expert_to_slot, r.tile_slots, r.tile_pair_ids,
+            operands.output, operands.out_features, bpr, operands.qdata.numel(),
+            operands.block_scales.stride(0), operands.row_scale.stride(0),
+            operands.row_offsets.stride(0), r.num_experts, operands.num_slots, r.num_pairs,
+            r.top_k, grid_tiles, operands.split_k, **const, num_warps=1,
+        )  # fmt: skip
 
 
 def launch_trellis_up_swiglu(
-    operands: TrellisUpSwigluOperands,
-    *,
-    spec: AmdTrellisUpSwigluLaunch,
+    operands: TrellisUpSwigluOperands, *, spec: AmdTrellisUpSwigluLaunch
 ) -> None:
     """Launch fused 4-warp RDNA4 ``bs=256`` Trellis ``up_proj`` + SwiGLU."""
-    routing = operands.routing
-    if operands.inter_size <= 0 or routing.num_pairs <= 0 or operands.num_slots <= 0:
+    r = operands.routing
+    if min(operands.inter_size, r.num_pairs, operands.num_slots) <= 0:
         return
-    blocks_per_row = operands.block_scales.shape[2]
+    bpr = operands.block_scales.shape[2]
     x_q = operands.x_q
     if not x_q.is_contiguous() or x_q.data_ptr() % 8 != 0:
         x_q = x_q.clone(memory_format=torch.contiguous_format)
-    block_scales = operands.block_scales
+    bscales = operands.block_scales
     if (
-        block_scales.stride(2) != 1
-        or block_scales.stride(1) != blocks_per_row
-        or block_scales.stride(0) % 4 != 0
-        or block_scales.data_ptr() % 4 != 0
+        bscales.stride(2) != 1
+        or bscales.stride(1) != bpr
+        or bscales.stride(0) % 4 != 0
+        or bscales.data_ptr() % 4 != 0
     ):
-        block_scales = block_scales.contiguous()
-    grid_y = min(routing.num_pairs, MAX_GRID_Y)
-    grid_z = triton.cdiv(routing.num_pairs, grid_y)
+        bscales = bscales.contiguous()
+    grid_y = min(r.num_pairs, MAX_GRID_Y)
+    grid_z = triton.cdiv(r.num_pairs, grid_y)
     grid_n = resolve_trellis_up_swiglu_grid_n(
         operands.inter_size, grid_y * grid_z, pad_ctas=spec.coop_grid_pad_ctas
     )
     act = operands.activation
+    const, opts = _up_swiglu_opts(bpr, r.has_slot_map, act, operands.logical_dtype)
     with device_context(x_q.device):
         trellis_moe_int8_dot4_up_swiglu_kernel[(grid_n, grid_y, grid_z)](
-            x_q.view(torch.uint32),
-            operands.x_scale.reshape(-1),
-            operands.qdata,
-            block_scales,
-            operands.row_scale,
-            operands.row_offsets,
-            operands.slot_offsets,
-            routing.topk_ids_flat,
-            routing.expert_to_slot,
-            operands.output,
-            operands.inter_size,
-            operands.qdata.numel(),
-            block_scales.stride(0),
-            operands.row_scale.stride(0),
-            operands.row_offsets.stride(0),
-            routing.num_experts,
-            operands.num_slots,
-            routing.num_pairs,
-            routing.top_k,
-            act.gate_bound_value,
-            act.up_bound_value,
-            act.gate_alpha_value,
-            act.up_bias_value,
-            bpr=blocks_per_row,
-            has_slot_map=routing.has_slot_map,
-            up_first=act.up_first,
-            is_clamped=act.is_clamped,
-            has_affine=act.has_affine,
-            logical_dtype_kind=LOGICAL_DTYPE_KINDS[operands.logical_dtype],
-            num_warps=FUSED_UP_SWIGLU_WARPS,
-            **lds_only_fence_options(True),
-        )
+            x_q.view(torch.uint32), operands.x_scale.reshape(-1), operands.qdata, bscales,
+            operands.row_scale, operands.row_offsets, operands.slot_offsets, r.topk_ids_flat,
+            r.expert_to_slot, operands.output, operands.inter_size, operands.qdata.numel(),
+            bscales.stride(0), operands.row_scale.stride(0), operands.row_offsets.stride(0),
+            r.num_experts, operands.num_slots, r.num_pairs, r.top_k, act.gate_bound_value,
+            act.up_bound_value, act.gate_alpha_value, act.up_bias_value, **const, **opts,
+        )  # fmt: skip
 
 
 def launch_trellis_down_fused(
-    operands: TrellisDownFusedOperands,
-    *,
-    spec: AmdTrellisDownFusedLaunch,
+    operands: TrellisDownFusedOperands, *, spec: AmdTrellisDownFusedLaunch
 ) -> None:
     """Launch fused sparse-decode RDNA4 wave32 ``v_dot4_i32_i8`` Trellis ``down_proj`` + reduce."""
     if operands.out_features <= 0 or operands.output.shape[0] <= 0:
         return
-    routing = operands.routing
-    blocks_per_row = operands.block_scales.shape[2]
+    r = operands.routing
+    bpr = operands.block_scales.shape[2]
     x_q = operands.x_q
-    x_align = 8 if operands.block_size == 256 else 4
-    if x_q.data_ptr() % x_align != 0:
+    if x_q.data_ptr() % (8 if operands.block_size == 256 else 4) != 0:
         x_q = x_q.clone()
-    if spec.use_coop and operands.qdata.data_ptr() % 8 == 0 and operands.qdata.numel() >= 8:
+    use_coop = spec.use_coop and operands.qdata.data_ptr() % 8 == 0 and operands.qdata.numel() >= 8
+    const, opts = _down_fused_opts(
+        spec, use_coop, operands.block_size, bpr, r.has_slot_map, operands.accumulate
+    )
+    head = (
+        x_q.view(torch.uint32), operands.x_scale.reshape(-1), operands.qdata,
+        operands.block_scales, operands.row_scale, operands.row_offsets, operands.slot_offsets,
+        r.topk_ids_flat, operands.topk_weights_flat, r.expert_to_slot, operands.output,
+        operands.out_features, operands.output.stride(0),
+    )  # fmt: skip
+    tail = (
+        operands.qdata.numel(), operands.block_scales.stride(0), operands.row_scale.stride(0),
+        operands.row_offsets.stride(0), r.num_experts, operands.num_slots, r.top_k,
+    )  # fmt: skip
+    if use_coop:
         grid_n = resolve_trellis_down_fused_coop_grid_n(
             operands.out_features, pad_ctas=spec.coop_grid_pad_ctas
         )
-        grid = (grid_n, operands.output.shape[0])
         with device_context(x_q.device):
-            trellis_moe_int8_dot4_down_fused_coop_kernel[grid](
-                x_q.view(torch.uint32),
-                operands.x_scale.reshape(-1),
-                operands.qdata,
-                operands.block_scales,
-                operands.row_scale,
-                operands.row_offsets,
-                operands.slot_offsets,
-                routing.topk_ids_flat,
-                operands.topk_weights_flat,
-                routing.expert_to_slot,
-                operands.output,
-                operands.out_features,
-                operands.output.stride(0),
-                operands.qdata.numel(),
-                operands.block_scales.stride(0),
-                operands.row_scale.stride(0),
-                operands.row_offsets.stride(0),
-                routing.num_experts,
-                operands.num_slots,
-                routing.top_k,
-                has_slot_map=routing.has_slot_map,
-                accumulate=operands.accumulate,
-                bpr=blocks_per_row,
-                num_warps=FUSED_DOWN_COOP_WARPS_K,
-                **lds_only_fence_options(True),
+            trellis_moe_int8_dot4_down_fused_coop_kernel[(grid_n, operands.output.shape[0])](
+                *head, *tail, **const, **opts
             )
         return
     # Dodge gfx1201's dispatch stall cliff at grid_x in 2033..2048 wave32 CTAs;
@@ -418,87 +381,28 @@ def launch_trellis_down_fused(
         if (spec.num_warps == 1 and 2033 <= operands.out_features <= 2048)
         else operands.out_features
     )
-    grid = (grid_n, operands.output.shape[0])
     with device_context(x_q.device):
-        trellis_moe_int8_dot4_down_fused_kernel[grid](
-            x_q.view(torch.uint32),
-            operands.x_scale.reshape(-1),
-            operands.qdata,
-            operands.block_scales,
-            operands.row_scale,
-            operands.row_offsets,
-            operands.slot_offsets,
-            routing.topk_ids_flat,
-            operands.topk_weights_flat,
-            routing.expert_to_slot,
-            operands.output,
-            operands.out_features,
-            operands.output.stride(0),
-            blocks_per_row,
-            operands.qdata.numel(),
-            operands.block_scales.stride(0),
-            operands.row_scale.stride(0),
-            operands.row_offsets.stride(0),
-            routing.num_experts,
-            operands.num_slots,
-            routing.top_k,
-            block_size=operands.block_size,
-            has_slot_map=routing.has_slot_map,
-            accumulate=operands.accumulate,
-            unroll_k=spec.unroll_k,
-            fast_bpr2=(blocks_per_row == 2),
-            num_warps=spec.num_warps,
+        trellis_moe_int8_dot4_down_fused_kernel[(grid_n, operands.output.shape[0])](
+            *head, bpr, *tail, **const, **opts
         )
 
 
-def launch_trellis_gluon(
-    operands: TrellisGluonOperands,
-    *,
-    spec: AmdTrellisGluonLaunch,
-) -> None:
+def launch_trellis_gluon(operands: TrellisGluonOperands, *, spec: AmdTrellisGluonLaunch) -> None:
     """Launch RDNA4 Gluon LDS W8A8 grouped WMMA kernel for ``spec``."""
-    _num_slots, out_features, blocks_per_row = operands.block_scales.shape
-    buckets = operands.buckets
-    n_tiles = triton.cdiv(out_features, spec.block_n)
+    _slots, out_f, bpr = operands.block_scales.shape
+    b = operands.buckets
     grid = moe_2d_tile_grid(
-        n_tiles,
-        buckets.max_tiles,
-        num_warps=spec.num_warps,
-        is_amd_hip=True,
+        triton.cdiv(out_f, spec.block_n), b.max_tiles, num_warps=spec.num_warps, is_amd_hip=True
     )
+    const, opts = _gluon_opts(spec, operands.accumulator_seed, operands.gather_free)
     with device_context(operands.x_q.device):
         amd_trellis_moe_gluon_w8a8_kernel[grid](
-            operands.x_q,
-            operands.x_scale,
-            operands.qdata,
-            operands.block_scales,
-            operands.row_scale,
-            operands.row_offsets,
-            operands.slot_offsets,
-            buckets.tile_slots,
-            buckets.tile_m_start,
-            buckets.tile_m_len,
-            operands.output,
-            buckets.compact_to_pair,
-            buckets.max_tiles,
-            out_features,
-            blocks_per_row,
-            operands.block_scales.stride(0),
-            operands.row_scale.stride(0),
-            operands.row_offsets.stride(0),
-            operands.top_k,
-            block_m=spec.block_m,
-            block_n=spec.block_n,
-            block_k=spec.block_k,
-            warps_m=spec.warps_m,
-            num_warps_cfg=spec.num_warps,
-            block_size=operands.block_size,
-            accumulator_seed=operands.accumulator_seed,
-            gather_free=operands.gather_free,
-            num_stages=spec.num_stages,
-            **gluon_w8a8_compiler_options(),
-            num_warps=spec.num_warps,
-        )
+            operands.x_q, operands.x_scale, operands.qdata, operands.block_scales,
+            operands.row_scale, operands.row_offsets, operands.slot_offsets, b.tile_slots,
+            b.tile_m_start, b.tile_m_len, operands.output, b.compact_to_pair, b.max_tiles, out_f,
+            bpr, operands.block_scales.stride(0), operands.row_scale.stride(0),
+            operands.row_offsets.stride(0), operands.top_k, **const, **opts,
+        )  # fmt: skip
 
 
 def compile_trellis_gemv(
@@ -510,57 +414,30 @@ def compile_trellis_gemv(
     inp: MoECompileInputs,
 ) -> triton.compiler.CompiledKernel:
     """Compile the RDNA4 Gluon INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV kernel offline."""
-    per_expert_input = spec.is_down
-    batched = spec.batched
-    is_splitk = inp.is_splitk
-    write_raw_int32 = per_expert_input or is_splitk
-    blocks_per_row = (inp.intermediate_size if per_expert_input else inp.hidden_size) // (
-        inp.block_size
+    out_ty = (
+        "*i32" if (spec.is_down or inp.is_splitk) else TRITON_FLOAT_POINTER_TYPES[logical_dtype]
     )
-    if batched and spec.kind != "1w":
-        mode, bpr_c, nw, _ = _resolve_mode_and_warps(spec, blocks_per_row, is_splitk)
+    bpr = (inp.intermediate_size if spec.is_down else inp.hidden_size) // inp.block_size
+    if spec.batched and spec.kind != "1w":
+        const, opts, _, _, _ = _batched_opts(spec, inp.block_size, bpr, inp.is_splitk)
         return compile_gluon(
             trellis_moe_int8_batched_kernel,
             target,
-            constexprs={
-                "mode": mode,
-                "block_size": inp.block_size,
-                "bpr": bpr_c,
-                "block_m": spec.block_m,
-                "nw": nw,
-                "per_expert_input": per_expert_input,
-                "write_raw_int32": write_raw_int32,
-                "is_splitk": is_splitk,
-            },
-            overrides={
-                "tile_slots_ptr": "*i32",
-                "tile_pair_ids_ptr": "*i32",
-                "output_ptr": (
-                    "*i32" if write_raw_int32 else TRITON_FLOAT_POINTER_TYPES[logical_dtype]
-                ),
-            },
-            options=lds_only_fence_options(True),
-            num_warps=nw,
+            constexprs=const,
+            overrides={"tile_slots_ptr": "*i32", "tile_pair_ids_ptr": "*i32", "output_ptr": out_ty},
+            options=opts,
             compile_fn=compile_fn,
         )
     return compile_gluon(
         trellis_moe_int8_dot4_gemv_kernel,
         target,
-        constexprs={
-            "block_size": inp.block_size,
-            "block_m": spec.block_m,
-            "batched": batched,
-            "has_slot_map": False if batched else inp.has_slot_map,
-            "per_expert_input": per_expert_input,
-            "is_splitk": write_raw_int32,
-            "unroll_k": spec.unroll_k,
-        },
+        constexprs=_gemv_1w_const(spec, inp.block_size, inp.has_slot_map, inp.is_splitk),
         overrides={
-            "topk_ids_ptr": opt_ptr(not batched, "*i64"),
-            "expert_to_slot_ptr": opt_ptr(not batched and inp.has_slot_map, "*i64"),
-            "tile_slots_ptr": opt_ptr(batched, "*i32"),
-            "tile_pair_ids_ptr": opt_ptr(batched, "*i32"),
-            "output_ptr": "*i32" if write_raw_int32 else TRITON_FLOAT_POINTER_TYPES[logical_dtype],
+            "topk_ids_ptr": opt_ptr(not spec.batched, "*i64"),
+            "expert_to_slot_ptr": opt_ptr(not spec.batched and inp.has_slot_map, "*i64"),
+            "tile_slots_ptr": opt_ptr(spec.batched, "*i32"),
+            "tile_pair_ids_ptr": opt_ptr(spec.batched, "*i32"),
+            "output_ptr": out_ty,
         },
         num_warps=1,
         compile_fn=compile_fn,
@@ -577,24 +454,15 @@ def compile_trellis_up_swiglu(
 ) -> triton.compiler.CompiledKernel:
     """Compile the fused 4-warp RDNA4 ``bs=256`` Trellis ``up_proj`` + SwiGLU kernel offline."""
     del spec
-    act = inp.activation
+    const, opts = _up_swiglu_opts(
+        inp.hidden_size // inp.block_size, inp.has_slot_map, inp.activation, logical_dtype
+    )
     return compile_gluon(
         trellis_moe_int8_dot4_up_swiglu_kernel,
         target,
-        constexprs={
-            "bpr": inp.hidden_size // inp.block_size,
-            "has_slot_map": inp.has_slot_map,
-            "up_first": act.up_first,
-            "is_clamped": act.is_clamped,
-            "has_affine": act.has_affine,
-            "logical_dtype_kind": LOGICAL_DTYPE_KINDS[logical_dtype],
-        },
-        overrides={
-            "expert_to_slot_ptr": opt_ptr(inp.has_slot_map, "*i64"),
-            "output_ptr": "*fp32",
-        },
-        options=lds_only_fence_options(True),
-        num_warps=FUSED_UP_SWIGLU_WARPS,
+        constexprs=const,
+        overrides={"expert_to_slot_ptr": opt_ptr(inp.has_slot_map, "*i64"), "output_ptr": "*fp32"},
+        options=opts,
         compile_fn=compile_fn,
     )
 
@@ -609,41 +477,29 @@ def compile_trellis_down_fused(
 ) -> triton.compiler.CompiledKernel:
     """Compile fused M=1 RDNA4 Gluon ``v_dot4_i32_i8`` Trellis ``down_proj`` + reduce."""
     out_ty = TRITON_FLOAT_POINTER_TYPES[logical_dtype]
-    blocks_per_row = inp.intermediate_size // inp.block_size
-    if spec.use_coop:
-        return compile_gluon(
-            trellis_moe_int8_dot4_down_fused_coop_kernel,
-            target,
-            constexprs={
-                "has_slot_map": inp.has_slot_map,
-                "accumulate": inp.accumulate,
-                "bpr": blocks_per_row,
-            },
-            overrides={
-                "topk_weights_ptr": out_ty,
-                "expert_to_slot_ptr": opt_ptr(inp.has_slot_map, "*i64"),
-                "output_ptr": out_ty,
-            },
-            options=lds_only_fence_options(True),
-            num_warps=FUSED_DOWN_COOP_WARPS_K,
-            compile_fn=compile_fn,
-        )
+    const, opts = _down_fused_opts(
+        spec,
+        spec.use_coop,
+        inp.block_size,
+        inp.intermediate_size // inp.block_size,
+        inp.has_slot_map,
+        inp.accumulate,
+    )
+    kernel = (
+        trellis_moe_int8_dot4_down_fused_coop_kernel
+        if spec.use_coop
+        else trellis_moe_int8_dot4_down_fused_kernel
+    )
     return compile_gluon(
-        trellis_moe_int8_dot4_down_fused_kernel,
+        kernel,
         target,
-        constexprs={
-            "block_size": inp.block_size,
-            "has_slot_map": inp.has_slot_map,
-            "accumulate": inp.accumulate,
-            "unroll_k": spec.unroll_k,
-            "fast_bpr2": (inp.intermediate_size == 2 * inp.block_size),
-        },
+        constexprs=const,
         overrides={
             "topk_weights_ptr": out_ty,
             "expert_to_slot_ptr": opt_ptr(inp.has_slot_map, "*i64"),
             "output_ptr": out_ty,
         },
-        num_warps=spec.num_warps,
+        options=opts,
         compile_fn=compile_fn,
     )
 
@@ -657,23 +513,13 @@ def compile_trellis_gluon(
     gather_free: bool = False,
 ) -> triton.compiler.CompiledKernel:
     """Compile the RDNA4 Gluon LDS W8A8 MoE grouped WMMA kernel offline."""
+    const, opts = _gluon_opts(spec, spec.accumulator_seed, gather_free)
     return compile_gluon(
         amd_trellis_moe_gluon_w8a8_kernel,
         target,
-        constexprs={
-            "block_m": spec.block_m,
-            "block_n": spec.block_n,
-            "block_k": spec.block_k,
-            "warps_m": spec.warps_m,
-            "num_warps_cfg": spec.num_warps,
-            "block_size": spec.block_size,
-            "accumulator_seed": spec.accumulator_seed,
-            "gather_free": gather_free,
-            "num_stages": spec.num_stages,
-        },
+        constexprs=const,
         overrides={"out_ptr": TRITON_FLOAT_POINTER_TYPES[out_dtype]},
-        options=gluon_w8a8_compiler_options(),
-        num_warps=spec.num_warps,
+        options=opts,
         compile_fn=compile_fn,
     )
 

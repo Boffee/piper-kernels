@@ -4,7 +4,7 @@
       "source": "migrated-production-baseline",
       "arch": "gfx1200"
     },
-    "use_accumulator_seed": false,
+    "use_int8_accumulator_seed": false,
     "coop_decode": {
       "max_avg_m": 8,
       "coop_grid_pad_ctas": 4,
@@ -240,6 +240,6 @@
       "source": "migrated-production-baseline",
       "arch": "gfx1201"
     },
-    "use_accumulator_seed": true
+    "use_int8_accumulator_seed": true
   }
 }

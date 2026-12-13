@@ -126,16 +126,16 @@ def build_kernel_source(
     is_gluon: bool = False,
 ) -> ASTSource:
     """Build a Triton or Gluon AST source with canonical pointer and scalar defaults."""
-    resolved_constexprs = dict(constexprs)
+    resolved = dict(constexprs)
     ov = overrides or {}
     sig: dict[str, str] = {}
     for name in kernel.arg_names:
-        if name in resolved_constexprs:
+        if name in resolved:
             continue
         if name in ov:
             ty = ov[name]
             if ty is None:
-                resolved_constexprs[name] = None
+                resolved[name] = None
             else:
                 sig[name] = ty
         else:
@@ -145,8 +145,9 @@ def build_kernel_source(
         aligned = [name for name, ty in sig.items() if ty.startswith("*")] if align_ptrs else []
         aligned.extend(div16_ints)
         attrs = {(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in aligned}
-    source_cls = GluonASTSource if is_gluon else ASTSource
-    return source_cls(kernel, sig, constexprs=resolved_constexprs, attrs=attrs)
+    return (GluonASTSource if is_gluon else ASTSource)(
+        kernel, sig, constexprs=resolved, attrs=attrs
+    )
 
 
 def compile_gluon(
@@ -161,14 +162,9 @@ def compile_gluon(
 ) -> triton.compiler.CompiledKernel:
     """Compile a MoE Gluon kernel offline with canonical pointer defaults and 16-byte alignment."""
     src = build_kernel_source(
-        kernel,
-        constexprs=constexprs,
-        overrides=overrides,
-        align_ptrs=True,
-        is_gluon=True,
+        kernel, constexprs=constexprs, overrides=overrides, align_ptrs=True, is_gluon=True
     )
-    merged_opts: dict[str, object] = {"num_warps": num_warps, **(options or {})}
-    return compile_fn(src, target, merged_opts)
+    return compile_fn(src, target, {"num_warps": num_warps, **(options or {})})
 
 
 def int8_prefill_compiler_options(schedule: Int8PrefillConfig) -> dict[str, object]:
@@ -211,23 +207,156 @@ def resolve_int8_activate_plan(
         else (False, num_warps, num_pairs, {})
     )
     use_pdl = allow_pdl and (not use_compact_map) and (not split_i)
-    fence_opts = (
-        warp32_opts
-        if warp32_opts
-        else amd_compiler_workarounds.lds_only_fence_options(lds_only_fences)
-    )
+    fence_opts = warp32_opts or amd_compiler_workarounds.lds_only_fence_options(lds_only_fences)
     if use_pdl:
         fence_opts = {**fence_opts, "launch_pdl": True}
     return Int8ActivatePlan(
-        single_tile=single_tile,
-        block_k=block_k,
-        num_warps=num_warps,
-        grid_x=grid_x,
-        split_i=split_i,
-        use_warp32=use_warp32,
-        use_pdl=use_pdl,
-        fence_opts=fence_opts,
+        single_tile, block_k, num_warps, grid_x, split_i, use_warp32, use_pdl, fence_opts
     )
+
+
+def activate_constexprs(
+    act: ActivationSpec, backend: str, block_size: int = ACTIVATE_BLOCK_SIZE
+) -> dict[str, object]:
+    """Build shared constexpr dict for ``moe_activate_kernel``."""
+    return {
+        "block_size": block_size,
+        "activation_fn": act.activation_fn,
+        "up_first": act.up_first,
+        "accelerator_backend": backend,
+        "is_clamped": act.is_clamped,
+        "has_affine": act.has_affine,
+    }
+
+
+def weighted_reduce_opts(
+    top_k: int,
+    split_k: int,
+    is_int8: bool,
+    has_slot_map: bool,
+    accumulate: bool,
+    prefill_warps: int,
+    use_compact_map: bool,
+    use_pdl: bool,
+) -> tuple[dict[str, object], dict[str, object], int]:
+    """Build shared constexprs and launch options for ``moe_m1_weighted_reduce_kernel``."""
+    nw = select_weighted_reduce_num_warps(
+        use_compact_map=use_compact_map, prefill_warps=prefill_warps
+    )
+    const: dict[str, object] = {
+        "block_n": WEIGHTED_REDUCE_BLOCK_N,
+        "is_int8": is_int8,
+        "has_slot_map": has_slot_map,
+        "accumulate": accumulate,
+        "use_compact_map": use_compact_map,
+        "vec_k_block": select_weighted_reduce_vec_k(top_k),
+        "is_splitk": split_k > 1,
+        "use_pdl": use_pdl,
+    }
+    opts: dict[str, object] = {"num_warps": nw, **({"launch_pdl": True} if use_pdl else {})}
+    return const, opts, nw
+
+
+def int8_activate_quant_constexprs(
+    plan: Int8ActivatePlan,
+    group_size: int,
+    act: ActivationSpec,
+    has_slot_map: bool,
+    use_compact_map: bool,
+    backend: str,
+) -> dict[str, object]:
+    """Build shared constexpr dict for ``int8_moe_activate_quant_kernel``."""
+    return {
+        "block_k": plan.block_k,
+        "group_size": group_size,
+        "single_tile": False if plan.split_i else plan.single_tile,
+        "split_i": plan.split_i,
+        "activation_fn": act.activation_fn,
+        "up_first": act.up_first,
+        "has_slot_map": has_slot_map,
+        "use_compact_map": use_compact_map,
+        "accelerator_backend": backend,
+        "is_clamped": act.is_clamped,
+        "has_affine": act.has_affine,
+        "use_warp32": plan.use_warp32,
+        "use_pdl": plan.use_pdl,
+    }
+
+
+def unquantized_grouped_gemm_opts(
+    sched: UnquantizedPrefillPlan, out_f: int, in_f: int, use_ieee: bool, gather_free: bool
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Build shared constexprs and launch options for ``unquantized_moe_grouped_gemm_kernel``."""
+    return (
+        {
+            "block_m": sched.block_m,
+            "block_n": sched.block_n,
+            "block_k": sched.block_k,
+            "group_m": PREFILL_GROUP_M,
+            "aligned_nk": out_f % sched.block_n == 0 and in_f % sched.block_k == 0,
+            "use_ieee": use_ieee,
+            "gather_free": gather_free,
+        },
+        {"num_stages": sched.num_stages, "num_warps": sched.num_warps},
+    )
+
+
+def int8_grouped_gemm_opts(
+    sched: Int8PrefillConfig,
+    aligned_nk: bool,
+    seed: int,
+    slot_window: bool,
+    gather_free: bool,
+    compiler_options: Mapping[str, object],
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Build shared constexprs and launch options for ``int8_moe_grouped_gemm_kernel``."""
+    return (
+        {
+            "block_m": sched.block_m,
+            "block_n": sched.block_n,
+            "block_k": sched.block_k,
+            "group_m": PREFILL_GROUP_M,
+            "aligned_nk": aligned_nk,
+            "accumulator_seed": seed,
+            "slot_window": slot_window,
+            "gather_free": gather_free,
+        },
+        {**compiler_options, "num_stages": sched.num_stages, "num_warps": sched.num_warps},
+    )
+
+
+def _int8_gemv_const(
+    sched: Int8GemvTilePlan,
+    vec_u32: int,
+    batched: bool,
+    slot_map: bool,
+    per_expert: bool,
+    is_splitk: bool,
+    is_amd_hip: bool,
+) -> dict[str, object]:
+    return {
+        "block_m": sched.block_m,
+        "warps_n": sched.warps_n,
+        "vec_u32": vec_u32,
+        "batched": batched,
+        "has_slot_map": False if batched else slot_map,
+        "per_expert_input": per_expert,
+        "is_splitk": is_splitk,
+        "is_amd_hip": is_amd_hip,
+    }
+
+
+def _int8_down_fused_const(
+    sched: Int8GemvTilePlan, vec_u32: int, slot_map: bool, acc: bool, is_amd_hip: bool
+) -> dict[str, object]:
+    return {
+        "warps_n": sched.warps_n,
+        "rows_per_warp": sched.rows_per_warp,
+        "vec_u32": vec_u32,
+        "has_slot_map": slot_map,
+        "accumulate": acc,
+        "is_amd_hip": is_amd_hip,
+    }
 
 
 def launch_moe_prefill_bucket(
@@ -242,7 +371,6 @@ def launch_moe_prefill_bucket(
     max_tiles = max_bucket_tiles(num_pairs, num_slots, block_m)
     has_slot_map = expert_to_slot is not None
     num_experts = expert_to_slot.shape[0] if expert_to_slot is not None else num_slots
-
     slot_counts = torch.zeros((num_slots,), device=device, dtype=torch.int32)
     pair_slots = torch.empty((num_pairs,), device=device, dtype=torch.int32)
     pair_pos = torch.empty((num_pairs,), device=device, dtype=torch.int32)
@@ -254,59 +382,26 @@ def launch_moe_prefill_bucket(
     compact_to_pair = torch.empty((num_pairs,), device=device, dtype=torch.int32)
     pair_to_compact = torch.empty((num_pairs,), device=device, dtype=torch.int32)
     grid = (triton.cdiv(num_pairs, PREFILL_BUCKET_BLOCK_P),)
-
     with device_context(device):
         moe_prefill_bucket_count_kernel[grid](
-            topk_ids_flat,
-            expert_to_slot,
-            slot_counts,
-            pair_slots,
-            pair_pos,
-            num_experts,
-            num_slots,
-            num_pairs,
-            block_p=PREFILL_BUCKET_BLOCK_P,
-            has_slot_map=has_slot_map,
+            topk_ids_flat, expert_to_slot, slot_counts, pair_slots, pair_pos, num_experts,
+            num_slots, num_pairs, block_p=PREFILL_BUCKET_BLOCK_P, has_slot_map=has_slot_map,
             num_warps=4,
-        )
+        )  # fmt: skip
         moe_prefill_bucket_scan_kernel[(1,)](
-            slot_counts,
-            slot_offsets,
-            slot_tile_base,
-            tile_slots,
-            compact_to_pair,
-            num_slots,
-            max_tiles,
-            num_pairs,
-            block_s=PREFILL_BUCKET_SCAN_BLOCK_S,
-            block_m=block_m,
+            slot_counts, slot_offsets, slot_tile_base, tile_slots, compact_to_pair, num_slots,
+            max_tiles, num_pairs, block_s=PREFILL_BUCKET_SCAN_BLOCK_S, block_m=block_m,
             num_warps=4,
-        )
+        )  # fmt: skip
         moe_prefill_bucket_scatter_kernel[grid](
-            pair_slots,
-            pair_pos,
-            slot_counts,
-            slot_offsets,
-            slot_tile_base,
-            compact_to_pair,
-            pair_to_compact,
-            tile_slots,
-            tile_m_start,
-            tile_m_len,
-            num_pairs,
-            block_p=PREFILL_BUCKET_BLOCK_P,
-            block_m=block_m,
-            num_warps=4,
-        )
+            pair_slots, pair_pos, slot_counts, slot_offsets, slot_tile_base, compact_to_pair,
+            pair_to_compact, tile_slots, tile_m_start, tile_m_len, num_pairs,
+            block_p=PREFILL_BUCKET_BLOCK_P, block_m=block_m, num_warps=4,
+        )  # fmt: skip
     return PrefillBucketOperands(
-        tile_slots=tile_slots,
-        tile_m_start=tile_m_start,
-        tile_m_len=tile_m_len,
-        compact_to_pair=compact_to_pair,
-        pair_to_compact=pair_to_compact,
-        max_tiles=max_tiles,
-        slot_counts=slot_counts,
-    )
+        tile_slots, tile_m_start, tile_m_len, compact_to_pair, pair_to_compact, max_tiles,
+        slot_counts,
+    )  # fmt: skip
 
 
 def launch_moe_bucket(
@@ -322,27 +417,16 @@ def launch_moe_bucket(
     num_pairs = topk_ids_flat.shape[0]
     max_tiles = max_bucket_tiles(num_pairs, num_slots, block_m)
     block_p = triton.next_power_of_2(max(16, num_pairs))
-    num_warps = select_bucket_num_warps(block_p)
-    has_slot_map = expert_to_slot is not None
     num_experts = expert_to_slot.shape[0] if expert_to_slot is not None else num_slots
     tile_slots = torch.empty((max_tiles,), device=device, dtype=torch.int32)
     tile_pair_ids = torch.empty((max_tiles, block_m), device=device, dtype=torch.int32)
     with device_context(device):
         moe_bucket_tokens_kernel[(1,)](
-            topk_ids_flat,
-            expert_to_slot,
-            tile_slots,
-            tile_pair_ids,
-            num_experts,
-            num_slots,
-            num_pairs,
-            max_tiles,
-            block_p=block_p,
-            block_m=block_m,
-            has_slot_map=has_slot_map,
-            use_pdl=use_pdl,
-            num_warps=num_warps,
-        )
+            topk_ids_flat, expert_to_slot, tile_slots, tile_pair_ids, num_experts, num_slots,
+            num_pairs, max_tiles, block_p=block_p, block_m=block_m,
+            has_slot_map=expert_to_slot is not None, use_pdl=use_pdl,
+            num_warps=select_bucket_num_warps(block_p),
+        )  # fmt: skip
     return tile_slots, tile_pair_ids, max_tiles
 
 
@@ -358,31 +442,19 @@ def launch_activate(
     block_size: int = ACTIVATE_BLOCK_SIZE,
 ) -> None:
     """Launch unquantized MoE activation kernel over compacted prefill rows."""
-    activate_grid = moe_2d_tile_grid(
+    grid = moe_2d_tile_grid(
         triton.cdiv(intermediate_size, block_size),
         num_pairs,
         num_warps=4,
         is_amd_hip=target.is_amd_hip,
     )
+    const = activate_constexprs(activation, target.backend, block_size)
     with device_context(mid.device):
-        moe_activate_kernel[activate_grid](
-            mid,
-            act,
-            compact_to_pair,
-            intermediate_size,
-            num_pairs,
-            activation.gate_bound_value,
-            activation.up_bound_value,
-            activation.gate_alpha_value,
-            activation.up_bias_value,
-            block_size=block_size,
-            activation_fn=activation.activation_fn,
-            up_first=activation.up_first,
-            accelerator_backend=target.backend,
-            is_clamped=activation.is_clamped,
-            has_affine=activation.has_affine,
-            num_warps=4,
-        )
+        moe_activate_kernel[grid](
+            mid, act, compact_to_pair, intermediate_size, num_pairs, activation.gate_bound_value,
+            activation.up_bound_value, activation.gate_alpha_value, activation.up_bias_value,
+            **const, num_warps=4,
+        )  # fmt: skip
 
 
 def launch_splitk_reduce(
@@ -398,32 +470,19 @@ def launch_splitk_reduce(
     is_amd_hip: bool,
 ) -> None:
     """Launch deterministic Split-K INT32 up-projection reduction kernel."""
-    block_n = SPLITK_REDUCE_BLOCK_N
-    reduce_grid = moe_2d_tile_grid(
-        triton.cdiv(gate_up_out, block_n),
+    grid = moe_2d_tile_grid(
+        triton.cdiv(gate_up_out, SPLITK_REDUCE_BLOCK_N),
         routing.num_pairs,
         num_warps=4,
         is_amd_hip=is_amd_hip,
     )
     with device_context(partial.device):
-        moe_splitk_reduce_kernel[reduce_grid](
-            partial,
-            input_scale,
-            weight_scale,
-            routing.topk_ids_flat,
-            routing.expert_to_slot,
-            output,
-            gate_up_out,
-            0 if weight_scale is None else weight_scale.stride(0),
-            routing.num_experts,
-            num_slots,
-            routing.num_pairs,
-            routing.top_k,
-            split_k,
-            block_n=block_n,
-            has_slot_map=routing.has_slot_map,
-            num_warps=4,
-        )
+        moe_splitk_reduce_kernel[grid](
+            partial, input_scale, weight_scale, routing.topk_ids_flat, routing.expert_to_slot,
+            output, gate_up_out, 0 if weight_scale is None else weight_scale.stride(0),
+            routing.num_experts, num_slots, routing.num_pairs, routing.top_k, split_k,
+            block_n=SPLITK_REDUCE_BLOCK_N, has_slot_map=routing.has_slot_map, num_warps=4,
+        )  # fmt: skip
 
 
 def launch_weighted_reduce(  # noqa: PLR0913 - launches weighted expert output reducer
@@ -450,52 +509,22 @@ def launch_weighted_reduce(  # noqa: PLR0913 - launches weighted expert output r
     use_pdl: bool = False,
 ) -> None:
     """Launch deterministic router-weighted MoE ``down_proj`` reduction kernel."""
-    vec_k_block = select_weighted_reduce_vec_k(top_k)
-    num_warps = select_weighted_reduce_num_warps(
-        use_compact_map=use_compact_map,
-        prefill_warps=prefill_warps,
+    const, opts, nw = weighted_reduce_opts(
+        top_k, split_k, is_int8, has_slot_map, accumulate, prefill_warps, use_compact_map, use_pdl
     )
     n_tiles = triton.cdiv(hidden_size, WEIGHTED_REDUCE_BLOCK_N)
-    reduce_grid = (
-        moe_2d_tile_grid(
-            n_tiles,
-            out_chunk.shape[0],
-            num_warps=num_warps,
-            is_amd_hip=is_amd_hip,
-        )
+    grid = (
+        moe_2d_tile_grid(n_tiles, out_chunk.shape[0], num_warps=nw, is_amd_hip=is_amd_hip)
         if use_compact_map
         else (n_tiles, out_chunk.shape[0])
     )
-    launch_opts: dict[str, object] = {"num_warps": num_warps}
-    if use_pdl:
-        launch_opts["launch_pdl"] = True
     with device_context(down_partial.device):
-        moe_m1_weighted_reduce_kernel[reduce_grid](
-            down_partial,
-            input_scale,
-            weight_scale,
-            routing_ids,
-            topk_weights_flat,
-            expert_to_slot,
-            out_chunk,
-            hidden_size,
-            out_chunk.stride(0),
-            0 if weight_scale is None else weight_scale.stride(0),
-            num_experts,
-            num_slots,
-            num_pairs,
-            top_k,
-            split_k,
-            block_n=WEIGHTED_REDUCE_BLOCK_N,
-            is_int8=is_int8,
-            has_slot_map=has_slot_map,
-            accumulate=accumulate,
-            use_compact_map=use_compact_map,
-            vec_k_block=vec_k_block,
-            is_splitk=split_k > 1,
-            use_pdl=use_pdl,
-            **launch_opts,
-        )
+        moe_m1_weighted_reduce_kernel[grid](
+            down_partial, input_scale, weight_scale, routing_ids, topk_weights_flat,
+            expert_to_slot, out_chunk, hidden_size, out_chunk.stride(0),
+            0 if weight_scale is None else weight_scale.stride(0), num_experts, num_slots,
+            num_pairs, top_k, split_k, **const, **opts,
+        )  # fmt: skip
 
 
 def launch_unquantized_grouped_gemm(
@@ -511,35 +540,16 @@ def launch_unquantized_grouped_gemm(
     gather_free: bool = False,
 ) -> None:
     """Launch grouped unquantized FP16/BF16/FP32 MoE GEMM over slot-compacted tiles."""
-    is_fp32 = x.dtype is torch.float32
     grid = (buckets.max_tiles * triton.cdiv(out_features, schedule.block_n),)
+    const, opts = unquantized_grouped_gemm_opts(
+        schedule, out_features, in_features, x.dtype is torch.float32, gather_free
+    )
     with device_context(x.device):
         unquantized_moe_grouped_gemm_kernel[grid](
-            x,
-            w,
-            buckets.tile_slots,
-            buckets.tile_m_start,
-            buckets.tile_m_len,
-            buckets.compact_to_pair if gather_free else None,
-            output,
-            buckets.max_tiles,
-            out_features,
-            in_features,
-            w.stride(0),
-            x.shape[0],
-            top_k,
-            block_m=schedule.block_m,
-            block_n=schedule.block_n,
-            block_k=schedule.block_k,
-            group_m=PREFILL_GROUP_M,
-            aligned_nk=(
-                out_features % schedule.block_n == 0 and in_features % schedule.block_k == 0
-            ),
-            use_ieee=is_fp32,
-            gather_free=gather_free,
-            num_stages=schedule.num_stages,
-            num_warps=schedule.num_warps,
-        )
+            x, w, buckets.tile_slots, buckets.tile_m_start, buckets.tile_m_len,
+            buckets.compact_to_pair if gather_free else None, output, buckets.max_tiles,
+            out_features, in_features, w.stride(0), x.shape[0], top_k, **const, **opts,
+        )  # fmt: skip
 
 
 def launch_int8_activate_quant(  # noqa: PLR0913 - launches ConvRot INT8 activate+quant kernel
@@ -563,96 +573,34 @@ def launch_int8_activate_quant(  # noqa: PLR0913 - launches ConvRot INT8 activat
     num_pairs = mid.shape[0]
     if num_pairs == 0:
         return
-    with device_context(mid.device):
-        if plan.split_i:
-            num_tiles = triton.cdiv(intermediate_size, plan.block_k)
-            rot_buf = torch.empty(
-                (num_pairs, intermediate_size), device=mid.device, dtype=torch.float32
-            )
-            partial_amax = torch.empty(
-                (num_pairs, num_tiles), device=mid.device, dtype=torch.float32
-            )
-            int8_moe_activate_quant_kernel[(num_pairs, num_tiles)](
-                mid,
-                routing_ids,
-                expert_to_slot,
-                None,
-                scale_out,
-                rot_buf,
-                partial_amax,
-                intermediate_size,
-                num_experts,
-                num_slots,
-                num_pairs,
-                num_tiles,
-                activation.gate_bound_value,
-                activation.up_bound_value,
-                activation.gate_alpha_value,
-                activation.up_bias_value,
-                block_k=plan.block_k,
-                group_size=group_size,
-                single_tile=False,
-                split_i=True,
-                activation_fn=activation.activation_fn,
-                up_first=activation.up_first,
-                has_slot_map=has_slot_map,
-                use_compact_map=use_compact_map,
-                accelerator_backend=target.backend,
-                is_clamped=activation.is_clamped,
-                has_affine=activation.has_affine,
-                use_warp32=plan.use_warp32,
-                num_warps=plan.num_warps,
-                **plan.fence_opts,
-            )
-            int8_moe_quantize_split_kernel[(num_pairs, num_tiles)](
-                rot_buf,
-                partial_amax,
-                q_out,
-                scale_out,
-                intermediate_size,
-                num_pairs,
-                num_tiles,
-                block_k=plan.block_k,
-                reduce_block=INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
-                accelerator_backend=target.backend,
-                num_warps=plan.num_warps,
-                **plan.fence_opts,
-            )
-            return
-
-        int8_moe_activate_quant_kernel[(plan.grid_x,)](
-            mid,
-            routing_ids,
-            expert_to_slot,
-            q_out,
-            scale_out,
-            None,
-            None,
-            intermediate_size,
-            num_experts,
-            num_slots,
-            num_pairs,
-            1,
-            activation.gate_bound_value,
-            activation.up_bound_value,
-            activation.gate_alpha_value,
-            activation.up_bias_value,
-            block_k=plan.block_k,
-            group_size=group_size,
-            single_tile=plan.single_tile,
-            split_i=False,
-            activation_fn=activation.activation_fn,
-            up_first=activation.up_first,
-            has_slot_map=has_slot_map,
-            use_compact_map=use_compact_map,
-            accelerator_backend=target.backend,
-            is_clamped=activation.is_clamped,
-            has_affine=activation.has_affine,
-            use_warp32=plan.use_warp32,
-            use_pdl=plan.use_pdl,
-            num_warps=plan.num_warps,
-            **plan.fence_opts,
+    const = int8_activate_quant_constexprs(
+        plan, group_size, activation, has_slot_map, use_compact_map, target.backend
+    )
+    if plan.split_i:
+        num_tiles = triton.cdiv(intermediate_size, plan.block_k)
+        rot_buf: torch.Tensor | None = torch.empty(
+            (num_pairs, intermediate_size), device=mid.device, dtype=torch.float32
         )
+        partial_amax: torch.Tensor | None = torch.empty(
+            (num_pairs, num_tiles), device=mid.device, dtype=torch.float32
+        )
+        grid: tuple[int | torch.SymInt, ...] = (num_pairs, num_tiles)
+        q_arg: torch.Tensor | None = None
+    else:
+        num_tiles, rot_buf, partial_amax, grid, q_arg = 1, None, None, (plan.grid_x,), q_out
+    with device_context(mid.device):
+        int8_moe_activate_quant_kernel[grid](
+            mid, routing_ids, expert_to_slot, q_arg, scale_out, rot_buf, partial_amax,
+            intermediate_size, num_experts, num_slots, num_pairs, num_tiles,
+            activation.gate_bound_value, activation.up_bound_value, activation.gate_alpha_value,
+            activation.up_bias_value, **const, num_warps=plan.num_warps, **plan.fence_opts,
+        )  # fmt: skip
+        if plan.split_i:
+            int8_moe_quantize_split_kernel[(num_pairs, num_tiles)](
+                rot_buf, partial_amax, q_out, scale_out, intermediate_size, num_pairs, num_tiles,
+                block_k=plan.block_k, reduce_block=INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
+                accelerator_backend=target.backend, num_warps=plan.num_warps, **plan.fence_opts,
+            )  # fmt: skip
 
 
 def launch_int8_grouped_gemm(  # noqa: PLR0913 - launches grouped INT8 MoE GEMM
@@ -678,42 +626,20 @@ def launch_int8_grouped_gemm(  # noqa: PLR0913 - launches grouped INT8 MoE GEMM
     gather_free: bool = False,
 ) -> None:
     """Launch grouped ConvRot INT8 W8A8 MoE GEMM over slot-compacted tiles."""
-    active_n_rows = n_rows if slot_window else out_features
-    grid = (buckets.max_tiles * triton.cdiv(active_n_rows, schedule.block_n),)
+    grid = (
+        buckets.max_tiles * triton.cdiv(n_rows if slot_window else out_features, schedule.block_n),
+    )
+    const, opts = int8_grouped_gemm_opts(
+        schedule, aligned_nk, accumulator_seed, slot_window, gather_free, compiler_options
+    )
     with device_context(x_q.device):
         int8_moe_grouped_gemm_kernel[grid](
-            x_q,
-            w_q,
-            buckets.tile_slots,
-            buckets.tile_m_start,
-            buckets.tile_m_len,
-            buckets.compact_to_pair if gather_free else None,
-            in_scale,
-            w_scale,
-            output,
-            buckets.max_tiles,
-            out_features,
-            in_features,
-            w_q.stride(0),
-            w_scale.stride(0),
-            x_q.shape[0],
-            top_k,
-            block_m=schedule.block_m,
-            block_n=schedule.block_n,
-            block_k=schedule.block_k,
-            group_m=PREFILL_GROUP_M,
-            aligned_nk=aligned_nk,
-            accumulator_seed=accumulator_seed,
-            slot_start=slot_start,
-            slot_end=slot_end,
-            n_start=n_start,
-            n_rows=n_rows,
-            slot_window=slot_window,
-            gather_free=gather_free,
-            **compiler_options,
-            num_stages=schedule.num_stages,
-            num_warps=schedule.num_warps,
-        )
+            x_q, w_q, buckets.tile_slots, buckets.tile_m_start, buckets.tile_m_len,
+            buckets.compact_to_pair if gather_free else None, in_scale, w_scale, output,
+            buckets.max_tiles, out_features, in_features, w_q.stride(0), w_scale.stride(0),
+            x_q.shape[0], top_k, slot_start=slot_start, slot_end=slot_end, n_start=n_start,
+            n_rows=n_rows, **const, **opts,
+        )  # fmt: skip
 
 
 def _prepare_gemv_u32_args(
@@ -760,8 +686,7 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
         grid_tiles = routing.num_pairs
     if grid_tiles <= 0:
         return
-
-    x_u32, vec_u32, k_vec, w_slot_stride_vec = _prepare_gemv_u32_args(x_q, w_q, in_features)
+    x_u32, vec_u32, k_vec, w_stride = _prepare_gemv_u32_args(x_q, w_q, in_features)
     grid = moe_2d_tile_grid(
         triton.cdiv(out_features, schedule.warps_n),
         grid_tiles,
@@ -769,18 +694,17 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
         is_amd_hip=is_amd_hip,
         split_k=split_k,
     )
+    const = _int8_gemv_const(
+        schedule, vec_u32, batched, routing.has_slot_map, per_expert_input, is_splitk, is_amd_hip
+    )
     with device_context(x_q.device):
         int8_moe_gemv_kernel[grid](
             x_u32, x_scale.reshape(-1), w_q, w_scale,
             None if batched else routing.topk_ids_flat,
             None if batched else routing.expert_to_slot,
-            routing.tile_slots, routing.tile_pair_ids, output,
-            out_features, k_vec, w_slot_stride_vec, w_scale.stride(0),
-            routing.num_experts, num_slots, routing.num_pairs, routing.top_k, grid_tiles, split_k,
-            block_m=schedule.block_m, warps_n=schedule.warps_n, vec_u32=vec_u32,
-            batched=batched, has_slot_map=False if batched else routing.has_slot_map,
-            per_expert_input=per_expert_input, is_splitk=is_splitk, is_amd_hip=is_amd_hip,
-            num_warps=schedule.warps_n,
+            routing.tile_slots, routing.tile_pair_ids, output, out_features, k_vec, w_stride,
+            w_scale.stride(0), routing.num_experts, num_slots, routing.num_pairs, routing.top_k,
+            grid_tiles, split_k, **const, num_warps=schedule.warps_n,
         )  # fmt: skip
 
 
@@ -803,17 +727,15 @@ def launch_int8_down_fused(  # noqa: PLR0913 - launches fused INT8 down_proj + r
     """Launch shared fused sparse-decode Gluon ConvRot INT8 ``down_proj`` + weighted reduce."""
     if out_features <= 0 or in_features <= 0 or output.shape[0] <= 0:
         return
-    x_u32, vec_u32, k_vec, w_slot_stride_vec = _prepare_gemv_u32_args(x_q, w_q, in_features)
+    x_u32, vec_u32, k_vec, w_stride = _prepare_gemv_u32_args(x_q, w_q, in_features)
     grid = (triton.cdiv(out_features, schedule.warps_n * schedule.rows_per_warp), output.shape[0])
+    const = _int8_down_fused_const(schedule, vec_u32, routing.has_slot_map, accumulate, is_amd_hip)
     with device_context(x_q.device):
         int8_moe_down_fused_kernel[grid](
-            x_u32, x_scale.reshape(-1), w_q, w_scale,
-            routing.topk_ids_flat, topk_weights_flat, routing.expert_to_slot, output,
-            out_features, output.stride(0), k_vec, w_slot_stride_vec, w_scale.stride(0),
-            routing.num_experts, num_slots, routing.top_k,
-            warps_n=schedule.warps_n, rows_per_warp=schedule.rows_per_warp, vec_u32=vec_u32,
-            has_slot_map=routing.has_slot_map, accumulate=accumulate, is_amd_hip=is_amd_hip,
-            num_warps=schedule.warps_n,
+            x_u32, x_scale.reshape(-1), w_q, w_scale, routing.topk_ids_flat, topk_weights_flat,
+            routing.expert_to_slot, output, out_features, output.stride(0), k_vec, w_stride,
+            w_scale.stride(0), routing.num_experts, num_slots, routing.top_k,
+            **const, num_warps=schedule.warps_n,
         )  # fmt: skip
 
 
@@ -830,19 +752,19 @@ def compile_int8_gemv(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile the shared Gluon ConvRot INT8 MoE GEMV kernel offline."""
+    const = _int8_gemv_const(
+        schedule,
+        resolve_int8_vec_u32(in_features),
+        batched,
+        has_slot_map,
+        per_expert_input,
+        is_splitk,
+        target.backend == "hip",
+    )
     return compile_gluon(
         int8_moe_gemv_kernel,
         target,
-        constexprs={
-            "block_m": schedule.block_m,
-            "warps_n": schedule.warps_n,
-            "vec_u32": resolve_int8_vec_u32(in_features),
-            "batched": batched,
-            "has_slot_map": False if batched else has_slot_map,
-            "per_expert_input": per_expert_input,
-            "is_splitk": is_splitk,
-            "is_amd_hip": target.backend == "hip",
-        },
+        constexprs=const,
         overrides={
             "topk_ids_ptr": opt_ptr(not batched, "*i64"),
             "expert_to_slot_ptr": opt_ptr(not batched and has_slot_map, "*i64"),
@@ -867,17 +789,17 @@ def compile_int8_down_fused(
 ) -> triton.compiler.CompiledKernel:
     """Compile shared fused sparse-decode Gluon ConvRot INT8 ``down_proj`` + reduce offline."""
     out_ty = TRITON_FLOAT_POINTER_TYPES[logical_dtype]
+    const = _int8_down_fused_const(
+        schedule,
+        resolve_int8_vec_u32(in_features),
+        has_slot_map,
+        accumulate,
+        target.backend == "hip",
+    )
     return compile_gluon(
         int8_moe_down_fused_kernel,
         target,
-        constexprs={
-            "warps_n": schedule.warps_n,
-            "rows_per_warp": schedule.rows_per_warp,
-            "vec_u32": resolve_int8_vec_u32(in_features),
-            "has_slot_map": has_slot_map,
-            "accumulate": accumulate,
-            "is_amd_hip": target.backend == "hip",
-        },
+        constexprs=const,
         overrides={
             "topk_weights_ptr": out_ty,
             "expert_to_slot_ptr": opt_ptr(has_slot_map, "*i64"),
@@ -890,10 +812,13 @@ def compile_int8_down_fused(
 
 
 __all__ = [
+    "activate_constexprs",
     "build_kernel_source",
     "compile_gluon",
     "compile_int8_down_fused",
     "compile_int8_gemv",
+    "int8_activate_quant_constexprs",
+    "int8_grouped_gemm_opts",
     "int8_prefill_compiler_options",
     "launch_activate",
     "launch_int8_activate_quant",
@@ -907,4 +832,6 @@ __all__ = [
     "launch_weighted_reduce",
     "opt_ptr",
     "resolve_int8_activate_plan",
+    "unquantized_grouped_gemm_opts",
+    "weighted_reduce_opts",
 ]

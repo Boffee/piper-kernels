@@ -25,7 +25,7 @@ def test_stage_vocabularies_and_canonical_arch_coverage() -> None:
         "epilogue",
     }
     assert set(nv_tuning.VENDOR_STAGES) == {"use_pdl"}
-    assert set(amd_tuning.VENDOR_STAGES) == {"use_accumulator_seed", "coop_decode"}
+    assert set(amd_tuning.VENDOR_STAGES) == {"use_int8_accumulator_seed", "coop_decode"}
     assert contracts.SHARED_STAGES.isdisjoint(nv_tuning.VENDOR_STAGES)
     assert contracts.SHARED_STAGES.isdisjoint(amd_tuning.VENDOR_STAGES)
     assert nv_tuning.VENDOR_STAGES.isdisjoint(amd_tuning.VENDOR_STAGES)
@@ -124,20 +124,24 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
     gfx1200 = amd_tuning.ARCH_TUNINGS["gfx1200"]
     gfx1201 = amd_tuning.ARCH_TUNINGS["gfx1201"]
 
-    assert gfx1200.use_accumulator_seed is False
-    assert gfx1201.use_accumulator_seed is True
+    assert gfx1200.use_int8_accumulator_seed is False
+    assert gfx1201.use_int8_accumulator_seed is True
     assert gfx1201.epilogue.weighted_reduce_prefill_warps == 2
     assert gfx1201.epilogue.activate_prefill_narrow_warps == 2
 
-    # Reject non-bool use_accumulator_seed.
-    bad_seed: Any = replace(gfx1201, use_accumulator_seed=1)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="use_accumulator_seed"):
+    # Reject non-bool use_int8_accumulator_seed.
+    bad_seed: Any = replace(gfx1201, use_int8_accumulator_seed=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="use_int8_accumulator_seed"):
         amd_tuning.validate_tuning(bad_seed, arch="gfx1201")
 
-    # Reject coop_grid_pad_ctas=0.
+    # Reject coop_grid_pad_ctas=0 and fused_down_coop_max_bpr=4 (> 3 unrolled blocks).
     bad_coop = replace(gfx1201, coop_decode=replace(gfx1201.coop_decode, coop_grid_pad_ctas=0))
     with pytest.raises(ValueError, match="AmdCoopDecodeConfig"):
         amd_tuning.validate_tuning(bad_coop, arch="gfx1201")
+
+    bad_bpr = replace(gfx1201, coop_decode=replace(gfx1201.coop_decode, fused_down_coop_max_bpr=4))
+    with pytest.raises(ValueError, match="AmdCoopDecodeConfig"):
+        amd_tuning.validate_tuning(bad_bpr, arch="gfx1201")
 
     # Reject unbatched_max_rows > max_batched_rows.
     bad_int8 = replace(gfx1201, int8_gemv=replace(gfx1201.int8_gemv, unbatched_max_rows=8))
@@ -192,7 +196,7 @@ def test_vendor_backends_respect_make_backend_overrides() -> None:
     assert amd_backend.BACKEND.int8_accumulator_seed(gfx1200, 4096, 64) == 0
     assert amd_backend.BACKEND.int8_accumulator_seed(gfx1201, 4096, 64) != 0
     no_seed_be = amd_backend.make_backend(
-        replace(amd_tuning.ARCH_TUNINGS["gfx1201"], use_accumulator_seed=False)
+        replace(amd_tuning.ARCH_TUNINGS["gfx1201"], use_int8_accumulator_seed=False)
     )
     assert no_seed_be.int8_accumulator_seed(gfx1201, 4096, 64) == 0
     assert amd_backend.BACKEND.int8_accumulator_seed(gfx1201, 4096, 64) != 0

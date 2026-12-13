@@ -19,7 +19,7 @@ from .._tuning import (
     validate_int8_prefill_tuning,
 )
 
-VENDOR_STAGES: frozenset[str] = frozenset({"use_accumulator_seed", "coop_decode"})
+VENDOR_STAGES: frozenset[str] = frozenset({"use_int8_accumulator_seed", "coop_decode"})
 
 _VALID_BLOCK_SIZES = (16, 32, 64, 128, 256)
 _VALID_INT8_GEMV_WARPS = (2, 4, 8)
@@ -126,7 +126,7 @@ class AmdTrellisGluonTuning:
 class AmdArchTuning:
     """Complete per-GPU AMD RDNA4 tuning table for MoE FFN operators."""
 
-    use_accumulator_seed: bool
+    use_int8_accumulator_seed: bool
     coop_decode: AmdCoopDecodeConfig
     int8_prefill: Int8PrefillTuning
     int8_gemv: AmdInt8GemvConfig
@@ -144,7 +144,7 @@ def _validate_coop_decode(cfg: AmdCoopDecodeConfig, *, label: str) -> None:
         or not _is_exact_int(cfg.fused_down_coop_min_top_k)
         or cfg.fused_down_coop_min_top_k < 2
         or not _is_exact_int(cfg.fused_down_coop_max_bpr)
-        or not 1 <= cfg.fused_down_coop_max_bpr <= 4
+        or not 1 <= cfg.fused_down_coop_max_bpr <= 3
     ):
         raise ValueError(f"{label}: invalid AmdCoopDecodeConfig: {cfg}")
 
@@ -276,9 +276,10 @@ def _validate_trellis_gluon(gl: AmdTrellisGluonTuning, *, label: str) -> None:
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and table-completeness invariants for an AMD MoE tuning table."""
     label = arch or "amd"
-    if not _is_exact_bool(tuning.use_accumulator_seed):
+    if not _is_exact_bool(tuning.use_int8_accumulator_seed):
         raise ValueError(
-            f"{label}: use_accumulator_seed must be a bool, got {tuning.use_accumulator_seed!r}"
+            f"{label}: use_int8_accumulator_seed must be a bool, "
+            f"got {tuning.use_int8_accumulator_seed!r}"
         )
     _validate_coop_decode(tuning.coop_decode, label=label)
     validate_int8_prefill_tuning(tuning.int8_prefill, label=label)

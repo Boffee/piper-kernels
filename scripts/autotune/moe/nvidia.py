@@ -8,6 +8,7 @@ from functools import cache
 
 import torch
 
+from piper_kernels._input_activations import InputActivation
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._moe import dispatch as moe_dispatch
 from piper_kernels.ops._moe._nvidia import backend as nv_backend
@@ -22,7 +23,6 @@ from piper_kernels.ops._moe._tuning import (
 from piper_kernels.ops._moe.kernels import (
     int8_moe_down_fused_kernel,
     int8_moe_gemv_kernel,
-    int8_moe_grouped_gemm_kernel,
 )
 
 from ..engine import (
@@ -39,53 +39,30 @@ from ..engine import (
 )
 from ._harness import (
     EPILOGUE_SPACE,
+    MoEFixture,
     MoEWorkloadSpec,
     build_epilogue_harness,
+    build_int8_prefill_harness,
     build_int8_prefill_rules,
     build_moe_stage_harness,
+    build_trellis_gluon_harness,
     make_moe_fixture,
     make_moe_runner,
 )
 
 _NV_INT8_PREFILL_SHAPES: tuple[int, ...] = (16, 32, 128)
 
-_NV_INT8_GEMV_WORKLOADS: tuple[MoEWorkloadSpec, ...] = (
+_NV_INT8_GEMV_WORKLOADS: tuple[MoEWorkloadSpec, ...] = tuple(
     MoEWorkloadSpec(
-        rows=1,
+        rows=rows,
         num_slots=8,
         hidden_size=2048,
         intermediate_size=1024,
         top_k=2,
         weight_kind="convrot_int8",
-    ),
-    MoEWorkloadSpec(
-        rows=8,
-        num_slots=8,
-        hidden_size=2048,
-        intermediate_size=1024,
-        top_k=2,
-        weight_kind="convrot_int8",
-    ),
-    MoEWorkloadSpec(
-        rows=16,
-        num_slots=8,
-        hidden_size=2048,
-        intermediate_size=1024,
-        top_k=2,
-        weight_kind="convrot_int8",
-    ),
-    MoEWorkloadSpec(
-        rows=32,
-        num_slots=8,
-        hidden_size=2048,
-        intermediate_size=1024,
-        top_k=2,
-        weight_kind="convrot_int8",
-    ),
+    )
+    for rows in (1, 8, 16, 32)
 )
-
-_NV_INT8_GEMV_SPILL_M1: tuple[MoEWorkloadSpec, ...] = (_NV_INT8_GEMV_WORKLOADS[0],)
-_NV_INT8_GEMV_SPILL_BATCH: tuple[MoEWorkloadSpec, ...] = (_NV_INT8_GEMV_WORKLOADS[1],)
 
 type _NvTrellisGemvShape = tuple[bool, bool, int]
 
@@ -124,64 +101,30 @@ _NV_PDL_WORKLOADS: tuple[MoEWorkloadSpec, ...] = (
 )
 
 
+def _require_nv_prod(target: AcceleratorTarget) -> nv_tuning.NvidiaArchTuning:
+    prod = nv_tuning.resolve_arch_tuning(target)
+    if prod is None:
+        raise ValueError(f"Unsupported NVIDIA target {target}")
+    return prod
+
+
 # ---------------------------------------------------------------------------
 # NVIDIA INT8 grouped prefill (writable -> int8_prefill.rules)
 # ---------------------------------------------------------------------------
 
 
-def _int8_prefill_workloads(avg_m: int) -> tuple[MoEWorkloadSpec, ...]:
-    rows = avg_m * 4
-    return (
-        MoEWorkloadSpec(
-            rows=rows,
-            num_slots=8,
-            hidden_size=2048,
-            intermediate_size=1024,
-            top_k=2,
-            weight_kind="convrot_int8",
-        ),
-        MoEWorkloadSpec(
-            rows=rows,
-            num_slots=8,
-            hidden_size=4096,
-            intermediate_size=2048,
-            top_k=2,
-            weight_kind="convrot_int8",
-        ),
-    )
-
-
 def _prepare_nv_int8_prefill(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[int, Int8PrefillConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-
-    @cache
-    def make_be(cfg: Int8PrefillConfig) -> nv_backend.NvidiaMoEBackend:
-        return nv_backend.make_backend(
+    prod = _require_nv_prod(target)
+    make_be = cache(
+        lambda cfg: nv_backend.make_backend(
             replace(
                 prod, int8_prefill=replace(prod.int8_prefill, rules=(Int8PrefillRule(cfg=cfg),))
             )
         )
-
-    spill_fix = make_moe_fixture(dev, _int8_prefill_workloads(32)[0], seed=701)
-
-    def spills(_avg_m: int, cfg: Int8PrefillConfig) -> int:
-        be = make_be(cfg)
-        return triton_spills(
-            int8_moe_grouped_gemm_kernel,
-            [lambda: moe_dispatch.run_moe_ffn(spill_fix.operands, backend=be)],
-        )
-
-    def runners(avg_m: int) -> list[Callable[[Int8PrefillConfig], torch.Tensor]]:
-        return [
-            make_moe_runner(make_be, make_moe_fixture(dev, spec, seed=100 + avg_m + idx))
-            for idx, spec in enumerate(_int8_prefill_workloads(avg_m))
-        ]
-
-    return StageHarness(runners=runners, spills=spills)
+    )
+    return build_int8_prefill_harness(dev, make_be=make_be, spill_avg_m=32, seed_spill=701)
 
 
 INT8_PREFILL = register_stage(
@@ -229,17 +172,15 @@ INT8_PREFILL = register_stage(
 def _prepare_nv_int8_gemv(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[str, nv_tuning.NvidiaInt8GemvConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
+    prod = _require_nv_prod(target)
     make_be = cache(lambda cfg: nv_backend.make_backend(replace(prod, int8_gemv=cfg)))
     return build_moe_stage_harness(
         dev,
         target,
         workloads=_NV_INT8_GEMV_WORKLOADS,
         spill_pairs=(
-            (int8_moe_gemv_kernel, _NV_INT8_GEMV_SPILL_BATCH),
-            (int8_moe_down_fused_kernel, _NV_INT8_GEMV_SPILL_M1),
+            (int8_moe_gemv_kernel, (_NV_INT8_GEMV_WORKLOADS[1],)),
+            (int8_moe_down_fused_kernel, (_NV_INT8_GEMV_WORKLOADS[0],)),
         ),
         make_be=make_be,
         seed_base=200,
@@ -308,37 +249,49 @@ def _nv_trellis_gemv_candidate_rule(
 
 
 def _nv_trellis_gemv_workloads(shape: _NvTrellisGemvShape) -> tuple[MoEWorkloadSpec, ...]:
-    batched, _is_down, bs = shape
-    rows = 4 if batched else 1
-    top_k = 2 if batched else 4
-    return (
+    batched, is_down, bs = shape
+    if batched:
+        specs: tuple[tuple[int, int, int, int, InputActivation], ...] = (
+            (4, 2048, 1024, 2, "swiglu"),
+            (4, 4096, 2048, 2, "swiglu"),
+        )
+    elif not is_down:
+        # Unbatched up_proj: gelu_tanh runs trellis_moe_dp4a_w8a8_gemv_kernel (num_warps,
+        # rows_per_warp, maxnreg) while swiglu runs trellis_moe_dp4a_w8a8_up_swiglu_kernel
+        # (fused_maxnreg).
+        specs = (
+            (1, 2048, 1024, 4, "gelu_tanh"),
+            (1, 2048, 1024, 4, "swiglu"),
+            (1, 4096, 2048, 4, "swiglu"),
+        )
+    else:
+        # Unbatched down_proj: top_k=1 disables use_fused_down so down_proj runs unfused
+        # trellis_moe_dp4a_w8a8_gemv_kernel (num_warps, rows_per_warp, maxnreg), while top_k=4
+        # runs trellis_moe_dp4a_w8a8_down_fused_kernel (fused_maxnreg).
+        specs = (
+            (1, 2048, 1024, 1, "swiglu"),
+            (1, 2048, 1024, 4, "swiglu"),
+            (1, 4096, 2048, 4, "swiglu"),
+        )
+    return tuple(
         MoEWorkloadSpec(
             rows=rows,
             num_slots=8,
-            hidden_size=2048,
-            intermediate_size=1024,
-            top_k=top_k,
+            hidden_size=h,
+            intermediate_size=inter,
+            top_k=tk,
             weight_kind="convrot_trellis",
             block_size=bs,
-        ),
-        MoEWorkloadSpec(
-            rows=rows,
-            num_slots=8,
-            hidden_size=4096,
-            intermediate_size=2048,
-            top_k=top_k,
-            weight_kind="convrot_trellis",
-            block_size=bs,
-        ),
+            activation_fn=act,
+        )
+        for rows, h, inter, tk, act in specs
     )
 
 
 def _prepare_nv_trellis_gemv(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[_NvTrellisGemvShape, nv_tuning.NvidiaTrellisGemvConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
+    prod = _require_nv_prod(target)
 
     @cache
     def make_be(
@@ -352,31 +305,47 @@ def _prepare_nv_trellis_gemv(
             )
         )
 
-    spill_cache: dict[tuple[bool, int], MoEWorkloadSpec] = {
-        (batched, bs): _nv_trellis_gemv_workloads((batched, False, bs))[0]
-        for batched in (False, True)
-        for bs in (256, 128, 64)
-    }
+    fixture_by_spec: dict[MoEWorkloadSpec, MoEFixture] = {}
+
+    def _get_spill_fixture(spec: MoEWorkloadSpec) -> MoEFixture:
+        if spec not in fixture_by_spec:
+            fixture_by_spec[spec] = make_moe_fixture(dev, spec, seed=720 + len(fixture_by_spec))
+        return fixture_by_spec[spec]
+
     spill_fixtures = {
-        key: make_moe_fixture(dev, spec, seed=720 + int(key[0]) * 31 + key[1])
-        for key, spec in spill_cache.items()
+        shape: tuple(
+            _get_spill_fixture(spec)
+            for spec in _nv_trellis_gemv_workloads(shape)[: (1 if shape[0] else 2)]
+        )
+        for shape in _NV_TRELLIS_GEMV_SHAPES
     }
 
     def spills(shape: _NvTrellisGemvShape, cfg: nv_tuning.NvidiaTrellisGemvConfig) -> int:
-        batched, is_down, bs = shape
+        batched, is_down, _bs = shape
         be = make_be(shape, cfg)
-        fix = spill_fixtures[(batched, bs)]
-        probe: list[Callable[[], object]] = [
-            lambda: moe_dispatch.run_moe_ffn(fix.operands, backend=be)
-        ]
+        fixes = spill_fixtures[shape]
         if batched:
-            return triton_spills(nv_kernels.trellis_moe_dp4a_w8a8_gemv_kernel, probe)
-        kernel = (
+            fix = fixes[0]
+            return triton_spills(
+                nv_kernels.trellis_moe_dp4a_w8a8_gemv_kernel,
+                [lambda: moe_dispatch.run_moe_ffn(fix.operands, backend=be)],
+            )
+        unfused_fix, fused_fix = fixes
+        fused_kernel = (
             nv_kernels.trellis_moe_dp4a_w8a8_down_fused_kernel
             if is_down
             else nv_kernels.trellis_moe_dp4a_w8a8_up_swiglu_kernel
         )
-        return triton_spills(kernel, probe)
+        return max(
+            triton_spills(
+                nv_kernels.trellis_moe_dp4a_w8a8_gemv_kernel,
+                [lambda: moe_dispatch.run_moe_ffn(unfused_fix.operands, backend=be)],
+            ),
+            triton_spills(
+                fused_kernel,
+                [lambda: moe_dispatch.run_moe_ffn(fused_fix.operands, backend=be)],
+            ),
+        )
 
     def runners(
         shape: _NvTrellisGemvShape,
@@ -520,9 +489,7 @@ def _nv_trellis_gluon_workloads(shape: _NvTrellisGluonShape) -> tuple[MoEWorkloa
 def _prepare_nv_trellis_gluon(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[_NvTrellisGluonShape, nv_tuning.NvidiaTrellisGluonConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
+    prod = _require_nv_prod(target)
 
     @cache
     def make_be(
@@ -542,33 +509,14 @@ def _prepare_nv_trellis_gluon(
             )
         )
 
-    spill_fixtures = {
-        is_bs256: make_moe_fixture(
-            dev, _nv_trellis_gluon_workloads((is_bs256, 32))[0], seed=760 + int(is_bs256)
-        )
-        for is_bs256 in (True, False)
-    }
-
-    def spills(shape: _NvTrellisGluonShape, cfg: nv_tuning.NvidiaTrellisGluonConfig) -> int:
-        be = make_be(shape, cfg)
-        fix = spill_fixtures[shape[0]]
-        return triton_spills(
-            nv_kernels.trellis_moe_gluon_w8a8_kernel,
-            [lambda: moe_dispatch.run_moe_ffn(fix.operands, backend=be)],
-        )
-
-    def runners(
-        shape: _NvTrellisGluonShape,
-    ) -> list[Callable[[nv_tuning.NvidiaTrellisGluonConfig], torch.Tensor]]:
-        return [
-            make_moe_runner(
-                lambda cfg, s=shape: make_be(s, cfg),
-                make_moe_fixture(dev, spec, seed=400 + int(shape[0]) * 100 + shape[1] + idx),
-            )
-            for idx, spec in enumerate(_nv_trellis_gluon_workloads(shape))
-        ]
-
-    return StageHarness(runners=runners, spills=spills)
+    return build_trellis_gluon_harness(
+        dev,
+        kernel=nv_kernels.trellis_moe_gluon_w8a8_kernel,
+        make_be=make_be,
+        workloads_for_shape=_nv_trellis_gluon_workloads,
+        spill_avg_m=32,
+        seed_spill=760,
+    )
 
 
 TRELLIS_GLUON = register_stage(
@@ -622,9 +570,7 @@ TRELLIS_GLUON = register_stage(
 def _prepare_nv_epilogue(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[str, EpilogueConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
+    prod = _require_nv_prod(target)
     make_be = cache(lambda cfg: nv_backend.make_backend(replace(prod, epilogue=cfg)))
     return build_epilogue_harness(dev, target, make_be=make_be)
 
@@ -657,9 +603,7 @@ EPILOGUE = register_stage(
 
 
 def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, bool]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
+    prod = _require_nv_prod(target)
     make_be = cache(lambda on: nv_backend.make_backend(replace(prod, use_pdl=on)))
     return build_moe_stage_harness(
         dev,
