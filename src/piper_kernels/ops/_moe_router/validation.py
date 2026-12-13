@@ -10,6 +10,7 @@ from typing import Literal, cast
 
 import torch
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import require_strided, validate_finite_float
 from piper_kernels.weights._convrot._prepare import (
     validate_convrot_prep_args,
@@ -278,10 +279,25 @@ def validate_moe_router_prepare_for(
     )
 
 
+def supports_moe_router_target(device: torch.device) -> bool:
+    """Return True when ``device``'s accelerator target supports native ``moe_router`` kernels."""
+    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
+
+
+def require_supported_moe_router_device(device: torch.device, *, check_target: bool) -> None:
+    """Reject CPU and unsupported GPU targets before launching or mutating."""
+    if device.type not in ("cuda", "meta") or (
+        check_target and device.type == "cuda" and not supports_moe_router_target(device)
+    ):
+        raise ValueError(f"moe_router requires a supported CUDA or ROCm GPU, got {device}")
+
+
 __all__ = [
     "SUPPORTED_DTYPES",
     "SUPPORTED_SCORING",
     "MoERouterScoring",
+    "require_supported_moe_router_device",
+    "supports_moe_router_target",
     "validate_moe_router",
     "validate_moe_router_convrot_prep",
     "validate_moe_router_prepare_for",

@@ -1108,7 +1108,7 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
 
     for fn in m1_calls:
         _, launched = _run_and_capture(fn)
-        assert launched == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
+        assert launched == ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
 
     # Multi-token same-dtype BF16: SM8x keeps M<=4 (routed-only) and M<=8 (shared-gate) on
     # Split-K SIMT and switches to TC above; SM12x and AMD HIP use TC/WMMA from M>=2.
@@ -1116,14 +1116,14 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
         for sw in (None, sw1, sw3):
             sm8x_simt_limit = 8 if sw is not None else 4
             expected_stage1 = (
-                "_moe_router_splitk_simt_kernel"
+                "moe_router_splitk_simt_kernel"
                 if (is_sm8x and xm.shape[0] <= sm8x_simt_limit)
-                else "_moe_router_splitk_tc_kernel"
+                else "moe_router_splitk_tc_kernel"
             )
             (ids_mt, wts_mt), launched_mt = _run_and_capture(
                 lambda xm=xm, sw=sw: moe_router(xm, w, top_k=8, shared_gate_weight=sw)
             )
-            assert launched_mt == [expected_stage1, "_moe_router_reduce_topk_kernel"]
+            assert launched_mt == [expected_stage1, "moe_router_reduce_topk_kernel"]
             ref_ids_mt, ref_wts_mt = moe_router_reference(xm, w, top_k=8, shared_gate_weight=sw)
             assert torch.equal(ids_mt, ref_ids_mt)
             torch.testing.assert_close(wts_mt, ref_wts_mt, atol=2e-4, rtol=2e-4)
@@ -1133,7 +1133,7 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
     _, launched_simt = _run_and_capture(
         lambda: moe_router(x8, w_fp32, top_k=8, shared_gate_weight=sw1)
     )
-    assert launched_simt == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
+    assert launched_simt == ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
 
     # Large-batch prefill uses BLAS + single fused-SG Stage-2 launch (no separate shared-gate mm).
     x128 = torch.randn(128, 2048, device=device, dtype=torch.bfloat16)
@@ -1141,7 +1141,7 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
         (ids_128, wts_128), launched_128 = _run_and_capture(
             lambda sw=sw: moe_router(x128, w, top_k=8, shared_gate_weight=sw)
         )
-        assert launched_128 == ["_moe_router_reduce_topk_kernel"]
+        assert launched_128 == ["moe_router_reduce_topk_kernel"]
         ref_ids_128, ref_wts_128 = moe_router_reference(x128, w, top_k=8, shared_gate_weight=sw)
         assert torch.equal(ids_128, ref_ids_128)
         torch.testing.assert_close(wts_128, ref_wts_128, atol=2e-4, rtol=2e-4)
@@ -1513,7 +1513,7 @@ def test_gpu_m1_wide_k_and_paired_shared_gate_regimes(
             x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw
         )
         torch.cuda.synchronize()
-    assert launched == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
+    assert launched == ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
 
     ref_ids, ref_wts = moe_router_reference(
         x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw
@@ -1710,11 +1710,11 @@ def test_gpu_prepare_for_parity_and_launches(m: int, hidden_size: int, group_siz
         torch.testing.assert_close(prep.scale, ref_prep.scale, atol=1e-5, rtol=1e-5)
         is_sm8x = torch.version.hip is None and torch.cuda.get_device_capability(device)[0] < 12
         if m == 1 or (is_sm8x and m <= 8):
-            assert launched == ["_moe_router_splitk_simt_kernel", "_moe_router_reduce_topk_kernel"]
+            assert launched == ["moe_router_splitk_simt_kernel", "moe_router_reduce_topk_kernel"]
         elif m <= 64:
-            assert launched == ["_moe_router_splitk_tc_kernel", "_moe_router_reduce_topk_kernel"]
+            assert launched == ["moe_router_splitk_tc_kernel", "moe_router_reduce_topk_kernel"]
         else:
-            assert launched == ["_moe_router_reduce_topk_kernel"]
+            assert launched == ["moe_router_reduce_topk_kernel"]
 
     # Dense 3-D prepare_for returns format="dense" with zero extra rotation.
     ids_d, wts_d, prep_d = moe_router(

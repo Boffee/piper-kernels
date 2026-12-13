@@ -1,0 +1,160 @@
+"""AMD RDNA4 1-shot planner backend bridging ``tuning.json`` to ``MoERouterPlan``."""
+
+from __future__ import annotations
+
+from piper_kernels._triton.targets import AcceleratorTarget
+
+from ..contracts import (
+    MoERouterInputs,
+    MoERouterPlan,
+    MoERouterSplitKPlan,
+    MoERouterTopKPlan,
+)
+from .tuning import (
+    AmdArchTuning,
+    compute_split_k,
+    fits_triton_topk,
+    next_pow2,
+    resolve_arch_tuning,
+    resolve_topk_dims,
+)
+
+
+class AmdBackend:
+    """1-shot AMD RDNA4 ``moe_router`` planner bound to ``tuning.json`` or an override."""
+
+    def __init__(self, arch: AmdArchTuning | None = None) -> None:
+        self._arch = arch
+
+    def _resolve_arch(self, target: AcceleratorTarget) -> AmdArchTuning | None:
+        resolved = resolve_arch_tuning(target)
+        return None if resolved is None else (resolved if self._arch is None else self._arch)
+
+    def plan(
+        self,
+        target: AcceleratorTarget,
+        inputs: MoERouterInputs,
+        *,
+        num_sms: int = 0,
+    ) -> MoERouterPlan:
+        """Resolve Stage-1 Split-K WMMA/SIMT tiles, Stage-2 top-k dims, and RDNA4 launch flags."""
+        arch = self._resolve_arch(target)
+        if arch is None:
+            raise ValueError(f"moe_router has no AMD RDNA4 tuning for {target}")
+        if not fits_triton_topk(inputs.num_experts, inputs.top_k, inputs.num_shared_experts):
+            return MoERouterPlan(
+                splitk=None,
+                topk=None,
+                use_pdl=False,
+                lds_only_fences=True,
+                wave32_prep_grid=True,
+            )
+
+        block_e, block_k_out, block_s, topk_warps = resolve_topk_dims(
+            arch.topk,
+            num_experts=inputs.num_experts,
+            top_k=inputs.top_k,
+            num_shared_experts=inputs.num_shared_experts,
+        )
+        topk_plan = MoERouterTopKPlan(
+            block_e=block_e,
+            block_k=block_k_out,
+            block_s=block_s,
+            num_warps=topk_warps,
+        )
+
+        tc = arch.tc
+        simt = arch.simt
+        use_tc = inputs.rows >= 2 and inputs.is_same_16bit
+        splitk_limit = tc.max_rows if use_tc else simt.max_rows
+        if inputs.rows > splitk_limit:
+            return MoERouterPlan(
+                splitk=None,
+                topk=topk_plan,
+                use_pdl=False,
+                lds_only_fences=True,
+                wave32_prep_grid=True,
+            )
+
+        eff_wgps = num_sms if num_sms > 0 else 32
+        if use_tc:
+            num_n_tiles = (inputs.num_experts + tc.block_n - 1) // tc.block_n
+            max_sk = (
+                8
+                if (
+                    inputs.rows > 32
+                    or inputs.num_experts >= 512
+                    or (inputs.num_experts >= 256 and inputs.hidden_size <= 2048)
+                )
+                else 16
+            )
+            split_k, total_k_tiles = compute_split_k(
+                hidden_size=inputs.hidden_size,
+                rows=inputs.rows,
+                block_m=tc.block_m,
+                block_k=tc.block_k,
+                num_n_tiles=num_n_tiles,
+                target_ctas=eff_wgps * tc.ctas_per_wgp,
+                max_sk=max_sk,
+            )
+            num_stages = tc.max_stages if total_k_tiles > split_k else 1
+            splitk_plan = MoERouterSplitKPlan(
+                mode="tc",
+                block_m=tc.block_m,
+                block_n=tc.block_n,
+                block_k=tc.block_k,
+                split_k=split_k,
+                num_warps=tc.num_warps,
+                num_stages=num_stages,
+            )
+        else:
+            is_fp32_weight = inputs.has_fp32_routed_weight or inputs.has_fp32_shared_gate
+            block_m = 1 if inputs.rows == 1 else min(16, next_pow2(inputs.rows))
+            max_block_k = (
+                (512 if is_fp32_weight else 1024)
+                if inputs.rows == 1
+                else simt.multi_row_max_block_k
+            )
+            block_k = min(max_block_k, max(64, next_pow2(inputs.hidden_size)))
+            num_n_tiles = inputs.num_experts + inputs.num_shared_gates
+            max_sk = (
+                8
+                if (inputs.hidden_size >= 4096 and inputs.rows <= 16)
+                else (4 if inputs.rows <= 16 else 2)
+            )
+            split_k, _ = compute_split_k(
+                hidden_size=inputs.hidden_size,
+                rows=inputs.rows,
+                block_m=block_m,
+                block_k=block_k,
+                num_n_tiles=num_n_tiles,
+                target_ctas=eff_wgps * simt.ctas_per_wgp,
+                max_sk=max_sk,
+            )
+            splitk_plan = MoERouterSplitKPlan(
+                mode="simt",
+                block_m=block_m,
+                block_n=1,
+                block_k=block_k,
+                split_k=split_k,
+                num_warps=simt.num_warps,
+                num_stages=1,
+            )
+
+        return MoERouterPlan(
+            splitk=splitk_plan,
+            topk=topk_plan,
+            use_pdl=False,
+            lds_only_fences=True,
+            wave32_prep_grid=True,
+        )
+
+
+def make_backend(arch: AmdArchTuning | None = None) -> AmdBackend:
+    """Construct an AMD RDNA4 ``moe_router`` planner bound to ``arch`` or ``tuning.json``."""
+    return AmdBackend(arch=arch)
+
+
+BACKEND = make_backend()
+
+__all__ = ["BACKEND", "AmdBackend", "make_backend"]

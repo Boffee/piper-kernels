@@ -1,0 +1,50 @@
+{
+  "sm80": {
+    "provenance": {"source": "manual"},
+    "use_pdl": false,
+    "tc": {
+      "min_rows_routed": 5,
+      "min_rows_shared_gate": 9,
+      "max_rows": 64,
+      "block_m": 16,
+      "ctas_per_sm": 2,
+      "num_warps": 4,
+      "max_stages": 1
+    },
+    "simt": {
+      "max_rows": 32,
+      "ctas_per_sm": 6,
+      "num_warps": 4,
+      "multi_row_512_max_bm": 4
+    },
+    "topk": {
+      "small_e_warps": 4,
+      "large_e_warps": 8
+    }
+  },
+  "sm86": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  },
+  "sm89": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  },
+  "sm120": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"},
+    "use_pdl": true,
+    "tc": {
+      "min_rows_routed": 2,
+      "min_rows_shared_gate": 2,
+      "max_stages": 2
+    },
+    "simt": {
+      "multi_row_512_max_bm": 0
+    }
+  },
+  "sm121": {
+    "inherits": "sm120",
+    "provenance": {"source": "manual"}
+  }
+}

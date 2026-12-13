@@ -7,16 +7,20 @@ from typing import overload
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._triton import runtime
-from piper_kernels._validation import reject_autograd
+from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
 from piper_kernels.weights._convrot._prepare import wrap_prepared_activation
 
-from . import kernels
+from . import dispatch
 from .validation import (
     MoERouterScoring,
+    require_supported_moe_router_device,
     validate_moe_router,
     validate_moe_router_convrot_prep,
     validate_moe_router_prepare_for,
+)
+
+_PREVALIDATED_MOE_ROUTER: PrevalidationSlot[tuple[MoERouterScoring, float, int, int]] = (
+    PrevalidationSlot("moe_router_validated_state")
 )
 
 
@@ -54,40 +58,38 @@ def _moe_router_op(  # noqa: PLR0913, PLR0917
     convrot_group_size: int = 0,
     convrot_input_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    reject_autograd(
-        input,
-        weight,
-        bias,
-        correction_bias,
-        shared_gate_weight,
-        convrot_input_scale,
-        operator="moe_router",
-    )
-    resolved_scoring, resolved_scale, resolved_shared = validate_moe_router(
-        input,
-        weight,
-        top_k=top_k,
-        bias=bias,
-        scoring=scoring,
-        renormalize=renormalize,
-        correction_bias=correction_bias,
-        scaling_factor=scaling_factor,
-        num_shared_experts=num_shared_experts,
-        shared_gate_weight=shared_gate_weight,
-    )
-    resolved_group_size = validate_moe_router_convrot_prep(
-        convrot_group_size,
-        convrot_input_scale,
-        hidden_size=input.shape[-1],
-        device=input.device,
-    )
+    tensors = (input, weight, bias, correction_bias, shared_gate_weight, convrot_input_scale)
+    cached = _PREVALIDATED_MOE_ROUTER.consume(tensors)
+    if cached is None:
+        reject_autograd(*tensors, operator="moe_router")
+        resolved_scoring, resolved_scale, resolved_shared = validate_moe_router(
+            input,
+            weight,
+            top_k=top_k,
+            bias=bias,
+            scoring=scoring,
+            renormalize=renormalize,
+            correction_bias=correction_bias,
+            scaling_factor=scaling_factor,
+            num_shared_experts=num_shared_experts,
+            shared_gate_weight=shared_gate_weight,
+        )
+        resolved_group_size = validate_moe_router_convrot_prep(
+            convrot_group_size,
+            convrot_input_scale,
+            hidden_size=input.shape[-1],
+            device=input.device,
+        )
+        require_supported_moe_router_device(
+            input.device, check_target=not is_fake_or_compiling(tensors)
+        )
+    else:
+        resolved_scoring, resolved_scale, resolved_shared, resolved_group_size = cached
     total_k = top_k + resolved_shared
     if input.device.type == "meta":
         return _alloc_router_outputs(input, total_k=total_k, convrot_group_size=resolved_group_size)
-    if input.device.type != "cuda" or not runtime.supports_device(input.device):
-        raise ValueError(f"moe_router requires a supported CUDA or ROCm GPU, got {input.device}")
 
-    return kernels.moe_router_gpu(
+    return dispatch.moe_router_dispatch(
         input,
         weight,
         top_k=top_k,
@@ -138,8 +140,7 @@ def _moe_router_fake(  # noqa: PLR0913, PLR0917
         hidden_size=input.shape[-1],
         device=input.device,
     )
-    if input.device.type not in ("cuda", "meta"):
-        raise ValueError(f"moe_router requires a supported CUDA or ROCm GPU, got {input.device}")
+    require_supported_moe_router_device(input.device, check_target=False)
     return _alloc_router_outputs(
         input, total_k=top_k + resolved_shared, convrot_group_size=resolved_group_size
     )
@@ -288,30 +289,43 @@ def moe_router(  # noqa: PLR0913
         convrot_group_size, convrot_input_scale = validate_moe_router_prepare_for(
             prepare_for, input=input
         )
-    if input.device.type not in ("cuda", "meta"):
-        raise ValueError(f"moe_router requires a supported CUDA or ROCm GPU, got {input.device}")
-    topk_ids, topk_weights, prep_qdata, prep_scale = torch.ops.piper_kernels.moe_router.default(
-        input,
-        weight,
-        top_k,
-        bias,
-        resolved_scoring,
-        renormalize,
-        correction_bias,
-        resolved_scale,
-        resolved_shared,
-        shared_gate_weight,
+    if convrot_input_scale is not None:
+        reject_autograd(convrot_input_scale, operator="moe_router")
+    resolved_group_size = validate_moe_router_convrot_prep(
         convrot_group_size,
         convrot_input_scale,
+        hidden_size=input.shape[-1],
+        device=input.device,
     )
+    tensors = (input, weight, bias, correction_bias, shared_gate_weight, convrot_input_scale)
+    require_supported_moe_router_device(
+        input.device, check_target=not is_fake_or_compiling(tensors)
+    )
+    with _PREVALIDATED_MOE_ROUTER.bind(
+        tensors, (resolved_scoring, resolved_scale, resolved_shared, resolved_group_size)
+    ):
+        topk_ids, topk_weights, prep_qdata, prep_scale = torch.ops.piper_kernels.moe_router.default(
+            input,
+            weight,
+            top_k,
+            bias,
+            resolved_scoring,
+            renormalize,
+            correction_bias,
+            resolved_scale,
+            resolved_shared,
+            shared_gate_weight,
+            resolved_group_size,
+            convrot_input_scale,
+        )
     if prepare_for is None:
         return topk_ids, topk_weights
     prepared = wrap_prepared_activation(
-        prep_qdata if convrot_group_size > 0 else input,
+        prep_qdata if resolved_group_size > 0 else input,
         logical_dtype=input.dtype,
         leading_shape=tuple(input.shape[:-1]),
         in_features=input.shape[-1],
-        group_size=convrot_group_size,
+        group_size=resolved_group_size,
         scale=prep_scale,
         input_scale_source=convrot_input_scale,
         clone_dense=prepare_for.ndim == 3,

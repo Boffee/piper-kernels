@@ -6,18 +6,29 @@ from typing import Any, Literal, overload
 
 import torch
 
-from piper_kernels._triton import runtime
-from piper_kernels._validation import INT64_MAX, reject_autograd
+from piper_kernels._validation import (
+    INT64_MAX,
+    PrevalidationSlot,
+    is_fake_or_compiling,
+    reject_autograd,
+)
 
-from . import kernels
+from . import dispatch
 from .validation import (
     ValidatedSamplingControls,
+    require_supported_sampling_device,
     validate_speculative_verify,
     validate_top_k_top_p_sample,
 )
 
 _INT64_MIN = -(1 << 63)
 _UINT64_MAX = (1 << 64) - 1
+_PREVALIDATED_SAMPLE: PrevalidationSlot[ValidatedSamplingControls] = PrevalidationSlot(
+    "sampling_top_k_top_p_validated_state"
+)
+_PREVALIDATED_VERIFY: PrevalidationSlot[ValidatedSamplingControls] = PrevalidationSlot(
+    "sampling_speculative_verify_validated_state"
+)
 
 
 def _alloc_sample_outputs(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -224,16 +235,27 @@ def _top_k_top_p_sample_op(  # noqa: PLR0913, PLR0917
         pos,
         pos_tensor,
     )
-    controls = _validate_sample_op(
-        logits, seen_mask, token_counts, state_indices, token_bitmask, ctrl_pairs
+    tensors = (
+        logits,
+        seen_mask,
+        token_counts,
+        state_indices,
+        token_bitmask,
+        *_ctrl_tensors(ctrl_pairs),
     )
+    controls = _PREVALIDATED_SAMPLE.consume(tensors)
+    if controls is None:
+        controls = _validate_sample_op(
+            logits, seen_mask, token_counts, state_indices, token_bitmask, ctrl_pairs
+        )
+        require_supported_sampling_device(
+            logits.device,
+            operator="top_k_top_p_sample",
+            check_target=not is_fake_or_compiling(tensors),
+        )
     if logits.device.type == "meta":
         return _alloc_sample_outputs(logits)
-    if logits.device.type != "cuda" or not runtime.supports_device(logits.device):
-        raise ValueError(
-            f"top_k_top_p_sample requires a supported CUDA or ROCm GPU, got {logits.device}"
-        )
-    return kernels.launch_top_k_top_p_sample(
+    return dispatch.launch_top_k_top_p_sample(
         logits,
         controls,
         seen_mask=seen_mask,
@@ -290,10 +312,9 @@ def _top_k_top_p_sample_fake(  # noqa: PLR0913, PLR0917
         pos_tensor,
     )
     _validate_sample_op(logits, seen_mask, token_counts, state_indices, token_bitmask, ctrl_pairs)
-    if logits.device.type not in ("cuda", "meta"):
-        raise ValueError(
-            f"top_k_top_p_sample requires a supported CUDA or ROCm GPU, got {logits.device}"
-        )
+    require_supported_sampling_device(
+        logits.device, operator="top_k_top_p_sample", check_target=False
+    )
     return _alloc_sample_outputs(logits)
 
 
@@ -347,7 +368,7 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
         pos,
         pos_tensor,
     )
-    controls = _validate_verify_op(
+    tensors = (
         target_logits,
         draft_tokens,
         draft_probs,
@@ -357,15 +378,30 @@ def _speculative_verify_op(  # noqa: PLR0913, PLR0917
         token_counts,
         state_indices,
         token_bitmask,
-        ctrl_pairs,
+        *_ctrl_tensors(ctrl_pairs),
     )
+    controls = _PREVALIDATED_VERIFY.consume(tensors)
+    if controls is None:
+        controls = _validate_verify_op(
+            target_logits,
+            draft_tokens,
+            draft_probs,
+            valid_len,
+            logit_offsets,
+            seen_mask,
+            token_counts,
+            state_indices,
+            token_bitmask,
+            ctrl_pairs,
+        )
+        require_supported_sampling_device(
+            target_logits.device,
+            operator="speculative_verify",
+            check_target=not is_fake_or_compiling(tensors),
+        )
     if target_logits.device.type == "meta":
         return _alloc_verify_outputs(draft_tokens)
-    if target_logits.device.type != "cuda" or not runtime.supports_device(target_logits.device):
-        raise ValueError(
-            f"speculative_verify requires a supported CUDA or ROCm GPU, got {target_logits.device}"
-        )
-    return kernels.launch_speculative_verify(
+    return dispatch.launch_speculative_verify(
         target_logits,
         draft_tokens,
         draft_probs,
@@ -441,10 +477,9 @@ def _speculative_verify_fake(  # noqa: PLR0913, PLR0917
         token_bitmask,
         ctrl_pairs,
     )
-    if target_logits.device.type not in ("cuda", "meta"):
-        raise ValueError(
-            f"speculative_verify requires a supported CUDA or ROCm GPU, got {target_logits.device}"
-        )
+    require_supported_sampling_device(
+        target_logits.device, operator="speculative_verify", check_target=False
+    )
     return _alloc_verify_outputs(draft_tokens)
 
 
@@ -558,24 +593,32 @@ def top_k_top_p_sample(  # noqa: PLR0913
         seed=seed,
         pos=pos,
     )
-    # PyTorch's custom_op autograd wrapper strips grad before backend dispatch, so check here.
-    reject_autograd(
+    tensors = (
         logits,
         seen_mask,
         token_counts,
         state_indices,
         token_bitmask,
         *_ctrl_tensors(ctrl_pairs),
+    )
+    # PyTorch's custom_op autograd wrapper strips grad before backend dispatch, so check here.
+    controls = _validate_sample_op(
+        logits, seen_mask, token_counts, state_indices, token_bitmask, ctrl_pairs
+    )
+    require_supported_sampling_device(
+        logits.device,
         operator="top_k_top_p_sample",
+        check_target=not is_fake_or_compiling(tensors),
     )
-    token_ids, token_probs = _top_k_top_p_sample_op(
-        logits,
-        seen_mask,
-        token_counts,
-        state_indices,
-        token_bitmask,
-        *ctrl_pairs,
-    )
+    with _PREVALIDATED_SAMPLE.bind(tensors, controls):
+        token_ids, token_probs = _top_k_top_p_sample_op(
+            logits,
+            seen_mask,
+            token_counts,
+            state_indices,
+            token_bitmask,
+            *ctrl_pairs,
+        )
     return (token_ids, token_probs) if return_probs else token_ids
 
 
@@ -630,7 +673,7 @@ def speculative_verify(  # noqa: PLR0913
         seed=seed,
         pos=pos,
     )
-    reject_autograd(
+    tensors = (
         target_logits,
         draft_tokens,
         draft_probs,
@@ -641,9 +684,8 @@ def speculative_verify(  # noqa: PLR0913
         state_indices,
         token_bitmask,
         *_ctrl_tensors(ctrl_pairs),
-        operator="speculative_verify",
     )
-    return _speculative_verify_op(
+    controls = _validate_verify_op(
         target_logits,
         draft_tokens,
         draft_probs,
@@ -653,8 +695,26 @@ def speculative_verify(  # noqa: PLR0913
         token_counts,
         state_indices,
         token_bitmask,
-        *ctrl_pairs,
+        ctrl_pairs,
     )
+    require_supported_sampling_device(
+        target_logits.device,
+        operator="speculative_verify",
+        check_target=not is_fake_or_compiling(tensors),
+    )
+    with _PREVALIDATED_VERIFY.bind(tensors, controls):
+        return _speculative_verify_op(
+            target_logits,
+            draft_tokens,
+            draft_probs,
+            valid_len,
+            logit_offsets,
+            seen_mask,
+            token_counts,
+            state_indices,
+            token_bitmask,
+            *ctrl_pairs,
+        )
 
 
 __all__ = [

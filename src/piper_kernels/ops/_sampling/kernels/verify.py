@@ -8,13 +8,9 @@
 
 from __future__ import annotations
 
-import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.runtime import device_context
-
-from ..validation import ValidatedSamplingControls
 from .common import (
     _load_ctrl_f32,
     _load_ctrl_i64,
@@ -27,17 +23,10 @@ from .common import (
     _stage3_find_exact_thresholds,
     _stream_fallback_cdf_sample,
 )
-from .pipeline import (
-    FAST_K_CONST,
-    RADIX_BINS_CONST,
-    prepare_controls,
-    prepare_penalty_state,
-    run_vocab_pipeline,
-)
 
 
 @triton.jit
-def _verify_stage4b_fallback_kernel(
+def verify_stage4b_fallback_kernel(
     logits_ptr,
     draft_tokens_ptr,
     valid_len_ptr,
@@ -229,7 +218,7 @@ def _verify_stage4b_fallback_kernel(
 
 
 @triton.jit
-def _verify_stage5_accept_and_sample_kernel(
+def verify_stage5_accept_and_sample_kernel(
     draft_tokens_ptr,
     draft_probs_ptr,
     valid_len_ptr,
@@ -375,7 +364,7 @@ def _verify_stage5_accept_and_sample_kernel(
 
 
 @triton.jit
-def _verify_stage5b_fallback_sample_kernel(
+def verify_stage5b_fallback_sample_kernel(
     logits_ptr,
     draft_tokens_ptr,
     draft_probs_ptr,
@@ -545,176 +534,3 @@ def _verify_stage5b_fallback_sample_kernel(
     out_row_ptr = out_tokens_ptr + b_i64 * k_plus_1
     tl.store(out_row_ptr + accepted, chosen_id)
     tl.store(next_token_ptr + b_i64, chosen_id)
-
-
-def _ensure_last_contiguous(tensor: torch.Tensor) -> torch.Tensor:
-    return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
-
-
-def launch_speculative_verify(
-    target_logits: torch.Tensor,
-    draft_tokens: torch.Tensor,
-    draft_probs: torch.Tensor | None,
-    controls: ValidatedSamplingControls,
-    *,
-    valid_len: torch.Tensor | None,
-    logit_offsets: torch.Tensor | None,
-    seen_mask: torch.Tensor | None,
-    token_counts: torch.Tensor | None,
-    state_indices: torch.Tensor | None,
-    token_bitmask: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Launch shared 2-pass histogram-pruned pipeline + verify acceptance & residual sample."""
-    device = target_logits.device
-    batch_size, num_draft = draft_tokens.shape
-    vocab_size = target_logits.shape[-1]
-    k_plus_1 = num_draft + 1
-    out_tokens = torch.empty((batch_size, k_plus_1), device=device, dtype=torch.int64)
-    num_accepted = torch.empty((batch_size,), device=device, dtype=torch.int32)
-    next_token = torch.empty((batch_size,), device=device, dtype=torch.int64)
-    if batch_size == 0:
-        return out_tokens, num_accepted, next_token
-
-    tl_t = _ensure_last_contiguous(target_logits)
-    dt_t = _ensure_last_contiguous(draft_tokens)
-    dp_t = None if draft_probs is None else _ensure_last_contiguous(draft_probs)
-    vl_t = None if valid_len is None else valid_len.contiguous()
-    lo_t = None if logit_offsets is None else logit_offsets.contiguous()
-    bm_t = None if token_bitmask is None else _ensure_last_contiguous(token_bitmask)
-
-    is_ragged = lo_t is not None
-    stride_tl_b = 0 if is_ragged else tl_t.stride(0)
-    stride_tl_k = tl_t.stride(0) if is_ragged else tl_t.stride(1)
-    stride_bm_b = 0 if (bm_t is None or is_ragged) else bm_t.stride(0)
-    stride_bm_k = 0 if bm_t is None else (bm_t.stride(0) if is_ragged else bm_t.stride(1))
-    stride_dp_b = 0 if dp_t is None else dp_t.stride(0)
-    stride_dp_k = 0 if dp_t is None else dp_t.stride(1)
-
-    state_t, state_mode, stride_state_row, idx_t, has_idx = prepare_penalty_state(
-        seen_mask, token_counts, state_indices
-    )
-    ctrl = prepare_controls(controls)
-    total_steps = batch_size * k_plus_1
-
-    with device_context(device):
-        pipe = run_vocab_pipeline(
-            logits=tl_t,
-            total_rows=total_steps,
-            batch_size=batch_size,
-            num_draft=num_draft,
-            vocab_size=vocab_size,
-            stride_tl_b=stride_tl_b,
-            stride_tl_k=stride_tl_k,
-            controls=controls,
-            ctrl=ctrl,
-            draft_tokens=dt_t,
-            stride_dt_b=dt_t.stride(0),
-            valid_len=vl_t,
-            logit_offsets=lo_t,
-            bitmask=bm_t,
-            stride_bm_b=stride_bm_b,
-            stride_bm_k=stride_bm_k,
-            state_t=state_t,
-            state_mode=state_mode,
-            stride_state_row=stride_state_row,
-            idx_t=idx_t,
-            has_idx=has_idx,
-            is_verify=True,
-        )
-
-        if ctrl.need_stochastic:
-            fb_i64 = torch.empty((total_steps, 3), device=device, dtype=torch.int64)
-            fb_f32 = torch.empty((total_steps, 3), device=device, dtype=torch.float32)
-            sample_done_buf = torch.empty((batch_size,), device=device, dtype=torch.int32)
-            _verify_stage4b_fallback_kernel[(total_steps,)](
-                valid_len_ptr=vl_t,
-                topk_ptr=ctrl.topk_t,
-                topp_ptr=ctrl.topp_t,
-                minp_ptr=ctrl.minp_t,
-                argmax_ptr=pipe.argmax_buf,
-                gmax_ptr=pipe.gmax_buf,
-                gsum_ptr=pipe.gsum_buf,
-                fb_bounds_ptr=pipe.fb_bounds_buf,
-                resolved_ptr=pipe.resolved_buf,
-                p_draft_ptr=pipe.p_draft,
-                fb_i64_ptr=fb_i64,
-                fb_f32_ptr=fb_f32,
-                num_draft=num_draft,
-                topk_default=controls.top_k,
-                topp_default=controls.top_p,
-                minp_default=controls.min_p,
-                has_valid_len=vl_t is not None,
-                block_v=pipe.sched.fallback_block_v,
-                radix_bins=RADIX_BINS_CONST,
-                num_warps=pipe.sched.fallback_warps,
-                **pipe.step_kwargs,
-            )
-        else:
-            fb_i64 = fb_f32 = sample_done_buf = None
-
-        _verify_stage5_accept_and_sample_kernel[(batch_size,)](
-            dt_t,
-            dp_t,
-            vl_t,
-            ctrl.temp_t,
-            ctrl.seed_t,
-            ctrl.pos_t,
-            pipe.top_ids,
-            pipe.top_probs,
-            pipe.argmax_buf,
-            pipe.p_draft,
-            pipe.resolved_buf,
-            out_tokens,
-            num_accepted,
-            next_token,
-            sample_done_buf,
-            num_draft,
-            vocab_size,
-            dt_t.stride(0),
-            stride_dp_b,
-            stride_dp_k,
-            ctrl.ctrl_row_mask,
-            controls.temperature,
-            controls.seed,
-            controls.pos,
-            has_draft_probs=dp_t is not None,
-            has_valid_len=vl_t is not None,
-            need_stochastic=ctrl.need_stochastic,
-            fast_k=FAST_K_CONST,
-            num_warps=pipe.sched.reduce_warps,
-        )
-
-        if ctrl.need_stochastic:
-            _verify_stage5b_fallback_sample_kernel[(batch_size,)](
-                draft_probs_ptr=dp_t,
-                valid_len_ptr=vl_t,
-                topp_ptr=ctrl.topp_t,
-                minp_ptr=ctrl.minp_t,
-                seed_ptr=ctrl.seed_t,
-                pos_ptr=ctrl.pos_t,
-                argmax_ptr=pipe.argmax_buf,
-                gmax_ptr=pipe.gmax_buf,
-                fb_i64_ptr=fb_i64,
-                fb_f32_ptr=fb_f32,
-                num_accepted_ptr=num_accepted,
-                sample_done_ptr=sample_done_buf,
-                out_tokens_ptr=out_tokens,
-                next_token_ptr=next_token,
-                num_draft=num_draft,
-                stride_dp_b=stride_dp_b,
-                stride_dp_k=stride_dp_k,
-                topp_default=controls.top_p,
-                minp_default=controls.min_p,
-                seed_default=controls.seed,
-                pos_default=controls.pos,
-                has_draft_probs=dp_t is not None,
-                has_valid_len=vl_t is not None,
-                block_v=pipe.sched.fallback_block_v,
-                num_warps=pipe.sched.fallback_warps,
-                **pipe.step_kwargs,
-            )
-
-    return out_tokens, num_accepted, next_token
-
-
-__all__ = ["launch_speculative_verify"]

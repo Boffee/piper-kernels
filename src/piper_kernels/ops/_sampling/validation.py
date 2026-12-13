@@ -8,6 +8,7 @@ from typing import cast
 
 import torch
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     INT64_MAX,
     require_strided,
@@ -493,8 +494,28 @@ def validate_speculative_verify(  # noqa: PLR0913
     )
 
 
+def supports_sampling_target(device: torch.device) -> bool:
+    """Return True when ``device``'s accelerator target supports native sampling kernels."""
+    return device.type == "cuda" and AcceleratorTarget.from_device(device).is_supported
+
+
+def require_supported_sampling_device(
+    device: torch.device,
+    *,
+    operator: str,
+    check_target: bool,
+) -> None:
+    """Reject CPU and unsupported GPU targets before launching or mutating."""
+    if device.type not in ("cuda", "meta") or (
+        check_target and device.type == "cuda" and not supports_sampling_target(device)
+    ):
+        raise ValueError(f"{operator} requires a supported CUDA or ROCm GPU, got {device}")
+
+
 __all__ = [
     "ValidatedSamplingControls",
+    "require_supported_sampling_device",
+    "supports_sampling_target",
     "validate_sampling_controls",
     "validate_speculative_verify",
     "validate_top_k_top_p_sample",
