@@ -23,7 +23,7 @@ from piper_kernels.cache import (
     cache_rebalance_,
     slot_cache_storage_specs,
 )
-from piper_kernels.cache._reference import cache_fetch_reference_, cache_put_reference_
+from piper_kernels.cache._slot_cache.reference import cache_fetch_reference_, cache_put_reference_
 
 _HAS_GPU = sm80_plus_available() or rdna4_available()
 _GPU = pytest.mark.skipif(
@@ -619,10 +619,10 @@ def test_gpu_s3_fifo_opcheck_compile_and_kernel_launches() -> None:
         cache_fetch_(torch.tensor([0, 4, 7], dtype=torch.int64, device=dev), gpu_c)
     finally:
         triton_knobs.runtime.launch_enter_hook = prev_hook
-    assert any("_s3_fifo_put_kernel" in n for n in launched), launched
-    assert any("_uva_put_u32_kernel" in n for n in launched), launched
-    assert any("_s3_fifo_fetch_kernel" in n for n in launched), launched
-    assert any("_uva_transfer_u32_kernel" in n for n in launched), launched
+    assert any("s3_fifo_put_kernel" in n for n in launched), launched
+    assert any("uva_put_u32_kernel" in n for n in launched), launched
+    assert any("s3_fifo_fetch_kernel" in n for n in launched), launched
+    assert any("uva_transfer_u32_kernel" in n for n in launched), launched
 
     # Verify full-graph dynamic torch.compile lowers both cache_put_ and cache_fetch_.
     @torch.compile(fullgraph=True, dynamic=True)

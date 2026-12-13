@@ -1,39 +1,20 @@
-"""Batch-vectorized single-launch GPU Triton S3-FIFO (Small/Main/Ghost) kernels."""
+"""Pure Triton JIT batch-vectorized S3-FIFO (Small/Main/Ghost) directory kernels."""
 
 # Triton JIT kernels use uppercase constexpr names and untyped pointer parameters.
-# ruff: noqa: ANN001, ANN202, N803, PLR0912, PLR0913, PLR0915, PLR0917
+# ruff: noqa: N803, PLR0912, PLR0915
 # pyright: reportArgumentType=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportOperatorIssue=false
 
 from __future__ import annotations
 
-import torch
 import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import gdc_launch_dependents
-from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
 
-from ._ewma import _write_out_slots
-from ._validation import S3_FIFO_META_LEN
+from ..contracts import S3_FIFO_META_LEN
+from .ewma import _write_out_slots
 
 _META_LEN = tl.constexpr(S3_FIFO_META_LEN)
-_BLOCK = 512
-_BATCH_W = 512
-_SCAN_W = 512
-_NUM_WARPS = 8
-_WORK_STRIDE = 4 * _BATCH_W  # [s_cand_v/g_push | s_cand_meta | m_vic_v | m_vic_pos]
-
-
-def _align16(n: int) -> int:
-    return ((n + 15) // 16) * 16
-
-
-def _device_s3_caps(device: torch.device) -> tuple[str, bool]:
-    """Return ``(cache_modifier, supports_pdl)`` for ``device``."""
-    target = AcceleratorTarget.from_device(device)
-    # AMD RDNA4 multi-warp WGPs span two CUs with separate L0 V$; .cg emits global_inv.
-    return (".cg" if target.is_amd_hip else "", target.supports_pdl)
 
 
 @triton.jit
@@ -682,7 +663,7 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
 
 
 @triton.jit
-def _s3_fifo_fetch_kernel(
+def s3_fifo_fetch_kernel(
     requested_ids_ptr,
     item_to_slot_ptr,
     item_to_host_ptr,
@@ -864,7 +845,7 @@ def _s3_fifo_fetch_kernel(
 
 
 @triton.jit
-def _s3_fifo_put_kernel(
+def s3_fifo_put_kernel(
     item_ids_ptr,
     item_to_slot_ptr,
     item_to_host_ptr,
@@ -1071,159 +1052,3 @@ def _s3_fifo_put_kernel(
     gdc_launch_dependents(USE_PDL)
     tl.debug_barrier()
     _write_out_slots(item_ids_ptr, item_to_slot_ptr, out_slots_ptr, num_put, num_items, BLOCK, CM)
-
-
-def launch_s3_fifo_fetch_plan(
-    *,
-    requested_ids_flat: torch.Tensor,
-    item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
-    slot_to_item: torch.Tensor,
-    scratch_items: torch.Tensor,
-    step: torch.Tensor,
-    s3_state: torch.Tensor,
-    s3_flags: torch.Tensor,
-    s3_stamp: torch.Tensor,
-    num_host_slots: int,
-    slot_base: int,
-    promote: bool,
-    max_promote: int,
-    is_exclusive: bool,
-    use_pdl: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """Run fused 1-launch GPU S3-FIFO fetch planner and return copy plan + ``out_slots``."""
-    dev = item_to_slot.device
-    num_items, num_resident = int(item_to_slot.shape[0]), int(slot_to_item.shape[0])
-    num_scratch, num_req = int(scratch_items.shape[0]), int(requested_ids_flat.shape[0])
-    eff_max_promote = min(num_req, max_promote) if (promote and num_resident > 0) else 0
-    max_copies = min(num_req, eff_max_promote + num_scratch)
-
-    mc_len, nr_len = _align16(max(1, max_copies)), _align16(max(1, num_req))
-    ws = torch.empty((16 + 2 * mc_len + nr_len + _WORK_STRIDE,), dtype=torch.int32, device=dev)
-    copy_is_swap = (
-        torch.empty((max(1, max_copies),), dtype=torch.uint8, device=dev)
-        if is_exclusive
-        else s3_flags
-    )
-    out_slots = torch.empty((num_req,), dtype=torch.int32, device=dev)
-
-    cm, dev_pdl = _device_s3_caps(dev)
-    eff_pdl = bool(use_pdl and dev_pdl and max_copies > 0)
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if eff_pdl else {}
-
-    with device_context(dev):
-        _s3_fifo_fetch_kernel[(1,)](
-            requested_ids_flat,
-            item_to_slot,
-            item_to_host,
-            slot_to_item,
-            scratch_items,
-            step,
-            s3_state,
-            s3_flags,
-            s3_stamp,
-            ws,
-            copy_is_swap,
-            out_slots,
-            num_req,
-            num_items,
-            num_resident,
-            num_scratch,
-            num_host_slots,
-            slot_base,
-            eff_max_promote,
-            mc_len,
-            nr_len,
-            PROMOTE=promote,
-            IS_EXCLUSIVE=is_exclusive,
-            CM=cm,
-            USE_PDL=eff_pdl,
-            BLOCK=_BLOCK,
-            BATCH_W=_BATCH_W,
-            SCAN_W=_SCAN_W,
-            num_warps=_NUM_WARPS,
-            **pdl_opts,
-        )
-
-    n_mc = max(1, max_copies)
-    return (
-        ws[16 : 16 + n_mc],
-        ws[16 + mc_len : 16 + mc_len + n_mc],
-        copy_is_swap,
-        ws[:1],
-        out_slots,
-        max_copies,
-    )
-
-
-def launch_s3_fifo_put_plan(
-    *,
-    item_ids_flat: torch.Tensor,
-    item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
-    slot_to_item: torch.Tensor,
-    scratch_items: torch.Tensor,
-    step: torch.Tensor,
-    s3_state: torch.Tensor,
-    s3_flags: torch.Tensor,
-    s3_stamp: torch.Tensor,
-    num_host_slots: int,
-    slot_base: int,
-    admit: bool,
-    use_pdl: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """Run fused 1-launch GPU S3-FIFO put planner and return transfer plan + ``out_slots``."""
-    dev = item_to_slot.device
-    num_items, num_resident = int(item_to_slot.shape[0]), int(slot_to_item.shape[0])
-    num_scratch, num_put = int(scratch_items.shape[0]), int(item_ids_flat.shape[0])
-
-    np_len = _align16(max(1, num_put))
-    ws = torch.empty((16 + 6 * np_len + _WORK_STRIDE,), dtype=torch.int32, device=dev)
-    out_slots = torch.empty((num_put,), dtype=torch.int32, device=dev)
-
-    cm, dev_pdl = _device_s3_caps(dev)
-    eff_pdl = bool(use_pdl and dev_pdl and num_put > 0)
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if eff_pdl else {}
-
-    with device_context(dev):
-        _s3_fifo_put_kernel[(1,)](
-            item_ids_flat,
-            item_to_slot,
-            item_to_host,
-            slot_to_item,
-            scratch_items,
-            step,
-            s3_state,
-            s3_flags,
-            s3_stamp,
-            ws,
-            out_slots,
-            num_put,
-            num_items,
-            num_resident,
-            num_scratch,
-            num_host_slots,
-            slot_base,
-            np_len,
-            ADMIT=admit,
-            CM=cm,
-            USE_PDL=eff_pdl,
-            BLOCK=_BLOCK,
-            BATCH_W=_BATCH_W,
-            SCAN_W=_SCAN_W,
-            num_warps=_NUM_WARPS,
-            **pdl_opts,
-        )
-
-    n_np = max(1, num_put)
-    return (
-        ws[16 : 16 + n_np],
-        ws[16 + np_len : 16 + np_len + n_np],
-        ws[16 + 2 * np_len : 16 + 2 * np_len + n_np],
-        ws[:1],
-        out_slots,
-        num_put,
-    )
-
-
-__all__ = ["launch_s3_fifo_fetch_plan", "launch_s3_fifo_put_plan"]

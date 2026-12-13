@@ -1,37 +1,15 @@
-"""Policy-agnostic GPU Triton UVA byte-slab transport (gather, multi-slab, & swap)."""
+"""Pure Triton JIT UVA byte-slab transport kernels (gather, multi-slab, swap, and put)."""
 
 # Triton JIT kernels use uppercase constexpr names and untyped pointer parameters.
-# ruff: noqa: ANN001, ANN202, N803, PLR0913, PLR0917
+# ruff: noqa: N803
 # pyright: reportArgumentType=false, reportCallIssue=false, reportGeneralTypeIssues=false
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
-
-import torch
 import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import gdc_wait
-from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
-
-_MAX_TRANSFER_GRID = 512
-
-
-@dataclass(frozen=True, slots=True)
-class UvaSlabTransfer:
-    """Per-slab metadata bundle for single- or fused multi-slab UVA transfers."""
-
-    host: torch.Tensor
-    device: torch.Tensor
-    host_offsets: torch.Tensor | None
-    device_offsets: torch.Tensor | None
-    slot_bytes: int | torch.SymInt
-    host_stride: int
-    dev_stride: int
-    tier_bytes: torch.Tensor | None = None
 
 
 @triton.jit
@@ -91,7 +69,7 @@ def _copy_or_swap_slab_tile(
 
 
 @triton.jit
-def _uva_transfer_u32_kernel(
+def uva_transfer_u32_kernel(
     host0_ptr,
     dev0_ptr,
     ho0_ptr,
@@ -212,93 +190,8 @@ def _uva_transfer_u32_kernel(
         work_id += num_progs
 
 
-def select_transfer_geometry(slot_bytes: int) -> tuple[int, int, int]:
-    """Choose ``(block_words, tiles_per_item, num_warps)`` from ``slot_bytes``."""
-    words = slot_bytes // 4
-    if words <= 1024:
-        return max(64, triton.next_power_of_2(words)), 1, 4
-    block_w = 1024 if words <= 4096 else 4096
-    return block_w, triton.cdiv(words, block_w), 8
-
-
-def launch_uva_transfer_slabs(
-    slabs: Sequence[UvaSlabTransfer],
-    *,
-    copy_host_ids: torch.Tensor,
-    copy_dev_slots: torch.Tensor,
-    copy_is_swap: torch.Tensor | None,
-    num_copies: torch.Tensor,
-    max_copies: int,
-    allow_swap: bool,
-    copy_tier_ids: torch.Tensor | None = None,
-    use_pdl: bool = False,
-) -> None:
-    """Launch fused UVA transfers across ``slabs`` (up to 3 slabs per kernel launch)."""
-    if max_copies <= 0 or not slabs:
-        return
-    dev = slabs[0].device.device
-    eff_allow_swap = bool(allow_swap and copy_is_swap is not None)
-    dev_pdl = AcceleratorTarget.from_device(dev).supports_pdl
-    swap_arg = copy_is_swap if copy_is_swap is not None else num_copies
-    tier_arg = copy_tier_ids if copy_tier_ids is not None else num_copies
-
-    with device_context(dev):
-        for start in range(0, len(slabs), 3):
-            group = slabs[start : start + 3]
-            n_slabs = len(group)
-            block_w, _, num_warps = select_transfer_geometry(max(s.slot_bytes for s in group))
-            slab_args: list[object] = []
-            total_tiles = 0
-            slab_flags = 0
-            for i in range(3):
-                active = i < n_slabs
-                s = group[i] if active else group[0]
-                tiles_i = triton.cdiv(s.slot_bytes // 4, block_w) if active else 0
-                total_tiles += tiles_i
-                if active:
-                    if s.host_offsets is not None:
-                        slab_flags |= 1 << (3 * i)
-                    if s.device_offsets is not None:
-                        slab_flags |= 1 << (3 * i + 1)
-                    if copy_tier_ids is not None and s.tier_bytes is not None:
-                        slab_flags |= 1 << (3 * i + 2)
-                slab_args.extend(
-                    (
-                        s.host,
-                        s.device,
-                        s.host_offsets if s.host_offsets is not None else num_copies,
-                        s.device_offsets if s.device_offsets is not None else num_copies,
-                        s.tier_bytes if s.tier_bytes is not None else num_copies,
-                        s.slot_bytes // 4,
-                        s.host_stride // 4,
-                        s.dev_stride // 4,
-                    )
-                )
-                if i < 2:
-                    slab_args.append(tiles_i)
-            eff_pdl = bool(use_pdl and start == 0 and dev_pdl)
-            pdl_opts: dict[str, object] = {"launch_pdl": True} if eff_pdl else {}
-            grid_n = min(max_copies * total_tiles, _MAX_TRANSFER_GRID)
-            _uva_transfer_u32_kernel[(grid_n,)](
-                *slab_args,
-                copy_host_ids,
-                copy_dev_slots,
-                swap_arg,
-                tier_arg,
-                num_copies,
-                total_tiles,
-                N_SLABS=n_slabs,
-                SLAB_FLAGS=slab_flags,
-                ALLOW_SWAP=eff_allow_swap,
-                BLOCK_W=block_w,
-                USE_PDL=eff_pdl,
-                num_warps=num_warps,
-                **pdl_opts,
-            )
-
-
 @triton.jit
-def _uva_put_u32_kernel(
+def uva_put_u32_kernel(
     src_ptr,
     host_ptr,
     dev_ptr,
@@ -357,61 +250,3 @@ def _uva_put_u32_kernel(
             h_addr = host_ptr.to(tl.pointer_type(tl.uint32)) + h_word_base + offs
             tl.store(h_addr, val, mask=mask)
         work_id += num_progs
-
-
-def launch_uva_put(
-    *,
-    src: torch.Tensor,
-    host: torch.Tensor,
-    device: torch.Tensor,
-    host_offsets: torch.Tensor | None,
-    device_offsets: torch.Tensor | None,
-    slot_bytes: int | torch.SymInt,
-    src_row_stride_bytes: int,
-    host_row_stride_bytes: int,
-    device_row_stride_bytes: int,
-    copy_src_ids: torch.Tensor,
-    copy_host_ids: torch.Tensor,
-    copy_dev_slots: torch.Tensor,
-    num_copies: torch.Tensor,
-    max_copies: int,
-    use_pdl: bool = False,
-) -> None:
-    """Launch ``_uva_put_u32_kernel`` over a static bounded ``max_copies`` grid."""
-    if max_copies <= 0:
-        return
-    block_w, tiles_per_item, num_warps = select_transfer_geometry(slot_bytes)
-    eff_pdl = bool(use_pdl and AcceleratorTarget.from_device(device.device).supports_pdl)
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if eff_pdl else {}
-    grid_n = min(max_copies * tiles_per_item, _MAX_TRANSFER_GRID)
-    with device_context(device.device):
-        _uva_put_u32_kernel[(grid_n,)](
-            src,
-            host,
-            device,
-            host_offsets if host_offsets is not None else num_copies,
-            device_offsets if device_offsets is not None else num_copies,
-            copy_src_ids,
-            copy_host_ids,
-            copy_dev_slots,
-            num_copies,
-            slot_bytes // 4,
-            src_row_stride_bytes // 4,
-            host_row_stride_bytes // 4,
-            device_row_stride_bytes // 4,
-            tiles_per_item,
-            HAS_HOST_OFFSETS=host_offsets is not None,
-            HAS_DEV_OFFSETS=device_offsets is not None,
-            BLOCK_W=block_w,
-            USE_PDL=eff_pdl,
-            num_warps=num_warps,
-            **pdl_opts,
-        )
-
-
-__all__ = [
-    "UvaSlabTransfer",
-    "launch_uva_put",
-    "launch_uva_transfer_slabs",
-    "select_transfer_geometry",
-]
