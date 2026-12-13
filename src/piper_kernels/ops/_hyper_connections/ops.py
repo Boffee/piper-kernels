@@ -1,4 +1,4 @@
-"""Boundary validation and dispatch for Hyper-Connections stream operators."""
+"""Triton-free boundary validation and dispatch for Hyper-Connections stream operators."""
 
 from __future__ import annotations
 
@@ -8,12 +8,9 @@ import torch
 from torch._guards import detect_fake_mode
 
 from piper_kernels._rms_norm import ResidualScaleMode
-from piper_kernels._triton import runtime
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
-from . import triton as hc_triton
-from .kernels import hc_prepare as hc_prepare_kernels
-from .kernels import hc_prepare_int8 as hc_prepare_int8_kernels
+from . import dispatch
 from .reference import (
     hc_gate_mix_reference,
     hc_prepare_reference,
@@ -23,11 +20,24 @@ from .reference import (
 from .validation import (
     HcPrepareSpec,
     HcPrologue,
+    require_supported_hyper_connections_device,
     validate_hc_gate_mix,
     validate_hc_prepare,
     validate_mhc_combine,
     validate_mhc_prepare,
 )
+
+
+@overload
+def _resolve_neg_conj(tensor: torch.Tensor) -> torch.Tensor: ...
+
+
+@overload
+def _resolve_neg_conj(tensor: None) -> None: ...
+
+
+@overload
+def _resolve_neg_conj(tensor: torch.Tensor | None) -> torch.Tensor | None: ...
 
 
 def _resolve_neg_conj(tensor: torch.Tensor | None) -> torch.Tensor | None:
@@ -42,22 +52,40 @@ def _check_runtime_mode(
     *,
     op_name: str,
     needs_grad: bool,
-) -> tuple[bool, bool]:
-    """Validate GPU backend support and return ``(is_compiling, can_use_triton_base)``."""
+    is_empty: bool,
+) -> tuple[bool, bool, bool]:
+    """Validate GPU backend support once and return ``(return_empty, is_compiling, can_triton)``."""
+    if (device.type == "meta" or is_empty) and not needs_grad:
+        require_supported_hyper_connections_device(device, op_name=op_name, check_target=False)
+        return True, False, False
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
-    if (
-        device.type == "cuda"
-        and not is_compiling
-        and not is_standalone_fake
-        and not needs_grad
-        and not runtime.supports_device(device)
-    ):
-        raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
+    require_supported_hyper_connections_device(
+        device,
+        op_name=op_name,
+        check_target=(not is_compiling) and (not is_standalone_fake) and (not needs_grad),
+    )
     can_triton = (device.type == "cuda") and (not needs_grad) and (not is_standalone_fake)
     if can_triton and not is_compiling:
         can_triton = not any(t.is_neg() or t.is_conj() for t in all_tensors)
-    return is_compiling, can_triton
+    return False, is_compiling, can_triton
+
+
+def _empty_hc_prepare_output(
+    x: torch.Tensor,
+    stream_source: torch.Tensor,
+    *,
+    inject_weight: torch.Tensor | None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    leading = stream_source.shape[:-2]
+    num_streams, hidden_dim = stream_source.shape[-2], stream_source.shape[-1]
+    branch_empty = torch.empty((*leading, hidden_dim), dtype=x.dtype, device=x.device)
+    if inject_weight is None:
+        return branch_empty
+    return (
+        branch_empty,
+        torch.empty((*leading, num_streams), dtype=x.dtype, device=x.device),
+    )
 
 
 def hc_gate_mix(
@@ -79,23 +107,26 @@ def hc_gate_mix(
         fused Triton kernel on supported GPUs (eager, CUDA Graph, and ``torch.compile``),
         with GPU PyTorch fallback for autograd and non-Triton layouts.
     """
-    validate_hc_gate_mix(gate, input)
-    if input.device.type not in ("cuda", "meta"):
-        raise ValueError(f"hc_gate_mix requires a supported CUDA or ROCm GPU, got {input.device}")
-    out_shape = (*input.shape[:-2], input.shape[-1])
-    all_tensors = (gate, input)
+    x = input
+    validate_hc_gate_mix(gate, x)
+    out_shape = (*x.shape[:-2], x.shape[-1])
+    all_tensors = (gate, x)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
-    if (input.device.type == "meta" or input.numel() == 0) and not needs_grad:
-        return torch.empty(out_shape, dtype=input.dtype, device=input.device)
-    is_compiling, can_triton = _check_runtime_mode(
-        input.device, all_tensors, op_name="hc_gate_mix", needs_grad=needs_grad
+    return_empty, is_compiling, can_triton = _check_runtime_mode(
+        x.device,
+        all_tensors,
+        op_name="hc_gate_mix",
+        needs_grad=needs_grad,
+        is_empty=x.numel() == 0,
     )
-    if can_triton and hc_triton.can_launch_hc_gate_mix(gate, input):
+    if return_empty:
+        return torch.empty(out_shape, dtype=x.dtype, device=x.device)
+    if can_triton and dispatch.can_launch_hc_gate_mix(gate, x):
         if is_compiling:
-            input = torch.resolve_neg(torch.resolve_conj(input))  # noqa: A001
-            gate = torch.resolve_neg(torch.resolve_conj(gate))
-        return hc_triton.hc_gate_mix_triton(gate, input)
-    return hc_gate_mix_reference(gate, input)
+            x = _resolve_neg_conj(x)
+            gate = _resolve_neg_conj(gate)
+        return dispatch.hc_gate_mix_triton(gate, x)
+    return hc_gate_mix_reference(gate, x)
 
 
 def _collect_quant_check_tensors(
@@ -175,8 +206,8 @@ def _call_hc_prepare_reference(
 
 
 def _hc_gate_mix_safe(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    if hc_triton.can_launch_hc_gate_mix(gate, x):
-        return hc_triton.hc_gate_mix_triton(gate, x)
+    if dispatch.can_launch_hc_gate_mix(gate, x):
+        return dispatch.hc_gate_mix_triton(gate, x)
     return hc_gate_mix_reference(gate, x)
 
 
@@ -194,16 +225,6 @@ def _hc_prepare_convrot_int8(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     prologue = spec.prologue
     stream_source = x if prologue is None else prologue.stream_source(x)
-    leading = stream_source.shape[:-2]
-    num_streams, hidden_dim = stream_source.shape[-2], stream_source.shape[-1]
-    if stream_source.device.type == "meta" or stream_source.numel() == 0:
-        branch_empty = torch.empty((*leading, hidden_dim), dtype=x.dtype, device=x.device)
-        if inject_weight is None:
-            return branch_empty
-        return (
-            branch_empty,
-            torch.empty((*leading, num_streams), dtype=x.dtype, device=x.device),
-        )
     all_tensors = _collect_quant_check_tensors(
         x,
         down_weight,
@@ -214,20 +235,26 @@ def _hc_prepare_convrot_int8(
         inject_bias=inject_bias,
         prologue=prologue,
     )
-    is_compiling, can_triton = _check_runtime_mode(
-        x.device, all_tensors, op_name="hc_prepare", needs_grad=False
+    return_empty, is_compiling, can_triton = _check_runtime_mode(
+        x.device,
+        all_tensors,
+        op_name="hc_prepare",
+        needs_grad=False,
+        is_empty=stream_source.numel() == 0,
     )
+    if return_empty:
+        return _empty_hc_prepare_output(x, stream_source, inject_weight=inject_weight)
     if can_triton:
         if is_compiling:
-            x = torch.resolve_neg(torch.resolve_conj(x))
+            x = _resolve_neg_conj(x)
             down_bias = _resolve_neg_conj(down_bias)
             up_bias = _resolve_neg_conj(up_bias)
             inject_bias = _resolve_neg_conj(inject_bias)
             if prologue is not None:
                 prologue = prologue.resolve_neg_conj()
-            if inject_weight is not None and not isinstance(inject_weight, ConvRotInt8Tensor):
-                inject_weight = torch.resolve_neg(torch.resolve_conj(inject_weight))
-        return hc_prepare_int8_kernels.hc_prepare_int8_triton(
+            if not isinstance(inject_weight, ConvRotInt8Tensor):
+                inject_weight = _resolve_neg_conj(inject_weight)
+        return dispatch.hc_prepare_int8_triton(
             x,
             down_weight,
             up_weight,
@@ -413,9 +440,6 @@ def hc_prepare(  # noqa: PLR0913
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
     )
-    if x.device.type not in ("cuda", "meta"):
-        raise ValueError(f"hc_prepare requires a supported CUDA or ROCm GPU, got {x.device}")
-
     if isinstance(down_weight, ConvRotInt8Tensor) and isinstance(up_weight, ConvRotInt8Tensor):
         return _hc_prepare_convrot_int8(
             x,
@@ -431,8 +455,6 @@ def hc_prepare(  # noqa: PLR0913
 
     prologue = spec.prologue
     stream_source = x if prologue is None else prologue.stream_source(x)
-    leading = stream_source.shape[:-2]
-    num_streams, hidden_dim = stream_source.shape[-2], stream_source.shape[-1]
 
     all_tensors = tuple(
         t
@@ -440,24 +462,22 @@ def hc_prepare(  # noqa: PLR0913
         if t is not None
     ) + (() if prologue is None else prologue.tensors())
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
-    if (stream_source.device.type == "meta" or stream_source.numel() == 0) and not needs_grad:
-        branch_empty = torch.empty((*leading, hidden_dim), dtype=x.dtype, device=x.device)
-        if inject_weight is None:
-            return branch_empty
-        return (
-            branch_empty,
-            torch.empty((*leading, num_streams), dtype=x.dtype, device=x.device),
-        )
-    is_compiling, can_triton = _check_runtime_mode(
-        x.device, all_tensors, op_name="hc_prepare", needs_grad=needs_grad
+    return_empty, is_compiling, can_triton = _check_runtime_mode(
+        x.device,
+        all_tensors,
+        op_name="hc_prepare",
+        needs_grad=needs_grad,
+        is_empty=stream_source.numel() == 0,
     )
+    if return_empty:
+        return _empty_hc_prepare_output(x, stream_source, inject_weight=inject_weight)
     if prologue is not None and can_triton:
-        x_streams = hc_prepare_int8_kernels.apply_hc_prologue_standalone(x, prologue)
+        x_streams = dispatch.apply_hc_prologue_standalone(x, prologue)
         ref_prologue: HcPrologue | None = None
     else:
         x_streams = x
         ref_prologue = prologue
-    if can_triton and hc_prepare_kernels.can_launch_hc_prepare(
+    if can_triton and dispatch.can_launch_hc_prepare(
         x_streams,
         down_weight,
         up_weight,
@@ -467,14 +487,14 @@ def hc_prepare(  # noqa: PLR0913
         inject_bias=inject_bias,
     ):
         if is_compiling:
-            x_streams = torch.resolve_neg(torch.resolve_conj(x_streams))
-            down_weight = torch.resolve_neg(torch.resolve_conj(down_weight))
-            up_weight = torch.resolve_neg(torch.resolve_conj(up_weight))
+            x_streams = _resolve_neg_conj(x_streams)
+            down_weight = _resolve_neg_conj(down_weight)
+            up_weight = _resolve_neg_conj(up_weight)
             down_bias = _resolve_neg_conj(down_bias)
             up_bias = _resolve_neg_conj(up_bias)
             inject_weight = _resolve_neg_conj(inject_weight)
             inject_bias = _resolve_neg_conj(inject_bias)
-        return hc_prepare_kernels.hc_prepare_triton(
+        return dispatch.hc_prepare_triton(
             x_streams,
             down_weight,
             up_weight,
@@ -553,28 +573,29 @@ def mhc_prepare(
             post_scale=post_scale,
         )
     )
-    if x.device.type not in ("cuda", "meta"):
-        raise ValueError(f"mhc_prepare requires a supported CUDA or ROCm GPU, got {x.device}")
-
     leading = x.shape[:-2]
     num_streams, hidden_dim = x.shape[-2], x.shape[-1]
     all_tensors = (x, weight) if bias is None else (x, weight, bias)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
-    if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
+    return_empty, is_compiling, can_triton = _check_runtime_mode(
+        x.device,
+        all_tensors,
+        op_name="mhc_prepare",
+        needs_grad=needs_grad,
+        is_empty=x.numel() == 0,
+    )
+    if return_empty:
         return (
             torch.empty((*leading, hidden_dim), dtype=x.dtype, device=x.device),
             torch.empty((*leading, num_streams, num_streams), dtype=torch.float32, device=x.device),
             torch.empty((*leading, num_streams), dtype=torch.float32, device=x.device),
         )
-    is_compiling, can_triton = _check_runtime_mode(
-        x.device, all_tensors, op_name="mhc_prepare", needs_grad=needs_grad
-    )
-    if can_triton and hc_triton.can_launch_mhc_prepare(x, weight, bias=bias):
+    if can_triton and dispatch.can_launch_mhc_prepare(x, weight, bias=bias):
         if is_compiling:
-            x = torch.resolve_neg(torch.resolve_conj(x))
-            weight = torch.resolve_neg(torch.resolve_conj(weight))
+            x = _resolve_neg_conj(x)
+            weight = _resolve_neg_conj(weight)
             bias = _resolve_neg_conj(bias)
-        return hc_triton.mhc_prepare_triton(
+        return dispatch.mhc_prepare_triton(
             x,
             weight,
             bias=bias,
@@ -629,23 +650,25 @@ def mhc_combine(
     """
     x = input
     validate_mhc_combine(x, branch_out, h_res, h_post, out=out)
-    if x.device.type not in ("cuda", "meta"):
-        raise ValueError(f"mhc_combine requires a supported CUDA or ROCm GPU, got {x.device}")
 
     all_tensors = tuple(t for t in (x, branch_out, h_res, h_post, out) if t is not None)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
-    if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
-        return torch.empty(x.shape, dtype=x.dtype, device=x.device) if out is None else out
-    is_compiling, can_triton = _check_runtime_mode(
-        x.device, all_tensors, op_name="mhc_combine", needs_grad=needs_grad
+    return_empty, is_compiling, can_triton = _check_runtime_mode(
+        x.device,
+        all_tensors,
+        op_name="mhc_combine",
+        needs_grad=needs_grad,
+        is_empty=x.numel() == 0,
     )
-    if can_triton and hc_triton.can_launch_mhc_combine(x, branch_out, h_res, h_post, out=out):
+    if return_empty:
+        return torch.empty(x.shape, dtype=x.dtype, device=x.device) if out is None else out
+    if can_triton and dispatch.can_launch_mhc_combine(x, branch_out, h_res, h_post, out=out):
         if is_compiling:
-            x = torch.resolve_neg(torch.resolve_conj(x))
-            branch_out = torch.resolve_neg(torch.resolve_conj(branch_out))
-            h_res = torch.resolve_neg(torch.resolve_conj(h_res))
-            h_post = torch.resolve_neg(torch.resolve_conj(h_post))
-        return hc_triton.mhc_combine_triton(x, branch_out, h_res, h_post, out=out)
+            x = _resolve_neg_conj(x)
+            branch_out = _resolve_neg_conj(branch_out)
+            h_res = _resolve_neg_conj(h_res)
+            h_post = _resolve_neg_conj(h_post)
+        return dispatch.mhc_combine_triton(x, branch_out, h_res, h_post, out=out)
     return mhc_combine_reference(x, branch_out, h_res, h_post, out=out)
 
 

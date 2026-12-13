@@ -15,7 +15,6 @@ bottleneck reduction launch by running direct 8-register/lane
 """
 
 # Triton JIT kernels do not use Python runtime type annotations or narrow signatures.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 
@@ -283,9 +282,3 @@ def hc_up_mix_int8_m1_amd_kernel(
         mix.to(out_ptr.dtype.element_ty),
         mask=offs_h < hidden_dim,
     )
-
-
-__all__ = [
-    "hc_down_int8_m1_amd_kernel",
-    "hc_up_mix_int8_m1_amd_kernel",
-]

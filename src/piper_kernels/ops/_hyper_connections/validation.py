@@ -8,6 +8,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._rms_norm import ResidualScaleMode, validate_rms_norm
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     check_tensor_mutability,
     reject_autograd,
@@ -562,6 +563,23 @@ def _validate_mhc_combine_out(
         raise ValueError("out must be disjoint from x or an identical full alias of x")
 
 
+def require_supported_hyper_connections_device(
+    device: torch.device,
+    *,
+    op_name: str,
+    check_target: bool = True,
+) -> None:
+    """Reject CPU and unsupported GPUs before mutating or dispatching."""
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
+    if (
+        device.type == "cuda"
+        and check_target
+        and not AcceleratorTarget.from_device(device).is_supported
+    ):
+        raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
+
+
 def validate_mhc_combine(
     x: torch.Tensor,
     branch_out: torch.Tensor,
@@ -605,6 +623,7 @@ __all__ = [
     "SUPPORTED_DTYPES",
     "HcPrepareSpec",
     "HcPrologue",
+    "require_supported_hyper_connections_device",
     "validate_hc_gate_mix",
     "validate_hc_prepare",
     "validate_mhc_combine",
