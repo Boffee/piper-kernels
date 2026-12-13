@@ -11,31 +11,16 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from piper_kernels._triton.primitives import f32_to_sortable_u32, sortable_u32_to_f32
+
 _U32_MIN_FINITE = tl.constexpr(0x00800000)
 _INVALID_SORT_KEY_U64 = tl.constexpr(0xFFFFFFFF00000000)
 
 
 @triton.jit
-def _f32_to_sortable_u32(values):
-    """Map IEEE-754 float32 (normalizing ``-0.0`` to ``+0.0``) to order-preserving uint32."""
-    bits = values.to(tl.uint32, bitcast=True)
-    bits = tl.where(bits == 0x80000000, tl.cast(0, tl.uint32), bits)
-    neg = (bits & 0x80000000) != 0
-    return bits ^ tl.where(neg, tl.cast(0xFFFFFFFF, tl.uint32), tl.cast(0x80000000, tl.uint32))
-
-
-@triton.jit
-def _sortable_u32_to_f32(ordered):
-    """Invert :func:`_f32_to_sortable_u32` back to exact IEEE-754 float32."""
-    neg = (ordered & 0x80000000) == 0
-    bits = ordered ^ tl.where(neg, tl.cast(0xFFFFFFFF, tl.uint32), tl.cast(0x80000000, tl.uint32))
-    return bits.to(tl.float32, bitcast=True)
-
-
-@triton.jit
 def _pack_topk_keys(vals, offs, valid):
     """Pack ``(val, idx)`` into descending-sortable uint64 keys (lowest ID wins ties)."""
-    u_val = _f32_to_sortable_u32(vals)
+    u_val = f32_to_sortable_u32(vals)
     inv_idx = tl.cast(0xFFFFFFFF, tl.uint32) - offs.to(tl.uint32)
     return tl.where(
         valid,
@@ -48,7 +33,7 @@ def _pack_topk_keys(vals, offs, valid):
 def _unpack_topk_keys(keys):
     """Unpack uint64 top-k keys into ``(vals_f32, ids_i32, is_finite)`` without NaN on empty."""
     is_valid = keys != tl.cast(0, tl.uint64)
-    vals = tl.where(is_valid, _sortable_u32_to_f32((keys >> 32).to(tl.uint32)), -float("inf"))
+    vals = tl.where(is_valid, sortable_u32_to_f32((keys >> 32).to(tl.uint32)), -float("inf"))
     ids = tl.where(
         is_valid,
         (tl.cast(0xFFFFFFFF, tl.uint32) - (keys & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32),
@@ -420,7 +405,7 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
     radix_bins: tl.constexpr,
 ):
     """Find exact uint32 thresholds ``(tau_k_u, tie_k, sum_exp_k, tau_p_u, mass_gt_p, p_tau_p)``."""
-    max_u_i64 = _f32_to_sortable_u32(global_max).to(tl.int64)
+    max_u_i64 = f32_to_sortable_u32(global_max).to(tl.int64)
     min_fin_u = tl.cast(_U32_MIN_FINITE, tl.int64)
     total_tiles = tl.cdiv(vocab_size, block_v)
     u_max_sent = tl.cast(0xFFFFFFFF, tl.uint32)
@@ -485,7 +470,7 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
                     z = tl.reshape(z_2d, [block_v])
                     valid = tl.reshape(valid_2d, [block_v])
                     fin = valid & (z > -float("inf"))
-                    u32 = _f32_to_sortable_u32(z)
+                    u32 = f32_to_sortable_u32(z)
                     acc_gt_hi += (fin & (u32 > hi_u32)).to(tl.int32)
                     in_rng = fin & (u32 >= lo_u32) & (u32 <= hi_u32)
                     acc_min_u = tl.minimum(acc_min_u, tl.where(in_rng, u32, u_max_sent))
@@ -532,7 +517,7 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
 
         if found_k & need_sum_k & (best_n_gt > 0):
             tau_k_u32 = tau_k_u.to(tl.uint32)
-            tau_k_f = _sortable_u32_to_f32(tau_k_u32)
+            tau_k_f = sortable_u32_to_f32(tau_k_u32)
             acc_s = tl.zeros([block_v], dtype=tl.float32)
             for tile_idx in range(total_tiles):
                 z_2d, _offs, valid_2d = _load_penalized_scaled_tile(
@@ -558,13 +543,13 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
                     z = tl.reshape(z_2d, [block_v])
                     valid = tl.reshape(valid_2d, [block_v])
                     fin = valid & (z > -float("inf"))
-                    u32 = _f32_to_sortable_u32(z)
+                    u32 = f32_to_sortable_u32(z)
                     acc_s += tl.where(fin & (u32 > tau_k_u32), tl.exp(z - global_max), 0.0)
             best_sum_gt = tl.sum(acc_s, axis=0)
 
         if found_k:
             tie_quota_k = eff_k - best_n_gt
-            tau_k_f32 = _sortable_u32_to_f32(tau_k_u.to(tl.uint32))
+            tau_k_f32 = sortable_u32_to_f32(tau_k_u.to(tl.uint32))
             sum_exp_k = best_sum_gt + tie_quota_k.to(tl.float32) * tl.exp(tau_k_f32 - global_max)
         else:
             tau_k_u = min_fin_u
@@ -583,7 +568,7 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
         inv_sum_k = 1.0 / sum_exp_k
         found_p = tl.cast(0, tl.int1)
         if found_k & (best_sum_gt * inv_sum_k < top_p):
-            tau_k_f32 = _sortable_u32_to_f32(tau_k_u.to(tl.uint32))
+            tau_k_f32 = sortable_u32_to_f32(tau_k_u.to(tl.uint32))
             tau_p_u = tau_k_u
             mass_gt_p = best_sum_gt * inv_sum_k
             p_tau_p = tl.exp(tau_k_f32 - global_max) * inv_sum_k
@@ -592,7 +577,7 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
         if not found_p:
             exp_floor_u = tl.where(
                 global_max > -3.0e38,
-                _f32_to_sortable_u32(global_max - 90.0).to(tl.int64),
+                f32_to_sortable_u32(global_max - 90.0).to(tl.int64),
                 min_fin_u,
             )
             min_valid_u = tl.where(found_k, tau_k_u + 1, min_fin_u)
@@ -609,13 +594,13 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
                     span = hi_u - lo_u
                     lo_u32 = lo_u.to(tl.uint32)
                     hi_u32 = hi_u.to(tl.uint32)
-                    lo_f32 = _sortable_u32_to_f32(lo_u32)
-                    hi_f32 = _sortable_u32_to_f32(hi_u32)
+                    lo_f32 = sortable_u32_to_f32(lo_u32)
+                    hi_f32 = sortable_u32_to_f32(hi_u32)
                     span_f = hi_f32 - lo_f32
                     q_f = span_f * 0.25
-                    lin_m1 = _f32_to_sortable_u32(lo_f32 + q_f).to(tl.int64)
-                    lin_m2 = _f32_to_sortable_u32(lo_f32 + 2.0 * q_f).to(tl.int64)
-                    lin_m3 = _f32_to_sortable_u32(lo_f32 + 3.0 * q_f).to(tl.int64)
+                    lin_m1 = f32_to_sortable_u32(lo_f32 + q_f).to(tl.int64)
+                    lin_m2 = f32_to_sortable_u32(lo_f32 + 2.0 * q_f).to(tl.int64)
+                    lin_m3 = f32_to_sortable_u32(lo_f32 + 3.0 * q_f).to(tl.int64)
                     # Use linear-z splits for the first 4 passes to jump cleanly across 0.0, then
                     # switch to exact uint32 4-way subdivision (<= 16 passes guaranteed for 32-bit).
                     lin_ok = (
@@ -663,7 +648,7 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
                         z = tl.reshape(z_2d, [block_v])
                         valid = tl.reshape(valid_2d, [block_v])
                         fin = valid & (z > -float("inf"))
-                        u32 = _f32_to_sortable_u32(z)
+                        u32 = f32_to_sortable_u32(z)
                         in_ge_lo = fin & (u32 >= lo_u32)
                         e = tl.where(in_ge_lo, tl.exp(z - global_max), 0.0)
                         in_rng = in_ge_lo & (e > 0.0) & (u32 <= hi_u32)
@@ -710,7 +695,7 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
                         tau_p_u = rng_min_u
                         mass_gt_p = m_above
                         p_tau_p = (
-                            tl.exp(_sortable_u32_to_f32(rng_min_u.to(tl.uint32)) - global_max)
+                            tl.exp(sortable_u32_to_f32(rng_min_u.to(tl.uint32)) - global_max)
                             * inv_sum_k
                         )
                         found_p = tl.cast(1, tl.int1)
@@ -744,7 +729,7 @@ def _stage3_find_exact_thresholds(  # noqa: C901 - exact Stage-3 threshold searc
                             tau_p_u = new_lo
                             mass_gt_p = win_gt
                             p_tau_p = (
-                                tl.exp(_sortable_u32_to_f32(new_lo.to(tl.uint32)) - global_max)
+                                tl.exp(sortable_u32_to_f32(new_lo.to(tl.uint32)) - global_max)
                                 * inv_sum_k
                             )
                             found_p = tl.cast(1, tl.int1)
@@ -779,7 +764,7 @@ def _stage3_tile_keep_mask(
 ):
     """Compute exact per-tile survivor mask matching ``reference.py`` tie-breaking."""
     fin = valid & (z > -float("inf"))
-    u32 = _f32_to_sortable_u32(z)
+    u32 = f32_to_sortable_u32(z)
     tau_k_u32 = tau_k_u.to(tl.uint32)
 
     is_eq_k = fin & (u32 == tau_k_u32)
@@ -887,7 +872,7 @@ def _load_fallback_weight_tile(
     offs = tl.reshape(offs_2d, [block_v])
     valid = tl.reshape(valid_2d, [block_v])
     min_keep_u = tl.maximum(tau_k_u, tau_p_u) if top_p < 1.0 else tau_k_u
-    min_keep_f = _sortable_u32_to_f32(min_keep_u.to(tl.uint32))
+    min_keep_f = sortable_u32_to_f32(min_keep_u.to(tl.uint32))
     tile_max = tl.max(z_2d)
     if (tile_max == -float("inf")) | (tile_max < min_keep_f):
         return (
@@ -1163,7 +1148,7 @@ def _select_compact_tau_and_brackets(
 
     # Conservative Stage 5 search bracket [fb_lo_u, fb_hi_u]: top_k when eff_k < V, else top_p.
     min_fin_u = tl.cast(_U32_MIN_FINITE, tl.int64)
-    max_u_i64 = _f32_to_sortable_u32(g_max).to(tl.int64)
+    max_u_i64 = f32_to_sortable_u32(g_max).to(tl.int64)
     eps_b = tl.maximum(1e-3, tl.abs(g_max) * 1e-4)
 
     use_bracket = tl.cast(0, tl.int1)
@@ -1201,11 +1186,11 @@ def _select_compact_tau_and_brackets(
 
     if use_bracket:
         hi_f = tl.minimum(g_max, g_anchor - b_hi.to(tl.float32) * inv_scale + eps_b)
-        fb_hi_u = tl.minimum(_f32_to_sortable_u32(hi_f).to(tl.int64), max_u_i64)
+        fb_hi_u = tl.minimum(f32_to_sortable_u32(hi_f).to(tl.int64), max_u_i64)
         lo_f = g_anchor - (b_lo + 1).to(tl.float32) * inv_scale - eps_b
         lo_raw = tl.where(
             b_lo < last_bin,
-            _f32_to_sortable_u32(lo_f).to(tl.int64),
+            f32_to_sortable_u32(lo_f).to(tl.int64),
             min_fin_u,
         )
         fb_lo_u = tl.minimum(tl.maximum(lo_raw, min_fin_u), fb_hi_u)
@@ -1214,25 +1199,3 @@ def _select_compact_tau_and_brackets(
         fb_hi_u = max_u_i64
 
     return tau, fb_lo_u, fb_hi_u
-
-
-__all__ = [
-    "_f32_to_sortable_u32",
-    "_filter_top64_distribution",
-    "_load_ctrl_f32",
-    "_load_ctrl_i64",
-    "_load_draft_id_i32",
-    "_load_fallback_weight_tile",
-    "_load_penalized_scaled_tile",
-    "_pack_topk_keys",
-    "_philox_uniform_lanes",
-    "_resolve_seq_len",
-    "_resolve_step_context",
-    "_sample_top64_ascending",
-    "_select_compact_tau_and_brackets",
-    "_sortable_u32_to_f32",
-    "_stage3_find_exact_thresholds",
-    "_stage3_tile_keep_mask",
-    "_stream_fallback_cdf_sample",
-    "_unpack_topk_keys",
-]

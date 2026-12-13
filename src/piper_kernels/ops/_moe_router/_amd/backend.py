@@ -14,8 +14,8 @@ from .tuning import (
     AmdArchTuning,
     compute_split_k,
     fits_triton_topk,
-    next_pow2,
     resolve_arch_tuning,
+    resolve_simt_dims,
     resolve_topk_dims,
 )
 
@@ -109,27 +109,14 @@ class AmdBackend:
             )
         else:
             is_fp32_weight = inputs.has_fp32_routed_weight or inputs.has_fp32_shared_gate
-            block_m = 1 if inputs.rows == 1 else min(16, next_pow2(inputs.rows))
-            max_block_k = (
-                (512 if is_fp32_weight else 1024)
-                if inputs.rows == 1
-                else simt.multi_row_max_block_k
-            )
-            block_k = min(max_block_k, max(64, next_pow2(inputs.hidden_size)))
-            num_n_tiles = inputs.num_experts + inputs.num_shared_gates
-            max_sk = (
-                8
-                if (inputs.hidden_size >= 4096 and inputs.rows <= 16)
-                else (4 if inputs.rows <= 16 else 2)
-            )
-            split_k, _ = compute_split_k(
-                hidden_size=inputs.hidden_size,
+            block_m, block_k, split_k = resolve_simt_dims(
                 rows=inputs.rows,
-                block_m=block_m,
-                block_k=block_k,
-                num_n_tiles=num_n_tiles,
+                num_experts=inputs.num_experts,
+                num_shared_gates=inputs.num_shared_gates,
+                hidden_size=inputs.hidden_size,
+                is_fp32_weight=is_fp32_weight,
+                multi_row_max_block_k=simt.multi_row_max_block_k,
                 target_ctas=eff_wgps * simt.ctas_per_wgp,
-                max_sk=max_sk,
             )
             splitk_plan = MoERouterSplitKPlan(
                 mode="simt",

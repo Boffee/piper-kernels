@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
 
@@ -106,6 +106,9 @@ class VerifyWorkload:
     controls: ValidatedSamplingControls
 
 
+type _SamplingWorkload = SampleWorkload | VerifyWorkload
+
+
 def make_sample_workload(
     dev: torch.device,
     *,
@@ -154,20 +157,18 @@ def make_verify_workload(
     )
 
 
-def _run_sample(wl: SampleWorkload, backend: SamplingBackend) -> torch.Tensor:
-    token_ids, _ = launch_top_k_top_p_sample(
-        wl.logits,
-        wl.controls,
-        seen_mask=None,
-        token_counts=None,
-        state_indices=None,
-        token_bitmask=None,
-        backend=backend,
-    )
-    return token_ids
-
-
-def _run_verify(wl: VerifyWorkload, backend: SamplingBackend) -> torch.Tensor:
+def _run_workload(wl: _SamplingWorkload, backend: SamplingBackend) -> torch.Tensor:
+    if isinstance(wl, SampleWorkload):
+        token_ids, _ = launch_top_k_top_p_sample(
+            wl.logits,
+            wl.controls,
+            seen_mask=None,
+            token_counts=None,
+            state_indices=None,
+            token_bitmask=None,
+            backend=backend,
+        )
+        return token_ids
     out_tokens, _, _ = launch_speculative_verify(
         wl.target_logits,
         wl.draft_tokens,
@@ -184,6 +185,33 @@ def _run_verify(wl: VerifyWorkload, backend: SamplingBackend) -> torch.Tensor:
     return out_tokens
 
 
+def _build_sampling_stage_harness[CfgT](
+    target: AcceleratorTarget,
+    *,
+    make_workloads: Callable[[], Sequence[_SamplingWorkload]],
+    make_spill_pairs: Callable[[], Sequence[tuple[object, Sequence[_SamplingWorkload]]]],
+    make_be: Callable[[CfgT], SamplingBackend],
+) -> StageHarness[str, CfgT]:
+    """Shared Model C harness builder for sampling pipeline and fallback stages."""
+    is_amd = target.is_amd_hip
+    cached_spill_pairs = cache(make_spill_pairs)
+
+    def spills(_shape: str, cfg: CfgT) -> int:
+        be = make_be(cfg)
+        worst = 0
+        for kernel, wls in cached_spill_pairs():
+            probes: list[Callable[[], object]] = [
+                lambda _wl=wl, _be=be: _run_workload(_wl, _be) for wl in wls
+            ]
+            worst = max(worst, triton_spills(kernel, probes, include_amd_sgpr=is_amd))
+        return worst
+
+    def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
+        return [lambda cfg, _wl=wl: _run_workload(_wl, make_be(cfg)) for wl in make_workloads()]
+
+    return StageHarness(runners=runners, spills=spills, check=check_sampling_tokens)
+
+
 def build_pipeline_harness(
     dev: torch.device,
     target: AcceleratorTarget,
@@ -191,95 +219,79 @@ def build_pipeline_harness(
     make_be: Callable[[PipelineConfig], SamplingBackend],
 ) -> StageHarness[str, PipelineConfig]:
     """Build a Model C harness for ``sampling.pipeline`` across greedy, stochastic, and verify."""
-    is_amd = target.is_amd_hip
     greedy_ctrl = make_controls(temperature=0.0, seed=11, pos=3)
     stoch_ctrl = make_controls(temperature=0.8, top_k=50, top_p=0.9, min_p=0.02, seed=42, pos=7)
     verify_ctrl = make_controls(temperature=0.8, top_k=32, top_p=0.9, seed=77, pos=5)
 
-    @cache
-    def _spill_workloads() -> tuple[SampleWorkload, VerifyWorkload]:
-        return (
-            make_sample_workload(
-                dev,
-                batch_size=16,
-                vocab_size=PIPELINE_VOCAB_SIZE,
-                controls=stoch_ctrl,
-                flat_zeros=False,
-                seed=701,
-            ),
+    def _workloads() -> list[_SamplingWorkload]:
+        out: list[_SamplingWorkload] = []
+        for idx, batch in enumerate(PIPELINE_SAMPLE_BATCHES):
+            out.append(
+                make_sample_workload(
+                    dev,
+                    batch_size=batch,
+                    vocab_size=PIPELINE_VOCAB_SIZE,
+                    controls=greedy_ctrl,
+                    flat_zeros=False,
+                    seed=100 + idx,
+                )
+            )
+            out.append(
+                make_sample_workload(
+                    dev,
+                    batch_size=batch,
+                    vocab_size=PIPELINE_VOCAB_SIZE,
+                    controls=stoch_ctrl,
+                    flat_zeros=False,
+                    seed=200 + idx,
+                )
+            )
+        out.append(
             make_verify_workload(
                 dev,
-                batch_size=4,
+                batch_size=8,
                 num_draft=VERIFY_DRAFT_TOKENS,
                 vocab_size=PIPELINE_VOCAB_SIZE,
                 controls=verify_ctrl,
                 flat_zeros=False,
-                seed=702,
-            ),
-        )
-
-    def spills(_shape: str, cfg: PipelineConfig) -> int:
-        be = make_be(cfg)
-        sample_wl, verify_wl = _spill_workloads()
-
-        def sample_probe() -> object:
-            return _run_sample(sample_wl, be)
-
-        def verify_probe() -> object:
-            return _run_verify(verify_wl, be)
-
-        both_probes = (sample_probe, verify_probe)
-        return max(
-            triton_spills(vocab_stage1_stats_kernel, both_probes, include_amd_sgpr=is_amd),
-            triton_spills(vocab_stage1_reduce_kernel, both_probes, include_amd_sgpr=is_amd),
-            triton_spills(vocab_stage3_compact_kernel, both_probes, include_amd_sgpr=is_amd),
-            triton_spills(vocab_stage4_top64_kernel, both_probes, include_amd_sgpr=is_amd),
-            triton_spills(
-                verify_stage5_accept_and_sample_kernel, verify_probe, include_amd_sgpr=is_amd
-            ),
-        )
-
-    def runners(_shape: str) -> list[Callable[[PipelineConfig], torch.Tensor]]:
-        out: list[Callable[[PipelineConfig], torch.Tensor]] = []
-        for idx, batch in enumerate(PIPELINE_SAMPLE_BATCHES):
-            wl_g = make_sample_workload(
-                dev,
-                batch_size=batch,
-                vocab_size=PIPELINE_VOCAB_SIZE,
-                controls=greedy_ctrl,
-                flat_zeros=False,
-                seed=100 + idx,
+                seed=300,
             )
-            wl_s = make_sample_workload(
-                dev,
-                batch_size=batch,
-                vocab_size=PIPELINE_VOCAB_SIZE,
-                controls=stoch_ctrl,
-                flat_zeros=False,
-                seed=200 + idx,
-            )
+        )
+        return out
 
-            def _make_sample_runner(
-                wl: SampleWorkload,
-            ) -> Callable[[PipelineConfig], torch.Tensor]:
-                return lambda cfg, _wl=wl: _run_sample(_wl, make_be(cfg))
-
-            out.append(_make_sample_runner(wl_g))
-            out.append(_make_sample_runner(wl_s))
-
-        wl_v = make_verify_workload(
+    def _spill_pairs() -> tuple[tuple[object, tuple[_SamplingWorkload, ...]], ...]:
+        sample_wl = make_sample_workload(
             dev,
-            batch_size=8,
+            batch_size=16,
+            vocab_size=PIPELINE_VOCAB_SIZE,
+            controls=stoch_ctrl,
+            flat_zeros=False,
+            seed=701,
+        )
+        verify_wl = make_verify_workload(
+            dev,
+            batch_size=4,
             num_draft=VERIFY_DRAFT_TOKENS,
             vocab_size=PIPELINE_VOCAB_SIZE,
             controls=verify_ctrl,
             flat_zeros=False,
-            seed=300,
+            seed=702,
         )
-        out.append(lambda cfg, _wl=wl_v: _run_verify(_wl, make_be(cfg)))
-        return out
+        both = (sample_wl, verify_wl)
+        return (
+            (vocab_stage1_stats_kernel, both),
+            (vocab_stage1_reduce_kernel, both),
+            (vocab_stage3_compact_kernel, both),
+            (vocab_stage4_top64_kernel, both),
+            (verify_stage5_accept_and_sample_kernel, (verify_wl,)),
+        )
 
-    return StageHarness(runners=runners, spills=spills, check=check_sampling_tokens)
+    return _build_sampling_stage_harness(
+        target,
+        make_workloads=_workloads,
+        make_spill_pairs=_spill_pairs,
+        make_be=make_be,
+    )
 
 
 def build_fallback_harness(
@@ -289,53 +301,11 @@ def build_fallback_harness(
     make_be: Callable[[FallbackConfig], SamplingBackend],
 ) -> StageHarness[str, FallbackConfig]:
     """Build a Model C harness for ``sampling.fallback`` using flat zero-logit tie workloads."""
-    is_amd = target.is_amd_hip
     fb_ctrl = make_controls(temperature=1.0, top_k=0, top_p=0.95, seed=99, pos=13)
 
-    @cache
-    def _spill_workloads() -> tuple[SampleWorkload, VerifyWorkload]:
-        return (
+    def _workloads() -> list[_SamplingWorkload]:
+        out: list[_SamplingWorkload] = [
             make_sample_workload(
-                dev,
-                batch_size=8,
-                vocab_size=FALLBACK_VOCAB_SIZE,
-                controls=fb_ctrl,
-                flat_zeros=True,
-                seed=801,
-            ),
-            make_verify_workload(
-                dev,
-                batch_size=4,
-                num_draft=VERIFY_DRAFT_TOKENS,
-                vocab_size=FALLBACK_VOCAB_SIZE,
-                controls=fb_ctrl,
-                flat_zeros=True,
-                seed=802,
-            ),
-        )
-
-    def spills(_shape: str, cfg: FallbackConfig) -> int:
-        be = make_be(cfg)
-        sample_wl, verify_wl = _spill_workloads()
-
-        def sample_probe() -> object:
-            return _run_sample(sample_wl, be)
-
-        def verify_probe() -> object:
-            return _run_verify(verify_wl, be)
-
-        return max(
-            triton_spills(sample_stage5_fallback_kernel, sample_probe, include_amd_sgpr=is_amd),
-            triton_spills(verify_stage4b_fallback_kernel, verify_probe, include_amd_sgpr=is_amd),
-            triton_spills(
-                verify_stage5b_fallback_sample_kernel, verify_probe, include_amd_sgpr=is_amd
-            ),
-        )
-
-    def runners(_shape: str) -> list[Callable[[FallbackConfig], torch.Tensor]]:
-        out: list[Callable[[FallbackConfig], torch.Tensor]] = []
-        for idx, batch in enumerate(FALLBACK_SAMPLE_BATCHES):
-            wl = make_sample_workload(
                 dev,
                 batch_size=batch,
                 vocab_size=FALLBACK_VOCAB_SIZE,
@@ -343,27 +313,51 @@ def build_fallback_harness(
                 flat_zeros=True,
                 seed=400 + idx,
             )
+            for idx, batch in enumerate(FALLBACK_SAMPLE_BATCHES)
+        ]
+        out.append(
+            make_verify_workload(
+                dev,
+                batch_size=4,
+                num_draft=VERIFY_DRAFT_TOKENS,
+                vocab_size=FALLBACK_VOCAB_SIZE,
+                controls=fb_ctrl,
+                flat_zeros=True,
+                seed=500,
+            )
+        )
+        return out
 
-            def _make_sample_runner(
-                work: SampleWorkload = wl,
-            ) -> Callable[[FallbackConfig], torch.Tensor]:
-                return lambda cfg, _wl=work: _run_sample(_wl, make_be(cfg))
-
-            out.append(_make_sample_runner())
-
-        wl_v = make_verify_workload(
+    def _spill_pairs() -> tuple[tuple[object, tuple[_SamplingWorkload, ...]], ...]:
+        sample_wl = make_sample_workload(
+            dev,
+            batch_size=8,
+            vocab_size=FALLBACK_VOCAB_SIZE,
+            controls=fb_ctrl,
+            flat_zeros=True,
+            seed=801,
+        )
+        verify_wl = make_verify_workload(
             dev,
             batch_size=4,
             num_draft=VERIFY_DRAFT_TOKENS,
             vocab_size=FALLBACK_VOCAB_SIZE,
             controls=fb_ctrl,
             flat_zeros=True,
-            seed=500,
+            seed=802,
         )
-        out.append(lambda cfg, _wl=wl_v: _run_verify(_wl, make_be(cfg)))
-        return out
+        return (
+            (sample_stage5_fallback_kernel, (sample_wl,)),
+            (verify_stage4b_fallback_kernel, (verify_wl,)),
+            (verify_stage5b_fallback_sample_kernel, (verify_wl,)),
+        )
 
-    return StageHarness(runners=runners, spills=spills, check=check_sampling_tokens)
+    return _build_sampling_stage_harness(
+        target,
+        make_workloads=_workloads,
+        make_spill_pairs=_spill_pairs,
+        make_be=make_be,
+    )
 
 
 __all__ = [

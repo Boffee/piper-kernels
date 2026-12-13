@@ -16,6 +16,7 @@ from .tuning import (
     fits_triton_topk,
     next_pow2,
     resolve_arch_tuning,
+    resolve_simt_dims,
     resolve_topk_dims,
 )
 
@@ -101,27 +102,20 @@ class NvidiaBackend:
             )
         else:
             is_fp32_weight = inputs.has_fp32_routed_weight or inputs.has_fp32_shared_gate
-            block_m = 1 if inputs.rows == 1 else min(16, next_pow2(inputs.rows))
-            max_block_k = (
-                (512 if is_fp32_weight else 1024)
-                if inputs.rows == 1
-                else (512 if (block_m <= simt.multi_row_512_max_bm and not is_fp32_weight) else 256)
+            block_m_preview = 1 if inputs.rows == 1 else min(16, next_pow2(inputs.rows))
+            multi_row_max_bk = (
+                512
+                if (block_m_preview <= simt.multi_row_512_max_bm and not is_fp32_weight)
+                else 256
             )
-            block_k = min(max_block_k, max(64, next_pow2(inputs.hidden_size)))
-            num_n_tiles = inputs.num_experts + inputs.num_shared_gates
-            max_sk = (
-                8
-                if (inputs.hidden_size >= 4096 and inputs.rows <= 16)
-                else (4 if inputs.rows <= 16 else 2)
-            )
-            split_k, _ = compute_split_k(
-                hidden_size=inputs.hidden_size,
+            block_m, block_k, split_k = resolve_simt_dims(
                 rows=inputs.rows,
-                block_m=block_m,
-                block_k=block_k,
-                num_n_tiles=num_n_tiles,
+                num_experts=inputs.num_experts,
+                num_shared_gates=inputs.num_shared_gates,
+                hidden_size=inputs.hidden_size,
+                is_fp32_weight=is_fp32_weight,
+                multi_row_max_block_k=multi_row_max_bk,
                 target_ctas=eff_sms * simt.ctas_per_sm,
-                max_sk=max_sk,
             )
             splitk_plan = MoERouterSplitKPlan(
                 mode="simt",

@@ -11,10 +11,9 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import splitk_tile_bounds
+from piper_kernels._triton.primitives import f32_to_sortable_u32, splitk_tile_bounds
 
 from .common import (
-    _f32_to_sortable_u32,
     _filter_top64_distribution,
     _load_ctrl_f32,
     _load_ctrl_i64,
@@ -164,7 +163,7 @@ def vocab_stage1_stats_kernel(
         if tile_max > -float("inf"):
             if tile_max >= chunk_max:
                 tile_arg = tl.min(tl.where(valid & (z == tile_max), offs, vocab_size))
-                tile_u = _f32_to_sortable_u32(tile_max).to(tl.uint64)
+                tile_u = f32_to_sortable_u32(tile_max).to(tl.uint64)
                 tile_inv_idx = (tl.cast(0xFFFFFFFF, tl.uint32) - tile_arg.to(tl.uint32)).to(
                     tl.uint64
                 )

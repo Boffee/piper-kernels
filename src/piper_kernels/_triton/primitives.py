@@ -1,7 +1,7 @@
 """Shared format-independent Triton primitives and compiler defaults."""
 
 # Triton's JIT DSL types are not fully represented in its Python typing surface.
-# pyright: reportArgumentType=false, reportAttributeAccessIssue=false
+# pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportGeneralTypeIssues=false, reportOperatorIssue=false
 
 from __future__ import annotations
 
@@ -36,6 +36,23 @@ def default_triton_compile(
 ) -> triton.compiler.CompiledKernel:
     """Invoke Triton's standard offline/online kernel compiler."""
     return triton.compile(source, target=target, options=options)
+
+
+@triton.jit
+def f32_to_sortable_u32(values):
+    """Map IEEE-754 float32 (normalizing ``-0.0`` to ``+0.0``) to order-preserving uint32."""
+    bits = values.to(tl.uint32, bitcast=True)
+    bits = tl.where(bits == 0x80000000, tl.cast(0, tl.uint32), bits)
+    neg = (bits & 0x80000000) != 0
+    return bits ^ tl.where(neg, tl.cast(0xFFFFFFFF, tl.uint32), tl.cast(0x80000000, tl.uint32))
+
+
+@triton.jit
+def sortable_u32_to_f32(ordered):
+    """Invert :func:`f32_to_sortable_u32` back to exact IEEE-754 float32."""
+    neg = (ordered & 0x80000000) == 0
+    bits = ordered ^ tl.where(neg, tl.cast(0xFFFFFFFF, tl.uint32), tl.cast(0x80000000, tl.uint32))
+    return bits.to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -136,6 +153,7 @@ __all__ = [
     "TRITON_FLOAT_POINTER_TYPES",
     "TritonCompileFn",
     "default_triton_compile",
+    "f32_to_sortable_u32",
     "gdc_launch_dependents",
     "gdc_wait",
     "gluon_gdc_launch_dependents",
@@ -143,6 +161,7 @@ __all__ = [
     "int8_scale_from_max",
     "normalize_for_int8",
     "round_to_int8",
+    "sortable_u32_to_f32",
     "splitk_tile_bounds",
     "swizzle_grouped_pid",
 ]

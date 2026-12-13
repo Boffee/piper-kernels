@@ -11,8 +11,8 @@ import torch
 import triton
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_context, device_sm_count
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels._triton.warp32 import rdna4_wave32_grid_x, warp32_row_chunks
 from piper_kernels.weights._convrot.int8.triton import rotate_quantize_input
 
@@ -28,6 +28,13 @@ from .contracts import (
 )
 from .reference import moe_router_topk_reference
 from .validation import MoERouterScoring
+
+
+def _require_router_target(device: torch.device) -> AcceleratorTarget:
+    target = AcceleratorTarget.from_device(device)
+    if not (target.is_supported and supports_device(device)):
+        raise ValueError(f"moe_router requires a supported CUDA or ROCm GPU, got {device}")
+    return target
 
 
 def select_moe_router_plan(
@@ -482,6 +489,7 @@ def moe_router_dispatch(  # noqa: PLR0913 - validated custom_op tensor surface
     leading = input.shape[:-1]
     hidden_size = input.shape[-1]
     device = input.device
+    target = _require_router_target(device)
     rows = math.prod(leading)
     total_k = top_k + num_shared_experts
     if convrot_group_size > 0:
@@ -513,7 +521,6 @@ def moe_router_dispatch(  # noqa: PLR0913 - validated custom_op tensor surface
 
     num_experts = weight.shape[0]
     x_2d = _flatten_input_2d(input)
-    target = AcceleratorTarget.from_device(device)
     num_shared_gates = shared_gate_weight.shape[0] if shared_gate_weight is not None else 0
     plan = select_moe_router_plan(
         target,

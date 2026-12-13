@@ -69,6 +69,34 @@ def validate_topk_config(cfg: TopKConfig, *, label: str = "topk") -> None:
         )
 
 
+def resolve_simt_dims(
+    *,
+    rows: int,
+    num_experts: int,
+    num_shared_gates: int,
+    hidden_size: int,
+    is_fp32_weight: bool,
+    multi_row_max_block_k: int,
+    target_ctas: int,
+) -> tuple[int, int, int]:
+    """Resolve ``(block_m, block_k, split_k)`` for Stage-1 Split-K SIMT routing."""
+    block_m = 1 if rows == 1 else min(16, next_pow2(rows))
+    max_block_k = (512 if is_fp32_weight else 1024) if rows == 1 else multi_row_max_block_k
+    block_k = min(max_block_k, max(64, next_pow2(hidden_size)))
+    num_n_tiles = num_experts + num_shared_gates
+    max_sk = 8 if (hidden_size >= 4096 and rows <= 16) else (4 if rows <= 16 else 2)
+    split_k, _ = compute_split_k(
+        hidden_size=hidden_size,
+        rows=rows,
+        block_m=block_m,
+        block_k=block_k,
+        num_n_tiles=num_n_tiles,
+        target_ctas=target_ctas,
+        max_sk=max_sk,
+    )
+    return block_m, block_k, split_k
+
+
 def resolve_topk_dims(
     cfg: TopKConfig,
     *,
@@ -92,6 +120,7 @@ __all__ = [
     "fits_triton_topk",
     "floor_pow2",
     "next_pow2",
+    "resolve_simt_dims",
     "resolve_topk_dims",
     "validate_topk_config",
 ]

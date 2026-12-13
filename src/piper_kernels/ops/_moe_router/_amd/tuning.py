@@ -14,7 +14,7 @@ from .._tuning import (
     TopKConfig,
     compute_split_k,
     fits_triton_topk,
-    next_pow2,
+    resolve_simt_dims,
     resolve_topk_dims,
     validate_topk_config,
 )
@@ -122,8 +122,8 @@ __all__ = [
     "TopKConfig",
     "compute_split_k",
     "fits_triton_topk",
-    "next_pow2",
     "resolve_arch_tuning",
+    "resolve_simt_dims",
     "resolve_topk_dims",
     "validate_tuning",
 ]
