@@ -115,22 +115,11 @@ class HcPrepareInt8M1Operands:
 
 @dataclass(frozen=True, slots=True)
 class HcPrepareInt8M1Plan:
-    """Launch plan for NVIDIA (3-kernel) and AMD RDNA4 (2-kernel) ``M=1`` INT8 paths."""
+    """Bound vendor ``M=1`` ConvRot INT8 launch plan."""
 
-    down_block_n: int
-    down_block_k: int
-    down_num_warps: int
-    up_block_h: int
-    up_block_r_u32: int
-    up_num_warps: int
     align_bytes: int
     launch: Callable[[HcPrepareInt8M1Operands], None] = field(compare=False, repr=False)
-    active_split_k: int = 1
-    reduce_split_k: int = 1
-    down_one_shot: bool = False
-    reduce_block_r: int = 0
-    reduce_num_warps: int = 0
-    use_pdl: bool = False
+    spec: object = None
 
 
 @dataclass(frozen=True, slots=True)

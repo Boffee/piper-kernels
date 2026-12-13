@@ -300,6 +300,52 @@ def run_mhc_prepare_fixture(
     return branch_in
 
 
+def _build_hc_stage_harness[FixT, CfgT](
+    target: AcceleratorTarget,
+    *,
+    workloads: Sequence[HcPrepareWorkloadSpec],
+    spill_pairs: Sequence[tuple[object, Sequence[HcPrepareWorkloadSpec]]],
+    make_be: Callable[[CfgT], HyperConnectionsBackend],
+    make_fixture: Callable[[HcPrepareWorkloadSpec, int], FixT],
+    run_fixture: Callable[[FixT, HyperConnectionsBackend], torch.Tensor],
+    seed_base: int,
+) -> StageHarness[str, CfgT]:
+    """Build a Model C harness for dense or ConvRot INT8 ``hc_prepare`` stages."""
+    is_amd = target.is_amd_hip
+
+    @cache
+    def _spill_fixture(spec: HcPrepareWorkloadSpec) -> FixT:
+        return make_fixture(spec, seed_base + 500 + spec.rows + spec.hidden_dim + spec.rank)
+
+    def spills(_shape: str, cfg: CfgT) -> int:
+        be = make_be(cfg)
+        max_rows: int | None = getattr(cfg, "max_fused_rows", None)
+        worst = 0
+        for kernel, specs in spill_pairs:
+            active_specs = [s for s in specs if max_rows is None or s.rows <= max_rows]
+            if not active_specs:
+                continue
+            probes: list[Callable[[], object]] = []
+            for spec in active_specs:
+                fix = _spill_fixture(spec)
+                probes.append(lambda _f=fix, _be=be: run_fixture(_f, _be))
+            worst = max(worst, triton_spills(kernel, probes, include_amd_sgpr=is_amd))
+        return worst
+
+    def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
+        out: list[Callable[[CfgT], torch.Tensor]] = []
+        for idx, spec in enumerate(workloads):
+            fix = make_fixture(spec, seed_base + idx)
+
+            def _make_runner(f: FixT = fix) -> Callable[[CfgT], torch.Tensor]:
+                return lambda cfg, _f=f: run_fixture(_f, make_be(cfg))
+
+            out.append(_make_runner())
+        return out
+
+    return StageHarness(runners=runners, spills=spills)
+
+
 def build_dense_stage_harness[CfgT](
     dev: torch.device,
     target: AcceleratorTarget,
@@ -310,39 +356,15 @@ def build_dense_stage_harness[CfgT](
     seed_base: int = 100,
 ) -> StageHarness[str, CfgT]:
     """Build a Model C harness for dense ``hc_prepare`` stages."""
-    is_amd = target.is_amd_hip
-
-    @cache
-    def _spill_fixture(spec: HcPrepareWorkloadSpec) -> HcPrepareDenseFixture:
-        return make_hc_prepare_dense_fixture(
-            dev,
-            spec,
-            seed=seed_base + 500 + spec.rows + spec.hidden_dim + spec.rank,
-        )
-
-    def spills(_shape: str, cfg: CfgT) -> int:
-        be = make_be(cfg)
-        worst = 0
-        for kernel, specs in spill_pairs:
-            probes: list[Callable[[], object]] = []
-            for spec in specs:
-                fix = _spill_fixture(spec)
-                probes.append(lambda _f=fix, _be=be: run_hc_prepare_dense_fixture(_f, _be))
-            worst = max(worst, triton_spills(kernel, probes, include_amd_sgpr=is_amd))
-        return worst
-
-    def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
-        out: list[Callable[[CfgT], torch.Tensor]] = []
-        for idx, spec in enumerate(workloads):
-            fix = make_hc_prepare_dense_fixture(dev, spec, seed=seed_base + idx)
-
-            def _make_runner(f: HcPrepareDenseFixture = fix) -> Callable[[CfgT], torch.Tensor]:
-                return lambda cfg, _f=f: run_hc_prepare_dense_fixture(_f, make_be(cfg))
-
-            out.append(_make_runner())
-        return out
-
-    return StageHarness(runners=runners, spills=spills)
+    return _build_hc_stage_harness(
+        target,
+        workloads=workloads,
+        spill_pairs=spill_pairs,
+        make_be=make_be,
+        make_fixture=lambda spec, seed: make_hc_prepare_dense_fixture(dev, spec, seed=seed),
+        run_fixture=run_hc_prepare_dense_fixture,
+        seed_base=seed_base,
+    )
 
 
 def build_int8_stage_harness[CfgT](
@@ -355,39 +377,15 @@ def build_int8_stage_harness[CfgT](
     seed_base: int = 200,
 ) -> StageHarness[str, CfgT]:
     """Build a Model C harness for ConvRot INT8 ``hc_prepare`` stages."""
-    is_amd = target.is_amd_hip
-
-    @cache
-    def _spill_fixture(spec: HcPrepareWorkloadSpec) -> HcPrepareInt8Fixture:
-        return make_hc_prepare_int8_fixture(
-            dev,
-            spec,
-            seed=seed_base + 500 + spec.rows + spec.hidden_dim + spec.rank,
-        )
-
-    def spills(_shape: str, cfg: CfgT) -> int:
-        be = make_be(cfg)
-        worst = 0
-        for kernel, specs in spill_pairs:
-            probes: list[Callable[[], object]] = []
-            for spec in specs:
-                fix = _spill_fixture(spec)
-                probes.append(lambda _f=fix, _be=be: run_hc_prepare_int8_fixture(_f, _be))
-            worst = max(worst, triton_spills(kernel, probes, include_amd_sgpr=is_amd))
-        return worst
-
-    def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
-        out: list[Callable[[CfgT], torch.Tensor]] = []
-        for idx, spec in enumerate(workloads):
-            fix = make_hc_prepare_int8_fixture(dev, spec, seed=seed_base + idx)
-
-            def _make_runner(f: HcPrepareInt8Fixture = fix) -> Callable[[CfgT], torch.Tensor]:
-                return lambda cfg, _f=f: run_hc_prepare_int8_fixture(_f, make_be(cfg))
-
-            out.append(_make_runner())
-        return out
-
-    return StageHarness(runners=runners, spills=spills)
+    return _build_hc_stage_harness(
+        target,
+        workloads=workloads,
+        spill_pairs=spill_pairs,
+        make_be=make_be,
+        make_fixture=lambda spec, seed: make_hc_prepare_int8_fixture(dev, spec, seed=seed),
+        run_fixture=run_hc_prepare_int8_fixture,
+        seed_base=seed_base,
+    )
 
 
 def build_mhc_proj_rules(

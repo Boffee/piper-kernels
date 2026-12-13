@@ -29,6 +29,19 @@ def is_power_of_two(n: int) -> bool:
     return type(n) is int and n > 0 and (n & (n - 1)) == 0
 
 
+def clamp_pow2_split_k(desired_sk: int, *, flat_dim: int, block_k: int) -> int:
+    """Clamp ``desired_sk`` to at most half the ``block_k`` tiles and floor to a power of two."""
+    if flat_dim < 2 * block_k:
+        return 1
+    max_k_splits = max(1, (flat_dim + block_k - 1) // block_k)
+    return floor_pow2(min(desired_sk, max(1, max_k_splits // 2)))
+
+
+def default_up_block_h(block_g: int) -> int:
+    """Return the default packed ``up_block_h`` width for power-of-two stream count ``block_g``."""
+    return max(16 // block_g, 4) if block_g <= 4 else max(16 // block_g, 2)
+
+
 @dataclass(frozen=True, slots=True)
 class MhcProjConfig:
     """Tile and launch knobs for ``mhc_rms_proj_kernel``."""
@@ -131,6 +144,8 @@ __all__ = [
     "MhcProjConfig",
     "MhcProjRule",
     "MhcProjTuning",
+    "clamp_pow2_split_k",
+    "default_up_block_h",
     "floor_pow2",
     "is_power_of_two",
     "match_mhc_proj_config",

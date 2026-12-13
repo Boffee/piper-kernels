@@ -18,7 +18,8 @@ from ..contracts import (
 from .launch import INT8_M1_ALIGN_BYTES, AmdInt8M1Launch, launch_int8_m1
 from .tuning import (
     AmdArchTuning,
-    floor_pow2,
+    clamp_pow2_split_k,
+    default_up_block_h,
     match_mhc_proj_config,
     next_pow2,
     resolve_arch_tuning,
@@ -50,14 +51,10 @@ class AmdHyperConnectionsBackend:
         large_k = flat_dim >= 4096
         block_k = cfg.large_k_block_k if large_k else 256
         down_num_warps = cfg.large_k_down_warps if large_k else 1
-        max_k_splits = max(1, (flat_dim + block_k - 1) // block_k)
         # On ROCm/RDNA4, num_sms reports WGPs (2 CUs per WGP).
         cu_count = (num_sms if num_sms > 0 else 32) * 2
         desired_sk = cfg.small_n_split_k if inputs.n_down <= cu_count * 8 else cfg.large_n_split_k
-        split_k = min(desired_sk, max(1, max_k_splits // 2))
-        if flat_dim < 2 * block_k:
-            split_k = 1
-        split_k = floor_pow2(split_k)
+        split_k = clamp_pow2_split_k(desired_sk, flat_dim=flat_dim, block_k=block_k)
 
         block_r = min(256, max(16, next_pow2(inputs.rank)))
         block_h = (
@@ -90,7 +87,6 @@ class AmdHyperConnectionsBackend:
         block_m = 32 if (inputs.total_rows is not None and inputs.total_rows > 16) else 16
         block_n = 16
         block_k = 128 if flat_dim >= 512 else 64
-        max_k_splits = max(1, (flat_dim + block_k - 1) // block_k)
 
         cu_count = (num_sms if num_sms > 0 else 32) * 2
         m_tiles = (
@@ -100,16 +96,15 @@ class AmdHyperConnectionsBackend:
         mn_tiles = m_tiles * n_tiles
         target_ctas = max(1, cu_count * cfg.ctas_per_cu)
         raw_sk = max(1, (target_ctas + mn_tiles - 1) // mn_tiles)
-        split_k = min(cfg.max_split_k, raw_sk, max(1, max_k_splits // 2))
-        if flat_dim < 2 * block_k:
-            split_k = 1
-        split_k = floor_pow2(split_k)
+        split_k = clamp_pow2_split_k(
+            min(cfg.max_split_k, raw_sk), flat_dim=flat_dim, block_k=block_k
+        )
 
         block_g = next_pow2(inputs.num_streams)
         if inputs.hidden_dim >= 512:
             up_block_h = min(16, max(cfg.up_target_gh // block_g, 2))
         else:
-            up_block_h = max(16 // block_g, 4) if block_g <= 4 else max(16 // block_g, 2)
+            up_block_h = default_up_block_h(block_g)
         up_block_r = min(cfg.up_max_block_r, max(16, next_pow2(inputs.rank)))
         up_num_warps = 4 if (up_block_r >= 64 or block_m > 16 or up_block_h * block_g > 16) else 2
         return HcPrepareTcPlan(
@@ -170,14 +165,9 @@ class AmdHyperConnectionsBackend:
             up_num_warps=up_num_warps,
         )
         return HcPrepareInt8M1Plan(
-            down_block_n=down_block_n,
-            down_block_k=down_block_k,
-            down_num_warps=down_num_warps,
-            up_block_h=up_block_h,
-            up_block_r_u32=up_block_r_u32,
-            up_num_warps=up_num_warps,
             align_bytes=INT8_M1_ALIGN_BYTES,
             launch=partial(launch_int8_m1, spec=spec),
+            spec=spec,
         )
 
     def plan_int8_tc(
@@ -223,7 +213,7 @@ class AmdHyperConnectionsBackend:
         if inputs.hidden_dim >= 512:
             up_block_h = min(16, max(64 // block_g, 2))
         else:
-            up_block_h = max(16 // block_g, 4) if block_g <= 4 else max(16 // block_g, 2)
+            up_block_h = default_up_block_h(block_g)
         up_block_r = (
             min(cfg.up_m16_max_block_r, max(32, next_pow2(inputs.rank)))
             if (block_m == 16 and block_g <= 4)

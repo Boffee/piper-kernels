@@ -268,6 +268,7 @@ DENSE_TC = register_stage(
             ),
         ),
         spill_key=lambda _s, c: (
+            c.max_fused_rows > 16,
             c.down_num_stages,
             c.up_max_block_r,
             c.up_target_gh,
@@ -342,6 +343,7 @@ INT8_TC = register_stage(
             ),
         ),
         spill_key=lambda _s, c: (
+            c.max_fused_rows >= 32,
             c.m16_down_block_n,
             c.down_num_warps,
             c.down_num_stages,

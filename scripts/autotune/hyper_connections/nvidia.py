@@ -82,6 +82,7 @@ _NV_DENSE_TC_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
 _NV_DENSE_TC_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=4, num_streams=4, hidden_dim=2048, rank=32, has_inject=False),
     HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=24, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
 )
 
 _NV_INT8_M1_SHAPES: tuple[int, ...] = (8192, 16384, 20480)
@@ -368,7 +369,12 @@ DENSE_TC = register_stage(
                 ),
             ),
         ),
-        spill_key=lambda _s, c: (c.down_small_warps, c.down_num_stages, c.up_num_stages),
+        spill_key=lambda _s, c: (
+            c.max_fused_rows > 16,
+            c.down_small_warps,
+            c.down_num_stages,
+            c.up_num_stages,
+        ),
         prod_cfg=lambda arch, _s: arch.dense_tc,
         build_patch=lambda rep: asdict(rep.results[0].winner),
         candidate_patch=lambda _s, cfg: asdict(cfg),
@@ -447,6 +453,7 @@ INT8_TC = register_stage(
             ),
         ),
         spill_key=lambda _s, c: (
+            c.max_fused_rows >= 32,
             c.m32_one_shot_k256,
             c.one_shot_wide_block_n,
             c.down_small_warps,

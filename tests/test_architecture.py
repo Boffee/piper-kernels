@@ -4270,15 +4270,15 @@ def test_operator_tests_do_not_import_scripts() -> None:
     offenders: dict[str, list[tuple[int, str]]] = {}
     for path in _iter_python_files(_TESTS_ROOT):
         rel = path.relative_to(_REPO_ROOT).as_posix()
-        if rel in _TESTS_ALLOWED_TO_IMPORT_SCRIPTS:
+        if rel in _TESTS_ALLOWED_TO_IMPORT_SCRIPTS or rel.startswith("tests/autotune/"):
             continue
         hits = _scripts_import_hits(_read_text(path), rel)
         if hits:
             offenders[rel] = hits
 
     assert not offenders, (
-        "Operator tests under tests/ must not import scripts.* (only test_autotune_engine.py "
-        f"and test_architecture.py may import scripts/): {offenders}"
+        "Operator tests under tests/ must not import scripts.* (only test_autotune_engine.py, "
+        f"test_architecture.py, and tests/autotune/* may import scripts/): {offenders}"
     )
 
 

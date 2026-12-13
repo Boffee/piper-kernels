@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+from typing import Any
 
 import pytest
 import triton
@@ -571,6 +572,8 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             total_rows=1,
         ),
     )
+    spec: Any = plan.spec
+    assert spec is not None
     expect_pdl = accel.supports_pdl
 
     src_down = ASTSource(
@@ -595,12 +598,12 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             "has_static_scale": False,
             "group_size": 64,
             "inv_sqrt_g": 0.125,
-            "block_n": plan.down_block_n,
-            "block_k": plan.down_block_k,
-            "one_shot": plan.down_one_shot,
+            "block_n": spec.down_block_n,
+            "block_k": spec.down_block_k,
+            "one_shot": spec.down_one_shot,
         },
     )
-    _assert_zero_spills(src_down, target, num_warps=plan.down_num_warps, num_stages=2)
+    _assert_zero_spills(src_down, target, num_warps=spec.down_num_warps, num_stages=2)
 
     src_red = ASTSource(
         fn=hc_reduce_rot_quant_kernel,
@@ -624,17 +627,17 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             "has_inj": inject_mode != 0,
             "has_inj_bias": inject_mode != 0,
             "has_static_scale": False,
-            "split_k": plan.reduce_split_k,
+            "split_k": spec.reduce_split_k,
             "group_size": 64,
             "inv_sqrt_g": 0.125,
-            "block_r": plan.reduce_block_r,
+            "block_r": spec.reduce_block_r,
             "block_g": 4,
             "accelerator_backend": "cuda",
-            "use_pdl": plan.use_pdl,
+            "use_pdl": spec.use_pdl,
         },
     )
     comp_red, red_spills = compile_with_spill_stores(
-        src_red, target=target, options={"num_warps": plan.reduce_num_warps, "num_stages": 2}
+        src_red, target=target, options={"num_warps": spec.reduce_num_warps, "num_stages": 2}
     )
     assert red_spills == 0
     assert ("griddepcontrol" in comp_red.asm["ptx"]) is expect_pdl
@@ -656,14 +659,14 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             "num_streams": 4,
             "block_g": 4,
             "has_ub": True,
-            "use_pdl": plan.use_pdl,
-            "r_fits": (rank // 4) <= plan.up_block_r_u32,
-            "block_h": plan.up_block_h,
-            "block_r_u32": plan.up_block_r_u32,
+            "use_pdl": spec.use_pdl,
+            "r_fits": (rank // 4) <= spec.up_block_r_u32,
+            "block_h": spec.up_block_h,
+            "block_r_u32": spec.up_block_r_u32,
         },
     )
     comp_up, up_spills = compile_with_spill_stores(
-        src_up, target=target, options={"num_warps": plan.up_num_warps, "num_stages": 2}
+        src_up, target=target, options={"num_warps": spec.up_num_warps, "num_stages": 2}
     )
     assert up_spills == 0
     assert ("griddepcontrol" in comp_up.asm["ptx"]) is expect_pdl
@@ -704,6 +707,8 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
             total_rows=1,
         ),
     )
+    spec: Any = plan.spec
+    assert spec is not None
     hip_opts = rocm_lds_only_fence_options()
     check_no_global_inv = rocm_fences_only_lds()
     block_g = 1 << (num_streams - 1).bit_length() if num_streams > 1 else 1
@@ -736,14 +741,14 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
             "has_inj_bias": inject_mode != 0,
             "group_size": group_size,
             "inv_sqrt_g": inv_sqrt_g,
-            "block_n": plan.down_block_n,
-            "block_k": plan.down_block_k,
+            "block_n": spec.down_block_n,
+            "block_k": spec.down_block_k,
         },
     )
     asm_down = _assert_zero_spills(
         src_down,
         target,
-        num_warps=plan.down_num_warps,
+        num_warps=spec.down_num_warps,
         num_stages=1,
         extra_options=hip_opts,
         forbid_global_inv=check_no_global_inv,
@@ -771,14 +776,14 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
             "has_static_scale": False,
             "group_size": group_size,
             "inv_sqrt_g": inv_sqrt_g,
-            "block_r": plan.up_block_r_u32 * 4,
-            "block_h": plan.up_block_h,
+            "block_r": spec.up_block_r_u32 * 4,
+            "block_h": spec.up_block_h,
         },
     )
     asm_up = _assert_zero_spills(
         src_up,
         target,
-        num_warps=plan.up_num_warps,
+        num_warps=spec.up_num_warps,
         num_stages=1,
         extra_options=hip_opts,
         forbid_global_inv=check_no_global_inv,

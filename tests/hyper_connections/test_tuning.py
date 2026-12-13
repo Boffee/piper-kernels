@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -98,13 +99,14 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
             target,
             HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
         )
+        nv_m1_spec: Any = int8_m1.spec
         assert (
             int8_m1.align_bytes,
-            int8_m1.down_block_n,
-            int8_m1.down_block_k,
-            int8_m1.down_num_warps,
-            int8_m1.active_split_k,
-            int8_m1.use_pdl,
+            nv_m1_spec.down_block_n,
+            nv_m1_spec.down_block_k,
+            nv_m1_spec.down_num_warps,
+            nv_m1_spec.active_split_k,
+            nv_m1_spec.use_pdl,
         ) == (4, 4, 256, 1, 32, exp_pdl)
 
         int8_m16 = nv_backend.BACKEND.plan_int8_tc(
@@ -179,16 +181,17 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
             target,
             HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
         )
+        amd_m1_spec: Any = int8_m1.spec
         assert (
             int8_m1.align_bytes,
-            int8_m1.down_block_n,
-            int8_m1.down_block_k,
-            int8_m1.down_num_warps,
-            int8_m1.up_block_h,
-            int8_m1.up_block_r_u32,
-            int8_m1.up_num_warps,
-            int8_m1.use_pdl,
-        ) == (8, 4, 2048, 8, 8, 64, 1, False)
+            amd_m1_spec.down_block_n,
+            amd_m1_spec.down_block_k,
+            amd_m1_spec.down_num_warps,
+            amd_m1_spec.up_block_h,
+            amd_m1_spec.up_block_r_u32,
+            amd_m1_spec.up_num_warps,
+        ) == (8, 4, 2048, 8, 8, 64, 1)
+        assert not hasattr(amd_m1_spec, "use_pdl")
 
         int8_tc = amd_backend.BACKEND.plan_int8_tc(
             target,
@@ -285,15 +288,15 @@ def test_hc_prepare_int8_schedules() -> None:
     gfx1200 = AcceleratorTarget(backend="hip", architecture="gfx1200")
     gfx1201 = AcceleratorTarget(backend="hip", architecture="gfx1201")
 
-    m1_8192 = nv_backend.BACKEND.plan_int8_m1(
+    m1_8192: Any = nv_backend.BACKEND.plan_int8_m1(
         sm120, HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1)
-    )
+    ).spec
     assert (m1_8192.active_split_k, m1_8192.reduce_split_k, m1_8192.down_block_k) == (32, 32, 256)
     assert (m1_8192.down_num_warps, m1_8192.down_one_shot, m1_8192.use_pdl) == (1, True, True)
 
-    m1_10240 = nv_backend.BACKEND.plan_int8_m1(
+    m1_10240: Any = nv_backend.BACKEND.plan_int8_m1(
         sm86, HcPrepareInputs(num_streams=4, hidden_dim=2560, rank=256, n_down=260, total_rows=1)
-    )
+    ).spec
     assert (m1_10240.active_split_k, m1_10240.reduce_split_k, m1_10240.down_block_k) == (
         20,
         32,
@@ -301,9 +304,9 @@ def test_hc_prepare_int8_schedules() -> None:
     )
     assert (m1_10240.down_num_warps, m1_10240.down_one_shot, m1_10240.use_pdl) == (2, True, False)
 
-    m1_wide = nv_backend.BACKEND.plan_int8_m1(
+    m1_wide: Any = nv_backend.BACKEND.plan_int8_m1(
         sm120, HcPrepareInputs(num_streams=4, hidden_dim=5120, rank=512, n_down=516, total_rows=1)
-    )
+    ).spec
     assert (m1_wide.down_block_k, m1_wide.down_block_n, m1_wide.down_num_warps) == (1024, 2, 4)
     assert m1_wide.up_block_r_u32 == 64
 
@@ -339,9 +342,9 @@ def test_hc_prepare_int8_schedules() -> None:
     )
     assert (tc_sm120_m32.block_m, tc_sm120_m32.up_block_h, tc_sm120_m32.up_num_warps) == (32, 8, 4)
 
-    m1_amd_8192 = amd_backend.BACKEND.plan_int8_m1(
+    m1_amd_8192: Any = amd_backend.BACKEND.plan_int8_m1(
         gfx1201, HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1)
-    )
+    ).spec
     assert (
         m1_amd_8192.down_block_n,
         m1_amd_8192.down_block_k,
@@ -351,9 +354,9 @@ def test_hc_prepare_int8_schedules() -> None:
         m1_amd_8192.up_num_warps,
     ) == (4, 2048, 8, 8, 64, 1)
 
-    m1_amd_g8 = amd_backend.BACKEND.plan_int8_m1(
+    m1_amd_g8: Any = amd_backend.BACKEND.plan_int8_m1(
         gfx1201, HcPrepareInputs(num_streams=8, hidden_dim=2048, rank=512, n_down=520, total_rows=1)
-    )
+    ).spec
     assert (m1_amd_g8.up_block_r_u32, m1_amd_g8.up_num_warps, m1_amd_g8.up_block_h) == (128, 2, 2)
 
     tc_amd_m16 = amd_backend.BACKEND.plan_int8_tc(

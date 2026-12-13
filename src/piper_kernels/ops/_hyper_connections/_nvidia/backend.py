@@ -20,7 +20,8 @@ from .tuning import (
     NvidiaArchTuning,
     NvidiaDenseTcConfig,
     NvidiaInt8TcConfig,
-    floor_pow2,
+    clamp_pow2_split_k,
+    default_up_block_h,
     match_int8_m1_config,
     match_mhc_proj_config,
     next_pow2,
@@ -40,7 +41,6 @@ def _select_tc_split_k(
     block_k: int,
     round_up: bool,
 ) -> int:
-    max_k_splits = max(1, (flat_dim + block_k - 1) // block_k)
     m_tiles = 1 if total_rows is None else max(1, (total_rows + block_m - 1) // block_m)
     n_tiles = max(1, (n_down + block_n - 1) // block_n)
     mn_tiles = m_tiles * n_tiles
@@ -48,10 +48,7 @@ def _select_tc_split_k(
     raw_sk = max(
         1, (target_ctas + mn_tiles - 1) // mn_tiles if round_up else target_ctas // mn_tiles
     )
-    split_k = min(cfg.max_split_k, raw_sk, max(1, max_k_splits // 2))
-    if flat_dim < 2 * block_k:
-        split_k = 1
-    return floor_pow2(split_k)
+    return clamp_pow2_split_k(min(cfg.max_split_k, raw_sk), flat_dim=flat_dim, block_k=block_k)
 
 
 class NvidiaHyperConnectionsBackend:
@@ -78,12 +75,8 @@ class NvidiaHyperConnectionsBackend:
         cfg = self._resolve_arch(target).dense_m1
         flat_dim = inputs.num_streams * inputs.hidden_dim
         block_k = cfg.down_block_k
-        max_k_splits = max(1, (flat_dim + block_k - 1) // block_k)
         desired_sk = cfg.small_n_split_k if inputs.n_down <= 512 else cfg.large_n_split_k
-        split_k = min(desired_sk, max(1, max_k_splits // 2))
-        if flat_dim < 2 * block_k:
-            split_k = 1
-        split_k = floor_pow2(split_k)
+        split_k = clamp_pow2_split_k(desired_sk, flat_dim=flat_dim, block_k=block_k)
 
         block_r = min(256, max(16, next_pow2(inputs.rank)))
         block_h = cfg.up_block_h if inputs.hidden_dim >= 512 else min(cfg.up_block_h, 2)
@@ -126,7 +119,7 @@ class NvidiaHyperConnectionsBackend:
         down_num_warps = cfg.down_small_warps if (block_m == 16 and split_k >= 16) else 4
 
         block_g = next_pow2(inputs.num_streams)
-        up_block_h = max(16 // block_g, 4) if block_g <= 4 else max(16 // block_g, 2)
+        up_block_h = default_up_block_h(block_g)
         up_block_r = min(256, max(16, next_pow2(inputs.rank)))
         up_num_warps = 4 if (up_block_r >= 256 or block_m > 16 or up_block_h * block_g > 16) else 2
         return HcPrepareTcPlan(
@@ -191,20 +184,9 @@ class NvidiaHyperConnectionsBackend:
             use_pdl=arch.use_pdl,
         )
         return HcPrepareInt8M1Plan(
-            down_block_n=down_block_n,
-            down_block_k=down_block_k,
-            down_num_warps=down_num_warps,
-            up_block_h=up_block_h,
-            up_block_r_u32=up_block_r_u32,
-            up_num_warps=cfg.up_num_warps,
             align_bytes=INT8_M1_ALIGN_BYTES,
             launch=partial(launch_int8_m1, spec=spec),
-            active_split_k=active_split_k,
-            reduce_split_k=reduce_split_k,
-            down_one_shot=down_one_shot,
-            reduce_block_r=reduce_block_r,
-            reduce_num_warps=4,
-            use_pdl=arch.use_pdl,
+            spec=spec,
         )
 
     def plan_int8_tc(
@@ -275,7 +257,7 @@ class NvidiaHyperConnectionsBackend:
         if block_m > 16 and inputs.hidden_dim >= 512 and block_g <= 4:
             up_block_h = 32 // block_g
         else:
-            up_block_h = max(16 // block_g, 4) if block_g <= 4 else max(16 // block_g, 2)
+            up_block_h = default_up_block_h(block_g)
         up_block_r = min(256, max(32, next_pow2(inputs.rank)))
         # 32x16x256 one-shot tiles spill at 4 warps on sm80/sm120/sm121; gh=32 or 8 warps is 0B.
         up_num_warps = (
