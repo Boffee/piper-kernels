@@ -17,7 +17,7 @@ from piper_kernels.attention._sparse_piper.coarse import validate_coarse_scale
 from piper_kernels.attention._validation import validate_attention_gate, validate_attention_sinks
 from piper_kernels.ops._linear import _bias
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
-from piper_kernels.weights._convrot.int8._quantization import validate_activation_scale
+from piper_kernels.weights._convrot._quantization import validate_activation_scale
 
 from . import _backend as fusion_backend
 from . import query as query_projection

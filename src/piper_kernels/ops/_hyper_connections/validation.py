@@ -18,9 +18,7 @@ from piper_kernels._validation import (
     validate_nonnegative_int,
     validate_positive_finite_float,
 )
-from piper_kernels.weights._convrot.int8._quantization import (
-    validate_activation_scale,
-)
+from piper_kernels.weights._convrot._quantization import validate_activation_scale
 from piper_kernels.weights._convrot.int8._quantization import (
     validate_storage as validate_convrot_int8_storage,
 )

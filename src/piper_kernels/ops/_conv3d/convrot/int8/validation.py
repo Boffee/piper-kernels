@@ -9,11 +9,9 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import reject_autograd, validate_positive_finite_float
+from piper_kernels.weights._convrot._quantization import validate_activation_scale
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights._convrot.int8._quantization import (
-    validate_activation_scale,
-    validate_storage,
-)
+from piper_kernels.weights._convrot.int8._quantization import validate_storage
 
 from .contracts import Padding, output_shape
 

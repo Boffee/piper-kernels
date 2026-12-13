@@ -21,9 +21,11 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget
 
-from ._amd.isa import packed32_u24_dot4_2states_4w_int8
+from . import _amd as _amd_backend
+from . import _nvidia as _nvidia_backend
+from ._amd import packed32_u24_dot4_2states_4w_int8
 from ._layout import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
@@ -32,7 +34,7 @@ from ._layout import (
     HASH_MULTIPLIER_1,
     STATE_MASK,
 )
-from ._nvidia.isa import dp4a_signed_byte_sum_i32, packed32_dp4a_2states_4w_int8
+from ._nvidia import dp4a_signed_byte_sum_i32, packed32_dp4a_2states_4w_int8
 
 _BLOCKS_PER_PROGRAM = 4
 _DEFAULT_DECODE_WARPS = 2
@@ -399,12 +401,11 @@ def decode_slots_int8_kernel(
 
 def _decode_stream_flags(target: AcceleratorTarget) -> tuple[bool, bool, int]:
     """Return ``(use_dp4a, use_rdna4_dot4, num_warps)``."""
-    is_gfx120x = target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-    return (
-        target.is_nvidia_cuda,
-        is_gfx120x,
-        1 if is_gfx120x else _DEFAULT_DECODE_WARPS,
-    )
+    if target.is_nvidia_cuda:
+        return _nvidia_backend.decode_stream_flags(target)
+    if target.is_amd_hip:
+        return _amd_backend.decode_stream_flags(target)
+    return (False, False, _DEFAULT_DECODE_WARPS)
 
 
 def _decode_launch_flags(

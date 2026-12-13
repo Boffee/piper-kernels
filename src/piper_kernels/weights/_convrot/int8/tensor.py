@@ -5,12 +5,14 @@ from typing import Any, ClassVar, Self, cast
 
 import torch
 
-from piper_kernels.weights._convrot._rotation import validate_group_size
-from piper_kernels.weights._convrot.int8._quantization import (
+from piper_kernels.weights._convrot._quantization import (
     dequantize_weight,
     merge_act_per_tensor_scales,
-    quantize_weight,
     validate_activation_scale,
+)
+from piper_kernels.weights._convrot._rotation import validate_group_size
+from piper_kernels.weights._convrot.int8._quantization import (
+    quantize_weight,
     validate_storage,
 )
 from piper_kernels.weights._dispatch import (

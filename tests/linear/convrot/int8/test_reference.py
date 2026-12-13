@@ -10,7 +10,7 @@ from piper_kernels.ops import linear_projections
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_ref
 from piper_kernels.ops._linear.convrot.int8.reference import linear
 from piper_kernels.weights import ConvRotInt8Tensor
-from piper_kernels.weights._convrot.int8._quantization import dynamic_quantize_rows
+from piper_kernels.weights._convrot._quantization import dynamic_quantize_rows
 
 
 @pytest.mark.parametrize(

@@ -12,7 +12,7 @@ from _accelerators import (
     mock_cuda_target,
     mock_rocm_target,
 )
-from _oracles import apply_activation, rotate_groups
+from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8 import (
@@ -21,7 +21,6 @@ from piper_kernels.ops._linear.convrot.int8 import (
     reference,
 )
 from piper_kernels.weights import ConvRotInt8Tensor
-from piper_kernels.weights._convrot.int8 import _quantization as int8_quantization
 from piper_kernels.weights._convrot.int8 import _update as int8_updates
 
 _DEVICES = [
@@ -233,7 +232,7 @@ def test_preparation_zero_and_tiny_scales(device, magnitude, dtype):
     value[:, 0] = magnitude
     qdata, scale = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
     rotated = rotate_groups(value.float(), 256)
-    expected_qdata, expected_scale = int8_quantization.dynamic_quantize_rows(rotated)
+    expected_qdata, expected_scale = dynamic_quantize_rows(rotated)
     expected_scale = expected_scale.squeeze(-1)
     assert torch.equal(qdata, expected_qdata)
     torch.testing.assert_close(scale, expected_scale, rtol=1e-6, atol=0)
