@@ -1,0 +1,131 @@
+{
+  "sm80": {
+    "provenance": {"source": "manual"},
+    "use_pdl": false,
+    "dense_m1": {
+      "small_n_split_k": 8,
+      "large_n_split_k": 4,
+      "down_block_k": 256,
+      "down_num_warps": 1,
+      "down_num_stages": 2,
+      "up_block_h": 4,
+      "up_num_warps": 4,
+      "up_num_stages": 2
+    },
+    "dense_tc": {
+      "max_fused_rows": 32,
+      "max_split_k": 32,
+      "ctas_per_sm": 3,
+      "default_target_ctas": 256,
+      "down_small_warps": 4,
+      "down_num_stages": 2,
+      "up_num_stages": 2
+    },
+    "int8_m1": {
+      "rules": [
+        {
+          "max_flat_dim": 8192,
+          "cfg": {
+            "down_block_n": 4,
+            "down_block_k": 256,
+            "max_split_k": 32,
+            "up_block_h": 4,
+            "up_num_warps": 4
+          }
+        },
+        {
+          "max_flat_dim": 16384,
+          "cfg": {
+            "down_block_n": 4,
+            "down_block_k": 512,
+            "max_split_k": 32,
+            "up_block_h": 4,
+            "up_num_warps": 4
+          }
+        },
+        {
+          "cfg": {
+            "down_block_n": 2,
+            "down_block_k": 1024,
+            "max_split_k": 32,
+            "up_block_h": 4,
+            "up_num_warps": 4
+          }
+        }
+      ]
+    },
+    "int8_tc": {
+      "max_fused_rows": 128,
+      "max_split_k": 32,
+      "ctas_per_sm": 3,
+      "default_target_ctas": 256,
+      "m32_one_shot_k256": true,
+      "one_shot_wide_block_n": 32,
+      "down_small_warps": 4,
+      "down_num_stages": 2,
+      "up_num_stages": 2
+    },
+    "mhc_proj": {
+      "rules": [
+        {
+          "use_ieee_dot": false,
+          "split_fp32_w": false,
+          "cfg": {"block_m": 32, "block_k": 64, "num_warps": 4, "num_stages": 2}
+        },
+        {
+          "use_ieee_dot": false,
+          "split_fp32_w": true,
+          "max_block_n": 32,
+          "cfg": {"block_m": 32, "block_k": 64, "num_warps": 4, "num_stages": 2}
+        },
+        {
+          "use_ieee_dot": false,
+          "split_fp32_w": true,
+          "cfg": {"block_m": 32, "block_k": 32, "num_warps": 4, "num_stages": 2}
+        },
+        {
+          "use_ieee_dot": true,
+          "split_fp32_w": false,
+          "cfg": {"block_m": 32, "block_k": 32, "num_warps": 4, "num_stages": 1}
+        }
+      ]
+    }
+  },
+  "sm86": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"},
+    "dense_m1": {
+      "small_n_split_k": 4,
+      "large_n_split_k": 2
+    },
+    "dense_tc": {
+      "max_split_k": 16
+    },
+    "int8_tc": {
+      "max_split_k": 16
+    }
+  },
+  "sm89": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  },
+  "sm120": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"},
+    "use_pdl": true,
+    "dense_tc": {
+      "default_target_ctas": 512,
+      "down_small_warps": 2
+    },
+    "int8_tc": {
+      "default_target_ctas": 512,
+      "m32_one_shot_k256": false,
+      "one_shot_wide_block_n": 16,
+      "down_small_warps": 2
+    }
+  },
+  "sm121": {
+    "inherits": "sm120",
+    "provenance": {"source": "manual"}
+  }
+}

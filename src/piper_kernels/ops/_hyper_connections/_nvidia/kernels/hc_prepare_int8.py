@@ -1,14 +1,14 @@
-"""NVIDIA SM80+ ``M=1`` fused ConvRot INT8 ``dp4a`` kernels for ``hc_prepare``.
+"""NVIDIA ``M=1`` fused ConvRot INT8 ``dp4a`` kernels for ``hc_prepare``.
 
 Eliminates a separate input ConvRot launch by issuing cold ``down_weight`` loads
 first and running in-register ``rotate_hadamard_warp32`` + packed INT8
-``dp4a.s32.s32`` inside the GDDR7 latency shadow. On SM100+/SM12x, chains with
-shared ``hc_reduce_rot_quant_kernel`` via native PDL so ``hc_up_mix_int8_m1_kernel``
-prefetches cold ``up_weight`` streams in parallel with the bottleneck reduction.
+``dp4a.s32.s32`` inside the GDDR7 latency shadow. On ``sm120``/``sm121``, chains
+with shared ``hc_reduce_rot_quant_kernel`` via native PDL so
+``hc_up_mix_int8_m1_kernel`` prefetches cold ``up_weight`` streams in parallel
+with the bottleneck reduction.
 """
 
 # Triton JIT kernels do not use Python runtime type annotations or narrow signatures.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 
@@ -259,9 +259,3 @@ def hc_up_mix_int8_m1_kernel(
         mix.to(out_ptr.dtype.element_ty),
         mask=offs_h < hidden_dim,
     )
-
-
-__all__ = [
-    "hc_down_int8_m1_kernel",
-    "hc_up_mix_int8_m1_kernel",
-]

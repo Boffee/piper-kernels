@@ -1,4 +1,4 @@
-"""Boundary validation and dispatch for Hyper-Connections stream operators."""
+"""Triton-free boundary validation and dispatch for Hyper-Connections stream operators."""
 
 from __future__ import annotations
 
@@ -8,12 +8,9 @@ import torch
 from torch._guards import detect_fake_mode
 
 from piper_kernels._rms_norm import ResidualScaleMode
-from piper_kernels._triton import runtime
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
-from . import triton as hc_triton
-from .kernels import hc_prepare as hc_prepare_kernels
-from .kernels import hc_prepare_int8 as hc_prepare_int8_kernels
+from . import dispatch
 from .reference import (
     hc_gate_mix_reference,
     hc_prepare_reference,
@@ -23,6 +20,7 @@ from .reference import (
 from .validation import (
     HcPrepareSpec,
     HcPrologue,
+    require_supported_hyper_connections_device,
     validate_hc_gate_mix,
     validate_hc_prepare,
     validate_mhc_combine,
@@ -46,14 +44,11 @@ def _check_runtime_mode(
     """Validate GPU backend support and return ``(is_compiling, can_use_triton_base)``."""
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and (detect_fake_mode(all_tensors) is not None)
-    if (
-        device.type == "cuda"
-        and not is_compiling
-        and not is_standalone_fake
-        and not needs_grad
-        and not runtime.supports_device(device)
-    ):
-        raise ValueError(f"{op_name} requires a supported CUDA or ROCm GPU, got {device}")
+    require_supported_hyper_connections_device(
+        device,
+        op_name=op_name,
+        check_target=(not is_compiling) and (not is_standalone_fake) and (not needs_grad),
+    )
     can_triton = (device.type == "cuda") and (not needs_grad) and (not is_standalone_fake)
     if can_triton and not is_compiling:
         can_triton = not any(t.is_neg() or t.is_conj() for t in all_tensors)
@@ -80,8 +75,9 @@ def hc_gate_mix(
         with GPU PyTorch fallback for autograd and non-Triton layouts.
     """
     validate_hc_gate_mix(gate, input)
-    if input.device.type not in ("cuda", "meta"):
-        raise ValueError(f"hc_gate_mix requires a supported CUDA or ROCm GPU, got {input.device}")
+    require_supported_hyper_connections_device(
+        input.device, op_name="hc_gate_mix", check_target=False
+    )
     out_shape = (*input.shape[:-2], input.shape[-1])
     all_tensors = (gate, input)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
@@ -90,11 +86,11 @@ def hc_gate_mix(
     is_compiling, can_triton = _check_runtime_mode(
         input.device, all_tensors, op_name="hc_gate_mix", needs_grad=needs_grad
     )
-    if can_triton and hc_triton.can_launch_hc_gate_mix(gate, input):
+    if can_triton and dispatch.can_launch_hc_gate_mix(gate, input):
         if is_compiling:
             input = torch.resolve_neg(torch.resolve_conj(input))  # noqa: A001
             gate = torch.resolve_neg(torch.resolve_conj(gate))
-        return hc_triton.hc_gate_mix_triton(gate, input)
+        return dispatch.hc_gate_mix_triton(gate, input)
     return hc_gate_mix_reference(gate, input)
 
 
@@ -175,8 +171,8 @@ def _call_hc_prepare_reference(
 
 
 def _hc_gate_mix_safe(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    if hc_triton.can_launch_hc_gate_mix(gate, x):
-        return hc_triton.hc_gate_mix_triton(gate, x)
+    if dispatch.can_launch_hc_gate_mix(gate, x):
+        return dispatch.hc_gate_mix_triton(gate, x)
     return hc_gate_mix_reference(gate, x)
 
 
@@ -227,7 +223,7 @@ def _hc_prepare_convrot_int8(
                 prologue = prologue.resolve_neg_conj()
             if inject_weight is not None and not isinstance(inject_weight, ConvRotInt8Tensor):
                 inject_weight = torch.resolve_neg(torch.resolve_conj(inject_weight))
-        return hc_prepare_int8_kernels.hc_prepare_int8_triton(
+        return dispatch.hc_prepare_int8_triton(
             x,
             down_weight,
             up_weight,
@@ -413,8 +409,7 @@ def hc_prepare(  # noqa: PLR0913
         norm_eps=norm_eps,
         norm_weight_offset=norm_weight_offset,
     )
-    if x.device.type not in ("cuda", "meta"):
-        raise ValueError(f"hc_prepare requires a supported CUDA or ROCm GPU, got {x.device}")
+    require_supported_hyper_connections_device(x.device, op_name="hc_prepare", check_target=False)
 
     if isinstance(down_weight, ConvRotInt8Tensor) and isinstance(up_weight, ConvRotInt8Tensor):
         return _hc_prepare_convrot_int8(
@@ -452,12 +447,12 @@ def hc_prepare(  # noqa: PLR0913
         x.device, all_tensors, op_name="hc_prepare", needs_grad=needs_grad
     )
     if prologue is not None and can_triton:
-        x_streams = hc_prepare_int8_kernels.apply_hc_prologue_standalone(x, prologue)
+        x_streams = dispatch.apply_hc_prologue_standalone(x, prologue)
         ref_prologue: HcPrologue | None = None
     else:
         x_streams = x
         ref_prologue = prologue
-    if can_triton and hc_prepare_kernels.can_launch_hc_prepare(
+    if can_triton and dispatch.can_launch_hc_prepare(
         x_streams,
         down_weight,
         up_weight,
@@ -474,7 +469,7 @@ def hc_prepare(  # noqa: PLR0913
             up_bias = _resolve_neg_conj(up_bias)
             inject_weight = _resolve_neg_conj(inject_weight)
             inject_bias = _resolve_neg_conj(inject_bias)
-        return hc_prepare_kernels.hc_prepare_triton(
+        return dispatch.hc_prepare_triton(
             x_streams,
             down_weight,
             up_weight,
@@ -553,8 +548,7 @@ def mhc_prepare(
             post_scale=post_scale,
         )
     )
-    if x.device.type not in ("cuda", "meta"):
-        raise ValueError(f"mhc_prepare requires a supported CUDA or ROCm GPU, got {x.device}")
+    require_supported_hyper_connections_device(x.device, op_name="mhc_prepare", check_target=False)
 
     leading = x.shape[:-2]
     num_streams, hidden_dim = x.shape[-2], x.shape[-1]
@@ -569,12 +563,12 @@ def mhc_prepare(
     is_compiling, can_triton = _check_runtime_mode(
         x.device, all_tensors, op_name="mhc_prepare", needs_grad=needs_grad
     )
-    if can_triton and hc_triton.can_launch_mhc_prepare(x, weight, bias=bias):
+    if can_triton and dispatch.can_launch_mhc_prepare(x, weight, bias=bias):
         if is_compiling:
             x = torch.resolve_neg(torch.resolve_conj(x))
             weight = torch.resolve_neg(torch.resolve_conj(weight))
             bias = _resolve_neg_conj(bias)
-        return hc_triton.mhc_prepare_triton(
+        return dispatch.mhc_prepare_triton(
             x,
             weight,
             bias=bias,
@@ -629,8 +623,7 @@ def mhc_combine(
     """
     x = input
     validate_mhc_combine(x, branch_out, h_res, h_post, out=out)
-    if x.device.type not in ("cuda", "meta"):
-        raise ValueError(f"mhc_combine requires a supported CUDA or ROCm GPU, got {x.device}")
+    require_supported_hyper_connections_device(x.device, op_name="mhc_combine", check_target=False)
 
     all_tensors = tuple(t for t in (x, branch_out, h_res, h_post, out) if t is not None)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
@@ -639,13 +632,13 @@ def mhc_combine(
     is_compiling, can_triton = _check_runtime_mode(
         x.device, all_tensors, op_name="mhc_combine", needs_grad=needs_grad
     )
-    if can_triton and hc_triton.can_launch_mhc_combine(x, branch_out, h_res, h_post, out=out):
+    if can_triton and dispatch.can_launch_mhc_combine(x, branch_out, h_res, h_post, out=out):
         if is_compiling:
             x = torch.resolve_neg(torch.resolve_conj(x))
             branch_out = torch.resolve_neg(torch.resolve_conj(branch_out))
             h_res = torch.resolve_neg(torch.resolve_conj(h_res))
             h_post = torch.resolve_neg(torch.resolve_conj(h_post))
-        return hc_triton.mhc_combine_triton(x, branch_out, h_res, h_post, out=out)
+        return dispatch.mhc_combine_triton(x, branch_out, h_res, h_post, out=out)
     return mhc_combine_reference(x, branch_out, h_res, h_post, out=out)
 
 
