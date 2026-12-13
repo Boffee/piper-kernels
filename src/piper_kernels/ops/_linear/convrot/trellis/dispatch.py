@@ -16,11 +16,11 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._triton.runtime import supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
-from piper_kernels.ops._linear._dispatch import (
+from piper_kernels.ops._linear.convrot.int8 import dispatch as convrot_int8_backend
+from piper_kernels.ops._linear.validation import (
     empty_linear_output,
     group_multi_projection_chunks,
 )
-from piper_kernels.ops._linear.convrot.int8 import dispatch as convrot_int8_backend
 from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out
 
 from .contracts import (
