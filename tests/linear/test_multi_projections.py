@@ -702,7 +702,7 @@ def test_gpu_mixed_quantized_and_narrow_dense_fused_norm_out_dispatch(
         assert launches.count("rms_norm_rotate_quantize_rows_kernel") == 1, launches
         assert not any("rms_norm_kernel" in n for n in launches), launches
         assert not any(n == "rotate_quantize_rows_kernel" for n in launches), launches
-        assert "_unquantized_multi_gemv_kernel" in launches, launches
+        assert "unquantized_multi_gemv_kernel" in launches, launches
 
         x_norm = torch.empty_like(x)
         p_ref = prepare_input(
@@ -734,7 +734,7 @@ def test_gpu_mixed_wide_dense_fuses_norm_out_without_narrow_gemv() -> None:
     )
     assert wide_launches.count("rms_norm_rotate_quantize_rows_kernel") == 1, wide_launches
     assert not any("rms_norm_kernel" in n for n in wide_launches), wide_launches
-    assert "_unquantized_multi_gemv_kernel" not in wide_launches, wide_launches
+    assert "unquantized_multi_gemv_kernel" not in wide_launches, wide_launches
     x_norm1 = torch.empty_like(x1)
     p1 = prepare_input(x1, wq, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm1)
     assert torch.equal(ow0, linear(p1, wq))
@@ -751,7 +751,7 @@ def test_gpu_mixed_wide_dense_fuses_norm_out_without_narrow_gemv() -> None:
     )
     assert launches_8k.count("rms_norm_rotate_quantize_rows_kernel") == 1, launches_8k
     assert not any("rms_norm_kernel" in n for n in launches_8k), launches_8k
-    assert "_unquantized_multi_gemv_kernel" not in launches_8k, launches_8k
+    assert "unquantized_multi_gemv_kernel" not in launches_8k, launches_8k
 
 
 @pytest.mark.gpu
@@ -782,9 +782,9 @@ def test_gpu_mixed_norm_out_narrow_dense_torch_compile_fullgraph_dynamic() -> No
             assert launches.count("rms_norm_rotate_quantize_rows_kernel") == 1, (m, launches)
             assert not any("rms_norm_kernel" in n for n in launches), (m, launches)
             if m <= 8:
-                assert "_unquantized_multi_gemv_kernel" in launches, (m, launches)
+                assert "unquantized_multi_gemv_kernel" in launches, (m, launches)
             else:
-                assert "_unquantized_multi_gemv_kernel" not in launches, (m, launches)
+                assert "unquantized_multi_gemv_kernel" not in launches, (m, launches)
             x_norm = torch.empty_like(x)
             p_e = prepare_input(
                 x, wt0, residual=res_e, norm_weight=nw, norm_eps=1e-6, norm_out=x_norm
