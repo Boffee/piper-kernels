@@ -37,6 +37,20 @@ def resolve_qh_tiling(q_chunk: int, h_idx: int) -> tuple[int, int]:
     return 1, 64
 
 
+def resolve_score_block_d(
+    d_idx: int,
+    *,
+    is_int8: bool,
+    is_fp32: bool,
+    float_max_block_d: int,
+) -> int:
+    """Resolve ``BLOCK_D`` for ``sparse_indexer_score_kernel`` (INT8 vs floating-point)."""
+    if is_int8:
+        return 64 if d_idx >= 64 else 32
+    max_bd = min(32, float_max_block_d) if is_fp32 else float_max_block_d
+    return max_bd if d_idx >= max_bd else max(16, next_power_of_2(d_idx))
+
+
 def resolve_single_cta_block_n(
     k_blocks: int,
     *,
@@ -63,6 +77,19 @@ def resolve_single_cta_cand_cap(
     desired_cap = max(4096, 4 * top_k)
     cand_cap = min(k_blocks, desired_cap, mem_cap)
     return 0 if cand_cap < top_k else cand_cap
+
+
+def resolve_parallel_cand_cap(
+    rows: int,
+    k_blocks: int,
+    top_k: int,
+    *,
+    topk_mult: int,
+    max_bytes: int,
+) -> int:
+    """Resolve bounded per-row candidate workspace capacity for parallel radix."""
+    mem_cap = max_bytes // (8 * max(1, rows))
+    return min(k_blocks, max(2 * top_k, min(max(16384, topk_mult * top_k), mem_cap)))
 
 
 def validate_int_choice(
@@ -98,7 +125,9 @@ __all__ = [
     "WARP_COUNTS",
     "floor_power_of_2",
     "next_power_of_2",
+    "resolve_parallel_cand_cap",
     "resolve_qh_tiling",
+    "resolve_score_block_d",
     "resolve_single_cta_block_n",
     "resolve_single_cta_cand_cap",
     "validate_int_bounds",

@@ -14,9 +14,10 @@ from ..contracts import (
 )
 from .tuning import (
     AmdArchTuning,
-    next_power_of_2,
     resolve_arch_tuning,
+    resolve_parallel_cand_cap,
     resolve_qh_tiling,
+    resolve_score_block_d,
     resolve_single_cta_block_n,
     resolve_single_cta_cand_cap,
 )
@@ -56,12 +57,13 @@ class AmdSparseIndexerBackend:
         block_q, block_h = resolve_qh_tiling(q_chunk, h_idx)
         key_bytes = k_blocks * d_idx * inputs.key_element_size
         swap_grid = key_bytes > cfg.swap_grid_key_bytes_threshold
-        if is_int8:
-            # Pre-quantized BLOCK_K=64 WMMA tiles stay <=256 VGPRs (0 spills) across all shapes.
-            block_d = 64 if d_idx >= 64 else 32
-        else:
-            max_bd = 32 if is_fp32 else 64
-            block_d = max_bd if d_idx >= max_bd else max(16, next_power_of_2(d_idx))
+        # Pre-quantized and 16-bit WMMA tiles stay <=256 VGPRs (0 spills) at BLOCK_D<=64; FP32<=32.
+        block_d = resolve_score_block_d(
+            d_idx,
+            is_int8=is_int8,
+            is_fp32=is_fp32,
+            float_max_block_d=32 if is_fp32 else 64,
+        )
         return SparseIndexerScorePlan(
             block_q=block_q,
             block_h=block_h,
@@ -118,8 +120,13 @@ class AmdSparseIndexerBackend:
         per_row_cu_cap = min(cfg.fused_max_cu_splits, max(1, eff_cus // rows))
 
         if is_parallel:
-            mem_cap = _CAND_WORKSPACE_MAX_BYTES // (8 * rows)
-            cand_cap = min(k_blocks, max(2 * top_k, min(max(16384, 8 * top_k), mem_cap)))
+            cand_cap = resolve_parallel_cand_cap(
+                rows,
+                k_blocks,
+                top_k,
+                topk_mult=8,
+                max_bytes=_CAND_WORKSPACE_MAX_BYTES,
+            )
             fused_bk = cfg.fused_long_block_k
             long_cap = (
                 min(cfg.fused_med_max_splits, per_row_cu_cap)

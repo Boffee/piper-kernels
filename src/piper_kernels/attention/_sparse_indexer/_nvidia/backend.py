@@ -17,7 +17,9 @@ from .tuning import (
     floor_power_of_2,
     next_power_of_2,
     resolve_arch_tuning,
+    resolve_parallel_cand_cap,
     resolve_qh_tiling,
+    resolve_score_block_d,
     resolve_single_cta_block_n,
     resolve_single_cta_cand_cap,
 )
@@ -62,12 +64,13 @@ class NvidiaSparseIndexerBackend:
 
         block_q, block_h = resolve_qh_tiling(q_chunk, h_idx)
         single_h_chunk = h_idx <= block_h
-        if is_int8:
-            # INT8 MMA (m16n8k32) requires BLOCK_D >= 32 and stays zero-spill
-            # across all Q/H/D tiles with BLOCK_D=64 (32 when d_idx < 64).
-            block_d = 64 if d_idx >= 64 else 32
-        else:
-            block_d = 32 if d_idx >= 32 else max(16, next_power_of_2(d_idx))
+        # INT8 MMA (m16n8k32) requires BLOCK_D >= 32 (64 when d_idx >= 64); float caps at 32.
+        block_d = resolve_score_block_d(
+            d_idx,
+            is_int8=is_int8,
+            is_fp32=is_fp32,
+            float_max_block_d=32,
+        )
 
         if is_fp32 or not single_h_chunk:
             # FP32 and multi-H reduction (which keeps row_score live across the h0 loop)
@@ -181,8 +184,13 @@ class NvidiaSparseIndexerBackend:
         num_k_tiles = (k_blocks + fused_bk - 1) // fused_bk
 
         if is_parallel:
-            mem_cap = _CAND_WORKSPACE_MAX_BYTES // (8 * rows)
-            cand_cap = min(k_blocks, max(2 * top_k, min(max(16384, 16 * top_k), mem_cap)))
+            cand_cap = resolve_parallel_cand_cap(
+                rows,
+                k_blocks,
+                top_k,
+                topk_mult=16,
+                max_bytes=_CAND_WORKSPACE_MAX_BYTES,
+            )
             total_target = eff_sms * cfg.fused_wave_mult
             tiles_per_cta = max(1, (num_k_tiles * rows + total_target - 1) // total_target)
             fused_splits = (

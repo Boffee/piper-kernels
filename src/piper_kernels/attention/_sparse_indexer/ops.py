@@ -36,6 +36,72 @@ def _reject_neg_or_conj_views(*_args: object, **_kwargs: object) -> NoReturn:
     raise ValueError("sparse_indexer_topk must not use negated or conjugated views")
 
 
+def _topk_tensors(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    *,
+    head_weights: torch.Tensor | None,
+    query_offsets: torch.Tensor | None,
+    num_key_blocks: torch.Tensor | None,
+    key_scales: torch.Tensor | None,
+) -> tuple[torch.Tensor, ...]:
+    return tuple(
+        t
+        for t in (query, key, head_weights, query_offsets, num_key_blocks, key_scales)
+        if t is not None
+    )
+
+
+def _validate_topk_call(  # noqa: PLR0913 - mirrors flat custom_op schema
+    query: torch.Tensor,
+    key: torch.Tensor,
+    top_k: int,
+    *,
+    head_weights: torch.Tensor | None,
+    k_group: int,
+    scale: float | None,
+    is_causal: bool,
+    window_left: int,
+    window_right: int,
+    query_offsets: torch.Tensor | None,
+    query_offset_scalar: int,
+    num_key_blocks: torch.Tensor | None,
+    return_open_tail: bool,
+    key_scales: torch.Tensor | None,
+    check_target: bool,
+    check_autograd: bool = True,
+) -> float:
+    if check_autograd:
+        reject_autograd(
+            *_topk_tensors(
+                query,
+                key,
+                head_weights=head_weights,
+                query_offsets=query_offsets,
+                num_key_blocks=num_key_blocks,
+                key_scales=key_scales,
+            ),
+            operator="sparse_indexer_topk",
+        )
+    return validate_topk_inputs(
+        query,
+        key,
+        top_k,
+        head_weights,
+        k_group,
+        scale,
+        is_causal,
+        window_left,
+        window_right,
+        query_offsets,
+        query_offset_scalar,
+        num_key_blocks,
+        return_open_tail,
+        key_scales,
+        check_target=check_target,
+    )
+
+
 def _alloc_topk_outputs(
     query: torch.Tensor,
     *,
@@ -69,33 +135,35 @@ def _sparse_indexer_topk_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schem
     return_open_tail: bool = False,
     key_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    non_null = tuple(
-        t
-        for t in (query, key, head_weights, query_offsets, num_key_blocks, key_scales)
-        if t is not None
+    non_null = _topk_tensors(
+        query,
+        key,
+        head_weights=head_weights,
+        query_offsets=query_offsets,
+        num_key_blocks=num_key_blocks,
+        key_scales=key_scales,
     )
     cached_scale = _PREVALIDATED_TOPK.consume(non_null)
     if cached_scale is not None:
         resolved_scale = cached_scale
     else:
-        if not _TOPK_AUTOGRAD_CHECKED.consume(non_null):
-            reject_autograd(*non_null, operator="sparse_indexer_topk")
-        resolved_scale = validate_topk_inputs(
+        resolved_scale = _validate_topk_call(
             query,
             key,
             top_k,
-            head_weights,
-            k_group,
-            scale,
-            is_causal,
-            window_left,
-            window_right,
-            query_offsets,
-            query_offset_scalar,
-            num_key_blocks,
-            return_open_tail,
-            key_scales,
+            head_weights=head_weights,
+            k_group=k_group,
+            scale=scale,
+            is_causal=is_causal,
+            window_left=window_left,
+            window_right=window_right,
+            query_offsets=query_offsets,
+            query_offset_scalar=query_offset_scalar,
+            num_key_blocks=num_key_blocks,
+            return_open_tail=return_open_tail,
+            key_scales=key_scales,
             check_target=not is_fake_or_compiling(non_null),
+            check_autograd=not _TOPK_AUTOGRAD_CHECKED.consume(non_null),
         )
 
     if query.device.type == "meta":
@@ -136,27 +204,21 @@ def _sparse_indexer_topk_fake(  # noqa: PLR0913, PLR0917
     return_open_tail: bool = False,
     key_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    non_null = tuple(
-        t
-        for t in (query, key, head_weights, query_offsets, num_key_blocks, key_scales)
-        if t is not None
-    )
-    reject_autograd(*non_null, operator="sparse_indexer_topk")
-    validate_topk_inputs(
+    _validate_topk_call(
         query,
         key,
         top_k,
-        head_weights,
-        k_group,
-        scale,
-        is_causal,
-        window_left,
-        window_right,
-        query_offsets,
-        query_offset_scalar,
-        num_key_blocks,
-        return_open_tail,
-        key_scales,
+        head_weights=head_weights,
+        k_group=k_group,
+        scale=scale,
+        is_causal=is_causal,
+        window_left=window_left,
+        window_right=window_right,
+        query_offsets=query_offsets,
+        query_offset_scalar=query_offset_scalar,
+        num_key_blocks=num_key_blocks,
+        return_open_tail=return_open_tail,
+        key_scales=key_scales,
         check_target=False,
     )
     return _alloc_topk_outputs(query, top_k=top_k, return_open_tail=return_open_tail)
@@ -179,10 +241,13 @@ def _sparse_indexer_topk_autograd(  # noqa: PLR0913, PLR0917
     return_open_tail: bool = False,
     key_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    non_null = tuple(
-        t
-        for t in (query, key, head_weights, query_offsets, num_key_blocks, key_scales)
-        if t is not None
+    non_null = _topk_tensors(
+        query,
+        key,
+        head_weights=head_weights,
+        query_offsets=query_offsets,
+        num_key_blocks=num_key_blocks,
+        key_scales=key_scales,
     )
     prevalidated = _PREVALIDATED_TOPK.matches(non_null)
     if not prevalidated:
@@ -330,29 +395,31 @@ def sparse_indexer_topk(  # noqa: PLR0913
             "sparse_indexer_topk query_offset must be a nonnegative integer or int32 Tensor",
         )
 
-    non_null = tuple(
-        t
-        for t in (query, key, head_weights, query_offsets, num_key_blocks, key_scales)
-        if t is not None
+    non_null = _topk_tensors(
+        query,
+        key,
+        head_weights=head_weights,
+        query_offsets=query_offsets,
+        num_key_blocks=num_key_blocks,
+        key_scales=key_scales,
     )
     resolved_scale: float | None = None
     if not is_fake_or_compiling(non_null):
-        reject_autograd(*non_null, operator="sparse_indexer_topk")
-        resolved_scale = validate_topk_inputs(
+        resolved_scale = _validate_topk_call(
             query,
             key,
             top_k,
-            head_weights,
-            k_group,
-            scale,
-            is_causal,
-            resolved_left,
-            resolved_right,
-            query_offsets,
-            query_offset_scalar,
-            num_key_blocks,
-            return_open_tail,
-            key_scales,
+            head_weights=head_weights,
+            k_group=k_group,
+            scale=scale,
+            is_causal=is_causal,
+            window_left=resolved_left,
+            window_right=resolved_right,
+            query_offsets=query_offsets,
+            query_offset_scalar=query_offset_scalar,
+            num_key_blocks=num_key_blocks,
+            return_open_tail=return_open_tail,
+            key_scales=key_scales,
             check_target=True,
         )
 
