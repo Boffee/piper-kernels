@@ -392,7 +392,7 @@ def _run_prefill_int8_proj(  # noqa: PLR0913 - executes one INT8/Trellis prefill
         )
         return
 
-    scratch_bytes = ctx.backend.epilogue_config(ctx.target).trellis_prefill_scratch_bytes
+    scratch_bytes = ctx.backend.trellis_scratch_bytes(ctx.target)
     slot_decoded_bytes = out_features * in_features
     if slot_decoded_bytes <= scratch_bytes:
         max_chunk_slots = min(ctx.num_slots, scratch_bytes // max(1, slot_decoded_bytes))

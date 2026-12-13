@@ -27,7 +27,14 @@ if TYPE_CHECKING:
 type MoEWeightKind = Literal["unquantized", "convrot_int8", "convrot_trellis"]
 
 SHARED_STAGES: frozenset[str] = frozenset(
-    {"int8_prefill", "int8_gemv", "trellis_gemv", "trellis_gluon", "epilogue"}
+    {
+        "int8_prefill",
+        "int8_gemv",
+        "trellis_gemv",
+        "trellis_gluon",
+        "epilogue",
+        "trellis_scratch_bytes",
+    }
 )
 
 MAX_GRID_Y = 65535
@@ -976,6 +983,8 @@ class MoEBackend(Protocol):
     def lds_only_fences(self, target: AcceleratorTarget) -> bool: ...
 
     def epilogue_config(self, target: AcceleratorTarget) -> EpilogueConfig: ...
+
+    def trellis_scratch_bytes(self, target: AcceleratorTarget) -> int: ...
 
     def int8_accumulator_seed(
         self, target: AcceleratorTarget, reduction_width: int, output_tiles: int

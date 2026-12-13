@@ -137,9 +137,9 @@
     },
     "epilogue": {
       "weighted_reduce_prefill_warps": 4,
-      "activate_prefill_narrow_warps": 4,
-      "trellis_prefill_scratch_bytes": 33554432
-    }
+      "activate_prefill_narrow_warps": 4
+    },
+    "trellis_scratch_bytes": 33554432
   },
   "sm86": {
     "inherits": "sm80",
@@ -408,9 +408,9 @@
     },
     "epilogue": {
       "weighted_reduce_prefill_warps": 4,
-      "activate_prefill_narrow_warps": 4,
-      "trellis_prefill_scratch_bytes": 67108864
-    }
+      "activate_prefill_narrow_warps": 4
+    },
+    "trellis_scratch_bytes": 67108864
   },
   "sm121": {
     "inherits": "sm120",
@@ -418,10 +418,6 @@
       "source": "migrated-production-baseline",
       "arch": "sm121"
     },
-    "epilogue": {
-      "weighted_reduce_prefill_warps": 4,
-      "activate_prefill_narrow_warps": 4,
-      "trellis_prefill_scratch_bytes": 33554432
-    }
+    "trellis_scratch_bytes": 33554432
   }
 }

@@ -21,10 +21,12 @@ from piper_kernels.ops._moe.kernels import (
     int8_moe_grouped_gemm_kernel,
     moe_m1_weighted_reduce_kernel,
 )
+from piper_kernels.weights import ConvRotTrellisTensor
 from piper_kernels.weights.trellis import TrellisLayout
 
 from ..engine import (
     CandidateFamily,
+    FixedCandidate,
     StageHarness,
     StageReport,
     compress_rules,
@@ -61,13 +63,8 @@ EPILOGUE_SPACE: tuple[CandidateFamily[EpilogueConfig], ...] = (
     CandidateFamily(
         EpilogueConfig,
         axes={
-            "weighted_reduce_prefill_warps": (2, 4, 8),
+            "weighted_reduce_prefill_warps": (2, 4),
             "activate_prefill_narrow_warps": (2, 4),
-            "trellis_prefill_scratch_bytes": (
-                16 * 1024 * 1024,
-                32 * 1024 * 1024,
-                64 * 1024 * 1024,
-            ),
         },
     ),
 )
@@ -82,11 +79,11 @@ EPILOGUE_WORKLOADS: tuple[MoEWorkloadSpec, ...] = (
         weight_kind="convrot_int8",
     ),
     MoEWorkloadSpec(
-        rows=512,
+        rows=128,
         num_slots=8,
-        hidden_size=4096,
-        intermediate_size=2048,
-        top_k=8,
+        hidden_size=2048,
+        intermediate_size=512,
+        top_k=4,
         weight_kind="convrot_trellis",
         block_size=256,
     ),
@@ -100,6 +97,37 @@ EPILOGUE_SPILL_SPECS: tuple[MoEWorkloadSpec, ...] = (
         intermediate_size=1024,
         top_k=2,
         weight_kind="convrot_int8",
+    ),
+)
+
+TRELLIS_SCRATCH_SPACE: tuple[FixedCandidate[int], ...] = (
+    FixedCandidate(16 * 1024 * 1024, reason="16 MiB Trellis prefill INT8 decode scratch window"),
+    FixedCandidate(32 * 1024 * 1024, reason="32 MiB Trellis prefill INT8 decode scratch window"),
+    FixedCandidate(64 * 1024 * 1024, reason="64 MiB Trellis prefill INT8 decode scratch window"),
+)
+
+# block_size=32 bypasses fused Gluon W8A8 prefill on both NVIDIA and AMD, deterministically
+# exercising multi-slot chunking (I=2048 -> 16 MiB/slot) and N-slicing (I=4096 -> 32 MiB/slot).
+TRELLIS_SCRATCH_BASE_WORKLOADS: tuple[MoEWorkloadSpec, ...] = (
+    MoEWorkloadSpec(
+        rows=128,
+        num_slots=8,
+        hidden_size=4096,
+        intermediate_size=2048,
+        top_k=2,
+        weight_kind="convrot_trellis",
+        block_size=32,
+        group_size=256,
+    ),
+    MoEWorkloadSpec(
+        rows=128,
+        num_slots=8,
+        hidden_size=4096,
+        intermediate_size=4096,
+        top_k=2,
+        weight_kind="convrot_trellis",
+        block_size=32,
+        group_size=256,
     ),
 )
 
@@ -152,14 +180,21 @@ def _make_trellis_projection_tensors(
     out_features: int,
     in_features: int,
     block_size: int,
+    group_size: int,
+    dtype: torch.dtype,
     gen: torch.Generator,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     blocks_per_row = in_features // block_size
     bytes_per_block = TrellisLayout.from_code_bits(block_size, 4.0).bytes_per_block
     bytes_per_row = blocks_per_row * bytes_per_block
-    bytes_per_slot = out_features * bytes_per_row
-    total_bytes = num_slots * bytes_per_slot
-    qdata = torch.randint(0, 256, (total_bytes,), generator=gen, device=dev, dtype=torch.uint8)
+    bitstreams_3d = torch.randint(
+        0,
+        256,
+        (num_slots, out_features, bytes_per_row),
+        generator=gen,
+        device=dev,
+        dtype=torch.uint8,
+    )
     block_scales = torch.randint(
         1,
         64,
@@ -169,18 +204,27 @@ def _make_trellis_projection_tensors(
         dtype=torch.uint8,
     )
     scale = (
-        torch.rand((num_slots, out_features), generator=gen, device=dev, dtype=torch.float32)
+        torch.rand((num_slots, out_features, 1), generator=gen, device=dev, dtype=torch.float32)
         * 0.002
         + 0.0003
     ) / max(1.0, (in_features / 256.0) ** 0.5)
-    row_offsets = (
-        (torch.arange(out_features + 1, device=dev, dtype=torch.int32) * bytes_per_row)
-        .unsqueeze(0)
-        .expand(num_slots, -1)
-        .contiguous()
+    weight = ConvRotTrellisTensor.from_quantized(
+        bitstreams_3d,
+        block_scales,
+        scale,
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=dtype,
     )
-    slot_offsets = torch.arange(num_slots, device=dev, dtype=torch.int64) * bytes_per_slot
-    return qdata, block_scales, scale, row_offsets, slot_offsets
+    assert weight.row_offsets is not None
+    assert weight.slot_offsets is not None
+    return (
+        weight.bitstreams,
+        weight.block_scales,
+        weight.scale.squeeze(2),
+        weight.row_offsets,
+        weight.slot_offsets,
+    )
 
 
 def make_moe_fixture(
@@ -253,6 +297,8 @@ def make_moe_fixture(
             out_features=gate_up_out,
             in_features=spec.hidden_size,
             block_size=spec.block_size,
+            group_size=spec.group_size,
+            dtype=spec.dtype,
             gen=gen,
         )
         dn_q, dn_bs, dn_s, dn_ro, dn_so = _make_trellis_projection_tensors(
@@ -261,6 +307,8 @@ def make_moe_fixture(
             out_features=spec.hidden_size,
             in_features=spec.intermediate_size,
             block_size=spec.block_size,
+            group_size=spec.group_size,
+            dtype=spec.dtype,
             gen=gen,
         )
         weights = MoEWeightOperands(
@@ -445,10 +493,32 @@ def build_epilogue_harness(
     )
 
 
+def build_trellis_scratch_harness(
+    dev: torch.device,
+    target: AcceleratorTarget,
+    *,
+    make_be: Callable[[int], MoEBackend],
+    extra_workloads: tuple[MoEWorkloadSpec, ...] = (),
+    include_amd_sgpr: bool = False,
+) -> StageHarness[str, int]:
+    """Build the shared ``moe.trellis_scratch_bytes`` harness on chunked fallback workloads."""
+    return build_moe_stage_harness(
+        dev,
+        target,
+        workloads=(*TRELLIS_SCRATCH_BASE_WORKLOADS, *extra_workloads),
+        spill_pairs=((int8_moe_grouped_gemm_kernel, (TRELLIS_SCRATCH_BASE_WORKLOADS[0],)),),
+        make_be=make_be,
+        seed_base=550,
+        include_amd_sgpr=include_amd_sgpr,
+    )
+
+
 __all__ = [
     "EPILOGUE_SPACE",
     "EPILOGUE_SPILL_SPECS",
     "EPILOGUE_WORKLOADS",
+    "TRELLIS_SCRATCH_BASE_WORKLOADS",
+    "TRELLIS_SCRATCH_SPACE",
     "MoEFixture",
     "MoEWorkloadSpec",
     "build_epilogue_harness",
@@ -456,6 +526,7 @@ __all__ = [
     "build_int8_prefill_rules",
     "build_moe_stage_harness",
     "build_trellis_gluon_harness",
+    "build_trellis_scratch_harness",
     "int8_prefill_workloads",
     "make_moe_fixture",
     "make_moe_runner",

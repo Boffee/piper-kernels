@@ -60,7 +60,7 @@ from .tuning import (
 )
 
 _FUSED_UP_SWIGLU_SUPPORTED_BPR = (4, 8, 12, 16)
-_DEFAULT_EPILOGUE = EpilogueConfig(2, 2, TRELLIS_SCRATCH_BYTES)
+_DEFAULT_EPILOGUE = EpilogueConfig(2, 2)
 
 type _AmdDecodeSpecs = tuple[
     bool,
@@ -260,6 +260,10 @@ class AmdMoEBackend:
     def epilogue_config(self, target: AcceleratorTarget) -> EpilogueConfig:
         arch = self._resolve_arch(target)
         return _DEFAULT_EPILOGUE if arch is None else arch.epilogue
+
+    def trellis_scratch_bytes(self, target: AcceleratorTarget) -> int:
+        arch = self._resolve_arch(target)
+        return TRELLIS_SCRATCH_BYTES if arch is None else arch.trellis_scratch_bytes
 
     def int8_accumulator_seed(
         self, target: AcceleratorTarget, reduction_width: int, output_tiles: int

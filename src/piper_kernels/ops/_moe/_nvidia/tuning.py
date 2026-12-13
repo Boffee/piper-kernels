@@ -17,6 +17,7 @@ from .._tuning import (
     match_int8_prefill_config,
     validate_epilogue_config,
     validate_int8_prefill_tuning,
+    validate_trellis_scratch_bytes,
 )
 
 VENDOR_STAGES: frozenset[str] = frozenset({"use_pdl"})
@@ -115,6 +116,7 @@ class NvidiaArchTuning:
     trellis_gemv: NvidiaTrellisGemvTuning
     trellis_gluon: NvidiaTrellisGluonTuning
     epilogue: EpilogueConfig
+    trellis_scratch_bytes: int
 
 
 def _validate_int8_gemv(cfg: NvidiaInt8GemvConfig, *, label: str) -> None:
@@ -224,6 +226,7 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
     _validate_trellis_gemv(tuning.trellis_gemv, label=label)
     _validate_trellis_gluon(tuning.trellis_gluon, label=label)
     validate_epilogue_config(tuning.epilogue, label=label)
+    validate_trellis_scratch_bytes(tuning.trellis_scratch_bytes, label=label)
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")

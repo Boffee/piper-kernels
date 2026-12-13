@@ -230,9 +230,9 @@
     },
     "epilogue": {
       "weighted_reduce_prefill_warps": 2,
-      "activate_prefill_narrow_warps": 2,
-      "trellis_prefill_scratch_bytes": 33554432
-    }
+      "activate_prefill_narrow_warps": 2
+    },
+    "trellis_scratch_bytes": 33554432
   },
   "gfx1201": {
     "inherits": "gfx1200",

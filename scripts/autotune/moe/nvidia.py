@@ -39,6 +39,7 @@ from ..engine import (
 )
 from ._harness import (
     EPILOGUE_SPACE,
+    TRELLIS_SCRATCH_SPACE,
     MoEFixture,
     MoEWorkloadSpec,
     build_epilogue_harness,
@@ -46,6 +47,7 @@ from ._harness import (
     build_int8_prefill_rules,
     build_moe_stage_harness,
     build_trellis_gluon_harness,
+    build_trellis_scratch_harness,
     make_moe_fixture,
     make_moe_runner,
 )
@@ -179,7 +181,7 @@ def _prepare_nv_int8_gemv(
         target,
         workloads=_NV_INT8_GEMV_WORKLOADS,
         spill_pairs=(
-            (int8_moe_gemv_kernel, (_NV_INT8_GEMV_WORKLOADS[1],)),
+            (int8_moe_gemv_kernel, (_NV_INT8_GEMV_WORKLOADS[0], _NV_INT8_GEMV_WORKLOADS[1])),
             (int8_moe_down_fused_kernel, (_NV_INT8_GEMV_WORKLOADS[0],)),
         ),
         make_be=make_be,
@@ -563,7 +565,7 @@ TRELLIS_GLUON = register_stage(
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA epilogue & scratch budget (writable -> epilogue)
+# NVIDIA epilogue warps (writable -> epilogue)
 # ---------------------------------------------------------------------------
 
 
@@ -579,19 +581,71 @@ EPILOGUE = register_stage(
     StageDefinition[str, EpilogueConfig](
         stage_id="moe.epilogue",
         backends=("cuda",),
-        description=(
-            "Tune NVIDIA MoE prefill weighted-reduce warps, narrow activate-quant warps, "
-            "and Trellis prefill scratch budget."
-        ),
+        description="Tune NVIDIA MoE prefill weighted-reduce and narrow activate-quant warps.",
         tuning=nv_tuning,
         patch_field="epilogue",
         shapes=("epilogue",),
         space=EPILOGUE_SPACE,
-        spill_key=lambda _s, c: (c.weighted_reduce_prefill_warps, c.activate_prefill_narrow_warps),
+        spill_key=lambda _s, c: c,
         prod_cfg=lambda arch, _s: arch.epilogue,
         build_patch=lambda rep: asdict(rep.results[0].winner),
         candidate_patch=lambda _s, cfg: asdict(cfg),
         prepare=_prepare_nv_epilogue,
+        coarse_anchor_only=False,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# NVIDIA Trellis prefill INT8 scratch budget (writable -> trellis_scratch_bytes)
+# ---------------------------------------------------------------------------
+
+# avg_m = 576 > TRELLIS_GLUON_W8A8_MAX_AVG_M (512) exercises long-context bs=256 fallback.
+_NV_TRELLIS_SCRATCH_EXTRA_WORKLOADS: tuple[MoEWorkloadSpec, ...] = (
+    MoEWorkloadSpec(
+        rows=576,
+        num_slots=8,
+        hidden_size=4096,
+        intermediate_size=2048,
+        top_k=8,
+        weight_kind="convrot_trellis",
+        block_size=256,
+    ),
+)
+
+
+def _prepare_nv_trellis_scratch_bytes(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[str, int]:
+    prod = _require_nv_prod(target)
+    make_be = cache(
+        lambda scratch: nv_backend.make_backend(replace(prod, trellis_scratch_bytes=scratch))
+    )
+    return build_trellis_scratch_harness(
+        dev,
+        target,
+        make_be=make_be,
+        extra_workloads=_NV_TRELLIS_SCRATCH_EXTRA_WORKLOADS,
+    )
+
+
+TRELLIS_SCRATCH_BYTES = register_stage(
+    StageDefinition[str, int](
+        stage_id="moe.trellis_scratch_bytes",
+        backends=("cuda",),
+        description=(
+            "Tune NVIDIA MoE Trellis prefill INT8 scratch decode window budget on "
+            "chunked fallback workloads."
+        ),
+        tuning=nv_tuning,
+        patch_field="trellis_scratch_bytes",
+        shapes=("trellis_scratch_bytes",),
+        space=TRELLIS_SCRATCH_SPACE,
+        spill_key=lambda _s, _v: True,
+        prod_cfg=lambda arch, _s: arch.trellis_scratch_bytes,
+        build_patch=lambda rep: rep.results[0].winner,
+        candidate_patch=lambda _s, v: v,
+        prepare=_prepare_nv_trellis_scratch_bytes,
         coarse_anchor_only=False,
     )
 )
@@ -650,6 +704,7 @@ __all__ = [
     "INT8_PREFILL",
     "TRELLIS_GEMV",
     "TRELLIS_GLUON",
+    "TRELLIS_SCRATCH_BYTES",
     "USE_PDL",
     "build_nvidia_trellis_gemv_rules",
     "build_nvidia_trellis_gluon_rules",

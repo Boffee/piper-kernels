@@ -58,7 +58,7 @@ from .tuning import (
 
 _W8A8_GEMV_BLOCK_SIZES = (64, 128, 256)
 _W8A8_GEMV_BLOCK_K = 128
-_DEFAULT_EPILOGUE = EpilogueConfig(4, 4, TRELLIS_SCRATCH_BYTES)
+_DEFAULT_EPILOGUE = EpilogueConfig(4, 4)
 
 type _NvDecodeSpecs = tuple[
     bool,
@@ -309,6 +309,10 @@ class NvidiaMoEBackend:
     def epilogue_config(self, target: AcceleratorTarget) -> EpilogueConfig:
         arch = self._resolve_arch(target)
         return _DEFAULT_EPILOGUE if arch is None else arch.epilogue
+
+    def trellis_scratch_bytes(self, target: AcceleratorTarget) -> int:
+        arch = self._resolve_arch(target)
+        return TRELLIS_SCRATCH_BYTES if arch is None else arch.trellis_scratch_bytes
 
     def int8_accumulator_seed(
         self, target: AcceleratorTarget, reduction_width: int, output_tiles: int

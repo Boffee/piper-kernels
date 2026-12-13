@@ -17,6 +17,7 @@ from .._tuning import (
     match_int8_prefill_config,
     validate_epilogue_config,
     validate_int8_prefill_tuning,
+    validate_trellis_scratch_bytes,
 )
 
 VENDOR_STAGES: frozenset[str] = frozenset({"use_int8_accumulator_seed", "coop_decode"})
@@ -133,6 +134,7 @@ class AmdArchTuning:
     trellis_gemv: AmdTrellisGemvTuning
     trellis_gluon: AmdTrellisGluonTuning
     epilogue: EpilogueConfig
+    trellis_scratch_bytes: int
 
 
 def _validate_coop_decode(cfg: AmdCoopDecodeConfig, *, label: str) -> None:
@@ -287,6 +289,7 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     _validate_trellis_gemv(tuning.trellis_gemv, label=label)
     _validate_trellis_gluon(tuning.trellis_gluon, label=label)
     validate_epilogue_config(tuning.epilogue, label=label)
+    validate_trellis_scratch_bytes(tuning.trellis_scratch_bytes, label=label)
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")

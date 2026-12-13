@@ -35,42 +35,18 @@ def _bound_spec(fn: Any) -> Any:
     return (fn.func.__name__, fn.keywords["spec"])
 
 
-def _planned_trellis_decode_kernels(
-    ops: contracts.MoEOperands,
+def _resolve_trellis_decode_kernels(
+    dp: contracts.TrellisDecodePlan,
     *,
-    backend: Any,
-    target: AcceleratorTarget,
+    is_amd_hip: bool,
 ) -> tuple[str, str]:
-    """Return ``(up_kernel_name, down_kernel_name)`` dispatched for a Trellis decode fixture."""
-    w = ops.weights
-    assert w.gate_up_block_scales is not None
-    assert w.down_block_scales is not None
-    plan = backend.plan_trellis_moe(
-        contracts.TrellisMoEPlanInputs(
-            target=target,
-            rows=int(ops.input.shape[0]),
-            top_k=int(ops.topk_ids.shape[-1]),
-            num_slots=int(w.gate_up_block_scales.shape[0]),
-            active_slots_hint=ops.active_slots_hint,
-            logical_dtype_supported=True,
-            logical_elem_bytes=ops.input.element_size(),
-            hidden_size=int(ops.input.shape[-1]),
-            intermediate_size=int(w.down_block_scales.shape[2]) * w.down_block_size,
-            gate_up_out=int(w.gate_up_block_scales.shape[1]),
-            up_block_size=w.gate_up_block_size,
-            down_block_size=w.down_block_size,
-            activation_fn=w.activation_fn,
-        )
-    )
-    assert plan.kind == "w8a8_decode"
-    assert plan.decode_plan is not None
-    dp = plan.decode_plan
+    """Return ``(up_kernel_name, down_kernel_name)`` for a planned Trellis decode."""
 
     def _resolve_kernel_name(launch_fn: Any) -> str:
         assert isinstance(launch_fn, partial)
         fn_name = launch_fn.func.__name__
         spec = launch_fn.keywords["spec"]
-        if backend.is_amd_hip:
+        if is_amd_hip:
             if fn_name == "launch_trellis_up_swiglu":
                 return "trellis_moe_int8_dot4_up_swiglu_kernel"
             if fn_name == "launch_trellis_down_fused":
@@ -97,8 +73,151 @@ def _planned_trellis_decode_kernels(
     return _resolve_kernel_name(up_fn), _resolve_kernel_name(dn_fn)
 
 
+def _planned_dispatched_kernels(
+    ops: contracts.MoEOperands,
+    *,
+    backend: Any,
+    target: AcceleratorTarget,
+) -> tuple[frozenset[str], dict[str, Any]]:
+    """Return ``(kernel_names, metadata)`` dispatched by ``run_moe_ffn`` for ``ops``."""
+    w = ops.weights
+    rows, hidden = int(ops.input.shape[0]), int(ops.input.shape[-1])
+    top_k = int(ops.topk_ids.shape[-1])
+    elem_bytes = ops.input.element_size()
+
+    if w.has_trellis:
+        assert w.gate_up_block_scales is not None
+        assert w.down_block_scales is not None
+        num_slots = int(w.gate_up_block_scales.shape[0])
+        gate_up_out = int(w.gate_up_block_scales.shape[1])
+        intermediate = int(w.down_block_scales.shape[2]) * w.down_block_size
+        plan = backend.plan_trellis_moe(
+            contracts.TrellisMoEPlanInputs(
+                target=target,
+                rows=rows,
+                top_k=top_k,
+                num_slots=num_slots,
+                active_slots_hint=ops.active_slots_hint,
+                logical_dtype_supported=True,
+                logical_elem_bytes=elem_bytes,
+                hidden_size=hidden,
+                intermediate_size=intermediate,
+                gate_up_out=gate_up_out,
+                up_block_size=w.gate_up_block_size,
+                down_block_size=w.down_block_size,
+                activation_fn=w.activation_fn,
+            )
+        )
+        if plan.decode_plan is not None:
+            dp = plan.decode_plan
+            up_k, dn_k = _resolve_trellis_decode_kernels(dp, is_amd_hip=backend.is_amd_hip)
+            kernels = {up_k, dn_k}
+            if not dp.use_fused_up_swiglu:
+                kernels.add("int8_moe_activate_quant_kernel")
+            if not dp.use_fused_down:
+                kernels.add("moe_m1_weighted_reduce_kernel")
+            return frozenset(kernels), {
+                "kind": "trellis_decode",
+                "up_kernel": up_k,
+                "down_kernel": dn_k,
+            }
+        prefill_cfg = backend.plan_int8_prefill(
+            contracts.Int8PrefillInputs(
+                target=target,
+                chunk_rows=plan.chunk_rows,
+                top_k=top_k,
+                num_slots=num_slots,
+                active_slots_hint=ops.active_slots_hint,
+            )
+        )
+        gluon = backend.plan_trellis_gluon_prefill(
+            contracts.TrellisGluonPrefillInputs(
+                target=target,
+                chunk_rows=plan.chunk_rows,
+                top_k=top_k,
+                num_slots=num_slots,
+                active_slots_hint=ops.active_slots_hint,
+                fallback_block_m=prefill_cfg.block_m,
+                hidden_size=hidden,
+                intermediate_size=intermediate,
+                gate_up_out=gate_up_out,
+                up_block_size=w.gate_up_block_size,
+                down_block_size=w.down_block_size,
+            )
+        )
+        gluon_kernel = (
+            "amd_trellis_moe_gluon_w8a8_kernel"
+            if backend.is_amd_hip
+            else "trellis_moe_gluon_w8a8_kernel"
+        )
+        up_k = (
+            gluon_kernel
+            if (gluon is not None and gluon.up_plan is not None)
+            else "int8_moe_grouped_gemm_kernel"
+        )
+        dn_k = (
+            gluon_kernel
+            if (gluon is not None and gluon.down_plan is not None)
+            else "int8_moe_grouped_gemm_kernel"
+        )
+        return (
+            frozenset(
+                {up_k, dn_k, "int8_moe_activate_quant_kernel", "moe_m1_weighted_reduce_kernel"}
+            ),
+            {"kind": "trellis_prefill", "up_kernel": up_k, "down_kernel": dn_k},
+        )
+
+    num_slots = int(w.gate_up_qdata.shape[0])
+    gate_up_out = int(w.gate_up_qdata.shape[1])
+    intermediate = int(w.down_qdata.shape[2])
+    i_plan = backend.plan_int8_moe(
+        contracts.Int8MoEPlanInputs(
+            target=target,
+            rows=rows,
+            top_k=top_k,
+            num_slots=num_slots,
+            active_slots_hint=ops.active_slots_hint,
+            logical_dtype_supported=True,
+            logical_elem_bytes=elem_bytes,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            gate_up_out=gate_up_out,
+        )
+    )
+    if i_plan.gemv_plan is not None:
+        gp = i_plan.gemv_plan
+        kernels = {"int8_moe_gemv_kernel", "int8_moe_activate_quant_kernel"}
+        if gp.use_fused_down:
+            kernels.add("int8_moe_down_fused_kernel")
+        else:
+            kernels.add("moe_m1_weighted_reduce_kernel")
+        return frozenset(kernels), {"kind": "int8_gemv", "batched": gp.batched}
+    return (
+        frozenset(
+            {
+                "int8_moe_grouped_gemm_kernel",
+                "int8_moe_activate_quant_kernel",
+                "moe_m1_weighted_reduce_kernel",
+            }
+        ),
+        {"kind": "int8_prefill"},
+    )
+
+
+def _scratch_window(
+    scratch_bytes: int, num_slots: int, out_f: int, in_f: int, block_n: int
+) -> tuple[int, int]:
+    """Mirror ``dispatch._run_prefill_int8_proj`` chunking geometry for Trellis scratch fallback."""
+    slot_decoded_bytes = out_f * in_f
+    if slot_decoded_bytes <= scratch_bytes:
+        return min(num_slots, scratch_bytes // max(1, slot_decoded_bytes)), out_f
+    raw_chunk_rows = max(1, scratch_bytes // max(1, in_f))
+    n_chunk = (raw_chunk_rows // block_n) * block_n if raw_chunk_rows >= block_n else raw_chunk_rows
+    return 1, n_chunk
+
+
 def test_moe_stage_selection_describe_and_coverage() -> None:
-    """Verify MoE stage registration, selection, --describe, and 13/13 writable coverage."""
+    """Verify MoE stage registration, selection, --describe, and 15/15 writable coverage."""
     sm80 = AcceleratorTarget("cuda", "sm80")
     sm120 = AcceleratorTarget("cuda", "sm120")
     gfx1200 = AcceleratorTarget("hip", "gfx1200")
@@ -110,6 +229,7 @@ def test_moe_stage_selection_describe_and_coverage() -> None:
         "moe.trellis_gemv",
         "moe.trellis_gluon",
         "moe.epilogue",
+        "moe.trellis_scratch_bytes",
         "moe.use_pdl",
     ]
     expected_amd = [
@@ -118,6 +238,7 @@ def test_moe_stage_selection_describe_and_coverage() -> None:
         "moe.trellis_gemv",
         "moe.trellis_gluon",
         "moe.epilogue",
+        "moe.trellis_scratch_bytes",
         "moe.coop_decode",
         "moe.use_int8_accumulator_seed",
     ]
@@ -142,6 +263,12 @@ def test_moe_stage_selection_describe_and_coverage() -> None:
             "Production coverage: 8/8",
         ),
         (nv_moe_stages.EPILOGUE, sm120, "EpilogueConfig", "Production coverage: 1/1"),
+        (
+            nv_moe_stages.TRELLIS_SCRATCH_BYTES,
+            sm120,
+            "scratch window",
+            "Production coverage: 1/1",
+        ),
         (nv_moe_stages.USE_PDL, sm120, "PDL", "Production coverage: 1/1"),
         (nv_moe_stages.USE_PDL, sm80, "PDL", "Production coverage: 1/1"),
         (amd_moe_stages.INT8_PREFILL, gfx1201, "Int8PrefillConfig", "Production coverage: 3/3"),
@@ -154,6 +281,12 @@ def test_moe_stage_selection_describe_and_coverage() -> None:
             "Production coverage: 8/8",
         ),
         (amd_moe_stages.EPILOGUE, gfx1201, "EpilogueConfig", "Production coverage: 1/1"),
+        (
+            amd_moe_stages.TRELLIS_SCRATCH_BYTES,
+            gfx1201,
+            "scratch window",
+            "Production coverage: 1/1",
+        ),
         (amd_moe_stages.COOP_DECODE, gfx1201, "AmdCoopDecodeConfig", "Production coverage: 1/1"),
         (amd_moe_stages.USE_INT8_ACCUMULATOR_SEED, gfx1201, "seed", "Production coverage: 1/1"),
     ):
@@ -170,12 +303,14 @@ def test_moe_stage_selection_describe_and_coverage() -> None:
         ("ops/_moe/_amd", "trellis_gemv", "writable"),
         ("ops/_moe/_amd", "trellis_gluon", "writable"),
         ("ops/_moe/_amd", "epilogue", "writable"),
+        ("ops/_moe/_amd", "trellis_scratch_bytes", "writable"),
         ("ops/_moe/_nvidia", "use_pdl", "writable"),
         ("ops/_moe/_nvidia", "int8_prefill", "writable"),
         ("ops/_moe/_nvidia", "int8_gemv", "writable"),
         ("ops/_moe/_nvidia", "trellis_gemv", "writable"),
         ("ops/_moe/_nvidia", "trellis_gluon", "writable"),
         ("ops/_moe/_nvidia", "epilogue", "writable"),
+        ("ops/_moe/_nvidia", "trellis_scratch_bytes", "writable"),
     ]
 
 
@@ -264,6 +399,12 @@ def test_moe_autotune_spill_probes_wire_expected_kernels(
             [("moe_m1_weighted_reduce_kernel", False), ("int8_moe_activate_quant_kernel", False)],
         ),
         (
+            nv_moe_stages.TRELLIS_SCRATCH_BYTES,
+            sm120,
+            "trellis_scratch_bytes",
+            [("int8_moe_grouped_gemm_kernel", False)],
+        ),
+        (
             nv_moe_stages.USE_PDL,
             sm120,
             "use_pdl",
@@ -307,6 +448,12 @@ def test_moe_autotune_spill_probes_wire_expected_kernels(
             [("moe_m1_weighted_reduce_kernel", True), ("int8_moe_activate_quant_kernel", True)],
         ),
         (
+            amd_moe_stages.TRELLIS_SCRATCH_BYTES,
+            gfx1201,
+            "trellis_scratch_bytes",
+            [("int8_moe_grouped_gemm_kernel", True)],
+        ),
+        (
             amd_moe_stages.COOP_DECODE,
             gfx1201,
             "coop_decode",
@@ -334,10 +481,10 @@ def test_moe_autotune_spill_probes_wire_expected_kernels(
         assert probed == exp_list, (stage_defn.stage_id, shape, probed)
 
 
-def test_moe_trellis_spill_probes_match_dispatched_kernels(
+def test_all_moe_spill_probes_match_dispatched_kernels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify every moe.trellis_gemv and moe.coop_decode spill probe launches its probed kernel."""
+    """Verify every spill probe across all 15 MoE stages launches its probed kernel."""
     cpu = torch.device("cpu")
     orig_make = moe_harness.make_moe_fixture
     cached_make = cache(lambda dev, spec, seed=101: orig_make(dev, spec, seed=seed))
@@ -345,28 +492,47 @@ def test_moe_trellis_spill_probes_match_dispatched_kernels(
     monkeypatch.setattr(nv_moe_stages, "make_moe_fixture", cached_make)
     monkeypatch.setattr(amd_moe_stages, "make_moe_fixture", cached_make)
 
-    stage_targets: tuple[tuple[engine.StageDefinition[Any, Any], AcceleratorTarget], ...] = (
-        (amd_moe_stages.TRELLIS_GEMV, AcceleratorTarget("hip", "gfx1200")),
-        (amd_moe_stages.TRELLIS_GEMV, AcceleratorTarget("hip", "gfx1201")),
-        (amd_moe_stages.COOP_DECODE, AcceleratorTarget("hip", "gfx1200")),
-        (amd_moe_stages.COOP_DECODE, AcceleratorTarget("hip", "gfx1201")),
-        (nv_moe_stages.TRELLIS_GEMV, AcceleratorTarget("cuda", "sm80")),
-        (nv_moe_stages.TRELLIS_GEMV, AcceleratorTarget("cuda", "sm120")),
+    nv_stages: tuple[engine.StageDefinition[Any, Any], ...] = (
+        nv_moe_stages.INT8_PREFILL,
+        nv_moe_stages.INT8_GEMV,
+        nv_moe_stages.TRELLIS_GEMV,
+        nv_moe_stages.TRELLIS_GLUON,
+        nv_moe_stages.EPILOGUE,
+        nv_moe_stages.TRELLIS_SCRATCH_BYTES,
+        nv_moe_stages.USE_PDL,
+    )
+    amd_stages: tuple[engine.StageDefinition[Any, Any], ...] = (
+        amd_moe_stages.INT8_PREFILL,
+        amd_moe_stages.INT8_GEMV,
+        amd_moe_stages.TRELLIS_GEMV,
+        amd_moe_stages.TRELLIS_GLUON,
+        amd_moe_stages.EPILOGUE,
+        amd_moe_stages.TRELLIS_SCRATCH_BYTES,
+        amd_moe_stages.COOP_DECODE,
+        amd_moe_stages.USE_INT8_ACCUMULATOR_SEED,
+    )
+    target_groups: tuple[
+        tuple[AcceleratorTarget, tuple[engine.StageDefinition[Any, Any], ...]], ...
+    ] = (
+        (AcceleratorTarget("cuda", "sm80"), nv_stages),
+        (AcceleratorTarget("cuda", "sm120"), nv_stages),
+        (AcceleratorTarget("hip", "gfx1200"), amd_stages),
+        (AcceleratorTarget("hip", "gfx1201"), amd_stages),
     )
 
-    for stage_defn, target in stage_targets:
-        probe_records: list[tuple[str, tuple[str, str]]] = []
-        active_calls: list[tuple[str, str]] = []
+    for target, stages in target_groups:
+        probe_records: list[tuple[str, frozenset[str], dict[str, Any]]] = []
+        active_calls: list[tuple[frozenset[str], dict[str, Any]]] = []
 
         def _capture_run(
             ops: contracts.MoEOperands,
             *,
             backend: Any = None,
             _t: AcceleratorTarget = target,
-            _calls: list[tuple[str, str]] = active_calls,
+            _calls: list[tuple[frozenset[str], dict[str, Any]]] = active_calls,
         ) -> torch.Tensor:
             assert backend is not None
-            _calls.append(_planned_trellis_decode_kernels(ops, backend=backend, target=_t))
+            _calls.append(_planned_dispatched_kernels(ops, backend=backend, target=_t))
             return ops.out if ops.out is not None else torch.empty_like(ops.input)
 
         def _capture_spills(
@@ -374,8 +540,8 @@ def test_moe_trellis_spill_probes_match_dispatched_kernels(
             probes: Any,
             *,
             include_amd_sgpr: bool = False,
-            _records: list[tuple[str, tuple[str, str]]] = probe_records,
-            _calls: list[tuple[str, str]] = active_calls,
+            _records: list[tuple[str, frozenset[str], dict[str, Any]]] = probe_records,
+            _calls: list[tuple[frozenset[str], dict[str, Any]]] = active_calls,
         ) -> int:
             del include_amd_sgpr
             kernel_name = getattr(kernel, "__name__", str(kernel))
@@ -383,7 +549,8 @@ def test_moe_trellis_spill_probes_match_dispatched_kernels(
                 _calls.clear()
                 fn()
                 assert len(_calls) == 1
-                _records.append((kernel_name, _calls[0]))
+                dispatched, meta = _calls[0]
+                _records.append((kernel_name, dispatched, meta))
             return 0
 
         monkeypatch.setattr(moe_harness, "triton_spills", _capture_spills)
@@ -393,24 +560,38 @@ def test_moe_trellis_spill_probes_match_dispatched_kernels(
         monkeypatch.setattr(nv_moe_stages.moe_dispatch, "run_moe_ffn", _capture_run)
         monkeypatch.setattr(amd_moe_stages.moe_dispatch, "run_moe_ffn", _capture_run)
 
-        harness = stage_defn.prepare(cpu, target)
-        assert harness.spills is not None
-        for shape in stage_defn.resolve_shapes(target):
-            for cand in _all_stage_candidates(stage_defn, target, shape):
-                probe_records.clear()
-                assert harness.spills(shape, cand) == 0
-                assert probe_records, (target.architecture, stage_defn.stage_id, shape, cand)
-                for probed_kernel, (up_kernel, down_kernel) in probe_records:
-                    assert probed_kernel in (up_kernel, down_kernel), (
-                        f"{target.architecture} {stage_defn.stage_id} shape={shape} cand={cand}: "
-                        f"spill probe expects {probed_kernel!r}, but fixture dispatched "
-                        f"up={up_kernel!r}, down={down_kernel!r}"
-                    )
-                    # Verify NVIDIA unbatched probes exercise the exact projection under tuning.
-                    if stage_defn is nv_moe_stages.TRELLIS_GEMV and not shape[0]:
-                        is_down = shape[1]
-                        if probed_kernel == "trellis_moe_dp4a_w8a8_gemv_kernel":
-                            assert (down_kernel if is_down else up_kernel) == probed_kernel
+        for stage_defn in stages:
+            harness = stage_defn.prepare(cpu, target)
+            assert harness.spills is not None
+            for shape in stage_defn.resolve_shapes(target):
+                for cand in _all_stage_candidates(stage_defn, target, shape):
+                    probe_records.clear()
+                    assert harness.spills(shape, cand) == 0
+                    assert probe_records, (target.architecture, stage_defn.stage_id, shape, cand)
+                    for probed_kernel, dispatched, meta in probe_records:
+                        assert probed_kernel in dispatched, (
+                            f"{target.architecture} {stage_defn.stage_id} shape={shape} "
+                            f"cand={cand}: spill probe expects {probed_kernel!r}, but fixture "
+                            f"dispatched {sorted(dispatched)!r}"
+                        )
+                        # Verify NVIDIA unbatched probes exercise the exact projection under tuning.
+                        if stage_defn is nv_moe_stages.TRELLIS_GEMV and not shape[0]:
+                            is_down = shape[1]
+                            if probed_kernel == "trellis_moe_dp4a_w8a8_gemv_kernel":
+                                expected = meta["down_kernel"] if is_down else meta["up_kernel"]
+                                assert expected == probed_kernel
+                    # Verify INT8 GEMV probes both unbatched and batched specializations.
+                    if stage_defn in (nv_moe_stages.INT8_GEMV, amd_moe_stages.INT8_GEMV):
+                        batched_modes = {
+                            meta["batched"]
+                            for pk, _, meta in probe_records
+                            if pk == "int8_moe_gemv_kernel"
+                        }
+                        assert batched_modes == {False, True}, (
+                            f"{target.architecture} {stage_defn.stage_id} cand={cand}: "
+                            f"expected both unbatched and batched int8_moe_gemv_kernel probes, "
+                            f"got {batched_modes!r}"
+                        )
 
 
 def _capture_moe_plan_signature(
@@ -419,11 +600,10 @@ def _capture_moe_plan_signature(
     backend: Any,
     target: AcceleratorTarget,
 ) -> tuple[Any, ...]:
-    """Build a hashable tuple capturing every active planner output observable on ``ops``."""
+    """Build a hashable tuple capturing only branch-active planner outputs observable on ``ops``."""
     w = ops.weights
     rows, hidden = int(ops.input.shape[0]), int(ops.input.shape[-1])
     top_k = int(ops.topk_ids.shape[-1])
-    epilogue = backend.epilogue_config(target)
     use_pdl = backend.use_pdl(target)
     elem_bytes = ops.input.element_size()
 
@@ -460,6 +640,15 @@ def _capture_moe_plan_signature(
                     backend.resolve_trellis_up_swiglu_grid_n(target, intermediate, rows * top_k)
                 )
             return ("trellis_decode", plan.chunk_rows, dp.batched, dp.use_fused_down, tuple(extra))
+        prefill_cfg = backend.plan_int8_prefill(
+            contracts.Int8PrefillInputs(
+                target=target,
+                chunk_rows=plan.chunk_rows,
+                top_k=top_k,
+                num_slots=num_slots,
+                active_slots_hint=ops.active_slots_hint,
+            )
+        )
         gluon = backend.plan_trellis_gluon_prefill(
             contracts.TrellisGluonPrefillInputs(
                 target=target,
@@ -467,7 +656,7 @@ def _capture_moe_plan_signature(
                 top_k=top_k,
                 num_slots=num_slots,
                 active_slots_hint=ops.active_slots_hint,
-                fallback_block_m=16,
+                fallback_block_m=prefill_cfg.block_m,
                 hidden_size=hidden,
                 intermediate_size=intermediate,
                 gate_up_out=gate_up_out,
@@ -483,7 +672,39 @@ def _capture_moe_plan_signature(
             if (gluon is None or gluon.down_plan is None)
             else _bound_spec(gluon.down_plan.launch)
         )
-        return ("trellis_prefill", plan.chunk_rows, up_spec, dn_spec, epilogue, use_pdl)
+        scratch_bytes = backend.trellis_scratch_bytes(target)
+        up_scratch = (
+            None
+            if up_spec is not None
+            else _scratch_window(scratch_bytes, num_slots, gate_up_out, hidden, prefill_cfg.block_n)
+        )
+        dn_scratch = (
+            None
+            if dn_spec is not None
+            else _scratch_window(
+                scratch_bytes, num_slots, hidden, intermediate, prefill_cfg.block_n
+            )
+        )
+        epilogue = backend.epilogue_config(target)
+        reduce_warps = contracts.select_weighted_reduce_num_warps(
+            use_compact_map=True, prefill_warps=epilogue.weighted_reduce_prefill_warps
+        )
+        act_sched = contracts.select_int8_activate_schedule(
+            intermediate,
+            use_compact_map=True,
+            prefill_narrow_warps=epilogue.activate_prefill_narrow_warps,
+        )
+        return (
+            "trellis_prefill",
+            plan.chunk_rows,
+            up_spec,
+            dn_spec,
+            up_scratch,
+            dn_scratch,
+            reduce_warps,
+            act_sched,
+            use_pdl,
+        )
 
     num_slots = int(w.gate_up_qdata.shape[0])
     gate_up_out = int(w.gate_up_qdata.shape[1])
@@ -503,7 +724,7 @@ def _capture_moe_plan_signature(
         )
     )
     if i_plan.gemv_plan is not None:
-        return ("int8_gemv", i_plan.chunk_rows, i_plan.gemv_plan, epilogue, use_pdl)
+        return ("int8_gemv", i_plan.chunk_rows, i_plan.gemv_plan, use_pdl)
     prefill_cfg = backend.plan_int8_prefill(
         contracts.Int8PrefillInputs(
             target=target,
@@ -514,7 +735,24 @@ def _capture_moe_plan_signature(
         )
     )
     accum_seed = backend.int8_accumulator_seed(target, hidden, 64)
-    return ("int8_prefill", i_plan.chunk_rows, prefill_cfg, accum_seed, epilogue, use_pdl)
+    epilogue = backend.epilogue_config(target)
+    reduce_warps = contracts.select_weighted_reduce_num_warps(
+        use_compact_map=True, prefill_warps=epilogue.weighted_reduce_prefill_warps
+    )
+    act_sched = contracts.select_int8_activate_schedule(
+        intermediate,
+        use_compact_map=True,
+        prefill_narrow_warps=epilogue.activate_prefill_narrow_warps,
+    )
+    return (
+        "int8_prefill",
+        i_plan.chunk_rows,
+        prefill_cfg,
+        accum_seed,
+        reduce_warps,
+        act_sched,
+        use_pdl,
+    )
 
 
 def test_moe_autotune_stages_distinguish_all_candidates(
@@ -533,6 +771,7 @@ def test_moe_autotune_stages_distinguish_all_candidates(
         nv_moe_stages.TRELLIS_GEMV,
         nv_moe_stages.TRELLIS_GLUON,
         nv_moe_stages.EPILOGUE,
+        nv_moe_stages.TRELLIS_SCRATCH_BYTES,
         nv_moe_stages.USE_PDL,
     )
     amd_stages = (
@@ -541,6 +780,7 @@ def test_moe_autotune_stages_distinguish_all_candidates(
         amd_moe_stages.TRELLIS_GEMV,
         amd_moe_stages.TRELLIS_GLUON,
         amd_moe_stages.EPILOGUE,
+        amd_moe_stages.TRELLIS_SCRATCH_BYTES,
         amd_moe_stages.COOP_DECODE,
         amd_moe_stages.USE_INT8_ACCUMULATOR_SEED,
     )

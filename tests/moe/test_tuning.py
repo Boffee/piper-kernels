@@ -23,6 +23,7 @@ def test_stage_vocabularies_and_canonical_arch_coverage() -> None:
         "trellis_gemv",
         "trellis_gluon",
         "epilogue",
+        "trellis_scratch_bytes",
     }
     assert set(nv_tuning.VENDOR_STAGES) == {"use_pdl"}
     assert set(amd_tuning.VENDOR_STAGES) == {"use_int8_accumulator_seed", "coop_decode"}
@@ -73,8 +74,8 @@ def test_nvidia_arch_tuning_invariants_and_rejections() -> None:
     assert sm89.use_pdl is False
     assert sm120.use_pdl is True
     assert sm121.use_pdl is True
-    assert sm120.epilogue.trellis_prefill_scratch_bytes == 64 * 1024 * 1024
-    assert sm121.epilogue.trellis_prefill_scratch_bytes == 32 * 1024 * 1024
+    assert sm120.trellis_scratch_bytes == 64 * 1024 * 1024
+    assert sm121.trellis_scratch_bytes == 32 * 1024 * 1024
 
     # Reject PDL on SM80/SM86/SM89.
     for arch in ("sm80", "sm86", "sm89"):
@@ -113,10 +114,18 @@ def test_nvidia_arch_tuning_invariants_and_rejections() -> None:
     with pytest.raises(ValueError, match="catch-all"):
         nv_tuning.validate_tuning(no_catchall_gluon, arch="sm120")
 
-    # Reject invalid epilogue scratch budget.
-    bad_ep = replace(sm120, epilogue=replace(sm120.epilogue, trellis_prefill_scratch_bytes=1024))
+    # Reject invalid epilogue warps and Trellis prefill scratch budgets.
+    bad_ep = replace(sm120, epilogue=replace(sm120.epilogue, weighted_reduce_prefill_warps=8))
     with pytest.raises(ValueError, match="EpilogueConfig"):
         nv_tuning.validate_tuning(bad_ep, arch="sm120")
+
+    bad_scratch = replace(sm120, trellis_scratch_bytes=1024)
+    with pytest.raises(ValueError, match="trellis_scratch_bytes"):
+        nv_tuning.validate_tuning(bad_scratch, arch="sm120")
+
+    bad_scratch_bool: Any = replace(sm120, trellis_scratch_bytes=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="trellis_scratch_bytes"):
+        nv_tuning.validate_tuning(bad_scratch_bool, arch="sm120")
 
 
 def test_amd_arch_tuning_invariants_and_rejections() -> None:
@@ -128,6 +137,8 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
     assert gfx1201.use_int8_accumulator_seed is True
     assert gfx1201.epilogue.weighted_reduce_prefill_warps == 2
     assert gfx1201.epilogue.activate_prefill_narrow_warps == 2
+    assert gfx1200.trellis_scratch_bytes == 32 * 1024 * 1024
+    assert gfx1201.trellis_scratch_bytes == 32 * 1024 * 1024
 
     # Reject non-bool use_int8_accumulator_seed.
     bad_seed: Any = replace(gfx1201, use_int8_accumulator_seed=1)  # type: ignore[arg-type]
@@ -181,6 +192,11 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
     with pytest.raises(ValueError, match="AmdTrellisGluonConfig"):
         amd_tuning.validate_tuning(bad_gluon, arch="gfx1201")
 
+    # Reject invalid Trellis prefill scratch budget on AMD.
+    bad_amd_scratch = replace(gfx1201, trellis_scratch_bytes=1024)
+    with pytest.raises(ValueError, match="trellis_scratch_bytes"):
+        amd_tuning.validate_tuning(bad_amd_scratch, arch="gfx1201")
+
 
 def test_vendor_backends_respect_make_backend_overrides() -> None:
     """Verify make_backend(patched_arch) overrides planner decisions without mutating BACKEND."""
@@ -200,3 +216,17 @@ def test_vendor_backends_respect_make_backend_overrides() -> None:
     )
     assert no_seed_be.int8_accumulator_seed(gfx1201, 4096, 64) == 0
     assert amd_backend.BACKEND.int8_accumulator_seed(gfx1201, 4096, 64) != 0
+
+    assert nv_backend.BACKEND.trellis_scratch_bytes(sm120) == 64 * 1024 * 1024
+    small_nv_be = nv_backend.make_backend(
+        replace(nv_tuning.ARCH_TUNINGS["sm120"], trellis_scratch_bytes=16 * 1024 * 1024)
+    )
+    assert small_nv_be.trellis_scratch_bytes(sm120) == 16 * 1024 * 1024
+    assert nv_backend.BACKEND.trellis_scratch_bytes(sm120) == 64 * 1024 * 1024
+
+    assert amd_backend.BACKEND.trellis_scratch_bytes(gfx1201) == 32 * 1024 * 1024
+    large_amd_be = amd_backend.make_backend(
+        replace(amd_tuning.ARCH_TUNINGS["gfx1201"], trellis_scratch_bytes=64 * 1024 * 1024)
+    )
+    assert large_amd_be.trellis_scratch_bytes(gfx1201) == 64 * 1024 * 1024
+    assert amd_backend.BACKEND.trellis_scratch_bytes(gfx1201) == 32 * 1024 * 1024

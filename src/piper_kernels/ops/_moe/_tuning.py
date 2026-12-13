@@ -51,11 +51,10 @@ class Int8PrefillTuning:
 
 @dataclass(frozen=True, slots=True)
 class EpilogueConfig:
-    """Shared MoE prefill epilogue warp counts and Trellis INT8 scratch budget."""
+    """Shared MoE prefill epilogue warp counts."""
 
     weighted_reduce_prefill_warps: int
     activate_prefill_narrow_warps: int
-    trellis_prefill_scratch_bytes: int
 
 
 def match_int8_prefill_config(tuning: Int8PrefillTuning, *, avg_m: int) -> Int8PrefillConfig:
@@ -98,16 +97,22 @@ def validate_int8_prefill_tuning(tuning: Int8PrefillTuning, *, label: str) -> No
 
 
 def validate_epilogue_config(cfg: EpilogueConfig, *, label: str) -> None:
-    """Validate shared MoE prefill epilogue warp counts and scratch budget."""
+    """Validate shared MoE prefill epilogue warp counts."""
     if (
         not _is_exact_int(cfg.weighted_reduce_prefill_warps)
         or cfg.weighted_reduce_prefill_warps not in _VALID_EPILOGUE_WARPS
         or not _is_exact_int(cfg.activate_prefill_narrow_warps)
         or cfg.activate_prefill_narrow_warps not in _VALID_EPILOGUE_WARPS
-        or not _is_exact_int(cfg.trellis_prefill_scratch_bytes)
-        or cfg.trellis_prefill_scratch_bytes < _MIN_SCRATCH_BYTES
     ):
         raise ValueError(f"{label}: invalid EpilogueConfig: {cfg}")
+
+
+def validate_trellis_scratch_bytes(value: int, *, label: str) -> None:
+    """Validate MoE Trellis prefill INT8 scratch decode budget (at least 1 MiB)."""
+    if not _is_exact_int(value) or value < _MIN_SCRATCH_BYTES:
+        raise ValueError(
+            f"{label}: trellis_scratch_bytes must be an int >= {_MIN_SCRATCH_BYTES}, got {value!r}"
+        )
 
 
 __all__ = [
@@ -118,4 +123,5 @@ __all__ = [
     "match_int8_prefill_config",
     "validate_epilogue_config",
     "validate_int8_prefill_tuning",
+    "validate_trellis_scratch_bytes",
 ]
