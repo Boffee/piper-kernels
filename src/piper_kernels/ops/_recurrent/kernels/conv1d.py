@@ -1,4 +1,4 @@
-"""Pure-Triton kernels for parameterized causal depthwise 1-D convolution.
+"""Pure Triton JIT kernels for parameterized causal depthwise 1-D convolution.
 
 Supports arbitrary ``kernel_size >= 1``, ``dilation >= 1``, optional bias and
 SiLU activation, strided ``[B, T, C]`` inputs, and optional ``conv_state`` in
@@ -8,23 +8,12 @@ speculative full-prefix ring commits without host readbacks.
 """
 
 # Triton JIT kernels do not use Python runtime type annotations or narrow signatures.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false
 
 from __future__ import annotations
 
-from typing import Literal
-
-import torch
 import triton
 import triton.language as tl
-
-from piper_kernels._triton.runtime import device_context
-
-_STEP_MAX_SEQ_LEN = 16
-# 16x64/16x128 keeps SM80/SM89/SM120/RDNA4 prefill tiles spill-free while keeping
-# contiguous channel tiles adjacent in launch order for L2/MALL row reuse.
-_PREFILL_BLOCK_T = 16
 
 
 @triton.jit
@@ -551,179 +540,3 @@ def causal_conv1d_commit_state_kernel(
         pow2_ring=pow2_ring,
         block_c=block_c,
     )
-
-
-def causal_conv1d_triton(
-    x: torch.Tensor,
-    weight_2d: torch.Tensor,
-    bias: torch.Tensor | None,
-    *,
-    dilation: int,
-    activation: Literal["silu"] | None,
-    conv_state: torch.Tensor | None,
-    conv_state_pos: torch.Tensor | None = None,
-    state_indices: torch.Tensor | None,
-    commit: bool,
-) -> torch.Tensor:
-    """Launch pure-Triton causal depthwise conv1d kernels on ``x.device``."""
-    batch, seq_len, channels = x.shape
-    kernel_size = weight_2d.shape[1]
-    state_len = (kernel_size - 1) * dilation
-    output = torch.empty((batch, seq_len, channels), dtype=x.dtype, device=x.device)
-
-    if batch == 0 or seq_len == 0 or channels == 0:
-        return output
-    has_state = conv_state is not None and state_len > 0 and conv_state.shape[0] > 0
-
-    has_bias = bias is not None
-    apply_silu = activation == "silu"
-    has_ring_pos = has_state and conv_state_pos is not None
-    has_state_indices = has_state and state_indices is not None
-
-    stride_xb, stride_xt, stride_xc = x.stride()
-    stride_wc, stride_wk = weight_2d.stride()
-    stride_bias = bias.stride(0) if bias is not None else 0
-    if has_state:
-        assert conv_state is not None
-        stride_sb, stride_st, stride_sc = conv_state.stride()
-        num_slots = conv_state.shape[0]
-        ring_size = conv_state.shape[1] if has_ring_pos else 0
-    else:
-        stride_sb = stride_st = stride_sc = num_slots = ring_size = 0
-    pow2_ring = ring_size > 0 and (ring_size & (ring_size - 1)) == 0
-    stride_cp = conv_state_pos.stride(0) if has_ring_pos and conv_state_pos is not None else 0
-    stride_si = state_indices.stride(0) if has_state_indices and state_indices is not None else 0
-    stride_yb, stride_yt, stride_yc = output.stride()
-
-    state_arg = conv_state if has_state else None
-    cpos_arg = conv_state_pos if has_ring_pos else None
-    state_idx_arg = state_indices if has_state_indices else None
-
-    block_c = 64 if channels <= 256 else 128
-
-    with device_context(x.device):
-        if seq_len <= _STEP_MAX_SEQ_LEN:
-            num_warps = 2 if block_c == 64 else 4
-            grid = (batch, triton.cdiv(channels, block_c))
-            causal_conv1d_step_kernel[grid](
-                x,
-                weight_2d,
-                bias,
-                state_arg,
-                cpos_arg,
-                state_idx_arg,
-                output,
-                seq_len,
-                channels,
-                kernel_size,
-                dilation,
-                state_len,
-                ring_size,
-                num_slots,
-                stride_xb,
-                stride_xt,
-                stride_xc,
-                stride_wc,
-                stride_wk,
-                stride_bias,
-                stride_sb,
-                stride_st,
-                stride_sc,
-                stride_cp,
-                stride_si,
-                stride_yb,
-                stride_yt,
-                stride_yc,
-                has_bias=has_bias,
-                apply_silu=apply_silu,
-                has_state=has_state,
-                has_ring_pos=has_ring_pos,
-                pow2_ring=pow2_ring,
-                has_state_indices=has_state_indices,
-                commit_x=commit,
-                block_c=block_c,
-                num_warps=num_warps,
-            )
-            return output
-
-        grid_prefill = (
-            triton.cdiv(channels, block_c) * batch,
-            triton.cdiv(seq_len, _PREFILL_BLOCK_T),
-        )
-        causal_conv1d_prefill_kernel[grid_prefill](
-            x,
-            weight_2d,
-            bias,
-            state_arg,
-            cpos_arg,
-            state_idx_arg,
-            output,
-            seq_len,
-            channels,
-            kernel_size,
-            dilation,
-            state_len,
-            ring_size,
-            num_slots,
-            stride_xb,
-            stride_xt,
-            stride_xc,
-            stride_wc,
-            stride_wk,
-            stride_bias,
-            stride_sb,
-            stride_st,
-            stride_sc,
-            stride_cp,
-            stride_si,
-            stride_yb,
-            stride_yt,
-            stride_yc,
-            has_bias=has_bias,
-            apply_silu=apply_silu,
-            has_state=has_state,
-            has_ring_pos=has_ring_pos,
-            pow2_ring=pow2_ring,
-            has_state_indices=has_state_indices,
-            block_t=_PREFILL_BLOCK_T,
-            block_c=block_c,
-            num_warps=4,
-        )
-        if has_state and commit:
-            num_warps_commit = 2 if block_c == 64 else 4
-            grid_commit = (batch, triton.cdiv(channels, block_c))
-            causal_conv1d_commit_state_kernel[grid_commit](
-                x,
-                state_arg,
-                cpos_arg,
-                state_idx_arg,
-                seq_len,
-                channels,
-                state_len,
-                ring_size,
-                num_slots,
-                stride_xb,
-                stride_xt,
-                stride_xc,
-                stride_sb,
-                stride_st,
-                stride_sc,
-                stride_cp,
-                stride_si,
-                has_ring_pos=has_ring_pos,
-                pow2_ring=pow2_ring,
-                has_state_indices=has_state_indices,
-                block_c=block_c,
-                num_warps=num_warps_commit,
-            )
-
-    return output
-
-
-__all__ = [
-    "_ring_wrap",
-    "causal_conv1d_commit_state_kernel",
-    "causal_conv1d_prefill_kernel",
-    "causal_conv1d_step_kernel",
-    "causal_conv1d_triton",
-]

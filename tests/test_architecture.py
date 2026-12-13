@@ -279,8 +279,6 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/linear/test_device_launches.py": 8,
     "tests/linear/test_linear_prepared.py": 2,
     "tests/moe/test_moe.py": 1,
-    "tests/recurrent/test_causal_conv1d.py": 3,
-    "tests/recurrent/test_gated_delta_net.py": 1,
     "tests/recurrent/test_rms_norm.py": 1,
     "tests/test_residual.py": 3,
     "tests/test_stochastic_quantization.py": 3,
