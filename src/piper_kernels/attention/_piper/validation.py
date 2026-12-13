@@ -18,15 +18,10 @@ from piper_kernels.attention._validation import (
 )
 
 from .contracts import (
-    PreparedAttentionOperands,
     PreparedContextOperands,
     PreparedQueryOperands,
     WindowMode,
 )
-
-PreparedContext = PreparedContextOperands
-PreparedQuery = PreparedQueryOperands
-PreparedAttention = PreparedAttentionOperands
 
 _INT64_MAX = (1 << 63) - 1
 SUPPORTED_LSE_DTYPES: tuple[torch.dtype, ...] = (
@@ -518,9 +513,6 @@ def validate_quantized_context(  # noqa: PLR0913 - validated native K/V contract
 
 __all__ = [
     "SUPPORTED_LSE_DTYPES",
-    "PreparedAttention",
-    "PreparedContext",
-    "PreparedQuery",
     "can_launch_merge_attention_lse",
     "coalesce_4d_strides",
     "decode_op_window",

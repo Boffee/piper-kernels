@@ -35,8 +35,7 @@ def _triton_piper_attention(
     eff_left, eff_right = decode_op_window(window_left, window_right)
     if not dispatch.supports_target(AcceleratorTarget.from_device(query.device)):
         raise ValueError(
-            f"Piper Attention requires a supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU, "
-            f"got {query.device}"
+            f"Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
         )
     output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     lse = (
@@ -202,15 +201,13 @@ def piper_attention(
         if is_standalone_fake:
             if query.device.type != "cuda":
                 raise ValueError(
-                    "Piper Attention requires a supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU, "
-                    f"got {query.device}"
+                    f"Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
                 )
         else:
             target = AcceleratorTarget.from_device(query.device)
             if not dispatch.supports_target(target):
                 raise ValueError(
-                    "Piper Attention requires a supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU, "
-                    f"got {query.device}"
+                    f"Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
                 )
     output, lse = _triton_piper_attention(
         query,

@@ -71,7 +71,6 @@ def test_nvidia_production_schedule_parity(
     assert plan.accel_backend == "cuda"
     assert plan.qk_granularity == "per_thread"
     assert plan.supports_quantized_query is (arch in ("sm89", "sm120", "sm121"))
-    assert plan.lse_merge_num_warps == 4
     assert plan.execution_plan is not None
     ep = plan.execution_plan
     is_sm12x = arch in ("sm120", "sm121")
@@ -115,7 +114,6 @@ def test_amd_production_schedule_parity(
     assert plan.block_m == 64
     assert plan.qk_granularity == "per_warp"
     assert plan.supports_quantized_query is True
-    assert plan.lse_merge_num_warps == 4
     assert plan.execution_plan is None
     assert plan.output_ctas_per_sm == 0
     assert plan.peel_boundary is (head_dim == 128 and window_mode != "windowed")
@@ -168,10 +166,6 @@ def test_nvidia_validate_tuning_rejects_invalid_tables() -> None:
     with pytest.raises(ValueError, match="No matching NVIDIA"):
         nv_tuning.validate_tuning(only_d64_tbl, arch="sm120")
 
-    bad_lse_tbl = replace(sm120, lse_merge=replace(sm120.lse_merge, num_warps=3))
-    with pytest.raises(ValueError, match=r"lse_merge\.num_warps"):
-        nv_tuning.validate_tuning(bad_lse_tbl, arch="sm120")
-
 
 def test_amd_validate_tuning_rejects_invalid_tables() -> None:
     """Verify AMD tuning validator catches illegal windowed peel_boundary and missing rules."""
@@ -206,19 +200,41 @@ def test_amd_validate_tuning_rejects_invalid_tables() -> None:
     with pytest.raises(ValueError, match="No matching AMD"):
         amd_tuning.validate_tuning(only_d64_tbl, arch="gfx1201")
 
-    bad_lse_tbl = replace(gfx1201, lse_merge=replace(gfx1201.lse_merge, num_warps=16))
-    with pytest.raises(ValueError, match=r"lse_merge\.num_warps"):
-        amd_tuning.validate_tuning(bad_lse_tbl, arch="gfx1201")
-
 
 def test_pinned_backend_overrides_are_respected() -> None:
     """Verify make_backend(arch) pins a custom tuning table without device probes."""
     sm120 = nv_tuning.ARCH_TUNINGS["sm120"]
-    custom_nv = replace(sm120, lse_merge=replace(sm120.lse_merge, num_warps=8))
+    custom_nv = replace(
+        sm120,
+        attention=replace(sm120.attention, output_ctas_per_sm=4),
+    )
     nv_be = nv_backend.make_backend(custom_nv)
-    assert nv_be.plan_lse_merge_num_warps(AcceleratorTarget("cuda", "sm120")) == 8
+    nv_plan = nv_be.plan_attention(
+        AcceleratorTarget("cuda", "sm120"),
+        PiperAttentionInputs(head_dim=64, window_mode="none"),
+    )
+    assert nv_plan.output_ctas_per_sm == 4
 
     gfx1201 = amd_tuning.ARCH_TUNINGS["gfx1201"]
-    custom_amd = replace(gfx1201, lse_merge=replace(gfx1201.lse_merge, num_warps=2))
+    custom_amd = replace(
+        gfx1201,
+        attention=amd_tuning.AmdAttentionTuning(
+            rules=(
+                amd_tuning.AmdAttentionRule(
+                    head_dim=64,
+                    cfg=amd_tuning.AmdAttentionConfig(peel_boundary=False, wgp_mode=False),
+                ),
+                amd_tuning.AmdAttentionRule(
+                    head_dim=128,
+                    cfg=amd_tuning.AmdAttentionConfig(peel_boundary=False, wgp_mode=False),
+                ),
+            )
+        ),
+    )
     amd_be = amd_backend.make_backend(custom_amd)
-    assert amd_be.plan_lse_merge_num_warps(AcceleratorTarget("hip", "gfx1201")) == 2
+    amd_plan = amd_be.plan_attention(
+        AcceleratorTarget("hip", "gfx1201"),
+        PiperAttentionInputs(head_dim=128, window_mode="causal"),
+    )
+    assert amd_plan.peel_boundary is False
+    assert amd_plan.wgp_mode is False

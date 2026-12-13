@@ -18,9 +18,9 @@ from ..contracts import (
 )
 from .launch import (
     AmdAttentionLaunch,
+    launch_attention_into,
     launch_prepare_key_k1024,
     launch_prepare_value_k1024,
-    launch_quantized_into,
     run_attention,
 )
 from .tuning import AmdArchTuning, match_attention_rule, resolve_arch_tuning
@@ -71,22 +71,12 @@ class AmdBackend:
             block_m=64,
             qk_granularity="per_warp",
             supports_quantized_query=True,
-            lse_merge_num_warps=arch.lse_merge.num_warps,
             execution_plan=None,
             output_ctas_per_sm=0,
             run_attention=partial(run_attention, launch=launch),
             peel_boundary=launch.peel_boundary,
             wgp_mode=launch.wgp_mode,
         )
-
-    def plan_lse_merge_num_warps(self, target: AcceleratorTarget) -> int:
-        """Return the tuned LSE merge warp count for ``target``."""
-        return self._arch_for(target).lse_merge.num_warps
-
-    def supports_quantized_query(self, target: AcceleratorTarget) -> bool:
-        """Return whether ``target`` supports native quantized-query dense Piper on RDNA4."""
-        arch = self._arch if self._arch is not None else resolve_arch_tuning(target)
-        return arch is not None
 
     def prepare_quantized_context(
         self,
@@ -120,7 +110,7 @@ class AmdBackend:
         sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Launch pre-quantized AMD dense Piper into caller-owned BHSD output storage."""
-        return launch_quantized_into(context, query, output, sinks=sinks)
+        return launch_attention_into(context, query, output, sinks=sinks)
 
     def launch_prepare_key_k1024(self, operands: KeyPrepOperands) -> None:
         """Launch RDNA4 Gluon K1024 key centering and quantization."""

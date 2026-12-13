@@ -13,7 +13,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._nvidia import launch as nv_launch
 from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
 from piper_kernels.attention._piper._nvidia.kernels import dense_piper_attention_nvidia_kernel
-from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES, LseMergeConfig
+from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES
 from piper_kernels.attention._piper.contracts import (
     WINDOW_MODES,
     PiperAttentionExecutionPlan,
@@ -32,12 +32,8 @@ from ..engine import (
     triton_spills,
 )
 from ._harness import (
-    LSE_MERGE_SHAPES,
-    LSE_MERGE_SPACE,
     AttentionFixture,
     attention_workloads,
-    build_lse_merge_harness,
-    build_lse_merge_patch,
     make_attention_checker,
     make_attention_fixture,
 )
@@ -238,21 +234,12 @@ def _prepare_nvidia_attention(
     )
 
 
-def _prepare_nvidia_lse_merge(
-    dev: torch.device,
-    target: AcceleratorTarget,
-) -> StageHarness[str, LseMergeConfig]:
-    if nv_tuning.resolve_arch_tuning(target) is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-    return build_lse_merge_harness(dev, include_amd_sgpr=False)
-
-
 ATTENTION = register_stage(
     StageDefinition[NvidiaAttentionShape, nv_tuning.NvidiaAttentionConfig](
         stage_id="piper_attention.attention",
         backends=("cuda",),
         description=(
-            "Tune NVIDIA SM8x/SM12x dense Piper Attention (block_m, max_registers, "
+            "Tune NVIDIA dense Piper Attention (block_m, max_registers, "
             "fuse_query_quantization) rules across head_dim 64/128, all window modes, "
             "and floating/pre-quantized queries with PTX spill verification."
         ),
@@ -279,29 +266,8 @@ ATTENTION = register_stage(
     )
 )
 
-LSE_MERGE = register_stage(
-    StageDefinition[str, LseMergeConfig](
-        stage_id="piper_attention.lse_merge",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA multi-wave LSE merge kernel warp count across contiguous, "
-            "strided, and sink-enabled merge workloads with PTX spill verification."
-        ),
-        tuning=nv_tuning,
-        patch_field="lse_merge",
-        shapes=LSE_MERGE_SHAPES,
-        space=LSE_MERGE_SPACE,
-        prod_cfg=lambda arch, _s: arch.lse_merge,
-        build_patch=build_lse_merge_patch,
-        candidate_patch=lambda _s, c: {"num_warps": c.num_warps},
-        prepare=_prepare_nvidia_lse_merge,
-        coarse_anchor_only=False,
-    )
-)
-
 __all__ = [
     "ATTENTION",
-    "LSE_MERGE",
     "NVIDIA_ATTENTION_SHAPES",
     "NVIDIA_ATTENTION_SPACE",
     "NvidiaAttentionShape",

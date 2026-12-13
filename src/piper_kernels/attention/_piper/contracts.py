@@ -16,7 +16,7 @@ type QKGranularity = Literal["per_thread", "per_warp"]
 
 WINDOW_MODES: tuple[WindowMode, ...] = ("none", "causal", "windowed")
 BLOCK_M_VALUES: tuple[int, ...] = (64, 128)
-SHARED_STAGES: frozenset[str] = frozenset({"attention", "lse_merge"})
+SHARED_STAGES: frozenset[str] = frozenset({"attention"})
 
 
 def resolve_window_mode(is_causal: bool, window_mode: WindowMode | None) -> WindowMode:
@@ -162,7 +162,6 @@ class PiperAttentionPlan:
     block_m: int
     qk_granularity: QKGranularity
     supports_quantized_query: bool
-    lse_merge_num_warps: int
     execution_plan: PiperAttentionExecutionPlan | None
     output_ctas_per_sm: int
     run_attention: Callable[
@@ -181,10 +180,6 @@ class PiperAttentionBackend(Protocol):
         inputs: PiperAttentionInputs,
     ) -> PiperAttentionPlan: ...
 
-    def plan_lse_merge_num_warps(self, target: AcceleratorTarget) -> int: ...
-
-    def supports_quantized_query(self, target: AcceleratorTarget) -> bool: ...
-
     def prepare_quantized_context(
         self,
         target: AcceleratorTarget,
@@ -200,6 +195,10 @@ class PiperAttentionBackend(Protocol):
         sinks: torch.Tensor | None = None,
     ) -> torch.Tensor: ...
 
+
+class KeyValuePrepBackend(PiperAttentionBackend, Protocol):
+    """Vendor backend extending ``PiperAttentionBackend`` with Gluon K1024/V1024 prep."""
+
     def launch_prepare_key_k1024(self, operands: KeyPrepOperands) -> None: ...
 
     def launch_prepare_value_k1024(self, operands: ValuePrepOperands) -> None: ...
@@ -210,6 +209,7 @@ __all__ = [
     "SHARED_STAGES",
     "WINDOW_MODES",
     "KeyPrepOperands",
+    "KeyValuePrepBackend",
     "PiperAttentionBackend",
     "PiperAttentionExecutionPlan",
     "PiperAttentionInputs",

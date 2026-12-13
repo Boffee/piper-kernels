@@ -14,9 +14,11 @@ from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.runtime import device_context
+from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import count_key_scales
 
 from .contracts import KeyPrepOperands, ValuePrepOperands
 from .kernels import (
+    BLOCK_N,
     CENTER_CHUNK,
     MAX_MERGE_WAVES,
     MERGE_STRIDE_FIELDS,
@@ -123,6 +125,117 @@ def launch_quantize_value_k1024(operands: ValuePrepOperands) -> None:
             head_dim=head_dim,
             num_warps=4,
         )
+
+
+def prepare_chunk_centered_key(
+    key: torch.Tensor,
+    *,
+    grouped: bool,
+    storage_key_length: int,
+    scale_storage_length: int | None = None,
+    out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    key_launcher: Callable[[KeyPrepOperands], None] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Allocate K1024-centered key buffers, pack strides, and launch preparation once."""
+    batch, heads, key_length, head_dim = key.shape
+    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
+    granularity = "per_warp" if grouped else "per_thread"
+    key_shape = (batch, heads, storage_key_length, head_dim)
+    scale_length = key_length if scale_storage_length is None else scale_storage_length
+    scale_count = (
+        count_key_scales(scale_length, granularity)
+        if not grouped
+        else int(triton.cdiv(scale_length, BLOCK_N))
+    )
+    if out is None:
+        key_int8 = torch.empty(key_shape, device=key.device, dtype=torch.int8)
+        key_scale = torch.empty((batch, heads, scale_count), device=key.device, dtype=torch.float32)
+        key_center = torch.empty(
+            (batch, heads, chunk_count, head_dim), device=key.device, dtype=torch.float32
+        )
+    else:
+        key_int8, key_scale, key_center = out
+    if batch == 0 or heads == 0 or chunk_count == 0:
+        return key_int8, key_scale, key_center
+
+    key_strides = (
+        0 if batch <= 1 else key.stride(0),
+        0 if heads <= 1 else key.stride(1),
+        key.stride(2),
+        0 if batch <= 1 else key_int8.stride(0),
+        0 if heads <= 1 else key_int8.stride(1),
+        key_int8.stride(2),
+        0 if batch <= 1 else key_scale.stride(0),
+        0 if heads <= 1 else key_scale.stride(1),
+        0 if batch <= 1 else key_center.stride(0),
+        0 if heads <= 1 else key_center.stride(1),
+    )
+    operands = KeyPrepOperands(
+        key=key,
+        key_int8=key_int8,
+        key_scale=key_scale,
+        key_center=key_center,
+        storage_key_length=storage_key_length,
+        key_strides=key_strides,
+    )
+    if key_launcher is not None:
+        key_launcher(operands)
+    else:
+        launch_quantize_key_k1024(operands, grouped=grouped)
+    return key_int8, key_scale, key_center
+
+
+def prepare_chunk_centered_value(
+    value: torch.Tensor,
+    *,
+    storage_key_length: int,
+    scale_storage_length: int | None = None,
+    pack_wmma: bool = False,
+    value_launcher: Callable[[ValuePrepOperands], None] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Allocate V1024-centered value buffers, pack strides, and launch preparation once."""
+    batch, heads, key_length, head_dim = value.shape
+    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
+    meta_length = key_length if scale_storage_length is None else scale_storage_length
+    value_shape = (
+        (batch, heads, storage_key_length // BLOCK_N, head_dim, BLOCK_N)
+        if pack_wmma
+        else (batch, heads, head_dim, storage_key_length)
+    )
+    value_int8 = torch.empty(value_shape, device=value.device, dtype=torch.int8)
+    value_scale_multiplier = torch.empty(
+        (batch, heads, meta_length), device=value.device, dtype=torch.float32
+    )
+    value_mean = torch.empty(
+        (batch, heads, chunk_count, head_dim), device=value.device, dtype=torch.float32
+    )
+    if batch == 0 or heads == 0 or chunk_count == 0:
+        return value_int8, value_scale_multiplier, value_mean
+
+    value_strides = (
+        0 if batch <= 1 else value.stride(0),
+        0 if heads <= 1 else value.stride(1),
+        value.stride(2),
+        0 if batch <= 1 else value_int8.stride(0),
+        0 if heads <= 1 else value_int8.stride(1),
+        0 if batch <= 1 else value_scale_multiplier.stride(0),
+        0 if heads <= 1 else value_scale_multiplier.stride(1),
+        0 if batch <= 1 else value_mean.stride(0),
+        0 if heads <= 1 else value_mean.stride(1),
+    )
+    operands = ValuePrepOperands(
+        value=value,
+        value_int8=value_int8,
+        value_scale_multiplier=value_scale_multiplier,
+        value_mean=value_mean,
+        meta_storage_length=meta_length,
+        value_strides=value_strides,
+    )
+    if value_launcher is not None:
+        value_launcher(operands)
+    else:
+        launch_quantize_value_k1024(operands)
+    return value_int8, value_scale_multiplier, value_mean
 
 
 def launch_merge_attention_lse_chunk(
@@ -343,5 +456,7 @@ __all__ = [
     "launch_quantize_key_k1024",
     "launch_quantize_value_k1024",
     "launch_triton_lse_merge",
+    "prepare_chunk_centered_key",
+    "prepare_chunk_centered_value",
     "validate_compile_args",
 ]

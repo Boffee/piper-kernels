@@ -29,14 +29,8 @@ def test_piper_attention_stage_discovery_describe_and_coverage() -> None:
         ["piper_attention"], target=AcceleratorTarget("hip", "gfx1201")
     )
 
-    assert [s.stage_id for s in cuda_stages] == [
-        "piper_attention.attention",
-        "piper_attention.lse_merge",
-    ]
-    assert [s.stage_id for s in hip_stages] == [
-        "piper_attention.attention",
-        "piper_attention.lse_merge",
-    ]
+    assert [s.stage_id for s in cuda_stages] == ["piper_attention.attention"]
+    assert [s.stage_id for s in hip_stages] == ["piper_attention.attention"]
 
     for stage in (*cuda_stages, *hip_stages):
         assert stage.is_writable
@@ -48,9 +42,7 @@ def test_piper_attention_stage_discovery_describe_and_coverage() -> None:
     for stage, tgt, token, cov in (
         (cuda_stages[0], sm120, "NvidiaAttentionConfig", "12/12"),
         (cuda_stages[0], sm80, "NvidiaAttentionConfig", "12/12"),
-        (cuda_stages[1], sm120, "LseMergeConfig", "1/1"),
         (hip_stages[0], gfx1201, "AmdAttentionConfig", "6/6"),
-        (hip_stages[1], gfx1201, "LseMergeConfig", "1/1"),
     ):
         desc = engine.describe_stage_space(stage, tgt)
         assert token in desc
@@ -59,9 +51,7 @@ def test_piper_attention_stage_discovery_describe_and_coverage() -> None:
     cov = [row for row in engine.stage_coverage_summary() if "attention/_piper/" in row[0]]
     assert cov == [
         ("attention/_piper/_amd", "attention", "writable"),
-        ("attention/_piper/_amd", "lse_merge", "writable"),
         ("attention/_piper/_nvidia", "attention", "writable"),
-        ("attention/_piper/_nvidia", "lse_merge", "writable"),
     ]
 
 
@@ -70,6 +60,8 @@ def test_piper_attention_lossless_rule_roundtrip_and_json_write(tmp_path: Path) 
     # NVIDIA production round-trip & in-place write.
     nv_dest = tmp_path / "nv_tuning.json"
     shutil.copy(nv_stages.nv_tuning.TUNING_DATA_PATH, nv_dest)
+    last_nv_rules: tuple[nv_stages.nv_tuning.NvidiaAttentionRule, ...] = ()
+    last_nv_report: engine.StageReport[Any, Any] | None = None
     for arch_name in ("sm80", "sm86", "sm89", "sm120", "sm121"):
         target = AcceleratorTarget("cuda", arch_name)
         arch = nv_stages.nv_tuning.ARCH_TUNINGS[arch_name]
@@ -90,9 +82,10 @@ def test_piper_attention_lossless_rule_roundtrip_and_json_write(tmp_path: Path) 
             )
             for shape in nv_stages.NVIDIA_ATTENTION_SHAPES
         )
-        rules = nv_stages.build_nvidia_attention_rules(
-            engine.StageReport("piper_attention.attention", results, 0.0, 0.0, 0.0)
-        )
+        nv_report = engine.StageReport("piper_attention.attention", results, 0.0, 0.0, 0.0)
+        rules = nv_stages.build_nvidia_attention_rules(nv_report)
+        last_nv_report = nv_report
+        last_nv_rules = rules
         engine.validate_stage_rules(nv_stages.ATTENTION, target, rules)
         rebuilt = nv_stages.nv_tuning.NvidiaAttentionTuning(
             rules=rules,
@@ -110,19 +103,24 @@ def test_piper_attention_lossless_rule_roundtrip_and_json_write(tmp_path: Path) 
                 == res.winner
             )
 
-    _, changed = engine.write_stage_patch(
-        nv_stages.LSE_MERGE,
+    assert last_nv_report is not None
+    nv_patch = engine.build_stage_patch(nv_stages.ATTENTION, last_nv_report)
+    engine.write_stage_patch(
+        nv_stages.ATTENTION,
         AcceleratorTarget("cuda", "sm120"),
-        {"num_warps": 8},
+        nv_patch,
         provenance={"source": "test"},
         dest_override=nv_dest,
     )
-    assert changed
-    assert json.loads(nv_dest.read_text(encoding="utf-8"))["sm120"]["lse_merge"]["num_warps"] == 8
+    assert len(json.loads(nv_dest.read_text(encoding="utf-8"))["sm120"]["attention"]["rules"]) == (
+        len(last_nv_rules)
+    )
 
     # AMD production round-trip & in-place write.
     amd_dest = tmp_path / "amd_tuning.json"
     shutil.copy(amd_stages.amd_tuning.TUNING_DATA_PATH, amd_dest)
+    last_amd_rules: tuple[amd_stages.amd_tuning.AmdAttentionRule, ...] = ()
+    last_amd_report: engine.StageReport[Any, Any] | None = None
     for arch_name in ("gfx1200", "gfx1201"):
         target = AcceleratorTarget("hip", arch_name)
         arch = amd_stages.amd_tuning.ARCH_TUNINGS[arch_name]
@@ -142,9 +140,10 @@ def test_piper_attention_lossless_rule_roundtrip_and_json_write(tmp_path: Path) 
             )
             for shape in amd_stages.AMD_ATTENTION_SHAPES
         )
-        rules = amd_stages.build_amd_attention_rules(
-            engine.StageReport("piper_attention.attention", results, 0.0, 0.0, 0.0)
-        )
+        amd_report = engine.StageReport("piper_attention.attention", results, 0.0, 0.0, 0.0)
+        rules = amd_stages.build_amd_attention_rules(amd_report)
+        last_amd_report = amd_report
+        last_amd_rules = rules
         engine.validate_stage_rules(amd_stages.ATTENTION, target, rules)
         rebuilt = amd_stages.amd_tuning.AmdAttentionTuning(rules=rules)
         for res in results:
@@ -157,17 +156,18 @@ def test_piper_attention_lossless_rule_roundtrip_and_json_write(tmp_path: Path) 
                 == res.winner
             )
 
-    _, amd_changed = engine.write_stage_patch(
-        amd_stages.LSE_MERGE,
+    assert last_amd_report is not None
+    amd_patch = engine.build_stage_patch(amd_stages.ATTENTION, last_amd_report)
+    engine.write_stage_patch(
+        amd_stages.ATTENTION,
         AcceleratorTarget("hip", "gfx1201"),
-        {"num_warps": 2},
+        amd_patch,
         provenance={"source": "test"},
         dest_override=amd_dest,
     )
-    assert amd_changed
-    assert (
-        json.loads(amd_dest.read_text(encoding="utf-8"))["gfx1201"]["lse_merge"]["num_warps"] == 2
-    )
+    assert len(
+        json.loads(amd_dest.read_text(encoding="utf-8"))["gfx1201"]["attention"]["rules"]
+    ) == len(last_amd_rules)
 
 
 def test_piper_attention_spill_probes_wire_exact_kernels_and_flags(
@@ -220,7 +220,6 @@ def test_piper_attention_spill_probes_wire_exact_kernels_and_flags(
             launched_args.append((ctx.execution_plan, kw.get("lse") is not None)) or out
         ),
     )
-    # Replace dataclass replace on SimpleNamespace via a tiny helper for the mock.
     monkeypatch.setattr(
         nv_stages,
         "replace",
@@ -263,32 +262,11 @@ def test_piper_attention_spill_probes_wire_exact_kernels_and_flags(
     assert len(launched_args) == 2
     assert {has_lse for _, has_lse in launched_args} == {False, True}
 
-    # 3. Shared LSE merge spill probes (NVIDIA + AMD)
-    launched_args.clear()
-    monkeypatch.setattr(piper_harness, "triton_spills", _fake_triton_spills)
-    monkeypatch.setattr(
-        piper_harness,
-        "launch_merge_attention_lse_chunk",
-        lambda *_a, **kw: launched_args.append(kw["num_warps"]),
-    )
-    h_nv_lse = nv_stages.LSE_MERGE.prepare(torch.device("cpu"), AcceleratorTarget("cuda", "sm120"))
-    assert h_nv_lse.spills is not None
-    lse_cfg = nv_stages.LseMergeConfig(num_warps=4)
-    assert h_nv_lse.spills("lse_merge", lse_cfg) == 0
-    assert probed[-1] == ("merge_two_attention_waves_kernel", False, 4)
-
-    h_amd_lse = amd_stages.LSE_MERGE.prepare(
-        torch.device("cpu"), AcceleratorTarget("hip", "gfx1201")
-    )
-    assert h_amd_lse.spills is not None
-    assert h_amd_lse.spills("lse_merge", lse_cfg) == 0
-    assert probed[-1] == ("merge_two_attention_waves_kernel", True, 4)
-
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not rdna4_available(), reason="requires live RDNA4 ROCm GPU")
 def test_live_rdna4_autotune_smoke_spills_and_reference_parity() -> None:
-    """Verify live AMD autotune attention & lse_merge harnesses pass spills and parity on RDNA4."""
+    """Verify live AMD autotune attention harness passes spills and parity on RDNA4."""
     dev = torch.device("cuda")
     target = AcceleratorTarget.from_device(dev)
 
@@ -304,14 +282,3 @@ def test_live_rdna4_autotune_smoke_spills_and_reference_parity() -> None:
     prod_out = runners[0](prod_cfg).clone()
     alt_out = runners[0](alt_cfg).clone()
     assert h_attn.check(prod_out, alt_out)
-
-    h_lse = amd_stages.LSE_MERGE.prepare(dev, target)
-    assert h_lse.spills is not None
-    assert h_lse.check is not None
-    lse_cfg = amd_stages.LseMergeConfig(num_warps=4)
-    assert h_lse.spills("lse_merge", lse_cfg) == 0
-    lse_runners = h_lse.runners("lse_merge")
-    assert isinstance(lse_runners, list)
-    lse_prod = lse_runners[0](lse_cfg).clone()
-    lse_alt = lse_runners[0](amd_stages.LseMergeConfig(num_warps=2)).clone()
-    assert h_lse.check(lse_prod, lse_alt)

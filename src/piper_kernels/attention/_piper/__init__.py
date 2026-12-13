@@ -4,7 +4,7 @@ Module map:
 - ``ops.py``: Public ``piper_attention`` / ``merge_attention_lse`` entry points and custom_op.
 - ``validation.py``: Pure-Python shape, layout, window, sink, and LSE-wave validation.
 - ``contracts.py``: Triton-free operand bundles, 1-shot plan dataclasses, and backend protocol.
-- ``_tuning.py``: Shared Triton-free ``LseMergeConfig`` and rule validation helpers.
+- ``_tuning.py``: Shared Triton-free rule validation helpers.
 - ``_launch.py``: Shared Triton host launchers and offline ``ASTSource`` compile helpers.
 - ``dispatch.py``: Host orchestration, K1024/V1024 prep routing, and lazy vendor backend doors.
 - ``kernels/``: Pure shared Triton JIT kernels (K1024/V1024 quantization and LSE merge).

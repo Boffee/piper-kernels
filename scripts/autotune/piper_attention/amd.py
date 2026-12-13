@@ -11,7 +11,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._amd import launch as amd_launch
 from piper_kernels.attention._piper._amd import tuning as amd_tuning
 from piper_kernels.attention._piper._amd.kernels import dense_piper_attention_amd_kernel
-from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES, LseMergeConfig
+from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES
 from piper_kernels.attention._piper.contracts import (
     WINDOW_MODES,
     PreparedContextOperands,
@@ -28,12 +28,8 @@ from ..engine import (
     triton_spills,
 )
 from ._harness import (
-    LSE_MERGE_SHAPES,
-    LSE_MERGE_SPACE,
     AttentionFixture,
     attention_workloads,
-    build_lse_merge_harness,
-    build_lse_merge_patch,
     make_attention_checker,
     make_attention_fixture,
 )
@@ -177,15 +173,6 @@ def _prepare_amd_attention(
     )
 
 
-def _prepare_amd_lse_merge(
-    dev: torch.device,
-    target: AcceleratorTarget,
-) -> StageHarness[str, LseMergeConfig]:
-    if amd_tuning.resolve_arch_tuning(target) is None:
-        raise ValueError(f"Unsupported AMD target {target}")
-    return build_lse_merge_harness(dev, include_amd_sgpr=True)
-
-
 ATTENTION = register_stage(
     StageDefinition[AmdAttentionShape, amd_tuning.AmdAttentionConfig](
         stage_id="piper_attention.attention",
@@ -215,31 +202,10 @@ ATTENTION = register_stage(
     )
 )
 
-LSE_MERGE = register_stage(
-    StageDefinition[str, LseMergeConfig](
-        stage_id="piper_attention.lse_merge",
-        backends=("hip",),
-        description=(
-            "Tune AMD RDNA4 multi-wave LSE merge kernel warp count across contiguous, "
-            "strided, and sink-enabled merge workloads with AMDGPU VGPR+SGPR spill verification."
-        ),
-        tuning=amd_tuning,
-        patch_field="lse_merge",
-        shapes=LSE_MERGE_SHAPES,
-        space=LSE_MERGE_SPACE,
-        prod_cfg=lambda arch, _s: arch.lse_merge,
-        build_patch=build_lse_merge_patch,
-        candidate_patch=lambda _s, c: {"num_warps": c.num_warps},
-        prepare=_prepare_amd_lse_merge,
-        coarse_anchor_only=False,
-    )
-)
-
 __all__ = [
     "AMD_ATTENTION_SHAPES",
     "AMD_ATTENTION_SPACE",
     "ATTENTION",
-    "LSE_MERGE",
     "AmdAttentionShape",
     "build_amd_attention_rules",
 ]

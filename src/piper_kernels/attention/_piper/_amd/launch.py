@@ -15,7 +15,12 @@ from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels.piper._amd import quantization as amd_quantization
 
-from .._launch import build_kernel_source, validate_compile_args
+from .._launch import (
+    build_kernel_source,
+    prepare_chunk_centered_key,
+    prepare_chunk_centered_value,
+    validate_compile_args,
+)
 from ..contracts import (
     KeyPrepOperands,
     PiperAttentionOperands,
@@ -24,7 +29,7 @@ from ..contracts import (
     PreparedQueryOperands,
     ValuePrepOperands,
 )
-from ..kernels import BLOCK_N, CENTER_CHUNK
+from ..kernels import BLOCK_N
 from ..validation import (
     normalize_window_bounds,
     resolve_attention_outputs,
@@ -113,91 +118,19 @@ def launch_prepare_value_k1024(operands: ValuePrepOperands) -> None:
         )
 
 
-def _prepare_key_k1024(
-    key: torch.Tensor,
-    *,
-    storage_key_length: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    batch, heads, key_length, head_dim = key.shape
-    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
-    scale_count = int(triton.cdiv(key_length, BLOCK_N))
-    key_int8 = torch.empty(
-        (batch, heads, storage_key_length, head_dim), device=key.device, dtype=torch.int8
-    )
-    key_scale = torch.empty((batch, heads, scale_count), device=key.device, dtype=torch.float32)
-    key_center = torch.empty(
-        (batch, heads, chunk_count, head_dim), device=key.device, dtype=torch.float32
-    )
-    if batch == 0 or heads == 0 or chunk_count == 0:
-        return key_int8, key_scale, key_center
-    key_strides = (
-        0 if batch <= 1 else key.stride(0),
-        0 if heads <= 1 else key.stride(1),
-        key.stride(2),
-        0 if batch <= 1 else key_int8.stride(0),
-        0 if heads <= 1 else key_int8.stride(1),
-        key_int8.stride(2),
-        0 if batch <= 1 else key_scale.stride(0),
-        0 if heads <= 1 else key_scale.stride(1),
-        0 if batch <= 1 else key_center.stride(0),
-        0 if heads <= 1 else key_center.stride(1),
-    )
-    launch_prepare_key_k1024(
-        KeyPrepOperands(
-            key=key,
-            key_int8=key_int8,
-            key_scale=key_scale,
-            key_center=key_center,
-            storage_key_length=storage_key_length,
-            key_strides=key_strides,
-        )
-    )
-    return key_int8, key_scale, key_center
-
-
 def prepare_value(
     value: torch.Tensor,
     *,
     storage_length: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Center V per 1024-token chunk, quantize per token, and pack RDNA4 WMMA tiles."""
-    batch, heads, key_length, head_dim = value.shape
-    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
-    value_int8 = torch.empty(
-        (batch, heads, storage_length // BLOCK_N, head_dim, BLOCK_N),
-        device=value.device,
-        dtype=torch.int8,
+    return prepare_chunk_centered_value(
+        value,
+        storage_key_length=storage_length,
+        scale_storage_length=storage_length,
+        pack_wmma=True,
+        value_launcher=launch_prepare_value_k1024,
     )
-    value_scale_multiplier = torch.empty(
-        (batch, heads, storage_length), device=value.device, dtype=torch.float32
-    )
-    value_mean = torch.empty(
-        (batch, heads, chunk_count, head_dim), device=value.device, dtype=torch.float32
-    )
-    if batch == 0 or heads == 0 or chunk_count == 0:
-        return value_int8, value_scale_multiplier, value_mean
-    value_strides = (
-        0 if batch <= 1 else value.stride(0),
-        0 if heads <= 1 else value.stride(1),
-        value.stride(2),
-        0 if batch <= 1 else value_int8.stride(0),
-        0 if heads <= 1 else value_int8.stride(1),
-        0 if batch <= 1 else value_scale_multiplier.stride(0),
-        0 if heads <= 1 else value_scale_multiplier.stride(1),
-        0 if batch <= 1 else value_mean.stride(0),
-        0 if heads <= 1 else value_mean.stride(1),
-    )
-    launch_prepare_value_k1024(
-        ValuePrepOperands(
-            value=value,
-            value_int8=value_int8,
-            value_scale_multiplier=value_scale_multiplier,
-            value_mean=value_mean,
-            meta_storage_length=storage_length,
-            value_strides=value_strides,
-        )
-    )
-    return value_int8, value_scale_multiplier, value_mean
 
 
 def prepare_context(
@@ -213,9 +146,11 @@ def prepare_context(
     eff_left, eff_right, _ = normalize_window_bounds(is_causal, window_left, window_right)
     key_storage = int(triton.cdiv(key.shape[2], BLOCK_N)) * BLOCK_N
     with device_context(key.device):
-        key_int8, key_scale, key_center = _prepare_key_k1024(
+        key_int8, key_scale, key_center = prepare_chunk_centered_key(
             key,
+            grouped=True,
             storage_key_length=key_storage,
+            key_launcher=launch_prepare_key_k1024,
         )
         packed_value, multiplier, value_mean = prepare_value(
             value,
@@ -409,17 +344,6 @@ def launch_attention(
     )
 
 
-def launch_quantized_into(
-    context: PreparedContextOperands,
-    query: PreparedQueryOperands,
-    output: torch.Tensor,
-    *,
-    sinks: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Launch pre-quantized AMD dense Piper into caller-owned BHSD output storage."""
-    return launch_attention_into(context, query, output, sinks=sinks)
-
-
 def run_attention(
     operands: PiperAttentionOperands,
     *,
@@ -519,7 +443,6 @@ __all__ = [
     "launch_attention_into",
     "launch_prepare_key_k1024",
     "launch_prepare_value_k1024",
-    "launch_quantized_into",
     "prepare_attention",
     "prepare_context",
     "prepare_query",

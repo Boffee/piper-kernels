@@ -37,9 +37,6 @@
           }
         }
       ]
-    },
-    "lse_merge": {
-      "num_warps": 4
     }
   },
   "gfx1201": {

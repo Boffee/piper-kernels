@@ -27,6 +27,10 @@ from piper_kernels.attention._piper._amd import backend as _amd_backend
 from piper_kernels.attention._piper._amd import launch as _amd_launch
 from piper_kernels.attention._piper._nvidia import backend as _nvidia_backend
 from piper_kernels.attention._piper._nvidia import launch as _nvidia_launch
+from piper_kernels.attention._piper.contracts import (
+    PreparedContextOperands,
+    PreparedQueryOperands,
+)
 
 
 class _CustomOpRecorder(TorchDispatchMode):
@@ -165,7 +169,7 @@ def _fake_prepared_operands(*, block_m: int | None, query_length: int = 193, key
         plan = replace(_dispatch.default_execution_plan(probe, False), block_m=block_m)
     key_tiles = (key_length + 63) // 64
     query_scales = (query_length + 31) // 32
-    context = _validation.PreparedContext(
+    context = PreparedContextOperands(
         key=torch.empty((2, 2, key_length, 64), device="cuda:0", dtype=torch.int8),
         value=torch.empty((2, 2, 64, key_length), device="cuda:0", dtype=torch.int8),
         key_scale=torch.empty((2, 2, key_tiles * 16), device="cuda:0", dtype=torch.float32),
@@ -176,7 +180,7 @@ def _fake_prepared_operands(*, block_m: int | None, query_length: int = 193, key
         is_causal=False,
         execution_plan=plan,
     )
-    query = _validation.PreparedQuery(
+    query = PreparedQueryOperands(
         data=torch.empty((2, 6, query_length, 64), device="cuda:0", dtype=torch.int8),
         scale=torch.empty((2, 6, query_scales), device="cuda:0", dtype=torch.float32),
         shape=(2, 6, query_length, 64),

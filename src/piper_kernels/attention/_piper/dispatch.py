@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from functools import cache
 
 import torch
-import triton
 from torch._guards import detect_fake_mode
 
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
     QKQuantizationGranularity,
-    count_key_scales,
     resolve_qk_quantization,
 )
 
@@ -22,13 +19,17 @@ from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
 from ._launch import (
     compile_merge_attention_lse,
     launch_merge_attention_lse_chunk,
-    launch_quantize_key_k1024,
-    launch_quantize_value_k1024,
     launch_triton_lse_merge,
+)
+from ._launch import (
+    prepare_chunk_centered_key as _prepare_chunk_centered_key,
+)
+from ._launch import (
+    prepare_chunk_centered_value as _prepare_chunk_centered_value,
 )
 from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning
 from .contracts import (
-    KeyPrepOperands,
+    KeyValuePrepBackend,
     PiperAttentionBackend,
     PiperAttentionExecutionPlan,
     PiperAttentionInputs,
@@ -36,11 +37,11 @@ from .contracts import (
     PiperAttentionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
-    ValuePrepOperands,
     WindowMode,
     resolve_window_mode,
 )
-from .kernels import BLOCK_N, CENTER_CHUNK, REDUCE_NUM_WARPS
+from .kernels import REDUCE_NUM_WARPS
+from .reference import reference_merge_attention_lse
 from .validation import can_launch_merge_attention_lse, normalize_window_bounds
 
 
@@ -52,15 +53,10 @@ def _get_nvidia_backend() -> PiperAttentionBackend:
 
 
 @cache
-def _get_amd_backend() -> PiperAttentionBackend:
+def _get_amd_backend() -> KeyValuePrepBackend:
     from ._amd.backend import BACKEND  # noqa: PLC0415
 
     return BACKEND
-
-
-def supports_nvidia_target(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` is a supported NVIDIA dense Piper GPU."""
-    return _resolve_nvidia_tuning(target) is not None
 
 
 def supports_amd_target(target: AcceleratorTarget) -> bool:
@@ -83,7 +79,7 @@ def select_backend(target: AcceleratorTarget) -> PiperAttentionBackend | None:
 
 
 def supports_quantized_query(target: AcceleratorTarget) -> bool:
-    """Require native dense attention: NVIDIA SM89/SM12x per-thread or RDNA4 Q32/K64 groups."""
+    """Require native dense attention: NVIDIA per-thread or AMD gfx1200/gfx1201 Q32/K64 groups."""
     nv_arch = _resolve_nvidia_tuning(target)
     if nv_arch is not None:
         return nv_arch.attention.supports_quantized_query
@@ -95,7 +91,7 @@ def select_qk_quantization(target: AcceleratorTarget) -> QKQuantizationGranulari
 
     ``per_thread`` stores the scale of each row's per-thread group for every Q row
     and K key (used on NVIDIA); ``per_warp`` stores FP32 scales per Q32/K64 group
-    (used on AMD RDNA4).
+    (used on AMD gfx1200/gfx1201).
     """
     return "per_thread" if target.is_nvidia_cuda else "per_warp"
 
@@ -147,9 +143,7 @@ def plan_attention(
     """Resolve a 1-shot vendor execution plan for ``(target, inputs)``."""
     backend = select_backend(target)
     if backend is None:
-        raise ValueError(
-            f"Piper Attention requires a supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {target}"
-        )
+        raise ValueError(f"Piper Attention requires a supported CUDA or ROCm GPU, got {target}")
     return backend.plan_attention(target, inputs)
 
 
@@ -172,8 +166,7 @@ def run_piper_attention(  # noqa: PLR0913 - validated dense attention dispatch f
     backend = select_backend(target)
     if backend is None:
         raise ValueError(
-            "Piper Attention requires a supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU, "
-            f"got {query.device}"
+            f"Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
         )
     eff_left, eff_right, window_mode = normalize_window_bounds(is_causal, window_left, window_right)
     plan = backend.plan_attention(
@@ -213,52 +206,14 @@ def prepare_chunk_centered_key(
     """Quantize K1024-centered keys and return ``(key_int8, key_scale, key_center)``."""
     if use_amd_gluon and not grouped:
         raise ValueError("RDNA4 Gluon K1024 preparation requires grouped=True")
-    batch, heads, key_length, head_dim = key.shape
-    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
-    granularity = "per_warp" if grouped else "per_thread"
-    key_shape = (batch, heads, storage_key_length, head_dim)
-    scale_length = key_length if scale_storage_length is None else scale_storage_length
-    scale_count = (
-        count_key_scales(scale_length, granularity)
-        if not grouped
-        else int(triton.cdiv(scale_length, BLOCK_N))
-    )
-    if out is None:
-        key_int8 = torch.empty(key_shape, device=key.device, dtype=torch.int8)
-        key_scale = torch.empty((batch, heads, scale_count), device=key.device, dtype=torch.float32)
-        key_center = torch.empty(
-            (batch, heads, chunk_count, head_dim), device=key.device, dtype=torch.float32
-        )
-    else:
-        key_int8, key_scale, key_center = out
-    if batch == 0 or heads == 0 or chunk_count == 0:
-        return key_int8, key_scale, key_center
-
-    key_strides = (
-        0 if batch <= 1 else key.stride(0),
-        0 if heads <= 1 else key.stride(1),
-        key.stride(2),
-        0 if batch <= 1 else key_int8.stride(0),
-        0 if heads <= 1 else key_int8.stride(1),
-        key_int8.stride(2),
-        0 if batch <= 1 else key_scale.stride(0),
-        0 if heads <= 1 else key_scale.stride(1),
-        0 if batch <= 1 else key_center.stride(0),
-        0 if heads <= 1 else key_center.stride(1),
-    )
-    operands = KeyPrepOperands(
-        key=key,
-        key_int8=key_int8,
-        key_scale=key_scale,
-        key_center=key_center,
+    return _prepare_chunk_centered_key(
+        key,
+        grouped=grouped,
         storage_key_length=storage_key_length,
-        key_strides=key_strides,
+        scale_storage_length=scale_storage_length,
+        out=out,
+        key_launcher=_get_amd_backend().launch_prepare_key_k1024 if use_amd_gluon else None,
     )
-    if use_amd_gluon:
-        _get_amd_backend().launch_prepare_key_k1024(operands)
-        return key_int8, key_scale, key_center
-    launch_quantize_key_k1024(operands, grouped=grouped)
-    return key_int8, key_scale, key_center
 
 
 def prepare_chunk_centered_value(
@@ -269,48 +224,13 @@ def prepare_chunk_centered_value(
     pack_wmma: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize V1024-centered values in one pass without sequence-wide reductions."""
-    batch, heads, key_length, head_dim = value.shape
-    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
-    meta_length = key_length if scale_storage_length is None else scale_storage_length
-    value_shape = (
-        (batch, heads, storage_key_length // BLOCK_N, head_dim, BLOCK_N)
-        if pack_wmma
-        else (batch, heads, head_dim, storage_key_length)
+    return _prepare_chunk_centered_value(
+        value,
+        storage_key_length=storage_key_length,
+        scale_storage_length=scale_storage_length,
+        pack_wmma=pack_wmma,
+        value_launcher=_get_amd_backend().launch_prepare_value_k1024 if pack_wmma else None,
     )
-    value_int8 = torch.empty(value_shape, device=value.device, dtype=torch.int8)
-    value_scale_multiplier = torch.empty(
-        (batch, heads, meta_length), device=value.device, dtype=torch.float32
-    )
-    value_mean = torch.empty(
-        (batch, heads, chunk_count, head_dim), device=value.device, dtype=torch.float32
-    )
-    if batch == 0 or heads == 0 or chunk_count == 0:
-        return value_int8, value_scale_multiplier, value_mean
-
-    value_strides = (
-        0 if batch <= 1 else value.stride(0),
-        0 if heads <= 1 else value.stride(1),
-        value.stride(2),
-        0 if batch <= 1 else value_int8.stride(0),
-        0 if heads <= 1 else value_int8.stride(1),
-        0 if batch <= 1 else value_scale_multiplier.stride(0),
-        0 if heads <= 1 else value_scale_multiplier.stride(1),
-        0 if batch <= 1 else value_mean.stride(0),
-        0 if heads <= 1 else value_mean.stride(1),
-    )
-    operands = ValuePrepOperands(
-        value=value,
-        value_int8=value_int8,
-        value_scale_multiplier=value_scale_multiplier,
-        value_mean=value_mean,
-        meta_storage_length=meta_length,
-        value_strides=value_strides,
-    )
-    if pack_wmma:
-        _get_amd_backend().launch_prepare_value_k1024(operands)
-        return value_int8, value_scale_multiplier, value_mean
-    launch_quantize_value_k1024(operands)
-    return value_int8, value_scale_multiplier, value_mean
 
 
 def _require_granularity(
@@ -380,17 +300,6 @@ def launch_quantized_attention_into(
     return _get_amd_backend().launch_quantized_into(context, prepared, output, sinks=sinks)
 
 
-def _resolve_lse_merge_num_warps(device: torch.device) -> int:
-    target = AcceleratorTarget.from_device(device)
-    nv_arch = _resolve_nvidia_tuning(target)
-    if nv_arch is not None:
-        return nv_arch.lse_merge.num_warps
-    amd_arch = _resolve_amd_tuning(target)
-    if amd_arch is not None:
-        return amd_arch.lse_merge.num_warps
-    return REDUCE_NUM_WARPS
-
-
 def run_merge_attention_lse(
     outputs: Sequence[torch.Tensor],
     lses: Sequence[torch.Tensor],
@@ -430,7 +339,6 @@ def run_merge_attention_lse(
         if ref_shape[-1] > 0 and can_launch_merge_attention_lse(
             outputs, lses, sinks=sinks_expanded
         ):
-            num_warps = _resolve_lse_merge_num_warps(ref_device)
             return launch_triton_lse_merge(
                 outputs,
                 lses,
@@ -439,53 +347,18 @@ def run_merge_attention_lse(
                 ref_lse_shape=ref_lse_shape,
                 ref_dtype=ref_dtype,
                 ref_device=ref_device,
-                num_warps=num_warps,
+                num_warps=REDUCE_NUM_WARPS,
             )
 
-    autocast_ctx = (
-        torch.amp.autocast(device_type=ref_device.type, enabled=False)
-        if torch.amp.is_autocast_available(ref_device.type)
-        else nullcontext()
+    return reference_merge_attention_lse(
+        outputs,
+        lses,
+        sinks=sinks,
+        ref_shape=ref_shape,
+        ref_dtype=ref_dtype,
+        ref_device=ref_device,
+        acc_dtype=acc_dtype,
     )
-    with autocast_ctx:
-        num_waves = len(outputs)
-        out_stack = torch.stack([out.to(acc_dtype) for out in outputs], dim=0)
-        lse_stack = torch.stack([lse.to(acc_dtype) for lse in lses], dim=0)
-        lse_all = (
-            lse_stack
-            if sinks is None
-            else torch.cat((lse_stack, sinks.to(acc_dtype).expand(ref_lse_shape).unsqueeze(0)), 0)
-        )
-        all_nan = torch.isnan(lse_all) | torch.isposinf(lse_all)
-        valid = (lse_all != -float("inf")) & (~all_nan)
-        has_nan = all_nan.any(dim=0)
-        has_any = valid.any(dim=0)
-        active = has_any & (~has_nan)
-        max_lse = torch.where(valid, lse_all, -float("inf")).amax(dim=0)
-        safe_max = torch.where(active, max_lse, 0.0)
-        weights = torch.where(
-            valid,
-            torch.exp(torch.where(valid, lse_all - safe_max.unsqueeze(0), 0.0)),
-            0.0,
-        )
-        safe_denom = torch.where(active, weights.sum(dim=0), 1.0)
-        wave_weights = torch.where(active.unsqueeze(0), weights[:num_waves] / safe_denom, 0.0)
-        safe_out = torch.where(valid[:num_waves].unsqueeze(-1), out_stack, 0.0)
-        merged_out = torch.where(
-            has_nan.unsqueeze(-1),
-            float("nan"),
-            torch.where(
-                valid[:num_waves].any(dim=0).unsqueeze(-1),
-                (wave_weights.unsqueeze(-1) * safe_out).sum(dim=0),
-                0.0,
-            ),
-        )
-        merged_lse = torch.where(
-            has_nan,
-            float("nan"),
-            torch.where(has_any, safe_max + torch.log(safe_denom), -float("inf")),
-        )
-        return merged_out.to(ref_dtype), merged_lse
 
 
 __all__ = [
@@ -503,7 +376,6 @@ __all__ = [
     "select_execution_plan",
     "select_qk_quantization",
     "supports_amd_target",
-    "supports_nvidia_target",
     "supports_quantized_query",
     "supports_target",
 ]

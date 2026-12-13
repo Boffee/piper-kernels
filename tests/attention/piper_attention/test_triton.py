@@ -24,7 +24,11 @@ from piper_kernels.attention._piper._nvidia import launch as _backend
 from piper_kernels.attention._piper._nvidia.kernels import (
     attention as _nvidia_attention_kernels,
 )
-from piper_kernels.attention._piper.contracts import PiperAttentionOperands
+from piper_kernels.attention._piper.contracts import (
+    PiperAttentionOperands,
+    PreparedContextOperands,
+    PreparedQueryOperands,
+)
 from piper_kernels.attention._piper.reference import reference_piper_attention
 
 _quantization = _piper_dispatch
@@ -55,12 +59,6 @@ def _run_piper_attention(  # noqa: PLR0913 - test compatibility helper
         if execution_plan is not None
         else default_execution_plan(query, is_causal, window_mode=window_mode)
     )
-    launch = _backend.NvidiaAttentionLaunch(
-        block_m=plan.block_m,
-        max_registers=plan.max_registers,
-        fuse_query_quantization=plan.fuse_query_quantization,
-        output_ctas_per_sm=plan.output_ctas_per_sm,
-    )
     return _backend.run_attention(
         PiperAttentionOperands(
             query=query,
@@ -75,7 +73,7 @@ def _run_piper_attention(  # noqa: PLR0913 - test compatibility helper
             output=output,
             lse=lse,
         ),
-        launch=launch,
+        execution_plan=plan,
     )
 
 
@@ -1207,7 +1205,7 @@ def test_nvidia_safe_softmax_clamps_tiny_value_scale_without_overflow() -> None:
         ),
         fuse_query_quantization=False,
     )
-    ctx = _validation.PreparedContext(
+    ctx = PreparedContextOperands(
         key=k,
         value=v,
         key_scale=k_scale,
@@ -1218,9 +1216,7 @@ def test_nvidia_safe_softmax_clamps_tiny_value_scale_without_overflow() -> None:
         is_causal=False,
         execution_plan=plan,
     )
-    pq = _validation.PreparedQuery(
-        data=q, scale=q_scale, shape=(1, 1, 64, 64), dtype=torch.bfloat16
-    )
+    pq = PreparedQueryOperands(data=q, scale=q_scale, shape=(1, 1, 64, 64), dtype=torch.bfloat16)
     out = torch.empty((1, 1, 64, 64), device=device, dtype=torch.bfloat16)
     lse = torch.empty((1, 1, 64), device=device, dtype=torch.float32)
     with torch.no_grad():

@@ -17,9 +17,7 @@ from piper_kernels._tuning_io import load_arch_tunings
 
 from .._tuning import (
     HEAD_DIM_VALUES,
-    LseMergeConfig,
     validate_head_dim,
-    validate_lse_merge_config,
     validate_window_mode,
 )
 from ..contracts import BLOCK_M_VALUES, WINDOW_MODES, WindowMode
@@ -61,7 +59,6 @@ class NvidiaArchTuning:
     """Complete NVIDIA per-architecture tuning bundle for dense Piper Attention."""
 
     attention: NvidiaAttentionTuning
-    lse_merge: LseMergeConfig
 
 
 def _rule_matches(
@@ -168,7 +165,6 @@ def validate_tuning(arch_tuning: NvidiaArchTuning, *, arch: str | None = None) -
                         f"{label}: matched fuse_query_quantization=True for quantized_query=True "
                         f"at (head_dim={head_dim}, window_mode={window_mode!r})"
                     )
-    validate_lse_merge_config(arch_tuning.lse_merge, label=label)
 
 
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)

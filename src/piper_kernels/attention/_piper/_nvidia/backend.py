@@ -1,4 +1,4 @@
-"""NVIDIA SM8x/SM12x planner backend bridging ``tuning.py`` to ``launch.py``."""
+"""NVIDIA planner backend bridging ``tuning.py`` to ``launch.py``."""
 
 from __future__ import annotations
 
@@ -8,17 +8,14 @@ from typing import TYPE_CHECKING
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ..contracts import (
-    KeyPrepOperands,
     PiperAttentionExecutionPlan,
     PiperAttentionInputs,
     PiperAttentionPlan,
     PreparedContextOperands,
     PreparedQueryOperands,
-    ValuePrepOperands,
 )
 from .launch import (
-    NvidiaAttentionLaunch,
-    launch_quantized_into,
+    launch_attention_into,
     prepare_quantized_context,
     run_attention,
 )
@@ -29,7 +26,7 @@ if TYPE_CHECKING:
 
 
 class NvidiaBackend:
-    """1-shot NVIDIA SM8x/SM12x dense Piper Attention planner backend."""
+    """1-shot NVIDIA dense Piper Attention planner backend."""
 
     def __init__(self, arch: NvidiaArchTuning | None = None) -> None:
         self._arch = arch
@@ -42,11 +39,11 @@ class NvidiaBackend:
             raise ValueError(f"Unsupported NVIDIA dense Piper Attention target: {target}")
         return arch
 
-    def _build_launch(
+    def _build_execution_plan(
         self,
         arch: NvidiaArchTuning,
         inputs: PiperAttentionInputs,
-    ) -> NvidiaAttentionLaunch:
+    ) -> PiperAttentionExecutionPlan:
         cfg = match_attention_rule(
             arch.attention,
             head_dim=inputs.head_dim,
@@ -54,7 +51,7 @@ class NvidiaBackend:
             quantized_query=inputs.quantized_query,
         )
         ctas_per_sm = arch.attention.output_ctas_per_sm if inputs.window_mode == "none" else 0
-        return NvidiaAttentionLaunch(
+        return PiperAttentionExecutionPlan(
             block_m=cfg.block_m,
             max_registers=cfg.max_registers,
             fuse_query_quantization=cfg.fuse_query_quantization,
@@ -68,27 +65,16 @@ class NvidiaBackend:
     ) -> PiperAttentionPlan:
         """Resolve the NVIDIA dense Piper execution plan for ``(target, inputs)``."""
         arch = self._arch_for(target)
-        launch = self._build_launch(arch, inputs)
-        execution_plan: PiperAttentionExecutionPlan = launch.to_execution_plan()
+        execution_plan = self._build_execution_plan(arch, inputs)
         return PiperAttentionPlan(
             accel_backend="cuda",
-            block_m=launch.block_m,
+            block_m=execution_plan.block_m,
             qk_granularity="per_thread",
             supports_quantized_query=arch.attention.supports_quantized_query,
-            lse_merge_num_warps=arch.lse_merge.num_warps,
             execution_plan=execution_plan,
-            output_ctas_per_sm=launch.output_ctas_per_sm,
-            run_attention=partial(run_attention, launch=launch),
+            output_ctas_per_sm=execution_plan.output_ctas_per_sm,
+            run_attention=partial(run_attention, execution_plan=execution_plan),
         )
-
-    def plan_lse_merge_num_warps(self, target: AcceleratorTarget) -> int:
-        """Return the tuned LSE merge warp count for ``target``."""
-        return self._arch_for(target).lse_merge.num_warps
-
-    def supports_quantized_query(self, target: AcceleratorTarget) -> bool:
-        """Return whether ``target`` supports native quantized-query dense Piper."""
-        arch = self._arch if self._arch is not None else resolve_arch_tuning(target)
-        return arch is not None and arch.attention.supports_quantized_query
 
     def prepare_quantized_context(
         self,
@@ -117,17 +103,7 @@ class NvidiaBackend:
         sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Launch pre-quantized NVIDIA dense Piper into caller-owned BHSD output storage."""
-        return launch_quantized_into(context, query, output, sinks=sinks)
-
-    def launch_prepare_key_k1024(self, operands: KeyPrepOperands) -> None:
-        """Reject AMD-only Gluon K1024 preparation on NVIDIA."""
-        del operands
-        raise ValueError("RDNA4 Gluon K1024 key preparation is unavailable on NVIDIA")
-
-    def launch_prepare_value_k1024(self, operands: ValuePrepOperands) -> None:
-        """Reject AMD-only Gluon V1024 preparation on NVIDIA."""
-        del operands
-        raise ValueError("RDNA4 Gluon V1024 value preparation is unavailable on NVIDIA")
+        return launch_attention_into(context, query, output, sinks=sinks)
 
 
 def make_backend(arch: NvidiaArchTuning | None = None) -> NvidiaBackend:
