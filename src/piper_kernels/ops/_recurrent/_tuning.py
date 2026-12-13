@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 CONV1D_BLOCK_C_VALUES: tuple[int, ...] = (32, 64, 128, 256)
@@ -122,7 +123,7 @@ def validate_conv1d_tuning(tuning: Conv1dTuning, *, label: str = "conv1d") -> No
         raise ValueError(f"{label}: rules must end with an unconditional catch-all rule")
 
 
-def match_conv1d_config(rules: tuple[Conv1dRule, ...], *, channels: int) -> Conv1dConfig:
+def match_conv1d_config(rules: Sequence[Conv1dRule], *, channels: int) -> Conv1dConfig:
     """Match the first ``Conv1dRule`` covering ``channels``."""
     for rule in rules:
         if rule.max_channels is None or channels <= rule.max_channels:
@@ -179,7 +180,7 @@ def validate_gdn_chunk_tuning(tuning: GdnChunkTuning, *, label: str = "gdn_chunk
 
 
 def match_gdn_chunk_config(
-    rules: tuple[GdnChunkRule, ...],
+    rules: Sequence[GdnChunkRule],
     *,
     dtype: str,
     block_k: int,

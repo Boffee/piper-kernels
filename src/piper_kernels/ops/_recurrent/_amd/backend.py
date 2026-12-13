@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
+from .._planning import build_conv1d_plan, build_gdn_chunk_plan
 from ..contracts import (
     CausalConv1dInputs,
     CausalConv1dPlan,
@@ -14,8 +15,6 @@ from ..contracts import (
 )
 from .tuning import (
     AmdArchTuning,
-    match_conv1d_config,
-    match_gdn_chunk_config,
     match_gdn_recurrent_config,
     next_pow2,
     resolve_arch_tuning,
@@ -41,13 +40,7 @@ class AmdRecurrentBackend:
     ) -> CausalConv1dPlan:
         """Resolve ``causal_conv1d`` channel tile and warp schedule for ``target``."""
         arch = self._resolve_arch(target)
-        cfg = match_conv1d_config(arch.conv1d.rules, channels=inputs.channels)
-        return CausalConv1dPlan(
-            block_c=cfg.block_c,
-            step_warps=cfg.step_warps,
-            prefill_block_t=cfg.prefill_block_t,
-            prefill_warps=cfg.prefill_warps,
-        )
+        return build_conv1d_plan(arch.conv1d.rules, inputs)
 
     def plan_gdn_recurrent(
         self,
@@ -92,27 +85,7 @@ class AmdRecurrentBackend:
     ) -> GdnChunkPlan:
         """Resolve zero-spill RDNA4 chunked GDN prefill schedule for ``target``."""
         arch = self._resolve_arch(target)
-        cfg = match_gdn_chunk_config(
-            arch.gdn_chunk.rules,
-            dtype=inputs.dtype,
-            block_k=inputs.block_k,
-            d_v=inputs.d_v,
-        )
-        return GdnChunkPlan(
-            prep_block_t=cfg.prep_block_t,
-            tril_warps=cfg.tril_warps,
-            wy_block_d=cfg.wy_block_d,
-            wy_warps=cfg.wy_warps,
-            scan_block_v=cfg.scan_block_v,
-            scan_warps=cfg.scan_warps,
-            scan_stages=cfg.scan_stages,
-            out_pre_decay_q=cfg.out_pre_decay_q,
-            out_block_k=cfg.out_block_k,
-            out_block_v=cfg.out_block_v,
-            out_warps=cfg.out_warps,
-            out_stages=cfg.out_stages,
-            lds_only_fences=True,
-        )
+        return build_gdn_chunk_plan(arch.gdn_chunk.rules, inputs, lds_only_fences=True)
 
 
 def make_backend(arch: AmdArchTuning | None = None) -> AmdRecurrentBackend:
