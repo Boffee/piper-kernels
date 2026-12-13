@@ -2,19 +2,22 @@
 
 Module map:
 - ``_cache.py``: ``SparseIndexerKeyCache`` storage wrapper and open-tail metadata.
-- ``_ops.py``: boundary validation, ``custom_op`` registration, and public entry points.
+- ``validation.py``: Triton-free boundary validation and device target checks.
+- ``ops.py``: ``custom_op`` registration, fake/autograd impls, and public entry points.
+- ``contracts.py``: vendor-neutral planner inputs, launch plans, backend protocol, and ABI helpers.
+- ``_tuning.py``: shared Triton-free tiling and single-CTA workspace helpers.
+- ``_nvidia/``: NVIDIA (``sm80``/``sm86``/``sm89``/``sm120``/``sm121``) JSON tuning and planner.
+- ``_amd/``: AMD RDNA4 (``gfx1200``/``gfx1201``) JSON tuning and planner.
+- ``dispatch.py``: query chunking, transient workspace sizing, and GPU launch orchestration.
+- ``kernels/``: pure shared Triton compute kernels split by stage (``score``, ``radix``,
+  ``compress``).
 - ``reference.py``: Triton-free FP32 mathematical oracle for parity tests.
-- ``policy.py``: shared Triton-free schedule dataclasses and portable defaults.
-- ``_amd/policy.py``: AMD ROCm / RDNA4 score tiling (float/INT8) and 10-bit radix overrides.
-- ``_nvidia/policy.py``: NVIDIA SM80+ score tiling (float/INT8) and 11-bit radix overrides.
-- ``driver.py``: query chunking, transient workspace sizing, and GPU launch orchestration.
-- ``kernels/``: shared Triton compute kernels split by stage (``score``, ``radix``, ``compress``).
 """
 
 from __future__ import annotations
 
 from ._cache import SparseIndexerKeyCache
-from ._ops import sparse_indexer_topk, update_sparse_indexer_keys_
+from .ops import sparse_indexer_topk, update_sparse_indexer_keys_
 
 __all__ = [
     "SparseIndexerKeyCache",

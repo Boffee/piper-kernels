@@ -9,7 +9,11 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
+from piper_kernels._triton.primitives import (
+    f32_to_sortable_u32,
+    gdc_launch_dependents,
+    gdc_wait,
+)
 
 from ._common import _as_i64, _load_row_bounds, _round_symmetric_i8, _row_visibility_bounds
 
@@ -17,16 +21,7 @@ _SORTABLE_ZERO_U32 = tl.constexpr(0x80000000)
 
 
 @triton.jit
-def _fp32_to_sortable_u32(x):
-    """Map any finite FP32 value monotonically to uint32 (canonicalizing -0.0 to +0.0)."""
-    x = tl.where(x == 0.0, 0.0, x)
-    bits = x.to(tl.uint32, bitcast=True)
-    is_neg = (bits & 0x80000000) != 0
-    return tl.where(is_neg, ~bits, bits ^ 0x80000000)
-
-
-@triton.jit
-def _sparse_indexer_quantize_q_int8_kernel(
+def sparse_indexer_quantize_q_int8_kernel(
     q_ptr,  # [B, Q, H, D] fp16/bf16/fp32
     w_ptr,  # [B, Q, H] or dummy
     q_i8_ptr,  # [B, Q, H, D] int8 contiguous
@@ -124,7 +119,7 @@ def _load_masked_2d(ptrs, m0, m1, EXACT_1: tl.constexpr, IS_INT8: tl.constexpr):
 
 
 @triton.jit
-def _sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
+def sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
     q_ptr,  # [B, Q, H, D] float, or pre-quantized int8 when IS_INT8
     k_ptr,  # [B, K_blocks, D] float, or int8 when IS_INT8
     k_sc_ptr,  # [B, K_blocks] fp32 when IS_INT8, or dummy
@@ -315,7 +310,7 @@ def _sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
                     eff_r_i64,
                     BLOCK_Q=BLOCK_Q,
                 )
-            u_val = _fp32_to_sortable_u32(row_score)
+            u_val = f32_to_sortable_u32(row_score)
             u_ptrs = (
                 u_ptr
                 + b_i64 * stride_ub
@@ -433,7 +428,7 @@ def _sparse_indexer_score_kernel(  # noqa: C901 - multi-mode Triton score kernel
         )
         row_score = row_score * k_sc[None, :]
 
-    u_val = _fp32_to_sortable_u32(row_score)
+    u_val = f32_to_sortable_u32(row_score)
     u_ptrs = (
         u_ptr + b_i64 * stride_ub + q_local0.to(tl.int64)[:, None] * stride_uq + k_offs0[None, :]
     )
@@ -484,7 +479,7 @@ def _load_k_chunk_i8(
 
 
 @triton.jit
-def _sparse_indexer_score_hist_kernel(
+def sparse_indexer_score_hist_kernel(
     q_ptr,  # [B, Q, H, D] float (inline quantized to int8)
     k_ptr,  # [B, K_blocks, D] int8
     k_sc_ptr,  # [B, K_blocks] fp32
@@ -687,7 +682,7 @@ def _sparse_indexer_score_hist_kernel(
         pos = tl.maximum(acc, 0).to(tl.float32) * q_sc[:, None]
         row_score = tl.sum(pos, axis=0)
         k_sc = tl.load(k_sc_ptr + b_i64 * stride_ksb + k_offs0, mask=in_b, other=0.0).to(tl.float32)
-        u_val = _fp32_to_sortable_u32(row_score * k_sc)
+        u_val = f32_to_sortable_u32(row_score * k_sc)
         if COMPUTE_HIST:
             # Store at L2/WGP-L1 scope so the post-loop reload sees every wave's writes cleanly.
             tl.store(row_u + k_offs0, u_val, mask=in_b, cache_modifier=".cg")

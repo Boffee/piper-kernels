@@ -171,7 +171,7 @@ def _commit_tail_for_batch(
 
 
 @triton.jit
-def _compress_keys_kernel(
+def compress_keys_kernel(
     raw_k_ptr,
     tail_k_ptr,
     pooled_k_ptr,
@@ -349,7 +349,7 @@ def _compress_keys_kernel(
 
 
 @triton.jit
-def _finalize_tail_and_counts_kernel(
+def finalize_tail_and_counts_kernel(
     raw_k_ptr,
     tail_k_ptr,
     cos_ptr,
