@@ -379,7 +379,6 @@ _SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {
     "src/piper_kernels/cache/_s3_fifo.py": 1,
     "src/piper_kernels/cache/_transport.py": 2,
     "src/piper_kernels/cache/_validation.py": 2,
-    "src/piper_kernels/collectives/_mailbox.py": 2,
     "src/piper_kernels/ops/_linear/_multi_gemv_triton.py": 1,
     "src/piper_kernels/ops/_moe/_compile.py": 1,
     "src/piper_kernels/ops/_moe/_int8_triton.py": 2,

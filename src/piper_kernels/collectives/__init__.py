@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from ._mailbox import (
+from ._collectives import (
     CollectiveCapabilities,
     CollectiveMailbox,
     CollectiveMailboxSpecs,
     CollectiveOp,
     CollectiveTransport,
+    all_gather,
+    all_reduce,
+    barrier,
     collective_capabilities,
     collective_mailbox_specs,
+    reduce_scatter,
 )
-from ._ops import all_gather, all_reduce, barrier, reduce_scatter
 
 __all__ = [
     "CollectiveCapabilities",

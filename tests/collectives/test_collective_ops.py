@@ -26,8 +26,8 @@ from piper_kernels.collectives import (
     collective_mailbox_specs,
     reduce_scatter,
 )
-from piper_kernels.collectives import _triton as collective_triton
-from piper_kernels.collectives._reference import (
+from piper_kernels.collectives._collectives import kernels as collective_kernels
+from piper_kernels.collectives._collectives.reference import (
     all_gather_reference,
     all_reduce_reference,
     reduce_scatter_reference,
@@ -306,7 +306,7 @@ def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
         "store_out": True,
     }
     source = ASTSource(
-        collective_triton.all_reduce_fused_rows_kernel, sig, constexprs=constexprs, attrs={}
+        collective_kernels.all_reduce_fused_rows_kernel, sig, constexprs=constexprs, attrs={}
     )
     assert_compiled_zero_spills_and_isa(source, target, num_warps=num_warps, expect_vec16=is_vec16)
 
