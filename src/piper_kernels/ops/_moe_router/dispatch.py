@@ -11,9 +11,9 @@ import torch
 import triton
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.grid import rdna4_wave32_grid_x, warp32_row_chunks
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
-from piper_kernels._triton.warp32 import rdna4_wave32_grid_x, warp32_row_chunks
 from piper_kernels.weights._convrot.int8.triton import rotate_quantize_input
 
 from . import kernels

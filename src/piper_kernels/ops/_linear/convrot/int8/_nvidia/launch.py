@@ -12,7 +12,7 @@ import triton
 from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._input_activations import ActivationSpec
-from piper_kernels._triton._nvidia_gluon_int8 import build_matrix_descriptor
+from piper_kernels._triton._nvidia.tma import build_matrix_descriptor
 from piper_kernels._triton.runtime import device_context
 
 from .._launch import launch_int8_gemm

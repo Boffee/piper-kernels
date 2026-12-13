@@ -15,7 +15,7 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels._triton import _nvidia_gluon_int8 as gluon_tma
+from piper_kernels._triton._nvidia import tma as gluon_tma
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._convrot_int8_sparse_piper import (
     key,

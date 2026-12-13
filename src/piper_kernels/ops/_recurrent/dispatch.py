@@ -10,10 +10,11 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._rms_norm import NormGateType, rms_norm_reference
-from piper_kernels._rms_norm.triton import (
-    _collapse_outer_dims,
+from piper_kernels._rms_norm import (
+    NormGateType,
     can_launch_rms_norm,
+    collapse_outer_dims,
+    rms_norm_reference,
     rms_norm_triton,
 )
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
@@ -1161,7 +1162,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
 
 def can_launch_softplus_decay_gates(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Return whether ``softplus_decay_gates_kernel`` can launch zero-copy for ``a`` and ``b``."""
-    return a.shape[-1] > 0 and _collapse_outer_dims(a, b) is not None
+    return a.shape[-1] > 0 and collapse_outer_dims(a, b) is not None
 
 
 def launch_softplus_decay_gates(
@@ -1173,7 +1174,7 @@ def launch_softplus_decay_gates(
     """Launch fused pure-Triton decay and update gate computation on ``a.device``."""
     if not torch.compiler.is_compiling():
         _require_recurrent_target(a.device, operator="softplus_decay_gates")
-    collapsed = _collapse_outer_dims(a, b)
+    collapsed = collapse_outer_dims(a, b)
     assert collapsed is not None
     total_rows, is_2d_strided, n1, n2, sa0, sa1, sa2, sb0, sb1, sb2 = collapsed
     num_heads = int(a.shape[-1])

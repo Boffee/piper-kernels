@@ -1,41 +1,16 @@
-"""Shared format-independent Triton primitives and compiler defaults."""
+"""Shared format-independent Triton and Gluon device primitives."""
 
 # Triton's JIT DSL types are not fully represented in its Python typing surface.
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportGeneralTypeIssues=false, reportOperatorIssue=false
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
-import torch
 import triton
 import triton.language as tl
-from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language import _core as gl_core
 from triton.language.extra import libdevice
-
-type TritonCompileFn = Callable[
-    [ASTSource, GPUTarget, dict[str, object]],
-    triton.compiler.CompiledKernel,
-]
-
-TRITON_FLOAT_POINTER_TYPES: dict[torch.dtype, str] = {
-    torch.float16: "*fp16",
-    torch.bfloat16: "*bf16",
-    torch.float32: "*fp32",
-}
-
-
-def default_triton_compile(
-    source: ASTSource,
-    target: GPUTarget,
-    options: dict[str, object],
-) -> triton.compiler.CompiledKernel:
-    """Invoke Triton's standard offline/online kernel compiler."""
-    return triton.compile(source, target=target, options=options)
 
 
 @triton.jit
@@ -80,6 +55,33 @@ def swizzle_grouped_pid(pid, max_tiles, num_pid_n, group_m: tl.constexpr):
         tile_idx = pid // num_pid_n
         pid_n = pid % num_pid_n
     return tile_idx, pid_n
+
+
+@triton.jit
+def wait_global_stores(accelerator_backend: tl.constexpr):
+    """Drain the wave's in-flight global stores on AMD HIP before an LDS-only barrier/atomic."""
+    if accelerator_backend == "hip":
+        tl.inline_asm_elementwise(
+            asm="s_wait_storecnt 0x0;",
+            constraints="=v",
+            args=[],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+
+@triton.jit
+def arrive_last_cta(counter_ptr, expected_arrivals, accelerator_backend: tl.constexpr):
+    """Drain global stores, GPU ``acq_rel``-increment ``counter_ptr``, and return last-CTA bool.
+
+    Callers publishing cross-CTA partial buffers before calling :func:`arrive_last_cta` must
+    use ``cache_modifier=".cg"`` on both partial ``tl.store``s and last-CTA ``tl.load``s,
+    and must supply a pre-zeroed counter per arrival group (stream-ordered ``torch.zeros`` or
+    prologue-CTA zeroing — never self-zeroed inside an uncoordinated single-counter race).
+    """
+    wait_global_stores(accelerator_backend)
+    return tl.atomic_add(counter_ptr, 1, sem="acq_rel", scope="gpu") == expected_arrivals - 1
 
 
 @triton.jit
@@ -150,9 +152,7 @@ def gluon_gdc_launch_dependents(enabled: gl.constexpr):
 
 
 __all__ = [
-    "TRITON_FLOAT_POINTER_TYPES",
-    "TritonCompileFn",
-    "default_triton_compile",
+    "arrive_last_cta",
     "f32_to_sortable_u32",
     "gdc_launch_dependents",
     "gdc_wait",
@@ -164,4 +164,5 @@ __all__ = [
     "sortable_u32_to_f32",
     "splitk_tile_bounds",
     "swizzle_grouped_pid",
+    "wait_global_stores",
 ]

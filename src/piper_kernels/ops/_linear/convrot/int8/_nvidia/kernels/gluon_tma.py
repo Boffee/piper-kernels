@@ -9,7 +9,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton._nvidia_gluon_int8 import _accumulate_tma, _accumulate_tma_pair
+from piper_kernels._triton._nvidia.gluon_int8 import _accumulate_tma, _accumulate_tma_pair
 
 from .gluon_async_copy import (
     _cta_tile_coordinates,

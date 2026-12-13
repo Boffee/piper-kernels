@@ -10,8 +10,8 @@ import triton
 from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.experimental.gluon.nvidia import hopper
 
-from piper_kernels._residual import ResidualAdd, ReusableUpdate
-from piper_kernels._residual import triton as residual_kernels
+from piper_kernels import _residual
+from piper_kernels._residual import kernels as residual_kernels
 from piper_kernels._triton import runtime
 from piper_kernels.ops._linear.convrot.int8 import (
     dispatch as int8_dispatch,
@@ -213,7 +213,7 @@ def test_prepared_residual_projection_owns_context_for_all_launches(launches, ba
     launches.backend = "hip" if backend is amd else "cuda"
     launches.fail = fail
     launches.watch(linear_int8_triton, "int8_gemm_kernel")
-    launches.watch(residual_kernels, "_residual_add_kernel")
+    launches.watch(residual_kernels, "residual_add_kernel")
     if backend is nvidia:
         launches.watch(linear_int8_triton, "dynamic_m_int8_gemm_kernel")
         for name in (
@@ -231,8 +231,8 @@ def test_prepared_residual_projection_owns_context_for_all_launches(launches, ba
         base = torch.empty(129, 256, dtype=dtype, device=value.device)
         gate = torch.empty(3, 256, dtype=dtype, device=value.device)
         indices = torch.empty(129, dtype=torch.int64, device=value.device)
-        reusable = ReusableUpdate(torch.empty_like(base), gate)
-        residual = ResidualAdd(base, gate, indices, True, reusable)
+        reusable = _residual.ReusableUpdate(torch.empty_like(base), gate)
+        residual = _residual.ResidualAdd(base, gate, indices, True, reusable)
         error_context = (
             pytest.raises(RuntimeError, match="simulated kernel failure") if fail else nullcontext()
         )
@@ -254,7 +254,7 @@ def test_prepared_residual_projection_owns_context_for_all_launches(launches, ba
         else:
             expected = ["int8_gemm_kernel"]
             if not fail:
-                expected.append("_residual_add_kernel")
+                expected.append("residual_add_kernel")
             assert launches.calls == expected
     elif dtype is torch.bfloat16:
         assert len(launches.calls) == 1
@@ -262,7 +262,7 @@ def test_prepared_residual_projection_owns_context_for_all_launches(launches, ba
     else:
         assert len(launches.calls) == (1 if fail else 2)
         if not fail:
-            assert launches.calls[1] == "_residual_add_kernel"
+            assert launches.calls[1] == "residual_add_kernel"
     assert launches.current == 1
 
 
@@ -291,8 +291,8 @@ def test_sm120_tma_projections_and_residual_own_device_context(launches, monkeyp
         base = torch.empty(rows, n, dtype=torch.bfloat16, device=value.device)
         gate = torch.empty(3, n, dtype=torch.bfloat16, device=value.device)
         indices = torch.empty(rows, dtype=torch.int64, device=value.device)
-        residual = ResidualAdd(
-            base, gate, indices, True, ReusableUpdate(torch.empty_like(base), gate)
+        residual = _residual.ResidualAdd(
+            base, gate, indices, True, _residual.ReusableUpdate(torch.empty_like(base), gate)
         )
         error_context = (
             pytest.raises(RuntimeError, match="simulated kernel failure") if fail else nullcontext()
@@ -309,19 +309,19 @@ def test_sm120_tma_projections_and_residual_own_device_context(launches, monkeyp
 
 
 def test_fusion_epilogue_launcher_owns_context(launches):
-    launches.watch(residual_kernels, "_residual_add_kernel")
+    launches.watch(residual_kernels, "residual_add_kernel")
     with FakeTensorMode():
         value = torch.empty(1, 1, 64, 64, device="cuda:0")
         gate = torch.empty(1, 64, device=value.device)
-        updates = ResidualAdd(
+        updates = _residual.ResidualAdd(
             base=value,
             gate=gate,
             gate_indices=torch.empty(64, device=value.device, dtype=torch.int64),
             python_indexing=False,
-            reusable=ReusableUpdate(torch.empty_like(value), gate),
+            reusable=_residual.ReusableUpdate(torch.empty_like(value), gate),
         )
-        residual_kernels.apply_residual_add(value.view(64, 64), updates)
-    assert launches.calls == ["_residual_add_kernel"]
+        _residual.apply_residual_add_triton(value.view(64, 64), updates)
+    assert launches.calls == ["residual_add_kernel"]
     assert launches.current == 1
 
 

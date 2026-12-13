@@ -14,16 +14,17 @@ from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._input_activations import ActivationSpec
+from piper_kernels._input_activations import LOGICAL_DTYPE_KINDS, ActivationSpec
 from piper_kernels._input_activations.gluon import (
-    LOGICAL_DTYPE_KINDS,
     round_logical_dtype,
     swiglu,
 )
-from piper_kernels._triton.primitives import (
+from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
     default_triton_compile,
+)
+from piper_kernels._triton.primitives import (
     gluon_gdc_launch_dependents,
     gluon_gdc_wait,
 )

@@ -9,9 +9,9 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm.triton import (
-    _apply_rms_scale_and_gate,
-    _load_with_optional_residual,
+from piper_kernels._rms_norm.kernels import (
+    apply_rms_scale_and_gate,
+    load_with_optional_residual,
 )
 from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
@@ -96,7 +96,7 @@ def hc_prep_int8_streams_kernel(
 
     offs_h = tl.arange(0, block_h).to(tl.int64)
     h_mask = offs_h < hidden_dim
-    x_val = _load_with_optional_residual(
+    x_val = load_with_optional_residual(
         x_ptr,
         res_ptr,
         aux_ptr,
@@ -114,7 +114,7 @@ def hc_prep_int8_streams_kernel(
     )
     if has_norm:
         inv_rms = tl.rsqrt(tl.sum(x_val * x_val, axis=0) / hidden_dim + eps)
-        x_val = _apply_rms_scale_and_gate(
+        x_val = apply_rms_scale_and_gate(
             x_val * inv_rms,
             nw_ptr,
             w_group_off,

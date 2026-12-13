@@ -7,7 +7,7 @@ side equivalent. The marker is removed before PTX generation, so it adds no devi
 instruction.
 
 The extension is deliberately fail-closed and limited to NVIDIA's
-``m16n8k32`` MMAv2 integer MMA on SM8x and consumer Blackwell SM12x. Other
+``m16n8k32`` MMAv2 integer MMA on SM80/SM86/SM89 and SM120/SM121. Other
 Triton backends remain usable, but they cannot request this operation.
 """
 
@@ -21,7 +21,6 @@ from typing import Any, cast
 
 import torch
 import triton
-import triton.language as tl
 from triton import knobs
 from triton.runtime import driver
 
@@ -44,35 +43,6 @@ class MixedInt8DotError(RuntimeError):
 
 class MixedInt8DotCompatibilityError(MixedInt8DotError):
     """The active Triton compiler or accelerator cannot provide mixed-sign dot."""
-
-
-@triton.jit
-def _mark_uint8_int8_dot(value):
-    # This deliberately invalid PTX mnemonic makes a missing compiler hook fail during
-    # assembly instead of silently executing a signed dot. The LLVM-stage rewrite removes it.
-    return tl.inline_asm_elementwise(
-        asm="piper_attention_u8s8_dot_marker $0, $1;",
-        constraints="=r,r",
-        args=[value],
-        dtype=tl.int32,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
-def uint8_int8_dot(lhs, rhs):
-    """Emit a marked UINT8-by-INT8 dot with INT32 accumulation.
-
-    External accumulators are intentionally unsupported: the LLVM marker traces
-    Triton's tied MMA accumulator chain backward, so accepting an independent dot
-    result could incorrectly rewrite that producer as mixed-sign arithmetic.
-    """
-    tl.static_assert(lhs.dtype == tl.uint8, "uint8_int8_dot requires a UINT8 lhs")
-    tl.static_assert(rhs.dtype == tl.int8, "uint8_int8_dot requires an INT8 rhs")
-    lhs_bits = lhs.to(tl.int8)
-    result = tl.dot(lhs_bits, rhs, out_dtype=tl.int32)
-    return _mark_uint8_int8_dot(result)
 
 
 def _mma_accumulator_dependencies(line: str) -> list[str]:
@@ -233,7 +203,7 @@ def _validate_target(target: object | None) -> None:
     accelerator_target = AcceleratorTarget.from_compiler_target(target)
     if not accelerator_target.supports_uint8_int8_mma:
         raise MixedInt8DotCompatibilityError(
-            "native UINT8-by-INT8 dot requires NVIDIA SM8x or consumer Blackwell SM12x, "
+            "native UINT8-by-INT8 dot requires NVIDIA SM80/SM86/SM89 or SM120/SM121, "
             f"got {architecture!r}"
         )
 

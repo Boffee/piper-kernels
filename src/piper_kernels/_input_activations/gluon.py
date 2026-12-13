@@ -8,15 +8,8 @@
 
 from __future__ import annotations
 
-import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-
-LOGICAL_DTYPE_KINDS: dict[torch.dtype, str] = {
-    torch.float16: "fp16",
-    torch.bfloat16: "bf16",
-    torch.float32: "fp32",
-}
 
 
 @gluon.jit
@@ -50,7 +43,6 @@ def swiglu(
 
 
 __all__ = [
-    "LOGICAL_DTYPE_KINDS",
     "round_logical_dtype",
     "swiglu",
 ]

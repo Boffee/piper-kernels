@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 import triton
 
-from piper_kernels._rms_norm.triton import _collapse_2d_row_stride
+from piper_kernels._rms_norm import collapse_2d_row_stride
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
@@ -89,8 +89,8 @@ def can_launch_hc_gate_mix(gate: torch.Tensor, x: torch.Tensor) -> bool:
         return False
     gate_view = gate.unflatten(-1, (num_groups, hidden_dim)) if gate.ndim == x.ndim - 1 else gate
     return (
-        _collapse_2d_row_stride(x, trailing_dims=2) is not None
-        and _collapse_2d_row_stride(gate_view, trailing_dims=2) is not None
+        collapse_2d_row_stride(x, trailing_dims=2) is not None
+        and collapse_2d_row_stride(gate_view, trailing_dims=2) is not None
     )
 
 
@@ -99,8 +99,8 @@ def hc_gate_mix_triton(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     _resolve_target(x.device, op_name="hc_gate_mix")
     num_groups, hidden_dim = x.shape[-2], x.shape[-1]
     gate_view = gate.unflatten(-1, (num_groups, hidden_dim)) if gate.ndim == x.ndim - 1 else gate
-    sx_row = _collapse_2d_row_stride(x, trailing_dims=2)
-    sg_row = _collapse_2d_row_stride(gate_view, trailing_dims=2)
+    sx_row = collapse_2d_row_stride(x, trailing_dims=2)
+    sg_row = collapse_2d_row_stride(gate_view, trailing_dims=2)
     assert sx_row is not None
     assert sg_row is not None
 
@@ -162,7 +162,7 @@ def can_launch_hc_prepare(
         and down_weight.stride(1) == 1
         and up_weight.stride(1) == 1
         and (inject_weight is None or inject_weight.stride(1) == 1)
-        and _collapse_2d_row_stride(x, trailing_dims=2) is not None
+        and collapse_2d_row_stride(x, trailing_dims=2) is not None
         and all(b is None or b.stride(0) == 1 for b in (down_bias, up_bias, inject_bias))
     )
     if not layout_ok:
@@ -279,7 +279,7 @@ def hc_prepare_triton(
     n_down = rank + (num_streams if has_inj else 0)
     leading_shape = x.shape[:-2]
     total_rows: int | torch.SymInt = math.prod(leading_shape) if leading_shape else 1
-    sx_row = _collapse_2d_row_stride(x, trailing_dims=2)
+    sx_row = collapse_2d_row_stride(x, trailing_dims=2)
     assert sx_row is not None
 
     device = x.device
@@ -527,7 +527,7 @@ def can_launch_mhc_prepare(
         and x.stride(-1) == 1
         and (num_streams == 1 or x.stride(-2) == hidden_dim)
         and weight.stride(1) == 1
-        and _collapse_2d_row_stride(x, trailing_dims=2) is not None
+        and collapse_2d_row_stride(x, trailing_dims=2) is not None
         and (bias is None or bias.is_contiguous())
     )
 
@@ -550,7 +550,7 @@ def mhc_prepare_triton(
     out_dim = num_streams * (num_streams + 2)
     leading_shape = x.shape[:-2]
     total_rows = math.prod(leading_shape) if leading_shape else 1
-    sx_row = _collapse_2d_row_stride(x, trailing_dims=2)
+    sx_row = collapse_2d_row_stride(x, trailing_dims=2)
     assert sx_row is not None
 
     device = x.device
@@ -650,11 +650,11 @@ def can_launch_mhc_combine(
     if out is not None and out.stride(-1) != 1:
         return False
     return (
-        _collapse_2d_row_stride(x, trailing_dims=2) is not None
-        and _collapse_2d_row_stride(branch_out, trailing_dims=1) is not None
-        and _collapse_2d_row_stride(h_res, trailing_dims=2) is not None
-        and _collapse_2d_row_stride(h_post, trailing_dims=1) is not None
-        and (out is None or _collapse_2d_row_stride(out, trailing_dims=2) is not None)
+        collapse_2d_row_stride(x, trailing_dims=2) is not None
+        and collapse_2d_row_stride(branch_out, trailing_dims=1) is not None
+        and collapse_2d_row_stride(h_res, trailing_dims=2) is not None
+        and collapse_2d_row_stride(h_post, trailing_dims=1) is not None
+        and (out is None or collapse_2d_row_stride(out, trailing_dims=2) is not None)
     )
 
 
@@ -674,11 +674,11 @@ def mhc_combine_triton(
     total_rows = math.prod(leading_shape) if leading_shape else 1
     result = torch.empty(x.shape, dtype=x.dtype, device=x.device) if out is None else out
 
-    sx_row = _collapse_2d_row_stride(x, trailing_dims=2)
-    sb_row = _collapse_2d_row_stride(branch_out, trailing_dims=1)
-    shr_row = _collapse_2d_row_stride(h_res, trailing_dims=2)
-    shp_row = _collapse_2d_row_stride(h_post, trailing_dims=1)
-    so_row = _collapse_2d_row_stride(result, trailing_dims=2)
+    sx_row = collapse_2d_row_stride(x, trailing_dims=2)
+    sb_row = collapse_2d_row_stride(branch_out, trailing_dims=1)
+    shr_row = collapse_2d_row_stride(h_res, trailing_dims=2)
+    shp_row = collapse_2d_row_stride(h_post, trailing_dims=1)
+    so_row = collapse_2d_row_stride(result, trailing_dims=2)
     assert sx_row is not None
     assert sb_row is not None
     assert shr_row is not None

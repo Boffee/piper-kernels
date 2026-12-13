@@ -18,7 +18,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import GluonASTSource
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.primitives import TritonCompileFn, default_triton_compile
+from piper_kernels._triton.compiler import TritonCompileFn, default_triton_compile
 
 MAX_GRID_Y = 65535
 

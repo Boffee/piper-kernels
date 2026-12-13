@@ -261,7 +261,7 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/linear/convrot/int8/_legacy_matmul.py": 1,
     "tests/linear/convrot/int8/test_amd.py": 3,
     "tests/linear/convrot/int8/test_amd_compile.py": 4,
-    "tests/linear/convrot/int8/test_amd_residual.py": 3,
+    "tests/linear/convrot/int8/test_amd_residual.py": 2,
     "tests/linear/convrot/int8/test_backend.py": 5,
     "tests/linear/convrot/int8/test_generic.py": 4,
     "tests/linear/convrot/int8/test_generic_compile.py": 2,
@@ -269,13 +269,13 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/linear/convrot/int8/test_ops.py": 2,
     "tests/linear/convrot/int8/test_paired_projection.py": 1,
     "tests/linear/convrot/int8/test_reference.py": 2,
-    "tests/linear/convrot/int8/test_residual.py": 3,
+    "tests/linear/convrot/int8/test_residual.py": 2,
     "tests/linear/convrot/int8/test_splitk.py": 1,
     "tests/linear/convrot/int8/test_triton.py": 3,
     "tests/linear/convrot/int8/test_tuning.py": 1,
     "tests/linear/convrot/trellis/test_trellis_linear.py": 1,
     "tests/linear/test_device_context_gpu.py": 2,
-    "tests/linear/test_device_launches.py": 8,
+    "tests/linear/test_device_launches.py": 7,
     "tests/linear/test_linear_prepared.py": 2,
     "tests/moe/test_moe.py": 1,
     "tests/recurrent/test_rms_norm.py": 1,
@@ -312,7 +312,6 @@ _TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
 # Legacy internal import cycles in src/piper_kernels/ (delete entries as cycles are broken).
 _LEGACY_INTERNAL_IMPORT_CYCLES: frozenset[tuple[str, ...]] = frozenset(
     {
-        ("piper_kernels._residual", "piper_kernels._residual.triton"),
         ("piper_kernels.attention._convrot_int8", "piper_kernels.attention._ops"),
         (
             "piper_kernels.attention._sparse_piper._contracts",
@@ -360,7 +359,6 @@ _INTERNAL_TYPE_CHECKING_IMPORT_MAX: dict[str, int] = {
     "src/piper_kernels/weights/_convrot/trellis/_structural.py": 1,
 }
 _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
-    "src/piper_kernels/_residual/__init__.py": 1,
     "src/piper_kernels/attention/_piper/_compile.py": 1,
     "src/piper_kernels/attention/_piper/_quantization.py": 2,
     "src/piper_kernels/attention/_sparse_piper/coarse.py": 3,
@@ -584,10 +582,13 @@ def _is_exempt_test_import(
     )
     if is_base_seam or not allow_compile_seams:
         return is_base_seam
-    # Offline compile suites (test_*compile*.py) may import public *.kernels and RDNA4 workarounds.
+    # Offline compile suites (test_*compile*.py) may import public *.kernels, L0 primitives,
+    # and RDNA4 workarounds.
     return (
         (module == "piper_kernels._triton.amd_compiler_workarounds" and is_public_symbol)
         or (module == "piper_kernels._triton" and imported_name == "amd_compiler_workarounds")
+        or (module == "piper_kernels._triton.primitives" and is_public_symbol)
+        or (module == "piper_kernels._triton" and imported_name == "primitives")
         or (parts[-1] == "kernels" and is_public_symbol)
         or imported_name == "kernels"
     )
@@ -948,10 +949,9 @@ def test_feature_fire_doors_and_vendor_isolation() -> None:
                 if part in ("_nvidia", "_amd"):
                     owner = ".".join(["piper_kernels", *parts[:idx]])
                     is_own_vendor = src_pkg == owner or src_pkg.startswith(owner + ".")
-                    is_shared_toolbox_vendor = (
-                        owner.startswith("piper_kernels.attention._kernels")
-                        or owner == "piper_kernels.weights.trellis"
-                    )
+                    is_shared_toolbox_vendor = owner.startswith(
+                        "piper_kernels.attention._kernels"
+                    ) or owner in ("piper_kernels._triton", "piper_kernels.weights.trellis")
                     if not is_own_vendor and not is_shared_toolbox_vendor:
                         vendor_leaks.add(
                             (src_feature, ".".join(["piper_kernels", *parts[: idx + 1]]))
@@ -1125,8 +1125,8 @@ def test_test_private_import_ratchet() -> None:
         guidance=(
             "tests may import public APIs, *.reference, *.contracts, "
             "piper_kernels._triton.targets, public vendor tuning/backend seams, and "
-            "(in test_*compile*.py only) public *.kernels + _triton.amd_compiler_workarounds "
-            "(see docs/dev/testing-and-bugs.md#writing-tests)"
+            "(in test_*compile*.py only) public *.kernels + _triton.primitives + "
+            "_triton.amd_compiler_workarounds (see docs/dev/testing-and-bugs.md#writing-tests)"
         ),
     )
 
@@ -3055,6 +3055,238 @@ def test_vendor_kernels_are_pure_gpu_compute() -> None:
         "Vendor kernels/ packages must stay pure GPU compute (zero torch, zero device_context, "
         "zero tuning/backend/launch imports, zero arch predicates — see docs/dev/accelerators.md): "
         f"{offenders}"
+    )
+
+
+def _is_device_dsl_decorator(dec: ast.expr) -> bool:
+    """Return whether ``dec`` marks a Triton/Gluon JIT function or Gluon DSL builtin."""
+    return _is_jit_decorator(dec) or (isinstance(dec, ast.Attribute) and dec.attr == "builtin")
+
+
+def _all_torch_imports(tree: ast.AST) -> list[int]:
+    """Return sorted line numbers of any ``torch`` import (runtime or TYPE_CHECKING)."""
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Import)
+            and any(
+                alias.name == "torch" or alias.name.startswith("torch.") for alias in node.names
+            )
+        ) or (
+            isinstance(node, ast.ImportFrom)
+            and node.module
+            and (node.module == "torch" or node.module.startswith("torch."))
+        ):
+            lines.append(node.lineno)
+    return sorted(lines)
+
+
+def _l0_jit_purity_violations(
+    source: str,
+    imported_modules: AbstractSet[str],
+    pure_l0_jit_modules: AbstractSet[str],
+    filename: str = "<string>",
+) -> list[str]:
+    """Return pure-GPU compute violations for a Layer 0 module containing ``@jit`` code."""
+    tree = _parse_source_ast(source, filename)
+    issues = _pure_gpu_kernel_violations(
+        source,
+        imported_modules,
+        banned_modules=frozenset(),
+        host_target="a non-@jit L0 host module",
+        filename=filename,
+    )
+    runtime_torch = set(_runtime_torch_imports(tree))
+    for lineno in _all_torch_imports(tree):
+        if lineno not in runtime_torch:
+            issues.append(
+                f"L{lineno}: torch import inside TYPE_CHECKING (move host types into a "
+                "non-@jit L0 host module)"
+            )
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not any(_is_device_dsl_decorator(dec) for dec in node.decorator_list):
+                issues.append(
+                    f"L{node.lineno}: non-@jit host function {node.name!r} in L0 @jit module "
+                    "(move host code into a sibling non-@jit L0 host module)"
+                )
+        elif isinstance(node, ast.ClassDef):
+            issues.append(
+                f"L{node.lineno}: class {node.name!r} in L0 @jit module "
+                "(move host types into a sibling non-@jit L0 host module)"
+            )
+    for mod in sorted(imported_modules):
+        if mod not in pure_l0_jit_modules:
+            issues.append(
+                f"imports non-@jit internal module {mod!r} "
+                "(L0 @jit modules may only import other pure-@jit L0 modules)"
+            )
+    return issues
+
+
+def test_l0_jit_modules_are_pure_gpu_compute() -> None:
+    """Keep Layer 0 @triton.jit / @gluon.jit modules 100% pure GPU compute (zero allowlist)."""
+    adjacency = _build_src_module_graph()
+    l0_jit_paths: dict[str, Path] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        top = rel.parts[0].removesuffix(".py")
+        if top not in _L0_SHARED_MODULES:
+            continue
+        tree = _parse_file_ast(path)
+        if not _has_jit_decorator(tree):
+            continue
+        parts = list(rel.parts)
+        parts = (
+            parts[:-1]
+            if parts[-1] == "__init__.py"
+            else [*parts[:-1], parts[-1].removesuffix(".py")]
+        )
+        mod_name = ".".join(["piper_kernels", *parts])
+        l0_jit_paths[mod_name] = path
+
+    pure_l0_jit_modules = frozenset(l0_jit_paths)
+    assert len(pure_l0_jit_modules) >= 13, (
+        f"Expected at least 13 Layer 0 @jit modules, found {sorted(pure_l0_jit_modules)}"
+    )
+
+    offenders: dict[str, list[str]] = {}
+    for mod_name, path in sorted(l0_jit_paths.items()):
+        rel = path.relative_to(_SRC_ROOT).as_posix()
+        issues = _l0_jit_purity_violations(
+            _read_text(path),
+            adjacency.get(mod_name, frozenset()),
+            pure_l0_jit_modules,
+            rel,
+        )
+        if issues:
+            offenders[rel] = issues
+
+    assert not offenders, (
+        "Layer 0 @triton.jit / @gluon.jit modules must stay 100% pure GPU compute "
+        "(zero torch imports, zero device_context, zero host functions/classes, and "
+        "zero imports of non-@jit internal modules — see docs/dev/accelerators.md): "
+        f"{offenders}"
+    )
+
+
+def test_l0_jit_purity_checker_catches_host_code_and_transitive_imports() -> None:
+    """Verify _l0_jit_purity_violations rejects torch, host defs, and non-@jit L0 imports."""
+    pure_mods = frozenset({"piper_kernels._triton.primitives"})
+    good = (
+        "import triton\n"
+        "import triton.language as tl\n"
+        "from triton.experimental.gluon.language import _core as gl_core\n"
+        "@gl_core.builtin\n"
+        "def _b(_semantic=None): pass\n"
+        "@triton.jit\n"
+        "def f(x): return x\n"
+    )
+    assert (
+        _l0_jit_purity_violations(
+            good,
+            frozenset({"piper_kernels._triton.primitives"}),
+            pure_mods,
+        )
+        == []
+    )
+
+    bad_host = (
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    import torch\n"
+        "import triton\n"
+        "@triton.jit\n"
+        "def k(x): return x\n"
+        "def launch(x): return device_context(x)\n"
+        "class Helper: pass\n"
+    )
+    issues = _l0_jit_purity_violations(
+        bad_host,
+        frozenset({"piper_kernels._triton.runtime"}),
+        pure_mods,
+    )
+    joined = "\n".join(issues)
+    assert "torch import inside TYPE_CHECKING" in joined
+    assert "device_context" in joined
+    assert "non-@jit host function 'launch'" in joined
+    assert "class 'Helper'" in joined
+    assert "imports non-@jit internal module 'piper_kernels._triton.runtime'" in joined
+
+
+def test_package_inits_do_not_launch_kernels() -> None:
+    """Forbid @jit decorators, device_context, and subscript kernel launches in __init__.py."""
+    offenders: dict[str, list[str]] = {}
+    for path in _iter_python_files(_SRC_ROOT):
+        if path.name != "__init__.py":
+            continue
+        rel = path.relative_to(_SRC_ROOT).as_posix()
+        tree = _parse_file_ast(path)
+        issues: list[str] = []
+        if _has_jit_decorator(tree):
+            issues.append("contains @jit/@autotune decorator")
+        for lineno in _device_context_lines(tree):
+            issues.append(f"L{lineno}: references device_context (move launches into dispatch.py)")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript):
+                issues.append(f"L{node.lineno}: native subscript kernel launch in __init__.py")
+        if issues:
+            offenders[rel] = issues
+
+    assert not offenders, (
+        "Package __init__.py modules must stay thin facades/docstrings and never launch GPU "
+        f"kernels or touch device_context (move launchers to dispatch.py): {offenders}"
+    )
+
+
+def test_l0_layout_conventions() -> None:
+    """Enforce Layer 0 file-naming, vendor-folder, and validation purity conventions."""
+    offenders: dict[str, list[str]] = {}
+    triton_root = _SRC_ROOT / "_triton"
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        top = rel.parts[0].removesuffix(".py")
+        if top not in _L0_SHARED_MODULES:
+            continue
+        issues: list[str] = []
+        if rel.stem.endswith(("_host", "_kernels")):
+            issues.append(
+                f"disallowed ad-hoc L0 filename {rel.name!r} "
+                "(use dispatch.py / kernels.py / grid.py / runtime.py or vendor subfolders)"
+            )
+        if path.parent == triton_root and rel.name not in (
+            "__init__.py",
+            "amd_compiler_workarounds.py",
+        ):
+            lower_stem = rel.stem.lower()
+            if "nvidia" in lower_stem or "amd" in lower_stem:
+                issues.append(
+                    f"flat vendor filename {rel.name!r} at _triton/ root "
+                    "(move into _triton/_nvidia/ or _triton/_amd/)"
+                )
+        if rel.name == "validation.py":
+            issues.extend(
+                _four_role_ops_validation_purity_violations(
+                    _read_text(path),
+                    role="validation",
+                    import_targets=_resolve_src_import_targets(path),
+                    filename=rel.as_posix(),
+                )
+            )
+        if issues:
+            offenders[rel.as_posix()] = issues
+
+    for vendor in ("_nvidia", "_amd"):
+        init_path = triton_root / vendor / "__init__.py"
+        rel = init_path.relative_to(_SRC_ROOT).as_posix()
+        issues = _vendor_init_docstring_only_violations(_read_text(init_path), rel)
+        if issues:
+            offenders[rel] = issues
+
+    assert not offenders, (
+        "Layer 0 packages must avoid ad-hoc *_host.py/*_kernels.py and flat vendor filenames, "
+        "keep _triton/_{nvidia,amd}/__init__.py docstring-only, and keep L0 validation.py "
+        f"Triton/device_context/dispatch-free (see docs/dev/accelerators.md): {offenders}"
     )
 
 

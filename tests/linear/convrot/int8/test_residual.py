@@ -8,7 +8,6 @@ import triton
 from _accelerators import exact_sm120_available, mock_cuda_target, sm8x_available
 
 from piper_kernels import _residual
-from piper_kernels._residual import triton as residual_kernels
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 
 pytestmark = [
@@ -103,7 +102,7 @@ def test_residual_projection_preserves_math_and_storage(
     )
     reference = _clone_residual(residual)
     expected = reference.output
-    residual_kernels.apply_residual_add(materialized, reference, start)
+    _residual.apply_residual_add_triton(materialized, reference, start)
     wanted = original_base.view(-1, features)[start : start + rows].double()
     if residual.reusable is not None:
         previous = original_output.view(-1, features)[start : start + rows].double()
@@ -138,9 +137,9 @@ def test_residual_projection_preserves_math_and_storage(
     else:
         assert gluon_kernel_name not in launched
     if dtype is torch.float32 or (not exact_sm120_available() and not expected_gluon):
-        assert "_residual_add_kernel" in launched
+        assert "residual_add_kernel" in launched
     else:
-        assert "_residual_add_kernel" not in launched
+        assert "residual_add_kernel" not in launched
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -172,7 +171,7 @@ def test_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
     reference = _clone_residual(residual)
     projection = dispatch.linear_prepared(*args)
     rows, features = projection.shape
-    residual_kernels.apply_residual_add(projection, reference, start)
+    _residual.apply_residual_add_triton(projection, reference, start)
     launched: list[str] = []
     monkeypatch.setattr(
         triton.knobs.runtime,
@@ -189,7 +188,7 @@ def test_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
     )
     assert actual.data_ptr() == output.data_ptr()
     torch.testing.assert_close(residual.output, reference.output, rtol=0, atol=0)
-    assert "_residual_add_kernel" in launched
+    assert "residual_add_kernel" in launched
     assert torch.equal(scratch, projection)
 
 
@@ -213,7 +212,7 @@ def test_sm120_tma_residual_falls_back_to_triton_for_unaligned_operands(dtype, c
     original_base = residual.base.clone()
     reference = _clone_residual(residual)
     materialized = dispatch.linear_prepared(qdata, scales, weight, weight_scales, bias, dtype)
-    residual_kernels.apply_residual_add(materialized, reference, start)
+    _residual.apply_residual_add_triton(materialized, reference, start)
     launched: list[str] = []
     monkeypatch.setattr(
         triton.knobs.runtime,
@@ -229,10 +228,10 @@ def test_sm120_tma_residual_falls_back_to_triton_for_unaligned_operands(dtype, c
     assert "int8_tma_residual_gemm_kernel" not in launched
     assert "int8_async_copy_residual_gemm_kernel" not in launched
     if exact_sm120_available():
-        assert "_residual_add_kernel" not in launched
+        assert "residual_add_kernel" not in launched
         assert any(name.endswith("int8_residual_gemm_kernel") for name in launched)
     else:
-        assert "_residual_add_kernel" in launched
+        assert "residual_add_kernel" in launched
 
 
 def test_sm120_tma_residual_compiles_once_across_row_counts_and_offsets(monkeypatch):
@@ -306,7 +305,7 @@ def test_sm120_tma_residual_supports_cuda_graph_capture_and_replay(monkeypatch):
     residual.reusable.update.copy_(initial_update)
     reference = _clone_residual(residual)
     materialized = dispatch.linear_prepared(qdata, scales, weight, weight_scales, bias, dtype)
-    residual_kernels.apply_residual_add(materialized, reference, start)
+    _residual.apply_residual_add_triton(materialized, reference, start)
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(residual.output, reference.output, atol=0, rtol=0)

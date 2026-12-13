@@ -12,12 +12,15 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 import triton
 
-from piper_kernels._rms_norm import rms_norm_impl
-from piper_kernels._rms_norm.triton import _collapse_1d_elem_stride, _collapse_2d_row_stride
+from piper_kernels._rms_norm import (
+    collapse_1d_elem_stride,
+    collapse_2d_row_stride,
+    rms_norm_impl,
+)
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
-from piper_kernels._triton.warp32 import warp32_launch_config
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from .contracts import (
@@ -176,7 +179,7 @@ def _layout_supports_fused_int8(
         and 0 < rank <= HC_PREPARE_INT8_MAX_RANK
         and x.stride(-1) == 1
         and (num_streams == 1 or x.stride(-2) == hidden_dim)
-        and _collapse_2d_row_stride(x, trailing_dims=2) is not None
+        and collapse_2d_row_stride(x, trailing_dims=2) is not None
         and all(b is None or b.stride(0) == 1 for b in (down_bias, up_bias, inject_bias))
     )
 
@@ -239,13 +242,13 @@ def _optional_row_stride(
         return 0
     if tensor.stride(-1) != 1:
         return None
-    return _collapse_2d_row_stride(tensor, trailing_dims=trailing_dims)
+    return collapse_2d_row_stride(tensor, trailing_dims=trailing_dims)
 
 
 def _optional_elem_stride(tensor: torch.Tensor | None) -> int | torch.SymInt | None:
     if tensor is None:
         return 0
-    return _collapse_1d_elem_stride(tensor)
+    return collapse_1d_elem_stride(tensor)
 
 
 def apply_hc_prologue_standalone(x: torch.Tensor, prologue: HcPrologue) -> torch.Tensor:
@@ -308,7 +311,7 @@ def _resolve_stream_stage1_strides(
         up_src = residual if residual is not None else x
         if num_streams > 1 and up_src.stride(-2) != hidden_dim:
             return None
-        sx_up = _collapse_2d_row_stride(up_src, trailing_dims=2)
+        sx_up = collapse_2d_row_stride(up_src, trailing_dims=2)
     if sx_up is None:
         return None
     if norm_weight is not None and norm_weight.ndim == 2:

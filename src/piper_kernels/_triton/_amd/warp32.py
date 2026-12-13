@@ -1,11 +1,10 @@
-"""AMD RDNA4 wave32 ``ds_bpermute_b32`` ISA primitive and grid helper."""
+"""AMD RDNA4 wave32 ``ds_bpermute_b32`` and ``v_dot4_i32_i8`` ISA primitives."""
 
 # Triton's inline-asm helpers lack complete type stubs.
 # pyright: reportArgumentType=false, reportCallIssue=false, reportInvalidTypeForm=false
 
 from __future__ import annotations
 
-import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
@@ -29,12 +28,6 @@ def bperm_bfly4_f32(v0, v1, v2, v3, lane, xor_mask: tl.constexpr):
         is_pure=True,
         pack=1,
     )
-
-
-def rdna4_wave32_grid_x(rows: int | torch.SymInt, num_warps: int) -> int | torch.SymInt:
-    """Dodge gfx1201 exact multiples of 2048 waves with a branchless SymInt-safe grid."""
-    step = 2048 // num_warps
-    return rows + (step - 1 - (rows % step)) // (step - 1)
 
 
 @triton.jit
@@ -72,4 +65,4 @@ def dot4_i8_s32_amd(a_u32, b_u32, acc_i32):
     )
 
 
-__all__ = ["bperm_bfly4_f32", "dot4_i8_s32_amd", "pack4_i8_u32_amd", "rdna4_wave32_grid_x"]
+__all__ = ["bperm_bfly4_f32", "dot4_i8_s32_amd", "pack4_i8_u32_amd"]

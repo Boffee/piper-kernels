@@ -8,7 +8,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._residual.triton import add_residual
+from piper_kernels._residual.kernels import add_residual
 from piper_kernels._triton.primitives import splitk_tile_bounds
 
 INT8_SPLITK_REDUCE_BLOCK_N = 256

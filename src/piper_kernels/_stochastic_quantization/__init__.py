@@ -13,7 +13,7 @@ primitives that express the same rounding inside a kernel.
 
 import torch
 
-__all__ = ["signed_seed", "stochastic_codebook_indices", "stochastic_round_to_int"]
+__all__ = ["seed_argument", "signed_seed", "stochastic_codebook_indices", "stochastic_round_to_int"]
 
 
 def signed_seed(seed: int) -> int:
@@ -29,6 +29,19 @@ def signed_seed(seed: int) -> int:
     if not 0 <= seed < (1 << 64):
         raise ValueError(f"rounding seed must be an unsigned 64-bit integer, got {seed}")
     return seed if seed < (1 << 63) else seed - (1 << 64)
+
+
+def seed_argument(seed: int | None) -> int:
+    """Return a launch-safe signed scalar with an unsigned seed's uint64 bits.
+
+    For a caller launching a kernel directly with the seed it was given. A
+    caller whose seed has already crossed an operator boundary holds the signed
+    form and passes it through, supplying 0 for no seed; narrowing it again
+    would reject it here.
+    """
+    if seed is None:
+        return 0
+    return signed_seed(seed)
 
 
 def _uniform(

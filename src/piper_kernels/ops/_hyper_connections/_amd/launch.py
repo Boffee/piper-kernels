@@ -11,9 +11,9 @@ from dataclasses import dataclass
 import torch
 import triton
 
+from piper_kernels._triton._amd.grid import rdna4_wave32_grid_x
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.warp32 import rdna4_wave32_grid_x
 
 from ..contracts import HcPrepareInt8M1Operands
 from .kernels import hc_down_int8_m1_amd_kernel, hc_up_mix_int8_m1_amd_kernel

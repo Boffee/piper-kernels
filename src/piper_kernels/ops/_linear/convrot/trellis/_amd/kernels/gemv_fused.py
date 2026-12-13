@@ -19,7 +19,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.extra import libdevice
 
-from piper_kernels._triton._amd_gluon_wave32 import gluon_wave32_basis
+from piper_kernels._triton._amd.gluon_wave32 import gluon_wave32_basis
 from piper_kernels.weights.trellis._amd.b64 import (
     decode_lds_half,
     load_b64_evict,

@@ -23,7 +23,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton._amd_gluon_wave32 import (
+from piper_kernels._triton._amd.gluon_wave32 import (
     fence_accs,
     gluon_wave32_basis,
     load_xq_smem_m,

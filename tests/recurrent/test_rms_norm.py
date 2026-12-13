@@ -14,7 +14,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels._rms_norm import triton as rms_norm_triton
+from piper_kernels import _rms_norm as rms_norm_triton
 from piper_kernels._rms_norm.reference import (
     apply_residual_combine_reference,
     rms_norm_reference,
