@@ -4,8 +4,8 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._amd import _policy as amd_policy
 from ._amd import gluon as _amd_projection
+from ._amd import policy as amd_policy
 from ._interfaces import ProjectionBackend
 from ._nvidia import gluon as _nvidia_projection
 from ._nvidia import policy as nvidia_projection_policy

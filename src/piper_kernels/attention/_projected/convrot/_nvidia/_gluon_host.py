@@ -10,14 +10,9 @@ from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 from piper_kernels._triton._nvidia import tma as linear_tma
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._launch import resolve_row_block_launches
-from ._policy import (
-    GLUON_BLOCK_M,
-    NvidiaExecutionPlan,
-    ProjectionOperation,
-)
+from .._launch import ProjectionOperation, resolve_row_block_launches
+from ._isa import GLUON_BLOCK_M, HEAD_DIM
 
-HEAD_DIM = 128
 BLOCK_M = GLUON_BLOCK_M
 
 
@@ -30,8 +25,8 @@ def operands_aligned(input_qdata: torch.Tensor, weight_qdata: torch.Tensor) -> b
     )
 
 
-def resolve_execution_plan(
-    select_plan: Callable[..., NvidiaExecutionPlan],
+def resolve_execution_plan[PlanT](
+    select_plan: Callable[..., PlanT],
     input_qdata: torch.Tensor,
     weight_qdata: torch.Tensor,
     *,
@@ -39,8 +34,8 @@ def resolve_execution_plan(
     head_dim: int,
     rotary_dim: int = 0,
     target: AcceleratorTarget | None = None,
-    execution_plan: NvidiaExecutionPlan | None = None,
-) -> NvidiaExecutionPlan:
+    execution_plan: PlanT | None = None,
+) -> PlanT:
     """Return ``execution_plan`` or resolve an NVIDIA Gluon/Triton plan from operands."""
     if execution_plan is not None:
         return execution_plan
@@ -60,17 +55,17 @@ def resolve_execution_plan(
 def resolve_operands(
     input_qdata: torch.Tensor,
     weight_qdata: torch.Tensor,
-    execution_plan: NvidiaExecutionPlan,
+    kernel: str,
 ) -> tuple[torch.Tensor | TensorDescriptor, torch.Tensor | TensorDescriptor]:
-    """Return TMA descriptors or raw tensor operands matching ``execution_plan.kernel``."""
-    if execution_plan.kernel == "gluon_tma":
+    """Return TMA descriptors or raw tensor operands matching ``kernel``."""
+    if kernel == "gluon_tma":
         return (
             linear_tma.build_matrix_descriptor(input_qdata, BLOCK_M),
             linear_tma.build_matrix_descriptor(weight_qdata, HEAD_DIM),
         )
-    if execution_plan.kernel == "gluon_async_copy":
+    if kernel == "gluon_async_copy":
         return input_qdata, weight_qdata
-    raise ValueError(f"Unsupported Gluon projection kernel: {execution_plan.kernel}")
+    raise ValueError(f"Unsupported Gluon projection kernel: {kernel}")
 
 
 def launch_row_blocks(

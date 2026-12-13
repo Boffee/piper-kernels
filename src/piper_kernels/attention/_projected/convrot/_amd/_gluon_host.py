@@ -8,13 +8,8 @@ import torch
 
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 
-from .._launch import ProjectionExecutionPlan, resolve_row_block_launches
-from ._policy import (
-    GLUON_BLOCK_M,
-    TILE_ROWS,
-    AmdExecutionPlan,
-    ProjectionOperation,
-)
+from .._launch import ProjectionExecutionPlan, ProjectionOperation, resolve_row_block_launches
+from ._isa import GLUON_BLOCK_M, TILE_ROWS
 
 _BUFFER_OFFSET_LIMIT = 1 << 31
 
@@ -55,8 +50,8 @@ def operands_aligned(
     )
 
 
-def select_execution_plan(
-    select_plan: Callable[..., AmdExecutionPlan],
+def select_execution_plan[PlanT: ProjectionExecutionPlan](
+    select_plan: Callable[..., PlanT],
     input_qdata: torch.Tensor,
     weight_qdata: torch.Tensor,
     *,
@@ -67,7 +62,7 @@ def select_execution_plan(
     allow_gluon: bool = True,
     output_element_bytes: int = 1,
     **policy_kwargs: object,
-) -> AmdExecutionPlan:
+) -> PlanT:
     """Resolve operand metadata and select an RDNA4 Gluon or Triton plan."""
     sequence_length = input_qdata.shape[1]
     resolved_storage_sequence = (
@@ -101,8 +96,8 @@ def select_execution_plan(
     )
 
 
-def resolve_execution_plan(
-    select_plan: Callable[..., AmdExecutionPlan],
+def resolve_execution_plan[PlanT: ProjectionExecutionPlan](
+    select_plan: Callable[..., PlanT],
     input_qdata: torch.Tensor,
     weight_qdata: torch.Tensor,
     *,
@@ -114,7 +109,7 @@ def resolve_execution_plan(
     allow_gluon: bool = True,
     output_element_bytes: int = 1,
     **policy_kwargs: object,
-) -> tuple[ProjectionExecutionPlan, AmdExecutionPlan | None]:
+) -> tuple[ProjectionExecutionPlan, ProjectionExecutionPlan | None]:
     """Return ``(plan, gluon_plan)`` where ``gluon_plan`` is set iff RDNA4 Gluon applies."""
     plan: ProjectionExecutionPlan = (
         select_execution_plan(
@@ -132,9 +127,7 @@ def resolve_execution_plan(
         if execution_plan is None
         else execution_plan
     )
-    gluon_plan = (
-        plan if allow_gluon and isinstance(plan, AmdExecutionPlan) and plan.uses_gluon else None
-    )
+    gluon_plan = plan if allow_gluon and plan.uses_gluon else None
     return plan, gluon_plan
 
 

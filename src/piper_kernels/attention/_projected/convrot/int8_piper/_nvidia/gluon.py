@@ -35,10 +35,10 @@ from piper_kernels.attention._piper import dispatch as piper_quantization
 
 from ..._nvidia import _fragments as fragments
 from ..._nvidia import _gluon_host as gluon_host
-from ..._nvidia._policy import NvidiaExecutionPlan, ProjectionOperation
 from .. import triton as projection
 from .._interfaces import KeyOutput, QueryOutput, ValueOutput
 from . import policy
+from .policy import NvidiaExecutionPlan, ProjectionOperation
 
 linear_gluon = fragments.linear_gluon
 
@@ -344,7 +344,7 @@ def _project_query_gluon(
 
     with device_context(input_qdata.device):
         input_operand, weight_operand = gluon_host.resolve_operands(
-            input_qdata, weight_qdata, execution_plan
+            input_qdata, weight_qdata, execution_plan.kernel
         )
 
         def launch(row_blocks: int, row_block_offset: int, *, mask_rows: bool) -> None:
@@ -402,7 +402,7 @@ def _project_key_gluon(
 
     with device_context(input_qdata.device):
         input_operand, weight_operand = gluon_host.resolve_operands(
-            input_qdata, weight_qdata, execution_plan
+            input_qdata, weight_qdata, execution_plan.kernel
         )
 
         def launch(row_blocks: int, row_block_offset: int, *, mask_rows: bool) -> None:
@@ -468,7 +468,7 @@ def _project_value_gluon(
             out=mean,
         )
         input_operand, weight_operand = gluon_host.resolve_operands(
-            input_qdata, weight_qdata, execution_plan
+            input_qdata, weight_qdata, execution_plan.kernel
         )
 
         def launch(row_blocks: int, row_block_offset: int, *, mask_rows: bool) -> None:

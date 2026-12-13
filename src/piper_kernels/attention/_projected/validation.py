@@ -6,13 +6,10 @@ from dataclasses import dataclass
 from typing import Literal, TypeGuard, cast
 
 import torch
-from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import tensors_may_overlap, validate_positive_finite_float
-from piper_kernels.attention._piper import dispatch as _piper_dispatch
 from piper_kernels.attention._sparse_piper import SparsePiperAttention
 from piper_kernels.attention._sparse_piper.validation import (
     validate_block_lengths,
@@ -80,6 +77,23 @@ def _is_nonnegative_int(value: object) -> TypeGuard[int]:
     return type(value) is int and value >= 0
 
 
+def _is_strided_float(
+    tensor: object,
+    *,
+    device: torch.device,
+    shape: tuple[int | torch.SymInt, ...] | None = None,
+    dtype: torch.dtype | None = None,
+) -> TypeGuard[torch.Tensor]:
+    return (
+        isinstance(tensor, torch.Tensor)
+        and tensor.layout is torch.strided
+        and tensor.is_floating_point()
+        and tensor.device == device
+        and (dtype is None or tensor.dtype is dtype)
+        and (shape is None or tuple(tensor.shape) == shape)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class WeightsSpec:
     """Validated Q/K/V/O projection weights and optional biases."""
@@ -136,30 +150,6 @@ class ResidualSpec:
     python_indexing: bool
     out: torch.Tensor | None
     out_aliases_operand: bool
-
-
-@dataclass(frozen=True, slots=True)
-class TransformInputs:
-    """Raw caller-supplied Q/K normalization and RoPE arguments."""
-
-    q_norm_weight: torch.Tensor | None
-    k_norm_weight: torch.Tensor | None
-    qk_norm: bool
-    norm_eps: float
-    cos: torch.Tensor | None
-    sin: torch.Tensor | None
-    kv_cos: torch.Tensor | None
-    kv_sin: torch.Tensor | None
-
-
-@dataclass(frozen=True, slots=True)
-class ModeInputs:
-    """Raw caller-supplied attention backend, causality, and sliding-window arguments."""
-
-    attention: ProjectedAttentionBackend
-    is_causal: bool
-    window_left: int | None
-    window_right: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,13 +229,7 @@ def _validate_weight(
     if bias is not None:
         if not isinstance(bias, torch.Tensor):
             raise TypeError(f"projected_attention {name}_bias must be a torch.Tensor or None")
-        if (
-            bias.ndim != 1
-            or bias.shape[0] != out_features
-            or bias.layout is not torch.strided
-            or not bias.is_floating_point()
-            or bias.device != device
-        ):
+        if not _is_strided_float(bias, device=device, shape=(out_features,)):
             raise ValueError(
                 f"projected_attention {name}_bias must be a 1-D strided floating-point tensor "
                 f"of length {out_features} on {device}"
@@ -296,57 +280,59 @@ def _validate_rope_pair(
         )
 
 
-def _validate_transform(
-    raw: TransformInputs,
+def _validate_transform(  # noqa: PLR0913
     *,
+    q_norm_weight: torch.Tensor | None,
+    k_norm_weight: torch.Tensor | None,
+    qk_norm: bool,
+    norm_eps: float,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    kv_cos: torch.Tensor | None,
+    kv_sin: torch.Tensor | None,
     kv_input: torch.Tensor | None,
     seq_q: int | torch.SymInt,
     seq_kv: int | torch.SymInt,
     head_dim: int,
     device: torch.device,
 ) -> TransformSpec:
-    if not isinstance(raw.qk_norm, bool):
+    if not isinstance(qk_norm, bool):
         raise TypeError("projected_attention qk_norm must be boolean")
-    q_use_norm = raw.qk_norm or (raw.q_norm_weight is not None)
-    k_use_norm = raw.qk_norm or (raw.k_norm_weight is not None)
+    q_use_norm = qk_norm or (q_norm_weight is not None)
+    k_use_norm = qk_norm or (k_norm_weight is not None)
     for name, tensor in (
-        ("q_norm_weight", raw.q_norm_weight),
-        ("k_norm_weight", raw.k_norm_weight),
+        ("q_norm_weight", q_norm_weight),
+        ("k_norm_weight", k_norm_weight),
     ):
         if tensor is None:
             continue
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(f"projected_attention {name} must be a torch.Tensor or None")
-        if (
-            tuple(tensor.shape) != (head_dim,)
-            or tensor.layout is not torch.strided
-            or not tensor.is_floating_point()
-            or tensor.device != device
-        ):
+        if not _is_strided_float(tensor, device=device, shape=(head_dim,)):
             raise ValueError(
                 f"projected_attention {name} must be a 1-D strided floating-point tensor "
                 f"of length {head_dim} on {device}"
             )
     if q_use_norm or k_use_norm:
         validate_positive_finite_float(
-            raw.norm_eps, "projected_attention norm_eps must be finite and positive"
+            norm_eps, "projected_attention norm_eps must be finite and positive"
         )
-    if (raw.cos is None) != (raw.sin is None):
+    if (cos is None) != (sin is None):
         raise ValueError("projected_attention cos and sin must both be provided or both None")
-    if (raw.kv_cos is None) != (raw.kv_sin is None):
+    if (kv_cos is None) != (kv_sin is None):
         raise ValueError("projected_attention kv_cos and kv_sin must both be provided or both None")
-    k_cos = (raw.cos if raw.kv_cos is None else raw.kv_cos) if kv_input is None else raw.kv_cos
-    k_sin = (raw.sin if raw.kv_sin is None else raw.kv_sin) if kv_input is None else raw.kv_sin
-    _validate_rope_pair("Q", raw.cos, raw.sin, expected_seq=seq_q, head_dim=head_dim, device=device)
+    k_cos = (cos if kv_cos is None else kv_cos) if kv_input is None else kv_cos
+    k_sin = (sin if kv_sin is None else kv_sin) if kv_input is None else kv_sin
+    _validate_rope_pair("Q", cos, sin, expected_seq=seq_q, head_dim=head_dim, device=device)
     _validate_rope_pair("K", k_cos, k_sin, expected_seq=seq_kv, head_dim=head_dim, device=device)
     return TransformSpec(
-        q_norm_weight=raw.q_norm_weight,
-        k_norm_weight=raw.k_norm_weight,
+        q_norm_weight=q_norm_weight,
+        k_norm_weight=k_norm_weight,
         q_use_norm=q_use_norm,
         k_use_norm=k_use_norm,
-        norm_eps=raw.norm_eps,
-        cos=raw.cos,
-        sin=raw.sin,
+        norm_eps=norm_eps,
+        cos=cos,
+        sin=sin,
         k_cos=k_cos,
         k_sin=k_sin,
     )
@@ -383,12 +369,8 @@ def _validate_sparse_coarse(
         raise ValueError("projected_attention coarse_key_blocks must be positive or None")
     if spec.coarse_gate is not None:
         expected_shape = (batch, seq_q, q_heads, head_dim)
-        if (
-            not isinstance(spec.coarse_gate, torch.Tensor)
-            or spec.coarse_gate.shape != expected_shape
-            or spec.coarse_gate.dtype is not dtype
-            or spec.coarse_gate.device != device
-            or spec.coarse_gate.layout is not torch.strided
+        if not _is_strided_float(
+            spec.coarse_gate, device=device, shape=expected_shape, dtype=dtype
         ):
             raise ValueError(
                 f"coarse_gate must be a strided {dtype} tensor of shape "
@@ -516,19 +498,7 @@ def _validate_piper_dense_backend(
             "projected_attention(..., attention='piper') requires head_dim 64 or 128, "
             f"got {head_dim}"
         )
-    if ref_tensor.device.type == "meta":
-        return
-    is_compiling = torch.compiler.is_compiling()
-    is_standalone_fake = (not is_compiling) and (detect_fake_mode((ref_tensor,)) is not None)
-    if is_standalone_fake:
-        if ref_tensor.device.type != "cuda":
-            raise ValueError(
-                "projected_attention(..., attention='piper') requires a supported "
-                f"NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {ref_tensor.device}"
-            )
-        return
-    target = AcceleratorTarget.from_device(ref_tensor.device)
-    if not _piper_dispatch.supports_target(target):
+    if ref_tensor.device.type not in ("cuda", "meta"):
         raise ValueError(
             "projected_attention(..., attention='piper') requires a supported "
             f"NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {ref_tensor.device}"
@@ -598,10 +568,13 @@ def _parse_primary_input(input: torch.Tensor | PreparedActivation) -> _PrimaryIn
     return primary
 
 
-def _validate_attention_mode(
+def _validate_attention_mode(  # noqa: PLR0913
     spec: SparseSpec,
-    mode: ModeInputs,
     *,
+    attention: ProjectedAttentionBackend,
+    is_causal: bool,
+    window_left: int | None,
+    window_right: int | None,
     primary: _PrimaryInput,
     kv_input: torch.Tensor | None,
     kv_cos: torch.Tensor | None,
@@ -609,12 +582,12 @@ def _validate_attention_mode(
     head_dim: int,
     seq_kv: int | torch.SymInt,
 ) -> tuple[ProjectedAttentionBackend, bool]:
-    resolved_attention = _parse_attention_backend(mode.attention)
-    if not isinstance(mode.is_causal, bool):
+    resolved_attention = _parse_attention_backend(attention)
+    if not isinstance(is_causal, bool):
         raise TypeError("projected_attention is_causal must be boolean")
-    if mode.window_left is not None and not _is_nonnegative_int(mode.window_left):
+    if window_left is not None and not _is_nonnegative_int(window_left):
         raise ValueError("projected_attention window_left must be None or a nonnegative integer")
-    if mode.window_right is not None and not _is_nonnegative_int(mode.window_right):
+    if window_right is not None and not _is_nonnegative_int(window_right):
         raise ValueError("projected_attention window_right must be None or a nonnegative integer")
     if spec.module is None:
         sparse_only = (
@@ -633,7 +606,7 @@ def _validate_attention_mode(
             raise ValueError(
                 "projected_attention sparse/coarse arguments require a SparsePiperAttention module"
             )
-        if mode.is_causal and primary.seq_q != seq_kv:
+        if is_causal and primary.seq_q != seq_kv:
             raise ValueError(
                 f"Causal projected_attention requires equal query and key lengths, "
                 f"got {primary.seq_q}/{seq_kv}"
@@ -649,7 +622,7 @@ def _validate_attention_mode(
         raise ValueError("Sparse projected_attention cannot be combined with attention='sdpa'")
     if kv_input is not None or kv_cos is not None:
         raise ValueError("Sparse projected_attention supports self-attention only (kv_input=None)")
-    if mode.is_causal or mode.window_left is not None or mode.window_right is not None:
+    if is_causal or window_left is not None or window_right is not None:
         raise ValueError("Sparse projected_attention supports non-causal full-range routing only")
     _validate_sparse_routing(
         spec,
@@ -683,12 +656,7 @@ def _validate_residual_gate(
         raise ValueError("residual_gate_indices requires residual_gate")
     if gate is None:
         return
-    if (
-        not isinstance(gate, torch.Tensor)
-        or gate.device != device
-        or gate.layout is not torch.strided
-        or not gate.is_floating_point()
-    ):
+    if not _is_strided_float(gate, device=device):
         raise ValueError(
             f"projected_attention residual_gate must be a strided floating-point tensor on {device}"
         )
@@ -750,13 +718,7 @@ def _validate_residual_and_out(
         if residual_gate is not None or residual_gate_indices is not None:
             raise ValueError("residual_gate and residual_gate_indices require residual")
     else:
-        if (
-            not isinstance(residual, torch.Tensor)
-            or residual.shape != out_shape
-            or residual.dtype is not dtype
-            or residual.device != device
-            or residual.layout is not torch.strided
-        ):
+        if not _is_strided_float(residual, device=device, shape=out_shape, dtype=dtype):
             raise ValueError(
                 f"projected_attention residual must be a strided {dtype} tensor of shape "
                 f"{out_shape} on {device}"
@@ -770,13 +732,7 @@ def _validate_residual_and_out(
         )
     out_aliases = False
     if out is not None:
-        if (
-            not isinstance(out, torch.Tensor)
-            or out.shape != out_shape
-            or out.dtype is not dtype
-            or out.device != device
-            or out.layout is not torch.strided
-        ):
+        if not _is_strided_float(out, device=device, shape=out_shape, dtype=dtype):
             raise ValueError(
                 f"projected_attention out must be a strided {dtype} tensor of shape "
                 f"{out_shape} on {device}"
@@ -841,12 +797,8 @@ def _validate_kv_input(
     if kv_input is None:
         return primary_input, primary.seq_q, primary.in_features
     if (
-        not isinstance(kv_input, torch.Tensor)
+        not _is_strided_float(kv_input, device=primary.device, dtype=primary.dtype)
         or kv_input.ndim != 3
-        or kv_input.layout is not torch.strided
-        or not kv_input.is_floating_point()
-        or kv_input.device != primary.device
-        or kv_input.dtype is not primary.dtype
         or kv_input.shape[0] != primary.batch
     ):
         raise ValueError(
@@ -863,13 +815,23 @@ def _validate_kv_input(
 def validate_projected_attention(  # noqa: PLR0913
     input: torch.Tensor | PreparedActivation,  # noqa: A002
     weights: WeightsSpec,
-    transform_inputs: TransformInputs,
-    mode: ModeInputs,
     sparse_spec: SparseSpec,
     *,
     head_dim: int,
     kv_input: torch.Tensor | None,
+    q_norm_weight: torch.Tensor | None,
+    k_norm_weight: torch.Tensor | None,
+    qk_norm: bool,
+    norm_eps: float,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    kv_cos: torch.Tensor | None,
+    kv_sin: torch.Tensor | None,
     scale: float | None,
+    attention: ProjectedAttentionBackend,
+    is_causal: bool,
+    window_left: int | None,
+    window_right: int | None,
     residual: torch.Tensor | None,
     residual_gate: torch.Tensor | None,
     residual_gate_indices: torch.Tensor | None,
@@ -947,7 +909,14 @@ def validate_projected_attention(  # noqa: PLR0913
         )
     )
     transform = _validate_transform(
-        transform_inputs,
+        q_norm_weight=q_norm_weight,
+        k_norm_weight=k_norm_weight,
+        qk_norm=qk_norm,
+        norm_eps=norm_eps,
+        cos=cos,
+        sin=sin,
+        kv_cos=kv_cos,
+        kv_sin=kv_sin,
         kv_input=kv_input,
         seq_q=seq_q,
         seq_kv=seq_kv,
@@ -956,10 +925,13 @@ def validate_projected_attention(  # noqa: PLR0913
     )
     resolved_attention, cg_quant = _validate_attention_mode(
         sparse_spec,
-        mode,
+        attention=attention,
+        is_causal=is_causal,
+        window_left=window_left,
+        window_right=window_right,
         primary=primary,
         kv_input=kv_input,
-        kv_cos=transform_inputs.kv_cos,
+        kv_cos=kv_cos,
         q_heads=q_heads,
         head_dim=head_dim,
         seq_kv=seq_kv,
@@ -1027,12 +999,12 @@ def validate_projected_attention(  # noqa: PLR0913
         weights.k_bias,
         weights.v_bias,
         weights.o_bias,
-        transform_inputs.q_norm_weight,
-        transform_inputs.k_norm_weight,
-        transform_inputs.cos,
-        transform_inputs.sin,
-        transform_inputs.kv_cos,
-        transform_inputs.kv_sin,
+        transform.q_norm_weight,
+        transform.k_norm_weight,
+        cos,
+        sin,
+        kv_cos,
+        kv_sin,
         sparse_spec.coarse_gate,
         sparse_spec.coarse_gate_weight,
         sparse_spec.coarse_gate_bias,
@@ -1077,9 +1049,9 @@ def validate_projected_attention(  # noqa: PLR0913
         out_features=o_out,
         eff_scale=eff_scale,
         attention=resolved_attention,
-        is_causal=mode.is_causal,
-        window_left=mode.window_left,
-        window_right=mode.window_right,
+        is_causal=is_causal,
+        window_left=window_left,
+        window_right=window_right,
         chunk_rows=chunk_rows,
         head_slices=resolved_head_slices,
         has_quantized_weight=has_quantized_weight,
@@ -1097,12 +1069,10 @@ def validate_projected_attention(  # noqa: PLR0913
 __all__ = [
     "ACTIVATION_DTYPES",
     "SDPA_SINK_DTYPES",
-    "ModeInputs",
     "ProjectedAttentionBackend",
     "ProjectedAttentionPlan",
     "ResidualSpec",
     "SparseSpec",
-    "TransformInputs",
     "TransformSpec",
     "WeightsSpec",
     "is_convrot_int8",

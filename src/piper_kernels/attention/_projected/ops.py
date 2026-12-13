@@ -15,10 +15,8 @@ from piper_kernels.attention._sparse_piper import SparsePiperAttention
 
 from .dispatch import dispatch_projected_attention
 from .validation import (
-    ModeInputs,
     ProjectedAttentionBackend,
     SparseSpec,
-    TransformInputs,
     WeightsSpec,
     validate_projected_attention,
 )
@@ -110,22 +108,6 @@ def projected_attention(  # noqa: PLR0913
     plan = validate_projected_attention(
         input,
         WeightsSpec(q_weight, k_weight, v_weight, o_weight, q_bias, k_bias, v_bias, o_bias),
-        TransformInputs(
-            q_norm_weight=q_norm_weight,
-            k_norm_weight=k_norm_weight,
-            qk_norm=qk_norm,
-            norm_eps=norm_eps,
-            cos=cos,
-            sin=sin,
-            kv_cos=kv_cos,
-            kv_sin=kv_sin,
-        ),
-        ModeInputs(
-            attention=attention,
-            is_causal=is_causal,
-            window_left=window_left,
-            window_right=window_right,
-        ),
         SparseSpec(
             module=sparse,
             key_blocks=sparse_key_blocks,
@@ -141,7 +123,19 @@ def projected_attention(  # noqa: PLR0913
         ),
         head_dim=head_dim,
         kv_input=kv_input,
+        q_norm_weight=q_norm_weight,
+        k_norm_weight=k_norm_weight,
+        qk_norm=qk_norm,
+        norm_eps=norm_eps,
+        cos=cos,
+        sin=sin,
+        kv_cos=kv_cos,
+        kv_sin=kv_sin,
         scale=scale,
+        attention=attention,
+        is_causal=is_causal,
+        window_left=window_left,
+        window_right=window_right,
         residual=residual,
         residual_gate=residual_gate,
         residual_gate_indices=residual_gate_indices,

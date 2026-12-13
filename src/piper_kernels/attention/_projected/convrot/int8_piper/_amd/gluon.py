@@ -19,10 +19,10 @@ from piper_kernels.attention._piper import dispatch as piper_quantization
 
 from ..._amd import _fragments as fragments
 from ..._amd import _gluon_host as gluon_host
-from ..._amd import _policy as amd_policy
 from ..._launch import ProjectionExecutionPlan
 from .. import triton as projection
 from .._interfaces import KeyOutput, QueryOutput, ValueOutput
+from . import policy as amd_policy
 
 _DO_NOT_SPECIALIZE_VALUE = (*fragments.DO_NOT_SPECIALIZE, "chunk_count")
 
