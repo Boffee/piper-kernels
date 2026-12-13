@@ -10,9 +10,7 @@
       "rebalance_warps": 8
     },
     "s3_fifo": {
-      "block": 512,
-      "batch_w": 512,
-      "scan_w": 512,
+      "block_w": 512,
       "num_warps": 8
     },
     "transfer": {
@@ -23,10 +21,6 @@
       "max_grid": 512
     },
     "waves": {
-      "plan_small_block_scan": 64,
-      "plan_small_warps": 1,
-      "plan_large_block_scan": 512,
-      "plan_large_warps": 4,
       "stage_block": 512,
       "stage_warps": 1
     }

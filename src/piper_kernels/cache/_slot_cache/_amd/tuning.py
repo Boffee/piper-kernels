@@ -14,8 +14,6 @@ from .._tuning import (
     S3FifoConfig,
     TransferConfig,
     WavesConfig,
-    resolve_query_tile_dims,
-    select_transfer_geometry,
     validate_ewma_config,
     validate_s3_fifo_config,
     validate_transfer_config,
@@ -64,7 +62,5 @@ __all__ = [
     "TransferConfig",
     "WavesConfig",
     "resolve_arch_tuning",
-    "resolve_query_tile_dims",
-    "select_transfer_geometry",
     "validate_tuning",
 ]

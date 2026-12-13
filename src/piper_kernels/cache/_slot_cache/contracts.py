@@ -61,9 +61,7 @@ class SlotCacheEwmaPlan:
 class SlotCacheS3FifoPlan:
     """Resolved S3-FIFO fetch and put directory planner launch configuration."""
 
-    block: int
-    batch_w: int
-    scan_w: int
+    block_w: int
     num_warps: int
     cache_modifier: str
     use_pdl: bool
@@ -106,7 +104,31 @@ class SlotCachePlan:
 
 
 class SlotCacheBackend(Protocol):
-    """Vendor planner protocol resolving shape/mode metadata into ``SlotCachePlan``."""
+    """Vendor planner protocol resolving shape/mode metadata into stage or full plans."""
+
+    def plan_ewma(
+        self,
+        target: AcceleratorTarget,
+        inputs: SlotCacheInputs,
+    ) -> SlotCacheEwmaPlan: ...
+
+    def plan_s3_fifo(
+        self,
+        target: AcceleratorTarget,
+        inputs: SlotCacheInputs,
+    ) -> SlotCacheS3FifoPlan: ...
+
+    def plan_transfer(
+        self,
+        target: AcceleratorTarget,
+        inputs: SlotCacheInputs,
+    ) -> SlotCacheTransferPlan: ...
+
+    def plan_waves(
+        self,
+        target: AcceleratorTarget,
+        inputs: SlotCacheInputs,
+    ) -> SlotCacheWavesPlan: ...
 
     def plan(
         self,

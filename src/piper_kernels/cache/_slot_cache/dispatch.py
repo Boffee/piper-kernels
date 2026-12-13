@@ -40,6 +40,19 @@ def _get_amd_backend() -> SlotCacheBackend:
     return BACKEND
 
 
+def _select_backend(
+    target: AcceleratorTarget,
+    backend: SlotCacheBackend | None = None,
+) -> SlotCacheBackend:
+    if backend is not None:
+        return backend
+    if target.is_nvidia_cuda:
+        return _get_nvidia_backend()
+    if target.is_amd_hip:
+        return _get_amd_backend()
+    raise ValueError(f"SlotCache has no native backend for {target}")
+
+
 def select_slot_cache_plan(
     target: AcceleratorTarget,
     inputs: SlotCacheInputs,
@@ -47,13 +60,7 @@ def select_slot_cache_plan(
     backend: SlotCacheBackend | None = None,
 ) -> SlotCachePlan:
     """Resolve the vendor ``SlotCache`` execution plan for ``target`` and ``inputs``."""
-    if backend is not None:
-        return backend.plan(target, inputs)
-    if target.is_nvidia_cuda:
-        return _get_nvidia_backend().plan(target, inputs)
-    if target.is_amd_hip:
-        return _get_amd_backend().plan(target, inputs)
-    raise ValueError(f"SlotCache has no native backend for {target}")
+    return _select_backend(target, backend).plan(target, inputs)
 
 
 def _alloc_copy_workspace(
@@ -129,11 +136,10 @@ def launch_ewma_fetch_plan(  # noqa: PLR0913 - validated EWMA fetch launcher ABI
     max_copies = min(num_req, eff_max_promote + num_scratch)
 
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
-    ewma_plan = select_slot_cache_plan(
+    ewma_plan = _select_backend(resolved_target, backend).plan_ewma(
         resolved_target,
         SlotCacheInputs(num_requested=num_req, max_copies=max_copies, use_pdl=use_pdl),
-        backend=backend,
-    ).ewma
+    )
 
     ws, copy_is_swap, mc_len = _alloc_copy_workspace(
         dev,
@@ -238,11 +244,10 @@ def launch_ewma_rebalance_plan(  # noqa: PLR0913 - validated EWMA rebalance laun
     num_tiers = int(tier_table.shape[1]) if tier_table is not None else 1
 
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
-    ewma_plan = select_slot_cache_plan(
+    ewma_plan = _select_backend(resolved_target, backend).plan_ewma(
         resolved_target,
         SlotCacheInputs(max_copies=eff_max_swaps, use_pdl=use_pdl),
-        backend=backend,
-    ).ewma
+    )
 
     ws, copy_is_swap, mc_len = _alloc_copy_workspace(
         dev, max_copies=eff_max_swaps, multi_tier=multi_tier, is_exclusive=is_exclusive
@@ -313,14 +318,13 @@ def launch_s3_fifo_fetch_plan(  # noqa: PLR0913 - validated S3-FIFO fetch launch
     max_copies = min(num_req, eff_max_promote + num_scratch)
 
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
-    s3_plan = select_slot_cache_plan(
+    s3_plan = _select_backend(resolved_target, backend).plan_s3_fifo(
         resolved_target,
         SlotCacheInputs(num_requested=num_req, max_copies=max_copies, use_pdl=use_pdl),
-        backend=backend,
-    ).s3_fifo
+    )
 
     mc_len, nr_len = _align16(max(1, max_copies)), _align16(max(1, num_req))
-    work_stride = 4 * s3_plan.batch_w
+    work_stride = 4 * s3_plan.block_w
     ws = torch.empty((16 + 2 * mc_len + nr_len + work_stride,), dtype=torch.int32, device=dev)
     copy_is_swap = (
         torch.empty((max(1, max_copies),), dtype=torch.uint8, device=dev)
@@ -357,9 +361,9 @@ def launch_s3_fifo_fetch_plan(  # noqa: PLR0913 - validated S3-FIFO fetch launch
             IS_EXCLUSIVE=is_exclusive,
             CM=s3_plan.cache_modifier,
             USE_PDL=s3_plan.use_pdl,
-            BLOCK=s3_plan.block,
-            BATCH_W=s3_plan.batch_w,
-            SCAN_W=s3_plan.scan_w,
+            BLOCK=s3_plan.block_w,
+            BATCH_W=s3_plan.block_w,
+            SCAN_W=s3_plan.block_w,
             num_warps=s3_plan.num_warps,
             **pdl_opts,
         )
@@ -399,14 +403,13 @@ def launch_s3_fifo_put_plan(  # noqa: PLR0913 - validated S3-FIFO put launcher A
     num_scratch, num_put = int(scratch_items.shape[0]), int(item_ids_flat.shape[0])
 
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
-    s3_plan = select_slot_cache_plan(
+    s3_plan = _select_backend(resolved_target, backend).plan_s3_fifo(
         resolved_target,
         SlotCacheInputs(num_requested=num_put, max_copies=num_put, use_pdl=use_pdl),
-        backend=backend,
-    ).s3_fifo
+    )
 
     np_len = _align16(max(1, num_put))
-    work_stride = 4 * s3_plan.batch_w
+    work_stride = 4 * s3_plan.block_w
     ws = torch.empty((16 + 6 * np_len + work_stride,), dtype=torch.int32, device=dev)
     out_slots = torch.empty((num_put,), dtype=torch.int32, device=dev)
     pdl_opts: dict[str, object] = {"launch_pdl": True} if s3_plan.use_pdl else {}
@@ -434,9 +437,9 @@ def launch_s3_fifo_put_plan(  # noqa: PLR0913 - validated S3-FIFO put launcher A
             ADMIT=admit,
             CM=s3_plan.cache_modifier,
             USE_PDL=s3_plan.use_pdl,
-            BLOCK=s3_plan.block,
-            BATCH_W=s3_plan.batch_w,
-            SCAN_W=s3_plan.scan_w,
+            BLOCK=s3_plan.block_w,
+            BATCH_W=s3_plan.block_w,
+            SCAN_W=s3_plan.block_w,
             num_warps=s3_plan.num_warps,
             **pdl_opts,
         )
@@ -471,6 +474,7 @@ def launch_uva_transfer_slabs(  # noqa: PLR0913 - validated multi-slab UVA trans
         return
     dev = slabs[0].device.device
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
+    be = _select_backend(resolved_target, backend)
     eff_allow_swap = bool(allow_swap and copy_is_swap is not None)
     swap_arg = copy_is_swap if copy_is_swap is not None else num_copies
     tier_arg = copy_tier_ids if copy_tier_ids is not None else num_copies
@@ -480,15 +484,14 @@ def launch_uva_transfer_slabs(  # noqa: PLR0913 - validated multi-slab UVA trans
             group = slabs[start : start + 3]
             n_slabs = len(group)
             group_max_bytes = max(int(s.slot_bytes) for s in group)
-            transfer_plan = select_slot_cache_plan(
+            transfer_plan = be.plan_transfer(
                 resolved_target,
                 SlotCacheInputs(
                     max_copies=max_copies,
                     max_slot_bytes=group_max_bytes,
                     use_pdl=bool(use_pdl and start == 0),
                 ),
-                backend=backend,
-            ).transfer
+            )
             block_w = transfer_plan.block_words
             slab_args: list[object] = []
             total_tiles = 0
@@ -566,15 +569,14 @@ def launch_uva_put(  # noqa: PLR0913 - validated UVA write-through launcher ABI
     dev = device.device
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
     slot_bytes_int = int(slot_bytes)
-    transfer_plan = select_slot_cache_plan(
+    transfer_plan = _select_backend(resolved_target, backend).plan_transfer(
         resolved_target,
         SlotCacheInputs(
             max_copies=max_copies,
             max_slot_bytes=slot_bytes_int,
             use_pdl=use_pdl,
         ),
-        backend=backend,
-    ).transfer
+    )
     pdl_opts: dict[str, object] = {"launch_pdl": True} if transfer_plan.use_pdl else {}
     grid_n = min(max_copies * transfer_plan.tiles_per_item, transfer_plan.max_grid)
     with device_context(dev):
@@ -627,11 +629,10 @@ def launch_plan_waves(  # noqa: PLR0913 - validated wave planner launcher ABI
     miss_cap = min(num_req, num_items)
 
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
-    waves_plan = select_slot_cache_plan(
+    waves_plan = _select_backend(resolved_target, backend).plan_waves(
         resolved_target,
         SlotCacheInputs(num_requested=num_req),
-        backend=backend,
-    ).waves
+    )
 
     miss_items = torch.empty((miss_cap,), dtype=torch.int32, device=dev)
     num_misses = torch.empty((1,), dtype=torch.int32, device=dev)
@@ -700,11 +701,10 @@ def launch_stage_wave_plan(  # noqa: PLR0913 - validated wave staging launcher A
     num_tiers = int(tier_table.shape[1]) if tier_table is not None else 1
 
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
-    waves_plan = select_slot_cache_plan(
+    waves_plan = _select_backend(resolved_target, backend).plan_waves(
         resolved_target,
         SlotCacheInputs(max_copies=buf_size),
-        backend=backend,
-    ).waves
+    )
 
     copy_host_ids = torch.empty((max(1, buf_size),), dtype=torch.int32, device=dev)
     copy_dev_slots = torch.empty((max(1, buf_size),), dtype=torch.int32, device=dev)

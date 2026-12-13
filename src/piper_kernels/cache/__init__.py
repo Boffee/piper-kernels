@@ -9,6 +9,7 @@ Module map:
 - ``_slot_cache/contracts.py``: Triton-free ABI constants, operand/plan dataclasses, and backend
   protocol.
 - ``_slot_cache/_tuning.py``: Shared stage tuning dataclasses, validators, and transfer geometry.
+- ``_slot_cache/_planning.py``: Shared pure-Python stage-plan builders bridging tuning to contracts.
 - ``_slot_cache/_nvidia/`` & ``_slot_cache/_amd/``: Declarative per-GPU ``tuning.json`` tables and
   pure-CPU 1-shot planner backends.
 - ``_slot_cache/dispatch.py``: Lazy vendor backend routing and ``device_context`` host launchers.

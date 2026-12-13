@@ -630,14 +630,14 @@ def validate_cache_inputs(  # noqa: PLR0913 - flat custom_op boundary validator
     slot_base: int,
     is_exclusive: bool,
     host_mutable: bool,
-    check_target: bool,
+    check_target: bool = True,
     check_mutable_step: bool = True,
     extra_readonly: tuple[tuple[str, torch.Tensor | None], ...] = (),
     sources: list[torch.Tensor] | None = None,
     num_put: int = 0,
     tier_bytes: list[torch.Tensor | None] | None = None,
     tier_table: torch.Tensor | None = None,
-) -> tuple[int, tuple[UvaSlabOperands, ...], tuple[tuple[torch.Tensor, int], ...]]:
+) -> tuple[int, tuple[UvaSlabOperands, ...], tuple[tuple[torch.Tensor, int], ...], bool]:
     """Validate all directory, target, scalar, and slab operands for a ``SlotCache`` op."""
     n_slabs = len(hosts)
     if n_slabs < 1 or not (
@@ -677,7 +677,7 @@ def validate_cache_inputs(  # noqa: PLR0913 - flat custom_op boundary validator
 
     if device.type not in ("cuda", "meta"):
         raise ValueError(f"{operator} requires a CUDA or ROCm GPU, got {device}")
-    if check_target and device.type == "cuda":
+    if check_target and not fake and device.type == "cuda":
         require_supported_device(device, operator=operator)
 
     validate_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
@@ -697,7 +697,7 @@ def validate_cache_inputs(  # noqa: PLR0913 - flat custom_op boundary validator
             tensor, name=name, device=device, dtype=dtype, expected_shape=shape, check_mutable=mut
         )
 
-    return validate_slabs(
+    n_host, specs, src_specs = validate_slabs(
         operator=operator,
         hosts=hosts,
         devices=devices,
@@ -715,6 +715,7 @@ def validate_cache_inputs(  # noqa: PLR0913 - flat custom_op boundary validator
         sources=sources,
         num_put=num_put,
     )
+    return n_host, specs, src_specs, fake
 
 
 def ewma_policy_specs(
@@ -779,8 +780,8 @@ def validate_stage_wave_inputs(  # noqa: PLR0913 - flat custom_op wave-stage val
     slot_base: int,
     wave: int,
     double_buffer: bool,
-    check_target: bool,
-) -> tuple[int, tuple[UvaSlabOperands, ...]]:
+    check_target: bool = True,
+) -> tuple[int, tuple[UvaSlabOperands, ...], bool]:
     """Validate all inputs for ``piper_kernels::cache_stage_wave_``."""
     operator = "cache_stage_wave_"
     require_bool(double_buffer, name="double_buffer")
@@ -809,7 +810,7 @@ def validate_stage_wave_inputs(  # noqa: PLR0913 - flat custom_op wave-stage val
     reject_autograd(*all_t, operator=operator)
     if device.type not in ("cuda", "meta"):
         raise ValueError(f"{operator} requires a CUDA or ROCm GPU, got {device}")
-    if check_target and device.type == "cuda":
+    if check_target and not fake and device.type == "cuda":
         require_supported_device(device, operator=operator)
 
     num_items = item_to_slot.shape[0]
@@ -869,7 +870,7 @@ def validate_stage_wave_inputs(  # noqa: PLR0913 - flat custom_op wave-stage val
         dir_specs=dir_specs,
         extra_readonly=(("miss_items", miss_items), ("num_misses", num_misses)),
     )
-    return n_host, specs
+    return n_host, specs, fake
 
 
 def validate_plan_waves_inputs(  # noqa: PLR0913 - flat custom_op wave-plan validator
@@ -887,8 +888,8 @@ def validate_plan_waves_inputs(  # noqa: PLR0913 - flat custom_op wave-plan vali
     slot_base: int,
     update_stats: bool,
     decay: float,
-    check_target: bool,
-) -> tuple[torch.Tensor, float]:
+    check_target: bool = True,
+) -> tuple[torch.Tensor, float, bool]:
     """Validate all inputs for ``piper_kernels::cache_plan_waves_``."""
     operator = "cache_plan_waves_"
     require_bool(update_stats, name="update_stats")
@@ -907,7 +908,7 @@ def validate_plan_waves_inputs(  # noqa: PLR0913 - flat custom_op wave-plan vali
     reject_autograd(*all_t, operator=operator)
     if device.type not in ("cuda", "meta"):
         raise ValueError(f"{operator} requires a CUDA or ROCm GPU, got {device}")
-    if check_target and device.type == "cuda":
+    if check_target and not fake and device.type == "cuda":
         require_supported_device(device, operator=operator)
     req = validate_id_tensor(requested_ids, name="requested_ids", operator=operator, device=device)
 
@@ -959,7 +960,7 @@ def validate_plan_waves_inputs(  # noqa: PLR0913 - flat custom_op wave-plan vali
             ),
             is_fake=fake,
         )
-    return req, resolved_decay
+    return req, resolved_decay, fake
 
 
 __all__ = [

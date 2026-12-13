@@ -32,9 +32,7 @@ class EwmaConfig:
 class S3FifoConfig:
     """Shared S3-FIFO fetch and put directory planner launch knobs."""
 
-    block: int
-    batch_w: int
-    scan_w: int
+    block_w: int
     num_warps: int
 
 
@@ -51,12 +49,8 @@ class TransferConfig:
 
 @dataclass(frozen=True, slots=True)
 class WavesConfig:
-    """Shared wave planning and transient scratch staging launch knobs."""
+    """Shared transient scratch wave staging launch knobs."""
 
-    plan_small_block_scan: int
-    plan_small_warps: int
-    plan_large_block_scan: int
-    plan_large_warps: int
     stage_block: int
     stage_warps: int
 
@@ -93,9 +87,7 @@ def validate_ewma_config(cfg: EwmaConfig, *, label: str = "ewma") -> None:
 
 def validate_s3_fifo_config(cfg: S3FifoConfig, *, label: str = "s3_fifo") -> None:
     """Validate physical and ABI invariants for an ``S3FifoConfig``."""
-    _require_in_ints(cfg.block, S3_BLOCK_SIZES, label=label, field="block")
-    _require_in_ints(cfg.batch_w, S3_BLOCK_SIZES, label=label, field="batch_w")
-    _require_in_ints(cfg.scan_w, S3_BLOCK_SIZES, label=label, field="scan_w")
+    _require_in_ints(cfg.block_w, S3_BLOCK_SIZES, label=label, field="block_w")
     _require_in_ints(cfg.num_warps, WARP_COUNTS, label=label, field="num_warps")
 
 
@@ -124,20 +116,6 @@ def validate_transfer_config(cfg: TransferConfig, *, label: str = "transfer") ->
 
 def validate_waves_config(cfg: WavesConfig, *, label: str = "waves") -> None:
     """Validate physical and ABI invariants for a ``WavesConfig``."""
-    _require_in_ints(
-        cfg.plan_small_block_scan,
-        SCAN_BLOCK_SIZES,
-        label=label,
-        field="plan_small_block_scan",
-    )
-    _require_in_ints(cfg.plan_small_warps, WARP_COUNTS, label=label, field="plan_small_warps")
-    _require_in_ints(
-        cfg.plan_large_block_scan,
-        SCAN_BLOCK_SIZES,
-        label=label,
-        field="plan_large_block_scan",
-    )
-    _require_in_ints(cfg.plan_large_warps, WARP_COUNTS, label=label, field="plan_large_warps")
     _require_in_ints(cfg.stage_block, SCAN_BLOCK_SIZES, label=label, field="stage_block")
     _require_in_ints(cfg.stage_warps, WARP_COUNTS, label=label, field="stage_warps")
 

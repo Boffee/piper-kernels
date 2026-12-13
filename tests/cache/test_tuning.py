@@ -52,12 +52,14 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
             (512, 512, 512, False, 4),
             (513, 512, 512, True, 4),
         ):
-            plan = nv_backend.BACKEND.plan(
-                target,
-                SlotCacheInputs(
-                    num_requested=n_req, max_copies=8, max_slot_bytes=4096, use_pdl=True
-                ),
+            inp = SlotCacheInputs(
+                num_requested=n_req, max_copies=8, max_slot_bytes=4096, use_pdl=True
             )
+            plan = nv_backend.BACKEND.plan(target, inp)
+            assert nv_backend.BACKEND.plan_ewma(target, inp) == plan.ewma
+            assert nv_backend.BACKEND.plan_s3_fifo(target, inp) == plan.s3_fifo
+            assert nv_backend.BACKEND.plan_transfer(target, inp) == plan.transfer
+            assert nv_backend.BACKEND.plan_waves(target, inp) == plan.waves
             assert plan.use_pdl is exp_pdl
             assert (
                 plan.ewma.fetch_block_q,
@@ -71,13 +73,11 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
                 plan.ewma.use_pdl,
             ) == (exp_bq, exp_bscan, exp_mt, exp_warps, "", 512, 8, "", exp_pdl)
             assert (
-                plan.s3_fifo.block,
-                plan.s3_fifo.batch_w,
-                plan.s3_fifo.scan_w,
+                plan.s3_fifo.block_w,
                 plan.s3_fifo.num_warps,
                 plan.s3_fifo.cache_modifier,
                 plan.s3_fifo.use_pdl,
-            ) == (512, 512, 512, 8, "", exp_pdl)
+            ) == (512, 8, "", exp_pdl)
             assert (
                 plan.waves.plan_block_q,
                 plan.waves.plan_block_scan,
@@ -124,10 +124,14 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
 
     for arch in SUPPORTED_AMD_ARCHITECTURES:
         target = AcceleratorTarget("hip", arch)
-        small = amd_backend.BACKEND.plan(
-            target,
-            SlotCacheInputs(num_requested=32, max_copies=8, max_slot_bytes=4096, use_pdl=True),
+        amd_small_in = SlotCacheInputs(
+            num_requested=32, max_copies=8, max_slot_bytes=4096, use_pdl=True
         )
+        small = amd_backend.BACKEND.plan(target, amd_small_in)
+        assert amd_backend.BACKEND.plan_ewma(target, amd_small_in) == small.ewma
+        assert amd_backend.BACKEND.plan_s3_fifo(target, amd_small_in) == small.s3_fifo
+        assert amd_backend.BACKEND.plan_transfer(target, amd_small_in) == small.transfer
+        assert amd_backend.BACKEND.plan_waves(target, amd_small_in) == small.waves
         large = amd_backend.BACKEND.plan(
             target,
             SlotCacheInputs(num_requested=256, max_copies=8, max_slot_bytes=65536, use_pdl=True),
@@ -161,15 +165,20 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
             nv_base,
             use_pdl=False,
             ewma=replace(nv_base.ewma, small_block_scan=128, large_warps=8, rebalance_block=256),
-            s3_fifo=replace(nv_base.s3_fifo, block=256, batch_w=256, num_warps=4),
+            s3_fifo=replace(nv_base.s3_fifo, block_w=256, num_warps=4),
             transfer=replace(nv_base.transfer, large_block_words=2048, max_grid=256),
-            waves=replace(nv_base.waves, plan_small_warps=2, stage_block=256, stage_warps=2),
+            waves=replace(nv_base.waves, stage_block=256, stage_warps=2),
         )
     )
     inp_small = SlotCacheInputs(num_requested=16, max_copies=8, max_slot_bytes=65536, use_pdl=True)
     inp_large = SlotCacheInputs(num_requested=256, max_copies=8, max_slot_bytes=65536, use_pdl=True)
-    assert nv_override.plan(sm120, inp_small) != nv_backend.BACKEND.plan(sm120, inp_small)
-    assert nv_override.plan(sm120, inp_large) != nv_backend.BACKEND.plan(sm120, inp_large)
+    nv_small = nv_override.plan(sm120, inp_small)
+    nv_large = nv_override.plan(sm120, inp_large)
+    assert nv_small != nv_backend.BACKEND.plan(sm120, inp_small)
+    assert nv_large != nv_backend.BACKEND.plan(sm120, inp_large)
+    # Wave query-scan planning reuses EWMA scan knobs.
+    assert nv_small.waves.plan_block_scan == 128
+    assert nv_large.waves.plan_num_warps == 8
 
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     amd_base = amd_tuning.ARCH_TUNINGS["gfx1201"]
@@ -179,12 +188,12 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
             ewma=replace(amd_base.ewma, small_warps=2),
             s3_fifo=replace(amd_base.s3_fifo, num_warps=4),
             transfer=replace(amd_base.transfer, small_warps=2, max_grid=1024),
-            waves=replace(amd_base.waves, plan_small_warps=2, stage_warps=2),
+            waves=replace(amd_base.waves, stage_warps=2),
         )
     )
     overridden = amd_override.plan(gfx1201, inp_small)
     assert overridden != amd_backend.BACKEND.plan(gfx1201, inp_small)
-    # Multi-warp AMD override automatically enables .cg coherence.
+    # Multi-warp AMD override enables .cg coherence (including plan_waves via ewma.small_warps).
     assert overridden.ewma.fetch_cache_modifier == ".cg"
     assert overridden.waves.plan_cache_modifier == ".cg"
     assert overridden.waves.stage_cache_modifier == ".cg"
@@ -211,9 +220,9 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
             replace(nv_base, ewma=replace(nv_base.ewma, rebalance_block=48)),
             arch="sm80",
         )
-    with pytest.raises(ValueError, match="batch_w"):
+    with pytest.raises(ValueError, match="block_w"):
         nv_tuning.validate_tuning(
-            replace(nv_base, s3_fifo=replace(nv_base.s3_fifo, batch_w=64)),
+            replace(nv_base, s3_fifo=replace(nv_base.s3_fifo, block_w=64)),
             arch="sm80",
         )
     with pytest.raises(ValueError, match="max_grid"):
@@ -241,7 +250,8 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
         )
 
     inp = SlotCacheInputs(num_requested=16, max_copies=4, max_slot_bytes=4096)
-    with pytest.raises(ValueError, match="no NVIDIA tuning"):
-        nv_backend.BACKEND.plan(AcceleratorTarget("cuda", "sm75"), inp)
-    with pytest.raises(ValueError, match="no AMD RDNA4 tuning"):
-        amd_backend.BACKEND.plan(AcceleratorTarget("hip", "gfx1100"), inp)
+    for method in ("plan", "plan_ewma", "plan_s3_fifo", "plan_transfer", "plan_waves"):
+        with pytest.raises(ValueError, match="no NVIDIA tuning"):
+            getattr(nv_backend.BACKEND, method)(AcceleratorTarget("cuda", "sm75"), inp)
+        with pytest.raises(ValueError, match="no AMD RDNA4 tuning"):
+            getattr(amd_backend.BACKEND, method)(AcceleratorTarget("hip", "gfx1100"), inp)

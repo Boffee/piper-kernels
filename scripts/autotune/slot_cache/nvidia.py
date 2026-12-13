@@ -2,170 +2,30 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
-from functools import cache
-
-import torch
+from collections.abc import Callable
+from dataclasses import replace
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.cache._slot_cache._nvidia import backend as nv_backend
 from piper_kernels.cache._slot_cache._nvidia import tuning as nv_tuning
-from piper_kernels.cache._slot_cache._tuning import (
-    EwmaConfig,
-    S3FifoConfig,
-    TransferConfig,
-    WavesConfig,
-)
+from piper_kernels.cache._slot_cache.contracts import SlotCacheBackend
 
-from ..engine import (
-    FixedCandidate,
-    Guard,
-    StageDefinition,
-    StageHarness,
-    register_stage,
-)
-from ._harness import (
-    EWMA_SPACE,
-    S3_FIFO_SPACE,
-    TRANSFER_SPACE,
-    WAVES_SPACE,
-    build_ewma_harness,
-    build_pdl_harness,
-    build_s3_fifo_harness,
-    build_transfer_harness,
-    build_waves_harness,
-)
+from ..engine import FixedCandidate, Guard, StageDefinition, register_stage
+from ._harness import build_pdl_harness, make_stage_prepare, register_shared_stages
 
 
-def _prepare_nv_ewma(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, EwmaConfig]:
+def _bind_nv(target: AcceleratorTarget) -> Callable[[str, object], SlotCacheBackend]:
     prod = nv_tuning.resolve_arch_tuning(target)
     if prod is None:
         raise ValueError(f"Unsupported NVIDIA target {target}")
-    make_be = cache(lambda cfg: nv_backend.make_backend(replace(prod, ewma=cfg)))
-    return build_ewma_harness(dev, target, make_be=make_be)
+    return lambda field, cfg: nv_backend.make_backend(replace(prod, **{field: cfg}))
 
 
-def _prepare_nv_s3_fifo(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[str, S3FifoConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-    make_be = cache(lambda cfg: nv_backend.make_backend(replace(prod, s3_fifo=cfg)))
-    return build_s3_fifo_harness(dev, target, make_be=make_be)
-
-
-def _prepare_nv_transfer(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[str, TransferConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-    make_be = cache(lambda cfg: nv_backend.make_backend(replace(prod, transfer=cfg)))
-    return build_transfer_harness(dev, target, make_be=make_be)
-
-
-def _prepare_nv_waves(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[str, WavesConfig]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-    make_be = cache(lambda cfg: nv_backend.make_backend(replace(prod, waves=cfg)))
-    return build_waves_harness(dev, target, make_be=make_be)
-
-
-def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, bool]:
-    prod = nv_tuning.resolve_arch_tuning(target)
-    if prod is None:
-        raise ValueError(f"Unsupported NVIDIA target {target}")
-    make_be = cache(lambda on: nv_backend.make_backend(replace(prod, use_pdl=on)))
-    return build_pdl_harness(dev, target, make_be=make_be)
-
-
-EWMA = register_stage(
-    StageDefinition[str, EwmaConfig](
-        stage_id="slot_cache.ewma",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA EWMA fetch and rebalance directory planner scan block sizes and warps."
-        ),
-        tuning=nv_tuning,
-        patch_field="ewma",
-        shapes=("ewma",),
-        space=EWMA_SPACE,
-        spill_key=lambda _s, c: c,
-        prod_cfg=lambda arch, _s: arch.ewma,
-        build_patch=lambda rep: asdict(rep.results[0].winner),
-        candidate_patch=lambda _s, cfg: asdict(cfg),
-        prepare=_prepare_nv_ewma,
-        coarse_anchor_only=False,
-    )
-)
-
-S3_FIFO = register_stage(
-    StageDefinition[str, S3FifoConfig](
-        stage_id="slot_cache.s3_fifo",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA S3-FIFO fetch and put directory planner tile/batch/scan widths and warps."
-        ),
-        tuning=nv_tuning,
-        patch_field="s3_fifo",
-        shapes=("s3_fifo",),
-        space=S3_FIFO_SPACE,
-        spill_key=lambda _s, c: c,
-        prod_cfg=lambda arch, _s: arch.s3_fifo,
-        build_patch=lambda rep: asdict(rep.results[0].winner),
-        candidate_patch=lambda _s, cfg: asdict(cfg),
-        prepare=_prepare_nv_s3_fifo,
-        coarse_anchor_only=False,
-    )
-)
-
-TRANSFER = register_stage(
-    StageDefinition[str, TransferConfig](
-        stage_id="slot_cache.transfer",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA UVA byte-slab transfer and write-through block widths, warps, and grid."
-        ),
-        tuning=nv_tuning,
-        patch_field="transfer",
-        shapes=("transfer",),
-        space=TRANSFER_SPACE,
-        spill_key=lambda _s, c: (
-            c.small_warps,
-            c.medium_block_words,
-            c.large_block_words,
-            c.large_warps,
-        ),
-        prod_cfg=lambda arch, _s: arch.transfer,
-        build_patch=lambda rep: asdict(rep.results[0].winner),
-        candidate_patch=lambda _s, cfg: asdict(cfg),
-        prepare=_prepare_nv_transfer,
-        coarse_anchor_only=False,
-    )
-)
-
-WAVES = register_stage(
-    StageDefinition[str, WavesConfig](
-        stage_id="slot_cache.waves",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA O(K) wave planner and transient scratch wave staging blocks and warps."
-        ),
-        tuning=nv_tuning,
-        patch_field="waves",
-        shapes=("waves",),
-        space=WAVES_SPACE,
-        spill_key=lambda _s, c: c,
-        prod_cfg=lambda arch, _s: arch.waves,
-        build_patch=lambda rep: asdict(rep.results[0].winner),
-        candidate_patch=lambda _s, cfg: asdict(cfg),
-        prepare=_prepare_nv_waves,
-        coarse_anchor_only=False,
-    )
+EWMA, S3_FIFO, TRANSFER, WAVES = register_shared_stages(
+    backends=("cuda",),
+    vendor_label="NVIDIA",
+    tuning=nv_tuning,
+    bind_target=_bind_nv,
 )
 
 USE_PDL = register_stage(
@@ -191,7 +51,11 @@ USE_PDL = register_stage(
         prod_cfg=lambda arch, _s: arch.use_pdl,
         build_patch=lambda rep: rep.results[0].winner,
         candidate_patch=lambda _s, on: on,
-        prepare=_prepare_nv_use_pdl,
+        prepare=make_stage_prepare(
+            field="use_pdl",
+            bind_target=_bind_nv,
+            build_harness=lambda dev, tgt, be: build_pdl_harness(dev, tgt, make_be=be),
+        ),
         coarse_anchor_only=False,
     )
 )
