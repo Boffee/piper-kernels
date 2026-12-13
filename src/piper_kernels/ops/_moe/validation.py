@@ -16,10 +16,8 @@ from piper_kernels._validation import require_strided
 from piper_kernels.ops._linear._splitk import INT8_MAX_REDUCTION_WIDTH
 from piper_kernels.weights._convrot._rotation import validate_group_size
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
-from piper_kernels.weights._convrot.trellis.tensor import (
-    ConvRotTrellisTensor,
-    validate_bitstream_alignment,
-)
+from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
+from piper_kernels.weights._convrot.trellis.validation import validate_bitstream_alignment
 from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._dispatch import is_slot_contiguous as _is_slot_contiguous
 from piper_kernels.weights.trellis._layout import validate_block_size

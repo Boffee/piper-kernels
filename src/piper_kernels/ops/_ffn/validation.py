@@ -19,13 +19,11 @@ from piper_kernels._input_activations import (
 )
 from piper_kernels.ops._linear import _bias
 from piper_kernels.ops._linear.validation import validate_prepared_compatibility
-from piper_kernels.weights._convrot.int8._quantization import (
-    validate_activation_scale,
-    validate_storage,
-)
+from piper_kernels.weights._convrot._quantization import validate_activation_scale
+from piper_kernels.weights._convrot.int8._quantization import validate_storage
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
-from piper_kernels.weights._convrot.trellis.tensor import (
+from piper_kernels.weights._convrot.trellis.validation import (
     validate_storage as validate_trellis_storage,
 )
 from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed

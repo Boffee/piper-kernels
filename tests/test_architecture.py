@@ -263,7 +263,7 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/linear/convrot/int8/test_amd_compile.py": 4,
     "tests/linear/convrot/int8/test_amd_residual.py": 2,
     "tests/linear/convrot/int8/test_backend.py": 5,
-    "tests/linear/convrot/int8/test_generic.py": 4,
+    "tests/linear/convrot/int8/test_generic.py": 3,
     "tests/linear/convrot/int8/test_generic_compile.py": 2,
     "tests/linear/convrot/int8/test_nvidia_compile.py": 3,
     "tests/linear/convrot/int8/test_ops.py": 2,

@@ -6,10 +6,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from piper_kernels.weights._convrot._quantization import (
     SUPPORTED_LOGICAL_DTYPES,
-    dequantize_weight,
     dynamic_quantize_rows,
-    merge_act_per_tensor_scales,
-    validate_activation_scale,
     validate_hp_weight,
 )
 from piper_kernels.weights._convrot._rotation import rotate_groups, validate_group_size
@@ -111,13 +108,4 @@ def _validate_conv3d_channels(channels: int) -> None:
         raise ValueError("ConvRot INT8 Conv3D requires power-of-two input channels in [64, 4096]")
 
 
-__all__ = [
-    "SUPPORTED_LOGICAL_DTYPES",
-    "dequantize_weight",
-    "dynamic_quantize_rows",
-    "merge_act_per_tensor_scales",
-    "quantize_weight",
-    "validate_activation_scale",
-    "validate_hp_weight",
-    "validate_storage",
-]
+__all__ = ["quantize_weight", "validate_storage"]

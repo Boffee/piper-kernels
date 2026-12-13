@@ -55,12 +55,10 @@ from .validation import (
     _unpack_uniform_bitstreams,
     resolve_cpu_slot_offsets,
     row_slice_byte_range,
-    validate_bitstream_alignment,
     validate_cpu_row_offsets,
     validate_stacked_cpu_slots,
     validate_stacked_storage,
     validate_storage,
-    validate_trellis_tensors,
 )
 
 
@@ -983,10 +981,4 @@ def _embedding_dispatch(
     return result.view(*indices.shape, in_features)
 
 
-__all__ = [
-    "ConvRotTrellisTensor",
-    "validate_bitstream_alignment",
-    "validate_stacked_storage",
-    "validate_storage",
-    "validate_trellis_tensors",
-]
+__all__ = ["ConvRotTrellisTensor"]

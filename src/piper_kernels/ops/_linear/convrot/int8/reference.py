@@ -5,8 +5,8 @@ import math
 import torch
 
 from piper_kernels._input_activations import apply_input_activation
+from piper_kernels.weights._convrot._quantization import dynamic_quantize_rows
 from piper_kernels.weights._convrot._rotation import rotate_groups
-from piper_kernels.weights._convrot.int8._quantization import dynamic_quantize_rows
 
 
 def prepare_input(
