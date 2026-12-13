@@ -1,8 +1,5 @@
 """Portable PyTorch reference for offload-friendly quantized MoE FFNs."""
 
-# Custom-op aligned signature mirrors the flat tensor arguments passed from _ops.py.
-# ruff: noqa: PLR0913
-
 from __future__ import annotations
 
 import contextlib
@@ -99,7 +96,7 @@ def _select_rows(tensor: torch.Tensor, row_sel: slice | torch.Tensor) -> torch.T
     return torch.index_select(tensor, 0, row_sel)
 
 
-def _make_slot_evaluator(
+def _make_slot_evaluator(  # noqa: PLR0913 - mirrors flat custom-op weight tensors
     input_2d: torch.Tensor,
     gate_up_qdata: torch.Tensor,
     gate_up_scale: torch.Tensor | None,
@@ -251,7 +248,7 @@ def _run_slot_batched_reference(
         out_2d.copy_(accumulated_2d.to(out_dtype))
 
 
-def moe_ffn_reference(
+def moe_ffn_reference(  # noqa: PLR0913 - mirrors flat custom-op signature
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,

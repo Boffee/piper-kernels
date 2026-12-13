@@ -1,7 +1,1 @@
-"""AMD MoE execution planning, RDNA4 INT8 GEMV, and Gluon W8A8 WMMA kernels."""
-
-from __future__ import annotations
-
-from . import policy
-
-__all__ = ["policy"]
+"""AMD RDNA4 (gfx1200/gfx1201) MoE vendor pillar (import submodules directly)."""

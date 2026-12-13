@@ -337,12 +337,7 @@ _INFERENCE_HOST_READBACK_MAX: dict[str, int] = {
 }
 
 # Legacy non-JIT host files with file-level `ruff: noqa` (delete entries on cleanup).
-_HOST_FILE_LEVEL_NOQA_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "src/piper_kernels/ops/_moe/_ops.py",
-        "src/piper_kernels/ops/_moe/reference.py",
-    }
-)
+_HOST_FILE_LEVEL_NOQA_ALLOWLIST: frozenset[str] = frozenset()
 
 # Import-hygiene per-file ceilings in src/piper_kernels/ (lower/delete as cleanup lands).
 # - Internal TYPE_CHECKING: external `torch`/`torch.*` guards in pure-CPU planners/contracts
@@ -353,7 +348,6 @@ _INTERNAL_TYPE_CHECKING_IMPORT_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_convrot_int8.py": 1,
     "src/piper_kernels/attention/_sparse_piper/_contracts.py": 1,
     "src/piper_kernels/attention/_sparse_piper/_prepared.py": 1,
-    "src/piper_kernels/ops/_moe/triton.py": 2,
     "src/piper_kernels/weights/_convrot/trellis/_structural.py": 1,
 }
 _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
@@ -361,9 +355,6 @@ _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_piper/_quantization.py": 2,
     "src/piper_kernels/attention/_sparse_piper/coarse.py": 3,
     "src/piper_kernels/ops/_linear/_storage.py": 3,
-    "src/piper_kernels/ops/_moe/_compile.py": 8,
-    "src/piper_kernels/ops/_moe/_ops.py": 1,
-    "src/piper_kernels/ops/_moe/triton.py": 8,
     "src/piper_kernels/weights/_convrot/int8/tensor.py": 1,
     "src/piper_kernels/weights/_convrot/trellis/_structural.py": 5,
     "src/piper_kernels/weights/_convrot/trellis/tensor.py": 2,
@@ -373,9 +364,6 @@ _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
 # Path-based vendor-wall per-file ceilings (delete entries as features seal _nvidia/_amd).
 _SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_piper/_backend.py": 1,
-    "src/piper_kernels/ops/_moe/_compile.py": 1,
-    "src/piper_kernels/ops/_moe/_int8_triton.py": 2,
-    "src/piper_kernels/ops/_moe/triton.py": 5,
     "src/piper_kernels/weights/_convrot/int8/triton.py": 4,
     "src/piper_kernels/weights/trellis/_triton.py": 1,
 }
@@ -387,8 +375,6 @@ _VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_piper/_quantization.py": 1,
     "src/piper_kernels/attention/_piper/_quantized_dispatch.py": 2,
     "src/piper_kernels/attention/_sparse_piper/_backend.py": 2,
-    "src/piper_kernels/ops/_moe/_compile.py": 4,
-    "src/piper_kernels/ops/_moe/triton.py": 4,
     "src/piper_kernels/weights/trellis/_encode.py": 1,
     "src/piper_kernels/weights/trellis/_encoder.py": 1,
     "src/piper_kernels/weights/trellis/_triton.py": 2,
@@ -1225,13 +1211,13 @@ def test_architecture_detectors_catch_violations() -> None:
     assert _vendor_door_bypass_targets(
         Path("ops/_moe/dispatch.py"),
         {
-            "piper_kernels.ops._moe._nvidia.gemv_w8a8",
+            "piper_kernels.ops._moe._nvidia.launch",
             "piper_kernels.ops._moe._nvidia.policy",
             "piper_kernels.ops._moe._nvidia.backend",
             "piper_kernels.ops._moe._nvidia.tuning",
             "piper_kernels.ops._moe._nvidia.non_module_symbol",
         },
-    ) == {"ops._moe._nvidia.gemv_w8a8"}
+    ) == {"ops._moe._nvidia.launch"}
 
     assert _triton_imports_in_source(
         "import triton\nimport triton.language as tl\nfrom triton.experimental import gluon\n"

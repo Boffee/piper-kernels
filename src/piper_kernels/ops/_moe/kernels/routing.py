@@ -1,45 +1,16 @@
-"""Shared MoE Triton routing, reduction, and activation kernels."""
+"""Pure Triton routing, bucketing, activation, and reduction kernels for MoE."""
 
-# Triton's JIT launcher, constexpr arguments, and wide kernel signatures are not
-# fully represented by Python typing rules.
+# Triton's JIT constexpr args and wide kernel signatures are not fully modeled by static typing.
 # pyright: reportArgumentType=false, reportCallIssue=false, reportIndexIssue=false
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
-import torch
 import triton
 import triton.language as tl
 
 from piper_kernels._input_activations.triton import gelu_tanh, swiglu
 from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
-
-_CUDA_MAX_GRID_X = 0x7FFF_FFFF
-_HIP_MAX_WORKITEMS_X = 0xFFFF_FFFF
-# Conservative wave64 bound covers both wave32 (RDNA) and wave64 (CDNA) HIP targets.
-_HIP_MAX_WARP_SIZE = 64
-
-
-def moe_2d_tile_grid(
-    n_tiles: int,
-    item_count: int,
-    *,
-    num_warps: int,
-    is_amd_hip: bool,
-    split_k: int = 1,
-) -> tuple[int, int, int]:
-    """Pack ``(n_tiles, item_count)`` across ``(grid_x, grid_y, split_k)`` safely."""
-    if n_tiles <= 0 or item_count <= 0:
-        return (0, 0, split_k)
-    max_grid_x = (
-        _HIP_MAX_WORKITEMS_X // (num_warps * _HIP_MAX_WARP_SIZE) if is_amd_hip else _CUDA_MAX_GRID_X
-    )
-    if n_tiles * item_count <= max_grid_x:
-        return (n_tiles * item_count, 1, split_k)
-    items_per_x = max(1, max_grid_x // n_tiles)
-    return (n_tiles * items_per_x, triton.cdiv(item_count, items_per_x), split_k)
 
 
 @triton.jit
@@ -756,26 +727,3 @@ def moe_prefill_bucket_scatter_kernel(
     tl.store(tile_slots_ptr + tile_id, slot.to(tl.int32), mask=is_tile_start)
     tl.store(tile_m_start_ptr + tile_id, compact_idx.to(tl.int32), mask=is_tile_start)
     tl.store(tile_m_len_ptr + tile_id, tile_len, mask=is_tile_start)
-
-
-@dataclass(frozen=True, slots=True)
-class ChunkRouting:
-    topk_ids_flat: torch.Tensor
-    expert_to_slot: torch.Tensor | None
-    tile_slots: torch.Tensor | None
-    tile_pair_ids: torch.Tensor | None
-    num_experts: int
-    num_pairs: int
-    top_k: int
-    has_slot_map: bool
-
-
-@dataclass(frozen=True, slots=True)
-class PrefillBuckets:
-    tile_slots: torch.Tensor
-    tile_m_start: torch.Tensor
-    tile_m_len: torch.Tensor
-    compact_to_pair: torch.Tensor
-    pair_to_compact: torch.Tensor
-    max_tiles: int
-    slot_counts: torch.Tensor

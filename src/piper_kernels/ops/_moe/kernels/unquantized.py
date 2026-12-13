@@ -1,20 +1,14 @@
-"""Unquantized FP16/BF16/FP32 MoE Triton grouped GEMM kernel and launcher."""
+"""Pure Triton unquantized FP16/BF16/FP32 MoE grouped GEMM kernel."""
 
-# Triton's JIT launcher, constexpr arguments, and wide kernel signatures are not
-# fully represented by Python typing rules.
+# Triton's JIT constexpr args and wide kernel signatures are not fully modeled by static typing.
 # pyright: reportArgumentType=false, reportCallIssue=false, reportIndexIssue=false
 
 from __future__ import annotations
 
-import torch
 import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import swizzle_grouped_pid
-from piper_kernels._triton.runtime import device_context
-
-from . import _schedule
-from ._routing_triton import PrefillBuckets
 
 
 @triton.jit(do_not_specialize=["max_tiles", "num_input_rows"])
@@ -113,47 +107,3 @@ def unquantized_moe_grouped_gemm_kernel(
         accumulator,
         mask=(out_offs_m < tile_len)[:, None] & (out_offs_n < out_features)[None, :],
     )
-
-
-def launch_unquantized_grouped_gemm(
-    x: torch.Tensor,
-    w: torch.Tensor,
-    buckets: PrefillBuckets,
-    output: torch.Tensor,
-    *,
-    out_features: int,
-    in_features: int,
-    schedule: _schedule.UnquantizedPrefillSchedule,
-    top_k: int = 1,
-    gather_free: bool = False,
-) -> None:
-    """Launch grouped unquantized FP16/BF16/FP32 MoE GEMM over slot-compacted tiles."""
-    is_fp32 = x.dtype is torch.float32
-    grid = (buckets.max_tiles * triton.cdiv(out_features, schedule.block_n),)
-    with device_context(x.device):
-        unquantized_moe_grouped_gemm_kernel[grid](
-            x,
-            w,
-            buckets.tile_slots,
-            buckets.tile_m_start,
-            buckets.tile_m_len,
-            buckets.compact_to_pair if gather_free else None,
-            output,
-            buckets.max_tiles,
-            out_features,
-            in_features,
-            w.stride(0),
-            x.shape[0],
-            top_k,
-            block_m=schedule.block_m,
-            block_n=schedule.block_n,
-            block_k=schedule.block_k,
-            group_m=_schedule.PREFILL_GROUP_M,
-            aligned_nk=(
-                out_features % schedule.block_n == 0 and in_features % schedule.block_k == 0
-            ),
-            use_ieee=is_fp32,
-            gather_free=gather_free,
-            num_stages=schedule.num_stages,
-            num_warps=schedule.num_warps,
-        )

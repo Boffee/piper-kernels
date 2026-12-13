@@ -1,0 +1,398 @@
+"""Public MoE FFN front door and stable ``torch.library.custom_op`` registrations."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import replace
+from typing import cast
+
+import torch
+from torch._guards import detect_fake_mode
+
+from piper_kernels._input_activations import InputActivation, PreparedActivation
+from piper_kernels.weights._dispatch import QuantizedWeight
+
+from . import dispatch, validation
+from .contracts import MoEOperands, MoEWeightKind, MoEWeightOperands
+
+_PREVALIDATED_STATE: ContextVar[
+    tuple[tuple[object, ...], tuple[MoEWeightKind, int, int]] | None
+] = ContextVar("piper_moe_prevalidated_state", default=None)
+
+
+def _is_eager_execution(ops: MoEOperands) -> bool:
+    tensors = (ops.input,) if ops.out is None else (ops.input, ops.out)
+    return not torch.compiler.is_compiling() and detect_fake_mode(tensors) is None
+
+
+def _validate_before_mutating(ops: MoEOperands) -> tuple[MoEWeightKind, int, int]:
+    validated = validation.validate_op_operands(ops)
+    if ops.input.device.type != "meta":
+        validation.reject_weight_aliasing(ops)
+        if _is_eager_execution(ops):
+            dispatch.require_gpu_target(ops.input.device, validated[0])
+    return validated
+
+
+@contextmanager
+def _prevalidated_inplace(ops: MoEOperands) -> Iterator[None]:
+    validated = _validate_before_mutating(ops)
+    token = _PREVALIDATED_STATE.set((ops.validation_key(), validated))
+    try:
+        yield
+    finally:
+        _PREVALIDATED_STATE.reset(token)
+
+
+def _consume_prevalidated(ops: MoEOperands) -> tuple[MoEWeightKind, int, int] | None:
+    entry = _PREVALIDATED_STATE.get()
+    if entry is None:
+        return None
+    key, validated = entry
+    if key != ops.validation_key():
+        return None
+    _PREVALIDATED_STATE.set(None)
+    return validated
+
+
+def _run_moe_ffn(ops: MoEOperands) -> torch.Tensor:
+    is_eager = _is_eager_execution(ops)
+    is_concrete = is_eager and ops.input.device.type != "meta"
+    prevalidated = _consume_prevalidated(ops) if (ops.out is not None and is_eager) else None
+    if prevalidated is not None:
+        weight_format, num_slots, rows = prevalidated
+    else:
+        weight_format, num_slots, rows = validation.validate_op_operands(ops)
+        if is_concrete and ops.out is not None:
+            validation.reject_weight_aliasing(ops)
+
+    target = dispatch.require_gpu_target(ops.input.device, weight_format)
+
+    out = ops.out
+    out_dtype = ops.input.dtype if ops.logical_dtype is None else ops.logical_dtype
+    top_k = ops.topk_ids.shape[-1]
+    num_experts = num_slots if ops.expert_to_slot is None else ops.expert_to_slot.shape[0]
+    if rows == 0 or top_k == 0 or num_slots == 0 or num_experts == 0:
+        if out is None:
+            return torch.zeros(ops.input.shape, device=ops.input.device, dtype=out_dtype)
+        if not ops.accumulate:
+            out.zero_()
+        return out
+
+    resolved_input = ops.input.resolve_neg().resolve_conj()
+    topk_weights = ops.topk_weights.resolve_neg().resolve_conj().contiguous()
+    topk_ids = ops.topk_ids.contiguous()
+    expert_to_slot = None if ops.expert_to_slot is None else ops.expert_to_slot.contiguous()
+    prepared_scale = ops.prepared_scale
+
+    if out is not None and is_concrete:
+        if validation.tensors_overlap(out, topk_ids):
+            topk_ids = topk_ids.clone()
+        if validation.tensors_overlap(out, topk_weights):
+            topk_weights = topk_weights.clone()
+        if expert_to_slot is not None and validation.tensors_overlap(out, expert_to_slot):
+            expert_to_slot = expert_to_slot.clone()
+        if prepared_scale is not None and validation.tensors_overlap(out, prepared_scale):
+            prepared_scale = prepared_scale.clone()
+        if (rows > 1 or prepared_scale is not None) and validation.tensors_overlap(
+            out, resolved_input
+        ):
+            resolved_input = resolved_input.clone()
+
+    return dispatch.run_moe_ffn(
+        replace(
+            ops,
+            input=resolved_input,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            expert_to_slot=expert_to_slot,
+            prepared_scale=prepared_scale,
+        ),
+        target=target,
+    )
+
+
+@torch.library.custom_op("piper_kernels::moe_ffn", mutates_args=())
+def _moe_ffn_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by torch.library
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gate_up_qdata: torch.Tensor,
+    gate_up_scale: torch.Tensor | None,
+    down_qdata: torch.Tensor,
+    down_scale: torch.Tensor | None,
+    expert_to_slot: torch.Tensor | None = None,
+    prepared_scale: torch.Tensor | None = None,
+    group_size: int = 0,
+    activation: str = "swiglu",
+    up_first: bool = False,
+    active_slots_hint: int = 0,
+    gate_up_block_scales: torch.Tensor | None = None,
+    down_block_scales: torch.Tensor | None = None,
+    gate_up_row_offsets: torch.Tensor | None = None,
+    down_row_offsets: torch.Tensor | None = None,
+    gate_up_slot_offsets: torch.Tensor | None = None,
+    down_slot_offsets: torch.Tensor | None = None,
+    gate_up_block_size: int = 0,
+    down_block_size: int = 0,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
+    logical_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Execute a slot-indirect unquantized or quantized MoE FFN and return a fresh output tensor."""
+    return _run_moe_ffn(
+        MoEOperands(
+            input,
+            topk_ids,
+            topk_weights,
+            MoEWeightOperands(
+                gate_up_qdata,
+                gate_up_scale,
+                down_qdata,
+                down_scale,
+                group_size,
+                activation,
+                up_first,
+                gate_up_block_scales,
+                down_block_scales,
+                gate_up_row_offsets,
+                down_row_offsets,
+                gate_up_slot_offsets,
+                down_slot_offsets,
+                gate_up_block_size,
+                down_block_size,
+                gate_bound,
+                up_bound,
+                gate_alpha,
+                up_bias,
+            ),
+            expert_to_slot,
+            prepared_scale,
+            None,
+            False,
+            active_slots_hint,
+            logical_dtype,
+        )
+    )
+
+
+@_moe_ffn_op.register_fake
+def _moe_ffn_fake(*args: object) -> torch.Tensor:
+    ops = MoEOperands.from_op_args(*args, inplace=False)
+    validation.reject_autograd(ops)
+    weight_format, _, _ = validation.validate_op_operands(ops)
+    if ops.input.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"MoE FFN ({weight_format}) requires a supported CUDA or ROCm GPU, "
+            f"got {ops.input.device}"
+        )
+    out_dtype = ops.input.dtype if ops.logical_dtype is None else ops.logical_dtype
+    return torch.empty(ops.input.shape, device=ops.input.device, dtype=out_dtype)
+
+
+@torch.library.custom_op("piper_kernels::moe_ffn_", mutates_args=("out",))
+def _moe_ffn_inplace_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by torch.library
+    input: torch.Tensor,  # noqa: A002 - match linear terminology
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gate_up_qdata: torch.Tensor,
+    gate_up_scale: torch.Tensor | None,
+    down_qdata: torch.Tensor,
+    down_scale: torch.Tensor | None,
+    out: torch.Tensor,
+    expert_to_slot: torch.Tensor | None = None,
+    prepared_scale: torch.Tensor | None = None,
+    accumulate: bool = False,
+    group_size: int = 0,
+    activation: str = "swiglu",
+    up_first: bool = False,
+    active_slots_hint: int = 0,
+    gate_up_block_scales: torch.Tensor | None = None,
+    down_block_scales: torch.Tensor | None = None,
+    gate_up_row_offsets: torch.Tensor | None = None,
+    down_row_offsets: torch.Tensor | None = None,
+    gate_up_slot_offsets: torch.Tensor | None = None,
+    down_slot_offsets: torch.Tensor | None = None,
+    gate_up_block_size: int = 0,
+    down_block_size: int = 0,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
+    logical_dtype: torch.dtype | None = None,
+) -> None:
+    """Execute a slot-indirect unquantized or quantized MoE FFN into caller-owned ``out``."""
+    _run_moe_ffn(
+        MoEOperands(
+            input,
+            topk_ids,
+            topk_weights,
+            MoEWeightOperands(
+                gate_up_qdata,
+                gate_up_scale,
+                down_qdata,
+                down_scale,
+                group_size,
+                activation,
+                up_first,
+                gate_up_block_scales,
+                down_block_scales,
+                gate_up_row_offsets,
+                down_row_offsets,
+                gate_up_slot_offsets,
+                down_slot_offsets,
+                gate_up_block_size,
+                down_block_size,
+                gate_bound,
+                up_bound,
+                gate_alpha,
+                up_bias,
+            ),
+            expert_to_slot,
+            prepared_scale,
+            out,
+            accumulate,
+            active_slots_hint,
+            logical_dtype,
+        )
+    )
+
+
+@_moe_ffn_inplace_op.register_fake
+def _moe_ffn_inplace_fake(*args: object) -> None:
+    ops = MoEOperands.from_op_args(*args, inplace=True)
+    validation.reject_autograd(ops)
+    weight_format, _, _ = validation.validate_op_operands(ops)
+    validation.reject_weight_aliasing(ops)
+    if ops.input.device.type not in ("cuda", "meta"):
+        raise ValueError(
+            f"MoE FFN ({weight_format}) requires a supported CUDA or ROCm GPU, "
+            f"got {ops.input.device}"
+        )
+
+
+@torch.library.impl("piper_kernels::moe_ffn", "Autograd")
+def _moe_ffn_autograd(*args: object) -> torch.Tensor:
+    ops = MoEOperands.from_op_args(*args, inplace=False)
+    validation.reject_autograd(ops)
+    with torch._C._AutoDispatchBelowAutograd():
+        return cast(torch.Tensor, torch.ops.piper_kernels.moe_ffn.default(*args))
+
+
+@torch.library.impl("piper_kernels::moe_ffn_", "Autograd")
+def _moe_ffn_inplace_autograd(*args: object) -> None:
+    ops = MoEOperands.from_op_args(*args, inplace=True)
+    validation.reject_autograd(ops)
+    # Validate eagerly above ADInplaceOrView so rejected calls leave out._version intact.
+    if _is_eager_execution(ops):
+        with (
+            _prevalidated_inplace(ops),
+            torch._C._AutoDispatchBelowAutograd(),
+        ):
+            torch.ops.piper_kernels.moe_ffn_.default(*args)
+        return
+    with torch._C._AutoDispatchBelowAutograd():
+        torch.ops.piper_kernels.moe_ffn_.default(*args)
+
+
+def _dispatch_moe_ffn_op(ops: MoEOperands) -> torch.Tensor:
+    out = ops.out
+    if out is None:
+        return _moe_ffn_op(*ops.op_args(inplace=False))
+    # InferenceMode skips the Autograd key; validate eager out calls once before ADInplaceOrView.
+    if _is_eager_execution(ops) and torch.is_inference_mode_enabled():
+        with _prevalidated_inplace(ops):
+            _moe_ffn_inplace_op(*ops.op_args(inplace=True))
+    else:
+        _moe_ffn_inplace_op(*ops.op_args(inplace=True))
+    return out
+
+
+def moe_ffn(  # noqa: PLR0913 - mirrors piper_kernels.ops.ffn activation & routing controls
+    input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
+    gate_up_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    activation: InputActivation = "swiglu",
+    up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
+    expert_to_slot: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    accumulate: bool = False,
+    active_slots_hint: int | None = None,
+) -> torch.Tensor:
+    """Execute a routed MoE FFN over 3-D unquantized or quantized slot weights.
+
+    ``input`` may be a dense floating-point tensor or a :class:`PreparedActivation`
+    (from ``piper_kernels.ops.prepare_input`` or a ``prepare_for=`` producer) matching
+    ``gate_up_weight``. ``gate_up_weight`` (``[num_slots, gate_up_out, H]``) and
+    ``down_weight`` (``[num_slots, H, I]``) may be plain FP16/BF16/FP32 tensors, 3-D
+    :class:`~piper_kernels.weights.ConvRotInt8Tensor` weights, or 3-D
+    :class:`~piper_kernels.weights.ConvRotTrellisTensor` weights (including
+    zero-copy byte-slab or paged-arena views built via ``from_storage``).
+    """
+    if not isinstance(accumulate, bool):
+        raise TypeError("MoE accumulate must be a bool")
+    if accumulate and out is None:
+        raise ValueError("accumulate=True requires a caller-owned out tensor")
+
+    storage, logical_dtype, hidden_size, device, weight_format = validation.extract_weight_storage(
+        gate_up_weight,
+        down_weight,
+        activation_fn=activation,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+    )
+    if isinstance(input, PreparedActivation):
+        input_tensor, prepared_scale, op_logical_dtype = validation.unwrap_prepared_activation(
+            input,
+            weight_format=weight_format,
+            logical_dtype=logical_dtype,
+            hidden_size=hidden_size,
+            device=device,
+            group_size=storage.group_size,
+        )
+    elif isinstance(input, torch.Tensor) and not isinstance(input, QuantizedWeight):
+        if input.dtype is not logical_dtype:
+            raise ValueError(
+                f"MoE input dtype {input.dtype} must match weight logical_dtype {logical_dtype}"
+            )
+        input_tensor = input
+        prepared_scale = None
+        op_logical_dtype = None
+    else:
+        raise TypeError(
+            f"MoE input must be a dense torch.Tensor or PreparedActivation, "
+            f"got {type(input).__name__}"
+        )
+
+    hint = validation.validate_active_slots_hint(active_slots_hint)
+    return _dispatch_moe_ffn_op(
+        MoEOperands(
+            input=input_tensor,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            weights=storage,
+            expert_to_slot=expert_to_slot,
+            prepared_scale=prepared_scale,
+            out=out,
+            accumulate=accumulate,
+            active_slots_hint=hint,
+            logical_dtype=op_logical_dtype,
+        )
+    )
+
+
+__all__ = ["moe_ffn"]

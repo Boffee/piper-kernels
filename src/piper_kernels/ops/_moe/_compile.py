@@ -1,4 +1,4 @@
-"""Offline Triton kernel compilation helpers for quantized MoE operators."""
+"""Offline multi-target Triton/Gluon kernel compilation helpers for MoE operators."""
 
 from __future__ import annotations
 
@@ -15,31 +15,55 @@ from piper_kernels._triton.compiler import (
     TritonCompileFn,
     default_triton_compile,
 )
-from piper_kernels._triton.targets import (
-    AcceleratorTarget,
-    gfx1201_int8_accumulator_seed,
-)
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._layout import validate_block_size
 from piper_kernels.weights.trellis._triton import _decode_stream_flags, decode_slots_int8_kernel
 
-from . import (
-    _int8_gemv_gluon,
-    _int8_triton,
-    _policy,
-    _routing_triton,
-    _schedule,
-    _unquantized_triton,
+from . import _launch
+from ._launch import _JitKernel, build_kernel_source
+from ._launch import opt_ptr as _opt_ptr
+from .contracts import (
+    ACTIVATE_BLOCK_SIZE,
+    INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
+    PREFILL_BUCKET_BLOCK_P,
+    PREFILL_BUCKET_SCAN_BLOCK_S,
+    SPLITK_REDUCE_BLOCK_N,
+    Int8GemvPlan,
+    Int8MoEPlanInputs,
+    MoEBackend,
+    MoECompileInputs,
+    TrellisDecodePlan,
+    expected_bucket_tiles,
+    prefill_bytes_per_pair,
+    select_bucket_num_warps,
+    select_prefill_chunk_rows,
+    select_unquantized_prefill_plan,
 )
-from ._gluon_common import _JitKernel, build_kernel_source
-from ._gluon_common import opt_ptr as _opt_ptr
-from .contracts import _validate_convrot_widths
+from .dispatch import select_backend
+from .kernels import (
+    int8_moe_activate_quant_kernel,
+    int8_moe_grouped_gemm_kernel,
+    int8_moe_quantize_split_kernel,
+    moe_activate_kernel,
+    moe_bucket_tokens_kernel,
+    moe_m1_weighted_reduce_kernel,
+    moe_prefill_bucket_count_kernel,
+    moe_prefill_bucket_scan_kernel,
+    moe_prefill_bucket_scatter_kernel,
+    moe_splitk_reduce_kernel,
+    unquantized_moe_grouped_gemm_kernel,
+)
 from .reference import validate_moe_activation
+from .validation import validate_convrot_widths
+
+_SUPPORTED_WEIGHT_FORMATS = ("unquantized", "convrot_int8", "convrot_trellis")
 
 
 @dataclass(frozen=True, slots=True)
 class _CompileConfig:
     target: GPUTarget
     accel: AcceleratorTarget
+    backend: MoEBackend
     weight_format: str
     logical_dtype: torch.dtype
     out_ty: str
@@ -62,6 +86,24 @@ class _CompileConfig:
     def is_splitk(self) -> bool:
         return self.split_k > 1
 
+    def to_compile_inputs(self) -> MoECompileInputs:
+        return MoECompileInputs(
+            self.accel,
+            self.rows,
+            self.top_k,
+            self.num_slots,
+            self.active_slots_hint,
+            self.logical_dtype.itemsize,
+            self.hidden_size,
+            self.intermediate_size,
+            self.gate_up_out,
+            self.block_size,
+            self.activation,
+            self.has_slot_map,
+            self.split_k,
+            self.accumulate,
+        )
+
 
 def _compile_kernel(
     cfg: _CompileConfig,
@@ -83,21 +125,8 @@ def _compile_kernel(
     return cfg.compile_fn(src, cfg.target, dict(options or {"num_warps": 4}))
 
 
-def _activation_constexprs(
-    cfg: _CompileConfig,
-    *,
-    active: bool = True,
-    pre_activated: bool = False,
-) -> dict[str, object]:
-    act = ActivationSpec(activation_fn=None) if pre_activated else cfg.activation
-    return {
-        "group_size": cfg.group_size,
-        "activation_fn": act.activation_fn if active else "gelu_tanh",
-        "up_first": act.up_first if active else False,
-        "accelerator_backend": cfg.accel.backend if active else "cuda",
-        "is_clamped": act.is_clamped if active else False,
-        "has_affine": act.has_affine if active else False,
-    }
+def _div16_dims(*pairs: tuple[str, int]) -> tuple[str, ...]:
+    return tuple(name for name, dim in pairs if dim % 16 == 0)
 
 
 def _compile_reduce(
@@ -113,11 +142,8 @@ def _compile_reduce(
     if not weighted:
         return _compile_kernel(
             cfg,
-            _routing_triton.moe_splitk_reduce_kernel,
-            constexprs={
-                "block_n": _schedule.SPLITK_REDUCE_BLOCK_N,
-                "has_slot_map": cfg.has_slot_map,
-            },
+            moe_splitk_reduce_kernel,
+            constexprs={"block_n": SPLITK_REDUCE_BLOCK_N, "has_slot_map": cfg.has_slot_map},
             overrides={
                 "partial_ptr": "*i32",
                 "input_scale_ptr": "*fp32",
@@ -127,27 +153,21 @@ def _compile_reduce(
                 "output_ptr": cfg.out_ty,
             },
         )
-    eff_split_k = 1 if use_compact_map else cfg.split_k
-    reduce_num_warps = _schedule.select_weighted_reduce_num_warps(
-        use_compact_map=use_compact_map,
-        is_amd_hip=cfg.accel.is_amd_hip,
+    ep = cfg.backend.epilogue_config(cfg.accel)
+    const, opts, _ = _launch.weighted_reduce_opts(
+        cfg.top_k,
+        1 if use_compact_map else cfg.split_k,
+        eff_int8,
+        eff_slot_map,
+        cfg.accumulate,
+        ep.weighted_reduce_prefill_warps,
+        use_compact_map,
+        use_pdl,
     )
-    opts: dict[str, object] = {"num_warps": reduce_num_warps}
-    if use_pdl:
-        opts["launch_pdl"] = True
     return _compile_kernel(
         cfg,
-        _routing_triton.moe_m1_weighted_reduce_kernel,
-        constexprs={
-            "block_n": _schedule.WEIGHTED_REDUCE_BLOCK_N,
-            "is_int8": eff_int8,
-            "has_slot_map": eff_slot_map,
-            "accumulate": cfg.accumulate,
-            "use_compact_map": use_compact_map,
-            "vec_k_block": _schedule.select_weighted_reduce_vec_k(cfg.top_k),
-            "is_splitk": eff_split_k > 1,
-            "use_pdl": use_pdl,
-        },
+        moe_m1_weighted_reduce_kernel,
+        constexprs=const,
         overrides={
             "partial_ptr": "*i32" if eff_int8 else "*fp32",
             "input_scale_ptr": _opt_ptr(eff_int8, "*fp32"),
@@ -161,31 +181,6 @@ def _compile_reduce(
     )
 
 
-def _compile_activate(
-    cfg: _CompileConfig,
-    *,
-    block_size: int = _schedule.ACTIVATE_BLOCK_SIZE,
-) -> triton.compiler.CompiledKernel:
-    act = cfg.activation
-    return _compile_kernel(
-        cfg,
-        _routing_triton.moe_activate_kernel,
-        constexprs={
-            "block_size": block_size,
-            "activation_fn": act.activation_fn,
-            "up_first": act.up_first,
-            "accelerator_backend": cfg.accel.backend,
-            "is_clamped": act.is_clamped,
-            "has_affine": act.has_affine,
-        },
-        overrides={
-            "mid_ptr": "*fp32",
-            "act_ptr": cfg.out_ty,
-            "compact_to_pair_ptr": "*i32",
-        },
-    )
-
-
 def _compile_int8_activate_quant(
     cfg: _CompileConfig,
     *,
@@ -195,46 +190,45 @@ def _compile_int8_activate_quant(
     pre_activated: bool = False,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     eff_slot_map = False if use_compact_map else cfg.has_slot_map
-    act_cfg = _int8_triton.resolve_int8_activate_config(
+    ep = cfg.backend.epilogue_config(cfg.accel)
+    plan = _launch.resolve_int8_activate_plan(
         cfg.accel,
         intermediate_size=cfg.intermediate_size,
         num_pairs=num_pairs,
         group_size=cfg.group_size,
         use_compact_map=use_compact_map,
+        prefill_narrow_warps=ep.activate_prefill_narrow_warps,
+        allow_pdl=cfg.backend.use_pdl(cfg.accel),
+        lds_only_fences=cfg.backend.lds_only_fences(cfg.accel),
     )
-    compiled: dict[str, triton.compiler.CompiledKernel] = {
+    act = ActivationSpec(activation_fn=None) if pre_activated else cfg.activation
+    opts = {"num_warps": plan.num_warps, **plan.fence_opts}
+    compiled = {
         key: _compile_kernel(
             cfg,
-            _int8_triton.int8_moe_activate_quant_kernel,
-            constexprs={
-                "block_k": act_cfg.block_k,
-                "single_tile": False if act_cfg.split_i else act_cfg.single_tile,
-                "split_i": act_cfg.split_i,
-                **_activation_constexprs(cfg, pre_activated=pre_activated),
-                "has_slot_map": eff_slot_map,
-                "use_compact_map": use_compact_map,
-                "use_warp32": act_cfg.use_warp32,
-                "use_pdl": act_cfg.use_pdl,
-            },
+            int8_moe_activate_quant_kernel,
+            constexprs=_launch.int8_activate_quant_constexprs(
+                plan, cfg.group_size, act, eff_slot_map, use_compact_map, cfg.accel.backend
+            ),
             overrides={
                 "mid_ptr": "*fp32" if pre_activated else cfg.out_ty,
                 "routing_ids_ptr": "*i32" if use_compact_map else "*i64",
                 "expert_to_slot_ptr": _opt_ptr(eff_slot_map, "*i64"),
-                "q_out_ptr": _opt_ptr(not act_cfg.split_i, "*i8"),
-                "rot_out_ptr": _opt_ptr(act_cfg.split_i, "*fp32"),
-                "partial_amax_ptr": _opt_ptr(act_cfg.split_i, "*fp32"),
+                "q_out_ptr": _opt_ptr(not plan.split_i, "*i8"),
+                "rot_out_ptr": _opt_ptr(plan.split_i, "*fp32"),
+                "partial_amax_ptr": _opt_ptr(plan.split_i, "*fp32"),
             },
-            options={"num_warps": act_cfg.num_warps, **act_cfg.fence_opts},
+            options=opts,
             align_ptrs=True,
         )
     }
-    if act_cfg.split_i:
+    if plan.split_i:
         compiled[f"{key}_split"] = _compile_kernel(
             cfg,
-            _int8_triton.int8_moe_quantize_split_kernel,
+            int8_moe_quantize_split_kernel,
             constexprs={
-                "block_k": act_cfg.block_k,
-                "reduce_block": _schedule.INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
+                "block_k": plan.block_k,
+                "reduce_block": INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
                 "accelerator_backend": cfg.accel.backend,
             },
             overrides={
@@ -243,110 +237,118 @@ def _compile_int8_activate_quant(
                 "q_out_ptr": "*i8",
                 "scale_out_ptr": "*fp32",
             },
-            options={"num_warps": act_cfg.num_warps, **act_cfg.fence_opts},
+            options=opts,
         )
     return compiled
 
 
-def _compile_prefill_utilities(
+def _compile_decode_epilogue(
     cfg: _CompileConfig,
     *,
-    block_m: int,
+    num_pairs: int,
+    batched: bool,
+    bucket_block_m: int,
+    use_pdl: bool = False,
+    pre_activated: bool = False,
+) -> dict[str, triton.compiler.CompiledKernel]:
+    compiled = _compile_int8_activate_quant(
+        cfg,
+        key="int8_activate_quant",
+        num_pairs=num_pairs,
+        use_compact_map=False,
+        pre_activated=pre_activated,
+    )
+    compiled["weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True, use_pdl=use_pdl)
+    if cfg.is_splitk:
+        compiled["int8_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
+    if batched:
+        block_p = triton.next_power_of_2(max(16, num_pairs))
+        compiled["bucket"] = _compile_kernel(
+            cfg,
+            moe_bucket_tokens_kernel,
+            constexprs={
+                "block_p": block_p,
+                "block_m": bucket_block_m,
+                "has_slot_map": cfg.has_slot_map,
+                "use_pdl": use_pdl,
+            },
+            overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
+            options={"num_warps": select_bucket_num_warps(block_p)},
+        )
+    return compiled
+
+
+def _compile_prefill_bucket_scan_scatter(
+    cfg: _CompileConfig, *, block_m: int
+) -> dict[str, triton.compiler.CompiledKernel]:
+    return {
+        "bucket_scan": _compile_kernel(
+            cfg,
+            moe_prefill_bucket_scan_kernel,
+            constexprs={"block_s": PREFILL_BUCKET_SCAN_BLOCK_S, "block_m": block_m},
+        ),
+        "bucket_scatter": _compile_kernel(
+            cfg,
+            moe_prefill_bucket_scatter_kernel,
+            constexprs={"block_p": PREFILL_BUCKET_BLOCK_P, "block_m": block_m},
+        ),
+    }
+
+
+def _compile_prefill_utilities(
+    cfg: _CompileConfig, *, block_m: int
 ) -> dict[str, triton.compiler.CompiledKernel]:
     return {
         "bucket_count": _compile_kernel(
             cfg,
-            _routing_triton.moe_prefill_bucket_count_kernel,
-            constexprs={
-                "block_p": _schedule.PREFILL_BUCKET_BLOCK_P,
-                "has_slot_map": cfg.has_slot_map,
-            },
+            moe_prefill_bucket_count_kernel,
+            constexprs={"block_p": PREFILL_BUCKET_BLOCK_P, "has_slot_map": cfg.has_slot_map},
             overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
         ),
-        "bucket_scan": _compile_kernel(
-            cfg,
-            _routing_triton.moe_prefill_bucket_scan_kernel,
-            constexprs={
-                "block_s": _schedule.PREFILL_BUCKET_SCAN_BLOCK_S,
-                "block_m": block_m,
-            },
-        ),
-        "bucket_scatter": _compile_kernel(
-            cfg,
-            _routing_triton.moe_prefill_bucket_scatter_kernel,
-            constexprs={"block_p": _schedule.PREFILL_BUCKET_BLOCK_P, "block_m": block_m},
-        ),
+        **_compile_prefill_bucket_scan_scatter(cfg, block_m=block_m),
         "weighted_reduce": _compile_reduce(cfg, weighted=True, is_int8=False, use_compact_map=True),
     }
 
 
 def _compile_int8_prefill(
-    cfg: _CompileConfig,
-    chunk_rows: int,
-    *,
-    slot_window: bool = False,
+    cfg: _CompileConfig, chunk_rows: int, *, slot_window: bool = False
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    sched = _policy.select_int8_prefill_schedule(
-        cfg.accel,
-        chunk_rows=chunk_rows,
-        top_k=cfg.top_k,
-        num_slots=cfg.num_slots,
-        active_slots_hint=cfg.active_slots_hint,
+    sched = cfg.backend.plan_int8_prefill(
+        cfg.to_compile_inputs().to_int8_prefill_inputs(chunk_rows)
     )
-    opts: dict[str, object] = {
-        "num_stages": sched.num_stages,
-        "num_warps": sched.num_warps,
-        **_int8_triton.int8_prefill_compiler_options(sched),
-    }
-    expected_tiles = _schedule.expected_bucket_tiles(
+    comp_opts = _launch.int8_prefill_compiler_options(sched)
+    tiles = expected_bucket_tiles(
         chunk_rows * cfg.top_k,
         cfg.num_slots,
         cfg.active_slots_hint,
         block_m=sched.block_m,
         batched=True,
     )
-    base_const: dict[str, object] = {
-        "block_m": sched.block_m,
-        "block_n": sched.block_n,
-        "block_k": sched.block_k,
-        "group_m": _schedule.PREFILL_GROUP_M,
-        "slot_window": slot_window,
-    }
     compiled = _compile_prefill_utilities(cfg, block_m=sched.block_m)
     compiled.update(
         _compile_int8_activate_quant(
-            cfg,
-            key="int8_activate_quant",
-            num_pairs=chunk_rows * cfg.top_k,
-            use_compact_map=True,
+            cfg, key="int8_activate_quant", num_pairs=chunk_rows * cfg.top_k, use_compact_map=True
         )
     )
     for key, out_ty, out_f, in_f, gather_free in (
         ("int8_grouped_up", cfg.out_ty, cfg.gate_up_out, cfg.hidden_size, True),
         ("int8_grouped_down", "*fp32", cfg.hidden_size, cfg.intermediate_size, False),
     ):
-        seed = gfx1201_int8_accumulator_seed(
-            cfg.accel, in_f, expected_tiles * triton.cdiv(out_f, sched.block_n)
+        seed = cfg.backend.int8_accumulator_seed(
+            cfg.accel, in_f, tiles * triton.cdiv(out_f, sched.block_n)
         )
-        div16_ints = tuple(
-            name
-            for name, dim in (
-                ("out_features", out_f),
-                ("in_features", in_f),
-                ("weight_slot_stride", out_f * in_f),
-                ("weight_scale_slot_stride", out_f),
-            )
-            if dim % 16 == 0
+        const, opts = _launch.int8_grouped_gemm_opts(
+            sched,
+            out_f % sched.block_n == 0 and in_f % sched.block_k == 0,
+            seed,
+            slot_window,
+            gather_free,
+            comp_opts,
         )
         compiled[key] = _compile_kernel(
             cfg,
-            _int8_triton.int8_moe_grouped_gemm_kernel,
-            constexprs={
-                **base_const,
-                "aligned_nk": out_f % sched.block_n == 0 and in_f % sched.block_k == 0,
-                "accumulator_seed": seed,
-                "gather_free": gather_free,
-            },
+            int8_moe_grouped_gemm_kernel,
+            constexprs=const,
             overrides={
                 "input_ptr": "*i8",
                 "weight_ptr": "*i8",
@@ -354,38 +356,38 @@ def _compile_int8_prefill(
                 "output_ptr": out_ty,
             },
             options=opts,
-            div16_ints=div16_ints,
+            div16_ints=_div16_dims(
+                ("out_features", out_f),
+                ("in_features", in_f),
+                ("weight_slot_stride", out_f * in_f),
+                ("weight_scale_slot_stride", out_f),
+            ),
             align_ptrs=True,
         )
     return compiled
 
 
 def _compile_int8_gemv(
-    cfg: _CompileConfig,
-    *,
-    chunk_rows: int,
-    gemv_plan: _schedule.Int8GemvPlan,
+    cfg: _CompileConfig, *, chunk_rows: int, gemv_plan: Int8GemvPlan
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    up_sched, dn_sched = gemv_plan.up_schedule, gemv_plan.down_schedule
-    batched = gemv_plan.batched
-    num_pairs = chunk_rows * cfg.top_k
+    up_s, dn_s = gemv_plan.up_schedule, gemv_plan.down_schedule
     compiled: dict[str, triton.compiler.CompiledKernel] = {
-        "int8_gemv_up": _int8_gemv_gluon.compile_int8_gemv(
+        "int8_gemv_up": _launch.compile_int8_gemv(
             cfg.target,
-            schedule=up_sched,
+            schedule=up_s,
             in_features=cfg.hidden_size,
             logical_dtype=cfg.logical_dtype,
             has_slot_map=cfg.has_slot_map,
-            batched=batched,
+            batched=gemv_plan.batched,
             per_expert_input=False,
             is_splitk=cfg.is_splitk,
             compile_fn=cfg.compile_fn,
         ),
     }
-    if gemv_plan.use_fused_down and (not cfg.is_splitk):
-        compiled["int8_gemv_down_fused"] = _int8_gemv_gluon.compile_int8_down_fused(
+    if gemv_plan.use_fused_down and not cfg.is_splitk:
+        compiled["int8_gemv_down_fused"] = _launch.compile_int8_down_fused(
             cfg.target,
-            schedule=dn_sched,
+            schedule=dn_s,
             in_features=cfg.intermediate_size,
             logical_dtype=cfg.logical_dtype,
             has_slot_map=cfg.has_slot_map,
@@ -393,42 +395,25 @@ def _compile_int8_gemv(
             compile_fn=cfg.compile_fn,
         )
     else:
-        compiled["int8_gemv_down"] = _int8_gemv_gluon.compile_int8_gemv(
+        compiled["int8_gemv_down"] = _launch.compile_int8_gemv(
             cfg.target,
-            schedule=dn_sched,
+            schedule=dn_s,
             in_features=cfg.intermediate_size,
             logical_dtype=cfg.logical_dtype,
             has_slot_map=cfg.has_slot_map,
-            batched=batched,
+            batched=gemv_plan.batched,
             per_expert_input=True,
             is_splitk=True,
             compile_fn=cfg.compile_fn,
         )
     compiled.update(
-        _compile_int8_activate_quant(
+        _compile_decode_epilogue(
             cfg,
-            key="int8_activate_quant",
-            num_pairs=num_pairs,
-            use_compact_map=False,
+            num_pairs=chunk_rows * cfg.top_k,
+            batched=gemv_plan.batched,
+            bucket_block_m=up_s.block_m,
         )
     )
-    compiled["weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True)
-    if cfg.is_splitk:
-        compiled["int8_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
-    if batched:
-        block_p = triton.next_power_of_2(max(16, num_pairs))
-        compiled["bucket"] = _compile_kernel(
-            cfg,
-            _routing_triton.moe_bucket_tokens_kernel,
-            constexprs={
-                "block_p": block_p,
-                "block_m": up_sched.block_m,
-                "has_slot_map": cfg.has_slot_map,
-                "use_pdl": False,
-            },
-            overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
-            options={"num_warps": _schedule.select_bucket_num_warps(block_p)},
-        )
     return compiled
 
 
@@ -448,341 +433,76 @@ def _compile_trellis_prefill(
             "use_rdna4_dot4": use_rdna4_dot4,
             "q_u32_aligned": True,
         },
-        overrides={
-            "qdata": "*i8",
-            "row_offsets": "*i32",
-            "slot_offsets_ptr": "*i64",
-        },
+        overrides={"qdata": "*i8", "row_offsets": "*i32", "slot_offsets_ptr": "*i64"},
         options={"num_warps": num_warps},
     )
-    int8_sched = _policy.select_int8_prefill_schedule(
-        cfg.accel,
-        chunk_rows=chunk_rows,
-        top_k=cfg.top_k,
-        num_slots=cfg.num_slots,
-        active_slots_hint=cfg.active_slots_hint,
-    )
-    gluon_plan = _policy.select_trellis_gluon_prefill_pair(
-        cfg.accel,
-        chunk_rows=chunk_rows,
-        top_k=cfg.top_k,
-        num_slots=cfg.num_slots,
-        active_slots_hint=cfg.active_slots_hint,
-        fallback_block_m=int8_sched.block_m,
-        hidden_size=cfg.hidden_size,
-        intermediate_size=cfg.intermediate_size,
-        gate_up_out=cfg.gate_up_out,
-        up_block_size=cfg.block_size,
-        down_block_size=cfg.block_size,
+    compile_inp = cfg.to_compile_inputs()
+    int8_sched = cfg.backend.plan_int8_prefill(compile_inp.to_int8_prefill_inputs(chunk_rows))
+    gluon_plan = cfg.backend.plan_trellis_gluon_prefill(
+        compile_inp.to_trellis_gluon_inputs(chunk_rows, fallback_block_m=int8_sched.block_m)
     )
     if gluon_plan is None:
         return compiled
     if gluon_plan.bucket_block_m != int8_sched.block_m:
-        compiled["bucket_scan"] = _compile_kernel(
-            cfg,
-            _routing_triton.moe_prefill_bucket_scan_kernel,
-            constexprs={
-                "block_s": _schedule.PREFILL_BUCKET_SCAN_BLOCK_S,
-                "block_m": gluon_plan.bucket_block_m,
-            },
+        compiled.update(
+            _compile_prefill_bucket_scan_scatter(cfg, block_m=gluon_plan.bucket_block_m)
         )
-        compiled["bucket_scatter"] = _compile_kernel(
-            cfg,
-            _routing_triton.moe_prefill_bucket_scatter_kernel,
-            constexprs={
-                "block_p": _schedule.PREFILL_BUCKET_BLOCK_P,
-                "block_m": gluon_plan.bucket_block_m,
-            },
-        )
-    if cfg.accel.is_amd_hip:
-        from ._amd import gluon as _amd_gluon  # noqa: PLC0415
-        from ._amd import policy as _amd_policy  # noqa: PLC0415
-
-        expected_tiles = _schedule.expected_bucket_tiles(
-            chunk_rows * cfg.top_k,
-            cfg.num_slots,
-            cfg.active_slots_hint,
-            block_m=gluon_plan.bucket_block_m,
-            batched=True,
-        )
-        if gluon_plan.up_schedule is not None:
-            assert isinstance(gluon_plan.up_schedule, _amd_policy.Rdna4MoeGluonW8A8Schedule)
-            compiled["trellis_gluon_w8a8_up"] = _amd_gluon.compile_moe_gluon_w8a8(
-                cfg.target,
-                schedule=gluon_plan.up_schedule,
-                out_features=cfg.gate_up_out,
-                input_features=cfg.hidden_size,
-                block_size=cfg.block_size,
-                out_dtype=cfg.logical_dtype,
-                expected_tiles=expected_tiles,
-                gather_free=True,
-                compile_fn=cfg.compile_fn,
-            )
-        if gluon_plan.down_schedule is not None:
-            assert isinstance(gluon_plan.down_schedule, _amd_policy.Rdna4MoeGluonW8A8Schedule)
-            compiled["trellis_gluon_w8a8_down"] = _amd_gluon.compile_moe_gluon_w8a8(
-                cfg.target,
-                schedule=gluon_plan.down_schedule,
-                out_features=cfg.hidden_size,
-                input_features=cfg.intermediate_size,
-                block_size=cfg.block_size,
-                out_dtype=torch.float32,
-                expected_tiles=expected_tiles,
-                gather_free=False,
-                compile_fn=cfg.compile_fn,
-            )
-    else:
-        from ._nvidia import gluon as _nvidia_gluon  # noqa: PLC0415
-        from ._nvidia import policy as _nvidia_policy  # noqa: PLC0415
-
-        if gluon_plan.up_schedule is not None:
-            assert isinstance(gluon_plan.up_schedule, _nvidia_policy.NvidiaMoeGluonW8A8Schedule)
-            compiled["trellis_gluon_w8a8_up"] = _nvidia_gluon.compile_moe_gluon_w8a8(
-                cfg.target,
-                schedule=gluon_plan.up_schedule,
-                block_size=cfg.block_size,
-                out_dtype=cfg.logical_dtype,
-                gather_free=True,
-                compile_fn=cfg.compile_fn,
-            )
-        if gluon_plan.down_schedule is not None:
-            assert isinstance(gluon_plan.down_schedule, _nvidia_policy.NvidiaMoeGluonW8A8Schedule)
-            compiled["trellis_gluon_w8a8_down"] = _nvidia_gluon.compile_moe_gluon_w8a8(
-                cfg.target,
-                schedule=gluon_plan.down_schedule,
-                block_size=cfg.block_size,
-                out_dtype=torch.float32,
-                gather_free=False,
-                compile_fn=cfg.compile_fn,
-            )
-    return compiled
-
-
-def _compile_trellis_w8a8_decode_amd(
-    cfg: _CompileConfig,
-    decode_plan: _policy.TrellisW8A8DecodePlan,
-) -> dict[str, triton.compiler.CompiledKernel]:
-    from ._amd import gemv_int8 as _amd_gemv_int8  # noqa: PLC0415
-    from ._amd import policy as _amd_policy  # noqa: PLC0415
-
-    assert isinstance(decode_plan.up_schedule, _amd_policy.Rdna4MoeInt8GemvSchedule)
-    assert isinstance(decode_plan.down_schedule, _amd_policy.Rdna4MoeInt8GemvSchedule)
-    batched = decode_plan.batched
-    compiled: dict[str, triton.compiler.CompiledKernel] = {}
-    if decode_plan.use_fused_up_swiglu and (not cfg.is_splitk):
-        compiled["trellis_int8_gemv_up_swiglu"] = _amd_gemv_int8.compile_moe_int8_up_swiglu(
-            cfg.target,
-            bpr=cfg.hidden_size // cfg.block_size,
-            logical_dtype=cfg.logical_dtype,
-            has_slot_map=cfg.has_slot_map,
-            activation=cfg.activation,
-            compile_fn=cfg.compile_fn,
-        )
-    else:
-        compiled["trellis_int8_gemv_up"] = _amd_gemv_int8.compile_moe_int8_gemv(
-            cfg.target,
-            schedule=decode_plan.up_schedule,
-            block_size=cfg.block_size,
-            logical_dtype=cfg.logical_dtype,
-            has_slot_map=cfg.has_slot_map,
-            batched=batched,
-            per_expert_input=False,
-            is_splitk=cfg.is_splitk,
-            write_raw_int32=cfg.is_splitk,
-            blocks_per_row=cfg.hidden_size // cfg.block_size,
-            compile_fn=cfg.compile_fn,
-        )
-    if decode_plan.use_fused_down and (not cfg.is_splitk):
-        blocks_per_row = cfg.intermediate_size // cfg.block_size
-        if _amd_policy.use_trellis_down_fused_coop(
-            top_k=cfg.top_k,
-            block_size=cfg.block_size,
-            blocks_per_row=blocks_per_row,
-        ):
-            compiled["trellis_int8_gemv_down_fused"] = (
-                _amd_gemv_int8.compile_moe_int8_down_fused_coop(
-                    cfg.target,
-                    logical_dtype=cfg.logical_dtype,
-                    has_slot_map=cfg.has_slot_map,
-                    accumulate=cfg.accumulate,
-                    bpr=blocks_per_row,
-                    compile_fn=cfg.compile_fn,
-                )
-            )
-        else:
-            compiled["trellis_int8_gemv_down_fused"] = _amd_gemv_int8.compile_moe_int8_down_fused(
-                cfg.target,
-                schedule=decode_plan.down_schedule,
-                block_size=cfg.block_size,
-                logical_dtype=cfg.logical_dtype,
-                has_slot_map=cfg.has_slot_map,
-                accumulate=cfg.accumulate,
-                fast_bpr2=(cfg.intermediate_size == 2 * cfg.block_size),
-                compile_fn=cfg.compile_fn,
-            )
-    else:
-        compiled["trellis_int8_gemv_down"] = _amd_gemv_int8.compile_moe_int8_gemv(
-            cfg.target,
-            schedule=decode_plan.down_schedule,
-            block_size=cfg.block_size,
-            logical_dtype=cfg.logical_dtype,
-            has_slot_map=cfg.has_slot_map,
-            batched=batched,
-            per_expert_input=True,
-            is_splitk=cfg.is_splitk,
-            write_raw_int32=True,
-            blocks_per_row=cfg.intermediate_size // cfg.block_size,
-            compile_fn=cfg.compile_fn,
-        )
-    return compiled
-
-
-def _compile_trellis_w8a8_decode_nvidia(
-    cfg: _CompileConfig,
-    decode_plan: _policy.TrellisW8A8DecodePlan,
-) -> dict[str, triton.compiler.CompiledKernel]:
-    from ._nvidia import gemv_w8a8 as _nvidia_gemv_w8a8  # noqa: PLC0415
-    from ._nvidia import policy as _nvidia_policy  # noqa: PLC0415
-
-    assert isinstance(decode_plan.up_schedule, _nvidia_policy.NvidiaMoeW8A8GemvSchedule)
-    assert isinstance(decode_plan.down_schedule, _nvidia_policy.NvidiaMoeW8A8GemvSchedule)
-    batched = decode_plan.batched
-    compiled: dict[str, triton.compiler.CompiledKernel] = {}
-    if decode_plan.use_fused_up_swiglu and (not cfg.is_splitk):
-        compiled["trellis_w8a8_gemv_up_swiglu"] = _nvidia_gemv_w8a8.compile_moe_w8a8_up_swiglu(
-            cfg.target,
-            schedule=decode_plan.up_schedule,
-            block_size=cfg.block_size,
-            logical_dtype=cfg.logical_dtype,
-            has_slot_map=cfg.has_slot_map,
-            activation=cfg.activation,
-            compile_fn=cfg.compile_fn,
-        )
-    else:
-        compiled["trellis_w8a8_gemv_up"] = _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
-            cfg.target,
-            schedule=decode_plan.up_schedule,
-            block_size=cfg.block_size,
-            logical_dtype=cfg.logical_dtype,
-            has_slot_map=cfg.has_slot_map,
-            batched=batched,
-            per_expert_input=False,
-            is_splitk=cfg.is_splitk,
-            write_raw_int32=cfg.is_splitk,
-            blocks_per_row=cfg.hidden_size // cfg.block_size,
-            compile_fn=cfg.compile_fn,
-        )
-    if decode_plan.use_fused_down and (not cfg.is_splitk):
-        compiled["trellis_w8a8_gemv_down_fused"] = _nvidia_gemv_w8a8.compile_moe_w8a8_down_fused(
-            cfg.target,
-            schedule=decode_plan.down_schedule,
-            block_size=cfg.block_size,
-            logical_dtype=cfg.logical_dtype,
-            has_slot_map=cfg.has_slot_map,
-            accumulate=cfg.accumulate,
-            compile_fn=cfg.compile_fn,
-        )
-    else:
-        compiled["trellis_w8a8_gemv_down"] = _nvidia_gemv_w8a8.compile_moe_w8a8_gemv(
-            cfg.target,
-            schedule=decode_plan.down_schedule,
-            block_size=cfg.block_size,
-            logical_dtype=cfg.logical_dtype,
-            has_slot_map=cfg.has_slot_map,
-            batched=batched,
-            per_expert_input=True,
-            is_splitk=cfg.is_splitk,
-            write_raw_int32=True,
-            blocks_per_row=cfg.intermediate_size // cfg.block_size,
-            compile_fn=cfg.compile_fn,
-        )
+    for cand in cfg.backend.plan_trellis_gluon_compile(compile_inp, chunk_rows=chunk_rows):
+        out_dtype = torch.float32 if cand.name.endswith("_down") else cfg.logical_dtype
+        compiled[cand.name] = cand.compile(cfg.target, out_dtype, cfg.compile_fn)
     return compiled
 
 
 def _compile_trellis_w8a8_decode(
-    cfg: _CompileConfig,
-    *,
-    rows: int,
-    decode_plan: _policy.TrellisW8A8DecodePlan,
+    cfg: _CompileConfig, *, rows: int, decode_plan: TrellisDecodePlan
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    batched = decode_plan.batched
-    num_pairs = rows * cfg.top_k
-    is_nv_pdl = (not cfg.accel.is_amd_hip) and cfg.accel.supports_pdl
-    compiled = (
-        _compile_trellis_w8a8_decode_amd(cfg, decode_plan)
-        if cfg.accel.is_amd_hip
-        else _compile_trellis_w8a8_decode_nvidia(cfg, decode_plan)
-    )
+    compiled = {
+        cand.name: cand.compile(cfg.target, cfg.logical_dtype, cfg.compile_fn)
+        for cand in cfg.backend.plan_trellis_decode_compile(cfg.to_compile_inputs())
+    }
     compiled.update(
-        _compile_int8_activate_quant(
+        _compile_decode_epilogue(
             cfg,
-            key="int8_activate_quant",
-            num_pairs=num_pairs,
-            use_compact_map=False,
-            pre_activated=decode_plan.use_fused_up_swiglu and (not cfg.is_splitk),
+            num_pairs=rows * cfg.top_k,
+            batched=decode_plan.batched,
+            bucket_block_m=decode_plan.bucket_block_m,
+            use_pdl=decode_plan.use_pdl,
+            pre_activated=decode_plan.use_fused_up_swiglu and not cfg.is_splitk,
         )
     )
-    compiled["weighted_reduce"] = _compile_reduce(
-        cfg, weighted=True, is_int8=True, use_pdl=is_nv_pdl
-    )
-    if cfg.is_splitk:
-        compiled["int8_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
-    if batched:
-        block_p = triton.next_power_of_2(max(16, num_pairs))
-        compiled["bucket"] = _compile_kernel(
-            cfg,
-            _routing_triton.moe_bucket_tokens_kernel,
-            constexprs={
-                "block_p": block_p,
-                "block_m": decode_plan.bucket_block_m,
-                "has_slot_map": cfg.has_slot_map,
-                "use_pdl": is_nv_pdl,
-            },
-            overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
-            options={"num_warps": _schedule.select_bucket_num_warps(block_p)},
-        )
     return compiled
 
 
 def _compile_unquantized(
     cfg: _CompileConfig, chunk_rows: int
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    sched = _schedule.select_unquantized_prefill_schedule(
+    sched = select_unquantized_prefill_plan(
         chunk_rows=chunk_rows,
         top_k=cfg.top_k,
         num_slots=cfg.num_slots,
         active_slots_hint=cfg.active_slots_hint,
         elem_bytes=cfg.logical_dtype.itemsize,
     )
-    is_fp32 = cfg.logical_dtype is torch.float32
-    opts: dict[str, object] = {"num_stages": sched.num_stages, "num_warps": sched.num_warps}
     compiled = _compile_prefill_utilities(cfg, block_m=sched.block_m)
-    compiled["activate"] = _compile_activate(cfg)
+    compiled["activate"] = _compile_kernel(
+        cfg,
+        moe_activate_kernel,
+        constexprs=_launch.activate_constexprs(
+            cfg.activation, cfg.accel.backend, ACTIVATE_BLOCK_SIZE
+        ),
+        overrides={"mid_ptr": "*fp32", "act_ptr": cfg.out_ty, "compact_to_pair_ptr": "*i32"},
+    )
     for key, out_f, in_f, gather_free in (
         ("unquantized_grouped_up", cfg.gate_up_out, cfg.hidden_size, True),
         ("unquantized_grouped_down", cfg.hidden_size, cfg.intermediate_size, False),
     ):
-        div16_ints = tuple(
-            name
-            for name, dim in (
-                ("out_features", out_f),
-                ("in_features", in_f),
-                ("weight_slot_stride", out_f * in_f),
-            )
-            if dim % 16 == 0
+        const, opts = _launch.unquantized_grouped_gemm_opts(
+            sched, out_f, in_f, cfg.logical_dtype is torch.float32, gather_free
         )
         compiled[key] = _compile_kernel(
             cfg,
-            _unquantized_triton.unquantized_moe_grouped_gemm_kernel,
-            constexprs={
-                "block_m": sched.block_m,
-                "block_n": sched.block_n,
-                "block_k": sched.block_k,
-                "group_m": _schedule.PREFILL_GROUP_M,
-                "aligned_nk": out_f % sched.block_n == 0 and in_f % sched.block_k == 0,
-                "use_ieee": is_fp32,
-                "gather_free": gather_free,
-            },
+            unquantized_moe_grouped_gemm_kernel,
+            constexprs=const,
             overrides={
                 "input_ptr": cfg.out_ty,
                 "weight_ptr": cfg.out_ty,
@@ -790,7 +510,9 @@ def _compile_unquantized(
                 "output_ptr": "*fp32",
             },
             options=opts,
-            div16_ints=div16_ints,
+            div16_ints=_div16_dims(
+                ("out_features", out_f), ("in_features", in_f), ("weight_slot_stride", out_f * in_f)
+            ),
             align_ptrs=True,
         )
     return compiled
@@ -798,60 +520,41 @@ def _compile_unquantized(
 
 def _dispatch_compile(cfg: _CompileConfig) -> dict[str, triton.compiler.CompiledKernel]:
     if cfg.weight_format == "unquantized":
-        bytes_per_pair = _schedule.prefill_bytes_per_pair(
+        bpp = prefill_bytes_per_pair(
             is_int8=False,
             hidden_size=cfg.hidden_size,
             intermediate_size=cfg.intermediate_size,
             gate_up_out=cfg.gate_up_out,
             logical_elem_bytes=cfg.logical_dtype.itemsize,
         )
-        chunk_rows = _schedule.select_prefill_chunk_rows(cfg.rows, cfg.top_k, bytes_per_pair)
-        return _compile_unquantized(cfg, chunk_rows)
-
+        return _compile_unquantized(cfg, select_prefill_chunk_rows(cfg.rows, cfg.top_k, bpp))
     if cfg.weight_format == "convrot_trellis":
-        plan = _policy.plan_trellis_moe_execution(
-            cfg.accel,
-            rows=cfg.rows,
-            top_k=cfg.top_k,
-            num_slots=cfg.num_slots,
-            active_slots_hint=cfg.active_slots_hint,
-            logical_dtype=cfg.logical_dtype,
-            hidden_size=cfg.hidden_size,
-            intermediate_size=cfg.intermediate_size,
-            gate_up_out=cfg.gate_up_out,
-            up_block_size=cfg.block_size,
-            down_block_size=cfg.block_size,
-            activation_fn=cfg.activation.activation_fn or "swiglu",
-        )
+        plan = cfg.backend.plan_trellis_moe(cfg.to_compile_inputs().to_trellis_plan_inputs())
         if plan.kind == "w8a8_decode":
             assert plan.decode_plan is not None
             return _compile_trellis_w8a8_decode(
                 cfg, rows=plan.chunk_rows, decode_plan=plan.decode_plan
             )
         return _compile_trellis_prefill(cfg, plan.chunk_rows)
-
-    int8_plan = _policy.plan_int8_moe_execution(
-        cfg.accel,
-        rows=cfg.rows,
-        top_k=cfg.top_k,
-        num_slots=cfg.num_slots,
-        active_slots_hint=cfg.active_slots_hint,
-        logical_dtype=cfg.logical_dtype,
-        hidden_size=cfg.hidden_size,
-        intermediate_size=cfg.intermediate_size,
-        gate_up_out=cfg.gate_up_out,
+    int8_plan = cfg.backend.plan_int8_moe(
+        Int8MoEPlanInputs(
+            cfg.accel,
+            cfg.rows,
+            cfg.top_k,
+            cfg.num_slots,
+            cfg.active_slots_hint,
+            cfg.logical_dtype.itemsize,
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.gate_up_out,
+        )
     )
     if int8_plan.kind == "gemv":
         assert int8_plan.gemv_plan is not None
         return _compile_int8_gemv(
-            cfg,
-            chunk_rows=int8_plan.chunk_rows,
-            gemv_plan=int8_plan.gemv_plan,
+            cfg, chunk_rows=int8_plan.chunk_rows, gemv_plan=int8_plan.gemv_plan
         )
     return _compile_int8_prefill(cfg, int8_plan.chunk_rows)
-
-
-_SUPPORTED_WEIGHT_FORMATS = ("unquantized", "convrot_int8", "convrot_trellis")
 
 
 def _validate_compile_weight_format(
@@ -862,10 +565,11 @@ def _validate_compile_weight_format(
     intermediate_size: int,
     accel: AcceleratorTarget,
     block_size: int,
-) -> None:
+) -> MoEBackend:
     if weight_format not in _SUPPORTED_WEIGHT_FORMATS:
         raise ValueError(f"Unsupported MoE weight_format {weight_format!r}")
-    if not accel.is_supported:
+    backend = select_backend(accel) if accel.is_supported else None
+    if backend is None:
         raise ValueError(
             f"MoE ({weight_format}) requires a supported NVIDIA "
             f"(SM80/SM86/SM89/SM120/SM121) or AMD (gfx1200/gfx1201) GPU, got {accel}"
@@ -875,15 +579,16 @@ def _validate_compile_weight_format(
             raise ValueError(f"Unquantized MoE requires group_size=0, got {group_size}")
         if hidden_size <= 0 or intermediate_size <= 0:
             raise ValueError("MoE hidden_size and intermediate_size must be positive")
-        return
+        return backend
     label = "ConvRot INT8 MoE" if weight_format == "convrot_int8" else "ConvRot Trellis MoE"
-    _validate_convrot_widths(label, group_size, hidden_size, intermediate_size)
+    validate_convrot_widths(label, group_size, hidden_size, intermediate_size)
     if weight_format == "convrot_trellis":
         validate_block_size(block_size)
         if hidden_size % block_size or intermediate_size % block_size:
             raise ValueError(
                 f"ConvRot Trellis MoE dimensions must be divisible by block_size {block_size}"
             )
+    return backend
 
 
 def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
@@ -930,7 +635,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
         up_bias=up_bias,
     )
     accel = AcceleratorTarget.from_compiler_target(target)
-    _validate_compile_weight_format(
+    backend = _validate_compile_weight_format(
         weight_format,
         group_size=resolved_group_size,
         hidden_size=hidden_size,
@@ -942,6 +647,7 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
         _CompileConfig(
             target=target,
             accel=accel,
+            backend=backend,
             weight_format=weight_format,
             logical_dtype=logical_dtype,
             out_ty=TRITON_FLOAT_POINTER_TYPES[logical_dtype],
@@ -961,3 +667,6 @@ def compile_moe_kernels(  # noqa: PLR0913 - public offline compile contract
             compile_fn=compiler or default_triton_compile,
         )
     )
+
+
+__all__ = ["compile_moe_kernels"]

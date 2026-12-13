@@ -1,27 +1,16 @@
-"""Multi-warp batched RDNA4 Gluon wave32 ``v_dot4_i32_i8`` Trellis v4 MoE GEMV."""
+"""Pure AMD RDNA4 multi-warp batched Gluon W8A8 Trellis MoE GEMV kernel."""
 
-# Gluon JIT kernels and constexpr signatures are not fully modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
-# pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
-# pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
-# pyright: reportReturnType=false
+# Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
+# pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
+# pyright: reportCallIssue=false, reportGeneralTypeIssues=false
+# pyright: reportIndexIssue=false, reportOperatorIssue=false
 
 from __future__ import annotations
 
-import torch
-import triton
-from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton._amd.gluon_wave32 import gluon_wave32_basis, load_xq_smem_m
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.compiler import (
-    TRITON_FLOAT_POINTER_TYPES,
-    TritonCompileFn,
-    default_triton_compile,
-)
-from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._amd.b64 import (
     decode_b64_dot4_m,
     decode_lds_half,
@@ -34,23 +23,17 @@ from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_step_bits_v2_2,
 )
 
-from .._gluon_common import MAX_GRID_Y, _load_tile_lane_i32, compile_gluon_kernel
-from .._routing_triton import ChunkRouting
-from .policy import (
-    BATCHED_SHORT_ROWS_PER_WARP,
-    BATCHED_SHORT_WARPS,
-    Rdna4MoeInt8GemvSchedule,
-    resolve_trellis_batched_grid_n,
-)
+from ...kernels._gluon_helpers import _load_tile_lane_i32
+
+BATCHED_SHORT_WARPS = 4
+BATCHED_SHORT_ROWS_PER_WARP = 4
+BATCHED_GENERAL_WARPS = 4
 
 _MODE_SHORT = 0
 _MODE_LDS = 1
 _MODE_GENERAL = 2
 
 
-# ---------------------------------------------------------------------------
-# Shared RDNA4 MoE slot-offset guard & output epilogue helpers
-# ---------------------------------------------------------------------------
 @gluon.jit
 def _load_validated_slot_base(
     slot_offsets_ptr,
@@ -619,160 +602,3 @@ def trellis_moe_int8_batched_kernel(
             t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
             mode, block_size, bpr, smem_bpr, nw, 4, write_raw_int32, is_splitk,
         )  # fmt: skip
-
-
-# ---------------------------------------------------------------------------
-# Launchers & offline compilers
-# ---------------------------------------------------------------------------
-def _resolve_mode_and_warps(
-    schedule: Rdna4MoeInt8GemvSchedule, blocks_per_row: int, is_splitk: bool
-) -> tuple[int, int, int, int]:
-    """Return ``(mode, bpr_constexpr, nw, block_n)`` for ``trellis_moe_int8_batched_kernel``."""
-    if schedule.kind == "batched_short" and not is_splitk:
-        return (
-            _MODE_SHORT,
-            blocks_per_row,
-            BATCHED_SHORT_WARPS,
-            BATCHED_SHORT_WARPS * BATCHED_SHORT_ROWS_PER_WARP,
-        )
-    if schedule.kind == "batched_lds" and not is_splitk:
-        return _MODE_LDS, blocks_per_row, schedule.num_warps, schedule.block_n
-    return _MODE_GENERAL, 0, 4, 4
-
-
-def can_launch_batched_fast(
-    schedule: Rdna4MoeInt8GemvSchedule,
-    qdata: torch.Tensor,
-    block_size: int,
-    grid_tiles: int,
-) -> bool:
-    """Return True when runtime alignment and grid geometry match the multi-warp batched path."""
-    if schedule.kind == "1w" or grid_tiles > MAX_GRID_Y:
-        return False
-    if qdata.numel() < 4:
-        return False
-    return not (block_size == 256 and (qdata.data_ptr() % 8 != 0 or qdata.numel() < 8))
-
-
-def launch_trellis_int8_batched(
-    x_q: torch.Tensor,
-    x_scale: torch.Tensor,
-    qdata: torch.Tensor,
-    block_scales: torch.Tensor,
-    row_scale: torch.Tensor,
-    row_offsets: torch.Tensor,
-    slot_offsets: torch.Tensor,
-    block_size: int,
-    routing: ChunkRouting,
-    output: torch.Tensor,
-    *,
-    out_features: int,
-    split_k: int,
-    per_expert_input: bool,
-    write_raw_int32: bool,
-    schedule: Rdna4MoeInt8GemvSchedule,
-) -> None:
-    """Launch the resolved multi-warp batched RDNA4 Trellis W8A8 MoE GEMV kernel."""
-    assert routing.tile_slots is not None
-    assert routing.tile_pair_ids is not None
-    blocks_per_row = block_scales.shape[2]
-    grid_tiles = routing.tile_slots.shape[0]
-    if out_features <= 0 or grid_tiles <= 0 or blocks_per_row <= 0:
-        return
-
-    is_splitk = split_k > 1
-    mode, bpr_c, nw, block_n = _resolve_mode_and_warps(schedule, blocks_per_row, is_splitk)
-    x_align = 8 if block_size == 256 else 4
-    if not x_q.is_contiguous() or x_q.data_ptr() % x_align != 0:
-        x_q = x_q.clone(memory_format=torch.contiguous_format)
-    needs_bscale_contig = block_scales.stride(2) != 1 or block_scales.stride(1) != blocks_per_row
-    if mode == _MODE_LDS:
-        needs_bscale_contig = (
-            needs_bscale_contig
-            or block_scales.stride(0) % 4 != 0
-            or block_scales.data_ptr() % 4 != 0
-        )
-    if needs_bscale_contig:
-        block_scales = block_scales.contiguous()
-
-    grid_n = resolve_trellis_batched_grid_n(out_features, block_n, grid_tiles, nw)
-    grid = (grid_n, grid_tiles, split_k) if is_splitk else (grid_n, grid_tiles)
-    with device_context(x_q.device):
-        trellis_moe_int8_batched_kernel[grid](
-            x_q.view(torch.uint32),
-            x_scale.reshape(-1),
-            qdata,
-            block_scales,
-            row_scale,
-            row_offsets,
-            slot_offsets,
-            routing.tile_slots,
-            routing.tile_pair_ids,
-            output,
-            out_features,
-            qdata.numel(),
-            block_scales.stride(0),
-            row_scale.stride(0),
-            row_offsets.stride(0),
-            routing.top_k,
-            grid_tiles,
-            blocks_per_row,
-            routing.num_pairs,
-            split_k,
-            mode=mode,
-            block_size=block_size,
-            bpr=bpr_c,
-            block_m=schedule.block_m,
-            nw=nw,
-            per_expert_input=per_expert_input,
-            write_raw_int32=write_raw_int32,
-            is_splitk=is_splitk,
-            num_warps=nw,
-            **lds_only_fence_options(True),
-        )
-
-
-def compile_moe_int8_batched(
-    target: GPUTarget,
-    *,
-    schedule: Rdna4MoeInt8GemvSchedule,
-    block_size: int,
-    blocks_per_row: int,
-    logical_dtype: torch.dtype,
-    per_expert_input: bool,
-    write_raw_int32: bool,
-    is_splitk: bool,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile the resolved multi-warp batched RDNA4 Trellis W8A8 MoE GEMV kernel offline."""
-    mode, bpr_c, nw, _ = _resolve_mode_and_warps(schedule, blocks_per_row, is_splitk)
-    return compile_gluon_kernel(
-        trellis_moe_int8_batched_kernel,
-        target,
-        constexprs={
-            "mode": mode,
-            "block_size": block_size,
-            "bpr": bpr_c,
-            "block_m": schedule.block_m,
-            "nw": nw,
-            "per_expert_input": per_expert_input,
-            "write_raw_int32": write_raw_int32,
-            "is_splitk": is_splitk,
-        },
-        overrides={
-            "tile_slots_ptr": "*i32",
-            "tile_pair_ids_ptr": "*i32",
-            "output_ptr": "*i32" if write_raw_int32 else TRITON_FLOAT_POINTER_TYPES[logical_dtype],
-        },
-        options=lds_only_fence_options(True),
-        num_warps=nw,
-        compile_fn=compile_fn,
-    )
-
-
-__all__ = [
-    "can_launch_batched_fast",
-    "compile_moe_int8_batched",
-    "launch_trellis_int8_batched",
-    "trellis_moe_int8_batched_kernel",
-]

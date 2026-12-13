@@ -1,7 +1,7 @@
-"""Internal quantized MoE FFN operators over 3-D expert-major slot weights."""
+"""Offload-first unquantized and quantized MoE FFN operators over 3-D slot weights."""
 
-from ._functional import moe_ffn
+from __future__ import annotations
 
-__all__ = [
-    "moe_ffn",
-]
+from .ops import moe_ffn
+
+__all__ = ["moe_ffn"]
