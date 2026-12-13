@@ -1,4 +1,4 @@
-"""Fallback kernel and GPU launcher for stateless ``top_k_top_p_sample``."""
+"""Fallback Triton JIT kernel for stateless ``top_k_top_p_sample``."""
 
 # Triton JIT kernels use constexpr/layout patterns not modeled by static type stubs.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
@@ -7,13 +7,9 @@
 
 from __future__ import annotations
 
-import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.runtime import device_context
-
-from ..validation import ValidatedSamplingControls
 from .common import (
     _load_ctrl_f32,
     _load_ctrl_i64,
@@ -22,16 +18,10 @@ from .common import (
     _stage3_find_exact_thresholds,
     _stream_fallback_cdf_sample,
 )
-from .pipeline import (
-    RADIX_BINS_CONST,
-    prepare_controls,
-    prepare_penalty_state,
-    run_vocab_pipeline,
-)
 
 
 @triton.jit
-def _sample_stage5_fallback_kernel(
+def sample_stage5_fallback_kernel(
     logits_ptr,
     draft_tokens_ptr,
     logit_offsets_ptr,
@@ -198,97 +188,3 @@ def _sample_stage5_fallback_kernel(
     )
     tl.store(out_ids_ptr + row_i64, chosen_id)
     tl.store(out_probs_ptr + row_i64, chosen_prob)
-
-
-def launch_top_k_top_p_sample(
-    logits: torch.Tensor,
-    controls: ValidatedSamplingControls,
-    *,
-    seen_mask: torch.Tensor | None,
-    token_counts: torch.Tensor | None,
-    state_indices: torch.Tensor | None,
-    token_bitmask: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch shared 2-pass histogram-pruned pipeline + guarded exact fallback for sampling."""
-    leading = tuple(logits.shape[:-1])
-    vocab_size = logits.shape[-1]
-    device = logits.device
-    flat_logits = logits.reshape(-1, vocab_size)
-    if flat_logits.stride(-1) != 1:
-        flat_logits = flat_logits.contiguous()
-    num_rows = flat_logits.shape[0]
-    if num_rows == 0:
-        return (
-            torch.empty(leading, device=device, dtype=torch.int64),
-            torch.empty(leading, device=device, dtype=torch.float32),
-        )
-
-    flat_bitmask: torch.Tensor | None = None
-    stride_bm_b = 0
-    if token_bitmask is not None:
-        flat_bitmask = token_bitmask.reshape(num_rows, -1)
-        if flat_bitmask.stride(-1) != 1:
-            flat_bitmask = flat_bitmask.contiguous()
-        stride_bm_b = flat_bitmask.stride(0)
-
-    state_t, state_mode, stride_state_row, idx_t, has_idx = prepare_penalty_state(
-        seen_mask, token_counts, state_indices
-    )
-    ctrl = prepare_controls(controls)
-
-    with device_context(device):
-        pipe = run_vocab_pipeline(
-            logits=flat_logits,
-            total_rows=num_rows,
-            batch_size=num_rows,
-            num_draft=0,
-            vocab_size=vocab_size,
-            stride_tl_b=flat_logits.stride(0),
-            stride_tl_k=0,
-            controls=controls,
-            ctrl=ctrl,
-            draft_tokens=None,
-            stride_dt_b=0,
-            valid_len=None,
-            logit_offsets=None,
-            bitmask=flat_bitmask,
-            stride_bm_b=stride_bm_b,
-            stride_bm_k=0,
-            state_t=state_t,
-            state_mode=state_mode,
-            stride_state_row=stride_state_row,
-            idx_t=idx_t,
-            has_idx=has_idx,
-            is_verify=False,
-        )
-        assert pipe.out_ids is not None
-        assert pipe.out_probs is not None
-        if ctrl.need_stochastic:
-            _sample_stage5_fallback_kernel[(num_rows,)](
-                topk_ptr=ctrl.topk_t,
-                topp_ptr=ctrl.topp_t,
-                minp_ptr=ctrl.minp_t,
-                seed_ptr=ctrl.seed_t,
-                pos_ptr=ctrl.pos_t,
-                gmax_ptr=pipe.gmax_buf,
-                gsum_ptr=pipe.gsum_buf,
-                fb_bounds_ptr=pipe.fb_bounds_buf,
-                argmax_ptr=pipe.argmax_buf,
-                resolved_ptr=pipe.resolved_buf,
-                out_ids_ptr=pipe.out_ids,
-                out_probs_ptr=pipe.out_probs,
-                topk_default=controls.top_k,
-                topp_default=controls.top_p,
-                minp_default=controls.min_p,
-                seed_default=controls.seed,
-                pos_default=controls.pos,
-                block_v=pipe.sched.fallback_block_v,
-                radix_bins=RADIX_BINS_CONST,
-                num_warps=pipe.sched.fallback_warps,
-                **pipe.step_kwargs,
-            )
-
-    return pipe.out_ids.reshape(leading), pipe.out_probs.reshape(leading)
-
-
-__all__ = ["launch_top_k_top_p_sample"]

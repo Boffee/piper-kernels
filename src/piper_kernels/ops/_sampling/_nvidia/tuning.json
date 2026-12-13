@@ -1,0 +1,32 @@
+{
+  "sm80": {
+    "provenance": {"source": "manual"},
+    "pipeline": {
+      "block_v": 2048,
+      "ctas_per_sm": 2,
+      "stage1_warps": 4,
+      "compact_warps": 4,
+      "reduce_warps": 4
+    },
+    "fallback": {
+      "block_v": 2048,
+      "warps": 8
+    }
+  },
+  "sm86": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  },
+  "sm89": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  },
+  "sm120": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  },
+  "sm121": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  }
+}

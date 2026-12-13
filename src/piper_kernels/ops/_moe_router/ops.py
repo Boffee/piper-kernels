@@ -7,16 +7,20 @@ from typing import overload
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._triton import runtime
-from piper_kernels._validation import reject_autograd
+from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
 from piper_kernels.weights._convrot._prepare import wrap_prepared_activation
 
-from . import kernels
+from . import dispatch
 from .validation import (
     MoERouterScoring,
+    require_supported_moe_router_device,
     validate_moe_router,
     validate_moe_router_convrot_prep,
     validate_moe_router_prepare_for,
+)
+
+_PREVALIDATED_MOE_ROUTER: PrevalidationSlot[tuple[MoERouterScoring, float, int, int]] = (
+    PrevalidationSlot("moe_router_validated_state")
 )
 
 
@@ -39,30 +43,24 @@ def _alloc_router_outputs(
     return ids, weights, qdata, scale
 
 
-@torch.library.custom_op("piper_kernels::moe_router", mutates_args=())
-def _moe_router_op(  # noqa: PLR0913, PLR0917
+def _validate_router_op(  # noqa: PLR0913 - mirrors custom_op schema
     input: torch.Tensor,  # noqa: A002 - match linear/moe_ffn terminology
     weight: torch.Tensor,
+    *,
     top_k: int,
-    bias: torch.Tensor | None = None,
-    scoring: str = "softmax",
-    renormalize: bool = True,
-    correction_bias: torch.Tensor | None = None,
-    scaling_factor: float = 1.0,
-    num_shared_experts: int | None = None,
-    shared_gate_weight: torch.Tensor | None = None,
-    convrot_group_size: int = 0,
-    convrot_input_scale: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    reject_autograd(
-        input,
-        weight,
-        bias,
-        correction_bias,
-        shared_gate_weight,
-        convrot_input_scale,
-        operator="moe_router",
-    )
+    bias: torch.Tensor | None,
+    scoring: str,
+    renormalize: bool,
+    correction_bias: torch.Tensor | None,
+    scaling_factor: float,
+    num_shared_experts: int | None,
+    shared_gate_weight: torch.Tensor | None,
+    convrot_group_size: int,
+    convrot_input_scale: torch.Tensor | None,
+    check_target: bool,
+) -> tuple[MoERouterScoring, float, int, int]:
+    tensors = (input, weight, bias, correction_bias, shared_gate_weight, convrot_input_scale)
+    reject_autograd(*tensors, operator="moe_router")
     resolved_scoring, resolved_scale, resolved_shared = validate_moe_router(
         input,
         weight,
@@ -81,13 +79,52 @@ def _moe_router_op(  # noqa: PLR0913, PLR0917
         hidden_size=input.shape[-1],
         device=input.device,
     )
+    require_supported_moe_router_device(input.device, check_target=check_target)
+    return resolved_scoring, resolved_scale, resolved_shared, resolved_group_size
+
+
+@torch.library.custom_op("piper_kernels::moe_router", mutates_args=())
+def _moe_router_op(  # noqa: PLR0913, PLR0917
+    input: torch.Tensor,  # noqa: A002 - match linear/moe_ffn terminology
+    weight: torch.Tensor,
+    top_k: int,
+    bias: torch.Tensor | None = None,
+    scoring: str = "softmax",
+    renormalize: bool = True,
+    correction_bias: torch.Tensor | None = None,
+    scaling_factor: float = 1.0,
+    num_shared_experts: int | None = None,
+    shared_gate_weight: torch.Tensor | None = None,
+    convrot_group_size: int = 0,
+    convrot_input_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    tensors = (input, weight, bias, correction_bias, shared_gate_weight, convrot_input_scale)
+    cached = _PREVALIDATED_MOE_ROUTER.consume(tensors)
+    if cached is None:
+        resolved_scoring, resolved_scale, resolved_shared, resolved_group_size = (
+            _validate_router_op(
+                input,
+                weight,
+                top_k=top_k,
+                bias=bias,
+                scoring=scoring,
+                renormalize=renormalize,
+                correction_bias=correction_bias,
+                scaling_factor=scaling_factor,
+                num_shared_experts=num_shared_experts,
+                shared_gate_weight=shared_gate_weight,
+                convrot_group_size=convrot_group_size,
+                convrot_input_scale=convrot_input_scale,
+                check_target=not is_fake_or_compiling(tensors),
+            )
+        )
+    else:
+        resolved_scoring, resolved_scale, resolved_shared, resolved_group_size = cached
     total_k = top_k + resolved_shared
     if input.device.type == "meta":
         return _alloc_router_outputs(input, total_k=total_k, convrot_group_size=resolved_group_size)
-    if input.device.type != "cuda" or not runtime.supports_device(input.device):
-        raise ValueError(f"moe_router requires a supported CUDA or ROCm GPU, got {input.device}")
 
-    return kernels.moe_router_gpu(
+    return dispatch.moe_router_dispatch(
         input,
         weight,
         top_k=top_k,
@@ -118,9 +155,7 @@ def _moe_router_fake(  # noqa: PLR0913, PLR0917
     convrot_group_size: int = 0,
     convrot_input_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    tensors = (input, weight, bias, correction_bias, shared_gate_weight, convrot_input_scale)
-    reject_autograd(*tensors, operator="moe_router")
-    _, _, resolved_shared = validate_moe_router(
+    _, _, resolved_shared, resolved_group_size = _validate_router_op(
         input,
         weight,
         top_k=top_k,
@@ -131,15 +166,10 @@ def _moe_router_fake(  # noqa: PLR0913, PLR0917
         scaling_factor=scaling_factor,
         num_shared_experts=num_shared_experts,
         shared_gate_weight=shared_gate_weight,
+        convrot_group_size=convrot_group_size,
+        convrot_input_scale=convrot_input_scale,
+        check_target=False,
     )
-    resolved_group_size = validate_moe_router_convrot_prep(
-        convrot_group_size,
-        convrot_input_scale,
-        hidden_size=input.shape[-1],
-        device=input.device,
-    )
-    if input.device.type not in ("cuda", "meta"):
-        raise ValueError(f"moe_router requires a supported CUDA or ROCm GPU, got {input.device}")
     return _alloc_router_outputs(
         input, total_k=top_k + resolved_shared, convrot_group_size=resolved_group_size
     )
@@ -288,22 +318,27 @@ def moe_router(  # noqa: PLR0913
         convrot_group_size, convrot_input_scale = validate_moe_router_prepare_for(
             prepare_for, input=input
         )
-    if input.device.type not in ("cuda", "meta"):
-        raise ValueError(f"moe_router requires a supported CUDA or ROCm GPU, got {input.device}")
-    topk_ids, topk_weights, prep_qdata, prep_scale = torch.ops.piper_kernels.moe_router.default(
-        input,
-        weight,
-        top_k,
-        bias,
-        resolved_scoring,
-        renormalize,
-        correction_bias,
-        resolved_scale,
-        resolved_shared,
-        shared_gate_weight,
-        convrot_group_size,
-        convrot_input_scale,
+    tensors = (input, weight, bias, correction_bias, shared_gate_weight, convrot_input_scale)
+    require_supported_moe_router_device(
+        input.device, check_target=not is_fake_or_compiling(tensors)
     )
+    with _PREVALIDATED_MOE_ROUTER.bind(
+        tensors, (resolved_scoring, resolved_scale, resolved_shared, convrot_group_size)
+    ):
+        topk_ids, topk_weights, prep_qdata, prep_scale = torch.ops.piper_kernels.moe_router.default(
+            input,
+            weight,
+            top_k,
+            bias,
+            resolved_scoring,
+            renormalize,
+            correction_bias,
+            resolved_scale,
+            resolved_shared,
+            shared_gate_weight,
+            convrot_group_size,
+            convrot_input_scale,
+        )
     if prepare_for is None:
         return topk_ids, topk_weights
     prepared = wrap_prepared_activation(

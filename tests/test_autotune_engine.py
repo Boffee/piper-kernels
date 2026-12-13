@@ -26,14 +26,22 @@ from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.targets import GFX1201_INT8_ACCUMULATOR_SEED, AcceleratorTarget
 from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
+from piper_kernels.ops._moe_router.contracts import MoERouterInputs
+from piper_kernels.ops._sampling.contracts import SamplingInputs
 from scripts.autotune import _precompile, engine
 from scripts.autotune.convrot_int8_conv3d import amd as amd_conv3d_stages
 from scripts.autotune.convrot_int8_conv3d import nvidia as nv_conv3d_stages
 from scripts.autotune.convrot_int8_linear import amd as amd_int8_stages
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_stages
+from scripts.autotune.moe_router import _harness as router_harness
+from scripts.autotune.moe_router import amd as amd_router_stages
+from scripts.autotune.moe_router import nvidia as nv_router_stages
 from scripts.autotune.qkv_prepare import _harness as qkv_harness
 from scripts.autotune.qkv_prepare import amd as amd_qkv_stages
 from scripts.autotune.qkv_prepare import nvidia as nv_qkv_stages
+from scripts.autotune.sampling import _harness as sampling_harness
+from scripts.autotune.sampling import amd as amd_sampling_stages
+from scripts.autotune.sampling import nvidia as nv_sampling_stages
 from scripts.autotune.trellis_kv import amd as amd_stages
 from scripts.autotune.trellis_kv import nvidia as nv_stages
 from scripts.autotune.trellis_linear import amd as amd_linear_stages
@@ -2434,3 +2442,267 @@ def test_trellis_kv_amd_vendor_stages_distinguish_all_candidates(
                 runner(cfg)
             enc_sigs[cfg] = tuple(enc_plans)
         assert len(set(enc_sigs.values())) == len(enc_cands)
+
+
+def _all_stage_candidates(
+    defn: engine.StageDefinition[Any, Any],
+    target: AcceleratorTarget,
+    shape: Any,
+) -> list[Any]:
+    validator = engine.make_candidate_validator(defn, target)
+    coarse, _ = engine.expand_coarse_space(defn.space, target, shape, validator=validator)
+    refined = engine.expand_refine_space(defn.space, target, shape, coarse, validator=validator)
+    return list(dict.fromkeys([*coarse, *refined]))
+
+
+def test_sampling_and_moe_router_stage_selection_and_describe() -> None:
+    """Verify sampling and moe_router stage registration, selection, coverage, and --describe."""
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+
+    assert [s.stage_id for s in engine.select_stages(["sampling"], target=sm120)] == [
+        "sampling.pipeline",
+        "sampling.fallback",
+    ]
+    assert [s.stage_id for s in engine.select_stages(["sampling"], target=gfx1201)] == [
+        "sampling.pipeline",
+        "sampling.fallback",
+    ]
+    assert [s.stage_id for s in engine.select_stages(["moe_router"], target=sm120)] == [
+        "moe_router.tc",
+        "moe_router.simt",
+        "moe_router.topk",
+        "moe_router.use_pdl",
+    ]
+    assert [s.stage_id for s in engine.select_stages(["moe_router"], target=gfx1201)] == [
+        "moe_router.tc",
+        "moe_router.simt",
+        "moe_router.topk",
+    ]
+
+    for stage_defn, tgt, token in (
+        (nv_sampling_stages.PIPELINE, sm120, "PipelineConfig"),
+        (nv_sampling_stages.FALLBACK, sm120, "FallbackConfig"),
+        (amd_sampling_stages.PIPELINE, gfx1201, "PipelineConfig"),
+        (amd_sampling_stages.FALLBACK, gfx1201, "FallbackConfig"),
+        (nv_router_stages.TC, sm120, "NvidiaTcConfig"),
+        (nv_router_stages.SIMT, sm120, "NvidiaSimtConfig[tma_tc_multi_row]"),
+        (nv_router_stages.SIMT, sm89, "NvidiaSimtConfig[multi_row_16bit_simt]"),
+        (nv_router_stages.TOPK, sm120, "TopKConfig"),
+        (nv_router_stages.USE_PDL, sm120, "PDL"),
+        (amd_router_stages.TC, gfx1201, "AmdTcConfig"),
+        (amd_router_stages.SIMT, gfx1201, "AmdSimtConfig"),
+        (amd_router_stages.TOPK, gfx1201, "TopKConfig"),
+    ):
+        desc = engine.describe_stage_space(stage_defn, tgt)
+        assert token in desc
+        assert "Production coverage: 1/1" in desc
+
+    cov = engine.stage_coverage_summary()
+    sampling_cov = [row for row in cov if "ops/_sampling/" in row[0]]
+    assert sampling_cov == [
+        ("ops/_sampling/_amd", "pipeline", "writable"),
+        ("ops/_sampling/_amd", "fallback", "writable"),
+        ("ops/_sampling/_nvidia", "pipeline", "writable"),
+        ("ops/_sampling/_nvidia", "fallback", "writable"),
+    ]
+    router_cov = [row for row in cov if "ops/_moe_router/" in row[0]]
+    assert router_cov == [
+        ("ops/_moe_router/_amd", "tc", "writable"),
+        ("ops/_moe_router/_amd", "simt", "writable"),
+        ("ops/_moe_router/_amd", "topk", "writable"),
+        ("ops/_moe_router/_nvidia", "use_pdl", "writable"),
+        ("ops/_moe_router/_nvidia", "tc", "writable"),
+        ("ops/_moe_router/_nvidia", "simt", "writable"),
+        ("ops/_moe_router/_nvidia", "topk", "writable"),
+    ]
+
+
+def test_sampling_autotune_stages_distinguish_all_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify sampling.pipeline and sampling.fallback distinguish every candidate on all GPUs."""
+    cpu = torch.device("cpu")
+    targets = (
+        (AcceleratorTarget("cuda", "sm80"), 108, nv_sampling_stages),
+        (AcceleratorTarget("cuda", "sm86"), 80, nv_sampling_stages),
+        (AcceleratorTarget("cuda", "sm89"), 128, nv_sampling_stages),
+        (AcceleratorTarget("cuda", "sm120"), 170, nv_sampling_stages),
+        (AcceleratorTarget("cuda", "sm121"), 48, nv_sampling_stages),
+        (AcceleratorTarget("hip", "gfx1200"), 28, amd_sampling_stages),
+        (AcceleratorTarget("hip", "gfx1201"), 32, amd_sampling_stages),
+    )
+
+    for target, sm_count, mod in targets:
+        captured: list[Any] = []
+
+        def _capture_sample(
+            logits: torch.Tensor,
+            controls: Any,
+            *,
+            backend: Any,
+            _t: AcceleratorTarget = target,
+            _sms: int = sm_count,
+            _out: list[Any] = captured,
+            **_kwargs: Any,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            plan = backend.plan(
+                _t,
+                SamplingInputs(num_rows=int(logits.shape[0]), vocab_size=int(logits.shape[-1])),
+                sm_count=_sms,
+            )
+            _out.append(("sample", plan, bool((logits == 0).all()), controls.top_k))
+            return torch.empty((logits.shape[0],), dtype=torch.int64), torch.empty((1,))
+
+        def _capture_verify(
+            target_logits: torch.Tensor,
+            draft_tokens: torch.Tensor,
+            _draft_probs: Any,
+            controls: Any,
+            *,
+            backend: Any,
+            _t: AcceleratorTarget = target,
+            _sms: int = sm_count,
+            _out: list[Any] = captured,
+            **_kwargs: Any,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            total_steps = int(draft_tokens.shape[0]) * (int(draft_tokens.shape[1]) + 1)
+            plan = backend.plan(
+                _t,
+                SamplingInputs(num_rows=total_steps, vocab_size=int(target_logits.shape[-1])),
+                sm_count=_sms,
+            )
+            _out.append(("verify", plan, bool((target_logits == 0).all()), controls.top_k))
+            return (
+                torch.empty((draft_tokens.shape[0], draft_tokens.shape[1] + 1), dtype=torch.int64),
+                torch.empty((1,), dtype=torch.int32),
+                torch.empty((1,), dtype=torch.int64),
+            )
+
+        monkeypatch.setattr(sampling_harness, "launch_top_k_top_p_sample", _capture_sample)
+        monkeypatch.setattr(sampling_harness, "launch_speculative_verify", _capture_verify)
+
+        pipe_cands = _all_stage_candidates(mod.PIPELINE, target, "pipeline")
+        assert len(pipe_cands) == 72
+        pipe_runners = mod.PIPELINE.prepare(cpu, target).runners("pipeline")
+        assert not callable(pipe_runners)
+        pipe_sigs: dict[Any, tuple[Any, ...]] = {}
+        for cfg in pipe_cands:
+            captured.clear()
+            for runner in pipe_runners:
+                runner(cfg)
+            pipe_sigs[cfg] = tuple(
+                (
+                    kind,
+                    plan.block_v,
+                    plan.num_chunks,
+                    plan.stage1_warps,
+                    plan.compact_warps,
+                    plan.reduce_warps,
+                )
+                for kind, plan, _is_zero, _tk in captured
+            )
+        assert len(set(pipe_sigs.values())) == len(pipe_cands), (target.architecture, "pipeline")
+
+        fb_cands = _all_stage_candidates(mod.FALLBACK, target, "fallback")
+        assert len(fb_cands) == 6
+        fb_runners = mod.FALLBACK.prepare(cpu, target).runners("fallback")
+        assert not callable(fb_runners)
+        fb_sigs: dict[Any, tuple[Any, ...]] = {}
+        for cfg in fb_cands:
+            captured.clear()
+            for runner in fb_runners:
+                runner(cfg)
+            assert all(is_zero and tk == 0 for _, _, is_zero, tk in captured)
+            fb_sigs[cfg] = tuple(
+                (kind, plan.fallback_block_v, plan.fallback_warps)
+                for kind, plan, _is_zero, _tk in captured
+            )
+        assert len(set(fb_sigs.values())) == len(fb_cands), (target.architecture, "fallback")
+
+
+def test_moe_router_autotune_stages_distinguish_all_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify every moe_router autotune stage distinguishes all active candidates on all GPUs."""
+    cpu = torch.device("cpu")
+    nv_stages_all = (
+        nv_router_stages.TC,
+        nv_router_stages.SIMT,
+        nv_router_stages.TOPK,
+        nv_router_stages.USE_PDL,
+    )
+    amd_stages_all = (amd_router_stages.TC, amd_router_stages.SIMT, amd_router_stages.TOPK)
+    targets = (
+        (AcceleratorTarget("cuda", "sm80"), 108, nv_stages_all),
+        (AcceleratorTarget("cuda", "sm86"), 80, nv_stages_all),
+        (AcceleratorTarget("cuda", "sm89"), 128, nv_stages_all),
+        (AcceleratorTarget("cuda", "sm120"), 170, nv_stages_all),
+        (AcceleratorTarget("cuda", "sm121"), 48, nv_stages_all),
+        (AcceleratorTarget("hip", "gfx1200"), 28, amd_stages_all),
+        (AcceleratorTarget("hip", "gfx1201"), 32, amd_stages_all),
+    )
+
+    for target, num_sms, stages in targets:
+        captured: list[Any] = []
+
+        def _capture_router(
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            *,
+            top_k: int,
+            num_shared_experts: int = 0,
+            shared_gate_weight: torch.Tensor | None = None,
+            backend: Any,
+            _t: AcceleratorTarget = target,
+            _sms: int = num_sms,
+            _out: list[Any] = captured,
+            **_kwargs: Any,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            plan = backend.plan(
+                _t,
+                MoERouterInputs(
+                    rows=int(x.shape[0]),
+                    num_experts=int(weight.shape[0]),
+                    hidden_size=int(x.shape[-1]),
+                    top_k=top_k,
+                    num_shared_experts=num_shared_experts,
+                    num_shared_gates=(
+                        int(shared_gate_weight.shape[0]) if shared_gate_weight is not None else 0
+                    ),
+                    is_same_16bit=(
+                        x.dtype in (torch.float16, torch.bfloat16) and weight.dtype is x.dtype
+                    ),
+                    has_fp32_routed_weight=weight.dtype is torch.float32,
+                    has_fp32_shared_gate=(
+                        shared_gate_weight is not None and shared_gate_weight.dtype is torch.float32
+                    ),
+                ),
+                num_sms=_sms,
+            )
+            _out.append(plan)
+            empty_i32 = torch.empty((1,), dtype=torch.int32)
+            empty_f32 = torch.empty((1,), dtype=torch.float32)
+            return empty_i32, empty_f32, torch.empty((1,), dtype=torch.int8), empty_f32
+
+        monkeypatch.setattr(router_harness, "moe_router_dispatch", _capture_router)
+
+        for stage_defn in stages:
+            shape = stage_defn.shapes[0]
+            all_cands = _all_stage_candidates(stage_defn, target, shape)
+            assert all_cands, (target.architecture, stage_defn.stage_id)
+            runners = stage_defn.prepare(cpu, target).runners(shape)
+            assert not callable(runners)
+            sigs: dict[Any, tuple[Any, ...]] = {}
+            for cand in all_cands:
+                captured.clear()
+                for runner in runners:
+                    runner(cand)
+                sigs[cand] = tuple(captured)
+            assert len(set(sigs.values())) == len(all_cands), (
+                target.architecture,
+                stage_defn.stage_id,
+                len(set(sigs.values())),
+                len(all_cands),
+            )

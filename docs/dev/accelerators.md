@@ -16,8 +16,8 @@ legacy fallbacks for older GPUs (`sm75`, `gfx9xx`, `gfx11xx`), do not wildcard u
 
 ## The golden rule: share orchestration, split perf-critical compute
 
-Peak kernel performance almost always diverges across GPU architectures (NVIDIA SM8x
-async-copy vs. SM12x TMA vs. AMD RDNA4 WMMA/LDS). The clean split is **shared host
+Peak kernel performance almost always diverges across GPU architectures (NVIDIA `sm80`/`sm86`/`sm89`
+async-copy vs. `sm120`/`sm121` TMA vs. AMD `gfx1200`/`gfx1201` WMMA/LDS). The clean split is **shared host
 control plane, per-accelerator compute & tuning**:
 
 | Always shared (write once) | Split per accelerator (`_nvidia/` & `_amd/`) |
@@ -154,7 +154,9 @@ control plane, per-accelerator compute & tuning**:
   deterministically by `test_autotune_engine.py` and `test_architecture.py`). CPU
   CI exhaustively validates every stage's search space, active families, lossless round-tripping,
   and 100% writable stage coverage against `validate_tuning(...)` across every GPU in
-  `ARCH_TUNINGS` (`test_autotune_engine.py`) and enforces plugin & import hygiene — docstring-only `__init__.py`,
+  `ARCH_TUNINGS` (`test_autotune_engine.py`), and verifies that every active candidate in a
+  stage's search space produces a distinct planned execution signature across that stage's
+  benchmark workloads (via CPU `backend` planner tests). CI also enforces plugin & import hygiene — docstring-only `__init__.py`,
   zero inline imports or `TYPE_CHECKING`, no `*_kernel` re-exports, no `scripts.*` imports from
   operator tests, and no direct `do_bench`/file writes
   (`test_autotune_plugins_follow_model_c_hygiene`, `test_operator_tests_do_not_import_scripts`). Run `python -m scripts.autotune --list` to

@@ -2,9 +2,12 @@
 
 - ``ops.py``: public ``top_k_top_p_sample`` / ``speculative_verify`` APIs and ``custom_op`` schemas
 - ``validation.py``: compile-safe scalar/tensor metadata, shape, dtype, and device checks
+- ``contracts.py``: Triton-free ABI constants, plan dataclasses, and backend protocol
+- ``_tuning.py``: shared pipeline/fallback tuning schemas, invariants, and chunking math
+- ``_nvidia/`` & ``_amd/``: per-GPU declarative ``tuning.json`` tables and 1-shot planners
+- ``dispatch.py``: shared host scratch allocation, vendor routing, and ``device_context`` launches
 - ``reference.py``: exact FP32 PyTorch + Philox4x32-10 reference implementations
-- ``policy.py``: adaptive vocab-chunking schedules across ``B=1..96+``
-- ``kernels/``: shared Triton 2-stage + guarded Stage-3 sampling and speculative verify kernels
+- ``kernels/``: pure Triton JIT sampling and speculative verify compute kernels
 """
 
 from __future__ import annotations

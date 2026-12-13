@@ -390,8 +390,6 @@ _SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {
     "src/piper_kernels/ops/_moe/_compile.py": 1,
     "src/piper_kernels/ops/_moe/_int8_triton.py": 2,
     "src/piper_kernels/ops/_moe/triton.py": 5,
-    "src/piper_kernels/ops/_moe_router/kernels.py": 4,
-    "src/piper_kernels/ops/_moe_router/policy.py": 2,
     "src/piper_kernels/weights/_convrot/int8/triton.py": 4,
     "src/piper_kernels/weights/trellis/_triton.py": 1,
 }

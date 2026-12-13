@@ -1,0 +1,20 @@
+{
+  "gfx1200": {
+    "provenance": {"source": "manual"},
+    "pipeline": {
+      "block_v": 2048,
+      "ctas_per_sm": 8,
+      "stage1_warps": 4,
+      "compact_warps": 4,
+      "reduce_warps": 4
+    },
+    "fallback": {
+      "block_v": 1024,
+      "warps": 4
+    }
+  },
+  "gfx1201": {
+    "inherits": "gfx1200",
+    "provenance": {"source": "manual"}
+  }
+}
