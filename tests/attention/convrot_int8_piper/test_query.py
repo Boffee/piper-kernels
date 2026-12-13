@@ -20,15 +20,14 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
-    triton as sage_qk_quantization,
-)
 from piper_kernels.attention._piper.dispatch import select_qk_quantization
 from piper_kernels.attention._projected.convrot.int8_piper import (
-    _backend,
-    query,
+    _launch,
+    dispatch,
+    reference,
+    validation,
 )
-from piper_kernels.attention._projected.convrot.int8_piper import triton as projection
+from piper_kernels.attention._projected.convrot.int8_piper.contracts import DenseQueryOperands
 
 _NATIVE = pytest.mark.skipif(
     not convrot_int8_dense_projection_available(), reason="requires exact SM120, SM89, or RDNA4"
@@ -58,7 +57,7 @@ def _launch_query_projection(  # noqa: PLR0913
     head_dim=None,
     qk_quantization,
 ):
-    shape = query._validate_inputs(
+    shape = validation.validate_query_inputs(
         input_qdata,
         input_scale,
         weight_qdata,
@@ -72,21 +71,23 @@ def _launch_query_projection(  # noqa: PLR0913
         head_dim,
     )
     if shape[0] == 0:
-        return query._new_outputs(input_qdata, shape, qk_quantization)
-    backend = _backend.require_projection_backend(input_qdata, head_dim=shape[-1])
-    output = query._new_outputs(input_qdata, shape, qk_quantization)
+        return validation.allocate_query_outputs(input_qdata, shape, qk_quantization)
+    backend = dispatch.require_projection_backend(input_qdata, head_dim=shape[-1])
+    output = validation.allocate_query_outputs(input_qdata, shape, qk_quantization)
     backend.project_query(
-        input_qdata,
-        input_scale,
-        weight_qdata,
-        weight_scale,
-        norm_weight,
-        cos,
-        sin,
-        norm_epsilon,
-        softmax_scale,
-        bias,
-        out=output,
+        DenseQueryOperands(
+            input_qdata=input_qdata,
+            input_scale=input_scale,
+            weight_qdata=weight_qdata,
+            weight_scale=weight_scale,
+            norm_weight=norm_weight,
+            cos=cos,
+            sin=sin,
+            norm_epsilon=norm_epsilon,
+            softmax_scale=softmax_scale,
+            out=output,
+            bias=bias,
+        )
     )
     return output
 
@@ -114,53 +115,14 @@ def _operands(
 
 
 def _reference(operands, bias, head_dim, granularity="per_warp"):
-    x, xs, weight, ws, norm, cos, sin = operands
-    batch, sequence, _ = x.shape
-    heads = weight.shape[0] // head_dim
-    projected = (x.double() @ weight.double().T) * xs.double()[..., None] * ws.double()[:, 0]
-    if bias is not None:
-        projected += bias.double()
-    projected = projected.reshape(batch, sequence, heads, head_dim)
-    projected *= torch.rsqrt(projected.square().mean(-1, keepdim=True) + 1e-6)
-    if norm is not None:
-        projected *= norm.double()
-    rotary_dim = cos.shape[1]
-    first, second = projected[..., :rotary_dim].chunk(2, -1)
-    rotated = torch.cat((-second, first), -1)
-    rotary = (
-        projected[..., :rotary_dim] * cos.double()[None, :, None]
-        + rotated * sin.double()[None, :, None]
+    return reference.reference_project_query(
+        *operands,
+        1e-6,
+        head_dim**-0.5,
+        head_dim=head_dim,
+        qk_quantization=granularity,
+        bias=bias,
     )
-    transformed = torch.cat((rotary, projected[..., rotary_dim:]), -1)
-    indices = torch.arange(head_dim, device=x.device)
-    masks = torch.tensor(
-        sage_qk_quantization.SIGNED_HADAMARD_MASK, device=x.device, dtype=torch.int64
-    )
-    signs = 2 * ((masks[indices // 32] >> (indices % 32)) & 1) - 1
-    bit_products = indices[:, None] & indices[None, :]
-    parity = torch.zeros_like(bit_products)
-    for bit in range(head_dim.bit_length() - 1):
-        parity ^= (bit_products >> bit) & 1
-    hadamard = ((1 - 2 * parity).double() * signs[:, None]) / math.sqrt(head_dim)
-    rotated_query = (transformed @ hadamard).transpose(1, 2)
-    storage = (sequence + 63) // 64 * 64
-    padded = rotated_query.new_zeros((batch, heads, storage, head_dim))
-    padded[:, :, :sequence] = rotated_query
-    if granularity == "per_thread":
-        # Rows 32b + 8i + t (i = 0..3) share a scale that every row stores.
-        groups = padded.reshape(batch, heads, storage // 32, 4, 8, head_dim)
-        scale = groups.abs().amax((-1, -3), keepdim=True) / 127 + 1e-7
-        normalized = groups / scale
-        scale = scale.expand(-1, -1, -1, 4, -1, 1).reshape(batch, heads, storage).clone()
-        scale[:, :, sequence:] = 0
-    else:
-        groups = padded.reshape(batch, heads, storage // 32, 32, head_dim)
-        scale = groups.abs().amax((-1, -2)) / 127 + 1e-7
-        normalized = groups / scale[..., None, None]
-        scale[:, :, (sequence + 31) // 32 :] = 0
-    codes = torch.trunc(normalized + 0.5 * normalized.sign()).clamp(-127, 127).to(torch.int8)
-    scale *= head_dim**-0.5 * math.log2(math.e)
-    return codes.reshape_as(padded), scale
 
 
 @pytest.mark.gpu
@@ -200,7 +162,7 @@ def test_query_matches_independent_projection_norm_rope_and_quantization_referen
     assert codes.dtype is torch.int8
     assert scales.dtype is torch.float32
     assert (codes.short() - expected_codes.short()).abs().max() <= 1
-    torch.testing.assert_close(scales.double(), expected_scales, rtol=3e-5, atol=1e-7)
+    torch.testing.assert_close(scales.double(), expected_scales.double(), rtol=3e-5, atol=1e-7)
     assert torch.count_nonzero(codes[:, :, sequence:]) == 0
     assert torch.equal(scales == 0, expected_scales == 0)
 
@@ -253,12 +215,18 @@ def test_query_metadata_validation_and_allocation_skip_target_probes(
             if use_fake_mode:
                 with FakeTensorMode():
                     operands = _operands(device, head_dim=head_dim, affine=affine)
-                    shape = query._validate_inputs(*operands, 1e-6, head_dim**-0.5, None, head_dim)
-                    codes, scales = query._new_outputs(operands[0], shape, granularity)
+                    shape = validation.validate_query_inputs(
+                        *operands, 1e-6, head_dim**-0.5, None, head_dim
+                    )
+                    codes, scales = validation.allocate_query_outputs(
+                        operands[0], shape, granularity
+                    )
             else:
                 operands = _operands(device, head_dim=head_dim, affine=affine)
-                shape = query._validate_inputs(*operands, 1e-6, head_dim**-0.5, None, head_dim)
-                codes, scales = query._new_outputs(operands[0], shape, granularity)
+                shape = validation.validate_query_inputs(
+                    *operands, 1e-6, head_dim**-0.5, None, head_dim
+                )
+                codes, scales = validation.allocate_query_outputs(operands[0], shape, granularity)
             assert codes.shape == (2, 3, 128, head_dim)
             assert scales.shape == (2, 3, scales_per_head)
             assert codes.dtype is torch.int8
@@ -329,9 +297,9 @@ def test_query_validation_rejects_invalid_metadata(invalid):
     elif invalid == "granularity":
         granularity = "per_row"
     with pytest.raises(ValueError, match=r"projection|head_dim|RMSNorm|granularity"):
-        query._new_outputs(
+        validation.allocate_query_outputs(
             operands[0],
-            query._validate_inputs(*operands, epsilon, softmax, None, head_dim),
+            validation.validate_query_inputs(*operands, epsilon, softmax, None, head_dim),
             granularity,
         )
 
@@ -357,7 +325,7 @@ def test_projection_selector_uses_validated_targets(monkeypatch, backend, archit
     with FakeTensorMode():
         operand = torch.empty((1,), device="cpu" if backend == "cpu" else "cuda:0")
         for head_dim, expected in ((64, supported), (32, False)):
-            selected = _backend.select_projection_backend(operand, head_dim=head_dim)
+            selected = dispatch.select_projection_backend(operand, head_dim=head_dim)
             assert (selected is not None) is expected
     if backend == "cpu":
         operands = _operands("cpu", head_dim=64)
@@ -371,9 +339,9 @@ def test_projection_selector_uses_validated_targets(monkeypatch, backend, archit
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("affine", [False, True])
 def test_production_query_launches_compile_for_rdna4(monkeypatch, head_dim, affine):
-    function = projection._project_query_kernel
+    function = _launch.dense_project_query_triton_kernel
     kernel = MagicMock()
-    monkeypatch.setattr(projection, "_project_query_kernel", kernel)
+    monkeypatch.setattr(_launch, "dense_project_query_triton_kernel", kernel)
     mock_rocm_target(monkeypatch, "gfx1201")
     with FakeTensorMode():
         operands = _operands("cuda:0", sequence=193, head_dim=head_dim, affine=affine)

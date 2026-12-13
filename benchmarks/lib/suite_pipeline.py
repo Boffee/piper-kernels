@@ -214,7 +214,7 @@ def _unsupported_reason(case: PipelineCase, device: torch.device) -> str | None:
         return "rotary dimension must be positive, even, and at most head dimension"
     if case.keep_ratio is not None and (case.sequence < 64 or case.sequence // 64 > 65536):
         return "sparse pipeline requires 1 through 65536 complete K64 prefix blocks"
-    from piper_kernels.attention._projected.convrot.int8_piper import _backend as dense_backend
+    from piper_kernels.attention._projected.convrot.int8_piper import dispatch as dense_backend
     from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
         _backend as sparse_backend,
     )

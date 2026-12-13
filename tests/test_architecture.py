@@ -165,14 +165,14 @@ _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
 # Per-file ceilings keep parallel PRs conflict-free and tighten monotonically.
 _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/_accelerators.py": 1,
-    "tests/attention/convrot_int8_piper/test_context.py": 7,
-    "tests/attention/convrot_int8_piper/test_context_compile.py": 4,
+    "tests/attention/convrot_int8_piper/test_context.py": 5,
+    "tests/attention/convrot_int8_piper/test_context_compile.py": 3,
     "tests/attention/convrot_int8_piper/test_context_validation.py": 3,
-    "tests/attention/convrot_int8_piper/test_gluon.py": 7,
-    "tests/attention/convrot_int8_piper/test_output.py": 6,
+    "tests/attention/convrot_int8_piper/test_gluon.py": 5,
+    "tests/attention/convrot_int8_piper/test_output.py": 4,
     "tests/attention/convrot_int8_piper/test_output_schedule.py": 1,
     "tests/attention/convrot_int8_piper/test_output_validation.py": 1,
-    "tests/attention/convrot_int8_piper/test_query.py": 5,
+    "tests/attention/convrot_int8_piper/test_query.py": 4,
     "tests/attention/convrot_int8_piper/test_residual_add.py": 1,
     "tests/attention/convrot_int8_sparse_piper/_reference.py": 2,
     "tests/attention/convrot_int8_sparse_piper/test_amd.py": 12,
@@ -301,7 +301,6 @@ _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
 # Path-based vendor-wall per-file ceilings (delete entries as features seal _nvidia/_amd).
 _SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {}
 _VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {
-    "src/piper_kernels/attention/_projected/convrot/int8_piper/_backend.py": 2,
     "src/piper_kernels/attention/_projected/convrot/int8_sparse_piper/_backend.py": 2,
 }
 

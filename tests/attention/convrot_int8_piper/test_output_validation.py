@@ -5,7 +5,7 @@ import torch
 from _accelerators import forbid_device_probes, mock_cuda_target
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.attention._projected.convrot.int8_piper import output
+from piper_kernels.attention._projected.convrot.int8_piper import ops
 
 from .test_context_validation import _MetadataOnly, _OutputOnly
 from .test_output import _arguments
@@ -37,7 +37,7 @@ def test_output_rejects_invalid_metadata_without_tensor_operations(invalid):
     elif invalid == "grad":
         args[20].requires_grad_()
     with _MetadataOnly(), pytest.raises((ValueError, TypeError, RuntimeError)):
-        output._projected_query_attention_output_op_fake(
+        ops._projected_query_attention_output_op_fake(
             *args, head_dim=64, query_chunk_rows=chunk_rows
         )
 
@@ -53,11 +53,11 @@ def test_output_fake_allocates_only_final_output_and_empty_batch_skips_hardware(
 
         forbid_device_probes(monkeypatch, "metadata path probed hardware")
         with _OutputOnly():
-            result = output._projected_query_attention_output_op_fake(*args, head_dim=64)
+            result = ops._projected_query_attention_output_op_fake(*args, head_dim=64)
         assert result.shape == (batch, 65, 80)
         assert result.dtype is torch.bfloat16
         if batch == 0:
             # Call the implementation directly so FakeTensorMode does not bypass it.
             with _OutputOnly():
-                result = output._projected_query_attention_output_op._init_fn(*args, head_dim=64)
+                result = ops.projected_query_attention_output_op._init_fn(*args, head_dim=64)
             assert result.shape == (0, 65, 80)

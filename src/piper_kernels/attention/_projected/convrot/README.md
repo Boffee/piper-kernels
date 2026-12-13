@@ -1,6 +1,6 @@
 # ConvRot INT8 projection fusion internals
 
-For public usage, see [projected attention](../../../../../../docs/attention.md#projected-attention).
+For public usage, see [projected attention](../../../../../docs/attention.md#projected-attention).
 `piper_kernels.projected_attention` dispatches eligible `ConvRotInt8Tensor` blocks directly
 to these fused projection and bounded attention-to-output kernels: Q/K/V projection,
 per-head RMSNorm, split-half RoPE, signed-Hadamard smoothing, INT8 Q/K/V quantization,
@@ -47,15 +47,16 @@ and `convrot_int8_piper_projected_query_attention_residual_add_` in the
 `piper_kernels` namespace (with sparse counterparts under `convrot_int8_sparse_piper_*`).
 Validation reads host metadata only. Fake execution allocates outputs without
 hardware selection or tensor-content checks; see the
-[validation contract](../../../../../../docs/development.md#validation-contract).
+[validation contract](../../../../../docs/development.md#validation-contract).
 
 ## Shared ownership and bounded storage
 
 Dense and sparse paths share projection storage validation, RMSNorm/RoPE tiles
-([`_tiles.py`](../_tiles.py)), output projection (`_projected/convrot/_output.py`),
+([`_tiles.py`](_tiles.py)), output projection (`_projected/convrot/_output.py`),
 and the attention-to-output pipeline (`_projected/_pipeline.py`); bounded dense output
-windows live in [`_schedule.py`](_schedule.py) and dense V1024 chunk-mean projection
-helpers live in [`triton.py`](triton.py).
+windows live in [`int8_piper/dispatch.py`](int8_piper/dispatch.py) and dense V1024 chunk-mean
+projection helpers live in [`int8_piper/_launch.py`](int8_piper/_launch.py) and
+[`int8_piper/kernels.py`](int8_piper/kernels.py).
 Dense K shares `_piper.dispatch.prepare_chunk_centered_key` directly
 (dispatching RDNA4 `per_warp` Gluon launches to
 `_kernels.piper._amd.quantization.launch_prepare_key_k1024`).
@@ -63,14 +64,14 @@ Dense V's per-token quantization and `V1024` chunk means remain distinct from
 sparse V's `K64` tile scales and `K64` means.
 Typed backend methods operate on caller-owned buffers; target launch choices
 live in separate NVIDIA/RDNA4 modules. On NVIDIA, D128 projections run Gluon kernels
-built from shared [fragments](../_nvidia/_fragments.py) using
-`cp.async` copies on SM8x and TMA loads on SM120, with one shared
-[policy](../_nvidia/_policy.py). On AMD RDNA4, aligned
+built from shared [fragments](_nvidia/_fragments.py) using
+`cp.async` copies on SM8x and TMA loads on SM120, with declarative JSON-backed
+[tuning](int8_piper/_nvidia/tuning.py). On AMD RDNA4, aligned
 D64/D128 Q/K/V projections (and Q32-scale Q) run Gluon kernels built from shared
-4x2 wave32 [fragments](../_amd/_fragments.py) and one shared
-[policy](../_amd/_policy.py), falling back to shared Triton
-launchers otherwise. [_backend.py](_backend.py) provides optional selection for
-eligibility checks and required selection for validated execution.
+4x2 wave32 [fragments](_amd/_fragments.py) and declarative JSON-backed
+[tuning](int8_piper/_amd/tuning.py), falling back to shared Triton
+launchers otherwise. [`int8_piper/dispatch.py`](int8_piper/dispatch.py) provides optional selection
+for eligibility checks and required selection for validated execution.
 
 K/V remain global. Q uses one reusable buffer with global RoPE positions and
 causal coordinates. When output width is at least merged attention width,
@@ -80,7 +81,7 @@ overwriting those rows. Any other projector must read the entire chunk before
 writing into it. Narrower outputs retain up to two attention buffers.
 
 Dense output fusion uses an 8192-row cap, shared with sparse Piper. Dense
-[_schedule.py](_schedule.py) balances 128-aligned windows under the cap and
+[`int8_piper/dispatch.py`](int8_piper/dispatch.py) balances 128-aligned windows under the cap and
 can reduce SM120 non-causal scheduling waves using target occupancy metadata.
 Causal execution and other targets use balanced windows; sparse uses fixed
 windows. `chunk_rows` on `projected_attention` overrides the cap.
@@ -91,7 +92,7 @@ scratch are window-bounded; K preparation still requires a global BF16 temporary
 and compact FP32 statistics. Reduced scratch does not guarantee lower peak
 allocation or faster execution; measure the complete pipeline, including output
 storage and workspace, with the
-[pipeline benchmark](../../../../../../benchmarks/README.md#run-the-suite).
+[pipeline benchmark](../../../../../benchmarks/README.md#run-the-suite).
 
 ## In-place residual adds and head slicing
 
@@ -106,8 +107,8 @@ uses its separate window buffers (two when several windows overlap projection).
 The linear backend owns the residual addition: a native GEMM epilogue adds the
 projection directly into the residual, while the fallback first writes a bounded
 projection scratch window. Each add rounds `base` once per window row;
-see [`LinearBackend.linear_prepared_residual`](../../../../ops/_linear/convrot/int8/dispatch.py)
-and the [SM120 TMA residual epilogue](../../../../ops/_linear/convrot/int8/_nvidia/kernels/gluon_tma.py)
+see [`LinearBackend.linear_prepared_residual`](../../../ops/_linear/convrot/int8/dispatch.py)
+and the [SM120 TMA residual epilogue](../../../ops/_linear/convrot/int8/_nvidia/kernels/gluon_tma.py)
 for numerical and backend details.
 
 When `head_slices > 1`, `projected_attention` invokes K projection, V projection, and

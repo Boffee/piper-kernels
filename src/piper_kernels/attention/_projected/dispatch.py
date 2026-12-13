@@ -27,10 +27,8 @@ from piper_kernels.ops._linear.convrot.int8 import ops as int8_linear_ops
 from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 
 from . import reference
-from .convrot.int8_piper import _backend as dense_proj_backend
-from .convrot.int8_piper import key as dense_key
-from .convrot.int8_piper import output as dense_output
-from .convrot.int8_piper import value as dense_value
+from .convrot.int8_piper import dispatch as dense_proj_dispatch
+from .convrot.int8_piper import ops as dense_ops
 from .convrot.int8_sparse_piper import _backend as sparse_fusion_backend
 from .convrot.int8_sparse_piper import key as sparse_key
 from .convrot.int8_sparse_piper import output as sparse_output
@@ -278,7 +276,7 @@ def _can_use_dense_fast_path(input: torch.Tensor, plan: ProjectedAttentionPlan) 
         return False
     target = AcceleratorTarget.from_device(input.device)
     return (
-        dense_proj_backend.select_projection_backend(input, head_dim=plan.head_dim, target=target)
+        dense_proj_dispatch.select_projection_backend(input, head_dim=plan.head_dim, target=target)
         is not None
         and dense_attn_dispatch.supports_target(target)
         and int8_linear_backend.select_linear_backend(input, target=target) is not None
@@ -303,7 +301,7 @@ def _run_dense_slices(
     key_length = cast(int, plan.seq_kv)
 
     for s in _iter_head_slices(plan):
-        key_q, key_s, key_c = dense_key._project_key_op(
+        key_q, key_s, key_c = dense_ops.project_key_op(
             fast.k_in[0],
             fast.k_in[1],
             s.kw_q,
@@ -316,7 +314,7 @@ def _run_dense_slices(
             head_dim=plan.head_dim,
             qk_quantization=qk_quant,
         )
-        val_q, val_m, val_mean = dense_value._project_value_op(
+        val_q, val_m, val_mean = dense_ops.project_value_op(
             fast.v_in[0],
             fast.v_in[1],
             s.vw_q,
@@ -326,7 +324,7 @@ def _run_dense_slices(
             is_causal=plan.is_causal,
         )
         if fused_target is None:
-            return dense_output._projected_query_attention_output_op(
+            return dense_ops.projected_query_attention_output_op(
                 fast.q_in[0],
                 fast.q_in[1],
                 s.qw_q,
@@ -357,7 +355,7 @@ def _run_dense_slices(
                 attn_gate=s.attn_gate,
             )
         base_target, fused_res = fused_target
-        dense_output._projected_query_attention_residual_add_op(
+        dense_ops.projected_query_attention_residual_add_op(
             base_target,
             fused_res.gate,
             fused_res.gate_indices,

@@ -11,15 +11,11 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as
 from piper_kernels.attention._piper import dispatch
 from piper_kernels.attention._piper import validation as piper_validation
 from piper_kernels.attention._piper._nvidia import launch as nvidia
-from piper_kernels.attention._projected.convrot.int8_piper import (
-    key,
-    output,
-    value,
-)
+from piper_kernels.attention._projected.convrot.int8_piper import ops
 
 from .test_query import _NATIVE, _operands, _qk_quantization
 
-_ = (key, output, value)
+_ = ops
 
 
 def _projected(operands, bias, head_dim):
