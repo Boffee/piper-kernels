@@ -18,11 +18,19 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import piper_attention
 from piper_kernels.attention._piper import (
-    _backend,
-    _validation,
+    dispatch as _dispatch,
 )
-from piper_kernels.attention._piper._amd import gluon as _amd_gluon
-from piper_kernels.attention._piper._nvidia import gluon_async_copy as _nvidia_gluon
+from piper_kernels.attention._piper import (
+    validation as _validation,
+)
+from piper_kernels.attention._piper._amd import backend as _amd_backend
+from piper_kernels.attention._piper._amd import launch as _amd_launch
+from piper_kernels.attention._piper._nvidia import backend as _nvidia_backend
+from piper_kernels.attention._piper._nvidia import launch as _nvidia_launch
+from piper_kernels.attention._piper.contracts import (
+    PreparedContextOperands,
+    PreparedQueryOperands,
+)
 
 
 class _CustomOpRecorder(TorchDispatchMode):
@@ -55,8 +63,8 @@ def test_amd_target_gate(monkeypatch, architecture, platform):
     mock_rocm_target(monkeypatch, architecture)
     target = AcceleratorTarget("hip", architecture)
     expected_native = platform in ("linux", "win32") and architecture in ("gfx1200", "gfx1201")
-    assert _backend.supports_amd_target(target) is expected_native
-    assert _backend.select_backend(target) is (_backend.amd_attention if expected_native else None)
+    assert _dispatch.supports_amd_target(target) is expected_native
+    assert _dispatch.select_backend(target) is (_amd_backend.BACKEND if expected_native else None)
 
 
 @pytest.mark.parametrize(
@@ -75,8 +83,8 @@ def test_amd_target_gate(monkeypatch, architecture, platform):
 def test_nvidia_target_gate(monkeypatch, architecture, capability, expected_native):
     mock_cuda_target(monkeypatch, capability)
     target = AcceleratorTarget("cuda", architecture)
-    assert _backend.select_backend(target) is (
-        _backend.nvidia_attention if expected_native else None
+    assert _dispatch.select_backend(target) is (
+        _nvidia_backend.BACKEND if expected_native else None
     )
 
 
@@ -151,18 +159,17 @@ def test_direct_custom_op_rejects_cpu_and_unsupported_gpu(monkeypatch):
         torch.ops.piper_kernels.piper_attention.default(cpu_q, cpu_k, cpu_k, 64**-0.5, False)
 
     mock_cuda_target(monkeypatch, (7, 5))
-    assert _backend.select_backend(AcceleratorTarget("cuda", "sm75")) is None
+    assert _dispatch.select_backend(AcceleratorTarget("cuda", "sm75")) is None
 
 
 def _fake_prepared_operands(*, block_m: int | None, query_length: int = 193, key_length: int = 257):
     plan = None
     if block_m is not None:
-        assert _nvidia_gluon is not None
         probe = torch.empty((2, 6, query_length, 64), device="cuda:0", dtype=torch.bfloat16)
-        plan = replace(_nvidia_gluon.default_execution_plan(probe, False), block_m=block_m)
+        plan = replace(_dispatch.default_execution_plan(probe, False), block_m=block_m)
     key_tiles = (key_length + 63) // 64
     query_scales = (query_length + 31) // 32
-    context = _validation.PreparedContext(
+    context = PreparedContextOperands(
         key=torch.empty((2, 2, key_length, 64), device="cuda:0", dtype=torch.int8),
         value=torch.empty((2, 2, 64, key_length), device="cuda:0", dtype=torch.int8),
         key_scale=torch.empty((2, 2, key_tiles * 16), device="cuda:0", dtype=torch.float32),
@@ -173,7 +180,7 @@ def _fake_prepared_operands(*, block_m: int | None, query_length: int = 193, key
         is_causal=False,
         execution_plan=plan,
     )
-    query = _validation.PreparedQuery(
+    query = PreparedQueryOperands(
         data=torch.empty((2, 6, query_length, 64), device="cuda:0", dtype=torch.int8),
         scale=torch.empty((2, 6, query_scales), device="cuda:0", dtype=torch.float32),
         shape=(2, 6, query_length, 64),
@@ -285,14 +292,8 @@ def test_output_and_lse_buffer_validation_uses_fake_metadata(monkeypatch, invali
         _validation.validate_lse_buffer(padded_lse, shape=(2, 6, 65), device=device)
 
 
-@pytest.mark.skipif(
-    _backend.nvidia_attention is None or _backend.amd_attention is None,
-    reason="requires Triton import",
-)
 @pytest.mark.parametrize("target_kind", ["nvidia", "amd"])
 def test_prepared_window_output_and_origin_rejected_before_device_entry(monkeypatch, target_kind):
-    assert _nvidia_gluon is not None
-    assert _amd_gluon is not None
     mock_cuda_target(monkeypatch, (12, 0))
     with FakeTensorMode():
         context, query = _fake_prepared_operands(block_m=128 if target_kind == "nvidia" else None)
@@ -307,9 +308,9 @@ def test_prepared_window_output_and_origin_rejected_before_device_entry(monkeypa
     monkeypatch.setattr(torch.cuda, "device", guard)
     with forbid_triton_driver("invalid prepared call must not touch Triton"):
         launch_fn = (
-            _nvidia_gluon.launch_attention_into
+            _nvidia_launch.launch_attention_into
             if target_kind == "nvidia"
-            else _amd_gluon.launch_attention_into
+            else _amd_launch.launch_attention_into
         )
         with pytest.raises(ValueError, match="Piper Attention output"):
             launch_fn(context, query, bad_output, query_start=0, query_rows=65)
@@ -320,7 +321,7 @@ def test_prepared_window_output_and_origin_rejected_before_device_entry(monkeypa
         if target_kind == "nvidia":
             assert context.execution_plan is not None
             with pytest.raises(ValueError, match="global_row_offset"):
-                _nvidia_gluon.prepare_query(
+                _nvidia_launch.prepare_query(
                     floating_query,
                     0.125,
                     execution_plan=context.execution_plan,
@@ -328,5 +329,5 @@ def test_prepared_window_output_and_origin_rejected_before_device_entry(monkeypa
                 )
         else:
             with pytest.raises(ValueError, match="global_row_offset"):
-                _amd_gluon.prepare_query(floating_query, 0.125, global_row_offset=1)
+                _amd_launch.prepare_query(floating_query, 0.125, global_row_offset=1)
     guard.assert_not_called()

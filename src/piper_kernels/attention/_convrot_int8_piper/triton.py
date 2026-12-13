@@ -22,7 +22,8 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as
 from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
     resolve_qk_quantization,
 )
-from piper_kernels.attention._piper import _quantization
+from piper_kernels.attention._piper import dispatch as _piper_dispatch
+from piper_kernels.attention._piper.kernels import quantization as _piper_quantization
 
 from ._interfaces import KeyOutput, QueryOutput, ValueOutput
 
@@ -283,11 +284,11 @@ def _project_value_kernel(
     mean = tl.load(mean_ptr + mean_offsets, head_offsets[:, None] < heads, 0.0)
     value_3d = value.reshape((block_m, heads_per_program, head_dim)) - mean[None, :, :]
     value_3d = tl.where(rows[:, None, None] < sequence_length, value_3d, 0.0)
-    scale_floor_per_head = tl.max(tl.abs(mean), axis=1) * _quantization._VALUE_MEAN_SCALE_FLOOR
+    scale_floor_per_head = tl.max(tl.abs(mean), axis=1) * _piper_quantization.VALUE_MEAN_SCALE_FLOOR
     scale_floor = tl.broadcast_to(
         scale_floor_per_head[None, :], (block_m, heads_per_program)
     ).reshape((block_m * heads_per_program,))
-    codes, scales = _quantization.quantize_value_rows(
+    codes, scales = _piper_quantization.quantize_value_rows(
         value_3d.reshape((block_m * heads_per_program, head_dim)),
         scale_floor=scale_floor,
     )
@@ -441,7 +442,7 @@ def project_key(
                 num_stages=execution_plan.num_stages,
                 **lds_only_fence_options(execution_plan.lds_only_fences),
             )
-        _quantization.prepare_chunk_centered_key(
+        _piper_dispatch.prepare_chunk_centered_key(
             stored,
             grouped=resolve_qk_quantization(key_scale, storage_length) == "per_warp",
             storage_key_length=storage_length,

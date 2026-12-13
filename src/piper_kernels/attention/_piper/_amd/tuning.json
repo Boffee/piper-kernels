@@ -1,0 +1,50 @@
+{
+  "gfx1200": {
+    "provenance": {
+      "status": "migrated-from-policy",
+      "notes": "AMD RDNA4 gfx1200 dense Piper Q64/K64 Gluon schedule (WGP mode, peeled boundary on D128 noncausal/causal for 8 waves/SIMD)."
+    },
+    "attention": {
+      "rules": [
+        {
+          "head_dim": 64,
+          "cfg": {
+            "peel_boundary": false,
+            "wgp_mode": true
+          }
+        },
+        {
+          "head_dim": 128,
+          "window_mode": "none",
+          "cfg": {
+            "peel_boundary": true,
+            "wgp_mode": true
+          }
+        },
+        {
+          "head_dim": 128,
+          "window_mode": "causal",
+          "cfg": {
+            "peel_boundary": true,
+            "wgp_mode": true
+          }
+        },
+        {
+          "head_dim": 128,
+          "cfg": {
+            "peel_boundary": false,
+            "wgp_mode": true
+          }
+        }
+      ]
+    }
+  },
+  "gfx1201": {
+    "inherits": "gfx1200",
+    "provenance": {
+      "status": "inherited",
+      "source": "gfx1200",
+      "notes": "AMD RDNA4 gfx1201 (RX 9070 XT) shares the gfx1200 dense Piper Q64/K64 schedule."
+    }
+  }
+}

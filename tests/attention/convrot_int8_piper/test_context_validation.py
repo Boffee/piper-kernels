@@ -10,7 +10,7 @@ from piper_kernels.attention._convrot_int8_piper import (
     key,
     value,
 )
-from piper_kernels.attention._piper import _quantized_dispatch as dispatch
+from piper_kernels.attention._piper import validation as piper_validation
 
 
 class _MetadataOnly(TorchDispatchMode):
@@ -92,7 +92,7 @@ def test_value_rejects_bad_metadata_without_tensor_operations(invalid):
 
 
 def _validate_native_context(operands):
-    dispatch.validate_quantized_context(
+    piper_validation.validate_quantized_context(
         *operands[2:8],
         query_shape=(operands[0].shape[0], operands[0].shape[1], operands[8], operands[0].shape[3]),
         query_device=operands[0].device,

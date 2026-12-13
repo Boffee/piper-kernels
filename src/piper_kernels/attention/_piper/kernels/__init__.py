@@ -1,0 +1,29 @@
+"""Pure shared Triton GPU kernels for dense Piper Attention (K1024/V1024 prep and LSE merge)."""
+
+from .lse_merge import (
+    MAX_MERGE_WAVES,
+    MERGE_STRIDE_FIELDS,
+    REDUCE_NUM_WARPS,
+    merge_two_attention_waves_kernel,
+)
+from .quantization import (
+    BLOCK_N,
+    CENTER_CHUNK,
+    TILES_PER_CHUNK,
+    VALUE_MEAN_SCALE_FLOOR,
+    quantize_key_k1024_kernel,
+    quantize_value_k1024_kernel,
+)
+
+__all__ = [
+    "BLOCK_N",
+    "CENTER_CHUNK",
+    "MAX_MERGE_WAVES",
+    "MERGE_STRIDE_FIELDS",
+    "REDUCE_NUM_WARPS",
+    "TILES_PER_CHUNK",
+    "VALUE_MEAN_SCALE_FLOOR",
+    "merge_two_attention_waves_kernel",
+    "quantize_key_k1024_kernel",
+    "quantize_value_k1024_kernel",
+]

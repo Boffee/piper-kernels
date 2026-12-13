@@ -37,7 +37,7 @@ from piper_kernels.attention._kernels.convrot_int8_projection._nvidia.policy imp
 from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
     resolve_qk_quantization,
 )
-from piper_kernels.attention._piper import _quantization as piper_quantization
+from piper_kernels.attention._piper import dispatch as piper_quantization
 
 from .. import triton as projection
 from .._interfaces import KeyOutput, QueryOutput, ValueOutput

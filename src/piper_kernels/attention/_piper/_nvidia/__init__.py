@@ -1,1 +1,1 @@
-"""NVIDIA dense Piper execution and launch policy."""
+"""NVIDIA SM8x/SM12x dense Piper Attention backend (import submodules directly)."""

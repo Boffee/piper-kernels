@@ -13,10 +13,9 @@ from piper_kernels.attention._convrot_int8_piper import (
     value,
 )
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as quantization
-from piper_kernels.attention._piper import _quantization as piper_quantization
-from piper_kernels.attention._piper import _quantized_dispatch as dispatch
-from piper_kernels.attention._piper._nvidia import gluon_async_copy as nvidia
-from piper_kernels.attention._piper._nvidia import policy
+from piper_kernels.attention._piper import dispatch
+from piper_kernels.attention._piper import validation as piper_validation
+from piper_kernels.attention._piper._nvidia import launch as nvidia
 
 from .test_query import _NATIVE, _operands, _qk_quantization
 
@@ -58,7 +57,7 @@ def test_key_uses_chunked_post_transform_mean(head_dim, sequence, affine, granul
         *operands, 1e-6, bias, head_dim=head_dim, qk_quantization=granularity
     )
     reference = _key_reference(operands, bias, head_dim).bfloat16()
-    expected, expected_scale, expected_center = piper_quantization.prepare_chunk_centered_key(
+    expected, expected_scale, expected_center = dispatch.prepare_chunk_centered_key(
         reference,
         grouped=granularity == "per_warp",
         storage_key_length=actual.shape[2],
@@ -84,7 +83,7 @@ def test_key_storage_preserves_values_above_fp16_range():
     actual, scales, centers = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
         *operands, 1e-6, head_dim=64, qk_quantization="per_warp"
     )
-    expected, expected_scales, expected_centers = piper_quantization.prepare_chunk_centered_key(
+    expected, expected_scales, expected_centers = dispatch.prepare_chunk_centered_key(
         reference, grouped=True, storage_key_length=actual.shape[2]
     )
     assert torch.isfinite(scales).all()
@@ -181,7 +180,7 @@ def test_padded_quantized_boundary_matches_native_dense(head_dim, causal, dtype,
     if not dispatch.supports_quantized_query(target):
         pytest.skip("requires native quantized-Q Piper")
     grouped = dispatch.select_qk_quantization(target) == "per_warp"
-    plan = policy.select_execution_plan(target, head_dim=head_dim, is_causal=causal)
+    plan = dispatch.select_execution_plan(target, head_dim=head_dim, is_causal=causal)
     context = nvidia.prepare_context(k, v, is_causal=causal, execution_plan=plan)
     qdata, qs = quantization.prepare_query(
         q, head_dim**-0.5, grouped=grouped, storage_query_length=(sequence + 63) // 64 * 64
@@ -217,7 +216,7 @@ def test_context_fake_paths_do_not_probe_hardware(monkeypatch, batch):
         v, mult, mean = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
             *operands[:4], head_dim=64, is_causal=True
         )
-        dispatch.validate_quantized_context(
+        piper_validation.validate_quantized_context(
             k,
             ks,
             kc,

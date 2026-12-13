@@ -17,8 +17,9 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper import _compile
-from piper_kernels.attention._piper._amd import gluon as amd_gluon
+from piper_kernels.attention._piper._amd import kernels as amd_kernels
+from piper_kernels.attention._piper._amd import launch as amd_launch
+from piper_kernels.attention._piper._amd import tuning as amd_tuning
 from piper_kernels.attention._trellis_kv import kernels as _trellis_triton
 from piper_kernels.attention._trellis_kv._amd import backend as _trellis_amd_backend
 from piper_kernels.attention._trellis_kv._amd import kernels as _trellis_amd_kernels
@@ -71,9 +72,16 @@ def _compile_dense_kernel(
     window_mode=None,
     store_lse=False,
     has_sink=False,
-    llvm_fn_attrs=amd_gluon._LLVM_FN_ATTRS,
+    llvm_fn_attrs=amd_launch.LLVM_FN_ATTRS,
 ):
     resolved_mode = ("causal" if causal else "none") if window_mode is None else window_mode
+    arch = amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", architecture))
+    assert arch is not None
+    cfg = amd_tuning.match_attention_rule(
+        arch.attention,
+        head_dim=head_dim,
+        window_mode=resolved_mode,
+    )
     constants = {
         "query_heads_per_kv_head": 3,
         "head_dim": head_dim,
@@ -82,12 +90,13 @@ def _compile_dense_kernel(
         "wide_context_offsets": wide,
         "store_lse": store_lse,
         "has_sink": has_sink,
+        "peel_boundary": cfg.peel_boundary,
     }
     if not store_lse:
         constants["lse_ptr"] = None
     if not has_sink:
         constants["sinks_ptr"] = None
-    kernel = amd_gluon._dense_piper_kernel
+    kernel = amd_kernels.dense_piper_attention_amd_kernel
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature["lse_ptr"] = "*fp32" if store_lse else "constexpr"
     signature["sinks_ptr"] = "*fp32" if has_sink else "constexpr"
@@ -295,7 +304,7 @@ def test_dense_amd_k1024_v1024_compile_zero_spills(
     head_dim: int, dtype: torch.dtype, mask_heads: bool
 ) -> None:
     target = GPUTarget("hip", "gfx1201", 32)
-    key_compiled, value_compiled = _compile.compile_amd_dense_quantize_kernels(
+    key_compiled, value_compiled = amd_launch.compile_dense_quantize_kernels(
         target,
         dtype=dtype,
         head_dim=head_dim,
@@ -340,7 +349,7 @@ def test_dense_amd_sinks_compile_zero_spills(
 
 
 def test_dense_amd_k1024_v1024_gfx1200_smoke() -> None:
-    key_compiled, value_compiled = _compile.compile_amd_dense_quantize_kernels(
+    key_compiled, value_compiled = amd_launch.compile_dense_quantize_kernels(
         GPUTarget("hip", "gfx1200", 32),
         dtype=torch.bfloat16,
         head_dim=128,

@@ -5,8 +5,7 @@ import sys
 import pytest
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper import _backend
-from piper_kernels.attention._piper import _quantized_dispatch as dispatch
+from piper_kernels.attention._piper import dispatch
 
 
 @pytest.mark.parametrize("architecture", ["sm80", "sm89", "sm90", "sm100", "sm120", "sm121"])
@@ -38,4 +37,4 @@ def test_native_amd_target_gate(monkeypatch, architecture, platform):
     target = AcceleratorTarget("hip", architecture)
     expected = platform in ("linux", "win32") and architecture in ("gfx1200", "gfx1201")
     assert dispatch.supports_quantized_query(target) is expected
-    assert dispatch.supports_quantized_query(target) is _backend.supports_amd_target(target)
+    assert dispatch.supports_quantized_query(target) is dispatch.supports_amd_target(target)

@@ -18,7 +18,7 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperAttention, piper_attention, projected_attention
-from piper_kernels.attention._piper import _backend as dense_attention_backend
+from piper_kernels.attention._piper import dispatch as dense_attention_backend
 
 from .cases import PipelineCase
 from .inputs import normal_tensor, sample_indices

@@ -1,0 +1,462 @@
+"""Shared Triton host launchers and offline ASTSource compiler helpers for dense Piper."""
+
+# Triton JITFunction grid launches pass constexprs and compiler kwargs dynamically.
+# pyright: reportArgumentType=false, reportCallIssue=false
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from typing import Any, Protocol
+
+import torch
+import triton
+from triton.compiler import ASTSource
+from triton.experimental.gluon._runtime import GluonASTSource
+
+from piper_kernels._triton.runtime import device_context
+from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import count_key_scales
+
+from .contracts import KeyPrepOperands, ValuePrepOperands
+from .kernels import (
+    BLOCK_N,
+    CENTER_CHUNK,
+    MAX_MERGE_WAVES,
+    MERGE_STRIDE_FIELDS,
+    REDUCE_NUM_WARPS,
+    merge_two_attention_waves_kernel,
+    quantize_key_k1024_kernel,
+    quantize_value_k1024_kernel,
+)
+from .validation import coalesce_4d_strides
+
+
+class _JitKernel(Protocol):
+    arg_names: list[str]
+
+
+def compile_pointer_attrs(
+    arg_names: list[str],
+    signature: dict[str, str],
+    *,
+    div16_names: frozenset[str] = frozenset(),
+) -> dict[tuple[int, ...], list[list[object]]]:
+    """Attach live pointer divisibility/range attrs and selected stride attrs."""
+    ptr_attrs: list[list[object]] = [["tt.divisibility", 16], ["tt.pointer_range", 32]]
+    attrs: dict[tuple[int, ...], list[list[object]]] = {}
+    for idx, name in enumerate(arg_names):
+        ty = signature.get(name)
+        if isinstance(ty, str) and ty.startswith("*"):
+            attrs[(idx,)] = list(ptr_attrs)
+        elif ty is not None and name in div16_names:
+            attrs[(idx,)] = [["tt.divisibility", 16]]
+    return attrs
+
+
+def validate_compile_args(dtype: torch.dtype, head_dim: int) -> str:
+    """Validate offline compile dtype/head_dim and return the Triton pointer dtype stem."""
+    if dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError(f"dtype must be float16 or bfloat16, got {dtype}")
+    if head_dim not in (64, 128):
+        raise ValueError(f"head_dim must be 64 or 128, got {head_dim}")
+    return "bf16" if dtype is torch.bfloat16 else "fp16"
+
+
+def build_kernel_source(
+    kernel: _JitKernel,
+    *,
+    constants: dict[str, object],
+    overrides: dict[str, str],
+    gluon: bool = False,
+    div16_names: frozenset[str] = frozenset(),
+) -> object:
+    """Construct a Triton ASTSource or GluonASTSource with i32 defaults and pointer attrs."""
+    arg_names: list[str] = list(kernel.arg_names)
+    sig: dict[str, str] = {name: "i32" for name in arg_names if name not in constants}
+    sig.update(overrides)
+    resolved_attrs: Any = compile_pointer_attrs(arg_names, sig, div16_names=div16_names)
+    jit_fn: Any = kernel
+    if gluon:
+        return GluonASTSource(jit_fn, sig, constexprs=constants, attrs=resolved_attrs)
+    return ASTSource(jit_fn, sig, constexprs=constants, attrs=resolved_attrs)
+
+
+def launch_quantize_key_k1024(operands: KeyPrepOperands, *, grouped: bool) -> None:
+    """Launch the shared Triton K1024 key centering and quantization kernel."""
+    batch, heads, key_length, head_dim = operands.key.shape
+    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
+    if batch == 0 or heads == 0 or chunk_count == 0:
+        return
+    with device_context(operands.key.device):
+        quantize_key_k1024_kernel[(chunk_count, heads, batch)](
+            operands.key,
+            operands.key_int8,
+            operands.key_scale,
+            operands.key_center,
+            key_length,
+            operands.storage_key_length,
+            operands.key_scale.shape[2],
+            *operands.key_strides,
+            grouped_qk=grouped,
+            head_dim=head_dim,
+            num_warps=4,
+        )
+
+
+def launch_quantize_value_k1024(operands: ValuePrepOperands) -> None:
+    """Launch the shared Triton V1024 value centering and quantization kernel."""
+    batch, heads, key_length, head_dim = operands.value.shape
+    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
+    if batch == 0 or heads == 0 or chunk_count == 0:
+        return
+    storage_key_length = operands.value_int8.shape[3]
+    with device_context(operands.value.device):
+        quantize_value_k1024_kernel[(chunk_count, heads, batch)](
+            operands.value,
+            operands.value_int8,
+            operands.value_scale_multiplier,
+            operands.value_mean,
+            key_length,
+            storage_key_length,
+            operands.meta_storage_length,
+            *operands.value_strides[:5],
+            operands.value_int8.stride(2),
+            operands.value_int8.stride(3),
+            *operands.value_strides[5:],
+            head_dim=head_dim,
+            num_warps=4,
+        )
+
+
+def prepare_chunk_centered_key(
+    key: torch.Tensor,
+    *,
+    grouped: bool,
+    storage_key_length: int,
+    scale_storage_length: int | None = None,
+    out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    key_launcher: Callable[[KeyPrepOperands], None] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Allocate K1024-centered key buffers, pack strides, and launch preparation once."""
+    batch, heads, key_length, head_dim = key.shape
+    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
+    granularity = "per_warp" if grouped else "per_thread"
+    key_shape = (batch, heads, storage_key_length, head_dim)
+    scale_length = key_length if scale_storage_length is None else scale_storage_length
+    scale_count = (
+        count_key_scales(scale_length, granularity)
+        if not grouped
+        else int(triton.cdiv(scale_length, BLOCK_N))
+    )
+    if out is None:
+        key_int8 = torch.empty(key_shape, device=key.device, dtype=torch.int8)
+        key_scale = torch.empty((batch, heads, scale_count), device=key.device, dtype=torch.float32)
+        key_center = torch.empty(
+            (batch, heads, chunk_count, head_dim), device=key.device, dtype=torch.float32
+        )
+    else:
+        key_int8, key_scale, key_center = out
+    if batch == 0 or heads == 0 or chunk_count == 0:
+        return key_int8, key_scale, key_center
+
+    key_strides = (
+        0 if batch <= 1 else key.stride(0),
+        0 if heads <= 1 else key.stride(1),
+        key.stride(2),
+        0 if batch <= 1 else key_int8.stride(0),
+        0 if heads <= 1 else key_int8.stride(1),
+        key_int8.stride(2),
+        0 if batch <= 1 else key_scale.stride(0),
+        0 if heads <= 1 else key_scale.stride(1),
+        0 if batch <= 1 else key_center.stride(0),
+        0 if heads <= 1 else key_center.stride(1),
+    )
+    operands = KeyPrepOperands(
+        key=key,
+        key_int8=key_int8,
+        key_scale=key_scale,
+        key_center=key_center,
+        storage_key_length=storage_key_length,
+        key_strides=key_strides,
+    )
+    if key_launcher is not None:
+        key_launcher(operands)
+    else:
+        launch_quantize_key_k1024(operands, grouped=grouped)
+    return key_int8, key_scale, key_center
+
+
+def prepare_chunk_centered_value(
+    value: torch.Tensor,
+    *,
+    storage_key_length: int,
+    scale_storage_length: int | None = None,
+    pack_wmma: bool = False,
+    value_launcher: Callable[[ValuePrepOperands], None] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Allocate V1024-centered value buffers, pack strides, and launch preparation once."""
+    batch, heads, key_length, head_dim = value.shape
+    chunk_count = int(triton.cdiv(key_length, CENTER_CHUNK))
+    meta_length = key_length if scale_storage_length is None else scale_storage_length
+    value_shape = (
+        (batch, heads, storage_key_length // BLOCK_N, head_dim, BLOCK_N)
+        if pack_wmma
+        else (batch, heads, head_dim, storage_key_length)
+    )
+    value_int8 = torch.empty(value_shape, device=value.device, dtype=torch.int8)
+    value_scale_multiplier = torch.empty(
+        (batch, heads, meta_length), device=value.device, dtype=torch.float32
+    )
+    value_mean = torch.empty(
+        (batch, heads, chunk_count, head_dim), device=value.device, dtype=torch.float32
+    )
+    if batch == 0 or heads == 0 or chunk_count == 0:
+        return value_int8, value_scale_multiplier, value_mean
+
+    value_strides = (
+        0 if batch <= 1 else value.stride(0),
+        0 if heads <= 1 else value.stride(1),
+        value.stride(2),
+        0 if batch <= 1 else value_int8.stride(0),
+        0 if heads <= 1 else value_int8.stride(1),
+        0 if batch <= 1 else value_scale_multiplier.stride(0),
+        0 if heads <= 1 else value_scale_multiplier.stride(1),
+        0 if batch <= 1 else value_mean.stride(0),
+        0 if heads <= 1 else value_mean.stride(1),
+    )
+    operands = ValuePrepOperands(
+        value=value,
+        value_int8=value_int8,
+        value_scale_multiplier=value_scale_multiplier,
+        value_mean=value_mean,
+        meta_storage_length=meta_length,
+        value_strides=value_strides,
+    )
+    if value_launcher is not None:
+        value_launcher(operands)
+    else:
+        launch_quantize_value_k1024(operands)
+    return value_int8, value_scale_multiplier, value_mean
+
+
+def launch_merge_attention_lse_chunk(
+    outputs: Sequence[torch.Tensor],
+    lses: Sequence[torch.Tensor],
+    out_dst: torch.Tensor,
+    lse_dst: torch.Tensor,
+    *,
+    sinks: torch.Tensor | None = None,
+    num_warps: int = REDUCE_NUM_WARPS,
+) -> None:
+    """Merge 1..8 waves (and optional sinks) into contiguous ``(out_dst, lse_dst)``."""
+    num_waves = len(outputs)
+    assert 1 <= num_waves <= MAX_MERGE_WAVES
+    head_dim = out_dst.shape[-1]
+    leading_dims = tuple(out_dst.shape[:-1])
+    total_rows = 1
+    for dim in leading_dims:
+        total_rows *= dim
+    if total_rows == 0 or head_dim == 0:
+        return
+
+    block_d = min(256, max(16, triton.next_power_of_2(head_dim)))
+    exact_d = head_dim == block_d
+    check_tensors = (*outputs, *lses) if sinks is None else (*outputs, *lses, sinks)
+    is_contiguous = all(t.is_contiguous() for t in check_tensors)
+    if is_contiguous:
+        dim1 = 1
+        dim2 = 1
+        dim3 = 1
+        stride_args: list[object] = [None] * (MAX_MERGE_WAVES * 9)
+        sink_stride_args: tuple[object, object, object, object] = (None, None, None, None)
+    else:
+        coalesced = coalesce_4d_strides(outputs, lses, leading_dims, sinks=sinks)
+        assert coalesced is not None
+        (dim1, dim2, dim3), per_wave, sink_4d = coalesced
+        stride_args = []
+        for idx in range(MAX_MERGE_WAVES):
+            if idx < num_waves:
+                stride_args.extend(per_wave[idx])
+            else:
+                stride_args.extend([None] * 9)
+        sink_stride_args = (
+            (sink_4d[0], sink_4d[1], sink_4d[2], sink_4d[3])
+            if sinks is not None
+            else (None, None, None, None)
+        )
+
+    ptr_args: list[object] = []
+    for idx in range(MAX_MERGE_WAVES):
+        if idx < num_waves:
+            ptr_args.extend((outputs[idx], lses[idx]))
+        else:
+            ptr_args.extend((None, None))
+
+    with device_context(out_dst.device):
+        merge_two_attention_waves_kernel[(total_rows,)](
+            out_dst,
+            lse_dst,
+            *ptr_args,
+            dim1,
+            dim2,
+            dim3,
+            head_dim,
+            *stride_args,
+            block_d=block_d,
+            exact_d=exact_d,
+            num_waves=num_waves,
+            is_contiguous=is_contiguous,
+            sinks_ptr=sinks,
+            ss0=sink_stride_args[0],
+            ss1=sink_stride_args[1],
+            ss2=sink_stride_args[2],
+            ss3=sink_stride_args[3],
+            has_sink=sinks is not None,
+            num_warps=num_warps,
+        )
+
+
+def launch_triton_lse_merge(
+    outputs: Sequence[torch.Tensor],
+    lses: Sequence[torch.Tensor],
+    sinks_expanded: torch.Tensor | None,
+    *,
+    ref_shape: tuple[int, ...],
+    ref_lse_shape: tuple[int, ...],
+    ref_dtype: torch.dtype,
+    ref_device: torch.device,
+    num_warps: int = REDUCE_NUM_WARPS,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run one or more fused 1..8-wave LSE merge kernel launches into fresh outputs."""
+    total_rows = 1
+    for dim in ref_lse_shape:
+        total_rows *= dim
+    merged_out = torch.empty(ref_shape, device=ref_device, dtype=ref_dtype)
+    merged_lse = torch.empty(ref_lse_shape, device=ref_device, dtype=torch.float32)
+    if total_rows == 0:
+        return merged_out, merged_lse
+    if len(outputs) <= MAX_MERGE_WAVES:
+        launch_merge_attention_lse_chunk(
+            outputs,
+            lses,
+            merged_out,
+            merged_lse,
+            sinks=sinks_expanded,
+            num_warps=num_warps,
+        )
+        return merged_out, merged_lse
+    remaining_out = list(outputs)
+    remaining_lse = list(lses)
+    while len(remaining_out) > MAX_MERGE_WAVES:
+        acc_out = torch.empty(ref_shape, device=ref_device, dtype=torch.float32)
+        acc_lse = torch.empty(ref_lse_shape, device=ref_device, dtype=torch.float32)
+        launch_merge_attention_lse_chunk(
+            remaining_out[:7],
+            remaining_lse[:7],
+            acc_out,
+            acc_lse,
+            num_warps=num_warps,
+        )
+        remaining_out = [acc_out, *remaining_out[7:]]
+        remaining_lse = [acc_lse, *remaining_lse[7:]]
+    launch_merge_attention_lse_chunk(
+        remaining_out,
+        remaining_lse,
+        merged_out,
+        merged_lse,
+        sinks=sinks_expanded,
+        num_warps=num_warps,
+    )
+    return merged_out, merged_lse
+
+
+def compile_merge_attention_lse(  # noqa: PLR0912 - static signature specializations
+    target: object,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    head_dim: int = 128,
+    num_waves: int = 2,
+    is_contiguous: bool = True,
+    has_sink: bool = False,
+    num_warps: int = REDUCE_NUM_WARPS,
+    compile_fn: Callable[[object, object, dict[str, object]], object] | None = None,
+) -> object:
+    """Offline-compile the unified 1..8-wave LSE merge kernel for ``target``."""
+    if not 1 <= num_waves <= MAX_MERGE_WAVES:
+        raise ValueError(f"num_waves must be in 1..{MAX_MERGE_WAVES}, got {num_waves}")
+    if head_dim < 1:
+        raise ValueError(f"head_dim must be positive, got {head_dim}")
+    triton_dtype = (
+        "bf16" if dtype is torch.bfloat16 else ("fp16" if dtype is torch.float16 else "fp32")
+    )
+    compiler = triton.compile if compile_fn is None else compile_fn
+    block_d = min(256, max(16, triton.next_power_of_2(head_dim)))
+    exact_d = head_dim == block_d
+    constants: dict[str, object] = {
+        "block_d": block_d,
+        "exact_d": exact_d,
+        "num_waves": num_waves,
+        "is_contiguous": is_contiguous,
+        "has_sink": has_sink,
+    }
+    overrides: dict[str, str] = {
+        "out_dst_ptr": f"*{triton_dtype}",
+        "lse_dst_ptr": "*fp32",
+        "dim1": "i64",
+        "dim2": "i64",
+        "dim3": "i64",
+        "head_dim": "i64",
+    }
+    for wave_idx in range(MAX_MERGE_WAVES):
+        if wave_idx < num_waves:
+            overrides[f"out_{wave_idx}_ptr"] = f"*{triton_dtype}"
+            overrides[f"lse_{wave_idx}_ptr"] = "*fp32"
+        else:
+            constants[f"out_{wave_idx}_ptr"] = None
+            constants[f"lse_{wave_idx}_ptr"] = None
+            overrides[f"out_{wave_idx}_ptr"] = "constexpr"
+            overrides[f"lse_{wave_idx}_ptr"] = "constexpr"
+    if has_sink:
+        overrides["sinks_ptr"] = "*fp32"
+    else:
+        constants["sinks_ptr"] = None
+        overrides["sinks_ptr"] = "constexpr"
+    if is_contiguous:
+        for field in (*MERGE_STRIDE_FIELDS, "ss0", "ss1", "ss2", "ss3"):
+            constants[field] = None
+            overrides[field] = "constexpr"
+    else:
+        for wave_idx in range(MAX_MERGE_WAVES):
+            wave_fields = MERGE_STRIDE_FIELDS[wave_idx * 9 : (wave_idx + 1) * 9]
+            if wave_idx < num_waves:
+                for field in wave_fields:
+                    overrides[field] = "i64"
+            else:
+                for field in wave_fields:
+                    constants[field] = None
+                    overrides[field] = "constexpr"
+        for field in ("ss0", "ss1", "ss2", "ss3"):
+            if has_sink:
+                overrides[field] = "i64"
+            else:
+                constants[field] = None
+                overrides[field] = "constexpr"
+    merge_source = build_kernel_source(
+        merge_two_attention_waves_kernel,
+        constants=constants,
+        overrides=overrides,
+    )
+    return compiler(merge_source, target, {"num_warps": num_warps})
+
+
+__all__ = [
+    "build_kernel_source",
+    "compile_merge_attention_lse",
+    "compile_pointer_attrs",
+    "launch_merge_attention_lse_chunk",
+    "launch_quantize_key_k1024",
+    "launch_quantize_value_k1024",
+    "launch_triton_lse_merge",
+    "prepare_chunk_centered_key",
+    "prepare_chunk_centered_value",
+    "validate_compile_args",
+]

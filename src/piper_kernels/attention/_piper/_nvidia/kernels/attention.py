@@ -1,4 +1,4 @@
-"""Gluon kernel and NVIDIA host driver for dense Piper Attention.
+"""Pure NVIDIA SM8x/SM12x ``cp.async`` Gluon kernel for dense Piper Attention.
 
 Q, K, and V tiles reach shared memory through Ampere-style ``cp.async`` copies
 tracked by commit groups across all supported NVIDIA targets (SM8x and SM12x).
@@ -16,7 +16,7 @@ in the prologue, bit for bit as the Sage per-thread Q kernel does.
 """
 
 # Gluon exposes low-level signatures that are not fully modeled by type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
+# ruff: noqa: PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportIndexIssue=false, reportAttributeAccessIssue=false
 # Masks exist only in the masked constexpr branch that also reads them.
@@ -26,15 +26,10 @@ from __future__ import annotations
 
 import math
 
-import torch
-import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 
-from piper_kernels._triton.mixed_int8 import install_uint8_int8_dot_hook
-from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.piper._nvidia.fragments import (
     packed_float32_to_uint8,
     rescale_packed,
@@ -47,33 +42,18 @@ from piper_kernels.attention._kernels.piper.gluon import (
     fold_attention_sink_log2,
     max_propagate_nan,
 )
-from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as qk_quantization
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     SIGNED_HADAMARD_MASK,
 )
 
-from .. import _quantization
-from .._quantization import _TILES_PER_CHUNK
-from .._validation import (
-    PreparedAttention,
-    PreparedContext,
-    PreparedQuery,
-    WindowMode,
-    normalize_window_bounds,
-    resolve_attention_outputs,
-    validate_attention_launch,
-    validate_query_offset,
-)
-from . import policy as _policy
-from .policy import PiperAttentionExecutionPlan
+from ...kernels import BLOCK_N, TILES_PER_CHUNK
 
-_BLOCK_N = 64
 _NUM_WARPS = 4
 # ``cp.async`` moves at most 16 bytes per thread and instruction.
 _COPY_BYTES = 16
 
-_GL_BLOCK = gl.constexpr(_BLOCK_N)
-_GL_TILES_PER_CHUNK = gl.constexpr(_TILES_PER_CHUNK)
+_GL_BLOCK = gl.constexpr(BLOCK_N)
+_GL_TILES_PER_CHUNK = gl.constexpr(TILES_PER_CHUNK)
 _GL_NUM_WARPS = gl.constexpr(_NUM_WARPS)
 _GL_COPY_BYTES = gl.constexpr(_COPY_BYTES)
 _GL_LN2 = gl.constexpr(math.log(2.0))
@@ -362,7 +342,7 @@ def _compute_chunk_k_bias(
         "window_right",
     ]
 )
-def _dense_piper_attention_kernel(  # noqa: C901, PLR0912 - constexpr launch variants
+def dense_piper_attention_nvidia_kernel(  # noqa: C901, PLR0912 - constexpr launch variants
     query_ptr,
     key_ptr,
     value_ptr,
@@ -823,278 +803,4 @@ def _dense_piper_attention_kernel(  # noqa: C901, PLR0912 - constexpr launch var
     )
 
 
-def default_execution_plan(
-    query: torch.Tensor,
-    is_causal: bool,
-    *,
-    window_mode: WindowMode | None = None,
-    target: AcceleratorTarget | None = None,
-) -> PiperAttentionExecutionPlan:
-    """Resolve production policy for preparation, benchmarks, and tuning."""
-    head_dim = query.shape[3]
-    resolved_target = AcceleratorTarget.from_device(query.device) if target is None else target
-    return _policy.select_execution_plan(
-        resolved_target,
-        head_dim=head_dim,
-        is_causal=is_causal,
-        window_mode=window_mode,
-    )
-
-
-def prepare_context(
-    key: torch.Tensor,
-    value: torch.Tensor,
-    *,
-    is_causal: bool,
-    execution_plan: PiperAttentionExecutionPlan,
-    window_left: int | None = None,
-    window_right: int | None = None,
-) -> PreparedContext:
-    """Prepare validated K/V once into K64-padded per-thread storage."""
-    key_length = key.shape[2]
-    eff_left, eff_right, _ = normalize_window_bounds(is_causal, window_left, window_right)
-    with device_context(key.device):
-        install_uint8_int8_dot_hook()
-        padded_key_length = int(triton.cdiv(key_length, _BLOCK_N)) * _BLOCK_N
-        key_int8, key_scale, key_center = _quantization.prepare_chunk_centered_key(
-            key,
-            grouped=False,
-            storage_key_length=padded_key_length,
-            scale_storage_length=padded_key_length,
-        )
-        value_int8, value_scale_multiplier, value_mean = _quantization.prepare_chunk_centered_value(
-            value,
-            storage_key_length=padded_key_length,
-            scale_storage_length=padded_key_length,
-        )
-    return PreparedContext(
-        key=key_int8,
-        value=value_int8,
-        key_scale=key_scale,
-        key_center=key_center,
-        value_scale_multiplier=value_scale_multiplier,
-        value_mean=value_mean,
-        key_length=key_length,
-        is_causal=is_causal,
-        execution_plan=execution_plan,
-        window_left=eff_left,
-        window_right=eff_right,
-    )
-
-
-def prepare_query(
-    query: torch.Tensor,
-    scale: float,
-    *,
-    execution_plan: PiperAttentionExecutionPlan,
-    global_row_offset: int = 0,
-) -> PreparedQuery:
-    """Prepare Q using its K/V plan and a tile-aligned global origin."""
-    batch, heads, query_length, head_dim = query.shape
-    validate_query_offset(
-        global_row_offset, block_rows=execution_plan.block_m, name="global_row_offset"
-    )
-    if execution_plan.fuse_query_quantization:
-        return PreparedQuery(
-            data=query,
-            scale=None,
-            shape=(batch, heads, query_length, head_dim),
-            dtype=query.dtype,
-            global_row_offset=global_row_offset,
-            softmax_scale=scale,
-        )
-    storage_query_length = int(triton.cdiv(query_length, execution_plan.block_m)) * (
-        execution_plan.block_m
-    )
-    with device_context(query.device):
-        query_int8, query_scale = qk_quantization.prepare_query(
-            query,
-            scale,
-            grouped=False,
-            storage_query_length=storage_query_length,
-        )
-    return PreparedQuery(
-        data=query_int8,
-        scale=query_scale,
-        shape=(batch, heads, query_length, head_dim),
-        dtype=query.dtype,
-        global_row_offset=global_row_offset,
-    )
-
-
-def prepare_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    scale: float,
-    is_causal: bool,
-    *,
-    execution_plan: PiperAttentionExecutionPlan,
-    window_left: int | None = None,
-    window_right: int | None = None,
-) -> PreparedAttention:
-    """Prepare all operands and allocate output before timed or captured launches."""
-    context = prepare_context(
-        key,
-        value,
-        is_causal=is_causal,
-        execution_plan=execution_plan,
-        window_left=window_left,
-        window_right=window_right,
-    )
-    prepared_query = prepare_query(query, scale, execution_plan=execution_plan)
-    output = torch.empty(query.shape, device=query.device, dtype=query.dtype)
-    return PreparedAttention(context=context, query=prepared_query, output=output)
-
-
-def launch_attention_into(
-    context: PreparedContext,
-    query: PreparedQuery,
-    output: torch.Tensor,
-    *,
-    query_start: int = 0,
-    query_rows: int | None = None,
-    lse: torch.Tensor | None = None,
-    sinks: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Launch a local Q window into caller-owned BHSD output storage."""
-    plan = context.execution_plan
-    assert plan is not None
-    rows = validate_attention_launch(
-        context,
-        query,
-        output,
-        block_rows=plan.block_m,
-        query_start=query_start,
-        query_rows=query_rows,
-        lse=lse,
-        sinks=sinks,
-    )
-    batch, heads, query_length, head_dim = query.shape
-    block_q = plan.block_m
-    quantize_query = plan.fuse_query_quantization
-    global_query_start = query.global_row_offset + query_start
-    query_storage = (
-        triton.cdiv(query_length, block_q) * block_q if quantize_query else query.data.shape[2]
-    )
-    full_query = query_start == 0 and global_query_start == 0 and rows == query_length
-    aligned_output = (
-        (output.shape[0] == 1 or output.stride(0) % 8 == 0)
-        and (output.shape[1] == 1 or output.stride(1) % 8 == 0)
-        and output.stride(2) % 8 == 0
-    )
-    eff_left, eff_right, window_mode = normalize_window_bounds(
-        context.is_causal, context.window_left, context.window_right
-    )
-    compile_options = {} if plan.max_registers is None else {"maxnreg": plan.max_registers}
-    with device_context(output.device):
-        install_uint8_int8_dot_hook()
-        _dense_piper_attention_kernel[(triton.cdiv(rows, block_q), heads, batch)](
-            query.data,
-            context.key,
-            context.value,
-            query.scale,
-            context.key_scale,
-            context.key_center,
-            context.value_scale_multiplier,
-            context.value_mean,
-            output,
-            query.softmax_scale,
-            rows,
-            query_length,
-            context.key_length,
-            query_storage,
-            context.key.shape[2],
-            heads,
-            context.value_mean.shape[2],
-            query_start,
-            global_query_start,
-            query.data.stride(0),
-            query.data.stride(1),
-            query.data.stride(2),
-            output.stride(0),
-            output.stride(1),
-            output.stride(2),
-            heads // context.key.shape[1],
-            head_dim,
-            window_mode,
-            block_q,
-            quantize_query,
-            full_query,
-            aligned_output,
-            lse_ptr=lse,
-            stride_lb=0 if lse is None else lse.stride(0),
-            stride_lh=0 if lse is None else lse.stride(1),
-            stride_lm=1 if lse is None else lse.stride(2),
-            window_left=-1 if eff_left is None else eff_left,
-            window_right=-1 if eff_right is None else eff_right,
-            store_lse=lse is not None,
-            sinks_ptr=sinks,
-            stride_s=0 if sinks is None else sinks.stride(0),
-            has_sink=sinks is not None,
-            num_warps=_NUM_WARPS,
-            num_stages=1,
-            **compile_options,
-        )
-    return output
-
-
-def launch_attention(prepared: PreparedAttention) -> torch.Tensor:
-    """Reuse the prepared output without allocating or preparing operands."""
-    return launch_attention_into(prepared.context, prepared.query, prepared.output)
-
-
-def run_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    scale: float,
-    is_causal: bool,
-    *,
-    window_left: int | None = None,
-    window_right: int | None = None,
-    sinks: torch.Tensor | None = None,
-    return_lse: bool = False,
-    execution_plan: PiperAttentionExecutionPlan | None = None,
-    output: torch.Tensor | None = None,
-    lse: torch.Tensor | None = None,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Run NVIDIA Piper Attention preparation and its Gluon recurrence."""
-    if query.shape[0] == 0:
-        empty_out, empty_lse = resolve_attention_outputs(
-            query, return_lse=return_lse, output=output, lse=lse
-        )
-        if not return_lse:
-            return empty_out
-        assert empty_lse is not None
-        return empty_out, empty_lse
-
-    eff_left, eff_right, window_mode = normalize_window_bounds(is_causal, window_left, window_right)
-    plan = (
-        execution_plan
-        if execution_plan is not None
-        else default_execution_plan(query, is_causal, window_mode=window_mode)
-    )
-    context = prepare_context(
-        key,
-        value,
-        is_causal=is_causal,
-        execution_plan=plan,
-        window_left=eff_left,
-        window_right=eff_right,
-    )
-    prepared_query = prepare_query(query, scale, execution_plan=plan)
-    target_out, target_lse = resolve_attention_outputs(
-        query, return_lse=return_lse, output=output, lse=lse
-    )
-    result = launch_attention_into(
-        context,
-        prepared_query,
-        target_out,
-        lse=target_lse,
-        sinks=sinks,
-    )
-    if return_lse:
-        assert target_lse is not None
-        return result, target_lse
-    return result
+__all__ = ["dense_piper_attention_nvidia_kernel"]

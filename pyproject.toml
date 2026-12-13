@@ -100,9 +100,6 @@ max-complexity = 20
 "src/piper_kernels/**/kernels.py" = ["ANN", "PLR0913", "PLR0917"]
 "src/piper_kernels/**/triton.py" = ["ANN", "PLR0913", "PLR0917"]
 "src/piper_kernels/**/*_triton.py" = ["ANN", "PLR0913", "PLR0917"]
-"src/piper_kernels/attention/_piper/_quantization.py" = [
-    "ANN", "PLR0913", "PLR0917",
-]
 "tests/**/*.py" = ["ANN", "ARG", "C901", "PLR2004", "S101", "TID251"]
 
 [tool.ruff.lint.pylint]

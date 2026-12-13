@@ -1,4 +1,4 @@
-"""RDNA4 dense Piper: per-token V scaling, K1024+V1024 centering, and Q64/K64 recurrence.
+"""Pure AMD RDNA4 Gluon kernel for dense Piper Attention (Q64/K64 recurrence).
 
 Architecture and codegen behavior:
 - Uses four wave32 warps and Q64/K64 tiles with Q32/K64 scale groups, paired with
@@ -14,31 +14,22 @@ Architecture and codegen behavior:
   maximum and each token's V scale via fused-FMA round-to-nearest-even byte packing;
   the epilogue multiplies by the per-row reciprocal of ``max(denominator, 1e-30) * 255.0``.
   Interior tiles omit elementwise masks; key tails and causal diagonals retain them
-  (peeled after the interior loop on D128 aligned dense paths to keep 8 waves/SIMD).
-- Launches in WGP mode (``-cumode``) with ``amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS``
-  so workgroup fences synchronize without invalidating shared L0/L1 caches across
-  CUs. On affected Triton 3.9 builds, ``amd_compiler_workarounds`` also enables
-  scalar ``v_fma_f32`` score FMAs (avoiding LLVM SLP vectorization register bloat)
-  and unpinned warp-pipeline loads (preserving K/V load hoisting and pairing).
+  (peeled after the interior loop when ``peel_boundary=True`` to keep 8 waves/SIMD).
 - ``gfx1201`` has hardware coverage on RX 9070 XT; ``gfx1200`` has offline
   compilation coverage only.
 """
 
 # Gluon device types and layouts are not Python runtime values.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportAttributeAccessIssue=false
 
+from __future__ import annotations
+
 import math
 
-import torch
-import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton import amd_compiler_workarounds
-from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.piper._amd import quantization as amd_quantization
 from piper_kernels.attention._kernels.piper._amd.fragments import (
     MMA_LAYOUT,
     concat_columns,
@@ -58,31 +49,12 @@ from piper_kernels.attention._kernels.piper.gluon import (
     max_propagate_nan,
 )
 
-from .. import _quantization
-from .._validation import (
-    PreparedAttention,
-    PreparedContext,
-    PreparedQuery,
-    normalize_window_bounds,
-    resolve_attention_outputs,
-    validate_attention_launch,
-    validate_query_offset,
-)
+from ...kernels import TILES_PER_CHUNK
 
-# Launch attributes shared by every dense RDNA4 kernel compile.
-_LLVM_FN_ATTRS = (
-    ("target-features", "-cumode"),
-    *amd_compiler_workarounds.UNPINNED_WARP_PIPELINE_ATTRS,
-    *amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS,
-)
-_GL_TILES_PER_CHUNK = amd_quantization.GL_TILES_PER_CHUNK
+_GL_TILES_PER_CHUNK = gl.constexpr(TILES_PER_CHUNK)
 _GL_LN2 = gl.constexpr(math.log(2.0))
 _GL_LOG2_SCALE_EPSILON = gl.constexpr(math.log2(1e-7))
 _GL_INV_255 = gl.constexpr(1.0 / 255.0)
-# Retained for compiler/provider diagnostics.
-_prepare_query_kernel = amd_quantization._prepare_query_kernel
-_prepare_key_kernel = amd_quantization._prepare_key_k1024_kernel
-_prepare_value_kernel = amd_quantization._prepare_value_k1024_kernel
 
 
 @gluon.jit
@@ -352,7 +324,7 @@ def _finalize_safe_output(numerator, denominator, running_max, running_bias):
         "window_right",
     ]
 )
-def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
+def dense_piper_attention_amd_kernel(  # noqa: PLR0912, PLR0915
     query_ptr,
     key_ptr,
     value_ptr,
@@ -388,11 +360,12 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
     sinks_ptr=None,
     stride_s=0,
     has_sink: gl.constexpr = False,
+    peel_boundary: gl.constexpr = False,
 ):
+    """Fused UINT8-P/INT8-V RDNA4 online attention with K1024+V1024 centering."""
     is_causal_mode: gl.constexpr = window_mode == "causal"
     is_windowed_mode: gl.constexpr = window_mode == "windowed"
     safe_softmax: gl.constexpr = store_lse or is_windowed_mode
-    peel_boundary: gl.constexpr = (head_dim == 128) and (not is_windowed_mode)
     head = gl.program_id(1).to(gl.int64)
     batch = gl.program_id(2).to(gl.int64)
     batch_head = batch * heads + head
@@ -680,231 +653,4 @@ def _dense_piper_kernel(  # noqa: PLR0912, PLR0915
     )
 
 
-def prepare_value(
-    value: torch.Tensor,
-    *,
-    storage_length: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Center V per 1024-token chunk, quantize per token, and pack RDNA4 WMMA tiles."""
-    return _quantization.prepare_chunk_centered_value(
-        value,
-        storage_key_length=storage_length,
-        scale_storage_length=storage_length,
-        pack_wmma=True,
-    )
-
-
-def prepare_context(
-    key: torch.Tensor,
-    value: torch.Tensor,
-    *,
-    is_causal: bool,
-    window_left: int | None = None,
-    window_right: int | None = None,
-) -> PreparedContext:
-    """Prepare validated K/V once, independently of Q and output storage."""
-    eff_left, eff_right, _ = normalize_window_bounds(is_causal, window_left, window_right)
-    key_storage = triton.cdiv(key.shape[2], 64) * 64
-    with device_context(key.device):
-        key_int8, key_scale, key_center = _quantization.prepare_chunk_centered_key(
-            key,
-            grouped=True,
-            storage_key_length=key_storage,
-            use_amd_gluon=True,
-        )
-        packed_value, multiplier, value_mean = prepare_value(
-            value,
-            storage_length=key_storage,
-        )
-    return PreparedContext(
-        key=key_int8,
-        value=packed_value,
-        key_scale=key_scale,
-        key_center=key_center,
-        value_scale_multiplier=multiplier,
-        value_mean=value_mean,
-        key_length=key.shape[2],
-        is_causal=is_causal,
-        window_left=eff_left,
-        window_right=eff_right,
-    )
-
-
-def prepare_query(
-    query: torch.Tensor,
-    scale: float,
-    *,
-    global_row_offset: int = 0,
-) -> PreparedQuery:
-    """Prepare Q storage at an aligned global origin for full or ranged launches."""
-    validate_query_offset(global_row_offset, block_rows=64, name="global_row_offset")
-    batch, heads, query_length, head_dim = query.shape
-    query_storage = triton.cdiv(query_length, 64) * 64
-    query_int8, query_scale = amd_quantization.prepare_query(
-        query,
-        scale,
-        storage_sequence_length=query_storage,
-    )
-    return PreparedQuery(
-        data=query_int8,
-        scale=query_scale,
-        shape=(batch, heads, query_length, head_dim),
-        dtype=query.dtype,
-        global_row_offset=global_row_offset,
-    )
-
-
-def prepare_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    scale: float,
-    is_causal: bool,
-    *,
-    window_left: int | None = None,
-    window_right: int | None = None,
-) -> PreparedAttention:
-    """Prepare operands and allocate the reusable output before timed launches."""
-    context = prepare_context(
-        key,
-        value,
-        is_causal=is_causal,
-        window_left=window_left,
-        window_right=window_right,
-    )
-    prepared_query = prepare_query(query, scale)
-    output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
-    return PreparedAttention(context=context, query=prepared_query, output=output)
-
-
-def _launch_window_into(
-    context: PreparedContext,
-    query: PreparedQuery,
-    output: torch.Tensor,
-    *,
-    query_start: int,
-    rows: int,
-    lse: torch.Tensor | None = None,
-    sinks: torch.Tensor | None = None,
-) -> torch.Tensor:
-    batch, heads, _, head_dim = query.shape
-    query_storage = query.data.shape[2]
-    key_storage = context.key.shape[2]
-    key_chunks = context.key_center.shape[2]
-    eff_left, eff_right, window_mode = normalize_window_bounds(
-        context.is_causal, context.window_left, context.window_right
-    )
-    with device_context(query.data.device):
-        _dense_piper_kernel[(triton.cdiv(rows, 64), heads, batch)](
-            query.data,
-            context.key,
-            context.value,
-            query.scale,
-            context.key_scale,
-            context.key_center,
-            context.value_scale_multiplier,
-            context.value_mean,
-            output,
-            query_start,
-            rows,
-            query.global_row_offset + query_start,
-            context.key_length,
-            query_storage,
-            key_storage,
-            heads,
-            key_chunks,
-            output.stride(0),
-            output.stride(1),
-            output.stride(2),
-            heads // context.key.shape[1],
-            head_dim,
-            window_mode,
-            query_storage * (head_dim // 8) > (1 << 31),
-            key_storage * head_dim > (1 << 32),
-            lse_ptr=lse,
-            stride_lb=0 if lse is None else lse.stride(0),
-            stride_lh=0 if lse is None else lse.stride(1),
-            stride_lm=1 if lse is None else lse.stride(2),
-            store_lse=lse is not None,
-            window_left=-1 if eff_left is None else eff_left,
-            window_right=-1 if eff_right is None else eff_right,
-            sinks_ptr=sinks,
-            stride_s=0 if sinks is None else sinks.stride(0),
-            has_sink=sinks is not None,
-            num_warps=4,
-            num_stages=1,
-            llvm_fn_attrs=_LLVM_FN_ATTRS,
-        )
-    return output
-
-
-def launch_attention_into(
-    context: PreparedContext,
-    query: PreparedQuery,
-    output: torch.Tensor,
-    *,
-    query_start: int = 0,
-    query_rows: int | None = None,
-    lse: torch.Tensor | None = None,
-    sinks: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Fill a caller-owned output for an aligned window of prepared Q."""
-    rows = validate_attention_launch(
-        context,
-        query,
-        output,
-        block_rows=64,
-        query_start=query_start,
-        query_rows=query_rows,
-        lse=lse,
-        sinks=sinks,
-    )
-    if query.shape[0] == 0:
-        return output
-    return _launch_window_into(
-        context,
-        query,
-        output,
-        query_start=query_start,
-        rows=rows,
-        lse=lse,
-        sinks=sinks,
-    )
-
-
-def launch_attention(prepared: PreparedAttention) -> torch.Tensor:
-    """Reuse the prepared output without allocating or preparing operands."""
-    return launch_attention_into(prepared.context, prepared.query, prepared.output)
-
-
-def run_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    scale: float,
-    is_causal: bool,
-    *,
-    window_left: int | None = None,
-    window_right: int | None = None,
-    sinks: torch.Tensor | None = None,
-    return_lse: bool = False,
-    output: torch.Tensor | None = None,
-    lse: torch.Tensor | None = None,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    target_out, target_lse = resolve_attention_outputs(
-        query, return_lse=return_lse, output=output, lse=lse
-    )
-    if query.shape[0] > 0:
-        context = prepare_context(
-            key,
-            value,
-            is_causal=is_causal,
-            window_left=window_left,
-            window_right=window_right,
-        )
-        prepared_query = prepare_query(query, scale)
-        launch_attention_into(context, prepared_query, target_out, lse=target_lse, sinks=sinks)
-    if return_lse:
-        assert target_lse is not None
-        return target_out, target_lse
-    return target_out
+__all__ = ["dense_piper_attention_amd_kernel"]

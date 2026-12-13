@@ -28,7 +28,7 @@ from piper_kernels.attention._convrot_int8_piper import triton as projection
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     triton as sage_qk_quantization,
 )
-from piper_kernels.attention._piper._quantized_dispatch import select_qk_quantization
+from piper_kernels.attention._piper.dispatch import select_qk_quantization
 
 _NATIVE = pytest.mark.skipif(
     not convrot_int8_dense_projection_available(), reason="requires exact SM120, SM89, or RDNA4"

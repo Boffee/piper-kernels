@@ -6,8 +6,8 @@ from _accelerators import mock_cuda_target, uint8_int8_mma_available
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels.attention import piper_attention
-from piper_kernels.attention._piper import _quantization as piper_quantization
-from piper_kernels.attention._piper._nvidia import gluon_async_copy as piper_attention_backend
+from piper_kernels.attention._piper import dispatch as piper_dispatch
+from piper_kernels.attention._piper._nvidia import launch as piper_nvidia_launch
 
 
 def _inputs(device: str = "cpu") -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -44,24 +44,24 @@ def test_native_mixed_int8_hook_uses_query_device_before_preprocessing(
     mock_cuda_target(monkeypatch, (8, 0))
     monkeypatch.setattr(torch.cuda, "device", DeviceGuard)
     monkeypatch.setattr(
-        piper_attention_backend,
+        piper_nvidia_launch,
         "install_uint8_int8_dot_hook",
         record_hook,
     )
     monkeypatch.setattr(
-        piper_quantization,
+        piper_nvidia_launch,
         "prepare_chunk_centered_key",
         stop_at_preprocessing,
     )
     with FakeTensorMode():
         query, key, value = _inputs("cuda:0")
-    plan = piper_attention_backend.default_execution_plan(
+    plan = piper_dispatch.default_execution_plan(
         query,
         True,
     )
 
     with pytest.raises(PreprocessingReachedError):
-        piper_attention_backend.prepare_attention(
+        piper_nvidia_launch.prepare_attention(
             query,
             key,
             value,

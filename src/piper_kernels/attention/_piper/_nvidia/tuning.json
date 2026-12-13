@@ -1,0 +1,135 @@
+{
+  "sm80": {
+    "provenance": {
+      "status": "migrated-from-policy",
+      "notes": "Ampere SM80 dense Piper cp.async Gluon schedule (D64 fused Q with Q128/Q64, D128 maxnreg=232 for 2 CTAs/SM)."
+    },
+    "attention": {
+      "supports_quantized_query": false,
+      "output_ctas_per_sm": 0,
+      "rules": [
+        {
+          "head_dim": 64,
+          "window_mode": "causal",
+          "quantized_query": true,
+          "cfg": {
+            "block_m": 64,
+            "max_registers": null,
+            "fuse_query_quantization": false
+          }
+        },
+        {
+          "head_dim": 64,
+          "quantized_query": true,
+          "cfg": {
+            "block_m": 128,
+            "max_registers": null,
+            "fuse_query_quantization": false
+          }
+        },
+        {
+          "head_dim": 64,
+          "quantized_query": false,
+          "cfg": {
+            "block_m": 128,
+            "max_registers": null,
+            "fuse_query_quantization": true
+          }
+        },
+        {
+          "head_dim": 128,
+          "cfg": {
+            "block_m": 64,
+            "max_registers": 232,
+            "fuse_query_quantization": false
+          }
+        }
+      ]
+    }
+  },
+  "sm86": {
+    "inherits": "sm80",
+    "provenance": {
+      "status": "inherited",
+      "source": "sm80",
+      "notes": "Ampere SM86 inherits SM80 dense Piper schedule."
+    }
+  },
+  "sm89": {
+    "inherits": "sm80",
+    "provenance": {
+      "status": "migrated-from-policy",
+      "source": "sm80",
+      "notes": "Ada SM89 inherits SM80 dense Piper schedule and enables native quantized-query dense Piper."
+    },
+    "attention": {
+      "supports_quantized_query": true
+    }
+  },
+  "sm120": {
+    "provenance": {
+      "status": "migrated-from-policy",
+      "notes": "Blackwell SM120 dense Piper cp.async Gluon schedule (uncapped registers, D64 windowed Q64, 2 output CTAs/SM for noncausal)."
+    },
+    "attention": {
+      "supports_quantized_query": true,
+      "output_ctas_per_sm": 2,
+      "rules": [
+        {
+          "head_dim": 64,
+          "window_mode": "windowed",
+          "quantized_query": false,
+          "cfg": {
+            "block_m": 64,
+            "max_registers": null,
+            "fuse_query_quantization": true
+          }
+        },
+        {
+          "head_dim": 64,
+          "window_mode": "windowed",
+          "quantized_query": true,
+          "cfg": {
+            "block_m": 64,
+            "max_registers": null,
+            "fuse_query_quantization": false
+          }
+        },
+        {
+          "head_dim": 64,
+          "quantized_query": false,
+          "cfg": {
+            "block_m": 128,
+            "max_registers": null,
+            "fuse_query_quantization": true
+          }
+        },
+        {
+          "head_dim": 64,
+          "quantized_query": true,
+          "cfg": {
+            "block_m": 128,
+            "max_registers": null,
+            "fuse_query_quantization": false
+          }
+        },
+        {
+          "head_dim": 128,
+          "cfg": {
+            "block_m": 64,
+            "max_registers": null,
+            "fuse_query_quantization": false
+          }
+        }
+      ]
+    }
+  },
+  "sm121": {
+    "inherits": "sm120",
+    "provenance": {
+      "status": "inherited",
+      "source": "sm120",
+      "notes": "Blackwell SM121 inherits SM120 dense Piper schedule."
+    }
+  }
+}

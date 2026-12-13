@@ -25,8 +25,7 @@ from piper_kernels.attention._convrot_int8_sparse_piper import _backend as spars
 from piper_kernels.attention._convrot_int8_sparse_piper import key as sparse_key
 from piper_kernels.attention._convrot_int8_sparse_piper import output as sparse_output
 from piper_kernels.attention._convrot_int8_sparse_piper import value as sparse_value
-from piper_kernels.attention._piper import _backend as dense_attn_backend
-from piper_kernels.attention._piper import _quantized_dispatch as dense_quantized_dispatch
+from piper_kernels.attention._piper import dispatch as dense_attn_dispatch
 from piper_kernels.attention._sparse_piper import _backend as sparse_attn_backend
 from piper_kernels.attention._sparse_piper._contracts import slice_force_blocks_for_heads
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_linear_backend
@@ -196,7 +195,7 @@ def _can_use_dense_fast_path(input: torch.Tensor, plan: _AttentionPlan) -> bool:
     return (
         dense_proj_backend.select_projection_backend(input, head_dim=plan.head_dim, target=target)
         is not None
-        and dense_attn_backend.select_backend(target) is not None
+        and dense_attn_dispatch.supports_target(target)
         and int8_linear_backend.select_linear_backend(input, target=target) is not None
     )
 
@@ -332,7 +331,7 @@ def try_run_dense(
     assert t.k_cos is not None
     assert t.k_sin is not None
 
-    qk_quant = dense_quantized_dispatch.select_qk_quantization(
+    qk_quant = dense_attn_dispatch.select_qk_quantization(
         AcceleratorTarget.from_device(ref_tensor.device)
     )
     prep_cache: list[_Int8SourceCacheEntry] = []
