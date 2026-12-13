@@ -175,10 +175,10 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/attention/convrot_int8_piper/test_query.py": 4,
     "tests/attention/convrot_int8_piper/test_residual_add.py": 1,
     "tests/attention/convrot_int8_sparse_piper/_reference.py": 2,
-    "tests/attention/convrot_int8_sparse_piper/test_amd.py": 12,
-    "tests/attention/convrot_int8_sparse_piper/test_attention.py": 5,
-    "tests/attention/convrot_int8_sparse_piper/test_backend.py": 10,
-    "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 9,
+    "tests/attention/convrot_int8_sparse_piper/test_amd.py": 9,
+    "tests/attention/convrot_int8_sparse_piper/test_attention.py": 4,
+    "tests/attention/convrot_int8_sparse_piper/test_backend.py": 7,
+    "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 7,
     "tests/attention/convrot_int8_sparse_piper/test_key.py": 2,
     "tests/attention/convrot_int8_sparse_piper/test_output.py": 1,
     "tests/attention/convrot_int8_sparse_piper/test_query.py": 2,
@@ -300,9 +300,7 @@ _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
 
 # Path-based vendor-wall per-file ceilings (delete entries as features seal _nvidia/_amd).
 _SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {}
-_VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {
-    "src/piper_kernels/attention/_projected/convrot/int8_sparse_piper/_backend.py": 2,
-}
+_VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {}
 
 _SHARED_ARCH_PREDICATE_ATTRS = frozenset(
     {

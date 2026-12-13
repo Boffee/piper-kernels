@@ -1,0 +1,284 @@
+{
+  "sm80": {
+    "provenance": {"source": "manual"},
+    "query": {
+      "rules": [
+        {
+          "d": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon_async_copy",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true
+          }
+        },
+        {
+          "d": 128,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 8,
+            "round_rsqrt_to_nearest": true
+          }
+        },
+        {
+          "d": 64,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 8,
+            "round_rsqrt_to_nearest": true
+          }
+        }
+      ]
+    },
+    "key": {
+      "rules": [
+        {
+          "d": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon_async_copy",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true
+          }
+        },
+        {
+          "d": 128,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 8,
+            "round_rsqrt_to_nearest": true
+          }
+        },
+        {
+          "d": 64,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 8,
+            "round_rsqrt_to_nearest": true
+          }
+        }
+      ]
+    },
+    "value": {
+      "rules": [
+        {
+          "d": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon_async_copy",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true
+          }
+        },
+        {
+          "d": 128,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 8,
+            "round_rsqrt_to_nearest": true
+          }
+        },
+        {
+          "d": 64,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 8,
+            "round_rsqrt_to_nearest": true
+          }
+        }
+      ]
+    }
+  },
+  "sm86": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  },
+  "sm89": {
+    "inherits": "sm80",
+    "provenance": {"source": "manual"}
+  },
+  "sm120": {
+    "provenance": {"source": "manual"},
+    "query": {
+      "rules": [
+        {
+          "d": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon_tma",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true
+          }
+        },
+        {
+          "d": 128,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 2,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true
+          }
+        },
+        {
+          "d": 64,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 2,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true
+          }
+        }
+      ]
+    },
+    "key": {
+      "rules": [
+        {
+          "d": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon_tma",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true
+          }
+        },
+        {
+          "d": 128,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 128,
+            "block_k": 128,
+            "heads_per_program": 2,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true
+          }
+        },
+        {
+          "d": 64,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 128,
+            "block_k": 128,
+            "heads_per_program": 2,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true
+          }
+        }
+      ]
+    },
+    "value": {
+      "rules": [
+        {
+          "d": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon_tma",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true
+          }
+        },
+        {
+          "d": 128,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 128,
+            "block_k": 128,
+            "heads_per_program": 2,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true
+          }
+        },
+        {
+          "d": 64,
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 128,
+            "block_k": 128,
+            "heads_per_program": 2,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true
+          }
+        }
+      ]
+    }
+  },
+  "sm121": {
+    "inherits": "sm120",
+    "provenance": {"source": "manual"}
+  }
+}

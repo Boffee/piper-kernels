@@ -13,7 +13,7 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
     ValueFormat,
     padded_sequence_length,
 )
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import value as value_fusion
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as value_fusion
 
 from ._helpers import projection_available
 from ._reference import composed_value_projection
@@ -109,7 +109,7 @@ def test_fused_value_projection_matches_the_fp32_composed_contract(
         else None
     )
 
-    actual_value, actual_scale, actual_mean = value_fusion._project_value_op(
+    actual_value, actual_scale, actual_mean = value_fusion.project_value_op(
         *operands.as_tuple(),
         head_dim=head_dim,
         bias=bias,
@@ -155,7 +155,7 @@ def test_fused_value_projection_emits_valid_prefix_tile_means(
 ) -> None:
     operands = _random_operands(sequence_length=sequence_length)
 
-    actual = value_fusion._project_value_op(*operands.as_tuple())
+    actual = value_fusion.project_value_op(*operands.as_tuple())
     expected = composed_value_projection(*operands.as_tuple())
 
     assert int((actual[0].to(torch.int16) - expected.value).abs().max()) <= 1
@@ -174,7 +174,7 @@ def test_fused_value_tile_means_respect_internal_block_lengths(input_features: i
     block_lengths = torch.tensor([64, 17], device="cuda", dtype=torch.int32)
 
     ensure_convrot_int8_linear_ops()
-    actual = value_fusion._project_value_op(*operands.as_tuple(), block_lengths)
+    actual = value_fusion.project_value_op(*operands.as_tuple(), block_lengths)
     projected = torch.ops.piper_kernels.convrot_int8_linear_prepared(
         *operands.as_tuple(),
         None,
@@ -198,7 +198,7 @@ def test_fused_value_projection_supports_full_blocks_batches_and_odd_heads() -> 
         input_features=256,
         heads=3,
     )
-    value, value_scale_multiplier, value_mean = value_fusion._project_value_op(*operands.as_tuple())
+    value, value_scale_multiplier, value_mean = value_fusion.project_value_op(*operands.as_tuple())
 
     assert value.shape == (2, 3, 128, 192)
     assert value_scale_multiplier.shape == (2, 3, 3, 1)
@@ -211,9 +211,7 @@ def test_fused_value_projection_supports_full_blocks_batches_and_odd_heads() -> 
 def test_fused_value_mean_stays_below_the_tile_int8_error_floor() -> None:
     operands = _random_operands(sequence_length=192, input_features=256, heads=3)
     ensure_convrot_int8_linear_ops()
-    _value, value_scale_multiplier, value_mean = value_fusion._project_value_op(
-        *operands.as_tuple()
-    )
+    _value, value_scale_multiplier, value_mean = value_fusion.project_value_op(*operands.as_tuple())
     materialized = torch.ops.piper_kernels.convrot_int8_linear_prepared(
         *operands.as_tuple(),
         None,
@@ -233,12 +231,12 @@ def test_value_projection_custom_ops_pass_opcheck(with_bias: bool) -> None:
     bias = torch.randn(256, device="cuda") if with_bias else None
 
     value_result = torch.library.opcheck(
-        value_fusion._project_value_op,
+        value_fusion.project_value_op,
         operands.as_tuple(),
         kwargs={"bias": bias},
     )
     masked_value_result = torch.library.opcheck(
-        value_fusion._project_value_op,
+        value_fusion.project_value_op,
         (*operands.as_tuple(), torch.tensor([64], device="cuda", dtype=torch.int32)),
         kwargs={"bias": bias},
     )
@@ -253,7 +251,7 @@ def test_value_projection_runs_under_fullgraph_compile() -> None:
     operands = _random_operands()
 
     def prepare(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return value_fusion._project_value_op(*args)
+        return value_fusion.project_value_op(*args)
 
     expected = prepare(*operands.as_tuple())
     compiled = torch.compile(prepare, backend="eager", fullgraph=True)
@@ -270,7 +268,7 @@ def test_value_projection_fake_kernels_propagate_shapes(value_format, head_dim) 
     weight_qdata = torch.empty((3 * head_dim, 272), device="meta", dtype=torch.int8)
     weight_scale = torch.empty((3 * head_dim, 1), device="meta", dtype=torch.float32)
 
-    value, value_scale_multiplier, value_mean = value_fusion._project_value_op(
+    value, value_scale_multiplier, value_mean = value_fusion.project_value_op(
         input_qdata,
         input_scale,
         weight_qdata,
@@ -301,7 +299,7 @@ def test_fused_value_projection_bounds_large_constant_tile_scale(
     weight_scale = torch.ones((2 * 128, 1), device="cuda", dtype=torch.float32)
     bias = torch.full((2 * 128,), constant_value, device="cuda", dtype=torch.bfloat16)
 
-    value, value_scale_multiplier, value_mean = value_fusion._project_value_op(
+    value, value_scale_multiplier, value_mean = value_fusion.project_value_op(
         input_qdata,
         input_scale,
         weight_qdata,

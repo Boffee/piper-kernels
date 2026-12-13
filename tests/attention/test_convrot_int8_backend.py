@@ -8,7 +8,7 @@ import torch
 from _accelerators import forbid_device_probes
 from _oracles import apply_activation
 
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import output as sparse_output
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import dispatch as fusion
 from piper_kernels.ops._ffn.ops import convrot_int8_ffn_op
 from piper_kernels.ops._linear.convrot.int8 import (
     dispatch,
@@ -229,7 +229,7 @@ def test_sparse_output_uses_operations_and_preserves_output_views(operations, dt
     sequence = 65
     value = torch.linspace(-1, 1, 2 * sequence * 128).reshape(2, sequence, 128).to(dtype)
     weight, scale, bias = _weight(7, 128)
-    width = sparse_output.projection_output.validate_output_projection(
+    width = fusion.projection_output.validate_output_projection(
         weight,
         scale,
         bias,
@@ -239,7 +239,7 @@ def test_sparse_output_uses_operations_and_preserves_output_views(operations, dt
         output_dtype=dtype,
         name="fused sparse Piper output",
     )
-    project, prepared = sparse_output.projection_output.prepare_chunk_projector(
+    project, prepared = fusion.projection_output.prepare_chunk_projector(
         sequence,
         64,
         weight,
@@ -271,7 +271,7 @@ def test_sparse_gate_uses_selected_projection_operation(operations):
     value = torch.linspace(-1, 1, 2 * 5 * 16).reshape(2, 5, 16).to(torch.bfloat16)
     qdata, scale = reference.prepare_input(value, 16)
     weight, weight_scale, bias = _weight(128, 16)
-    assert sparse_output._validate_optional_gate_projection(
+    assert fusion.validate_optional_gate_projection(
         qdata,
         scale,
         weight,
@@ -282,7 +282,7 @@ def test_sparse_gate_uses_selected_projection_operation(operations):
         output_features=128,
         device=qdata.device,
     )
-    gate = sparse_output._GateProjection(qdata, scale, weight, weight_scale, bias, backend)
+    gate = fusion._GateProjection(qdata, scale, weight, weight_scale, bias, backend)
     output = torch.full((2, 3, 1, 128), -999, dtype=torch.bfloat16)
     gate.project(output, 2, 2)
     expected = reference.linear_prepared(

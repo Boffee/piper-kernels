@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from piper_kernels.attention import SparsePiperAttention
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import output as output_fusion
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as output_fusion
 
 from ._helpers import output_available
 from .test_attention import _HEAD_DIM, _HEADS, _operands, _prepare
@@ -71,7 +71,7 @@ def test_residual_add_matches_materialized_projected_query_output(
     )
     optional = _coarse_gate_arguments(sequence_length) if coarse else {}
     with torch.no_grad():
-        projected = output_fusion._projected_query_attention_output_op(
+        projected = output_fusion.projected_query_attention_output_op(
             *attention_operands, **optional
         )
     torch.manual_seed(911)
@@ -83,7 +83,7 @@ def test_residual_add_matches_materialized_projected_query_output(
     expected = (base.float() + selected.float() * projected.float()).to(base.dtype)
 
     with torch.no_grad():
-        result = output_fusion._projected_query_attention_residual_add_op(
+        result = output_fusion.projected_query_attention_residual_add_op(
             base, gate, gate_indices, True, *attention_operands, **optional
         )
 

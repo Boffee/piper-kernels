@@ -29,10 +29,8 @@ from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
 from . import reference
 from .convrot.int8_piper import dispatch as dense_proj_dispatch
 from .convrot.int8_piper import ops as dense_ops
-from .convrot.int8_sparse_piper import _backend as sparse_fusion_backend
-from .convrot.int8_sparse_piper import key as sparse_key
-from .convrot.int8_sparse_piper import output as sparse_output
-from .convrot.int8_sparse_piper import value as sparse_value
+from .convrot.int8_sparse_piper import dispatch as sparse_fusion_backend
+from .convrot.int8_sparse_piper import ops as sparse_ops
 from .validation import ACTIVATION_DTYPES, ProjectedAttentionPlan, is_convrot_int8
 
 _FAST_NORM_AND_BIAS_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -526,7 +524,7 @@ def _run_sparse_slices(
             total_heads=plan.q_heads,
         )
 
-        key_q, key_s, key_c, key_cs, key_sum, key_aux = sparse_key._project_key_op(
+        key_q, key_s, key_c, key_cs, key_sum, key_aux = sparse_ops.project_key_op(
             fast.k_in[0],
             fast.k_in[1],
             s.kw_q,
@@ -540,7 +538,7 @@ def _run_sparse_slices(
             s.kb,
             head_dim=plan.head_dim,
         )
-        val_q, val_m, val_mean = sparse_value._project_value_op(
+        val_q, val_m, val_mean = sparse_ops.project_value_op(
             fast.v_in[0],
             fast.v_in[1],
             s.vw_q,
@@ -551,7 +549,7 @@ def _run_sparse_slices(
             value_format,
         )
         if fused_target is None:
-            return sparse_output._projected_query_attention_output_op(
+            return sparse_ops.projected_query_attention_output_op(
                 fast.q_in[0],
                 fast.q_in[1],
                 s.qw_q,
@@ -598,7 +596,7 @@ def _run_sparse_slices(
                 attn_gate=s.attn_gate,
             )
         base_target, fused_res = fused_target
-        sparse_output._projected_query_attention_residual_add_op(
+        sparse_ops.projected_query_attention_residual_add_op(
             base_target,
             fused_res.gate,
             fused_res.gate_indices,

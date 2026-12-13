@@ -25,6 +25,9 @@ from triton.compiler import ASTSource
 from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.targets import GFX1201_INT8_ACCUMULATOR_SEED, AcceleratorTarget
+from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
+    SparseProjectionInputs,
+)
 from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 from piper_kernels.ops._moe_router.contracts import MoERouterInputs
 from piper_kernels.ops._sampling.contracts import SamplingInputs
@@ -35,6 +38,9 @@ from scripts.autotune.convrot_int8_linear import amd as amd_int8_stages
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_stages
 from scripts.autotune.convrot_int8_piper import amd as amd_dense_stages
 from scripts.autotune.convrot_int8_piper import nvidia as nv_dense_stages
+from scripts.autotune.convrot_int8_sparse_piper import _harness as sparse_proj_harness
+from scripts.autotune.convrot_int8_sparse_piper import amd as amd_sparse_proj_stages
+from scripts.autotune.convrot_int8_sparse_piper import nvidia as nv_sparse_proj_stages
 from scripts.autotune.moe_router import _harness as router_harness
 from scripts.autotune.moe_router import amd as amd_router_stages
 from scripts.autotune.moe_router import nvidia as nv_router_stages
@@ -2735,3 +2741,115 @@ def test_convrot_int8_piper_stage_describe_and_coverage() -> None:
             desc = engine.describe_stage_space(stage_defn, AcceleratorTarget("hip", arch))
             assert "AmdProjectionConfig" in desc
             assert "Production coverage: 4/4" in desc
+
+
+def test_convrot_int8_sparse_piper_autotune_stages_and_distinct_plans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify sparse ConvRot projection autotune registration, describe, and distinct plans."""
+    cpu = torch.device("cpu")
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+
+    expected_ids = [
+        "convrot_int8_sparse_piper.query",
+        "convrot_int8_sparse_piper.key",
+        "convrot_int8_sparse_piper.value",
+    ]
+    assert [
+        s.stage_id for s in engine.select_stages(["convrot_int8_sparse_piper"], target=sm120)
+    ] == expected_ids
+    assert [
+        s.stage_id for s in engine.select_stages(["convrot_int8_sparse_piper"], target=gfx1201)
+    ] == expected_ids
+
+    for stage_defn, tgt in (
+        (nv_sparse_proj_stages.QUERY, sm120),
+        (nv_sparse_proj_stages.KEY, sm120),
+        (nv_sparse_proj_stages.VALUE, sm120),
+        (nv_sparse_proj_stages.QUERY, sm89),
+        (amd_sparse_proj_stages.QUERY, gfx1201),
+        (amd_sparse_proj_stages.KEY, gfx1201),
+        (amd_sparse_proj_stages.VALUE, gfx1201),
+    ):
+        desc = engine.describe_stage_space(stage_defn, tgt)
+        assert f"Production coverage: {len(stage_defn.shapes)}/{len(stage_defn.shapes)}" in desc
+
+    sparse_cov = [
+        row for row in engine.stage_coverage_summary() if "convrot/int8_sparse_piper/" in row[0]
+    ]
+    assert sparse_cov == [
+        ("attention/_projected/convrot/int8_sparse_piper/_amd", "query", "writable"),
+        ("attention/_projected/convrot/int8_sparse_piper/_amd", "key", "writable"),
+        ("attention/_projected/convrot/int8_sparse_piper/_amd", "value", "writable"),
+        ("attention/_projected/convrot/int8_sparse_piper/_nvidia", "query", "writable"),
+        ("attention/_projected/convrot/int8_sparse_piper/_nvidia", "key", "writable"),
+        ("attention/_projected/convrot/int8_sparse_piper/_nvidia", "value", "writable"),
+    ]
+
+    # Verify every active candidate produces a distinct SparseProjectionPlan on CPU.
+    targets = (
+        (
+            sm89,
+            (nv_sparse_proj_stages.QUERY, nv_sparse_proj_stages.KEY, nv_sparse_proj_stages.VALUE),
+        ),
+        (
+            sm120,
+            (nv_sparse_proj_stages.QUERY, nv_sparse_proj_stages.KEY, nv_sparse_proj_stages.VALUE),
+        ),
+        (
+            gfx1201,
+            (
+                amd_sparse_proj_stages.QUERY,
+                amd_sparse_proj_stages.KEY,
+                amd_sparse_proj_stages.VALUE,
+            ),
+        ),
+    )
+
+    for target, stages in targets:
+        captured: list[Any] = []
+
+        def _capture_run(
+            fix: sparse_proj_harness.ProjectionFixture,
+            backend: Any,
+            *,
+            target: AcceleratorTarget,
+            _out: list[Any] = captured,
+        ) -> torch.Tensor:
+            spec = fix.spec
+            inputs = SparseProjectionInputs(
+                operation=spec.operation,
+                head_dim=spec.head_dim,
+                input_features=spec.input_features,
+                heads=spec.heads,
+                rotary_dim=spec.rotary_dim,
+                operands_aligned=True,
+                value_format=spec.value_format,
+            )
+            _out.append(backend.plan_projection(target, inputs))
+            return fix.primary_output
+
+        monkeypatch.setattr(sparse_proj_harness, "run_projection_fixture", _capture_run)
+
+        for stage_defn in stages:
+            harness = stage_defn.prepare(cpu, target)
+            for shape in stage_defn.shapes:
+                all_cands = _all_stage_candidates(stage_defn, target, shape)
+                assert all_cands, (target.architecture, stage_defn.stage_id, shape)
+                runners = harness.runners(shape)
+                assert not callable(runners)
+                sigs: dict[Any, tuple[Any, ...]] = {}
+                for cand in all_cands:
+                    captured.clear()
+                    for runner in runners:
+                        runner(cand)
+                    sigs[cand] = tuple(captured)
+                assert len(set(sigs.values())) == len(all_cands), (
+                    target.architecture,
+                    stage_defn.stage_id,
+                    shape,
+                    len(set(sigs.values())),
+                    len(all_cands),
+                )

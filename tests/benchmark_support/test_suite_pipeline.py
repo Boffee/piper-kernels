@@ -12,7 +12,7 @@ from lib.cases import PipelineCase
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels.attention._projected.convrot.int8_piper import ops as dense_output
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import output as sparse_output
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as sparse_output
 
 
 def _case(**overrides):
@@ -80,7 +80,7 @@ def test_sparse_gqa_fusion_is_not_advertised_as_native(monkeypatch):
 
 def _fused_graph(sparse, argument_style):
     target = (
-        sparse_output._projected_query_attention_output_op._opoverload
+        sparse_output.projected_query_attention_output_op._opoverload
         if sparse
         else dense_output.projected_query_attention_output_op._opoverload
     )
