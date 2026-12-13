@@ -37,7 +37,6 @@ from piper_kernels.weights._convrot import triton as convrot_backend
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
 
-from . import _amd as _amd_backend
 from . import _nvidia as _nvidia_backend
 
 _SPLIT_K_BLOCK_K = 1024
@@ -60,20 +59,12 @@ _shares_storage: Callable[[torch.Tensor, torch.Tensor], bool] = torch._C._is_ali
 
 def _supports_fused_addmm(target: AcceleratorTarget) -> bool:
     """NVIDIA SM80+ (BF16/TF32x3 dots) and AMD RDNA4 (IEEE FP32 dots) share one fused merge."""
-    if target.is_nvidia_cuda:
-        return _nvidia_backend.supports_fused_addmm(target)
-    if target.is_amd_hip:
-        return _amd_backend.supports_fused_addmm(target)
-    return False
+    return target.is_supported
 
 
 def _use_pdl(target: AcceleratorTarget) -> bool:
     """Return whether ConvRot INT8 prep kernels should emit PDL dependent launches."""
-    if target.is_nvidia_cuda:
-        return _nvidia_backend.use_pdl(target)
-    if target.is_amd_hip:
-        return _amd_backend.use_pdl(target)
-    return False
+    return _nvidia_backend.use_pdl(target) if target.is_nvidia_cuda else False
 
 
 @triton.jit

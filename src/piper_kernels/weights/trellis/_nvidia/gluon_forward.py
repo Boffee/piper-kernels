@@ -1366,7 +1366,7 @@ def supports_device(device: torch.device) -> bool:
     if _TRITON_VERSION < _MIN_TRITON:
         return False
     target = AcceleratorTarget.from_device(device)
-    if not target.cuda_capability_at_least(8, 0):
+    if not (target.is_nvidia_cuda and target.is_supported):
         return False
     return _supports_index(_index(device))
 

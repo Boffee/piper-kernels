@@ -12,11 +12,11 @@ from torch._subclasses.fake_tensor import FakeTensor
 from piper_kernels._triton import runtime
 from piper_kernels.weights._convrot._quantization import (
     SUPPORTED_LOGICAL_DTYPES,
+    dequantize_weight,
     validate_activation_scale,
     validate_hp_weight,
 )
 from piper_kernels.weights._convrot._rotation import validate_group_size
-from piper_kernels.weights._convrot.int8._quantization import dequantize_weight
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import (
     ColSlicePlan,
@@ -40,12 +40,7 @@ from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._views import register_view_ops
 from piper_kernels.weights.trellis._encode import encode_hp_trellis
 from piper_kernels.weights.trellis._hessian import TrellisHessian
-from piper_kernels.weights.trellis._layout import (
-    TrellisLayout,
-    block_width_step,
-    stored_bytes_bounds,
-    validate_block_size,
-)
+from piper_kernels.weights.trellis._layout import TrellisLayout
 from piper_kernels.weights.trellis._reference import (
     decode_variable_rows_reference,
 )
@@ -57,11 +52,12 @@ from piper_kernels.weights.trellis._triton import (
 from ._structural import concat_trellis_rows, shard_trellis_weight
 from .validation import (
     _canonicalize_storage_tensor,
-    _materialize_uniform_row_offsets,  # noqa: F401 - re-exported for callers
     _unpack_uniform_bitstreams,
+    resolve_cpu_slot_offsets,
     row_slice_byte_range,
     validate_bitstream_alignment,
-    validate_row_offsets_values,
+    validate_cpu_row_offsets,
+    validate_stacked_cpu_slots,
     validate_stacked_storage,
     validate_storage,
     validate_trellis_tensors,
@@ -518,6 +514,33 @@ class ConvRotTrellisTensor(QuantizedWeight):
             row_indices=row_indices,
         )
 
+    def _validate_2d_storage(self) -> tuple[int, int]:
+        return validate_storage(
+            self.bitstreams,
+            self.block_scales,
+            self.scale,
+            self.row_offsets,
+            self.block_size,
+            self.group_size,
+            self.dtype,
+            act_per_tensor_scale=self.act_per_tensor_scale,
+            require_contiguous=True,
+        )
+
+    def _validate_3d_storage(self) -> tuple[int, int, int]:
+        return validate_stacked_storage(
+            self.bitstreams,
+            self.block_scales,
+            self.scale,
+            self.row_offsets,
+            self.slot_offsets,
+            self.block_size,
+            self.group_size,
+            self.dtype,
+            act_per_tensor_scale=self.act_per_tensor_scale,
+            require_contiguous=True,
+        )
+
     def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor:
         """Recover the logical weight in the unrotated basis and requested dtype."""
         if output_dtype is None:
@@ -528,18 +551,7 @@ class ConvRotTrellisTensor(QuantizedWeight):
                 f"float32, got {output_dtype}"
             )
         if self.ndim == 3:
-            num_slots, rows, in_features = validate_stacked_storage(
-                self.bitstreams,
-                self.block_scales,
-                self.scale,
-                self.row_offsets,
-                self.slot_offsets,
-                self.block_size,
-                self.group_size,
-                self.dtype,
-                act_per_tensor_scale=self.act_per_tensor_scale,
-                require_contiguous=True,
-            )
+            num_slots, rows, in_features = self._validate_3d_storage()
             assert self.slot_offsets is not None
             if (
                 self.device.type == "meta"
@@ -581,17 +593,7 @@ class ConvRotTrellisTensor(QuantizedWeight):
             with torch.amp.autocast(values.device.type, enabled=False):
                 return dequantize_weight(values, self.scale, self.group_size, output_dtype)
 
-        rows, in_features = validate_storage(
-            self.bitstreams,
-            self.block_scales,
-            self.scale,
-            self.row_offsets,
-            self.block_size,
-            self.group_size,
-            self.dtype,
-            act_per_tensor_scale=self.act_per_tensor_scale,
-            require_contiguous=True,
-        )
+        rows, in_features = self._validate_2d_storage()
         if (
             self.device.type == "meta"
             or rows == 0
@@ -613,30 +615,9 @@ class ConvRotTrellisTensor(QuantizedWeight):
     def _validate_storage_for_export(self) -> None:
         require_untransposed(self, "storage export")
         if self.ndim == 3:
-            validate_stacked_storage(
-                self.bitstreams,
-                self.block_scales,
-                self.scale,
-                self.row_offsets,
-                self.slot_offsets,
-                self.block_size,
-                self.group_size,
-                self.dtype,
-                act_per_tensor_scale=self.act_per_tensor_scale,
-                require_contiguous=True,
-            )
+            self._validate_3d_storage()
             return
-        validate_storage(
-            self.bitstreams,
-            self.block_scales,
-            self.scale,
-            self.row_offsets,
-            self.block_size,
-            self.group_size,
-            self.dtype,
-            act_per_tensor_scale=self.act_per_tensor_scale,
-            require_contiguous=True,
-        )
+        self._validate_2d_storage()
 
     @property
     def capabilities(self) -> WeightCapabilities:
@@ -653,123 +634,6 @@ class ConvRotTrellisTensor(QuantizedWeight):
             add_update=False,
             column_sharding=True,
         )
-
-    def _resolve_cpu_slot_offsets(
-        self,
-        slot_offsets_override: torch.Tensor | None,
-        num_slots: int,
-    ) -> torch.Tensor | None:
-        if slot_offsets_override is not None:
-            if (
-                slot_offsets_override.ndim != 1
-                or slot_offsets_override.dtype is not torch.int64
-                or tuple(slot_offsets_override.shape) != (num_slots,)
-            ):
-                raise ValueError(
-                    "ConvRotTrellisTensor validate_cpu_slots slot 'slot_offsets' must be 1-D "
-                    f"int64 with shape {(num_slots,)}, "
-                    f"got {slot_offsets_override.dtype} {tuple(slot_offsets_override.shape)}"
-                )
-            return slot_offsets_override.detach().to(device="cpu", dtype=torch.int64)
-        if (
-            self.slot_offsets is not None
-            and self.slot_offsets.device.type == "cpu"
-            and not isinstance(self.slot_offsets, FakeTensor)
-        ):
-            return self.slot_offsets.detach().to(device="cpu", dtype=torch.int64)
-        return None
-
-    def _validate_stacked_cpu_slots(
-        self,
-        offsets: torch.Tensor,
-        slot_offsets_override: torch.Tensor | None,
-    ) -> None:
-        num_slots, rows = int(self.shape[0]), int(self.shape[1])
-        blocks_per_row = int(self.block_scales.shape[2])
-        total_bytes = int(self.bitstreams.numel())
-        if (
-            offsets.ndim != 2
-            or offsets.dtype is not torch.int32
-            or tuple(offsets.shape) != (num_slots, rows + 1)
-        ):
-            raise ValueError(
-                "ConvRotTrellisTensor validate_cpu_slots slot 'row_offsets' must be 2-D int32 "
-                f"with shape {(num_slots, rows + 1)}, got {offsets.dtype} {tuple(offsets.shape)}"
-            )
-        slot_offsets_cpu = self._resolve_cpu_slot_offsets(slot_offsets_override, num_slots)
-        if num_slots == 0:
-            return
-
-        offsets_cpu = offsets.detach().to(device="cpu", dtype=torch.int64)
-        bases = offsets_cpu[:, 0]
-        if bool((bases != 0).any()):
-            bad_idx = int((bases != 0).nonzero()[0].item())
-            raise ValueError(
-                "ConvRot Trellis 3-D row_offsets must start at 0 per slot, "
-                f"got {int(bases[bad_idx].item())} at slot {bad_idx}"
-            )
-        size = validate_block_size(self.block_size)
-        widths = offsets_cpu[:, 1:] - offsets_cpu[:, :-1]
-        if widths.numel() > 0:
-            min_bytes, max_bytes = stored_bytes_bounds(size)
-            step_bytes = block_width_step(size)
-            low = int(widths.min().item())
-            high = int(widths.max().item())
-            if low < min_bytes or high > max_bytes or bool((widths % step_bytes != 0).any()):
-                raise ValueError(
-                    f"trellis variable-row widths for block size {size} must be multiples of "
-                    f"{step_bytes} in [{min_bytes}, {max_bytes}] bytes, got [{low}, {high}]"
-                )
-        required_bytes = offsets_cpu[:, -1] * blocks_per_row
-        if slot_offsets_cpu is not None:
-            if bool((slot_offsets_cpu < 0).any()) or bool((slot_offsets_cpu > total_bytes).any()):
-                raise ValueError(f"ConvRot Trellis slot_offsets must be in [0, {total_bytes}]")
-            slot_align = 8 if size == 256 else 4
-            if bool((slot_offsets_cpu % slot_align != 0).any()):
-                raise ValueError(
-                    f"ConvRot Trellis slot_offsets for block size {size} must be multiples of "
-                    f"{slot_align}"
-                )
-            avail = total_bytes - slot_offsets_cpu
-            if bool((required_bytes > avail).any()):
-                bad_idx = int((required_bytes > avail).nonzero()[0].item())
-                raise ValueError(
-                    "ConvRot Trellis variable-row bitstreams is shorter than row_offsets "
-                    f"requires at slot {bad_idx}: need {int(required_bytes[bad_idx].item())} "
-                    f"bytes, got {int(avail[bad_idx].item())}"
-                )
-        elif bool((required_bytes > total_bytes).any()):
-            bad_idx = int((required_bytes > total_bytes).nonzero()[0].item())
-            raise ValueError(
-                "ConvRot Trellis variable-row bitstreams is shorter than row_offsets "
-                f"requires at slot {bad_idx}: need {int(required_bytes[bad_idx].item())} "
-                f"bytes, got {total_bytes}"
-            )
-
-    def _validate_cpu_row_offsets(
-        self,
-        offsets: torch.Tensor,
-        *,
-        operation: str,
-    ) -> torch.Tensor:
-        rows = int(self.shape[0])
-        if (
-            offsets.ndim != 1
-            or offsets.dtype is not torch.int32
-            or tuple(offsets.shape) != (rows + 1,)
-        ):
-            raise ValueError(
-                f"ConvRotTrellisTensor {operation} slot 'row_offsets' must be 1-D int32 with shape "
-                f"{(rows + 1,)}, got {offsets.dtype} {tuple(offsets.shape)}"
-            )
-        offsets_cpu = offsets.detach().to(device="cpu", dtype=torch.int64)
-        validate_row_offsets_values(
-            offsets_cpu,
-            block_size=self.block_size,
-            blocks_per_row=int(self.block_scales.shape[1]),
-            bitstream_bytes=int(self.bitstreams.numel()),
-        )
-        return offsets_cpu
 
     def validate_cpu_slots(self, cpu_slots: Mapping[str, torch.Tensor]) -> None:
         """Validate CPU-resident ``row_offsets`` (and optional ``slot_offsets`` for 3-D).
@@ -789,12 +653,20 @@ class ConvRotTrellisTensor(QuantizedWeight):
                 operation="validate_cpu_slots",
             )
             if "row_offsets" in validated:
-                self._validate_stacked_cpu_slots(
+                validate_stacked_cpu_slots(
                     validated["row_offsets"],
                     validated.get("slot_offsets"),
+                    weight_slot_offsets=self.slot_offsets,
+                    num_slots=int(self.shape[0]),
+                    rows=int(self.shape[1]),
+                    blocks_per_row=int(self.block_scales.shape[2]),
+                    block_size=self.block_size,
+                    bitstream_bytes=int(self.bitstreams.numel()),
                 )
             elif "slot_offsets" in validated:
-                self._resolve_cpu_slot_offsets(validated["slot_offsets"], int(self.shape[0]))
+                resolve_cpu_slot_offsets(
+                    validated["slot_offsets"], self.slot_offsets, int(self.shape[0])
+                )
             return
         validated = validate_cpu_slot_mapping(
             self,
@@ -804,7 +676,14 @@ class ConvRotTrellisTensor(QuantizedWeight):
             operation="validate_cpu_slots",
         )
         if "row_offsets" in validated:
-            self._validate_cpu_row_offsets(validated["row_offsets"], operation="validate_cpu_slots")
+            validate_cpu_row_offsets(
+                validated["row_offsets"],
+                rows=int(self.shape[0]),
+                block_size=self.block_size,
+                blocks_per_row=int(self.block_scales.shape[1]),
+                bitstream_bytes=int(self.bitstreams.numel()),
+                operation="validate_cpu_slots",
+            )
 
     def _resolve_row_offset_cpu_slots(
         self,
@@ -847,8 +726,13 @@ class ConvRotTrellisTensor(QuantizedWeight):
             row_bytes = self._uniform_bytes_per_block * blocks_per_row
             slots["bitstreams"] = SlotSpan(start * row_bytes, (length, row_bytes))
         else:
-            offsets_cpu = self._validate_cpu_row_offsets(
-                validated_cpu["row_offsets"], operation="row_slice_plan"
+            offsets_cpu = validate_cpu_row_offsets(
+                validated_cpu["row_offsets"],
+                rows=int(self.shape[0]),
+                block_size=self.block_size,
+                blocks_per_row=blocks_per_row,
+                bitstream_bytes=int(self.bitstreams.numel()),
+                operation="row_slice_plan",
             )
             offset, byte_length = row_slice_byte_range(
                 offsets_cpu, blocks_per_row=blocks_per_row, start=start, length=length
@@ -912,8 +796,13 @@ class ConvRotTrellisTensor(QuantizedWeight):
             if self.act_per_tensor_scale is not None:
                 slots["act_per_tensor_scale"] = None
             return ColSlicePlan(slots=slots, metadata=metadata)
-        offsets_cpu = self._validate_cpu_row_offsets(
-            validated_cpu["row_offsets"], operation="col_slice_plan"
+        offsets_cpu = validate_cpu_row_offsets(
+            validated_cpu["row_offsets"],
+            rows=rows,
+            block_size=self.block_size,
+            blocks_per_row=blocks_per_row,
+            bitstream_bytes=int(self.bitstreams.numel()),
+            operation="col_slice_plan",
         )
         widths_cpu = offsets_cpu[1:] - offsets_cpu[:-1]
         width_sum = int((offsets_cpu[-1] - offsets_cpu[0]).item())
@@ -1076,17 +965,7 @@ def _embedding_dispatch(
     assert isinstance(weight, ConvRotTrellisTensor)
     weight._require_matrix("embedding")
     require_untransposed(weight, "embedding")
-    _, in_features = validate_storage(
-        weight.bitstreams,
-        weight.block_scales,
-        weight.scale,
-        weight.row_offsets,
-        weight.block_size,
-        weight.group_size,
-        weight.dtype,
-        act_per_tensor_scale=weight.act_per_tensor_scale,
-        require_contiguous=True,
-    )
+    _, in_features = weight._validate_2d_storage()
     rows = indices.reshape(-1)
     selected_scale = weight.scale.index_select(0, rows)
     n_rows = rows.shape[0]
@@ -1106,9 +985,7 @@ def _embedding_dispatch(
 
 __all__ = [
     "ConvRotTrellisTensor",
-    "row_slice_byte_range",
     "validate_bitstream_alignment",
-    "validate_row_offsets_values",
     "validate_stacked_storage",
     "validate_storage",
     "validate_trellis_tensors",
