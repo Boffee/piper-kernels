@@ -12,21 +12,17 @@ one ``is_final: gl.constexpr`` pair-step helper.
 """
 
 # Gluon exposes low-level signatures that are not fully modeled by type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0912, PLR0913, PLR0915, PLR0917
+# ruff: noqa: PLR0912, PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportIndexIssue=false
 
 from __future__ import annotations
 
-import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 from triton.experimental.gluon.language.nvidia.hopper import mbarrier, tma
-from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
-from piper_kernels._triton.mixed_int8 import install_uint8_int8_dot_hook
-from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels.piper._nvidia.fragments import (
     packed_float32_to_uint8,
     rescale_packed,
@@ -41,14 +37,7 @@ from piper_kernels.attention._kernels.piper.gluon import (
 from piper_kernels.attention._kernels.sparse_piper.gluon import pair_tile_offsets
 from piper_kernels.attention._kernels.sparse_piper.layout import QUERY_SCALE_ROWS, TILE_ROWS
 
-from .._prepared import (
-    _DO_NOT_SPECIALIZE_ARGUMENTS,
-    _ContextLauncher,
-    _PreparedSparsePiperContext,
-    _PreparedSparsePiperQuery,
-    _ValidatedAttentionLaunch,
-)
-from . import policy
+from ...kernels import ATTENTION_DO_NOT_SPECIALIZE
 from ._recurrence import (
     _K_BIAS_GROUP_PAIRS,
     K_BIAS_GROUP_TILES,
@@ -64,7 +53,6 @@ from ._recurrence import (
 )
 
 _BLOCK_N = TILE_ROWS
-_ASYNC_COPY_WARPS = 4
 # ``cp.async`` moves at most 16 bytes per thread and instruction.
 _COPY_ALIGNMENT = 16
 
@@ -1195,8 +1183,8 @@ def _single_accumulator_pair_step(
 # ---------------------------------------------------------------------------
 # Unified NVIDIA sparse attention kernel
 # ---------------------------------------------------------------------------
-@gluon.jit(do_not_specialize=_DO_NOT_SPECIALIZE_ARGUMENTS)
-def _sparse_piper_attention_kernel(
+@gluon.jit(do_not_specialize=ATTENTION_DO_NOT_SPECIALIZE)
+def nvidia_sparse_piper_attention_kernel(
     query_operand,
     key_operand,
     value_operand,
@@ -1812,198 +1800,3 @@ def _sparse_piper_attention_kernel(
         mbarrier.invalidate(query_barrier)
         mbarrier.invalidate(key_barrier)
         mbarrier.invalidate(value_barrier)
-
-
-# ---------------------------------------------------------------------------
-# Host binding and shared launch helpers
-# ---------------------------------------------------------------------------
-def _descriptor(data: torch.Tensor, shape: list[int], block_shape: list[int]) -> TensorDescriptor:
-    with device_context(data.device):
-        return TensorDescriptor(
-            data,
-            shape,
-            [shape[1], 1],
-            block_shape,
-            gl.NVMMASharedLayout.get_default_for(block_shape, gl.int8),
-        )
-
-
-def _validate_copy_storage(*tensors: torch.Tensor) -> None:
-    """Check the alignment required by pointer-based 16-byte copies."""
-    if any(not tensor.is_contiguous() or tensor.data_ptr() % _COPY_ALIGNMENT for tensor in tensors):
-        raise ValueError("cp.async sparse Piper requires contiguous 16-byte-aligned Q/K/V storage")
-
-
-def _launch_kernel(
-    context: _PreparedSparsePiperContext,
-    query_state: _PreparedSparsePiperQuery,
-    output: torch.Tensor,
-    launch: _ValidatedAttentionLaunch,
-    *,
-    query_operand: torch.Tensor | TensorDescriptor,
-    key_operand: torch.Tensor | TensorDescriptor,
-    value_operand: torch.Tensor | TensorDescriptor,
-    block_m: int,
-    num_warps: int,
-    use_tma: bool,
-    compile_options: dict[str, int],
-) -> None:
-    with device_context(output.device):
-        install_uint8_int8_dot_hook()
-        grid = (
-            (launch.query_rows + block_m - 1) // block_m,
-            launch.heads,
-            launch.batch,
-        )
-        _sparse_piper_attention_kernel[grid](
-            query_operand,
-            key_operand,
-            value_operand,
-            query_state.scale,
-            context.key_scale,
-            context.key_center,
-            context.key_center_scale,
-            context.value_scale_multiplier,
-            context.value_mean,
-            launch.coarse_output,
-            launch.coarse_gate,
-            launch.block_lengths,
-            query_state.routes,
-            context.head_keep_blocks,
-            context.route_head_offsets,
-            output,
-            launch.query_block_offset,
-            launch.global_query_block_offset,
-            launch.query_storage_sequence_length,
-            launch.storage_sequence_length,
-            launch.logical_sequence_length,
-            launch.sparse_key_blocks,
-            launch.sparse_query_blocks,
-            *launch.route_strides,
-            *launch.output_strides,
-            *launch.coarse_strides,
-            *launch.gate_strides,
-            launch.heads,
-            launch.heads // context.key.shape[1],
-            launch.head_dim,
-            launch.mask_block_lengths,
-            launch.mask_ragged_tail,
-            launch.has_dense_query_suffix,
-            launch.apply_coarse_residual,
-            block_m,
-            num_warps,
-            launch.skip_dense_routing,
-            launch.output_sequence_length % block_m != 0,
-            use_tma,
-            launch.output_sequence_length,
-            sinks_ptr=launch.sinks,
-            stride_s=launch.sink_stride,
-            has_sink=launch.has_sink,
-            route_counts_ptr=launch.route_counts,
-            stride_rh=launch.route_head_stride,
-            stride_cnt_b=launch.route_count_strides[0],
-            stride_cnt_h=launch.route_count_strides[1],
-            stride_cnt_q=launch.route_count_strides[2],
-            route_head_group_size=launch.route_head_group_size,
-            per_query_routes=launch.per_query_routes,
-            num_warps=num_warps,
-            num_stages=1,
-            **compile_options,
-        )
-
-
-def bind_tma_context(context: _PreparedSparsePiperContext) -> _ContextLauncher:
-    """Prepare K/V TMA descriptors once; Q descriptors belong to each query window."""
-    if (
-        not context.per_query_routes
-        and context.routes_per_query == 0
-        and context.key.shape[-1] != 64
-    ):
-        raise ValueError("skip_dense_routing requires NVIDIA D64 attention")
-    batch, heads, sequence, head_dim = context.key.shape
-    key_descriptor = _descriptor(
-        context.key, [batch * heads * sequence, head_dim], [_BLOCK_N, head_dim]
-    )
-    value_descriptor = _descriptor(
-        context.value, [batch * heads * head_dim, sequence], [head_dim, _BLOCK_N]
-    )
-
-    def _launch(
-        bound_context: _PreparedSparsePiperContext,
-        query_state: _PreparedSparsePiperQuery,
-        output: torch.Tensor,
-        launch: _ValidatedAttentionLaunch,
-    ) -> None:
-        selected_sparse_blocks = (
-            bound_context.routes_per_query
-            if bound_context.per_query_routes
-            else bound_context.routes_per_query // launch.heads
-        )
-        block_m, num_warps = policy.select_sm120_attention_schedule(
-            launch.head_dim,
-            launch.query_rows,
-            launch.storage_sequence_length,
-            skip_dense_routing=launch.skip_dense_routing,
-            has_coarse_residual=launch.apply_coarse_residual,
-            selected_key_rows=(
-                selected_sparse_blocks * _BLOCK_N
-                + launch.storage_sequence_length
-                - launch.sparse_key_blocks * _BLOCK_N
-            ),
-        )
-        query_descriptor = _descriptor(
-            query_state.data,
-            [launch.batch * launch.heads * launch.query_storage_sequence_length, launch.head_dim],
-            [block_m, launch.head_dim],
-        )
-        _launch_kernel(
-            bound_context,
-            query_state,
-            output,
-            launch,
-            query_operand=query_descriptor,
-            key_operand=key_descriptor,
-            value_operand=value_descriptor,
-            block_m=block_m,
-            num_warps=num_warps,
-            use_tma=True,
-            compile_options={},
-        )
-
-    return _ContextLauncher(context, _launch)
-
-
-def bind_async_copy_context(context: _PreparedSparsePiperContext) -> _ContextLauncher:
-    """Bind immutable sequence-global storage for SM8x ``cp.async`` execution."""
-    if (
-        not context.per_query_routes
-        and context.routes_per_query == 0
-        and context.key.shape[-1] != 64
-    ):
-        raise ValueError("skip_dense_routing requires NVIDIA D64 attention")
-    _validate_copy_storage(context.key, context.value)
-
-    def _launch(
-        bound_context: _PreparedSparsePiperContext,
-        query_state: _PreparedSparsePiperQuery,
-        output: torch.Tensor,
-        launch: _ValidatedAttentionLaunch,
-    ) -> None:
-        _validate_copy_storage(query_state.data)
-        max_registers = policy.select_sm8x_max_registers(launch.head_dim)
-        compile_options = {} if max_registers is None else {"maxnreg": max_registers}
-        _launch_kernel(
-            bound_context,
-            query_state,
-            output,
-            launch,
-            query_operand=query_state.data,
-            key_operand=bound_context.key,
-            value_operand=bound_context.value,
-            block_m=_BLOCK_N,
-            num_warps=_ASYNC_COPY_WARPS,
-            use_tma=False,
-            compile_options=compile_options,
-        )
-
-    return _ContextLauncher(context, _launch)

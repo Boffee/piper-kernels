@@ -12,8 +12,8 @@ from piper_kernels._residual import validate_residual_add as validate_residual_a
 from piper_kernels.attention._convrot_int8_projection import output as projection_output
 from piper_kernels.attention._fusion import _sparse_output as output_common
 from piper_kernels.attention._kernels.sparse_piper.layout import SUPPORTED_HEAD_DIMS, TILE_ROWS
-from piper_kernels.attention._sparse_piper._contracts import _SparsePiperRatioProfile
-from piper_kernels.attention._sparse_piper.coarse import validate_coarse_scale
+from piper_kernels.attention._sparse_piper._budget import _SparsePiperRatioProfile
+from piper_kernels.attention._sparse_piper.validation import validate_coarse_scale
 from piper_kernels.attention._validation import validate_attention_gate, validate_attention_sinks
 from piper_kernels.ops._linear import _bias
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend

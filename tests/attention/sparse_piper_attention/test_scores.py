@@ -8,8 +8,8 @@ from _accelerators import exact_sm120_available, rdna4_available
 
 from piper_kernels.attention._sparse_piper import (
     _budget,
-    _contracts,
     _routing,
+    contracts,
 )
 
 pytestmark = pytest.mark.gpu
@@ -54,7 +54,7 @@ def _fp64_scores(query, primary, auxiliary, scale=None):
 @pytest.mark.parametrize("scale", [None, 0.125, -0.5])
 def test_scores_match_fp64_with_strides_tails_and_scaling(summaries, rows, keys, scale):
     tensors = summaries(rows, keys)
-    actual = _routing.routing_scores(*tensors, _contracts._MINMAX_ROUTING, score_scale=scale)
+    actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING, score_scale=scale)
     expected = _fp64_scores(*tensors, scale)
     assert actual.is_contiguous()
     assert actual.dtype is torch.float32
@@ -65,7 +65,7 @@ def test_scores_match_fp64_with_strides_tails_and_scaling(summaries, rows, keys,
 @pytest.mark.parametrize("scale", [None, 0.125, -0.5])
 def test_large_query_scores_match_fp64_with_shared_kv(summaries, rows, scale):
     tensors = summaries(rows, 513, kv_heads=1)
-    actual = _routing.routing_scores(*tensors, _contracts._MINMAX_ROUTING, score_scale=scale)
+    actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING, score_scale=scale)
     torch.testing.assert_close(actual.double(), _fp64_scores(*tensors, scale), atol=2e-5, rtol=2e-5)
 
 
@@ -77,7 +77,7 @@ def test_h56_150k_routing_chunks_match_fp64(generator, rows):
         torch.randn((1, 56, blocks, 128), device="cuda", generator=generator)
         for blocks in (rows, 2343, 2343)
     ]
-    actual = _routing.routing_scores(*tensors, _contracts._MINMAX_ROUTING)
+    actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING)
     # Keep FP64 temporaries bounded while exercising the complete target launch.
     for head in range(56):
         expected = _fp64_scores(*(tensor[:, head : head + 1] for tensor in tensors))
@@ -129,7 +129,7 @@ def test_large_query_routes_preserve_exact_ties_across_chunks(summaries):
     triton.knobs.runtime.launch_enter_hook.add(_record_launch)
     try:
         actual = _routing.packed_routes_from_summaries(
-            query, primary, auxiliary, layout, _contracts._MINMAX_ROUTING
+            query, primary, auxiliary, layout, contracts.MINMAX_ROUTING
         )
     finally:
         triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
@@ -143,7 +143,7 @@ def test_large_query_routes_preserve_exact_ties_across_chunks(summaries):
 def test_minmax_scoring_uses_the_shared_keyword_contract(summaries):
     query, primary, auxiliary = summaries(27, 513)
     actual = _routing.routing_scores(
-        query, primary, auxiliary, _contracts._MINMAX_ROUTING, score_scale=-0.5
+        query, primary, auxiliary, contracts.MINMAX_ROUTING, score_scale=-0.5
     )
     expected = _fp64_scores(query, primary, auxiliary, -0.5)
     torch.testing.assert_close(actual.double(), expected, atol=2e-5, rtol=2e-5)
@@ -155,7 +155,7 @@ def test_scores_support_unaligned_feature_views(generator):
         for rows, width in [(27, 137), (513, 139), (513, 141)]
     ]
     assert all(tensor.data_ptr() % 16 != 0 for tensor in tensors)
-    actual = _routing.routing_scores(*tensors, _contracts._MINMAX_ROUTING)
+    actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING)
     torch.testing.assert_close(actual.double(), _fp64_scores(*tensors), atol=2e-5, rtol=2e-5)
 
 
@@ -169,7 +169,7 @@ def test_scores_bypass_torch_gemms_and_match_exact_integer_products(
     with monkeypatch.context() as patch:
         patch.setattr(torch, "bmm", Mock(side_effect=AssertionError("unfused scoring")))
         patch.setattr(torch, "baddbmm", Mock(side_effect=AssertionError("unfused scoring")))
-        actual = _routing.routing_scores(*tensors, _contracts._MINMAX_ROUTING, score_scale=scale)
+        actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING, score_scale=scale)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
@@ -182,7 +182,7 @@ def test_scores_preserve_finite_fp32_range(summaries, generator, query_scale, ke
     query.uniform_(-1, 1, generator=generator).mul_(query_scale)
     primary.uniform_(-1, 1, generator=generator).mul_(key_scale)
     auxiliary.uniform_(-1, 1, generator=generator).mul_(key_scale)
-    actual = _routing.routing_scores(query, primary, auxiliary, _contracts._MINMAX_ROUTING)
+    actual = _routing.routing_scores(query, primary, auxiliary, contracts.MINMAX_ROUTING)
     expected = _fp64_scores(query, primary, auxiliary)
     assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual.double(), expected, atol=1e-4, rtol=2e-5)
@@ -191,7 +191,7 @@ def test_scores_preserve_finite_fp32_range(summaries, generator, query_scale, ke
 def test_scores_propagate_nan(summaries):
     query, primary, auxiliary = summaries(1, 7)
     auxiliary[:, :, 0, 0] = float("nan")
-    actual = _routing.routing_scores(query, primary, auxiliary, _contracts._MINMAX_ROUTING)
+    actual = _routing.routing_scores(query, primary, auxiliary, contracts.MINMAX_ROUTING)
     expected = _fp64_scores(query, primary, auxiliary)
     torch.testing.assert_close(actual.double(), expected, atol=2e-5, rtol=2e-5, equal_nan=True)
 
@@ -205,7 +205,7 @@ def test_scores_use_nondefault_stream_without_extra_score_storage(summaries, row
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        actual = _routing.routing_scores(*tensors, _contracts._MINMAX_ROUTING)
+        actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING)
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
     # The only allocator-backed temporary is the returned score matrix. Large
@@ -227,11 +227,11 @@ def test_scores_graph_replay_uses_updated_summaries(summaries, generator, rows):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        _routing.routing_scores(*tensors, _contracts._MINMAX_ROUTING)
+        _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING)
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
-        actual = _routing.routing_scores(*tensors, _contracts._MINMAX_ROUTING)
+        actual = _routing.routing_scores(*tensors, contracts.MINMAX_ROUTING)
     for _ in range(3):
         tensors[0].normal_(generator=generator)
         graph.replay()
@@ -260,7 +260,7 @@ def test_workspace_chunking_collapses_small_shapes_and_bounds_long_context_vram(
     triton.knobs.runtime.launch_enter_hook.add(_record_launch)
     try:
         _routing.packed_routes_from_summaries(
-            small_q, small_p, small_a, small_layout, _contracts._MINMAX_ROUTING
+            small_q, small_p, small_a, small_layout, contracts.MINMAX_ROUTING
         )
     finally:
         triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
@@ -276,7 +276,7 @@ def test_workspace_chunking_collapses_small_shapes_and_bounds_long_context_vram(
     )
     # Warm up Triton compilation before measuring peak memory.
     _routing.packed_routes_from_summaries(
-        long_q, long_p, long_a, long_layout, _contracts._MINMAX_ROUTING
+        long_q, long_p, long_a, long_layout, contracts.MINMAX_ROUTING
     )
     torch.cuda.synchronize()
     launches.clear()
@@ -285,7 +285,7 @@ def test_workspace_chunking_collapses_small_shapes_and_bounds_long_context_vram(
     triton.knobs.runtime.launch_enter_hook.add(_record_launch)
     try:
         routes = _routing.packed_routes_from_summaries(
-            long_q, long_p, long_a, long_layout, _contracts._MINMAX_ROUTING
+            long_q, long_p, long_a, long_layout, contracts.MINMAX_ROUTING
         )
     finally:
         triton.knobs.runtime.launch_enter_hook.remove(_record_launch)

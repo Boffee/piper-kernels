@@ -5,10 +5,10 @@ import torch
 from lib.sparse_piper import reference_prepared_query, reference_value_storage
 
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention._sparse_piper._prepared import (
-    _PreparedSparsePiperAttention,
-    _PreparedSparsePiperContext,
-    _PreparedSparsePiperQuery,
+from piper_kernels.attention._sparse_piper.contracts import (
+    PreparedBoundOperands,
+    PreparedContextOperands,
+    PreparedQueryOperands,
 )
 
 
@@ -26,7 +26,7 @@ def test_bounded_reference_selects_routes_dense_queries_and_valid_rows(
         -127, 128, (2, kv_heads, head_dim, 256), dtype=torch.int8, generator=generator
     )
     mean = torch.randn((2, kv_heads, 4, head_dim), dtype=torch.bfloat16, generator=generator)
-    context = _PreparedSparsePiperContext(
+    context = PreparedContextOperands(
         key=torch.zeros((2, kv_heads, 256, head_dim), dtype=torch.int8),
         value=reference_value_storage(value, value_format),
         value_format=value_format,
@@ -43,13 +43,13 @@ def test_bounded_reference_selects_routes_dense_queries_and_valid_rows(
         sparse_query_blocks=2,
         logical_sequence_length=256 if internal_padding else 193,
     )
-    query = _PreparedSparsePiperQuery(
+    query = PreparedQueryOperands(
         data=torch.zeros((2, 2, (4 - global_offset) * 64, head_dim), dtype=torch.int8),
         scale=torch.ones((2, 2, (4 - global_offset) * 2)),
         routes=torch.tensor([1, 1, 0], dtype=torch.uint16).repeat(2, 4 - global_offset, 1),
         global_block_offset=global_offset,
     )
-    prepared = _PreparedSparsePiperAttention(Mock(context=context), query)
+    prepared = PreparedBoundOperands(Mock(context=context), query)
     for batch in range(2):
         for head in range(2):
             kv_head = head // (2 // kv_heads)

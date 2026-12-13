@@ -23,14 +23,16 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import tensors_may_overlap, validate_positive_finite_float
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
 from piper_kernels.attention._piper import piper_attention
-from piper_kernels.attention._sparse_piper._contracts import (
+from piper_kernels.attention._sparse_piper import (
+    SparsePiperAttention,
+    sparse_piper_coarse_residual,
+)
+from piper_kernels.attention._sparse_piper.validation import (
     slice_force_blocks_for_heads,
     validate_block_lengths,
     validate_force_blocks,
     validate_sparse_query_blocks,
 )
-from piper_kernels.attention._sparse_piper.coarse import sparse_piper_coarse_residual
-from piper_kernels.attention._sparse_piper.dispatch import SparsePiperAttention
 from piper_kernels.attention._validation import (
     SINK_DTYPES,
     apply_attention_gate,

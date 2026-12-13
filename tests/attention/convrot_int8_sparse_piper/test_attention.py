@@ -17,7 +17,7 @@ from piper_kernels.attention._convrot_int8_sparse_piper import (
     value,
 )
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention._sparse_piper import _quantized_dispatch
+from piper_kernels.attention._sparse_piper import dispatch as sparse_dispatch
 
 from ._helpers import projection_available
 
@@ -176,7 +176,7 @@ def _run_sparse_piper_attention_from_quantized(  # noqa: PLR0913
     force_block_indices: torch.Tensor | None = None,
     force_block_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    context = _quantized_dispatch._prepare_quantized_sparse_piper_context(
+    context = sparse_dispatch.prepare_quantized_sparse_piper_context(
         *prepared_key,
         *prepared_value,
         attention._ratio_profile,
@@ -190,18 +190,18 @@ def _run_sparse_piper_attention_from_quantized(  # noqa: PLR0913
         force_block_indices=force_block_indices,
         force_block_counts=force_block_counts,
     )
-    prepared, coarse_output = _quantized_dispatch._prepare_quantized_sparse_piper_query(
+    prepared, coarse_output = sparse_dispatch.prepare_quantized_sparse_piper_query(
         context, *prepared_query, global_block_offset=0
     )
     query_tensor = prepared_query[0]
-    sequence_length = _quantized_dispatch._quantized_attention_output_sequence_length(
-        query_tensor, logical_sequence_length, block_lengths
+    sequence_length = (
+        query_tensor.shape[2] if block_lengths is not None else logical_sequence_length
     )
     output = query_tensor.new_empty(
         (query_tensor.shape[0], sequence_length, query_tensor.shape[1], query_tensor.shape[3]),
         dtype=torch.bfloat16,
     )
-    _quantized_dispatch._launch_quantized_sparse_piper_attention(
+    sparse_dispatch.launch_quantized_sparse_piper_attention(
         prepared,
         output.transpose(1, 2),
         coarse_output=coarse_output,

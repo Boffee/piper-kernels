@@ -7,14 +7,14 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
 from piper_kernels.attention._sparse_piper import (
-    _backend,
     _routing,
+    dispatch,
 )
 from piper_kernels.attention._sparse_piper._budget import (
     _normalize_head_keep_ratios,
     _resolve_route_layout,
 )
-from piper_kernels.attention._sparse_piper._contracts import _MEAN_ROUTING
+from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
 
 requires_native = pytest.mark.skipif(
     not sparse_piper_native_available(),
@@ -133,12 +133,12 @@ def test_full_keep_preserves_coarse_residual_without_selection(head_dim):
 def test_canonical_routes_cover_heads_tail_and_uint16_limit(blocks, device):
     routes = torch.empty((2, 3, 2 * blocks), dtype=torch.uint16, device=device)
     expected = torch.arange(blocks, dtype=torch.int32).repeat(2).to(torch.uint16).expand(2, 3, -1)
-    _backend.fill_full_keep_routes(routes, blocks)
+    dispatch.fill_full_keep_routes(routes, blocks)
     torch.testing.assert_close(routes.cpu(), expected, atol=0, rtol=0)
     if device == "cuda":
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            _backend.fill_full_keep_routes(routes, blocks)
+            dispatch.fill_full_keep_routes(routes, blocks)
         routes.zero_()
         graph.replay()
         torch.testing.assert_close(routes.cpu(), expected, atol=0, rtol=0)

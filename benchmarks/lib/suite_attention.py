@@ -10,16 +10,13 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperAttention, piper_attention
 from piper_kernels.attention._piper import dispatch as piper_attention_backend
-from piper_kernels.attention._sparse_piper._backend import (
-    require_attention_backend,
-    select_attention_backend,
-)
+from piper_kernels.attention._sparse_piper import dispatch as sparse_dispatch
 from piper_kernels.attention._sparse_piper._budget import (
     _normalize_head_keep_ratios,
     _resolve_route_layout,
 )
-from piper_kernels.attention._sparse_piper._contracts import routing_mode_from_name
 from piper_kernels.attention._sparse_piper._routing import packed_routes_from_sequences
+from piper_kernels.attention._sparse_piper.contracts import routing_mode_from_name
 
 from .attention import (
     AttentionConfig,
@@ -173,14 +170,14 @@ def _sparse_operation(case: AttentionCase, device: torch.device) -> Operation:
     def check(output: torch.Tensor) -> QualityCheck:
         validate_output_metadata(output, query_bshd.shape, query.dtype)
         output_bhsd = output.transpose(1, 2)
-        backend = require_attention_backend(query)
+        backend = sparse_dispatch.require_attention_backend(query)
         layout = _resolve_route_layout(_normalize_head_keep_ratios(ratios), blocks, device)
         routes = packed_routes_from_sequences(
             query,
             key[:, :, : blocks * 64],
             layout,
             routing_mode_from_name("minmax"),
-            skip_dense_routing=backend.skip_dense_routing,
+            skip_dense_routing=sparse_dispatch.skip_dense_routing_for(query, backend=backend),
         )
         prepared = backend.prepare(
             query,
@@ -242,7 +239,7 @@ def implementations(case: AttentionCase, device: torch.device) -> list[Implement
             reason = "Sparse Piper supports non-causal self-attention only"
         elif case.sequence < 64:
             reason = "Sparse Piper requires at least one complete K64 block"
-        elif select_attention_backend(torch.empty(0, device=device)) is None:
+        elif sparse_dispatch.select_attention_backend(torch.empty(0, device=device)) is None:
             reason = "No native sparse Piper backend for this device and installation"
         return [
             Implementation(

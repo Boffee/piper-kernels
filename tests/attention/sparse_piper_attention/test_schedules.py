@@ -10,10 +10,10 @@ from lib.sparse_piper import reference_prepared_query
 from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import (
-    _backend,
     _budget,
-    _contracts,
     _routing,
+    contracts,
+    dispatch,
 )
 from piper_kernels.attention._sparse_piper import _prepared as _prepared_mod
 
@@ -47,9 +47,9 @@ def _prepared(
         _budget._normalize_head_keep_ratios(ratios), blocks, query.device
     )
     routes = _routing.packed_routes_from_sequences(
-        query, key[:, :, : blocks * 64], layout, _contracts._MINMAX_ROUTING, block_lengths
+        query, key[:, :, : blocks * 64], layout, contracts.MINMAX_ROUTING, block_lengths
     )
-    backend = _backend.require_attention_backend(query)
+    backend = dispatch.require_attention_backend(query)
     prepared = backend.prepare(
         query,
         head_dim**-0.5,
@@ -112,7 +112,7 @@ def test_skip_dense_routing_matches_materialized_routes(sequence):
     # Prepared operands also exercise replay without rebuilding CPU metadata.
     direct = replace(
         prepared,
-        launch=_backend.require_attention_backend(prepared.context.key).bind_context(
+        launch=dispatch.require_attention_backend(prepared.context.key).bind_context(
             replace(prepared.context, routes_per_query=0)
         ),
         query=replace(prepared.query, routes=prepared.query.routes[:, :, :0].contiguous()),
@@ -159,7 +159,7 @@ def test_large_tile_preserves_odd_query_ranges_and_output_guards():
     routes = prepared.query.routes[:, :, :0].contiguous()
     direct = replace(
         prepared,
-        launch=_backend.require_attention_backend(prepared.context.key).bind_context(context),
+        launch=dispatch.require_attention_backend(prepared.context.key).bind_context(context),
         query=replace(prepared.query, routes=routes),
     )
     rows = sequence - 64
@@ -306,8 +306,8 @@ def _assert_manual_d128_routes_match_fp64(
         routes.contiguous(),
         context,
     )
-    manual_prepared = _prepared_mod._PreparedSparsePiperAttention(
-        _backend.require_attention_backend(context.key).bind_context(context), query
+    manual_prepared = contracts.PreparedBoundOperands(
+        dispatch.require_attention_backend(context.key).bind_context(context), query
     )
     manual_output = torch.empty((1, 1, 64, 128), device="cuda", dtype=torch.bfloat16)
     manual_prepared.launch(manual_prepared.query, manual_output)

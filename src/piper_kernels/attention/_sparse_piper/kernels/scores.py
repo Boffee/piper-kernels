@@ -1,22 +1,16 @@
-"""FP32 minmax summary scoring without an auxiliary global score matrix."""
+"""Pure Triton fused FP32 min/max routing-score kernel for Sparse Piper."""
 
-# Triton's JIT launch options are not represented in its Python signatures.
+# Triton JIT kernels accept compile-time constexprs outside Python type signatures.
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false
 
-import torch
+from __future__ import annotations
+
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_context
-
-from ._contracts import MinmaxScoreSchedule
-
-_DEFAULT_SCORE_SCHEDULE = MinmaxScoreSchedule(32, 64, 16)
-
 
 @triton.jit
-def _minmax_scores_kernel(
+def minmax_scores_kernel(
     query_ptr,
     primary_ptr,
     auxiliary_ptr,
@@ -40,6 +34,7 @@ def _minmax_scores_kernel(
     block_n: tl.constexpr,
     block_k: tl.constexpr,
 ):
+    """Contract paired D128 min/max block summaries into one FP32 score matrix."""
     batch_head = tl.program_id(2).to(tl.int64)
     batch, head = batch_head // heads, batch_head % heads
     rows = (tl.program_id(0) * block_m + tl.arange(0, block_m)).to(tl.int64)
@@ -91,46 +86,3 @@ def _minmax_scores_kernel(
         scores,
         mask=(rows[:, None] < query_blocks) & (columns[None, :] < key_blocks),
     )
-
-
-def minmax_scores(
-    query_summary: torch.Tensor,
-    key_primary: torch.Tensor,
-    key_aux: torch.Tensor,
-    *,
-    score_scale: float | None = None,
-    schedule: MinmaxScoreSchedule = _DEFAULT_SCORE_SCHEDULE,
-) -> torch.Tensor:
-    """Contract validated D128 summaries into one contiguous FP32 score tensor."""
-    batch, heads, query_blocks, _ = query_summary.shape
-    key_blocks = key_primary.shape[2]
-    block_m, block_n, block_k, lds_only_fences = schedule
-    output = query_summary.new_empty((batch, heads, query_blocks, key_blocks))
-    with device_context(query_summary.device):
-        _minmax_scores_kernel[
-            (triton.cdiv(query_blocks, block_m), triton.cdiv(key_blocks, block_n), batch * heads)
-        ](
-            query_summary,
-            key_primary,
-            key_aux,
-            output,
-            query_blocks,
-            key_blocks,
-            heads,
-            heads // key_primary.shape[1],
-            *query_summary.stride()[:3],
-            *key_primary.stride()[:3],
-            *key_aux.stride()[:3],
-            1.0 if score_scale is None else score_scale,
-            has_score_scale=score_scale is not None,
-            block_m=block_m,
-            block_n=block_n,
-            block_k=block_k,
-            num_warps=4,
-            num_stages=1,
-            **lds_only_fence_options(lds_only_fences),
-        )
-    return output
-
-
-__all__ = ["minmax_scores"]

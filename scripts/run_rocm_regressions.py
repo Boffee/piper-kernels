@@ -60,7 +60,7 @@ def _check_environment() -> None:
         _backend as fusion,
     )
     from piper_kernels.attention._piper import dispatch as dense  # noqa: PLC0415
-    from piper_kernels.attention._sparse_piper import _backend as attention  # noqa: PLC0415
+    from piper_kernels.attention._sparse_piper import dispatch as attention  # noqa: PLC0415
     from piper_kernels.ops._conv3d.convrot.int8 import dispatch as convolution  # noqa: PLC0415
     from piper_kernels.ops._linear.convrot.int8 import dispatch as linear  # noqa: PLC0415
 

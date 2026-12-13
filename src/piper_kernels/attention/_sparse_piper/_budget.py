@@ -1,4 +1,4 @@
-"""Semantic head budgets and private packed-route layout resolution."""
+"""Semantic head budgets, opaque ratio profiles, and packed-route layout resolution."""
 
 from __future__ import annotations
 
@@ -7,13 +7,59 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import torch
+from torch._custom_class_base import CustomClassBase
+from torch._library.opaque_object import MemberType, register_custom_class
 
 from piper_kernels._validation import validate_finite_float
 
-from ._contracts import _SparsePiperRatioProfile
-
 _RATIO_SCALE = 1_000_000
 _UINT16_ROUTE_CAPACITY = 1 << 16
+
+
+# Runtime ratio configuration opaque to Dynamo except for head count and mode.
+# Consumers carry ``cudagraph_unsafe`` because automatic CUDA graph replay does
+# not guard symbolic custom-class values; explicit CUDA graphs remain valid for
+# a fixed profile.
+@dataclass(frozen=True, slots=True)
+class _SparsePiperRatioProfile(CustomClassBase):
+    """Normalized fixed-point ratios; construct from validated Python configuration."""
+
+    units: tuple[int, ...]
+    is_scalar: bool = False
+
+    @property
+    def num_heads(self) -> int:
+        """Number of query heads covered by the profile (1 when scalar-broadcast)."""
+        return len(self.units)
+
+    @property
+    def is_zero(self) -> bool:
+        """Return whether every head keeps zero score-picked blocks (caller routes only)."""
+        return bool(self.units) and all(unit == 0 for unit in self.units)
+
+    def expand_units(self, heads: int) -> tuple[int, ...]:
+        """Return concrete per-head fixed-point units for ``heads`` query heads."""
+        if self.is_scalar:
+            return self.units * heads
+        if len(self.units) != heads:
+            raise ValueError("sparse Piper ratio profile must contain one value per head")
+        return self.units
+
+
+def _profile_guards(profile: _SparsePiperRatioProfile) -> list[int]:
+    return [profile.num_heads, int(profile.is_scalar), int(profile.is_zero)]
+
+
+register_custom_class(
+    _SparsePiperRatioProfile,
+    typ="symbolic",
+    guard_fn=_profile_guards,
+    members={
+        "num_heads": MemberType.USE_REAL,
+        "is_scalar": MemberType.USE_REAL,
+        "is_zero": MemberType.USE_REAL,
+    },
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +69,8 @@ class _ResolvedRouteLayout:
     head_keep_blocks: torch.Tensor
     route_head_offsets: torch.Tensor
     routes_per_query: int
+    head_keep_block_values: tuple[int, ...] | None = None
+    route_head_offset_values: tuple[int, ...] | None = None
 
     def keeps_all_blocks(self, sparse_key_blocks: int) -> bool:
         """Recognize a full physical budget without inspecting device values."""
@@ -55,13 +103,13 @@ def _normalize_head_keep_ratios(
         if head_keep_ratios.dtype is torch.bool or not head_keep_ratios.is_floating_point():
             raise TypeError("sparse Piper head keep ratios must use a floating-point dtype")
         if head_keep_ratios.ndim == 0:
-            return (_normalize_ratio_value(float(head_keep_ratios.detach().cpu().item())),)
+            return (_normalize_ratio_value(float(head_keep_ratios.detach().item())),)
         if head_keep_ratios.ndim != 1 or head_keep_ratios.numel() < 1:
             raise ValueError(
                 "sparse Piper head keep ratios must be a scalar or nonempty 1-D vector"
             )
         ratios: tuple[float, ...] = tuple(
-            float(value) for value in head_keep_ratios.detach().cpu().tolist()
+            float(value) for value in head_keep_ratios.detach().tolist()
         )
     else:
         if isinstance(head_keep_ratios, (str, bytes)):
@@ -187,4 +235,6 @@ def _resolve_route_layout(
         head_keep_blocks=metadata[:heads],
         route_head_offsets=metadata[heads:],
         routes_per_query=values[-1],
+        head_keep_block_values=values[:heads],
+        route_head_offset_values=values[heads:],
     )

@@ -10,7 +10,7 @@ from piper_kernels.attention._convrot_int8_projection._validation import (
 from piper_kernels.attention._fusion import _sparse_output as output_common
 from piper_kernels.attention._fusion._validation import resolve_head_dim
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS
-from piper_kernels.attention._sparse_piper._contracts import validate_routing_mode
+from piper_kernels.attention._sparse_piper.contracts import validate_routing_mode
 
 from . import _backend
 

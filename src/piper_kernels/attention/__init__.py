@@ -10,9 +10,7 @@ from ._sparse_indexer import (
     sparse_indexer_topk,
     update_sparse_indexer_keys_,
 )
-from ._sparse_piper._contracts import SparseRouting
-from ._sparse_piper.coarse import sparse_piper_coarse_residual
-from ._sparse_piper.dispatch import SparsePiperAttention
+from ._sparse_piper import SparsePiperAttention, SparseRouting, sparse_piper_coarse_residual
 from ._trellis_kv import (
     TrellisKVPagePool,
     freeze_trellis_kv_pages_,

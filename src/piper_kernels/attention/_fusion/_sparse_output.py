@@ -13,10 +13,11 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
     ValueFormat,
     padded_sequence_length,
 )
-from piper_kernels.attention._sparse_piper import _contracts, _quantized_dispatch
-from piper_kernels.attention._sparse_piper._contracts import (
-    _MEAN_ROUTING,
-    _SparsePiperRatioProfile,
+from piper_kernels.attention._sparse_piper import dispatch as sparse_dispatch
+from piper_kernels.attention._sparse_piper import validation as sparse_validation
+from piper_kernels.attention._sparse_piper._budget import _SparsePiperRatioProfile
+from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
+from piper_kernels.attention._sparse_piper.validation import (
     validate_block_lengths,
     validate_output_dtype,
 )
@@ -32,9 +33,9 @@ ChunkProjector = output_pipeline.ChunkProjector
 CoarseGateChunkProjector = output_pipeline.AuxiliaryChunkProjector
 type QueryChunkProjector = Callable[[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
 
-output_sequence_length = _quantized_dispatch._quantized_attention_output_sequence_length
-validate_force_blocks = _contracts.validate_force_blocks
-validate_output_metadata = _quantized_dispatch.validate_quantized_attention_output
+output_sequence_length = sparse_validation.quantized_attention_output_sequence_length
+validate_force_blocks = sparse_validation.validate_force_blocks
+validate_output_metadata = sparse_validation.validate_quantized_attention_output
 
 
 def has_optional_operands(
@@ -155,7 +156,7 @@ def allocate_value_storage(
 class _PreparedAttentionContext:
     """Global launch state for query chunks that have not been projected yet."""
 
-    quantized_context: _quantized_dispatch._PreparedQuantizedSparsePiperContext
+    quantized_context: sparse_dispatch.PreparedQuantizedSparsePiperContext
     sequence_length: int
     coarse_gate: torch.Tensor | None
     sinks: torch.Tensor | None = None
@@ -199,7 +200,7 @@ def prepare_attention_context(  # noqa: PLR0913, PLR0917
         coarse_key_blocks is not None
     ) != has_coarse_gate:
         raise ValueError("coarse output requires a coarse gate, scale, and key block scope")
-    quantized_context = _quantized_dispatch._prepare_quantized_sparse_piper_context(
+    quantized_context = sparse_dispatch.prepare_quantized_sparse_piper_context(
         key,
         key_scale,
         key_center,
@@ -272,14 +273,14 @@ def launch_projected_query_chunk(
 ) -> None:
     """Project, route, and launch sparse attention for one sequence window."""
     query, query_scale, query_summary = project_query_chunk(global_start, rows)
-    local_attention, coarse_output = _quantized_dispatch._prepare_quantized_sparse_piper_query(
+    local_attention, coarse_output = sparse_dispatch.prepare_quantized_sparse_piper_query(
         prepared.quantized_context,
         query,
         query_scale,
         query_summary,
         global_block_offset=global_start // TILE_ROWS,
     )
-    _quantized_dispatch._launch_quantized_sparse_piper_attention(
+    sparse_dispatch.launch_quantized_sparse_piper_attention(
         local_attention,
         attention_chunk.transpose(1, 2),
         coarse_output=coarse_output,

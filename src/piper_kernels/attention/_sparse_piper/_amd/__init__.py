@@ -1,1 +1,1 @@
-"""AMD-specific sparse-Piper instructions and execution policy."""
+"""AMD RDNA4 Sparse Piper Attention backend."""

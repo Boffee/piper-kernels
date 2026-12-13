@@ -193,7 +193,7 @@ token-major `[batch, sequence, heads, features]` layout and GQA head relationshi
 `coarse_gate` must match `query`'s shape, dtype, and device. Pass `routing="mean"` or
 `"minmax"` and a finite positive `coarse_scale`; `coarse_key_blocks` defaults to all
 available blocks and supports compact tails and `block_lengths`. See
-[coarse.py](../src/piper_kernels/attention/_sparse_piper/coarse.py).
+[ops.py](../src/piper_kernels/attention/_sparse_piper/ops.py).
 Fused `projected_attention` paths can accumulate fine and coarse outputs in FP32 before
 casting, so outputs can differ slightly from standalone addition.
 

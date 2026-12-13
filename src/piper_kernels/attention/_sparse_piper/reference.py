@@ -13,14 +13,14 @@ from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS as _B
 from piper_kernels.attention._validation import fold_attention_sink
 
 from ._budget import _normalize_ratio_profile, _resolve_route_layout
-from ._contracts import (
+from ._routing import PackedRoutes, packed_routes_from_sequences
+from .contracts import routing_mode_from_name
+from .validation import (
     build_portable_force_block_bitmask,
     normalize_per_query_routes,
-    routing_mode_from_name,
     valid_block_rows,
     validate_force_blocks,
 )
-from ._routing import PackedRoutes, packed_routes_from_sequences
 
 _RECURRENCE_ROWS = 128
 _P_UINT8_RANGE = 255.0
@@ -543,3 +543,9 @@ def reference_exact_sparse_attention(  # noqa: PLR0913
                     value.dtype
                 )
     return output
+
+
+__all__ = [
+    "reference_exact_sparse_attention",
+    "reference_sparse_piper_attention",
+]

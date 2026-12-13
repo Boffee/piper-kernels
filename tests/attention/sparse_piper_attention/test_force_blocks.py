@@ -7,13 +7,13 @@ import torch
 from _accelerators import sparse_piper_native_available
 
 from piper_kernels.attention import SparsePiperAttention
-from piper_kernels.attention._sparse_piper import _backend
+from piper_kernels.attention._sparse_piper import dispatch
 from piper_kernels.attention._sparse_piper._budget import _ResolvedRouteLayout
-from piper_kernels.attention._sparse_piper._contracts import validate_force_blocks
 from piper_kernels.attention._sparse_piper._routing import (
     PackedRouteAndCoarseBuilder,
     PackedRouteBuilder,
 )
+from piper_kernels.attention._sparse_piper.validation import validate_force_blocks
 
 from ._coarse_reference import coarse_attention
 
@@ -82,7 +82,7 @@ def test_forced_routes_keep_exact_budget_and_scores(device, ties, num_key_blocks
         query_blocks=6,
         sparse_key_blocks=num_key_blocks,
         device=device,
-        force_block_mask=_backend.build_force_block_bitmask(
+        force_block_mask=dispatch.build_force_block_bitmask(
             ids.to(device), counts.to(device), num_key_blocks
         ),
     )
@@ -107,7 +107,7 @@ def test_forced_routes_leave_coarse_attention_unchanged(device):
         query_blocks=4,
         sparse_key_blocks=8,
         device=device,
-        force_block_mask=_backend.build_force_block_bitmask(ids, counts, 8),
+        force_block_mask=dispatch.build_force_block_bitmask(ids, counts, 8),
     )
     builder.write(scores, query_block_offset=0)
     result = builder.finish()
@@ -262,8 +262,8 @@ def test_graph_replay_reads_mutated_forced_ids_and_counts():
         )
 
     launched: dict[str, list[Any]] = {
-        "_scatter_force_block_bits": [],
-        "_single_load_radix_select_packed_routes_kernel": [],
+        "scatter_force_block_bits_kernel": [],
+        "single_load_radix_select_packed_routes_kernel": [],
     }
 
     def record_launch(metadata: Any) -> None:

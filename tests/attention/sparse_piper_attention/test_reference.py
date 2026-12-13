@@ -6,11 +6,11 @@ from piper_kernels.attention._sparse_piper._budget import (
     _normalize_head_keep_ratios,
     _resolve_route_layout,
 )
-from piper_kernels.attention._sparse_piper._contracts import _MINMAX_ROUTING
 from piper_kernels.attention._sparse_piper._routing import (
     PackedRoutes,
     packed_routes_from_sequences,
 )
+from piper_kernels.attention._sparse_piper.contracts import MINMAX_ROUTING as _MINMAX_ROUTING
 from piper_kernels.attention._sparse_piper.reference import (
     reference_exact_sparse_attention,
     reference_sparse_piper_attention,

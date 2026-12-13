@@ -7,11 +7,11 @@ from lib.sparse_piper import reference_prepared_query, reference_value_storage
 
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 from piper_kernels.attention._sparse_piper import (
-    _backend,
     _budget,
-    _contracts,
     _prepared,
     _routing,
+    contracts,
+    dispatch,
 )
 from piper_kernels.attention._sparse_piper.reference import reference_sparse_piper_attention
 
@@ -26,7 +26,7 @@ pytestmark = [
 
 @pytest.mark.parametrize("sequence", [64, 65, 127, 128, 193, 320])
 @pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("routing_mode", [_contracts._MINMAX_ROUTING, _contracts._MEAN_ROUTING])
+@pytest.mark.parametrize("routing_mode", [contracts.MINMAX_ROUTING, contracts.MEAN_ROUTING])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_fused_amd_matches_reference(sequence, routing_mode, head_dim, dtype):
     generator = torch.Generator(device="cuda").manual_seed(913 + sequence)
@@ -39,7 +39,7 @@ def test_fused_amd_matches_reference(sequence, routing_mode, head_dim, dtype):
         _budget._normalize_head_keep_ratios((0.5, 1.0)), blocks, q.device
     )
     routes = _routing.packed_routes_from_sequences(q, k[:, :, : blocks * 64], layout, routing_mode)
-    backend = _backend.require_attention_backend(q)
+    backend = dispatch.require_attention_backend(q)
     prepared = backend.prepare(
         q,
         head_dim**-0.5,
@@ -137,8 +137,8 @@ def test_long_context_local_query_matches_fp64(global_query_block, head_dim):
         context,
         global_block_offset=global_query_block,
     )
-    prepared = _prepared._PreparedSparsePiperAttention(
-        _backend.require_attention_backend(context.key).bind_context(context), query
+    prepared = contracts.PreparedBoundOperands(
+        dispatch.require_attention_backend(context.key).bind_context(context), query
     )
     rows = min(64, sequence - global_query_block * 64)
     guarded = torch.full((heads * rows * head_dim + 16,), -123, device="cuda", dtype=torch.bfloat16)
@@ -169,8 +169,8 @@ def test_fused_amd_partial_chunk_bias_boundary_matches_reference(kept, head_dim)
         _budget._normalize_head_keep_ratios((kept / blocks,) * heads), blocks, q.device
     )
     assert layout.head_keep_blocks.tolist() == [kept] * heads
-    routes = _routing.packed_routes_from_sequences(q, k, layout, _contracts._MINMAX_ROUTING)
-    backend = _backend.require_attention_backend(q)
+    routes = _routing.packed_routes_from_sequences(q, k, layout, contracts.MINMAX_ROUTING)
+    backend = dispatch.require_attention_backend(q)
     prepared = backend.prepare(
         q,
         head_dim**-0.5,
@@ -323,7 +323,7 @@ def test_amd_prepare_operands_edge_shapes_summaries_and_attention(
             operand.masked_fill_(~valid, float("nan"))
         q_ref, k_ref, v_ref = (torch.where(valid, t, 0) for t in (q_ref, k_ref, v_ref))
 
-    backend = _backend.require_attention_backend(q)
+    backend = dispatch.require_attention_backend(q)
     opts = {
         "sparse_key_blocks": sparse_key_blocks,
         "combined_key": k,
@@ -374,7 +374,7 @@ def test_amd_prepare_operands_edge_shapes_summaries_and_attention(
         q_ref,
         k_ref[:, :, : sparse_key_blocks * 64],
         route_layout,
-        _contracts._MINMAX_ROUTING,
+        contracts.MINMAX_ROUTING,
         lengths,
     )
     prepared = ops_sum.with_routes(
@@ -408,7 +408,7 @@ def test_amd_prepare_operands_edge_shapes_summaries_and_attention(
 
 
 def test_amd_prepare_operands_empty_batch_and_single_row_tail():
-    backend = _backend.require_attention_backend(
+    backend = dispatch.require_attention_backend(
         torch.empty((1, 2, 64, 64), device="cuda", dtype=torch.bfloat16)
     )
     empty_q = torch.empty((0, 3, 65, 64), device="cuda", dtype=torch.bfloat16)
