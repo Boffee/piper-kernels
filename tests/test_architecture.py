@@ -340,6 +340,8 @@ _INFERENCE_HOST_READBACK_MAX: dict[str, int] = {
 _HOST_FILE_LEVEL_NOQA_ALLOWLIST: frozenset[str] = frozenset(
     {
         "src/piper_kernels/ops/_ffn/_convrot_int8.py",
+        "src/piper_kernels/ops/_moe/_ops.py",
+        "src/piper_kernels/ops/_moe/reference.py",
     }
 )
 
@@ -369,6 +371,9 @@ _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
 _SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_piper/_backend.py": 1,
     "src/piper_kernels/ops/_linear/_multi_gemv_triton.py": 1,
+    "src/piper_kernels/ops/_moe/_compile.py": 1,
+    "src/piper_kernels/ops/_moe/_int8_triton.py": 2,
+    "src/piper_kernels/ops/_moe/triton.py": 5,
     "src/piper_kernels/weights/_convrot/int8/triton.py": 4,
     "src/piper_kernels/weights/trellis/_triton.py": 1,
 }

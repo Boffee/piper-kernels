@@ -38,11 +38,11 @@ from piper_kernels.attention._validation import (
     validate_attention_gate,
     validate_attention_sinks,
 )
-from piper_kernels.ops._linear._ops import (
-    _validate_prepared_compatibility,
+from piper_kernels.ops._linear.ops import (
     linear,
     linear_projections,
 )
+from piper_kernels.ops._linear.validation import validate_prepared_compatibility
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
@@ -1451,7 +1451,7 @@ def _validate_and_plan(  # noqa: PLR0913
     input_operands: tuple[torch.Tensor | None, ...]
     if prepared is not None:
         for weight in primary_weights:
-            _validate_prepared_compatibility(prepared, weight)
+            validate_prepared_compatibility(prepared, weight)
         input_operands = (prepared.data, prepared.scale)
     else:
         input_operands = (cast(torch.Tensor, input),)

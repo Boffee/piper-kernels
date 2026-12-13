@@ -10,9 +10,9 @@ from piper_kernels._input_activations import (
 from piper_kernels._rms_norm import NormGateType, ResidualScaleMode, rms_norm
 
 from ._conv3d._ops import SpatialPaddingMode, conv3d
-from ._ffn._ops import ffn
+from ._ffn import ffn
 from ._hyper_connections import hc_gate_mix, hc_prepare, mhc_combine, mhc_prepare
-from ._linear._ops import (
+from ._linear import (
     LinearProjectionSpec,
     linear,
     linear_projections,
