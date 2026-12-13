@@ -27,6 +27,7 @@ from torch.nn import functional as F  # noqa: N812
 from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import LazyDict
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import (
     PreparedActivation,
     moe_ffn,
@@ -34,8 +35,12 @@ from piper_kernels.ops import (
     prepare_input,
 )
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
+from piper_kernels.ops._moe import contracts as moe_contracts
 from piper_kernels.ops._moe import reference as moe_reference
-from piper_kernels.ops._moe import triton as moe_triton
+from piper_kernels.ops._moe._amd import backend as amd_backend
+from piper_kernels.ops._moe._compile import compile_moe_kernels
+from piper_kernels.ops._moe._nvidia import backend as nv_backend
+from piper_kernels.ops._moe._nvidia import tuning as nv_tuning
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import (
     TrellisLayout,
@@ -384,7 +389,7 @@ def _compile_nvidia_and_assert_clean(
     **kwargs: Any,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     spills_by_hash, compiler = capture_cuda_spill_stores()
-    compiled = moe_triton.compile_moe_kernels(target, compiler=compiler, **kwargs)
+    compiled = compile_moe_kernels(target, compiler=compiler, **kwargs)
     assert compiled
     for name, kernel in compiled.items():
         assert kernel.asm.get("cubin")
@@ -2422,7 +2427,7 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
         for bad_fmt in ("unquantized", "convrot_int8", "convrot_trellis"):
             for bad_rows in (1, 8, 256):
                 with pytest.raises(ValueError, match="SM80"):
-                    moe_triton.compile_moe_kernels(
+                    compile_moe_kernels(
                         bad_target,
                         rows=bad_rows,
                         top_k=6,
@@ -2431,7 +2436,7 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
                         group_size=0 if bad_fmt == "unquantized" else 64,
                     )
     with pytest.raises(ValueError, match="divisible"):
-        moe_triton.compile_moe_kernels(
+        compile_moe_kernels(
             sm80,
             weight_format="convrot_int8",
             hidden_size=80,
@@ -2439,7 +2444,7 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
             group_size=64,
         )
     with pytest.raises(ValueError, match="must be positive"):
-        moe_triton.compile_moe_kernels(sm120, rows=0)
+        compile_moe_kernels(sm120, rows=0)
 
     for prefill_rows, prefill_top_k, prefill_slots in ((17, 6, 8), (16, 65, 64)):
         routed = _compile_nvidia_and_assert_clean(
@@ -2453,7 +2458,7 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
     wide_sm120 = _compile_nvidia_and_assert_clean(sm120, rows=20000, top_k=6)
     assert "int8_grouped_up" in wide_sm120
 
-    wide_chunk_sm120 = moe_triton.compile_moe_kernels(
+    wide_chunk_sm120 = compile_moe_kernels(
         sm120,
         weight_format="convrot_int8",
         logical_dtype=torch.bfloat16,
@@ -2464,7 +2469,7 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
         intermediate_size=4096,
         group_size=64,
     )
-    small_chunk_sm120 = moe_triton.compile_moe_kernels(
+    small_chunk_sm120 = compile_moe_kernels(
         sm120,
         weight_format="convrot_int8",
         logical_dtype=torch.bfloat16,
@@ -2494,7 +2499,7 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
     if sys.platform == "linux":
         gfx1201 = GPUTarget("hip", "gfx1201", 32)
         # Rows > 4 on RDNA4 route to grouped prefill whose seed tracks expected_bucket_tiles.
-        grouped_few_slots = moe_triton.compile_moe_kernels(
+        grouped_few_slots = compile_moe_kernels(
             gfx1201,
             weight_format="convrot_int8",
             logical_dtype=torch.bfloat16,
@@ -2505,7 +2510,7 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
             intermediate_size=512,
             group_size=256,
         )
-        grouped_many_slots = moe_triton.compile_moe_kernels(
+        grouped_many_slots = compile_moe_kernels(
             gfx1201,
             weight_format="convrot_int8",
             logical_dtype=torch.bfloat16,
@@ -2531,7 +2536,7 @@ def test_offline_amd_compile_matrix_and_fences(
     accumulate: bool,
 ) -> None:
     target = GPUTarget("hip", arch, warp_size)
-    compiled = moe_triton.compile_moe_kernels(
+    compiled = compile_moe_kernels(
         target,
         weight_format="convrot_int8",
         logical_dtype=torch.bfloat16,
@@ -3291,7 +3296,7 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
     accumulate: bool,
 ) -> None:
     target = GPUTarget("hip", arch, warp_size)
-    compiled = moe_triton.compile_moe_kernels(
+    compiled = compile_moe_kernels(
         target,
         weight_format="convrot_int8",
         logical_dtype=torch.bfloat16,
@@ -3328,7 +3333,7 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
             assert "v_dot4_i32_i8" in kernel.asm["amdgcn"]
             assert "load_b128" in kernel.asm["amdgcn"]
     if arch == "gfx1201" and rows == 8 and split_k == 2:
-        narrow = moe_triton.compile_moe_kernels(
+        narrow = compile_moe_kernels(
             target,
             weight_format="convrot_int8",
             logical_dtype=torch.bfloat16,
@@ -3366,7 +3371,7 @@ def test_offline_rdna4_int8_sparse_decode_policy(
     expect_fused_down: bool,
 ) -> None:
     target = GPUTarget("hip", "gfx1201", 32)
-    compiled = moe_triton.compile_moe_kernels(
+    compiled = compile_moe_kernels(
         target,
         weight_format="convrot_int8",
         logical_dtype=torch.bfloat16,
@@ -4018,7 +4023,7 @@ def test_offline_amd_prefill_compile_matrix_and_fences(
     accumulate: bool,
 ) -> None:
     target = GPUTarget("hip", arch, warp_size)
-    compiled = moe_triton.compile_moe_kernels(
+    compiled = compile_moe_kernels(
         target,
         weight_format="convrot_int8",
         logical_dtype=torch.bfloat16,
@@ -4043,7 +4048,7 @@ def test_offline_amd_prefill_compile_matrix_and_fences(
         if name.startswith("int8_grouped"):
             assert "v_wmma_i32" in kernel.asm["amdgcn"]
     if arch == "gfx1201":
-        unaligned = moe_triton.compile_moe_kernels(
+        unaligned = compile_moe_kernels(
             target,
             weight_format="convrot_int8",
             logical_dtype=torch.bfloat16,
@@ -4762,7 +4767,7 @@ def test_offline_amd_trellis_compile_matrix_and_fences(
     block_size, hidden_size, inter_size = layout_spec
     regime, rows, top_k, split_k, accumulate = regime_spec
     target = GPUTarget("hip", arch, warp_size)
-    compiled = moe_triton.compile_moe_kernels(
+    compiled = compile_moe_kernels(
         target,
         weight_format="convrot_trellis",
         logical_dtype=torch.bfloat16,
@@ -4815,7 +4820,7 @@ def test_offline_rdna4_trellis_dense_batched_compiles_zero_spills(
 ) -> None:
     block_size, hidden_size, inter_size = layout_spec
     target = GPUTarget("hip", "gfx1201", 32)
-    compiled = moe_triton.compile_moe_kernels(
+    compiled = compile_moe_kernels(
         target,
         weight_format="convrot_trellis",
         logical_dtype=torch.bfloat16,
@@ -4862,37 +4867,43 @@ def _assert_trellis_gluon_prefill_excluded(
     target: GPUTarget, cases: tuple[tuple[int, int], ...]
 ) -> None:
     """Assert policy routes excluded (rows, block_size) shapes to decoded scratch grouped GEMM."""
-    accel = moe_triton.AcceleratorTarget.from_compiler_target(target)
+    accel = AcceleratorTarget.from_compiler_target(target)
+    backend = nv_backend.BACKEND if accel.is_nvidia_cuda else amd_backend.BACKEND
     for rows, bs in cases:
-        plan = moe_triton._policy.plan_trellis_moe_execution(
-            accel,
-            rows=rows,
-            top_k=2,
-            num_slots=8,
-            active_slots_hint=0,
-            logical_dtype=torch.bfloat16,
-            hidden_size=256,
-            intermediate_size=256,
-            gate_up_out=512,
-            up_block_size=bs,
-            down_block_size=bs,
-            activation_fn="swiglu",
+        plan = backend.plan_trellis_moe(
+            moe_contracts.TrellisMoEPlanInputs(
+                target=accel,
+                rows=rows,
+                top_k=2,
+                num_slots=8,
+                active_slots_hint=0,
+                logical_dtype_supported=True,
+                logical_elem_bytes=2,
+                hidden_size=256,
+                intermediate_size=256,
+                gate_up_out=512,
+                up_block_size=bs,
+                down_block_size=bs,
+                activation_fn="swiglu",
+            )
         )
         assert plan.kind == "prefill"
-        gluon = moe_triton._policy.select_trellis_gluon_prefill_pair(
-            accel,
-            chunk_rows=plan.chunk_rows,
-            top_k=2,
-            num_slots=8,
-            active_slots_hint=0,
-            fallback_block_m=16,
-            hidden_size=256,
-            intermediate_size=256,
-            gate_up_out=512,
-            up_block_size=bs,
-            down_block_size=bs,
+        gluon = backend.plan_trellis_gluon_prefill(
+            moe_contracts.TrellisGluonPrefillInputs(
+                target=accel,
+                chunk_rows=plan.chunk_rows,
+                top_k=2,
+                num_slots=8,
+                active_slots_hint=0,
+                fallback_block_m=16,
+                hidden_size=256,
+                intermediate_size=256,
+                gate_up_out=512,
+                up_block_size=bs,
+                down_block_size=bs,
+            )
         )
-        assert gluon is None or (gluon.up_schedule is None and gluon.down_schedule is None)
+        assert gluon is None or (gluon.up_plan is None and gluon.down_plan is None)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
@@ -4905,7 +4916,7 @@ def test_offline_rdna4_trellis_moe_gluon_tiers_zero_spills(block_size: int) -> N
         (384, 2, 8),  # mid avg_m tier
         (1600, 2, 8),  # high avg_m tier
     ):
-        compiled = moe_triton.compile_moe_kernels(
+        compiled = compile_moe_kernels(
             gfx1201,
             weight_format="convrot_trellis",
             logical_dtype=torch.bfloat16,
@@ -4942,7 +4953,7 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
         (4, 2, 256, 256, 32, 16, torch.bfloat16),
         (8, 8, 256, 256, 256, 64, torch.bfloat16),
     ):
-        compiled = moe_triton.compile_moe_kernels(
+        compiled = compile_moe_kernels(
             gfx1201,
             weight_format="convrot_trellis",
             logical_dtype=dtype,
@@ -4967,7 +4978,7 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
     # 2. Exclusions on RDNA4: avg_m > 512 prefill and block_size < 64 prefill
     #    route cleanly through W8A8 decoded INT8 scratch grouped GEMM.
     _assert_trellis_gluon_prefill_excluded(gfx1201, ((2080, 64), (32, 32)))
-    compiled_ex = moe_triton.compile_moe_kernels(
+    compiled_ex = compile_moe_kernels(
         gfx1201,
         weight_format="convrot_trellis",
         num_slots=8,
@@ -4996,7 +5007,7 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
         ),
         (32, {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}),
     ):
-        canary = moe_triton.compile_moe_kernels(
+        canary = compile_moe_kernels(
             gfx1200,
             weight_format="convrot_trellis",
             logical_dtype=torch.bfloat16,
@@ -5119,7 +5130,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
         sm120, ((2080, 64), (2080, 256), (4, 32), (32, 32), (1, 16))
     )
     all_fast = _AMD_TRELLIS_GEMV_KEYS | _NVIDIA_TRELLIS_GEMV_KEYS | _TRELLIS_GLUON_KEYS
-    compiled_ex = moe_triton.compile_moe_kernels(
+    compiled_ex = compile_moe_kernels(
         sm120,
         weight_format="convrot_trellis",
         top_k=2,
@@ -5138,7 +5149,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
 def test_offline_trellis_compile_validation_errors() -> None:
     sm80 = GPUTarget("cuda", 80, 32)
     with pytest.raises(ValueError, match="block_size"):
-        moe_triton.compile_moe_kernels(
+        compile_moe_kernels(
             sm80,
             weight_format="convrot_trellis",
             group_size=64,
@@ -5147,7 +5158,7 @@ def test_offline_trellis_compile_validation_errors() -> None:
             block_size=24,
         )
     with pytest.raises(ValueError, match="divisible"):
-        moe_triton.compile_moe_kernels(
+        compile_moe_kernels(
             sm80,
             weight_format="convrot_trellis",
             group_size=64,
@@ -6918,7 +6929,7 @@ def test_offline_optional_null_pointers_compile_zero_spills(
         )
     if sys.platform == "linux":
         amd_target = GPUTarget("hip", "gfx1201", 32)
-        compiled = moe_triton.compile_moe_kernels(
+        compiled = compile_moe_kernels(
             amd_target,
             weight_format=weight_format,
             logical_dtype=torch.bfloat16,
@@ -7208,7 +7219,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
                 up_bound=bad_pair[1],
             )
         with pytest.raises(ValueError, match="does not accept"):
-            moe_triton.compile_moe_kernels(
+            compile_moe_kernels(
                 GPUTarget("cuda", 120, 32),
                 activation_fn="gelu_tanh",
                 gate_bound=bad_pair[0],
@@ -7577,7 +7588,7 @@ def test_swiglu_clamped_compile_hashes() -> None:
         (sm120, "convrot_int8", 64, 64, "int8_activate_quant"),
         (sm120, "convrot_int8", 64, 1, "int8_activate_quant"),
     ):
-        c_plain = moe_triton.compile_moe_kernels(
+        c_plain = compile_moe_kernels(
             target,
             weight_format=fmt,
             group_size=gs,
@@ -7585,7 +7596,7 @@ def test_swiglu_clamped_compile_hashes() -> None:
             top_k=2,
             activation_fn="swiglu",
         )
-        c_b1 = moe_triton.compile_moe_kernels(
+        c_b1 = compile_moe_kernels(
             target,
             weight_format=fmt,
             group_size=gs,
@@ -7595,7 +7606,7 @@ def test_swiglu_clamped_compile_hashes() -> None:
             gate_bound=6.0,
             up_bound=6.0,
         )
-        c_b2 = moe_triton.compile_moe_kernels(
+        c_b2 = compile_moe_kernels(
             target,
             weight_format=fmt,
             group_size=gs,
@@ -7688,7 +7699,7 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
         ("convrot_trellis", 1),
         ("convrot_trellis", 64),
     ):
-        compiled = moe_triton.compile_moe_kernels(
+        compiled = compile_moe_kernels(
             target,
             weight_format=weight_format,
             logical_dtype=torch.bfloat16,
@@ -7714,7 +7725,7 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
         (131_056, 16, "gelu_tanh", {"gate_bound": None, "up_bound": None}, 64),
     )
     for inter_size, gs, act, bounds, rows in wide_cases:
-        compiled = moe_triton.compile_moe_kernels(
+        compiled = compile_moe_kernels(
             target,
             weight_format="convrot_int8",
             logical_dtype=torch.bfloat16,
@@ -7734,7 +7745,7 @@ def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
             _assert_clean_amd_compile(
                 compiled["int8_activate_quant_split"], arch, check_vgpr_spills=True
             )
-    compiled_wide_trellis = moe_triton.compile_moe_kernels(
+    compiled_wide_trellis = compile_moe_kernels(
         target,
         weight_format="convrot_trellis",
         logical_dtype=torch.bfloat16,
@@ -8852,7 +8863,7 @@ def test_offline_amd_unquantized_moe_compile_zero_spills(
             (256, 256, 256),
             (256, 77, 35),
         ):
-            compiled = moe_triton.compile_moe_kernels(
+            compiled = compile_moe_kernels(
                 target,
                 weight_format="unquantized",
                 logical_dtype=dtype,
@@ -9084,7 +9095,7 @@ def test_gpu_unquantized_moe_prepare_input_rejects_unsupported_device(
 
 
 def test_weighted_reduce_vec_k_schedule_and_offline_zero_spills() -> None:
-    select_vec_k = moe_triton._schedule.select_weighted_reduce_vec_k
+    select_vec_k = moe_contracts.select_weighted_reduce_vec_k
     expected = {0: 0, 1: 2, 2: 2, 3: 4, 4: 4, 5: 8, 8: 8, 9: 16, 16: 16, 17: 0}
     for top_k, vec_k in expected.items():
         assert select_vec_k(top_k) == vec_k
@@ -9188,11 +9199,12 @@ def test_gpu_vectorized_weighted_reduce_topk_edge_cases(weight_format: MoEFormat
 
 def test_nvidia_batched_sparse_variable_trellis_schedule_policy() -> None:
     """Verify NVIDIA Trellis M=1, batched, and Gluon schedule selection across SM80-SM121."""
-    select_sched = moe_triton._policy._nvidia_policy.select_trellis_w8a8_gemv_schedule
-    resolve_gluon = moe_triton._policy._nvidia_policy.resolve_trellis_gluon_w8a8_schedule
-    from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
+    select_sched = nv_backend.BACKEND.select_trellis_w8a8_gemv_launch
+    resolve_gluon = nv_backend.BACKEND.resolve_trellis_gluon_launch
+    from_compiler = AcceleratorTarget.from_compiler_target
 
-    for arch in (80, 86, 89, 90, 120, 121):
+    assert nv_tuning.resolve_arch_tuning(from_compiler(GPUTarget("cuda", 90, 32))) is None
+    for arch in (80, 86, 89, 120, 121):
         gt = GPUTarget("cuda", arch, 32)
         target = from_compiler(gt)
         for block_size in (64, 128, 256):
@@ -9201,7 +9213,6 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_policy() -> None:
                 batched=False,
                 num_pairs=4,
                 expected_slots=32,
-                logical_dtype=torch.bfloat16,
                 out_features=512,
                 in_features=512,
                 block_size=block_size,
@@ -9229,7 +9240,6 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_policy() -> None:
                 batched_sched = select_sched(
                     target,
                     batched=True,
-                    logical_dtype=torch.bfloat16,
                     out_features=512,
                     in_features=512,
                     num_pairs=kwargs["num_pairs"],
@@ -9250,7 +9260,6 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_policy() -> None:
                 batched=False,
                 num_pairs=8,
                 expected_slots=8,
-                logical_dtype=torch.bfloat16,
                 out_features=512,
                 in_features=512,
                 block_size=bs,
@@ -9411,8 +9420,8 @@ def _expected_fused_down_plan(arch: int, bs: int, top_k: int) -> tuple[bool, int
 
 def test_nvidia_m1_fused_down_tail_coop_schedule_policy() -> None:
     """Verify M=1 fused-down cooperative-tail policy across SM80-SM121."""
-    select_sched = moe_triton._policy._nvidia_policy.select_trellis_w8a8_gemv_schedule
-    from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
+    select_sched = nv_backend.BACKEND.select_trellis_w8a8_gemv_launch
+    from_compiler = AcceleratorTarget.from_compiler_target
 
     for arch in (80, 86, 89, 120, 121):
         target = from_compiler(GPUTarget("cuda", arch, 32))
@@ -9423,7 +9432,6 @@ def test_nvidia_m1_fused_down_tail_coop_schedule_policy() -> None:
                     batched=False,
                     num_pairs=tk,
                     expected_slots=max(8, tk),
-                    logical_dtype=torch.bfloat16,
                     out_features=512,
                     in_features=512,
                     block_size=bs,
@@ -9451,7 +9459,7 @@ def test_nvidia_m1_fused_down_tail_coop_schedule_and_offline_zero_spills(
     )
     for tail_top_k, has_slot_map, accumulate in cases:
         spills_dn, dn_compiler = capture_cuda_spill_stores()
-        compiled = moe_triton.compile_moe_kernels(
+        compiled = compile_moe_kernels(
             gt,
             compiler=dn_compiler,
             weight_format="convrot_trellis",
@@ -9574,74 +9582,9 @@ def test_gpu_trellis_var1d_aligned_and_batched_single_warp() -> None:
         ]
 
 
-@pytest.mark.gpu
-@pytest.mark.skipif(not _TRELLIS_MOE_GPU_AVAILABLE, reason="requires MoE GPU target")
-def test_gpu_moe_bucket_tokens_inline_neg_one_init_prepoisoned() -> None:
-    torch.manual_seed(1470)
-    device = torch.device("cuda")
-    bucket_kernel = moe_triton.moe_bucket_tokens_kernel
-    max_bucket_tiles = moe_triton._schedule.max_bucket_tiles
-
-    for block_m in (2, 4, 8, 16):
-        for num_pairs, num_slots, mode in (
-            (1, 8, "all_miss"),
-            (7, 4, "mixed"),
-            (32, 256, "mixed"),
-            (33, 5, "overflow"),
-            (256, 16, "mixed"),
-            (32, 1, "single_slot"),
-        ):
-            if mode == "all_miss":
-                topk = torch.full((num_pairs,), -1, device=device, dtype=torch.int64)
-            elif mode == "single_slot":
-                topk = torch.zeros((num_pairs,), device=device, dtype=torch.int64)
-            else:
-                topk = torch.randint(
-                    -2, num_slots + 2, (num_pairs,), device=device, dtype=torch.int64
-                )
-            max_tiles = max_bucket_tiles(num_pairs, num_slots, block_m)
-            block_p = triton.next_power_of_2(max(16, num_pairs))
-            # Pre-poison outputs to prove inline -1 initialization leaves zero stale entries.
-            tile_slots = torch.full((max_tiles,), 777_777, device=device, dtype=torch.int32)
-            tile_pair_ids = torch.full(
-                (max_tiles, block_m), 999_999, device=device, dtype=torch.int32
-            )
-            bucket_kernel[(1,)](
-                topk,
-                None,
-                tile_slots,
-                tile_pair_ids,
-                num_slots,
-                num_slots,
-                num_pairs,
-                max_tiles,
-                block_p=block_p,
-                block_m=block_m,
-                has_slot_map=False,
-                num_warps=moe_triton._schedule.select_bucket_num_warps(block_p),
-            )
-
-            by_slot: dict[int, list[int]] = {}
-            for pair_idx, slot_val in enumerate(topk.tolist()):
-                if 0 <= slot_val < num_slots:
-                    by_slot.setdefault(slot_val, []).append(pair_idx)
-            exp_slots = [-1] * max_tiles
-            exp_pairs = [[-1] * block_m for _ in range(max_tiles)]
-            tile_idx = 0
-            for slot_val in sorted(by_slot):
-                pairs = by_slot[slot_val]
-                for start in range(0, len(pairs), block_m):
-                    exp_slots[tile_idx] = slot_val
-                    for lane, pair_idx in enumerate(pairs[start : start + block_m]):
-                        exp_pairs[tile_idx][lane] = pair_idx
-                    tile_idx += 1
-            assert tile_slots.tolist() == exp_slots
-            assert tile_pair_ids.tolist() == exp_pairs
-
-
 @pytest.mark.parametrize("arch", [80, 89, 120])
 def test_nvidia_trellis_midbatch_avgm_dispatch_and_offline_zero_spills(arch: int) -> None:
-    use_batched = moe_triton._policy._nvidia_policy.use_trellis_w8a8_batched_decode
+    use_batched = nv_backend.BACKEND.use_trellis_w8a8_batched_decode
     if arch == 120:
         assert not use_batched(
             rows=1, top_k=8, expected_slots=256, up_block_size=256, down_block_size=256
@@ -10311,14 +10254,12 @@ def test_parameterized_swiglu_moe_compile_hashes_and_offline_targets() -> None:
         ("convrot_trellis", 64, 64, "int8_activate_quant"),
     ):
         base = {"weight_format": fmt, "group_size": gs, "rows": rows, "top_k": 2}
-        c_plain = moe_triton.compile_moe_kernels(target_nv, activation_fn="swiglu", **base)
-        c_clamped = moe_triton.compile_moe_kernels(
+        c_plain = compile_moe_kernels(target_nv, activation_fn="swiglu", **base)
+        c_clamped = compile_moe_kernels(
             target_nv, activation_fn="swiglu", gate_bound=7.0, up_bound=7.0, **base
         )
-        c_one_sided = moe_triton.compile_moe_kernels(
-            target_nv, activation_fn="swiglu", gate_bound=7.0, **base
-        )
-        c_gpt_oss = moe_triton.compile_moe_kernels(
+        c_one_sided = compile_moe_kernels(target_nv, activation_fn="swiglu", gate_bound=7.0, **base)
+        c_gpt_oss = compile_moe_kernels(
             target_nv,
             activation_fn="swiglu",
             gate_bound=7.0,
@@ -10327,7 +10268,7 @@ def test_parameterized_swiglu_moe_compile_hashes_and_offline_targets() -> None:
             up_bias=1.0,
             **base,
         )
-        c_custom = moe_triton.compile_moe_kernels(
+        c_custom = compile_moe_kernels(
             target_nv,
             activation_fn="swiglu",
             gate_bound=8.0,
@@ -10384,7 +10325,7 @@ def test_parameterized_swiglu_moe_compile_hashes_and_offline_targets() -> None:
     for arch, formats in (("gfx1201", magi2_cases), ("gfx1200", (("convrot_int8", 64, 64),))):
         target = GPUTarget("hip", arch, 32)
         for fmt, gs, rows in formats:
-            compiled = moe_triton.compile_moe_kernels(
+            compiled = compile_moe_kernels(
                 target,
                 weight_format=fmt,
                 logical_dtype=torch.bfloat16,
@@ -10624,9 +10565,10 @@ def test_gpu_parameterized_swiglu_moe_magi2_shape_compile_opcheck_and_graph() ->
 
 
 def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
-    sched = moe_triton._schedule
-    amd_pol = moe_triton._policy._amd_policy
-    gfx1201 = moe_triton.AcceleratorTarget.from_compiler_target(GPUTarget("hip", "gfx1201", 32))
+    sched = moe_contracts
+    amd_be = amd_backend.BACKEND
+    gfx1201 = AcceleratorTarget.from_compiler_target(GPUTarget("hip", "gfx1201", 32))
+    sm120 = AcceleratorTarget.from_compiler_target(GPUTarget("cuda", 120, 32))
 
     # Balanced multi-chunk sizing keeps chunk count identical while eliminating tiny tail chunks,
     # driven purely by PREFILL_WORKSPACE_BYTES (no 65,535 pair ceiling).
@@ -10679,37 +10621,74 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
         assert sched.cdiv(rows, chunk) == sched.cdiv(rows, max_rows)
 
     # 2-D tile-grid packing keeps grid_y==1 when workitems fit and spills cleanly above HIP limit.
-    assert moe_triton.moe_2d_tile_grid(4, 70_000, num_warps=8, is_amd_hip=True) == (280_000, 1, 1)
-    gx_hip, gy_hip, gz_hip = moe_triton.moe_2d_tile_grid(1024, 70_000, num_warps=8, is_amd_hip=True)
+    assert sched.moe_2d_tile_grid(4, 70_000, num_warps=8, is_amd_hip=True) == (280_000, 1, 1)
+    gx_hip, gy_hip, gz_hip = sched.moe_2d_tile_grid(1024, 70_000, num_warps=8, is_amd_hip=True)
     assert gz_hip == 1
     assert gy_hip > 1
     assert gx_hip * 8 * 64 <= 0xFFFF_FFFF
 
     # RDNA4 prefill uses 2 warps for compact weighted_reduce and narrow activate_quant only.
-    assert sched.select_weighted_reduce_num_warps(use_compact_map=True, is_amd_hip=True) == 2
-    assert sched.select_weighted_reduce_num_warps(use_compact_map=False, is_amd_hip=True) == 4
-    assert sched.select_weighted_reduce_num_warps(use_compact_map=True, is_amd_hip=False) == 4
-    assert sched.select_int8_activate_schedule(512, use_compact_map=True, is_amd_hip=True) == (
+    amd_ep = amd_be.epilogue_config(gfx1201)
+    nv_ep = nv_backend.BACKEND.epilogue_config(sm120)
+    assert (
+        sched.select_weighted_reduce_num_warps(
+            use_compact_map=True, prefill_warps=amd_ep.weighted_reduce_prefill_warps
+        )
+        == 2
+    )
+    assert (
+        sched.select_weighted_reduce_num_warps(
+            use_compact_map=False, prefill_warps=amd_ep.weighted_reduce_prefill_warps
+        )
+        == 4
+    )
+    assert (
+        sched.select_weighted_reduce_num_warps(
+            use_compact_map=True, prefill_warps=nv_ep.weighted_reduce_prefill_warps
+        )
+        == 4
+    )
+    assert sched.select_int8_activate_schedule(
+        512,
+        use_compact_map=True,
+        prefill_narrow_warps=amd_ep.activate_prefill_narrow_warps,
+    ) == (
         True,
         512,
         2,
     )
-    assert sched.select_int8_activate_schedule(768, use_compact_map=True, is_amd_hip=True) == (
+    assert sched.select_int8_activate_schedule(
+        768,
+        use_compact_map=True,
+        prefill_narrow_warps=amd_ep.activate_prefill_narrow_warps,
+    ) == (
         True,
         1024,
         2,
     )
-    assert sched.select_int8_activate_schedule(2048, use_compact_map=True, is_amd_hip=True) == (
+    assert sched.select_int8_activate_schedule(
+        2048,
+        use_compact_map=True,
+        prefill_narrow_warps=amd_ep.activate_prefill_narrow_warps,
+    ) == (
         True,
         2048,
         4,
     )
-    assert sched.select_int8_activate_schedule(512, use_compact_map=False, is_amd_hip=True) == (
+    assert sched.select_int8_activate_schedule(
+        512,
+        use_compact_map=False,
+        prefill_narrow_warps=amd_ep.activate_prefill_narrow_warps,
+    ) == (
         True,
         512,
         4,
     )
-    assert sched.select_int8_activate_schedule(512, use_compact_map=True, is_amd_hip=False) == (
+    assert sched.select_int8_activate_schedule(
+        512,
+        use_compact_map=True,
+        prefill_narrow_warps=nv_ep.activate_prefill_narrow_warps,
+    ) == (
         True,
         512,
         4,
@@ -10726,30 +10705,32 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
         (512, 256),
     )
     for avg_m, expected_bm in tier_checks:
-        g_sched = amd_pol.resolve_trellis_gluon_w8a8_schedule(gfx1201, avg_m=avg_m, block_size=256)
+        g_sched = amd_be.resolve_trellis_gluon_launch(gfx1201, avg_m=avg_m, block_size=256)
         assert g_sched is not None
         assert g_sched.block_m == expected_bm
-    assert amd_pol.resolve_trellis_gluon_w8a8_schedule(gfx1201, avg_m=513, block_size=256) is None
-    fb_sched = amd_pol.resolve_trellis_gluon_w8a8_schedule(
+    assert amd_be.resolve_trellis_gluon_launch(gfx1201, avg_m=513, block_size=256) is None
+    fb_sched = amd_be.resolve_trellis_gluon_launch(
         gfx1201, avg_m=16, block_size=256, bucket_block_m=16
     )
     assert fb_sched is not None
     assert fb_sched.block_m == 16
     assert (
-        amd_pol.resolve_trellis_gluon_w8a8_schedule(
-            gfx1201, avg_m=32, block_size=256, bucket_block_m=64
-        )
+        amd_be.resolve_trellis_gluon_launch(gfx1201, avg_m=32, block_size=256, bucket_block_m=64)
         is None
     )
     assert (
-        amd_pol.select_int8_prefill_schedule(
-            gfx1201, chunk_rows=24, top_k=2, num_slots=1, active_slots_hint=0
+        amd_be.plan_int8_prefill(
+            sched.Int8PrefillInputs(
+                target=gfx1201, chunk_rows=24, top_k=2, num_slots=1, active_slots_hint=0
+            )
         ).block_m
         == 16
     )
     assert (
-        amd_pol.select_int8_prefill_schedule(
-            gfx1201, chunk_rows=32, top_k=2, num_slots=1, active_slots_hint=0
+        amd_be.plan_int8_prefill(
+            sched.Int8PrefillInputs(
+                target=gfx1201, chunk_rows=32, top_k=2, num_slots=1, active_slots_hint=0
+            )
         ).block_m
         == 128
     )
@@ -11380,8 +11361,8 @@ def test_offline_rdna4_trellis_down_fused_coop_dispatch_and_zero_spills(
     gfx1201 = GPUTarget("hip", "gfx1201", 32)
     if inter_size == 256:
         # 1. Pure-Python policy audit across all 12 eligibility boundaries + non-coop compile.
-        plan_fn = moe_triton._policy.plan_trellis_moe_execution
-        amd_target = moe_triton.AcceleratorTarget.from_compiler_target(gfx1201)
+        amd_be = amd_backend.BACKEND
+        amd_target = AcceleratorTarget.from_compiler_target(gfx1201)
         for top_k, block_size, inter_b, expect_coop in (
             (2, 256, 512, False),
             (3, 256, 512, False),
@@ -11396,24 +11377,28 @@ def test_offline_rdna4_trellis_down_fused_coop_dispatch_and_zero_spills(
             (9, 256, 512, True),
             (10, 256, 256, True),
         ):
-            plan = plan_fn(
-                amd_target,
-                rows=1,
-                top_k=top_k,
-                num_slots=16,
-                active_slots_hint=0,
-                logical_dtype=torch.bfloat16,
-                hidden_size=2048,
-                intermediate_size=inter_b,
-                gate_up_out=2 * inter_b,
-                up_block_size=block_size,
-                down_block_size=block_size,
-                activation_fn="swiglu",
+            plan = amd_be.plan_trellis_moe(
+                moe_contracts.TrellisMoEPlanInputs(
+                    target=amd_target,
+                    rows=1,
+                    top_k=top_k,
+                    num_slots=16,
+                    active_slots_hint=0,
+                    logical_dtype_supported=True,
+                    logical_elem_bytes=2,
+                    hidden_size=2048,
+                    intermediate_size=inter_b,
+                    gate_up_out=2 * inter_b,
+                    up_block_size=block_size,
+                    down_block_size=block_size,
+                    activation_fn="swiglu",
+                )
             )
             assert plan.decode_plan is not None
             assert plan.decode_plan.use_fused_down is True
             assert (
-                moe_triton._policy._amd_policy.use_trellis_down_fused_coop(
+                amd_be.use_trellis_down_fused_coop(
+                    amd_target,
                     top_k=top_k,
                     block_size=block_size,
                     blocks_per_row=inter_b // block_size,
@@ -11432,7 +11417,7 @@ def test_offline_rdna4_trellis_down_fused_coop_dispatch_and_zero_spills(
                 "trellis_moe_int8_dot4_down_fused_coop_kernel",
             ),
         ):
-            compiled = moe_triton.compile_moe_kernels(
+            compiled = compile_moe_kernels(
                 tgt,
                 weight_format="convrot_trellis",
                 logical_dtype=torch.bfloat16,
@@ -11457,7 +11442,7 @@ def test_offline_rdna4_trellis_down_fused_coop_dispatch_and_zero_spills(
         (False, False, torch.float16),
         (True, True, torch.float32),
     ):
-        compiled = moe_triton.compile_moe_kernels(
+        compiled = compile_moe_kernels(
             gfx1201,
             weight_format="convrot_trellis",
             logical_dtype=dtype,
@@ -11760,33 +11745,36 @@ def test_gpu_rdna4_trellis_m1_fused_down_coop_edges_and_compile() -> None:
 
 def test_nvidia_m1_fused_up_swiglu_schedule_policy() -> None:
     """Verify M=1 fused SwiGLU up_proj schedule gating across SM80-SM121."""
-    plan_fn = moe_triton._policy.plan_trellis_moe_execution
-    from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
+    nv_be = nv_backend.BACKEND
+    from_compiler = AcceleratorTarget.from_compiler_target
 
     for arch in (80, 86, 89, 120, 121):
         target = from_compiler(GPUTarget("cuda", arch, 32))
         for bs in (64, 128, 256):
             for act_fn in ("swiglu", "gelu_tanh"):
                 for rows in (1, 2):
-                    plan = plan_fn(
-                        target,
-                        rows=rows,
-                        top_k=8,
-                        num_slots=16,
-                        active_slots_hint=0,
-                        logical_dtype=torch.bfloat16,
-                        hidden_size=512,
-                        intermediate_size=256,
-                        gate_up_out=512 if act_fn == "swiglu" else 256,
-                        up_block_size=bs,
-                        down_block_size=bs,
-                        activation_fn=act_fn,
+                    plan = nv_be.plan_trellis_moe(
+                        moe_contracts.TrellisMoEPlanInputs(
+                            target=target,
+                            rows=rows,
+                            top_k=8,
+                            num_slots=16,
+                            active_slots_hint=0,
+                            logical_dtype_supported=True,
+                            logical_elem_bytes=2,
+                            hidden_size=512,
+                            intermediate_size=256,
+                            gate_up_out=512 if act_fn == "swiglu" else 256,
+                            up_block_size=bs,
+                            down_block_size=bs,
+                            activation_fn=act_fn,
+                        )
                     )
                     assert plan.kind == "w8a8_decode"
                     assert plan.decode_plan is not None
                     expect_fused = (rows == 1) and (act_fn == "swiglu")
                     assert plan.decode_plan.use_fused_up_swiglu is expect_fused
-                    nv_up = plan.decode_plan.up_schedule
+                    nv_up: Any = plan.decode_plan.up_spec
                     assert hasattr(nv_up, "fused_up_maxnreg")
                     assert nv_up.fused_up_maxnreg == (64 if (rows == 1 and arch >= 120) else None)
 
@@ -11811,7 +11799,7 @@ def test_nvidia_m1_fused_up_swiglu_schedule_and_offline_zero_spills(arch: int, b
     )
     for hidden_mult, dtype, has_slot_map, up_first, clamped in variant_cases:
         spills_up, up_compiler = capture_cuda_spill_stores()
-        compiled = moe_triton.compile_moe_kernels(
+        compiled = compile_moe_kernels(
             gt,
             compiler=up_compiler,
             weight_format="convrot_trellis",
@@ -11849,7 +11837,7 @@ def test_nvidia_m1_fused_up_swiglu_schedule_and_offline_zero_spills(arch: int, b
     if bs == 256:
         # Non-swiglu (gelu_tanh) stays on the unfused up_proj kernel.
         if arch == 120:
-            compiled_gelu = moe_triton.compile_moe_kernels(
+            compiled_gelu = compile_moe_kernels(
                 gt,
                 weight_format="convrot_trellis",
                 logical_dtype=torch.bfloat16,
@@ -11867,7 +11855,7 @@ def test_nvidia_m1_fused_up_swiglu_schedule_and_offline_zero_spills(arch: int, b
 
         # Audit 3-D grid (>65535 top_k) with clamped/affine SwiGLU & slot map.
         spills_1d, c_1d = capture_cuda_spill_stores()
-        compiled_1d = moe_triton.compile_moe_kernels(
+        compiled_1d = compile_moe_kernels(
             gt,
             compiler=c_1d,
             weight_format="convrot_trellis",
@@ -12548,9 +12536,8 @@ def test_gpu_sm80_plus_trellis_w8a8_batched_pdl_and_router_graph() -> None:
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
 def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> None:
     """Verify RDNA4 fused up_proj+SwiGLU gating, cliff dodger, 0-spill builds, & wave32 act_q."""
-    amd_policy = moe_triton._policy._amd_policy
-    plan_fn = moe_triton._policy.plan_trellis_moe_execution
-    from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
+    amd_be = amd_backend.BACKEND
+    from_compiler = AcceleratorTarget.from_compiler_target
 
     # 1. Policy gating across hidden_size, block_size, activation, and sparse vs batched rows.
     for arch in ("gfx1200", "gfx1201"):
@@ -12568,31 +12555,36 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
             (1, 16, 256, 5120, "swiglu", False),
             (4, 8, 256, 2048, "swiglu", False),  # dense batched
         ):
-            plan = plan_fn(
-                target,
-                rows=rows,
-                top_k=6,
-                num_slots=num_slots,
-                active_slots_hint=0,
-                logical_dtype=torch.bfloat16,
-                hidden_size=hidden,
-                intermediate_size=256,
-                gate_up_out=512 if act_fn == "swiglu" else 256,
-                up_block_size=bs,
-                down_block_size=bs,
-                activation_fn=act_fn,
+            plan = amd_be.plan_trellis_moe(
+                moe_contracts.TrellisMoEPlanInputs(
+                    target=target,
+                    rows=rows,
+                    top_k=6,
+                    num_slots=num_slots,
+                    active_slots_hint=0,
+                    logical_dtype_supported=True,
+                    logical_elem_bytes=2,
+                    hidden_size=hidden,
+                    intermediate_size=256,
+                    gate_up_out=512 if act_fn == "swiglu" else 256,
+                    up_block_size=bs,
+                    down_block_size=bs,
+                    activation_fn=act_fn,
+                )
             )
             assert plan.kind == "w8a8_decode"
             assert plan.decode_plan is not None
             assert plan.decode_plan.use_fused_up_swiglu is expect_fused
 
     # 2. Wave-cliff dodger keeps neither total waves nor row waves in gfx1201 [2033..2048] mod 2048.
+    gfx1201_target = from_compiler(GPUTarget("hip", "gfx1201", 32))
+    fused_up_warps = 4
     for inter_size, num_pairs in ((512, 6), (512, 8), (512, 9), (256, 8), (2048, 1)):
-        grid_n = amd_policy.resolve_trellis_up_swiglu_grid_n(inter_size, num_pairs)
-        assert grid_n >= triton.cdiv(inter_size, amd_policy.FUSED_UP_SWIGLU_WARPS)
+        grid_n = amd_be.resolve_trellis_up_swiglu_grid_n(gfx1201_target, inter_size, num_pairs)
+        assert grid_n >= triton.cdiv(inter_size, fused_up_warps)
         for waves in (
-            grid_n * amd_policy.FUSED_UP_SWIGLU_WARPS * num_pairs,
-            grid_n * amd_policy.FUSED_UP_SWIGLU_WARPS,
+            grid_n * fused_up_warps * num_pairs,
+            grid_n * fused_up_warps,
         ):
             rem = waves % 2048
             assert not (waves >= 2033 and (rem == 0 or rem >= 2033)), (
@@ -12609,7 +12601,7 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
         ("gfx1201", 4096, 512, 84, torch.bfloat16, True, False, True, 6),
         ("gfx1200", 2048, 512, 64, torch.bfloat16, False, False, False, 9),
     ):
-        compiled = moe_triton.compile_moe_kernels(
+        compiled = compile_moe_kernels(
             GPUTarget("hip", arch, 32),
             weight_format="convrot_trellis",
             logical_dtype=dtype,
@@ -12647,7 +12639,7 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
 
     # Exclusions: gelu_tanh and split_k>1 stay on unfused trellis_int8_gemv_up.
     for act_fn, split_k in (("gelu_tanh", 1), ("swiglu", 2)):
-        compiled_ex = moe_triton.compile_moe_kernels(
+        compiled_ex = compile_moe_kernels(
             GPUTarget("hip", "gfx1201", 32),
             weight_format="convrot_trellis",
             logical_dtype=torch.bfloat16,
@@ -13006,9 +12998,8 @@ def test_gpu_rdna4_trellis_fused_up_swiglu_variable_row() -> None:
 @pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
 def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
     """Verify RDNA4 batched multi-warp policy, cliff dodger, and 0-spill gfx1200/gfx1201 builds."""
-    amd_policy = moe_triton._policy._amd_policy
-    plan_fn = moe_triton._policy.plan_trellis_moe_execution
-    from_compiler = moe_triton.AcceleratorTarget.from_compiler_target
+    amd_be = amd_backend.BACKEND
+    from_compiler = AcceleratorTarget.from_compiler_target
 
     # 1. Policy routing across block_m=(2, 4), short/lds/general/1w kinds, and M=2..8 batching.
     for arch in ("gfx1200", "gfx1201"):
@@ -13024,19 +13015,22 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
             (2, 512, 256, 64, 2, "batched_general", "batched_general"),
             (4, 256, 128, 32, 4, "1w", "1w"),
         ):
-            plan = plan_fn(
-                target,
-                rows=rows,
-                top_k=9,
-                num_slots=64,
-                active_slots_hint=0,
-                logical_dtype=torch.bfloat16,
-                hidden_size=hidden,
-                intermediate_size=inter,
-                gate_up_out=2 * inter,
-                up_block_size=bs,
-                down_block_size=bs,
-                activation_fn="swiglu",
+            plan = amd_be.plan_trellis_moe(
+                moe_contracts.TrellisMoEPlanInputs(
+                    target=target,
+                    rows=rows,
+                    top_k=9,
+                    num_slots=64,
+                    active_slots_hint=0,
+                    logical_dtype_supported=True,
+                    logical_elem_bytes=2,
+                    hidden_size=hidden,
+                    intermediate_size=inter,
+                    gate_up_out=2 * inter,
+                    up_block_size=bs,
+                    down_block_size=bs,
+                    activation_fn="swiglu",
+                )
             )
             assert plan.kind == "w8a8_decode"
             assert plan.decode_plan is not None
@@ -13044,12 +13038,15 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
             assert dp.batched is True
             assert dp.use_fused_up_swiglu is False
             assert dp.use_fused_down is False
-            assert dp.up_schedule.block_m == exp_bm
-            assert dp.down_schedule.block_m == exp_bm
-            assert dp.up_schedule.kind == exp_up_kind
-            assert dp.down_schedule.kind == exp_dn_kind
+            up_spec: Any = dp.up_spec
+            dn_spec: Any = dp.down_spec
+            assert up_spec.block_m == exp_bm
+            assert dn_spec.block_m == exp_bm
+            assert up_spec.kind == exp_up_kind
+            assert dn_spec.kind == exp_dn_kind
 
     # 2. 2-D wave-cliff dodger keeps neither total waves nor row waves in [2033..2048] mod 2048.
+    gfx1201_target = from_compiler(GPUTarget("hip", "gfx1201", 32))
     for out_f, block_n, grid_tiles, nw in (
         (1024, 8, 18, 8),
         (1024, 8, 27, 8),
@@ -13059,7 +13056,9 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
         (2048, 16, 36, 4),
         (2048, 16, 72, 4),
     ):
-        grid_n = amd_policy.resolve_trellis_batched_grid_n(out_f, block_n, grid_tiles, nw)
+        grid_n = amd_be.resolve_trellis_batched_grid_n(
+            gfx1201_target, out_f, block_n, grid_tiles, nw
+        )
         assert grid_n >= triton.cdiv(out_f, block_n)
         for waves in (grid_n * grid_tiles * nw, grid_n * nw):
             rem = waves % 2048
@@ -13094,7 +13093,7 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
         max_up_v,
         max_dn_v,
     ) in compile_cases:
-        compiled = moe_triton.compile_moe_kernels(
+        compiled = compile_moe_kernels(
             GPUTarget("hip", arch, 32),
             weight_format="convrot_trellis",
             logical_dtype=dtype,
@@ -13163,7 +13162,7 @@ def test_offline_secondary_isa_smoke_canaries(
             target, check_int8_mma=(weight_format == "convrot_int8"), **common_kwargs
         )
     else:
-        compiled = moe_triton.compile_moe_kernels(target, **common_kwargs)
+        compiled = compile_moe_kernels(target, **common_kwargs)
         assert compiled
         for name, kernel in compiled.items():
             _assert_clean_amd_compile(

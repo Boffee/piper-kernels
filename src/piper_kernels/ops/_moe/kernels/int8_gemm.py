@@ -1,37 +1,23 @@
-"""ConvRot INT8 W8A8 MoE Triton kernels and leaf kernel launchers."""
+"""Pure Triton ConvRot INT8 MoE activation-quantization and grouped GEMM kernels."""
 
-# Triton's JIT launcher, constexpr arguments, and wide kernel signatures are not
-# fully represented by Python typing rules.
+# Triton's JIT constexpr args and wide kernel signatures are not fully modeled by static typing.
 # pyright: reportArgumentType=false, reportCallIssue=false, reportIndexIssue=false
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
-import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._input_activations import ActivationSpec
-from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
     gdc_wait,
     int8_scale_from_max,
     swizzle_grouped_pid,
 )
-from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import GFX120X_ARCHITECTURES, AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8.kernels.gemm import _accumulate_int8_tile
-from piper_kernels.weights._convrot import triton as convrot_backend
 from piper_kernels.weights._convrot.int8.triton import _quantize_int8
 
-from . import _schedule
-from ._routing_triton import (
-    PrefillBuckets,
-    _load_activate_rotate_tile,
-    _resolve_slot,
-)
+from .routing import _load_activate_rotate_tile, _resolve_slot
 
 
 @triton.jit(
@@ -271,182 +257,6 @@ def int8_moe_quantize_split_kernel(
     tl.store(q_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), quantized, mask=k_valid)
 
 
-@dataclass(frozen=True, slots=True)
-class Int8ActivateConfig:
-    """Resolved launch/compile schedule for ``int8_moe_activate_quant_kernel``."""
-
-    single_tile: bool
-    block_k: int
-    num_warps: int
-    grid_x: int | torch.SymInt
-    split_i: bool
-    use_warp32: bool
-    use_pdl: bool
-    fence_opts: dict[str, object]
-
-
-def resolve_int8_activate_config(
-    target: AcceleratorTarget,
-    *,
-    intermediate_size: int,
-    num_pairs: int,
-    group_size: int,
-    use_compact_map: bool,
-) -> Int8ActivateConfig:
-    """Return shared runtime/offline launch options for ``int8_moe_activate_quant_kernel``."""
-    single_tile, block_k, num_warps = _schedule.select_int8_activate_schedule(
-        intermediate_size,
-        use_compact_map=use_compact_map,
-        is_amd_hip=target.is_amd_hip,
-    )
-    split_i = _schedule.use_int8_activate_split(num_pairs, intermediate_size)
-    use_warp32, num_warps, grid_x, warp32_opts = (
-        convrot_backend.warp32_launch_config(
-            target, num_pairs, block_k, group_size, default_num_warps=num_warps
-        )
-        if group_size > 0
-        else (False, num_warps, num_pairs, {})
-    )
-    use_pdl = target.supports_pdl and (not use_compact_map) and (not split_i)
-    fence_opts = (
-        warp32_opts
-        if warp32_opts
-        else amd_compiler_workarounds.lds_only_fence_options(
-            target.is_hip_architecture(*GFX120X_ARCHITECTURES)
-        )
-    )
-    if use_pdl:
-        fence_opts = {**fence_opts, "launch_pdl": True}
-    return Int8ActivateConfig(
-        single_tile=single_tile,
-        block_k=block_k,
-        num_warps=num_warps,
-        grid_x=grid_x,
-        split_i=split_i,
-        use_warp32=use_warp32,
-        use_pdl=use_pdl,
-        fence_opts=fence_opts,
-    )
-
-
-def launch_int8_activate_quant(
-    mid: torch.Tensor,
-    routing_ids: torch.Tensor,
-    expert_to_slot: torch.Tensor | None,
-    q_out: torch.Tensor,
-    scale_out: torch.Tensor,
-    *,
-    intermediate_size: int,
-    group_size: int,
-    num_experts: int,
-    num_slots: int,
-    activation: ActivationSpec,
-    has_slot_map: bool,
-    use_compact_map: bool,
-    target: AcceleratorTarget,
-) -> None:
-    num_pairs = mid.shape[0]
-    if num_pairs == 0:
-        return
-    cfg = resolve_int8_activate_config(
-        target,
-        intermediate_size=intermediate_size,
-        num_pairs=num_pairs,
-        group_size=group_size,
-        use_compact_map=use_compact_map,
-    )
-    with device_context(mid.device):
-        if cfg.split_i:
-            num_tiles = triton.cdiv(intermediate_size, cfg.block_k)
-            rot_buf = torch.empty(
-                (num_pairs, intermediate_size), device=mid.device, dtype=torch.float32
-            )
-            partial_amax = torch.empty(
-                (num_pairs, num_tiles), device=mid.device, dtype=torch.float32
-            )
-            int8_moe_activate_quant_kernel[(num_pairs, num_tiles)](
-                mid,
-                routing_ids,
-                expert_to_slot,
-                None,
-                scale_out,
-                rot_buf,
-                partial_amax,
-                intermediate_size,
-                num_experts,
-                num_slots,
-                num_pairs,
-                num_tiles,
-                activation.gate_bound_value,
-                activation.up_bound_value,
-                activation.gate_alpha_value,
-                activation.up_bias_value,
-                block_k=cfg.block_k,
-                group_size=group_size,
-                single_tile=False,
-                split_i=True,
-                activation_fn=activation.activation_fn,
-                up_first=activation.up_first,
-                has_slot_map=has_slot_map,
-                use_compact_map=use_compact_map,
-                accelerator_backend=target.backend,
-                is_clamped=activation.is_clamped,
-                has_affine=activation.has_affine,
-                use_warp32=cfg.use_warp32,
-                num_warps=cfg.num_warps,
-                **cfg.fence_opts,
-            )
-            int8_moe_quantize_split_kernel[(num_pairs, num_tiles)](
-                rot_buf,
-                partial_amax,
-                q_out,
-                scale_out,
-                intermediate_size,
-                num_pairs,
-                num_tiles,
-                block_k=cfg.block_k,
-                reduce_block=_schedule.INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
-                accelerator_backend=target.backend,
-                num_warps=cfg.num_warps,
-                **cfg.fence_opts,
-            )
-            return
-
-        int8_moe_activate_quant_kernel[(cfg.grid_x,)](
-            mid,
-            routing_ids,
-            expert_to_slot,
-            q_out,
-            scale_out,
-            None,
-            None,
-            intermediate_size,
-            num_experts,
-            num_slots,
-            num_pairs,
-            1,
-            activation.gate_bound_value,
-            activation.up_bound_value,
-            activation.gate_alpha_value,
-            activation.up_bias_value,
-            block_k=cfg.block_k,
-            group_size=group_size,
-            single_tile=cfg.single_tile,
-            split_i=False,
-            activation_fn=activation.activation_fn,
-            up_first=activation.up_first,
-            has_slot_map=has_slot_map,
-            use_compact_map=use_compact_map,
-            accelerator_backend=target.backend,
-            is_clamped=activation.is_clamped,
-            has_affine=activation.has_affine,
-            use_warp32=cfg.use_warp32,
-            use_pdl=cfg.use_pdl,
-            num_warps=cfg.num_warps,
-            **cfg.fence_opts,
-        )
-
-
 @triton.jit(
     do_not_specialize=[
         "max_tiles",
@@ -572,77 +382,3 @@ def int8_moe_grouped_gemm_kernel(
                 out_vals,
                 mask=m_valid[:, None] & n_valid[None, :],
             )
-
-
-def int8_prefill_compiler_options(schedule: _schedule.Int8PrefillSchedule) -> dict[str, object]:
-    """Return backend compiler attributes for ``int8_moe_grouped_gemm_kernel``."""
-    fence_attrs = amd_compiler_workarounds.lds_only_fence_options(schedule.lds_only_fences).get(
-        "llvm_fn_attrs", ()
-    )
-    assert isinstance(fence_attrs, tuple)
-    attrs = (
-        (("amdgpu-sched-strategy", "iterative-ilp"), *fence_attrs)
-        if schedule.use_iterative_ilp
-        else fence_attrs
-    )
-    return {"llvm_fn_attrs": attrs} if attrs else {}
-
-
-def launch_int8_grouped_gemm(
-    x_q: torch.Tensor,
-    w_q: torch.Tensor,
-    buckets: PrefillBuckets,
-    in_scale: torch.Tensor,
-    w_scale: torch.Tensor,
-    output: torch.Tensor,
-    *,
-    out_features: int,
-    in_features: int,
-    schedule: _schedule.Int8PrefillSchedule,
-    compiler_options: dict[str, object],
-    aligned_nk: bool,
-    accumulator_seed: int,
-    slot_start: int = 0,
-    slot_end: int = 0,
-    n_start: int = 0,
-    n_rows: int = 0,
-    slot_window: bool = False,
-    top_k: int = 1,
-    gather_free: bool = False,
-) -> None:
-    active_n_rows = n_rows if slot_window else out_features
-    grid = (buckets.max_tiles * triton.cdiv(active_n_rows, schedule.block_n),)
-    with device_context(x_q.device):
-        int8_moe_grouped_gemm_kernel[grid](
-            x_q,
-            w_q,
-            buckets.tile_slots,
-            buckets.tile_m_start,
-            buckets.tile_m_len,
-            buckets.compact_to_pair if gather_free else None,
-            in_scale,
-            w_scale,
-            output,
-            buckets.max_tiles,
-            out_features,
-            in_features,
-            w_q.stride(0),
-            w_scale.stride(0),
-            x_q.shape[0],
-            top_k,
-            block_m=schedule.block_m,
-            block_n=schedule.block_n,
-            block_k=schedule.block_k,
-            group_m=_schedule.PREFILL_GROUP_M,
-            aligned_nk=aligned_nk,
-            accumulator_seed=accumulator_seed,
-            slot_start=slot_start,
-            slot_end=slot_end,
-            n_start=n_start,
-            n_rows=n_rows,
-            slot_window=slot_window,
-            gather_free=gather_free,
-            **compiler_options,
-            num_stages=schedule.num_stages,
-            num_warps=schedule.num_warps,
-        )

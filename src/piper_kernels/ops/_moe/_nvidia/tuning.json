@@ -1,0 +1,427 @@
+{
+  "sm80": {
+    "provenance": {
+      "source": "migrated-production-baseline",
+      "arch": "sm80"
+    },
+    "use_pdl": false,
+    "int8_prefill": {
+      "rules": [
+        {
+          "max_avg_m": 16,
+          "cfg": {
+            "block_m": 16,
+            "block_n": 64,
+            "block_k": 128,
+            "num_warps": 4,
+            "num_stages": 3
+          }
+        },
+        {
+          "max_avg_m": 32,
+          "cfg": {
+            "block_m": 32,
+            "block_n": 64,
+            "block_k": 128,
+            "num_warps": 4,
+            "num_stages": 3
+          }
+        },
+        {
+          "cfg": {
+            "block_m": 64,
+            "block_n": 128,
+            "block_k": 128,
+            "num_warps": 8,
+            "num_stages": 3
+          }
+        }
+      ]
+    },
+    "int8_gemv": {
+      "m1_warps_n": 4,
+      "batched_max_avg_m": 4,
+      "batched_block_m": 8,
+      "batched_warps_n": 4
+    },
+    "trellis_gemv": {
+      "rules": [
+        {
+          "batched": false,
+          "is_down": true,
+          "block_size": 256,
+          "cfg": {
+            "num_warps": 2,
+            "rows_per_warp": 2,
+            "fused_maxnreg": 128
+          }
+        },
+        {
+          "batched": false,
+          "block_size": 256,
+          "cfg": {
+            "num_warps": 2,
+            "rows_per_warp": 2
+          }
+        },
+        {
+          "batched": false,
+          "block_size": 128,
+          "cfg": {
+            "num_warps": 1,
+            "rows_per_warp": 4
+          }
+        },
+        {
+          "batched": false,
+          "block_size": 64,
+          "cfg": {
+            "num_warps": 1,
+            "rows_per_warp": 4
+          }
+        },
+        {
+          "batched": true,
+          "is_down": true,
+          "cfg": {
+            "num_warps": 4,
+            "rows_per_warp": 4
+          }
+        },
+        {
+          "cfg": {
+            "num_warps": 4,
+            "rows_per_warp": 2
+          }
+        }
+      ]
+    },
+    "trellis_gluon": {
+      "rules": [
+        {
+          "max_avg_m": 16,
+          "cfg": {
+            "block_m": 16,
+            "block_n": 32,
+            "warps_m": 1,
+            "warps_n": 4
+          }
+        },
+        {
+          "max_avg_m": 32,
+          "cfg": {
+            "block_m": 32,
+            "block_n": 32,
+            "warps_m": 2,
+            "warps_n": 2
+          }
+        },
+        {
+          "max_avg_m": 64,
+          "cfg": {
+            "block_m": 64,
+            "block_n": 64,
+            "warps_m": 4,
+            "warps_n": 2
+          }
+        },
+        {
+          "cfg": {
+            "block_m": 128,
+            "block_n": 64,
+            "warps_m": 4,
+            "warps_n": 4
+          }
+        }
+      ]
+    },
+    "epilogue": {
+      "weighted_reduce_prefill_warps": 4,
+      "activate_prefill_narrow_warps": 4,
+      "trellis_prefill_scratch_bytes": 33554432
+    }
+  },
+  "sm86": {
+    "inherits": "sm80",
+    "provenance": {
+      "source": "migrated-production-baseline",
+      "arch": "sm86"
+    },
+    "trellis_gemv": {
+      "rules": [
+        {
+          "batched": false,
+          "block_size": 256,
+          "cfg": {
+            "num_warps": 2,
+            "rows_per_warp": 2
+          }
+        },
+        {
+          "batched": false,
+          "block_size": 128,
+          "cfg": {
+            "num_warps": 2,
+            "rows_per_warp": 4
+          }
+        },
+        {
+          "batched": false,
+          "block_size": 64,
+          "cfg": {
+            "num_warps": 2,
+            "rows_per_warp": 4
+          }
+        },
+        {
+          "batched": true,
+          "is_down": true,
+          "cfg": {
+            "num_warps": 4,
+            "rows_per_warp": 4
+          }
+        },
+        {
+          "cfg": {
+            "num_warps": 4,
+            "rows_per_warp": 2
+          }
+        }
+      ]
+    }
+  },
+  "sm89": {
+    "inherits": "sm80",
+    "provenance": {
+      "source": "migrated-production-baseline",
+      "arch": "sm89"
+    },
+    "trellis_gemv": {
+      "rules": [
+        {
+          "batched": false,
+          "block_size": 256,
+          "cfg": {
+            "num_warps": 2,
+            "rows_per_warp": 2
+          }
+        },
+        {
+          "batched": false,
+          "block_size": 128,
+          "cfg": {
+            "num_warps": 1,
+            "rows_per_warp": 2
+          }
+        },
+        {
+          "batched": false,
+          "block_size": 64,
+          "cfg": {
+            "num_warps": 1,
+            "rows_per_warp": 4
+          }
+        },
+        {
+          "batched": true,
+          "is_down": true,
+          "cfg": {
+            "num_warps": 4,
+            "rows_per_warp": 4
+          }
+        },
+        {
+          "cfg": {
+            "num_warps": 4,
+            "rows_per_warp": 2
+          }
+        }
+      ]
+    },
+    "trellis_gluon": {
+      "rules": [
+        {
+          "is_bs256": true,
+          "max_avg_m": 16,
+          "cfg": {
+            "block_m": 16,
+            "block_n": 32,
+            "warps_m": 1,
+            "warps_n": 4,
+            "maxnreg": 128
+          }
+        },
+        {
+          "is_bs256": true,
+          "max_avg_m": 32,
+          "cfg": {
+            "block_m": 32,
+            "block_n": 32,
+            "warps_m": 2,
+            "warps_n": 2,
+            "maxnreg": 128
+          }
+        },
+        {
+          "is_bs256": true,
+          "max_avg_m": 64,
+          "cfg": {
+            "block_m": 64,
+            "block_n": 64,
+            "warps_m": 4,
+            "warps_n": 2,
+            "maxnreg": 128
+          }
+        },
+        {
+          "is_bs256": true,
+          "cfg": {
+            "block_m": 128,
+            "block_n": 64,
+            "warps_m": 4,
+            "warps_n": 4,
+            "maxnreg": 128
+          }
+        },
+        {
+          "is_bs256": false,
+          "max_avg_m": 16,
+          "cfg": {
+            "block_m": 16,
+            "block_n": 32,
+            "warps_m": 1,
+            "warps_n": 4
+          }
+        },
+        {
+          "is_bs256": false,
+          "max_avg_m": 32,
+          "cfg": {
+            "block_m": 32,
+            "block_n": 32,
+            "warps_m": 2,
+            "warps_n": 2
+          }
+        },
+        {
+          "is_bs256": false,
+          "max_avg_m": 64,
+          "cfg": {
+            "block_m": 64,
+            "block_n": 64,
+            "warps_m": 4,
+            "warps_n": 2
+          }
+        },
+        {
+          "cfg": {
+            "block_m": 128,
+            "block_n": 64,
+            "warps_m": 4,
+            "warps_n": 4
+          }
+        }
+      ]
+    }
+  },
+  "sm120": {
+    "inherits": "sm89",
+    "provenance": {
+      "source": "migrated-production-baseline",
+      "arch": "sm120"
+    },
+    "use_pdl": true,
+    "trellis_gemv": {
+      "rules": [
+        {
+          "batched": false,
+          "is_down": false,
+          "block_size": 256,
+          "cfg": {
+            "num_warps": 2,
+            "rows_per_warp": 2,
+            "fused_maxnreg": 64
+          }
+        },
+        {
+          "batched": false,
+          "is_down": false,
+          "block_size": 128,
+          "cfg": {
+            "num_warps": 1,
+            "rows_per_warp": 4,
+            "fused_maxnreg": 64
+          }
+        },
+        {
+          "batched": false,
+          "is_down": false,
+          "block_size": 64,
+          "cfg": {
+            "num_warps": 1,
+            "rows_per_warp": 4,
+            "fused_maxnreg": 64
+          }
+        },
+        {
+          "batched": false,
+          "is_down": true,
+          "block_size": 256,
+          "cfg": {
+            "num_warps": 2,
+            "rows_per_warp": 2
+          }
+        },
+        {
+          "batched": false,
+          "is_down": true,
+          "block_size": 128,
+          "cfg": {
+            "num_warps": 1,
+            "rows_per_warp": 4
+          }
+        },
+        {
+          "batched": false,
+          "is_down": true,
+          "block_size": 64,
+          "cfg": {
+            "num_warps": 1,
+            "rows_per_warp": 4
+          }
+        },
+        {
+          "batched": true,
+          "is_down": true,
+          "cfg": {
+            "num_warps": 4,
+            "rows_per_warp": 4
+          }
+        },
+        {
+          "cfg": {
+            "num_warps": 4,
+            "rows_per_warp": 2
+          }
+        }
+      ]
+    },
+    "epilogue": {
+      "weighted_reduce_prefill_warps": 4,
+      "activate_prefill_narrow_warps": 4,
+      "trellis_prefill_scratch_bytes": 67108864
+    }
+  },
+  "sm121": {
+    "inherits": "sm120",
+    "provenance": {
+      "source": "migrated-production-baseline",
+      "arch": "sm121"
+    },
+    "epilogue": {
+      "weighted_reduce_prefill_warps": 4,
+      "activate_prefill_narrow_warps": 4,
+      "trellis_prefill_scratch_bytes": 33554432
+    }
+  }
+}

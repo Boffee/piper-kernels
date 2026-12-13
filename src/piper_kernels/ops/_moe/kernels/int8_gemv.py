@@ -1,37 +1,23 @@
-"""Shared zero-SMEM Gluon warp32/wave32 ConvRot INT8 MoE GEMV (NVIDIA SM80+ & AMD RDNA4)."""
+"""Pure Gluon zero-SMEM warp32/wave32 ConvRot INT8 MoE GEMV kernels."""
 
 # Gluon JIT kernels and constexpr signatures are not fully modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
+# ruff: noqa: PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 # pyright: reportReturnType=false
 
 from __future__ import annotations
 
-import torch
-import triton
 import triton.language as tl
-from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.compiler import (
-    TRITON_FLOAT_POINTER_TYPES,
-    TritonCompileFn,
-    default_triton_compile,
-)
-from piper_kernels._triton.runtime import device_context
-
-from ._gluon_common import (
+from ._gluon_helpers import (
     _gluon_resolve_slot,
     _gluon_unpack_2d_tile_pid,
     _load_tile_lane,
     _weighted_mul_f32,
-    compile_gluon_kernel,
-    opt_ptr,
 )
-from ._routing_triton import ChunkRouting, moe_2d_tile_grid
-from ._schedule import Int8GemvSchedule
 
 
 @gluon.jit
@@ -525,206 +511,3 @@ def int8_moe_down_fused_kernel(
     _store_down_fused_row(out_row_ptr, n0_acc, n0_valid, t0, had_hit, accumulate)
     if rows_per_warp == 2:
         _store_down_fused_row(out_row_ptr, n1_acc, n1_valid, t1, had_hit, accumulate)
-
-
-def resolve_int8_vec_u32(in_features: int, weight_ptr: int = 0, weight_slot_stride: int = 0) -> int:
-    """Select the widest aligned warp32/wave32 packed-u32 vector width (4, 2, or 1)."""
-    if (
-        in_features >= 512
-        and in_features % 16 == 0
-        and weight_ptr % 16 == 0
-        and weight_slot_stride % 16 == 0
-    ):
-        return 4
-    if (
-        in_features >= 256
-        and in_features % 8 == 0
-        and weight_ptr % 8 == 0
-        and weight_slot_stride % 8 == 0
-    ):
-        return 2
-    return 1
-
-
-def _prepare_gemv_u32_args(
-    x_q: torch.Tensor, w_q: torch.Tensor, in_features: int
-) -> tuple[torch.Tensor, int, int, int]:
-    w_slot_stride = w_q.stride(0)
-    vec_u32 = resolve_int8_vec_u32(in_features, w_q.data_ptr(), w_slot_stride)
-    if x_q.data_ptr() % (4 * vec_u32) != 0:
-        x_q = x_q.clone()
-    return (
-        x_q.contiguous().view(torch.uint32),
-        vec_u32,
-        (in_features // 4) // vec_u32,
-        (w_slot_stride // 4) // vec_u32,
-    )
-
-
-def launch_int8_gemv(
-    x_q: torch.Tensor,
-    x_scale: torch.Tensor,
-    w_q: torch.Tensor,
-    w_scale: torch.Tensor,
-    routing: ChunkRouting,
-    output: torch.Tensor,
-    *,
-    out_features: int,
-    in_features: int,
-    num_slots: int,
-    split_k: int,
-    batched: bool,
-    per_expert_input: bool,
-    is_splitk: bool,
-    is_amd_hip: bool,
-    schedule: Int8GemvSchedule,
-) -> None:
-    """Launch shared zero-SMEM Gluon ConvRot INT8 MoE GEMV."""
-    if out_features <= 0 or in_features <= 0:
-        return
-    if batched:
-        assert routing.tile_slots is not None
-        assert routing.tile_pair_ids is not None
-        grid_tiles = routing.tile_slots.shape[0]
-    else:
-        grid_tiles = routing.num_pairs
-    if grid_tiles <= 0:
-        return
-
-    x_u32, vec_u32, k_vec, w_slot_stride_vec = _prepare_gemv_u32_args(x_q, w_q, in_features)
-    grid = moe_2d_tile_grid(
-        triton.cdiv(out_features, schedule.warps_n),
-        grid_tiles,
-        num_warps=schedule.warps_n,
-        is_amd_hip=is_amd_hip,
-        split_k=split_k,
-    )
-    with device_context(x_q.device):
-        int8_moe_gemv_kernel[grid](
-            x_u32, x_scale.reshape(-1), w_q, w_scale,
-            None if batched else routing.topk_ids_flat,
-            None if batched else routing.expert_to_slot,
-            routing.tile_slots, routing.tile_pair_ids, output,
-            out_features, k_vec, w_slot_stride_vec, w_scale.stride(0),
-            routing.num_experts, num_slots, routing.num_pairs, routing.top_k, grid_tiles, split_k,
-            block_m=schedule.block_m, warps_n=schedule.warps_n, vec_u32=vec_u32,
-            batched=batched, has_slot_map=False if batched else routing.has_slot_map,
-            per_expert_input=per_expert_input, is_splitk=is_splitk, is_amd_hip=is_amd_hip,
-            num_warps=schedule.warps_n,
-        )  # fmt: skip
-
-
-def launch_int8_down_fused(
-    x_q: torch.Tensor,
-    x_scale: torch.Tensor,
-    w_q: torch.Tensor,
-    w_scale: torch.Tensor,
-    routing: ChunkRouting,
-    topk_weights_flat: torch.Tensor,
-    output: torch.Tensor,
-    *,
-    out_features: int,
-    in_features: int,
-    num_slots: int,
-    accumulate: bool,
-    is_amd_hip: bool,
-    schedule: Int8GemvSchedule,
-) -> None:
-    """Launch shared fused sparse-decode Gluon ConvRot INT8 ``down_proj`` + weighted reduce."""
-    if out_features <= 0 or in_features <= 0 or output.shape[0] <= 0:
-        return
-    x_u32, vec_u32, k_vec, w_slot_stride_vec = _prepare_gemv_u32_args(x_q, w_q, in_features)
-    grid = (triton.cdiv(out_features, schedule.warps_n * schedule.rows_per_warp), output.shape[0])
-    with device_context(x_q.device):
-        int8_moe_down_fused_kernel[grid](
-            x_u32, x_scale.reshape(-1), w_q, w_scale,
-            routing.topk_ids_flat, topk_weights_flat, routing.expert_to_slot, output,
-            out_features, output.stride(0), k_vec, w_slot_stride_vec, w_scale.stride(0),
-            routing.num_experts, num_slots, routing.top_k,
-            warps_n=schedule.warps_n, rows_per_warp=schedule.rows_per_warp, vec_u32=vec_u32,
-            has_slot_map=routing.has_slot_map, accumulate=accumulate, is_amd_hip=is_amd_hip,
-            num_warps=schedule.warps_n,
-        )  # fmt: skip
-
-
-def compile_int8_gemv(
-    target: GPUTarget,
-    *,
-    schedule: Int8GemvSchedule,
-    in_features: int,
-    logical_dtype: torch.dtype,
-    has_slot_map: bool,
-    batched: bool,
-    per_expert_input: bool,
-    is_splitk: bool,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile the shared Gluon ConvRot INT8 MoE GEMV kernel offline."""
-    return compile_gluon_kernel(
-        int8_moe_gemv_kernel,
-        target,
-        constexprs={
-            "block_m": schedule.block_m,
-            "warps_n": schedule.warps_n,
-            "vec_u32": resolve_int8_vec_u32(in_features),
-            "batched": batched,
-            "has_slot_map": False if batched else has_slot_map,
-            "per_expert_input": per_expert_input,
-            "is_splitk": is_splitk,
-            "is_amd_hip": target.backend == "hip",
-        },
-        overrides={
-            "topk_ids_ptr": opt_ptr(not batched, "*i64"),
-            "expert_to_slot_ptr": opt_ptr(not batched and has_slot_map, "*i64"),
-            "tile_slots_ptr": opt_ptr(batched, "*i32"),
-            "tile_pair_ids_ptr": opt_ptr(batched, "*i32"),
-            "output_ptr": "*i32" if is_splitk else TRITON_FLOAT_POINTER_TYPES[logical_dtype],
-        },
-        num_warps=schedule.warps_n,
-        compile_fn=compile_fn,
-    )
-
-
-def compile_int8_down_fused(
-    target: GPUTarget,
-    *,
-    schedule: Int8GemvSchedule,
-    in_features: int,
-    logical_dtype: torch.dtype,
-    has_slot_map: bool,
-    accumulate: bool,
-    compile_fn: TritonCompileFn = default_triton_compile,
-) -> triton.compiler.CompiledKernel:
-    """Compile shared fused sparse-decode Gluon ConvRot INT8 ``down_proj`` + reduce offline."""
-    out_ty = TRITON_FLOAT_POINTER_TYPES[logical_dtype]
-    return compile_gluon_kernel(
-        int8_moe_down_fused_kernel,
-        target,
-        constexprs={
-            "warps_n": schedule.warps_n,
-            "rows_per_warp": schedule.rows_per_warp,
-            "vec_u32": resolve_int8_vec_u32(in_features),
-            "has_slot_map": has_slot_map,
-            "accumulate": accumulate,
-            "is_amd_hip": target.backend == "hip",
-        },
-        overrides={
-            "topk_weights_ptr": out_ty,
-            "expert_to_slot_ptr": opt_ptr(has_slot_map, "*i64"),
-            "output_ptr": out_ty,
-            "out_row_stride": "i64",
-        },
-        num_warps=schedule.warps_n,
-        compile_fn=compile_fn,
-    )
-
-
-__all__ = [
-    "compile_int8_down_fused",
-    "compile_int8_gemv",
-    "int8_moe_down_fused_kernel",
-    "int8_moe_gemv_kernel",
-    "launch_int8_down_fused",
-    "launch_int8_gemv",
-    "resolve_int8_vec_u32",
-]
