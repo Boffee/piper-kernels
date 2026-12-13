@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import sys
 from dataclasses import dataclass
-from typing import TypeGuard
 
 import torch
 from torch._guards import detect_fake_mode
@@ -17,12 +16,18 @@ from piper_kernels._input_activations import (
     input_activation_width,
     validate_activation_spec,
 )
-from piper_kernels.ops._linear import _bias
-from piper_kernels.ops._linear.validation import validate_prepared_compatibility
+from piper_kernels.ops._linear.validation import (
+    SUPPORTED_BIAS_DTYPES,
+    autocast_effective_dtype,
+    is_convrot_int8,
+    is_convrot_trellis,
+    linear_autocast_dtype,
+    validate_bias_dtype,
+    validate_prepared_compatibility,
+)
+from piper_kernels.ops._linear.validation import cast_for_autocast as cast_dtype
 from piper_kernels.weights._convrot._quantization import validate_activation_scale
 from piper_kernels.weights._convrot.int8._quantization import validate_storage
-from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
-from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._convrot.trellis.validation import (
     validate_storage as validate_trellis_storage,
 )
@@ -61,21 +66,6 @@ class ValidatedFfn:
     out_features: int | torch.SymInt
     requires_grad: bool
     is_meta_or_fake: bool
-
-
-def is_convrot_int8(weight: object) -> TypeGuard[ConvRotInt8Tensor]:
-    """Return whether ``weight`` is a :class:`ConvRotInt8Tensor`."""
-    return isinstance(weight, ConvRotInt8Tensor)
-
-
-def is_convrot_trellis(weight: object) -> TypeGuard[ConvRotTrellisTensor]:
-    """Return whether ``weight`` is a :class:`ConvRotTrellisTensor`."""
-    return isinstance(weight, ConvRotTrellisTensor)
-
-
-def cast_dtype(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Cast ``tensor`` to ``dtype`` when they differ."""
-    return tensor if tensor.dtype is dtype else tensor.to(dtype=dtype)
 
 
 def cast_optional_dtype(
@@ -162,7 +152,7 @@ def _validate_chunked_bias(
             f"chunked ConvRot INT8 {name} bias must be a contiguous strided tensor "
             f"with shape ({features},) on {input.device}"
         )
-    _bias.validate_dtype(bias, f"chunked ConvRot INT8 {name}")
+    validate_bias_dtype(bias, f"chunked ConvRot INT8 {name}")
 
 
 def build_convrot_int8_operands(  # noqa: PLR0913 - bundles flat custom_op schema tensors
@@ -324,30 +314,6 @@ def _is_dtensor(value: object) -> bool:
     return isinstance(cls, type) and isinstance(value, cls)
 
 
-def _autocast_dtype(input: torch.Tensor) -> torch.dtype | None:  # noqa: A002
-    device_type = input.device.type
-    if not torch.amp.autocast_mode.is_autocast_available(device_type):
-        return None
-    if not torch.is_autocast_enabled(device_type):
-        return None
-    return torch.get_autocast_dtype(device_type)
-
-
-def _effective_dtype(
-    tensor: torch.Tensor,
-    device_type: str,
-    autocast_dtype: torch.dtype | None,
-) -> torch.dtype:
-    if (
-        autocast_dtype is not None
-        and tensor.is_floating_point()
-        and tensor.device.type == device_type
-        and tensor.dtype is not torch.float64
-    ):
-        return autocast_dtype
-    return tensor.dtype
-
-
 def _validate_supported_weight(weight: object, label: str) -> torch.Tensor:
     if not isinstance(weight, torch.Tensor):
         raise TypeError(f"FFN {label} weight must be a torch.Tensor, got {type(weight).__name__}")
@@ -386,7 +352,7 @@ def _validate_bias(
         raise ValueError(f"FFN {label} bias must use strided layout")
     effective_dtype = bias.dtype if bias_dtype is None else bias_dtype
     if isinstance(weight, QuantizedWeight):
-        if effective_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        if effective_dtype not in SUPPORTED_BIAS_DTYPES:
             raise ValueError(
                 f"FFN {label} bias must be float16, bfloat16, or float32, got {effective_dtype}"
             )
@@ -640,14 +606,14 @@ def validate_ffn(  # noqa: PLR0913
     gate_up_weight = _validate_supported_weight(gate_up_weight, "gate_up")
     down_weight = _validate_supported_weight(down_weight, "down")
 
-    autocast_dtype = _autocast_dtype(device_tensor)
+    autocast_dtype = linear_autocast_dtype(device_tensor)
     input_dtype = (
         prepared.logical_dtype
         if prepared is not None
-        else _effective_dtype(device_tensor, input_device.type, autocast_dtype)
+        else autocast_effective_dtype(device_tensor, input_device.type, autocast_dtype)
     )
-    gu_dtype = _effective_dtype(gate_up_weight, input_device.type, autocast_dtype)
-    down_dtype = _effective_dtype(down_weight, input_device.type, autocast_dtype)
+    gu_dtype = autocast_effective_dtype(gate_up_weight, input_device.type, autocast_dtype)
+    down_dtype = autocast_effective_dtype(down_weight, input_device.type, autocast_dtype)
 
     if gate_up_weight.device != input_device or down_weight.device != input_device:
         raise ValueError(
@@ -677,12 +643,12 @@ def validate_ffn(  # noqa: PLR0913
     gu_bias_dtype = (
         None
         if gate_up_bias is None
-        else _effective_dtype(gate_up_bias, input_device.type, autocast_dtype)
+        else autocast_effective_dtype(gate_up_bias, input_device.type, autocast_dtype)
     )
     down_bias_dtype = (
         None
         if down_bias is None
-        else _effective_dtype(down_bias, input_device.type, autocast_dtype)
+        else autocast_effective_dtype(down_bias, input_device.type, autocast_dtype)
     )
     _validate_bias(
         gate_up_bias,

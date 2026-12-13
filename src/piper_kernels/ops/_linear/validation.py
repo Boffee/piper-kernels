@@ -47,9 +47,9 @@ from piper_kernels.weights._dispatch import (
     require_untransposed,
 )
 
-from . import _bias
 from ._storage import same_tensor_storage
 
+SUPPORTED_BIAS_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _VALID_NORM_GATE_TYPES = frozenset({"silu", "sigmoid"})
 
 type LinearProjectionSpec = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
@@ -568,6 +568,12 @@ def validate_prepare_metadata(
     return in_features, leading_shape, grouped_in_row, flatten_groups
 
 
+def validate_bias_dtype(bias: torch.Tensor, name: str) -> None:
+    """Require a floating bias dtype supported by every Piper linear epilogue."""
+    if bias.dtype not in SUPPORTED_BIAS_DTYPES:
+        raise ValueError(f"{name} bias dtype must be FP16, BF16, or FP32, got {bias.dtype}")
+
+
 def validate_bias_metadata(
     bias: torch.Tensor | None,
     *,
@@ -592,8 +598,8 @@ def validate_bias_metadata(
             raise ValueError(
                 f"{name} bias dtype {effective_dtype} must match weight dtype {dense_dtype}"
             )
-    elif effective_dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        _bias.validate_dtype(bias, name)
+    elif effective_dtype not in SUPPORTED_BIAS_DTYPES:
+        validate_bias_dtype(bias, name)
     if bias.layout is not torch.strided:
         raise ValueError(f"{name} bias must use strided layout")
 
@@ -1000,6 +1006,7 @@ def group_multi_projection_chunks(
 
 
 __all__ = [
+    "SUPPORTED_BIAS_DTYPES",
     "CollectiveSpec",
     "LinearProjectionSpec",
     "NormSpec",
@@ -1021,6 +1028,7 @@ __all__ = [
     "normalize_projection",
     "parse_collective_spec",
     "parse_norm_spec",
+    "validate_bias_dtype",
     "validate_bias_metadata",
     "validate_input_metadata",
     "validate_linear_operands",

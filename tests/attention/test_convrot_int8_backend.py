@@ -8,7 +8,7 @@ import torch
 from _accelerators import forbid_device_probes
 from _oracles import apply_activation
 
-from piper_kernels.attention._convrot_int8_sparse_piper import output as sparse_output
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import output as sparse_output
 from piper_kernels.ops._ffn.ops import convrot_int8_ffn_op
 from piper_kernels.ops._linear.convrot.int8 import (
     dispatch,

@@ -2,7 +2,7 @@
 
 Pure ``@gluon.jit`` tile accumulation primitives shared across
 ``ops/_linear/convrot/int8/_nvidia/`` and
-``attention/_kernels/convrot_int8_projection/_nvidia/`` with zero runtime overhead.
+``attention/_projected/convrot/_nvidia/`` with zero runtime overhead.
 """
 
 # Gluon exposes low-level signatures that are not fully modeled by type checkers.

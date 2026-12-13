@@ -12,13 +12,12 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels.attention._convrot_int8_piper import (
+from piper_kernels.attention._projected.convrot.int8_piper import (
     _backend,
     key,
     value,
 )
-from piper_kernels.attention._convrot_int8_piper import triton as projection
-from piper_kernels.attention._convrot_int8_projection import triton as shared_projection
+from piper_kernels.attention._projected.convrot.int8_piper import triton as projection
 
 from .test_query import _compile_rdna4_launch, _operands
 
@@ -52,15 +51,15 @@ def test_context_launches_compile_for_rdna4(monkeypatch, head_dim, operation):
                 out=key._new_outputs(operands[0], (2, 193, 3, head_dim), "per_warp"),
             )
         else:
-            chunk_function = shared_projection._chunk_dequantized_input_mean_kernel
-            mean_function = shared_projection.project_prepared_chunk_means_kernel
+            chunk_function = projection._chunk_dequantized_input_mean_kernel
+            mean_function = projection.project_prepared_chunk_means_kernel
             chunk_mean_kernel = MagicMock()
             project_mean_kernel = MagicMock()
             monkeypatch.setattr(
-                shared_projection, "_chunk_dequantized_input_mean_kernel", chunk_mean_kernel
+                projection, "_chunk_dequantized_input_mean_kernel", chunk_mean_kernel
             )
             monkeypatch.setattr(
-                shared_projection, "project_prepared_chunk_means_kernel", project_mean_kernel
+                projection, "project_prepared_chunk_means_kernel", project_mean_kernel
             )
             backend = _backend.select_projection_backend(operands[0], head_dim=head_dim)
             backend.project_value(

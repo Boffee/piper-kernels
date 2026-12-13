@@ -20,15 +20,15 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._convrot_int8_piper import (
-    _backend,
-    query,
-)
-from piper_kernels.attention._convrot_int8_piper import triton as projection
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     triton as sage_qk_quantization,
 )
 from piper_kernels.attention._piper.dispatch import select_qk_quantization
+from piper_kernels.attention._projected.convrot.int8_piper import (
+    _backend,
+    query,
+)
+from piper_kernels.attention._projected.convrot.int8_piper import triton as projection
 
 _NATIVE = pytest.mark.skipif(
     not convrot_int8_dense_projection_available(), reason="requires exact SM120, SM89, or RDNA4"
