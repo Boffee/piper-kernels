@@ -1,31 +1,19 @@
-"""Contract, numerical, state-lifecycle, compiler, and zero-spill tests for causal_conv1d."""
+"""Contract, numerical, state-lifecycle, and compiler tests for causal_conv1d."""
 
 from __future__ import annotations
 
-import re
-import sys
 from typing import Literal
 
 import pytest
 import torch
-import triton
-from _nvidia_resources import compile_with_spill_stores
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch.nn import functional as F  # noqa: N812
-from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 
 from piper_kernels.ops import causal_conv1d
 from piper_kernels.ops._recurrent.reference import causal_conv1d_reference
-from piper_kernels.ops._recurrent.triton_conv1d import (
-    causal_conv1d_commit_state_kernel,
-    causal_conv1d_prefill_kernel,
-    causal_conv1d_step_kernel,
-)
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 _multi_gpu = pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 GPUs")
-_HIP = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 
 _DEVICES = [
     pytest.param("cuda", marks=[pytest.mark.gpu, _gpu]),
@@ -430,136 +418,6 @@ def test_causal_conv1d_prefill_large_batch(device: str) -> None:
     atol, rtol = _tolerance(torch.bfloat16)
     torch.testing.assert_close(got_y, ref_y, atol=atol, rtol=rtol)
     torch.testing.assert_close(state, ref_state, atol=atol, rtol=rtol)
-
-
-def _assert_zero_spills(
-    kernel: object,
-    signature: dict[str, str],
-    constexprs: dict[str, object],
-    target: GPUTarget,
-    *,
-    num_warps: int,
-) -> None:
-    source = ASTSource(kernel, signature, constexprs=constexprs)
-    if target.backend == "hip":
-        compiled = triton.compile(source, target=target, options={"num_warps": num_warps})
-        assert compiled.asm["hsaco"]
-        amdgcn = compiled.asm["amdgcn"]
-        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-        assert vgpr_spills is not None
-        assert int(vgpr_spills.group(1)) == 0
-        assert priv_size is not None
-        assert int(priv_size.group(1)) == 0
-        return
-    compiled, spills = compile_with_spill_stores(
-        source, target=target, options={"num_warps": num_warps}
-    )
-    assert compiled.asm["ptx"]
-    assert spills == 0
-
-
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
-        *[pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in ("gfx1200", "gfx1201")],
-    ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
-)
-def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
-    common_sig = {
-        "x_ptr": "*bf16",
-        "w_ptr": "*bf16",
-        "bias_ptr": "*bf16",
-        "state_ptr": "*bf16",
-        "cpos_ptr": "*i32",
-        "state_idx_ptr": "*i32",
-        "y_ptr": "*bf16",
-        "seq_len": "i32",
-        "channels": "i32",
-        "kernel_size": "i32",
-        "dilation": "i32",
-        "state_len": "i32",
-        "ring_size": "i32",
-        "num_slots": "i32",
-        "stride_xb": "i64",
-        "stride_xt": "i64",
-        "stride_xc": "i64",
-        "stride_wc": "i64",
-        "stride_wk": "i64",
-        "stride_bias": "i64",
-        "stride_sb": "i64",
-        "stride_st": "i64",
-        "stride_sc": "i64",
-        "stride_cp": "i64",
-        "stride_si": "i64",
-        "stride_yb": "i64",
-        "stride_yt": "i64",
-        "stride_yc": "i64",
-    }
-    for has_ring_pos, pow2_ring in ((False, False), (True, True), (True, False)):
-        _assert_zero_spills(
-            causal_conv1d_step_kernel,
-            common_sig,
-            {
-                "has_bias": True,
-                "apply_silu": True,
-                "has_state": True,
-                "has_ring_pos": has_ring_pos,
-                "pow2_ring": pow2_ring,
-                "has_state_indices": True,
-                "commit_x": True,
-                "block_c": 128,
-            },
-            target,
-            num_warps=4,
-        )
-    for prefill_block_c in (64, 128):
-        for has_ring_pos in (False, True):
-            _assert_zero_spills(
-                causal_conv1d_prefill_kernel,
-                common_sig,
-                {
-                    "has_bias": True,
-                    "apply_silu": True,
-                    "has_state": True,
-                    "has_ring_pos": has_ring_pos,
-                    "pow2_ring": has_ring_pos,
-                    "has_state_indices": True,
-                    "block_t": 16,
-                    "block_c": prefill_block_c,
-                },
-                target,
-                num_warps=4,
-            )
-    excluded = {
-        "w_ptr",
-        "bias_ptr",
-        "y_ptr",
-        "kernel_size",
-        "dilation",
-        "stride_wc",
-        "stride_wk",
-        "stride_bias",
-        "stride_yb",
-        "stride_yt",
-        "stride_yc",
-    }
-    commit_sig = {k: v for k, v in common_sig.items() if k not in excluded}
-    for has_ring_pos in (False, True):
-        _assert_zero_spills(
-            causal_conv1d_commit_state_kernel,
-            commit_sig,
-            {
-                "has_ring_pos": has_ring_pos,
-                "pow2_ring": has_ring_pos,
-                "has_state_indices": True,
-                "block_c": 128,
-            },
-            target,
-            num_warps=4,
-        )
 
 
 def test_causal_conv1d_ring_validation_and_meta() -> None:

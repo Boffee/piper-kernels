@@ -1,1 +1,1 @@
-"""NVIDIA launch policies for recurrent operators."""
+"""NVIDIA tuning and backend planner for recurrent operators."""

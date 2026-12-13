@@ -1,0 +1,758 @@
+"""Public API, ``torch.library.custom_op`` registration, and fake impls for recurrent ops."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+import torch
+
+from piper_kernels._rms_norm import NormGateType
+from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
+
+from . import dispatch
+from .reference import softplus_decay_gates_reference
+from .validation import (
+    ValidatedGdnArgs,
+    require_supported_recurrent_device,
+    validate_causal_conv1d,
+    validate_gated_delta_net,
+    validate_softplus_decay_gates,
+)
+
+_PREVALIDATED_CONV1D: PrevalidationSlot[torch.Tensor] = PrevalidationSlot(
+    "piper_causal_conv1d_validated_state"
+)
+_PREVALIDATED_GDN: PrevalidationSlot[ValidatedGdnArgs] = PrevalidationSlot(
+    "piper_gated_delta_net_validated_state"
+)
+
+
+def _validate_conv1d_call(  # noqa: PLR0913 - mirrors causal_conv1d custom_op schema
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    dilation: int,
+    activation: str | None,
+    conv_state: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    commit: bool,
+    conv_state_pos: torch.Tensor | None,
+    check_target: bool | None = None,
+    consume_prevalidated: bool = False,
+) -> tuple[torch.Tensor, tuple[torch.Tensor | None, ...], bool]:
+    tensors = (x, weight, bias, conv_state, conv_state_pos, state_indices)
+    if consume_prevalidated:
+        weight_2d = _PREVALIDATED_CONV1D.consume(tensors)
+        if weight_2d is not None:
+            return weight_2d, tensors, False
+    reject_autograd(*tensors, operator="causal_conv1d")
+    weight_2d, _ = validate_causal_conv1d(
+        x,
+        weight,
+        bias,
+        dilation,
+        activation,
+        conv_state,
+        state_indices,
+        commit,
+        conv_state_pos,
+    )
+    fake_or_compiling = (
+        is_fake_or_compiling(tensors) if check_target is None else (not check_target)
+    )
+    require_supported_recurrent_device(
+        x.device,
+        operator="causal_conv1d",
+        check_target=not fake_or_compiling,
+    )
+    return weight_2d, tensors, fake_or_compiling
+
+
+@torch.library.custom_op("piper_kernels::causal_conv1d", mutates_args=("conv_state",))
+def _causal_conv1d_op(
+    input: torch.Tensor,  # noqa: A002 - match torch.nn.functional input naming
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    dilation: int,
+    activation: str | None,
+    conv_state: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    commit: bool,
+    conv_state_pos: torch.Tensor | None = None,
+) -> torch.Tensor:
+    x = input
+    weight_2d, _, _ = _validate_conv1d_call(
+        x,
+        weight,
+        bias,
+        dilation=dilation,
+        activation=activation,
+        conv_state=conv_state,
+        state_indices=state_indices,
+        commit=commit,
+        conv_state_pos=conv_state_pos,
+        consume_prevalidated=True,
+    )
+
+    if x.device.type == "meta":
+        return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+
+    act: Literal["silu"] | None = "silu" if activation == "silu" else None
+    return dispatch.launch_causal_conv1d(
+        x,
+        weight_2d,
+        bias,
+        dilation=dilation,
+        activation=act,
+        conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
+        state_indices=state_indices,
+        commit=commit,
+    )
+
+
+@_causal_conv1d_op.register_fake
+def _causal_conv1d_fake(
+    input: torch.Tensor,  # noqa: A002 - match custom_op schema
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    dilation: int,
+    activation: str | None,
+    conv_state: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    commit: bool,
+    conv_state_pos: torch.Tensor | None = None,
+) -> torch.Tensor:
+    x = input
+    _validate_conv1d_call(
+        x,
+        weight,
+        bias,
+        dilation=dilation,
+        activation=activation,
+        conv_state=conv_state,
+        state_indices=state_indices,
+        commit=commit,
+        conv_state_pos=conv_state_pos,
+        check_target=False,
+    )
+    return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+
+
+def causal_conv1d(
+    input: torch.Tensor,  # noqa: A002 - match torch.nn.functional.conv1d
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    dilation: int = 1,
+    activation: Literal["silu"] | None = None,
+    conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
+    state_indices: torch.Tensor | None = None,
+    commit: bool = True,
+) -> torch.Tensor:
+    """Apply parameterized causal depthwise 1-D convolution with optional state caching.
+
+    Args:
+        input: Input activations of shape ``[batch, seq_len, channels]`` in ``float16``,
+            ``bfloat16``, or ``float32`` (arbitrary strides supported; fastest when
+            ``input.stride(-1) == 1``).
+        weight: Depthwise convolution weights of shape ``[channels, kernel_size]`` or
+            ``[channels, 1, kernel_size]`` (``nn.Conv1d`` layout) on ``input.device`` with
+            dtype matching ``input`` or ``float32``.
+        bias: Optional bias of shape ``[channels]`` on ``input.device`` with dtype matching
+            ``input`` or ``float32``.
+        dilation: Positive integer tap spacing (``1`` for GDN/Mamba, ``3`` for PLE).
+        activation: Optional fused elementwise activation (``"silu"`` or ``None``).
+        conv_state: Optional caller-owned state buffer in ``input.dtype`` with contiguous
+            channels and non-overlapping slots. When ``conv_state_pos`` is ``None``,
+            acts as a shift buffer of shape ``[num_slots, (kernel_size - 1) * dilation, channels]``.
+            When ``conv_state_pos`` is provided, acts as a circular ring buffer of shape
+            ``[num_slots, ring_size, channels]`` with
+            ``ring_size >= (kernel_size - 1) * dilation + 1``
+            (compatible with single-kernel fused ``gated_delta_net`` decode). Mutated in
+            place when ``commit=True`` and ``state_len > 0``.
+        conv_state_pos: Optional read-only 1-D ``int32`` ring cursor ``[batch]`` (token
+            position modulo ``ring_size`` before this step; requires ``conv_state``).
+            History taps are read from ``(pos - state_len .. pos - 1) mod ring_size`` and
+            newly committed tokens are written at ``(pos + j) mod ring_size``. When
+            ``ring_size >= state_len + seq_len``, every committed token is written into
+            free ring slots without overwriting prior history, allowing speculative MTP
+            callers to commit any accepted prefix ``0..seq_len`` simply by advancing
+            ``conv_state_pos += n_acc``. Never mutated by ``causal_conv1d``.
+        state_indices: Optional 1-D ``int32`` slot mapping of shape ``[batch]`` into
+            ``conv_state``; indices ``< 0`` or ``>= num_slots`` are treated as zero
+            initial history and skipped on writeback. For mutating calls (``commit=True``),
+            valid in-range slot indices within a batch must be distinct (an unchecked caller
+            precondition to avoid inference-time content scans or host readbacks; duplicate
+            out-of-range guard slots are allowed). When ``None``, row ``b`` maps to
+            ``conv_state[b]``.
+        commit: When ``True`` (default), advance ``conv_state`` through ``input``. When
+            ``False``, evaluate ``input`` read-only without mutating ``conv_state``.
+
+    Returns:
+        Convolved activations of shape ``[batch, seq_len, channels]`` in ``input.dtype``.
+        Accumulates in FP32 and never issues host readbacks or synchronizations.
+    """
+    x = input
+    weight_2d, tensors, fake_or_compiling = _validate_conv1d_call(
+        x,
+        weight,
+        bias,
+        dilation=dilation,
+        activation=activation,
+        conv_state=conv_state,
+        state_indices=state_indices,
+        commit=commit,
+        conv_state_pos=conv_state_pos,
+    )
+    with _PREVALIDATED_CONV1D.bind(tensors, None if fake_or_compiling else weight_2d):
+        return torch.ops.piper_kernels.causal_conv1d.default(
+            x,
+            weight,
+            bias,
+            dilation,
+            activation,
+            conv_state,
+            state_indices,
+            commit,
+            conv_state_pos,
+        )
+
+
+def _validate_gdn_call(  # noqa: PLR0913 - mirrors gated_delta_net custom_op schema
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    scale: float | None,
+    use_qk_l2norm: bool,
+    l2norm_eps: float | None,
+    state: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    pending_key: torch.Tensor | None,
+    pending_value: torch.Tensor | None,
+    pending_g: torch.Tensor | None,
+    pending_beta: torch.Tensor | None,
+    pending_len: torch.Tensor | None,
+    commit: bool,
+    a_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    norm_weight_offset: float | None,
+    norm_gate: torch.Tensor | None,
+    norm_gate_type: str,
+    conv_weight: torch.Tensor | None,
+    conv_bias: torch.Tensor | None,
+    conv_state: torch.Tensor | None,
+    conv_state_pos: torch.Tensor | None,
+    conv_dilation: int,
+    conv_activation: str | None,
+    check_target: bool | None = None,
+    consume_prevalidated: bool = False,
+) -> tuple[ValidatedGdnArgs, tuple[torch.Tensor | None, ...], bool]:
+    tensors = (
+        query,
+        key,
+        value,
+        g,
+        beta,
+        state,
+        state_indices,
+        pending_key,
+        pending_value,
+        pending_g,
+        pending_beta,
+        pending_len,
+        a_log,
+        dt_bias,
+        norm_weight,
+        norm_gate,
+        conv_weight,
+        conv_bias,
+        conv_state,
+        conv_state_pos,
+    )
+    if consume_prevalidated:
+        validated = _PREVALIDATED_GDN.consume(tensors)
+        if validated is not None:
+            return validated, tensors, False
+    reject_autograd(*tensors, operator="gated_delta_net")
+    validated = validate_gated_delta_net(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        scale,
+        use_qk_l2norm,
+        l2norm_eps,
+        state,
+        state_indices,
+        pending_key,
+        pending_value,
+        pending_g,
+        pending_beta,
+        pending_len,
+        commit,
+        a_log,
+        dt_bias,
+        norm_weight,
+        norm_eps,
+        norm_weight_offset,
+        norm_gate,
+        norm_gate_type,
+        conv_weight,
+        conv_bias,
+        conv_state,
+        conv_state_pos,
+        conv_dilation,
+        conv_activation,
+    )
+    fake_or_compiling = (
+        is_fake_or_compiling(tensors) if check_target is None else (not check_target)
+    )
+    require_supported_recurrent_device(
+        query.device,
+        operator="gated_delta_net",
+        check_target=not fake_or_compiling,
+    )
+    return validated, tensors, fake_or_compiling
+
+
+@torch.library.custom_op("piper_kernels::gated_delta_net", mutates_args=("state", "conv_state"))
+def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema requires flat positional args
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    scale: float | None,
+    use_qk_l2norm: bool,
+    l2norm_eps: float,
+    state: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    pending_key: torch.Tensor | None,
+    pending_value: torch.Tensor | None,
+    pending_g: torch.Tensor | None,
+    pending_beta: torch.Tensor | None,
+    pending_len: torch.Tensor | None,
+    commit: bool,
+    a_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    norm_weight_offset: float | None,
+    norm_gate: torch.Tensor | None,
+    norm_gate_type: str,
+    conv_weight: torch.Tensor | None = None,
+    conv_bias: torch.Tensor | None = None,
+    conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
+    conv_dilation: int = 1,
+    conv_activation: str | None = "silu",
+) -> torch.Tensor:
+    validated, _, _ = _validate_gdn_call(
+        query,
+        key,
+        value,
+        g=g,
+        beta=beta,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm,
+        l2norm_eps=l2norm_eps,
+        state=state,
+        state_indices=state_indices,
+        pending_key=pending_key,
+        pending_value=pending_value,
+        pending_g=pending_g,
+        pending_beta=pending_beta,
+        pending_len=pending_len,
+        commit=commit,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        norm_weight_offset=norm_weight_offset,
+        norm_gate=norm_gate,
+        norm_gate_type=norm_gate_type,
+        conv_weight=conv_weight,
+        conv_bias=conv_bias,
+        conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
+        conv_dilation=conv_dilation,
+        conv_activation=conv_activation,
+        consume_prevalidated=True,
+    )
+
+    batch, seq_len, _h_k, d_k = query.shape
+    h_v = value.shape[2]
+    d_v = value.shape[3]
+    if query.device.type == "meta":
+        return torch.empty((batch, seq_len, h_v, d_v), dtype=query.dtype, device=query.device)
+
+    resolved_scale = (d_k**-0.5) if validated.scale is None else validated.scale
+    gate_type: NormGateType = "silu" if norm_gate_type == "silu" else "sigmoid"
+    conv_act: Literal["silu"] | None = "silu" if conv_activation == "silu" else None
+    return dispatch.launch_gated_delta_net(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        scale=resolved_scale,
+        use_qk_l2norm=use_qk_l2norm,
+        l2norm_eps=validated.l2norm_eps,
+        norm_weight=norm_weight,
+        norm_eps=validated.norm_eps,
+        norm_weight_offset=(
+            0.0 if validated.norm_weight_offset is None else validated.norm_weight_offset
+        ),
+        norm_gate=norm_gate,
+        norm_gate_type=gate_type,
+        state=state,
+        state_indices=state_indices,
+        pending_key=pending_key,
+        pending_value=pending_value,
+        pending_g=pending_g,
+        pending_beta=pending_beta,
+        pending_len=pending_len,
+        commit=commit,
+        conv_weight=validated.conv_weight_2d,
+        conv_bias=conv_bias,
+        conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
+        conv_dilation=conv_dilation,
+        conv_activation=conv_act,
+    )
+
+
+@_gated_delta_net_op.register_fake
+def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    scale: float | None,
+    use_qk_l2norm: bool,
+    l2norm_eps: float,
+    state: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    pending_key: torch.Tensor | None,
+    pending_value: torch.Tensor | None,
+    pending_g: torch.Tensor | None,
+    pending_beta: torch.Tensor | None,
+    pending_len: torch.Tensor | None,
+    commit: bool,
+    a_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    norm_weight_offset: float | None,
+    norm_gate: torch.Tensor | None,
+    norm_gate_type: str,
+    conv_weight: torch.Tensor | None = None,
+    conv_bias: torch.Tensor | None = None,
+    conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
+    conv_dilation: int = 1,
+    conv_activation: str | None = "silu",
+) -> torch.Tensor:
+    _validate_gdn_call(
+        query,
+        key,
+        value,
+        g=g,
+        beta=beta,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm,
+        l2norm_eps=l2norm_eps,
+        state=state,
+        state_indices=state_indices,
+        pending_key=pending_key,
+        pending_value=pending_value,
+        pending_g=pending_g,
+        pending_beta=pending_beta,
+        pending_len=pending_len,
+        commit=commit,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        norm_weight_offset=norm_weight_offset,
+        norm_gate=norm_gate,
+        norm_gate_type=norm_gate_type,
+        conv_weight=conv_weight,
+        conv_bias=conv_bias,
+        conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
+        conv_dilation=conv_dilation,
+        conv_activation=conv_activation,
+        check_target=False,
+    )
+    return torch.empty(
+        (query.shape[0], query.shape[1], value.shape[2], value.shape[3]),
+        dtype=query.dtype,
+        device=query.device,
+    )
+
+
+def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator signature
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    *,
+    a_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    use_qk_l2norm: bool = True,
+    l2norm_eps: float | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float | None = None,
+    norm_weight_offset: float | None = None,
+    norm_gate: torch.Tensor | None = None,
+    norm_gate_type: NormGateType = "silu",
+    state: torch.Tensor | None = None,
+    state_indices: torch.Tensor | None = None,
+    pending_key: torch.Tensor | None = None,
+    pending_value: torch.Tensor | None = None,
+    pending_g: torch.Tensor | None = None,
+    pending_beta: torch.Tensor | None = None,
+    pending_len: torch.Tensor | None = None,
+    commit: bool = True,
+    conv_weight: torch.Tensor | None = None,
+    conv_bias: torch.Tensor | None = None,
+    conv_state: torch.Tensor | None = None,
+    conv_state_pos: torch.Tensor | None = None,
+    conv_dilation: int = 1,
+    conv_activation: Literal["silu"] | None = "silu",
+) -> torch.Tensor:
+    """Apply Gated DeltaNet recurrence across decode, MTP verify, and chunked prefill.
+
+    Args:
+        query: Query tensor ``[batch, seq_len, h_k, d_k]`` in ``float16``, ``bfloat16``,
+            or ``float32`` (arbitrary strides supported; zero-copy packed-QKV views work).
+        key: Key tensor matching ``query`` shape, dtype, and device.
+        value: Value tensor ``[batch, seq_len, h_v, d_v]`` with ``h_v % h_k == 0``
+            (native GQA head sharing) matching ``query`` dtype and device.
+        g: Optional decay tensor ``[batch, seq_len, h_v]`` in ``query.dtype`` or
+            ``float32``. When ``a_log`` is ``None``, ``g`` is a precomputed non-positive
+            log-decay (caller precondition: ``g <= 0``; pass ``None`` for plain DeltaNet).
+            When ``a_log`` is provided, ``g`` is the raw decay projection ``a`` transformed
+            in FP32 via ``-exp(a_log) * softplus(a + dt_bias)``.
+        beta: Update gate tensor ``[batch, seq_len, h_v]`` in ``query.dtype`` or
+            ``float32``. When ``a_log`` is provided, ``beta`` is the raw update projection
+            ``b`` transformed in FP32 via ``sigmoid(b)``.
+        a_log: Optional 1-D per-head log-decay multiplier ``[h_v]`` in ``float16``,
+            ``bfloat16``, or ``float32``. Enables fused ``softplus_decay_gates`` inside
+            ``gated_delta_net`` (also applied to ``pending_g``/``pending_beta``).
+        dt_bias: Optional 1-D per-head softplus bias ``[h_v]`` in ``float16``,
+            ``bfloat16``, or ``float32`` (requires ``a_log``).
+        scale: Optional query scaling factor; defaults to ``d_k ** -0.5``.
+        use_qk_l2norm: Whether to apply FP32 L2 normalization to ``query`` and ``key``
+            (and ``pending_key``) prior to recurrence. When ``False``, callers must pass
+            well-conditioned keys (e.g., pre-normalized with ``beta * ||k||_2^2 < 2``) so
+            the chunked WY triangular inverse remains stable.
+        l2norm_eps: Non-negative epsilon for L2 normalization; defaults to ``1e-6``.
+        norm_weight: Optional output per-head RMSNorm weight of shape ``[d_v]`` (shared
+            across heads) or ``[h_v, d_v]`` (per-head) in ``query.dtype`` or ``float32``.
+            Passing any of ``norm_weight``, ``norm_eps``, ``norm_weight_offset``, or
+            ``norm_gate`` fuses per-head output RMSNorm (matching ``rms_norm`` semantics)
+            before the final cast to ``query.dtype``.
+        norm_eps: Optional non-negative epsilon for output RMSNorm; defaults to ``1e-6``.
+        norm_weight_offset: Optional additive offset for ``norm_weight`` (requires
+            ``norm_weight``); defaults to ``0.0``.
+        norm_gate: Optional output gate tensor ``[batch, seq_len, h_v, d_v]`` in
+            ``query.dtype`` or ``float32`` (arbitrary strides supported; zero-copy views
+            of packed ``in_proj_z`` work).
+        norm_gate_type: Activation applied to ``norm_gate`` (``"silu"`` or ``"sigmoid"``;
+            defaults to ``"silu"``).
+        state: Optional caller-owned recurrent state ``[num_slots, h_v, d_k, d_v]`` in
+            ``float32`` (recommended), ``bfloat16``, or ``float16`` with contiguous ``d_v``
+            and non-overlapping slots. Mutated in place when ``commit=True`` or pending
+            replay tensors are provided.
+        state_indices: Optional 1-D ``int32`` slot mapping ``[batch]`` into ``state``
+            and/or ``conv_state``; indices ``< 0`` or ``>= num_slots`` start from zero
+            state and skip writeback. For mutating calls (``commit=True`` or ``pending_*``
+            provided), valid in-range slot indices within a batch must be distinct (an
+            unchecked caller precondition to avoid inference-time content scans or host
+            readbacks; duplicate out-of-range guard slots are allowed). When ``None``,
+            row ``b`` maps to slot ``b``.
+        pending_key: Optional uncommitted draft keys ``[batch, pending_cap, h_k, d_k]``.
+        pending_value: Optional uncommitted draft values ``[batch, pending_cap, h_v, d_v]``.
+        pending_g: Optional uncommitted draft decay ``[batch, pending_cap, h_v]``
+            (precomputed ``<= 0`` when ``a_log is None``, raw ``a`` when ``a_log`` is set;
+            required iff ``g`` is not ``None`` when pending replay is provided).
+        pending_beta: Optional uncommitted draft update gates ``[batch, pending_cap, h_v]``
+            (precomputed when ``a_log is None``, raw ``b`` when ``a_log`` is set).
+        pending_len: Optional 1-D ``int32`` accepted prefix counts ``[batch]`` clamped to
+            ``[0, pending_cap]``, replayed into ``state`` before evaluating ``query/key/value``.
+        commit: When ``True`` (default), commit ``state`` (and ``conv_state``) through
+            ``pending_*`` (if provided) and the current inputs. When ``False``, evaluate
+            the current inputs read-only while committing only ``pending_*[:pending_len]``
+            (leaving state untouched when ``pending_*`` is ``None``).
+        conv_weight: Optional causal depthwise 1-D convolution weights of shape
+            ``[channels, kernel_size]`` or ``[channels, 1, kernel_size]`` where
+            ``channels = 2 * h_k * d_k + h_v * d_v`` ordered ``[Q, K, V]``. Enables
+            fused ``causal_conv1d`` directly inside ``M=1`` (and race-free short-seq)
+            recurrent decode, and seamless ring-mode ``causal_conv1d`` + chunked prefill
+            for longer sequences. Cannot be combined with ``pending_*``.
+        conv_bias: Optional 1-D bias ``[channels]`` for fused ``causal_conv1d``
+            (requires ``conv_weight``).
+        conv_state: Optional caller-owned circular ring buffer of shape
+            ``[num_slots, ring_size, channels]`` in ``query.dtype`` with
+            ``ring_size >= (kernel_size - 1) * conv_dilation + 1`` (e.g., ``ring_size=4``
+            for ``kernel_size=4, conv_dilation=1``). Requires ``conv_weight`` and
+            ``conv_state_pos``; mutated in place when ``commit=True`` and ``state_len > 0``.
+        conv_state_pos: Optional read-only 1-D ``int32`` ring cursor ``[batch]`` (token
+            position modulo ``ring_size`` before this step; requires ``conv_state``). When
+            ``commit=True`` and ``ring_size >= state_len + seq_len``, all ``seq_len`` raw
+            tokens are written into disjoint free ring slots ``(pos .. pos + seq_len - 1)``
+            without overwriting prior history. Never mutated by ``gated_delta_net``,
+            enabling single-graph CUDA/HIP Graph decode replay with zero cross-CTA races.
+        conv_dilation: Positive integer tap spacing for fused ``causal_conv1d``;
+            defaults to ``1``.
+        conv_activation: Activation applied after fused ``causal_conv1d`` (``"silu"``
+            or ``None``; defaults to ``"silu"``).
+
+    Returns:
+        Output activations of shape ``[batch, seq_len, h_v, d_v]`` in ``query.dtype``.
+        Accumulates state transitions in FP32 and never issues host readbacks. On GPU
+        chunked prefill (``seq_len >= 16``, ``d_k <= 128``), intermediate chunk states
+        cast to ``query.dtype`` for tensor-core matmuls; use ``bfloat16`` or ``float32``
+        inputs when FP32 state entries may exceed ``float16`` range.
+    """
+    validated, tensors, fake_or_compiling = _validate_gdn_call(
+        query,
+        key,
+        value,
+        g=g,
+        beta=beta,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm,
+        l2norm_eps=l2norm_eps,
+        state=state,
+        state_indices=state_indices,
+        pending_key=pending_key,
+        pending_value=pending_value,
+        pending_g=pending_g,
+        pending_beta=pending_beta,
+        pending_len=pending_len,
+        commit=commit,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        norm_weight_offset=norm_weight_offset,
+        norm_gate=norm_gate,
+        norm_gate_type=norm_gate_type,
+        conv_weight=conv_weight,
+        conv_bias=conv_bias,
+        conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
+        conv_dilation=conv_dilation,
+        conv_activation=conv_activation,
+    )
+    op_args = (
+        query,
+        key,
+        value,
+        g,
+        beta,
+        validated.scale,
+        use_qk_l2norm,
+        validated.l2norm_eps,
+        state,
+        state_indices,
+        pending_key,
+        pending_value,
+        pending_g,
+        pending_beta,
+        pending_len,
+        commit,
+        a_log,
+        dt_bias,
+        norm_weight,
+        validated.norm_eps,
+        validated.norm_weight_offset,
+        norm_gate,
+        norm_gate_type,
+        conv_weight,
+        conv_bias,
+        conv_state,
+        conv_state_pos,
+        conv_dilation,
+        conv_activation,
+    )
+    with _PREVALIDATED_GDN.bind(tensors, None if fake_or_compiling else validated):
+        return torch.ops.piper_kernels.gated_delta_net.default(*op_args)
+
+
+def softplus_decay_gates(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute FP32 Gated DeltaNet / Mamba decay and update gates in a single fused launch.
+
+    Computes ``g = -exp(a_log) * softplus(a + dt_bias)`` (overflow-safe threshold ``20.0``)
+    and ``beta = sigmoid(b)`` in ``float32`` across arbitrary ``[..., num_heads]`` shapes
+    and strided slices (including zero-copy views of packed ``in_proj_ab`` projections).
+    Runs a single Triton kernel on supported GPUs (eager, CUDA Graph, and ``torch.compile``),
+    with GPU PyTorch fallback for autograd and non-Triton layouts.
+    """
+    validate_softplus_decay_gates(a, b, a_log, dt_bias)
+    all_tensors = tuple(t for t in (a, b, a_log, dt_bias) if t is not None)
+    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
+    is_compiling = torch.compiler.is_compiling()
+    is_standalone_fake = (not is_compiling) and is_fake_or_compiling(all_tensors)
+    require_supported_recurrent_device(
+        a.device,
+        operator="softplus_decay_gates",
+        check_target=(
+            not is_compiling and not is_standalone_fake and not needs_grad and a.numel() > 0
+        ),
+    )
+    if (a.device.type == "meta" or a.numel() == 0) and not needs_grad:
+        return (
+            torch.empty(a.shape, dtype=torch.float32, device=a.device),
+            torch.empty(b.shape, dtype=torch.float32, device=b.device),
+        )
+
+    num_heads = a.shape[-1]
+    triton_ok = (
+        (a.device.type == "cuda")
+        and (not needs_grad)
+        and (not is_standalone_fake)
+        and (not isinstance(num_heads, torch.SymInt))
+    )
+    if triton_ok and not is_compiling:
+        triton_ok = not any(t.is_neg() or t.is_conj() for t in all_tensors)
+    if triton_ok:
+        if is_compiling:
+            a = torch.resolve_neg(torch.resolve_conj(a))
+            b = torch.resolve_neg(torch.resolve_conj(b))
+            a_log = torch.resolve_neg(torch.resolve_conj(a_log))
+            if dt_bias is not None:
+                dt_bias = torch.resolve_neg(torch.resolve_conj(dt_bias))
+        if dispatch.can_launch_softplus_decay_gates(a, b):
+            return dispatch.launch_softplus_decay_gates(a, b, a_log, dt_bias)
+
+    return softplus_decay_gates_reference(a, b, a_log, dt_bias)
+
+
+__all__ = [
+    "causal_conv1d",
+    "gated_delta_net",
+    "softplus_decay_gates",
+]
