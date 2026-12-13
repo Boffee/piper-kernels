@@ -9,7 +9,7 @@ from typing import Literal
 
 import torch
 
-from ._validation import (
+from ._slot_cache.validation import (
     EWMA_META_LEN,
     INT32_MAX,
     S3_FIFO_META_LEN,

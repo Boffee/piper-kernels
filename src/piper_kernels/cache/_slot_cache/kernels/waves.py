@@ -1,25 +1,19 @@
-"""GPU Triton kernels for O(K) wave planning and 1-way transient scratch wave staging."""
+"""Pure Triton JIT kernels for O(K) wave planning and 1-way transient scratch staging."""
 
 # Triton JIT kernels use uppercase constexpr names and untyped pointer parameters.
-# ruff: noqa: ANN001, ANN202, N803, PLR0912, PLR0913, PLR0915, PLR0917
+# ruff: noqa: N803, PLR0912, PLR0915
 # pyright: reportArgumentType=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportOperatorIssue=false
 
 from __future__ import annotations
 
-import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.runtime import device_context
-
-from ._ewma import (
+from .ewma import (
     _advance_ewma_inv_scale,
-    _device_ewma_caps,
     _lookup_tier_for_host,
     _score_owned_tile,
 )
-
-_SCAN_BLOCK = 512
 
 
 @triton.jit
@@ -33,7 +27,7 @@ def _store_sorted_misses(miss_items_ptr, num_misses_ptr, s_e, uniq, q_offs, neg_
 
 
 @triton.jit
-def _plan_waves_kernel(
+def plan_waves_kernel(
     requested_ids_ptr,
     item_to_slot_ptr,
     item_to_host_ptr,
@@ -177,80 +171,8 @@ def _plan_waves_kernel(
     tl.store(num_misses_ptr, n_misses)
 
 
-def launch_plan_waves(
-    *,
-    requested_ids_flat: torch.Tensor,
-    item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
-    ewma: torch.Tensor,
-    hit_count: torch.Tensor,
-    step: torch.Tensor,
-    ewma_state: torch.Tensor,
-    num_resident: int,
-    num_scratch: int,
-    num_host_slots: int,
-    slot_base: int,
-    update_stats: bool,
-    decay: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run fused 1-launch O(K) GPU wave planner and return ``(miss_items, num_misses)``."""
-    dev = item_to_slot.device
-    num_items = int(item_to_slot.shape[0])
-    num_req = int(requested_ids_flat.shape[0])
-    miss_cap = min(num_req, num_items)
-
-    if num_req <= 16:
-        block_q, block_scan, multi_tile, num_warps = 16, 64, False, 1
-    elif num_req <= 64:
-        block_q, block_scan, multi_tile, num_warps = 64, 64, False, 1
-    elif num_req <= 512:
-        block_q, block_scan, multi_tile, num_warps = 512, 512, False, 4
-    else:
-        block_q, block_scan, multi_tile, num_warps = 512, 512, True, 4
-
-    miss_items = torch.empty((miss_cap,), dtype=torch.int32, device=dev)
-    num_misses = torch.empty((1,), dtype=torch.int32, device=dev)
-    seen_miss = (
-        torch.empty((max(1, num_items),), dtype=torch.uint8, device=dev)
-        if multi_tile
-        else num_misses
-    )
-    is_amd_hip, _ = _device_ewma_caps(dev)
-    cm = ".cg" if (is_amd_hip and num_warps > 1) else ""
-
-    with device_context(dev):
-        _plan_waves_kernel[(1,)](
-            requested_ids_flat,
-            item_to_slot,
-            item_to_host,
-            ewma,
-            hit_count,
-            step,
-            ewma_state,
-            seen_miss,
-            miss_items,
-            num_misses,
-            num_req,
-            num_items,
-            num_resident + num_scratch,
-            num_host_slots,
-            slot_base,
-            miss_cap,
-            float(decay),
-            UPDATE_STATS=update_stats,
-            DO_DECAY=decay != 1.0,
-            MULTI_TILE=multi_tile,
-            BLOCK_Q=block_q,
-            BLOCK_SCAN=block_scan,
-            CM=cm,
-            num_warps=num_warps,
-        )
-
-    return miss_items, num_misses
-
-
 @triton.jit
-def _stage_wave_plan_kernel(
+def stage_wave_plan_kernel(
     miss_items_ptr,
     num_misses_ptr,
     item_to_slot_ptr,
@@ -273,6 +195,7 @@ def _stage_wave_plan_kernel(
     num_tiers,
     MULTI_TIER: tl.constexpr,
     BLOCK: tl.constexpr,
+    CM: tl.constexpr = "",
 ):
     """Plan one transient 1-way scratch wave and emit a wave-only ``wave_to_slot`` mapping."""
     offs = tl.arange(0, BLOCK)
@@ -281,7 +204,7 @@ def _stage_wave_plan_kernel(
     base = 0
     while base < num_items:
         idx = base + offs
-        tl.store(wave_to_slot_ptr + idx, neg_one, mask=idx < num_items)
+        tl.store(wave_to_slot_ptr + idx, neg_one, mask=idx < num_items, cache_modifier=CM)
         base += BLOCK
 
     raw_total = tl.load(num_misses_ptr).to(tl.int64)
@@ -304,13 +227,15 @@ def _stage_wave_plan_kernel(
         j_idx = j_base + offs
         in_j = j_idx < buf_size
         scr_idx = buf_offset + j_idx
-        prev = tl.load(scratch_items_ptr + scr_idx, mask=in_j, other=-1)
+        prev = tl.load(scratch_items_ptr + scr_idx, mask=in_j, other=-1, cache_modifier=CM)
         valid_p = in_j & (prev >= 0) & (prev < num_items)
         safe_p = tl.where(valid_p, prev, 0)
-        cur = tl.load(item_to_slot_ptr + safe_p, mask=valid_p, other=-1).to(tl.int64)
+        cur = tl.load(item_to_slot_ptr + safe_p, mask=valid_p, other=-1, cache_modifier=CM).to(
+            tl.int64
+        )
         clear_m = valid_p & (cur == (res_end_i64 + scr_idx.to(tl.int64)))
-        tl.store(item_to_slot_ptr + safe_p, -1, mask=clear_m)
-        tl.store(scratch_items_ptr + scr_idx, neg_one, mask=in_j & (prev != -1))
+        tl.store(item_to_slot_ptr + safe_p, -1, mask=clear_m, cache_modifier=CM)
+        tl.store(scratch_items_ptr + scr_idx, neg_one, mask=in_j & (prev != -1), cache_modifier=CM)
         j_base += BLOCK
     tl.debug_barrier()
 
@@ -323,12 +248,12 @@ def _stage_wave_plan_kernel(
         e = tl.load(miss_items_ptr + start_i64 + j)
         if (e >= 0) & (e < num_items):
             h_idx = tl.load(item_to_host_ptr + e)
-            cur_s = tl.load(item_to_slot_ptr + e)
-            cur_w = tl.load(wave_to_slot_ptr + e)
+            cur_s = tl.load(item_to_slot_ptr + e, cache_modifier=CM)
+            cur_w = tl.load(wave_to_slot_ptr + e, cache_modifier=CM)
             if (h_idx >= 0) & (h_idx < num_host_slots) & (cur_s < 0) & (cur_w < 0):
                 local_s = num_resident + buf_offset + total_copies
                 global_s = slot_base + local_s
-                tl.store(wave_to_slot_ptr + e, global_s)
+                tl.store(wave_to_slot_ptr + e, global_s, cache_modifier=CM)
                 tl.store(copy_host_ids_ptr + total_copies, h_idx)
                 tl.store(copy_dev_slots_ptr + total_copies, local_s)
                 if MULTI_TIER:
@@ -339,68 +264,3 @@ def _stage_wave_plan_kernel(
         j += 1
 
     tl.store(num_copies_ptr, total_copies)
-
-
-def launch_stage_wave_plan(
-    *,
-    miss_items: torch.Tensor,
-    num_misses: torch.Tensor,
-    item_to_slot: torch.Tensor,
-    item_to_host: torch.Tensor,
-    scratch_items: torch.Tensor,
-    tier_table: torch.Tensor | None,
-    wave_to_slot: torch.Tensor,
-    num_resident: int,
-    num_host_slots: int,
-    slot_base: int,
-    wave: int,
-    double_buffer: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, int]:
-    """Plan one transient 1-way scratch wave and return copy plan tensors plus ``max_copies``."""
-    dev = item_to_slot.device
-    num_items = int(item_to_slot.shape[0])
-    miss_cap = int(miss_items.shape[0])
-    num_scratch = int(scratch_items.shape[0])
-    buf_size = num_scratch // 2 if double_buffer else num_scratch
-    buf_offset = (int(wave) & 1) * buf_size if double_buffer else 0
-    multi_tier = tier_table is not None
-    num_tiers = int(tier_table.shape[1]) if tier_table is not None else 1
-
-    copy_host_ids = torch.empty((max(1, buf_size),), dtype=torch.int32, device=dev)
-    copy_dev_slots = torch.empty((max(1, buf_size),), dtype=torch.int32, device=dev)
-    copy_tier_ids = (
-        torch.empty((max(1, buf_size),), dtype=torch.int32, device=dev) if multi_tier else None
-    )
-    num_copies = torch.empty((1,), dtype=torch.int32, device=dev)
-
-    with device_context(dev):
-        _stage_wave_plan_kernel[(1,)](
-            miss_items,
-            num_misses,
-            item_to_slot,
-            item_to_host,
-            scratch_items,
-            tier_table if tier_table is not None else num_copies,
-            wave_to_slot,
-            copy_host_ids,
-            copy_dev_slots,
-            copy_tier_ids if copy_tier_ids is not None else num_copies,
-            num_copies,
-            num_items,
-            miss_cap,
-            num_resident,
-            buf_offset,
-            buf_size,
-            num_host_slots,
-            slot_base,
-            wave,
-            num_tiers,
-            MULTI_TIER=multi_tier,
-            BLOCK=_SCAN_BLOCK,
-            num_warps=1,
-        )
-
-    return copy_host_ids, copy_dev_slots, copy_tier_ids, num_copies, buf_size
-
-
-__all__ = ["launch_plan_waves", "launch_stage_wave_plan"]

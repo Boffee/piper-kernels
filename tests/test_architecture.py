@@ -339,7 +339,6 @@ _INFERENCE_HOST_READBACK_MAX: dict[str, int] = {
 # Legacy non-JIT host files with file-level `ruff: noqa` (delete entries on cleanup).
 _HOST_FILE_LEVEL_NOQA_ALLOWLIST: frozenset[str] = frozenset(
     {
-        "src/piper_kernels/cache/_ops.py",
         "src/piper_kernels/ops/_ffn/_convrot_int8.py",
         "src/piper_kernels/ops/_moe/_ops.py",
         "src/piper_kernels/ops/_moe/reference.py",
@@ -375,10 +374,6 @@ _SRC_INLINE_IMPORT_MAX: dict[str, int] = {
 # Path-based vendor-wall per-file ceilings (delete entries as features seal _nvidia/_amd).
 _SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {
     "src/piper_kernels/attention/_piper/_backend.py": 1,
-    "src/piper_kernels/cache/_ewma.py": 1,
-    "src/piper_kernels/cache/_s3_fifo.py": 1,
-    "src/piper_kernels/cache/_transport.py": 2,
-    "src/piper_kernels/cache/_validation.py": 2,
     "src/piper_kernels/ops/_linear/_multi_gemv_triton.py": 1,
     "src/piper_kernels/ops/_moe/_compile.py": 1,
     "src/piper_kernels/ops/_moe/_int8_triton.py": 2,

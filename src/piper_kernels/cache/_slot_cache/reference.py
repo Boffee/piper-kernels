@@ -7,9 +7,9 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from ._cache import SlotCache, TieredSlab
-from ._ops import WavePlan
-from ._validation import (
+from .._cache import SlotCache, TieredSlab
+from .ops import WavePlan
+from .validation import (
     EWMA_META_LEN,
     EWMA_RENORM_THRESH,
     EWMA_SAMPLE_K,
@@ -25,7 +25,7 @@ def _f32(value: float) -> float:
 def _advance_ewma_inv_scale(
     ew: torch.Tensor, raw_inv_bits: int, decay: float
 ) -> tuple[torch.Tensor, float, int]:
-    """Mirror global inverse-scale decay & rare renorm in ``_ewma_fetch_kernel``."""
+    """Mirror global inverse-scale decay & rare renorm in ``ewma_fetch_kernel``."""
     raw_inv = float(struct.unpack("<d", struct.pack("<q", int(raw_inv_bits)))[0])
     inv_prev = 1.0 if raw_inv == 0.0 else raw_inv
     if decay != 1.0:
@@ -95,7 +95,7 @@ def _find_victim_sampled_ref(
     cand_ord: int,
     tier_id: int,
 ) -> tuple[int, float, int]:
-    """Exact Python mirror of ``_find_victim_sampled`` in ``_ewma.py``."""
+    """Exact Python mirror of ``_find_victim_sampled`` in ``kernels/ewma.py``."""
     if lo >= hi:
         return -1, float("inf"), empty_cursor
 

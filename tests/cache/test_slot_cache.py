@@ -16,7 +16,7 @@ from piper_kernels.cache import (
     cache_rebalance_,
     slot_cache_storage_specs,
 )
-from piper_kernels.cache._reference import (
+from piper_kernels.cache._slot_cache.reference import (
     cache_fetch_reference_,
     cache_rebalance_reference_,
 )
@@ -655,9 +655,9 @@ def test_gpu_opcheck_and_kernel_dispatch() -> None:
     finally:
         runtime_knobs.launch_enter_hook = prev_hook
 
-    assert any("_ewma_fetch_kernel" in n for n in launched), launched
-    assert any("_ewma_rebalance_kernel" in n for n in launched), launched
-    assert any("_uva_transfer_u32_kernel" in n for n in launched), launched
+    assert any("ewma_fetch_kernel" in n for n in launched), launched
+    assert any("ewma_rebalance_kernel" in n for n in launched), launched
+    assert any("uva_transfer_u32_kernel" in n for n in launched), launched
 
 
 @pytest.mark.gpu
@@ -1795,6 +1795,6 @@ def test_gpu_fused_multi_slab_uva_transfer_dispatch_and_parity(num_slabs: int) -
         assert torch.equal(out_g, out_r)
         _assert_caches_equal(gpu_c, ref_c)
 
-    xfer_launches = [n for n in launched if "_uva_transfer_u32_kernel" in n]
+    xfer_launches = [n for n in launched if "uva_transfer_u32_kernel" in n]
     expected_launches = 1 if num_slabs <= 3 else 2
     assert len(xfer_launches) == expected_launches, launched
