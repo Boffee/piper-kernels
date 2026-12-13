@@ -22,8 +22,7 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
     ValueFormat,
 )
 
-from ._prepared import _PreparedSparsePiperOperands
-from .contracts import MEAN_ROUTING, MinmaxScorePlan
+from .contracts import MEAN_ROUTING, MinmaxScorePlan, PreparedAttentionOperands
 from .kernels import (
     SELECTOR_TILE,
     SINGLE_LOAD_BLOCK_SIZES,
@@ -42,7 +41,7 @@ _DEFAULT_SCORE_PLAN = MinmaxScorePlan(32, 64, 16)
 _FUSED_QK_WARPS = {64: 1, 128: 2}
 
 type LaunchPreparationKernels = Callable[
-    [torch.Tensor, torch.Tensor, torch.Tensor, float, _PreparedSparsePiperOperands],
+    [torch.Tensor, torch.Tensor, torch.Tensor, float, PreparedAttentionOperands],
     None,
 ]
 
@@ -289,7 +288,7 @@ def _launch_triton_fused_qk(
     query: torch.Tensor,
     key: torch.Tensor,
     scale: float,
-    operands: _PreparedSparsePiperOperands,
+    operands: PreparedAttentionOperands,
 ) -> None:
     """Launch fused Q/K quantization + min/max summary Triton kernels."""
     assert operands.query_summary is not None
@@ -360,7 +359,7 @@ def _launch_triton_fused_qk(
 def _launch_triton_value(
     combined_value: torch.Tensor,
     value_format: ValueFormat,
-    operands: _PreparedSparsePiperOperands,
+    operands: PreparedAttentionOperands,
 ) -> None:
     """Launch per-K64-tile Triton V mean-centering and packing kernel."""
     _batch, kv_heads, logical_sequence_length, head_dim = combined_value.shape
@@ -400,7 +399,7 @@ def prepare_sparse_piper_operands(
     emit_summaries: bool = False,
     value_format: ValueFormat = ValueFormat.TRANSPOSED,
     launch_kernels: LaunchPreparationKernels | None = None,
-) -> _PreparedSparsePiperOperands:
+) -> PreparedAttentionOperands:
     """Allocate sparse-Piper storage once and dispatch backend quantization kernels."""
     batch, kv_heads, logical_sequence_length, head_dim = combined_key.shape
     heads = query.shape[1]
@@ -492,7 +491,7 @@ def prepare_sparse_piper_operands(
         device=combined_value.device,
         dtype=torch.bfloat16,
     )
-    operands = _PreparedSparsePiperOperands(
+    operands = PreparedAttentionOperands(
         key=key_int8,
         value=value_int8,
         value_format=value_format,

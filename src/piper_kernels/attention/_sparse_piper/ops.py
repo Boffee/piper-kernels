@@ -318,8 +318,7 @@ def _sparse_piper_attention_op_fake(
         )
     if query.device.type not in ("cuda", "meta"):
         raise ValueError(
-            "Sparse Piper Attention requires a supported NVIDIA SM80+ or AMD RDNA4 GPU, "
-            f"got {query.device}"
+            f"Sparse Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
         )
     return torch.empty_like(query, memory_format=torch.contiguous_format)
 

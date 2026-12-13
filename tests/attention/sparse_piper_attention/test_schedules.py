@@ -306,7 +306,7 @@ def _assert_manual_d128_routes_match_fp64(
         routes.contiguous(),
         context,
     )
-    manual_prepared = _prepared_mod._PreparedSparsePiperAttention(
+    manual_prepared = contracts.PreparedBoundOperands(
         dispatch.require_attention_backend(context.key).bind_context(context), query
     )
     manual_output = torch.empty((1, 1, 64, 128), device="cuda", dtype=torch.bfloat16)

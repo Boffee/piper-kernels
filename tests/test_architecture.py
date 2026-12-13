@@ -246,7 +246,7 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/attention/sparse_piper_attention/test_tile_offset.py": 1,
     "tests/attention/test_convrot_int8_backend.py": 3,
     "tests/attention/test_qk_quantization.py": 1,
-    "tests/benchmark_support/test_sparse_piper.py": 4,
+    "tests/benchmark_support/test_sparse_piper.py": 1,
     "tests/benchmark_support/test_suite_pipeline.py": 2,
     "tests/collectives/_helpers.py": 1,
     "tests/collectives/test_all_reduce.py": 1,

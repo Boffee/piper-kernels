@@ -8,7 +8,6 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
 
 from .._launch import prepare_sparse_piper_operands
-from .._prepared import _PreparedSparsePiperOperands
 from ..contracts import (
     MEAN_ROUTING,
     AttentionInputs,
@@ -16,6 +15,7 @@ from ..contracts import (
     BoundAttentionBackend,
     MinmaxScoreInputs,
     MinmaxScorePlan,
+    PreparedAttentionOperands,
     PreparedContextOperands,
     PrepInputs,
     PrepPlan,
@@ -71,12 +71,7 @@ class NvidiaBackend:
         cfg = match_minmax_score_config(arch.minmax_score, query_blocks=inputs.query_blocks)
         if cfg is None:
             return None
-        return MinmaxScorePlan(
-            block_m=cfg.block_m,
-            block_n=cfg.block_n,
-            block_k=cfg.block_k,
-            lds_only_fences=cfg.lds_only_fences,
-        )
+        return MinmaxScorePlan(cfg.block_m, cfg.block_n, cfg.block_k, cfg.lds_only_fences)
 
     def plan_prep(
         self,
@@ -96,15 +91,6 @@ class NvidiaBackend:
                 )
             ),
         )
-
-    def skip_dense_routing_for(
-        self,
-        target: AcceleratorTarget,
-        head_dim: int,
-    ) -> bool:
-        """Return whether NVIDIA full-keep traversal skips the route list for ``head_dim``."""
-        arch = self._arch_for_target(target)
-        return match_skip_dense_routing(arch.prep, head_dim=head_dim)
 
     def plan_attention(
         self,
@@ -148,7 +134,7 @@ class NvidiaBackend:
         block_lengths: torch.Tensor | None = None,
         sparse_query_blocks: int | None = None,
         emit_summaries: bool = False,
-    ) -> _PreparedSparsePiperOperands:
+    ) -> PreparedAttentionOperands:
         """Allocate and quantize Q/K/V operands in NVIDIA ``TRANSPOSED`` format."""
         return prepare_sparse_piper_operands(
             query,

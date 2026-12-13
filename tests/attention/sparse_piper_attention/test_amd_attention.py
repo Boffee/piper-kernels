@@ -137,7 +137,7 @@ def test_long_context_local_query_matches_fp64(global_query_block, head_dim):
         context,
         global_block_offset=global_query_block,
     )
-    prepared = _prepared._PreparedSparsePiperAttention(
+    prepared = contracts.PreparedBoundOperands(
         dispatch.require_attention_backend(context.key).bind_context(context), query
     )
     rows = min(64, sequence - global_query_block * 64)

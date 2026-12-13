@@ -274,15 +274,15 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
 
 
 def _local_query_range(
-    prepared: _prepared._PreparedSparsePiperAttention,
+    prepared: contracts.PreparedBoundOperands,
     global_block_offset: int,
     block_count: int,
-) -> _prepared._PreparedSparsePiperAttention:
+) -> contracts.PreparedBoundOperands:
     storage_start = global_block_offset * TILE_ROWS
     storage_stop = storage_start + block_count * TILE_ROWS
     scale_start = storage_start // QUERY_SCALE_ROWS
     scale_stop = storage_stop // QUERY_SCALE_ROWS
-    return _prepared._PreparedSparsePiperAttention(
+    return contracts.PreparedBoundOperands(
         launch=prepared.launch,
         query=_prepared._prepare_sparse_piper_query_from_quantized(
             prepared.query.data[:, :, storage_start:storage_stop].contiguous(),

@@ -241,7 +241,7 @@ def _prepared_attention(
         torch.zeros(1, 2, routes_per_query, device=device, dtype=torch.uint16),
         context,
     )
-    return _prepared._PreparedSparsePiperAttention(
+    return contracts.PreparedBoundOperands(
         _prepared._ContextLauncher(context, lambda *_args: None), query
     )
 
@@ -692,7 +692,6 @@ def test_async_copy_rejects_uncopyable_storage_before_device_execution(
     if operand == "query":
         prepared = replace(prepared, query=replace(prepared.query, data=replacement))
     else:
-        assert isinstance(prepared.context, _prepared._PreparedSparsePiperContext)
         prepared = replace(
             prepared,
             launch=_prepared._ContextLauncher(

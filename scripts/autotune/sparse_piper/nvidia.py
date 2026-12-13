@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from functools import cache
 
@@ -32,11 +33,15 @@ from ..engine import (
     StageReport,
     collapse_runs,
     register_stage,
+    triton_spills,
 )
 from ._harness import (
+    AttentionFixture,
     AttentionWorkloadSpec,
     build_attention_harness,
     build_minmax_score_harness,
+    build_prep_harness,
+    run_attention_fixture,
 )
 
 type NvidiaAttentionShape = tuple[int, bool, bool, int, int]
@@ -60,12 +65,24 @@ _SM12X_ATTENTION_SHAPES: tuple[NvidiaAttentionShape, ...] = (
 
 _NV_PREP_WORKLOADS: tuple[AttentionWorkloadSpec, ...] = (
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=512, head_dim=64, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=1024, head_dim=64, keep_ratio=0.5),
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=1024, head_dim=64, keep_ratio=1.0),
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=2048, head_dim=64, keep_ratio=0.5),
+    AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=4096, head_dim=64, keep_ratio=0.5),
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=256, head_dim=128, keep_ratio=0.5),
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=512, head_dim=128, keep_ratio=0.5),
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=1024, head_dim=128, keep_ratio=0.5),
     AttentionWorkloadSpec(batch=1, heads=4, kv_heads=2, seq=2048, head_dim=128, keep_ratio=0.5),
+)
+
+_NV_PREP_SPARSE_PROBES: tuple[AttentionWorkloadSpec, ...] = (
+    _NV_PREP_WORKLOADS[4],  # D64 seq=4096 sparse (exercises fused prep across 0..4096 thresholds)
+    _NV_PREP_WORKLOADS[8],  # D128 seq=2048 sparse (exercises fused prep across 0..2048 thresholds)
+)
+
+_NV_PREP_ATTENTION_PROBES: tuple[AttentionWorkloadSpec, ...] = (
+    _NV_PREP_WORKLOADS[0],  # D64 sparse
+    _NV_PREP_WORKLOADS[2],  # D64 full-keep (exercises skip_dense_routing_d64)
 )
 
 
@@ -74,17 +91,18 @@ def _attention_shapes_for_target(target: AcceleratorTarget) -> tuple[NvidiaAtten
 
 
 def _attention_workloads(shape: NvidiaAttentionShape) -> tuple[AttentionWorkloadSpec, ...]:
-    head_dim, skip_dense, _has_coarse, seq, selected_rows = shape
-    bench_seq = min(seq, 4096)
-    keep_ratio = 1.0 if skip_dense else min(1.0, max(0.125, selected_rows / seq))
+    head_dim, skip_dense, has_coarse, seq, selected_rows = shape
+    keep_ratio = 1.0 if skip_dense else selected_rows / seq
     return (
         AttentionWorkloadSpec(
             batch=1,
-            heads=4,
-            kv_heads=2,
-            seq=bench_seq,
+            heads=2,
+            kv_heads=1,
+            seq=seq,
             head_dim=head_dim,
             keep_ratio=keep_ratio,
+            skip_dense_routing=skip_dense,
+            has_coarse_residual=has_coarse,
         ),
     )
 
@@ -253,8 +271,9 @@ def _prepare_nv_attention(
     return build_attention_harness(
         dev,
         target,
+        base_backend=nv_backend.BACKEND,
         workloads_for_shape=_attention_workloads,
-        spill_pairs=((nvidia_sparse_piper_attention_kernel, _attention_workloads),),
+        kernel=nvidia_sparse_piper_attention_kernel,
         make_be=make_be,
         seed_base=210,
     )
@@ -268,15 +287,36 @@ def _prepare_nv_prep(
     if prod is None:
         raise ValueError(f"Unsupported NVIDIA target {target}")
     make_be = cache(lambda cfg: nv_backend.make_backend(replace(prod, prep=cfg)))
-    return build_attention_harness(
+
+    def _spills(
+        _shape: str,
+        cfg: nv_tuning.NvidiaPrepConfig,
+        get_fixture: Callable[[AttentionWorkloadSpec], AttentionFixture],
+    ) -> int:
+        be = make_be(cfg)
+        attn_probes: list[Callable[[], object]] = []
+        for spec in _NV_PREP_ATTENTION_PROBES:
+            fix = get_fixture(spec)
+            attn_probes.append(lambda _fix=fix, _be=be: run_attention_fixture(_fix, _be))
+        worst = triton_spills(nvidia_sparse_piper_attention_kernel, attn_probes)
+        fused_probes: list[Callable[[], object]] = []
+        for spec in _NV_PREP_SPARSE_PROBES:
+            if nv_tuning.match_use_fused_prep(
+                cfg,
+                head_dim=spec.head_dim,
+                sequence_length=spec.seq,
+            ):
+                fix = get_fixture(spec)
+                fused_probes.append(lambda _fix=fix, _be=be: run_attention_fixture(_fix, _be))
+        if fused_probes:
+            worst = max(worst, triton_spills(quantize_query_with_summary_kernel, fused_probes))
+        return worst
+
+    return build_prep_harness(
         dev,
-        target,
-        workloads_for_shape=lambda _s: _NV_PREP_WORKLOADS,
-        spill_pairs=(
-            (nvidia_sparse_piper_attention_kernel, lambda _s: (_NV_PREP_WORKLOADS[0],)),
-            (quantize_query_with_summary_kernel, lambda _s: (_NV_PREP_WORKLOADS[1],)),
-        ),
+        workloads=_NV_PREP_WORKLOADS,
         make_be=make_be,
+        spills_fn=_spills,
         seed_base=310,
     )
 
@@ -448,7 +488,11 @@ PREP = register_stage(
                 },
             ),
         ),
-        spill_key=lambda _s, c: c.skip_dense_routing_d64,
+        spill_key=lambda _s, c: (
+            c.skip_dense_routing_d64,
+            c.fused_prep_min_seq_d64 <= 4096,
+            c.fused_prep_min_seq_d128 <= 2048,
+        ),
         prod_cfg=lambda arch, _s: arch.prep,
         build_patch=lambda rep: asdict(rep.results[0].winner),
         candidate_patch=lambda _s, cfg: asdict(cfg),

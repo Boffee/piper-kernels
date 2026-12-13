@@ -129,8 +129,9 @@ def _prepare_amd_attention(
     return build_attention_harness(
         dev,
         target,
+        base_backend=amd_backend.BACKEND,
         workloads_for_shape=_amd_attention_workloads,
-        spill_pairs=((amd_sparse_piper_attention_kernel, _amd_attention_workloads),),
+        kernel=amd_sparse_piper_attention_kernel,
         make_be=make_be,
         seed_base=260,
     )

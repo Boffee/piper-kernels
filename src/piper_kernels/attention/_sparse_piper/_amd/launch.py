@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 
 import torch
 
@@ -23,10 +22,11 @@ from piper_kernels.attention._kernels.piper._amd.fragments import (
 )
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS
 
-from .._prepared import _ContextLauncher, _PreparedSparsePiperOperands
+from .._prepared import _ContextLauncher
 from ..contracts import (
     AttentionInputs,
     AttentionPlan,
+    PreparedAttentionOperands,
     PreparedContextOperands,
     PreparedQueryOperands,
     ValidatedAttentionOperands,
@@ -38,14 +38,6 @@ from .kernels import (
     amd_prepare_value_kernel,
     amd_sparse_piper_attention_kernel,
 )
-
-
-@dataclass(frozen=True, slots=True)
-class AmdAttentionLaunch:
-    """Resolved RDNA4 folded scale table and kernel launch plan."""
-
-    parameters: torch.Tensor
-    plan: AttentionPlan
 
 
 def build_llvm_fn_attrs(plan: AttentionPlan) -> tuple[tuple[str, str], ...]:
@@ -80,7 +72,7 @@ def launch_operand_preparation(
     combined_key: torch.Tensor,
     combined_value: torch.Tensor,
     scale: float,
-    operands: _PreparedSparsePiperOperands,
+    operands: PreparedAttentionOperands,
 ) -> None:
     """Populate preallocated sparse-Piper operands using vectorized 8-warp RDNA4 Gluon kernels."""
     _batch, query_heads, logical_sequence_length, head_dim = query.shape
@@ -188,76 +180,6 @@ def launch_operand_preparation(
             )
 
 
-def launch_attention(
-    context: PreparedContextOperands,
-    query_state: PreparedQueryOperands,
-    output: torch.Tensor,
-    launch: ValidatedAttentionOperands,
-    spec: AmdAttentionLaunch,
-) -> None:
-    """Launch the RDNA4 wave32 Gluon sparse attention kernel."""
-    use_64bit_query_offsets = requires_64bit_query_offsets(
-        launch.query_storage_sequence_length,
-        launch.head_dim,
-    )
-    use_64bit_context_offsets = requires_64bit_context_offsets(
-        launch.storage_sequence_length,
-        launch.head_dim,
-    )
-    plan = spec.plan
-    with device_context(output.device):
-        grid = (launch.query_block_count, launch.heads, launch.batch)
-        amd_sparse_piper_attention_kernel[grid](
-            query_state.data,
-            context.key,
-            context.value,
-            query_state.scale,
-            context.key_center,
-            context.key_center_scale,
-            spec.parameters,
-            context.value_mean,
-            launch.coarse_output,
-            launch.coarse_gate,
-            launch.block_lengths,
-            query_state.routes,
-            context.head_keep_blocks,
-            context.route_head_offsets,
-            output,
-            launch.query_block_offset,
-            launch.global_query_block_offset,
-            launch.query_storage_sequence_length,
-            launch.storage_sequence_length,
-            launch.logical_sequence_length,
-            launch.sparse_key_blocks,
-            launch.sparse_query_blocks,
-            *launch.route_strides,
-            *launch.output_strides,
-            *launch.coarse_strides,
-            *launch.gate_strides,
-            launch.heads,
-            launch.heads // context.key.shape[1],
-            launch.head_dim,
-            use_64bit_query_offsets,
-            use_64bit_context_offsets,
-            launch.mask_block_lengths,
-            launch.has_dense_query_suffix,
-            launch.apply_coarse_residual,
-            sinks_ptr=launch.sinks,
-            stride_s=launch.sink_stride,
-            has_sink=launch.has_sink,
-            route_counts_ptr=launch.route_counts,
-            stride_rh=launch.route_head_stride,
-            stride_cnt_b=launch.route_count_strides[0],
-            stride_cnt_h=launch.route_count_strides[1],
-            stride_cnt_q=launch.route_count_strides[2],
-            route_head_group_size=launch.route_head_group_size,
-            per_query_routes=launch.per_query_routes,
-            num_warps=plan.num_warps,
-            num_stages=plan.num_stages,
-            llvm_fn_attrs=build_llvm_fn_attrs(plan),
-        )
-
-
 def bind_context(
     context: PreparedContextOperands,
     *,
@@ -274,41 +196,73 @@ def bind_context(
         output: torch.Tensor,
         launch: ValidatedAttentionOperands,
     ) -> None:
-        selected_sparse_blocks = (
-            bound_context.routes_per_query
-            if bound_context.per_query_routes
-            else bound_context.routes_per_query // launch.heads
+        plan = plan_attention(launch.to_attention_inputs(bound_context))
+        use_64bit_query_offsets = requires_64bit_query_offsets(
+            launch.query_storage_sequence_length,
+            launch.head_dim,
         )
-        plan = plan_attention(
-            AttentionInputs(
-                head_dim=launch.head_dim,
-                query_rows=launch.query_rows,
-                key_rows=launch.storage_sequence_length,
-                skip_dense_routing=launch.skip_dense_routing,
-                has_coarse_residual=launch.apply_coarse_residual,
-                selected_key_rows=(
-                    selected_sparse_blocks * TILE_ROWS
-                    + launch.storage_sequence_length
-                    - launch.sparse_key_blocks * TILE_ROWS
-                ),
+        use_64bit_context_offsets = requires_64bit_context_offsets(
+            launch.storage_sequence_length,
+            launch.head_dim,
+        )
+        with device_context(output.device):
+            grid = (launch.query_block_count, launch.heads, launch.batch)
+            amd_sparse_piper_attention_kernel[grid](
+                query_state.data,
+                bound_context.key,
+                bound_context.value,
+                query_state.scale,
+                bound_context.key_center,
+                bound_context.key_center_scale,
+                parameters,
+                bound_context.value_mean,
+                launch.coarse_output,
+                launch.coarse_gate,
+                launch.block_lengths,
+                query_state.routes,
+                bound_context.head_keep_blocks,
+                bound_context.route_head_offsets,
+                output,
+                launch.query_block_offset,
+                launch.global_query_block_offset,
+                launch.query_storage_sequence_length,
+                launch.storage_sequence_length,
+                launch.logical_sequence_length,
+                launch.sparse_key_blocks,
+                launch.sparse_query_blocks,
+                *launch.route_strides,
+                *launch.output_strides,
+                *launch.coarse_strides,
+                *launch.gate_strides,
+                launch.heads,
+                launch.heads // bound_context.key.shape[1],
+                launch.head_dim,
+                use_64bit_query_offsets,
+                use_64bit_context_offsets,
+                launch.mask_block_lengths,
+                launch.has_dense_query_suffix,
+                launch.apply_coarse_residual,
+                sinks_ptr=launch.sinks,
+                stride_s=launch.sink_stride,
+                has_sink=launch.has_sink,
+                route_counts_ptr=launch.route_counts,
+                stride_rh=launch.route_head_stride,
+                stride_cnt_b=launch.route_count_strides[0],
+                stride_cnt_h=launch.route_count_strides[1],
+                stride_cnt_q=launch.route_count_strides[2],
+                route_head_group_size=launch.route_head_group_size,
+                per_query_routes=launch.per_query_routes,
+                num_warps=plan.num_warps,
+                num_stages=plan.num_stages,
+                llvm_fn_attrs=build_llvm_fn_attrs(plan),
             )
-        )
-        launch_attention(
-            bound_context,
-            query_state,
-            output,
-            launch,
-            AmdAttentionLaunch(parameters=parameters, plan=plan),
-        )
 
     return _ContextLauncher(context, _launch)
 
 
 __all__ = [
-    "AmdAttentionLaunch",
     "bind_context",
     "build_llvm_fn_attrs",
-    "launch_attention",
     "launch_operand_preparation",
     "prepare_parameters",
 ]

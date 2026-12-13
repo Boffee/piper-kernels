@@ -10,7 +10,7 @@ from triton.experimental.gluon import language as gl
 
 from piper_kernels.attention._kernels.piper._amd import fragments as amd_fragments
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention._sparse_piper import _prepared
+from piper_kernels.attention._sparse_piper import _prepared, contracts
 from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
 
 _MMA_LAYOUT = amd_fragments.MMA_LAYOUT
@@ -387,7 +387,7 @@ def _constant_context(batch, heads, sequence, head_dim=128):
         torch.full((batch, 1, heads), sequence // 64 - 1, dtype=torch.uint16, device="cuda"),
         context,
     )
-    return _prepared._PreparedSparsePiperAttention(
+    return contracts.PreparedBoundOperands(
         amd_backend.BACKEND.bind_context(context), query
     ), constants.view(batch, heads, 1, 1)
 

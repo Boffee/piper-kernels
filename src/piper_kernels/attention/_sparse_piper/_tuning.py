@@ -35,11 +35,6 @@ class MinmaxScoreTuning:
     rules: tuple[MinmaxScoreRule, ...]
 
 
-def is_power_of_2(value: int) -> bool:
-    """Return whether ``value`` is a positive power of two."""
-    return not isinstance(value, bool) and value > 0 and (value & (value - 1)) == 0
-
-
 def match_minmax_score_config(
     tuning: MinmaxScoreTuning,
     *,
@@ -121,7 +116,6 @@ __all__ = [
     "MinmaxScoreConfig",
     "MinmaxScoreRule",
     "MinmaxScoreTuning",
-    "is_power_of_2",
     "match_minmax_score_config",
     "validate_minmax_score_config",
     "validate_minmax_score_tuning",

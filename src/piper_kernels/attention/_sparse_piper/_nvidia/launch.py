@@ -30,9 +30,7 @@ _COPY_ALIGNMENT = 16
 
 
 @dataclass(frozen=True, slots=True)
-class NvidiaAttentionLaunch:
-    """Resolved NVIDIA Gluon launch geometry and kernel operands."""
-
+class _NvidiaLaunchSpec:
     query_operand: torch.Tensor | TensorDescriptor
     key_operand: torch.Tensor | TensorDescriptor
     value_operand: torch.Tensor | TensorDescriptor
@@ -56,36 +54,12 @@ def _validate_copy_storage(*tensors: torch.Tensor) -> None:
         raise ValueError("cp.async sparse Piper requires contiguous 16-byte-aligned Q/K/V storage")
 
 
-def _attention_inputs_for_launch(
-    context: PreparedContextOperands,
-    launch: ValidatedAttentionOperands,
-) -> AttentionInputs:
-    selected_sparse_blocks = (
-        context.routes_per_query
-        if context.per_query_routes
-        else context.routes_per_query // launch.heads
-    )
-    selected_key_rows = (
-        selected_sparse_blocks * TILE_ROWS
-        + launch.storage_sequence_length
-        - launch.sparse_key_blocks * TILE_ROWS
-    )
-    return AttentionInputs(
-        head_dim=launch.head_dim,
-        query_rows=launch.query_rows,
-        key_rows=launch.storage_sequence_length,
-        skip_dense_routing=launch.skip_dense_routing,
-        has_coarse_residual=launch.apply_coarse_residual,
-        selected_key_rows=selected_key_rows,
-    )
-
-
-def launch_attention(
+def _launch_attention(
     context: PreparedContextOperands,
     query_state: PreparedQueryOperands,
     output: torch.Tensor,
     launch: ValidatedAttentionOperands,
-    spec: NvidiaAttentionLaunch,
+    spec: _NvidiaLaunchSpec,
 ) -> None:
     """Launch the unified NVIDIA paired-K128 Gluon sparse attention kernel."""
     plan = spec.plan
@@ -182,18 +156,18 @@ def bind_tma_context(
         output: torch.Tensor,
         launch: ValidatedAttentionOperands,
     ) -> None:
-        plan = plan_attention(_attention_inputs_for_launch(bound_context, launch))
+        plan = plan_attention(launch.to_attention_inputs(bound_context))
         query_descriptor = _descriptor(
             query_state.data,
             [launch.batch * launch.heads * launch.query_storage_sequence_length, launch.head_dim],
             [plan.block_m, launch.head_dim],
         )
-        launch_attention(
+        _launch_attention(
             bound_context,
             query_state,
             output,
             launch,
-            NvidiaAttentionLaunch(
+            _NvidiaLaunchSpec(
                 query_operand=query_descriptor,
                 key_operand=key_descriptor,
                 value_operand=value_descriptor,
@@ -225,13 +199,13 @@ def bind_async_copy_context(
         launch: ValidatedAttentionOperands,
     ) -> None:
         _validate_copy_storage(query_state.data)
-        plan = plan_attention(_attention_inputs_for_launch(bound_context, launch))
-        launch_attention(
+        plan = plan_attention(launch.to_attention_inputs(bound_context))
+        _launch_attention(
             bound_context,
             query_state,
             output,
             launch,
-            NvidiaAttentionLaunch(
+            _NvidiaLaunchSpec(
                 query_operand=query_state.data,
                 key_operand=bound_context.key,
                 value_operand=bound_context.value,
@@ -243,8 +217,6 @@ def bind_async_copy_context(
 
 
 __all__ = [
-    "NvidiaAttentionLaunch",
     "bind_async_copy_context",
     "bind_tma_context",
-    "launch_attention",
 ]

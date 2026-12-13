@@ -16,8 +16,6 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
 from piper_kernels.attention._validation import validate_attention_sinks
 
 from .contracts import (
-    BoundAttentionBackend,
-    ContextBinderBackend,
     PreparedContextOperands,
     PreparedQueryOperands,
     ValidatedAttentionOperands,
@@ -38,211 +36,6 @@ _DO_NOT_SPECIALIZE_ARGUMENTS = (
     "stride_cnt_q",
     "stride_s",
 )
-
-
-@dataclass(frozen=True, slots=True)
-class _PreparedSparsePiperContext:
-    """Sequence-global K/V and policy metadata validated or produced by preparation.
-
-    Zero routes per query denotes canonical full keep without a route list.
-    Each backend validates whether it implements that execution mode.
-    Caller-supplied route lists retain their ordering and semantics. K/V tensors
-    carry KV heads; keep budgets and route offsets carry query heads.
-
-    K/V, scales, means, and policy tensors remain unchanged for the bound
-    launcher's lifetime. Producers write V in ``value_format`` directly;
-    binding never creates another V representation. Rebind after mutation.
-    """
-
-    key: torch.Tensor
-    value: torch.Tensor
-    value_format: ValueFormat
-    key_scale: torch.Tensor
-    key_center: torch.Tensor
-    key_center_scale: torch.Tensor
-    value_scale_multiplier: torch.Tensor
-    value_mean: torch.Tensor
-    route_head_offsets: torch.Tensor | None
-    head_keep_blocks: torch.Tensor | None
-    routes_per_query: int
-    block_lengths: torch.Tensor | None
-    sparse_key_blocks: int
-    sparse_query_blocks: int | None
-    logical_sequence_length: int
-    per_query_routes: bool = False
-    num_query_heads: int = 0
-
-    @property
-    def resolved_query_heads(self) -> int:
-        """Return query head count covered by this bound context."""
-        if self.head_keep_blocks is not None:
-            return self.head_keep_blocks.numel()
-        return self.num_query_heads
-
-
-@dataclass(frozen=True, slots=True)
-class _PreparedSparsePiperQuery:
-    """Quantized storage and routes validated against one context and global offset."""
-
-    data: torch.Tensor
-    scale: torch.Tensor
-    routes: torch.Tensor
-    global_block_offset: int = 0
-    route_counts: torch.Tensor | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _PreparedSparsePiperAttention:
-    """Sequence-global context paired with one full or local query range."""
-
-    launch: BoundAttentionBackend
-    query: _PreparedSparsePiperQuery
-
-    @property
-    def context(self) -> PreparedContextOperands:
-        """The bound launch owns the immutable sequence-global operands."""
-        return self.launch.context
-
-
-@dataclass(frozen=True, slots=True)
-class _PreparedSparsePiperOperands:
-    """Quantized Q/K/V operands before routes are known.
-
-    ``query_summary``/``key_summary``/``key_aux`` are the min/max routing
-    summaries, present only when preparation was asked to emit them.
-    Key summaries cover only the sparse prefix; query summaries cover all blocks.
-    """
-
-    key: torch.Tensor
-    value: torch.Tensor
-    value_format: ValueFormat
-    key_scale: torch.Tensor
-    key_center: torch.Tensor
-    key_center_scale: torch.Tensor
-    value_scale_multiplier: torch.Tensor
-    value_mean: torch.Tensor
-    query: torch.Tensor
-    query_scale: torch.Tensor
-    block_lengths: torch.Tensor | None
-    sparse_key_blocks: int
-    sparse_query_blocks: int | None
-    logical_sequence_length: int
-    query_summary: torch.Tensor | None = None
-    key_summary: torch.Tensor | None = None
-    key_aux: torch.Tensor | None = None
-
-    def _bind(
-        self,
-        routes: torch.Tensor,
-        *,
-        head_keep_blocks: torch.Tensor | None,
-        route_head_offsets: torch.Tensor | None,
-        route_counts: torch.Tensor | None,
-        bind: ContextBinderBackend,
-    ) -> _PreparedSparsePiperAttention:
-        per_query = route_counts is not None
-        context = _PreparedSparsePiperContext(
-            key=self.key,
-            value=self.value,
-            value_format=self.value_format,
-            key_scale=self.key_scale,
-            key_center=self.key_center,
-            key_center_scale=self.key_center_scale,
-            value_scale_multiplier=self.value_scale_multiplier,
-            value_mean=self.value_mean,
-            route_head_offsets=route_head_offsets,
-            head_keep_blocks=head_keep_blocks,
-            routes_per_query=routes.shape[-1],
-            block_lengths=self.block_lengths,
-            sparse_key_blocks=self.sparse_key_blocks,
-            sparse_query_blocks=self.sparse_query_blocks,
-            logical_sequence_length=self.logical_sequence_length,
-            per_query_routes=per_query,
-            num_query_heads=self.query.shape[1],
-        )
-        query = _PreparedSparsePiperQuery(
-            data=self.query,
-            scale=self.query_scale,
-            routes=routes,
-            route_counts=route_counts,
-        )
-        return _PreparedSparsePiperAttention(launch=bind(context), query=query)
-
-    def with_routes(
-        self,
-        routes: torch.Tensor,
-        head_keep_blocks: torch.Tensor,
-        route_head_offsets: torch.Tensor,
-        *,
-        bind: ContextBinderBackend,
-    ) -> _PreparedSparsePiperAttention:
-        """Bind selected routes to these quantized operands."""
-        return self._bind(
-            routes,
-            head_keep_blocks=head_keep_blocks,
-            route_head_offsets=route_head_offsets,
-            route_counts=None,
-            bind=bind,
-        )
-
-    def with_per_query_routes(
-        self,
-        routes: torch.Tensor,
-        route_counts: torch.Tensor,
-        *,
-        bind: ContextBinderBackend,
-    ) -> _PreparedSparsePiperAttention:
-        """Bind direct INT32 per-query block routes without packed head metadata."""
-        return self._bind(
-            routes,
-            head_keep_blocks=None,
-            route_head_offsets=None,
-            route_counts=route_counts,
-            bind=bind,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class _ValidatedAttentionLaunch:
-    """Backend-neutral kernel operands resolved by common launch validation."""
-
-    batch: int
-    heads: int
-    head_dim: int
-    query_block_offset: int
-    query_block_count: int
-    global_query_block_offset: int
-    query_storage_sequence_length: int
-    storage_sequence_length: int
-    output_sequence_length: int
-    logical_sequence_length: int
-    sparse_key_blocks: int
-    sparse_query_blocks: int
-    route_strides: tuple[int, int, int]
-    route_head_stride: int
-    route_head_group_size: int
-    route_counts: torch.Tensor | None
-    route_count_strides: tuple[int, int, int]
-    per_query_routes: bool
-    output_strides: tuple[int, int, int]
-    coarse_strides: tuple[int, int, int]
-    gate_strides: tuple[int, int, int]
-    sink_stride: int
-    coarse_output: torch.Tensor
-    coarse_gate: torch.Tensor
-    sinks: torch.Tensor | None
-    block_lengths: torch.Tensor
-    mask_block_lengths: bool
-    mask_ragged_tail: bool
-    has_dense_query_suffix: bool
-    apply_coarse_residual: bool
-    has_sink: bool
-    skip_dense_routing: bool
-
-    @property
-    def query_rows(self) -> int:
-        """Return the number of output rows covered by this launch."""
-        return self.query_block_count * TILE_ROWS
 
 
 def _resolve_query_block_range(
@@ -284,7 +77,7 @@ def validate_attention_launch(
     coarse_output: torch.Tensor | None,
     coarse_gate: torch.Tensor | None,
     sinks: torch.Tensor | None = None,
-) -> _ValidatedAttentionLaunch:
+) -> ValidatedAttentionOperands:
     """Validate output, epilogue, and range metadata for prepared operands."""
     query = query_state.data
     batch, heads, query_storage_sequence_length, head_dim = query.shape
@@ -382,7 +175,7 @@ def validate_attention_launch(
         block_lengths_operand = (
             context.head_keep_blocks if context.block_lengths is None else context.block_lengths
         )
-    return _ValidatedAttentionLaunch(
+    return ValidatedAttentionOperands(
         batch=batch,
         heads=heads,
         head_dim=head_dim,
@@ -489,7 +282,7 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
     sparse_query_blocks: int | None = None,
     per_query_routes: bool = False,
     num_query_heads: int | None = None,
-) -> _PreparedSparsePiperContext:
+) -> PreparedContextOperands:
     """Validate sequence-global quantized K/V storage and routing policy."""
     if key.ndim != 4 or key.dtype is not torch.int8:
         raise ValueError(
@@ -603,7 +396,7 @@ def _prepare_sparse_piper_context_from_quantized(  # noqa: C901, PLR0912, PLR091
     if routes_per_query < 0:
         raise ValueError("route count must be nonnegative")
 
-    return _PreparedSparsePiperContext(
+    return PreparedContextOperands(
         key=key,
         value=value,
         value_format=value_format,
@@ -632,7 +425,7 @@ def _prepare_sparse_piper_query_from_quantized(  # noqa: PLR0912
     *,
     global_block_offset: int = 0,
     route_counts: torch.Tensor | None = None,
-) -> _PreparedSparsePiperQuery:
+) -> PreparedQueryOperands:
     """Validate query-local quantized storage and locate it globally."""
     if query.ndim != 4 or query.dtype is not torch.int8:
         raise ValueError(
@@ -696,7 +489,7 @@ def _prepare_sparse_piper_query_from_quantized(  # noqa: PLR0912
             raise ValueError("quantized sparse Piper operands must share a device")
         if routes.layout is not torch.strided or not routes.is_contiguous():
             raise ValueError("quantized sparse Piper operands must be contiguous strided tensors")
-    return _PreparedSparsePiperQuery(
+    return PreparedQueryOperands(
         data=query,
         scale=query_scale,
         routes=routes,

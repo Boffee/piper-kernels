@@ -259,13 +259,9 @@ def test_make_backend_pins_candidate_arch_tuning() -> None:
         ),
     )
     be_nv = nv_backend.make_backend(custom_nv)
-    assert be_nv.skip_dense_routing_for(sm120, 64) is False
-    assert (
-        be_nv.plan_prep(
-            sm120, contracts.PrepInputs(64, 2048, contracts.MINMAX_ROUTING)
-        ).use_fused_prep
-        is False
-    )
+    plan_nv = be_nv.plan_prep(sm120, contracts.PrepInputs(64, 2048, contracts.MINMAX_ROUTING))
+    assert plan_nv.skip_dense_routing is False
+    assert plan_nv.use_fused_prep is False
 
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     custom_amd = replace(

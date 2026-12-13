@@ -11,12 +11,10 @@ from piper_kernels.attention._kernels.sparse_piper.layout import SUPPORTED_HEAD_
 
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
 from ._budget import _resolve_route_layout, _ResolvedRouteLayout, _SparsePiperRatioProfile
-from ._nvidia.tuning import match_skip_dense_routing, match_use_fused_prep
 from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
 from ._prepared import (
     _prepare_sparse_piper_context_from_quantized,
     _prepare_sparse_piper_query_from_quantized,
-    _PreparedSparsePiperAttention,
 )
 from ._routing import (
     _coarse_blocks_from_summaries,
@@ -32,7 +30,9 @@ from ._routing import (
 )
 from .contracts import (
     MEAN_ROUTING,
+    MINMAX_ROUTING,
     BoundAttentionBackend,
+    PreparedBoundOperands,
     PreparedContextOperands,
     PrepInputs,
     SparsePiperBackend,
@@ -92,12 +92,13 @@ def skip_dense_routing_for(
     """Return whether full-keep attention skips materializing a route list."""
     resolved = AcceleratorTarget.from_device(query.device) if target is None else target
     head_dim = query.shape[-1] if query.ndim == 4 else 128
-    if backend is not None:
-        return backend.skip_dense_routing_for(resolved, head_dim)
-    nv_arch = resolve_nvidia_tuning(resolved)
-    if nv_arch is not None:
-        return match_skip_dense_routing(nv_arch.prep, head_dim=head_dim)
-    return False
+    resolved_backend = _select_vendor_backend(resolved) if backend is None else backend
+    if resolved_backend is None:
+        return False
+    return resolved_backend.plan_prep(
+        resolved,
+        PrepInputs(head_dim=head_dim, sequence_length=0, routing_mode=MINMAX_ROUTING),
+    ).skip_dense_routing
 
 
 def use_fused_operand_preparation(
@@ -122,23 +123,17 @@ def use_fused_operand_preparation(
     ):
         return False
     resolved = AcceleratorTarget.from_device(query.device) if target is None else target
-    if backend is not None:
-        return backend.plan_prep(
-            resolved,
-            PrepInputs(
-                head_dim=query.shape[-1],
-                sequence_length=query.shape[2],
-                routing_mode=routing_mode,
-            ),
-        ).use_fused_prep
-    nv_arch = resolve_nvidia_tuning(resolved)
-    if nv_arch is not None:
-        return match_use_fused_prep(
-            nv_arch.prep,
+    resolved_backend = _select_vendor_backend(resolved) if backend is None else backend
+    if resolved_backend is None:
+        return False
+    return resolved_backend.plan_prep(
+        resolved,
+        PrepInputs(
             head_dim=query.shape[-1],
             sequence_length=query.shape[2],
-        )
-    return resolve_amd_tuning(resolved) is not None
+            routing_mode=routing_mode,
+        ),
+    ).use_fused_prep
 
 
 def run_coarse_blocks(
@@ -185,8 +180,7 @@ def run_sparse_piper_attention(  # noqa: PLR0913
     resolved_backend = select_attention_backend(query) if backend is None else backend
     if resolved_backend is None:
         raise ValueError(
-            "Sparse Piper Attention requires a supported NVIDIA SM80+ or AMD RDNA4 GPU, "
-            f"got {query.device}"
+            f"Sparse Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
         )
     query_bhsd = query.transpose(1, 2)
     key_bhsd = key.transpose(1, 2)
@@ -444,7 +438,7 @@ def prepare_quantized_sparse_piper_query(
     query_summary: torch.Tensor,
     *,
     global_block_offset: int,
-) -> tuple[_PreparedSparsePiperAttention, torch.Tensor | None]:
+) -> tuple[PreparedBoundOperands, torch.Tensor | None]:
     """Route and prepare one compact Q chunk against global K/V state."""
     route_counts: torch.Tensor | None = None
     coarse_output: torch.Tensor | None = None
@@ -499,7 +493,7 @@ def prepare_quantized_sparse_piper_query(
             coarse_output = routed_with_coarse.coarse_output
         route_indices = routed.indices
     return (
-        _PreparedSparsePiperAttention(
+        PreparedBoundOperands(
             launch=context.launch,
             query=_prepare_sparse_piper_query_from_quantized(
                 query,
@@ -515,7 +509,7 @@ def prepare_quantized_sparse_piper_query(
 
 
 def launch_quantized_sparse_piper_attention(
-    prepared: _PreparedSparsePiperAttention,
+    prepared: PreparedBoundOperands,
     output: torch.Tensor,
     *,
     query_block_offset: int = 0,

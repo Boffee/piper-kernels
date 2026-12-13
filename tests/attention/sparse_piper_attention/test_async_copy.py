@@ -441,7 +441,7 @@ def test_last_head_addresses_beyond_signed_32_bit_offsets(head_dim):
         context,
         global_block_offset=tiles - 1,
     )
-    prepared = _prepared._PreparedSparsePiperAttention(
+    prepared = contracts.PreparedBoundOperands(
         dispatch.require_attention_backend(context.key).bind_context(context), query
     )
     output = torch.empty(1, kv_heads, 64, head_dim, device="cuda", dtype=torch.bfloat16)
