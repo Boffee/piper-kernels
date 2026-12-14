@@ -554,12 +554,12 @@ def _cache_plan_waves_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema re
     requested_ids: torch.Tensor,
     item_to_slot: torch.Tensor,
     item_to_host: torch.Tensor,
+    scratch_items: torch.Tensor,
     ewma: torch.Tensor,
     hit_count: torch.Tensor,
     step: torch.Tensor,
     ewma_state: torch.Tensor,
     num_resident: int,
-    num_scratch: int,
     num_host_slots: int,
     slot_base: int,
     update_stats: bool,
@@ -569,12 +569,12 @@ def _cache_plan_waves_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema re
         requested_ids=requested_ids,
         item_to_slot=item_to_slot,
         item_to_host=item_to_host,
+        scratch_items=scratch_items,
         ewma=ewma,
         hit_count=hit_count,
         step=step,
         ewma_state=ewma_state,
         num_resident=num_resident,
-        num_scratch=num_scratch,
         num_host_slots=num_host_slots,
         slot_base=slot_base,
         update_stats=update_stats,
@@ -593,12 +593,12 @@ def _cache_plan_waves_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema re
         requested_ids_flat=req_contig.view(-1),
         item_to_slot=item_to_slot,
         item_to_host=item_to_host,
+        scratch_items=scratch_items,
         ewma=ewma,
         hit_count=hit_count,
         step=step,
         ewma_state=ewma_state,
         num_resident=num_resident,
-        num_scratch=num_scratch,
         num_host_slots=num_host_slots,
         slot_base=slot_base,
         update_stats=update_stats,
@@ -609,7 +609,7 @@ def _cache_plan_waves_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema re
 _cache_plan_waves_op = torch.library.custom_op(
     "piper_kernels::cache_plan_waves_",
     _cache_plan_waves_impl,
-    mutates_args=("ewma", "hit_count", "step", "ewma_state"),
+    mutates_args=("item_to_slot", "scratch_items", "ewma", "hit_count", "step", "ewma_state"),
 )
 _cache_plan_waves_op.register_fake(_cache_plan_waves_impl)
 
@@ -809,10 +809,13 @@ def cache_plan_waves_(
 ) -> WavePlan:
     """Plan active offloaded misses in one O(K) GPU launch for wave streaming (``policy='ewma'``).
 
-    Compacts unique active items with ``cache.item_to_slot[e] < 0`` and a valid host slot into
-    ``WavePlan.miss_items`` (shape ``(min(requested_ids.numel(), cache.num_items),)``, ascending
-    IDs padded with ``-1``), and when ``update_stats=True`` updates EWMA/hit counts once via
-    O(1) inverse-scale decay.
+    Unconditionally clears any stale persistent scratch mappings (e.g. left by
+    :func:`cache_fetch_`) in-kernel before scanning ``requested_ids``, keeping Wave 0 strictly
+    resident-only and 2-stream ``Wave 0 || Stage 0`` overlap race-free across eager calls and
+    CUDA/HIP Graph replays. Compacts unique active items with ``cache.item_to_slot[e] < 0`` and a
+    valid host slot into ``WavePlan.miss_items`` (shape
+    ``(min(requested_ids.numel(), cache.num_items),)``, ascending IDs padded with ``-1``), and
+    when ``update_stats=True`` updates EWMA/hit counts once via O(1) inverse-scale decay.
     """
     operator = "cache_plan_waves_"
     if not isinstance(cache, SlotCache):
@@ -826,12 +829,12 @@ def cache_plan_waves_(
         requested_ids,
         cache.item_to_slot,
         cache.item_to_host,
+        cache._scratch_items,
         ewma,
         hit_count,
         cache._step,
         ewma_state,
         cache.num_resident,
-        cache.num_scratch,
         cache.num_host_slots,
         cache.slot_base,
         update_stats,

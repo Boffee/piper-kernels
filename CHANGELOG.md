@@ -14,6 +14,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   uniform + variable-row Trellis layout alignment, per-slot run coalescing, and 8-byte
   `slot_offsets` alignment for `block_size == 256` (#726).
 
+### Changed
+
+- `piper_kernels.cache`: `cache_plan_waves_` now unconditionally clears stale persistent scratch
+  mappings (e.g., left by `cache_fetch_`) in a fused prologue inside
+  `slot_cache_plan_waves_kernel` before scanning `requested_ids` (zero extra kernel launches, zero
+  writes when scratch is already clear, and zero host syncs), keeping Wave 0 strictly resident-only
+  and 2-stream `Wave 0 || Stage 0` overlap race-free across eager calls and CUDA/HIP Graph replays
+  (#726).
+
 ## [0.10.0rc7] - 2026-12-14
 
 Seventh release candidate for `0.10.0` adding zero-payload-I/O quantized weight planning

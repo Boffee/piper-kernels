@@ -919,6 +919,17 @@ def cache_plan_waves_reference_(
     dev = cache.device
     i2s = cache.item_to_slot.detach().cpu().tolist()
     i2h = cache.item_to_host.detach().cpu().tolist()
+    if cache.num_scratch > 0:
+        scr = cache._scratch_items.detach().cpu().tolist()
+        _clear_scratch_list(
+            i2s,
+            scr,
+            n_items=cache.num_items,
+            base_scratch_slot=cache.slot_base + cache.num_resident,
+            count=cache.num_scratch,
+        )
+        cache.item_to_slot.copy_(torch.tensor(i2s, dtype=torch.int32, device=dev))
+        cache._scratch_items.copy_(torch.tensor(scr, dtype=torch.int32, device=dev))
     req_flat = requested_ids.detach().cpu().reshape(-1).tolist()
 
     counts = [0] * cache.num_items

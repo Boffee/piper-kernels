@@ -878,12 +878,12 @@ def validate_plan_waves_inputs(  # noqa: PLR0913 - flat custom_op wave-plan vali
     requested_ids: torch.Tensor,
     item_to_slot: torch.Tensor,
     item_to_host: torch.Tensor,
+    scratch_items: torch.Tensor,
     ewma: torch.Tensor,
     hit_count: torch.Tensor,
     step: torch.Tensor,
     ewma_state: torch.Tensor,
     num_resident: int,
-    num_scratch: int,
     num_host_slots: int,
     slot_base: int,
     update_stats: bool,
@@ -899,6 +899,7 @@ def validate_plan_waves_inputs(  # noqa: PLR0913 - flat custom_op wave-plan vali
         requested_ids,
         item_to_slot,
         item_to_host,
+        scratch_items,
         ewma,
         hit_count,
         step,
@@ -913,28 +914,24 @@ def validate_plan_waves_inputs(  # noqa: PLR0913 - flat custom_op wave-plan vali
     req = validate_id_tensor(requested_ids, name="requested_ids", operator=operator, device=device)
 
     num_items = item_to_slot.shape[0]
+    num_scratch = scratch_items.shape[0]
     validate_int_in_range(num_items, name="num_items", minimum=1, maximum=INT32_MAX)
     validate_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT32_MAX)
     validate_int_in_range(num_scratch, name="num_scratch", minimum=0, maximum=INT32_MAX)
     validate_int_in_range(num_host_slots, name="num_host_slots", minimum=0, maximum=INT32_MAX)
     validate_slot_range_int32(slot_base, num_resident + num_scratch)
 
-    for name, tensor in (("item_to_slot", item_to_slot), ("item_to_host", item_to_host)):
-        validate_directory_tensor(
-            tensor,
-            name=name,
-            device=device,
-            dtype=torch.int32,
-            expected_shape=(num_items,),
-            check_mutable=False,
-        )
     state_len = ewma_state_len(num_resident, num_scratch)
-    mut = update_stats and not fake
-    for name, tensor, dtype, shape in (
-        ("ewma", ewma, torch.float32, (num_items,)),
-        ("hit_count", hit_count, torch.int64, (num_items,)),
-        ("step", step, torch.int64, (1,)),
-        ("ewma_state", ewma_state, torch.int64, (state_len,)),
+    mut_dir = not fake
+    mut_stats = update_stats and not fake
+    for name, tensor, dtype, shape, check_mut in (
+        ("item_to_slot", item_to_slot, torch.int32, (num_items,), mut_dir),
+        ("item_to_host", item_to_host, torch.int32, (num_items,), False),
+        ("scratch_items", scratch_items, torch.int32, (num_scratch,), mut_dir),
+        ("ewma", ewma, torch.float32, (num_items,), mut_stats),
+        ("hit_count", hit_count, torch.int64, (num_items,), mut_stats),
+        ("step", step, torch.int64, (1,), mut_stats),
+        ("ewma_state", ewma_state, torch.int64, (state_len,), mut_stats),
     ):
         validate_directory_tensor(
             tensor,
@@ -942,24 +939,28 @@ def validate_plan_waves_inputs(  # noqa: PLR0913 - flat custom_op wave-plan vali
             device=device,
             dtype=dtype,
             expected_shape=shape,
-            check_mutable=mut,
+            check_mutable=check_mut,
         )
-    if update_stats:
-        validate_cache_storage_disjoint(
-            directories=(
+    mutable_dirs: tuple[tuple[str, torch.Tensor], ...] = (
+        ("item_to_slot", item_to_slot),
+        ("scratch_items", scratch_items),
+        *(
+            (
                 ("ewma", ewma),
                 ("hit_count", hit_count),
                 ("step", step),
                 ("ewma_state", ewma_state),
-            ),
-            device_slabs=(),
-            offsets=(
-                ("item_to_slot", item_to_slot),
-                ("item_to_host", item_to_host),
-                ("requested_ids", req),
-            ),
-            is_fake=fake,
-        )
+            )
+            if update_stats
+            else ()
+        ),
+    )
+    validate_cache_storage_disjoint(
+        directories=mutable_dirs,
+        device_slabs=(),
+        offsets=(("item_to_host", item_to_host), ("requested_ids", req)),
+        is_fake=fake,
+    )
     return req, resolved_decay, fake
 
 

@@ -26,10 +26,49 @@ def _store_sorted_misses(miss_items_ptr, num_misses_ptr, s_e, uniq, q_offs, neg_
 
 
 @triton.jit
+def _clear_scratch_range(
+    item_to_slot_ptr,
+    scratch_items_ptr,
+    num_items,
+    slot_base,
+    num_resident,
+    buf_offset,
+    buf_size,
+    block: tl.constexpr,
+    cm: tl.constexpr,
+):
+    """Clear stale persistent scratch mappings in ``[buf_offset, buf_offset + buf_size)``.
+
+    Masked stores perform zero global writes when ``scratch_items`` is already ``-1``.
+    """
+    offs = tl.arange(0, block)
+    neg_one = tl.full((block,), -1, dtype=tl.int32)
+    slot_base_i64 = tl.cast(slot_base, tl.int64)
+    res_end_i64 = slot_base_i64 + num_resident
+    j_base = 0
+    while j_base < buf_size:
+        j_idx = j_base + offs
+        in_j = j_idx < buf_size
+        scr_idx = buf_offset + j_idx
+        prev = tl.load(scratch_items_ptr + scr_idx, mask=in_j, other=-1, cache_modifier=cm)
+        valid_p = in_j & (prev >= 0) & (prev < num_items)
+        safe_p = tl.where(valid_p, prev, 0)
+        cur = tl.load(item_to_slot_ptr + safe_p, mask=valid_p, other=-1, cache_modifier=cm).to(
+            tl.int64
+        )
+        clear_m = valid_p & (cur == (res_end_i64 + scr_idx.to(tl.int64)))
+        tl.store(item_to_slot_ptr + safe_p, -1, mask=clear_m, cache_modifier=cm)
+        tl.store(scratch_items_ptr + scr_idx, neg_one, mask=in_j & (prev != -1), cache_modifier=cm)
+        j_base += block
+    tl.debug_barrier()
+
+
+@triton.jit
 def slot_cache_plan_waves_kernel(
     requested_ids_ptr,
     item_to_slot_ptr,
     item_to_host_ptr,
+    scratch_items_ptr,
     ewma_ptr,
     hit_count_ptr,
     step_ptr,
@@ -39,7 +78,8 @@ def slot_cache_plan_waves_kernel(
     num_misses_ptr,
     num_requested,
     num_items,
-    num_dev_slots,
+    num_resident,
+    num_scratch,
     num_host_slots,
     slot_base,
     miss_cap,
@@ -51,7 +91,20 @@ def slot_cache_plan_waves_kernel(
     block_scan: tl.constexpr,
     cm: tl.constexpr,
 ):
-    """Fused 1-launch O(K) EWMA wave planner: optional stats update + sorted miss compaction."""
+    """Fused 1-launch O(K) EWMA wave planner: scratch clear + optional stats + miss compaction."""
+    if num_scratch > 0:
+        _clear_scratch_range(
+            item_to_slot_ptr,
+            scratch_items_ptr,
+            num_items,
+            slot_base,
+            num_resident,
+            0,
+            num_scratch,
+            block_scan,
+            cm,
+        )
+
     inv_sc_f32 = tl.cast(1.0, tl.float32)
     if update_stats:
         _, inv_sc_f32 = _advance_ewma_inv_scale(
@@ -63,7 +116,7 @@ def slot_cache_plan_waves_kernel(
         return
 
     slot_base_i64 = tl.cast(slot_base, tl.int64)
-    dev_end_i64 = slot_base_i64 + num_dev_slots
+    dev_end_i64 = slot_base_i64 + num_resident + num_scratch
     q_offs = tl.arange(0, block_q)
     neg_one = tl.full((block_q,), -1, dtype=tl.int32)
     seen_init = 0
@@ -216,27 +269,20 @@ def slot_cache_stage_wave_plan_kernel(
         tl.store(num_copies_ptr, 0)
         return
 
-    # Clear any stale persistent scratch mappings (e.g., left by cache_fetch_) in the active
-    # scratch slice [buf_offset, buf_offset + buf_size) without touching the other ping-pong half.
+    # Defensive clear of any stale persistent scratch mappings in the active scratch slice
+    # [buf_offset, buf_offset + buf_size) without touching the other ping-pong half.
     # When scratch_items is already -1, masked stores perform zero writes to item_to_slot/scratch.
-    slot_base_i64 = tl.cast(slot_base, tl.int64)
-    res_end_i64 = slot_base_i64 + num_resident
-    j_base = 0
-    while j_base < buf_size:
-        j_idx = j_base + offs
-        in_j = j_idx < buf_size
-        scr_idx = buf_offset + j_idx
-        prev = tl.load(scratch_items_ptr + scr_idx, mask=in_j, other=-1, cache_modifier=cm)
-        valid_p = in_j & (prev >= 0) & (prev < num_items)
-        safe_p = tl.where(valid_p, prev, 0)
-        cur = tl.load(item_to_slot_ptr + safe_p, mask=valid_p, other=-1, cache_modifier=cm).to(
-            tl.int64
-        )
-        clear_m = valid_p & (cur == (res_end_i64 + scr_idx.to(tl.int64)))
-        tl.store(item_to_slot_ptr + safe_p, -1, mask=clear_m, cache_modifier=cm)
-        tl.store(scratch_items_ptr + scr_idx, neg_one, mask=in_j & (prev != -1), cache_modifier=cm)
-        j_base += block
-    tl.debug_barrier()
+    _clear_scratch_range(
+        item_to_slot_ptr,
+        scratch_items_ptr,
+        num_items,
+        slot_base,
+        num_resident,
+        buf_offset,
+        buf_size,
+        block,
+        cm,
+    )
 
     # Wave scratch is transient: staged items are exposed solely via wave_to_slot so
     # cache.item_to_slot stays read-only across waves (safe for Wave 0 || Stage 0 overlap).
