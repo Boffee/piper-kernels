@@ -33,9 +33,8 @@ from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels._triton.runtime import LastCtaCounterPool, last_cta_counter_pool
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops import linear, linear_projections, prepare_input
+from piper_kernels.ops import GraphWorkspace, linear, linear_projections, prepare_input
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
 from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nvidia_backend
@@ -2954,9 +2953,10 @@ def test_gpu_trellis_splitk_single_launch_graph_replay(
 
     graph = torch.cuda.CUDAGraph()
     out_buf: torch.Tensor
+    workspace: GraphWorkspace | None = None
     if use_explicit_pool:
-        pool = LastCtaCounterPool(x_buf.device)
-        with last_cta_counter_pool(pool), torch.cuda.graph(graph):
+        workspace = GraphWorkspace(x_buf.device)
+        with workspace, torch.cuda.graph(graph):
             out_buf = F.linear(x_buf, w_trellis, bias)
     else:
         with torch.cuda.graph(graph):

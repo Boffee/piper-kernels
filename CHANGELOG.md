@@ -5,6 +5,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.0rc8] - 2026-12-14
+
+Eighth release candidate for `0.10.0` adding zero-payload-I/O 3-D quantized slot stacking and
+concatenation (`stack_plan`, 3-D `cat_plan`, `torch.stack`, `unsqueeze(0)`), fusing unconditional
+scratch clearing into `cache_plan_waves_` for race-free continuous-batching wave overlap across
+CUDA/HIP Graph replays, exposing `piper_kernels.ops.GraphWorkspace` for zero-memset graph lanes,
+and fusing single-launch Split-K reductions across ConvRot INT8 and Trellis linear operators with
+retuned SM120 GEMV schedules.
+
 ### Added
 
 - `piper_kernels.weights`: extended `QuantizedWeight.cat_plan` and `torch.cat(..., dim=0)` to 3-D
@@ -12,7 +21,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `torch.stack(..., dim=0)`, and zero-payload-I/O `QuantizedWeight.stack_plan(weights, dim=0,
   cpu_slots=...)` across `ConvRotInt8Tensor` and `ConvRotTrellisTensor`, including automatic
   uniform + variable-row Trellis layout alignment, per-slot run coalescing, and 8-byte
-  `slot_offsets` alignment for `block_size == 256` (#726).
+  `slot_offsets` alignment for `block_size == 256` (#726, #730).
+- `piper_kernels.ops`: exposed `GraphWorkspace` context manager backed by Layer 0 self-resetting
+  arrival counters (`arrive_last_cta`) so serialized CUDA/HIP Graph captures draw pre-zeroed
+  scratch lanes without recording per-launch `torch.zeros` memsets (#720, #724).
 
 ### Changed
 
@@ -21,7 +33,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `slot_cache_plan_waves_kernel` before scanning `requested_ids` (zero extra kernel launches, zero
   writes when scratch is already clear, and zero host syncs), keeping Wave 0 strictly resident-only
   and 2-stream `Wave 0 || Stage 0` overlap race-free across eager calls and CUDA/HIP Graph replays
-  (#726).
+  (#726, #729).
+- `piper_kernels.ops`: fused Split-K final reduction into ConvRot INT8 (`int8_gemm_splitk_kernel`)
+  and Trellis linear (`trellis_w8a8_gemm_*` / `trellis_dp4a_w8a8_gemv_*` /
+  `trellis_int8_dot4_gemv_*`) kernels using Layer 0 self-resetting arrival counters, retiring the
+  separate `int8_splitk_reduce_kernel` launch and retuning SM120 zero-spill GEMV schedules
+  (#720, #721, #725).
 
 ## [0.10.0rc7] - 2026-12-14
 
@@ -2756,7 +2773,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc7...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc8...HEAD
+[0.10.0rc8]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc7...v0.10.0rc8
 [0.10.0rc7]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc6...v0.10.0rc7
 [0.10.0rc6]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc5...v0.10.0rc6
 [0.10.0rc5]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc4...v0.10.0rc5
