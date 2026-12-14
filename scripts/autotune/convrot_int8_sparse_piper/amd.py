@@ -75,7 +75,7 @@ def _amd_candidate_rule(
     cfg: amd_tuning.AmdProjectionConfig,
 ) -> amd_tuning.AmdProjectionRule:
     head_dim, gluon_eligible = shape
-    return amd_tuning.AmdProjectionRule(d=head_dim, gluon_eligible=gluon_eligible, cfg=cfg)
+    return amd_tuning.AmdProjectionRule(head_dim=head_dim, gluon_eligible=gluon_eligible, cfg=cfg)
 
 
 def _build_amd_rules(
@@ -87,8 +87,10 @@ def _build_amd_rules(
         w_gluon = by_shape[(head_dim, True)]
         w_fallback = by_shape[(head_dim, False)]
         if w_gluon != w_fallback:
-            rules.append(amd_tuning.AmdProjectionRule(d=head_dim, gluon_eligible=True, cfg=w_gluon))
-        rules.append(amd_tuning.AmdProjectionRule(d=head_dim, cfg=w_fallback))
+            rules.append(
+                amd_tuning.AmdProjectionRule(head_dim=head_dim, gluon_eligible=True, cfg=w_gluon)
+            )
+        rules.append(amd_tuning.AmdProjectionRule(head_dim=head_dim, cfg=w_fallback))
     return tuple(rules)
 
 
@@ -149,13 +151,13 @@ def _prepare_amd_stage(
     ) -> amd_backend.AmdSparseProjectionBackend:
         if cfg.kernel == "triton":
             rules = (
-                amd_tuning.AmdProjectionRule(d=64, cfg=cfg),
-                amd_tuning.AmdProjectionRule(d=128, cfg=cfg),
+                amd_tuning.AmdProjectionRule(head_dim=64, cfg=cfg),
+                amd_tuning.AmdProjectionRule(head_dim=128, cfg=cfg),
             )
         else:
             d = 128 // cfg.heads_per_program
             rules = (
-                amd_tuning.AmdProjectionRule(d=d, gluon_eligible=True, cfg=cfg),
+                amd_tuning.AmdProjectionRule(head_dim=d, gluon_eligible=True, cfg=cfg),
                 *base_stage.rules,
             )
         patched = replace(prod, **{operation: amd_tuning.AmdProjectionTuning(rules=rules)})

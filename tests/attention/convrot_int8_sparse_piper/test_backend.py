@@ -887,7 +887,7 @@ def test_amd_policy_and_gluon_eligibility_contracts():
     assert not _uses_gluon("key", head_dim=64, input_features=32, heads=2)
     assert not _uses_gluon("query", head_dim=64, input_features=256, heads=4, rotary_dim=16)
     assert not _uses_gluon("key", head_dim=128, input_features=256, heads=3, rotary_dim=48)
-    with pytest.raises(ValueError, match="No AMD sparse projection rule matched"):
+    with pytest.raises(ValueError, match="No matching AMD sparse projection rule"):
         _uses_gluon("query", head_dim=32, input_features=256, heads=4)
     assert not _uses_gluon(
         "value", head_dim=128, input_features=256, heads=4, value_format=ValueFormat.TRANSPOSED
@@ -1002,14 +1002,14 @@ def test_vendor_planners_distinguish_tuning_candidates_and_validate_invariants()
     for cfg in nv_cands:
         stage = nvidia_tuning.NvidiaProjectionTuning(
             rules=(
-                nvidia_tuning.NvidiaProjectionRule(d=128, gluon_eligible=True, cfg=cfg),
+                nvidia_tuning.NvidiaProjectionRule(head_dim=128, gluon_eligible=True, cfg=cfg),
                 nvidia_tuning.NvidiaProjectionRule(
-                    d=128,
+                    head_dim=128,
                     gluon_eligible=False,
                     cfg=nvidia_tuning.NvidiaProjectionConfig("triton", 64, 128, 2, 8, 3, 0, True),
                 ),
                 nvidia_tuning.NvidiaProjectionRule(
-                    d=64,
+                    head_dim=64,
                     cfg=nvidia_tuning.NvidiaProjectionConfig("triton", 64, 128, 2, 8, 3, 0, True),
                 ),
             )
@@ -1037,7 +1037,7 @@ def test_vendor_planners_distinguish_tuning_candidates_and_validate_invariants()
         query=nvidia_tuning.NvidiaProjectionTuning(
             rules=(
                 nvidia_tuning.NvidiaProjectionRule(
-                    d=64,
+                    head_dim=64,
                     gluon_eligible=True,
                     cfg=nvidia_tuning.NvidiaProjectionConfig("gluon_async_copy", 128, 64, 1, 4, 3),
                 ),
@@ -1047,7 +1047,7 @@ def test_vendor_planners_distinguish_tuning_candidates_and_validate_invariants()
         key=base_nv.key,
         value=base_nv.value,
     )
-    with pytest.raises(ValueError, match="requires d=128"):
+    with pytest.raises(ValueError, match="requires head_dim=128"):
         nvidia_tuning.validate_tuning(bad_nv_d64, arch="sm89")
     assert (
         nvidia_backend.BACKEND.plan_projection(
@@ -1077,7 +1077,7 @@ def test_vendor_planners_distinguish_tuning_candidates_and_validate_invariants()
     for cfg in amd_cands:
         stage = amd_tuning.AmdProjectionTuning(
             rules=(
-                amd_tuning.AmdProjectionRule(d=128, gluon_eligible=True, cfg=cfg),
+                amd_tuning.AmdProjectionRule(head_dim=128, gluon_eligible=True, cfg=cfg),
                 *base_amd.key.rules[1:],
             )
         )
@@ -1102,7 +1102,7 @@ def test_vendor_planners_distinguish_tuning_candidates_and_validate_invariants()
         key=amd_tuning.AmdProjectionTuning(
             rules=(
                 amd_tuning.AmdProjectionRule(
-                    d=128,
+                    head_dim=128,
                     gluon_eligible=False,
                     cfg=amd_tuning.AmdProjectionConfig("triton", 64, 64, 1, 4, 2, 8, True, "6,8"),
                 ),

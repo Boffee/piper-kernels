@@ -13,37 +13,17 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import
     validate_qk_quantization,
 )
 
+from .._reference import (
+    reference_convrot_linear,
+    reference_qk_rmsnorm_rope,
+    round_half_away_to_int8,
+)
 from .contracts import KeyOutput, QueryOutput, ValueOutput
 
 _CHUNK_ROWS = 1024
 _TILE_ROWS = 64
 _SCALE_EPSILON = 1e-7
 _VALUE_MEAN_SCALE_FLOOR = 2.0**-80
-
-
-def _project_linear(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    *,
-    head_dim: int,
-    bias: torch.Tensor | None = None,
-) -> torch.Tensor:
-    batch, sequence, _ = input_qdata.shape
-    heads = weight_qdata.shape[0] // head_dim
-    projected = (
-        (input_qdata.double() @ weight_qdata.double().T)
-        * input_scale.double()[..., None]
-        * weight_scale.double()[:, 0]
-    )
-    if bias is not None:
-        projected = projected + bias.double()
-    return projected.reshape(batch, sequence, heads, head_dim)
-
-
-def _round_half_away_to_int8(values: torch.Tensor) -> torch.Tensor:
-    return torch.trunc(values + 0.5 * values.sign()).clamp(-127, 127).to(torch.int8)
 
 
 def _quantize_qk_groups(
@@ -62,18 +42,18 @@ def _quantize_qk_groups(
         if group_rows == 32:
             groups = padded.reshape(batch, heads, storage // 32, 4, 8, head_dim)
             scale = groups.abs().amax((-1, -3), keepdim=True) / 127.0 + _SCALE_EPSILON
-            codes = _round_half_away_to_int8(groups / scale)
+            codes = round_half_away_to_int8(groups / scale)
             row_scale = scale.expand(-1, -1, -1, 4, -1, 1).reshape(batch, heads, storage).clone()
             row_scale[:, :, sequence:] = 0.0
         else:
             groups = padded.reshape(batch, heads, storage // 64, 8, 4, 2, head_dim)
             scale = groups.abs().amax((-1, -2, -4), keepdim=True) / 127.0 + _SCALE_EPSILON
-            codes = _round_half_away_to_int8(groups / scale)
+            codes = round_half_away_to_int8(groups / scale)
             row_scale = scale.expand(-1, -1, -1, 8, -1, 2, 1).reshape(batch, heads, storage).clone()
         return codes.reshape_as(padded), (row_scale * scale_factor).float()
     groups = padded.reshape(batch, heads, storage // group_rows, group_rows, head_dim)
     scale = groups.abs().amax((-1, -2)) / 127.0 + _SCALE_EPSILON
-    codes = _round_half_away_to_int8(groups / scale[..., None, None])
+    codes = round_half_away_to_int8(groups / scale[..., None, None])
     if group_rows == 32:
         valid_groups = (sequence + group_rows - 1) // group_rows
         scale[:, :, valid_groups:] = 0.0
@@ -94,29 +74,24 @@ def reference_qk_transform(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute dequantized projection + per-head RMSNorm + split-half RoPE in ``[B, H, S, D]``."""
-    projected = _project_linear(
+    heads = weight_qdata.shape[0] // head_dim
+    projected = reference_convrot_linear(
         input_qdata,
         input_scale,
         weight_qdata,
         weight_scale,
-        head_dim=head_dim,
-        bias=bias,
+        bias,
+        compute_dtype=torch.float64,
     )
-    normalized = projected * torch.rsqrt(projected.square().mean(-1, keepdim=True) + norm_epsilon)
-    if norm_weight is not None:
-        normalized = normalized * norm_weight.double()
-    rotary_dim = cos.shape[1]
-    if rotary_dim > 0:
-        first, second = normalized[..., :rotary_dim].chunk(2, -1)
-        rotated = torch.cat((-second, first), -1)
-        rotary = (
-            normalized[..., :rotary_dim] * cos.double()[None, :, None]
-            + rotated * sin.double()[None, :, None]
-        )
-        transformed = torch.cat((rotary, normalized[..., rotary_dim:]), -1)
-    else:
-        transformed = normalized
-    return transformed.transpose(1, 2).float()
+    return reference_qk_rmsnorm_rope(
+        projected,
+        norm_weight,
+        cos,
+        sin,
+        heads=heads,
+        head_dim=head_dim,
+        norm_epsilon=norm_epsilon,
+    )
 
 
 def reference_project_query(  # noqa: PLR0913 - mirrors Q projection math operands
@@ -246,14 +221,18 @@ def reference_project_value(
     batch, sequence, _ = input_qdata.shape
     heads = weight_qdata.shape[0] // head_dim
     storage = (sequence + _TILE_ROWS - 1) // _TILE_ROWS * _TILE_ROWS
-    projected = _project_linear(
-        input_qdata,
-        input_scale,
-        weight_qdata,
-        weight_scale,
-        head_dim=head_dim,
-        bias=bias,
-    ).transpose(1, 2)
+    projected = (
+        reference_convrot_linear(
+            input_qdata,
+            input_scale,
+            weight_qdata,
+            weight_scale,
+            bias,
+            compute_dtype=torch.float64,
+        )
+        .reshape(batch, sequence, heads, head_dim)
+        .transpose(1, 2)
+    )
     chunk_count = (sequence + _CHUNK_ROWS - 1) // _CHUNK_ROWS
     means: list[torch.Tensor] = []
     centered = projected.clone()
@@ -273,7 +252,7 @@ def reference_project_value(
     padded[:, :, :sequence] = centered
     residual_scale = padded.abs().amax(dim=-1) / 127.0 + _SCALE_EPSILON
     value_scale = torch.maximum(residual_scale, scale_floor)
-    codes_bhsd = _round_half_away_to_int8(padded / value_scale[..., None])
+    codes_bhsd = round_half_away_to_int8(padded / value_scale[..., None])
     codes = (
         _pack_amd_value_codes(codes_bhsd) if packed_amd else codes_bhsd.transpose(2, 3).contiguous()
     )

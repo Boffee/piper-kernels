@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
 
 import torch
 
@@ -20,7 +20,7 @@ from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
 
 from ... import _pipeline as output_pipeline
-from .. import _output as projection_output
+from .. import _output as _projection_output
 from .._validation import resolve_head_dim
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
 from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
@@ -44,7 +44,6 @@ from .validation import (
     validate_coarse_gate,
     validate_key_inputs,
     validate_optional_block_lengths,
-    validate_optional_gate_projection,
     validate_query_inputs,
     validate_query_range,
     validate_sparse_output_operands,
@@ -97,18 +96,28 @@ class _GateProjection:
             )
 
 
+@cache
+def _get_nvidia_backend() -> SparseProjectionBackend:
+    from ._nvidia.backend import BACKEND  # noqa: PLC0415
+
+    return BACKEND
+
+
+@cache
+def _get_amd_backend() -> SparseProjectionBackend:
+    from ._amd.backend import BACKEND  # noqa: PLC0415
+
+    return BACKEND
+
+
 def _select_vendor_projection_backend(
     target: AcceleratorTarget,
 ) -> SparseProjectionBackend | None:
     """Resolve the lazy vendor projection backend door for ``target``."""
     if resolve_nvidia_tuning(target) is not None:
-        from ._nvidia.backend import BACKEND  # noqa: PLC0415
-
-        return BACKEND
+        return _get_nvidia_backend()
     if resolve_amd_tuning(target) is not None:
-        from ._amd.backend import BACKEND  # noqa: PLC0415
-
-        return BACKEND
+        return _get_amd_backend()
     return None
 
 
@@ -521,7 +530,7 @@ def _prepare_output_chunk_projector(
     backend: LinearBackend,
     residual_add: ResidualAdd | None = None,
 ) -> tuple[ChunkProjector, tuple[torch.Tensor, ...]]:
-    return projection_output.prepare_chunk_projector(
+    return _projection_output.prepare_chunk_projector(
         sequence_length,
         query_chunk_rows,
         operands.weight_qdata,
@@ -700,7 +709,6 @@ __all__ = [
     "launch_query_projection_range",
     "launch_value_projection",
     "prepare_attention_context",
-    "projection_output",
     "require_output_backend",
     "require_projection_backend",
     "run_chunked_projected_query_attention_output",
@@ -708,5 +716,4 @@ __all__ = [
     "run_projected_query_attention_residual_add",
     "select_output_backend",
     "select_projection_backend",
-    "validate_optional_gate_projection",
 ]

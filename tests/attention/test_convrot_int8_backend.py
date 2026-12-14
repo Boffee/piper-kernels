@@ -8,12 +8,19 @@ import torch
 from _accelerators import forbid_device_probes
 from _oracles import apply_activation
 
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import dispatch as fusion
-from piper_kernels.ops._ffn.ops import convrot_int8_ffn_op
+import piper_kernels.ops  # noqa: F401 - registers piper_kernels::convrot_int8_ffn
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
+    dispatch as fusion,
+)
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
+    validation as sparse_validation,
+)
 from piper_kernels.ops._linear.convrot.int8 import (
     dispatch,
     reference,
 )
+
+convrot_int8_ffn_op = torch.ops.piper_kernels.convrot_int8_ffn
 
 
 @pytest.fixture
@@ -229,7 +236,7 @@ def test_sparse_output_uses_operations_and_preserves_output_views(operations, dt
     sequence = 65
     value = torch.linspace(-1, 1, 2 * sequence * 128).reshape(2, sequence, 128).to(dtype)
     weight, scale, bias = _weight(7, 128)
-    width = fusion.projection_output.validate_output_projection(
+    width = sparse_validation.projection_output.validate_output_projection(
         weight,
         scale,
         bias,
@@ -239,7 +246,7 @@ def test_sparse_output_uses_operations_and_preserves_output_views(operations, dt
         output_dtype=dtype,
         name="fused sparse Piper output",
     )
-    project, prepared = fusion.projection_output.prepare_chunk_projector(
+    project, prepared = sparse_validation.projection_output.prepare_chunk_projector(
         sequence,
         64,
         weight,
@@ -271,7 +278,7 @@ def test_sparse_gate_uses_selected_projection_operation(operations):
     value = torch.linspace(-1, 1, 2 * 5 * 16).reshape(2, 5, 16).to(torch.bfloat16)
     qdata, scale = reference.prepare_input(value, 16)
     weight, weight_scale, bias = _weight(128, 16)
-    assert fusion.validate_optional_gate_projection(
+    assert sparse_validation.validate_optional_gate_projection(
         qdata,
         scale,
         weight,

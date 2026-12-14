@@ -74,7 +74,7 @@ def _nv_candidate_rule(
     cfg: nv_tuning.NvidiaProjectionConfig,
 ) -> nv_tuning.NvidiaProjectionRule:
     head_dim, gluon_eligible = shape
-    return nv_tuning.NvidiaProjectionRule(d=head_dim, gluon_eligible=gluon_eligible, cfg=cfg)
+    return nv_tuning.NvidiaProjectionRule(head_dim=head_dim, gluon_eligible=gluon_eligible, cfg=cfg)
 
 
 def _build_nv_rules(
@@ -86,9 +86,11 @@ def _build_nv_rules(
     w128_fallback = by_shape[(128, False)]
     rules: list[nv_tuning.NvidiaProjectionRule] = []
     if w128_gluon != w128_fallback:
-        rules.append(nv_tuning.NvidiaProjectionRule(d=128, gluon_eligible=True, cfg=w128_gluon))
-    rules.append(nv_tuning.NvidiaProjectionRule(d=128, cfg=w128_fallback))
-    rules.append(nv_tuning.NvidiaProjectionRule(d=64, cfg=w64))
+        rules.append(
+            nv_tuning.NvidiaProjectionRule(head_dim=128, gluon_eligible=True, cfg=w128_gluon)
+        )
+    rules.append(nv_tuning.NvidiaProjectionRule(head_dim=128, cfg=w128_fallback))
+    rules.append(nv_tuning.NvidiaProjectionRule(head_dim=64, cfg=w64))
     return tuple(rules)
 
 
@@ -167,12 +169,12 @@ def _prepare_nv_stage(
     ) -> nv_backend.NvidiaSparseProjectionBackend:
         if cfg.kernel == "triton":
             rules = (
-                nv_tuning.NvidiaProjectionRule(d=64, cfg=cfg),
-                nv_tuning.NvidiaProjectionRule(d=128, cfg=cfg),
+                nv_tuning.NvidiaProjectionRule(head_dim=64, cfg=cfg),
+                nv_tuning.NvidiaProjectionRule(head_dim=128, cfg=cfg),
             )
         else:
             rules = (
-                nv_tuning.NvidiaProjectionRule(d=128, gluon_eligible=True, cfg=cfg),
+                nv_tuning.NvidiaProjectionRule(head_dim=128, gluon_eligible=True, cfg=cfg),
                 *base_stage.rules,
             )
         patched = replace(prod, **{operation: nv_tuning.NvidiaProjectionTuning(rules=rules)})

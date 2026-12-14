@@ -8,9 +8,8 @@ import torch
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from piper_kernels._triton._nvidia import tma as linear_tma
-from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._launch import ProjectionOperation, resolve_row_block_launches
+from .._launch import resolve_row_block_launches
 from ._isa import GLUON_BLOCK_M, HEAD_DIM
 
 BLOCK_M = GLUON_BLOCK_M
@@ -22,33 +21,6 @@ def operands_aligned(input_qdata: torch.Tensor, weight_qdata: torch.Tensor) -> b
         linear_tma.async_copy_operands_aligned(input_qdata, weight_qdata)
         and input_qdata.is_contiguous()
         and weight_qdata.is_contiguous()
-    )
-
-
-def resolve_execution_plan[PlanT](
-    select_plan: Callable[..., PlanT],
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    *,
-    operation: ProjectionOperation,
-    head_dim: int,
-    rotary_dim: int = 0,
-    target: AcceleratorTarget | None = None,
-    execution_plan: PlanT | None = None,
-) -> PlanT:
-    """Return ``execution_plan`` or resolve an NVIDIA Gluon/Triton plan from operands."""
-    if execution_plan is not None:
-        return execution_plan
-    resolved_target = (
-        AcceleratorTarget.from_device(input_qdata.device) if target is None else target
-    )
-    return select_plan(
-        resolved_target,
-        operation=operation,
-        input_features=input_qdata.shape[2],
-        head_dim=head_dim,
-        rotary_dim=rotary_dim,
-        operands_aligned=operands_aligned(input_qdata, weight_qdata),
     )
 
 
@@ -98,6 +70,5 @@ __all__ = [
     "HEAD_DIM",
     "launch_row_blocks",
     "operands_aligned",
-    "resolve_execution_plan",
     "resolve_operands",
 ]
