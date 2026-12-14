@@ -18,13 +18,13 @@ from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
 from piper_kernels.weights.trellis._triton import decode_slots_int8_out
 
 from . import _launch
-from ._tuning import Int8PrefillConfig
 from .contracts import (
     BATCH_BLOCK_M,
     ChunkRoutingOperands,
     Int8GemvPlan,
     Int8MoEPlanInputs,
     Int8PrefillInputs,
+    Int8PrefillPlan,
     MoEBackend,
     MoEOperands,
     MoEWeightKind,
@@ -336,7 +336,7 @@ def _run_prefill_int8_proj(  # noqa: PLR0913 - executes one INT8/Trellis prefill
     output: torch.Tensor,
     *,
     is_down: bool,
-    schedule: Int8PrefillConfig,
+    schedule: Int8PrefillPlan,
     compiler_options: dict[str, object],
     accumulator_seed: int,
     gluon_proj: TrellisGluonProjPlan | None = None,

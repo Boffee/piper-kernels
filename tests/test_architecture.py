@@ -111,9 +111,6 @@ _DOMAIN_LAYERS: dict[str, int] = {
     "attention": 3,
 }
 
-# Grandfathered domain-layer violations (empty: strictly zero allowed).
-_LEGACY_DOMAIN_LAYER_IMPORTS: frozenset[tuple[str, str]] = frozenset()
-
 # Shared internal toolboxes that features may legally import from.
 _SHARED_INTERNAL_TOOLBOXES = frozenset(
     {
@@ -136,9 +133,8 @@ _SHARED_INTERNAL_TOOLBOXES = frozenset(
     }
 )
 
-# Grandfathered feature-to-feature private imports (keyed by feature so splitting files
-# inside an existing feature never breaks this list; never add new cross-feature edges).
-_LEGACY_CROSS_FEATURE_IMPORTS: frozenset[tuple[str, str]] = frozenset(
+# Explicit composite feature dependencies (exact set equality; keep narrow and acyclic).
+_ALLOWED_COMPOSITE_FEATURE_EDGES: frozenset[tuple[str, str]] = frozenset(
     {
         ("piper_kernels.attention._projected", "piper_kernels.attention._piper"),
         ("piper_kernels.attention._projected", "piper_kernels.attention._sparse_piper"),
@@ -274,33 +270,15 @@ _TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
     "tests/weights/convrot/int8/test_update.py": 4,
 }
 
-# Legacy internal import cycles in src/piper_kernels/ (delete entries as cycles are broken).
-_LEGACY_INTERNAL_IMPORT_CYCLES: frozenset[tuple[str, ...]] = frozenset()
-
-# Legacy inference-path host readback calls (delete entries as readbacks are removed).
-_INFERENCE_HOST_READBACK_MAX: dict[str, int] = {
-    "src/piper_kernels/attention/_sparse_piper/_budget.py": 2,
-    "src/piper_kernels/attention/_sparse_piper/_routing.py": 2,
-    "src/piper_kernels/cache/_cache.py": 1,
-}
-
-# Legacy non-JIT host files with file-level `ruff: noqa` (delete entries on cleanup).
-_HOST_FILE_LEVEL_NOQA_ALLOWLIST: frozenset[str] = frozenset()
-
-# Import-hygiene per-file ceilings in src/piper_kernels/ (lower/delete as cleanup lands).
-# - Internal TYPE_CHECKING: external `torch`/`torch.*` guards in pure-CPU planners/contracts
-#   are allowed; internal `piper_kernels`/relative TYPE_CHECKING imports hide cycles.
-# - Inline imports: sanctioned lazy `._nvidia.backend`/`._amd.backend` imports inside shared
-#   `dispatch.py` are allowed; all other inline imports (PLC0415) are ratcheted per file.
-_INTERNAL_TYPE_CHECKING_IMPORT_MAX: dict[str, int] = {}
-_SRC_INLINE_IMPORT_MAX: dict[str, int] = {
-    "src/piper_kernels/ops/_linear/_storage.py": 3,
-    "src/piper_kernels/weights/_convrot/int8/tensor.py": 1,
-}
-
-# Path-based vendor-wall per-file ceilings (delete entries as features seal _nvidia/_amd).
-_SHARED_ARCH_PREDICATE_MAX: dict[str, int] = {}
-_VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {}
+# Positive list of public constructor tensor-to-metadata normalization helpers allowed to
+# read host scalars (.item()/.tolist()) outside weights/ and reference.py; zero host readbacks
+# are allowed anywhere else in src/piper_kernels/.
+_CONSTRUCTOR_TENSOR_INIT_HELPERS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("src/piper_kernels/attention/_sparse_piper/_budget.py", "_normalize_head_keep_ratios"),
+        ("src/piper_kernels/cache/_cache.py", "_validate_initial_ids"),
+    }
+)
 
 _SHARED_ARCH_PREDICATE_ATTRS = frozenset(
     {
@@ -807,14 +785,10 @@ def test_domain_dependency_layers() -> None:
             ):
                 violations.add((rel_posix, f"piper_kernels.{dst_domain}"))
 
-    _assert_exact_allowlist(
-        violations,
-        _LEGACY_DOMAIN_LAYER_IMPORTS,
-        label="_LEGACY_DOMAIN_LAYER_IMPORTS",
-        guidance=(
-            "one-way layers L0 -> weights/collectives/cache -> ops -> attention, no Layer 1 "
-            "peer edges; move shared GPU helpers to L0 instead"
-        ),
+    assert not violations, (
+        "Domain layer violation (one-way layers L0 -> weights/collectives/cache -> ops -> "
+        f"attention, no Layer 1 peer edges; move shared GPU helpers to L0 instead): "
+        f"{sorted(violations)}"
     )
 
 
@@ -854,8 +828,8 @@ def test_feature_fire_doors_and_vendor_isolation() -> None:
 
     _assert_exact_allowlist(
         cross_feature,
-        _LEGACY_CROSS_FEATURE_IMPORTS,
-        label="_LEGACY_CROSS_FEATURE_IMPORTS",
+        _ALLOWED_COMPOSITE_FEATURE_EDGES,
+        label="_ALLOWED_COMPOSITE_FEATURE_EDGES",
         guidance=(
             "use public domain APIs or promote shared GPU/validation building blocks to a "
             "Layer 0 toolbox instead; see AGENTS.md"
@@ -1115,6 +1089,9 @@ def test_architecture_detectors_catch_violations() -> None:
         (1, "numpy"),
         (1, "tolist"),
     ]
+    assert _host_readback_calls_with_scope("def fn(x):\n    return x.item()\n") == [
+        (2, "item", "fn")
+    ]
     assert _host_readback_calls("x.to(device=dev)\n") == []
 
     assert _shared_arch_predicate_hits(
@@ -1142,7 +1119,7 @@ def test_architecture_detectors_catch_violations() -> None:
         == []
     )
 
-    # 4-role tuning purity detector self-tests.
+    # 4-role tuning purity detector self-tests (positive per-role import matrix).
     assert _tuning_purity_violations(
         "import torch\nfrom ..contracts import AttentionPlan\n",
         Path("attention/_trellis_kv/_nvidia/tuning.py"),
@@ -1170,22 +1147,39 @@ def test_architecture_detectors_catch_violations() -> None:
         Path("ops/_linear/convrot/trellis/_amd/tuning.py"),
         {"piper_kernels.ops._linear.convrot.trellis._ops"},
     )
+    assert _tuning_purity_violations(
+        "from __future__ import annotations\n",
+        Path("ops/_linear/convrot/trellis/_amd/tuning.py"),
+        {"piper_kernels.ops._linear.convrot.trellis.unrecognized_new_module"},
+    )
 
+
+def test_role_purity_detectors_catch_violations() -> None:
+    """Verify contracts, planning, and vendor backend purity + positive role-import checks."""
     # 3-pillar vendor backend purity detector self-tests.
     bad_backend = (
         "# pyright: reportArgumentType=false\n"
         "import torch\n"
+        "import triton\n"
         "def run(t):\n"
         "    if t.supports_tma:\n"
         "        with device_context(dev): pass\n"
     )
-    backend_issues = _vendor_backend_purity_violations(bad_backend)
+    backend_issues = _vendor_backend_purity_violations(
+        bad_backend,
+        feature_rel="ops/_moe",
+        vendor="_nvidia",
+        import_targets={"piper_kernels.ops._moe.dispatch", "piper_kernels.ops._moe._amd.tuning"},
+    )
     assert any("pyright" in msg for msg in backend_issues)
     assert any("torch" in msg for msg in backend_issues)
+    assert any("triton" in msg for msg in backend_issues)
     assert any("device_context" in msg for msg in backend_issues)
     assert any("arch predicate" in msg for msg in backend_issues)
     assert any("BACKEND" in msg for msg in backend_issues)
     assert any("make_backend" in msg for msg in backend_issues)
+    assert any("dispatch" in msg for msg in backend_issues)
+    assert any("_amd.tuning" in msg for msg in backend_issues)
     good_backend = (
         "from typing import TYPE_CHECKING\n"
         "if TYPE_CHECKING:\n"
@@ -1193,7 +1187,57 @@ def test_architecture_detectors_catch_violations() -> None:
         "def make_backend(arch=None): return arch\n"
         "BACKEND = make_backend()\n"
     )
-    assert _vendor_backend_purity_violations(good_backend) == []
+    assert (
+        _vendor_backend_purity_violations(
+            good_backend,
+            feature_rel="ops/_moe",
+            vendor="_nvidia",
+            import_targets={
+                "piper_kernels._triton.targets.AcceleratorTarget",
+                "piper_kernels.ops._moe._nvidia.tuning",
+                "piper_kernels.ops._moe.contracts",
+            },
+        )
+        == []
+    )
+
+    bad_contracts = (
+        "import torch\nimport triton\n@triton.jit\ndef k(): pass\n"
+        "def f(t, d):\n    if t.supports_tma:\n        with device_context(d): pass\n"
+    )
+    contracts_issues = _contracts_or_planning_purity_violations(
+        bad_contracts,
+        role="contracts",
+        feature_rel="ops/_moe",
+        import_targets={"piper_kernels.ops._moe._tuning"},
+    )
+    assert any("runtime torch" in msg for msg in contracts_issues)
+    assert any("runtime triton" in msg for msg in contracts_issues)
+    assert any("@jit" in msg for msg in contracts_issues)
+    assert any("device_context" in msg for msg in contracts_issues)
+    assert any("arch predicate" in msg for msg in contracts_issues)
+    assert any("_tuning" in msg for msg in contracts_issues)
+    good_contracts = (
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import torch\n    import triton\n"
+    )
+    assert (
+        _contracts_or_planning_purity_violations(
+            good_contracts,
+            role="contracts",
+            feature_rel="ops/_moe",
+            import_targets={"piper_kernels._triton.targets.AcceleratorTarget"},
+        )
+        == []
+    )
+    assert (
+        _contracts_or_planning_purity_violations(
+            "from __future__ import annotations\n",
+            role="planning",
+            feature_rel="ops/_moe",
+            import_targets={"piper_kernels.ops._moe._tuning", "piper_kernels.ops._moe.contracts"},
+        )
+        == []
+    )
 
 
 def test_per_file_ratchet_detector_catches_violations() -> None:
@@ -1251,6 +1295,8 @@ def test_import_hygiene_detectors_catch_violations() -> None:
         "    from ._nvidia.backend import BACKEND\n"
         "    from ._amd.backend import BACKEND\n"
         "    from ._nvidia.kernels import k\n"
+        "    from torch._dynamo.comptime import comptime\n"
+        "    from torch._functorch._aot_autograd.autograd_cache import BypassAOTAutogradCache\n"
         "    def inner():\n"
         "        import sys\n"
     )
@@ -1258,16 +1304,20 @@ def test_import_hygiene_detectors_catch_violations() -> None:
         (3, "._nvidia.backend"),
         (4, "._amd.backend"),
         (5, "._nvidia.kernels"),
-        (7, "sys"),
+        (6, "torch._dynamo.comptime"),
+        (7, "torch._functorch._aot_autograd.autograd_cache"),
+        (9, "sys"),
     ]
-    assert _inline_import_hits(inline_src, allow_dispatch_vendor_backend=True) == [
+    assert _inline_import_hits(
+        inline_src, allow_dispatch_vendor_backend=True, allow_lazy_compile_hooks=True
+    ) == [
         (5, "._nvidia.kernels"),
-        (7, "sys"),
+        (9, "sys"),
     ]
 
 
 def test_four_role_detectors_catch_violations() -> None:
-    """Verify 4-role vendor launcher, pure GPU kernel, and docstring-only __init__ detectors."""
+    """Verify 4-role launcher, pure GPU kernel, and docstring-only __init__ detectors."""
     bad_launcher = (
         "from . import tuning\n"
         "import triton\n"
@@ -1276,14 +1326,31 @@ def test_four_role_detectors_catch_violations() -> None:
         "def run(t):  # noqa: PLR0913\n"
         "    return t.supports_pdl\n"
     )
-    launcher_issues = _vendor_launcher_purity_violations(
-        bad_launcher, {"piper_kernels.attention._trellis_kv._nvidia.tuning"}
+    launcher_issues = _launcher_purity_violations(
+        bad_launcher,
+        {"piper_kernels.attention._trellis_kv._nvidia.tuning"},
+        feature_rel="attention/_trellis_kv",
+        vendor="_nvidia",
     )
     assert any("@jit" in msg for msg in launcher_issues)
     assert any("tuning" in msg for msg in launcher_issues)
     assert any("arch predicate" in msg for msg in launcher_issues)
     assert any("PLR0913" in msg for msg in launcher_issues)
-    assert _vendor_launcher_purity_violations("import torch\ndef launch(): pass\n", set()) == []
+    assert (
+        _launcher_purity_violations(
+            "import torch\ndef launch(): pass\n",
+            {"piper_kernels.attention._trellis_kv._nvidia.kernels"},
+            feature_rel="attention/_trellis_kv",
+            vendor="_nvidia",
+        )
+        == []
+    )
+    assert _launcher_purity_violations(
+        "import torch\ndef launch(): pass\n",
+        {"piper_kernels.ops._moe._tuning"},
+        feature_rel="ops/_moe",
+        vendor=None,
+    )
 
     bad_kernel = (
         "import torch\n"
@@ -1292,13 +1359,31 @@ def test_four_role_detectors_catch_violations() -> None:
         "        with device_context(dev): pass\n"
     )
     kernel_issues = _vendor_kernel_purity_violations(
-        bad_kernel, {"piper_kernels.attention._trellis_kv._nvidia.launch"}
+        bad_kernel,
+        {"piper_kernels.attention._trellis_kv._nvidia.launch"},
+        feature_rel="attention/_trellis_kv",
+        vendor="_nvidia",
     )
     assert any("torch" in msg for msg in kernel_issues)
     assert any("device_context" in msg for msg in kernel_issues)
     assert any("arch predicate" in msg for msg in kernel_issues)
     assert any("launch" in msg for msg in kernel_issues)
-    assert _vendor_kernel_purity_violations("from triton.experimental import gluon\n", set()) == []
+    assert (
+        _vendor_kernel_purity_violations(
+            "from triton.experimental import gluon\n",
+            set(),
+            feature_rel="attention/_trellis_kv",
+            vendor="_nvidia",
+        )
+        == []
+    )
+    # Pure GPU kernels also ban TYPE_CHECKING torch imports and non-ALL_CAPS contract imports.
+    assert _vendor_kernel_purity_violations(
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import torch\n",
+        set(),
+        feature_rel="attention/_trellis_kv",
+        vendor="_nvidia",
+    )
 
     shared_kernel_issues = _shared_kernel_purity_violations(
         bad_kernel,
@@ -1306,6 +1391,7 @@ def test_four_role_detectors_catch_violations() -> None:
             "piper_kernels.ops._conv3d.convrot.int8.dispatch",
             "piper_kernels.ops._conv3d.convrot.int8.contracts.ConvolutionPlan",
         },
+        feature_rel="ops/_conv3d/convrot/int8",
     )
     assert any("torch" in msg for msg in shared_kernel_issues)
     assert any("device_context" in msg for msg in shared_kernel_issues)
@@ -1316,6 +1402,7 @@ def test_four_role_detectors_catch_violations() -> None:
         _shared_kernel_purity_violations(
             "import triton\nimport triton.language as tl\n",
             {"piper_kernels.weights._convrot.triton"},
+            feature_rel="ops/_conv3d/convrot/int8",
         )
         == []
     )
@@ -1410,8 +1497,18 @@ def test_four_role_naming_detectors_catch_violations() -> None:
         )
         == []
     )
-    assert _vendor_launcher_purity_violations("def launch_foo_nvidia(): pass\n", set())
-    assert _vendor_launcher_purity_violations("def amd_compiler_opts(): pass\n", set())
+    assert _launcher_purity_violations(
+        "def launch_foo_nvidia(): pass\n",
+        set(),
+        feature_rel="attention/_trellis_kv",
+        vendor="_nvidia",
+    )
+    assert _launcher_purity_violations(
+        "def amd_compiler_opts(): pass\n",
+        set(),
+        feature_rel="attention/_trellis_kv",
+        vendor="_amd",
+    )
     assert _public_all_exports_violations('__all__ = ["_private_kernel"]\n')
     assert _public_all_exports_violations("__all__ = [123]\n")
     assert _public_all_exports_violations('__all__ = ["public_kernel"]\n') == []
@@ -1513,9 +1610,10 @@ def test_four_role_boundary_detectors_catch_violations() -> None:
     assert _launcher_all_violations('__all__ = ["int8_gemm_kernel", "launch_gemm"]\n')
     assert _launcher_all_violations('__all__ = ["NvidiaGemmLaunch", "launch_gemm"]\n') == []
     bad_ops_src = "import triton\n@triton.jit\ndef k(): pass\nwith device_context(dev): pass\n"
-    ops_issues = _four_role_ops_validation_purity_violations(
+    ops_issues = _ops_validation_purity_violations(
         bad_ops_src,
         role="ops",
+        feature_rel="ops/_linear/convrot/int8",
         import_targets={"piper_kernels.ops._linear.convrot.int8._nvidia.backend"},
     )
     assert any("triton" in msg for msg in ops_issues)
@@ -1523,27 +1621,37 @@ def test_four_role_boundary_detectors_catch_violations() -> None:
     assert any("device_context" in msg for msg in ops_issues)
     assert any("backend" in msg for msg in ops_issues)
     assert (
-        _four_role_ops_validation_purity_violations(
+        _ops_validation_purity_violations(
             "import torch\n",
             role="ops",
+            feature_rel="attention/_qkv_prepare",
             import_targets={"piper_kernels.attention._qkv_prepare.dispatch"},
         )
         == []
     )
-    assert _four_role_ops_validation_purity_violations(
+    assert _ops_validation_purity_violations(
         "import torch\n",
         role="validation",
+        feature_rel="ops/_linear/convrot/int8",
         import_targets={"piper_kernels.ops._linear.convrot.int8.ops"},
     )
-    assert _four_role_ops_validation_purity_violations(
+    assert _ops_validation_purity_violations(
         "import torch\n",
         role="validation",
+        feature_rel="attention/_qkv_prepare",
         import_targets={"piper_kernels.attention._qkv_prepare.dispatch"},
     )
+    assert _ops_validation_purity_violations(
+        "import torch\n",
+        role="validation",
+        feature_rel="ops/_moe",
+        import_targets={"piper_kernels.ops._moe.reference"},
+    )
     assert (
-        _four_role_ops_validation_purity_violations(
+        _ops_validation_purity_violations(
             "import torch\n",
             role="validation",
+            feature_rel="ops/_linear/convrot/int8",
             import_targets={"piper_kernels.ops._linear.validation.validate_linear_operands"},
         )
         == []
@@ -1588,16 +1696,21 @@ def test_four_role_jit_containment_detector_catches_violations(tmp_path: Path) -
     issues = _four_role_jit_containment_violations(bad_dir)
     assert any("not both" in msg for msg in issues)
     assert any("dispatch.py" in msg and "@jit" in msg for msg in issues)
-    assert any("triton.py" in msg for msg in issues)
-    assert any("_multi_triton.py" in msg for msg in issues)
     assert any("_union_gluon.py" in msg and "@jit" in msg for msg in issues)
+    # Non-allowlisted host/triton/gluon files fail closed via positive feature-root allowlist.
+    entry_issues = _four_role_root_entry_violations(bad_dir)
+    assert any("triton.py" in msg for msg in entry_issues)
+    assert any("_multi_triton.py" in msg for msg in entry_issues)
+    assert any("_union_gluon.py" in msg for msg in entry_issues)
 
 
 def test_four_role_entry_allowlists_catch_violations(tmp_path: Path) -> None:
-    """Verify positive 4-role feature-root and vendor-folder entry allowlists."""
+    """Verify positive 4-role feature-root, vendor-folder, and archetype entry allowlists."""
     good_feat = tmp_path / "good_layout"
     (good_feat / "kernels").mkdir(parents=True)
     (good_feat / "_nvidia" / "kernels").mkdir(parents=True)
+    (good_feat / "orphaned_cache" / "__pycache__").mkdir(parents=True)
+    (good_feat / "orphaned_cache" / "__pycache__" / "stale.pyc").write_bytes(b"")
     for name in (
         "__init__.py",
         "ops.py",
@@ -1614,10 +1727,13 @@ def test_four_role_entry_allowlists_catch_violations(tmp_path: Path) -> None:
 
     bad_feat = tmp_path / "bad_layout"
     (bad_feat / "_generic").mkdir(parents=True)
+    (bad_feat / "_generic" / "__init__.py").write_text("", encoding="utf-8")
     (bad_feat / "_nvidia" / "tuning").mkdir(parents=True)
+    (bad_feat / "_nvidia" / "tuning" / "__init__.py").write_text("", encoding="utf-8")
     (bad_feat / "utils.py").write_text("", encoding="utf-8")
     (bad_feat / "_ops.py").write_text("", encoding="utf-8")
     (bad_feat / "_extra_ops.py").write_text("", encoding="utf-8")
+    (bad_feat / "_random_private.py").write_text("", encoding="utf-8")
     (bad_feat / "_nvidia" / "policy.py").write_text("", encoding="utf-8")
     (bad_feat / "_nvidia" / "helpers.py").write_text("", encoding="utf-8")
     (bad_feat / "_nvidia" / "tuning.py").write_text("", encoding="utf-8")
@@ -1626,10 +1742,24 @@ def test_four_role_entry_allowlists_catch_violations(tmp_path: Path) -> None:
     assert any("utils.py" in msg for msg in root_issues)
     assert any("_ops.py" in msg for msg in root_issues)
     assert any("_extra_ops.py" in msg for msg in root_issues)
+    assert any("_random_private.py" in msg for msg in root_issues)
     vendor_issues = _vendor_entry_violations(bad_feat / "_nvidia", "_nvidia")
     assert any("policy.py" in msg for msg in vendor_issues)
     assert any("helpers.py" in msg for msg in vendor_issues)
     assert any("not both" in msg for msg in vendor_issues)
+
+    # Closed-world archetype helper catches stray files/dirs and missing required files.
+    archetype_issues = _archetype_entry_violations(
+        bad_feat,
+        allowed_subdirs=frozenset({"_nvidia"}),
+        allowed_files=frozenset({"__init__.py"}),
+        exact_subdirs=True,
+        exact_files=True,
+        label="l0_toolbox",
+    )
+    assert any("unexpected subdirectories" in msg for msg in archetype_issues)
+    assert any("unexpected files" in msg for msg in archetype_issues)
+    assert any("missing required files" in msg for msg in archetype_issues)
 
 
 def test_every_native_launch_and_descriptor_has_an_explicit_device_context() -> None:
@@ -1954,18 +2084,32 @@ def _has_jit_decorator(tree: ast.AST) -> bool:
     )
 
 
-def _host_readback_calls(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
-    """Return ``(lineno, attr)`` hits for host-readback calls (item/cpu/tolist/numpy)."""
+def _host_readback_calls_with_scope(
+    source: str, filename: str = "<string>"
+) -> list[tuple[int, str, str]]:
+    """Return ``(lineno, attr, enclosing_fn)`` hits for host-readback calls."""
     tree = _parse_source_ast(source, filename)
-    hits: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
-        if (
+    hits: list[tuple[int, str, str]] = []
+
+    def _visit(node: ast.AST, scope: str) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = node.name
+        elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr in _HOST_READBACK_ATTRS
         ):
-            hits.append((node.lineno, node.func.attr))
+            hits.append((node.lineno, node.func.attr, scope))
+        for child in ast.iter_child_nodes(node):
+            _visit(child, scope)
+
+    _visit(tree, "<module>")
     return sorted(hits)
+
+
+def _host_readback_calls(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
+    """Return ``(lineno, attr)`` hits for host-readback calls (item/cpu/tolist/numpy)."""
+    return [(lineno, attr) for lineno, attr, _ in _host_readback_calls_with_scope(source, filename)]
 
 
 def test_public_api_and_custom_op_schemas_match_snapshot() -> None:
@@ -2298,52 +2442,57 @@ def test_markdown_links_and_anchors(tmp_path: Path) -> None:
     assert not issues, f"Broken Markdown links or heading anchors: {issues}"
 
 
-def test_no_new_internal_import_cycles() -> None:
-    """Keep internal module import cycles bounded by an explicit conflict-free allowlist."""
-    cycles = {tuple(sorted(c)) for c in _find_import_cycles(_build_src_module_graph())}
-    _assert_exact_allowlist(
-        cycles,
-        _LEGACY_INTERNAL_IMPORT_CYCLES,
-        label="_LEGACY_INTERNAL_IMPORT_CYCLES",
-        guidance="break the cycle (e.g., extract shared contracts/types)",
+def test_no_internal_import_cycles() -> None:
+    """Block all internal module import cycles across src/piper_kernels/."""
+    cycles = sorted(tuple(sorted(c)) for c in _find_import_cycles(_build_src_module_graph()))
+    assert not cycles, (
+        "Internal import cycles are disallowed in src/piper_kernels/ "
+        f"(break cycles via contracts.py or Layer 0 helpers): {cycles}"
     )
 
 
-def test_no_new_host_readbacks_in_inference_modules() -> None:
-    """Block new .item()/.cpu()/.tolist()/.numpy() host readbacks outside references & weights/."""
-    offenders: dict[str, int] = {}
+def test_no_host_readbacks_in_inference_modules() -> None:
+    """Block .item()/.cpu()/.tolist()/.numpy() host readbacks outside constructor init helpers."""
+    offenders: list[str] = []
+    seen_constructor_helpers: set[tuple[str, str]] = set()
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
         if rel.parts[0] == "weights" or rel.stem in ("reference", "_reference"):
             continue
-        hits = _host_readback_calls(_read_text(path), str(path))
-        if hits:
-            offenders[path.relative_to(_REPO_ROOT).as_posix()] = len(hits)
+        rel_posix = path.relative_to(_REPO_ROOT).as_posix()
+        for lineno, attr, scope in _host_readback_calls_with_scope(_read_text(path), str(path)):
+            key = (rel_posix, scope)
+            if key in _CONSTRUCTOR_TENSOR_INIT_HELPERS:
+                seen_constructor_helpers.add(key)
+            else:
+                offenders.append(f"{rel_posix}:{lineno} in {scope} (.{attr})")
 
-    _assert_per_file_ratchet(
-        offenders,
-        _INFERENCE_HOST_READBACK_MAX,
-        label="_INFERENCE_HOST_READBACK_MAX",
-        guidance="avoid .item()/.cpu()/.tolist()/.numpy() on inference paths",
+    assert not offenders, (
+        "Host readbacks (.item()/.cpu()/.tolist()/.numpy()) are disallowed on inference paths "
+        f"(outside weights/, reference.py, and _CONSTRUCTOR_TENSOR_INIT_HELPERS): {offenders}"
+    )
+    _assert_exact_allowlist(
+        seen_constructor_helpers,
+        _CONSTRUCTOR_TENSOR_INIT_HELPERS,
+        label="_CONSTRUCTOR_TENSOR_INIT_HELPERS",
+        guidance="only constructor tensor-to-metadata normalizers may read host scalars",
     )
 
 
-def test_no_new_host_file_level_ruff_noqa() -> None:
-    """Prevent new file-level `# ruff: noqa` silences on non-JIT host Python modules."""
-    host_noqa_files: set[str] = set()
+def test_no_host_file_level_ruff_noqa() -> None:
+    """Ban file-level `# ruff: noqa` silences on non-JIT host Python modules."""
+    host_noqa_files: list[str] = []
     for path in _iter_python_files(_SRC_ROOT):
         source = _read_text(path)
         if "# ruff: noqa" not in source:
             continue
         tree = _parse_source_ast(source, str(path))
         if not _has_jit_decorator(tree):
-            host_noqa_files.add(path.relative_to(_REPO_ROOT).as_posix())
+            host_noqa_files.append(path.relative_to(_REPO_ROOT).as_posix())
 
-    _assert_exact_allowlist(
-        host_noqa_files,
-        _HOST_FILE_LEVEL_NOQA_ALLOWLIST,
-        label="_HOST_FILE_LEVEL_NOQA_ALLOWLIST",
-        guidance="use narrow per-function `# noqa` with a reason instead",
+    assert not host_noqa_files, (
+        "File-level `# ruff: noqa` is disallowed on non-JIT host modules "
+        f"(use narrow per-line `# noqa` with a reason instead): {sorted(host_noqa_files)}"
     )
 
 
@@ -2407,53 +2556,47 @@ def _triton_imports_in_source(source: str, filename: str = "<string>") -> list[t
     return sorted(hits)
 
 
-def test_no_new_arch_predicates_outside_vendor_folders() -> None:
-    """Keep hardware-architecture predicates inside _nvidia/, _amd/, and Layer 0 _triton/."""
-    offenders: dict[str, int] = {}
+def test_no_arch_predicates_outside_vendor_folders() -> None:
+    """Keep hardware-architecture predicates strictly inside _nvidia/, _amd/, and L0 _triton/."""
+    offenders: dict[str, list[tuple[int, str]]] = {}
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
         if rel.parts[0] == "_triton" or any(part in ("_nvidia", "_amd") for part in rel.parts):
             continue
         hits = _shared_arch_predicate_hits(_read_text(path), str(path))
         if hits:
-            offenders[path.relative_to(_REPO_ROOT).as_posix()] = len(hits)
+            offenders[path.relative_to(_REPO_ROOT).as_posix()] = hits
 
-    _assert_per_file_ratchet(
-        offenders,
-        _SHARED_ARCH_PREDICATE_MAX,
-        label="_SHARED_ARCH_PREDICATE_MAX",
-        guidance="move arch/feature checks into _nvidia/ or _amd/; see docs/dev/accelerators.md",
+    assert not offenders, (
+        "Hardware-architecture predicates are disallowed outside _nvidia/, _amd/, and L0 "
+        f"_triton/ (move arch/feature checks into vendor tuning — see docs/dev/accelerators.md): "
+        f"{offenders}"
     )
 
 
-def test_no_new_vendor_door_bypasses() -> None:
-    """Require shared code to enter _nvidia/ and _amd/ through backend/tuning/policy seams."""
-    offenders: dict[str, int] = {}
+def test_no_vendor_door_bypasses() -> None:
+    """Require shared code to enter _nvidia/ and _amd/ through backend.py or tuning.py seams."""
+    offenders: dict[str, list[str]] = {}
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
         if rel.parts[0] == "_triton":
             continue
         bypasses = _vendor_door_bypass_targets(rel, _resolve_src_import_targets(path))
         if bypasses:
-            offenders[path.relative_to(_REPO_ROOT).as_posix()] = len(bypasses)
+            offenders[path.relative_to(_REPO_ROOT).as_posix()] = sorted(bypasses)
 
-    _assert_per_file_ratchet(
-        offenders,
-        _VENDOR_DOOR_BYPASS_MAX,
-        label="_VENDOR_DOOR_BYPASS_MAX",
-        guidance=(
-            "import _nvidia/_amd via backend.py, __init__.py, or tuning.py; "
-            "see docs/dev/accelerators.md"
-        ),
+    assert not offenders, (
+        "Shared code must enter _nvidia/ and _amd/ through backend.py, __init__.py, or "
+        f"tuning.py only (see docs/dev/accelerators.md): {offenders}"
     )
 
 
-def test_tuning_and_policy_modules_are_triton_free() -> None:
-    """Keep all tuning.py and legacy policy.py modules importable without Triton."""
+def test_tuning_modules_are_triton_free() -> None:
+    """Keep all tuning.py and _tuning.py modules importable without Triton."""
     violations: list[tuple[str, int, str]] = []
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
-        is_tuning = rel.stem in ("tuning", "_tuning", "policy", "_policy") or any(
+        is_tuning = rel.stem in ("tuning", "_tuning") or any(
             part in ("tuning", "_tuning") for part in rel.parts[:-1]
         )
         if not is_tuning:
@@ -2462,31 +2605,328 @@ def test_tuning_and_policy_modules_are_triton_free() -> None:
             violations.append((rel.as_posix(), lineno, mod))
 
     assert not violations, (
-        "Tuning/policy modules must stay Triton-free for fast CPU testing "
+        "Tuning modules must stay Triton-free for fast CPU testing "
         f"(see docs/dev/accelerators.md): {violations}"
     )
 
 
-_BANNED_TUNING_MODULES = frozenset(
+_NON_DATA_CONTRACT_CLASS_SUFFIXES = ("Plan", "Inputs", "Operands", "Backend", "Candidate")
+_TYPE_IGNORE_COMMENT_RE = re.compile(r"#\s*(?:pyright\s*:|type\s*:\s*ignore)")
+
+# Closed-world registry of all 16 tuned 4-role features (relative to src/piper_kernels/).
+_FOUR_ROLE_FEATURES: frozenset[str] = frozenset(
     {
-        "kernels",
-        "launch",
-        "_launch",
-        "_compile",
-        "dispatch",
-        "driver",
-        "_planning",
-        "triton",
-        "ops",
-        "_ops",
-        "validation",
-        "_validation",
-        "_functional",
-        "functional",
+        "attention/_piper",
+        "attention/_projected/convrot/int8_piper",
+        "attention/_projected/convrot/int8_sparse_piper",
+        "attention/_qkv_prepare",
+        "attention/_sparse_indexer",
+        "attention/_sparse_piper",
+        "attention/_trellis_kv",
+        "cache/_slot_cache",
+        "ops/_conv3d/convrot/int8",
+        "ops/_hyper_connections",
+        "ops/_linear/convrot/int8",
+        "ops/_linear/convrot/trellis",
+        "ops/_moe",
+        "ops/_moe_router",
+        "ops/_recurrent",
+        "ops/_sampling",
     }
 )
-_BANNED_TUNING_CONTRACT_SUFFIXES = ("Plan", "Inputs", "Operands", "Backend")
-_TYPE_IGNORE_COMMENT_RE = re.compile(r"#\s*(?:pyright\s*:|type\s*:\s*ignore)")
+_FOUR_ROLE_COMMON_PRIVATE_FILES: frozenset[str] = frozenset(
+    {"_compile.py", "_launch.py", "_planning.py", "_tuning.py"}
+)
+_FOUR_ROLE_EXTRA_PRIVATE_FILES: dict[str, frozenset[str]] = {
+    "attention/_sparse_indexer": frozenset({"_cache.py"}),
+    "attention/_sparse_piper": frozenset(
+        {"_budget.py", "_coarse.py", "_prepared.py", "_routing.py"}
+    ),
+    "attention/_trellis_kv": frozenset({"_overlap.py", "_pool.py"}),
+    "ops/_hyper_connections": frozenset({"_hc_int8_dispatch.py"}),
+    "ops/_linear/convrot/trellis": frozenset({"_splitk_reduce.py"}),
+}
+
+# Closed-world registry of all 5 tuning-free 3-role features / format routers:
+# feature_rel -> (allowed_subdirs, extra_private_files).
+_THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "collectives/_collectives": (frozenset(), frozenset()),
+    "ops/_ffn": (frozenset(), frozenset()),
+    "ops/_conv3d": (frozenset({"convrot"}), frozenset()),
+    "ops/_linear": (frozenset({"convrot"}), frozenset({"_splitk.py", "_storage.py"})),
+    "attention/_projected": (frozenset({"convrot"}), frozenset({"_pipeline.py"})),
+}
+_THREE_ROLE_REQUIRED_FILES: frozenset[str] = frozenset(
+    {"__init__.py", "ops.py", "validation.py", "dispatch.py"}
+)
+_THREE_ROLE_OPTIONAL_PUBLIC_FILES: frozenset[str] = frozenset({"kernels.py", "reference.py"})
+
+# Closed-world registry of all remaining non-feature directories under src/piper_kernels/:
+# rel_dir -> (archetype, allowed_subdirs, allowed_files).
+_NON_FEATURE_PACKAGE_LAYOUTS: dict[str, tuple[str, frozenset[str], frozenset[str]]] = {
+    ".": (
+        "root",
+        frozenset(
+            {
+                "_input_activations",
+                "_residual",
+                "_rms_norm",
+                "_stochastic_quantization",
+                "_triton",
+                "attention",
+                "cache",
+                "collectives",
+                "ops",
+                "weights",
+            }
+        ),
+        frozenset(
+            {"__init__.py", "_source_hash.py", "_tuning_io.py", "_validation.py", "py.typed"}
+        ),
+    ),
+    "attention": (
+        "domain_root",
+        frozenset(
+            {
+                "_kernels",
+                "_piper",
+                "_projected",
+                "_qkv_prepare",
+                "_sparse_indexer",
+                "_sparse_piper",
+                "_trellis_kv",
+            }
+        ),
+        frozenset({"__init__.py", "_validation.py"}),
+    ),
+    "cache": ("domain_root", frozenset({"_slot_cache"}), frozenset({"__init__.py", "_cache.py"})),
+    "collectives": ("domain_root", frozenset({"_collectives"}), frozenset({"__init__.py"})),
+    "ops": (
+        "domain_root",
+        frozenset(
+            {
+                "_conv3d",
+                "_ffn",
+                "_hyper_connections",
+                "_linear",
+                "_moe",
+                "_moe_router",
+                "_recurrent",
+                "_sampling",
+            }
+        ),
+        frozenset({"__init__.py"}),
+    ),
+    "weights": (
+        "domain_root",
+        frozenset({"_convrot", "trellis"}),
+        frozenset(
+            {
+                "__init__.py",
+                "_dispatch.py",
+                "_matmul.py",
+                "_metadata.py",
+                "_sharding.py",
+                "_update.py",
+                "_views.py",
+            }
+        ),
+    ),
+    "ops/_conv3d/convrot": ("format_namespace", frozenset({"int8"}), frozenset({"__init__.py"})),
+    "ops/_linear/convrot": (
+        "format_namespace",
+        frozenset({"int8", "trellis"}),
+        frozenset({"__init__.py"}),
+    ),
+    "_input_activations": (
+        "l0_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "gluon.py", "triton.py"}),
+    ),
+    "_residual": (
+        "l0_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "dispatch.py", "kernels.py", "validation.py"}),
+    ),
+    "_rms_norm": (
+        "l0_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "dispatch.py", "kernels.py", "reference.py", "validation.py"}),
+    ),
+    "_stochastic_quantization": (
+        "l0_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "triton.py"}),
+    ),
+    "_triton": (
+        "l0_toolbox",
+        frozenset({"_amd", "_nvidia"}),
+        frozenset(
+            {
+                "__init__.py",
+                "amd_compiler_workarounds.py",
+                "collectives.py",
+                "compiler.py",
+                "grid.py",
+                "mixed_int8.py",
+                "primitives.py",
+                "runtime.py",
+                "targets.py",
+                "warp32.py",
+            }
+        ),
+    ),
+    "_triton/_amd": (
+        "l0_vendor_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "gluon_wave32.py", "grid.py", "warp32.py"}),
+    ),
+    "_triton/_nvidia": (
+        "l0_vendor_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "gluon_int8.py", "mixed_int8.py", "tma.py", "warp32.py"}),
+    ),
+    "attention/_kernels": (
+        "shared_toolbox",
+        frozenset({"piper", "qk_quantization", "sparse_piper"}),
+        frozenset({"__init__.py", "_grid.py"}),
+    ),
+    "attention/_kernels/piper": (
+        "shared_toolbox",
+        frozenset({"_amd", "_nvidia"}),
+        frozenset({"__init__.py", "gluon.py", "triton.py"}),
+    ),
+    "attention/_kernels/piper/_amd": (
+        "shared_vendor_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "_wmma.py", "fragments.py", "quantization.py"}),
+    ),
+    "attention/_kernels/piper/_nvidia": (
+        "shared_vendor_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "fragments.py"}),
+    ),
+    "attention/_kernels/qk_quantization": (
+        "format_namespace",
+        frozenset({"int8"}),
+        frozenset({"__init__.py"}),
+    ),
+    "attention/_kernels/qk_quantization/int8": (
+        "format_namespace",
+        frozenset({"sage"}),
+        frozenset({"__init__.py"}),
+    ),
+    "attention/_kernels/qk_quantization/int8/sage": (
+        "shared_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "_rotation.py", "reference.py", "triton.py"}),
+    ),
+    "attention/_kernels/sparse_piper": (
+        "shared_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "gluon.py", "layout.py", "triton.py"}),
+    ),
+    "attention/_projected/convrot": (
+        "shared_toolbox",
+        frozenset({"_amd", "_nvidia", "int8_piper", "int8_sparse_piper"}),
+        frozenset(
+            {
+                "README.md",
+                "__init__.py",
+                "_launch.py",
+                "_output.py",
+                "_reference.py",
+                "_tiles.py",
+                "_validation.py",
+            }
+        ),
+    ),
+    "attention/_projected/convrot/_amd": (
+        "shared_vendor_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "_fragments.py", "_gluon_host.py", "_isa.py"}),
+    ),
+    "attention/_projected/convrot/_nvidia": (
+        "shared_vendor_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "_fragments.py", "_gluon_host.py", "_isa.py"}),
+    ),
+    "weights/_convrot": (
+        "weight_format",
+        frozenset({"int8", "trellis"}),
+        frozenset({"__init__.py", "_prepare.py", "_quantization.py", "_rotation.py", "triton.py"}),
+    ),
+    "weights/_convrot/int8": (
+        "weight_format",
+        frozenset({"_nvidia"}),
+        frozenset(
+            {
+                "__init__.py",
+                "_packing.py",
+                "_quantization.py",
+                "_update.py",
+                "_update_reference.py",
+                "tensor.py",
+                "triton.py",
+            }
+        ),
+    ),
+    "weights/_convrot/int8/_nvidia": (
+        "weight_vendor_toolbox",
+        frozenset(),
+        frozenset({"__init__.py"}),
+    ),
+    "weights/_convrot/trellis": (
+        "weight_format",
+        frozenset(),
+        frozenset({"__init__.py", "_structural.py", "tensor.py", "validation.py"}),
+    ),
+    "weights/trellis": (
+        "weight_format",
+        frozenset({"_amd", "_nvidia"}),
+        frozenset(
+            {
+                "README.md",
+                "__init__.py",
+                "_encode.py",
+                "_encoder.py",
+                "_hessian.py",
+                "_layout.py",
+                "_reference.py",
+                "_triton.py",
+            }
+        ),
+    ),
+    "weights/trellis/_amd": (
+        "weight_vendor_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "b64.py", "gemv_int8.py", "gluon_w8a8.py", "isa.py"}),
+    ),
+    "weights/trellis/_nvidia": (
+        "weight_vendor_toolbox",
+        frozenset(),
+        frozenset({"__init__.py", "gemv_w8a8.py", "gluon_forward.py", "gluon_w8a8.py", "isa.py"}),
+    ),
+}
+
+
+@functools.lru_cache(maxsize=1)
+def _known_src_modules() -> frozenset[str]:
+    return frozenset(_build_src_module_graph())
+
+
+@functools.lru_cache(maxsize=1)
+def _l0_pure_jit_modules() -> frozenset[str]:
+    mods: set[str] = set()
+    for path in _iter_python_files(_SRC_ROOT):
+        rel = path.relative_to(_SRC_ROOT)
+        if rel.parts[0].removesuffix(".py") not in _L0_SHARED_MODULES:
+            continue
+        if not _has_jit_decorator(_parse_file_ast(path)):
+            continue
+        parts = rel.parts[:-1] if rel.name == "__init__.py" else (*rel.parts[:-1], rel.stem)
+        mods.add(".".join(("piper_kernels", *parts)))
+    return frozenset(mods)
 
 
 def _is_type_checking_guard(node: ast.If) -> bool:
@@ -2517,27 +2957,386 @@ def _device_context_lines(tree: ast.Module) -> list[int]:
     )
 
 
-def _forbidden_import_target_violations(
+def _normalize_role_import_targets(
+    import_targets: AbstractSet[str],
+    known_mods: AbstractSet[str],
+) -> list[tuple[str, str | None, str]]:
+    """Resolve raw ``piper_kernels.*`` import targets into ``(module, symbol_or_none, raw)``."""
+    module_targets = {t for t in import_targets if t in known_mods}
+    resolved: list[tuple[str, str | None, str]] = []
+    for target in sorted(import_targets):
+        if not (target == "piper_kernels" or target.startswith("piper_kernels.")):
+            continue
+        if target in known_mods:
+            prefix = target + "."
+            has_child_module = any(
+                child.startswith(prefix) and "." not in child[len(prefix) :]
+                for child in module_targets
+            )
+            has_direct_symbol = any(
+                other.startswith(prefix)
+                and "." not in other[len(prefix) :]
+                and other not in known_mods
+                for other in import_targets
+            )
+            if has_child_module and not has_direct_symbol:
+                continue
+            resolved.append((target, None, target))
+            continue
+        parent, _, leaf = target.rpartition(".")
+        if parent in known_mods or parent.endswith(".contracts"):
+            resolved.append((parent, leaf, target))
+        else:
+            resolved.append((target, None, target))
+    return resolved
+
+
+def _matches_module_or_child(sub: str, roots: tuple[str, ...]) -> bool:
+    return any(sub == root or sub.startswith(root + ".") for root in roots)
+
+
+def _is_allowed_own_tuning_import(sub: str, sym: str | None, vendor: str | None) -> bool:
+    if sub == "_tuning":
+        return vendor is not None
+    if vendor is not None and _matches_module_or_child(sub, (f"{vendor}.tuning",)):
+        return True
+    return sub == "contracts" and (
+        sym is None or not sym.endswith(_NON_DATA_CONTRACT_CLASS_SUFFIXES)
+    )
+
+
+def _is_allowed_own_launch_import(sub: str, vendor: str | None, extra_priv: frozenset[str]) -> bool:
+    if sub in ("contracts", "_launch", "validation") or _matches_module_or_child(sub, ("kernels",)):
+        return True
+    if sub in ("_prepared", "_splitk_reduce") and sub in extra_priv:
+        return True
+    return vendor is not None and _matches_module_or_child(
+        sub, (f"{vendor}.launch", f"{vendor}.kernels")
+    )
+
+
+def _is_allowed_own_kernel_import(role: str, sub: str, sym: str | None, vendor: str | None) -> bool:
+    if role == "vendor_kernels" and vendor is None:
+        return False
+    kernel_roots = ("kernels", f"{vendor}.kernels") if role == "vendor_kernels" else ("kernels",)
+    if _matches_module_or_child(sub, kernel_roots):
+        return True
+    return sub == "contracts" and (sym is None or sym.isupper())
+
+
+def _is_allowed_own_role_import(
+    role: str,
+    *,
+    sub: str,
+    sym: str | None,
+    vendor: str | None,
+    extra_priv: frozenset[str],
+    is_three_role: bool,
+    is_l0: bool,
+) -> bool:
+    if role == "tuning":
+        allowed = _is_allowed_own_tuning_import(sub, sym, vendor)
+    elif role == "planning":
+        allowed = sub in ("_tuning", "contracts")
+    elif role == "backend":
+        allowed = vendor is not None and (
+            sub in ("contracts", "_tuning", "_planning", "_launch")
+            or _matches_module_or_child(
+                sub, (f"{vendor}.tuning", f"{vendor}.launch", f"{vendor}.kernels")
+            )
+        )
+    elif role == "launch":
+        allowed = _is_allowed_own_launch_import(sub, vendor, extra_priv)
+    elif role in ("shared_kernels", "vendor_kernels"):
+        allowed = _is_allowed_own_kernel_import(role, sub, sym, vendor)
+    elif role == "validation":
+        allowed = not is_l0 and (
+            sub == "contracts"
+            or sub in extra_priv
+            or (is_three_role and sub.endswith(".contracts"))
+        )
+    else:
+        allowed = role == "ops" and (
+            sub in ("validation", "contracts", "dispatch", "reference") or sub in extra_priv
+        )
+    return allowed
+
+
+_PARENT_CONVROT_SHARED_ALLOWED: dict[str, frozenset[str]] = {
+    "contracts": frozenset({"_launch"}),
+    "launch": frozenset({"_launch", "_tiles"}),
+    "shared_kernels": frozenset({"_tiles"}),
+    "vendor_kernels": frozenset({"_tiles"}),
+    "validation": frozenset({"_validation", "_output"}),
+    "ops": frozenset({"_validation"}),
+}
+_PARENT_CONVROT_VENDOR_ALLOWED: dict[str, tuple[str, ...]] = {
+    "tuning": ("_isa",),
+    "backend": ("_isa", "_gluon_host"),
+    "launch": ("_isa", "_gluon_host"),
+    "vendor_kernels": ("_fragments",),
+}
+
+
+def _is_allowed_parent_convrot_import(role: str, *, psub: str, vendor: str | None) -> bool:
+    if psub in _PARENT_CONVROT_SHARED_ALLOWED.get(role, frozenset()):
+        return True
+    if role == "backend" and vendor is not None and psub in ("_launch", "_tiles"):
+        return True
+    if vendor is None:
+        return False
+    return psub in {f"{vendor}.{m}" for m in _PARENT_CONVROT_VENDOR_ALLOWED.get(role, ())}
+
+
+_CONTRACTS_EXTERNAL_ALLOWED = frozenset(
+    {
+        "piper_kernels._triton.targets",
+        "piper_kernels._input_activations",
+        "piper_kernels._residual",
+        "piper_kernels._rms_norm",
+        "piper_kernels._validation",
+        "piper_kernels.weights.trellis._layout",
+        "piper_kernels.attention._kernels.sparse_piper.layout",
+    }
+)
+_BACKEND_EXTERNAL_ALLOWED = frozenset(
+    {
+        "piper_kernels._triton.targets",
+        "piper_kernels._triton.runtime",
+        "piper_kernels._triton.amd_compiler_workarounds",
+        "piper_kernels.weights.trellis._layout",
+        "piper_kernels.weights._convrot.int8._packing",
+        "piper_kernels.attention._kernels.sparse_piper.layout",
+        "piper_kernels.attention._kernels.qk_quantization.int8.sage.reference",
+    }
+)
+_LAUNCH_EXTERNAL_PREFIXES = (
+    "piper_kernels._triton",
+    "piper_kernels._input_activations",
+    "piper_kernels._residual",
+    "piper_kernels._rms_norm",
+    "piper_kernels._validation",
+    "piper_kernels.attention._kernels",
+    "piper_kernels.weights._convrot",
+    "piper_kernels.weights.trellis",
+)
+_KERNEL_WEIGHT_EXTERNAL_ALLOWED = frozenset(
+    {
+        "piper_kernels.weights._convrot",
+        "piper_kernels.weights._convrot.triton",
+        "piper_kernels.weights._convrot.int8",
+        "piper_kernels.weights._convrot.int8.triton",
+        "piper_kernels.weights.trellis._triton",
+    }
+)
+_OPS_VAL_L0_ALLOWED = frozenset(
+    {
+        "piper_kernels._validation",
+        "piper_kernels._triton.targets",
+        "piper_kernels._input_activations",
+        "piper_kernels._residual",
+        "piper_kernels._rms_norm",
+        "piper_kernels._rms_norm.reference",
+    }
+)
+_OPS_VAL_DOMAIN_ALLOWED = frozenset(
+    {
+        "piper_kernels.attention._validation",
+        "piper_kernels.attention._kernels.sparse_piper.layout",
+        "piper_kernels.attention._kernels.qk_quantization.int8.sage.reference",
+        "piper_kernels.collectives",
+        "piper_kernels.weights._dispatch",
+        "piper_kernels.weights.trellis._layout",
+    }
+)
+
+
+def _has_forbidden_vendor_segment(mod: str, vendor: str | None) -> bool:
+    if vendor is None:
+        return "._nvidia" in mod or "._amd" in mod
+    other_vendor = "_amd" if vendor == "_nvidia" else "_nvidia"
+    return f".{other_vendor}" in mod
+
+
+def _is_allowed_external_kernel_import(
+    role: str,
+    *,
+    mod: str,
+    vendor: str | None,
+    is_composite_dep: bool,
+    l0_pure_jit_modules: AbstractSet[str],
+) -> bool:
+    if (role == "vendor_kernels" and vendor is None) or _has_forbidden_vendor_segment(
+        mod, None if role == "shared_kernels" else vendor
+    ):
+        return False
+    return (
+        mod in l0_pure_jit_modules
+        or (
+            _matches_module_or_child(mod, ("piper_kernels.attention._kernels",))
+            and not mod.endswith((".reference", "._grid"))
+        )
+        or mod in _KERNEL_WEIGHT_EXTERNAL_ALLOWED
+        or (role == "vendor_kernels" and mod.startswith(f"piper_kernels.weights.trellis.{vendor}"))
+        or (is_composite_dep and ".kernels" in mod)
+    )
+
+
+def _is_allowed_external_ops_val_import(
+    role: str,
+    *,
+    mod: str,
+    is_l0: bool,
+    is_parent_feature: bool,
+    is_composite_dep: bool,
+    dst_top_feature: str | None,
+) -> bool:
+    if _has_forbidden_vendor_segment(mod, None):
+        return False
+    if is_l0:
+        return mod in ("piper_kernels._validation", "piper_kernels._triton.targets")
+    if (
+        mod in _OPS_VAL_L0_ALLOWED
+        or mod in _OPS_VAL_DOMAIN_ALLOWED
+        or mod.startswith("piper_kernels.weights._convrot")
+        or (role == "ops" and mod in ("piper_kernels._triton.grid", "piper_kernels.cache._cache"))
+    ):
+        return True
+    if is_parent_feature:
+        return mod.endswith((".validation", ".contracts", "._splitk"))
+    if not is_composite_dep:
+        return False
+    projected_convrot = "piper_kernels.attention._projected.convrot"
+    return (
+        mod == dst_top_feature
+        or mod.endswith((".validation", ".contracts", "._splitk"))
+        or (role == "ops" and mod.endswith((".ops", "._budget")))
+        or (role == "validation" and mod.startswith(projected_convrot))
+    )
+
+
+def _is_allowed_external_role_import(
+    role: str,
+    *,
+    mod: str,
+    vendor: str | None,
+    is_l0: bool,
+    is_parent_feature: bool,
+    is_composite_dep: bool,
+    dst_top_feature: str | None,
+    l0_pure_jit_modules: AbstractSet[str],
+) -> bool:
+    if role == "tuning":
+        allowed = mod in ("piper_kernels._tuning_io", "piper_kernels._triton.targets")
+    elif role in ("contracts", "planning"):
+        allowed = mod in _CONTRACTS_EXTERNAL_ALLOWED or (
+            (is_parent_feature or is_composite_dep)
+            and mod.endswith(("._splitk", "._budget", ".contracts"))
+        )
+    elif role == "backend":
+        allowed = (
+            vendor is not None
+            and not _has_forbidden_vendor_segment(mod, vendor)
+            and (
+                mod in _BACKEND_EXTERNAL_ALLOWED
+                or mod == f"piper_kernels._triton.{vendor}.grid"
+                or ((is_parent_feature or is_composite_dep) and mod.endswith("._splitk"))
+            )
+        )
+    elif role == "launch":
+        allowed = not _has_forbidden_vendor_segment(mod, vendor) and (
+            _matches_module_or_child(mod, _LAUNCH_EXTERNAL_PREFIXES)
+            or (
+                (is_parent_feature or is_composite_dep)
+                and (
+                    mod == dst_top_feature or mod.endswith((".contracts", ".dispatch", "._splitk"))
+                )
+            )
+        )
+    elif role in ("shared_kernels", "vendor_kernels"):
+        allowed = _is_allowed_external_kernel_import(
+            role,
+            mod=mod,
+            vendor=vendor,
+            is_composite_dep=is_composite_dep,
+            l0_pure_jit_modules=l0_pure_jit_modules,
+        )
+    elif role in ("validation", "ops"):
+        allowed = _is_allowed_external_ops_val_import(
+            role,
+            mod=mod,
+            is_l0=is_l0,
+            is_parent_feature=is_parent_feature,
+            is_composite_dep=is_composite_dep,
+            dst_top_feature=dst_top_feature,
+        )
+    else:
+        allowed = False
+    return allowed
+
+
+def _role_import_violations(
+    role: str,
     import_targets: AbstractSet[str],
     *,
-    banned_modules: AbstractSet[str],
-    import_label: str,
-    banned_contract_suffixes: tuple[str, ...] = (),
-    contract_label: str = "",
+    feature_rel: str,
+    vendor: str | None = None,
+    known_mods: AbstractSet[str] | None = None,
 ) -> list[str]:
-    """Check resolved ``piper_kernels.*`` import targets against banned modules & contract types."""
+    """Enforce the positive per-role import matrix for ``piper_kernels.*`` imports."""
+    known = _known_src_modules() if known_mods is None else known_mods
+    l0_jit = _l0_pure_jit_modules()
+    feature_mod = "piper_kernels." + feature_rel.replace("/", ".")
+    is_l0 = feature_rel in _L0_SHARED_MODULES
+    is_three_role = feature_rel in _THREE_ROLE_FEATURES
+    src_top_feature = _feature_owner(tuple(feature_rel.split("/")))
+    parent_toolbox = (
+        "piper_kernels.attention._projected.convrot"
+        if feature_rel.startswith("attention/_projected/convrot/int8_")
+        else None
+    )
+    extra_priv_files = _FOUR_ROLE_EXTRA_PRIVATE_FILES.get(feature_rel, frozenset()) | (
+        _THREE_ROLE_FEATURES[feature_rel][1] if is_three_role else frozenset()
+    )
+    extra_priv = frozenset(name.removesuffix(".py") for name in extra_priv_files)
+
     issues: list[str] = []
-    for target in sorted(import_targets):
-        parts = target.split(".")
-        # Skip ``piper_kernels.<domain>`` so ``piper_kernels.ops.*`` is distinct from ``ops.py``.
-        if any(part in banned_modules for part in parts[2:]):
-            issues.append(f"forbidden {import_label} import ({target})")
-        if (
-            banned_contract_suffixes
-            and "contracts" in parts
-            and parts[-1].endswith(banned_contract_suffixes)
-        ):
-            issues.append(f"forbidden {contract_label} import ({target})")
+    for mod, sym, raw in _normalize_role_import_targets(import_targets, known):
+        if mod == feature_mod:
+            allowed = False
+        elif mod.startswith(feature_mod + "."):
+            allowed = _is_allowed_own_role_import(
+                role,
+                sub=mod[len(feature_mod) + 1 :],
+                sym=sym,
+                vendor=vendor,
+                extra_priv=extra_priv,
+                is_three_role=is_three_role,
+                is_l0=is_l0,
+            )
+        elif parent_toolbox and (mod == parent_toolbox or mod.startswith(parent_toolbox + ".")):
+            psub = "" if mod == parent_toolbox else mod[len(parent_toolbox) + 1 :]
+            allowed = _is_allowed_parent_convrot_import(role, psub=psub, vendor=vendor)
+        else:
+            dst_top_feature = _private_feature_target(tuple(mod.split(".")[1:]))
+            is_parent_feature = src_top_feature is not None and dst_top_feature == src_top_feature
+            is_composite_dep = (
+                src_top_feature is not None
+                and dst_top_feature is not None
+                and (src_top_feature, dst_top_feature) in _ALLOWED_COMPOSITE_FEATURE_EDGES
+            )
+            allowed = _is_allowed_external_role_import(
+                role,
+                mod=mod,
+                vendor=vendor,
+                is_l0=is_l0,
+                is_parent_feature=is_parent_feature,
+                is_composite_dep=is_composite_dep,
+                dst_top_feature=dst_top_feature,
+                l0_pure_jit_modules=l0_jit,
+            )
+        if not allowed:
+            issues.append(f"disallowed {role} import ({raw})")
     return issues
 
 
@@ -2545,37 +3344,41 @@ def _tuning_purity_violations(
     source: str,
     rel: Path,
     import_targets: AbstractSet[str],
+    *,
+    feature_rel: str | None = None,
+    vendor: str | None = None,
 ) -> list[str]:
-    """Return purity violations for a modern tuning.py / _tuning.py module."""
+    """Return purity violations for a tuning.py / _tuning.py module."""
     tree = _parse_source_ast(source, rel.as_posix())
-    issues: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "torch" or alias.name.startswith("torch."):
-                    issues.append(f"L{node.lineno}: forbidden torch import ({alias.name})")
-        elif (
-            isinstance(node, ast.ImportFrom)
-            and node.level == 0
-            and node.module
-            and (node.module == "torch" or node.module.startswith("torch."))
-        ):
-            issues.append(f"L{node.lineno}: forbidden torch import ({node.module})")
-
+    issues: list[str] = [
+        f"L{lineno}: forbidden torch import" for lineno in _all_torch_imports(tree)
+    ]
     issues.extend(
-        _forbidden_import_target_violations(
+        f"L{lineno}: forbidden triton import ({mod})"
+        for lineno, mod in _triton_imports_in_source(source, rel.as_posix())
+    )
+    if feature_rel is None:
+        parts = rel.parts
+        vendor_idx = next((i for i, p in enumerate(parts) if p in ("_nvidia", "_amd")), None)
+        if vendor_idx is not None:
+            feature_rel = "/".join(parts[:vendor_idx])
+            vendor = parts[vendor_idx]
+        else:
+            feature_rel = "/".join(parts[:-1])
+    issues.extend(
+        _role_import_violations(
+            "tuning",
             import_targets,
-            banned_modules=_BANNED_TUNING_MODULES,
-            import_label="runtime",
-            banned_contract_suffixes=_BANNED_TUNING_CONTRACT_SUFFIXES,
-            contract_label="plan/backend contract",
+            feature_rel=feature_rel,
+            vendor=vendor,
         )
     )
     return issues
 
 
-def _runtime_torch_imports(tree: ast.Module) -> list[int]:
-    """Return line numbers of ``torch`` imports outside ``if TYPE_CHECKING:`` guards."""
+def _runtime_imports_matching(tree: ast.Module, root_pkg: str) -> list[int]:
+    """Return line numbers of ``root_pkg`` imports outside ``if TYPE_CHECKING:`` guards."""
+    prefix = f"{root_pkg}."
     lines: list[int] = []
 
     def _visit(stmts: list[ast.stmt]) -> None:
@@ -2584,13 +3387,13 @@ def _runtime_torch_imports(tree: ast.Module) -> list[int]:
                 _visit(stmt.orelse)
                 continue
             if isinstance(stmt, ast.Import):
-                if any(a.name == "torch" or a.name.startswith("torch.") for a in stmt.names):
+                if any(a.name == root_pkg or a.name.startswith(prefix) for a in stmt.names):
                     lines.append(stmt.lineno)
             elif (
                 isinstance(stmt, ast.ImportFrom)
                 and stmt.level == 0
                 and stmt.module
-                and (stmt.module == "torch" or stmt.module.startswith("torch."))
+                and (stmt.module == root_pkg or stmt.module.startswith(prefix))
             ):
                 lines.append(stmt.lineno)
             else:
@@ -2607,6 +3410,48 @@ def _runtime_torch_imports(tree: ast.Module) -> list[int]:
     return lines
 
 
+def _runtime_torch_imports(tree: ast.Module) -> list[int]:
+    """Return line numbers of ``torch`` imports outside ``if TYPE_CHECKING:`` guards."""
+    return _runtime_imports_matching(tree, "torch")
+
+
+def _runtime_triton_imports(tree: ast.Module) -> list[int]:
+    """Return line numbers of ``triton`` imports outside ``if TYPE_CHECKING:`` guards."""
+    return _runtime_imports_matching(tree, "triton")
+
+
+def _contracts_or_planning_purity_violations(
+    source: str,
+    *,
+    role: str,
+    feature_rel: str,
+    import_targets: AbstractSet[str],
+    filename: str = "<string>",
+) -> list[str]:
+    """Keep 4-role ``contracts.py`` and ``_planning.py`` runtime torch/Triton-free and pure."""
+    tree = _parse_source_ast(source, filename)
+    issues = [
+        f"L{lineno}: runtime torch import (guard under TYPE_CHECKING)"
+        for lineno in _runtime_torch_imports(tree)
+    ]
+    issues.extend(
+        f"L{lineno}: runtime triton import (guard under TYPE_CHECKING)"
+        for lineno in _runtime_triton_imports(tree)
+    )
+    if _has_jit_decorator(tree):
+        issues.append("contains @jit/@autotune kernel decorator (move GPU code into kernels/)")
+    issues.extend(
+        f"L{lineno}: references device_context (move launches into dispatch.py or launch.py)"
+        for lineno in _device_context_lines(tree)
+    )
+    issues.extend(
+        f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/"
+        for lineno, attr in _shared_arch_predicate_hits(source, filename)
+    )
+    issues.extend(_role_import_violations(role, import_targets, feature_rel=feature_rel))
+    return issues
+
+
 def _has_type_ignore_comment(source: str) -> bool:
     return any(
         tok.type == tokenize.COMMENT and _TYPE_IGNORE_COMMENT_RE.search(tok.string)
@@ -2614,7 +3459,14 @@ def _has_type_ignore_comment(source: str) -> bool:
     )
 
 
-def _vendor_backend_purity_violations(source: str, filename: str = "<string>") -> list[str]:
+def _vendor_backend_purity_violations(
+    source: str,
+    filename: str = "<string>",
+    *,
+    feature_rel: str | None = None,
+    vendor: str | None = None,
+    import_targets: AbstractSet[str] = frozenset(),
+) -> list[str]:
     """Return 3-pillar purity violations for a vendor ``backend.py`` module."""
     tree = _parse_source_ast(source, filename)
     issues: list[str] = []
@@ -2626,6 +3478,8 @@ def _vendor_backend_purity_violations(source: str, filename: str = "<string>") -
         )
     for lineno in _runtime_torch_imports(tree):
         issues.append(f"L{lineno}: runtime torch import (guard under TYPE_CHECKING)")
+    for lineno in _runtime_triton_imports(tree):
+        issues.append(f"L{lineno}: runtime triton import (guard under TYPE_CHECKING)")
     for lineno in _device_context_lines(tree):
         issues.append(f"L{lineno}: references device_context (move launches into launch.py)")
     for lineno, attr in _shared_arch_predicate_hits(source, filename):
@@ -2637,11 +3491,17 @@ def _vendor_backend_purity_violations(source: str, filename: str = "<string>") -
     )
     if not has_factory:
         issues.append("missing top-level make_backend(arch=None) factory")
+    if feature_rel is not None and vendor is not None:
+        issues.extend(
+            _role_import_violations(
+                "backend", import_targets, feature_rel=feature_rel, vendor=vendor
+            )
+        )
     return issues
 
 
 def test_tuning_modules_are_pure_data() -> None:
-    """Enforce zero-crossing tuning.py purity (no torch, kernels, dispatch, or plan imports)."""
+    """Enforce zero-crossing tuning.py purity (no torch, triton, or disallowed imports)."""
     violations: dict[str, list[str]] = {}
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
@@ -2659,31 +3519,35 @@ def test_tuning_modules_are_pure_data() -> None:
             violations[rel.as_posix()] = issues
 
     assert not violations, (
-        "Modern tuning.py and _tuning.py modules must stay Triton/torch/runtime-free "
-        "(no torch, kernels/, dispatch, or *Plan/*Inputs/*Backend imports — see "
-        f"docs/dev/accelerators.md): {violations}"
+        "Tuning modules must stay Triton/torch-free and obey the positive tuning import allowlist "
+        f"(see docs/dev/accelerators.md): {violations}"
     )
 
 
 def test_vendor_backends_are_pure_planners() -> None:
     """Keep vendor backend.py modules pure 1-shot planners bridging tuning/ to kernels/."""
     violations: dict[str, list[str]] = {}
-    for path in _iter_python_files(_SRC_ROOT):
-        rel = path.relative_to(_SRC_ROOT)
-        if (
-            rel.name != "backend.py"
-            or len(rel.parts) < 2
-            or rel.parts[-2] not in ("_nvidia", "_amd")
-        ):
-            continue
-        issues = _vendor_backend_purity_violations(_read_text(path), rel.as_posix())
-        if issues:
-            violations[rel.as_posix()] = issues
+    for feature_rel in sorted(_FOUR_ROLE_FEATURES):
+        for vendor in ("_amd", "_nvidia"):
+            path = _SRC_ROOT / feature_rel / vendor / "backend.py"
+            if not path.is_file():
+                continue
+            rel = path.relative_to(_SRC_ROOT)
+            issues = _vendor_backend_purity_violations(
+                _read_text(path),
+                rel.as_posix(),
+                feature_rel=feature_rel,
+                vendor=vendor,
+                import_targets=_resolve_src_import_targets(path),
+            )
+            if issues:
+                violations[rel.as_posix()] = issues
 
     assert not violations, (
         "Vendor backend.py modules must remain pure planners (zero JIT kernels, zero "
-        "device_context/runtime torch launches, zero # pyright ignores, zero arch predicates, "
-        f"exporting BACKEND + make_backend — see docs/dev/accelerators.md): {violations}"
+        "device_context/runtime torch/triton, zero # pyright ignores, zero arch predicates, "
+        "positive backend imports, exporting BACKEND + make_backend — see "
+        f"docs/dev/accelerators.md): {violations}"
     )
 
 
@@ -2694,11 +3558,9 @@ def test_kernel_packages_do_not_import_tuning() -> None:
         rel = path.relative_to(_SRC_ROOT)
         if "kernels" not in rel.parts[:-1]:
             continue
-        in_vendor = any(part in ("_nvidia", "_amd") for part in rel.parts[:-1])
-        banned = ("tuning", "_tuning", "policy", "_policy") if in_vendor else ("tuning", "_tuning")
         for target in _resolve_src_import_targets(path):
             parts = target.split(".")
-            if any(part in banned for part in parts):
+            if any(part in ("tuning", "_tuning") for part in parts):
                 violations.append((rel.as_posix(), target))
 
     assert not violations, (
@@ -2707,80 +3569,47 @@ def test_kernel_packages_do_not_import_tuning() -> None:
     )
 
 
-_BANNED_LAUNCHER_IMPORTS = frozenset({"tuning", "_tuning", "policy", "_policy", "backend"})
-_BANNED_VENDOR_KERNEL_IMPORTS = frozenset(
-    {"tuning", "_tuning", "policy", "_policy", "backend", "launch", "_launch", "_compile"}
-)
-_BANNED_SHARED_KERNEL_IMPORTS = frozenset(
-    {
-        "tuning",
-        "_tuning",
-        "policy",
-        "_policy",
-        "backend",
-        "launch",
-        "_launch",
-        "_compile",
-        "dispatch",
-        "_ops",
-        "ops",
-        "validation",
-        "_validation",
-        "_functional",
-        "functional",
-    }
-)
-_BANNED_OPS_VALIDATION_MODULES = frozenset(
-    {
-        "kernels",
-        "launch",
-        "_launch",
-        "_compile",
-        "backend",
-        "tuning",
-        "_tuning",
-        "policy",
-        "_policy",
-        "runtime",
-    }
-)
-_BANNED_SHARED_KERNEL_CONTRACT_SUFFIXES = ("Plan", "Inputs", "Operands", "Backend", "Candidate")
 _NOQA_ARG_LIMIT_RE = re.compile(r"\bnoqa\b.*\bPLR091[37]\b")
 
 
-def _vendor_launcher_purity_violations(
+def _launcher_purity_violations(
     source: str,
     import_targets: AbstractSet[str],
+    *,
+    feature_rel: str,
+    vendor: str | None = None,
     filename: str = "<string>",
 ) -> list[str]:
-    """Return 4-role purity violations for a vendor ``launch.py`` module."""
+    """Return purity violations for a vendor ``launch.py`` or shared ``_launch.py`` module."""
     tree = _parse_source_ast(source, filename)
     issues: list[str] = []
     if _has_jit_decorator(tree):
         issues.append("contains @jit/@autotune kernel decorator (move GPU code into kernels/)")
-    for target in sorted(import_targets):
-        if any(part in _BANNED_LAUNCHER_IMPORTS for part in target.split(".")):
-            issues.append(f"forbidden planner/tuning import ({target})")
+    issues.extend(
+        _role_import_violations("launch", import_targets, feature_rel=feature_rel, vendor=vendor)
+    )
     for lineno, attr in _shared_arch_predicate_hits(source, filename):
         issues.append(f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/")
-    for node in tree.body:
-        if (
-            isinstance(node, ast.FunctionDef)
-            and not node.name.startswith("_")
-            and (
-                node.name.startswith(("nvidia_", "amd_")) or node.name.endswith(("_nvidia", "_amd"))
-            )
-        ):
-            issues.append(
-                f"L{node.lineno}: redundant vendor prefix/suffix on launcher function "
-                f"{node.name!r} (vendor is already encoded by the folder)"
-            )
-    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
-        if tok.type == tokenize.COMMENT and _NOQA_ARG_LIMIT_RE.search(tok.string):
-            issues.append(
-                f"L{tok.start[0]}: PLR0913/PLR0917 suppression in launch.py "
-                "(bundle planner knobs in a *Launch dataclass and tensors in contracts *Operands)"
-            )
+    if vendor is not None:
+        for node in tree.body:
+            if (
+                isinstance(node, ast.FunctionDef)
+                and not node.name.startswith("_")
+                and (
+                    node.name.startswith(("nvidia_", "amd_"))
+                    or node.name.endswith(("_nvidia", "_amd"))
+                )
+            ):
+                issues.append(
+                    f"L{node.lineno}: redundant vendor prefix/suffix on launcher function "
+                    f"{node.name!r} (vendor is already encoded by the folder)"
+                )
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type == tokenize.COMMENT and _NOQA_ARG_LIMIT_RE.search(tok.string):
+                issues.append(
+                    f"L{tok.start[0]}: PLR0913/PLR0917 suppression in launch.py "
+                    "(bundle planner knobs in *Launch and tensors in contracts *Operands)"
+                )
     return issues
 
 
@@ -2788,29 +3617,24 @@ def _pure_gpu_kernel_violations(
     source: str,
     import_targets: AbstractSet[str],
     *,
-    banned_modules: AbstractSet[str],
+    role: str,
+    feature_rel: str,
+    vendor: str | None = None,
     host_target: str,
-    banned_contract_suffixes: tuple[str, ...] = (),
     filename: str = "<string>",
 ) -> list[str]:
     """Return 4-role purity violations for a pure GPU compute kernel module."""
     tree = _parse_source_ast(source, filename)
     issues = [
-        f"L{lineno}: runtime torch import (move host launches into {host_target})"
-        for lineno in _runtime_torch_imports(tree)
+        f"L{lineno}: forbidden torch import (move host code into {host_target})"
+        for lineno in _all_torch_imports(tree)
     ]
     issues.extend(
         f"L{lineno}: references device_context (move host launches into {host_target})"
         for lineno in _device_context_lines(tree)
     )
     issues.extend(
-        _forbidden_import_target_violations(
-            import_targets,
-            banned_modules=banned_modules,
-            import_label="host/tuning",
-            banned_contract_suffixes=banned_contract_suffixes,
-            contract_label="host contract",
-        )
+        _role_import_violations(role, import_targets, feature_rel=feature_rel, vendor=vendor)
     )
     issues.extend(
         f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/"
@@ -2822,13 +3646,18 @@ def _pure_gpu_kernel_violations(
 def _vendor_kernel_purity_violations(
     source: str,
     import_targets: AbstractSet[str],
+    *,
+    feature_rel: str,
+    vendor: str,
     filename: str = "<string>",
 ) -> list[str]:
     """Return 4-role purity violations for a pure GPU compute module under vendor ``kernels/``."""
     return _pure_gpu_kernel_violations(
         source,
         import_targets,
-        banned_modules=_BANNED_VENDOR_KERNEL_IMPORTS,
+        role="vendor_kernels",
+        feature_rel=feature_rel,
+        vendor=vendor,
         host_target="launch.py",
         filename=filename,
     )
@@ -2854,100 +3683,119 @@ def _vendor_init_docstring_only_violations(source: str, filename: str = "<string
 
 
 def test_vendor_launchers_are_thin_runners() -> None:
-    """Keep vendor launch.py modules thin mechanical runners (no @jit, tuning, or arch checks)."""
+    """Keep vendor launch.py and shared _launch.py thin mechanical runners."""
     violations: dict[str, list[str]] = {}
-    for path in _iter_python_files(_SRC_ROOT):
-        rel = path.relative_to(_SRC_ROOT)
-        is_vendor_launch = (
-            rel.name == "launch.py" and len(rel.parts) >= 2 and rel.parts[-2] in ("_nvidia", "_amd")
-        ) or (
-            "launch" in rel.parts[:-1]
-            and any(part in ("_nvidia", "_amd") for part in rel.parts[:-1])
-        )
-        if not is_vendor_launch:
-            continue
-        issues = _vendor_launcher_purity_violations(
-            _read_text(path),
-            _resolve_src_import_targets(path),
-            rel.as_posix(),
-        )
-        if issues:
-            violations[rel.as_posix()] = issues
+    for feature_rel in sorted(_FOUR_ROLE_FEATURES):
+        feature_dir = _SRC_ROOT / feature_rel
+        shared_launch = feature_dir / "_launch.py"
+        if shared_launch.is_file():
+            rel = shared_launch.relative_to(_SRC_ROOT).as_posix()
+            issues = _launcher_purity_violations(
+                _read_text(shared_launch),
+                _resolve_src_import_targets(shared_launch),
+                feature_rel=feature_rel,
+                vendor=None,
+                filename=rel,
+            )
+            if issues:
+                violations[rel] = issues
+        for vendor in ("_amd", "_nvidia"):
+            vdir = feature_dir / vendor
+            launch_paths: list[Path] = []
+            if (vdir / "launch.py").is_file():
+                launch_paths.append(vdir / "launch.py")
+            if (vdir / "launch").is_dir():
+                launch_paths.extend(sorted(_iter_python_files(vdir / "launch")))
+            for path in launch_paths:
+                rel = path.relative_to(_SRC_ROOT).as_posix()
+                issues = _launcher_purity_violations(
+                    _read_text(path),
+                    _resolve_src_import_targets(path),
+                    feature_rel=feature_rel,
+                    vendor=vendor,
+                    filename=rel,
+                )
+                if issues:
+                    violations[rel] = issues
 
     assert not violations, (
-        "Vendor launch.py modules must stay thin mechanical runners (no @jit kernels, "
-        "no tuning/backend imports, no arch predicates — see docs/dev/accelerators.md): "
-        f"{violations}"
+        "Vendor launch.py and shared _launch.py modules must stay thin mechanical runners "
+        "(no @jit kernels, positive launch imports only, no arch predicates — see "
+        f"docs/dev/accelerators.md): {violations}"
     )
 
 
 def _shared_kernel_purity_violations(
     source: str,
     import_targets: AbstractSet[str],
+    *,
+    feature_rel: str,
     filename: str = "<string>",
 ) -> list[str]:
-    """Return 4-role purity violations for a shared ``kernels.py`` or ``kernels/`` module."""
+    """Return purity violations for a shared ``kernels.py`` or ``kernels/`` module."""
     return _pure_gpu_kernel_violations(
         source,
         import_targets,
-        banned_modules=_BANNED_SHARED_KERNEL_IMPORTS,
+        role="shared_kernels",
+        feature_rel=feature_rel,
+        vendor=None,
         host_target="dispatch.py",
-        banned_contract_suffixes=_BANNED_SHARED_KERNEL_CONTRACT_SUFFIXES,
         filename=filename,
     )
 
 
-def test_four_role_shared_kernels_are_pure_gpu_compute() -> None:
-    """Keep 4-role shared kernels.py / kernels/ pure GPU compute (no torch, dispatch, or arch)."""
-    features = _discover_four_role_features()
-    assert features, "Expected at least one migrated 4-role feature under src/piper_kernels/"
-
+def test_shared_kernels_are_pure_gpu_compute() -> None:
+    """Keep all 4-role and 3-role shared kernels.py / kernels/ modules 100% pure GPU compute."""
     offenders: dict[str, list[str]] = {}
-    for feature_rel in sorted(features):
+    for feature_rel in sorted(_FOUR_ROLE_FEATURES | set(_THREE_ROLE_FEATURES)):
         feature_dir = _SRC_ROOT / feature_rel
         kernel_paths: list[Path] = []
         if (feature_dir / "kernels.py").is_file():
             kernel_paths.append(feature_dir / "kernels.py")
-        if (feature_dir / "kernels").is_dir():
+        if feature_rel in _FOUR_ROLE_FEATURES and (feature_dir / "kernels").is_dir():
             kernel_paths.extend(sorted(_iter_python_files(feature_dir / "kernels")))
         for path in kernel_paths:
             rel = path.relative_to(_SRC_ROOT)
             issues = _shared_kernel_purity_violations(
                 _read_text(path),
                 _resolve_src_import_targets(path),
-                rel.as_posix(),
+                feature_rel=feature_rel,
+                filename=rel.as_posix(),
             )
             if issues:
                 offenders[rel.as_posix()] = issues
 
     assert not offenders, (
-        "Migrated 4-role shared kernels.py / kernels/ modules must stay pure GPU compute "
-        "(zero torch, zero device_context, zero tuning/backend/dispatch/ops/*Plan imports, "
-        f"zero arch predicates — see docs/dev/accelerators.md): {offenders}"
+        "Shared kernels.py / kernels/ modules must stay pure GPU compute (zero torch, zero "
+        "device_context, positive shared_kernels imports only, zero arch predicates — see "
+        f"docs/dev/accelerators.md): {offenders}"
     )
 
 
 def test_vendor_kernels_are_pure_gpu_compute() -> None:
     """Keep vendor kernels/ 100% pure GPU compute (no torch, device_context, tuning, or arch)."""
     offenders: dict[str, list[str]] = {}
-    for path in _iter_python_files(_SRC_ROOT):
-        rel = path.relative_to(_SRC_ROOT)
-        if "kernels" not in rel.parts[:-1] or not any(
-            part in ("_nvidia", "_amd") for part in rel.parts[:-1]
-        ):
-            continue
-        issues = _vendor_kernel_purity_violations(
-            _read_text(path),
-            _resolve_src_import_targets(path),
-            rel.as_posix(),
-        )
-        if issues:
-            offenders[rel.as_posix()] = issues
+    for feature_rel in sorted(_FOUR_ROLE_FEATURES):
+        for vendor in ("_amd", "_nvidia"):
+            kdir = _SRC_ROOT / feature_rel / vendor / "kernels"
+            if not kdir.is_dir():
+                continue
+            for path in sorted(_iter_python_files(kdir)):
+                rel = path.relative_to(_SRC_ROOT)
+                issues = _vendor_kernel_purity_violations(
+                    _read_text(path),
+                    _resolve_src_import_targets(path),
+                    feature_rel=feature_rel,
+                    vendor=vendor,
+                    filename=rel.as_posix(),
+                )
+                if issues:
+                    offenders[rel.as_posix()] = issues
 
     assert not offenders, (
         "Vendor kernels/ packages must stay pure GPU compute (zero torch, zero device_context, "
-        "zero tuning/backend/launch imports, zero arch predicates — see docs/dev/accelerators.md): "
-        f"{offenders}"
+        "positive vendor_kernels imports only, zero arch predicates — see "
+        f"docs/dev/accelerators.md): {offenders}"
     )
 
 
@@ -2982,20 +3830,18 @@ def _l0_jit_purity_violations(
 ) -> list[str]:
     """Return pure-GPU compute violations for a Layer 0 module containing ``@jit`` code."""
     tree = _parse_source_ast(source, filename)
-    issues = _pure_gpu_kernel_violations(
-        source,
-        imported_modules,
-        banned_modules=frozenset(),
-        host_target="a non-@jit L0 host module",
-        filename=filename,
+    issues = [
+        f"L{lineno}: forbidden torch import (move host code into a non-@jit L0 host module)"
+        for lineno in _all_torch_imports(tree)
+    ]
+    issues.extend(
+        f"L{lineno}: references device_context (move host launches into a non-@jit L0 host module)"
+        for lineno in _device_context_lines(tree)
     )
-    runtime_torch = set(_runtime_torch_imports(tree))
-    for lineno in _all_torch_imports(tree):
-        if lineno not in runtime_torch:
-            issues.append(
-                f"L{lineno}: torch import inside TYPE_CHECKING (move host types into a "
-                "non-@jit L0 host module)"
-            )
+    issues.extend(
+        f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/"
+        for lineno, attr in _shared_arch_predicate_hits(source, filename)
+    )
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if not any(_is_device_dsl_decorator(dec) for dec in node.decorator_list):
@@ -3100,7 +3946,7 @@ def test_l0_jit_purity_checker_catches_host_code_and_transitive_imports() -> Non
         pure_mods,
     )
     joined = "\n".join(issues)
-    assert "torch import inside TYPE_CHECKING" in joined
+    assert "forbidden torch import" in joined
     assert "device_context" in joined
     assert "non-@jit host function 'launch'" in joined
     assert "class 'Helper'" in joined
@@ -3133,39 +3979,21 @@ def test_package_inits_do_not_launch_kernels() -> None:
 
 
 def test_l0_layout_conventions() -> None:
-    """Enforce Layer 0 file-naming, vendor-folder, and validation purity conventions."""
+    """Enforce Layer 0 vendor docstring-only roots and positive validation.py purity."""
     offenders: dict[str, list[str]] = {}
     triton_root = _SRC_ROOT / "_triton"
     for path in _iter_python_files(_SRC_ROOT):
         rel = path.relative_to(_SRC_ROOT)
         top = rel.parts[0].removesuffix(".py")
-        if top not in _L0_SHARED_MODULES:
+        if top not in _L0_SHARED_MODULES or rel.name != "validation.py":
             continue
-        issues: list[str] = []
-        if rel.stem.endswith(("_host", "_kernels")):
-            issues.append(
-                f"disallowed ad-hoc L0 filename {rel.name!r} "
-                "(use dispatch.py / kernels.py / grid.py / runtime.py or vendor subfolders)"
-            )
-        if path.parent == triton_root and rel.name not in (
-            "__init__.py",
-            "amd_compiler_workarounds.py",
-        ):
-            lower_stem = rel.stem.lower()
-            if "nvidia" in lower_stem or "amd" in lower_stem:
-                issues.append(
-                    f"flat vendor filename {rel.name!r} at _triton/ root "
-                    "(move into _triton/_nvidia/ or _triton/_amd/)"
-                )
-        if rel.name == "validation.py":
-            issues.extend(
-                _four_role_ops_validation_purity_violations(
-                    _read_text(path),
-                    role="validation",
-                    import_targets=_resolve_src_import_targets(path),
-                    filename=rel.as_posix(),
-                )
-            )
+        issues = _ops_validation_purity_violations(
+            _read_text(path),
+            role="validation",
+            feature_rel=top,
+            import_targets=_resolve_src_import_targets(path),
+            filename=rel.as_posix(),
+        )
         if issues:
             offenders[rel.as_posix()] = issues
 
@@ -3177,9 +4005,9 @@ def test_l0_layout_conventions() -> None:
             offenders[rel] = issues
 
     assert not offenders, (
-        "Layer 0 packages must avoid ad-hoc *_host.py/*_kernels.py and flat vendor filenames, "
-        "keep _triton/_{nvidia,amd}/__init__.py docstring-only, and keep L0 validation.py "
-        f"Triton/device_context/dispatch-free (see docs/dev/accelerators.md): {offenders}"
+        "Layer 0 packages must keep _triton/_{nvidia,amd}/__init__.py docstring-only and keep "
+        f"L0 validation.py Triton/device_context/dispatch-free (see docs/dev/accelerators.md): "
+        f"{offenders}"
     )
 
 
@@ -3730,27 +4558,56 @@ _FOUR_ROLE_ALLOWED_PUBLIC_FEATURE_FILES = frozenset(
         "validation.py",
     }
 )
-_FOUR_ROLE_RETIRED_PRIVATE_FILES = frozenset(
-    {
-        "_ops.py",
-        "_validation.py",
-        "_functional.py",
-        "_backend.py",
-        "_policy.py",
-        "_schedule.py",
-        "_plan.py",
-        "_generic.py",
-    }
-)
 _FOUR_ROLE_ALLOWED_VENDOR_DIRS = frozenset({"kernels", "launch", "tuning"})
 _FOUR_ROLE_ALLOWED_VENDOR_FILES = frozenset(
     {"__init__.py", "backend.py", "launch.py", "tuning.json", "tuning.py"}
 )
 
 
-def _is_pycache_only_dir(path: Path) -> bool:
-    """Return whether ``path`` is an orphaned directory containing only ``__pycache__``."""
-    return list(path.iterdir()) == [path / "__pycache__"]
+def _has_non_pycache_files(directory: Path) -> bool:
+    """Return whether ``directory`` contains any file outside ``__pycache__`` subtrees."""
+    return any(p.is_file() and "__pycache__" not in p.parts for p in directory.rglob("*"))
+
+
+def _archetype_entry_violations(
+    directory: Path,
+    *,
+    allowed_subdirs: AbstractSet[str],
+    allowed_files: AbstractSet[str],
+    required_files: AbstractSet[str] = frozenset(),
+    exact_subdirs: bool = False,
+    exact_files: bool = False,
+    label: str = "",
+) -> list[str]:
+    """Check one directory's direct subdirectories and files against positive allowlists."""
+    actual_subdirs = {
+        child.name
+        for child in directory.iterdir()
+        if child.is_dir() and child.name != "__pycache__" and _has_non_pycache_files(child)
+    }
+    actual_files = {child.name for child in directory.iterdir() if child.is_file()}
+    prefix = f"{label}: " if label else ""
+    issues: list[str] = []
+    unexpected_dirs = sorted(actual_subdirs - set(allowed_subdirs))
+    if unexpected_dirs:
+        issues.append(
+            f"{prefix}unexpected subdirectories {unexpected_dirs} "
+            f"(allowed: {sorted(allowed_subdirs)})"
+        )
+    if exact_subdirs:
+        missing_dirs = sorted(set(allowed_subdirs) - actual_subdirs)
+        if missing_dirs:
+            issues.append(f"{prefix}missing expected subdirectories {missing_dirs}")
+    unexpected_files = sorted(actual_files - set(allowed_files))
+    if unexpected_files:
+        issues.append(
+            f"{prefix}unexpected files {unexpected_files} (allowed: {sorted(allowed_files)})"
+        )
+    req = set(allowed_files) if exact_files else set(required_files)
+    missing_files = sorted(req - actual_files)
+    if missing_files:
+        issues.append(f"{prefix}missing required files {missing_files}")
+    return issues
 
 
 def _vendor_entry_violations(vdir: Path, vendor: str) -> list[str]:
@@ -3760,7 +4617,7 @@ def _vendor_entry_violations(vdir: Path, vendor: str) -> list[str]:
         if child.name == "__pycache__":
             continue
         if child.is_dir():
-            if _is_pycache_only_dir(child):
+            if not _has_non_pycache_files(child):
                 continue
             if child.name not in _FOUR_ROLE_ALLOWED_VENDOR_DIRS:
                 issues.append(
@@ -3781,6 +4638,11 @@ def _vendor_entry_violations(vdir: Path, vendor: str) -> list[str]:
 def _vendor_seam_violations(vdir: Path, vendor: str, shared_jit_kernels: set[str]) -> list[str]:
     """Check one vendor directory's entry allowlist, core ``__all__``, backend fns, and kernels."""
     issues = _vendor_entry_violations(vdir, vendor)
+    for required in ("__init__.py", "backend.py", "tuning.json"):
+        if not (vdir / required).is_file():
+            issues.append(f"{vendor}: missing required {required}")
+    if not ((vdir / "tuning.py").is_file() or (vdir / "tuning" / "__init__.py").is_file()):
+        issues.append(f"{vendor}: missing tuning.py or tuning/__init__.py")
     for core_rel in ("tuning.py", "backend.py", "launch.py", "kernels/__init__.py"):
         core_path = vdir / core_rel
         if not core_path.is_file():
@@ -3814,14 +4676,15 @@ def _vendor_seam_violations(vdir: Path, vendor: str, shared_jit_kernels: set[str
     return issues
 
 
-def _four_role_ops_validation_purity_violations(
+def _ops_validation_purity_violations(
     source: str,
     *,
     role: str,
+    feature_rel: str,
     import_targets: AbstractSet[str],
     filename: str = "<string>",
 ) -> list[str]:
-    """Keep 4-role ``ops.py`` / ``validation.py`` Triton-free, ``@jit``-free, and vendor-walled."""
+    """Keep ``ops.py`` / ``validation.py`` Triton-free, ``@jit``-free, and positively scoped."""
     tree = _parse_source_ast(source, filename)
     issues = [
         f"L{lineno}: forbidden triton import ({mod})"
@@ -3833,18 +4696,11 @@ def _four_role_ops_validation_purity_violations(
         f"L{lineno}: references device_context (move launches into dispatch.py or launch.py)"
         for lineno in _device_context_lines(tree)
     )
-    banned = (
-        _BANNED_OPS_VALIDATION_MODULES | {"ops", "_ops", "dispatch"}
-        if role == "validation"
-        else _BANNED_OPS_VALIDATION_MODULES
-    )
     issues.extend(
-        _forbidden_import_target_violations(
-            import_targets,
-            banned_modules=banned,
-            import_label="layer/vendor",
-        )
+        f"L{lineno}: hardware arch predicate {attr!r} belongs in tuning/"
+        for lineno, attr in _shared_arch_predicate_hits(source, filename)
     )
+    issues.extend(_role_import_violations(role, import_targets, feature_rel=feature_rel))
     return issues
 
 
@@ -3867,28 +4723,31 @@ def _four_role_jit_containment_violations(feature_dir: Path) -> list[str]:
         rel = path.relative_to(feature_dir)
         if _is_four_role_kernel_path(rel):
             continue
-        rel_posix = rel.as_posix()
-        if path.name == "triton.py" or path.name.endswith(("_triton.py", "_gluon.py")):
-            issues.append(
-                f"{rel_posix}: legacy {path.name} must be split into pure kernels/ and host "
-                "dispatch/launch modules"
-            )
         if _has_jit_decorator(_parse_source_ast(_read_text(path), str(path))):
             issues.append(
-                f"{rel_posix}: contains @jit/@autotune outside kernels.py, kernels/, or "
+                f"{rel.as_posix()}: contains @jit/@autotune outside kernels.py, kernels/, or "
                 "_{nvidia,amd}/kernels/"
             )
     return issues
 
 
-def _four_role_root_entry_violations(feature_dir: Path) -> list[str]:
-    """Enforce positive 4-role feature-root allowlist (no ad-hoc public files or extra dirs)."""
+def _four_role_root_entry_violations(
+    feature_dir: Path,
+    *,
+    extra_private_files: AbstractSet[str] = frozenset(),
+) -> list[str]:
+    """Enforce positive 4-role feature-root allowlist (no unapproved files or extra dirs)."""
+    allowed_files = (
+        _FOUR_ROLE_ALLOWED_PUBLIC_FEATURE_FILES
+        | _FOUR_ROLE_COMMON_PRIVATE_FILES
+        | set(extra_private_files)
+    )
     issues: list[str] = []
     for child in sorted(feature_dir.iterdir()):
         if child.name == "__pycache__":
             continue
         if child.is_dir():
-            if _is_pycache_only_dir(child):
+            if not _has_non_pycache_files(child):
                 continue
             if child.name not in _FOUR_ROLE_ALLOWED_FEATURE_DIRS:
                 issues.append(
@@ -3896,24 +4755,28 @@ def _four_role_root_entry_violations(feature_dir: Path) -> list[str]:
                     f"(allowed: {sorted(_FOUR_ROLE_ALLOWED_FEATURE_DIRS)})"
                 )
             continue
-        if child.name in _FOUR_ROLE_ALLOWED_PUBLIC_FEATURE_FILES:
-            continue
-        if not child.name.startswith("_"):
+        if child.name not in allowed_files:
             issues.append(
-                f"unexpected public module {child.name} in 4-role feature "
-                f"(allowed: {sorted(_FOUR_ROLE_ALLOWED_PUBLIC_FEATURE_FILES)})"
+                f"unexpected file {child.name} in 4-role feature (allowed: {sorted(allowed_files)})"
             )
-        elif (
-            child.name in _FOUR_ROLE_RETIRED_PRIVATE_FILES
-            or child.name.endswith("_ops.py")
-            or not child.name.endswith(".py")
-        ):
-            issues.append(f"retired or unsupported private file {child.name} in 4-role feature")
     return issues
 
 
-def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
-    """Check 4-role ops/validation/contracts/dispatch layout, allowlists, and ``__all__``."""
+def _four_role_feature_layout_violations(
+    feature_dir: Path,
+    *,
+    feature_rel: str | None = None,
+) -> list[str]:
+    """Check 4-role layout, role purity, positive allowlists, and explicit ``__all__``."""
+    feat_rel = (
+        feature_rel
+        if feature_rel is not None
+        else (
+            feature_dir.relative_to(_SRC_ROOT).as_posix()
+            if feature_dir.is_relative_to(_SRC_ROOT)
+            else feature_dir.name
+        )
+    )
     issues: list[str] = []
     for required in ("ops.py", "validation.py", "contracts.py", "dispatch.py"):
         req_path = feature_dir / required
@@ -3925,21 +4788,33 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
             f"{required}: {msg}"
             for msg in _public_all_exports_violations(source, filename=str(req_path))
         )
-        if required == "contracts.py" and "def supports_target(" in source:
-            issues.append(
-                "contracts.py: do not define redundant supports_target on 4-role protocols"
+        targets = (
+            _resolve_src_import_targets(req_path)
+            if req_path.is_relative_to(_SRC_ROOT)
+            else frozenset()
+        )
+        if required == "contracts.py":
+            if "def supports_target(" in source:
+                issues.append(
+                    "contracts.py: do not define redundant supports_target on 4-role protocols"
+                )
+            issues.extend(
+                f"contracts.py: {msg}"
+                for msg in _contracts_or_planning_purity_violations(
+                    source,
+                    role="contracts",
+                    feature_rel=feat_rel,
+                    import_targets=targets,
+                    filename=str(req_path),
+                )
             )
-        if required in ("ops.py", "validation.py"):
-            targets = (
-                _resolve_src_import_targets(req_path)
-                if req_path.is_relative_to(_SRC_ROOT)
-                else frozenset()
-            )
+        elif required in ("ops.py", "validation.py"):
             issues.extend(
                 f"{required}: {msg}"
-                for msg in _four_role_ops_validation_purity_violations(
+                for msg in _ops_validation_purity_violations(
                     source,
                     role=required.removesuffix(".py"),
+                    feature_rel=feat_rel,
                     import_targets=targets,
                     filename=str(req_path),
                 )
@@ -3951,6 +4826,31 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
             for msg in _public_all_exports_violations(
                 _read_text(shared_tuning_path),
                 filename=str(shared_tuning_path),
+            )
+        )
+    shared_planning_path = feature_dir / "_planning.py"
+    if shared_planning_path.is_file():
+        planning_source = _read_text(shared_planning_path)
+        issues.extend(
+            f"_planning.py: {msg}"
+            for msg in _public_all_exports_violations(
+                planning_source,
+                filename=str(shared_planning_path),
+            )
+        )
+        planning_targets = (
+            _resolve_src_import_targets(shared_planning_path)
+            if shared_planning_path.is_relative_to(_SRC_ROOT)
+            else frozenset()
+        )
+        issues.extend(
+            f"_planning.py: {msg}"
+            for msg in _contracts_or_planning_purity_violations(
+                planning_source,
+                role="planning",
+                feature_rel=feat_rel,
+                import_targets=planning_targets,
+                filename=str(shared_planning_path),
             )
         )
     shared_launch_path = feature_dir / "_launch.py"
@@ -3970,7 +4870,8 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
                 filename=str(shared_launch_path),
             )
         )
-    issues.extend(_four_role_root_entry_violations(feature_dir))
+    extra_priv = _FOUR_ROLE_EXTRA_PRIVATE_FILES.get(feat_rel, frozenset())
+    issues.extend(_four_role_root_entry_violations(feature_dir, extra_private_files=extra_priv))
     issues.extend(_four_role_jit_containment_violations(feature_dir))
     shared_kernels_entry = (
         feature_dir / "kernels.py"
@@ -3999,74 +4900,203 @@ def _four_role_feature_layout_violations(feature_dir: Path) -> list[str]:
     shared_jit_kernels = _shared_feature_jit_kernel_names(feature_dir)
     for vendor in ("_amd", "_nvidia"):
         vdir = feature_dir / vendor
-        if vdir.exists():
-            issues.extend(_vendor_seam_violations(vdir, vendor, shared_jit_kernels))
-            backend_path = vdir / "backend.py"
-            if backend_path.is_file() and "def supports_target(" in _read_text(backend_path):
-                issues.append(
-                    f"{vendor}/backend.py: do not define redundant supports_target; "
-                    "use tuning.resolve_arch_tuning"
-                )
+        if not vdir.is_dir():
+            issues.append(f"missing required {vendor}/ directory")
+            continue
+        issues.extend(_vendor_seam_violations(vdir, vendor, shared_jit_kernels))
+        backend_path = vdir / "backend.py"
+        if backend_path.is_file() and "def supports_target(" in _read_text(backend_path):
+            issues.append(
+                f"{vendor}/backend.py: do not define redundant supports_target; "
+                "use tuning.resolve_arch_tuning"
+            )
     return issues
 
 
-def test_four_role_feature_layout() -> None:
-    """Enforce canonical ops/validation/contracts/dispatch layout and retired legacy files."""
-    features = _discover_four_role_features()
-    assert features, "Expected at least one migrated 4-role feature under src/piper_kernels/"
+def _four_role_dir_layout_issues(directory: Path, feat_rel: str, feat_path: Path) -> list[str]:
+    """Validate one directory owned by a closed-world 4-role feature."""
+    parts = directory.relative_to(feat_path).parts
+    if not parts:
+        extra_priv = _FOUR_ROLE_EXTRA_PRIVATE_FILES.get(feat_rel, frozenset())
+        return _four_role_root_entry_violations(directory, extra_private_files=extra_priv)
+    if len(parts) == 1 and parts[0] in ("_amd", "_nvidia"):
+        return _vendor_entry_violations(directory, parts[0])
+    is_leaf_pkg = (len(parts) == 1 and parts[0] == "kernels") or (
+        len(parts) == 2
+        and parts[0] in ("_amd", "_nvidia")
+        and parts[1] in ("kernels", "launch", "tuning")
+    )
+    if not is_leaf_pkg:
+        return ["unexpected nested directory inside 4-role feature"]
+    issues: list[str] = []
+    child_dirs = [
+        c.name
+        for c in sorted(directory.iterdir())
+        if c.is_dir() and c.name != "__pycache__" and _has_non_pycache_files(c)
+    ]
+    if child_dirs:
+        issues.append(f"unexpected nested subdirectories {child_dirs}")
+    if not (directory / "__init__.py").is_file():
+        issues.append("missing __init__.py")
+    bad_files = [
+        c.name for c in sorted(directory.iterdir()) if c.is_file() and not c.name.endswith(".py")
+    ]
+    if bad_files:
+        issues.append(f"unexpected non-Python files {bad_files}")
+    return issues
 
+
+def test_closed_world_src_package_archetypes() -> None:
+    """Enforce closed-world archetype coverage for 100% of directories and files in src/."""
+    discovered = {p.as_posix() for p in _discover_four_role_features()}
+    _assert_exact_allowlist(
+        discovered,
+        _FOUR_ROLE_FEATURES,
+        label="_FOUR_ROLE_FEATURES",
+        guidance="register every tuned 4-role feature in _FOUR_ROLE_FEATURES",
+    )
+
+    four_role_paths = {rel: _SRC_ROOT / rel for rel in _FOUR_ROLE_FEATURES}
+    all_dirs = [
+        _SRC_ROOT,
+        *(p for p in sorted(_SRC_ROOT.rglob("*")) if p.is_dir() and "__pycache__" not in p.parts),
+    ]
     offenders: dict[str, list[str]] = {}
-    for feature_rel in sorted(features):
-        issues = _four_role_feature_layout_violations(_SRC_ROOT / feature_rel)
+    seen_non_feature: set[str] = set()
+    for directory in all_dirs:
+        if not _has_non_pycache_files(directory):
+            continue
+        rel = "." if directory == _SRC_ROOT else directory.relative_to(_SRC_ROOT).as_posix()
+        owner_four_role = next(
+            (
+                (feat_rel, feat_path)
+                for feat_rel, feat_path in four_role_paths.items()
+                if directory == feat_path or directory.is_relative_to(feat_path)
+            ),
+            None,
+        )
+        if owner_four_role is not None:
+            issues = _four_role_dir_layout_issues(directory, *owner_four_role)
+        elif rel in _THREE_ROLE_FEATURES:
+            allowed_subdirs, extra_priv = _THREE_ROLE_FEATURES[rel]
+            issues = _archetype_entry_violations(
+                directory,
+                allowed_subdirs=allowed_subdirs,
+                allowed_files=(
+                    _THREE_ROLE_REQUIRED_FILES | _THREE_ROLE_OPTIONAL_PUBLIC_FILES | extra_priv
+                ),
+                required_files=_THREE_ROLE_REQUIRED_FILES,
+                exact_subdirs=True,
+                label="3-role feature",
+            )
+        elif rel in _NON_FEATURE_PACKAGE_LAYOUTS:
+            seen_non_feature.add(rel)
+            archetype, exp_subdirs, exp_files = _NON_FEATURE_PACKAGE_LAYOUTS[rel]
+            issues = _archetype_entry_violations(
+                directory,
+                allowed_subdirs=exp_subdirs,
+                allowed_files=exp_files,
+                exact_subdirs=True,
+                exact_files=True,
+                label=archetype,
+            )
+        else:
+            issues = [
+                "unclassified directory under src/piper_kernels/ "
+                "(assign a closed-world package archetype in tests/test_architecture.py)"
+            ]
         if issues:
-            offenders[feature_rel.as_posix()] = issues
+            offenders[rel] = issues
+
+    stale_layouts = sorted(set(_NON_FEATURE_PACKAGE_LAYOUTS) - seen_non_feature)
+    if stale_layouts:
+        offenders["<registry>"] = [
+            f"stale entries in _NON_FEATURE_PACKAGE_LAYOUTS: {stale_layouts}"
+        ]
 
     assert not offenders, (
-        "Migrated 4-role features must standardize on ops.py + validation.py + contracts.py + "
-        "dispatch.py with explicit public __all__, Triton/@jit/device_context-free ops.py & "
-        "validation.py, exact vendor backend.__all__ (BACKEND/<Vendor>*Backend/make_backend), "
-        "make_backend-only top-level backend functions, kernel-only/collision-free vendor "
-        "kernels/__init__.__all__, and no legacy _ops/_validation/_functional/_backend/driver/"
-        f"policy files (see docs/dev/accelerators.md): {offenders}"
+        "Every directory and file under src/piper_kernels/ must belong to an explicit "
+        f"closed-world package archetype: {offenders}"
     )
 
 
-def test_four_role_features_have_zero_legacy_escapes() -> None:
-    """Zero-allowlist: 4-role features have 0 shared arch predicates, inline/TYPE_CHECKING hacks."""
-    features = _discover_four_role_features()
-    assert features, "Expected at least one migrated 4-role feature under src/piper_kernels/"
-
+def test_four_role_feature_layout() -> None:
+    """Enforce canonical 4-role layout, purity, and explicit public __all__ seams."""
     offenders: dict[str, list[str]] = {}
-    for feature_rel in sorted(features):
-        feature_dir = _SRC_ROOT / feature_rel
-        for path in _iter_python_files(feature_dir):
-            rel = path.relative_to(_SRC_ROOT)
-            source = _read_text(path)
-            issues: list[str] = []
-            if not any(part in ("_nvidia", "_amd") for part in path.relative_to(feature_dir).parts):
-                issues.extend(
-                    f"L{ln}: shared arch predicate .{attr}"
-                    for ln, attr in _shared_arch_predicate_hits(source, str(path))
-                )
-            issues.extend(
-                f"L{ln}: non-dispatch inline import {mod!r}"
-                for ln, mod in _inline_import_hits(
-                    source,
-                    str(path),
-                    allow_dispatch_vendor_backend=(path.name == "dispatch.py"),
-                )
-            )
-            issues.extend(
-                f"L{ln}: internal TYPE_CHECKING import {mod!r}"
-                for ln, mod in _internal_type_checking_imports(source, str(path))
-            )
-            if issues:
-                offenders[rel.as_posix()] = issues
+    for feature_rel in sorted(_FOUR_ROLE_FEATURES):
+        issues = _four_role_feature_layout_violations(
+            _SRC_ROOT / feature_rel, feature_rel=feature_rel
+        )
+        if issues:
+            offenders[feature_rel] = issues
 
     assert not offenders, (
-        "Migrated 4-role features must have zero shared arch predicates outside _nvidia/_amd, "
-        "zero non-dispatch inline imports, and zero internal TYPE_CHECKING imports "
-        f"(see docs/dev/accelerators.md): {offenders}"
+        "All 4-role features must standardize on ops.py + validation.py + contracts.py + "
+        "dispatch.py with explicit public __all__, pure contracts/_planning/ops/validation, "
+        "exact vendor backend.__all__ (BACKEND/<Vendor>*Backend/make_backend), "
+        "make_backend-only top-level backend functions, kernel-only/collision-free "
+        f"kernels/__init__.__all__, and positive file allowlists: {offenders}"
+    )
+
+
+def test_three_role_feature_layout_and_purity() -> None:
+    """Enforce canonical 3-role layout, __all__, @jit containment, and role purity."""
+    four_role_dirs = tuple(_SRC_ROOT / rel for rel in _FOUR_ROLE_FEATURES)
+    offenders: dict[str, list[str]] = {}
+    for feature_rel in sorted(_THREE_ROLE_FEATURES):
+        feature_dir = _SRC_ROOT / feature_rel
+        issues: list[str] = []
+        for required in ("ops.py", "validation.py", "dispatch.py"):
+            req_path = feature_dir / required
+            if not req_path.is_file():
+                issues.append(f"missing {required}")
+                continue
+            source = _read_text(req_path)
+            issues.extend(
+                f"{required}: {msg}"
+                for msg in _public_all_exports_violations(source, filename=str(req_path))
+            )
+            if required in ("ops.py", "validation.py"):
+                issues.extend(
+                    f"{required}: {msg}"
+                    for msg in _ops_validation_purity_violations(
+                        source,
+                        role=required.removesuffix(".py"),
+                        feature_rel=feature_rel,
+                        import_targets=_resolve_src_import_targets(req_path),
+                        filename=str(req_path),
+                    )
+                )
+        kernels_path = feature_dir / "kernels.py"
+        if kernels_path.is_file():
+            ksource = _read_text(kernels_path)
+            issues.extend(
+                f"kernels.py: {msg}"
+                for msg in _public_all_exports_violations(ksource, filename=str(kernels_path))
+            )
+            issues.extend(
+                f"kernels.py: {msg}"
+                for msg in _vendor_kernels_export_violations(
+                    ksource, set(), filename=str(kernels_path)
+                )
+            )
+        for path in _iter_python_files(feature_dir):
+            if any(path.is_relative_to(fr) for fr in four_role_dirs):
+                continue
+            rel_f = path.relative_to(feature_dir)
+            if len(rel_f.parts) >= 2 and rel_f.parts[0] == "convrot":
+                continue
+            if rel_f == Path("kernels.py"):
+                continue
+            if _has_jit_decorator(_parse_file_ast(path)):
+                issues.append(f"{rel_f.as_posix()}: contains @jit/@autotune outside kernels.py")
+        if issues:
+            offenders[feature_rel] = issues
+
+    assert not offenders, (
+        "All 3-role features must standardize on ops.py + validation.py + dispatch.py with "
+        "explicit public __all__, positive ops/validation purity, and @jit containment in "
+        f"kernels.py: {offenders}"
     )
 
 
@@ -4103,6 +5133,7 @@ def _inline_import_hits(
     filename: str = "<string>",
     *,
     allow_dispatch_vendor_backend: bool = False,
+    allow_lazy_compile_hooks: bool = False,
 ) -> list[tuple[int, str]]:
     """Return sorted ``(lineno, module)`` imports nested inside function/method bodies."""
     tree = _parse_source_ast(source, filename)
@@ -4122,6 +5153,13 @@ def _inline_import_hits(
                 and node.module in ("_nvidia.backend", "_amd.backend")
             ):
                 return
+            if (
+                allow_lazy_compile_hooks
+                and node.level == 0
+                and node.module is not None
+                and node.module.startswith(("torch._dynamo.", "torch._functorch."))
+            ):
+                return
             hits.append((node.lineno, ("." * node.level) + (node.module or "")))
             return
         for child in ast.iter_child_nodes(node):
@@ -4131,19 +5169,17 @@ def _inline_import_hits(
     return sorted(hits)
 
 
-def test_no_new_internal_type_checking_imports() -> None:
-    """Ratchet internal TYPE_CHECKING in src/ and ban TYPE_CHECKING in scripts/ and benchmarks/."""
-    offenders: dict[str, int] = {}
+def test_no_internal_type_checking_imports() -> None:
+    """Ban internal TYPE_CHECKING in src/ and all TYPE_CHECKING in scripts/ and benchmarks/."""
+    offenders: dict[str, list[tuple[int, str]]] = {}
     for path in _iter_python_files(_SRC_ROOT):
         hits = _internal_type_checking_imports(_read_text(path), str(path))
         if hits:
-            offenders[path.relative_to(_REPO_ROOT).as_posix()] = len(hits)
+            offenders[path.relative_to(_REPO_ROOT).as_posix()] = hits
 
-    _assert_per_file_ratchet(
-        offenders,
-        _INTERNAL_TYPE_CHECKING_IMPORT_MAX,
-        label="_INTERNAL_TYPE_CHECKING_IMPORT_MAX",
-        guidance="fix module layering instead of hiding cycles behind TYPE_CHECKING",
+    assert not offenders, (
+        "Internal TYPE_CHECKING imports are disallowed in src/piper_kernels/ "
+        f"(fix module layering instead of hiding cycles behind TYPE_CHECKING): {offenders}"
     )
 
     tool_tc: list[str] = []
@@ -4161,26 +5197,23 @@ def test_no_new_internal_type_checking_imports() -> None:
     )
 
 
-def test_no_new_inline_imports() -> None:
-    """Ratchet inline imports in src/ (exempting sanctioned dispatch.py vendor backend doors)."""
-    offenders: dict[str, int] = {}
+def test_no_inline_imports() -> None:
+    """Ban inline imports in src/ (exempting dispatch vendor doors and lazy torch compile hooks)."""
+    offenders: dict[str, list[tuple[int, str]]] = {}
     for path in _iter_python_files(_SRC_ROOT):
         hits = _inline_import_hits(
             _read_text(path),
             str(path),
             allow_dispatch_vendor_backend=(path.name == "dispatch.py"),
+            allow_lazy_compile_hooks=True,
         )
         if hits:
-            offenders[path.relative_to(_REPO_ROOT).as_posix()] = len(hits)
+            offenders[path.relative_to(_REPO_ROOT).as_posix()] = hits
 
-    _assert_per_file_ratchet(
-        offenders,
-        _SRC_INLINE_IMPORT_MAX,
-        label="_SRC_INLINE_IMPORT_MAX",
-        guidance=(
-            "keep imports top-level (only dispatch.py lazy ._nvidia.backend / ._amd.backend "
-            "doors are exempt)"
-        ),
+    assert not offenders, (
+        "Inline imports are disallowed in src/piper_kernels/ (only dispatch.py lazy "
+        "._nvidia.backend / ._amd.backend doors and lazy torch._dynamo.*/torch._functorch.* "
+        f"compile hooks are allowed): {offenders}"
     )
 
 

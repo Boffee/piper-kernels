@@ -25,7 +25,6 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot import triton as convrot_backend
 
-from ._tuning import Int8PrefillConfig
 from .contracts import (
     ACTIVATE_BLOCK_SIZE,
     BATCH_BLOCK_M,
@@ -38,6 +37,7 @@ from .contracts import (
     ChunkRoutingOperands,
     Int8ActivatePlan,
     Int8GemvTilePlan,
+    Int8PrefillPlan,
     PrefillBucketOperands,
     UnquantizedPrefillPlan,
     max_bucket_tiles,
@@ -167,7 +167,7 @@ def compile_gluon(
     return compile_fn(src, target, {"num_warps": num_warps, **(options or {})})
 
 
-def int8_prefill_compiler_options(schedule: Int8PrefillConfig) -> dict[str, object]:
+def int8_prefill_compiler_options(schedule: Int8PrefillPlan) -> dict[str, object]:
     """Return backend compiler attributes for ``int8_moe_grouped_gemm_kernel``."""
     fence_attrs = amd_compiler_workarounds.lds_only_fence_options(schedule.lds_only_fences).get(
         "llvm_fn_attrs", ()
@@ -302,7 +302,7 @@ def unquantized_grouped_gemm_opts(
 
 
 def int8_grouped_gemm_opts(
-    sched: Int8PrefillConfig,
+    sched: Int8PrefillPlan,
     aligned_nk: bool,
     seed: int,
     slot_window: bool,
@@ -613,7 +613,7 @@ def launch_int8_grouped_gemm(  # noqa: PLR0913 - launches grouped INT8 MoE GEMM
     *,
     out_features: int,
     in_features: int,
-    schedule: Int8PrefillConfig,
+    schedule: Int8PrefillPlan,
     compiler_options: Mapping[str, object],
     aligned_nk: bool,
     accumulator_seed: int,

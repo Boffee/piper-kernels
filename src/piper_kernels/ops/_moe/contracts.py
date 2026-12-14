@@ -11,13 +11,6 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear._splitk import select_split_k
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
-from ._tuning import (
-    EpilogueConfig,
-    Int8PrefillConfig,
-    Int8PrefillTuning,
-    match_int8_prefill_config,
-)
-
 if TYPE_CHECKING:
     import torch
     import triton
@@ -267,14 +260,25 @@ def resolve_int8_vec_u32(in_features: int, weight_ptr: int = 0, weight_slot_stri
     return 1
 
 
-def default_int8_prefill_config(
-    *, chunk_rows: int, top_k: int, num_slots: int, active_slots_hint: int
-) -> Int8PrefillConfig:
-    """Return the portable baseline ConvRot INT8 MoE grouped prefill config."""
-    bm = select_prefill_block_m(
-        chunk_rows, top_k, num_slots, active_slots_hint, sparse_m=16, dense_m=64
-    )
-    return Int8PrefillConfig(16, 64, 64, 4, 1) if bm == 16 else Int8PrefillConfig(64, 128, 64, 8, 1)
+@dataclass(frozen=True, slots=True)
+class Int8PrefillPlan:
+    """Resolved ConvRot INT8 MoE grouped prefill GEMM schedule."""
+
+    block_m: int
+    block_n: int
+    block_k: int
+    num_warps: int
+    num_stages: int
+    lds_only_fences: bool = False
+    use_iterative_ilp: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class EpiloguePlan:
+    """Resolved MoE prefill epilogue warp counts."""
+
+    weighted_reduce_prefill_warps: int
+    activate_prefill_narrow_warps: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -868,24 +872,6 @@ class _GluonLaunchSpec(Protocol):
     def block_n(self) -> int: ...
 
 
-def resolve_int8_prefill_plan(
-    inp: Int8PrefillInputs, tuning: Int8PrefillTuning | None
-) -> Int8PrefillConfig:
-    """Resolve ConvRot INT8 MoE grouped prefill tiling from ``tuning`` or portable fallback."""
-    if tuning is None:
-        return default_int8_prefill_config(
-            chunk_rows=inp.chunk_rows,
-            top_k=inp.top_k,
-            num_slots=inp.num_slots,
-            active_slots_hint=inp.active_slots_hint,
-        )
-    avg_m = cdiv(
-        inp.chunk_rows * inp.top_k,
-        max(1, effective_active_slots(inp.num_slots, inp.active_slots_hint)),
-    )
-    return match_int8_prefill_config(tuning, avg_m=avg_m)
-
-
 def resolve_quantized_moe_regime(
     inp: Int8MoEPlanInputs | TrellisMoEPlanInputs,
 ) -> tuple[Literal["m1", "batched", "prefill"], int, int, int]:
@@ -982,7 +968,7 @@ class MoEBackend(Protocol):
 
     def lds_only_fences(self, target: AcceleratorTarget) -> bool: ...
 
-    def epilogue_config(self, target: AcceleratorTarget) -> EpilogueConfig: ...
+    def epilogue_config(self, target: AcceleratorTarget) -> EpiloguePlan: ...
 
     def trellis_scratch_bytes(self, target: AcceleratorTarget) -> int: ...
 
@@ -992,7 +978,7 @@ class MoEBackend(Protocol):
 
     def trellis_qdata_alignment(self, block_size: int) -> tuple[int, int, bool]: ...
 
-    def plan_int8_prefill(self, inp: Int8PrefillInputs) -> Int8PrefillConfig: ...
+    def plan_int8_prefill(self, inp: Int8PrefillInputs) -> Int8PrefillPlan: ...
 
     def plan_int8_moe(self, inp: Int8MoEPlanInputs) -> Int8MoEPlan: ...
 
@@ -1032,12 +1018,14 @@ __all__ = [
     "WEIGHTED_REDUCE_BLOCK_N",
     "ChunkRoutingOperands",
     "CompileCallback",
+    "EpiloguePlan",
     "Int8ActivatePlan",
     "Int8GemvPlan",
     "Int8GemvTilePlan",
     "Int8MoEPlan",
     "Int8MoEPlanInputs",
     "Int8PrefillInputs",
+    "Int8PrefillPlan",
     "MoEBackend",
     "MoECompileCandidate",
     "MoECompileInputs",
@@ -1063,7 +1051,6 @@ __all__ = [
     "TrellisUpSwigluOperands",
     "UnquantizedPrefillPlan",
     "cdiv",
-    "default_int8_prefill_config",
     "effective_active_slots",
     "expected_bucket_tiles",
     "max_bucket_tiles",
@@ -1072,7 +1059,6 @@ __all__ = [
     "plan_paired_trellis_gluon_prefill",
     "plan_paired_trellis_gluon_specs",
     "prefill_bytes_per_pair",
-    "resolve_int8_prefill_plan",
     "resolve_int8_vec_u32",
     "resolve_quantized_moe_regime",
     "select_bucket_num_warps",
