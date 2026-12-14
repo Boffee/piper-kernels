@@ -9,7 +9,10 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import round_to_int8
-from piper_kernels.attention._kernels.piper.triton import pack_amd_wmma_token
+from piper_kernels.attention._kernels.piper.triton import (
+    pack_amd_wmma_token,
+    piper_int8_scale,
+)
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     triton as qk_quantization,
 )
@@ -17,8 +20,6 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
 from .layout import ValueFormat
 
 _P_UINT8_RANGE = tl.constexpr(255.0)
-_V_INT8_RANGE = tl.constexpr(127.0)
-_SCALE_EPSILON = tl.constexpr(1e-7)
 # Keep per-tile mean restoration finite when a constant tile has tiny residual scale.
 _VALUE_MEAN_SCALE_FLOOR = tl.constexpr(2.0**-80)
 _AMD_VALUE_FORMAT = tl.constexpr(int(ValueFormat.AMD_WMMA))
@@ -79,7 +80,7 @@ def quantize_value_tile(
     maximum = tl.max(tl.max(tl.abs(centered), axis=3), axis=2)
     mean_magnitude = tl.max(tl.abs(mean_bf16.to(tl.float32)), axis=2)
     value_scale = tl.maximum(
-        maximum / _V_INT8_RANGE + _SCALE_EPSILON,
+        piper_int8_scale(maximum),
         mean_magnitude * _VALUE_MEAN_SCALE_FLOOR,
     )
     quantized = round_to_int8(

@@ -11,7 +11,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.primitives import gluon_gdc_wait
+from piper_kernels._triton.primitives import gdc_wait
 
 from .isa import (
     gluon_load_bs_pair_u32,
@@ -119,7 +119,7 @@ def _loop_whole_short(
         we1, wo1 = _load_whole_bs(bs_u32_ptr, wi + wpb, is_256, split_bs_pair)
     else:
         s1, we1, wo1 = s0, we0, wo0
-    gluon_gdc_wait(pdl_wait)
+    gdc_wait(pdl_wait)
     accs = _step_whole(
         accs, we0, wo0, s0, wi, b_start,
         bs_u32_ptr, b_scale_ptr, x_u32_ptr,
@@ -179,7 +179,7 @@ def _loop_whole(
     wi = gl.where(n_blks >= 2, wi + wpb, wi)
     s1 = gl.load(b_scale_ptr + row_bscale_base + gl.minimum(b_start + 1, b_end - 1))
     we1, wo1 = _load_whole_bs(bs_u32_ptr, wi, is_256, split_bs_pair)
-    gluon_gdc_wait(pdl_wait)
+    gdc_wait(pdl_wait)
 
     for blk in range(b_start, b_end - 3, 2):
         wi = wi + wpb
@@ -280,7 +280,7 @@ def _loop_bs64(
             other=0,
         )
         w0 = gluon_load_bs_word(bs_u32_ptr, wi0, m0[None, :], True)
-        gluon_gdc_wait(pdl_wait)
+        gdc_wait(pdl_wait)
         accs = _step_bs64(
             accs, w0, s0, wi0, b_start, b_end, m0,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base, half, is_hi,
@@ -298,7 +298,7 @@ def _loop_bs64(
             other=0,
         )
         w1 = gluon_load_bs_word(bs_u32_ptr, wi, m1[None, :], True)
-        gluon_gdc_wait(pdl_wait)
+        gdc_wait(pdl_wait)
 
         for p in range(0, n_pairs - 3, 2):
             blk0 = b_start + 2 * p

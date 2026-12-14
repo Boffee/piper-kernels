@@ -13,11 +13,11 @@ import triton.language as tl
 from piper_kernels._triton.primitives import round_to_int8
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels._grid import select_block_grid
+from piper_kernels.attention._kernels.piper.triton import piper_int8_scale
 
 from ._rotation import SIGNED_HADAMARD_MASK
 
 _LOG2_E = tl.constexpr(1.4426950408889634)
-_SCALE_EPSILON = tl.constexpr(1e-7)
 _QUERY_BLOCK = 32
 _KEY_BLOCK = 64
 _SIGNED_HADAMARD_WORD_0 = tl.constexpr(SIGNED_HADAMARD_MASK[0])
@@ -119,7 +119,7 @@ def quantize_query_tile(
         ),
     )
     maximum = tl.max(tl.max(tl.abs(grouped), axis=3), axis=2)
-    raw_scale = maximum / 127.0 + _SCALE_EPSILON  # pyright: ignore[reportOperatorIssue]
+    raw_scale = piper_int8_scale(maximum)
     quantized = round_to_int8(
         grouped / tl.where(group_valid, raw_scale, 1.0)[:, :, None, None],
         symmetric=tl.constexpr(True),
@@ -156,7 +156,7 @@ def quantize_query_per_thread_tile(
     )
     grouped = tl.reshape(smoothed, (heads_per_program, block_m // 32, 4, 8, head_dim))
     maximum = tl.max(tl.max(tl.abs(grouped), axis=4), axis=2)
-    raw_scale = maximum / 127.0 + _SCALE_EPSILON  # pyright: ignore[reportOperatorIssue]
+    raw_scale = piper_int8_scale(maximum)
     quantized = round_to_int8(
         grouped / raw_scale[:, :, None, :, None], symmetric=tl.constexpr(True)
     )
@@ -172,11 +172,11 @@ def quantize_query_per_thread_tile(
 def _encode_residual_int8_tile(values):
     """Encode an FP32 [heads, tiles, D] tile as two residual INT8 terms + scales."""
     max_0 = tl.max(tl.abs(values), axis=2)
-    scale_0 = max_0 / 127.0 + _SCALE_EPSILON  # pyright: ignore[reportOperatorIssue]
+    scale_0 = piper_int8_scale(max_0)
     quantized_0 = round_to_int8(values / scale_0[:, :, None], symmetric=tl.constexpr(True))
     residual = values - quantized_0.to(tl.float32) * scale_0[:, :, None]
     max_1 = tl.max(tl.abs(residual), axis=2)
-    scale_1 = max_1 / 127.0 + _SCALE_EPSILON  # pyright: ignore[reportOperatorIssue]
+    scale_1 = piper_int8_scale(max_1)
     quantized_1 = round_to_int8(residual / scale_1[:, :, None], symmetric=tl.constexpr(True))
     return quantized_0, quantized_1, scale_0, scale_1
 
@@ -253,7 +253,7 @@ def quantize_tile_centered_key_tile(
     rotated_center = tl.where(has_valid, rotated_midpoint, 0.0)
     centered = tl.where(valid_mask, grouped - rotated_center[:, :, None, :], 0.0)
     maximum = tl.max(tl.max(tl.abs(centered), axis=3), axis=2)
-    key_scale = maximum / 127.0 + _SCALE_EPSILON  # pyright: ignore[reportOperatorIssue]
+    key_scale = piper_int8_scale(maximum)
     quantized = round_to_int8(centered / key_scale[:, :, None, None], symmetric=tl.constexpr(True))
     center_0, center_1, center_scale_0, center_scale_1 = _encode_residual_int8_tile(rotated_center)
     return (
@@ -306,7 +306,7 @@ def sage_quantize_query_per_thread_kernel(
     ).to(tl.float32)
     values = rotate_signed_hadamard_heads(values, head_dim)
     maximum = tl.max(tl.max(tl.abs(values), axis=1), axis=0)
-    scale = maximum / 127.0 + _SCALE_EPSILON  # pyright: ignore[reportOperatorIssue]
+    scale = piper_int8_scale(maximum)
     quantized = round_to_int8(values / scale, symmetric=tl.constexpr(True))
     stored_scale = scale * (softmax_scale * _LOG2_E)
     tl.store(

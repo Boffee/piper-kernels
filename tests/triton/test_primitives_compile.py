@@ -14,7 +14,12 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.primitives import arrive_last_cta, gluon_round_to_int8, round_to_int8
+from piper_kernels._triton.primitives import (
+    arrive_last_cta,
+    gdc_launch_dependents,
+    gdc_wait,
+    round_to_int8,
+)
 
 _HIP = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 
@@ -87,7 +92,7 @@ def _round_to_int8_probe_kernel(in_ptr, out_ptr, symmetric: tl.constexpr):
 def _gluon_round_to_int8_probe_kernel(in_ptr, out_ptr, symmetric: gl.constexpr):
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
     offs = gl.arange(0, 128, layout)
-    gl.store(out_ptr + offs, gluon_round_to_int8(gl.load(in_ptr + offs), symmetric=symmetric))
+    gl.store(out_ptr + offs, round_to_int8(gl.load(in_ptr + offs), symmetric=symmetric))
 
 
 @pytest.mark.parametrize("arch", [89, 120])
@@ -144,3 +149,29 @@ def test_round_to_int8_amd_amdgcn_uses_hardware_rne(
     assert "v_med3_num_f32" in amdgcn
     assert "v_cndmask" not in amdgcn
     assert "v_cvt_i32_f32" not in amdgcn
+
+
+@gluon.jit
+def _gluon_gdc_probe_kernel(ptr, enabled: gl.constexpr):
+    gdc_wait(enabled)
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
+    offs = gl.arange(0, 128, layout)
+    gl.store(ptr + offs, gl.load(ptr + offs) + 1.0)
+    gdc_launch_dependents(enabled)
+
+
+def test_gluon_gdc_primitives_nvidia_ptx_lowering() -> None:
+    enabled_ptx = triton.compile(
+        GluonASTSource(_gluon_gdc_probe_kernel, {"ptr": "*fp32"}, constexprs={"enabled": True}),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
+    ).asm["ptx"]
+    assert "griddepcontrol.wait" in enabled_ptx
+    assert "griddepcontrol.launch_dependents" in enabled_ptx
+
+    disabled_ptx = triton.compile(
+        GluonASTSource(_gluon_gdc_probe_kernel, {"ptr": "*fp32"}, constexprs={"enabled": False}),
+        target=GPUTarget("cuda", 89, 32),
+        options={"num_warps": 4},
+    ).asm["ptx"]
+    assert "griddepcontrol" not in disabled_ptx

@@ -28,27 +28,19 @@ def shfl_bfly4_f32(v0, v1, v2, v3, xor_mask: tl.constexpr):
 
 
 @triton.jit
-def pack4_i8_u32_nvidia(v0, v1, v2, v3, inv_scale):
-    """Scale, saturate to ``[-128, 127]``, round-to-nearest-even, and pack 4 INT8s into u32."""
+def pack4_low_bytes_u32_nvidia(u0, u1, u2, u3):
+    """Pack the low byte of each of ``(u0, u1, u2, u3)`` into one little-endian ``uint32``."""
     return tl.inline_asm_elementwise(
         """
         {
-            .reg .f32 f0, f1, f2, f3;
-            .reg .s32 i0, i1, i2, i3;
             .reg .u32 lo, hi;
-            mul.f32 f0, $1, $5; mul.f32 f1, $2, $5; mul.f32 f2, $3, $5; mul.f32 f3, $4, $5;
-            max.f32 f0, f0, -128.0; min.f32 f0, f0, 127.0;
-            max.f32 f1, f1, -128.0; min.f32 f1, f1, 127.0;
-            max.f32 f2, f2, -128.0; min.f32 f2, f2, 127.0;
-            max.f32 f3, f3, -128.0; min.f32 f3, f3, 127.0;
-            cvt.rni.s32.f32 i0, f0; cvt.rni.s32.f32 i1, f1;
-            cvt.rni.s32.f32 i2, f2; cvt.rni.s32.f32 i3, f3;
-            prmt.b32 lo, i0, i1, 0x0040; prmt.b32 hi, i2, i3, 0x0040;
+            prmt.b32 lo, $1, $2, 0x0040;
+            prmt.b32 hi, $3, $4, 0x0040;
             prmt.b32 $0, lo, hi, 0x5410;
         }
         """,
-        "=r,f,f,f,f,f",
-        [v0, v1, v2, v3, inv_scale],
+        "=r,r,r,r,r",
+        [u0, u1, u2, u3],
         dtype=tl.uint32,
         is_pure=True,
         pack=1,
@@ -68,4 +60,4 @@ def dp4a_s32_nvidia(a_u32, b_u32, acc_i32):
     )
 
 
-__all__ = ["dp4a_s32_nvidia", "pack4_i8_u32_nvidia", "shfl_bfly4_f32"]
+__all__ = ["dp4a_s32_nvidia", "pack4_low_bytes_u32_nvidia", "shfl_bfly4_f32"]

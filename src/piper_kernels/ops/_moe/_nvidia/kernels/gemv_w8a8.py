@@ -16,8 +16,8 @@ from piper_kernels._input_activations.gluon import (
     swiglu,
 )
 from piper_kernels._triton.primitives import (
-    gluon_gdc_launch_dependents,
-    gluon_gdc_wait,
+    gdc_launch_dependents,
+    gdc_wait,
 )
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
 from piper_kernels.weights.trellis._nvidia.isa import gluon_decode_row_bounds
@@ -188,7 +188,7 @@ def _run_moe_w8a8_gemv_branch(
             other=0.0,
         ).to(gl.float32)
     )
-    gluon_gdc_launch_dependents(pdl_launch_dependents)
+    gdc_launch_dependents(pdl_launch_dependents)
     for i in gl.static_range(active_m):
         if i == 0 or valids[i]:
             _store_moe_w8a8_row(
@@ -273,7 +273,7 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
 
     zero_i32 = gl.full((), 0, gl.int32)
     if batched:
-        gluon_gdc_wait(wait_before_bucket)
+        gdc_wait(wait_before_bucket)
         slot = gl.load(tile_slots_ptr + pid_tile).to(gl.int64)
         if slot < 0:
             return
@@ -551,7 +551,7 @@ def moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel(
     )
     out_col = pid_n * num_warps_cfg + gl.arange(0, num_warps_cfg, layout=out_layout)
     out_off = pid_tile.to(gl.int64) * inter_size.to(gl.int64) + out_col.to(gl.int64)
-    gluon_gdc_launch_dependents(pdl_launch_dependents)
+    gdc_launch_dependents(pdl_launch_dependents)
     gl.store(
         output_ptr + out_off,
         gl.convert_layout(act, out_layout).to(output_ptr.dtype.element_ty),

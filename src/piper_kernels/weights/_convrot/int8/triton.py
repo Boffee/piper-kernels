@@ -25,7 +25,6 @@ from piper_kernels._triton.collectives import (
 from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
     int8_scale_from_max,
-    normalize_for_int8,
     round_to_int8,
 )
 from piper_kernels._triton.runtime import cdiv as _cdiv
@@ -70,7 +69,7 @@ def _use_pdl(target: AcceleratorTarget) -> bool:
 @triton.jit
 def _quantize_int8(values, scale):
     """Apply terminal INT8 rounding after FP32 normalization."""
-    return round_to_int8(normalize_for_int8(values, scale))
+    return round_to_int8(values.to(tl.float32) / scale)
 
 
 @triton.jit

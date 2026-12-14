@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -31,12 +30,8 @@ def bperm_bfly4_f32(v0, v1, v2, v3, lane, xor_mask: tl.constexpr):
 
 
 @triton.jit
-def pack4_i8_u32_amd(v0, v1, v2, v3, inv_scale):
-    """Scale, round-nearest-even, saturate to ``[-128, 127]``, and pack 4 INT8s into u32."""
-    i0 = tl.clamp(libdevice.rint(v0 * inv_scale), -128.0, 127.0).to(tl.int32)
-    i1 = tl.clamp(libdevice.rint(v1 * inv_scale), -128.0, 127.0).to(tl.int32)
-    i2 = tl.clamp(libdevice.rint(v2 * inv_scale), -128.0, 127.0).to(tl.int32)
-    i3 = tl.clamp(libdevice.rint(v3 * inv_scale), -128.0, 127.0).to(tl.int32)
+def pack4_low_bytes_u32_amd(u0, u1, u2, u3):
+    """Pack the low byte of each of ``(u0, u1, u2, u3)`` into one little-endian ``uint32``."""
     packed, _ = tl.inline_asm_elementwise(
         asm=(
             "v_perm_b32 $0, $3, $2, 0x00000400;\n\t"
@@ -44,7 +39,7 @@ def pack4_i8_u32_amd(v0, v1, v2, v3, inv_scale):
             "v_perm_b32 $0, $1, $0, 0x05040100;"
         ),
         constraints="=&v,=&v,v,v,v,v",
-        args=[i0, i1, i2, i3],
+        args=[u0, u1, u2, u3],
         dtype=(tl.uint32, tl.uint32),
         is_pure=True,
         pack=1,
@@ -65,4 +60,4 @@ def dot4_i8_s32_amd(a_u32, b_u32, acc_i32):
     )
 
 
-__all__ = ["bperm_bfly4_f32", "dot4_i8_s32_amd", "pack4_i8_u32_amd"]
+__all__ = ["bperm_bfly4_f32", "dot4_i8_s32_amd", "pack4_low_bytes_u32_amd"]

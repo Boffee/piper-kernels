@@ -605,7 +605,10 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             "one_shot": spec.down_one_shot,
         },
     )
-    _assert_zero_spills(src_down, target, num_warps=spec.down_num_warps, num_stages=2)
+    ptx_down = _assert_zero_spills(src_down, target, num_warps=spec.down_num_warps, num_stages=2)
+    assert "0f4b400000" in ptx_down.lower()
+    assert "prmt.b32" in ptx_down
+    assert "cvt.rni" not in ptx_down
 
     src_red = ASTSource(
         fn=hc_reduce_rot_quant_kernel,
@@ -759,6 +762,9 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
     )
     assert "v_dot4_i32_i8" in asm_down
     assert "global_load_b64" in asm_down
+    assert "0x4b400000" in asm_down.lower()
+    assert "v_perm_b32" in asm_down
+    assert "v_rndne_f32" not in asm_down
 
     src_up = ASTSource(
         fn=hc_up_mix_int8_m1_amd_kernel,

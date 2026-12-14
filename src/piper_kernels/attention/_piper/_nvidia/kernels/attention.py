@@ -30,7 +30,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 
-from piper_kernels._triton.primitives import gluon_round_to_int8
+from piper_kernels._triton.primitives import round_to_int8
 from piper_kernels.attention._kernels.piper._nvidia.fragments import (
     packed_float32_to_uint8,
     rescale_packed,
@@ -43,6 +43,7 @@ from piper_kernels.attention._kernels.piper.gluon import (
     fold_attention_sink_log2,
     max_propagate_nan,
 )
+from piper_kernels.attention._kernels.piper.triton import piper_int8_scale
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     SIGNED_HADAMARD_MASK,
 )
@@ -60,7 +61,6 @@ _GL_COPY_BYTES = gl.constexpr(_COPY_BYTES)
 _GL_LN2 = gl.constexpr(math.log(2.0))
 # Sage Q quantization constants, matching the per-thread Triton Q kernel.
 _GL_LOG2_E = gl.constexpr(1.4426950408889634)
-_GL_SCALE_EPSILON = gl.constexpr(1e-7)
 _GL_HADAMARD_WORD_0 = gl.constexpr(SIGNED_HADAMARD_MASK[0])
 _GL_HADAMARD_WORD_1 = gl.constexpr(SIGNED_HADAMARD_MASK[1])
 _GL_HADAMARD_WORD_2 = gl.constexpr(SIGNED_HADAMARD_MASK[2])
@@ -123,10 +123,10 @@ def _quantize_query_rows(values, softmax_scale, head_dim: gl.constexpr, final_la
     values = _rotate_signed_hadamard(values, head_dim, final_layout)
     row_max = gl.max(gl.abs(values), axis=1)
     grouped_max = gl.reshape(row_max, [rows // 32, 4, 8])
-    scale = gl.max(grouped_max, axis=1) / 127.0 + _GL_SCALE_EPSILON  # pyright: ignore[reportOperatorIssue]
+    scale = piper_int8_scale(gl.max(grouped_max, axis=1))
     row_scale, _ = gl.broadcast(gl.expand_dims(scale, 1), grouped_max)
     row_scale = gl.convert_layout(gl.reshape(row_scale, [rows]), row_max.type.layout)
-    quantized = gluon_round_to_int8(values / row_scale[:, None], symmetric=True)
+    quantized = round_to_int8(values / row_scale[:, None], symmetric=True)
     return quantized, row_scale * (softmax_scale * _GL_LOG2_E)
 
 

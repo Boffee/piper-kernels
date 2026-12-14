@@ -28,6 +28,7 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import round_to_int8
+from piper_kernels.attention._kernels.piper.triton import piper_int8_scale
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     triton as qk_quantization,
 )
@@ -39,8 +40,6 @@ _TL_CENTER_CHUNK = tl.constexpr(CENTER_CHUNK)
 _TL_BLOCK_N = tl.constexpr(BLOCK_N)
 _TL_TILES_PER_CHUNK = tl.constexpr(TILES_PER_CHUNK)
 _P_UINT8_RANGE = tl.constexpr(255.0)
-_INT8_RANGE = tl.constexpr(127.0)
-_SCALE_EPSILON = tl.constexpr(1e-7)
 # Keep per-chunk mean restoration finite when a constant chunk has tiny residual scale.
 VALUE_MEAN_SCALE_FLOOR = tl.constexpr(2.0**-80)
 
@@ -48,7 +47,7 @@ VALUE_MEAN_SCALE_FLOOR = tl.constexpr(2.0**-80)
 @triton.jit
 def quantize_value_rows(value, scale_floor=None):
     """Return dense Piper's per-token signed INT8 values and FP32 scales."""
-    value_scale = tl.max(tl.abs(value), axis=1) / _INT8_RANGE + _SCALE_EPSILON
+    value_scale = piper_int8_scale(tl.max(tl.abs(value), axis=1))
     if scale_floor is not None:
         value_scale = tl.maximum(value_scale, scale_floor)
     return round_to_int8(value / value_scale[:, None], symmetric=tl.constexpr(True)), value_scale
@@ -110,13 +109,13 @@ def _quantize_key_k1024_body(
         rotated = qk_quantization.rotate_signed_hadamard_heads(centered, head_dim)
         if grouped_qk:
             maximum = tl.max(tl.max(tl.abs(rotated), axis=1), axis=0)
-            tile_scale = maximum / _INT8_RANGE + _SCALE_EPSILON
+            tile_scale = piper_int8_scale(maximum)
             quantized = round_to_int8(rotated / tile_scale, symmetric=tl.constexpr(True))
             tl.store(scale_base + tile, tile_scale, mask=tile < scale_groups)
         else:
             grouped = tl.reshape(rotated, (8, 4, 2, head_dim))
             thread_max = tl.max(tl.max(tl.max(tl.abs(grouped), axis=3), axis=2), axis=0)
-            thread_scale = thread_max / _INT8_RANGE + _SCALE_EPSILON
+            thread_scale = piper_int8_scale(thread_max)
             row_scales = tl.reshape(
                 tl.broadcast_to(thread_scale[None, :, None], (8, 4, 2)),
                 (_TL_BLOCK_N,),
