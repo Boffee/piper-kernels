@@ -10,6 +10,8 @@ from _accelerators import rdna4_available, sm80_plus_available
 from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounter, CompileCounterWithBackend
 
+from piper_kernels.ops import GraphWorkspace
+
 from ._helpers import (
     MOE_GPU_AVAILABLE,
     REQUIRE_CUDA_GPU,
@@ -1146,3 +1148,73 @@ def test_gpu_prefill_exceeds_65535_rows_and_pairs() -> None:
         assert_matches_reference(
             actual_tr[sample_rows_tr], ref_tr, weight_format="convrot_int8", dtype=torch.bfloat16
         )
+
+
+@REQUIRE_MOE_GPU
+def test_gpu_moe_fused_splitk_graph_workspace_replay() -> None:
+    """Verify fused MoE up-proj Split-K replays deterministically inside CUDA/HIP Graphs."""
+    torch.manual_seed(12501)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+
+    w_i8 = make_moe_weights(
+        2, 16384, 128, weight_format="convrot_int8", group_size=64, dtype=dtype, device="cuda",
+        seed=12502,
+    )  # fmt: skip
+    w_tr_m1 = make_trellis_moe_weights(
+        2, 36864, 64, group_size=64, activation_fn="gelu_tanh", dtype=dtype, device="cuda",
+        seed=12503, up_block_size=64, down_block_size=64,
+    )  # fmt: skip
+    w_tr_batched = make_trellis_moe_weights(
+        2, 36864, 64, group_size=64, activation_fn="swiglu", dtype=dtype, device="cuda",
+        seed=12504, up_block_size=64, down_block_size=64,
+    )  # fmt: skip
+
+    cases = (
+        ("int8_m1", w_i8, 1, 16384),
+        ("int8_batched", w_i8, 4, 16384),
+        ("trellis_m1", w_tr_m1, 1, 36864),
+        ("trellis_batched", w_tr_batched, 4, 36864),
+    )
+    for label, weights, rows, hidden in cases:
+        x_a = torch.randn((rows, hidden), device=device, dtype=dtype) * 0.05
+        x_b = torch.randn((rows, hidden), device=device, dtype=dtype) * 0.05
+        ids = torch.zeros((rows, 1), device=device, dtype=torch.int64)
+        wts = torch.full((rows, 1), 0.75, device=device, dtype=dtype)
+
+        ref_a, launches = record_triton_launches(
+            lambda x_a=x_a, weights=weights, ids=ids, wts=wts: call_moe(
+                x_a, weights, ids, wts, active_slots_hint=1
+            )
+        )
+        assert "moe_splitk_reduce_kernel" not in launches, label
+        ref_b = call_moe(x_b, weights, ids, wts, active_slots_hint=1)
+
+        # Pooled GraphWorkspace capture + multi-replay with alternating inputs.
+        x_buf = x_a.clone()
+        ws = GraphWorkspace(device)
+        torch.cuda.synchronize()
+        g_pooled = torch.cuda.CUDAGraph()
+        with ws, torch.cuda.graph(g_pooled):
+            out_pooled = call_moe(x_buf, weights, ids, wts, active_slots_hint=1)
+        for _ in range(2):
+            x_buf.copy_(x_a)
+            g_pooled.replay()
+            assert torch.equal(out_pooled, ref_a), f"{label} pooled replay a"
+            x_buf.copy_(x_b)
+            g_pooled.replay()
+            assert torch.equal(out_pooled, ref_b), f"{label} pooled replay b"
+
+        # Unpooled capture fallback + multi-replay.
+        x_unpooled = x_a.clone()
+        torch.cuda.synchronize()
+        g_unpooled = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_unpooled):
+            out_unpooled = call_moe(x_unpooled, weights, ids, wts, active_slots_hint=1)
+        x_unpooled.copy_(x_b)
+        g_unpooled.replay()
+        assert torch.equal(out_unpooled, ref_b), f"{label} unpooled replay b"
+        x_unpooled.copy_(x_a)
+        g_unpooled.replay()
+        assert torch.equal(out_unpooled, ref_a), f"{label} unpooled replay a"
+    torch.cuda.synchronize()

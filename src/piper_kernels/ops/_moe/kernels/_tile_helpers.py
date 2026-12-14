@@ -1,9 +1,9 @@
 """Pure Gluon JIT routing and lane-loading helpers shared across MoE kernels."""
 
 # Gluon JIT helpers use layout/constexpr patterns not modeled by static type checkers.
-# pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
-# pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
-# pyright: reportReturnType=false
+# pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
+# pyright: reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false
+# pyright: reportOperatorIssue=false, reportReturnType=false
 
 from __future__ import annotations
 
@@ -90,3 +90,49 @@ def _load_tile_lane_i32(
     safe_p = gl.where(v, p, 0)
     m = gl.where(v, safe_p if per_expert_input else (safe_p // top_k), m0)
     return safe_p, v, m
+
+
+@gluon.jit
+def _gluon_reduce_splitk_rows(
+    partial_ptr,
+    x_scale_ptr,
+    w_scale,
+    output_ptr,
+    n_idx,
+    n_mask,
+    zero_acc,
+    out64,
+    split_stride,
+    split_k,
+    pairs,
+    m_ids,
+    valids,
+    active_m: gl.constexpr,
+):
+    """Sum ``split_k`` INT32 partials for ``active_m`` active rows and store scaled outputs."""
+    row_offs = ()
+    sums = ()
+    for i in gl.static_range(active_m):
+        row_offs += (pairs[i].to(gl.int64) * out64 + n_idx,)
+        sums += (zero_acc,)
+    p_base = partial_ptr
+    for _s in range(split_k):
+        next_sums = ()
+        for i in gl.static_range(active_m):
+            s_i = sums[i]
+            if i == 0 or valids[i]:
+                s_i = s_i + gl.load(
+                    p_base + row_offs[i], mask=n_mask, other=0, cache_modifier=".cg"
+                )
+            next_sums += (s_i,)
+        sums = next_sums
+        p_base += split_stride
+    for i in gl.static_range(active_m):
+        if i == 0 or valids[i]:
+            xs = gl.load(x_scale_ptr + m_ids[i].to(gl.int64)).to(gl.float32)
+            val = (sums[i].to(gl.float32) * xs) * w_scale
+            gl.store(
+                output_ptr + row_offs[i],
+                val.to(output_ptr.dtype.element_ty),
+                mask=n_mask,
+            )

@@ -129,6 +129,7 @@ def _compile_nvidia_and_assert_clean(
     spills_by_hash, compiler = capture_cuda_spill_stores()
     compiled = compile_moe_kernels(target, compiler=compiler, **kwargs)
     assert compiled
+    split_k = kwargs.get("split_k", 1)
     for name, kernel in compiled.items():
         assert kernel.asm.get("cubin")
         ptx = kernel.asm.get("ptx", "")
@@ -139,7 +140,12 @@ def _compile_nvidia_and_assert_clean(
         if check_int8_mma and name.startswith("int8_grouped"):
             assert "mma.sync" in ptx or "wgmma.mma_async" in ptx
         if name in ("int8_gemv_up", "int8_gemv_down", "int8_gemv_down_fused"):
-            assert kernel.metadata.shared == 0
+            if name == "int8_gemv_up" and split_k > 1:
+                assert kernel.metadata.shared == 4
+                assert "atom.global.gpu.acq_rel.add.u32" in ptx
+                assert "atom.global.gpu.relaxed.exch.b32" in ptx
+            else:
+                assert kernel.metadata.shared == 0
             assert "dp4a.s32.s32" in ptx
     return compiled
 
@@ -188,7 +194,7 @@ def test_offline_nvidia_compile_zero_spills(
     assert ".v4.b32" in compiled[down_key].asm["ptx"]
     assert "int8_activate_quant" in compiled
     assert "weighted_reduce" in compiled
-    assert ("int8_reduce" in compiled) == (split_k > 1)
+    assert "int8_reduce" not in compiled
 
 
 def test_offline_compile_validation_and_sm120_routing() -> None:
@@ -328,12 +334,20 @@ def test_offline_amd_compile_matrix_and_fences(
     assert compiled
     down_key = "int8_gemv_down_fused" if split_k == 1 else "int8_gemv_down"
     assert {"int8_gemv_up", down_key, "int8_activate_quant", "weighted_reduce"}.issubset(compiled)
+    assert "int8_reduce" not in compiled
     for name, kernel in compiled.items():
         _assert_clean_amd_compile(kernel, arch, check_vgpr_spills=True)
         if name in ("int8_gemv_up", "int8_gemv_down", "int8_gemv_down_fused"):
-            assert kernel.metadata.shared == 0
-            assert "v_dot4_i32_i8" in kernel.asm["amdgcn"]
-            assert "load_b128" in kernel.asm["amdgcn"]
+            amdgcn = kernel.asm["amdgcn"]
+            if name == "int8_gemv_up" and split_k > 1:
+                assert kernel.metadata.shared == 4
+                assert "global_atomic_add_u32" in amdgcn
+                assert "global_atomic_swap_b32" in amdgcn
+                assert "s_wait_storecnt 0x0" in amdgcn
+            else:
+                assert kernel.metadata.shared == 0
+            assert "v_dot4_i32_i8" in amdgcn
+            assert "load_b128" in amdgcn
 
 
 @pytest.mark.parametrize("target", _NVIDIA_TARGETS)
@@ -581,11 +595,20 @@ _TRELLIS_COMPILE_REGIMES = [
 ]
 
 
-def _assert_sm12x_trellis_w8a8_gemv_ptx(kernel: triton.compiler.CompiledKernel) -> None:
+def _assert_sm12x_trellis_w8a8_gemv_ptx(
+    kernel: triton.compiler.CompiledKernel,
+    *,
+    fused_splitk: bool = False,
+) -> None:
     ptx = kernel.asm["ptx"]
-    assert kernel.metadata.shared == 0
-    assert ".shared" not in ptx
-    assert "bar.sync" not in ptx
+    if fused_splitk:
+        assert kernel.metadata.shared == (0 if kernel.metadata.num_warps == 1 else 4)
+        assert "atom.global.gpu.acq_rel.add.u32" in ptx
+        assert "atom.global.gpu.relaxed.exch.b32" in ptx
+    else:
+        assert kernel.metadata.shared == 0
+        assert ".shared" not in ptx
+        assert "bar.sync" not in ptx
     assert "shfl.sync.idx.b32" in ptx
     assert "dp4a.s32.s32" in ptx
     assert "dp4a.s32.u32" not in ptx
@@ -662,9 +685,9 @@ def _assert_sm12x_trellis_compiled_keys(
         assert other_up_key not in compiled
         assert other_down_key not in compiled
         assert fast_gluon.isdisjoint(compiled)
-        assert ("int8_reduce" in compiled) is (split_k > 1)
+        assert "int8_reduce" not in compiled
         assert ("bucket" in compiled) is (regime == "batched")
-        _assert_sm12x_trellis_w8a8_gemv_ptx(compiled[up_key])
+        _assert_sm12x_trellis_w8a8_gemv_ptx(compiled[up_key], fused_splitk=(split_k > 1))
         if expect_fused_down:
             _assert_sm12x_trellis_w8a8_down_fused_ptx(compiled["trellis_w8a8_gemv_down_fused"])
         else:
@@ -712,7 +735,7 @@ def test_offline_nvidia_trellis_compile_zero_spills(
 _RDNA4_TRELLIS_GEMV_EXPECTED_SHARED: dict[str, tuple[int, ...]] = {
     "moe_trellis_int8_dot4_down_fused_coop_amd_kernel": (128,),
     "moe_trellis_int8_dot4_up_swiglu_amd_kernel": (1024, 2048, 4096),
-    "moe_trellis_int8_batched_amd_kernel": (0, 512, 2048, 4096, 8192, 16384),
+    "moe_trellis_int8_batched_amd_kernel": (0, 4, 512, 2048, 4096, 8192, 16384),
 }
 
 
@@ -808,9 +831,14 @@ def test_offline_amd_trellis_compile_matrix_and_fences(
     expect_int8_decode = is_rdna4 and regime != "prefill" and block_size in (16, 32, 64, 128, 256)
     if expect_int8_decode:
         assert fast_int8.issubset(compiled)
-        assert ("int8_reduce" in compiled) == (split_k > 1)
+        assert "int8_reduce" not in compiled
         assert ("bucket" in compiled) == (regime == "batched")
         assert fast_gluon.isdisjoint(compiled)
+        if split_k > 1:
+            up_asm = compiled["trellis_int8_gemv_up"].asm["amdgcn"]
+            assert "global_atomic_add_u32" in up_asm
+            assert "global_atomic_swap_b32" in up_asm
+            assert "s_wait_storecnt 0x0" in up_asm
     else:
         assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled)
         expect_gluon = is_rdna4 and block_size in (64, 128, 256)
@@ -2480,7 +2508,7 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
         ("gfx1201", 4, 3072, 1024, 256, 1, torch.float32, 16384, 4096, 96, 64),
         ("gfx1201", 2, 4096, 512, 256, 1, torch.bfloat16, 8192, 512, 96, 64),
         ("gfx1201", 4, 512, 256, 256, 1, torch.float16, 512, 512, 64, 64),
-        ("gfx1201", 4, 1280, 512, 256, 2, torch.bfloat16, 0, 0, 64, 64),
+        ("gfx1201", 4, 1280, 512, 256, 2, torch.bfloat16, 4, 0, 64, 64),
         ("gfx1201", 2, 512, 256, 128, 1, torch.bfloat16, 0, 0, 64, 64),
         ("gfx1201", 4, 512, 256, 64, 1, torch.float32, 0, 0, 64, 64),
         ("gfx1200", 4, 2048, 512, 256, 1, torch.bfloat16, 8192, 512, 64, 64),

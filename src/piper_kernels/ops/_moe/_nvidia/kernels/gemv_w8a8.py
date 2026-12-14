@@ -15,6 +15,7 @@ from piper_kernels._input_activations.kernels import (
     round_logical_dtype,
 )
 from piper_kernels._triton.primitives import (
+    arrive_last_cta,
     gdc_launch_dependents,
     gdc_wait,
 )
@@ -22,6 +23,7 @@ from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accum
 from piper_kernels.weights.trellis._nvidia.isa import gluon_decode_row_bounds
 
 from ...kernels._tile_helpers import (
+    _gluon_reduce_splitk_rows,
     _gluon_resolve_slot,
     _gluon_unpack_2d_tile_pid,
     _load_tile_lane_i32,
@@ -118,6 +120,7 @@ def _store_moe_w8a8_row(
     num_pairs,
     out_features,
     write_raw_int32: gl.constexpr,
+    use_cg: gl.constexpr = False,
 ):
     """Reduce one MoE output row vector across warp lanes and store raw ``int32`` or scaled."""
     acc_1d = gl.sum(acc_2d, axis=1)
@@ -126,7 +129,12 @@ def _store_moe_w8a8_row(
         partial_off = (pid_k.to(gl.int64) * num_pairs.to(gl.int64) + pair_i64) * out_features.to(
             gl.int64
         ) + rn.to(gl.int64)
-        gl.store(output_ptr + partial_off, acc_1d, mask=n_mask)
+        gl.store(
+            output_ptr + partial_off,
+            acc_1d,
+            mask=n_mask,
+            cache_modifier=".cg" if use_cg else None,
+        )
     else:
         a_sc = gl.load(x_scale_ptr + m_idx.to(gl.int64))
         out_val = (acc_1d.to(gl.float32) * a_sc) * rs
@@ -138,8 +146,8 @@ def _store_moe_w8a8_row(
 def _run_moe_w8a8_gemv_branch(
     slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr, x_scale_ptr, r_scale_ptr,
     row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, eff_step_bits, zero_b,
-    slot, output_ptr, pid_k, rn, n_mask, num_pairs, out_features, rscale_slot_stride,
-    b_start, b_end, k_u32_stride,
+    slot, output_ptr, partial_ptr, done_cnt_ptr, pid_k, split_k, tile_id, rn, n_mask, num_pairs,
+    out_features, rscale_slot_stride, b_start, b_end, k_u32_stride,
     pairs, m_ids, valids,
     b_layout: gl.constexpr,
     block_n: gl.constexpr,
@@ -175,25 +183,62 @@ def _run_moe_w8a8_gemv_branch(
             split_bs_pair=split_bs_pair,
             static_bpr=static_bpr,
         )  # fmt: skip
+    else:
+        gdc_wait(wait_before_x)
 
-    rs = (
-        gl.full([block_n], 1.0, gl.float32, layout=gl.SliceLayout(1, b_layout))
-        if write_raw_int32
-        else gl.load(
-            r_scale_ptr
-            + (slot * rscale_slot_stride if has_slot_stride else slot * out_features.to(gl.int64))
-            + rn.to(gl.int64),
-            mask=n_mask,
-            other=0.0,
-        ).to(gl.float32)
-    )
-    gdc_launch_dependents(pdl_launch_dependents)
-    for i in gl.static_range(active_m):
-        if i == 0 or valids[i]:
-            _store_moe_w8a8_row(
-                accs[i], rs, x_scale_ptr, m_ids[i], output_ptr, pairs[i], pid_k, rn, n_mask,
-                num_pairs, out_features, write_raw_int32=write_raw_int32,
+    out_layout: gl.constexpr = gl.SliceLayout(1, b_layout)
+    fuse_splitk: gl.constexpr = is_splitk and (not write_raw_int32)
+    if fuse_splitk:
+        gdc_launch_dependents(pdl_launch_dependents)
+        dummy_rs = gl.full([block_n], 1.0, gl.float32, layout=out_layout)
+        for i in gl.static_range(active_m):
+            if i == 0 or valids[i]:
+                _store_moe_w8a8_row(
+                    accs[i], dummy_rs, x_scale_ptr, m_ids[i], partial_ptr, pairs[i], pid_k, rn,
+                    n_mask, num_pairs, out_features, write_raw_int32=True, use_cg=True,
+                )  # fmt: skip
+        if arrive_last_cta(done_cnt_ptr + tile_id, split_k, "cuda", reset_on_last=True):
+            rs = gl.load(
+                r_scale_ptr
+                + (
+                    slot * rscale_slot_stride
+                    if has_slot_stride
+                    else slot * out_features.to(gl.int64)
+                )
+                + rn.to(gl.int64),
+                mask=n_mask,
+                other=0.0,
+            ).to(gl.float32)
+            out64 = out_features.to(gl.int64)
+            _gluon_reduce_splitk_rows(
+                partial_ptr, x_scale_ptr, rs, output_ptr, rn.to(gl.int64), n_mask,
+                gl.zeros([block_n], gl.int32, layout=out_layout),
+                out64, num_pairs.to(gl.int64) * out64, split_k,
+                pairs, m_ids, valids, active_m,
             )  # fmt: skip
+    else:
+        rs = (
+            gl.full([block_n], 1.0, gl.float32, layout=out_layout)
+            if write_raw_int32
+            else gl.load(
+                r_scale_ptr
+                + (
+                    slot * rscale_slot_stride
+                    if has_slot_stride
+                    else slot * out_features.to(gl.int64)
+                )
+                + rn.to(gl.int64),
+                mask=n_mask,
+                other=0.0,
+            ).to(gl.float32)
+        )
+        gdc_launch_dependents(pdl_launch_dependents)
+        for i in gl.static_range(active_m):
+            if i == 0 or valids[i]:
+                _store_moe_w8a8_row(
+                    accs[i], rs, x_scale_ptr, m_ids[i], output_ptr, pairs[i], pid_k, rn, n_mask,
+                    num_pairs, out_features, write_raw_int32=write_raw_int32,
+                )  # fmt: skip
 
 
 @gluon.jit(
@@ -225,6 +270,8 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
     tile_slots_ptr,
     tile_pair_ids_ptr,
     output_ptr,
+    partial_ptr,
+    done_cnt_ptr,
     out_features,
     blocks_per_row,
     bitstreams_bytes,
@@ -348,6 +395,7 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
         per_warp_slot=False,
     )
 
+    tile_id = pid_tile.to(gl.int64) * n_tiles + pid_n_tile
     # Zero runtime branches for M=1, bm=2, and Split-K; one uniform 2-vs-4 branch for non-Split-K
     # bm=4 so 1-2 token tiles halve activation reads while 3-4 token tiles amortize weights across
     # 4 tokens (skipping 2-vs-4 under Split-K avoids register pressure on SM86/89/90).
@@ -355,8 +403,8 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
         _run_moe_w8a8_gemv_branch(
             slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr, x_scale_ptr, r_scale_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, eff_step_bits, zero_b,
-            slot, output_ptr, pid_k, rn, n_mask, num_pairs, out_features, rscale_slot_stride,
-            b_start, b_end, k_u32_stride,
+            slot, output_ptr, partial_ptr, done_cnt_ptr, pid_k, split_k, tile_id, rn, n_mask,
+            num_pairs, out_features, rscale_slot_stride, b_start, b_end, k_u32_stride,
             (p0,), (m0,), (True,),
             b_layout=b_layout, block_n=block_n, block_size=block_size, active_m=1,
             is_splitk=is_splitk, write_raw_int32=write_raw_int32,
@@ -368,8 +416,8 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
         _run_moe_w8a8_gemv_branch(
             slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr, x_scale_ptr, r_scale_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, eff_step_bits, zero_b,
-            slot, output_ptr, pid_k, rn, n_mask, num_pairs, out_features, rscale_slot_stride,
-            b_start, b_end, k_u32_stride,
+            slot, output_ptr, partial_ptr, done_cnt_ptr, pid_k, split_k, tile_id, rn, n_mask,
+            num_pairs, out_features, rscale_slot_stride, b_start, b_end, k_u32_stride,
             (p0, p1), (m0, m1), (True, v1),
             b_layout=b_layout, block_n=block_n, block_size=block_size, active_m=2,
             is_splitk=is_splitk, write_raw_int32=write_raw_int32,
@@ -391,8 +439,8 @@ def moe_trellis_dp4a_w8a8_gemv_nvidia_kernel(
         _run_moe_w8a8_gemv_branch(
             slot_bs_u32_ptr, slot_b_scale_ptr, x_u32_ptr, x_scale_ptr, r_scale_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, eff_step_bits, zero_b,
-            slot, output_ptr, pid_k, rn, n_mask, num_pairs, out_features, rscale_slot_stride,
-            b_start, b_end, k_u32_stride,
+            slot, output_ptr, partial_ptr, done_cnt_ptr, pid_k, split_k, tile_id, rn, n_mask,
+            num_pairs, out_features, rscale_slot_stride, b_start, b_end, k_u32_stride,
             (p0, p1, p2, p3), (m0, m1, m2, m3),
             (True, v1 if is_splitk else True, v2 if is_splitk else True, v3),
             b_layout=b_layout, block_n=block_n, block_size=block_size, active_m=block_m,

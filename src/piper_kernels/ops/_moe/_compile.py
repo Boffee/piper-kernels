@@ -28,7 +28,6 @@ from .contracts import (
     INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
     PREFILL_BUCKET_BLOCK_P,
     PREFILL_BUCKET_SCAN_BLOCK_S,
-    SPLITK_REDUCE_BLOCK_N,
     Int8GemvPlan,
     Int8MoEPlanInputs,
     MoEBackend,
@@ -51,7 +50,6 @@ from .kernels import (
     moe_prefill_bucket_count_kernel,
     moe_prefill_bucket_scan_kernel,
     moe_prefill_bucket_scatter_kernel,
-    moe_splitk_reduce_kernel,
     moe_unquantized_grouped_gemm_kernel,
 )
 from .validation import validate_convrot_widths, validate_moe_activation
@@ -129,30 +127,15 @@ def _div16_dims(*pairs: tuple[str, int]) -> tuple[str, ...]:
     return tuple(name for name, dim in pairs if dim % 16 == 0)
 
 
-def _compile_reduce(
+def _compile_weighted_reduce(
     cfg: _CompileConfig,
     *,
-    weighted: bool,
     is_int8: bool,
     use_compact_map: bool = False,
     use_pdl: bool = False,
 ) -> triton.compiler.CompiledKernel:
     eff_int8 = False if use_compact_map else is_int8
     eff_slot_map = False if use_compact_map else cfg.has_slot_map
-    if not weighted:
-        return _compile_kernel(
-            cfg,
-            moe_splitk_reduce_kernel,
-            constexprs={"block_n": SPLITK_REDUCE_BLOCK_N, "has_slot_map": cfg.has_slot_map},
-            overrides={
-                "partial_ptr": "*i32",
-                "input_scale_ptr": "*fp32",
-                "weight_scale_ptr": "*fp32",
-                "topk_ids_ptr": "*i64",
-                "expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64"),
-                "output_ptr": cfg.out_ty,
-            },
-        )
     ep = cfg.backend.epilogue_config(cfg.accel)
     const, opts, _ = _launch.weighted_reduce_opts(
         cfg.top_k,
@@ -258,9 +241,7 @@ def _compile_decode_epilogue(
         use_compact_map=False,
         pre_activated=pre_activated,
     )
-    compiled["weighted_reduce"] = _compile_reduce(cfg, weighted=True, is_int8=True, use_pdl=use_pdl)
-    if cfg.is_splitk:
-        compiled["int8_reduce"] = _compile_reduce(cfg, weighted=False, is_int8=True)
+    compiled["weighted_reduce"] = _compile_weighted_reduce(cfg, is_int8=True, use_pdl=use_pdl)
     if batched:
         block_p = triton.next_power_of_2(max(16, num_pairs))
         compiled["bucket"] = _compile_kernel(
@@ -306,7 +287,7 @@ def _compile_prefill_utilities(
             overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
         ),
         **_compile_prefill_bucket_scan_scatter(cfg, block_m=block_m),
-        "weighted_reduce": _compile_reduce(cfg, weighted=True, is_int8=False, use_compact_map=True),
+        "weighted_reduce": _compile_weighted_reduce(cfg, is_int8=False, use_compact_map=True),
     }
 
 
@@ -403,7 +384,7 @@ def _compile_int8_gemv(
             has_slot_map=cfg.has_slot_map,
             batched=gemv_plan.batched,
             per_expert_input=True,
-            is_splitk=True,
+            is_splitk=cfg.is_splitk,
             compile_fn=cfg.compile_fn,
         )
     compiled.update(
