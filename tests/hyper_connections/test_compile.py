@@ -396,6 +396,7 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
             "hidden_dim": "i32",
             "n_down": "i32",
             "sw_up_row": "i32",
+            "down_scale": "fp32",
         },
         constexprs={
             "num_streams": 4,
@@ -467,6 +468,7 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
                 "rank": "i32",
                 "num_streams": "i32",
                 "n_down": "i32",
+                "down_scale": "fp32",
             },
             constexprs={
                 "use_silu": True,
@@ -620,6 +622,7 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             "num_streams": "i32",
             "n_down": "i32",
             "active_split_k": "i32",
+            "down_scale": "fp32",
         },
         constexprs={
             "use_silu": True,
@@ -732,6 +735,7 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
             "rank": "i32",
             "n_down": "i32",
             "sw_inj_row": "i32",
+            "down_scale": "fp32",
         },
         constexprs={
             "inject_mode": inject_mode,
@@ -933,6 +937,7 @@ def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "num_streams": "i32",
             "n_down": "i32",
             "active_split_k": "i32",
+            "down_scale": "fp32",
         },
         constexprs={
             "use_silu": True,

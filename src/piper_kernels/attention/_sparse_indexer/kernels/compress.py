@@ -132,6 +132,7 @@ def _commit_tail_for_batch(
     stride_ss,
     stride_tcb,
     stride_tsb,
+    stride_ntb,
     b_idx,
     old_tokens,
     old_tail_len,
@@ -167,7 +168,7 @@ def _commit_tail_for_batch(
             tl.store(c_dst + d_i64, tl.load(c_src + d_i64, mask=r_mask, other=0.0), mask=r_mask)
             tl.store(s_dst + d_i64, tl.load(s_src + d_i64, mask=r_mask, other=0.0), mask=r_mask)
 
-    tl.store(num_tokens_ptr + b_idx, (old_tokens + n_valid).to(tl.int32))
+    tl.store(num_tokens_ptr + b_i64 * stride_ntb, (old_tokens + n_valid).to(tl.int32))
 
 
 @triton.jit
@@ -197,6 +198,7 @@ def compress_keys_kernel(
     stride_ss,
     stride_tcb,
     stride_tsb,
+    stride_ntb,
     seq_len,
     max_blocks,
     k_group,
@@ -215,7 +217,7 @@ def compress_keys_kernel(
 ):
     """Unified block-key compression kernel (single-CTA fused commit or parallel per-block)."""
     b_idx = tl.program_id(1)
-    old_tokens = tl.maximum(tl.load(num_tokens_ptr + b_idx), 0)
+    old_tokens = tl.maximum(tl.load(num_tokens_ptr + _as_i64(b_idx) * stride_ntb), 0)
     if HAS_VALID_TOKENS:
         n_valid = tl.minimum(tl.maximum(tl.load(valid_tokens_ptr + b_idx), 0), seq_len)
     else:
@@ -285,6 +287,7 @@ def compress_keys_kernel(
             stride_ss,
             stride_tcb,
             stride_tsb,
+            stride_ntb,
             b_idx,
             old_tokens,
             old_tail_len,
@@ -369,6 +372,7 @@ def finalize_tail_and_counts_kernel(
     stride_ss,
     stride_tcb,
     stride_tsb,
+    stride_ntb,
     seq_len,
     max_blocks,
     k_group,
@@ -381,7 +385,7 @@ def finalize_tail_and_counts_kernel(
 ):
     """Post-compression tail commit and effective block count output (1 CTA per batch item)."""
     b_idx = tl.program_id(0)
-    old_tokens = tl.maximum(tl.load(num_tokens_ptr + b_idx), 0)
+    old_tokens = tl.maximum(tl.load(num_tokens_ptr + _as_i64(b_idx) * stride_ntb), 0)
     if HAS_VALID_TOKENS:
         n_valid = tl.minimum(tl.maximum(tl.load(valid_tokens_ptr + b_idx), 0), seq_len)
     else:
@@ -410,6 +414,7 @@ def finalize_tail_and_counts_kernel(
         stride_ss,
         stride_tcb,
         stride_tsb,
+        stride_ntb,
         b_idx,
         old_tokens,
         old_tail_len,

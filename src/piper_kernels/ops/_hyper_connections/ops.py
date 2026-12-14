@@ -172,6 +172,7 @@ def _call_hc_prepare_reference(
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
     activation: Literal["silu"] | None,
+    down_scale: float | None,
     prologue: HcPrologue | None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     if prologue is None:
@@ -184,6 +185,7 @@ def _call_hc_prepare_reference(
             inject_weight=inject_weight,
             inject_bias=inject_bias,
             activation=activation,
+            down_scale=down_scale,
         )
     return hc_prepare_reference(
         x,
@@ -194,6 +196,7 @@ def _call_hc_prepare_reference(
         inject_weight=inject_weight,
         inject_bias=inject_bias,
         activation=activation,
+        down_scale=down_scale,
         residual=prologue.residual,
         residual_scale=prologue.residual_scale,
         residual_scale_mode=prologue.residual_scale_mode,
@@ -263,6 +266,7 @@ def _hc_prepare_convrot_int8(
             inject_weight=inject_weight,
             inject_bias=inject_bias,
             use_silu=spec.use_silu,
+            down_scale=spec.down_scale,
             gate_mix_fn=_hc_gate_mix_safe,
             prologue=prologue,
         )
@@ -275,6 +279,7 @@ def _hc_prepare_convrot_int8(
         inject_weight=inject_weight,
         inject_bias=inject_bias,
         activation=activation,
+        down_scale=spec.down_scale,
         prologue=prologue,
     )
 
@@ -290,6 +295,7 @@ def hc_prepare(
     inject_weight: None = None,
     inject_bias: None = None,
     activation: Literal["silu"] | None = "silu",
+    down_scale: float | None = None,
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -312,6 +318,7 @@ def hc_prepare(
     inject_weight: torch.Tensor,
     inject_bias: torch.Tensor | None = None,
     activation: Literal["silu"] | None = "silu",
+    down_scale: float | None = None,
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -334,6 +341,7 @@ def hc_prepare(
     inject_weight: torch.Tensor | None = None,
     inject_bias: torch.Tensor | None = None,
     activation: Literal["silu"] | None = "silu",
+    down_scale: float | None = None,
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -355,6 +363,7 @@ def hc_prepare(  # noqa: PLR0913
     inject_weight: torch.Tensor | None = None,
     inject_bias: torch.Tensor | None = None,
     activation: Literal["silu"] | None = "silu",
+    down_scale: float | None = None,
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: ResidualScaleMode = "identity",
@@ -370,11 +379,13 @@ def hc_prepare(  # noqa: PLR0913
     outputs ``[..., H]`` together with in-place multi-stream ``residual`` ``[..., G, H]``
     and ``residual_scale`` ``[..., G]``), optionally updates ``residual`` in place and
     applies per-stream RMSNorm (matching :func:`~piper_kernels.ops.rms_norm`), then
-    computes ``gate = act(x_flat @ down_weight^T + down_bias) @ up_weight^T + up_bias``
+    computes
+    ``gate = act((x_flat @ down_weight^T) * down_scale + down_bias) @ up_weight^T + up_bias``
     and collapses streams via ``(sigmoid(gate) * x_streams).mean(dim=-2)`` without
     materializing the ``[..., G * H]`` gate tensor on decode and small-batch paths. When
     ``inject_weight`` is provided, fuses ``x_flat @ inject_weight^T + inject_bias`` into
-    the down-projection pass and returns ``(branch_in, inject_logits)``.
+    the down-projection pass and returns ``(branch_in, inject_logits)`` (unscaled by
+    ``down_scale``).
 
     Args:
         input: Multi-stream activations ``[..., num_streams, hidden_dim]``, or branch outputs
@@ -398,6 +409,10 @@ def hc_prepare(  # noqa: PLR0913
             (requires ``inject_weight``).
         activation: Bottleneck activation applied after ``down_weight`` (``"silu"`` or
             ``None``, default ``"silu"``).
+        down_scale: Optional finite scalar multiplier applied in FP32 to the down-projection
+            output ``x_flat @ down_weight^T`` before ``down_bias`` and ``activation`` (e.g.
+            ``1.0 / num_streams``; defaults to ``1.0`` when ``None``). Does not scale
+            ``inject_logits``.
         residual: Optional in-place multi-stream residual buffer ``[..., num_streams, hidden_dim]``
             matching ``input.dtype`` and ``input.device`` (inference-only; updated in place before
             normalization and stream mixing).
@@ -431,6 +446,7 @@ def hc_prepare(  # noqa: PLR0913
         inject_weight=inject_weight,
         inject_bias=inject_bias,
         activation=activation,
+        down_scale=down_scale,
         residual=residual,
         residual_scale=residual_scale,
         residual_scale_mode=residual_scale_mode,
@@ -503,6 +519,7 @@ def hc_prepare(  # noqa: PLR0913
             inject_weight=inject_weight,
             inject_bias=inject_bias,
             use_silu=spec.use_silu,
+            down_scale=spec.down_scale,
             gate_mix_fn=_hc_gate_mix_safe,
         )
     return _call_hc_prepare_reference(
@@ -514,6 +531,7 @@ def hc_prepare(  # noqa: PLR0913
         inject_weight=inject_weight,
         inject_bias=inject_bias,
         activation=activation,
+        down_scale=spec.down_scale,
         prologue=ref_prologue,
     )
 

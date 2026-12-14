@@ -75,6 +75,7 @@ def launch_int8_m1(
             operands.rank,
             operands.n_down,
             operands.sw_inj_row,
+            operands.down_proj_scale,
             inject_mode=operands.inject_mode,
             has_static_scale=operands.down_has_static_scale,
             use_silu=operands.use_silu,

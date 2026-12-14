@@ -81,7 +81,7 @@ def _load_h4_pack_u64_pair(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["down_scale"])
 def hc_down_int8_m1_amd_kernel(
     x_ptr,
     wq_i64_ptr,
@@ -98,6 +98,7 @@ def hc_down_int8_m1_amd_kernel(
     rank,
     n_down,
     sw_inj_row,
+    down_scale,
     inject_mode: tl.constexpr,
     has_static_scale: tl.constexpr,
     use_silu: tl.constexpr,
@@ -192,11 +193,9 @@ def hc_down_int8_m1_amd_kernel(
     res = tl.sum(acc_lane, axis=1) * ws
 
     r_mask = (offs_n < rank) & n_mask
-    h_val = (
-        res + tl.load(down_bias_ptr + n_i64, mask=r_mask, other=0.0).to(tl.float32)
-        if has_down_bias
-        else res
-    )
+    h_val = res * down_scale
+    if has_down_bias:
+        h_val = h_val + tl.load(down_bias_ptr + n_i64, mask=r_mask, other=0.0).to(tl.float32)
     if use_silu:
         h_val = h_val * tl.sigmoid(h_val)
     tl.store(h_act_ptr + n_i64, h_val, mask=r_mask)

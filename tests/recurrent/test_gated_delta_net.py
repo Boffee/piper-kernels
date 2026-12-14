@@ -1601,6 +1601,41 @@ def test_gdn_fused_conv_validation_and_meta() -> None:
     assert meta_out.shape == (2, 1, 4, 16)
     assert meta_out.device.type == "meta"
 
+    # Interleaved PageCache-style AoS slab packing state + conv_state passes overlap check.
+    state_bytes = 4 * 16 * 16 * 4
+    conv_bytes = 4 * c_dim * 2
+    stride_bytes = ((state_bytes + conv_bytes + 63) // 64) * 64
+    aos_slab = torch.empty((2, stride_bytes), dtype=torch.uint8, device="meta")
+    aos_state = aos_slab[:, :state_bytes].view(torch.float32).view(2, 4, 16, 16)
+    aos_conv = (
+        aos_slab[:, state_bytes : state_bytes + conv_bytes].view(torch.bfloat16).view(2, 4, c_dim)
+    )
+    aos_out = gated_delta_net(
+        torch.empty((2, 1, 2, 16), device="meta", dtype=torch.bfloat16),
+        torch.empty((2, 1, 2, 16), device="meta", dtype=torch.bfloat16),
+        torch.empty((2, 1, 4, 16), device="meta", dtype=torch.bfloat16),
+        torch.empty((2, 1, 4), device="meta", dtype=torch.float32),
+        torch.empty((2, 1, 4), device="meta", dtype=torch.float32),
+        state=aos_state,
+        conv_weight=torch.empty((c_dim, 4), device="meta", dtype=torch.bfloat16),
+        conv_state=aos_conv,
+        conv_state_pos=torch.empty((2,), device="meta", dtype=torch.int32),
+    )
+    assert aos_out.shape == (2, 1, 4, 16)
+    bad_conv = aos_slab[:, :conv_bytes].view(torch.bfloat16).view(2, 4, c_dim)
+    with pytest.raises(ValueError, match="must not overlap"):
+        gated_delta_net(
+            torch.empty((2, 1, 2, 16), device="meta", dtype=torch.bfloat16),
+            torch.empty((2, 1, 2, 16), device="meta", dtype=torch.bfloat16),
+            torch.empty((2, 1, 4, 16), device="meta", dtype=torch.bfloat16),
+            torch.empty((2, 1, 4), device="meta", dtype=torch.float32),
+            torch.empty((2, 1, 4), device="meta", dtype=torch.float32),
+            state=aos_state,
+            conv_weight=torch.empty((c_dim, 4), device="meta", dtype=torch.bfloat16),
+            conv_state=bad_conv,
+            conv_state_pos=torch.empty((2,), device="meta", dtype=torch.int32),
+        )
+
 
 def _assert_conv_m1_launches(
     launched: list[str], *, kernel_size: int, dilation: int, with_norm: bool

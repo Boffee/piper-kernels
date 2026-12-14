@@ -83,9 +83,10 @@ class HcPrologue:
 
 @dataclass(frozen=True, slots=True)
 class HcPrepareSpec:
-    """Validated prologue and activation configuration for :func:`hc_prepare`."""
+    """Validated prologue, down-projection scale, and activation config for :func:`hc_prepare`."""
 
     use_silu: bool
+    down_scale: float | None
     prologue: HcPrologue | None
 
 
@@ -318,6 +319,7 @@ def validate_hc_prepare(  # noqa: PLR0913
     inject_weight: torch.Tensor | None,
     inject_bias: torch.Tensor | None,
     activation: object,
+    down_scale: float | None = None,
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
     residual_scale_mode: str = "identity",
@@ -458,7 +460,16 @@ def validate_hc_prepare(  # noqa: PLR0913
     )
     if activation is not None and activation != "silu":
         raise ValueError(f"hc_prepare activation must be 'silu' or None, got {activation!r}")
-    return HcPrepareSpec(use_silu=activation == "silu", prologue=prologue)
+    resolved_down_scale = (
+        None
+        if down_scale is None
+        else validate_finite_float(down_scale, "hc_prepare down_scale must be a finite float")
+    )
+    return HcPrepareSpec(
+        use_silu=activation == "silu",
+        down_scale=resolved_down_scale,
+        prologue=prologue,
+    )
 
 
 def validate_mhc_prepare(

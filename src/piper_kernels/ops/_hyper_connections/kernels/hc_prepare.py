@@ -74,15 +74,17 @@ def _reduce_m1_low_chunk(
     r_i64,
     r_mask,
     n_down,
+    down_scale,
     use_silu: tl.constexpr,
     has_down_bias: tl.constexpr,
     split_k: tl.constexpr,
     block_r: tl.constexpr,
 ):
-    """Reduce Split-K partials for one ``block_r`` bottleneck slice and apply bias/SiLU."""
+    """Reduce Split-K partials for one ``block_r`` bottleneck slice and apply scale/bias/SiLU."""
     h_low = tl.zeros((block_r,), dtype=tl.float32)
     for sk in tl.static_range(0, split_k):
         h_low += tl.load(partials_ptr + sk * n_down + r_i64, mask=r_mask, other=0.0)
+    h_low = h_low * down_scale
     if has_down_bias:
         h_low += tl.load(down_bias_ptr + r_i64, mask=r_mask, other=0.0).to(tl.float32)
     if use_silu:
@@ -90,7 +92,7 @@ def _reduce_m1_low_chunk(
     return tl.where(r_mask, h_low, 0.0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["down_scale"])
 def hc_up_mix_m1_kernel(
     partials_ptr,
     w_up_ptr,
@@ -104,6 +106,7 @@ def hc_up_mix_m1_kernel(
     hidden_dim,
     n_down,
     sw_up_row,
+    down_scale,
     num_streams: tl.constexpr,
     block_g: tl.constexpr,
     use_silu: tl.constexpr,
@@ -150,6 +153,7 @@ def hc_up_mix_m1_kernel(
             r_i64,
             r_mask,
             n_down,
+            down_scale,
             use_silu=use_silu,
             has_down_bias=has_down_bias,
             split_k=split_k,
@@ -182,6 +186,7 @@ def hc_up_mix_m1_kernel(
                     r_i64,
                     r_mask,
                     n_down,
+                    down_scale,
                     use_silu=use_silu,
                     has_down_bias=has_down_bias,
                     split_k=split_k,
@@ -284,12 +289,13 @@ def _reduce_tc_low_chunk(
     n_down,
     r_i64,
     r_mask,
+    down_scale,
     use_silu: tl.constexpr,
     has_down_bias: tl.constexpr,
     split_k: tl.constexpr,
     block_n: tl.constexpr,
 ):
-    """Reduce Split-K partials for one ``block_n`` rank slice, adding bias and optional SiLU."""
+    """Reduce Split-K partials for one ``block_n`` rank slice, scaling and applying bias/SiLU."""
     acc = tl.zeros((block_n,), dtype=tl.float32)
     for sk in range(split_k):
         acc += tl.load(
@@ -297,6 +303,7 @@ def _reduce_tc_low_chunk(
             mask=r_mask,
             other=0.0,
         )
+    acc = acc * down_scale
     if has_down_bias:
         acc = acc + tl.load(down_bias_ptr + r_i64, mask=r_mask, other=0.0).to(tl.float32)
     if use_silu:
@@ -317,6 +324,7 @@ def _reduce_tc_scaled_row(
     rank,
     num_streams,
     n_down,
+    down_scale,
     use_silu: tl.constexpr,
     has_down_bias: tl.constexpr,
     has_inj: tl.constexpr,
@@ -339,6 +347,7 @@ def _reduce_tc_scaled_row(
             n_down,
             r_i64,
             r_mask,
+            down_scale,
             use_silu=use_silu,
             has_down_bias=has_down_bias,
             split_k=split_k,
@@ -365,6 +374,7 @@ def _reduce_tc_scaled_row(
                 n_down,
                 r_i64,
                 r_mask,
+                down_scale,
                 use_silu=use_silu,
                 has_down_bias=has_down_bias,
                 split_k=split_k,
@@ -385,6 +395,7 @@ def _reduce_tc_scaled_row(
                 n_down,
                 r_i64,
                 r_mask,
+                down_scale,
                 use_silu=use_silu,
                 has_down_bias=has_down_bias,
                 split_k=split_k,
@@ -415,7 +426,7 @@ def _reduce_tc_scaled_row(
         )
 
 
-@triton.jit(do_not_specialize=["total_rows"])
+@triton.jit(do_not_specialize=["total_rows", "down_scale"])
 def hc_reduce_act_kernel(
     partials_ptr,
     down_bias_ptr,
@@ -427,6 +438,7 @@ def hc_reduce_act_kernel(
     rank,
     num_streams,
     n_down,
+    down_scale,
     use_silu: tl.constexpr,
     has_down_bias: tl.constexpr,
     has_inj: tl.constexpr,
@@ -461,6 +473,7 @@ def hc_reduce_act_kernel(
             rank,
             num_streams,
             n_down,
+            down_scale,
             use_silu=use_silu,
             has_down_bias=has_down_bias,
             has_inj=has_inj,
@@ -486,7 +499,7 @@ def hc_reduce_act_kernel(
         )
 
     is_r = offs_n < rank
-    h_val = acc
+    h_val = acc * down_scale
     if has_down_bias:
         h_val = h_val + tl.load(down_bias_ptr + n_i64, mask=is_r, other=0.0).to(tl.float32)
     if use_silu:

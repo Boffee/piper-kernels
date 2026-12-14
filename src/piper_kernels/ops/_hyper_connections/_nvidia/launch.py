@@ -104,6 +104,7 @@ def launch_int8_m1(
             operands.num_streams,
             operands.n_down,
             spec.active_split_k,
+            operands.down_proj_scale,
             use_silu=operands.use_silu,
             has_down_bias=operands.down_bias is not None,
             has_inj=operands.inject_mode != 0,

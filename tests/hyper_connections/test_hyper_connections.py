@@ -2658,3 +2658,330 @@ def test_hc_prepare_fused_prologue_strided_residual(device: str) -> None:
         torch.testing.assert_close(o2, r2, rtol=rtol, atol=atol)
         torch.testing.assert_close(i2, ri2, rtol=rtol, atol=atol)
         torch.testing.assert_close(backing_gpu, backing_ref, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(o2, r2, rtol=rtol, atol=atol)
+        torch.testing.assert_close(i2, ri2, rtol=rtol, atol=atol)
+        torch.testing.assert_close(backing_gpu, backing_ref, rtol=1e-2, atol=1e-2)
+
+
+def test_hc_prepare_down_scale_validation_and_autograd() -> None:
+    """Validate down_scale type/finiteness checks (before mutation) and CPU/GPU autograd."""
+    cx = torch.randn(2, 4, 32, dtype=torch.bfloat16)
+    cwd = torch.randn(16, 128, dtype=torch.bfloat16)
+    cwu = torch.randn(128, 16, dtype=torch.bfloat16)
+    for bad in (math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="down_scale must be a finite float"):
+            hc_prepare(cx, cwd, cwu, down_scale=bad)
+    with pytest.raises(TypeError, match="down_scale"):
+        hc_prepare(cx, cwd, cwu, down_scale=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="down_scale"):
+        hc_prepare(cx, cwd, cwu, down_scale=torch.tensor(0.25))  # type: ignore[arg-type]
+
+    # Meta tracing preserves shape with custom down_scale.
+    mx = torch.empty((2, 4, 64), dtype=torch.bfloat16, device="meta")
+    mwd = torch.empty((32, 256), dtype=torch.bfloat16, device="meta")
+    mwu = torch.empty((256, 32), dtype=torch.bfloat16, device="meta")
+    mo = hc_prepare(mx, mwd, mwu, down_scale=0.25)
+    assert mo.shape == (2, 64)
+
+    if not torch.cuda.is_available():
+        return
+    dev = torch.device("cuda:0")
+    res = torch.randn(2, 4, 64, device=dev, dtype=torch.bfloat16)
+    res_snap = res.clone()
+    bx = torch.randn(2, 64, device=dev, dtype=torch.bfloat16)
+    rs = torch.randn(2, 4, device=dev, dtype=torch.bfloat16)
+    wd = torch.randn(32, 256, device=dev, dtype=torch.bfloat16)
+    wu = torch.randn(256, 32, device=dev, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="down_scale must be a finite float"):
+        hc_prepare(bx, wd, wu, down_scale=math.nan, residual=res, residual_scale=rs)
+    assert torch.equal(res, res_snap)
+
+    # Autograd parity with down_scale=0.25.
+    torch.manual_seed(4401)
+    xg = torch.randn(3, 4, 64, device=dev, dtype=torch.float32, requires_grad=True)
+    wdg = torch.randn(32, 256, device=dev, dtype=torch.float32, requires_grad=True)
+    wug = torch.randn(256, 32, device=dev, dtype=torch.float32, requires_grad=True)
+    dbg = torch.randn(32, device=dev, dtype=torch.float32, requires_grad=True)
+    xr = xg.detach().clone().requires_grad_(True)
+    wdr = wdg.detach().clone().requires_grad_(True)
+    wur = wug.detach().clone().requires_grad_(True)
+    dbr = dbg.detach().clone().requires_grad_(True)
+    og = hc_prepare(xg, wdg, wug, down_bias=dbg, down_scale=0.25)
+    orr = hc_prepare_reference(xr, wdr, wur, down_bias=dbr, down_scale=0.25)
+    torch.testing.assert_close(og, orr, rtol=1e-5, atol=1e-5)
+    og.sum().backward()
+    orr.sum().backward()
+    assert xg.grad is not None
+    assert xr.grad is not None
+    assert wdg.grad is not None
+    assert wdr.grad is not None
+    assert dbg.grad is not None
+    assert dbr.grad is not None
+    torch.testing.assert_close(xg.grad, xr.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wdg.grad, wdr.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(dbg.grad, dbr.grad, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("rows", [1, 4, 256], ids=["m1", "tc", "prefill"])
+@pytest.mark.parametrize("down_scale", [0.25, 0.0, -0.5], ids=["qwen4_quarter", "zero", "neg"])
+def test_hc_prepare_dense_down_scale_parity_and_kernel_routes(
+    device: str,
+    dtype: torch.dtype,
+    rows: int,
+    down_scale: float,
+) -> None:
+    """Verify dense M=1, TC, and BLAS prefill paths scale down_proj before bias/SiLU, not inject."""
+    torch.manual_seed(4410 + rows)
+    num_streams, hidden_dim, rank = 4, 256, 64
+    flat_dim = num_streams * hidden_dim
+    x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
+    wd = torch.randn(rank, flat_dim, device=device, dtype=dtype) * 0.2
+    wu = torch.randn(flat_dim, rank, device=device, dtype=dtype) * 0.2
+    db = torch.randn(rank, device=device, dtype=dtype) * 0.3
+    ub = torch.randn(flat_dim, device=device, dtype=dtype) * 0.1
+    wi = torch.randn(num_streams, flat_dim, device=device, dtype=dtype) * 0.2
+    ib = torch.randn(num_streams, device=device, dtype=dtype) * 0.1
+    rtol, atol = _tolerance(dtype)
+
+    with torch.inference_mode():
+        (out, inj), launches = _record_triton_launches(
+            lambda: hc_prepare(
+                x,
+                wd,
+                wu,
+                down_bias=db,
+                up_bias=ub,
+                inject_weight=wi,
+                inject_bias=ib,
+                down_scale=down_scale,
+            )
+        )
+        ref_out, ref_inj = hc_prepare_reference(
+            x,
+            wd,
+            wu,
+            down_bias=db,
+            up_bias=ub,
+            inject_weight=wi,
+            inject_bias=ib,
+            down_scale=down_scale,
+        )
+        _, inj_unscaled = hc_prepare(
+            x,
+            wd,
+            wu,
+            down_bias=db,
+            up_bias=ub,
+            inject_weight=wi,
+            inject_bias=ib,
+            down_scale=1.0,
+        )
+    torch.testing.assert_close(out, ref_out, rtol=rtol, atol=atol)
+    torch.testing.assert_close(inj, ref_inj, rtol=rtol, atol=atol)
+    # inject_logits must never be affected by down_scale.
+    assert torch.equal(inj, inj_unscaled)
+    if rows == 1:
+        assert launches == ["hc_down_m1_kernel", "hc_up_mix_m1_kernel"]
+    elif rows == 4:
+        assert launches == [
+            "hc_down_tc_kernel",
+            "hc_reduce_act_kernel",
+            "hc_up_mix_packed_tc_kernel",
+        ]
+    else:
+        assert launches == ["hc_gate_mix_kernel"]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("rows", [1, 4, 256], ids=["m1", "tc", "prefill"])
+@pytest.mark.parametrize("with_prologue", [False, True], ids=["plain", "prologue"])
+def test_hc_prepare_convrot_int8_down_scale_parity_and_prologue(
+    device: str,
+    dtype: torch.dtype,
+    rows: int,
+    with_prologue: bool,
+) -> None:
+    """Verify ConvRot INT8 M=1, TC, prefill, and prologue paths match reference with down_scale."""
+    torch.manual_seed(4420 + rows + (100 if with_prologue else 0))
+    num_streams, hidden_dim, rank = 4, 256, 64
+    rtol, atol = _int8_tolerance(dtype)
+    wd, wu, db, ub, wi, ib = _make_convrot_int8_hc_weights(
+        num_streams, hidden_dim, rank, device=device, dtype=dtype, group_sizes=(64, 64)
+    )
+    down_scale = 1.0 / float(num_streams)
+
+    with torch.inference_mode():
+        if with_prologue:
+            nw = 1.0 + 0.1 * torch.randn(num_streams, hidden_dim, device=device, dtype=dtype)
+            branch_x = torch.randn(rows, hidden_dim, device=device, dtype=dtype) * 0.5
+            res_scale = torch.randn(rows, num_streams, device=device, dtype=dtype) * 0.5
+            res_gpu = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
+            res_ref = res_gpu.clone()
+            res_unscaled = res_gpu.clone()
+            (out, inj), launches = _record_triton_launches(
+                lambda: hc_prepare(
+                    branch_x,
+                    wd,
+                    wu,
+                    down_bias=db,
+                    up_bias=ub,
+                    inject_weight=wi,
+                    inject_bias=ib,
+                    down_scale=down_scale,
+                    residual=res_gpu,
+                    residual_scale=res_scale,
+                    residual_scale_mode="hc_sigmoid",
+                    norm_weight=nw,
+                    norm_eps=1e-6,
+                    norm_weight_offset=1.0,
+                )
+            )
+            ref_out, ref_inj = hc_prepare_reference(
+                branch_x,
+                wd,
+                wu,
+                down_bias=db,
+                up_bias=ub,
+                inject_weight=wi,
+                inject_bias=ib,
+                down_scale=down_scale,
+                residual=res_ref,
+                residual_scale=res_scale,
+                residual_scale_mode="hc_sigmoid",
+                norm_weight=nw,
+                norm_eps=1e-6,
+                norm_weight_offset=1.0,
+            )
+            _, inj_unscaled = hc_prepare(
+                branch_x,
+                wd,
+                wu,
+                down_bias=db,
+                up_bias=ub,
+                inject_weight=wi,
+                inject_bias=ib,
+                down_scale=1.0,
+                residual=res_unscaled,
+                residual_scale=res_scale,
+                residual_scale_mode="hc_sigmoid",
+                norm_weight=nw,
+                norm_eps=1e-6,
+                norm_weight_offset=1.0,
+            )
+            torch.testing.assert_close(res_gpu, res_ref, rtol=1e-2, atol=1e-2)
+        else:
+            x_in = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=dtype) * 0.5
+            (out, inj), launches = _record_triton_launches(
+                lambda: hc_prepare(
+                    x_in,
+                    wd,
+                    wu,
+                    down_bias=db,
+                    up_bias=ub,
+                    inject_weight=wi,
+                    inject_bias=ib,
+                    down_scale=down_scale,
+                )
+            )
+            ref_out, ref_inj = hc_prepare_reference(
+                x_in,
+                wd,
+                wu,
+                down_bias=db,
+                up_bias=ub,
+                inject_weight=wi,
+                inject_bias=ib,
+                down_scale=down_scale,
+            )
+            _, inj_unscaled = hc_prepare(
+                x_in,
+                wd,
+                wu,
+                down_bias=db,
+                up_bias=ub,
+                inject_weight=wi,
+                inject_bias=ib,
+                down_scale=1.0,
+            )
+
+    torch.testing.assert_close(out, ref_out, rtol=rtol, atol=atol)
+    torch.testing.assert_close(inj, ref_inj, rtol=rtol, atol=atol)
+    assert torch.equal(inj, inj_unscaled)
+    if rows <= 4:
+        assert "hc_reduce_rot_quant_kernel" in launches or "hc_down_int8_m1_amd_kernel" in launches
+        if rows == 1 and not with_prologue:
+            assert "hc_down_int8_m1_kernel" in launches or "hc_down_int8_m1_amd_kernel" in launches
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_hc_prepare_down_scale_dynamic_compile(device: str) -> None:
+    """Verify fullgraph=True, dynamic=True compiles down_scale in 1 frame across dynamic rows."""
+    torch.manual_seed(4430)
+    num_streams, hidden_dim, rank = 4, 256, 64
+    flat_dim = num_streams * hidden_dim
+    wd = torch.randn(rank, flat_dim, device=device, dtype=torch.bfloat16) * 0.2
+    wu = torch.randn(flat_dim, rank, device=device, dtype=torch.bfloat16) * 0.2
+    db = torch.randn(rank, device=device, dtype=torch.bfloat16) * 0.2
+
+    # 1. Constant config down_scale (e.g. 1/num_streams) compiles in 1 frame across dynamic rows.
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
+
+    def run_const(inp: torch.Tensor) -> torch.Tensor:
+        return hc_prepare(inp, wd, wu, down_bias=db, down_scale=0.25)
+
+    compiled_const = torch.compile(run_const, fullgraph=True, dynamic=True, backend=counter)
+    with torch.inference_mode():
+        for rows in (3, 4, 19, 48):
+            x = (
+                torch.randn(rows, num_streams, hidden_dim, device=device, dtype=torch.bfloat16)
+                * 0.5
+            )
+            got = compiled_const(x)
+            ref = hc_prepare_reference(x, wd, wu, down_bias=db, down_scale=0.25)
+            torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
+    assert counter.frame_count == 1
+
+    # 2. Varying runtime float argument traces fullgraph cleanly and still rejects NaN/inf.
+    torch.compiler.reset()
+
+    def run_var(inp: torch.Tensor, scale: float) -> torch.Tensor:
+        return hc_prepare(inp, wd, wu, down_bias=db, down_scale=scale)
+
+    compiled_var = torch.compile(run_var, fullgraph=True, dynamic=True)
+    x4 = torch.randn(4, num_streams, hidden_dim, device=device, dtype=torch.bfloat16) * 0.5
+    with torch.inference_mode():
+        for sc in (0.5, 0.25, 0.125):
+            got = compiled_var(x4, sc)
+            ref = hc_prepare_reference(x4, wd, wu, down_bias=db, down_scale=sc)
+            torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
+        for bad in (math.nan, math.inf, -math.inf):
+            with pytest.raises((ValueError, RuntimeError)):
+                compiled_var(x4, bad)
+
+    # 3. Compiled BF16 prefill with omitted down_scale=None stays on fused F.linear (no FP32 scale).
+    torch.compiler.reset()
+    captured: list[torch.fx.GraphModule] = []
+
+    def _capture(gm: torch.fx.GraphModule, _inputs: list[object]) -> object:
+        captured.append(gm)
+        return gm.forward
+
+    compiled_prefill = torch.compile(
+        lambda inp: hc_prepare(inp, wd, wu, down_bias=db),
+        fullgraph=True,
+        dynamic=False,
+        backend=_capture,
+    )
+    with torch.inference_mode():
+        x256 = torch.randn(256, num_streams, hidden_dim, device=device, dtype=torch.bfloat16) * 0.5
+        got256 = compiled_prefill(x256)
+        ref256 = hc_prepare_reference(x256, wd, wu, down_bias=db)
+        torch.testing.assert_close(got256, ref256, rtol=1e-2, atol=1e-2)
+    assert len(captured) == 1
+    assert not any(
+        node.op == "call_function" and node.target is torch.mm for node in captured[0].graph.nodes
+    )

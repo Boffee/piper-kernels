@@ -358,12 +358,12 @@ Pool and operator contract:
 
 ## Block-pooled sparse indexing
 
-`SparseIndexerKeyCache`, `update_sparse_indexer_keys_`, and `sparse_indexer_topk`
-(exported from `piper_kernels.attention`) provide reusable GPU block-key compression and
-fused ReLU-sum scoring + deterministic `topk_per_row` block selection for long-context
-sparse attention (such as Qwen4 QSA with `k_group=4`, `D_idx in {128, 256}`,
-`H_idx in {4, 16}` and DeepSeek DSA / Hy4 Flash with `k_group=1` and signed
-`head_weights`):
+`SparseIndexerKeyCache`, `sparse_indexer_storage_specs`, `update_sparse_indexer_keys_`,
+and `sparse_indexer_topk` (exported from `piper_kernels.attention`) provide reusable GPU
+block-key compression and fused ReLU-sum scoring + deterministic `topk_per_row` block
+selection for long-context sparse attention (such as Qwen4 QSA with `k_group=4`,
+`D_idx in {128, 256}`, `H_idx in {4, 16}` and DeepSeek DSA / Hy4 Flash with `k_group=1`
+and signed `head_weights`):
 
 ```python
 import torch
@@ -436,6 +436,20 @@ Key contracts:
   disjoint from selected blocks without duplication. Exact ties (including `0.0` ReLU
   ties) break deterministically by smaller block ID, and rows with
   `visible_blocks <= top_k` bypass scoring.
+- **Caller-managed storage, slicing & arenas:** `sparse_indexer_storage_specs` /
+  `SparseIndexerKeyCache.storage_specs` returns the exact `(shape, dtype)` dict of active
+  fields (omitting inactive `tail_*` / `key_scales`, all sharing dim 0 `batch_size`),
+  matching `SparseIndexerKeyCache.from_tensors(**views, k_group=...)` and
+  `cache.tensors()`. `SparseIndexerKeyCache` accepts non-overlapping strided `num_tokens`
+  and interleaved per-slot shared arena views (such as `piper_loader.PageCache`) across
+  eager execution and CUDA/HIP Graph capture (under `torch.compile` with `commit=True`,
+  keep strided `num_tokens` backed by an `int32` buffer because PyTorch functionalization
+  cannot view mutated 1-D strided `int32` views back to `uint8`); call
+  `cache.reset_()` after a fresh uninitialized allocation (not after restoring parked
+  state), and pass `cache.num_tokens.contiguous()` if reusing strided `num_tokens`
+  directly as `sparse_indexer_topk(..., query_offset=...)`. Use
+  `cache.slice(start, end)` for zero-copy batch-dimension views across all active fields
+  (including per-slot `cache.slice(slot, slot + 1).reset_()`).
 - **Targets & tracing:** `SparseIndexerKeyCache` allocation and wrapping support CPU
   host staging, `meta`, and GPU. Compute kernels require a supported CUDA or ROCm GPU
   (raising `ValueError` on CPU before mutating `cache`) and support `meta` / CUDA

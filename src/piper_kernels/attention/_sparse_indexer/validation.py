@@ -272,8 +272,7 @@ def validate_cache_tensors(
         raise ValueError(f"num_tokens must have dtype int32, got {counts.dtype}")
     if counts.ndim != 1 or counts.shape[0] != batch:
         raise ValueError(f"num_tokens must have shape ({batch},), got {tuple(counts.shape)}")
-    if not counts.is_contiguous():
-        raise ValueError("num_tokens must be contiguous")
+    _check_no_internal_overlap(counts, name="num_tokens")
 
     _validate_key_scales(
         key_scales,
@@ -309,7 +308,7 @@ def validate_cache_tensors(
     )
 
 
-def validate_cache_empty_args(
+def validate_cache_spec_args(
     batch_size: int,
     max_blocks: int,
     head_dim: int,
@@ -319,9 +318,8 @@ def validate_cache_empty_args(
     dtype: torch.dtype,
     tail_dtype: torch.dtype | None,
     rope_dtype: torch.dtype | None,
-    device: torch.device | str | None,
-) -> tuple[int, int, int, int, int | None, torch.dtype, torch.dtype, torch.device]:
-    """Validate arguments to ``SparseIndexerKeyCache.empty`` and return normalized values."""
+) -> tuple[int, int, int, int, int | None, torch.dtype, torch.dtype]:
+    """Validate arguments to ``sparse_indexer_storage_specs`` / ``SparseIndexerKeyCache.empty``."""
     resolved_batch = validate_nonnegative_int(
         batch_size, "SparseIndexerKeyCache batch_size must be a nonnegative integer"
     )
@@ -352,10 +350,6 @@ def validate_cache_empty_args(
             f"rope_dtype must be float16, bfloat16, or float32, got {resolved_rope_dtype}"
         )
 
-    if device is not None and not isinstance(device, (torch.device, str)):
-        raise TypeError(f"device must be torch.device, str, or None, got {device!r}")
-    target_device = torch.device("cpu" if device is None else device)
-
     resolved_rope: int | None = None
     if rope_dim is not None:
         checked_rope = _require_positive_int(rope_dim, name="rope_dim", maximum=resolved_d)
@@ -374,8 +368,47 @@ def validate_cache_empty_args(
         resolved_rope,
         resolved_tail_dtype,
         resolved_rope_dtype,
-        target_device,
     )
+
+
+def validate_cache_slice_bounds(
+    start: int,
+    end: int,
+    *,
+    batch: _SymInt,
+) -> tuple[int, int]:
+    """Validate batch-dimension ``[start:end]`` bounds for ``SparseIndexerKeyCache.slice``."""
+    resolved_start = validate_nonnegative_int(
+        start, "SparseIndexerKeyCache.slice start must be a nonnegative integer"
+    )
+    resolved_end = validate_nonnegative_int(
+        end, "SparseIndexerKeyCache.slice end must be a nonnegative integer"
+    )
+    if (
+        torch.compiler.is_compiling()
+        or isinstance(resolved_start, torch.SymInt)
+        or isinstance(resolved_end, torch.SymInt)
+        or isinstance(batch, torch.SymInt)
+    ):
+        torch._check(
+            resolved_start <= resolved_end,
+            lambda: "SparseIndexerKeyCache.slice requires start <= end",
+        )
+        torch._check(
+            resolved_end <= batch,
+            lambda: "SparseIndexerKeyCache.slice end must be <= batch_size",
+        )
+    else:
+        if resolved_start > resolved_end:
+            raise ValueError(
+                f"SparseIndexerKeyCache.slice requires start <= end, "
+                f"got start={resolved_start}, end={resolved_end}"
+            )
+        if resolved_end > batch:
+            raise ValueError(
+                f"SparseIndexerKeyCache.slice end ({resolved_end}) exceeds batch_size ({batch})"
+            )
+    return resolved_start, resolved_end
 
 
 def supports_sparse_indexer_target(device: torch.device) -> bool:
@@ -689,7 +722,8 @@ __all__ = [
     "require_bool",
     "require_supported_sparse_indexer_device",
     "supports_sparse_indexer_target",
-    "validate_cache_empty_args",
+    "validate_cache_slice_bounds",
+    "validate_cache_spec_args",
     "validate_cache_tensors",
     "validate_topk_inputs",
     "validate_update_keys_inputs",

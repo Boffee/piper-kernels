@@ -330,7 +330,7 @@ def hc_down_int8_tc_kernel(
     tl.store(partials_ptr + out_base, res, mask=m_mask[:, None] & n_mask[None, :])
 
 
-@triton.jit(do_not_specialize=["total_rows"])
+@triton.jit(do_not_specialize=["total_rows", "down_scale"])
 def hc_reduce_rot_quant_kernel(
     partials_ptr,
     down_bias_ptr,
@@ -344,6 +344,7 @@ def hc_reduce_rot_quant_kernel(
     num_streams,
     n_down,
     active_split_k,
+    down_scale,
     use_silu: tl.constexpr,
     has_down_bias: tl.constexpr,
     has_inj: tl.constexpr,
@@ -394,6 +395,7 @@ def hc_reduce_rot_quant_kernel(
                 other=0.0,
             )
             h += tl.sum(p, axis=0)
+    h = h * down_scale
     if has_down_bias:
         h = h + tl.load(down_bias_ptr + r_i64, mask=r_mask, other=0.0).to(tl.float32)
     if use_silu:

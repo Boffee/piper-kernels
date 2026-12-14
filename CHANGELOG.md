@@ -5,6 +5,19 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.attention`: added `sparse_indexer_storage_specs` /
+  `SparseIndexerKeyCache.storage_specs`, `SparseIndexerKeyCache.slice(start, end)`, and
+  `SparseIndexerKeyCache.tensors()`, plus strided `num_tokens` and interleaved per-slot
+  arena support so `SparseIndexerKeyCache` can be backed directly by caller-managed slabs
+  such as `piper_loader.PageCache` (#706).
+- `piper_kernels.ops`: added optional `down_scale: float | None = None` (default `1.0`)
+  to `hc_prepare` across all dense and `ConvRotInt8Tensor` paths (scaling
+  `x @ down_weight.T` in FP32 before `down_bias` and `activation` without scaling
+  `inject_logits`) so callers can pass `1.0 / num_streams` without pre-scaling weights on
+  CPU (#706).
+
 ## [0.10.0rc6] - 2026-12-11
 
 Sixth release candidate for `0.10.0` standardizing public APIs, domain namespaces, and zero-`Any`

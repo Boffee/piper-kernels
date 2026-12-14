@@ -11,12 +11,13 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     INT64_MAX,
     require_int_in_range,
+    tensors_may_overlap,
     validate_positive_finite_float,
 )
 from piper_kernels.attention._validation import validate_attention_gate
 from piper_kernels.weights._convrot._prepare import validate_convrot_prep_args
 
-from ._overlap import _input_overlaps_pool_tensor, _SymInt
+from ._overlap import _SymInt
 from ._pool import (
     _require_bool,
     _require_tensor,
@@ -200,7 +201,7 @@ def validate_trellis_freeze_before_mutating(
     if not torch.compiler.is_compiling():
         for read_name, read_tensor in (("key", key), ("value", value), ("page_ids", page_ids)):
             for pool_name, pool_tensor in zip(_TRELLIS_POOL_FIELD_NAMES, pool_tensors, strict=True):
-                if _input_overlaps_pool_tensor(read_tensor, pool_tensor):
+                if tensors_may_overlap(read_tensor, pool_tensor):
                     raise ValueError(f"{read_name} must not overlap {pool_name} in storage")
 
     _require_supported_trellis_kv_device(
