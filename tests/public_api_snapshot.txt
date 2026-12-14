@@ -281,6 +281,7 @@ class QuantizedWeight(Tensor):
   classmethod from_storage(cls, tensors: Mapping[str, torch.Tensor], metadata: Mapping[str, object]) -> Self
   classmethod implements(cls, aten_ops: object | Sequence[object]) -> Callable[[Fn], Fn]
   classmethod implements_torch_function(cls, torch_fns: object | Sequence[object]) -> Callable[[Fn], Fn]
+  classmethod stack_plan(cls, weights: Sequence[QuantizedWeight], dim: int = 0, *, cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None = None) -> StoragePlan
   def __init__(self, *args: object, **kwargs: object) -> None
   def align_storage_layout(self, target: QuantizedWeight) -> Self
   def align_storage_layout_plan(self, target: QuantizedWeight) -> StoragePlan | None

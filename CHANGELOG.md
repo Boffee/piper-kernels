@@ -5,6 +5,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.weights`: extended `QuantizedWeight.cat_plan` and `torch.cat(..., dim=0)` to 3-D
+  `[num_slots, out, in]` weights and added 2-D→3-D slot promotion via `weight.unsqueeze(0)`,
+  `torch.stack(..., dim=0)`, and zero-payload-I/O `QuantizedWeight.stack_plan(weights, dim=0,
+  cpu_slots=...)` across `ConvRotInt8Tensor` and `ConvRotTrellisTensor`, including automatic
+  uniform + variable-row Trellis layout alignment, per-slot run coalescing, and 8-byte
+  `slot_offsets` alignment for `block_size == 256` (#726).
+
 ## [0.10.0rc7] - 2026-12-14
 
 Seventh release candidate for `0.10.0` adding zero-payload-I/O quantized weight planning

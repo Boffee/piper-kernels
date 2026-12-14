@@ -549,36 +549,58 @@ def _pin_memory_dispatch(
     )
 
 
-def _validate_cat_weights(
+def _validate_shared_merge_attrs(
     cls: type[QuantizedWeight],
     weights: tuple[QuantizedWeight, ...],
+    *,
+    op_name: str,
 ) -> None:
     first = weights[0]
     device = first.device
     dtype = first.dtype
-    in_features = first.shape[1]
     first_attrs = first._export_metadata()
     for weight in weights:
         weight._validate_storage_for_export()
         if weight.device != device:
             raise ValueError(
-                f"{cls.__name__} cat requires all weights on {device}, got {weight.device}"
+                f"{cls.__name__} {op_name} requires all weights on {device}, got {weight.device}"
             )
         if weight.dtype is not dtype:
             raise ValueError(
-                f"{cls.__name__} cat requires matching logical dtype {dtype}, got {weight.dtype}"
-            )
-        if weight.shape[1] != in_features:
-            raise ValueError(
-                f"{cls.__name__} cat requires matching in_features {in_features}, "
-                f"got {weight.shape[1]}"
+                f"{cls.__name__} {op_name} requires matching logical dtype {dtype}, "
+                f"got {weight.dtype}"
             )
         attrs = weight._export_metadata()
         if attrs != first_attrs:
             raise ValueError(
-                f"{cls.__name__} cat requires matching quantization metadata: "
+                f"{cls.__name__} {op_name} requires matching quantization metadata: "
                 f"{first_attrs} vs {attrs}"
             )
+
+
+def _validate_merge_types(
+    tensors: tuple[object, ...],
+    *,
+    op_verb: str,
+    expected_cls: type[QuantizedWeight] | None,
+) -> tuple[type[QuantizedWeight], tuple[QuantizedWeight, ...]]:
+    first = tensors[0]
+    if not isinstance(first, QuantizedWeight):
+        other = next((t for t in tensors if isinstance(t, QuantizedWeight)), None)
+        if other is not None:
+            raise NotImplementedError(
+                f"cannot {op_verb} {type(first).__name__} with {type(other).__name__}"
+            )
+        raise TypeError(f"expected QuantizedWeight entries, got {type(first).__name__}")
+    cls = type(first) if expected_cls is None else expected_cls
+    if type(first) is not cls:
+        raise NotImplementedError(f"cannot {op_verb} {cls.__name__} with {type(first).__name__}")
+    for tensor in tensors[1:]:
+        if type(tensor) is not cls:
+            raise NotImplementedError(
+                f"cannot {op_verb} {cls.__name__} with {type(tensor).__name__}"
+            )
+    return cls, cast(tuple[QuantizedWeight, ...], tensors)
 
 
 def _validate_cat_args(
@@ -592,37 +614,99 @@ def _validate_cat_args(
     if type(dim) is not int:
         raise TypeError("quantized weight cat dim must be a concrete integer")
 
-    first = tensors[0]
-    if not isinstance(first, QuantizedWeight):
-        other = next((t for t in tensors if isinstance(t, QuantizedWeight)), None)
-        if other is not None:
-            raise NotImplementedError(
-                f"cannot concatenate {type(first).__name__} with {type(other).__name__}"
-            )
-        raise TypeError(f"expected QuantizedWeight entries, got {type(first).__name__}")
-    cls = type(first) if expected_cls is None else expected_cls
-    if type(first) is not cls:
-        raise NotImplementedError(f"cannot concatenate {cls.__name__} with {type(first).__name__}")
-    for tensor in tensors[1:]:
-        if type(tensor) is not cls:
-            raise NotImplementedError(
-                f"cannot concatenate {cls.__name__} with {type(tensor).__name__}"
-            )
-
-    weights = cast(tuple[QuantizedWeight, ...], tensors)
+    cls, weights = _validate_merge_types(tensors, op_verb="concatenate", expected_cls=expected_cls)
     for weight in weights:
         require_untransposed(weight, "cat")
-        if weight.ndim != 2:
-            raise NotImplementedError(f"{cls.__name__} cat requires 2-D weights")
-    if dim not in (-2, -1, 0, 1):
-        raise IndexError("dimension out of range for a 2-D quantized weight")
-    if dim % 2 != 0:
+        if weight.ndim not in (2, 3):
+            raise NotImplementedError(f"{cls.__name__} cat requires 2-D or 3-D weights")
+    ndim = weights[0].ndim
+    for weight in weights[1:]:
+        if weight.ndim != ndim:
+            raise ValueError(
+                f"{cls.__name__} cat requires all weights to have the same ndim, "
+                f"got {ndim} and {weight.ndim}"
+            )
+    if dim < -ndim or dim >= ndim:
+        raise IndexError(f"dimension out of range for a {ndim}-D quantized weight")
+    if dim % ndim != 0:
+        axis_desc = "output rows" if ndim == 2 else "slots"
         raise NotImplementedError(
-            f"{cls.__name__} cat only supports dim=0 (output rows), got dim={dim}"
+            f"{cls.__name__} cat only supports dim=0 ({axis_desc}), got dim={dim}"
         )
 
-    _validate_cat_weights(cls, weights)
+    _validate_shared_merge_attrs(cls, weights, op_name="cat")
+    first = weights[0]
+    for weight in weights[1:]:
+        if ndim == 2:
+            if weight.shape[1] != first.shape[1]:
+                raise ValueError(
+                    f"{cls.__name__} cat requires matching in_features {first.shape[1]}, "
+                    f"got {weight.shape[1]}"
+                )
+        elif weight.shape[1:] != first.shape[1:]:
+            raise ValueError(
+                f"{cls.__name__} cat requires matching per-slot shape {tuple(first.shape[1:])}, "
+                f"got {tuple(weight.shape[1:])}"
+            )
     return cls, weights
+
+
+def _validate_stack_args(
+    tensors: tuple[object, ...],
+    dim: object,
+    *,
+    expected_cls: type[QuantizedWeight] | None = None,
+) -> tuple[type[QuantizedWeight], tuple[QuantizedWeight, ...]]:
+    if not tensors:
+        raise RuntimeError("torch.stack(): expected a non-empty list of Tensors")
+    if type(dim) is not int:
+        raise TypeError("quantized weight stack dim must be a concrete integer")
+
+    cls, weights = _validate_merge_types(tensors, op_verb="stack", expected_cls=expected_cls)
+    for weight in weights:
+        require_untransposed(weight, "stack")
+        if weight.ndim != 2:
+            raise NotImplementedError(f"{cls.__name__} stack requires 2-D weights")
+    if dim not in (-3, -2, -1, 0, 1, 2):
+        raise IndexError("dimension out of range for stacking 2-D quantized weights")
+    if dim % 3 != 0:
+        raise NotImplementedError(
+            f"{cls.__name__} stack only supports dim=0 (slots), got dim={dim}"
+        )
+
+    _validate_shared_merge_attrs(cls, weights, op_name="stack")
+    first_shape = tuple(weights[0].shape)
+    for weight in weights[1:]:
+        if tuple(weight.shape) != first_shape:
+            raise ValueError(
+                f"{cls.__name__} stack requires matching shape {first_shape}, "
+                f"got {tuple(weight.shape)}"
+            )
+    return cls, weights
+
+
+def _validate_plan_inputs(
+    cls: type[QuantizedWeight],
+    weights: tuple[QuantizedWeight, ...],
+    cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
+    *,
+    operation: str,
+) -> tuple[Mapping[str, torch.Tensor] | None, ...] | None:
+    for weight in weights:
+        exported = weight._export_storage_tensors()
+        if any(not tensor.is_contiguous() for tensor in exported.values()):
+            raise ValueError(f"{cls.__name__} {operation} requires contiguous storage")
+    if cpu_slots is None:
+        return None
+    if isinstance(cpu_slots, (str, bytes, bytearray)) or not isinstance(cpu_slots, Sequence):
+        raise TypeError(f"{operation} cpu_slots must be a sequence or None")
+    resolved = tuple(cpu_slots)
+    if len(resolved) != len(weights):
+        raise ValueError(
+            f"{cls.__name__} {operation} cpu_slots length ({len(resolved)}) != "
+            f"weights length ({len(weights)})"
+        )
+    return resolved
 
 
 def _cat_dispatch(
@@ -634,7 +718,21 @@ def _cat_dispatch(
     tensors = tuple(args[0])
     dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
     cls, weights = _validate_cat_args(tensors, dim)
+    if weights[0].ndim == 3:
+        return cls._concat_slots(weights)
     return cls._concat_rows(weights)
+
+
+def _stack_dispatch(
+    _func: Callable[..., torch.Tensor],
+    _types: tuple[type, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> torch.Tensor:
+    tensors = tuple(args[0])
+    dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
+    cls, weights = _validate_stack_args(tensors, dim)
+    return cls._stack_slots(weights)
 
 
 class QuantizedWeight(torch.Tensor):
@@ -1020,6 +1118,30 @@ class QuantizedWeight(torch.Tensor):
         )
 
     @classmethod
+    def _cat_slots_plan(
+        cls,
+        weights: Sequence[QuantizedWeight],
+        *,
+        cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
+    ) -> StoragePlan:
+        del weights, cpu_slots
+        raise NotImplementedError(
+            f"{cls.__name__} does not implement declarative 3-D slot concatenation"
+        )
+
+    @classmethod
+    def _stack_slots_plan(
+        cls,
+        weights: Sequence[QuantizedWeight],
+        *,
+        cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
+    ) -> StoragePlan:
+        del weights, cpu_slots
+        raise NotImplementedError(
+            f"{cls.__name__} does not implement declarative 2-D to 3-D slot stacking"
+        )
+
+    @classmethod
     def cat_plan(
         cls,
         weights: Sequence[QuantizedWeight],
@@ -1027,7 +1149,7 @@ class QuantizedWeight(torch.Tensor):
         *,
         cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None = None,
     ) -> StoragePlan:
-        """Compute a zero-I/O :class:`StoragePlan` concatenating 2-D weights along ``dim=0``."""
+        """Compute a zero-I/O :class:`StoragePlan` concatenating 2-D or 3-D weights on ``dim=0``."""
         if isinstance(weights, (str, bytes, bytearray)) or not isinstance(weights, Sequence):
             raise TypeError("cat_plan weights must be a sequence of QuantizedWeight")
         resolved_cls, resolved_weights = _validate_cat_args(
@@ -1035,27 +1157,47 @@ class QuantizedWeight(torch.Tensor):
             dim,
             expected_cls=None if cls is QuantizedWeight else cls,
         )
-        if resolved_cls._cat_rows_plan is QuantizedWeight._cat_rows_plan:
+        is_3d = resolved_weights[0].ndim == 3
+        if is_3d:
+            if resolved_cls._cat_slots_plan is QuantizedWeight._cat_slots_plan:
+                raise NotImplementedError(
+                    f"{resolved_cls.__name__} does not implement declarative 3-D slot concatenation"
+                )
+        elif resolved_cls._cat_rows_plan is QuantizedWeight._cat_rows_plan:
             raise NotImplementedError(
                 f"{resolved_cls.__name__} does not implement declarative row concatenation"
             )
-        for weight in resolved_weights:
-            exported = weight._export_storage_tensors()
-            if any(not tensor.is_contiguous() for tensor in exported.values()):
-                raise ValueError(f"{resolved_cls.__name__} cat_plan requires contiguous storage")
-        resolved_cpu_slots: tuple[Mapping[str, torch.Tensor] | None, ...] | None = None
-        if cpu_slots is not None:
-            if isinstance(cpu_slots, (str, bytes, bytearray)) or not isinstance(
-                cpu_slots, Sequence
-            ):
-                raise TypeError("cat_plan cpu_slots must be a sequence or None")
-            resolved_cpu_slots = tuple(cpu_slots)
-            if len(resolved_cpu_slots) != len(resolved_weights):
-                raise ValueError(
-                    f"{resolved_cls.__name__} cat_plan cpu_slots length "
-                    f"({len(resolved_cpu_slots)}) != weights length ({len(resolved_weights)})"
-                )
+        resolved_cpu_slots = _validate_plan_inputs(
+            resolved_cls, resolved_weights, cpu_slots, operation="cat_plan"
+        )
+        if is_3d:
+            return resolved_cls._cat_slots_plan(resolved_weights, cpu_slots=resolved_cpu_slots)
         return resolved_cls._cat_rows_plan(resolved_weights, cpu_slots=resolved_cpu_slots)
+
+    @classmethod
+    def stack_plan(
+        cls,
+        weights: Sequence[QuantizedWeight],
+        dim: int = 0,
+        *,
+        cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None = None,
+    ) -> StoragePlan:
+        """Compute a zero-I/O :class:`StoragePlan` stacking 2-D weights into 3-D on ``dim=0``."""
+        if isinstance(weights, (str, bytes, bytearray)) or not isinstance(weights, Sequence):
+            raise TypeError("stack_plan weights must be a sequence of QuantizedWeight")
+        resolved_cls, resolved_weights = _validate_stack_args(
+            tuple(weights),
+            dim,
+            expected_cls=None if cls is QuantizedWeight else cls,
+        )
+        if resolved_cls._stack_slots_plan is QuantizedWeight._stack_slots_plan:
+            raise NotImplementedError(
+                f"{resolved_cls.__name__} does not implement declarative 2-D to 3-D slot stacking"
+            )
+        resolved_cpu_slots = _validate_plan_inputs(
+            resolved_cls, resolved_weights, cpu_slots, operation="stack_plan"
+        )
+        return resolved_cls._stack_slots_plan(resolved_weights, cpu_slots=resolved_cpu_slots)
 
     def empty_active[TargetTensor: torch.Tensor](
         self,
@@ -1251,6 +1393,11 @@ class QuantizedWeight(torch.Tensor):
     def _transpose(self) -> Self:
         raise NotImplementedError
 
+    def _unsqueeze_slot(self) -> Self:
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement 2-D to 3-D slot promotion"
+        )
+
     def _shard(self, dim: int, start: int, length: int) -> Self:
         del dim, start, length
         raise NotImplementedError(
@@ -1261,6 +1408,16 @@ class QuantizedWeight(torch.Tensor):
     def _concat_rows(cls, weights: Sequence[QuantizedWeight]) -> Self:
         del weights
         raise NotImplementedError(f"{cls.__name__} does not implement row concatenation")
+
+    @classmethod
+    def _concat_slots(cls, weights: Sequence[QuantizedWeight]) -> Self:
+        del weights
+        raise NotImplementedError(f"{cls.__name__} does not implement 3-D slot concatenation")
+
+    @classmethod
+    def _stack_slots(cls, weights: Sequence[QuantizedWeight]) -> Self:
+        del weights
+        raise NotImplementedError(f"{cls.__name__} does not implement 2-D to 3-D slot stacking")
 
     def to(self, *args: object, **kwargs: object) -> Self:
         """Preserve explicit-copy semantics hidden by ``aten._to_copy``."""
@@ -1291,6 +1448,8 @@ QuantizedWeight.implements(torch.ops.aten._to_copy.default)(_to_copy_dispatch)
 QuantizedWeight.implements(torch.ops.aten.copy_.default)(_copy_dispatch)
 QuantizedWeight.implements(torch.ops.aten.cat.default)(_cat_dispatch)
 QuantizedWeight.implements(torch.ops.aten.cat.out)(unsupported_operation_dispatch)
+QuantizedWeight.implements(torch.ops.aten.stack.default)(_stack_dispatch)
+QuantizedWeight.implements(torch.ops.aten.stack.out)(unsupported_operation_dispatch)
 QuantizedWeight.implements(torch.ops.aten.is_pinned.default)(_is_pinned_dispatch)
 QuantizedWeight.implements(torch.ops.aten._pin_memory.default)(_pin_memory_dispatch)
 QuantizedWeight.implements_torch_function(torch._has_compatible_shallow_copy_type)(

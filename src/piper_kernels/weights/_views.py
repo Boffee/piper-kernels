@@ -43,6 +43,30 @@ def _transpose_dispatch(
     return cast(torch.Tensor, return_and_correct_aliasing(func, args, kwargs, viewed))
 
 
+def _unsqueeze_dispatch(
+    func: Callable[..., torch.Tensor],
+    _types: tuple[type, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> torch.Tensor:
+    weight = cast("QuantizedWeight", args[0])
+    dim = args[1]
+    if type(dim) is not int:
+        raise TypeError("quantized weight unsqueeze dim must be a concrete integer")
+    require_untransposed(weight, "unsqueeze")
+    if weight.ndim != 2:
+        raise NotImplementedError(f"{type(weight).__name__} unsqueeze requires a 2-D weight")
+    if dim not in (-3, -2, -1, 0, 1, 2):
+        raise IndexError("dimension out of range for a 2-D quantized weight")
+    if dim % 3 != 0:
+        raise NotImplementedError(
+            f"{type(weight).__name__} unsqueeze only supports dim=0 (slot promotion), got dim={dim}"
+        )
+    weight._validate_storage_for_export()
+    viewed = weight._unsqueeze_slot()
+    return cast(torch.Tensor, return_and_correct_aliasing(func, args, kwargs, viewed))
+
+
 def _same_shape_view_dispatch(
     func: Callable[..., torch.Tensor],
     _types: tuple[type, ...],
@@ -67,26 +91,33 @@ def _as_strided_dispatch(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> torch.Tensor:
-    """Support AOTAutograd replay of an alias or a matrix transpose."""
+    """Support AOTAutograd replay of an alias, matrix transpose, or 2-D slot promotion."""
     tensor = cast(QuantizedWeight, args[0])
     shape, strides = args[1:3]
     offset = args[3] if len(args) > 3 else kwargs.get("storage_offset")
+    same_offset = offset is None or offset == tensor.storage_offset()
     if (
         tensor.ndim == 2
         and tuple(shape) == tuple(reversed(tensor.shape))
         and tuple(strides) == tuple(reversed(tensor.stride()))
-        and (offset is None or offset == tensor.storage_offset())
+        and same_offset
     ):
         viewed = tensor._transpose()
         return cast(torch.Tensor, return_and_correct_aliasing(func, args, kwargs, viewed))
     if (
-        tuple(shape) != tuple(tensor.shape)
-        or tuple(strides) != tensor.stride()
-        or (offset is not None and offset != tensor.storage_offset())
+        tensor.ndim == 2
+        and not tensor.transposed
+        and tuple(shape) == (1, *tensor.shape)
+        and tuple(strides)[1:] == tensor.stride()
+        and same_offset
     ):
+        tensor._validate_storage_for_export()
+        viewed = tensor._unsqueeze_slot()
+        return cast(torch.Tensor, return_and_correct_aliasing(func, args, kwargs, viewed))
+    if tuple(shape) != tuple(tensor.shape) or tuple(strides) != tensor.stride() or not same_offset:
         raise NotImplementedError(
             f"{type(tensor).__name__} only supports as_strided for an unchanged layout "
-            "or a matrix transpose, with unchanged storage offset"
+            "or a matrix transpose (or 2-D to 3-D slot promotion), with unchanged storage offset"
         )
     return _alias(func, args, kwargs)
 
@@ -131,6 +162,7 @@ def register_view_ops(cls: type[QuantizedWeight]) -> None:
     cls.implements([aten.view.default, aten.view_as.default])(_same_shape_view_dispatch)
     cls.implements(aten.as_strided.default)(_as_strided_dispatch)
     cls.implements([aten.t.default, aten.transpose.int, aten.permute.default])(_transpose_dispatch)
+    cls.implements(aten.unsqueeze.default)(_unsqueeze_dispatch)
     cls.implements(aten.clone.default)(_clone_dispatch)
     cls.implements(aten.contiguous.default)(_contiguous_dispatch)
     cls.implements_torch_function(torch.Tensor.contiguous)(_contiguous_dispatch)

@@ -11,12 +11,12 @@ from _accelerators import (
     convrot_int8_w8a8_available,
     trellis_encoder_available,
 )
-from _trellis_fixtures import make_trellis_2d
+from _trellis_fixtures import make_trellis_2d, make_trellis_3d
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.ops import linear as piper_linear
-from piper_kernels.ops import prepare_input
+from piper_kernels.ops import moe_ffn, prepare_input
 from piper_kernels.weights import (
     ConvRotInt8Tensor,
     ConvRotTrellisTensor,
@@ -463,11 +463,13 @@ def test_cat_error_contracts() -> None:
     with pytest.raises(NotImplementedError, match="transposed"):
         torch.cat([t0.t(), t0], dim=0)
 
-    stacked_i = ConvRotInt8Tensor.from_hp(
-        torch.randn(2, 8, 128, dtype=torch.bfloat16), group_size=64
+    conv_i = ConvRotInt8Tensor.from_hp(
+        torch.randn(4, 64, 3, 3, 3, dtype=torch.float16),
+        group_size=64,
+        act_per_tensor_scale=torch.tensor(0.05, dtype=torch.float32),
     )
-    with pytest.raises(NotImplementedError, match="2-D"):
-        torch.cat([stacked_i, stacked_i], dim=0)
+    with pytest.raises(NotImplementedError, match="2-D or 3-D"):
+        torch.cat([conv_i, conv_i], dim=0)
 
     with pytest.raises(NotImplementedError, match="cannot concatenate"):
         torch.cat([dense, i0], dim=0)
@@ -525,6 +527,17 @@ def test_polymorphic_shard_and_cat_base_hooks() -> None:
         shard_quantized_weight(stub, dim=0, start=0, length=2)
     with pytest.raises(NotImplementedError, match="row concatenation"):
         torch.cat([stub, stub], dim=0)
+    with pytest.raises(NotImplementedError, match="slot stacking"):
+        torch.stack([stub, stub], dim=0)
+    with pytest.raises(NotImplementedError, match="slot stacking"):
+        QuantizedWeight.stack_plan([stub, stub], dim=0)
+    with pytest.raises(NotImplementedError, match="slot promotion"):
+        stub._unsqueeze_slot()
+    stub_3d = _StubWeight(torch.zeros((2, 4, 16), dtype=torch.bfloat16))
+    with pytest.raises(NotImplementedError, match="3-D slot concatenation"):
+        torch.cat([stub_3d, stub_3d], dim=0)
+    with pytest.raises(NotImplementedError, match="3-D slot concatenation"):
+        QuantizedWeight.cat_plan([stub_3d, stub_3d], dim=0)
 
 
 @pytest.mark.gpu
@@ -667,3 +680,386 @@ def test_cuda_trellis_cat_linear_and_compile_parity(mode: str) -> None:
             compiled_out = compiled_linear(x, merged, bias_cat)
             torch.testing.assert_close(eager_out, expected, rtol=1e-2, atol=1e-2)
             torch.testing.assert_close(compiled_out, eager_out, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dim", [0, -3])
+def test_unsqueeze_2d_to_3d_int8_and_trellis_cpu_meta_fake_and_inference_mode(dim: int) -> None:
+    i8 = _int8_weight(rows=16, features=128, group_size=64, seed=201)
+    t_u = make_trellis_2d(
+        16, 128, block_size=64, group_size=64, bytes_per_block=28, uniform_2d=True, seed=202
+    )
+    t_v = _trellis_weight(
+        rows=16,
+        features=128,
+        block_size=64,
+        group_size=64,
+        widths=(16, 32),
+        base_offset=12,
+        seed=203,
+    )
+    for weight in (i8, t_u, t_v):
+        ref = weight.dequantize(torch.float32).unsqueeze(0)
+        for inf in (False, True):
+            with torch.inference_mode(inf):
+                promoted = weight.unsqueeze(dim)
+                assert promoted.shape == (1, 16, 128)
+                assert torch._C._is_alias_of(promoted, weight)
+                torch.testing.assert_close(promoted.dequantize(torch.float32), ref, rtol=0, atol=0)
+        promoted_meta = weight.to("meta").unsqueeze(dim)
+        assert promoted_meta.shape == (1, 16, 128)
+        assert promoted_meta.device.type == "meta"
+        with FakeTensorMode() as mode:
+            promoted_fake = mode.from_tensor(weight).unsqueeze(dim)
+            assert promoted_fake.shape == (1, 16, 128)
+
+    u_t_u = t_u.unsqueeze(dim)
+    assert "row_offsets" not in u_t_u.as_storage()[0]
+    assert "slot_offsets" not in u_t_u.as_storage()[0]
+    u_t_v = t_v.unsqueeze(dim)
+    assert int(u_t_v.row_offsets[0, 0].item()) == 0
+    assert u_t_v.slot_offsets is not None
+    assert u_t_v.slot_offsets.tolist() == [0]
+    u_t_v.validate_cpu_slots({"row_offsets": u_t_v.row_offsets, "slot_offsets": u_t_v.slot_offsets})
+
+
+def test_3d_cat_unsqueeze_and_stack_error_contracts() -> None:
+    i8 = _int8_weight(rows=8, features=128, group_size=64, seed=210)
+    i8_static = _int8_weight(
+        rows=8,
+        features=128,
+        group_size=64,
+        act_per_tensor_scale=torch.tensor(0.2, dtype=torch.float32),
+        seed=211,
+    )
+    t_static = _trellis_weight(
+        rows=8,
+        features=128,
+        block_size=64,
+        group_size=64,
+        act_per_tensor_scale=torch.tensor(0.2, dtype=torch.float32),
+        seed=212,
+    )
+    i8_3d = i8.unsqueeze(0)
+
+    for bad_dim in (1, 2, -2, -1):
+        with pytest.raises(NotImplementedError, match="dim=0"):
+            i8.unsqueeze(bad_dim)
+        with pytest.raises(NotImplementedError, match="dim=0"):
+            torch.stack([i8, i8], dim=bad_dim)
+    for oob_dim in (3, -4):
+        with pytest.raises(IndexError, match="out of range"):
+            i8.unsqueeze(oob_dim)
+        with pytest.raises(IndexError, match="out of range"):
+            torch.stack([i8, i8], dim=oob_dim)
+    with pytest.raises(NotImplementedError, match="transposed"):
+        i8.t().unsqueeze(0)
+    with pytest.raises(NotImplementedError, match="2-D"):
+        i8_3d.unsqueeze(0)
+    with pytest.raises(NotImplementedError, match="2-D"):
+        torch.stack([i8_3d, i8_3d], dim=0)
+    with pytest.raises(NotImplementedError, match=r"aten\.stack\.out"):
+        torch.stack([i8, i8], dim=0, out=torch.empty(2, 8, 128, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="act_per_tensor_scale"):
+        i8_static.unsqueeze(0)
+    with pytest.raises(ValueError, match="act_per_tensor_scale"):
+        t_static.unsqueeze(0)
+    with pytest.raises(ValueError, match="act_per_tensor_scale"):
+        torch.stack([i8_static], dim=0)
+    with pytest.raises(ValueError, match="act_per_tensor_scale"):
+        torch.stack([t_static], dim=0)
+    with pytest.raises(ValueError, match="matching shape"):
+        torch.stack([i8, _int8_weight(rows=16, features=128, group_size=64)], dim=0)
+    with pytest.raises(ValueError, match="same ndim"):
+        torch.cat([i8_3d, i8], dim=0)
+    with pytest.raises(ValueError, match="per-slot shape"):
+        torch.cat(
+            [i8_3d, _int8_weight(rows=16, features=128, group_size=64).unsqueeze(0)],
+            dim=0,
+        )
+    for bad_3d_dim in (1, 2, -2, -1):
+        with pytest.raises(NotImplementedError, match="dim=0"):
+            torch.cat([i8_3d, i8_3d], dim=bad_3d_dim)
+    for oob_3d_dim in (3, -4):
+        with pytest.raises(IndexError, match="out of range"):
+            torch.cat([i8_3d, i8_3d], dim=oob_3d_dim)
+
+
+@pytest.mark.parametrize("dim", [0, -3])
+def test_stack_and_3d_cat_int8_and_trellis_cpu_meta_and_outer_strided_slabs(dim: int) -> None:
+    i_list = [_int8_weight(rows=16, features=128, group_size=64, seed=220 + k) for k in range(3)]
+    stacked_i = torch.stack(i_list, dim=dim)
+    assert stacked_i.shape == (3, 16, 128)
+    torch.testing.assert_close(
+        stacked_i.dequantize(torch.float32),
+        torch.stack([w.dequantize(torch.float32) for w in i_list], dim=0),
+        rtol=0,
+        atol=0,
+    )
+    appended_i = torch.cat([stacked_i, i_list[0].unsqueeze(0)], dim=dim)
+    assert appended_i.shape == (4, 16, 128)
+    torch.testing.assert_close(
+        appended_i.dequantize(torch.float32),
+        torch.cat(
+            [stacked_i.dequantize(torch.float32), i_list[0].dequantize(torch.float32).unsqueeze(0)],
+            dim=0,
+        ),
+        rtol=0,
+        atol=0,
+    )
+
+    # Outer-strided 1-DMA uniform 3-D Trellis slab must strip stride padding on eager torch.cat.
+    u3d_a = make_trellis_3d(
+        2, 8, 256, block_size=256, group_size=64, bytes_per_block=64, uniform_3d=True, seed=230
+    )
+    u3d_b = make_trellis_3d(
+        2, 8, 256, block_size=256, group_size=64, bytes_per_block=64, uniform_3d=True, seed=231
+    )
+    st_a, meta_a = u3d_a.as_storage()
+    slab = torch.full((2, 8 * 64 + 64), 0xAB, dtype=torch.uint8)
+    slab[:, : 8 * 64].copy_(st_a["bitstreams"].view(2, -1))
+    strided_bs = slab[:, : 8 * 64].view(2, 8, 64)
+    u3d_strided = ConvRotTrellisTensor.from_storage(
+        {"bitstreams": strided_bs, "block_scales": st_a["block_scales"], "scale": st_a["scale"]},
+        meta_a,
+    )
+    cat_u = torch.cat([u3d_strided, u3d_b], dim=dim)
+    assert "row_offsets" not in cat_u.as_storage()[0]
+    torch.testing.assert_close(
+        cat_u.dequantize(torch.float32),
+        torch.cat([u3d_a.dequantize(torch.float32), u3d_b.dequantize(torch.float32)], dim=0),
+        rtol=0,
+        atol=0,
+    )
+
+    # Mixed variable-row routed 3-D + uniform 2-D shared.unsqueeze(0) + mixed stack on CPU & meta.
+    routed_v = make_trellis_3d(
+        3,
+        8,
+        256,
+        block_size=256,
+        group_size=64,
+        widths_per_slot=((48, 80), (64, 96), (32, 112)),
+        seed=235,
+    )
+    shared_u = make_trellis_2d(
+        8, 256, block_size=256, group_size=64, bytes_per_block=96, uniform_2d=True, seed=236
+    )
+    shared_v = _trellis_weight(
+        rows=8,
+        features=256,
+        block_size=256,
+        group_size=64,
+        widths=(48, 64),
+        base_offset=16,
+        seed=237,
+    )
+    merged_mix = torch.cat([routed_v, shared_u.unsqueeze(0)], dim=dim)
+    assert merged_mix.shape == (4, 8, 256)
+    assert merged_mix.slot_offsets is not None
+    assert bool((merged_mix.slot_offsets % 8 == 0).all())
+    merged_mix.validate_cpu_slots(
+        {"row_offsets": merged_mix.row_offsets, "slot_offsets": merged_mix.slot_offsets}
+    )
+    torch.testing.assert_close(
+        merged_mix.dequantize(torch.float32),
+        torch.cat(
+            [routed_v.dequantize(torch.float32), shared_u.dequantize(torch.float32).unsqueeze(0)],
+            dim=0,
+        ),
+        rtol=0,
+        atol=0,
+    )
+
+    stacked_mix = torch.stack([shared_u, shared_v], dim=dim)
+    assert stacked_mix.shape == (2, 8, 256)
+    assert stacked_mix.slot_offsets is not None
+    assert bool((stacked_mix.slot_offsets % 8 == 0).all())
+    torch.testing.assert_close(
+        stacked_mix.dequantize(torch.float32),
+        torch.stack(
+            [shared_u.dequantize(torch.float32), shared_v.dequantize(torch.float32)], dim=0
+        ),
+        rtol=0,
+        atol=0,
+    )
+    assert torch.cat([routed_v.to("meta"), shared_u.to("meta").unsqueeze(0)], dim=dim).shape == (
+        4,
+        8,
+        256,
+    )
+    assert torch.stack([shared_u.to("meta"), shared_v.to("meta")], dim=dim).shape == (2, 8, 256)
+
+
+def _scaled_int8_weight(
+    rows: int, features: int, *, group_size: int = 64, device: str = "cuda", seed: int
+) -> ConvRotInt8Tensor:
+    generator = torch.Generator().manual_seed(seed)
+    source = (torch.randn(rows, features, dtype=torch.bfloat16, generator=generator) * 0.1).to(
+        device
+    )
+    return ConvRotInt8Tensor.from_hp(source, group_size=group_size)
+
+
+@pytest.mark.gpu
+def test_cuda_3d_cat_stack_unsqueeze_moe_ffn_and_compile_parity() -> None:
+    if not convrot_int8_w8a8_available():
+        pytest.skip("requires a supported ConvRot INT8 GPU backend")
+    dev = torch.device("cuda")
+    hidden, inter, num_routed = 256, 256, 3
+
+    # 1. ConvRotInt8Tensor: stack 2-D experts + append 2-D shared.unsqueeze(0), eager & compile.
+    i8_gu_list = [
+        _scaled_int8_weight(2 * inter, hidden, seed=250 + k) for k in range(num_routed + 1)
+    ]
+    i8_dn_list = [_scaled_int8_weight(hidden, inter, seed=260 + k) for k in range(num_routed + 1)]
+    i8_gu_routed = torch.stack(i8_gu_list[:num_routed], dim=0)
+    i8_dn_routed = torch.stack(i8_dn_list[:num_routed], dim=0)
+    i8_gu_all = torch.cat([i8_gu_routed, i8_gu_list[-1].unsqueeze(0)], dim=0)
+    i8_dn_all = torch.cat([i8_dn_routed, i8_dn_list[-1].unsqueeze(0)], dim=0)
+
+    torch.compiler.reset()
+
+    @torch.compile(fullgraph=True, dynamic=True, options={"triton.cudagraphs": False})
+    def _compile_merge(routed: ConvRotInt8Tensor, shared: ConvRotInt8Tensor) -> torch.Tensor:
+        return torch.cat([routed, shared.unsqueeze(0)], dim=0)
+
+    @torch.compile(fullgraph=True, dynamic=True, options={"triton.cudagraphs": False})
+    def _compile_stack(a: ConvRotInt8Tensor, b: ConvRotInt8Tensor) -> torch.Tensor:
+        return torch.stack([a, b], dim=0)
+
+    @torch.compile(fullgraph=True, dynamic=True, options={"triton.cudagraphs": False})
+    def _compile_unsqueeze(w: QuantizedWeight) -> torch.Tensor:
+        return w.unsqueeze(0)
+
+    compiled_gu = _compile_merge(i8_gu_routed, i8_gu_list[-1])
+    torch.testing.assert_close(compiled_gu.dequantize(), i8_gu_all.dequantize(), rtol=0, atol=0)
+    compiled_stack = _compile_stack(i8_gu_list[0], i8_gu_list[1])
+    torch.testing.assert_close(
+        compiled_stack.dequantize(),
+        torch.stack(i8_gu_list[:2], dim=0).dequantize(),
+        rtol=0,
+        atol=0,
+    )
+    compiled_i8_unsq = _compile_unsqueeze(i8_gu_list[-1])
+    assert torch._C._is_alias_of(compiled_i8_unsq, i8_gu_list[-1])
+    torch.testing.assert_close(
+        compiled_i8_unsq.dequantize(), i8_gu_list[-1].unsqueeze(0).dequantize(), rtol=0, atol=0
+    )
+
+    # 2. ConvRotTrellisTensor: variable-row routed [E, ...] + uniform shared.unsqueeze(0).
+    t_gu_routed = make_trellis_3d(
+        num_routed,
+        2 * inter,
+        hidden,
+        block_size=256,
+        group_size=64,
+        widths_per_slot=((64, 96), (80, 112), (48, 80)),
+        device="cuda",
+        seed=270,
+    )
+    t_dn_routed = make_trellis_3d(
+        num_routed,
+        hidden,
+        inter,
+        block_size=256,
+        group_size=64,
+        widths_per_slot=((64, 96), (80, 112), (48, 80)),
+        device="cuda",
+        seed=271,
+    )
+    t_gu_shared = make_trellis_2d(
+        2 * inter,
+        hidden,
+        block_size=256,
+        group_size=64,
+        bytes_per_block=96,
+        uniform_2d=True,
+        device="cuda",
+        seed=272,
+    )
+    t_dn_shared = make_trellis_2d(
+        hidden,
+        inter,
+        block_size=256,
+        group_size=64,
+        bytes_per_block=96,
+        uniform_2d=True,
+        device="cuda",
+        seed=273,
+    )
+    t_gu_all = torch.cat([t_gu_routed, t_gu_shared.unsqueeze(0)], dim=0)
+    t_dn_all = torch.cat([t_dn_routed, t_dn_shared.unsqueeze(0)], dim=0)
+
+    gen = torch.Generator().manual_seed(275)
+    x = (torch.randn((4, hidden), dtype=torch.bfloat16, generator=gen) * 0.2).to(dev)
+    topk_ids = torch.tensor([[0, 2, 3], [1, 0, 3], [2, 1, 3], [0, 1, 3]], device=dev)
+    topk_w = torch.full((4, 3), 1.0 / 3.0, device=dev, dtype=torch.bfloat16)
+    routed_ids = torch.tensor([[0, 2, 1], [1, 0, 2], [2, 1, 0], [0, 1, 2]], device=dev)
+    shared_only_ids = torch.full((4, 1), num_routed, device=dev, dtype=torch.int64)
+    shared_only_w = torch.ones((4, 1), device=dev, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        for gu_all, dn_all, gu_routed, dn_routed, gu_shared, dn_shared in (
+            (i8_gu_all, i8_dn_all, i8_gu_routed, i8_dn_routed, i8_gu_list[-1], i8_dn_list[-1]),
+            (t_gu_all, t_dn_all, t_gu_routed, t_dn_routed, t_gu_shared, t_dn_shared),
+        ):
+            actual = moe_ffn(x, gu_all, dn_all, topk_ids, topk_w)
+            ref = moe_ffn(x, gu_all.dequantize(), dn_all.dequantize(), topk_ids, topk_w)
+            torch.testing.assert_close(actual, ref, rtol=3e-2, atol=3e-2)
+            # Routed-only and shared-only slots match unmerged operands bit-for-bit.
+            torch.testing.assert_close(
+                moe_ffn(x, gu_all, dn_all, routed_ids, topk_w),
+                moe_ffn(x, gu_routed, dn_routed, routed_ids, topk_w),
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(
+                moe_ffn(x, gu_all, dn_all, shared_only_ids, shared_only_w),
+                moe_ffn(
+                    x,
+                    gu_shared.unsqueeze(0),
+                    dn_shared.unsqueeze(0),
+                    torch.zeros_like(shared_only_ids),
+                    shared_only_w,
+                ),
+                rtol=0,
+                atol=0,
+            )
+
+    for compiled_op, args in (
+        (
+            torch.compile(lambda a, b: torch.stack([a, b], dim=0), fullgraph=True),
+            (t_gu_shared, t_gu_shared),
+        ),
+        (
+            torch.compile(lambda a, b: torch.cat([a, b], dim=0), fullgraph=True),
+            (t_gu_routed, t_gu_shared.unsqueeze(0)),
+        ),
+    ):
+        with pytest.raises(
+            (NotImplementedError, torch._dynamo.exc.Unsupported), match=r"torch\.compile"
+        ) as exc:
+            compiled_op(*args)
+        if not isinstance(exc.value, NotImplementedError):
+            assert isinstance(exc.value.__cause__, NotImplementedError)
+
+
+@pytest.mark.gpu
+def test_cuda_trellis_unsqueeze_compile_parity() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires a CUDA or ROCm device")
+    t_u = make_trellis_2d(
+        16, 256, block_size=256, group_size=64, bytes_per_block=64, uniform_2d=True, device="cuda"
+    )
+    t_v = make_trellis_2d(
+        16, 256, block_size=256, group_size=64, widths=(48, 64), base_offset=16, device="cuda"
+    )
+    torch.compiler.reset()
+    compiled_unsq = torch.compile(
+        lambda w: w.unsqueeze(0), fullgraph=True, dynamic=True, options={"triton.cudagraphs": False}
+    )
+    for weight in (t_u, t_v):
+        promoted = compiled_unsq(weight)
+        assert torch._C._is_alias_of(promoted, weight)
+        torch.testing.assert_close(
+            promoted.dequantize(), weight.unsqueeze(0).dequantize(), rtol=0, atol=0
+        )
