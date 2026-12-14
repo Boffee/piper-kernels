@@ -276,9 +276,11 @@ def moe_trellis_int8_dot4_gemv_amd_kernel(
                 row_scale_ptr + slot * rscale_slot_stride + n0_safe, mask=n0_in, other=0.0
             ).to(gl.float32)
             out64 = out_features.to(gl.int64)
+            lane_layout: gl.constexpr = gl.BlockedLayout([1], [32], [1], [0])
             _gluon_reduce_splitk_rows(
                 partial_ptr, x_scale_ptr, rs, output_ptr, n0_safe.to(gl.int64), n0_in,
-                gl.full((), 0, gl.int32), out64, num_pairs.to(gl.int64) * out64, split_k,
+                gl.zeros([32], dtype=gl.int32, layout=lane_layout),
+                out64, num_pairs.to(gl.int64) * out64, split_k,
                 (sp0, sp1, sp2, sp3), (m0, m1, m2, m3), (True, v1, v2, v3), block_m,
             )  # fmt: skip
 

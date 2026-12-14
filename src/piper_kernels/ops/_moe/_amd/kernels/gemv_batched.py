@@ -456,9 +456,10 @@ def _run_batched_general(
                 row_scale_ptr + slot * rscale_slot_stride + row_safe, mask=row_ok, other=0.0
             ).to(gl.float32)
             out64 = out_features.to(gl.int64)
+            red_acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [nw, 1], [1, 0])
             _gluon_reduce_splitk_rows(
                 partial_ptr, x_scale_ptr, rs_last, output_ptr, row_safe, row_ok,
-                gl.zeros((nw,), dtype=gl.int32, layout=row_safe.type.layout),
+                gl.zeros((nw, 32), dtype=gl.int32, layout=red_acc_layout),
                 out64, num_pairs.to(gl.int64) * out64, split_k,
                 (p0, p1, p2, p3), (m0, m1, m2, m3), (True, v1, v2, v3), active_m,
             )  # fmt: skip

@@ -1166,29 +1166,42 @@ def test_gpu_moe_fused_splitk_graph_workspace_replay() -> None:
         seed=12503, up_block_size=64, down_block_size=64,
     )  # fmt: skip
     w_tr_batched = make_trellis_moe_weights(
-        2, 36864, 64, group_size=64, activation_fn="swiglu", dtype=dtype, device="cuda",
+        4, 36864, 64, group_size=64, activation_fn="swiglu", dtype=dtype, device="cuda",
         seed=12504, up_block_size=64, down_block_size=64,
     )  # fmt: skip
 
     cases = (
-        ("int8_m1", w_i8, 1, 16384),
-        ("int8_batched", w_i8, 4, 16384),
-        ("trellis_m1", w_tr_m1, 1, 36864),
-        ("trellis_batched", w_tr_batched, 4, 36864),
+        ("int8_m1", w_i8, 1, 16384, 1),
+        ("int8_batched", w_i8, 4, 16384, 1),
+        ("trellis_m1", w_tr_m1, 1, 36864, 1),
+        # active_slots_hint=2 keeps avg_m=2 so both NVIDIA (<=2) and AMD (<=4) route to batched
+        # Split-K GEMV while still routing all 4 rows to slot 0 (exercising active_m=4).
+        ("trellis_batched", w_tr_batched, 4, 36864, 2),
     )
-    for label, weights, rows, hidden in cases:
+    for label, weights, rows, hidden, active_hint in cases:
         x_a = torch.randn((rows, hidden), device=device, dtype=dtype) * 0.05
         x_b = torch.randn((rows, hidden), device=device, dtype=dtype) * 0.05
         ids = torch.zeros((rows, 1), device=device, dtype=torch.int64)
         wts = torch.full((rows, 1), 0.75, device=device, dtype=dtype)
 
         ref_a, launches = record_triton_launches(
-            lambda x_a=x_a, weights=weights, ids=ids, wts=wts: call_moe(
-                x_a, weights, ids, wts, active_slots_hint=1
+            lambda x_a=x_a, weights=weights, ids=ids, wts=wts, active_hint=active_hint: call_moe(
+                x_a, weights, ids, wts, active_slots_hint=active_hint
             )
         )
         assert "moe_splitk_reduce_kernel" not in launches, label
-        ref_b = call_moe(x_b, weights, ids, wts, active_slots_hint=1)
+        if label.startswith("int8"):
+            assert "moe_int8_gemv_kernel" in launches, (label, launches)
+        elif sm80_plus_available():
+            assert "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel" in launches, (label, launches)
+        elif rdna4_available():
+            expected_tr = (
+                "moe_trellis_int8_dot4_gemv_amd_kernel"
+                if rows == 1
+                else "moe_trellis_int8_batched_amd_kernel"
+            )
+            assert expected_tr in launches, (label, launches)
+        ref_b = call_moe(x_b, weights, ids, wts, active_slots_hint=active_hint)
 
         # Pooled GraphWorkspace capture + multi-replay with alternating inputs.
         x_buf = x_a.clone()
@@ -1196,7 +1209,7 @@ def test_gpu_moe_fused_splitk_graph_workspace_replay() -> None:
         torch.cuda.synchronize()
         g_pooled = torch.cuda.CUDAGraph()
         with ws, torch.cuda.graph(g_pooled):
-            out_pooled = call_moe(x_buf, weights, ids, wts, active_slots_hint=1)
+            out_pooled = call_moe(x_buf, weights, ids, wts, active_slots_hint=active_hint)
         for _ in range(2):
             x_buf.copy_(x_a)
             g_pooled.replay()
@@ -1210,7 +1223,7 @@ def test_gpu_moe_fused_splitk_graph_workspace_replay() -> None:
         torch.cuda.synchronize()
         g_unpooled = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_unpooled):
-            out_unpooled = call_moe(x_unpooled, weights, ids, wts, active_slots_hint=1)
+            out_unpooled = call_moe(x_unpooled, weights, ids, wts, active_slots_hint=active_hint)
         x_unpooled.copy_(x_b)
         g_unpooled.replay()
         assert torch.equal(out_unpooled, ref_b), f"{label} unpooled replay b"

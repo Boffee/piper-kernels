@@ -189,7 +189,6 @@ def _run_moe_w8a8_gemv_branch(
     out_layout: gl.constexpr = gl.SliceLayout(1, b_layout)
     fuse_splitk: gl.constexpr = is_splitk and (not write_raw_int32)
     if fuse_splitk:
-        gdc_launch_dependents(pdl_launch_dependents)
         dummy_rs = gl.full([block_n], 1.0, gl.float32, layout=out_layout)
         for i in gl.static_range(active_m):
             if i == 0 or valids[i]:
@@ -210,9 +209,10 @@ def _run_moe_w8a8_gemv_branch(
                 other=0.0,
             ).to(gl.float32)
             out64 = out_features.to(gl.int64)
+            gdc_launch_dependents(pdl_launch_dependents)
             _gluon_reduce_splitk_rows(
                 partial_ptr, x_scale_ptr, rs, output_ptr, rn.to(gl.int64), n_mask,
-                gl.zeros([block_n], gl.int32, layout=out_layout),
+                gl.zeros([block_n, k_u32], gl.int32, layout=b_layout),
                 out64, num_pairs.to(gl.int64) * out64, split_k,
                 pairs, m_ids, valids, active_m,
             )  # fmt: skip
