@@ -5,28 +5,37 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.10.0rc7] - 2026-12-14
+
+Seventh release candidate for `0.10.0` adding zero-payload-I/O quantized weight planning
+(`slot_slice_plans`, `cat_plan`, `align_storage_layout`, `align_storage_layout_plan`, and unified
+`StoragePlan`), slab-backed `SparseIndexerKeyCache` specs/slicing and `hc_prepare(down_scale=...)`,
+completing the 4-role kernel package migration and closed-world architecture guardrails across all
+operators with zero-spill autotuned SM89, SM120, and RDNA4 (`gfx1201`) schedules, and unifying
+INT8 attention quantization onto Layer 0 IEEE-754 round-to-nearest-even.
+
 ### Added
 
 - `piper_kernels.attention`: added `sparse_indexer_storage_specs` /
   `SparseIndexerKeyCache.storage_specs`, `SparseIndexerKeyCache.slice(start, end)`, and
   `SparseIndexerKeyCache.tensors()`, plus strided `num_tokens` and interleaved per-slot
   arena support so `SparseIndexerKeyCache` can be backed directly by caller-managed slabs
-  such as `piper_loader.PageCache` (#706).
+  such as `piper_loader.PageCache` (#706, #711).
 - `piper_kernels.ops`: added optional `down_scale: float | None = None` (default `1.0`)
   to `hc_prepare` across all dense and `ConvRotInt8Tensor` paths (scaling
   `x @ down_weight.T` in FP32 before `down_bias` and `activation` without scaling
   `inject_logits`) so callers can pass `1.0 / num_streams` without pre-scaling weights on
-  CPU (#706).
+  CPU (#706, #711).
 - `piper_kernels.weights`: added format-agnostic `QuantizedWeight.slot_slice_plans(indices=None, cpu_slots=...)`
   for contiguous 3-D→2-D slot slicing/unbinding and `QuantizedWeight.align_storage_layout(target)`
   for cross-device `meta`-safe layout compatibility and zero-copy uniform→variable-row Trellis
   promotion across `ConvRotInt8Tensor` and `ConvRotTrellisTensor`, and expanded
-  `ConvRotTrellisTensor.cpu_validated_slots` to `("row_offsets", "slot_offsets")` (#710).
+  `ConvRotTrellisTensor.cpu_validated_slots` to `("row_offsets", "slot_offsets")` (#710, #713).
 - `piper_kernels.weights`: added declarative `ConcatSlotSpan`, `StorageSlotSpec`,
   `QuantizedWeight.cat_plan(weights, dim=0, cpu_slots=...)`, and
   `QuantizedWeight.align_storage_layout_plan(target)` returning unified `StoragePlan`s so
   disk-native loaders can concatenate and align quantized weights lazily without reading payload
-  bytes into RAM.
+  bytes into RAM (#716).
 
 ### Changed
 
@@ -34,11 +43,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   key/query, and Trellis KV query quantization onto Layer 0 hardware IEEE-754 round-to-nearest-even
   (matching `torch.round()`) via `_triton/primitives.py` instead of hand-rolled half-away-from-zero
   or floor rounding, reducing Gluon epilogue instruction counts and spill stores with zero public
-  API or storage changes.
+  API or storage changes (#714).
 - `piper_kernels.weights`: unified `RowSlicePlan`, `ColSlicePlan`, and `ColSliceSlot` into
   `StoragePlan` and `SliceSpan` (`SlotSpan | StridedSlotSpan | GatherSlotSpan | None`) across
   `row_slice_plan`, `col_slice_plan`, `slot_slice_plans`, `cat_plan`, and
-  `align_storage_layout_plan` (#710).
+  `align_storage_layout_plan` (#710, #713, #716).
 
 ## [0.10.0rc6] - 2026-12-11
 
@@ -2729,7 +2738,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc6...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc7...HEAD
+[0.10.0rc7]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc6...v0.10.0rc7
 [0.10.0rc6]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc5...v0.10.0rc6
 [0.10.0rc5]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc4...v0.10.0rc5
 [0.10.0rc4]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc3...v0.10.0rc4
