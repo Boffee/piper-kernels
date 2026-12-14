@@ -7,11 +7,11 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
-import triton
 from _accelerators import exact_sm120_available, mock_cuda_target, sm89_available
-from _nvidia_resources import PROJECTION_SPILL_STORE_BUDGET_BYTES, compile_with_spill_stores
+from _compile_resources import compile_and_assert_zero_spills, cuda_target
+from _nvidia_resources import PROJECTION_SPILL_STORE_BUDGET_BYTES
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
-from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
@@ -311,17 +311,9 @@ def test_public_ops_dispatch_gluon_and_triton_kernels_on_hardware(operation, gra
         # Warm up so JIT compilation does not mix compile hooks with launch trace.
         run_op(operands)
         torch.cuda.synchronize()
-        names = []
-
-        def hook(meta) -> None:
-            names.append(meta.get().get("name"))
-
-        triton.knobs.runtime.launch_enter_hook.add(hook)
-        try:
+        with capture_triton_launches() as names:
             run_op(operands)
             torch.cuda.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(hook)
         return names
 
     # Full tiles (384 rows) plus one masked tail (64 rows) -> 2 Gluon launches for seq=448.
@@ -433,15 +425,15 @@ def _compile_dense_kernel(architecture, operation, variant, *, input_features, u
             attributes[(index,)] = [["tt.divisibility", 16]]
         else:
             signature[name] = "i32"
-    compiled, spill_stores = compile_with_spill_stores(
+    compiled = compile_and_assert_zero_spills(
         GluonASTSource(function, signature, constexprs=constants, attrs=attributes),
-        GPUTarget("cuda", architecture, 32),
+        cuda_target(architecture),
         {"num_warps": 4},
+        max_cuda_spill_bytes=PROJECTION_SPILL_STORE_BUDGET_BYTES,
     )
     assert compiled.asm["cubin"]
     # Two programs share each SM's 99 KiB of shared memory.
     assert compiled.metadata.shared <= 99 * 1024 // 2
-    assert spill_stores <= PROJECTION_SPILL_STORE_BUDGET_BYTES
     truncations = [line for line in compiled.asm["ttgir"].splitlines() if "arith.truncf" in line]
     # K rounds its transformed rows to BF16 for the centered encoder; Q and V stay FP32.
     assert bool(truncations) is (operation == "key")

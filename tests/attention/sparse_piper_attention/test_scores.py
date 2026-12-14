@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from _accelerators import exact_sm120_available, rdna4_available
+from _triton_inspection import capture_triton_launches
 
 from piper_kernels.attention._sparse_piper import (
     _budget,
@@ -87,8 +88,6 @@ def test_h56_150k_routing_chunks_match_fp64(generator, rows):
 
 
 def test_large_query_routes_preserve_exact_ties_across_chunks(summaries):
-    import triton  # noqa: PLC0415 - GPU-only launch hook keeps CPU collection Triton-free
-
     # B=2, H=16, K=1537 -> 196,736 B/q_block -> 64 MiB aligns to 256 blocks, so
     # 385 query blocks span two chunks (256 + 129) and test ties across the boundary.
     query, primary, auxiliary = [
@@ -119,21 +118,12 @@ def test_large_query_routes_preserve_exact_ties_across_chunks(summaries):
         ],
         dim=-1,
     )
-    score_launches: list[str] = []
-
-    def _record_launch(metadata) -> None:
-        data = metadata.get()
-        if isinstance(data, dict) and "minmax_scores" in str(data.get("name", "")):
-            score_launches.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-    try:
+    with capture_triton_launches() as launched:
         actual = _routing.packed_routes_from_summaries(
             query, primary, auxiliary, layout, contracts.MINMAX_ROUTING
         )
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
+    score_launches = [name for name in launched if "minmax_scores" in name]
     torch.testing.assert_close(actual.indices.cpu().long(), expected_routes, atol=0, rtol=0)
     assert len(score_launches) == 2
     lower_indices = torch.cat([torch.arange(count) for count in counts])
@@ -241,8 +231,6 @@ def test_scores_graph_replay_uses_updated_summaries(summaries, generator, rows):
 def test_workspace_chunking_collapses_small_shapes_and_bounds_long_context_vram(
     summaries, generator
 ):
-    import triton  # noqa: PLC0415 - GPU-only launch hook keeps CPU collection Triton-free
-
     # 1. Small score footprint (~4.7 MiB) runs in a single launch without splitting at 384.
     small_q, small_p, small_a = (
         tensor.contiguous() for tensor in summaries(385, 513, heads=3, kv_heads=1)
@@ -250,21 +238,11 @@ def test_workspace_chunking_collapses_small_shapes_and_bounds_long_context_vram(
     small_layout = _budget._resolve_route_layout(
         _budget._normalize_head_keep_ratios([0.25] * 3), 513, small_q.device
     )
-    launches: list[str] = []
-
-    def _record_launch(metadata) -> None:
-        data = metadata.get()
-        if isinstance(data, dict) and "minmax_scores" in str(data.get("name", "")):
-            launches.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-    try:
+    with capture_triton_launches() as small_launched:
         _routing.packed_routes_from_summaries(
             small_q, small_p, small_a, small_layout, contracts.MINMAX_ROUTING
         )
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
-    assert len(launches) == 1
+    assert sum("minmax_scores" in name for name in small_launched) == 1
 
     # 2. Long context (B=1, H=32, Q=256, K=8048) bounds score workspace <= 64 MiB and frees
     # each score chunk before allocating the next (chunk=64 -> 4 launches).
@@ -279,19 +257,15 @@ def test_workspace_chunking_collapses_small_shapes_and_bounds_long_context_vram(
         long_q, long_p, long_a, long_layout, contracts.MINMAX_ROUTING
     )
     torch.cuda.synchronize()
-    launches.clear()
     base_bytes = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
-    triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-    try:
+    with capture_triton_launches() as long_launched:
         routes = _routing.packed_routes_from_summaries(
             long_q, long_p, long_a, long_layout, contracts.MINMAX_ROUTING
         )
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
     torch.cuda.synchronize()
     peak_delta = torch.cuda.max_memory_allocated() - base_bytes
     routes_bytes = routes.indices.numel() * routes.indices.element_size()
-    assert len(launches) == 4
+    assert sum("minmax_scores" in name for name in long_launched) == 4
     # Peak delta = routes + one <=64 MiB score chunk (plus allocator block rounding).
     assert peak_delta <= routes_bytes + _routing._SCORE_WORKSPACE_BYTES + 8 * 1024 * 1024

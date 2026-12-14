@@ -8,6 +8,8 @@ from typing import Literal
 import pytest
 import torch
 from _accelerators import sparse_piper_native_available
+from _oracles import make_rope
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -35,22 +37,6 @@ class _CapturePiperOps(TorchDispatchMode):
         if name.startswith("piper_kernels."):
             self.ops.append(name)
         return func(*args, **(kwargs or {}))
-
-
-def _make_rope(
-    seq_len: int,
-    rotary_dim: int,
-    *,
-    device: torch.device | str = "cpu",
-    dtype: torch.dtype = torch.float32,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    pos = torch.arange(seq_len, device=device, dtype=torch.float32)
-    inv_freq = 1.0 / (
-        10000.0 ** (torch.arange(0, rotary_dim, 2, device=device).float() / rotary_dim)
-    )
-    angles = torch.outer(pos, inv_freq)
-    angles = torch.cat((angles, angles), dim=-1)
-    return angles.cos().to(dtype=dtype), angles.sin().to(dtype=dtype)
 
 
 def _reference_qk_transform(
@@ -315,7 +301,7 @@ def test_dense_self_attention_cpu_parity(
     k_norm = torch.randn(head_dim) * 0.2 + 1.0 if norm_mode == "affine" else None
     qk_norm = norm_mode == "weightless"
     cos, sin = (
-        (None, None) if rotary_fraction == 0.0 else _make_rope(seq, int(head_dim * rotary_fraction))
+        (None, None) if rotary_fraction == 0.0 else make_rope(seq, int(head_dim * rotary_fraction))
     )
     actual = projected_attention(
         x,
@@ -364,8 +350,8 @@ def test_dense_cross_attention_and_sliding_window_cpu() -> None:
     qw, kw, vw, ow, qb, kb, vb, ob = _make_dense_weights(
         48, 4, 2, 16, 40, kv_in_features=32, with_bias=True, seed=5
     )
-    cos, sin = _make_rope(9, 16)
-    kv_cos, kv_sin = _make_rope(13, 16)
+    cos, sin = make_rope(9, 16)
+    kv_cos, kv_sin = make_rope(13, 16)
     actual = projected_attention(
         x,
         qw,
@@ -420,7 +406,7 @@ def test_dense_residual_and_out_contracts_cpu(gate_kind: str, out_mode: str) -> 
     b, s, h = 2, 7, 32
     x = torch.randn(b, s, h)
     qw, kw, vw, ow, qb, kb, vb, ob = _make_dense_weights(h, 4, 4, 8, h, with_bias=True, seed=31)
-    cos, sin = _make_rope(s, 8)
+    cos, sin = make_rope(s, 8)
     residual = x.clone() if out_mode == "alias_input" else torch.randn(b, s, h)
     gate: torch.Tensor | None = None
     gate_indices: torch.Tensor | None = None
@@ -511,7 +497,7 @@ def test_dense_autograd_cpu() -> None:
     kn = (torch.randn(8) * 0.1 + 1.0).requires_grad_(True)
     res = torch.randn(b, s, h, requires_grad=True)
     gate = torch.randn(b, 1, h, requires_grad=True)
-    cos, sin = _make_rope(s, 8)
+    cos, sin = make_rope(s, 8)
     grad_out = torch.randn(b, s, h)
 
     y = projected_attention(
@@ -579,7 +565,7 @@ def test_dense_prepared_input_and_fp32_bias_cpu() -> None:
     qw, kw, vw, ow, _, _, _, _ = _make_dense_weights(32, 4, 4, 8, 32, dtype=torch.bfloat16, seed=55)
     o_bias_f32 = torch.randn(32, dtype=torch.float32) * 0.05
     prep = prepare_input(x, qw)
-    cos, sin = _make_rope(8, 8)
+    cos, sin = make_rope(8, 8)
     actual = projected_attention(
         prep,
         qw,
@@ -701,7 +687,7 @@ def test_meta_and_eager_compile_cpu() -> None:
 
     for seq in (6, 10):
         inp = torch.randn(2, seq, 32)
-        c, s = _make_rope(seq, 8)
+        c, s = make_rope(seq, 8)
         torch.testing.assert_close(
             fn(inp, c, s),
             projected_attention(
@@ -713,7 +699,7 @@ def test_meta_and_eager_compile_cpu() -> None:
 def test_validation_error_contracts_cpu() -> None:
     x = torch.randn(2, 8, 32)
     qw, kw, vw, ow, _, _, _, _ = _make_dense_weights(32, 4, 2, 8, 32, seed=71)
-    cos, sin = _make_rope(8, 8)
+    cos, sin = make_rope(8, 8)
     sparse = SparsePiperAttention([0.5] * 4)
 
     with pytest.raises(ValueError, match="3-D"):
@@ -993,7 +979,7 @@ def test_gpu_convrot_int8_dense_fast_path_parity(
     qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
     qn = torch.randn(head_dim, device="cuda", dtype=dtype) * 0.1 + 1.0
     kn = torch.randn(head_dim, device="cuda", dtype=dtype) * 0.1 + 1.0
-    cos, sin = _make_rope(s, head_dim, device="cuda", dtype=torch.float32)
+    cos, sin = make_rope(s, head_dim, device="cuda", dtype=torch.float32)
 
     actual = projected_attention(
         x,
@@ -1058,8 +1044,8 @@ def test_gpu_convrot_int8_dense_cross_attn_head_slices_and_residuals() -> None:
         seed=123,
     )
     qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
-    cos, sin = _make_rope(sq, 64, device="cuda")  # partial rotary_dim
-    kv_cos, kv_sin = _make_rope(sk, 64, device="cuda")
+    cos, sin = make_rope(sq, 64, device="cuda")  # partial rotary_dim
+    kv_cos, kv_sin = make_rope(sk, 64, device="cuda")
 
     # 1) Cross-attn + partial RoPE + weightless QK-Norm + head_slices=2 + fused indexed residual
     residual = torch.randn(b, sq, dim, device="cuda", dtype=torch.bfloat16) * 0.3
@@ -1185,7 +1171,7 @@ def test_gpu_convrot_int8_dense_dispatches_fused_residual_add() -> None:
     qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
     qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
-    cos, sin = _make_rope(s, head_dim, device="cuda")
+    cos, sin = make_rope(s, head_dim, device="cuda")
 
     def eager_block(
         inp: torch.Tensor,
@@ -1273,7 +1259,7 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
     qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
     qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
-    cos, sin = _make_rope(s, head_dim, device="cuda")
+    cos, sin = make_rope(s, head_dim, device="cuda")
     sparse = SparsePiperAttention([0.5] * q_heads, routing=routing)  # type: ignore[arg-type]
     force_ids, force_counts = _make_force_blocks(s // 64, 4, device="cuda")
 
@@ -1401,7 +1387,7 @@ def test_gpu_convrot_int8_sparse_dispatches_fused_residual_add() -> None:
     qw, kw, vw, ow, cgw = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp, cgw_hp))
     qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
-    cos, sin = _make_rope(s, head_dim, device="cuda")
+    cos, sin = make_rope(s, head_dim, device="cuda")
     sparse = SparsePiperAttention([0.5, 0.5, 0.75, 0.75], routing="minmax")
     block_lengths = torch.tensor([64, 60, 64, 58], dtype=torch.int32, device="cuda")
 
@@ -1485,7 +1471,7 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
     qw_hp, kw_hp, vw_hp, ow_hp, qb, kb, vb, ob = _make_dense_weights(
         dim, 4, 4, head_dim, dim, device="cuda", dtype=torch.bfloat16, with_bias=True, seed=303
     )
-    cos, sin = _make_rope(s, head_dim, device="cuda")
+    cos, sin = make_rope(s, head_dim, device="cuda")
 
     # 1) ConvRotTrellisTensor weights (general GPU path)
     (qw_t, qw_ref), (kw_t, kw_ref), (vw_t, vw_ref), (ow_t, ow_ref) = (
@@ -1670,7 +1656,7 @@ def test_gpu_torch_compile_dynamic_dense_and_sparse() -> None:
     with torch.no_grad():
         for seq in (128, 256):
             inp = torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.5
-            c, sn = _make_rope(seq, head_dim, device="cuda")
+            c, sn = make_rope(seq, head_dim, device="cuda")
             got_d = compiled_dense(inp, c, sn)
             exp_d = projected_attention(
                 inp,
@@ -1726,7 +1712,7 @@ def test_gpu_convrot_int8_noncontiguous_residual_and_sparse_out_mutation_safety(
     qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
     qn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     kn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
-    cos, sin = _make_rope(s, head_dim, device="cuda")
+    cos, sin = make_rope(s, head_dim, device="cuda")
     sparse = SparsePiperAttention([0.5] * 4, routing="minmax")
 
     # 1) Noncontiguous residual with out=None must work on both dense and sparse fused fast paths.
@@ -1834,7 +1820,7 @@ def test_gpu_fp32_broadcast_gate_no_narrowing_and_general_sparse_head_slice_budg
     qw, kw, vw, ow = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
     qn = torch.ones(head_dim, device="cuda", dtype=torch.float16)
     kn = torch.ones(head_dim, device="cuda", dtype=torch.float16)
-    cos, sin = _make_rope(s, head_dim, device="cuda")
+    cos, sin = make_rope(s, head_dim, device="cuda")
     res16 = torch.full((b, s, dim), 2.0, device="cuda", dtype=torch.float16)
     gate32 = torch.full((dim,), 100000.0, device="cuda", dtype=torch.float32)
     with torch.no_grad():
@@ -1863,7 +1849,7 @@ def test_gpu_fp32_broadcast_gate_no_narrowing_and_general_sparse_head_slice_budg
         dim, 4, 4, head_dim, dim, device="cuda", dtype=torch.bfloat16, seed=437
     )
     sparse = SparsePiperAttention([0.5, 0.5, 0.5, 0.5], routing="minmax")
-    cos_sp, sin_sp = _make_rope(s_sp, head_dim, device="cuda")
+    cos_sp, sin_sp = make_rope(s_sp, head_dim, device="cuda")
     with torch.no_grad():
         unsliced = projected_attention(
             x_sp,
@@ -1914,7 +1900,7 @@ def test_gpu_dense_weights_explicit_attention_backends(
     )
     qn = torch.randn(head_dim, device="cuda", dtype=dtype) * 0.1 + 1.0
     kn = torch.randn(head_dim, device="cuda", dtype=dtype) * 0.1 + 1.0
-    cos, sin = _make_rope(s, head_dim, device="cuda")
+    cos, sin = make_rope(s, head_dim, device="cuda")
 
     ref_sdpa = _reference_dense_projected_attention(
         x,
@@ -2027,7 +2013,7 @@ def test_gpu_dense_weights_explicit_attention_backends(
     with torch.no_grad():
         for seq in (96, 160):
             inp = torch.randn(1, seq, dim, device="cuda", dtype=dtype) * 0.5
-            c, sn = _make_rope(seq, head_dim, device="cuda")
+            c, sn = make_rope(seq, head_dim, device="cuda")
             got = compiled_dense_piper(inp, c, sn)
             exp = projected_attention(
                 inp,
@@ -2063,7 +2049,7 @@ def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
     qw_i8, kw_i8, vw_i8, ow_i8 = (_quantize_int8(w) for w in (qw_hp, kw_hp, vw_hp, ow_hp))
     qn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
     kn = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
-    cos, sin = _make_rope(s, head_dim, device="cuda")
+    cos, sin = make_rope(s, head_dim, device="cuda")
 
     ref_sdpa = _reference_dense_projected_attention(
         x,
@@ -2159,7 +2145,7 @@ def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
 
         for seq in (96, 160):
             inp = torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.5
-            c, sn = _make_rope(seq, head_dim, device="cuda")
+            c, sn = make_rope(seq, head_dim, device="cuda")
             got_c = compiled_i8_sdpa(inp, c, sn)
             exp_c = projected_attention(
                 inp,
@@ -2312,7 +2298,7 @@ def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
         warmup_compiles = 0
         for idx, seq in enumerate((192, 192, 320)):
             inp = torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.5
-            c, sn = _make_rope(seq, head_dim, device="cuda")
+            c, sn = make_rope(seq, head_dim, device="cuda")
             res_base = torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.3
             res_eager = res_base.clone()
             res_compiled = res_base.clone()
@@ -2497,7 +2483,7 @@ def test_gpu_convrot_int8_sparse_gqa_output_op_and_dynamic_compile(
     # 1) Eager dispatch verification + parity against dense reference (non-residual output op)
     seq_eager = 192
     x_eager = torch.randn(1, seq_eager, in_dim, device="cuda", dtype=torch.bfloat16) * 0.5
-    cos_e, sin_e = _make_rope(seq_eager, head_dim, device="cuda")
+    cos_e, sin_e = make_rope(seq_eager, head_dim, device="cuda")
     attn_gate_e = (
         torch.randn(1, seq_eager, q_heads, gate_last_dim, device="cuda", dtype=torch.bfloat16) * 0.5
     )
@@ -2610,7 +2596,7 @@ def test_gpu_convrot_int8_sparse_gqa_output_op_and_dynamic_compile(
         warmup_compiles = 0
         for idx, seq in enumerate((192, 193, 256)):
             inp = torch.randn(1, seq, in_dim, device="cuda", dtype=torch.bfloat16) * 0.5
-            c, sn = _make_rope(seq, head_dim, device="cuda")
+            c, sn = make_rope(seq, head_dim, device="cuda")
             ag = (
                 torch.randn(1, seq, q_heads, gate_last_dim, device="cuda", dtype=torch.bfloat16)
                 * 0.5
@@ -2702,7 +2688,7 @@ def test_gpu_torch_compile_dynamic_auto_chunk_rows_varying_batch_and_seq(
         for idx, (batch, seq) in enumerate(((2, 192), (3, 256), (5, 320))):
             inp = torch.randn(batch, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.4
             res = torch.randn(batch, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.2
-            c, sn = _make_rope(seq, head_dim, device="cuda")
+            c, sn = make_rope(seq, head_dim, device="cuda")
             actual = run_compiled(inp, c, sn, res)
             expected = projected_attention(
                 inp,
@@ -2734,8 +2720,6 @@ def test_gpu_torch_compile_dynamic_auto_chunk_rows_varying_batch_and_seq(
 @pytest.mark.gpu
 def test_gpu_prepared_trellis_general_batches_qkv_projections() -> None:
     """Verify prepared self-attention batches Trellis Q/K/V into one multi-projection launch."""
-    from triton import knobs as triton_knobs  # noqa: PLC0415
-
     torch.manual_seed(611)
     b, s, dim, head_dim = 1, 2, 256, 64
     x = torch.randn(b, s, dim, device="cuda", dtype=torch.bfloat16) * 0.4
@@ -2755,22 +2739,9 @@ def test_gpu_prepared_trellis_general_batches_qkv_projections() -> None:
         torch.cuda.synchronize()
         assert torch.equal(actual, expected)
 
-        launched: list[str] = []
-        prev_hook = triton_knobs.runtime.launch_enter_hook
-
-        def _hook(meta: object) -> None:
-            get_fn = getattr(meta, "get", None)
-            if callable(get_fn):
-                data = get_fn()
-                if isinstance(data, dict) and "name" in data:
-                    launched.append(str(data["name"]))
-
-        triton_knobs.runtime.launch_enter_hook = _hook
-        try:
+        with capture_triton_launches() as launched:
             actual2 = projected_attention(prep, qw, kw, vw, ow, head_dim=head_dim, attention="sdpa")
             torch.cuda.synchronize()
-        finally:
-            triton_knobs.runtime.launch_enter_hook = prev_hook
 
     assert torch.equal(actual2, expected)
     # 1 batched multi-projection QKV kernel + 1 o_proj prep + 1 o_proj linear (no separate Q/K/V).

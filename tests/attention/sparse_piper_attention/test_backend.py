@@ -3,7 +3,6 @@
 import sys
 from dataclasses import replace
 from functools import partial
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -122,14 +121,10 @@ def test_selectors_resolve_operand_device_not_current_device(monkeypatch, is_hip
         Mock(side_effect=AssertionError("probed current device")),
     )
     if is_hip:
-        monkeypatch.setattr(torch.version, "hip", "7.0")
         monkeypatch.setattr(sys, "platform", "linux")
-        probe = Mock(return_value=SimpleNamespace(gcnArchName="gfx1201"))
-        monkeypatch.setattr(torch.cuda, "get_device_properties", probe)
+        probe = mock_rocm_target(monkeypatch, "gfx1201")
     else:
-        monkeypatch.setattr(torch.version, "hip", None)
-        probe = Mock(return_value=(12, 0))
-        monkeypatch.setattr(torch.cuda, "get_device_capability", probe)
+        probe = mock_cuda_target(monkeypatch, (12, 0))
 
     with FakeTensorMode():
         tensor = torch.empty(1, 1, 128, 128, device=operand_device, dtype=torch.float32)

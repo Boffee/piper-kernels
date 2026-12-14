@@ -6,8 +6,8 @@ from dataclasses import replace
 
 import pytest
 import torch
-import triton
-from _accelerators import ensure_convrot_int8_linear_ops
+from _accelerators import ensure_convrot_int8_linear_ops, mock_rocm_target, rdna4_available
+from _triton_inspection import capture_triton_launches
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperAttention
@@ -174,25 +174,11 @@ def _amd_plan(
     )
 
 
-def _available():
-    return (
-        torch.cuda.is_available()
-        and torch.version.hip is not None
-        and sys.platform in ("linux", "win32")
-        and torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] in ("gfx1200", "gfx1201")
-    )
-
-
 @pytest.mark.parametrize("platform", ["linux", "win32", "darwin"])
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201", "gfx1100", "gfx942", "gfx9999"])
 def test_amd_projection_support_is_limited_to_linux_and_windows_rdna4(monkeypatch, platform, arch):
     monkeypatch.setattr(sys, "platform", platform)
-    monkeypatch.setattr(torch.version, "hip", "7.0")
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _dev=0: type("_P", (), {"gcnArchName": arch})(),
-    )
+    mock_rocm_target(monkeypatch, arch)
     expected = platform in ("linux", "win32") and arch in ("gfx1200", "gfx1201")
     with torch._subclasses.fake_tensor.FakeTensorMode():
         operand = torch.empty((1,), device="cuda:0")
@@ -278,7 +264,7 @@ def _filled_outputs(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _available(), reason="requires Linux RDNA4 ROCm")
+@pytest.mark.skipif(not rdna4_available(), reason="requires Linux RDNA4 ROCm")
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(("width", "heads"), [(272, 3), (256, 4)])
 def test_grouped_order_preserves_complete_outputs_with_partial_groups_and_query_window(
@@ -337,7 +323,7 @@ def test_grouped_order_preserves_complete_outputs_with_partial_groups_and_query_
 
 @pytest.mark.usefixtures("large_device_memory")
 @pytest.mark.gpu
-@pytest.mark.skipif(not _available(), reason="requires Linux RDNA4 ROCm")
+@pytest.mark.skipif(not rdna4_available(), reason="requires Linux RDNA4 ROCm")
 @pytest.mark.parametrize("sequence", [193, 8192, 100_000])
 @pytest.mark.parametrize(("width", "heads", "head_dim"), [(2048, 32, 64), (5376, 56, 128)])
 @pytest.mark.parametrize("affine", [True, False])
@@ -421,11 +407,11 @@ def test_h3_projections_match_sampled_fp64_math_through_100k(
 
 @pytest.mark.usefixtures("large_device_memory")
 @pytest.mark.gpu
-@pytest.mark.skipif(not _available(), reason="requires Linux RDNA4 ROCm")
+@pytest.mark.skipif(not rdna4_available(), reason="requires Linux RDNA4 ROCm")
 @pytest.mark.parametrize("sequence", [193, 8193, 100_000])
 @pytest.mark.parametrize(("width", "heads", "head_dim"), [(2048, 32, 64), (5376, 56, 128)])
 @torch.no_grad()
-def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(  # noqa: PLR0915
+def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
     sequence, width, heads, head_dim
 ):
     torch.manual_seed(733)
@@ -476,30 +462,22 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
     del q, attention
     torch.cuda.synchronize()
 
-    query_launches, attention_launches = [], []
-
-    def track_launches(meta):
-        name = meta.get().get("name") or ""
-        if "query" in name:
-            query_launches.append(name)
-        elif "sparse_piper_attention" in name:
-            attention_launches.append(name)
-
-    triton.knobs.runtime.launch_enter_hook.add(track_launches)
     # Reuse the bounded attention slot across many windows on a caller's side stream.
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     before = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
-    try:
+    with capture_triton_launches() as launched:
         with torch.cuda.stream(stream):
             ops = torch.ops.piper_kernels
             actual = ops.convrot_int8_sparse_piper_projected_query_attention_output.default(
                 *query_args, *attention_tail, *projection_args, chunk_rows
             )
         stream.synchronize()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(track_launches)
+    query_launches = [name for name in launched if "query" in name]
+    attention_launches = [
+        name for name in launched if "query" not in name and "sparse_piper_attention" in name
+    ]
     peak = torch.cuda.max_memory_allocated() - before
     expected_windows = len(range(0, sequence, chunk_rows))
     assert len(attention_launches) == expected_windows
@@ -521,7 +499,7 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _available(), reason="requires Linux RDNA4 ROCm")
+@pytest.mark.skipif(not rdna4_available(), reason="requires Linux RDNA4 ROCm")
 @pytest.mark.parametrize(
     ("head_dim", "rotary_dim"),
     [(hd, rd) for hd, dims in amd_isa.GLUON_ROTARY_DIMS.items() for rd in dims],
@@ -701,7 +679,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _available(), reason="requires Linux RDNA4 ROCm")
+@pytest.mark.skipif(not rdna4_available(), reason="requires Linux RDNA4 ROCm")
 @pytest.mark.parametrize(("head_dim", "heads", "rotary_dim"), [(64, 4, 48), (128, 3, 96)])
 def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, rotary_dim):
     torch.manual_seed(911)
@@ -860,7 +838,7 @@ def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, 
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _available(), reason="requires Linux RDNA4 ROCm")
+@pytest.mark.skipif(not rdna4_available(), reason="requires Linux RDNA4 ROCm")
 def test_amd_triton_fallbacks_cover_odd_d64_heads_unaligned_width_rotary_and_transposed_v():
     torch.manual_seed(919)
     cases = [

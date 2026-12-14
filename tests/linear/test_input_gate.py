@@ -7,12 +7,13 @@ from typing import Literal
 
 import pytest
 import torch
-import triton
 from _accelerators import convrot_int8_w8a8_available
+from _trellis_fixtures import make_trellis_2d
+from _triton_inspection import capture_triton_launches
 from torch.nn import functional
 
 from piper_kernels.ops import linear, linear_projections, prepare_input
-from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor
 
 _REQUIRES_INT8_LINEAR = pytest.mark.skipif(
     not convrot_int8_w8a8_available(),
@@ -33,53 +34,6 @@ def _reference_gate(
         g = g.repeat_interleave(x.shape[-1] // g.shape[-1], dim=-1)
     act = torch.sigmoid(g) if gate_type == "sigmoid" else functional.silu(g)
     return (x.to(dtype=calc_dtype) * act).to(dtype=x.dtype)
-
-
-def _make_trellis_weight(
-    out_features: int,
-    in_features: int,
-    *,
-    group_size: int = 256,
-    dtype: torch.dtype = torch.bfloat16,
-    device: str | torch.device = "cuda",
-    seed: int = 17,
-) -> ConvRotTrellisTensor:
-    block_size = 256
-    bytes_per_block = block_size // 2  # 4 bpw
-    blocks_per_row = in_features // block_size
-    gen = torch.Generator(device="cpu").manual_seed(seed)
-    block_scales = torch.randint(
-        1, 32, (out_features, blocks_per_row), dtype=torch.uint8, generator=gen
-    )
-    scale = 0.05 + 0.1 * torch.rand((out_features, 1), dtype=torch.float32, generator=gen)
-    row_offsets = torch.arange(out_features + 1, dtype=torch.int32) * bytes_per_block
-    bitstreams = torch.randint(
-        0,
-        256,
-        (out_features * blocks_per_row * bytes_per_block,),
-        dtype=torch.uint8,
-        generator=gen,
-    )
-    return ConvRotTrellisTensor.from_quantized(
-        bitstreams.to(device),
-        block_scales.to(device),
-        scale.to(device),
-        row_offsets.to(device),
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=dtype,
-    )
-
-
-def _record_triton_launches() -> tuple[list[str], object]:
-    launches: list[str] = []
-
-    def _hook(metadata: object) -> None:
-        data = metadata.get() if hasattr(metadata, "get") else metadata  # type: ignore[union-attr]
-        if isinstance(data, dict) and "name" in data:
-            launches.append(str(data["name"]))
-
-    return launches, _hook
 
 
 def test_input_gate_validation_errors() -> None:
@@ -275,15 +229,11 @@ def test_gpu_convrot_int8_fused_input_gate_parity_and_launch(
     else:
         gate = torch.randn(batch, seq, gate_cols, device="cuda", dtype=gate_dtype) * 2.0
 
-    launches, hook = _record_triton_launches()
     with torch.inference_mode():
-        triton.knobs.runtime.launch_enter_hook.add(hook)
-        try:
+        with capture_triton_launches() as launches:
             prep_fused = prepare_input(x, w, input_gate=gate, input_gate_type=gate_type)
             out_fused = linear(prep_fused, w, b)
             torch.cuda.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(hook)
 
         assert any("convrot_int8_rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
         gated_ref = _reference_gate(x, gate, gate_type)
@@ -310,20 +260,16 @@ def test_gpu_qsa_decode_trellis_int8_parity_and_stacked() -> None:
     k_qsa, out_qsa = 6144, 512
     x_dec = torch.randn(1, 1, k_qsa, device="cuda", dtype=torch.bfloat16) * 0.3
     gate_dec = torch.randn(1, 1, k_qsa, device="cuda", dtype=torch.bfloat16) * 2.0
-    w_trellis = _make_trellis_weight(out_qsa, k_qsa, group_size=256, device="cuda", seed=2301)
+    w_trellis = make_trellis_2d(out_qsa, k_qsa, group_size=256, device="cuda", seed=2301)
     w_i8 = ConvRotInt8Tensor.from_hp(
         torch.randn(out_qsa, k_qsa, device="cuda", dtype=torch.bfloat16) * 0.05, group_size=256
     )
 
-    launches, hook = _record_triton_launches()
     with torch.inference_mode():
-        triton.knobs.runtime.launch_enter_hook.add(hook)
-        try:
+        with capture_triton_launches() as launches:
             prep_trellis = prepare_input(x_dec, w_trellis, input_gate=gate_dec)
             prep_int8 = prepare_input(x_dec, w_i8, input_gate=gate_dec)
             torch.cuda.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(hook)
         assert launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 2
         assert torch.equal(prep_trellis.data, prep_int8.data)
         assert prep_trellis.scale is not None

@@ -6,9 +6,10 @@ from types import ModuleType
 import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
+from _trellis_fixtures import decode_trellis_to_int8
 
 from piper_kernels.ops import moe_ffn
-from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotTrellisTensor
 from piper_kernels.weights.trellis import (
     TrellisHessian,
     TrellisLayout,
@@ -29,31 +30,6 @@ _nvidia = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="trellis encoding requires an NVIDIA GPU",
 )
-
-
-def _decode_trellis_to_int8(
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    row_offsets: torch.Tensor,
-    *,
-    block_size: int,
-    group_size: int,
-    logical_dtype: torch.dtype = torch.bfloat16,
-) -> ConvRotInt8Tensor:
-    trellis = ConvRotTrellisTensor.from_quantized(
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=logical_dtype,
-    )
-    target = trellis.empty_active(ConvRotInt8Tensor, device=trellis.device)
-    assert isinstance(target, ConvRotInt8Tensor)
-    trellis.transcode_into(target)
-    return target
 
 
 @pytest.mark.parametrize(
@@ -99,7 +75,7 @@ def test_encoder_meets_sqnr_across_vectors(vector: EncoderVector) -> None:
         * layout.bytes_per_block
     )
 
-    decoded = _decode_trellis_to_int8(
+    decoded = decode_trellis_to_int8(
         bitstreams.reshape(-1),
         block_scales,
         scale,
@@ -126,7 +102,7 @@ def test_from_hp_round_trips_through_int8_decode(code_bits: float, min_sqnr_db: 
     weight = weight.to(torch.bfloat16)
 
     encoded = ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=code_bits)
-    decoded = _decode_trellis_to_int8(
+    decoded = decode_trellis_to_int8(
         encoded.bitstreams,
         encoded.block_scales,
         encoded.scale,
@@ -167,7 +143,7 @@ def test_from_hp_encodes_outlier_rows() -> None:
     heterogeneous_encoded = ConvRotTrellisTensor.from_hp(
         heterogeneous_cuda, group_size=64, code_bits=4.5
     )
-    heterogeneous_decoded = _decode_trellis_to_int8(
+    heterogeneous_decoded = decode_trellis_to_int8(
         heterogeneous_encoded.bitstreams,
         heterogeneous_encoded.block_scales,
         heterogeneous_encoded.scale,
@@ -186,7 +162,7 @@ def test_from_hp_encodes_outlier_rows() -> None:
     spike_cuda = spike_row.cuda()
 
     spike_encoded = ConvRotTrellisTensor.from_hp(spike_cuda, group_size=256, code_bits=4.5)
-    spike_decoded = _decode_trellis_to_int8(
+    spike_decoded = decode_trellis_to_int8(
         spike_encoded.bitstreams,
         spike_encoded.block_scales,
         spike_encoded.scale,
@@ -224,7 +200,7 @@ def test_from_hp_encodes_zero_rows_and_no_rows() -> None:
     weight = torch.zeros(3, 256, device="cuda")
 
     encoded = ConvRotTrellisTensor.from_hp(weight, group_size=16, code_bits=4.0)
-    decoded = _decode_trellis_to_int8(
+    decoded = decode_trellis_to_int8(
         encoded.bitstreams,
         encoded.block_scales,
         encoded.scale,
@@ -266,7 +242,7 @@ def test_from_hp_encodes_large_finite_weights_without_overflow() -> None:
     weight = (torch.randn(8, 512, generator=torch.Generator().manual_seed(3)) * 1e20).cuda()
 
     encoded = ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=4.5)
-    decoded = _decode_trellis_to_int8(
+    decoded = decode_trellis_to_int8(
         encoded.bitstreams,
         encoded.block_scales,
         encoded.scale,
@@ -696,7 +672,7 @@ def test_from_hp_ldlq_improves_correlated_output_sqnr(code_bits: float, min_gain
         assert torch.equal(ldlq_pre.row_offsets, other.row_offsets)
 
     ref_out = F.linear(activations, weight.float())
-    df_w = _decode_trellis_to_int8(
+    df_w = decode_trellis_to_int8(
         datafree.bitstreams,
         datafree.block_scales,
         datafree.scale,
@@ -704,7 +680,7 @@ def test_from_hp_ldlq_improves_correlated_output_sqnr(code_bits: float, min_gain
         block_size=datafree.block_size,
         group_size=group_size,
     ).dequantize(torch.float32)
-    ldlq_w = _decode_trellis_to_int8(
+    ldlq_w = decode_trellis_to_int8(
         ldlq_pre.bitstreams,
         ldlq_pre.block_scales,
         ldlq_pre.scale,
@@ -770,7 +746,7 @@ def test_from_hp_ldlq_variable_rows_mixed_rates() -> None:
             h_direct.scale[r_idx : r_idx + 1], single.scale, rtol=1e-6, atol=1e-9
         )
 
-    df_int8 = _decode_trellis_to_int8(
+    df_int8 = decode_trellis_to_int8(
         df_direct.bitstreams,
         df_direct.block_scales,
         df_direct.scale,
@@ -778,7 +754,7 @@ def test_from_hp_ldlq_variable_rows_mixed_rates() -> None:
         block_size=256,
         group_size=group_size,
     )
-    h_int8 = _decode_trellis_to_int8(
+    h_int8 = decode_trellis_to_int8(
         h_direct.bitstreams,
         h_direct.block_scales,
         h_direct.scale,
@@ -934,7 +910,7 @@ def test_from_hp_ldlq_edge_cases() -> None:
         code_bits=3.5,
         hessian=factor_512,
     )
-    zero_dec = _decode_trellis_to_int8(
+    zero_dec = decode_trellis_to_int8(
         zero_s.bitstreams,
         zero_s.block_scales,
         zero_s.scale,
@@ -949,7 +925,7 @@ def test_from_hp_ldlq_edge_cases() -> None:
     large_s = ConvRotTrellisTensor.from_hp(
         large_w, group_size=64, code_bits=4.5, hessian=factor_512
     )
-    large_dec = _decode_trellis_to_int8(
+    large_dec = decode_trellis_to_int8(
         large_s.bitstreams,
         large_s.block_scales,
         large_s.scale,
@@ -993,7 +969,7 @@ def test_from_hp_ldlq_edge_cases() -> None:
     assert f448_gpu.to(f448_gpu.feedback.device) is f448_gpu
     s448 = ConvRotTrellisTensor.from_hp(w448, group_size=64, code_bits=3.5, hessian=f448_gpu)
     assert s448.block_size == 64
-    w448_dec = _decode_trellis_to_int8(
+    w448_dec = decode_trellis_to_int8(
         s448.bitstreams,
         s448.block_scales,
         s448.scale,
@@ -1053,7 +1029,7 @@ def test_from_hp_ldlq_autograd_and_multichunk() -> None:
     assert torch.equal(tail_row_offsets, s_tail_h.row_offsets)
     torch.testing.assert_close(s_big.scale[4096:], s_tail_h.scale, rtol=1e-6, atol=1e-9)
 
-    tail_h_dec = _decode_trellis_to_int8(
+    tail_h_dec = decode_trellis_to_int8(
         s_big.bitstreams[tail_byte_start:],
         s_big.block_scales[4096:],
         s_big.scale[4096:],
@@ -1061,7 +1037,7 @@ def test_from_hp_ldlq_autograd_and_multichunk() -> None:
         block_size=256,
         group_size=256,
     ).dequantize(torch.float32)
-    tail_df_dec = _decode_trellis_to_int8(
+    tail_df_dec = decode_trellis_to_int8(
         s_tail_df.bitstreams,
         s_tail_df.block_scales,
         s_tail_df.scale,

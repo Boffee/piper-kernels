@@ -13,10 +13,15 @@ from _accelerators import (
     forbid_triton_driver,
     mock_cuda_target,
     mock_rocm_target,
-    rocm_fences_only_lds,
+)
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    assert_amdgcn_clean,
+    assert_lds_only_fences,
+    cuda_target,
+    hip_target,
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
-from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
@@ -150,13 +155,9 @@ def test_selectors_resolve_operand_device_not_current_device(monkeypatch, is_hip
     )
     if is_hip:
         monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr(torch.version, "hip", "7.0")
-        probe = Mock(return_value=SimpleNamespace(gcnArchName="gfx1201"))
-        monkeypatch.setattr(torch.cuda, "get_device_properties", probe)
+        probe = mock_rocm_target(monkeypatch, "gfx1201")
     else:
-        monkeypatch.setattr(torch.version, "hip", None)
-        probe = Mock(return_value=(12, 0))
-        monkeypatch.setattr(torch.cuda, "get_device_capability", probe)
+        probe = mock_cuda_target(monkeypatch, (12, 0))
 
     with FakeTensorMode():
         operand = torch.empty((1,), device="cuda:1")
@@ -661,19 +662,19 @@ def _compile_projection_call(function, call, target, *, operation, affine=True):
 #   affine and bias variants; RDNA4 compiles worst-case D128 across Q/K/V plus D64 V
 #   (its unique two-head-per-program Triton schedule).
 _PRODUCTION_COMPILE_CASES = [
-    (GPUTarget("cuda", 120, 32), "query", 128, True, False),
-    (GPUTarget("cuda", 120, 32), "query", 64, False, True),
-    (GPUTarget("cuda", 120, 32), "key", 128, True, True),
-    (GPUTarget("cuda", 120, 32), "key", 64, False, False),
-    (GPUTarget("cuda", 120, 32), "value", 128, True, False),
-    (GPUTarget("cuda", 120, 32), "value", 64, True, True),
-    (GPUTarget("cuda", 89, 32), "query", 128, True, True),
-    (GPUTarget("cuda", 89, 32), "key", 128, False, False),
-    (GPUTarget("cuda", 89, 32), "value", 128, True, False),
-    (GPUTarget("hip", "gfx1201", 32), "query", 128, False, False),
-    (GPUTarget("hip", "gfx1201", 32), "key", 128, True, True),
-    (GPUTarget("hip", "gfx1201", 32), "value", 128, True, False),
-    (GPUTarget("hip", "gfx1201", 32), "value", 64, True, True),
+    (cuda_target(120), "query", 128, True, False),
+    (cuda_target(120), "query", 64, False, True),
+    (cuda_target(120), "key", 128, True, True),
+    (cuda_target(120), "key", 64, False, False),
+    (cuda_target(120), "value", 128, True, False),
+    (cuda_target(120), "value", 64, True, True),
+    (cuda_target(89), "query", 128, True, True),
+    (cuda_target(89), "key", 128, False, False),
+    (cuda_target(89), "value", 128, True, False),
+    (hip_target("gfx1201"), "query", 128, False, False),
+    (hip_target("gfx1201"), "key", 128, True, True),
+    (hip_target("gfx1201"), "value", 128, True, False),
+    (hip_target("gfx1201"), "value", 64, True, True),
 ]
 
 
@@ -710,8 +711,7 @@ def test_production_launches_compile_with_expected_storage_precision(
         else:
             assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
             assert compiled.metadata.shared <= 65536
-            if rocm_fences_only_lds():
-                assert "global_inv" not in compiled.asm["amdgcn"]
+            assert_lds_only_fences(compiled.asm["amdgcn"])
         truncations = [
             line for line in compiled.asm["ttgir"].splitlines() if "arith.truncf" in line
         ]
@@ -719,10 +719,9 @@ def test_production_launches_compile_with_expected_storage_precision(
         assert all("f32" in line and "bf16" in line for line in truncations)
 
 
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_amd_aligned_value_projection_compiles_without_vgpr_spills(monkeypatch, head_dim):
-    if sys.platform != "linux":
-        pytest.skip("ROCm support is Linux-only")
     rdna4 = AcceleratorTarget("hip", "gfx1201")
     plan = amd_backend.BACKEND.plan_projection(
         rdna4,
@@ -746,12 +745,12 @@ def test_amd_aligned_value_projection_compiles_without_vgpr_spills(monkeypatch, 
         input_features=256,
         execution_plan=plan,
     )
-    target = GPUTarget("hip", "gfx1201", 32)
+    target = hip_target("gfx1201")
     calls = kernel.__getitem__.return_value.call_args_list
     assert len(calls) == 1
     assert calls[0].kwargs["aligned_projection"] is True
     compiled = _compile_projection_call(function, calls[0], target, operation="value")
-    assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
+    assert_amdgcn_clean(compiled)
 
 
 _AMD_GLUON_POINTER_TYPES = {
@@ -830,19 +829,16 @@ def _compile_amd_gluon_kernel(
     )
     compiled = triton.compile(
         GluonASTSource(function, signature, constexprs=constants, attrs=attributes),
-        target=GPUTarget("hip", architecture, 32),
+        target=hip_target(architecture),
         options={"num_warps": gluon_cfg.num_warps, **extra},
     )
-    amdgcn = compiled.asm["amdgcn"]
+    amdgcn = assert_amdgcn_clean(compiled, check_lds_only_fences=True)
     assert "v_wmma_i32_16x16x16_iu8" in amdgcn
     if operation != "value":
         assert "v_permlanex16_b32" in amdgcn
     assert "buffer_load_b64" in amdgcn
     assert "buffer_store_b64" in amdgcn
     assert compiled.metadata.shared <= 16384
-    assert ".vgpr_spill_count: 0" in amdgcn
-    if rocm_fences_only_lds():
-        assert "global_inv" not in amdgcn
     truncations = [line for line in compiled.asm["ttgir"].splitlines() if "arith.truncf" in line]
     assert bool(truncations) is (operation == "value")
     assert all("f32" in line and "bf16" in line for line in truncations)
@@ -1132,11 +1128,10 @@ _AMD_V_COMPILE_VARIANTS = [
 ]
 
 
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_amd_gluon_kernels_compile_offline_for_rdna4(operation, head_dim):
-    if sys.platform != "linux":
-        pytest.skip("ROCm support is Linux-only")
     rotary_dim = 0 if operation == "value" else (48 if head_dim == 64 else 96)
     _compile_amd_gluon_kernel(
         "gfx1201",
@@ -1151,6 +1146,7 @@ def test_amd_gluon_kernels_compile_offline_for_rdna4(operation, head_dim):
     )
 
 
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("operation", ["query", "key"])
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(
@@ -1168,8 +1164,6 @@ def test_amd_gluon_qk_compile_variants_keep_zero_spills(
     mask_bl,
     full_rotary,
 ):
-    if sys.platform != "linux":
-        pytest.skip("ROCm support is Linux-only")
     rotary_dim = head_dim if full_rotary else (48 if head_dim == 64 else 96)
     _compile_amd_gluon_kernel(
         "gfx1201",
@@ -1184,6 +1178,7 @@ def test_amd_gluon_qk_compile_variants_keep_zero_spills(
     )
 
 
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(("variant", "with_bias", "mask_rows", "mask_bl"), _AMD_V_COMPILE_VARIANTS)
 def test_amd_gluon_value_compile_variants_keep_zero_spills(
@@ -1193,8 +1188,6 @@ def test_amd_gluon_value_compile_variants_keep_zero_spills(
     mask_rows,
     mask_bl,
 ):
-    if sys.platform != "linux":
-        pytest.skip("ROCm support is Linux-only")
     _compile_amd_gluon_kernel(
         "gfx1201",
         "value",

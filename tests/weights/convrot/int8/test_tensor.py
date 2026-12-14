@@ -1,12 +1,9 @@
 """Tests for the ConvRot tensor representation."""
 
-from collections.abc import Callable
-
 import pytest
 import torch
-from _oracles import rotate_groups
+from _oracles import profile_allocations, rotate_groups
 from torch.nn import functional as F  # noqa: N812
-from torch.profiler import ProfilerActivity, profile
 
 from piper_kernels.weights import ConvRotInt8Tensor
 
@@ -293,25 +290,6 @@ def test_static_linear_scale_survives_weight_updates():
     assert input_scale.item() == pytest.approx(0.02)
 
 
-def _profile_embedding_allocations(fn: Callable[[], torch.Tensor]) -> tuple[torch.Tensor, int, int]:
-    """Return ``(result, max_single_alloc_bytes, total_alloc_bytes)`` across CPU and device."""
-    with (
-        torch.inference_mode(),
-        profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof,
-    ):
-        result = fn()
-    events = prof.events()
-    max_alloc = max(
-        (max(event.self_cpu_memory_usage, event.self_device_memory_usage) for event in events),
-        default=0,
-    )
-    total_alloc = sum(
-        max(0, event.self_cpu_memory_usage) + max(0, event.self_device_memory_usage)
-        for event in events
-    )
-    return result, max_alloc, total_alloc
-
-
 @pytest.mark.parametrize(
     "device",
     [
@@ -367,7 +345,7 @@ def test_embedding_dequantizes_only_the_looked_up_rows(
     if device == "cuda":
         torch.cuda.synchronize()
 
-    actual, max_alloc, total_alloc = _profile_embedding_allocations(lambda: embedding(ids))
+    actual, max_alloc, total_alloc = profile_allocations(lambda: embedding(ids))
     full_dequant_fp32_bytes = num_embeddings * width * 4
 
     assert actual.dtype is dtype

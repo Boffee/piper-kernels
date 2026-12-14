@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import re
-import sys
 from collections.abc import Callable
 from typing import TypeVar
 
 import pytest
 import torch
+import triton
 from _accelerators import (
     convrot_int8_w8a8_available,
     forbid_device_probes,
@@ -17,11 +17,20 @@ from _accelerators import (
     rdna4_available,
     sm80_plus_available,
 )
-from _nvidia_resources import compile_with_spill_stores
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
+from _oracles import InputCastCounter
+from _trellis_fixtures import make_trellis_2d, make_trellis_3d
+from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
-from torch.utils._python_dispatch import TorchDispatchMode
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import (
@@ -90,44 +99,23 @@ def _make_trellis_weight(
     variable_rows: bool = False,
     seed: int = 17,
 ) -> ConvRotTrellisTensor:
-    generator = torch.Generator(device="cpu").manual_seed(seed)
-    blocks_per_row = in_features // block_size
-    block_scales = torch.randint(
-        1, 64, (out_features, blocks_per_row), dtype=torch.uint8, generator=generator
-    )
-    scale = 0.05 + 0.1 * torch.rand((out_features, 1), dtype=torch.float32, generator=generator)
+    widths: tuple[int, ...] | None = None
     if variable_rows:
         step = max(4, block_size // 16)
         lo = block_size // 4
         hi = 3 * block_size // 4
         mid = (((lo + hi) // 2) // step) * step
-        choices = (lo, mid, hi)
-        row_widths = [choices[idx % len(choices)] for idx in range(out_features)]
-        cumulative = [0]
-        for width in row_widths:
-            cumulative.append(cumulative[-1] + width)
-        row_offsets = torch.tensor(cumulative, dtype=torch.int32)
-        bitstreams = torch.randint(
-            0, 256, (cumulative[-1] * blocks_per_row,), dtype=torch.uint8, generator=generator
-        )
-    else:
-        bytes_per_block = TrellisLayout.from_code_bits(block_size, code_bits).bytes_per_block
-        row_offsets = torch.arange(out_features + 1, dtype=torch.int32) * bytes_per_block
-        bitstreams = torch.randint(
-            0,
-            256,
-            (out_features * blocks_per_row * bytes_per_block,),
-            dtype=torch.uint8,
-            generator=generator,
-        )
-    return ConvRotTrellisTensor.from_quantized(
-        bitstreams.to(device),
-        block_scales.to(device),
-        scale.to(device),
-        row_offsets.to(device),
+        widths = (lo, mid, hi)
+    return make_trellis_2d(
+        out_features,
+        in_features,
         block_size=block_size,
         group_size=group_size,
-        logical_dtype=dtype,
+        dtype=dtype,
+        device=device,
+        code_bits=code_bits,
+        widths=widths,
+        seed=seed,
     )
 
 
@@ -139,21 +127,8 @@ def _decode_trellis_as_int8(weight: ConvRotTrellisTensor) -> ConvRotInt8Tensor:
 
 
 def _record_triton_launches(fn: Callable[[], _T]) -> tuple[_T, list[str]]:
-    import triton  # noqa: PLC0415
-
-    launched: list[str] = []
-
-    def _on_launch(metadata: object) -> None:
-        get_fn = getattr(metadata, "get", None)
-        data = get_fn() if callable(get_fn) else None
-        if isinstance(data, dict) and "name" in data:
-            launched.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_on_launch)
-    try:
+    with capture_triton_launches() as launched:
         result = fn()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_on_launch)
     return result, launched
 
 
@@ -1025,23 +1000,6 @@ def test_cudagraph_capture_and_replay_gpu() -> None:
         assert torch.allclose(out_d, F.linear(new_x, w_dense), atol=1e-2, rtol=1e-2)
 
 
-class _InputCastCounter(TorchDispatchMode):
-    def __init__(self, target: torch.Tensor) -> None:
-        self.target = target
-        self.count = 0
-
-    def __torch_dispatch__(
-        self,
-        func: object,
-        types: tuple[type, ...],
-        args: tuple[object, ...] = (),
-        kwargs: dict[str, object] | None = None,
-    ) -> object:
-        if func is torch.ops.aten._to_copy.default and args and args[0] is self.target:
-            self.count += 1
-        return func(*args, **(kwargs or {}))  # type: ignore[operator]
-
-
 def test_autocast_linear_projections_casts_input_once_cpu() -> None:
     torch.manual_seed(83)
     x_fp32 = torch.randn(6, 64, dtype=torch.float32)
@@ -1050,7 +1008,7 @@ def test_autocast_linear_projections_casts_input_once_cpu() -> None:
     w3 = torch.randn(24, 64, dtype=torch.float32)
     b3 = torch.randn(24, dtype=torch.float32)
 
-    counter = _InputCastCounter(x_fp32)
+    counter = InputCastCounter(x_fp32)
     with torch.autocast("cpu", dtype=torch.bfloat16), counter:
         o1, o2, o3 = linear_projections(x_fp32, [w1, w2, (w3, b3)])
     assert counter.count == 1
@@ -1062,7 +1020,7 @@ def test_autocast_linear_projections_casts_input_once_cpu() -> None:
     # Failing validation on a later sibling performs zero input casts.
     w_int8 = ConvRotInt8Tensor.from_hp(torch.randn(32, 64, dtype=torch.bfloat16), group_size=64)
     bad_w = torch.randn(16, 32, dtype=torch.bfloat16)
-    fail_counter = _InputCastCounter(x_fp32)
+    fail_counter = InputCastCounter(x_fp32)
     with (
         torch.autocast("cpu", dtype=torch.bfloat16),
         fail_counter,
@@ -1087,7 +1045,7 @@ def test_autocast_linear_projections_casts_input_once_gpu() -> None:
         torch.randn(64, 256, device=device, dtype=torch.bfloat16), group_size=256
     )
 
-    counter = _InputCastCounter(x_fp32)
+    counter = InputCastCounter(x_fp32)
     with torch.autocast("cuda", dtype=torch.bfloat16), counter:
         oq, ok, ov = linear_projections(x_fp32, [wq, wk, wv])
     assert counter.count == 1
@@ -1116,10 +1074,8 @@ def test_sm70_rejects_convrot_int8_linear_projections_gpu(
 
     # Initialize Triton driver before stubbing get_device_capability so CUDADriver
     # binds the real capability.
-    import triton  # noqa: PLC0415
-
     assert triton.runtime.driver.active is not None
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 0))
+    mock_cuda_target(monkeypatch, (7, 0))
 
     xi = torch.randn(4, 128, device=device, dtype=torch.bfloat16)
     h = torch.randn_like(xi)
@@ -1359,41 +1315,25 @@ def _make_shared_moe_block_weights(
     w_shared_down = _make_trellis_weight(
         hidden, inter, block_size=256, group_size=256, device=device, seed=32
     )
-    bpb = TrellisLayout.from_code_bits(256, 4.0).bytes_per_block
-    gu_row_offsets = (
-        (torch.arange(2 * inter + 1, dtype=torch.int32, device=device) * bpb)
-        .unsqueeze(0)
-        .expand(slots, -1)
-        .contiguous()
-    )
-    down_row_offsets = (
-        (torch.arange(hidden + 1, dtype=torch.int32, device=device) * bpb)
-        .unsqueeze(0)
-        .expand(slots, -1)
-        .contiguous()
-    )
-    gu_slot_bytes = 2 * inter * bpb
-    down_slot_bytes = hidden * bpb
-    slot_idx = torch.arange(slots, device=device, dtype=torch.int64)
-    moe_gu = ConvRotTrellisTensor.from_quantized(
-        torch.randint(0, 256, (slots * gu_slot_bytes,), device=device, dtype=torch.uint8),
-        torch.randint(1, 64, (slots, 2 * inter, 1), device=device, dtype=torch.uint8),
-        torch.full((slots, 2 * inter), 0.02, device=device, dtype=torch.float32),
-        gu_row_offsets,
+    moe_gu = make_trellis_3d(
+        slots,
+        2 * inter,
+        hidden,
         block_size=256,
         group_size=256,
-        logical_dtype=torch.bfloat16,
-        slot_offsets=slot_idx * gu_slot_bytes,
+        dtype=torch.bfloat16,
+        device=device,
+        seed=33,
     )
-    moe_down = ConvRotTrellisTensor.from_quantized(
-        torch.randint(0, 256, (slots * down_slot_bytes,), device=device, dtype=torch.uint8),
-        torch.randint(1, 64, (slots, hidden, 1), device=device, dtype=torch.uint8),
-        torch.full((slots, hidden), 0.02, device=device, dtype=torch.float32),
-        down_row_offsets,
+    moe_down = make_trellis_3d(
+        slots,
+        hidden,
+        inter,
         block_size=256,
         group_size=256,
-        logical_dtype=torch.bfloat16,
-        slot_offsets=slot_idx * down_slot_bytes,
+        dtype=torch.bfloat16,
+        device=device,
+        seed=34,
     )
     return w_router, w_shared_gu, w_shared_down, moe_gu, moe_down
 
@@ -2462,16 +2402,12 @@ def _load_int8_triton():
 @pytest.mark.parametrize(
     "target",
     [
-        *[pytest.param(("cuda", arch, 32), id=f"cuda-{arch}") for arch in (80, 89, 120)],
-        pytest.param(
-            ("hip", "gfx1201", 32),
-            id="hip-gfx1201",
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-        ),
+        *[pytest.param(cuda_target(arch), id=f"cuda-{arch}") for arch in (80, 89, 120)],
+        pytest.param(hip_target(), id="hip-gfx1201", marks=REQUIRES_LINUX_HIP),
     ],
 )
 def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
-    target: tuple[str, int | str, int],
+    target: GPUTarget,
     grouped_in_row: bool,
     single_pass: bool,
     is_grouped_weight: bool,
@@ -2482,13 +2418,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
     gate_is_sigmoid: bool,
     gate_broadcast_width: int,
 ) -> None:
-    triton = pytest.importorskip("triton")
-    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
-    from triton.compiler import ASTSource  # noqa: PLC0415
-
     int8_triton = _load_int8_triton()
-
-    gpu_target = GPUTarget(*target)
     sig = {
         "x_ptr": "*bf16",
         "res_ptr": "*bf16",
@@ -2526,60 +2456,37 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "single_pass": single_pass,
         "block_g": block_g,
         "block_k": block_k,
-        "accelerator_backend": gpu_target.backend,
-        "reciprocal_scale": gpu_target.backend == "hip",
+        "accelerator_backend": target.backend,
+        "reciprocal_scale": target.backend == "hip",
         "all_row_contiguous": not has_rms_norm,
         "gate_broadcast_width": gate_broadcast_width,
         "use_warp32": False,
-        "pdl_launch_dependents": gpu_target.backend == "cuda" and int(gpu_target.arch) >= 100,
+        "pdl_launch_dependents": target.backend == "cuda" and int(target.arch) >= 100,
     }
     source = ASTSource(
         int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs
     )
-    if gpu_target.backend == "hip":
-        compiled = triton.compile(source, target=gpu_target, options={"num_warps": num_warps})
-        assert compiled.asm["hsaco"]
-        amdgcn = compiled.asm["amdgcn"]
-        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-        assert vgpr_spills is not None
-        assert int(vgpr_spills.group(1)) == 0
-        assert priv_size is not None
-        assert int(priv_size.group(1)) == 0
-        return
-    compiled, spills = compile_with_spill_stores(
-        source, target=gpu_target, options={"num_warps": num_warps}
-    )
-    assert compiled.asm["ptx"]
-    assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (
-        int(gpu_target.arch) >= 100
-    )
-    assert spills == 0
+    compiled = compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
+    if target.backend == "cuda":
+        assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (
+            int(target.arch) >= 100
+        )
 
 
 @pytest.mark.parametrize("single_pass", [True, False], ids=["single-pass", "two-pass"])
 @pytest.mark.parametrize(
     "target",
     [
-        *[pytest.param(("cuda", arch, 32), id=f"cuda-{arch}") for arch in (80, 89, 120, 121)],
-        pytest.param(
-            ("hip", "gfx1201", 32),
-            id="hip-gfx1201",
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-        ),
+        *[pytest.param(cuda_target(arch), id=f"cuda-{arch}") for arch in (80, 89, 120, 121)],
+        pytest.param(hip_target(), id="hip-gfx1201", marks=REQUIRES_LINUX_HIP),
     ],
 )
 def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
-    target: tuple[str, int | str, int],
+    target: GPUTarget,
     single_pass: bool,
 ) -> None:
     """Unspecialized dynamic ``row_width``/strides emit identical vectorized ISA to eager."""
-    triton = pytest.importorskip("triton")
-    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
-    from triton.compiler import ASTSource  # noqa: PLC0415
-
     int8_triton = _load_int8_triton()
-    gpu_target = GPUTarget(*target)
     sig = {
         "x_ptr": "*bf16",
         "res_ptr": "*bf16",
@@ -2617,12 +2524,12 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
         "single_pass": single_pass,
         "block_g": 1,
         "block_k": 4096,
-        "accelerator_backend": gpu_target.backend,
-        "reciprocal_scale": gpu_target.backend == "hip",
+        "accelerator_backend": target.backend,
+        "reciprocal_scale": target.backend == "hip",
         "all_row_contiguous": True,
         "gate_broadcast_width": 1,
         "use_warp32": False,
-        "pdl_launch_dependents": gpu_target.backend == "cuda" and int(gpu_target.arch) >= 100,
+        "pdl_launch_dependents": target.backend == "cuda" and int(target.arch) >= 100,
     }
     # Inductor dynamic=True marks pointer alignment only, omitting divisibility on SymInt widths.
     dynamic_attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 14)}
@@ -2641,27 +2548,10 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
         constexprs=constexprs,
         attrs=eager_attrs,
     )
-    if gpu_target.backend == "hip":
-        compiled_dyn = triton.compile(dynamic_source, target=gpu_target, options={"num_warps": 8})
-        compiled_eag = triton.compile(eager_source, target=gpu_target, options={"num_warps": 8})
-        assert compiled_dyn.asm["hsaco"]
-        amdgcn = compiled_dyn.asm["amdgcn"]
-        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-        assert vgpr_spills is not None
-        assert int(vgpr_spills.group(1)) == 0
-        assert priv_size is not None
-        assert int(priv_size.group(1)) == 0
-        assert amdgcn == compiled_eag.asm["amdgcn"]
-        return
-    compiled_dyn, spills = compile_with_spill_stores(
-        dynamic_source, target=gpu_target, options={"num_warps": 8}
-    )
-    compiled_eag, _ = compile_with_spill_stores(
-        eager_source, target=gpu_target, options={"num_warps": 8}
-    )
-    assert spills == 0
-    assert compiled_dyn.asm["ptx"] == compiled_eag.asm["ptx"]
+    compiled_dyn = compile_and_assert_zero_spills(dynamic_source, target, {"num_warps": 8})
+    compiled_eag = triton.compile(eager_source, target=target, options={"num_warps": 8})
+    asm_key = "amdgcn" if target.backend == "hip" else "ptx"
+    assert compiled_dyn.asm[asm_key] == compiled_eag.asm[asm_key]
 
 
 @pytest.mark.parametrize(
@@ -2676,29 +2566,19 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
 @pytest.mark.parametrize(
     "target",
     [
-        *[pytest.param(("cuda", arch, 32), id=f"cuda-{arch}") for arch in (80, 120)],
-        pytest.param(
-            ("hip", "gfx1201", 32),
-            id="hip-gfx1201",
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-        ),
+        *[pytest.param(cuda_target(arch), id=f"cuda-{arch}") for arch in (80, 120)],
+        pytest.param(hip_target(), id="hip-gfx1201", marks=REQUIRES_LINUX_HIP),
     ],
 )
 def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
-    target: tuple[str, int | str, int],
+    target: GPUTarget,
     transport: str,
     world_size: int,
     block_k: int,
     num_warps: int,
     is_vec16: bool,
 ) -> None:
-    triton = pytest.importorskip("triton")
-    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
-    from triton.compiler import ASTSource  # noqa: PLC0415
-
     int8_triton = _load_int8_triton()
-
-    gpu_target = GPUTarget(*target)
     sig = {
         "x_ptr": "*bf16",
         "res_ptr": "*bf16",
@@ -2741,8 +2621,8 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
         "gate_is_sigmoid": False,
         "has_norm_out": True,
         "has_static_scale": False,
-        "accelerator_backend": gpu_target.backend,
-        "reciprocal_scale": gpu_target.backend == "hip",
+        "accelerator_backend": target.backend,
+        "reciprocal_scale": target.backend == "hip",
     }
     source = ASTSource(
         int8_triton.convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel,
@@ -2750,25 +2630,11 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
         constexprs=constexprs,
         attrs={},
     )
-    if gpu_target.backend == "hip":
-        compiled = triton.compile(source, target=gpu_target, options={"num_warps": num_warps})
-        assert compiled.asm["hsaco"]
-        amdgcn = compiled.asm["amdgcn"]
-        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-        assert vgpr_spills is not None
-        assert int(vgpr_spills.group(1)) == 0
-        assert priv_size is not None
-        assert int(priv_size.group(1)) == 0
-        assert not re.search(r"atomic_[^\n]*(SCOPE_SYS|sc0 sc1)", amdgcn)
-        return
-    compiled, spills = compile_with_spill_stores(
-        source, target=gpu_target, options={"num_warps": num_warps}
-    )
-    ptx = compiled.asm["ptx"]
-    assert ptx
-    assert spills == 0
-    assert not re.search(r"\batom\.[^\n]*\.sys\b", ptx)
+    compiled = compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
+    if target.backend == "hip":
+        assert not re.search(r"atomic_[^\n]*(SCOPE_SYS|sc0 sc1)", compiled.asm["amdgcn"])
+    else:
+        assert not re.search(r"\batom\.[^\n]*\.sys\b", compiled.asm["ptx"])
 
 
 @pytest.mark.gpu

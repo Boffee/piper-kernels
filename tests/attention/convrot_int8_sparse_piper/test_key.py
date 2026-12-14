@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-from _accelerators import convrot_int8_sparse_projection_available as projection_available
+from _accelerators import sparse_piper_native_available as projection_available
 
 from piper_kernels.attention._kernels.sparse_piper.layout import padded_sequence_length
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as key_fusion

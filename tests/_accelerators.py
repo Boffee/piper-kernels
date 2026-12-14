@@ -80,14 +80,6 @@ def exact_gfx1201_available() -> bool:
     )
 
 
-def trellis_moe_available() -> bool:
-    """Return whether the default GPU supports ConvRot Trellis MoE execution."""
-    return (
-        torch.cuda.is_available()
-        and AcceleratorTarget.from_device(torch.device("cuda")).is_supported
-    )
-
-
 def trellis_encoder_available() -> bool:
     """Return whether the default GPU supports GPU Trellis encoding (NVIDIA, >= 64 KiB SMEM)."""
     if not torch.cuda.is_available():
@@ -119,11 +111,6 @@ def sparse_piper_native_available(head_dim: int = 128) -> bool:
     return sm80_plus_available() or (rdna4_available() and head_dim in (64, 128))
 
 
-def convrot_int8_sparse_projection_available(head_dim: int = 128) -> bool:
-    """Return whether the default device supports fused ConvRot INT8 sparse Q/K/V projections."""
-    return sparse_piper_native_available(head_dim)
-
-
 def convrot_int8_dense_projection_available(head_dim: int = 128) -> bool:
     """Return whether the default device supports fused ConvRot INT8 dense Q/K/V projections."""
     return head_dim in (64, 128) and (sm12x_available() or sm89_available() or rdna4_available())
@@ -131,7 +118,7 @@ def convrot_int8_dense_projection_available(head_dim: int = 128) -> bool:
 
 def convrot_int8_sparse_output_available(head_dim: int = 128) -> bool:
     """Return whether the default device supports fused ConvRot INT8 sparse attention output."""
-    return convrot_int8_sparse_projection_available(head_dim) and convrot_int8_w8a8_available()
+    return sparse_piper_native_available(head_dim) and convrot_int8_w8a8_available()
 
 
 def ensure_convrot_int8_linear_ops() -> None:
@@ -180,14 +167,16 @@ def rocm_fences_only_lds() -> bool:
 
 def mock_cuda_target(
     monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int] = (12, 0)
-) -> None:
+) -> Mock:
     """Stub PyTorch's CUDA capability probe and device guard for FakeTensor / CPU tests."""
+    probe = Mock(return_value=capability)
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "device", lambda _device=None: nullcontext())
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: capability)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", probe)
+    return probe
 
 
-def mock_rocm_target(monkeypatch: pytest.MonkeyPatch, architecture: str | None = "gfx1201") -> None:
+def mock_rocm_target(monkeypatch: pytest.MonkeyPatch, architecture: str | None = "gfx1201") -> Mock:
     """Stub PyTorch's HIP properties probe and device guard for FakeTensor / CPU tests."""
     if isinstance(architecture, str) and architecture.startswith("gfx"):
         digits = architecture.removeprefix("gfx")
@@ -197,15 +186,15 @@ def mock_rocm_target(monkeypatch: pytest.MonkeyPatch, architecture: str | None =
             major, minor = 0, 0
     else:
         major, minor = 0, 0
+    probe = Mock(
+        return_value=SimpleNamespace(
+            gcnArchName=architecture, name=architecture or "", major=major, minor=minor
+        )
+    )
     monkeypatch.setattr(torch.version, "hip", "7.0")
     monkeypatch.setattr(torch.cuda, "device", lambda _device=None: nullcontext())
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _device=None: SimpleNamespace(
-            gcnArchName=architecture, name=architecture or "", major=major, minor=minor
-        ),
-    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", probe)
+    return probe
 
 
 def forbid_device_probes(

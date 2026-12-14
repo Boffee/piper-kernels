@@ -4,8 +4,8 @@ from dataclasses import replace
 
 import pytest
 import torch
-import triton
 from _accelerators import exact_gfx1201_available, mock_rocm_target
+from _triton_inspection import capture_triton_launches
 
 from piper_kernels import _residual
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -108,7 +108,7 @@ def _clone_residual(residual):
     ],
 )
 def test_amd_residual_projection_preserves_math_and_storage(
-    dtype, rows, width, features, kind, bias_dtype, aligned, monkeypatch
+    dtype, rows, width, features, kind, bias_dtype, aligned
 ):
     args, residual, start = _case(dtype, rows, width, features, kind, bias_dtype)
     original_base = residual.base.clone()
@@ -140,13 +140,8 @@ def test_amd_residual_projection_preserves_math_and_storage(
     projected *= residual.gate[residual.gate_indices[start : start + rows]].double()
     wanted = (wanted + projected).to(dtype)
     fused = aligned and dtype in (torch.float16, torch.bfloat16)
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
-    actual = amd.linear_prepared_residual(*args[:-1], residual, row_offset=start)
+    with capture_triton_launches() as launched:
+        actual = amd.linear_prepared_residual(*args[:-1], residual, row_offset=start)
     assert actual.data_ptr() == residual.output.view(-1, features)[start:].data_ptr()
     torch.testing.assert_close(actual, wanted, atol=2e-5, rtol=max(2e-5, torch.finfo(dtype).eps))
     if fused:
@@ -200,20 +195,15 @@ def test_amd_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
     rows, features = projection.shape
     _residual.apply_residual_add_triton(projection, reference, start)
     mock_rocm_target(monkeypatch, "gfx1200")
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
     scratch = torch.full((rows, features + 8), float("nan"), device="cuda", dtype=args[-1])[:, 4:-4]
     output = residual.output.view(-1, features)[start : start + rows]
-    actual = amd.linear_prepared_residual(
-        *args[:-1],
-        residual,
-        row_offset=start,
-        projection_scratch=scratch,
-    )
+    with capture_triton_launches() as launched:
+        actual = amd.linear_prepared_residual(
+            *args[:-1],
+            residual,
+            row_offset=start,
+            projection_scratch=scratch,
+        )
     assert actual.data_ptr() == output.data_ptr()
     torch.testing.assert_close(residual.output, reference.output, rtol=0, atol=0)
     assert "residual_add_kernel" in launched

@@ -5,8 +5,9 @@ from __future__ import annotations
 import pytest
 import torch
 from _accelerators import mock_cuda_target, rdna4_available, sm80_plus_available
+from _trellis_fixtures import make_trellis_3d
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
-from triton import knobs as triton_knobs
 
 from piper_kernels.cache import (
     CacheMode,
@@ -635,25 +636,10 @@ def test_gpu_opcheck_and_kernel_dispatch() -> None:
         )
         assert set(res_rebal.values()) == {"SUCCESS"}
 
-    launched: list[str] = []
-    runtime_knobs = triton_knobs.runtime
-    prev_hook = runtime_knobs.launch_enter_hook
-
-    def _hook(meta: object) -> None:
-        get_fn = getattr(meta, "get", None)
-        if callable(get_fn):
-            data = get_fn()
-            if isinstance(data, dict) and "name" in data:
-                launched.append(str(data["name"]))
-
-    runtime_knobs.launch_enter_hook = _hook
-    try:
-        with torch.inference_mode():
-            cache_fetch_(req_op, c_op, promote=True, max_promote=2)
-            cache_rebalance_(c_op, max_swaps=2)
-            torch.cuda.synchronize()
-    finally:
-        runtime_knobs.launch_enter_hook = prev_hook
+    with capture_triton_launches() as launched, torch.inference_mode():
+        cache_fetch_(req_op, c_op, promote=True, max_promote=2)
+        cache_rebalance_(c_op, max_swaps=2)
+        torch.cuda.synchronize()
 
     assert any("slot_cache_ewma_fetch_kernel" in n for n in launched), launched
     assert any("slot_cache_ewma_rebalance_kernel" in n for n in launched), launched
@@ -802,36 +788,16 @@ def _make_synthetic_trellis_weight(
     dev: torch.device,
     gen: torch.Generator,
 ) -> ConvRotTrellisTensor:
-    blocks = cols // 256
-    row_bytes = (4 * 256) // 8
-    bit_b = rows * blocks * row_bytes
-    bits = torch.randint(
-        0, 256, (num_experts * bit_b,), device=dev, dtype=torch.uint8, generator=gen
-    )
-    scale = (
-        torch.rand((num_experts, rows, 1), device=dev, dtype=torch.float32, generator=gen) * 0.05
-        + 0.01
-    )
-    b_scales = torch.randint(
-        1, 64, (num_experts, rows, blocks), device=dev, dtype=torch.uint8, generator=gen
-    )
-    row_off = (
-        torch.arange(rows + 1, device=dev, dtype=torch.int32)
-        .mul(row_bytes)
-        .unsqueeze(0)
-        .expand(num_experts, -1)
-        .contiguous()
-    )
-    slot_off = torch.arange(num_experts, device=dev, dtype=torch.int64) * bit_b
-    return ConvRotTrellisTensor.from_storage(
-        {
-            "bitstreams": bits,
-            "scale": scale,
-            "block_scales": b_scales,
-            "row_offsets": row_off,
-            "slot_offsets": slot_off,
-        },
-        {"block_size": 256, "group_size": 256, "dtype": torch.bfloat16},
+    return make_trellis_3d(
+        num_experts,
+        rows,
+        cols,
+        block_size=256,
+        group_size=256,
+        dtype=torch.bfloat16,
+        device=dev,
+        code_bits=4.0,
+        generator=gen,
     )
 
 
@@ -1772,25 +1738,11 @@ def test_gpu_fused_multi_slab_uva_transfer_dispatch_and_parity(num_slabs: int) -
         )
 
     gpu_c, ref_c = _build(), _build()
-    launched: list[str] = []
-    runtime_knobs = triton_knobs.runtime
-    prev_hook = runtime_knobs.launch_enter_hook
-
-    def _hook(meta: object) -> None:
-        get_fn = getattr(meta, "get", None)
-        if callable(get_fn):
-            data = get_fn()
-            if isinstance(data, dict) and "name" in data:
-                launched.append(str(data["name"]))
-
     with torch.inference_mode():
         req_miss = torch.tensor([0, 8, 9, 10, 11], dtype=torch.int32, device=dev)
-        runtime_knobs.launch_enter_hook = _hook
-        try:
+        with capture_triton_launches() as launched:
             out_g = cache_fetch_(req_miss, gpu_c, promote=True, max_promote=2, hysteresis=0.0)
             torch.cuda.synchronize()
-        finally:
-            runtime_knobs.launch_enter_hook = prev_hook
         out_r = cache_fetch_reference_(req_miss, ref_c, promote=True, max_promote=2, hysteresis=0.0)
         assert torch.equal(out_g, out_r)
         _assert_caches_equal(gpu_c, ref_c)

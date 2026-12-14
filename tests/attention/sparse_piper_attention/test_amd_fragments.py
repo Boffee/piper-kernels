@@ -2,8 +2,8 @@
 
 import pytest
 import torch
-import triton
 from _accelerators import rdna4_available
+from _triton_inspection import capture_triton_launches
 from lib.sparse_piper import reference_value_storage
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -405,21 +405,13 @@ def test_bound_context_owns_final_value_buffer_and_reuses_parameters(head_dim):
     assert expected_parameters_bytes < prepared.context.value.nbytes
     assert extra <= expected_parameters_bytes + 512
     assert bound.context.value is prepared.context.value
-    launched_kernels: list[str] = []
-
-    def record_launch(metadata: object) -> None:
-        launched_kernels.append(metadata.get()["name"])
-
     output = torch.empty((2, 3, 64, head_dim), dtype=torch.bfloat16, device="cuda")
-    triton.knobs.runtime.launch_enter_hook.add(record_launch)
-    try:
+    with capture_triton_launches() as launched_kernels:
         for _ in range(2):
             prepared.launch(prepared.query, output)
             torch.testing.assert_close(
                 output, constants.expand_as(output).to(output.dtype), rtol=0, atol=0
             )
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
     assert len(launched_kernels) >= 2
     assert all("prepare_parameters" not in name for name in launched_kernels)
     prepared.context.value.fill_(7)
@@ -430,14 +422,8 @@ def test_bound_context_owns_final_value_buffer_and_reuses_parameters(head_dim):
 @pytest.mark.parametrize("invalid", ["output", "range", "coarse"])
 def test_invalid_launch_is_rejected_before_execution(invalid):
     prepared, _ = _constant_context(1, 1, 64)
-    launched_kernels: list[str] = []
-
-    def record_launch(metadata: object) -> None:
-        launched_kernels.append(metadata.get()["name"])
-
     output = torch.empty((1, 1, 64, 128), dtype=torch.bfloat16, device="cuda")
-    triton.knobs.runtime.launch_enter_hook.add(record_launch)
-    try:
+    with capture_triton_launches() as launched_kernels:
         if invalid == "output":
             with pytest.raises(ValueError, match="output must match"):
                 prepared.launch(prepared.query, output.double())
@@ -447,8 +433,6 @@ def test_invalid_launch_is_rejected_before_execution(invalid):
         else:
             with pytest.raises(ValueError, match="supplied together"):
                 prepared.launch(prepared.query, output, coarse_output=output.float())
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
     assert launched_kernels == []
 
 

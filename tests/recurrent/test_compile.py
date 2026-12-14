@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import re
-import sys
-
 import pytest
-import torch
-import triton
-from _nvidia_resources import compile_with_spill_stores
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -38,48 +38,33 @@ from piper_kernels.ops._recurrent.kernels import (
     softplus_decay_gates_kernel,
 )
 
-_HIP = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
-
 
 def _backend_for(target: AcceleratorTarget) -> RecurrentBackend:
     return nv_backend.BACKEND if target.is_nvidia_cuda else amd_backend.BACKEND
 
 
-def _assert_zero_spills(
-    source: ASTSource,
-    *,
-    target: GPUTarget,
+def _compile_options(
     num_warps: int,
     num_stages: int | None = None,
     lds_only_fences: bool = False,
-) -> None:
-    options: dict[str, object] = {"num_warps": num_warps}
+) -> dict[str, object]:
+    options: dict[str, object] = {
+        "num_warps": num_warps,
+        **lds_only_fence_options(lds_only_fences),
+    }
     if num_stages is not None:
         options["num_stages"] = num_stages
-    options.update(lds_only_fence_options(lds_only_fences))
-    if target.backend == "hip":
-        compiled = triton.compile(source, target=target, options=options)
-        assert compiled.asm["hsaco"]
-        amdgcn = compiled.asm["amdgcn"]
-        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-        assert vgpr_spills is not None
-        assert int(vgpr_spills.group(1)) == 0
-        assert priv_size is not None
-        assert int(priv_size.group(1)) == 0
-        if lds_only_fences and torch.version.hip is not None:
-            assert re.search(r"\bglobal_inv\b", amdgcn) is None
-        return
-    compiled, spills = compile_with_spill_stores(source, target=target, options=options)
-    assert compiled.asm["ptx"]
-    assert spills == 0
+    return options
 
 
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
-        *[pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in ("gfx1200", "gfx1201")],
+        *[cuda_target(arch) for arch in (80, 120)],
+        *[
+            pytest.param(hip_target(arch), marks=REQUIRES_LINUX_HIP)
+            for arch in ("gfx1200", "gfx1201")
+        ],
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
@@ -119,7 +104,7 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
         "stride_yc": "i64",
     }
     for has_ring_pos, pow2_ring in ((False, False), (True, True), (True, False)):
-        _assert_zero_spills(
+        compile_and_assert_zero_spills(
             ASTSource(
                 causal_conv1d_step_kernel,
                 common_sig,
@@ -134,12 +119,12 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
                     "block_c": wide_plan.block_c,
                 },
             ),
-            target=target,
-            num_warps=wide_plan.step_warps,
+            target,
+            {"num_warps": wide_plan.step_warps},
         )
     for plan in (narrow_plan, wide_plan):
         for has_ring_pos in (False, True):
-            _assert_zero_spills(
+            compile_and_assert_zero_spills(
                 ASTSource(
                     causal_conv1d_prefill_kernel,
                     common_sig,
@@ -154,8 +139,8 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
                         "block_c": plan.block_c,
                     },
                 ),
-                target=target,
-                num_warps=plan.prefill_warps,
+                target,
+                {"num_warps": plan.prefill_warps},
             )
     excluded = {
         "w_ptr",
@@ -172,7 +157,7 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
     }
     commit_sig = {k: v for k, v in common_sig.items() if k not in excluded}
     for has_ring_pos in (False, True):
-        _assert_zero_spills(
+        compile_and_assert_zero_spills(
             ASTSource(
                 causal_conv1d_commit_state_kernel,
                 commit_sig,
@@ -183,8 +168,8 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget) -> None:
                     "block_c": wide_plan.block_c,
                 },
             ),
-            target=target,
-            num_warps=wide_plan.step_warps,
+            target,
+            {"num_warps": wide_plan.step_warps},
         )
 
 
@@ -892,15 +877,15 @@ _GDN_COMMON_GROUPS = (
 )
 _GDN_PRIMARY_COMPILE_CASES = [
     *[
-        pytest.param(GPUTarget("cuda", arch, 32), group, id=f"cuda-{arch}-{group}")
+        pytest.param(cuda_target(arch), group, id=f"cuda-{arch}-{group}")
         for arch in (80, 89, 120)
         for group in _GDN_COMMON_GROUPS
     ],
     *[
         pytest.param(
-            GPUTarget("hip", "gfx1201", 32),
+            hip_target("gfx1201"),
             group,
-            marks=_HIP,
+            marks=REQUIRES_LINUX_HIP,
             id=f"hip-gfx1201-{group}",
         )
         for group in (*_GDN_COMMON_GROUPS, "conv_recurrent_rdna4_mt")
@@ -913,21 +898,20 @@ def test_gdn_and_gate_kernels_compile_zero_spills(target: GPUTarget, group: str)
     for source, num_warps, num_stages, lds_only_fences in _gdn_zero_spill_spec_groups(target)[
         group
     ]:
-        _assert_zero_spills(
+        compile_and_assert_zero_spills(
             source,
-            target=target,
-            num_warps=num_warps,
-            num_stages=num_stages,
-            lds_only_fences=lds_only_fences,
+            target,
+            _compile_options(num_warps, num_stages, lds_only_fences),
+            check_lds_only_fences=lds_only_fences,
         )
 
 
 @pytest.mark.parametrize(
     "target",
     [
-        GPUTarget("cuda", 86, 32),
-        GPUTarget("cuda", 121, 32),
-        pytest.param(GPUTarget("hip", "gfx1200", 32), marks=_HIP),
+        cuda_target(86),
+        cuda_target(121),
+        pytest.param(hip_target("gfx1200"), marks=REQUIRES_LINUX_HIP),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
@@ -954,10 +938,9 @@ def test_gdn_and_gate_kernels_secondary_targets_smoke_compile_zero_spills(
         next(spec for spec in groups["chunk_scan_out"] if spec[0].fn is gdn_chunk_output_kernel),
     ]
     for source, num_warps, num_stages, lds_only_fences in smoke_specs:
-        _assert_zero_spills(
+        compile_and_assert_zero_spills(
             source,
-            target=target,
-            num_warps=num_warps,
-            num_stages=num_stages,
-            lds_only_fences=lds_only_fences,
+            target,
+            _compile_options(num_warps, num_stages, lds_only_fences),
+            check_lds_only_fences=lds_only_fences,
         )

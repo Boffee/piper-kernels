@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TypeVar
 
 import pytest
 import torch
@@ -20,6 +19,9 @@ from _accelerators import (
     sm80_plus_available,
 )
 from _compile_capture import AotTargetCapture, FunctionalTargetCapturePass, TargetCapturePass
+from _oracles import InputCastCounter
+from _trellis_fixtures import make_trellis_2d
+from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed.device_mesh import DeviceMesh
@@ -39,8 +41,6 @@ from piper_kernels.ops._ffn.reference import apply_residual, dense_ffn_slice
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import TrellisLayout
-
-_T = TypeVar("_T")
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 _trellis_w8a8 = pytest.mark.skipif(
@@ -136,71 +136,25 @@ def _make_weight(
             None if static_scale is None else torch.tensor(static_scale, dtype=torch.float32)
         )
         block_size = 64
-        blocks_per_row = in_features // block_size
-        generator = torch.Generator(device="cpu").manual_seed(seed)
-        block_scales = torch.randint(
-            1, 200, (out_features, blocks_per_row), dtype=torch.uint8, generator=generator
-        )
-        scale = (
-            torch.rand((out_features, 1), dtype=torch.float32, generator=generator) * 0.02 + 0.005
-        )
-        if kind == "convrot_trellis":
-            bytes_per_block = TrellisLayout.from_code_bits(block_size, 4.0).bytes_per_block
-            row_offsets = torch.arange(out_features + 1, dtype=torch.int32) * bytes_per_block
-            bitstreams = torch.randint(
-                0,
-                256,
-                (out_features * blocks_per_row * bytes_per_block,),
-                dtype=torch.uint8,
-                generator=generator,
-            )
-        else:
+        widths: tuple[int, ...] | None = None
+        if kind == "convrot_trellis_var":
             lo = TrellisLayout.from_code_bits(block_size, 3.0).bytes_per_block
             hi = TrellisLayout.from_code_bits(block_size, 5.5).bytes_per_block
             mid = (((lo + hi) // 2) // 4) * 4
-            choices = (lo, mid, hi)
-            cumulative = [0]
-            for row_idx in range(out_features):
-                cumulative.append(cumulative[-1] + choices[row_idx % len(choices)])
-            row_offsets = torch.tensor(cumulative, dtype=torch.int32)
-            bitstreams = torch.randint(
-                0, 256, (cumulative[-1] * blocks_per_row,), dtype=torch.uint8, generator=generator
-            )
-        return ConvRotTrellisTensor.from_quantized(
-            bitstreams.to(device),
-            block_scales.to(device),
-            scale.to(device),
-            row_offsets.to(device),
+            widths = (lo, mid, hi)
+        return make_trellis_2d(
+            out_features,
+            in_features,
             block_size=block_size,
             group_size=group_size,
-            logical_dtype=dtype,
-            act_per_tensor_scale=None if act_scale is None else act_scale.to(device),
+            dtype=dtype,
+            device=device,
+            widths=widths,
+            act_per_tensor_scale=act_scale,
+            block_scale_range=(1, 200),
+            seed=seed,
         )
     raise AssertionError(f"unknown weight kind {kind!r}")
-
-
-class _InputCastCounter(TorchDispatchMode):
-    """Count floating-point dtype conversions of a tracked dense input tensor."""
-
-    def __init__(self, target: torch.Tensor) -> None:
-        super().__init__()
-        self._target_id = id(target)
-        self.count = 0
-
-    def __torch_dispatch__(
-        self,
-        func: Callable[..., _T],
-        types: tuple[type, ...],
-        args: tuple[object, ...] = (),
-        kwargs: dict[str, object] | None = None,
-    ) -> _T:
-        if (
-            func in (torch.ops.aten._to_copy.default, torch.ops.aten.to.dtype)
-            and args
-            and id(args[0]) == self._target_id
-        ):
-            self.count += 1
-        return func(*args, **(kwargs or {}))
 
 
 # ---------------------------------------------------------------------------
@@ -223,25 +177,8 @@ def test_ffn_import_is_lazy_and_rejects_cpu_quantized() -> None:
 
     gu_i8 = ConvRotInt8Tensor.from_hp(gu_dense, group_size=64)
     down_i8 = ConvRotInt8Tensor.from_hp(down_dense, group_size=64)
-    bpb = TrellisLayout.from_code_bits(64, 4.0).bytes_per_block
-    gu_tr = ConvRotTrellisTensor.from_quantized(
-        torch.randint(0, 256, (256 * bpb,), dtype=torch.uint8),
-        torch.randint(1, 200, (256, 1), dtype=torch.uint8),
-        torch.full((256, 1), 0.01, dtype=torch.float32),
-        torch.arange(257, dtype=torch.int32) * bpb,
-        block_size=64,
-        group_size=64,
-        logical_dtype=torch.bfloat16,
-    )
-    down_tr = ConvRotTrellisTensor.from_quantized(
-        torch.randint(0, 256, (64 * 2 * bpb,), dtype=torch.uint8),
-        torch.randint(1, 200, (64, 2), dtype=torch.uint8),
-        torch.full((64, 1), 0.01, dtype=torch.float32),
-        torch.arange(65, dtype=torch.int32) * bpb,
-        block_size=64,
-        group_size=64,
-        logical_dtype=torch.bfloat16,
-    )
+    gu_tr = make_trellis_2d(256, 64, block_size=64, group_size=64, seed=12)
+    down_tr = make_trellis_2d(64, 128, block_size=64, group_size=64, seed=13)
     for gu_w, down_w in ((gu_i8, down_i8), (gu_tr, down_tr), (gu_tr, down_i8)):
         out_buf = torch.full((2, 5, 64), -7.0, dtype=torch.bfloat16)
         res_buf = torch.full((2, 5, 64), 3.0, dtype=torch.bfloat16)
@@ -657,7 +594,7 @@ def test_validation_no_mutation_and_no_autocast_on_failure() -> None:
     x_fp32 = torch.randn(2, 4, 64, dtype=torch.float32)
     with (
         torch.autocast("cpu", dtype=torch.bfloat16),
-        _InputCastCounter(x_fp32) as casts,
+        InputCastCounter(x_fp32) as casts,
         pytest.raises(ValueError, match="gate_up bias"),
     ):
         ffn(x_fp32, gu, down, gate_up_bias=torch.zeros(7, dtype=torch.bfloat16))
@@ -667,7 +604,7 @@ def test_validation_no_mutation_and_no_autocast_on_failure() -> None:
     res = torch.full((2, 4, 32), 5.0, dtype=torch.bfloat16)
     with (
         torch.autocast("cpu", dtype=torch.bfloat16),
-        _InputCastCounter(x_fp32) as casts_cpu,
+        InputCastCounter(x_fp32) as casts_cpu,
         pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"),
     ):
         ffn(x_fp32, gu, down, residual=res, out=out)
@@ -932,7 +869,7 @@ def test_gpu_autocast_converts_input_once() -> None:
     with (
         torch.no_grad(),
         torch.autocast("cuda", dtype=torch.bfloat16),
-        _InputCastCounter(x_fp32) as casts,
+        InputCastCounter(x_fp32) as casts,
     ):
         actual = ffn(x_fp32, gu, down)
     assert casts.count == 1
@@ -1608,8 +1545,6 @@ def test_ffn_prepared_input_dense_autograd_aliasing_meta_and_validation() -> Non
 def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
     activation_fn: str,
 ) -> None:
-    import triton  # noqa: PLC0415
-
     torch.manual_seed(987)
     device = torch.device("cuda")
     in_features, inter_features, out_features = 256, 256, 256
@@ -1669,19 +1604,8 @@ def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
 
     # Confirm PreparedActivation eliminates the gate_up input preparation launch on GPU.
     def _count_prep_launches(fn: Callable[[], torch.Tensor]) -> int:
-        launched: list[str] = []
-
-        def _hook(meta: object) -> None:
-            get_fn = getattr(meta, "get", None)
-            data = get_fn() if callable(get_fn) else None
-            if isinstance(data, dict) and "name" in data:
-                launched.append(str(data["name"]))
-
-        triton.knobs.runtime.launch_enter_hook.add(_hook)
-        try:
+        with capture_triton_launches() as launched:
             fn()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(_hook)
         return len([n for n in launched if any(tok in n.lower() for tok in ("rotate", "quantize"))])
 
     direct_preps = _count_prep_launches(lambda: ffn(x, gu, down, activation=activation_fn))  # type: ignore[arg-type]
@@ -1853,8 +1777,6 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_fused_epilogue(
     dtype: torch.dtype,
     up_first: bool,
 ) -> None:
-    import triton  # noqa: PLC0415
-
     torch.manual_seed(1715 + int(up_first) + (0 if dtype is torch.bfloat16 else 100))
     device = torch.device("cuda")
     # Shape crosses fused-SwiGLU dispatch thresholds on gfx1201 (rows > 64, I % 128 == 0),
@@ -1880,14 +1802,6 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_fused_epilogue(
         expected_fused_kernel = "int8_async_copy_swiglu_gemm_nvidia_kernel"
 
     with torch.inference_mode():
-        launched: list[str] = []
-
-        def _hook(meta: object) -> None:
-            get_fn = getattr(meta, "get", None)
-            data = get_fn() if callable(get_fn) else None
-            if isinstance(data, dict) and "name" in data:
-                launched.append(str(data["name"]))
-
         first_out: torch.Tensor | None = None
         for idx, (g_b, u_b, alpha, bias) in enumerate(
             (
@@ -1907,12 +1821,8 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_fused_epilogue(
                 "gate_alpha": alpha,
                 "up_bias": bias,
             }
-            launched.clear()
-            triton.knobs.runtime.launch_enter_hook.add(_hook)
-            try:
+            with capture_triton_launches() as launched:
                 out = ffn(x_big, gu_big, down_big, **kw)  # type: ignore[arg-type]
-            finally:
-                triton.knobs.runtime.launch_enter_hook.remove(_hook)
             if idx == 0:
                 first_out = out
             if expected_fused_kernel is not None:

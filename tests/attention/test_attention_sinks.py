@@ -6,13 +6,14 @@ import math
 
 import pytest
 import torch
-import triton
 from _accelerators import (
     convrot_int8_dense_projection_available,
     convrot_int8_sparse_output_available,
     piper_attention_native_available,
     sparse_piper_native_available,
 )
+from _oracles import make_rope
+from _triton_inspection import capture_triton_launches
 
 from piper_kernels.attention import (
     SparsePiperAttention,
@@ -153,17 +154,6 @@ def _merge_oracle(
         torch.where(has_any, safe_m + torch.log(safe_denom), -math.inf),
     )
     return merged_out.to(outputs[0].dtype), merged_lse.to(torch.float32)
-
-
-def _make_rope(
-    seq: int, head_dim: int, *, device: torch.device, dtype: torch.dtype
-) -> tuple[torch.Tensor, torch.Tensor]:
-    pos = torch.arange(seq, device=device, dtype=torch.float32)[:, None]
-    inv = torch.linspace(0.01, 0.25, head_dim // 2, device=device, dtype=torch.float32)[None, :]
-    angles = pos * inv
-    cos = torch.cat((angles.cos(), angles.cos()), dim=-1).to(dtype).contiguous()
-    sin = torch.cat((angles.sin(), angles.sin()), dim=-1).to(dtype).contiguous()
-    return cos, sin
 
 
 def test_sinks_validation_and_meta_contracts() -> None:
@@ -399,8 +389,6 @@ def test_merge_attention_lse_sinks_edge_cases_and_compile() -> None:
     assert torch.isfinite(b_lse[:, 2:]).all()
 
     # 4) torch.compile(fullgraph=True, dynamic=True) emits a single Triton kernel launch.
-    launches: list[str] = []
-
     def _fn(
         o0: torch.Tensor,
         o1: torch.Tensor,
@@ -428,17 +416,9 @@ def test_merge_attention_lse_sinks_edge_cases_and_compile() -> None:
         torch.randn(1, 4, 1, device="cuda", dtype=torch.float32),
     )
 
-    def _hook(metadata: object) -> None:
-        data = metadata.get() if hasattr(metadata, "get") else metadata  # type: ignore[union-attr]
-        if isinstance(data, dict) and "name" in data:
-            launches.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_hook)
-    try:
+    with capture_triton_launches() as launches:
         oc, lc = compiled(*test_in)
         torch.cuda.synchronize()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_hook)
     oe, le = _fn(*test_in)
     torch.testing.assert_close(oc, oe, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(lc, le, atol=1e-4, rtol=1e-4)
@@ -763,7 +743,7 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
     wo = ConvRotInt8Tensor.from_hp(wo_hp, group_size=64)
     q_norm = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     k_norm = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
-    cos, sin = _make_rope(seq, head_dim, device=x.device, dtype=x.dtype)
+    cos, sin = make_rope(seq, head_dim, device=x.device, dtype=x.dtype)
     sinks = (
         torch.tensor(
             [1.5, 0.0, 20.0, 0.0, -math.inf, 0.0, 3.0, 0.0], device="cuda", dtype=torch.float32
@@ -773,16 +753,8 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
     )
 
     # Compare fused ConvRot INT8 dense fast path (chunk_rows=128, head_slices) against SDPA oracle.
-    launches: list[str] = []
-
-    def _hook(metadata: object) -> None:
-        data = metadata.get() if hasattr(metadata, "get") else metadata  # type: ignore[union-attr]
-        if isinstance(data, dict) and "name" in data:
-            launches.append(str(data["name"]))
-
     with torch.inference_mode():
-        triton.knobs.runtime.launch_enter_hook.add(_hook)
-        try:
+        with capture_triton_launches() as launches:
             fast_out = projected_attention(
                 x,
                 wq,
@@ -799,8 +771,6 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
                 sinks=sinks,
             )
             torch.cuda.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(_hook)
         assert any("piper" in name for name in launches)
         assert any("query" in name or "project" in name for name in launches)
         sdpa_ref = projected_attention(
@@ -872,7 +842,7 @@ def test_gpu_projected_attention_convrot_int8_sparse_sinks(
     wo = ConvRotInt8Tensor.from_hp(wo_hp, group_size=64)
     q_norm = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     k_norm = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
-    cos, sin = _make_rope(seq, head_dim, device=x.device, dtype=x.dtype)
+    cos, sin = make_rope(seq, head_dim, device=x.device, dtype=x.dtype)
     sp = SparsePiperAttention((0.5, 0.5, 1.0, 1.0), routing="minmax")
     # Include one dominant head (+1000) so coarse residual remains clearly visible!
     sinks = torch.tensor(
@@ -883,16 +853,8 @@ def test_gpu_projected_attention_convrot_int8_sparse_sinks(
     )
     cg_w = ConvRotInt8Tensor.from_hp(cg_hp, group_size=64) if cg_hp is not None else None
 
-    launches: list[str] = []
-
-    def _hook(metadata: object) -> None:
-        data = metadata.get() if hasattr(metadata, "get") else metadata  # type: ignore[union-attr]
-        if isinstance(data, dict) and "name" in data:
-            launches.append(str(data["name"]))
-
     with torch.inference_mode():
-        triton.knobs.runtime.launch_enter_hook.add(_hook)
-        try:
+        with capture_triton_launches() as launches:
             fast_out = projected_attention(
                 x,
                 wq,
@@ -913,8 +875,6 @@ def test_gpu_projected_attention_convrot_int8_sparse_sinks(
                 sinks=sinks,
             )
             torch.cuda.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(_hook)
         assert any("sparse_piper_attention_" in name for name in launches)
         general_ref = projected_attention(
             x,

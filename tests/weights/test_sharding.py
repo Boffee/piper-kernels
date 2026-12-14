@@ -10,6 +10,7 @@ from _accelerators import (
     sm80_plus_available,
     trellis_encoder_available,
 )
+from _trellis_fixtures import make_trellis_2d
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
@@ -49,32 +50,21 @@ def _trellis_weight(
     extra_tail_bytes=0,
     dtype=torch.bfloat16,
     device="cpu",
+    act_per_tensor_scale=None,
     seed=119,
 ):
-    generator = torch.Generator().manual_seed(seed)
-    blocks_per_row = features // block_size
-    block_scales = torch.randint(
-        0x68, 0x98, (rows, blocks_per_row), dtype=torch.uint8, generator=generator
-    )
-    scale = torch.rand(rows, 1, generator=generator) * 0.02 + 0.005
-    widths_t = torch.tensor(
-        [widths[idx % len(widths)] for idx in range(rows)],
-        dtype=torch.int32,
-    )
-    row_offsets = torch.zeros(rows + 1, dtype=torch.int32)
-    row_offsets[1:] = widths_t.cumsum(0)
-    total_bytes = blocks_per_row * int(row_offsets[-1].item()) + extra_tail_bytes
-    bitstreams = torch.randint(0, 256, (total_bytes,), dtype=torch.uint8, generator=generator)
-    weight = ConvRotTrellisTensor.from_quantized(
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
+    return make_trellis_2d(
+        rows,
+        features,
         block_size=block_size,
         group_size=group_size,
-        logical_dtype=dtype,
+        dtype=dtype,
+        device=device,
+        widths=widths,
+        extra_tail_bytes=extra_tail_bytes,
+        act_per_tensor_scale=act_per_tensor_scale,
+        seed=seed,
     )
-    return weight if device == "cpu" else weight.to(device)
 
 
 @pytest.mark.parametrize("rows", [32, 258])
@@ -347,12 +337,13 @@ def test_trellis_sharding_boundary_rejections_and_meta():
     with pytest.raises(NotImplementedError, match="transposed"):
         shard_quantized_weight(full.t(), dim=0, start=0, length=2)
 
-    out_of_range = _trellis_weight(
-        rows=4,
-        features=256,
+    out_of_range = ConvRotTrellisTensor.from_quantized(
+        torch.zeros((24,), dtype=torch.uint8),
+        torch.ones((4, 4), dtype=torch.uint8),
+        torch.full((4, 1), 0.01, dtype=torch.float32),
+        torch.tensor([0, 1, 3, 4, 6], dtype=torch.int32),
         block_size=64,
         group_size=64,
-        widths=(1, 2, 1, 2),
     )
     assert shard_quantized_weight(out_of_range, dim=0, start=1, length=2).shape == (2, 256)
     assert shard_quantized_weight(out_of_range, dim=1, start=64, length=128).shape == (4, 128)
@@ -488,18 +479,8 @@ def test_cuda_variable_row_trellis_multichunk_dim1_shard():
 @pytest.mark.parametrize("widths", [(28,), (16, 20, 24, 32, 40, 48)])
 @pytest.mark.parametrize("dim", [0, 1])
 def test_trellis_shard_preserves_and_clones_act_per_tensor_scale(widths, dim):
-    base = _trellis_weight(widths=widths)
     act_scale = torch.tensor(0.375, dtype=torch.float32)
-    full = ConvRotTrellisTensor.from_quantized(
-        base.bitstreams,
-        base.block_scales,
-        base.scale,
-        base.row_offsets,
-        block_size=base.block_size,
-        group_size=base.group_size,
-        logical_dtype=base.dtype,
-        act_per_tensor_scale=act_scale,
-    )
+    full = _trellis_weight(widths=widths, act_per_tensor_scale=act_scale)
     length = full.shape[dim] // 2
     shard = shard_quantized_weight(full, dim=dim, start=0, length=length)
     _assert_metadata_and_ownership(shard, full)

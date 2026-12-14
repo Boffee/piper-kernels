@@ -2,11 +2,20 @@
 
 import json
 import subprocess
+from types import SimpleNamespace
 
+import _compile_resources as compile_resources
+import pytest
 import triton
 import triton.language as tl
+from _compile_resources import (
+    AmdgcnResources,
+    assert_amdgcn_clean,
+    cuda_target,
+    hip_target,
+    parse_amdgcn_resources,
+)
 from _nvidia_resources import _SPILL_STORES_SIDECAR, compile_with_spill_stores
-from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 
@@ -40,7 +49,7 @@ def test_compile_with_spill_stores_caches_sidecar_and_invalidates_on_change(
     monkeypatch, tmp_path
 ) -> None:
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
-    target = GPUTarget("cuda", 120, 32)
+    target = cuda_target(120)
     source = _source()
 
     events: list[bool] = []
@@ -115,3 +124,55 @@ def test_compile_with_spill_stores_caches_sidecar_and_invalidates_on_change(
             )
         assert warm_spilling.hash == spilling_compiled.hash
         assert warm_spilling_bytes == spilling_bytes
+
+
+def test_compile_resource_amdgcn_parsing_and_assertions(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert cuda_target(120).backend == "cuda"
+    assert hip_target("gfx1201").arch == "gfx1201"
+
+    clean_asm = (
+        ".amdhsa_private_segment_fixed_size 0\n"
+        ".vgpr_spill_count: 0\n"
+        ".sgpr_spill_count: 0\n"
+        "s_barrier\n"
+    )
+    assert parse_amdgcn_resources(clean_asm) == AmdgcnResources(0, 0, 0)
+
+    def _fake_compiled(amdgcn: str, *, global_scratch_size: int = 0) -> object:
+        return SimpleNamespace(
+            asm={"hsaco": b"\x01", "amdgcn": amdgcn},
+            metadata=SimpleNamespace(global_scratch_size=global_scratch_size),
+        )
+
+    assert_amdgcn_clean(
+        _fake_compiled(clean_asm),  # type: ignore[arg-type]
+        max_sgpr_spills=0,
+        check_global_scratch=True,
+        check_lds_only_fences=True,
+    )
+
+    spilling_asm = (
+        ".private_segment_fixed_size: 16\n.vgpr_spill_count: 2\n.sgpr_spill_count: 4\nglobal_inv\n"
+    )
+    with pytest.raises(AssertionError, match="vgpr_spills=2"):
+        assert_amdgcn_clean(_fake_compiled(spilling_asm))  # type: ignore[arg-type]
+    with pytest.raises(AssertionError, match="sgpr_spills=4"):
+        assert_amdgcn_clean(
+            _fake_compiled(spilling_asm),  # type: ignore[arg-type]
+            max_vgpr_spills=None,
+            max_sgpr_spills=0,
+            max_private_scratch_bytes=None,
+        )
+    with pytest.raises(AssertionError, match="private_scratch_bytes=16"):
+        assert_amdgcn_clean(
+            _fake_compiled(spilling_asm),  # type: ignore[arg-type]
+            max_vgpr_spills=None,
+        )
+    monkeypatch.setattr(compile_resources, "rocm_fences_only_lds", lambda: True)
+    with pytest.raises(AssertionError, match="global_inv"):
+        assert_amdgcn_clean(
+            _fake_compiled(spilling_asm),  # type: ignore[arg-type]
+            max_vgpr_spills=None,
+            max_private_scratch_bytes=None,
+            check_lds_only_fences=True,
+        )

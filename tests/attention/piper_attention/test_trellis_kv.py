@@ -6,8 +6,8 @@ import math
 
 import pytest
 import torch
-import triton
 from _accelerators import rdna4_available, sm8x_available, sm12x_available
+from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
@@ -4776,23 +4776,6 @@ def test_trellis_sparse_tail_fused_launch_and_tail_only_pool() -> None:
     batch, kv_heads, gqa, head_dim = 2, 2, 4, 128
     q_heads = kv_heads * gqa
 
-    def _record_launches(fn: object) -> tuple[tuple[torch.Tensor, torch.Tensor], list[str]]:
-        assert callable(fn)
-        launched: list[str] = []
-
-        def _hook(meta: object) -> None:
-            get_fn = getattr(meta, "get", None)
-            data = get_fn() if callable(get_fn) else None
-            if isinstance(data, dict) and "name" in data:
-                launched.append(str(data["name"]))
-
-        triton.knobs.runtime.launch_enter_hook.add(_hook)
-        try:
-            out = fn()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(_hook)
-        return out, launched  # type: ignore[return-value]
-
     pool = TrellisKVPagePool.empty(
         4, kv_heads, head_dim, page_tokens=64, key_bpw=4, value_bpw=4, device=dev
     )
@@ -4819,8 +4802,8 @@ def test_trellis_sparse_tail_fused_launch_and_tail_only_pool() -> None:
                 if seq_q == 1
                 else torch.full((batch, seq_q), 12, dtype=torch.int32, device=dev)
             )
-            _, launches = _record_launches(
-                lambda q=q, bi=bi, nb=nb: trellis_attention_decode(
+            with capture_triton_launches() as launches:
+                trellis_attention_decode(
                     q,
                     pool,
                     pt,
@@ -4833,7 +4816,6 @@ def test_trellis_sparse_tail_fused_launch_and_tail_only_pool() -> None:
                     is_causal=True,
                     return_lse=True,
                 )
-            )
             assert launches[0] == "trellis_kv_prep_query_int8_kernel"
             assert launches.count("trellis_kv_prep_query_int8_kernel") == 1
             assert not any("tail_mask" in name for name in launches)
@@ -4852,8 +4834,8 @@ def test_trellis_sparse_tail_fused_launch_and_tail_only_pool() -> None:
         bi_cold = bi_cold.view(1, 1, 4).expand(batch, 4, 4).contiguous()
         nb_cold = torch.full((batch, 4), 4, dtype=torch.int32, device=dev)
         np_cold = torch.zeros((batch,), dtype=torch.int32, device=dev)
-        (out_cold, lse_cold), cold_launches = _record_launches(
-            lambda: trellis_attention_decode(
+        with capture_triton_launches() as cold_launches:
+            out_cold, lse_cold = trellis_attention_decode(
                 q_cold,
                 empty_pool,
                 num_pages=np_cold,
@@ -4865,7 +4847,6 @@ def test_trellis_sparse_tail_fused_launch_and_tail_only_pool() -> None:
                 is_causal=True,
                 return_lse=True,
             )
-        )
         assert cold_launches[0] == "trellis_kv_prep_query_int8_kernel"
         ref_cold, rlse_cold = trellis_kv_attention_reference(
             q_cold,
@@ -4884,19 +4865,8 @@ def test_trellis_sparse_tail_fused_launch_and_tail_only_pool() -> None:
 def _record_triton_launches(fn: object) -> tuple[object, list[str]]:
     """Invoke ``fn`` while capturing launched Triton/Gluon kernel names in order."""
     assert callable(fn)
-    launched: list[str] = []
-
-    def _hook(meta: object) -> None:
-        get_fn = getattr(meta, "get", None)
-        data = get_fn() if callable(get_fn) else None
-        if isinstance(data, dict) and "name" in data:
-            launched.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_hook)
-    try:
+    with capture_triton_launches() as launched:
         out = fn()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_hook)
     return out, launched
 
 

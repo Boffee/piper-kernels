@@ -1,13 +1,16 @@
 """Offline matrix-instruction and preparation coverage for ConvRot INT8 Conv3D."""
 
-import re
-import sys
-
 import pytest
 import triton
-from _accelerators import rocm_fences_only_lds
 from _compile_matrix import dedupe_by_key, select_covering_cases
-from _nvidia_resources import compile_with_spill_stores
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    assert_amdgcn_clean,
+    assert_lds_only_fences,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -229,12 +232,11 @@ def _compile_conv3d(
     return plan, compiled
 
 
-_ROCM_LINUX = pytest.mark.skipif(sys.platform != "linux", reason="ROCm requires Linux")
 _CONV3D_CHANNELS = (64, 128, 256, 512, 1024, 4096)
 _CONV3D_TARGETS = (
-    GPUTarget("cuda", 120, 32),
-    GPUTarget("cuda", 89, 32),
-    GPUTarget("hip", "gfx1201", 32),
+    cuda_target(120),
+    cuda_target(89),
+    hip_target(),
 )
 
 
@@ -271,7 +273,7 @@ _CONV3D_MATRIX_CASES = [
         ch,
         rows,
         target,
-        marks=_ROCM_LINUX if target.backend == "hip" else (),
+        marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
         id=(
             f"{target.arch if target.backend == 'hip' else f'sm{target.arch}'}"
             f"-c{ch}-{'causal' if rows == 16384 else 'valid'}"
@@ -298,14 +300,13 @@ def test_convolution_compiles_to_integer_matrix_instructions(channels, rows, tar
     )
     if target.backend == "hip":
         assert "v_wmma_i32" in compiled.asm["amdgcn"]
-        if rocm_fences_only_lds():
-            assert "global_inv" not in compiled.asm["amdgcn"]
+        assert_lds_only_fences(compiled.asm["amdgcn"])
     else:
         assert "mma.sync" in compiled.asm["ptx"]
 
 
 def test_sm120_contiguous_residual_avoids_uncoalesced_spills():
-    target = GPUTarget("cuda", 120, 32)
+    target = cuda_target(120)
     rows = 5 * 68 * 120
     plan = _select_plan(
         AcceleratorTarget.from_compiler_target(target),
@@ -332,12 +333,12 @@ def test_sm120_contiguous_residual_avoids_uncoalesced_spills():
         residual_contiguous=True,
         accumulator_seed=plan.accumulator_seed,
     )
-    _, spill_stores = compile_with_spill_stores(
+    compile_and_assert_zero_spills(
         source,
         target,
         {"num_warps": schedule.num_warps, "num_stages": schedule.num_stages},
+        max_cuda_spill_bytes=4096,
     )
-    assert spill_stores <= 4096
 
 
 def _prep_rule_params(items):
@@ -373,7 +374,7 @@ def test_sm120_production_preparation_rules_compile_without_spills(
     cfg: nv_tuning.NvidiaPreparationConfig,
 ) -> None:
     """Verify every reachable SM120 preparation config compiles with zero register spills."""
-    target = GPUTarget("cuda", 120, 32)
+    target = cuda_target(120)
     source = _prepare_source(
         channels=channels,
         group_size=64 if channels <= 128 else 256,
@@ -381,8 +382,9 @@ def test_sm120_production_preparation_rules_compile_without_spills(
         fused=fused,
         runtime_specialized=True,
     )
-    _, spill_stores = compile_with_spill_stores(source, target, {"num_warps": cfg.num_warps})
-    assert spill_stores == 0, (channels, fused, cfg)
+    compile_and_assert_zero_spills(
+        source, target, {"num_warps": cfg.num_warps}, context=(channels, fused, cfg)
+    )
 
 
 _SM120_PRODUCTION_CONV_CASES = [
@@ -399,7 +401,7 @@ def test_sm120_production_convolution_rules_compile_invariants(
     cfg: nv_tuning.NvidiaConvolutionConfig,
 ) -> None:
     """Verify every SM120 production convolution rule emits INT8 MMA with bounded spills."""
-    target = GPUTarget("cuda", 120, 32)
+    target = cuda_target(120)
     source = _conv3d_source(
         channels=512,
         spatial=(3, 17, 19),
@@ -410,17 +412,16 @@ def test_sm120_production_convolution_rules_compile_invariants(
         residual_contiguous=True,
         runtime_specialized=True,
     )
-    compiled, spill_stores = compile_with_spill_stores(
+    # 128x128 4-warp tiles trade <=4096B spills for 2-CTA/SM occupancy.
+    max_spills = 0 if cfg.block_m < 128 or cfg.block_n < 128 else 4096
+    compiled = compile_and_assert_zero_spills(
         source,
         target,
         {"num_warps": cfg.num_warps, "num_stages": cfg.num_stages},
+        max_cuda_spill_bytes=max_spills,
+        context=cfg,
     )
     assert "mma.sync" in compiled.asm["ptx"]
-    if cfg.block_m < 128 or cfg.block_n < 128:
-        assert spill_stores == 0, cfg
-    else:
-        # 128x128 4-warp tiles trade <=4096B spills for 2-CTA/SM occupancy.
-        assert spill_stores <= 4096, cfg
 
 
 _AMD_WIDE_SEEDED_PLAN = contracts.ConvolutionPlan(128, 256, 64, 8, 2)
@@ -446,7 +447,7 @@ _AMD_SEEDED_CONV_CASES = [
 ]
 
 
-@_ROCM_LINUX
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize(
     ("outputs", "has_bias", "has_residual", "convolution_plan", "max_scratch", "require_seed"),
     _AMD_SEEDED_CONV_CASES,
@@ -459,7 +460,7 @@ def test_amd_seeded_convolution_compile_invariants(
     max_scratch: int,
     require_seed: bool,
 ) -> None:
-    target = GPUTarget("hip", "gfx1201", 32)
+    target = hip_target()
     plan, compiled = _compile_conv3d(
         target,
         channels=256,
@@ -480,19 +481,19 @@ def test_amd_seeded_convolution_compile_invariants(
             contracts.Conv3dPlanInputs(256, outputs, 16384, 16384, 17, True, False),
         )
         assert default_plan == plan
-    asm = compiled.asm["amdgcn"]
+    asm = assert_amdgcn_clean(
+        compiled,
+        max_vgpr_spills=None,
+        max_private_scratch_bytes=max_scratch,
+        check_lds_only_fences=True,
+    )
     if require_seed:
         assert plan.accumulator_seed == 0x155555
         assert "0x155555" in asm
     assert "v_wmma_i32" in asm
-    scratch_match = re.search(r"amdhsa_private_segment_fixed_size\s+(\d+)\b", asm)
-    assert scratch_match is not None
-    assert int(scratch_match.group(1)) <= max_scratch
-    if rocm_fences_only_lds():
-        assert "global_inv" not in asm
 
 
-@_ROCM_LINUX
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize(
     ("channels", "dtype", "fused"),
     [
@@ -516,12 +517,13 @@ def test_amd_preparation_compiles_without_intermediate_rounding(channels, dtype,
         fused=fused,
         dtype=dtype,
     )
-    compiled = triton.compile(
-        source, target=GPUTarget("hip", "gfx1201", 32), options={"num_warps": schedule.num_warps}
+    compiled = compile_and_assert_zero_spills(
+        source,
+        hip_target(),
+        {"num_warps": schedule.num_warps},
+        max_private_scratch_bytes=None,
     )
-    assert compiled.asm["hsaco"]
     assert "arith.truncf" not in compiled.asm["ttir"]
-    assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
 
 
 _AMD_PRODUCTION_PREP_CASES = _prep_rule_params(
@@ -532,7 +534,7 @@ _AMD_PRODUCTION_PREP_CASES = _prep_rule_params(
 )
 
 
-@_ROCM_LINUX
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize(("channels", "fused", "cfg"), _AMD_PRODUCTION_PREP_CASES)
 def test_amd_production_preparation_rules_compile_without_spills(
     channels: int,
@@ -540,7 +542,7 @@ def test_amd_production_preparation_rules_compile_without_spills(
     cfg: amd_tuning.AmdPreparationConfig,
 ) -> None:
     """Verify every RDNA4 production preparation config compiles with zero VGPR/SGPR spills."""
-    target = GPUTarget("hip", "gfx1201", 32)
+    target = hip_target()
     source = _prepare_source(
         channels=channels,
         group_size=64 if channels <= 128 else 256,
@@ -548,9 +550,14 @@ def test_amd_production_preparation_rules_compile_without_spills(
         fused=fused,
         runtime_specialized=True,
     )
-    compiled = triton.compile(source, target=target, options={"num_warps": cfg.num_warps})
-    assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"], (channels, fused, cfg)
-    assert ".sgpr_spill_count: 0" in compiled.asm["amdgcn"], (channels, fused, cfg)
+    compile_and_assert_zero_spills(
+        source,
+        target,
+        {"num_warps": cfg.num_warps},
+        max_sgpr_spills=0,
+        max_private_scratch_bytes=None,
+        context=(channels, fused, cfg),
+    )
 
 
 _AMD_PRODUCTION_CONV_CASES = [
@@ -576,7 +583,7 @@ _AMD_PRODUCTION_CONV_CASES = [
 ]
 
 
-@_ROCM_LINUX
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize(("use_seed", "cfg", "spatial"), _AMD_PRODUCTION_CONV_CASES)
 def test_amd_production_convolution_rules_compile_without_spills(
     use_seed: bool,
@@ -584,7 +591,7 @@ def test_amd_production_convolution_rules_compile_without_spills(
     spatial: tuple[int, int, int],
 ) -> None:
     """Verify every RDNA4 production convolution rule compiles zero-spill on non-pow2 video dims."""
-    target = GPUTarget("hip", "gfx1201", 32)
+    target = hip_target()
     seed = 0x155555 if use_seed else 0
     source = _conv3d_source(
         channels=256,
@@ -597,23 +604,16 @@ def test_amd_production_convolution_rules_compile_without_spills(
         accumulator_seed=seed,
         runtime_specialized=True,
     )
-    compiled = triton.compile(
+    compiled = compile_and_assert_zero_spills(
         source,
-        target=target,
-        options={
+        target,
+        {
             "num_warps": cfg.num_warps,
             "num_stages": cfg.num_stages,
             **lds_only_fence_options(True),
         },
+        max_sgpr_spills=0,
+        check_lds_only_fences=True,
+        context=(spatial, use_seed, cfg),
     )
-    asm = compiled.asm["amdgcn"]
-    assert "v_wmma_i32" in asm, (spatial, use_seed, cfg)
-    assert ".vgpr_spill_count: 0" in asm, (spatial, use_seed, cfg)
-    assert ".sgpr_spill_count: 0" in asm, (spatial, use_seed, cfg)
-    assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", asm), (
-        spatial,
-        use_seed,
-        cfg,
-    )
-    if rocm_fences_only_lds():
-        assert "global_inv" not in asm, (spatial, use_seed, cfg)
+    assert "v_wmma_i32" in compiled.asm["amdgcn"], (spatial, use_seed, cfg)

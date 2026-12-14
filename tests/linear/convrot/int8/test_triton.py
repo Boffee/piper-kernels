@@ -8,6 +8,7 @@ import triton
 import triton.language as tl
 from _accelerators import ensure_convrot_int8_linear_ops, exact_sm120_available
 from _oracles import rotate_groups
+from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 from torch import nn
 
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -730,7 +731,7 @@ def test_per_tile_tail_matches_split_with_bias_and_strided_output(rows, k, n, dt
     ],
 )
 def test_sm120_tma_gemm_matches_baseline_across_tails_dtypes_and_paired(
-    k, dtype, paired, bias_dtypes, monkeypatch
+    k, dtype, paired, bias_dtypes
 ):
     torch.manual_seed(600 + k)
     rows, n = 259, 515
@@ -755,67 +756,63 @@ def test_sm120_tma_gemm_matches_baseline_across_tails_dtypes_and_paired(
     expected = int8_nvidia.execute_prepared_linear(
         value, row_scale, weight, scale, bias, dtype, reference_plan, second_projection=second
     )
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
     tma_plan = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm120"), in_features=k
     )
     assert tma_plan.gemm_kernel == "gluon_tma"
     width = n * (2 if paired else 1)
     group_ms = (0, 8, 16) if k == 208 and paired and bias_dtype is not None else (16,)
-    for group_m in group_ms:
-        plan = replace(tma_plan, gemm_group_m=group_m)
-        storage = torch.full((rows, width + 16), 42, device="cuda", dtype=dtype)
-        out = storage[:, :width]
-        actual = int8_nvidia.execute_prepared_linear(
-            value, row_scale, weight, scale, bias, dtype, plan, out=out, second_projection=second
-        )
-        assert actual is out
-        assert torch.equal(actual, expected)
-        assert torch.all(storage[:, width:] == 42)
+    with capture_triton_launches() as launched:
+        for group_m in group_ms:
+            plan = replace(tma_plan, gemm_group_m=group_m)
+            storage = torch.full((rows, width + 16), 42, device="cuda", dtype=dtype)
+            out = storage[:, :width]
+            actual = int8_nvidia.execute_prepared_linear(
+                value,
+                row_scale,
+                weight,
+                scale,
+                bias,
+                dtype,
+                plan,
+                out=out,
+                second_projection=second,
+            )
+            assert actual is out
+            assert torch.equal(actual, expected)
+            assert torch.all(storage[:, width:] == 42)
     assert launched.count("int8_tma_gemm_nvidia_kernel") == len(group_ms)
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
-def test_sm120_tma_gemm_compiles_once_across_row_counts(monkeypatch):
-    functions: set[object] = set()
-    launches = 0
-
-    def record(metadata):
-        nonlocal launches
-        meta = metadata.get()
-        if meta["name"] == "int8_tma_gemm_nvidia_kernel":
-            launches += 1
-            functions.add(meta["function"])
-
-    monkeypatch.setattr(triton.knobs.runtime, "launch_enter_hook", record)
+def test_sm120_tma_gemm_compiles_once_across_row_counts():
     torch.manual_seed(701)
     k, n = 512, 1024
     weight = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8)
     scale = torch.rand(n, 1, device="cuda") * 0.01
-    for rows in (2304, 2305, 4096, 8192, 8193):
-        value = torch.randint(-127, 128, (rows, k), device="cuda", dtype=torch.int8)
-        row_scale = torch.rand(rows, device="cuda") * 0.01
-        plan = int8_nvidia.default_execution_plan(
-            weight, target=AcceleratorTarget("cuda", "sm120"), rows=rows
-        )
-        assert plan.gemm_kernel == "gluon_tma"
-        int8_nvidia.execute_prepared_linear(
-            value, row_scale, weight, scale, None, torch.bfloat16, plan
-        )
-    assert launches == 5
-    assert len(functions) == 1
+    with capture_triton_launch_metadata() as metadata_records:
+        for rows in (2304, 2305, 4096, 8192, 8193):
+            value = torch.randint(-127, 128, (rows, k), device="cuda", dtype=torch.int8)
+            row_scale = torch.rand(rows, device="cuda") * 0.01
+            plan = int8_nvidia.default_execution_plan(
+                weight, target=AcceleratorTarget("cuda", "sm120"), rows=rows
+            )
+            assert plan.gemm_kernel == "gluon_tma"
+            int8_nvidia.execute_prepared_linear(
+                value, row_scale, weight, scale, None, torch.bfloat16, plan
+            )
+    tma_launches = [
+        meta for meta in metadata_records if meta.get("name") == "int8_tma_gemm_nvidia_kernel"
+    ]
+    assert len(tma_launches) == 5
+    assert len({meta["function"] for meta in tma_launches}) == 1
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
 @pytest.mark.parametrize("case", ["aligned", "offset", "k_tail", "non_contiguous", "second_weight"])
-def test_sm120_tma_gemm_falls_back_for_unaligned_operands(monkeypatch, case):
+def test_sm120_tma_gemm_falls_back_for_unaligned_operands(case):
     torch.manual_seed(702)
     rows, n = 2304, 1024
     k = 520 if case == "k_tail" else 512
@@ -857,22 +854,17 @@ def test_sm120_tma_gemm_falls_back_for_unaligned_operands(monkeypatch, case):
         reference_plan,
         second_projection=second,
     )
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
-    actual = int8_nvidia.execute_prepared_linear(
-        value,
-        row_scale,
-        weight,
-        scale,
-        bias,
-        torch.bfloat16,
-        plan,
-        second_projection=second,
-    )
+    with capture_triton_launches() as launched:
+        actual = int8_nvidia.execute_prepared_linear(
+            value,
+            row_scale,
+            weight,
+            scale,
+            bias,
+            torch.bfloat16,
+            plan,
+            second_projection=second,
+        )
     assert [name for name in launched if name == "int8_tma_gemm_nvidia_kernel"] == (
         ["int8_tma_gemm_nvidia_kernel"] if case == "aligned" else []
     )
@@ -881,7 +873,7 @@ def test_sm120_tma_gemm_falls_back_for_unaligned_operands(monkeypatch, case):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not exact_sm120_available(), reason="requires exact NVIDIA SM120")
-def test_sm120_tma_gemm_supports_cuda_graph_capture_and_replay(monkeypatch):
+def test_sm120_tma_gemm_supports_cuda_graph_capture_and_replay():
     torch.manual_seed(703)
     rows, k, n = 2304, 512, 1024
     value = torch.randint(-127, 128, (rows, k), device="cuda", dtype=torch.int8)
@@ -896,31 +888,9 @@ def test_sm120_tma_gemm_supports_cuda_graph_capture_and_replay(monkeypatch):
         weight, target=AcceleratorTarget("cuda", "sm120"), rows=rows
     )
     assert plan.gemm_kernel == "gluon_tma"
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
     out_plain = torch.empty((rows, n), device="cuda", dtype=torch.bfloat16)
     out_paired = torch.empty((rows, 2 * n), device="cuda", dtype=torch.bfloat16)
-    int8_nvidia.execute_prepared_linear(
-        value, row_scale, weight, scale, bias, torch.bfloat16, plan, out=out_plain
-    )
-    int8_nvidia.execute_prepared_linear(
-        value,
-        row_scale,
-        weight,
-        scale,
-        bias,
-        torch.bfloat16,
-        plan,
-        out=out_paired,
-        second_projection=second,
-    )
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with capture_triton_launches() as launched:
         int8_nvidia.execute_prepared_linear(
             value, row_scale, weight, scale, bias, torch.bfloat16, plan, out=out_plain
         )
@@ -935,6 +905,23 @@ def test_sm120_tma_gemm_supports_cuda_graph_capture_and_replay(monkeypatch):
             out=out_paired,
             second_projection=second,
         )
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            int8_nvidia.execute_prepared_linear(
+                value, row_scale, weight, scale, bias, torch.bfloat16, plan, out=out_plain
+            )
+            int8_nvidia.execute_prepared_linear(
+                value,
+                row_scale,
+                weight,
+                scale,
+                bias,
+                torch.bfloat16,
+                plan,
+                out=out_paired,
+                second_projection=second,
+            )
     assert launched.count("int8_tma_gemm_nvidia_kernel") == 4
     out_plain.zero_()
     out_paired.zero_()
@@ -1045,28 +1032,25 @@ def test_sm8x_schedules_match_base_schedule_with_tails(rows, k, n, dtype, paired
 @pytest.mark.gpu
 @pytest.mark.skipif(not _mma_v2_available(), reason="requires NVIDIA SM80 or newer")
 @pytest.mark.parametrize(("k", "n"), [(256, 1024), (256, 2048), (512, 96), (8192, 1024)])
-def test_sm8x_layer_compiles_at_most_three_gemms_across_row_counts(monkeypatch, k, n):
-    launched: dict[str, set[object]] = {}
-
-    def record(metadata):
-        meta = metadata.get()
-        launched.setdefault(meta["name"], set()).add(meta["function"])
-
-    monkeypatch.setattr(triton.knobs.runtime, "launch_enter_hook", record)
+def test_sm8x_layer_compiles_at_most_three_gemms_across_row_counts(k, n):
     torch.manual_seed(k + n)
     weight = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8)
     scale = torch.rand(n, 1, device="cuda") * 0.01
     tiles = set()
-    for rows in (1, 2, 15, 16, 17, 64, 97, 128, 255, 256, 769, 1535, 1536, 2048, 4097, 8192):
-        value = torch.randint(-127, 128, (rows, k), device="cuda", dtype=torch.int8)
-        row_scale = torch.rand(rows, device="cuda") * 0.01
-        plan = int8_nvidia.default_execution_plan(
-            weight, target=AcceleratorTarget("cuda", "sm89"), rows=rows
-        )
-        int8_nvidia.execute_prepared_linear(
-            value, row_scale, weight, scale, None, torch.bfloat16, plan
-        )
-        tiles.add((plan.gemm_block_m, plan.gemm_block_n))
+    with capture_triton_launch_metadata() as metadata_records:
+        for rows in (1, 2, 15, 16, 17, 64, 97, 128, 255, 256, 769, 1535, 1536, 2048, 4097, 8192):
+            value = torch.randint(-127, 128, (rows, k), device="cuda", dtype=torch.int8)
+            row_scale = torch.rand(rows, device="cuda") * 0.01
+            plan = int8_nvidia.default_execution_plan(
+                weight, target=AcceleratorTarget("cuda", "sm89"), rows=rows
+            )
+            int8_nvidia.execute_prepared_linear(
+                value, row_scale, weight, scale, None, torch.bfloat16, plan
+            )
+            tiles.add((plan.gemm_block_m, plan.gemm_block_n))
+    launched: dict[str, set[object]] = {}
+    for meta in metadata_records:
+        launched.setdefault(meta["name"], set()).add(meta["function"])
     unsplit_compiled = len(launched.get("int8_gemm_kernel", ())) + len(
         launched.get("int8_async_copy_gemm_nvidia_kernel", ())
     )
@@ -1113,7 +1097,7 @@ def test_sm8x_gluon_gemm_matches_base_schedule_with_any_grouping(n, group_m):
 @pytest.mark.gpu
 @pytest.mark.skipif(not _mma_v2_available(), reason="requires NVIDIA SM80 or newer")
 @pytest.mark.parametrize(("offset", "k"), [(0, 512), (8, 512), (0, 520)])
-def test_sm8x_gluon_gemm_falls_back_for_unaligned_operands(monkeypatch, offset, k):
+def test_sm8x_gluon_gemm_falls_back_for_unaligned_operands(offset, k):
     # An unaligned input pointer or a K that is not a multiple of 16 bytes runs Triton.
     torch.manual_seed(417)
     rows, n = 1600, 1000
@@ -1128,14 +1112,8 @@ def test_sm8x_gluon_gemm_falls_back_for_unaligned_operands(monkeypatch, offset, 
     plan = int8_nvidia.default_execution_plan(
         weight, target=AcceleratorTarget("cuda", "sm89"), rows=rows
     )
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
-
-    actual = int8_nvidia.execute_prepared_linear(*args, plan)
+    with capture_triton_launches() as launched:
+        actual = int8_nvidia.execute_prepared_linear(*args, plan)
 
     assert plan.gemm_kernel == "gluon_async_copy"
     assert ("int8_async_copy_gemm_nvidia_kernel" in launched) is (offset == 0 and k % 16 == 0)
@@ -1279,16 +1257,10 @@ def test_sm8x_async_copy_swiglu_matches_paired_reference(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _mma_v2_available(), reason="requires NVIDIA SM80 or newer")
-def test_sm8x_async_copy_swiglu_dispatches_medium_large_and_auto_target(monkeypatch) -> None:
+def test_sm8x_async_copy_swiglu_dispatches_medium_large_and_auto_target() -> None:
     torch.manual_seed(903)
     dtype = torch.bfloat16
     target = AcceleratorTarget("cuda", "sm89")
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
 
     for rows, features, width in ((1537, 256, 1000), (1024, 256, 2560)):
         qdata = torch.randint(-127, 128, (rows, features), device="cuda", dtype=torch.int8)
@@ -1301,10 +1273,10 @@ def test_sm8x_async_copy_swiglu_dispatches_medium_large_and_auto_target(monkeypa
         second = (w[1], s[1], None)
         plan = int8_nvidia.default_execution_plan(w[0], target=target, rows=rows)
         assert plan.gemm_kernel == "gluon_async_copy"
-        launched.clear()
-        actual = int8_nvidia.linear_prepared_swiglu(
-            qdata, scale, w[0], s[0], None, second, dtype, execution_plan=plan, target=target
-        )
+        with capture_triton_launches() as launched:
+            actual = int8_nvidia.linear_prepared_swiglu(
+                qdata, scale, w[0], s[0], None, second, dtype, execution_plan=plan, target=target
+            )
         assert "int8_async_copy_swiglu_gemm_nvidia_kernel" in launched
         paired = int8_nvidia.execute_prepared_linear(
             qdata, scale, w[0], s[0], None, dtype, plan, second_projection=second, target=target
@@ -1321,17 +1293,17 @@ def test_sm8x_async_copy_swiglu_dispatches_medium_large_and_auto_target(monkeypa
     device_target = AcceleratorTarget.from_device(torch.device("cuda"))
     if device_target.is_nvidia_cuda and device_target.is_supported:
         assert int8_nvidia.supports_prepared_swiglu(w[0], w[1], dtype, execution_plan=plan)
-        launched.clear()
-        auto_actual = int8_nvidia.linear_prepared_swiglu(
-            qdata, scale, w[0], s[0], None, second, dtype, execution_plan=plan
-        )
+        with capture_triton_launches() as launched:
+            auto_actual = int8_nvidia.linear_prepared_swiglu(
+                qdata, scale, w[0], s[0], None, second, dtype, execution_plan=plan
+            )
         assert "int8_async_copy_swiglu_gemm_nvidia_kernel" in launched
         torch.testing.assert_close(auto_actual, actual, rtol=0, atol=0)
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not _mma_v2_available(), reason="requires NVIDIA SM80 or newer")
-def test_sm8x_async_copy_swiglu_falls_back_on_fp32_and_unaligned_operands(monkeypatch) -> None:
+def test_sm8x_async_copy_swiglu_falls_back_on_fp32_and_unaligned_operands() -> None:
     torch.manual_seed(902)
     rows, features, width = 1024, 256, 2560
     dtype = torch.bfloat16
@@ -1348,12 +1320,6 @@ def test_sm8x_async_copy_swiglu_falls_back_on_fp32_and_unaligned_operands(monkey
     )
     target = AcceleratorTarget("cuda", "sm89")
     plan = int8_nvidia.default_execution_plan(weights[0], target=target, rows=rows)
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
 
     def assert_fallback(
         in_tensor: torch.Tensor,
@@ -1375,18 +1341,18 @@ def test_sm8x_async_copy_swiglu_falls_back_on_fp32_and_unaligned_operands(monkey
         )
         up_p, gate_p = paired.chunk(2, dim=-1)
         expected = (up_p.float() * torch.nn.functional.silu(gate_p.float())).to(out_dtype)
-        launched.clear()
-        actual = int8_nvidia.linear_prepared_swiglu(
-            in_tensor,
-            scale,
-            w0,
-            scales[0],
-            biases[0],
-            sec,
-            out_dtype,
-            execution_plan=plan,
-            target=target,
-        )
+        with capture_triton_launches() as launched:
+            actual = int8_nvidia.linear_prepared_swiglu(
+                in_tensor,
+                scale,
+                w0,
+                scales[0],
+                biases[0],
+                sec,
+                out_dtype,
+                execution_plan=plan,
+                target=target,
+            )
         assert "int8_async_copy_swiglu_gemm_nvidia_kernel" not in launched
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 

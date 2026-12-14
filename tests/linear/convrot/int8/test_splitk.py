@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import pytest
 import torch
-import triton
 from _accelerators import (
     exact_gfx1201_available,
     exact_sm120_available,
     sm8x_available,
 )
+from _triton_inspection import capture_triton_launches
 from torch.nn import functional as F  # noqa: N812
-from triton.compiler.compiler import LazyDict
 
 import piper_kernels.ops  # noqa: F401 - register ConvRot custom ops
 from piper_kernels.ops._linear._splitk import select_int8_split_k
@@ -21,22 +18,6 @@ from piper_kernels.ops._linear.convrot.int8 import reference
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _TUNED_SPLITK_AVAILABLE = exact_gfx1201_available() or exact_sm120_available() or sm8x_available()
-
-
-def _record_triton_launches(fn: Callable[[], torch.Tensor]) -> tuple[torch.Tensor, list[str]]:
-    launched: list[str] = []
-
-    def _record_launch(metadata: LazyDict) -> None:
-        data = metadata.get()
-        if isinstance(data, dict) and "name" in data:
-            launched.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-    try:
-        output = fn()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
-    return output, launched
 
 
 def test_select_int8_splitk_contracts() -> None:
@@ -200,7 +181,8 @@ def test_gpu_splitk_public_linear_launches_splitk_kernels() -> None:
 
     # Warm up compilation before recording a clean single execution.
     F.linear(activation, weight)
-    actual, launched = _record_triton_launches(lambda: F.linear(activation, weight))
+    with capture_triton_launches() as launched:
+        actual = F.linear(activation, weight)
 
     assert "int8_gemm_splitk_kernel" in launched
     assert "int8_splitk_reduce_kernel" in launched
@@ -255,11 +237,10 @@ def test_gpu_splitk_exact_integer_sum_matches_reference() -> None:
     torch.ops.piper_kernels.convrot_int8_linear_prepared(
         input_q, input_scale, weight_q, weight_scale, None, torch.float32
     )
-    actual, launched = _record_triton_launches(
-        lambda: torch.ops.piper_kernels.convrot_int8_linear_prepared(
+    with capture_triton_launches() as launched:
+        actual = torch.ops.piper_kernels.convrot_int8_linear_prepared(
             input_q, input_scale, weight_q, weight_scale, None, torch.float32
         )
-    )
     assert "int8_gemm_splitk_kernel" in launched
     assert "int8_splitk_reduce_kernel" in launched
     expected = reference.linear_prepared(

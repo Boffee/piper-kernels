@@ -1,12 +1,11 @@
 """Shared preparation preserves quantization, routing, and padding semantics."""
 
-import re
-import sys
-from typing import Any
-
 import pytest
 import torch
 from _accelerators import rdna4_available, sparse_piper_native_available
+from _compile_resources import REQUIRES_LINUX_HIP, compile_and_assert_zero_spills, hip_target
+from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
+from triton.compiler import ASTSource
 
 from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels._grid import select_block_grid
@@ -148,7 +147,6 @@ def test_fused_preparation_matches_separate_passes(
 def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
     if not sparse_piper_native_available():
         pytest.skip("requires native sparse attention")
-    import triton  # noqa: PLC0415 - GPU-only launch hook keeps CPU collection Triton-free
 
     rows = 2048 if padded else 2051
     query = torch.randn(1, rows, 4, head_dim, device="cuda", dtype=torch.bfloat16)
@@ -161,18 +159,8 @@ def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
     attention = SparsePiperAttention((0.25, 0.5, 1.0, 0.25))
     options = {"sparse_key_blocks": 4, "block_lengths": lengths, "sparse_query_blocks": 16}
 
-    launched: list[str] = []
-
-    def _record_launch(metadata) -> None:
-        data = metadata.get()
-        if isinstance(data, dict) and "name" in data:
-            launched.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-    try:
+    with capture_triton_launches() as launched:
         fused = attention(query, key, value, **options)
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
     expected_query_kernel = (
         "piper_prepare_query_amd_kernel"
@@ -196,24 +184,7 @@ def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
 @pytest.mark.gpu
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head_dim):
-    import triton  # noqa: PLC0415
-
-    launches: dict[str, list[Any]] = {
-        "sparse_piper_quantize_query_with_summary_kernel": [],
-        "sparse_piper_quantize_value_per_tile_kernel": [],
-        "sage_quantize_query_per_warp_kernel": [],
-        "sage_quantize_key_tile_centered_per_block_kernel": [],
-        "sparse_piper_block_summary_kernel": [],
-    }
-
-    def record_launch(metadata: Any) -> None:
-        info = metadata.get()
-        name = info.get("name")
-        if name in launches:
-            launches[name].append(info["function"])
-
-    triton.knobs.runtime.launch_enter_hook.add(record_launch)
-    try:
+    with capture_triton_launch_metadata() as records:
         for batch, heads, rows, sparse_key_blocks, head_major in (
             (1, 4, 1024, 16, False),
             (1, 6, 1024, 1, True),
@@ -259,36 +230,32 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
             assert torch.count_nonzero(prepared_ops.key_summary) == 0
             assert torch.count_nonzero(prepared_ops.key_aux) == 0
         torch.cuda.synchronize()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
 
     for kernel_name in (
         "sparse_piper_quantize_query_with_summary_kernel",
         "sparse_piper_quantize_value_per_tile_kernel",
         "sage_quantize_query_per_warp_kernel",
     ):
-        assert len(launches[kernel_name]) >= 5, (kernel_name, launches[kernel_name])
-        assert len(set(launches[kernel_name])) == 1, (kernel_name, launches[kernel_name])
+        functions = [info["function"] for info in records if info.get("name") == kernel_name]
+        assert len(functions) >= 5, (kernel_name, functions)
+        assert len(set(functions)) == 1, (kernel_name, functions)
     for kernel_name in (
         "sage_quantize_key_tile_centered_per_block_kernel",
         "sparse_piper_block_summary_kernel",
     ):
-        assert len(launches[kernel_name]) >= 5, (kernel_name, launches[kernel_name])
-        assert 1 <= len(set(launches[kernel_name])) <= 2, (kernel_name, launches[kernel_name])
+        functions = [info["function"] for info in records if info.get("name") == kernel_name]
+        assert len(functions) >= 5, (kernel_name, functions)
+        assert 1 <= len(set(functions)) <= 2, (kernel_name, functions)
 
 
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(
     ("query_summary", "mean_pool_summary"),
     [(True, False), (False, False), (True, True), (False, True)],
 )
 @pytest.mark.parametrize("padded", [False, True])
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm compilation is Linux-only")
 def test_block_summary_compiles_for_rdna4(head_dim, query_summary, mean_pool_summary, padded):
-    triton = pytest.importorskip("triton")
-    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
-    from triton.compiler import ASTSource  # noqa: PLC0415
-
     kernel = sparse_piper_block_summary_kernel
     constants = {
         "block_rows": 64,
@@ -305,12 +272,8 @@ def test_block_summary_compiles_for_rdna4(head_dim, query_summary, mean_pool_sum
         output_aux_ptr="*fp32",
         block_lengths_ptr="*i32",
     )
-    compiled = triton.compile(
+    compile_and_assert_zero_spills(
         ASTSource(kernel, signature, constexprs=constants),
-        target=GPUTarget("hip", "gfx1201", 32),
-        options={"num_warps": 4, "num_stages": 1},
+        hip_target("gfx1201"),
+        {"num_warps": 4, "num_stages": 1},
     )
-    assert compiled.asm["hsaco"]
-    scratch = re.search(r"\.amdhsa_private_segment_fixed_size\s+(\d+)\b", compiled.asm["amdgcn"])
-    assert scratch is not None
-    assert int(scratch.group(1)) == 0

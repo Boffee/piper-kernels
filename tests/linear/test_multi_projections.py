@@ -2,35 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
-import triton
+from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from piper_kernels.ops import linear, linear_projections, prepare_input, rms_norm
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
-
-
-def _record_triton_launches[T](fn: Callable[[], T]) -> tuple[T, list[str]]:
-    launched: list[str] = []
-
-    def _on_launch(metadata: object) -> None:
-        get_fn = getattr(metadata, "get", None)
-        data = get_fn() if callable(get_fn) else None
-        if isinstance(data, dict) and "name" in data:
-            launched.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_on_launch)
-    try:
-        result = fn()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_on_launch)
-    return result, launched
 
 
 def _make_convrot_int8(
@@ -690,15 +671,14 @@ def test_gpu_mixed_quantized_and_narrow_dense_fused_norm_out_dispatch(
         res_ref = res.clone()
         # Warm up kernels before recording launches.
         _ = linear_projections(x, specs, residual=res.clone(), norm_weight=nw, norm_eps=1e-6)
-        outs, launches = _record_triton_launches(
-            lambda x=x, res=res: linear_projections(
+        with capture_triton_launches() as launches:
+            outs = linear_projections(
                 x,
                 specs,
                 residual=res,
                 norm_weight=nw,
                 norm_eps=1e-6,
             )
-        )
         assert launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, launches
         assert not any("rms_norm_kernel" in n for n in launches), launches
         assert not any(n == "convrot_int8_rotate_quantize_rows_kernel" for n in launches), launches
@@ -729,9 +709,8 @@ def test_gpu_mixed_wide_dense_fuses_norm_out_without_narrow_gemv() -> None:
     nw = torch.ones((in_features,), dtype=torch.bfloat16, device=device)
     x1 = torch.randn((1, in_features), dtype=torch.bfloat16, device=device)
     _ = linear_projections(x1, [wq, w_wide], norm_weight=nw, norm_eps=1e-6)
-    (ow0, ow_d), wide_launches = _record_triton_launches(
-        lambda: linear_projections(x1, [wq, w_wide], norm_weight=nw, norm_eps=1e-6)
-    )
+    with capture_triton_launches() as wide_launches:
+        ow0, ow_d = linear_projections(x1, [wq, w_wide], norm_weight=nw, norm_eps=1e-6)
     assert wide_launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, (
         wide_launches
     )
@@ -748,9 +727,8 @@ def test_gpu_mixed_wide_dense_fuses_norm_out_without_narrow_gemv() -> None:
     wq_8k = _make_convrot_int8(64, wide_k, seed=79)
     wd_8k = torch.randn((64, wide_k), dtype=torch.bfloat16, device=device) * 0.05
     _ = linear_projections(x_8k, [wq_8k, wd_8k], norm_weight=nw_8k, norm_eps=1e-6)
-    _, launches_8k = _record_triton_launches(
-        lambda: linear_projections(x_8k, [wq_8k, wd_8k], norm_weight=nw_8k, norm_eps=1e-6)
-    )
+    with capture_triton_launches() as launches_8k:
+        linear_projections(x_8k, [wq_8k, wd_8k], norm_weight=nw_8k, norm_eps=1e-6)
     assert launches_8k.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, launches_8k
     assert not any("rms_norm_kernel" in n for n in launches_8k), launches_8k
     assert "linear_unquantized_multi_gemv_kernel" not in launches_8k, launches_8k
@@ -778,9 +756,8 @@ def test_gpu_mixed_norm_out_narrow_dense_torch_compile_fullgraph_dynamic() -> No
             x = torch.randn((m, in_features), dtype=torch.bfloat16, device=device)
             res_c = torch.randn_like(x)
             res_e = res_c.clone()
-            (o0, o1, o_ab), launches = _record_triton_launches(
-                lambda x=x, res_c=res_c: compiled(x, res_c)
-            )
+            with capture_triton_launches() as launches:
+                o0, o1, o_ab = compiled(x, res_c)
             assert launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, (
                 m,
                 launches,

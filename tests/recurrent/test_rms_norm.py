@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import re
-import sys
-
 import pytest
 import torch
-import triton
-from _nvidia_resources import compile_with_spill_stores
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
+from _oracles import standard_dtype_tolerance
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
@@ -24,19 +26,10 @@ from piper_kernels.ops import NormGateType, ResidualScaleMode, rms_norm
 rms_norm_kernel = rms_norm_triton.rms_norm_kernel
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
-_HIP = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 
 _DEVICES = [
     pytest.param("cuda", marks=[pytest.mark.gpu, _gpu]),
 ]
-
-
-def _tolerance(dtype: torch.dtype) -> tuple[float, float]:
-    if dtype is torch.bfloat16:
-        return 1e-2, 1e-2
-    if dtype is torch.float16:
-        return 2e-3, 2e-3
-    return 1e-5, 1e-5
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -83,7 +76,7 @@ def test_rms_norm_matches_reference(
             eps=1e-6,
             weight_offset=weight_offset,
         )
-    rtol, atol = _tolerance(dtype)
+    rtol, atol = standard_dtype_tolerance(dtype)
     assert actual.dtype is dtype
     assert actual.device == x.device
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
@@ -206,7 +199,7 @@ def test_rms_norm_residual_matches_reference(
             weight_offset=weight_offset,
             residual=residual_ref,
         )
-    rtol, atol = _tolerance(dtype)
+    rtol, atol = standard_dtype_tolerance(dtype)
     assert actual.dtype is dtype
     assert actual.device == x.device
     torch.testing.assert_close(x, x_orig, rtol=0.0, atol=0.0)
@@ -560,8 +553,11 @@ def test_rms_norm_residual_validation_meta_and_cpu_rejection() -> None:
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
-        *[pytest.param(GPUTarget("hip", arch, 32), marks=_HIP) for arch in ("gfx1200", "gfx1201")],
+        *[cuda_target(arch) for arch in (80, 120)],
+        *[
+            pytest.param(hip_target(arch), marks=REQUIRES_LINUX_HIP)
+            for arch in ("gfx1200", "gfx1201")
+        ],
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
@@ -625,22 +621,7 @@ def test_rms_norm_kernel_compiles_zero_spills(
         "apply_norm": apply_norm,
     }
     source = ASTSource(rms_norm_kernel, sig, constexprs=constexprs)
-    if target.backend == "hip":
-        compiled = triton.compile(source, target=target, options={"num_warps": num_warps})
-        assert compiled.asm["hsaco"]
-        amdgcn = compiled.asm["amdgcn"]
-        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-        assert vgpr_spills is not None
-        assert int(vgpr_spills.group(1)) == 0
-        assert priv_size is not None
-        assert int(priv_size.group(1)) == 0
-        return
-    compiled, spills = compile_with_spill_stores(
-        source, target=target, options={"num_warps": num_warps}
-    )
-    assert compiled.asm["ptx"]
-    assert spills == 0
+    compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -697,7 +678,7 @@ def test_rms_norm_grouped_2d_weight_matches_reference(
             weight_offset=weight_offset,
             residual=res_ref,
         )
-    rtol, atol = _tolerance(dtype)
+    rtol, atol = standard_dtype_tolerance(dtype)
     torch.testing.assert_close(y, y_ref, rtol=rtol, atol=atol)
     if res is not None and res_ref is not None:
         torch.testing.assert_close(res, res_ref, rtol=rtol, atol=atol)
@@ -756,7 +737,7 @@ def test_rms_norm_hc_combine_matches_reference(
             residual_aux=aux,
             residual_aux_gate=ag,
         )
-    rtol, atol = _tolerance(dtype)
+    rtol, atol = standard_dtype_tolerance(dtype)
     torch.testing.assert_close(y, y_ref, rtol=rtol, atol=atol)
     torch.testing.assert_close(res, res_ref, rtol=rtol, atol=atol)
 

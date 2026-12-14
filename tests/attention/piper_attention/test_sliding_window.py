@@ -4,8 +4,8 @@ import math
 
 import pytest
 import torch
-import triton
 from _accelerators import piper_attention_native_available
+from _triton_inspection import capture_triton_launches
 
 from piper_kernels.attention import merge_attention_lse, piper_attention
 
@@ -380,8 +380,6 @@ def test_merge_attention_lse_fallbacks_float64_neg_and_autograd() -> None:
 
 @_REQUIRES_CUDA
 def test_merge_attention_lse_torch_compile_single_triton_launch() -> None:
-    launches: list[str] = []
-
     def _fn(
         o0: torch.Tensor,
         o1: torch.Tensor,
@@ -407,17 +405,9 @@ def test_merge_attention_lse_torch_compile_single_triton_launch() -> None:
         *[torch.randn(2, 4, 33, device="cuda", dtype=torch.float32) for _ in range(4)],
     ]
 
-    def _hook(metadata: object) -> None:
-        data = metadata.get() if hasattr(metadata, "get") else metadata  # type: ignore[union-attr]
-        if isinstance(data, dict) and "name" in data:
-            launches.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_hook)
-    try:
+    with capture_triton_launches() as launches:
         out_c, lse_c = compiled(*inputs_test)
         torch.cuda.synchronize()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_hook)
 
     out_e, lse_e = _fn(*inputs_test)
     torch.testing.assert_close(out_c, out_e, atol=1e-3, rtol=1e-3)

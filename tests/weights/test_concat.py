@@ -11,6 +11,7 @@ from _accelerators import (
     convrot_int8_w8a8_available,
     trellis_encoder_available,
 )
+from _trellis_fixtures import make_trellis_2d
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
@@ -67,47 +68,18 @@ def _trellis_weight(
     act_per_tensor_scale: torch.Tensor | None = None,
     seed: int = 119,
 ) -> ConvRotTrellisTensor:
-    dtype = torch.bfloat16
-    generator = torch.Generator().manual_seed(seed)
-    blocks_per_row = features // block_size
-    block_scales = torch.randint(
-        0x68, 0x98, (rows, blocks_per_row), dtype=torch.uint8, generator=generator
-    )
-    scale = torch.rand(rows, 1, generator=generator) * 0.02 + 0.005
-    widths_t = torch.tensor(
-        [widths[idx % len(widths)] for idx in range(rows)],
-        dtype=torch.int32,
-    )
-    row_offsets = torch.full((rows + 1,), base_offset, dtype=torch.int32)
-    if rows > 0:
-        row_offsets[1:] = base_offset + widths_t.cumsum(0)
-    active_bytes = blocks_per_row * int((row_offsets[-1] - row_offsets[0]).item())
-    total_bytes = active_bytes + extra_tail_bytes
-    bitstreams = torch.randint(0, 256, (total_bytes,), dtype=torch.uint8, generator=generator)
-    weight = ConvRotTrellisTensor.from_quantized(
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
+    return make_trellis_2d(
+        rows,
+        features,
         block_size=block_size,
         group_size=group_size,
-        logical_dtype=dtype,
-        act_per_tensor_scale=act_per_tensor_scale if device == "cpu" else None,
+        widths=widths,
+        extra_tail_bytes=extra_tail_bytes,
+        base_offset=base_offset,
+        device=device,
+        act_per_tensor_scale=act_per_tensor_scale,
+        seed=seed,
     )
-    if device != "cpu":
-        weight = weight.to(device)
-        if act_per_tensor_scale is not None:
-            weight = ConvRotTrellisTensor.from_quantized(
-                weight.bitstreams,
-                weight.block_scales,
-                weight.scale,
-                weight.row_offsets,
-                block_size=block_size,
-                group_size=group_size,
-                logical_dtype=dtype,
-                act_per_tensor_scale=act_per_tensor_scale,
-            )
-    return weight
 
 
 def _assert_owning_and_metadata(result: QuantizedWeight, sources: list[QuantizedWeight]) -> None:
@@ -447,14 +419,13 @@ def test_trellis_cat_meta_fake_compile_and_corrupt_storage() -> None:
     with pytest.raises(ValueError, match="non-negative"):
         torch.cat([neg_weight, w1], dim=0)
 
-    unaligned = _trellis_weight(
-        rows=2,
-        features=64,
+    unaligned = ConvRotTrellisTensor.from_quantized(
+        torch.zeros((4,), dtype=torch.uint8),
+        torch.ones((2, 1), dtype=torch.uint8),
+        torch.full((2, 1), 0.01, dtype=torch.float32),
+        torch.tensor([0, 1, 3], dtype=torch.int32),
         block_size=64,
         group_size=64,
-        widths=(1, 2),
-        extra_tail_bytes=1,
-        seed=53,
     )
     with pytest.raises(ValueError, match="multiple of 4"):
         torch.cat([unaligned], dim=0)

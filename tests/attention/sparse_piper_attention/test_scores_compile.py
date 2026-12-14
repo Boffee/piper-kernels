@@ -1,12 +1,15 @@
 """Compile minmax scoring offline across RDNA4 and SM120 and check precision and spills."""
 
 import re
-import sys
 
 import pytest
 import triton
-from _accelerators import rocm_fences_only_lds
-from _nvidia_resources import stack_frame_bytes
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -16,8 +19,6 @@ from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
 from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
 from piper_kernels.attention._sparse_piper.contracts import MinmaxScoreInputs
 from piper_kernels.attention._sparse_piper.kernels import sparse_piper_minmax_scores_kernel
-
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux compiler tooling")
 
 
 def _compile_minmax_scores(
@@ -30,6 +31,8 @@ def _compile_minmax_scores(
     specialization: str,
     query_heads_per_kv_head: int,
     lds_only_fences: bool = False,
+    max_vgpr_spills: int | None = 0,
+    max_private_scratch_bytes: int | None = 0,
 ):
     constants = {
         "query_heads_per_kv_head": query_heads_per_kv_head,
@@ -54,10 +57,13 @@ def _compile_minmax_scores(
             (sparse_piper_minmax_scores_kernel.arg_names.index(name),): [["tt.divisibility", 16]]
             for name in aligned
         }
-    compiled = triton.compile(
+    compiled = compile_and_assert_zero_spills(
         ASTSource(sparse_piper_minmax_scores_kernel, signature, constexprs=constants, attrs=attrs),
-        target=target,
-        options={"num_warps": 4, "num_stages": 1, **lds_only_fence_options(lds_only_fences)},
+        target,
+        {"num_warps": 4, "num_stages": 1, **lds_only_fence_options(lds_only_fences)},
+        max_vgpr_spills=max_vgpr_spills,
+        max_private_scratch_bytes=max_private_scratch_bytes,
+        check_lds_only_fences=True,
     )
     assert "arith.truncf" not in compiled.asm["ttgir"]
     assert "tt.fp_to_fp" not in compiled.asm["ttgir"]
@@ -67,6 +73,7 @@ def _compile_minmax_scores(
     return compiled
 
 
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("query_blocks", [64, 128])
 @pytest.mark.parametrize("query_heads_per_kv_head", [1, 3])
 @pytest.mark.parametrize("has_score_scale", [False, True])
@@ -79,8 +86,12 @@ def test_minmax_scoring_stays_fp32_without_spills(
         MinmaxScoreInputs(query_blocks=query_blocks),
     )
     assert schedule is not None
-    compiled = _compile_minmax_scores(
-        GPUTarget("hip", "gfx1201", 32),
+    # With identical TTGIR, Triton 3.9's AMDGPU backend spills 64 bytes when
+    # no pointer or stride is 16-aligned. Launches pass aligned allocations
+    # and D128 strides, which select the spill-free specializations.
+    allow_triton39_generic_spill = specialization == "generic" and triton.__version__ == "3.9.0"
+    _compile_minmax_scores(
+        hip_target("gfx1201"),
         block_m=schedule.block_m,
         block_n=schedule.block_n,
         block_k=schedule.block_k,
@@ -88,19 +99,9 @@ def test_minmax_scoring_stays_fp32_without_spills(
         specialization=specialization,
         query_heads_per_kv_head=query_heads_per_kv_head,
         lds_only_fences=schedule.lds_only_fences,
+        max_vgpr_spills=None if allow_triton39_generic_spill else 0,
+        max_private_scratch_bytes=64 if allow_triton39_generic_spill else 0,
     )
-    assert compiled.asm["hsaco"]
-    if rocm_fences_only_lds():
-        assert "global_inv" not in compiled.asm["amdgcn"]
-    scratch = re.search(r"\.amdhsa_private_segment_fixed_size\s+(\d+)\b", compiled.asm["amdgcn"])
-    assert scratch
-    if specialization == "generic" and triton.__version__ == "3.9.0":
-        # With identical TTGIR, Triton 3.9's AMDGPU backend spills 64 bytes when
-        # no pointer or stride is 16-aligned. Launches pass aligned allocations
-        # and D128 strides, which select the spill-free specializations.
-        assert int(scratch.group(1)) <= 64
-    else:
-        assert int(scratch.group(1)) == 0
 
 
 @pytest.mark.parametrize("query_blocks", [64, 128])
@@ -116,7 +117,7 @@ def test_sm120_minmax_scoring_stays_fp32_without_spills(
     )
     assert schedule is not None
     compiled = _compile_minmax_scores(
-        GPUTarget("cuda", 120, 32),
+        cuda_target(120),
         block_m=schedule.block_m,
         block_n=schedule.block_n,
         block_k=schedule.block_k,
@@ -126,4 +127,3 @@ def test_sm120_minmax_scoring_stays_fp32_without_spills(
     )
     assert compiled.asm["cubin"]
     assert "mma.sync" not in compiled.asm["ptx"]
-    assert stack_frame_bytes(compiled) == 0

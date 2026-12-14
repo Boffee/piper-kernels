@@ -1,11 +1,9 @@
 """Shared Gluon traversal works with scalar and distributed tile positions."""
 
-import sys
-
 import pytest
 import torch
 import triton
-from triton.backends.compiler import GPUTarget
+from _compile_resources import REQUIRES_LINUX_HIP, cuda_target, hip_target
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
@@ -50,13 +48,11 @@ def _tile_offset_kernel(  # noqa: PLR0913, PLR0917
 @pytest.mark.parametrize("tile_stride", [1, 64])
 @pytest.mark.parametrize(
     "target",
-    [GPUTarget("cuda", 120, 32), GPUTarget("hip", "gfx1201", 32)],
+    [cuda_target(120), pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP)],
 )
 def test_tile_offset_compiles_for_both_backends(
     target, distributed, skip_dense_routing, tile_stride
 ):
-    if target.backend == "hip" and sys.platform != "linux":
-        pytest.skip("ROCm support is Linux-only")
     constants = {
         "distributed": distributed,
         "skip_dense_routing": skip_dense_routing,

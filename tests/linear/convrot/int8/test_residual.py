@@ -4,8 +4,8 @@ from dataclasses import replace
 
 import pytest
 import torch
-import triton
 from _accelerators import exact_sm120_available, mock_cuda_target, sm8x_available
+from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 
 from piper_kernels import _residual
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
@@ -75,7 +75,7 @@ def _clone_residual(residual):
     ],
 )
 def test_residual_projection_preserves_math_and_storage(
-    dtype, rows, width, features, kind, bias_dtype, monkeypatch
+    dtype, rows, width, features, kind, bias_dtype
 ):
     args, residual, start = _case(dtype, rows, width, features, kind, bias_dtype)
     original_base = residual.base.clone()
@@ -113,13 +113,8 @@ def test_residual_projection_preserves_math_and_storage(
         + materialized.double()
         * residual.gate[residual.gate_indices[start : start + rows]].double()
     ).to(dtype)
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
-    actual = dispatch.linear_prepared_residual(*args[:-1], residual, row_offset=start)
+    with capture_triton_launches() as launched:
+        actual = dispatch.linear_prepared_residual(*args[:-1], residual, row_offset=start)
     assert actual.data_ptr() == residual.output.view(-1, features)[start:].data_ptr()
     torch.testing.assert_close(actual, wanted, atol=2e-5, rtol=max(2e-5, torch.finfo(dtype).eps))
     if dtype is not torch.float32:
@@ -172,20 +167,15 @@ def test_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
     projection = dispatch.linear_prepared(*args)
     rows, features = projection.shape
     _residual.apply_residual_add_triton(projection, reference, start)
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
     scratch = torch.full((rows, features + 8), float("nan"), device="cuda", dtype=args[-1])[:, 4:-4]
     output = residual.output.view(-1, features)[start : start + rows]
-    actual = dispatch.linear_prepared_residual(
-        *args[:-1],
-        residual,
-        row_offset=start,
-        projection_scratch=scratch,
-    )
+    with capture_triton_launches() as launched:
+        actual = dispatch.linear_prepared_residual(
+            *args[:-1],
+            residual,
+            row_offset=start,
+            projection_scratch=scratch,
+        )
     assert actual.data_ptr() == output.data_ptr()
     torch.testing.assert_close(residual.output, reference.output, rtol=0, atol=0)
     assert "residual_add_kernel" in launched
@@ -194,7 +184,7 @@ def test_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("case", ["offset", "width_tail", "non_contiguous"])
-def test_sm120_tma_residual_falls_back_to_triton_for_unaligned_operands(dtype, case, monkeypatch):
+def test_sm120_tma_residual_falls_back_to_triton_for_unaligned_operands(dtype, case):
     rows, features = 1024, 2560
     width = 264 if case == "width_tail" else 256
     args, residual, start = _case(dtype, rows, width, features, "two", torch.float32)
@@ -213,15 +203,10 @@ def test_sm120_tma_residual_falls_back_to_triton_for_unaligned_operands(dtype, c
     reference = _clone_residual(residual)
     materialized = dispatch.linear_prepared(qdata, scales, weight, weight_scales, bias, dtype)
     _residual.apply_residual_add_triton(materialized, reference, start)
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
-    actual = dispatch.linear_prepared_residual(
-        qdata, scales, weight, weight_scales, bias, residual, row_offset=start
-    )
+    with capture_triton_launches() as launched:
+        actual = dispatch.linear_prepared_residual(
+            qdata, scales, weight, weight_scales, bias, residual, row_offset=start
+        )
     assert actual.data_ptr() == residual.output.view(-1, features)[start:].data_ptr()
     torch.testing.assert_close(residual.output, reference.output, atol=0, rtol=0)
     torch.testing.assert_close(residual.base, original_base, atol=0, rtol=0)
@@ -234,70 +219,60 @@ def test_sm120_tma_residual_falls_back_to_triton_for_unaligned_operands(dtype, c
         assert "residual_add_kernel" in launched
 
 
-def test_sm120_tma_residual_compiles_once_across_row_counts_and_offsets(monkeypatch):
+def test_sm120_tma_residual_compiles_once_across_row_counts_and_offsets():
     width, features = 256, 2560
     torch.manual_seed(704)
     weight = torch.randint(-127, 128, (features, width), device="cuda", dtype=torch.int8)
     weight_scales = torch.rand(features, 1, device="cuda") * 0.03
     bias = torch.randn(features, device="cuda", dtype=torch.float32)
     dispatch = int8_dispatch.require_linear_backend(weight)
-    launches: list[tuple[str, int]] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launches.append((metadata.get()["name"], metadata.get()["function"])),
-    )
-    for rows, row_offset in ((1024, 0), (1025, 17), (2048, 1024), (2049, 4096)):
-        total = row_offset + rows + 9
-        qdata = torch.randint(-127, 128, (rows, width), device="cuda", dtype=torch.int8)
-        scales = torch.rand(rows, device="cuda") * 0.02
-        base = torch.randn(total, features, device="cuda", dtype=torch.bfloat16)
-        indices = torch.randint(-3, 3, (total,), device="cuda", dtype=torch.int64)
-        gate = torch.randn(3, 3 * features, device="cuda", dtype=torch.bfloat16)[
-            :, features : 2 * features
-        ]
-        previous_gate = torch.randn(5, 2 * features, device="cuda", dtype=torch.bfloat16)[
-            :, :features
-        ]
-        residual = _residual.ResidualAdd(
-            base,
-            gate,
-            indices,
-            True,
-            _residual.ReusableUpdate(torch.randn_like(base), previous_gate),
-        )
-        _residual.validate_residual_add(base, residual, features)
-        dispatch.linear_prepared_residual(
-            qdata, scales, weight, weight_scales, bias, residual, row_offset=row_offset
-        )
+    with capture_triton_launch_metadata() as launches:
+        for rows, row_offset in ((1024, 0), (1025, 17), (2048, 1024), (2049, 4096)):
+            total = row_offset + rows + 9
+            qdata = torch.randint(-127, 128, (rows, width), device="cuda", dtype=torch.int8)
+            scales = torch.rand(rows, device="cuda") * 0.02
+            base = torch.randn(total, features, device="cuda", dtype=torch.bfloat16)
+            indices = torch.randint(-3, 3, (total,), device="cuda", dtype=torch.int64)
+            gate = torch.randn(3, 3 * features, device="cuda", dtype=torch.bfloat16)[
+                :, features : 2 * features
+            ]
+            previous_gate = torch.randn(5, 2 * features, device="cuda", dtype=torch.bfloat16)[
+                :, :features
+            ]
+            residual = _residual.ResidualAdd(
+                base,
+                gate,
+                indices,
+                True,
+                _residual.ReusableUpdate(torch.randn_like(base), previous_gate),
+            )
+            _residual.validate_residual_add(base, residual, features)
+            dispatch.linear_prepared_residual(
+                qdata, scales, weight, weight_scales, bias, residual, row_offset=row_offset
+            )
     gluon_name = _expected_gluon_residual_kernel_name()
-    gluon_functions = {fn for name, fn in launches if name == gluon_name}
+    gluon_functions = {meta["function"] for meta in launches if meta["name"] == gluon_name}
     assert len(gluon_functions) == 1
     assert len(launches) == 4
 
 
-def test_sm120_tma_residual_supports_cuda_graph_capture_and_replay(monkeypatch):
+def test_sm120_tma_residual_supports_cuda_graph_capture_and_replay():
     rows, width, features = 1024, 256, 2560
     args, residual, start = _case(torch.bfloat16, rows, width, features, "two", torch.float32)
     qdata, scales, weight, weight_scales, bias, dtype = args
     dispatch = int8_dispatch.require_linear_backend(qdata)
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
     initial_base = residual.base.clone()
     initial_update = residual.reusable.update.clone()
-    dispatch.linear_prepared_residual(
-        qdata, scales, weight, weight_scales, bias, residual, row_offset=start
-    )
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with capture_triton_launches() as launched:
         dispatch.linear_prepared_residual(
             qdata, scales, weight, weight_scales, bias, residual, row_offset=start
         )
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            dispatch.linear_prepared_residual(
+                qdata, scales, weight, weight_scales, bias, residual, row_offset=start
+            )
     gluon_name = _expected_gluon_residual_kernel_name()
     assert launched.count(gluon_name) == 2
     qdata.random_(-127, 128)

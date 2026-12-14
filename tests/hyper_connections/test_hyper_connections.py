@@ -7,7 +7,8 @@ from collections.abc import Callable
 
 import pytest
 import torch
-import triton
+from _oracles import standard_dtype_tolerance
+from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -42,28 +43,9 @@ def _plan_int8_tc(
     return backend.plan_int8_tc(target, inputs, num_sms=num_sms)
 
 
-def _tolerance(dtype: torch.dtype) -> tuple[float, float]:
-    if dtype is torch.bfloat16:
-        return 1e-2, 1e-2
-    if dtype is torch.float16:
-        return 2e-3, 2e-3
-    return 1e-5, 1e-5
-
-
 def _record_triton_launches[T](fn: Callable[[], T]) -> tuple[T, list[str]]:
-    launched: list[str] = []
-
-    def _on_launch(metadata: object) -> None:
-        get_fn = getattr(metadata, "get", None)
-        data = get_fn() if callable(get_fn) else None
-        if isinstance(data, dict) and "name" in data:
-            launched.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_on_launch)
-    try:
+    with capture_triton_launches() as launched:
         result = fn()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_on_launch)
     return result, launched
 
 
@@ -99,7 +81,7 @@ def test_hc_gate_mix_matches_reference(
     with torch.inference_mode():
         y = hc_gate_mix(gate, x)
         y_ref = hc_gate_mix_reference(gate, x)
-    rtol, atol = _tolerance(dtype)
+    rtol, atol = standard_dtype_tolerance(dtype)
     torch.testing.assert_close(y, y_ref, rtol=rtol, atol=atol)
 
 
@@ -230,7 +212,7 @@ def test_mhc_prepare_matches_reference(
     else:
         assert not launches
 
-    rtol, atol = _tolerance(dtype)
+    rtol, atol = standard_dtype_tolerance(dtype)
     torch.testing.assert_close(branch_in, ref_in, rtol=rtol, atol=atol)
     torch.testing.assert_close(h_res, ref_res, rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(h_post, ref_post, rtol=1e-3, atol=1e-3)
@@ -293,7 +275,7 @@ def test_mhc_combine_matches_reference_and_inplace(
     else:
         assert not launches
 
-    rtol, atol = _tolerance(dtype)
+    rtol, atol = standard_dtype_tolerance(dtype)
     torch.testing.assert_close(y_oop, y_ref, rtol=rtol, atol=atol)
     assert y_disjoint is out_view
     assert torch.isnan(backing[..., hidden_dim:]).all()
@@ -699,7 +681,7 @@ def test_hc_prepare_parity_and_launch_paths(
     elif dtype in (torch.float16, torch.bfloat16) and rows > 32:
         assert launches == ["hc_gate_mix_kernel"]
 
-    rtol, atol = _tolerance(dtype)
+    rtol, atol = standard_dtype_tolerance(dtype)
     if with_inj:
         assert isinstance(result, tuple)
         assert isinstance(ref, tuple)
@@ -839,7 +821,7 @@ def test_hc_prepare_ignores_ambient_autocast(device: str) -> None:
         b_down = torch.randn(rank, device=device, dtype=input_dtype) * 0.05
         b_up = torch.randn(flat_dim, device=device, dtype=input_dtype) * 0.05
         b_inj = torch.randn(num_streams, device=device, dtype=input_dtype) * 0.05
-        rtol, atol = _tolerance(input_dtype)
+        rtol, atol = standard_dtype_tolerance(input_dtype)
 
         for rows in (1, 4, 64):
             x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=input_dtype)
@@ -2178,7 +2160,7 @@ def test_hc_prepare_fused_prologue_convrot_int8_parity_and_launches(
 
     if res_gpu is not None:
         assert res_ref is not None
-        r_rtol, r_atol = _tolerance(dtype)
+        r_rtol, r_atol = standard_dtype_tolerance(dtype)
         torch.testing.assert_close(res_gpu, res_ref, rtol=r_rtol, atol=r_atol)
 
     if mode == "qwen4_hc_sigmoid" and rows <= 6:
@@ -2281,7 +2263,7 @@ def test_hc_prepare_fused_prologue_dense_parity_and_autograd(
             norm_eps=1e-6,
             norm_weight_offset=0.5,
         )
-    rtol, atol = _tolerance(dtype)
+    rtol, atol = standard_dtype_tolerance(dtype)
     torch.testing.assert_close(o_res_only, o_res_ref, rtol=rtol, atol=atol)
     torch.testing.assert_close(i_res_only, i_res_ref, rtol=rtol, atol=atol)
     torch.testing.assert_close(o_gpu, o_ref, rtol=rtol, atol=atol)
@@ -2743,7 +2725,7 @@ def test_hc_prepare_dense_down_scale_parity_and_kernel_routes(
     ub = torch.randn(flat_dim, device=device, dtype=dtype) * 0.1
     wi = torch.randn(num_streams, flat_dim, device=device, dtype=dtype) * 0.2
     ib = torch.randn(num_streams, device=device, dtype=dtype) * 0.1
-    rtol, atol = _tolerance(dtype)
+    rtol, atol = standard_dtype_tolerance(dtype)
 
     with torch.inference_mode():
         (out, inj), launches = _record_triton_launches(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 from _accelerators import rdna4_available, sm80_plus_available
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels.cache import (
@@ -2073,8 +2074,6 @@ def test_gpu_plan_waves_all_regimes_and_renorm() -> None:
 @_GPU
 def test_gpu_plan_waves_global_bank_single_launch_and_graph() -> None:
     """Verify 1-launch slot_cache_plan_waves_kernel dispatch and Graph replay on N=10,240 bank."""
-    from triton import knobs as triton_knobs  # noqa: PLC0415
-
     dev = torch.device("cuda:0")
     n_global, n_res_g, n_scr_g = 10240, 1024, 16
     n_host_g = n_global - n_res_g
@@ -2089,24 +2088,10 @@ def test_gpu_plan_waves_global_bank_single_launch_and_graph() -> None:
         initial_host_items=list(range(n_res_g, n_global)),
     )
     req_m1 = torch.tensor([[0, 1, 2, 1024, 5000, 10239, 5000, 3]], dtype=torch.int32, device=dev)
-    launched: list[str] = []
-    runtime_knobs = triton_knobs.runtime
-    prev_hook = runtime_knobs.launch_enter_hook
-
-    def _hook(meta: object) -> None:
-        get_fn = getattr(meta, "get", None)
-        if callable(get_fn):
-            data = get_fn()
-            if isinstance(data, dict) and "name" in data:
-                launched.append(str(data["name"]))
-
     with torch.inference_mode():
-        runtime_knobs.launch_enter_hook = _hook
-        try:
+        with capture_triton_launches() as launched:
             p_m1 = cache_plan_waves_(req_m1, global_c, update_stats=True, decay=0.99)
             torch.cuda.synchronize()
-        finally:
-            runtime_knobs.launch_enter_hook = prev_hook
         assert launched == ["slot_cache_plan_waves_kernel"]
         assert p_m1.miss_items.shape == (8,)
         assert int(p_m1.num_misses.item()) == 3

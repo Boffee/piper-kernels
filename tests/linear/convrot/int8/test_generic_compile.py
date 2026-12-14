@@ -1,11 +1,10 @@
 """Generic primitives compile without the tuned GEMM architecture allowlist."""
 
-import sys
-
 import pytest
 import triton
 import triton.language as tl
 from _compile_matrix import arch_covering_params
+from _compile_resources import REQUIRES_LINUX_HIP, cuda_target, hip_target
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -13,18 +12,17 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 from piper_kernels.weights._convrot.triton import convrot_rotate_groups_kernel
 
-_HIP_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 _DTYPES = ("fp16", "bf16", "fp32")
 _CUDA_TARGETS = (
-    GPUTarget("cuda", 80, 32),
-    GPUTarget("cuda", 89, 32),
-    GPUTarget("cuda", 120, 32),
+    cuda_target(80),
+    cuda_target(89),
+    cuda_target(120),
 )
-_HIP_TARGET = GPUTarget("hip", "gfx1201", 32)
+_HIP_TARGET = hip_target()
 _TARGETS = [
-    pytest.param(GPUTarget("cuda", 80, 32), id="sm80"),
-    pytest.param(GPUTarget("cuda", 120, 32), id="sm120"),
-    pytest.param(_HIP_TARGET, marks=_HIP_ONLY, id="gfx1201"),
+    pytest.param(cuda_target(80), id="sm80"),
+    pytest.param(cuda_target(120), id="sm120"),
+    pytest.param(_HIP_TARGET, marks=REQUIRES_LINUX_HIP, id="gfx1201"),
 ]
 
 
@@ -33,7 +31,7 @@ def _target_label(target: GPUTarget) -> str:
 
 
 def _target_marks(target: GPUTarget, _case: object = None):
-    return _HIP_ONLY if target.backend == "hip" else ()
+    return REQUIRES_LINUX_HIP if target.backend == "hip" else ()
 
 
 _LORA_CONFIGS = (
@@ -51,7 +49,7 @@ _FUSED_LORA_MERGE_CASES = arch_covering_params(
     split=_CUDA_TARGETS,
     canaries=[
         *[(_HIP_TARGET, (_DTYPES[i % 3], *cfg)) for i, cfg in enumerate(_LORA_CONFIGS)],
-        (GPUTarget("cuda", 121, 32), ("bf16", *_LORA_CONFIGS[0])),
+        (cuda_target(121), ("bf16", *_LORA_CONFIGS[0])),
     ],
     marks_fn=_target_marks,
     id_fn=lambda t, c: f"{_target_label(t)}-{c[0]}-gs{c[1]}-w{c[2]}-r{c[3]}",

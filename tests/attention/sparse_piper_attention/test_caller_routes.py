@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from typing import Any
 
 import pytest
 import torch
@@ -11,6 +10,8 @@ from _accelerators import (
     convrot_int8_sparse_output_available,
     sparse_piper_native_available,
 )
+from _oracles import make_rope
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels.attention import SparsePiperAttention, projected_attention
@@ -32,17 +33,6 @@ _REQUIRES_CONVROT_SPARSE_128 = pytest.mark.skipif(
     not convrot_int8_sparse_output_available(128),
     reason="requires fused ConvRot INT8 sparse Piper GPU",
 )
-
-
-def _make_rope(
-    seq: int, head_dim: int, *, device: torch.device, dtype: torch.dtype
-) -> tuple[torch.Tensor, torch.Tensor]:
-    pos = torch.arange(seq, device=device, dtype=torch.float32)[:, None]
-    inv = torch.linspace(0.01, 0.25, head_dim // 2, device=device, dtype=torch.float32)[None, :]
-    angles = pos * inv
-    cos = torch.cat((angles.cos(), angles.cos()), dim=-1).to(dtype).contiguous()
-    sin = torch.cat((angles.sin(), angles.sin()), dim=-1).to(dtype).contiguous()
-    return cos, sin
 
 
 def _make_variable_routes(
@@ -332,8 +322,6 @@ def test_gpu_zero_keep_caller_routes_variable_counts_and_gqa_parity(
 @_REQUIRES_NATIVE_SPARSE_128
 def test_gpu_magi2_refiner_layout_block_lengths_empty_rows_and_no_scoring_launches() -> None:
     """Exercise MAGI-2-style variable 3D-window counts, 64+48 edge blocks, empty rows, and sinks."""
-    import triton  # noqa: PLC0415
-
     device = torch.device("cuda", 0)
     gen = torch.Generator(device=device).manual_seed(601)
     # 12 physical K64 blocks: 10 sparse video blocks (with 48-token T-edge blocks) + 2 dense tail.
@@ -353,17 +341,9 @@ def test_gpu_magi2_refiner_layout_block_lengths_empty_rows_and_no_scoring_launch
     )
     ids, counts = ids4[0, 0].contiguous(), counts3[0, 0].contiguous()
 
-    launched: list[str] = []
-
-    def _record_launch(metadata: Any) -> None:
-        info = metadata.get()
-        if isinstance(info, dict) and "name" in info:
-            launched.append(str(info["name"]))
-
     attention = SparsePiperAttention(0.0)
     with torch.inference_mode():
-        triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-        try:
+        with capture_triton_launches() as launched:
             actual = attention(
                 q,
                 k,
@@ -376,8 +356,6 @@ def test_gpu_magi2_refiner_layout_block_lengths_empty_rows_and_no_scoring_launch
                 sinks=sinks,
             )
             torch.cuda.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
         expected = reference_sparse_piper_attention(
             q,
@@ -570,13 +548,11 @@ def test_gpu_zero_keep_compile_dynamic_and_graph_replay() -> None:
 @_REQUIRES_CONVROT_SPARSE_128
 @pytest.mark.parametrize("head_slices", [1, 2])
 @pytest.mark.parametrize("route_kind", ["2d_shared", "4d_gqa"])
-def test_gpu_fused_convrot_int8_projected_attention_zero_keep_routes(  # noqa: PLR0915
+def test_gpu_fused_convrot_int8_projected_attention_zero_keep_routes(
     head_slices: int,
     route_kind: str,
 ) -> None:
     """Verify fused ConvRot INT8 chunked projected_attention runs zero-keep routes with GQA."""
-    import triton  # noqa: PLC0415
-
     torch.manual_seed(910 + head_slices * 7)
     device = torch.device("cuda", 0)
     batch, seq, head_dim, hq, hkv = 1, 256, 128, 4, 2
@@ -592,7 +568,7 @@ def test_gpu_fused_convrot_int8_projected_attention_zero_keep_routes(  # noqa: P
     wo = ConvRotInt8Tensor.from_hp(wo_hp, group_size=64)
     q_norm = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
     k_norm = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
-    cos, sin = _make_rope(seq, head_dim, device=device, dtype=x.dtype)
+    cos, sin = make_rope(seq, head_dim, device=device, dtype=x.dtype)
     block_lengths = torch.tensor([64, 48, 64, 52], device=device, dtype=torch.int32)
     sinks = torch.tensor([1.0, 10.0, -math.inf, 0.5], device=device, dtype=torch.float32)
     attn_gate = torch.randn((batch, seq, hq, 1), device=device, dtype=torch.bfloat16)
@@ -606,17 +582,9 @@ def test_gpu_fused_convrot_int8_projected_attention_zero_keep_routes(  # noqa: P
         ids, counts = _make_variable_routes(1, hkv, 4, 3, capacity=3, device=device, seed=912)
     sp = SparsePiperAttention(0.0)
 
-    launched: list[str] = []
-
-    def _record_launch(metadata: Any) -> None:
-        info = metadata.get()
-        if isinstance(info, dict) and "name" in info:
-            launched.append(str(info["name"]))
-
     with torch.inference_mode():
         res_fast = residual.clone()
-        triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-        try:
+        with capture_triton_launches() as launched:
             fast_out = projected_attention(
                 x,
                 wq,
@@ -644,8 +612,6 @@ def test_gpu_fused_convrot_int8_projected_attention_zero_keep_routes(  # noqa: P
                 head_slices=head_slices,
             )
             torch.cuda.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
         assert fast_out is res_fast
         assert any("sparse_piper_attention_" in name for name in launched), launched
@@ -744,7 +710,7 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_compile_dynamic() -> None:
             for seq, cap in ((448, 3), (576, 5)):
                 q_blocks = (seq + 63) // 64
                 x = torch.randn((1, seq, d_in), device=device, dtype=torch.bfloat16) * 0.25
-                cos, sin = _make_rope(seq, head_dim, device=device, dtype=x.dtype)
+                cos, sin = make_rope(seq, head_dim, device=device, dtype=x.dtype)
                 ids, counts = _make_variable_routes(
                     1, hkv, q_blocks, 5, capacity=cap, device=device, seed=951 + seq
                 )
@@ -775,8 +741,6 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_compile_dynamic() -> None:
 @_REQUIRES_CONVROT_SPARSE_128
 def test_gpu_fused_convrot_int8_zero_keep_routes_with_coarse_residual() -> None:
     """Verify keep_ratio=0.0 composes with fused coarse residual while skipping top-k."""
-    import triton  # noqa: PLC0415
-
     torch.manual_seed(970)
     device = torch.device("cuda", 0)
     batch, seq, head_dim, hq, hkv = 1, 256, 128, 4, 2
@@ -792,21 +756,13 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_with_coarse_residual() -> None:
     wo = ConvRotInt8Tensor.from_hp(wo_hp, group_size=64)
     qn = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
     kn = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
-    cos, sin = _make_rope(seq, head_dim, device=device, dtype=x.dtype)
+    cos, sin = make_rope(seq, head_dim, device=device, dtype=x.dtype)
     coarse_gate = torch.randn((batch, seq, hq, head_dim), device=device, dtype=torch.bfloat16) * 0.3
     ids, counts = _make_variable_routes(1, hkv, 4, 4, capacity=2, device=device, seed=971)
     sp = SparsePiperAttention(0.0)
 
-    launched: list[str] = []
-
-    def _record_launch(metadata: Any) -> None:
-        info = metadata.get()
-        if isinstance(info, dict) and "name" in info:
-            launched.append(str(info["name"]))
-
     with torch.inference_mode():
-        triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-        try:
+        with capture_triton_launches() as launched:
             fast_out = projected_attention(
                 x,
                 wq,
@@ -828,8 +784,6 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_with_coarse_residual() -> None:
                 chunk_rows=128,
             )
             torch.cuda.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
         assert any("sparse_piper_attention_" in name for name in launched), launched
         assert not any(
@@ -903,7 +857,7 @@ def test_gpu_fused_convrot_int8_scalar_keep_ratio_head_slices_global_rounding() 
     )
     qn = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
     kn = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
-    cos, sin = _make_rope(seq, head_dim, device=device, dtype=x.dtype)
+    cos, sin = make_rope(seq, head_dim, device=device, dtype=x.dtype)
 
     # 4 heads, keep_ratio=0.5, sparse_key_blocks=3 -> global (2, 2, 1, 1), not (2, 1, 2, 1).
     sp_scalar = SparsePiperAttention(0.5)

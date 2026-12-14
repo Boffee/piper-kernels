@@ -2,7 +2,6 @@
 
 import pytest
 import torch
-import triton
 from _accelerators import (
     convrot_int8_w8a8_available,
     ensure_convrot_int8_linear_ops,
@@ -13,6 +12,7 @@ from _accelerators import (
 )
 from _compile_capture import AotTargetCapture
 from _oracles import apply_activation
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -159,9 +159,7 @@ def _operands(
         ),
     ],
 )
-def test_eager_validated_linear_uses_shared_op(
-    monkeypatch, activation_fn, device, width, group_size, dtype
-):
+def test_eager_validated_linear_uses_shared_op(activation_fn, device, width, group_size, dtype):
     value, weight, bias = _operands(
         rows=8,
         width=width,
@@ -173,14 +171,8 @@ def test_eager_validated_linear_uses_shared_op(
     if activation_fn == "swiglu":
         value = torch.cat((value, value / 2), dim=-1)
 
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
-
-    (actual,) = linear_projections(value, [(weight, bias)], activation=activation_fn)
+    with capture_triton_launches() as launched:
+        (actual,) = linear_projections(value, [(weight, bias)], activation=activation_fn)
     expected = reference.linear(
         value, weight.qdata, weight.scale, group_size, bias, activation_fn=activation_fn
     )

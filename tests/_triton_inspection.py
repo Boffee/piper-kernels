@@ -1,8 +1,50 @@
-"""Minimal Triton compiled-artifact lookup for GPU tests."""
+"""Minimal Triton compiled-artifact lookup and launch-capture helpers for tests."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from typing import Any
+
+
+@contextmanager
+def capture_triton_launch_metadata() -> Iterator[list[dict[str, Any]]]:
+    """Record every Triton kernel launch's metadata dict via ``launch_enter_hook``."""
+    import triton  # noqa: PLC0415 - keep importable without eager Triton import
+
+    records: list[dict[str, Any]] = []
+
+    def _on_launch(metadata: Any) -> None:
+        get_fn = getattr(metadata, "get", None)
+        data = get_fn() if callable(get_fn) else metadata
+        if isinstance(data, Mapping):
+            records.append(dict(data))
+
+    triton.knobs.runtime.launch_enter_hook.add(_on_launch)
+    try:
+        yield records
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(_on_launch)
+
+
+@contextmanager
+def capture_triton_launches() -> Iterator[list[str]]:
+    """Record every launched Triton kernel's name via ``launch_enter_hook``."""
+    import triton  # noqa: PLC0415 - keep importable without eager Triton import
+
+    names: list[str] = []
+
+    def _on_launch(metadata: Any) -> None:
+        get_fn = getattr(metadata, "get", None)
+        data = get_fn() if callable(get_fn) else metadata
+        if isinstance(data, Mapping) and "name" in data:
+            names.append(str(data["name"]))
+
+    triton.knobs.runtime.launch_enter_hook.add(_on_launch)
+    try:
+        yield names
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(_on_launch)
 
 
 def compiled_artifact(

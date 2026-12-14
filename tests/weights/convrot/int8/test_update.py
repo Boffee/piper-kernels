@@ -3,6 +3,7 @@
 import pytest
 import torch
 from _oracles import rotate_groups
+from _triton_inspection import capture_triton_launches
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -324,17 +325,8 @@ def test_updates_reject_cpu_without_mutation(operation: str, alpha: float) -> No
 @pytest.mark.parametrize("operation", ["add", "addmm"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("seed", [None, 123])
-def test_updates_preserve_storage_and_replay(monkeypatch, device, operation, fallback, dtype, seed):
+def test_updates_preserve_storage_and_replay(device, operation, fallback, dtype, seed):
     width = 16640 if fallback else 256
-    launched: list[str] = []
-    if device == "cuda":
-        import triton  # noqa: PLC0415
-
-        monkeypatch.setattr(
-            triton.knobs.runtime,
-            "launch_enter_hook",
-            lambda metadata: launched.append(metadata.get()["name"]),
-        )
     torch.manual_seed(671)
     value = torch.randn(17, width, device=device, dtype=dtype)
     weight = ConvRotInt8Tensor.from_hp(value, group_size=64)
@@ -344,15 +336,15 @@ def test_updates_preserve_storage_and_replay(monkeypatch, device, operation, fal
     update = torch.randn(17, width * 2, device=device, dtype=dtype)[:, ::2]
     left = torch.randn(17, 3, device=device, dtype=dtype)
     right = torch.randn(3, width * 2, device=device, dtype=dtype)[:, ::2]
-    launched.clear()
-    if operation == "add":
-        weight.add_(update, beta=0.5, alpha=0.25, rounding_seed=seed)
-        replay.add_(update, beta=0.5, alpha=0.25, rounding_seed=seed)
-        expected = 0.5 * before + 0.25 * update.float()
-    else:
-        weight.addmm_(left, right, beta=0.5, alpha=0.25, rounding_seed=seed)
-        replay.addmm_(left, right, beta=0.5, alpha=0.25, rounding_seed=seed)
-        expected = 0.5 * before + 0.25 * (left.float() @ right.float())
+    with capture_triton_launches() as launched:
+        if operation == "add":
+            weight.add_(update, beta=0.5, alpha=0.25, rounding_seed=seed)
+            replay.add_(update, beta=0.5, alpha=0.25, rounding_seed=seed)
+            expected = 0.5 * before + 0.25 * update.float()
+        else:
+            weight.addmm_(left, right, beta=0.5, alpha=0.25, rounding_seed=seed)
+            replay.addmm_(left, right, beta=0.5, alpha=0.25, rounding_seed=seed)
+            expected = 0.5 * before + 0.25 * (left.float() @ right.float())
     update_kernels = [name for name in launched if name != "convrot_rotate_groups_kernel"]
     actual = weight.dequantize(torch.float32)
     relative_rms = (actual - expected).square().mean().sqrt() / expected.square().mean().sqrt()

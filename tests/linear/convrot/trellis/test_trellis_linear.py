@@ -6,11 +6,10 @@ import io
 import math
 import mmap
 import re
-import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 import pytest
 import torch
@@ -19,17 +18,29 @@ from _accelerators import (
     convrot_int8_w8a8_available,
     exact_sm120_available,
     rdna4_available,
-    rocm_fences_only_lds,
     sm80_plus_available,
 )
 from _compile_capture import TargetCapturePass
-from _nvidia_resources import capture_cuda_spill_stores
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    assert_amdgcn_clean,
+    assert_lds_only_fences,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
+from _oracles import profile_allocations
+from _trellis_fixtures import (
+    decode_trellis_to_int8,
+    make_trellis_2d,
+    make_trellis_2d_components,
+)
+from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn import functional as F  # noqa: N812
-from torch.profiler import ProfilerActivity, profile
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -42,11 +53,8 @@ from piper_kernels.ops._linear.convrot.trellis._compile import compile_trellis_k
 from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nvidia_tuning
 from piper_kernels.ops._linear.convrot.trellis.contracts import LinearPlanInputs
-from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
-from piper_kernels.weights.trellis import (
-    TrellisHessian,
-    TrellisLayout,
-)
+from piper_kernels.weights import ConvRotTrellisTensor
+from piper_kernels.weights.trellis import TrellisHessian
 
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 _nvidia = pytest.mark.skipif(
@@ -56,50 +64,25 @@ _nvidia = pytest.mark.skipif(
 _multi_gpu = pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 GPUs")
 
 
-def _decode_trellis_to_int8(
-    bitstreams: torch.Tensor,
-    block_scales: torch.Tensor,
-    scale: torch.Tensor,
-    row_offsets: torch.Tensor,
-    *,
-    block_size: int,
-    group_size: int,
-    logical_dtype: torch.dtype = torch.bfloat16,
-) -> ConvRotInt8Tensor:
-    trellis = ConvRotTrellisTensor.from_quantized(
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=logical_dtype,
-    )
-    target = trellis.empty_active(ConvRotInt8Tensor, device=trellis.device)
-    assert isinstance(target, ConvRotInt8Tensor)
-    trellis.transcode_into(target)
-    return target
-
-
-def _hip_target_param(arch: str, warp_size: int) -> object:
+def _hip_target_param(arch: str) -> object:
     return pytest.param(
-        GPUTarget("hip", arch, warp_size),
-        marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+        hip_target(arch),
+        marks=REQUIRES_LINUX_HIP,
         id=f"hip-{arch}",
     )
 
 
 _PRIMARY_ISA_TARGETS = [
-    pytest.param(GPUTarget("cuda", 80, 32), id="cuda-80"),
-    pytest.param(GPUTarget("cuda", 120, 32), id="cuda-120"),
-    _hip_target_param("gfx1201", 32),
+    pytest.param(cuda_target(80), id="cuda-80"),
+    pytest.param(cuda_target(120), id="cuda-120"),
+    _hip_target_param("gfx1201"),
 ]
 
 _SECONDARY_ISA_TARGETS = [
-    pytest.param(GPUTarget("cuda", 86, 32), id="cuda-86"),
-    pytest.param(GPUTarget("cuda", 89, 32), id="cuda-89"),
-    pytest.param(GPUTarget("cuda", 121, 32), id="cuda-121"),
-    _hip_target_param("gfx1200", 32),
+    pytest.param(cuda_target(86), id="cuda-86"),
+    pytest.param(cuda_target(89), id="cuda-89"),
+    pytest.param(cuda_target(121), id="cuda-121"),
+    _hip_target_param("gfx1200"),
 ]
 
 
@@ -112,24 +95,9 @@ def _tolerance(dtype: torch.dtype) -> tuple[float, float]:
 
 
 def _record_triton_launches(fn: Callable[[], torch.Tensor]) -> tuple[torch.Tensor, list[str]]:
-    launched: list[str] = []
-
-    def _record_launch(metadata: object) -> None:
-        get_fn = getattr(metadata, "get", None)
-        data = get_fn() if callable(get_fn) else None
-        if isinstance(data, dict) and "name" in data:
-            launched.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-    try:
+    with capture_triton_launches() as launched:
         output = fn()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
     return output, launched
-
-
-def _random_block_scales(shape: tuple[int, ...], generator: torch.Generator) -> torch.Tensor:
-    return torch.randint(1, 64, shape, dtype=torch.uint8, generator=generator)
 
 
 def _row_offsets_from_widths(row_widths: list[int]) -> torch.Tensor:
@@ -149,27 +117,15 @@ def _make_trellis_inputs(
     row_widths: list[int] | None = None,
     seed: int = 101,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    assert in_features % block_size == 0
-    blocks_per_row = in_features // block_size
-    generator = torch.Generator().manual_seed(seed)
-    block_scales = _random_block_scales((out_features, blocks_per_row), generator)
-    scale = (torch.rand(out_features, 1, generator=generator) * 0.002 + 0.0003) / max(
-        1.0, (in_features / 256.0) ** 0.5
+    return make_trellis_2d_components(
+        out_features,
+        in_features,
+        block_size=block_size,
+        code_bits=code_bits,
+        bytes_per_block=bytes_per_block,
+        row_widths=row_widths,
+        seed=seed,
     )
-    if row_widths is not None:
-        assert len(row_widths) == out_features
-        for width in row_widths:
-            TrellisLayout.from_storage(block_size, width)
-        offsets = _row_offsets_from_widths(row_widths)
-        total_bytes = blocks_per_row * sum(row_widths)
-    else:
-        if bytes_per_block is None:
-            bytes_per_block = TrellisLayout.from_code_bits(block_size, code_bits).bytes_per_block
-        TrellisLayout.from_storage(block_size, bytes_per_block)
-        offsets = torch.arange(out_features + 1, dtype=torch.int32) * bytes_per_block
-        total_bytes = out_features * blocks_per_row * bytes_per_block
-    bitstreams = torch.randint(0, 256, (total_bytes,), dtype=torch.uint8, generator=generator)
-    return bitstreams, block_scales, scale, offsets
 
 
 def _make_weight(
@@ -185,23 +141,17 @@ def _make_weight(
     row_widths: list[int] | None = None,
     seed: int = 101,
 ) -> ConvRotTrellisTensor:
-    bitstreams, block_scales, scale, offsets = _make_trellis_inputs(
+    return make_trellis_2d(
         out_features,
         in_features,
         block_size=block_size,
+        group_size=group_size,
+        dtype=dtype,
+        device=device,
         code_bits=code_bits,
         bytes_per_block=bytes_per_block,
         row_widths=row_widths,
         seed=seed,
-    )
-    return ConvRotTrellisTensor.from_quantized(
-        bitstreams.to(device),
-        block_scales.to(device),
-        scale.to(device),
-        offsets.to(device),
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=dtype,
     )
 
 
@@ -783,7 +733,7 @@ def _assert_gemv_contract(
 
 def test_rdna4_trellis_policy_contract() -> None:
     for arch in ("gfx1200", "gfx1201"):
-        target = GPUTarget("hip", arch, 32)
+        target = hip_target(arch)
         for block_size in (64, 128, 256):
             for out_features in (128, 1024, 2048, 4096, 14336):
                 for in_features in (512, 1024, 2048, 4096):
@@ -804,7 +754,7 @@ def test_rdna4_trellis_policy_contract() -> None:
                             f"keys={sorted(kernels)}"
                         )
 
-    gfx1201 = GPUTarget("hip", "gfx1201", 32)
+    gfx1201 = hip_target()
     # Deep-K bs=256 shapes stay on GEMV through M = 8 (including N >= K) and switch at M = 9.
     for out_f, in_f in ((4096, 4096), (14336, 4096), (5120, 2048), (151936, 2048)):
         k8 = _capture_compile_asts(
@@ -1573,7 +1523,6 @@ def _compile_and_assert_zero_spills(
     num_sms: int = 64,
     num_projs: int = 1,
 ) -> dict[str, triton.compiler.CompiledKernel]:
-    spills_by_hash, compile_fn = capture_cuda_spill_stores()
     kernels = compile_trellis_kernels(
         target,
         rows=rows,
@@ -1584,29 +1533,14 @@ def _compile_and_assert_zero_spills(
         bias_dtype=bias_dtype,
         num_sms=num_sms,
         num_projs=num_projs,
-        compile_fn=compile_fn,
+        compile_fn=compile_and_assert_zero_spills,
     )
     assert kernels
-    for name, compiled in kernels.items():
-        asm = compiled.asm
-        if target.backend == "hip":
-            hsaco = asm["hsaco"]
-            amdgcn = asm["amdgcn"]
-            assert hsaco
-            match = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-            assert match is not None, f"missing .vgpr_spill_count in {target.arch} {name}"
-            assert int(match.group(1)) == 0, f"{target.arch} {name} spilled {match.group(1)} VGPRs"
-            priv = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-            assert priv is not None, f"missing .private_segment_fixed_size in {target.arch} {name}"
-            assert int(priv.group(1)) == 0, f"{target.arch} {name} used private memory"
-            if name == "decode":
-                is_rdna4 = target.arch in ("gfx1200", "gfx1201")
-                assert ("v_dot4_i32_i8" in amdgcn) == is_rdna4
-                assert "v_mul_u32_u24" in amdgcn
-        else:
-            assert asm["ptx"]
-            spills = spills_by_hash[compiled.hash]
-            assert spills == 0, f"sm{target.arch} {name} spilled {spills} bytes"
+    if target.backend == "hip" and "decode" in kernels:
+        amdgcn = kernels["decode"].asm["amdgcn"]
+        is_rdna4 = target.arch in ("gfx1200", "gfx1201")
+        assert ("v_dot4_i32_i8" in amdgcn) == is_rdna4
+        assert "v_mul_u32_u24" in amdgcn
     return kernels
 
 
@@ -1665,7 +1599,7 @@ def test_trellis_w8a8_compiles_without_spills_secondary_targets(target: GPUTarge
 
 def test_trellis_sm89_gemm_compiles_without_spills() -> None:
     kernels = _compile_and_assert_zero_spills(
-        GPUTarget("cuda", 89, 32),
+        cuda_target(89),
         rows=17,
         out_features=64,
         input_features=256,
@@ -1763,7 +1697,7 @@ def test_trellis_sm120_regimes_compile_without_spills(
     expected_key: str,
 ) -> None:
     kernels = _compile_and_assert_zero_spills(
-        GPUTarget("cuda", 120, 32),
+        cuda_target(120),
         rows=rows,
         out_features=out_features,
         input_features=input_features,
@@ -1778,7 +1712,7 @@ def test_trellis_sm120_regimes_compile_without_spills(
     assert "dp4a.s32.u32" not in ptx
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize(
     (
         "rows",
@@ -1818,7 +1752,7 @@ def test_trellis_rdna4_regimes_compile_without_spills(
     expected_key: str,
 ) -> None:
     kernels = _compile_and_assert_zero_spills(
-        GPUTarget("hip", "gfx1201", 32),
+        hip_target(),
         rows=rows,
         out_features=out_features,
         input_features=input_features,
@@ -1837,7 +1771,7 @@ def test_trellis_rdna4_regimes_compile_without_spills(
     assert int(lds.group(1)) == 0
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize(
     ("rows", "block_size", "input_dtype", "bias_dtype"),
@@ -1888,7 +1822,7 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
     bias_dtype: torch.dtype | None,
 ) -> None:
     kernels = _compile_and_assert_zero_spills(
-        GPUTarget("hip", arch, 32),
+        hip_target(arch),
         rows=rows,
         out_features=128,
         input_features=block_size * 4,
@@ -1898,10 +1832,9 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
         num_sms=32,
     )
     assert "gemm" in kernels
-    amdgcn = kernels["gemm"].asm["amdgcn"]
-    sgpr_spill = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
-    assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} gemm"
-    assert int(sgpr_spill.group(1)) == 0, f"{arch} gemm spilled {sgpr_spill.group(1)} SGPRs"
+    amdgcn = assert_amdgcn_clean(
+        kernels["gemm"], max_sgpr_spills=0, check_lds_only_fences=True, context=f"{arch} gemm"
+    )
     assert "v_wmma_i32_16x16x16_iu8" in amdgcn
     assert "v_mul_u32_u24" in amdgcn
     assert "v_dot4_i32_i8" in amdgcn
@@ -1909,11 +1842,9 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
     assert "v_perm_b32" in amdgcn
     assert "v_alignbit_b32" in amdgcn
     assert "v_rndne_f32" not in amdgcn
-    if rocm_fences_only_lds():
-        assert "global_inv" not in amdgcn
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize(
     (
@@ -1961,7 +1892,7 @@ def test_trellis_rdna4_gluon_w8a8_splitk_and_highcta_compile_without_spills(
     expect_gluon_splitk: bool,
 ) -> None:
     kernels = _compile_and_assert_zero_spills(
-        GPUTarget("hip", arch, 32),
+        hip_target(arch),
         rows=rows,
         out_features=out_features,
         input_features=input_features,
@@ -1975,10 +1906,12 @@ def test_trellis_rdna4_gluon_w8a8_splitk_and_highcta_compile_without_spills(
     for key in ("gemm", "gemm_reduce"):
         if key not in kernels:
             continue
-        amdgcn = kernels[key].asm["amdgcn"]
-        sgpr_spill = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
-        assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} {key}"
-        assert int(sgpr_spill.group(1)) == 0, f"{arch} {key} spilled {sgpr_spill.group(1)} SGPRs"
+        assert_amdgcn_clean(
+            kernels[key],
+            max_sgpr_spills=0,
+            check_lds_only_fences=key == "gemm",
+            context=f"{arch} {key}",
+        )
     gluon_asm = kernels["gemm"].asm["amdgcn"]
     for instr in (
         "v_wmma_i32_16x16x16_iu8",
@@ -1989,39 +1922,19 @@ def test_trellis_rdna4_gluon_w8a8_splitk_and_highcta_compile_without_spills(
         assert instr in gluon_asm
     assert "v_dot4_u32_u8" not in gluon_asm
     assert "v_rndne_f32" not in gluon_asm
-    if rocm_fences_only_lds():
-        assert "global_inv" not in gluon_asm
 
 
 @pytest.mark.parametrize(
     ("target", "rows", "block_size"),
     [
-        pytest.param(
-            GPUTarget("hip", "gfx1201", 32),
-            4,
-            256,
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-            id="rdna4-m4",
-        ),
-        pytest.param(
-            GPUTarget("hip", "gfx1201", 32),
-            513,
-            256,
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-            id="rdna4-m513",
-        ),
-        pytest.param(
-            GPUTarget("hip", "gfx1201", 32),
-            16,
-            32,
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
-            id="rdna4-bs32",
-        ),
-        pytest.param(GPUTarget("cuda", 120, 32), 8, 256, id="sm120-m8"),
-        pytest.param(GPUTarget("cuda", 120, 32), 257, 256, id="sm120-m257"),
-        pytest.param(GPUTarget("cuda", 120, 32), 16, 32, id="sm120-bs32"),
-        pytest.param(GPUTarget("cuda", 120, 32), 257, 64, id="sm120-m257-bs64"),
-        pytest.param(GPUTarget("cuda", 120, 32), 257, 128, id="sm120-m257-bs128"),
+        pytest.param(hip_target(), 4, 256, marks=REQUIRES_LINUX_HIP, id="rdna4-m4"),
+        pytest.param(hip_target(), 513, 256, marks=REQUIRES_LINUX_HIP, id="rdna4-m513"),
+        pytest.param(hip_target(), 16, 32, marks=REQUIRES_LINUX_HIP, id="rdna4-bs32"),
+        pytest.param(cuda_target(120), 8, 256, id="sm120-m8"),
+        pytest.param(cuda_target(120), 257, 256, id="sm120-m257"),
+        pytest.param(cuda_target(120), 16, 32, id="sm120-bs32"),
+        pytest.param(cuda_target(120), 257, 64, id="sm120-m257-bs64"),
+        pytest.param(cuda_target(120), 257, 128, id="sm120-m257-bs128"),
     ],
 )
 def test_trellis_gluon_w8a8_excludes_ineligible_configs(
@@ -2131,7 +2044,7 @@ def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
         expect_gluon_splitk,
     ) = spec
     kernels = _compile_and_assert_zero_spills(
-        GPUTarget("cuda", arch, 32),
+        cuda_target(arch),
         rows=rows,
         out_features=out_features,
         input_features=input_features,
@@ -2315,7 +2228,7 @@ def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
         assert planned.warps_k >= 8
 
     kernels = _compile_and_assert_zero_spills(
-        GPUTarget("cuda", arch, 32),
+        cuda_target(arch),
         rows=rows,
         out_features=out_features,
         input_features=input_features,
@@ -2347,7 +2260,7 @@ def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
         assert "ld.global.cs.u32" not in ptx
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize(
     (
@@ -2393,7 +2306,7 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
     expect_splitk: bool,
 ) -> None:
     kernels = _compile_and_assert_zero_spills(
-        GPUTarget("hip", arch, 32),
+        hip_target(arch),
         rows=rows,
         out_features=out_features,
         input_features=input_features,
@@ -2404,10 +2317,7 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
     )
     assert "gemv" in kernels
     assert ("gemv_reduce" in kernels) == expect_splitk
-    amdgcn = kernels["gemv"].asm["amdgcn"]
-    sgpr_spill = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
-    assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} gemv"
-    assert int(sgpr_spill.group(1)) == 0, f"{arch} gemv spilled {sgpr_spill.group(1)} SGPRs"
+    amdgcn = assert_amdgcn_clean(kernels["gemv"], max_sgpr_spills=0, context=f"{arch} gemv")
     lds = re.search(r"\.group_segment_fixed_size:\s*(\d+)", amdgcn)
     assert lds is not None
     assert int(lds.group(1)) == 0
@@ -2423,15 +2333,15 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
     ("target", "rows", "input_dtype", "block_size"),
     [
         pytest.param(
-            GPUTarget("hip", "gfx1201", 32),
+            hip_target(),
             9,
             torch.bfloat16,
             256,
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only"),
+            marks=REQUIRES_LINUX_HIP,
             id="rdna4-m9",
         ),
-        pytest.param(GPUTarget("cuda", 120, 32), 2, torch.bfloat16, 32, id="sm120-bs32"),
-        pytest.param(GPUTarget("cuda", 120, 32), 9, torch.bfloat16, 256, id="sm120-m9"),
+        pytest.param(cuda_target(120), 2, torch.bfloat16, 32, id="sm120-bs32"),
+        pytest.param(cuda_target(120), 9, torch.bfloat16, 256, id="sm120-m9"),
     ],
 )
 def test_trellis_gemv_excludes_ineligible_configs(
@@ -2492,7 +2402,7 @@ def test_gpu_dequantize_matches_cpu_reference(variable_rows: bool, block_size: i
         rtol=1e-5,
         atol=1e-5,
     )
-    w_int8 = _decode_trellis_to_int8(
+    w_int8 = decode_trellis_to_int8(
         gpu_bs, gpu_sc, gpu_scale, gpu_offsets, block_size=block_size, group_size=16
     )
     torch.testing.assert_close(
@@ -2514,7 +2424,7 @@ def _assert_gpu_small_batch_matches(
     actual = F.linear(x, weight, bias)
     assert torch.isfinite(actual).all()
     if convrot_int8_w8a8_available(x.device):
-        w_int8 = _decode_trellis_to_int8(
+        w_int8 = decode_trellis_to_int8(
             weight.bitstreams,
             weight.block_scales,
             weight.scale,
@@ -2738,7 +2648,7 @@ def test_gpu_rdna4_int8_gemv_edge_cases_match_reference(
         logical_dtype=dtype,
     )
     w_int8 = (
-        _decode_trellis_to_int8(
+        decode_trellis_to_int8(
             weight.bitstreams,
             weight.block_scales,
             weight.scale,
@@ -3009,7 +2919,7 @@ def test_gpu_xmul4_false_tail_and_splitk_odd_n() -> None:
     x_sk = torch.randn(8, 65536, dtype=torch.bfloat16, device="cuda") * 0.05
     bias_sk = torch.randn(65, dtype=torch.bfloat16, device="cuda")
     if convrot_int8_w8a8_available(x_sk.device):
-        w_sk_int8 = _decode_trellis_to_int8(
+        w_sk_int8 = decode_trellis_to_int8(
             w_sk.bitstreams,
             w_sk.block_scales,
             w_sk.scale,
@@ -3051,7 +2961,7 @@ def test_gpu_large_batch_w8a8_prefill_matches_int8(
         group_size=group_size,
         logical_dtype=dtype,
     )
-    w_int8 = _decode_trellis_to_int8(
+    w_int8 = decode_trellis_to_int8(
         gpu_bs,
         gpu_sc,
         gpu_scale,
@@ -3122,7 +3032,7 @@ def test_gpu_large_batch_w8a8_multi_chunk_matches_int8(
         block_size=block_size,
         group_size=group_size,
     )
-    w_int8 = _decode_trellis_to_int8(
+    w_int8 = decode_trellis_to_int8(
         gpu_bs,
         gpu_sc,
         gpu_scale,
@@ -3243,7 +3153,7 @@ def test_gpu_rdna4_gluon_w8a8_edge_cases_match_int8(
         group_size=group_size,
         logical_dtype=dtype,
     )
-    w_int8 = _decode_trellis_to_int8(
+    w_int8 = decode_trellis_to_int8(
         gpu_bs,
         gpu_sc,
         gpu_scale,
@@ -3335,7 +3245,7 @@ def test_gpu_rdna4_gluon_w8a8_4b_aligned_and_single_block_match_int8(
         group_size=group_size,
         logical_dtype=torch.bfloat16,
     )
-    w_int8 = _decode_trellis_to_int8(
+    w_int8 = decode_trellis_to_int8(
         gpu_bs,
         gpu_sc,
         gpu_scale,
@@ -3454,7 +3364,7 @@ def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
         group_size=group_size,
         logical_dtype=dtype,
     )
-    w_int8 = _decode_trellis_to_int8(
+    w_int8 = decode_trellis_to_int8(
         gpu_bs,
         gpu_sc,
         gpu_scale,
@@ -3565,7 +3475,7 @@ def test_gpu_sm120_gluon_w8a8_ineligible_fallbacks(
     x_fb = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.05
     out_fb, launched_fb = _record_triton_launches(lambda: F.linear(x_fb, w_fb))
     assert "trellis_w8a8_gemm_nvidia_kernel" not in launched_fb
-    w_fb_i8 = _decode_trellis_to_int8(
+    w_fb_i8 = decode_trellis_to_int8(
         w_fb.bitstreams,
         w_fb.block_scales,
         w_fb.scale,
@@ -3583,7 +3493,7 @@ def test_gpu_sm120_gluon_w8a8_compile_and_cuda_graph() -> None:
     w_dyn = _make_weight(
         2048, 8448, block_size=256, group_size=256, bytes_per_block=144, device="cuda", seed=940
     )
-    w_dyn_i8 = _decode_trellis_to_int8(
+    w_dyn_i8 = decode_trellis_to_int8(
         w_dyn.bitstreams,
         w_dyn.block_scales,
         w_dyn.scale,
@@ -3628,7 +3538,7 @@ def test_gpu_sm120_gluon_w8a8_compile_and_cuda_graph() -> None:
         w_g_i8 = (
             w_dyn_i8
             if not var_rows
-            else _decode_trellis_to_int8(
+            else decode_trellis_to_int8(
                 w_g.bitstreams,
                 w_g.block_scales,
                 w_g.scale,
@@ -3792,7 +3702,7 @@ def test_gpu_sm120_w8a8_gemv_launches_and_matches_int8(
         group_size=group_size,
         logical_dtype=dtype,
     )
-    w_int8 = _decode_trellis_to_int8(
+    w_int8 = decode_trellis_to_int8(
         gpu_bs,
         gpu_sc,
         gpu_scale,
@@ -3871,7 +3781,7 @@ def test_gpu_sm120_w8a8_gemv_ineligible_fallbacks() -> None:
             row_widths=_variable_row_widths(64, bs) if use_var else None,
             seed=1001 + rows + bs,
         )
-        w_int8 = _decode_trellis_to_int8(
+        w_int8 = decode_trellis_to_int8(
             w.bitstreams,
             w.block_scales,
             w.scale,
@@ -3890,7 +3800,7 @@ def test_gpu_sm120_w8a8_gemv_ineligible_fallbacks() -> None:
     w_m9 = _make_weight(
         64, 512, block_size=256, group_size=256, bytes_per_block=144, device="cuda", seed=1011
     )
-    w_m9_i8 = _decode_trellis_to_int8(
+    w_m9_i8 = decode_trellis_to_int8(
         w_m9.bitstreams,
         w_m9.block_scales,
         w_m9.scale,
@@ -3912,7 +3822,7 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
     w_dyn = _make_weight(
         512, 512, block_size=256, group_size=256, bytes_per_block=144, device="cuda", seed=1020
     )
-    w_dyn_i8 = _decode_trellis_to_int8(
+    w_dyn_i8 = decode_trellis_to_int8(
         w_dyn.bitstreams,
         w_dyn.block_scales,
         w_dyn.scale,
@@ -3961,7 +3871,7 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
             device="cuda",
             seed=1030 + out_f + int(var_rows),
         )
-        w_g_i8 = _decode_trellis_to_int8(
+        w_g_i8 = decode_trellis_to_int8(
             w_g.bitstreams,
             w_g.block_scales,
             w_g.scale,
@@ -4106,7 +4016,7 @@ def test_gpu_rdna4_gluon_w8a8_splitk_matches_int8(
         group_size=256,
         logical_dtype=dtype,
     )
-    w_int8 = _decode_trellis_to_int8(
+    w_int8 = decode_trellis_to_int8(
         gpu_bs,
         gpu_sc,
         gpu_scale,
@@ -4124,27 +4034,10 @@ def test_gpu_rdna4_gluon_w8a8_splitk_matches_int8(
     if dtype != torch.float32:
         biases.append(torch.randn(out_features, dtype=torch.float32, device="cuda"))
 
-    def _run_and_record(bias_tensor: torch.Tensor | None) -> tuple[torch.Tensor, list[str]]:
-        launched: list[str] = []
-
-        class _LaunchMetadata(Protocol):
-            def get(self) -> object: ...
-
-        def _record_launch(metadata: _LaunchMetadata) -> None:
-            data = metadata.get()
-            if isinstance(data, dict) and "name" in data:
-                launched.append(str(data["name"]))
-
-        triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-        try:
-            out = F.linear(x, w_trellis, bias_tensor)
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
-        return out, launched
-
     for active_bias in biases:
         F.linear(x, w_trellis, active_bias)
-        actual, launched = _run_and_record(active_bias)
+        with capture_triton_launches() as launched:
+            actual = F.linear(x, w_trellis, active_bias)
         expected = F.linear(x, w_int8, active_bias)
         assert torch.equal(actual, expected)
         if rdna4_available():
@@ -4379,7 +4272,7 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
             device="cuda:1",
             seed=991,
         )
-        uniform_int8 = _decode_trellis_to_int8(
+        uniform_int8 = decode_trellis_to_int8(
             uniform_weight.bitstreams,
             uniform_weight.block_scales,
             uniform_weight.scale,
@@ -4415,7 +4308,7 @@ def test_rdna4_wide_k_trellis_linear_uses_split_k_preparation(rows: int) -> None
             device="cuda",
             seed=1410 + in_features,
         )
-        decoded_int8 = _decode_trellis_to_int8(
+        decoded_int8 = decode_trellis_to_int8(
             weight.bitstreams,
             weight.block_scales,
             weight.scale,
@@ -4484,7 +4377,7 @@ def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
         row_widths=_variable_row_widths(out_features, 256),
         seed=1420 + out_features + rows,
     )
-    decoded_int8 = _decode_trellis_to_int8(
+    decoded_int8 = decode_trellis_to_int8(
         weight.bitstreams,
         weight.block_scales,
         weight.scale,
@@ -4533,6 +4426,7 @@ def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
     assert torch.equal(actual, F.linear(x, decoded_int8, bias))
 
 
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize(
     ("rows", "out_features", "in_features", "dtype", "bias_dtype"),
@@ -4561,7 +4455,7 @@ def test_rdna4_fused_rotquant_gemv_offline_compile_zero_spills(
     dtype: torch.dtype,
     bias_dtype: torch.dtype | None,
 ) -> None:
-    target = GPUTarget("hip", arch, 32)
+    target = hip_target(arch)
     kernels = _compile_and_assert_zero_spills(
         target,
         rows=rows,
@@ -4579,7 +4473,7 @@ def test_rdna4_fused_rotquant_gemv_offline_compile_zero_spills(
 
 
 def test_rdna4_fused_rotquant_gemv_policy_exclusions() -> None:
-    target = GPUTarget("hip", "gfx1201", 32)
+    target = hip_target()
     # Huge N (lm_head), M > 4, non-256 block_size, and unsupported K fall back to prepared GEMV.
     for rows, out_f, in_f, bs in (
         (1, 248320, 2048, 256),
@@ -4645,7 +4539,7 @@ def test_gpu_rdna4_fused_rotquant_gemv_bit_exact_parity(
         row_widths=_variable_row_widths(out_features, 256),
         seed=1500 + out_features + in_features + rows,
     )
-    decoded_int8 = _decode_trellis_to_int8(
+    decoded_int8 = decode_trellis_to_int8(
         weight.bitstreams,
         weight.block_scales,
         weight.scale,
@@ -4690,7 +4584,7 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
         row_widths=row_widths,
         seed=1540,
     )
-    decoded_int8 = _decode_trellis_to_int8(
+    decoded_int8 = decode_trellis_to_int8(
         weight.bitstreams,
         weight.block_scales,
         weight.scale,
@@ -4770,6 +4664,7 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
             assert torch.equal(static_out, F.linear(static_x, decoded_int8, bias))
 
 
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize(
     ("rows", "out_features", "in_features", "dtype", "bias_dtype", "num_projs", "expected_key"),
@@ -4822,7 +4717,7 @@ def test_rdna4_multiwarp_prepared_gemv_offline_compile_zero_spills_and_fences(
     num_projs: int,
     expected_key: str,
 ) -> None:
-    target = GPUTarget("hip", arch, 32)
+    target = hip_target(arch)
     kernels = _compile_and_assert_zero_spills(
         target,
         rows=rows,
@@ -4837,12 +4732,11 @@ def test_rdna4_multiwarp_prepared_gemv_offline_compile_zero_spills_and_fences(
     assert expected_key in kernels
     amdgcn = kernels[expected_key].asm["amdgcn"]
     assert "v_dot4_i32_i8" in amdgcn
-    if rocm_fences_only_lds():
-        assert "global_inv" not in amdgcn
+    assert_lds_only_fences(amdgcn, context=f"{arch} {expected_key}")
 
 
 def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
-    target = GPUTarget("hip", "gfx1201", 32)
+    target = hip_target()
     for rows, out_f, in_f, bs, num_projs in (
         (1, 248320, 2048, 256, 1),
         (5, 2048, 4096, 256, 1),
@@ -4875,7 +4769,7 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         ("gfx1201", 32, 2048, 2048, "trellis_int8_dot4_lds_gemv_amd_kernel"),
     ):
         ks = _capture_compile_asts(
-            GPUTarget("hip", arch, 32),
+            hip_target(arch),
             rows=1,
             out_features=out_f,
             input_features=in_f,
@@ -4890,7 +4784,7 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         (28, "trellis_int8_dot4_lds_gemv_amd_kernel"),
     ):
         ks = _capture_compile_asts(
-            GPUTarget("hip", "gfx1201", 32),
+            hip_target(),
             rows=1,
             out_features=512,
             input_features=2048,
@@ -4960,7 +4854,7 @@ def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
         row_widths=_variable_row_widths(out_features, 256),
         seed=1600 + out_features + in_features + rows,
     )
-    decoded_int8 = _decode_trellis_to_int8(
+    decoded_int8 = decode_trellis_to_int8(
         weight.bitstreams,
         weight.block_scales,
         weight.scale,
@@ -5024,7 +4918,7 @@ def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
             row_widths=_variable_row_widths(out_features, 256),
             seed=1650 + out_features,
         )
-        decoded_int8 = _decode_trellis_to_int8(
+        decoded_int8 = decode_trellis_to_int8(
             weight.bitstreams,
             weight.block_scales,
             weight.scale,
@@ -5132,7 +5026,7 @@ def test_gpu_rdna4_multiwarp_multi_proj_compile_and_hip_graph() -> None:
         for out, w, b_i in zip(outs, ws, bs, strict=True):
             ref_i8 = F.linear(
                 x,
-                _decode_trellis_to_int8(
+                decode_trellis_to_int8(
                     w.bitstreams,
                     w.block_scales,
                     w.scale,
@@ -5185,7 +5079,7 @@ def test_gpu_rdna4_multiwarp_multi_proj_compile_and_hip_graph() -> None:
 
     # 4. HIP Graph capture and replay on Split-K (256x8192) and LDS (2048x4096).
     for w_g, bias_g, in_f in ((w_sk, None, 8192), (w_lds, bias_lds, 4096)):
-        decoded_g = _decode_trellis_to_int8(
+        decoded_g = decode_trellis_to_int8(
             w_g.bitstreams,
             w_g.block_scales,
             w_g.scale,
@@ -5267,25 +5161,6 @@ def _tensor_raw_bytes(tensor: torch.Tensor) -> bytes:
     byte_offset = contig.storage_offset() * contig.element_size()
     nbytes = contig.numel() * contig.element_size()
     return bytes(contig.untyped_storage()[byte_offset : byte_offset + nbytes])
-
-
-def _profile_embedding_allocations(fn: Callable[[], torch.Tensor]) -> tuple[torch.Tensor, int, int]:
-    """Return ``(result, max_single_alloc_bytes, total_alloc_bytes)`` across CPU and device."""
-    with (
-        torch.inference_mode(),
-        profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof,
-    ):
-        result = fn()
-    events = prof.events()
-    max_alloc = max(
-        (max(event.self_cpu_memory_usage, event.self_device_memory_usage) for event in events),
-        default=0,
-    )
-    total_alloc = sum(
-        max(0, event.self_cpu_memory_usage) + max(0, event.self_device_memory_usage)
-        for event in events
-    )
-    return result, max_alloc, total_alloc
 
 
 def _repeat_trellis_table(base_table: ConvRotTrellisTensor, reps: int) -> ConvRotTrellisTensor:
@@ -5426,15 +5301,13 @@ def test_trellis_embedding_decodes_only_selected_rows(
     if device == "cuda":
         torch.cuda.synchronize()
 
-    actual, max_alloc, total_alloc = _profile_embedding_allocations(
-        lambda: F.embedding(ids, large_table)
-    )
+    actual, max_alloc, total_alloc = profile_allocations(lambda: F.embedding(ids, large_table))
     assert torch.equal(actual, base_reference[base_ids])
     # Stay strictly below a full row_offsets int64 copy (128 KiB) and full INT8 decode (512 KiB).
     assert max_alloc < full_offsets_i64_bytes
     assert total_alloc < full_int8_bytes
 
-    empty_out, empty_max_alloc, empty_total_alloc = _profile_embedding_allocations(
+    empty_out, empty_max_alloc, empty_total_alloc = profile_allocations(
         lambda: F.embedding(ids_empty, large_table)
     )
     assert empty_out.shape == (2, 0, width)

@@ -7,11 +7,11 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
-import triton
 from _accelerators import exact_sm120_available, mock_cuda_target, sm8x_available
-from _nvidia_resources import PROJECTION_SPILL_STORE_BUDGET_BYTES, compile_with_spill_stores
+from _compile_resources import compile_and_assert_zero_spills, cuda_target
+from _nvidia_resources import PROJECTION_SPILL_STORE_BUDGET_BYTES
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
-from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
@@ -293,17 +293,9 @@ def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
     def trace(ops, lengths):
         run_op(ops, lengths)
         torch.cuda.synchronize()
-        names = []
-
-        def hook(meta) -> None:
-            names.append(meta.get().get("name"))
-
-        triton.knobs.runtime.launch_enter_hook.add(hook)
-        try:
+        with capture_triton_launches() as names:
             run_op(ops, lengths)
             torch.cuda.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(hook)
         return names
 
     gluon_launches = trace(operands, block_lengths)
@@ -452,10 +444,11 @@ def _compile_sparse_kernel(architecture, operation, variant, *, input_features, 
             attributes[(index,)] = [["tt.divisibility", 16]]
         else:
             signature[name] = "i32"
-    compiled, spill_stores = compile_with_spill_stores(
+    compiled = compile_and_assert_zero_spills(
         GluonASTSource(function, signature, constexprs=constants, attrs=attributes),
-        GPUTarget("cuda", architecture, 32),
+        cuda_target(architecture),
         {"num_warps": 4},
+        max_cuda_spill_bytes=PROJECTION_SPILL_STORE_BUDGET_BYTES,
     )
     assert compiled.asm["cubin"]
     # Two programs share each SM's 99 KiB of shared memory.
@@ -464,7 +457,6 @@ def _compile_sparse_kernel(architecture, operation, variant, *, input_features, 
     # Only V rounds its per-tile means to BF16.
     assert bool(truncations) is (operation == "value")
     assert all("f32" in line and "bf16" in line for line in truncations)
-    return spill_stores
 
 
 # SM86 and SM87 build the same PTX as SM89; SM80's differs in instruction order.
@@ -473,19 +465,15 @@ def _compile_sparse_kernel(architecture, operation, variant, *, input_features, 
 @pytest.mark.parametrize("architecture", [80, 89])
 @pytest.mark.parametrize(("operation", "variant"), _OPERATION_VARIANTS)
 def test_gluon_kernels_compile_for_two_programs_per_sm(architecture, operation, variant):
-    spill_stores = _compile_sparse_kernel(
+    _compile_sparse_kernel(
         architecture, operation, variant, input_features=_INPUT_FEATURES, use_tma=False
     )
-    assert spill_stores <= PROJECTION_SPILL_STORE_BUDGET_BYTES
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
 @pytest.mark.parametrize(("input_features", "operation", "variant"), _SM120_TMA_COMPILE_CASES)
 def test_sm120_tma_kernels_compile_for_two_programs_per_sm(input_features, operation, variant):
-    spill_stores = _compile_sparse_kernel(
-        120, operation, variant, input_features=input_features, use_tma=True
-    )
-    assert spill_stores <= PROJECTION_SPILL_STORE_BUDGET_BYTES
+    _compile_sparse_kernel(120, operation, variant, input_features=input_features, use_tma=True)
 
 
 def _assert_matches(actual, expected, operation):
@@ -677,17 +665,9 @@ def test_unaligned_projections_use_the_triton_fallback(operation, operand_index,
         plan=plan,
         window=(0, 193),
     )
-    launched = []
-
-    def hook(meta) -> None:
-        launched.append(meta.get().get("name"))
-
-    triton.knobs.runtime.launch_enter_hook.add(hook)
-    try:
+    with capture_triton_launches() as launched:
         _launch(nv_backend.BACKEND, operation, operands, actual, window=(0, 193))
         torch.cuda.synchronize()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(hook)
     assert f"int8_sparse_piper_project_{operation}_nvidia_kernel" not in launched
     assert f"int8_sparse_piper_project_{operation}_kernel" in launched
     for left, right in zip(actual, expected, strict=True):

@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import triton
 from _accelerators import (
     ensure_convrot_int8_linear_ops,
     exact_gfx1201_available,
@@ -15,6 +14,7 @@ from _accelerators import (
 )
 from _compile_capture import TargetCapturePass
 from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
+from _triton_inspection import capture_triton_launches
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import linear_projections
@@ -427,7 +427,7 @@ def test_amd_scale_matches_pytorch_scalar_reciprocal_rounding(width):
 
 @pytest.mark.gpu
 @_gpu
-def test_amd_compiled_shared_preparation(monkeypatch):
+def test_amd_compiled_shared_preparation():
     ensure_convrot_int8_linear_ops()
     torch.manual_seed(294)
     weight = ConvRotInt8Tensor.from_hp(
@@ -443,16 +443,10 @@ def test_amd_compiled_shared_preparation(monkeypatch):
 
     expected = project(value)
     capture = TargetCapturePass()
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
     call = torch.compile(project, fullgraph=True, options={"post_grad_custom_pre_pass": capture})
     call(value)
-    launched.clear()
-    actual = call(value)
+    with capture_triton_launches() as launched:
+        actual = call(value)
     assert capture.targets.count(torch.ops.piper_kernels.convrot_int8_prepare_input.default) == 1
     assert (
         capture.targets.count(torch.ops.piper_kernels.convrot_int8_linear_projections.default) == 1
@@ -559,7 +553,7 @@ def test_gfx1201_swiglu_fallback_boundaries_match_reference(rows, width, columns
 @pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_amd_wide_k_split_k_preparation_matches_reference_and_preserves_storage(
-    monkeypatch, width, group_size, activation, up_first, static, dtype
+    width, group_size, activation, up_first, static, dtype
 ):
     ensure_convrot_int8_linear_ops()
     torch.manual_seed(1103 + width + group_size)
@@ -570,21 +564,16 @@ def test_amd_wide_k_split_k_preparation_matches_reference_and_preserves_storage(
     output = (q_storage[3:-4].reshape(3, width), s_storage[3:-4].reshape(3))
     input_scale = torch.tensor(0.035, device="cuda", dtype=torch.float32) if static else None
 
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
     implementation = int8_dispatch.require_linear_backend(value)
-    actual = implementation.prepare_input(
-        value,
-        group_size,
-        activation,
-        input_scale,
-        up_first=up_first,
-        out=output,
-    )
+    with capture_triton_launches() as launched:
+        actual = implementation.prepare_input(
+            value,
+            group_size,
+            activation,
+            input_scale,
+            up_first=up_first,
+            out=output,
+        )
     assert actual is output
     assert "convrot_int8_rotate_quantize_rows_kernel" not in launched
     assert launched == (
@@ -617,7 +606,7 @@ def _device_streaming_rows() -> int:
 
 @pytest.mark.gpu
 @_gpu
-def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
+def test_amd_wide_k_streaming_and_chunked_split_k_match_reference():
     ensure_convrot_int8_linear_ops()
     torch.manual_seed(1207)
     stream_rows = _device_streaming_rows()
@@ -627,15 +616,10 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
     group_size = 64
     value = torch.randn(stream_rows, 2 * width, device="cuda", dtype=torch.bfloat16)
 
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
-    actual_q, actual_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
-        value, group_size, "swiglu"
-    )
+    with capture_triton_launches() as launched:
+        actual_q, actual_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
+            value, group_size, "swiglu"
+        )
     assert launched == ["convrot_int8_rotate_quantize_streaming_rows_kernel"]
     expected_q, expected_s = reference.prepare_input(
         apply_activation(value.float(), "swiglu"), group_size
@@ -652,11 +636,11 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
         q_storage[3:-4].reshape(stream_rows, stream_width),
         s_storage[3:-4].reshape(stream_rows),
     )
-    launched.clear()
     implementation = int8_dispatch.require_linear_backend(stream_x)
-    actual_stream = implementation.prepare_input(
-        stream_x, group_size, "swiglu", up_first=True, out=stream_out
-    )
+    with capture_triton_launches() as launched:
+        actual_stream = implementation.prepare_input(
+            stream_x, group_size, "swiglu", up_first=True, out=stream_out
+        )
     assert actual_stream is stream_out
     assert launched == ["convrot_int8_rotate_quantize_streaming_rows_kernel"]
     exp_stream_q, exp_stream_s = reference.prepare_input(
@@ -672,8 +656,8 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
     # Small batch (16 < streaming cutoff on every ROCm GPU) with ultra-wide K
     # (16 * 589824 * 4 = 36 MiB > 32 MiB cap) exercises multi-chunk 2-stage Split-K batching.
     chunk_x = torch.randn(16, 589824, device="cuda", dtype=torch.bfloat16)
-    launched.clear()
-    chunk_q, chunk_s = torch.ops.piper_kernels.convrot_int8_prepare_input(chunk_x, 256)
+    with capture_triton_launches() as launched:
+        chunk_q, chunk_s = torch.ops.piper_kernels.convrot_int8_prepare_input(chunk_x, 256)
     assert launched.count("convrot_int8_rotate_quantize_split_k_kernel") >= 2
     assert launched.count("convrot_int8_quantize_split_k_rows_kernel") >= 2
     exp_chunk_q, exp_chunk_s = reference.prepare_input(chunk_x.float(), 256)
@@ -683,18 +667,12 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
 
 @pytest.mark.gpu
 @_gpu
-def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
+def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear():
     ensure_convrot_int8_linear_ops()
     torch.manual_seed(1208)
     group_size = 64
     graph_width = 35328
     stream_rows = _device_streaming_rows()
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
 
     # Fullgraph torch.compile and CUDA Graph capture/replay for both Split-K (M=8) and
     # Streaming-K (M=stream_rows) on a non-multiple-of-2048 width.
@@ -737,8 +715,8 @@ def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
     weight = ConvRotInt8Tensor.from_quantized(
         weight_q, weight_s, group_size=group_size, logical_dtype=torch.bfloat16
     )
-    launched.clear()
-    actual_out = torch.nn.functional.linear(replay_x, weight, bias)
+    with capture_triton_launches() as launched:
+        actual_out = torch.nn.functional.linear(replay_x, weight, bias)
     assert "convrot_int8_rotate_quantize_streaming_rows_kernel" in launched
     expected_out = reference.linear_prepared(
         replay_ref_q, replay_ref_s, weight_q, weight_s, torch.bfloat16, bias
@@ -755,8 +733,8 @@ def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
         logical_dtype=torch.bfloat16,
         act_per_tensor_scale=static_scale,
     )
-    launched.clear()
-    actual_static_out = torch.nn.functional.linear(replay_x, static_weight, bias)
+    with capture_triton_launches() as launched:
+        actual_static_out = torch.nn.functional.linear(replay_x, static_weight, bias)
     assert "convrot_int8_rotate_quantize_split_k_kernel" in launched
     assert "convrot_int8_quantize_split_k_rows_kernel" not in launched
     assert "convrot_int8_rotate_quantize_streaming_rows_kernel" not in launched

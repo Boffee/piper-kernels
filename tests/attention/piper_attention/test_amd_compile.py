@@ -1,6 +1,5 @@
 """Offline coverage of dense RDNA4 signed QK and mixed-sign PV lowering."""
 
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -9,9 +8,8 @@ from typing import Any
 import pytest
 import torch
 import triton
-from _accelerators import rocm_fences_only_lds
 from _compile_matrix import arch_covering_params
-from triton.backends.compiler import GPUTarget
+from _compile_resources import REQUIRES_LINUX_HIP, assert_amdgcn_clean, hip_target
 from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
@@ -57,7 +55,7 @@ from ._trellis_compile_specs import (
     unique_tail_rule_probes,
 )
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
+pytestmark = REQUIRES_LINUX_HIP
 
 _PINNED_LOAD_BARRIER = "sched.barrier(i32 1)"
 
@@ -132,7 +130,7 @@ def _compile_dense_kernel(
         )
     return triton.compile(
         GluonASTSource(kernel, signature, constexprs=constants),
-        target=GPUTarget("hip", architecture, 32),
+        target=hip_target(architecture),
         options={"num_warps": 4, "num_stages": 1, "llvm_fn_attrs": llvm_fn_attrs},
     )
 
@@ -165,24 +163,19 @@ _DENSE_AMD_COMPILE_CASES = [
 @pytest.mark.parametrize(("head_dim", "causal", "dtype", "wide"), _DENSE_AMD_COMPILE_CASES)
 def test_dense_amd_compilation(head_dim, causal, dtype, wide):
     compiled = _compile_dense_kernel("gfx1201", head_dim, causal, dtype, wide)
-    assert compiled.asm["hsaco"]
+    amdgcn = assert_amdgcn_clean(compiled, check_lds_only_fences=True)
     instructions = [
-        line.replace(" ", "")
-        for line in compiled.asm["amdgcn"].splitlines()
-        if "v_wmma_i32_16x16x16_iu8" in line
+        line.replace(" ", "") for line in amdgcn.splitlines() if "v_wmma_i32_16x16x16_iu8" in line
     ]
     assert any("0x3e22f983neg_lo:[1,1,0]" in line for line in instructions)
     assert any("0x3e22f983neg_lo:[1,0,0]" in line for line in instructions)
     assert all(",0neg_lo:[1,0,0]" not in line for line in instructions)
     assert all("clamp" not in line for line in instructions)
     assert compiled.asm["ttgir"].count("arith.truncf") == 1  # final output only
-    if rocm_fences_only_lds():
-        assert "global_inv" not in compiled.asm["amdgcn"]
     # Non-ROCm builds leave Triton 3.9's warp-pipeline load barriers in place.
     if torch.version.hip is not None or not amd_compiler_workarounds.UNPINNED_WARP_PIPELINE_ATTRS:
-        assert "global_load_b64" not in compiled.asm["amdgcn"]
-    assert compiled.asm["amdgcn"].count("v_div_scale_f32") == 2
-    assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", compiled.asm["amdgcn"])
+        assert "global_load_b64" not in amdgcn
+    assert amdgcn.count("v_div_scale_f32") == 2
 
 
 def test_dense_amd_gfx1200_smoke_compilation():
@@ -248,30 +241,6 @@ def test_dense_amd_launch_attributes_unpin_warp_pipeline_loads():
     assert "sched_barrier mask(0x00000001)" not in unpinned.asm["amdgcn"]
 
 
-def _assert_zero_spills_amdgcn(
-    compiled,
-    *,
-    check_sgpr_spills: bool = True,
-    check_global_inv: bool = True,
-) -> str:
-    assert compiled.asm["hsaco"]
-    assert compiled.metadata.global_scratch_size == 0
-    amdgcn = compiled.asm["amdgcn"]
-    if check_global_inv and rocm_fences_only_lds():
-        assert "global_inv" not in amdgcn
-    vgpr_spills = re.search(r"vgpr_spill[^:]*:\s*(\d+)", amdgcn)
-    sgpr_spills = re.search(r"sgpr_spill[^:]*:\s*(\d+)", amdgcn)
-    priv_size = re.search(r"amdhsa_private_segment_fixed_size\s+(\d+)", amdgcn)
-    assert vgpr_spills is not None
-    assert int(vgpr_spills.group(1)) == 0
-    assert sgpr_spills is not None
-    if check_sgpr_spills:
-        assert int(sgpr_spills.group(1)) == 0
-    assert priv_size is not None
-    assert int(priv_size.group(1)) == 0
-    return amdgcn
-
-
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("store_lse", [False, True])
 def test_dense_amd_windowed_compile_zero_spills(head_dim: int, store_lse: bool) -> None:
@@ -280,15 +249,7 @@ def test_dense_amd_windowed_compile_zero_spills(head_dim: int, store_lse: bool) 
         window_mode="windowed",
         store_lse=store_lse,
     )
-    amdgcn = compiled.asm["amdgcn"]
-    assert compiled.asm["hsaco"]
-    assert compiled.metadata.global_scratch_size == 0
-    vgpr_spills = re.search(r"vgpr_spill[^:]*:\s*(\d+)", amdgcn)
-    sgpr_spills = re.search(r"sgpr_spill[^:]*:\s*(\d+)", amdgcn)
-    assert vgpr_spills is not None
-    assert int(vgpr_spills.group(1)) == 0
-    assert sgpr_spills is not None
-    assert int(sgpr_spills.group(1)) == 0
+    assert_amdgcn_clean(compiled, max_sgpr_spills=0, check_global_scratch=True)
 
 
 @pytest.mark.parametrize(
@@ -303,15 +264,18 @@ def test_dense_amd_windowed_compile_zero_spills(head_dim: int, store_lse: bool) 
 def test_dense_amd_k1024_v1024_compile_zero_spills(
     head_dim: int, dtype: torch.dtype, mask_heads: bool
 ) -> None:
-    target = GPUTarget("hip", "gfx1201", 32)
     key_compiled, value_compiled = amd_launch.compile_dense_quantize_kernels(
-        target,
+        hip_target("gfx1201"),
         dtype=dtype,
         head_dim=head_dim,
         mask_heads=mask_heads,
     )
-    key_gcn = _assert_zero_spills_amdgcn(key_compiled, check_sgpr_spills=True)
-    value_gcn = _assert_zero_spills_amdgcn(value_compiled, check_sgpr_spills=True)
+    key_gcn = assert_amdgcn_clean(
+        key_compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
+    value_gcn = assert_amdgcn_clean(
+        value_compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
     assert "ds_swizzle_b32" in key_gcn
     assert "global_load_b128" in key_gcn
     assert "global_load_b128" in value_gcn
@@ -345,17 +309,23 @@ def test_dense_amd_sinks_compile_zero_spills(
         store_lse=store_lse,
         has_sink=True,
     )
-    _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True)
+    assert_amdgcn_clean(
+        compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
 
 
 def test_dense_amd_k1024_v1024_gfx1200_smoke() -> None:
     key_compiled, value_compiled = amd_launch.compile_dense_quantize_kernels(
-        GPUTarget("hip", "gfx1200", 32),
+        hip_target("gfx1200"),
         dtype=torch.bfloat16,
         head_dim=128,
     )
-    assert "ds_swizzle_b32" in _assert_zero_spills_amdgcn(key_compiled, check_sgpr_spills=True)
-    assert "global_store_b64" in _assert_zero_spills_amdgcn(value_compiled, check_sgpr_spills=True)
+    assert "ds_swizzle_b32" in assert_amdgcn_clean(
+        key_compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
+    assert "global_store_b64" in assert_amdgcn_clean(
+        value_compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
 
 
 def _compile_trellis_m0_amd(  # noqa: PLR0913 - test helper parameters
@@ -401,7 +371,7 @@ def _compile_trellis_m0_amd(  # noqa: PLR0913 - test helper parameters
             ),
             attrs=DECODE_ATTRS,
         ),
-        target=GPUTarget("hip", architecture, 32),
+        target=hip_target(architecture),
         options={
             "num_warps": frozen.warps,
             "num_stages": 1,
@@ -459,8 +429,9 @@ def test_trellis_kv_amd_decode_m0_compile_zero_spills(
         page_tokens=page_tokens,
         has_page_table=has_page_table,
     )
-    _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True)
-    isa = compiled.asm["amdgcn"]
+    isa = assert_amdgcn_clean(
+        compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
     assert "global_store_b128" in isa, "Expected vectorized global_store_b128 epilogue stores"
     max_bar = 2 if head_dim == 256 else 0
     assert isa.count("s_barrier_wait") <= max_bar, (
@@ -485,7 +456,9 @@ def test_trellis_kv_amd_decode_m0_multi_block_per_query_zero_spills(head_dim: in
         windowed=False,
         gqa=24,
     )
-    _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True)
+    assert_amdgcn_clean(
+        compiled, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
 
 
 def _compile_reduce_amd(
@@ -511,7 +484,7 @@ def _compile_reduce_amd(
             ),
             attrs=REDUCE_ATTRS,
         ),
-        target=GPUTarget("hip", architecture, 32),
+        target=hip_target(architecture),
         options={"num_warps": num_warps, **amd_compiler_workarounds.lds_only_fence_options(True)},
     )
 
@@ -593,10 +566,10 @@ def test_trellis_kv_amd_live_tail_zero_spills(
             },
             attrs=LIVE_TAIL_ATTRS,
         ),
-        target=GPUTarget("hip", "gfx1201", 32),
+        target=hip_target("gfx1201"),
         options={"num_warps": tail.warps, "num_stages": tail.stages},
     )
-    _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)
+    assert_amdgcn_clean(compiled, max_sgpr_spills=0, check_global_scratch=True)
 
 
 @pytest.mark.parametrize(
@@ -642,10 +615,10 @@ def test_trellis_kv_amd_prep_query_zero_spills(
             },
             attrs=PREP_Q_ATTRS,
         ),
-        target=GPUTarget("hip", "gfx1201", 32),
+        target=hip_target("gfx1201"),
         options={"num_warps": 1},
     )
-    _assert_zero_spills_amdgcn(compiled_pq, check_sgpr_spills=True, check_global_inv=False)
+    assert_amdgcn_clean(compiled_pq, max_sgpr_spills=0, check_global_scratch=True)
 
 
 def test_trellis_kv_amd_sparse_union_hash_zero_spills() -> None:
@@ -668,13 +641,13 @@ def test_trellis_kv_amd_sparse_union_hash_zero_spills() -> None:
             },
             attrs=UNION_ATTRS,
         ),
-        target=GPUTarget("hip", "gfx1201", 32),
+        target=hip_target("gfx1201"),
         options={
             "num_warps": _trellis_amd_tuning.AMD_SPARSE_UNION_HASH_WARPS,
             **amd_compiler_workarounds.lds_only_fence_options(True),
         },
     )
-    _assert_zero_spills_amdgcn(compiled_uh, check_sgpr_spills=True, check_global_inv=False)
+    assert_amdgcn_clean(compiled_uh, max_sgpr_spills=0, check_global_scratch=True)
 
 
 def test_trellis_kv_amd_prefill_m1_union_zero_spills() -> None:
@@ -697,10 +670,12 @@ def test_trellis_kv_amd_prefill_m1_union_zero_spills() -> None:
             ),
             attrs=DECODE_ATTRS,
         ),
-        target=GPUTarget("hip", "gfx1201", 32),
+        target=hip_target("gfx1201"),
         options={"num_warps": 4, **amd_compiler_workarounds.lds_only_fence_options(True)},
     )
-    _assert_zero_spills_amdgcn(compiled_m1, check_sgpr_spills=True)
+    assert_amdgcn_clean(
+        compiled_m1, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
 
 
 @pytest.mark.parametrize("head_dim", [128, 256])
@@ -721,10 +696,10 @@ def test_trellis_kv_amd_split_kv_stage1_zero_spills(head_dim: int) -> None:
             },
             attrs=STAGE1_ATTRS,
         ),
-        target=GPUTarget("hip", "gfx1201", 32),
+        target=hip_target("gfx1201"),
         options={"num_warps": 4},
     )
-    _assert_zero_spills_amdgcn(compiled_s1, check_sgpr_spills=True, check_global_inv=False)
+    assert_amdgcn_clean(compiled_s1, max_sgpr_spills=0, check_global_scratch=True)
 
 
 # Full 11-mode float reduce matrix at highest-pressure D=256, plus a 4-case D=128 covering
@@ -794,7 +769,9 @@ def test_trellis_kv_amd_reduce_unrotate_zero_spills(
         frozen_flat=frozen_flat,
         has_gate=has_gate,
     )
-    _assert_zero_spills_amdgcn(compiled_r, check_sgpr_spills=True, check_global_inv=True)
+    assert_amdgcn_clean(
+        compiled_r, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
 
 
 # Full 8-mode ConvRot reduce matrix on D=128 (exercises stride-64 handoff across all tiers),
@@ -858,10 +835,11 @@ def test_trellis_kv_amd_convrot_reduce_zero_spills(
     )
     needs_stride64 = (gs == 256) and (head_dim == 128)
     needs_done_cnt = (not static_scale) or needs_stride64
-    amdgcn = _assert_zero_spills_amdgcn(
+    amdgcn = assert_amdgcn_clean(
         compiled_c,
-        check_sgpr_spills=True,
-        check_global_inv=not needs_done_cnt,
+        max_sgpr_spills=0,
+        check_global_scratch=True,
+        check_lds_only_fences=not needs_done_cnt,
     )
     if needs_done_cnt:
         assert "s_wait_storecnt 0x0" in amdgcn
@@ -888,10 +866,10 @@ def test_trellis_kv_amd_quantize_convrot_groups_zero_spills(head_dim: int, heads
             },
             attrs=QUANT_ATTRS,
         ),
-        target=GPUTarget("hip", "gfx1201", 32),
+        target=hip_target("gfx1201"),
         options={"num_warps": 1},
     )
-    _assert_zero_spills_amdgcn(compiled_qg, check_sgpr_spills=True, check_global_inv=False)
+    assert_amdgcn_clean(compiled_qg, max_sgpr_spills=0, check_global_scratch=True)
 
 
 @pytest.mark.parametrize(
@@ -919,10 +897,12 @@ def test_trellis_kv_amd_quantize_convrot_stride64_zero_spills(
             },
             attrs=QUANT_ATTRS,
         ),
-        target=GPUTarget("hip", "gfx1201", 32),
+        target=hip_target("gfx1201"),
         options={"num_warps": nw, **amd_compiler_workarounds.lds_only_fence_options(True)},
     )
-    _assert_zero_spills_amdgcn(compiled_s64, check_sgpr_spills=True, check_global_inv=True)
+    assert_amdgcn_clean(
+        compiled_s64, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+    )
 
 
 @pytest.mark.parametrize("kind", ["m0", "reduce_float", "reduce_convrot"])
@@ -938,7 +918,9 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation(kind: str) -> None:
             per_query=False,
             windowed=True,
         )
-        _assert_zero_spills_amdgcn(compiled_m0, check_sgpr_spills=True)
+        assert_amdgcn_clean(
+            compiled_m0, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+        )
         return
     if kind == "reduce_float":
         compiled_red = _compile_reduce_amd(
@@ -948,7 +930,9 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation(kind: str) -> None:
             num_warps=8,
             fused_tail=True,
         )
-        _assert_zero_spills_amdgcn(compiled_red, check_sgpr_spills=True, check_global_inv=True)
+        assert_amdgcn_clean(
+            compiled_red, max_sgpr_spills=0, check_global_scratch=True, check_lds_only_fences=True
+        )
         return
 
     compiled_conv = _compile_reduce_convrot_amd(
@@ -958,9 +942,7 @@ def test_trellis_kv_amd_gfx1200_smoke_compilation(kind: str) -> None:
         static_scale=False,
         fused_tail=True,
     )
-    amdgcn = _assert_zero_spills_amdgcn(
-        compiled_conv, check_sgpr_spills=True, check_global_inv=False
-    )
+    amdgcn = assert_amdgcn_clean(compiled_conv, max_sgpr_spills=0, check_global_scratch=True)
     assert "s_wait_storecnt 0x0" in amdgcn
     assert "global_atomic_add_u32" in amdgcn
 
@@ -1022,7 +1004,7 @@ def _compile_trellis_encoder_amd(
             },
             attrs=div16_attrs(range(10)),
         ),
-        target=GPUTarget("hip", architecture, 32),
+        target=hip_target(architecture),
         options={
             "num_warps": threads // 32,
             **amd_compiler_workarounds.lds_only_fence_options(True),
@@ -1052,14 +1034,14 @@ def test_trellis_kv_amd_viterbi_encoder_zero_spills(
     compiled = _compile_trellis_encoder_amd(
         "gfx1201", head_dim=head_dim, bpw=bpw, page_tokens=page_tokens, fuse_kv=fuse_kv
     )
-    _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)
+    assert_amdgcn_clean(compiled, max_sgpr_spills=0, check_global_scratch=True)
 
 
 def test_trellis_kv_amd_viterbi_encoder_gfx1200_smoke() -> None:
     compiled = _compile_trellis_encoder_amd(
         "gfx1200", head_dim=256, bpw=4, page_tokens=4, fuse_kv=True
     )
-    _assert_zero_spills_amdgcn(compiled, check_sgpr_spills=True, check_global_inv=False)
+    assert_amdgcn_clean(compiled, max_sgpr_spills=0, check_global_scratch=True)
 
 
 def test_trellis_kv_amd_stage_config() -> None:

@@ -13,10 +13,9 @@ from _accelerators import (
     forbid_triton_driver,
     mock_cuda_target,
     mock_rocm_target,
-    rocm_fences_only_lds,
 )
+from _compile_resources import REQUIRES_LINUX_HIP, assert_lds_only_fences, hip_target
 from torch._subclasses.fake_tensor import FakeTensorMode
-from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -335,7 +334,7 @@ def test_projection_selector_uses_validated_targets(monkeypatch, backend, archit
             )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="offline ROCm compilation requires Linux")
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("affine", [False, True])
 def test_production_query_launches_compile_for_rdna4(monkeypatch, head_dim, affine):
@@ -357,8 +356,7 @@ def test_production_query_launches_compile_for_rdna4(monkeypatch, head_dim, affi
         assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
         assert compiled.metadata.shared <= 65536
         assert "arith.truncf" not in compiled.asm["ttgir"]
-        if rocm_fences_only_lds():
-            assert "global_inv" not in compiled.asm["amdgcn"]
+        assert_lds_only_fences(compiled.asm["amdgcn"])
 
 
 def _compile_rdna4_launch(function, call, arch):
@@ -381,7 +379,7 @@ def _compile_rdna4_launch(function, call, arch):
             )
     compiled = triton.compile(
         ASTSource(function, signature, constexprs=constants),
-        target=GPUTarget("hip", arch, 32),
+        target=hip_target(arch),
         options={
             name: call.kwargs[name]
             for name in ("num_warps", "num_stages", "llvm_fn_attrs")
