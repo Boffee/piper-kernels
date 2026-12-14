@@ -103,6 +103,27 @@ def _extract_kernel_and_helper_defs(
     return kernels, helpers
 
 
+def _check_jit_parameter_casing(tree: ast.Module) -> list[str]:
+    issues: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+            is_device_dsl_decorator(d) for d in node.decorator_list
+        ):
+            params = [
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+                *([] if node.args.vararg is None else [node.args.vararg]),
+                *([] if node.args.kwarg is None else [node.args.kwarg]),
+            ]
+            bad_args = [a.arg for a in params if any(ch.isupper() for ch in a.arg)]
+            if bad_args:
+                issues.append(
+                    f"@jit function {node.name!r} has non-snake_case parameter(s): {bad_args}"
+                )
+    return issues
+
+
 def _check_kernel_file_rules(
     rel_posix: str,
     *,
@@ -209,6 +230,7 @@ def test_kernel_files_and_jit_symbol_naming() -> None:
             kernel_names=kernel_names,
             jit_helpers=jit_helpers,
         )
+        file_issues.extend(_check_jit_parameter_casing(tree))
         for kname in kernel_names:
             sym_issues, owner = _check_kernel_symbol_name(rel_posix, kname)
             file_issues.extend(sym_issues)
@@ -274,3 +296,7 @@ def test_kernel_naming_detectors_catch_regressions() -> None:
     ):
         issues, _ = _check_kernel_symbol_name(rel, bad_name)
         assert any(expected in msg for msg in issues), f"Expected {expected!r} in {issues}"
+    bad_param_tree = ast.parse("@triton.jit\ndef k(x_ptr, BLOCK_M: tl.constexpr): pass\n")
+    assert _check_jit_parameter_casing(bad_param_tree)
+    good_param_tree = ast.parse("@triton.jit\ndef k(x_ptr, block_m: tl.constexpr): pass\n")
+    assert not _check_jit_parameter_casing(good_param_tree)

@@ -49,8 +49,8 @@ _HASH_UNION_PLAN = HashUnionPlan(
     kernel=trellis_kv_sparse_union_hash_amd_kernel,
     kwargs=MappingProxyType(
         {
-            "HASH_CAP": AMD_SPARSE_UNION_HASH_CAP,
-            "NUM_WARPS": AMD_SPARSE_UNION_HASH_WARPS,
+            "hash_cap": AMD_SPARSE_UNION_HASH_CAP,
+            "n_warps": AMD_SPARSE_UNION_HASH_WARPS,
             "num_warps": AMD_SPARSE_UNION_HASH_WARPS,
             "num_stages": 1,
             **_LDS_FENCE_OPTS,
@@ -69,7 +69,7 @@ def _frozen_pass(cfg: AmdFrozenConfig) -> FrozenPassPlan:
         kernel=kernel,
         block_m=cfg.bm,
         kwargs={
-            "L_BITS": TRELLIS_KV_STATE_BITS,
+            "l_bits": TRELLIS_KV_STATE_BITS,
             "num_warps": cfg.warps,
             "num_stages": 1,
             **_LDS_FENCE_OPTS,

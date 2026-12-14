@@ -6,9 +6,8 @@ Trellis K/V decode/transpose paths, Split-D QK exchanges, online softmax, and PV
 have a single source of truth with zero runtime overhead (all ``@gluon.jit`` helpers inline).
 """
 
-# Gluon JIT helpers use uppercase constexpr conventions, wide pointer signatures, and
+# Gluon JIT helpers use wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: N803, N806
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -68,11 +67,11 @@ def _m1_sparse_row_ptrs(
     bt_s0,
     bt_s1,
     bt_sq,
-    IS_SPARSE_BLK4: gl.constexpr,
-    SPARSE_PER_HEAD: gl.constexpr,
-    SPARSE_PER_QUERY: gl.constexpr,
-    HAS_UNION_MASK: gl.constexpr,
-    MASK_WORDS: gl.constexpr,
+    is_sparse_blk4: gl.constexpr,
+    sparse_per_head: gl.constexpr,
+    sparse_per_query: gl.constexpr,
+    has_union_mask: gl.constexpr,
+    mask_words: gl.constexpr,
 ):
     """Compute per-CTA page-table, sparse block-table, and union-mask row base pointers."""
     b64 = b.to(gl.int64)
@@ -80,17 +79,17 @@ def _m1_sparse_row_ptrs(
     bt_row = (
         blk_table_ptr
         + b64 * bt_s0
-        + (h_kv.to(gl.int64) * bt_s1 if (IS_SPARSE_BLK4 and SPARSE_PER_HEAD) else 0)
-        + (q_idx.to(gl.int64) * bt_sq if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY) else 0)
+        + (h_kv.to(gl.int64) * bt_s1 if (is_sparse_blk4 and sparse_per_head) else 0)
+        + (q_idx.to(gl.int64) * bt_sq if (is_sparse_blk4 and sparse_per_query) else 0)
     )
     um_row = (
         union_mask_ptr
         + (
             b64 * bt_s0
-            + (h_kv.to(gl.int64) * bt_s1 if (HAS_UNION_MASK and SPARSE_PER_HEAD) else 0)
-            + (q_idx.to(gl.int64) * bt_sq if HAS_UNION_MASK else 0)
+            + (h_kv.to(gl.int64) * bt_s1 if (has_union_mask and sparse_per_head) else 0)
+            + (q_idx.to(gl.int64) * bt_sq if has_union_mask else 0)
         )
-        * MASK_WORDS
+        * mask_words
     )
     return pt_row, bt_row, um_row
 
@@ -102,17 +101,17 @@ def _m1_adjust_window_bounds(
     k_hi0,
     k_hi1,
     tid4,
-    HAS_WINDOW: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
+    has_window: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
 ):
     """Fold ``-tid4 * 2`` into per-row window bounds so QK masking uses compile-time immediates."""
-    if HAS_WINDOW:
+    if has_window:
         lane_tok_off = tid4 * 2
-        if HAS_WIN_LEFT:
+        if has_win_left:
             k_lo0 = k_lo0 - lane_tok_off
             k_lo1 = k_lo1 - lane_tok_off
-        if HAS_WIN_RIGHT:
+        if has_win_right:
             k_hi0 = k_hi0 - lane_tok_off
             k_hi1 = k_hi1 - lane_tok_off
     return k_lo0, k_lo1, k_hi0, k_hi1
@@ -123,16 +122,16 @@ def _m1_union_row_bits(
     row_in_blk0,
     row_in_blk1,
     zero_u32,
-    GQA: gl.constexpr,
-    HAS_UNION_MASK: gl.constexpr,
-    SPARSE_GROUP_Q: gl.constexpr,
+    gqa: gl.constexpr,
+    has_union_mask: gl.constexpr,
+    sparse_group_q: gl.constexpr,
 ):
     """Precompute per-row union-mask bit selectors for the two MMA rows owned by each lane."""
-    if HAS_UNION_MASK:
-        ql0 = row_in_blk0 // GQA
-        ql1 = row_in_blk1 // GQA
-        row0_bit = gl.where(ql0 < SPARSE_GROUP_Q, (1 << gl.minimum(ql0, 31)).to(gl.uint32), 0)
-        row1_bit = gl.where(ql1 < SPARSE_GROUP_Q, (1 << gl.minimum(ql1, 31)).to(gl.uint32), 0)
+    if has_union_mask:
+        ql0 = row_in_blk0 // gqa
+        ql1 = row_in_blk1 // gqa
+        row0_bit = gl.where(ql0 < sparse_group_q, (1 << gl.minimum(ql0, 31)).to(gl.uint32), 0)
+        row1_bit = gl.where(ql1 < sparse_group_q, (1 << gl.minimum(ql1, 31)).to(gl.uint32), 0)
         return (row0_bit, row1_bit)
     return (zero_u32, zero_u32)
 
@@ -144,7 +143,7 @@ def _m1_load_q_tile(
     aux_smem_addr,
     bh_eff,
     m_block,
-    M_pad,
+    m_pad,
     m_warp,
     lane,
     gid,
@@ -152,22 +151,22 @@ def _m1_load_q_tile(
     d_half,
     q_row0,
     zero_i32,
-    BLOCK_M: gl.constexpr,
-    HEAD_DIM: gl.constexpr,
-    SPLIT_D: gl.constexpr,
-    FULL_D256: gl.constexpr,
-    Q_ALL_SMEM: gl.constexpr = False,
+    block_m: gl.constexpr,
+    head_dim: gl.constexpr,
+    split_d: gl.constexpr,
+    full_d256: gl.constexpr,
+    q_all_smem: gl.constexpr = False,
 ):
     """Load per-row Q scales and 16x32 INT8 Q fragments (hybrid or full SMEM when ``FULL_D256``)."""
-    bh_row0 = bh_eff.to(gl.int64) * M_pad + q_row0.to(gl.int64)
+    bh_row0 = bh_eff.to(gl.int64) * m_pad + q_row0.to(gl.int64)
     q_scales = (gl.load(q_scale_ptr + bh_row0), gl.load(q_scale_ptr + bh_row0 + 8))
     q_tile_ptr = q_int8_ptr.to(gl.pointer_type(gl.uint32)) + (
-        bh_eff.to(gl.int64) * M_pad + m_block.to(gl.int64) * BLOCK_M
-    ) * (HEAD_DIM // 4)
+        bh_eff.to(gl.int64) * m_pad + m_block.to(gl.int64) * block_m
+    ) * (head_dim // 4)
     q_base_ptr = q_tile_ptr + (
-        (m_warp * 16 + gid) * (HEAD_DIM // 4) + (d_half * 32 if SPLIT_D else 0) + tid4
+        (m_warp * 16 + gid) * (head_dim // 4) + (d_half * 32 if split_d else 0) + tid4
     ).to(gl.int64)
-    if Q_ALL_SMEM:
+    if q_all_smem:
         # Stage all 8 kpairs once into warp-private 16B-XOR-swizzled SMEM (4 KB/warp = 32 KB)
         # so synchronous FULL_D256 keeps zero Q registers live across the tile loop (-16 regs).
         q_warp_addr = aux_smem_addr + m_warp * 4096
@@ -190,12 +189,12 @@ def _m1_load_q_tile(
         q_frags = (zero_q, zero_q, zero_q, zero_q)
     else:
         q_frags = (
-            _load_q_chunk(q_base_ptr, 0, HEAD_DIM),
-            _load_q_chunk(q_base_ptr, 1, HEAD_DIM),
-            _load_q_chunk(q_base_ptr, 2, HEAD_DIM),
-            _load_q_chunk(q_base_ptr, 3, HEAD_DIM),
+            _load_q_chunk(q_base_ptr, 0, head_dim),
+            _load_q_chunk(q_base_ptr, 1, head_dim),
+            _load_q_chunk(q_base_ptr, 2, head_dim),
+            _load_q_chunk(q_base_ptr, 3, head_dim),
         )
-        if FULL_D256:
+        if full_d256:
             # Stage kpairs 4..7 once into warp-private 16B-XOR-swizzled SMEM (2 KB/warp).
             q_warp_addr = aux_smem_addr + m_warp * 2048
             h0_off = gid * 32 + (gid >> 2) * 16 + tid4 * 4
@@ -218,9 +217,9 @@ def _m1_load_q_tile(
 
 
 @gluon.jit
-def _m1_k_ldm_base(kv_addr, d_half, lane, zero_i32, SPLIT_D: gl.constexpr):
+def _m1_k_ldm_base(kv_addr, d_half, lane, zero_i32, split_d: gl.constexpr):
     """Compute shared ``ldmatrix.x4`` base address serving both K and transposed V (+V_SMEM_OFF)."""
-    k_half_off = (d_half * 8192) if SPLIT_D else zero_i32
+    k_half_off = (d_half * 8192) if split_d else zero_i32
     m_idx = lane >> 3
     r_idx = lane & 7
     row_ldm = (m_idx >> 1) * 8 + r_idx
@@ -229,13 +228,13 @@ def _m1_k_ldm_base(kv_addr, d_half, lane, zero_i32, SPLIT_D: gl.constexpr):
 
 
 @gluon.jit
-def _m1_kv_smem_store_addrs(kv_st_base, w_sub, gid, g_lo, g_hi, tid4, V_SMEM_OFF: gl.constexpr):
+def _m1_kv_smem_store_addrs(kv_st_base, w_sub, gid, g_lo, g_hi, tid4, v_smem_off: gl.constexpr):
     """Compute unified bank-conflict-free SMEM store addrs ``(k_st, v_st)`` for ``K2..K6``."""
     tok_in_sub = w_sub * 8 + gid
     k_st = kv_st_base + tid4 * 1024 + tok_in_sub * 32 + g_hi * 16
     v_st = (
         kv_st_base
-        + V_SMEM_OFF
+        + v_smem_off
         + tid4 * 1024
         + g_lo * 32
         + (w_sub >> 1) * 16
@@ -269,20 +268,20 @@ def _m1_load_kv_burst(
     d_half,
     is_last_d,
     tid4,
-    SPLIT_D: gl.constexpr,
-    PAGE_TOK: gl.constexpr,
-    WPB: gl.constexpr,
-    BPW: gl.constexpr,
+    split_d: gl.constexpr,
+    page_tok: gl.constexpr,
+    wpb: gl.constexpr,
+    bpw: gl.constexpr,
 ):
     """Issue coalesced 128-dim K or V quad-burst global loads for 8 tokens."""
     bs_half = (
         bs_ptr
         + p64 * bs_s0
-        + h_kv64 * (PAGE_TOK * WPB)
-        + t64 * WPB
-        + (d_half.to(gl.int64) * (4 * BPW) if SPLIT_D else 0)
+        + h_kv64 * (page_tok * wpb)
+        + t64 * wpb
+        + (d_half.to(gl.int64) * (4 * bpw) if split_d else 0)
     )
-    return load_128d_local_burst(bs_half, tid4, is_last_d, SPLIT_D, BPW)
+    return load_128d_local_burst(bs_half, tid4, is_last_d, split_d, bpw)
 
 
 @gluon.jit
@@ -296,10 +295,10 @@ def _m1_load_k_and_scales(
     d_half,
     is_last_d,
     tid4,
-    SPLIT_D: gl.constexpr,
-    PAGE_TOK: gl.constexpr,
-    K_WPB: gl.constexpr,
-    K_BPW: gl.constexpr,
+    split_d: gl.constexpr,
+    page_tok: gl.constexpr,
+    k_wpb: gl.constexpr,
+    k_bpw: gl.constexpr,
 ):
     """Load K/V per-token scales and K quad-burst, returning ``(p64, t64, ks, vs, k_burst)``."""
     (
@@ -311,7 +310,7 @@ def _m1_load_k_and_scales(
     vs_w = gl.load(v_scale_ptr + p64 * v_sc_s0 + h_meta_off + t64, mask=val_w, other=0.0)
     k_burst = _m1_load_kv_burst(
         k_bs_ptr, k_bs_s0, p64, t64, h_kv64,
-        d_half, is_last_d, tid4, SPLIT_D, PAGE_TOK, K_WPB, K_BPW,
+        d_half, is_last_d, tid4, split_d, page_tok, k_wpb, k_bpw,
     )  # fmt: skip
     return p64, t64, ks_w, vs_w, k_burst
 
@@ -325,10 +324,10 @@ def _m1_load_v_burst(
     d_half,
     is_last_d,
     tid4,
-    SPLIT_D: gl.constexpr,
-    PAGE_TOK: gl.constexpr,
-    V_WPB: gl.constexpr,
-    V_BPW: gl.constexpr,
+    split_d: gl.constexpr,
+    page_tok: gl.constexpr,
+    v_wpb: gl.constexpr,
+    v_bpw: gl.constexpr,
 ):
     """Load V quad-burst from ``kv_ptrs`` for 8 tokens."""
     (
@@ -337,58 +336,58 @@ def _m1_load_v_burst(
     ) = kv_ptrs  # fmt: skip
     return _m1_load_kv_burst(
         v_bs_ptr, v_bs_s0, p64, t64, h_kv64,
-        d_half, is_last_d, tid4, SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
+        d_half, is_last_d, tid4, split_d, page_tok, v_wpb, v_bpw,
     )  # fmt: skip
 
 
 @gluon.jit
-def _m1_decode_store_k_16b_smem(burst, tid4, k_st, BPW: gl.constexpr, SPLIT_D: gl.constexpr):
+def _m1_decode_store_k_16b_smem(burst, tid4, k_st, bpw: gl.constexpr, split_d: gl.constexpr):
     """Decode all 4 kpairs of K locally and ``STS.128`` 16B-XOR-swizzled for ``ldmatrix.x4``."""
-    w_ov = decode_local_overlap_word(burst[0], burst[6], tid4, SPLIT_D)
-    d0, d1 = decode_local_pair(burst, w_ov, 0, BPW)
-    d2, d3 = decode_local_pair(burst, w_ov, 1, BPW)
+    w_ov = decode_local_overlap_word(burst[0], burst[6], tid4, split_d)
+    d0, d1 = decode_local_pair(burst, w_ov, 0, bpw)
+    d2, d3 = decode_local_pair(burst, w_ov, 1, bpw)
     sts_v4_u32(k_st, d0, d1, d2, d3, 0)
     sched_barrier()
-    d4, d5 = decode_local_pair(burst, w_ov, 2, BPW)
-    d6, d7 = decode_local_pair(burst, w_ov, 3, BPW)
+    d4, d5 = decode_local_pair(burst, w_ov, 2, bpw)
+    d6, d7 = decode_local_pair(burst, w_ov, 3, bpw)
     sts_v4_u32(k_st ^ 16, d4, d5, d6, d7, 0)
     sched_barrier()
 
 
 @gluon.jit
 def _m1_decode_transpose_store_v_smem(
-    burst, tid4, g_lo, v_st, BPW: gl.constexpr, SPLIT_D: gl.constexpr
+    burst, tid4, g_lo, v_st, bpw: gl.constexpr, split_d: gl.constexpr
 ):
     """Decode 4 kpairs of V locally, 4x4-byte transpose, and store dim-major for ``ldmatrix``."""
     sel_tr1 = gl.where((g_lo & 1) == 0, 0x6240, 0x3715).to(gl.uint32)
     sel_tr2 = gl.where(g_lo < 2, 0x5410, 0x3276).to(gl.uint32)
-    w_ov = decode_local_overlap_word(burst[0], burst[6], tid4, SPLIT_D)
+    w_ov = decode_local_overlap_word(burst[0], burst[6], tid4, split_d)
     v_st1 = v_st ^ 16
     for pair_i in gl.static_range(4):
-        d0, d1 = decode_local_pair(burst, w_ov, pair_i, BPW)
+        d0, d1 = decode_local_pair(burst, w_ov, pair_i, bpw)
         sts_u32(v_st, transpose_4x4_bytes_gid(d0, sel_tr1, sel_tr2), pair_i * 256)
         sts_u32(v_st1, transpose_4x4_bytes_gid(d1, sel_tr1, sel_tr2), pair_i * 256 + 128)
         sched_barrier()
 
 
 @gluon.jit
-def _pack_burst_le4(burst, BPW: gl.constexpr, SPLIT_D: gl.constexpr):
+def _pack_burst_le4(burst, bpw: gl.constexpr, split_d: gl.constexpr):
     """Strip unused alias slots from a ``BPW <= 5`` burst before carrying across phis."""
-    return burst[:BPW] + ((burst[6],) if SPLIT_D else ())
+    return burst[:bpw] + ((burst[6],) if split_d else ())
 
 
 @gluon.jit
-def _unpack_burst_le4(packed, BPW: gl.constexpr, SPLIT_D: gl.constexpr):
+def _unpack_burst_le4(packed, bpw: gl.constexpr, split_d: gl.constexpr):
     """Restore the 7-tuple burst layout expected by K/V decode helpers."""
     w0 = packed[0]
-    w_end = packed[BPW] if SPLIT_D else w0
-    return packed[:BPW] + (w0,) * (6 - BPW) + (w_end,)
+    w_end = packed[bpw] if split_d else w0
+    return packed[:bpw] + (w0,) * (6 - bpw) + (w_end,)
 
 
 @gluon.jit
-def _zero_burst_le4(zero_u32, BPW: gl.constexpr, SPLIT_D: gl.constexpr):
+def _zero_burst_le4(zero_u32, bpw: gl.constexpr, split_d: gl.constexpr):
     """Return a zero-initialized packed burst matching ``_pack_burst_le4``."""
-    return (zero_u32,) * (BPW + (1 if SPLIT_D else 0))
+    return (zero_u32,) * (bpw + (1 if split_d else 0))
 
 
 @gluon.jit
@@ -398,24 +397,24 @@ def _m1_prefetch_tok_meta(
     tbl,
     sp_win,
     zero_u32,
-    PAGE_TOK: gl.constexpr,
-    IS_SPARSE_BLK4: gl.constexpr,
-    HAS_PAGE_TABLE: gl.constexpr,
-    HAS_SPARSE_WINDOW: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
-    HAS_UNION_MASK: gl.constexpr,
-    MASK_WORDS: gl.constexpr,
+    page_tok: gl.constexpr,
+    is_sparse_blk4: gl.constexpr,
+    has_page_table: gl.constexpr,
+    has_sparse_window: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
+    has_union_mask: gl.constexpr,
+    mask_words: gl.constexpr,
 ):
     """Hop 1: issue page/block-table resolution and optional union-mask loads for 8 tokens/warp."""
     active_items, num_pool_pages, max_pages, pt_row, pt_sp, bt_row, um_row = tbl
     sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = sp_win
-    if HAS_UNION_MASK:
+    if has_union_mask:
         blk4_slot_w = tile_idx * _M1_TILE_BLKS4 + (tok_w >> 2)
         in_blks_w = blk4_slot_w < active_items
         um_word_w = (
             blk4_slot_w * 4 + (tok_w & 3)
-            if MASK_WORDS == 4
+            if mask_words == 4
             else (blk4_slot_w * 2 + ((tok_w >> 1) & 1))
         )
         raw_um_w = gl.load(
@@ -428,8 +427,8 @@ def _m1_prefetch_tok_meta(
     pid_w, tip_w, val_w = _resolve_tok8(
         tile_idx, tok_w, active_items, num_pool_pages, max_pages,
         pt_row, pt_sp, bt_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
-        _M1_TILE_TOK, _M1_TILE_BLKS4, PAGE_TOK, PAGE_TOK // 4,
-        IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        _M1_TILE_TOK, _M1_TILE_BLKS4, page_tok, page_tok // 4,
+        is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
     )  # fmt: skip
     return pid_w, tip_w, val_w, raw_um_w
 
@@ -443,30 +442,30 @@ def _m1_prefetch_kv_payload(
     kv_ptrs,
     d_half,
     tid4,
-    PAGE_TOK: gl.constexpr,
-    K_WPB: gl.constexpr,
-    V_WPB: gl.constexpr,
-    K_BPW: gl.constexpr,
-    V_BPW: gl.constexpr,
-    SPLIT_D: gl.constexpr,
+    page_tok: gl.constexpr,
+    k_wpb: gl.constexpr,
+    v_wpb: gl.constexpr,
+    k_bpw: gl.constexpr,
+    v_bpw: gl.constexpr,
+    split_d: gl.constexpr,
 ):
     """Hop 2: issue coalesced K/V scale and bitstream burst global loads for ``BPW <= 4``."""
     is_last_d = d_half == 1
     h_kv64 = h_kv.to(gl.int64)
-    h_meta_off = h_kv64 * PAGE_TOK
+    h_meta_off = h_kv64 * page_tok
     p64, t64, ks_w, vs_w, k_burst = _m1_load_k_and_scales(
         pid_w, tip_w, val_w, h_kv64, h_meta_off, kv_ptrs, d_half, is_last_d, tid4,
-        SPLIT_D, PAGE_TOK, K_WPB, K_BPW,
+        split_d, page_tok, k_wpb, k_bpw,
     )  # fmt: skip
     v_burst = _m1_load_v_burst(
         p64, t64, h_kv64, kv_ptrs, d_half, is_last_d, tid4,
-        SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
+        split_d, page_tok, v_wpb, v_bpw,
     )  # fmt: skip
     return (
         ks_w,
         vs_w,
-        _pack_burst_le4(k_burst, K_BPW, SPLIT_D),
-        _pack_burst_le4(v_burst, V_BPW, SPLIT_D),
+        _pack_burst_le4(k_burst, k_bpw, split_d),
+        _pack_burst_le4(v_burst, v_bpw, split_d),
     )
 
 
@@ -481,13 +480,13 @@ def _m1_store_stage_meta(
     lane,
     tid4,
     meta_addr,
-    SPLIT_D: gl.constexpr,
-    HAS_UNION_MASK: gl.constexpr,
-    MASK_WORDS: gl.constexpr,
+    split_d: gl.constexpr,
+    has_union_mask: gl.constexpr,
+    mask_words: gl.constexpr,
 ):
     """Write per-token K/V scale, valid bias, 8-token V-max, and optional union mask to SMEM."""
-    UM_OFF: gl.constexpr = 1152 if SPLIT_D else 1024
-    SINK_OFF: gl.constexpr = UM_OFF + _M1_TILE_TOK * (4 if MASK_WORDS == 4 else 2)
+    um_off: gl.constexpr = 1152 if split_d else 1024
+    sink_off: gl.constexpr = um_off + _M1_TILE_TOK * (4 if mask_words == 4 else 2)
     vb_w = gl.where(val_w, 0.0, -float("inf"))
     v_wmax = gid8_max_f32(vs_w)
 
@@ -501,7 +500,7 @@ def _m1_store_stage_meta(
             gl.where(tid4 == 2, st_m + _M1_VB_OFF, st_m + _M1_VM_OFF),
         ),
     )
-    m_a = gl.where(d_half == 0, m_a_raw, meta_addr + 1024 + lane * 4) if SPLIT_D else m_a_raw
+    m_a = gl.where(d_half == 0, m_a_raw, meta_addr + 1024 + lane * 4) if split_d else m_a_raw
     m_v = gl.where(
         tid4 == 0,
         ks_w.to(gl.uint32, bitcast=True),
@@ -517,18 +516,18 @@ def _m1_store_stage_meta(
     )
     sts_u32(m_a, m_v, 0)
 
-    if HAS_UNION_MASK:
-        if MASK_WORDS == 4:
-            is_rep = ((d_half == 0) & (tid4 == 0)) if SPLIT_D else (tid4 == 0)
-            st_um = meta_addr + UM_OFF + tok_w * 4
+    if has_union_mask:
+        if mask_words == 4:
+            is_rep = ((d_half == 0) & (tid4 == 0)) if split_d else (tid4 == 0)
+            st_um = meta_addr + um_off + tok_w * 4
         else:
             is_rep = (
                 (((tok_w & 1) == 0) & (d_half == 0) & (tid4 == 0))
-                if SPLIT_D
+                if split_d
                 else (((tok_w & 1) == 0) & (tid4 == 0))
             )
-            st_um = meta_addr + UM_OFF + (tok_w >> 1) * 4
-        sts_u32(gl.where(is_rep, st_um, meta_addr + SINK_OFF + lane * 4), raw_um_w, 0)
+            st_um = meta_addr + um_off + (tok_w >> 1) * 4
+        sts_u32(gl.where(is_rep, st_um, meta_addr + sink_off + lane * 4), raw_um_w, 0)
         sched_barrier()
 
 
@@ -547,51 +546,51 @@ def _m1_stage_8tok_pass(
     k_st,
     v_st,
     zero_u32,
-    PAGE_TOK: gl.constexpr,
-    K_WPB: gl.constexpr,
-    V_WPB: gl.constexpr,
-    K_BPW: gl.constexpr,
-    V_BPW: gl.constexpr,
-    SPLIT_D: gl.constexpr,
-    IS_SPARSE_BLK4: gl.constexpr,
-    HAS_PAGE_TABLE: gl.constexpr,
-    HAS_SPARSE_WINDOW: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
-    HAS_UNION_MASK: gl.constexpr,
-    MASK_WORDS: gl.constexpr,
-    OVERLAP_V_LOAD: gl.constexpr,
+    page_tok: gl.constexpr,
+    k_wpb: gl.constexpr,
+    v_wpb: gl.constexpr,
+    k_bpw: gl.constexpr,
+    v_bpw: gl.constexpr,
+    split_d: gl.constexpr,
+    is_sparse_blk4: gl.constexpr,
+    has_page_table: gl.constexpr,
+    has_sparse_window: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
+    has_union_mask: gl.constexpr,
+    mask_words: gl.constexpr,
+    overlap_v_load: gl.constexpr,
 ):
     """Cooperatively load, decode, transpose V, and stage 8 tokens/warp into SMEM."""
     is_last_d = d_half == 1
     g_lo = (lane >> 2) & 3
     pid_w, tip_w, val_w, raw_um_w = _m1_prefetch_tok_meta(
-        tile_idx, tok_w, tbl, sp_win, zero_u32, PAGE_TOK,
-        IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
-        HAS_UNION_MASK, MASK_WORDS,
+        tile_idx, tok_w, tbl, sp_win, zero_u32, page_tok,
+        is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
+        has_union_mask, mask_words,
     )  # fmt: skip
     h_kv64 = h_kv.to(gl.int64)
-    h_meta_off = h_kv64 * PAGE_TOK
+    h_meta_off = h_kv64 * page_tok
     p64, t64, ks_w, vs_w, k_burst = _m1_load_k_and_scales(
         pid_w, tip_w, val_w, h_kv64, h_meta_off, kv_ptrs, d_half, is_last_d, tid4,
-        SPLIT_D, PAGE_TOK, K_WPB, K_BPW,
+        split_d, page_tok, k_wpb, k_bpw,
     )  # fmt: skip
-    if OVERLAP_V_LOAD:
+    if overlap_v_load:
         v_burst = _m1_load_v_burst(
             p64, t64, h_kv64, kv_ptrs, d_half, is_last_d, tid4,
-            SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
+            split_d, page_tok, v_wpb, v_bpw,
         )  # fmt: skip
     _m1_store_stage_meta(
         tok_w, val_w, raw_um_w, ks_w, vs_w, d_half, lane, tid4, meta_addr,
-        SPLIT_D, HAS_UNION_MASK, MASK_WORDS,
+        split_d, has_union_mask, mask_words,
     )  # fmt: skip
-    _m1_decode_store_k_16b_smem(k_burst, tid4, k_st, K_BPW, SPLIT_D)
-    if not OVERLAP_V_LOAD:
+    _m1_decode_store_k_16b_smem(k_burst, tid4, k_st, k_bpw, split_d)
+    if not overlap_v_load:
         v_burst = _m1_load_v_burst(
             p64, t64, h_kv64, kv_ptrs, d_half, is_last_d, tid4,
-            SPLIT_D, PAGE_TOK, V_WPB, V_BPW,
+            split_d, page_tok, v_wpb, v_bpw,
         )  # fmt: skip
-    _m1_decode_transpose_store_v_smem(v_burst, tid4, g_lo, v_st, V_BPW, SPLIT_D)
+    _m1_decode_transpose_store_v_smem(v_burst, tid4, g_lo, v_st, v_bpw, split_d)
     sched_barrier()
 
 
@@ -601,43 +600,43 @@ def _m1_qk_subtile(
     q_ldm_addr,
     k_ldm_addr,
     zero_i32,
-    SUB_OFF: gl.constexpr,
-    FULL_D256: gl.constexpr,
-    Q_ALL_SMEM: gl.constexpr = False,
+    sub_off: gl.constexpr,
+    full_d256: gl.constexpr,
+    q_all_smem: gl.constexpr = False,
 ):
     """Compute 16x32 INT32 QK subtile (4 kpairs or full-D=256 8 kpairs with SMEM Q)."""
-    N_KP: gl.constexpr = 8 if FULL_D256 else 4
+    n_kp: gl.constexpr = 8 if full_d256 else 4
     qk0 = (zero_i32, zero_i32, zero_i32, zero_i32)
     qk1 = (zero_i32, zero_i32, zero_i32, zero_i32)
     qk2 = (zero_i32, zero_i32, zero_i32, zero_i32)
     qk3 = (zero_i32, zero_i32, zero_i32, zero_i32)
-    kb0_0, kb1_0, kb0_1, kb1_1 = ldmatrix_x4_shared(k_ldm_addr, SUB_OFF + 0)
-    kb0_2, kb1_2, kb0_3, kb1_3 = ldmatrix_x4_shared(k_ldm_addr, SUB_OFF + 512)
-    if Q_ALL_SMEM:
+    kb0_0, kb1_0, kb0_1, kb1_1 = ldmatrix_x4_shared(k_ldm_addr, sub_off + 0)
+    kb0_2, kb1_2, kb0_3, kb1_3 = ldmatrix_x4_shared(k_ldm_addr, sub_off + 512)
+    if q_all_smem:
         qa0, qa1, qa2, qa3 = ldmatrix_x4_shared(q_ldm_addr, 0)
-    for kp in gl.static_range(N_KP):
-        if not Q_ALL_SMEM:
+    for kp in gl.static_range(n_kp):
+        if not q_all_smem:
             if kp < 4:
                 qa0, qa1, qa2, qa3 = q_frags[kp]
             else:
                 qa0, qa1, qa2, qa3 = ldmatrix_x4_shared(q_ldm_addr, (kp - 4) * 512)
         qk0 = mma_m16n8k32_s8s8(qa0, qa1, qa2, qa3, kb0_0, kb1_0, qk0[0], qk0[1], qk0[2], qk0[3])
         qk1 = mma_m16n8k32_s8s8(qa0, qa1, qa2, qa3, kb0_1, kb1_1, qk1[0], qk1[1], qk1[2], qk1[3])
-        if kp < N_KP - 1:
+        if kp < n_kp - 1:
             kb0_0, kb1_0, kb0_1, kb1_1 = ldmatrix_x4_shared(
                 k_ldm_addr,
-                SUB_OFF + ((kp + 1) // 4) * 8192 + ((kp + 1) % 4) * 1024 + 0,
+                sub_off + ((kp + 1) // 4) * 8192 + ((kp + 1) % 4) * 1024 + 0,
             )
-        if Q_ALL_SMEM and kp < N_KP - 1:
+        if q_all_smem and kp < n_kp - 1:
             qa_n0, qa_n1, qa_n2, qa_n3 = ldmatrix_x4_shared(q_ldm_addr, (kp + 1) * 512)
         qk2 = mma_m16n8k32_s8s8(qa0, qa1, qa2, qa3, kb0_2, kb1_2, qk2[0], qk2[1], qk2[2], qk2[3])
         qk3 = mma_m16n8k32_s8s8(qa0, qa1, qa2, qa3, kb0_3, kb1_3, qk3[0], qk3[1], qk3[2], qk3[3])
-        if kp < N_KP - 1:
+        if kp < n_kp - 1:
             kb0_2, kb1_2, kb0_3, kb1_3 = ldmatrix_x4_shared(
                 k_ldm_addr,
-                SUB_OFF + ((kp + 1) // 4) * 8192 + ((kp + 1) % 4) * 1024 + 512,
+                sub_off + ((kp + 1) // 4) * 8192 + ((kp + 1) % 4) * 1024 + 512,
             )
-        if Q_ALL_SMEM and kp < N_KP - 1:
+        if q_all_smem and kp < n_kp - 1:
             qa0, qa1, qa2, qa3 = qa_n0, qa_n1, qa_n2, qa_n3
     return qk0, qk1, qk2, qk3
 
@@ -651,9 +650,9 @@ def _m1_scale_sg(
     win,
     sub: gl.constexpr,
     sg: gl.constexpr,
-    HAS_WINDOW: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
+    has_window: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
 ):
     """Load subgroup ``sg`` K-scale/valid-bias from MODE 1 meta SMEM and scale+mask QK."""
     q_scale0, q_scale1 = q_scales
@@ -665,17 +664,17 @@ def _m1_scale_sg(
     tok_even: gl.constexpr = sub * 32 + sg * 8
     return _scale_mask_qk4(
         qk, q_scale0, q_scale1, ks_e, ks_o, vb_e, vb_o, tok_even,
-        rel_lo0, rel_hi0, rel_lo1, rel_hi1, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        rel_lo0, rel_hi0, rel_lo1, rel_hi1, has_window, has_win_left, has_win_right,
     )  # fmt: skip
 
 
 @gluon.jit
-def _m1_mask_union_sg(scores, um_rd, row_bits, sg: gl.constexpr, MASK_WORDS: gl.constexpr):
+def _m1_mask_union_sg(scores, um_rd, row_bits, sg: gl.constexpr, mask_words: gl.constexpr):
     """Apply MODE 1 per-token union+window bitmasks loaded from SMEM to 4 subgroup scores."""
     row0_bit, row1_bit = row_bits
     neg_inf = -float("inf")
     s0, s1, s2, s3 = scores
-    if MASK_WORDS == 4:
+    if mask_words == 4:
         um_e, um_o = lds_v2_u32(um_rd, sg * 32)
         s0 = gl.where((um_e & row0_bit) != 0, s0, neg_inf)
         s1 = gl.where((um_o & row0_bit) != 0, s1, neg_inf)
@@ -705,37 +704,37 @@ def _m1_scale_mask_subtile(
     win,
     row_bits,
     sub: gl.constexpr,
-    SPLIT_D: gl.constexpr,
-    HAS_WINDOW: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
-    HAS_UNION_MASK: gl.constexpr,
-    MASK_WORDS: gl.constexpr,
+    split_d: gl.constexpr,
+    has_window: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
+    has_union_mask: gl.constexpr,
+    mask_words: gl.constexpr,
 ):
     """Scale, window-mask, and optional union-mask one 32-token subtile of INT32 QK scores."""
-    UM_OFF: gl.constexpr = 1152 if SPLIT_D else 1024
+    um_off: gl.constexpr = 1152 if split_d else 1024
     ks_rd = meta_addr + (_M1_KS_OFF + sub * 128) + tid4 * 8
     vb_rd = meta_addr + (_M1_VB_OFF + sub * 128) + tid4 * 8
     s0 = _m1_scale_sg(
-        qk0, q_scales, ks_rd, vb_rd, win, sub, 0, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT
+        qk0, q_scales, ks_rd, vb_rd, win, sub, 0, has_window, has_win_left, has_win_right
     )
     s1 = _m1_scale_sg(
-        qk1, q_scales, ks_rd, vb_rd, win, sub, 1, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT
+        qk1, q_scales, ks_rd, vb_rd, win, sub, 1, has_window, has_win_left, has_win_right
     )
     s2 = _m1_scale_sg(
-        qk2, q_scales, ks_rd, vb_rd, win, sub, 2, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT
+        qk2, q_scales, ks_rd, vb_rd, win, sub, 2, has_window, has_win_left, has_win_right
     )
     s3 = _m1_scale_sg(
-        qk3, q_scales, ks_rd, vb_rd, win, sub, 3, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT
+        qk3, q_scales, ks_rd, vb_rd, win, sub, 3, has_window, has_win_left, has_win_right
     )
-    if HAS_UNION_MASK:
+    if has_union_mask:
         um_rd = meta_addr + (
-            (UM_OFF + sub * 128) + tid4 * 8 if MASK_WORDS == 4 else (UM_OFF + sub * 64) + tid4 * 4
+            (um_off + sub * 128) + tid4 * 8 if mask_words == 4 else (um_off + sub * 64) + tid4 * 4
         )
-        s0 = _m1_mask_union_sg(s0, um_rd, row_bits, 0, MASK_WORDS)
-        s1 = _m1_mask_union_sg(s1, um_rd, row_bits, 1, MASK_WORDS)
-        s2 = _m1_mask_union_sg(s2, um_rd, row_bits, 2, MASK_WORDS)
-        s3 = _m1_mask_union_sg(s3, um_rd, row_bits, 3, MASK_WORDS)
+        s0 = _m1_mask_union_sg(s0, um_rd, row_bits, 0, mask_words)
+        s1 = _m1_mask_union_sg(s1, um_rd, row_bits, 1, mask_words)
+        s2 = _m1_mask_union_sg(s2, um_rd, row_bits, 2, mask_words)
+        s3 = _m1_mask_union_sg(s3, um_rd, row_bits, 3, mask_words)
     return s0, s1, s2, s3
 
 
@@ -751,22 +750,22 @@ def _m1_qk_tile_64tok(
     zero_i32,
     win,
     row_bits,
-    FULL_D256: gl.constexpr,
-    SPLIT_D: gl.constexpr,
-    META_SPLIT_D: gl.constexpr,
-    HAS_WINDOW: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
-    HAS_UNION_MASK: gl.constexpr,
-    MASK_WORDS: gl.constexpr,
-    Q_ALL_SMEM: gl.constexpr = False,
+    full_d256: gl.constexpr,
+    split_d: gl.constexpr,
+    meta_split_d: gl.constexpr,
+    has_window: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
+    has_union_mask: gl.constexpr,
+    mask_words: gl.constexpr,
+    q_all_smem: gl.constexpr = False,
 ):
     """Compute scaled/masked 64-token QK scores (128d, Split-D exchange, or full 256d)."""
     st_qk0, rd_qk0, st_qk1, rd_qk1 = qk_exch
     qk0, qk1, qk2, qk3 = _m1_qk_subtile(
-        q_frags, q_ldm_addr, k_ldm_addr, zero_i32, 0, FULL_D256, Q_ALL_SMEM
+        q_frags, q_ldm_addr, k_ldm_addr, zero_i32, 0, full_d256, q_all_smem
     )
-    if SPLIT_D:
+    if split_d:
         _store_qk4_smem(st_qk0, qk0, 0)
         _store_qk4_smem(st_qk0, qk1, 512)
         _store_qk4_smem(st_qk0, qk2, 1024)
@@ -787,7 +786,7 @@ def _m1_qk_tile_64tok(
             _sum_qk4_from_smem(st_qk0, rd_qk0, 1024),
             _sum_qk4_from_smem(st_qk0, rd_qk0, 1536),
             q_scales, meta_addr, tid4, win, row_bits,
-            0, META_SPLIT_D, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, MASK_WORDS,
+            0, meta_split_d, has_window, has_win_left, has_win_right, has_union_mask, mask_words,
         )  # fmt: skip
         gl.barrier()
         s4, s5, s6, s7 = _m1_scale_mask_subtile(
@@ -796,19 +795,19 @@ def _m1_qk_tile_64tok(
             _sum_qk4_from_smem(st_qk1, rd_qk1, 1024),
             _sum_qk4_from_smem(st_qk1, rd_qk1, 1536),
             q_scales, meta_addr, tid4, win, row_bits,
-            1, META_SPLIT_D, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, MASK_WORDS,
+            1, meta_split_d, has_window, has_win_left, has_win_right, has_union_mask, mask_words,
         )  # fmt: skip
     else:
         s0, s1, s2, s3 = _m1_scale_mask_subtile(
             qk0, qk1, qk2, qk3, q_scales, meta_addr, tid4, win, row_bits,
-            0, META_SPLIT_D, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, MASK_WORDS,
+            0, meta_split_d, has_window, has_win_left, has_win_right, has_union_mask, mask_words,
         )  # fmt: skip
         qk4, qk5, qk6, qk7 = _m1_qk_subtile(
-            q_frags, q_ldm_addr, k_ldm_addr, zero_i32, _M1_SUB_BYTES, FULL_D256, Q_ALL_SMEM
+            q_frags, q_ldm_addr, k_ldm_addr, zero_i32, _M1_SUB_BYTES, full_d256, q_all_smem
         )
         s4, s5, s6, s7 = _m1_scale_mask_subtile(
             qk4, qk5, qk6, qk7, q_scales, meta_addr, tid4, win, row_bits,
-            1, META_SPLIT_D, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_UNION_MASK, MASK_WORDS,
+            1, meta_split_d, has_window, has_win_left, has_win_right, has_union_mask, mask_words,
         )  # fmt: skip
     return (s0, s1, s2, s3, s4, s5, s6, s7)
 
@@ -893,16 +892,16 @@ def _chain_pv_ldm_addr(addr, acc, zero_mask):
 
 @gluon.jit
 def _m1_pv_update_kpair_64tok(
-    acc_kp, p_frags, k_ldm_addr, pv_weights, zero_i32, V_SMEM_OFF: gl.constexpr, kp: gl.constexpr
+    acc_kp, p_frags, k_ldm_addr, pv_weights, zero_i32, v_smem_off: gl.constexpr, kp: gl.constexpr
 ):
     """Accumulate 64-token INT32 PV via ``ldmatrix.x4`` and fuse into 16 FP32 accumulators once."""
     p_a0, p_a1, p_a2, p_a3, p_b0, p_b1, p_b2, p_b3 = p_frags
     old_w0, old_w1, pv_sc0, pv_sc1 = pv_weights
-    va0, va1, vb0, vb1 = ldmatrix_x4_shared(k_ldm_addr, V_SMEM_OFF + 0 + kp * 1024 + 0)
+    va0, va1, vb0, vb1 = ldmatrix_x4_shared(k_ldm_addr, v_smem_off + 0 + kp * 1024 + 0)
     pva0 = mma_m16n8k32_u8s8(
         p_a0, p_a1, p_a2, p_a3, va0, va1, zero_i32, zero_i32, zero_i32, zero_i32
     )
-    wa0, wa1, wb0, wb1 = ldmatrix_x4_shared(k_ldm_addr, V_SMEM_OFF + 4096 + kp * 1024 + 0)
+    wa0, wa1, wb0, wb1 = ldmatrix_x4_shared(k_ldm_addr, v_smem_off + 4096 + kp * 1024 + 0)
     pvb0 = mma_m16n8k32_u8s8(
         p_a0, p_a1, p_a2, p_a3, vb0, vb1, zero_i32, zero_i32, zero_i32, zero_i32
     )
@@ -918,11 +917,11 @@ def _m1_pv_update_kpair_64tok(
     )  # fmt: skip
     sched_barrier()
 
-    va2, va3, vb2, vb3 = ldmatrix_x4_shared(k_ldm_addr, V_SMEM_OFF + 0 + kp * 1024 + 512)
+    va2, va3, vb2, vb3 = ldmatrix_x4_shared(k_ldm_addr, v_smem_off + 0 + kp * 1024 + 512)
     pva1 = mma_m16n8k32_u8s8(
         p_a0, p_a1, p_a2, p_a3, va2, va3, zero_i32, zero_i32, zero_i32, zero_i32
     )
-    wa2, wa3, wb2, wb3 = ldmatrix_x4_shared(k_ldm_addr, V_SMEM_OFF + 4096 + kp * 1024 + 512)
+    wa2, wa3, wb2, wb3 = ldmatrix_x4_shared(k_ldm_addr, v_smem_off + 4096 + kp * 1024 + 512)
     pvb1 = mma_m16n8k32_u8s8(
         p_a0, p_a1, p_a2, p_a3, vb2, vb3, zero_i32, zero_i32, zero_i32, zero_i32
     )
@@ -948,34 +947,34 @@ def _m1_pv_half_64tok(
     pv_weights,
     zero_i32,
     zero_mask,
-    V_SMEM_OFF: gl.constexpr,
-    CHAIN_PV: gl.constexpr,
+    v_smem_off: gl.constexpr,
+    chain_pv: gl.constexpr,
 ):
     """Run one 128-dim half (4 kpairs) of 64-token PV, returning updated accs and next LDSM addr."""
     acc0, acc1, acc2, acc3 = accs
-    if CHAIN_PV:
+    if chain_pv:
         acc0 = _m1_pv_update_kpair_64tok(
-            acc0, p_frags, pv_addr, pv_weights, zero_i32, V_SMEM_OFF, 0
+            acc0, p_frags, pv_addr, pv_weights, zero_i32, v_smem_off, 0
         )
         pv1 = _chain_pv_ldm_addr(pv_addr, acc0, zero_mask)
-        acc1 = _m1_pv_update_kpair_64tok(acc1, p_frags, pv1, pv_weights, zero_i32, V_SMEM_OFF, 1)
+        acc1 = _m1_pv_update_kpair_64tok(acc1, p_frags, pv1, pv_weights, zero_i32, v_smem_off, 1)
         pv2 = _chain_pv_ldm_addr(pv1, acc1, zero_mask)
-        acc2 = _m1_pv_update_kpair_64tok(acc2, p_frags, pv2, pv_weights, zero_i32, V_SMEM_OFF, 2)
+        acc2 = _m1_pv_update_kpair_64tok(acc2, p_frags, pv2, pv_weights, zero_i32, v_smem_off, 2)
         pv3 = _chain_pv_ldm_addr(pv2, acc2, zero_mask)
-        acc3 = _m1_pv_update_kpair_64tok(acc3, p_frags, pv3, pv_weights, zero_i32, V_SMEM_OFF, 3)
+        acc3 = _m1_pv_update_kpair_64tok(acc3, p_frags, pv3, pv_weights, zero_i32, v_smem_off, 3)
         pv_next = _chain_pv_ldm_addr(pv3, acc3, zero_mask)
     else:
         acc0 = _m1_pv_update_kpair_64tok(
-            acc0, p_frags, pv_addr, pv_weights, zero_i32, V_SMEM_OFF, 0
+            acc0, p_frags, pv_addr, pv_weights, zero_i32, v_smem_off, 0
         )
         acc1 = _m1_pv_update_kpair_64tok(
-            acc1, p_frags, pv_addr, pv_weights, zero_i32, V_SMEM_OFF, 1
+            acc1, p_frags, pv_addr, pv_weights, zero_i32, v_smem_off, 1
         )
         acc2 = _m1_pv_update_kpair_64tok(
-            acc2, p_frags, pv_addr, pv_weights, zero_i32, V_SMEM_OFF, 2
+            acc2, p_frags, pv_addr, pv_weights, zero_i32, v_smem_off, 2
         )
         acc3 = _m1_pv_update_kpair_64tok(
-            acc3, p_frags, pv_addr, pv_weights, zero_i32, V_SMEM_OFF, 3
+            acc3, p_frags, pv_addr, pv_weights, zero_i32, v_smem_off, 3
         )
         pv_next = pv_addr
     return (acc0, acc1, acc2, acc3), pv_next
@@ -991,17 +990,17 @@ def _m1_pv_tile_64tok(
     zero_i32,
     softmax_done,
     zero_mask,
-    V_SMEM_OFF: gl.constexpr,
-    CHAIN_PV: gl.constexpr,
-    FULL_D256: gl.constexpr,
+    v_smem_off: gl.constexpr,
+    chain_pv: gl.constexpr,
+    full_d256: gl.constexpr,
 ):
     """Run 64-token PV (4 kpairs for 128d/Split-D, or 8 kpairs for full 256d)."""
-    pv0 = (k_ldm_addr ^ (softmax_done & zero_mask)) if (CHAIN_PV or FULL_D256) else k_ldm_addr
+    pv0 = (k_ldm_addr ^ (softmax_done & zero_mask)) if (chain_pv or full_d256) else k_ldm_addr
     accs, pv_next = _m1_pv_half_64tok(
-        accs, p_frags, pv0, pv_weights, zero_i32, zero_mask, V_SMEM_OFF, CHAIN_PV or FULL_D256
+        accs, p_frags, pv0, pv_weights, zero_i32, zero_mask, v_smem_off, chain_pv or full_d256
     )
-    if FULL_D256:
+    if full_d256:
         accs_hi, _ = _m1_pv_half_64tok(
-            accs_hi, p_frags, pv_next, pv_weights, zero_i32, zero_mask, V_SMEM_OFF + 8192, True
+            accs_hi, p_frags, pv_next, pv_weights, zero_i32, zero_mask, v_smem_off + 8192, True
         )
     return accs, accs_hi

@@ -1,8 +1,7 @@
 """Shared NVIDIA SM80+ Gluon device helpers for Trellis KV attention kernels."""
 
-# Gluon JIT helpers use uppercase constexpr conventions, wide pointer signatures, and
+# Gluon JIT helpers use wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: N803, N806
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -41,23 +40,23 @@ def _resolve_tok8(
     sp_rem_lo,
     sp_blk_hi,
     sp_rem_hi,
-    TILE_TOK: gl.constexpr,
-    TILE_BLKS4: gl.constexpr,
-    PAGE_TOK: gl.constexpr,
-    BLKS4_PER_PAGE: gl.constexpr,
-    IS_SPARSE_BLK4: gl.constexpr,
-    HAS_PAGE_TABLE: gl.constexpr,
-    HAS_SPARSE_WINDOW: gl.constexpr = False,
-    HAS_WIN_LEFT: gl.constexpr = False,
-    HAS_WIN_RIGHT: gl.constexpr = False,
+    tile_tok: gl.constexpr,
+    tile_blks4: gl.constexpr,
+    page_tok: gl.constexpr,
+    blks4_per_page: gl.constexpr,
+    is_sparse_blk4: gl.constexpr,
+    has_page_table: gl.constexpr,
+    has_sparse_window: gl.constexpr = False,
+    has_win_left: gl.constexpr = False,
+    has_win_right: gl.constexpr = False,
 ):
     """Resolve compact int32 ``(page_id, tok_in_page, tok_valid)`` for one token per ``gid``."""
-    LOG2_PT: gl.constexpr = (
-        2 if PAGE_TOK == 4 else (4 if PAGE_TOK == 16 else (5 if PAGE_TOK == 32 else 6))
+    log2_pt: gl.constexpr = (
+        2 if page_tok == 4 else (4 if page_tok == 16 else (5 if page_tok == 32 else 6))
     )
-    LOG2_B4: gl.constexpr = LOG2_PT - 2
-    if IS_SPARSE_BLK4:
-        blk4_slot = tile_idx * TILE_BLKS4 + (tok_in_tile >> 2)
+    log2_b4: gl.constexpr = log2_pt - 2
+    if is_sparse_blk4:
+        blk4_slot = tile_idx * tile_blks4 + (tok_in_tile >> 2)
         in_blks = blk4_slot < active_items
         raw_blk4 = gl.load(
             bt_row + gl.where(in_blks, blk4_slot, 0).to(gl.int64), mask=in_blks, other=-1
@@ -65,17 +64,17 @@ def _resolve_tok8(
         blk_ok = in_blks & (raw_blk4 >= 0)
         blk_nn = gl.where(blk_ok, raw_blk4, 0)
         tok_in_blk4 = tok_in_tile & 3
-        if HAS_SPARSE_WINDOW:
-            if HAS_WIN_LEFT:
+        if has_sparse_window:
+            if has_win_left:
                 blk_ok = blk_ok & (
                     (blk_nn > sp_blk_lo) | ((blk_nn == sp_blk_lo) & (tok_in_blk4 >= sp_rem_lo))
                 )
-            if HAS_WIN_RIGHT:
+            if has_win_right:
                 blk_ok = blk_ok & (
                     (blk_nn < sp_blk_hi) | ((blk_nn == sp_blk_hi) & (tok_in_blk4 <= sp_rem_hi))
                 )
-        logical_p = blk_nn if LOG2_B4 == 0 else (blk_nn >> LOG2_B4)
-        if HAS_PAGE_TABLE:
+        logical_p = blk_nn if log2_b4 == 0 else (blk_nn >> log2_b4)
+        if has_page_table:
             lp_ok = blk_ok & (logical_p < max_pages)
             raw_page = gl.load(
                 pt_row + gl.where(lp_ok, logical_p, 0).to(gl.int64) * pt_sp,
@@ -90,15 +89,15 @@ def _resolve_tok8(
         tok_in_page = gl.where(
             tok_valid,
             tok_in_blk4
-            if BLKS4_PER_PAGE == 1
-            else (((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | tok_in_blk4),
+            if blks4_per_page == 1
+            else (((blk_nn & (blks4_per_page - 1)) << 2) | tok_in_blk4),
             0,
         )
     else:
-        tok_abs = tile_idx * TILE_TOK + tok_in_tile
+        tok_abs = tile_idx * tile_tok + tok_in_tile
         in_seq = tok_abs < active_items
-        logical_p = gl.where(in_seq, tok_abs >> LOG2_PT, 0)
-        if HAS_PAGE_TABLE:
+        logical_p = gl.where(in_seq, tok_abs >> log2_pt, 0)
+        if has_page_table:
             raw_page = gl.load(pt_row + logical_p.to(gl.int64) * pt_sp, mask=in_seq, other=-1).to(
                 gl.int32
             )
@@ -107,7 +106,7 @@ def _resolve_tok8(
         else:
             tok_valid = in_seq & (logical_p < num_pool_pages)
             page_id = gl.where(tok_valid, logical_p, 0)
-        tok_in_page = gl.where(tok_valid, tok_abs & (PAGE_TOK - 1), 0)
+        tok_in_page = gl.where(tok_valid, tok_abs & (page_tok - 1), 0)
     return page_id, tok_in_page, tok_valid
 
 
@@ -132,35 +131,35 @@ def _compute_tile_window_bounds(
     window_left,
     window_right,
     split_k,
-    GQA: gl.constexpr,
-    PACK_GQA: gl.constexpr,
-    IS_SPARSE_BLK4: gl.constexpr,
-    SPARSE_PER_QUERY: gl.constexpr,
-    HAS_WINDOW: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
-    HAS_TAIL_LEN: gl.constexpr,
-    BLOCK_M: gl.constexpr,
-    TILE_TOK: gl.constexpr,
-    TILE_BLKS4: gl.constexpr,
-    PAGE_TOK: gl.constexpr,
+    gqa: gl.constexpr,
+    pack_gqa: gl.constexpr,
+    is_sparse_blk4: gl.constexpr,
+    sparse_per_query: gl.constexpr,
+    has_window: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
+    has_tail_len: gl.constexpr,
+    block_m: gl.constexpr,
+    tile_tok: gl.constexpr,
+    tile_blks4: gl.constexpr,
+    page_tok: gl.constexpr,
 ):
     """Compute Split-KV tile bounds ``[t_start, t_end)`` and per-row sliding window limits."""
-    if IS_SPARSE_BLK4:
-        nb_off = b.to(gl.int64) * nb_sb + (q_idx.to(gl.int64) * nb_sq if SPARSE_PER_QUERY else 0)
+    if is_sparse_blk4:
+        nb_off = b.to(gl.int64) * nb_sb + (q_idx.to(gl.int64) * nb_sq if sparse_per_query else 0)
         active_items = gl.maximum(
             0, gl.minimum(gl.load(num_blocks_ptr + nb_off).to(gl.int32), max_blocks)
         )
-        total_tiles = (active_items + TILE_BLKS4 - 1) // TILE_BLKS4
+        total_tiles = (active_items + tile_blks4 - 1) // tile_blks4
     else:
         active_pages = gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
-        active_items = active_pages * PAGE_TOK
-        total_tiles = (active_items + TILE_TOK - 1) // TILE_TOK
+        active_items = active_pages * page_tok
+        total_tiles = (active_items + tile_tok - 1) // tile_tok
 
-    if HAS_WINDOW:
+    if has_window:
         active_tail = (
             gl.maximum(0, gl.minimum(gl.load(tail_len_ptr + b).to(gl.int32), tail_cap)).to(gl.int64)
-            if HAS_TAIL_LEN
+            if has_tail_len
             else gl.zeros((), dtype=gl.int64)
         )
         zero64 = gl.zeros((), dtype=gl.int64)
@@ -174,30 +173,30 @@ def _compute_tile_window_bounds(
         q_row0_64 = q_row0.to(gl.int64)
         q_row1_64 = q_row1.to(gl.int64)
 
-        if PACK_GQA:
-            q_tile_first = m_block64 * BLOCK_M
-            q_tile_last = gl.minimum(q_tile_first + BLOCK_M, GQA * seq_q64) - 1
+        if pack_gqa:
+            q_tile_first = m_block64 * block_m
+            q_tile_last = gl.minimum(q_tile_first + block_m, gqa * seq_q64) - 1
             same_head = (q_tile_first // seq_q64) == (q_tile_last // seq_q64)
             q_idx_min = gl.where(same_head, q_tile_first % seq_q64, 0)
             q_idx_max = gl.where(same_head, q_tile_last % seq_q64, seq_q64 - 1)
             q_idx_row0 = q_row0_64 % seq_q64
             q_idx_row1 = q_row1_64 % seq_q64
         else:
-            q_idx_min = m_block64 * BLOCK_M
-            q_idx_max = gl.minimum(q_idx_min + BLOCK_M, seq_q64) - 1
+            q_idx_min = m_block64 * block_m
+            q_idx_max = gl.minimum(q_idx_min + block_m, seq_q64) - 1
             q_idx_row0 = q_row0_64
             q_idx_row1 = q_row1_64
 
-        k_min = gl.maximum(0, global_query_start + q_idx_min - eff_wl) if HAS_WIN_LEFT else zero64
+        k_min = gl.maximum(0, global_query_start + q_idx_min - eff_wl) if has_win_left else zero64
         k_max_excl = (
             gl.minimum(frozen_tokens, gl.maximum(0, global_query_start + q_idx_max + eff_wr + 1))
-            if HAS_WIN_RIGHT
+            if has_win_right
             else frozen_tokens
         )
-        vis_t_start = gl.minimum(total_tiles.to(gl.int64), k_min // TILE_TOK).to(gl.int32)
+        vis_t_start = gl.minimum(total_tiles.to(gl.int64), k_min // tile_tok).to(gl.int32)
         vis_t_end = gl.maximum(
             vis_t_start,
-            gl.minimum(total_tiles.to(gl.int64), (k_max_excl + TILE_TOK - 1) // TILE_TOK).to(
+            gl.minimum(total_tiles.to(gl.int64), (k_max_excl + tile_tok - 1) // tile_tok).to(
                 gl.int32
             ),
         )
@@ -210,22 +209,22 @@ def _compute_tile_window_bounds(
         q_pos1 = global_query_start + q_idx_row1
         k_lo0 = (
             gl.maximum(0, gl.minimum(frozen_tokens, q_pos0 - eff_wl)).to(gl.int32)
-            if HAS_WIN_LEFT
+            if has_win_left
             else zero_i32
         )
         k_lo1 = (
             gl.maximum(0, gl.minimum(frozen_tokens, q_pos1 - eff_wl)).to(gl.int32)
-            if HAS_WIN_LEFT
+            if has_win_left
             else zero_i32
         )
         k_hi0 = (
             gl.maximum(-1, gl.minimum(frozen_tokens, q_pos0 + eff_wr)).to(gl.int32)
-            if HAS_WIN_RIGHT
+            if has_win_right
             else zero_i32
         )
         k_hi1 = (
             gl.maximum(-1, gl.minimum(frozen_tokens, q_pos1 + eff_wr)).to(gl.int32)
-            if HAS_WIN_RIGHT
+            if has_win_right
             else zero_i32
         )
     else:
@@ -241,14 +240,14 @@ def _compute_tile_window_bounds(
 
 
 @gluon.jit
-def _load_q_chunk(q_base_ptr, kp: gl.constexpr, HEAD_DIM: gl.constexpr):
+def _load_q_chunk(q_base_ptr, kp: gl.constexpr, head_dim: gl.constexpr):
     """Load one 16x32 INT8 Q fragment ``(a0, a1, a2, a3)`` from a single per-lane base pointer."""
-    ROW8_BYTES: gl.constexpr = 8 * HEAD_DIM
-    KP_BYTES: gl.constexpr = kp * 32
-    a0 = ldg_ca_u32(q_base_ptr, KP_BYTES)
-    a1 = ldg_ca_u32(q_base_ptr, ROW8_BYTES + KP_BYTES)
-    a2 = ldg_ca_u32(q_base_ptr, KP_BYTES + 16)
-    a3 = ldg_ca_u32(q_base_ptr, ROW8_BYTES + KP_BYTES + 16)
+    row8_bytes: gl.constexpr = 8 * head_dim
+    kp_bytes: gl.constexpr = kp * 32
+    a0 = ldg_ca_u32(q_base_ptr, kp_bytes)
+    a1 = ldg_ca_u32(q_base_ptr, row8_bytes + kp_bytes)
+    a2 = ldg_ca_u32(q_base_ptr, kp_bytes + 16)
+    a3 = ldg_ca_u32(q_base_ptr, row8_bytes + kp_bytes + 16)
     return a0, a1, a2, a3
 
 
@@ -266,20 +265,20 @@ def _load_v_transposed_pair(
     v_base, gid, tid4, sel_pair, c_pair: gl.constexpr, kp: gl.constexpr = 0
 ):
     """Zero-bank-conflict ``v2.u32`` + ``prmt`` transposed read of 32 tokens x 16 V dims."""
-    KP_OFF: gl.constexpr = kp * 1024
+    kp_off: gl.constexpr = kp * 1024
     c_even = c_pair * 4 + (gid >> 2) * 2
     t0 = tid4 * 2
     v_rd = v_base + (t0 * 8 + (c_even ^ t0)) * 4
-    a0, b0 = lds_v2_u32(v_rd, KP_OFF + 0)
-    b1, a1 = lds_v2_u32(v_rd, KP_OFF + 32)
-    a2, b2 = lds_v2_u32(v_rd, KP_OFF + 256)
-    b3, a3 = lds_v2_u32(v_rd, KP_OFF + 288)
+    a0, b0 = lds_v2_u32(v_rd, kp_off + 0)
+    b1, a1 = lds_v2_u32(v_rd, kp_off + 32)
+    a2, b2 = lds_v2_u32(v_rd, kp_off + 256)
+    b3, a3 = lds_v2_u32(v_rd, kp_off + 288)
     ba0 = prmt_pack_4bytes(a0, a1, a2, a3, sel_pair)
     bb0 = prmt_pack_4bytes(b0, b1, b2, b3, sel_pair)
-    a4, b4 = lds_v2_u32(v_rd, KP_OFF + 512)
-    b5, a5 = lds_v2_u32(v_rd, KP_OFF + 544)
-    a6, b6 = lds_v2_u32(v_rd, KP_OFF + 768)
-    b7, a7 = lds_v2_u32(v_rd, KP_OFF + 800)
+    a4, b4 = lds_v2_u32(v_rd, kp_off + 512)
+    b5, a5 = lds_v2_u32(v_rd, kp_off + 544)
+    a6, b6 = lds_v2_u32(v_rd, kp_off + 768)
+    b7, a7 = lds_v2_u32(v_rd, kp_off + 800)
     ba1 = prmt_pack_4bytes(a4, a5, a6, a7, sel_pair)
     bb1 = prmt_pack_4bytes(b4, b5, b6, b7, sel_pair)
     return ba0, ba1, bb0, bb1
@@ -299,29 +298,29 @@ def _scale_mask_qk4(
     rel_hi0,
     rel_lo1,
     rel_hi1,
-    HAS_WINDOW: gl.constexpr,
-    HAS_LEFT: gl.constexpr,
-    HAS_RIGHT: gl.constexpr,
+    has_window: gl.constexpr,
+    has_left: gl.constexpr,
+    has_right: gl.constexpr,
 ):
     """Scale one ``m16n8k32`` QK output ``(d0, d1, d2, d3)`` and apply optional window mask."""
     s0 = gl.fma(qk[0].to(gl.float32) * q_scale0, ks_e, vb_e)
     s1 = gl.fma(qk[1].to(gl.float32) * q_scale0, ks_o, vb_o)
     s2 = gl.fma(qk[2].to(gl.float32) * q_scale1, ks_e, vb_e)
     s3 = gl.fma(qk[3].to(gl.float32) * q_scale1, ks_o, vb_o)
-    if HAS_WINDOW:
+    if has_window:
         neg_inf = -float("inf")
         tok_odd = tok_even + 1
-        if HAS_LEFT and HAS_RIGHT:
+        if has_left and has_right:
             s0 = gl.where((tok_even >= rel_lo0) & (tok_even <= rel_hi0), s0, neg_inf)
             s1 = gl.where((tok_odd >= rel_lo0) & (tok_odd <= rel_hi0), s1, neg_inf)
             s2 = gl.where((tok_even >= rel_lo1) & (tok_even <= rel_hi1), s2, neg_inf)
             s3 = gl.where((tok_odd >= rel_lo1) & (tok_odd <= rel_hi1), s3, neg_inf)
-        elif HAS_LEFT:
+        elif has_left:
             s0 = gl.where(tok_even >= rel_lo0, s0, neg_inf)
             s1 = gl.where(tok_odd >= rel_lo0, s1, neg_inf)
             s2 = gl.where(tok_even >= rel_lo1, s2, neg_inf)
             s3 = gl.where(tok_odd >= rel_lo1, s3, neg_inf)
-        elif HAS_RIGHT:
+        elif has_right:
             s0 = gl.where(tok_even <= rel_hi0, s0, neg_inf)
             s1 = gl.where(tok_odd <= rel_hi0, s1, neg_inf)
             s2 = gl.where(tok_even <= rel_hi1, s2, neg_inf)
@@ -361,17 +360,17 @@ def _exp_sum_pack_4(s0, s1, s2, s3, neg_tile_max, vs0_sc, vs1_sc, vs2_sc, vs3_sc
 
 @gluon.jit
 def _pack_softmax_subtile(
-    s0, s1, s2, s3, neg_m0, neg_m1, vs_rd, inv_v_max, VS_OFF: gl.constexpr = 0
+    s0, s1, s2, s3, neg_m0, neg_m1, vs_rd, inv_v_max, vs_off: gl.constexpr = 0
 ):
     """Pack one 32-token subtile of softmax scores into four ``u32`` UINT8 MMA A-operands."""
-    vs0_e, vs0_o = lds_v2_f32(vs_rd, VS_OFF + 0)
-    vs1_e, vs1_o = lds_v2_f32(vs_rd, VS_OFF + 32)
+    vs0_e, vs0_o = lds_v2_f32(vs_rd, vs_off + 0)
+    vs1_e, vs1_o = lds_v2_f32(vs_rd, vs_off + 32)
     vs0_e, vs0_o = vs0_e * inv_v_max, vs0_o * inv_v_max
     vs1_e, vs1_o = vs1_e * inv_v_max, vs1_o * inv_v_max
     p_a0, sum0a = _exp_sum_pack_4(s0[0], s0[1], s1[0], s1[1], neg_m0, vs0_e, vs0_o, vs1_e, vs1_o)
     p_a1, sum1a = _exp_sum_pack_4(s0[2], s0[3], s1[2], s1[3], neg_m1, vs0_e, vs0_o, vs1_e, vs1_o)
-    vs2_e, vs2_o = lds_v2_f32(vs_rd, VS_OFF + 64)
-    vs3_e, vs3_o = lds_v2_f32(vs_rd, VS_OFF + 96)
+    vs2_e, vs2_o = lds_v2_f32(vs_rd, vs_off + 64)
+    vs3_e, vs3_o = lds_v2_f32(vs_rd, vs_off + 96)
     vs2_e, vs2_o = vs2_e * inv_v_max, vs2_o * inv_v_max
     vs3_e, vs3_o = vs3_e * inv_v_max, vs3_o * inv_v_max
     p_a2, sum0b = _exp_sum_pack_4(s2[0], s2[1], s3[0], s3[1], neg_m0, vs2_e, vs2_o, vs3_e, vs3_o)
@@ -389,7 +388,7 @@ def _softmax_pack_tile(
     running_max1,
     vs_rd,
     v_tmax,
-    VS_OFF: gl.constexpr = 0,
+    vs_off: gl.constexpr = 0,
 ):
     """Run online softmax max update + packed UINT8 probability encoding for one 32-tok tile."""
     m_loc0 = gl.maximum(
@@ -406,7 +405,7 @@ def _softmax_pack_tile(
     inv_v_max = gl.where(v_tmax > 0.0, 255.0 / gl.maximum(v_tmax, 1e-30), 0.0)
     v_ts = v_tmax * (1.0 / 255.0)
     p_a0, p_a1, p_a2, p_a3, sum0, sum1 = _pack_softmax_subtile(
-        s0, s1, s2, s3, -safe_m0, -safe_m1, vs_rd, inv_v_max, VS_OFF
+        s0, s1, s2, s3, -safe_m0, -safe_m1, vs_rd, inv_v_max, vs_off
     )
     return (
         running_max0,
@@ -539,104 +538,104 @@ def _store_acc_kpair_direct(
     inv1,
     d_off_a,
     kp: gl.constexpr,
-    MASK_GQA: gl.constexpr = False,
+    mask_gqa: gl.constexpr = False,
     m0=None,
     m1=None,
-    CONTIGUOUS_D: gl.constexpr = False,
+    contiguous_d: gl.constexpr = False,
 ):
     """Store normalized 32-dim accumulator slice directly to global ``out_rot``."""
     base_d = kp * 32 + d_off_a
-    C1: gl.constexpr = 8 if CONTIGUOUS_D else 4
-    C2: gl.constexpr = 16
-    C3: gl.constexpr = 24 if CONTIGUOUS_D else 20
-    if MASK_GQA:
+    c1: gl.constexpr = 8 if contiguous_d else 4
+    c2: gl.constexpr = 16
+    c3: gl.constexpr = 24 if contiguous_d else 20
+    if mask_gqa:
         gl.store(out_rot_ptr + out_row0 + base_d + 0, acc_kp[0] * inv0, mask=m0)
         gl.store(out_rot_ptr + out_row0 + base_d + 1, acc_kp[1] * inv0, mask=m0)
         gl.store(out_rot_ptr + out_row1 + base_d + 0, acc_kp[2] * inv1, mask=m1)
         gl.store(out_rot_ptr + out_row1 + base_d + 1, acc_kp[3] * inv1, mask=m1)
-        gl.store(out_rot_ptr + out_row0 + base_d + C1, acc_kp[4] * inv0, mask=m0)
-        gl.store(out_rot_ptr + out_row0 + base_d + (C1 + 1), acc_kp[5] * inv0, mask=m0)
-        gl.store(out_rot_ptr + out_row1 + base_d + C1, acc_kp[6] * inv1, mask=m1)
-        gl.store(out_rot_ptr + out_row1 + base_d + (C1 + 1), acc_kp[7] * inv1, mask=m1)
-        gl.store(out_rot_ptr + out_row0 + base_d + C2, acc_kp[8] * inv0, mask=m0)
-        gl.store(out_rot_ptr + out_row0 + base_d + (C2 + 1), acc_kp[9] * inv0, mask=m0)
-        gl.store(out_rot_ptr + out_row1 + base_d + C2, acc_kp[10] * inv1, mask=m1)
-        gl.store(out_rot_ptr + out_row1 + base_d + (C2 + 1), acc_kp[11] * inv1, mask=m1)
-        gl.store(out_rot_ptr + out_row0 + base_d + C3, acc_kp[12] * inv0, mask=m0)
-        gl.store(out_rot_ptr + out_row0 + base_d + (C3 + 1), acc_kp[13] * inv0, mask=m0)
-        gl.store(out_rot_ptr + out_row1 + base_d + C3, acc_kp[14] * inv1, mask=m1)
-        gl.store(out_rot_ptr + out_row1 + base_d + (C3 + 1), acc_kp[15] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row0 + base_d + c1, acc_kp[4] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row0 + base_d + (c1 + 1), acc_kp[5] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row1 + base_d + c1, acc_kp[6] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row1 + base_d + (c1 + 1), acc_kp[7] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row0 + base_d + c2, acc_kp[8] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row0 + base_d + (c2 + 1), acc_kp[9] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row1 + base_d + c2, acc_kp[10] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row1 + base_d + (c2 + 1), acc_kp[11] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row0 + base_d + c3, acc_kp[12] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row0 + base_d + (c3 + 1), acc_kp[13] * inv0, mask=m0)
+        gl.store(out_rot_ptr + out_row1 + base_d + c3, acc_kp[14] * inv1, mask=m1)
+        gl.store(out_rot_ptr + out_row1 + base_d + (c3 + 1), acc_kp[15] * inv1, mask=m1)
     else:
         gl.store(out_rot_ptr + out_row0 + base_d + 0, acc_kp[0] * inv0)
         gl.store(out_rot_ptr + out_row0 + base_d + 1, acc_kp[1] * inv0)
         gl.store(out_rot_ptr + out_row1 + base_d + 0, acc_kp[2] * inv1)
         gl.store(out_rot_ptr + out_row1 + base_d + 1, acc_kp[3] * inv1)
-        gl.store(out_rot_ptr + out_row0 + base_d + C1, acc_kp[4] * inv0)
-        gl.store(out_rot_ptr + out_row0 + base_d + (C1 + 1), acc_kp[5] * inv0)
-        gl.store(out_rot_ptr + out_row1 + base_d + C1, acc_kp[6] * inv1)
-        gl.store(out_rot_ptr + out_row1 + base_d + (C1 + 1), acc_kp[7] * inv1)
-        gl.store(out_rot_ptr + out_row0 + base_d + C2, acc_kp[8] * inv0)
-        gl.store(out_rot_ptr + out_row0 + base_d + (C2 + 1), acc_kp[9] * inv0)
-        gl.store(out_rot_ptr + out_row1 + base_d + C2, acc_kp[10] * inv1)
-        gl.store(out_rot_ptr + out_row1 + base_d + (C2 + 1), acc_kp[11] * inv1)
-        gl.store(out_rot_ptr + out_row0 + base_d + C3, acc_kp[12] * inv0)
-        gl.store(out_rot_ptr + out_row0 + base_d + (C3 + 1), acc_kp[13] * inv0)
-        gl.store(out_rot_ptr + out_row1 + base_d + C3, acc_kp[14] * inv1)
-        gl.store(out_rot_ptr + out_row1 + base_d + (C3 + 1), acc_kp[15] * inv1)
+        gl.store(out_rot_ptr + out_row0 + base_d + c1, acc_kp[4] * inv0)
+        gl.store(out_rot_ptr + out_row0 + base_d + (c1 + 1), acc_kp[5] * inv0)
+        gl.store(out_rot_ptr + out_row1 + base_d + c1, acc_kp[6] * inv1)
+        gl.store(out_rot_ptr + out_row1 + base_d + (c1 + 1), acc_kp[7] * inv1)
+        gl.store(out_rot_ptr + out_row0 + base_d + c2, acc_kp[8] * inv0)
+        gl.store(out_rot_ptr + out_row0 + base_d + (c2 + 1), acc_kp[9] * inv0)
+        gl.store(out_rot_ptr + out_row1 + base_d + c2, acc_kp[10] * inv1)
+        gl.store(out_rot_ptr + out_row1 + base_d + (c2 + 1), acc_kp[11] * inv1)
+        gl.store(out_rot_ptr + out_row0 + base_d + c3, acc_kp[12] * inv0)
+        gl.store(out_rot_ptr + out_row0 + base_d + (c3 + 1), acc_kp[13] * inv0)
+        gl.store(out_rot_ptr + out_row1 + base_d + c3, acc_kp[14] * inv1)
+        gl.store(out_rot_ptr + out_row1 + base_d + (c3 + 1), acc_kp[15] * inv1)
 
 
 @gluon.jit
 def _epilogue_coords(
     split_k,
-    M_pad,
-    BLOCK_M: gl.constexpr,
-    HEAD_DIM: gl.constexpr,
-    THREADS: gl.constexpr,
-    SPLIT_D: gl.constexpr,
-    IS_M1: gl.constexpr,
+    m_pad,
+    block_m: gl.constexpr,
+    head_dim: gl.constexpr,
+    threads: gl.constexpr,
+    split_d: gl.constexpr,
+    is_m1: gl.constexpr,
     layout: gl.constexpr,
-    IS_FALLBACK_M0: gl.constexpr = False,
-    SPARSE_GROUP_Q: gl.constexpr = 1,
-    FALLBACK_M_PAD: gl.constexpr = 1,
-    GQA: gl.constexpr = 1,
-    CONTIGUOUS_D: gl.constexpr = False,
-    COMPACT_MULTI_BLK: gl.constexpr = False,
-    M_BLOCKS_PER_Q: gl.constexpr = 1,
-    REAL_BLOCK_M: gl.constexpr = 16,
+    is_fallback_m0: gl.constexpr = False,
+    sparse_group_q: gl.constexpr = 1,
+    fallback_m_pad: gl.constexpr = 1,
+    gqa: gl.constexpr = 1,
+    contiguous_d: gl.constexpr = False,
+    compact_multi_blk: gl.constexpr = False,
+    m_blocks_per_q: gl.constexpr = 1,
+    real_block_m: gl.constexpr = 16,
 ):
     """Recompute CTA/thread epilogue coordinates via non-CSE'd reads to cut loop live ranges."""
     m_block_e = ctaid_i32(0).to(gl.int64)
     bh_eff_e = ctaid_i32(1).to(gl.int64)
     split_id_e = ctaid_i32(2).to(gl.int64)
-    tid_e = tid_i32(gl.zeros([THREADS], gl.int32, layout))
+    tid_e = tid_i32(gl.zeros([threads], gl.int32, layout))
     warp_id_e = tid_e >> 5
     lane_e = tid_e & 31
     gid_e = lane_e >> 2
     tid4_e = lane_e & 3
-    if IS_M1:
-        d_half_e = (warp_id_e >> 2) if SPLIT_D else gl.zeros([THREADS], gl.int32, layout)
-        m_warp_e = (warp_id_e & 3) if SPLIT_D else warp_id_e
-        q_row0_e = m_block_e * BLOCK_M + m_warp_e.to(gl.int64) * 16 + gid_e.to(gl.int64)
+    if is_m1:
+        d_half_e = (warp_id_e >> 2) if split_d else gl.zeros([threads], gl.int32, layout)
+        m_warp_e = (warp_id_e & 3) if split_d else warp_id_e
+        q_row0_e = m_block_e * block_m + m_warp_e.to(gl.int64) * 16 + gid_e.to(gl.int64)
     else:
-        d_half_e = warp_id_e if SPLIT_D else gl.zeros([THREADS], gl.int32, layout)
-        if IS_FALLBACK_M0:
-            m_row_e = (m_block_e // SPARSE_GROUP_Q) * FALLBACK_M_PAD + (
-                m_block_e % SPARSE_GROUP_Q
-            ) * GQA
+        d_half_e = warp_id_e if split_d else gl.zeros([threads], gl.int32, layout)
+        if is_fallback_m0:
+            m_row_e = (m_block_e // sparse_group_q) * fallback_m_pad + (
+                m_block_e % sparse_group_q
+            ) * gqa
             q_row0_e = m_row_e + gid_e.to(gl.int64)
-        elif COMPACT_MULTI_BLK:
-            m_row_e = (m_block_e // M_BLOCKS_PER_Q) * GQA + (
-                m_block_e % M_BLOCKS_PER_Q
-            ) * REAL_BLOCK_M
+        elif compact_multi_blk:
+            m_row_e = (m_block_e // m_blocks_per_q) * gqa + (
+                m_block_e % m_blocks_per_q
+            ) * real_block_m
             q_row0_e = m_row_e + gid_e.to(gl.int64)
         else:
-            q_row0_e = m_block_e * BLOCK_M + gid_e.to(gl.int64)
-    d_off_a = (tid4_e * 2) if CONTIGUOUS_D else ((tid4_e >> 1) * 8 + (tid4_e & 1) * 2)
+            q_row0_e = m_block_e * block_m + gid_e.to(gl.int64)
+    d_off_a = (tid4_e * 2) if contiguous_d else ((tid4_e >> 1) * 8 + (tid4_e & 1) * 2)
     q_row1_e = q_row0_e + 8
-    split_base = (bh_eff_e * split_k + split_id_e) * M_pad
-    d_col_base = (d_half_e.to(gl.int64) * 128) if SPLIT_D else 0
-    out_row0 = (split_base + q_row0_e) * HEAD_DIM + d_col_base
-    out_row1 = (split_base + q_row1_e) * HEAD_DIM + d_col_base
+    split_base = (bh_eff_e * split_k + split_id_e) * m_pad
+    d_col_base = (d_half_e.to(gl.int64) * 128) if split_d else 0
+    out_row0 = (split_base + q_row0_e) * head_dim + d_col_base
+    out_row1 = (split_base + q_row1_e) * head_dim + d_col_base
     lse_row0 = split_base + q_row0_e
     lse_row1 = split_base + q_row1_e
     return (
@@ -674,13 +673,13 @@ def _store_direct_epilogue(
     d_half_e,
     tid4_e,
     d_off_a,
-    SPLIT_D: gl.constexpr,
-    MASK_GQA: gl.constexpr = False,
-    GQA=1,
+    split_d: gl.constexpr,
+    mask_gqa: gl.constexpr = False,
+    gqa=1,
     gid_e=None,
-    CONTIGUOUS_D: gl.constexpr = False,
+    contiguous_d: gl.constexpr = False,
     accs_hi=None,
-    FULL_D256: gl.constexpr = False,
+    full_d256: gl.constexpr = False,
 ):
     """Normalize and store per-warp 128-dim (or full 256-dim) accumulators and base-2 LSE."""
     has0 = running_denom0 > 0.0
@@ -689,23 +688,23 @@ def _store_direct_epilogue(
     inv1 = gl.where(has1, 1.0 / gl.maximum(running_denom1, 1e-30), 0.0)
     lse0 = gl.where(has0, running_max0 + gl.log2(gl.maximum(running_denom0, 1e-30)), -float("inf"))
     lse1 = gl.where(has1, running_max1 + gl.log2(gl.maximum(running_denom1, 1e-30)), -float("inf"))
-    m0 = (gid_e < GQA) if (MASK_GQA and gid_e is not None) else None
-    m1 = ((gid_e + 8) < GQA) if (MASK_GQA and gid_e is not None) else None
+    m0 = (gid_e < gqa) if (mask_gqa and gid_e is not None) else None
+    m1 = ((gid_e + 8) < gqa) if (mask_gqa and gid_e is not None) else None
     accs_lo = (acc0, acc1, acc2, acc3)
     for kp in gl.static_range(4):
         _store_acc_kpair_direct(
             out_rot_ptr, out_row0, out_row1, accs_lo[kp], inv0, inv1, d_off_a, kp,
-            MASK_GQA, m0, m1, CONTIGUOUS_D,
+            mask_gqa, m0, m1, contiguous_d,
         )  # fmt: skip
-    if FULL_D256 and accs_hi is not None:
+    if full_d256 and accs_hi is not None:
         for kp in gl.static_range(4):
             _store_acc_kpair_direct(
                 out_rot_ptr, out_row0 + 128, out_row1 + 128, accs_hi[kp], inv0, inv1, d_off_a, kp,
-                MASK_GQA, m0, m1, CONTIGUOUS_D,
+                mask_gqa, m0, m1, contiguous_d,
             )  # fmt: skip
-    lse_mask = ((d_half_e == 0) & (tid4_e == 0)) if SPLIT_D else (tid4_e == 0)
-    gl.store(lse_ptr + lse_row0, lse0, mask=(lse_mask & m0) if MASK_GQA else lse_mask)
-    gl.store(lse_ptr + lse_row1, lse1, mask=(lse_mask & m1) if MASK_GQA else lse_mask)
+    lse_mask = ((d_half_e == 0) & (tid4_e == 0)) if split_d else (tid4_e == 0)
+    gl.store(lse_ptr + lse_row0, lse0, mask=(lse_mask & m0) if mask_gqa else lse_mask)
+    gl.store(lse_ptr + lse_row1, lse1, mask=(lse_mask & m1) if mask_gqa else lse_mask)
 
 
 @gluon.jit

@@ -2325,9 +2325,9 @@ def test_trellis_kv_nvidia_pdl_stages_distinguish_all_candidates(
             runner(cap)
         fires: list[bool] = []
         for batch, plan in nv_plans:
-            assert plan.prep_kwargs.get("PDL_LAUNCH_DEPENDENTS") is True
+            assert plan.prep_kwargs.get("pdl_launch_dependents") is True
             prep_grid_x = batch * plan.h_eff_frozen * plan.m_pad
-            fires.append(prep_grid_x <= int(plan.prep_kwargs["PDL_MAX_GRID_X"]))
+            fires.append(prep_grid_x <= int(plan.prep_kwargs["pdl_max_grid_x"]))
         prep_sigs[cap] = tuple(fires)
     assert prep_sigs == {
         64: (True, False, False, False, False),
@@ -2351,8 +2351,8 @@ def test_trellis_kv_nvidia_pdl_stages_distinguish_all_candidates(
         for runner in epi_tok_runners:
             runner(cap)
         epi_tok_sigs[cap] = tuple(
-            bool(plan.reduce_kwargs.get("PDL_LAUNCH_DEPENDENTS", False))
-            and (plan.total_rows <= int(plan.reduce_kwargs["PDL_MAX_GRID_X"]))
+            bool(plan.reduce_kwargs.get("pdl_launch_dependents", False))
+            and (plan.total_rows <= int(plan.reduce_kwargs["pdl_max_grid_x"]))
             for _, plan in nv_plans
         )
     assert len(set(epi_tok_sigs.values())) == len(epi_tok_cands)
@@ -2369,9 +2369,9 @@ def test_trellis_kv_nvidia_pdl_stages_distinguish_all_candidates(
             runner(on)
         epi_sigs[on] = tuple(
             (
-                bool(plan.reduce_kwargs.get("PDL_LAUNCH_DEPENDENTS", False)),
-                bool(plan.quant_groups_kwargs.get("PDL_WAIT", False)),
-                bool(plan.quant_stride64_kwargs.get("PDL_WAIT", False)),
+                bool(plan.reduce_kwargs.get("pdl_launch_dependents", False)),
+                bool(plan.quant_groups_kwargs.get("pdl_wait", False)),
+                bool(plan.quant_stride64_kwargs.get("pdl_wait", False)),
             )
             for _, plan in nv_plans
         )

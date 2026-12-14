@@ -1,8 +1,7 @@
 """AMD gfx1200/gfx1201 Gluon MODE 0 (1w D=128 / 2w Split-D D=256) Trellis V=1 L=11 decode."""
 
-# Gluon JIT kernels use uppercase constexpr conventions, wide pointer signatures, and
+# Gluon JIT kernels use wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: ARG001, N803, N806
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -62,45 +61,45 @@ def _qk_128d_batched(
     q2b,
     q3a,
     q3b,
-    K_BPW: gl.constexpr,
-    L_BITS: gl.constexpr,
+    k_bpw: gl.constexpr,
+    l_bits: gl.constexpr,
     s_mask,
     s_mul,
     s_3f,
     s_m32002,
     s_p0,
     s_p1,
-    BANK: gl.constexpr = 0,
+    bank: gl.constexpr = 0,
 ):
     """Issue all 4 kpair K bitstream loads upfront, then decode and accumulate 128-dim QK WMMA."""
-    rk0 = _load_raw_16elems_tokmajor(k_tok_bs, half, kp_base + 0, False, K_BPW)
-    rk1 = _load_raw_16elems_tokmajor(k_tok_bs, half, kp_base + 1, False, K_BPW)
-    rk2 = _load_raw_16elems_tokmajor(k_tok_bs, half, kp_base + 2, False, K_BPW)
-    rk3 = _load_raw_16elems_tokmajor(k_tok_bs, half, kp_base + 3, True, K_BPW, is_last_half)
+    rk0 = _load_raw_16elems_tokmajor(k_tok_bs, half, kp_base + 0, False, k_bpw)
+    rk1 = _load_raw_16elems_tokmajor(k_tok_bs, half, kp_base + 1, False, k_bpw)
+    rk2 = _load_raw_16elems_tokmajor(k_tok_bs, half, kp_base + 2, False, k_bpw)
+    rk3 = _load_raw_16elems_tokmajor(k_tok_bs, half, kp_base + 3, True, k_bpw, is_last_half)
 
     k0, k1, k2, k3 = _decode_raw_16elems_tokmajor(
-        rk0, half, half_u, K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+        rk0, half, half_u, k_bpw, l_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
     )
-    qk = int8_wmma(q0a, _pack_u32x2(k0, k1), None, BANK, False, True)
-    qk = int8_wmma(q0b, _pack_u32x2(k2, k3), qk, BANK, False, True)
+    qk = int8_wmma(q0a, _pack_u32x2(k0, k1), None, bank, False, True)
+    qk = int8_wmma(q0b, _pack_u32x2(k2, k3), qk, bank, False, True)
 
     k0, k1, k2, k3 = _decode_raw_16elems_tokmajor(
-        rk1, half, half_u, K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+        rk1, half, half_u, k_bpw, l_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
     )
-    qk = int8_wmma(q1a, _pack_u32x2(k0, k1), qk, BANK, False, True)
-    qk = int8_wmma(q1b, _pack_u32x2(k2, k3), qk, BANK, False, True)
+    qk = int8_wmma(q1a, _pack_u32x2(k0, k1), qk, bank, False, True)
+    qk = int8_wmma(q1b, _pack_u32x2(k2, k3), qk, bank, False, True)
 
     k0, k1, k2, k3 = _decode_raw_16elems_tokmajor(
-        rk2, half, half_u, K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+        rk2, half, half_u, k_bpw, l_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
     )
-    qk = int8_wmma(q2a, _pack_u32x2(k0, k1), qk, BANK, False, True)
-    qk = int8_wmma(q2b, _pack_u32x2(k2, k3), qk, BANK, False, True)
+    qk = int8_wmma(q2a, _pack_u32x2(k0, k1), qk, bank, False, True)
+    qk = int8_wmma(q2b, _pack_u32x2(k2, k3), qk, bank, False, True)
 
     k0, k1, k2, k3 = _decode_raw_16elems_tokmajor(
-        rk3, half, half_u, K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+        rk3, half, half_u, k_bpw, l_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
     )
-    qk = int8_wmma(q3a, _pack_u32x2(k0, k1), qk, BANK, False, True)
-    return int8_wmma(q3b, _pack_u32x2(k2, k3), qk, BANK, False, True)
+    qk = int8_wmma(q3a, _pack_u32x2(k0, k1), qk, bank, False, True)
+    return int8_wmma(q3b, _pack_u32x2(k2, k3), qk, bank, False, True)
 
 
 @gluon.jit
@@ -127,8 +126,8 @@ def _pv_128d_batched_pair(
     a21,
     a30,
     a31,
-    V_BPW: gl.constexpr,
-    L_BITS: gl.constexpr,
+    v_bpw: gl.constexpr,
+    l_bits: gl.constexpr,
     s_mask,
     s_mul,
     s_3f,
@@ -137,16 +136,16 @@ def _pv_128d_batched_pair(
     s_p1,
 ):
     """Batched 4-kp V load + interleaved pair 4x4 transpose + pipelined LDS PV WMMA."""
-    rv0 = _load_raw_16elems_tokmajor(v_tok_bs, half, kp_base + 0, False, V_BPW)
-    rv1 = _load_raw_16elems_tokmajor(v_tok_bs, half, kp_base + 1, False, V_BPW)
-    rv2 = _load_raw_16elems_tokmajor(v_tok_bs, half, kp_base + 2, False, V_BPW)
-    rv3 = _load_raw_16elems_tokmajor(v_tok_bs, half, kp_base + 3, True, V_BPW, is_last_half)
+    rv0 = _load_raw_16elems_tokmajor(v_tok_bs, half, kp_base + 0, False, v_bpw)
+    rv1 = _load_raw_16elems_tokmajor(v_tok_bs, half, kp_base + 1, False, v_bpw)
+    rv2 = _load_raw_16elems_tokmajor(v_tok_bs, half, kp_base + 2, False, v_bpw)
+    rv3 = _load_raw_16elems_tokmajor(v_tok_bs, half, kp_base + 3, True, v_bpw, is_last_half)
 
     va0, va1, va2, va3 = _decode_raw_16elems_tokmajor(
-        rv0, half, half_u, V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+        rv0, half, half_u, v_bpw, l_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
     )
     vb0, vb1, vb2, vb3 = _decode_raw_16elems_tokmajor(
-        rv1, half, half_u, V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+        rv1, half, half_u, v_bpw, l_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
     )
     va0, va1, va2, va3, vb0, vb1, vb2, vb3 = _transpose_4x4_inreg_pair(
         va0, va1, va2, va3, vb0, vb1, vb2, vb3, sel_tr1, sel_tr2
@@ -154,10 +153,10 @@ def _pv_128d_batched_pair(
     _xor4_pack_store_pair(va0, va1, va2, va3, vb0, vb1, vb2, vb3, t_word, v_st_split, 0, 512)
 
     va0, va1, va2, va3 = _decode_raw_16elems_tokmajor(
-        rv2, half, half_u, V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+        rv2, half, half_u, v_bpw, l_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
     )
     vb0, vb1, vb2, vb3 = _decode_raw_16elems_tokmajor(
-        rv3, half, half_u, V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+        rv3, half, half_u, v_bpw, l_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
     )
     va0, va1, va2, va3, vb0, vb1, vb2, vb3 = _transpose_4x4_inreg_pair(
         va0, va1, va2, va3, vb0, vb1, vb2, vb3, sel_tr1, sel_tr2
@@ -195,14 +194,14 @@ def _pv_128d_batched_pair(
 
 
 @gluon.jit
-def _stash_meta_16(ks, vs, tok_valid, half, st_kv_addr, st_vb_addr, META_OFF: gl.constexpr):
+def _stash_meta_16(ks, vs, tok_valid, half, st_kv_addr, st_vb_addr, meta_off: gl.constexpr):
     """Stash pre-loaded K/V scales and validity bias into LDS, returning 16-token V max."""
     vb = gl.where(tok_valid, 0.0, -float("inf"))
     vm = _warp16_max_f32(vs)
     _lds_store_b32_nowait(
-        st_kv_addr, gl.where(half == 0, ks, vs).to(gl.uint32, bitcast=True), META_OFF
+        st_kv_addr, gl.where(half == 0, ks, vs).to(gl.uint32, bitcast=True), meta_off
     )
-    _lds_store_b32_nowait(st_vb_addr, vb.to(gl.uint32, bitcast=True), META_OFF)
+    _lds_store_b32_nowait(st_vb_addr, vb.to(gl.uint32, bitcast=True), meta_off)
     return vm
 
 
@@ -221,22 +220,22 @@ def _softmax_16_step(
     vm,
     running_max,
     running_denom,
-    BANK: gl.constexpr,
-    META_OFF: gl.constexpr,
-    TOK_OFF: gl.constexpr,
-    HAS_WINDOW: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
+    bank: gl.constexpr,
+    meta_off: gl.constexpr,
+    tok_off: gl.constexpr,
+    has_window: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
 ):
     """Scale, optionally window-mask, update online softmax, and pack uint8 P for 16 tokens."""
     sc, ml = _scale_mask_8_vopd(
-        qk, q_scale, ld_m0, ld_m0 + 128, META_OFF, 0, zu32, zu32, s_neginf, BANK, False, 2
+        qk, q_scale, ld_m0, ld_m0 + 128, meta_off, 0, zu32, zu32, s_neginf, bank, False, 2
     )
-    if HAS_WINDOW:
-        sc, ml = _mask_8_scores(sc, TOK_OFF + half * 8, rel_lo, rel_hi, HAS_WIN_LEFT, HAS_WIN_RIGHT)
+    if has_window:
+        sc, ml = _mask_8_scores(sc, tok_off + half * 8, rel_lo, rel_hi, has_win_left, has_win_right)
     running_max, old_w, cur_w, safe_m = _online_softmax_update(running_max, ml)
     inv_vm = gl.where(vm > 0.0, 255.0 / gl.maximum(vm, 1e-30), 0.0)
-    p_u64, sum_loc = _exp_sum_pack_8_lds(sc, -safe_m, ld_m0 + 64, META_OFF, inv_vm, s_p400, s_p1)
+    p_u64, sum_loc = _exp_sum_pack_8_lds(sc, -safe_m, ld_m0 + 64, meta_off, inv_vm, s_p400, s_p1)
     running_denom = gl.fma(running_denom, old_w, (sum_loc + _swizzle_xor16_f32(sum_loc)) * cur_w)
     pv_s = (cur_w * (vm * (1.0 / 255.0))) * 67108864.0
     return running_max, running_denom, p_u64, old_w, pv_s
@@ -308,7 +307,7 @@ def trellis_kv_decode_m0_amd_kernel(
     nb_sh,
     nb_sq,
     seq_q,
-    M_pad,
+    m_pad,
     num_pool_pages,
     max_pages,
     max_blocks,
@@ -317,70 +316,71 @@ def trellis_kv_decode_m0_amd_kernel(
     window_right,
     q_offset_scalar,
     split_k,
-    H_eff,
+    num_eff_heads,
     n_union_groups,
-    GQA: gl.constexpr,
-    PACK_GQA: gl.constexpr,
-    HAS_PAGE_TABLE: gl.constexpr,
-    IS_SPARSE_BLK4: gl.constexpr,
-    SPARSE_PER_HEAD: gl.constexpr,
-    SPARSE_PER_QUERY: gl.constexpr,
-    HAS_Q_OFFSETS: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
-    HAS_TAIL_LEN: gl.constexpr,
-    BLOCK_M: gl.constexpr,
-    HEAD_DIM: gl.constexpr,
-    PAGE_TOK: gl.constexpr,
-    K_BPW: gl.constexpr,
-    V_BPW: gl.constexpr,
-    L_BITS: gl.constexpr,
-    HAS_UNION_MASK: gl.constexpr = False,
-    SPARSE_GROUP_Q: gl.constexpr = 1,
-    IS_FALLBACK_M0: gl.constexpr = False,
-    FALLBACK_M_PAD: gl.constexpr = 1,
-    HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
+    gqa: gl.constexpr,
+    pack_gqa: gl.constexpr,
+    has_page_table: gl.constexpr,
+    is_sparse_blk4: gl.constexpr,
+    sparse_per_head: gl.constexpr,
+    sparse_per_query: gl.constexpr,
+    has_q_offsets: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
+    has_tail_len: gl.constexpr,
+    block_m: gl.constexpr,
+    head_dim: gl.constexpr,
+    page_tok: gl.constexpr,
+    k_bpw: gl.constexpr,
+    v_bpw: gl.constexpr,
+    l_bits: gl.constexpr,
+    has_union_mask: gl.constexpr = False,
+    sparse_group_q: gl.constexpr = 1,
+    is_fallback_m0: gl.constexpr = False,
+    fallback_m_pad: gl.constexpr = 1,
+    has_frozen_page_cap: gl.constexpr = False,
 ):
     """Unified gfx1200/gfx1201 MODE 0 decode/MTP/fallback: 1w D=128 (2 KB LDS) & 2w D=256."""
-    SPLIT_D: gl.constexpr = HEAD_DIM == 256
-    NUM_WARPS: gl.constexpr = 2 if SPLIT_D else 1
-    THREADS: gl.constexpr = NUM_WARPS * 32
-    TILE_TOK: gl.constexpr = 32
-    TILE_BLKS4: gl.constexpr = 8
-    HAS_WINDOW: gl.constexpr = (not IS_SPARSE_BLK4) and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
-    HAS_SPARSE_WINDOW: gl.constexpr = IS_SPARSE_BLK4 and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
-    M_BLOCKS_PER_Q: gl.constexpr = (GQA + BLOCK_M - 1) // BLOCK_M
-    K_WPB: gl.constexpr = (K_BPW * HEAD_DIM) // 32
-    V_WPB: gl.constexpr = (V_BPW * HEAD_DIM) // 32
-    BLKS4_PER_PAGE: gl.constexpr = PAGE_TOK // 4
-    LOG2_PT: gl.constexpr = (
-        2 if PAGE_TOK == 4 else (4 if PAGE_TOK == 16 else (5 if PAGE_TOK == 32 else 6))
+    _ = (union_mask_ptr, nb_sh, has_union_mask)
+    split_d: gl.constexpr = head_dim == 256
+    n_warps: gl.constexpr = 2 if split_d else 1
+    threads: gl.constexpr = n_warps * 32
+    tile_tok: gl.constexpr = 32
+    tile_blks4: gl.constexpr = 8
+    has_window: gl.constexpr = (not is_sparse_blk4) and (has_win_left or has_win_right)
+    has_sparse_window: gl.constexpr = is_sparse_blk4 and (has_win_left or has_win_right)
+    m_blocks_per_q: gl.constexpr = (gqa + block_m - 1) // block_m
+    k_wpb: gl.constexpr = (k_bpw * head_dim) // 32
+    v_wpb: gl.constexpr = (v_bpw * head_dim) // 32
+    blks4_per_page: gl.constexpr = page_tok // 4
+    log2_pt: gl.constexpr = (
+        2 if page_tok == 4 else (4 if page_tok == 16 else (5 if page_tok == 32 else 6))
     )
-    LOG2_B4: gl.constexpr = LOG2_PT - 2
+    log2_b4: gl.constexpr = log2_pt - 2
 
     m_block = gl.program_id(0).to(gl.int64)
     bh_eff = gl.program_id(1).to(gl.int64)
     split_id = gl.program_id(2).to(gl.int64)
 
-    b = bh_eff // H_eff
-    h_eff = bh_eff % H_eff
-    h_kv = h_eff if PACK_GQA else (h_eff // GQA)
+    b = bh_eff // num_eff_heads
+    h_eff = bh_eff % num_eff_heads
+    h_kv = h_eff if pack_gqa else (h_eff // gqa)
 
-    if IS_FALLBACK_M0:
-        grp_fb = m_block // SPARSE_GROUP_Q
-        q_loc_fb = m_block % SPARSE_GROUP_Q
-        uc_off = (bh_eff if SPARSE_PER_HEAD else b) * n_union_groups + grp_fb
+    if is_fallback_m0:
+        grp_fb = m_block // sparse_group_q
+        q_loc_fb = m_block % sparse_group_q
+        uc_off = (bh_eff if sparse_per_head else b) * n_union_groups + grp_fb
         if gl.load(union_cnt_ptr + uc_off).to(gl.int32) >= 0:
             return
 
     q_idx = (
-        (m_block if (IS_FALLBACK_M0 or M_BLOCKS_PER_Q == 1) else (m_block // M_BLOCKS_PER_Q))
-        if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY)
+        (m_block if (is_fallback_m0 or m_blocks_per_q == 1) else (m_block // m_blocks_per_q))
+        if (is_sparse_blk4 and sparse_per_query)
         else gl.zeros((), dtype=gl.int64)
     )
 
-    layout: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
-    tid = gl.arange(0, THREADS, layout).to(gl.int32)
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [n_warps], [0])
+    tid = gl.arange(0, threads, layout).to(gl.int32)
     warp_id = tid >> 5
     lane = tid & 31
     lane16 = lane & 15
@@ -389,45 +389,45 @@ def trellis_kv_decode_m0_amd_kernel(
     t4 = lane16 & 3
     g4 = lane16 >> 2
 
-    if IS_FALLBACK_M0:
-        q_row_base = grp_fb * FALLBACK_M_PAD + q_loc_fb * GQA + lane16.to(gl.int64)
+    if is_fallback_m0:
+        q_row_base = grp_fb * fallback_m_pad + q_loc_fb * gqa + lane16.to(gl.int64)
     else:
         q_row_base = m_block * 16 + lane16.to(gl.int64)
 
-    if IS_SPARSE_BLK4:
-        nb_off = b * nb_sb + (q_idx * nb_sq if SPARSE_PER_QUERY else 0)
+    if is_sparse_blk4:
+        nb_off = b * nb_sb + (q_idx * nb_sq if sparse_per_query else 0)
         raw_nb = gl.load(num_blocks_ptr + nb_off).to(gl.int32)
         active_items = gl.maximum(0, gl.minimum(raw_nb, max_blocks))
-        if HAS_PAGE_TABLE:
+        if has_page_table:
             active_items = gl.where(max_pages > 0, active_items, 0)
-        total_tiles = (active_items + TILE_BLKS4 - 1) // TILE_BLKS4
+        total_tiles = (active_items + tile_blks4 - 1) // tile_blks4
     else:
         active_pages = gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b).to(gl.int32), max_pages))
-        active_items = active_pages * PAGE_TOK
-        total_tiles = (active_items + TILE_TOK - 1) // TILE_TOK
+        active_items = active_pages * page_tok
+        total_tiles = (active_items + tile_tok - 1) // tile_tok
 
     sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
-        HAS_SPARSE_WINDOW, HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        has_sparse_window, has_q_offsets, has_win_left, has_win_right,
     )  # fmt: skip
     t_start, t_end, k_lo_clamped, k_hi_clamped = _compute_dense_window_tile_bounds(
         b, m_block, split_id, split_k, seq_q, active_items, total_tiles,
         tail_len_ptr, tail_cap, window_left, window_right, q_row_base,
-        layout, THREADS, BLOCK_M, GQA, PACK_GQA, HAS_WINDOW, HAS_TAIL_LEN,
-        HAS_WIN_LEFT, HAS_WIN_RIGHT, TILE_TOK,
+        layout, threads, block_m, gqa, pack_gqa, has_window, has_tail_len,
+        has_win_left, has_win_right, tile_tok,
     )  # fmt: skip
 
     s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, s_p400, s_neginf, s_neg_bias = _hoist_amd_consts(
-        L_BITS
+        l_bits
     )
 
-    bh_row_base = bh_eff * M_pad + q_row_base
+    bh_row_base = bh_eff * m_pad + q_row_base
     q_scale = gl.load(q_scale_ptr + bh_row_base)
     q_u64_ptr = q_int8_ptr.to(gl.pointer_type(gl.uint64))
     # Each warp owns 128 head dims (1w for D=128, 2w Split-D for D=256), keeping Q resident.
     q_row_u64 = (
-        bh_row_base * (HEAD_DIM // 8)
-        + (warp_id.to(gl.int64) * 16 if SPLIT_D else 0)
+        bh_row_base * (head_dim // 8)
+        + (warp_id.to(gl.int64) * 16 if split_d else 0)
         + half.to(gl.int64) * 2
     )
     q0a = gl.load(q_u64_ptr + q_row_u64 + 0)
@@ -443,10 +443,10 @@ def trellis_kv_decode_m0_amd_kernel(
     # - D=128 (1w, 2 KB): [0..2047] per-warp meta + V-transpose (zero barriers).
     # - D=256 (2w, 8 KB): [0..4095] 2x 2 KB per-warp meta + V-transpose;
     #                     [4096..8191] bank-free SoA cross-warp QK exchange for 2x 16 tokens.
-    SMEM_U32: gl.constexpr = 2048 if SPLIT_D else 512
-    smem = gl.allocate_shared_memory(gl.uint32, [SMEM_U32], _ID_SHARED)
+    smem_u32: gl.constexpr = 2048 if split_d else 512
+    smem = gl.allocate_shared_memory(gl.uint32, [smem_u32], _ID_SHARED)
     smem_addr = gl.inline_asm("v_mov_b32 $0, $1;", ("=v", "v"), [smem], gl.int32, is_pure=False)
-    warp_lds_base = smem_addr + (warp_id * 2048 if SPLIT_D else 0)
+    warp_lds_base = smem_addr + (warp_id * 2048 if split_d else 0)
     v_ld_lane_base = warp_lds_base + lane * 8
     qk_st_my = smem_addr + 4096 + warp_id * 1024 + lane * 8
     qk_ld_other = smem_addr + 4096 + (1 - warp_id) * 1024 + lane * 8
@@ -460,30 +460,30 @@ def trellis_kv_decode_m0_amd_kernel(
     a30 = _init_acc8_pinned(6, tid)
     a31 = _init_acc8_pinned(7, tid)
 
-    running_max = gl.full([THREADS], -float("inf"), gl.float32, layout)
-    running_denom = gl.zeros([THREADS], gl.float32, layout)
+    running_max = gl.full([threads], -float("inf"), gl.float32, layout)
+    running_denom = gl.zeros([threads], gl.float32, layout)
 
-    h_k_bs_off = h_kv * (PAGE_TOK * K_WPB)
-    h_v_bs_off = h_kv * (PAGE_TOK * V_WPB)
-    h_meta_off = h_kv * PAGE_TOK
+    h_k_bs_off = h_kv * (page_tok * k_wpb)
+    h_v_bs_off = h_kv * (page_tok * v_wpb)
+    h_meta_off = h_kv * page_tok
     pt_row = page_table_ptr + b * pt_sb
     eff_max_pages = _resolve_eff_max_pages(
-        num_pages_ptr, b, max_pages, IS_SPARSE_BLK4, HAS_FROZEN_PAGE_CAP
+        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
     )
     bt_row = (
         blk_table_ptr
         + b * bt_s0
-        + (h_kv * bt_s1 if (IS_SPARSE_BLK4 and SPARSE_PER_HEAD) else 0)
-        + (q_idx * bt_sq if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY) else 0)
+        + (h_kv * bt_s1 if (is_sparse_blk4 and sparse_per_head) else 0)
+        + (q_idx * bt_sq if (is_sparse_blk4 and sparse_per_query) else 0)
     )
-    zu32 = gl.zeros([THREADS], gl.uint32, layout)
-    z_i32 = gl.zeros([THREADS], gl.int32, layout)
-    o_i32 = gl.full([THREADS], 1, gl.int32, layout)
+    zu32 = gl.zeros([threads], gl.uint32, layout)
+    z_i32 = gl.zeros([threads], gl.int32, layout)
+    o_i32 = gl.full([threads], 1, gl.int32, layout)
     t_word, sel_tr1, sel_tr2, _v_st_pair, v_st_split = _v_transpose_coords(
         t4, g4, half, warp_lds_base
     )
-    kp_base = warp_id * 4 if SPLIT_D else 0
-    is_last_half = (warp_id == 1) if SPLIT_D else None
+    kp_base = warp_id * 4 if split_d else 0
+    is_last_half = (warp_id == 1) if split_d else None
     st_m0 = warp_lds_base + lane16 * 4
     st_kv_addr = gl.where(half == 0, st_m0, st_m0 + 64)
     st_vb_addr = gl.where(half == 0, st_m0 + 128, st_m0 + 192)
@@ -493,14 +493,14 @@ def trellis_kv_decode_m0_amd_kernel(
         tv0, pid0, tip0, _um0 = _resolve_tile_tokens_amd(
             tile_idx, z_i32, lane16, active_items, eff_max_pages, num_pool_pages,
             bt_row, pt_row, pt_sp, bt_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
-            IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
-            False, 2, PAGE_TOK, LOG2_PT, LOG2_B4, BLKS4_PER_PAGE, TILE_TOK,
+            is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
+            False, 2, page_tok, log2_pt, log2_b4, blks4_per_page, tile_tok,
         )  # fmt: skip
         tv1, pid1, tip1, _um1 = _resolve_tile_tokens_amd(
             tile_idx, o_i32, lane16, active_items, eff_max_pages, num_pool_pages,
             bt_row, pt_row, pt_sp, bt_row, sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
-            IS_SPARSE_BLK4, HAS_PAGE_TABLE, HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
-            False, 2, PAGE_TOK, LOG2_PT, LOG2_B4, BLKS4_PER_PAGE, TILE_TOK,
+            is_sparse_blk4, has_page_table, has_sparse_window, has_win_left, has_win_right,
+            False, 2, page_tok, log2_pt, log2_b4, blks4_per_page, tile_tok,
         )  # fmt: skip
         p64_0, t64_0 = pid0.to(gl.int64), tip0.to(gl.int64)
         p64_1, t64_1 = pid1.to(gl.int64), tip1.to(gl.int64)
@@ -510,18 +510,18 @@ def trellis_kv_decode_m0_amd_kernel(
         ks1 = gl.where(tv1, gl.load(k_scale_ptr + p64_1 * k_sc_s0 + h_meta_off + t64_1), 0.0)
         vs1 = gl.where(tv1, gl.load(v_scale_ptr + p64_1 * v_sc_s0 + h_meta_off + t64_1), 0.0)
 
-        tile_k_base = tile_idx * TILE_TOK
-        rel_lo = (k_lo_clamped - tile_k_base) if (HAS_WINDOW and HAS_WIN_LEFT) else z_i32
-        rel_hi = (k_hi_clamped - tile_k_base) if (HAS_WINDOW and HAS_WIN_RIGHT) else z_i32
+        tile_k_base = tile_idx * tile_tok
+        rel_lo = (k_lo_clamped - tile_k_base) if (has_window and has_win_left) else z_i32
+        rel_hi = (k_hi_clamped - tile_k_base) if (has_window and has_win_right) else z_i32
 
-        k_bs0 = k_bs_ptr + p64_0 * k_bs_s0 + h_k_bs_off + t64_0 * K_WPB
-        k_bs1 = k_bs_ptr + p64_1 * k_bs_s0 + h_k_bs_off + t64_1 * K_WPB
+        k_bs0 = k_bs_ptr + p64_0 * k_bs_s0 + h_k_bs_off + t64_0 * k_wpb
+        k_bs1 = k_bs_ptr + p64_1 * k_bs_s0 + h_k_bs_off + t64_1 * k_wpb
         qk0 = _qk_128d_batched(
             k_bs0, half, half_u, kp_base, is_last_half,
             q0a, q0b, q1a, q1b, q2a, q2b, q3a, q3b,
-            K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, BANK=0,
+            k_bpw, l_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, bank=0,
         )  # fmt: skip
-        if SPLIT_D:
+        if split_d:
             _lds_store_4u64(
                 qk_st_my,
                 _pack_u32x2(qk0[0].to(gl.uint32), qk0[1].to(gl.uint32)),
@@ -535,9 +535,9 @@ def trellis_kv_decode_m0_amd_kernel(
         qk1 = _qk_128d_batched(
             k_bs1, half, half_u, kp_base, is_last_half,
             q0a, q0b, q1a, q1b, q2a, q2b, q3a, q3b,
-            K_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, BANK=1,
+            k_bpw, l_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, bank=1,
         )  # fmt: skip
-        if SPLIT_D:
+        if split_d:
             _lds_store_4u64(
                 qk_st_my,
                 _pack_u32x2(qk1[0].to(gl.uint32), qk1[1].to(gl.uint32)),
@@ -557,51 +557,51 @@ def trellis_kv_decode_m0_amd_kernel(
 
         running_max, running_denom, p0_u64, old_w0, pv_s0 = _softmax_16_step(
             qk0, q_scale, ld_m0, zu32, s_neginf, s_p400, s_p1, half, rel_lo, rel_hi,
-            vm0, running_max, running_denom, 0, 0, 0, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+            vm0, running_max, running_denom, 0, 0, 0, has_window, has_win_left, has_win_right,
         )  # fmt: skip
         running_max, running_denom, p1_u64, old_w1, pv_s1 = _softmax_16_step(
             qk1, q_scale, ld_m0, zu32, s_neginf, s_p400, s_p1, half, rel_lo, rel_hi,
-            vm1, running_max, running_denom, 1, 256, 16, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+            vm1, running_max, running_denom, 1, 256, 16, has_window, has_win_left, has_win_right,
         )  # fmt: skip
 
-        v_bs0 = v_bs_ptr + p64_0 * v_bs_s0 + h_v_bs_off + t64_0 * V_WPB
+        v_bs0 = v_bs_ptr + p64_0 * v_bs_s0 + h_v_bs_off + t64_0 * v_wpb
         a00, a01, a10, a11, a20, a21, a30, a31 = _pv_128d_batched_pair(
             v_bs0, half, half_u, kp_base, is_last_half,
             p0_u64, old_w0, pv_s0, s_neg_bias,
             t_word, sel_tr1, sel_tr2, v_st_split, v_ld_lane_base,
             a00, a01, a10, a11, a20, a21, a30, a31,
-            V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
+            v_bpw, l_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
         )  # fmt: skip
-        v_bs1 = v_bs_ptr + p64_1 * v_bs_s0 + h_v_bs_off + t64_1 * V_WPB
+        v_bs1 = v_bs_ptr + p64_1 * v_bs_s0 + h_v_bs_off + t64_1 * v_wpb
         a00, a01, a10, a11, a20, a21, a30, a31 = _pv_128d_batched_pair(
             v_bs1, half, half_u, kp_base, is_last_half,
             p1_u64, old_w1, pv_s1, s_neg_bias,
             t_word, sel_tr1, sel_tr2, v_st_split, v_ld_lane_base,
             a00, a01, a10, a11, a20, a21, a30, a31,
-            V_BPW, L_BITS, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
+            v_bpw, l_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1,
         )  # fmt: skip
-        if SPLIT_D:
+        if split_d:
             _barrier_wait()
 
-    COMPACT_PER_Q: gl.constexpr = (not IS_FALLBACK_M0) and IS_SPARSE_BLK4 and SPARSE_PER_QUERY
-    OUT_M_STEP: gl.constexpr = GQA if COMPACT_PER_Q else BLOCK_M
-    m_out_stride = M_pad if IS_FALLBACK_M0 else ((GQA * seq_q) if PACK_GQA else seq_q)
-    if IS_FALLBACK_M0:
+    compact_per_q: gl.constexpr = (not is_fallback_m0) and is_sparse_blk4 and sparse_per_query
+    out_m_step: gl.constexpr = gqa if compact_per_q else block_m
+    m_out_stride = m_pad if is_fallback_m0 else ((gqa * seq_q) if pack_gqa else seq_q)
+    if is_fallback_m0:
         out_m_row = q_row_base
-        m_limit = GQA
-    elif COMPACT_PER_Q and (M_BLOCKS_PER_Q > 1):
-        sub_blk = m_block % M_BLOCKS_PER_Q
-        out_m_row = (m_block // M_BLOCKS_PER_Q) * GQA + sub_blk * BLOCK_M + lane16.to(gl.int64)
-        m_limit = GQA - sub_blk.to(gl.int32) * BLOCK_M
-    elif COMPACT_PER_Q:
-        out_m_row = m_block * OUT_M_STEP + lane16.to(gl.int64)
-        m_limit = GQA
+        m_limit = gqa
+    elif compact_per_q and (m_blocks_per_q > 1):
+        sub_blk = m_block % m_blocks_per_q
+        out_m_row = (m_block // m_blocks_per_q) * gqa + sub_blk * block_m + lane16.to(gl.int64)
+        m_limit = gqa - sub_blk.to(gl.int32) * block_m
+    elif compact_per_q:
+        out_m_row = m_block * out_m_step + lane16.to(gl.int64)
+        m_limit = gqa
     else:
-        out_m_row = m_block * OUT_M_STEP + lane16.to(gl.int64)
-        m_limit = m_out_stride - m_block.to(gl.int32) * BLOCK_M
+        out_m_row = m_block * out_m_step + lane16.to(gl.int64)
+        m_limit = m_out_stride - m_block.to(gl.int32) * block_m
     m_ok = lane16 < m_limit
 
-    out_row_base = ((bh_eff * split_k + split_id) * m_out_stride + out_m_row) * HEAD_DIM
+    out_row_base = ((bh_eff * split_k + split_id) * m_out_stride + out_m_row) * head_dim
     lse_split_base = (bh_eff * split_k + split_id) * m_out_stride + out_m_row
 
     # Zero-barrier direct store: each warp owns 128 disjoint dims (1w D=128 or 2w Split-D D=256).
@@ -610,12 +610,12 @@ def trellis_kv_decode_m0_amd_kernel(
     lse_val = gl.where(
         has_any, running_max + gl.log2(gl.maximum(running_denom, 1e-30)), -float("inf")
     )
-    d_base = warp_id * 128 if SPLIT_D else 0
+    d_base = warp_id * 128 if split_d else 0
     _store_direct_acc8_pair(out_rot_ptr, out_row_base, d_base, 0, half, a00, a01, inv_den, m_ok)
     _store_direct_acc8_pair(out_rot_ptr, out_row_base, d_base, 1, half, a10, a11, inv_den, m_ok)
     _store_direct_acc8_pair(out_rot_ptr, out_row_base, d_base, 2, half, a20, a21, inv_den, m_ok)
     _store_direct_acc8_pair(out_rot_ptr, out_row_base, d_base, 3, half, a30, a31, inv_den, m_ok)
-    lse_mask = ((warp_id == 0) & (half == 0) & m_ok) if SPLIT_D else ((half == 0) & m_ok)
+    lse_mask = ((warp_id == 0) & (half == 0) & m_ok) if split_d else ((half == 0) & m_ok)
     gl.store(lse_ptr + lse_split_base, lse_val, mask=lse_mask)
 
 

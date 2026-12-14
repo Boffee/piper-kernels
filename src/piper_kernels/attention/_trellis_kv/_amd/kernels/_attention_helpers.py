@@ -1,7 +1,6 @@
 """Shared AMD gfx1200/gfx1201 Gluon ISA primitives for Trellis V=1 L=11 decode and prefill."""
 
-# Gluon JIT helpers use uppercase constexpr conventions and untyped Gluon tensor locals.
-# ruff: noqa: N803, N806
+# Gluon JIT helpers use untyped Gluon tensor locals.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -156,9 +155,9 @@ def _barrier_wait():
 
 
 @gluon.jit
-def _wait_dscnt_2u64(a, b, CNT: gl.constexpr = 0):
+def _wait_dscnt_2u64(a, b, cnt: gl.constexpr = 0):
     return gl.inline_asm_elementwise(
-        f"s_wait_dscnt 0x{CNT:x};",
+        f"s_wait_dscnt 0x{cnt:x};",
         "=v,=v,0,1",
         [a, b],
         dtype=(gl.uint64, gl.uint64),
@@ -168,9 +167,9 @@ def _wait_dscnt_2u64(a, b, CNT: gl.constexpr = 0):
 
 
 @gluon.jit
-def _wait_dscnt_4u64(a, b, c, d, CNT: gl.constexpr = 0):
+def _wait_dscnt_4u64(a, b, c, d, cnt: gl.constexpr = 0):
     return gl.inline_asm_elementwise(
-        f"s_wait_dscnt 0x{CNT:x};",
+        f"s_wait_dscnt 0x{cnt:x};",
         "=v,=v,=v,=v,0,1,2,3",
         [a, b, c, d],
         dtype=(gl.uint64,) * 4,
@@ -210,9 +209,9 @@ def _lds_load_4u64(
     o1: gl.constexpr,
     o2: gl.constexpr,
     o3: gl.constexpr,
-    WAIT: gl.constexpr,
+    wait: gl.constexpr,
 ):
-    tail: gl.constexpr = "\n\ts_wait_dscnt 0x0;" if WAIT else ""
+    tail: gl.constexpr = "\n\ts_wait_dscnt 0x0;" if wait else ""
     return gl.inline_asm_elementwise(
         f"ds_load_b64 $0, $4 offset:{o0};\n\t"
         f"ds_load_b64 $1, $4 offset:{o1};\n\t"
@@ -232,8 +231,8 @@ def _lds_load_quad_256(base_addr, off0: gl.constexpr):
 
 
 @gluon.jit
-def _lds_load_2u64(base_addr, o0: gl.constexpr, o1: gl.constexpr, WAIT: gl.constexpr = False):
-    tail: gl.constexpr = "\n\ts_wait_dscnt 0x0;" if WAIT else ""
+def _lds_load_2u64(base_addr, o0: gl.constexpr, o1: gl.constexpr, wait: gl.constexpr = False):
+    tail: gl.constexpr = "\n\ts_wait_dscnt 0x0;" if wait else ""
     return gl.inline_asm_elementwise(
         f"ds_load_b64 $0, $2 offset:{o0};\n\tds_load_b64 $1, $2 offset:{o1};{tail}",
         "=&v,=&v,v",
@@ -284,9 +283,9 @@ def _lds_store_4u64(
     o1: gl.constexpr,
     o2: gl.constexpr,
     o3: gl.constexpr,
-    WAIT: gl.constexpr,
+    wait: gl.constexpr,
 ):
-    tail: gl.constexpr = "\n\ts_wait_dscnt 0x0;" if WAIT else ""
+    tail: gl.constexpr = "\n\ts_wait_dscnt 0x0;" if wait else ""
     gl.inline_asm(
         f"ds_store_b64 $0, $1 offset:{o0};\n\t"
         f"ds_store_b64 $0, $2 offset:{o1};\n\t"
@@ -364,10 +363,10 @@ def _warp16_max_f32(v):
 # Codebook Decode (v_dot4_u32_u8, 2-6 bpw) & Bank-Free In-Register V-Transpose
 # ---------------------------------------------------------------------------
 @gluon.jit
-def _hoist_amd_consts(L_BITS: gl.constexpr):
+def _hoist_amd_consts(l_bits: gl.constexpr):
     """Hoist decode, perm, masking, and de-bias constants into SGPRs once per CTA."""
-    L_MASK_VAL: gl.constexpr = (1 << L_BITS) - 1
-    s_mask = gl.inline_asm(f"s_mov_b32 $0, {L_MASK_VAL};", ("=s",), [], gl.uint32, is_pure=True)
+    l_mask_val: gl.constexpr = (1 << l_bits) - 1
+    s_mask = gl.inline_asm(f"s_mov_b32 $0, {l_mask_val};", ("=s",), [], gl.uint32, is_pure=True)
     s_mul = gl.inline_asm("s_mov_b32 $0, 0x9e3779;", ("=s",), [], gl.uint32, is_pure=True)
     s_3f = gl.inline_asm("s_mov_b32 $0, 0x3f3f3f3f;", ("=s",), [], gl.uint32, is_pure=True)
     s_m32002 = gl.inline_asm("s_mov_b32 $0, -32002;", ("=s",), [], gl.uint32, is_pure=True)
@@ -382,26 +381,26 @@ def _hoist_amd_consts(L_BITS: gl.constexpr):
 @gluon.jit
 def _decode_4w_from_win(
     win,
-    K: gl.constexpr,
-    L: gl.constexpr,
+    step_bits: gl.constexpr,
+    state_bits: gl.constexpr,
     s_mask,
     s_mul,
     s_3f,
     s_m32002,
     s_p0,
     s_p1,
-    SHIFT0: gl.constexpr = 0,
+    shift0: gl.constexpr = 0,
 ):
     """Decode 4 consecutive Fix8+Rnd V=1 int8 weights via v_dot4_u32_u8 (15 zero-literal ops)."""
     first_op: gl.constexpr = (
-        "v_and_b32 $0, $5, $4;" if SHIFT0 == 0 else f"v_bfe_u32 $0, $4, {SHIFT0}, {L};"
+        "v_and_b32 $0, $5, $4;" if shift0 == 0 else f"v_bfe_u32 $0, $4, {shift0}, {state_bits};"
     )
     packed, _, _, _ = gl.inline_asm_elementwise(
         asm=(
             f"{first_op}\n\t"
-            f"v_bfe_u32 $1, $4, {SHIFT0 + K}, {L};\n\t"
-            f"v_bfe_u32 $2, $4, {SHIFT0 + 2 * K}, {L};\n\t"
-            f"v_bfe_u32 $3, $4, {SHIFT0 + 3 * K}, {L};\n\t"
+            f"v_bfe_u32 $1, $4, {shift0 + step_bits}, {state_bits};\n\t"
+            f"v_bfe_u32 $2, $4, {shift0 + 2 * step_bits}, {state_bits};\n\t"
+            f"v_bfe_u32 $3, $4, {shift0 + 3 * step_bits}, {state_bits};\n\t"
             "v_mul_u32_u24 $0, $6, $0;\n\t"
             "v_mul_u32_u24 $1, $6, $1;\n\t"
             "v_mul_u32_u24 $2, $6, $2;\n\t"
@@ -425,23 +424,37 @@ def _decode_4w_from_win(
 
 @gluon.jit
 def _decode_8w_from_win(
-    win, K: gl.constexpr, L: gl.constexpr, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+    win,
+    step_bits: gl.constexpr,
+    state_bits: gl.constexpr,
+    s_mask,
+    s_mul,
+    s_3f,
+    s_m32002,
+    s_p0,
+    s_p1,
 ):
     return (
-        _decode_4w_from_win(win, K, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, 0),
-        _decode_4w_from_win(win, K, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, 4 * K),
+        _decode_4w_from_win(
+            win, step_bits, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, 0
+        ),
+        _decode_4w_from_win(
+            win, step_bits, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, 4 * step_bits
+        ),
     )
 
 
 @gluon.jit
-def _decode_k4_16_dot4(r0, r1, r2, L: gl.constexpr, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1):
+def _decode_k4_16_dot4(
+    r0, r1, r2, state_bits: gl.constexpr, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+):
     w1 = _alignbit(r1, r0, 16)
     w3 = _alignbit(r2, r1, 16)
     return (
-        _decode_4w_from_win(r0, 4, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, 0),
-        _decode_4w_from_win(w1, 4, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, 0),
-        _decode_4w_from_win(r1, 4, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, 0),
-        _decode_4w_from_win(w3, 4, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, 0),
+        _decode_4w_from_win(r0, 4, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, 0),
+        _decode_4w_from_win(w1, 4, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, 0),
+        _decode_4w_from_win(r1, 4, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, 0),
+        _decode_4w_from_win(w3, 4, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1, 0),
     )
 
 
@@ -450,13 +463,13 @@ def _load_overlap_circular(
     tok_bs_ptr,
     word_off,
     half,
-    IS_LAST: gl.constexpr,
-    LAST_LANE_MASK=None,
+    is_last: gl.constexpr,
+    last_lane_mask=None,
 ):
     """Load the trailing overlap bitstream word, wrapping to word 0 on the final slice."""
-    if not IS_LAST:
+    if not is_last:
         return gl.load(tok_bs_ptr + word_off)
-    wrap_cond = (half == 1) if LAST_LANE_MASK is None else ((half == 1) & LAST_LANE_MASK)
+    wrap_cond = (half == 1) if last_lane_mask is None else ((half == 1) & last_lane_mask)
     return gl.load(tok_bs_ptr + gl.where(wrap_cond, 0, word_off))
 
 
@@ -465,41 +478,41 @@ def _load_raw_16elems_tokmajor(
     tok_bs_ptr,
     half,
     k_pair,
-    IS_LAST: gl.constexpr,
-    K: gl.constexpr,
-    LAST_LANE_MASK=None,
+    is_last: gl.constexpr,
+    step_bits: gl.constexpr,
+    last_lane_mask=None,
 ):
     """Issue raw bitstream loads for 16 elements without decoding (enables batched MLP)."""
-    if K == 2:
+    if step_bits == 2:
         wb = k_pair * 2 + half
         r0 = gl.load(tok_bs_ptr + wb)
-        r1 = _load_overlap_circular(tok_bs_ptr, wb + 1, half, IS_LAST, LAST_LANE_MASK)
+        r1 = _load_overlap_circular(tok_bs_ptr, wb + 1, half, is_last, last_lane_mask)
         return r0, r1, r0, r0
-    elif K == 3:
+    elif step_bits == 3:
         wb = k_pair * 3 + half
         r0 = gl.load(tok_bs_ptr + wb)
         r1 = gl.load(tok_bs_ptr + wb + 1)
-        r2 = _load_overlap_circular(tok_bs_ptr, wb + 2, half, IS_LAST, LAST_LANE_MASK)
+        r2 = _load_overlap_circular(tok_bs_ptr, wb + 2, half, is_last, last_lane_mask)
         return r0, r1, r2, r0
-    elif K == 4:
+    elif step_bits == 4:
         wb = k_pair * 4 + half * 2
         r0 = gl.load(tok_bs_ptr + wb)
         r1 = gl.load(tok_bs_ptr + wb + 1)
-        r2 = _load_overlap_circular(tok_bs_ptr, wb + 2, half, IS_LAST, LAST_LANE_MASK)
+        r2 = _load_overlap_circular(tok_bs_ptr, wb + 2, half, is_last, last_lane_mask)
         return r0, r1, r2, r0
-    elif K == 5:
+    elif step_bits == 5:
         wb = k_pair * 5 + half * 2
         r0 = gl.load(tok_bs_ptr + wb)
         r1 = gl.load(tok_bs_ptr + wb + 1)
         r2 = gl.load(tok_bs_ptr + wb + 2)
-        r3 = _load_overlap_circular(tok_bs_ptr, wb + 3, half, IS_LAST, LAST_LANE_MASK)
+        r3 = _load_overlap_circular(tok_bs_ptr, wb + 3, half, is_last, last_lane_mask)
         return r0, r1, r2, r3
     else:
         wb = k_pair * 6 + half * 3
         r0 = gl.load(tok_bs_ptr + wb)
         r1 = gl.load(tok_bs_ptr + wb + 1)
         r2 = gl.load(tok_bs_ptr + wb + 2)
-        r3 = _load_overlap_circular(tok_bs_ptr, wb + 3, half, IS_LAST, LAST_LANE_MASK)
+        r3 = _load_overlap_circular(tok_bs_ptr, wb + 3, half, is_last, last_lane_mask)
         return r0, r1, r2, r3
 
 
@@ -508,8 +521,8 @@ def _decode_raw_16elems_tokmajor(
     raw,
     half,
     half_u,
-    K: gl.constexpr,
-    L: gl.constexpr,
+    step_bits: gl.constexpr,
+    state_bits: gl.constexpr,
     s_mask,
     s_mul,
     s_3f,
@@ -519,31 +532,31 @@ def _decode_raw_16elems_tokmajor(
 ):
     """Decode pre-loaded raw bitstream words into 4 packed int8x4 uint32 words."""
     r0, r1, r2, r3 = raw
-    if K == 2:
-        p0, p1 = _decode_8w_from_win(r0, 2, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
+    if step_bits == 2:
+        p0, p1 = _decode_8w_from_win(r0, 2, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
         p2, p3 = _decode_8w_from_win(
-            _alignbit(r1, r0, 16), 2, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+            _alignbit(r1, r0, 16), 2, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
         )
         return p0, p1, p2, p3
-    elif K == 3:
+    elif step_bits == 3:
         sh0 = half_u << 4
         win0 = _alignbit(r1, r0, sh0)
         win1 = _alignbit(gl.where(half == 0, r1, r2), gl.where(half == 0, r0, r1), 24 - sh0)
-        p0, p1 = _decode_8w_from_win(win0, 3, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
-        p2, p3 = _decode_8w_from_win(win1, 3, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
+        p0, p1 = _decode_8w_from_win(win0, 3, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
+        p2, p3 = _decode_8w_from_win(win1, 3, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
         return p0, p1, p2, p3
-    elif K == 4:
-        return _decode_k4_16_dot4(r0, r1, r2, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
-    elif K == 5:
+    elif step_bits == 4:
+        return _decode_k4_16_dot4(r0, r1, r2, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1)
+    elif step_bits == 5:
         sh0 = half_u << 4
         return (
             _decode_4w_from_win(
-                _alignbit(r1, r0, sh0), 5, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+                _alignbit(r1, r0, sh0), 5, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
             ),
             _decode_4w_from_win(
                 _alignbit(gl.where(half == 0, r1, r2), gl.where(half == 0, r0, r1), 20 - sh0),
                 5,
-                L,
+                state_bits,
                 s_mask,
                 s_mul,
                 s_3f,
@@ -552,12 +565,12 @@ def _decode_raw_16elems_tokmajor(
                 s_p1,
             ),
             _decode_4w_from_win(
-                _alignbit(r2, r1, 8 + sh0), 5, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+                _alignbit(r2, r1, 8 + sh0), 5, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
             ),
             _decode_4w_from_win(
                 _alignbit(gl.where(half == 0, r2, r3), gl.where(half == 0, r1, r2), 28 - sh0),
                 5,
-                L,
+                state_bits,
                 s_mask,
                 s_mul,
                 s_3f,
@@ -568,15 +581,15 @@ def _decode_raw_16elems_tokmajor(
         )
     else:
         return (
-            _decode_4w_from_win(r0, 6, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1),
+            _decode_4w_from_win(r0, 6, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1),
             _decode_4w_from_win(
-                _alignbit(r1, r0, 24), 6, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+                _alignbit(r1, r0, 24), 6, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
             ),
             _decode_4w_from_win(
-                _alignbit(r2, r1, 16), 6, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+                _alignbit(r2, r1, 16), 6, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
             ),
             _decode_4w_from_win(
-                _alignbit(r3, r2, 8), 6, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+                _alignbit(r3, r2, 8), 6, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
             ),
         )
 
@@ -587,21 +600,21 @@ def _load_decode_16elems_tokmajor(
     half,
     half_u,
     k_pair,
-    IS_LAST: gl.constexpr,
-    K: gl.constexpr,
-    L: gl.constexpr,
+    is_last: gl.constexpr,
+    step_bits: gl.constexpr,
+    state_bits: gl.constexpr,
     s_mask,
     s_mul,
     s_3f,
     s_m32002,
     s_p0,
     s_p1,
-    LAST_LANE_MASK=None,
+    last_lane_mask=None,
 ):
     """Load & decode 16 consecutive int8 weights from token-major [page, h_kv, tok, WPB]."""
-    raw = _load_raw_16elems_tokmajor(tok_bs_ptr, half, k_pair, IS_LAST, K, LAST_LANE_MASK)
+    raw = _load_raw_16elems_tokmajor(tok_bs_ptr, half, k_pair, is_last, step_bits, last_lane_mask)
     return _decode_raw_16elems_tokmajor(
-        raw, half, half_u, K, L, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
+        raw, half, half_u, step_bits, state_bits, s_mask, s_mul, s_3f, s_m32002, s_p0, s_p1
     )
 
 
@@ -632,9 +645,9 @@ def _swizzle4_nowait(p0, p1, p2, p3, mask_hex: gl.constexpr):
 
 
 @gluon.jit
-def _wait_perm4(t0, t1, t2, t3, p0, p1, p2, p3, sel, WAIT_CNT: gl.constexpr = 0):
+def _wait_perm4(t0, t1, t2, t3, p0, p1, p2, p3, sel, wait_cnt: gl.constexpr = 0):
     return gl.inline_asm_elementwise(
-        f"s_wait_dscnt 0x{WAIT_CNT:x};\n\t"
+        f"s_wait_dscnt 0x{wait_cnt:x};\n\t"
         "v_perm_b32 $0, $0, $8, $12;\n\t"
         "v_perm_b32 $1, $1, $9, $12;\n\t"
         "v_perm_b32 $2, $2, $10, $12;\n\t"
@@ -797,14 +810,14 @@ def _scale_mask_8_vopd(
     q_sh_hi,
     s_neginf,
     bank: gl.constexpr,
-    HAS_UNION_MASK: gl.constexpr,
-    MASK_WORDS: gl.constexpr,
+    has_union_mask: gl.constexpr,
+    mask_words: gl.constexpr,
 ):
     """Hidden-LDS VOPD score scale + fused union or validity masking (shared MODE 0 & MODE 1)."""
     w01, w23, w45, w67 = _lds_load_4u64(
         ks_lds_addr, off_base + 0, off_base + 8, off_base + 16, off_base + 24, False
     )
-    if HAS_UNION_MASK and MASK_WORDS == 2:
+    if has_union_mask and mask_words == 2:
         u0, u1 = _lds_load_2u64(um_lds_addr, sp_off_base, sp_off_base + 8, False)
     else:
         u0, u1, u2, u3 = _lds_load_4u64(
@@ -818,13 +831,13 @@ def _scale_mask_8_vopd(
         is_pure=False,
         pack=1,
     )
-    if HAS_UNION_MASK and MASK_WORDS == 2:
+    if has_union_mask and mask_words == 2:
         w01, w23, w45, w67, u0, u1 = _wait_dscnt_6u64(w01, w23, w45, w67, u0, u1)
         b0, b1 = _bfe_neginf_pair(u0.to(gl.uint32), q_sh_lo, q_sh_hi, s_neginf)
         b2, b3 = _bfe_neginf_pair((u0 >> 32).to(gl.uint32), q_sh_lo, q_sh_hi, s_neginf)
         b4, b5 = _bfe_neginf_pair(u1.to(gl.uint32), q_sh_lo, q_sh_hi, s_neginf)
         b6, b7 = _bfe_neginf_pair((u1 >> 32).to(gl.uint32), q_sh_lo, q_sh_hi, s_neginf)
-    elif HAS_UNION_MASK:
+    elif has_union_mask:
         w01, w23, w45, w67, u0, u1, u2, u3 = _wait_dscnt_8u64(w01, w23, w45, w67, u0, u1, u2, u3)
         b0, b1 = _bfe_neginf_pair_u32(u0.to(gl.uint32), (u0 >> 32).to(gl.uint32), q_sh_lo, s_neginf)
         b2, b3 = _bfe_neginf_pair_u32(u1.to(gl.uint32), (u1 >> 32).to(gl.uint32), q_sh_lo, s_neginf)
@@ -855,13 +868,13 @@ def _scale_mask_8_vopd(
 
 
 @gluon.jit
-def _mask_1_score(s, pos, rel_lo, rel_hi, HAS_LEFT: gl.constexpr, HAS_RIGHT: gl.constexpr):
+def _mask_1_score(s, pos, rel_lo, rel_hi, has_left: gl.constexpr, has_right: gl.constexpr):
     neg_inf = -float("inf")
-    if HAS_LEFT and HAS_RIGHT:
+    if has_left and has_right:
         out = gl.where((pos >= rel_lo) & (pos <= rel_hi), s, neg_inf)
-    elif HAS_LEFT:
+    elif has_left:
         out = gl.where(pos >= rel_lo, s, neg_inf)
-    elif HAS_RIGHT:
+    elif has_right:
         out = gl.where(pos <= rel_hi, s, neg_inf)
     else:
         out = s
@@ -870,17 +883,17 @@ def _mask_1_score(s, pos, rel_lo, rel_hi, HAS_LEFT: gl.constexpr, HAS_RIGHT: gl.
 
 @gluon.jit
 def _mask_8_scores(
-    scores, tok_base, rel_lo, rel_hi, HAS_LEFT: gl.constexpr, HAS_RIGHT: gl.constexpr
+    scores, tok_base, rel_lo, rel_hi, has_left: gl.constexpr, has_right: gl.constexpr
 ):
     """Apply inclusive [rel_lo, rel_hi] tile-relative window mask to an 8-score tuple."""
-    s0 = _mask_1_score(scores[0], tok_base + 0, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
-    s1 = _mask_1_score(scores[1], tok_base + 1, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
-    s2 = _mask_1_score(scores[2], tok_base + 2, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
-    s3 = _mask_1_score(scores[3], tok_base + 3, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
-    s4 = _mask_1_score(scores[4], tok_base + 4, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
-    s5 = _mask_1_score(scores[5], tok_base + 5, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
-    s6 = _mask_1_score(scores[6], tok_base + 6, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
-    s7 = _mask_1_score(scores[7], tok_base + 7, rel_lo, rel_hi, HAS_LEFT, HAS_RIGHT)
+    s0 = _mask_1_score(scores[0], tok_base + 0, rel_lo, rel_hi, has_left, has_right)
+    s1 = _mask_1_score(scores[1], tok_base + 1, rel_lo, rel_hi, has_left, has_right)
+    s2 = _mask_1_score(scores[2], tok_base + 2, rel_lo, rel_hi, has_left, has_right)
+    s3 = _mask_1_score(scores[3], tok_base + 3, rel_lo, rel_hi, has_left, has_right)
+    s4 = _mask_1_score(scores[4], tok_base + 4, rel_lo, rel_hi, has_left, has_right)
+    s5 = _mask_1_score(scores[5], tok_base + 5, rel_lo, rel_hi, has_left, has_right)
+    s6 = _mask_1_score(scores[6], tok_base + 6, rel_lo, rel_hi, has_left, has_right)
+    s7 = _mask_1_score(scores[7], tok_base + 7, rel_lo, rel_hi, has_left, has_right)
     m = gl.maximum(
         gl.maximum(gl.maximum(s0, s1), gl.maximum(s2, s3)),
         gl.maximum(gl.maximum(s4, s5), gl.maximum(s6, s7)),
@@ -913,7 +926,7 @@ def _exp_sum_pack_8_lds(
     s_p5410,
 ):
     """Pre-issued LDS v_scale + exp2 + sum + dynamic value_scale UINT8 packing."""
-    MAGIC: gl.constexpr = 8388608.0
+    magic: gl.constexpr = 8388608.0
     w01, w23, w45, w67 = _lds_load_4u64(
         vs_lds_addr, off_base + 0, off_base + 8, off_base + 16, off_base + 24, False
     )
@@ -927,14 +940,14 @@ def _exp_sum_pack_8_lds(
     p7 = gl.exp2(scores[7] + neg_tile_max)
     s_loc = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))
     w01, w23, w45, w67 = _wait_dscnt_4u64(w01, w23, w45, w67)
-    r0 = gl.fma(p0 * inv_v_max, _f32_lo(w01), MAGIC).to(gl.uint32, bitcast=True)
-    r1 = gl.fma(p1 * inv_v_max, _f32_hi(w01), MAGIC).to(gl.uint32, bitcast=True)
-    r2 = gl.fma(p2 * inv_v_max, _f32_lo(w23), MAGIC).to(gl.uint32, bitcast=True)
-    r3 = gl.fma(p3 * inv_v_max, _f32_hi(w23), MAGIC).to(gl.uint32, bitcast=True)
-    r4 = gl.fma(p4 * inv_v_max, _f32_lo(w45), MAGIC).to(gl.uint32, bitcast=True)
-    r5 = gl.fma(p5 * inv_v_max, _f32_hi(w45), MAGIC).to(gl.uint32, bitcast=True)
-    r6 = gl.fma(p6 * inv_v_max, _f32_lo(w67), MAGIC).to(gl.uint32, bitcast=True)
-    r7 = gl.fma(p7 * inv_v_max, _f32_hi(w67), MAGIC).to(gl.uint32, bitcast=True)
+    r0 = gl.fma(p0 * inv_v_max, _f32_lo(w01), magic).to(gl.uint32, bitcast=True)
+    r1 = gl.fma(p1 * inv_v_max, _f32_hi(w01), magic).to(gl.uint32, bitcast=True)
+    r2 = gl.fma(p2 * inv_v_max, _f32_lo(w23), magic).to(gl.uint32, bitcast=True)
+    r3 = gl.fma(p3 * inv_v_max, _f32_hi(w23), magic).to(gl.uint32, bitcast=True)
+    r4 = gl.fma(p4 * inv_v_max, _f32_lo(w45), magic).to(gl.uint32, bitcast=True)
+    r5 = gl.fma(p5 * inv_v_max, _f32_hi(w45), magic).to(gl.uint32, bitcast=True)
+    r6 = gl.fma(p6 * inv_v_max, _f32_lo(w67), magic).to(gl.uint32, bitcast=True)
+    r7 = gl.fma(p7 * inv_v_max, _f32_hi(w67), magic).to(gl.uint32, bitcast=True)
     lo, hi, _, _ = gl.inline_asm_elementwise(
         "v_perm_b32 $0, $5, $4, $12;\n\t"
         "v_perm_b32 $2, $7, $6, $12;\n\t"
@@ -1014,27 +1027,27 @@ def _compute_dense_window_tile_bounds(
     window_right,
     q_row_base,
     layout: gl.constexpr,
-    THREADS: gl.constexpr,
-    BLOCK_M: gl.constexpr,
-    GQA: gl.constexpr,
-    PACK_GQA: gl.constexpr,
-    HAS_WINDOW: gl.constexpr,
-    HAS_TAIL_LEN: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
-    TILE_TOK: gl.constexpr = 64,
+    threads: gl.constexpr,
+    block_m: gl.constexpr,
+    gqa: gl.constexpr,
+    pack_gqa: gl.constexpr,
+    has_window: gl.constexpr,
+    has_tail_len: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
+    tile_tok: gl.constexpr = 64,
 ):
     """Compute ``(t_start, t_end, k_lo_clamped, k_hi_clamped)`` for dense window clipping."""
-    if not HAS_WINDOW:
+    if not has_window:
         tiles_per_split = (total_tiles + split_k - 1) // split_k
         t_start = split_id.to(gl.int32) * tiles_per_split
         t_end = gl.minimum(t_start + tiles_per_split, total_tiles)
-        z = gl.zeros([THREADS], gl.int32, layout)
+        z = gl.zeros([threads], gl.int32, layout)
         return t_start, t_end, z, z
 
     active_tail = (
         gl.maximum(0, gl.minimum(gl.load(tail_len_ptr + b).to(gl.int32), tail_cap)).to(gl.int64)
-        if HAS_TAIL_LEN
+        if has_tail_len
         else gl.zeros((), dtype=gl.int64)
     )
     zero64 = gl.zeros((), dtype=gl.int64)
@@ -1045,28 +1058,28 @@ def _compute_dense_window_tile_bounds(
     eff_wr = gl.minimum(zero64 + window_right, total_kv + seq_q64)
     global_query_start = total_kv - seq_q64
 
-    if PACK_GQA:
-        q_tile_first = m_block * BLOCK_M
-        q_tile_last = gl.minimum(q_tile_first + BLOCK_M, GQA * seq_q64) - 1
+    if pack_gqa:
+        q_tile_first = m_block * block_m
+        q_tile_last = gl.minimum(q_tile_first + block_m, gqa * seq_q64) - 1
         same_head = (q_tile_first // seq_q64) == (q_tile_last // seq_q64)
         q_idx_min = gl.where(same_head, q_tile_first % seq_q64, 0)
         q_idx_max = gl.where(same_head, q_tile_last % seq_q64, seq_q64 - 1)
         q_idx_row = q_row_base % seq_q64
     else:
-        q_idx_min = m_block * BLOCK_M
-        q_idx_max = gl.minimum(q_idx_min + BLOCK_M, seq_q64) - 1
+        q_idx_min = m_block * block_m
+        q_idx_max = gl.minimum(q_idx_min + block_m, seq_q64) - 1
         q_idx_row = q_row_base
 
-    k_min = gl.maximum(0, global_query_start + q_idx_min - eff_wl) if HAS_WIN_LEFT else zero64
+    k_min = gl.maximum(0, global_query_start + q_idx_min - eff_wl) if has_win_left else zero64
     k_max_excl = (
         gl.minimum(frozen_tokens, gl.maximum(0, global_query_start + q_idx_max + eff_wr + 1))
-        if HAS_WIN_RIGHT
+        if has_win_right
         else frozen_tokens
     )
-    vis_t_start = gl.minimum(total_tiles.to(gl.int64), k_min // TILE_TOK).to(gl.int32)
+    vis_t_start = gl.minimum(total_tiles.to(gl.int64), k_min // tile_tok).to(gl.int32)
     vis_t_end = gl.maximum(
         vis_t_start,
-        gl.minimum(total_tiles.to(gl.int64), (k_max_excl + TILE_TOK - 1) // TILE_TOK).to(gl.int32),
+        gl.minimum(total_tiles.to(gl.int64), (k_max_excl + tile_tok - 1) // tile_tok).to(gl.int32),
     )
     vis_tiles = vis_t_end - vis_t_start
     tiles_per_split = (vis_tiles + split_k - 1) // split_k
@@ -1076,13 +1089,13 @@ def _compute_dense_window_tile_bounds(
     q_pos_row = global_query_start + q_idx_row
     k_lo_clamped = (
         gl.maximum(0, gl.minimum(frozen_tokens, q_pos_row - eff_wl)).to(gl.int32)
-        if HAS_WIN_LEFT
-        else gl.zeros([THREADS], gl.int32, layout)
+        if has_win_left
+        else gl.zeros([threads], gl.int32, layout)
     )
     k_hi_clamped = (
         gl.maximum(-1, gl.minimum(frozen_tokens, q_pos_row + eff_wr)).to(gl.int32)
-        if HAS_WIN_RIGHT
-        else gl.zeros([THREADS], gl.int32, layout)
+        if has_win_right
+        else gl.zeros([threads], gl.int32, layout)
     )
     return t_start, t_end, k_lo_clamped, k_hi_clamped
 
@@ -1103,42 +1116,42 @@ def _resolve_tile_tokens_amd(
     sp_rem_lo,
     sp_blk_hi,
     sp_rem_hi,
-    IS_SPARSE_BLK4: gl.constexpr,
-    HAS_PAGE_TABLE: gl.constexpr,
-    HAS_SPARSE_WINDOW: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
-    HAS_UNION_MASK: gl.constexpr,
-    MASK_WORDS: gl.constexpr,
-    PAGE_TOK: gl.constexpr,
-    LOG2_PT: gl.constexpr,
-    LOG2_B4: gl.constexpr,
-    BLKS4_PER_PAGE: gl.constexpr,
-    TILE_TOK: gl.constexpr = 64,
+    is_sparse_blk4: gl.constexpr,
+    has_page_table: gl.constexpr,
+    has_sparse_window: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
+    has_union_mask: gl.constexpr,
+    mask_words: gl.constexpr,
+    page_tok: gl.constexpr,
+    log2_pt: gl.constexpr,
+    log2_b4: gl.constexpr,
+    blks4_per_page: gl.constexpr,
+    tile_tok: gl.constexpr = 64,
 ):
     """Resolve compact int32 ``(tok_valid, page_id, tok_in_page, raw_um)`` for one tile."""
-    TILE_BLKS4: gl.constexpr = TILE_TOK // 4
+    tile_blks4: gl.constexpr = tile_tok // 4
     raw_um = gl.zeros(lane16.shape, gl.uint32, lane16.type.layout)
-    if IS_SPARSE_BLK4:
-        blk4_slot = tile_idx * TILE_BLKS4 + w_tok * 4 + (lane16 >> 2)
+    if is_sparse_blk4:
+        blk4_slot = tile_idx * tile_blks4 + w_tok * 4 + (lane16 >> 2)
         in_blks = blk4_slot < active_items
         raw_blk4 = gl.load(bt_row + gl.where(in_blks, blk4_slot, 0).to(gl.int64)).to(gl.int32)
         blk_ok = in_blks & (raw_blk4 >= 0)
         blk_nn = gl.where(blk_ok, raw_blk4, 0)
         tok_in_blk4 = lane16 & 3
-        if HAS_SPARSE_WINDOW:
-            if HAS_WIN_LEFT:
+        if has_sparse_window:
+            if has_win_left:
                 blk_ok = blk_ok & (
                     (blk_nn > sp_blk_lo) | ((blk_nn == sp_blk_lo) & (tok_in_blk4 >= sp_rem_lo))
                 )
-            if HAS_WIN_RIGHT:
+            if has_win_right:
                 blk_ok = blk_ok & (
                     (blk_nn < sp_blk_hi) | ((blk_nn == sp_blk_hi) & (tok_in_blk4 <= sp_rem_hi))
                 )
-        if HAS_UNION_MASK:
+        if has_union_mask:
             um_word_idx = (
                 (blk4_slot * 2 + (tok_in_blk4 >> 1))
-                if MASK_WORDS == 2
+                if mask_words == 2
                 else (blk4_slot * 4 + tok_in_blk4)
             )
             raw_um = gl.where(
@@ -1146,8 +1159,8 @@ def _resolve_tile_tokens_amd(
                 gl.load(um_row + gl.where(in_blks, um_word_idx, 0).to(gl.int64)).to(gl.uint32),
                 0,
             )
-        logical_p = blk_nn if LOG2_B4 == 0 else (blk_nn >> LOG2_B4)
-        if HAS_PAGE_TABLE:
+        logical_p = blk_nn if log2_b4 == 0 else (blk_nn >> log2_b4)
+        if has_page_table:
             lp_ok = blk_ok & (logical_p < max_pages)
             raw_page = gl.load(pt_row + gl.where(lp_ok, logical_p, 0).to(gl.int64) * pt_sp).to(
                 gl.int32
@@ -1160,20 +1173,20 @@ def _resolve_tile_tokens_amd(
         tok_in_page = gl.where(
             tok_valid,
             tok_in_blk4
-            if BLKS4_PER_PAGE == 1
-            else (((blk_nn & (BLKS4_PER_PAGE - 1)) << 2) | tok_in_blk4),
+            if blks4_per_page == 1
+            else (((blk_nn & (blks4_per_page - 1)) << 2) | tok_in_blk4),
             0,
         )
     else:
-        tok_abs = tile_idx * TILE_TOK + w_tok * 16 + lane16
+        tok_abs = tile_idx * tile_tok + w_tok * 16 + lane16
         in_seq = tok_abs < active_items
-        logical_p = gl.where(in_seq, tok_abs >> LOG2_PT, 0)
-        if HAS_PAGE_TABLE:
+        logical_p = gl.where(in_seq, tok_abs >> log2_pt, 0)
+        if has_page_table:
             raw_page = gl.load(pt_row + logical_p.to(gl.int64) * pt_sp).to(gl.int32)
             tok_valid = in_seq & (raw_page >= 0) & (raw_page < num_pool_pages)
             page_id = gl.where(tok_valid, raw_page, 0)
         else:
             tok_valid = in_seq & (logical_p < num_pool_pages)
             page_id = gl.where(tok_valid, logical_p, 0)
-        tok_in_page = gl.where(tok_valid, tok_abs & (PAGE_TOK - 1), 0)
+        tok_in_page = gl.where(tok_valid, tok_abs & (page_tok - 1), 0)
     return tok_valid, page_id, tok_in_page, raw_um

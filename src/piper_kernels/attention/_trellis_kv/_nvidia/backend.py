@@ -57,8 +57,8 @@ _HASH_UNION_32K = HashUnionPlan(
     kernel=trellis_kv_sparse_union_hash_nvidia_kernel,
     kwargs=MappingProxyType(
         {
-            "HASH_CAP": NVIDIA_SPARSE_UNION_HASH_CAP_32K,
-            "NUM_WARPS": NVIDIA_SPARSE_UNION_HASH_WARPS,
+            "hash_cap": NVIDIA_SPARSE_UNION_HASH_CAP_32K,
+            "n_warps": NVIDIA_SPARSE_UNION_HASH_WARPS,
             "num_warps": NVIDIA_SPARSE_UNION_HASH_WARPS,
         }
     ),
@@ -67,8 +67,8 @@ _HASH_UNION_64K = HashUnionPlan(
     kernel=trellis_kv_sparse_union_hash_nvidia_kernel,
     kwargs=MappingProxyType(
         {
-            "HASH_CAP": NVIDIA_SPARSE_UNION_HASH_CAP_64K,
-            "NUM_WARPS": NVIDIA_SPARSE_UNION_HASH_WARPS,
+            "hash_cap": NVIDIA_SPARSE_UNION_HASH_CAP_64K,
+            "n_warps": NVIDIA_SPARSE_UNION_HASH_WARPS,
             "num_warps": NVIDIA_SPARSE_UNION_HASH_WARPS,
         }
     ),
@@ -87,7 +87,7 @@ def _frozen_pass(
             kernel = trellis_kv_prefill_m1_ws_nvidia_kernel
         case NvidiaPrefillM1Config():
             kernel = trellis_kv_prefill_m1_nvidia_kernel
-    kwargs: dict[str, object] = {"NUM_WARPS": cfg.warps, "num_warps": cfg.warps}
+    kwargs: dict[str, object] = {"n_warps": cfg.warps, "num_warps": cfg.warps}
     if cfg.maxnreg is not None:
         kwargs["maxnreg"] = cfg.maxnreg
     if pdl_kwargs:
@@ -118,14 +118,14 @@ def _build_pdl_kwargs(
     reduce_pdl_wait = (needs_stage1 and pdl_epilogue) or decode_pdl_to_reduce
 
     prep_kw: Mapping[str, object] = (
-        {"PDL_LAUNCH_DEPENDENTS": True, "PDL_MAX_GRID_X": max_prep_grid_x}
+        {"pdl_launch_dependents": True, "pdl_max_grid_x": max_prep_grid_x}
         if use_decode_pdl
         else EMPTY_KWARGS
     )
     frozen_kw: Mapping[str, object] = (
         {
-            "PDL_WAIT": True,
-            "PDL_LAUNCH_DEPENDENTS": launch_separate_tail or decode_pdl_to_reduce,
+            "pdl_wait": True,
+            "pdl_launch_dependents": launch_separate_tail or decode_pdl_to_reduce,
             "launch_pdl": True,
         }
         if use_decode_pdl
@@ -135,23 +135,23 @@ def _build_pdl_kwargs(
 
     reduce_kw: dict[str, object] = {}
     if reduce_pdl_wait:
-        reduce_kw["PDL_WAIT"] = True
+        reduce_kw["pdl_wait"] = True
         reduce_kw["launch_pdl"] = True
     if use_fused_convrot and pdl_epilogue:
-        reduce_kw["PDL_LAUNCH_DEPENDENTS"] = True
-        reduce_kw["PDL_MAX_GRID_X"] = max_epilogue_tokens * q_heads
+        reduce_kw["pdl_launch_dependents"] = True
+        reduce_kw["pdl_max_grid_x"] = max_epilogue_tokens * q_heads
 
     if pdl_epilogue:
         quant_stride64_kw: Mapping[str, object] = {
-            "PDL_WAIT": True,
-            "PDL_LAUNCH_DEPENDENTS": True,
-            "PDL_MAX_GRID_X": max_epilogue_tokens,
+            "pdl_wait": True,
+            "pdl_launch_dependents": True,
+            "pdl_max_grid_x": max_epilogue_tokens,
             "launch_pdl": True,
         }
         quant_groups_kw: Mapping[str, object] = {
-            "PDL_WAIT": True,
-            "PDL_LAUNCH_DEPENDENTS": True,
-            "PDL_MAX_GRID_X": max_epilogue_tokens * q_heads,
+            "pdl_wait": True,
+            "pdl_launch_dependents": True,
+            "pdl_max_grid_x": max_epilogue_tokens * q_heads,
             "launch_pdl": True,
         }
     else:

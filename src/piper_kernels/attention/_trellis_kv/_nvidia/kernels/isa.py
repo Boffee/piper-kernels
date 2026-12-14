@@ -1,7 +1,6 @@
 """NVIDIA SM80+ PTX ISA primitives for Trellis V=1 L=11 KV encoding and paged decode."""
 
-# Gluon device helpers use inline PTX signatures and uppercase constexpr conventions.
-# ruff: noqa: N803
+# Gluon device helpers use inline PTX signatures.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 
 from __future__ import annotations
@@ -481,16 +480,16 @@ def stg_v4_u32(ptr, v0, v1, v2, v3):
 
 
 @gluon.jit
-def _decode_v1_4w_from_win(win, K: gl.constexpr):
+def _decode_v1_4w_from_win(win, step_bits: gl.constexpr):
     """Decode 4 consecutive V=1 L=11 Fix8+Rnd int8 weights starting at bit 0 into 1 ``u32``."""
     return gl.inline_asm_elementwise(
         asm=(
             "{\n\t"
             ".reg .u32 s0, s1, s2, s3;\n\t"
             "and.b32 s0, $1, 0x7ff;\n\t"
-            f"bfe.u32 s1, $1, {K}, 11;\n\t"
-            f"bfe.u32 s2, $1, {2 * K}, 11;\n\t"
-            f"bfe.u32 s3, $1, {3 * K}, 11;\n\t"
+            f"bfe.u32 s1, $1, {step_bits}, 11;\n\t"
+            f"bfe.u32 s2, $1, {2 * step_bits}, 11;\n\t"
+            f"bfe.u32 s3, $1, {3 * step_bits}, 11;\n\t"
             "mul.lo.u32 s0, s0, 0x009e3779;\n\t"
             "mul.lo.u32 s1, s1, 0x009e3779;\n\t"
             "mul.lo.u32 s2, s2, 0x009e3779;\n\t"
@@ -589,8 +588,8 @@ def load_128d_quad_burst(
     tok_bs_half_ptr,
     tid4,
     is_last_d,
-    SPLIT_D: gl.constexpr,
-    K: gl.constexpr,
+    split_d: gl.constexpr,
+    step_bits: gl.constexpr,
 ):
     """Issue coalesced vectorized loads (``LDG.E.128`` / ``LDG.E.64``) for 128 dims (``4*K`` u32).
 
@@ -599,17 +598,17 @@ def load_128d_quad_burst(
     loads and circular wrap-around to word 0 at the end of the token.
     """
     tid4_64 = tid4.to(gl.int64)
-    if K == 2:
+    if step_bits == 2:
         w0, w1 = _ldg_v2_u32(tok_bs_half_ptr + tid4_64 * 2, 0)
         w2, w3, w4, w5 = w0, w0, w0, w0
-    elif K == 3:
+    elif step_bits == 3:
         w0, w1 = _ldg_v2_u32(tok_bs_half_ptr + tid4_64 * 2, 0)
         w2 = _ldg_u32(tok_bs_half_ptr + tid4_64, 32)
         w3, w4, w5 = w0, w0, w0
-    elif K == 4:
+    elif step_bits == 4:
         w0, w1, w2, w3 = _ldg_v4_u32(tok_bs_half_ptr + tid4_64 * 4)
         w4, w5 = w0, w0
-    elif K == 5:
+    elif step_bits == 5:
         w0, w1, w2, w3 = _ldg_v4_u32(tok_bs_half_ptr + tid4_64 * 4)
         w4 = _ldg_u32(tok_bs_half_ptr + tid4_64, 64)
         w5 = w0
@@ -618,26 +617,26 @@ def load_128d_quad_burst(
         w0, w1 = _ldg_v2_u32(p6, 0)
         w2, w3 = _ldg_v2_u32(p6, 32)
         w4, w5 = _ldg_v2_u32(p6, 64)
-    w_end = _ldg_u32_pm_offset(tok_bs_half_ptr, is_last_d, 16 * K) if SPLIT_D else w0
+    w_end = _ldg_u32_pm_offset(tok_bs_half_ptr, is_last_d, 16 * step_bits) if split_d else w0
     return w0, w1, w2, w3, w4, w5, w_end
 
 
 @gluon.jit
-def _burst_word(burst, idx: gl.constexpr, K: gl.constexpr, SPLIT_D: gl.constexpr = True):
+def _burst_word(burst, idx: gl.constexpr, step_bits: gl.constexpr, split_d: gl.constexpr = True):
     """Gather logical uint32 word ``idx`` from a ``load_128d_quad_burst`` via compile-time shfl."""
     w0, w1, w2, w3, w4, w5, w_end = burst
-    if idx == 4 * K:
-        return w_end if SPLIT_D else shfl_idx_imm_u32(w0, 0, _SHFL_QUAD_C)
-    if K == 2 or (K == 3 and idx < 8):
+    if idx == 4 * step_bits:
+        return w_end if split_d else shfl_idx_imm_u32(w0, 0, _SHFL_QUAD_C)
+    if step_bits == 2 or (step_bits == 3 and idx < 8):
         reg = w0 if (idx & 1) == 0 else w1
         return shfl_idx_imm_u32(reg, idx >> 1, _SHFL_QUAD_C)
-    if K == 3:
+    if step_bits == 3:
         return shfl_idx_imm_u32(w2, idx - 8, _SHFL_QUAD_C)
-    if K == 5 and idx < 16:
+    if step_bits == 5 and idx < 16:
         r: gl.constexpr = idx & 3
         reg = w0 if r == 0 else (w1 if r == 1 else (w2 if r == 2 else w3))
         return shfl_idx_imm_u32(reg, idx >> 2, _SHFL_QUAD_C)
-    if K == 5:
+    if step_bits == 5:
         return shfl_idx_imm_u32(w4, idx - 16, _SHFL_QUAD_C)
     r6: gl.constexpr = (idx >> 3) * 2 + (idx & 1)
     reg6 = (
@@ -653,8 +652,8 @@ def load_128d_local_burst(
     tok_bs_half_ptr,
     tid4,
     is_last_d,
-    SPLIT_D: gl.constexpr,
-    K: gl.constexpr,
+    split_d: gl.constexpr,
+    step_bits: gl.constexpr,
 ):
     """Load each ``tid4`` lane's ``K`` contiguous ``u32`` words (32 dims) for local decode.
 
@@ -663,19 +662,19 @@ def load_128d_local_burst(
     lane-local decoding (with a single circular overlap shuffle) and ``STS.128`` K stores.
     """
     tid4_64 = tid4.to(gl.int64)
-    if K == 2:
+    if step_bits == 2:
         w0, w1 = _ldg_v2_u32(tok_bs_half_ptr + tid4_64 * 2, 0)
         w2, w3, w4, w5 = w0, w0, w0, w0
-    elif K == 3:
+    elif step_bits == 3:
         p3 = tok_bs_half_ptr + tid4_64 * 3
         w0 = _ldg_u32(p3, 0)
         w1 = _ldg_u32(p3, 4)
         w2 = _ldg_u32(p3, 8)
         w3, w4, w5 = w0, w0, w0
-    elif K == 4:
+    elif step_bits == 4:
         w0, w1, w2, w3 = _ldg_v4_u32(tok_bs_half_ptr + tid4_64 * 4)
         w4, w5 = w0, w0
-    elif K == 5:
+    elif step_bits == 5:
         p5 = tok_bs_half_ptr + tid4_64 * 5
         w0 = _ldg_u32(p5, 0)
         w1 = _ldg_u32(p5, 4)
@@ -688,15 +687,15 @@ def load_128d_local_burst(
         w0, w1 = _ldg_v2_u32(p6, 0)
         w2, w3 = _ldg_v2_u32(p6, 8)
         w4, w5 = _ldg_v2_u32(p6, 16)
-    w_end = _ldg_u32_pm_offset(tok_bs_half_ptr, is_last_d, 16 * K) if SPLIT_D else w0
+    w_end = _ldg_u32_pm_offset(tok_bs_half_ptr, is_last_d, 16 * step_bits) if split_d else w0
     return w0, w1, w2, w3, w4, w5, w_end
 
 
 @gluon.jit
-def _local_word(burst, w_ov, idx: gl.constexpr, K: gl.constexpr):
+def _local_word(burst, w_ov, idx: gl.constexpr, step_bits: gl.constexpr):
     """Select compile-time word ``idx`` from lane-local burst words or ``w_ov``."""
     w0, w1, w2, w3, w4, w5, _w_end = burst
-    if idx == K:
+    if idx == step_bits:
         out = w_ov
     elif idx == 0:
         out = w0
@@ -714,14 +713,14 @@ def _local_word(burst, w_ov, idx: gl.constexpr, K: gl.constexpr):
 
 
 @gluon.jit
-def _extract_local_win(burst, w_ov, bit_off: gl.constexpr, K: gl.constexpr):
+def _extract_local_win(burst, w_ov, bit_off: gl.constexpr, step_bits: gl.constexpr):
     """Extract a 32-bit window starting at compile-time ``bit_off`` from lane-local words."""
     wi: gl.constexpr = bit_off // 32
     sh: gl.constexpr = bit_off & 31
-    lo = _local_word(burst, w_ov, wi, K)
+    lo = _local_word(burst, w_ov, wi, step_bits)
     if sh == 0:
         return lo
-    hi = _local_word(burst, w_ov, wi + 1, K)
+    hi = _local_word(burst, w_ov, wi + 1, step_bits)
     if (sh & 7) == 0:
         sel: gl.constexpr = "0x4321" if sh == 8 else ("0x5432" if sh == 16 else "0x6543")
         return gl.inline_asm_elementwise(
@@ -743,20 +742,20 @@ def _extract_local_win(burst, w_ov, bit_off: gl.constexpr, K: gl.constexpr):
 
 
 @gluon.jit
-def decode_local_overlap_word(w0, w_end, tid4, SPLIT_D: gl.constexpr = True):
+def decode_local_overlap_word(w0, w_end, tid4, split_d: gl.constexpr = True):
     """Fetch each ``tid4``'s overlap word for lane-local ``K in {2..6}`` decode (1 quad shfl)."""
     w_shfl = shfl_idx_u32(w0, (tid4 + 1) & 3, _SHFL_QUAD_C)
-    return gl.where(tid4 < 3, w_shfl, w_end) if SPLIT_D else w_shfl
+    return gl.where(tid4 < 3, w_shfl, w_end) if split_d else w_shfl
 
 
 @gluon.jit
-def decode_local_pair(burst, w_ov, pair_idx: gl.constexpr, K: gl.constexpr):
+def decode_local_pair(burst, w_ov, pair_idx: gl.constexpr, step_bits: gl.constexpr):
     """Decode two adjacent 4-weight packs (8 int8s) for ``pair_idx in {0..3}`` at any ``K``."""
-    b0: gl.constexpr = (pair_idx * 2) * (4 * K)
-    b1: gl.constexpr = (pair_idx * 2 + 1) * (4 * K)
+    b0: gl.constexpr = (pair_idx * 2) * (4 * step_bits)
+    b1: gl.constexpr = (pair_idx * 2 + 1) * (4 * step_bits)
     return (
-        _decode_v1_4w_from_win(_extract_local_win(burst, w_ov, b0, K), K),
-        _decode_v1_4w_from_win(_extract_local_win(burst, w_ov, b1, K), K),
+        _decode_v1_4w_from_win(_extract_local_win(burst, w_ov, b0, step_bits), step_bits),
+        _decode_v1_4w_from_win(_extract_local_win(burst, w_ov, b1, step_bits), step_bits),
     )
 
 
@@ -765,8 +764,8 @@ def decode_kpair_from_128d(
     burst,
     tid4,
     kp: gl.constexpr,
-    K: gl.constexpr,
-    SPLIT_D: gl.constexpr = True,
+    step_bits: gl.constexpr,
+    split_d: gl.constexpr = True,
 ):
     """Decode chunk ``kp in {0, 1, 2, 3}`` (32 int8 weights) from a vectorized 128-dim quad burst.
 
@@ -774,21 +773,21 @@ def decode_kpair_from_128d(
     ``tid4*4 .. +3`` and ``b1`` holds ``16 + tid4*4 .. +3``.
     """
     w0, w1, w2, w3, _w4, _w5, w_end = burst
-    base: gl.constexpr = kp * K
-    if K == 2:
-        u0 = _burst_word(burst, base + 0, 2, SPLIT_D)
-        u1 = _burst_word(burst, base + 1, 2, SPLIT_D)
-        u2 = _burst_word(burst, base + 2, 2, SPLIT_D)
+    base: gl.constexpr = kp * step_bits
+    if step_bits == 2:
+        u0 = _burst_word(burst, base + 0, 2, split_d)
+        u1 = _burst_word(burst, base + 1, 2, split_d)
+        u2 = _burst_word(burst, base + 2, 2, split_d)
         rel = (tid4 << 3).to(gl.uint32)
         return (
             _decode_v1_4w_from_win(_shf_r_clamp(u0, u1, rel), 2),
             _decode_v1_4w_from_win(_shf_r_clamp(u1, u2, rel), 2),
         )
-    if K == 3:
-        c0 = _burst_word(burst, base + 0, 3, SPLIT_D)
-        c1 = _burst_word(burst, base + 1, 3, SPLIT_D)
-        c2 = _burst_word(burst, base + 2, 3, SPLIT_D)
-        c3 = _burst_word(burst, base + 3, 3, SPLIT_D)
+    if step_bits == 3:
+        c0 = _burst_word(burst, base + 0, 3, split_d)
+        c1 = _burst_word(burst, base + 1, 3, split_d)
+        c2 = _burst_word(burst, base + 2, 3, split_d)
+        c3 = _burst_word(burst, base + 3, 3, split_d)
         bit0 = tid4 * 12
         bit1 = 48 + bit0
         lo0 = gl.where(tid4 < 3, c0, c1)
@@ -799,11 +798,11 @@ def decode_kpair_from_128d(
             _decode_v1_4w_from_win(_shf_r_clamp(lo0, hi0, bit0 & 31), 3),
             _decode_v1_4w_from_win(_shf_r_clamp(lo1, hi1, bit1 & 31), 3),
         )
-    if K == 4:
+    if step_bits == 4:
         u1 = shfl_idx_imm_u32(w1, kp, _SHFL_QUAD_C)
         u2 = shfl_idx_imm_u32(w2, kp, _SHFL_QUAD_C)
         u3 = shfl_idx_imm_u32(w3, kp, _SHFL_QUAD_C)
-        if not SPLIT_D:
+        if not split_d:
             u04 = shfl_idx_u32(w0, (kp + (tid4 >> 1)) & 3, _SHFL_QUAD_C)
         elif kp < 3:
             u04 = shfl_idx_u32(w0, kp + (tid4 >> 1), _SHFL_QUAD_C)
@@ -818,34 +817,34 @@ def decode_kpair_from_128d(
             _decode_v1_4w_from_win(_shf_r_clamp(lo0, hi0, rel), 4),
             _decode_v1_4w_from_win(_shf_r_clamp(lo1, hi1, rel), 4),
         )
-    if K == 5:
+    if step_bits == 5:
         bit0 = tid4 * 20
         bit1 = 80 + bit0
-        c0 = _burst_word(burst, base + 0, 5, SPLIT_D)
-        c1 = _burst_word(burst, base + 1, 5, SPLIT_D)
-        c2 = _burst_word(burst, base + 2, 5, SPLIT_D)
+        c0 = _burst_word(burst, base + 0, 5, split_d)
+        c1 = _burst_word(burst, base + 1, 5, split_d)
+        c2 = _burst_word(burst, base + 2, 5, split_d)
         lo0 = gl.where(tid4 < 2, c0, c1)
         hi0 = gl.where(tid4 < 2, c1, c2)
         b0 = _decode_v1_4w_from_win(_shf_r_clamp(lo0, hi0, bit0 & 31), 5)
-        c3 = _burst_word(burst, base + 3, 5, SPLIT_D)
-        c4 = _burst_word(burst, base + 4, 5, SPLIT_D)
-        c5 = _burst_word(burst, base + 5, 5, SPLIT_D)
+        c3 = _burst_word(burst, base + 3, 5, split_d)
+        c4 = _burst_word(burst, base + 4, 5, split_d)
+        c5 = _burst_word(burst, base + 5, 5, split_d)
         lo1 = gl.where(tid4 == 0, c2, gl.where(tid4 == 3, c4, c3))
         hi1 = gl.where(tid4 == 0, c3, gl.where(tid4 == 3, c5, c4))
         b1 = _decode_v1_4w_from_win(_shf_r_clamp(lo1, hi1, bit1 & 31), 5)
         return b0, b1
     # 6-bpw bitstream layout (24 uint32 words per 128 dims).
     rel = ((tid4 * 24) & 31).to(gl.uint32)
-    c0 = _burst_word(burst, base + 0, 6, SPLIT_D)
-    c1 = _burst_word(burst, base + 1, 6, SPLIT_D)
-    c2 = _burst_word(burst, base + 2, 6, SPLIT_D)
-    c3 = _burst_word(burst, base + 3, 6, SPLIT_D)
+    c0 = _burst_word(burst, base + 0, 6, split_d)
+    c1 = _burst_word(burst, base + 1, 6, split_d)
+    c2 = _burst_word(burst, base + 2, 6, split_d)
+    c3 = _burst_word(burst, base + 3, 6, split_d)
     lo0 = gl.where(tid4 < 2, c0, gl.where(tid4 == 2, c1, c2))
     hi0 = gl.where(tid4 < 2, c1, gl.where(tid4 == 2, c2, c3))
     b0 = _decode_v1_4w_from_win(_shf_r_clamp(lo0, hi0, rel), 6)
-    c4 = _burst_word(burst, base + 4, 6, SPLIT_D)
-    c5 = _burst_word(burst, base + 5, 6, SPLIT_D)
-    c6 = _burst_word(burst, base + 6, 6, SPLIT_D)
+    c4 = _burst_word(burst, base + 4, 6, split_d)
+    c5 = _burst_word(burst, base + 5, 6, split_d)
+    c6 = _burst_word(burst, base + 6, 6, split_d)
     lo1 = gl.where(tid4 < 2, c3, gl.where(tid4 == 2, c4, c5))
     hi1 = gl.where(tid4 < 2, c4, gl.where(tid4 == 2, c5, c6))
     b1 = _decode_v1_4w_from_win(_shf_r_clamp(lo1, hi1, rel), 6)
@@ -853,10 +852,10 @@ def decode_kpair_from_128d(
 
 
 @gluon.jit
-def _mma_m16n8k32(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, A_TYPE: gl.constexpr):
+def _mma_m16n8k32(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, a_type: gl.constexpr):
     return gl.inline_asm_elementwise(
         asm=(
-            f"mma.sync.aligned.m16n8k32.row.col.satfinite.s32.{A_TYPE}.s8.s32 "
+            f"mma.sync.aligned.m16n8k32.row.col.satfinite.s32.{a_type}.s8.s32 "
             "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};"
         ),
         constraints="=r,=r,=r,=r,r,r,r,r,r,r,0,1,2,3",

@@ -29,14 +29,14 @@ def _last_cta_reduce_probe_kernel(
     buf_ptr,
     cnt_ptr,
     expected_arrivals,
-    D: tl.constexpr,  # noqa: N803
-    ACCEL_BACKEND: tl.constexpr,  # noqa: N803
+    dim: tl.constexpr,
+    accelerator_backend: tl.constexpr,
 ):
-    d = tl.arange(0, D)
+    d = tl.arange(0, dim)
     tl.store(buf_ptr + d, d.to(tl.float32), cache_modifier=".cg")
-    if arrive_last_cta(cnt_ptr, expected_arrivals, ACCEL_BACKEND):
+    if arrive_last_cta(cnt_ptr, expected_arrivals, accelerator_backend):
         vals = tl.load(buf_ptr + d, cache_modifier=".cg")
-        tl.store(buf_ptr + D + d, vals)
+        tl.store(buf_ptr + dim + d, vals)
 
 
 @pytest.mark.parametrize("arch", [89, 120])
@@ -45,7 +45,7 @@ def test_arrive_last_cta_nvidia_ptx_lowers_cg_barrier_and_acq_rel_atomic(arch: i
         ASTSource(
             _last_cta_reduce_probe_kernel,
             {"buf_ptr": "*fp32", "cnt_ptr": "*i32", "expected_arrivals": "i32"},
-            constexprs={"D": 128, "ACCEL_BACKEND": "cuda"},
+            constexprs={"dim": 128, "accelerator_backend": "cuda"},
         ),
         target=GPUTarget("cuda", arch, 32),
         options={"num_warps": 4},
@@ -66,7 +66,7 @@ def test_arrive_last_cta_amd_amdgcn_drains_global_stores_before_barrier_and_atom
         ASTSource(
             _last_cta_reduce_probe_kernel,
             {"buf_ptr": "*fp32", "cnt_ptr": "*i32", "expected_arrivals": "i32"},
-            constexprs={"D": 128, "ACCEL_BACKEND": "hip"},
+            constexprs={"dim": 128, "accelerator_backend": "hip"},
         ),
         target=GPUTarget("hip", arch, 32),
         options={"num_warps": 4, **lds_only_fence_options(True)},
