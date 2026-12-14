@@ -7,7 +7,7 @@ from functools import partial
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
-from .._tuning import EpilogueConfig, Int8PrefillConfig
+from .._planning import resolve_epilogue_plan, resolve_int8_prefill_plan
 from ..contracts import (
     BATCH_BLOCK_M,
     BATCH_MAX_ROWS,
@@ -16,11 +16,13 @@ from ..contracts import (
     TRELLIS_GEMV_SPARSE_BLOCK_M,
     TRELLIS_GLUON_W8A8_MAX_AVG_M,
     TRELLIS_SCRATCH_BYTES,
+    EpiloguePlan,
     Int8GemvPlan,
     Int8GemvTilePlan,
     Int8MoEPlan,
     Int8MoEPlanInputs,
     Int8PrefillInputs,
+    Int8PrefillPlan,
     MoECompileCandidate,
     MoECompileInputs,
     TrellisDecodePlan,
@@ -31,7 +33,6 @@ from ..contracts import (
     cdiv,
     plan_paired_trellis_gluon_prefill,
     plan_paired_trellis_gluon_specs,
-    resolve_int8_prefill_plan,
     resolve_quantized_moe_regime,
 )
 from .kernels import FUSED_DOWN_ROWS_PER_WARP, FUSED_DOWN_WARPS_K, FUSED_UP_SWIGLU_WARPS
@@ -58,7 +59,7 @@ from .tuning import (
 
 _W8A8_GEMV_BLOCK_SIZES = (64, 128, 256)
 _W8A8_GEMV_BLOCK_K = 128
-_DEFAULT_EPILOGUE = EpilogueConfig(4, 4)
+_DEFAULT_EPILOGUE = EpiloguePlan(4, 4)
 
 type _NvDecodeSpecs = tuple[
     bool,
@@ -306,9 +307,11 @@ class NvidiaMoEBackend:
         del target
         return False
 
-    def epilogue_config(self, target: AcceleratorTarget) -> EpilogueConfig:
+    def epilogue_config(self, target: AcceleratorTarget) -> EpiloguePlan:
         arch = self._resolve_arch(target)
-        return _DEFAULT_EPILOGUE if arch is None else arch.epilogue
+        return resolve_epilogue_plan(
+            None if arch is None else arch.epilogue, default=_DEFAULT_EPILOGUE
+        )
 
     def trellis_scratch_bytes(self, target: AcceleratorTarget) -> int:
         arch = self._resolve_arch(target)
@@ -390,7 +393,7 @@ class NvidiaMoEBackend:
             )
         )
 
-    def plan_int8_prefill(self, inp: Int8PrefillInputs) -> Int8PrefillConfig:
+    def plan_int8_prefill(self, inp: Int8PrefillInputs) -> Int8PrefillPlan:
         arch = self._resolve_arch(inp.target)
         return resolve_int8_prefill_plan(inp, None if arch is None else arch.int8_prefill)
 

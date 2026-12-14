@@ -33,6 +33,8 @@ def _layout(counts: list[int], device: torch.device) -> _ResolvedRouteLayout:
         torch.tensor(counts, dtype=torch.int32, device=device),
         torch.tensor(offsets, dtype=torch.int32, device=device),
         offsets[-1],
+        tuple(counts),
+        tuple(offsets),
     )
 
 

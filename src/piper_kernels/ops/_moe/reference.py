@@ -11,38 +11,17 @@ import torch
 from piper_kernels._input_activations import (
     ActivationSpec,
     apply_activation_spec,
-    validate_activation_spec,
 )
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_ref
 from piper_kernels.weights._convrot._rotation import rotate_groups
 from piper_kernels.weights.trellis._reference import decode_variable_rows_reference
 
+from .validation import validate_moe_activation
+
 
 def is_gated_activation(activation_fn: str) -> bool:
     """Return whether a MoE activation consumes paired ``[gate, up]`` projections."""
     return activation_fn == "swiglu"
-
-
-def validate_moe_activation(
-    activation_fn: str,
-    *,
-    up_first: bool = False,
-    gate_bound: float | None = None,
-    up_bound: float | None = None,
-    gate_alpha: float | None = None,
-    up_bias: float | None = None,
-) -> ActivationSpec:
-    """Validate MoE activation name, half order, bounds, slope, and up bias (SymFloat-safe)."""
-    return validate_activation_spec(
-        activation_fn,
-        up_first=up_first,
-        gate_bound=gate_bound,
-        up_bound=up_bound,
-        gate_alpha=gate_alpha,
-        up_bias=up_bias,
-        require_activation=True,
-        name="MoE",
-    )
 
 
 def _autocast_disabled(device: torch.device) -> contextlib.AbstractContextManager[object]:

@@ -11,6 +11,7 @@ from piper_kernels._input_activations import (
     ActivationSpec,
     InputActivation,
     PreparedActivation,
+    validate_activation_spec,
 )
 from piper_kernels._validation import require_strided
 from piper_kernels.ops._linear._splitk import INT8_MAX_REDUCTION_WIDTH
@@ -22,7 +23,6 @@ from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._dispatch import is_slot_contiguous as _is_slot_contiguous
 from piper_kernels.weights.trellis._layout import validate_block_size
 
-from . import reference
 from .contracts import MoEOperands, MoEWeightKind, MoEWeightOperands
 
 SUPPORTED_LOGICAL_DTYPES: tuple[torch.dtype, ...] = (
@@ -30,6 +30,28 @@ SUPPORTED_LOGICAL_DTYPES: tuple[torch.dtype, ...] = (
     torch.bfloat16,
     torch.float32,
 )
+
+
+def validate_moe_activation(
+    activation_fn: str,
+    *,
+    up_first: bool = False,
+    gate_bound: float | None = None,
+    up_bound: float | None = None,
+    gate_alpha: float | None = None,
+    up_bias: float | None = None,
+) -> ActivationSpec:
+    """Validate MoE activation name, half order, bounds, slope, and up bias (SymFloat-safe)."""
+    return validate_activation_spec(
+        activation_fn,
+        up_first=up_first,
+        gate_bound=gate_bound,
+        up_bound=up_bound,
+        gate_alpha=gate_alpha,
+        up_bias=up_bias,
+        require_activation=True,
+        name="MoE",
+    )
 
 
 def validate_convrot_widths(
@@ -156,7 +178,7 @@ def extract_weight_storage(
     up_bias: float | None,
 ) -> tuple[MoEWeightOperands, torch.dtype, int, torch.device, str]:
     """Validate and unpack dense or quantized 3-D MoE weight tensors."""
-    act = reference.validate_moe_activation(
+    act = validate_moe_activation(
         activation_fn,
         up_first=up_first,
         gate_bound=gate_bound,
@@ -495,7 +517,7 @@ def _validate_int8_storage(
 def _validate_weight_storage(
     weights: MoEWeightOperands,
 ) -> tuple[MoEWeightKind, int, int, int, torch.device]:
-    reference.validate_moe_activation(
+    validate_moe_activation(
         weights.activation_fn,
         up_first=weights.up_first,
         gate_bound=weights.gate_bound,
@@ -802,5 +824,6 @@ __all__ = [
     "unwrap_prepared_activation",
     "validate_active_slots_hint",
     "validate_convrot_widths",
+    "validate_moe_activation",
     "validate_op_operands",
 ]

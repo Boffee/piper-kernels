@@ -1,0 +1,1028 @@
+"""Layer DAG, feature fire doors, vendor walls, runtime safety, and test/benchmark ratchets."""
+
+from __future__ import annotations
+
+import ast
+import importlib
+import re
+import types
+from collections.abc import Set as AbstractSet
+from pathlib import Path
+
+from ._helpers import (
+    ALLOWED_COMPOSITE_FEATURE_EDGES,
+    ALLOWED_VENDOR_ENTRY_MODULES,
+    ARCHITECTURE_TESTS_DIR,
+    BENCHMARKS_ROOT,
+    DOMAIN_LAYERS,
+    PUBLIC_PACKAGE_INITS,
+    REPO_ROOT,
+    SCRIPTS_ROOT,
+    SHARED_INTERNAL_TOOLBOXES,
+    SRC_ROOT,
+    TESTS_ROOT,
+    ZERO_INTERNAL_DEP_MODULES,
+    all_imports_matching,
+    assert_exact_allowlist,
+    assert_per_file_ratchet,
+    build_src_module_graph,
+    callable_name,
+    device_context_lines,
+    exact_allowlist_violations,
+    feature_owner,
+    has_jit_decorator,
+    inline_import_hits,
+    is_type_checking_guard,
+    iter_python_files,
+    parse_file_ast,
+    parse_source_ast,
+    per_file_ratchet_violations,
+    private_feature_target,
+    read_text,
+    resolve_src_import_targets,
+    shared_arch_predicate_hits,
+)
+
+# Explicit manifest of all torch.library.custom_op registrations in src/piper_kernels/.
+REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
+    {
+        "piper_kernels::cache_ewma_fetch_",
+        "piper_kernels::cache_ewma_rebalance_",
+        "piper_kernels::cache_plan_waves_",
+        "piper_kernels::cache_s3_fifo_fetch_",
+        "piper_kernels::cache_s3_fifo_put_",
+        "piper_kernels::cache_stage_wave_",
+        "piper_kernels::causal_conv1d",
+        "piper_kernels::convrot_int8_add_",
+        "piper_kernels::convrot_int8_addmm_",
+        "piper_kernels::convrot_int8_conv3d",
+        "piper_kernels::convrot_int8_ffn",
+        "piper_kernels::convrot_int8_ffn_update_",
+        "piper_kernels::convrot_int8_linear",
+        "piper_kernels::convrot_int8_linear_prepared",
+        "piper_kernels::convrot_int8_linear_projections",
+        "piper_kernels::convrot_int8_piper_project_key",
+        "piper_kernels::convrot_int8_piper_project_value",
+        "piper_kernels::convrot_int8_piper_projected_query_attention_output",
+        "piper_kernels::convrot_int8_piper_projected_query_attention_residual_add_",
+        "piper_kernels::convrot_int8_prepare_input",
+        "piper_kernels::convrot_int8_sparse_piper_project_key",
+        "piper_kernels::convrot_int8_sparse_piper_project_value",
+        "piper_kernels::convrot_int8_sparse_piper_projected_query_attention_output",
+        "piper_kernels::convrot_int8_sparse_piper_projected_query_attention_residual_add_",
+        "piper_kernels::convrot_trellis_linear",
+        "piper_kernels::convrot_trellis_linear_projections",
+        "piper_kernels::gated_delta_net",
+        "piper_kernels::linear_projections",
+        "piper_kernels::moe_ffn",
+        "piper_kernels::moe_ffn_",
+        "piper_kernels::moe_router",
+        "piper_kernels::piper_attention",
+        "piper_kernels::prepare_attention_qkv",
+        "piper_kernels::sparse_indexer_topk",
+        "piper_kernels::sparse_piper_attention",
+        "piper_kernels::speculative_verify",
+        "piper_kernels::top_k_top_p_sample",
+        "piper_kernels::trellis_attention_decode",
+        "piper_kernels::trellis_kv_freeze_pages_",
+    }
+)
+
+# Positive list of public constructor tensor-to-metadata normalizers allowed to read host scalars.
+_CONSTRUCTOR_TENSOR_INIT_HELPERS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("src/piper_kernels/attention/_sparse_piper/_budget.py", "_normalize_head_keep_ratios"),
+        ("src/piper_kernels/cache/_cache.py", "_validate_initial_ids"),
+    }
+)
+_TRITON_ALWAYS_COMPILE_ALLOWLIST: frozenset[str] = frozenset({"tests/_nvidia_resources.py"})
+_HOST_READBACK_ATTRS: frozenset[str] = frozenset({"item", "cpu", "tolist", "numpy"})
+_PASS_BASE_NAMES: frozenset[str] = frozenset(
+    {"CustomGraphPass", "CustomInferenceAwareGraphPass", "CustomPassBase"}
+)
+
+# Legacy private piper_kernels imports in benchmarks/ (lower/delete on cleanup).
+_BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
+    "benchmarks/bench_recurrent.py": 1,
+    "benchmarks/lib/sparse_piper.py": 1,
+    "benchmarks/lib/suite_attention.py": 7,
+    "benchmarks/lib/suite_pipeline.py": 5,
+    "benchmarks/lib/suite_weights.py": 4,
+}
+
+# Legacy private-plumbing imports in tests/ (exempting reference, contracts, targets, vendor
+# tuning/backend, and public kernels/amd_compiler_workarounds in test_*compile*.py).
+_TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
+    "tests/_accelerators.py": 1,
+    "tests/attention/convrot_int8_piper/test_context.py": 5,
+    "tests/attention/convrot_int8_piper/test_context_compile.py": 3,
+    "tests/attention/convrot_int8_piper/test_context_validation.py": 3,
+    "tests/attention/convrot_int8_piper/test_gluon.py": 5,
+    "tests/attention/convrot_int8_piper/test_output.py": 4,
+    "tests/attention/convrot_int8_piper/test_output_schedule.py": 1,
+    "tests/attention/convrot_int8_piper/test_output_validation.py": 1,
+    "tests/attention/convrot_int8_piper/test_query.py": 4,
+    "tests/attention/convrot_int8_piper/test_residual_add.py": 1,
+    "tests/attention/convrot_int8_sparse_piper/_reference.py": 2,
+    "tests/attention/convrot_int8_sparse_piper/test_amd.py": 9,
+    "tests/attention/convrot_int8_sparse_piper/test_attention.py": 4,
+    "tests/attention/convrot_int8_sparse_piper/test_backend.py": 7,
+    "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 7,
+    "tests/attention/convrot_int8_sparse_piper/test_key.py": 2,
+    "tests/attention/convrot_int8_sparse_piper/test_output.py": 1,
+    "tests/attention/convrot_int8_sparse_piper/test_query.py": 2,
+    "tests/attention/convrot_int8_sparse_piper/test_residual_add.py": 1,
+    "tests/attention/convrot_int8_sparse_piper/test_value.py": 3,
+    "tests/attention/fusion/test_output.py": 1,
+    "tests/attention/fusion/test_projected_qk_triton.py": 1,
+    "tests/attention/piper_attention/test_amd.py": 1,
+    "tests/attention/piper_attention/test_amd_compile.py": 1,
+    "tests/attention/piper_attention/test_backend.py": 4,
+    "tests/attention/piper_attention/test_dispatch.py": 2,
+    "tests/attention/piper_attention/test_nvidia_compile.py": 3,
+    "tests/attention/piper_attention/test_policy.py": 1,
+    "tests/attention/piper_attention/test_quantized.py": 1,
+    "tests/attention/piper_attention/test_triton.py": 7,
+    "tests/attention/piper_attention/test_windows.py": 2,
+    "tests/attention/sparse_piper_attention/test_amd_attention.py": 5,
+    "tests/attention/sparse_piper_attention/test_amd_compile.py": 1,
+    "tests/attention/sparse_piper_attention/test_amd_fragments.py": 3,
+    "tests/attention/sparse_piper_attention/test_async_copy.py": 5,
+    "tests/attention/sparse_piper_attention/test_backend.py": 5,
+    "tests/attention/sparse_piper_attention/test_force_blocks.py": 5,
+    "tests/attention/sparse_piper_attention/test_full_keep.py": 4,
+    "tests/attention/sparse_piper_attention/test_gluon.py": 2,
+    "tests/attention/sparse_piper_attention/test_large_operand_offsets.py": 1,
+    "tests/attention/sparse_piper_attention/test_minmax_pool.py": 5,
+    "tests/attention/sparse_piper_attention/test_nvidia_compile.py": 2,
+    "tests/attention/sparse_piper_attention/test_preparation.py": 4,
+    "tests/attention/sparse_piper_attention/test_quantized_dispatch.py": 8,
+    "tests/attention/sparse_piper_attention/test_reference.py": 4,
+    "tests/attention/sparse_piper_attention/test_routes.py": 3,
+    "tests/attention/sparse_piper_attention/test_schedules.py": 5,
+    "tests/attention/sparse_piper_attention/test_scores.py": 2,
+    "tests/attention/sparse_piper_attention/test_skip_dense_routing.py": 3,
+    "tests/attention/sparse_piper_attention/test_tile_offset.py": 1,
+    "tests/attention/test_convrot_int8_backend.py": 3,
+    "tests/attention/test_qk_quantization.py": 1,
+    "tests/benchmark_support/test_sparse_piper.py": 1,
+    "tests/benchmark_support/test_suite_pipeline.py": 2,
+    "tests/collectives/_helpers.py": 1,
+    "tests/collectives/test_all_reduce.py": 1,
+    "tests/collectives/test_collective_ops.py": 1,
+    "tests/conv3d/convrot/int8/test_amd.py": 1,
+    "tests/conv3d/convrot/int8/test_ops.py": 1,
+    "tests/linear/convrot/int8/_legacy_matmul.py": 1,
+    "tests/linear/convrot/int8/test_amd.py": 3,
+    "tests/linear/convrot/int8/test_amd_compile.py": 4,
+    "tests/linear/convrot/int8/test_amd_residual.py": 2,
+    "tests/linear/convrot/int8/test_backend.py": 5,
+    "tests/linear/convrot/int8/test_generic.py": 3,
+    "tests/linear/convrot/int8/test_generic_compile.py": 2,
+    "tests/linear/convrot/int8/test_nvidia_compile.py": 3,
+    "tests/linear/convrot/int8/test_ops.py": 2,
+    "tests/linear/convrot/int8/test_paired_projection.py": 1,
+    "tests/linear/convrot/int8/test_reference.py": 2,
+    "tests/linear/convrot/int8/test_residual.py": 2,
+    "tests/linear/convrot/int8/test_splitk.py": 1,
+    "tests/linear/convrot/int8/test_triton.py": 3,
+    "tests/linear/convrot/int8/test_tuning.py": 1,
+    "tests/linear/convrot/trellis/test_trellis_linear.py": 1,
+    "tests/linear/test_device_context_gpu.py": 2,
+    "tests/linear/test_device_launches.py": 7,
+    "tests/linear/test_linear_prepared.py": 2,
+    "tests/moe/test_moe.py": 1,
+    "tests/recurrent/test_rms_norm.py": 1,
+    "tests/test_residual.py": 3,
+    "tests/test_stochastic_quantization.py": 3,
+    "tests/trellis_format/test_compile.py": 3,
+    "tests/trellis_format/test_decode.py": 1,
+    "tests/trellis_format/test_encode.py": 1,
+    "tests/trellis_format/test_viterbi.py": 1,
+    "tests/triton/test_mixed_int8.py": 5,
+    "tests/triton/test_runtime.py": 1,
+    "tests/triton/test_stochastic_seed_argument.py": 1,
+    "tests/weights/convrot/int8/test_update.py": 5,
+    "tests/weights/convrot/test_rotation.py": 1,
+    "tests/weights/convrot/test_triton.py": 2,
+}
+
+# Legacy private-global monkeypatch ceilings in tests/ (lower/delete as tests decouple).
+_TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {
+    "tests/attention/convrot_int8_piper/test_context_compile.py": 4,
+    "tests/attention/convrot_int8_piper/test_gluon.py": 4,
+    "tests/attention/convrot_int8_piper/test_query.py": 1,
+    "tests/attention/convrot_int8_sparse_piper/test_amd.py": 1,
+    "tests/attention/convrot_int8_sparse_piper/test_backend.py": 9,
+    "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 2,
+    "tests/attention/piper_attention/test_dispatch.py": 2,
+    "tests/attention/test_convrot_int8_backend.py": 1,
+    "tests/linear/convrot/int8/test_backend.py": 11,
+    "tests/linear/convrot/int8/test_ops.py": 1,
+    "tests/triton/test_amd_compiler_workarounds.py": 2,
+    "tests/weights/convrot/int8/test_update.py": 4,
+}
+
+_MONKEYPATCH_TOKEN_RE = re.compile(r"\b(?:setattr|delattr|patch)\b")
+_AST_IMPORT_RE = re.compile(r"\bast\b")
+
+
+def _custom_op_name(node: ast.Call) -> str | None:
+    if callable_name(node.func) != "custom_op":
+        return None
+    name_arg: ast.expr | None = node.args[0] if node.args else None
+    if name_arg is None:
+        name_arg = next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+    if (
+        isinstance(name_arg, ast.Constant)
+        and isinstance(name_arg.value, str)
+        and "::" in name_arg.value
+    ):
+        return name_arg.value
+    return None
+
+
+def _is_exempt_test_import(
+    module: str,
+    imported_name: str | None = None,
+    *,
+    allow_compile_seams: bool = False,
+) -> bool:
+    """Allow tests to import blessed test seams (plus public kernels in ``test_*compile*.py``)."""
+    parts = module.split(".")
+    if parts[0] != "piper_kernels":
+        return True
+    is_public = imported_name is None or not imported_name.startswith("_")
+    is_base_seam = (
+        module == "piper_kernels._triton.targets"
+        or (module == "piper_kernels._triton" and imported_name == "targets")
+        or (parts[-1] in ("reference", "_reference", "contracts") and is_public)
+        or imported_name in ("reference", "_reference", "contracts")
+        or (
+            len(parts) >= 2
+            and parts[-2] in ("_nvidia", "_amd")
+            and parts[-1] in ("tuning", "backend")
+            and is_public
+        )
+        or (parts[-1] in ("_nvidia", "_amd") and imported_name in ("tuning", "backend"))
+    )
+    if is_base_seam or not allow_compile_seams:
+        return is_base_seam
+    return (
+        (
+            module
+            in (
+                "piper_kernels._triton.amd_compiler_workarounds",
+                "piper_kernels._triton.primitives",
+            )
+            and is_public
+        )
+        or (
+            module == "piper_kernels._triton"
+            and imported_name in ("amd_compiler_workarounds", "primitives")
+        )
+        or (parts[-1] == "kernels" and is_public)
+        or imported_name == "kernels"
+    )
+
+
+def _count_private_piper_imports(path: Path, *, exempt_test_contracts: bool = False) -> int:
+    if "piper_kernels" not in read_text(path):
+        return 0
+    allow_compile = (
+        exempt_test_contracts and path.name.startswith("test_") and "compile" in path.stem
+    )
+    count = 0
+    for node in ast.walk(parse_file_ast(path)):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if parts[0] == "piper_kernels" and any(p.startswith("_") for p in parts[1:]):
+                    if exempt_test_contracts and _is_exempt_test_import(
+                        alias.name, allow_compile_seams=allow_compile
+                    ):
+                        continue
+                    count += 1
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            parts = node.module.split(".")
+            if parts[0] != "piper_kernels":
+                continue
+            mod_private = any(p.startswith("_") for p in parts[1:])
+            for alias in node.names:
+                if not (mod_private or alias.name.startswith("_")):
+                    continue
+                if exempt_test_contracts and _is_exempt_test_import(
+                    node.module, alias.name, allow_compile_seams=allow_compile
+                ):
+                    continue
+                count += 1
+    return count
+
+
+def _private_piper_import_names(tree: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if (
+                    parts[0] == "piper_kernels"
+                    and any(p.startswith("_") for p in parts[1:])
+                    and alias.asname
+                ):
+                    names.add(alias.asname)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            parts = node.module.split(".")
+            if parts[0] != "piper_kernels":
+                continue
+            mod_private = any(p.startswith("_") for p in parts[1:])
+            for alias in node.names:
+                if mod_private or alias.name.startswith("_"):
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def _is_private_string(expr: ast.expr | None) -> bool:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value.startswith("_") or "._" in expr.value
+    if isinstance(expr, ast.JoinedStr):
+        first = expr.values[0] if expr.values else None
+        if (
+            isinstance(first, ast.Constant)
+            and isinstance(first.value, str)
+            and first.value.startswith("_")
+        ):
+            return True
+        return any(
+            isinstance(item, ast.Constant) and isinstance(item.value, str) and "._" in item.value
+            for item in expr.values
+        )
+    return False
+
+
+def _expr_is_private_target(expr: ast.expr | None, private_imports: set[str]) -> bool:
+    current = expr
+    while isinstance(current, ast.Attribute):
+        if current.attr.startswith("_"):
+            return True
+        current = current.value
+    if isinstance(current, ast.Name):
+        return current.id.startswith("_") or current.id in private_imports
+    if isinstance(current, ast.Call) and callable_name(current.func) == "getattr" and current.args:
+        return _expr_is_private_target(current.args[0], private_imports) or (
+            len(current.args) >= 2 and _is_private_string(current.args[1])
+        )
+    return False
+
+
+def _count_private_monkeypatches_in_source(source: str, filename: str = "<string>") -> int:
+    tree = parse_source_ast(source, filename)
+    private_imports = _private_piper_import_names(tree)
+    count = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        kind: str | None = None
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("setattr", "delattr"):
+            kind = "monkeypatch"
+        elif callable_name(node.func) == "patch":
+            kind = "patch"
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "object"
+            and callable_name(node.func.value) == "patch"
+        ):
+            kind = "patch_object"
+        if kind is None:
+            continue
+
+        keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        target_expr = node.args[0] if node.args else keywords.get("target")
+        if kind == "patch":
+            attr_expr = None
+        elif kind == "patch_object":
+            attr_expr = node.args[1] if len(node.args) >= 2 else keywords.get("attribute")
+        else:
+            is_str = (
+                isinstance(target_expr, ast.Constant) and isinstance(target_expr.value, str)
+            ) or isinstance(target_expr, ast.JoinedStr)
+            attr_expr = (
+                None
+                if is_str
+                else (
+                    node.args[1]
+                    if len(node.args) >= 2
+                    else (keywords.get("name") or keywords.get("attribute"))
+                )
+            )
+        if (
+            _is_private_string(target_expr)
+            or _is_private_string(attr_expr)
+            or _expr_is_private_target(target_expr, private_imports)
+        ):
+            count += 1
+    return count
+
+
+def _find_import_cycles(adjacency: dict[str, set[str]]) -> list[list[str]]:
+    """Return sorted strongly connected components representing import cycles."""
+    next_index = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    stack: list[str] = []
+    cycles: list[list[str]] = []
+
+    def strong_connect(node: str) -> None:
+        nonlocal next_index
+        indices[node] = lowlink[node] = next_index
+        next_index += 1
+        stack.append(node)
+        on_stack.add(node)
+        for dep in sorted(adjacency.get(node, ())):
+            if dep not in indices:
+                strong_connect(dep)
+                lowlink[node] = min(lowlink[node], lowlink[dep])
+            elif dep in on_stack:
+                lowlink[node] = min(lowlink[node], indices[dep])
+        if lowlink[node] == indices[node]:
+            component: list[str] = []
+            while True:
+                member = stack.pop()
+                on_stack.remove(member)
+                component.append(member)
+                if member == node:
+                    break
+            if len(component) > 1 or node in adjacency.get(node, ()):
+                cycles.append(sorted(component))
+
+    for node in sorted(adjacency):
+        if node not in indices:
+            strong_connect(node)
+    return sorted(cycles)
+
+
+def _host_readback_calls_with_scope(
+    source: str, filename: str = "<string>"
+) -> list[tuple[int, str, str]]:
+    """Return ``(lineno, attr, enclosing_fn)`` hits for host-readback calls."""
+    tree = parse_source_ast(source, filename)
+    hits: list[tuple[int, str, str]] = []
+
+    def _visit(node: ast.AST, scope: str) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = node.name
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _HOST_READBACK_ATTRS
+        ):
+            hits.append((node.lineno, node.func.attr, scope))
+        for child in ast.iter_child_nodes(node):
+            _visit(child, scope)
+
+    _visit(tree, "<module>")
+    return sorted(hits)
+
+
+def _vendor_door_bypass_targets(
+    src_rel: Path,
+    import_targets: AbstractSet[str],
+    src_root: Path = SRC_ROOT,
+) -> set[str]:
+    """Return vendor internal submodules imported directly from outside that vendor folder."""
+    src_vendor = next((part for part in src_rel.parts if part in ("_nvidia", "_amd")), None)
+    bypasses: set[str] = set()
+    for target in import_targets:
+        parts = target.split(".")[1:]
+        for idx, part in enumerate(parts):
+            if part not in ("_nvidia", "_amd"):
+                continue
+            if src_vendor == part:
+                break
+            sub = parts[idx + 1] if idx + 1 < len(parts) else None
+            vendor_dir = src_root.joinpath(*parts[: idx + 1])
+            if (
+                sub is not None
+                and sub not in ALLOWED_VENDOR_ENTRY_MODULES
+                and ((vendor_dir / f"{sub}.py").is_file() or (vendor_dir / sub).is_dir())
+            ):
+                bypasses.add(".".join(parts[: idx + 2]))
+            break
+    return bypasses
+
+
+def _internal_type_checking_imports(
+    source: str, filename: str = "<string>"
+) -> list[tuple[int, str]]:
+    """Return sorted ``(lineno, module)`` internal imports inside ``if TYPE_CHECKING:`` blocks."""
+    if "TYPE_CHECKING" not in source:
+        return []
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(parse_source_ast(source, filename)):
+        if not (isinstance(node, ast.If) and is_type_checking_guard(node)):
+            continue
+        for stmt in node.body:
+            for child in ast.walk(stmt):
+                if isinstance(child, ast.Import):
+                    for alias in child.names:
+                        if alias.name == "piper_kernels" or alias.name.startswith("piper_kernels."):
+                            hits.append((child.lineno, alias.name))
+                elif isinstance(child, ast.ImportFrom):
+                    mod = child.module or ""
+                    if (
+                        child.level > 0
+                        or mod == "piper_kernels"
+                        or mod.startswith("piper_kernels.")
+                    ):
+                        hits.append((child.lineno, ("." * child.level) + mod))
+    return sorted(hits)
+
+
+def test_strict_public_package_surface() -> None:
+    """Enforce that only the declared public packages are unprefixed in src/piper_kernels/."""
+    actual_public_files: set[str] = set()
+    for path in iter_python_files(SRC_ROOT):
+        rel = path.relative_to(SRC_ROOT)
+        parts = rel.parts[:-1] if rel.name == "__init__.py" else rel.parts
+        if not any(part.startswith("_") for part in parts):
+            actual_public_files.add(path.relative_to(REPO_ROOT).as_posix())
+    assert actual_public_files == PUBLIC_PACKAGE_INITS, (
+        "All internal modules/directories under src/piper_kernels/ must start with '_'. "
+        f"Unexpected: {sorted(actual_public_files - PUBLIC_PACKAGE_INITS)}, "
+        f"Missing: {sorted(PUBLIC_PACKAGE_INITS - actual_public_files)}"
+    )
+
+    domain_owners: dict[int, tuple[str, str]] = {}
+    root_mod = importlib.import_module("piper_kernels")
+    for init_rel in sorted(PUBLIC_PACKAGE_INITS):
+        pkg_name = ".".join(Path(init_rel).relative_to("src").parts[:-1])
+        mod = importlib.import_module(pkg_name)
+        exports = getattr(mod, "__all__", None)
+        assert isinstance(exports, list), f"{pkg_name} must define __all__ as a list"
+        assert exports, f"{pkg_name} must define non-empty __all__"
+        for sym in exports:
+            assert hasattr(mod, sym), f"{pkg_name}.__all__ lists missing attribute {sym!r}"
+            obj = getattr(mod, sym)
+            if pkg_name == "piper_kernels" or isinstance(obj, types.ModuleType):
+                continue
+            obj_id = id(obj)
+            assert obj_id not in domain_owners, (
+                f"Public symbol {sym!r} exported in multiple domains: "
+                f"{domain_owners[obj_id]} and {(pkg_name, sym)}"
+            )
+            domain_owners[obj_id] = (pkg_name, sym)
+
+    for sym in root_mod.__all__:
+        assert isinstance(getattr(root_mod, sym), types.ModuleType), (
+            f"Top-level piper_kernels.__all__ must export domain namespaces only (got {sym!r})"
+        )
+
+
+def test_registered_custom_ops_and_no_fx_passes() -> None:
+    """Keep custom_ops explicitly listed and block Inductor FX compiler passes."""
+    fusions_dir = SRC_ROOT / "fusions"
+    if fusions_dir.exists():
+        fusion_pkgs = [e.name for e in fusions_dir.iterdir() if e.is_dir() and iter_python_files(e)]
+        assert not fusion_pkgs, f"Legacy fusions/ subpackages are disallowed: {fusion_pkgs}"
+
+    actual_ops: set[str] = set()
+    compiler_passes = 0
+    pattern_passes = 0
+    tokens = ("custom_op", "PatternMatcherPass", *_PASS_BASE_NAMES)
+    for path in iter_python_files(SRC_ROOT):
+        if not any(tok in read_text(path) for tok in tokens):
+            continue
+        for node in ast.walk(parse_file_ast(path)):
+            if isinstance(node, ast.Call):
+                op_name = _custom_op_name(node)
+                if op_name is not None:
+                    actual_ops.add(op_name)
+                elif callable_name(node.func) == "PatternMatcherPass":
+                    pattern_passes += 1
+            elif isinstance(node, ast.ClassDef) and any(
+                callable_name(b) in _PASS_BASE_NAMES for b in node.bases
+            ):
+                compiler_passes += 1
+
+    assert_exact_allowlist(
+        actual_ops,
+        REGISTERED_CUSTOM_OPS,
+        label="REGISTERED_CUSTOM_OPS",
+        guidance="justify new custom_op registrations and register them in test_containment.py",
+    )
+    assert compiler_passes == 0, f"Inductor FX compiler passes are disallowed ({compiler_passes})"
+    assert pattern_passes == 0, f"PatternMatcherPass is disallowed ({pattern_passes})"
+
+
+def test_domain_dependency_layers() -> None:
+    """Enforce one-way domain layers (L0 -> weights/collectives/cache -> ops -> attention)."""
+    violations: set[tuple[str, str]] = set()
+    for path in iter_python_files(SRC_ROOT):
+        rel = path.relative_to(SRC_ROOT)
+        if rel == Path("__init__.py"):
+            continue
+        src_domain = rel.parts[0].removesuffix(".py")
+        src_layer = DOMAIN_LAYERS.get(src_domain)
+        assert src_layer is not None, f"Unclassified top-level module/package: {src_domain!r}"
+        for target in resolve_src_import_targets(path):
+            parts = target.split(".")[1:]
+            if not parts or parts[0] == src_domain or parts[0] not in DOMAIN_LAYERS:
+                continue
+            dst_layer = DOMAIN_LAYERS[parts[0]]
+            if (
+                src_domain in ZERO_INTERNAL_DEP_MODULES
+                or src_layer < dst_layer
+                or (src_layer == 1 and dst_layer == 1)
+            ):
+                violations.add(
+                    (path.relative_to(REPO_ROOT).as_posix(), f"piper_kernels.{parts[0]}")
+                )
+    assert not violations, (
+        f"Domain layer violation (one-way L0 -> L1 -> L2 -> L3): {sorted(violations)}"
+    )
+
+
+def test_feature_fire_doors_and_vendor_isolation() -> None:
+    """Keep features self-contained and block sideways imports into other features' internals."""
+    cross_feature: set[tuple[str, str]] = set()
+    vendor_leaks: set[tuple[str, str]] = set()
+    for path in iter_python_files(SRC_ROOT):
+        rel = path.relative_to(SRC_ROOT)
+        if rel == Path("__init__.py") or (len(rel.parts) == 2 and rel.name == "__init__.py"):
+            continue
+        src_feature = feature_owner(rel.parts)
+        if src_feature is None:
+            continue
+        src_pkg = ".".join(["piper_kernels", *rel.parts[:-1]])
+        for target in resolve_src_import_targets(path):
+            parts = tuple(target.split(".")[1:])
+            dst_feature = private_feature_target(parts)
+            if (
+                dst_feature is not None
+                and dst_feature != src_feature
+                and dst_feature not in SHARED_INTERNAL_TOOLBOXES
+            ):
+                cross_feature.add((src_feature, dst_feature))
+            for idx, part in enumerate(parts):
+                if part in ("_nvidia", "_amd"):
+                    owner = ".".join(["piper_kernels", *parts[:idx]])
+                    is_own = src_pkg == owner or src_pkg.startswith(owner + ".")
+                    is_shared_vendor = owner.startswith(
+                        "piper_kernels.attention._kernels"
+                    ) or owner in ("piper_kernels._triton", "piper_kernels.weights.trellis")
+                    if not is_own and not is_shared_vendor:
+                        vendor_leaks.add(
+                            (src_feature, ".".join(["piper_kernels", *parts[: idx + 1]]))
+                        )
+                    break
+
+    assert_exact_allowlist(
+        cross_feature,
+        ALLOWED_COMPOSITE_FEATURE_EDGES,
+        label="ALLOWED_COMPOSITE_FEATURE_EDGES",
+        guidance="use public domain APIs or promote shared helpers to Layer 0; see AGENTS.md",
+    )
+    assert not vendor_leaks, f"Cross-feature _nvidia/_amd import blocked: {sorted(vendor_leaks)}"
+
+
+def test_no_internal_import_cycles() -> None:
+    """Block all internal module import cycles across src/piper_kernels/."""
+    cycles = sorted(tuple(sorted(c)) for c in _find_import_cycles(build_src_module_graph()))
+    assert not cycles, f"Internal import cycles are disallowed in src/piper_kernels/: {cycles}"
+
+
+def test_every_native_launch_and_descriptor_has_an_explicit_device_context() -> None:
+    """Audit native launch ownership across src/ without importing optional dependencies."""
+    unguarded: list[str] = []
+    native_calls: list[str] = []
+
+    class Audit(ast.NodeVisitor):
+        depth = 0
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            if any(isinstance(d, ast.Attribute) and d.attr == "jit" for d in node.decorator_list):
+                return
+            self.generic_visit(node)
+
+        def visit_With(self, node: ast.With) -> None:
+            guarded = any(
+                isinstance(item.context_expr, ast.Call)
+                and ast.unparse(item.context_expr.func) in ("device_context", "torch.cuda.device")
+                for item in node.items
+            )
+            self.depth += guarded
+            self.generic_visit(node)
+            self.depth -= guarded
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if isinstance(node.func, ast.Subscript) or (
+                isinstance(node.func, ast.Name)
+                and node.func.id in ("TensorDescriptor", "install_uint8_int8_dot_hook")
+            ):
+                loc = f"{path.relative_to(SRC_ROOT)}:{node.lineno}"
+                native_calls.append(loc)
+                if not self.depth:
+                    unguarded.append(loc)
+            self.generic_visit(node)
+
+    for path in iter_python_files(SRC_ROOT):
+        Audit().visit(parse_file_ast(path))
+    assert native_calls
+    assert not unguarded, unguarded
+
+
+def test_no_host_readbacks_in_inference_modules() -> None:
+    """Block .item()/.cpu()/.tolist()/.numpy() host readbacks outside constructor init helpers."""
+    offenders: list[str] = []
+    seen_helpers: set[tuple[str, str]] = set()
+    for path in iter_python_files(SRC_ROOT):
+        rel = path.relative_to(SRC_ROOT)
+        if rel.parts[0] == "weights" or rel.stem in ("reference", "_reference"):
+            continue
+        rel_posix = path.relative_to(REPO_ROOT).as_posix()
+        for lineno, attr, scope in _host_readback_calls_with_scope(read_text(path), str(path)):
+            key = (rel_posix, scope)
+            if key in _CONSTRUCTOR_TENSOR_INIT_HELPERS:
+                seen_helpers.add(key)
+            else:
+                offenders.append(f"{rel_posix}:{lineno} in {scope} (.{attr})")
+    assert not offenders, f"Host readbacks disallowed on inference paths: {offenders}"
+    assert_exact_allowlist(
+        seen_helpers,
+        _CONSTRUCTOR_TENSOR_INIT_HELPERS,
+        label="_CONSTRUCTOR_TENSOR_INIT_HELPERS",
+        guidance="only constructor tensor-to-metadata normalizers may read host scalars",
+    )
+
+
+def test_no_host_file_level_ruff_noqa() -> None:
+    """Ban file-level `# ruff: noqa` silences on non-JIT host Python modules."""
+    offenders = [
+        path.relative_to(REPO_ROOT).as_posix()
+        for path in iter_python_files(SRC_ROOT)
+        if "# ruff: noqa" in read_text(path) and not has_jit_decorator(parse_file_ast(path))
+    ]
+    assert not offenders, f"File-level `# ruff: noqa` disallowed on host modules: {offenders}"
+
+
+def test_no_arch_predicates_outside_vendor_folders() -> None:
+    """Keep hardware-architecture predicates strictly inside _nvidia/, _amd/, and L0 _triton/."""
+    offenders: dict[str, list[tuple[int, str]]] = {}
+    for path in iter_python_files(SRC_ROOT):
+        rel = path.relative_to(SRC_ROOT)
+        if rel.parts[0] == "_triton" or any(part in ("_nvidia", "_amd") for part in rel.parts):
+            continue
+        hits = shared_arch_predicate_hits(read_text(path), str(path))
+        if hits:
+            offenders[path.relative_to(REPO_ROOT).as_posix()] = hits
+    assert not offenders, f"Arch predicates disallowed outside _nvidia/_amd/_triton: {offenders}"
+
+
+def test_no_vendor_door_bypasses() -> None:
+    """Require shared code to enter _nvidia/ and _amd/ through backend.py or tuning.py seams."""
+    offenders: dict[str, list[str]] = {}
+    for path in iter_python_files(SRC_ROOT):
+        rel = path.relative_to(SRC_ROOT)
+        if rel.parts[0] == "_triton":
+            continue
+        bypasses = _vendor_door_bypass_targets(rel, resolve_src_import_targets(path))
+        if bypasses:
+            offenders[path.relative_to(REPO_ROOT).as_posix()] = sorted(bypasses)
+    assert not offenders, f"Vendor door bypasses (enter via backend.py/tuning.py): {offenders}"
+
+
+def test_no_internal_type_checking_imports() -> None:
+    """Ban internal TYPE_CHECKING in src/ and all TYPE_CHECKING in scripts/ and benchmarks/."""
+    offenders = {
+        path.relative_to(REPO_ROOT).as_posix(): hits
+        for path in iter_python_files(SRC_ROOT)
+        if (hits := _internal_type_checking_imports(read_text(path), str(path)))
+    }
+    assert not offenders, f"Internal TYPE_CHECKING imports disallowed in src/: {offenders}"
+
+    tool_tc = [
+        f"{path.relative_to(REPO_ROOT).as_posix()}:{node.lineno}"
+        for root in (SCRIPTS_ROOT, BENCHMARKS_ROOT)
+        for path in iter_python_files(root)
+        if "TYPE_CHECKING" in read_text(path)
+        for node in ast.walk(parse_file_ast(path))
+        if isinstance(node, ast.If) and is_type_checking_guard(node)
+    ]
+    assert not tool_tc, f"TYPE_CHECKING guards disallowed in scripts/ & benchmarks/: {tool_tc}"
+
+
+def test_no_inline_imports() -> None:
+    """Ban inline imports in src/ (exempting dispatch vendor doors and lazy torch compile hooks)."""
+    offenders = {
+        path.relative_to(REPO_ROOT).as_posix(): hits
+        for path in iter_python_files(SRC_ROOT)
+        if (
+            hits := inline_import_hits(
+                read_text(path),
+                str(path),
+                allow_dispatch_vendor_backend=(path.name == "dispatch.py"),
+                allow_lazy_compile_hooks=True,
+            )
+        )
+    }
+    assert not offenders, (
+        "Inline imports disallowed in src/ (only dispatch.py ._nvidia.backend/._amd.backend "
+        f"doors and lazy torch._dynamo.*/torch._functorch.* hooks allowed): {offenders}"
+    )
+
+
+def test_package_inits_are_documented_and_do_not_launch_kernels() -> None:
+    """Require every src/__init__.py to have a docstring and never define/launch GPU kernels."""
+    offenders: dict[str, list[str]] = {}
+    for path in iter_python_files(SRC_ROOT):
+        if path.name != "__init__.py":
+            continue
+        tree = parse_file_ast(path)
+        issues: list[str] = []
+        doc = ast.get_docstring(tree)
+        if not doc or not doc.strip():
+            issues.append("missing overview docstring")
+        if has_jit_decorator(tree):
+            issues.append("contains @jit/@autotune decorator")
+        issues.extend(f"L{ln}: references device_context" for ln in device_context_lines(tree))
+        issues.extend(
+            f"L{n.lineno}: native subscript kernel launch"
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Subscript)
+        )
+        if issues:
+            offenders[path.relative_to(REPO_ROOT).as_posix()] = issues
+    assert not offenders, f"Package __init__.py violations: {offenders}"
+
+
+def test_no_torchao_imports_in_src_or_portable_tests() -> None:
+    """Keep src/, tests/attention/, and tests/triton/ strictly free of torchao imports."""
+    offenders = [
+        f"{path.relative_to(REPO_ROOT)}:{lineno}"
+        for root in (SRC_ROOT, TESTS_ROOT / "attention", TESTS_ROOT / "triton")
+        for path in iter_python_files(root)
+        if "torchao" in read_text(path)
+        for lineno, _ in all_imports_matching(parse_file_ast(path), "torchao")
+    ]
+    assert not offenders, f"Unexpected torchao imports: {offenders}"
+
+
+def test_no_new_ast_source_inspection_tests() -> None:
+    """Prevent tests outside tests/architecture/ from AST-parsing internal source modules."""
+    actual = [
+        path.relative_to(REPO_ROOT).as_posix()
+        for path in iter_python_files(TESTS_ROOT)
+        if not path.is_relative_to(ARCHITECTURE_TESTS_DIR)
+        and _AST_IMPORT_RE.search(read_text(path)) is not None
+        and all_imports_matching(parse_file_ast(path), "ast")
+    ]
+    assert not actual, f"AST inspection disallowed outside tests/architecture/: {actual}"
+
+
+def test_no_always_compile_in_tests() -> None:
+    """Prevent tests from bypassing Triton's persistent compiler cache."""
+    actual: set[str] = set()
+    for path in iter_python_files(TESTS_ROOT):
+        if path.is_relative_to(ARCHITECTURE_TESTS_DIR):
+            continue
+        source = read_text(path)
+        if "always_compile" not in source and "TRITON_ALWAYS_COMPILE" not in source:
+            continue
+        if any(
+            (isinstance(n, ast.Attribute) and n.attr == "always_compile")
+            or (
+                isinstance(n, ast.Constant)
+                and isinstance(n.value, str)
+                and n.value in {"always_compile", "TRITON_ALWAYS_COMPILE"}
+            )
+            for n in ast.walk(parse_file_ast(path))
+        ):
+            actual.add(path.relative_to(REPO_ROOT).as_posix())
+    assert_exact_allowlist(
+        actual,
+        _TRITON_ALWAYS_COMPILE_ALLOWLIST,
+        label="_TRITON_ALWAYS_COMPILE_ALLOWLIST",
+        guidance="do not disable Triton's persistent compiler cache in tests",
+    )
+
+
+def test_benchmark_private_import_ratchet() -> None:
+    """Keep benchmarks decoupled from private piper_kernels internals."""
+    actual = {
+        path.relative_to(REPO_ROOT).as_posix(): count
+        for path in iter_python_files(BENCHMARKS_ROOT)
+        if (count := _count_private_piper_imports(path)) > 0
+    }
+    assert_per_file_ratchet(
+        actual,
+        _BENCHMARK_PRIVATE_IMPORT_MAX,
+        label="_BENCHMARK_PRIVATE_IMPORT_MAX",
+        guidance="benchmarks must use public piper_kernels APIs; see AGENTS.md",
+    )
+
+
+def test_test_private_import_ratchet() -> None:
+    """Bound whitebox coupling to private plumbing in tests/ (exempting blessed test seams)."""
+    actual = {
+        path.relative_to(REPO_ROOT).as_posix(): count
+        for path in iter_python_files(TESTS_ROOT)
+        if (count := _count_private_piper_imports(path, exempt_test_contracts=True)) > 0
+    }
+    assert_per_file_ratchet(
+        actual,
+        _TEST_PRIVATE_IMPORT_MAX,
+        label="_TEST_PRIVATE_IMPORT_MAX",
+        guidance=(
+            "import public APIs, *.reference, *.contracts, _triton.targets, "
+            "or vendor tuning/backend"
+        ),
+    )
+
+
+def test_private_monkeypatch_ratchet() -> None:
+    """Block new private-global monkeypatches across tests/."""
+    actual: dict[str, int] = {}
+    for path in iter_python_files(TESTS_ROOT):
+        if path.is_relative_to(ARCHITECTURE_TESTS_DIR):
+            continue
+        source = read_text(path)
+        if _MONKEYPATCH_TOKEN_RE.search(source) is None:
+            continue
+        count = _count_private_monkeypatches_in_source(source, str(path))
+        if count > 0:
+            actual[path.relative_to(REPO_ROOT).as_posix()] = count
+    assert_per_file_ratchet(
+        actual,
+        _TEST_PRIVATE_MONKEYPATCH_MAX,
+        label="_TEST_PRIVATE_MONKEYPATCH_MAX",
+        guidance="test observable contracts or use dependency injection",
+    )
+
+
+def test_containment_detectors_catch_violations() -> None:
+    """Verify containment, import-hygiene, monkeypatch, and ratchet detectors catch regressions."""
+    assert private_feature_target(("weights", "QuantizedWeight")) is None
+    assert private_feature_target(("ops", "_linear", "_ops")) == "piper_kernels.ops._linear"
+    assert private_feature_target(("cache", "_ops")) == "piper_kernels.cache"
+
+    assert _is_exempt_test_import("piper_kernels._triton.targets", "AcceleratorTarget")
+    assert _is_exempt_test_import(
+        "piper_kernels.attention._trellis_kv.contracts", "AttentionInputs"
+    )
+    assert _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd", "backend")
+    assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv.contracts", "_internal")
+    assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv", "dispatch")
+    assert _is_exempt_test_import(
+        "piper_kernels.ops._conv3d.convrot.int8.kernels", "conv3d_kernel", allow_compile_seams=True
+    )
+    assert not _is_exempt_test_import(
+        "piper_kernels.ops._conv3d.convrot.int8.kernels", "_private", allow_compile_seams=True
+    )
+
+    assert (
+        _count_private_monkeypatches_in_source(
+            'monkeypatch.setattr("pkg._mod._fn", fake)\n'
+            'monkeypatch.setattr(mod, "_helper", fake)\n'
+            'monkeypatch.delattr(mod._private, "flag")\n'
+            'patch("piper_kernels._backend.select")\n'
+            'patch.object(mod, "_internal")\n'
+            "from piper_kernels._triton.targets import AcceleratorTarget\n"
+            'monkeypatch.setattr(AcceleratorTarget, "from_device", fake)\n'
+        )
+        == 6
+    )
+    assert (
+        _count_private_monkeypatches_in_source(
+            'monkeypatch.setattr(sys, "platform", "linux")\n'
+            'monkeypatch.setattr("pkg.mod.public", "_replacement")\n'
+        )
+        == 0
+    )
+
+    assert _find_import_cycles({"a": {"b"}, "b": {"a"}, "c": {"c"}}) == [["a", "b"], ["c"]]
+    assert _host_readback_calls_with_scope("def fn(x):\n    return x.item()\n") == [
+        (2, "item", "fn")
+    ]
+    assert shared_arch_predicate_hits("if t.supports_tma or t.supports_pdl: pass\n") == [
+        (1, "supports_pdl"),
+        (1, "supports_tma"),
+    ]
+    assert _vendor_door_bypass_targets(
+        Path("ops/_moe/dispatch.py"),
+        {"piper_kernels.ops._moe._nvidia.launch", "piper_kernels.ops._moe._nvidia.backend"},
+    ) == {"ops._moe._nvidia.launch"}
+    assert _internal_type_checking_imports(
+        "if TYPE_CHECKING:\n    import torch\n    from .tensor import Foo\n"
+    ) == [(3, ".tensor")]
+    inline_src = (
+        "def f():\n"
+        "    from ._nvidia.backend import BACKEND\n"
+        "    from torch._dynamo.comptime import comptime\n"
+        "    from ._nvidia.kernels import k\n"
+    )
+    assert inline_import_hits(
+        inline_src, allow_dispatch_vendor_backend=True, allow_lazy_compile_hooks=True
+    ) == [(4, "._nvidia.kernels")]
+    assert per_file_ratchet_violations({"a.py": 3}, {"a.py": 2}, label="L", guidance="G")
+    assert exact_allowlist_violations({"a", "b"}, frozenset({"a"}), label="S", guidance="G")

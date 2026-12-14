@@ -32,7 +32,7 @@ across orthogonal formats and variants instead of cloned test directories.
   ISA checks; regular functional/runtime tests may not.
 - **Avoid whitebox coupling:** Do not import internal GPU plumbing/dispatch, monkeypatch
   private globals, assert hardcoded tile tuples, or inspect `src/` ASTs outside
-  `tests/test_architecture.py`. Keep performance timings in `benchmarks/`.
+  `tests/architecture/`. Keep performance timings in `benchmarks/`.
 - **Assert observable invariants:** Fused op in `torch.compile(fullgraph=True,
   dynamic=True)` graph, compile/launch counts, spill/stack/shared-memory budgets, storage
   aliasing/guard regions, and numerical parity against `reference.py`.
@@ -55,14 +55,15 @@ across orthogonal formats and variants instead of cloned test directories.
   [`scripts/run_rocm_regressions.py`](../../scripts/run_rocm_regressions.py) for RDNA4
   validation (see [ROCm regressions](../environments.md#rocm-regressions)).
 
-## Automated guardrails (`tests/test_architecture.py`)
+## Automated guardrails (`tests/architecture/`)
 
 | Check | What it enforces |
 |---|---|
 | Public surface | Only the 7 declared package `__init__.py` modules are unprefixed; `__all__` is consistent |
+| Closed-world archetypes & roles | Every directory under `src/piper_kernels/` belongs to an explicit archetype; every role module satisfies its declarative `ROLE_SPECS` and positive `ROLE_IMPORT_RULES` |
 | Domain DAG & fire doors | One-way layers (`L0 → weights/collectives/cache → ops → attention`), no Layer 1 peer edges, zero domain-layer or cross-feature `_nvidia/`/`_amd/` violations |
 | Package docs | Every package `__init__.py` carries an overview docstring |
-| `custom_op` manifest & FX ban | All `custom_op`s listed in `_REGISTERED_CUSTOM_OPS`; zero Inductor FX passes |
-| Runtime safety | Every native Triton/Gluon launch wrapped in `device_context`; no raw `math.isfinite`/`isnan`/`isinf` in `src/` |
-| Import hygiene | No new internal `TYPE_CHECKING` imports in `src/` (external `torch` guards in pure-CPU planners/contracts allowed; zero `TYPE_CHECKING` in `scripts/` & `benchmarks/`); no new inline imports (`# noqa: PLC0415`) in `src/` outside sanctioned `dispatch.py` lazy `._nvidia.backend`/`._amd.backend` doors |
+| `custom_op` manifest & FX ban | All `custom_op`s listed in `REGISTERED_CUSTOM_OPS`; zero Inductor FX passes |
+| Runtime safety | Every native Triton/Gluon launch wrapped in `device_context`; zero inference host readbacks; no raw `math.isfinite`/`isnan`/`isinf` in `src/` |
+| Import hygiene | Zero internal `TYPE_CHECKING` imports in `src/` (external `torch`/`triton` guards in pure-CPU planners/contracts allowed; zero `TYPE_CHECKING` in `scripts/` & `benchmarks/`); zero inline imports (`# noqa: PLC0415`) in `src/` outside sanctioned `dispatch.py` lazy `._nvidia.backend`/`._amd.backend` doors and lazy `torch._dynamo.*`/`torch._functorch.*` compile hooks |
 | Test & script hygiene | No new private-plumbing test imports (exempting `*.reference`, `*.contracts`, `_triton.targets`, public vendor `tuning`/`backend` seams, and public `*.kernels` + `_triton.amd_compiler_workarounds` in `test_*compile*.py`), private monkeypatches, `always_compile`, AST tests, or broken `scripts/` imports |

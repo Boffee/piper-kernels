@@ -23,14 +23,14 @@ control plane, per-accelerator compute & tuning**:
 | Always shared (write once) | Split per accelerator (`_nvidia/` & `_amd/`) |
 |---|---|
 | Public API & `custom_op` (`ops.py`) | **Vendor entry point (`backend.py`)** — single front door that `dispatch.py` imports; binds tuning + kernels into vendor-neutral stage launchers (may delegate to smaller internal files/subpackages). |
-| Boundary validation (`validation.py`) & vendor-neutral protocols (`contracts.py`) | **Tuning & schedules (`tuning.py`)** — always separate per vendor and strictly Triton-free (enforced by `tests/test_architecture.py`). |
+| Boundary validation (`validation.py`) & vendor-neutral protocols (`contracts.py`) | **Tuning & schedules (`tuning.py`)** — always separate per vendor and strictly Triton-free (enforced by `tests/architecture/`). |
 | Portable math spec (`reference.py`) | **Raw hardware primitives (`isa.py`)** — inline PTX / AMDGCN, bit-packing, LDS/barrier helpers. |
 | Host chunking, scratch buffers & coarse vendor routing (`dispatch.py`) | **Perf-critical compute kernels** (`gluon_tma.py`, `gluon_async_copy.py`, `gemv_w8a8.py`, `attention.py`) — split cleanly by vendor (or GPU generation) whenever memory pipelines, MMA instructions, or register layouts diverge. *(Exception)* Simple, memory-bound Triton loops whose algorithm is genuinely identical across NVIDIA and AMD stay in one shared `kernels/` file parameterized by vendor `tuning.py` knobs (`tl.constexpr`). |
 
 - **Why this matters:** Edge-case, shape, and aliasing fixes land once for every GPU in the
   shared orchestration layer, while NVIDIA and AMD kernels stay clean, fast, and readable
   without tangles of `if nvidia: ... else: ...` branches.
-- **Enforced vendor walls (`tests/test_architecture.py`):**
+- **Enforced vendor walls (`tests/architecture/`):**
   1. **No architecture predicates in shared code:** keep `AcceleratorTarget` hardware/capability
      predicates (`is_known_architecture`, `resolve_tuning`, `supports_tma`, `supports_pdl`,
      `supports_uint8_int8_mma`, `max_shared_mem_bytes`) inside `_nvidia/`, `_amd/`,
@@ -39,75 +39,68 @@ control plane, per-accelerator compute & tuning**:
   2. **Single front door into `_nvidia/` and `_amd/`:** shared code may only enter a vendor
      folder through `backend.py`, `__init__.py`, or Triton-free `tuning.py` / `tuning/`
      —never reaching directly into internal kernel or `isa.py` modules.
-  3. **Four-role vendor layout & zero-crossing walls (all zero-allowlist in `tests/test_architecture.py`):**
+  3. **Four-role vendor layout & zero-crossing walls (enforced via `ROLE_SPECS` + positive `ROLE_IMPORT_RULES` in `tests/architecture/test_roles.py`):**
      - `tuning.py` + `tuning.json` *(or `tuning/<arch>.json` if an op grows large)*: clean
        code-vs-data split. `tuning.py` owns the typed `*Config`/`*Rule`/`*Tuning` dataclasses,
        wave/residency helpers, `validate_tuning(tuning, *, arch=None)` invariant validator,
        `TUNING_DATA_PATH`, and `ARCH_TUNINGS` (loaded once via `piper_kernels._tuning_io`) —
-       strictly **zero Triton/torch/kernels/launch/dispatch imports** and **zero `contracts.py`
-       `*Plan`/`*Inputs`/`*Backend` imports** (`test_tuning_modules_are_pure_data`).
+       strictly **zero Triton/torch imports** and only positive tuning-role imports
+       (`test_all_role_modules_satisfy_specs`).
        `tuning.json` holds purely declarative per-GPU tables with `"inherits"` overrides (no
        copied clones between GPUs) and per-stage `"provenance"`, auto-validated repo-wide by
        `test_all_tuning_tables_satisfy_invariants`. Only real physical, ABI, and completeness
        invariants belong in `validate_tuning` (never historical performance preferences).
      - `backend.py`: pure 1-shot CPU-testable planner bridging `tuning.py` into `contracts.py`
        `*Plan` objects and binding `launch.py`/`kernels/` — strictly **zero `@jit` decorators,
-       zero `device_context`/runtime `torch` imports, zero `# pyright:` silences, and zero
-       hardware-arch predicates**, exporting `BACKEND` and `make_backend(arch=None)`
-       (`test_vendor_backends_are_pure_planners`).
+       zero `device_context`/runtime `torch` or `triton` imports, zero `# pyright:` silences, and
+       zero hardware-arch predicates**, exporting `BACKEND` and `make_backend(arch=None)`.
      - `launch.py` *(optional — only when vendor scratchpads or launch ABIs diverge from shared
        `dispatch.py`)*: thin mechanical runner taking already-planned `*Launch` specs and runtime
        operands, allocating vendor scratch buffers, wrapping launches in `device_context`, and
        invoking `kernels/` — strictly **zero `@jit` decorators, zero `tuning`/`backend.py` imports,
        zero hardware-arch predicates, and zero `PLR0913`/`PLR0917` arg-limit `# noqa`
-       suppressions** (`test_vendor_launchers_are_thin_runners`).
+       suppressions**.
      - `kernels/` *(optional when all GPU kernels live in shared `kernels.py` or `kernels/`)*: 100%
        pure `@triton.jit` / `@gluon.jit` / ISA GPU compute — strictly **zero
-       runtime `torch` imports, zero `device_context`, zero `tuning`/`backend.py`/`launch.py`
-       imports, and zero hardware-arch predicates** (`test_vendor_kernels_are_pure_gpu_compute`,
-       `test_kernel_packages_do_not_import_tuning`). Every `@triton.jit` / `@gluon.jit` function
-       in a migrated 4-role feature must live strictly inside shared `kernels.py` / `kernels/` or
-       vendor `_{nvidia,amd}/kernels/` (zero mixed host+JIT files and zero `triton.py` /
-       `*_triton.py` / `*_gluon.py` host modules, enforced zero-allowlist by
-       `test_four_role_feature_layout`). Shared `kernels.py` / `kernels/` packages export only
-       public `*_kernel` functions and `ALL_CAPS` ABI constants and obey the same zero-`torch` /
-       zero-`device_context` / zero-`dispatch`/`tuning`/`*Plan` purity wall via
-       `test_four_role_shared_kernels_are_pure_gpu_compute`, while `dispatch.py` (and optional
-       `_launch.py`) owns shared host buffer allocation, `device_context` launches, and vendor
-       routing.
+       `torch` imports, zero `device_context`, zero `tuning`/`backend.py`/`launch.py`
+       imports, and zero hardware-arch predicates**. Every `@triton.jit` / `@gluon.jit` function
+       in a 4-role feature must live strictly inside shared `kernels.py` / `kernels/` or
+       vendor `_{nvidia,amd}/kernels/` (zero mixed host+JIT files). Shared `kernels.py` /
+       `kernels/` packages export only public `*_kernel` functions and `ALL_CAPS` ABI constants
+       and obey the same zero-`torch` / zero-`device_context` / positive-import purity wall,
+       while `dispatch.py` (and optional `_launch.py`) owns shared host buffer allocation,
+       `device_context` launches, and vendor routing.
      - `__init__.py` (vendor root): stays docstring-only (no imports, no `__getattr__`) so
        callers use plain direct submodule imports and importing `tuning` never loads Triton or
-       GPU kernels (`test_migrated_vendor_inits_are_docstring_only`).
+       GPU kernels.
   4. **No sideways vendor imports:** never import another feature's `_nvidia/` or `_amd/`
      folder.
-- **Strict framework naming & contract-owned stage vocabulary inside 4-role packages**
-  (all zero-allowlist in `tests/test_architecture.py`):
-  - **Canonical feature layout, exports & hygiene** (`test_four_role_feature_layout`,
-    `test_four_role_features_have_zero_legacy_escapes`): every migrated 4-role feature
+- **Strict framework naming, closed-world archetypes & stage vocabulary inside 4-role packages**
+  (all zero-allowlist in `tests/architecture/`):
+  - **Canonical feature layout, exports & hygiene** (`test_closed_world_src_package_archetypes`,
+    `test_all_role_modules_satisfy_specs`): every 4-role feature
     standardizes on `ops.py` + `validation.py` + `contracts.py` + `dispatch.py` (stateless
     functions by default; only wrap in an adapter class when external domains inject it), locks
     feature-root and vendor-folder entries by positive allowlists (public root files strictly in
     `__init__.py`/`ops.py`/`validation.py`/`contracts.py`/`dispatch.py`/`reference.py`/
     `kernels.py`, subdirectories strictly in `_amd/`/`_nvidia/`/`kernels/`, vendor files strictly
     in `__init__.py`/`tuning.py`/`tuning.json`/`backend.py`/`launch.py` plus optional
-    `kernels/`/`tuning/`/`launch/`), retires legacy `_ops.py` / `*_ops.py`, `_validation.py`,
-    `_functional.py`, `_backend.py`, `_policy.py`, `_schedule.py`, and `_plan.py` files, keeps
-    `ops.py` and `validation.py` free of Triton/`@jit`/`device_context`/vendor-internal
-    imports (with strict one-way `ops.py -> validation.py` and `ops.py -> dispatch.py`, so
-    `validation.py` never imports `ops.py` or `dispatch.py`), and maintains **zero** shared
-    arch predicates outside `_nvidia/`/`_amd/`, **zero** non-dispatch inline imports
-    (`dispatch.py` may lazy-import `._nvidia.backend` / `._amd.backend` so importing one
-    vendor path does not load the other vendor's kernels), and **zero** internal
-    `TYPE_CHECKING` imports. All 8 public seam modules (`ops.py`, `validation.py`,
+    `kernels/`/`tuning/`/`launch/`), keeps `ops.py` and `validation.py` free of
+    Triton/`@jit`/`device_context`/vendor-internal imports (with strict one-way
+    `ops.py -> validation.py` and `ops.py -> dispatch.py`, so `validation.py` never imports
+    `ops.py`, `dispatch.py`, or `reference.py`), and maintains **zero** shared arch predicates
+    outside `_nvidia/`/`_amd/`, **zero** internal `TYPE_CHECKING` imports, and **zero** inline
+    imports outside `dispatch.py` vendor doors and lazy `torch._dynamo.*`/`torch._functorch.*`
+    compile hooks. All public seam modules (`ops.py`, `validation.py`,
     `contracts.py`, `dispatch.py`, `tuning.py`, `backend.py`, `launch.py`,
-    `kernels/__init__.py`, plus optional shared `_tuning.py` and `_launch.py`) declare
-    explicit public `__all__` (private helper modules such as `isa.py` or
+    `kernels/__init__.py`, plus optional shared `_tuning.py`, `_planning.py`, and `_launch.py`)
+    declare explicit public `__all__` (private helper modules such as `isa.py` or
     `attention_helpers.py` do not). Vendor `kernels/__init__.__all__` exports only public
     `*_kernel` functions (disambiguated so they never collide with shared `kernels.py` /
     `kernels/` kernels in profiler traces) and `ALL_CAPS` ABI constants — never internal
     submodules or `_private` helpers.
-  - **Role suffixes, vendor prefixes & entry points** (`test_four_role_role_suffixes`,
-    `test_all_tuning_tables_satisfy_invariants`, `test_vendor_launchers_are_thin_runners`):
+  - **Role suffixes, vendor prefixes & entry points** (`test_all_role_modules_satisfy_specs`,
+    `test_all_tuning_tables_satisfy_invariants`):
     - `tuning.py` / `_tuning.py`: public classes end in `*Config` (static leaf knobs), `*Rule`,
       or `*Tuning` (`*ArchTuning` for the per-GPU root table loaded from `tuning.json`, where every
       GPU entry must carry `"provenance"`). Inside `_nvidia/` and `_amd/`, public classes start
@@ -125,8 +118,7 @@ control plane, per-accelerator compute & tuning**:
       function), and `[Nvidia|Amd]*Backend`.
     - `contracts.py`: vendor-neutral classes end in `*Inputs` (CPU shapes, zero tensors),
       `*Operands` (runtime GPU tensor bundles), `*Plan`, `*Backend`, or `*Candidate`, with
-      statically typed callbacks — zero untyped `Callable[..., ...]`
-      (`test_four_role_contracts_are_statically_typed`).
+      statically typed callbacks — zero untyped `Callable[..., ...]`.
   - **Contract-owned stage vocabulary** (`test_four_role_stage_vocabulary`):
     - `contracts.py` declares `SHARED_STAGES: frozenset[str]` once for all cross-vendor stages
       (e.g. `{"gemv", "gemm", "scratch"}` or `{"encoder", "sparse_union", "frozen", "tail", "reduce"}`).
@@ -150,7 +142,7 @@ control plane, per-accelerator compute & tuning**:
   `scripts/autotune/<op>/{__init__.py, _harness.py, amd.py, nvidia.py}` (docstring-only
   `__init__.py` with strict `amd.py`/`nvidia.py` vendor isolation), while single-stage ops with
   shared vendor-neutral `*Config` classes use a single flat `scripts/autotune/<op>.py` (enforced
-  deterministically by `test_autotune_engine.py` and `test_architecture.py`). CPU
+  deterministically by `test_autotune_engine.py` and `tests/architecture/`). CPU
   CI exhaustively validates every stage's search space, active families, lossless round-tripping,
   and 100% writable stage coverage against `validate_tuning(...)` across every GPU in
   `ARCH_TUNINGS` (`test_autotune_engine.py`), and verifies that every active candidate in a
@@ -178,7 +170,7 @@ control plane, per-accelerator compute & tuning**:
   or host functions), place standalone L0 launchers in `dispatch.py` + `kernels.py` with
   thin `__init__.py` façades (no kernel launches in `__init__.py`), and put vendor-specific
   L0 helpers inside `_triton/_nvidia/` and `_triton/_amd/`, all enforced by
-  `tests/test_architecture.py`.
+  `tests/architecture/`.
 
 ## Target detection & safety
 
@@ -189,7 +181,7 @@ control plane, per-accelerator compute & tuning**:
   chip-exact `gfx1201_int8_accumulator_seed` / `int8_accumulator_seed_for_width`) rather than
   family wildcards.
 - Wrap every native Triton/Gluon launch and `TensorDescriptor` call in `device_context`
-  (enforced by `tests/test_architecture.py`).
+  (enforced by `tests/architecture/`).
 - Fail fast with `ValueError` on unsupported GPUs before mutating caller storage.
 
 ## Performance tuning

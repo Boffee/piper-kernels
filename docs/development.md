@@ -9,7 +9,7 @@ for the task you're working on.
 ## How the repo fits together
 
 Everything under [`src/piper_kernels`](../src/piper_kernels) is organized into four
-one-way layers (enforced by [`tests/test_architecture.py`](../tests/test_architecture.py)):
+one-way layers (enforced by [`tests/architecture/`](../tests/architecture/)):
 
 ```text
 Layer 3:  attention/          (dense, sparse, paged KV decode, sparse indexer, projected_attention)
@@ -66,7 +66,7 @@ uv run ruff format --check .
 uv run pyright
 uv build
 # Regenerate tests/public_api_snapshot.txt after intentional public API or custom_op changes:
-# UPDATE_API_SNAPSHOT=1 uv run pytest tests/test_architecture.py
+# UPDATE_API_SNAPSHOT=1 uv run pytest tests/architecture
 ```
 
 - **Commits:** Imperative subject `<= 72` chars (no `feat:` prefix), 72-column body explaining why.

@@ -53,8 +53,7 @@ from .kernels import (
     moe_splitk_reduce_kernel,
     unquantized_moe_grouped_gemm_kernel,
 )
-from .reference import validate_moe_activation
-from .validation import validate_convrot_widths
+from .validation import validate_convrot_widths, validate_moe_activation
 
 _SUPPORTED_WEIGHT_FORMATS = ("unquantized", "convrot_int8", "convrot_trellis")
 

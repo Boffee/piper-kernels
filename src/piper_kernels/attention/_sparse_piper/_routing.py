@@ -238,18 +238,8 @@ class PackedRouteBuilder:
             self._route_head_offsets: tuple[int, ...] | None = None
             self._head_keep_block_values: tuple[int, ...] | None = None
         else:
-            cached_offsets = getattr(layout, "route_head_offset_values", None)
-            cached_keeps = getattr(layout, "head_keep_block_values", None)
-            self._route_head_offsets = (
-                tuple(cached_offsets)
-                if cached_offsets is not None
-                else tuple(int(v) for v in layout.route_head_offsets.detach().tolist())
-            )
-            self._head_keep_block_values = (
-                tuple(cached_keeps)
-                if cached_keeps is not None
-                else tuple(int(v) for v in layout.head_keep_blocks.detach().tolist())
-            )
+            self._route_head_offsets = layout.route_head_offset_values
+            self._head_keep_block_values = layout.head_keep_block_values
 
     def write(
         self,

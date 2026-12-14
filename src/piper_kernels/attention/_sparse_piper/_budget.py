@@ -69,8 +69,8 @@ class _ResolvedRouteLayout:
     head_keep_blocks: torch.Tensor
     route_head_offsets: torch.Tensor
     routes_per_query: int
-    head_keep_block_values: tuple[int, ...] | None = None
-    route_head_offset_values: tuple[int, ...] | None = None
+    head_keep_block_values: tuple[int, ...]
+    route_head_offset_values: tuple[int, ...]
 
     def keeps_all_blocks(self, sparse_key_blocks: int) -> bool:
         """Recognize a full physical budget without inspecting device values."""
