@@ -44,14 +44,13 @@ src/piper_kernels/<domain>/_<feature>/
   `backend.py`, and `tuning.py` may delegate to private helpers or subpackages inside their
   own folder whenever a file grows large. Public root modules in 4-role features are locked
   to `__init__.py`, `ops.py`, `validation.py`, `contracts.py`, `dispatch.py`, `reference.py`,
-  and `kernels.py`; any extra feature-root helper or state file must start with `_` (and
-  retired names `_ops.py`, `*_ops.py`, `_validation.py`, `_functional.py`, `_backend.py`,
-  `_policy.py`, `_schedule.py`, `_plan.py` are banned by `tests/test_architecture.py`).
+  and `kernels.py`; any extra feature-root helper or state file must be explicitly allowlisted
+  in `tests/architecture/test_roles.py` (unapproved files fail closed).
 - **Stick to canonical names:** Use `ops.py`, `validation.py`, `contracts.py`,
   `dispatch.py`, `reference.py`, `kernels/`, and `_nvidia`/`_amd` with `backend.py`,
   `tuning.py`, and `isa.py` for new and refactored features instead of inventing synonyms
   (`_functional.py`, `_schedule.py`, `_plan.py`, `driver.py`, `policy.py`).
-- **Keep every `__init__.py` documented:** Required by `tests/test_architecture.py`; give
+- **Keep every `__init__.py` documented:** Required by `tests/architecture/`; give
   each feature's `__init__.py` a short plain-English summary of what it does and which file
   owns what.
 
@@ -61,8 +60,8 @@ src/piper_kernels/<domain>/_<feature>/
   operator rather than creating Cartesian `<format>_<variant>_<op>` packages or ops.
 - Split a `torch.library.custom_op` **only** when PyTorch's schema forces it (distinct
   `mutates_args` or incompatible packed weight-storage signatures), provide `register_fake`,
-  and add its name to `_REGISTERED_CUSTOM_OPS` in
-  [`tests/test_architecture.py`](../../tests/test_architecture.py).
+  and add its name to `REGISTERED_CUSTOM_OPS` in
+  [`tests/architecture/test_containment.py`](../../tests/architecture/test_containment.py).
 - Do not add Inductor FX compiler passes; fused operators dispatch directly through public
   format-polymorphic APIs.
 

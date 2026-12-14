@@ -14,7 +14,7 @@ single-node Triton collectives for **Python 3.14**, **PyTorch 2.15**, and **Trit
 ## Containment tiers
 
 Match rigor to blast radius, following the one-way layer graph and fire doors enforced by
-[`tests/test_architecture.py`](tests/test_architecture.py) (`L0` shared toolbox →
+[`tests/architecture/`](tests/architecture/) (`L0` shared toolbox →
 `L1 weights` / `collectives` / `cache` → `L2 ops` → `L3 attention`; no Layer 1 peer edges):
 
 - **Tier 1 — Public & runtime safety boundaries** (the 7 public `__init__.py` surfaces via
@@ -45,7 +45,7 @@ Pause and discuss tradeoffs with the user before:
 - widening a public or shared `L0`/core interface to accommodate one operator's quirk,
 - adding a new `custom_op` (when parameterizing an existing one might work) or a dual
   runtime fallback path,
-- expanding a legacy allowlist in `tests/test_architecture.py`, or
+- expanding a legacy allowlist in `tests/architecture/`, or
 - folding an opportunistic cross-feature refactor into a focused task.
 
 ## Scope and simplifications
@@ -72,7 +72,7 @@ Pause and discuss tradeoffs with the user before:
 
 - Verify public contracts, `reference.py` parity, `torch.compile(fullgraph=True, dynamic=True)`,
   and *which* GPU kernel actually ran (watch for GPU-side fallbacks); tighten
-  `tests/test_architecture.py` allowlists whenever cleanup lands.
+  `tests/architecture/` allowlists whenever cleanup lands.
 - Iterate on targeted `pytest` files, then run `uv run ruff check .`,
   `uv run ruff format --check .`, `uv run pyright`, `uv run pytest`, and `uv build` once
   before finishing (skip runtime suites for doc-only changes; verify links and heading
