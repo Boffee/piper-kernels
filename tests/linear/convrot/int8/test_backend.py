@@ -25,7 +25,6 @@ from piper_kernels.ops._linear.convrot.int8 import kernels as linear_triton
 from piper_kernels.ops._linear.convrot.int8 import ops as int8_ops
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend_mod
 from piper_kernels.weights import ConvRotInt8Tensor
-from piper_kernels.weights._convrot.int8 import _update
 
 nvidia = int8_dispatch._get_nvidia_backend()
 amd = int8_dispatch._get_amd_backend()
@@ -382,10 +381,33 @@ def test_sm120_large_residual_launches_tma_or_falls_back_when_unaligned(monkeypa
 def test_auxiliary_operations_keep_their_own_support_rules(monkeypatch):
     forbid_device_probes(monkeypatch, "capability probe")
     mock_triton_driver(monkeypatch, backend="cuda", arch=120)
-    value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 256), numel=lambda: 512)
-    wide_value = SimpleNamespace(device=torch.device("cuda"), shape=(2, 16640), numel=lambda: 33280)
-    assert _update._use_triton(value)
-    assert not _update._use_triton(wide_value)
+    add_op = torch.ops.piper_kernels.convrot_int8_add_.default
+    addmm_op = torch.ops.piper_kernels.convrot_int8_addmm_.default
+
+    class RecordUpdateOps(TorchDispatchMode):
+        def __init__(self) -> None:
+            self.dispatched: list[object] = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func in (add_op, addmm_op):
+                self.dispatched.append(func)
+            return func(*args, **(kwargs or {}))
+
+    with FakeTensorMode():
+        for width, expected in ((256, [add_op, addmm_op]), (16640, [])):
+            weight = ConvRotInt8Tensor.from_quantized(
+                torch.empty(2, width, dtype=torch.int8, device="cuda"),
+                torch.ones(2, 1, dtype=torch.float32, device="cuda"),
+                group_size=64,
+                logical_dtype=torch.bfloat16,
+            )
+            update = torch.empty(2, width, dtype=torch.bfloat16, device="cuda")
+            mat1 = torch.empty(2, 4, dtype=torch.bfloat16, device="cuda")
+            mat2 = torch.empty(4, width, dtype=torch.bfloat16, device="cuda")
+            with RecordUpdateOps() as recorder:
+                weight.add_(update)
+                weight.addmm_(mat1, mat2)
+            assert recorder.dispatched == expected
 
 
 @pytest.mark.parametrize(
@@ -762,17 +784,16 @@ def test_validated_operations_call_the_selected_implementation(monkeypatch, oper
     with FakeTensorMode():
         qdata = torch.zeros(7, 32, device="cuda:0", dtype=torch.int8)
         scale = torch.ones(7, 1, device="cuda:0")
+        weight = ConvRotInt8Tensor.from_quantized(
+            qdata, scale, group_size=16, logical_dtype=torch.float32
+        )
         operands = (
             (torch.zeros(7, 32, device="cuda:0"),)
             if is_add
             else (torch.zeros(7, 3, device="cuda:0"), torch.zeros(3, 32, device="cuda:0"))
         )
         with RecordUpdateOp():
-            getattr(_update, operation)(
-                qdata,
-                scale,
-                torch.float32,
-                16,
+            getattr(weight, operation)(
                 *operands,
                 beta=0.25 if is_add else 3,
                 alpha=2,

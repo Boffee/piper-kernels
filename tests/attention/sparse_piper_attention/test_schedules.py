@@ -15,13 +15,7 @@ from piper_kernels._triton.mixed_int8 import install_uint8_int8_dot_hook
 from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels.sparse_piper import kernels as primitives
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention._sparse_piper import (
-    _budget,
-    _routing,
-    contracts,
-    dispatch,
-)
-from piper_kernels.attention._sparse_piper import _prepared as _prepared_mod
+from piper_kernels.attention._sparse_piper import contracts, dispatch
 from piper_kernels.attention._sparse_piper._nvidia.kernels._recurrence import piper_pv_pair
 
 requires_sm120 = pytest.mark.skipif(
@@ -50,14 +44,8 @@ def _prepared(
     operands = [query_operand, key_operand, value_operand]
     query, key, value = (x.transpose(1, 2) for x in operands)
     blocks = sequence // 64
-    layout = _budget._resolve_route_layout(
-        _budget._normalize_head_keep_ratios(ratios), blocks, query.device
-    )
-    routes = _routing.packed_routes_from_sequences(
-        query, key[:, :, : blocks * 64], layout, contracts.MINMAX_ROUTING, block_lengths
-    )
     backend = dispatch.require_attention_backend(query)
-    prepared = backend.prepare(
+    ops = backend.prepare(
         query,
         head_dim**-0.5,
         sparse_key_blocks=blocks,
@@ -65,11 +53,35 @@ def _prepared(
         combined_value=value,
         block_lengths=block_lengths,
         sparse_query_blocks=sparse_query_blocks,
-    ).with_routes(
-        routes.indices,
-        routes.head_keep_blocks,
-        routes.route_head_offsets,
-        bind=backend.bind_context,
+        emit_summaries=True,
+    )
+    assert ops.query_summary is not None
+    assert ops.key_summary is not None
+    assert ops.key_aux is not None
+    quantized_context = dispatch.prepare_quantized_sparse_piper_context(
+        ops.key,
+        ops.key_scale,
+        ops.key_center,
+        ops.key_center_scale,
+        ops.key_summary,
+        ops.key_aux,
+        ops.value,
+        ops.value_scale_multiplier,
+        ops.value_mean,
+        SparsePiperAttention(ratios)._ratio_profile,
+        blocks,
+        sequence,
+        contracts.MINMAX_ROUTING,
+        block_lengths=block_lengths,
+        sparse_query_blocks=sparse_query_blocks,
+        backend=backend,
+    )
+    prepared, _ = dispatch.prepare_quantized_sparse_piper_query(
+        quantized_context,
+        ops.query,
+        ops.query_scale,
+        ops.query_summary,
+        global_block_offset=0,
     )
     return operands, prepared
 
@@ -177,11 +189,10 @@ def test_large_tile_preserves_odd_query_ranges_and_output_guards():
 
     local = replace(
         direct,
-        query=_prepared_mod._prepare_sparse_piper_query_from_quantized(
-            prepared.query.data[:, :, 64:].contiguous(),
-            prepared.query.scale[:, :, 2:].contiguous(),
-            routes[:, 1:].contiguous(),
-            context,
+        query=contracts.PreparedQueryOperands(
+            data=prepared.query.data[:, :, 64:].contiguous(),
+            scale=prepared.query.scale[:, :, 2:].contiguous(),
+            routes=routes[:, 1:].contiguous(),
             global_block_offset=1,
         ),
     )
@@ -276,42 +287,49 @@ def _assert_manual_d128_routes_match_fp64(
     value_mean[0, 0, selected] = torch.randn(
         (route_count, 128), device="cuda", dtype=torch.bfloat16, generator=generator
     )
-    context = _prepared_mod._prepare_sparse_piper_context_from_quantized(
-        torch.randint(
-            -31, 32, (1, 1, sequence, 128), device="cuda", dtype=torch.int8, generator=generator
+    key = torch.randint(
+        -31, 32, (1, 1, sequence, 128), device="cuda", dtype=torch.int8, generator=generator
+    )
+    key_center = torch.randint(
+        -31,
+        32,
+        (1, 1, total_tiles, 2, 128),
+        device="cuda",
+        dtype=torch.int8,
+        generator=generator,
+    )
+    value = torch.randint(
+        -128, 128, (1, 1, 128, sequence), device="cuda", dtype=torch.int8, generator=generator
+    )
+    context = contracts.PreparedContextOperands(
+        key=key,
+        value=value,
+        value_format=ValueFormat.TRANSPOSED,
+        key_scale=torch.full((1, 1, total_tiles), 0.05, device="cuda"),
+        key_center=key_center,
+        key_center_scale=(
+            torch.tensor([0.04, 0.002], device="cuda").expand(1, 1, total_tiles, 2).contiguous()
         ),
-        torch.full((1, 1, total_tiles), 0.05, device="cuda"),
-        torch.randint(
-            -31,
-            32,
-            (1, 1, total_tiles, 2, 128),
-            device="cuda",
-            dtype=torch.int8,
-            generator=generator,
-        ),
-        torch.tensor([0.04, 0.002], device="cuda").expand(1, 1, total_tiles, 2).contiguous(),
-        torch.randint(
-            -128, 128, (1, 1, 128, sequence), device="cuda", dtype=torch.int8, generator=generator
-        ),
-        torch.exp2(
+        value_scale_multiplier=torch.exp2(
             torch.empty((1, 1, total_tiles, 1), device="cuda").uniform_(-8, 8, generator=generator)
         ),
-        value_mean,
-        torch.tensor([route_count], device="cuda", dtype=torch.int32),
-        torch.tensor([0, route_count], device="cuda", dtype=torch.int32),
-        value_format=ValueFormat.TRANSPOSED,
-        sparse_key_blocks=total_tiles,
+        value_mean=value_mean,
+        route_head_offsets=torch.tensor([0, route_count], device="cuda", dtype=torch.int32),
+        head_keep_blocks=torch.tensor([route_count], device="cuda", dtype=torch.int32),
         routes_per_query=route_count,
+        block_lengths=None,
+        sparse_key_blocks=total_tiles,
+        sparse_query_blocks=None,
         logical_sequence_length=sequence,
+        num_query_heads=1,
     )
     routes = torch.tensor(selected, device="cuda", dtype=torch.uint16).expand(1, 1, route_count)
-    query = _prepared_mod._prepare_sparse_piper_query_from_quantized(
-        torch.randint(
+    query = contracts.PreparedQueryOperands(
+        data=torch.randint(
             -31, 32, (1, 1, 64, 128), device="cuda", dtype=torch.int8, generator=generator
         ),
-        torch.full((1, 1, 2), 0.05, device="cuda"),
-        routes.contiguous(),
-        context,
+        scale=torch.full((1, 1, 2), 0.05, device="cuda"),
+        routes=routes.contiguous(),
     )
     manual_prepared = contracts.PreparedBoundOperands(
         dispatch.require_attention_backend(context.key).bind_context(context), query

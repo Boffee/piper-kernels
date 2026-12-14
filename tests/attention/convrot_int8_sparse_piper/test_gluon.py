@@ -17,9 +17,6 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
     padded_sequence_length,
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
-    _launch as shared_launch,
-)
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
     contracts,
     dispatch,
     ops,
@@ -161,11 +158,7 @@ def _launch(
             out=out,
             bias=bias,
         )
-        if launcher is shared_launch:
-            assert plan is not None
-            shared_launch.launch_triton_query(op_operands, plan)
-        else:
-            launcher.project_query(op_operands, plan=plan)
+        launcher.project_query(op_operands, plan=plan)
     elif operation == "key":
         op_operands = contracts.SparseKeyOperands(
             input_qdata=input_qdata,
@@ -183,11 +176,7 @@ def _launch(
             start_row_block=start_row_block,
             num_row_blocks=num_row_blocks,
         )
-        if launcher is shared_launch:
-            assert plan is not None
-            shared_launch.launch_triton_key(op_operands, plan)
-        else:
-            launcher.project_key(op_operands, plan=plan)
+        launcher.project_key(op_operands, plan=plan)
     else:
         op_operands = contracts.SparseValueOperands(
             input_qdata=input_qdata,
@@ -201,11 +190,7 @@ def _launch(
             start_row_block=start_row_block,
             num_row_blocks=num_row_blocks,
         )
-        if launcher is shared_launch:
-            assert plan is not None
-            shared_launch.launch_triton_value(op_operands, plan)
-        else:
-            launcher.project_value(op_operands, plan=plan)
+        launcher.project_value(op_operands, plan=plan)
 
 
 @pytest.mark.parametrize(
@@ -455,8 +440,9 @@ def test_gluon_projections_match_the_triton_launchers(operation, case):
         head_dim=128,
         rotary_dim=0 if operation == "value" else case.get("rotary_dim", 96),
     )
+    assert triton_plan.kernel == "triton"
     _launch(
-        shared_launch,
+        nv_backend.BACKEND,
         operation,
         operands,
         expected,
@@ -536,7 +522,7 @@ def test_unaligned_projections_use_the_triton_fallback(operation, operand_index,
     )
     assert plan.kernel == "triton"
     _launch(
-        shared_launch,
+        nv_backend.BACKEND,
         operation,
         operands,
         expected,

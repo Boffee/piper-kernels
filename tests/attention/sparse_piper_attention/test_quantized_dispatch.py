@@ -11,18 +11,12 @@ from piper_kernels.attention._kernels.sparse_piper.layout import (
     TILE_ROWS,
     ValueFormat,
 )
-from piper_kernels.attention._sparse_piper import (
-    _budget,
-    _prepared,
-    _routing,
-    contracts,
-    dispatch,
-    validation,
-)
+from piper_kernels.attention._sparse_piper import contracts, dispatch, validation
 from piper_kernels.attention._sparse_piper.reference import (
     apply_coarse_attention_residual,
     coarse_attention,
     mean_pool_block_values,
+    prepare_reference_sparse_attention,
 )
 
 
@@ -97,21 +91,13 @@ def _run_quantized_sparse_piper_attention(  # noqa: PLR0913, PLR0917
 
 
 def _minmax_pool_block_summaries(query, key, block_lengths=None):
-    return _routing.sequence_block_summaries(query, key, contracts.MINMAX_ROUTING, block_lengths)
+    summarize = dispatch.select_sequence_summaries(query, key, block_lengths)
+    assert summarize is not None
+    return summarize(query, key, contracts.MINMAX_ROUTING, block_lengths)
 
 
 def _minmax_pool_scores(query_summary, key_max, key_min):
-    return _routing.routing_scores(query_summary, key_max, key_min, contracts.MINMAX_ROUTING)
-
-
-def packed_minmax_pool_routes_from_sequences(query, key, layout, block_lengths=None):
-    return _routing.packed_routes_from_sequences(
-        query,
-        key,
-        layout,
-        contracts.MINMAX_ROUTING,
-        block_lengths,
-    )
+    return torch.maximum(query_summary @ key_max.mT, query_summary @ key_min.mT)
 
 
 def _assert_fp32_coarse_composition(actual, fine_output, coarse_output, coarse_gate):
@@ -154,20 +140,13 @@ def test_coarse_epilogue_rounds_only_after_combining_fine_and_residual(sequence_
     value[..., :64] = 1.0
     value[:, :, 1::2, :64] += 1.0 / 128
     blocks = sequence_length // 64
-    layout = _budget._resolve_route_layout(
-        _budget._normalize_head_keep_ratios((1.0,)), blocks, query.device
-    )
-    routes = _routing.packed_routes_from_sequences(
-        query, key[:, :, : blocks * 64], layout, contracts.MINMAX_ROUTING
-    )
-    backend = dispatch.require_attention_backend(query)
-    prepared = backend.prepare(
-        query, 128**-0.5, sparse_key_blocks=blocks, combined_key=key, combined_value=value
-    ).with_routes(
-        routes.indices,
-        routes.head_keep_blocks,
-        routes.route_head_offsets,
-        bind=backend.bind_context,
+    prepared, _routes = prepare_reference_sparse_attention(
+        query,
+        key,
+        value,
+        head_keep_ratios=(1.0,),
+        sparse_key_blocks=blocks,
+        scale=128**-0.5,
     )
     coarse = torch.full(
         (1, 1, (sequence_length + 63) // 64, 128),
@@ -198,46 +177,39 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
     key = torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
     value = torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
     ratios = (0.5, 1.0)
-    ratio_units = _budget._normalize_head_keep_ratios(ratios)
+    attention = SparsePiperAttention(ratios)
     sparse_key_blocks = sequence_length // 64
     query_head_major = query.transpose(1, 2)
     key_head_major = key.transpose(1, 2)
     value_head_major = value.transpose(1, 2)
     sparse_key = key_head_major[:, :, : sparse_key_blocks * 64]
-    layout = _budget._resolve_route_layout(ratio_units, sparse_key_blocks, query.device)
-    routes = packed_minmax_pool_routes_from_sequences(query_head_major, sparse_key, layout)
     query_summary, key_max, key_min = _minmax_pool_block_summaries(
         query_head_major,
         sparse_key,
     )
     backend = dispatch.require_attention_backend(query_head_major)
-    prepared = backend.prepare(
+    ops = backend.prepare(
         query_head_major,
         128**-0.5,
         sparse_key_blocks=sparse_key_blocks,
         combined_key=key_head_major,
         combined_value=value_head_major,
-    ).with_routes(
-        routes.indices,
-        routes.head_keep_blocks,
-        routes.route_head_offsets,
-        bind=backend.bind_context,
     )
 
     quantized_arguments = (
-        prepared.query.data,
-        prepared.query.scale,
+        ops.query,
+        ops.query_scale,
         query_summary,
-        prepared.context.key,
-        prepared.context.key_scale,
-        prepared.context.key_center,
-        prepared.context.key_center_scale,
+        ops.key,
+        ops.key_scale,
+        ops.key_center,
+        ops.key_center_scale,
         key_max,
         key_min,
-        prepared.context.value,
-        prepared.context.value_scale_multiplier,
-        prepared.context.value_mean,
-        _budget._SparsePiperRatioProfile(ratio_units),
+        ops.value,
+        ops.value_scale_multiplier,
+        ops.value_mean,
+        attention._ratio_profile,
         sparse_key_blocks,
         sequence_length,
         contracts.MINMAX_ROUTING,
@@ -258,7 +230,7 @@ def test_ragged_quantized_path_matches_materialized_dispatch(
         else {}
     )
     with torch.no_grad():
-        expected = SparsePiperAttention(ratios)(
+        expected = attention(
             query,
             key,
             value,
@@ -283,14 +255,13 @@ def _local_query_range(
     scale_stop = storage_stop // QUERY_SCALE_ROWS
     return contracts.PreparedBoundOperands(
         launch=prepared.launch,
-        query=_prepared._prepare_sparse_piper_query_from_quantized(
-            prepared.query.data[:, :, storage_start:storage_stop].contiguous(),
-            prepared.query.scale[:, :, scale_start:scale_stop].contiguous(),
-            prepared.query.routes[
+        query=contracts.PreparedQueryOperands(
+            data=prepared.query.data[:, :, storage_start:storage_stop].contiguous(),
+            scale=prepared.query.scale[:, :, scale_start:scale_stop].contiguous(),
+            routes=prepared.query.routes[
                 :,
                 global_block_offset : global_block_offset + block_count,
             ].contiguous(),
-            prepared.context,
             global_block_offset=global_block_offset,
         ),
     )
@@ -321,26 +292,13 @@ def test_quantized_coarse_residual_matches_fp32_composition(
     value_head_major = value.transpose(1, 2)
     sparse_key_blocks = shape[1] // 64
     coarse_key_blocks = (shape[1] + 63) // 64
-    sparse_key = key_head_major[:, :, : sparse_key_blocks * 64]
-    ratio_units = _budget._normalize_head_keep_ratios((0.5, 1.0))
-    layout = _budget._resolve_route_layout(ratio_units, sparse_key_blocks, query.device)
-    placeholder_routes = packed_minmax_pool_routes_from_sequences(
-        query_head_major,
-        sparse_key,
-        layout,
-    )
     backend = dispatch.require_attention_backend(query_head_major)
-    prepared = backend.prepare(
+    ops = backend.prepare(
         query_head_major,
         128**-0.5,
         sparse_key_blocks=sparse_key_blocks,
         combined_key=key_head_major,
         combined_value=value_head_major,
-    ).with_routes(
-        placeholder_routes.indices,
-        placeholder_routes.head_keep_blocks,
-        placeholder_routes.route_head_offsets,
-        bind=backend.bind_context,
     )
     if routing_mode == contracts.MEAN_ROUTING:
         query_summary = _sequence_block_means(query_head_major)
@@ -354,19 +312,19 @@ def test_quantized_coarse_residual_matches_fp32_composition(
         )
         scores = _minmax_pool_scores(query_summary, key_summary, key_aux)
     fine_arguments = (
-        prepared.query.data,
-        prepared.query.scale,
+        ops.query,
+        ops.query_scale,
         query_summary,
-        prepared.context.key,
-        prepared.context.key_scale,
-        prepared.context.key_center,
-        prepared.context.key_center_scale,
+        ops.key,
+        ops.key_scale,
+        ops.key_center,
+        ops.key_center_scale,
         key_summary,
         key_aux,
-        prepared.context.value,
-        prepared.context.value_scale_multiplier,
-        prepared.context.value_mean,
-        _budget._SparsePiperRatioProfile(ratio_units),
+        ops.value,
+        ops.value_scale_multiplier,
+        ops.value_mean,
+        SparsePiperAttention((0.5, 1.0))._ratio_profile,
         sparse_key_blocks,
         shape[1],
         routing_mode,
@@ -382,7 +340,7 @@ def test_quantized_coarse_residual_matches_fp32_composition(
         fine_output = _run_quantized_sparse_piper_attention(*fine_arguments)
         expected_coarse = coarse_attention(
             scores * coarse_scale,
-            prepared.context.value_mean[:, :, :coarse_key_blocks].float(),
+            ops.value_mean[:, :, :coarse_key_blocks].float(),
         )
         actual = _run_quantized_sparse_piper_attention(*fine_arguments, **coarse_kwargs)
         zero_gate_output = _run_quantized_sparse_piper_attention(
@@ -421,31 +379,44 @@ def test_query_block_ranges_match_full_launch_and_preserve_guards(
     key_head_major = key.transpose(1, 2)
     value_head_major = value.transpose(1, 2)
     sparse_key_blocks = sequence_length // 64
-    layout = _budget._resolve_route_layout(
-        _budget._normalize_head_keep_ratios((0.5, 1.0)),
-        sparse_key_blocks,
-        query.device,
-    )
-    routes = packed_minmax_pool_routes_from_sequences(
-        query_head_major,
-        key_head_major[:, :, : sparse_key_blocks * 64],
-        layout,
-    )
     query_block_count = (sequence_length + 63) // 64
     sparse_query_blocks = query_block_count - 1 if mixed_query_scope else None
     backend = dispatch.require_attention_backend(query_head_major)
-    prepared = backend.prepare(
+    ops = backend.prepare(
         query_head_major,
         128**-0.5,
         sparse_key_blocks=sparse_key_blocks,
         combined_key=key_head_major,
         combined_value=value_head_major,
         sparse_query_blocks=sparse_query_blocks,
-    ).with_routes(
-        routes.indices,
-        routes.head_keep_blocks,
-        routes.route_head_offsets,
-        bind=backend.bind_context,
+        emit_summaries=True,
+    )
+    assert ops.query_summary is not None
+    assert ops.key_summary is not None
+    assert ops.key_aux is not None
+    quantized_context = dispatch.prepare_quantized_sparse_piper_context(
+        ops.key,
+        ops.key_scale,
+        ops.key_center,
+        ops.key_center_scale,
+        ops.key_summary,
+        ops.key_aux,
+        ops.value,
+        ops.value_scale_multiplier,
+        ops.value_mean,
+        SparsePiperAttention((0.5, 1.0))._ratio_profile,
+        sparse_key_blocks,
+        sequence_length,
+        contracts.MINMAX_ROUTING,
+        sparse_query_blocks=sparse_query_blocks,
+        backend=backend,
+    )
+    prepared, _ = dispatch.prepare_quantized_sparse_piper_query(
+        quantized_context,
+        ops.query,
+        ops.query_scale,
+        ops.query_summary,
+        global_block_offset=0,
     )
 
     coarse_output = torch.randn(
@@ -538,13 +509,6 @@ def _block_length_case(routing_mode: int, head_dim: int):
     key_head_major = key.transpose(1, 2)
     value_head_major = value.transpose(1, 2)
     sparse_key_blocks = 2
-    ratio_units = _budget._normalize_head_keep_ratios((1.0, 1.0))
-    layout = _budget._resolve_route_layout(ratio_units, sparse_key_blocks, query.device)
-    routes = packed_minmax_pool_routes_from_sequences(
-        query_head_major,
-        key_head_major[:, :, : sparse_key_blocks * 64],
-        layout,
-    )
     if routing_mode == contracts.MEAN_ROUTING:
         query_summary = _sequence_block_means(query_head_major)
         key_summary = _sequence_block_means(key_head_major)
@@ -555,38 +519,33 @@ def _block_length_case(routing_mode: int, head_dim: int):
             key_head_major,
         )
     backend = dispatch.require_attention_backend(query_head_major)
-    prepared = backend.prepare(
+    ops = backend.prepare(
         query_head_major,
         head_dim**-0.5,
         sparse_key_blocks=sparse_key_blocks,
         combined_key=key_head_major,
         combined_value=value_head_major,
-    ).with_routes(
-        routes.indices,
-        routes.head_keep_blocks,
-        routes.route_head_offsets,
-        bind=backend.bind_context,
     )
     arguments = (
-        prepared.query.data,
-        prepared.query.scale,
+        ops.query,
+        ops.query_scale,
         query_summary,
-        prepared.context.key,
-        prepared.context.key_scale,
-        prepared.context.key_center,
-        prepared.context.key_center_scale,
+        ops.key,
+        ops.key_scale,
+        ops.key_center,
+        ops.key_center_scale,
         key_summary,
         key_aux,
-        prepared.context.value,
-        prepared.context.value_scale_multiplier,
-        prepared.context.value_mean,
-        _budget._SparsePiperRatioProfile(ratio_units),
+        ops.value,
+        ops.value_scale_multiplier,
+        ops.value_mean,
+        SparsePiperAttention((1.0, 1.0))._ratio_profile,
         sparse_key_blocks,
         storage_sequence_length,
         routing_mode,
     )
     block_lengths = torch.tensor([64, 17, 51], dtype=torch.int32, device=query.device)
-    return shape, query, value, prepared, arguments, block_lengths
+    return shape, query, value, ops, arguments, block_lengths
 
 
 @pytest.mark.gpu
@@ -597,7 +556,7 @@ def _block_length_case(routing_mode: int, head_dim: int):
 @pytest.mark.parametrize("routing_mode", [contracts.MINMAX_ROUTING, contracts.MEAN_ROUTING])
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_block_lengths_mask_internal_key_padding(routing_mode: int, head_dim: int) -> None:
-    shape, query, _value, prepared, arguments, block_lengths = _block_length_case(
+    shape, query, _value, ops, arguments, block_lengths = _block_length_case(
         routing_mode,
         head_dim,
     )
@@ -611,12 +570,12 @@ def test_block_lengths_mask_internal_key_padding(routing_mode: int, head_dim: in
     valid_rows = torch.arange(
         storage_sequence_length, device=query.device
     ) % 64 < block_lengths.repeat_interleave(64)
-    corrupted_key = prepared.context.key.clone()
-    corrupted_value = prepared.context.value.clone()
+    corrupted_key = ops.key.clone()
+    corrupted_value = ops.value.clone()
     corrupted_key[:, :, ~valid_rows] = 127
     batch, heads, rows, head_dim = corrupted_key.shape
     padding = (~valid_rows).expand(batch, heads, head_dim, rows)
-    corrupted_value[reference_value_storage(padding, prepared.context.value_format)] = -127
+    corrupted_value[reference_value_storage(padding, ops.value_format)] = -127
     corrupted_arguments = list(arguments)
     corrupted_arguments[3] = corrupted_key
     corrupted_arguments[9] = corrupted_value
@@ -669,7 +628,7 @@ def test_quantized_coarse_residual_supports_internal_block_padding(
     routing_mode: int,
     head_dim: int,
 ) -> None:
-    _shape, _query, value, prepared, arguments, block_lengths = _block_length_case(
+    _shape, _query, value, ops, arguments, block_lengths = _block_length_case(
         routing_mode,
         head_dim,
     )
@@ -706,7 +665,7 @@ def test_quantized_coarse_residual_supports_internal_block_padding(
         fine_output = _run_quantized_sparse_piper_attention(*coarse_arguments)
         expected_coarse = coarse_attention(
             scores * coarse_scale,
-            prepared.context.value_mean[:, :, :coarse_key_blocks].float(),
+            ops.value_mean[:, :, :coarse_key_blocks].float(),
         )
         actual = _run_quantized_sparse_piper_attention(
             *coarse_arguments,
@@ -732,49 +691,38 @@ def test_mean_pool_summaries_feed_the_common_quantized_attention() -> None:
     key_head_major = key.transpose(1, 2)
     value_head_major = value.transpose(1, 2)
     sparse_key_blocks = 2
-    ratio_units = _budget._normalize_head_keep_ratios((0.5, 1.0))
-    layout = _budget._resolve_route_layout(ratio_units, sparse_key_blocks, query.device)
-    placeholder_routes = packed_minmax_pool_routes_from_sequences(
-        query_head_major,
-        key_head_major[:, :, : sparse_key_blocks * 64],
-        layout,
-    )
+    attention = SparsePiperAttention((0.5, 1.0), routing="mean")
     backend = dispatch.require_attention_backend(query_head_major)
-    prepared = backend.prepare(
+    ops = backend.prepare(
         query_head_major,
         128**-0.5,
         sparse_key_blocks=sparse_key_blocks,
         combined_key=key_head_major,
         combined_value=value_head_major,
-    ).with_routes(
-        placeholder_routes.indices,
-        placeholder_routes.head_keep_blocks,
-        placeholder_routes.route_head_offsets,
-        bind=backend.bind_context,
     )
     query_mean = _sequence_block_means(query_head_major)
     key_mean = _sequence_block_means(key_head_major)
     arguments = (
-        prepared.query.data,
-        prepared.query.scale,
+        ops.query,
+        ops.query_scale,
         query_mean,
-        prepared.context.key,
-        prepared.context.key_scale,
-        prepared.context.key_center,
-        prepared.context.key_center_scale,
+        ops.key,
+        ops.key_scale,
+        ops.key_center,
+        ops.key_center_scale,
         key_mean,
         key_mean[:, :, :0],
-        prepared.context.value,
-        prepared.context.value_scale_multiplier,
-        prepared.context.value_mean,
-        _budget._SparsePiperRatioProfile(ratio_units),
+        ops.value,
+        ops.value_scale_multiplier,
+        ops.value_mean,
+        attention._ratio_profile,
         sparse_key_blocks,
         shape[1],
         contracts.MEAN_ROUTING,
     )
 
     with torch.no_grad():
-        expected = SparsePiperAttention((0.5, 1.0), routing="mean")(
+        expected = attention(
             query,
             key,
             value,
@@ -917,7 +865,7 @@ def test_tile_centered_kv_token_sharding_invariance() -> None:
         shard0,
     )
 
-    profile = _budget._SparsePiperRatioProfile((1,) * heads)
+    profile = SparsePiperAttention((1e-6,) * heads)._ratio_profile
     full_output = _run_quantized_sparse_piper_attention(
         full.query,
         full.query_scale,

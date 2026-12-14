@@ -12,10 +12,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton._nvidia import tma as gluon_tma
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._projected.convrot.int8_piper import (
-    _launch,
-    validation,
-)
+from piper_kernels.attention._projected.convrot.int8_piper import validation
 from piper_kernels.attention._projected.convrot.int8_piper._nvidia import backend as nv_backend
 from piper_kernels.attention._projected.convrot.int8_piper._nvidia import launch as nv_launch
 from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
@@ -112,7 +109,6 @@ def _run_nv(
     window=(64, 129),
     causal=False,
     plan=None,
-    triton_only=False,
 ):
     input_qdata, input_scale, weight_qdata, weight_scale, norm_weight, cos, sin = operands
     if operation == "query":
@@ -131,11 +127,7 @@ def _run_nv(
             chunk_start=window[0],
             chunk_rows=window[1],
         )
-        if triton_only:
-            assert plan is not None
-            _launch.launch_triton_query(q_ops, plan)
-        else:
-            nv_backend.BACKEND.project_query(q_ops, plan=plan)
+        nv_backend.BACKEND.project_query(q_ops, plan=plan)
     elif operation == "key":
         k_ops = DenseKeyOperands(
             input_qdata=input_qdata,
@@ -149,11 +141,7 @@ def _run_nv(
             out=out,
             bias=bias,
         )
-        if triton_only:
-            assert plan is not None
-            _launch.launch_triton_key(k_ops, plan)
-        else:
-            nv_backend.BACKEND.project_key(k_ops, plan=plan)
+        nv_backend.BACKEND.project_key(k_ops, plan=plan)
     else:
         v_ops = DenseValueOperands(
             input_qdata=input_qdata,
@@ -164,11 +152,7 @@ def _run_nv(
             out=out,
             bias=bias,
         )
-        if triton_only:
-            assert plan is not None
-            _launch.launch_triton_value(v_ops, plan)
-        else:
-            nv_backend.BACKEND.project_value(v_ops, plan=plan)
+        nv_backend.BACKEND.project_value(v_ops, plan=plan)
 
 
 @pytest.mark.parametrize(
@@ -434,7 +418,7 @@ def test_gluon_projections_match_the_triton_launchers(operation, granularity, ca
         block_k=128,
     )
 
-    _run_nv(operation, operands, expected, plan=triton_plan, triton_only=True, **options)
+    _run_nv(operation, operands, expected, plan=triton_plan, **options)
     _run_nv(operation, operands, actual, **options)
 
     _assert_matches(operation, actual, expected)

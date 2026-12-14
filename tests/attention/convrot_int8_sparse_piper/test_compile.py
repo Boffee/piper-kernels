@@ -3,7 +3,6 @@
 import sys
 
 import pytest
-import torch
 import triton
 from _compile_resources import (
     REQUIRES_LINUX_HIP,
@@ -18,9 +17,10 @@ from triton.compiler import ASTSource
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import contracts
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import contracts, kernels
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
     backend as amd_backend,
 )
@@ -34,10 +34,11 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
     tuning as amd_tuning,
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
+    backend as nv_backend,
+)
+from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
     kernels as nv_kernels,
 )
-
-from .test_backend import _capture_projection
 
 # Register allocation depends on the specialized input width, and small widths can
 # hide spills that production widths show, so kernels compile at H3's 5376 features.
@@ -130,40 +131,62 @@ _TMA_DESCRIPTOR_SIGNATURE = (
 )
 
 
-def _compile_projection_call(function, call, target, *, operation, affine=True):
-    arguments = dict(zip(function.arg_names, call.args, strict=False))
-    arguments.update(
-        {name: item for name, item in call.kwargs.items() if name in function.arg_names}
-    )
-    arguments.setdefault("round_rsqrt_to_nearest", False)
-    arguments.setdefault("group_m", 0)
-    if not affine and operation != "value":
-        arguments["norm_weight_ptr"] = None
-    constants, signature = {}, {}
-    types = {
-        torch.int8: "*i8",
-        torch.int32: "*i32",
-        torch.float32: "*fp32",
-        torch.bfloat16: "*bf16",
+_TRITON_POINTER_TYPES = {
+    **_GLUON_POINTER_TYPES,
+    "block_lengths_ptr": "*fp32",
+    "bias_ptr": "*fp32",
+}
+
+
+def _compile_triton_projection(
+    inputs: contracts.SparseProjectionInputs,
+    plan: contracts.SparseProjectionPlan,
+    target,
+    *,
+    aligned_projection: bool,
+    mask_ragged_tail: bool = False,
+    affine: bool = True,
+    with_bias: bool = False,
+):
+    function = getattr(kernels, f"int8_sparse_piper_project_{inputs.operation}_kernel")
+    constants = {
+        "input_features": inputs.input_features,
+        "heads": inputs.heads,
+        "heads_per_program": plan.heads_per_program,
+        "head_dim": inputs.head_dim,
+        "rotary_dim": inputs.rotary_dim,
+        "norm_epsilon": 1e-6,
+        "softmax_scale": inputs.head_dim**-0.5,
+        "mean_pool_summary": False,
+        "mask_block_lengths": False,
+        "mask_ragged_tail": mask_ragged_tail,
+        "aligned_projection": aligned_projection,
+        "value_format": int(inputs.value_format),
+        "block_m": plan.block_m,
+        "block_n": inputs.head_dim * plan.heads_per_program,
+        "block_k": plan.block_k,
+        "round_rsqrt_to_nearest": plan.round_rsqrt_to_nearest,
+        "group_m": plan.group_m,
     }
+    resolved_constants, signature = {}, {}
     for parameter in function.params:
-        argument = arguments[parameter.name]
+        name = parameter.name
         if parameter.is_constexpr:
-            constants[parameter.name] = argument
-        elif argument is None:
-            constants[parameter.name] = None
-            signature[parameter.name] = "constexpr"
+            resolved_constants[name] = constants[name]
+        elif (name == "bias_ptr" and not with_bias) or (name == "norm_weight_ptr" and not affine):
+            resolved_constants[name] = None
+            signature[name] = "constexpr"
+        elif name.endswith("_ptr"):
+            signature[name] = _TRITON_POINTER_TYPES.get(name, "*fp32")
         else:
-            signature[parameter.name] = (
-                types[argument.dtype] if isinstance(argument, torch.Tensor) else "i32"
-            )
+            signature[name] = "i32"
     return triton.compile(
-        ASTSource(function, signature, constexprs=constants),
+        ASTSource(function, signature, constexprs=resolved_constants),
         target=target,
         options={
-            name: call.kwargs[name]
-            for name in ("num_warps", "num_stages", "llvm_fn_attrs")
-            if name in call.kwargs
+            "num_warps": plan.num_warps,
+            "num_stages": plan.num_stages,
+            **lds_only_fence_options(plan.lds_only_fences),
         },
     )
 
@@ -173,25 +196,50 @@ def _compile_projection_call(function, call, target, *, operation, affine=True):
     _PRODUCTION_COMPILE_CASES,
 )
 def test_production_launches_compile_with_expected_storage_precision(
-    monkeypatch, operation, target, head_dim, affine, with_bias
+    operation, target, head_dim, affine, with_bias
 ):
     if sys.platform != "linux":
         pytest.skip("offline compiler coverage on Linux")
-    function, kernel = _capture_projection(
-        monkeypatch,
-        operation,
-        None,
-        head_dim,
-        with_bias=with_bias,
-        target_spec=(
-            (target.backend, (target.arch // 10, target.arch % 10))
-            if target.backend == "cuda"
-            else (target.backend, str(target.arch))
-        ),
+    input_features, heads = 272, 3
+    is_hip = target.backend == "hip"
+    value_format = ValueFormat.AMD_WMMA if is_hip else ValueFormat.TRANSPOSED
+    accel_target = (
+        AcceleratorTarget("hip", str(target.arch))
+        if is_hip
+        else AcceleratorTarget("cuda", f"sm{target.arch}")
     )
-    for call in kernel.__getitem__.return_value.call_args_list:
-        compiled = _compile_projection_call(
-            function, call, target, operation=operation, affine=affine
+    backend = amd_backend.BACKEND if is_hip else nv_backend.BACKEND
+    inputs = contracts.SparseProjectionInputs(
+        operation=operation,
+        head_dim=head_dim,
+        input_features=input_features,
+        heads=heads,
+        rotary_dim=0 if operation == "value" else head_dim * 3 // 4,
+        operands_aligned=False,
+        value_format=value_format,
+    )
+    plan = backend.plan_projection(accel_target, inputs)
+    assert plan.kernel == "triton"
+    rows = 129 if operation == "query" else 193
+    launches = plan.to_execution_plan().iter_row_block_launches(2, rows, input_features, heads)
+    assert len(launches) == 2
+    variants = (
+        dict.fromkeys(
+            (aligned_projection, not aligned_rows)
+            for _, _, aligned_rows, aligned_projection in launches
+        )
+        if operation != "value"
+        else dict.fromkeys((aligned_projection, False) for _, _, _, aligned_projection in launches)
+    )
+    for aligned_projection, mask_ragged_tail in variants:
+        compiled = _compile_triton_projection(
+            inputs,
+            plan,
+            target,
+            aligned_projection=aligned_projection,
+            mask_ragged_tail=mask_ragged_tail,
+            affine=affine,
+            with_bias=with_bias,
         )
         if target.backend == "cuda":
             assert compiled.asm["cubin"]
@@ -211,35 +259,27 @@ def test_production_launches_compile_with_expected_storage_precision(
 
 @REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_amd_aligned_value_projection_compiles_without_vgpr_spills(monkeypatch, head_dim):
+def test_amd_aligned_value_projection_compiles_without_vgpr_spills(head_dim):
     rdna4 = AcceleratorTarget("hip", "gfx1201")
-    plan = amd_backend.BACKEND.plan_projection(
-        rdna4,
-        contracts.SparseProjectionInputs(
-            operation="value",
-            head_dim=head_dim,
-            input_features=256,
-            heads=4,
-            operands_aligned=False,
-            value_format=ValueFormat.AMD_WMMA,
-        ),
-    )
-    function, kernel = _capture_projection(
-        monkeypatch,
-        "value",
-        amd_backend.BACKEND,
-        head_dim,
-        target_spec=("hip", "gfx1201"),
-        sequence=256,
-        heads=4,
+    inputs = contracts.SparseProjectionInputs(
+        operation="value",
+        head_dim=head_dim,
         input_features=256,
-        execution_plan=plan,
+        heads=4,
+        operands_aligned=False,
+        value_format=ValueFormat.AMD_WMMA,
     )
-    target = hip_target("gfx1201")
-    calls = kernel.__getitem__.return_value.call_args_list
-    assert len(calls) == 1
-    assert calls[0].kwargs["aligned_projection"] is True
-    compiled = _compile_projection_call(function, calls[0], target, operation="value")
+    plan = amd_backend.BACKEND.plan_projection(rdna4, inputs)
+    assert plan.kernel == "triton"
+    launches = plan.to_execution_plan().iter_row_block_launches(2, 256, 256, 4)
+    assert len(launches) == 1
+    assert launches[0][3] is True
+    compiled = _compile_triton_projection(
+        inputs,
+        plan,
+        hip_target("gfx1201"),
+        aligned_projection=True,
+    )
     assert_amdgcn_clean(compiled)
 
 

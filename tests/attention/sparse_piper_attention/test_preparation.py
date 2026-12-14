@@ -8,10 +8,8 @@ from _triton_inspection import capture_triton_launch_metadata, capture_triton_la
 from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels._grid import select_block_grid
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import dispatch as qk_quantization
-from piper_kernels.attention._sparse_piper import (
-    _launch,
-    contracts,
-)
+from piper_kernels.attention._sparse_piper import contracts, dispatch
+from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
 from piper_kernels.attention._sparse_piper.reference import mean_pool_block_values
 
 
@@ -32,9 +30,9 @@ def test_select_block_grid_respects_strides_and_cuda_grid_y_limit():
 @pytest.fixture
 def preparation():
     pytest.importorskip("triton")
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    return _launch
+    if not sparse_piper_native_available():
+        pytest.skip("requires native sparse attention")
+    return nv_backend.BACKEND
 
 
 @pytest.mark.gpu
@@ -91,9 +89,12 @@ def test_fused_preparation_matches_separate_passes(
             block_lengths=lengths,
         )
     )
-    expected_summaries = _launch.sequence_block_summaries(
+    key_prefix = masked_key[:, :, : sparse_key_blocks * 64]
+    summarize = dispatch.select_sequence_summaries(masked_query, key_prefix, lengths)
+    assert summarize is not None
+    expected_summaries = summarize(
         masked_query,
-        masked_key[:, :, : sparse_key_blocks * 64],
+        key_prefix,
         contracts.MINMAX_ROUTING,
         lengths,
     )
@@ -103,10 +104,8 @@ def test_fused_preparation_matches_separate_passes(
         "combined_value": value,
         "block_lengths": lengths,
     }
-    fused = preparation.prepare_sparse_piper_operands(
-        query, head_dim**-0.5, emit_summaries=True, **options
-    )
-    separate = preparation.prepare_sparse_piper_operands(query, head_dim**-0.5, **options)
+    fused = preparation.prepare(query, head_dim**-0.5, emit_summaries=True, **options)
+    separate = preparation.prepare(query, head_dim**-0.5, **options)
     for name, expected in (
         ("query", expected_query),
         ("key", expected_key),
@@ -204,7 +203,7 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
                     batch, rows, heads // 2, head_dim, device="cuda", dtype=torch.bfloat16
                 ).transpose(1, 2)
             value = torch.zeros_like(key)
-            prepared_ops = preparation.prepare_sparse_piper_operands(
+            prepared_ops = preparation.prepare(
                 query,
                 head_dim**-0.5,
                 sparse_key_blocks=sparse_key_blocks,
@@ -216,7 +215,9 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
                 query, head_dim**-0.5, grouped=True, storage_query_length=rows
             )
             qk_quantization.prepare_tile_centered_key(key, storage_key_length=rows)
-            _launch.sequence_block_summaries(query, key, contracts.MINMAX_ROUTING)
+            summarize = dispatch.select_sequence_summaries(query, key)
+            assert summarize is not None
+            summarize(query, key, contracts.MINMAX_ROUTING, None)
             assert torch.count_nonzero(prepared_ops.query) == 0
             assert torch.count_nonzero(prepared_ops.key) == 0
             assert torch.count_nonzero(prepared_ops.key_center) == 0
