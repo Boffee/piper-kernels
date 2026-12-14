@@ -14,7 +14,6 @@ _DTYPES = {
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
 }
-ATTENTION_DTYPE_NAMES = tuple(_DTYPES)
 ATTENTION_QKV_LAYOUT = "BHSD"
 
 

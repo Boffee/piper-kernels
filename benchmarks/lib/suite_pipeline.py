@@ -21,7 +21,7 @@ from piper_kernels.attention import SparsePiperAttention, piper_attention, proje
 
 from .cases import PipelineCase
 from .inputs import normal_tensor, sample_indices
-from .providers import Implementation, Operation
+from .providers import Implementation, Operation, supports_native_backend
 from .quality import QualityCheck, measure_quality, validate_output_metadata
 
 # Resolve native fusion backends only after device and shape support checks.
@@ -213,55 +213,19 @@ def _unsupported_reason(case: PipelineCase, device: torch.device) -> str | None:
         return "rotary dimension must be positive, even, and at most head dimension"
     if case.keep_ratio is not None and (case.sequence < 64 or case.sequence // 64 > 65536):
         return "sparse pipeline requires 1 through 65536 complete K64 prefix blocks"
-    from piper_kernels.ops._linear.convrot.int8._amd.tuning import (
-        resolve_arch_tuning as resolve_amd_linear,
-    )
-    from piper_kernels.ops._linear.convrot.int8._nvidia.tuning import (
-        resolve_arch_tuning as resolve_nv_linear,
-    )
 
     target = AcceleratorTarget.from_device(device)
-    has_linear = (resolve_nv_linear(target) or resolve_amd_linear(target)) is not None
+    has_linear = supports_native_backend("convrot_int8_linear", target)
     if case.keep_ratio is not None:
-        from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd.tuning import (
-            resolve_arch_tuning as resolve_amd_sparse_proj,
-        )
-        from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia.tuning import (
-            resolve_arch_tuning as resolve_nv_sparse_proj,
-        )
-        from piper_kernels.attention._sparse_piper._amd.tuning import (
-            resolve_arch_tuning as resolve_amd_sparse_attn,
-        )
-        from piper_kernels.attention._sparse_piper._nvidia.tuning import (
-            resolve_arch_tuning as resolve_nv_sparse_attn,
-        )
-
-        if (resolve_nv_sparse_proj(target) or resolve_amd_sparse_proj(target)) is None:
+        if not supports_native_backend("convrot_int8_sparse_piper", target):
             return "native projection backend is unavailable for this device/head dimension"
-        has_sparse_attn = (
-            resolve_nv_sparse_attn(target) or resolve_amd_sparse_attn(target)
-        ) is not None
-        if not (has_sparse_attn and has_linear):
+        if not (supports_native_backend("sparse_piper", target) and has_linear):
             return "native sparse attention/output backend is unavailable"
         return None
 
-    from piper_kernels.attention._piper._amd.tuning import (
-        resolve_arch_tuning as resolve_amd_dense_attn,
-    )
-    from piper_kernels.attention._piper._nvidia.tuning import (
-        resolve_arch_tuning as resolve_nv_dense_attn,
-    )
-    from piper_kernels.attention._projected.convrot.int8_piper._amd.tuning import (
-        resolve_arch_tuning as resolve_amd_dense_proj,
-    )
-    from piper_kernels.attention._projected.convrot.int8_piper._nvidia.tuning import (
-        resolve_arch_tuning as resolve_nv_dense_proj,
-    )
-
-    if (resolve_nv_dense_proj(target) or resolve_amd_dense_proj(target)) is None:
+    if not supports_native_backend("convrot_int8_piper", target):
         return "native projection backend is unavailable for this device/head dimension"
-    has_dense_attn = (resolve_nv_dense_attn(target) or resolve_amd_dense_attn(target)) is not None
-    if not (has_dense_attn and has_linear):
+    if not (supports_native_backend("piper", target) and has_linear):
         return "native dense attention/output backend is unavailable"
     return None
 

@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import torch
-from triton import knobs as triton_knobs
+from lib.microbench import (
+    MIB,
+    bench_cuda_pool_us,
+    capture_triton_launches,
+    cold_pool_size,
+    effective_bandwidth_gbs,
+    format_launch_summary,
+    last_level_cache_bytes,
+    require_cuda_device,
+    stabilize_gpu_clocks,
+)
 
 from piper_kernels.attention import (
     TrellisKVPagePool,
@@ -30,7 +39,80 @@ from piper_kernels.ops import (
 )
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
-_MIB = 1024 * 1024
+
+@dataclass(frozen=True, slots=True)
+class _BenchConfig:
+    device: torch.device
+    tokens: int
+    cudagraph: bool
+    cold: bool
+    cache_mult: float
+    iters: int
+    llc_bytes: int
+    moe_overlap: float = 0.0
+
+    @property
+    def target_pool_bytes(self) -> int:
+        return int(self.llc_bytes * self.cache_mult) if self.cold else 0
+
+    @property
+    def mode_label(self) -> str:
+        return f"{'cudagraph' if self.cudagraph else 'eager'}, {'cold' if self.cold else 'warm'}"
+
+    def pool_size(
+        self,
+        bytes_per_slot: int,
+        *,
+        min_cold: int = 1,
+        max_cold: int | None = None,
+        warm_pool: int = 16,
+    ) -> int:
+        if not self.cold:
+            return warm_pool
+        return cold_pool_size(
+            bytes_per_slot,
+            self.target_pool_bytes,
+            min_pool=min_cold,
+            max_pool=max_cold,
+        )
+
+    def print_banner(self, title: str, *, extra: str = "") -> None:
+        print(
+            f"\n=== {title} M={self.tokens} ({self.mode_label}{extra}, "
+            f"LLC={self.llc_bytes // MIB} MiB, target_pool={self.target_pool_bytes // MIB} MiB, "
+            f"{torch.cuda.get_device_name(self.device)}) ==="
+        )
+
+
+def _measure_pools(
+    cfg: _BenchConfig,
+    *pools: Sequence[Callable[[], object]],
+    warmup_passes: int = 4,
+    passes: int | None = None,
+) -> list[tuple[float, list[str]]]:
+    """Warm up, capture Triton kernel launches, stabilize clocks, and time each callable pool."""
+    run_passes = cfg.iters if passes is None else passes
+    with torch.inference_mode():
+        for pool in pools:
+            pool[0]()
+        torch.cuda.synchronize()
+        launches: list[list[str]] = []
+        for pool in pools:
+            with capture_triton_launches() as launched:
+                pool[0]()
+                torch.cuda.synchronize()
+            launches.append(launched)
+        stabilize_gpu_clocks(cfg.device)
+        latencies = [
+            bench_cuda_pool_us(
+                pool,
+                warmup_passes=warmup_passes,
+                passes=run_passes,
+                cudagraph=cfg.cudagraph,
+            )
+            for pool in pools
+        ]
+    return list(zip(latencies, launches, strict=True))
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,94 +209,6 @@ _ROUTER_CASES: tuple[_RouterCase, ...] = (
 )
 
 
-def _last_level_cache_bytes(device: torch.device) -> int:
-    """Estimate last-level cache bytes (including RDNA4 Infinity Cache) for cold-DRAM sizing."""
-    props = torch.cuda.get_device_properties(device)
-    reported_l2 = int(getattr(props, "L2_cache_size", 0))
-    if getattr(torch.version, "hip", None) is not None:
-        arch = str(getattr(props, "gcnArchName", "")).lower().partition(":")[0]
-        if arch == "gfx1201":
-            return max(reported_l2, 64 * _MIB)
-        if arch == "gfx1200":
-            return max(reported_l2, 32 * _MIB)
-        return max(reported_l2, 64 * _MIB)
-    major, minor = torch.cuda.get_device_capability(device)
-    if (major, minor) == (12, 0):
-        return max(reported_l2, 96 * _MIB)
-    return max(reported_l2, 64 * _MIB)
-
-
-@contextmanager
-def _capture_triton_launches() -> Iterator[list[str]]:
-    """Record Triton kernel names launched inside the block."""
-    launched: list[str] = []
-    runtime_knobs = cast(Any, triton_knobs.runtime)
-    prev_hook = runtime_knobs.launch_enter_hook
-
-    def _hook(meta: object) -> None:
-        get_fn = getattr(meta, "get", None)
-        if callable(get_fn):
-            data = get_fn()
-            if isinstance(data, dict) and "name" in data:
-                launched.append(str(data["name"]))
-
-    runtime_knobs.launch_enter_hook = _hook
-    try:
-        yield launched
-    finally:
-        runtime_knobs.launch_enter_hook = prev_hook
-
-
-def _stabilize_gpu_clocks(device: torch.device) -> None:
-    """Run a brief GEMM warmup so dynamic GPU clocks settle before timing small ops."""
-    probe = torch.randn(2048, 2048, device=device, dtype=torch.bfloat16)
-    for _ in range(25):
-        probe = probe @ probe
-    torch.cuda.synchronize()
-    del probe
-
-
-def _bench_pool_us(
-    fns: list[Callable[[], object]],
-    *,
-    warmup: int = 8,
-    iters: int = 40,
-    cudagraph: bool = False,
-) -> float:
-    """Measure mean per-call latency in microseconds across a rotating cold-weight pool."""
-    pool_len = len(fns)
-    for _ in range(warmup):
-        for fn in fns:
-            fn()
-    torch.cuda.synchronize()
-
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-
-    if cudagraph:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            for fn in fns:
-                fn()
-        torch.cuda.synchronize()
-        graph.replay()
-        torch.cuda.synchronize()
-        start.record()
-        for _ in range(iters):
-            graph.replay()
-        end.record()
-        torch.cuda.synchronize()
-        return start.elapsed_time(end) * 1e3 / (iters * pool_len)
-
-    start.record()
-    for _ in range(iters):
-        for fn in fns:
-            fn()
-    end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end) * 1e3 / (iters * pool_len)
-
-
 def _make_router_call(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -256,24 +250,12 @@ def _make_router_call(
     )
 
 
-def _bench_moe_router(
-    device: torch.device,
-    *,
-    tokens: int = 1,
-    cudagraph: bool,
-    cold: bool,
-    cache_mult: float,
-    iters: int,
-    with_prepare_for: bool = False,
-) -> None:
-    llc_bytes = _last_level_cache_bytes(device)
-    target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
-    mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
+def _bench_moe_router(cfg: _BenchConfig, *, with_prepare_for: bool = False) -> None:
+    device = cfg.device
+    tokens = cfg.tokens
+    cold = cfg.cold
     tag = "moe_router + prepare_for" if with_prepare_for else "moe_router"
-    print(
-        f"\n=== {tag} M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
-        f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
-    )
+    cfg.print_banner(tag)
     if with_prepare_for:
         print(
             f"{'Workload':44s} {'Pool':>4s} {'Unfused':>8s} {'Fused':>8s} {'Speedup':>8s}  "
@@ -294,7 +276,7 @@ def _bench_moe_router(
         )
         out_bytes = tokens * (case.top_k + case.num_shared) * 8
         total_bytes = w_bytes + x_bytes + extra_bytes + out_bytes
-        pool_size = max(1, (target_pool_bytes + w_bytes - 1) // w_bytes) if cold else 16
+        pool_size = cfg.pool_size(w_bytes, min_cold=1, warm_pool=16)
         alloc_count = pool_size if cold else 1
         scale = case.hidden_size**-0.5
 
@@ -344,44 +326,32 @@ def _bench_moe_router(
             for idx in range(pool_size)
         ]
 
-        with torch.inference_mode():
-            fns[0]()
-            torch.cuda.synchronize()
-            with _capture_triton_launches() as launched:
-                fns[0]()
-                torch.cuda.synchronize()
-            _stabilize_gpu_clocks(device)
-            us = _bench_pool_us(fns, warmup=4, iters=iters, cudagraph=cudagraph)
-
-            if with_prepare_for and prep_weight is not None:
-                unfused_fns = [
-                    _make_router_call(
-                        x,
-                        w_pool[idx if cold else 0],
-                        None if sw_pool is None else sw_pool[idx if cold else 0],
-                        bias,
-                        corr,
-                        case,
-                        unfused_prepare_for=prep_weight,
-                    )
-                    for idx in range(pool_size)
-                ]
-                unfused_fns[0]()
-                torch.cuda.synchronize()
-                us_unfused = _bench_pool_us(unfused_fns, warmup=4, iters=iters, cudagraph=cudagraph)
-                kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
-                print(
-                    f"{case.label:44s} {pool_size:4d} {us_unfused:8.2f} {us:8.2f} "
-                    f"{us_unfused / us:7.2f}x  {kernel_summary}"
+        if with_prepare_for and prep_weight is not None:
+            unfused_fns = [
+                _make_router_call(
+                    x,
+                    w_pool[idx if cold else 0],
+                    None if sw_pool is None else sw_pool[idx if cold else 0],
+                    bias,
+                    corr,
+                    case,
+                    unfused_prepare_for=prep_weight,
                 )
-                del unfused_fns
-            else:
-                bw_gbs = total_bytes / (us * 1e-6) / 1e9
-                kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
-                print(
-                    f"{case.label:44s} {pool_size:4d} {total_bytes / _MIB:8.2f}MB "
-                    f"{us:8.2f} {bw_gbs:8.1f}  {kernel_summary}"
-                )
+                for idx in range(pool_size)
+            ]
+            (us, launched), (us_unfused, _) = _measure_pools(cfg, fns, unfused_fns)
+            print(
+                f"{case.label:44s} {pool_size:4d} {us_unfused:8.2f} {us:8.2f} "
+                f"{us_unfused / us:7.2f}x  {format_launch_summary(launched)}"
+            )
+            del unfused_fns
+        else:
+            [(us, launched)] = _measure_pools(cfg, fns)
+            bw_gbs = effective_bandwidth_gbs(total_bytes, us)
+            print(
+                f"{case.label:44s} {pool_size:4d} {total_bytes / MIB:8.2f}MB "
+                f"{us:8.2f} {bw_gbs:8.1f}  {format_launch_summary(launched)}"
+            )
         del w_pool, sw_pool, fns, prep_weight
 
 
@@ -397,73 +367,33 @@ class _MoeTrellisCase:
     prepared: bool = True
 
 
+_QWEN4_ROUTED_BPBS: tuple[int, ...] = (80, 96, 112, 128, 144, 160, 176)
+
 _MOE_TRELLIS_CASES: tuple[_MoeTrellisCase, ...] = (
-    _MoeTrellisCase(
-        "var_qwen4 H2048 I512 k9 (8+1sh)",
-        2048,
-        512,
-        9,
-        (80, 96, 112, 128, 144, 160, 176),
-        192,
-    ),
+    _MoeTrellisCase("var_qwen4 H2048 I512 k9 (8+1sh)", 2048, 512, 9, _QWEN4_ROUTED_BPBS, 192),
     _MoeTrellisCase(
         "var_qwen4 H2048 I512 k9 full (prep+moe)",
         2048,
         512,
         9,
-        (80, 96, 112, 128, 144, 160, 176),
+        _QWEN4_ROUTED_BPBS,
         192,
         prepared=False,
     ),
-    _MoeTrellisCase(
-        "var_qwen4 H2048 I512 k8 routed",
-        2048,
-        512,
-        8,
-        (80, 96, 112, 128, 144, 160, 176),
-        192,
-    ),
-    _MoeTrellisCase(
-        "var_qwen4 H2048 I512 k6",
-        2048,
-        512,
-        6,
-        (80, 96, 112, 128, 144, 160, 176),
-        192,
-    ),
-    _MoeTrellisCase(
-        "var_qwen4 H2048 I256 k9 (TP=2)",
-        2048,
-        256,
-        9,
-        (80, 96, 112, 128, 144, 160, 176),
-        192,
-    ),
+    _MoeTrellisCase("var_qwen4 H2048 I512 k8 routed", 2048, 512, 8, _QWEN4_ROUTED_BPBS, 192),
+    _MoeTrellisCase("var_qwen4 H2048 I512 k6", 2048, 512, 6, _QWEN4_ROUTED_BPBS, 192),
+    _MoeTrellisCase("var_qwen4 H2048 I256 k9 (TP=2)", 2048, 256, 9, _QWEN4_ROUTED_BPBS, 192),
     _MoeTrellisCase(
         "var_qwen4 H2048 I256 k9 full (TP=2)",
         2048,
         256,
         9,
-        (80, 96, 112, 128, 144, 160, 176),
+        _QWEN4_ROUTED_BPBS,
         192,
         prepared=False,
     ),
-    _MoeTrellisCase(
-        "unif4 H2048 I512 k9 (128B)",
-        2048,
-        512,
-        9,
-        (128,),
-        128,
-    ),
-    _MoeTrellisCase(
-        "unif6 H2048 I512 k9 (192B)",
-        2048,
-        512,
-        9,
-        (192,),
-        192,
-    ),
+    _MoeTrellisCase("unif4 H2048 I512 k9 (128B)", 2048, 512, 9, (128,), 128),
+    _MoeTrellisCase("unif6 H2048 I512 k9 (192B)", 2048, 512, 9, (192,), 192),
 )
 
 
@@ -535,24 +465,13 @@ def _make_moe_id_set(
     return rows
 
 
-def _bench_moe_trellis(
-    device: torch.device,
-    *,
-    tokens: int = 1,
-    cudagraph: bool,
-    cold: bool,
-    cache_mult: float,
-    iters: int,
-    moe_overlap: float = 0.0,
-) -> None:
-    llc_bytes = _last_level_cache_bytes(device)
-    target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
-    mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
+def _bench_moe_trellis(cfg: _BenchConfig) -> None:
+    device = cfg.device
+    tokens = cfg.tokens
+    cold = cfg.cold
+    moe_overlap = cfg.moe_overlap
     ov_str = f", overlap={moe_overlap:.0%}" if (tokens > 1 and moe_overlap > 0.0) else ""
-    print(
-        f"\n=== moe_ffn Trellis M={tokens} ({mode}{ov_str}, LLC={llc_bytes // _MIB} MiB, "
-        f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
-    )
+    cfg.print_banner("moe_ffn Trellis", extra=ov_str)
     print(
         f"{'Workload':44s} {'Sets':>4s} {'Bytes/call':>10s} "
         f"{'us':>8s} {'GB/s':>8s}  {'Launched kernels'}"
@@ -570,11 +489,7 @@ def _bench_moe_trellis(
             * (avg_bpb / case.block_size)
         )
         min_sets = 16 if tokens == 1 else 6
-        n_sets = (
-            max(min_sets, (target_pool_bytes + est_call_bytes - 1) // max(1, est_call_bytes))
-            if cold
-            else 16
-        )
+        n_sets = cfg.pool_size(est_call_bytes, min_cold=min_sets, warm_pool=16)
         n_routed = max(unique_routed, n_sets * unique_routed)
         n_shared = n_sets if has_shared else 1
 
@@ -632,20 +547,11 @@ def _bench_moe_trellis(
         ]
         total_bytes = unique_routed * (up_r + dn_r) + ((up_s + dn_s) if has_shared else 0)
 
-        with torch.inference_mode():
-            fns[0]()
-            torch.cuda.synchronize()
-            with _capture_triton_launches() as launched:
-                fns[0]()
-                torch.cuda.synchronize()
-            _stabilize_gpu_clocks(device)
-            us = _bench_pool_us(fns, warmup=4, iters=iters, cudagraph=cudagraph)
-
-        bw_gbs = total_bytes / (us * 1e-6) / 1e9
-        kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
+        [(us, launched)] = _measure_pools(cfg, fns)
+        bw_gbs = effective_bandwidth_gbs(total_bytes, us)
         print(
-            f"{case.label:44s} {n_sets:4d} {total_bytes / _MIB:8.2f}MB "
-            f"{us:8.2f} {bw_gbs:8.1f}  {kernel_summary}"
+            f"{case.label:44s} {n_sets:4d} {total_bytes / MIB:8.2f}MB "
+            f"{us:8.2f} {bw_gbs:8.1f}  {format_launch_summary(launched)}"
         )
         del w_up, w_dn, fns, id_sets
 
@@ -707,22 +613,10 @@ _PREPARE_INPUT_CASES: tuple[_PrepareInputCase, ...] = (
 )
 
 
-def _bench_prepare_input(
-    device: torch.device,
-    *,
-    tokens: int = 1,
-    cudagraph: bool,
-    cold: bool,
-    cache_mult: float,
-    iters: int,
-) -> None:
-    llc_bytes = _last_level_cache_bytes(device)
-    target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
-    mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
-    print(
-        f"\n=== prepare_input decode M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
-        f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
-    )
+def _bench_prepare_input(cfg: _BenchConfig) -> None:
+    device = cfg.device
+    tokens = cfg.tokens
+    cfg.print_banner("prepare_input decode")
     print(
         f"{'Workload':44s} {'Pool':>4s} {'Bytes/call':>10s} "
         f"{'us':>8s} {'GB/s':>8s}  {'Launched kernels'}"
@@ -747,9 +641,7 @@ def _bench_prepare_input(
             + (rows * case.width * elem_bytes if case.has_norm_out else 0)
             + (rows * case.width * elem_bytes if case.gate_type is not None else 0)
         )
-        pool_len = (
-            32 if not cold else max(32, min(256, target_pool_bytes // max(bytes_per_call, 1)))
-        )
+        pool_len = cfg.pool_size(bytes_per_call, min_cold=32, max_cold=256, warm_pool=32)
         x_shape = (
             (rows, case.width // case.group_dim, case.group_dim)
             if case.group_dim is not None
@@ -787,20 +679,11 @@ def _bench_prepare_input(
                 kw["norm_out"] = nout
             fns.append(lambda x=x, w=w, kw=kw: prepare_input(x, w, **kw))
 
-        with torch.inference_mode():
-            fns[0]()
-            torch.cuda.synchronize()
-            with _capture_triton_launches() as launched:
-                fns[0]()
-                torch.cuda.synchronize()
-            _stabilize_gpu_clocks(device)
-            us = _bench_pool_us(fns, warmup=4, iters=iters, cudagraph=cudagraph)
-
-        bw_gbs = bytes_per_call / (us * 1e-6) / 1e9
-        kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
+        [(us, launched)] = _measure_pools(cfg, fns)
+        bw_gbs = effective_bandwidth_gbs(bytes_per_call, us)
         print(
             f"{label:44s} {pool_len:4d} {bytes_per_call / 1024:8.1f}KB "
-            f"{us:8.2f} {bw_gbs:8.1f}  {kernel_summary}"
+            f"{us:8.2f} {bw_gbs:8.1f}  {format_launch_summary(launched)}"
         )
 
 
@@ -887,22 +770,11 @@ def _make_cold_trellis_2d(
     return weight, total_bytes
 
 
-def _bench_linear_trellis(
-    device: torch.device,
-    *,
-    tokens: int = 1,
-    cudagraph: bool,
-    cold: bool,
-    cache_mult: float,
-    iters: int,
-) -> None:
-    llc_bytes = _last_level_cache_bytes(device)
-    target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
-    mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
-    print(
-        f"\n=== linear_trellis M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
-        f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
-    )
+def _bench_linear_trellis(cfg: _BenchConfig) -> None:
+    device = cfg.device
+    tokens = cfg.tokens
+    cold = cfg.cold
+    cfg.print_banner("linear_trellis")
     print(
         f"{'Workload':44s} {'Pool':>4s} {'Bytes/call':>10s} "
         f"{'us':>8s} {'GB/s':>8s}  {'Launched kernels'}"
@@ -922,7 +794,7 @@ def _bench_linear_trellis(
             )
             ws0.append(w)
             total_bytes += nb
-        pool_size = max(2, (target_pool_bytes + total_bytes - 1) // total_bytes) if cold else 16
+        pool_size = cfg.pool_size(total_bytes, min_cold=2, warm_pool=16)
         alloc_count = pool_size if cold else 1
         w_pool = [ws0] + [
             [
@@ -971,21 +843,12 @@ def _bench_linear_trellis(
                 for s in range(pool_size)
             ]
 
-        case_iters = min(iters, 10) if sum(case.out_features) > 65536 else iters
-        with torch.inference_mode():
-            fns[0]()
-            torch.cuda.synchronize()
-            with _capture_triton_launches() as launched:
-                fns[0]()
-                torch.cuda.synchronize()
-            _stabilize_gpu_clocks(device)
-            us = _bench_pool_us(fns, warmup=4, iters=case_iters, cudagraph=cudagraph)
-
-        bw_gbs = total_bytes / (us * 1e-6) / 1e9
-        kernel_summary = f"{len(launched)}x [{', '.join(launched)}]"
+        case_iters = min(cfg.iters, 10) if sum(case.out_features) > 65536 else cfg.iters
+        [(us, launched)] = _measure_pools(cfg, fns, passes=case_iters)
+        bw_gbs = effective_bandwidth_gbs(total_bytes, us)
         print(
-            f"{case.label:44s} {pool_size:4d} {total_bytes / _MIB:8.2f}MB "
-            f"{us:8.2f} {bw_gbs:8.1f}  {kernel_summary}"
+            f"{case.label:44s} {pool_size:4d} {total_bytes / MIB:8.2f}MB "
+            f"{us:8.2f} {bw_gbs:8.1f}  {format_launch_summary(launched)}"
         )
         del w_pool, fns
 
@@ -1205,22 +1068,11 @@ def _gdn_conv_traffic_bytes(case: _GdnConvCase) -> tuple[int, int]:
     return total_bytes, per_slot_bytes
 
 
-def _bench_gdn_conv(
-    device: torch.device,
-    *,
-    tokens: int = 1,
-    cudagraph: bool,
-    cold: bool,
-    cache_mult: float,
-    iters: int,
-) -> None:
-    llc_bytes = _last_level_cache_bytes(device)
-    target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
-    mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
-    print(
-        f"\n=== gdn_conv decode M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
-        f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
-    )
+def _bench_gdn_conv(cfg: _BenchConfig) -> None:
+    device = cfg.device
+    tokens = cfg.tokens
+    cold = cfg.cold
+    cfg.print_banner("gdn_conv decode")
     print(
         f"{'Workload':44s} {'Pool':>4s} {'Bytes':>8s} "
         f"{'Unf us':>8s} {'Fus us':>8s} {'Spd':>6s} {'GB/s':>7s}  {'Fused kernels'}"
@@ -1230,9 +1082,7 @@ def _bench_gdn_conv(
         c_dim = 2 * case.h_k * case.d_k + case.h_v * case.d_v
         state_len = case.kernel_size - 1
         total_bytes, per_slot_bytes = _gdn_conv_traffic_bytes(case)
-        pool_size = (
-            max(4, (target_pool_bytes + per_slot_bytes - 1) // per_slot_bytes) if cold else 16
-        )
+        pool_size = cfg.pool_size(per_slot_bytes, min_cold=4, warm_pool=16)
         alloc_count = pool_size if cold else 1
         inp = _make_gdn_inputs(case, device)
 
@@ -1282,27 +1132,12 @@ def _bench_gdn_conv(
             for s in range(pool_size)
         ]
 
-        with torch.inference_mode():
-            unfused_fns[0]()
-            fused_fns[0]()
-            torch.cuda.synchronize()
-            with _capture_triton_launches() as unf_launched:
-                unfused_fns[0]()
-                torch.cuda.synchronize()
-            with _capture_triton_launches() as fus_launched:
-                fused_fns[0]()
-                torch.cuda.synchronize()
-            _stabilize_gpu_clocks(device)
-            unf_us = _bench_pool_us(unfused_fns, warmup=4, iters=iters, cudagraph=cudagraph)
-            fus_us = _bench_pool_us(fused_fns, warmup=4, iters=iters, cudagraph=cudagraph)
-
-        bw_gbs = total_bytes / (fus_us * 1e-6) / 1e9
+        (unf_us, unf_launched), (fus_us, fus_launched) = _measure_pools(cfg, unfused_fns, fused_fns)
+        bw_gbs = effective_bandwidth_gbs(total_bytes, fus_us)
         speedup = unf_us / fus_us
-        kernel_summary = (
-            f"{len(fus_launched)}x [{', '.join(fus_launched)}] (vs {len(unf_launched)}x)"
-        )
+        kernel_summary = f"{format_launch_summary(fus_launched)} (vs {len(unf_launched)}x)"
         print(
-            f"{case.label:44s} {pool_size:4d} {total_bytes / _MIB:6.2f}MB "
+            f"{case.label:44s} {pool_size:4d} {total_bytes / MIB:6.2f}MB "
             f"{unf_us:8.2f} {fus_us:8.2f} {speedup:5.2f}x {bw_gbs:7.1f}  {kernel_summary}"
         )
         del cw_pool, cb_pool, state_pool, cs_shift_pool, cs_ring_pool, unfused_fns, fused_fns
@@ -1372,16 +1207,12 @@ def _build_cold_trellis_kv_pools(
 
 
 def _bench_trellis_decode_case(
-    device: torch.device,
+    cfg: _BenchConfig,
     case: _TrellisDecodeEpilogueCase,
     idx: int,
-    *,
-    tokens: int = 1,
-    cudagraph: bool,
-    cold: bool,
-    target_pool_bytes: int,
-    iters: int,
 ) -> None:
+    device = cfg.device
+    tokens = cfg.tokens
     page_tokens, o_proj_bpbs = 16, (128, 128, 128, 160)  # Qwen4 4.25 bpw variable-row o_proj
     seq_q = case.seq_q * tokens
     label = case.label if tokens == 1 else f"Q={seq_q} {case.label}"
@@ -1397,9 +1228,7 @@ def _bench_trellis_decode_case(
         seed=9100 + idx,
     )
     total_bytes = kv_bytes + o_w_bytes
-    pool_size = (
-        min(128, max(1, (target_pool_bytes + total_bytes - 1) // total_bytes)) if cold else 1
-    )
+    pool_size = cfg.pool_size(total_bytes, min_cold=1, max_cold=128, warm_pool=1)
 
     q = torch.randn(
         (case.batch, seq_q, case.q_heads, case.head_dim), dtype=torch.bfloat16, device=device
@@ -1471,62 +1300,25 @@ def _bench_trellis_decode_case(
     unfused_fns = [p[0] for p in pairs]
     fused_fns = [p[1] for p in pairs]
 
-    with torch.inference_mode():
-        unfused_fns[0]()
-        fused_fns[0]()
-        torch.cuda.synchronize()
-        with _capture_triton_launches() as unf_launched:
-            unfused_fns[0]()
-            torch.cuda.synchronize()
-        with _capture_triton_launches() as fus_launched:
-            fused_fns[0]()
-            torch.cuda.synchronize()
-        _stabilize_gpu_clocks(device)
-        unf_us = _bench_pool_us(unfused_fns, warmup=4, iters=iters, cudagraph=cudagraph)
-        fus_us = _bench_pool_us(fused_fns, warmup=4, iters=iters, cudagraph=cudagraph)
-
-    bw_gbs = total_bytes / (fus_us * 1e-6) / 1e9
-    kernel_summary = f"{len(fus_launched)}x [{', '.join(fus_launched)}] (vs {len(unf_launched)}x)"
+    (unf_us, unf_launched), (fus_us, fus_launched) = _measure_pools(cfg, unfused_fns, fused_fns)
+    bw_gbs = effective_bandwidth_gbs(total_bytes, fus_us)
+    kernel_summary = f"{format_launch_summary(fus_launched)} (vs {len(unf_launched)}x)"
     print(
-        f"{label:46s} {pool_size:4d} {total_bytes / _MIB:6.2f}MB "
+        f"{label:46s} {pool_size:4d} {total_bytes / MIB:6.2f}MB "
         f"{unf_us:8.2f} {fus_us:8.2f} {unf_us / fus_us:5.2f}x {bw_gbs:7.1f}  {kernel_summary}"
     )
 
 
-def _bench_trellis_decode_epilogue(
-    device: torch.device,
-    *,
-    tokens: int = 1,
-    cudagraph: bool,
-    cold: bool,
-    cache_mult: float,
-    iters: int,
-) -> None:
+def _bench_trellis_decode_epilogue(cfg: _BenchConfig) -> None:
     """Benchmark unfused vs fused trellis_attention_decode(attn_gate, prepare_for) + o_proj."""
-    l2_bytes = _last_level_cache_bytes(device)
-    target_pool_bytes = int(l2_bytes * cache_mult) if cold else 0
-    mode = "CUDA/HIP Graph" if cudagraph else "Eager"
-    cache_desc = f"Cold DRAM (~{target_pool_bytes / _MIB:.0f} MiB pool)" if cold else "Warm cache"
-    print(
-        f"\n=== trellis_attention_decode M={tokens} + attn_gate + prepare_for -> o_proj "
-        f"({mode}, {cache_desc}) ==="
-    )
+    cfg.print_banner("trellis_attention_decode + attn_gate + prepare_for -> o_proj")
     print(
         f"{'Case':46s} {'Pool':>4s} {'Bytes':>8s} {'Unfused':>8s} {'Fused':>8s} "
         f"{'Speedup':>7s} {'GB/s':>7s}  Kernels"
     )
     print("-" * 124)
     for idx, case in enumerate(_TRELLIS_DECODE_CASES):
-        _bench_trellis_decode_case(
-            device,
-            case,
-            idx,
-            tokens=tokens,
-            cudagraph=cudagraph,
-            cold=cold,
-            target_pool_bytes=target_pool_bytes,
-            iters=iters,
-        )
+        _bench_trellis_decode_case(cfg, case, idx)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1667,23 +1459,12 @@ def _make_hc_prepare_callables(
     return hc_fns, two_op_fns, fused_fns, keepalive
 
 
-def _bench_hc_prepare(
-    device: torch.device,
-    *,
-    tokens: int = 1,
-    cudagraph: bool,
-    cold: bool,
-    cache_mult: float,
-    iters: int,
-) -> None:
+def _bench_hc_prepare(cfg: _BenchConfig) -> None:
     """Benchmark cold-DRAM ConvRotInt8 hc_prepare, 2-op rms_norm+hc, and 1-op fused (#579)."""
-    llc_bytes = _last_level_cache_bytes(device)
-    target_pool_bytes = int(llc_bytes * cache_mult) if cold else 0
-    mode = f"{'cudagraph' if cudagraph else 'eager'}, {'cold' if cold else 'warm'}"
-    print(
-        f"\n=== hc_prepare ConvRotInt8 M={tokens} ({mode}, LLC={llc_bytes // _MIB} MiB, "
-        f"target_pool={target_pool_bytes // _MIB} MiB, {torch.cuda.get_device_name(device)}) ==="
-    )
+    device = cfg.device
+    tokens = cfg.tokens
+    cold = cfg.cold
+    cfg.print_banner("hc_prepare ConvRotInt8")
     print(
         f"{'Workload':34s} {'Pool':>4s} {'Bytes':>8s} "
         f"{'HC us':>8s} {'GB/s':>7s} {'2-op us':>8s} {'1-op us':>8s}  {'Kernels'}"
@@ -1697,43 +1478,46 @@ def _bench_hc_prepare(
         act_bytes = tokens * (flat + case.hidden_size + case.num_streams) * 2
         hc_bytes = w_dn_bytes + w_up_bytes + w_inj_bytes + act_bytes
         per_slot_bytes = w_dn_bytes + w_up_bytes + w_inj_bytes + flat * 2 + tokens * flat * 2
-        pool_size = (
-            max(8, (target_pool_bytes + per_slot_bytes - 1) // per_slot_bytes) if cold else 16
-        )
+        pool_size = cfg.pool_size(per_slot_bytes, min_cold=8, warm_pool=16)
         hc_fns, two_op_fns, fused_fns, keepalive = _make_hc_prepare_callables(
             case, device=device, tokens=tokens, cold=cold, pool_size=pool_size
         )
 
-        with torch.inference_mode():
-            hc_fns[0]()
-            two_op_fns[0]()
-            fused_fns[0]()
-            torch.cuda.synchronize()
-            with _capture_triton_launches() as hc_launched:
-                hc_fns[0]()
-                torch.cuda.synchronize()
-            with _capture_triton_launches() as two_op_launched:
-                two_op_fns[0]()
-                torch.cuda.synchronize()
-            with _capture_triton_launches() as fused_launched:
-                fused_fns[0]()
-                torch.cuda.synchronize()
-            _stabilize_gpu_clocks(device)
-            hc_us = _bench_pool_us(hc_fns, warmup=4, iters=iters, cudagraph=cudagraph)
-            two_op_us = _bench_pool_us(two_op_fns, warmup=4, iters=iters, cudagraph=cudagraph)
-            fused_us = _bench_pool_us(fused_fns, warmup=4, iters=iters, cudagraph=cudagraph)
-
-        bw_gbs = hc_bytes / (hc_us * 1e-6) / 1e9
-        fused_names = ", ".join(fused_launched)
+        (hc_us, hc_launched), (two_op_us, two_op_launched), (fused_us, fused_launched) = (
+            _measure_pools(cfg, hc_fns, two_op_fns, fused_fns)
+        )
+        bw_gbs = effective_bandwidth_gbs(hc_bytes, hc_us)
         kernel_summary = (
-            f"HC {len(hc_launched)}x [{', '.join(hc_launched)}] | "
-            f"2-op {len(two_op_launched)}x | 1-op {len(fused_launched)}x [{fused_names}]"
+            f"HC {format_launch_summary(hc_launched)} | "
+            f"2-op {len(two_op_launched)}x | 1-op {format_launch_summary(fused_launched)}"
         )
         print(
-            f"{case.label:34s} {pool_size:4d} {hc_bytes / _MIB:6.2f}MB "
+            f"{case.label:34s} {pool_size:4d} {hc_bytes / MIB:6.2f}MB "
             f"{hc_us:8.2f} {bw_gbs:7.1f} {two_op_us:8.2f} {fused_us:8.2f}  {kernel_summary}"
         )
         del hc_fns, two_op_fns, fused_fns, keepalive
+
+
+_ALL_OPS: tuple[str, ...] = (
+    "moe_router",
+    "moe_trellis",
+    "prepare_input",
+    "linear_trellis",
+    "gdn_conv",
+    "trellis_decode",
+    "hc_prepare",
+)
+
+_OP_RUNNERS: dict[str, Callable[[_BenchConfig], None]] = {
+    "moe_router": _bench_moe_router,
+    "moe_router_prep": lambda cfg: _bench_moe_router(cfg, with_prepare_for=True),
+    "moe_trellis": _bench_moe_trellis,
+    "prepare_input": _bench_prepare_input,
+    "linear_trellis": _bench_linear_trellis,
+    "gdn_conv": _bench_gdn_conv,
+    "trellis_decode": _bench_trellis_decode_epilogue,
+    "hc_prepare": _bench_hc_prepare,
+}
 
 
 def _parse_tokens(raw: str) -> tuple[int, ...]:
@@ -1755,21 +1539,11 @@ def _parse_tokens(raw: str) -> tuple[int, ...]:
     return tuple(values)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--op",
-        choices=(
-            "all",
-            "moe_router",
-            "moe_router_prep",
-            "moe_trellis",
-            "prepare_input",
-            "linear_trellis",
-            "gdn_conv",
-            "trellis_decode",
-            "hc_prepare",
-        ),
+        choices=("all", *_OP_RUNNERS),
         default="all",
         help="operator subset to benchmark",
     )
@@ -1796,86 +1570,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--iters", type=int, default=40, help="outer measurement iterations")
     args = parser.parse_args(argv)
 
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA/ROCm GPU required")
-    device = torch.device("cuda", torch.cuda.current_device())
-    _stabilize_gpu_clocks(device)
+    device = require_cuda_device("benchmarks/bench_m1_decode.py")
+    llc_bytes = last_level_cache_bytes(device)
+    stabilize_gpu_clocks(device)
 
+    selected = _ALL_OPS if args.op == "all" else (args.op,)
     for tokens in args.tokens:
-        if args.op in ("all", "moe_router"):
-            _bench_moe_router(
-                device,
-                tokens=tokens,
-                cudagraph=args.cudagraph,
-                cold=not args.warm,
-                cache_mult=args.cache_mult,
-                iters=args.iters,
-            )
-        if args.op == "moe_router_prep":
-            _bench_moe_router(
-                device,
-                tokens=tokens,
-                cudagraph=args.cudagraph,
-                cold=not args.warm,
-                cache_mult=args.cache_mult,
-                iters=args.iters,
-                with_prepare_for=True,
-            )
-        if args.op in ("all", "moe_trellis"):
-            _bench_moe_trellis(
-                device,
-                tokens=tokens,
-                cudagraph=args.cudagraph,
-                cold=not args.warm,
-                cache_mult=args.cache_mult,
-                iters=args.iters,
-                moe_overlap=args.moe_overlap,
-            )
-        if args.op in ("all", "prepare_input"):
-            _bench_prepare_input(
-                device,
-                tokens=tokens,
-                cudagraph=args.cudagraph,
-                cold=not args.warm,
-                cache_mult=args.cache_mult,
-                iters=args.iters,
-            )
-        if args.op in ("all", "linear_trellis"):
-            _bench_linear_trellis(
-                device,
-                tokens=tokens,
-                cudagraph=args.cudagraph,
-                cold=not args.warm,
-                cache_mult=args.cache_mult,
-                iters=args.iters,
-            )
-        if args.op in ("all", "gdn_conv"):
-            _bench_gdn_conv(
-                device,
-                tokens=tokens,
-                cudagraph=args.cudagraph,
-                cold=not args.warm,
-                cache_mult=args.cache_mult,
-                iters=args.iters,
-            )
-        if args.op in ("all", "trellis_decode"):
-            _bench_trellis_decode_epilogue(
-                device,
-                tokens=tokens,
-                cudagraph=args.cudagraph,
-                cold=not args.warm,
-                cache_mult=args.cache_mult,
-                iters=args.iters,
-            )
-        if args.op in ("all", "hc_prepare"):
-            _bench_hc_prepare(
-                device,
-                tokens=tokens,
-                cudagraph=args.cudagraph,
-                cold=not args.warm,
-                cache_mult=args.cache_mult,
-                iters=args.iters,
-            )
+        cfg = _BenchConfig(
+            device=device,
+            tokens=tokens,
+            cudagraph=args.cudagraph,
+            cold=not args.warm,
+            cache_mult=args.cache_mult,
+            iters=args.iters,
+            llc_bytes=llc_bytes,
+            moe_overlap=args.moe_overlap,
+        )
+        for op_name in selected:
+            _OP_RUNNERS[op_name](cfg)
     return 0
 
 

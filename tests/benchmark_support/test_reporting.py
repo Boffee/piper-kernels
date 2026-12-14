@@ -82,17 +82,8 @@ def test_output_arguments_are_optional_and_mutually_exclusive(tmp_path: Path) ->
         tmp_path / "a.json",
         OutputFormat.JSON,
     )
-
-
-def test_output_arguments_support_namespaced_record_types(tmp_path: Path) -> None:
-    parser = argparse.ArgumentParser()
-    add_output_arguments(parser, option_prefix="compiler", record_name="compiler report")
-    path = tmp_path / "compiler.jsonl"
-
-    arguments = parser.parse_args(["--compiler-jsonl", str(path)])
-
-    assert output_target(arguments, option_prefix="compiler") == OutputTarget(
-        path,
+    assert output_target(parser.parse_args(["--jsonl", str(tmp_path / "b.jsonl")])) == OutputTarget(
+        tmp_path / "b.jsonl",
         OutputFormat.JSONL,
     )
 
