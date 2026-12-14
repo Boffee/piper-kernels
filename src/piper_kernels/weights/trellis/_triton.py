@@ -302,7 +302,7 @@ def _decode_blocks_le(
         "row_start",
     ]
 )
-def decode_int8_kernel(
+def trellis_decode_int8_kernel(
     bitstreams,
     block_scales,
     qdata,
@@ -355,7 +355,7 @@ def decode_int8_kernel(
         "row_offsets_stride",
     ]
 )
-def decode_slots_int8_kernel(
+def trellis_decode_slots_int8_kernel(
     bitstreams,
     block_scales,
     qdata,
@@ -467,7 +467,7 @@ def decode_variable_rows_int8_out(
     )
     row_indices_arg = None if row_indices is None else row_indices.to(torch.int64).contiguous()
     with device_context(bitstreams.device):
-        decode_int8_kernel[grid](
+        trellis_decode_int8_kernel[grid](
             bitstreams,
             block_scales.view(-1),
             qdata,
@@ -514,7 +514,7 @@ def decode_slots_int8_out(
     )
 
     with device_context(bitstreams.device):
-        decode_slots_int8_kernel[grid](
+        trellis_decode_slots_int8_kernel[grid](
             bitstreams,
             block_scales_u8.contiguous().view(-1),
             q_out,
@@ -538,8 +538,8 @@ def decode_slots_int8_out(
 
 
 __all__ = [
-    "decode_int8_kernel",
-    "decode_slots_int8_kernel",
     "decode_slots_int8_out",
     "decode_variable_rows_int8_out",
+    "trellis_decode_int8_kernel",
+    "trellis_decode_slots_int8_kernel",
 ]

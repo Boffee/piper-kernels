@@ -107,10 +107,10 @@ def test_noncurrent_gpu_operations_own_device_context(launches, operation, monke
     launches.arch = 75
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 5))
     for module, name in (
-        (rotation, "rotate_groups_kernel"),
-        (int8_weight_triton, "rotate_quantize_rows_kernel"),
-        (int8_weight_triton, "quantize_rows_kernel"),
-        (int8_weight_triton, "requantize_update_rows_kernel"),
+        (rotation, "convrot_rotate_groups_kernel"),
+        (int8_weight_triton, "convrot_int8_rotate_quantize_rows_kernel"),
+        (int8_weight_triton, "convrot_int8_quantize_rows_kernel"),
+        (int8_weight_triton, "convrot_int8_requantize_update_rows_kernel"),
     ):
         launches.watch(module, name)
     with FakeTensorMode():
@@ -138,9 +138,9 @@ def test_noncurrent_gpu_operations_own_device_context(launches, operation, monke
                 0.5,
             )
     assert launches.calls == (
-        ["rotate_quantize_rows_kernel"]
+        ["convrot_int8_rotate_quantize_rows_kernel"]
         if operation == "prepare_input"
-        else ["rotate_groups_kernel", "requantize_update_rows_kernel"]
+        else ["convrot_rotate_groups_kernel", "convrot_int8_requantize_update_rows_kernel"]
     )
     assert launches.current == 1
 
@@ -151,7 +151,7 @@ def test_noncurrent_gpu_operations_own_device_context(launches, operation, monke
 def test_fused_int8_merge_restores_device_after_all_passes(launches, width, fail, backend):
     launches.fail = fail
     launches.backend = backend
-    for name in ("merge_lora_tiles_kernel", "reduce_row_scales_kernel"):
+    for name in ("convrot_int8_merge_lora_tiles_kernel", "convrot_int8_reduce_row_scales_kernel"):
         launches.watch(int8_weight_triton, name)
     with FakeTensorMode():
         qdata = torch.empty(37, width, device="cuda:0", dtype=torch.int8)
@@ -163,9 +163,12 @@ def test_fused_int8_merge_restores_device_after_all_passes(launches, width, fail
         )
         with error_context:
             int8_weight_triton.addmm_(qdata, scale, left, right, 64, 0.5, 0.25)
-    expected = ["merge_lora_tiles_kernel"]
+    expected = ["convrot_int8_merge_lora_tiles_kernel"]
     if width > 128 and not fail:
-        expected += ["reduce_row_scales_kernel", "merge_lora_tiles_kernel"]
+        expected += [
+            "convrot_int8_reduce_row_scales_kernel",
+            "convrot_int8_merge_lora_tiles_kernel",
+        ]
     assert launches.calls == expected
     assert launches.current == 1
 
@@ -332,9 +335,9 @@ def test_fusion_epilogue_launcher_owns_context(launches):
 def test_split_k_preparation_owns_device_context(launches, backend, width, rows, static, fail):
     launches.backend = "hip" if backend is amd else "cuda"
     launches.fail = fail
-    launches.watch(int8_weight_triton, "rotate_quantize_split_k_kernel")
-    launches.watch(int8_weight_triton, "quantize_split_k_rows_kernel")
-    launches.watch(int8_weight_triton, "rotate_quantize_streaming_rows_kernel")
+    launches.watch(int8_weight_triton, "convrot_int8_rotate_quantize_split_k_kernel")
+    launches.watch(int8_weight_triton, "convrot_int8_quantize_split_k_rows_kernel")
+    launches.watch(int8_weight_triton, "convrot_int8_rotate_quantize_streaming_rows_kernel")
     with FakeTensorMode():
         value = torch.empty(rows, width, dtype=torch.bfloat16, device="cuda:0")
         input_scale = torch.empty((), dtype=torch.float32, device="cuda:0") if static else None
@@ -347,10 +350,10 @@ def test_split_k_preparation_owns_device_context(launches, backend, width, rows,
             assert qdata.device == value.device
             assert scales.device == value.device
     if not static and rows >= 1024:
-        expected = ["rotate_quantize_streaming_rows_kernel"]
+        expected = ["convrot_int8_rotate_quantize_streaming_rows_kernel"]
     else:
-        expected = ["rotate_quantize_split_k_kernel"]
+        expected = ["convrot_int8_rotate_quantize_split_k_kernel"]
         if not static and not fail:
-            expected.append("quantize_split_k_rows_kernel")
+            expected.append("convrot_int8_quantize_split_k_rows_kernel")
     assert launches.calls == expected
     assert launches.current == 1

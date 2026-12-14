@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-from .ewma import ewma_fetch_kernel, ewma_rebalance_kernel
-from .s3_fifo import s3_fifo_fetch_kernel, s3_fifo_put_kernel
-from .transport import uva_put_u32_kernel, uva_transfer_u32_kernel
-from .waves import plan_waves_kernel, stage_wave_plan_kernel
+from .ewma import slot_cache_ewma_fetch_kernel, slot_cache_ewma_rebalance_kernel
+from .s3_fifo import slot_cache_s3_fifo_fetch_kernel, slot_cache_s3_fifo_put_kernel
+from .transport import slot_cache_uva_put_u32_kernel, slot_cache_uva_transfer_u32_kernel
+from .waves import slot_cache_plan_waves_kernel, slot_cache_stage_wave_plan_kernel
 
 __all__ = [
-    "ewma_fetch_kernel",
-    "ewma_rebalance_kernel",
-    "plan_waves_kernel",
-    "s3_fifo_fetch_kernel",
-    "s3_fifo_put_kernel",
-    "stage_wave_plan_kernel",
-    "uva_put_u32_kernel",
-    "uva_transfer_u32_kernel",
+    "slot_cache_ewma_fetch_kernel",
+    "slot_cache_ewma_rebalance_kernel",
+    "slot_cache_plan_waves_kernel",
+    "slot_cache_s3_fifo_fetch_kernel",
+    "slot_cache_s3_fifo_put_kernel",
+    "slot_cache_stage_wave_plan_kernel",
+    "slot_cache_uva_put_u32_kernel",
+    "slot_cache_uva_transfer_u32_kernel",
 ]

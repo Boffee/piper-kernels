@@ -19,7 +19,7 @@ from piper_kernels._triton.compiler import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
+from piper_kernels.weights.trellis._nvidia import gemm_w8a8_launch_opts
 
 from .._splitk_reduce import launch_w8a8_splitk_reduce
 from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvOperands
@@ -95,7 +95,7 @@ def _compile_gluon(
     return compile_fn(
         GluonASTSource(kernel, signature, attrs=attrs, constexprs=constexprs),
         target,
-        gluon_w8a8_launch_opts(num_warps, maxnreg, launch_pdl=launch_pdl),
+        gemm_w8a8_launch_opts(num_warps, maxnreg, launch_pdl=launch_pdl),
     )
 
 
@@ -197,7 +197,7 @@ def launch_gemv(
     constexprs = _gemv_constexprs(
         spec, block_size=in_features // blocks_per_row, has_bias=bias is not None
     )
-    launch_opts = gluon_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=spec.use_pdl)
+    launch_opts = gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=spec.use_pdl)
 
     with device_context(input_qdata.device):
         partial = (
@@ -272,7 +272,7 @@ def launch_gemv_multi(
     constexprs = _gemv_multi_constexprs(
         spec, num_projs=slots.num_projs, block_size=slots.block_size, bias_mask=slots.bias_mask
     )
-    launch_opts = gluon_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=spec.use_pdl)
+    launch_opts = gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=spec.use_pdl)
     proj_args = [
         arg
         for i in range(MAX_MULTI_GEMV_PROJS)
@@ -385,7 +385,7 @@ def launch_gemm(
             bitstreams.numel(),
             spec.split_k,
             **constexprs,
-            **gluon_w8a8_launch_opts(spec.num_warps, spec.maxnreg),
+            **gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg),
         )
         if partial is not None:
             launch_w8a8_splitk_reduce(

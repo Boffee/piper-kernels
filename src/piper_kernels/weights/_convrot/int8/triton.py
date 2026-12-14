@@ -215,7 +215,7 @@ def _quant_activated_chunks_rec(
 
 
 @triton.jit(do_not_specialize=["gate_bound", "up_bound", "gate_alpha", "up_bias", "rows"])
-def rotate_quantize_rows_kernel(
+def convrot_int8_rotate_quantize_rows_kernel(
     x_ptr,
     q_ptr,
     scale_ptr,
@@ -332,7 +332,7 @@ def rotate_quantize_rows_kernel(
 
 
 @triton.jit
-def reduce_row_scales_kernel(
+def convrot_int8_reduce_row_scales_kernel(
     maxima_ptr,
     scale_ptr,
     tiles_per_row,
@@ -348,7 +348,7 @@ def reduce_row_scales_kernel(
 
 
 @triton.jit
-def quantize_rows_kernel(
+def convrot_int8_quantize_rows_kernel(
     x_ptr,
     q_ptr,
     scale_ptr,
@@ -379,7 +379,7 @@ def quantize_rows_kernel(
 @triton.jit(
     do_not_specialize=["rows", "num_tiles", "gate_bound", "up_bound", "gate_alpha", "up_bias"]
 )
-def rotate_quantize_split_k_kernel(
+def convrot_int8_rotate_quantize_split_k_kernel(
     x_ptr,
     rot_out_ptr,
     partial_amax_ptr,
@@ -452,7 +452,7 @@ def rotate_quantize_split_k_kernel(
 
 
 @triton.jit(do_not_specialize=["rows", "num_tiles"])
-def quantize_split_k_rows_kernel(
+def convrot_int8_quantize_split_k_rows_kernel(
     rot_ptr,
     partial_amax_ptr,
     q_out_ptr,
@@ -495,7 +495,7 @@ def quantize_split_k_rows_kernel(
 
 
 @triton.jit(do_not_specialize=["rows", "gate_bound", "up_bound", "gate_alpha", "up_bias"])
-def rotate_quantize_streaming_rows_kernel(
+def convrot_int8_rotate_quantize_streaming_rows_kernel(
     x_ptr,
     q_out_ptr,
     scale_out_ptr,
@@ -641,7 +641,7 @@ def fused_rotate_quantize_input(
         raise ValueError(f"ConvRot INT8 preparation has no optimized policy for {resolved}")
     rows_arg: int | None = m if resolved.is_amd_hip else None
     with device_context(input.device):
-        rotate_quantize_rows_kernel[(grid_x,)](
+        convrot_int8_rotate_quantize_rows_kernel[(grid_x,)](
             input,
             input_qdata,
             row_scales,
@@ -745,7 +745,7 @@ def split_rotate_quantize_input(
     )
     with device_context(input.device):
         if has_static:
-            rotate_quantize_split_k_kernel[(m, num_tiles)](
+            convrot_int8_rotate_quantize_split_k_kernel[(m, num_tiles)](
                 input,
                 None,
                 None,
@@ -776,7 +776,7 @@ def split_rotate_quantize_input(
                 group_size,
                 default_num_warps=_STREAMING_K_NUM_WARPS,
             )
-            rotate_quantize_streaming_rows_kernel[(m,)](
+            convrot_int8_rotate_quantize_streaming_rows_kernel[(m,)](
                 input,
                 input_qdata,
                 row_scales,
@@ -802,7 +802,7 @@ def split_rotate_quantize_input(
         for start in range(0, m, chunk_rows):
             stop = min(start + chunk_rows, m)
             n_rows = stop - start
-            rotate_quantize_split_k_kernel[(n_rows, num_tiles)](
+            convrot_int8_rotate_quantize_split_k_kernel[(n_rows, num_tiles)](
                 input[start:stop],
                 rot_buf,
                 partial_amax,
@@ -823,7 +823,7 @@ def split_rotate_quantize_input(
                 num_warps=_SPLIT_K_NUM_WARPS,
                 **split_opts,
             )
-            quantize_split_k_rows_kernel[(n_rows, num_tiles)](
+            convrot_int8_quantize_split_k_rows_kernel[(n_rows, num_tiles)](
                 rot_buf,
                 partial_amax,
                 input_qdata[start:stop],
@@ -851,7 +851,7 @@ def quantize_input(
     resolved = AcceleratorTarget.from_device(rotated.device) if target is None else target
     m, k = rotated.shape
     with device_context(rotated.device):
-        quantize_rows_kernel[(m,)](
+        convrot_int8_quantize_rows_kernel[(m,)](
             rotated,
             input_qdata,
             row_scales,
@@ -1239,7 +1239,7 @@ def _grouped_in_row_single_pass(
 
 
 @triton.jit(do_not_specialize=["rows"])
-def rms_norm_rotate_quantize_rows_kernel(
+def convrot_int8_rms_norm_rotate_quantize_rows_kernel(
     x_ptr,
     res_ptr,
     w_ptr,
@@ -1460,7 +1460,7 @@ def rms_norm_rotate_quantize_rows_kernel(
         "timeout_ns",
     ),
 )
-def all_reduce_rms_norm_rotate_quantize_rows_kernel(
+def convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel(
     x_ptr,
     res_ptr,
     w_ptr,
@@ -1803,7 +1803,7 @@ def rms_norm_rotate_quantize_input(
     pdl_launch_dependents = _use_pdl(resolved)
 
     with device_context(input_2d.device):
-        rms_norm_rotate_quantize_rows_kernel[(grid_x,)](
+        convrot_int8_rms_norm_rotate_quantize_rows_kernel[(grid_x,)](
             input_2d,
             res_arg,
             w_arg,
@@ -1922,7 +1922,7 @@ def all_reduce_rms_norm_rotate_quantize_input(
     sn_row = norm_out_2d.stride(0) if norm_out_2d is not None else row_width_int
 
     _launch_kernel(
-        all_reduce_rms_norm_rotate_quantize_rows_kernel,
+        convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel,
         device=input_2d.device,
         grid=(rows,),
         args=(
@@ -1977,7 +1977,7 @@ def all_reduce_rms_norm_rotate_quantize_input(
 
 
 @triton.jit
-def requantize_update_rows_kernel(
+def convrot_int8_requantize_update_rows_kernel(
     q_ptr,
     scale_ptr,
     update_ptr,
@@ -2045,7 +2045,7 @@ def requantize_update_rows_kernel(
 
 
 @triton.jit
-def merge_lora_tiles_kernel(
+def convrot_int8_merge_lora_tiles_kernel(
     q_ptr,
     scale_ptr,
     new_scale_ptr,
@@ -2195,7 +2195,7 @@ def _addmm_fused_(
     }[dtype]
     with device_context(qdata.device):
         for write_maxima in (True, False) if tiles > 1 else (False,):
-            merge_lora_tiles_kernel[(triton.cdiv(rows, _ADDMM_BLOCK_M), tiles)](
+            convrot_int8_merge_lora_tiles_kernel[(triton.cdiv(rows, _ADDMM_BLOCK_M), tiles)](
                 qdata,
                 scale,
                 new_scale,
@@ -2224,7 +2224,7 @@ def _addmm_fused_(
                 num_stages=_ADDMM_NUM_STAGES,
             )
             if write_maxima:
-                reduce_row_scales_kernel[(rows,)](
+                convrot_int8_reduce_row_scales_kernel[(rows,)](
                     maxima,
                     new_scale,
                     tiles,
@@ -2313,7 +2313,7 @@ def _requantize_update_(
     resolved = AcceleratorTarget.from_device(qdata.device) if target is None else target
     out_features, in_features = qdata.shape
     with device_context(qdata.device):
-        requantize_update_rows_kernel[(out_features,)](
+        convrot_int8_requantize_update_rows_kernel[(out_features,)](
             qdata,
             scale,
             update,

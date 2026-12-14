@@ -157,7 +157,7 @@ def launch_ewma_fetch_plan(  # noqa: PLR0913 - validated EWMA fetch launcher ABI
     pdl_opts: dict[str, object] = {"launch_pdl": True} if ewma_plan.use_pdl else {}
 
     with device_context(dev):
-        kernels.ewma_fetch_kernel[(1,)](
+        kernels.slot_cache_ewma_fetch_kernel[(1,)](
             requested_ids_flat,
             item_to_slot,
             item_to_host,
@@ -256,7 +256,7 @@ def launch_ewma_rebalance_plan(  # noqa: PLR0913 - validated EWMA rebalance laun
     pdl_opts: dict[str, object] = {"launch_pdl": True} if ewma_plan.use_pdl else {}
 
     with device_context(dev):
-        kernels.ewma_rebalance_kernel[(1,)](
+        kernels.slot_cache_ewma_rebalance_kernel[(1,)](
             item_to_slot,
             item_to_host,
             slot_to_item,
@@ -335,7 +335,7 @@ def launch_s3_fifo_fetch_plan(  # noqa: PLR0913 - validated S3-FIFO fetch launch
     pdl_opts: dict[str, object] = {"launch_pdl": True} if s3_plan.use_pdl else {}
 
     with device_context(dev):
-        kernels.s3_fifo_fetch_kernel[(1,)](
+        kernels.slot_cache_s3_fifo_fetch_kernel[(1,)](
             requested_ids_flat,
             item_to_slot,
             item_to_host,
@@ -415,7 +415,7 @@ def launch_s3_fifo_put_plan(  # noqa: PLR0913 - validated S3-FIFO put launcher A
     pdl_opts: dict[str, object] = {"launch_pdl": True} if s3_plan.use_pdl else {}
 
     with device_context(dev):
-        kernels.s3_fifo_put_kernel[(1,)](
+        kernels.slot_cache_s3_fifo_put_kernel[(1,)](
             item_ids_flat,
             item_to_slot,
             item_to_host,
@@ -525,7 +525,7 @@ def launch_uva_transfer_slabs(  # noqa: PLR0913 - validated multi-slab UVA trans
                     slab_args.append(tiles_i)
             pdl_opts: dict[str, object] = {"launch_pdl": True} if transfer_plan.use_pdl else {}
             grid_n = min(max_copies * total_tiles, transfer_plan.max_grid)
-            kernels.uva_transfer_u32_kernel[(grid_n,)](
+            kernels.slot_cache_uva_transfer_u32_kernel[(grid_n,)](
                 *slab_args,
                 copy_host_ids,
                 copy_dev_slots,
@@ -563,7 +563,7 @@ def launch_uva_put(  # noqa: PLR0913 - validated UVA write-through launcher ABI
     target: AcceleratorTarget | None = None,
     backend: SlotCacheBackend | None = None,
 ) -> None:
-    """Launch ``uva_put_u32_kernel`` over a static bounded ``max_copies`` grid."""
+    """Launch ``slot_cache_uva_put_u32_kernel`` over a static bounded ``max_copies`` grid."""
     if max_copies <= 0:
         return
     dev = device.device
@@ -580,7 +580,7 @@ def launch_uva_put(  # noqa: PLR0913 - validated UVA write-through launcher ABI
     pdl_opts: dict[str, object] = {"launch_pdl": True} if transfer_plan.use_pdl else {}
     grid_n = min(max_copies * transfer_plan.tiles_per_item, transfer_plan.max_grid)
     with device_context(dev):
-        kernels.uva_put_u32_kernel[(grid_n,)](
+        kernels.slot_cache_uva_put_u32_kernel[(grid_n,)](
             src,
             host,
             device,
@@ -643,7 +643,7 @@ def launch_plan_waves(  # noqa: PLR0913 - validated wave planner launcher ABI
     )
 
     with device_context(dev):
-        kernels.plan_waves_kernel[(1,)](
+        kernels.slot_cache_plan_waves_kernel[(1,)](
             requested_ids_flat,
             item_to_slot,
             item_to_host,
@@ -714,7 +714,7 @@ def launch_stage_wave_plan(  # noqa: PLR0913 - validated wave staging launcher A
     num_copies = torch.empty((1,), dtype=torch.int32, device=dev)
 
     with device_context(dev):
-        kernels.stage_wave_plan_kernel[(1,)](
+        kernels.slot_cache_stage_wave_plan_kernel[(1,)](
             miss_items,
             num_misses,
             item_to_slot,

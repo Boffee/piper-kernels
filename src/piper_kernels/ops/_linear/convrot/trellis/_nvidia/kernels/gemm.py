@@ -10,7 +10,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels.weights.trellis._nvidia.gluon_w8a8 import gluon_w8a8_tile_matmul
+from piper_kernels.weights.trellis._nvidia.gemm_w8a8 import gemm_w8a8_tile_matmul
 
 _GROUP_M = gl.constexpr(8)
 
@@ -76,7 +76,7 @@ def trellis_gluon_w8a8_kernel(
         out_ptr + pid_k.to(gl.int64) * (m.to(gl.int64) * n.to(gl.int64)) if is_splitk else out_ptr
     )
 
-    gluon_w8a8_tile_matmul(
+    gemm_w8a8_tile_matmul(
         a_ptr,
         a_scale_ptr,
         bs_ptr.to(gl.pointer_type(gl.uint32)),

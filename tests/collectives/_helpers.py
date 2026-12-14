@@ -23,7 +23,7 @@ from piper_kernels.collectives import (
     collective_capabilities,
     collective_mailbox_specs,
 )
-from piper_kernels.collectives._collectives.kernels import chunked_collective_kernel
+from piper_kernels.collectives._collectives.kernels import collective_chunked_kernel
 
 HIP_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 
@@ -91,7 +91,7 @@ def chunked_collective_ast_source(
     is_vec16: bool,
     **overrides: object,
 ) -> ASTSource:
-    """Build an ``ASTSource`` for ``chunked_collective_kernel`` offline compilation."""
+    """Build an ``ASTSource`` for ``collective_chunked_kernel`` offline compilation."""
     sig = {
         "in_ptr": ptr_sig,
         "out_ptr": ptr_sig,
@@ -132,7 +132,7 @@ def chunked_collective_ast_source(
         **overrides,
     }
     # Match do_not_specialize on all pointer args (no tt.divisibility or HIP pointer-range attrs).
-    return ASTSource(chunked_collective_kernel, sig, constexprs=constexprs, attrs={})
+    return ASTSource(collective_chunked_kernel, sig, constexprs=constexprs, attrs={})
 
 
 def assert_compiled_zero_spills_and_isa(

@@ -663,7 +663,7 @@ def _s3_admit_batch_engine(  # noqa: C901 - fused S3-FIFO admit engine kernel
 
 
 @triton.jit
-def s3_fifo_fetch_kernel(
+def slot_cache_s3_fifo_fetch_kernel(
     requested_ids_ptr,
     item_to_slot_ptr,
     item_to_host_ptr,
@@ -845,7 +845,7 @@ def s3_fifo_fetch_kernel(
 
 
 @triton.jit
-def s3_fifo_put_kernel(
+def slot_cache_s3_fifo_put_kernel(
     item_ids_ptr,
     item_to_slot_ptr,
     item_to_host_ptr,

@@ -1780,7 +1780,7 @@ def test_prepare_input_fused_norm_wide_and_launch_counts_gpu(width: int) -> None
                 )
             )
             assert len(launches) == 1
-            assert "rms_norm_rotate_quantize_rows_kernel" in launches[0]
+            assert "convrot_int8_rms_norm_rotate_quantize_rows_kernel" in launches[0]
             ref_fp32, h_ref = _reference_norm_and_residual(
                 x,
                 residual=h_init,
@@ -1966,7 +1966,7 @@ def test_linear_projections_fused_norm_and_residual() -> None:
             )
             prep_launches = [n for n in launches if _is_int8_prep_kernel(n)]
             assert len(prep_launches) == 1
-            assert "rms_norm_rotate_quantize_rows_kernel" in prep_launches[0]
+            assert "convrot_int8_rms_norm_rotate_quantize_rows_kernel" in prep_launches[0]
             assert not any("rms_norm_kernel" in n for n in launches)
             ref_fp32, h_hom_ref = _reference_norm_and_residual(
                 x,
@@ -2125,7 +2125,7 @@ def test_prepare_input_fused_norm_shared_moe_block_gpu(moe_kind: str) -> None:
             lambda: prepare_input(delta, moe_gu, residual=h, norm_weight=nw, norm_weight_offset=1.0)
         )
         assert len(launches) == 1
-        assert "rms_norm_rotate_quantize_rows_kernel" in launches[0]
+        assert "convrot_int8_rms_norm_rotate_quantize_rows_kernel" in launches[0]
 
         ref_fp32, h_ref = _reference_norm_and_residual(
             delta,
@@ -2533,7 +2533,9 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "use_warp32": False,
         "pdl_launch_dependents": gpu_target.backend == "cuda" and int(gpu_target.arch) >= 100,
     }
-    source = ASTSource(int8_triton.rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs)
+    source = ASTSource(
+        int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs
+    )
     if gpu_target.backend == "hip":
         compiled = triton.compile(source, target=gpu_target, options={"num_warps": num_warps})
         assert compiled.asm["hsaco"]
@@ -2628,13 +2630,13 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
         (i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 16, 17)
     }
     dynamic_source = ASTSource(
-        int8_triton.rms_norm_rotate_quantize_rows_kernel,
+        int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
         sig,
         constexprs=constexprs,
         attrs=dynamic_attrs,
     )
     eager_source = ASTSource(
-        int8_triton.rms_norm_rotate_quantize_rows_kernel,
+        int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
         sig,
         constexprs=constexprs,
         attrs=eager_attrs,
@@ -2743,7 +2745,7 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
         "reciprocal_scale": gpu_target.backend == "hip",
     }
     source = ASTSource(
-        int8_triton.all_reduce_rms_norm_rotate_quantize_rows_kernel,
+        int8_triton.convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel,
         sig,
         constexprs=constexprs,
         attrs={},
@@ -3421,8 +3423,8 @@ def test_prepare_input_grouped_sub_group_size_fused_gpu(
         norm_out = torch.empty_like(x_in)
 
         launched: list[str] = []
-        orig_run = int8_triton.rms_norm_rotate_quantize_rows_kernel.run
-        orig_rot = int8_triton.rotate_quantize_rows_kernel.run
+        orig_run = int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel.run
+        orig_rot = int8_triton.convrot_int8_rotate_quantize_rows_kernel.run
 
         def _track_fused(*args, **kwargs):
             launched.append("fused")
@@ -3432,8 +3434,8 @@ def test_prepare_input_grouped_sub_group_size_fused_gpu(
             launched.append("unfused_rot")
             return orig_rot(*args, **kwargs)
 
-        int8_triton.rms_norm_rotate_quantize_rows_kernel.run = _track_fused  # type: ignore[method-assign]
-        int8_triton.rotate_quantize_rows_kernel.run = _track_rot  # type: ignore[method-assign]
+        int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel.run = _track_fused  # type: ignore[method-assign]
+        int8_triton.convrot_int8_rotate_quantize_rows_kernel.run = _track_rot  # type: ignore[method-assign]
         try:
             p_fused = prepare_input(
                 x_in,
@@ -3447,8 +3449,8 @@ def test_prepare_input_grouped_sub_group_size_fused_gpu(
                 norm_out=norm_out,
             )
         finally:
-            int8_triton.rms_norm_rotate_quantize_rows_kernel.run = orig_run  # type: ignore[method-assign]
-            int8_triton.rotate_quantize_rows_kernel.run = orig_rot  # type: ignore[method-assign]
+            int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel.run = orig_run  # type: ignore[method-assign]
+            int8_triton.convrot_int8_rotate_quantize_rows_kernel.run = orig_rot  # type: ignore[method-assign]
 
         assert launched == ["fused"]
         assert p_fused.scale is not None
@@ -3539,7 +3541,7 @@ def test_linear_projections_grouped_sub_group_size_trellis_two_launches_gpu() ->
 
         cuda_kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
         assert cuda_kernels[:2] == [
-            "rms_norm_rotate_quantize_rows_kernel",
+            "convrot_int8_rms_norm_rotate_quantize_rows_kernel",
             "trellis_dp4a_w8a8_gemv_kernel",
         ]
         assert cuda_kernels[2:] in ([], ["int8_splitk_reduce_kernel"])
@@ -3570,7 +3572,7 @@ def test_rdna4_wave32_prepare_input_parity_and_cliff_dodge_gpu() -> None:
             x = torch.randn(rows, width, device=device, dtype=dtype) * 0.5
             x[0].zero_()
             prep, launches = _record_triton_launches(lambda x=x, w=w: prepare_input(x, w))
-            assert launches == ["rotate_quantize_rows_kernel"], (width, launches)
+            assert launches == ["convrot_int8_rotate_quantize_rows_kernel"], (width, launches)
             ref = _reference_fused_int8_prepared(x.float(), logical_dtype=dtype, group_size=gs)
             assert int((prep.data.int() - ref.data.int()).abs().max().item()) <= 1
             assert prep.scale is not None
@@ -3586,7 +3588,9 @@ def test_rdna4_wave32_prepare_input_parity_and_cliff_dodge_gpu() -> None:
         _, fused_launches = _record_triton_launches(
             lambda: prepare_input(gx, w2k, residual=gr_res.clone(), norm_weight=nw)
         )
-        assert fused_launches == ["rms_norm_rotate_quantize_rows_kernel"], fused_launches
+        assert fused_launches == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], (
+            fused_launches
+        )
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -3632,7 +3636,7 @@ def test_nvidia_warp32_prepare_input_parity_gpu() -> None:
             x = torch.randn(rows, width, device=device, dtype=dtype) * 0.5
             x[0].zero_()
             prep, launches = _record_triton_launches(lambda x=x, w=w: prepare_input(x, w))
-            assert launches == ["rotate_quantize_rows_kernel"], (width, launches)
+            assert launches == ["convrot_int8_rotate_quantize_rows_kernel"], (width, launches)
             ref = _reference_fused_int8_prepared(x.float(), logical_dtype=dtype, group_size=gs)
             assert int((prep.data.int() - ref.data.int()).abs().max().item()) <= 1
             assert prep.scale is not None
@@ -3649,7 +3653,7 @@ def test_nvidia_warp32_prepare_input_parity_gpu() -> None:
         prep_g, launches_g = _record_triton_launches(
             lambda: prepare_input(xg, w4k, norm_weight=nwg, norm_gate=gg, norm_gate_type="silu")
         )
-        assert launches_g == ["rms_norm_rotate_quantize_rows_kernel"], launches_g
+        assert launches_g == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], launches_g
         xg_f = xg.float()
         normed_g = (
             xg_f
@@ -3710,7 +3714,9 @@ def test_nvidia_warp32_prepare_input_compile_and_graph_gpu() -> None:
                 gx, w2k, residual=gr_res.clone(), norm_weight=nw, norm_out=torch.empty_like(gx)
             )
         )
-        assert fused_launches == ["rms_norm_rotate_quantize_rows_kernel"], fused_launches
+        assert fused_launches == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], (
+            fused_launches
+        )
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):

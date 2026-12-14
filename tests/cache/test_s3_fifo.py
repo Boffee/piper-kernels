@@ -619,10 +619,10 @@ def test_gpu_s3_fifo_opcheck_compile_and_kernel_launches() -> None:
         cache_fetch_(torch.tensor([0, 4, 7], dtype=torch.int64, device=dev), gpu_c)
     finally:
         triton_knobs.runtime.launch_enter_hook = prev_hook
-    assert any("s3_fifo_put_kernel" in n for n in launched), launched
-    assert any("uva_put_u32_kernel" in n for n in launched), launched
-    assert any("s3_fifo_fetch_kernel" in n for n in launched), launched
-    assert any("uva_transfer_u32_kernel" in n for n in launched), launched
+    assert any("slot_cache_s3_fifo_put_kernel" in n for n in launched), launched
+    assert any("slot_cache_uva_put_u32_kernel" in n for n in launched), launched
+    assert any("slot_cache_s3_fifo_fetch_kernel" in n for n in launched), launched
+    assert any("slot_cache_uva_transfer_u32_kernel" in n for n in launched), launched
 
     # Verify full-graph dynamic torch.compile lowers both cache_put_ and cache_fetch_.
     @torch.compile(fullgraph=True, dynamic=True)

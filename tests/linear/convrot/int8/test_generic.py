@@ -66,12 +66,14 @@ def test_rocm_unvalidated_arch_rejects_preparation_and_keeps_weight_updates(
     weight = ConvRotInt8Tensor.from_hp(value, group_size=256)
     launched.clear()
     weight.add_(value)
-    assert "requantize_update_rows_kernel" in launched
+    assert "convrot_int8_requantize_update_rows_kernel" in launched
 
     launched.clear()
     weight.addmm_(torch.eye(3, device="cuda", dtype=value.dtype), value)
     assert any(
-        name in ("merge_lora_tiles_kernel", "requantize_update_rows_kernel") for name in launched
+        name
+        in ("convrot_int8_merge_lora_tiles_kernel", "convrot_int8_requantize_update_rows_kernel")
+        for name in launched
     )
 
 
@@ -158,9 +160,9 @@ def test_wide_nvidia_preparation_uses_split_triton_fallback(monkeypatch):
     value = torch.randn(2, 65536, device="cuda", dtype=torch.bfloat16)
     actual = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
     expected = reference.prepare_input(value, 256)
-    assert "rotate_quantize_rows_kernel" not in launched
-    assert "rotate_quantize_split_k_kernel" in launched
-    assert "quantize_split_k_rows_kernel" in launched
+    assert "convrot_int8_rotate_quantize_rows_kernel" not in launched
+    assert "convrot_int8_rotate_quantize_split_k_kernel" in launched
+    assert "convrot_int8_quantize_split_k_rows_kernel" in launched
     assert (actual[0].short() - expected[0].short()).abs().max().item() <= 1
     torch.testing.assert_close(actual[1], expected[1], rtol=1e-5, atol=1e-7)
 

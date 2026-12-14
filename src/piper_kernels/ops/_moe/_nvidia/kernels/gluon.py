@@ -9,7 +9,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels.weights.trellis._nvidia.gluon_w8a8 import gluon_w8a8_tile_matmul
+from piper_kernels.weights.trellis._nvidia.gemm_w8a8 import gemm_w8a8_tile_matmul
 
 from ...kernels._gluon_helpers import _gluon_unpack_2d_tile_pid
 
@@ -80,7 +80,7 @@ def trellis_moe_gluon_w8a8_kernel(
 
     slot_bscale_ptr = b_scale_ptr + safe_slot * bscale_slot_stride
     slot_rscale_ptr = r_scale_ptr + safe_slot * rscale_slot_stride
-    gluon_w8a8_tile_matmul(
+    gemm_w8a8_tile_matmul(
         a_ptr,
         a_scale_ptr,
         slot_bs_u32_ptr,

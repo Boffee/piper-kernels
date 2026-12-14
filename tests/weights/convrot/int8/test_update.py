@@ -353,7 +353,7 @@ def test_updates_preserve_storage_and_replay(monkeypatch, device, operation, fal
         weight.addmm_(left, right, beta=0.5, alpha=0.25, rounding_seed=seed)
         replay.addmm_(left, right, beta=0.5, alpha=0.25, rounding_seed=seed)
         expected = 0.5 * before + 0.25 * (left.float() @ right.float())
-    update_kernels = [name for name in launched if name != "rotate_groups_kernel"]
+    update_kernels = [name for name in launched if name != "convrot_rotate_groups_kernel"]
     actual = weight.dequantize(torch.float32)
     relative_rms = (actual - expected).square().mean().sqrt() / expected.square().mean().sqrt()
     assert relative_rms.item() < 0.04

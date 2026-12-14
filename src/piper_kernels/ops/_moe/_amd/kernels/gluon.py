@@ -9,7 +9,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels.weights.trellis._amd.gluon_w8a8 import gluon_w8a8_tile_matmul
+from piper_kernels.weights.trellis._amd.gemm_w8a8 import gemm_w8a8_tile_matmul
 
 from ...kernels._gluon_helpers import _gluon_unpack_2d_tile_pid
 
@@ -81,7 +81,7 @@ def amd_trellis_moe_gluon_w8a8_kernel(
         if (tile_len > (0 if lvl == 0 else (block_m >> (n_levels - lvl)))) & (
             (lvl == n_levels - 1) | (tile_len <= (block_m >> (n_levels - 1 - lvl)))
         ):
-            gluon_w8a8_tile_matmul(
+            gemm_w8a8_tile_matmul(
                 a_ptr,
                 a_scale_ptr,
                 slot_bs_u32_ptr,

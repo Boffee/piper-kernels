@@ -20,7 +20,7 @@ from piper_kernels._triton.compiler import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights.trellis._amd.gluon_w8a8 import gluon_w8a8_compiler_options
+from piper_kernels.weights.trellis._amd import gemm_w8a8_compiler_options
 
 from .._launch import compile_gluon, opt_ptr
 from ..contracts import (
@@ -221,7 +221,7 @@ def _gluon_opts(
             "gather_free": gather_free,
             "num_stages": spec.num_stages,
         },
-        {"num_warps": spec.num_warps, **gluon_w8a8_compiler_options()},
+        {"num_warps": spec.num_warps, **gemm_w8a8_compiler_options()},
     )
 
 

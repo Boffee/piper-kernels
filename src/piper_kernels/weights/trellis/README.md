@@ -116,8 +116,8 @@ unrounded FP32 weight path).
 ## Backend status & implementations
 
 - **Shared Triton (`_triton.py`, `ops/_linear/convrot/trellis/dispatch.py`):**
-  Single circular 2-word V=2 L=18 Fix8+Rnd decode kernels (`decode_int8_kernel`,
-  `decode_slots_int8_kernel`).
+  Single circular 2-word V=2 L=18 Fix8+Rnd decode kernels (`trellis_decode_int8_kernel`,
+  `trellis_decode_slots_int8_kernel`).
   Uses `packed32_u24_dot4_2states_4w_int8` on AMD RDNA4,
   `packed32_dp4a_2states_4w_int8` on NVIDIA CUDA, and portable 64-bit extraction
   elsewhere. Handles 4-byte-aligned variable-row 1-D linear bitstreams and 1-D
@@ -137,7 +137,7 @@ unrounded FP32 weight path).
     with a single circular 2-word Fix8+Rnd decode tier (no `tier=0/1/2` or `needs_w2`
     branches).
 - **NVIDIA SM8x & SM12x (`sm80`–`sm89`, `sm120`–`sm121`) — Verified live on RTX 5090 (`sm120`) and offline on `sm80`/`sm86`/`sm89`/`sm121`:**
-  - *Persistent FP16×2 V=2 L=18 Viterbi encoder* ([`_nvidia/gluon_forward.py`](_nvidia/gluon_forward.py)):
+  - *Persistent FP16×2 V=2 L=18 Viterbi encoder* ([`_nvidia/viterbi_forward.py`](_nvidia/viterbi_forward.py)):
     unified SMEM inner-step engine across all `k ∈ [2..12]` (`1.0–6.0 bpw`) with vectorized
     `u32`/`v2.u32`/`v4.u32` state loads/stores, `i`-outer / `p`-inner decode amortization
     (`1`, `2`, `4`, `8`, or `16` pairs/CTA selected by batch size), 8-op `dp4a`/`prmt` Fix8+Rnd
@@ -151,8 +151,8 @@ unrounded FP32 weight path).
     zero-sync GPU `m_b` bucket packing.
   - *Zero-SMEM Gluon `shfl.sync` + `dp4a.s32.s32` W8A8 GEMV*
     ([`_nvidia/gemv_w8a8.py`](_nvidia/gemv_w8a8.py),
-    [`ops/_linear/convrot/trellis/_nvidia/kernels/gemv_w8a8.py`](../../ops/_linear/convrot/trellis/_nvidia/kernels/gemv_w8a8.py),
-    [`ops/_moe/_nvidia/gemv_w8a8.py`](../../ops/_moe/_nvidia/gemv_w8a8.py)): serves linear `M = 1..8`
+    [`ops/_linear/convrot/trellis/_nvidia/kernels/gemv.py`](../../ops/_linear/convrot/trellis/_nvidia/kernels/gemv.py),
+    [`ops/_moe/_nvidia/kernels/gemv_w8a8.py`](../../ops/_moe/_nvidia/kernels/gemv_w8a8.py)): serves linear `M = 1..8`
     and MoE decode/batched (`m1` and `batched`, 1-D `slot_offsets` aligned to 8 bytes for
     `block_size = 256` and 4 bytes for `block_size ∈ {64, 128}`). Fuses signed byte-sum and
     Fix8+Rnd scaling into one `dp4a.s32.s32(mb_x4, h, 128)` per weight (zero FP32, zero
@@ -169,9 +169,9 @@ unrounded FP32 weight path).
     CTAs to 4-shuffle decode, while shallow-`K` MoE uses single-path 4-shuffle decode),
     alongside a 2-stage half-warp paired loop for `bs = 64`.
   - *Fused Gluon SMEM `async_copy` + `mma_v2` W8A8*
-    ([`_nvidia/gluon_w8a8.py`](_nvidia/gluon_w8a8.py),
-    [`ops/_linear/convrot/trellis/_nvidia/kernels/gluon.py`](../../ops/_linear/convrot/trellis/_nvidia/kernels/gluon.py),
-    [`ops/_moe/_nvidia/gluon.py`](../../ops/_moe/_nvidia/gluon.py)): serves linear `M = 9..256`
+    ([`_nvidia/gemm_w8a8.py`](_nvidia/gemm_w8a8.py),
+    [`ops/_linear/convrot/trellis/_nvidia/kernels/gemm.py`](../../ops/_linear/convrot/trellis/_nvidia/kernels/gemm.py),
+    [`ops/_moe/_nvidia/kernels/gluon.py`](../../ops/_moe/_nvidia/kernels/gluon.py)): serves linear `M = 9..256`
     (`block_size = 256`; `M = 9..128` for `64/128`, with `group_m = 8` L2 tile
     swizzling) and MoE prefill (`avg_m <= 512`, 4-byte-aligned 1-D `slot_offsets`)
     with a single circular 2-word Fix8+Rnd decode tier and Ampere `cp.async` activation

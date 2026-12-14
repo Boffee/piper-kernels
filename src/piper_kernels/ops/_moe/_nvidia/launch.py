@@ -18,7 +18,7 @@ from piper_kernels._triton.compiler import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights.trellis._nvidia import gluon_w8a8_launch_opts
+from piper_kernels.weights.trellis._nvidia import gemm_w8a8_launch_opts
 
 from .._launch import compile_gluon, opt_ptr
 from ..contracts import (
@@ -139,7 +139,7 @@ def _gemv_opts(
             "pdl_launch_dependents": pdl_d,
             "static_bpr": static_bpr,
         },
-        gluon_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=pdl_w),
+        gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=pdl_w),
     )
 
 
@@ -165,7 +165,7 @@ def _up_swiglu_opts(
             "pdl_wait": pdl_w,
             "pdl_launch_dependents": pdl_d,
         },
-        gluon_w8a8_launch_opts(FUSED_UP_SWIGLU_WARPS, spec.maxnreg, launch_pdl=pdl_w),
+        gemm_w8a8_launch_opts(FUSED_UP_SWIGLU_WARPS, spec.maxnreg, launch_pdl=pdl_w),
     )
 
 
@@ -187,7 +187,7 @@ def _down_fused_opts(
             "tail_mode": spec.tail_mode,
             "pdl_wait": pdl_w,
         },
-        gluon_w8a8_launch_opts(FUSED_DOWN_WARPS_K, spec.maxnreg, launch_pdl=pdl_w),
+        gemm_w8a8_launch_opts(FUSED_DOWN_WARPS_K, spec.maxnreg, launch_pdl=pdl_w),
     )
 
 
@@ -204,7 +204,7 @@ def _gluon_opts(
             "block_size": spec.block_size,
             "gather_free": gather_free,
         },
-        gluon_w8a8_launch_opts(spec.num_warps, spec.maxnreg),
+        gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg),
     )
 
 

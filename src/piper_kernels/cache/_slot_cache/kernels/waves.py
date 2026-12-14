@@ -27,7 +27,7 @@ def _store_sorted_misses(miss_items_ptr, num_misses_ptr, s_e, uniq, q_offs, neg_
 
 
 @triton.jit
-def plan_waves_kernel(
+def slot_cache_plan_waves_kernel(
     requested_ids_ptr,
     item_to_slot_ptr,
     item_to_host_ptr,
@@ -172,7 +172,7 @@ def plan_waves_kernel(
 
 
 @triton.jit
-def stage_wave_plan_kernel(
+def slot_cache_stage_wave_plan_kernel(
     miss_items_ptr,
     num_misses_ptr,
     item_to_slot_ptr,

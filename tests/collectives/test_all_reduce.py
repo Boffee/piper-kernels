@@ -447,7 +447,9 @@ def test_barrier_kernel_compiles_zero_spills(target: GPUTarget) -> None:
         "num_slots": 2,
         "is_p2p_push": True,
     }
-    source = ASTSource(collective_kernels.barrier_kernel, sig, constexprs=constexprs, attrs={})
+    source = ASTSource(
+        collective_kernels.collective_barrier_kernel, sig, constexprs=constexprs, attrs={}
+    )
     if target.backend == "hip":
         compiled = triton.compile(source, target=target, options={"num_warps": 1})
         amdgcn = compiled.asm["amdgcn"]
@@ -477,8 +479,8 @@ def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> Non
     wide_i64 = _WideMockTensor(torch.int64)
 
     chunked_binder = create_function_from_signature(
-        collective_kernels.chunked_collective_kernel.signature,
-        collective_kernels.chunked_collective_kernel.params,
+        collective_kernels.collective_chunked_kernel.signature,
+        collective_kernels.collective_chunked_kernel.params,
         backend,
     )
     _, spec_small, _ = chunked_binder(
@@ -538,8 +540,8 @@ def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> Non
     assert spec_small == spec_wide
 
     barrier_binder = create_function_from_signature(
-        collective_kernels.barrier_kernel.signature,
-        collective_kernels.barrier_kernel.params,
+        collective_kernels.collective_barrier_kernel.signature,
+        collective_kernels.collective_barrier_kernel.params,
         backend,
     )
     _, b_small, _ = barrier_binder(
@@ -551,8 +553,8 @@ def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> Non
     assert b_small == b_wide
 
     fused_binder = create_function_from_signature(
-        collective_kernels.all_reduce_fused_rows_kernel.signature,
-        collective_kernels.all_reduce_fused_rows_kernel.params,
+        collective_kernels.collective_all_reduce_fused_rows_kernel.signature,
+        collective_kernels.collective_all_reduce_fused_rows_kernel.params,
         backend,
     )
     _, f_small, _ = fused_binder(

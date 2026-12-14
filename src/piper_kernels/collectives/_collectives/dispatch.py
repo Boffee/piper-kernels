@@ -11,7 +11,11 @@ import triton.language as tl
 from piper_kernels._rms_norm import rms_norm
 from piper_kernels._triton.runtime import cdiv, device_context, launch_serialized_kernel
 
-from .kernels import all_reduce_fused_rows_kernel, barrier_kernel, chunked_collective_kernel
+from .kernels import (
+    collective_all_reduce_fused_rows_kernel,
+    collective_barrier_kernel,
+    collective_chunked_kernel,
+)
 from .validation import AllReduceEpilogue, as_2d_view, can_view_2d_unit_last
 
 _TILE_BYTES = 2048  # 128 threads * 16 bytes (128-bit vector per thread)
@@ -123,7 +127,7 @@ def launch_all_reduce(
     result: torch.Tensor,
     ctx: MailboxLaunchContext,
 ) -> None:
-    """Launch ``chunked_collective_kernel`` (all-reduce) with 128-bit vector scheduling."""
+    """Launch ``collective_chunked_kernel`` (all-reduce) with 128-bit vector scheduling."""
     n_elems = inp.numel()
     elem_bytes = inp.element_size()
     vec_elems = 16 // elem_bytes
@@ -142,7 +146,7 @@ def launch_all_reduce(
     is_single_tile = num_chunks == 1 and n_elems <= num_blocks * block_elems
 
     _launch_collective_kernel(
-        chunked_collective_kernel,
+        collective_chunked_kernel,
         device=inp.device,
         grid=(num_blocks,),
         args=(
@@ -203,7 +207,7 @@ def launch_all_reduce_fused_rows(
     rows: int,
     hidden_dim: int,
 ) -> None:
-    """Launch ``all_reduce_fused_rows_kernel`` (1 CTA/row) on ``inp.device``."""
+    """Launch ``collective_all_reduce_fused_rows_kernel`` (1 CTA/row) on ``inp.device``."""
     inp_2d = as_2d_view(inp, rows, hidden_dim)
     result_2d = as_2d_view(result, rows, hidden_dim)
     residual_2d = (
@@ -241,7 +245,7 @@ def launch_all_reduce_fused_rows(
     sg_row = norm_gate_2d.stride(0) if norm_gate_2d is not None else hidden_dim
 
     _launch_collective_kernel(
-        all_reduce_fused_rows_kernel,
+        collective_all_reduce_fused_rows_kernel,
         device=inp_2d.device,
         grid=(rows,),
         args=(
@@ -336,7 +340,7 @@ def launch_reduce_scatter(
     outer: int,
     inner: int,
 ) -> None:
-    """Launch ``chunked_collective_kernel`` (reduce-scatter) on ``inp.device``."""
+    """Launch ``collective_chunked_kernel`` (reduce-scatter) on ``inp.device``."""
     shard_elems = result.numel()
     elem_bytes = inp.element_size()
     vec_elems = 16 // elem_bytes
@@ -361,7 +365,7 @@ def launch_reduce_scatter(
     sub_slot_units = sub_slot_elems // vec_elems if is_vec16 else sub_slot_elems
 
     _launch_collective_kernel(
-        chunked_collective_kernel,
+        collective_chunked_kernel,
         device=inp.device,
         grid=(num_blocks,),
         args=(
@@ -432,7 +436,7 @@ def launch_all_gather(
     inner_bytes: int,
     skip_self_copy: bool,
 ) -> None:
-    """Launch ``chunked_collective_kernel`` (all-gather) over ``int32`` or ``uint8`` views."""
+    """Launch ``collective_chunked_kernel`` (all-gather) over ``int32`` or ``uint8`` views."""
     inp_u8 = _as_flat_u8(inp)
     result_u8 = _as_flat_u8(result)
     shard_bytes = inp_u8.numel()
@@ -465,7 +469,7 @@ def launch_all_gather(
     )
 
     _launch_collective_kernel(
-        chunked_collective_kernel,
+        collective_chunked_kernel,
         device=inp.device,
         grid=(num_blocks,),
         args=(
@@ -502,9 +506,9 @@ def launch_all_gather(
 
 
 def launch_barrier(ctx: MailboxLaunchContext) -> None:
-    """Launch ``barrier_kernel`` on ``ctx.device``."""
+    """Launch ``collective_barrier_kernel`` on ``ctx.device``."""
     _launch_collective_kernel(
-        barrier_kernel,
+        collective_barrier_kernel,
         device=ctx.device,
         grid=(1,),
         args=(ctx.flag_ptrs, ctx.state, ctx.rank, ctx.flag_row_stride, ctx.timeout_ns),
@@ -525,7 +529,7 @@ def _warmup_chunked_variant(
     constexprs: dict[str, object],
 ) -> None:
     _launch_collective_kernel(
-        chunked_collective_kernel,
+        collective_chunked_kernel,
         device=ctx.device,
         grid=(1,),
         args=(
@@ -574,7 +578,7 @@ def warmup_mailbox_kernels(
     for op in ops:
         if op == "barrier":
             _launch_collective_kernel(
-                barrier_kernel,
+                collective_barrier_kernel,
                 device=ctx.device,
                 grid=(1,),
                 args=(ctx.flag_ptrs, ctx.state, 0, ctx.flag_row_stride, 0),
