@@ -609,12 +609,12 @@ def launch_plan_waves(  # noqa: PLR0913 - validated wave planner launcher ABI
     requested_ids_flat: torch.Tensor,
     item_to_slot: torch.Tensor,
     item_to_host: torch.Tensor,
+    scratch_items: torch.Tensor,
     ewma: torch.Tensor,
     hit_count: torch.Tensor,
     step: torch.Tensor,
     ewma_state: torch.Tensor,
     num_resident: int,
-    num_scratch: int,
     num_host_slots: int,
     slot_base: int,
     update_stats: bool,
@@ -625,6 +625,7 @@ def launch_plan_waves(  # noqa: PLR0913 - validated wave planner launcher ABI
     """Run fused 1-launch O(K) GPU wave planner and return ``(miss_items, num_misses)``."""
     dev = item_to_slot.device
     num_items = int(item_to_slot.shape[0])
+    num_scratch = int(scratch_items.shape[0])
     num_req = int(requested_ids_flat.shape[0])
     miss_cap = min(num_req, num_items)
 
@@ -647,6 +648,7 @@ def launch_plan_waves(  # noqa: PLR0913 - validated wave planner launcher ABI
             requested_ids_flat,
             item_to_slot,
             item_to_host,
+            scratch_items,
             ewma,
             hit_count,
             step,
@@ -656,7 +658,8 @@ def launch_plan_waves(  # noqa: PLR0913 - validated wave planner launcher ABI
             num_misses,
             num_req,
             num_items,
-            num_resident + num_scratch,
+            num_resident,
+            num_scratch,
             num_host_slots,
             slot_base,
             miss_cap,

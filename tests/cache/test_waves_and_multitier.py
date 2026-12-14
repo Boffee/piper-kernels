@@ -689,6 +689,15 @@ def test_gpu_prefill_waves_parity_and_edge_cases() -> None:
         assert torch.equal(plan_g.miss_items, plan_r.miss_items)
         assert torch.equal(plan_g.num_misses, plan_r.num_misses)
         _assert_multitier_caches_equal(gpu_c, ref_c)
+        # cache_plan_waves_ unconditionally clears stale persistent scratch mappings up front
+        # so Wave 0 stays strictly resident-only and previously-scratched items become misses.
+        assert torch.all(gpu_c.directory_tensors()[3] == -1)
+        assert torch.all(gpu_c.item_to_slot < gpu_c.num_resident)
+        planned_set = set(plan_g.miss_items[: int(plan_g.num_misses.item())].cpu().tolist())
+        req_set = set(req.reshape(-1).cpu().tolist())
+        for warm_id in (4, 20):
+            if warm_id in req_set:
+                assert warm_id in planned_set
 
         res_before = gpu_c.directory_tensors()[2].clone()
         n_misses = int(plan_g.num_misses.item())
@@ -744,6 +753,10 @@ def test_gpu_waves_empty_guards_and_clear_scratch() -> None:
     )
     with torch.inference_mode():
         res_before = gpu_c.directory_tensors()[2].clone()
+        # Populate persistent scratch, then verify even empty cache_plan_waves_ clears it.
+        cache_fetch_(torch.tensor([2, 3], dtype=torch.int32, device=dev), gpu_c, promote=False)
+        assert torch.any(gpu_c.directory_tensors()[3] >= 0)
+        assert torch.any(gpu_c.item_to_slot >= gpu_c.num_resident)
         ewma_before = gpu_c.directory_tensors()[4].clone()
         step_before = gpu_c.directory_tensors()[6].clone()
         empty_plan = cache_plan_waves_(
@@ -751,9 +764,19 @@ def test_gpu_waves_empty_guards_and_clear_scratch() -> None:
         )
         assert empty_plan.miss_items.shape == (0,)
         assert int(empty_plan.num_misses.item()) == 0
+        assert torch.all(gpu_c.directory_tensors()[3] == -1)
+        assert torch.all(gpu_c.item_to_slot < gpu_c.num_resident)
         assert torch.all(cache_stage_wave_(empty_plan, gpu_c, 0) == -1)
         assert torch.equal(gpu_c.directory_tensors()[4], ewma_before)
         assert torch.equal(gpu_c.directory_tensors()[6], step_before)
+
+        # requested_ids must not alias mutated item_to_slot or scratch_items (even when
+        # update_stats=False).
+        for upd_flag in (False, True):
+            with pytest.raises(ValueError, match="alias"):
+                cache_plan_waves_(gpu_c.item_to_slot, gpu_c, update_stats=upd_flag)
+            with pytest.raises(ValueError, match="alias"):
+                cache_plan_waves_(gpu_c.directory_tensors()[3], gpu_c, update_stats=upd_flag)
 
         # Empty request with update_stats=True still advances step and global inverse-scale.
         empty_upd = cache_plan_waves_(
@@ -805,6 +828,11 @@ def _snapshot_scratch_half(cache: SlotCache, which: int) -> tuple[torch.Tensor, 
     return meta_snap, bs_snaps
 
 
+def _assert_scratch_cleared(cache: SlotCache) -> None:
+    assert torch.all(cache.directory_tensors()[3] == -1)
+    assert torch.all(cache.item_to_slot < cache.slot_base + cache.num_resident)
+
+
 def _assert_half_snap_equal(
     actual: tuple[torch.Tensor, list[torch.Tensor]],
     expected: tuple[torch.Tensor, list[torch.Tensor]],
@@ -840,7 +868,12 @@ def test_gpu_double_buffered_waves_parity_and_half_isolation() -> None:
         req = torch.arange(num_items, dtype=torch.int32, device=dev)
         plan_g = cache_plan_waves_(req, gpu_c, update_stats=True, decay=0.95)
         plan_r = cache_plan_waves_reference_(req, ref_c, update_stats=True, decay=0.95)
+        assert torch.equal(plan_g.miss_items, plan_r.miss_items)
+        assert torch.equal(plan_g.num_misses, plan_r.num_misses)
+        _assert_scratch_cleared(gpu_c)
+        _assert_multitier_caches_equal(gpu_c, ref_c)
         n_misses = int(plan_g.num_misses.item())
+        assert n_misses == gpu_c.num_host_slots
         n_waves = (n_misses + half - 1) // half
         assert n_waves >= 6
 
@@ -895,18 +928,52 @@ def test_gpu_double_buffered_waves_parity_and_half_isolation() -> None:
                 assert torch.all(
                     gpu_c.directory_tensors()[3][active * half : (active + 1) * half] == -1
                 )
-                if w == 0:
-                    assert torch.all(scr_other_before >= 0)
-                elif w >= 2:
-                    assert torch.equal(gpu_c.item_to_slot, i2s_before)
+                assert torch.equal(gpu_c.item_to_slot, i2s_before)
             else:
                 assert not mapped
                 _assert_half_snap_equal(_snapshot_scratch_half(gpu_c, active), active_before)
                 assert torch.equal(gpu_c.item_to_slot, i2s_before)
 
         assert len(seen_staged) == n_misses
-        assert torch.all(gpu_c.directory_tensors()[3] == -1)
-        assert torch.all(gpu_c.item_to_slot < num_res)
+        _assert_scratch_cleared(gpu_c)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_stage_wave_double_buffer_defensive_half_clear() -> None:
+    """Verify cache_stage_wave_(double_buffer=True) clears only the active scratch half."""
+    dev = torch.device("cuda:0")
+    gpu_c, ref_c, _, _, _, _, _ = _make_multitier_pair(
+        tier_res=(4, 4),
+        tier_host=(12, 10),
+        tier_bs_bytes=(384, 1024),
+        num_scratch=4,
+        meta_bytes=128,
+        guard_bytes=64,
+        device=dev,
+        seed=813,
+    )
+    num_items, half = gpu_c.num_items, gpu_c.num_scratch // 2
+    with torch.inference_mode():
+        warm_ids = torch.tensor([4, 5, 20, 21], dtype=torch.int32, device=dev)
+        cache_fetch_(warm_ids, gpu_c, promote=False)
+        cache_fetch_reference_(warm_ids, ref_c, promote=False)
+        assert torch.all(gpu_c.directory_tensors()[3] >= 0)
+        synth_items = torch.full((num_items,), -1, dtype=torch.int32, device=dev)
+        synth_items[:2] = torch.tensor([6, 7], dtype=torch.int32, device=dev)
+        synth_plan = WavePlan(
+            miss_items=synth_items, num_misses=torch.tensor([2], dtype=torch.int32, device=dev)
+        )
+        h1_snap = _snapshot_scratch_half(gpu_c, 1)
+        scr_h1 = gpu_c.directory_tensors()[3][half:].clone()
+        wm0_g = cache_stage_wave_(synth_plan, gpu_c, 0, double_buffer=True)
+        wm0_r = cache_stage_wave_reference_(synth_plan, ref_c, 0, double_buffer=True)
+        assert torch.equal(wm0_g, wm0_r)
+        _assert_multitier_caches_equal(gpu_c, ref_c)
+        assert torch.all(gpu_c.directory_tensors()[3][:half] == -1)
+        assert torch.equal(gpu_c.directory_tensors()[3][half:], scr_h1)
+        assert torch.all(scr_h1 >= 0)
+        _assert_half_snap_equal(_snapshot_scratch_half(gpu_c, 1), h1_snap)
 
 
 @pytest.mark.gpu
@@ -1571,7 +1638,15 @@ def test_gpu_ping_pong_double_buffer_async_overlap_and_graph() -> None:
                 torch.int32
             ),
         )
+        # Continuous-batching transitions: interleave cache_fetch_() (populating persistent
+        # scratch) before each captured 2-stream Wave 0 || Stage 0 graph replay without calling
+        # clear_scratch_(); cache_plan_waves_ clears stale scratch in-kernel so Wave 0 stays
+        # strictly resident-only and never races with Stage 0.
+        stale_fetch_ids = torch.tensor([4, 5, 16, 17, 18, 19], dtype=torch.int32, device=dev)
         for case_ids in cases:
+            cache_fetch_(stale_fetch_ids, cache, promote=False)
+            assert torch.any(cache.directory_tensors()[3] >= 0)
+            assert torch.any(cache.item_to_slot >= cache.num_resident)
             ids_buf.copy_(case_ids)
             graph.replay()
             torch.cuda.synchronize()
@@ -1632,9 +1707,25 @@ def test_gpu_two_bucket_caches_compose_waves() -> None:
         initial_host_items=[10, 11, 12, 13, 14, 15],
     )
     with torch.inference_mode():
+        # Populate scratch in both buckets on the shared item_to_slot table; clearing in c_small
+        # via cache_plan_waves_ must leave c_large's scratch and resident mappings untouched.
+        cache_fetch_(torch.tensor([2, 3], dtype=torch.int32, device=dev), c_small, promote=False)
+        cache_fetch_(torch.tensor([10, 11], dtype=torch.int32, device=dev), c_large, promote=False)
+        assert torch.all(c_small.directory_tensors()[3] >= 0)
+        assert torch.all(c_large.directory_tensors()[3] >= 0)
+        large_scr_slots = shared_i2s[10:12].clone()
+        assert torch.all(large_scr_slots >= 6)
+
         req_all = torch.arange(num_items, dtype=torch.int32, device=dev)
         p_s = cache_plan_waves_(req_all, c_small, update_stats=True)
+        assert torch.all(c_small.directory_tensors()[3] == -1)
+        assert torch.all(shared_i2s[2:4] == -1)
+        assert torch.equal(shared_i2s[10:12], large_scr_slots)
+        assert torch.all(c_large.directory_tensors()[3] >= 0)
+
         p_l = cache_plan_waves_(req_all, c_large, update_stats=True)
+        assert torch.all(c_large.directory_tensors()[3] == -1)
+        assert torch.all(shared_i2s[10:12] == -1)
         assert int(p_s.num_misses.item()) == 6
         assert int(p_l.num_misses.item()) == 6
         exp_large_res = torch.tensor([4, 5], dtype=torch.int32, device=dev)
@@ -1806,12 +1897,12 @@ def test_gpu_waves_and_multitier_opcheck() -> None:
                     req_op,
                     i2s,
                     i2h,
+                    scr,
                     ewma,
                     hits,
                     step,
                     ewma_state,
                     gpu_c.num_resident,
-                    gpu_c.num_scratch,
                     gpu_c.num_host_slots,
                     gpu_c.slot_base,
                     upd_flag,
@@ -2089,10 +2180,15 @@ def test_gpu_plan_waves_global_bank_single_launch_and_graph() -> None:
     )
     req_m1 = torch.tensor([[0, 1, 2, 1024, 5000, 10239, 5000, 3]], dtype=torch.int32, device=dev)
     with torch.inference_mode():
+        cache_fetch_(
+            torch.tensor([1024, 5000], dtype=torch.int32, device=dev), global_c, promote=False
+        )
+        assert torch.any(global_c.directory_tensors()[3] >= 0)
         with capture_triton_launches() as launched:
             p_m1 = cache_plan_waves_(req_m1, global_c, update_stats=True, decay=0.99)
             torch.cuda.synchronize()
         assert launched == ["slot_cache_plan_waves_kernel"]
+        assert torch.all(global_c.directory_tensors()[3] == -1)
         assert p_m1.miss_items.shape == (8,)
         assert int(p_m1.num_misses.item()) == 3
         assert p_m1.miss_items.cpu().tolist() == [1024, 5000, 10239, -1, -1, -1, -1, -1]
@@ -2102,9 +2198,14 @@ def test_gpu_plan_waves_global_bank_single_launch_and_graph() -> None:
         with torch.cuda.graph(graph):
             gp = cache_plan_waves_(req_buf, global_c, update_stats=True, decay=0.99)
         torch.cuda.synchronize()
+        cache_fetch_(
+            torch.tensor([2000, 3000], dtype=torch.int32, device=dev), global_c, promote=False
+        )
+        assert torch.any(global_c.directory_tensors()[3] >= 0)
         req_buf.copy_(torch.tensor([[10, 20, 30, 40, 2000, 3000, 4000, 5000]], dtype=torch.int32))
         graph.replay()
         torch.cuda.synchronize()
+        assert torch.all(global_c.directory_tensors()[3] == -1)
         assert int(gp.num_misses.item()) == 4
         assert gp.miss_items.cpu().tolist() == [2000, 3000, 4000, 5000, -1, -1, -1, -1]
 
