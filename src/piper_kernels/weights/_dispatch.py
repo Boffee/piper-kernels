@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,20 +58,13 @@ class GatherSlotSpan:
         )
 
 
-type ColSliceSlot = SlotSpan | StridedSlotSpan | GatherSlotSpan | None
+type SliceSpan = SlotSpan | StridedSlotSpan | GatherSlotSpan | None
 
 
-class RowSlicePlan(NamedTuple):
-    """Contiguous row-slice projection across all present storage slots and metadata."""
+class SlicePlan(NamedTuple):
+    """Per-slot storage slice projection and ``from_storage``-compatible metadata."""
 
-    slots: Mapping[str, SlotSpan | None]
-    metadata: Mapping[str, object]
-
-
-class ColSlicePlan(NamedTuple):
-    """Column-slice projection across all present storage slots and metadata."""
-
-    slots: Mapping[str, ColSliceSlot]
+    slots: Mapping[str, SliceSpan]
     metadata: Mapping[str, object]
 
 
@@ -231,6 +225,33 @@ def validate_col_slice_bounds(
     )
     metadata: dict[str, object] = dict(weight._export_metadata())
     return rows, cols, validated_cpu, metadata
+
+
+def fixed_slot_slice_plans(
+    exported: Mapping[str, torch.Tensor],
+    metadata: Mapping[str, object],
+    indices: Sequence[int],
+    *,
+    skip: frozenset[str] = frozenset(),
+    extra_slots: Callable[[int], Mapping[str, SliceSpan]] | None = None,
+) -> tuple[SlicePlan, ...]:
+    """Build contiguous 3-D→2-D slot slice plans from leading-dim ``num_slots`` storage tensors."""
+    slot_specs = tuple(
+        (name, inner_shape, math.prod(inner_shape))
+        for name, tensor in exported.items()
+        if name not in skip
+        for inner_shape in (tuple(int(d) for d in tensor.shape[1:]),)
+    )
+    plans: list[SlicePlan] = []
+    for index in indices:
+        slots: dict[str, SliceSpan] = {
+            name: SlotSpan(index * inner_numel, inner_shape)
+            for name, inner_shape, inner_numel in slot_specs
+        }
+        if extra_slots is not None:
+            slots.update(extra_slots(index))
+        plans.append(SlicePlan(slots=slots, metadata=dict(metadata)))
+    return tuple(plans)
 
 
 def strided_2d_slot_span(
@@ -795,7 +816,7 @@ class QuantizedWeight(torch.Tensor):
         end: int,
         *,
         cpu_slots: Mapping[str, torch.Tensor] | None = None,
-    ) -> RowSlicePlan:
+    ) -> SlicePlan:
         """Compute contiguous per-slot element spans for logical output rows ``[start, end)``."""
         del start, end, cpu_slots
         raise NotImplementedError(
@@ -808,10 +829,112 @@ class QuantizedWeight(torch.Tensor):
         end: int,
         *,
         cpu_slots: Mapping[str, torch.Tensor] | None = None,
-    ) -> ColSlicePlan:
+    ) -> SlicePlan:
         """Compute per-slot element spans for logical input columns ``[start, end)``."""
         del start, end, cpu_slots
         raise NotImplementedError(f"{type(self).__name__} does not implement column slicing")
+
+    def _slot_slice_plans(
+        self,
+        indices: Sequence[int],
+        *,
+        exported: Mapping[str, torch.Tensor],
+        cpu_slots: Mapping[str, torch.Tensor] | None,
+        metadata: Mapping[str, object],
+    ) -> tuple[SlicePlan, ...]:
+        del indices, exported, cpu_slots, metadata
+        raise NotImplementedError(f"{type(self).__name__} does not implement 3-D slot slicing")
+
+    def slot_slice_plans(
+        self,
+        indices: Sequence[int] | None = None,
+        *,
+        cpu_slots: Mapping[str, torch.Tensor] | None = None,
+    ) -> tuple[SlicePlan, ...]:
+        """Compute contiguous 3-D→2-D slot slice plans for ``indices`` (default all slots)."""
+        if type(self)._slot_slice_plans is QuantizedWeight._slot_slice_plans:
+            raise NotImplementedError(f"{type(self).__name__} does not implement 3-D slot slicing")
+        require_untransposed(self, "slot_slice_plans")
+        if self.ndim != 3:
+            raise NotImplementedError(
+                f"{type(self).__name__} slot_slice_plans requires a 3-D weight"
+            )
+        self._validate_storage_for_export()
+        exported = self._export_storage_tensors()
+        if any(not tensor.is_contiguous() for tensor in exported.values()):
+            raise ValueError(
+                f"{type(self).__name__} slot_slice_plans requires contiguous 3-D storage"
+            )
+        num_slots = int(self.shape[0])
+        resolved_indices: Sequence[int]
+        if indices is None:
+            resolved_indices = range(num_slots)
+        elif isinstance(indices, range):
+            if len(indices) > 0:
+                lo, hi = min(indices[0], indices[-1]), max(indices[0], indices[-1])
+                if lo < 0 or hi >= num_slots:
+                    bad = lo if lo < 0 else hi
+                    raise ValueError(
+                        f"{type(self).__name__} slot_slice_plans requires 0 <= index < "
+                        f"{num_slots}, got {bad}"
+                    )
+            resolved_indices = indices
+        else:
+            if not isinstance(indices, Sequence) or isinstance(indices, (str, bytes, bytearray)):
+                raise TypeError(
+                    "slot_slice_plans indices must be a sequence of concrete integers or None"
+                )
+            resolved_list = tuple(indices)
+            for idx in resolved_list:
+                if type(idx) is not int:
+                    raise TypeError("slot_slice_plans indices must contain concrete integers")
+                if idx < 0 or idx >= num_slots:
+                    raise ValueError(
+                        f"{type(self).__name__} slot_slice_plans requires 0 <= index < "
+                        f"{num_slots}, got {idx}"
+                    )
+            resolved_indices = resolved_list
+        return self._slot_slice_plans(
+            resolved_indices,
+            exported=exported,
+            cpu_slots=cpu_slots,
+            metadata=self._export_metadata(),
+        )
+
+    def _align_storage_layout(self, target: QuantizedWeight) -> Self:
+        del target
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement storage layout alignment"
+        )
+
+    def align_storage_layout(self, target: QuantizedWeight) -> Self:
+        """Return a weight sharing this weight's storage aligned to ``target``'s storage layout."""
+        if type(self)._align_storage_layout is QuantizedWeight._align_storage_layout:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement storage layout alignment"
+            )
+        require_untransposed(self, "align_storage_layout")
+        self._validate_storage_for_export()
+        if not isinstance(target, QuantizedWeight):
+            raise TypeError(
+                f"{type(self).__name__} align_storage_layout target must be a QuantizedWeight, "
+                f"got {type(target).__name__}"
+            )
+        require_untransposed(target, "align_storage_layout")
+        target._validate_storage_for_export()
+        if type(target) is not type(self):
+            raise ValueError(
+                f"{type(self).__name__} align_storage_layout requires matching weight format, "
+                f"got {type(target).__name__}"
+            )
+        weight_meta = self._export_metadata()
+        target_meta = target._export_metadata()
+        if weight_meta != target_meta:
+            raise ValueError(
+                f"{type(self).__name__} align_storage_layout requires matching quantization "
+                f"metadata: {weight_meta} vs {target_meta}"
+            )
+        return self._align_storage_layout(target)
 
     def empty_active[TargetTensor: torch.Tensor](
         self,
@@ -1055,14 +1178,14 @@ QuantizedWeight.implements_torch_function(torch._has_compatible_shallow_copy_typ
 
 
 __all__ = [
-    "ColSlicePlan",
-    "ColSliceSlot",
     "GatherSlotSpan",
     "QuantizedWeight",
-    "RowSlicePlan",
+    "SlicePlan",
+    "SliceSpan",
     "SlotSpan",
     "StridedSlotSpan",
     "WeightCapabilities",
+    "fixed_slot_slice_plans",
     "is_slot_contiguous",
     "require_untransposed",
     "strided_2d_slot_span",
