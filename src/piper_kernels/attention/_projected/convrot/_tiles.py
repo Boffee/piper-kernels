@@ -1,7 +1,6 @@
 """Pure Triton JIT tile projection, RMSNorm, and split-half RoPE helpers."""
 
 # Triton JIT launch options and constexpr parameters are not ordinary Python types.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportCallIssue=false, reportGeneralTypeIssues=false
 
 from __future__ import annotations

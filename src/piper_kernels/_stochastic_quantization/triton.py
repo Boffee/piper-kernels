@@ -5,10 +5,6 @@ A caller draws with :func:`random_uniform` by logical element offset, so a
 kernel's launch geometry cannot change which values it samples.
 """
 
-# Triton JIT helper signatures intentionally use untyped tensor parameters
-# and upper-case constexpr names.
-# ruff: noqa: N803
-
 import triton
 import triton.language as tl
 
@@ -25,11 +21,11 @@ def stochastic_round_to_int(
     deterministic,
     seed,
     offsets,
-    QMIN: tl.constexpr,
-    QMAX: tl.constexpr,
+    qmin: tl.constexpr,
+    qmax: tl.constexpr,
 ):
     """Round finite interior values to adjacent integers."""
-    interior = (values > QMIN) & (values < QMAX)
+    interior = (values > qmin) & (values < qmax)
     safe = tl.where(interior, values, 0.0)
     lower = tl.floor(safe)
     probability = safe - lower

@@ -1,7 +1,6 @@
 """NVIDIA PTX byte-sum, bitfield, and Fix8+Rnd ISA primitives for Trellis v4 decoding."""
 
 # Triton/Gluon's JIT decorator and inline PTX intrinsic signatures are not fully typed.
-# ruff: noqa: ANN001, ANN202
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportAttributeAccessIssue=false, reportGeneralTypeIssues=false
 # pyright: reportIndexIssue=false, reportOperatorIssue=false, reportReturnType=false

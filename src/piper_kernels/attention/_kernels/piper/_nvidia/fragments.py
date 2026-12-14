@@ -1,7 +1,6 @@
 """Shared NVIDIA matrix products and packed arithmetic for dense and sparse Piper."""
 
 # Gluon device values and inline-assembly signatures are not Python values.
-# ruff: noqa: ANN001, ANN202
 # pyright: reportArgumentType=false, reportCallIssue=false
 
 from triton.experimental import gluon

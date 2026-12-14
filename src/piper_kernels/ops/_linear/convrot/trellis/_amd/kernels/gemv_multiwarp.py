@@ -13,7 +13,6 @@ for ``block_size == 256`` and ``M = 1..4`` while preserving bit-exact ``ConvRotI
 """
 
 # Gluon JIT kernels and constexpr signatures are not fully modeled by static type checkers.
-# ruff: noqa: PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 # pyright: reportReturnType=false

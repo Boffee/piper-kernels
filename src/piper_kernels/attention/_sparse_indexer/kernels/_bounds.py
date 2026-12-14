@@ -1,7 +1,6 @@
 """Shared Triton scalar-promotion, visibility-bound, and open-tail helpers."""
 
-# Triton JIT helpers use uppercase constexpr conventions.
-# ruff: noqa: N803
+# Triton JIT helpers use untyped pointer and constexpr signatures not modeled by static type stubs.
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -57,25 +56,25 @@ def _load_row_bounds(
     q_offsets_ptr,
     num_key_blocks_ptr,
     q_offset_scalar,
-    K_blocks,
+    k_blocks,
     k_group,
     window_left,
     eff_right,
-    HAS_Q_OFFSETS: tl.constexpr,
-    HAS_NUM_KEY_BLOCKS: tl.constexpr,
+    has_q_offsets: tl.constexpr,
+    has_num_key_blocks: tl.constexpr,
 ):
     """Load per-row offset/valid block count and resolve int64 visibility bounds."""
-    k_blocks_i64 = _as_i64(K_blocks)
+    k_blocks_i64 = _as_i64(k_blocks)
     k_group_i64 = _as_i64(k_group)
     win_l_i64 = _as_i64(window_left)
     eff_r_i64 = _as_i64(eff_right)
 
-    if HAS_Q_OFFSETS:
+    if has_q_offsets:
         q_off = tl.load(q_offsets_ptr + pid_b).to(tl.int64)
     else:
         q_off = _as_i64(q_offset_scalar)
 
-    if HAS_NUM_KEY_BLOCKS:
+    if has_num_key_blocks:
         avail = tl.minimum(
             tl.maximum(tl.load(num_key_blocks_ptr + pid_b).to(tl.int64), 0), k_blocks_i64
         )

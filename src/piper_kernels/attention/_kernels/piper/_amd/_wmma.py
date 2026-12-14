@@ -1,7 +1,6 @@
 """Shared dense/sparse RDNA4 WMMA for transposed QK/PV fragments."""
 
 # Gluon device function types are not represented by Python annotations.
-# ruff: noqa: ANN001, ANN202
 # pyright: reportArgumentType=false, reportAssignmentType=false
 # pyright: reportCallIssue=false
 

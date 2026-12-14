@@ -1,7 +1,6 @@
 """Shared vectorized 8-warp RDNA4 Gluon quantization primitives for Q, K1024, and V1024."""
 
 # Gluon device parameters, layouts, and static tuples are not Python runtime values.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 

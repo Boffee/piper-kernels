@@ -1,7 +1,6 @@
 """Shared four-wave Q64 fragments for RDNA4 dense and sparse Piper."""
 
 # Gluon device parameters, layouts and static tuples are not Python values.
-# ruff: noqa: ANN001, ANN202
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false
 

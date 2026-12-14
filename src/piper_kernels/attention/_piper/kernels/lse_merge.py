@@ -1,7 +1,6 @@
 """Pure Triton JIT kernel for fused multi-wave attention LSE merge."""
 
 # Triton JIT kernels do not use Python runtime type annotations or narrow signatures.
-# ruff: noqa: PLR0124
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false
 
 from __future__ import annotations
@@ -61,7 +60,7 @@ def _reduce_wave_lse(
     is_contiguous: tl.constexpr,
 ):
     lse = _load_wave_lse(lse_ptr, row, idx, sl, is_contiguous)
-    is_nan = (lse != lse) | (lse == float("inf"))
+    is_nan = (lse != lse) | (lse == float("inf"))  # noqa: PLR0124 - IEEE-754 NaN check
     valid = (lse != -float("inf")) & (~is_nan)
     has_nan = has_nan | is_nan
     has_any = has_any | valid
@@ -150,7 +149,7 @@ def _accum_wave_out(
 
 
 @triton.jit(do_not_specialize=["dim1", "dim2", "dim3", "head_dim"])
-def piper_merge_two_waves_kernel(  # noqa: PLR0912, PLR0915
+def piper_merge_two_waves_kernel(
     out_dst_ptr,
     lse_dst_ptr,
     out_0_ptr,
@@ -334,7 +333,7 @@ def piper_merge_two_waves_kernel(  # noqa: PLR0912, PLR0915
 
     if has_sink:
         s_val = _load_wave_lse(sinks_ptr, row, idx, (ss0, ss1, ss2, ss3), is_contiguous)
-        s_nan = (s_val != s_val) | (s_val == float("inf"))
+        s_nan = (s_val != s_val) | (s_val == float("inf"))  # noqa: PLR0124 - IEEE-754 NaN check
         s_valid = (s_val != -float("inf")) & (~s_nan)
         has_nan = has_nan | s_nan
         max_l = tl.maximum(max_l, tl.where(s_valid, s_val, -float("inf")))

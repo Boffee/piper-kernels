@@ -1,7 +1,6 @@
 """Acceptance, residual-sample, and fallback kernels for stateless ``speculative_verify``."""
 
 # Triton JIT kernels use constexpr/layout patterns not modeled by static type stubs.
-# ruff: noqa: PLR0912, PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false
 # pyright: reportOperatorIssue=false, reportReturnType=false

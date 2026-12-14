@@ -16,7 +16,6 @@ in the prologue, bit for bit as the Sage per-thread Q kernel does.
 """
 
 # Gluon exposes low-level signatures that are not fully modeled by type checkers.
-# ruff: noqa: PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportIndexIssue=false, reportAttributeAccessIssue=false
 # Masks exist only in the masked constexpr branch that also reads them.
@@ -337,7 +336,7 @@ def _compute_chunk_k_bias(
         "window_right",
     ]
 )
-def piper_attention_nvidia_kernel(  # noqa: C901, PLR0912 - constexpr launch variants
+def piper_attention_nvidia_kernel(  # noqa: C901 - constexpr launch variants
     query_ptr,
     key_ptr,
     value_ptr,

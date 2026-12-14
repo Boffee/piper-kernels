@@ -1,7 +1,6 @@
 """Pure NVIDIA SM80+ Gluon ``dp4a`` W8A8 MoE GEMV kernels (Trellis v4)."""
 
 # Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
-# ruff: noqa: PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false
 # pyright: reportIndexIssue=false, reportOperatorIssue=false

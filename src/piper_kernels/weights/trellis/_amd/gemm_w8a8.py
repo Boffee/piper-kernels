@@ -1,7 +1,6 @@
 """Shared AMD RDNA4 Gluon LDS W8A8 WMMA tile matmul engine for Trellis v4."""
 
 # Gluon exposes low-level layouts and inline-GCN signatures not modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0912, PLR0913, PLR0915, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false
 # pyright: reportOperatorIssue=false, reportReturnType=false

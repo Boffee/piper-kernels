@@ -12,7 +12,6 @@ one ``is_final: gl.constexpr`` pair-step helper.
 """
 
 # Gluon exposes low-level signatures that are not fully modeled by type checkers.
-# ruff: noqa: PLR0912, PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportIndexIssue=false
 

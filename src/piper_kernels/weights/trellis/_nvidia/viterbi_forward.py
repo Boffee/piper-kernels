@@ -28,9 +28,7 @@ wave-tail stalls):
   (2-bit packed for ``k == 2``).
 """
 
-# Kernel constexprs are short upper-case names (L = state_bits, K = step_bits). Gluon's
-# frontend has no starred unpacking, so per-pair tuples grow by concatenation.
-# ruff: noqa: N803, N806, RUF005, ANN001, ANN202, PLR0912, PLR0913, PLR0915, PLR0917
+# Gluon's frontend has no starred unpacking, so per-pair tuples grow by concatenation.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false
 # pyright: reportAttributeAccessIssue=false, reportOperatorIssue=false
@@ -89,38 +87,40 @@ _PACK_W_BLOCK = 128
 
 
 @gluon.constexpr_function
-def _butterfly_steps(L: int, K: int, PAIRS: int) -> int:
+def _butterfly_steps(state_bits: int, step_bits: int, pairs: int) -> int:
     """Steps fused inside SMEM per outer butterfly tile (0 = pure SMEM, no global ping-pong)."""
-    out_bits = L - K
-    if ((1 << out_bits) * PAIRS) <= _SMEM_MAX_CAP_PAIRS:
+    out_bits = state_bits - step_bits
+    if ((1 << out_bits) * pairs) <= _SMEM_MAX_CAP_PAIRS:
         return 0
-    if K >= 5:
+    if step_bits >= 5:
         return 1
-    m = (8 + K - 1) // K
-    while m * K >= out_bits or ((1 << (m * K)) * PAIRS) > _SMEM_MAX_CAP_PAIRS:
+    m = (8 + step_bits - 1) // step_bits
+    while m * step_bits >= out_bits or ((1 << (m * step_bits)) * pairs) > _SMEM_MAX_CAP_PAIRS:
         m -= 1
     return m if m >= 1 else 1
 
 
 @gluon.constexpr_function
-def _butterfly_groups(L: int, K: int, M_STEPS: int, PAIRS: int, THREADS: int) -> int:
+def _butterfly_groups(
+    state_bits: int, step_bits: int, m_steps: int, pairs: int, threads: int
+) -> int:
     """Power-of-2 concurrent outer butterfly tiles processed per CTA inside 64 KiB SMEM."""
-    if M_STEPS == 0:
+    if m_steps == 0:
         return 1
-    out_bits = L - K
-    tile_bits = M_STEPS * K
-    smem_phases = 1 if M_STEPS == 1 else 2
-    max_smem_g = (2 * _SMEM_MAX_CAP_PAIRS) // (smem_phases * (1 << tile_bits) * PAIRS)
-    max_warps = THREADS // 32
+    out_bits = state_bits - step_bits
+    tile_bits = m_steps * step_bits
+    smem_phases = 1 if m_steps == 1 else 2
+    max_smem_g = (2 * _SMEM_MAX_CAP_PAIRS) // (smem_phases * (1 << tile_bits) * pairs)
+    max_warps = threads // 32
     max_outer = 1 << (out_bits - tile_bits)
     limit = min(max_smem_g, max_warps, max_outer)
     return 1 << (limit.bit_length() - 1)
 
 
 @gluon.constexpr_function
-def _geometry(L: int, K: int) -> tuple[int, int]:
+def _geometry(state_bits: int, step_bits: int) -> tuple[int, int]:
     """Large-batch ``(threads, max_pairs_per_cta)`` for ``(L, K)`` (power-of-2 pairs)."""
-    cap_bits = L - K
+    cap_bits = state_bits - step_bits
     if cap_bits >= 15:
         return (512, 4)
     if cap_bits >= 11:
@@ -129,18 +129,18 @@ def _geometry(L: int, K: int) -> tuple[int, int]:
         return (256, 8)
     if cap_bits >= 8:
         return (256, 16)
-    if cap_bits == 7 or (cap_bits == 6 and K >= 10):
+    if cap_bits == 7 or (cap_bits == 6 and step_bits >= 10):
         return (128, 16)
     return (32 if cap_bits == 0 else 64, 16)
 
 
-def _threads_for_schedule(L: int, K: int, pairs: int) -> int:
+def _threads_for_schedule(state_bits: int, step_bits: int, pairs: int) -> int:
     """Zero-spill CTA thread count for ``(L, K, pairs)``."""
-    if _butterfly_steps(L, K, pairs) > 0:
+    if _butterfly_steps(state_bits, step_bits, pairs) > 0:
         return 512
-    if L != 18 or pairs >= 8:
-        return _geometry(L, K)[0]
-    if pairs == 4 and K >= 9:
+    if state_bits != 18 or pairs >= 8:
+        return _geometry(state_bits, step_bits)[0]
+    if pairs == 4 and step_bits >= 9:
         return 512
     return 1024
 
@@ -170,13 +170,13 @@ def _select_schedule(
 
 
 @gluon.constexpr_function
-def _smem_2level_chunk(L: int, K: int, pairs: int, min_only: bool) -> int:
+def _smem_2level_chunk(state_bits: int, step_bits: int, pairs: int, min_only: bool) -> int:
     """Chunk size for bit-exact 2-level SMEM argmin (0 = direct 1-level update)."""
-    if min_only or L != 18 or K < 9:
+    if min_only or state_bits != 18 or step_bits < 9:
         return 0
-    if K == 9:
+    if step_bits == 9:
         return 4
-    if K == 10:
+    if step_bits == 10:
         return 8
     return 16 if pairs >= 8 else 8
 
@@ -329,16 +329,16 @@ def _merge_shfl_cost_asm(mask_val: int) -> str:
 
 
 @gluon.jit
-def _thread_index(THREADS: gl.constexpr):
+def _thread_index(threads: gl.constexpr):
     """Read ``%tid.x`` inside each step so LLVM keeps address registers local."""
     tid = gl.inline_asm(
         "mov.u32 $0, %tid.x;",
         ("=r",),
         [],
-        gl.distributed_type(gl.int32, [THREADS], _thread_layout(THREADS)),
+        gl.distributed_type(gl.int32, [threads], _thread_layout(threads)),
         is_pure=False,
     )
-    return tid & (THREADS - 1)
+    return tid & (threads - 1)
 
 
 @gluon.jit
@@ -375,24 +375,24 @@ def _st_vec_asm(
 
 @gluon.constexpr_function
 def _st_vec_cons(n: int, shared: bool, predicated: bool) -> tuple[str, ...]:
-    return ("r" if shared else "l",) + ("r",) * (n + (1 if predicated else 0))
+    return ("r" if shared else "l", *(("r",) * (n + (1 if predicated else 0))))
 
 
 @gluon.jit
 def _load_u32_vec(
     addr,
-    N: gl.constexpr,
+    n: gl.constexpr,
     offset: gl.constexpr,
-    SHARED: gl.constexpr,
-    STREAMING: gl.constexpr = False,
+    shared: gl.constexpr,
+    streaming: gl.constexpr = False,
 ):
-    asm: gl.constexpr = _ld_vec_spec(N, offset, SHARED, STREAMING)[0]
-    cons: gl.constexpr = _ld_vec_spec(N, offset, SHARED, STREAMING)[1]
-    if N == 1:
+    asm: gl.constexpr = _ld_vec_spec(n, offset, shared, streaming)[0]
+    cons: gl.constexpr = _ld_vec_spec(n, offset, shared, streaming)[1]
+    if n == 1:
         return (
             gl.inline_asm_elementwise(asm, cons, [addr], dtype=gl.uint32, is_pure=False, pack=1),
         )
-    elif N == 2:
+    elif n == 2:
         return gl.inline_asm_elementwise(
             asm, cons, [addr], dtype=(gl.uint32, gl.uint32), is_pure=False, pack=1
         )
@@ -409,23 +409,23 @@ def _load_u32_vec(
 
 @gluon.jit
 def _store_u32_vec(
-    addr, vals, start: gl.constexpr, N: gl.constexpr, offset: gl.constexpr,
-    SHARED: gl.constexpr, keep, PREDICATED: gl.constexpr, STREAMING: gl.constexpr = False,
+    addr, vals, start: gl.constexpr, n: gl.constexpr, offset: gl.constexpr,
+    shared: gl.constexpr, keep, predicated: gl.constexpr, streaming: gl.constexpr = False,
 ):  # fmt: skip
-    asm: gl.constexpr = _st_vec_asm(N, offset, SHARED, PREDICATED, STREAMING)
-    cons: gl.constexpr = _st_vec_cons(N, SHARED, PREDICATED)
-    if N == 1:
-        args = [addr, vals[start], keep] if PREDICATED else [addr, vals[start]]
-    elif N == 2:
+    asm: gl.constexpr = _st_vec_asm(n, offset, shared, predicated, streaming)
+    cons: gl.constexpr = _st_vec_cons(n, shared, predicated)
+    if n == 1:
+        args = [addr, vals[start], keep] if predicated else [addr, vals[start]]
+    elif n == 2:
         args = (
             [addr, vals[start], vals[start + 1], keep]
-            if PREDICATED
+            if predicated
             else [addr, vals[start], vals[start + 1]]
         )
     else:
         args = (
             [addr, vals[start], vals[start + 1], vals[start + 2], vals[start + 3], keep]
-            if PREDICATED
+            if predicated
             else [addr, vals[start], vals[start + 1], vals[start + 2], vals[start + 3]]
         )
     gl.inline_asm(asm, cons, args, (), is_pure=False)
@@ -433,29 +433,29 @@ def _store_u32_vec(
 
 @gluon.jit
 def _load_pairs(
-    base, idx, PAIRS: gl.constexpr, SHARED: gl.constexpr, STREAMING: gl.constexpr = False
+    base, idx, pairs: gl.constexpr, shared: gl.constexpr, streaming: gl.constexpr = False
 ):
-    ptr = (base + idx * (PAIRS * 4)) if SHARED else (base + idx.to(gl.int64) * PAIRS)
-    if PAIRS < 4:
-        return _load_u32_vec(ptr, PAIRS, 0, SHARED, STREAMING)
+    ptr = (base + idx * (pairs * 4)) if shared else (base + idx.to(gl.int64) * pairs)
+    if pairs < 4:
+        return _load_u32_vec(ptr, pairs, 0, shared, streaming)
     else:
         vals = ()
-        for g in gl.static_range(PAIRS // 4):
-            vals = vals + _load_u32_vec(ptr, 4, g * 16, SHARED, STREAMING)
+        for g in gl.static_range(pairs // 4):
+            vals = vals + _load_u32_vec(ptr, 4, g * 16, shared, streaming)
         return vals
 
 
 @gluon.jit
 def _store_pairs(
-    base, idx, vals, PAIRS: gl.constexpr, SHARED: gl.constexpr,
-    keep=0, PREDICATED: gl.constexpr = False, STREAMING: gl.constexpr = False,
+    base, idx, vals, pairs: gl.constexpr, shared: gl.constexpr,
+    keep=0, predicated: gl.constexpr = False, streaming: gl.constexpr = False,
 ):  # fmt: skip
-    ptr = (base + idx * (PAIRS * 4)) if SHARED else (base + idx.to(gl.int64) * PAIRS)
-    if PAIRS < 4:
-        _store_u32_vec(ptr, vals, 0, PAIRS, 0, SHARED, keep, PREDICATED, STREAMING)
+    ptr = (base + idx * (pairs * 4)) if shared else (base + idx.to(gl.int64) * pairs)
+    if pairs < 4:
+        _store_u32_vec(ptr, vals, 0, pairs, 0, shared, keep, predicated, streaming)
     else:
-        for g in gl.static_range(PAIRS // 4):
-            _store_u32_vec(ptr, vals, 4 * g, 4, g * 16, SHARED, keep, PREDICATED, STREAMING)
+        for g in gl.static_range(pairs // 4):
+            _store_u32_vec(ptr, vals, 4 * g, 4, g * 16, shared, keep, predicated, streaming)
 
 
 @gluon.jit
@@ -499,10 +499,10 @@ def _merge_chunk_min(best, cb, win_a, a_base_h2):
 
 
 @gluon.jit
-def _pack_bp(arg, BP_BYTES: gl.constexpr):
-    if BP_BYTES == 1:
+def _pack_bp(arg, bp_bytes: gl.constexpr):
+    if bp_bytes == 1:
         return ((arg & 0xF) | ((arg >> 12) & 0xF0)).to(gl.uint8)
-    elif BP_BYTES == 2:
+    elif bp_bytes == 2:
         return ((arg & 0xFF) | ((arg >> 8) & 0xFF00)).to(gl.uint16)
     else:
         return arg
@@ -529,10 +529,10 @@ def _pack_bp_2states(arg):
 @gluon.jit
 def _v2_update_one(
     w0, w1, q0, q1, prev, best, arg, cand_a_h2, zero_u32,
-    MIN_ONLY: gl.constexpr, CONST_I: gl.constexpr,
+    min_only: gl.constexpr, const_i: gl.constexpr,
 ):  # fmt: skip
     """Single-pair V=2 FMA update: ``CONST_I == 0`` first, ``> 0`` const argmin, ``< 0`` dyn."""
-    if CONST_I == 0:
+    if const_i == 0:
         b = gl.inline_asm_elementwise(
             _h2_v2_asm("first"),
             "=r,r,r,r,r,r",
@@ -542,7 +542,7 @@ def _v2_update_one(
             pack=1,
         )
         return b, zero_u32
-    elif MIN_ONLY:
+    elif min_only:
         b = gl.inline_asm_elementwise(
             _h2_v2_asm("min"),
             "=r,r,r,r,r,r,r",
@@ -552,9 +552,9 @@ def _v2_update_one(
             pack=1,
         )
         return b, zero_u32
-    elif CONST_I > 0:
+    elif const_i > 0:
         return gl.inline_asm_elementwise(
-            _h2_v2_asm("const", CONST_I),
+            _h2_v2_asm("const", const_i),
             "=r,=r,r,r,r,r,r,r,r",
             [w0, w1, q0, q1, prev, best, arg],
             dtype=(gl.uint32, gl.uint32),
@@ -575,26 +575,26 @@ def _v2_update_one(
 @gluon.jit
 def _update_v2_pairs(
     w0p, w1p, q0, q1, prevs, bests, args, cand_a_h2, zero_u32,
-    PAIRS: gl.constexpr, MIN_ONLY: gl.constexpr, CONST_I: gl.constexpr,
+    pairs: gl.constexpr, min_only: gl.constexpr, const_i: gl.constexpr,
 ):  # fmt: skip
     new_bests = ()
     new_args = ()
-    for p in gl.static_range(PAIRS):
-        b_in = zero_u32 if CONST_I == 0 else bests[p]
-        a_in = zero_u32 if (CONST_I == 0 or MIN_ONLY) else args[p]
+    for p in gl.static_range(pairs):
+        b_in = zero_u32 if const_i == 0 else bests[p]
+        a_in = zero_u32 if (const_i == 0 or min_only) else args[p]
         bp_cur, ap_cur = _v2_update_one(
-            w0p[p], w1p[p], q0, q1, prevs[p], b_in, a_in, cand_a_h2, zero_u32, MIN_ONLY, CONST_I
+            w0p[p], w1p[p], q0, q1, prevs[p], b_in, a_in, cand_a_h2, zero_u32, min_only, const_i
         )
-        new_bests = new_bests + (bp_cur,)
-        new_args = new_args + (ap_cur,)
+        new_bests = new_bests + (bp_cur,)  # noqa: RUF005
+        new_args = new_args + (ap_cur,)  # noqa: RUF005
     return new_bests, new_args
 
 
 @gluon.jit
-def _reduce_parts_bfly(best, arg, PARTS: gl.constexpr, MIN_ONLY: gl.constexpr):
+def _reduce_parts_bfly(best, arg, parts: gl.constexpr, min_only: gl.constexpr):
     """Warp-local butterfly reduction over ``PARTS`` contiguous lanes (``PARTS <= 32``)."""
-    if MIN_ONLY:
-        for sh in gl.static_range(_bit_length_minus_1(PARTS)):
+    if min_only:
+        for sh in gl.static_range(_bit_length_minus_1(parts)):
             best = gl.inline_asm_elementwise(
                 _merge_shfl_cost_asm(1 << sh),
                 "=r,r",
@@ -604,7 +604,7 @@ def _reduce_parts_bfly(best, arg, PARTS: gl.constexpr, MIN_ONLY: gl.constexpr):
                 pack=1,
             )
         return best, arg
-    for sh in gl.static_range(_bit_length_minus_1(PARTS)):
+    for sh in gl.static_range(_bit_length_minus_1(parts)):
         best, arg = gl.inline_asm_elementwise(
             _tiebreak_merge_asm(1 << sh),
             "=r,=r,r,r",
@@ -617,8 +617,8 @@ def _reduce_parts_bfly(best, arg, PARTS: gl.constexpr, MIN_ONLY: gl.constexpr):
 
 
 @gluon.jit
-def _merge_h2_candidates(b0, b1, a0, a1, COST_ONLY: gl.constexpr):
-    if COST_ONLY:
+def _merge_h2_candidates(b0, b1, a0, a1, cost_only: gl.constexpr):
+    if cost_only:
         best = gl.inline_asm_elementwise(
             "min.f16x2 $0, $1, $2;", "=r,r,r", [b0, b1], dtype=gl.uint32, is_pure=True, pack=1
         )
@@ -634,42 +634,42 @@ def _merge_h2_candidates(b0, b1, a0, a1, COST_ONLY: gl.constexpr):
 
 
 @gluon.jit
-def _smem_prev_idx(a, j, SHIFT: gl.constexpr, TILE_BITS: gl.constexpr, K: gl.constexpr):
+def _smem_prev_idx(a, j, shift: gl.constexpr, tile_bits: gl.constexpr, step_bits: gl.constexpr):
     a_i32 = a.to(gl.int32) if isinstance(a, gl.tensor) else a
-    if SHIFT >= 1:
-        return a_i32 >> SHIFT
-    return (a_i32 << (TILE_BITS - K)) | (j >> K)
+    if shift >= 1:
+        return a_i32 >> shift
+    return (a_i32 << (tile_bits - step_bits)) | (j >> step_bits)
 
 
 @gluon.jit
 def _refine_smem_chunk(
     in_addr, j, j_u32, w0, w1, win_a_p, mb_x4, zero_u32,
-    P_IDX: gl.constexpr, PAIRS: gl.constexpr, SHIFT: gl.constexpr, OUT_BITS: gl.constexpr,
-    K: gl.constexpr, CHUNK: gl.constexpr, RELOAD_P: gl.constexpr,
+    p_idx: gl.constexpr, pairs: gl.constexpr, shift: gl.constexpr, out_bits: gl.constexpr,
+    step_bits: gl.constexpr, chunk: gl.constexpr, reload_p: gl.constexpr,
 ):  # fmt: skip
     """Pass 2 of 2-level SMEM argmin: recover exact winning offset inside ``win_a_p``'s chunk."""
     lo_base = win_a_p & 0xFFFF
     hi_base = win_a_p >> 16
-    s_lo0 = (lo_base << OUT_BITS) | j_u32
-    s_hi0 = (hi_base << OUT_BITS) | j_u32
-    p_base_addr = in_addr + P_IDX * 4
-    p_stride: gl.constexpr = PAIRS * 4
+    s_lo0 = (lo_base << out_bits) | j_u32
+    s_hi0 = (hi_base << out_bits) | j_u32
+    p_base_addr = in_addr + p_idx * 4
+    p_stride: gl.constexpr = pairs * 4
     b_loc = zero_u32
     a_loc = zero_u32
-    for grp in gl.static_range(CHUNK // RELOAD_P):
-        idx_l = _smem_prev_idx(lo_base + (grp * RELOAD_P), j, SHIFT, OUT_BITS, K)
-        idx_h = _smem_prev_idx(hi_base + (grp * RELOAD_P), j, SHIFT, OUT_BITS, K)
+    for grp in gl.static_range(chunk // reload_p):
+        idx_l = _smem_prev_idx(lo_base + (grp * reload_p), j, shift, out_bits, step_bits)
+        idx_h = _smem_prev_idx(hi_base + (grp * reload_p), j, shift, out_bits, step_bits)
         pl = _load_u32_vec(p_base_addr + idx_l * p_stride, 1, 0, True)[0]
         ph = _load_u32_vec(p_base_addr + idx_h * p_stride, 1, 0, True)[0]
         pv = (pl & 0xFFFF) | (ph & 0xFFFF0000)
-        for sub in gl.static_range(RELOAD_P):
+        for sub in gl.static_range(reload_p):
             q0, q1 = _decode_v2_two_h2(
-                s_lo0 + ((grp * RELOAD_P + sub) << OUT_BITS),
-                s_hi0 + ((grp * RELOAD_P + sub) << OUT_BITS),
+                s_lo0 + ((grp * reload_p + sub) << out_bits),
+                s_hi0 + ((grp * reload_p + sub) << out_bits),
                 mb_x4,
             )
             b_loc, a_loc = _v2_update_one(
-                w0, w1, q0, q1, pv, b_loc, a_loc, zero_u32, zero_u32, False, grp * RELOAD_P + sub
+                w0, w1, q0, q1, pv, b_loc, a_loc, zero_u32, zero_u32, False, grp * reload_p + sub
             )
     return win_a_p + a_loc
 
@@ -678,58 +678,58 @@ def _refine_smem_chunk(
 def _step_smem_tile(
     t, in_addr, out_addr, out_g_ptr, j_hi, c_bits, cta, mb_x4,
     w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
-    L: gl.constexpr, TILE_BITS: gl.constexpr, OUTER_BITS: gl.constexpr,
-    THREADS: gl.constexpr, GROUPS: gl.constexpr, PAIRS: gl.constexpr, K: gl.constexpr,
-    MIN_ONLY: gl.constexpr, BP_BYTES: gl.constexpr, BP_PACK2: gl.constexpr,
-    WRITE_GLOBAL: gl.constexpr, STREAMING: gl.constexpr,
+    state_bits: gl.constexpr, tile_bits: gl.constexpr, outer_bits: gl.constexpr,
+    threads: gl.constexpr, groups: gl.constexpr, pairs: gl.constexpr, step_bits: gl.constexpr,
+    min_only: gl.constexpr, bp_bytes: gl.constexpr, bp_pack2: gl.constexpr,
+    write_global: gl.constexpr, streaming: gl.constexpr,
 ):  # fmt: skip
     """Unified SMEM step for both pure SMEM (``GROUPS == 1``) and group-parallel butterfly tiles."""
-    gl.static_assert((L & 1) == 0)
-    OUT_BITS: gl.constexpr = L - K
-    CAP: gl.constexpr = 1 << OUT_BITS
-    BP_WIDTH: gl.constexpr = (CAP >> 1) if BP_PACK2 else CAP
-    GRP_THREADS: gl.constexpr = THREADS // GROUPS
-    PARTS: gl.constexpr = _pingpong_parts(GRP_THREADS, TILE_BITS)
-    gl.static_assert(PARTS <= 32)
-    PART_BITS: gl.constexpr = _bit_length_minus_1(PARTS)
-    NUM_LANES: gl.constexpr = GRP_THREADS // PARTS
-    OUTPUTS: gl.constexpr = (1 << TILE_BITS) // NUM_LANES
-    TWO_LEVEL: gl.constexpr = _smem_2level_chunk(L, K, PAIRS, MIN_ONLY)
-    MAX_A_PER_PART: gl.constexpr = (1 << K) // PARTS
-    CHUNK: gl.constexpr = (
-        TWO_LEVEL if TWO_LEVEL > 0 else (8 if MAX_A_PER_PART >= 8 else MAX_A_PER_PART)
+    gl.static_assert((state_bits & 1) == 0)
+    out_bits: gl.constexpr = state_bits - step_bits
+    cap: gl.constexpr = 1 << out_bits
+    bp_width: gl.constexpr = (cap >> 1) if bp_pack2 else cap
+    grp_threads: gl.constexpr = threads // groups
+    parts: gl.constexpr = _pingpong_parts(grp_threads, tile_bits)
+    gl.static_assert(parts <= 32)
+    part_bits: gl.constexpr = _bit_length_minus_1(parts)
+    num_lanes: gl.constexpr = grp_threads // parts
+    outputs: gl.constexpr = (1 << tile_bits) // num_lanes
+    two_level: gl.constexpr = _smem_2level_chunk(state_bits, step_bits, pairs, min_only)
+    max_a_per_part: gl.constexpr = (1 << step_bits) // parts
+    chunk: gl.constexpr = (
+        two_level if two_level > 0 else (8 if max_a_per_part >= 8 else max_a_per_part)
     )
-    A_STRIDE: gl.constexpr = PARTS * CHUNK
-    gl.static_assert((1 << K) >= A_STRIDE)
-    A_ITERS: gl.constexpr = (1 << K) // A_STRIDE
-    SHIFT: gl.constexpr = K - TILE_BITS
-    RELOAD_P: gl.constexpr = _prev_reload_period(SHIFT, CHUNK)
-    TL: gl.constexpr = _thread_layout(THREADS)
+    a_stride: gl.constexpr = parts * chunk
+    gl.static_assert((1 << step_bits) >= a_stride)
+    a_iters: gl.constexpr = (1 << step_bits) // a_stride
+    shift: gl.constexpr = step_bits - tile_bits
+    reload_p: gl.constexpr = _prev_reload_period(shift, chunk)
+    tile_layout: gl.constexpr = _thread_layout(threads)
 
-    tid = _thread_index(THREADS)
-    ltid = tid if GROUPS == 1 else (tid & (GRP_THREADS - 1))
-    part = ltid & (PARTS - 1)
-    idx = ltid >> PART_BITS
+    tid = _thread_index(threads)
+    ltid = tid if groups == 1 else (tid & (grp_threads - 1))
+    part = ltid & (parts - 1)
+    idx = ltid >> part_bits
     is_owner = (part == 0).to(gl.int32)
     is_even_lane = (tid & 1) == 0
 
     w0p = ()
     w1p = ()
-    cta_pair0 = cta * PAIRS
+    cta_pair0 = cta * pairs
     bp_t_base = ((t - write_bp_from) * num_pairs + cta_pair0).to(gl.int64)
-    for p in gl.static_range(PAIRS):
+    for p in gl.static_range(pairs):
         w_off = t * num_pairs + cta_pair0 + p
-        w0p = w0p + (gl.load(w0_pair_ptr + w_off),)
-        w1p = w1p + (gl.load(w1_pair_ptr + w_off),)
+        w0p = w0p + (gl.load(w0_pair_ptr + w_off),)  # noqa: RUF005
+        w1p = w1p + (gl.load(w1_pair_ptr + w_off),)  # noqa: RUF005
 
-    inf_h2 = gl.full([THREADS], 0x7C007C00, gl.uint32, TL)
-    zero_u32 = gl.full([THREADS], 0, gl.uint32, TL)
-    if OUTER_BITS > 0:
+    inf_h2 = gl.full([threads], 0x7C007C00, gl.uint32, tile_layout)
+    zero_u32 = gl.full([threads], 0, gl.uint32, tile_layout)
+    if outer_bits > 0:
         j_hi_u32 = j_hi.to(gl.uint32)
         c_bits_u32 = c_bits.to(gl.uint32)
         low_mask = (gl.full((), 1, gl.uint32) << c_bits_u32) - 1
-        hi_shift = (OUTER_BITS + c_bits).to(gl.uint32)
-        bp_group_base = j_hi.to(gl.int32) << TILE_BITS
+        hi_shift = (outer_bits + c_bits).to(gl.uint32)
+        bp_group_base = j_hi.to(gl.int32) << tile_bits
     else:
         j_hi_u32 = 0
         c_bits_u32 = 0
@@ -737,10 +737,10 @@ def _step_smem_tile(
         hi_shift = 0
         bp_group_base = 0
 
-    for e in range(OUTPUTS):
-        j = e * NUM_LANES + idx
+    for e in range(outputs):
+        j = e * num_lanes + idx
         j_u32 = j.to(gl.uint32)
-        if OUTER_BITS > 0:
+        if outer_bits > 0:
             low_c = j_u32 & low_mask
             high_a = j_u32 >> c_bits_u32
             j_actual = (high_a << hi_shift) | (j_hi_u32 << c_bits_u32) | low_c
@@ -751,33 +751,33 @@ def _step_smem_tile(
 
         bests = ()
         args = ()
-        for _ in gl.static_range(PAIRS):
-            bests = bests + (inf_h2,)
-            args = args + (zero_u32,)
-        for a_it in range(A_ITERS):
-            a_base = (a_it * A_STRIDE + part * CHUNK).to(gl.uint32)
-            s_base = (a_base << OUT_BITS) | j_actual
+        for _ in gl.static_range(pairs):
+            bests = bests + (inf_h2,)  # noqa: RUF005
+            args = args + (zero_u32,)  # noqa: RUF005
+        for a_it in range(a_iters):
+            a_base = (a_it * a_stride + part * chunk).to(gl.uint32)
+            s_base = (a_base << out_bits) | j_actual
             cb = bests
             ca = args
-            for grp in gl.static_range(CHUNK // RELOAD_P):
-                p_idx = _smem_prev_idx(a_base + (grp * RELOAD_P), j, SHIFT, TILE_BITS, K)
-                prevs = _load_pairs(in_addr, p_idx, PAIRS, True)
-                for sub in gl.static_range(RELOAD_P):
-                    q0, q1 = _decode_v2_h2(s_base + ((grp * RELOAD_P + sub) << OUT_BITS), mb_x4)
-                    cand_a = a_base + (grp * RELOAD_P + sub)
+            for grp in gl.static_range(chunk // reload_p):
+                p_idx = _smem_prev_idx(a_base + (grp * reload_p), j, shift, tile_bits, step_bits)
+                prevs = _load_pairs(in_addr, p_idx, pairs, True)
+                for sub in gl.static_range(reload_p):
+                    q0, q1 = _decode_v2_h2(s_base + ((grp * reload_p + sub) << out_bits), mb_x4)
+                    cand_a = a_base + (grp * reload_p + sub)
                     cb, ca = _update_v2_pairs(
                         w0p, w1p, q0, q1, prevs, cb, ca, cand_a | (cand_a << 16), zero_u32,
-                        PAIRS, True if TWO_LEVEL > 0 else MIN_ONLY,
-                        0 if (TWO_LEVEL > 0 and grp == 0 and sub == 0) else -1,
+                        pairs, True if two_level > 0 else min_only,
+                        0 if (two_level > 0 and grp == 0 and sub == 0) else -1,
                     )  # fmt: skip
-            if TWO_LEVEL > 0:
+            if two_level > 0:
                 a_base_h2 = a_base | (a_base << 16)
                 new_bests = ()
                 new_args = ()
-                for p in gl.static_range(PAIRS):
+                for p in gl.static_range(pairs):
                     b_cur, wa_cur = _merge_chunk_min(bests[p], cb[p], args[p], a_base_h2)
-                    new_bests = new_bests + (b_cur,)
-                    new_args = new_args + (wa_cur,)
+                    new_bests = new_bests + (b_cur,)  # noqa: RUF005
+                    new_args = new_args + (wa_cur,)  # noqa: RUF005
                 bests = new_bests
                 args = new_args
             else:
@@ -785,7 +785,7 @@ def _step_smem_tile(
                 args = ca
 
         out_u = ()
-        for p in gl.static_range(PAIRS):
+        for p in gl.static_range(pairs):
             arg_p = (
                 _refine_smem_chunk(
                     in_addr,
@@ -797,175 +797,175 @@ def _step_smem_tile(
                     mb_x4,
                     zero_u32,
                     p,
-                    PAIRS,
-                    SHIFT,
-                    OUT_BITS,
-                    K,
-                    CHUNK,
-                    RELOAD_P,
+                    pairs,
+                    shift,
+                    out_bits,
+                    step_bits,
+                    chunk,
+                    reload_p,
                 )
-                if TWO_LEVEL > 0
+                if two_level > 0
                 else args[p]
             )
-            best, arg = _reduce_parts_bfly(bests[p], arg_p, PARTS, MIN_ONLY)
-            out_u = out_u + (best,)
-            if not MIN_ONLY:
-                bp_p_ptr = bp_pair_ptr + (bp_t_base + p) * BP_WIDTH
-                if BP_PACK2:
+            best, arg = _reduce_parts_bfly(bests[p], arg_p, parts, min_only)
+            out_u = out_u + (best,)  # noqa: RUF005
+            if not min_only:
+                bp_p_ptr = bp_pair_ptr + (bp_t_base + p) * bp_width
+                if bp_pack2:
                     gl.store(
                         bp_p_ptr + (bp_idx >> 1),
                         _pack_bp_2states(arg),
                         mask=is_even_lane,
                         eviction_policy="evict_first",
                     )
-                elif PARTS == 1:
+                elif parts == 1:
                     gl.store(
                         bp_p_ptr + bp_idx,
-                        _pack_bp(arg, BP_BYTES),
+                        _pack_bp(arg, bp_bytes),
                         eviction_policy="evict_first",
                     )
                 else:
                     gl.store(
                         bp_p_ptr + bp_idx,
-                        _pack_bp(arg, BP_BYTES),
+                        _pack_bp(arg, bp_bytes),
                         mask=part == 0,
                         eviction_policy="evict_first",
                     )
 
-        if WRITE_GLOBAL:
-            _store_pairs(out_g_ptr, j_actual, out_u, PAIRS, False, is_owner, PARTS != 1, STREAMING)
+        if write_global:
+            _store_pairs(out_g_ptr, j_actual, out_u, pairs, False, is_owner, parts != 1, streaming)
         else:
-            _store_pairs(out_addr, j, out_u, PAIRS, True, is_owner, PARTS != 1)
+            _store_pairs(out_addr, j, out_u, pairs, True, is_owner, parts != 1)
 
 
 @gluon.jit
 def _dispatch_step(
     t, in_addr, out_addr, out_g_ptr, j_hi, c_bits, cta, mb_x4,
     w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
-    L: gl.constexpr, TILE_BITS: gl.constexpr, OUTER_BITS: gl.constexpr,
-    THREADS: gl.constexpr, GROUPS: gl.constexpr, PAIRS: gl.constexpr, K: gl.constexpr,
-    COST_ONLY: gl.constexpr, HAS_WARMUP: gl.constexpr, BP_BYTES: gl.constexpr,
-    BP_PACK2: gl.constexpr, WRITE_GLOBAL: gl.constexpr, STREAMING: gl.constexpr,
+    state_bits: gl.constexpr, tile_bits: gl.constexpr, outer_bits: gl.constexpr,
+    threads: gl.constexpr, groups: gl.constexpr, pairs: gl.constexpr, step_bits: gl.constexpr,
+    cost_only: gl.constexpr, has_warmup: gl.constexpr, bp_bytes: gl.constexpr,
+    bp_pack2: gl.constexpr, write_global: gl.constexpr, streaming: gl.constexpr,
 ):  # fmt: skip
     """Dispatch one ``_step_smem_tile``, suppressing BP writes during warmup steps."""
-    if HAS_WARMUP and (t < write_bp_from):
+    if has_warmup and (t < write_bp_from):
         _step_smem_tile(
             t, in_addr, out_addr, out_g_ptr, j_hi, c_bits, cta, mb_x4,
             w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
-            L, TILE_BITS, OUTER_BITS, THREADS, GROUPS, PAIRS, K,
-            True, BP_BYTES, BP_PACK2, WRITE_GLOBAL, STREAMING,
+            state_bits, tile_bits, outer_bits, threads, groups, pairs, step_bits,
+            True, bp_bytes, bp_pack2, write_global, streaming,
         )  # fmt: skip
     else:
         _step_smem_tile(
             t, in_addr, out_addr, out_g_ptr, j_hi, c_bits, cta, mb_x4,
             w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
-            L, TILE_BITS, OUTER_BITS, THREADS, GROUPS, PAIRS, K,
-            COST_ONLY, BP_BYTES, BP_PACK2, WRITE_GLOBAL, STREAMING,
+            state_bits, tile_bits, outer_bits, threads, groups, pairs, step_bits,
+            cost_only, bp_bytes, bp_pack2, write_global, streaming,
         )  # fmt: skip
 
 
 @gluon.jit
-def _init_cost_vals(v, s0s, s1s, constrained, zero_u32, h_inf_lo, h_inf_hi, PAIRS: gl.constexpr):
+def _init_cost_vals(v, s0s, s1s, constrained, zero_u32, h_inf_lo, h_inf_hi, pairs: gl.constexpr):
     vals = ()
-    for p in gl.static_range(PAIRS):
+    for p in gl.static_range(pairs):
         lo = gl.where((v == s0s[p]) | (constrained == 0), zero_u32, h_inf_lo)
         hi = gl.where((v == s1s[p]) | (constrained == 0), zero_u32, h_inf_hi)
-        vals = vals + (lo | hi,)
+        vals = vals + (lo | hi,)  # noqa: RUF005
     return vals
 
 
 @gluon.jit
 def _init_costs(
     buf_base, cta, start_pair_ptr, constrained, zero_dyn,
-    THREADS: gl.constexpr, PAIRS: gl.constexpr, WIDTH0: gl.constexpr, SHARED: gl.constexpr,
+    threads: gl.constexpr, pairs: gl.constexpr, width0: gl.constexpr, shared: gl.constexpr,
 ):  # fmt: skip
     """Initialize phase-0 path costs (0 everywhere if unconstrained, else 0 at start state)."""
-    TL: gl.constexpr = _thread_layout(THREADS)
-    SIZE: gl.constexpr = 1 << WIDTH0
-    tid = gl.arange(0, THREADS, TL)
-    zero_u32 = gl.full([THREADS], 0, gl.uint32, TL)
-    h_inf_lo = gl.full([THREADS], 0x00007C00, gl.uint32, TL)
-    h_inf_hi = gl.full([THREADS], 0x7C000000, gl.uint32, TL)
-    cta_pair0 = cta * PAIRS
+    tile_layout: gl.constexpr = _thread_layout(threads)
+    size: gl.constexpr = 1 << width0
+    tid = gl.arange(0, threads, tile_layout)
+    zero_u32 = gl.full([threads], 0, gl.uint32, tile_layout)
+    h_inf_lo = gl.full([threads], 0x00007C00, gl.uint32, tile_layout)
+    h_inf_hi = gl.full([threads], 0x7C000000, gl.uint32, tile_layout)
+    cta_pair0 = cta * pairs
     s0s = ()
     s1s = ()
-    for p in gl.static_range(PAIRS):
+    for p in gl.static_range(pairs):
         sp = gl.load(start_pair_ptr + cta_pair0 + p, mask=constrained != 0, other=0)
-        s0s = s0s + ((sp & 0xFFFF).to(gl.int32),)
-        s1s = s1s + (((sp >> 16) & 0xFFFF).to(gl.int32),)
+        s0s = s0s + ((sp & 0xFFFF).to(gl.int32),)  # noqa: RUF005
+        s1s = s1s + (((sp >> 16) & 0xFFFF).to(gl.int32),)  # noqa: RUF005
 
-    if SIZE >= THREADS:
-        for i in range(zero_dyn + (SIZE // THREADS)):
-            v = i * THREADS + tid
-            vals = _init_cost_vals(v, s0s, s1s, constrained, zero_u32, h_inf_lo, h_inf_hi, PAIRS)
-            _store_pairs(buf_base, v, vals, PAIRS, SHARED)
+    if size >= threads:
+        for i in range(zero_dyn + (size // threads)):
+            v = i * threads + tid
+            vals = _init_cost_vals(v, s0s, s1s, constrained, zero_u32, h_inf_lo, h_inf_hi, pairs)
+            _store_pairs(buf_base, v, vals, pairs, shared)
     else:
-        keep = (tid < SIZE).to(gl.int32)
-        vals = _init_cost_vals(tid, s0s, s1s, constrained, zero_u32, h_inf_lo, h_inf_hi, PAIRS)
-        _store_pairs(buf_base, tid, vals, PAIRS, SHARED, keep, True)
+        keep = (tid < size).to(gl.int32)
+        vals = _init_cost_vals(tid, s0s, s1s, constrained, zero_u32, h_inf_lo, h_inf_hi, pairs)
+        _store_pairs(buf_base, tid, vals, pairs, shared, keep, True)
 
 
 @gluon.jit
-def _load_one_pair(p_base, idx, PAIRS: gl.constexpr, SHARED: gl.constexpr):
-    ptr = (p_base + idx * (PAIRS * 4)) if SHARED else (p_base + idx.to(gl.int64) * PAIRS)
-    return _load_u32_vec(ptr, 1, 0, SHARED)[0]
+def _load_one_pair(p_base, idx, pairs: gl.constexpr, shared: gl.constexpr):
+    ptr = (p_base + idx * (pairs * 4)) if shared else (p_base + idx.to(gl.int64) * pairs)
+    return _load_u32_vec(ptr, 1, 0, shared)[0]
 
 
 @gluon.jit
 def _reduce_final_min(
     buf_base, red_addr, cta, out_ptr, zero_dyn,
-    THREADS: gl.constexpr, PAIRS: gl.constexpr, WIDTH0: gl.constexpr,
-    COST_ONLY: gl.constexpr, SHARED: gl.constexpr,
+    threads: gl.constexpr, pairs: gl.constexpr, width0: gl.constexpr,
+    cost_only: gl.constexpr, shared: gl.constexpr,
 ):  # fmt: skip
     """Final min/argmin reduction across ``[CAP, PAIRS]`` in SMEM or global workspace."""
-    TL: gl.constexpr = _thread_layout(THREADS)
-    NUM_WARPS: gl.constexpr = THREADS // 32
-    SIZE: gl.constexpr = 1 << WIDTH0
-    tid = _thread_index(THREADS)
+    tile_layout: gl.constexpr = _thread_layout(threads)
+    num_warps: gl.constexpr = threads // 32
+    size: gl.constexpr = 1 << width0
+    tid = _thread_index(threads)
     lane = tid & 31
     warp = tid >> 5
     is_lane0 = (lane == 0).to(gl.int32)
     z_i32 = gl.zeros_like(tid)
-    w_slot = lane & (NUM_WARPS - 1)
-    inf_h2 = gl.full([THREADS], 0x7C007C00, gl.uint32, TL)
-    cta_pair0 = cta * PAIRS
+    w_slot = lane & (num_warps - 1)
+    inf_h2 = gl.full([threads], 0x7C007C00, gl.uint32, tile_layout)
+    cta_pair0 = cta * pairs
 
-    for p in range(zero_dyn + PAIRS):
-        p_base = (buf_base + p * 4) if SHARED else (buf_base + p)
-        if SIZE >= THREADS:
-            best = _load_one_pair(p_base, tid, PAIRS, SHARED)
+    for p in range(zero_dyn + pairs):
+        p_base = (buf_base + p * 4) if shared else (buf_base + p)
+        if size >= threads:
+            best = _load_one_pair(p_base, tid, pairs, shared)
             arg = (tid | (tid << 16)).to(gl.uint32)
-            for i in range(1, zero_dyn + (SIZE // THREADS)):
-                v = i * THREADS + tid
-                val = _load_one_pair(p_base, v, PAIRS, SHARED)
+            for i in range(1, zero_dyn + (size // threads)):
+                v = i * threads + tid
+                val = _load_one_pair(p_base, v, pairs, shared)
                 best, arg = _merge_h2_candidates(
-                    best, val, arg, (v | (v << 16)).to(gl.uint32), COST_ONLY
+                    best, val, arg, (v | (v << 16)).to(gl.uint32), cost_only
                 )
         else:
-            safe_tid = gl.where(tid < SIZE, tid, 0)
-            best = gl.where(tid < SIZE, _load_one_pair(p_base, safe_tid, PAIRS, SHARED), inf_h2)
+            safe_tid = gl.where(tid < size, tid, 0)
+            best = gl.where(tid < size, _load_one_pair(p_base, safe_tid, pairs, shared), inf_h2)
             arg = (safe_tid | (safe_tid << 16)).to(gl.uint32)
-        if SIZE > 1:
-            best, arg = _reduce_parts_bfly(best, arg, 32, COST_ONLY)
-        if NUM_WARPS > 1:
+        if size > 1:
+            best, arg = _reduce_parts_bfly(best, arg, 32, cost_only)
+        if num_warps > 1:
             _store_u32_vec(red_addr + warp * 4, (best,), 0, 1, 0, True, is_lane0, True)
-            if not COST_ONLY:
+            if not cost_only:
                 _store_u32_vec(
-                    red_addr + (NUM_WARPS + warp) * 4, (arg,), 0, 1, 0, True, is_lane0, True
+                    red_addr + (num_warps + warp) * 4, (arg,), 0, 1, 0, True, is_lane0, True
                 )
             gl.barrier()
             wb = _load_u32_vec(red_addr + w_slot * 4, 1, 0, True)[0]
             wa = (
-                _load_u32_vec(red_addr + (NUM_WARPS + w_slot) * 4, 1, 0, True)[0]
-                if not COST_ONLY
+                _load_u32_vec(red_addr + (num_warps + w_slot) * 4, 1, 0, True)[0]
+                if not cost_only
                 else wb
             )
-            wb, wa = _reduce_parts_bfly(wb, wa, NUM_WARPS, COST_ONLY)
-            res = wb if COST_ONLY else wa
+            wb, wa = _reduce_parts_bfly(wb, wa, num_warps, cost_only)
+            res = wb if cost_only else wa
         else:
-            res = best if COST_ONLY else arg
+            res = best if cost_only else arg
         gl.store(out_ptr + cta_pair0 + p + z_i32, res, mask=tid == 0)
-        if NUM_WARPS > 1:
+        if num_warps > 1:
             gl.barrier()
 
 
@@ -973,18 +973,18 @@ def _reduce_final_min(
 def trellis_viterbi_forward_smem_nvidia_kernel(
     w0_pair_ptr, w1_pair_ptr, mb_cta_ptr, active_ctas_ptr, start_pair_ptr, out_ptr, bp_pair_ptr,
     num_pairs, cta_offset, length, constrained, write_bp_from,
-    L: gl.constexpr, K: gl.constexpr, THREADS: gl.constexpr, PAIRS: gl.constexpr,
-    COST_ONLY: gl.constexpr, HAS_WARMUP: gl.constexpr,
+    state_bits: gl.constexpr, step_bits: gl.constexpr, threads: gl.constexpr, pairs: gl.constexpr,
+    cost_only: gl.constexpr, has_warmup: gl.constexpr,
 ) -> None:  # fmt: skip
     """Pure SMEM ping-pong forward whenever two ``[CAP, PAIRS]`` phases fit inside 64 KiB SMEM."""
-    OUT_BITS: gl.constexpr = L - K
-    CAP: gl.constexpr = 1 << OUT_BITS
-    NUM_WARPS: gl.constexpr = THREADS // 32
-    BP_BYTES: gl.constexpr = _bp_bytes(K)
-    BP_PACK2: gl.constexpr = _bp_pack2(K)
-    gl.static_assert(NUM_WARPS == 1 or (CAP * PAIRS) >= (2 * NUM_WARPS))
+    out_bits: gl.constexpr = state_bits - step_bits
+    cap: gl.constexpr = 1 << out_bits
+    num_warps: gl.constexpr = threads // 32
+    bp_bytes: gl.constexpr = _bp_bytes(step_bits)
+    bp_pack2: gl.constexpr = _bp_pack2(step_bits)
+    gl.static_assert(num_warps == 1 or (cap * pairs) >= (2 * num_warps))
 
-    smem = gl.allocate_shared_memory(gl.uint32, [2 * CAP * PAIRS], _IDENTITY)
+    smem = gl.allocate_shared_memory(gl.uint32, [2 * cap * pairs], _IDENTITY)
 
     cta = gl.program_id(0)
     active_ctas = gl.load(active_ctas_ptr)
@@ -996,29 +996,29 @@ def trellis_viterbi_forward_smem_nvidia_kernel(
         mb_x4 = mb_u32 | (mb_u32 << 8) | (mb_u32 << 16) | (mb_u32 << 24)
 
         _init_costs(
-            smem_addr, cta, start_pair_ptr, constrained, zero_dyn, THREADS, PAIRS, OUT_BITS, True
+            smem_addr, cta, start_pair_ptr, constrained, zero_dyn, threads, pairs, out_bits, True
         )
         gl.barrier()
 
         for t in range(length):
             in_phase = t & 1
-            in_addr = smem_addr + in_phase * (CAP * PAIRS * 4)
-            out_addr = smem_addr + (in_phase ^ 1) * (CAP * PAIRS * 4)
+            in_addr = smem_addr + in_phase * (cap * pairs * 4)
+            out_addr = smem_addr + (in_phase ^ 1) * (cap * pairs * 4)
             _dispatch_step(
-                t, in_addr, out_addr, out_ptr, 0, K, cta, mb_x4,
+                t, in_addr, out_addr, out_ptr, 0, step_bits, cta, mb_x4,
                 w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
-                L, OUT_BITS, 0, THREADS, 1, PAIRS, K,
-                COST_ONLY, HAS_WARMUP, BP_BYTES, BP_PACK2, False, False,
+                state_bits, out_bits, 0, threads, 1, pairs, step_bits,
+                cost_only, has_warmup, bp_bytes, bp_pack2, False, False,
             )  # fmt: skip
             gl.barrier()
 
-        if COST_ONLY or (constrained == 0):
+        if cost_only or (constrained == 0):
             final_phase = length & 1
-            final_addr = smem_addr + final_phase * (CAP * PAIRS * 4)
-            red_addr = smem_addr + (final_phase ^ 1) * (CAP * PAIRS * 4)
+            final_addr = smem_addr + final_phase * (cap * pairs * 4)
+            red_addr = smem_addr + (final_phase ^ 1) * (cap * pairs * 4)
             _reduce_final_min(
                 final_addr, red_addr, cta, out_ptr, zero_dyn,
-                THREADS, PAIRS, OUT_BITS, COST_ONLY, True,
+                threads, pairs, out_bits, cost_only, True,
             )  # fmt: skip
 
 
@@ -1036,38 +1036,38 @@ def trellis_viterbi_forward_smem_nvidia_kernel(
 def trellis_viterbi_forward_butterfly_nvidia_kernel(
     w0_pair_ptr, w1_pair_ptr, mb_cta_ptr, active_ctas_ptr, start_pair_ptr, out_ptr, bp_pair_ptr,
     ws_ptr, num_pairs, cta_offset, total_ctas, grid_size, length, constrained, write_bp_from,
-    L: gl.constexpr, K: gl.constexpr, M_STEPS: gl.constexpr, THREADS: gl.constexpr,
-    PAIRS: gl.constexpr, COST_ONLY: gl.constexpr, HAS_WARMUP: gl.constexpr,
+    state_bits: gl.constexpr, step_bits: gl.constexpr, m_steps: gl.constexpr, threads: gl.constexpr,
+    pairs: gl.constexpr, cost_only: gl.constexpr, has_warmup: gl.constexpr,
 ) -> None:  # fmt: skip
     """Persistent group-parallel SMEM butterfly forward when ``CAP * PAIRS`` exceeds 64 KiB."""
-    OUT_BITS: gl.constexpr = L - K
-    CAP: gl.constexpr = 1 << OUT_BITS
-    TILE_BITS: gl.constexpr = M_STEPS * K
-    TILE_CAP: gl.constexpr = 1 << TILE_BITS
-    OUTER_BITS: gl.constexpr = OUT_BITS - TILE_BITS
-    NUM_OUTER: gl.constexpr = 1 << OUTER_BITS
-    GROUPS: gl.constexpr = _butterfly_groups(L, K, M_STEPS, PAIRS, THREADS)
-    GRP_THREADS: gl.constexpr = THREADS // GROUPS
-    GRP_BITS: gl.constexpr = _bit_length_minus_1(GRP_THREADS)
-    GROUPS_BITS: gl.constexpr = _bit_length_minus_1(GROUPS)
-    NUM_WARPS: gl.constexpr = THREADS // 32
-    WARP_LOCAL: gl.constexpr = GRP_THREADS == 32
-    COALESCED_GATHER: gl.constexpr = M_STEPS > 1
-    STREAMING: gl.constexpr = OUT_BITS >= 15
-    SMEM_PHASES: gl.constexpr = 1 if M_STEPS == 1 else 2
-    BP_BYTES: gl.constexpr = _bp_bytes(K)
-    BP_PACK2: gl.constexpr = _bp_pack2(K)
-    G_ITERS: gl.constexpr = NUM_OUTER // GROUPS
-    gl.static_assert(TILE_CAP >= GRP_THREADS)
-    gl.static_assert((GROUPS * SMEM_PHASES * TILE_CAP * PAIRS) >= (2 * NUM_WARPS))
+    out_bits: gl.constexpr = state_bits - step_bits
+    cap: gl.constexpr = 1 << out_bits
+    tile_bits: gl.constexpr = m_steps * step_bits
+    tile_cap: gl.constexpr = 1 << tile_bits
+    outer_bits: gl.constexpr = out_bits - tile_bits
+    num_outer: gl.constexpr = 1 << outer_bits
+    groups: gl.constexpr = _butterfly_groups(state_bits, step_bits, m_steps, pairs, threads)
+    grp_threads: gl.constexpr = threads // groups
+    grp_bits: gl.constexpr = _bit_length_minus_1(grp_threads)
+    groups_bits: gl.constexpr = _bit_length_minus_1(groups)
+    num_warps: gl.constexpr = threads // 32
+    warp_local: gl.constexpr = grp_threads == 32
+    coalesced_gather: gl.constexpr = m_steps > 1
+    streaming: gl.constexpr = out_bits >= 15
+    smem_phases: gl.constexpr = 1 if m_steps == 1 else 2
+    bp_bytes: gl.constexpr = _bp_bytes(step_bits)
+    bp_pack2: gl.constexpr = _bp_pack2(step_bits)
+    g_iters: gl.constexpr = num_outer // groups
+    gl.static_assert(tile_cap >= grp_threads)
+    gl.static_assert((groups * smem_phases * tile_cap * pairs) >= (2 * num_warps))
 
     smem = gl.allocate_shared_memory(
-        gl.uint32, [GROUPS * SMEM_PHASES * TILE_CAP * PAIRS], _IDENTITY
+        gl.uint32, [groups * smem_phases * tile_cap * pairs], _IDENTITY
     )
     smem_base = _shared_address(smem)
 
     pid = gl.program_id(0)
-    ws_cta = ws_ptr + pid.to(gl.int64) * (2 * CAP * PAIRS)
+    ws_cta = ws_ptr + pid.to(gl.int64) * (2 * cap * pairs)
     active_ctas = gl.load(active_ctas_ptr)
     rem_ctas = active_ctas - cta_offset
     batch_active = gl.minimum(total_ctas, gl.where(rem_ctas > 0, rem_ctas, 0))
@@ -1079,79 +1079,79 @@ def trellis_viterbi_forward_butterfly_nvidia_kernel(
         mb_x4 = mb_u32 | (mb_u32 << 8) | (mb_u32 << 16) | (mb_u32 << 24)
 
         _init_costs(
-            ws_cta, cta, start_pair_ptr, constrained, zero_dyn, THREADS, PAIRS, OUT_BITS, False
+            ws_cta, cta, start_pair_ptr, constrained, zero_dyn, threads, pairs, out_bits, False
         )
         gl.barrier()
 
         g_phase = zero_dyn
         t_base = zero_dyn
         while t_base < length:
-            m_run = gl.minimum(M_STEPS, length - t_base)
-            in_g_ptr = ws_cta + g_phase * (CAP * PAIRS)
-            out_g_ptr = ws_cta + (g_phase ^ 1) * (CAP * PAIRS)
+            m_run = gl.minimum(m_steps, length - t_base)
+            in_g_ptr = ws_cta + g_phase * (cap * pairs)
+            out_g_ptr = ws_cta + (g_phase ^ 1) * (cap * pairs)
 
-            for gi in range(zero_dyn + G_ITERS):
-                g_base = gi * GROUPS
-                tid_g = _thread_index(THREADS)
-                grp_id = tid_g >> GRP_BITS
-                w_addr = smem_base + grp_id * (SMEM_PHASES * TILE_CAP * PAIRS * 4)
-                g_off = (tid_g & (GROUPS - 1)) if COALESCED_GATHER else grp_id
+            for gi in range(zero_dyn + g_iters):
+                g_base = gi * groups
+                tid_g = _thread_index(threads)
+                grp_id = tid_g >> grp_bits
+                w_addr = smem_base + grp_id * (smem_phases * tile_cap * pairs * 4)
+                g_off = (tid_g & (groups - 1)) if coalesced_gather else grp_id
                 idx_sub = (
-                    (tid_g >> GROUPS_BITS) if COALESCED_GATHER else (tid_g & (GRP_THREADS - 1))
+                    (tid_g >> groups_bits) if coalesced_gather else (tid_g & (grp_threads - 1))
                 )
-                g_addr = smem_base + g_off * (SMEM_PHASES * TILE_CAP * PAIRS * 4)
-                for e in range(TILE_CAP // GRP_THREADS):
-                    idx = e * GRP_THREADS + idx_sub
-                    g_in = (idx << OUTER_BITS) | (g_base + g_off)
-                    vals = _load_pairs(in_g_ptr, g_in, PAIRS, False, STREAMING)
-                    _store_pairs(g_addr, idx, vals, PAIRS, True)
-                if COALESCED_GATHER or not WARP_LOCAL:
+                g_addr = smem_base + g_off * (smem_phases * tile_cap * pairs * 4)
+                for e in range(tile_cap // grp_threads):
+                    idx = e * grp_threads + idx_sub
+                    g_in = (idx << outer_bits) | (g_base + g_off)
+                    vals = _load_pairs(in_g_ptr, g_in, pairs, False, streaming)
+                    _store_pairs(g_addr, idx, vals, pairs, True)
+                if coalesced_gather or not warp_local:
                     gl.barrier()
                 else:
                     _warp_sync()
 
                 j_hi = g_base + grp_id
-                if M_STEPS > 1:
+                if m_steps > 1:
                     for r in range(m_run - 1):
                         t = t_base + r
                         s_in = r & 1
-                        in_addr = w_addr + s_in * (TILE_CAP * PAIRS * 4)
-                        out_addr = w_addr + (s_in ^ 1) * (TILE_CAP * PAIRS * 4)
+                        in_addr = w_addr + s_in * (tile_cap * pairs * 4)
+                        out_addr = w_addr + (s_in ^ 1) * (tile_cap * pairs * 4)
                         _dispatch_step(
-                            t, in_addr, out_addr, out_g_ptr, j_hi, (r + 1) * K, cta, mb_x4,
+                            t, in_addr, out_addr, out_g_ptr, j_hi, (r + 1) * step_bits, cta, mb_x4,
                             w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
-                            L, TILE_BITS, OUTER_BITS, THREADS, GROUPS, PAIRS, K,
-                            COST_ONLY, HAS_WARMUP, BP_BYTES, BP_PACK2, False, STREAMING,
+                            state_bits, tile_bits, outer_bits, threads, groups, pairs, step_bits,
+                            cost_only, has_warmup, bp_bytes, bp_pack2, False, streaming,
                         )  # fmt: skip
-                        if WARP_LOCAL:
+                        if warp_local:
                             _warp_sync()
                         else:
                             gl.barrier()
 
                 r_last = m_run - 1
-                s_last = (r_last & 1) if M_STEPS > 1 else 0
-                in_addr = w_addr + s_last * (TILE_CAP * PAIRS * 4)
+                s_last = (r_last & 1) if m_steps > 1 else 0
+                in_addr = w_addr + s_last * (tile_cap * pairs * 4)
                 _dispatch_step(
-                    t_base + r_last, in_addr, w_addr, out_g_ptr, j_hi, m_run * K, cta, mb_x4,
-                    w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
-                    L, TILE_BITS, OUTER_BITS, THREADS, GROUPS, PAIRS, K,
-                    COST_ONLY, HAS_WARMUP, BP_BYTES, BP_PACK2, True, STREAMING,
+                    t_base + r_last, in_addr, w_addr, out_g_ptr, j_hi, m_run * step_bits, cta,
+                    mb_x4, w0_pair_ptr, w1_pair_ptr, bp_pair_ptr, num_pairs, write_bp_from,
+                    state_bits, tile_bits, outer_bits, threads, groups, pairs, step_bits,
+                    cost_only, has_warmup, bp_bytes, bp_pack2, True, streaming,
                 )  # fmt: skip
-                if COALESCED_GATHER or not WARP_LOCAL:
+                if coalesced_gather or not warp_local:
                     gl.barrier()
                 else:
                     _warp_sync()
 
-            if (not COALESCED_GATHER) and WARP_LOCAL:
+            if (not coalesced_gather) and warp_local:
                 gl.barrier()
             g_phase = g_phase ^ 1
-            t_base = t_base + M_STEPS
+            t_base = t_base + m_steps
 
-        if COST_ONLY or (constrained == 0):
-            ws_final = ws_cta + g_phase * (CAP * PAIRS)
+        if cost_only or (constrained == 0):
+            ws_final = ws_cta + g_phase * (cap * pairs)
             _reduce_final_min(
                 ws_final, smem_base, cta, out_ptr, zero_dyn,
-                THREADS, PAIRS, OUT_BITS, COST_ONLY, False,
+                threads, pairs, out_bits, cost_only, False,
             )  # fmt: skip
         cta = cta + grid_size
 
@@ -1377,19 +1377,25 @@ type _Specialization = tuple[int, int, int, int, int, bool, bool]
 
 
 def _compile_args(
-    L: int, K: int, m_steps: int, threads: int, pairs: int, cost_only: bool, has_warmup: bool
+    state_bits: int,
+    step_bits: int,
+    m_steps: int,
+    threads: int,
+    pairs: int,
+    cost_only: bool,
+    has_warmup: bool,
 ) -> dict[str, int | bool]:
     args: dict[str, int | bool] = {
-        "L": L,
-        "K": K,
-        "THREADS": threads,
-        "PAIRS": pairs,
-        "COST_ONLY": cost_only,
-        "HAS_WARMUP": has_warmup,
+        "state_bits": state_bits,
+        "step_bits": step_bits,
+        "threads": threads,
+        "pairs": pairs,
+        "cost_only": cost_only,
+        "has_warmup": has_warmup,
         "num_warps": threads // 32,
     }
     if m_steps > 0:
-        args["M_STEPS"] = m_steps
+        args["m_steps"] = m_steps
     return args
 
 
@@ -1399,13 +1405,13 @@ def _bp_dtype(bp_bytes: int) -> torch.dtype:
 
 @functools.cache
 def _compiled_smem(specialization: _Specialization, index: int) -> CompiledKernel:
-    L, K, m_steps, threads, pairs, cost_only, has_warmup = specialization
+    state_bits, step_bits, m_steps, threads, pairs, cost_only, has_warmup = specialization
     u32, i32 = torch.uint32, torch.int32
-    bp_dtype = _bp_dtype(_bp_bytes(K))
+    bp_dtype = _bp_dtype(_bp_bytes(step_bits))
     with torch.cuda.device(index):
         kernel = trellis_viterbi_forward_smem_nvidia_kernel.warmup(
             u32, u32, i32, i32, i32, u32, bp_dtype, 1, 0, 1, 0, 0, grid=(1,),
-            **_compile_args(L, K, m_steps, threads, pairs, cost_only, has_warmup),
+            **_compile_args(state_bits, step_bits, m_steps, threads, pairs, cost_only, has_warmup),
         )  # fmt: skip
         # Private: n_regs is populated only once the CUDA module handle is initialized.
         kernel._init_handles()

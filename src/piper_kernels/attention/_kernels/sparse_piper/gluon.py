@@ -1,7 +1,6 @@
 """Shared sparse-prefix/dense-suffix traversal for Gluon attention kernels."""
 
 # Gluon device parameters are not Python runtime values.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false
 
 from triton.experimental import gluon

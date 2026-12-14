@@ -414,13 +414,13 @@ def test_viterbi_butterfly_kernel_compiles_zero_spills(
         viterbi_forward.trellis_viterbi_forward_butterfly_nvidia_kernel,
         signature,
         constexprs={
-            "L": 18,
-            "K": step_bits,
-            "M_STEPS": m_steps,
-            "THREADS": threads,
-            "PAIRS": pairs,
-            "COST_ONLY": False,
-            "HAS_WARMUP": has_warmup,
+            "state_bits": 18,
+            "step_bits": step_bits,
+            "m_steps": m_steps,
+            "threads": threads,
+            "pairs": pairs,
+            "cost_only": False,
+            "has_warmup": has_warmup,
         },
     )
     compiled, spills = compile_with_spill_stores(source, target=target, options=options)
@@ -460,12 +460,12 @@ def test_viterbi_smem_kernel_compiles_zero_spills(
         viterbi_forward.trellis_viterbi_forward_smem_nvidia_kernel,
         signature,
         constexprs={
-            "L": 18,
-            "K": step_bits,
-            "THREADS": threads,
-            "PAIRS": pairs,
-            "COST_ONLY": False,
-            "HAS_WARMUP": has_warmup,
+            "state_bits": 18,
+            "step_bits": step_bits,
+            "threads": threads,
+            "pairs": pairs,
+            "cost_only": False,
+            "has_warmup": has_warmup,
         },
     )
     compiled, spills = compile_with_spill_stores(source, target=target, options=options)

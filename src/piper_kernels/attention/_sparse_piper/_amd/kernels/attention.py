@@ -1,7 +1,6 @@
 """Pure AMD RDNA4 Gluon attention and parameter-folding kernels for Sparse Piper."""
 
 # Gluon device parameters and layouts are not Python runtime values.
-# ruff: noqa: PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 

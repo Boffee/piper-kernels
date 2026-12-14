@@ -1,7 +1,6 @@
 """Pure Triton JIT UVA byte-slab transport kernels (gather, multi-slab, swap, and put)."""
 
-# Triton JIT kernels use uppercase constexpr names and untyped pointer parameters.
-# ruff: noqa: N803
+# Triton JIT kernels use untyped pointer and constexpr signatures not modeled by static type stubs.
 # pyright: reportArgumentType=false, reportCallIssue=false, reportGeneralTypeIssues=false
 
 from __future__ import annotations
@@ -28,37 +27,37 @@ def _copy_or_swap_slab_tile(
     words_per_slot,
     host_stride_words,
     dev_stride_words,
-    HAS_HOST_OFFSETS: tl.constexpr,
-    HAS_DEV_OFFSETS: tl.constexpr,
-    HAS_TIER_BYTES: tl.constexpr,
-    ALLOW_SWAP: tl.constexpr,
-    BLOCK_W: tl.constexpr,
+    has_host_offsets: tl.constexpr,
+    has_dev_offsets: tl.constexpr,
+    has_tier_bytes: tl.constexpr,
+    allow_swap: tl.constexpr,
+    block_w: tl.constexpr,
 ):
     """Copy or full-duplex swap one ``BLOCK_W`` uint32 tile of ``item`` on one slab."""
-    if HAS_TIER_BYTES:
+    if has_tier_bytes:
         t_id = tl.load(copy_tier_ids_ptr + item).to(tl.int64)
         item_words = (tl.load(tier_bytes_ptr + t_id) >> 2).to(tl.int64)
     else:
         item_words = tl.cast(words_per_slot, tl.int64)
-    tile_base = tile.to(tl.int64) * BLOCK_W
+    tile_base = tile.to(tl.int64) * block_w
     if tile_base >= item_words:
         return
 
     h_id = tl.load(copy_host_ids_ptr + item).to(tl.int64)
     v_id = tl.load(copy_dev_slots_ptr + item).to(tl.int64)
     h_word_base = (
-        (tl.load(host_offsets_ptr + h_id) >> 2) if HAS_HOST_OFFSETS else (h_id * host_stride_words)
+        (tl.load(host_offsets_ptr + h_id) >> 2) if has_host_offsets else (h_id * host_stride_words)
     )
     v_word_base = (
-        (tl.load(dev_offsets_ptr + v_id) >> 2) if HAS_DEV_OFFSETS else (v_id * dev_stride_words)
+        (tl.load(dev_offsets_ptr + v_id) >> 2) if has_dev_offsets else (v_id * dev_stride_words)
     )
 
-    offs = tile_base + tl.arange(0, BLOCK_W).to(tl.int64)
+    offs = tile_base + tl.arange(0, block_w).to(tl.int64)
     mask = offs < item_words
     h_addr = host_ptr.to(tl.pointer_type(tl.uint32)) + h_word_base + offs
     v_addr = dev_ptr.to(tl.pointer_type(tl.uint32)) + v_word_base + offs
 
-    if ALLOW_SWAP and (tl.load(copy_is_swap_ptr + item) != 0):
+    if allow_swap and (tl.load(copy_is_swap_ptr + item) != 0):
         old_v = tl.load(v_addr, mask=mask, other=0)
         new_h = tl.load(h_addr, mask=mask, other=0)
         tl.store(h_addr, old_v, mask=mask)
@@ -102,14 +101,14 @@ def slot_cache_uva_transfer_u32_kernel(
     copy_tier_ids_ptr,
     num_copies_ptr,
     total_tiles,
-    N_SLABS: tl.constexpr,
-    SLAB_FLAGS: tl.constexpr,
-    ALLOW_SWAP: tl.constexpr,
-    BLOCK_W: tl.constexpr,
-    USE_PDL: tl.constexpr = False,
+    n_slabs: tl.constexpr,
+    slab_flags: tl.constexpr,
+    allow_swap: tl.constexpr,
+    block_w: tl.constexpr,
+    use_pdl: tl.constexpr = False,
 ):
     """Copy or full-duplex swap ``num_copies`` slots across 1..3 slabs in one launch."""
-    gdc_wait(USE_PDL)
+    gdc_wait(use_pdl)
     n_copies = tl.load(num_copies_ptr)
     if n_copies <= 0:
         return
@@ -121,7 +120,7 @@ def slot_cache_uva_transfer_u32_kernel(
     while work_id < total_work:
         item = work_id // total_tiles
         rem = work_id - item * total_tiles
-        if (N_SLABS == 1) or (rem < tiles0):
+        if (n_slabs == 1) or (rem < tiles0):
             _copy_or_swap_slab_tile(
                 item,
                 rem,
@@ -137,13 +136,13 @@ def slot_cache_uva_transfer_u32_kernel(
                 words0,
                 hs0,
                 ds0,
-                (SLAB_FLAGS & 1) != 0,
-                (SLAB_FLAGS & 2) != 0,
-                (SLAB_FLAGS & 4) != 0,
-                ALLOW_SWAP,
-                BLOCK_W,
+                (slab_flags & 1) != 0,
+                (slab_flags & 2) != 0,
+                (slab_flags & 4) != 0,
+                allow_swap,
+                block_w,
             )
-        elif (N_SLABS == 2) or (rem < tiles01):
+        elif (n_slabs == 2) or (rem < tiles01):
             _copy_or_swap_slab_tile(
                 item,
                 rem - tiles0,
@@ -159,11 +158,11 @@ def slot_cache_uva_transfer_u32_kernel(
                 words1,
                 hs1,
                 ds1,
-                (SLAB_FLAGS & 8) != 0,
-                (SLAB_FLAGS & 16) != 0,
-                (SLAB_FLAGS & 32) != 0,
-                ALLOW_SWAP,
-                BLOCK_W,
+                (slab_flags & 8) != 0,
+                (slab_flags & 16) != 0,
+                (slab_flags & 32) != 0,
+                allow_swap,
+                block_w,
             )
         else:
             _copy_or_swap_slab_tile(
@@ -181,11 +180,11 @@ def slot_cache_uva_transfer_u32_kernel(
                 words2,
                 hs2,
                 ds2,
-                (SLAB_FLAGS & 64) != 0,
-                (SLAB_FLAGS & 128) != 0,
-                (SLAB_FLAGS & 256) != 0,
-                ALLOW_SWAP,
-                BLOCK_W,
+                (slab_flags & 64) != 0,
+                (slab_flags & 128) != 0,
+                (slab_flags & 256) != 0,
+                allow_swap,
+                block_w,
             )
         work_id += num_progs
 
@@ -206,13 +205,13 @@ def slot_cache_uva_put_u32_kernel(
     host_stride_words,
     dev_stride_words,
     tiles_per_item,
-    HAS_HOST_OFFSETS: tl.constexpr,
-    HAS_DEV_OFFSETS: tl.constexpr,
-    BLOCK_W: tl.constexpr,
-    USE_PDL: tl.constexpr = False,
+    has_host_offsets: tl.constexpr,
+    has_dev_offsets: tl.constexpr,
+    block_w: tl.constexpr,
+    use_pdl: tl.constexpr = False,
 ):
     """Single-pass write-through: load ``src[src_id]`` once and tee to device and pinned host."""
-    gdc_wait(USE_PDL)
+    gdc_wait(use_pdl)
     n_copies = tl.load(num_copies_ptr)
     if n_copies <= 0:
         return
@@ -227,7 +226,7 @@ def slot_cache_uva_put_u32_kernel(
         h_id = tl.load(copy_host_ids_ptr + item).to(tl.int64)
         v_id = tl.load(copy_dev_slots_ptr + item).to(tl.int64)
 
-        offs = tile.to(tl.int64) * BLOCK_W + tl.arange(0, BLOCK_W).to(tl.int64)
+        offs = tile.to(tl.int64) * block_w + tl.arange(0, block_w).to(tl.int64)
         mask = offs < words_per_slot
         src_addr = src_ptr.to(tl.pointer_type(tl.uint32)) + (s_id * src_stride_words) + offs
         val = tl.load(src_addr, mask=mask, other=0)
@@ -235,7 +234,7 @@ def slot_cache_uva_put_u32_kernel(
         if v_id >= 0:
             v_word_base = (
                 (tl.load(dev_offsets_ptr + v_id) >> 2)
-                if HAS_DEV_OFFSETS
+                if has_dev_offsets
                 else (v_id * dev_stride_words)
             )
             v_addr = dev_ptr.to(tl.pointer_type(tl.uint32)) + v_word_base + offs
@@ -244,7 +243,7 @@ def slot_cache_uva_put_u32_kernel(
         if h_id >= 0:
             h_word_base = (
                 (tl.load(host_offsets_ptr + h_id) >> 2)
-                if HAS_HOST_OFFSETS
+                if has_host_offsets
                 else (h_id * host_stride_words)
             )
             h_addr = host_ptr.to(tl.pointer_type(tl.uint32)) + h_word_base + offs
