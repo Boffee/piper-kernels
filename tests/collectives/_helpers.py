@@ -1,19 +1,15 @@
-"""Shared GPU fixtures, target guards, and compile assertion helpers for collective tests."""
+"""Shared GPU fixtures and target guards for collective tests."""
 
 from __future__ import annotations
 
 import ctypes
 import pathlib
-import re
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 import pytest
 import torch
-from _compile_resources import compile_and_assert_zero_spills
-from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 
 from piper_kernels.collectives import (
     CollectiveMailbox,
@@ -21,7 +17,6 @@ from piper_kernels.collectives import (
     collective_capabilities,
     collective_mailbox_specs,
 )
-from piper_kernels.collectives._collectives.kernels import collective_chunked_kernel
 
 
 def _supported_gpu_indices() -> list[int]:
@@ -74,96 +69,6 @@ def run_parallel(worker: Callable[[int], None], world_size: int) -> None:
     for t in threads:
         t.join()
     assert not errors, errors
-
-
-def chunked_collective_ast_source(
-    *,
-    op_kind: str,
-    ptr_sig: str,
-    transport: CollectiveTransport,
-    world_size: int,
-    block_elems: int,
-    vec_elems: int,
-    is_vec16: bool,
-    **overrides: object,
-) -> ASTSource:
-    """Build an ``ASTSource`` for ``collective_chunked_kernel`` offline compilation."""
-    sig = {
-        "in_ptr": ptr_sig,
-        "out_ptr": ptr_sig,
-        "data_ptrs_ptr": "*i64",
-        "flag_ptrs_ptr": "*i64",
-        "state_ptr": "*i64",
-        "rank": "i32",
-        "total_units": "i64",
-        "inner_elems": "i64",
-        "slot_units": "i64",
-        "chunk_cap_units": "i64",
-        "num_chunks": "i64",
-        "num_blocks": "i32",
-        "flag_row_stride": "i32",
-        "timeout_ns": "i64",
-        "use_i64_strided": "i1",
-        "skip_self_copy": "i1",
-        "op_kind": "constexpr",
-        "world_size": "constexpr",
-        "num_slots": "constexpr",
-        "block_elems": "constexpr",
-        "vec_elems": "constexpr",
-        "is_p2p_push": "constexpr",
-        "is_vec16": "constexpr",
-        "is_outer_1": "constexpr",
-        "is_single_tile": "constexpr",
-    }
-    constexprs: dict[str, object] = {
-        "op_kind": op_kind,
-        "world_size": world_size,
-        "num_slots": 2,
-        "block_elems": block_elems,
-        "vec_elems": vec_elems,
-        "is_p2p_push": transport == "p2p_push",
-        "is_vec16": is_vec16,
-        "is_outer_1": True,
-        "is_single_tile": False,
-        **overrides,
-    }
-    # Match do_not_specialize on all pointer args (no tt.divisibility or HIP pointer-range attrs).
-    return ASTSource(collective_chunked_kernel, sig, constexprs=constexprs, attrs={})
-
-
-def assert_compiled_zero_spills_and_isa(
-    source: ASTSource,
-    target: GPUTarget,
-    *,
-    num_warps: int = 4,
-    expect_vec16: bool = True,
-) -> None:
-    """Compile a collective kernel offline and assert zero spills, ISA fences, and vectorization."""
-    compiled = compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
-    if target.backend == "hip":
-        amdgcn = compiled.asm["amdgcn"]
-        assert not re.search(r"atomic_[^\n]*(SCOPE_SYS|sc0 sc1)", amdgcn)
-        if target.arch == "gfx1201":
-            assert "global_wb scope:SCOPE_SYS" in amdgcn
-            assert "global_inv scope:SCOPE_SYS" in amdgcn
-            if expect_vec16:
-                assert re.search(r"\b(?:global|buffer)_load_b128\b", amdgcn)
-                assert re.search(r"\b(?:global|buffer)_store_b128\b", amdgcn)
-        else:
-            assert "buffer_wbl2 sc0 sc1" in amdgcn
-            assert "buffer_inv sc0 sc1" in amdgcn
-            if expect_vec16:
-                assert "dwordx4" in amdgcn
-        return
-
-    ptx = compiled.asm["ptx"]
-    assert re.search(r"\bfence\.(release|acquire|acq_rel)\.sys\b", ptx)
-    assert "st.relaxed.sys.global.b64" in ptx
-    assert "ld.relaxed.sys.global.b64" in ptx
-    assert not re.search(r"\batom\.[^\n]*\.sys\b", ptx)
-    if expect_vec16:
-        assert "ld.global.v4.b32" in ptx
-        assert re.search(r"st\.global(\.cs)?\.v4\.b32", ptx)
 
 
 def create_same_device_mailboxes(

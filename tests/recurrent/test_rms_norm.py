@@ -1,20 +1,12 @@
-"""Contract, numerical, strided, compiler, and zero-spill tests for generalized rms_norm."""
+"""Contract, numerical, strided, and compiler tests for generalized rms_norm."""
 
 from __future__ import annotations
 
 import pytest
 import torch
-from _compile_resources import (
-    REQUIRES_LINUX_HIP,
-    compile_and_assert_zero_spills,
-    cuda_target,
-    hip_target,
-)
 from _oracles import standard_dtype_tolerance
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
-from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 
 from piper_kernels import _rms_norm as rms_norm_triton
 from piper_kernels._rms_norm.reference import (
@@ -534,94 +526,6 @@ def test_rms_norm_residual_validation_meta_and_cpu_rejection() -> None:
         rms_norm(x, w, weight_offset=1.0, residual=h)
     torch.testing.assert_close(h, h_orig, rtol=0.0, atol=0.0)
     assert h._version == h_version
-
-
-@pytest.mark.parametrize(
-    ("single_pass", "block_d", "num_warps", "is_grouped", "has_hc", "fp32_x_to_fp16", "apply_norm"),
-    [
-        pytest.param(True, 128, 2, False, False, False, True, id="single-pass-d128"),
-        pytest.param(True, 256, 2, True, False, True, True, id="single-pass-fp32-to-fp16"),
-        pytest.param(True, 8192, 16, False, False, False, True, id="single-pass-d8192"),
-        pytest.param(True, 8192, 16, True, True, False, True, id="grouped-hc-d8192"),
-        pytest.param(True, 2048, 8, False, True, False, False, id="residual-only-d2048"),
-        pytest.param(False, 1024, 4, False, False, False, True, id="two-pass-wide"),
-        pytest.param(False, 1024, 4, True, False, True, True, id="two-pass-fp32-to-fp16"),
-        pytest.param(False, 1024, 4, True, True, False, True, id="two-pass-grouped-hc"),
-        pytest.param(False, 1024, 4, False, True, False, False, id="two-pass-residual-only"),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[cuda_target(arch) for arch in (80, 120)],
-        *[
-            pytest.param(hip_target(arch), marks=REQUIRES_LINUX_HIP)
-            for arch in ("gfx1200", "gfx1201")
-        ],
-    ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
-)
-def test_rms_norm_kernel_compiles_zero_spills(
-    target: GPUTarget,
-    single_pass: bool,
-    block_d: int,
-    num_warps: int,
-    is_grouped: bool,
-    has_hc: bool,
-    fp32_x_to_fp16: bool,
-    apply_norm: bool,
-) -> None:
-    x_ty = "*fp32" if fp32_x_to_fp16 else "*bf16"
-    out_ty = "*fp16" if fp32_x_to_fp16 else "*bf16"
-    sig = {
-        "x_ptr": x_ty,
-        "res_ptr": out_ty,
-        "res_scale_ptr": x_ty,
-        "aux_ptr": x_ty,
-        "aux_gate_ptr": x_ty,
-        "w_ptr": out_ty,
-        "gate_ptr": out_ty,
-        "y_ptr": out_ty,
-        "hidden_dim": "i32",
-        "num_groups": "i32",
-        "n1": "i64",
-        "n2": "i64",
-        "sx0": "i64",
-        "sx1": "i64",
-        "sx2": "i64",
-        "sr0": "i64",
-        "sr1": "i64",
-        "sr2": "i64",
-        "srs_row": "i64",
-        "saux_row": "i64",
-        "sag_row": "i64",
-        "sw_group": "i64",
-        "sw": "i64",
-        "sg0": "i64",
-        "sg1": "i64",
-        "sg2": "i64",
-        "sy_row": "i64",
-        "eps": "fp32",
-        "weight_offset": "fp32",
-    }
-    constexprs: dict[str, object] = {
-        "is_2d_strided": has_hc,
-        "has_residual": not fp32_x_to_fp16,
-        "has_residual_scale": has_hc,
-        "res_scale_hc_sigmoid": has_hc,
-        "has_residual_aux": has_hc,
-        "has_residual_aux_gate": has_hc,
-        "has_weight": apply_norm,
-        "is_grouped_weight": apply_norm and is_grouped,
-        "has_weight_offset": apply_norm,
-        "has_gate": apply_norm and (not has_hc),
-        "gate_is_sigmoid": True,
-        "single_pass": single_pass,
-        "block_d": block_d,
-        "apply_norm": apply_norm,
-    }
-    source = ASTSource(rms_norm_kernel, sig, constexprs=constexprs)
-    compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
 
 
 @pytest.mark.parametrize("device", _DEVICES)

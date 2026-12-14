@@ -1,0 +1,328 @@
+"""Offline Triton compile and kernel-schedule tests for ConvRot INT8 fused input preparation."""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+import triton
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+
+def _load_int8_triton():
+    from piper_kernels.weights._convrot.int8 import triton as int8_triton  # noqa: PLC0415
+
+    return int8_triton
+
+
+@pytest.mark.parametrize(
+    (
+        "grouped_in_row",
+        "single_pass",
+        "is_grouped_weight",
+        "block_g",
+        "block_k",
+        "num_warps",
+        "has_rms_norm",
+        "gate_is_sigmoid",
+        "gate_broadcast_width",
+    ),
+    [
+        pytest.param(False, True, False, 1, 4096, 8, True, False, 1, id="single-pass-4096-w8"),
+        pytest.param(
+            False, True, True, 1, 8192, 16, True, False, 1, id="single-pass-8192-grouped-w16"
+        ),
+        pytest.param(False, False, False, 1, 2048, 8, True, False, 1, id="two-pass-2048-w8"),
+        pytest.param(True, True, True, 4, 2048, 16, True, False, 1, id="grouped-single-4x2048-w16"),
+        pytest.param(True, True, True, 32, 128, 8, True, False, 1, id="grouped-subgs-32x128-w8"),
+        pytest.param(True, True, True, 16, 64, 4, True, False, 1, id="grouped-subgs-16x64-w4"),
+        pytest.param(
+            False, True, False, 1, 4096, 8, False, True, 1, id="ungated-norm-sigmoid-elem-4096"
+        ),
+        pytest.param(
+            False, True, False, 1, 4096, 8, False, True, 128, id="ungated-norm-sigmoid-scalar-4096"
+        ),
+        pytest.param(
+            False,
+            False,
+            False,
+            1,
+            2048,
+            8,
+            False,
+            True,
+            128,
+            id="ungated-norm-sigmoid-scalar-twopass",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "target",
+    [
+        *[pytest.param(cuda_target(arch), id=f"cuda-{arch}") for arch in (80, 89, 120)],
+        pytest.param(hip_target(), id="hip-gfx1201", marks=REQUIRES_LINUX_HIP),
+    ],
+)
+def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
+    target: GPUTarget,
+    grouped_in_row: bool,
+    single_pass: bool,
+    is_grouped_weight: bool,
+    block_g: int,
+    block_k: int,
+    num_warps: int,
+    has_rms_norm: bool,
+    gate_is_sigmoid: bool,
+    gate_broadcast_width: int,
+) -> None:
+    int8_triton = _load_int8_triton()
+    sig = {
+        "x_ptr": "*bf16",
+        "res_ptr": "*bf16",
+        "w_ptr": "*bf16",
+        "gate_ptr": "*bf16",
+        "norm_out_ptr": "*bf16",
+        "q_ptr": "*i8",
+        "scale_ptr": "*fp32",
+        "static_scale_ptr": "*fp32",
+        "rows": "i64",
+        "row_width": "i32",
+        "num_groups": "i32",
+        "group_dim": "i32",
+        "sx_row": "i64",
+        "sr_row": "i64",
+        "sw_group": "i64",
+        "sw": "i64",
+        "sg_row": "i64",
+        "sn_row": "i64",
+        "eps": "fp32",
+        "weight_offset": "fp32",
+    }
+    constexprs: dict[str, object] = {
+        "group_size": 256 if has_rms_norm else 64,
+        "has_residual": has_rms_norm,
+        "has_rms_norm": has_rms_norm,
+        "has_norm_weight": has_rms_norm,
+        "is_grouped_weight": is_grouped_weight,
+        "grouped_in_row": grouped_in_row,
+        "has_norm_weight_offset": has_rms_norm,
+        "has_norm_gate": True,
+        "gate_is_sigmoid": gate_is_sigmoid,
+        "has_norm_out": has_rms_norm,
+        "has_static_scale": False,
+        "single_pass": single_pass,
+        "block_g": block_g,
+        "block_k": block_k,
+        "accelerator_backend": target.backend,
+        "reciprocal_scale": target.backend == "hip",
+        "all_row_contiguous": not has_rms_norm,
+        "gate_broadcast_width": gate_broadcast_width,
+        "use_warp32": False,
+        "pdl_launch_dependents": target.backend == "cuda" and int(target.arch) >= 100,
+    }
+    source = ASTSource(
+        int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs
+    )
+    compiled = compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
+    if target.backend == "cuda":
+        assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (
+            int(target.arch) >= 100
+        )
+
+
+@pytest.mark.parametrize("single_pass", [True, False], ids=["single-pass", "two-pass"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        *[pytest.param(cuda_target(arch), id=f"cuda-{arch}") for arch in (80, 89, 120, 121)],
+        pytest.param(hip_target(), id="hip-gfx1201", marks=REQUIRES_LINUX_HIP),
+    ],
+)
+def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
+    target: GPUTarget,
+    single_pass: bool,
+) -> None:
+    """Unspecialized dynamic ``row_width``/strides emit identical vectorized ISA to eager."""
+    int8_triton = _load_int8_triton()
+    sig = {
+        "x_ptr": "*bf16",
+        "res_ptr": "*bf16",
+        "w_ptr": "*bf16",
+        "gate_ptr": "*bf16",
+        "norm_out_ptr": "*bf16",
+        "q_ptr": "*i8",
+        "scale_ptr": "*fp32",
+        "static_scale_ptr": "*fp32",
+        "rows": "i32",
+        "row_width": "i32",
+        "group_dim": "i32",
+        "sx_row": "i32",
+        "sr_row": "i32",
+        "sw_group": "i32",
+        "sg_row": "i32",
+        "sn_row": "i32",
+        "eps": "fp32",
+        "weight_offset": "fp32",
+    }
+    constexprs: dict[str, object] = {
+        "num_groups": 1,
+        "sw": 1,
+        "group_size": 256,
+        "has_residual": True,
+        "has_rms_norm": True,
+        "has_norm_weight": True,
+        "is_grouped_weight": False,
+        "grouped_in_row": False,
+        "has_norm_weight_offset": True,
+        "has_norm_gate": False,
+        "gate_is_sigmoid": False,
+        "has_norm_out": True,
+        "has_static_scale": False,
+        "single_pass": single_pass,
+        "block_g": 1,
+        "block_k": 4096,
+        "accelerator_backend": target.backend,
+        "reciprocal_scale": target.backend == "hip",
+        "all_row_contiguous": True,
+        "gate_broadcast_width": 1,
+        "use_warp32": False,
+        "pdl_launch_dependents": target.backend == "cuda" and int(target.arch) >= 100,
+    }
+    # Inductor dynamic=True marks pointer alignment only, omitting divisibility on SymInt widths.
+    dynamic_attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 14)}
+    eager_attrs = {
+        (i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 16, 17)
+    }
+    dynamic_source = ASTSource(
+        int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
+        sig,
+        constexprs=constexprs,
+        attrs=dynamic_attrs,
+    )
+    eager_source = ASTSource(
+        int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
+        sig,
+        constexprs=constexprs,
+        attrs=eager_attrs,
+    )
+    compiled_dyn = compile_and_assert_zero_spills(dynamic_source, target, {"num_warps": 8})
+    compiled_eag = triton.compile(eager_source, target=target, options={"num_warps": 8})
+    asm_key = "amdgcn" if target.backend == "hip" else "ptx"
+    assert compiled_dyn.asm[asm_key] == compiled_eag.asm[asm_key]
+
+
+@pytest.mark.parametrize(
+    ("transport", "world_size", "block_k", "num_warps", "is_vec16"),
+    [
+        pytest.param("p2p_push", 2, 2048, 8, True, id="p2p-w2-k2048"),
+        pytest.param("host_mapped", 4, 4096, 8, True, id="host-w4-k4096"),
+        pytest.param("p2p_push", 2, 8192, 16, True, id="p2p-w2-k8192"),
+        pytest.param("host_mapped", 2, 2048, 8, False, id="host-w2-k2048-unaligned"),
+    ],
+)
+@pytest.mark.parametrize(
+    "target",
+    [
+        *[pytest.param(cuda_target(arch), id=f"cuda-{arch}") for arch in (80, 120)],
+        pytest.param(hip_target(), id="hip-gfx1201", marks=REQUIRES_LINUX_HIP),
+    ],
+)
+def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
+    target: GPUTarget,
+    transport: str,
+    world_size: int,
+    block_k: int,
+    num_warps: int,
+    is_vec16: bool,
+) -> None:
+    int8_triton = _load_int8_triton()
+    sig = {
+        "x_ptr": "*bf16",
+        "res_ptr": "*bf16",
+        "w_ptr": "*bf16",
+        "gate_ptr": "*bf16",
+        "norm_out_ptr": "*bf16",
+        "q_ptr": "*i8",
+        "scale_ptr": "*fp32",
+        "static_scale_ptr": "*fp32",
+        "data_ptrs_ptr": "*i64",
+        "flag_ptrs_ptr": "*i64",
+        "state_ptr": "*i64",
+        "rank": "i32",
+        "rows": "i32",
+        "row_units": "i32",
+        "slot_units": "i64",
+        "row_slot_units": "i32",
+        "flag_row_stride": "i32",
+        "sr_row": "i64",
+        "sw": "i64",
+        "sg_row": "i64",
+        "sn_row": "i64",
+        "eps": "fp32",
+        "weight_offset": "fp32",
+        "timeout_ns": "i64",
+    }
+    constexprs: dict[str, object] = {
+        "group_size": 256,
+        "world_size": world_size,
+        "num_slots": 2,
+        "block_k": block_k,
+        "vec_elems": 8,
+        "is_p2p_push": transport == "p2p_push",
+        "is_vec16": is_vec16,
+        "has_residual": True,
+        "has_rms_norm": True,
+        "has_norm_weight": True,
+        "has_norm_weight_offset": True,
+        "has_norm_gate": True,
+        "gate_is_sigmoid": False,
+        "has_norm_out": True,
+        "has_static_scale": False,
+        "accelerator_backend": target.backend,
+        "reciprocal_scale": target.backend == "hip",
+    }
+    source = ASTSource(
+        int8_triton.convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel,
+        sig,
+        constexprs=constexprs,
+        attrs={},
+    )
+    compiled = compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
+    if target.backend == "hip":
+        assert not re.search(r"atomic_[^\n]*(SCOPE_SYS|sc0 sc1)", compiled.asm["amdgcn"])
+    else:
+        assert not re.search(r"\batom\.[^\n]*\.sys\b", compiled.asm["ptx"])
+
+
+def test_can_fuse_grouped_in_row_sub_group_size_contracts() -> None:
+    int8_triton = _load_int8_triton()
+    # Supported sub-group-size shapes: group_size % group_dim == 0, row aligned, <= 4096 tile.
+    for g, h, gs in (
+        (32, 128, 256),
+        (24, 128, 256),
+        (16, 128, 256),
+        (16, 64, 256),
+        (64, 64, 256),
+        (64, 32, 64),
+        (16, 16, 256),
+        (4, 2048, 256),
+    ):
+        assert int8_triton.can_fuse_grouped_in_row(g, h, gs), (g, h, gs)
+    # Rejected: exceeds 4096 sub-group spill bound, straddles Hadamard group, or non-divisor.
+    for g, h, gs in (
+        (48, 128, 256),
+        (64, 128, 256),
+        (3, 128, 256),
+        (32, 96, 256),
+        (0, 128, 256),
+        (32, 0, 256),
+        (32, 128, 0),
+    ):
+        assert not int8_triton.can_fuse_grouped_in_row(g, h, gs), (g, h, gs)

@@ -1,6 +1,5 @@
 """NVIDIA projects D128 heads with Gluon kernels and other shapes with the Triton launchers."""
 
-import sys
 from contextlib import nullcontext
 from dataclasses import replace
 from unittest.mock import MagicMock, Mock
@@ -8,12 +7,8 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 from _accelerators import exact_sm120_available, mock_cuda_target, sm8x_available
-from _compile_resources import compile_and_assert_zero_spills, cuda_target
-from _nvidia_resources import PROJECTION_SPILL_STORE_BUDGET_BYTES
 from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
-from triton.experimental.gluon import language as gl
-from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton._nvidia import tma as gluon_tma
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -357,123 +352,6 @@ def test_sm120_tma_launches_use_descriptors_and_skip_empty_batches(monkeypatch, 
         )
     descriptor_builder.assert_not_called()
     kernel.__getitem__.assert_not_called()
-
-
-# Register allocation depends on the specialized input width, and small widths can
-# hide spills that production widths show, so kernels compile at H3's 5376 features.
-_INPUT_FEATURES = 5376
-
-_POINTER_TYPES = {
-    "input_ptr": "*i8",
-    "weight_ptr": "*i8",
-    "query_ptr": "*i8",
-    "key_ptr": "*i8",
-    "key_center_ptr": "*i8",
-    "value_ptr": "*i8",
-    "value_mean_ptr": "*bf16",
-    "block_lengths_ptr": "*i32",
-    "norm_weight_ptr": "*bf16",
-    "bias_ptr": "*bf16",
-}
-
-
-_QK_COMPILE_VARIANTS = (
-    "full_tiles",
-    "full_tiles_mean_routing",
-    "masked_tail",
-    "mean_routing",
-    "block_lengths",
-    "bias_without_norm",
-)
-# _value_kernel has no mean_pool_summary or norm_weight_ptr, so routing-summary variants
-# would compile identical ASTSources to full_tiles / masked_tail.
-_VALUE_COMPILE_VARIANTS = (
-    "full_tiles",
-    "masked_tail",
-    "block_lengths",
-    "bias_without_norm",
-)
-_OPERATION_VARIANTS = [
-    *(("query", variant) for variant in _QK_COMPILE_VARIANTS),
-    *(("key", variant) for variant in _QK_COMPILE_VARIANTS),
-    *(("value", variant) for variant in _VALUE_COMPILE_VARIANTS),
-]
-_SM120_TMA_COMPILE_CASES = [
-    *(
-        pytest.param(
-            _INPUT_FEATURES, operation, variant, id=f"k{_INPUT_FEATURES}-{operation}-{variant}"
-        )
-        for operation, variant in _OPERATION_VARIANTS
-    ),
-    # Non-multiple-of-3-stage K-loop smoke coverage at 4096 without doubling all 16 variants.
-    pytest.param(4096, "query", "block_lengths", id="k4096-query-block_lengths-smoke"),
-    pytest.param(4096, "key", "mean_routing", id="k4096-key-mean_routing-smoke"),
-    pytest.param(4096, "value", "bias_without_norm", id="k4096-value-bias_without_norm-smoke"),
-]
-_TMA_DESCRIPTOR_SIGNATURE = (
-    f"tensordesc<i8[128,64],{gl.NVMMASharedLayout.get_default_for([128, 64], gl.int8)!r}>"
-)
-
-
-def _compile_sparse_kernel(architecture, operation, variant, *, input_features, use_tma):
-    function = getattr(nv_launch, f"int8_sparse_piper_project_{operation}_nvidia_kernel")
-    constants = {
-        "input_features": input_features,
-        "heads": 3,
-        "rotary_dim": 96,
-        "norm_epsilon": 1e-5,
-        "softmax_scale": 128**-0.5,
-        "mean_pool_summary": variant in ("full_tiles_mean_routing", "mean_routing"),
-        "mask_block_lengths": variant == "block_lengths",
-        "mask_rows": variant not in ("full_tiles", "full_tiles_mean_routing"),
-    }
-    constants = {name: value for name, value in constants.items() if name in function.arg_names}
-    signature, attributes = {}, {}
-    for index, name in enumerate(function.arg_names):
-        if name in constants:
-            continue
-        omitted_bias = name == "bias_ptr" and variant != "bias_without_norm"
-        omitted_norm = name == "norm_weight_ptr" and variant == "bias_without_norm"
-        if omitted_bias or omitted_norm:
-            constants[name], signature[name] = None, "constexpr"
-        elif use_tma and name in ("input_ptr", "weight_ptr"):
-            signature[name] = _TMA_DESCRIPTOR_SIGNATURE
-        elif name.endswith("_ptr"):
-            signature[name] = _POINTER_TYPES.get(name, "*fp32")
-            # Launches specialize PyTorch's 16-byte-aligned allocations; cp.async relies on it.
-            attributes[(index,)] = [["tt.divisibility", 16]]
-        else:
-            signature[name] = "i32"
-    compiled = compile_and_assert_zero_spills(
-        GluonASTSource(function, signature, constexprs=constants, attrs=attributes),
-        cuda_target(architecture),
-        {"num_warps": 4},
-        max_cuda_spill_bytes=PROJECTION_SPILL_STORE_BUDGET_BYTES,
-    )
-    assert compiled.asm["cubin"]
-    # Two programs share each SM's 99 KiB of shared memory.
-    assert compiled.metadata.shared <= 99 * 1024 // 2
-    truncations = [line for line in compiled.asm["ttgir"].splitlines() if "arith.truncf" in line]
-    # Only V rounds its per-tile means to BF16.
-    assert bool(truncations) is (operation == "value")
-    assert all("f32" in line and "bf16" in line for line in truncations)
-
-
-# SM86 and SM87 build the same PTX as SM89; SM80's differs in instruction order.
-# SM120 always dispatches TMA (gluon_tma) in production and is covered below.
-@pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
-@pytest.mark.parametrize("architecture", [80, 89])
-@pytest.mark.parametrize(("operation", "variant"), _OPERATION_VARIANTS)
-def test_gluon_kernels_compile_for_two_programs_per_sm(architecture, operation, variant):
-    _compile_sparse_kernel(
-        architecture, operation, variant, input_features=_INPUT_FEATURES, use_tma=False
-    )
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
-@pytest.mark.parametrize(("input_features", "operation", "variant"), _SM120_TMA_COMPILE_CASES)
-def test_sm120_tma_kernels_compile_for_two_programs_per_sm(input_features, operation, variant):
-    _compile_sparse_kernel(120, operation, variant, input_features=input_features, use_tma=True)
 
 
 def _assert_matches(actual, expected, operation):

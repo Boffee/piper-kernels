@@ -1,0 +1,122 @@
+"""Offline zero-spill Triton compilation tests for generalized rms_norm across NVIDIA and AMD."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from _compile_matrix import arch_covering_params
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+from piper_kernels._rms_norm import rms_norm_kernel
+
+_RMS_NORM_CONFIGS: dict[str, tuple[bool, int, int, bool, bool, bool, bool]] = {
+    "single-pass-d128": (True, 128, 2, False, False, False, True),
+    "single-pass-fp32-to-fp16": (True, 256, 2, True, False, True, True),
+    "single-pass-d8192": (True, 8192, 16, False, False, False, True),
+    "grouped-hc-d8192": (True, 8192, 16, True, True, False, True),
+    "residual-only-d2048": (True, 2048, 8, False, True, False, False),
+    "two-pass-wide": (False, 1024, 4, False, False, False, True),
+    "two-pass-fp32-to-fp16": (False, 1024, 4, True, False, True, True),
+    "two-pass-grouped-hc": (False, 1024, 4, True, True, False, True),
+    "two-pass-residual-only": (False, 1024, 4, False, True, False, False),
+}
+_CONFIG_IDS: dict[tuple[Any, ...], str] = {cfg: name for name, cfg in _RMS_NORM_CONFIGS.items()}
+
+# Full 9-config coverage on sm80, sm120, and gfx1201, plus gfx1200 canaries covering the
+# heaviest single-pass and two-pass grouped-HC paths (cuts 7 redundant identical-ISA HIP compiles).
+_RMS_NORM_COMPILE_CASES = arch_covering_params(
+    tuple(_RMS_NORM_CONFIGS.values()),
+    primary=cuda_target(120),
+    split=(cuda_target(80), hip_target("gfx1201")),
+    both=range(len(_RMS_NORM_CONFIGS)),
+    canaries=[
+        (hip_target("gfx1200"), _RMS_NORM_CONFIGS["grouped-hc-d8192"]),
+        (hip_target("gfx1200"), _RMS_NORM_CONFIGS["two-pass-grouped-hc"]),
+    ],
+    marks_fn=lambda t, _c: REQUIRES_LINUX_HIP if t.backend == "hip" else (),
+    id_fn=lambda t, c: f"{t.backend}-{t.arch}-{_CONFIG_IDS[c]}",
+)
+
+
+@pytest.mark.parametrize(
+    (
+        "target",
+        "single_pass",
+        "block_d",
+        "num_warps",
+        "is_grouped",
+        "has_hc",
+        "fp32_x_to_fp16",
+        "apply_norm",
+    ),
+    _RMS_NORM_COMPILE_CASES,
+)
+def test_rms_norm_kernel_compiles_zero_spills(
+    target: GPUTarget,
+    single_pass: bool,
+    block_d: int,
+    num_warps: int,
+    is_grouped: bool,
+    has_hc: bool,
+    fp32_x_to_fp16: bool,
+    apply_norm: bool,
+) -> None:
+    x_ty = "*fp32" if fp32_x_to_fp16 else "*bf16"
+    out_ty = "*fp16" if fp32_x_to_fp16 else "*bf16"
+    sig = {
+        "x_ptr": x_ty,
+        "res_ptr": out_ty,
+        "res_scale_ptr": x_ty,
+        "aux_ptr": x_ty,
+        "aux_gate_ptr": x_ty,
+        "w_ptr": out_ty,
+        "gate_ptr": out_ty,
+        "y_ptr": out_ty,
+        "hidden_dim": "i32",
+        "num_groups": "i32",
+        "n1": "i64",
+        "n2": "i64",
+        "sx0": "i64",
+        "sx1": "i64",
+        "sx2": "i64",
+        "sr0": "i64",
+        "sr1": "i64",
+        "sr2": "i64",
+        "srs_row": "i64",
+        "saux_row": "i64",
+        "sag_row": "i64",
+        "sw_group": "i64",
+        "sw": "i64",
+        "sg0": "i64",
+        "sg1": "i64",
+        "sg2": "i64",
+        "sy_row": "i64",
+        "eps": "fp32",
+        "weight_offset": "fp32",
+    }
+    constexprs: dict[str, object] = {
+        "is_2d_strided": has_hc,
+        "has_residual": not fp32_x_to_fp16,
+        "has_residual_scale": has_hc,
+        "res_scale_hc_sigmoid": has_hc,
+        "has_residual_aux": has_hc,
+        "has_residual_aux_gate": has_hc,
+        "has_weight": apply_norm,
+        "is_grouped_weight": apply_norm and is_grouped,
+        "has_weight_offset": apply_norm,
+        "has_gate": apply_norm and (not has_hc),
+        "gate_is_sigmoid": True,
+        "single_pass": single_pass,
+        "block_d": block_d,
+        "apply_norm": apply_norm,
+    }
+    source = ASTSource(rms_norm_kernel, sig, constexprs=constexprs)
+    compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})

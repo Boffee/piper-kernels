@@ -1,4 +1,4 @@
-"""Compile minmax scoring offline across RDNA4 and SM120 and check precision and spills."""
+"""Offline compilation checks for sparse Piper routing, scoring, and summary kernels."""
 
 import re
 
@@ -18,7 +18,61 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._sparse_piper._amd import backend as amd_backend
 from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
 from piper_kernels.attention._sparse_piper.contracts import MinmaxScoreInputs
-from piper_kernels.attention._sparse_piper.kernels import sparse_piper_minmax_scores_kernel
+from piper_kernels.attention._sparse_piper.kernels import (
+    SELECTOR_TILE,
+    SINGLE_LOAD_BLOCK_SIZES,
+    sparse_piper_block_summary_kernel,
+    sparse_piper_minmax_scores_kernel,
+    sparse_piper_single_load_radix_select_packed_routes_kernel,
+    sparse_piper_tiled_radix_select_packed_routes_kernel,
+)
+
+_ROUTE_TARGETS = [
+    cuda_target(120),
+    cuda_target(89),
+    pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
+]
+
+
+def _compile_route_kernel(kernel, target: GPUTarget, constants: dict[str, object]) -> None:
+    signature = {name: "i32" for name in kernel.arg_names if name not in constants}
+    signature.update(
+        scores_ptr="*fp32",
+        routes_ptr="*u16",
+        head_keep_blocks_ptr="*i32",
+        route_head_offsets_ptr="*i32",
+        force_mask_ptr="*i32",
+    )
+    compiled = compile_and_assert_zero_spills(
+        ASTSource(kernel, signature, constexprs=constants),
+        target,
+        {"num_warps": 4, "num_stages": 1},
+    )
+    if target.backend == "cuda":
+        assert compiled.asm["cubin"]
+
+
+@pytest.mark.parametrize("has_force", [False, True])
+@pytest.mark.parametrize("target", _ROUTE_TARGETS)
+def test_radix_route_selection_compiles_for_supported_targets(target, has_force):
+    _compile_route_kernel(
+        sparse_piper_tiled_radix_select_packed_routes_kernel,
+        target,
+        {"selector_tile": SELECTOR_TILE, "has_force": has_force},
+    )
+
+
+@pytest.mark.parametrize("block_k", SINGLE_LOAD_BLOCK_SIZES)
+@pytest.mark.parametrize("has_force", [False, True])
+@pytest.mark.parametrize("target", _ROUTE_TARGETS)
+def test_single_load_radix_route_selection_compiles_for_supported_targets(
+    target, block_k, has_force
+):
+    _compile_route_kernel(
+        sparse_piper_single_load_radix_select_packed_routes_kernel,
+        target,
+        {"block_k": block_k, "has_force": has_force},
+    )
 
 
 def _compile_minmax_scores(
@@ -127,3 +181,34 @@ def test_sm120_minmax_scoring_stays_fp32_without_spills(
     )
     assert compiled.asm["cubin"]
     assert "mma.sync" not in compiled.asm["ptx"]
+
+
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize(
+    ("query_summary", "mean_pool_summary"),
+    [(True, False), (False, False), (True, True), (False, True)],
+)
+@pytest.mark.parametrize("padded", [False, True])
+def test_block_summary_compiles_for_rdna4(head_dim, query_summary, mean_pool_summary, padded):
+    kernel = sparse_piper_block_summary_kernel
+    constants = {
+        "block_rows": 64,
+        "head_dim": head_dim,
+        "query_summary": query_summary,
+        "mean_pool_summary": mean_pool_summary,
+        "mask_block_lengths": padded,
+        "mask_ragged_tail": not padded,
+    }
+    signature = {name: "i32" for name in kernel.arg_names if name not in constants}
+    signature.update(
+        input_ptr="*bf16",
+        output_primary_ptr="*fp32",
+        output_aux_ptr="*fp32",
+        block_lengths_ptr="*i32",
+    )
+    compile_and_assert_zero_spills(
+        ASTSource(kernel, signature, constexprs=constants),
+        hip_target("gfx1201"),
+        {"num_warps": 4, "num_stages": 1},
+    )
