@@ -330,6 +330,8 @@ def resolve_cpu_slot_offsets(
     slot_offsets_override: torch.Tensor | None,
     weight_slot_offsets: torch.Tensor | None,
     num_slots: int,
+    *,
+    operation: str = "validate_cpu_slots",
 ) -> torch.Tensor | None:
     """Resolve and validate CPU-resident int64 ``slot_offsets`` for 3-D stacked weights."""
     if slot_offsets_override is not None:
@@ -339,7 +341,7 @@ def resolve_cpu_slot_offsets(
             or tuple(slot_offsets_override.shape) != (num_slots,)
         ):
             raise ValueError(
-                "ConvRotTrellisTensor validate_cpu_slots slot 'slot_offsets' must be 1-D "
+                f"ConvRotTrellisTensor {operation} slot 'slot_offsets' must be 1-D "
                 f"int64 with shape {(num_slots,)}, "
                 f"got {slot_offsets_override.dtype} {tuple(slot_offsets_override.shape)}"
             )
@@ -363,7 +365,8 @@ def validate_stacked_cpu_slots(
     blocks_per_row: int,
     block_size: int,
     bitstream_bytes: int,
-) -> None:
+    operation: str = "validate_cpu_slots",
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Validate CPU-resident 3-D ``row_offsets`` and optional ``slot_offsets`` values."""
     if (
         offsets.ndim != 2
@@ -371,16 +374,16 @@ def validate_stacked_cpu_slots(
         or tuple(offsets.shape) != (num_slots, rows + 1)
     ):
         raise ValueError(
-            "ConvRotTrellisTensor validate_cpu_slots slot 'row_offsets' must be 2-D int32 "
+            f"ConvRotTrellisTensor {operation} slot 'row_offsets' must be 2-D int32 "
             f"with shape {(num_slots, rows + 1)}, got {offsets.dtype} {tuple(offsets.shape)}"
         )
     slot_offsets_cpu = resolve_cpu_slot_offsets(
-        slot_offsets_override, weight_slot_offsets, num_slots
+        slot_offsets_override, weight_slot_offsets, num_slots, operation=operation
     )
-    if num_slots == 0:
-        return
-
     offsets_cpu = offsets.detach().to(device="cpu", dtype=torch.int64)
+    if num_slots == 0:
+        return offsets_cpu, slot_offsets_cpu
+
     bases = offsets_cpu[:, 0]
     if bool((bases != 0).any()):
         bad_idx = int((bases != 0).nonzero()[0].item())
@@ -416,6 +419,7 @@ def validate_stacked_cpu_slots(
             f"requires at slot {bad_idx}: need {int(required_bytes[bad_idx].item())} "
             f"bytes, got {bitstream_bytes}"
         )
+    return offsets_cpu, slot_offsets_cpu
 
 
 def validate_cpu_row_offsets(

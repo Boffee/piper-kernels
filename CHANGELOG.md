@@ -17,6 +17,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `x @ down_weight.T` in FP32 before `down_bias` and `activation` without scaling
   `inject_logits`) so callers can pass `1.0 / num_streams` without pre-scaling weights on
   CPU (#706).
+- `piper_kernels.weights`: added format-agnostic `QuantizedWeight.slot_slice_plans(indices=None, cpu_slots=...)`
+  for contiguous 3-D→2-D slot slicing/unbinding and `QuantizedWeight.align_storage_layout(target)`
+  for cross-device `meta`-safe layout compatibility and zero-copy uniform→variable-row Trellis
+  promotion across `ConvRotInt8Tensor` and `ConvRotTrellisTensor`, and expanded
+  `ConvRotTrellisTensor.cpu_validated_slots` to `("row_offsets", "slot_offsets")` (#710).
+
+### Changed
+
+- `piper_kernels.weights`: unified `RowSlicePlan`, `ColSlicePlan`, and `ColSliceSlot` into
+  `SlicePlan` and `SliceSpan` (`SlotSpan | StridedSlotSpan | GatherSlotSpan | None`) across
+  `row_slice_plan`, `col_slice_plan`, and `slot_slice_plans` (#710).
 
 ## [0.10.0rc6] - 2026-12-11
 

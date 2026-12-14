@@ -202,12 +202,6 @@ def speculative_verify(target_logits: torch.Tensor, draft_tokens: torch.Tensor, 
 def top_k_top_p_sample(logits: torch.Tensor, *, temperature: float | torch.Tensor = 1.0, top_k: int | torch.Tensor | None = None, top_p: float | torch.Tensor | None = None, min_p: float | torch.Tensor | None = None, presence_penalty: float | torch.Tensor = 0.0, frequency_penalty: float | torch.Tensor = 0.0, repetition_penalty: float | torch.Tensor = 1.0, seen_mask: torch.Tensor | None = None, token_counts: torch.Tensor | None = None, state_indices: torch.Tensor | None = None, token_bitmask: torch.Tensor | None = None, seed: int | torch.Tensor = 0, pos: int | torch.Tensor = 0, return_probs: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 [piper_kernels.weights]
-class ColSlicePlan(tuple):
-  attr metadata: _tuplegetter
-  attr slots: _tuplegetter
-  field metadata: Mapping[str, object]
-  field slots: Mapping[str, ColSliceSlot]
-type ColSliceSlot = SlotSpan | StridedSlotSpan | GatherSlotSpan | None
 class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):
   attr act_per_tensor_scale: NoneType
   attr format_id: str
@@ -219,9 +213,9 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):
   classmethod from_hp(cls, hp_tensor: torch.Tensor, *, group_size: int, act_per_tensor_scale: torch.Tensor | None = None) -> ConvRotInt8Tensor
   classmethod from_quantized(cls, qdata: torch.Tensor, scale: torch.Tensor, *, group_size: int, logical_dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None) -> ConvRotInt8Tensor
   def __init__(self, qdata: torch.Tensor, scale: torch.Tensor, group_size: int, dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None, transposed: bool = False) -> None
-  def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> ColSlicePlan
+  def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> SlicePlan
   def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor
-  def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> RowSlicePlan
+  def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> SlicePlan
   field act_per_tensor_scale: torch.Tensor | None
   field format_id: ClassVar[str]
   field optional_tensor_attribute_names: ClassVar[tuple[str, ...]]
@@ -243,10 +237,10 @@ class ConvRotTrellisTensor(QuantizedWeight):
   attr variable_storage_slots: tuple
   classmethod from_hp(cls, hp_tensor: torch.Tensor, *, group_size: int, code_bits: float | torch.Tensor, block_size: int | None = None, hessian: torch.Tensor | TrellisHessian | None = None, hessian_damping: float | None = None, act_per_tensor_scale: torch.Tensor | None = None) -> ConvRotTrellisTensor
   classmethod from_quantized(cls, bitstreams: torch.Tensor, block_scales: torch.Tensor, scale: torch.Tensor, row_offsets: torch.Tensor | None = None, *, block_size: int, group_size: int, logical_dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None, slot_offsets: torch.Tensor | None = None) -> ConvRotTrellisTensor
-  def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> ColSlicePlan
+  def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> SlicePlan
   def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor
   def empty_active(self, target_type: type[TargetTensor], *, device: torch.device | str) -> TargetTensor
-  def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> RowSlicePlan
+  def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> SlicePlan
   def transcode_into(self, target: torch.Tensor) -> None
   def validate_cpu_slots(self, cpu_slots: Mapping[str, torch.Tensor]) -> None
   field act_per_tensor_scale: torch.Tensor | None
@@ -282,10 +276,12 @@ class QuantizedWeight(Tensor):
   classmethod implements(cls, aten_ops: object | Sequence[object]) -> Callable[[Fn], Fn]
   classmethod implements_torch_function(cls, torch_fns: object | Sequence[object]) -> Callable[[Fn], Fn]
   def __init__(self, *args: object, **kwargs: object) -> None
+  def align_storage_layout(self, target: QuantizedWeight) -> Self
   def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, object]]
-  def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> ColSlicePlan
+  def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> SlicePlan
   def empty_active(self, target_type: type[TargetTensor], *, device: torch.device | str) -> TargetTensor
-  def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> RowSlicePlan
+  def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> SlicePlan
+  def slot_slice_plans(self, indices: Sequence[int] | None = None, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> tuple[SlicePlan, ...]
   def to(self, *args: object, **kwargs: object) -> Self
   def transcode_into(self, target: torch.Tensor) -> None
   def validate_cpu_slots(self, cpu_slots: Mapping[str, torch.Tensor]) -> None
@@ -298,13 +294,14 @@ class QuantizedWeight(Tensor):
   field transposed: bool
   field variable_storage_slots: ClassVar[tuple[tuple[str, str], ...]]
   property capabilities -> WeightCapabilities
-class RowSlicePlan(tuple):
+const SUPPORTED_GROUP_SIZES = (16, 64, 256)
+const SUPPORTED_WEIGHT_FORMATS = ('convrot_int8', 'convrot_trellis')
+class SlicePlan(tuple):
   attr metadata: _tuplegetter
   attr slots: _tuplegetter
   field metadata: Mapping[str, object]
-  field slots: Mapping[str, SlotSpan | None]
-const SUPPORTED_GROUP_SIZES = (16, 64, 256)
-const SUPPORTED_WEIGHT_FORMATS = ('convrot_int8', 'convrot_trellis')
+  field slots: Mapping[str, SliceSpan]
+type SliceSpan = SlotSpan | StridedSlotSpan | GatherSlotSpan | None
 class SlotSpan(tuple):
   attr offset: _tuplegetter
   attr shape: _tuplegetter
