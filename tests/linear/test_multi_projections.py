@@ -699,9 +699,9 @@ def test_gpu_mixed_quantized_and_narrow_dense_fused_norm_out_dispatch(
                 norm_eps=1e-6,
             )
         )
-        assert launches.count("rms_norm_rotate_quantize_rows_kernel") == 1, launches
+        assert launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, launches
         assert not any("rms_norm_kernel" in n for n in launches), launches
-        assert not any(n == "rotate_quantize_rows_kernel" for n in launches), launches
+        assert not any(n == "convrot_int8_rotate_quantize_rows_kernel" for n in launches), launches
         assert "unquantized_multi_gemv_kernel" in launches, launches
 
         x_norm = torch.empty_like(x)
@@ -732,7 +732,9 @@ def test_gpu_mixed_wide_dense_fuses_norm_out_without_narrow_gemv() -> None:
     (ow0, ow_d), wide_launches = _record_triton_launches(
         lambda: linear_projections(x1, [wq, w_wide], norm_weight=nw, norm_eps=1e-6)
     )
-    assert wide_launches.count("rms_norm_rotate_quantize_rows_kernel") == 1, wide_launches
+    assert wide_launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, (
+        wide_launches
+    )
     assert not any("rms_norm_kernel" in n for n in wide_launches), wide_launches
     assert "unquantized_multi_gemv_kernel" not in wide_launches, wide_launches
     x_norm1 = torch.empty_like(x1)
@@ -749,7 +751,7 @@ def test_gpu_mixed_wide_dense_fuses_norm_out_without_narrow_gemv() -> None:
     _, launches_8k = _record_triton_launches(
         lambda: linear_projections(x_8k, [wq_8k, wd_8k], norm_weight=nw_8k, norm_eps=1e-6)
     )
-    assert launches_8k.count("rms_norm_rotate_quantize_rows_kernel") == 1, launches_8k
+    assert launches_8k.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, launches_8k
     assert not any("rms_norm_kernel" in n for n in launches_8k), launches_8k
     assert "unquantized_multi_gemv_kernel" not in launches_8k, launches_8k
 
@@ -779,7 +781,10 @@ def test_gpu_mixed_norm_out_narrow_dense_torch_compile_fullgraph_dynamic() -> No
             (o0, o1, o_ab), launches = _record_triton_launches(
                 lambda x=x, res_c=res_c: compiled(x, res_c)
             )
-            assert launches.count("rms_norm_rotate_quantize_rows_kernel") == 1, (m, launches)
+            assert launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, (
+                m,
+                launches,
+            )
             assert not any("rms_norm_kernel" in n for n in launches), (m, launches)
             if m <= 8:
                 assert "unquantized_multi_gemv_kernel" in launches, (m, launches)

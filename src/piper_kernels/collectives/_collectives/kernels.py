@@ -864,7 +864,7 @@ def _chunk_consume(
         "skip_self_copy",
     ),
 )
-def chunked_collective_kernel(
+def collective_chunked_kernel(
     in_ptr,
     out_ptr,
     data_ptrs_ptr,
@@ -1050,7 +1050,7 @@ def chunked_collective_kernel(
         "timeout_ns",
     ),
 )
-def barrier_kernel(
+def collective_barrier_kernel(
     flag_ptrs_ptr,
     state_ptr,
     rank: tl.int32,
@@ -1105,7 +1105,7 @@ def barrier_kernel(
         "timeout_ns",
     ),
 )
-def all_reduce_fused_rows_kernel(
+def collective_all_reduce_fused_rows_kernel(
     x_ptr,
     res_ptr,
     w_ptr,
@@ -1231,7 +1231,7 @@ def all_reduce_fused_rows_kernel(
 
 
 __all__ = [
-    "all_reduce_fused_rows_kernel",
-    "barrier_kernel",
-    "chunked_collective_kernel",
+    "collective_all_reduce_fused_rows_kernel",
+    "collective_barrier_kernel",
+    "collective_chunked_kernel",
 ]

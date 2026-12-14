@@ -22,7 +22,7 @@ against the format's exact fixed-point INT8 decode ``q = (n * m_b + 128) >> 8``
 # Triton's JIT launcher and constexpr arguments are not fully represented by its
 # Python typing surface.
 # pyright: reportCallIssue=false, reportIndexIssue=false, reportArgumentType=false
-# ruff: noqa: ANN001, ANN202
+# ruff: noqa: ANN001
 
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ def _compute_scale_window(codes: torch.Tensor, radius: int) -> torch.Tensor:
 
 
 @triton.jit
-def _estimate_block_scales_kernel(
+def trellis_encode_estimate_scales_kernel(
     w_ptr,
     out_scale_ptr,
     out_cap_amax_ptr,
@@ -104,7 +104,7 @@ def _estimate_block_scales_kernel(
     blocks_per_row,
     c_q_ptr,
     block_size: tl.constexpr,
-):
+) -> None:
     """Per-block 17-point log-grid search of the 4-byte-sum Bennett + tail-clipping proxy."""
     bid = tl.program_id(0)
     if bid >= num_blocks:
@@ -143,7 +143,7 @@ def _estimate_block_scales_kernel(
 
 
 @triton.jit
-def _score_row_multipliers_kernel(
+def trellis_encode_score_multipliers_kernel(
     w_ptr,
     sc_ptr,
     eff_s_ptr,
@@ -153,7 +153,7 @@ def _score_row_multipliers_kernel(
     c_q_ptr,
     block_size: tl.constexpr,
     num_mults: tl.constexpr,
-):
+) -> None:
     """Score all ``num_mults`` candidate row scales per block in registers."""
     bid = tl.program_id(0)
     if bid >= num_blocks:
@@ -182,7 +182,7 @@ def _score_row_multipliers_kernel(
 
 
 @triton.jit
-def _refit_block_scale_kernel(  # noqa: PLR0913, PLR0917
+def trellis_encode_refit_scale_kernel(  # noqa: PLR0913, PLR0917
     w_ptr,
     states_ptr,
     p2_ptr,
@@ -195,7 +195,7 @@ def _refit_block_scale_kernel(  # noqa: PLR0913, PLR0917
     num_steps: tl.constexpr,
     radius: tl.constexpr,
     write_delta: tl.constexpr = False,
-):
+) -> None:
     """Refit fixed-point ``m_b`` within ``±radius`` and optionally emit Block-LDLQ ``delta``."""
     bid = tl.program_id(0)
     if bid >= num_blocks:
@@ -237,7 +237,7 @@ def _refit_block_scale_kernel(  # noqa: PLR0913, PLR0917
 
 
 @triton.jit(do_not_specialize=["num_blocks", "block_byte_offset", "blocks_per_row"])
-def _pack_states_kernel(
+def trellis_encode_pack_states_kernel(
     states_ptr,
     dst_ptr,
     dst_row_byte_starts_ptr,
@@ -248,7 +248,7 @@ def _pack_states_kernel(
     step_bits: tl.constexpr,
     code_bytes: tl.constexpr,
     block_bytes_pow2: tl.constexpr,
-):
+) -> None:
     """Pack 18-bit V=2 ``states`` into little-endian ``uint8`` streams directly into destination."""
     bid = tl.program_id(0)
     if bid >= num_blocks:
@@ -291,7 +291,7 @@ def _estimate_initial_scales(
     best_s = torch.empty(num_blocks, dtype=torch.float32, device=device)
     cap_amax = torch.empty(num_blocks, dtype=torch.float32, device=device)
     with device_context(device):
-        _estimate_block_scales_kernel[(num_blocks,)](
+        trellis_encode_estimate_scales_kernel[(num_blocks,)](
             w,
             best_s,
             cap_amax,
@@ -316,7 +316,7 @@ def _estimate_initial_scales(
 
     blk_errs = torch.empty(num_blocks, len(_ROW_MULTIPLIERS), dtype=torch.float32, device=device)
     with device_context(device):
-        _score_row_multipliers_kernel[(num_blocks,)](
+        trellis_encode_score_multipliers_kernel[(num_blocks,)](
             w,
             sc_all,
             eff_s,
@@ -389,7 +389,7 @@ def _search_and_refit_blocks(
     delta_arg = delta_out if delta_out is not None else w_flat
     orig_stride = w_orig.stride(0) if w_orig is not None else layout.block_size
     with device_context(w_flat.device):
-        _refit_block_scale_kernel[(num_blocks,)](
+        trellis_encode_refit_scale_kernel[(num_blocks,)](
             w_flat,
             states,
             p2_flat,
@@ -445,7 +445,7 @@ def pack_states_into(
     states_c = states.contiguous()
     block_bytes_pow2 = triton.next_power_of_2(max(code_bytes, 16))
     with device_context(states_c.device):
-        _pack_states_kernel[(num_blocks,)](
+        trellis_encode_pack_states_kernel[(num_blocks,)](
             states_c,
             dst,
             dst_row_byte_starts.contiguous(),
@@ -540,7 +540,7 @@ def _encode_ldlq_buckets(
         end = start + block_size
         w_col = w_work[:, start:end].contiguous()
         with device_context(device):
-            _estimate_block_scales_kernel[(rows,)](
+            trellis_encode_estimate_scales_kernel[(rows,)](
                 w_col,
                 best_s,
                 cap_amax,
@@ -772,4 +772,8 @@ __all__ = [
     "max_encode_chunk_rows",
     "pack_states",
     "pack_states_into",
+    "trellis_encode_estimate_scales_kernel",
+    "trellis_encode_pack_states_kernel",
+    "trellis_encode_refit_scale_kernel",
+    "trellis_encode_score_multipliers_kernel",
 ]

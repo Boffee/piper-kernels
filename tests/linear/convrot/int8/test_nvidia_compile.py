@@ -32,7 +32,7 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
     chunk_count, chunk_size = 3, 2048
     assert plan.fused_num_warps == chunk_size // 256
     source = ASTSource(
-        kernels_weights.rotate_quantize_rows_kernel,
+        kernels_weights.convrot_int8_rotate_quantize_rows_kernel,
         {
             "x_ptr": "*fp16",
             "q_ptr": "*i8",
@@ -115,7 +115,11 @@ def _assert_nvidia_split_k_compiles_without_spills(
         "use_warp32": True,
     }
     compiled, spill_stores = compile_with_spill_stores(
-        ASTSource(kernels_weights.rotate_quantize_split_k_kernel, signature, constexprs=constexprs),
+        ASTSource(
+            kernels_weights.convrot_int8_rotate_quantize_split_k_kernel,
+            signature,
+            constexprs=constexprs,
+        ),
         GPUTarget("cuda", architecture, 32),
         {"num_warps": 4},
     )
@@ -153,7 +157,7 @@ def test_nvidia_split_k_preparation_compiles_without_spills(
 def test_nvidia_split_k_quantize_rows_compiles_without_spills(architecture):
     compiled, spill_stores = compile_with_spill_stores(
         ASTSource(
-            kernels_weights.quantize_split_k_rows_kernel,
+            kernels_weights.convrot_int8_quantize_split_k_rows_kernel,
             {
                 "rot_ptr": "*fp32",
                 "partial_amax_ptr": "*fp32",
@@ -186,7 +190,7 @@ def _assert_nvidia_streaming_rows_compiles_without_spills(
 ) -> None:
     compiled, spill_stores = compile_with_spill_stores(
         ASTSource(
-            kernels_weights.rotate_quantize_streaming_rows_kernel,
+            kernels_weights.convrot_int8_rotate_quantize_streaming_rows_kernel,
             {
                 "x_ptr": dtype,
                 "q_out_ptr": "*i8",
@@ -1609,9 +1613,9 @@ def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
     dtype: str,
     activation: str | None,
 ) -> None:
-    """Audit warp32 shfl.sync.bfly.b32 ConvRot inside rotate_quantize_rows_kernel."""
+    """Audit warp32 shfl.sync.bfly.b32 ConvRot inside convrot_int8_rotate_quantize_rows_kernel."""
     source = ASTSource(
-        kernels_weights.rotate_quantize_rows_kernel,
+        kernels_weights.convrot_int8_rotate_quantize_rows_kernel,
         {
             "x_ptr": dtype,
             "q_ptr": "*i8",
@@ -1740,7 +1744,7 @@ def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_sm
     dtype: str,
     flags: dict[str, object],
 ) -> None:
-    """Audit warp32 shfl.sync.bfly.b32 ConvRot inside rms_norm_rotate_quantize_rows_kernel."""
+    """Audit warp32 shfl.sync.bfly.b32 in convrot_int8_rms_norm_rotate_quantize_rows_kernel."""
     constexprs: dict[str, object] = {
         "group_size": group_size,
         "has_residual": False,
@@ -1765,7 +1769,7 @@ def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_sm
         **flags,
     }
     source = ASTSource(
-        kernels_weights.rms_norm_rotate_quantize_rows_kernel,
+        kernels_weights.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
         {
             "x_ptr": dtype,
             "res_ptr": dtype if constexprs["has_residual"] else "*i8",

@@ -320,7 +320,7 @@ def test_amd_activated_preparation_compiles(architecture, width, dtype, activati
         **({} if static else {"static_scale_ptr": None}),
     }
     source = ASTSource(
-        kernels_weights.rotate_quantize_rows_kernel,
+        kernels_weights.convrot_int8_rotate_quantize_rows_kernel,
         {
             "x_ptr": dtype,
             "q_ptr": "*i8",
@@ -420,7 +420,11 @@ def _assert_amd_split_k_compiles_without_spills(
         "use_warp32": True,
     }
     compiled = triton.compile(
-        ASTSource(kernels_weights.rotate_quantize_split_k_kernel, signature, constexprs=constexprs),
+        ASTSource(
+            kernels_weights.convrot_int8_rotate_quantize_split_k_kernel,
+            signature,
+            constexprs=constexprs,
+        ),
         target=GPUTarget("hip", architecture, 32),
         options={"num_warps": 4},
     )
@@ -438,7 +442,7 @@ def _assert_amd_split_k_compiles_without_spills(
 def test_amd_split_k_quantize_rows_compiles_without_spills(architecture):
     compiled = triton.compile(
         ASTSource(
-            kernels_weights.quantize_split_k_rows_kernel,
+            kernels_weights.convrot_int8_quantize_split_k_rows_kernel,
             {
                 "rot_ptr": "*fp32",
                 "partial_amax_ptr": "*fp32",
@@ -487,7 +491,7 @@ def _assert_amd_streaming_rows_compiles_without_spills(
 ) -> None:
     compiled = triton.compile(
         ASTSource(
-            kernels_weights.rotate_quantize_streaming_rows_kernel,
+            kernels_weights.convrot_int8_rotate_quantize_streaming_rows_kernel,
             {
                 "x_ptr": dtype,
                 "q_out_ptr": "*i8",
@@ -981,9 +985,9 @@ def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
     dtype: str,
     activation: str | None,
 ) -> None:
-    """Audit wave32 ds_bpermute_b32 ConvRot inside rotate_quantize_rows_kernel."""
+    """Audit wave32 ds_bpermute_b32 ConvRot inside convrot_int8_rotate_quantize_rows_kernel."""
     source = ASTSource(
-        kernels_weights.rotate_quantize_rows_kernel,
+        kernels_weights.convrot_int8_rotate_quantize_rows_kernel,
         {
             "x_ptr": dtype,
             "q_ptr": "*i8",
@@ -1113,7 +1117,7 @@ def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
     dtype: str,
     flags: dict[str, object],
 ) -> None:
-    """Audit wave32 ds_bpermute_b32 ConvRot inside rms_norm_rotate_quantize_rows_kernel."""
+    """Audit wave32 ds_bpermute_b32 ConvRot in convrot_int8_rms_norm_rotate_quantize_rows_kernel."""
     constexprs: dict[str, object] = {
         "group_size": group_size,
         "has_residual": False,
@@ -1138,7 +1142,7 @@ def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
         **flags,
     }
     source = ASTSource(
-        kernels_weights.rms_norm_rotate_quantize_rows_kernel,
+        kernels_weights.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
         {
             "x_ptr": dtype,
             "res_ptr": dtype if constexprs["has_residual"] else "*i8",

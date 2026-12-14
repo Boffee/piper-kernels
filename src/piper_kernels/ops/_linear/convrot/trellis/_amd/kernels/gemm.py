@@ -9,7 +9,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels.weights.trellis._amd.gluon_w8a8 import gluon_w8a8_tile_matmul
+from piper_kernels.weights.trellis._amd.gemm_w8a8 import gemm_w8a8_tile_matmul
 
 
 @gluon.jit(
@@ -71,7 +71,7 @@ def trellis_gluon_w8a8_kernel(
         blk_start = 0
         blk_end = blocks_per_row
         slice_out_ptr = out_ptr
-    gluon_w8a8_tile_matmul(
+    gemm_w8a8_tile_matmul(
         a_ptr,
         a_scale_ptr,
         bs_ptr.to(gl.pointer_type(gl.uint32)),

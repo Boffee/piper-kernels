@@ -152,7 +152,7 @@ def load_activated_rotated_chunk(
 
 
 @triton.jit
-def rotate_groups_kernel(
+def convrot_rotate_groups_kernel(
     input_ptr,
     output_ptr,
     row_width,
@@ -182,7 +182,7 @@ def rotate_input(
     rows, features = input.shape
     groups_per_row = features // group_size
     with device_context(input.device):
-        rotate_groups_kernel[(rows * groups_per_row,)](
+        convrot_rotate_groups_kernel[(rows * groups_per_row,)](
             input,
             rotated,
             features,
@@ -194,8 +194,8 @@ def rotate_input(
 
 
 __all__ = [
+    "convrot_rotate_groups_kernel",
     "load_activated_rotated_chunk",
-    "rotate_groups_kernel",
     "rotate_hadamard_groups",
     "rotate_hadamard_stage",
     "rotate_input",

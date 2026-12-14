@@ -69,7 +69,7 @@ def _copy_or_swap_slab_tile(
 
 
 @triton.jit
-def uva_transfer_u32_kernel(
+def slot_cache_uva_transfer_u32_kernel(
     host0_ptr,
     dev0_ptr,
     ho0_ptr,
@@ -191,7 +191,7 @@ def uva_transfer_u32_kernel(
 
 
 @triton.jit
-def uva_put_u32_kernel(
+def slot_cache_uva_put_u32_kernel(
     src_ptr,
     host_ptr,
     dev_ptr,

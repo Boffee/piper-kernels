@@ -4432,12 +4432,12 @@ def test_rdna4_wide_k_trellis_linear_uses_split_k_preparation(rows: int) -> None
         )
         expected = F.linear(x, decoded_int8, bias)
         if expect_split_k:
-            assert "rotate_quantize_split_k_kernel" in launched
-            assert "quantize_split_k_rows_kernel" in launched
-            assert "rotate_quantize_rows_kernel" not in launched
+            assert "convrot_int8_rotate_quantize_split_k_kernel" in launched
+            assert "convrot_int8_quantize_split_k_rows_kernel" in launched
+            assert "convrot_int8_rotate_quantize_rows_kernel" not in launched
         else:
-            assert "rotate_quantize_rows_kernel" in launched
-            assert "rotate_quantize_split_k_kernel" not in launched
+            assert "convrot_int8_rotate_quantize_rows_kernel" in launched
+            assert "convrot_int8_rotate_quantize_split_k_kernel" not in launched
         torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
 
 

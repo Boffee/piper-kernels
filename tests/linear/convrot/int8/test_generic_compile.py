@@ -11,7 +11,7 @@ from triton.compiler import ASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8 import triton as kernels_weights
-from piper_kernels.weights._convrot.triton import rotate_groups_kernel
+from piper_kernels.weights._convrot.triton import convrot_rotate_groups_kernel
 
 _HIP_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 _DTYPES = ("fp16", "bf16", "fp32")
@@ -69,7 +69,7 @@ def test_fused_lora_merge_compiles(
     block_n = max(128, group_size)
     compiled = triton.compile(
         ASTSource(
-            kernels_weights.merge_lora_tiles_kernel,
+            kernels_weights.convrot_int8_merge_lora_tiles_kernel,
             {
                 "q_ptr": "*i8",
                 "scale_ptr": "*fp32",
@@ -132,7 +132,7 @@ _GENERIC_PRIMITIVE_CASES = arch_covering_params(
 @pytest.mark.parametrize(("target", "dtype", "operation"), _GENERIC_PRIMITIVE_CASES)
 def test_generic_primitives_compile(target, dtype, operation):
     if operation == "rotate":
-        kernel = rotate_groups_kernel
+        kernel = convrot_rotate_groups_kernel
         signature = {
             "input_ptr": f"*{dtype}",
             "output_ptr": f"*{dtype}",
@@ -147,7 +147,7 @@ def test_generic_primitives_compile(target, dtype, operation):
             "accelerator_backend": target.backend,
         }
         if operation in ("quantize", "quantize_static"):
-            kernel = kernels_weights.quantize_rows_kernel
+            kernel = kernels_weights.convrot_int8_quantize_rows_kernel
             signature = {
                 "x_ptr": f"*{dtype}",
                 "q_ptr": "*i8",
@@ -159,7 +159,7 @@ def test_generic_primitives_compile(target, dtype, operation):
             else:
                 constants["static_scale_ptr"] = None
         else:
-            kernel = kernels_weights.requantize_update_rows_kernel
+            kernel = kernels_weights.convrot_int8_requantize_update_rows_kernel
             signature = {
                 "q_ptr": "*i8",
                 "scale_ptr": "*fp32",
@@ -188,7 +188,7 @@ def test_generic_primitives_compile(target, dtype, operation):
 def test_generic_row_scale_reduction_compiles(target):
     compiled = triton.compile(
         ASTSource(
-            kernels_weights.reduce_row_scales_kernel,
+            kernels_weights.convrot_int8_reduce_row_scales_kernel,
             {"maxima_ptr": "*fp32", "scale_ptr": "*fp32", "tiles_per_row": "i32"},
             constexprs={"block_size": 128, "reciprocal_scale": target.backend == "hip"},
         ),

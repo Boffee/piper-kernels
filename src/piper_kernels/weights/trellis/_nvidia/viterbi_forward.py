@@ -970,12 +970,12 @@ def _reduce_final_min(
 
 
 @gluon.jit(do_not_specialize=["num_pairs", "cta_offset", "length", "constrained", "write_bp_from"])
-def _forward_smem_kernel(
+def trellis_viterbi_forward_smem_nvidia_kernel(
     w0_pair_ptr, w1_pair_ptr, mb_cta_ptr, active_ctas_ptr, start_pair_ptr, out_ptr, bp_pair_ptr,
     num_pairs, cta_offset, length, constrained, write_bp_from,
     L: gl.constexpr, K: gl.constexpr, THREADS: gl.constexpr, PAIRS: gl.constexpr,
     COST_ONLY: gl.constexpr, HAS_WARMUP: gl.constexpr,
-):  # fmt: skip
+) -> None:  # fmt: skip
     """Pure SMEM ping-pong forward whenever two ``[CAP, PAIRS]`` phases fit inside 64 KiB SMEM."""
     OUT_BITS: gl.constexpr = L - K
     CAP: gl.constexpr = 1 << OUT_BITS
@@ -1033,12 +1033,12 @@ def _forward_smem_kernel(
         "write_bp_from",
     ]
 )
-def _forward_butterfly_kernel(
+def trellis_viterbi_forward_butterfly_nvidia_kernel(
     w0_pair_ptr, w1_pair_ptr, mb_cta_ptr, active_ctas_ptr, start_pair_ptr, out_ptr, bp_pair_ptr,
     ws_ptr, num_pairs, cta_offset, total_ctas, grid_size, length, constrained, write_bp_from,
     L: gl.constexpr, K: gl.constexpr, M_STEPS: gl.constexpr, THREADS: gl.constexpr,
     PAIRS: gl.constexpr, COST_ONLY: gl.constexpr, HAS_WARMUP: gl.constexpr,
-):  # fmt: skip
+) -> None:  # fmt: skip
     """Persistent group-parallel SMEM butterfly forward when ``CAP * PAIRS`` exceeds 64 KiB."""
     OUT_BITS: gl.constexpr = L - K
     CAP: gl.constexpr = 1 << OUT_BITS
@@ -1157,7 +1157,9 @@ def _forward_butterfly_kernel(
 
 
 @triton.jit(do_not_specialize=["n"])
-def _bucket_hist_kernel(scale_codes_ptr, counts_ptr, n, block: tl.constexpr):
+def trellis_viterbi_bucket_hist_nvidia_kernel(
+    scale_codes_ptr, counts_ptr, n, block: tl.constexpr
+) -> None:
     """Accumulate 64-bin histogram of ``scale_codes & 63`` into ``counts_ptr``."""
     off = tl.program_id(0) * block + tl.arange(0, block)
     valid = off < n
@@ -1168,13 +1170,13 @@ def _bucket_hist_kernel(scale_codes_ptr, counts_ptr, n, block: tl.constexpr):
 
 
 @triton.jit
-def _bucket_plan_kernel(
+def trellis_viterbi_bucket_plan_nvidia_kernel(
     counts_ptr,
     bin_slot_base_ptr,
     bin_cursor_ptr,
     active_ctas_ptr,
     rows_per_cta: tl.constexpr,
-):
+) -> None:
     """Prefix-sum 64-bin counts into padded slot offsets, CTA count, and zeroed cursors."""
     bins = tl.arange(0, _MAX_MB_BINS_TL)
     counts = tl.load(counts_ptr + bins).to(tl.int32)
@@ -1187,7 +1189,7 @@ def _bucket_plan_kernel(
 
 
 @triton.jit(do_not_specialize=["n"])
-def _bucket_scatter_kernel(
+def trellis_viterbi_bucket_scatter_nvidia_kernel(
     scale_codes_ptr,
     counts_ptr,
     bin_slot_base_ptr,
@@ -1198,7 +1200,7 @@ def _bucket_scatter_kernel(
     n,
     rows_per_cta: tl.constexpr,
     block: tl.constexpr,
-):
+) -> None:
     """Scatter rows into padded per-``m_b`` CTAs, filling ``mb_cta`` and trailing pad slots."""
     row = tl.program_id(0) * block + tl.arange(0, block)
     valid = row < n
@@ -1222,7 +1224,7 @@ def _bucket_scatter_kernel(
 
 
 @triton.jit(do_not_specialize=["batch_pairs", "length", "slot_offset"])
-def _pack_w_pairs_kernel(
+def trellis_viterbi_pack_pairs_nvidia_kernel(
     w_u32_ptr,
     slot_to_row_ptr,
     active_ctas_ptr,
@@ -1233,7 +1235,7 @@ def _pack_w_pairs_kernel(
     slot_offset,
     pairs_per_cta: tl.constexpr,
     block_p: tl.constexpr,
-):
+) -> None:
     """Pack ``w_norm_h [N, T, 2]`` (as uint32) into ``[T, batch_pairs]`` half2 grids."""
     t = tl.program_id(0)
     p = tl.program_id(1) * block_p + tl.arange(0, block_p)
@@ -1261,7 +1263,7 @@ def _pack_w_pairs_kernel(
         "nb_slots",
     ]
 )
-def _traceback_kernel(
+def trellis_viterbi_traceback_nvidia_kernel(
     bp_pair_ptr,
     slot_to_row_ptr,
     row_to_slot_ptr,
@@ -1284,7 +1286,7 @@ def _traceback_kernel(
     bp_pack2: tl.constexpr,
     block: tl.constexpr,
     has_overlap: tl.constexpr,
-):
+) -> None:
     """Trace canonical slots in ``[slot_offset, slot_offset + nb_slots)`` directly to output."""
     local_slot = (tl.program_id(0) * block + tl.arange(0, block)).to(tl.int64)
     global_slot = slot_offset + local_slot
@@ -1401,7 +1403,7 @@ def _compiled_smem(specialization: _Specialization, index: int) -> CompiledKerne
     u32, i32 = torch.uint32, torch.int32
     bp_dtype = _bp_dtype(_bp_bytes(K))
     with torch.cuda.device(index):
-        kernel = _forward_smem_kernel.warmup(
+        kernel = trellis_viterbi_forward_smem_nvidia_kernel.warmup(
             u32, u32, i32, i32, i32, u32, bp_dtype, 1, 0, 1, 0, 0, grid=(1,),
             **_compile_args(L, K, m_steps, threads, pairs, cost_only, has_warmup),
         )  # fmt: skip
@@ -1452,8 +1454,10 @@ def _bucket_pack_rows(
         row_to_slot = torch.empty(n, dtype=torch.int32, device=device)
         mb_cta = torch.empty(max_ctas, dtype=torch.int32, device=device)
 
-        _bucket_hist_kernel[(triton.cdiv(n, 1024),)](codes, counts, n, block=1024, num_warps=4)
-        _bucket_plan_kernel[(1,)](
+        trellis_viterbi_bucket_hist_nvidia_kernel[(triton.cdiv(n, 1024),)](
+            codes, counts, n, block=1024, num_warps=4
+        )
+        trellis_viterbi_bucket_plan_nvidia_kernel[(1,)](
             counts,
             bin_slot_base,
             bin_cursor,
@@ -1461,7 +1465,7 @@ def _bucket_pack_rows(
             rows_per_cta=rows_per_cta,
             num_warps=2,
         )
-        _bucket_scatter_kernel[(triton.cdiv(n, _BUCKET_SCATTER_BLOCK),)](
+        trellis_viterbi_bucket_scatter_nvidia_kernel[(triton.cdiv(n, _BUCKET_SCATTER_BLOCK),)](
             codes,
             counts,
             bin_slot_base,
@@ -1493,7 +1497,7 @@ def _pack_w_pairs(
     """Pack ``w_u32 [N, T]`` into pre-allocated ``[T, batch_pairs]`` uint32 (``half2``) grids."""
     grid = (length, triton.cdiv(batch_pairs, _PACK_W_BLOCK))
     with device_context(w_u32.device):
-        _pack_w_pairs_kernel[grid](
+        trellis_viterbi_pack_pairs_nvidia_kernel[grid](
             w_u32,
             slot_to_row,
             active_ctas,
@@ -1542,12 +1546,12 @@ def _launch_forward(
             grid = min(nb_ctas, num_sms)
             if threads <= 512:
                 kwargs["maxnreg"] = min(255, 65536 // threads)
-            _forward_butterfly_kernel[(grid,)](
+            trellis_viterbi_forward_butterfly_nvidia_kernel[(grid,)](
                 w0_packed, w1_packed, mb_cta, active_ctas, start_pair, out_pair, bp_pair, ws,
                 nb_pairs, cta_offset, nb_ctas, grid, length, constrained, write_bp_from, **kwargs,
             )  # fmt: skip
         else:
-            _forward_smem_kernel[(nb_ctas,)](
+            trellis_viterbi_forward_smem_nvidia_kernel[(nb_ctas,)](
                 w0_packed, w1_packed, mb_cta, active_ctas, start_pair, out_pair, bp_pair,
                 nb_pairs, cta_offset, length, constrained, write_bp_from, **kwargs,
             )  # fmt: skip
@@ -1675,7 +1679,7 @@ def _run_walk(
                 pairs_per_cta=pairs_per_cta, cost_only=False, has_warmup=has_warmup,
                 num_sms=num_sms,
             )  # fmt: skip
-            _traceback_kernel[(triton.cdiv(nb_slots, _TRACEBACK_SEQUENCES),)](
+            trellis_viterbi_traceback_nvidia_kernel[(triton.cdiv(nb_slots, _TRACEBACK_SEQUENCES),)](
                 bp_pair,
                 slot_to_row,
                 row_to_slot,
@@ -1742,4 +1746,16 @@ def run_viterbi(
     )  # fmt: skip
 
 
-__all__ = ["FP16_SCALE", "SHARED_NEED", "run_viterbi", "supports_device"]
+__all__ = [
+    "FP16_SCALE",
+    "SHARED_NEED",
+    "run_viterbi",
+    "supports_device",
+    "trellis_viterbi_bucket_hist_nvidia_kernel",
+    "trellis_viterbi_bucket_plan_nvidia_kernel",
+    "trellis_viterbi_bucket_scatter_nvidia_kernel",
+    "trellis_viterbi_forward_butterfly_nvidia_kernel",
+    "trellis_viterbi_forward_smem_nvidia_kernel",
+    "trellis_viterbi_pack_pairs_nvidia_kernel",
+    "trellis_viterbi_traceback_nvidia_kernel",
+]

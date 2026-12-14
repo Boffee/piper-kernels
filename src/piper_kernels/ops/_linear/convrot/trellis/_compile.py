@@ -14,7 +14,7 @@ from piper_kernels._triton.compiler import (
 )
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._layout import validate_block_size
-from piper_kernels.weights.trellis._triton import _decode_stream_flags, decode_int8_kernel
+from piper_kernels.weights.trellis._triton import _decode_stream_flags, trellis_decode_int8_kernel
 
 from ._splitk_reduce import compile_w8a8_splitk_reduce
 from .contracts import MAX_MULTI_GEMV_PROJS, LinearPlanInputs
@@ -31,7 +31,7 @@ def _compile_decode_kernel(
     use_dp4a, use_rdna4_dot4, num_warps = _decode_stream_flags(accel)
     return compile_fn(
         ASTSource(
-            decode_int8_kernel,
+            trellis_decode_int8_kernel,
             {
                 "bitstreams": "*u8",
                 "block_scales": "*u8",

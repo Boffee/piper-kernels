@@ -12,8 +12,6 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd import rdna4
 
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-
 from .isa import (
     gluon_bpermute4_2src_pack2,
     gluon_bpermute_offset4_pack2,
@@ -21,19 +19,6 @@ from .isa import (
     gluon_mb_x4_vec,
     gluon_unpack_decode_v2_8w_vec_mb,
 )
-
-
-def gluon_w8a8_compiler_options() -> dict[str, object]:
-    """Return RDNA4 scheduling and LDS-only barrier attributes for W8A8 Gluon kernels."""
-    fence_attrs = lds_only_fence_options(True).get("llvm_fn_attrs", ())
-    assert isinstance(fence_attrs, tuple)
-    return {
-        "llvm_fn_attrs": (
-            ("amdgpu-sched-strategy", "iterative-ilp"),
-            # Barriers here only guard LDS tile reuse, so prefetches need not drain.
-            *fence_attrs,
-        )
-    }
 
 
 @gluon.jit
@@ -455,7 +440,7 @@ def _epilogue_store(
 
 
 @gluon.jit
-def gluon_w8a8_tile_matmul(
+def gemm_w8a8_tile_matmul(
     a_ptr,
     a_scale_ptr,
     bs_u32_ptr,
@@ -619,7 +604,4 @@ def gluon_w8a8_tile_matmul(
     )
 
 
-__all__ = [
-    "gluon_w8a8_compiler_options",
-    "gluon_w8a8_tile_matmul",
-]
+__all__ = ["gemm_w8a8_tile_matmul"]

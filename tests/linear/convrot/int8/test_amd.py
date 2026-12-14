@@ -586,11 +586,14 @@ def test_amd_wide_k_split_k_preparation_matches_reference_and_preserves_storage(
         out=output,
     )
     assert actual is output
-    assert "rotate_quantize_rows_kernel" not in launched
+    assert "convrot_int8_rotate_quantize_rows_kernel" not in launched
     assert launched == (
-        ["rotate_quantize_split_k_kernel"]
+        ["convrot_int8_rotate_quantize_split_k_kernel"]
         if static
-        else ["rotate_quantize_split_k_kernel", "quantize_split_k_rows_kernel"]
+        else [
+            "convrot_int8_rotate_quantize_split_k_kernel",
+            "convrot_int8_quantize_split_k_rows_kernel",
+        ]
     )
     activated = apply_activation(value.float(), activation, up_first=up_first)
     expected_q, expected_s = reference.prepare_input(activated, group_size, input_scale)
@@ -633,7 +636,7 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
     actual_q, actual_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
         value, group_size, "swiglu"
     )
-    assert launched == ["rotate_quantize_streaming_rows_kernel"]
+    assert launched == ["convrot_int8_rotate_quantize_streaming_rows_kernel"]
     expected_q, expected_s = reference.prepare_input(
         apply_activation(value.float(), "swiglu"), group_size
     )
@@ -655,7 +658,7 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
         stream_x, group_size, "swiglu", up_first=True, out=stream_out
     )
     assert actual_stream is stream_out
-    assert launched == ["rotate_quantize_streaming_rows_kernel"]
+    assert launched == ["convrot_int8_rotate_quantize_streaming_rows_kernel"]
     exp_stream_q, exp_stream_s = reference.prepare_input(
         apply_activation(stream_x.float(), "swiglu", up_first=True), group_size
     )
@@ -671,8 +674,8 @@ def test_amd_wide_k_streaming_and_chunked_split_k_match_reference(monkeypatch):
     chunk_x = torch.randn(16, 589824, device="cuda", dtype=torch.bfloat16)
     launched.clear()
     chunk_q, chunk_s = torch.ops.piper_kernels.convrot_int8_prepare_input(chunk_x, 256)
-    assert launched.count("rotate_quantize_split_k_kernel") >= 2
-    assert launched.count("quantize_split_k_rows_kernel") >= 2
+    assert launched.count("convrot_int8_rotate_quantize_split_k_kernel") >= 2
+    assert launched.count("convrot_int8_quantize_split_k_rows_kernel") >= 2
     exp_chunk_q, exp_chunk_s = reference.prepare_input(chunk_x.float(), 256)
     assert (chunk_q.short() - exp_chunk_q.short()).abs().max().item() <= 1
     torch.testing.assert_close(chunk_s, exp_chunk_s, rtol=3e-7, atol=1e-7)
@@ -736,7 +739,7 @@ def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
     )
     launched.clear()
     actual_out = torch.nn.functional.linear(replay_x, weight, bias)
-    assert "rotate_quantize_streaming_rows_kernel" in launched
+    assert "convrot_int8_rotate_quantize_streaming_rows_kernel" in launched
     expected_out = reference.linear_prepared(
         replay_ref_q, replay_ref_s, weight_q, weight_s, torch.bfloat16, bias
     )
@@ -754,9 +757,9 @@ def test_amd_wide_k_compile_cudagraph_and_end_to_end_linear(monkeypatch):
     )
     launched.clear()
     actual_static_out = torch.nn.functional.linear(replay_x, static_weight, bias)
-    assert "rotate_quantize_split_k_kernel" in launched
-    assert "quantize_split_k_rows_kernel" not in launched
-    assert "rotate_quantize_streaming_rows_kernel" not in launched
+    assert "convrot_int8_rotate_quantize_split_k_kernel" in launched
+    assert "convrot_int8_quantize_split_k_rows_kernel" not in launched
+    assert "convrot_int8_rotate_quantize_streaming_rows_kernel" not in launched
     static_q, static_s = torch.ops.piper_kernels.convrot_int8_prepare_input(
         replay_x, group_size, None, static_scale
     )

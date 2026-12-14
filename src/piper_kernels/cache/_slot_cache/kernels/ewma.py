@@ -331,7 +331,7 @@ def _score_owned_tile(
 
 
 @triton.jit
-def ewma_fetch_kernel(  # noqa: C901 - fused EWMA slot-cache Triton kernel
+def slot_cache_ewma_fetch_kernel(  # noqa: C901 - fused EWMA slot-cache Triton kernel
     requested_ids_ptr,
     item_to_slot_ptr,
     item_to_host_ptr,
@@ -664,7 +664,7 @@ def _find_max_offloaded_in_range(
 
 
 @triton.jit
-def ewma_rebalance_kernel(
+def slot_cache_ewma_rebalance_kernel(
     item_to_slot_ptr,
     item_to_host_ptr,
     slot_to_item_ptr,

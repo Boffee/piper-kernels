@@ -2072,7 +2072,7 @@ def test_gpu_plan_waves_all_regimes_and_renorm() -> None:
 @pytest.mark.gpu
 @_GPU
 def test_gpu_plan_waves_global_bank_single_launch_and_graph() -> None:
-    """Verify 1-launch plan_waves_kernel dispatch and GPU Graph replay on N=10,240 global bank."""
+    """Verify 1-launch slot_cache_plan_waves_kernel dispatch and Graph replay on N=10,240 bank."""
     from triton import knobs as triton_knobs  # noqa: PLC0415
 
     dev = torch.device("cuda:0")
@@ -2107,7 +2107,7 @@ def test_gpu_plan_waves_global_bank_single_launch_and_graph() -> None:
             torch.cuda.synchronize()
         finally:
             runtime_knobs.launch_enter_hook = prev_hook
-        assert launched == ["plan_waves_kernel"]
+        assert launched == ["slot_cache_plan_waves_kernel"]
         assert p_m1.miss_items.shape == (8,)
         assert int(p_m1.num_misses.item()) == 3
         assert p_m1.miss_items.cpu().tolist() == [1024, 5000, 10239, -1, -1, -1, -1, -1]

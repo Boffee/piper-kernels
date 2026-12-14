@@ -22,7 +22,7 @@ from piper_kernels._triton.compiler import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights.trellis._amd.gluon_w8a8 import gluon_w8a8_compiler_options
+from piper_kernels.weights.trellis._amd import gemm_w8a8_compiler_options
 
 from .._splitk_reduce import launch_w8a8_splitk_reduce
 from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvOperands
@@ -689,7 +689,7 @@ def launch_gemm(
     constexprs = _gemm_constexprs(
         spec, block_size=in_features // blocks_per_row, has_bias=bias is not None
     )
-    compiler_options = gluon_w8a8_compiler_options()
+    compiler_options = gemm_w8a8_compiler_options()
 
     with device_context(input_qdata.device):
         if write_raw_int32:
@@ -766,7 +766,7 @@ def compile_gemm(
         sig,
         _gemm_constexprs(spec, block_size=block_size, has_bias=bias_dtype is not None),
         target=target,
-        options={"num_warps": spec.num_warps, **gluon_w8a8_compiler_options()},
+        options={"num_warps": spec.num_warps, **gemm_w8a8_compiler_options()},
         compile_fn=compile_fn,
     )
 

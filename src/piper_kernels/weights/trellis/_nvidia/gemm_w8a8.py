@@ -294,7 +294,7 @@ def _loop_single_subtile(
 
 
 @gluon.jit
-def gluon_w8a8_tile_matmul(
+def gemm_w8a8_tile_matmul(
     a_ptr,
     a_scale_ptr,
     bs_u32_ptr,
@@ -488,4 +488,4 @@ def gluon_w8a8_tile_matmul(
         )
 
 
-__all__ = ["gluon_w8a8_tile_matmul"]
+__all__ = ["gemm_w8a8_tile_matmul"]

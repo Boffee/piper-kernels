@@ -39,7 +39,7 @@ _BATCH = 29
 
 def _gluon() -> ModuleType:
     from piper_kernels.weights.trellis._nvidia import (  # noqa: PLC0415
-        gluon_forward as _gluon_forward,
+        viterbi_forward as _gluon_forward,
     )
 
     return _gluon_forward

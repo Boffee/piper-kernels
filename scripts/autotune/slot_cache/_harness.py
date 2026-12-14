@@ -32,14 +32,14 @@ from piper_kernels.cache._slot_cache.dispatch import (
     launch_uva_transfer_slabs,
 )
 from piper_kernels.cache._slot_cache.kernels import (
-    ewma_fetch_kernel,
-    ewma_rebalance_kernel,
-    plan_waves_kernel,
-    s3_fifo_fetch_kernel,
-    s3_fifo_put_kernel,
-    stage_wave_plan_kernel,
-    uva_put_u32_kernel,
-    uva_transfer_u32_kernel,
+    slot_cache_ewma_fetch_kernel,
+    slot_cache_ewma_rebalance_kernel,
+    slot_cache_plan_waves_kernel,
+    slot_cache_s3_fifo_fetch_kernel,
+    slot_cache_s3_fifo_put_kernel,
+    slot_cache_stage_wave_plan_kernel,
+    slot_cache_uva_put_u32_kernel,
+    slot_cache_uva_transfer_u32_kernel,
 )
 from piper_kernels.cache._slot_cache.validation import ewma_state_len, s3_fifo_state_len
 
@@ -664,15 +664,15 @@ def build_ewma_harness(
         return _max_spills(
             is_amd,
             (
-                ewma_fetch_kernel,
+                slot_cache_ewma_fetch_kernel,
                 [
                     lambda: run_ewma_fetch(fix_small, target, be),
                     lambda: run_ewma_fetch(fix_large, target, be),
                 ],
             ),
-            (ewma_rebalance_kernel, lambda: run_ewma_rebalance(fix_rebal, target, be)),
+            (slot_cache_ewma_rebalance_kernel, lambda: run_ewma_rebalance(fix_rebal, target, be)),
             (
-                plan_waves_kernel,
+                slot_cache_plan_waves_kernel,
                 [
                     lambda: run_plan_waves(fix_small, target, be),
                     lambda: run_plan_waves(fix_large, target, be),
@@ -711,8 +711,8 @@ def build_s3_fifo_harness(
         be = make_be(cfg)
         return _max_spills(
             is_amd,
-            (s3_fifo_fetch_kernel, lambda: run_s3_fifo_fetch(fix_fetch, target, be)),
-            (s3_fifo_put_kernel, lambda: run_s3_fifo_put(fix_put, target, be)),
+            (slot_cache_s3_fifo_fetch_kernel, lambda: run_s3_fifo_fetch(fix_fetch, target, be)),
+            (slot_cache_s3_fifo_put_kernel, lambda: run_s3_fifo_put(fix_put, target, be)),
         )
 
     def runners(_shape: str) -> list[Callable[[S3FifoConfig], torch.Tensor]]:
@@ -745,14 +745,14 @@ def build_transfer_harness(
         return _max_spills(
             is_amd,
             (
-                uva_transfer_u32_kernel,
+                slot_cache_uva_transfer_u32_kernel,
                 [
                     lambda: run_uva_transfer(fix_small, target, be),
                     lambda: run_uva_transfer(fix_med, target, be),
                     lambda: run_uva_transfer(fix_large, target, be),
                 ],
             ),
-            (uva_put_u32_kernel, lambda: run_uva_put(fix_put, target, be)),
+            (slot_cache_uva_put_u32_kernel, lambda: run_uva_put(fix_put, target, be)),
         )
 
     def runners(_shape: str) -> list[Callable[[TransferConfig], torch.Tensor]]:
@@ -780,7 +780,7 @@ def build_waves_harness(
         be = make_be(cfg)
         return _max_spills(
             is_amd,
-            (stage_wave_plan_kernel, lambda: run_stage_wave(fix_stage, target, be)),
+            (slot_cache_stage_wave_plan_kernel, lambda: run_stage_wave(fix_stage, target, be)),
         )
 
     def runners(_shape: str) -> list[Callable[[WavesConfig], torch.Tensor]]:
@@ -847,9 +847,18 @@ def build_pdl_harness(
         be = make_be(on)
         return _max_spills(
             is_amd,
-            (ewma_fetch_kernel, lambda: run_ewma_fetch(fix_ewma, target, be, use_pdl=True)),
-            (s3_fifo_fetch_kernel, lambda: run_s3_fifo_fetch(fix_s3, target, be, use_pdl=True)),
-            (uva_transfer_u32_kernel, lambda: run_uva_transfer(fix_tr, target, be, use_pdl=True)),
+            (
+                slot_cache_ewma_fetch_kernel,
+                lambda: run_ewma_fetch(fix_ewma, target, be, use_pdl=True),
+            ),
+            (
+                slot_cache_s3_fifo_fetch_kernel,
+                lambda: run_s3_fifo_fetch(fix_s3, target, be, use_pdl=True),
+            ),
+            (
+                slot_cache_uva_transfer_u32_kernel,
+                lambda: run_uva_transfer(fix_tr, target, be, use_pdl=True),
+            ),
         )
 
     def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:

@@ -306,7 +306,10 @@ def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
         "store_out": True,
     }
     source = ASTSource(
-        collective_kernels.all_reduce_fused_rows_kernel, sig, constexprs=constexprs, attrs={}
+        collective_kernels.collective_all_reduce_fused_rows_kernel,
+        sig,
+        constexprs=constexprs,
+        attrs={},
     )
     assert_compiled_zero_spills_and_isa(source, target, num_warps=num_warps, expect_vec16=is_vec16)
 

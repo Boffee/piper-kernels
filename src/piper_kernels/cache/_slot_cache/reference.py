@@ -25,7 +25,7 @@ def _f32(value: float) -> float:
 def _advance_ewma_inv_scale(
     ew: torch.Tensor, raw_inv_bits: int, decay: float
 ) -> tuple[torch.Tensor, float, int]:
-    """Mirror global inverse-scale decay & rare renorm in ``ewma_fetch_kernel``."""
+    """Mirror global inverse-scale decay & rare renorm in ``slot_cache_ewma_fetch_kernel``."""
     raw_inv = float(struct.unpack("<d", struct.pack("<q", int(raw_inv_bits)))[0])
     inv_prev = 1.0 if raw_inv == 0.0 else raw_inv
     if decay != 1.0:

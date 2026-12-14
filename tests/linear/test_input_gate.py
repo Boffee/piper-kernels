@@ -285,7 +285,7 @@ def test_gpu_convrot_int8_fused_input_gate_parity_and_launch(
         finally:
             triton.knobs.runtime.launch_enter_hook.remove(hook)
 
-        assert any("rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
+        assert any("convrot_int8_rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
         gated_ref = _reference_gate(x, gate, gate_type)
         out_ref = linear(prepare_input(gated_ref, w), w, b)
         (out_proj,) = linear_projections(x, [(w, b)], input_gate=gate, input_gate_type=gate_type)
@@ -324,7 +324,7 @@ def test_gpu_qsa_decode_trellis_int8_parity_and_stacked() -> None:
             torch.cuda.synchronize()
         finally:
             triton.knobs.runtime.launch_enter_hook.remove(hook)
-        assert launches.count("rms_norm_rotate_quantize_rows_kernel") == 2
+        assert launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 2
         assert torch.equal(prep_trellis.data, prep_int8.data)
         assert prep_trellis.scale is not None
         assert prep_int8.scale is not None

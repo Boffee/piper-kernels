@@ -371,7 +371,7 @@ def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
             torch.cuda.synchronize()
         finally:
             triton.knobs.runtime.launch_enter_hook.remove(hook)
-        assert any("rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
+        assert any("convrot_int8_rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
         assert any("piper" in name for name in launches)
 
         sdpa_ref = projected_attention(
@@ -700,7 +700,7 @@ def test_gpu_projected_attention_convrot_int8_sparse_attn_gate(
             torch.cuda.synchronize()
         finally:
             triton.knobs.runtime.launch_enter_hook.remove(hook)
-        assert any("rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
+        assert any("convrot_int8_rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
         assert any("_sparse_piper_attention_kernel" in name for name in launches)
 
         general_ref = projected_attention(
