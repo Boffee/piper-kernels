@@ -101,107 +101,110 @@ _PASS_BASE_NAMES: frozenset[str] = frozenset(
     {"CustomGraphPass", "CustomInferenceAwareGraphPass", "CustomPassBase"}
 )
 
-# Legacy private piper_kernels imports in benchmarks/ (lower/delete on cleanup).
+_BLESSED_L0_AND_LAYOUT_SEAMS: frozenset[str] = frozenset(
+    {
+        "piper_kernels._input_activations",
+        "piper_kernels._residual",
+        "piper_kernels._rms_norm",
+        "piper_kernels._stochastic_quantization",
+        "piper_kernels._triton._nvidia.tma",
+        "piper_kernels._triton.amd_compiler_workarounds",
+        "piper_kernels._triton.compiler",
+        "piper_kernels._triton.grid",
+        "piper_kernels._triton.mixed_int8",
+        "piper_kernels._triton.primitives",
+        "piper_kernels._triton.runtime",
+        "piper_kernels._triton.targets",
+        "piper_kernels._tuning_io",
+        "piper_kernels._validation",
+        "piper_kernels.attention._kernels.sparse_piper.layout",
+    }
+)
+_BLESSED_L0_AND_LAYOUT_SUBMODULES: frozenset[tuple[str, str]] = frozenset(
+    (mod.rsplit(".", 1)[0], mod.rsplit(".", 1)[1]) for mod in _BLESSED_L0_AND_LAYOUT_SEAMS
+)
+_BLESSED_BENCHMARK_SEAMS: frozenset[str] = frozenset(
+    {
+        "piper_kernels._triton.targets",
+        "piper_kernels.attention._kernels.sparse_piper.layout",
+    }
+)
+_BLESSED_BENCHMARK_SUBMODULES: frozenset[tuple[str, str]] = frozenset(
+    (mod.rsplit(".", 1)[0], mod.rsplit(".", 1)[1]) for mod in _BLESSED_BENCHMARK_SEAMS
+)
+_BLESSED_TEST_ROLE_SEAMS: frozenset[str] = frozenset(
+    {"contracts", "dispatch", "ops", "_reference", "reference", "validation"}
+)
+
+# Remaining private piper_kernels imports in benchmarks/ (exempting targets, layout,
+# *.reference quality oracles, and Triton-free vendor tuning resolvers).
 _BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
-    "benchmarks/bench_recurrent.py": 1,
-    "benchmarks/lib/sparse_piper.py": 1,
-    "benchmarks/lib/suite_attention.py": 7,
-    "benchmarks/lib/suite_pipeline.py": 5,
-    "benchmarks/lib/suite_weights.py": 4,
+    "benchmarks/lib/suite_attention.py": 5,
 }
 
-# Legacy private-plumbing imports in tests/ (exempting reference, contracts, targets, vendor
-# tuning/backend, and public kernels/amd_compiler_workarounds in test_*compile*.py).
+# Remaining whitebox private-plumbing imports in tests/ (exempting canonical role seams,
+# Layer 0 / layout facades, vendor tuning/backend, and compile seams in test_*compile*.py).
 _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
-    "tests/_accelerators.py": 1,
-    "tests/attention/convrot_int8_piper/test_context.py": 5,
-    "tests/attention/convrot_int8_piper/test_context_compile.py": 3,
-    "tests/attention/convrot_int8_piper/test_context_validation.py": 3,
-    "tests/attention/convrot_int8_piper/test_gluon.py": 5,
-    "tests/attention/convrot_int8_piper/test_output.py": 4,
-    "tests/attention/convrot_int8_piper/test_output_schedule.py": 1,
-    "tests/attention/convrot_int8_piper/test_output_validation.py": 1,
-    "tests/attention/convrot_int8_piper/test_query.py": 4,
-    "tests/attention/convrot_int8_piper/test_residual_add.py": 1,
-    "tests/attention/convrot_int8_sparse_piper/_reference.py": 2,
-    "tests/attention/convrot_int8_sparse_piper/test_amd.py": 9,
-    "tests/attention/convrot_int8_sparse_piper/test_attention.py": 4,
-    "tests/attention/convrot_int8_sparse_piper/test_backend.py": 7,
-    "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 7,
-    "tests/attention/convrot_int8_sparse_piper/test_key.py": 2,
-    "tests/attention/convrot_int8_sparse_piper/test_output.py": 1,
-    "tests/attention/convrot_int8_sparse_piper/test_query.py": 2,
-    "tests/attention/convrot_int8_sparse_piper/test_residual_add.py": 1,
-    "tests/attention/convrot_int8_sparse_piper/test_value.py": 3,
+    "tests/attention/convrot_int8_piper/test_context.py": 2,
+    "tests/attention/convrot_int8_piper/test_context_compile.py": 2,
+    "tests/attention/convrot_int8_piper/test_gluon.py": 3,
+    "tests/attention/convrot_int8_piper/test_query.py": 1,
+    "tests/attention/convrot_int8_sparse_piper/_reference.py": 1,
+    "tests/attention/convrot_int8_sparse_piper/test_amd.py": 3,
+    "tests/attention/convrot_int8_sparse_piper/test_backend.py": 3,
+    "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 2,
     "tests/attention/fusion/test_output.py": 1,
     "tests/attention/fusion/test_projected_qk_triton.py": 1,
     "tests/attention/piper_attention/test_amd.py": 1,
     "tests/attention/piper_attention/test_amd_compile.py": 1,
-    "tests/attention/piper_attention/test_backend.py": 4,
-    "tests/attention/piper_attention/test_dispatch.py": 2,
-    "tests/attention/piper_attention/test_nvidia_compile.py": 3,
-    "tests/attention/piper_attention/test_policy.py": 1,
-    "tests/attention/piper_attention/test_quantized.py": 1,
-    "tests/attention/piper_attention/test_triton.py": 7,
-    "tests/attention/piper_attention/test_windows.py": 2,
-    "tests/attention/sparse_piper_attention/test_amd_attention.py": 5,
+    "tests/attention/piper_attention/test_backend.py": 2,
+    "tests/attention/piper_attention/test_dispatch.py": 1,
+    "tests/attention/piper_attention/test_nvidia_compile.py": 1,
+    "tests/attention/piper_attention/test_triton.py": 5,
+    "tests/attention/piper_attention/test_windows.py": 1,
+    "tests/attention/sparse_piper_attention/test_amd_attention.py": 3,
     "tests/attention/sparse_piper_attention/test_amd_compile.py": 1,
-    "tests/attention/sparse_piper_attention/test_amd_fragments.py": 3,
-    "tests/attention/sparse_piper_attention/test_async_copy.py": 5,
-    "tests/attention/sparse_piper_attention/test_backend.py": 5,
-    "tests/attention/sparse_piper_attention/test_force_blocks.py": 5,
-    "tests/attention/sparse_piper_attention/test_full_keep.py": 4,
-    "tests/attention/sparse_piper_attention/test_gluon.py": 2,
+    "tests/attention/sparse_piper_attention/test_amd_fragments.py": 2,
+    "tests/attention/sparse_piper_attention/test_async_copy.py": 3,
+    "tests/attention/sparse_piper_attention/test_backend.py": 3,
+    "tests/attention/sparse_piper_attention/test_force_blocks.py": 3,
+    "tests/attention/sparse_piper_attention/test_full_keep.py": 3,
+    "tests/attention/sparse_piper_attention/test_gluon.py": 1,
     "tests/attention/sparse_piper_attention/test_large_operand_offsets.py": 1,
     "tests/attention/sparse_piper_attention/test_minmax_pool.py": 5,
-    "tests/attention/sparse_piper_attention/test_nvidia_compile.py": 2,
+    "tests/attention/sparse_piper_attention/test_nvidia_compile.py": 1,
     "tests/attention/sparse_piper_attention/test_preparation.py": 4,
-    "tests/attention/sparse_piper_attention/test_quantized_dispatch.py": 8,
+    "tests/attention/sparse_piper_attention/test_quantized_dispatch.py": 3,
     "tests/attention/sparse_piper_attention/test_reference.py": 4,
-    "tests/attention/sparse_piper_attention/test_routes.py": 3,
-    "tests/attention/sparse_piper_attention/test_schedules.py": 5,
+    "tests/attention/sparse_piper_attention/test_routes.py": 2,
+    "tests/attention/sparse_piper_attention/test_schedules.py": 3,
     "tests/attention/sparse_piper_attention/test_scores.py": 2,
     "tests/attention/sparse_piper_attention/test_skip_dense_routing.py": 3,
     "tests/attention/sparse_piper_attention/test_tile_offset.py": 1,
-    "tests/attention/test_convrot_int8_backend.py": 3,
     "tests/attention/test_qk_quantization.py": 1,
-    "tests/benchmark_support/test_sparse_piper.py": 1,
-    "tests/benchmark_support/test_suite_pipeline.py": 2,
     "tests/collectives/_helpers.py": 1,
     "tests/collectives/test_all_reduce.py": 1,
     "tests/collectives/test_collective_ops.py": 1,
-    "tests/conv3d/convrot/int8/test_amd.py": 1,
-    "tests/conv3d/convrot/int8/test_ops.py": 1,
     "tests/linear/convrot/int8/_legacy_matmul.py": 1,
-    "tests/linear/convrot/int8/test_amd.py": 3,
-    "tests/linear/convrot/int8/test_amd_compile.py": 4,
-    "tests/linear/convrot/int8/test_amd_residual.py": 2,
-    "tests/linear/convrot/int8/test_backend.py": 5,
-    "tests/linear/convrot/int8/test_generic.py": 3,
+    "tests/linear/convrot/int8/test_amd.py": 2,
+    "tests/linear/convrot/int8/test_amd_compile.py": 3,
+    "tests/linear/convrot/int8/test_backend.py": 2,
+    "tests/linear/convrot/int8/test_generic.py": 1,
     "tests/linear/convrot/int8/test_generic_compile.py": 2,
-    "tests/linear/convrot/int8/test_nvidia_compile.py": 3,
-    "tests/linear/convrot/int8/test_ops.py": 2,
-    "tests/linear/convrot/int8/test_paired_projection.py": 1,
+    "tests/linear/convrot/int8/test_nvidia_compile.py": 2,
     "tests/linear/convrot/int8/test_reference.py": 2,
-    "tests/linear/convrot/int8/test_residual.py": 2,
     "tests/linear/convrot/int8/test_splitk.py": 1,
-    "tests/linear/convrot/int8/test_triton.py": 3,
+    "tests/linear/convrot/int8/test_triton.py": 2,
     "tests/linear/convrot/int8/test_tuning.py": 1,
     "tests/linear/convrot/trellis/test_trellis_linear.py": 1,
-    "tests/linear/test_device_context_gpu.py": 2,
-    "tests/linear/test_device_launches.py": 7,
-    "tests/linear/test_linear_prepared.py": 2,
+    "tests/linear/test_device_launches.py": 3,
+    "tests/linear/test_linear_prepared.py": 1,
     "tests/moe/test_moe.py": 1,
-    "tests/recurrent/test_rms_norm.py": 1,
-    "tests/test_residual.py": 3,
-    "tests/test_stochastic_quantization.py": 3,
     "tests/trellis_format/test_compile.py": 3,
     "tests/trellis_format/test_decode.py": 1,
     "tests/trellis_format/test_encode.py": 1,
     "tests/trellis_format/test_viterbi.py": 1,
-    "tests/triton/test_mixed_int8.py": 5,
-    "tests/triton/test_runtime.py": 1,
-    "tests/triton/test_stochastic_seed_argument.py": 1,
+    "tests/triton/test_mixed_int8.py": 1,
     "tests/weights/convrot/int8/test_update.py": 5,
     "tests/weights/convrot/test_rotation.py": 1,
     "tests/weights/convrot/test_triton.py": 2,
@@ -242,22 +245,43 @@ def _custom_op_name(node: ast.Call) -> str | None:
     return None
 
 
+def _is_exempt_benchmark_import(module: str, imported_name: str | None = None) -> bool:
+    """Allow benchmarks to import targets, layout, reference oracles, and vendor tuning probes."""
+    parts = module.split(".")
+    if parts[0] != "piper_kernels":
+        return True
+    is_public = imported_name is None or not imported_name.startswith("_")
+    return (
+        (module in _BLESSED_BENCHMARK_SEAMS and is_public)
+        or (module, imported_name) in _BLESSED_BENCHMARK_SUBMODULES
+        or (parts[-1] == "reference" and is_public)
+        or imported_name == "reference"
+        or (
+            len(parts) >= 2
+            and parts[-2] in ("_nvidia", "_amd")
+            and parts[-1] == "tuning"
+            and is_public
+        )
+        or (parts[-1] in ("_nvidia", "_amd") and imported_name == "tuning")
+    )
+
+
 def _is_exempt_test_import(
     module: str,
     imported_name: str | None = None,
     *,
     allow_compile_seams: bool = False,
 ) -> bool:
-    """Allow tests to import blessed test seams (plus public kernels in ``test_*compile*.py``)."""
+    """Allow tests to import canonical role/L0 seams (plus compile seams in ``test_*compile*``)."""
     parts = module.split(".")
     if parts[0] != "piper_kernels":
         return True
     is_public = imported_name is None or not imported_name.startswith("_")
     is_base_seam = (
-        module == "piper_kernels._triton.targets"
-        or (module == "piper_kernels._triton" and imported_name == "targets")
-        or (parts[-1] in ("reference", "_reference", "contracts") and is_public)
-        or imported_name in ("reference", "_reference", "contracts")
+        (module in _BLESSED_L0_AND_LAYOUT_SEAMS and is_public)
+        or (module, imported_name) in _BLESSED_L0_AND_LAYOUT_SUBMODULES
+        or (parts[-1] in _BLESSED_TEST_ROLE_SEAMS and is_public)
+        or imported_name in _BLESSED_TEST_ROLE_SEAMS
         or (
             len(parts) >= 2
             and parts[-2] in ("_nvidia", "_amd")
@@ -268,25 +292,33 @@ def _is_exempt_test_import(
     )
     if is_base_seam or not allow_compile_seams:
         return is_base_seam
-    return (
-        (
-            module
-            in (
-                "piper_kernels._triton.amd_compiler_workarounds",
-                "piper_kernels._triton.primitives",
-            )
-            and is_public
-        )
-        or (
-            module == "piper_kernels._triton"
-            and imported_name in ("amd_compiler_workarounds", "primitives")
-        )
-        or (parts[-1] == "kernels" and is_public)
-        or imported_name == "kernels"
+    return (parts[-1] in ("kernels", "_compile") and is_public) or imported_name in (
+        "kernels",
+        "_compile",
     )
 
 
-def _count_private_piper_imports(path: Path, *, exempt_test_contracts: bool = False) -> int:
+def _is_exempt_import(
+    module: str,
+    imported_name: str | None,
+    *,
+    exempt_benchmark_seams: bool,
+    exempt_test_contracts: bool,
+    allow_compile_seams: bool,
+) -> bool:
+    if exempt_benchmark_seams and _is_exempt_benchmark_import(module, imported_name):
+        return True
+    return exempt_test_contracts and _is_exempt_test_import(
+        module, imported_name, allow_compile_seams=allow_compile_seams
+    )
+
+
+def _count_private_piper_imports(
+    path: Path,
+    *,
+    exempt_benchmark_seams: bool = False,
+    exempt_test_contracts: bool = False,
+) -> int:
     if "piper_kernels" not in read_text(path):
         return 0
     allow_compile = (
@@ -298,8 +330,12 @@ def _count_private_piper_imports(path: Path, *, exempt_test_contracts: bool = Fa
             for alias in node.names:
                 parts = alias.name.split(".")
                 if parts[0] == "piper_kernels" and any(p.startswith("_") for p in parts[1:]):
-                    if exempt_test_contracts and _is_exempt_test_import(
-                        alias.name, allow_compile_seams=allow_compile
+                    if _is_exempt_import(
+                        alias.name,
+                        None,
+                        exempt_benchmark_seams=exempt_benchmark_seams,
+                        exempt_test_contracts=exempt_test_contracts,
+                        allow_compile_seams=allow_compile,
                     ):
                         continue
                     count += 1
@@ -311,8 +347,12 @@ def _count_private_piper_imports(path: Path, *, exempt_test_contracts: bool = Fa
             for alias in node.names:
                 if not (mod_private or alias.name.startswith("_")):
                     continue
-                if exempt_test_contracts and _is_exempt_test_import(
-                    node.module, alias.name, allow_compile_seams=allow_compile
+                if _is_exempt_import(
+                    node.module,
+                    alias.name,
+                    exempt_benchmark_seams=exempt_benchmark_seams,
+                    exempt_test_contracts=exempt_test_contracts,
+                    allow_compile_seams=allow_compile,
                 ):
                     continue
                 count += 1
@@ -912,13 +952,16 @@ def test_benchmark_private_import_ratchet() -> None:
     actual = {
         path.relative_to(REPO_ROOT).as_posix(): count
         for path in iter_python_files(BENCHMARKS_ROOT)
-        if (count := _count_private_piper_imports(path)) > 0
+        if (count := _count_private_piper_imports(path, exempt_benchmark_seams=True)) > 0
     }
     assert_per_file_ratchet(
         actual,
         _BENCHMARK_PRIVATE_IMPORT_MAX,
         label="_BENCHMARK_PRIVATE_IMPORT_MAX",
-        guidance="benchmarks must use public piper_kernels APIs; see AGENTS.md",
+        guidance=(
+            "benchmarks must use public APIs, _triton.targets, sparse_piper.layout, "
+            "*.reference, or Triton-free vendor tuning resolvers"
+        ),
     )
 
 
@@ -934,8 +977,8 @@ def test_test_private_import_ratchet() -> None:
         _TEST_PRIVATE_IMPORT_MAX,
         label="_TEST_PRIVATE_IMPORT_MAX",
         guidance=(
-            "import public APIs, *.reference, *.contracts, _triton.targets, "
-            "or vendor tuning/backend"
+            "import public APIs, canonical role seams (contracts/validation/reference/"
+            "dispatch/ops), Layer 0/layout facades, or vendor tuning/backend"
         ),
     )
 
@@ -966,15 +1009,35 @@ def test_containment_detectors_catch_violations() -> None:
     assert private_feature_target(("ops", "_linear", "_ops")) == "piper_kernels.ops._linear"
     assert private_feature_target(("cache", "_ops")) == "piper_kernels.cache"
 
+    assert _is_exempt_benchmark_import("piper_kernels._triton.targets", "AcceleratorTarget")
+    assert _is_exempt_benchmark_import(
+        "piper_kernels.attention._kernels.sparse_piper.layout", "ValueFormat"
+    )
+    assert _is_exempt_benchmark_import("piper_kernels.ops._recurrent", "reference")
+    assert _is_exempt_benchmark_import(
+        "piper_kernels.attention._piper._nvidia.tuning", "resolve_arch_tuning"
+    )
+    assert not _is_exempt_benchmark_import("piper_kernels.attention._piper", "dispatch")
+    assert not _is_exempt_benchmark_import("piper_kernels.attention._piper._nvidia", "backend")
+    assert not _is_exempt_benchmark_import("piper_kernels._triton.targets", "_private")
+
     assert _is_exempt_test_import("piper_kernels._triton.targets", "AcceleratorTarget")
+    assert _is_exempt_test_import("piper_kernels._residual", "apply_residual_add")
     assert _is_exempt_test_import(
         "piper_kernels.attention._trellis_kv.contracts", "AttentionInputs"
     )
+    assert _is_exempt_test_import("piper_kernels.attention._trellis_kv", "validation")
+    assert _is_exempt_test_import("piper_kernels.attention._trellis_kv", "ops")
+    assert _is_exempt_test_import("piper_kernels.attention._trellis_kv", "dispatch")
     assert _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd", "backend")
     assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv.contracts", "_internal")
-    assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv", "dispatch")
+    assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv", "_launch")
+    assert not _is_exempt_test_import("piper_kernels.attention._trellis_kv._amd", "launch")
     assert _is_exempt_test_import(
         "piper_kernels.ops._conv3d.convrot.int8.kernels", "conv3d_kernel", allow_compile_seams=True
+    )
+    assert _is_exempt_test_import(
+        "piper_kernels.ops._moe._compile", "compile_moe_kernels", allow_compile_seams=True
     )
     assert not _is_exempt_test_import(
         "piper_kernels.ops._conv3d.convrot.int8.kernels", "_private", allow_compile_seams=True

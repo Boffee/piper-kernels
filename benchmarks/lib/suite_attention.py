@@ -9,11 +9,22 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperAttention, piper_attention
-from piper_kernels.attention._piper import dispatch as piper_attention_backend
+from piper_kernels.attention._piper._amd.tuning import (
+    resolve_arch_tuning as resolve_amd_piper_tuning,
+)
+from piper_kernels.attention._piper._nvidia.tuning import (
+    resolve_arch_tuning as resolve_nvidia_piper_tuning,
+)
 from piper_kernels.attention._sparse_piper import dispatch as sparse_dispatch
+from piper_kernels.attention._sparse_piper._amd.tuning import (
+    resolve_arch_tuning as resolve_amd_sparse_tuning,
+)
 from piper_kernels.attention._sparse_piper._budget import (
     _normalize_head_keep_ratios,
     _resolve_route_layout,
+)
+from piper_kernels.attention._sparse_piper._nvidia.tuning import (
+    resolve_arch_tuning as resolve_nvidia_sparse_tuning,
 )
 from piper_kernels.attention._sparse_piper._routing import packed_routes_from_sequences
 from piper_kernels.attention._sparse_piper.contracts import routing_mode_from_name
@@ -35,7 +46,12 @@ from .sparse_piper import reference_prepared_query
 
 def supports_piper(target: AcceleratorTarget) -> bool:
     """Return whether ``target`` has a native dense Piper Attention backend."""
-    return piper_attention_backend.select_backend(target) is not None
+    return (resolve_nvidia_piper_tuning(target) or resolve_amd_piper_tuning(target)) is not None
+
+
+def supports_sparse_piper(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` has a native block-sparse Piper Attention backend."""
+    return (resolve_nvidia_sparse_tuning(target) or resolve_amd_sparse_tuning(target)) is not None
 
 
 def make_inputs(case: AttentionCase, device: torch.device) -> AttentionInputs:
@@ -233,13 +249,14 @@ def _sparse_operation(case: AttentionCase, device: torch.device) -> Operation:
 
 def implementations(case: AttentionCase, device: torch.device) -> list[Implementation]:
     """Enumerate native providers explicitly; portable fallbacks are not performance entries."""
+    target = AcceleratorTarget.from_device(device)
     if case.keep_ratio is not None:
         reason = None
         if case.causal:
             reason = "Sparse Piper supports non-causal self-attention only"
         elif case.sequence < 64:
             reason = "Sparse Piper requires at least one complete K64 block"
-        elif sparse_dispatch.select_attention_backend(torch.empty(0, device=device)) is None:
+        elif not supports_sparse_piper(target):
             reason = "No native sparse Piper backend for this device and installation"
         return [
             Implementation(
@@ -247,7 +264,6 @@ def implementations(case: AttentionCase, device: torch.device) -> list[Implement
             )
         ]
 
-    target = AcceleratorTarget.from_device(device)
     piper_reason = (
         None
         if supports_piper(target)
