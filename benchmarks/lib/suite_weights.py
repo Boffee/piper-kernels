@@ -61,14 +61,25 @@ def _support(
         return None
     if device.type != "cuda" or not torch.cuda.is_available():
         return "native implementation requires a supported CUDA or ROCm accelerator"
+    target = AcceleratorTarget.from_device(device)
     if convolution:
-        from piper_kernels.ops._conv3d.convrot.int8 import dispatch
+        from piper_kernels.ops._conv3d.convrot.int8._amd.tuning import (
+            resolve_arch_tuning as resolve_amd_conv3d,
+        )
+        from piper_kernels.ops._conv3d.convrot.int8._nvidia.tuning import (
+            resolve_arch_tuning as resolve_nv_conv3d,
+        )
 
-        supported = dispatch.supports_target(AcceleratorTarget.from_device(device))
+        supported = (resolve_nv_conv3d(target) or resolve_amd_conv3d(target)) is not None
     else:
-        from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
+        from piper_kernels.ops._linear.convrot.int8._amd.tuning import (
+            resolve_arch_tuning as resolve_amd_linear,
+        )
+        from piper_kernels.ops._linear.convrot.int8._nvidia.tuning import (
+            resolve_arch_tuning as resolve_nv_linear,
+        )
 
-        supported = linear_backend.select_linear_backend(torch.empty(0, device=device)) is not None
+        supported = (resolve_nv_linear(target) or resolve_amd_linear(target)) is not None
     return None if supported else "no native ConvRot INT8 backend for this accelerator"
 
 

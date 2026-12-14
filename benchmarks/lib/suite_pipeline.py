@@ -18,7 +18,6 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperAttention, piper_attention, projected_attention
-from piper_kernels.attention._piper import dispatch as dense_attention_backend
 
 from .cases import PipelineCase
 from .inputs import normal_tensor, sample_indices
@@ -214,23 +213,55 @@ def _unsupported_reason(case: PipelineCase, device: torch.device) -> str | None:
         return "rotary dimension must be positive, even, and at most head dimension"
     if case.keep_ratio is not None and (case.sequence < 64 or case.sequence // 64 > 65536):
         return "sparse pipeline requires 1 through 65536 complete K64 prefix blocks"
-    from piper_kernels.attention._projected.convrot.int8_piper import dispatch as dense_backend
-    from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
-        dispatch as sparse_backend,
+    from piper_kernels.ops._linear.convrot.int8._amd.tuning import (
+        resolve_arch_tuning as resolve_amd_linear,
     )
-    from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
+    from piper_kernels.ops._linear.convrot.int8._nvidia.tuning import (
+        resolve_arch_tuning as resolve_nv_linear,
+    )
 
-    probe = torch.empty(0, device=device)
-    backend = dense_backend if case.keep_ratio is None else sparse_backend
-    if backend.select_projection_backend(probe, head_dim=case.head_dim) is None:
-        return "native projection backend is unavailable for this device/head dimension"
+    target = AcceleratorTarget.from_device(device)
+    has_linear = (resolve_nv_linear(target) or resolve_amd_linear(target)) is not None
     if case.keep_ratio is not None:
-        if sparse_backend.select_output_backend(probe) is None:
+        from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd.tuning import (
+            resolve_arch_tuning as resolve_amd_sparse_proj,
+        )
+        from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia.tuning import (
+            resolve_arch_tuning as resolve_nv_sparse_proj,
+        )
+        from piper_kernels.attention._sparse_piper._amd.tuning import (
+            resolve_arch_tuning as resolve_amd_sparse_attn,
+        )
+        from piper_kernels.attention._sparse_piper._nvidia.tuning import (
+            resolve_arch_tuning as resolve_nv_sparse_attn,
+        )
+
+        if (resolve_nv_sparse_proj(target) or resolve_amd_sparse_proj(target)) is None:
+            return "native projection backend is unavailable for this device/head dimension"
+        has_sparse_attn = (
+            resolve_nv_sparse_attn(target) or resolve_amd_sparse_attn(target)
+        ) is not None
+        if not (has_sparse_attn and has_linear):
             return "native sparse attention/output backend is unavailable"
-    elif (
-        dense_attention_backend.select_backend(AcceleratorTarget.from_device(device)) is None
-        or linear_backend.select_linear_backend(probe) is None
-    ):
+        return None
+
+    from piper_kernels.attention._piper._amd.tuning import (
+        resolve_arch_tuning as resolve_amd_dense_attn,
+    )
+    from piper_kernels.attention._piper._nvidia.tuning import (
+        resolve_arch_tuning as resolve_nv_dense_attn,
+    )
+    from piper_kernels.attention._projected.convrot.int8_piper._amd.tuning import (
+        resolve_arch_tuning as resolve_amd_dense_proj,
+    )
+    from piper_kernels.attention._projected.convrot.int8_piper._nvidia.tuning import (
+        resolve_arch_tuning as resolve_nv_dense_proj,
+    )
+
+    if (resolve_nv_dense_proj(target) or resolve_amd_dense_proj(target)) is None:
+        return "native projection backend is unavailable for this device/head dimension"
+    has_dense_attn = (resolve_nv_dense_attn(target) or resolve_amd_dense_attn(target)) is not None
+    if not (has_dense_attn and has_linear):
         return "native dense attention/output backend is unavailable"
     return None
 
