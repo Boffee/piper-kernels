@@ -4,7 +4,7 @@ Piper's attention operators approximate attention through quantization. Choose t
 operator for your model's semantics, then check quality on representative inputs.
 All quantized attention compute operators (`piper_attention`,
 `SparsePiperAttention`, `freeze_trellis_kv_pages_`, and `trellis_attention_decode`)
-require **NVIDIA SM8x/SM12x** or **AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux or 64-bit
+require **NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`)** or **AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux or 64-bit
 Windows (see [supported accelerators](../README.md#supported-accelerators)) and raise
 `ValueError` on CPU or unsupported GPUs before mutating caller-owned storage (`meta` and
 CUDA `FakeTensorMode` shape tracing remain supported; `reference.py` modules provide parity
@@ -30,7 +30,7 @@ query-dtype tail and can also return FP32 natural-log `lse` via `return_lse=True
 
 ## Dense attention
 
-This example runs on a supported GPU (`piper_attention` requires NVIDIA SM8x/SM12x
+This example runs on a supported GPU (`piper_attention` requires NVIDIA `sm80`/`sm86`/`sm89`/`sm120`/`sm121`
 or AMD RDNA4). CPU and unsupported GPUs raise `ValueError`.
 
 ```python
@@ -74,7 +74,7 @@ share no cross-chunk statistics, token-sharded chunks need no cross-chunk state 
 future tokens in later chunks never affect earlier outputs (tokens sharing a causal
 chunk share its local statistics).
 
-Dense Piper requires NVIDIA SM8x/SM12x or AMD RDNA4 (`gfx1200`/`gfx1201`).
+Dense Piper requires NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) or AMD RDNA4 (`gfx1200`/`gfx1201`).
 CPU and unsupported GPUs raise `ValueError`. See
 [`kernels/quantization.py`](../src/piper_kernels/attention/_piper/kernels/quantization.py),
 [`_nvidia/tuning.py`](../src/piper_kernels/attention/_piper/_nvidia/tuning.py),
@@ -143,7 +143,7 @@ attention. Output keeps that physical layout, and padded query outputs are
 unspecified: gather only valid rows. Supplying valid length values is the caller's
 responsibility under the [validation contract](dev/writing-ops.md#validation-contract).
 
-Native sparse backends cover NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`).
+Native sparse backends cover NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`).
 CPU and unsupported GPUs raise `ValueError` (`meta` and CUDA `FakeTensorMode` shape
 tracing remain supported). Quantized and exact sparse references live in
 [`reference.py`](../src/piper_kernels/attention/_sparse_piper/reference.py)
@@ -325,7 +325,7 @@ Pool and operator contract:
   q_heads * head_dim]` weight matching `query.dtype` and `query.device`) fuses ConvRot INT8
   rotation and quantization (`group_size` in `{16, 64, 256}`, dynamic or static
   `act_per_tensor_scale`, with zero-LDS 1-CTA/token warp32 fusion for `q_heads * head_dim
-  <= 4096` and SM12x PDL) into the same epilogue and returns a
+  <= 4096` and `sm120`/`sm121` PDL) into the same epilogue and returns a
   [`PreparedActivation`](weights.md#shared-input-preparation-and-sibling-projections) ready for
   `linear` (or `(prepared, lse)` when `return_lse=True`).
 - **Learned attention sinks & LSE merging:** Optional 1-D `sinks` (`[q_heads]`,
@@ -348,7 +348,7 @@ Pool and operator contract:
 - **Supported targets & graphs:** `TrellisKVPagePool` storage allocation and wrapping
   work on CPU for host staging, and `meta` / CUDA `FakeTensorMode` tracing are supported.
   Native `freeze_trellis_kv_pages_` and `trellis_attention_decode` compute kernels
-  target NVIDIA SM8x/SM12x (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4
+  target NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4
   (`gfx1200`/`gfx1201`) across all `seq_q >= 1`,
   `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP Graph capture; CPU and
   unsupported GPUs raise `ValueError` before mutating `pool`. See
@@ -526,7 +526,7 @@ Key contracts:
   KV-only mode (`query=None`), returns contiguous `k_out`
   (`[batch, seq_len, kv_heads, head_dim]`) when `return_k=True` and `None` when scattering
   into caches with `return_k=False` (`k_cache` or `return_k=True` is required whenever
-  `key` is provided). Inference-only on NVIDIA SM8x/SM12x (with SM12x PDL on small decode
+  `key` is provided). Inference-only on NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`, with `sm120`/`sm121` PDL on small decode
   batches) and AMD RDNA4 (`gfx1200`/`gfx1201`), raising `ValueError` on CPU or unsupported
   GPUs before mutating caches; supports `meta` / CUDA `FakeTensorMode`,
   `torch.compile(fullgraph=True, dynamic=True)`, and CUDA/HIP Graph capture.
@@ -596,7 +596,7 @@ Key contracts:
   `piper_kernels.attention`):
   - `attention="piper"` (default): runs quantized `piper_attention` across dense,
     quantized, and mixed weights (FP16/BF16, `head_dim` 64 or 128, inference-only,
-    supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU; `meta` and CUDA `FakeTensorMode`
+    supported NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) or AMD RDNA4 GPU; `meta` and CUDA `FakeTensorMode`
     tracing remain supported; CPU and unsupported GPUs/dtypes/head dims raise `ValueError`
     before mutating `out`).
   - `attention="sdpa"`: runs floating-point PyTorch SDPA across dense, quantized, or mixed
@@ -618,7 +618,7 @@ Key contracts:
   (including bounded `chunk_rows` windows and `head_slices > 1`, with zero extra
   intermediate activation buffers).
 - **Direct ConvRot INT8 fast paths:** Homogeneous `ConvRotInt8Tensor` blocks with per-head
-  Q/K RMSNorm and split-half RoPE on supported GPUs (SM89/SM12x and AMD RDNA4; MHA/GQA for
+  Q/K RMSNorm and split-half RoPE on supported GPUs (`sm89`/`sm120`/`sm121` and AMD RDNA4; MHA/GQA for
   sparse, MHA/GQA and self/cross-attention for dense with `attention="piper"`) dispatch
   directly to fused direct-to-INT8 Q/K/V projection, bounded `chunk_rows` query-window
   attention-to-output projection, optional `head_slices` K/V slicing, and fused residual
@@ -643,7 +643,7 @@ buffers, pass `residual=hidden, residual_gate=..., residual_gate_indices=..., ou
 weights so callers do not need to branch on weight format) directly to
 `projected_attention`. ConvRot INT8 fused attention uses fused 16-bit
 [residual epilogues](../src/piper_kernels/ops/_linear/convrot/int8/_nvidia/kernels/gluon_tma.py)
-on SM12x and RDNA4; see the
+on `sm120`/`sm121` and RDNA4; see the
 [fusion internals](../src/piper_kernels/attention/_projected/convrot/README.md)
 for storage contracts, bounded-window internals, and head slicing.
 

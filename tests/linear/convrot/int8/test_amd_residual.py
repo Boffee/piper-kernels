@@ -1,12 +1,11 @@
 """RDNA4 residual GEMMs preserve projection rounding and chunk storage ownership."""
 
-import sys
 from dataclasses import replace
 
 import pytest
 import torch
 import triton
-from _accelerators import mock_rocm_target
+from _accelerators import exact_gfx1201_available, mock_rocm_target
 
 from piper_kernels import _residual
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -15,12 +14,7 @@ from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_m
 
 amd_backend = amd_backend_mod.BACKEND
 
-_ROCM_GFX1201 = (
-    sys.platform in ("linux", "win32")
-    and torch.version.hip is not None
-    and torch.cuda.is_available()
-    and AcceleratorTarget.from_device(torch.device("cuda")).is_architecture("gfx1201")
-)
+_ROCM_GFX1201 = exact_gfx1201_available()
 
 _gpu_gfx1201 = pytest.mark.skipif(not _ROCM_GFX1201, reason="requires ROCm gfx1201")
 

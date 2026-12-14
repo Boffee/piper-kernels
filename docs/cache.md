@@ -7,7 +7,7 @@ transfers execute directly on the GPU, preserving `torch.compile(fullgraph=True,
 dynamic=True)` and CUDA/HIP Graph capture.
 
 Native cache execution operators (`cache_fetch_`, `cache_put_`, `cache_rebalance_`,
-`cache_plan_waves_`, `cache_stage_wave_`) require **NVIDIA SM8x/SM12x** or **AMD RDNA4
+`cache_plan_waves_`, `cache_stage_wave_`) require **NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`)** or **AMD RDNA4
 (`gfx1200`/`gfx1201`)** on Linux or 64-bit Windows (see
 [supported accelerators](../README.md#supported-accelerators)) and raise `ValueError` on
 CPU or unsupported GPUs before mutating caller-owned storage.

@@ -79,14 +79,14 @@ def test_all_selected_plans_satisfy_target_invariants(
     assert plan.fuse_query_quantization is (head_dim == 64 and not quantized_query)
     if head_dim == 128:
         assert plan.block_m == 64
-        assert plan.max_registers == (None if target.is_sm12x else 232)
+        assert plan.max_registers == (None if target.supports_tma else 232)
     else:
         assert plan.max_registers is None
-        if target.is_sm12x:
+        if target.supports_tma:
             assert plan.block_m == (64 if window_mode == "windowed" else 128)
         else:
             assert plan.block_m == (64 if window_mode == "causal" and quantized_query else 128)
-    assert plan.output_ctas_per_sm == (2 if target.is_sm12x and window_mode == "none" else 0)
+    assert plan.output_ctas_per_sm == (2 if target.supports_tma and window_mode == "none" else 0)
 
 
 def test_execution_plan_serializes_all_launch_choices() -> None:
@@ -162,7 +162,8 @@ def test_trellis_kv_nvidia_encoder_schedule_tiers(
 ) -> None:
     cap = 1 << (11 - bpw)
     num_sms = 170
-    smem_cap = 163_840 if target.is_cuda_capability(8, 0) else 98_304
+    smem_cap = target.max_shared_mem_bytes
+    assert smem_cap is not None
     arch = _trellis_kv_nv_tuning.resolve_arch_tuning(target)
     assert arch is not None
     encoder_stage = arch.encoder
@@ -279,7 +280,7 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
     rules = arch.sparse_union.rules
     max_hash_ucap = _trellis_kv_nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K
     max_hash_blks = max_hash_ucap // 2
-    max_pad = 4096 if target.is_cuda_capability(8, 0) else 8192
+    max_pad = 4096 if target.architecture == "sm80" else 8192
 
     for gqa in (1, 2, 3, 4, 6, 8, 12, 16):
         for seq_q in (16, 64, 128, 1024):
@@ -297,7 +298,7 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
                     group_q, block_m, max_ratio, use_hash = sched
                     assert use_hash is True
                     assert 2 <= group_q <= 32
-                    assert block_m in ((64,) if target.is_cuda_capability(8, 0) else (64, 128))
+                    assert block_m in ((64,) if target.architecture == "sm80" else (64, 128))
                     assert block_m == 64 or (head_dim == 256 and group_q * gqa > 64)
                     assert group_q * gqa <= block_m
                     assert 2 <= max_ratio <= group_q
@@ -309,7 +310,7 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
                             min(group_q, max_ratio) * max_blocks
                             <= _trellis_kv_nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K
                         )
-                elif target.is_cuda_capability(8, 0):
+                elif target.architecture == "sm80":
                     assert sched is None
                 else:
                     assert sched is not None
@@ -334,7 +335,7 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
     d256_gqa8 = _trellis_kv_nv_tuning.match_sparse_union(
         rules, head_dim=head_dim, gqa=8, seq_q=256, max_blocks=1024, per_query=True
     )
-    if head_dim == 256 and not target.is_cuda_capability(8, 0):
+    if head_dim == 256 and target.architecture != "sm80":
         assert d256_gqa8 == (16, 128, 5, True)
     else:
         assert d256_gqa8 == (8, 64, 4, True)
@@ -343,7 +344,7 @@ def test_trellis_kv_nvidia_sparse_union_schedule_invariants(
     shared_sched = _trellis_kv_nv_tuning.match_sparse_union(
         rules, head_dim=head_dim, gqa=4, seq_q=256, max_blocks=1024, per_query=False
     )
-    if not target.is_cuda_capability(8, 0):
+    if target.architecture != "sm80":
         assert shared_sched == (32, 128, 1, False)
     else:
         assert shared_sched == (16, 64, 1, False)

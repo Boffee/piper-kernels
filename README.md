@@ -14,19 +14,19 @@ for its model runtime.
 ## Supported accelerators
 
 - **Inference** (all operators, attention, MoE, Conv3D, recurrent/norms):
-  **NVIDIA SM8x** (`sm80`, `sm86`, `sm89`), **NVIDIA SM12x** (`sm120`, `sm121`), and
+  **NVIDIA** (`sm80`, `sm86`, `sm89`, `sm120`, `sm121`) and
   **AMD RDNA4** (`gfx1200`, `gfx1201`) on **Linux** and **64-bit Windows**.
   Single-node collectives (`piper_kernels.collectives`) are supported on **Linux**
   across those same GPUs.
 - **Checkpoint quantization (`from_hp`):**
-  - `ConvRotInt8Tensor.from_hp`: NVIDIA SM8x/SM12x, AMD RDNA4, or CPU.
-  - `ConvRotTrellisTensor.from_hp`: **NVIDIA SM8x & SM12x**
-    (`>= 64 KiB` opt-in shared memory). Checkpoints encoded on NVIDIA run natively on
+  - `ConvRotInt8Tensor.from_hp`: NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`), AMD RDNA4 (`gfx1200`/`gfx1201`), or CPU.
+  - `ConvRotTrellisTensor.from_hp`: **NVIDIA** (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`,
+    `>= 64 KiB` opt-in shared memory). Checkpoints encoded on NVIDIA run natively on
     both NVIDIA and AMD RDNA4.
 
 CPU and other GPUs are unsupported for quantized compute operators and raise `ValueError`
 before mutating caller-owned outputs, KV pools, or state. Hardware validation covers
-NVIDIA SM8x/SM120 on Linux and Windows and AMD RX 9070 XT (`gfx1201`) on Linux; see
+NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`) on Linux and Windows and AMD RX 9070 XT (`gfx1201`) on Linux; see
 [environments](docs/environments.md) for CUDA/ROCm setup details.
 
 ## Installation
@@ -69,7 +69,7 @@ quantized `F.embedding` lookups (including `mmap` host tables), plain dense
 
 ## Quick start
 
-This runs dense Piper Attention on a supported GPU (NVIDIA SM8x/SM12x or AMD
+This runs dense Piper Attention on a supported GPU (NVIDIA `sm80`/`sm86`/`sm89`/`sm120`/`sm121` or AMD
 RDNA4). Inputs use `[batch, sequence, heads, head_dim]` layout:
 
 ```python

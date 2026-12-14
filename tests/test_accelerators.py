@@ -33,7 +33,16 @@ def test_sm120_gate_distinguishes_rocm_from_cuda(monkeypatch, hip):
 
 
 @pytest.mark.parametrize(
-    ("capability", "expected"), [((7, 5), False), ((8, 0), True), ((9, 0), True)]
+    ("capability", "expected"),
+    [
+        ((7, 5), False),
+        ((8, 0), True),
+        ((8, 7), False),
+        ((8, 9), True),
+        ((9, 0), False),
+        ((12, 0), True),
+        ((12, 1), True),
+    ],
 )
 def test_sm80_plus_gate_checks_capability(monkeypatch, capability, expected):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)

@@ -23,9 +23,9 @@ control plane, per-accelerator compute & tuning**:
 | Always shared (write once) | Split per accelerator (`_nvidia/` & `_amd/`) |
 |---|---|
 | Public API & `custom_op` (`ops.py`) | **Vendor entry point (`backend.py`)** — single front door that `dispatch.py` imports; binds tuning + kernels into vendor-neutral stage launchers (may delegate to smaller internal files/subpackages). |
-| Boundary validation (`validation.py`) & vendor-neutral protocols (`contracts.py`) | **Tuning & schedules (`tuning.py`, legacy `policy.py`)** — always separate per vendor and strictly Triton-free (enforced by `tests/test_architecture.py`). |
+| Boundary validation (`validation.py`) & vendor-neutral protocols (`contracts.py`) | **Tuning & schedules (`tuning.py`)** — always separate per vendor and strictly Triton-free (enforced by `tests/test_architecture.py`). |
 | Portable math spec (`reference.py`) | **Raw hardware primitives (`isa.py`)** — inline PTX / AMDGCN, bit-packing, LDS/barrier helpers. |
-| Host chunking, scratch buffers & coarse vendor routing (`dispatch.py`, legacy `driver.py`/`triton.py`) | **Perf-critical compute kernels** (`gluon_tma.py`, `gluon_async_copy.py`, `gemv_w8a8.py`, `attention.py`) — split cleanly by vendor (or GPU generation) whenever memory pipelines, MMA instructions, or register layouts diverge. *(Exception)* Simple, memory-bound Triton loops whose algorithm is genuinely identical across NVIDIA and AMD stay in one shared `kernels/` file parameterized by vendor `tuning.py` knobs (`tl.constexpr`). |
+| Host chunking, scratch buffers & coarse vendor routing (`dispatch.py`) | **Perf-critical compute kernels** (`gluon_tma.py`, `gluon_async_copy.py`, `gemv_w8a8.py`, `attention.py`) — split cleanly by vendor (or GPU generation) whenever memory pipelines, MMA instructions, or register layouts diverge. *(Exception)* Simple, memory-bound Triton loops whose algorithm is genuinely identical across NVIDIA and AMD stay in one shared `kernels/` file parameterized by vendor `tuning.py` knobs (`tl.constexpr`). |
 
 - **Why this matters:** Edge-case, shape, and aliasing fixes land once for every GPU in the
   shared orchestration layer, while NVIDIA and AMD kernels stay clean, fast, and readable
@@ -33,13 +33,12 @@ control plane, per-accelerator compute & tuning**:
 - **Enforced vendor walls (`tests/test_architecture.py`):**
   1. **No architecture predicates in shared code:** keep `AcceleratorTarget` hardware/capability
      predicates (`is_known_architecture`, `resolve_tuning`, `supports_tma`, `supports_pdl`,
-     `supports_uint8_int8_mma`, `max_shared_mem_bytes`, and legacy `is_sm12x`/
-     `is_cuda_capability`/`cuda_capability*`/`is_hip_architecture`) inside `_nvidia/`, `_amd/`,
+     `supports_uint8_int8_mma`, `max_shared_mem_bytes`) inside `_nvidia/`, `_amd/`,
      and Layer 0 `_triton/`. Shared `dispatch.py` does coarse vendor routing (`is_nvidia_cuda`,
      `is_amd_hip`, `is_supported`) only.
   2. **Single front door into `_nvidia/` and `_amd/`:** shared code may only enter a vendor
      folder through `backend.py`, `__init__.py`, or Triton-free `tuning.py` / `tuning/`
-     (legacy `policy.py`)—never reaching directly into internal kernel or `isa.py` modules.
+     —never reaching directly into internal kernel or `isa.py` modules.
   3. **Four-role vendor layout & zero-crossing walls (all zero-allowlist in `tests/test_architecture.py`):**
      - `tuning.py` + `tuning.json` *(or `tuning/<arch>.json` if an op grows large)*: clean
        code-vs-data split. `tuning.py` owns the typed `*Config`/`*Rule`/`*Tuning` dataclasses,

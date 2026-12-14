@@ -304,13 +304,7 @@ _VENDOR_DOOR_BYPASS_MAX: dict[str, int] = {}
 
 _SHARED_ARCH_PREDICATE_ATTRS = frozenset(
     {
-        "cuda_capability",
-        "cuda_capability_at_least",
-        "is_architecture",
-        "is_cuda_capability",
-        "is_hip_architecture",
         "is_known_architecture",
-        "is_sm12x",
         "max_shared_mem_bytes",
         "resolve_tuning",
         "supports_pdl",
@@ -319,7 +313,7 @@ _SHARED_ARCH_PREDICATE_ATTRS = frozenset(
     }
 )
 # Allowed public entry points into _nvidia/ and _amd/ from outside the vendor folder.
-_ALLOWED_VENDOR_ENTRY_MODULES = frozenset({"backend", "tuning", "policy", "_policy"})
+_ALLOWED_VENDOR_ENTRY_MODULES = frozenset({"backend", "tuning"})
 
 _PUBLIC_API_SNAPSHOT_PATH = _TESTS_ROOT / "public_api_snapshot.txt"
 _PUBLIC_DUNDERS = frozenset(
@@ -1124,8 +1118,8 @@ def test_architecture_detectors_catch_violations() -> None:
     assert _host_readback_calls("x.to(device=dev)\n") == []
 
     assert _shared_arch_predicate_hits(
-        "if target.is_sm12x or target.supports_pdl or target.is_cuda_capability(8, 9): pass\n"
-    ) == [(1, "is_cuda_capability"), (1, "is_sm12x"), (1, "supports_pdl")]
+        "if target.supports_tma or target.supports_pdl or target.max_shared_mem_bytes: pass\n"
+    ) == [(1, "max_shared_mem_bytes"), (1, "supports_pdl"), (1, "supports_tma")]
     assert (
         _shared_arch_predicate_hits("if target.is_amd_hip or target.is_nvidia_cuda: pass\n") == []
     )
@@ -1134,7 +1128,6 @@ def test_architecture_detectors_catch_violations() -> None:
         Path("ops/_moe/dispatch.py"),
         {
             "piper_kernels.ops._moe._nvidia.launch",
-            "piper_kernels.ops._moe._nvidia.policy",
             "piper_kernels.ops._moe._nvidia.backend",
             "piper_kernels.ops._moe._nvidia.tuning",
             "piper_kernels.ops._moe._nvidia.non_module_symbol",
@@ -1183,7 +1176,7 @@ def test_architecture_detectors_catch_violations() -> None:
         "# pyright: reportArgumentType=false\n"
         "import torch\n"
         "def run(t):\n"
-        "    if t.is_sm12x:\n"
+        "    if t.supports_tma:\n"
         "        with device_context(dev): pass\n"
     )
     backend_issues = _vendor_backend_purity_violations(bad_backend)
@@ -1281,7 +1274,7 @@ def test_four_role_detectors_catch_violations() -> None:
         "@triton.jit\n"
         "def k(): pass\n"
         "def run(t):  # noqa: PLR0913\n"
-        "    return t.is_sm12x\n"
+        "    return t.supports_pdl\n"
     )
     launcher_issues = _vendor_launcher_purity_violations(
         bad_launcher, {"piper_kernels.attention._trellis_kv._nvidia.tuning"}
@@ -1295,7 +1288,7 @@ def test_four_role_detectors_catch_violations() -> None:
     bad_kernel = (
         "import torch\n"
         "def launch(t, dev):\n"
-        "    if t.is_sm12x:\n"
+        "    if t.supports_tma:\n"
         "        with device_context(dev): pass\n"
     )
     kernel_issues = _vendor_kernel_purity_violations(

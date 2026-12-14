@@ -55,7 +55,10 @@ def _check_environment() -> None:
     import torch  # noqa: PLC0415
     import triton  # noqa: PLC0415
 
-    from piper_kernels._triton.targets import AcceleratorTarget  # noqa: PLC0415
+    from piper_kernels._triton.targets import (  # noqa: PLC0415
+        SUPPORTED_AMD_ARCHITECTURES,
+        AcceleratorTarget,
+    )
     from piper_kernels.attention._piper import dispatch as dense  # noqa: PLC0415
     from piper_kernels.attention._projected.convrot.int8_sparse_piper import (  # noqa: PLC0415
         dispatch as fusion,
@@ -73,7 +76,7 @@ def _check_environment() -> None:
             "ROCm regressions require Linux or Windows ROCm PyTorch and a visible RDNA4 GPU."
         )
     target = AcceleratorTarget.from_device(torch.device("cuda"))
-    if not target.is_amd_hip or not target.is_architecture("gfx1200", "gfx1201"):
+    if not (target.is_amd_hip and target.architecture in SUPPORTED_AMD_ARCHITECTURES):
         raise SystemExit(f"ROCm regressions require RDNA4 (gfx1200/gfx1201), got {target}.")
     triton_version = tuple(int(part) for part in re.findall(r"\d+", triton.__version__)[:2])
     if triton_version < _MIN_TRITON_VERSION:

@@ -3551,7 +3551,7 @@ def test_linear_projections_grouped_sub_group_size_trellis_two_launches_gpu() ->
 def test_rdna4_wave32_prepare_input_parity_and_cliff_dodge_gpu() -> None:
     """Verify RDNA4 wave32 ConvRot parity across group sizes, dtypes, M=256, and HIP Graph."""
     target = AcceleratorTarget.from_device(torch.device("cuda", 0))
-    if not target.is_hip_architecture("gfx1200", "gfx1201"):
+    if not (target.is_amd_hip and target.is_supported):
         pytest.skip("requires AMD RDNA4 (gfx1200/gfx1201) GPU")
 
     device = torch.device("cuda", 0)
@@ -3611,8 +3611,8 @@ def test_rdna4_wave32_prepare_input_parity_and_cliff_dodge_gpu() -> None:
 def test_nvidia_warp32_prepare_input_parity_gpu() -> None:
     """Verify NVIDIA warp32 ConvRot parity across plain, 3-chunk, and grouped-norm decode."""
     target = AcceleratorTarget.from_device(torch.device("cuda", 0))
-    if not target.cuda_capability_at_least(8, 0):
-        pytest.skip("requires NVIDIA SM80+ GPU")
+    if not (target.is_nvidia_cuda and target.is_supported):
+        pytest.skip("requires supported NVIDIA GPU")
 
     device = torch.device("cuda", 0)
     torch.manual_seed(2027)
@@ -3671,8 +3671,8 @@ def test_nvidia_warp32_prepare_input_parity_gpu() -> None:
 def test_nvidia_warp32_prepare_input_compile_and_graph_gpu() -> None:
     """Verify NVIDIA warp32 ConvRot under torch.compile(dynamic=True) and CUDA Graph replay."""
     target = AcceleratorTarget.from_device(torch.device("cuda", 0))
-    if not target.cuda_capability_at_least(8, 0):
-        pytest.skip("requires NVIDIA SM80+ GPU")
+    if not (target.is_nvidia_cuda and target.is_supported):
+        pytest.skip("requires supported NVIDIA GPU")
 
     device = torch.device("cuda", 0)
     torch.manual_seed(2028)

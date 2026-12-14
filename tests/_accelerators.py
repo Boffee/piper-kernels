@@ -1,6 +1,5 @@
 """Accelerator gates and public hardware-probe mocks shared by tests."""
 
-import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -18,37 +17,38 @@ _ROCM_BUILD = torch.version.hip is not None
 
 
 def exact_sm120_available() -> bool:
-    """Return whether the default CUDA device is exact NVIDIA SM120.
+    """Return whether the default CUDA device is exact NVIDIA ``sm120``.
 
-    This matches the library's SM120 device checks, which exclude ROCm devices
+    This matches the library's ``sm120`` device checks, which exclude ROCm devices
     that report capability ``(12, 0)``.
     """
-    return torch.cuda.is_available() and AcceleratorTarget.from_device(
-        torch.device("cuda")
-    ).is_cuda_capability(12, 0)
+    if not torch.cuda.is_available():
+        return False
+    target = AcceleratorTarget.from_device(torch.device("cuda"))
+    return target.is_nvidia_cuda and target.architecture == "sm120"
 
 
 def sm12x_available(device: torch.device | str | int | None = None) -> bool:
-    """Return whether ``device`` (default CUDA device) is NVIDIA SM12x (SM120/SM121)."""
+    """Return whether ``device`` (default CUDA device) is NVIDIA ``sm120`` or ``sm121``."""
     if not torch.cuda.is_available():
         return False
-    return AcceleratorTarget.from_device(_resolve_cuda_device(device)).is_sm12x
+    return AcceleratorTarget.from_device(_resolve_cuda_device(device)).supports_tma
 
 
 def sm80_plus_available(device: torch.device | str | int | None = None) -> bool:
-    """Return whether ``device`` (default CUDA device) is NVIDIA SM80+."""
+    """Return whether ``device`` (default CUDA device) is a supported NVIDIA GPU."""
     if not torch.cuda.is_available():
         return False
-    return AcceleratorTarget.from_device(_resolve_cuda_device(device)).cuda_capability_at_least(
-        8, 0
-    )
+    target = AcceleratorTarget.from_device(_resolve_cuda_device(device))
+    return target.is_nvidia_cuda and target.is_supported
 
 
 def sm8x_available() -> bool:
-    """Return whether the default CUDA device is an NVIDIA SM8x GPU."""
-    return torch.cuda.is_available() and AcceleratorTarget.from_device(
-        torch.device("cuda")
-    ).is_cuda_capability(8)
+    """Return whether the default CUDA device is a supported NVIDIA ``sm80``/``sm86``/``sm89``."""
+    if not torch.cuda.is_available():
+        return False
+    target = AcceleratorTarget.from_device(torch.device("cuda"))
+    return target.is_nvidia_cuda and target.architecture in ("sm80", "sm86", "sm89")
 
 
 def _resolve_cuda_device(device: torch.device | str | int | None) -> torch.device:
@@ -59,11 +59,10 @@ def _resolve_cuda_device(device: torch.device | str | int | None) -> torch.devic
 
 def rdna4_available(device: torch.device | str | int | None = None) -> bool:
     """Return whether ``device`` (default CUDA device) is a supported Linux/Windows RDNA4 GPU."""
-    if sys.platform not in ("linux", "win32") or not torch.cuda.is_available():
+    if not torch.cuda.is_available():
         return False
-    return AcceleratorTarget.from_device(_resolve_cuda_device(device)).is_hip_architecture(
-        "gfx1200", "gfx1201"
-    )
+    target = AcceleratorTarget.from_device(_resolve_cuda_device(device))
+    return target.is_amd_hip and target.is_supported
 
 
 def convrot_int8_w8a8_available(device: torch.device | str | int | None = None) -> bool:
@@ -74,18 +73,11 @@ def convrot_int8_w8a8_available(device: torch.device | str | int | None = None) 
 
 
 def exact_gfx1201_available() -> bool:
-    """Return whether the default GPU is a supported Linux/Windows ROCm gfx1201 device."""
-    if sys.platform not in ("linux", "win32") or not torch.cuda.is_available():
-        return False
-    target = AcceleratorTarget.from_device(torch.device("cuda"))
-    return target.is_hip_architecture("gfx1201")
-
-
-def blackwell_cuda_available() -> bool:
-    """Return whether the default CUDA device is an NVIDIA Blackwell (SM10x+) GPU."""
-    return torch.cuda.is_available() and AcceleratorTarget.from_device(
-        torch.device("cuda")
-    ).cuda_capability_at_least(10)
+    """Return whether the default GPU is a supported Linux/Windows ROCm ``gfx1201`` device."""
+    return (
+        rdna4_available()
+        and AcceleratorTarget.from_device(torch.device("cuda")).architecture == "gfx1201"
+    )
 
 
 def trellis_moe_available() -> bool:
@@ -110,18 +102,11 @@ def trellis_encoder_available() -> bool:
 
 
 def sm89_available() -> bool:
-    """Return whether the default CUDA device is an NVIDIA SM89 GPU."""
-    return torch.cuda.is_available() and AcceleratorTarget.from_device(
-        torch.device("cuda")
-    ).is_cuda_capability(8, 9)
-
-
-def nvidia_cuda_available() -> bool:
-    """Return whether the default CUDA device is an NVIDIA CUDA GPU."""
-    return (
-        torch.cuda.is_available()
-        and AcceleratorTarget.from_device(torch.device("cuda")).is_nvidia_cuda
-    )
+    """Return whether the default CUDA device is an NVIDIA ``sm89`` GPU."""
+    if not torch.cuda.is_available():
+        return False
+    target = AcceleratorTarget.from_device(torch.device("cuda"))
+    return target.is_nvidia_cuda and target.architecture == "sm89"
 
 
 def piper_attention_native_available() -> bool:
@@ -131,9 +116,7 @@ def piper_attention_native_available() -> bool:
 
 def sparse_piper_native_available(head_dim: int = 128) -> bool:
     """Return whether the default device supports native sparse Piper attention kernels."""
-    return (
-        exact_sm120_available() or sm8x_available() or (rdna4_available() and head_dim in (64, 128))
-    )
+    return sm80_plus_available() or (rdna4_available() and head_dim in (64, 128))
 
 
 def convrot_int8_sparse_projection_available(head_dim: int = 128) -> bool:
@@ -143,9 +126,7 @@ def convrot_int8_sparse_projection_available(head_dim: int = 128) -> bool:
 
 def convrot_int8_dense_projection_available(head_dim: int = 128) -> bool:
     """Return whether the default device supports fused ConvRot INT8 dense Q/K/V projections."""
-    return head_dim in (64, 128) and (
-        exact_sm120_available() or sm89_available() or rdna4_available()
-    )
+    return head_dim in (64, 128) and (sm12x_available() or sm89_available() or rdna4_available())
 
 
 def convrot_int8_sparse_output_available(head_dim: int = 128) -> bool:
