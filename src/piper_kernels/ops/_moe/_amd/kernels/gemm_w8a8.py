@@ -107,7 +107,6 @@ def moe_trellis_w8a8_gemm_amd_kernel(
                 block_size=block_size,
                 has_bias=False,
                 accumulator_seed=accumulator_seed,
-                write_raw_int32=False,
                 gather_free=gather_free,
                 num_stages=num_stages,
                 evict_b=True,

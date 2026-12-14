@@ -764,16 +764,13 @@ def test_trellis_rdna4_gluon_w8a8_splitk_and_highcta_compile_without_spills(
         num_sms=32,
     )
     assert "gemm" in kernels
-    assert ("gemm_reduce" in kernels) is expect_gluon_splitk
-    for key in ("gemm", "gemm_reduce"):
-        if key not in kernels:
-            continue
-        assert_amdgcn_clean(
-            kernels[key],
-            max_sgpr_spills=0,
-            check_lds_only_fences=key == "gemm",
-            context=f"{arch} {key}",
-        )
+    assert "gemm_reduce" not in kernels
+    assert_amdgcn_clean(
+        kernels["gemm"],
+        max_sgpr_spills=0,
+        check_lds_only_fences=True,
+        context=f"{arch} gemm",
+    )
     gluon_asm = kernels["gemm"].asm["amdgcn"]
     for instr in (
         "v_wmma_i32_16x16x16_iu8",
@@ -782,6 +779,9 @@ def test_trellis_rdna4_gluon_w8a8_splitk_and_highcta_compile_without_spills(
         "v_alignbit_b32",
     ):
         assert instr in gluon_asm
+    assert ("global_atomic_add_u32" in gluon_asm) is expect_gluon_splitk
+    assert ("global_atomic_swap_b32" in gluon_asm) is expect_gluon_splitk
+    assert ("s_wait_storecnt 0x0" in gluon_asm) is expect_gluon_splitk
     assert "v_dot4_u32_u8" not in gluon_asm
     assert "v_rndne_f32" not in gluon_asm
 
@@ -883,6 +883,10 @@ def test_trellis_gluon_w8a8_excludes_ineligible_configs(
             id="sm89-m128-bs128-splitk-canary",
         ),
         pytest.param(
+            (120, 256, 2048, 16384, 256, torch.bfloat16, torch.bfloat16, True),
+            id="sm120-m256-bs256-splitk-tall-tile",
+        ),
+        pytest.param(
             (121, 64, 5120, 14336, 256, torch.bfloat16, torch.bfloat16, True),
             id="sm121-m64-bs256-splitk-canary",
         ),
@@ -916,8 +920,10 @@ def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
         num_sms=170,
     )
     assert "gemm" in kernels
-    assert ("gemm_reduce" in kernels) is expect_gluon_splitk
+    assert "gemm_reduce" not in kernels
     ptx = kernels["gemm"].asm["ptx"]
+    assert ("atom.global.gpu.acq_rel.add" in ptx) is expect_gluon_splitk
+    assert ("atom.global.gpu.relaxed.exch" in ptx) is expect_gluon_splitk
     assert "mma.sync.aligned" in ptx
     assert "shfl.sync.idx.b32" in ptx
     assert "dp4a.s32.s32" in ptx
@@ -1002,6 +1008,14 @@ def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
         pytest.param(
             (120, 1, 64, 65536, 256, torch.bfloat16, None, True, 16),
             id="sm120-m1-bs256-warps_k16-splitk",
+        ),
+        pytest.param(
+            (120, 4, 256, 32768, 256, torch.bfloat16, torch.bfloat16, True, 8),
+            id="sm120-m4-bs256-warps_k8-splitk-bias-maxnreg64",
+        ),
+        pytest.param(
+            (120, 8, 5120, 16384, 128, torch.bfloat16, torch.bfloat16, True, 1),
+            id="sm120-m8-bs128-splitk-bias-maxnreg96",
         ),
         pytest.param(
             (120, 2, 1024, 8192, 256, torch.float16, torch.float16, False, 4),
@@ -1101,14 +1115,18 @@ def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
     )
     assert "gemv" in kernels
     assert "gemv_fp16" not in kernels
-    assert ("gemv_reduce" in kernels) is (planned.split_k > 1)
+    assert "gemv_reduce" not in kernels
     ptx = kernels["gemv"].asm["ptx"]
-    if planned.warps_k == 1:
+    is_splitk = planned.split_k > 1
+    assert ("atom.global.gpu.acq_rel.add" in ptx) is is_splitk
+    assert ("atom.global.gpu.relaxed.exch" in ptx) is is_splitk
+    if planned.warps_k == 1 and not is_splitk:
         assert kernels["gemv"].metadata.shared == 0
         assert ".shared" not in ptx
         assert "bar.sync" not in ptx
     else:
-        assert kernels["gemv"].metadata.shared == 4 * planned.warps_k * planned.rows_per_warp
+        if planned.warps_k > 1 and not is_splitk:
+            assert kernels["gemv"].metadata.shared == 4 * planned.warps_k * planned.rows_per_warp
         assert "bar.sync" in ptx
     assert "shfl.sync.idx.b32" in ptx
     assert "dp4a.s32.s32" in ptx
@@ -1178,11 +1196,14 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
         num_sms=32,
     )
     assert "gemv" in kernels
-    assert ("gemv_reduce" in kernels) == expect_splitk
+    assert "gemv_reduce" not in kernels
     amdgcn = assert_amdgcn_clean(kernels["gemv"], max_sgpr_spills=0, context=f"{arch} gemv")
     lds = re.search(r"\.group_segment_fixed_size:\s*(\d+)", amdgcn)
     assert lds is not None
     assert int(lds.group(1)) == 0
+    assert ("global_atomic_add_u32" in amdgcn) == expect_splitk
+    assert ("global_atomic_swap_b32" in amdgcn) == expect_splitk
+    assert ("s_wait_storecnt 0x0" in amdgcn) == expect_splitk
     assert "v_dot4_i32_i8" in amdgcn
     assert "v_dot4_u32_u8" not in amdgcn
     assert "ds_bpermute_b32" in amdgcn

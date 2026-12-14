@@ -38,21 +38,44 @@ def _last_cta_reduce_probe_kernel(
         tl.store(buf_ptr + dim + d, vals)
 
 
+@gluon.jit
+def _gluon_last_cta_reduce_probe_kernel(
+    buf_ptr,
+    cnt_ptr,
+    expected_arrivals,
+    dim: gl.constexpr,
+    accelerator_backend: gl.constexpr,
+    reset_on_last: gl.constexpr = False,
+):
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
+    d = gl.arange(0, dim, layout)
+    gl.store(buf_ptr + d, d.to(gl.float32), cache_modifier=".cg")
+    if arrive_last_cta(
+        cnt_ptr, expected_arrivals, accelerator_backend, reset_on_last=reset_on_last
+    ):
+        vals = gl.load(buf_ptr + d, cache_modifier=".cg")
+        gl.store(buf_ptr + dim + d, vals)
+
+
 @pytest.mark.parametrize("arch", [89, 120])
 @pytest.mark.parametrize("reset_on_last", [False, True])
+@pytest.mark.parametrize("dialect", ["triton", "gluon"])
 def test_arrive_last_cta_nvidia_ptx_lowers_cg_barrier_and_acq_rel_atomic(
-    arch: int, reset_on_last: bool
+    arch: int, reset_on_last: bool, dialect: str
 ) -> None:
+    sig = {"buf_ptr": "*fp32", "cnt_ptr": "*i32", "expected_arrivals": "i32"}
+    constexprs = {
+        "dim": 128,
+        "accelerator_backend": "cuda",
+        "reset_on_last": reset_on_last,
+    }
+    src = (
+        ASTSource(_last_cta_reduce_probe_kernel, sig, constexprs=constexprs)
+        if dialect == "triton"
+        else GluonASTSource(_gluon_last_cta_reduce_probe_kernel, sig, constexprs=constexprs)
+    )
     compiled = triton.compile(
-        ASTSource(
-            _last_cta_reduce_probe_kernel,
-            {"buf_ptr": "*fp32", "cnt_ptr": "*i32", "expected_arrivals": "i32"},
-            constexprs={
-                "dim": 128,
-                "accelerator_backend": "cuda",
-                "reset_on_last": reset_on_last,
-            },
-        ),
+        src,
         target=cuda_target(arch),
         options={"num_warps": 4},
     )
@@ -74,19 +97,23 @@ def test_arrive_last_cta_nvidia_ptx_lowers_cg_barrier_and_acq_rel_atomic(
 @REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize("reset_on_last", [False, True])
+@pytest.mark.parametrize("dialect", ["triton", "gluon"])
 def test_arrive_last_cta_amd_amdgcn_drains_global_stores_before_barrier_and_atomic(
-    arch: str, reset_on_last: bool
+    arch: str, reset_on_last: bool, dialect: str
 ) -> None:
+    sig = {"buf_ptr": "*fp32", "cnt_ptr": "*i32", "expected_arrivals": "i32"}
+    constexprs = {
+        "dim": 128,
+        "accelerator_backend": "hip",
+        "reset_on_last": reset_on_last,
+    }
+    src = (
+        ASTSource(_last_cta_reduce_probe_kernel, sig, constexprs=constexprs)
+        if dialect == "triton"
+        else GluonASTSource(_gluon_last_cta_reduce_probe_kernel, sig, constexprs=constexprs)
+    )
     compiled = triton.compile(
-        ASTSource(
-            _last_cta_reduce_probe_kernel,
-            {"buf_ptr": "*fp32", "cnt_ptr": "*i32", "expected_arrivals": "i32"},
-            constexprs={
-                "dim": 128,
-                "accelerator_backend": "hip",
-                "reset_on_last": reset_on_last,
-            },
-        ),
+        src,
         target=hip_target(arch),
         options={"num_warps": 4, **lds_only_fence_options(True)},
     )

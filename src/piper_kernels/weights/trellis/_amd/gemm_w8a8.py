@@ -11,6 +11,8 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd import rdna4
 
+from piper_kernels._triton.primitives import arrive_last_cta
+
 from .isa import (
     gluon_bpermute4_2src_pack2,
     gluon_bpermute_offset4_pack2,
@@ -382,6 +384,46 @@ def _w8a8_k_loop(
 
 
 @gluon.jit
+def _finalize_and_store(
+    acc,
+    a_scale_ptr,
+    r_scale_ptr,
+    bias_ptr,
+    out_ptr,
+    compact_to_pair_ptr,
+    m_start,
+    ep_m,
+    ep_n,
+    out_off,
+    m_mask,
+    n_mask,
+    full_n,
+    top_k,
+    has_bias: gl.constexpr,
+    gather_free: gl.constexpr,
+):
+    if gather_free:
+        orig_pair_ep = gl.load(compact_to_pair_ptr + m_start + ep_m, mask=m_mask, other=-1)
+        pair_valid_ep = m_mask & (orig_pair_ep >= 0)
+        safe_pair_ep = gl.where(pair_valid_ep, orig_pair_ep, 0)
+        a_sc = gl.load(a_scale_ptr + (safe_pair_ep // top_k), mask=pair_valid_ep, other=0.0)
+    else:
+        a_sc = gl.load(a_scale_ptr + m_start + ep_m, mask=m_mask, other=0.0)
+    r_sc = gl.load(r_scale_ptr + ep_n, mask=n_mask, other=0.0)
+    out_f32 = (acc.to(gl.float32) * a_sc[:, None]) * r_sc[None, :]
+    if has_bias:
+        bias = gl.load(bias_ptr + ep_n, mask=n_mask, other=0.0).to(gl.float32)
+        out_f32 = out_f32 + bias[None, :]
+    ep_val = out_f32.to(out_ptr.dtype.element_ty)
+
+    # Row-only mask on full-N tiles keeps WMMA stores vectorized as global_store_b128.
+    if full_n:
+        gl.store(out_ptr + out_off, ep_val, mask=m_mask[:, None])
+    else:
+        gl.store(out_ptr + out_off, ep_val, mask=m_mask[:, None] & n_mask[None, :])
+
+
+@gluon.jit
 def _epilogue_store(
     acc,
     a_scale_ptr,
@@ -394,12 +436,18 @@ def _epilogue_store(
     tile_len,
     out_features,
     top_k,
+    partial_ptr,
+    done_cnt_ptr,
+    pid_k,
+    split_k,
+    tile_id,
+    split_stride,
     block_m: gl.constexpr,
     block_n: gl.constexpr,
     wmma_layout: gl.constexpr,
     has_bias: gl.constexpr,
     accumulator_seed: gl.constexpr,
-    write_raw_int32: gl.constexpr,
+    is_splitk: gl.constexpr,
     gather_free: gl.constexpr,
 ):
     if accumulator_seed != 0:
@@ -414,28 +462,74 @@ def _epilogue_store(
     n_mask = ep_n < out_features
     full_n = (pid_n + 1) * block_n <= out_features
 
-    if write_raw_int32:
-        ep_val = acc
-    else:
-        if gather_free:
-            orig_pair_ep = gl.load(compact_to_pair_ptr + m_start + ep_m, mask=m_mask, other=-1)
-            pair_valid_ep = m_mask & (orig_pair_ep >= 0)
-            safe_pair_ep = gl.where(pair_valid_ep, orig_pair_ep, 0)
-            a_sc = gl.load(a_scale_ptr + (safe_pair_ep // top_k), mask=pair_valid_ep, other=0.0)
+    if is_splitk:
+        slice_off = pid_k.to(gl.int64) * split_stride + out_off
+        if full_n:
+            gl.store(partial_ptr + slice_off, acc, mask=m_mask[:, None], cache_modifier=".cg")
         else:
-            a_sc = gl.load(a_scale_ptr + m_start + ep_m, mask=m_mask, other=0.0)
-        r_sc = gl.load(r_scale_ptr + ep_n, mask=n_mask, other=0.0)
-        out_f32 = (acc.to(gl.float32) * a_sc[:, None]) * r_sc[None, :]
-        if has_bias:
-            bias = gl.load(bias_ptr + ep_n, mask=n_mask, other=0.0).to(gl.float32)
-            out_f32 = out_f32 + bias[None, :]
-        ep_val = out_f32.to(out_ptr.dtype.element_ty)
-
-    # Row-only mask on full-N tiles keeps WMMA stores vectorized as global_store_b128.
-    if full_n:
-        gl.store(out_ptr + out_off, ep_val, mask=m_mask[:, None])
+            gl.store(
+                partial_ptr + slice_off,
+                acc,
+                mask=m_mask[:, None] & n_mask[None, :],
+                cache_modifier=".cg",
+            )
+        if arrive_last_cta(done_cnt_ptr + tile_id, split_k, "hip", reset_on_last=True):
+            total = gl.zeros([block_m, block_n], gl.int32, layout=wmma_layout)
+            if full_n:
+                # Clamping ep_m keeps partial loads unmasked so LLVM emits global_load_b128.
+                ep_m_safe = gl.minimum(ep_m, tile_len - 1)
+                load_off = (m_start + ep_m_safe).to(gl.int64)[:, None] * out_features.to(
+                    gl.int64
+                ) + ep_n.to(gl.int64)[None, :]
+                for s in range(split_k):
+                    s_off = s.to(gl.int64) * split_stride + load_off
+                    total += gl.load(partial_ptr + s_off, cache_modifier=".cg")
+            else:
+                for s in range(split_k):
+                    s_off = s.to(gl.int64) * split_stride + out_off
+                    total += gl.load(
+                        partial_ptr + s_off,
+                        mask=m_mask[:, None] & n_mask[None, :],
+                        other=0,
+                        cache_modifier=".cg",
+                    )
+            _finalize_and_store(
+                total,
+                a_scale_ptr,
+                r_scale_ptr,
+                bias_ptr,
+                out_ptr,
+                compact_to_pair_ptr,
+                m_start,
+                ep_m,
+                ep_n,
+                out_off,
+                m_mask,
+                n_mask,
+                full_n,
+                top_k,
+                has_bias=has_bias,
+                gather_free=gather_free,
+            )
     else:
-        gl.store(out_ptr + out_off, ep_val, mask=m_mask[:, None] & n_mask[None, :])
+        _finalize_and_store(
+            acc,
+            a_scale_ptr,
+            r_scale_ptr,
+            bias_ptr,
+            out_ptr,
+            compact_to_pair_ptr,
+            m_start,
+            ep_m,
+            ep_n,
+            out_off,
+            m_mask,
+            n_mask,
+            full_n,
+            top_k,
+            has_bias=has_bias,
+            gather_free=gather_free,
+        )
 
 
 @gluon.jit
@@ -465,10 +559,16 @@ def gemm_w8a8_tile_matmul(
     block_size: gl.constexpr,
     has_bias: gl.constexpr,
     accumulator_seed: gl.constexpr,
-    write_raw_int32: gl.constexpr = False,
+    is_splitk: gl.constexpr = False,
     gather_free: gl.constexpr = False,
     num_stages: gl.constexpr = 1,
     evict_b: gl.constexpr = False,
+    partial_ptr=None,
+    done_cnt_ptr=None,
+    pid_k=0,
+    split_k=1,
+    tile_id=0,
+    split_stride=0,
 ):
     """Decode variable-row Trellis v4 blocks into LDS and accumulate INT8 WMMAs."""
     if tile_len <= 0:
@@ -593,12 +693,18 @@ def gemm_w8a8_tile_matmul(
         tile_len,
         out_features,
         top_k,
+        partial_ptr,
+        done_cnt_ptr,
+        pid_k,
+        split_k,
+        tile_id,
+        split_stride,
         block_m=block_m,
         block_n=block_n,
         wmma_layout=wmma_layout,
         has_bias=has_bias,
         accumulator_seed=accumulator_seed,
-        write_raw_int32=write_raw_int32,
+        is_splitk=is_splitk,
         gather_free=gather_free,
     )
 

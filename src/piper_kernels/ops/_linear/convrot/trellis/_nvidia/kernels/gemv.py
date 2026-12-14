@@ -10,6 +10,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.primitives import arrive_last_cta, gdc_wait
 from piper_kernels.weights.trellis._nvidia.gemv_w8a8 import dp4a_w8a8_gemv_accumulate
 from piper_kernels.weights.trellis._nvidia.isa import (
     gluon_cta_rows_win64,
@@ -18,14 +19,27 @@ from piper_kernels.weights.trellis._nvidia.isa import (
 
 
 @gluon.jit
+def _reduce_w8a8_row(
+    acc_2d,
+    rows_per_warp: gl.constexpr,
+    warps_k: gl.constexpr,
+    red_layout: gl.constexpr,
+):
+    acc_1d = gl.sum(acc_2d, axis=1)
+    if warps_k > 1:
+        acc_red = gl.convert_layout(gl.reshape(acc_1d, (warps_k, rows_per_warp)), red_layout)
+        return gl.sum(acc_red, axis=0)
+    else:
+        return acc_1d
+
+
+@gluon.jit
 def _store_w8a8_row(
     acc_2d,
     m_idx: gl.constexpr,
-    m,
     n,
     out_rn,
     out_n_mask,
-    pid_k,
     x_scale_ptr,
     r_sc,
     bias_val,
@@ -33,24 +47,14 @@ def _store_w8a8_row(
     rows_per_warp: gl.constexpr,
     warps_k: gl.constexpr,
     red_layout: gl.constexpr,
-    is_splitk: gl.constexpr,
     has_bias: gl.constexpr,
 ):
-    acc_1d = gl.sum(acc_2d, axis=1)
-    if warps_k > 1:
-        acc_red = gl.convert_layout(gl.reshape(acc_1d, (warps_k, rows_per_warp)), red_layout)
-        acc_out = gl.sum(acc_red, axis=0)
-    else:
-        acc_out = acc_1d
-    if is_splitk:
-        partial_base = (pid_k.to(gl.int64) * m + m_idx) * n + out_rn.to(gl.int64)
-        gl.store(out_ptr + partial_base, acc_out, mask=out_n_mask)
-    else:
-        a_sc = gl.load(x_scale_ptr + m_idx)
-        row_scaled = acc_out.to(gl.float32) * a_sc
-        out = gl.fma(row_scaled, r_sc, bias_val) if has_bias else (row_scaled * r_sc)
-        out_row = gl.full((), m_idx, gl.int64) * n + out_rn.to(gl.int64)
-        gl.store(out_ptr + out_row, out.to(out_ptr.dtype.element_ty), mask=out_n_mask)
+    acc_out = _reduce_w8a8_row(acc_2d, rows_per_warp, warps_k, red_layout)
+    a_sc = gl.load(x_scale_ptr + m_idx)
+    row_scaled = acc_out.to(gl.float32) * a_sc
+    out = gl.fma(row_scaled, r_sc, bias_val) if has_bias else (row_scaled * r_sc)
+    out_row = gl.full((), m_idx, gl.int64) * n + out_rn.to(gl.int64)
+    gl.store(out_ptr + out_row, out.to(out_ptr.dtype.element_ty), mask=out_n_mask)
 
 
 @gluon.jit
@@ -63,12 +67,15 @@ def _run_w8a8_gemv_tile(
     row_offsets_ptr,
     bias_ptr,
     out_ptr,
+    partial_ptr,
+    done_cnt_ptr,
     local_pid_n,
     m,
     n,
     blocks_per_row,
     bitstreams_bytes,
     pid_k,
+    split_k,
     b_start,
     b_end,
     has_bias_active,
@@ -156,24 +163,61 @@ def _run_w8a8_gemv_tile(
             cta_win64=cta_win64,
             pdl_wait=pdl_wait,
         )  # fmt: skip
+    else:
+        gdc_wait(pdl_wait)
 
     out_rn = local_pid_n * block_n + gl.arange(0, block_n, layout=out_layout) if warps_k > 1 else rn
     out_n_mask = out_rn < n
-    r_sc = (
-        gl.full([block_n], 1.0, gl.float32, layout=out_layout)
-        if is_splitk
-        else gl.load(r_scale_ptr + out_rn, mask=out_n_mask, other=0.0).to(gl.float32)
-    )
-    bias_val = (
-        gl.load(bias_ptr + out_rn, mask=out_n_mask & has_bias_active, other=0.0).to(gl.float32)
-        if (has_bias and not is_splitk)
-        else gl.zeros([block_n], gl.float32, layout=out_layout)
-    )
-    for mi in gl.static_range(block_m):
-        _store_w8a8_row(
-            accs[mi], mi, m, n, out_rn, out_n_mask, pid_k, x_scale_ptr, r_sc, bias_val, out_ptr,
-            rows_per_warp, warps_k, red_layout, is_splitk, has_bias,
-        )  # fmt: skip
+    if is_splitk:
+        split_stride = m.to(gl.int64) * n.to(gl.int64)
+        split_base = partial_ptr + pid_k.to(gl.int64) * split_stride
+        for mi in gl.static_range(block_m):
+            acc_out = _reduce_w8a8_row(accs[mi], rows_per_warp, warps_k, red_layout)
+            row_off = gl.full((), mi, gl.int64) * n + out_rn.to(gl.int64)
+            gl.store(split_base + row_off, acc_out, mask=out_n_mask, cache_modifier=".cg")
+        if arrive_last_cta(done_cnt_ptr + local_pid_n, split_k, "cuda", reset_on_last=True):
+            # Accumulate all block_m rows inside one split_k loop so L2 partial loads
+            # overlap across rows without introducing a second layout or extra registers.
+            acc_sums = ()
+            for _ in gl.static_range(block_m):
+                acc_sums += (gl.zeros([block_n], gl.int32, layout=out_layout),)
+            p_base = partial_ptr
+            for _split in range(split_k):
+                next_sums = ()
+                for mi in gl.static_range(block_m):
+                    row_off = gl.full((), mi, gl.int64) * n + out_rn.to(gl.int64)
+                    next_sums += (
+                        acc_sums[mi]
+                        + gl.load(p_base + row_off, mask=out_n_mask, other=0, cache_modifier=".cg"),
+                    )
+                acc_sums = next_sums
+                p_base += split_stride
+            r_sc = gl.load(r_scale_ptr + out_rn, mask=out_n_mask, other=0.0).to(gl.float32)
+            bias_val = (
+                gl.load(bias_ptr + out_rn, mask=out_n_mask & has_bias_active, other=0.0).to(
+                    gl.float32
+                )
+                if has_bias
+                else gl.zeros([block_n], gl.float32, layout=out_layout)
+            )
+            for mi in gl.static_range(block_m):
+                a_sc = gl.load(x_scale_ptr + mi)
+                row_scaled = acc_sums[mi].to(gl.float32) * a_sc
+                out = gl.fma(row_scaled, r_sc, bias_val) if has_bias else (row_scaled * r_sc)
+                row_off = gl.full((), mi, gl.int64) * n + out_rn.to(gl.int64)
+                gl.store(out_ptr + row_off, out.to(out_ptr.dtype.element_ty), mask=out_n_mask)
+    else:
+        r_sc = gl.load(r_scale_ptr + out_rn, mask=out_n_mask, other=0.0).to(gl.float32)
+        bias_val = (
+            gl.load(bias_ptr + out_rn, mask=out_n_mask & has_bias_active, other=0.0).to(gl.float32)
+            if has_bias
+            else gl.zeros([block_n], gl.float32, layout=out_layout)
+        )
+        for mi in gl.static_range(block_m):
+            _store_w8a8_row(
+                accs[mi], mi, n, out_rn, out_n_mask, x_scale_ptr, r_sc, bias_val, out_ptr,
+                rows_per_warp, warps_k, red_layout, has_bias,
+            )  # fmt: skip
 
 
 @gluon.jit(
@@ -194,6 +238,8 @@ def trellis_dp4a_w8a8_gemv_nvidia_kernel(
     row_offsets_ptr,
     bias_ptr,
     out_ptr,
+    partial_ptr,
+    done_cnt_ptr,
     m,
     n,
     blocks_per_row,
@@ -226,12 +272,15 @@ def trellis_dp4a_w8a8_gemv_nvidia_kernel(
         row_offsets_ptr,
         bias_ptr,
         out_ptr,
+        partial_ptr,
+        done_cnt_ptr,
         pid_n,
         m,
         n,
         blocks_per_row,
         bitstreams_bytes,
         pid_k,
+        split_k,
         b_start,
         b_end,
         True,
@@ -467,12 +516,15 @@ def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
         row_offsets_ptr,
         bias_ptr,
         out_ptr,
+        None,
+        None,
         local_pid_n,
         m,
         n,
         blocks_per_row,
         bitstreams_bytes,
         0,
+        1,
         gl.full((), 0, gl.int32),
         blocks_per_row,
         has_bias_p,

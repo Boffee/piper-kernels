@@ -1095,7 +1095,7 @@ def _compile_int8_matmul(
     )
 
 
-def _splitk_attrs(out_features: int, in_features: int, *, paired: bool) -> tuple[dict, dict]:
+def _splitk_attrs(out_features: int, in_features: int, *, paired: bool) -> dict:
     matmul_divisible = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     if out_features % 16 == 0:
         matmul_divisible.append(12)
@@ -1103,15 +1103,7 @@ def _splitk_attrs(out_features: int, in_features: int, *, paired: bool) -> tuple
         matmul_divisible.append(13)
     if (out_features * (2 if paired else 1)) % 16 == 0:
         matmul_divisible.append(15)
-    reduce_divisible = [0, 1, 2, 3, 4, 5, 6]
-    if out_features % 16 == 0:
-        reduce_divisible.append(8)
-    if (out_features * (2 if paired else 1)) % 16 == 0:
-        reduce_divisible.append(10)
-    return (
-        {(index,): [["tt.divisibility", 16]] for index in matmul_divisible},
-        {(index,): [["tt.divisibility", 16]] for index in reduce_divisible},
-    )
+    return {(index,): [["tt.divisibility", 16]] for index in matmul_divisible}
 
 
 def _compile_nvidia_splitk_kernels(
@@ -1151,7 +1143,7 @@ def _compile_nvidia_splitk_kernels(
     second_bias_ptr = (
         second_bias_ty if second_has_bias and second_bias_ty is not None else output_ty
     )
-    matmul_attrs, reduce_attrs = _splitk_attrs(out_features, in_features, paired=paired)
+    matmul_attrs = _splitk_attrs(out_features, in_features, paired=paired)
     matmul_compiled = compile_and_assert_zero_spills(
         ASTSource(
             kernels.int8_gemm_splitk_kernel,
@@ -1192,35 +1184,7 @@ def _compile_nvidia_splitk_kernels(
         target,
         {"num_warps": plan.gemm_num_warps, "num_stages": plan.gemm_num_stages},
     )
-    reduce_compiled = compile_and_assert_zero_spills(
-        ASTSource(
-            kernels.int8_splitk_reduce_kernel,
-            {
-                "partial_ptr": "*i32",
-                "input_scale_ptr": "*fp32",
-                "weight_scale_ptr": "*fp32",
-                "bias_ptr": output_ty if bias_ty is None else bias_ty,
-                "second_scale_ptr": "*fp32",
-                "second_bias_ptr": second_bias_ptr,
-                "output_ptr": output_ty,
-                "m": "i32",
-                "n": "i32",
-                "split_k": "i32",
-                "output_row_stride": "i32",
-            },
-            attrs=reduce_attrs,
-            constexprs={
-                "block_n": kernels.INT8_SPLITK_REDUCE_BLOCK_N,
-                "has_bias": has_bias,
-                "paired": paired,
-                "second_has_bias": second_has_bias,
-                "explicit_bias_fma": plan.gemm_explicit_bias_fma,
-            },
-        ),
-        target,
-        {"num_warps": 4},
-    )
-    return {"splitk_matmul": matmul_compiled, "splitk_reduce": reduce_compiled}
+    return {"splitk_matmul": matmul_compiled}
 
 
 _SPLITK_CASES = (
@@ -1259,7 +1223,7 @@ def test_nvidia_splitk_kernels_compile_within_resources(
         second_bias_ty=second_bias_ty if paired else None,
         num_sms=128,
     )
-    assert set(compiled) == {"splitk_matmul", "splitk_reduce"}
+    assert set(compiled) == {"splitk_matmul"}
     matmul_kernel = compiled["splitk_matmul"]
     matmul_ptx = matmul_kernel.asm["ptx"]
     assert "mma.sync" in matmul_ptx
@@ -1276,7 +1240,7 @@ def test_sm120_square_decode_compiles_splitk() -> None:
         in_features=5120,
         num_sms=170,
     )
-    assert set(compiled) == {"splitk_matmul", "splitk_reduce"}
+    assert set(compiled) == {"splitk_matmul"}
     matmul_ptx = compiled["splitk_matmul"].asm["ptx"]
     assert "mma.sync" in matmul_ptx
     assert "cp.async" in matmul_ptx

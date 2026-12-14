@@ -17,7 +17,6 @@ from piper_kernels.weights.trellis._decode.dispatch import decode_stream_flags
 from piper_kernels.weights.trellis._decode.kernels import trellis_decode_int8_kernel
 from piper_kernels.weights.trellis._layout import validate_block_size
 
-from ._splitk_reduce import compile_w8a8_splitk_reduce
 from .contracts import MAX_MULTI_GEMV_PROJS, LinearPlanInputs
 from .dispatch import select_backend
 
@@ -105,14 +104,6 @@ def compile_trellis_kernels(
         )
         for cand in backend.plan_compile_candidates(inp):
             compiled[cand.name] = cand.compile(target, input_dtype, bias_dtype, compile_fn)
-            if cand.reduce_key is not None:
-                compiled[cand.reduce_key] = compile_w8a8_splitk_reduce(
-                    target,
-                    input_dtype=input_dtype,
-                    bias_dtype=bias_dtype,
-                    explicit_bias_fma=cand.explicit_bias_fma,
-                    compile_fn=compile_fn,
-                )
 
     if not compiled and num_projs == 1:
         compiled["decode"] = _compile_decode_kernel(

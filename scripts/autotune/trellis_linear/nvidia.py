@@ -144,10 +144,7 @@ def _prepare_nv_gemm(
                     split_k=sk,
                     maxnreg=maxnreg,
                 )
-                probe_biases: tuple[torch.Tensor | None, ...] = (
-                    (None, spill_bias) if sk == 1 else (None,)
-                )
-                for b in probe_biases:
+                for b in (None, spill_bias):
                     probes.append(
                         lambda f=fix, bias_arg=b, s=spec: nv_launch.launch_gemm(
                             f.input_qdata,
@@ -381,14 +378,17 @@ def _prepare_nv_gemv(
             maxnreg=cfg.maxnreg,
             use_pdl=prod.use_pdl,
         )
-        # Probe unbiased (with cfg.maxnreg), biased (maxnreg=None per _gemv_effective_spec),
-        # and split_k=2 when max_split_k > 1 so every compiled GEMV specialization is zero-spill.
+        # Probe unbiased (with cfg.maxnreg), biased unsplit (maxnreg=None per _gemv_effective_spec),
+        # and split_k=2 (unbiased + biased, both preserving cfg.maxnreg) when max_split_k > 1 so
+        # every compiled GEMV specialization is zero-spill.
         probe_cases: list[tuple[torch.Tensor | None, nv_launch.NvidiaGemvLaunch]] = [
             (None, base_spec),
             (bias, replace(base_spec, maxnreg=None)),
         ]
         if cfg.max_split_k > 1:
-            probe_cases.append((None, replace(base_spec, split_k=2)))
+            splitk_spec = replace(base_spec, split_k=2)
+            probe_cases.append((None, splitk_spec))
+            probe_cases.append((bias, splitk_spec))
         probes: list[Callable[[], object]] = [
             lambda f=fix, b=probe_bias, s=spec: nv_launch.launch_gemv(
                 f.input_qdata,

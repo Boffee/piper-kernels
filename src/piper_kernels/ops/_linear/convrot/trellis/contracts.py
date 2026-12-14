@@ -159,8 +159,6 @@ class CompileCandidate:
     name: str
     compile: OfflineCompileFn
     config: object
-    reduce_key: str | None = None
-    explicit_bias_fma: bool = False
 
 
 class TrellisLinearBackend(Protocol):

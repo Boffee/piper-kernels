@@ -770,34 +770,7 @@ def _compile_amd_splitk_kernels(
             **amd.gemm_compiler_options(),
         },
     )
-    reduce_compiled = triton.compile(
-        ASTSource(
-            kernels.int8_splitk_reduce_kernel,
-            {
-                "partial_ptr": "*i32",
-                "input_scale_ptr": "*fp32",
-                "weight_scale_ptr": "*fp32",
-                "bias_ptr": output_ty if bias_ty is None else bias_ty,
-                "second_scale_ptr": "*fp32",
-                "second_bias_ptr": second_bias_ty if second_has_bias else output_ty,
-                "output_ptr": output_ty,
-                "m": "i32",
-                "n": "i32",
-                "split_k": "i32",
-                "output_row_stride": "i32",
-            },
-            constexprs={
-                "block_n": kernels.INT8_SPLITK_REDUCE_BLOCK_N,
-                "has_bias": bias_ty is not None,
-                "paired": paired,
-                "second_has_bias": second_has_bias,
-                "explicit_bias_fma": False,
-            },
-        ),
-        target=gpu_target,
-        options={"num_warps": 4},
-    )
-    return {"splitk_matmul": matmul_compiled, "splitk_reduce": reduce_compiled}
+    return {"splitk_matmul": matmul_compiled}
 
 
 @pytest.mark.parametrize(
@@ -833,17 +806,14 @@ def test_amd_splitk_kernels_compile_to_matrix_instructions(
         second_bias_ty=second_bias_ty if paired else None,
         num_sms=64,
     )
-    assert set(compiled) == {"splitk_matmul", "splitk_reduce"}
+    assert set(compiled) == {"splitk_matmul"}
     amdgcn = compiled["splitk_matmul"].asm["amdgcn"]
     assert "v_wmma_i32" in amdgcn
     assert_lds_only_fences(amdgcn, context=f"{architecture} splitk_matmul")
-    # gfx1201 splitk_matmul inherits pre-existing 647-909 VGPR spills from the
-    # shared (16, 64, 256) WMMA schedule, which is tracked outside Phase 1 cleanup.
-    checked = (
-        ("splitk_reduce",) if architecture == "gfx1201" else ("splitk_matmul", "splitk_reduce")
-    )
-    for name in checked:
-        assert_amdgcn_clean(compiled[name], context=f"{architecture} {name}")
+    if architecture != "gfx1201":
+        # gfx1201 splitk_matmul inherits pre-existing 647-909 VGPR spills from the
+        # shared (16, 64, 256) WMMA schedule, which is tracked outside Phase 1 cleanup.
+        assert_amdgcn_clean(compiled["splitk_matmul"], context=f"{architecture} splitk_matmul")
 
 
 def test_gfx1201_seeded_splitk_kernel_compiles() -> None:
@@ -855,9 +825,8 @@ def test_gfx1201_seeded_splitk_kernel_compiles() -> None:
         in_features=16384,
         num_sms=64,
     )
-    assert set(compiled) == {"splitk_matmul", "splitk_reduce"}
+    assert set(compiled) == {"splitk_matmul"}
     assert "v_wmma_i32" in compiled["splitk_matmul"].asm["amdgcn"]
-    assert_amdgcn_clean(compiled["splitk_reduce"], context="gfx1201 splitk_reduce")
 
 
 @pytest.mark.parametrize(

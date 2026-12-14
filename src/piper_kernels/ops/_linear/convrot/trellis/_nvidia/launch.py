@@ -18,10 +18,9 @@ from piper_kernels._triton.compiler import (
     TritonCompileFn,
     default_triton_compile,
 )
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
 from piper_kernels.weights.trellis._nvidia import gemm_w8a8_launch_opts
 
-from .._splitk_reduce import launch_w8a8_splitk_reduce
 from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvOperands
 from .kernels import (
     trellis_dp4a_w8a8_gemv_nvidia_kernel,
@@ -118,7 +117,8 @@ def _single_w8a8_signature(
         "r_scale_ptr": "*fp32",
         "row_offsets_ptr": "*i32",
         "bias_ptr": bias_ty,
-        "out_ptr": "*i32" if is_splitk else out_ty,
+        "out_ptr": out_ty,
+        **({"partial_ptr": "*i32", "done_cnt_ptr": "*i32"} if is_splitk else {}),
         "m": "i32",
         "n": "i32",
         "blocks_per_row": "i32",
@@ -137,7 +137,7 @@ def _gemv_constexprs(
         "block_size": block_size,
         "rows_per_warp": spec.rows_per_warp,
         "num_warps_cfg": spec.num_warps,
-        "has_bias": (not is_splitk) and has_bias,
+        "has_bias": has_bias,
         "is_splitk": is_splitk,
         "warps_k": spec.warps_k,
         "pdl_wait": spec.use_pdl,
@@ -171,7 +171,7 @@ def _gemm_constexprs(
         "warps_m": spec.warps_m,
         "warps_n": spec.warps_n,
         "block_size": block_size,
-        "has_bias": (not is_splitk) and has_bias,
+        "has_bias": has_bias,
         "is_splitk": is_splitk,
     }
 
@@ -198,13 +198,15 @@ def launch_gemv(
         spec, block_size=in_features // blocks_per_row, has_bias=bias is not None
     )
     launch_opts = gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=spec.use_pdl)
+    dev = input_qdata.device
 
-    with device_context(input_qdata.device):
-        partial = (
-            torch.empty((spec.split_k, m, n), device=input_qdata.device, dtype=torch.int32)
-            if is_splitk
-            else None
-        )
+    with device_context(dev):
+        if is_splitk:
+            partial = torch.empty((spec.split_k, m, n), device=dev, dtype=torch.int32)
+            done_cnt = acquire_last_cta_counters(dev, n_tiles)
+        else:
+            partial = None
+            done_cnt = None
         trellis_dp4a_w8a8_gemv_nvidia_kernel[grid](
             input_qdata.view(-1).view(torch.uint32),
             input_scale.view(-1),
@@ -213,7 +215,9 @@ def launch_gemv(
             row_scale.reshape(-1),
             row_offsets.contiguous(),
             bias if bias is not None else output,
-            partial if partial is not None else output,
+            output,
+            partial,
+            done_cnt,
             m,
             n,
             blocks_per_row,
@@ -222,18 +226,6 @@ def launch_gemv(
             **constexprs,
             **launch_opts,
         )
-        if partial is not None:
-            launch_w8a8_splitk_reduce(
-                partial,
-                input_scale,
-                row_scale,
-                bias,
-                output,
-                m=m,
-                n=n,
-                split_k=spec.split_k,
-                explicit_bias_fma=True,
-            )
 
 
 def compile_gemv(
@@ -246,12 +238,16 @@ def compile_gemv(
     block_size: int,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ ``dp4a`` W8A8 GEMV kernel offline."""
+    is_splitk = spec.split_k > 1
+    constexprs = _gemv_constexprs(spec, block_size=block_size, has_bias=bias_dtype is not None)
+    if not is_splitk:
+        constexprs = {"partial_ptr": None, "done_cnt_ptr": None, **constexprs}
     return _compile_gluon(
         trellis_dp4a_w8a8_gemv_nvidia_kernel,
         _single_w8a8_signature(
-            "x_u32_ptr", "*u32", "x_scale_ptr", input_dtype, bias_dtype, is_splitk=spec.split_k > 1
+            "x_u32_ptr", "*u32", "x_scale_ptr", input_dtype, bias_dtype, is_splitk=is_splitk
         ),
-        _gemv_constexprs(spec, block_size=block_size, has_bias=bias_dtype is not None),
+        constexprs,
         target=target,
         num_warps=spec.num_warps,
         maxnreg=spec.maxnreg,
@@ -363,13 +359,15 @@ def launch_gemm(
     constexprs = _gemm_constexprs(
         spec, block_size=in_features // blocks_per_row, has_bias=bias is not None
     )
+    dev = input_qdata.device
 
-    with device_context(input_qdata.device):
-        partial = (
-            torch.empty((spec.split_k, m, n), device=input_qdata.device, dtype=torch.int32)
-            if is_splitk
-            else None
-        )
+    with device_context(dev):
+        if is_splitk:
+            partial = torch.empty((spec.split_k, m, n), device=dev, dtype=torch.int32)
+            done_cnt = acquire_last_cta_counters(dev, tiles)
+        else:
+            partial = None
+            done_cnt = None
         trellis_w8a8_gemm_nvidia_kernel[grid](
             input_qdata,
             input_scale,
@@ -378,7 +376,9 @@ def launch_gemm(
             scale,
             row_offsets,
             bias if bias is not None else output,
-            partial if partial is not None else output,
+            output,
+            partial,
+            done_cnt,
             m,
             n,
             blocks_per_row,
@@ -387,18 +387,6 @@ def launch_gemm(
             **constexprs,
             **gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg),
         )
-        if partial is not None:
-            launch_w8a8_splitk_reduce(
-                partial,
-                input_scale,
-                scale,
-                bias,
-                output,
-                m=m,
-                n=n,
-                split_k=spec.split_k,
-                explicit_bias_fma=True,
-            )
 
 
 def compile_gemm(
@@ -411,12 +399,16 @@ def compile_gemm(
     block_size: int,
 ) -> triton.compiler.CompiledKernel:
     """Compile the SM80+ SMEM W8A8 ``mma_v2`` GEMM kernel offline."""
+    is_splitk = spec.split_k > 1
+    constexprs = _gemm_constexprs(spec, block_size=block_size, has_bias=bias_dtype is not None)
+    if not is_splitk:
+        constexprs = {"partial_ptr": None, "done_cnt_ptr": None, **constexprs}
     return _compile_gluon(
         trellis_w8a8_gemm_nvidia_kernel,
         _single_w8a8_signature(
-            "a_ptr", "*i8", "a_scale_ptr", input_dtype, bias_dtype, is_splitk=spec.split_k > 1
+            "a_ptr", "*i8", "a_scale_ptr", input_dtype, bias_dtype, is_splitk=is_splitk
         ),
-        _gemm_constexprs(spec, block_size=block_size, has_bias=bias_dtype is not None),
+        constexprs,
         target=target,
         num_warps=spec.num_warps,
         maxnreg=spec.maxnreg,

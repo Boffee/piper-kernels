@@ -11,8 +11,6 @@ import triton.language as tl
 from piper_kernels._residual.kernels import add_residual
 from piper_kernels._triton.primitives import arrive_last_cta, splitk_tile_bounds
 
-INT8_SPLITK_REDUCE_BLOCK_N = 256
-
 
 @triton.jit
 def _accumulate_int8_tile(
@@ -702,67 +700,3 @@ def int8_gemm_splitk_kernel(
             paired,
             False,
         )
-
-
-@triton.jit(do_not_specialize=["m", "split_k"])
-def int8_splitk_reduce_kernel(
-    partial_ptr,
-    input_scale_ptr,
-    weight_scale_ptr,
-    bias_ptr,
-    second_scale_ptr,
-    second_bias_ptr,
-    output_ptr,
-    m,
-    n,
-    split_k,
-    output_row_stride,
-    block_n: tl.constexpr,
-    has_bias: tl.constexpr,
-    paired: tl.constexpr,
-    second_has_bias: tl.constexpr,
-    explicit_bias_fma: tl.constexpr,
-):
-    """Deterministically reduce INT32 Split-K partials and apply scale/bias epilogue."""
-    pid_n = tl.program_id(0)
-    row = tl.program_id(1).to(tl.int64)
-    n_tiles = tl.cdiv(n, block_n)
-    second = pid_n >= n_tiles
-    if paired:
-        pid_n %= n_tiles
-        weight_scale_ptr = tl.where(second, second_scale_ptr, weight_scale_ptr)
-
-    offs_n = pid_n * block_n + tl.arange(0, block_n)
-    offs_n_i64 = offs_n.to(tl.int64)
-    n_valid = offs_n < n
-    out_cols = tl.full((), n, tl.int64) * (2 if paired else 1)
-    col_offs_i64 = offs_n_i64 + (second.to(tl.int64) * n if paired else 0)
-
-    acc = tl.zeros((block_n,), tl.int32)
-    split_stride = tl.full((), m, tl.int64) * out_cols
-    partial_tile_ptr = partial_ptr + row * out_cols + col_offs_i64
-    for _ in range(split_k):
-        acc += tl.load(partial_tile_ptr, mask=n_valid, other=0)
-        partial_tile_ptr += split_stride
-
-    input_scale = tl.load(input_scale_ptr + row)
-    weight_scale = tl.load(weight_scale_ptr + offs_n_i64, mask=n_valid, other=0.0)
-    row_scaled = acc.to(tl.float32) * input_scale
-    result = _scale_and_add_bias(
-        row_scaled,
-        weight_scale,
-        bias_ptr,
-        second_bias_ptr,
-        offs_n,
-        second,
-        n,
-        block_n,
-        has_bias,
-        paired,
-        second_has_bias,
-        False,
-        explicit_bias_fma,
-        False,
-    )
-
-    tl.store(output_ptr + row * output_row_stride + col_offs_i64, result, mask=n_valid)

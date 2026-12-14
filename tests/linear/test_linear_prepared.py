@@ -3066,11 +3066,10 @@ def test_linear_projections_grouped_sub_group_size_trellis_two_launches_gpu() ->
             torch.cuda.synchronize()
 
         cuda_kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
-        assert cuda_kernels[:2] == [
+        assert cuda_kernels == [
             "convrot_int8_rms_norm_rotate_quantize_rows_kernel",
             "trellis_dp4a_w8a8_gemv_nvidia_kernel",
         ]
-        assert cuda_kernels[2:] in ([], ["int8_splitk_reduce_kernel"])
         torch.testing.assert_close(fused_out, ref_out, rtol=5e-2, atol=5e-2)
 
 
