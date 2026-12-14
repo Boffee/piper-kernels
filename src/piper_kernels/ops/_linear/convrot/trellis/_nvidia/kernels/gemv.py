@@ -176,6 +176,22 @@ def _run_w8a8_gemv_tile(
             row_off = gl.full((), mi, gl.int64) * n + out_rn.to(gl.int64)
             gl.store(split_base + row_off, acc_out, mask=out_n_mask, cache_modifier=".cg")
         if arrive_last_cta(done_cnt_ptr + local_pid_n, split_k, "cuda", reset_on_last=True):
+            # Accumulate all block_m rows inside one split_k loop so L2 partial loads
+            # overlap across rows without introducing a second layout or extra registers.
+            acc_sums = ()
+            for _ in gl.static_range(block_m):
+                acc_sums += (gl.zeros([block_n], gl.int32, layout=out_layout),)
+            p_base = partial_ptr
+            for _split in range(split_k):
+                next_sums = ()
+                for mi in gl.static_range(block_m):
+                    row_off = gl.full((), mi, gl.int64) * n + out_rn.to(gl.int64)
+                    next_sums += (
+                        acc_sums[mi]
+                        + gl.load(p_base + row_off, mask=out_n_mask, other=0, cache_modifier=".cg"),
+                    )
+                acc_sums = next_sums
+                p_base += split_stride
             r_sc = gl.load(r_scale_ptr + out_rn, mask=out_n_mask, other=0.0).to(gl.float32)
             bias_val = (
                 gl.load(bias_ptr + out_rn, mask=out_n_mask & has_bias_active, other=0.0).to(
@@ -185,17 +201,10 @@ def _run_w8a8_gemv_tile(
                 else gl.zeros([block_n], gl.float32, layout=out_layout)
             )
             for mi in gl.static_range(block_m):
-                row_off = gl.full((), mi, gl.int64) * n + out_rn.to(gl.int64)
-                p_base = partial_ptr
-                acc_sum = gl.zeros([block_n], gl.int32, layout=out_layout)
-                for _split in range(split_k):
-                    acc_sum += gl.load(
-                        p_base + row_off, mask=out_n_mask, other=0, cache_modifier=".cg"
-                    )
-                    p_base += split_stride
                 a_sc = gl.load(x_scale_ptr + mi)
-                row_scaled = acc_sum.to(gl.float32) * a_sc
+                row_scaled = acc_sums[mi].to(gl.float32) * a_sc
                 out = gl.fma(row_scaled, r_sc, bias_val) if has_bias else (row_scaled * r_sc)
+                row_off = gl.full((), mi, gl.int64) * n + out_rn.to(gl.int64)
                 gl.store(out_ptr + row_off, out.to(out_ptr.dtype.element_ty), mask=out_n_mask)
     else:
         r_sc = gl.load(r_scale_ptr + out_rn, mask=out_n_mask, other=0.0).to(gl.float32)

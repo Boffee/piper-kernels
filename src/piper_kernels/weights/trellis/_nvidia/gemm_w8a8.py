@@ -515,28 +515,57 @@ def gemm_w8a8_tile_matmul(
             cache_modifier=".cg",
         )
         if arrive_last_cta(done_cnt_ptr + tile_id, split_k, "cuda", reset_on_last=True):
-            total = gl.zeros([block_m, block_n], gl.int32, layout=mma_layout)
-            p_base = partial_ptr
-            for _ in range(split_k):
-                total += gl.load(p_base + out_off, mask=out_mask, other=0, cache_modifier=".cg")
-                p_base += split_stride
-            _finalize_and_store(
-                total,
-                a_scale_ptr,
-                r_scale_ptr,
-                bias_ptr,
-                out_ptr,
-                compact_to_pair_ptr,
-                rm_out,
-                rn_out,
-                out_off,
-                m_mask,
-                n_mask,
-                out_mask,
-                top_k,
-                has_bias=has_bias,
-                gather_free=gather_free,
+            # Reduce and finalize in a row-coalesced layout (32-lane contiguous N reads)
+            # rather than strided mma_layout now that acc is dead. Chunk tall tiles
+            # (block_m > 64) so live reduction state stays within maxnreg=128 with 0 spills.
+            red_chunk_m: gl.constexpr = 64 if block_m > 64 else block_m
+            red_threads_n: gl.constexpr = 32 if block_n >= 32 else block_n
+            red_threads_m: gl.constexpr = 32 // red_threads_n
+            red_warps_m: gl.constexpr = (
+                num_warps_cfg
+                if red_chunk_m >= num_warps_cfg * red_threads_m
+                else (red_chunk_m // red_threads_m)
             )
+            red_warps_n: gl.constexpr = num_warps_cfg // red_warps_m
+            red_layout: gl.constexpr = gl.BlockedLayout(
+                [1, 1],
+                [red_threads_m, red_threads_n],
+                [red_warps_m, red_warps_n],
+                [1, 0],
+            )
+            rn_red = pid_n * block_n + gl.arange(0, block_n, layout=gl.SliceLayout(0, red_layout))
+            n_mask_red = rn_red < n
+            offs_m_chunk = gl.arange(0, red_chunk_m, layout=gl.SliceLayout(1, red_layout))
+            for m_sub in gl.static_range(0, block_m, red_chunk_m):
+                offs_m_red = m_sub + offs_m_chunk
+                m_mask_red = offs_m_red < tile_len
+                rm_red = m_start + offs_m_red
+                red_off = (
+                    rm_red.to(gl.int64)[:, None] * n.to(gl.int64) + rn_red.to(gl.int64)[None, :]
+                )
+                red_mask = m_mask_red[:, None] & n_mask_red[None, :]
+                total = gl.zeros([red_chunk_m, block_n], gl.int32, layout=red_layout)
+                p_base = partial_ptr
+                for _ in range(split_k):
+                    total += gl.load(p_base + red_off, mask=red_mask, other=0, cache_modifier=".cg")
+                    p_base += split_stride
+                _finalize_and_store(
+                    total,
+                    a_scale_ptr,
+                    r_scale_ptr,
+                    bias_ptr,
+                    out_ptr,
+                    compact_to_pair_ptr,
+                    rm_red,
+                    rn_red,
+                    red_off,
+                    m_mask_red,
+                    n_mask_red,
+                    red_mask,
+                    top_k,
+                    has_bias=has_bias,
+                    gather_free=gather_free,
+                )
     else:
         _finalize_and_store(
             acc,

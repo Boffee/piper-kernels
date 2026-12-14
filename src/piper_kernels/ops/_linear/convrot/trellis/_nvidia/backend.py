@@ -275,7 +275,9 @@ def _with_maxnreg(spec: NvidiaGemvLaunch, maxnreg: int | None) -> NvidiaGemvLaun
 
 
 def _gemv_effective_spec(spec: NvidiaGemvLaunch, *, has_bias: bool) -> NvidiaGemvLaunch:
-    return _with_maxnreg(spec, spec.maxnreg if not has_bias else None)
+    # Split-K loads bias only in the last-CTA reduction path after the K-loop and accumulators
+    # are dead, so preserving spec.maxnreg keeps K-loop scheduling/occupancy intact with 0 spills.
+    return _with_maxnreg(spec, spec.maxnreg if (spec.split_k > 1 or not has_bias) else None)
 
 
 def _multi_gemv_effective_spec(spec: NvidiaGemvLaunch) -> NvidiaGemvLaunch:

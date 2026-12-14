@@ -883,6 +883,10 @@ def test_trellis_gluon_w8a8_excludes_ineligible_configs(
             id="sm89-m128-bs128-splitk-canary",
         ),
         pytest.param(
+            (120, 256, 2048, 16384, 256, torch.bfloat16, torch.bfloat16, True),
+            id="sm120-m256-bs256-splitk-tall-tile",
+        ),
+        pytest.param(
             (121, 64, 5120, 14336, 256, torch.bfloat16, torch.bfloat16, True),
             id="sm121-m64-bs256-splitk-canary",
         ),
@@ -1004,6 +1008,14 @@ def test_trellis_sm12x_gluon_w8a8_compiles_without_spills(
         pytest.param(
             (120, 1, 64, 65536, 256, torch.bfloat16, None, True, 16),
             id="sm120-m1-bs256-warps_k16-splitk",
+        ),
+        pytest.param(
+            (120, 4, 256, 32768, 256, torch.bfloat16, torch.bfloat16, True, 8),
+            id="sm120-m4-bs256-warps_k8-splitk-bias-maxnreg64",
+        ),
+        pytest.param(
+            (120, 8, 5120, 16384, 128, torch.bfloat16, torch.bfloat16, True, 1),
+            id="sm120-m8-bs128-splitk-bias-maxnreg96",
         ),
         pytest.param(
             (120, 2, 1024, 8192, 256, torch.float16, torch.float16, False, 4),

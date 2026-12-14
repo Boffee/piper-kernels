@@ -971,7 +971,20 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
         sm120, 170, 1, out_features=4096, in_features=4096, block_size=128, has_bias=True
     )
     assert biased_cfg is not None
+    assert biased_cfg.split_k == 1
     assert biased_cfg.maxnreg is None
+
+    biased_splitk_cfg = _plan_nvidia_gemv(
+        sm120, 170, 8, out_features=5120, in_features=16384, block_size=128, has_bias=True
+    )
+    nobias_splitk_cfg = _plan_nvidia_gemv(
+        sm120, 170, 8, out_features=5120, in_features=16384, block_size=128, has_bias=False
+    )
+    assert biased_splitk_cfg is not None
+    assert nobias_splitk_cfg is not None
+    assert biased_splitk_cfg.split_k > 1
+    assert biased_splitk_cfg.maxnreg == nobias_splitk_cfg.maxnreg
+    assert biased_splitk_cfg.maxnreg is not None
 
     multi_plan = nvidia_backend.BACKEND.plan_multi(
         LinearPlanInputs(
@@ -2926,6 +2939,13 @@ def test_gpu_trellis_splitk_single_launch_graph_replay(
     if rdna4_available():
         expected_kernel = (
             "trellis_int8_dot4_gemv_amd_kernel" if rows <= 8 else "trellis_w8a8_gemm_amd_kernel"
+        )
+        assert expected_kernel in launched
+    elif sm80_plus_available():
+        expected_kernel = (
+            "trellis_dp4a_w8a8_gemv_nvidia_kernel"
+            if rows <= 8
+            else "trellis_w8a8_gemm_nvidia_kernel"
         )
         assert expected_kernel in launched
     assert "int8_splitk_reduce_kernel" not in launched
