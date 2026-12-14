@@ -192,7 +192,7 @@ def test_gpu_trellis_m1_and_batched_parity(
                 call_moe(x_224, w_224, ids_224, wts_224), x_224, w_224, ids_224, wts_224
             )
     if rows == 4:
-        # Narrow out_features + deep K triggers split_k_up > 1 and moe_splitk_reduce_kernel.
+        # Narrow out_features + deep K triggers fused Split-K up-projection without a reduce launch.
         w_splitk = make_trellis_moe_weights(
             2,
             36864,
@@ -203,7 +203,6 @@ def test_gpu_trellis_m1_and_batched_parity(
             device="cuda",
             seed=966,
         )
-        sm_count = torch.cuda.get_device_properties(0).multi_processor_count
         for splitk_rows in (1, 2):
             x_sk = torch.randn((splitk_rows, 36864), device="cuda", dtype=torch.bfloat16)
             ids_sk = torch.zeros((splitk_rows, 1), device="cuda", dtype=torch.int64)
@@ -223,8 +222,7 @@ def test_gpu_trellis_m1_and_batched_parity(
                 else expected_gemv
             )
             assert any(expected_sk_gemv in name for name in launches_sk)
-            if sm_count >= 32:
-                assert any("moe_splitk_reduce_kernel" in name for name in launches_sk)
+            assert not any("moe_splitk_reduce_kernel" in name for name in launches_sk)
             assert_trellis_decode_matches_oracle(out_sk, x_sk, w_splitk, ids_sk, wts_sk)
 
         # Sparse-batched parity (covers low-avg_m RDNA4 schedule as well as denser batched).

@@ -233,28 +233,7 @@ def _run_w8a8_chunk(  # noqa: PLR0913 - shared W8A8 MoE chunk driver
         bucket_pdl=bucket_pdl,
     )
 
-    if split_k_up > 1:
-        up_partial = torch.empty(
-            (split_k_up, routing.num_pairs, ctx.gate_up_out), device=device, dtype=torch.int32
-        )
-        launch_proj(False, input_q_chunk, input_s_chunk, routing, up_partial, split_k_up)
-        mid = torch.empty(
-            (routing.num_pairs, ctx.gate_up_out), device=device, dtype=out_chunk.dtype
-        )
-        _launch.launch_splitk_reduce(
-            up_partial,
-            input_s_chunk,
-            w.gate_up_scale,
-            routing,
-            mid,
-            gate_up_out=ctx.gate_up_out,
-            num_slots=ctx.num_slots,
-            split_k=split_k_up,
-            is_amd_hip=ctx.backend.is_amd_hip,
-        )
-        del up_partial
-        act_spec = ctx.activation
-    elif launch_fused_up is not None:
+    if split_k_up == 1 and launch_fused_up is not None:
         mid = torch.empty(
             (routing.num_pairs, ctx.intermediate_size), device=device, dtype=torch.float32
         )
@@ -264,7 +243,7 @@ def _run_w8a8_chunk(  # noqa: PLR0913 - shared W8A8 MoE chunk driver
         mid = torch.empty(
             (routing.num_pairs, ctx.gate_up_out), device=device, dtype=out_chunk.dtype
         )
-        launch_proj(False, input_q_chunk, input_s_chunk, routing, mid, 1)
+        launch_proj(False, input_q_chunk, input_s_chunk, routing, mid, split_k_up)
         act_spec = ctx.activation
 
     act_q = torch.empty((routing.num_pairs, ctx.intermediate_size), device=device, dtype=torch.int8)
@@ -823,7 +802,7 @@ def _build_int8_gemv_launchers(
             split_k=split_k,
             batched=eff_batched,
             per_expert_input=per_expert_input,
-            is_splitk=per_expert_input or split_k > 1,
+            is_splitk=split_k > 1,
             is_amd_hip=is_amd_hip,
             schedule=down_sched if per_expert_input else up_sched,
         )
@@ -976,9 +955,9 @@ def _build_trellis_decode_callbacks(
             batched=batched,
             per_expert_input=per_expert_input,
             is_splitk=split_k > 1,
-            write_raw_int32=per_expert_input or split_k > 1,
+            write_raw_int32=per_expert_input,
             pdl_wait=use_pdl if per_expert_input else up_pdl_wait,
-            pdl_launch_dependents=use_pdl and (per_expert_input or split_k == 1),
+            pdl_launch_dependents=use_pdl,
         )
         if per_expert_input:
             decode_plan.launch_down(operands)

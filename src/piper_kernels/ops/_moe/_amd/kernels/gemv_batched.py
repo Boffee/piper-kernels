@@ -11,6 +11,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton._amd.gluon_wave32 import gluon_wave32_basis, load_xq_smem_m
+from piper_kernels._triton.primitives import arrive_last_cta
 from piper_kernels.weights.trellis._amd.b64 import (
     decode_b64_dot4_m,
     decode_lds_half,
@@ -23,7 +24,7 @@ from piper_kernels.weights.trellis._amd.gemv_int8 import (
     gluon_step_bits_v2_2,
 )
 
-from ...kernels._tile_helpers import _load_tile_lane_i32
+from ...kernels._tile_helpers import _gluon_reduce_splitk_rows, _load_tile_lane_i32
 
 BATCHED_SHORT_WARPS = 4
 BATCHED_SHORT_ROWS_PER_WARP = 4
@@ -57,12 +58,12 @@ def _load_validated_slot_base(
 @gluon.jit
 def _store_one_row_lane(
     acc, ne, x_scale_ptr, rs, output_ptr, row_safe, row_ok, out_i64, split_base, pair_id, m_id,
-    write_raw_int32: gl.constexpr,
+    write_raw_int32: gl.constexpr, use_cg: gl.constexpr = False,
 ):  # fmt: skip
     red = gl.where(ne, gl.sum(acc, axis=1), 0)
     off = (split_base + pair_id.to(gl.int64)) * out_i64 + row_safe
     if write_raw_int32:
-        gl.store(output_ptr + off, red, mask=row_ok)
+        gl.store(output_ptr + off, red, mask=row_ok, cache_modifier=".cg" if use_cg else None)
     else:
         xs = gl.load(x_scale_ptr + m_id.to(gl.int64)).to(gl.float32)
         val = (red.to(gl.float32) * xs) * rs
@@ -74,7 +75,8 @@ def _store_row_m(
     a0, a1, a2, a3, ne, x_scale_ptr, row_scale_ptr, output_ptr,
     slot, rscale_slot_stride, row_safe, row_ok, out_features, num_pairs, pid_k,
     p0, p1, p2, p3, m0, m1, m2, m3, v1, v2, v3,
-    active_m: gl.constexpr, write_raw_int32: gl.constexpr, is_splitk: gl.constexpr,
+    active_m: gl.constexpr, write_raw_int32: gl.constexpr,
+    is_splitk: gl.constexpr, use_cg: gl.constexpr = False,
 ):  # fmt: skip
     """Reduce ``active_m`` rows across warp lanes and store raw INT32 partials or scaled outputs."""
     out_i64 = out_features.to(gl.int64)
@@ -90,22 +92,22 @@ def _store_row_m(
     )
     _store_one_row_lane(
         a0, ne, x_scale_ptr, rs, output_ptr, row_safe, row_ok, out_i64, split_base, p0, m0,
-        write_raw_int32,
+        write_raw_int32, use_cg,
     )  # fmt: skip
     if active_m >= 2 and v1:
         _store_one_row_lane(
             a1, ne, x_scale_ptr, rs, output_ptr, row_safe, row_ok, out_i64, split_base, p1, m1,
-            write_raw_int32,
+            write_raw_int32, use_cg,
         )  # fmt: skip
     if active_m >= 3 and v2:
         _store_one_row_lane(
             a2, ne, x_scale_ptr, rs, output_ptr, row_safe, row_ok, out_i64, split_base, p2, m2,
-            write_raw_int32,
+            write_raw_int32, use_cg,
         )  # fmt: skip
     if active_m >= 4 and v3:
         _store_one_row_lane(
             a3, ne, x_scale_ptr, rs, output_ptr, row_safe, row_ok, out_i64, split_base, p3, m3,
-            write_raw_int32,
+            write_raw_int32, use_cg,
         )  # fmt: skip
 
 
@@ -410,8 +412,9 @@ def _run_batched_lds(
 @gluon.jit
 def _run_batched_general(
     bitstreams_ptr, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u32, x_scale_ptr,
-    output_ptr, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride,
-    row0, out_features, blocks_per_row, num_pairs, pid_k, split_k,
+    output_ptr, partial_ptr, done_cnt_ptr, sob, boff, sbase, vbase, bs_slot, slot,
+    rscale_slot_stride, row0, out_features, blocks_per_row, num_pairs, pid_n, pid_tile,
+    pid_k, split_k,
     p0, p1, p2, p3, m0, m1, m2, m3, v1, v2, v3,
     block_size: gl.constexpr, nw: gl.constexpr, active_m: gl.constexpr,
     write_raw_int32: gl.constexpr, is_splitk: gl.constexpr,
@@ -437,11 +440,29 @@ def _run_batched_general(
         pid_k, blocks_per_row, split_k,
         block_size=block_size, block_m=active_m, is_splitk=is_splitk, unroll_k=1, nw=nw,
     )  # fmt: skip
+    fuse_splitk: gl.constexpr = is_splitk and (not write_raw_int32)
     _store_row_m(
-        a0, a1, a2, a3, ne, x_scale_ptr, row_scale_ptr, output_ptr,
+        a0, a1, a2, a3, ne, x_scale_ptr, row_scale_ptr,
+        partial_ptr if fuse_splitk else output_ptr,
         slot, rscale_slot_stride, row_safe, row_ok, out_features, num_pairs, pid_k,
-        p0, p1, p2, p3, m0, m1, m2, m3, v1, v2, v3, active_m, write_raw_int32, is_splitk,
+        p0, p1, p2, p3, m0, m1, m2, m3, v1, v2, v3,
+        active_m, write_raw_int32 or fuse_splitk, is_splitk, fuse_splitk,
     )  # fmt: skip
+    if fuse_splitk:
+        n_tiles = (out_features + nw - 1) // nw
+        tile_id = pid_tile.to(gl.int64) * n_tiles + pid_n
+        if arrive_last_cta(done_cnt_ptr + tile_id, split_k, "hip", reset_on_last=True):
+            rs_last = gl.load(
+                row_scale_ptr + slot * rscale_slot_stride + row_safe, mask=row_ok, other=0.0
+            ).to(gl.float32)
+            out64 = out_features.to(gl.int64)
+            red_acc_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [nw, 1], [1, 0])
+            _gluon_reduce_splitk_rows(
+                partial_ptr, x_scale_ptr, rs_last, output_ptr, row_safe, row_ok,
+                gl.zeros((nw, 32), dtype=gl.int32, layout=red_acc_layout),
+                out64, num_pairs.to(gl.int64) * out64, split_k,
+                (p0, p1, p2, p3), (m0, m1, m2, m3), (True, v1, v2, v3), active_m,
+            )  # fmt: skip
 
 
 # ---------------------------------------------------------------------------
@@ -450,8 +471,9 @@ def _run_batched_general(
 @gluon.jit
 def _dispatch_batched_mode(
     xq_u32_ptr, x_scale_ptr, bitstreams_ptr, bs_u32, block_scales_ptr, row_scale_ptr,
-    row_offsets_ptr, output_ptr, smem, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride,
-    n0, row0, out_features, blocks_per_row, num_pairs, pid_k, split_k,
+    row_offsets_ptr, output_ptr, partial_ptr, done_cnt_ptr, smem, sob, boff, sbase, vbase,
+    bs_slot, slot, rscale_slot_stride, n0, row0, out_features, blocks_per_row, num_pairs,
+    pid_n, pid_tile, pid_k, split_k,
     p0, p1, p2, p3, m0, m1, m2, m3, v1, v2, v3,
     t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
     mode: gl.constexpr, block_size: gl.constexpr, bpr: gl.constexpr, smem_bpr: gl.constexpr,
@@ -477,9 +499,9 @@ def _dispatch_batched_mode(
     else:
         _run_batched_general(
             bitstreams_ptr, block_scales_ptr, row_scale_ptr, row_offsets_ptr, xq_u32_ptr,
-            x_scale_ptr, output_ptr, sob, boff, sbase, vbase, bs_slot, slot, rscale_slot_stride,
-            row0, out_features, blocks_per_row, num_pairs, pid_k, split_k,
-            p0, p1, p2, p3, m0, m1, m2, m3, v1, v2, v3,
+            x_scale_ptr, output_ptr, partial_ptr, done_cnt_ptr, sob, boff, sbase, vbase, bs_slot,
+            slot, rscale_slot_stride, row0, out_features, blocks_per_row, num_pairs, pid_n,
+            pid_tile, pid_k, split_k, p0, p1, p2, p3, m0, m1, m2, m3, v1, v2, v3,
             block_size, nw, active_m, write_raw_int32, is_splitk,
         )  # fmt: skip
 
@@ -509,6 +531,8 @@ def moe_trellis_int8_batched_amd_kernel(
     tile_slots_ptr,
     tile_pair_ids_ptr,
     output_ptr,
+    partial_ptr,
+    done_cnt_ptr,
     out_features,
     bitstreams_bytes,
     bscale_slot_stride,
@@ -578,8 +602,9 @@ def moe_trellis_int8_batched_amd_kernel(
     if not v1:
         _dispatch_batched_mode(
             xq_u32_ptr, x_scale_ptr, bitstreams_ptr, bs_u32, block_scales_ptr, row_scale_ptr,
-            row_offsets_ptr, output_ptr, smem, sob, boff, sbase, vbase, bs_slot, slot,
-            rscale_slot_stride, n0, row0, out_features, blocks_per_row, num_pairs, pid_k, split_k,
+            row_offsets_ptr, output_ptr, partial_ptr, done_cnt_ptr, smem, sob, boff, sbase, vbase,
+            bs_slot, slot, rscale_slot_stride, n0, row0, out_features, blocks_per_row, num_pairs,
+            pid_n, pid_tile, pid_k, split_k,
             p0, p0, p0, p0, m0, m0, m0, m0, False, False, False,
             t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
             mode, block_size, bpr, smem_bpr, nw, 1, write_raw_int32, is_splitk,
@@ -587,8 +612,9 @@ def moe_trellis_int8_batched_amd_kernel(
     elif (block_m == 2) or (not v2):
         _dispatch_batched_mode(
             xq_u32_ptr, x_scale_ptr, bitstreams_ptr, bs_u32, block_scales_ptr, row_scale_ptr,
-            row_offsets_ptr, output_ptr, smem, sob, boff, sbase, vbase, bs_slot, slot,
-            rscale_slot_stride, n0, row0, out_features, blocks_per_row, num_pairs, pid_k, split_k,
+            row_offsets_ptr, output_ptr, partial_ptr, done_cnt_ptr, smem, sob, boff, sbase, vbase,
+            bs_slot, slot, rscale_slot_stride, n0, row0, out_features, blocks_per_row, num_pairs,
+            pid_n, pid_tile, pid_k, split_k,
             p0, p1, p0, p0, m0, m1, m0, m0, v1, False, False,
             t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
             mode, block_size, bpr, smem_bpr, nw, 2, write_raw_int32, is_splitk,
@@ -596,8 +622,9 @@ def moe_trellis_int8_batched_amd_kernel(
     else:
         _dispatch_batched_mode(
             xq_u32_ptr, x_scale_ptr, bitstreams_ptr, bs_u32, block_scales_ptr, row_scale_ptr,
-            row_offsets_ptr, output_ptr, smem, sob, boff, sbase, vbase, bs_slot, slot,
-            rscale_slot_stride, n0, row0, out_features, blocks_per_row, num_pairs, pid_k, split_k,
+            row_offsets_ptr, output_ptr, partial_ptr, done_cnt_ptr, smem, sob, boff, sbase, vbase,
+            bs_slot, slot, rscale_slot_stride, n0, row0, out_features, blocks_per_row, num_pairs,
+            pid_n, pid_tile, pid_k, split_k,
             p0, p1, p2, p3, m0, m1, m2, m3, True, True, v3,
             t_1d, t_2d, w_ids, w_2d, z_i32, z_i64, z_u8, z_u64,
             mode, block_size, bpr, smem_bpr, nw, 4, write_raw_int32, is_splitk,

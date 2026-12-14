@@ -270,8 +270,6 @@ def _reduce_splitk_int8_slot_value(
     split_stride,
     split_k,
     block_n: tl.constexpr,
-    top_k=1,
-    scale_by_token: tl.constexpr = False,
 ):
     base_ptr = partial_ptr + pair_idx * out_features + offs_n_i64
     acc_i32 = tl.zeros((block_n,), dtype=tl.int32)
@@ -279,74 +277,13 @@ def _reduce_splitk_int8_slot_value(
     for _ in range(split_k):
         acc_i32 += tl.load(ptr, mask=n_valid, other=0)
         ptr += split_stride
-    in_scale = tl.load(input_scale_ptr + (pair_idx // top_k if scale_by_token else pair_idx))
+    in_scale = tl.load(input_scale_ptr + pair_idx)
     w_scale = tl.load(
         weight_scale_ptr + slot * weight_scale_slot_stride + offs_n_i64,
         mask=n_valid,
         other=0.0,
     )
     return acc_i32.to(tl.float32) * in_scale * w_scale
-
-
-@triton.jit(do_not_specialize=["weight_scale_slot_stride", "split_k"])
-def moe_splitk_reduce_kernel(
-    partial_ptr,
-    input_scale_ptr,
-    weight_scale_ptr,
-    topk_ids_ptr,
-    expert_to_slot_ptr,
-    output_ptr,
-    out_features,
-    weight_scale_slot_stride,
-    num_experts,
-    num_slots,
-    num_pairs,
-    top_k,
-    split_k,
-    block_n: tl.constexpr,
-    has_slot_map: tl.constexpr,
-):
-    """Deterministically reduce Split-K W8A8 gate/up INT32 partials across active slots."""
-    n_tiles = tl.cdiv(out_features, block_n)
-    pid_n, k_idx = _unpack_2d_tile_pid(n_tiles)
-    if k_idx >= num_pairs:
-        return
-    offs_n = pid_n * block_n + tl.arange(0, block_n)
-    offs_n_i64 = offs_n.to(tl.int64)
-    n_valid = offs_n < out_features
-    slot = _resolve_slot(
-        topk_ids_ptr,
-        expert_to_slot_ptr,
-        k_idx,
-        num_experts,
-        num_slots,
-        has_slot_map,
-    )
-    if slot < 0:
-        return
-
-    split_stride = tl.full((), num_pairs, tl.int64) * out_features
-    reduced = _reduce_splitk_int8_slot_value(
-        partial_ptr,
-        input_scale_ptr,
-        weight_scale_ptr,
-        k_idx.to(tl.int64),
-        slot,
-        offs_n_i64,
-        n_valid,
-        out_features,
-        weight_scale_slot_stride,
-        split_stride,
-        split_k,
-        block_n,
-        top_k=top_k,
-        scale_by_token=True,
-    )
-    tl.store(
-        output_ptr + k_idx.to(tl.int64) * out_features + offs_n_i64,
-        reduced.to(output_ptr.dtype.element_ty),
-        mask=n_valid,
-    )
 
 
 @triton.jit

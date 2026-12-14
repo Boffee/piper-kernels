@@ -18,7 +18,6 @@ from .routing import (
     moe_prefill_bucket_count_kernel,
     moe_prefill_bucket_scan_kernel,
     moe_prefill_bucket_scatter_kernel,
-    moe_splitk_reduce_kernel,
 )
 from .unquantized import moe_unquantized_grouped_gemm_kernel
 
@@ -34,6 +33,5 @@ __all__ = [
     "moe_prefill_bucket_count_kernel",
     "moe_prefill_bucket_scan_kernel",
     "moe_prefill_bucket_scatter_kernel",
-    "moe_splitk_reduce_kernel",
     "moe_unquantized_grouped_gemm_kernel",
 ]

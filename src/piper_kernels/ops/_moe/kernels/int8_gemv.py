@@ -11,10 +11,13 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.primitives import arrive_last_cta
+
 from ._tile_helpers import (
+    _gluon_reduce_splitk_rows,
     _gluon_resolve_slot,
     _gluon_unpack_2d_tile_pid,
-    _load_tile_lane,
+    _load_tile_lane_i32,
     _weighted_mul_f32,
 )
 
@@ -109,7 +112,9 @@ def _accum_lane(
 ):  # fmt: skip
     """Load one active input vector and accumulate against already-loaded weight slice ``w0``."""
     if v_i:
-        x_i = _load_u32_vec(xq_u32_ptr + m_i * k64 + z_w + kb, kb, z_w, k64, masked, False)
+        x_i = _load_u32_vec(
+            xq_u32_ptr + m_i.to(gl.int64) * k64 + z_w + kb, kb, z_w, k64, masked, False
+        )
         return _dot4_vec_multi(w0, x_i, acc, acc_layout, warps_n, vec_u32, is_amd_hip)
     return acc
 
@@ -126,15 +131,26 @@ def _gemv_k_step(
     """Accumulate one warp32/wave32 K-slice of active inputs and weights."""
     if is_amd_hip and block_m == 4:
         # Batch x0..x3 + w0 loads on RDNA4 to overlap global_load_b128 latency before v_dot4.
-        x0 = _load_u32_vec(xq_u32_ptr + m0 * k64 + z_w + kb, kb, z_w, k64, masked, False)
+        x0 = _load_u32_vec(
+            xq_u32_ptr + m0.to(gl.int64) * k64 + z_w + kb, kb, z_w, k64, masked, False
+        )
         x1, x2, x3 = x0, x0, x0
         if v1:
-            x1 = _load_u32_vec(xq_u32_ptr + m1 * k64 + z_w + kb, kb, z_w, k64, masked, False)
+            x1 = _load_u32_vec(
+                xq_u32_ptr + m1.to(gl.int64) * k64 + z_w + kb, kb, z_w, k64, masked, False
+            )
             if v2:
-                x2 = _load_u32_vec(xq_u32_ptr + m2 * k64 + z_w + kb, kb, z_w, k64, masked, False)
+                x2 = _load_u32_vec(
+                    xq_u32_ptr + m2.to(gl.int64) * k64 + z_w + kb, kb, z_w, k64, masked, False
+                )
                 if v3:
                     x3 = _load_u32_vec(
-                        xq_u32_ptr + m3 * k64 + z_w + kb, kb, z_w, k64, masked, False
+                        xq_u32_ptr + m3.to(gl.int64) * k64 + z_w + kb,
+                        kb,
+                        z_w,
+                        k64,
+                        masked,
+                        False,
                     )
         w0 = _load_u32_vec(wq_u32_ptr + w_row_base + kb, kb, z_w, k64, masked, True)
         a0 = _dot4_vec_multi(w0, x0, a0, acc_layout, warps_n, vec_u32, is_amd_hip)
@@ -209,18 +225,25 @@ def _down_fused_k_step(
 @gluon.jit
 def _store_lane(
     acc, v_i, x_scale_ptr, w_scale_vec, output_ptr, m_i, pair_i, pid_k,
-    n_idx_acc, n_valid_acc, num_pairs, out64, is_splitk: gl.constexpr,
+    n_idx_acc, n_valid_acc, num_pairs, out64,
+    write_raw_int32: gl.constexpr, is_splitk: gl.constexpr, use_cg: gl.constexpr = False,
 ):  # fmt: skip
     """Reduce one active lane's INT32 accumulator across K and store output or Split-K partial."""
     if v_i:
         s = gl.sum(acc, axis=1)
-        if is_splitk:
-            off = (pid_k.to(gl.int64) * num_pairs.to(gl.int64) + pair_i) * out64 + n_idx_acc
-            gl.store(output_ptr + off, s, mask=n_valid_acc)
+        pair64 = pair_i.to(gl.int64)
+        if write_raw_int32:
+            base = (pid_k.to(gl.int64) * num_pairs.to(gl.int64) + pair64) if is_splitk else pair64
+            gl.store(
+                output_ptr + base * out64 + n_idx_acc,
+                s,
+                mask=n_valid_acc,
+                cache_modifier=".cg" if use_cg else None,
+            )
         else:
-            xs = gl.load(x_scale_ptr + m_i).to(gl.float32)
+            xs = gl.load(x_scale_ptr + m_i.to(gl.int64)).to(gl.float32)
             val = ((s.to(gl.float32) * xs) * w_scale_vec).to(output_ptr.dtype.element_ty)
-            gl.store(output_ptr + pair_i * out64 + n_idx_acc, val, mask=n_valid_acc)
+            gl.store(output_ptr + pair64 * out64 + n_idx_acc, val, mask=n_valid_acc)
 
 
 @gluon.jit
@@ -250,7 +273,8 @@ def _store_down_fused_row(out_row_ptr, n_acc, n_valid, tot, had_hit, accumulate:
 )
 def moe_int8_gemv_kernel(
     xq_u32_ptr, x_scale_ptr, wq_i8_ptr, w_scale_ptr,
-    topk_ids_ptr, expert_to_slot_ptr, tile_slots_ptr, tile_pair_ids_ptr, output_ptr,
+    topk_ids_ptr, expert_to_slot_ptr, tile_slots_ptr, tile_pair_ids_ptr,
+    output_ptr, partial_ptr, done_cnt_ptr,
     out_features, k_vec, w_slot_stride_vec, w_scale_slot_stride,
     num_experts, num_slots, num_pairs, top_k, grid_tiles, split_k,
     block_m: gl.constexpr, warps_n: gl.constexpr, vec_u32: gl.constexpr,
@@ -266,36 +290,36 @@ def moe_int8_gemv_kernel(
     if pid_tile >= grid_tiles:
         return
     pid_k = gl.program_id(2) if is_splitk else gl.full((), 0, gl.int32)
-    zero_i64 = gl.full((), 0, gl.int64)
+    zero_i32 = gl.full((), 0, gl.int32)
 
     if batched:
         slot = gl.load(tile_slots_ptr + pid_tile).to(gl.int64)
         if slot < 0:
             return
         pair_base = pid_tile.to(gl.int64) * block_m
-        p0 = gl.load(tile_pair_ids_ptr + pair_base).to(gl.int64)
+        p0 = gl.load(tile_pair_ids_ptr + pair_base)
         if p0 < 0:
             return
         m0 = p0 if per_expert_input else (p0 // top_k)
-        p1, v1, m1 = _load_tile_lane(
+        p1, v1, m1 = _load_tile_lane_i32(
             tile_pair_ids_ptr, pair_base, 1, m0, top_k, per_expert_input, block_m >= 4
         )
-        p2, v2, m2 = _load_tile_lane(
+        p2, v2, m2 = _load_tile_lane_i32(
             tile_pair_ids_ptr, pair_base, 2, m0, top_k, per_expert_input, block_m >= 4
         )
-        p3, v3, m3 = _load_tile_lane(
+        p3, v3, m3 = _load_tile_lane_i32(
             tile_pair_ids_ptr, pair_base, 3, m0, top_k, per_expert_input, block_m >= 4
         )
-        p4, v4, m4 = _load_tile_lane(
+        p4, v4, m4 = _load_tile_lane_i32(
             tile_pair_ids_ptr, pair_base, 4, m0, top_k, per_expert_input, block_m >= 8
         )
-        p5, v5, m5 = _load_tile_lane(
+        p5, v5, m5 = _load_tile_lane_i32(
             tile_pair_ids_ptr, pair_base, 5, m0, top_k, per_expert_input, block_m >= 8
         )
-        p6, v6, m6 = _load_tile_lane(
+        p6, v6, m6 = _load_tile_lane_i32(
             tile_pair_ids_ptr, pair_base, 6, m0, top_k, per_expert_input, block_m >= 8
         )
-        p7, v7, m7 = _load_tile_lane(
+        p7, v7, m7 = _load_tile_lane_i32(
             tile_pair_ids_ptr, pair_base, 7, m0, top_k, per_expert_input, block_m >= 8
         )
     else:
@@ -304,9 +328,9 @@ def moe_int8_gemv_kernel(
         )
         if slot < 0:
             return
-        p0 = pid_tile.to(gl.int64)
+        p0 = pid_tile
         p1, p2, p3, p4, p5, p6, p7 = (
-            zero_i64, zero_i64, zero_i64, zero_i64, zero_i64, zero_i64, zero_i64,
+            zero_i32, zero_i32, zero_i32, zero_i32, zero_i32, zero_i32, zero_i32,
         )  # fmt: skip
         v1, v2, v3, v4, v5, v6, v7 = False, False, False, False, False, False, False
         m0 = p0 if per_expert_input else (p0 // top_k)
@@ -362,46 +386,82 @@ def moe_int8_gemv_kernel(
             acc_layout, warps_n, vec_u32, block_m, True, is_amd_hip,
         )  # fmt: skip
 
+    fuse_splitk: gl.constexpr = (not per_expert_input) and is_splitk
+    write_raw_int32: gl.constexpr = per_expert_input or fuse_splitk
+    if batched and not per_expert_input:
+        # Reload pair IDs after K-loop so p0..p7 do not occupy live registers across K.
+        pair_base = pid_tile.to(gl.int64) * block_m
+        p0 = gl.load(tile_pair_ids_ptr + pair_base)
+        if block_m >= 4:
+            p1 = gl.load(tile_pair_ids_ptr + pair_base + 1)
+            p2 = gl.load(tile_pair_ids_ptr + pair_base + 2)
+            p3 = gl.load(tile_pair_ids_ptr + pair_base + 3)
+            if block_m >= 8:
+                p4 = gl.load(tile_pair_ids_ptr + pair_base + 4)
+                p5 = gl.load(tile_pair_ids_ptr + pair_base + 5)
+                p6 = gl.load(tile_pair_ids_ptr + pair_base + 6)
+                p7 = gl.load(tile_pair_ids_ptr + pair_base + 7)
+    store_ptr = partial_ptr if fuse_splitk else output_ptr
     ws = (
         gl.full((warps_n,), 1.0, gl.float32, layout=acc_row_layout)
-        if is_splitk
+        if write_raw_int32
         else gl.load(w_scale_ptr + slot * w_scale_slot_stride + n_idx_acc).to(gl.float32)
     )
     _store_lane(
-        a0, True, x_scale_ptr, ws, output_ptr, m0, p0, pid_k, n_idx_acc, n_valid_acc,
-        num_pairs, out64, is_splitk,
+        a0, True, x_scale_ptr, ws, store_ptr, m0, p0, pid_k, n_idx_acc, n_valid_acc,
+        num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
     )  # fmt: skip
     if block_m >= 4:  # noqa: SIM102 - constexpr outer guard
         if v1:
             _store_lane(
-                a1, True, x_scale_ptr, ws, output_ptr, m1, p1, pid_k, n_idx_acc, n_valid_acc,
-                num_pairs, out64, is_splitk,
+                a1, True, x_scale_ptr, ws, store_ptr, m1, p1, pid_k, n_idx_acc, n_valid_acc,
+                num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
             )  # fmt: skip
             _store_lane(
-                a2, v2, x_scale_ptr, ws, output_ptr, m2, p2, pid_k, n_idx_acc, n_valid_acc,
-                num_pairs, out64, is_splitk,
+                a2, v2, x_scale_ptr, ws, store_ptr, m2, p2, pid_k, n_idx_acc, n_valid_acc,
+                num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
             )  # fmt: skip
             _store_lane(
-                a3, v3, x_scale_ptr, ws, output_ptr, m3, p3, pid_k, n_idx_acc, n_valid_acc,
-                num_pairs, out64, is_splitk,
+                a3, v3, x_scale_ptr, ws, store_ptr, m3, p3, pid_k, n_idx_acc, n_valid_acc,
+                num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
             )  # fmt: skip
             if block_m >= 8:  # noqa: SIM102 - constexpr outer guard
                 if v4:
                     _store_lane(
-                        a4, True, x_scale_ptr, ws, output_ptr, m4, p4, pid_k, n_idx_acc,
-                        n_valid_acc, num_pairs, out64, is_splitk,
+                        a4, True, x_scale_ptr, ws, store_ptr, m4, p4, pid_k, n_idx_acc,
+                        n_valid_acc, num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
                     )  # fmt: skip
                     _store_lane(
-                        a5, v5, x_scale_ptr, ws, output_ptr, m5, p5, pid_k, n_idx_acc,
-                        n_valid_acc, num_pairs, out64, is_splitk,
+                        a5, v5, x_scale_ptr, ws, store_ptr, m5, p5, pid_k, n_idx_acc,
+                        n_valid_acc, num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
                     )  # fmt: skip
                     _store_lane(
-                        a6, v6, x_scale_ptr, ws, output_ptr, m6, p6, pid_k, n_idx_acc,
-                        n_valid_acc, num_pairs, out64, is_splitk,
+                        a6, v6, x_scale_ptr, ws, store_ptr, m6, p6, pid_k, n_idx_acc,
+                        n_valid_acc, num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
                     )  # fmt: skip
                     _store_lane(
-                        a7, v7, x_scale_ptr, ws, output_ptr, m7, p7, pid_k, n_idx_acc,
-                        n_valid_acc, num_pairs, out64, is_splitk,
+                        a7, v7, x_scale_ptr, ws, store_ptr, m7, p7, pid_k, n_idx_acc,
+                        n_valid_acc, num_pairs, out64, write_raw_int32, is_splitk, fuse_splitk,
+                    )  # fmt: skip
+    if fuse_splitk:
+        tile_id = pid_tile.to(gl.int64) * n_tiles + pid_n
+        accel_backend: gl.constexpr = "hip" if is_amd_hip else "cuda"
+        if arrive_last_cta(done_cnt_ptr + tile_id, split_k, accel_backend, reset_on_last=True):
+            ws_last = gl.load(w_scale_ptr + slot * w_scale_slot_stride + n_idx_acc).to(gl.float32)
+            split_stride = num_pairs.to(gl.int64) * out64
+            zero_acc = gl.zeros((warps_n, 32), dtype=gl.int32, layout=acc_layout)
+            _gluon_reduce_splitk_rows(
+                partial_ptr, x_scale_ptr, ws_last, output_ptr, n_idx_acc, n_valid_acc, zero_acc,
+                out64, split_stride, split_k,
+                (p0, p1, p2, p3), (m0, m1, m2, m3), (True, v1, v2, v3),
+                4 if block_m >= 4 else 1,
+            )  # fmt: skip
+            if block_m >= 8:  # noqa: SIM102 - constexpr outer guard
+                if v4:
+                    _gluon_reduce_splitk_rows(
+                        partial_ptr, x_scale_ptr, ws_last, output_ptr, n_idx_acc, n_valid_acc,
+                        zero_acc, out64, split_stride, split_k,
+                        (p4, p5, p6, p7), (m4, m5, m6, m7), (True, v5, v6, v7), 4,
                     )  # fmt: skip
 
 

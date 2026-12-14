@@ -1,9 +1,9 @@
 """Pure Gluon JIT routing and lane-loading helpers shared across MoE kernels."""
 
 # Gluon JIT helpers use layout/constexpr patterns not modeled by static type checkers.
-# pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
-# pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
-# pyright: reportReturnType=false
+# pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
+# pyright: reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false
+# pyright: reportOperatorIssue=false, reportReturnType=false
 
 from __future__ import annotations
 
@@ -90,3 +90,67 @@ def _load_tile_lane_i32(
     safe_p = gl.where(v, p, 0)
     m = gl.where(v, safe_p if per_expert_input else (safe_p // top_k), m0)
     return safe_p, v, m
+
+
+@gluon.jit
+def _gluon_reduce_splitk_rows(
+    partial_ptr,
+    x_scale_ptr,
+    w_scale,
+    output_ptr,
+    n_idx,
+    n_mask,
+    zero_acc,
+    out64,
+    split_stride,
+    split_k,
+    pairs,
+    m_ids,
+    valids,
+    active_m: gl.constexpr,
+):
+    """Sum ``split_k`` INT32 partials in parallel across warp/wave32 lanes and store outputs."""
+    acc_layout: gl.constexpr = zero_acc.type.layout
+    is_2d: gl.constexpr = len(zero_acc.shape) == 2
+    lane_width: gl.constexpr = zero_acc.shape[1] if is_2d else zero_acc.shape[0]
+    gl.static_assert(lane_width == 32)
+    k_layout: gl.constexpr = gl.SliceLayout(0, acc_layout) if is_2d else acc_layout
+    k_lane = gl.arange(0, lane_width, layout=k_layout)
+    row_offs = ()
+    sums = ()
+    for i in gl.static_range(active_m):
+        row_offs += (pairs[i].to(gl.int64) * out64 + n_idx,)
+        sums += (zero_acc,)
+    for s_base in range(0, split_k, lane_width):
+        s_idx = s_base + k_lane
+        s_valid = (
+            (s_idx < split_k)[None, :] & n_mask[:, None] if is_2d else (s_idx < split_k) & n_mask
+        )
+        s_off = (
+            (s_idx.to(gl.int64) * split_stride)[None, :]
+            if is_2d
+            else s_idx.to(gl.int64) * split_stride
+        )
+        next_sums = ()
+        for i in gl.static_range(active_m):
+            s_i = sums[i]
+            if i == 0 or valids[i]:
+                off_i = row_offs[i][:, None] if is_2d else row_offs[i]
+                s_i = s_i + gl.load(
+                    partial_ptr + s_off + off_i,
+                    mask=s_valid,
+                    other=0,
+                    cache_modifier=".cg",
+                )
+            next_sums += (s_i,)
+        sums = next_sums
+    for i in gl.static_range(active_m):
+        if i == 0 or valids[i]:
+            tot = gl.sum(sums[i], axis=1) if is_2d else gl.sum(sums[i], axis=0)
+            xs = gl.load(x_scale_ptr + m_ids[i].to(gl.int64)).to(gl.float32)
+            val = (tot.to(gl.float32) * xs) * w_scale
+            gl.store(
+                output_ptr + row_offs[i],
+                val.to(output_ptr.dtype.element_ty),
+                mask=n_mask,
+            )

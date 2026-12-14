@@ -20,7 +20,7 @@ from piper_kernels._triton.compiler import (
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._nvidia import gemm_w8a8_launch_opts
 
-from .._launch import compile_gluon, opt_ptr
+from .._launch import alloc_fused_splitk_scratch, compile_gluon, opt_ptr
 from ..contracts import (
     MAX_GRID_Y,
     MoECompileInputs,
@@ -133,7 +133,7 @@ def _gemv_opts(
             "has_slot_map": False if spec.batched else slot_map,
             "per_expert_input": spec.is_down,
             "is_splitk": is_splitk,
-            "write_raw_int32": spec.is_down or is_splitk,
+            "write_raw_int32": spec.is_down,
             "has_slot_stride": slot_stride,
             "pdl_wait": pdl_w,
             "pdl_launch_dependents": pdl_d,
@@ -224,8 +224,9 @@ def launch_trellis_proj(
     bs_s, rs_s, ro_s, has_stride = _slot_strides(
         operands.block_scales, operands.row_scale, operands.row_offsets
     )
+    n_tiles = triton.cdiv(operands.out_features, spec.block_n)
     grid = moe_2d_tile_grid(
-        triton.cdiv(operands.out_features, spec.block_n),
+        n_tiles,
         grid_tiles,
         num_warps=spec.num_warps,
         is_amd_hip=False,
@@ -241,15 +242,25 @@ def launch_trellis_proj(
         operands.pdl_wait,
         operands.pdl_launch_dependents,
     )
-    with device_context(operands.x_q.device):
+    dev = operands.x_q.device
+    with device_context(dev):
+        partial, done_cnt = alloc_fused_splitk_scratch(
+            dev,
+            enabled=(not spec.is_down) and operands.is_splitk,
+            split_k=operands.split_k,
+            num_pairs=r.num_pairs,
+            out_features=operands.out_features,
+            num_tiles=n_tiles * grid_tiles,
+        )
         moe_trellis_dp4a_w8a8_gemv_nvidia_kernel[grid](
             operands.x_q.view(-1).view(torch.uint32), operands.x_scale.view(-1), operands.qdata,
             operands.block_scales, operands.row_scale, operands.row_offsets, operands.slot_offsets,
             None if operands.batched else r.topk_ids_flat,
             None if operands.batched else r.expert_to_slot,
-            r.tile_slots, r.tile_pair_ids, operands.output, operands.out_features, bpr,
-            operands.qdata.numel(), bs_s, rs_s, ro_s, r.num_experts, operands.num_slots,
-            r.num_pairs, r.top_k, grid_tiles, operands.split_k, **const, **opts,
+            r.tile_slots, r.tile_pair_ids, operands.output, partial, done_cnt,
+            operands.out_features, bpr, operands.qdata.numel(), bs_s, rs_s, ro_s, r.num_experts,
+            operands.num_slots, r.num_pairs, r.top_k, grid_tiles, operands.split_k,
+            **const, **opts,
         )  # fmt: skip
 
 
@@ -368,11 +379,10 @@ def compile_trellis_gemv(
         inp.is_splitk,
         False,
         spec.use_pdl and (spec.is_down or spec.batched),
-        spec.use_pdl and (spec.is_down or not inp.is_splitk),
+        spec.use_pdl,
     )
-    out_ty = (
-        "*i32" if (spec.is_down or inp.is_splitk) else TRITON_FLOAT_POINTER_TYPES[logical_dtype]
-    )
+    fuse_splitk = (not spec.is_down) and inp.is_splitk
+    out_ty = "*i32" if spec.is_down else TRITON_FLOAT_POINTER_TYPES[logical_dtype]
     return compile_gluon(
         moe_trellis_dp4a_w8a8_gemv_nvidia_kernel,
         target,
@@ -383,6 +393,8 @@ def compile_trellis_gemv(
             "tile_slots_ptr": opt_ptr(spec.batched, "*i32"),
             "tile_pair_ids_ptr": opt_ptr(spec.batched, "*i32"),
             "output_ptr": out_ty,
+            "partial_ptr": opt_ptr(fuse_splitk, "*i32"),
+            "done_cnt_ptr": opt_ptr(fuse_splitk, "*i32"),
         },
         options=opts,
         compile_fn=compile_fn,

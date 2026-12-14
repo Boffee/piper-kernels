@@ -22,7 +22,7 @@ from piper_kernels._triton.compiler import (
     default_triton_compile,
 )
 from piper_kernels._triton.grid import warp32_launch_config
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from .contracts import (
@@ -32,7 +32,6 @@ from .contracts import (
     PREFILL_BUCKET_BLOCK_P,
     PREFILL_BUCKET_SCAN_BLOCK_S,
     PREFILL_GROUP_M,
-    SPLITK_REDUCE_BLOCK_N,
     WEIGHTED_REDUCE_BLOCK_N,
     ChunkRoutingOperands,
     Int8ActivatePlan,
@@ -61,7 +60,6 @@ from .kernels import (
     moe_prefill_bucket_count_kernel,
     moe_prefill_bucket_scan_kernel,
     moe_prefill_bucket_scatter_kernel,
-    moe_splitk_reduce_kernel,
     moe_unquantized_grouped_gemm_kernel,
 )
 
@@ -165,6 +163,24 @@ def compile_gluon(
         kernel, constexprs=constexprs, overrides=overrides, align_ptrs=True, is_gluon=True
     )
     return compile_fn(src, target, {"num_warps": num_warps, **(options or {})})
+
+
+def alloc_fused_splitk_scratch(
+    device: torch.device,
+    *,
+    enabled: bool,
+    split_k: int,
+    num_pairs: int,
+    out_features: int,
+    num_tiles: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Allocate INT32 Split-K partials and last-CTA counters when fused Split-K is active."""
+    if not enabled:
+        return None, None
+    return (
+        torch.empty((split_k, num_pairs, out_features), device=device, dtype=torch.int32),
+        acquire_last_cta_counters(device, num_tiles),
+    )
 
 
 def int8_prefill_compiler_options(schedule: Int8PrefillPlan) -> dict[str, object]:
@@ -455,34 +471,6 @@ def launch_activate(
         )  # fmt: skip
 
 
-def launch_splitk_reduce(
-    partial: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_scale: torch.Tensor | None,
-    routing: ChunkRoutingOperands,
-    output: torch.Tensor,
-    *,
-    gate_up_out: int,
-    num_slots: int,
-    split_k: int,
-    is_amd_hip: bool,
-) -> None:
-    """Launch deterministic Split-K INT32 up-projection reduction kernel."""
-    grid = moe_2d_tile_grid(
-        triton.cdiv(gate_up_out, SPLITK_REDUCE_BLOCK_N),
-        routing.num_pairs,
-        num_warps=4,
-        is_amd_hip=is_amd_hip,
-    )
-    with device_context(partial.device):
-        moe_splitk_reduce_kernel[grid](
-            partial, input_scale, weight_scale, routing.topk_ids_flat, routing.expert_to_slot,
-            output, gate_up_out, 0 if weight_scale is None else weight_scale.stride(0),
-            routing.num_experts, num_slots, routing.num_pairs, routing.top_k, split_k,
-            block_n=SPLITK_REDUCE_BLOCK_N, has_slot_map=routing.has_slot_map, num_warps=4,
-        )  # fmt: skip
-
-
 def launch_weighted_reduce(  # noqa: PLR0913 - launches weighted expert output reducer
     down_partial: torch.Tensor,
     input_scale: torch.Tensor | None,
@@ -685,8 +673,9 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
     if grid_tiles <= 0:
         return
     x_u32, vec_u32, k_vec, w_stride = _prepare_gemv_u32_args(x_q, w_q, in_features)
+    n_tiles = triton.cdiv(out_features, schedule.warps_n)
     grid = moe_2d_tile_grid(
-        triton.cdiv(out_features, schedule.warps_n),
+        n_tiles,
         grid_tiles,
         num_warps=schedule.warps_n,
         is_amd_hip=is_amd_hip,
@@ -695,14 +684,23 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
     const = _int8_gemv_const(
         schedule, vec_u32, batched, routing.has_slot_map, per_expert_input, is_splitk, is_amd_hip
     )
-    with device_context(x_q.device):
+    dev = x_q.device
+    with device_context(dev):
+        partial, done_cnt = alloc_fused_splitk_scratch(
+            dev,
+            enabled=(not per_expert_input) and is_splitk,
+            split_k=split_k,
+            num_pairs=routing.num_pairs,
+            out_features=out_features,
+            num_tiles=n_tiles * grid_tiles,
+        )
         moe_int8_gemv_kernel[grid](
             x_u32, x_scale.reshape(-1), w_q, w_scale,
             None if batched else routing.topk_ids_flat,
             None if batched else routing.expert_to_slot,
-            routing.tile_slots, routing.tile_pair_ids, output, out_features, k_vec, w_stride,
-            w_scale.stride(0), routing.num_experts, num_slots, routing.num_pairs, routing.top_k,
-            grid_tiles, split_k, **const, num_warps=schedule.warps_n,
+            routing.tile_slots, routing.tile_pair_ids, output, partial, done_cnt, out_features,
+            k_vec, w_stride, w_scale.stride(0), routing.num_experts, num_slots, routing.num_pairs,
+            routing.top_k, grid_tiles, split_k, **const, num_warps=schedule.warps_n,
         )  # fmt: skip
 
 
@@ -759,6 +757,7 @@ def compile_int8_gemv(
         is_splitk,
         target.backend == "hip",
     )
+    fuse_splitk = (not per_expert_input) and is_splitk
     return compile_gluon(
         moe_int8_gemv_kernel,
         target,
@@ -768,7 +767,9 @@ def compile_int8_gemv(
             "expert_to_slot_ptr": opt_ptr(not batched and has_slot_map, "*i64"),
             "tile_slots_ptr": opt_ptr(batched, "*i32"),
             "tile_pair_ids_ptr": opt_ptr(batched, "*i32"),
-            "output_ptr": "*i32" if is_splitk else TRITON_FLOAT_POINTER_TYPES[logical_dtype],
+            "output_ptr": "*i32" if per_expert_input else TRITON_FLOAT_POINTER_TYPES[logical_dtype],
+            "partial_ptr": opt_ptr(fuse_splitk, "*i32"),
+            "done_cnt_ptr": opt_ptr(fuse_splitk, "*i32"),
         },
         num_warps=schedule.warps_n,
         compile_fn=compile_fn,
@@ -811,6 +812,7 @@ def compile_int8_down_fused(
 
 __all__ = [
     "activate_constexprs",
+    "alloc_fused_splitk_scratch",
     "build_kernel_source",
     "compile_gluon",
     "compile_int8_down_fused",
@@ -825,7 +827,6 @@ __all__ = [
     "launch_int8_grouped_gemm",
     "launch_moe_bucket",
     "launch_moe_prefill_bucket",
-    "launch_splitk_reduce",
     "launch_unquantized_grouped_gemm",
     "launch_weighted_reduce",
     "opt_ptr",

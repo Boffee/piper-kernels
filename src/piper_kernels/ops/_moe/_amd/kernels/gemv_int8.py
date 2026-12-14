@@ -16,6 +16,7 @@ from piper_kernels._input_activations.kernels import (
     round_logical_dtype,
 )
 from piper_kernels._triton._amd.gluon_wave32 import fence_i32, gluon_wave32_basis, load_xq_smem_m
+from piper_kernels._triton.primitives import arrive_last_cta
 from piper_kernels.weights.trellis._amd.b64 import (
     decode_b64_dot4_m,
     extract_u8,
@@ -30,6 +31,7 @@ from piper_kernels.weights.trellis._amd.gemv_int8 import (
 )
 
 from ...kernels._tile_helpers import (
+    _gluon_reduce_splitk_rows,
     _gluon_resolve_slot,
     _gluon_unpack_2d_tile_pid,
     _load_tile_lane,
@@ -57,16 +59,21 @@ def _store_moe_int8_row(
     n_valid,
     num_pairs,
     out_features,
+    write_raw_int32: gl.constexpr,
     is_splitk: gl.constexpr,
+    use_cg: gl.constexpr = False,
 ):
     """Finalize one MoE output scalar for ``(safe_pair, pid_n)`` or store Split-K INT32 partial."""
     total_i32 = gl.sum(acc, axis=0)
     valid = n_valid & pair_valid
-    if is_splitk:
-        partial_off = (
-            pid_k.to(gl.int64) * num_pairs.to(gl.int64) + safe_pair
-        ) * out_features + pid_n
-        gl.store(output_ptr + partial_off, total_i32, mask=valid)
+    if write_raw_int32:
+        base = (pid_k.to(gl.int64) * num_pairs.to(gl.int64) + safe_pair) if is_splitk else safe_pair
+        gl.store(
+            output_ptr + base * out_features + pid_n,
+            total_i32,
+            mask=valid,
+            cache_modifier=".cg" if use_cg else None,
+        )
     else:
         xs = gl.load(x_scale_ptr + m_idx, mask=pair_valid, other=0.0).to(gl.float32)
         rs = gl.load(row_scale_ptr + slot * rscale_slot_stride + pid_n, mask=n_valid, other=0.0).to(
@@ -109,6 +116,8 @@ def moe_trellis_int8_dot4_gemv_amd_kernel(
     tile_slots_ptr,
     tile_pair_ids_ptr,
     output_ptr,
+    partial_ptr,
+    done_cnt_ptr,
     out_features,
     blocks_per_row,
     bitstreams_bytes,
@@ -229,30 +238,51 @@ def moe_trellis_int8_dot4_gemv_amd_kernel(
         sparse_m=batched,
     )
 
+    fuse_splitk: gl.constexpr = (not per_expert_input) and is_splitk
+    write_raw_int32: gl.constexpr = per_expert_input or fuse_splitk
+    store_ptr = partial_ptr if fuse_splitk else output_ptr
     _store_moe_int8_row(
-        a0_0, x_scale_ptr, row_scale_ptr, output_ptr, slot, rscale_slot_stride, m0, sp0, v0,
-        pid_k, n0_safe, n0_in, num_pairs, out_features, is_splitk=is_splitk,
+        a0_0, x_scale_ptr, row_scale_ptr, store_ptr, slot, rscale_slot_stride, m0, sp0, v0,
+        pid_k, n0_safe, n0_in, num_pairs, out_features,
+        write_raw_int32=write_raw_int32, is_splitk=is_splitk, use_cg=fuse_splitk,
     )  # fmt: skip
     if block_m >= 2:  # noqa: SIM102 - constexpr outer guard
         if v1:
             _store_moe_int8_row(
-                a0_1, x_scale_ptr, row_scale_ptr, output_ptr, slot, rscale_slot_stride, m1, sp1,
-                v1, pid_k, n0_safe, n0_in, num_pairs, out_features, is_splitk=is_splitk,
+                a0_1, x_scale_ptr, row_scale_ptr, store_ptr, slot, rscale_slot_stride, m1, sp1,
+                v1, pid_k, n0_safe, n0_in, num_pairs, out_features,
+                write_raw_int32=write_raw_int32, is_splitk=is_splitk, use_cg=fuse_splitk,
             )  # fmt: skip
             if block_m >= 3:  # noqa: SIM102 - constexpr outer guard
                 if v2:
                     _store_moe_int8_row(
-                        a0_2, x_scale_ptr, row_scale_ptr, output_ptr, slot, rscale_slot_stride,
+                        a0_2, x_scale_ptr, row_scale_ptr, store_ptr, slot, rscale_slot_stride,
                         m2, sp2, v2, pid_k, n0_safe, n0_in, num_pairs, out_features,
-                        is_splitk=is_splitk,
+                        write_raw_int32=write_raw_int32, is_splitk=is_splitk, use_cg=fuse_splitk,
                     )  # fmt: skip
                     if block_m >= 4:  # noqa: SIM102 - constexpr outer guard
                         if v3:
                             _store_moe_int8_row(
-                                a0_3, x_scale_ptr, row_scale_ptr, output_ptr, slot,
+                                a0_3, x_scale_ptr, row_scale_ptr, store_ptr, slot,
                                 rscale_slot_stride, m3, sp3, v3, pid_k, n0_safe, n0_in,
-                                num_pairs, out_features, is_splitk=is_splitk,
+                                num_pairs, out_features,
+                                write_raw_int32=write_raw_int32, is_splitk=is_splitk,
+                                use_cg=fuse_splitk,
                             )  # fmt: skip
+    if fuse_splitk:
+        tile_id = pid_tile.to(gl.int64) * out_features + pid_n
+        if arrive_last_cta(done_cnt_ptr + tile_id, split_k, "hip", reset_on_last=True):
+            rs = gl.load(
+                row_scale_ptr + slot * rscale_slot_stride + n0_safe, mask=n0_in, other=0.0
+            ).to(gl.float32)
+            out64 = out_features.to(gl.int64)
+            lane_layout: gl.constexpr = gl.BlockedLayout([1], [32], [1], [0])
+            _gluon_reduce_splitk_rows(
+                partial_ptr, x_scale_ptr, rs, output_ptr, n0_safe.to(gl.int64), n0_in,
+                gl.zeros([32], dtype=gl.int32, layout=lane_layout),
+                out64, num_pairs.to(gl.int64) * out64, split_k,
+                (sp0, sp1, sp2, sp3), (m0, m1, m2, m3), (True, v1, v2, v3), block_m,
+            )  # fmt: skip
 
 
 @gluon.jit(

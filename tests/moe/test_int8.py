@@ -596,7 +596,7 @@ def test_gpu_launch_canary_int8() -> None:
         lambda: call_moe(x_up, w_narrow_sk, ids, wts, active_slots_hint=1)
     )
     assert "moe_int8_gemv_kernel" in sk_launches
-    assert "moe_splitk_reduce_kernel" in sk_launches
+    assert "moe_splitk_reduce_kernel" not in sk_launches
     assert "moe_int8_down_fused_kernel" in sk_launches
     assert_matches_reference(
         sk_out,
@@ -1359,7 +1359,7 @@ def test_gpu_small_batch_splitk_with_misses() -> None:
             lambda: call_moe(x2, w_narrow, ids2, wts2, expert_to_slot=slot_map, active_slots_hint=1)
         )
         assert "moe_int8_gemv_kernel" in launches2
-        assert "moe_splitk_reduce_kernel" in launches2
+        assert "moe_splitk_reduce_kernel" not in launches2
         assert_matches_reference(
             actual2,
             reference_for_weights(x2, w_narrow, ids2, wts2, expert_to_slot=slot_map),
@@ -1558,7 +1558,7 @@ def _select_m1_grid_y_splitk_shape(num_sms: int) -> tuple[int, int, int, int, in
 
 
 def _assert_m1_grid_y_splitk(ids: torch.Tensor, wts: torch.Tensor, top_k: int) -> None:
-    """Exercise flattened ``moe_splitk_reduce_kernel`` and guard ``up_partial`` peak VRAM."""
+    """Exercise flattened fused Split-K up-projection and guard ``up_partial`` peak VRAM."""
     num_sms = torch.cuda.get_device_properties(0).multi_processor_count
     if num_sms < 32:
         return
@@ -1583,7 +1583,7 @@ def _assert_m1_grid_y_splitk(ids: torch.Tensor, wts: torch.Tensor, top_k: int) -
     torch.cuda.synchronize()
     peak_delta = torch.cuda.max_memory_allocated() - baseline
     assert "moe_int8_gemv_kernel" in launches_sk
-    assert "moe_splitk_reduce_kernel" in launches_sk
+    assert "moe_splitk_reduce_kernel" not in launches_sk
     assert "moe_int8_activate_quant_kernel" in launches_sk
     # Guard against overlapping up_partial and down_partial allocations in _run_w8a8_chunk.
     up_partial_bytes = max(2, est_split_k_up) * top_k * (2 * sk_i) * 4

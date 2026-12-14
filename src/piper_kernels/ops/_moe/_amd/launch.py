@@ -22,7 +22,7 @@ from piper_kernels._triton.compiler import (
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights.trellis._amd import gemm_w8a8_compiler_options
 
-from .._launch import compile_gluon, opt_ptr
+from .._launch import alloc_fused_splitk_scratch, compile_gluon, opt_ptr
 from ..contracts import (
     MAX_GRID_Y,
     MoECompileInputs,
@@ -145,7 +145,7 @@ def _batched_opts(
         "block_m": spec.block_m,
         "nw": nw,
         "per_expert_input": spec.is_down,
-        "write_raw_int32": spec.is_down or is_splitk,
+        "write_raw_int32": spec.is_down,
         "is_splitk": is_splitk,
     }
     return const, {"num_warps": nw, **lds_only_fence_options(True)}, mode, nw, bn
@@ -160,7 +160,7 @@ def _gemv_1w_const(
         "batched": spec.batched,
         "has_slot_map": False if spec.batched else slot_map,
         "per_expert_input": spec.is_down,
-        "is_splitk": spec.is_down or is_splitk,
+        "is_splitk": is_splitk,
         "unroll_k": spec.unroll_k,
     }
 
@@ -257,13 +257,23 @@ def _launch_trellis_batched(
         operands.out_features, bn, grid_tiles, nw, pad_ctas=spec.coop_grid_pad_ctas
     )
     grid = (grid_n, grid_tiles, operands.split_k) if is_splitk else (grid_n, grid_tiles)
-    with device_context(x_q.device):
+    dev = x_q.device
+    with device_context(dev):
+        partial, done_cnt = alloc_fused_splitk_scratch(
+            dev,
+            enabled=(not spec.is_down) and is_splitk,
+            split_k=operands.split_k,
+            num_pairs=r.num_pairs,
+            out_features=operands.out_features,
+            num_tiles=triton.cdiv(operands.out_features, bn) * grid_tiles,
+        )
         moe_trellis_int8_batched_amd_kernel[grid](
             x_q.view(torch.uint32), operands.x_scale.reshape(-1), operands.qdata, bscales,
             operands.row_scale, operands.row_offsets, operands.slot_offsets, r.tile_slots,
-            r.tile_pair_ids, operands.output, operands.out_features, operands.qdata.numel(),
-            bscales.stride(0), operands.row_scale.stride(0), operands.row_offsets.stride(0),
-            r.top_k, grid_tiles, bpr, r.num_pairs, operands.split_k, **const, **opts,
+            r.tile_pair_ids, operands.output, partial, done_cnt, operands.out_features,
+            operands.qdata.numel(), bscales.stride(0), operands.row_scale.stride(0),
+            operands.row_offsets.stride(0), r.top_k, grid_tiles, bpr, r.num_pairs,
+            operands.split_k, **const, **opts,
         )  # fmt: skip
 
 
@@ -286,18 +296,28 @@ def launch_trellis_proj(operands: TrellisProjLaunchOperands, *, spec: AmdTrellis
     x_q = operands.x_q
     if x_q.data_ptr() % (8 if operands.block_size == 256 else 4) != 0:
         x_q = x_q.clone()
+    is_splitk = operands.split_k > 1
     grid = moe_2d_tile_grid(
         operands.out_features, grid_tiles, num_warps=1, is_amd_hip=True, split_k=operands.split_k
     )
-    const = _gemv_1w_const(spec, operands.block_size, r.has_slot_map, operands.split_k > 1)
-    with device_context(x_q.device):
+    const = _gemv_1w_const(spec, operands.block_size, r.has_slot_map, is_splitk)
+    dev = x_q.device
+    with device_context(dev):
+        partial, done_cnt = alloc_fused_splitk_scratch(
+            dev,
+            enabled=(not spec.is_down) and is_splitk,
+            split_k=operands.split_k,
+            num_pairs=r.num_pairs,
+            out_features=operands.out_features,
+            num_tiles=operands.out_features * grid_tiles,
+        )
         moe_trellis_int8_dot4_gemv_amd_kernel[grid](
             x_q.view(torch.uint32), operands.x_scale.reshape(-1), operands.qdata,
             operands.block_scales, operands.row_scale, operands.row_offsets, operands.slot_offsets,
             None if operands.batched else r.topk_ids_flat,
             None if operands.batched else r.expert_to_slot, r.tile_slots, r.tile_pair_ids,
-            operands.output, operands.out_features, bpr, operands.qdata.numel(),
-            operands.block_scales.stride(0), operands.row_scale.stride(0),
+            operands.output, partial, done_cnt, operands.out_features, bpr,
+            operands.qdata.numel(), operands.block_scales.stride(0), operands.row_scale.stride(0),
             operands.row_offsets.stride(0), r.num_experts, operands.num_slots, r.num_pairs,
             r.top_k, grid_tiles, operands.split_k, **const, num_warps=1,
         )  # fmt: skip
@@ -414,9 +434,8 @@ def compile_trellis_gemv(
     inp: MoECompileInputs,
 ) -> triton.compiler.CompiledKernel:
     """Compile the RDNA4 Gluon INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV kernel offline."""
-    out_ty = (
-        "*i32" if (spec.is_down or inp.is_splitk) else TRITON_FLOAT_POINTER_TYPES[logical_dtype]
-    )
+    out_ty = "*i32" if spec.is_down else TRITON_FLOAT_POINTER_TYPES[logical_dtype]
+    fuse_splitk = (not spec.is_down) and inp.is_splitk
     bpr = (inp.intermediate_size if spec.is_down else inp.hidden_size) // inp.block_size
     if spec.batched and spec.kind != "1w":
         const, opts, _, _, _ = _batched_opts(spec, inp.block_size, bpr, inp.is_splitk)
@@ -424,7 +443,13 @@ def compile_trellis_gemv(
             moe_trellis_int8_batched_amd_kernel,
             target,
             constexprs=const,
-            overrides={"tile_slots_ptr": "*i32", "tile_pair_ids_ptr": "*i32", "output_ptr": out_ty},
+            overrides={
+                "tile_slots_ptr": "*i32",
+                "tile_pair_ids_ptr": "*i32",
+                "output_ptr": out_ty,
+                "partial_ptr": opt_ptr(fuse_splitk, "*i32"),
+                "done_cnt_ptr": opt_ptr(fuse_splitk, "*i32"),
+            },
             options=opts,
             compile_fn=compile_fn,
         )
@@ -438,6 +463,8 @@ def compile_trellis_gemv(
             "tile_slots_ptr": opt_ptr(spec.batched, "*i32"),
             "tile_pair_ids_ptr": opt_ptr(spec.batched, "*i32"),
             "output_ptr": out_ty,
+            "partial_ptr": opt_ptr(fuse_splitk, "*i32"),
+            "done_cnt_ptr": opt_ptr(fuse_splitk, "*i32"),
         },
         num_warps=1,
         compile_fn=compile_fn,
