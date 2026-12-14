@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 
 import torch
+from lib.microbench import (
+    bench_cuda_us,
+    effective_bandwidth_gbs,
+    parse_dtype,
+    require_cuda_device,
+)
 
 from piper_kernels.ops import (
     causal_conv1d,
@@ -28,34 +34,10 @@ def _bench_us(
     iters: int = 100,
     cudagraph: bool = False,
 ) -> float:
-    for _ in range(warmup):
-        fn()
-    torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    if cudagraph:
-        graph = torch.cuda.CUDAGraph()
-        replay_batch = 10
-        with torch.cuda.graph(graph):
-            for _ in range(replay_batch):
-                fn()
-        torch.cuda.synchronize()
-        outer = max(1, iters // replay_batch)
-        start.record()
-        for _ in range(outer):
-            graph.replay()
-        end.record()
-        torch.cuda.synchronize()
-        return start.elapsed_time(end) * 1e3 / (outer * replay_batch)
-    start.record()
-    for _ in range(iters):
-        fn()
-    end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end) * 1e3 / iters
+    return bench_cuda_us(fn, warmup=warmup, iters=iters, cudagraph=cudagraph, graph_batch=10)
 
 
-def _bench_conv1d(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+def _bench_conv1d(device: torch.device, dtype: torch.dtype, *, cudagraph: bool = False) -> None:
     print(f"\n=== causal_conv1d ({dtype}) ===")
     cases = [
         ("GDN decode M=1", 1, 1, 8192, 4, 1, "silu", 0),
@@ -67,11 +49,11 @@ def _bench_conv1d(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
     ]
     for label, batch, seq_len, channels, k, d, act, ring_size in cases:
         state_len = (k - 1) * d
-        x = torch.randn(batch, seq_len, channels, device="cuda", dtype=dtype)
-        w = torch.randn(channels, k, device="cuda", dtype=dtype)
+        x = torch.randn(batch, seq_len, channels, device=device, dtype=dtype)
+        w = torch.randn(channels, k, device=device, dtype=dtype)
         buf_len = ring_size if ring_size > 0 else state_len
-        state = torch.randn(batch, buf_len, channels, device="cuda", dtype=dtype)
-        cpos = torch.zeros((batch,), device="cuda", dtype=torch.int32) if ring_size > 0 else None
+        state = torch.randn(batch, buf_len, channels, device=device, dtype=dtype)
+        cpos = torch.zeros((batch,), device=device, dtype=torch.int32) if ring_size > 0 else None
 
         with torch.inference_mode():
             triton_us = _bench_us(
@@ -104,14 +86,14 @@ def _bench_conv1d(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
             )
         elem = x.element_size()
         rw_bytes = (2 * batch * seq_len * channels + 2 * batch * state_len * channels) * elem
-        bw_gbs = rw_bytes / (triton_us * 1e-6) / 1e9
+        bw_gbs = effective_bandwidth_gbs(rw_bytes, triton_us)
         print(
             f"  {label:32s}: triton={triton_us:7.1f} us  ref={ref_us:8.1f} us  "
             f"speedup={ref_us / triton_us:5.1f}x  eff_bw={bw_gbs:6.1f} GB/s"
         )
 
 
-def _bench_rms_norm(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+def _bench_rms_norm(device: torch.device, dtype: torch.dtype, *, cudagraph: bool = False) -> None:
     print(f"\n=== rms_norm ({dtype}) ===")
     cases = [
         ("GDN gated sigmoid M=1 (48x128)", (1, 1, 48, 128), "sigmoid"),
@@ -121,8 +103,8 @@ def _bench_rms_norm(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
     ]
     for label, shape, gate_mode in cases:
         dim = shape[-1]
-        x = torch.randn(shape, device="cuda", dtype=dtype)
-        w = torch.randn(dim, device="cuda", dtype=dtype)
+        x = torch.randn(shape, device=device, dtype=dtype)
+        w = torch.randn(dim, device=device, dtype=dtype)
         gate = torch.randn_like(x) if gate_mode is not None else None
         gt = gate_mode or "silu"
 
@@ -149,7 +131,7 @@ def _bench_rms_norm(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
             )
         rw_mult = 3 if gate is not None else 2
         rw_bytes = (rw_mult * x.numel() + dim) * x.element_size()
-        bw_gbs = rw_bytes / (triton_us * 1e-6) / 1e9
+        bw_gbs = effective_bandwidth_gbs(rw_bytes, triton_us)
         print(
             f"  {label:36s}: triton={triton_us:7.1f} us  ref={ref_us:8.1f} us  "
             f"speedup={ref_us / triton_us:5.1f}x  eff_bw={bw_gbs:6.1f} GB/s"
@@ -157,11 +139,11 @@ def _bench_rms_norm(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
 
     print(f"\n=== rms_norm + in-place residual ({dtype}) ===")
     for dim in (4096, 5120, 8192):
-        w = torch.randn(dim, device="cuda", dtype=dtype)
+        w = torch.randn(dim, device=device, dtype=dtype)
         for rows in (1, 4, 512):
             # Scale delta down so repeated in-place replays stay finite in low precision.
-            x = torch.randn(rows, dim, device="cuda", dtype=dtype) * 1e-3
-            h_fused = torch.randn(rows, dim, device="cuda", dtype=dtype)
+            x = torch.randn(rows, dim, device=device, dtype=dtype) * 1e-3
+            h_fused = torch.randn(rows, dim, device=device, dtype=dtype)
             h_unfused = h_fused.clone()
             with torch.inference_mode():
                 fused_us = _bench_us(
@@ -181,16 +163,18 @@ def _bench_rms_norm(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
             )
 
 
-def _bench_fused_prepare_input(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+def _bench_fused_prepare_input(
+    device: torch.device, dtype: torch.dtype, *, cudagraph: bool = False
+) -> None:
     print(f"\n=== fused prepare_input (residual + rms_norm + ConvRot INT8, {dtype}) ===")
     for dim in (2048, 4096, 5120, 8192):
         w_i8 = ConvRotInt8Tensor.from_hp(
-            torch.randn(256, dim, device="cuda", dtype=dtype) * 0.05, group_size=256
+            torch.randn(256, dim, device=device, dtype=dtype) * 0.05, group_size=256
         )
-        nw = torch.randn(dim, device="cuda", dtype=dtype)
+        nw = torch.randn(dim, device=device, dtype=dtype)
         for rows in (1, 4, 512):
-            x = torch.randn(rows, dim, device="cuda", dtype=dtype) * 1e-3
-            h1 = torch.randn(rows, dim, device="cuda", dtype=dtype)
+            x = torch.randn(rows, dim, device=device, dtype=dtype) * 1e-3
+            h1 = torch.randn(rows, dim, device=device, dtype=dtype)
             h2 = h1.clone()
             h3 = h1.clone()
             with torch.inference_mode():
@@ -221,20 +205,20 @@ def _bench_fused_prepare_input(dtype: torch.dtype, *, cudagraph: bool = False) -
             )
 
 
-def _bench_grouped_hc(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+def _bench_grouped_hc(device: torch.device, dtype: torch.dtype, *, cudagraph: bool = False) -> None:
     print(f"\n=== Qwen4 grouped rms_norm & HC combine / gate_mix (G=4, {dtype}) ===")
     for h in (2048, 2560, 5120):
-        w4 = torch.randn(4, h, device="cuda", dtype=dtype)
+        w4 = torch.randn(4, h, device=device, dtype=dtype)
         w1_list = [w4[g].contiguous() for g in range(4)]
         for rows in (1, 4, 512):
-            x4 = torch.randn(rows, 4, h, device="cuda", dtype=dtype)
-            x1 = torch.randn(rows, h, device="cuda", dtype=dtype) * 1e-3
-            res_f = torch.randn(rows, 4, h, device="cuda", dtype=dtype)
+            x4 = torch.randn(rows, 4, h, device=device, dtype=dtype)
+            x1 = torch.randn(rows, h, device=device, dtype=dtype) * 1e-3
+            res_f = torch.randn(rows, 4, h, device=device, dtype=dtype)
             res_u = res_f.clone()
-            rs = torch.randn(rows, 4, device="cuda", dtype=dtype)
-            aux = torch.randn(rows, h, device="cuda", dtype=dtype) * 1e-3
-            ag = torch.randn(rows, 1, device="cuda", dtype=dtype)
-            gate_up = torch.randn(rows, 4 * h, device="cuda", dtype=dtype)
+            rs = torch.randn(rows, 4, device=device, dtype=dtype)
+            aux = torch.randn(rows, h, device=device, dtype=dtype) * 1e-3
+            ag = torch.randn(rows, 1, device=device, dtype=dtype)
+            gate_up = torch.randn(rows, 4 * h, device=device, dtype=dtype)
 
             with torch.inference_mode():
                 g4_us = _bench_us(
@@ -298,20 +282,20 @@ def _bench_grouped_hc(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                 f" | mix={mix_us:5.2f}us ({mix_ref_us / mix_us:4.2f}x vs eager)"
             )
 
-    _bench_hc_prepare(dtype, cudagraph=cudagraph)
+    _bench_hc_prepare(device, dtype, cudagraph=cudagraph)
     print(f"\n=== Qwen4 grouped prepare_input (G=4 -> K=4H, ConvRot INT8, {dtype}) ===")
     for h in (2048, 2560, 5120):
         w_q = ConvRotInt8Tensor.from_hp(
-            torch.randn(256, 4 * h, device="cuda", dtype=dtype) * 0.05, group_size=256
+            torch.randn(256, 4 * h, device=device, dtype=dtype) * 0.05, group_size=256
         )
-        nw = torch.randn(4, h, device="cuda", dtype=dtype)
+        nw = torch.randn(4, h, device=device, dtype=dtype)
         for rows in (1, 4, 512):
-            x4 = torch.randn(rows, 4, h, device="cuda", dtype=dtype)
-            x1 = torch.randn(rows, h, device="cuda", dtype=dtype) * 1e-3
-            res1 = torch.randn(rows, 4, h, device="cuda", dtype=dtype)
-            rs = torch.randn(rows, 4, device="cuda", dtype=dtype)
-            aux = torch.randn(rows, h, device="cuda", dtype=dtype) * 1e-3
-            ag = torch.randn(rows, 1, device="cuda", dtype=dtype)
+            x4 = torch.randn(rows, 4, h, device=device, dtype=dtype)
+            x1 = torch.randn(rows, h, device=device, dtype=dtype) * 1e-3
+            res1 = torch.randn(rows, 4, h, device=device, dtype=dtype)
+            rs = torch.randn(rows, 4, device=device, dtype=dtype)
+            aux = torch.randn(rows, h, device=device, dtype=dtype) * 1e-3
+            ag = torch.randn(rows, 1, device=device, dtype=dtype)
             no = torch.empty_like(res1)
             with torch.inference_mode():
                 two_op_us = _bench_us(
@@ -349,7 +333,7 @@ def _bench_grouped_hc(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
             )
 
 
-def _bench_hc_prepare(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+def _bench_hc_prepare(device: torch.device, dtype: torch.dtype, *, cudagraph: bool = False) -> None:
     print(f"\n=== Qwen4 fused hc_prepare (G=4, R=256, {dtype}, cold-DRAM >=256MB pool) ===")
     for h in (2048, 2560):
         flat = 4 * h
@@ -357,30 +341,30 @@ def _bench_hc_prepare(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
         dense_slabs = 32
         int8_slabs = 64
         w_dns = [
-            torch.randn(rank, flat, device="cuda", dtype=dtype) * 0.02 for _ in range(dense_slabs)
+            torch.randn(rank, flat, device=device, dtype=dtype) * 0.02 for _ in range(dense_slabs)
         ]
         w_ups = [
-            torch.randn(flat, rank, device="cuda", dtype=dtype) * 0.02 for _ in range(dense_slabs)
+            torch.randn(flat, rank, device=device, dtype=dtype) * 0.02 for _ in range(dense_slabs)
         ]
         w_injs = [
-            torch.randn(4, flat, device="cuda", dtype=dtype) * 0.02 for _ in range(int8_slabs)
+            torch.randn(4, flat, device=device, dtype=dtype) * 0.02 for _ in range(int8_slabs)
         ]
         wq_dns = [
             ConvRotInt8Tensor.from_hp(
-                torch.randn(rank, flat, device="cuda", dtype=dtype) * 0.02, group_size=64
+                torch.randn(rank, flat, device=device, dtype=dtype) * 0.02, group_size=64
             )
             for _ in range(int8_slabs)
         ]
         wq_ups = [
             ConvRotInt8Tensor.from_hp(
-                torch.randn(flat, rank, device="cuda", dtype=dtype) * 0.02, group_size=64
+                torch.randn(flat, rank, device=device, dtype=dtype) * 0.02, group_size=64
             )
             for _ in range(int8_slabs)
         ]
         for rows in (1, 4, 16, 32, 64, 128, 512):
             reps_dense = dense_slabs if rows <= 128 else 4
             reps_int8 = int8_slabs if rows <= 128 else 4
-            x4 = torch.randn(rows, 4, h, device="cuda", dtype=dtype)
+            x4 = torch.randn(rows, 4, h, device=device, dtype=dtype)
             xf = x4.reshape(rows, flat)
             with torch.inference_mode():
                 fused_us = (
@@ -434,7 +418,7 @@ def _bench_hc_prepare(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                 + 4 * flat * x4.element_size()
                 + rows * (flat + h + 4) * x4.element_size()
             )
-            int8_bw = int8_bytes / (int8_us * 1e-6) / 1e9
+            int8_bw = effective_bandwidth_gbs(int8_bytes, int8_us)
             print(
                 f"  4x{h:4d} M={rows:3d}: dense={fused_us:6.2f}us "
                 f"({eager_us / fused_us:4.2f}x eager) | int8={int8_us:6.2f}us "
@@ -442,7 +426,7 @@ def _bench_hc_prepare(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
             )
 
 
-def _bench_gdn(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+def _bench_gdn(device: torch.device, dtype: torch.dtype, *, cudagraph: bool = False) -> None:
     print(f"\n=== gated_delta_net ({dtype}) ===")
     cases = [
         ("Qwen4 decode M=1 (16->48, 128)", 1, 1, 16, 48, 128, 128, False),
@@ -453,29 +437,29 @@ def _bench_gdn(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
         ("Qwen4 prefill T=4096 (16->48)", 1, 4096, 16, 48, 128, 128, False),
     ]
     for label, batch, seq_len, h_k, h_v, d_k, d_v, with_pending in cases:
-        q = torch.randn(batch, seq_len, h_k, d_k, device="cuda", dtype=dtype)
-        k = torch.randn(batch, seq_len, h_k, d_k, device="cuda", dtype=dtype)
-        v = torch.randn(batch, seq_len, h_v, d_v, device="cuda", dtype=dtype)
+        q = torch.randn(batch, seq_len, h_k, d_k, device=device, dtype=dtype)
+        k = torch.randn(batch, seq_len, h_k, d_k, device=device, dtype=dtype)
+        v = torch.randn(batch, seq_len, h_v, d_v, device=device, dtype=dtype)
         g = -torch.nn.functional.softplus(
-            torch.randn(batch, seq_len, h_v, device="cuda", dtype=torch.float32)
+            torch.randn(batch, seq_len, h_v, device=device, dtype=torch.float32)
         )
-        beta = torch.sigmoid(torch.randn(batch, seq_len, h_v, device="cuda", dtype=torch.float32))
-        state = torch.randn(batch, h_v, d_k, d_v, device="cuda", dtype=torch.float32) * 0.1
-        pk = torch.randn(batch, 4, h_k, d_k, device="cuda", dtype=dtype) if with_pending else None
-        pv = torch.randn(batch, 4, h_v, d_v, device="cuda", dtype=dtype) if with_pending else None
+        beta = torch.sigmoid(torch.randn(batch, seq_len, h_v, device=device, dtype=torch.float32))
+        state = torch.randn(batch, h_v, d_k, d_v, device=device, dtype=torch.float32) * 0.1
+        pk = torch.randn(batch, 4, h_k, d_k, device=device, dtype=dtype) if with_pending else None
+        pv = torch.randn(batch, 4, h_v, d_v, device=device, dtype=dtype) if with_pending else None
         pg = (
             -torch.nn.functional.softplus(
-                torch.randn(batch, 4, h_v, device="cuda", dtype=torch.float32)
+                torch.randn(batch, 4, h_v, device=device, dtype=torch.float32)
             )
             if with_pending
             else None
         )
         pb = (
-            torch.sigmoid(torch.randn(batch, 4, h_v, device="cuda", dtype=torch.float32))
+            torch.sigmoid(torch.randn(batch, 4, h_v, device=device, dtype=torch.float32))
             if with_pending
             else None
         )
-        pl = torch.full((batch,), 3, device="cuda", dtype=torch.int32) if with_pending else None
+        pl = torch.full((batch,), 3, device=device, dtype=torch.int32) if with_pending else None
         commit = not with_pending
 
         iters = 100 if seq_len <= 16 else 25
@@ -530,11 +514,13 @@ def _bench_gdn(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
             + 2 * beta.numel() * beta.element_size()
             + state_rw_bytes
         )
-        bw_gbs = io_bytes / (triton_us * 1e-6) / 1e9
+        bw_gbs = effective_bandwidth_gbs(io_bytes, triton_us)
         print(f"  {label:36s}: triton={triton_us:7.1f} us  {ref_str}  eff_bw={bw_gbs:6.1f} GB/s")
 
 
-def _bench_decay_gates(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
+def _bench_decay_gates(
+    device: torch.device, dtype: torch.dtype, *, cudagraph: bool = False
+) -> None:
     print(f"\n=== softplus_decay_gates ({dtype}) ===")
     for label, shape in (
         ("GDN gates M=1 (H=48)", (1, 1, 48)),
@@ -542,10 +528,10 @@ def _bench_decay_gates(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
         ("GDN gates T=2048 (H=48)", (1, 2048, 48)),
         ("GDN gates T=2048 B=8 (H=48)", (8, 2048, 48)),
     ):
-        a = torch.randn(shape, device="cuda", dtype=dtype)
-        b = torch.randn(shape, device="cuda", dtype=dtype)
-        a_log = torch.randn(shape[-1], device="cuda", dtype=torch.float32) * 0.2
-        dt_bias = torch.randn(shape[-1], device="cuda", dtype=torch.float32) * 0.1
+        a = torch.randn(shape, device=device, dtype=dtype)
+        b = torch.randn(shape, device=device, dtype=dtype)
+        a_log = torch.randn(shape[-1], device=device, dtype=torch.float32) * 0.2
+        dt_bias = torch.randn(shape[-1], device=device, dtype=torch.float32) * 0.1
         with torch.inference_mode():
             triton_us = _bench_us(
                 lambda a_=a, b_=b, al_=a_log, dt_=dt_bias: softplus_decay_gates(a_, b_, al_, dt_),
@@ -560,14 +546,14 @@ def _bench_decay_gates(dtype: torch.dtype, *, cudagraph: bool = False) -> None:
                 cudagraph=cudagraph,
             )
         rw_bytes = 2 * a.numel() * a.element_size() + 2 * a.numel() * 4
-        bw_gbs = rw_bytes / (triton_us * 1e-6) / 1e9
+        bw_gbs = effective_bandwidth_gbs(rw_bytes, triton_us)
         print(
             f"  {label:36s}: triton={triton_us:7.1f} us  ref={ref_us:8.1f} us  "
             f"speedup={ref_us / triton_us:5.1f}x  eff_bw={bw_gbs:6.1f} GB/s"
         )
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Benchmark piper_kernels.ops recurrent operators")
     parser.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
     parser.add_argument("--cudagraph", action="store_true", help="Time inside CUDA Graph replay")
@@ -577,12 +563,11 @@ def main() -> None:
         default="all",
         help="Run a single operator group instead of all groups",
     )
-    args = parser.parse_args()
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA/ROCm GPU required for benchmarks/bench_recurrent.py")
-    dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
+    args = parser.parse_args(argv)
+    device = require_cuda_device("benchmarks/bench_recurrent.py")
+    dtype = parse_dtype(args.dtype)
     mode = "CUDA Graph" if args.cudagraph else "eager"
-    print(f"Device: {torch.cuda.get_device_name(0)} | PyTorch {torch.__version__} | {mode}")
+    print(f"Device: {torch.cuda.get_device_name(device)} | PyTorch {torch.__version__} | {mode}")
     op_runners = {
         "conv1d": _bench_conv1d,
         "rms_norm": _bench_rms_norm,
@@ -593,8 +578,9 @@ def main() -> None:
     }
     selected = tuple(op_runners) if args.op == "all" else (args.op,)
     for name in selected:
-        op_runners[name](dtype, cudagraph=args.cudagraph)
+        op_runners[name](device, dtype, cudagraph=args.cudagraph)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

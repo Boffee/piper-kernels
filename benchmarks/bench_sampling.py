@@ -3,74 +3,19 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import torch
-from triton import knobs as triton_knobs
+from lib.microbench import (
+    MIB,
+    bench_cuda_ring_us,
+    cold_pool_size,
+    effective_bandwidth_gbs,
+    record_triton_launches,
+    require_cuda_device,
+)
 
 from piper_kernels.ops import speculative_verify, top_k_top_p_sample
-
-
-def _capture_launched_kernels(fn: Callable[[], object]) -> list[str]:
-    launched: list[str] = []
-    runtime_knobs = triton_knobs.runtime
-    prev = runtime_knobs.launch_enter_hook
-
-    def _hook(meta: object) -> None:
-        get_fn = getattr(meta, "get", None)
-        if callable(get_fn):
-            data = get_fn()
-            if isinstance(data, dict) and "name" in data:
-                launched.append(str(data["name"]))
-
-    runtime_knobs.launch_enter_hook = _hook  # type: ignore[assignment]
-    try:
-        fn()
-    finally:
-        runtime_knobs.launch_enter_hook = prev
-    return launched
-
-
-def _cold_pool_count(bytes_per_call: int, *, min_pool_mb: int = 320) -> int:
-    """Choose ring pool length > 2.5x RTX 5090 96 MiB L2 (320 MiB) for cold-DRAM timing."""
-    return max(2, (min_pool_mb * 1024 * 1024 + bytes_per_call - 1) // max(1, bytes_per_call))
-
-
-def _bench_ring_us(
-    fns: list[Callable[[], object]],
-    *,
-    warmup: int = 4,
-    iters: int = 40,
-    cudagraph: bool = True,
-) -> float:
-    n_pool = len(fns)
-    for i in range(warmup):
-        fns[i % n_pool]()
-    torch.cuda.synchronize()
-    if cudagraph:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            for fn in fns:
-                fn()
-        torch.cuda.synchronize()
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        replays = max(1, (iters + n_pool - 1) // n_pool)
-        start.record()
-        for _ in range(replays):
-            graph.replay()
-        end.record()
-        torch.cuda.synchronize()
-        return start.elapsed_time(end) * 1e3 / (replays * n_pool)
-
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for i in range(iters):
-        fns[i % n_pool]()
-    end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end) * 1e3 / iters
 
 
 def _naive_pytorch_sample(
@@ -114,9 +59,14 @@ def _naive_pytorch_verify_greedy(
 
 
 def _run_sample_bench(
-    vocab_size: int, batches: list[int], *, cudagraph: bool, min_pool_mb: int
+    device: torch.device,
+    vocab_size: int,
+    batches: list[int],
+    *,
+    cudagraph: bool,
+    min_pool_mb: int,
 ) -> None:
-    dev = torch.device("cuda:0")
+    dev = device
     mode = "cudagraph" if cudagraph else "eager"
     gpu_name = torch.cuda.get_device_name(dev)
     print(f"\n=== top_k_top_p_sample V={vocab_size} bf16 ({mode}, {gpu_name}) ===")
@@ -127,7 +77,7 @@ def _run_sample_bench(
     packed_words = (vocab_size + 31) // 32
     for b in batches:
         bytes_per = b * (vocab_size * 2 + packed_words * 4)
-        n_pool = _cold_pool_count(bytes_per, min_pool_mb=min_pool_mb)
+        n_pool = cold_pool_size(bytes_per, min_pool_mb * MIB, min_pool=2)
         logits_pool = [
             torch.randn(b, vocab_size, device=dev, dtype=torch.bfloat16) for _ in range(n_pool)
         ]
@@ -168,10 +118,10 @@ def _run_sample_bench(
         ]
         # Warm up and verify exact Triton kernel launches.
         triton_fns[0]()
-        launched = _capture_launched_kernels(triton_fns[0])
-        triton_us = _bench_ring_us(triton_fns, cudagraph=cudagraph)
-        torch_us = _bench_ring_us(torch_fns, cudagraph=cudagraph)
-        gb_s = bytes_per / (triton_us * 1e-6) / 1e9
+        launched = record_triton_launches(triton_fns[0])
+        triton_us = bench_cuda_ring_us(triton_fns, cudagraph=cudagraph)
+        torch_us = bench_cuda_ring_us(torch_fns, cudagraph=cudagraph)
+        gb_s = effective_bandwidth_gbs(bytes_per, triton_us)
         print(
             f"{b:4d} {triton_us:10.2f} {gb_s:8.1f} {torch_us:11.2f} "
             f"{torch_us / triton_us:7.2f}x  {launched}"
@@ -179,13 +129,14 @@ def _run_sample_bench(
 
 
 def _run_verify_bench(
+    device: torch.device,
     vocab_size: int,
     shapes: list[tuple[int, int]],
     *,
     cudagraph: bool,
     min_pool_mb: int,
 ) -> None:
-    dev = torch.device("cuda:0")
+    dev = device
     mode = "cudagraph" if cudagraph else "eager"
     gpu_name = torch.cuda.get_device_name(dev)
     print(f"\n=== speculative_verify V={vocab_size} bf16 ({mode}, {gpu_name}) ===")
@@ -196,7 +147,7 @@ def _run_verify_bench(
     packed_words = (vocab_size + 31) // 32
     for b, k in shapes:
         bytes_per = b * (k + 1) * vocab_size * 2 + b * packed_words * 4
-        n_pool = _cold_pool_count(bytes_per, min_pool_mb=min_pool_mb)
+        n_pool = cold_pool_size(bytes_per, min_pool_mb * MIB, min_pool=2)
         tlog_pool = [
             torch.randn(b, k + 1, vocab_size, device=dev, dtype=torch.bfloat16)
             for _ in range(n_pool)
@@ -244,11 +195,11 @@ def _run_verify_bench(
             for x in tlog_pool
         ]
         stoch_fns[0]()
-        launched = _capture_launched_kernels(stoch_fns[0])
-        stoch_us = _bench_ring_us(stoch_fns, cudagraph=cudagraph)
-        greedy_us = _bench_ring_us(greedy_fns, cudagraph=cudagraph)
-        pt_us = _bench_ring_us(pt_fns, cudagraph=cudagraph)
-        gb_s = bytes_per / (stoch_us * 1e-6) / 1e9
+        launched = record_triton_launches(stoch_fns[0])
+        stoch_us = bench_cuda_ring_us(stoch_fns, cudagraph=cudagraph)
+        greedy_us = bench_cuda_ring_us(greedy_fns, cudagraph=cudagraph)
+        pt_us = bench_cuda_ring_us(pt_fns, cudagraph=cudagraph)
+        gb_s = effective_bandwidth_gbs(bytes_per, stoch_us)
         label = f"{b}xK{k}"
         print(
             f"{label:>9s} {stoch_us:10.2f} {greedy_us:10.2f} {gb_s:8.1f} "
@@ -267,9 +218,11 @@ def _make_confident_logits(
     return x
 
 
-def _run_regime_bench(vocab_size: int, *, cudagraph: bool, min_pool_mb: int) -> None:
+def _run_regime_bench(
+    device: torch.device, vocab_size: int, *, cudagraph: bool, min_pool_mb: int
+) -> None:
     """Benchmark realistic confident LLM logits (#625) and forced/mixed fallbacks (#626)."""
-    dev = torch.device("cuda:0")
+    dev = device
     mode = "cudagraph" if cudagraph else "eager"
     gpu_name = torch.cuda.get_device_name(dev)
     print(f"\n=== Confident-LLM & Fallback Regimes V={vocab_size} bf16 ({mode}, {gpu_name}) ===")
@@ -281,11 +234,11 @@ def _run_regime_bench(vocab_size: int, *, cudagraph: bool, min_pool_mb: int) -> 
         call: Callable[[torch.Tensor], object],
     ) -> float:
         bytes_per = b * vocab_size * 2
-        n_pool = _cold_pool_count(bytes_per, min_pool_mb=min_pool_mb)
+        n_pool = cold_pool_size(bytes_per, min_pool_mb * MIB, min_pool=2)
         pool = [make_x(b) for _ in range(n_pool)]
         fns: list[Callable[[], object]] = [(lambda x=x: call(x)) for x in pool]
         fns[0]()
-        return _bench_ring_us(fns, cudagraph=cudagraph, iters=20)
+        return bench_cuda_ring_us(fns, cudagraph=cudagraph, min_calls=20)
 
     cases: list[tuple[str, Callable[[int], torch.Tensor], Callable[[torch.Tensor], object]]] = [
         (
@@ -363,7 +316,7 @@ def _run_regime_bench(vocab_size: int, *, cudagraph: bool, min_pool_mb: int) -> 
 
     # speculative_verify 64xK3 confident (#625) and flat k=100 fallback (#626).
     dt = torch.zeros(64, 3, device=dev, dtype=torch.int64)
-    n_vpool = _cold_pool_count(64 * 4 * vocab_size * 2, min_pool_mb=min_pool_mb)
+    n_vpool = cold_pool_size(64 * 4 * vocab_size * 2, min_pool_mb * MIB, min_pool=2)
     v_conf_pool = [
         _make_confident_logits((64, 4, vocab_size), device=dev, multi_winner=True)
         for _ in range(n_vpool)
@@ -390,32 +343,39 @@ def _run_regime_bench(vocab_size: int, *, cudagraph: bool, min_pool_mb: int) -> 
     ]
     v_conf_fns[0]()
     v_flat_fns[0]()
-    tv_conf = _bench_ring_us(v_conf_fns, cudagraph=cudagraph, iters=12)
-    tv_flat = _bench_ring_us(v_flat_fns, cudagraph=cudagraph, iters=12)
+    tv_conf = bench_cuda_ring_us(v_conf_fns, cudagraph=cudagraph, min_calls=12)
+    tv_flat = bench_cuda_ring_us(v_flat_fns, cudagraph=cudagraph, min_calls=12)
     print(f"{'verify 64xK3 confident (T=0.8, k=20, p=0.9)':48s} {'-':>10s} {tv_conf:10.2f}")
     print(f"{'verify 64xK3 flat fb (T=1.5, k=100, p=0.98)':48s} {'-':>10s} {tv_flat:10.2f}")
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cudagraph", action="store_true", help="Measure inside CUDA Graph replay")
     parser.add_argument(
         "--vocab", type=int, default=151936, help="Vocabulary size (e.g. 151936, 248320)"
     )
     parser.add_argument("--pool-mb", type=int, default=320, help="Cold-DRAM ring pool size in MiB")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    device = require_cuda_device("benchmarks/bench_sampling.py")
 
     _run_sample_bench(
-        args.vocab, [1, 2, 4, 8, 16, 32, 64], cudagraph=args.cudagraph, min_pool_mb=args.pool_mb
+        device,
+        args.vocab,
+        [1, 2, 4, 8, 16, 32, 64],
+        cudagraph=args.cudagraph,
+        min_pool_mb=args.pool_mb,
     )
     _run_verify_bench(
+        device,
         args.vocab,
         [(1, 3), (1, 5), (4, 3), (16, 3), (32, 3), (64, 3)],
         cudagraph=args.cudagraph,
         min_pool_mb=args.pool_mb,
     )
-    _run_regime_bench(args.vocab, cudagraph=args.cudagraph, min_pool_mb=args.pool_mb)
+    _run_regime_bench(device, args.vocab, cudagraph=args.cudagraph, min_pool_mb=args.pool_mb)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

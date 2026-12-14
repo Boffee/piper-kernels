@@ -13,7 +13,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from .cases import Conv3DCase, FFNCase, LinearCase
 from .inputs import normal_tensor, sample_indices
-from .providers import Implementation, Operation
+from .providers import Implementation, Operation, supports_native_backend
 from .quality import QualityCheck, QualityMetrics, measure_quality, validate_output_metadata
 
 # Optional format and kernel imports stay inside the selected implementation.
@@ -62,24 +62,8 @@ def _support(
     if device.type != "cuda" or not torch.cuda.is_available():
         return "native implementation requires a supported CUDA or ROCm accelerator"
     target = AcceleratorTarget.from_device(device)
-    if convolution:
-        from piper_kernels.ops._conv3d.convrot.int8._amd.tuning import (
-            resolve_arch_tuning as resolve_amd_conv3d,
-        )
-        from piper_kernels.ops._conv3d.convrot.int8._nvidia.tuning import (
-            resolve_arch_tuning as resolve_nv_conv3d,
-        )
-
-        supported = (resolve_nv_conv3d(target) or resolve_amd_conv3d(target)) is not None
-    else:
-        from piper_kernels.ops._linear.convrot.int8._amd.tuning import (
-            resolve_arch_tuning as resolve_amd_linear,
-        )
-        from piper_kernels.ops._linear.convrot.int8._nvidia.tuning import (
-            resolve_arch_tuning as resolve_nv_linear,
-        )
-
-        supported = (resolve_nv_linear(target) or resolve_amd_linear(target)) is not None
+    backend = "convrot_int8_conv3d" if convolution else "convrot_int8_linear"
+    supported = supports_native_backend(backend, target)
     return None if supported else "no native ConvRot INT8 backend for this accelerator"
 
 

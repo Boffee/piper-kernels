@@ -3,49 +3,21 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Sequence
 
 import torch
-from triton import knobs as triton_knobs
+from lib.microbench import (
+    bench_cuda_us,
+    parse_dtype,
+    record_triton_launches,
+    require_cuda_device,
+)
 
 from piper_kernels.attention import (
     SparseIndexerKeyCache,
     sparse_indexer_topk,
     update_sparse_indexer_keys_,
 )
-
-
-def _bench_us(
-    fn: Callable[[], object],
-    *,
-    warmup: int = 10,
-    iters: int = 40,
-    cudagraph: bool = False,
-) -> float:
-    for _ in range(warmup):
-        fn()
-    torch.cuda.synchronize()
-    if cudagraph:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            fn()
-        torch.cuda.synchronize()
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        start.record()
-        for _ in range(iters):
-            graph.replay()
-        end.record()
-        torch.cuda.synchronize()
-        return start.elapsed_time(end) * 1e3 / iters
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(iters):
-        fn()
-    end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end) * 1e3 / iters
 
 
 def _naive_pytorch_topk(
@@ -66,9 +38,13 @@ def _naive_pytorch_topk(
 
 
 def _bench_indexer_suite(
-    dtype: torch.dtype, *, key_dtype: torch.dtype | None = None, cudagraph: bool = False
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    key_dtype: torch.dtype | None = None,
+    cudagraph: bool = False,
 ) -> None:
-    dev = torch.device("cuda:0")
+    dev = device
     resolved_key_dtype = dtype if key_dtype is None else key_dtype
     mode = "cudagraph" if cudagraph else "eager"
     dtype_label = (
@@ -130,7 +106,7 @@ def _bench_indexer_suite(
         scale = d_idx**-0.5
 
         with torch.inference_mode():
-            triton_us = _bench_us(
+            triton_us = bench_cuda_us(
                 lambda q_=q, k_=k, ks_=k_scales, tk_=top_k, w_=w, kg_=k_group, qo_=q_off: (
                     sparse_indexer_topk(
                         q_,
@@ -151,7 +127,7 @@ def _bench_indexer_suite(
             # Skip naive baseline when intermediate [1, Q, H, K_blocks] FP32 exceeds 1 GiB.
             naive_bytes = seq_q * h_idx * k_blocks * 4
             if naive_bytes <= 1024 * 1024 * 1024:
-                naive_us = _bench_us(
+                naive_us = bench_cuda_us(
                     lambda q_=q, k_=k_naive, tk_=top_k, w_=w, sc_=scale: _naive_pytorch_topk(
                         q_, k_, tk_, head_weights=w_, scale=sc_
                     ),
@@ -169,9 +145,13 @@ def _bench_indexer_suite(
 
 
 def _bench_key_compression(
-    dtype: torch.dtype, *, cache_dtype: torch.dtype | None = None, cudagraph: bool = False
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    cache_dtype: torch.dtype | None = None,
+    cudagraph: bool = False,
 ) -> None:
-    dev = torch.device("cuda:0")
+    dev = device
     resolved_cache_dtype = dtype if cache_dtype is None else cache_dtype
     mode = "cudagraph" if cudagraph else "eager"
     dtype_label = (
@@ -242,30 +222,18 @@ def _bench_key_compression(
                 raw_, cache_, cos=cos_, sin=sin_, norm_weight=nw_, commit=commit_
             )
 
-        launched: list[str] = []
-
-        def _on_launch(metadata: object, out: list[str] = launched) -> None:
-            get_fn = getattr(metadata, "get", None)
-            data = get_fn() if callable(get_fn) else None
-            if isinstance(data, dict) and "name" in data:
-                out.append(str(data["name"]))
-
         with torch.inference_mode():
             run_step()
             torch.cuda.synchronize()
-            triton_knobs.runtime.launch_enter_hook.add(_on_launch)
-            try:
-                run_step()
-            finally:
-                triton_knobs.runtime.launch_enter_hook.remove(_on_launch)
-            us = _bench_us(run_step, warmup=5, iters=30, cudagraph=cudagraph)
+            launched = record_triton_launches(run_step)
+            us = bench_cuda_us(run_step, warmup=5, iters=30, cudagraph=cudagraph)
         print(
             f"{label:44s} {k_group:3d} {seq_len:6d} {d_idx:4d} {commit!s:>6s} "
             f"{len(launched):3d} {us:10.2f}"
         )
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dtype", choices=("bf16", "fp16", "fp32", "int8"), default="bf16")
     parser.add_argument(
@@ -273,16 +241,19 @@ def main() -> None:
         action="store_true",
         help="Time replayed CUDA Graphs instead of eager host launches.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    device = require_cuda_device("benchmarks/bench_sparse_indexer.py")
     if args.dtype == "int8":
-        _bench_indexer_suite(torch.bfloat16, key_dtype=torch.int8, cudagraph=args.cudagraph)
-        _bench_key_compression(torch.bfloat16, cache_dtype=torch.int8, cudagraph=args.cudagraph)
+        _bench_indexer_suite(device, torch.bfloat16, key_dtype=torch.int8, cudagraph=args.cudagraph)
+        _bench_key_compression(
+            device, torch.bfloat16, cache_dtype=torch.int8, cudagraph=args.cudagraph
+        )
     else:
-        dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
-        dtype = dtype_map[args.dtype]
-        _bench_indexer_suite(dtype, cudagraph=args.cudagraph)
-        _bench_key_compression(dtype, cudagraph=args.cudagraph)
+        dtype = parse_dtype(args.dtype)
+        _bench_indexer_suite(device, dtype, cudagraph=args.cudagraph)
+        _bench_key_compression(device, dtype, cudagraph=args.cudagraph)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

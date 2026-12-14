@@ -1,25 +1,13 @@
-"""Shared timing terminology and Triton timing integration."""
+"""Shared timing terminology and synchronized wall-clock benchmarking."""
 
 from __future__ import annotations
 
-import importlib
 import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Protocol, cast
-
-
-class _TritonTesting(Protocol):
-    def do_bench(
-        self,
-        function: Callable[[], Any],
-        *,
-        warmup: int,
-        rep: int,
-        quantiles: list[float],
-    ) -> Sequence[float]: ...
+from typing import Any
 
 
 class ClockDomain(StrEnum):
@@ -60,13 +48,6 @@ class Timing:
             p80_ms=_linear_quantile(ordered, 0.8),
             clock=clock,
             sample_count=len(samples_ms),
-        )
-
-    def display(self, precision: int = 3) -> str:
-        """Format p50 followed by the p20/p80 interval."""
-        return (
-            f"{self.median_ms:.{precision}f} "
-            f"[{self.p20_ms:.{precision}f}, {self.p80_ms:.{precision}f}]"
         )
 
     def as_dict(self) -> dict[str, float | str | None]:
@@ -119,27 +100,3 @@ def synchronized_wall_benchmark(
         measured_ms += elapsed_ms
 
     return Timing.from_samples(samples, ClockDomain.SYNCHRONIZED_WALL)
-
-
-def triton_benchmark(
-    function: Callable[[], Any],
-    warmup_ms: int,
-    measurement_time_ms: int,
-) -> Timing:
-    """Measure device-stream latency with Triton's GPU-event benchmark helper."""
-    if warmup_ms < 0 or measurement_time_ms <= 0:
-        raise ValueError("warmup must be non-negative and measurement time must be positive")
-
-    testing = cast(_TritonTesting, importlib.import_module("triton.testing"))
-    median, p20, p80 = testing.do_bench(
-        function,
-        warmup=warmup_ms,
-        rep=measurement_time_ms,
-        quantiles=[0.5, 0.2, 0.8],
-    )
-    return Timing(
-        float(median),
-        float(p20),
-        float(p80),
-        clock=ClockDomain.DEVICE_EVENT,
-    )

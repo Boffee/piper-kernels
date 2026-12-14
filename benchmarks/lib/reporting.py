@@ -94,41 +94,29 @@ def _json_safe(value: object) -> JSONValue:
     return result
 
 
-def add_output_arguments(
-    parser: argparse.ArgumentParser,
-    *,
-    option_prefix: str | None = None,
-    record_name: str = "result",
-) -> None:
-    """Add optional JSON and JSONL output arguments, with an optional prefix."""
-    option_stem = "" if option_prefix is None else f"{option_prefix}-"
-    destination_stem = "" if option_prefix is None else f"{option_prefix}_"
+def add_output_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add optional JSON and JSONL output arguments."""
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
-        f"--{option_stem}json",
-        dest=f"{destination_stem}json",
+        "--json",
+        dest="json",
         type=Path,
         metavar="PATH",
-        help=f"write all {record_name} records as a JSON array",
+        help="write all result records as a JSON array",
     )
     group.add_argument(
-        f"--{option_stem}jsonl",
-        dest=f"{destination_stem}jsonl",
+        "--jsonl",
+        dest="jsonl",
         type=Path,
         metavar="PATH",
-        help=f"write one {record_name} record per JSON line",
+        help="write one result record per JSON line",
     )
 
 
-def output_target(
-    arguments: argparse.Namespace,
-    *,
-    option_prefix: str | None = None,
-) -> OutputTarget | None:
+def output_target(arguments: argparse.Namespace) -> OutputTarget | None:
     """Resolve arguments populated by :func:`add_output_arguments`."""
-    destination_stem = "" if option_prefix is None else f"{option_prefix}_"
-    json_path = getattr(arguments, f"{destination_stem}json", None)
-    jsonl_path = getattr(arguments, f"{destination_stem}jsonl", None)
+    json_path = getattr(arguments, "json", None)
+    jsonl_path = getattr(arguments, "jsonl", None)
     if json_path is not None:
         return OutputTarget(json_path, OutputFormat.JSON)
     if jsonl_path is not None:

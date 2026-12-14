@@ -2,7 +2,7 @@ import math
 
 import pytest
 import torch
-from lib.quality import measure_quality, measure_saturation
+from lib.quality import measure_quality
 
 
 def test_quality_metrics_have_expected_definitions() -> None:
@@ -124,16 +124,6 @@ def test_quality_distinguishes_nonfinite_values() -> None:
     assert quality.actual_nonfinite_count == 6
     assert quality.reference_nonfinite_count == 6
     assert quality.nonfinite_mismatch_count == 3
-
-
-def test_saturation_counts_both_quantizer_endpoints() -> None:
-    saturation = measure_saturation(torch.tensor([-128, -1, 0, 127, 127]), -128, 127)
-
-    assert saturation.minimum_count == 1
-    assert saturation.maximum_count == 2
-    assert saturation.count == 3
-    assert saturation.total_count == 5
-    assert saturation.fraction == pytest.approx(0.6)
 
 
 def test_quality_rejects_shape_mismatch() -> None:

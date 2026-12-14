@@ -9,18 +9,6 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperAttention, piper_attention
-from piper_kernels.attention._piper._amd.tuning import (
-    resolve_arch_tuning as resolve_amd_piper_tuning,
-)
-from piper_kernels.attention._piper._nvidia.tuning import (
-    resolve_arch_tuning as resolve_nvidia_piper_tuning,
-)
-from piper_kernels.attention._sparse_piper._amd.tuning import (
-    resolve_arch_tuning as resolve_amd_sparse_tuning,
-)
-from piper_kernels.attention._sparse_piper._nvidia.tuning import (
-    resolve_arch_tuning as resolve_nvidia_sparse_tuning,
-)
 from piper_kernels.attention._sparse_piper.reference import prepare_reference_sparse_attention
 
 from .attention import (
@@ -33,19 +21,9 @@ from .attention import (
 )
 from .cases import AttentionCase
 from .inputs import sample_indices
-from .providers import Implementation, Operation
+from .providers import Implementation, Operation, supports_native_backend
 from .quality import QualityCheck, measure_quality, validate_output_metadata
 from .sparse_piper import reference_prepared_query
-
-
-def supports_piper(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` has a native dense Piper Attention backend."""
-    return (resolve_nvidia_piper_tuning(target) or resolve_amd_piper_tuning(target)) is not None
-
-
-def supports_sparse_piper(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` has a native block-sparse Piper Attention backend."""
-    return (resolve_nvidia_sparse_tuning(target) or resolve_amd_sparse_tuning(target)) is not None
 
 
 def make_inputs(case: AttentionCase, device: torch.device) -> AttentionInputs:
@@ -238,7 +216,7 @@ def implementations(case: AttentionCase, device: torch.device) -> list[Implement
             reason = "Sparse Piper supports non-causal self-attention only"
         elif case.sequence < 64:
             reason = "Sparse Piper requires at least one complete K64 block"
-        elif not supports_sparse_piper(target):
+        elif not supports_native_backend("sparse_piper", target):
             reason = "No native sparse Piper backend for this device and installation"
         return [
             Implementation(
@@ -248,7 +226,7 @@ def implementations(case: AttentionCase, device: torch.device) -> list[Implement
 
     piper_reason = (
         None
-        if supports_piper(target)
+        if supports_native_backend("piper", target)
         else "No native Piper backend for this device and installation"
     )
     has_window = case.window_left is not None or case.window_right is not None

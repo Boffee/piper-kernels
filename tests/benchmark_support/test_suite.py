@@ -5,10 +5,12 @@ import pytest
 import torch
 from lib import suite
 from lib.cases import CATALOG_VERSION, diagnostic_cases, named_case, select_cases, standard_cases
-from lib.providers import Implementation, Operation
+from lib.providers import Implementation, NativeBackend, Operation, supports_native_backend
 from lib.quality import QualityCheck, measure_quality
 from lib.suite import Measurement, run_implementation
 from lib.timing import ClockDomain, Timing
+
+from piper_kernels._triton.targets import AcceleratorTarget
 
 
 def _quality(output):
@@ -255,3 +257,23 @@ def test_compiled_implementation_resets_compiler_cache_on_exit(monkeypatch, envi
     )
     assert failed.status == "failed"
     assert resets == 2
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "piper",
+        "sparse_piper",
+        "convrot_int8_linear",
+        "convrot_int8_conv3d",
+        "convrot_int8_piper",
+        "convrot_int8_sparse_piper",
+    ],
+)
+def test_supports_native_backend_resolves_all_suite_backends(backend: NativeBackend) -> None:
+    cpu = AcceleratorTarget.from_device(torch.device("cpu"))
+    sm120 = AcceleratorTarget(backend="cuda", architecture="sm120")
+    rdna4 = AcceleratorTarget(backend="hip", architecture="gfx1201")
+    assert not supports_native_backend(backend, cpu)
+    assert supports_native_backend(backend, sm120)
+    assert supports_native_backend(backend, rdna4)

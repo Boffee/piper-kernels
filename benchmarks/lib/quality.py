@@ -1,4 +1,4 @@
-"""Numerical quality and quantizer-saturation metrics."""
+"""Numerical quality metrics for benchmark outputs."""
 
 from __future__ import annotations
 
@@ -24,35 +24,6 @@ def validate_output_metadata(
 
 
 @dataclass(frozen=True, slots=True)
-class QuantizerSaturation:
-    """Counts at the minimum and maximum values of a quantized representation."""
-
-    minimum_count: int
-    maximum_count: int
-    total_count: int
-
-    @property
-    def count(self) -> int:
-        """Return the combined number of saturated values."""
-        return self.minimum_count + self.maximum_count
-
-    @property
-    def fraction(self) -> float:
-        """Return the fraction of values at either endpoint."""
-        return self.count / self.total_count if self.total_count else 0.0
-
-    def as_dict(self) -> dict[str, int | float]:
-        """Return stable machine-readable field names."""
-        return {
-            "minimum_count": self.minimum_count,
-            "maximum_count": self.maximum_count,
-            "count": self.count,
-            "total_count": self.total_count,
-            "fraction": self.fraction,
-        }
-
-
-@dataclass(frozen=True, slots=True)
 class QualityMetrics:
     """Model-neutral comparison metrics for an actual and reference tensor."""
 
@@ -65,7 +36,6 @@ class QualityMetrics:
     actual_nonfinite_count: int
     reference_nonfinite_count: int
     nonfinite_mismatch_count: int
-    saturation: Mapping[str, QuantizerSaturation] = field(default_factory=dict)
 
     def validate(self, relative_l2_limit: float, reference: str) -> None:
         """Reject nonfinite comparisons and errors above an explicit benchmark bound."""
@@ -77,7 +47,7 @@ class QualityMetrics:
                 f"{relative_l2_limit:.6g} against {reference}"
             )
 
-    def as_dict(self) -> dict[str, float | int | dict[str, dict[str, int | float]]]:
+    def as_dict(self) -> dict[str, float | int]:
         """Return stable machine-readable field names."""
         return {
             "mean_absolute_error": self.mean_absolute_error,
@@ -89,7 +59,6 @@ class QualityMetrics:
             "actual_nonfinite_count": self.actual_nonfinite_count,
             "reference_nonfinite_count": self.reference_nonfinite_count,
             "nonfinite_mismatch_count": self.nonfinite_mismatch_count,
-            "saturation": {name: value.as_dict() for name, value in self.saturation.items()},
         }
 
 
@@ -115,19 +84,6 @@ class QualityCheck:
             "metrics": self.metrics.as_dict(),
             "comparisons": {name: value.as_dict() for name, value in self.comparisons.items()},
         }
-
-
-def measure_saturation(
-    values: torch.Tensor,
-    minimum: int | float,
-    maximum: int | float,
-) -> QuantizerSaturation:
-    """Count quantized values equal to the representation endpoints."""
-    return QuantizerSaturation(
-        minimum_count=int(torch.count_nonzero(values == minimum).item()),
-        maximum_count=int(torch.count_nonzero(values == maximum).item()),
-        total_count=values.numel(),
-    )
 
 
 def _zero_safe_cosine(actual: torch.Tensor, reference: torch.Tensor) -> float:
@@ -164,7 +120,6 @@ def _measure_finite_floating_quality(
     actual: torch.Tensor,
     reference: torch.Tensor,
     comparison_dtype: torch.dtype,
-    saturation: Mapping[str, QuantizerSaturation] | None,
 ) -> QualityMetrics:
     """Measure finite floating tensors with fused promoted norm reductions."""
     error = actual - reference
@@ -208,15 +163,12 @@ def _measure_finite_floating_quality(
         actual_nonfinite_count=0,
         reference_nonfinite_count=0,
         nonfinite_mismatch_count=0,
-        saturation=dict(saturation or {}),
     )
 
 
 def measure_quality(
     actual: torch.Tensor,
     reference: torch.Tensor,
-    *,
-    saturation: Mapping[str, QuantizerSaturation] | None = None,
 ) -> QualityMetrics:
     """Compare tensors using finite pairs and report non-finite values separately."""
     if actual.shape != reference.shape:
@@ -242,7 +194,6 @@ def measure_quality(
             actual_value,
             reference_value,
             comparison_dtype,
-            saturation,
         )
 
     actual_float = actual_value.to(comparison_dtype)
@@ -268,7 +219,6 @@ def measure_quality(
             actual_nonfinite_count=actual_nonfinite,
             reference_nonfinite_count=reference_nonfinite,
             nonfinite_mismatch_count=nonfinite_mismatch,
-            saturation=dict(saturation or {}),
         )
 
     actual_values = actual_float[finite_pairs]
@@ -293,5 +243,4 @@ def measure_quality(
         actual_nonfinite_count=actual_nonfinite,
         reference_nonfinite_count=reference_nonfinite,
         nonfinite_mismatch_count=nonfinite_mismatch,
-        saturation=dict(saturation or {}),
     )
