@@ -11,7 +11,7 @@ from lib import suite_pipeline as pipeline
 from lib.cases import PipelineCase
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.attention._projected.convrot.int8_piper import output as dense_output
+from piper_kernels.attention._projected.convrot.int8_piper import ops as dense_output
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import output as sparse_output
 
 
@@ -79,8 +79,11 @@ def test_sparse_gqa_fusion_is_not_advertised_as_native(monkeypatch):
 
 
 def _fused_graph(sparse, argument_style):
-    module = sparse_output if sparse else dense_output
-    target = module._projected_query_attention_output_op._opoverload
+    target = (
+        sparse_output._projected_query_attention_output_op._opoverload
+        if sparse
+        else dense_output.projected_query_attention_output_op._opoverload
+    )
     index = next(
         i
         for i, argument in enumerate(target._schema.arguments)

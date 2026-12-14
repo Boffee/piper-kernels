@@ -1,0 +1,214 @@
+{
+  "sm89": {
+    "provenance": {
+      "status": "migrated-from-policy",
+      "notes": "Ada SM89 dense ConvRot INT8 Q/K/V projections: D128 cp.async Gluon when aligned, 1-head 4-warp Triton (group_m=8) otherwise."
+    },
+    "query": {
+      "rules": [
+        {
+          "head_dim": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon_async_copy",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true,
+            "value_mean_block_n": 32
+          }
+        },
+        {
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 8,
+            "round_rsqrt_to_nearest": true,
+            "value_mean_block_n": 32
+          }
+        }
+      ]
+    },
+    "key": {
+      "rules": [
+        {
+          "head_dim": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon_async_copy",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true,
+            "value_mean_block_n": 32
+          }
+        },
+        {
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 8,
+            "round_rsqrt_to_nearest": true,
+            "value_mean_block_n": 32
+          }
+        }
+      ]
+    },
+    "value": {
+      "rules": [
+        {
+          "head_dim": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon_async_copy",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true,
+            "value_mean_block_n": 32
+          }
+        },
+        {
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 8,
+            "round_rsqrt_to_nearest": true,
+            "value_mean_block_n": 32
+          }
+        }
+      ]
+    }
+  },
+  "sm120": {
+    "provenance": {
+      "status": "migrated-from-policy",
+      "notes": "Blackwell SM120 dense ConvRot INT8 Q/K/V projections: D128 TMA Gluon when aligned, 2-head 8-warp Triton otherwise."
+    },
+    "query": {
+      "rules": [
+        {
+          "head_dim": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon_tma",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true,
+            "value_mean_block_n": 32
+          }
+        },
+        {
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 2,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true,
+            "value_mean_block_n": 32
+          }
+        }
+      ]
+    },
+    "key": {
+      "rules": [
+        {
+          "head_dim": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon_tma",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true,
+            "value_mean_block_n": 32
+          }
+        },
+        {
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 2,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true,
+            "value_mean_block_n": 32
+          }
+        }
+      ]
+    },
+    "value": {
+      "rules": [
+        {
+          "head_dim": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon_tma",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true,
+            "value_mean_block_n": 32
+          }
+        },
+        {
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 128,
+            "heads_per_program": 2,
+            "num_warps": 8,
+            "num_stages": 3,
+            "group_m": 0,
+            "round_rsqrt_to_nearest": true,
+            "value_mean_block_n": 32
+          }
+        }
+      ]
+    }
+  },
+  "sm121": {
+    "inherits": "sm120",
+    "provenance": {
+      "status": "inherited",
+      "source": "sm120",
+      "notes": "Blackwell SM121 inherits SM120 dense ConvRot INT8 projection schedule."
+    }
+  }
+}

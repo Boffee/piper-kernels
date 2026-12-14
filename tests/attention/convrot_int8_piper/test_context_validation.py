@@ -7,10 +7,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels.attention._piper import validation as piper_validation
-from piper_kernels.attention._projected.convrot.int8_piper import (
-    key,
-    value,
-)
+from piper_kernels.attention._projected.convrot.int8_piper import ops, validation
 
 
 class _MetadataOnly(TorchDispatchMode):
@@ -88,7 +85,7 @@ def test_value_rejects_bad_metadata_without_tensor_operations(invalid):
     elif invalid == "grad":
         operands[3].requires_grad_()
     with _MetadataOnly(), pytest.raises((ValueError, TypeError, RuntimeError)):
-        value._validate_inputs(*operands, bias, head_dim, causal)
+        validation.validate_value_inputs(*operands, bias, head_dim, causal)
 
 
 def _validate_native_context(operands):
@@ -163,7 +160,7 @@ def test_tensor_contents_remain_caller_preconditions(number):
     projection[1].fill_(number)
     projection[3].fill_(number)
     with _MetadataOnly():
-        assert value._validate_inputs(*projection, None, 64, False) == (2, 65, 2, 64)
+        assert validation.validate_value_inputs(*projection, None, 64, False) == (2, 65, 2, 64)
 
 
 @pytest.mark.parametrize("batch", [0, 2])
@@ -174,10 +171,10 @@ def test_fake_outputs_only_and_empty_execution_skips_target(monkeypatch, batch):
         cos = torch.empty(65, 48, device="cuda:0")
         norm = torch.empty(64, device="cuda:0", requires_grad=True)
         with torch.no_grad(), _OutputOnly():
-            prepared_key = key._project_key_op_fake(
+            prepared_key = ops._project_key_op_fake(
                 *operands, norm, cos, cos, 1e-5, head_dim=64, qk_quantization="per_warp"
             )
-            prepared_value = value._project_value_op_fake(*operands, head_dim=64, is_causal=False)
+            prepared_value = ops._project_value_op_fake(*operands, head_dim=64, is_causal=False)
             assert prepared_key[0].shape == (batch, 2, 128, 64)
             assert prepared_key[2].shape == (batch, 2, 1, 64)
             assert prepared_value[0].shape == (batch, 2, 64, 128)
@@ -185,13 +182,13 @@ def test_fake_outputs_only_and_empty_execution_skips_target(monkeypatch, batch):
         if batch == 0:
             with torch.no_grad():
                 assert (
-                    key._project_key_op._init_fn(
+                    ops.project_key_op._init_fn(
                         *operands, norm, cos, cos, 1e-5, head_dim=64, qk_quantization="per_warp"
                     )[0].numel()
                     == 0
                 )
                 assert (
-                    value._project_value_op._init_fn(*operands, head_dim=64, is_causal=False)[
+                    ops.project_value_op._init_fn(*operands, head_dim=64, is_causal=False)[
                         0
                     ].numel()
                     == 0

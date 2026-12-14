@@ -5,18 +5,21 @@ import torch
 from _accelerators import ensure_convrot_int8_linear_ops
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.attention._piper import dispatch
+from piper_kernels.attention._piper import dispatch as piper_dispatch
 from piper_kernels.attention._projected.convrot.int8_piper import (
-    _backend,
-    key,
-    output,
-    query,
-    value,
+    dispatch as dense_dispatch,
 )
+from piper_kernels.attention._projected.convrot.int8_piper import (
+    ops as dense_ops,
+)
+from piper_kernels.attention._projected.convrot.int8_piper import (
+    validation as dense_validation,
+)
+from piper_kernels.attention._projected.convrot.int8_piper.contracts import DenseQueryOperands
 
 from .test_query import _NATIVE, _launch_query_projection, _operands, _qk_quantization
 
-_ = (key, query, value)
+_ = dense_ops
 
 
 def _arguments(
@@ -80,7 +83,7 @@ def _reference(args, head_dim):
         *args[:10], head_dim=head_dim, qk_quantization=_qk_quantization(args[0].device)
     )
     ensure_convrot_int8_linear_ops()
-    context = dispatch.prepare_quantized_context(
+    context = piper_dispatch.prepare_quantized_context(
         *args[10:16],
         key_length=args[16],
         is_causal=args[17],
@@ -90,7 +93,7 @@ def _reference(args, head_dim):
         device=q.device,
         dtype=args[18],
     )
-    dispatch.launch_quantized_attention_into(context, q, qs, attended)
+    piper_dispatch.launch_quantized_attention_into(context, q, qs, attended)
     rows = attended.transpose(1, 2).reshape(args[0].shape[0], args[0].shape[1], -1)
     return torch.ops.piper_kernels.convrot_int8_linear.default(rows, *args[19:23], None, args[23])
 
@@ -139,13 +142,28 @@ def test_projected_query_windows_keep_global_rope_positions(head_dim, granularit
     full = _launch_query_projection(
         *args, 1e-6, head_dim**-0.5, head_dim=head_dim, qk_quantization=granularity
     )
-    backend = _backend.select_projection_backend(args[0], head_dim=head_dim)
+    backend = dense_dispatch.select_projection_backend(args[0], head_dim=head_dim)
     assert backend is not None
     group_rows = 1 if granularity == "per_thread" else 32
     for start, rows in ((64, 128), (192, 129)):
-        result = query._new_outputs(args[0], (2, rows, 3, head_dim), granularity)
+        result = dense_validation.allocate_query_outputs(
+            args[0], (2, rows, 3, head_dim), granularity
+        )
         backend.project_query(
-            *args, 1e-6, head_dim**-0.5, chunk_start=start, chunk_rows=rows, out=result
+            DenseQueryOperands(
+                input_qdata=args[0],
+                input_scale=args[1],
+                weight_qdata=args[2],
+                weight_scale=args[3],
+                norm_weight=args[4],
+                cos=args[5],
+                sin=args[6],
+                norm_epsilon=1e-6,
+                softmax_scale=head_dim**-0.5,
+                out=result,
+                chunk_start=start,
+                chunk_rows=rows,
+            )
         )
         torch.testing.assert_close(
             result[0][:, :, :rows], full[0][:, :, start : start + rows], atol=0, rtol=0
@@ -191,21 +209,21 @@ def test_output_graph_capture_reads_live_input_and_static_scale(chunk_rows, outp
 @pytest.mark.parametrize(
     ("chunk_rows", "sequence"),
     [
-        (None, 2 * output.DEFAULT_QUERY_CHUNK_ROWS + 1),
+        (None, 2 * dense_dispatch.DEFAULT_QUERY_CHUNK_ROWS + 1),
         (128, 385),
         (512, 1025),
     ],
 )
 def test_output_reuses_bounded_query_storage(monkeypatch, chunk_rows, sequence, causal):
     args = _arguments(sequence=sequence, causal=causal)
-    backend = _backend.select_projection_backend(args[0], head_dim=64)
+    backend = dense_dispatch.select_projection_backend(args[0], head_dim=64)
     assert backend is not None
     project = backend.project_query
     calls = []
 
-    def record(*operands, **kwargs):
-        calls.append((kwargs["chunk_start"], kwargs["chunk_rows"], kwargs["out"]))
-        project(*operands, **kwargs)
+    def record(operands, **kwargs):
+        calls.append((operands.chunk_start, operands.chunk_rows, operands.out))
+        project(operands, **kwargs)
 
     monkeypatch.setattr(backend, "project_query", record)
     kwargs = {} if chunk_rows is None else {"query_chunk_rows": chunk_rows}
@@ -213,7 +231,7 @@ def test_output_reuses_bounded_query_storage(monkeypatch, chunk_rows, sequence, 
         *args, head_dim=64, **kwargs
     )
     capacity = calls[0][2][0].shape[2]
-    assert capacity <= (chunk_rows or output.DEFAULT_QUERY_CHUNK_ROWS)
+    assert capacity <= (chunk_rows or dense_dispatch.DEFAULT_QUERY_CHUNK_ROWS)
     next_start = 0
     for start, rows, _ in calls:
         assert start == next_start
@@ -269,7 +287,7 @@ def test_dense_output_custom_ops_pass_opcheck_with_attn_gate(gate_last_dim):
     attn_gate = torch.randn(batch, sequence, 3, gate_last_dim, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         out_res = torch.library.opcheck(
-            output._projected_query_attention_output_op,
+            dense_ops.projected_query_attention_output_op,
             args,
             {"attn_gate": attn_gate, "head_dim": 64, "query_chunk_rows": 128},
         )
@@ -280,7 +298,7 @@ def test_dense_output_custom_ops_pass_opcheck_with_attn_gate(gate_last_dim):
         gate_indices = torch.zeros(batch * sequence, device="cuda", dtype=torch.int64)
         res_args = (base, gate, gate_indices, False, *args[:18], *args[19:])
         res_res = torch.library.opcheck(
-            output._projected_query_attention_residual_add_op,
+            dense_ops.projected_query_attention_residual_add_op,
             res_args,
             {"attn_gate": attn_gate, "head_dim": 64, "query_chunk_rows": 128},
         )

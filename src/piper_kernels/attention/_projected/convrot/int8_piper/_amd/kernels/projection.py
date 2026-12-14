@@ -1,28 +1,15 @@
-"""RDNA4 Gluon kernels and dispatch for fused ConvRot INT8 dense-Piper Q/K/V projections."""
+"""Pure RDNA4 Gluon GPU kernels for fused ConvRot INT8 dense-Piper Q/K/V projections."""
 
 # Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 
 from __future__ import annotations
 
-import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
-    resolve_qk_quantization,
-)
-from piper_kernels.attention._piper import dispatch as piper_quantization
-
-from ..._amd import _fragments as fragments
-from ..._amd import _gluon_host as gluon_host
-from ..._launch import ProjectionExecutionPlan
-from .. import triton as projection
-from .._interfaces import KeyOutput, QueryOutput, ValueOutput
-from . import policy as amd_policy
+from ...._amd import _fragments as fragments
 
 _DO_NOT_SPECIALIZE_VALUE = (*fragments.DO_NOT_SPECIALIZE, "chunk_count")
 
@@ -184,7 +171,7 @@ def _store_value_half(
 
 
 @gluon.jit(do_not_specialize=fragments.DO_NOT_SPECIALIZE_QUERY)
-def _query_kernel(
+def dense_project_query_amd_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -276,7 +263,7 @@ def _query_kernel(
 
 
 @gluon.jit(do_not_specialize=fragments.DO_NOT_SPECIALIZE)
-def _key_kernel(
+def dense_project_key_amd_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -356,7 +343,7 @@ def _key_kernel(
 
 
 @gluon.jit(do_not_specialize=_DO_NOT_SPECIALIZE_VALUE)
-def _value_kernel(
+def dense_project_value_amd_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -437,285 +424,3 @@ def _value_kernel(
             head_dim,
             mask_rows,
         )
-
-
-def _kernel_options(operation: amd_policy.ProjectionOperation) -> dict[str, object]:
-    """Return RDNA4 Gluon kernel launch options for dense Q/K/V projections."""
-    # Capping V at 6-8 waves/EU avoids L2 contention across warps (~2% faster on RDNA4).
-    return gluon_host.build_kernel_options(waves_per_eu="6,8" if operation == "value" else None)
-
-
-def default_execution_plan(
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    *,
-    operation: amd_policy.ProjectionOperation,
-    head_dim: int,
-    rotary_dim: int = 0,
-    storage_sequence_length: int | None = None,
-    per_thread_scales: bool = False,
-) -> amd_policy.AmdExecutionPlan:
-    """Resolve operand metadata and select RDNA4 Gluon or Triton execution."""
-    return gluon_host.select_execution_plan(
-        amd_policy.select_execution_plan,
-        input_qdata,
-        weight_qdata,
-        operation=operation,
-        head_dim=head_dim,
-        rotary_dim=rotary_dim,
-        storage_sequence_length=storage_sequence_length,
-        allow_gluon=not (operation == "query" and per_thread_scales),
-        output_element_bytes=2 if operation == "key" else 1,
-    )
-
-
-def project_query(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    norm_epsilon: float,
-    softmax_scale: float,
-    bias: torch.Tensor | None = None,
-    *,
-    chunk_start: int = 0,
-    chunk_rows: int | None = None,
-    out: QueryOutput,
-    execution_plan: ProjectionExecutionPlan | None = None,
-) -> None:
-    """Project a query window using RDNA4 Gluon when supported, else shared Triton."""
-    query, query_scale = out
-    batch, heads, storage_length, head_dim = query.shape
-    per_thread_scales = resolve_qk_quantization(query_scale, storage_length) == "per_thread"
-    resolved_chunk_rows = input_qdata.shape[1] if chunk_rows is None else chunk_rows
-    plan, gluon_plan = gluon_host.resolve_execution_plan(
-        amd_policy.select_execution_plan,
-        input_qdata,
-        weight_qdata,
-        operation="query",
-        head_dim=head_dim,
-        rotary_dim=cos.shape[1],
-        storage_sequence_length=storage_length,
-        execution_plan=execution_plan,
-        allow_gluon=not per_thread_scales,
-    )
-    if gluon_plan is None:
-        projection.project_query(
-            input_qdata,
-            input_scale,
-            weight_qdata,
-            weight_scale,
-            norm_weight,
-            cos,
-            sin,
-            norm_epsilon,
-            softmax_scale,
-            bias,
-            chunk_start=chunk_start,
-            chunk_rows=chunk_rows,
-            execution_plan=plan,
-            out=out,
-        )
-        return
-    if batch == 0 or resolved_chunk_rows == 0:
-        return
-    options = _kernel_options("query")
-    with device_context(input_qdata.device):
-        for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
-            resolved_chunk_rows, heads, head_dim
-        ):
-            _query_kernel[(grid_x, batch)](
-                input_qdata,
-                input_scale,
-                weight_qdata,
-                weight_scale,
-                bias,
-                norm_weight,
-                cos,
-                sin,
-                query,
-                query_scale,
-                input_qdata.shape[1],
-                row_block_offset,
-                chunk_start,
-                chunk_start + resolved_chunk_rows,
-                storage_length // amd_policy.TILE_ROWS,
-                row_blocks,
-                input_features=input_qdata.shape[2],
-                heads=heads,
-                head_dim=head_dim,
-                rotary_dim=cos.shape[1],
-                norm_epsilon=norm_epsilon,
-                softmax_scale=softmax_scale,
-                mask_rows=mask_rows,
-                group_m=gluon_plan.group_m,
-                num_warps=gluon_plan.num_warps,
-                **options,
-            )
-
-
-def project_key(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    norm_epsilon: float,
-    bias: torch.Tensor | None = None,
-    *,
-    out: KeyOutput,
-    execution_plan: ProjectionExecutionPlan | None = None,
-) -> None:
-    """Project K1024-centered keys using RDNA4 Gluon when supported, else shared Triton."""
-    key_int8, key_scale, key_center = out
-    batch, heads, storage_length, head_dim = key_int8.shape
-    plan, gluon_plan = gluon_host.resolve_execution_plan(
-        amd_policy.select_execution_plan,
-        input_qdata,
-        weight_qdata,
-        operation="key",
-        head_dim=head_dim,
-        rotary_dim=cos.shape[1],
-        storage_sequence_length=storage_length,
-        execution_plan=execution_plan,
-        output_element_bytes=2,
-    )
-    if gluon_plan is None:
-        projection.project_key(
-            input_qdata,
-            input_scale,
-            weight_qdata,
-            weight_scale,
-            norm_weight,
-            cos,
-            sin,
-            norm_epsilon,
-            bias,
-            execution_plan=plan,
-            out=out,
-        )
-        return
-    sequence_length = input_qdata.shape[1]
-    if batch == 0 or sequence_length == 0:
-        return
-    stored = input_qdata.new_empty((batch, heads, storage_length, head_dim), dtype=torch.bfloat16)
-    options = _kernel_options("key")
-    with device_context(input_qdata.device):
-        for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
-            sequence_length, heads, head_dim
-        ):
-            _key_kernel[(grid_x, batch)](
-                input_qdata,
-                input_scale,
-                weight_qdata,
-                weight_scale,
-                bias,
-                norm_weight,
-                cos,
-                sin,
-                stored,
-                sequence_length,
-                row_block_offset,
-                storage_length // amd_policy.TILE_ROWS,
-                row_blocks,
-                input_features=input_qdata.shape[2],
-                heads=heads,
-                head_dim=head_dim,
-                rotary_dim=cos.shape[1],
-                norm_epsilon=norm_epsilon,
-                mask_rows=mask_rows,
-                group_m=gluon_plan.group_m,
-                num_warps=gluon_plan.num_warps,
-                **options,
-            )
-        grouped = resolve_qk_quantization(key_scale, storage_length) == "per_warp"
-        piper_quantization.prepare_chunk_centered_key(
-            stored.narrow(2, 0, sequence_length),
-            grouped=grouped,
-            storage_key_length=storage_length,
-            out=(key_int8, key_scale, key_center),
-            use_amd_gluon=grouped,
-        )
-
-
-def project_value(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None = None,
-    *,
-    is_causal: bool,
-    out: ValueOutput,
-    execution_plan: ProjectionExecutionPlan | None = None,
-) -> None:
-    """Project V1024-centered AMD-WMMA values using RDNA4 Gluon when supported, else Triton."""
-    value, multiplier, mean = out
-    batch, heads, head_dim, storage_length = value.shape
-    plan, gluon_plan = gluon_host.resolve_execution_plan(
-        amd_policy.select_execution_plan,
-        input_qdata,
-        weight_qdata,
-        operation="value",
-        head_dim=head_dim,
-        storage_sequence_length=storage_length,
-        execution_plan=execution_plan,
-    )
-    if gluon_plan is None:
-        projection.project_value(
-            input_qdata,
-            input_scale,
-            weight_qdata,
-            weight_scale,
-            bias,
-            is_causal=is_causal,
-            packed_amd=True,
-            execution_plan=plan,
-            out=out,
-        )
-        return
-    sequence_length = input_qdata.shape[1]
-    if batch == 0 or sequence_length == 0:
-        return
-    options = _kernel_options("value")
-    with device_context(input_qdata.device):
-        projection.project_value_chunk_means(
-            input_qdata,
-            input_scale,
-            weight_qdata,
-            weight_scale,
-            bias,
-            block_n=gluon_plan.resolve_value_mean_block_n(head_dim),
-            block_k=gluon_plan.block_k,
-            out=mean,
-        )
-        for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
-            sequence_length, heads, head_dim
-        ):
-            _value_kernel[(grid_x, batch)](
-                input_qdata,
-                input_scale,
-                weight_qdata,
-                weight_scale,
-                bias,
-                mean,
-                value,
-                multiplier,
-                sequence_length,
-                row_block_offset,
-                storage_length // amd_policy.TILE_ROWS,
-                mean.shape[2],
-                row_blocks,
-                input_features=input_qdata.shape[2],
-                heads=heads,
-                head_dim=head_dim,
-                mask_rows=mask_rows,
-                group_m=gluon_plan.group_m,
-                num_warps=gluon_plan.num_warps,
-                **options,
-            )

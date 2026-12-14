@@ -33,6 +33,8 @@ from scripts.autotune.convrot_int8_conv3d import amd as amd_conv3d_stages
 from scripts.autotune.convrot_int8_conv3d import nvidia as nv_conv3d_stages
 from scripts.autotune.convrot_int8_linear import amd as amd_int8_stages
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_stages
+from scripts.autotune.convrot_int8_piper import amd as amd_dense_stages
+from scripts.autotune.convrot_int8_piper import nvidia as nv_dense_stages
 from scripts.autotune.moe_router import _harness as router_harness
 from scripts.autotune.moe_router import amd as amd_router_stages
 from scripts.autotune.moe_router import nvidia as nv_router_stages
@@ -1193,7 +1195,7 @@ def test_convrot_int8_linear_rule_compression() -> None:
         desc = engine.describe_stage_space(stage_defn, tgt)
         assert token in desc
         assert "Production coverage: 1/1" in desc
-    int8_cov = [row for row in engine.stage_coverage_summary() if "convrot/int8" in row[0]]
+    int8_cov = [row for row in engine.stage_coverage_summary() if "convrot/int8/" in row[0]]
     assert int8_cov == [
         ("ops/_conv3d/convrot/int8/_amd", "preparation", "writable"),
         ("ops/_conv3d/convrot/int8/_amd", "convolution", "writable"),
@@ -2706,3 +2708,30 @@ def test_moe_router_autotune_stages_distinguish_all_candidates(
                 len(set(sigs.values())),
                 len(all_cands),
             )
+
+
+def test_convrot_int8_piper_stage_describe_and_coverage() -> None:
+    """Dense ConvRot INT8 Piper autotune stages cover all 6 vendor rules and describe cleanly."""
+    dense_cov = [row for row in engine.stage_coverage_summary() if "convrot/int8_piper/" in row[0]]
+    assert dense_cov == [
+        ("attention/_projected/convrot/int8_piper/_amd", "query", "writable"),
+        ("attention/_projected/convrot/int8_piper/_amd", "key", "writable"),
+        ("attention/_projected/convrot/int8_piper/_amd", "value", "writable"),
+        ("attention/_projected/convrot/int8_piper/_nvidia", "query", "writable"),
+        ("attention/_projected/convrot/int8_piper/_nvidia", "key", "writable"),
+        ("attention/_projected/convrot/int8_piper/_nvidia", "value", "writable"),
+    ]
+
+    for stage_defn in (nv_dense_stages.QUERY, nv_dense_stages.KEY, nv_dense_stages.VALUE):
+        for arch in ("sm89", "sm120", "sm121"):
+            desc = engine.describe_stage_space(stage_defn, AcceleratorTarget("cuda", arch))
+            assert "NvidiaProjectionConfig" in desc
+            assert "Production coverage: 3/3" in desc
+            if arch == "sm89":
+                assert "gluon_tma requires TMA hardware" in desc
+
+    for stage_defn in (amd_dense_stages.QUERY, amd_dense_stages.KEY, amd_dense_stages.VALUE):
+        for arch in ("gfx1201", "gfx1200"):
+            desc = engine.describe_stage_space(stage_defn, AcceleratorTarget("hip", arch))
+            assert "AmdProjectionConfig" in desc
+            assert "Production coverage: 4/4" in desc

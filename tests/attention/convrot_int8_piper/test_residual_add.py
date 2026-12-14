@@ -4,12 +4,12 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from piper_kernels.attention._projected.convrot.int8_piper import output
+from piper_kernels.attention._projected.convrot.int8_piper import ops
 
 from .test_output import _arguments
 from .test_query import _NATIVE
 
-_ = output
+_ = ops
 _OUTPUT_DTYPE_INDEX = 18
 
 

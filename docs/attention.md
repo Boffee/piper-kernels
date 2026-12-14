@@ -644,7 +644,7 @@ weights so callers do not need to branch on weight format) directly to
 `projected_attention`. ConvRot INT8 fused attention uses fused 16-bit
 [residual epilogues](../src/piper_kernels/ops/_linear/convrot/int8/_nvidia/kernels/gluon_tma.py)
 on SM12x and RDNA4; see the
-[fusion internals](../src/piper_kernels/attention/_projected/convrot/int8_piper/README.md)
+[fusion internals](../src/piper_kernels/attention/_projected/convrot/README.md)
 for storage contracts, bounded-window internals, and head slicing.
 
 Return to [README](../README.md), [weights](weights.md), or

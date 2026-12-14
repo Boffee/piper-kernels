@@ -12,14 +12,24 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon._runtime import GluonASTSource
 
+from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._projected.convrot.int8_piper import (
-    _backend,
-    key,
-    value,
+    _launch,
+    validation,
 )
-from piper_kernels.attention._projected.convrot.int8_piper import triton as projection
+from piper_kernels.attention._projected.convrot.int8_piper._amd import backend as amd_backend
+from piper_kernels.attention._projected.convrot.int8_piper._amd import kernels as amd_kernels
+from piper_kernels.attention._projected.convrot.int8_piper._amd import launch as amd_launch
+from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
+    DenseKeyOperands,
+    DenseProjectionInputs,
+    DenseValueOperands,
+)
 
 from .test_query import _compile_rdna4_launch, _operands
+
+_GFX1201_TARGET = AcceleratorTarget("hip", "gfx1201")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="offline ROCm compilation requires Linux")
@@ -27,46 +37,57 @@ from .test_query import _compile_rdna4_launch, _operands
 @pytest.mark.parametrize("operation", ["key", "value"])
 def test_context_launches_compile_for_rdna4(monkeypatch, head_dim, operation):
     function = (
-        projection._project_key_kernel if operation == "key" else projection._project_value_kernel
+        _launch.dense_project_key_triton_kernel
+        if operation == "key"
+        else _launch.dense_project_value_triton_kernel
     )
     kernel = MagicMock()
-    monkeypatch.setattr(projection, function.__name__, kernel)
+    monkeypatch.setattr(_launch, function.__name__, kernel)
     mock_rocm_target(monkeypatch, "gfx1201")
     with FakeTensorMode():
         operands = _operands("cuda:0", sequence=193, head_dim=head_dim)
         bias = torch.empty(3 * head_dim, device="cuda:0", dtype=torch.bfloat16)
         if operation == "key":
             monkeypatch.setattr(
-                projection._piper_dispatch,
+                _launch._piper_dispatch,
                 "prepare_chunk_centered_key",
-                lambda *args, **kwargs: key._new_outputs(
+                lambda *args, **kwargs: validation.allocate_key_outputs(
                     operands[0], (2, 193, 3, head_dim), "per_warp"
                 ),
             )
-            backend = _backend.select_projection_backend(operands[0], head_dim=head_dim)
-            backend.project_key(
-                *operands,
-                1e-6,
-                bias,
-                out=key._new_outputs(operands[0], (2, 193, 3, head_dim), "per_warp"),
+            amd_backend.BACKEND.project_key(
+                DenseKeyOperands(
+                    input_qdata=operands[0],
+                    input_scale=operands[1],
+                    weight_qdata=operands[2],
+                    weight_scale=operands[3],
+                    norm_weight=operands[4],
+                    cos=operands[5],
+                    sin=operands[6],
+                    norm_epsilon=1e-6,
+                    out=validation.allocate_key_outputs(
+                        operands[0], (2, 193, 3, head_dim), "per_warp"
+                    ),
+                    bias=bias,
+                )
             )
         else:
-            chunk_function = projection._chunk_dequantized_input_mean_kernel
-            mean_function = projection.project_prepared_chunk_means_kernel
+            chunk_function = _launch.chunk_dequantized_input_mean_kernel
+            mean_function = _launch.project_prepared_chunk_means_kernel
             chunk_mean_kernel = MagicMock()
             project_mean_kernel = MagicMock()
-            monkeypatch.setattr(
-                projection, "_chunk_dequantized_input_mean_kernel", chunk_mean_kernel
-            )
-            monkeypatch.setattr(
-                projection, "project_prepared_chunk_means_kernel", project_mean_kernel
-            )
-            backend = _backend.select_projection_backend(operands[0], head_dim=head_dim)
-            backend.project_value(
-                *operands[:4],
-                bias,
-                is_causal=False,
-                out=value._new_outputs(operands[0], (2, 193, 3, head_dim)),
+            monkeypatch.setattr(_launch, "chunk_dequantized_input_mean_kernel", chunk_mean_kernel)
+            monkeypatch.setattr(_launch, "project_prepared_chunk_means_kernel", project_mean_kernel)
+            amd_backend.BACKEND.project_value(
+                DenseValueOperands(
+                    input_qdata=operands[0],
+                    input_scale=operands[1],
+                    weight_qdata=operands[2],
+                    weight_scale=operands[3],
+                    is_causal=False,
+                    out=validation.allocate_value_outputs(operands[0], (2, 193, 3, head_dim)),
+                    bias=bias,
+                )
             )
             chunk_call = chunk_mean_kernel.__getitem__.return_value.call_args
             compiled_chunk = _compile_rdna4_launch(chunk_function, chunk_call, "gfx1201")
@@ -87,8 +108,39 @@ def test_context_launches_compile_for_rdna4(monkeypatch, head_dim, operation):
             assert "global_inv" not in compiled.asm["amdgcn"]
 
 
+def _amd_plan_for(
+    q_in: torch.Tensor,
+    w: torch.Tensor,
+    *,
+    operation: str,
+    head_dim: int,
+    rotary_dim: int = 0,
+    storage_sequence_length: int | None = None,
+    per_thread_scales: bool = False,
+):
+    aligned = amd_launch.check_operands_aligned(
+        q_in,
+        w,
+        operation=operation,
+        head_dim=head_dim,
+        rotary_dim=rotary_dim,
+        storage_sequence_length=storage_sequence_length,
+    )
+    return amd_backend.BACKEND.plan_projection(
+        _GFX1201_TARGET,
+        DenseProjectionInputs(
+            operation=operation,
+            head_dim=head_dim,
+            input_features=q_in.shape[2],
+            heads=w.shape[0] // head_dim,
+            rotary_dim=rotary_dim,
+            operands_aligned=aligned,
+            per_thread_scales=per_thread_scales,
+        ),
+    )
+
+
 def test_amd_dense_policy_and_gluon_eligibility_contracts():
-    amd_gluon = _backend._amd_projection
     with FakeTensorMode():
         q_in = torch.empty((1, 256, 256), device="cuda:0", dtype=torch.int8)
         w_d64_even = torch.empty((4 * 64, 256), device="cuda:0", dtype=torch.int8)
@@ -96,44 +148,44 @@ def test_amd_dense_policy_and_gluon_eligibility_contracts():
         w_d128 = torch.empty((3 * 128, 256), device="cuda:0", dtype=torch.int8)
 
         assert (
-            amd_gluon.default_execution_plan(
-                q_in, w_d64_even, operation="query", head_dim=64, rotary_dim=48
-            ).kernel
+            _amd_plan_for(q_in, w_d64_even, operation="query", head_dim=64, rotary_dim=48).kernel
             == "gluon"
         )
         assert (
-            amd_gluon.default_execution_plan(
-                q_in, w_d128, operation="key", head_dim=128, rotary_dim=96
-            ).kernel
+            _amd_plan_for(q_in, w_d128, operation="key", head_dim=128, rotary_dim=96).kernel
             == "gluon"
         )
-
         assert (
-            amd_gluon.default_execution_plan(
-                q_in, w_d128, operation="query", head_dim=128, rotary_dim=96, per_thread_scales=True
+            _amd_plan_for(
+                q_in,
+                w_d128,
+                operation="query",
+                head_dim=128,
+                rotary_dim=96,
+                per_thread_scales=True,
             ).kernel
             == "triton"
         )
         assert (
-            amd_gluon.default_execution_plan(
-                q_in, w_d128, operation="key", head_dim=128, rotary_dim=96, per_thread_scales=True
+            _amd_plan_for(
+                q_in,
+                w_d128,
+                operation="key",
+                head_dim=128,
+                rotary_dim=96,
+                per_thread_scales=True,
             ).kernel
             == "gluon"
         )
+        assert _amd_plan_for(q_in, w_d64_odd, operation="value", head_dim=64).kernel == "triton"
         assert (
-            amd_gluon.default_execution_plan(q_in, w_d64_odd, operation="value", head_dim=64).kernel
-            == "triton"
-        )
-        assert (
-            amd_gluon.default_execution_plan(
+            _amd_plan_for(
                 q_in[:, ::2], w_d64_even, operation="query", head_dim=64, rotary_dim=48
             ).kernel
             == "triton"
         )
         assert (
-            amd_gluon.default_execution_plan(
-                q_in, w_d64_even[:, ::2], operation="value", head_dim=64
-            ).kernel
+            _amd_plan_for(q_in, w_d64_even[:, ::2], operation="value", head_dim=64).kernel
             == "triton"
         )
         # Signed 32-bit byte-offset check for BF16 key storage: 8_388_608 * 128 * 2 == 2**31,
@@ -141,7 +193,7 @@ def test_amd_dense_policy_and_gluon_eligibility_contracts():
         q_large = torch.empty((1, 8_388_608, 64), device="cuda:0", dtype=torch.int8)
         w_small = torch.empty((2 * 64, 64), device="cuda:0", dtype=torch.int8)
         assert (
-            amd_gluon.default_execution_plan(
+            _amd_plan_for(
                 q_large,
                 w_small,
                 operation="query",
@@ -152,7 +204,7 @@ def test_amd_dense_policy_and_gluon_eligibility_contracts():
             == "gluon"
         )
         assert (
-            amd_gluon.default_execution_plan(
+            _amd_plan_for(
                 q_large,
                 w_small,
                 operation="key",
@@ -199,11 +251,21 @@ def _compile_amd_gluon_dense_kernel(
     with_bias: bool,
     mask_rows: bool,
 ):
-    amd_policy = _backend.amd_policy
-    amd_gluon = _backend._amd_projection
-    function = getattr(amd_gluon, f"_{operation}_kernel")
+    function = getattr(amd_kernels, f"dense_project_{operation}_amd_kernel")
     input_features = 2048 if head_dim == 64 else 5376
     heads = 32 if head_dim == 64 else 56
+    plan = amd_backend.BACKEND.plan_projection(
+        AcceleratorTarget("hip", architecture),
+        DenseProjectionInputs(
+            operation=operation,
+            head_dim=head_dim,
+            input_features=input_features,
+            heads=heads,
+            rotary_dim=rotary_dim,
+            operands_aligned=True,
+        ),
+    )
+    assert plan.kernel == "gluon"
     constants = {
         "input_features": input_features,
         "heads": heads,
@@ -212,7 +274,7 @@ def _compile_amd_gluon_dense_kernel(
         "norm_epsilon": 1e-6,
         "softmax_scale": head_dim**-0.5,
         "mask_rows": mask_rows,
-        "group_m": amd_policy.GLUON_GROUP_M,
+        "group_m": plan.group_m,
     }
     constants = {name: item for name, item in constants.items() if name in function.arg_names}
     signature, attributes = {}, {}
@@ -226,11 +288,14 @@ def _compile_amd_gluon_dense_kernel(
             attributes[(index,)] = [["tt.divisibility", 16]]
         else:
             signature[name] = "i32"
-    extra = amd_gluon._kernel_options(operation)
+    attrs = LDS_ONLY_FENCE_ATTRS
+    if plan.waves_per_eu is not None:
+        attrs = (("amdgpu-waves-per-eu", plan.waves_per_eu), *attrs)
+    extra = {"llvm_fn_attrs": attrs} if attrs else {}
     compiled = triton.compile(
         GluonASTSource(function, signature, constexprs=constants, attrs=attributes),
         target=GPUTarget("hip", architecture, 32),
-        options={"num_warps": amd_policy.GLUON_NUM_WARPS, **extra},
+        options={"num_warps": plan.num_warps, **extra},
     )
     amdgcn = compiled.asm["amdgcn"]
     assert "v_wmma_i32_16x16x16_iu8" in amdgcn

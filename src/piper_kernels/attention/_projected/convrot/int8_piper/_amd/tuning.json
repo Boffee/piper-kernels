@@ -1,0 +1,157 @@
+{
+  "gfx1201": {
+    "provenance": {
+      "status": "migrated-from-policy",
+      "notes": "AMD RDNA4 gfx1201 dense ConvRot INT8 Q/K/V projections: 4x2 wave32 Gluon (D64 2-head / D128 1-head, waves_per_eu=6,8 on V) when aligned, 4-warp Triton fallback otherwise."
+    },
+    "query": {
+      "rules": [
+        {
+          "head_dim": 64,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 2,
+            "num_warps": 8,
+            "num_stages": 2,
+            "group_m": 8,
+            "lds_only_fences": true,
+            "waves_per_eu": null
+          }
+        },
+        {
+          "head_dim": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 8,
+            "num_stages": 2,
+            "group_m": 8,
+            "lds_only_fences": true,
+            "waves_per_eu": null
+          }
+        },
+        {
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 2,
+            "group_m": 8,
+            "lds_only_fences": true,
+            "waves_per_eu": null
+          }
+        }
+      ]
+    },
+    "key": {
+      "rules": [
+        {
+          "head_dim": 64,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 2,
+            "num_warps": 8,
+            "num_stages": 2,
+            "group_m": 8,
+            "lds_only_fences": true,
+            "waves_per_eu": null
+          }
+        },
+        {
+          "head_dim": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 8,
+            "num_stages": 2,
+            "group_m": 8,
+            "lds_only_fences": true,
+            "waves_per_eu": null
+          }
+        },
+        {
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 2,
+            "group_m": 8,
+            "lds_only_fences": true,
+            "waves_per_eu": null
+          }
+        }
+      ]
+    },
+    "value": {
+      "rules": [
+        {
+          "head_dim": 64,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 2,
+            "num_warps": 8,
+            "num_stages": 2,
+            "group_m": 8,
+            "lds_only_fences": true,
+            "waves_per_eu": "6,8"
+          }
+        },
+        {
+          "head_dim": 128,
+          "gluon_eligible": true,
+          "cfg": {
+            "kernel": "gluon",
+            "block_m": 128,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 8,
+            "num_stages": 2,
+            "group_m": 8,
+            "lds_only_fences": true,
+            "waves_per_eu": "6,8"
+          }
+        },
+        {
+          "cfg": {
+            "kernel": "triton",
+            "block_m": 64,
+            "block_k": 64,
+            "heads_per_program": 1,
+            "num_warps": 4,
+            "num_stages": 2,
+            "group_m": 8,
+            "lds_only_fences": true,
+            "waves_per_eu": null
+          }
+        }
+      ]
+    }
+  },
+  "gfx1200": {
+    "inherits": "gfx1201",
+    "provenance": {
+      "status": "inherited",
+      "source": "gfx1201",
+      "notes": "AMD RDNA4 gfx1200 inherits gfx1201 dense ConvRot INT8 projection schedule."
+    }
+  }
+}
