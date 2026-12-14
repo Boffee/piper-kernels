@@ -97,6 +97,10 @@ def _materialize_uniform_row_offsets(
     like: torch.Tensor,
     num_slots: int | None = None,
 ) -> torch.Tensor:
+    if rows * bytes_per_block > _INT32_MAX:
+        raise ValueError(
+            f"ConvRot Trellis uniform row_offsets exceed int32 range ({rows} * {bytes_per_block})"
+        )
     if like.device.type == "meta" or isinstance(like, FakeTensor):
         shape = (rows + 1,) if num_slots is None else (num_slots, rows + 1)
         return like.new_empty(shape, dtype=torch.int32)

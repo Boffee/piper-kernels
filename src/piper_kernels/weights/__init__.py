@@ -7,11 +7,13 @@ from ._convrot._rotation import SUPPORTED_GROUP_SIZES
 from ._convrot.int8.tensor import ConvRotInt8Tensor
 from ._convrot.trellis.tensor import ConvRotTrellisTensor
 from ._dispatch import (
+    ConcatSlotSpan,
     GatherSlotSpan,
     QuantizedWeight,
-    SlicePlan,
     SliceSpan,
     SlotSpan,
+    StoragePlan,
+    StorageSlotSpec,
     StridedSlotSpan,
     WeightCapabilities,
 )
@@ -28,13 +30,15 @@ from ._sharding import shard_quantized_weight
 __all__ = [
     "SUPPORTED_GROUP_SIZES",
     "SUPPORTED_WEIGHT_FORMATS",
+    "ConcatSlotSpan",
     "ConvRotInt8Tensor",
     "ConvRotTrellisTensor",
     "GatherSlotSpan",
     "QuantizedWeight",
-    "SlicePlan",
     "SliceSpan",
     "SlotSpan",
+    "StoragePlan",
+    "StorageSlotSpec",
     "StridedSlotSpan",
     "WeightCapabilities",
     "WeightFormatId",

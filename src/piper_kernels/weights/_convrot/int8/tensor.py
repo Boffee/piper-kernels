@@ -16,10 +16,12 @@ from piper_kernels.weights._convrot.int8._quantization import (
     validate_storage,
 )
 from piper_kernels.weights._dispatch import (
+    ConcatSlotSpan,
     QuantizedWeight,
-    SlicePlan,
     SliceSpan,
     SlotSpan,
+    StoragePlan,
+    StorageSlotSpec,
     WeightCapabilities,
     fixed_slot_slice_plans,
     is_slot_contiguous,
@@ -243,17 +245,17 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         end: int,
         *,
         cpu_slots: Mapping[str, torch.Tensor] | None = None,
-    ) -> SlicePlan:
+    ) -> StoragePlan:
         """Return contiguous ``qdata`` and ``scale`` spans for logical rows ``[start, end)``."""
         _, cols, _, metadata = validate_row_slice_bounds(self, start, end, cpu_slots=cpu_slots)
         length = end - start
-        slots: dict[str, SliceSpan] = {
+        slots: dict[str, StorageSlotSpec] = {
             "qdata": SlotSpan(start * cols, (length, cols)),
             "scale": SlotSpan(start, (length, 1)),
         }
         if self.act_per_tensor_scale is not None:
             slots["act_per_tensor_scale"] = None
-        return SlicePlan(slots=slots, metadata=metadata)
+        return StoragePlan(slots=slots, metadata=metadata)
 
     def col_slice_plan(
         self,
@@ -261,7 +263,7 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         end: int,
         *,
         cpu_slots: Mapping[str, torch.Tensor] | None = None,
-    ) -> SlicePlan:
+    ) -> StoragePlan:
         """Return ``qdata`` and shared ``scale`` spans for input columns ``[start, end)``."""
         rows, cols, _, metadata = validate_col_slice_bounds(
             self,
@@ -271,13 +273,13 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
             cpu_slots=cpu_slots,
         )
         length = end - start
-        slots: dict[str, SliceSpan] = {
+        slots: dict[str, StorageSlotSpec] = {
             "qdata": strided_2d_slot_span(rows, cols, start, end, shape=(rows, length)),
             "scale": None,
         }
         if self.act_per_tensor_scale is not None:
             slots["act_per_tensor_scale"] = None
-        return SlicePlan(slots=slots, metadata=metadata)
+        return StoragePlan(slots=slots, metadata=metadata)
 
     def _slot_slice_plans(
         self,
@@ -286,25 +288,32 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         exported: Mapping[str, torch.Tensor],
         cpu_slots: Mapping[str, torch.Tensor] | None,
         metadata: Mapping[str, object],
-    ) -> tuple[SlicePlan, ...]:
+    ) -> tuple[StoragePlan, ...]:
         validate_cpu_slot_mapping(
             self, {} if cpu_slots is None else cpu_slots, operation="slot_slice_plans"
         )
         return fixed_slot_slice_plans(exported, metadata, indices)
 
-    def _align_storage_layout(self, target: QuantizedWeight) -> Self:
+    def _check_align_storage_layout(self, target: QuantizedWeight, *, operation: str) -> None:
         assert isinstance(target, ConvRotInt8Tensor)
         if self.ndim != target.ndim and {self.ndim, target.ndim} != {2, 3}:
             raise ValueError(
-                f"ConvRotInt8Tensor align_storage_layout cannot align {self.ndim}-D weight "
+                f"ConvRotInt8Tensor {operation} cannot align {self.ndim}-D weight "
                 f"to {target.ndim}-D target"
             )
         if (self.act_per_tensor_scale is None) != (target.act_per_tensor_scale is None):
             raise ValueError(
-                "ConvRotInt8Tensor align_storage_layout requires matching act_per_tensor_scale "
+                f"ConvRotInt8Tensor {operation} requires matching act_per_tensor_scale "
                 "presence between weight and target"
             )
+
+    def _align_storage_layout(self, target: QuantizedWeight) -> Self:
+        self._check_align_storage_layout(target, operation="align_storage_layout")
         return self
+
+    def _align_storage_layout_plan(self, target: QuantizedWeight) -> StoragePlan | None:
+        self._check_align_storage_layout(target, operation="align_storage_layout_plan")
+        return None
 
     def _shard(self, dim: int, start: int, length: int) -> Self:
         if dim == 1 and (start % self.group_size or length % self.group_size):
@@ -339,6 +348,31 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         if act_scale is not None:
             tensors["act_per_tensor_scale"] = act_scale
         return cls.__tensor_unflatten__(tensors, metadata, None, None)
+
+    @classmethod
+    def _cat_rows_plan(
+        cls,
+        weights: Sequence[QuantizedWeight],
+        *,
+        cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
+    ) -> StoragePlan:
+        typed = cast("Sequence[ConvRotInt8Tensor]", weights)
+        for idx, weight in enumerate(typed):
+            cs = None if cpu_slots is None else cpu_slots[idx]
+            validate_cpu_slot_mapping(weight, {} if cs is None else cs, operation="cat_plan")
+        act_scale = merge_act_per_tensor_scales(
+            [w.act_per_tensor_scale for w in typed], prefix=cls.__name__, clone=False
+        )
+        total_rows = sum(int(w.shape[0]) for w in typed)
+        parts: tuple[tuple[int, SliceSpan], ...] = tuple((i, None) for i in range(len(typed)))
+        first = typed[0]
+        slots: dict[str, StorageSlotSpec] = {
+            "qdata": ConcatSlotSpan(parts, (total_rows, int(first.qdata.shape[1]))),
+            "scale": ConcatSlotSpan(parts, (total_rows, *first.scale.shape[1:])),
+        }
+        if act_scale is not None:
+            slots["act_per_tensor_scale"] = None
+        return StoragePlan(slots=slots, metadata=first._export_metadata())
 
     def _require_matrix(self, operation: str) -> None:
         if self.ndim != 2:

@@ -22,6 +22,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   for cross-device `meta`-safe layout compatibility and zero-copy uniform→variable-row Trellis
   promotion across `ConvRotInt8Tensor` and `ConvRotTrellisTensor`, and expanded
   `ConvRotTrellisTensor.cpu_validated_slots` to `("row_offsets", "slot_offsets")` (#710).
+- `piper_kernels.weights`: added declarative `ConcatSlotSpan`, `StorageSlotSpec`,
+  `QuantizedWeight.cat_plan(weights, dim=0, cpu_slots=...)`, and
+  `QuantizedWeight.align_storage_layout_plan(target)` returning unified `StoragePlan`s so
+  disk-native loaders can concatenate and align quantized weights lazily without reading payload
+  bytes into RAM.
 
 ### Changed
 
@@ -31,8 +36,9 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   or floor rounding, reducing Gluon epilogue instruction counts and spill stores with zero public
   API or storage changes.
 - `piper_kernels.weights`: unified `RowSlicePlan`, `ColSlicePlan`, and `ColSliceSlot` into
-  `SlicePlan` and `SliceSpan` (`SlotSpan | StridedSlotSpan | GatherSlotSpan | None`) across
-  `row_slice_plan`, `col_slice_plan`, and `slot_slice_plans` (#710).
+  `StoragePlan` and `SliceSpan` (`SlotSpan | StridedSlotSpan | GatherSlotSpan | None`) across
+  `row_slice_plan`, `col_slice_plan`, `slot_slice_plans`, `cat_plan`, and
+  `align_storage_layout_plan` (#710).
 
 ## [0.10.0rc6] - 2026-12-11
 

@@ -61,11 +61,45 @@ class GatherSlotSpan:
 type SliceSpan = SlotSpan | StridedSlotSpan | GatherSlotSpan | None
 
 
-class SlicePlan(NamedTuple):
-    """Per-slot storage slice projection and ``from_storage``-compatible metadata."""
+class ConcatSlotSpan(NamedTuple):
+    """Concatenate per-input slot slices along ``dim=0`` into ``shape``."""
 
-    slots: Mapping[str, SliceSpan]
+    parts: tuple[tuple[int, SliceSpan], ...]
+    shape: tuple[int, ...]
+
+
+type StorageSlotSpec = SliceSpan | ConcatSlotSpan | torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class StoragePlan:
+    """Declarative per-slot storage transform plan and ``from_storage``-compatible metadata."""
+
+    slots: Mapping[str, StorageSlotSpec]
     metadata: Mapping[str, object]
+
+    __hash__ = None  # pyright: ignore[reportAssignmentType]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, StoragePlan):
+            return NotImplemented
+        if dict(self.metadata) != dict(other.metadata) or self.slots.keys() != other.slots.keys():
+            return False
+        for key, value in self.slots.items():
+            other_value = other.slots[key]
+            if isinstance(value, torch.Tensor) or isinstance(other_value, torch.Tensor):
+                if not (isinstance(value, torch.Tensor) and isinstance(other_value, torch.Tensor)):
+                    return False
+                if (
+                    value.dtype is not other_value.dtype
+                    or value.device != other_value.device
+                    or value.shape != other_value.shape
+                    or not torch.equal(value, other_value)
+                ):
+                    return False
+            elif value != other_value:
+                return False
+        return True
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -234,7 +268,7 @@ def fixed_slot_slice_plans(
     *,
     skip: frozenset[str] = frozenset(),
     extra_slots: Callable[[int], Mapping[str, SliceSpan]] | None = None,
-) -> tuple[SlicePlan, ...]:
+) -> tuple[StoragePlan, ...]:
     """Build contiguous 3-D→2-D slot slice plans from leading-dim ``num_slots`` storage tensors."""
     slot_specs = tuple(
         (name, inner_shape, math.prod(inner_shape))
@@ -242,15 +276,15 @@ def fixed_slot_slice_plans(
         if name not in skip
         for inner_shape in (tuple(int(d) for d in tensor.shape[1:]),)
     )
-    plans: list[SlicePlan] = []
+    plans: list[StoragePlan] = []
     for index in indices:
-        slots: dict[str, SliceSpan] = {
+        slots: dict[str, StorageSlotSpec] = {
             name: SlotSpan(index * inner_numel, inner_shape)
             for name, inner_shape, inner_numel in slot_specs
         }
         if extra_slots is not None:
             slots.update(extra_slots(index))
-        plans.append(SlicePlan(slots=slots, metadata=dict(metadata)))
+        plans.append(StoragePlan(slots=slots, metadata=dict(metadata)))
     return tuple(plans)
 
 
@@ -547,26 +581,28 @@ def _validate_cat_weights(
             )
 
 
-def _cat_dispatch(
-    _func: Callable[..., torch.Tensor],
-    _types: tuple[type, ...],
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> torch.Tensor:
-    tensors = tuple(args[0])
+def _validate_cat_args(
+    tensors: tuple[object, ...],
+    dim: object,
+    *,
+    expected_cls: type[QuantizedWeight] | None = None,
+) -> tuple[type[QuantizedWeight], tuple[QuantizedWeight, ...]]:
     if not tensors:
         raise RuntimeError("torch.cat(): expected a non-empty list of Tensors")
-    dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
     if type(dim) is not int:
         raise TypeError("quantized weight cat dim must be a concrete integer")
 
     first = tensors[0]
     if not isinstance(first, QuantizedWeight):
-        other = next(t for t in tensors if isinstance(t, QuantizedWeight))
-        raise NotImplementedError(
-            f"cannot concatenate {type(first).__name__} with {type(other).__name__}"
-        )
-    cls = type(first)
+        other = next((t for t in tensors if isinstance(t, QuantizedWeight)), None)
+        if other is not None:
+            raise NotImplementedError(
+                f"cannot concatenate {type(first).__name__} with {type(other).__name__}"
+            )
+        raise TypeError(f"expected QuantizedWeight entries, got {type(first).__name__}")
+    cls = type(first) if expected_cls is None else expected_cls
+    if type(first) is not cls:
+        raise NotImplementedError(f"cannot concatenate {cls.__name__} with {type(first).__name__}")
     for tensor in tensors[1:]:
         if type(tensor) is not cls:
             raise NotImplementedError(
@@ -586,6 +622,18 @@ def _cat_dispatch(
         )
 
     _validate_cat_weights(cls, weights)
+    return cls, weights
+
+
+def _cat_dispatch(
+    _func: Callable[..., torch.Tensor],
+    _types: tuple[type, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> torch.Tensor:
+    tensors = tuple(args[0])
+    dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
+    cls, weights = _validate_cat_args(tensors, dim)
     return cls._concat_rows(weights)
 
 
@@ -816,7 +864,7 @@ class QuantizedWeight(torch.Tensor):
         end: int,
         *,
         cpu_slots: Mapping[str, torch.Tensor] | None = None,
-    ) -> SlicePlan:
+    ) -> StoragePlan:
         """Compute contiguous per-slot element spans for logical output rows ``[start, end)``."""
         del start, end, cpu_slots
         raise NotImplementedError(
@@ -829,7 +877,7 @@ class QuantizedWeight(torch.Tensor):
         end: int,
         *,
         cpu_slots: Mapping[str, torch.Tensor] | None = None,
-    ) -> SlicePlan:
+    ) -> StoragePlan:
         """Compute per-slot element spans for logical input columns ``[start, end)``."""
         del start, end, cpu_slots
         raise NotImplementedError(f"{type(self).__name__} does not implement column slicing")
@@ -841,7 +889,7 @@ class QuantizedWeight(torch.Tensor):
         exported: Mapping[str, torch.Tensor],
         cpu_slots: Mapping[str, torch.Tensor] | None,
         metadata: Mapping[str, object],
-    ) -> tuple[SlicePlan, ...]:
+    ) -> tuple[StoragePlan, ...]:
         del indices, exported, cpu_slots, metadata
         raise NotImplementedError(f"{type(self).__name__} does not implement 3-D slot slicing")
 
@@ -850,7 +898,7 @@ class QuantizedWeight(torch.Tensor):
         indices: Sequence[int] | None = None,
         *,
         cpu_slots: Mapping[str, torch.Tensor] | None = None,
-    ) -> tuple[SlicePlan, ...]:
+    ) -> tuple[StoragePlan, ...]:
         """Compute contiguous 3-D→2-D slot slice plans for ``indices`` (default all slots)."""
         if type(self)._slot_slice_plans is QuantizedWeight._slot_slice_plans:
             raise NotImplementedError(f"{type(self).__name__} does not implement 3-D slot slicing")
@@ -901,6 +949,29 @@ class QuantizedWeight(torch.Tensor):
             metadata=self._export_metadata(),
         )
 
+    def _validate_align_target(self, target: QuantizedWeight, *, operation: str) -> None:
+        require_untransposed(self, operation)
+        self._validate_storage_for_export()
+        if not isinstance(target, QuantizedWeight):
+            raise TypeError(
+                f"{type(self).__name__} {operation} target must be a QuantizedWeight, "
+                f"got {type(target).__name__}"
+            )
+        require_untransposed(target, operation)
+        target._validate_storage_for_export()
+        if type(target) is not type(self):
+            raise ValueError(
+                f"{type(self).__name__} {operation} requires matching weight format, "
+                f"got {type(target).__name__}"
+            )
+        weight_meta = self._export_metadata()
+        target_meta = target._export_metadata()
+        if weight_meta != target_meta:
+            raise ValueError(
+                f"{type(self).__name__} {operation} requires matching quantization "
+                f"metadata: {weight_meta} vs {target_meta}"
+            )
+
     def _align_storage_layout(self, target: QuantizedWeight) -> Self:
         del target
         raise NotImplementedError(
@@ -913,28 +984,78 @@ class QuantizedWeight(torch.Tensor):
             raise NotImplementedError(
                 f"{type(self).__name__} does not implement storage layout alignment"
             )
-        require_untransposed(self, "align_storage_layout")
-        self._validate_storage_for_export()
-        if not isinstance(target, QuantizedWeight):
-            raise TypeError(
-                f"{type(self).__name__} align_storage_layout target must be a QuantizedWeight, "
-                f"got {type(target).__name__}"
-            )
-        require_untransposed(target, "align_storage_layout")
-        target._validate_storage_for_export()
-        if type(target) is not type(self):
-            raise ValueError(
-                f"{type(self).__name__} align_storage_layout requires matching weight format, "
-                f"got {type(target).__name__}"
-            )
-        weight_meta = self._export_metadata()
-        target_meta = target._export_metadata()
-        if weight_meta != target_meta:
-            raise ValueError(
-                f"{type(self).__name__} align_storage_layout requires matching quantization "
-                f"metadata: {weight_meta} vs {target_meta}"
-            )
+        self._validate_align_target(target, operation="align_storage_layout")
         return self._align_storage_layout(target)
+
+    def _align_storage_layout_plan(self, target: QuantizedWeight) -> StoragePlan | None:
+        del target
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement declarative storage layout alignment"
+        )
+
+    def align_storage_layout_plan(self, target: QuantizedWeight) -> StoragePlan | None:
+        """Return a zero-I/O :class:`StoragePlan` aligning storage to ``target``, or ``None``."""
+        if type(self)._align_storage_layout_plan is QuantizedWeight._align_storage_layout_plan:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement declarative storage layout alignment"
+            )
+        self._validate_align_target(target, operation="align_storage_layout_plan")
+        exported = self._export_storage_tensors()
+        if any(not tensor.is_contiguous() for tensor in exported.values()):
+            raise ValueError(
+                f"{type(self).__name__} align_storage_layout_plan requires contiguous storage"
+            )
+        return self._align_storage_layout_plan(target)
+
+    @classmethod
+    def _cat_rows_plan(
+        cls,
+        weights: Sequence[QuantizedWeight],
+        *,
+        cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
+    ) -> StoragePlan:
+        del weights, cpu_slots
+        raise NotImplementedError(
+            f"{cls.__name__} does not implement declarative row concatenation"
+        )
+
+    @classmethod
+    def cat_plan(
+        cls,
+        weights: Sequence[QuantizedWeight],
+        dim: int = 0,
+        *,
+        cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None = None,
+    ) -> StoragePlan:
+        """Compute a zero-I/O :class:`StoragePlan` concatenating 2-D weights along ``dim=0``."""
+        if isinstance(weights, (str, bytes, bytearray)) or not isinstance(weights, Sequence):
+            raise TypeError("cat_plan weights must be a sequence of QuantizedWeight")
+        resolved_cls, resolved_weights = _validate_cat_args(
+            tuple(weights),
+            dim,
+            expected_cls=None if cls is QuantizedWeight else cls,
+        )
+        if resolved_cls._cat_rows_plan is QuantizedWeight._cat_rows_plan:
+            raise NotImplementedError(
+                f"{resolved_cls.__name__} does not implement declarative row concatenation"
+            )
+        for weight in resolved_weights:
+            exported = weight._export_storage_tensors()
+            if any(not tensor.is_contiguous() for tensor in exported.values()):
+                raise ValueError(f"{resolved_cls.__name__} cat_plan requires contiguous storage")
+        resolved_cpu_slots: tuple[Mapping[str, torch.Tensor] | None, ...] | None = None
+        if cpu_slots is not None:
+            if isinstance(cpu_slots, (str, bytes, bytearray)) or not isinstance(
+                cpu_slots, Sequence
+            ):
+                raise TypeError("cat_plan cpu_slots must be a sequence or None")
+            resolved_cpu_slots = tuple(cpu_slots)
+            if len(resolved_cpu_slots) != len(resolved_weights):
+                raise ValueError(
+                    f"{resolved_cls.__name__} cat_plan cpu_slots length "
+                    f"({len(resolved_cpu_slots)}) != weights length ({len(resolved_weights)})"
+                )
+        return resolved_cls._cat_rows_plan(resolved_weights, cpu_slots=resolved_cpu_slots)
 
     def empty_active[TargetTensor: torch.Tensor](
         self,
@@ -1178,11 +1299,13 @@ QuantizedWeight.implements_torch_function(torch._has_compatible_shallow_copy_typ
 
 
 __all__ = [
+    "ConcatSlotSpan",
     "GatherSlotSpan",
     "QuantizedWeight",
-    "SlicePlan",
     "SliceSpan",
     "SlotSpan",
+    "StoragePlan",
+    "StorageSlotSpec",
     "StridedSlotSpan",
     "WeightCapabilities",
     "fixed_slot_slice_plans",
