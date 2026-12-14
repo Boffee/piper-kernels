@@ -1,7 +1,6 @@
 """Pure shared Triton GPU split-KV LSE merge, inverse-RHT, and ConvRot INT8 kernels."""
 
-# Triton JIT kernels use uppercase constexpr conventions and wide pointer signatures.
-# ruff: noqa: N803, N806
+# Triton JIT kernels use wide pointer signatures.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -33,28 +32,28 @@ def _resolve_frozen_row_coords(
     b,
     hq,
     sq,
-    Hkv,
+    num_kv_heads,
     seq_q,
-    GQA: tl.constexpr,
-    PACK_GQA: tl.constexpr,
-    FROZEN_PER_QUERY: tl.constexpr,
-    M_PAD_PER_Q: tl.constexpr,
-    FROZEN_GROUP_Q: tl.constexpr,
+    gqa: tl.constexpr,
+    pack_gqa: tl.constexpr,
+    frozen_per_query: tl.constexpr,
+    m_pad_per_q: tl.constexpr,
+    frozen_group_q: tl.constexpr,
 ):
     """Map logical ``(b, hq, sq)`` to ``(bh_f, m_f)`` inside frozen ``out_rot`` / ``lse``."""
-    if FROZEN_PER_QUERY:
-        h_eff_f = hq // GQA
-        g_f = hq % GQA
-        if FROZEN_GROUP_Q > 1:
-            grp_f = sq // FROZEN_GROUP_Q
-            q_loc_f = sq % FROZEN_GROUP_Q
-            m_f = grp_f * M_PAD_PER_Q + q_loc_f * GQA + g_f
+    if frozen_per_query:
+        h_eff_f = hq // gqa
+        g_f = hq % gqa
+        if frozen_group_q > 1:
+            grp_f = sq // frozen_group_q
+            q_loc_f = sq % frozen_group_q
+            m_f = grp_f * m_pad_per_q + q_loc_f * gqa + g_f
         else:
-            m_f = sq * M_PAD_PER_Q + g_f
-        return b * Hkv + h_eff_f, m_f
-    if PACK_GQA:
-        return b * Hkv + (hq // GQA), (hq % GQA) * seq_q + sq
-    return b * (Hkv * GQA) + hq, sq
+            m_f = sq * m_pad_per_q + g_f
+        return b * num_kv_heads + h_eff_f, m_f
+    if pack_gqa:
+        return b * num_kv_heads + (hq // gqa), (hq % gqa) * seq_q + sq
+    return b * (num_kv_heads * gqa) + hq, sq
 
 
 @triton.jit
@@ -83,25 +82,25 @@ def _reduce_lse_chunk(
     lse_ptr,
     bh_f,
     m_f,
-    M_pad,
+    m_pad,
     split_k,
     s_base,
     d,
-    CHUNK_S: tl.constexpr,
-    D: tl.constexpr,
+    chunk_s: tl.constexpr,
+    head_dim: tl.constexpr,
 ):
     """Single-pass LSE reduction over up to ``CHUNK_S`` splits starting at ``s_base``."""
-    s_idx = s_base + tl.arange(0, CHUNK_S)
+    s_idx = s_base + tl.arange(0, chunk_s)
     s_mask = s_idx < split_k
     lse_blk = tl.load(
-        lse_ptr + (bh_f * split_k + s_idx) * M_pad + m_f, mask=s_mask, other=-float("inf")
+        lse_ptr + (bh_f * split_k + s_idx) * m_pad + m_f, mask=s_mask, other=-float("inf")
     )
     max_lse = tl.max(lse_blk, axis=0)
     safe_m = tl.where(max_lse > -float("inf"), max_lse, 0.0)
     w_blk = tl.where(s_mask & (lse_blk > -float("inf")), tl.math.exp2(lse_blk - safe_m), 0.0)
     den = tl.sum(w_blk, axis=0)
     o_blk = tl.load(
-        out_rot_ptr + ((bh_f * split_k + s_idx[:, None]) * M_pad + m_f) * D + d[None, :],
+        out_rot_ptr + ((bh_f * split_k + s_idx[:, None]) * m_pad + m_f) * head_dim + d[None, :],
         mask=s_mask[:, None],
         other=0.0,
     )
@@ -116,38 +115,38 @@ def trellis_kv_split_reduce_stage1_kernel(
     lse_ptr,
     mid_out_ptr,
     mid_lse_ptr,
-    Hq,
-    Hkv,
+    num_q_heads,
+    num_kv_heads,
     seq_q,
-    M_pad,
+    m_pad,
     split_k,
     num_chunks,
-    GQA: tl.constexpr,
-    PACK_GQA: tl.constexpr,
-    D: tl.constexpr,
-    CHUNK_S: tl.constexpr,
-    FROZEN_PER_QUERY: tl.constexpr = False,
-    M_PAD_PER_Q: tl.constexpr = 1,
-    FROZEN_GROUP_Q: tl.constexpr = 1,
-    PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
+    gqa: tl.constexpr,
+    pack_gqa: tl.constexpr,
+    head_dim: tl.constexpr,
+    chunk_s: tl.constexpr,
+    frozen_per_query: tl.constexpr = False,
+    m_pad_per_q: tl.constexpr = 1,
+    frozen_group_q: tl.constexpr = 1,
+    pdl_launch_dependents: tl.constexpr = False,
 ):
     """Parallel-S stage-1 LSE reduction across SMs for high split_k and small ``B * Hq * Q``."""
-    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS)
+    gdc_launch_dependents(pdl_launch_dependents)
     pid = tl.program_id(0).to(tl.int64)
     chunk_id = tl.program_id(1).to(tl.int64)
-    hq = pid % Hq
-    bsq = pid // Hq
+    hq = pid % num_q_heads
+    bsq = pid // num_q_heads
     b = bsq // seq_q
     sq = bsq % seq_q
     bh_f, m_f = _resolve_frozen_row_coords(
-        b, hq, sq, Hkv, seq_q, GQA, PACK_GQA, FROZEN_PER_QUERY, M_PAD_PER_Q, FROZEN_GROUP_Q
+        b, hq, sq, num_kv_heads, seq_q, gqa, pack_gqa, frozen_per_query, m_pad_per_q, frozen_group_q
     )
-    d = tl.arange(0, D)
+    d = tl.arange(0, head_dim)
     out_c, lse_c = _reduce_lse_chunk(
-        out_rot_ptr, lse_ptr, bh_f, m_f, M_pad, split_k, chunk_id * CHUNK_S, d, CHUNK_S, D
+        out_rot_ptr, lse_ptr, bh_f, m_f, m_pad, split_k, chunk_id * chunk_s, d, chunk_s, head_dim
     )
     dst = pid * num_chunks + chunk_id
-    tl.store(mid_out_ptr + dst * D + d, out_c)
+    tl.store(mid_out_ptr + dst * head_dim + d, out_c)
     tl.store(mid_lse_ptr + dst, lse_c)
 
 
@@ -160,8 +159,8 @@ def _compute_small_tail_bounds(
     tail_cap,
     tail_left,
     tail_right,
-    HAS_LEFT: tl.constexpr,
-    HAS_RIGHT: tl.constexpr,
+    has_left: tl.constexpr,
+    has_right: tl.constexpr,
 ):
     """Compute uniform per-query live-tail range ``[t_lo, t_hi_excl)`` and ``open_start``."""
     zero64 = tl.zeros((), dtype=tl.int64)
@@ -171,13 +170,13 @@ def _compute_small_tail_bounds(
     q_idx64 = sq.to(tl.int64)
     window_span = active_tail64 + seq_q64
 
-    if HAS_LEFT:
+    if has_left:
         k_lo, _ = _clamp_tail_bound(active_tail64, seq_q64, q_idx64, tail_left, window_span, -1)
         t_lo = tl.maximum(0, k_lo)
     else:
         t_lo = tl.zeros((), dtype=tl.int32)
 
-    if HAS_RIGHT:
+    if has_right:
         k_hi, _ = _clamp_tail_bound(active_tail64, seq_q64, q_idx64, tail_right, window_span, 1)
         raw_hi_excl = tl.minimum(active_tail, k_hi + 1)
     else:
@@ -205,29 +204,29 @@ def _fused_small_tail_1d(
     tail_left,
     tail_right,
     d,
-    D: tl.constexpr,
-    HAS_LEFT: tl.constexpr,
-    HAS_RIGHT: tl.constexpr,
-    SPARSE_TAIL: tl.constexpr,
-    N_BLK: tl.constexpr = 8,
+    head_dim: tl.constexpr,
+    has_left: tl.constexpr,
+    has_right: tl.constexpr,
+    sparse_tail: tl.constexpr,
+    n_blk: tl.constexpr = 8,
 ):
     """Fused direct BF16/FP16 small live-tail attention for 1-CTA/head reduce."""
     t_lo, t_hi_excl, open_start = _compute_small_tail_bounds(
-        tail_len_ptr, b, sq, seq_q, tail_cap, tail_left, tail_right, HAS_LEFT, HAS_RIGHT
+        tail_len_ptr, b, sq, seq_q, tail_cap, tail_left, tail_right, has_left, has_right
     )
     m_i = tl.full((), -float("inf"), dtype=tl.float32)
     l_i = tl.zeros((), dtype=tl.float32)
-    acc_t = tl.zeros((D,), dtype=tl.float32)
+    acc_t = tl.zeros((head_dim,), dtype=tl.float32)
 
     if t_lo < t_hi_excl:
         q_vec = tl.load(q_row_ptr + d).to(tl.float32) * sm_scale_log2
-        if SPARSE_TAIL:
+        if sparse_tail:
             tm_word = tl.load(tm_ptr).to(tl.uint32)
 
-        for t_base in range(t_lo, t_hi_excl, N_BLK):
-            t_offs = t_base + tl.arange(0, N_BLK)
+        for t_base in range(t_lo, t_hi_excl, n_blk):
+            t_offs = t_base + tl.arange(0, n_blk)
             valid = t_offs < t_hi_excl
-            if SPARSE_TAIL:
+            if sparse_tail:
                 blk_bit = ((t_offs >> 2) & 31).to(tl.uint32)
                 in_sel_blk = ((tm_word >> blk_bit) & 1) != 0
                 valid = valid & (in_sel_blk | (t_offs >= open_start))
@@ -267,21 +266,21 @@ def _quantize_convrot_stride64_token(
     scale_ptr,
     tok,
     num_groups,
-    NUM_GROUPS_PAD: tl.constexpr,
-    HAS_STATIC_SCALE: tl.constexpr,
-    RECIP_SCALE: tl.constexpr,
-    CACHE_MOD: tl.constexpr = "",
+    num_groups_pad: tl.constexpr,
+    has_static_scale: tl.constexpr,
+    recip_scale: tl.constexpr,
+    cache_mod: tl.constexpr = "",
 ):
     """Zero-SMEM final stride-64 H4 butterfly + INT8 quantize for one token (D=128, gs=256)."""
-    g_idx = tl.arange(0, NUM_GROUPS_PAD)
+    g_idx = tl.arange(0, num_groups_pad)
     g_valid = g_idx < num_groups
     i64 = tl.arange(0, 64)
     gb = (tok * num_groups + g_idx[:, None].to(tl.int64)) * 256 + i64[None, :]
     mask = g_valid[:, None]
-    a = tl.load(rot_buf_ptr + gb + 0, mask=mask, other=0.0, cache_modifier=CACHE_MOD)
-    b_v = tl.load(rot_buf_ptr + gb + 64, mask=mask, other=0.0, cache_modifier=CACHE_MOD)
-    c = tl.load(rot_buf_ptr + gb + 128, mask=mask, other=0.0, cache_modifier=CACHE_MOD)
-    dv = tl.load(rot_buf_ptr + gb + 192, mask=mask, other=0.0, cache_modifier=CACHE_MOD)
+    a = tl.load(rot_buf_ptr + gb + 0, mask=mask, other=0.0, cache_modifier=cache_mod)
+    b_v = tl.load(rot_buf_ptr + gb + 64, mask=mask, other=0.0, cache_modifier=cache_mod)
+    c = tl.load(rot_buf_ptr + gb + 128, mask=mask, other=0.0, cache_modifier=cache_mod)
+    dv = tl.load(rot_buf_ptr + gb + 192, mask=mask, other=0.0, cache_modifier=cache_mod)
     p = a + b_v
     qv = a - b_v
     r = c + dv
@@ -290,13 +289,13 @@ def _quantize_convrot_stride64_token(
     y1 = (p - sv) * 0.5
     y2 = (qv + r) * 0.5
     y3 = (r - qv) * 0.5
-    if HAS_STATIC_SCALE:
+    if has_static_scale:
         scale = tl.load(static_scale_ptr).to(tl.float32)
     else:
         m01 = tl.maximum(tl.abs(y0), tl.abs(y1))
         m23 = tl.maximum(tl.abs(y2), tl.abs(y3))
         amax = tl.max(tl.where(mask, tl.maximum(m01, m23), 0.0))
-        scale = int8_scale_from_max(amax, reciprocal_scale=RECIP_SCALE)
+        scale = int8_scale_from_max(amax, reciprocal_scale=recip_scale)
     safe_scale = tl.where(scale > 0.0, scale, 1.0)
     qb = qdata_ptr + gb
     tl.store(qb + 0, round_to_int8(y0 / safe_scale), mask=mask)
@@ -314,42 +313,42 @@ def _quantize_convrot_token_last_cta(
     qdata_ptr,
     scale_ptr,
     tok,
-    Hq,
-    D: tl.constexpr,
-    NUM_HEADS_PAD: tl.constexpr,
-    NEEDS_STRIDE64: tl.constexpr,
-    HAS_STATIC_SCALE: tl.constexpr,
-    RECIP_SCALE: tl.constexpr,
+    num_q_heads,
+    head_dim: tl.constexpr,
+    num_heads_pad: tl.constexpr,
+    needs_stride64: tl.constexpr,
+    has_static_scale: tl.constexpr,
+    recip_scale: tl.constexpr,
 ):
     """Quantize one token's L2-coherent rotated heads to INT8 inside the last finishing CTA."""
-    if NEEDS_STRIDE64:
-        NUM_GROUPS_PAD: tl.constexpr = 1 if NUM_HEADS_PAD < 2 else (NUM_HEADS_PAD // 2)
+    if needs_stride64:
+        num_groups_pad: tl.constexpr = 1 if num_heads_pad < 2 else (num_heads_pad // 2)
         _quantize_convrot_stride64_token(
             rot_buf_ptr,
             static_scale_ptr,
             qdata_ptr,
             scale_ptr,
             tok,
-            Hq // 2,
-            NUM_GROUPS_PAD,
-            HAS_STATIC_SCALE,
-            RECIP_SCALE,
+            num_q_heads // 2,
+            num_groups_pad,
+            has_static_scale,
+            recip_scale,
             ".cg",
         )
     else:
-        h_idx = tl.arange(0, NUM_HEADS_PAD)
+        h_idx = tl.arange(0, num_heads_pad)
         amax = tl.max(
             tl.load(
-                grp_amax_ptr + tok * Hq + h_idx,
-                mask=h_idx < Hq,
+                grp_amax_ptr + tok * num_q_heads + h_idx,
+                mask=h_idx < num_q_heads,
                 other=0.0,
                 cache_modifier=".cg",
             ),
             axis=0,
         )
-        scale = int8_scale_from_max(amax, reciprocal_scale=RECIP_SCALE)
+        scale = int8_scale_from_max(amax, reciprocal_scale=recip_scale)
         safe_scale = tl.where(scale > 0.0, scale, 1.0)
-        in_feats = Hq * D
+        in_feats = num_q_heads * head_dim
         tok_base = tok * in_feats.to(tl.int64)
         q_chunk = tl.arange(0, 1024)
         for off0 in range(0, in_feats, 1024):
@@ -379,47 +378,47 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
     final_out_ptr,
     final_lse_ptr,
     sinks_stride,
-    Hq,
-    Hkv,
+    num_q_heads,
+    num_kv_heads,
     seq_q,
-    M_pad,
+    m_pad,
     split_k,
-    M_pad_tail,
+    m_pad_tail,
     tail_split_k,
-    GQA: tl.constexpr,
-    PACK_GQA: tl.constexpr,
-    D: tl.constexpr,
-    HAS_FROZEN: tl.constexpr,
-    HAS_TAIL: tl.constexpr,
-    HAS_SINKS: tl.constexpr,
-    BLOCK_S: tl.constexpr = 4,
-    FROZEN_PER_QUERY: tl.constexpr = False,
-    M_PAD_PER_Q: tl.constexpr = 1,
-    FROZEN_GROUP_Q: tl.constexpr = 1,
-    FROZEN_FLAT: tl.constexpr = False,
+    gqa: tl.constexpr,
+    pack_gqa: tl.constexpr,
+    head_dim: tl.constexpr,
+    has_frozen: tl.constexpr,
+    has_tail: tl.constexpr,
+    has_sinks: tl.constexpr,
+    block_s: tl.constexpr = 4,
+    frozen_per_query: tl.constexpr = False,
+    m_pad_per_q: tl.constexpr = 1,
+    frozen_group_q: tl.constexpr = 1,
+    frozen_flat: tl.constexpr = False,
     gate_ptr=None,
     gate_sb=0,
     gate_sq=0,
     gate_sh=0,
     gate_sd=1,
-    HAS_GATE: tl.constexpr = False,
-    GATE_IS_SCALAR: tl.constexpr = False,
-    GATE_CONTIG_D: tl.constexpr = True,
+    has_gate: tl.constexpr = False,
+    gate_is_scalar: tl.constexpr = False,
+    gate_contig_d: tl.constexpr = True,
     rot_buf_ptr=None,
     grp_amax_ptr=None,
     done_cnt_ptr=None,
     static_scale_ptr=None,
     scale_ptr=None,
-    CONVROT_H4_GROUPS: tl.constexpr = 0,
-    NEEDS_STRIDE64: tl.constexpr = False,
-    HAS_STATIC_SCALE: tl.constexpr = False,
-    USE_LAST_CTA_QUANT: tl.constexpr = False,
-    NUM_HEADS_PAD: tl.constexpr = 1,
-    ACCEL_BACKEND: tl.constexpr = "cuda",
-    RECIP_SCALE: tl.constexpr = False,
-    PDL_WAIT: tl.constexpr = False,
-    PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
-    PDL_MAX_GRID_X: tl.constexpr = 0,
+    convrot_h4_groups: tl.constexpr = 0,
+    needs_stride64: tl.constexpr = False,
+    has_static_scale: tl.constexpr = False,
+    use_last_cta_quant: tl.constexpr = False,
+    num_heads_pad: tl.constexpr = 1,
+    accelerator_backend: tl.constexpr = "cuda",
+    recip_scale: tl.constexpr = False,
+    pdl_wait: tl.constexpr = False,
+    pdl_launch_dependents: tl.constexpr = False,
+    pdl_max_grid_x: tl.constexpr = 0,
     q_ptr=None,
     tk_ptr=None,
     tv_ptr=None,
@@ -441,52 +440,61 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
     sm_scale_log2=1.0,
     tail_left=-1,
     tail_right=-1,
-    FUSED_TAIL: tl.constexpr = False,
-    HAS_TAIL_LEFT: tl.constexpr = False,
-    HAS_TAIL_RIGHT: tl.constexpr = False,
-    SPARSE_TAIL: tl.constexpr = False,
-    SPARSE_PER_HEAD: tl.constexpr = False,
-    SPARSE_PER_QUERY: tl.constexpr = False,
+    fused_tail: tl.constexpr = False,
+    has_tail_left: tl.constexpr = False,
+    has_tail_right: tl.constexpr = False,
+    sparse_tail: tl.constexpr = False,
+    sparse_per_head: tl.constexpr = False,
+    sparse_per_query: tl.constexpr = False,
 ):
     """Unified Split-KV reduce + inverse RHT + small tail + sinks + gate + ConvRot INT8."""
     pid = tl.program_id(0).to(tl.int64)
-    hq = pid % Hq
-    tok = pid // Hq
+    hq = pid % num_q_heads
+    tok = pid // num_q_heads
     b = tok // seq_q
     sq = tok % seq_q
-    if PACK_GQA:
-        h_eff_t = hq // GQA
-        g_t = hq % GQA
+    if pack_gqa:
+        h_eff_t = hq // gqa
+        g_t = hq % gqa
         m_t = g_t * seq_q + sq
-        bh_t = b * Hkv + h_eff_t
+        bh_t = b * num_kv_heads + h_eff_t
     else:
         m_t = sq
-        bh_t = b * Hq + hq
+        bh_t = b * num_q_heads + hq
 
-    if FROZEN_FLAT:
+    if frozen_flat:
         bh_f = pid
         m_f = tl.zeros((), dtype=tl.int64)
     else:
         bh_f, m_f = _resolve_frozen_row_coords(
-            b, hq, sq, Hkv, seq_q, GQA, PACK_GQA, FROZEN_PER_QUERY, M_PAD_PER_Q, FROZEN_GROUP_Q
+            b,
+            hq,
+            sq,
+            num_kv_heads,
+            seq_q,
+            gqa,
+            pack_gqa,
+            frozen_per_query,
+            m_pad_per_q,
+            frozen_group_q,
         )
 
-    d = tl.arange(0, D)
+    d = tl.arange(0, head_dim)
 
     # On NVIDIA PDL (PDL_WAIT=True), fused small live-tail reads only user Q/K/V and prep's
     # tail_mask (ready before frozen decode / stage-1), so running it ahead of gdc_wait overlaps
     # tail work with the primary grid. When PDL_WAIT=False (non-PDL targets), keep it after
     # HAS_FROZEN to avoid extra live SGPR pressure across the split-K reduction loop.
-    TAIL_BEFORE_WAIT: tl.constexpr = HAS_TAIL and FUSED_TAIL and PDL_WAIT
-    TAIL_N_BLK: tl.constexpr = 16 if (BLOCK_S >= 16 and D == 256) else 8
-    if TAIL_BEFORE_WAIT:
-        h_kv_t = hq // GQA
+    tail_before_wait: tl.constexpr = has_tail and fused_tail and pdl_wait
+    tail_n_blk: tl.constexpr = 16 if (block_s >= 16 and head_dim == 256) else 8
+    if tail_before_wait:
+        h_kv_t = hq // gqa
         tm_ptr_pre = (
             tail_mask_ptr
             + b * tm_sb
-            + (h_kv_t * tm_sh if SPARSE_PER_HEAD else 0)
-            + (sq * tm_sq if SPARSE_PER_QUERY else 0)
-            if SPARSE_TAIL
+            + (h_kv_t * tm_sh if sparse_per_head else 0)
+            + (sq * tm_sq if sparse_per_query else 0)
+            if sparse_tail
             else tail_mask_ptr
         )
         acc_t, lse_t = _fused_small_tail_1d(
@@ -505,42 +513,56 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
             tail_left,
             tail_right,
             d,
-            D=D,
-            HAS_LEFT=HAS_TAIL_LEFT,
-            HAS_RIGHT=HAS_TAIL_RIGHT,
-            SPARSE_TAIL=SPARSE_TAIL,
-            N_BLK=TAIL_N_BLK,
+            head_dim=head_dim,
+            has_left=has_tail_left,
+            has_right=has_tail_right,
+            sparse_tail=sparse_tail,
+            n_blk=tail_n_blk,
         )
 
-    gdc_wait(PDL_WAIT)
-    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
+    gdc_wait(pdl_wait)
+    gdc_launch_dependents(pdl_launch_dependents, pdl_max_grid_x)
 
-    if HAS_FROZEN:
+    if has_frozen:
         if split_k == 1:
-            lse_f = tl.load(lse_ptr + bh_f * M_pad + m_f)
-            acc_f_rot = tl.load(out_rot_ptr + (bh_f * M_pad + m_f) * D + d)
+            lse_f = tl.load(lse_ptr + bh_f * m_pad + m_f)
+            acc_f_rot = tl.load(out_rot_ptr + (bh_f * m_pad + m_f) * head_dim + d)
         else:
             zero64 = tl.zeros((), dtype=tl.int64)
             acc_f_rot, lse_f = _reduce_lse_chunk(
-                out_rot_ptr, lse_ptr, bh_f, m_f, M_pad, split_k, zero64, d, BLOCK_S, D
+                out_rot_ptr, lse_ptr, bh_f, m_f, m_pad, split_k, zero64, d, block_s, head_dim
             )
-            for s_base in range(BLOCK_S, split_k, BLOCK_S):
+            for s_base in range(block_s, split_k, block_s):
                 acc_c, lse_c = _reduce_lse_chunk(
-                    out_rot_ptr, lse_ptr, bh_f, m_f, M_pad, split_k, zero64 + s_base, d, BLOCK_S, D
+                    out_rot_ptr,
+                    lse_ptr,
+                    bh_f,
+                    m_f,
+                    m_pad,
+                    split_k,
+                    zero64 + s_base,
+                    d,
+                    block_s,
+                    head_dim,
                 )
                 acc_f_rot, lse_f = _merge_lse_pair(acc_f_rot, lse_f, acc_c, lse_c)
-        signs_v = _signed_hadamard_signs(d, D)
-        acc_f = tl.reshape(_wht_inreg_rows(tl.reshape(acc_f_rot, (1, D)), 1, D), (D,)) * signs_v
+        signs_v = _signed_hadamard_signs(d, head_dim)
+        acc_f = (
+            tl.reshape(
+                _wht_inreg_rows(tl.reshape(acc_f_rot, (1, head_dim)), 1, head_dim), (head_dim,)
+            )
+            * signs_v
+        )
 
-    if HAS_TAIL and (not TAIL_BEFORE_WAIT):
-        if FUSED_TAIL:
-            h_kv_t = hq // GQA
+    if has_tail and (not tail_before_wait):
+        if fused_tail:
+            h_kv_t = hq // gqa
             tm_ptr_post = (
                 tail_mask_ptr
                 + b * tm_sb
-                + (h_kv_t * tm_sh if SPARSE_PER_HEAD else 0)
-                + (sq * tm_sq if SPARSE_PER_QUERY else 0)
-                if SPARSE_TAIL
+                + (h_kv_t * tm_sh if sparse_per_head else 0)
+                + (sq * tm_sq if sparse_per_query else 0)
+                if sparse_tail
                 else tail_mask_ptr
             )
             acc_t, lse_t = _fused_small_tail_1d(
@@ -559,55 +581,57 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
                 tail_left,
                 tail_right,
                 d,
-                D=D,
-                HAS_LEFT=HAS_TAIL_LEFT,
-                HAS_RIGHT=HAS_TAIL_RIGHT,
-                SPARSE_TAIL=SPARSE_TAIL,
-                N_BLK=TAIL_N_BLK,
+                head_dim=head_dim,
+                has_left=has_tail_left,
+                has_right=has_tail_right,
+                sparse_tail=sparse_tail,
+                n_blk=tail_n_blk,
             )
         elif tail_split_k == 1:
-            lse_t = tl.load(tail_lse_ptr + bh_t * M_pad_tail + m_t)
-            acc_t = tl.load(tail_out_ptr + (bh_t * M_pad_tail + m_t) * D + d)
+            lse_t = tl.load(tail_lse_ptr + bh_t * m_pad_tail + m_t)
+            acc_t = tl.load(tail_out_ptr + (bh_t * m_pad_tail + m_t) * head_dim + d)
         else:
             max_lse_t = -float("inf")
             for s in range(tail_split_k):
-                lse_s = tl.load(tail_lse_ptr + (bh_t * tail_split_k + s) * M_pad_tail + m_t)
+                lse_s = tl.load(tail_lse_ptr + (bh_t * tail_split_k + s) * m_pad_tail + m_t)
                 max_lse_t = tl.maximum(max_lse_t, lse_s)
             has_t = max_lse_t > -float("inf")
             safe_mt = tl.where(has_t, max_lse_t, 0.0)
-            acc_t = tl.zeros((D,), dtype=tl.float32)
+            acc_t = tl.zeros((head_dim,), dtype=tl.float32)
             den_t = 0.0
             for s in range(tail_split_k):
-                lse_s = tl.load(tail_lse_ptr + (bh_t * tail_split_k + s) * M_pad_tail + m_t)
+                lse_s = tl.load(tail_lse_ptr + (bh_t * tail_split_k + s) * m_pad_tail + m_t)
                 w = tl.where(lse_s > -float("inf"), tl.math.exp2(lse_s - safe_mt), 0.0)
                 den_t += w
-                o_s = tl.load(tail_out_ptr + ((bh_t * tail_split_k + s) * M_pad_tail + m_t) * D + d)
+                o_s = tl.load(
+                    tail_out_ptr + ((bh_t * tail_split_k + s) * m_pad_tail + m_t) * head_dim + d
+                )
                 acc_t += o_s * w
             inv_t, lse_t = _finalize_lse(max_lse_t, den_t)
             acc_t = acc_t * inv_t
 
-    if HAS_FROZEN and HAS_TAIL:
+    if has_frozen and has_tail:
         out_final, lse_final_log2 = _merge_lse_pair(acc_f, lse_f, acc_t, lse_t)
-    elif HAS_FROZEN:
+    elif has_frozen:
         out_final = acc_f
         lse_final_log2 = lse_f
-    elif HAS_TAIL:
+    elif has_tail:
         out_final = acc_t
         lse_final_log2 = lse_t
     else:
-        out_final = tl.zeros((D,), dtype=tl.float32)
+        out_final = tl.zeros((head_dim,), dtype=tl.float32)
         lse_final_log2 = -float("inf")
 
-    if HAS_SINKS:
+    if has_sinks:
         sink_log2 = tl.load(sinks_ptr + hq * sinks_stride).to(tl.float32) * LOG2E
         s_fac, _, lse_final_log2 = _lse_pair_weights(lse_final_log2, sink_log2)
         out_final = out_final * s_fac
 
-    if HAS_GATE:
+    if has_gate:
         g_base = gate_ptr + b * gate_sb + sq * gate_sq + hq * gate_sh
-        if GATE_IS_SCALAR:
+        if gate_is_scalar:
             g_val = tl.load(g_base).to(tl.float32)
-        elif GATE_CONTIG_D:
+        elif gate_contig_d:
             g_val = tl.load(g_base + d).to(tl.float32)
         else:
             g_val = tl.load(g_base + d.to(tl.int64) * gate_sd).to(tl.float32)
@@ -616,26 +640,26 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
     lse_ln = tl.where(lse_final_log2 > -float("inf"), lse_final_log2 * LN2, -float("inf"))
     tl.store(final_lse_ptr + pid, lse_ln)
 
-    if CONVROT_H4_GROUPS > 0:
-        out_final = rotate_hadamard_groups(out_final, D, CONVROT_H4_GROUPS, normalize=True)
-        if HAS_STATIC_SCALE and (not NEEDS_STRIDE64):
+    if convrot_h4_groups > 0:
+        out_final = rotate_hadamard_groups(out_final, head_dim, convrot_h4_groups, normalize=True)
+        if has_static_scale and (not needs_stride64):
             scale = tl.load(static_scale_ptr).to(tl.float32)
             safe_scale = tl.where(scale > 0.0, scale, 1.0)
             tl.store(
-                final_out_ptr + pid * D + d,
+                final_out_ptr + pid * head_dim + d,
                 round_to_int8(out_final / safe_scale),
             )
             if hq == 0:
                 tl.store(scale_ptr + tok, scale)
-        elif USE_LAST_CTA_QUANT:
-            tl.store(rot_buf_ptr + pid * D + d, out_final, cache_modifier=".cg")
-            if not NEEDS_STRIDE64:
+        elif use_last_cta_quant:
+            tl.store(rot_buf_ptr + pid * head_dim + d, out_final, cache_modifier=".cg")
+            if not needs_stride64:
                 tl.store(
                     grp_amax_ptr + pid,
                     tl.max(tl.abs(out_final), axis=0),
                     cache_modifier=".cg",
                 )
-            if arrive_last_cta(done_cnt_ptr + tok, Hq, ACCEL_BACKEND):
+            if arrive_last_cta(done_cnt_ptr + tok, num_q_heads, accelerator_backend):
                 _quantize_convrot_token_last_cta(
                     rot_buf_ptr,
                     grp_amax_ptr,
@@ -643,19 +667,19 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
                     final_out_ptr,
                     scale_ptr,
                     tok,
-                    Hq,
-                    D,
-                    NUM_HEADS_PAD,
-                    NEEDS_STRIDE64,
-                    HAS_STATIC_SCALE,
-                    RECIP_SCALE,
+                    num_q_heads,
+                    head_dim,
+                    num_heads_pad,
+                    needs_stride64,
+                    has_static_scale,
+                    recip_scale,
                 )
         else:
-            tl.store(rot_buf_ptr + pid * D + d, out_final)
-            if not NEEDS_STRIDE64:
+            tl.store(rot_buf_ptr + pid * head_dim + d, out_final)
+            if not needs_stride64:
                 tl.store(grp_amax_ptr + pid, tl.max(tl.abs(out_final), axis=0))
     else:
-        tl.store(final_out_ptr + pid * D + d, out_final.to(final_out_ptr.dtype.element_ty))
+        tl.store(final_out_ptr + pid * head_dim + d, out_final.to(final_out_ptr.dtype.element_ty))
 
 
 @triton.jit
@@ -664,27 +688,30 @@ def trellis_kv_quantize_convrot_groups_kernel(
     grp_amax_ptr,  # [total_tokens, Hq] fp32 (per-head absmax)
     qdata_ptr,  # [total_tokens, Hq * D] int8
     scale_ptr,  # [total_tokens] fp32
-    Hq,
-    NUM_HEADS_PAD: tl.constexpr,
-    D: tl.constexpr,
-    RECIP_SCALE: tl.constexpr = False,
-    PDL_WAIT: tl.constexpr = False,
-    PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
-    PDL_MAX_GRID_X: tl.constexpr = 0,
+    num_q_heads,
+    num_heads_pad: tl.constexpr,
+    head_dim: tl.constexpr,
+    recip_scale: tl.constexpr = False,
+    pdl_wait: tl.constexpr = False,
+    pdl_launch_dependents: tl.constexpr = False,
+    pdl_max_grid_x: tl.constexpr = 0,
 ):
     """Parallel 1-CTA/head dynamic INT8 quantization from L2-hot rotated FP32 and per-head amax."""
-    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
-    gdc_wait(PDL_WAIT)
+    gdc_launch_dependents(pdl_launch_dependents, pdl_max_grid_x)
+    gdc_wait(pdl_wait)
     pid = tl.program_id(0).to(tl.int64)
-    tok = pid // Hq
-    hq = pid % Hq
-    h_idx = tl.arange(0, NUM_HEADS_PAD)
-    amax = tl.max(tl.load(grp_amax_ptr + tok * Hq + h_idx, mask=h_idx < Hq, other=0.0), axis=0)
-    scale = int8_scale_from_max(amax, reciprocal_scale=RECIP_SCALE)
+    tok = pid // num_q_heads
+    hq = pid % num_q_heads
+    h_idx = tl.arange(0, num_heads_pad)
+    amax = tl.max(
+        tl.load(grp_amax_ptr + tok * num_q_heads + h_idx, mask=h_idx < num_q_heads, other=0.0),
+        axis=0,
+    )
+    scale = int8_scale_from_max(amax, reciprocal_scale=recip_scale)
     safe_scale = tl.where(scale > 0.0, scale, 1.0)
-    d = tl.arange(0, D)
-    vals = tl.load(rot_buf_ptr + pid * D + d)
-    tl.store(qdata_ptr + pid * D + d, round_to_int8(vals / safe_scale))
+    d = tl.arange(0, head_dim)
+    vals = tl.load(rot_buf_ptr + pid * head_dim + d)
+    tl.store(qdata_ptr + pid * head_dim + d, round_to_int8(vals / safe_scale))
     if hq == 0:
         tl.store(scale_ptr + tok, scale)
 
@@ -696,16 +723,16 @@ def trellis_kv_quantize_convrot_stride64_kernel(
     qdata_ptr,  # [total_tokens, num_groups * 256] int8
     scale_ptr,  # [total_tokens] fp32
     num_groups,
-    NUM_GROUPS_PAD: tl.constexpr,
-    HAS_STATIC_SCALE: tl.constexpr,
-    RECIP_SCALE: tl.constexpr = False,
-    PDL_WAIT: tl.constexpr = False,
-    PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
-    PDL_MAX_GRID_X: tl.constexpr = 0,
+    num_groups_pad: tl.constexpr,
+    has_static_scale: tl.constexpr,
+    recip_scale: tl.constexpr = False,
+    pdl_wait: tl.constexpr = False,
+    pdl_launch_dependents: tl.constexpr = False,
+    pdl_max_grid_x: tl.constexpr = 0,
 ):
     """Zero-SMEM final stride-64 H4 butterfly + INT8 quantize for D=128, group_size=256."""
-    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS, PDL_MAX_GRID_X)
-    gdc_wait(PDL_WAIT)
+    gdc_launch_dependents(pdl_launch_dependents, pdl_max_grid_x)
+    gdc_wait(pdl_wait)
     _quantize_convrot_stride64_token(
         rot_buf_ptr,
         static_scale_ptr,
@@ -713,9 +740,9 @@ def trellis_kv_quantize_convrot_stride64_kernel(
         scale_ptr,
         tl.program_id(0).to(tl.int64),
         num_groups,
-        NUM_GROUPS_PAD,
-        HAS_STATIC_SCALE,
-        RECIP_SCALE,
+        num_groups_pad,
+        has_static_scale,
+        recip_scale,
         "",
     )
 

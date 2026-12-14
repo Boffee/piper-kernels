@@ -1,7 +1,6 @@
 """Shared Triton JIT Hadamard rotation, tail-bound, and LSE helpers for Trellis KV."""
 
-# Triton JIT kernels use uppercase constexpr conventions and wide pointer signatures.
-# ruff: noqa: N803
+# Triton JIT kernels use wide pointer signatures.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -14,14 +13,14 @@ LN2: tl.constexpr = tl.constexpr(0.6931471805599453)
 
 
 @triton.jit
-def _signed_hadamard_signs(d, D: tl.constexpr):
+def _signed_hadamard_signs(d, head_dim: tl.constexpr):
     """Deterministic SHA-256('piper-kernels/signed-hadamard/v1') sign vector for D=128 or D=256."""
     word_idx = d >> 5
     bit_idx = d & 31
     w = tl.where(word_idx == 0, 0xF62B39F3, 0x802576E6)
     w = tl.where(word_idx == 2, 0x910D4CFD, w)
     w = tl.where(word_idx == 3, 0x4F877B5A, w)
-    if D == 256:
+    if head_dim == 256:
         w = tl.where(word_idx == 4, 0x259AFA6F, w)
         w = tl.where(word_idx == 5, 0xA414A619, w)
         w = tl.where(word_idx == 6, 0xA645CCC0, w)
@@ -30,54 +29,54 @@ def _signed_hadamard_signs(d, D: tl.constexpr):
 
 
 @triton.jit
-def _wht_inreg_rows(x, ROWS: tl.constexpr, D: tl.constexpr):
+def _wht_inreg_rows(x, rows: tl.constexpr, head_dim: tl.constexpr):
     """Normalized in-register Walsh-Hadamard transform along D (128 or 256)."""
-    x = tl.reshape(x, (ROWS, D // 2, 2))
+    x = tl.reshape(x, (rows, head_dim // 2, 2))
     a, b = tl.split(x)
     x = tl.join(a + b, a - b)
 
-    x = tl.reshape(x, (ROWS, D // 4, 2, 2))
+    x = tl.reshape(x, (rows, head_dim // 4, 2, 2))
     x = tl.trans(x, (0, 1, 3, 2))
     a, b = tl.split(x)
     x = tl.trans(tl.join(a + b, a - b), (0, 1, 3, 2))
 
-    x = tl.reshape(x, (ROWS, D // 8, 2, 4))
+    x = tl.reshape(x, (rows, head_dim // 8, 2, 4))
     x = tl.trans(x, (0, 1, 3, 2))
     a, b = tl.split(x)
     x = tl.trans(tl.join(a + b, a - b), (0, 1, 3, 2))
 
-    x = tl.reshape(x, (ROWS, D // 16, 2, 8))
+    x = tl.reshape(x, (rows, head_dim // 16, 2, 8))
     x = tl.trans(x, (0, 1, 3, 2))
     a, b = tl.split(x)
     x = tl.trans(tl.join(a + b, a - b), (0, 1, 3, 2))
 
-    x = tl.reshape(x, (ROWS, D // 32, 2, 16))
+    x = tl.reshape(x, (rows, head_dim // 32, 2, 16))
     x = tl.trans(x, (0, 1, 3, 2))
     a, b = tl.split(x)
     x = tl.trans(tl.join(a + b, a - b), (0, 1, 3, 2))
 
-    x = tl.reshape(x, (ROWS, D // 64, 2, 32))
+    x = tl.reshape(x, (rows, head_dim // 64, 2, 32))
     x = tl.trans(x, (0, 1, 3, 2))
     a, b = tl.split(x)
     x = tl.trans(tl.join(a + b, a - b), (0, 1, 3, 2))
 
-    if D == 128:
-        x = tl.reshape(x, (ROWS, 2, 64))
+    if head_dim == 128:
+        x = tl.reshape(x, (rows, 2, 64))
         x = tl.trans(x, (0, 2, 1))
         a, b = tl.split(x)
         x = tl.trans(tl.join(a + b, a - b), (0, 2, 1))
-        return tl.reshape(x, (ROWS, 128)) * 0.08838834764831845
+        return tl.reshape(x, (rows, 128)) * 0.08838834764831845
     else:
-        x = tl.reshape(x, (ROWS, 2, 2, 64))
+        x = tl.reshape(x, (rows, 2, 2, 64))
         x = tl.trans(x, (0, 1, 3, 2))
         a, b = tl.split(x)
         x = tl.trans(tl.join(a + b, a - b), (0, 1, 3, 2))
 
-        x = tl.reshape(x, (ROWS, 2, 128))
+        x = tl.reshape(x, (rows, 2, 128))
         x = tl.trans(x, (0, 2, 1))
         a, b = tl.split(x)
         x = tl.trans(tl.join(a + b, a - b), (0, 2, 1))
-        return tl.reshape(x, (ROWS, 256)) * 0.0625
+        return tl.reshape(x, (rows, 256)) * 0.0625
 
 
 @triton.jit
@@ -87,12 +86,12 @@ def _clamp_tail_bound(
     q_idx64,
     bound,
     window_span,
-    SIGN: tl.constexpr,
+    sign: tl.constexpr,
 ):
     """Return overflow-safe clamped tail key bound ``active_tail - seq_q + q_idx + SIGN * eff``."""
     zero64 = tl.zeros((), dtype=tl.int64)
     eff = tl.minimum(zero64 + bound, window_span)
-    raw = active_tail64 - seq_q64 + q_idx64 + (eff if SIGN > 0 else -eff)
+    raw = active_tail64 - seq_q64 + q_idx64 + (eff if sign > 0 else -eff)
     return tl.maximum(-1, tl.minimum(raw, active_tail64)).to(tl.int32), eff
 
 

@@ -1,8 +1,7 @@
 """NVIDIA SM80+ Gluon MODE 0 (decode / low-M) Trellis KV attention kernel."""
 
-# Gluon JIT kernels use uppercase constexpr conventions, wide pointer signatures, and
+# Gluon JIT kernels use wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: N803, N806
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -73,22 +72,22 @@ def _m0_load_meta32(
     k_sc_s0,
     v_sc_s0,
     h_meta_off,
-    TILE_TOK: gl.constexpr,
-    TILE_BLKS4: gl.constexpr,
-    PAGE_TOK: gl.constexpr,
-    BLKS4_PER_PAGE: gl.constexpr,
-    IS_SPARSE_BLK4: gl.constexpr,
-    HAS_PAGE_TABLE: gl.constexpr,
-    HAS_SPARSE_WINDOW: gl.constexpr = False,
-    HAS_WIN_LEFT: gl.constexpr = False,
-    HAS_WIN_RIGHT: gl.constexpr = False,
+    tile_tok: gl.constexpr,
+    tile_blks4: gl.constexpr,
+    page_tok: gl.constexpr,
+    blks4_per_page: gl.constexpr,
+    is_sparse_blk4: gl.constexpr,
+    has_page_table: gl.constexpr,
+    has_sparse_window: gl.constexpr = False,
+    has_win_left: gl.constexpr = False,
+    has_win_right: gl.constexpr = False,
 ):
     """Coalesced 32-lane metadata load: stores KS/VS/VB in SMEM and keeps ``(pid_32, tip_32)``."""
     pid_32, tip_32, val_32 = _resolve_tok8(
         tile_idx, tok_lane, active_items, num_pool_pages, max_pages, pt_row, pt_sp, bt_row,
         sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi,
-        TILE_TOK, TILE_BLKS4, PAGE_TOK, BLKS4_PER_PAGE, IS_SPARSE_BLK4, HAS_PAGE_TABLE,
-        HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        tile_tok, tile_blks4, page_tok, blks4_per_page, is_sparse_blk4, has_page_table,
+        has_sparse_window, has_win_left, has_win_right,
     )  # fmt: skip
     p64 = pid_32.to(gl.int64)
     meta_off = (h_meta_off + tip_32).to(gl.int64)
@@ -118,17 +117,17 @@ def _m0_load_burst_sg(
     h_bs_off,
     d_off,
     is_last_d,
-    SPLIT_D: gl.constexpr,
-    WPB: gl.constexpr,
-    BPW: gl.constexpr,
+    split_d: gl.constexpr,
+    wpb: gl.constexpr,
+    bpw: gl.constexpr,
 ):
     """Gather token address for subgroup ``sg`` via warp shuffle and issue vectorized load."""
     src_lane = sg * 8 + gid
     pid = shfl_idx_u32(pid_32, src_lane).to(gl.int32).to(gl.int64)
     tip = shfl_idx_u32(tip_32, src_lane).to(gl.int32)
-    tok_off = (h_bs_off + tip * WPB + d_off).to(gl.int64)
+    tok_off = (h_bs_off + tip * wpb + d_off).to(gl.int64)
     bs_half = bs_ptr + pid * bs_s0 + tok_off
-    return load_128d_quad_burst(bs_half, tid4, is_last_d, SPLIT_D, BPW)
+    return load_128d_quad_burst(bs_half, tid4, is_last_d, split_d, bpw)
 
 
 @gluon.jit
@@ -137,15 +136,15 @@ def _m0_qk_from_burst(
     q_base_ptr,
     tid4,
     zero_i32,
-    HEAD_DIM: gl.constexpr,
-    K_BPW: gl.constexpr,
-    SPLIT_D: gl.constexpr,
+    head_dim: gl.constexpr,
+    k_bpw: gl.constexpr,
+    split_d: gl.constexpr,
 ):
     """Compute raw INT32 QK MMA for one 8-token burst, streaming 2 KB Q chunks from L1."""
     qk = (zero_i32, zero_i32, zero_i32, zero_i32)
     for kp in gl.static_range(4):
-        qa0, qa1, qa2, qa3 = _load_q_chunk(q_base_ptr, kp, HEAD_DIM)
-        kb0, kb1 = decode_kpair_from_128d(burst, tid4, kp, K_BPW, SPLIT_D)
+        qa0, qa1, qa2, qa3 = _load_q_chunk(q_base_ptr, kp, head_dim)
+        kb0, kb1 = decode_kpair_from_128d(burst, tid4, kp, k_bpw, split_d)
         qk = mma_m16n8k32_s8s8(qa0, qa1, qa2, qa3, kb0, kb1, qk[0], qk[1], qk[2], qk[3])
         sched_barrier()
     return qk
@@ -156,24 +155,24 @@ def _m0_get_q_scale(
     q_scale_ptr,
     q_scale0,
     q_scale1,
-    M_pad,
+    m_pad,
     gid,
-    BLOCK_M: gl.constexpr,
-    STREAM_Q_SCALE: gl.constexpr,
-    IS_FALLBACK_M0: gl.constexpr = False,
-    SPARSE_GROUP_Q: gl.constexpr = 1,
-    FALLBACK_M_PAD: gl.constexpr = 1,
-    GQA: gl.constexpr = 1,
+    block_m: gl.constexpr,
+    stream_q_scale: gl.constexpr,
+    is_fallback_m0: gl.constexpr = False,
+    sparse_group_q: gl.constexpr = 1,
+    fallback_m_pad: gl.constexpr = 1,
+    gqa: gl.constexpr = 1,
 ):
     """Return ``(qs0, qs1)``, streaming L1-hot ``q_scale`` in windowed >=5 bpw to save 2 regs."""
-    if STREAM_Q_SCALE:
+    if stream_q_scale:
         m_blk = ctaid_i32(0).to(gl.int64)
         m_row_base = (
-            ((m_blk // SPARSE_GROUP_Q) * FALLBACK_M_PAD + (m_blk % SPARSE_GROUP_Q) * GQA)
-            if IS_FALLBACK_M0
-            else (m_blk * BLOCK_M)
+            ((m_blk // sparse_group_q) * fallback_m_pad + (m_blk % sparse_group_q) * gqa)
+            if is_fallback_m0
+            else (m_blk * block_m)
         )
-        q_sc_row = ctaid_i32(1).to(gl.int64) * M_pad + m_row_base + gid.to(gl.int64)
+        q_sc_row = ctaid_i32(1).to(gl.int64) * m_pad + m_row_base + gid.to(gl.int64)
         return gl.load(q_scale_ptr + q_sc_row), gl.load(q_scale_ptr + q_sc_row + 8)
     return q_scale0, q_scale1
 
@@ -190,16 +189,16 @@ def _m0_scale_sg(
     k_lo1,
     k_hi1,
     sg: gl.constexpr,
-    HAS_WINDOW: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
+    has_window: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
 ):
     """Load subgroup ``sg`` K-scale/valid-bias from SMEM and scale+mask its QK fragment."""
     ks_e, ks_o = lds_v2_f32(ks_rd, sg * 32)
     vb_e, vb_o = lds_v2_f32(ks_rd, 256 + sg * 32)
     return _scale_mask_qk4(
         qk, qs0, qs1, ks_e, ks_o, vb_e, vb_o, t_abs0 + sg * 8,
-        k_lo0, k_hi0, k_lo1, k_hi1, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        k_lo0, k_hi0, k_lo1, k_hi1, has_window, has_win_left, has_win_right,
     )  # fmt: skip
 
 
@@ -210,14 +209,14 @@ def _m0_decode_store_v_sg(
     gid,
     tid4,
     sg: gl.constexpr,
-    V_BPW: gl.constexpr,
-    SPLIT_D: gl.constexpr,
+    v_bpw: gl.constexpr,
+    split_d: gl.constexpr,
 ):
     """Decode all 4 kpairs (128 dims) of one 8-token V burst and store swizzled into SMEM."""
-    SG_OFF: gl.constexpr = sg * 256
+    sg_off: gl.constexpr = sg * 256
     for kp in gl.static_range(4):
-        vb_0, vb_1 = decode_kpair_from_128d(v_burst, tid4, kp, V_BPW, SPLIT_D)
-        _store_swizzled_tok8(warp_v_smem, gid, tid4, vb_0, vb_1, kp * 1024 + SG_OFF)
+        vb_0, vb_1 = decode_kpair_from_128d(v_burst, tid4, kp, v_bpw, split_d)
+        _store_swizzled_tok8(warp_v_smem, gid, tid4, vb_0, vb_1, kp * 1024 + sg_off)
         sched_barrier()
 
 
@@ -249,36 +248,36 @@ def _merge_store_row_half(
     lane,
     gid,
     d_off_a,
-    HEAD_DIM: gl.constexpr,
-    NUM_WARPS: gl.constexpr,
-    ROW_HALF: gl.constexpr,
+    head_dim: gl.constexpr,
+    n_warps: gl.constexpr,
+    row_half: gl.constexpr,
     m_limit,
 ):
     """Merge ``NUM_WARPS`` warps' scaled [8, 128] row half in SMEM (4 KB/warp) to ``out_rot``."""
-    OFF: gl.constexpr = ROW_HALF * 2
-    ROW_BASE: gl.constexpr = ROW_HALF * 8
-    ROWS_PER_WARP: gl.constexpr = 8 // NUM_WARPS
+    off: gl.constexpr = row_half * 2
+    row_base: gl.constexpr = row_half * 8
+    rows_per_warp: gl.constexpr = 8 // n_warps
     accs = (acc0, acc1, acc2, acc3)
     for kp in gl.static_range(4):
         a = accs[kp]
         st_r = smem_addr + (warp_id * 1024 + gid * 128 + kp * 32 + d_off_a) * 4
-        sts_v2_f32(st_r, a[OFF] * sc, a[OFF + 1] * sc, 0)
-        sts_v2_f32(st_r, a[OFF + 4] * sc, a[OFF + 5] * sc, 16)
-        sts_v2_f32(st_r, a[OFF + 8] * sc, a[OFF + 9] * sc, 64)
-        sts_v2_f32(st_r, a[OFF + 12] * sc, a[OFF + 13] * sc, 80)
+        sts_v2_f32(st_r, a[off] * sc, a[off + 1] * sc, 0)
+        sts_v2_f32(st_r, a[off + 4] * sc, a[off + 5] * sc, 16)
+        sts_v2_f32(st_r, a[off + 8] * sc, a[off + 9] * sc, 64)
+        sts_v2_f32(st_r, a[off + 12] * sc, a[off + 13] * sc, 80)
     gl.barrier()
-    for r_loc in gl.static_range(ROWS_PER_WARP):
-        r_smem = warp_id * ROWS_PER_WARP + r_loc
-        r = ROW_BASE + r_smem
+    for r_loc in gl.static_range(rows_per_warp):
+        r_smem = warp_id * rows_per_warp + r_loc
+        r = row_base + r_smem
         for kp in gl.static_range(4):
             rd = smem_addr + (r_smem * 128 + kp * 32 + lane) * 4
             val = lds_f32(rd, 0)
-            for w in gl.static_range(1, NUM_WARPS):
+            for w in gl.static_range(1, n_warps):
                 val = val + lds_f32(rd, w * 4096)
             gl.store(
                 out_rot_ptr
                 + out_tile_base
-                + r.to(gl.int64) * HEAD_DIM
+                + r.to(gl.int64) * head_dim
                 + kp * 32
                 + lane.to(gl.int64),
                 val,
@@ -317,7 +316,7 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     nb_sh,
     nb_sq,
     seq_q,
-    M_pad,
+    m_pad,
     num_pool_pages,
     max_pages,
     max_blocks,
@@ -326,83 +325,83 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     window_right,
     q_offset_scalar,
     split_k,
-    H_eff,
+    num_eff_heads,
     n_union_groups,
-    GQA: gl.constexpr,
-    PACK_GQA: gl.constexpr,
-    HAS_PAGE_TABLE: gl.constexpr,
-    IS_SPARSE_BLK4: gl.constexpr,
-    SPARSE_PER_HEAD: gl.constexpr,
-    SPARSE_PER_QUERY: gl.constexpr,
-    HAS_Q_OFFSETS: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
-    HAS_TAIL_LEN: gl.constexpr,
-    BLOCK_M: gl.constexpr,
-    NUM_WARPS: gl.constexpr,
-    HEAD_DIM: gl.constexpr,
-    PAGE_TOK: gl.constexpr,
-    K_BPW: gl.constexpr,
-    V_BPW: gl.constexpr,
-    HAS_UNION_MASK: gl.constexpr = False,
-    SPARSE_GROUP_Q: gl.constexpr = 1,
-    IS_FALLBACK_M0: gl.constexpr = False,
-    FALLBACK_M_PAD: gl.constexpr = 1,
-    PDL_WAIT: gl.constexpr = False,
-    PDL_LAUNCH_DEPENDENTS: gl.constexpr = False,
-    HAS_FROZEN_PAGE_CAP: gl.constexpr = False,
+    gqa: gl.constexpr,
+    pack_gqa: gl.constexpr,
+    has_page_table: gl.constexpr,
+    is_sparse_blk4: gl.constexpr,
+    sparse_per_head: gl.constexpr,
+    sparse_per_query: gl.constexpr,
+    has_q_offsets: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
+    has_tail_len: gl.constexpr,
+    block_m: gl.constexpr,
+    n_warps: gl.constexpr,
+    head_dim: gl.constexpr,
+    page_tok: gl.constexpr,
+    k_bpw: gl.constexpr,
+    v_bpw: gl.constexpr,
+    has_union_mask: gl.constexpr = False,
+    sparse_group_q: gl.constexpr = 1,
+    is_fallback_m0: gl.constexpr = False,
+    fallback_m_pad: gl.constexpr = 1,
+    pdl_wait: gl.constexpr = False,
+    pdl_launch_dependents: gl.constexpr = False,
+    has_frozen_page_cap: gl.constexpr = False,
 ):
     """MODE 0 decode kernel: Split-N (D=128) and Split-D (D=256) with 8 KB SMEM footprint."""
-    _ = (union_mask_ptr, nb_sh, HAS_UNION_MASK)
-    SPLIT_D: gl.constexpr = HEAD_DIM == 256
-    HAS_WINDOW: gl.constexpr = (not IS_SPARSE_BLK4) and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
-    HAS_SPARSE_WINDOW: gl.constexpr = IS_SPARSE_BLK4 and (HAS_WIN_LEFT or HAS_WIN_RIGHT)
-    M_BLOCKS_PER_Q: gl.constexpr = (GQA + BLOCK_M - 1) // BLOCK_M
-    THREADS: gl.constexpr = NUM_WARPS * 32
-    TILE_TOK: gl.constexpr = 32 if SPLIT_D else (NUM_WARPS * 32)
-    TILE_BLKS4: gl.constexpr = TILE_TOK // 4
-    K_WPB: gl.constexpr = (K_BPW * HEAD_DIM) // 32
-    V_WPB: gl.constexpr = (V_BPW * HEAD_DIM) // 32
-    BLKS4_PER_PAGE: gl.constexpr = PAGE_TOK // 4
+    _ = (union_mask_ptr, nb_sh, has_union_mask)
+    split_d: gl.constexpr = head_dim == 256
+    has_window: gl.constexpr = (not is_sparse_blk4) and (has_win_left or has_win_right)
+    has_sparse_window: gl.constexpr = is_sparse_blk4 and (has_win_left or has_win_right)
+    m_blocks_per_q: gl.constexpr = (gqa + block_m - 1) // block_m
+    threads: gl.constexpr = n_warps * 32
+    tile_tok: gl.constexpr = 32 if split_d else (n_warps * 32)
+    tile_blks4: gl.constexpr = tile_tok // 4
+    k_wpb: gl.constexpr = (k_bpw * head_dim) // 32
+    v_wpb: gl.constexpr = (v_bpw * head_dim) // 32
+    blks4_per_page: gl.constexpr = page_tok // 4
 
     m_block = gl.program_id(0)
     bh_eff = gl.program_id(1)
     split_id = gl.program_id(2)
 
-    b = bh_eff // H_eff
-    h_eff = bh_eff % H_eff
-    h_kv = h_eff if PACK_GQA else (h_eff // GQA)
+    b = bh_eff // num_eff_heads
+    h_eff = bh_eff % num_eff_heads
+    h_kv = h_eff if pack_gqa else (h_eff // gqa)
 
-    if IS_FALLBACK_M0:
-        grp_fb = m_block // SPARSE_GROUP_Q
-        q_loc_fb = m_block % SPARSE_GROUP_Q
-        uc_off = (bh_eff if SPARSE_PER_HEAD else b).to(gl.int64) * n_union_groups + grp_fb.to(
+    if is_fallback_m0:
+        grp_fb = m_block // sparse_group_q
+        q_loc_fb = m_block % sparse_group_q
+        uc_off = (bh_eff if sparse_per_head else b).to(gl.int64) * n_union_groups + grp_fb.to(
             gl.int64
         )
         if gl.load(union_cnt_ptr + uc_off).to(gl.int32) >= 0:
             return
 
     q_idx = (
-        (m_block if (IS_FALLBACK_M0 or M_BLOCKS_PER_Q == 1) else (m_block // M_BLOCKS_PER_Q))
-        if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY)
+        (m_block if (is_fallback_m0 or m_blocks_per_q == 1) else (m_block // m_blocks_per_q))
+        if (is_sparse_blk4 and sparse_per_query)
         else 0
     )
 
-    layout: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
-    tid = gl.arange(0, THREADS, layout).to(gl.int32)
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [n_warps], [0])
+    tid = gl.arange(0, threads, layout).to(gl.int32)
     warp_id = tid >> 5
     lane = tid & 31
     gid = lane >> 2
     tid4 = lane & 3
 
-    zero_i32 = gl.zeros([THREADS], gl.int32, layout)
-    zero_f32 = gl.zeros([THREADS], gl.float32, layout)
+    zero_i32 = gl.zeros([threads], gl.int32, layout)
+    zero_f32 = gl.zeros([threads], gl.float32, layout)
 
-    d_half = warp_id if SPLIT_D else zero_i32
+    d_half = warp_id if split_d else zero_i32
     is_last_d = d_half == 1
 
     m_row_base = (
-        (grp_fb * FALLBACK_M_PAD + q_loc_fb * GQA) if IS_FALLBACK_M0 else (m_block * BLOCK_M)
+        (grp_fb * fallback_m_pad + q_loc_fb * gqa) if is_fallback_m0 else (m_block * block_m)
     )
     q_row0 = m_row_base + gid
     q_row1 = q_row0 + 8
@@ -411,39 +410,39 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
         b, q_idx, m_block, split_id, q_row0, q_row1, zero_i32,
         num_pages_ptr, num_blocks_ptr, tail_len_ptr, nb_sb, nb_sq,
         seq_q, max_pages, max_blocks, tail_cap, window_left, window_right, split_k,
-        GQA, PACK_GQA, IS_SPARSE_BLK4, SPARSE_PER_QUERY,
-        HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT, HAS_TAIL_LEN,
-        BLOCK_M, TILE_TOK, TILE_BLKS4, PAGE_TOK,
+        gqa, pack_gqa, is_sparse_blk4, sparse_per_query,
+        has_window, has_win_left, has_win_right, has_tail_len,
+        block_m, tile_tok, tile_blks4, page_tok,
     )  # fmt: skip
-    bh_row0 = bh_eff.to(gl.int64) * M_pad + q_row0.to(gl.int64)
+    bh_row0 = bh_eff.to(gl.int64) * m_pad + q_row0.to(gl.int64)
     # In windowed MODE 0 at >= 5 bpw, stream L1-hot q_scale (and recompute CTA-uniform sparse
     # window bounds inside the meta step) to keep peak live registers <= 168 on SM120.
-    STREAM_Q_SCALE: gl.constexpr = (HAS_WINDOW or HAS_SPARSE_WINDOW) and (
-        (K_BPW >= 5) or (V_BPW >= 5)
+    stream_q_scale: gl.constexpr = (has_window or has_sparse_window) and (
+        (k_bpw >= 5) or (v_bpw >= 5)
     )
-    STREAM_SPARSE_WIN: gl.constexpr = HAS_SPARSE_WINDOW and STREAM_Q_SCALE
+    stream_sparse_win: gl.constexpr = has_sparse_window and stream_q_scale
     sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
-        HAS_SPARSE_WINDOW and (not STREAM_SPARSE_WIN), HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+        has_sparse_window and (not stream_sparse_win), has_q_offsets, has_win_left, has_win_right,
     )  # fmt: skip
-    gdc_wait(PDL_WAIT)
-    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS)
-    q_scale0 = zero_f32 if STREAM_Q_SCALE else gl.load(q_scale_ptr + bh_row0)
-    q_scale1 = zero_f32 if STREAM_Q_SCALE else gl.load(q_scale_ptr + bh_row0 + 8)
+    gdc_wait(pdl_wait)
+    gdc_launch_dependents(pdl_launch_dependents)
+    q_scale0 = zero_f32 if stream_q_scale else gl.load(q_scale_ptr + bh_row0)
+    q_scale1 = zero_f32 if stream_q_scale else gl.load(q_scale_ptr + bh_row0 + 8)
 
     # Single per-lane Q base pointer (constant byte offsets inside _load_q_chunk prevent LLVM LICM
     # from hoisting 16 separate 64-bit pointers into 32 registers across the tile loop).
     q_tile_ptr = q_int8_ptr.to(gl.pointer_type(gl.uint32)) + (
-        bh_eff.to(gl.int64) * M_pad + m_row_base.to(gl.int64)
-    ) * (HEAD_DIM // 4)
-    q_base_ptr = q_tile_ptr + (gid * (HEAD_DIM // 4) + (d_half * 32 if SPLIT_D else 0) + tid4).to(
+        bh_eff.to(gl.int64) * m_pad + m_row_base.to(gl.int64)
+    ) * (head_dim // 4)
+    q_base_ptr = q_tile_ptr + (gid * (head_dim // 4) + (d_half * 32 if split_d else 0) + tid4).to(
         gl.int64
     )
 
     # Single 8 KB power-of-2 shared-memory allocation (2x4 KB per-warp V-transpose; overlaps
     # per-tile KS/VS/VB and D=256 QK exchange -> unlocks 6 CTAs/SM = 12 warps/SM on 99 KB SMs).
-    SMEM_WORDS: gl.constexpr = NUM_WARPS * 1024
-    smem = gl.allocate_shared_memory(gl.uint32, [SMEM_WORDS], _ID_SHARED)
+    smem_words: gl.constexpr = n_warps * 1024
+    smem = gl.allocate_shared_memory(gl.uint32, [smem_words], _ID_SHARED)
     smem_addr = shared_address(smem)
 
     acc0 = (zero_f32,) * 16
@@ -451,53 +450,53 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     acc2 = (zero_f32,) * 16
     acc3 = (zero_f32,) * 16
 
-    running_max0 = gl.full([THREADS], -float("inf"), gl.float32, layout)
-    running_max1 = gl.full([THREADS], -float("inf"), gl.float32, layout)
+    running_max0 = gl.full([threads], -float("inf"), gl.float32, layout)
+    running_max1 = gl.full([threads], -float("inf"), gl.float32, layout)
     running_denom0 = zero_f32
     running_denom1 = zero_f32
 
     pt_row = page_table_ptr + b.to(gl.int64) * pt_sb
     eff_max_pages = _resolve_eff_max_pages(
-        num_pages_ptr, b, max_pages, IS_SPARSE_BLK4, HAS_FROZEN_PAGE_CAP
+        num_pages_ptr, b, max_pages, is_sparse_blk4, has_frozen_page_cap
     )
     bt_row = (
         blk_table_ptr
         + b.to(gl.int64) * bt_s0
-        + (h_kv.to(gl.int64) * bt_s1 if (IS_SPARSE_BLK4 and SPARSE_PER_HEAD) else 0)
-        + (q_idx.to(gl.int64) * bt_sq if (IS_SPARSE_BLK4 and SPARSE_PER_QUERY) else 0)
+        + (h_kv.to(gl.int64) * bt_s1 if (is_sparse_blk4 and sparse_per_head) else 0)
+        + (q_idx.to(gl.int64) * bt_sq if (is_sparse_blk4 and sparse_per_query) else 0)
     )
 
-    PIPE_K: gl.constexpr = K_BPW <= 4
-    PIPE_V: gl.constexpr = (K_BPW <= 4) and (V_BPW <= 4)
-    META_OFF: gl.constexpr = 2048 if SPLIT_D else 0
-    h_meta_off = h_kv * PAGE_TOK
-    h_k_bs_off = h_kv * (PAGE_TOK * K_WPB)
-    h_v_bs_off = h_kv * (PAGE_TOK * V_WPB)
-    warp_v_smem = smem_addr + (d_half if SPLIT_D else warp_id) * 4096
-    w_tok_base = zero_i32 if SPLIT_D else (warp_id * 32)
+    pipe_k: gl.constexpr = k_bpw <= 4
+    pipe_v: gl.constexpr = (k_bpw <= 4) and (v_bpw <= 4)
+    meta_off: gl.constexpr = 2048 if split_d else 0
+    h_meta_off = h_kv * page_tok
+    h_k_bs_off = h_kv * (page_tok * k_wpb)
+    h_v_bs_off = h_kv * (page_tok * v_wpb)
+    warp_v_smem = smem_addr + (d_half if split_d else warp_id) * 4096
+    w_tok_base = zero_i32 if split_d else (warp_id * 32)
 
     for tile_idx in range(t_start, t_end):
-        if SPLIT_D and STREAM_Q_SCALE:
-            h_eff_cur = ctaid_i32(1) % H_eff
-            h_kv_cur = h_eff_cur if PACK_GQA else (h_eff_cur // GQA)
-            h_meta_cur = h_kv_cur * PAGE_TOK
-            h_k_bs_cur = h_kv_cur * (PAGE_TOK * K_WPB)
-            h_v_bs_cur = h_kv_cur * (PAGE_TOK * V_WPB)
+        if split_d and stream_q_scale:
+            h_eff_cur = ctaid_i32(1) % num_eff_heads
+            h_kv_cur = h_eff_cur if pack_gqa else (h_eff_cur // gqa)
+            h_meta_cur = h_kv_cur * page_tok
+            h_k_bs_cur = h_kv_cur * (page_tok * k_wpb)
+            h_v_bs_cur = h_kv_cur * (page_tok * v_wpb)
         else:
             h_meta_cur = h_meta_off
             h_k_bs_cur = h_k_bs_off
             h_v_bs_cur = h_v_bs_off
-        if STREAM_SPARSE_WIN:
+        if stream_sparse_win:
             m_blk_s = ctaid_i32(0)
-            b_s = ctaid_i32(1) // H_eff
+            b_s = ctaid_i32(1) // num_eff_heads
             q_idx_s = (
-                (m_blk_s if M_BLOCKS_PER_Q == 1 else (m_blk_s // M_BLOCKS_PER_Q))
-                if SPARSE_PER_QUERY
+                (m_blk_s if m_blocks_per_q == 1 else (m_blk_s // m_blocks_per_q))
+                if sparse_per_query
                 else 0
             )
             cur_sp_blo, cur_sp_rlo, cur_sp_bhi, cur_sp_rhi = _compute_sparse_window_bounds(
                 b_s, q_idx_s, q_offsets_ptr, q_offset_scalar, window_left, window_right,
-                True, HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+                True, has_q_offsets, has_win_left, has_win_right,
             )  # fmt: skip
         else:
             cur_sp_blo, cur_sp_rlo, cur_sp_bhi, cur_sp_rhi = (
@@ -507,21 +506,21 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
                 sp_rem_hi,
             )
         pid_32, tip_32, v_tmax = _m0_load_meta32(
-            warp_v_smem + META_OFF, tile_idx, w_tok_base + lane, lane, active_items, num_pool_pages,
+            warp_v_smem + meta_off, tile_idx, w_tok_base + lane, lane, active_items, num_pool_pages,
             eff_max_pages, pt_row, pt_sp, bt_row, cur_sp_blo, cur_sp_rlo, cur_sp_bhi, cur_sp_rhi,
             k_scale_ptr, v_scale_ptr, k_sc_s0, v_sc_s0, h_meta_cur,
-            TILE_TOK, TILE_BLKS4, PAGE_TOK, BLKS4_PER_PAGE, IS_SPARSE_BLK4, HAS_PAGE_TABLE,
-            HAS_SPARSE_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+            tile_tok, tile_blks4, page_tok, blks4_per_page, is_sparse_blk4, has_page_table,
+            has_sparse_window, has_win_left, has_win_right,
         )  # fmt: skip
-        ks_rd = warp_v_smem + META_OFF + tid4 * 8
-        t_abs0 = tile_idx * TILE_TOK + w_tok_base + tid4 * 2 if HAS_WINDOW else zero_i32
-        d_k_off = d_half * (4 * K_BPW) if SPLIT_D else zero_i32
+        ks_rd = warp_v_smem + meta_off + tid4 * 8
+        t_abs0 = tile_idx * tile_tok + w_tok_base + tid4 * 2 if has_window else zero_i32
+        d_k_off = d_half * (4 * k_bpw) if split_d else zero_i32
         qk_st_base = warp_v_smem + lane * 4
 
         # 2-deep K burst pipelining for K_BPW <= 4; 1-deep at K_BPW >= 5 (stays <= 168 regs).
         kb_cur = _m0_load_burst_sg(
             pid_32, tip_32, 0, gid, tid4, k_bs_ptr, k_bs_s0, h_k_bs_cur, d_k_off,
-            is_last_d, SPLIT_D, K_WPB, K_BPW,
+            is_last_d, split_d, k_wpb, k_bpw,
         )  # fmt: skip
         qs0, qs1 = zero_f32, zero_f32
         s0 = (zero_f32,) * 4
@@ -529,87 +528,87 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
         s2 = (zero_f32,) * 4
         s3 = (zero_f32,) * 4
         for sg in gl.static_range(4):
-            if PIPE_K and sg < 3:
+            if pipe_k and sg < 3:
                 kb_nxt = _m0_load_burst_sg(
                     pid_32, tip_32, sg + 1, gid, tid4, k_bs_ptr, k_bs_s0, h_k_bs_cur, d_k_off,
-                    is_last_d, SPLIT_D, K_WPB, K_BPW,
+                    is_last_d, split_d, k_wpb, k_bpw,
                 )  # fmt: skip
-            qk_sg = _m0_qk_from_burst(kb_cur, q_base_ptr, tid4, zero_i32, HEAD_DIM, K_BPW, SPLIT_D)
-            if SPLIT_D:
+            qk_sg = _m0_qk_from_burst(kb_cur, q_base_ptr, tid4, zero_i32, head_dim, k_bpw, split_d)
+            if split_d:
                 _store_qk4_smem(qk_st_base, qk_sg, sg * 512)
             elif sg == 0:
                 qs0, qs1 = _m0_get_q_scale(
                     q_scale_ptr,
                     q_scale0,
                     q_scale1,
-                    M_pad,
+                    m_pad,
                     gid,
-                    BLOCK_M,
-                    STREAM_Q_SCALE,
-                    IS_FALLBACK_M0,
-                    SPARSE_GROUP_Q,
-                    FALLBACK_M_PAD,
-                    GQA,
+                    block_m,
+                    stream_q_scale,
+                    is_fallback_m0,
+                    sparse_group_q,
+                    fallback_m_pad,
+                    gqa,
                 )
                 s0 = _m0_scale_sg(
                     qk_sg, qs0, qs1, ks_rd, t_abs0, k_lo0, k_hi0, k_lo1, k_hi1, 0,
-                    HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+                    has_window, has_win_left, has_win_right,
                 )  # fmt: skip
             elif sg == 1:
                 s1 = _m0_scale_sg(
                     qk_sg, qs0, qs1, ks_rd, t_abs0, k_lo0, k_hi0, k_lo1, k_hi1, 1,
-                    HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+                    has_window, has_win_left, has_win_right,
                 )  # fmt: skip
             elif sg == 2:
                 s2 = _m0_scale_sg(
                     qk_sg, qs0, qs1, ks_rd, t_abs0, k_lo0, k_hi0, k_lo1, k_hi1, 2,
-                    HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+                    has_window, has_win_left, has_win_right,
                 )  # fmt: skip
             else:
                 s3 = _m0_scale_sg(
                     qk_sg, qs0, qs1, ks_rd, t_abs0, k_lo0, k_hi0, k_lo1, k_hi1, 3,
-                    HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+                    has_window, has_win_left, has_win_right,
                 )  # fmt: skip
             if sg < 3:
-                if PIPE_K:
+                if pipe_k:
                     kb_cur = kb_nxt
                 else:
                     kb_cur = _m0_load_burst_sg(
                         pid_32, tip_32, sg + 1, gid, tid4, k_bs_ptr, k_bs_s0, h_k_bs_cur, d_k_off,
-                        is_last_d, SPLIT_D, K_WPB, K_BPW,
+                        is_last_d, split_d, k_wpb, k_bpw,
                     )  # fmt: skip
 
-        if SPLIT_D:
+        if split_d:
             gl.barrier()
             qs0, qs1 = _m0_get_q_scale(
                 q_scale_ptr,
                 q_scale0,
                 q_scale1,
-                M_pad,
+                m_pad,
                 gid,
-                BLOCK_M,
-                STREAM_Q_SCALE,
-                IS_FALLBACK_M0,
-                SPARSE_GROUP_Q,
-                FALLBACK_M_PAD,
-                GQA,
+                block_m,
+                stream_q_scale,
+                is_fallback_m0,
+                sparse_group_q,
+                fallback_m_pad,
+                gqa,
             )
             qk_rd_lo = smem_addr + lane * 4
             s0 = _m0_scale_sg(
                 _sum_qk4_smem_pair(qk_rd_lo, qk_rd_lo + 4096, 0), qs0, qs1, ks_rd, t_abs0,
-                k_lo0, k_hi0, k_lo1, k_hi1, 0, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+                k_lo0, k_hi0, k_lo1, k_hi1, 0, has_window, has_win_left, has_win_right,
             )  # fmt: skip
             s1 = _m0_scale_sg(
                 _sum_qk4_smem_pair(qk_rd_lo, qk_rd_lo + 4096, 512), qs0, qs1, ks_rd, t_abs0,
-                k_lo0, k_hi0, k_lo1, k_hi1, 1, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+                k_lo0, k_hi0, k_lo1, k_hi1, 1, has_window, has_win_left, has_win_right,
             )  # fmt: skip
             s2 = _m0_scale_sg(
                 _sum_qk4_smem_pair(qk_rd_lo, qk_rd_lo + 4096, 1024), qs0, qs1, ks_rd, t_abs0,
-                k_lo0, k_hi0, k_lo1, k_hi1, 2, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+                k_lo0, k_hi0, k_lo1, k_hi1, 2, has_window, has_win_left, has_win_right,
             )  # fmt: skip
             s3 = _m0_scale_sg(
                 _sum_qk4_smem_pair(qk_rd_lo, qk_rd_lo + 4096, 1536), qs0, qs1, ks_rd, t_abs0,
-                k_lo0, k_hi0, k_lo1, k_hi1, 3, HAS_WINDOW, HAS_WIN_LEFT, HAS_WIN_RIGHT,
+                k_lo0, k_hi0, k_lo1, k_hi1, 3, has_window, has_win_left, has_win_right,
             )  # fmt: skip
 
         (
@@ -627,11 +626,11 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
             sum0,
             sum1,
         ) = _softmax_pack_tile(s0, s1, s2, s3, running_max0, running_max1, ks_rd, v_tmax, 128)
-        d_v_off = d_half * (4 * V_BPW) if SPLIT_D else zero_i32
-        if PIPE_V:
+        d_v_off = d_half * (4 * v_bpw) if split_d else zero_i32
+        if pipe_v:
             vb_cur = _m0_load_burst_sg(
                 pid_32, tip_32, 0, gid, tid4, v_bs_ptr, v_bs_s0, h_v_bs_cur, d_v_off,
-                is_last_d, SPLIT_D, V_WPB, V_BPW,
+                is_last_d, split_d, v_wpb, v_bpw,
             )  # fmt: skip
         else:
             vb_cur = (zero_i32,) * 7
@@ -642,29 +641,29 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
         pv_sc1 = cur_w1 * v_ts
 
         # Ensure metadata/QK SMEM reads finished before reusing warp_v_smem for V transpose.
-        if SPLIT_D:
+        if split_d:
             gl.barrier()
         else:
             warp_sync()
-        if not PIPE_V:
+        if not pipe_v:
             vb_cur = _m0_load_burst_sg(
                 pid_32, tip_32, 0, gid, tid4, v_bs_ptr, v_bs_s0, h_v_bs_cur, d_v_off,
-                is_last_d, SPLIT_D, V_WPB, V_BPW,
+                is_last_d, split_d, v_wpb, v_bpw,
             )  # fmt: skip
         for sg in gl.static_range(4):
-            if PIPE_V and sg < 3:
+            if pipe_v and sg < 3:
                 vb_nxt = _m0_load_burst_sg(
                     pid_32, tip_32, sg + 1, gid, tid4, v_bs_ptr, v_bs_s0, h_v_bs_cur, d_v_off,
-                    is_last_d, SPLIT_D, V_WPB, V_BPW,
+                    is_last_d, split_d, v_wpb, v_bpw,
                 )  # fmt: skip
-            _m0_decode_store_v_sg(vb_cur, warp_v_smem, gid, tid4, sg, V_BPW, SPLIT_D)
+            _m0_decode_store_v_sg(vb_cur, warp_v_smem, gid, tid4, sg, v_bpw, split_d)
             if sg < 3:
-                if PIPE_V:
+                if pipe_v:
                     vb_cur = vb_nxt
                 else:
                     vb_cur = _m0_load_burst_sg(
                         pid_32, tip_32, sg + 1, gid, tid4, v_bs_ptr, v_bs_s0, h_v_bs_cur, d_v_off,
-                        is_last_d, SPLIT_D, V_WPB, V_BPW,
+                        is_last_d, split_d, v_wpb, v_bpw,
                     )  # fmt: skip
         warp_sync()
         b_byte = gid & 3
@@ -675,10 +674,10 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
         )  # fmt: skip
         warp_sync()
 
-    COMPACT_PER_Q: gl.constexpr = (not IS_FALLBACK_M0) and IS_SPARSE_BLK4 and SPARSE_PER_QUERY
-    COMPACT_MULTI_BLK: gl.constexpr = COMPACT_PER_Q and (M_BLOCKS_PER_Q > 1)
-    OUT_M_STEP: gl.constexpr = GQA if COMPACT_PER_Q else BLOCK_M
-    m_out_stride = M_pad if IS_FALLBACK_M0 else ((GQA * seq_q) if PACK_GQA else seq_q)
+    compact_per_q: gl.constexpr = (not is_fallback_m0) and is_sparse_blk4 and sparse_per_query
+    compact_multi_blk: gl.constexpr = compact_per_q and (m_blocks_per_q > 1)
+    out_m_step: gl.constexpr = gqa if compact_per_q else block_m
+    m_out_stride = m_pad if is_fallback_m0 else ((gqa * seq_q) if pack_gqa else seq_q)
 
     (
         m_block_e,
@@ -696,50 +695,50 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
     ) = _epilogue_coords(
         split_k,
         m_out_stride,
-        OUT_M_STEP,
-        HEAD_DIM,
-        THREADS,
-        SPLIT_D,
+        out_m_step,
+        head_dim,
+        threads,
+        split_d,
         False,
         layout,
-        IS_FALLBACK_M0,
-        SPARSE_GROUP_Q,
-        FALLBACK_M_PAD,
-        GQA,
+        is_fallback_m0,
+        sparse_group_q,
+        fallback_m_pad,
+        gqa,
         False,
-        COMPACT_MULTI_BLK,
-        M_BLOCKS_PER_Q,
-        BLOCK_M,
+        compact_multi_blk,
+        m_blocks_per_q,
+        block_m,
     )
-    if IS_FALLBACK_M0:
-        m_limit = GQA
-    elif COMPACT_MULTI_BLK:
-        m_limit = GQA - (m_block_e % M_BLOCKS_PER_Q).to(gl.int32) * BLOCK_M
-    elif COMPACT_PER_Q:
-        m_limit = GQA
+    if is_fallback_m0:
+        m_limit = gqa
+    elif compact_multi_blk:
+        m_limit = gqa - (m_block_e % m_blocks_per_q).to(gl.int32) * block_m
+    elif compact_per_q:
+        m_limit = gqa
     else:
-        m_limit = m_out_stride - m_block_e.to(gl.int32) * BLOCK_M
+        m_limit = m_out_stride - m_block_e.to(gl.int32) * block_m
 
-    if (not SPLIT_D) and NUM_WARPS > 1:
+    if (not split_d) and n_warps > 1:
         gl.barrier()
-        DEN_OFF: gl.constexpr = NUM_WARPS * 64
+        den_off: gl.constexpr = n_warps * 64
         is_t0 = (tid4_e == 0).to(gl.int32)
         st_md = smem_addr + (warp_id_e * 16 + gid_e) * 4
         sts_f32_if(st_md, running_max0, is_t0, 0)
         sts_f32_if(st_md, running_max1, is_t0, 32)
-        sts_f32_if(st_md, running_denom0, is_t0, DEN_OFF)
-        sts_f32_if(st_md, running_denom1, is_t0, DEN_OFF + 32)
+        sts_f32_if(st_md, running_denom0, is_t0, den_off)
+        sts_f32_if(st_md, running_denom1, is_t0, den_off + 32)
         gl.barrier()
 
         rd_r0 = smem_addr + gid_e * 4
         rd_r1 = rd_r0 + 32
-        m_glob0 = gl.full([THREADS], -float("inf"), gl.float32, layout)
-        m_glob1 = gl.full([THREADS], -float("inf"), gl.float32, layout)
-        for w in gl.static_range(NUM_WARPS):
+        m_glob0 = gl.full([threads], -float("inf"), gl.float32, layout)
+        m_glob1 = gl.full([threads], -float("inf"), gl.float32, layout)
+        for w in gl.static_range(n_warps):
             mw0 = lds_f32(rd_r0, w * 64)
-            dw0 = lds_f32(rd_r0, DEN_OFF + w * 64)
+            dw0 = lds_f32(rd_r0, den_off + w * 64)
             mw1 = lds_f32(rd_r1, w * 64)
-            dw1 = lds_f32(rd_r1, DEN_OFF + w * 64)
+            dw1 = lds_f32(rd_r1, den_off + w * 64)
             m_glob0 = gl.maximum(m_glob0, gl.where(dw0 > 0.0, mw0, -float("inf")))
             m_glob1 = gl.maximum(m_glob1, gl.where(dw1 > 0.0, mw1, -float("inf")))
 
@@ -749,15 +748,15 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
         den_glob1 = zero_f32
         my_w0 = zero_f32
         my_w1 = zero_f32
-        for w in gl.static_range(NUM_WARPS):
+        for w in gl.static_range(n_warps):
             mw0 = lds_f32(rd_r0, w * 64)
-            dw0 = lds_f32(rd_r0, DEN_OFF + w * 64)
+            dw0 = lds_f32(rd_r0, den_off + w * 64)
             ww0 = gl.where(dw0 > 0.0, gl.exp2(mw0 - safe_mg0), 0.0)
             den_glob0 = den_glob0 + dw0 * ww0
             my_w0 = gl.where(warp_id_e == w, ww0, my_w0)
 
             mw1 = lds_f32(rd_r1, w * 64)
-            dw1 = lds_f32(rd_r1, DEN_OFF + w * 64)
+            dw1 = lds_f32(rd_r1, den_off + w * 64)
             ww1 = gl.where(dw1 > 0.0, gl.exp2(mw1 - safe_mg1), 0.0)
             den_glob1 = den_glob1 + dw1 * ww1
             my_w1 = gl.where(warp_id_e == w, ww1, my_w1)
@@ -775,34 +774,34 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
 
         sc0 = my_w0 * inv_g0
         sc1 = my_w1 * inv_g1
-        if IS_FALLBACK_M0:
-            m_row_tile_e = (m_block_e // SPARSE_GROUP_Q) * FALLBACK_M_PAD + (
-                m_block_e % SPARSE_GROUP_Q
-            ) * GQA
-        elif COMPACT_MULTI_BLK:
-            m_row_tile_e = (m_block_e // M_BLOCKS_PER_Q) * GQA + (
-                m_block_e % M_BLOCKS_PER_Q
-            ) * BLOCK_M
+        if is_fallback_m0:
+            m_row_tile_e = (m_block_e // sparse_group_q) * fallback_m_pad + (
+                m_block_e % sparse_group_q
+            ) * gqa
+        elif compact_multi_blk:
+            m_row_tile_e = (m_block_e // m_blocks_per_q) * gqa + (
+                m_block_e % m_blocks_per_q
+            ) * block_m
         else:
-            m_row_tile_e = m_block_e * OUT_M_STEP
-        out_tile_base = (split_base + m_row_tile_e) * HEAD_DIM
+            m_row_tile_e = m_block_e * out_m_step
+        out_tile_base = (split_base + m_row_tile_e) * head_dim
         gl.barrier()
 
         _merge_store_row_half(
             smem_addr, acc0, acc1, acc2, acc3, sc0, out_rot_ptr, out_tile_base,
-            warp_id_e, lane_e, gid_e, d_off_a, HEAD_DIM, NUM_WARPS, 0, m_limit,
+            warp_id_e, lane_e, gid_e, d_off_a, head_dim, n_warps, 0, m_limit,
         )  # fmt: skip
         if m_limit > 8:
             gl.barrier()
             _merge_store_row_half(
                 smem_addr, acc0, acc1, acc2, acc3, sc1, out_rot_ptr, out_tile_base,
-                warp_id_e, lane_e, gid_e, d_off_a, HEAD_DIM, NUM_WARPS, 1, m_limit,
+                warp_id_e, lane_e, gid_e, d_off_a, head_dim, n_warps, 1, m_limit,
             )  # fmt: skip
     else:
         _store_direct_epilogue(
             out_rot_ptr, lse_ptr, out_row0, out_row1, lse_row0, lse_row1,
             acc0, acc1, acc2, acc3, running_max0, running_max1, running_denom0, running_denom1,
-            d_half_e, tid4_e, d_off_a, SPLIT_D, True, m_limit, gid_e,
+            d_half_e, tid4_e, d_off_a, split_d, True, m_limit, gid_e,
         )  # fmt: skip
 
 

@@ -1,8 +1,7 @@
 """Shared Gluon window-bounds, page-cap, and hash-table union helpers for Trellis KV."""
 
-# Gluon JIT helpers use uppercase constexpr conventions, wide pointer signatures, and
+# Gluon JIT helpers use wide pointer signatures, and
 # untyped Gluon tensor locals.
-# ruff: noqa: N803, N806
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -19,13 +18,13 @@ def _resolve_eff_max_pages(
     num_pages_ptr,
     b,
     max_pages,
-    IS_SPARSE_BLK4: gl.constexpr,
-    HAS_FROZEN_PAGE_CAP: gl.constexpr,
+    is_sparse_blk4: gl.constexpr,
+    has_frozen_page_cap: gl.constexpr,
 ):
     """Clamp frozen logical page limit to ``num_pages[b]`` in sparse mode when capped."""
     return (
         gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b.to(gl.int64)).to(gl.int32), max_pages))
-        if (IS_SPARSE_BLK4 and HAS_FROZEN_PAGE_CAP)
+        if (is_sparse_blk4 and has_frozen_page_cap)
         else max_pages
     )
 
@@ -38,27 +37,27 @@ def _compute_sparse_window_bounds(
     q_offset_scalar,
     window_left,
     window_right,
-    HAS_SPARSE_WINDOW: gl.constexpr,
-    HAS_Q_OFFSETS: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
+    has_sparse_window: gl.constexpr,
+    has_q_offsets: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
 ):
     """Compute ``(blk_lo, rem_lo, blk_hi, rem_hi)`` int32 bounds for MODE 0 sparse windows."""
     zero32 = gl.zeros((), dtype=gl.int32)
-    if not HAS_SPARSE_WINDOW:
+    if not has_sparse_window:
         return zero32, zero32, zero32, zero32
 
     zero64 = gl.zeros((), dtype=gl.int64)
     q_off64 = (
         gl.load(q_offsets_ptr + b.to(gl.int64)).to(gl.int64)
-        if HAS_Q_OFFSETS
+        if has_q_offsets
         else (zero64 + q_offset_scalar)
     )
     q_pos64 = q_off64 + q_idx.to(gl.int64)
     max_blk64 = zero64 + 0x7FFFFFFF
     max_tok64 = (max_blk64 << 2) | 3
 
-    if HAS_WIN_LEFT:
+    if has_win_left:
         wl64 = zero64 + window_left
         lo_all = q_pos64 <= 0
         k_lo64 = gl.where(lo_all, zero64, q_pos64 - wl64)
@@ -70,7 +69,7 @@ def _compute_sparse_window_bounds(
         sp_blk_lo = zero32
         sp_rem_lo = zero32
 
-    if HAS_WIN_RIGHT:
+    if has_win_right:
         wr64 = zero64 + window_right
         hi_above_max = q_pos64 > max_tok64
         headroom = gl.where(hi_above_max, zero64, max_tok64 - q_pos64)
@@ -93,14 +92,14 @@ def _resolve_union_max_valid_blk(
     b,
     max_pages,
     max_valid_blk,
-    BLKS4_PER_PAGE: gl.constexpr,
-    HAS_FROZEN_PAGE_CAP: gl.constexpr,
+    blks4_per_page: gl.constexpr,
+    has_frozen_page_cap: gl.constexpr,
 ):
     """Return effective upper bound on frozen 4-token block IDs for sparse union building."""
     return (
         gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b.to(gl.int64)).to(gl.int32), max_pages))
-        * BLKS4_PER_PAGE
-        if HAS_FROZEN_PAGE_CAP
+        * blks4_per_page
+        if has_frozen_page_cap
         else max_valid_blk
     )
 
@@ -113,21 +112,21 @@ def _compute_union_window_bounds(
     win_left,
     win_right,
     q_offset_scalar,
-    HAS_Q_OFFSETS: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
+    has_q_offsets: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
 ):
     """Clamp group-0 window bounds ``(lo_b, hi_b)`` to ``[-32, 2^30-1]`` without int64 overflow."""
     zero32 = gl.zeros((), dtype=gl.int32)
-    if not (HAS_WIN_LEFT or HAS_WIN_RIGHT):
+    if not (has_win_left or has_win_right):
         return zero32, zero32
     zero64 = gl.zeros((), dtype=gl.int64)
     lim64 = zero64 + 0x3FFFFFFF
     q_base = (
-        gl.load(q_offsets_ptr + b).to(gl.int64) if HAS_Q_OFFSETS else (zero64 + q_offset_scalar)
+        gl.load(q_offsets_ptr + b).to(gl.int64) if has_q_offsets else (zero64 + q_offset_scalar)
     )
     q0_64 = q0.to(gl.int64)
-    if HAS_WIN_LEFT:
+    if has_win_left:
         wl64 = zero64 + win_left
         d_pos = gl.minimum(q_base - wl64, lim64) + q0_64
         g_neg = q_base + q0_64
@@ -137,7 +136,7 @@ def _compute_union_window_bounds(
         lo_b = gl.maximum(-32, gl.minimum(0x3FFFFFFF, lo_64)).to(gl.int32)
     else:
         lo_b = zero32
-    if HAS_WIN_RIGHT:
+    if has_win_right:
         wr64 = zero64 + win_right
         g_hi = gl.minimum(gl.minimum(q_base, lim64) + q0_64, lim64)
         hi_raw = gl.where(g_hi >= 0, g_hi + gl.minimum(wr64, lim64 - g_hi), g_hi + wr64)
@@ -162,13 +161,13 @@ def _load_union_item(
     lo_b,
     hi_b,
     one_v,
-    G_Q: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
+    g_q: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
 ):
     """Load, validate, and window-filter one ``(q_loc, slot)`` sparse block route."""
     q_abs = q0 + q_loc
-    in_q = (q_loc < G_Q) & (q_abs < seq_q)
+    in_q = (q_loc < g_q) & (q_abs < seq_q)
     nb = gl.load(nb_b_base + gl.where(in_q, q_abs, 0).to(gl.int64) * nb_sq, mask=in_q, other=0).to(
         gl.int32
     )
@@ -182,11 +181,11 @@ def _load_union_item(
         other=-1,
     ).to(gl.int32)
     valid = valid_slot & (blk >= 0) & (blk < max_valid_blk)
-    if HAS_WIN_LEFT or HAS_WIN_RIGHT:
+    if has_win_left or has_win_right:
         t0_in = blk * 4
-        if HAS_WIN_LEFT:
+        if has_win_left:
             valid = valid & ((t0_in + 3) >= (lo_b + q_loc))
-        if HAS_WIN_RIGHT:
+        if has_win_right:
             valid = valid & (t0_in <= (hi_b + q_loc))
     key = blk.to(gl.uint32) << 5
     q_bit = one_v << q_loc.to(gl.uint32)
@@ -198,21 +197,21 @@ def _tok_win_mask_u32(
     tok_abs,
     lo_b,
     hi_b,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
-    G_Q: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
+    g_q: gl.constexpr,
 ):
     """Return G_Q-bit query-validity mask for token position ``tok_abs`` in ``[lo_b+q, hi_b+q]``."""
-    FULL: gl.constexpr = 0xFFFFFFFF if G_Q == 32 else ((1 << G_Q) - 1)
+    full: gl.constexpr = 0xFFFFFFFF if g_q == 32 else ((1 << g_q) - 1)
     layout: gl.constexpr = tok_abs.type.layout
-    m = gl.full(tok_abs.shape, FULL, dtype=gl.uint32, layout=layout)
-    if HAS_WIN_LEFT:
+    m = gl.full(tok_abs.shape, full, dtype=gl.uint32, layout=layout)
+    if has_win_left:
         sh_l = gl.maximum(0, gl.minimum(tok_abs - lo_b + 1, 32)).to(gl.uint64)
         mask_l = ((gl.full(tok_abs.shape, 1, dtype=gl.uint64, layout=layout) << sh_l) - 1).to(
             gl.uint32
         )
         m = m & mask_l
-    if HAS_WIN_RIGHT:
+    if has_win_right:
         sh_r = gl.maximum(0, gl.minimum(tok_abs - hi_b, 32)).to(gl.uint64)
         mask_r = (gl.full(tok_abs.shape, 0xFFFFFFFF, dtype=gl.uint64, layout=layout) << sh_r).to(
             gl.uint32
@@ -242,13 +241,13 @@ def _store_union_8slots(
     u_cap,
     lo_b,
     hi_b,
-    G_Q: gl.constexpr,
-    MASK_WORDS: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
+    g_q: gl.constexpr,
+    mask_words: gl.constexpr,
+    has_win_left: gl.constexpr,
+    has_win_right: gl.constexpr,
 ):
     """Compact 8 hash-table slots into global union block + mask buffers and return next gid."""
-    HAS_WIN: gl.constexpr = HAS_WIN_LEFT or HAS_WIN_RIGHT
+    has_win: gl.constexpr = has_win_left or has_win_right
     for s in gl.static_range(8):
         kv = ks[s]
         mv = ms[s]
@@ -257,20 +256,20 @@ def _store_union_8slots(
         blk_out = (kv >> 5).to(gl.int32)
         safe_g = gl.where(do_st, cur_gid, 0)
         gl.store(out_blk_ptr + out_base + safe_g, blk_out, mask=do_st)
-        m_base = (out_base + safe_g) * MASK_WORDS
-        if MASK_WORDS == 2:
-            if HAS_WIN:
+        m_base = (out_base + safe_g) * mask_words
+        if mask_words == 2:
+            if has_win:
                 t0 = blk_out * 4
                 m01 = (
-                    mv & _tok_win_mask_u32(t0 + 0, lo_b, hi_b, HAS_WIN_LEFT, HAS_WIN_RIGHT, G_Q)
+                    mv & _tok_win_mask_u32(t0 + 0, lo_b, hi_b, has_win_left, has_win_right, g_q)
                 ) | (
-                    (mv & _tok_win_mask_u32(t0 + 1, lo_b, hi_b, HAS_WIN_LEFT, HAS_WIN_RIGHT, G_Q))
+                    (mv & _tok_win_mask_u32(t0 + 1, lo_b, hi_b, has_win_left, has_win_right, g_q))
                     << 16
                 )
                 m23 = (
-                    mv & _tok_win_mask_u32(t0 + 2, lo_b, hi_b, HAS_WIN_LEFT, HAS_WIN_RIGHT, G_Q)
+                    mv & _tok_win_mask_u32(t0 + 2, lo_b, hi_b, has_win_left, has_win_right, g_q)
                 ) | (
-                    (mv & _tok_win_mask_u32(t0 + 3, lo_b, hi_b, HAS_WIN_LEFT, HAS_WIN_RIGHT, G_Q))
+                    (mv & _tok_win_mask_u32(t0 + 3, lo_b, hi_b, has_win_left, has_win_right, g_q))
                     << 16
                 )
             else:
@@ -278,10 +277,10 @@ def _store_union_8slots(
                 m23 = m01
             gl.store(out_mask_ptr + m_base + 0, m01.to(gl.int32), mask=do_st)
             gl.store(out_mask_ptr + m_base + 1, m23.to(gl.int32), mask=do_st)
-        elif HAS_WIN:
+        elif has_win:
             t0 = blk_out * 4
             for j in gl.static_range(4):
-                mj = mv & _tok_win_mask_u32(t0 + j, lo_b, hi_b, HAS_WIN_LEFT, HAS_WIN_RIGHT, G_Q)
+                mj = mv & _tok_win_mask_u32(t0 + j, lo_b, hi_b, has_win_left, has_win_right, g_q)
                 gl.store(out_mask_ptr + m_base + j, mj.to(gl.int32), mask=do_st)
         else:
             mv_i32 = mv.to(gl.int32)

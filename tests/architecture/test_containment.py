@@ -796,14 +796,14 @@ def test_no_host_readbacks_in_inference_modules() -> None:
     )
 
 
-def test_no_host_file_level_ruff_noqa() -> None:
-    """Ban file-level `# ruff: noqa` silences on non-JIT host Python modules."""
+def test_no_file_level_ruff_noqa_in_src() -> None:
+    """Ban file-level `# ruff: noqa` silences across all `src/piper_kernels/` modules."""
     offenders = [
         path.relative_to(REPO_ROOT).as_posix()
         for path in iter_python_files(SRC_ROOT)
-        if "# ruff: noqa" in read_text(path) and not has_jit_decorator(parse_file_ast(path))
+        if "# ruff: noqa" in read_text(path)
     ]
-    assert not offenders, f"File-level `# ruff: noqa` disallowed on host modules: {offenders}"
+    assert not offenders, f"File-level `# ruff: noqa` disallowed in src/: {offenders}"
 
 
 def test_no_arch_predicates_outside_vendor_folders() -> None:

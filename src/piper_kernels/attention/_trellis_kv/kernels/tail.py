@@ -1,7 +1,6 @@
 """Pure shared Triton GPU FlashAttention kernel for Trellis KV live unfrozen tail."""
 
-# Triton JIT kernels use uppercase constexpr conventions and wide pointer signatures.
-# ruff: noqa: N803, N806
+# Triton JIT kernels use wide pointer signatures.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
@@ -31,9 +30,9 @@ def trellis_kv_live_tail_attn_kernel(
     tv_st,
     seq_q,
     tail_cap,
-    M_pad_tail,
+    m_pad_tail,
     tail_split_k,
-    H_eff,
+    num_eff_heads,
     sm_scale,
     tail_left,
     tail_right,
@@ -42,35 +41,35 @@ def trellis_kv_live_tail_attn_kernel(
     tm_sh,
     tm_sq,
     mask_words,
-    GQA: tl.constexpr,
-    PACK_GQA: tl.constexpr,
-    HAS_LEFT: tl.constexpr,
-    HAS_RIGHT: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    D: tl.constexpr,
-    SPARSE_TAIL: tl.constexpr = False,
-    SPARSE_PER_HEAD: tl.constexpr = False,
-    SPARSE_PER_QUERY: tl.constexpr = False,
+    gqa: tl.constexpr,
+    pack_gqa: tl.constexpr,
+    has_left: tl.constexpr,
+    has_right: tl.constexpr,
+    block_m: tl.constexpr,
+    block_n: tl.constexpr,
+    head_dim: tl.constexpr,
+    sparse_tail: tl.constexpr = False,
+    sparse_per_head: tl.constexpr = False,
+    sparse_per_query: tl.constexpr = False,
 ):
     """Direct BF16/FP16 FlashAttention over live unfrozen tail with causal/window/sparse bounds."""
     m_block = tl.program_id(0).to(tl.int64)
     bh_eff = tl.program_id(1).to(tl.int64)
     split_id = tl.program_id(2).to(tl.int64)
 
-    b = bh_eff // H_eff
-    h_eff = bh_eff % H_eff
-    h_kv = h_eff if PACK_GQA else (h_eff // GQA)
+    b = bh_eff // num_eff_heads
+    h_eff = bh_eff % num_eff_heads
+    h_kv = h_eff if pack_gqa else (h_eff // gqa)
 
-    m_offs = (m_block * BLOCK_M).to(tl.int32) + tl.arange(0, BLOCK_M)
-    d = tl.arange(0, D)
+    m_offs = (m_block * block_m).to(tl.int32) + tl.arange(0, block_m)
+    d = tl.arange(0, head_dim)
 
-    if PACK_GQA:
-        M_real = GQA * seq_q
-        m_valid = m_offs < M_real
+    if pack_gqa:
+        m_real = gqa * seq_q
+        m_valid = m_offs < m_real
         g = m_offs // seq_q
         q_idx = m_offs % seq_q
-        hq = h_kv.to(tl.int32) * GQA + g
+        hq = h_kv.to(tl.int32) * gqa + g
         q_ptrs = (
             q_ptr
             + b * q_sb
@@ -90,13 +89,13 @@ def trellis_kv_live_tail_attn_kernel(
     active_tail64 = active_tail.to(tl.int64)
     seq_q64 = zero64 + seq_q
     q_idx64 = q_idx.to(tl.int64)
-    min_q_in_blk = zero64 if PACK_GQA else (m_block * BLOCK_M)
+    min_q_in_blk = zero64 if pack_gqa else (m_block * block_m)
     max_q_in_blk = (
-        (seq_q64 - 1) if PACK_GQA else tl.minimum(seq_q64 - 1, (m_block + 1) * BLOCK_M - 1)
+        (seq_q64 - 1) if pack_gqa else tl.minimum(seq_q64 - 1, (m_block + 1) * block_m - 1)
     )
     window_span = active_tail64 + seq_q64
 
-    if HAS_LEFT:
+    if has_left:
         k_lo, eff_left = _clamp_tail_bound(
             active_tail64, seq_q64, q_idx64, tail_left, window_span, -1
         )
@@ -104,7 +103,7 @@ def trellis_kv_live_tail_attn_kernel(
     else:
         cta_lo = zero64
 
-    if HAS_RIGHT:
+    if has_right:
         k_hi, eff_right = _clamp_tail_bound(
             active_tail64, seq_q64, q_idx64, tail_right, window_span, 1
         )
@@ -112,8 +111,8 @@ def trellis_kv_live_tail_attn_kernel(
     else:
         cta_hi = active_tail64 - 1
 
-    tile_lo = (cta_lo // BLOCK_N).to(tl.int32)
-    tile_hi = tl.where(cta_lo <= cta_hi, ((cta_hi // BLOCK_N) + 1).to(tl.int32), tile_lo)
+    tile_lo = (cta_lo // block_n).to(tl.int32)
+    tile_hi = tl.where(cta_lo <= cta_hi, ((cta_hi // block_n) + 1).to(tl.int32), tile_lo)
     num_tiles = tl.maximum(0, tile_hi - tile_lo)
     tiles_per_split = (num_tiles + tail_split_k - 1) // tail_split_k
     t_start = tile_lo + split_id.to(tl.int32) * tiles_per_split
@@ -122,16 +121,16 @@ def trellis_kv_live_tail_attn_kernel(
     tk_base = tk_ptr + b * tk_sb + h_kv * tk_sh
     tv_base = tv_ptr + b * tv_sb + h_kv * tv_sh
 
-    if SPARSE_TAIL:
-        TILE_BLKS: tl.constexpr = BLOCK_N // 4
-        tl.static_assert(TILE_BLKS <= 32)
-        tm_base = tail_mask_ptr + b * tm_sb + (h_kv * tm_sh if SPARSE_PER_HEAD else 0)
-        blk0 = t_start * TILE_BLKS
+    if sparse_tail:
+        tile_blks: tl.constexpr = block_n // 4
+        tl.static_assert(tile_blks <= 32)
+        tm_base = tail_mask_ptr + b * tm_sb + (h_kv * tm_sh if sparse_per_head else 0)
+        blk0 = t_start * tile_blks
         w0 = blk0 >> 5
         sh = (blk0 & 31).to(tl.uint32)
         hi_sh = (32 - sh) & 31
         has_work = t_start < t_end
-        if SPARSE_PER_QUERY:
+        if sparse_per_query:
             tm_row = tm_base + tl.where(m_valid, q_idx, 0).to(tl.int64) * tm_sq
             lo = tl.load(
                 tm_row + w0,
@@ -152,13 +151,13 @@ def trellis_kv_live_tail_attn_kernel(
             ).to(tl.uint32)
         tm_word = (lo >> sh) | tl.where(sh != 0, hi << hi_sh, 0)
 
-    m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
-    l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
+    m_i = tl.full((block_m,), -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros((block_m,), dtype=tl.float32)
+    acc = tl.zeros((block_m, head_dim), dtype=tl.float32)
     scale_log2 = sm_scale * LOG2E
 
     for tile_idx in range(t_start, t_end):
-        n_offs = tile_idx * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_offs = tile_idx * block_n + tl.arange(0, block_n)
         n_offs64 = n_offs.to(tl.int64)
         n_in_bounds = n_offs < active_tail
         k_blk = tl.load(
@@ -173,19 +172,19 @@ def trellis_kv_live_tail_attn_kernel(
         )
         qk = tl.dot(q_blk, tl.trans(k_blk), out_dtype=tl.float32) * scale_log2
         valid = n_in_bounds[None, :]
-        if HAS_LEFT:
+        if has_left:
             valid = valid & (n_offs[None, :] >= k_lo[:, None])
-        if HAS_RIGHT:
+        if has_right:
             valid = valid & (n_offs[None, :] <= k_hi[:, None])
-        if SPARSE_TAIL:
-            bit_offs = ((tile_idx - t_start) * TILE_BLKS + (tl.arange(0, BLOCK_N) >> 2)).to(
+        if sparse_tail:
+            bit_offs = ((tile_idx - t_start) * tile_blks + (tl.arange(0, block_n) >> 2)).to(
                 tl.uint32
             )
-            if SPARSE_PER_QUERY:
+            if sparse_per_query:
                 in_sel_blk = ((tm_word[:, None] >> bit_offs[None, :]) & 1) != 0
             else:
                 in_sel_blk = (((tm_word >> bit_offs) & 1) != 0)[None, :]
-            if HAS_RIGHT:
+            if has_right:
                 eff_hi_p1 = tl.minimum(k_hi, active_tail - 1) + 1
                 in_open_tail = n_offs[None, :] >= (eff_hi_p1 & (-4))[:, None]
             else:
@@ -207,8 +206,10 @@ def trellis_kv_live_tail_attn_kernel(
     inv_l, lse_blk = _finalize_lse(m_i, l_i)
     out_blk = acc * inv_l[:, None]
 
-    out_base = (bh_eff * tail_split_k + split_id) * M_pad_tail
-    tl.store(tail_out_ptr + (out_base + m_offs[:, None].to(tl.int64)) * D + d[None, :], out_blk)
+    out_base = (bh_eff * tail_split_k + split_id) * m_pad_tail
+    tl.store(
+        tail_out_ptr + (out_base + m_offs[:, None].to(tl.int64)) * head_dim + d[None, :], out_blk
+    )
     tl.store(tail_lse_ptr + out_base + m_offs.to(tl.int64), lse_blk)
 
 

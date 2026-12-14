@@ -554,23 +554,23 @@ def _compile_trellis_encoder_nvidia(
         )
     )
     constants = {
-        "PAGE_TOK": page_tokens,
-        "T": head_dim,
-        "L": 11,
-        "K": bpw,
-        "CAP": 1 << (11 - bpw),
-        "NA": 1 << bpw,
-        "SPAN": TRELLIS_KV_CIRCULAR_OVERLAP_SPANS[bpw],
-        "WPB": (bpw * head_dim) // 32,
-        "INV_SCALE": 256.0 / (147.800537109375 * 63),
-        "IS_VALUE": True,
-        "GROUPS_PER_CTA": enc.grps,
-        "GRP_THREADS": enc.thr,
-        "STATES_PER_TH": enc.st,
-        "DOUBLE_BUF": enc.dbuf,
-        "PAIRS_PER_GRP": enc.pairs,
-        "USE_SMEM_BP": enc.smem_bp,
-        "FUSE_KV": fuse_kv,
+        "page_tok": page_tokens,
+        "t": head_dim,
+        "state_bits": 11,
+        "step_bits": bpw,
+        "cap": 1 << (11 - bpw),
+        "na": 1 << bpw,
+        "span": TRELLIS_KV_CIRCULAR_OVERLAP_SPANS[bpw],
+        "wpb": (bpw * head_dim) // 32,
+        "inv_scale": 256.0 / (147.800537109375 * 63),
+        "is_value": True,
+        "groups_per_cta": enc.grps,
+        "grp_threads": enc.thr,
+        "states_per_th": enc.st,
+        "double_buf": enc.dbuf,
+        "pairs_per_grp": enc.pairs,
+        "use_smem_bp": enc.smem_bp,
+        "fuse_kv": fuse_kv,
     }
     return _assert_nvidia_zero_spills(
         GluonASTSource(
@@ -706,12 +706,12 @@ def _compile_trellis_decode_nvidia(
         block_m=frozen.bm,
         k_bpw=k_bpw,
         v_bpw=k_bpw if v_bpw is None else v_bpw,
-        NUM_WARPS=frozen.warps,
+        n_warps=frozen.warps,
         **const_overrides,
     )
     if isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config):
-        consts["PDL_WAIT"] = m0_pdl
-        consts["PDL_LAUNCH_DEPENDENTS"] = m0_pdl
+        consts["pdl_wait"] = m0_pdl
+        consts["pdl_launch_dependents"] = m0_pdl
     options: dict[str, object] = {"num_warps": frozen.warps}
     if frozen.maxnreg is not None:
         options["maxnreg"] = frozen.maxnreg
@@ -834,18 +834,18 @@ def test_trellis_kv_nvidia_decode_zero_spills(
         v_bpw=v_bpw,
         m0_pdl=architecture >= 100,
         expect_ptx=(".s32.s8.s8.s32", ".s32.u8.s8.s32", "ld.global.cs."),
-        GQA=m_real if per_query else 4,
-        PACK_GQA=True if per_query else (m_real < 64),
-        HAS_PAGE_TABLE=page_tokens != 4,
-        IS_SPARSE_BLK4=sparse,
-        SPARSE_PER_HEAD=sparse,
-        SPARSE_PER_QUERY=per_query,
-        HAS_Q_OFFSETS=sparse and windowed,
-        HAS_WIN_LEFT=windowed,
-        HAS_WIN_RIGHT=windowed,
-        HAS_TAIL_LEN=windowed and not sparse,
-        PAGE_TOK=page_tokens,
-        HAS_FROZEN_PAGE_CAP=sparse,
+        gqa=m_real if per_query else 4,
+        pack_gqa=True if per_query else (m_real < 64),
+        has_page_table=page_tokens != 4,
+        is_sparse_blk4=sparse,
+        sparse_per_head=sparse,
+        sparse_per_query=per_query,
+        has_q_offsets=sparse and windowed,
+        has_win_left=windowed,
+        has_win_right=windowed,
+        has_tail_len=windowed and not sparse,
+        page_tok=page_tokens,
+        has_frozen_page_cap=sparse,
     )
     ptx = compiled.asm["ptx"]
     if isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config):
@@ -907,16 +907,16 @@ def test_trellis_kv_nvidia_live_tail_zero_spills(
             _trellis_triton.trellis_kv_live_tail_attn_kernel,
             LIVE_TAIL_SIG,
             constexprs={
-                "GQA": 4,
-                "PACK_GQA": m_real < 64,
-                "HAS_LEFT": True,
-                "HAS_RIGHT": True,
-                "BLOCK_M": tail.bm,
-                "BLOCK_N": tail.bn,
-                "D": head_dim,
-                "SPARSE_TAIL": sparse_tail,
-                "SPARSE_PER_HEAD": sparse_tail,
-                "SPARSE_PER_QUERY": sparse_pq,
+                "gqa": 4,
+                "pack_gqa": m_real < 64,
+                "has_left": True,
+                "has_right": True,
+                "block_m": tail.bm,
+                "block_n": tail.bn,
+                "head_dim": head_dim,
+                "sparse_tail": sparse_tail,
+                "sparse_per_head": sparse_tail,
+                "sparse_per_query": sparse_pq,
             },
             attrs=LIVE_TAIL_ATTRS,
         ),
@@ -964,20 +964,20 @@ def test_trellis_kv_nvidia_prep_query_zero_spills(
             _trellis_triton.trellis_kv_prep_query_int8_kernel,
             PREP_Q_SIG,
             constexprs={
-                "GQA": 8,
-                "PACK_GQA": True,
-                "D": head_dim,
-                "PACK_PER_QUERY": False,
-                "M_PAD_PER_Q": 1,
-                "FROZEN_GROUP_Q": 1,
-                "PDL_LAUNCH_DEPENDENTS": pdl and has_q,
-                "PDL_MAX_GRID_X": 256,
-                "HAS_Q_PREP": has_q,
-                "HAS_TAIL_MASK": has_tm,
-                "SPARSE_PER_HEAD": sph,
-                "SPARSE_PER_QUERY": spq,
-                "BLKS4_PER_PAGE": 16,
-                "ZERO_DONE_CNT": zero_done,
+                "gqa": 8,
+                "pack_gqa": True,
+                "head_dim": head_dim,
+                "pack_per_query": False,
+                "m_pad_per_q": 1,
+                "frozen_group_q": 1,
+                "pdl_launch_dependents": pdl and has_q,
+                "pdl_max_grid_x": 256,
+                "has_q_prep": has_q,
+                "has_tail_mask": has_tm,
+                "sparse_per_head": sph,
+                "sparse_per_query": spq,
+                "blks4_per_page": 16,
+                "zero_done_cnt": zero_done,
             },
             attrs=PREP_Q_ATTRS,
         ),
@@ -1021,14 +1021,14 @@ def test_trellis_kv_nvidia_split_kv_stage1_zero_spills(
             _trellis_triton.trellis_kv_split_reduce_stage1_kernel,
             STAGE1_SIG,
             constexprs={
-                "GQA": 8,
-                "PACK_GQA": True,
-                "D": head_dim,
-                "CHUNK_S": 32,
-                "FROZEN_PER_QUERY": frozen_per_query,
-                "M_PAD_PER_Q": m_pad_per_q,
-                "FROZEN_GROUP_Q": frozen_group_q,
-                "PDL_LAUNCH_DEPENDENTS": pdl,
+                "gqa": 8,
+                "pack_gqa": True,
+                "head_dim": head_dim,
+                "chunk_s": 32,
+                "frozen_per_query": frozen_per_query,
+                "m_pad_per_q": m_pad_per_q,
+                "frozen_group_q": frozen_group_q,
+                "pdl_launch_dependents": pdl,
             },
             attrs=STAGE1_ATTRS,
         ),
@@ -1095,14 +1095,14 @@ def test_trellis_kv_nvidia_reduce_unrotate_zero_spills(
                 head_dim=head_dim,
                 block_s=block_s,
                 fused_tail=fused_tail,
-                GQA=4,
-                HAS_FROZEN=has_frozen,
-                FROZEN_PER_QUERY=frozen_per_query,
-                M_PAD_PER_Q=m_pad_per_q,
-                FROZEN_GROUP_Q=frozen_group_q,
-                FROZEN_FLAT=frozen_flat,
-                HAS_GATE=has_gate,
-                PDL_WAIT=(frozen_flat or fused_tail) and (architecture >= 100),
+                gqa=4,
+                has_frozen=has_frozen,
+                frozen_per_query=frozen_per_query,
+                m_pad_per_q=m_pad_per_q,
+                frozen_group_q=frozen_group_q,
+                frozen_flat=frozen_flat,
+                has_gate=has_gate,
+                pdl_wait=(frozen_flat or fused_tail) and (architecture >= 100),
             ),
             attrs=REDUCE_ATTRS,
         ),
@@ -1130,12 +1130,12 @@ def test_trellis_kv_nvidia_quantize_convrot_groups_zero_spills(
             _trellis_triton.trellis_kv_quantize_convrot_groups_kernel,
             QUANT_GROUPS_SIG,
             constexprs={
-                "NUM_HEADS_PAD": heads_pad,
-                "D": head_dim,
-                "RECIP_SCALE": False,
-                "PDL_WAIT": pdl,
-                "PDL_LAUNCH_DEPENDENTS": pdl,
-                "PDL_MAX_GRID_X": 128,
+                "num_heads_pad": heads_pad,
+                "head_dim": head_dim,
+                "recip_scale": False,
+                "pdl_wait": pdl,
+                "pdl_launch_dependents": pdl,
+                "pdl_max_grid_x": 128,
             },
             attrs=QUANT_ATTRS,
         ),
@@ -1169,12 +1169,12 @@ def test_trellis_kv_nvidia_quantize_convrot_stride64_zero_spills(
             _trellis_triton.trellis_kv_quantize_convrot_stride64_kernel,
             QUANT_STRIDE64_SIG,
             constexprs={
-                "NUM_GROUPS_PAD": groups_pad,
-                "HAS_STATIC_SCALE": static_scale,
-                "RECIP_SCALE": False,
-                "PDL_WAIT": pdl,
-                "PDL_LAUNCH_DEPENDENTS": pdl,
-                "PDL_MAX_GRID_X": 8,
+                "num_groups_pad": groups_pad,
+                "has_static_scale": static_scale,
+                "recip_scale": False,
+                "pdl_wait": pdl,
+                "pdl_launch_dependents": pdl,
+                "pdl_max_grid_x": 8,
             },
             attrs=QUANT_ATTRS,
         ),
@@ -1252,17 +1252,17 @@ def test_trellis_kv_nvidia_convrot_reduce_zero_spills(
                 head_dim=head_dim,
                 block_s=block_s,
                 fused_tail=fused_tail,
-                HAS_FROZEN=has_frozen,
-                FROZEN_PER_QUERY=has_frozen and (not frozen_flat),
-                M_PAD_PER_Q=16,
-                FROZEN_GROUP_Q=8,
-                FROZEN_FLAT=frozen_flat,
-                CONVROT_H4_GROUPS=min(gs, head_dim),
-                NEEDS_STRIDE64=(gs == 256) and (head_dim == 128),
-                HAS_STATIC_SCALE=static_scale,
-                PDL_WAIT=pdl_wait,
-                PDL_LAUNCH_DEPENDENTS=pdl,
-                PDL_MAX_GRID_X=128,
+                has_frozen=has_frozen,
+                frozen_per_query=has_frozen and (not frozen_flat),
+                m_pad_per_q=16,
+                frozen_group_q=8,
+                frozen_flat=frozen_flat,
+                convrot_h4_groups=min(gs, head_dim),
+                needs_stride64=(gs == 256) and (head_dim == 128),
+                has_static_scale=static_scale,
+                pdl_wait=pdl_wait,
+                pdl_launch_dependents=pdl,
+                pdl_max_grid_x=128,
             ),
             attrs=REDUCE_ATTRS,
         ),
@@ -1313,16 +1313,16 @@ def test_trellis_kv_nvidia_bitonic_union_zero_spills(
             _trellis_triton.trellis_kv_sparse_block_union_kernel,
             UNION_SIG,
             constexprs={
-                "G_Q": g_q,
-                "N_PAD": n_pad,
-                "SPARSE_PER_HEAD": True,
-                "SPARSE_PER_QUERY": spq,
-                "H_KV": 4,
-                "HAS_Q_OFFSETS": has_win,
-                "HAS_WIN_LEFT": has_win,
-                "HAS_WIN_RIGHT": has_win,
-                "BLKS4_PER_PAGE": 16,
-                "HAS_FROZEN_PAGE_CAP": has_win,
+                "g_q": g_q,
+                "n_pad": n_pad,
+                "sparse_per_head": True,
+                "sparse_per_query": spq,
+                "num_kv_heads": 4,
+                "has_q_offsets": has_win,
+                "has_win_left": has_win,
+                "has_win_right": has_win,
+                "blks4_per_page": 16,
+                "has_frozen_page_cap": has_win,
             },
             attrs=UNION_ATTRS,
         ),
@@ -1346,17 +1346,17 @@ def _compile_hash_union_nvidia(
             _trellis_nvidia_kernels.trellis_kv_sparse_union_hash_nvidia_kernel,
             UNION_SIG,
             constexprs={
-                "G_Q": g_q,
-                "HASH_CAP": hash_cap,
-                "MASK_WORDS": mask_words,
-                "SPARSE_PER_HEAD": True,
-                "H_KV": 4,
-                "HAS_Q_OFFSETS": has_win,
-                "HAS_WIN_LEFT": has_win,
-                "HAS_WIN_RIGHT": has_win,
-                "NUM_WARPS": warps,
-                "BLKS4_PER_PAGE": 16,
-                "HAS_FROZEN_PAGE_CAP": has_win,
+                "g_q": g_q,
+                "hash_cap": hash_cap,
+                "mask_words": mask_words,
+                "sparse_per_head": True,
+                "num_kv_heads": 4,
+                "has_q_offsets": has_win,
+                "has_win_left": has_win,
+                "has_win_right": has_win,
+                "n_warps": warps,
+                "blks4_per_page": 16,
+                "has_frozen_page_cap": has_win,
             },
             attrs=UNION_ATTRS,
         ),
@@ -1469,18 +1469,18 @@ def test_trellis_kv_nvidia_union_decode_and_fallback_zero_spills(
         head_dim=head_dim,
         m_real=m_real,
         k_bpw=bpw,
-        PACK_GQA=bool(spq or m_real < 64),
-        IS_SPARSE_BLK4=True,
-        SPARSE_PER_HEAD=True,
-        SPARSE_PER_QUERY=spq,
-        HAS_Q_OFFSETS=hwin,
-        HAS_WIN_LEFT=hwin,
-        HAS_WIN_RIGHT=hwin,
-        HAS_UNION_MASK=hum,
-        SPARSE_GROUP_Q=gq,
-        IS_FALLBACK_M0=is_fb,
-        FALLBACK_M_PAD=fb_mpad,
-        HAS_FROZEN_PAGE_CAP=True,
+        pack_gqa=bool(spq or m_real < 64),
+        is_sparse_blk4=True,
+        sparse_per_head=True,
+        sparse_per_query=spq,
+        has_q_offsets=hwin,
+        has_win_left=hwin,
+        has_win_right=hwin,
+        has_union_mask=hum,
+        sparse_group_q=gq,
+        is_fallback_m0=is_fb,
+        fallback_m_pad=fb_mpad,
+        has_frozen_page_cap=True,
     )
 
 
@@ -1498,13 +1498,13 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(
         head_dim=256,
         m_real=128,
         k_bpw=6,
-        GQA=4,
-        IS_SPARSE_BLK4=True,
-        SPARSE_PER_HEAD=True,
-        SPARSE_PER_QUERY=True,
-        HAS_UNION_MASK=True,
-        SPARSE_GROUP_Q=32,
-        HAS_FROZEN_PAGE_CAP=True,
+        gqa=4,
+        is_sparse_blk4=True,
+        sparse_per_head=True,
+        sparse_per_query=True,
+        has_union_mask=True,
+        sparse_group_q=32,
+        has_frozen_page_cap=True,
     )
 
 
@@ -1572,14 +1572,14 @@ def test_trellis_kv_nvidia_d256_qwen4_prefill_zero_spills(
         head_dim=256,
         m_real=m_real,
         k_bpw=bpw,
-        GQA=gqa,
-        IS_SPARSE_BLK4=is_sparse,
-        SPARSE_PER_HEAD=is_sparse,
-        SPARSE_PER_QUERY=is_sparse,
-        HAS_WIN_RIGHT=has_win_right,
-        HAS_UNION_MASK=has_union,
-        SPARSE_GROUP_Q=group_q,
-        HAS_FROZEN_PAGE_CAP=is_sparse,
+        gqa=gqa,
+        is_sparse_blk4=is_sparse,
+        sparse_per_head=is_sparse,
+        sparse_per_query=is_sparse,
+        has_win_right=has_win_right,
+        has_union_mask=has_union,
+        sparse_group_q=group_q,
+        has_frozen_page_cap=is_sparse,
     )
     assert compiled.metadata.shared <= 99 * 1024
 
@@ -1615,21 +1615,21 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     assert sm12_fused.run_pre_reduce is None
     assert sm12_fused.reduce_block_s == 32
     assert sm12_fused.reduce_num_warps == 4
-    assert sm12_fused.prep_kwargs == {"PDL_LAUNCH_DEPENDENTS": True, "PDL_MAX_GRID_X": 256}
+    assert sm12_fused.prep_kwargs == {"pdl_launch_dependents": True, "pdl_max_grid_x": 256}
     assert sm12_fused.frozen_pass is not None
-    assert sm12_fused.frozen_pass.kwargs["PDL_WAIT"] is True
-    assert sm12_fused.frozen_pass.kwargs["PDL_LAUNCH_DEPENDENTS"] is True
+    assert sm12_fused.frozen_pass.kwargs["pdl_wait"] is True
+    assert sm12_fused.frozen_pass.kwargs["pdl_launch_dependents"] is True
     assert sm12_fused.frozen_pass.kwargs["launch_pdl"] is True
     assert sm12_fused.tail_kwargs == {"launch_pdl": True}
     assert sm12_fused.reduce_kwargs == {
-        "PDL_WAIT": True,
+        "pdl_wait": True,
         "launch_pdl": True,
-        "PDL_LAUNCH_DEPENDENTS": True,
-        "PDL_MAX_GRID_X": 128,
+        "pdl_launch_dependents": True,
+        "pdl_max_grid_x": 128,
     }
-    assert sm12_fused.quant_stride64_kwargs["PDL_WAIT"] is True
+    assert sm12_fused.quant_stride64_kwargs["pdl_wait"] is True
     assert sm12_fused.quant_stride64_kwargs["launch_pdl"] is True
-    assert sm12_fused.quant_groups_kwargs["PDL_MAX_GRID_X"] == 128
+    assert sm12_fused.quant_groups_kwargs["pdl_max_grid_x"] == 128
 
     # SM12x MODE 0 with 128 pages (eff_split_k=128 > 64) and low row count activates 2-stage reduce.
     sm12_stage1 = sm120_be.plan(
@@ -1644,7 +1644,7 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     # eff_split_k=128 -> 4 chunks of 32 -> final reduce uses BLOCK_S=4, num_warps=1, PDL_WAIT=True.
     assert sm12_stage1.reduce_block_s == 4
     assert sm12_stage1.reduce_num_warps == 1
-    assert sm12_stage1.reduce_kwargs == {"PDL_WAIT": True, "launch_pdl": True}
+    assert sm12_stage1.reduce_kwargs == {"pdl_wait": True, "launch_pdl": True}
 
     # SM8x disables all PDL kwargs while keeping stage-1 reduce active.
     sm8_stage1 = sm89_be.plan(
@@ -1661,7 +1661,7 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     assert sm8_stage1.run_pre_reduce is not None
     assert sm8_stage1.prep_kwargs == {}
     assert sm8_stage1.frozen_pass is not None
-    assert "PDL_WAIT" not in sm8_stage1.frozen_pass.kwargs
+    assert "pdl_wait" not in sm8_stage1.frozen_pass.kwargs
     assert sm8_stage1.tail_kwargs == {}
     assert sm8_stage1.reduce_kwargs == {}
     assert sm8_stage1.quant_groups_kwargs == {}
@@ -1682,8 +1682,8 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     assert sm12_tail_only.prep_kwargs == {}
     assert sm12_tail_only.tail_kwargs == {}
     assert sm12_tail_only.run_pre_reduce is None
-    assert "PDL_WAIT" not in sm12_tail_only.reduce_kwargs
-    assert sm12_tail_only.reduce_kwargs["PDL_LAUNCH_DEPENDENTS"] is True
+    assert "pdl_wait" not in sm12_tail_only.reduce_kwargs
+    assert sm12_tail_only.reduce_kwargs["pdl_launch_dependents"] is True
     assert sm12_tail_only.quant_groups_kwargs["launch_pdl"] is True
 
 
@@ -1710,13 +1710,13 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
     )
     assert sm12_hash32.use_sparse_union is True
     assert sm12_hash32.hash_union is not None
-    assert sm12_hash32.hash_union.kwargs["HASH_CAP"] == 4096
+    assert sm12_hash32.hash_union.kwargs["hash_cap"] == 4096
     assert sm12_hash32.frozen_pass is not None
     assert sm12_hash32.fallback_pass is not None
     assert sm12_hash32.fallback_pass.block_m == 16
     assert sm12_hash32.m_pad == sm12_hash32.n_union_groups * sm12_hash32.frozen_pass.block_m + 16
     assert sm12_hash32.prep_kwargs == {}
-    assert "PDL_WAIT" not in sm12_hash32.frozen_pass.kwargs
+    assert "pdl_wait" not in sm12_hash32.frozen_pass.kwargs
 
     # 64K SMEM hash table (2560 < u_cap <= 5120).
     sm12_hash64 = sm120_be.plan(
@@ -1734,7 +1734,7 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
     )
     assert sm12_hash64.use_sparse_union is True
     assert sm12_hash64.hash_union is not None
-    assert sm12_hash64.hash_union.kwargs["HASH_CAP"] == 8192
+    assert sm12_hash64.hash_union.kwargs["hash_cap"] == 8192
 
     # Above 64K SMEM hash cap: bitonic union (16-warp cap); ratio == group_q needs no fallback.
     sm12_bitonic_exact = sm120_be.plan(
@@ -1865,11 +1865,11 @@ def test_trellis_kv_nvidia_decode_m0_multi_block_per_query_zero_spills(head_dim:
         m_real=8,
         k_bpw=4,
         m0_pdl=True,
-        GQA=24,
-        IS_SPARSE_BLK4=True,
-        SPARSE_PER_HEAD=True,
-        SPARSE_PER_QUERY=True,
-        HAS_FROZEN_PAGE_CAP=True,
+        gqa=24,
+        is_sparse_blk4=True,
+        sparse_per_head=True,
+        sparse_per_query=True,
+        has_frozen_page_cap=True,
     )
     assert isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config)
 

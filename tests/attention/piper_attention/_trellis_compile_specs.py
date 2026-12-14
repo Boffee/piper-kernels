@@ -33,7 +33,8 @@ DECODE_SIG: dict[str, str] = build_sig(
         ),
         (
             "i32",
-            "seq_q M_pad num_pool_pages max_pages max_blocks tail_cap split_k H_eff n_union_groups",
+            "seq_q m_pad num_pool_pages max_pages max_blocks tail_cap "
+            "split_k num_eff_heads n_union_groups",
         ),
     )
 )
@@ -64,7 +65,10 @@ REDUCE_SIG: dict[str, str] = {
             ("*bf16", "final_out_ptr gate_ptr"),
             ("*i32", "done_cnt_ptr"),
             ("i64", "gate_sb gate_sq gate_sh gate_sd"),
-            ("i32", "sinks_stride Hq Hkv seq_q M_pad split_k M_pad_tail tail_split_k"),
+            (
+                "i32",
+                "sinks_stride num_q_heads num_kv_heads seq_q m_pad split_k m_pad_tail tail_split_k",
+            ),
         )
     ),
     **FUSED_TAIL_SIG,
@@ -84,7 +88,7 @@ LIVE_TAIL_SIG: dict[str, str] = build_sig(
             "q_sb q_sh q_ss tk_sb tk_sh tk_st tv_sb tv_sh tv_st "
             "tail_left tail_right tm_sb tm_sh tm_sq",
         ),
-        ("i32", "seq_q tail_cap M_pad_tail tail_split_k H_eff mask_words"),
+        ("i32", "seq_q tail_cap m_pad_tail tail_split_k num_eff_heads mask_words"),
         ("fp32", "sm_scale"),
     )
 )
@@ -98,7 +102,11 @@ PREP_Q_SIG: dict[str, str] = build_sig(
         ("*fp32", "q_scale_ptr"),
         ("*i32", "num_pages_ptr bt_ptr nb_ptr tail_mask_ptr done_cnt_ptr"),
         ("i64", "q_sb q_sh q_ss q_prep_ctas bt_sb bt_sh bt_sq nb_sb nb_sq"),
-        ("i32", "Hq Hkv seq_q M_pad max_pages max_blocks tail_mask_words total_tokens"),
+        (
+            "i32",
+            "num_q_heads num_kv_heads seq_q m_pad max_pages max_blocks "
+            "tail_mask_words total_tokens",
+        ),
         ("fp32", "sm_scale"),
     )
 )
@@ -107,13 +115,13 @@ PREP_Q_ATTRS = div16_attrs((0, 1, 2, 12, 13, 14, 15))
 STAGE1_SIG: dict[str, str] = build_sig(
     (
         ("*fp32", "out_rot_ptr lse_ptr mid_out_ptr mid_lse_ptr"),
-        ("i32", "Hq Hkv seq_q M_pad split_k num_chunks"),
+        ("i32", "num_q_heads num_kv_heads seq_q m_pad split_k num_chunks"),
     )
 )
 STAGE1_ATTRS = div16_attrs(range(4))
 
 QUANT_GROUPS_SIG: dict[str, str] = build_sig(
-    (("*fp32", "rot_buf_ptr grp_amax_ptr scale_ptr"), ("*i8", "qdata_ptr"), ("i32", "Hq"))
+    (("*fp32", "rot_buf_ptr grp_amax_ptr scale_ptr"), ("*i8", "qdata_ptr"), ("i32", "num_q_heads"))
 )
 QUANT_STRIDE64_SIG: dict[str, str] = build_sig(
     (
@@ -168,26 +176,26 @@ def decode_constexprs(
 ) -> dict[str, Any]:
     """Build Trellis decode/prefill Gluon constexprs with shared defaults."""
     consts: dict[str, Any] = {
-        "GQA": 8,
-        "PACK_GQA": True,
-        "HAS_PAGE_TABLE": True,
-        "IS_SPARSE_BLK4": False,
-        "SPARSE_PER_HEAD": False,
-        "SPARSE_PER_QUERY": False,
-        "HAS_Q_OFFSETS": False,
-        "HAS_WIN_LEFT": False,
-        "HAS_WIN_RIGHT": False,
-        "HAS_TAIL_LEN": False,
-        "BLOCK_M": block_m,
-        "HEAD_DIM": head_dim,
-        "PAGE_TOK": 64,
-        "K_BPW": k_bpw,
-        "V_BPW": v_bpw,
-        "HAS_UNION_MASK": False,
-        "SPARSE_GROUP_Q": 1,
-        "IS_FALLBACK_M0": False,
-        "FALLBACK_M_PAD": 1,
-        "HAS_FROZEN_PAGE_CAP": False,
+        "gqa": 8,
+        "pack_gqa": True,
+        "has_page_table": True,
+        "is_sparse_blk4": False,
+        "sparse_per_head": False,
+        "sparse_per_query": False,
+        "has_q_offsets": False,
+        "has_win_left": False,
+        "has_win_right": False,
+        "has_tail_len": False,
+        "block_m": block_m,
+        "head_dim": head_dim,
+        "page_tok": 64,
+        "k_bpw": k_bpw,
+        "v_bpw": v_bpw,
+        "has_union_mask": False,
+        "sparse_group_q": 1,
+        "is_fallback_m0": False,
+        "fallback_m_pad": 1,
+        "has_frozen_page_cap": False,
     }
     consts.update(overrides)
     return consts
@@ -203,36 +211,36 @@ def reduce_constexprs(
 ) -> dict[str, Any]:
     """Build ``trellis_kv_split_reduce_unrotate_kernel`` constexprs with shared defaults."""
     consts: dict[str, Any] = {
-        "GQA": 8,
-        "PACK_GQA": True,
-        "D": head_dim,
-        "HAS_FROZEN": True,
-        "HAS_TAIL": True,
-        "HAS_SINKS": True,
-        "BLOCK_S": block_s,
-        "FROZEN_PER_QUERY": False,
-        "M_PAD_PER_Q": 1,
-        "FROZEN_GROUP_Q": 1,
-        "FROZEN_FLAT": False,
-        "HAS_GATE": True,
-        "GATE_IS_SCALAR": False,
-        "GATE_CONTIG_D": True,
-        "CONVROT_H4_GROUPS": 0,
-        "NEEDS_STRIDE64": False,
-        "HAS_STATIC_SCALE": False,
-        "USE_LAST_CTA_QUANT": False,
-        "NUM_HEADS_PAD": 1,
-        "ACCEL_BACKEND": backend,
-        "RECIP_SCALE": backend == "hip",
-        "PDL_WAIT": False,
-        "PDL_LAUNCH_DEPENDENTS": False,
-        "PDL_MAX_GRID_X": 0,
-        "FUSED_TAIL": fused_tail,
-        "HAS_TAIL_LEFT": fused_tail,
-        "HAS_TAIL_RIGHT": fused_tail,
-        "SPARSE_TAIL": fused_tail,
-        "SPARSE_PER_HEAD": fused_tail,
-        "SPARSE_PER_QUERY": fused_tail,
+        "gqa": 8,
+        "pack_gqa": True,
+        "head_dim": head_dim,
+        "has_frozen": True,
+        "has_tail": True,
+        "has_sinks": True,
+        "block_s": block_s,
+        "frozen_per_query": False,
+        "m_pad_per_q": 1,
+        "frozen_group_q": 1,
+        "frozen_flat": False,
+        "has_gate": True,
+        "gate_is_scalar": False,
+        "gate_contig_d": True,
+        "convrot_h4_groups": 0,
+        "needs_stride64": False,
+        "has_static_scale": False,
+        "use_last_cta_quant": False,
+        "num_heads_pad": 1,
+        "accelerator_backend": backend,
+        "recip_scale": backend == "hip",
+        "pdl_wait": False,
+        "pdl_launch_dependents": False,
+        "pdl_max_grid_x": 0,
+        "fused_tail": fused_tail,
+        "has_tail_left": fused_tail,
+        "has_tail_right": fused_tail,
+        "sparse_tail": fused_tail,
+        "sparse_per_head": fused_tail,
+        "sparse_per_query": fused_tail,
     }
     consts.update(overrides)
     return consts
