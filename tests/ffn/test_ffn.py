@@ -1885,11 +1885,11 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_fused_epilogue(
 
     expected_fused_kernel: str | None = None
     if exact_gfx1201_available():
-        expected_fused_kernel = "amd_paired_int8_gemm_kernel"
+        expected_fused_kernel = "int8_paired_gemm_amd_kernel"
     elif sm12x_available():
-        expected_fused_kernel = "int8_tma_swiglu_gemm_kernel"
+        expected_fused_kernel = "int8_tma_swiglu_gemm_nvidia_kernel"
     elif sm8x_available():
-        expected_fused_kernel = "int8_async_copy_swiglu_gemm_kernel"
+        expected_fused_kernel = "int8_async_copy_swiglu_gemm_nvidia_kernel"
 
     with torch.inference_mode():
         launched: list[str] = []

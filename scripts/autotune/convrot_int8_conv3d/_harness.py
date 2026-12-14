@@ -244,7 +244,7 @@ def build_preparation_harness[ShapeT, CfgT](
         fixtures = [_spill_fixture(ch, gn) for ch, gn in spill_specs(shape)]
         probes = [lambda f=fix, c=cfg: _run_fixture(f, c) for fix in fixtures]
         return triton_spills(
-            kernels.prepare_channelwise_kernel,
+            kernels.conv3d_int8_prepare_channelwise_kernel,
             probes,
             include_amd_sgpr=target.is_amd_hip,
         )
@@ -338,7 +338,7 @@ def build_convolution_harness[CfgT: ConvolutionConfigLike](
                 fix = _spill_fixture(channels, outputs, frames, height, width, with_epilogue)
                 probes.append(lambda f=fix, c=cfg: _run_fixture(f, c))
         return triton_spills(
-            kernels.conv3d_kernel,
+            kernels.conv3d_int8_kernel,
             probes,
             include_amd_sgpr=target.is_amd_hip,
         )

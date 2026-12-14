@@ -22,8 +22,8 @@ from piper_kernels.ops._hyper_connections._amd.kernels import (
 )
 from piper_kernels.ops._hyper_connections._nvidia import backend as nv_backend
 from piper_kernels.ops._hyper_connections._nvidia.kernels import (
-    hc_down_int8_m1_kernel,
-    hc_up_mix_int8_m1_kernel,
+    hc_down_int8_m1_nvidia_kernel,
+    hc_up_mix_int8_m1_nvidia_kernel,
 )
 from piper_kernels.ops._hyper_connections.contracts import (
     HcPrepareInputs,
@@ -577,7 +577,7 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
     expect_pdl = accel.supports_pdl
 
     src_down = ASTSource(
-        fn=hc_down_int8_m1_kernel,
+        fn=hc_down_int8_m1_nvidia_kernel,
         signature={
             "x_ptr": "*bf16",
             "wq_u32_ptr": "*u32",
@@ -643,7 +643,7 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
     assert ("griddepcontrol" in comp_red.asm["ptx"]) is expect_pdl
 
     src_up = ASTSource(
-        fn=hc_up_mix_int8_m1_kernel,
+        fn=hc_up_mix_int8_m1_nvidia_kernel,
         signature={
             "hq_u32_ptr": "*u32",
             "hs_ptr": "*fp32",

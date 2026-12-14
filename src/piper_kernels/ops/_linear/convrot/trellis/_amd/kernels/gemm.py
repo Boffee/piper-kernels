@@ -20,7 +20,7 @@ from piper_kernels.weights.trellis._amd.gemm_w8a8 import gemm_w8a8_tile_matmul
         "blk_per_split",
     ]
 )
-def trellis_gluon_w8a8_kernel(
+def trellis_w8a8_gemm_amd_kernel(
     a_ptr,
     a_scale_ptr,
     bs_ptr,
@@ -104,4 +104,4 @@ def trellis_gluon_w8a8_kernel(
     )
 
 
-__all__ = ["trellis_gluon_w8a8_kernel"]
+__all__ = ["trellis_w8a8_gemm_amd_kernel"]

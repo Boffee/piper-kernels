@@ -3,11 +3,11 @@
 Accelerates ``linear`` and ``linear_projections`` on RDNA4 (``gfx1200``/``gfx1201``)
 for ``block_size == 256`` and ``M = 1..4`` while preserving bit-exact ``ConvRotInt8`` parity:
 
-- **Intra-CTA Split-K** (``trellis_int8_dot4_splitk_gemv_kernel``): launches 1 output row
+- **Intra-CTA Split-K** (``trellis_int8_dot4_splitk_gemv_amd_kernel``): launches 1 output row
   per CTA across ``warps_k in (2, 4, 8, 16)`` K-warps with preloaded VGPR ``x_q``/``block_scales``
   and a 1-barrier LDS epilogue so tiny-N deep-K shapes saturate all CUs without global partials.
-- **Multi-warp LDS ``x_q``** (``trellis_int8_dot4_lds_gemv_kernel`` &
-  ``trellis_int8_dot4_multi_lds_gemv_kernel``): shares one compact LDS copy of quantized
+- **Multi-warp LDS ``x_q``** (``trellis_int8_dot4_lds_gemv_amd_kernel`` &
+  ``trellis_int8_dot4_multi_lds_gemv_amd_kernel``): shares one compact LDS copy of quantized
   ``x_q`` across ``num_warps * rows_per_warp`` rows per CTA with FIFO-ordered ``block_scales``
   and 3-block cold-DRAM weight prefetching overlapped with the LDS barrier.
 """
@@ -163,7 +163,7 @@ def _run_lds_gemv_cta(
 
 
 @gluon.jit(do_not_specialize=["rows", "out_features"])
-def trellis_int8_dot4_splitk_gemv_kernel(
+def trellis_int8_dot4_splitk_gemv_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
     bs_u8_ptr,
@@ -309,7 +309,7 @@ def trellis_int8_dot4_splitk_gemv_kernel(
 
 
 @gluon.jit(do_not_specialize=["rows", "out_features"])
-def trellis_int8_dot4_lds_gemv_kernel(
+def trellis_int8_dot4_lds_gemv_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
     bs_u8_ptr,
@@ -339,7 +339,7 @@ def trellis_int8_dot4_lds_gemv_kernel(
 
 
 @gluon.jit(do_not_specialize=["rows", "n0", "n1", "n2", "n3"])
-def trellis_int8_dot4_multi_lds_gemv_kernel(
+def trellis_int8_dot4_multi_lds_gemv_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
     bs0_ptr, bscale0_ptr, rscale0_ptr, bias0_ptr, roff0_ptr, out0_ptr, n0,
@@ -395,7 +395,7 @@ def trellis_int8_dot4_multi_lds_gemv_kernel(
 
 
 __all__ = [
-    "trellis_int8_dot4_lds_gemv_kernel",
-    "trellis_int8_dot4_multi_lds_gemv_kernel",
-    "trellis_int8_dot4_splitk_gemv_kernel",
+    "trellis_int8_dot4_lds_gemv_amd_kernel",
+    "trellis_int8_dot4_multi_lds_gemv_amd_kernel",
+    "trellis_int8_dot4_splitk_gemv_amd_kernel",
 ]

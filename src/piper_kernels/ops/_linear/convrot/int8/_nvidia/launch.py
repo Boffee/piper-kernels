@@ -40,15 +40,15 @@ from .kernels import (
     TMA_MAX_STAGES,
     TMA_NUM_WARPS,
     TMA_SWIGLU_BLOCK_N,
-    dynamic_m_int8_residual_gemm_kernel,
-    int8_async_copy_gemm_kernel,
-    int8_async_copy_residual_gemm_kernel,
-    int8_async_copy_swiglu_gemm_kernel,
-    int8_dp4a_gemv_kernel,
-    int8_dp4a_multi_gemv_kernel,
-    int8_tma_gemm_kernel,
-    int8_tma_residual_gemm_kernel,
-    int8_tma_swiglu_gemm_kernel,
+    int8_async_copy_gemm_nvidia_kernel,
+    int8_async_copy_residual_gemm_nvidia_kernel,
+    int8_async_copy_swiglu_gemm_nvidia_kernel,
+    int8_dp4a_gemv_nvidia_kernel,
+    int8_dp4a_multi_gemv_nvidia_kernel,
+    int8_dynamic_m_residual_gemm_nvidia_kernel,
+    int8_tma_gemm_nvidia_kernel,
+    int8_tma_residual_gemm_nvidia_kernel,
+    int8_tma_swiglu_gemm_nvidia_kernel,
 )
 
 
@@ -109,7 +109,11 @@ def launch_triton_residual_gemm(operands: ResidualOperands, spec: NvidiaGemmLaun
     row_block_count = triton.cdiv(m, spec.block_m)
     group_m = spec.group_m
     grid = (row_block_count * num_n_tiles,) if group_m else (row_block_count, num_n_tiles)
-    kernel = int8_residual_gemm_kernel if spec.specialize_m else dynamic_m_int8_residual_gemm_kernel
+    kernel = (
+        int8_residual_gemm_kernel
+        if spec.specialize_m
+        else int8_dynamic_m_residual_gemm_nvidia_kernel
+    )
     residual_add = operands.residual_add
     gate = residual_add.gate
     reusable = residual_add.reusable
@@ -161,7 +165,7 @@ def launch_gluon_async_copy_gemm(operands: GemmOperands, spec: NvidiaGemmLaunch)
         triton.cdiv(m, spec.block_m) * triton.cdiv(n, spec.block_n) * (2 if operands.paired else 1),
     )
     with device_context(operands.input_qdata.device):
-        int8_async_copy_gemm_kernel[grid](
+        int8_async_copy_gemm_nvidia_kernel[grid](
             operands.input_qdata,
             operands.weight_qdata,
             operands.output,
@@ -203,7 +207,7 @@ def launch_gluon_async_copy_residual_gemm(
     reusable_gate = None if reusable is None else reusable.gate
     grid = (triton.cdiv(m, spec.block_m) * triton.cdiv(n, spec.block_n),)
     with device_context(operands.input_qdata.device):
-        int8_async_copy_residual_gemm_kernel[grid](
+        int8_async_copy_residual_gemm_nvidia_kernel[grid](
             operands.input_qdata,
             operands.weight_qdata,
             operands.output,
@@ -254,7 +258,7 @@ def launch_gluon_async_copy_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGe
     stages = min(spec.num_stages, 3) if wide_n else spec.num_stages
     grid = (triton.cdiv(m, spec.block_m) * triton.cdiv(n, block_n),)
     with device_context(operands.input_qdata.device):
-        int8_async_copy_swiglu_gemm_kernel[grid](
+        int8_async_copy_swiglu_gemm_nvidia_kernel[grid](
             operands.input_qdata,
             operands.weight_qdata,
             operands.second_weight,
@@ -304,7 +308,7 @@ def launch_gluon_tma_gemm(operands: GemmOperands, spec: NvidiaGemmLaunch) -> Non
         triton.cdiv(m, TMA_BLOCK_M) * triton.cdiv(n, TMA_BLOCK_N) * (2 if operands.paired else 1),
     )
     with device_context(operands.input_qdata.device):
-        int8_tma_gemm_kernel[grid](
+        int8_tma_gemm_nvidia_kernel[grid](
             input_descriptor,
             weight_descriptor,
             second_weight_descriptor,
@@ -341,7 +345,7 @@ def launch_gluon_tma_residual_gemm(operands: ResidualOperands, spec: NvidiaGemmL
     reusable_gate = operands.output if reusable is None else reusable.gate
     grid = (triton.cdiv(m, TMA_BLOCK_M) * triton.cdiv(n, TMA_BLOCK_N),)
     with device_context(operands.input_qdata.device):
-        int8_tma_residual_gemm_kernel[grid](
+        int8_tma_residual_gemm_nvidia_kernel[grid](
             input_descriptor,
             weight_descriptor,
             operands.output,
@@ -385,7 +389,7 @@ def launch_gluon_tma_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunc
     second_weight_descriptor = build_matrix_descriptor(operands.second_weight, TMA_SWIGLU_BLOCK_N)
     grid = (triton.cdiv(m, TMA_BLOCK_M) * triton.cdiv(n, TMA_SWIGLU_BLOCK_N),)
     with device_context(operands.input_qdata.device):
-        int8_tma_swiglu_gemm_kernel[grid](
+        int8_tma_swiglu_gemm_nvidia_kernel[grid](
             input_descriptor,
             weight_descriptor,
             second_weight_descriptor,
@@ -421,7 +425,7 @@ def launch_dp4a_gemv(operands: GemmOperands) -> None:
     k_u32 = k // 4
     grid = (triton.cdiv(n, GEMV_WARPS_N) * (2 if operands.paired else 1),)
     with device_context(operands.input_qdata.device):
-        int8_dp4a_gemv_kernel[grid](
+        int8_dp4a_gemv_nvidia_kernel[grid](
             operands.input_qdata.view(torch.uint32),
             operands.weight_qdata.view(torch.uint32),
             operands.output,
@@ -452,7 +456,7 @@ def launch_dp4a_multi_gemv(operands: MultiGemmOperands) -> None:
     u32_packed = tuple((w.view(torch.uint32), s, b, o, n) for w, s, b, o, n in operands.packed)
     p0, p1, p2, p3 = u32_packed
     with device_context(operands.input_qdata.device):
-        int8_dp4a_multi_gemv_kernel[(total_tiles,)](
+        int8_dp4a_multi_gemv_nvidia_kernel[(total_tiles,)](
             operands.input_qdata.view(torch.uint32),
             operands.input_scale,
             *p0,

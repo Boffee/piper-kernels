@@ -143,7 +143,7 @@ def _run_int8_gemv_row(
         "split_k",
     ]
 )
-def trellis_int8_dot4_gemv_kernel(
+def trellis_int8_dot4_gemv_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
     bs_u8_ptr,
@@ -293,7 +293,7 @@ def _select_amd_multi_proj(
         "blocks_per_row",
     ]
 )
-def trellis_int8_dot4_multi_gemv_kernel(
+def trellis_int8_dot4_multi_gemv_amd_kernel(
     xq_u32_ptr,
     x_scale_ptr,
     bs0_ptr,
@@ -413,6 +413,6 @@ def trellis_int8_dot4_multi_gemv_kernel(
 
 
 __all__ = [
-    "trellis_int8_dot4_gemv_kernel",
-    "trellis_int8_dot4_multi_gemv_kernel",
+    "trellis_int8_dot4_gemv_amd_kernel",
+    "trellis_int8_dot4_multi_gemv_amd_kernel",
 ]

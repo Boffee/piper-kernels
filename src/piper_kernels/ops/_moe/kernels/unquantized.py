@@ -12,7 +12,7 @@ from piper_kernels._triton.primitives import swizzle_grouped_pid
 
 
 @triton.jit(do_not_specialize=["max_tiles", "num_input_rows"])
-def unquantized_moe_grouped_gemm_kernel(
+def moe_unquantized_grouped_gemm_kernel(
     input_ptr,
     weight_ptr,
     tile_slots_ptr,

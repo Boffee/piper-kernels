@@ -185,7 +185,7 @@ def _run_w8a8_gemv_tile(
         "split_k",
     ]
 )
-def trellis_dp4a_w8a8_gemv_kernel(
+def trellis_dp4a_w8a8_gemv_nvidia_kernel(
     x_u32_ptr,
     x_scale_ptr,
     bs_ptr,
@@ -357,7 +357,7 @@ def _select_nvidia_multi_proj(
         "blocks_per_row",
     ]
 )
-def trellis_dp4a_w8a8_multi_gemv_kernel(
+def trellis_dp4a_w8a8_multi_gemv_nvidia_kernel(
     x_u32_ptr,
     x_scale_ptr,
     bs0_ptr,
@@ -489,6 +489,6 @@ def trellis_dp4a_w8a8_multi_gemv_kernel(
 
 
 __all__ = [
-    "trellis_dp4a_w8a8_gemv_kernel",
-    "trellis_dp4a_w8a8_multi_gemv_kernel",
+    "trellis_dp4a_w8a8_gemv_nvidia_kernel",
+    "trellis_dp4a_w8a8_multi_gemv_nvidia_kernel",
 ]

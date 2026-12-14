@@ -11,7 +11,7 @@ from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton._nvidia.gluon_int8 import _accumulate_tma, _accumulate_tma_pair
 
-from .gluon_async_copy import (
+from .gemm_async_copy import (
     _cta_tile_coordinates,
     _dequantize_paired_tile,
     _store_dequantized_tile,
@@ -113,7 +113,7 @@ def _project_tma_tile(
 
 
 @gluon.jit(do_not_specialize=["m"])
-def int8_tma_gemm_kernel(
+def int8_tma_gemm_nvidia_kernel(
     input_descriptor,
     weight_descriptor,
     second_weight_descriptor,
@@ -172,7 +172,7 @@ def int8_tma_gemm_kernel(
 
 
 @gluon.jit(do_not_specialize=["m", "residual_row_offset"])
-def int8_tma_residual_gemm_kernel(
+def int8_tma_residual_gemm_nvidia_kernel(
     input_descriptor,
     weight_descriptor,
     output_ptr,
@@ -244,7 +244,7 @@ def int8_tma_residual_gemm_kernel(
 
 
 @gluon.jit(do_not_specialize=["m", "gate_bound", "up_bound", "gate_alpha", "up_bias"])
-def int8_tma_swiglu_gemm_kernel(
+def int8_tma_swiglu_gemm_nvidia_kernel(
     input_descriptor,
     weight_descriptor,
     second_weight_descriptor,
@@ -327,7 +327,7 @@ __all__ = [
     "TMA_MAX_STAGES",
     "TMA_NUM_WARPS",
     "TMA_SWIGLU_BLOCK_N",
-    "int8_tma_gemm_kernel",
-    "int8_tma_residual_gemm_kernel",
-    "int8_tma_swiglu_gemm_kernel",
+    "int8_tma_gemm_nvidia_kernel",
+    "int8_tma_residual_gemm_nvidia_kernel",
+    "int8_tma_swiglu_gemm_nvidia_kernel",
 ]

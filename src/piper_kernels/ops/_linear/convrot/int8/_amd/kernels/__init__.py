@@ -2,12 +2,12 @@
 
 from .paired import (
     LOG2E_FLOAT,
-    amd_paired_int8_gemm_kernel,
+    int8_paired_gemm_amd_kernel,
 )
-from .residual import amd_int8_residual_gemm_kernel
+from .residual import int8_residual_gemm_amd_kernel
 
 __all__ = [
     "LOG2E_FLOAT",
-    "amd_int8_residual_gemm_kernel",
-    "amd_paired_int8_gemm_kernel",
+    "int8_paired_gemm_amd_kernel",
+    "int8_residual_gemm_amd_kernel",
 ]

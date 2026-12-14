@@ -642,7 +642,7 @@ buffers, pass `residual=hidden, residual_gate=..., residual_gate_indices=..., ou
 (and optionally `head_slices=2` to halve active K/V memory; ignored on `ConvRotTrellisTensor`
 weights so callers do not need to branch on weight format) directly to
 `projected_attention`. ConvRot INT8 fused attention uses fused 16-bit
-[residual epilogues](../src/piper_kernels/ops/_linear/convrot/int8/_nvidia/kernels/gluon_tma.py)
+[residual epilogues](../src/piper_kernels/ops/_linear/convrot/int8/_nvidia/kernels/gemm_tma.py)
 on `sm120`/`sm121` and RDNA4; see the
 [fusion internals](../src/piper_kernels/attention/_projected/convrot/README.md)
 for storage contracts, bounded-window internals, and head slicing.

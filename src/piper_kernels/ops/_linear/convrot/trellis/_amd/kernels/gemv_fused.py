@@ -244,7 +244,7 @@ def _rotquant_pass(
 
 
 @gluon.jit(do_not_specialize=["rows", "out_features", "rows_per_warp"])
-def trellis_fused_rotquant_gemv_kernel(
+def trellis_fused_rotquant_gemv_amd_kernel(
     x_ptr,
     bs_u8_ptr,
     bscale_u8_ptr,
@@ -375,4 +375,4 @@ def trellis_fused_rotquant_gemv_kernel(
             )
 
 
-__all__ = ["trellis_fused_rotquant_gemv_kernel"]
+__all__ = ["trellis_fused_rotquant_gemv_amd_kernel"]

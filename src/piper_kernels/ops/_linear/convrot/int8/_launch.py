@@ -147,7 +147,7 @@ def launch_int8_gemm(
     row_block_count = triton.cdiv(m, plan.gemm_block_m)
     output_tiles = row_block_count * num_n_tiles
     grid = (output_tiles,) if group_m else (row_block_count, num_n_tiles)
-    kernel = kernels.int8_gemm_kernel if specialize_m else kernels.dynamic_m_int8_gemm_kernel
+    kernel = kernels.int8_gemm_kernel if specialize_m else kernels.int8_dynamic_m_gemm_kernel
     accumulator_seed = (
         gfx1201_int8_accumulator_seed(target, k, output_tiles)
         if target is not None and target.is_amd_hip

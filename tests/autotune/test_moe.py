@@ -48,25 +48,25 @@ def _resolve_trellis_decode_kernels(
         spec = launch_fn.keywords["spec"]
         if is_amd_hip:
             if fn_name == "launch_trellis_up_swiglu":
-                return "trellis_moe_int8_dot4_up_swiglu_kernel"
+                return "moe_trellis_int8_dot4_up_swiglu_amd_kernel"
             if fn_name == "launch_trellis_down_fused":
                 return (
-                    "trellis_moe_int8_dot4_down_fused_coop_kernel"
+                    "moe_trellis_int8_dot4_down_fused_coop_amd_kernel"
                     if spec.use_coop
-                    else "trellis_moe_int8_dot4_down_fused_kernel"
+                    else "moe_trellis_int8_dot4_down_fused_amd_kernel"
                 )
             assert fn_name == "launch_trellis_proj"
             return (
-                "trellis_moe_int8_batched_kernel"
+                "moe_trellis_int8_batched_amd_kernel"
                 if (dp.batched and spec.kind != "1w")
-                else "trellis_moe_int8_dot4_gemv_kernel"
+                else "moe_trellis_int8_dot4_gemv_amd_kernel"
             )
         if fn_name == "launch_trellis_up_swiglu":
-            return "trellis_moe_dp4a_w8a8_up_swiglu_kernel"
+            return "moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel"
         if fn_name == "launch_trellis_down_fused":
-            return "trellis_moe_dp4a_w8a8_down_fused_kernel"
+            return "moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel"
         assert fn_name == "launch_trellis_proj"
-        return "trellis_moe_dp4a_w8a8_gemv_kernel"
+        return "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel"
 
     up_fn = dp.launch_fused_up if dp.use_fused_up_swiglu else dp.launch_up
     dn_fn = dp.launch_fused_down if dp.use_fused_down else dp.launch_down
@@ -113,7 +113,7 @@ def _planned_dispatched_kernels(
             up_k, dn_k = _resolve_trellis_decode_kernels(dp, is_amd_hip=backend.is_amd_hip)
             kernels = {up_k, dn_k}
             if not dp.use_fused_up_swiglu:
-                kernels.add("int8_moe_activate_quant_kernel")
+                kernels.add("moe_int8_activate_quant_kernel")
             if not dp.use_fused_down:
                 kernels.add("moe_m1_weighted_reduce_kernel")
             return frozenset(kernels), {
@@ -146,23 +146,23 @@ def _planned_dispatched_kernels(
             )
         )
         gluon_kernel = (
-            "amd_trellis_moe_gluon_w8a8_kernel"
+            "moe_trellis_w8a8_gemm_amd_kernel"
             if backend.is_amd_hip
-            else "trellis_moe_gluon_w8a8_kernel"
+            else "moe_trellis_w8a8_gemm_nvidia_kernel"
         )
         up_k = (
             gluon_kernel
             if (gluon is not None and gluon.up_plan is not None)
-            else "int8_moe_grouped_gemm_kernel"
+            else "moe_int8_grouped_gemm_kernel"
         )
         dn_k = (
             gluon_kernel
             if (gluon is not None and gluon.down_plan is not None)
-            else "int8_moe_grouped_gemm_kernel"
+            else "moe_int8_grouped_gemm_kernel"
         )
         return (
             frozenset(
-                {up_k, dn_k, "int8_moe_activate_quant_kernel", "moe_m1_weighted_reduce_kernel"}
+                {up_k, dn_k, "moe_int8_activate_quant_kernel", "moe_m1_weighted_reduce_kernel"}
             ),
             {"kind": "trellis_prefill", "up_kernel": up_k, "down_kernel": dn_k},
         )
@@ -186,17 +186,17 @@ def _planned_dispatched_kernels(
     )
     if i_plan.gemv_plan is not None:
         gp = i_plan.gemv_plan
-        kernels = {"int8_moe_gemv_kernel", "int8_moe_activate_quant_kernel"}
+        kernels = {"moe_int8_gemv_kernel", "moe_int8_activate_quant_kernel"}
         if gp.use_fused_down:
-            kernels.add("int8_moe_down_fused_kernel")
+            kernels.add("moe_int8_down_fused_kernel")
         else:
             kernels.add("moe_m1_weighted_reduce_kernel")
         return frozenset(kernels), {"kind": "int8_gemv", "batched": gp.batched}
     return (
         frozenset(
             {
-                "int8_moe_grouped_gemm_kernel",
-                "int8_moe_activate_quant_kernel",
+                "moe_int8_grouped_gemm_kernel",
+                "moe_int8_activate_quant_kernel",
                 "moe_m1_weighted_reduce_kernel",
             }
         ),
@@ -355,20 +355,20 @@ def test_moe_autotune_spill_probes_wire_expected_kernels(
         tuple[engine.StageDefinition[Any, Any], AcceleratorTarget, Any, list[tuple[str, bool]]],
         ...,
     ] = (
-        (nv_moe_stages.INT8_PREFILL, sm120, 16, [("int8_moe_grouped_gemm_kernel", False)]),
+        (nv_moe_stages.INT8_PREFILL, sm120, 16, [("moe_int8_grouped_gemm_kernel", False)]),
         (
             nv_moe_stages.INT8_GEMV,
             sm120,
             "int8_gemv",
-            [("int8_moe_gemv_kernel", False), ("int8_moe_down_fused_kernel", False)],
+            [("moe_int8_gemv_kernel", False), ("moe_int8_down_fused_kernel", False)],
         ),
         (
             nv_moe_stages.TRELLIS_GEMV,
             sm120,
             (False, True, 256),
             [
-                ("trellis_moe_dp4a_w8a8_gemv_kernel", False),
-                ("trellis_moe_dp4a_w8a8_down_fused_kernel", False),
+                ("moe_trellis_dp4a_w8a8_gemv_nvidia_kernel", False),
+                ("moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel", False),
             ],
         ),
         (
@@ -376,97 +376,97 @@ def test_moe_autotune_spill_probes_wire_expected_kernels(
             sm120,
             (False, False, 256),
             [
-                ("trellis_moe_dp4a_w8a8_gemv_kernel", False),
-                ("trellis_moe_dp4a_w8a8_up_swiglu_kernel", False),
+                ("moe_trellis_dp4a_w8a8_gemv_nvidia_kernel", False),
+                ("moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel", False),
             ],
         ),
         (
             nv_moe_stages.TRELLIS_GEMV,
             sm120,
             (True, False, 256),
-            [("trellis_moe_dp4a_w8a8_gemv_kernel", False)],
+            [("moe_trellis_dp4a_w8a8_gemv_nvidia_kernel", False)],
         ),
         (
             nv_moe_stages.TRELLIS_GLUON,
             sm120,
             (True, 32),
-            [("trellis_moe_gluon_w8a8_kernel", False)],
+            [("moe_trellis_w8a8_gemm_nvidia_kernel", False)],
         ),
         (
             nv_moe_stages.EPILOGUE,
             sm120,
             "epilogue",
-            [("moe_m1_weighted_reduce_kernel", False), ("int8_moe_activate_quant_kernel", False)],
+            [("moe_m1_weighted_reduce_kernel", False), ("moe_int8_activate_quant_kernel", False)],
         ),
         (
             nv_moe_stages.TRELLIS_SCRATCH_BYTES,
             sm120,
             "trellis_scratch_bytes",
-            [("int8_moe_grouped_gemm_kernel", False)],
+            [("moe_int8_grouped_gemm_kernel", False)],
         ),
         (
             nv_moe_stages.USE_PDL,
             sm120,
             "use_pdl",
             [
-                ("trellis_moe_dp4a_w8a8_up_swiglu_kernel", False),
-                ("trellis_moe_dp4a_w8a8_down_fused_kernel", False),
+                ("moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel", False),
+                ("moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel", False),
             ],
         ),
-        (amd_moe_stages.INT8_PREFILL, gfx1201, 48, [("int8_moe_grouped_gemm_kernel", True)]),
+        (amd_moe_stages.INT8_PREFILL, gfx1201, 48, [("moe_int8_grouped_gemm_kernel", True)]),
         (
             amd_moe_stages.INT8_GEMV,
             gfx1201,
             "int8_gemv",
-            [("int8_moe_gemv_kernel", True), ("int8_moe_down_fused_kernel", True)],
+            [("moe_int8_gemv_kernel", True), ("moe_int8_down_fused_kernel", True)],
         ),
         (
             amd_moe_stages.TRELLIS_GEMV,
             gfx1201,
             (False, 256, 4),
             [
-                ("trellis_moe_int8_dot4_gemv_kernel", True),
-                ("trellis_moe_int8_dot4_down_fused_kernel", True),
+                ("moe_trellis_int8_dot4_gemv_amd_kernel", True),
+                ("moe_trellis_int8_dot4_down_fused_amd_kernel", True),
             ],
         ),
         (
             amd_moe_stages.TRELLIS_GEMV,
             gfx1201,
             (True, 256, 4),
-            [("trellis_moe_int8_batched_kernel", True)],
+            [("moe_trellis_int8_batched_amd_kernel", True)],
         ),
         (
             amd_moe_stages.TRELLIS_GLUON,
             gfx1201,
             (True, 24),
-            [("amd_trellis_moe_gluon_w8a8_kernel", True)],
+            [("moe_trellis_w8a8_gemm_amd_kernel", True)],
         ),
         (
             amd_moe_stages.EPILOGUE,
             gfx1201,
             "epilogue",
-            [("moe_m1_weighted_reduce_kernel", True), ("int8_moe_activate_quant_kernel", True)],
+            [("moe_m1_weighted_reduce_kernel", True), ("moe_int8_activate_quant_kernel", True)],
         ),
         (
             amd_moe_stages.TRELLIS_SCRATCH_BYTES,
             gfx1201,
             "trellis_scratch_bytes",
-            [("int8_moe_grouped_gemm_kernel", True)],
+            [("moe_int8_grouped_gemm_kernel", True)],
         ),
         (
             amd_moe_stages.COOP_DECODE,
             gfx1201,
             "coop_decode",
             [
-                ("trellis_moe_int8_dot4_up_swiglu_kernel", True),
-                ("trellis_moe_int8_dot4_down_fused_coop_kernel", True),
+                ("moe_trellis_int8_dot4_up_swiglu_amd_kernel", True),
+                ("moe_trellis_int8_dot4_down_fused_coop_amd_kernel", True),
             ],
         ),
         (
             amd_moe_stages.USE_INT8_ACCUMULATOR_SEED,
             gfx1201,
             "use_int8_accumulator_seed",
-            [("int8_moe_grouped_gemm_kernel", True)],
+            [("moe_int8_grouped_gemm_kernel", True)],
         ),
     )
 
@@ -577,7 +577,7 @@ def test_all_moe_spill_probes_match_dispatched_kernels(
                         # Verify NVIDIA unbatched probes exercise the exact projection under tuning.
                         if stage_defn is nv_moe_stages.TRELLIS_GEMV and not shape[0]:
                             is_down = shape[1]
-                            if probed_kernel == "trellis_moe_dp4a_w8a8_gemv_kernel":
+                            if probed_kernel == "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel":
                                 expected = meta["down_kernel"] if is_down else meta["up_kernel"]
                                 assert expected == probed_kernel
                     # Verify INT8 GEMV probes both unbatched and batched specializations.
@@ -585,11 +585,11 @@ def test_all_moe_spill_probes_match_dispatched_kernels(
                         batched_modes = {
                             meta["batched"]
                             for pk, _, meta in probe_records
-                            if pk == "int8_moe_gemv_kernel"
+                            if pk == "moe_int8_gemv_kernel"
                         }
                         assert batched_modes == {False, True}, (
                             f"{target.architecture} {stage_defn.stage_id} cand={cand}: "
-                            f"expected both unbatched and batched int8_moe_gemv_kernel probes, "
+                            f"expected both unbatched and batched moe_int8_gemv_kernel probes, "
                             f"got {batched_modes!r}"
                         )
 

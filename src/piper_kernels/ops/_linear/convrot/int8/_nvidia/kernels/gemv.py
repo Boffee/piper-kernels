@@ -154,7 +154,7 @@ def _store_dp4a_4rows(
 
 
 @gluon.jit(do_not_specialize=["m"])
-def int8_dp4a_gemv_kernel(
+def int8_dp4a_gemv_nvidia_kernel(
     x_u32_ptr,
     w_u32_ptr,
     output_ptr,
@@ -224,7 +224,7 @@ def int8_dp4a_gemv_kernel(
 
 
 @gluon.jit(do_not_specialize=["m", "n0", "n1", "n2", "n3"])
-def int8_dp4a_multi_gemv_kernel(
+def int8_dp4a_multi_gemv_nvidia_kernel(
     x_u32_ptr,
     x_scale_ptr,
     w0_ptr,
@@ -315,6 +315,6 @@ __all__ = [
     "GEMV_STEP_U32",
     "GEMV_VEC_U32",
     "GEMV_WARPS_N",
-    "int8_dp4a_gemv_kernel",
-    "int8_dp4a_multi_gemv_kernel",
+    "int8_dp4a_gemv_nvidia_kernel",
+    "int8_dp4a_multi_gemv_nvidia_kernel",
 ]

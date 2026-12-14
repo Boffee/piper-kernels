@@ -479,7 +479,7 @@ def int8_gemm_kernel(
 
 
 # A runtime M and per-tile tail branch keep one compiled kernel per schedule.
-dynamic_m_int8_gemm_kernel = triton.jit(do_not_specialize=["m"])(int8_gemm_kernel.fn)
+int8_dynamic_m_gemm_kernel = triton.jit(do_not_specialize=["m"])(int8_gemm_kernel.fn)
 
 
 @triton.jit

@@ -576,7 +576,7 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
     output_type, fuse_swiglu, full_rows, has_bias, is_clamped, has_affine
 ):
     source = ASTSource(
-        amd.amd_paired_int8_gemm_kernel,
+        amd.int8_paired_gemm_amd_kernel,
         {
             "input_ptr": "*i8",
             "weight_ptr": "*i8",
@@ -641,7 +641,7 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
     block_n, block_k, features, width, full_rows, reusable
 ):
     source = ASTSource(
-        amd.amd_int8_residual_gemm_kernel,
+        amd.int8_residual_gemm_amd_kernel,
         {
             "input_ptr": "*i8",
             "weight_ptr": "*i8",

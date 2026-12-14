@@ -2111,11 +2111,11 @@ def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
     sm80 = AcceleratorTarget("cuda", "sm80")
     cpu = torch.device("cpu")
 
-    # 1. GEMV spill probes must launch int8_dp4a_gemv_kernel even for max_rows=1 candidates.
+    # 1. GEMV spill probes must launch int8_dp4a_gemv_nvidia_kernel even for max_rows=1 candidates.
     gemv_launches: list[object] = []
 
     def _fake_triton_spills(kernel: object, probes: Any, **_kwargs: Any) -> int:
-        assert kernel is nv_int8_stages.nv_kernels.int8_dp4a_gemv_kernel
+        assert kernel is nv_int8_stages.nv_kernels.int8_dp4a_gemv_nvidia_kernel
         for probe in probes:
             probe()
         return 0

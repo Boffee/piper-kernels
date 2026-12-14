@@ -240,7 +240,9 @@ def _prepare_amd_gemm(
                             spec=s,
                         )
                     )
-        return triton_spills(amd_kernels.trellis_gluon_w8a8_kernel, probes, include_amd_sgpr=True)
+        return triton_spills(
+            amd_kernels.trellis_w8a8_gemm_amd_kernel, probes, include_amd_sgpr=True
+        )
 
     def runners(
         shape: tuple[int, str],
@@ -540,7 +542,7 @@ def _probe_amd_gemv_spills(
                 _make_prepared_probe(amd_launch.launch_gemv_multiwarp_splitk, fix, pb, spec)
                 for pb in (None, bias)
             )
-        return triton_spills(amd_kernels.trellis_int8_dot4_splitk_gemv_kernel, probes)
+        return triton_spills(amd_kernels.trellis_int8_dot4_splitk_gemv_amd_kernel, probes)
 
     if isinstance(cfg, amd_tuning.AmdGemvLdsConfig):
         probe_ks = (
@@ -560,7 +562,7 @@ def _probe_amd_gemv_spills(
                 _make_prepared_probe(amd_launch.launch_gemv_multiwarp_lds, fix, pb, spec)
                 for pb in (None, bias)
             )
-        return triton_spills(amd_kernels.trellis_int8_dot4_lds_gemv_kernel, probes)
+        return triton_spills(amd_kernels.trellis_int8_dot4_lds_gemv_amd_kernel, probes)
 
     fix, bias = fixture_fn(bs, rows, max(4096, 32 * bs))
     base_spec = amd_launch.AmdGemvLaunch(
@@ -575,7 +577,9 @@ def _probe_amd_gemv_spills(
     probes = [
         _make_prepared_probe(amd_launch.launch_gemv, fix, pb, spec) for pb, spec in wave_cases
     ]
-    return triton_spills(amd_kernels.trellis_int8_dot4_gemv_kernel, probes, include_amd_sgpr=True)
+    return triton_spills(
+        amd_kernels.trellis_int8_dot4_gemv_amd_kernel, probes, include_amd_sgpr=True
+    )
 
 
 def _prepare_amd_gemv(
@@ -826,7 +830,7 @@ def _prepare_amd_gemv_fused(
             )
             for pb in (None, bias)
         ]
-        return triton_spills(amd_kernels.trellis_fused_rotquant_gemv_kernel, probes)
+        return triton_spills(amd_kernels.trellis_fused_rotquant_gemv_amd_kernel, probes)
 
     def runners(
         shape: tuple[int, int, int | None],

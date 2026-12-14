@@ -171,7 +171,7 @@ unrounded FP32 weight path).
   - *Fused Gluon SMEM `async_copy` + `mma_v2` W8A8*
     ([`_nvidia/gemm_w8a8.py`](_nvidia/gemm_w8a8.py),
     [`ops/_linear/convrot/trellis/_nvidia/kernels/gemm.py`](../../ops/_linear/convrot/trellis/_nvidia/kernels/gemm.py),
-    [`ops/_moe/_nvidia/kernels/gluon.py`](../../ops/_moe/_nvidia/kernels/gluon.py)): serves linear `M = 9..256`
+    [`ops/_moe/_nvidia/kernels/gemm_w8a8.py`](../../ops/_moe/_nvidia/kernels/gemm_w8a8.py)): serves linear `M = 9..256`
     (`block_size = 256`; `M = 9..128` for `64/128`, with `group_m = 8` L2 tile
     swizzling) and MoE prefill (`avg_m <= 512`, 4-byte-aligned 1-D `slot_offsets`)
     with a single circular 2-word Fix8+Rnd decode tier and Ampere `cp.async` activation

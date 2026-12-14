@@ -28,7 +28,7 @@ GROUP_NORM_STATS_BLOCK = 4096
 
 
 @triton.jit
-def prepare_channelwise_kernel(
+def conv3d_int8_prepare_channelwise_kernel(
     input_ptr,
     output_ptr,
     token_count,
@@ -100,7 +100,7 @@ def prepare_channelwise_kernel(
 
 
 @triton.jit
-def group_norm_partial_stats_kernel(
+def conv3d_int8_group_norm_partial_stats_kernel(
     input_ptr,
     partial_mean_ptr,
     partial_m2_ptr,
@@ -148,7 +148,7 @@ def group_norm_partial_stats_kernel(
 
 
 @triton.jit
-def group_norm_finalize_stats_kernel(
+def conv3d_int8_group_norm_finalize_stats_kernel(
     partial_mean_ptr,
     partial_m2_ptr,
     mean_ptr,
@@ -253,7 +253,7 @@ def _store_conv3d_epilogue(
 
 
 @triton.jit
-def conv3d_kernel(  # noqa: PLR0915
+def conv3d_int8_kernel(  # noqa: PLR0915
     input_ptr,
     weight_ptr,
     weight_scale_ptr,
@@ -445,8 +445,8 @@ def conv3d_kernel(  # noqa: PLR0915
 
 __all__ = [
     "GROUP_NORM_STATS_BLOCK",
-    "conv3d_kernel",
-    "group_norm_finalize_stats_kernel",
-    "group_norm_partial_stats_kernel",
-    "prepare_channelwise_kernel",
+    "conv3d_int8_group_norm_finalize_stats_kernel",
+    "conv3d_int8_group_norm_partial_stats_kernel",
+    "conv3d_int8_kernel",
+    "conv3d_int8_prepare_channelwise_kernel",
 ]

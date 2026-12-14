@@ -21,9 +21,9 @@ pytestmark = [
 
 def _expected_gluon_residual_kernel_name() -> str:
     return (
-        "int8_tma_residual_gemm_kernel"
+        "int8_tma_residual_gemm_nvidia_kernel"
         if exact_sm120_available()
-        else "int8_async_copy_residual_gemm_kernel"
+        else "int8_async_copy_residual_gemm_nvidia_kernel"
     )
 
 
@@ -225,11 +225,11 @@ def test_sm120_tma_residual_falls_back_to_triton_for_unaligned_operands(dtype, c
     assert actual.data_ptr() == residual.output.view(-1, features)[start:].data_ptr()
     torch.testing.assert_close(residual.output, reference.output, atol=0, rtol=0)
     torch.testing.assert_close(residual.base, original_base, atol=0, rtol=0)
-    assert "int8_tma_residual_gemm_kernel" not in launched
-    assert "int8_async_copy_residual_gemm_kernel" not in launched
+    assert "int8_tma_residual_gemm_nvidia_kernel" not in launched
+    assert "int8_async_copy_residual_gemm_nvidia_kernel" not in launched
     if exact_sm120_available():
         assert "residual_add_kernel" not in launched
-        assert any(name.endswith("int8_residual_gemm_kernel") for name in launched)
+        assert "int8_residual_gemm_kernel" in launched
     else:
         assert "residual_add_kernel" in launched
 

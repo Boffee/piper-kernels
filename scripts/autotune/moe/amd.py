@@ -21,9 +21,9 @@ from piper_kernels.ops._moe._tuning import (
     match_int8_prefill_config,
 )
 from piper_kernels.ops._moe.kernels import (
-    int8_moe_down_fused_kernel,
-    int8_moe_gemv_kernel,
-    int8_moe_grouped_gemm_kernel,
+    moe_int8_down_fused_kernel,
+    moe_int8_gemv_kernel,
+    moe_int8_grouped_gemm_kernel,
 )
 
 from ..engine import (
@@ -215,8 +215,8 @@ def _prepare_amd_int8_gemv(
         target,
         workloads=_AMD_INT8_GEMV_WORKLOADS,
         spill_pairs=(
-            (int8_moe_gemv_kernel, (_AMD_INT8_GEMV_WORKLOADS[0], _AMD_INT8_GEMV_WORKLOADS[1])),
-            (int8_moe_down_fused_kernel, (_AMD_INT8_GEMV_WORKLOADS[0],)),
+            (moe_int8_gemv_kernel, (_AMD_INT8_GEMV_WORKLOADS[0], _AMD_INT8_GEMV_WORKLOADS[1])),
+            (moe_int8_down_fused_kernel, (_AMD_INT8_GEMV_WORKLOADS[0],)),
         ),
         make_be=make_be,
         seed_base=200,
@@ -312,8 +312,8 @@ def _amd_trellis_gemv_workloads(shape: _AmdTrellisGemvShape) -> tuple[MoEWorkloa
     width = bs * bpr
     inter = max(bs, width // 2) if (width // 2) % bs == 0 else width
     group_size = 256 if (width % 256 == 0 and inter % 256 == 0) else 64
-    # Unbatched 1w decode: gelu_tanh routes up_proj to trellis_moe_int8_dot4_gemv_kernel
-    # while swiglu routes down_proj to trellis_moe_int8_dot4_down_fused_kernel (both use unroll_k).
+    # Unbatched 1w decode: gelu_tanh routes up_proj to moe_trellis_int8_dot4_gemv_amd_kernel
+    # while swiglu routes down_proj to moe_trellis_int8_dot4_down_fused_amd_kernel (both unroll_k).
     acts: tuple[InputActivation, ...] = ("swiglu",) if batched else ("gelu_tanh", "swiglu")
     return tuple(
         MoEWorkloadSpec(
@@ -364,21 +364,21 @@ def _prepare_amd_trellis_gemv(
             gelu_fix, swiglu_fix = fixes
             return max(
                 triton_spills(
-                    amd_kernels.trellis_moe_int8_dot4_gemv_kernel,
+                    amd_kernels.moe_trellis_int8_dot4_gemv_amd_kernel,
                     [lambda: moe_dispatch.run_moe_ffn(gelu_fix.operands, backend=be)],
                     include_amd_sgpr=True,
                 ),
                 triton_spills(
-                    amd_kernels.trellis_moe_int8_dot4_down_fused_kernel,
+                    amd_kernels.moe_trellis_int8_dot4_down_fused_amd_kernel,
                     [lambda: moe_dispatch.run_moe_ffn(swiglu_fix.operands, backend=be)],
                     include_amd_sgpr=True,
                 ),
             )
         fix = fixes[0]
         kernel = (
-            amd_kernels.trellis_moe_int8_dot4_gemv_kernel
+            amd_kernels.moe_trellis_int8_dot4_gemv_amd_kernel
             if cfg.kind == "1w"
-            else amd_kernels.trellis_moe_int8_batched_kernel
+            else amd_kernels.moe_trellis_int8_batched_amd_kernel
         )
         return triton_spills(
             kernel,
@@ -576,7 +576,7 @@ def _prepare_amd_trellis_gluon(
 
     return build_trellis_gluon_harness(
         dev,
-        kernel=amd_kernels.amd_trellis_moe_gluon_w8a8_kernel,
+        kernel=amd_kernels.moe_trellis_w8a8_gemm_amd_kernel,
         make_be=make_be,
         workloads_for_shape=_amd_trellis_gluon_workloads,
         spill_avg_m=24,
@@ -754,9 +754,12 @@ def _prepare_amd_coop_decode(
         target,
         workloads=_AMD_COOP_DECODE_WORKLOADS,
         spill_pairs=(
-            (amd_kernels.trellis_moe_int8_dot4_up_swiglu_kernel, (_AMD_COOP_DECODE_WORKLOADS[2],)),
             (
-                amd_kernels.trellis_moe_int8_dot4_down_fused_coop_kernel,
+                amd_kernels.moe_trellis_int8_dot4_up_swiglu_amd_kernel,
+                (_AMD_COOP_DECODE_WORKLOADS[2],),
+            ),
+            (
+                amd_kernels.moe_trellis_int8_dot4_down_fused_coop_amd_kernel,
                 (_AMD_COOP_DECODE_WORKLOADS[2],),
             ),
         ),
@@ -814,7 +817,7 @@ def _prepare_amd_accum_seed(
         dev,
         target,
         workloads=_AMD_ACCUM_SEED_WORKLOADS,
-        spill_pairs=((int8_moe_grouped_gemm_kernel, _AMD_ACCUM_SEED_WORKLOADS),),
+        spill_pairs=((moe_int8_grouped_gemm_kernel, _AMD_ACCUM_SEED_WORKLOADS),),
         make_be=make_be,
         seed_base=700,
         include_amd_sgpr=True,

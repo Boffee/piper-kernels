@@ -27,13 +27,13 @@ from piper_kernels.weights.trellis._amd import gemm_w8a8_compiler_options
 from .._splitk_reduce import launch_w8a8_splitk_reduce
 from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvOperands
 from .kernels import (
-    trellis_fused_rotquant_gemv_kernel,
-    trellis_gluon_w8a8_kernel,
-    trellis_int8_dot4_gemv_kernel,
-    trellis_int8_dot4_lds_gemv_kernel,
-    trellis_int8_dot4_multi_gemv_kernel,
-    trellis_int8_dot4_multi_lds_gemv_kernel,
-    trellis_int8_dot4_splitk_gemv_kernel,
+    trellis_fused_rotquant_gemv_amd_kernel,
+    trellis_int8_dot4_gemv_amd_kernel,
+    trellis_int8_dot4_lds_gemv_amd_kernel,
+    trellis_int8_dot4_multi_gemv_amd_kernel,
+    trellis_int8_dot4_multi_lds_gemv_amd_kernel,
+    trellis_int8_dot4_splitk_gemv_amd_kernel,
+    trellis_w8a8_gemm_amd_kernel,
 )
 
 
@@ -287,7 +287,7 @@ def launch_gemv_fused(
     rows, in_features = input_2d.shape
     constexprs = _gemv_fused_constexprs(spec, in_features=in_features, has_bias=bias is not None)
     with device_context(input_2d.device):
-        trellis_fused_rotquant_gemv_kernel[(spec.grid_n,)](
+        trellis_fused_rotquant_gemv_amd_kernel[(spec.grid_n,)](
             input_2d,
             bitstreams.view(-1),
             block_scales,
@@ -328,7 +328,7 @@ def compile_gemv_fused(
         "rows_per_warp": "i32",
     }
     return compile_rdna4_lds_gluon_kernel(
-        trellis_fused_rotquant_gemv_kernel,
+        trellis_fused_rotquant_gemv_amd_kernel,
         target,
         sig,
         _gemv_fused_constexprs(spec, in_features=in_features, has_bias=bias_dtype is not None),
@@ -367,7 +367,7 @@ def launch_gemv(
             if is_splitk
             else None
         )
-        trellis_int8_dot4_gemv_kernel[grid](
+        trellis_int8_dot4_gemv_amd_kernel[grid](
             input_qdata.view(torch.uint32),
             input_scale.reshape(-1),
             bitstreams.view(-1),
@@ -431,7 +431,7 @@ def compile_gemv(
     if not has_bias:
         constexprs = {"bias_ptr": None, **constexprs}
     return _compile_gluon(
-        trellis_int8_dot4_gemv_kernel,
+        trellis_int8_dot4_gemv_amd_kernel,
         sig,
         constexprs,
         target=target,
@@ -457,7 +457,7 @@ def launch_gemv_multi(
         bias_mask=slots.bias_mask,
     )
     with device_context(input_qdata.device):
-        trellis_int8_dot4_multi_gemv_kernel[grid](
+        trellis_int8_dot4_multi_gemv_amd_kernel[grid](
             input_qdata.view(torch.uint32),
             input_scale.reshape(-1),
             *_multi_proj_args(slots),
@@ -483,7 +483,7 @@ def compile_gemv_multi(
     out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
     bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
     return _compile_gluon(
-        trellis_int8_dot4_multi_gemv_kernel,
+        trellis_int8_dot4_multi_gemv_amd_kernel,
         _multi_proj_signature(out_ty, bias_ty, include_bpr=True),
         _gemv_multi_constexprs(
             spec,
@@ -515,7 +515,7 @@ def launch_gemv_multiwarp_splitk(
     grid_n = dodge_rdna4_wave_cliff(n, spec.num_warps)
     constexprs = _multiwarp_splitk_constexprs(spec, has_bias=bias is not None)
     with device_context(input_qdata.device):
-        trellis_int8_dot4_splitk_gemv_kernel[(grid_n,)](
+        trellis_int8_dot4_splitk_gemv_amd_kernel[(grid_n,)](
             input_qdata.view(torch.uint32),
             input_scale.reshape(-1),
             bitstreams.view(-1),
@@ -543,7 +543,7 @@ def compile_gemv_multiwarp_splitk(
     """Compile the AMD multi-warp in-CTA Split-K prepared Trellis GEMV kernel offline."""
     out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
     return compile_rdna4_lds_gluon_kernel(
-        trellis_int8_dot4_splitk_gemv_kernel,
+        trellis_int8_dot4_splitk_gemv_amd_kernel,
         target,
         _multiwarp_single_signature(out_ty, bias_ty),
         _multiwarp_splitk_constexprs(spec, has_bias=bias_dtype is not None),
@@ -573,7 +573,7 @@ def launch_gemv_multiwarp_lds(
         spec, blocks_per_row=blocks_per_row, has_bias=bias is not None
     )
     with device_context(input_qdata.device):
-        trellis_int8_dot4_lds_gemv_kernel[(grid_n,)](
+        trellis_int8_dot4_lds_gemv_amd_kernel[(grid_n,)](
             input_qdata.view(torch.uint32),
             input_scale.reshape(-1),
             bitstreams.view(-1),
@@ -602,7 +602,7 @@ def compile_gemv_multiwarp_lds(
     """Compile the AMD multi-warp LDS-cached prepared Trellis GEMV kernel offline."""
     out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
     return compile_rdna4_lds_gluon_kernel(
-        trellis_int8_dot4_lds_gemv_kernel,
+        trellis_int8_dot4_lds_gemv_amd_kernel,
         target,
         _multiwarp_single_signature(out_ty, bias_ty),
         _multiwarp_lds_constexprs(
@@ -631,7 +631,7 @@ def launch_gemv_multi_lds(
         bias_mask=slots.bias_mask,
     )
     with device_context(input_qdata.device):
-        trellis_int8_dot4_multi_lds_gemv_kernel[(grid_n,)](
+        trellis_int8_dot4_multi_lds_gemv_amd_kernel[(grid_n,)](
             input_qdata.view(torch.uint32),
             input_scale.reshape(-1),
             *_multi_proj_args(slots),
@@ -656,7 +656,7 @@ def compile_gemv_multi_lds(
     out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
     bias_mask = ((1 << num_projs) - 1) if bias_dtype is not None else 0
     return compile_rdna4_lds_gluon_kernel(
-        trellis_int8_dot4_multi_lds_gemv_kernel,
+        trellis_int8_dot4_multi_lds_gemv_amd_kernel,
         target,
         _multi_proj_signature(out_ty, bias_ty, include_bpr=False),
         _multi_lds_constexprs(
@@ -704,7 +704,7 @@ def launch_gemm(
             kernel_bias = bias if bias is not None else output
             grid = (m_tiles * n_tiles,) if spec.group_m > 0 else (n_tiles, m_tiles)
 
-        trellis_gluon_w8a8_kernel[grid](
+        trellis_w8a8_gemm_amd_kernel[grid](
             input_qdata,
             input_scale,
             bitstreams,
@@ -762,7 +762,7 @@ def compile_gemm(
         "blk_per_split": "i32",
     }
     return _compile_gluon(
-        trellis_gluon_w8a8_kernel,
+        trellis_w8a8_gemm_amd_kernel,
         sig,
         _gemm_constexprs(spec, block_size=block_size, has_bias=bias_dtype is not None),
         target=target,

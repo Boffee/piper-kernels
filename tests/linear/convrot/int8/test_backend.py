@@ -102,7 +102,7 @@ def test_matmul_uses_one_launch_and_only_metadata(monkeypatch, backend, target, 
     gluon_launch = Mock()
     tma_launch = Mock()
     monkeypatch.setattr(linear_triton, "int8_gemm_kernel", kernel)
-    monkeypatch.setattr(linear_triton, "dynamic_m_int8_gemm_kernel", kernel)
+    monkeypatch.setattr(linear_triton, "int8_dynamic_m_gemm_kernel", kernel)
     if backend is nvidia:
         monkeypatch.setattr(nvidia_launch, "launch_gluon_async_copy_gemm", gluon_launch)
         monkeypatch.setattr(nvidia_launch, "launch_gluon_tma_gemm", tma_launch)
@@ -183,7 +183,7 @@ def test_triton_tail_scheduling_is_independent_of_bias_rounding(
 ):
     kernel = MagicMock()
     monkeypatch.setattr(linear_triton, "int8_gemm_kernel", kernel)
-    monkeypatch.setattr(linear_triton, "dynamic_m_int8_gemm_kernel", kernel)
+    monkeypatch.setattr(linear_triton, "int8_dynamic_m_gemm_kernel", kernel)
     value = torch.empty(33, 256, device="meta", dtype=torch.int8)
     weight = torch.empty(64, 256, device="meta", dtype=torch.int8)
     plan = replace(
@@ -225,7 +225,7 @@ def test_nvidia_launch_grouping_follows_the_plan(
     target = AcceleratorTarget("cuda", architecture)
     kernel = MagicMock()
     monkeypatch.setattr(linear_triton, "int8_gemm_kernel", kernel)
-    monkeypatch.setattr(linear_triton, "dynamic_m_int8_gemm_kernel", kernel)
+    monkeypatch.setattr(linear_triton, "int8_dynamic_m_gemm_kernel", kernel)
     k = 1024
     value = torch.empty(rows, k, device="meta", dtype=torch.int8)
     weight = torch.empty(n, k, device="meta", dtype=torch.int8)
@@ -272,7 +272,7 @@ def test_sm8x_wide_projections_launch_the_gluon_kernel(
     kernel = MagicMock()
     gluon_launch = Mock()
     monkeypatch.setattr(linear_triton, "int8_gemm_kernel", kernel)
-    monkeypatch.setattr(linear_triton, "dynamic_m_int8_gemm_kernel", kernel)
+    monkeypatch.setattr(linear_triton, "int8_dynamic_m_gemm_kernel", kernel)
     monkeypatch.setattr(nvidia_launch, "launch_gluon_async_copy_gemm", gluon_launch)
     k = 1024
     value = torch.empty(rows, k, device="meta", dtype=torch.int8)
@@ -309,7 +309,7 @@ def test_sm120_large_projections_launch_tma_or_fall_back_to_grouped_triton(monke
     triton_kernel = MagicMock()
     tma_launch = Mock()
     monkeypatch.setattr(linear_triton, "int8_gemm_kernel", triton_kernel)
-    monkeypatch.setattr(linear_triton, "dynamic_m_int8_gemm_kernel", triton_kernel)
+    monkeypatch.setattr(linear_triton, "int8_dynamic_m_gemm_kernel", triton_kernel)
     monkeypatch.setattr(nvidia_launch, "launch_gluon_tma_gemm", tma_launch)
     rows, n = 4096, 1000
     value = torch.empty(rows, k, device="meta", dtype=torch.int8)
@@ -346,7 +346,9 @@ def test_sm120_large_residual_launches_tma_or_falls_back_when_unaligned(monkeypa
     triton_residual = MagicMock()
     tma_residual_launch = Mock()
     monkeypatch.setattr(nvidia_launch, "int8_residual_gemm_kernel", triton_residual)
-    monkeypatch.setattr(nvidia_launch, "dynamic_m_int8_residual_gemm_kernel", triton_residual)
+    monkeypatch.setattr(
+        nvidia_launch, "int8_dynamic_m_residual_gemm_nvidia_kernel", triton_residual
+    )
     monkeypatch.setattr(nvidia_launch, "launch_gluon_tma_residual_gemm", tma_residual_launch)
     rows, n = 1024, 2560
     value = torch.empty(rows, k, device="meta", dtype=torch.int8)

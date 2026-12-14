@@ -21,8 +21,8 @@ from piper_kernels.ops._moe._tuning import (
     match_int8_prefill_config,
 )
 from piper_kernels.ops._moe.kernels import (
-    int8_moe_down_fused_kernel,
-    int8_moe_gemv_kernel,
+    moe_int8_down_fused_kernel,
+    moe_int8_gemv_kernel,
 )
 
 from ..engine import (
@@ -181,8 +181,8 @@ def _prepare_nv_int8_gemv(
         target,
         workloads=_NV_INT8_GEMV_WORKLOADS,
         spill_pairs=(
-            (int8_moe_gemv_kernel, (_NV_INT8_GEMV_WORKLOADS[0], _NV_INT8_GEMV_WORKLOADS[1])),
-            (int8_moe_down_fused_kernel, (_NV_INT8_GEMV_WORKLOADS[0],)),
+            (moe_int8_gemv_kernel, (_NV_INT8_GEMV_WORKLOADS[0], _NV_INT8_GEMV_WORKLOADS[1])),
+            (moe_int8_down_fused_kernel, (_NV_INT8_GEMV_WORKLOADS[0],)),
         ),
         make_be=make_be,
         seed_base=200,
@@ -258,8 +258,8 @@ def _nv_trellis_gemv_workloads(shape: _NvTrellisGemvShape) -> tuple[MoEWorkloadS
             (4, 4096, 2048, 2, "swiglu"),
         )
     elif not is_down:
-        # Unbatched up_proj: gelu_tanh runs trellis_moe_dp4a_w8a8_gemv_kernel (num_warps,
-        # rows_per_warp, maxnreg) while swiglu runs trellis_moe_dp4a_w8a8_up_swiglu_kernel
+        # Unbatched up_proj: gelu_tanh runs moe_trellis_dp4a_w8a8_gemv_nvidia_kernel (num_warps,
+        # rows_per_warp, maxnreg) while swiglu runs moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel
         # (fused_maxnreg).
         specs = (
             (1, 2048, 1024, 4, "gelu_tanh"),
@@ -267,9 +267,9 @@ def _nv_trellis_gemv_workloads(shape: _NvTrellisGemvShape) -> tuple[MoEWorkloadS
             (1, 4096, 2048, 4, "swiglu"),
         )
     else:
-        # Unbatched down_proj: top_k=1 disables use_fused_down so down_proj runs unfused
-        # trellis_moe_dp4a_w8a8_gemv_kernel (num_warps, rows_per_warp, maxnreg), while top_k=4
-        # runs trellis_moe_dp4a_w8a8_down_fused_kernel (fused_maxnreg).
+        # Unbatched down_proj: top_k=1 disables use_fused_down so down_proj runs the unfused
+        # kernel moe_trellis_dp4a_w8a8_gemv_nvidia_kernel (num_warps, rows_per_warp, maxnreg),
+        # while top_k=4 runs moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel (fused_maxnreg).
         specs = (
             (1, 2048, 1024, 1, "swiglu"),
             (1, 2048, 1024, 4, "swiglu"),
@@ -329,18 +329,18 @@ def _prepare_nv_trellis_gemv(
         if batched:
             fix = fixes[0]
             return triton_spills(
-                nv_kernels.trellis_moe_dp4a_w8a8_gemv_kernel,
+                nv_kernels.moe_trellis_dp4a_w8a8_gemv_nvidia_kernel,
                 [lambda: moe_dispatch.run_moe_ffn(fix.operands, backend=be)],
             )
         unfused_fix, fused_fix = fixes
         fused_kernel = (
-            nv_kernels.trellis_moe_dp4a_w8a8_down_fused_kernel
+            nv_kernels.moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel
             if is_down
-            else nv_kernels.trellis_moe_dp4a_w8a8_up_swiglu_kernel
+            else nv_kernels.moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel
         )
         return max(
             triton_spills(
-                nv_kernels.trellis_moe_dp4a_w8a8_gemv_kernel,
+                nv_kernels.moe_trellis_dp4a_w8a8_gemv_nvidia_kernel,
                 [lambda: moe_dispatch.run_moe_ffn(unfused_fix.operands, backend=be)],
             ),
             triton_spills(
@@ -513,7 +513,7 @@ def _prepare_nv_trellis_gluon(
 
     return build_trellis_gluon_harness(
         dev,
-        kernel=nv_kernels.trellis_moe_gluon_w8a8_kernel,
+        kernel=nv_kernels.moe_trellis_w8a8_gemm_nvidia_kernel,
         make_be=make_be,
         workloads_for_shape=_nv_trellis_gluon_workloads,
         spill_avg_m=32,
@@ -664,8 +664,8 @@ def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHa
         target,
         workloads=_NV_PDL_WORKLOADS,
         spill_pairs=(
-            (nv_kernels.trellis_moe_dp4a_w8a8_up_swiglu_kernel, (_NV_PDL_WORKLOADS[0],)),
-            (nv_kernels.trellis_moe_dp4a_w8a8_down_fused_kernel, (_NV_PDL_WORKLOADS[0],)),
+            (nv_kernels.moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel, (_NV_PDL_WORKLOADS[0],)),
+            (nv_kernels.moe_trellis_dp4a_w8a8_down_fused_nvidia_kernel, (_NV_PDL_WORKLOADS[0],)),
         ),
         make_be=make_be,
         seed_base=600,

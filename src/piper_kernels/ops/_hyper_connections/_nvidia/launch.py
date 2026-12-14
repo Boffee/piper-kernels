@@ -15,7 +15,7 @@ from piper_kernels._triton.runtime import device_context
 
 from ..contracts import HcPrepareInt8M1Operands
 from ..kernels import hc_reduce_rot_quant_kernel
-from .kernels import hc_down_int8_m1_kernel, hc_up_mix_int8_m1_kernel
+from .kernels import hc_down_int8_m1_nvidia_kernel, hc_up_mix_int8_m1_nvidia_kernel
 
 INT8_M1_ALIGN_BYTES = 4
 
@@ -63,7 +63,7 @@ def launch_int8_m1(
     pdl_opts: dict[str, object] = {"launch_pdl": True} if spec.use_pdl else {}
 
     with device_context(device):
-        hc_down_int8_m1_kernel[
+        hc_down_int8_m1_nvidia_kernel[
             (triton.cdiv(operands.n_down, spec.down_block_n), spec.active_split_k)
         ](
             operands.x_flat,
@@ -120,7 +120,7 @@ def launch_int8_m1(
             num_stages=2,
             **pdl_opts,
         )
-        hc_up_mix_int8_m1_kernel[(triton.cdiv(operands.hidden_dim, spec.up_block_h),)](
+        hc_up_mix_int8_m1_nvidia_kernel[(triton.cdiv(operands.hidden_dim, spec.up_block_h),)](
             hq.view(torch.uint32),
             hs,
             up_q_u32,

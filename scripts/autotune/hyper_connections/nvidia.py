@@ -12,8 +12,8 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._hyper_connections._nvidia import backend as nv_backend
 from piper_kernels.ops._hyper_connections._nvidia import tuning as nv_tuning
 from piper_kernels.ops._hyper_connections._nvidia.kernels import (
-    hc_down_int8_m1_kernel,
-    hc_up_mix_int8_m1_kernel,
+    hc_down_int8_m1_nvidia_kernel,
+    hc_up_mix_int8_m1_nvidia_kernel,
 )
 from piper_kernels.ops._hyper_connections._tuning import (
     MhcProjConfig,
@@ -209,8 +209,8 @@ def _prepare_nv_int8_m1(
             lambda _f=fix, _be=be: run_hc_prepare_int8_fixture(_f, _be)
         ]
         return max(
-            triton_spills(hc_down_int8_m1_kernel, probes),
-            triton_spills(hc_up_mix_int8_m1_kernel, probes),
+            triton_spills(hc_down_int8_m1_nvidia_kernel, probes),
+            triton_spills(hc_up_mix_int8_m1_nvidia_kernel, probes),
         )
 
     def runners(flat_dim: int) -> list[Callable[[nv_tuning.NvidiaInt8M1Config], torch.Tensor]]:
@@ -281,8 +281,8 @@ def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHa
         target,
         workloads=_NV_PDL_WORKLOADS,
         spill_pairs=(
-            (hc_down_int8_m1_kernel, m1_probe),
-            (hc_up_mix_int8_m1_kernel, m1_probe),
+            (hc_down_int8_m1_nvidia_kernel, m1_probe),
+            (hc_up_mix_int8_m1_nvidia_kernel, m1_probe),
             (hc_prep_int8_streams_kernel, tc_probe),
             (hc_down_int8_tc_kernel, tc_probe),
             (hc_reduce_rot_quant_kernel, _NV_PDL_WORKLOADS),

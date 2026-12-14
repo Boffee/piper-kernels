@@ -2762,7 +2762,7 @@ def test_gpu_rdna4_int8_gemv_edge_cases_match_reference(
         actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, weight, b))
         if rdna4_available() or sm80_plus_available(x.device):
             if rdna4_available():
-                assert "trellis_int8_dot4_gemv_kernel" in launched
+                assert "trellis_int8_dot4_gemv_amd_kernel" in launched
             assert w_int8 is not None
             expected_i8 = F.linear(x, w_int8, active_bias)
             if sm80_plus_available(x.device) or dtype != torch.float32:
@@ -3479,7 +3479,7 @@ def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
     )
     for active_bias in biases:
         actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, w_trellis, b))
-        assert ("trellis_gluon_w8a8_kernel" in launched) is expect_gluon
+        assert ("trellis_w8a8_gemm_nvidia_kernel" in launched) is expect_gluon
         _assert_nvidia_splitk_launch(
             launched,
             x.device,
@@ -3517,7 +3517,7 @@ def test_gpu_sm120_gluon_w8a8_launches_and_matches_int8(
         sliced_out, sliced_launched = _record_triton_launches(
             lambda: F.linear(x, sliced, bias_slice[13:91])
         )
-        assert "trellis_gluon_w8a8_kernel" in sliced_launched
+        assert "trellis_w8a8_gemm_nvidia_kernel" in sliced_launched
         assert torch.equal(sliced_out, F.linear(x, w_int8, bias_slice)[:, 13:91])
 
 
@@ -3564,7 +3564,7 @@ def test_gpu_sm120_gluon_w8a8_ineligible_fallbacks(
     )
     x_fb = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.05
     out_fb, launched_fb = _record_triton_launches(lambda: F.linear(x_fb, w_fb))
-    assert "trellis_gluon_w8a8_kernel" not in launched_fb
+    assert "trellis_w8a8_gemm_nvidia_kernel" not in launched_fb
     w_fb_i8 = _decode_trellis_to_int8(
         w_fb.bitstreams,
         w_fb.block_scales,
@@ -3811,7 +3811,7 @@ def test_gpu_sm120_w8a8_gemv_launches_and_matches_int8(
         biases.append(torch.randn(out_features, dtype=torch.float32, device="cuda") * 0.05)
     for active_bias in biases:
         actual, launched = _record_triton_launches(lambda b=active_bias: F.linear(x, weight, b))
-        assert "trellis_dp4a_w8a8_gemv_kernel" in launched
+        assert "trellis_dp4a_w8a8_gemv_nvidia_kernel" in launched
         _assert_nvidia_splitk_launch(
             launched,
             x.device,
@@ -3848,7 +3848,7 @@ def test_gpu_sm120_w8a8_gemv_launches_and_matches_int8(
         sliced_out, sliced_launched = _record_triton_launches(
             lambda: F.linear(x, sliced, bias_slice[13:59])
         )
-        assert "trellis_dp4a_w8a8_gemv_kernel" in sliced_launched
+        assert "trellis_dp4a_w8a8_gemv_nvidia_kernel" in sliced_launched
         assert torch.equal(sliced_out, F.linear(x, w_int8, bias_slice)[:, 13:59])
 
 
@@ -3883,7 +3883,7 @@ def test_gpu_sm120_w8a8_gemv_ineligible_fallbacks() -> None:
         x = torch.randn(rows, in_features, dtype=dtype, device="cuda") * 0.05
         bias = torch.randn(64, dtype=dtype, device="cuda") * 0.05
         actual, launched = _record_triton_launches(lambda w_=w, x_=x, b_=bias: F.linear(x_, w_, b_))
-        assert "trellis_dp4a_w8a8_gemv_kernel" not in launched, label
+        assert "trellis_dp4a_w8a8_gemv_nvidia_kernel" not in launched, label
         assert torch.equal(actual, F.linear(x, w_int8, bias))
 
     # rows=9 exceeds M <= 8 -> launches Gluon SMEM mma_v2.
@@ -3901,8 +3901,8 @@ def test_gpu_sm120_w8a8_gemv_ineligible_fallbacks() -> None:
     )
     x_m9 = torch.randn(9, 512, dtype=torch.bfloat16, device="cuda") * 0.05
     actual_w8a8, launched_w8a8 = _record_triton_launches(lambda: F.linear(x_m9, w_m9))
-    assert "trellis_dp4a_w8a8_gemv_kernel" not in launched_w8a8
-    assert "trellis_gluon_w8a8_kernel" in launched_w8a8
+    assert "trellis_dp4a_w8a8_gemv_nvidia_kernel" not in launched_w8a8
+    assert "trellis_w8a8_gemm_nvidia_kernel" in launched_w8a8
     assert torch.equal(actual_w8a8, F.linear(x_m9, w_m9_i8))
 
 
@@ -3977,7 +3977,7 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
             _, launched = _record_triton_launches(
                 lambda x_=static_x, w_=w_g, b_=bias_g: F.linear(x_, w_, b_)
             )
-            assert "trellis_dp4a_w8a8_gemv_kernel" in launched
+            assert "trellis_dp4a_w8a8_gemv_nvidia_kernel" in launched
             _assert_nvidia_splitk_launch(
                 launched,
                 static_x.device,
@@ -4018,7 +4018,7 @@ def test_gpu_sm120_w8a8_gemv_compile_and_cuda_graph() -> None:
         outs, multi_launched = _record_triton_launches(
             lambda x_=x_multi, s_=specs: linear_projections(x_, s_)
         )
-        assert "trellis_dp4a_w8a8_multi_gemv_kernel" in multi_launched
+        assert "trellis_dp4a_w8a8_multi_gemv_nvidia_kernel" in multi_launched
         for out_actual, w_i, b_i in zip(outs, ws, bs_list, strict=True):
             assert torch.equal(out_actual, linear(prep, w_i, bias=b_i))
 
@@ -4148,7 +4148,7 @@ def test_gpu_rdna4_gluon_w8a8_splitk_matches_int8(
         expected = F.linear(x, w_int8, active_bias)
         assert torch.equal(actual, expected)
         if rdna4_available():
-            assert "trellis_gluon_w8a8_kernel" in launched
+            assert "trellis_w8a8_gemm_amd_kernel" in launched
             assert "int8_splitk_reduce_kernel" in launched
 
 
@@ -4446,14 +4446,14 @@ def test_rdna4_wide_k_trellis_linear_uses_split_k_preparation(rows: int) -> None
 @pytest.mark.parametrize(
     ("out_features", "in_features", "rows", "expected_kernel", "expected_grid_n"),
     [
-        (1024, 512, 1, "trellis_int8_dot4_gemv_kernel", 1024),
-        (2048, 512, 1, "trellis_int8_dot4_gemv_kernel", 2304),
-        (2048, 512, 4, "trellis_int8_dot4_gemv_kernel", 2304),
-        (2048, 512, 8, "trellis_gluon_w8a8_kernel", None),
-        (4096, 2048, 1, "trellis_int8_dot4_lds_gemv_kernel", 260),
-        (4096, 2048, 8, "trellis_int8_dot4_gemv_kernel", 4352),
-        (6144, 2048, 1, "trellis_int8_dot4_lds_gemv_kernel", 384),
-        (6144, 2048, 8, "trellis_int8_dot4_gemv_kernel", 6144),
+        (1024, 512, 1, "trellis_int8_dot4_gemv_amd_kernel", 1024),
+        (2048, 512, 1, "trellis_int8_dot4_gemv_amd_kernel", 2304),
+        (2048, 512, 4, "trellis_int8_dot4_gemv_amd_kernel", 2304),
+        (2048, 512, 8, "trellis_w8a8_gemm_amd_kernel", None),
+        (4096, 2048, 1, "trellis_int8_dot4_lds_gemv_amd_kernel", 260),
+        (4096, 2048, 8, "trellis_int8_dot4_gemv_amd_kernel", 4352),
+        (6144, 2048, 1, "trellis_int8_dot4_lds_gemv_amd_kernel", 384),
+        (6144, 2048, 8, "trellis_int8_dot4_gemv_amd_kernel", 6144),
     ],
     ids=[
         "unpadded-1024x512-m1-fast-bpr2",
@@ -4510,7 +4510,8 @@ def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
     # K=2048 M=1 now takes the single-launch fused kernel on F.linear; exercise the
     # prepared GEMV grid contract explicitly via linear(prepared, ...) there.
     use_prepared = (
-        expected_kernel in ("trellis_int8_dot4_gemv_kernel", "trellis_int8_dot4_lds_gemv_kernel")
+        expected_kernel
+        in ("trellis_int8_dot4_gemv_amd_kernel", "trellis_int8_dot4_lds_gemv_amd_kernel")
         and in_features
         in (
             1024,
@@ -4664,7 +4665,7 @@ def test_gpu_rdna4_fused_rotquant_gemv_bit_exact_parity(
 
     for bias in biases:
         actual, launched = _record_triton_launches(lambda b=bias: F.linear(x, weight, b))
-        assert launched == ["trellis_fused_rotquant_gemv_kernel"], launched
+        assert launched == ["trellis_fused_rotquant_gemv_amd_kernel"], launched
         expected_prep = linear(prepare_input(x, weight), weight, bias)
         assert torch.equal(actual, expected_prep)
         expected_i8 = F.linear(x, decoded_int8, bias)
@@ -4720,7 +4721,7 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
     sliced_out, sliced_launched = _record_triton_launches(
         lambda: F.linear(x4, sliced, bias[17:1043])
     )
-    assert sliced_launched == ["trellis_fused_rotquant_gemv_kernel"]
+    assert sliced_launched == ["trellis_fused_rotquant_gemv_amd_kernel"]
     assert torch.equal(sliced_out, F.linear(x4, decoded_int8, bias)[:, 17:1043])
 
     # 2. Unaligned contiguous input view runs bit-exact directly on the fused kernel.
@@ -4731,7 +4732,7 @@ def test_gpu_rdna4_fused_rotquant_gemv_edge_cases_compile_and_hip_graph() -> Non
     unaligned_out, unaligned_launched = _record_triton_launches(
         lambda: F.linear(unaligned_x, weight, bias)
     )
-    assert unaligned_launched == ["trellis_fused_rotquant_gemv_kernel"]
+    assert unaligned_launched == ["trellis_fused_rotquant_gemv_amd_kernel"]
     assert torch.equal(unaligned_out, F.linear(unaligned_x, decoded_int8, bias))
 
     # 3. torch.compile(fullgraph=True, dynamic=True) across M=1..4 (fused) and M=8 (prepared GEMV).
@@ -4867,11 +4868,11 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
 
     # Multi-warp N/SM rule tiers scale with WGP count across RDNA4 SKUs.
     for arch, num_wgps, out_f, in_f, expected_name in (
-        ("gfx1200", 16, 512, 4096, "trellis_int8_dot4_lds_gemv_kernel"),
-        ("gfx1200", 16, 256, 4096, "trellis_int8_dot4_splitk_gemv_kernel"),
-        ("gfx1200", 14, 256, 4096, "trellis_int8_dot4_lds_gemv_kernel"),
-        ("gfx1201", 32, 512, 4096, "trellis_int8_dot4_splitk_gemv_kernel"),
-        ("gfx1201", 32, 2048, 2048, "trellis_int8_dot4_lds_gemv_kernel"),
+        ("gfx1200", 16, 512, 4096, "trellis_int8_dot4_lds_gemv_amd_kernel"),
+        ("gfx1200", 16, 256, 4096, "trellis_int8_dot4_splitk_gemv_amd_kernel"),
+        ("gfx1200", 14, 256, 4096, "trellis_int8_dot4_lds_gemv_amd_kernel"),
+        ("gfx1201", 32, 512, 4096, "trellis_int8_dot4_splitk_gemv_amd_kernel"),
+        ("gfx1201", 32, 2048, 2048, "trellis_int8_dot4_lds_gemv_amd_kernel"),
     ):
         ks = _capture_compile_asts(
             GPUTarget("hip", arch, 32),
@@ -4885,8 +4886,8 @@ def test_rdna4_multiwarp_prepared_gemv_policy_exclusions() -> None:
         assert ks["gemv_multiwarp"].fn.__name__ == expected_name
     # Verify gfx1201 declarative N/SM boundary shifts with WGP count on M=1 K=2048 (n_per_sm=16).
     for num_wgps, expected_name in (
-        (32, "trellis_int8_dot4_splitk_gemv_kernel"),
-        (28, "trellis_int8_dot4_lds_gemv_kernel"),
+        (32, "trellis_int8_dot4_splitk_gemv_amd_kernel"),
+        (28, "trellis_int8_dot4_lds_gemv_amd_kernel"),
     ):
         ks = _capture_compile_asts(
             GPUTarget("hip", "gfx1201", 32),
@@ -4990,11 +4991,11 @@ def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
         num_sms=num_wgps,
     )
     if isinstance(matched, amd_tuning.AmdGemvSplitkConfig):
-        resolved_kernel = "trellis_int8_dot4_splitk_gemv_kernel"
+        resolved_kernel = "trellis_int8_dot4_splitk_gemv_amd_kernel"
     elif isinstance(matched, amd_tuning.AmdGemvLdsConfig):
-        resolved_kernel = "trellis_int8_dot4_lds_gemv_kernel"
+        resolved_kernel = "trellis_int8_dot4_lds_gemv_amd_kernel"
     else:
-        resolved_kernel = "trellis_int8_dot4_gemv_kernel"
+        resolved_kernel = "trellis_int8_dot4_gemv_amd_kernel"
     for bias in biases:
         actual, launched = _record_triton_launches(lambda b=bias: linear(prepared, weight, b))
         assert launched == [resolved_kernel], launched
@@ -5010,8 +5011,8 @@ def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
 def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
     # 1. Non-zero row_offsets[0] slice invariance on both Split-K and LDS kernels.
     for out_features, in_features, expected_kernel, sl_start, sl_end in (
-        (128, 8192, "trellis_int8_dot4_splitk_gemv_kernel", 13, 109),
-        (2048, 4096, "trellis_int8_dot4_lds_gemv_kernel", 19, 1061),
+        (128, 8192, "trellis_int8_dot4_splitk_gemv_amd_kernel", 13, 109),
+        (2048, 4096, "trellis_int8_dot4_lds_gemv_amd_kernel", 19, 1061),
     ):
         weight = _make_weight(
             out_features,
@@ -5092,7 +5093,7 @@ def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
     x_mis = torch.randn(1, 4096, dtype=torch.bfloat16, device="cuda") * 0.1
     prep_mis = prepare_input(x_mis, w_mis)
     mis_out, mis_launched = _record_triton_launches(lambda: linear(prep_mis, w_mis))
-    assert mis_launched == ["trellis_int8_dot4_gemv_kernel"], mis_launched
+    assert mis_launched == ["trellis_int8_dot4_gemv_amd_kernel"], mis_launched
     assert torch.equal(mis_out, linear(prep_mis, w_mis_base))
 
 
@@ -5127,7 +5128,7 @@ def test_gpu_rdna4_multiwarp_multi_proj_compile_and_hip_graph() -> None:
         x = torch.randn(rows, in_features, dtype=torch.bfloat16, device="cuda") * 0.1
         projs = list(zip(ws, bs, strict=True))
         outs, launched = _record_triton_launches(lambda x=x, ps=projs: linear_projections(x, ps))
-        assert "trellis_int8_dot4_multi_lds_gemv_kernel" in launched, launched
+        assert "trellis_int8_dot4_multi_lds_gemv_amd_kernel" in launched, launched
         for out, w, b_i in zip(outs, ws, bs, strict=True):
             ref_i8 = F.linear(
                 x,

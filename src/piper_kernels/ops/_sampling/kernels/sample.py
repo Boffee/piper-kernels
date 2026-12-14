@@ -10,7 +10,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from .common import (
+from ._primitives import (
     _load_ctrl_f32,
     _load_ctrl_i64,
     _philox_uniform_lanes,
@@ -21,7 +21,7 @@ from .common import (
 
 
 @triton.jit
-def sample_stage5_fallback_kernel(
+def sampling_stage5_fallback_kernel(
     logits_ptr,
     draft_tokens_ptr,
     logit_offsets_ptr,
