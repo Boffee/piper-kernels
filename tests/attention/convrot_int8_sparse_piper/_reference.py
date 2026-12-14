@@ -38,7 +38,7 @@ def _encode_fp64(values, rows):
     grouped = values.reshape(-1, rows, values.shape[-1])
     scale = grouped.abs().amax((-1, -2)) / 127 + 1e-7
     normalized = grouped / scale[:, None, None]
-    codes = torch.trunc(normalized + 0.5 * normalized.sign()).clamp(-127, 127).to(torch.int8)
+    codes = normalized.round().clamp(-127, 127).to(torch.int8)
     return codes.reshape_as(values), scale
 
 
@@ -353,11 +353,7 @@ def composed_value_projection(
         value_mean.float().abs().amax(dim=-1) * (2.0**-80),
     )
     normalized = centered / value_scale[..., None, None]
-    quantized = (
-        torch.trunc(normalized + 0.5 * torch.where(normalized >= 0, 1.0, -1.0))
-        .clamp(-127, 127)
-        .to(torch.int8)
-    )
+    quantized = normalized.round().clamp(-127, 127).to(torch.int8)
     return ProjectedValue(
         quantized.flatten(2, 3).permute(0, 1, 3, 2).contiguous(),
         (value_scale * 255.0).unsqueeze(-1),

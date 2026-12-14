@@ -146,7 +146,7 @@ def hc_prep_int8_streams_kernel(
         tl.store(xs_ptr + pid, q_scale * inv_sqrt_g)
     tl.store(
         xq_ptr + pid * h_dim_i64 + offs_h,
-        round_to_int8(rot / q_scale, accelerator_backend),
+        round_to_int8(rot / q_scale),
         mask=h_mask,
     )
 
@@ -413,7 +413,7 @@ def hc_reduce_rot_quant_kernel(
         amax = tl.max(tl.abs(rot), axis=0)
         reciprocal_scale: tl.constexpr = accelerator_backend == "hip"
         scale = tl.maximum(int8_scale_from_max(amax, reciprocal_scale=reciprocal_scale), 1e-30)
-    hq = round_to_int8(rot / scale, accelerator_backend)
+    hq = round_to_int8(rot / scale)
     tl.store(hs_ptr + row, scale)
     tl.store(hq_ptr + row * rank_i64 + r_i64, hq, mask=r_mask)
 

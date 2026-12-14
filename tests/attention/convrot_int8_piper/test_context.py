@@ -113,9 +113,7 @@ def test_value_uses_per_token_scales_and_correct_centering(head_dim, sequence, c
         reference[:, :, start:end] -= expected_mean[:, :, None]
     scales = reference.abs().amax(-1) / 127 + 1e-7
     normalized = reference / scales[..., None]
-    expected_codes = (
-        torch.trunc(normalized + 0.5 * normalized.sign()).clamp(-127, 127).to(torch.int8)
-    )
+    expected_codes = normalized.round().clamp(-127, 127).to(torch.int8)
     if torch.version.hip is not None:
         # Unpack the RDNA4 tile permutation for the independent reference.
         packed = codes.view(2, 3, -1, head_dim, 64)

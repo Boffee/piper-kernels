@@ -16,6 +16,9 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd import cdna3
 
+from piper_kernels._triton.primitives import round_to_int8
+from piper_kernels.attention._kernels.piper.triton import piper_int8_scale
+
 from ...._amd import _fragments as fragments
 
 # One-barrier cross-M-warp column reduction layouts (distributes 128 columns across warps/lanes).
@@ -235,11 +238,11 @@ def _store_key_half(
     # Quantize & store the 2-term rotated center in 1-VGPR/thread layout before centered keys.
     if head_dim == 64:
         center_heads = gl.reshape(center, [2, 64])
-        center_scale_0 = fragments.compute_int8_scale(gl.max(gl.abs(center_heads), axis=1))
-        center_codes_0 = fragments.round_to_int8(center_heads / center_scale_0[:, None])
+        center_scale_0 = piper_int8_scale(gl.max(gl.abs(center_heads), axis=1))
+        center_codes_0 = round_to_int8(center_heads / center_scale_0[:, None], symmetric=True)
         residual = center_heads - center_codes_0.to(gl.float32) * center_scale_0[:, None]
-        center_scale_1 = fragments.compute_int8_scale(gl.max(gl.abs(residual), axis=1))
-        center_codes_1 = fragments.round_to_int8(residual / center_scale_1[:, None])
+        center_scale_1 = piper_int8_scale(gl.max(gl.abs(residual), axis=1))
+        center_codes_1 = round_to_int8(residual / center_scale_1[:, None], symmetric=True)
         center_layout: gl.constexpr = center_codes_0.type.layout
         head_indices = gl.arange(0, 2, gl.SliceLayout(1, center_layout))
         feature_indices = gl.arange(0, 64, gl.SliceLayout(0, center_layout))
@@ -255,11 +258,11 @@ def _store_key_half(
         gl.store(key_center_scale_ptr + center_scale_offsets, center_scale_0)
         gl.store(key_center_scale_ptr + center_scale_offsets + 1, center_scale_1)
     else:
-        center_scale_0 = fragments.compute_int8_scale(gl.max(gl.abs(center), axis=0))
-        center_codes_0 = fragments.round_to_int8(center / center_scale_0)
+        center_scale_0 = piper_int8_scale(gl.max(gl.abs(center), axis=0))
+        center_codes_0 = round_to_int8(center / center_scale_0, symmetric=True)
         residual = center - center_codes_0.to(gl.float32) * center_scale_0
-        center_scale_1 = fragments.compute_int8_scale(gl.max(gl.abs(residual), axis=0))
-        center_codes_1 = fragments.round_to_int8(residual / center_scale_1)
+        center_scale_1 = piper_int8_scale(gl.max(gl.abs(residual), axis=0))
+        center_codes_1 = round_to_int8(residual / center_scale_1, symmetric=True)
         feature_indices = gl.arange(0, 128, center_codes_0.type.layout)
         center_offsets = tile_index * (2 * 128) + feature_indices
         cdna3.buffer_store(center_codes_0, key_center_base_ptr, center_offsets)
@@ -275,11 +278,10 @@ def _store_key_half(
         centered = gl.where(row_valid_rot[:, None], centered, 0.0)
     if head_dim == 64:
         centered_heads = gl.reshape(centered, [64, 2, 64])
-        key_scale = fragments.compute_int8_scale(
-            gl.max(gl.max(gl.abs(centered_heads), axis=2), axis=0)
-        )
+        key_scale = piper_int8_scale(gl.max(gl.max(gl.abs(centered_heads), axis=2), axis=0))
         key_codes = gl.reshape(
-            fragments.round_to_int8(centered_heads / key_scale[None, :, None]), [64, 128]
+            round_to_int8(centered_heads / key_scale[None, :, None], symmetric=True),
+            [64, 128],
         )
         fragments.store_head_major(key_base_ptr, key_codes, tile_index, storage_rows, head_dim)
         scale_heads = gl.arange(0, 2, key_scale.type.layout)
@@ -290,8 +292,8 @@ def _store_key_half(
             key_scale,
         )
     else:
-        key_scale = fragments.compute_int8_scale(gl.max(gl.max(gl.abs(centered), axis=1), axis=0))
-        key_codes = fragments.round_to_int8(centered / key_scale)
+        key_scale = piper_int8_scale(gl.max(gl.max(gl.abs(centered), axis=1), axis=0))
+        key_codes = round_to_int8(centered / key_scale, symmetric=True)
         fragments.store_head_major(key_base_ptr, key_codes, tile_index, storage_rows, head_dim)
         gl.store(key_scale_ptr + batch_head_64 * storage_tiles_64 + tile_index, key_scale)
 
@@ -343,9 +345,7 @@ def _store_value_half(
     storage_tiles_64 = storage_tiles.to(gl.int64)
     if head_dim == 64:
         centered_heads = gl.reshape(centered, [64, 2, 64])
-        residual_scale = fragments.compute_int8_scale(
-            gl.max(gl.max(gl.abs(centered_heads), axis=2), axis=0)
-        )
+        residual_scale = piper_int8_scale(gl.max(gl.max(gl.abs(centered_heads), axis=2), axis=0))
         mean_magnitude = gl.convert_layout(
             gl.max(gl.abs(gl.reshape(mean_f32, [2, 64])), axis=1), residual_scale.type.layout
         )
@@ -353,7 +353,8 @@ def _store_value_half(
             residual_scale, mean_magnitude * fragments.GL_VALUE_MEAN_SCALE_FLOOR
         )
         value_codes = gl.reshape(
-            fragments.round_to_int8(centered_heads / value_scale[None, :, None]), [64, 128]
+            round_to_int8(centered_heads / value_scale[None, :, None], symmetric=True),
+            [64, 128],
         )
         scale_heads = gl.arange(0, 2, value_scale.type.layout)
         gl.store(
@@ -363,14 +364,12 @@ def _store_value_half(
             value_scale * fragments.GL_P_UINT8_RANGE,
         )
     else:
-        residual_scale = fragments.compute_int8_scale(
-            gl.max(gl.max(gl.abs(centered), axis=1), axis=0)
-        )
+        residual_scale = piper_int8_scale(gl.max(gl.max(gl.abs(centered), axis=1), axis=0))
         mean_magnitude = gl.max(gl.abs(mean_f32), axis=0)
         value_scale = gl.maximum(
             residual_scale, mean_magnitude * fragments.GL_VALUE_MEAN_SCALE_FLOOR
         )
-        value_codes = fragments.round_to_int8(centered / value_scale)
+        value_codes = round_to_int8(centered / value_scale, symmetric=True)
         gl.store(
             value_scale_ptr + batch_head_64 * storage_tiles_64 + tile_index,
             value_scale * fragments.GL_P_UINT8_RANGE,

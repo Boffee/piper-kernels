@@ -61,9 +61,7 @@ def test_preparation_matches_reference(channels, group_size, dtype):
             group_norm=False,
         ),
     ).preparation
-    actual = dispatch.prepare_input(
-        activation, group_size, scale, plan=plan, accelerator_backend="hip"
-    )
+    actual = dispatch.prepare_input(activation, group_size, scale, plan=plan)
     expected = reference._prepare_input(activation, group_size, scale)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     assert actual.min() == -128
@@ -73,7 +71,6 @@ def test_preparation_matches_reference(channels, group_size, dtype):
         group_size,
         scale,
         plan=plan,
-        accelerator_backend="hip",
     )
     assert torch.count_nonzero(actual) == 0
 

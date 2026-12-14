@@ -9,6 +9,9 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.primitives import round_to_int8
+from piper_kernels.attention._kernels.piper.triton import piper_int8_scale
+
 from ...._amd import _fragments as fragments
 
 _DO_NOT_SPECIALIZE_VALUE = (*fragments.DO_NOT_SPECIALIZE, "chunk_count")
@@ -136,7 +139,7 @@ def _store_value_half(
 
     if head_dim == 64:
         centered_heads = gl.reshape(centered, [64, 2, 64])
-        residual_scale = fragments.compute_int8_scale(gl.max(gl.abs(centered_heads), axis=2))
+        residual_scale = piper_int8_scale(gl.max(gl.abs(centered_heads), axis=2))
         mean_floor = (
             gl.max(gl.abs(gl.reshape(chunk_mean, [2, 64])), axis=1)
             * fragments.GL_VALUE_MEAN_SCALE_FLOOR
@@ -146,7 +149,8 @@ def _store_value_half(
         )
         value_scale = gl.maximum(residual_scale, mean_floor_bcast[None, :])
         value_codes = gl.reshape(
-            fragments.round_to_int8(centered_heads / value_scale[:, :, None]), [64, 128]
+            round_to_int8(centered_heads / value_scale[:, :, None], symmetric=True),
+            [64, 128],
         )
         meta_layout: gl.constexpr = value_scale.type.layout
         meta_rows = gl.arange(0, 64, gl.SliceLayout(1, meta_layout))
@@ -155,10 +159,10 @@ def _store_value_half(
             tile_index * fragments.GL_TILE_ROWS + meta_rows[:, None]
         )
     else:
-        residual_scale = fragments.compute_int8_scale(gl.max(gl.abs(centered), axis=1))
+        residual_scale = piper_int8_scale(gl.max(gl.abs(centered), axis=1))
         mean_floor = gl.max(gl.abs(chunk_mean), axis=0) * fragments.GL_VALUE_MEAN_SCALE_FLOOR
         value_scale = gl.maximum(residual_scale, mean_floor)
-        value_codes = fragments.round_to_int8(centered / value_scale[:, None])
+        value_codes = round_to_int8(centered / value_scale[:, None], symmetric=True)
         meta_rows = gl.arange(0, 64, value_scale.type.layout)
         meta_offsets = batch_head_64 * storage_rows_64 + (
             tile_index * fragments.GL_TILE_ROWS + meta_rows

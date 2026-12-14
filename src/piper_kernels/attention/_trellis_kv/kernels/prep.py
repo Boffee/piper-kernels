@@ -9,7 +9,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.primitives import gdc_launch_dependents
+from piper_kernels._triton.primitives import gdc_launch_dependents, round_to_int8
 
 from ._primitives import LOG2E, _signed_hadamard_signs, _wht_inreg_rows
 
@@ -116,8 +116,7 @@ def trellis_kv_prep_query_int8_kernel(
 
                 amax = tl.max(tl.abs(q_rot), axis=0)
                 q_s = tl.maximum(amax * (1.0 / 127.0), 1e-12)
-                q_q = tl.floor(q_rot * (1.0 / q_s) + 0.5)
-                q_q = tl.minimum(tl.maximum(q_q, -127.0), 127.0).to(tl.int8)
+                q_q = round_to_int8(q_rot * (1.0 / q_s), symmetric=True)
                 tl.store(q_int8_ptr + row_global * D + d, q_q)
                 tl.store(q_scale_ptr + row_global, q_s * sm_scale * LOG2E)
 

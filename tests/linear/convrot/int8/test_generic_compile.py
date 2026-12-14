@@ -144,7 +144,6 @@ def test_generic_primitives_compile(target, dtype, operation):
         constants = {
             "block_size": 16384 if operation == "update_wide" else 1024,
             "reciprocal_scale": target.backend == "hip",
-            "accelerator_backend": target.backend,
         }
         if operation in ("quantize", "quantize_static"):
             kernel = kernels_weights.convrot_int8_quantize_rows_kernel

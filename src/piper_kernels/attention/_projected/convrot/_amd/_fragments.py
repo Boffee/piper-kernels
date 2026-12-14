@@ -21,24 +21,22 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd import cdna3, rdna4
 
+from piper_kernels._triton.primitives import round_to_int8
 from piper_kernels.attention._kernels.piper._amd.fragments import AMDWMMALayout
 from piper_kernels.attention._kernels.piper._amd.quantization import (
     GL_D64_NORM,
     GL_D128_NORM,
-    GL_INT8_RANGE,  # noqa: F401 - re-exported for downstream fusion kernels
     GL_LOG2_E,
     GL_P_UINT8_RANGE,  # noqa: F401 - re-exported for downstream fusion kernels
     GL_QUERY_SCALE_ROWS,
-    GL_SCALE_EPSILON,  # noqa: F401 - re-exported for downstream fusion kernels
     GL_TILE_ROWS,
     GL_TILE_ROWS_F32,  # noqa: F401 - re-exported for downstream fusion kernels
     GL_VALUE_MEAN_SCALE_FLOOR,  # noqa: F401 - re-exported for downstream fusion kernels
     VALUE_STORE_LAYOUT,
     compute_hadamard_signs,
-    compute_int8_scale,
     mask_query_group_scales,
-    round_to_int8,
 )
+from piper_kernels.attention._kernels.piper.triton import piper_int8_scale
 
 TILE_ROWS = 64
 QUERY_SCALE_ROWS = 32
@@ -575,7 +573,7 @@ def quantize_and_store_query_half(
 
     if head_dim == 64:
         grouped = gl.reshape(rotated * GL_D64_NORM, [2, GL_QUERY_SCALE_ROWS, 2, 64])
-        raw_scale = compute_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=3), axis=1))
+        raw_scale = piper_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=3), axis=1))
         group_offsets = gl.arange(0, 2, gl.SliceLayout(1, raw_scale.type.layout))
         head_offsets = gl.arange(0, 2, gl.SliceLayout(0, raw_scale.type.layout))
         raw_scale, stored_scale = mask_query_group_scales(
@@ -589,7 +587,9 @@ def quantize_and_store_query_half(
             mask_block_lengths=mask_block_lengths,
             two_heads=True,
         )
-        query_codes = gl.reshape(round_to_int8(grouped / raw_scale[:, None, :, None]), [64, 128])
+        query_codes = gl.reshape(
+            round_to_int8(grouped / raw_scale[:, None, :, None], symmetric=True), [64, 128]
+        )
         store_head_major(query_base_ptr, query_codes, storage_tile, storage_rows, head_dim)
         query_scale_offsets = (
             batch_head_64 + head_offsets[None, :].to(gl.int64)
@@ -599,7 +599,7 @@ def quantize_and_store_query_half(
         grouped = gl.reshape(
             apply_hadamard_stage64(rotated) * GL_D128_NORM, [2, GL_QUERY_SCALE_ROWS, 128]
         )
-        raw_scale = compute_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=2), axis=1))
+        raw_scale = piper_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=2), axis=1))
         group_offsets = gl.arange(0, 2, raw_scale.type.layout)
         raw_scale, stored_scale = mask_query_group_scales(
             raw_scale,
@@ -612,7 +612,9 @@ def quantize_and_store_query_half(
             mask_block_lengths=mask_block_lengths,
             two_heads=False,
         )
-        query_codes = gl.reshape(round_to_int8(grouped / raw_scale[:, None, None]), [64, 128])
+        query_codes = gl.reshape(
+            round_to_int8(grouped / raw_scale[:, None, None], symmetric=True), [64, 128]
+        )
         store_head_major(query_base_ptr, query_codes, storage_tile, storage_rows, head_dim)
         query_scale_offsets = batch_head_64 * group_stride + (storage_tile * 2 + group_offsets)
         gl.store(query_scale_ptr + query_scale_offsets, stored_scale)

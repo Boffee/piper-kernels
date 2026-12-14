@@ -230,14 +230,12 @@ def build_preparation_harness[ShapeT, CfgT](
                 fix.group_size,
                 fix.input_scale,
                 plan=plan,
-                accelerator_backend=target.backend,
             )
         return dispatch.prepare_input(
             fix.activation,
             fix.group_size,
             fix.input_scale,
             plan=plan,
-            accelerator_backend=target.backend,
         )
 
     def spills(shape: ShapeT, cfg: CfgT) -> int:

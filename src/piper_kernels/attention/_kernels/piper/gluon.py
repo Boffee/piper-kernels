@@ -144,10 +144,3 @@ def store_tile_column(shared, values, column_index):
         gl.full([64, 1], column_index, gl.int32, TILE_COLUMN_LAYOUT),
         1,
     )
-
-
-@gluon.jit
-def round_to_int8(values):
-    """Round half away from zero and clamp to symmetric INT8 codes in ``[-127, 127]``."""
-    rounded = values + 0.5 * gl.where(values >= 0, 1.0, -1.0)
-    return gl.maximum(-127.0, gl.minimum(127.0, rounded)).to(gl.int8)

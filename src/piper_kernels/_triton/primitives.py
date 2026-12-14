@@ -1,4 +1,4 @@
-"""Shared format-independent Triton and Gluon device primitives."""
+"""Shared format-independent Triton device primitives."""
 
 # Triton's JIT DSL types are not fully represented in its Python typing surface.
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportGeneralTypeIssues=false, reportOperatorIssue=false
@@ -7,10 +7,6 @@ from __future__ import annotations
 
 import triton
 import triton.language as tl
-from triton.experimental import gluon
-from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language import _core as gl_core
-from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -111,44 +107,20 @@ def int8_scale_from_max(absolute_max, reciprocal_scale: tl.constexpr = False):
     return absolute_max / 127.0
 
 
+# Adding 1.5 * 2**23 (0x4B400000) to a value in [-128, 127] places the sum in the
+# unit-ULP FP32 binade [2**23, 2**24), so IEEE-754 fadd rounds to nearest-even and
+# the low 8 mantissa bits hold the exact two's-complement int8 code.
 @triton.jit
-def normalize_for_int8(values, scale):
-    """Normalize in FP32 without rounding the scale or quotient."""
-    return values.to(tl.float32) / scale
+def round_to_int8_u32(scaled, symmetric: tl.constexpr = False):
+    """Round to nearest-even INT8 and return raw IEEE-754 ``uint32`` (low byte = ``int8``)."""
+    clamped = tl.clamp(scaled, -127.0, 127.0) if symmetric else tl.clamp(scaled, -128.0, 127.0)
+    return (clamped + 12582912.0).to(tl.uint32, bitcast=True)
 
 
 @triton.jit
-def round_to_int8(scaled, accelerator_backend: tl.constexpr):
-    """Saturate and round once to nearest-even INT8 using the target's conversion."""
-    if accelerator_backend == "cuda":
-        return libdevice.float2int_rn(tl.clamp(scaled, -128.0, 127.0)).to(tl.int8)
-    return tl.clamp(libdevice.rint(scaled), -128.0, 127.0).to(tl.int8)
-
-
-@gl_core.builtin
-def _gl_gdc_wait(_semantic=None):
-    assert _semantic is not None
-    _semantic.grid_dependency_wait()
-
-
-@gl_core.builtin
-def _gl_gdc_launch_dependents(_semantic=None):
-    assert _semantic is not None
-    _semantic.grid_dependency_launch_dependents()
-
-
-@gluon.jit
-def gluon_gdc_wait(enabled: gl.constexpr):
-    """Wait for the primary PDL grid's global writes to become visible when enabled."""
-    if enabled:
-        _gl_gdc_wait()
-
-
-@gluon.jit
-def gluon_gdc_launch_dependents(enabled: gl.constexpr):
-    """Trigger launch of dependent PDL grids on NVIDIA SM90+/SM100+ GPUs when enabled."""
-    if enabled:
-        _gl_gdc_launch_dependents()
+def round_to_int8(scaled, symmetric: tl.constexpr = False):
+    """Round to nearest-even INT8 (``[-127, 127]`` if ``symmetric``, else ``[-128, 127]``)."""
+    return round_to_int8_u32(scaled, symmetric).to(tl.int8)
 
 
 __all__ = [
@@ -156,11 +128,9 @@ __all__ = [
     "f32_to_sortable_u32",
     "gdc_launch_dependents",
     "gdc_wait",
-    "gluon_gdc_launch_dependents",
-    "gluon_gdc_wait",
     "int8_scale_from_max",
-    "normalize_for_int8",
     "round_to_int8",
+    "round_to_int8_u32",
     "sortable_u32_to_f32",
     "splitk_tile_bounds",
     "swizzle_grouped_pid",

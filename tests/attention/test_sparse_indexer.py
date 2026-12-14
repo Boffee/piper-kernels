@@ -1407,11 +1407,7 @@ def test_sparse_indexer_topk_int8_recall_and_tie_determinism(
     k_scales = k_f.abs().amax(dim=-1) / 127.0
     inv = torch.where(k_scales > 0.0, 1.0 / k_scales, torch.zeros_like(k_scales))
     k_s = k_f * inv.unsqueeze(-1)
-    k_i8 = (
-        torch.where(k_s >= 0.0, torch.floor(k_s + 0.5), torch.ceil(k_s - 0.5))
-        .clamp(-127.0, 127.0)
-        .to(torch.int8)
-    )
+    k_i8 = k_s.round().clamp(-127.0, 127.0).to(torch.int8)
     q_off = k_blocks * 4 - seq_q
 
     with torch.inference_mode():
@@ -2883,7 +2879,10 @@ def test_sparse_indexer_packed_aos_slab_and_slice_gpu_parity(cache_dtype: torch.
                     norm_weight_offset=1.0,
                 )
             )
-            assert launched == ["compress_keys_kernel", "finalize_tail_and_counts_kernel"]
+            assert launched == [
+                "sparse_indexer_compress_keys_kernel",
+                "sparse_indexer_finalize_tail_and_counts_kernel",
+            ]
             nb_ref = update_sparse_indexer_keys_reference_(
                 rk,
                 ref_cache.slice(slot, slot + 1),
@@ -2899,9 +2898,15 @@ def test_sparse_indexer_packed_aos_slab_and_slice_gpu_parity(cache_dtype: torch.
 
         # Step 2: Batched decode on slice(0, 3) with fused small-commit and 2-kernel paths.
         for seq_len, expect_kernels in (
-            (1, ["compress_keys_kernel"]),
-            (3, ["compress_keys_kernel"]),
-            (10, ["compress_keys_kernel", "finalize_tail_and_counts_kernel"]),
+            (1, ["sparse_indexer_compress_keys_kernel"]),
+            (3, ["sparse_indexer_compress_keys_kernel"]),
+            (
+                10,
+                [
+                    "sparse_indexer_compress_keys_kernel",
+                    "sparse_indexer_finalize_tail_and_counts_kernel",
+                ],
+            ),
         ):
             rk = torch.randn((3, seq_len, d_idx), device=dev, dtype=torch.bfloat16, generator=gen)
             cos = torch.randn(

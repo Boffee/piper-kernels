@@ -102,19 +102,19 @@ def _quantize_qk_groups(
         if group_rows == 32:
             groups = padded.reshape(batch, heads, storage // 32, 4, 8, head_dim)
             scale = groups.abs().amax((-1, -3), keepdim=True) / 127 + 1e-7
-            codes = torch.trunc(groups / scale + 0.5 * (groups / scale).sign()).clamp(-127, 127)
+            codes = (groups / scale).round().clamp(-127, 127)
             row_scale = scale.expand(-1, -1, -1, 4, -1, 1).reshape(batch, heads, storage).clone()
             row_scale[:, :, sequence:] = 0
         else:
             groups = padded.reshape(batch, heads, storage // 64, 8, 4, 2, head_dim)
             scale = groups.abs().amax((-1, -2, -4), keepdim=True) / 127 + 1e-7
-            codes = torch.trunc(groups / scale + 0.5 * (groups / scale).sign()).clamp(-127, 127)
+            codes = (groups / scale).round().clamp(-127, 127)
             row_scale = scale.expand(-1, -1, -1, 8, -1, 2, 1).reshape(batch, heads, storage).clone()
         return codes.to(torch.int8).reshape_as(padded), (row_scale * scale_factor).float()
     groups = padded.reshape(batch, heads, storage // group_rows, group_rows, head_dim)
     scale = groups.abs().amax((-1, -2)) / 127 + 1e-7
     normalized = groups / scale[..., None, None]
-    codes = torch.trunc(normalized + 0.5 * normalized.sign()).clamp(-127, 127).to(torch.int8)
+    codes = normalized.round().clamp(-127, 127).to(torch.int8)
     valid_groups = (sequence + group_rows - 1) // group_rows
     if group_rows == 32:
         scale[:, :, valid_groups:] = 0
@@ -206,9 +206,7 @@ def _assert_value_matches_reference(
         reference[:, :, start:end] -= expected_mean.double()[:, :, None]
     scales = reference.abs().amax(-1) / 127 + 1e-7
     normalized = reference / scales[..., None]
-    expected_codes = (
-        torch.trunc(normalized + 0.5 * normalized.sign()).clamp(-127, 127).to(torch.int8)
-    )
+    expected_codes = normalized.round().clamp(-127, 127).to(torch.int8)
     unpacked_all = _unpack_amd_value(codes, heads, head_dim)
     unpacked = unpacked_all[:, :, :sequence]
     decoded = unpacked.double() * (multipliers[:, :, :sequence].double() / 255.0)[..., None]

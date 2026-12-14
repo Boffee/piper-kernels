@@ -457,7 +457,6 @@ def test_group_norm_preserves_small_variance_at_large_frame_offsets():
         64,
         torch.tensor(0.02, device="cuda"),
         plan=plan.preparation,
-        accelerator_backend=target.backend,
     )
     expected = reference._prepare_group_norm_silu_input(
         activation, weight, bias, 32, 1e-6, 64, torch.tensor(0.02, device="cuda")

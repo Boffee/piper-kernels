@@ -105,7 +105,6 @@ def _prepare_source(
     group_size: int,
     block_m: int,
     fused: bool,
-    accelerator_backend: str,
     dtype: str = "fp16",
     runtime_specialized: bool = False,
 ) -> ASTSource:
@@ -127,7 +126,6 @@ def _prepare_source(
         "input_width": 19,
         "channels": channels,
         "group_size": group_size,
-        "accelerator_backend": accelerator_backend,
         "block_m": block_m,
         "has_group_norm_silu": fused,
     }
@@ -139,10 +137,10 @@ def _prepare_source(
     }
     if fused:
         for idx, name in (
-            (17, "affine_weight_ptr"),
-            (18, "affine_bias_ptr"),
-            (19, "mean_ptr"),
-            (20, "rstd_ptr"),
+            (16, "affine_weight_ptr"),
+            (17, "affine_bias_ptr"),
+            (18, "mean_ptr"),
+            (19, "rstd_ptr"),
         ):
             signature[name] = "*fp32"
             attrs[(idx,)] = [["tt.divisibility", 16]]
@@ -381,7 +379,6 @@ def test_sm120_production_preparation_rules_compile_without_spills(
         group_size=64 if channels <= 128 else 256,
         block_m=cfg.block_m,
         fused=fused,
-        accelerator_backend="cuda",
         runtime_specialized=True,
     )
     _, spill_stores = compile_with_spill_stores(source, target, {"num_warps": cfg.num_warps})
@@ -517,7 +514,6 @@ def test_amd_preparation_compiles_without_intermediate_rounding(channels, dtype,
         group_size=64,
         block_m=schedule.block_m,
         fused=fused,
-        accelerator_backend="hip",
         dtype=dtype,
     )
     compiled = triton.compile(
@@ -550,7 +546,6 @@ def test_amd_production_preparation_rules_compile_without_spills(
         group_size=64 if channels <= 128 else 256,
         block_m=cfg.block_m,
         fused=fused,
-        accelerator_backend="hip",
         runtime_specialized=True,
     )
     compiled = triton.compile(source, target=target, options={"num_warps": cfg.num_warps})

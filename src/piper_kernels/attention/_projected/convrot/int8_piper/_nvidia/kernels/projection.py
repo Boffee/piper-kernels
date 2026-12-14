@@ -14,6 +14,9 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from piper_kernels._triton.primitives import round_to_int8
+from piper_kernels.attention._kernels.piper.triton import piper_int8_scale
+
 from ...._nvidia import _fragments as fragments
 
 _TILE_ROWS = 64
@@ -97,8 +100,8 @@ def int8_piper_project_query_nvidia_kernel(
     if per_thread_scales:
         grouped = gl.reshape(smoothed, [_GL_BLOCK_M // 32, 4, 8, _GL_HEAD_DIM])
         row_maximum = gl.max(gl.abs(grouped), axis=3)
-        raw_scale = fragments.int8_scale(gl.expand_dims(gl.max(row_maximum, axis=1), 1))
-        quantized = fragments.round_to_int8(grouped / gl.expand_dims(raw_scale, 3))
+        raw_scale = piper_int8_scale(gl.expand_dims(gl.max(row_maximum, axis=1), 1))
+        quantized = round_to_int8(grouped / gl.expand_dims(raw_scale, 3), symmetric=True)
         row_scale, _ = gl.broadcast(raw_scale, row_maximum)
         row_scale = gl.reshape(row_scale, [_GL_BLOCK_M]) * (softmax_scale * _GL_LOG2_E)
         # Store from the row layout; moving the scales to another layout spills.
@@ -112,7 +115,7 @@ def int8_piper_project_query_nvidia_kernel(
     else:
         groups: gl.constexpr = _GL_BLOCK_M // _GL_QUERY_SCALE_ROWS
         grouped = gl.reshape(smoothed, [groups, _GL_QUERY_SCALE_ROWS, _GL_HEAD_DIM])
-        raw_scale = fragments.int8_scale(gl.max(gl.max(gl.abs(grouped), axis=2), axis=1))
+        raw_scale = piper_int8_scale(gl.max(gl.max(gl.abs(grouped), axis=2), axis=1))
         if mask_rows:
             group_layout: gl.constexpr = raw_scale.type.layout
             group_starts = first_row + gl.arange(0, groups, group_layout) * _GL_QUERY_SCALE_ROWS
@@ -121,7 +124,7 @@ def int8_piper_project_query_nvidia_kernel(
             stored_scale = gl.where(group_valid, raw_scale * (softmax_scale * _GL_LOG2_E), 0.0)
         else:
             stored_scale = raw_scale * (softmax_scale * _GL_LOG2_E)
-        quantized = fragments.round_to_int8(grouped / raw_scale[:, None, None])
+        quantized = round_to_int8(grouped / raw_scale[:, None, None], symmetric=True)
         storage_groups = storage_rows // _GL_QUERY_SCALE_ROWS
         fragments.store_scales(
             query_scale_ptr + batch_head * storage_groups,
@@ -245,10 +248,10 @@ def int8_piper_project_value_nvidia_kernel(
     value -= chunk_mean[None, None, :]
     if mask_rows:
         value = gl.where((sequence < logical_sequence_length)[:, :, None], value, 0.0)
-    residual_scale = fragments.int8_scale(gl.max(gl.abs(value), axis=2))
+    residual_scale = piper_int8_scale(gl.max(gl.abs(value), axis=2))
     mean_floor = gl.max(gl.abs(chunk_mean), axis=0) * _GL_VALUE_MEAN_SCALE_FLOOR
     value_scale = gl.maximum(residual_scale, mean_floor)
-    quantized = fragments.round_to_int8(value / value_scale[:, :, None])
+    quantized = round_to_int8(value / value_scale[:, :, None], symmetric=True)
 
     storage_rows = storage_tiles * _GL_TILE_ROWS
     fragments.store_value_codes(

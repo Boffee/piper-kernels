@@ -881,7 +881,6 @@ def test_trellis_kv_amd_quantize_convrot_groups_zero_spills(head_dim: int, heads
             constexprs={
                 "NUM_HEADS_PAD": heads_pad,
                 "D": head_dim,
-                "ACCEL_BACKEND": "hip",
                 "RECIP_SCALE": True,
                 "PDL_WAIT": False,
                 "PDL_LAUNCH_DEPENDENTS": False,
@@ -913,7 +912,6 @@ def test_trellis_kv_amd_quantize_convrot_stride64_zero_spills(
             constexprs={
                 "NUM_GROUPS_PAD": groups_pad,
                 "HAS_STATIC_SCALE": static_scale,
-                "ACCEL_BACKEND": "hip",
                 "RECIP_SCALE": True,
                 "PDL_WAIT": False,
                 "PDL_LAUNCH_DEPENDENTS": False,

@@ -26,18 +26,22 @@ import triton.language as tl
 from ._amd.warp32 import (
     bperm_bfly4_f32,
     dot4_i8_s32_amd,
-    pack4_i8_u32_amd,
+    pack4_low_bytes_u32_amd,
 )
-from ._nvidia.warp32 import dp4a_s32_nvidia, pack4_i8_u32_nvidia, shfl_bfly4_f32
-from .primitives import int8_scale_from_max, normalize_for_int8, round_to_int8
+from ._nvidia.warp32 import dp4a_s32_nvidia, pack4_low_bytes_u32_nvidia, shfl_bfly4_f32
+from .primitives import int8_scale_from_max, round_to_int8, round_to_int8_u32
 
 
 @triton.jit
 def pack4_i8_u32(v0, v1, v2, v3, inv_scale, accelerator_backend: tl.constexpr):
     """Scale, round-nearest-even, saturate to ``[-128, 127]``, and pack 4 INT8s into u32."""
+    u0 = round_to_int8_u32(v0 * inv_scale)
+    u1 = round_to_int8_u32(v1 * inv_scale)
+    u2 = round_to_int8_u32(v2 * inv_scale)
+    u3 = round_to_int8_u32(v3 * inv_scale)
     if accelerator_backend == "hip":
-        return pack4_i8_u32_amd(v0, v1, v2, v3, inv_scale)
-    return pack4_i8_u32_nvidia(v0, v1, v2, v3, inv_scale)
+        return pack4_low_bytes_u32_amd(u0, u1, u2, u3)
+    return pack4_low_bytes_u32_nvidia(u0, u1, u2, u3)
 
 
 @triton.jit
@@ -258,13 +262,12 @@ def _store_quant_chunk_warp32(
     rot,
     scale,
     block_size: tl.constexpr,
-    accelerator_backend: tl.constexpr,
 ):
     """Quantize one rotated ``block_size`` chunk to INT8 and store to ``q_row_ptr``."""
     k_idx = chunk_idx * block_size + tl.arange(0, block_size)
     tl.store(
         q_row_ptr + k_idx,
-        round_to_int8(normalize_for_int8(rot, scale), accelerator_backend),
+        round_to_int8(rot / scale),
         mask=k_idx < hidden_size,
     )
 
@@ -321,7 +324,6 @@ def _quant_chunks_warp32_rec(
         rot,
         scale,
         block_size=block_size,
-        accelerator_backend=accelerator_backend,
     )
     return scale
 
@@ -377,7 +379,6 @@ def convrot_quantize_row_warp32(
                 rot,
                 scale,
                 block_size=block_size,
-                accelerator_backend=accelerator_backend,
             )
         tl.store(scale_ptr + row, scale)
         return

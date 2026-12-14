@@ -11,8 +11,8 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.primitives import (
-    gluon_gdc_launch_dependents,
-    gluon_gdc_wait,
+    gdc_launch_dependents,
+    gdc_wait,
 )
 
 from ...kernels._window_bounds import (
@@ -426,8 +426,8 @@ def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode 
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
         HAS_SPARSE_WINDOW and (not STREAM_SPARSE_WIN), HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
-    gluon_gdc_wait(PDL_WAIT)
-    gluon_gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS)
+    gdc_wait(PDL_WAIT)
+    gdc_launch_dependents(PDL_LAUNCH_DEPENDENTS)
     q_scale0 = zero_f32 if STREAM_Q_SCALE else gl.load(q_scale_ptr + bh_row0)
     q_scale1 = zero_f32 if STREAM_Q_SCALE else gl.load(q_scale_ptr + bh_row0 + 8)
 

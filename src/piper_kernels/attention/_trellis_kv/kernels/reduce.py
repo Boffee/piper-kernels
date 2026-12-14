@@ -269,7 +269,6 @@ def _quantize_convrot_stride64_token(
     num_groups,
     NUM_GROUPS_PAD: tl.constexpr,
     HAS_STATIC_SCALE: tl.constexpr,
-    ACCEL_BACKEND: tl.constexpr,
     RECIP_SCALE: tl.constexpr,
     CACHE_MOD: tl.constexpr = "",
 ):
@@ -300,10 +299,10 @@ def _quantize_convrot_stride64_token(
         scale = int8_scale_from_max(amax, reciprocal_scale=RECIP_SCALE)
     safe_scale = tl.where(scale > 0.0, scale, 1.0)
     qb = qdata_ptr + gb
-    tl.store(qb + 0, round_to_int8(y0 / safe_scale, ACCEL_BACKEND), mask=mask)
-    tl.store(qb + 64, round_to_int8(y1 / safe_scale, ACCEL_BACKEND), mask=mask)
-    tl.store(qb + 128, round_to_int8(y2 / safe_scale, ACCEL_BACKEND), mask=mask)
-    tl.store(qb + 192, round_to_int8(y3 / safe_scale, ACCEL_BACKEND), mask=mask)
+    tl.store(qb + 0, round_to_int8(y0 / safe_scale), mask=mask)
+    tl.store(qb + 64, round_to_int8(y1 / safe_scale), mask=mask)
+    tl.store(qb + 128, round_to_int8(y2 / safe_scale), mask=mask)
+    tl.store(qb + 192, round_to_int8(y3 / safe_scale), mask=mask)
     tl.store(scale_ptr + tok, scale)
 
 
@@ -320,7 +319,6 @@ def _quantize_convrot_token_last_cta(
     NUM_HEADS_PAD: tl.constexpr,
     NEEDS_STRIDE64: tl.constexpr,
     HAS_STATIC_SCALE: tl.constexpr,
-    ACCEL_BACKEND: tl.constexpr,
     RECIP_SCALE: tl.constexpr,
 ):
     """Quantize one token's L2-coherent rotated heads to INT8 inside the last finishing CTA."""
@@ -335,7 +333,6 @@ def _quantize_convrot_token_last_cta(
             Hq // 2,
             NUM_GROUPS_PAD,
             HAS_STATIC_SCALE,
-            ACCEL_BACKEND,
             RECIP_SCALE,
             ".cg",
         )
@@ -366,7 +363,7 @@ def _quantize_convrot_token_last_cta(
             )
             tl.store(
                 qdata_ptr + tok_base + col.to(tl.int64),
-                round_to_int8(vals / safe_scale, ACCEL_BACKEND),
+                round_to_int8(vals / safe_scale),
                 mask=in_col,
             )
         tl.store(scale_ptr + tok, scale)
@@ -626,7 +623,7 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
             safe_scale = tl.where(scale > 0.0, scale, 1.0)
             tl.store(
                 final_out_ptr + pid * D + d,
-                round_to_int8(out_final / safe_scale, ACCEL_BACKEND),
+                round_to_int8(out_final / safe_scale),
             )
             if hq == 0:
                 tl.store(scale_ptr + tok, scale)
@@ -651,7 +648,6 @@ def trellis_kv_split_reduce_unrotate_kernel(  # noqa: C901 - multi-mode Triton r
                     NUM_HEADS_PAD,
                     NEEDS_STRIDE64,
                     HAS_STATIC_SCALE,
-                    ACCEL_BACKEND,
                     RECIP_SCALE,
                 )
         else:
@@ -671,7 +667,6 @@ def trellis_kv_quantize_convrot_groups_kernel(
     Hq,
     NUM_HEADS_PAD: tl.constexpr,
     D: tl.constexpr,
-    ACCEL_BACKEND: tl.constexpr,
     RECIP_SCALE: tl.constexpr = False,
     PDL_WAIT: tl.constexpr = False,
     PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
@@ -689,7 +684,7 @@ def trellis_kv_quantize_convrot_groups_kernel(
     safe_scale = tl.where(scale > 0.0, scale, 1.0)
     d = tl.arange(0, D)
     vals = tl.load(rot_buf_ptr + pid * D + d)
-    tl.store(qdata_ptr + pid * D + d, round_to_int8(vals / safe_scale, ACCEL_BACKEND))
+    tl.store(qdata_ptr + pid * D + d, round_to_int8(vals / safe_scale))
     if hq == 0:
         tl.store(scale_ptr + tok, scale)
 
@@ -703,7 +698,6 @@ def trellis_kv_quantize_convrot_stride64_kernel(
     num_groups,
     NUM_GROUPS_PAD: tl.constexpr,
     HAS_STATIC_SCALE: tl.constexpr,
-    ACCEL_BACKEND: tl.constexpr,
     RECIP_SCALE: tl.constexpr = False,
     PDL_WAIT: tl.constexpr = False,
     PDL_LAUNCH_DEPENDENTS: tl.constexpr = False,
@@ -721,7 +715,6 @@ def trellis_kv_quantize_convrot_stride64_kernel(
         num_groups,
         NUM_GROUPS_PAD,
         HAS_STATIC_SCALE,
-        ACCEL_BACKEND,
         RECIP_SCALE,
         "",
     )
