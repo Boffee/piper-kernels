@@ -33,15 +33,15 @@ from ..contracts import (
 )
 from .kernels import (
     AMD_PARAMETER_COUNT,
-    amd_prepare_key_kernel,
-    amd_prepare_parameters_kernel,
-    amd_prepare_value_kernel,
-    amd_sparse_piper_attention_kernel,
+    sparse_piper_attention_amd_kernel,
+    sparse_piper_prepare_key_amd_kernel,
+    sparse_piper_prepare_parameters_amd_kernel,
+    sparse_piper_prepare_value_amd_kernel,
 )
 
 
 def build_llvm_fn_attrs(plan: AttentionPlan) -> tuple[tuple[str, str], ...]:
-    """Assemble RDNA4 LLVM function attributes for ``amd_sparse_piper_attention_kernel``."""
+    """Assemble RDNA4 LLVM function attributes for ``sparse_piper_attention_amd_kernel``."""
     attrs: list[tuple[str, str]] = [("target-features", "-cumode")]
     if plan.waves_per_eu is not None:
         attrs.insert(0, ("amdgpu-waves-per-eu", plan.waves_per_eu))
@@ -61,7 +61,7 @@ def prepare_parameters(context: PreparedContextOperands) -> torch.Tensor:
             dtype=torch.float32,
         )
         count = context.key_scale.numel()
-        amd_prepare_parameters_kernel[((count + 255) // 256,)](
+        sparse_piper_prepare_parameters_amd_kernel[((count + 255) // 256,)](
             context.key_scale, context.value_scale_multiplier, parameters, count, num_warps=4
         )
     return parameters
@@ -93,7 +93,7 @@ def launch_operand_preparation(
             query_grid, query_heads_inner = select_block_grid(
                 query, storage_tiles, heads_per_program=heads_per_program
             )
-            amd_quantization._prepare_query_kernel[query_grid](
+            amd_quantization.piper_prepare_query_amd_kernel[query_grid](
                 query,
                 operands.query,
                 operands.query_scale,
@@ -126,7 +126,7 @@ def launch_operand_preparation(
             key_grid, key_heads_inner = select_block_grid(
                 combined_key, storage_tiles, heads_per_program=heads_per_program
             )
-            amd_prepare_key_kernel[key_grid](
+            sparse_piper_prepare_key_amd_kernel[key_grid](
                 combined_key,
                 operands.key,
                 operands.key_scale,
@@ -156,7 +156,7 @@ def launch_operand_preparation(
             value_grid, value_heads_inner = select_block_grid(
                 combined_value, storage_tiles, heads_per_program=heads_per_program
             )
-            amd_prepare_value_kernel[value_grid](
+            sparse_piper_prepare_value_amd_kernel[value_grid](
                 combined_value,
                 operands.value,
                 operands.value_scale_multiplier,
@@ -207,7 +207,7 @@ def bind_context(
         )
         with device_context(output.device):
             grid = (launch.query_block_count, launch.heads, launch.batch)
-            amd_sparse_piper_attention_kernel[grid](
+            sparse_piper_attention_amd_kernel[grid](
                 query_state.data,
                 bound_context.key,
                 bound_context.value,

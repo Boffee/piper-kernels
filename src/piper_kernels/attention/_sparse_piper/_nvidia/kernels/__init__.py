@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from .attention import nvidia_sparse_piper_attention_kernel
+from .attention import sparse_piper_attention_nvidia_kernel
 
-__all__ = ["nvidia_sparse_piper_attention_kernel"]
+__all__ = ["sparse_piper_attention_nvidia_kernel"]

@@ -201,7 +201,7 @@ def reduce_constexprs(
     fused_tail: bool,
     **overrides: Any,
 ) -> dict[str, Any]:
-    """Build ``split_kv_reduce_unrotate_kernel`` constexprs with shared defaults."""
+    """Build ``trellis_kv_split_reduce_unrotate_kernel`` constexprs with shared defaults."""
     consts: dict[str, Any] = {
         "GQA": 8,
         "PACK_GQA": True,

@@ -15,7 +15,7 @@ from piper_kernels._triton.primitives import (
     gdc_wait,
 )
 
-from ._common import _as_i64, _load_row_bounds, _round_symmetric_i8, _row_visibility_bounds
+from ._bounds import _as_i64, _load_row_bounds, _round_symmetric_i8, _row_visibility_bounds
 
 _SORTABLE_ZERO_U32 = tl.constexpr(0x80000000)
 

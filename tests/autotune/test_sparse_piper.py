@@ -335,8 +335,8 @@ def test_nvidia_prep_spill_probes_only_probe_fused_kernel_when_enabled(
         assert harness.spills("prep", cand) == 0
         kernel_names = [name for name, _ in probed]
         assert kernel_names == [
-            "nvidia_sparse_piper_attention_kernel",
-            "quantize_query_with_summary_kernel",
+            "sparse_piper_attention_nvidia_kernel",
+            "sparse_piper_quantize_query_with_summary_kernel",
         ]
         # Attention spill probe must cover both sparse and full-keep D64 workloads.
         assert {full_keep for _, _, full_keep, _ in probed[0][1]} == {False, True}
@@ -352,7 +352,7 @@ def test_nvidia_prep_spill_probes_only_probe_fused_kernel_when_enabled(
         fused_prep_min_seq_d128=999999,
     )
     assert harness.spills("prep", disabled_cfg) == 0
-    assert [name for name, _ in probed] == ["nvidia_sparse_piper_attention_kernel"]
+    assert [name for name, _ in probed] == ["sparse_piper_attention_nvidia_kernel"]
 
 
 @pytest.mark.gpu

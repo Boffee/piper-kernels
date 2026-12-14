@@ -4,21 +4,21 @@ from __future__ import annotations
 
 from .preparation import (
     FUSED_PREP_DO_NOT_SPECIALIZE,
-    quantize_query_with_summary_kernel,
-    quantize_value_per_tile_kernel,
+    sparse_piper_quantize_query_with_summary_kernel,
+    sparse_piper_quantize_value_per_tile_kernel,
 )
 from .routes import (
     RADIX_BINS,
     RADIX_DO_NOT_SPECIALIZE,
     SELECTOR_TILE,
     SINGLE_LOAD_BLOCK_SIZES,
-    fill_full_keep_routes_kernel,
-    scatter_force_block_bits_kernel,
-    single_load_radix_select_packed_routes_kernel,
-    tiled_radix_select_packed_routes_kernel,
+    sparse_piper_fill_full_keep_routes_kernel,
+    sparse_piper_scatter_force_block_bits_kernel,
+    sparse_piper_single_load_radix_select_packed_routes_kernel,
+    sparse_piper_tiled_radix_select_packed_routes_kernel,
 )
-from .scores import minmax_scores_kernel
-from .summaries import block_summary_kernel
+from .scores import sparse_piper_minmax_scores_kernel
+from .summaries import sparse_piper_block_summary_kernel
 
 ATTENTION_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "query_block_offset",
@@ -42,12 +42,12 @@ __all__ = [
     "RADIX_DO_NOT_SPECIALIZE",
     "SELECTOR_TILE",
     "SINGLE_LOAD_BLOCK_SIZES",
-    "block_summary_kernel",
-    "fill_full_keep_routes_kernel",
-    "minmax_scores_kernel",
-    "quantize_query_with_summary_kernel",
-    "quantize_value_per_tile_kernel",
-    "scatter_force_block_bits_kernel",
-    "single_load_radix_select_packed_routes_kernel",
-    "tiled_radix_select_packed_routes_kernel",
+    "sparse_piper_block_summary_kernel",
+    "sparse_piper_fill_full_keep_routes_kernel",
+    "sparse_piper_minmax_scores_kernel",
+    "sparse_piper_quantize_query_with_summary_kernel",
+    "sparse_piper_quantize_value_per_tile_kernel",
+    "sparse_piper_scatter_force_block_bits_kernel",
+    "sparse_piper_single_load_radix_select_packed_routes_kernel",
+    "sparse_piper_tiled_radix_select_packed_routes_kernel",
 ]

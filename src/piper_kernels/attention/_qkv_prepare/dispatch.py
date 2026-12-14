@@ -14,7 +14,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from ._amd.backend import BACKEND as _AMD_VENDOR
 from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
 from .contracts import QKVPrepareOperands, QKVPreparePlan, next_power_of_2
-from .kernels import prepare_attention_qkv_kernel
+from .kernels import qkv_prepare_kernel
 
 _MAX_GRID_Y = 65535
 
@@ -56,7 +56,7 @@ def select_plan(
 def launch_prepare_attention_qkv(  # noqa: PLR0915 - flat stride unpacking for kernel ABI
     operands: QKVPrepareOperands, plan: QKVPreparePlan
 ) -> None:
-    """Launch ``prepare_attention_qkv_kernel`` in ``device_context`` for validated operands."""
+    """Launch ``qkv_prepare_kernel`` in ``device_context`` for validated operands."""
     query = operands.query
     key = operands.key
     value = operands.value
@@ -147,7 +147,7 @@ def launch_prepare_attention_qkv(  # noqa: PLR0915 - flat stride unpacking for k
         launch_opts["launch_pdl"] = True
 
     with device_context(device):
-        prepare_attention_qkv_kernel[grid](
+        qkv_prepare_kernel[grid](
             query if query is not None else primary,
             key if key is not None else primary,
             value if value is not None else primary,
@@ -232,7 +232,7 @@ def prepare_attention_qkv_dispatch(  # noqa: PLR0913 - mirrors validated custom_
     paged: bool,
     return_k: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Allocate outputs, resolve the vendor plan, and launch ``prepare_attention_qkv_kernel``."""
+    """Allocate outputs, resolve the vendor plan, and launch ``qkv_prepare_kernel``."""
     primary = query if query is not None else key
     assert primary is not None
     batch, seq_len, _, head_dim = primary.shape

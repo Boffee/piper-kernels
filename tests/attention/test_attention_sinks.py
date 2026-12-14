@@ -443,7 +443,7 @@ def test_merge_attention_lse_sinks_edge_cases_and_compile() -> None:
     torch.testing.assert_close(oc, oe, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(lc, le, atol=1e-4, rtol=1e-4)
     assert len(launches) == 1
-    assert "merge_two_attention_waves_kernel" in launches[0]
+    assert "piper_merge_two_waves_kernel" in launches[0]
 
 
 def test_merge_attention_lse_sinks_gradcheck() -> None:
@@ -915,7 +915,7 @@ def test_gpu_projected_attention_convrot_int8_sparse_sinks(
             torch.cuda.synchronize()
         finally:
             triton.knobs.runtime.launch_enter_hook.remove(_hook)
-        assert any("_sparse_piper_attention_kernel" in name for name in launches)
+        assert any("sparse_piper_attention_" in name for name in launches)
         general_ref = projected_attention(
             x,
             wq_hp,

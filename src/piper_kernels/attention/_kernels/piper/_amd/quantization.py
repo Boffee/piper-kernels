@@ -16,6 +16,7 @@ from triton.experimental.gluon import language as gl
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels._grid import select_block_grid
+from piper_kernels.attention._kernels.piper.gluon import round_to_int8
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     SIGNED_HADAMARD_MASK,
 )
@@ -184,13 +185,6 @@ def resolve_vec_tile_ids(heads, heads_inner, head_dim: gl.constexpr):
     head_base = column_block * heads_per_program
     batch_head_index = batch_index * heads + head_base
     return batch_index, tile_index, head_base, batch_head_index
-
-
-@gluon.jit
-def round_to_int8(values):
-    """Round symmetrically and clamp to INT8 codes in ``[-127, 127]``."""
-    rounded = values + 0.5 * gl.where(values >= 0, 1.0, -1.0)
-    return gl.maximum(-GL_INT8_RANGE, gl.minimum(GL_INT8_RANGE, rounded)).to(gl.int8)
 
 
 @gluon.jit
@@ -455,7 +449,7 @@ def store_summary_vec(
 
 
 @gluon.jit(do_not_specialize=PREP_COMMON_DO_NOT_SPECIALIZE)
-def _prepare_query_kernel(
+def piper_prepare_query_amd_kernel(
     query_ptr,
     query_int8_ptr,
     query_scale_ptr,
@@ -615,7 +609,7 @@ def prepare_query(
 
     grid, heads_inner = select_block_grid(query, storage_tiles, heads_per_program=128 // head_dim)
     with device_context(query.device):
-        _prepare_query_kernel[grid](
+        piper_prepare_query_amd_kernel[grid](
             query,
             query_int8,
             query_scale,
@@ -1027,7 +1021,7 @@ def _resolve_chunk_bounds(chunk, key_length):
 
 
 @gluon.jit(do_not_specialize=_K1024_DO_NOT_SPECIALIZE)
-def _prepare_key_k1024_kernel(
+def piper_prepare_key_k1024_amd_kernel(
     key_ptr,
     output_ptr,
     scale_ptr,
@@ -1153,7 +1147,7 @@ def _prepare_key_k1024_kernel(
 
 
 @gluon.jit(do_not_specialize=_V1024_DO_NOT_SPECIALIZE)
-def _prepare_value_k1024_kernel(
+def piper_prepare_value_k1024_amd_kernel(
     value_ptr,
     output_ptr,
     scale_multiplier_ptr,
@@ -1297,7 +1291,7 @@ def launch_prepare_key_k1024(
         key_strides[5],
     )
     with device_context(key.device):
-        _prepare_key_k1024_kernel[grid](
+        piper_prepare_key_k1024_amd_kernel[grid](
             key,
             key_int8,
             key_scale,
@@ -1339,7 +1333,7 @@ def launch_prepare_value_k1024(
         value_strides[4],
     )
     with device_context(value.device):
-        _prepare_value_k1024_kernel[grid](
+        piper_prepare_value_k1024_amd_kernel[grid](
             value,
             value_int8,
             value_scale_multiplier,

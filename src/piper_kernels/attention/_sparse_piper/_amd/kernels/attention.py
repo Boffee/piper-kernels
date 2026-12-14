@@ -44,7 +44,7 @@ AMD_PARAMETER_COUNT = 4
 
 
 @gluon.jit(do_not_specialize=("count",))
-def amd_prepare_parameters_kernel(key_scale_ptr, multiplier_ptr, table_ptr, count):
+def sparse_piper_prepare_parameters_amd_kernel(key_scale_ptr, multiplier_ptr, table_ptr, count):
     """Fold per-K64 K/V scales into one FP32 record table without recompiling per count."""
     index = gl.program_id(0).to(gl.int64) * 256 + gl.arange(
         0, 256, gl.BlockedLayout([1], [32], [4], [0])
@@ -59,7 +59,7 @@ def amd_prepare_parameters_kernel(key_scale_ptr, multiplier_ptr, table_ptr, coun
 
 
 @gluon.jit(do_not_specialize=ATTENTION_DO_NOT_SPECIALIZE)
-def amd_sparse_piper_attention_kernel(
+def sparse_piper_attention_amd_kernel(
     query_ptr,
     key_ptr,
     value_ptr,

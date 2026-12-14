@@ -35,13 +35,13 @@ from .contracts import (
     TrellisKVBackend,
 )
 from .kernels import (
-    build_sparse_block_union_kernel,
-    live_tail_attn_kernel,
-    prep_query_int8_kernel,
-    quantize_convrot_groups_kernel,
-    quantize_convrot_stride64_kernel,
-    rht_uncentered_pack_kernel,
-    split_kv_reduce_unrotate_kernel,
+    trellis_kv_live_tail_attn_kernel,
+    trellis_kv_prep_query_int8_kernel,
+    trellis_kv_quantize_convrot_groups_kernel,
+    trellis_kv_quantize_convrot_stride64_kernel,
+    trellis_kv_rht_uncentered_pack_kernel,
+    trellis_kv_sparse_block_union_kernel,
+    trellis_kv_split_reduce_unrotate_kernel,
 )
 
 
@@ -148,7 +148,7 @@ def _encode_pages(
     raw_v_arg = raw_v if raw_v is not None else raw
 
     with device_context(dev):
-        rht_uncentered_pack_kernel[((2 if fuse_kv else 1) * num_ctas,)](
+        trellis_kv_rht_uncentered_pack_kernel[((2 if fuse_kv else 1) * num_ctas,)](
             raw,
             raw_v_arg,
             page_ids,
@@ -370,7 +370,7 @@ def _build_sparse_union_buffers(  # noqa: PLR0913
                 **hash_cfg.kwargs,
             )
         else:
-            build_sparse_block_union_kernel[(n_union_groups, union_bh)](
+            trellis_kv_sparse_block_union_kernel[(n_union_groups, union_bh)](
                 *common_args,
                 N_PAD=plan.bitonic_union_pad,
                 SPARSE_PER_QUERY=sparse_per_query,
@@ -611,7 +611,7 @@ def _launch_query_prep(
     tm = ctx.tail_mask
     orig = ctx.orig_route
     with device_context(ctx.dev):
-        prep_query_int8_kernel[(q_ctas + tm.ctas,)](
+        trellis_kv_prep_query_int8_kernel[(q_ctas + tm.ctas,)](
             q_in,
             qi8,
             qsc,
@@ -831,7 +831,9 @@ def _run_separate_tail_stage(
         device=ctx.dev,
     )
     with device_context(ctx.dev):
-        live_tail_attn_kernel[(plan.m_blocks_tail, ctx.batch * plan.h_eff_tail, plan.tail_split_k)](
+        trellis_kv_live_tail_attn_kernel[
+            (plan.m_blocks_tail, ctx.batch * plan.h_eff_tail, plan.tail_split_k)
+        ](
             ctx.query,
             tail.key,
             tail.value,
@@ -878,7 +880,7 @@ def _run_separate_tail_stage(
 
 
 def _build_fused_tail_kwargs(ctx: _DispatchContext, tail: _TailRuntime) -> dict[str, object]:
-    """Build fused small-tail keyword arguments passed into ``split_kv_reduce_unrotate_kernel``."""
+    """Build fused small-tail kwargs passed into ``trellis_kv_split_reduce_unrotate_kernel``."""
     assert tail.key is not None
     assert tail.value is not None
     assert tail.length is not None
@@ -969,7 +971,7 @@ def _run_reduce_and_epilogue_stage(
     )
     static_scale_arg = epilogue.input_scale if epilogue.input_scale is not None else final_qscale
     with device_context(ctx.dev):
-        split_kv_reduce_unrotate_kernel[(plan.total_rows,)](
+        trellis_kv_split_reduce_unrotate_kernel[(plan.total_rows,)](
             reduce_out_rot,
             reduce_lse,
             tail_out,
@@ -1065,7 +1067,7 @@ def _launch_parallel_convrot_quantize(
             )
             num_groups = q_heads // 2
             num_groups_pad = triton.next_power_of_2(num_groups)
-            quantize_convrot_stride64_kernel[(total_tokens,)](
+            trellis_kv_quantize_convrot_stride64_kernel[(total_tokens,)](
                 rot_buf,
                 static_scale_arg,
                 final_out,
@@ -1079,7 +1081,7 @@ def _launch_parallel_convrot_quantize(
                 **plan.quant_stride64_kwargs,
             )
             return
-        quantize_convrot_groups_kernel[(total_tokens * q_heads,)](
+        trellis_kv_quantize_convrot_groups_kernel[(total_tokens * q_heads,)](
             rot_buf,
             grp_amax,
             final_out,

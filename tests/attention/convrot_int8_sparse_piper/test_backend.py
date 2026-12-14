@@ -519,9 +519,9 @@ def _capture_projection(
     backend_kind, arch = target_spec
     _mock_target(monkeypatch, backend_kind, arch, platform="linux")
     functions = {
-        "query": shared_launch.sparse_project_query_triton_kernel,
-        "key": shared_launch.sparse_project_key_triton_kernel,
-        "value": shared_launch.sparse_project_value_triton_kernel,
+        "query": shared_launch.int8_sparse_piper_project_query_kernel,
+        "key": shared_launch.int8_sparse_piper_project_key_kernel,
+        "value": shared_launch.int8_sparse_piper_project_value_kernel,
     }
     function = functions[operation]
     kernel = MagicMock()
@@ -781,7 +781,7 @@ def _compile_amd_gluon_kernel(
     mask_block_lengths: bool,
     input_features: int = 5376,
 ):
-    function = getattr(amd_launch, f"sparse_project_{operation}_amd_kernel")
+    function = getattr(amd_launch, f"int8_sparse_piper_project_{operation}_amd_kernel")
     gluon_cfg = amd_tuning.match_projection_rule(
         getattr(amd_tuning.ARCH_TUNINGS[architecture], operation),
         head_dim=head_dim,

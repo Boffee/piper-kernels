@@ -23,7 +23,7 @@ from piper_kernels._triton.mixed_int8 import _MixedInt8StageHook
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
 from piper_kernels.attention._piper import kernels as _piper_kernels
-from piper_kernels.attention._piper._nvidia.kernels import dense_piper_attention_nvidia_kernel
+from piper_kernels.attention._piper._nvidia.kernels import piper_attention_nvidia_kernel
 from piper_kernels.attention._piper.dispatch import select_execution_plan
 from piper_kernels.attention._trellis_kv import kernels as _trellis_triton
 from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_nvidia_backend
@@ -103,9 +103,7 @@ def _compile_nvidia_gluon_dense(
     if not has_sink:
         constants["sinks_ptr"] = None
     signature = {
-        name: "i32"
-        for name in dense_piper_attention_nvidia_kernel.arg_names
-        if name not in constants
+        name: "i32" for name in piper_attention_nvidia_kernel.arg_names if name not in constants
     }
     signature.update(
         query_ptr="*bf16" if plan.fuse_query_quantization else "*i8",
@@ -134,9 +132,7 @@ def _compile_nvidia_gluon_dense(
         if name not in constants
         and (name.endswith(("_ptr", "_storage")) or name.startswith("stride_q"))
     ]
-    attrs = div16_attrs(
-        dense_piper_attention_nvidia_kernel.arg_names.index(name) for name in aligned
-    )
+    attrs = div16_attrs(piper_attention_nvidia_kernel.arg_names.index(name) for name in aligned)
     options = {"num_warps": 4, "num_stages": 1}
     if plan.max_registers is not None:
         options["maxnreg"] = plan.max_registers
@@ -145,9 +141,7 @@ def _compile_nvidia_gluon_dense(
         triton.knobs.runtime, "add_stages_inspection_hook", _MixedInt8StageHook(None)
     )
     compiled = triton.compile(
-        GluonASTSource(
-            dense_piper_attention_nvidia_kernel, signature, constexprs=constants, attrs=attrs
-        ),
+        GluonASTSource(piper_attention_nvidia_kernel, signature, constexprs=constants, attrs=attrs),
         target=GPUTarget("cuda", architecture, 32),
         options=options,
     )
@@ -289,7 +283,7 @@ def test_nvidia_dense_sinks_compile(monkeypatch, architecture, head_dim, window_
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_dim):
     constants = {"head_dim": head_dim}
-    kernel = _piper_kernels.quantize_value_k1024_kernel
+    kernel = _piper_kernels.piper_quantize_value_k1024_kernel
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature.update(
         value_ptr="*fp16",
@@ -580,7 +574,7 @@ def _compile_trellis_encoder_nvidia(
     }
     return _assert_nvidia_zero_spills(
         GluonASTSource(
-            _trellis_nvidia_kernels.v1_viterbi_encode_paged_nvidia_kernel,
+            _trellis_nvidia_kernels.trellis_kv_viterbi_encode_paged_nvidia_kernel,
             signature,
             constexprs=constants,
             attrs=div16_attrs(range(10)),
@@ -685,10 +679,10 @@ def test_trellis_kv_nvidia_viterbi_small_n_tiers_zero_spills(
 
 def _select_trellis_decode_kernel(frozen: _trellis_nvidia_tuning.NvidiaFrozenConfig):
     if isinstance(frozen, _trellis_nvidia_tuning.NvidiaDecodeM0Config):
-        return _trellis_nvidia_kernels.trellis_decode_m0_nvidia_kernel
+        return _trellis_nvidia_kernels.trellis_kv_decode_m0_nvidia_kernel
     if isinstance(frozen, _trellis_nvidia_tuning.NvidiaPrefillM1WSConfig):
-        return _trellis_nvidia_kernels.trellis_prefill_m1_ws_nvidia_kernel
-    return _trellis_nvidia_kernels.trellis_prefill_m1_nvidia_kernel
+        return _trellis_nvidia_kernels.trellis_kv_prefill_m1_ws_nvidia_kernel
+    return _trellis_nvidia_kernels.trellis_kv_prefill_m1_nvidia_kernel
 
 
 def _compile_trellis_decode_nvidia(
@@ -910,7 +904,7 @@ def test_trellis_kv_nvidia_live_tail_zero_spills(
     tail = _trellis_nvidia_tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton.live_tail_attn_kernel,
+            _trellis_triton.trellis_kv_live_tail_attn_kernel,
             LIVE_TAIL_SIG,
             constexprs={
                 "GQA": 4,
@@ -967,7 +961,7 @@ def test_trellis_kv_nvidia_prep_query_zero_spills(
     pdl = architecture >= 100
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton.prep_query_int8_kernel,
+            _trellis_triton.trellis_kv_prep_query_int8_kernel,
             PREP_Q_SIG,
             constexprs={
                 "GQA": 8,
@@ -1024,7 +1018,7 @@ def test_trellis_kv_nvidia_split_kv_stage1_zero_spills(
     pdl = architecture >= 100
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton.split_kv_reduce_stage1_kernel,
+            _trellis_triton.trellis_kv_split_reduce_stage1_kernel,
             STAGE1_SIG,
             constexprs={
                 "GQA": 8,
@@ -1094,7 +1088,7 @@ def test_trellis_kv_nvidia_reduce_unrotate_zero_spills(
     ) = mode
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton.split_kv_reduce_unrotate_kernel,
+            _trellis_triton.trellis_kv_split_reduce_unrotate_kernel,
             REDUCE_SIG,
             constexprs=reduce_constexprs(
                 backend="cuda",
@@ -1133,7 +1127,7 @@ def test_trellis_kv_nvidia_quantize_convrot_groups_zero_spills(
     pdl = architecture >= 100
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton.quantize_convrot_groups_kernel,
+            _trellis_triton.trellis_kv_quantize_convrot_groups_kernel,
             QUANT_GROUPS_SIG,
             constexprs={
                 "NUM_HEADS_PAD": heads_pad,
@@ -1173,7 +1167,7 @@ def test_trellis_kv_nvidia_quantize_convrot_stride64_zero_spills(
     pdl = architecture >= 100
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton.quantize_convrot_stride64_kernel,
+            _trellis_triton.trellis_kv_quantize_convrot_stride64_kernel,
             QUANT_STRIDE64_SIG,
             constexprs={
                 "NUM_GROUPS_PAD": groups_pad,
@@ -1253,7 +1247,7 @@ def test_trellis_kv_nvidia_convrot_reduce_zero_spills(
     pdl_wait = (frozen_flat or (has_frozen and fused_tail)) and pdl
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton.split_kv_reduce_unrotate_kernel,
+            _trellis_triton.trellis_kv_split_reduce_unrotate_kernel,
             CONVROT_REDUCE_SIG,
             constexprs=reduce_constexprs(
                 backend="cuda",
@@ -1318,7 +1312,7 @@ def test_trellis_kv_nvidia_bitonic_union_zero_spills(
     """Audit zero spills for the exact bitonic sparse block-union + folded window builder."""
     _assert_nvidia_zero_spills(
         ASTSource(
-            _trellis_triton.build_sparse_block_union_kernel,
+            _trellis_triton.trellis_kv_sparse_block_union_kernel,
             UNION_SIG,
             constexprs={
                 "G_Q": g_q,
@@ -1351,7 +1345,7 @@ def _compile_hash_union_nvidia(
     warps = _trellis_nvidia_tuning.NVIDIA_SPARSE_UNION_HASH_WARPS
     return _assert_nvidia_zero_spills(
         GluonASTSource(
-            _trellis_nvidia_kernels.build_sparse_union_hash_nvidia_kernel,
+            _trellis_nvidia_kernels.trellis_kv_sparse_union_hash_nvidia_kernel,
             UNION_SIG,
             constexprs={
                 "G_Q": g_q,
@@ -1519,8 +1513,8 @@ def test_trellis_kv_nvidia_sparse_union_hash_sm86_sm121_zero_spills(
 def test_trellis_kv_nvidia_prefill_split_k_do_not_specialize() -> None:
     """Keep split_k unspecialized so split_k=1 does not fold anti-spill zero_mask barriers."""
     for kernel in (
-        _trellis_nvidia_kernels.trellis_prefill_m1_nvidia_kernel,
-        _trellis_nvidia_kernels.trellis_prefill_m1_ws_nvidia_kernel,
+        _trellis_nvidia_kernels.trellis_kv_prefill_m1_nvidia_kernel,
+        _trellis_nvidia_kernels.trellis_kv_prefill_m1_ws_nvidia_kernel,
     ):
         assert "split_k" in kernel.do_not_specialize
 
@@ -1853,7 +1847,9 @@ def test_trellis_kv_sparse_union_reconciles_with_shrunk_frozen_block_m() -> None
     assert fb_plan.use_sparse_union is True
     assert fb_plan.fallback_pass is not None
     assert fb_plan.fallback_pass.block_m == 16
-    assert fb_plan.fallback_pass.kernel is _trellis_nvidia_kernels.trellis_decode_m0_nvidia_kernel
+    assert (
+        fb_plan.fallback_pass.kernel is _trellis_nvidia_kernels.trellis_kv_decode_m0_nvidia_kernel
+    )
 
     # If FROZEN_RULES has zero MODE 0 rules at all, union with overflow disables safely.
     no_m0_plan = _plan_with_rules((nv_t.Rule(d=256, cfg=m1_bm128),))

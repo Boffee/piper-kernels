@@ -600,7 +600,7 @@ def _make_tail_probes(
         ...,
     ],
 ]:
-    # Probe all 3 sparse+window regimes of live_tail_attn_kernel:
+    # Probe all 3 sparse+window regimes of trellis_kv_live_tail_attn_kernel:
     # - seq_q=1:  PACK_GQA=True,  SPARSE_PER_QUERY=False (shared mask)
     # - seq_q=2:  PACK_GQA=True,  SPARSE_PER_QUERY=True  (per-query mask)
     # - seq_q=64: PACK_GQA=False, SPARSE_PER_QUERY=True  (prefill per-query mask)
@@ -685,7 +685,7 @@ def _tail_i64_spills(
         for sparse_tail, sparse_pq in ((False, False), (True, False), (True, True)):
             compiled = triton.compile(
                 ASTSource(
-                    trellis_kernels.live_tail_attn_kernel,
+                    trellis_kernels.trellis_kv_live_tail_attn_kernel,
                     _TAIL_I64_SIG,
                     constexprs={
                         "GQA": gqa,
@@ -722,7 +722,7 @@ def prepare_tail_stage(
     def spills(shape: tuple[int, int], cfg: TailConfig) -> int:
         be = make_be(shape[0], cfg)
         rt_spills = triton_spills(
-            trellis_kernels.live_tail_attn_kernel,
+            trellis_kernels.trellis_kv_live_tail_attn_kernel,
             [
                 lambda q_p=q_p, tail_p=tail_p, sparse_p=sparse_p: run_attn(
                     q_p,
@@ -844,10 +844,10 @@ def prepare_reduce_stage(
     dev: torch.device,
     target: AcceleratorTarget,
 ) -> StageHarness[int, Any]:
-    """Bind ``split_kv_reduce_unrotate_kernel`` across decode+prefill and D=128/256 with spills."""
+    """Bind ``trellis_kv_split_reduce_unrotate_kernel`` across decode/prefill & D=128/256."""
     is_hip = target.backend == "hip"
     extra_kw: dict[str, Any] = lds_only_fence_options(True) if is_hip else {}
-    reduce_kernel: Any = trellis_kernels.split_kv_reduce_unrotate_kernel
+    reduce_kernel: Any = trellis_kernels.trellis_kv_split_reduce_unrotate_kernel
 
     def _make_runner(split_k: int, seq_q: int, d: int) -> Callable[[_ReduceCfg], torch.Tensor]:
         kv_heads, gqa = KV_HEADS, 8

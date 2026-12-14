@@ -232,7 +232,7 @@ def test_piper_attention_spill_probes_wire_exact_kernels_and_flags(
         block_m=64, max_registers=232, fuse_query_quantization=False
     )
     assert h_nv.spills((128, "causal", False), nv_cfg) == 0
-    assert probed[-1] == ("dense_piper_attention_nvidia_kernel", False, 2)
+    assert probed[-1] == ("piper_attention_nvidia_kernel", False, 2)
     assert len(launched_args) == 2
     assert {has_lse for _, has_lse in launched_args} == {False, True}
 
@@ -258,7 +258,7 @@ def test_piper_attention_spill_probes_wire_exact_kernels_and_flags(
     assert h_amd.spills is not None
     amd_cfg = amd_stages.amd_tuning.AmdAttentionConfig(peel_boundary=True, wgp_mode=True)
     assert h_amd.spills((128, "causal"), amd_cfg) == 0
-    assert probed[-1] == ("dense_piper_attention_amd_kernel", True, 2)
+    assert probed[-1] == ("piper_attention_amd_kernel", True, 2)
     assert len(launched_args) == 2
     assert {has_lse for _, has_lse in launched_args} == {False, True}
 

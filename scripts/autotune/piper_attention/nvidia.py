@@ -12,7 +12,7 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._nvidia import launch as nv_launch
 from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
-from piper_kernels.attention._piper._nvidia.kernels import dense_piper_attention_nvidia_kernel
+from piper_kernels.attention._piper._nvidia.kernels import piper_attention_nvidia_kernel
 from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES
 from piper_kernels.attention._piper.contracts import (
     WINDOW_MODES,
@@ -167,7 +167,7 @@ def _prepare_nvidia_attention(
             lambda: nv_launch.launch_attention_into(ctx, pq, out),
             lambda: nv_launch.launch_attention_into(ctx, pq, out, lse=lse),
         ]
-        return triton_spills(dense_piper_attention_nvidia_kernel, probes)
+        return triton_spills(piper_attention_nvidia_kernel, probes)
 
     def runners(
         shape: NvidiaAttentionShape,

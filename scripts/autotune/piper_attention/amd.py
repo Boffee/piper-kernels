@@ -10,7 +10,7 @@ import torch
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._amd import launch as amd_launch
 from piper_kernels.attention._piper._amd import tuning as amd_tuning
-from piper_kernels.attention._piper._amd.kernels import dense_piper_attention_amd_kernel
+from piper_kernels.attention._piper._amd.kernels import piper_attention_amd_kernel
 from piper_kernels.attention._piper._tuning import HEAD_DIM_VALUES
 from piper_kernels.attention._piper.contracts import (
     WINDOW_MODES,
@@ -119,7 +119,7 @@ def _prepare_amd_attention(
             lambda: amd_launch.launch_attention_into(ctx, pq, out, lse=lse, launch=launch),
         ]
         return triton_spills(
-            dense_piper_attention_amd_kernel,
+            piper_attention_amd_kernel,
             probes,
             include_amd_sgpr=True,
         )

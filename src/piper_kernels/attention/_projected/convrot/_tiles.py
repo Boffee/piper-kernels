@@ -14,7 +14,7 @@ from piper_kernels.ops._linear.convrot.int8.kernels import gemm as convrot_int8_
 
 
 @triton.jit
-def rmsnorm_rope_tile(
+def _rmsnorm_rope_tile(
     projection,
     norm_weight_ptr,
     cos_ptr,
@@ -189,7 +189,7 @@ def project_rmsnorm_rope_tile(
         bias_ptr=bias_ptr,
     )
     projection = tl.reshape(projection, (block_m, heads_per_program, head_dim))
-    return rmsnorm_rope_tile(
+    return _rmsnorm_rope_tile(
         projection,
         norm_weight_ptr,
         cos_ptr,

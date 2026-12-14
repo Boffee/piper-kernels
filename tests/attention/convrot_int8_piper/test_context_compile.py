@@ -37,9 +37,9 @@ _GFX1201_TARGET = AcceleratorTarget("hip", "gfx1201")
 @pytest.mark.parametrize("operation", ["key", "value"])
 def test_context_launches_compile_for_rdna4(monkeypatch, head_dim, operation):
     function = (
-        _launch.dense_project_key_triton_kernel
+        _launch.int8_piper_project_key_kernel
         if operation == "key"
-        else _launch.dense_project_value_triton_kernel
+        else _launch.int8_piper_project_value_kernel
     )
     kernel = MagicMock()
     monkeypatch.setattr(_launch, function.__name__, kernel)
@@ -72,12 +72,16 @@ def test_context_launches_compile_for_rdna4(monkeypatch, head_dim, operation):
                 )
             )
         else:
-            chunk_function = _launch.chunk_dequantized_input_mean_kernel
-            mean_function = _launch.project_prepared_chunk_means_kernel
+            chunk_function = _launch.int8_piper_chunk_dequantized_input_mean_kernel
+            mean_function = _launch.int8_piper_project_prepared_chunk_means_kernel
             chunk_mean_kernel = MagicMock()
             project_mean_kernel = MagicMock()
-            monkeypatch.setattr(_launch, "chunk_dequantized_input_mean_kernel", chunk_mean_kernel)
-            monkeypatch.setattr(_launch, "project_prepared_chunk_means_kernel", project_mean_kernel)
+            monkeypatch.setattr(
+                _launch, "int8_piper_chunk_dequantized_input_mean_kernel", chunk_mean_kernel
+            )
+            monkeypatch.setattr(
+                _launch, "int8_piper_project_prepared_chunk_means_kernel", project_mean_kernel
+            )
             amd_backend.BACKEND.project_value(
                 DenseValueOperands(
                     input_qdata=operands[0],
@@ -251,7 +255,7 @@ def _compile_amd_gluon_dense_kernel(
     with_bias: bool,
     mask_rows: bool,
 ):
-    function = getattr(amd_kernels, f"dense_project_{operation}_amd_kernel")
+    function = getattr(amd_kernels, f"int8_piper_project_{operation}_amd_kernel")
     input_features = 2048 if head_dim == 64 else 5376
     heads = 32 if head_dim == 64 else 56
     plan = amd_backend.BACKEND.plan_projection(

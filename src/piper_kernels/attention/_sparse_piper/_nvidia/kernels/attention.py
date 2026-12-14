@@ -1184,7 +1184,7 @@ def _single_accumulator_pair_step(
 # Unified NVIDIA sparse attention kernel
 # ---------------------------------------------------------------------------
 @gluon.jit(do_not_specialize=ATTENTION_DO_NOT_SPECIALIZE)
-def nvidia_sparse_piper_attention_kernel(
+def sparse_piper_attention_nvidia_kernel(
     query_operand,
     key_operand,
     value_operand,

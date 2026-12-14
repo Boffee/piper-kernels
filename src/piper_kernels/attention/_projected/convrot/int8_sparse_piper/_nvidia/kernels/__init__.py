@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from .projection import (
-    sparse_project_key_nvidia_kernel,
-    sparse_project_query_nvidia_kernel,
-    sparse_project_value_nvidia_kernel,
+    int8_sparse_piper_project_key_nvidia_kernel,
+    int8_sparse_piper_project_query_nvidia_kernel,
+    int8_sparse_piper_project_value_nvidia_kernel,
 )
 
 __all__ = [
-    "sparse_project_key_nvidia_kernel",
-    "sparse_project_query_nvidia_kernel",
-    "sparse_project_value_nvidia_kernel",
+    "int8_sparse_piper_project_key_nvidia_kernel",
+    "int8_sparse_piper_project_query_nvidia_kernel",
+    "int8_sparse_piper_project_value_nvidia_kernel",
 ]

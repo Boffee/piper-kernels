@@ -41,6 +41,7 @@ from piper_kernels.attention._kernels.piper.gluon import (
     conservative_value_log_scale_bound,
     fold_attention_sink_log2,
     max_propagate_nan,
+    round_to_int8,
 )
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     SIGNED_HADAMARD_MASK,
@@ -112,12 +113,6 @@ def _rotate_signed_hadamard(values, head_dim: gl.constexpr, final_layout: gl.con
 
 
 @gluon.jit
-def _round_to_int8(values):
-    rounded = values + 0.5 * gl.where(values >= 0, 1.0, -1.0)
-    return gl.maximum(-127.0, gl.minimum(127.0, rounded)).to(gl.int8)
-
-
-@gluon.jit
 def _quantize_query_rows(values, softmax_scale, head_dim: gl.constexpr, final_layout: gl.constexpr):
     """Quantize Q rows as the per-thread Sage Q kernel does.
 
@@ -131,7 +126,7 @@ def _quantize_query_rows(values, softmax_scale, head_dim: gl.constexpr, final_la
     scale = gl.max(grouped_max, axis=1) / 127.0 + _GL_SCALE_EPSILON  # pyright: ignore[reportOperatorIssue]
     row_scale, _ = gl.broadcast(gl.expand_dims(scale, 1), grouped_max)
     row_scale = gl.convert_layout(gl.reshape(row_scale, [rows]), row_max.type.layout)
-    quantized = _round_to_int8(values / row_scale[:, None])
+    quantized = round_to_int8(values / row_scale[:, None])
     return quantized, row_scale * (softmax_scale * _GL_LOG2_E)
 
 
@@ -342,7 +337,7 @@ def _compute_chunk_k_bias(
         "window_right",
     ]
 )
-def dense_piper_attention_nvidia_kernel(  # noqa: C901, PLR0912 - constexpr launch variants
+def piper_attention_nvidia_kernel(  # noqa: C901, PLR0912 - constexpr launch variants
     query_ptr,
     key_ptr,
     value_ptr,
@@ -803,4 +798,4 @@ def dense_piper_attention_nvidia_kernel(  # noqa: C901, PLR0912 - constexpr laun
     )
 
 
-__all__ = ["dense_piper_attention_nvidia_kernel"]
+__all__ = ["piper_attention_nvidia_kernel"]

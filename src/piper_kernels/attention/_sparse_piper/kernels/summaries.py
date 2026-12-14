@@ -23,7 +23,7 @@ from piper_kernels.attention._kernels.sparse_piper import triton as sparse_piper
         "heads_inner",
     ]
 )
-def block_summary_kernel(
+def sparse_piper_block_summary_kernel(
     input_ptr,
     output_primary_ptr,
     output_aux_ptr,

@@ -327,14 +327,14 @@ def test_public_ops_dispatch_gluon_and_triton_kernels_on_hardware(operation, gra
     # Full tiles (384 rows) plus one masked tail (64 rows) -> 2 Gluon launches for seq=448.
     aligned_ops = _operands("cuda", batch=2, sequence=448, input_features=256, rotary_dim=96)
     gluon_launches = trace_kernels(aligned_ops)
-    expected_gluon = f"dense_project_{operation}_nvidia_kernel"
-    expected_triton = f"dense_project_{operation}_triton_kernel"
+    expected_gluon = f"int8_piper_project_{operation}_nvidia_kernel"
+    expected_triton = f"int8_piper_project_{operation}_kernel"
     assert gluon_launches.count(expected_gluon) == 2
     assert expected_triton not in gluon_launches
     if operation == "key":
-        assert "quantize_key_k1024_kernel" in gluon_launches
+        assert "piper_quantize_key_k1024_kernel" in gluon_launches
     elif operation == "value":
-        assert "project_prepared_chunk_means_kernel" in gluon_launches
+        assert "int8_piper_project_prepared_chunk_means_kernel" in gluon_launches
 
     # Unaligned input_features=272 falls back cleanly to Triton projection kernels.
     unaligned_ops = _operands("cuda", batch=2, sequence=193, input_features=272, rotary_dim=96)
@@ -345,7 +345,7 @@ def test_public_ops_dispatch_gluon_and_triton_kernels_on_hardware(operation, gra
 
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 def test_sm120_tma_launches_use_descriptors_and_skip_empty_batches(monkeypatch, operation):
-    kernel_attr = f"dense_project_{operation}_nvidia_kernel"
+    kernel_attr = f"int8_piper_project_{operation}_nvidia_kernel"
     kernel = MagicMock()
     monkeypatch.setattr(nv_launch, kernel_attr, kernel)
     monkeypatch.setattr(torch.cuda, "device", lambda _device=None: nullcontext())
@@ -405,7 +405,7 @@ _TMA_DESCRIPTOR_SIGNATURE = (
 
 
 def _compile_dense_kernel(architecture, operation, variant, *, input_features, use_tma):
-    function = getattr(nv_kernels, f"dense_project_{operation}_nvidia_kernel")
+    function = getattr(nv_kernels, f"int8_piper_project_{operation}_nvidia_kernel")
     constants = {
         "input_features": input_features,
         "heads": 3,

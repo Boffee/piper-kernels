@@ -152,7 +152,7 @@ def _summarize_blocks(
 
 
 @gluon.jit(do_not_specialize=_DO_NOT_SPECIALIZE_QUERY)
-def sparse_project_query_nvidia_kernel(
+def int8_sparse_piper_project_query_nvidia_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -344,7 +344,7 @@ def _store_key_centers(
 
 
 @gluon.jit(do_not_specialize=_DO_NOT_SPECIALIZE)
-def sparse_project_key_nvidia_kernel(
+def int8_sparse_piper_project_key_nvidia_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -475,7 +475,7 @@ def sparse_project_key_nvidia_kernel(
 
 
 @gluon.jit(do_not_specialize=_DO_NOT_SPECIALIZE)
-def sparse_project_value_nvidia_kernel(
+def int8_sparse_piper_project_value_nvidia_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -566,7 +566,7 @@ def sparse_project_value_nvidia_kernel(
 
 
 __all__ = [
-    "sparse_project_key_nvidia_kernel",
-    "sparse_project_query_nvidia_kernel",
-    "sparse_project_value_nvidia_kernel",
+    "int8_sparse_piper_project_key_nvidia_kernel",
+    "int8_sparse_piper_project_query_nvidia_kernel",
+    "int8_sparse_piper_project_value_nvidia_kernel",
 ]

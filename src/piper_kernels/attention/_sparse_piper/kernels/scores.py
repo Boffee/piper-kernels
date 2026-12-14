@@ -10,7 +10,7 @@ import triton.language as tl
 
 
 @triton.jit
-def minmax_scores_kernel(
+def sparse_piper_minmax_scores_kernel(
     query_ptr,
     primary_ptr,
     auxiliary_ptr,

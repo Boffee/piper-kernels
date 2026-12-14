@@ -25,9 +25,9 @@ from ..contracts import (
     ProjectionOperation,
 )
 from .kernels import (
-    dense_project_key_amd_kernel,
-    dense_project_query_amd_kernel,
-    dense_project_value_amd_kernel,
+    int8_piper_project_key_amd_kernel,
+    int8_piper_project_query_amd_kernel,
+    int8_piper_project_value_amd_kernel,
 )
 
 
@@ -98,7 +98,7 @@ def launch_query(
         for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
             resolved_chunk_rows, heads, head_dim
         ):
-            dense_project_query_amd_kernel[(grid_x, batch)](
+            int8_piper_project_query_amd_kernel[(grid_x, batch)](
                 operands.input_qdata,
                 operands.input_scale,
                 operands.weight_qdata,
@@ -146,7 +146,7 @@ def launch_key(
         for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
             sequence_length, heads, head_dim
         ):
-            dense_project_key_amd_kernel[(grid_x, batch)](
+            int8_piper_project_key_amd_kernel[(grid_x, batch)](
                 operands.input_qdata,
                 operands.input_scale,
                 operands.weight_qdata,
@@ -205,7 +205,7 @@ def launch_value(
         for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
             sequence_length, heads, head_dim
         ):
-            dense_project_value_amd_kernel[(grid_x, batch)](
+            int8_piper_project_value_amd_kernel[(grid_x, batch)](
                 operands.input_qdata,
                 operands.input_scale,
                 operands.weight_qdata,

@@ -339,9 +339,9 @@ def test_projection_selector_uses_validated_targets(monkeypatch, backend, archit
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("affine", [False, True])
 def test_production_query_launches_compile_for_rdna4(monkeypatch, head_dim, affine):
-    function = _launch.dense_project_query_triton_kernel
+    function = _launch.int8_piper_project_query_kernel
     kernel = MagicMock()
-    monkeypatch.setattr(_launch, "dense_project_query_triton_kernel", kernel)
+    monkeypatch.setattr(_launch, "int8_piper_project_query_kernel", kernel)
     mock_rocm_target(monkeypatch, "gfx1201")
     with FakeTensorMode():
         operands = _operands("cuda:0", sequence=193, head_dim=head_dim, affine=affine)

@@ -10,6 +10,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from ...contracts import TRELLIS_KV_CODE_HASH_MULTIPLIER
+from ...kernels._window_bounds import _ID_SHARED
 from .isa import (
     dp4a_fix8_rnd,
     lds_f16_to_f32_if,
@@ -37,7 +38,6 @@ from .isa import (
     warp_sync,
 )
 
-_ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 _CODE_HASH_MUL = gl.constexpr(TRELLIS_KV_CODE_HASH_MULTIPLIER)
 
 
@@ -486,7 +486,7 @@ def _store_side_value(
 
 
 @gluon.jit
-def v1_viterbi_encode_paged_nvidia_kernel(  # noqa: C901 - fused Viterbi + traceback kernel
+def trellis_kv_viterbi_encode_paged_nvidia_kernel(  # noqa: C901 - fused Viterbi + traceback kernel
     w_pairs_ptr,  # [(2,) num_grp8, D, 4] u32 (PAIRS_PER_GRP==1) or [(2,) num_grp8, D, 2] u64 (==4)
     q0_h2_ptr,  # [2048] uint32
     bp_u32_ptr,  # [grid_slots, T, BP_STEP_U32] uint32 (unused dummy when USE_SMEM_BP)
@@ -814,4 +814,4 @@ def v1_viterbi_encode_paged_nvidia_kernel(  # noqa: C901 - fused Viterbi + trace
         gl.inline_asm("", ("r", "r"), [q_smem, ws_smem], (), is_pure=False)
 
 
-__all__ = ["v1_viterbi_encode_paged_nvidia_kernel"]
+__all__ = ["trellis_kv_viterbi_encode_paged_nvidia_kernel"]

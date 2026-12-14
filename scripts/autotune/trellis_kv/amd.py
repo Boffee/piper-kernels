@@ -60,8 +60,8 @@ _HASH_UCAP = amd_tuning.AMD_SPARSE_UNION_HASH_MAX_UCAP
 
 def _frozen_kernel(cfg: amd_tuning.AmdFrozenConfig) -> object:
     if isinstance(cfg, amd_tuning.AmdDecodeM0Config):
-        return amd_kernels.trellis_decode_m0_amd_kernel
-    return amd_kernels.trellis_prefill_m1_amd_kernel
+        return amd_kernels.trellis_kv_decode_m0_amd_kernel
+    return amd_kernels.trellis_kv_prefill_m1_amd_kernel
 
 
 def _prepare_frozen(
@@ -323,7 +323,7 @@ def _prepare_amd_encoder(
 
     def spills(_shape: str, cfg: amd_tuning.AmdEncoderTuning) -> int:
         return triton_spills(
-            amd_kernels.v1_viterbi_encode_paged_amd_kernel,
+            amd_kernels.trellis_kv_viterbi_encode_paged_amd_kernel,
             [lambda fn=fn: fn(cfg) for fn in spill_runners],
             include_amd_sgpr=True,
         )
@@ -442,7 +442,7 @@ def _prepare_amd_quant(
             for gs in (128, 256)
         ]
         return triton_spills(
-            trellis_kernels.split_kv_reduce_unrotate_kernel,
+            trellis_kernels.trellis_kv_split_reduce_unrotate_kernel,
             probes,
             include_amd_sgpr=True,
         )

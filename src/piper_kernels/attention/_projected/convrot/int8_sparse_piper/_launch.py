@@ -17,9 +17,9 @@ from .contracts import (
     SparseValueOperands,
 )
 from .kernels import (
-    sparse_project_key_triton_kernel,
-    sparse_project_query_triton_kernel,
-    sparse_project_value_triton_kernel,
+    int8_sparse_piper_project_key_kernel,
+    int8_sparse_piper_project_query_kernel,
+    int8_sparse_piper_project_value_kernel,
 )
 
 
@@ -45,7 +45,7 @@ def launch_triton_query(
         ) in execution_plan.iter_row_block_launches(
             batch, operands.chunk_rows, operands.input_qdata.shape[2], heads
         ):
-            sparse_project_query_triton_kernel[grid](
+            int8_sparse_piper_project_query_kernel[grid](
                 operands.input_qdata,
                 operands.input_scale,
                 operands.weight_qdata,
@@ -114,7 +114,7 @@ def launch_triton_key(
             start_row_block=operands.start_row_block,
             num_row_blocks=operands.num_row_blocks,
         ):
-            sparse_project_key_triton_kernel[grid](
+            int8_sparse_piper_project_key_kernel[grid](
                 operands.input_qdata,
                 operands.input_scale,
                 operands.weight_qdata,
@@ -183,7 +183,7 @@ def launch_triton_value(
             start_row_block=operands.start_row_block,
             num_row_blocks=operands.num_row_blocks,
         ):
-            sparse_project_value_triton_kernel[grid](
+            int8_sparse_piper_project_value_kernel[grid](
                 operands.input_qdata,
                 operands.input_scale,
                 operands.weight_qdata,

@@ -374,7 +374,7 @@ def test_sm8x_sequence_lengths_share_specialization(head_dim, ratios, sequences)
 
     def record_launch(metadata: Any) -> None:
         info = metadata.get()
-        if info.get("name") == "nvidia_sparse_piper_attention_kernel":
+        if info.get("name") == "sparse_piper_attention_nvidia_kernel":
             launched.append(info["function"])
 
     triton.knobs.runtime.launch_enter_hook.add(record_launch)

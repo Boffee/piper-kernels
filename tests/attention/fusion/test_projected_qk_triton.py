@@ -5,7 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
-from piper_kernels.attention._projected.convrot._tiles import rmsnorm_rope_tile
+from piper_kernels.attention._projected.convrot._tiles import _rmsnorm_rope_tile
 
 
 @triton.jit
@@ -23,7 +23,7 @@ def _transform(
     column = tl.arange(0, 2 * head_dim)
     offsets = row[:, None] * (2 * head_dim) + column[None, :]
     projection = tl.reshape(tl.load(input_ptr + offsets, row[:, None] < rows, 0), (64, 2, head_dim))
-    transformed = rmsnorm_rope_tile(
+    transformed = _rmsnorm_rope_tile(
         projection,
         norm_ptr,
         cos_ptr,

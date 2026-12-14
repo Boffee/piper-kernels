@@ -423,7 +423,7 @@ def test_merge_attention_lse_torch_compile_single_triton_launch() -> None:
     torch.testing.assert_close(out_c, out_e, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(lse_c, lse_e, atol=1e-4, rtol=1e-4)
     assert len(launches) == 1
-    assert "merge_two_attention_waves_kernel" in launches[0]
+    assert "piper_merge_two_waves_kernel" in launches[0]
 
 
 # --- ConvRot INT8 Piper FX guard safety ---

@@ -701,7 +701,7 @@ def test_gpu_projected_attention_convrot_int8_sparse_attn_gate(
         finally:
             triton.knobs.runtime.launch_enter_hook.remove(hook)
         assert any("convrot_int8_rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
-        assert any("_sparse_piper_attention_kernel" in name for name in launches)
+        assert any("sparse_piper_attention_" in name for name in launches)
 
         general_ref = projected_attention(
             x,

@@ -95,7 +95,7 @@ control plane, per-accelerator compute & tuning**:
     `contracts.py`, `dispatch.py`, `tuning.py`, `backend.py`, `launch.py`,
     `kernels/__init__.py`, plus optional shared `_tuning.py`, `_planning.py`, and `_launch.py`)
     declare explicit public `__all__` (private helper modules such as `isa.py` or
-    `attention_helpers.py` do not). Vendor `kernels/__init__.__all__` exports only public
+    `_attention_helpers.py` do not). Vendor `kernels/__init__.__all__` exports only public
     `*_kernel` functions (disambiguated so they never collide with shared `kernels.py` /
     `kernels/` kernels in profiler traces) and `ALL_CAPS` ABI constants — never internal
     submodules or `_private` helpers.

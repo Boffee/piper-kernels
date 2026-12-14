@@ -29,7 +29,7 @@ from ..validation import (
     validate_attention_launch,
     validate_query_offset,
 )
-from .kernels import dense_piper_attention_nvidia_kernel
+from .kernels import piper_attention_nvidia_kernel
 
 _NUM_WARPS = 4
 
@@ -193,7 +193,7 @@ def launch_attention_into(
     compile_options = {} if plan.max_registers is None else {"maxnreg": plan.max_registers}
     with device_context(output.device):
         install_uint8_int8_dot_hook()
-        dense_piper_attention_nvidia_kernel[(triton.cdiv(rows, block_q), heads, batch)](
+        piper_attention_nvidia_kernel[(triton.cdiv(rows, block_q), heads, batch)](
             query.data,
             context.key,
             context.value,

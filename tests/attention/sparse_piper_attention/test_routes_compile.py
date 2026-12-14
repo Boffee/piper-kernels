@@ -12,8 +12,8 @@ from triton.compiler import ASTSource
 from piper_kernels.attention._sparse_piper.kernels import (
     SELECTOR_TILE,
     SINGLE_LOAD_BLOCK_SIZES,
-    single_load_radix_select_packed_routes_kernel,
-    tiled_radix_select_packed_routes_kernel,
+    sparse_piper_single_load_radix_select_packed_routes_kernel,
+    sparse_piper_tiled_radix_select_packed_routes_kernel,
 )
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux compiler tooling")
@@ -56,7 +56,7 @@ def _compile_route_kernel(kernel, target: GPUTarget, constants: dict[str, object
 )
 def test_radix_route_selection_compiles_for_supported_targets(target, has_force):
     _compile_route_kernel(
-        tiled_radix_select_packed_routes_kernel,
+        sparse_piper_tiled_radix_select_packed_routes_kernel,
         target,
         {"selector_tile": SELECTOR_TILE, "has_force": has_force},
     )
@@ -76,7 +76,7 @@ def test_single_load_radix_route_selection_compiles_for_supported_targets(
     target, block_k, has_force
 ):
     _compile_route_kernel(
-        single_load_radix_select_packed_routes_kernel,
+        sparse_piper_single_load_radix_select_packed_routes_kernel,
         target,
         {"block_k": block_k, "has_force": has_force},
     )

@@ -10,16 +10,16 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from ...kernels.sparse_union_gluon import (
+from ...kernels._window_bounds import (
     _EMPTY_HASH_KEY,
+    _ID_SHARED,
     _compute_union_window_bounds,
     _count_valid_8keys,
     _load_union_item,
     _resolve_union_max_valid_blk,
     _store_union_8slots,
 )
-from .attention_helpers import (
-    _ID_SHARED,
+from ._attention_helpers import (
     _lds_load_4u32,
     _lds_store_b32_nowait,
     _wait_dscnt0,
@@ -105,7 +105,7 @@ def _hash_insert_amd(
 
 
 @gluon.jit
-def build_sparse_union_hash_amd_kernel(
+def trellis_kv_sparse_union_hash_amd_kernel(
     bt_ptr,
     nb_ptr,
     q_offsets_ptr,
@@ -292,4 +292,4 @@ def build_sparse_union_hash_amd_kernel(
     )  # fmt: skip
 
 
-__all__ = ["build_sparse_union_hash_amd_kernel"]
+__all__ = ["trellis_kv_sparse_union_hash_amd_kernel"]

@@ -306,8 +306,8 @@ def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
         return names
 
     gluon_launches = trace(operands, block_lengths)
-    assert gluon_launches.count(f"sparse_project_{operation}_nvidia_kernel") == 2
-    assert f"sparse_project_{operation}_triton_kernel" not in gluon_launches
+    assert gluon_launches.count(f"int8_sparse_piper_project_{operation}_nvidia_kernel") == 2
+    assert f"int8_sparse_piper_project_{operation}_kernel" not in gluon_launches
 
     unaligned_sequence = 256 if with_block_lengths else 193
     unaligned_lengths = (
@@ -319,13 +319,13 @@ def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
         "cuda", batch=2, sequence=unaligned_sequence, input_features=272, rotary_dim=96
     )
     triton_launches = trace(unaligned, unaligned_lengths)
-    assert f"sparse_project_{operation}_nvidia_kernel" not in triton_launches
-    assert f"sparse_project_{operation}_triton_kernel" in triton_launches
+    assert f"int8_sparse_piper_project_{operation}_nvidia_kernel" not in triton_launches
+    assert f"int8_sparse_piper_project_{operation}_kernel" in triton_launches
 
 
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 def test_sm120_tma_launches_use_descriptors_and_skip_empty_batches(monkeypatch, operation):
-    function = getattr(nv_launch, f"sparse_project_{operation}_nvidia_kernel")
+    function = getattr(nv_launch, f"int8_sparse_piper_project_{operation}_nvidia_kernel")
     kernel = MagicMock()
     monkeypatch.setattr(nv_launch, function.__name__, kernel)
     monkeypatch.setattr(torch.cuda, "device", lambda _device=None: nullcontext())
@@ -432,7 +432,7 @@ _TMA_DESCRIPTOR_SIGNATURE = (
 
 
 def _compile_sparse_kernel(architecture, operation, variant, *, input_features, use_tma):
-    function = getattr(nv_launch, f"sparse_project_{operation}_nvidia_kernel")
+    function = getattr(nv_launch, f"int8_sparse_piper_project_{operation}_nvidia_kernel")
     constants = {
         "input_features": input_features,
         "heads": 3,
@@ -698,8 +698,8 @@ def test_unaligned_projections_use_the_triton_fallback(operation, operand_index,
         torch.cuda.synchronize()
     finally:
         triton.knobs.runtime.launch_enter_hook.remove(hook)
-    assert f"sparse_project_{operation}_nvidia_kernel" not in launched
-    assert f"sparse_project_{operation}_triton_kernel" in launched
+    assert f"int8_sparse_piper_project_{operation}_nvidia_kernel" not in launched
+    assert f"int8_sparse_piper_project_{operation}_kernel" in launched
     for left, right in zip(actual, expected, strict=True):
         torch.testing.assert_close(left, right, rtol=0, atol=0)
 

@@ -31,6 +31,9 @@ from piper_kernels._triton._nvidia import gluon_int8 as linear_gluon
 from piper_kernels._triton._nvidia.gluon_int8 import (
     _accumulate as _accumulate_tiles,
 )
+from piper_kernels.attention._kernels.piper.gluon import (
+    round_to_int8,  # noqa: F401 - re-exported for downstream fusion kernels
+)
 from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
     SIGNED_HADAMARD_MASK,
 )
@@ -66,7 +69,7 @@ _GL_MMA_K = gl.constexpr(32)
 
 
 @gluon.jit
-def project_int8(
+def _project_int8(
     input_ptr,
     weight_ptr,
     input_rows,
@@ -114,13 +117,6 @@ def project_int8(
 def int8_scale(maximum):
     """Scale a group's absolute maximum onto the INT8 range, as the Triton launchers do."""
     return maximum / _GL_INT8_RANGE + _GL_SCALE_EPSILON
-
-
-@gluon.jit
-def round_to_int8(values):
-    """Round half away from zero and clamp to the symmetric INT8 range."""
-    rounded = values + 0.5 * gl.where(values >= 0, 1.0, -1.0)
-    return gl.maximum(-_GL_INT8_RANGE, gl.minimum(_GL_INT8_RANGE, rounded)).to(gl.int8)
 
 
 # Q/K feature placement. Accumulator column c holds feature c0->f0, c3->f1, c1->f2, c2->f3,
@@ -300,7 +296,7 @@ def project_rmsnorm_rope(
             positions = gl.minimum(positions, logical_sequence_length - 1)
             copy_positions = gl.minimum(copy_positions, logical_sequence_length - 1)
         columns = gl.arange(0, _GL_HEAD_DIM, COPY_ROWS)
-        accumulator = project_int8(
+        accumulator = _project_int8(
             input_ptr,
             weight_ptr,
             input_row_start + copy_positions,
@@ -422,7 +418,7 @@ def project_value_tiles(
         copy_positions = row_block * _GL_BLOCK_M + gl.arange(0, _GL_BLOCK_M, COPY_ROWS)
         if mask_rows:
             copy_positions = gl.minimum(copy_positions, logical_sequence_length - 1)
-        accumulator = project_int8(
+        accumulator = _project_int8(
             input_ptr,
             weight_ptr,
             input_row_start + copy_positions,

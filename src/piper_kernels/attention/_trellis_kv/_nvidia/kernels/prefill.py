@@ -10,16 +10,17 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from .attention_helpers import (
+from ...kernels._window_bounds import (
     _ID_SHARED,
     _compute_sparse_window_bounds,
+    _resolve_eff_max_pages,
+)
+from ._attention_helpers import (
     _compute_tile_window_bounds,
     _epilogue_coords,
-    _resolve_eff_max_pages,
     _store_direct_epilogue,
 )
-from .isa import sched_barrier, shared_address
-from .prefill_helpers import (
+from ._prefill_helpers import (
     _M1_SUB_BYTES,
     _M1_TILE_BLKS4,
     _M1_TILE_TOK,
@@ -43,10 +44,11 @@ from .prefill_helpers import (
     _unpack_burst_le4,
     _zero_burst_le4,
 )
+from .isa import sched_barrier, shared_address
 
 
 @gluon.jit(do_not_specialize=["split_k"])
-def trellis_prefill_m1_nvidia_kernel(
+def trellis_kv_prefill_m1_nvidia_kernel(
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32
@@ -401,4 +403,4 @@ def trellis_prefill_m1_nvidia_kernel(
     )  # fmt: skip
 
 
-__all__ = ["trellis_prefill_m1_nvidia_kernel"]
+__all__ = ["trellis_kv_prefill_m1_nvidia_kernel"]

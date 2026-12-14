@@ -324,7 +324,7 @@ def _finalize_safe_output(numerator, denominator, running_max, running_bias):
         "window_right",
     ]
 )
-def dense_piper_attention_amd_kernel(  # noqa: PLR0912, PLR0915
+def piper_attention_amd_kernel(  # noqa: PLR0912, PLR0915
     query_ptr,
     key_ptr,
     value_ptr,
@@ -653,4 +653,4 @@ def dense_piper_attention_amd_kernel(  # noqa: PLR0912, PLR0915
     )
 
 
-__all__ = ["dense_piper_attention_amd_kernel"]
+__all__ = ["piper_attention_amd_kernel"]

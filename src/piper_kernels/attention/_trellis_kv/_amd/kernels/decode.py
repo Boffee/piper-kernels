@@ -12,13 +12,16 @@ from triton.experimental.gluon import language as gl
 
 from piper_kernels.attention._kernels.piper._amd._wmma import int8_wmma, uint8_int8_wmma
 
-from .attention_helpers import (
+from ...kernels._window_bounds import (
     _ID_SHARED,
+    _compute_sparse_window_bounds,
+    _resolve_eff_max_pages,
+)
+from ._attention_helpers import (
     _add_qk8_pinned,
     _barrier_signal,
     _barrier_wait,
     _compute_dense_window_tile_bounds,
-    _compute_sparse_window_bounds_amd,
     _decode_raw_16elems_tokmajor,
     _exp_sum_pack_8_lds,
     _hoist_amd_consts,
@@ -31,7 +34,6 @@ from .attention_helpers import (
     _mask_8_scores,
     _online_softmax_update,
     _pack_u32x2,
-    _resolve_eff_max_pages,
     _resolve_tile_tokens_amd,
     _scale_mask_8_vopd,
     _swizzle_xor16_f32,
@@ -276,7 +278,7 @@ def _store_direct_acc8_pair(
 
 
 @gluon.jit
-def trellis_decode_m0_amd_kernel(
+def trellis_kv_decode_m0_amd_kernel(
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32
@@ -404,7 +406,7 @@ def trellis_decode_m0_amd_kernel(
         active_items = active_pages * PAGE_TOK
         total_tiles = (active_items + TILE_TOK - 1) // TILE_TOK
 
-    sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds_amd(
+    sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi = _compute_sparse_window_bounds(
         b, q_idx, q_offsets_ptr, q_offset_scalar, window_left, window_right,
         HAS_SPARSE_WINDOW, HAS_Q_OFFSETS, HAS_WIN_LEFT, HAS_WIN_RIGHT,
     )  # fmt: skip
@@ -617,4 +619,4 @@ def trellis_decode_m0_amd_kernel(
     gl.store(lse_ptr + lse_split_base, lse_val, mask=lse_mask)
 
 
-__all__ = ["trellis_decode_m0_amd_kernel"]
+__all__ = ["trellis_kv_decode_m0_amd_kernel"]

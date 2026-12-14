@@ -26,81 +26,6 @@ from .isa import (
     tid_i32,
 )
 
-_ID_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
-
-
-@gluon.jit
-def _resolve_eff_max_pages(
-    num_pages_ptr,
-    b,
-    max_pages,
-    IS_SPARSE_BLK4: gl.constexpr,
-    HAS_FROZEN_PAGE_CAP: gl.constexpr,
-):
-    """Clamp frozen logical page limit to ``num_pages[b]`` in sparse mode when capped."""
-    return (
-        gl.maximum(0, gl.minimum(gl.load(num_pages_ptr + b.to(gl.int64)).to(gl.int32), max_pages))
-        if (IS_SPARSE_BLK4 and HAS_FROZEN_PAGE_CAP)
-        else max_pages
-    )
-
-
-@gluon.jit
-def _compute_sparse_window_bounds(
-    b,
-    q_idx,
-    q_offsets_ptr,
-    q_offset_scalar,
-    window_left,
-    window_right,
-    HAS_SPARSE_WINDOW: gl.constexpr,
-    HAS_Q_OFFSETS: gl.constexpr,
-    HAS_WIN_LEFT: gl.constexpr,
-    HAS_WIN_RIGHT: gl.constexpr,
-):
-    """Compute ``(blk_lo, rem_lo, blk_hi, rem_hi)`` int32 bounds for MODE 0 sparse windows."""
-    zero32 = gl.zeros((), dtype=gl.int32)
-    if not HAS_SPARSE_WINDOW:
-        return zero32, zero32, zero32, zero32
-
-    zero64 = gl.zeros((), dtype=gl.int64)
-    q_off64 = (
-        gl.load(q_offsets_ptr + b.to(gl.int64)).to(gl.int64)
-        if HAS_Q_OFFSETS
-        else (zero64 + q_offset_scalar)
-    )
-    q_pos64 = q_off64 + q_idx.to(gl.int64)
-    max_blk64 = zero64 + 0x7FFFFFFF
-    max_tok64 = (max_blk64 << 2) | 3
-
-    if HAS_WIN_LEFT:
-        wl64 = zero64 + window_left
-        lo_all = q_pos64 <= 0
-        k_lo64 = gl.where(lo_all, zero64, q_pos64 - wl64)
-        lo_clamped = gl.maximum(zero64, k_lo64)
-        lo_oob = k_lo64 > max_tok64
-        sp_blk_lo = gl.where(lo_oob, max_blk64, lo_clamped >> 2).to(gl.int32)
-        sp_rem_lo = gl.where(lo_oob, zero64 + 4, lo_clamped & 3).to(gl.int32)
-    else:
-        sp_blk_lo = zero32
-        sp_rem_lo = zero32
-
-    if HAS_WIN_RIGHT:
-        wr64 = zero64 + window_right
-        hi_above_max = q_pos64 > max_tok64
-        headroom = gl.where(hi_above_max, zero64, max_tok64 - q_pos64)
-        hi_all = hi_above_max | (wr64 >= headroom)
-        k_hi64 = gl.where(hi_all, max_tok64, q_pos64 + wr64)
-        hi_neg = k_hi64 < 0
-        hi_clamped = gl.maximum(zero64, k_hi64)
-        sp_blk_hi = gl.where(hi_neg, zero64 - 1, hi_clamped >> 2).to(gl.int32)
-        sp_rem_hi = gl.where(hi_neg, zero64 - 1, hi_clamped & 3).to(gl.int32)
-    else:
-        sp_blk_hi = zero32
-        sp_rem_hi = zero32
-
-    return sp_blk_lo, sp_rem_lo, sp_blk_hi, sp_rem_hi
-
 
 @gluon.jit
 def _resolve_tok8(
@@ -792,23 +717,3 @@ def _update_running_denom(
         gl.fma(running_denom0, old_w0, quad_sum_f32(sum0) * cur_w0),
         gl.fma(running_denom1, old_w1, quad_sum_f32(sum1) * cur_w1),
     )
-
-
-__all__ = [
-    "_ID_SHARED",
-    "_compute_sparse_window_bounds",
-    "_compute_tile_window_bounds",
-    "_epilogue_coords",
-    "_load_q_chunk",
-    "_online_softmax_row",
-    "_pack_softmax_subtile",
-    "_pv_update_128d",
-    "_resolve_eff_max_pages",
-    "_resolve_tok8",
-    "_scale_mask_qk4",
-    "_softmax_pack_tile",
-    "_store_direct_epilogue",
-    "_store_qk4_smem",
-    "_store_swizzled_tok8",
-    "_update_running_denom",
-]

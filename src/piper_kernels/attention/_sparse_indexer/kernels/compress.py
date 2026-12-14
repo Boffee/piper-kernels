@@ -9,7 +9,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from ._common import _as_f32, _as_i64, _round_symmetric_i8
+from ._bounds import _as_f32, _as_i64, _round_symmetric_i8
 
 
 @triton.jit
@@ -172,7 +172,7 @@ def _commit_tail_for_batch(
 
 
 @triton.jit
-def compress_keys_kernel(
+def sparse_indexer_compress_keys_kernel(
     raw_k_ptr,
     tail_k_ptr,
     pooled_k_ptr,
@@ -352,7 +352,7 @@ def compress_keys_kernel(
 
 
 @triton.jit
-def finalize_tail_and_counts_kernel(
+def sparse_indexer_finalize_tail_and_counts_kernel(
     raw_k_ptr,
     tail_k_ptr,
     cos_ptr,

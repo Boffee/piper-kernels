@@ -23,9 +23,9 @@ from .kernels import (
     MAX_MERGE_WAVES,
     MERGE_STRIDE_FIELDS,
     REDUCE_NUM_WARPS,
-    merge_two_attention_waves_kernel,
-    quantize_key_k1024_kernel,
-    quantize_value_k1024_kernel,
+    piper_merge_two_waves_kernel,
+    piper_quantize_key_k1024_kernel,
+    piper_quantize_value_k1024_kernel,
 )
 from .validation import coalesce_4d_strides
 
@@ -87,7 +87,7 @@ def launch_quantize_key_k1024(operands: KeyPrepOperands, *, grouped: bool) -> No
     if batch == 0 or heads == 0 or chunk_count == 0:
         return
     with device_context(operands.key.device):
-        quantize_key_k1024_kernel[(chunk_count, heads, batch)](
+        piper_quantize_key_k1024_kernel[(chunk_count, heads, batch)](
             operands.key,
             operands.key_int8,
             operands.key_scale,
@@ -110,7 +110,7 @@ def launch_quantize_value_k1024(operands: ValuePrepOperands) -> None:
         return
     storage_key_length = operands.value_int8.shape[3]
     with device_context(operands.value.device):
-        quantize_value_k1024_kernel[(chunk_count, heads, batch)](
+        piper_quantize_value_k1024_kernel[(chunk_count, heads, batch)](
             operands.value,
             operands.value_int8,
             operands.value_scale_multiplier,
@@ -292,7 +292,7 @@ def launch_merge_attention_lse_chunk(
             ptr_args.extend((None, None))
 
     with device_context(out_dst.device):
-        merge_two_attention_waves_kernel[(total_rows,)](
+        piper_merge_two_waves_kernel[(total_rows,)](
             out_dst,
             lse_dst,
             *ptr_args,
@@ -441,7 +441,7 @@ def compile_merge_attention_lse(  # noqa: PLR0912 - static signature specializat
                 constants[field] = None
                 overrides[field] = "constexpr"
     merge_source = build_kernel_source(
-        merge_two_attention_waves_kernel,
+        piper_merge_two_waves_kernel,
         constants=constants,
         overrides=overrides,
     )

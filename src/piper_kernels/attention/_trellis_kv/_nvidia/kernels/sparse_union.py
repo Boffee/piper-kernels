@@ -10,15 +10,15 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from ...kernels.sparse_union_gluon import (
+from ...kernels._window_bounds import (
     _EMPTY_HASH_KEY,
+    _ID_SHARED,
     _compute_union_window_bounds,
     _count_valid_8keys,
     _load_union_item,
     _resolve_union_max_valid_blk,
     _store_union_8slots,
 )
-from .attention_helpers import _ID_SHARED
 from .isa import lds_v4_u32, shared_address, sts_u32, sts_v4_u32
 
 
@@ -167,7 +167,7 @@ def _load_count_8slots_v4(
 
 
 @gluon.jit
-def build_sparse_union_hash_nvidia_kernel(
+def trellis_kv_sparse_union_hash_nvidia_kernel(
     bt_ptr,
     nb_ptr,
     q_offsets_ptr,
@@ -321,4 +321,4 @@ def build_sparse_union_hash_nvidia_kernel(
         )  # fmt: skip
 
 
-__all__ = ["build_sparse_union_hash_nvidia_kernel"]
+__all__ = ["trellis_kv_sparse_union_hash_nvidia_kernel"]

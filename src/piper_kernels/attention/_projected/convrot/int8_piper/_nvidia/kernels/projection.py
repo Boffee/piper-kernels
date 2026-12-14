@@ -36,7 +36,7 @@ _DO_NOT_SPECIALIZE_QUERY = (*_DO_NOT_SPECIALIZE, "chunk_start", "query_sequence_
 
 
 @gluon.jit(do_not_specialize=_DO_NOT_SPECIALIZE_QUERY)
-def dense_project_query_nvidia_kernel(
+def int8_piper_project_query_nvidia_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -140,7 +140,7 @@ def dense_project_query_nvidia_kernel(
 
 
 @gluon.jit(do_not_specialize=_DO_NOT_SPECIALIZE)
-def dense_project_key_nvidia_kernel(
+def int8_piper_project_key_nvidia_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -198,7 +198,7 @@ def dense_project_key_nvidia_kernel(
 
 
 @gluon.jit(do_not_specialize=_DO_NOT_SPECIALIZE_VALUE)
-def dense_project_value_nvidia_kernel(
+def int8_piper_project_value_nvidia_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,

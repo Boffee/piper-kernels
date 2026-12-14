@@ -21,10 +21,10 @@ from ..contracts import (
     HashUnionPlan,
 )
 from .kernels import (
-    build_sparse_union_hash_nvidia_kernel,
-    trellis_decode_m0_nvidia_kernel,
-    trellis_prefill_m1_nvidia_kernel,
-    trellis_prefill_m1_ws_nvidia_kernel,
+    trellis_kv_decode_m0_nvidia_kernel,
+    trellis_kv_prefill_m1_nvidia_kernel,
+    trellis_kv_prefill_m1_ws_nvidia_kernel,
+    trellis_kv_sparse_union_hash_nvidia_kernel,
 )
 from .launch import (
     NvidiaEncoderLaunch,
@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     import torch
 
 _HASH_UNION_32K = HashUnionPlan(
-    kernel=build_sparse_union_hash_nvidia_kernel,
+    kernel=trellis_kv_sparse_union_hash_nvidia_kernel,
     kwargs=MappingProxyType(
         {
             "HASH_CAP": NVIDIA_SPARSE_UNION_HASH_CAP_32K,
@@ -64,7 +64,7 @@ _HASH_UNION_32K = HashUnionPlan(
     ),
 )
 _HASH_UNION_64K = HashUnionPlan(
-    kernel=build_sparse_union_hash_nvidia_kernel,
+    kernel=trellis_kv_sparse_union_hash_nvidia_kernel,
     kwargs=MappingProxyType(
         {
             "HASH_CAP": NVIDIA_SPARSE_UNION_HASH_CAP_64K,
@@ -82,11 +82,11 @@ def _frozen_pass(
 ) -> FrozenPassPlan:
     match cfg:
         case NvidiaDecodeM0Config():
-            kernel = trellis_decode_m0_nvidia_kernel
+            kernel = trellis_kv_decode_m0_nvidia_kernel
         case NvidiaPrefillM1WSConfig():
-            kernel = trellis_prefill_m1_ws_nvidia_kernel
+            kernel = trellis_kv_prefill_m1_ws_nvidia_kernel
         case NvidiaPrefillM1Config():
-            kernel = trellis_prefill_m1_nvidia_kernel
+            kernel = trellis_kv_prefill_m1_nvidia_kernel
     kwargs: dict[str, object] = {"NUM_WARPS": cfg.warps, "num_warps": cfg.warps}
     if cfg.maxnreg is not None:
         kwargs["maxnreg"] = cfg.maxnreg

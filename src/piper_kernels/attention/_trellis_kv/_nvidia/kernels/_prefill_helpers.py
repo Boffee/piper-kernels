@@ -16,7 +16,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from .attention_helpers import (
+from ._attention_helpers import (
     _load_q_chunk,
     _online_softmax_row,
     _pack_softmax_subtile,

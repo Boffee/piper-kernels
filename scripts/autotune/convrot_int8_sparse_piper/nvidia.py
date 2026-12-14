@@ -16,17 +16,17 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import
     tuning as nv_tuning,
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia.kernels import (
-    sparse_project_key_nvidia_kernel,
-    sparse_project_query_nvidia_kernel,
-    sparse_project_value_nvidia_kernel,
+    int8_sparse_piper_project_key_nvidia_kernel,
+    int8_sparse_piper_project_query_nvidia_kernel,
+    int8_sparse_piper_project_value_nvidia_kernel,
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.contracts import (
     ProjectionOperation,
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper.kernels import (
-    sparse_project_key_triton_kernel,
-    sparse_project_query_triton_kernel,
-    sparse_project_value_triton_kernel,
+    int8_sparse_piper_project_key_kernel,
+    int8_sparse_piper_project_query_kernel,
+    int8_sparse_piper_project_value_kernel,
 )
 
 from ..engine import (
@@ -47,14 +47,14 @@ _NV_SHAPES: tuple[SparseProjectionShape, ...] = (
 )
 
 _TRITON_KERNELS: dict[ProjectionOperation, object] = {
-    "query": sparse_project_query_triton_kernel,
-    "key": sparse_project_key_triton_kernel,
-    "value": sparse_project_value_triton_kernel,
+    "query": int8_sparse_piper_project_query_kernel,
+    "key": int8_sparse_piper_project_key_kernel,
+    "value": int8_sparse_piper_project_value_kernel,
 }
 _GLUON_KERNELS: dict[ProjectionOperation, object] = {
-    "query": sparse_project_query_nvidia_kernel,
-    "key": sparse_project_key_nvidia_kernel,
-    "value": sparse_project_value_nvidia_kernel,
+    "query": int8_sparse_piper_project_query_nvidia_kernel,
+    "key": int8_sparse_piper_project_key_nvidia_kernel,
+    "value": int8_sparse_piper_project_value_nvidia_kernel,
 }
 
 
