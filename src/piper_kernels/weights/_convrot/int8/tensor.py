@@ -16,19 +16,19 @@ from piper_kernels.weights._convrot.int8._quantization import (
     validate_storage,
 )
 from piper_kernels.weights._dispatch import (
-    ConcatSlotSpan,
     QuantizedWeight,
-    SliceSpan,
     SlotSpan,
     StoragePlan,
     StorageSlotSpec,
     WeightCapabilities,
     fixed_slot_slice_plans,
     is_slot_contiguous,
+    merge_slot_spec,
     require_untransposed,
     strided_2d_slot_span,
     validate_col_slice_bounds,
     validate_cpu_slot_mapping,
+    validate_empty_cpu_slots,
     validate_row_slice_bounds,
 )
 from piper_kernels.weights._matmul import register_matrix_ops
@@ -342,8 +342,17 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         return type(self).__tensor_unflatten__(tensors, metadata, None, None)
 
     @classmethod
-    def _concat_rows(cls, weights: Sequence[QuantizedWeight]) -> Self:
+    def _merge_dim0(cls, weights: Sequence[QuantizedWeight], *, stack: bool) -> Self:
         typed = cast("Sequence[ConvRotInt8Tensor]", weights)
+        if stack:
+            if any(w.act_per_tensor_scale is not None for w in typed):
+                raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
+            return cls(
+                torch.stack([w.qdata for w in typed], dim=0),
+                torch.stack([w.scale for w in typed], dim=0),
+                typed[0].group_size,
+                typed[0].dtype,
+            )
         _, metadata = typed[0].__tensor_flatten__()
         if len(typed) == 1:
             qdata = typed[0].qdata.clone(memory_format=torch.contiguous_format)
@@ -360,79 +369,43 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         return cls.__tensor_unflatten__(tensors, metadata, None, None)
 
     @classmethod
-    def _concat_slots(cls, weights: Sequence[QuantizedWeight]) -> Self:
-        return cls._concat_rows(weights)
-
-    @classmethod
-    def _stack_slots(cls, weights: Sequence[QuantizedWeight]) -> Self:
-        typed = cast("Sequence[ConvRotInt8Tensor]", weights)
-        if any(w.act_per_tensor_scale is not None for w in typed):
-            raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
-        qdata = torch.stack([w.qdata for w in typed], dim=0)
-        scale = torch.stack([w.scale for w in typed], dim=0)
-        return cls(qdata, scale, typed[0].group_size, typed[0].dtype)
-
-    @classmethod
-    def _cat_rows_plan(
+    def _merge_dim0_plan(
         cls,
         weights: Sequence[QuantizedWeight],
         *,
         cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
+        stack: bool,
     ) -> StoragePlan:
         typed = cast("Sequence[ConvRotInt8Tensor]", weights)
-        for idx, weight in enumerate(typed):
-            cs = None if cpu_slots is None else cpu_slots[idx]
-            validate_cpu_slot_mapping(weight, {} if cs is None else cs, operation="cat_plan")
-        act_scale = merge_act_per_tensor_scales(
-            [w.act_per_tensor_scale for w in typed], prefix=cls.__name__, clone=False
+        if stack and any(w.act_per_tensor_scale is not None for w in typed):
+            raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
+        validate_empty_cpu_slots(typed, cpu_slots, operation="stack_plan" if stack else "cat_plan")
+        act_scale = (
+            None
+            if stack
+            else merge_act_per_tensor_scales(
+                [w.act_per_tensor_scale for w in typed], prefix=cls.__name__, clone=False
+            )
         )
-        total_dim0 = sum(int(w.shape[0]) for w in typed)
-        parts: tuple[tuple[int, SliceSpan], ...] = tuple((i, None) for i in range(len(typed)))
         first = typed[0]
+        total_dim0 = len(typed) if stack else sum(int(w.shape[0]) for w in typed)
+        tail = 0 if stack else 1
         slots: dict[str, StorageSlotSpec] = {
-            "qdata": ConcatSlotSpan(parts, (total_dim0, *(int(d) for d in first.qdata.shape[1:]))),
-            "scale": ConcatSlotSpan(parts, (total_dim0, *(int(d) for d in first.scale.shape[1:]))),
+            "qdata": merge_slot_spec(
+                len(typed),
+                total_dim0=total_dim0,
+                tail_shape=tuple(int(d) for d in first.qdata.shape[tail:]),
+                stack=stack,
+            ),
+            "scale": merge_slot_spec(
+                len(typed),
+                total_dim0=total_dim0,
+                tail_shape=tuple(int(d) for d in first.scale.shape[tail:]),
+                stack=stack,
+            ),
         }
         if act_scale is not None:
             slots["act_per_tensor_scale"] = None
-        return StoragePlan(slots=slots, metadata=first._export_metadata())
-
-    @classmethod
-    def _cat_slots_plan(
-        cls,
-        weights: Sequence[QuantizedWeight],
-        *,
-        cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
-    ) -> StoragePlan:
-        return cls._cat_rows_plan(weights, cpu_slots=cpu_slots)
-
-    @classmethod
-    def _stack_slots_plan(
-        cls,
-        weights: Sequence[QuantizedWeight],
-        *,
-        cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
-    ) -> StoragePlan:
-        typed = cast("Sequence[ConvRotInt8Tensor]", weights)
-        if any(w.act_per_tensor_scale is not None for w in typed):
-            raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
-        for idx, weight in enumerate(typed):
-            cs = None if cpu_slots is None else cpu_slots[idx]
-            validate_cpu_slot_mapping(weight, {} if cs is None else cs, operation="stack_plan")
-        first = typed[0]
-        num_slots = len(typed)
-        q_inner = tuple(int(d) for d in first.qdata.shape)
-        s_inner = tuple(int(d) for d in first.scale.shape)
-        q_parts: tuple[tuple[int, SliceSpan], ...] = tuple(
-            (i, SlotSpan(0, (1, *q_inner))) for i in range(num_slots)
-        )
-        s_parts: tuple[tuple[int, SliceSpan], ...] = tuple(
-            (i, SlotSpan(0, (1, *s_inner))) for i in range(num_slots)
-        )
-        slots: dict[str, StorageSlotSpec] = {
-            "qdata": ConcatSlotSpan(q_parts, (num_slots, *q_inner)),
-            "scale": ConcatSlotSpan(s_parts, (num_slots, *s_inner)),
-        }
         return StoragePlan(slots=slots, metadata=first._export_metadata())
 
     def _require_matrix(self, operation: str) -> None:

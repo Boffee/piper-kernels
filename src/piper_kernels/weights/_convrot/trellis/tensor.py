@@ -52,12 +52,10 @@ from piper_kernels.weights.trellis._reference import (
 
 from ._structural import (
     concat_trellis_rows,
-    concat_trellis_slots,
+    merge_trellis_slots,
     plan_concat_trellis_rows,
-    plan_concat_trellis_slots,
-    plan_stack_trellis_slots,
+    plan_merge_trellis_slots,
     shard_trellis_weight,
-    stack_trellis_slots,
 )
 from .validation import (
     _canonicalize_storage_tensor,
@@ -1109,43 +1107,24 @@ class ConvRotTrellisTensor(QuantizedWeight):
         return shard_trellis_weight(self, dim, start, length)
 
     @classmethod
-    def _concat_rows(cls, weights: Sequence[QuantizedWeight]) -> Self:
-        return concat_trellis_rows(cls, cast("Sequence[Self]", weights))
+    def _merge_dim0(cls, weights: Sequence[QuantizedWeight], *, stack: bool) -> Self:
+        typed = cast("Sequence[Self]", weights)
+        if stack or typed[0].ndim == 3:
+            return merge_trellis_slots(cls, typed, stack=stack)
+        return concat_trellis_rows(cls, typed)
 
     @classmethod
-    def _concat_slots(cls, weights: Sequence[QuantizedWeight]) -> Self:
-        return concat_trellis_slots(cls, cast("Sequence[Self]", weights))
-
-    @classmethod
-    def _stack_slots(cls, weights: Sequence[QuantizedWeight]) -> Self:
-        return stack_trellis_slots(cls, cast("Sequence[Self]", weights))
-
-    @classmethod
-    def _cat_rows_plan(
+    def _merge_dim0_plan(
         cls,
         weights: Sequence[QuantizedWeight],
         *,
         cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
+        stack: bool,
     ) -> StoragePlan:
-        return plan_concat_trellis_rows(cls, cast("Sequence[Self]", weights), cpu_slots=cpu_slots)
-
-    @classmethod
-    def _cat_slots_plan(
-        cls,
-        weights: Sequence[QuantizedWeight],
-        *,
-        cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
-    ) -> StoragePlan:
-        return plan_concat_trellis_slots(cls, cast("Sequence[Self]", weights), cpu_slots=cpu_slots)
-
-    @classmethod
-    def _stack_slots_plan(
-        cls,
-        weights: Sequence[QuantizedWeight],
-        *,
-        cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
-    ) -> StoragePlan:
-        return plan_stack_trellis_slots(cls, cast("Sequence[Self]", weights), cpu_slots=cpu_slots)
+        typed = cast("Sequence[Self]", weights)
+        if stack or typed[0].ndim == 3:
+            return plan_merge_trellis_slots(cls, typed, cpu_slots=cpu_slots, stack=stack)
+        return plan_concat_trellis_rows(cls, typed, cpu_slots=cpu_slots)
 
 
 register_view_ops(ConvRotTrellisTensor)
