@@ -11,7 +11,7 @@ from typing import Any
 import torch
 import triton
 
-from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
     device_sm_count,
@@ -40,7 +40,7 @@ def _try_launch_splitk(
     target: AcceleratorTarget | None,
     compiler_options: Mapping[str, Any] | None,
 ) -> bool:
-    """Resolve Split-K and run 2-stage INT32 accumulation + reduction when beneficial."""
+    """Resolve Split-K and run single-launch INT32 accumulation + last-CTA reduction."""
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
     if not (0 < m <= INT8_SPLITK_MAX_ROWS and plan.gemm_group_m == 0 and n > 0 and k > 0):
@@ -59,8 +59,10 @@ def _try_launch_splitk(
     )
     if split_k <= 1:
         return False
+    dev = operands.input_qdata.device
+    resolved_target = target if target is not None else AcceleratorTarget.from_device(dev)
     accumulator_seed = splitk_accumulator_seed(
-        target,
+        resolved_target,
         rows=m,
         out_features=n,
         in_features=k,
@@ -71,36 +73,18 @@ def _try_launch_splitk(
         split_k=split_k,
     )
     out_cols = n * (2 if paired else 1)
-    partial = torch.empty(
-        (split_k, m, out_cols), device=operands.input_qdata.device, dtype=torch.int32
-    )
+    partial = torch.empty((split_k, m, out_cols), device=dev, dtype=torch.int32)
     m_tiles = triton.cdiv(m, plan.gemm_block_m)
     n_tiles = triton.cdiv(n, plan.gemm_block_n) * (2 if paired else 1)
-    reduce_block_n = kernels.INT8_SPLITK_REDUCE_BLOCK_N
-    reduce_tiles = triton.cdiv(n, reduce_block_n) * (2 if paired else 1)
+    done_cnt = acquire_last_cta_counters(dev, m_tiles * n_tiles)
     extra_options = {} if compiler_options is None else dict(compiler_options)
-    with device_context(operands.input_qdata.device):
+    with device_context(dev):
         kernels.int8_gemm_splitk_kernel[(m_tiles, n_tiles, split_k)](
             operands.input_qdata,
             operands.weight_qdata,
             operands.second_weight,
             partial,
-            m,
-            n,
-            k,
-            split_k,
-            block_m=plan.gemm_block_m,
-            block_n=plan.gemm_block_n,
-            block_k=plan.gemm_block_k,
-            paired=paired,
-            aligned_nk=n % plan.gemm_block_n == 0 and k % plan.gemm_block_k == 0,
-            accumulator_seed=accumulator_seed,
-            **extra_options,
-            num_stages=plan.gemm_num_stages,
-            num_warps=plan.gemm_num_warps,
-        )
-        kernels.int8_splitk_reduce_kernel[(reduce_tiles, m)](
-            partial,
+            done_cnt,
             operands.input_scale,
             operands.weight_scale,
             operands.bias if operands.bias is not None else operands.output,
@@ -109,14 +93,22 @@ def _try_launch_splitk(
             operands.output,
             m,
             n,
+            k,
             split_k,
             operands.output.stride(0),
-            block_n=reduce_block_n,
+            block_m=plan.gemm_block_m,
+            block_n=plan.gemm_block_n,
+            block_k=plan.gemm_block_k,
             has_bias=operands.bias is not None,
             paired=paired,
             second_has_bias=operands.second_bias is not None,
+            aligned_nk=n % plan.gemm_block_n == 0 and k % plan.gemm_block_k == 0,
             explicit_bias_fma=plan.gemm_explicit_bias_fma,
-            num_warps=4,
+            accelerator_backend=resolved_target.backend,
+            accumulator_seed=accumulator_seed,
+            **extra_options,
+            num_stages=plan.gemm_num_stages,
+            num_warps=plan.gemm_num_warps,
         )
     return True
 

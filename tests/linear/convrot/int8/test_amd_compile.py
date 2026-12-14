@@ -725,6 +725,7 @@ def _compile_amd_splitk_kernels(
     )
     assert warp_size == 32
     gpu_target = hip_target(architecture)
+    second_has_bias = paired and second_bias_ty is not None
     matmul_compiled = triton.compile(
         ASTSource(
             kernels.int8_gemm_splitk_kernel,
@@ -733,19 +734,31 @@ def _compile_amd_splitk_kernels(
                 "weight_ptr": "*i8",
                 "second_weight_ptr": "*i8",
                 "partial_ptr": "*i32",
+                "done_cnt_ptr": "*i32",
+                "input_scale_ptr": "*fp32",
+                "weight_scale_ptr": "*fp32",
+                "bias_ptr": output_ty if bias_ty is None else bias_ty,
+                "second_scale_ptr": "*fp32",
+                "second_bias_ptr": second_bias_ty if second_has_bias else output_ty,
+                "output_ptr": output_ty,
                 "m": "i32",
                 "n": "i32",
                 "k": "i32",
                 "split_k": "i32",
+                "output_row_stride": "i32",
             },
             constexprs={
                 "block_m": plan.gemm_block_m,
                 "block_n": plan.gemm_block_n,
                 "block_k": plan.gemm_block_k,
+                "has_bias": bias_ty is not None,
                 "paired": paired,
+                "second_has_bias": second_has_bias,
                 "aligned_nk": (
                     out_features % plan.gemm_block_n == 0 and in_features % plan.gemm_block_k == 0
                 ),
+                "explicit_bias_fma": False,
+                "accelerator_backend": "hip",
                 "accumulator_seed": accumulator_seed,
             },
         ),
@@ -756,7 +769,6 @@ def _compile_amd_splitk_kernels(
             **amd.gemm_compiler_options(),
         },
     )
-    second_has_bias = paired and second_bias_ty is not None
     reduce_compiled = triton.compile(
         ASTSource(
             kernels.int8_splitk_reduce_kernel,

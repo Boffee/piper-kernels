@@ -13,6 +13,7 @@ from _triton_inspection import capture_triton_launches
 from torch.nn import functional as F  # noqa: N812
 
 import piper_kernels.ops  # noqa: F401 - register ConvRot custom ops
+from piper_kernels._triton.runtime import LastCtaCounterPool, last_cta_counter_pool
 from piper_kernels.ops._linear._splitk import select_int8_split_k
 from piper_kernels.ops._linear.convrot.int8 import reference
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -185,7 +186,7 @@ def test_gpu_splitk_public_linear_launches_splitk_kernels() -> None:
         actual = F.linear(activation, weight)
 
     assert "int8_gemm_splitk_kernel" in launched
-    assert "int8_splitk_reduce_kernel" in launched
+    assert "int8_splitk_reduce_kernel" not in launched
 
     prepared_q, prepared_scale = torch.ops.piper_kernels.convrot_int8_prepare_input(activation, 256)
     expected = reference.linear_prepared(
@@ -242,12 +243,61 @@ def test_gpu_splitk_exact_integer_sum_matches_reference() -> None:
             input_q, input_scale, weight_q, weight_scale, None, torch.float32
         )
     assert "int8_gemm_splitk_kernel" in launched
-    assert "int8_splitk_reduce_kernel" in launched
+    assert "int8_splitk_reduce_kernel" not in launched
     expected = reference.linear_prepared(
         input_q.cpu(), input_scale.cpu(), weight_q.cpu(), weight_scale.cpu(), torch.float32, None
     ).cuda()
     assert torch.equal(actual, torch.full_like(actual, 8.0))
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not _TUNED_SPLITK_AVAILABLE,
+    reason="requires tuned INT8 Split-K target (gfx1201, SM8x, or SM120)",
+)
+@pytest.mark.parametrize("use_explicit_pool", [False, True])
+def test_gpu_splitk_graph_capture_and_replay(use_explicit_pool: bool) -> None:
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    if sm_count < 8:
+        pytest.skip("requires at least 8 SMs or WGPs for INT8 Split-K")
+    torch.manual_seed(418)
+    dev = torch.device("cuda", 0)
+    out_features, in_features = (512, 16384) if sm_count >= 16 else (256, 32768)
+    input_q = torch.randint(-127, 128, (4, in_features), device=dev, dtype=torch.int8)
+    input_scale = torch.rand((4,), device=dev, dtype=torch.float32) * 0.01
+    weight_q = torch.randint(-127, 128, (out_features, in_features), device=dev, dtype=torch.int8)
+    weight_scale = torch.rand((out_features,), device=dev, dtype=torch.float32) * 0.01
+    bias = torch.randn((out_features,), device=dev, dtype=torch.bfloat16) * 0.1
+
+    # Warm up compilation before graph capture.
+    _ = torch.ops.piper_kernels.convrot_int8_linear_prepared(
+        input_q, input_scale, weight_q, weight_scale, bias, torch.bfloat16
+    )
+    torch.cuda.synchronize(dev)
+
+    pool = LastCtaCounterPool(dev, capacity=256) if use_explicit_pool else None
+    graph = torch.cuda.CUDAGraph()
+    with last_cta_counter_pool(pool), torch.cuda.graph(graph):
+        out = torch.ops.piper_kernels.convrot_int8_linear_prepared(
+            input_q, input_scale, weight_q, weight_scale, bias, torch.bfloat16
+        )
+
+    for step in range(8):
+        input_q.fill_((step % 5) - 2)
+        graph.replay()
+        torch.cuda.synchronize(dev)
+        expected = reference.linear_prepared(
+            input_q.cpu(),
+            input_scale.cpu(),
+            weight_q.cpu(),
+            weight_scale.cpu(),
+            torch.bfloat16,
+            bias.cpu(),
+        ).to(dev)
+        torch.testing.assert_close(
+            out, expected, rtol=2 * torch.finfo(torch.bfloat16).eps, atol=1e-6
+        )
 
 
 @pytest.mark.gpu
