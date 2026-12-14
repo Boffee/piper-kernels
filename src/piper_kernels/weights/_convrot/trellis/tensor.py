@@ -50,7 +50,13 @@ from piper_kernels.weights.trellis._reference import (
     decode_variable_rows_reference,
 )
 
-from ._structural import concat_trellis_rows, plan_concat_trellis_rows, shard_trellis_weight
+from ._structural import (
+    concat_trellis_rows,
+    merge_trellis_slots,
+    plan_concat_trellis_rows,
+    plan_merge_trellis_slots,
+    shard_trellis_weight,
+)
 from .validation import (
     _canonicalize_storage_tensor,
     _materialize_uniform_row_offsets,
@@ -357,6 +363,34 @@ class ConvRotTrellisTensor(QuantizedWeight):
                 act_per_tensor_scale=self.act_per_tensor_scale,
                 slot_offsets=None,
                 transposed=not self.transposed,
+                uniform_bytes_per_block=self._uniform_bytes_per_block,
+            ),
+        )
+
+    def _unsqueeze_slot(self) -> Self:
+        """Promote a 2-D untransposed weight into a 1-slot 3-D view without reading payloads."""
+        self._require_matrix("unsqueeze")
+        if self.act_per_tensor_scale is not None:
+            raise ValueError("ConvRot Trellis 3-D weights do not support act_per_tensor_scale")
+        slot_offsets = _materialize_uniform_slot_offsets(1, 0, like=self.bitstreams)
+        row_offsets = (
+            self.row_offsets.unsqueeze(0)
+            if self._uniform_bytes_per_block is not None
+            else (self.row_offsets - self.row_offsets[:1]).unsqueeze(0)
+        )
+        return cast(
+            Self,
+            type(self)._wrap_unchecked(
+                torch.ops.aten.alias.default(self.bitstreams),
+                self.block_scales.unsqueeze(0),
+                self.scale.unsqueeze(0),
+                row_offsets,
+                self.block_size,
+                self.group_size,
+                self.dtype,
+                act_per_tensor_scale=None,
+                slot_offsets=slot_offsets,
+                transposed=False,
                 uniform_bytes_per_block=self._uniform_bytes_per_block,
             ),
         )
@@ -1073,17 +1107,24 @@ class ConvRotTrellisTensor(QuantizedWeight):
         return shard_trellis_weight(self, dim, start, length)
 
     @classmethod
-    def _concat_rows(cls, weights: Sequence[QuantizedWeight]) -> Self:
-        return concat_trellis_rows(cls, cast("Sequence[Self]", weights))
+    def _merge_dim0(cls, weights: Sequence[QuantizedWeight], *, stack: bool) -> Self:
+        typed = cast("Sequence[Self]", weights)
+        if stack or typed[0].ndim == 3:
+            return merge_trellis_slots(cls, typed, stack=stack)
+        return concat_trellis_rows(cls, typed)
 
     @classmethod
-    def _cat_rows_plan(
+    def _merge_dim0_plan(
         cls,
         weights: Sequence[QuantizedWeight],
         *,
         cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
+        stack: bool,
     ) -> StoragePlan:
-        return plan_concat_trellis_rows(cls, cast("Sequence[Self]", weights), cpu_slots=cpu_slots)
+        typed = cast("Sequence[Self]", weights)
+        if stack or typed[0].ndim == 3:
+            return plan_merge_trellis_slots(cls, typed, cpu_slots=cpu_slots, stack=stack)
+        return plan_concat_trellis_rows(cls, typed, cpu_slots=cpu_slots)
 
 
 register_view_ops(ConvRotTrellisTensor)

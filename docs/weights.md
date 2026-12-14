@@ -606,26 +606,39 @@ Variable-row `ConvRotTrellisTensor` sharding requires materialized `row_offsets`
 Direct narrow/slice views are unsupported. Distributed sharding,
 collectives, and multi-device orchestration live outside `piper_kernels`.
 
-## Concatenate quantized weights
+## Concatenate and stack quantized weights
 
-Compatible contiguous untransposed 2-D weights of the same concrete subclass can be merged along
-output rows (`dim=0` or `dim=-2`) using standard `torch.cat`, without dequantizing or requantizing:
+Compatible untransposed 2-D weights (`[out, in]`) or 3-D stacked weights (`[num_slots, out, in]`)
+of the same concrete subclass can be merged along `dim=0` (`dim=-2` for 2-D, `dim=-3` for 3-D)
+using standard `torch.cat`, promoted from 2-D to 1-slot 3-D via `weight.unsqueeze(0)` (`dim=0` or
+`dim=-3`), or stacked from 2-D into 3-D via `torch.stack(..., dim=0)` (`dim=0` or `dim=-3`),
+without dequantizing or requantizing:
 
 ```python
 qkv_weight = torch.cat([w_q, w_k, w_v], dim=0)
+stacked_experts = torch.stack(expert_weights, dim=0)
+experts_with_shared = torch.cat([routed_3d, shared_2d.unsqueeze(0)], dim=0)
 ```
 
-- Returns an owning contiguous copy (including for single-element lists) with exact quantized
-  parity; `ConvRotTrellisTensor` trims any trailing slack bytes from each input's `bitstreams`,
-  rebases `row_offsets` from `0`, and natively merges weights with different per-row bit-widths.
-- All inputs must share concrete subclass, `device`, logical `dtype`, `in_features`, quantization
-  metadata (`group_size`, and Trellis `block_size`), and optional `act_per_tensor_scale` presence
-  and storage (matching `linear_projections`).
-- `dim=1`/`dim=-1`, `out=`, transposed or non-2-D weights, and cross-format or mixed
-  dense/quantized lists raise `NotImplementedError`.
-- Both formats support `device="meta"` and standalone `FakeTensorMode`; `ConvRotInt8Tensor`
-  also supports `torch.cat` inside `torch.compile`, while `ConvRotTrellisTensor` rejects
-  `torch.cat` inside `torch.compile` (concatenate weights before compiling).
+- `torch.cat` and `torch.stack` return an owning contiguous copy (including for single-element
+  lists) with exact quantized parity; `ConvRotTrellisTensor` trims any trailing slack bytes and
+  outer-stride slab padding from each input's `bitstreams`, rebases `row_offsets` from `0`,
+  coalesces contiguous per-slot spans while enforcing 8-byte `slot_offsets` alignment for
+  `block_size == 256`, and natively auto-aligns mixed uniform + variable-row (or mixed-bpw
+  uniform) inputs into one variable-row output.
+- `weight.unsqueeze(0)` shares payload storage zero-copy (`ConvRotTrellisTensor` rebases 2-D
+  variable-row `row_offsets` to start at `0` on-device with zero host sync and synthesizes
+  `slot_offsets = [0]`). 2-D → 3-D promotion (`unsqueeze(0)`, `torch.stack`, `stack_plan`) rejects
+  `act_per_tensor_scale` since 3-D weights use dynamic per-row activation scaling only.
+- All `cat` / `stack` inputs must share concrete subclass, `ndim`, `device`, logical `dtype`,
+  non-`dim=0` shape, quantization metadata (`group_size`, and Trellis `block_size`), and (for 2-D
+  `cat`) optional `act_per_tensor_scale` presence and storage (matching `linear_projections`).
+- Non-`dim=0` axes, `out=`, transposed or 5-D weights, and cross-format or mixed dense/quantized
+  lists raise `NotImplementedError`; mixed `ndim` lists raise `ValueError`.
+- Both formats support `device="meta"`, standalone `FakeTensorMode`, and `unsqueeze(0)` inside
+  `torch.compile`; `ConvRotInt8Tensor` also supports `torch.cat` and `torch.stack` inside
+  `torch.compile`, while `ConvRotTrellisTensor` rejects `torch.cat` and `torch.stack` inside
+  `torch.compile` (concatenate/stack weights before compiling).
 
 ## Storage and checkpoint compatibility
 
@@ -674,11 +687,14 @@ row/column/slot-slicing, concatenation, layout-alignment, and transcoding bounda
   `slot_offsets`) on contiguous 3-D stacked weights.
 - `QuantizedWeight.cat_plan(weights, dim=0, cpu_slots=...)` computes a declarative `StoragePlan`
   (`ConcatSlotSpan` / `SlotSpan` / `None` / synthesized metadata `torch.Tensor` such as merged
-  `row_offsets`) for dim-0 concatenation of 2-D `meta` or real weights without reading payload
-  slots, and `weight.align_storage_layout_plan(target)` returns `None` when already aligned or a
-  declarative `StoragePlan` (e.g. uniform→variable-row `row_offsets` synthesis for
-  `ConvRotTrellisTensor`) so loaders can concatenate and align disk-backed checkpoints with zero
-  payload I/O.
+  `row_offsets` and 3-D `slot_offsets`) for dim-0 concatenation of 2-D or 3-D `meta` or real
+  weights without reading payload slots (auto-aligning mixed uniform + variable-row
+  `ConvRotTrellisTensor` inputs), `QuantizedWeight.stack_plan(weights, dim=0, cpu_slots=...)`
+  computes a zero-I/O `StoragePlan` stacking one or more 2-D weights into 3-D `[num_slots, out,
+  in]` (covering both `E`-expert stacking and 1-slot 2-D→3-D promotion), and
+  `weight.align_storage_layout_plan(target)` returns `None` when already aligned or a declarative
+  `StoragePlan` (e.g. uniform→variable-row `row_offsets` synthesis for `ConvRotTrellisTensor`) so
+  loaders can concatenate, stack, and align disk-backed checkpoints with zero payload I/O.
 - `weight.align_storage_layout(target)` validates format, metadata, and storage-layout
   compatibility against another untransposed `QuantizedWeight` (including cross-device `meta`
   targets) and returns a weight sharing `weight`'s underlying storage aligned to `target`'s
@@ -690,8 +706,8 @@ row/column/slot-slicing, concatenation, layout-alignment, and transcoding bounda
   compatible same-device GPU target storage in place on the active stream while
   retaining no references to source scratch (`ConvRotTrellisTensor → ConvRotInt8Tensor`).
 
-Same-shape `view`/`view_as`, transposes, and matching `as_strided` views share
-storage, alongside same-layout `copy_` and `is_pinned`/`pin_memory`; slices and
+Same-shape `view`/`view_as`, 2-D→3-D `unsqueeze(0)`, transposes, and matching `as_strided` views
+share storage, alongside same-layout `copy_` and `is_pinned`/`pin_memory`; slices and other
 shape-changing views are unsupported. Transposed weights only support activation
 GEMMs (`mm`/`addmm`/`matmul` with linear `alpha=beta=1` and vector bias; no
 `.contiguous()`, in-place updates, or `F.linear` reuse).
