@@ -15,7 +15,7 @@ See [supported accelerators](../README.md#supported-accelerators) and
 [installation](../README.md#installation) for hardware targets and platform setup.
 Weight construction, CPU storage/offload, `dequantize`, and `F.embedding` are
 separate from quantized compute execution: quantized `F.linear`, `ffn`, `moe_ffn`,
-`F.conv3d`, and in-place weight updates require **NVIDIA SM8x/SM12x** or **AMD RDNA4
+`F.conv3d`, and in-place weight updates require **NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`)** or **AMD RDNA4
 (`gfx1200`/`gfx1201`)**, and raise `ValueError` on CPU or unsupported GPUs.
 
 ## Run a ConvRot INT8 linear
@@ -179,7 +179,7 @@ interleaved `[num_slots, record_stride]` 1-DMA offload pool), wrapped zero-copy 
 `from_quantized` or `from_storage`.
 
 Plain 3-D floating-point weights (`torch.Tensor` with FP16, BF16, or FP32 dtype and arbitrary
-positive `hidden_size` / `intermediate_size`) execute on NVIDIA SM8x/SM12x or AMD RDNA4
+positive `hidden_size` / `intermediate_size`) execute on NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) or AMD RDNA4
 (`gfx1200`/`gfx1201`) via a gather-free grouped Triton GEMM kernel with
 `torch.compile(fullgraph=True, dynamic=True)` and CUDA/HIP Graph support (raising `ValueError` on
 CPU or unsupported GPUs before mutating `out`, while still supporting CPU staging/wrapping and
@@ -188,7 +188,7 @@ CPU or unsupported GPUs before mutating `out`, while still supporting CPU stagin
 3-D `ConvRotInt8Tensor` weights use `int8` `[num_slots, out, in]` `qdata`, `float32` per-row
 `scale` (`[num_slots, out, 1]`, with `[num_slots, out]` also accepted by `from_quantized`),
 `group_size` in `{16, 64, 256}`, and widths up to `131_071` so INT32 accumulators
-never wrap; execution requires NVIDIA SM8x/SM12x or AMD RDNA4 (`gfx1200`/`gfx1201`) (raising
+never wrap; execution requires NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) or AMD RDNA4 (`gfx1200`/`gfx1201`) (raising
 `ValueError` on CPU or unsupported GPUs).
 
 3-D `ConvRotTrellisTensor` weights store `uint8` fixed-point block scales (`m_b = code & 63`)
@@ -217,7 +217,7 @@ bytes are safe (`m_b = code & 63`), `row_offsets[:, 0] == 0`, each variable-row 
 slot's `(in / block_size) · row_offsets[s, out]` must fit within `bitstreams.numel() -
 slot_offsets[s]`, and `slot_offsets` must be non-negative, 8-byte aligned for `block_size == 256`
 (`slot_offsets[s] % 8 == 0`) or 4-byte aligned for smaller block sizes (`slot_offsets[s] % 4 == 0`),
-and within `bitstreams.numel()`. At runtime on NVIDIA SM8x/SM12x and AMD RDNA4
+and within `bitstreams.numel()`. At runtime on NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4
 (`gfx1200`/`gfx1201`), all batch sizes match `ConvRotInt8` W8A8 semantics (decoding directly from
 packed 1-D `slot_offsets` slabs via fused Gluon W8A8 GEMV for decode/batched and Gluon SMEM/LDS
 MMA/WMMA for prefill, falling back to a bounded INT8 scratch workspace for ineligible shapes;
@@ -428,7 +428,7 @@ an optional FP32 scalar `act_per_tensor_scale` on 2-D weights across storage tra
 transpose, sharding, and `ConvRotInt8Tensor` transcoding (direct `F.linear` continues to
 run dynamic W8A8), and supports `dequantize()` (decoding the exact canonical Fix8+Rnd INT8
 weights bit-exact with `ConvRotInt8Tensor`) and transposed `mm`/`addmm`/`matmul` on GPU;
-all batch sizes on NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`) run dynamic W8A8
+all batch sizes on NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`) run dynamic W8A8
 matching `ConvRotInt8` (directly from packed bitstreams via fused Gluon W8A8 kernels, with
 bounded scratch-decoded INT8 fallback for remaining shapes; CPU and unsupported GPU
 execution raises `ValueError`, while CPU storage, sharding, `dequantize()`, and row-only
@@ -469,7 +469,7 @@ For `ConvRotTrellisTensor.from_quantized` and `from_storage`, non-negative cumul
 constant-stride multiples of `max(4, block_size // 16)` in
 `[max(4, block_size // 8), 3 * block_size // 4]`), and bitstream capacity are caller
 preconditions (validatable offline on CPU via `validate_cpu_slots`).
-Non-empty `ConvRotTrellisTensor.from_hp` encoding requires an NVIDIA SM8x/SM12x GPU (`>= 64 KiB`
+Non-empty `ConvRotTrellisTensor.from_hp` encoding requires an NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) GPU (`>= 64 KiB`
 opt-in shared memory) and validates finite input weights and raw Hessians. GPU decoding and
 execution require a supported Triton GPU and support prescaled INT8 in-place
 `ConvRotInt8Tensor` refills via `empty_active` / `transcode_into`;
@@ -571,7 +571,7 @@ q, k, v = linear_projections(x, [(w_q, b_q), (w_k, b_k), (w_v, b_v)])
   FP32-accumulated `h_res @ x + h_post * branch_out` (supporting zero-extra-VRAM in-place
   `out=x` updates; eager validates aliasing/overlap while `torch.compile` treats non-aliasing
   as a caller precondition matching `rms_norm`).
-- On NVIDIA SM8x/SM12x and AMD RDNA4 (`gfx1200`/`gfx1201`), 2-D and 3-D `ConvRotTrellisTensor`
+- On NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and AMD RDNA4 (`gfx1200`/`gfx1201`), 2-D and 3-D `ConvRotTrellisTensor`
   weights prepare the exact same dynamic rotated INT8 `(int8, float32)` snapshot
   (`format="convrot_int8"`) as dynamic 2-D and 3-D `ConvRotInt8Tensor` weights with matching
   `group_size`. A single `prepare_input` call can be passed directly as `input` to `linear`,

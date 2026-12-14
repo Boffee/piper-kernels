@@ -12,8 +12,6 @@ import torch
 SUPPORTED_NVIDIA_ARCHITECTURES: tuple[str, ...] = ("sm80", "sm86", "sm89", "sm120", "sm121")
 SUPPORTED_AMD_ARCHITECTURES: tuple[str, ...] = ("gfx1200", "gfx1201")
 SUPPORTED_AMD_PLATFORMS: tuple[str, ...] = ("linux", "win32")
-# Deprecated alias retained temporarily for unmigrated Waves 2-3 callers; delete in Wave 4.
-GFX120X_ARCHITECTURES = SUPPORTED_AMD_ARCHITECTURES
 
 GFX1201_INT8_ACCUMULATOR_SEED = 0x155555
 GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION = 4096
@@ -139,48 +137,6 @@ class AcceleratorTarget:
             return None
         return _MAX_SHARED_MEM_BYTES[self.architecture]
 
-    # Legacy family/capability helpers retained temporarily for unmigrated Waves 2-3 callers;
-    # delete in Wave 4 once all features use explicit target capabilities and ARCH_TUNINGS lookups.
-
-    def is_architecture(self, *architectures: str) -> bool:
-        """Match one of the exact canonical architecture names."""
-        return self.architecture is not None and self.architecture in (
-            _normalize_architecture(architecture) for architecture in architectures
-        )
-
-    def is_hip_architecture(self, *architectures: str) -> bool:
-        """Match one of the exact canonical AMD HIP architecture names."""
-        return self.is_amd_hip and self.is_architecture(*architectures)
-
-    @property
-    def cuda_capability(self) -> tuple[int, int] | None:
-        """Return the CUDA compute capability encoded by an ``smXX`` architecture."""
-        if not self.is_nvidia_cuda or self.architecture is None:
-            return None
-        encoded = self.architecture.removeprefix("sm")
-        if encoded == self.architecture or not encoded.isdecimal():
-            return None
-        capability = int(encoded)
-        return divmod(capability, 10)
-
-    def is_cuda_capability(self, major: int, minor: int | None = None) -> bool:
-        """Match a CUDA compute-capability family or exact target."""
-        capability = self.cuda_capability
-        if capability is None:
-            return False
-        target_major, target_minor = capability
-        return target_major == major and (minor is None or target_minor == minor)
-
-    def cuda_capability_at_least(self, major: int, minor: int = 0) -> bool:
-        """Return whether this is a CUDA target at or above a capability."""
-        capability = self.cuda_capability
-        return capability is not None and capability >= (major, minor)
-
-    @property
-    def is_sm12x(self) -> bool:
-        """Return whether this target is a consumer Blackwell SM12x CUDA GPU."""
-        return self.is_cuda_capability(12)
-
 
 def int8_accumulator_seed_for_width(
     reduction_width: int,
@@ -211,7 +167,7 @@ def gfx1201_int8_accumulator_seed(
     RX 9070 XT. Kernels subtract the seed in INT32 before scaling; each INT8 product
     contributes at most ``128 * 128``, bounding the overflow-safe reduction width.
     """
-    if not target.is_hip_architecture("gfx1201"):
+    if not (target.backend == "hip" and target.architecture == "gfx1201"):
         return 0
     return int8_accumulator_seed_for_width(reduction_width, output_tiles)
 

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from piper_kernels._triton import targets as targets_mod
 from piper_kernels._triton.targets import (
     GFX1201_INT8_ACCUMULATOR_SEED,
     GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION,
@@ -28,7 +29,6 @@ def test_cpu_supports_no_accelerator_features() -> None:
     assert not target.is_amd_hip
     assert not target.is_known_architecture
     assert not target.is_supported
-    assert not target.is_sm12x
     assert not target.supports_tma
     assert not target.supports_pdl
     assert not target.supports_uint8_int8_mma
@@ -67,7 +67,6 @@ def test_nvidia_explicit_accelerator_capabilities(
     arch = f"sm{capability[0]}{capability[1]}"
 
     assert target == AcceleratorTarget(backend="cuda", architecture=arch)
-    assert target.cuda_capability == capability
     assert target.is_nvidia_cuda
     assert not target.is_amd_hip
     assert target.is_known_architecture is supported
@@ -117,39 +116,46 @@ def test_amd_platform_and_tuning_resolution(
     )
 
 
-def test_cuda_capability_matching_distinguishes_family_and_exact_target() -> None:
-    target = AcceleratorTarget(backend="cuda", architecture="SM121")
+def test_explicit_target_normalization_and_retired_family_helpers() -> None:
+    target = AcceleratorTarget(backend="CUDA", architecture=" SM121:xnack- ")
 
-    assert target.architecture == "sm121"
-    assert target.is_architecture("sm121")
-    assert not target.is_architecture("sm120", "gfx1201")
-    assert target.is_cuda_capability(12)
-    assert target.is_cuda_capability(12, 1)
-    assert target.cuda_capability_at_least(12)
-    assert target.cuda_capability_at_least(8, 9)
-    assert not target.is_cuda_capability(12, 0)
-    assert not target.is_cuda_capability(11)
-    assert not target.cuda_capability_at_least(12, 2)
+    assert target == AcceleratorTarget(backend="cuda", architecture="sm121")
     assert target.supports_uint8_int8_mma
     assert target.supports_tma
     assert target.supports_pdl
-    assert not AcceleratorTarget(backend="hip").is_cuda_capability(12)
-    assert not AcceleratorTarget(backend="hip").cuda_capability_at_least(7, 5)
-    for arch, sm12x_expected, supported_expected in (
+    assert not AcceleratorTarget(backend="hip").supports_tma
+    assert not AcceleratorTarget(backend="hip").supports_pdl
+    for arch, supported, tma_pdl in (
         ("sm70", False, False),
         ("sm75", False, False),
-        ("sm80", False, True),
-        ("sm86", False, True),
+        ("sm80", True, False),
+        ("sm86", True, False),
         ("sm87", False, False),
-        ("sm89", False, True),
+        ("sm89", True, False),
         ("sm90", False, False),
         ("sm100", False, False),
         ("sm120", True, True),
         ("sm121", True, True),
+        ("sm122", False, False),
     ):
         cuda_target = AcceleratorTarget(backend="cuda", architecture=arch)
-        assert cuda_target.is_sm12x is sm12x_expected
-        assert cuda_target.is_supported is supported_expected
+        assert cuda_target.is_known_architecture is supported
+        assert cuda_target.is_supported is supported
+        assert cuda_target.supports_uint8_int8_mma is supported
+        assert cuda_target.supports_tma is tma_pdl
+        assert cuda_target.supports_pdl is tma_pdl
+
+    # Retired arch-family helpers and legacy aliases must stay deleted.
+    for retired_attr in (
+        "cuda_capability",
+        "cuda_capability_at_least",
+        "is_architecture",
+        "is_cuda_capability",
+        "is_hip_architecture",
+        "is_sm12x",
+    ):
+        assert not hasattr(AcceleratorTarget, retired_attr)
+    assert not hasattr(targets_mod, "GFX120X_ARCHITECTURES")
 
 
 def test_compiler_target_normalizes_architecture_identity() -> None:
@@ -160,10 +166,9 @@ def test_compiler_target_normalizes_architecture_identity() -> None:
         target = AcceleratorTarget.from_compiler_target(
             SimpleNamespace(backend="hip", arch=architecture)
         )
-        other_architecture = "gfx1201" if architecture == "gfx1200" else "gfx1200"
         assert target == AcceleratorTarget(backend="hip", architecture=architecture)
-        assert target.is_architecture(architecture)
-        assert not target.is_architecture(other_architecture)
+        assert target.is_amd_hip
+        assert target.is_known_architecture
 
 
 def test_rocm_preserves_normalized_architecture_without_nvidia_features(
@@ -184,19 +189,10 @@ def test_rocm_preserves_normalized_architecture_without_nvidia_features(
     target = AcceleratorTarget.from_device(device)
     assert target == AcceleratorTarget(backend="hip", architecture="gfx1201")
     assert target.is_amd_hip
-    assert target.is_architecture("gfx1200", "gfx1201")
-    assert target.is_hip_architecture("gfx1200", "gfx1201")
-    assert target.is_hip_architecture("gfx1201")
-    assert not target.is_hip_architecture("gfx1200")
-    assert not AcceleratorTarget(backend="hip", architecture="gfx1250").is_hip_architecture(
-        "gfx1200", "gfx1201"
-    )
-    assert not AcceleratorTarget(backend="cuda", architecture="gfx1201").is_hip_architecture(
-        "gfx1200", "gfx1201"
-    )
+    assert target.is_known_architecture
     assert not target.is_nvidia_cuda
-    assert not target.is_sm12x
-    assert target.cuda_capability is None
+    assert not target.supports_tma
+    assert not target.supports_pdl
     assert not target.supports_uint8_int8_mma
 
 

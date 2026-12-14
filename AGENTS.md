@@ -2,7 +2,7 @@
 
 Reusable GPU inference operators, quantized weight formats (`from_hp`/storage), and
 single-node Triton collectives for **Python 3.14**, **PyTorch 2.15**, and **Triton 3.9**
-(verify `triton.__version__`), targeting consumer GPUs: **NVIDIA SM8x/SM12x** and
+(verify `triton.__version__`), targeting consumer GPUs: **NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`)** and
 **AMD RDNA4 (`gfx1200`/`gfx1201`)** on Linux and 64-bit Windows.
 
 ## Communication
@@ -35,7 +35,7 @@ Match rigor to blast radius, following the one-way layer graph and fire doors en
   folder's `backend.py`/`tuning.py` seam, and keep hardware-arch predicates inside
   `_nvidia/`/`_amd/`). Share API (`ops.py`), validation, `reference.py`, and host
   orchestration (`dispatch.py`) once; freely split vendor entry points (`backend.py`),
-  Triton-free tuning (`tuning.py`, legacy `policy.py`), raw ISA (`isa.py`), and
+  Triton-free tuning (`tuning.py`), raw ISA (`isa.py`), and
   perf-critical compute kernels into `_nvidia/` and `_amd/`.
 
 ## Stop and ask before inventing machinery

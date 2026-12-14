@@ -30,16 +30,16 @@ without Inductor FX passes.
 
 1. **Front door (`ops.py`):** Public signature, docstring, and `custom_op` / `register_fake`.
 2. **Bouncer (`validation.py`):** Validates shapes, dtypes, devices, and aliasing once in Python.
-3. **Orchestration (`dispatch.py`, legacy `driver.py`/`triton.py`):** Shared Python chunking, scratch buffers, and coarse vendor routing.
-4. **Vendor backend (`_nvidia/backend.py`, `_amd/backend.py`) & tuning (`tuning.py`, legacy `policy.py`):** Single vendor entry point plus Triton-free GPU schedule selection.
+3. **Orchestration (`dispatch.py`):** Shared Python chunking, scratch buffers, and coarse vendor routing.
+4. **Vendor backend (`_nvidia/backend.py`, `_amd/backend.py`) & tuning (`tuning.py`):** Single vendor entry point plus Triton-free GPU schedule selection.
 5. **Compute kernels (`kernels/`, `_nvidia/`, `_amd/`):** Triton/Gluon kernels wrapped in `device_context`.
 
 ### Where things live today
 
 | Area | Owns | Notes |
 |---|---|---|
-| `attention/` | `piper_attention`, `projected_attention`, `prepare_attention_qkv`, `SparsePiperAttention`, `TrellisKVPagePool` / `trellis_attention_decode`, `SparseIndexerKeyCache` / `sparse_indexer_topk`, `merge_attention_lse`, coarse residual | `_qkv_prepare/`, `_sparse_indexer/`, and `_trellis_kv/` are newer standalone features; `_convrot_int8_*` carries legacy cross-feature debt (don't copy its layout). |
-| `ops/` | `prepare_input`, `linear_*`, `ffn`, `moe_ffn`, `moe_router`, `conv3d`, `rms_norm`, `hc_gate_mix`, `hc_prepare`, `mhc_prepare`, `mhc_combine`, `causal_conv1d`, `gated_delta_net`, `softplus_decay_gates` | `_linear/convrot/int8/` and `_moe/` carry legacy debt; Hyper-Connections ops live in `_hyper_connections/` (keep `_recurrent/` focused on recurrent/sequence ops). |
+| `attention/` | `piper_attention`, `projected_attention`, `prepare_attention_qkv`, `SparsePiperAttention`, `TrellisKVPagePool` / `trellis_attention_decode`, `SparseIndexerKeyCache` / `sparse_indexer_topk`, `merge_attention_lse`, coarse residual | Standalone 4-role features (`_piper/`, `_sparse_piper/`, `_qkv_prepare/`, `_sparse_indexer/`, `_trellis_kv/`) plus `_projected/` orchestrating dense/sparse ConvRot projections. |
+| `ops/` | `prepare_input`, `linear_*`, `ffn`, `moe_ffn`, `moe_router`, `conv3d`, `rms_norm`, `hc_gate_mix`, `hc_prepare`, `mhc_prepare`, `mhc_combine`, `causal_conv1d`, `gated_delta_net`, `softplus_decay_gates` | All tuned ops follow the 4-role layout; Hyper-Connections ops live in `_hyper_connections/` (keep `_recurrent/` focused on recurrent/sequence ops). |
 | `weights/` | `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, `QuantizedWeight`, sharding, `weights.trellis` codec | Generic `from_hp` encoding lives here; calibration capture and model planners live outside this repo. |
 | `collectives/` | Single-node (2–4 GPU) Triton collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `barrier`) over `CollectiveMailbox` | Self-contained Layer 1 domain (depends only on Layer 0). |
 | `cache/` | GPU-driven pinned-host ↔ device fixed-slot caches (`SlotCache`, `TieredSlab`, `slot_cache_storage_specs`, `WavePlan`, `cache_fetch_`, `cache_plan_waves_`, `cache_stage_wave_`, `cache_put_`, `cache_rebalance_`) | Self-contained Layer 1 domain (depends only on Layer 0). |

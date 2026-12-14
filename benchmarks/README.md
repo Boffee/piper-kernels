@@ -111,7 +111,7 @@ Record clock/power settings and validate each architecture independently.
 
 Offline GPU schedule tuning lives in the Model C autotuner under
 [scripts/autotune/](../scripts/autotune/) (covering dense Piper Attention, ConvRot
-INT8, Trellis linear/KV, MoE, and supporting operators across NVIDIA SM8x/SM12x and
+INT8, Trellis linear/KV, MoE, and supporting operators across NVIDIA (`sm80`/`sm86`/`sm89`/`sm120`/`sm121`) and
 AMD RDNA4):
 
 ```shell
