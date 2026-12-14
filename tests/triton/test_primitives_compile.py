@@ -31,21 +31,31 @@ def _last_cta_reduce_probe_kernel(
     expected_arrivals,
     dim: tl.constexpr,
     accelerator_backend: tl.constexpr,
+    reset_on_last: tl.constexpr = False,
 ):
     d = tl.arange(0, dim)
     tl.store(buf_ptr + d, d.to(tl.float32), cache_modifier=".cg")
-    if arrive_last_cta(cnt_ptr, expected_arrivals, accelerator_backend):
+    if arrive_last_cta(
+        cnt_ptr, expected_arrivals, accelerator_backend, reset_on_last=reset_on_last
+    ):
         vals = tl.load(buf_ptr + d, cache_modifier=".cg")
         tl.store(buf_ptr + dim + d, vals)
 
 
 @pytest.mark.parametrize("arch", [89, 120])
-def test_arrive_last_cta_nvidia_ptx_lowers_cg_barrier_and_acq_rel_atomic(arch: int) -> None:
+@pytest.mark.parametrize("reset_on_last", [False, True])
+def test_arrive_last_cta_nvidia_ptx_lowers_cg_barrier_and_acq_rel_atomic(
+    arch: int, reset_on_last: bool
+) -> None:
     compiled = triton.compile(
         ASTSource(
             _last_cta_reduce_probe_kernel,
             {"buf_ptr": "*fp32", "cnt_ptr": "*i32", "expected_arrivals": "i32"},
-            constexprs={"dim": 128, "accelerator_backend": "cuda"},
+            constexprs={
+                "dim": 128,
+                "accelerator_backend": "cuda",
+                "reset_on_last": reset_on_last,
+            },
         ),
         target=GPUTarget("cuda", arch, 32),
         options={"num_warps": 4},
@@ -53,20 +63,33 @@ def test_arrive_last_cta_nvidia_ptx_lowers_cg_barrier_and_acq_rel_atomic(arch: i
     ptx = compiled.asm["ptx"]
     assert "st.global.cg." in ptx
     assert "bar.sync" in ptx
-    assert "atom.global.gpu.acq_rel.add.u32" in ptx
+    add_pos = ptx.find("atom.global.gpu.acq_rel.add.u32")
+    assert add_pos != -1
     assert "s_wait_storecnt" not in ptx
+    if reset_on_last:
+        exch_pos = ptx.find("atom.global.gpu.relaxed.exch.b32")
+        assert exch_pos > add_pos
+        # Relaxed reset must not insert a redundant CTA barrier after the arrival branch.
+        assert ptx.count("bar.sync") == 2
+    else:
+        assert "exch.b32" not in ptx
 
 
 @_HIP
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
+@pytest.mark.parametrize("reset_on_last", [False, True])
 def test_arrive_last_cta_amd_amdgcn_drains_global_stores_before_barrier_and_atomic(
-    arch: str,
+    arch: str, reset_on_last: bool
 ) -> None:
     compiled = triton.compile(
         ASTSource(
             _last_cta_reduce_probe_kernel,
             {"buf_ptr": "*fp32", "cnt_ptr": "*i32", "expected_arrivals": "i32"},
-            constexprs={"dim": 128, "accelerator_backend": "hip"},
+            constexprs={
+                "dim": 128,
+                "accelerator_backend": "hip",
+                "reset_on_last": reset_on_last,
+            },
         ),
         target=GPUTarget("hip", arch, 32),
         options={"num_warps": 4, **lds_only_fence_options(True)},
@@ -80,6 +103,14 @@ def test_arrive_last_cta_amd_amdgcn_drains_global_stores_before_barrier_and_atom
     assert atomic_pos != -1, "expected device-scope global atomic add"
     assert wait_pos < barrier_pos < atomic_pos
     assert "scope:SCOPE_DEV" in amdgcn
+    if reset_on_last:
+        swap_pos = amdgcn.find("global_atomic_swap_b32")
+        assert swap_pos > atomic_pos
+        swap_line = amdgcn[swap_pos:].splitlines()[0]
+        assert "scope:SCOPE_DEV" in swap_line
+        assert amdgcn.count("s_barrier_signal -1") == 2
+    else:
+        assert "global_atomic_swap_b32" not in amdgcn
 
 
 @triton.jit

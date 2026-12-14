@@ -1,6 +1,8 @@
 """Device capability and launch context do not depend on the caller's current GPU."""
 
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import triton
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 from piper_kernels._triton import runtime, targets
 
@@ -171,3 +174,317 @@ def test_triton_version_matches_installed_triton() -> None:
 
 def test_runtime_reexports_triton_free_device_sm_count() -> None:
     assert runtime.device_sm_count is targets.device_sm_count
+
+
+# ---------------------------------------------------------------------------
+# Reusable last-CTA arrival counter rings (pure-CPU lifecycle & capture tests)
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_counter_device(monkeypatch, *, base_dev_idx: int, zeros_hook=None):
+    """Build a mock accelerator module backed by CPU tensors for deterministic pool tests."""
+    state = SimpleNamespace(
+        current_dev=base_dev_idx,
+        streams={base_dev_idx: 0},
+        capturing=False,
+        omit_stream_handle=False,
+        zeros_calls=[],
+    )
+    real_zeros = torch.zeros
+
+    @contextmanager
+    def guard(device):
+        prev = state.current_dev
+        state.current_dev = prev if device.index is None else int(device.index)
+        try:
+            yield
+        finally:
+            state.current_dev = prev
+
+    def fake_zeros(size, *, dtype=None, device=None, **kwargs):
+        if zeros_hook is not None:
+            zeros_hook(size, dtype, device)
+        state.zeros_calls.append((tuple(size), dtype, device))
+        return real_zeros(size, dtype=dtype, device=torch.device("cpu"), **kwargs)
+
+    def fake_current_stream(dev_idx=None):
+        if state.omit_stream_handle:
+            return SimpleNamespace()
+        resolved = state.current_dev if dev_idx is None else int(dev_idx)
+        return SimpleNamespace(cuda_stream=state.streams.get(resolved, 0))
+
+    dev_mod = SimpleNamespace(
+        device=guard,
+        current_device=lambda: state.current_dev,
+        current_stream=fake_current_stream,
+        is_current_stream_capturing=lambda: state.capturing,
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda _device: dev_mod)
+    monkeypatch.setattr(torch, "zeros", fake_zeros)
+    return state
+
+
+def test_acquire_last_cta_counters_validates_count_and_handles_host_devices(monkeypatch) -> None:
+    unexpected = Mock(side_effect=AssertionError("host/meta device should not query driver"))
+    monkeypatch.setattr(torch, "get_device_module", unexpected)
+
+    for bad in (True, False, 1.5, "4"):
+        with pytest.raises(TypeError, match="count must be an integer"):
+            runtime.acquire_last_cta_counters(torch.device("cpu"), bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="count must be >= 0"):
+        runtime.acquire_last_cta_counters(torch.device("cpu"), -1)
+
+    # Plain negative int must still raise ValueError under torch.compiler.is_compiling().
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    with pytest.raises(ValueError, match="count must be >= 0"):
+        runtime.acquire_last_cta_counters(torch.device("cpu"), -1)
+    monkeypatch.undo()
+    monkeypatch.setattr(torch, "get_device_module", unexpected)
+
+    empty = runtime.acquire_last_cta_counters(torch.device("cpu"), 0)
+    assert empty.shape == (0,)
+    assert empty.dtype is torch.int32
+    assert empty.device.type == "cpu"
+
+    cpu_cnt = runtime.acquire_last_cta_counters(torch.device("cpu"), 16)
+    assert cpu_cnt.shape == (16,)
+    assert cpu_cnt.dtype is torch.int32
+    assert torch.equal(cpu_cnt, torch.zeros((16,), dtype=torch.int32))
+
+    meta_cnt = runtime.acquire_last_cta_counters(torch.device("meta"), 8)
+    assert meta_cnt.shape == (8,)
+    assert meta_cnt.dtype is torch.int32
+    assert meta_cnt.device.type == "meta"
+    unexpected.assert_not_called()
+
+
+def test_acquire_last_cta_counters_bypasses_pool_in_fake_tensor_mode() -> None:
+    with FakeTensorMode():
+        cnt_a = runtime.acquire_last_cta_counters(torch.device("cuda:0"), 32)
+        cnt_b = runtime.acquire_last_cta_counters(torch.device("cuda:0"), 32)
+        assert isinstance(cnt_a, FakeTensor)
+        assert isinstance(cnt_b, FakeTensor)
+        assert cnt_a.shape == (32,)
+        assert cnt_a.dtype is torch.int32
+        assert cnt_a.untyped_storage()._cdata != cnt_b.untyped_storage()._cdata
+
+
+def test_acquire_last_cta_counters_ping_pongs_four_disjoint_slots_and_handles_oversized(
+    monkeypatch,
+) -> None:
+    dev_idx = 21
+    state = _make_fake_counter_device(monkeypatch, base_dev_idx=dev_idx)
+    dev = torch.device("cuda", dev_idx)
+
+    # First 4 acquisitions allocate one 4-slot pool (16384/slot) and return 4 disjoint slices.
+    slices = [runtime.acquire_last_cta_counters(dev, 16) for _ in range(4)]
+    assert len(state.zeros_calls) == 1
+    assert state.zeros_calls[0][0] == (4, 16384)
+    offsets = [s.storage_offset() for s in slices]
+    assert len(set(offsets)) == 4
+    base_ptr = slices[0].untyped_storage().data_ptr()
+    assert all(s.untyped_storage().data_ptr() == base_ptr for s in slices)
+    assert all(not s.is_inference() for s in slices)
+
+    # 5th acquisition wraps back to slot 0 with zero new allocations, up to capacity 16384.
+    fifth = runtime.acquire_last_cta_counters(dev, 16384)
+    assert len(state.zeros_calls) == 1
+    assert fifth.shape == (16384,)
+    assert fifth.storage_offset() == offsets[0]
+
+    # Oversized counts bypass the stream pool cleanly without replacing the pooled slab.
+    huge = runtime.acquire_last_cta_counters(dev, 20000)
+    assert len(state.zeros_calls) == 2
+    assert state.zeros_calls[1][0] == (20000,)
+    assert huge.shape == (20000,)
+    assert huge.untyped_storage().data_ptr() != base_ptr
+
+    # Subsequent pooled request still reuses the original slab.
+    pooled_again = runtime.acquire_last_cta_counters(dev, 16)
+    assert len(state.zeros_calls) == 2
+    assert pooled_again.untyped_storage().data_ptr() == base_ptr
+
+
+def test_acquire_last_cta_counters_never_aliases_eager_ring_during_capture(monkeypatch) -> None:
+    dev_idx = 23
+    state = _make_fake_counter_device(monkeypatch, base_dev_idx=dev_idx)
+    dev = torch.device("cuda", dev_idx)
+
+    # Warm up eager stream 0 and side stream 101.
+    state.streams[dev_idx] = 0
+    s0_warm = runtime.acquire_last_cta_counters(dev, 64)
+    state.streams[dev_idx] = 101
+    s101_warm = runtime.acquire_last_cta_counters(dev, 64)
+    assert len(state.zeros_calls) == 2
+    assert s0_warm.untyped_storage().data_ptr() != s101_warm.untyped_storage().data_ptr()
+
+    # Without an explicit LastCtaCounterPool, graph capture must NOT alias eager stream rings
+    # (prevents races when graphs replay across streams or concurrently).
+    state.capturing = True
+    state.streams[dev_idx] = 101
+    cap_a = runtime.acquire_last_cta_counters(dev, 64)
+    cap_b = runtime.acquire_last_cta_counters(dev, 64)
+    assert len(state.zeros_calls) == 4
+    assert state.zeros_calls[-2][0] == (64,)
+    assert state.zeros_calls[-1][0] == (64,)
+    assert cap_a.untyped_storage().data_ptr() != s101_warm.untyped_storage().data_ptr()
+    assert cap_a.untyped_storage().data_ptr() != cap_b.untyped_storage().data_ptr()
+
+    # Streams without a native handle also fall back cleanly without poisoning the pool.
+    state.capturing = False
+    state.omit_stream_handle = True
+    no_handle_a = runtime.acquire_last_cta_counters(dev, 64)
+    no_handle_b = runtime.acquire_last_cta_counters(dev, 64)
+    assert len(state.zeros_calls) == 6
+    assert no_handle_a.untyped_storage().data_ptr() != no_handle_b.untyped_storage().data_ptr()
+
+
+def test_last_cta_counter_pool_provides_zero_memset_capture_lane(monkeypatch) -> None:
+    dev_idx = 24
+    state = _make_fake_counter_device(monkeypatch, base_dev_idx=dev_idx)
+    dev = torch.device("cuda", dev_idx)
+
+    for bad in (True, False, 1.5, "4"):
+        with pytest.raises(TypeError, match="capacity must be an integer"):
+            runtime.LastCtaCounterPool(dev, capacity=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="capacity must be >= 1"):
+        runtime.LastCtaCounterPool(dev, capacity=0)
+
+    # Creating a pool inside capture is rejected immediately.
+    state.capturing = True
+    with pytest.raises(RuntimeError, match="outside CUDA/HIP Graph capture"):
+        runtime.LastCtaCounterPool(dev, capacity=128)
+    state.capturing = False
+
+    pool = runtime.LastCtaCounterPool(dev, capacity=128)
+    assert len(state.zeros_calls) == 1
+    assert state.zeros_calls[0][0] == (4, 128)
+    assert pool.device == dev
+    assert pool.capacity == 128
+
+    # During capture under last_cta_counter_pool(pool), zero new allocations occur.
+    state.capturing = True
+    with runtime.last_cta_counter_pool(pool):
+        cap_slices = [runtime.acquire_last_cta_counters(dev, 32) for _ in range(5)]
+        assert len(state.zeros_calls) == 1
+        assert len({s.storage_offset() for s in cap_slices[:4]}) == 4
+        assert cap_slices[4].storage_offset() == cap_slices[0].storage_offset()
+
+        # Over-capacity or wrong-device requests fall back cleanly without touching pool.
+        over = runtime.acquire_last_cta_counters(dev, 256)
+        assert len(state.zeros_calls) == 2
+        assert over.shape == (256,)
+        other_dev = runtime.acquire_last_cta_counters(torch.device("cuda", dev_idx + 1), 32)
+        assert len(state.zeros_calls) == 3
+        assert other_dev.shape == (32,)
+
+        # Passing None temporarily unbinds the pool.
+        with runtime.last_cta_counter_pool(None):
+            unbound = runtime.acquire_last_cta_counters(dev, 32)
+            assert len(state.zeros_calls) == 4
+            assert (
+                unbound.untyped_storage().data_ptr() != cap_slices[0].untyped_storage().data_ptr()
+            )
+
+
+def test_acquire_last_cta_counters_caps_pooled_streams_per_device(monkeypatch) -> None:
+    dev_idx = 26
+    state = _make_fake_counter_device(monkeypatch, base_dev_idx=dev_idx)
+    dev = torch.device("cuda", dev_idx)
+
+    for sid in range(1, 34):
+        state.streams[dev_idx] = sid
+        _ = runtime.acquire_last_cta_counters(dev, 16)
+    assert len(state.zeros_calls) == 33
+    assert all(call[0] == (4, 16384) for call in state.zeros_calls)
+
+    # Stream 34 exceeds the 33-stream per-device cap and falls back to fresh zeros without caching.
+    state.streams[dev_idx] = 34
+    overflow_a = runtime.acquire_last_cta_counters(dev, 16)
+    overflow_b = runtime.acquire_last_cta_counters(dev, 16)
+    assert len(state.zeros_calls) == 35
+    assert state.zeros_calls[-2][0] == (16,)
+    assert state.zeros_calls[-1][0] == (16,)
+    assert overflow_a.untyped_storage().data_ptr() != overflow_b.untyped_storage().data_ptr()
+
+
+def test_acquire_last_cta_counters_allocates_outside_lock_and_recovers_from_oom(
+    monkeypatch,
+) -> None:
+    dev_a, dev_b = 27, 28
+    in_alloc = threading.Event()
+    release_alloc = threading.Event()
+    fail_once = {"armed": True}
+
+    def hook(_size, _dtype, device):
+        if device == torch.device("cuda", dev_a):
+            if fail_once["armed"]:
+                fail_once["armed"] = False
+                raise RuntimeError("simulated OOM")
+            in_alloc.set()
+            assert release_alloc.wait(timeout=5.0), "lock held across allocation deadlocked"
+
+    state = _make_fake_counter_device(monkeypatch, base_dev_idx=dev_a, zeros_hook=hook)
+    state.streams[dev_b] = 0
+
+    # First call hits simulated OOM and must leave zero partial state.
+    with pytest.raises(RuntimeError, match="simulated OOM"):
+        runtime.acquire_last_cta_counters(torch.device("cuda", dev_a), 16)
+
+    # Second call blocks inside torch.zeros on dev_a; dev_b must still succeed concurrently
+    # (proves the global lock is NOT held across GPU allocation).
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(runtime.acquire_last_cta_counters, torch.device("cuda", dev_a), 16)
+        assert in_alloc.wait(timeout=5.0)
+        cnt_b = runtime.acquire_last_cta_counters(torch.device("cuda", dev_b), 16)
+        assert cnt_b.shape == (16,)
+        release_alloc.set()
+        cnt_a = fut_a.result(timeout=5.0)
+        assert cnt_a.shape == (16,)
+        assert cnt_a.untyped_storage().data_ptr() != cnt_b.untyped_storage().data_ptr()
+
+
+def test_acquire_last_cta_counters_is_thread_safe_across_distinct_streams(monkeypatch) -> None:
+    dev_idx = 29
+    tls = threading.local()
+    real_zeros = torch.zeros
+    zeros_count = 0
+    zeros_lock = threading.Lock()
+
+    @contextmanager
+    def guard(_device):
+        yield
+
+    def fake_zeros(size, *, dtype=None, device=None, **kwargs):
+        nonlocal zeros_count
+        with zeros_lock:
+            zeros_count += 1
+        return real_zeros(size, dtype=dtype, device=torch.device("cpu"), **kwargs)
+
+    dev_mod = SimpleNamespace(
+        device=guard,
+        current_device=lambda: dev_idx,
+        current_stream=lambda _dev_idx=None: SimpleNamespace(cuda_stream=getattr(tls, "sid", 0)),
+        is_current_stream_capturing=lambda: False,
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda _device: dev_mod)
+    monkeypatch.setattr(torch, "zeros", fake_zeros)
+    dev = torch.device("cuda", dev_idx)
+
+    def worker(sid: int) -> tuple[int, set[int]]:
+        tls.sid = sid
+        ptrs: set[int] = set()
+        offsets: set[int] = set()
+        for _ in range(16):
+            cnt = runtime.acquire_last_cta_counters(dev, 16)
+            ptrs.add(cnt.untyped_storage().data_ptr())
+            offsets.add(cnt.storage_offset())
+        assert len(ptrs) == 1
+        return next(iter(ptrs)), offsets
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(worker, range(100, 108)))
+
+    assert zeros_count == 8
+    assert len({ptr for ptr, _ in results}) == 8
+    assert all(len(offsets) == 4 for _, offsets in results)
