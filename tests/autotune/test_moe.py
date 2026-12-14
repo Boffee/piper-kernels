@@ -1,4 +1,4 @@
-"""CPU tests for MoE Model C autotune stages, search spaces, spill probes, and observability."""
+"""CPU tests for MoE and MoE router Model C autotune stages, spill probes, and observability."""
 
 from __future__ import annotations
 
@@ -11,10 +11,14 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._moe import contracts
+from piper_kernels.ops._moe_router.contracts import MoERouterInputs
 from scripts.autotune import engine
 from scripts.autotune.moe import _harness as moe_harness
 from scripts.autotune.moe import amd as amd_moe_stages
 from scripts.autotune.moe import nvidia as nv_moe_stages
+from scripts.autotune.moe_router import _harness as router_harness
+from scripts.autotune.moe_router import amd as amd_router_stages
+from scripts.autotune.moe_router import nvidia as nv_router_stages
 
 from ._helpers import all_stage_candidates, assert_stage_distinguishes_all_candidates
 
@@ -513,3 +517,75 @@ def test_moe_autotune_stages_distinguish_all_candidates(
 
         for stage_defn in engine.select_stages(["moe"], target=target):
             assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)
+
+
+def test_moe_router_autotune_stages_distinguish_all_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify every moe_router autotune stage distinguishes all active candidates on all GPUs."""
+    cpu = torch.device("cpu")
+    nv_stages_all = (
+        nv_router_stages.TC,
+        nv_router_stages.SIMT,
+        nv_router_stages.TOPK,
+        nv_router_stages.USE_PDL,
+    )
+    amd_stages_all = (amd_router_stages.TC, amd_router_stages.SIMT, amd_router_stages.TOPK)
+    targets = (
+        (AcceleratorTarget("cuda", "sm80"), 108, nv_stages_all),
+        (AcceleratorTarget("cuda", "sm86"), 80, nv_stages_all),
+        (AcceleratorTarget("cuda", "sm89"), 128, nv_stages_all),
+        (AcceleratorTarget("cuda", "sm120"), 170, nv_stages_all),
+        (AcceleratorTarget("cuda", "sm121"), 48, nv_stages_all),
+        (AcceleratorTarget("hip", "gfx1200"), 28, amd_stages_all),
+        (AcceleratorTarget("hip", "gfx1201"), 32, amd_stages_all),
+    )
+
+    for target, num_sms, stages in targets:
+        captured: list[Any] = []
+
+        def _capture_router(
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            *,
+            top_k: int,
+            num_shared_experts: int = 0,
+            shared_gate_weight: torch.Tensor | None = None,
+            backend: Any,
+            _t: AcceleratorTarget = target,
+            _sms: int = num_sms,
+            _out: list[Any] = captured,
+            **_kwargs: Any,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            plan = backend.plan(
+                _t,
+                MoERouterInputs(
+                    rows=int(x.shape[0]),
+                    num_experts=int(weight.shape[0]),
+                    hidden_size=int(x.shape[-1]),
+                    top_k=top_k,
+                    num_shared_experts=num_shared_experts,
+                    num_shared_gates=(
+                        int(shared_gate_weight.shape[0]) if shared_gate_weight is not None else 0
+                    ),
+                    is_same_16bit=(
+                        x.dtype in (torch.float16, torch.bfloat16) and weight.dtype is x.dtype
+                    ),
+                    has_fp32_routed_weight=weight.dtype is torch.float32,
+                    has_fp32_shared_gate=(
+                        shared_gate_weight is not None and shared_gate_weight.dtype is torch.float32
+                    ),
+                ),
+                num_sms=_sms,
+            )
+            _out.append(plan)
+            empty_i32 = torch.empty((1,), dtype=torch.int32)
+            empty_f32 = torch.empty((1,), dtype=torch.float32)
+            return empty_i32, empty_f32, torch.empty((1,), dtype=torch.int8), empty_f32
+
+        monkeypatch.setattr(router_harness, "moe_router_dispatch", _capture_router)
+
+        for stage_defn in stages:
+            assert_stage_distinguishes_all_candidates(
+                stage_defn, target, captured, shapes=(stage_defn.shapes[0],), device=cpu
+            )

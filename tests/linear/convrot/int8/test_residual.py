@@ -4,19 +4,30 @@ from dataclasses import replace
 
 import pytest
 import torch
-from _accelerators import exact_sm120_available, mock_cuda_target, sm8x_available
+from _accelerators import (
+    exact_gfx1201_available,
+    exact_sm120_available,
+    mock_cuda_target,
+    mock_rocm_target,
+    sm8x_available,
+)
 from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 
 from piper_kernels import _residual
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
+from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 
-pytestmark = [
-    pytest.mark.gpu,
-    pytest.mark.skipif(
-        not (exact_sm120_available() or sm8x_available()),
-        reason="requires NVIDIA SM8x or SM120",
-    ),
-]
+amd_backend = amd_backend_mod.BACKEND
+
+_gpu_nvidia = pytest.mark.skipif(
+    not (exact_sm120_available() or sm8x_available()),
+    reason="requires NVIDIA SM8x or SM120",
+)
+_gpu_gfx1201 = pytest.mark.skipif(
+    not exact_gfx1201_available(),
+    reason="requires ROCm gfx1201",
+)
 
 
 def _expected_gluon_residual_kernel_name() -> str:
@@ -27,8 +38,8 @@ def _expected_gluon_residual_kernel_name() -> str:
     )
 
 
-def _case(dtype, rows, width, features, kind, bias_dtype):
-    torch.manual_seed(301)
+def _case(dtype, rows, width, features, kind, bias_dtype, *, seed: int = 301):
+    torch.manual_seed(seed)
     start = 17
     total = start + rows + 9
     qdata = torch.randint(-127, 128, (rows, width), device="cuda", dtype=torch.int8)
@@ -60,40 +71,25 @@ def _clone_residual(residual):
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize(
-    ("rows", "width", "features", "kind", "bias_dtype"),
-    [
-        (64, 256, 128, "gated", None),
-        (64, 256, 128, "two", None),
-        (129, 192, 97, "gated", torch.float32),
-        (129, 192, 97, "two", torch.float16),
-        (32, 128, 64, "gated", torch.bfloat16),
-        (1024, 256, 2560, "gated", None),
-        (1024, 256, 2560, "two", torch.float32),
-        (2305, 272, 1025, "two", torch.float16),
-    ],
-)
-def test_residual_projection_preserves_math_and_storage(
-    dtype, rows, width, features, kind, bias_dtype
-):
-    args, residual, start = _case(dtype, rows, width, features, kind, bias_dtype)
+def _verify_residual_projection(
+    args,
+    residual,
+    start: int,
+    *,
+    require_exact_residual: bool,
+) -> list[str]:
     original_base = residual.base.clone()
     original_output = residual.output.clone()
-    qdata, scales, weight, weight_scales, bias, _ = args
-    dispatch = int8_dispatch.require_linear_backend(qdata)
-    plan = dispatch.default_execution_plan(weight, rows=rows)
-    expected_gluon = (
-        plan.gemm_kernel in ("gluon_tma", "gluon_async_copy") and dtype is not torch.float32
-    )
-    gluon_kernel_name = _expected_gluon_residual_kernel_name()
+    qdata, scales, weight, weight_scales, bias, dtype = args
+    rows, features = qdata.shape[0], weight.shape[0]
+    backend = int8_dispatch.require_linear_backend(qdata)
     # Double precision supplies an independent oracle for integer accumulation,
     # dequantization, and the residual arithmetic before the final storage cast.
     projection = (qdata.double() @ weight.double().T) * scales.double()[:, None]
     projection *= weight_scales.double().T
     if bias is not None:
         projection += bias.double()
-    materialized = dispatch.linear_prepared(*args)
+    materialized = backend.linear_prepared(*args)
     torch.testing.assert_close(
         materialized,
         projection.to(dtype),
@@ -114,10 +110,10 @@ def test_residual_projection_preserves_math_and_storage(
         * residual.gate[residual.gate_indices[start : start + rows]].double()
     ).to(dtype)
     with capture_triton_launches() as launched:
-        actual = dispatch.linear_prepared_residual(*args[:-1], residual, row_offset=start)
+        actual = backend.linear_prepared_residual(*args[:-1], residual, row_offset=start)
     assert actual.data_ptr() == residual.output.view(-1, features)[start:].data_ptr()
     torch.testing.assert_close(actual, wanted, atol=2e-5, rtol=max(2e-5, torch.finfo(dtype).eps))
-    if dtype is not torch.float32:
+    if require_exact_residual:
         torch.testing.assert_close(residual.output, expected, atol=0, rtol=0)
     actual_rows = residual.output.view(-1, features)
     original_rows = original_output.view(-1, features)
@@ -127,50 +123,42 @@ def test_residual_projection_preserves_math_and_storage(
     )
     if residual.reusable is not None:
         torch.testing.assert_close(residual.base, original_base, rtol=0, atol=0)
-    if expected_gluon:
-        assert launched == [gluon_kernel_name]
-    else:
-        assert gluon_kernel_name not in launched
-    if dtype is torch.float32 or (not exact_sm120_available() and not expected_gluon):
-        assert "residual_add_kernel" in launched
-    else:
-        assert "residual_add_kernel" not in launched
+    return launched
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_fused_residual_preserves_projection_rounding(dtype):
-    qdata = torch.ones((64, 128), device="cuda", dtype=torch.int8)
-    weight = torch.ones_like(qdata)
-    scale = torch.ones(64, device="cuda")
-    weight_scale = torch.full((64, 1), 1.0002 / 128, device="cuda")
-    dispatch = int8_dispatch.require_linear_backend(qdata)
+def _verify_projection_rounding(dtype: torch.dtype, *, rows: int, features: int) -> None:
+    qdata = torch.ones((rows, 128), device="cuda", dtype=torch.int8)
+    weight = torch.ones((features, 128), device="cuda", dtype=torch.int8)
+    scale = torch.ones(rows, device="cuda")
+    weight_scale = torch.full((features, 1), 1.0002 / 128, device="cuda")
+    backend = int8_dispatch.require_linear_backend(qdata)
     # A unit gate keeps the product exact, so only projection rounding decides the sum.
     residual = _residual.ResidualAdd(
-        torch.full((64, 64), -1.0, device="cuda", dtype=dtype),
-        torch.ones(1, 64, device="cuda", dtype=dtype),
-        torch.zeros(64, device="cuda", dtype=torch.int64),
+        torch.full((rows, features), -1.0, device="cuda", dtype=dtype),
+        torch.ones(1, features, device="cuda", dtype=dtype),
+        torch.zeros(rows, device="cuda", dtype=torch.int64),
         False,
     )
     args = (qdata, scale, weight, weight_scale, None, dtype)
-    rounded = dispatch.linear_prepared(*args)
+    rounded = backend.linear_prepared(*args)
     assert torch.equal(rounded, torch.ones_like(rounded))
-    actual = dispatch.linear_prepared_residual(*args[:-1], residual)
+    actual = backend.linear_prepared_residual(*args[:-1], residual)
     torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("kind", ["gated", "two"])
-def test_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
-    args, residual, start = _case(torch.bfloat16, 129, 192, 97, kind, torch.float32)
-    dispatch = int8_dispatch.require_linear_backend(args[0])
-    mock_cuda_target(monkeypatch, (9, 0))
-    reference = _clone_residual(residual)
-    projection = dispatch.linear_prepared(*args)
+def _verify_fallback_residual_semantics(
+    backend,
+    args,
+    residual,
+    start: int,
+    projection,
+    reference,
+) -> None:
     rows, features = projection.shape
-    _residual.apply_residual_add_triton(projection, reference, start)
     scratch = torch.full((rows, features + 8), float("nan"), device="cuda", dtype=args[-1])[:, 4:-4]
     output = residual.output.view(-1, features)[start : start + rows]
     with capture_triton_launches() as launched:
-        actual = dispatch.linear_prepared_residual(
+        actual = backend.linear_prepared_residual(
             *args[:-1],
             residual,
             row_offset=start,
@@ -182,6 +170,68 @@ def test_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
     assert torch.equal(scratch, projection)
 
 
+@pytest.mark.gpu
+@_gpu_nvidia
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    ("rows", "width", "features", "kind", "bias_dtype"),
+    [
+        (64, 256, 128, "gated", None),
+        (64, 256, 128, "two", None),
+        (129, 192, 97, "gated", torch.float32),
+        (129, 192, 97, "two", torch.float16),
+        (32, 128, 64, "gated", torch.bfloat16),
+        (1024, 256, 2560, "gated", None),
+        (1024, 256, 2560, "two", torch.float32),
+        (2305, 272, 1025, "two", torch.float16),
+    ],
+)
+def test_residual_projection_preserves_math_and_storage(
+    dtype, rows, width, features, kind, bias_dtype
+):
+    args, residual, start = _case(dtype, rows, width, features, kind, bias_dtype)
+    qdata, _, weight, _, _, _ = args
+    dispatch = int8_dispatch.require_linear_backend(qdata)
+    plan = dispatch.default_execution_plan(weight, rows=rows)
+    expected_gluon = (
+        plan.gemm_kernel in ("gluon_tma", "gluon_async_copy") and dtype is not torch.float32
+    )
+    gluon_kernel_name = _expected_gluon_residual_kernel_name()
+    launched = _verify_residual_projection(
+        args, residual, start, require_exact_residual=dtype is not torch.float32
+    )
+    if expected_gluon:
+        assert launched == [gluon_kernel_name]
+    else:
+        assert gluon_kernel_name not in launched
+    if dtype is torch.float32 or (not exact_sm120_available() and not expected_gluon):
+        assert "residual_add_kernel" in launched
+    else:
+        assert "residual_add_kernel" not in launched
+
+
+@pytest.mark.gpu
+@_gpu_nvidia
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_residual_preserves_projection_rounding(dtype):
+    _verify_projection_rounding(dtype, rows=64, features=64)
+
+
+@pytest.mark.gpu
+@_gpu_nvidia
+@pytest.mark.parametrize("kind", ["gated", "two"])
+def test_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
+    args, residual, start = _case(torch.bfloat16, 129, 192, 97, kind, torch.float32)
+    dispatch = int8_dispatch.require_linear_backend(args[0])
+    mock_cuda_target(monkeypatch, (9, 0))
+    reference = _clone_residual(residual)
+    projection = dispatch.linear_prepared(*args)
+    _residual.apply_residual_add_triton(projection, reference, start)
+    _verify_fallback_residual_semantics(dispatch, args, residual, start, projection, reference)
+
+
+@pytest.mark.gpu
+@_gpu_nvidia
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("case", ["offset", "width_tail", "non_contiguous"])
 def test_sm120_tma_residual_falls_back_to_triton_for_unaligned_operands(dtype, case):
@@ -219,6 +269,8 @@ def test_sm120_tma_residual_falls_back_to_triton_for_unaligned_operands(dtype, c
         assert "residual_add_kernel" in launched
 
 
+@pytest.mark.gpu
+@_gpu_nvidia
 def test_sm120_tma_residual_compiles_once_across_row_counts_and_offsets():
     width, features = 256, 2560
     torch.manual_seed(704)
@@ -256,6 +308,8 @@ def test_sm120_tma_residual_compiles_once_across_row_counts_and_offsets():
     assert len(launches) == 4
 
 
+@pytest.mark.gpu
+@_gpu_nvidia
 def test_sm120_tma_residual_supports_cuda_graph_capture_and_replay():
     rows, width, features = 1024, 256, 2560
     args, residual, start = _case(torch.bfloat16, rows, width, features, "two", torch.float32)
@@ -291,3 +345,91 @@ def test_sm120_tma_residual_supports_cuda_graph_capture_and_replay():
         actual_rows[start + rows :], initial_rows[start + rows :], rtol=0, atol=0
     )
     torch.testing.assert_close(residual.base, initial_base, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("arch", "dtype", "block_n", "block_k", "rows", "width", "features", "expected"),
+    [
+        ("gfx1201", torch.float16, 256, 64, 65, 256, 512, True),
+        ("gfx1201", torch.bfloat16, 256, 64, 129, 256, 512, True),
+        ("gfx1201", torch.bfloat16, 128, 128, 1025, 8192, 2048, True),
+        ("gfx1200", torch.bfloat16, 256, 64, 129, 256, 512, False),
+        ("gfx1201", torch.float32, 256, 64, 129, 256, 512, False),
+        ("gfx1201", torch.bfloat16, 256, 64, 64, 256, 512, False),
+        ("gfx1201", torch.bfloat16, 256, 64, 129, 256, 335, False),
+        ("gfx1201", torch.bfloat16, 256, 64, 129, 224, 512, False),
+        ("gfx1201", torch.bfloat16, 64, 64, 129, 256, 512, False),
+        ("gfx1201", torch.bfloat16, 128, 128, 300000, 8192, 2048, False),
+    ],
+)
+def test_gfx1201_residual_epilogue_selection_boundaries(
+    arch, dtype, block_n, block_k, rows, width, features, expected
+):
+    target = AcceleratorTarget("hip", arch)
+    plan = replace(
+        amd_backend.select_execution_plan(
+            target, in_features=width, rows=rows, out_features=features
+        ),
+        gemm_block_m=128,
+        gemm_block_n=block_n,
+        gemm_block_k=block_k,
+        gemm_num_warps=8,
+        gemm_num_stages=2,
+    )
+    assert (
+        amd_backend.supports_residual_epilogue(
+            target,
+            plan,
+            dtype,
+            rows=rows,
+            in_features=width,
+            out_features=features,
+        )
+        is expected
+    )
+
+
+@pytest.mark.gpu
+@_gpu_gfx1201
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    ("rows", "width", "features", "kind", "bias_dtype", "aligned"),
+    [
+        (129, 256, 512, "gated", None, True),
+        (129, 256, 512, "two", torch.float32, True),
+        (1025, 8192, 2048, "two", torch.bfloat16, True),
+        (129, 192, 335, "gated", torch.float16, False),
+        (64, 256, 512, "gated", None, False),
+    ],
+)
+def test_amd_residual_projection_preserves_math_and_storage(
+    dtype, rows, width, features, kind, bias_dtype, aligned
+):
+    args, residual, start = _case(dtype, rows, width, features, kind, bias_dtype, seed=307)
+    fused = aligned and dtype in (torch.float16, torch.bfloat16)
+    launched = _verify_residual_projection(args, residual, start, require_exact_residual=fused)
+    if fused:
+        assert "int8_residual_gemm_amd_kernel" in launched
+        assert "residual_add_kernel" not in launched
+    else:
+        assert "residual_add_kernel" in launched
+
+
+@pytest.mark.gpu
+@_gpu_gfx1201
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_amd_fused_residual_preserves_projection_rounding(dtype):
+    _verify_projection_rounding(dtype, rows=128, features=256)
+
+
+@pytest.mark.gpu
+@_gpu_gfx1201
+@pytest.mark.parametrize("kind", ["gated", "two"])
+def test_amd_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
+    args, residual, start = _case(torch.bfloat16, 129, 256, 512, kind, torch.float32, seed=307)
+    amd = int8_dispatch.require_linear_backend(args[0])
+    reference = _clone_residual(residual)
+    projection = amd.linear_prepared(*args)
+    _residual.apply_residual_add_triton(projection, reference, start)
+    mock_rocm_target(monkeypatch, "gfx1200")
+    _verify_fallback_residual_semantics(amd, args, residual, start, projection, reference)
