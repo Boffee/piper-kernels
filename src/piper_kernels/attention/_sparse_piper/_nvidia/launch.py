@@ -24,7 +24,7 @@ from ..contracts import (
     PreparedQueryOperands,
     ValidatedAttentionOperands,
 )
-from .kernels import nvidia_sparse_piper_attention_kernel
+from .kernels import sparse_piper_attention_nvidia_kernel
 
 _COPY_ALIGNMENT = 16
 
@@ -73,7 +73,7 @@ def _launch_attention(
             launch.heads,
             launch.batch,
         )
-        nvidia_sparse_piper_attention_kernel[grid](
+        sparse_piper_attention_nvidia_kernel[grid](
             spec.query_operand,
             spec.key_operand,
             spec.value_operand,

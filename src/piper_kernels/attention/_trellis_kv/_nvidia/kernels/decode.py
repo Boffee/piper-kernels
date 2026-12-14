@@ -15,7 +15,7 @@ from piper_kernels._triton.primitives import (
     gluon_gdc_wait,
 )
 
-from .attention_helpers import (
+from ._attention_helpers import (
     _ID_SHARED,
     _compute_sparse_window_bounds,
     _compute_tile_window_bounds,
@@ -285,7 +285,7 @@ def _merge_store_row_half(
 
 
 @gluon.jit
-def trellis_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode kernel
+def trellis_kv_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode kernel
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32
@@ -804,4 +804,4 @@ def trellis_decode_m0_nvidia_kernel(  # noqa: C901 - multi-mode Gluon decode ker
         )  # fmt: skip
 
 
-__all__ = ["trellis_decode_m0_nvidia_kernel"]
+__all__ = ["trellis_kv_decode_m0_nvidia_kernel"]

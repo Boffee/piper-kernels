@@ -66,7 +66,7 @@ _GL_MMA_K = gl.constexpr(32)
 
 
 @gluon.jit
-def project_int8(
+def _project_int8(
     input_ptr,
     weight_ptr,
     input_rows,
@@ -300,7 +300,7 @@ def project_rmsnorm_rope(
             positions = gl.minimum(positions, logical_sequence_length - 1)
             copy_positions = gl.minimum(copy_positions, logical_sequence_length - 1)
         columns = gl.arange(0, _GL_HEAD_DIM, COPY_ROWS)
-        accumulator = project_int8(
+        accumulator = _project_int8(
             input_ptr,
             weight_ptr,
             input_row_start + copy_positions,
@@ -422,7 +422,7 @@ def project_value_tiles(
         copy_positions = row_block * _GL_BLOCK_M + gl.arange(0, _GL_BLOCK_M, COPY_ROWS)
         if mask_rows:
             copy_positions = gl.minimum(copy_positions, logical_sequence_length - 1)
-        accumulator = project_int8(
+        accumulator = _project_int8(
             input_ptr,
             weight_ptr,
             input_row_start + copy_positions,

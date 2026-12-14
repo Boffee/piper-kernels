@@ -19,9 +19,9 @@ from ..._nvidia import _gluon_host as gluon_host
 from .._launch import project_value_chunk_means
 from ..contracts import DenseKeyOperands, DenseQueryOperands, DenseValueOperands
 from .kernels import (
-    dense_project_key_nvidia_kernel,
-    dense_project_query_nvidia_kernel,
-    dense_project_value_nvidia_kernel,
+    int8_piper_project_key_nvidia_kernel,
+    int8_piper_project_query_nvidia_kernel,
+    int8_piper_project_value_nvidia_kernel,
 )
 
 _TILE_ROWS = 64
@@ -68,7 +68,7 @@ def launch_query(
         )
 
         def run_blocks(row_blocks: int, row_block_offset: int, *, mask_rows: bool) -> None:
-            dense_project_query_nvidia_kernel[(heads, row_blocks, batch)](
+            int8_piper_project_query_nvidia_kernel[(heads, row_blocks, batch)](
                 input_operand,
                 operands.input_scale,
                 weight_operand,
@@ -118,7 +118,7 @@ def launch_key(
         )
 
         def run_blocks(row_blocks: int, row_block_offset: int, *, mask_rows: bool) -> None:
-            dense_project_key_nvidia_kernel[(heads, row_blocks, batch)](
+            int8_piper_project_key_nvidia_kernel[(heads, row_blocks, batch)](
                 input_operand,
                 operands.input_scale,
                 weight_operand,
@@ -176,7 +176,7 @@ def launch_value(
         )
 
         def run_blocks(row_blocks: int, row_block_offset: int, *, mask_rows: bool) -> None:
-            dense_project_value_nvidia_kernel[(heads, row_blocks, batch)](
+            int8_piper_project_value_nvidia_kernel[(heads, row_blocks, batch)](
                 input_operand,
                 operands.input_scale,
                 weight_operand,

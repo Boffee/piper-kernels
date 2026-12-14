@@ -342,7 +342,7 @@ def _compute_chunk_k_bias(
         "window_right",
     ]
 )
-def dense_piper_attention_nvidia_kernel(  # noqa: C901, PLR0912 - constexpr launch variants
+def piper_attention_nvidia_kernel(  # noqa: C901, PLR0912 - constexpr launch variants
     query_ptr,
     key_ptr,
     value_ptr,
@@ -803,4 +803,4 @@ def dense_piper_attention_nvidia_kernel(  # noqa: C901, PLR0912 - constexpr laun
     )
 
 
-__all__ = ["dense_piper_attention_nvidia_kernel"]
+__all__ = ["piper_attention_nvidia_kernel"]

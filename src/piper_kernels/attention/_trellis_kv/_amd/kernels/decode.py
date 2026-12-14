@@ -12,7 +12,7 @@ from triton.experimental.gluon import language as gl
 
 from piper_kernels.attention._kernels.piper._amd._wmma import int8_wmma, uint8_int8_wmma
 
-from .attention_helpers import (
+from ._attention_helpers import (
     _ID_SHARED,
     _add_qk8_pinned,
     _barrier_signal,
@@ -276,7 +276,7 @@ def _store_direct_acc8_pair(
 
 
 @gluon.jit
-def trellis_decode_m0_amd_kernel(
+def trellis_kv_decode_m0_amd_kernel(
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32
@@ -617,4 +617,4 @@ def trellis_decode_m0_amd_kernel(
     gl.store(lse_ptr + lse_split_base, lse_val, mask=lse_mask)
 
 
-__all__ = ["trellis_decode_m0_amd_kernel"]
+__all__ = ["trellis_kv_decode_m0_amd_kernel"]

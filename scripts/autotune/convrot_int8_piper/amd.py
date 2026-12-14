@@ -121,15 +121,15 @@ def build_amd_projection_rules(
 def _amd_kernel_for(operation: ProjectionOperation, kernel_name: str) -> object:
     if kernel_name == "triton":
         if operation == "query":
-            return shared_kernels.dense_project_query_triton_kernel
+            return shared_kernels.int8_piper_project_query_kernel
         if operation == "key":
-            return shared_kernels.dense_project_key_triton_kernel
-        return shared_kernels.dense_project_value_triton_kernel
+            return shared_kernels.int8_piper_project_key_kernel
+        return shared_kernels.int8_piper_project_value_kernel
     if operation == "query":
-        return amd_kernels.dense_project_query_amd_kernel
+        return amd_kernels.int8_piper_project_query_amd_kernel
     if operation == "key":
-        return amd_kernels.dense_project_key_amd_kernel
-    return amd_kernels.dense_project_value_amd_kernel
+        return amd_kernels.int8_piper_project_key_amd_kernel
+    return amd_kernels.int8_piper_project_value_amd_kernel
 
 
 def _make_amd_prepare(

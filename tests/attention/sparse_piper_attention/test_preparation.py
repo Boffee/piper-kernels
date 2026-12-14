@@ -15,7 +15,7 @@ from piper_kernels.attention._sparse_piper import (
     _launch,
     contracts,
 )
-from piper_kernels.attention._sparse_piper.kernels import block_summary_kernel
+from piper_kernels.attention._sparse_piper.kernels import sparse_piper_block_summary_kernel
 
 from ._coarse_reference import mean_pool_block_values
 
@@ -176,10 +176,12 @@ def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
         triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
     expected_query_kernel = (
-        "_prepare_query_kernel" if rdna4_available() else "quantize_query_with_summary_kernel"
+        "piper_prepare_query_amd_kernel"
+        if rdna4_available()
+        else "sparse_piper_quantize_query_with_summary_kernel"
     )
     assert any(expected_query_kernel in name for name in launched), launched
-    assert not any("block_summary_kernel" in name for name in launched), launched
+    assert not any("sparse_piper_block_summary_kernel" in name for name in launched), launched
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -198,11 +200,11 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
     import triton  # noqa: PLC0415
 
     launches: dict[str, list[Any]] = {
-        "quantize_query_with_summary_kernel": [],
-        "quantize_value_per_tile_kernel": [],
-        "quantize_query_per_warp_kernel": [],
-        "quantize_key_tile_centered_per_block_kernel": [],
-        "block_summary_kernel": [],
+        "sparse_piper_quantize_query_with_summary_kernel": [],
+        "sparse_piper_quantize_value_per_tile_kernel": [],
+        "sage_quantize_query_per_warp_kernel": [],
+        "sage_quantize_key_tile_centered_per_block_kernel": [],
+        "sparse_piper_block_summary_kernel": [],
     }
 
     def record_launch(metadata: Any) -> None:
@@ -262,13 +264,16 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
         triton.knobs.runtime.launch_enter_hook.remove(record_launch)
 
     for kernel_name in (
-        "quantize_query_with_summary_kernel",
-        "quantize_value_per_tile_kernel",
-        "quantize_query_per_warp_kernel",
+        "sparse_piper_quantize_query_with_summary_kernel",
+        "sparse_piper_quantize_value_per_tile_kernel",
+        "sage_quantize_query_per_warp_kernel",
     ):
         assert len(launches[kernel_name]) >= 5, (kernel_name, launches[kernel_name])
         assert len(set(launches[kernel_name])) == 1, (kernel_name, launches[kernel_name])
-    for kernel_name in ("quantize_key_tile_centered_per_block_kernel", "block_summary_kernel"):
+    for kernel_name in (
+        "sage_quantize_key_tile_centered_per_block_kernel",
+        "sparse_piper_block_summary_kernel",
+    ):
         assert len(launches[kernel_name]) >= 5, (kernel_name, launches[kernel_name])
         assert 1 <= len(set(launches[kernel_name])) <= 2, (kernel_name, launches[kernel_name])
 
@@ -285,7 +290,7 @@ def test_block_summary_compiles_for_rdna4(head_dim, query_summary, mean_pool_sum
     from triton.backends.compiler import GPUTarget  # noqa: PLC0415
     from triton.compiler import ASTSource  # noqa: PLC0415
 
-    kernel = block_summary_kernel
+    kernel = sparse_piper_block_summary_kernel
     constants = {
         "block_rows": 64,
         "head_dim": head_dim,

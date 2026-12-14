@@ -130,7 +130,7 @@ def four_fragments(value):
 
 
 @gluon.jit
-def eight_fragments(value):
+def _eight_fragments(value):
     a0, a1, b0, b1 = four_fragments(value)
     a00, a01 = split_columns(a0)
     a10, a11 = split_columns(a1)
@@ -325,7 +325,7 @@ def accumulate_chunk_value_means(
         tiles_shared.load(gl.SliceLayout(1, rhs_layout)),
         0,
     ).to(offset_type)
-    numerator_slices = four_fragments(numerator) if head_dim == 64 else eight_fragments(numerator)
+    numerator_slices = four_fragments(numerator) if head_dim == 64 else _eight_fragments(numerator)
     results = ()
     for column_tile in gl.static_range(head_dim // 16):
         feature_offsets = column_tile * 16 + gl.arange(0, 16, gl.SliceLayout(0, rhs_layout)).to(
@@ -395,7 +395,7 @@ def pack_probabilities(probability):
     layout: gl.constexpr = gl.BlockedLayout([1, 1, 8], [1, 16, 2], [1, 4, 1], [1, 2, 0])
     codes = gl.convert_layout(probability, layout)
     count: gl.constexpr = probability.shape[2] // 8
-    parts = eight_fragments(codes.reshape([1, 64 * count, 8]))
+    parts = _eight_fragments(codes.reshape([1, 64 * count, 8]))
     args = ()
     for byte in gl.static_range(8):
         part: gl.tensor = parts[byte]
@@ -434,7 +434,7 @@ def pack_scaled_probabilities(probabilities, multiplier, row_active=None):
     layout: gl.constexpr = gl.BlockedLayout([1, 1, 8], [1, 16, 2], [1, 4, 1], [1, 2, 0])
     codes = gl.convert_layout(rounded, layout)
     count: gl.constexpr = probabilities.shape[2] // 8
-    parts = eight_fragments(codes.reshape([1, 64 * count, 8]))
+    parts = _eight_fragments(codes.reshape([1, 64 * count, 8]))
     byte_words = ()
     for byte in gl.static_range(8):
         part: gl.tensor = parts[byte]
@@ -487,7 +487,7 @@ def pv_tiles(
     """
     head_dim: gl.constexpr = numerator.shape[2]
     use_biased_init: gl.constexpr = not two_tiles
-    packed = eight_fragments(probability) if two_tiles else four_fragments(probability)
+    packed = _eight_fragments(probability) if two_tiles else four_fragments(probability)
     fragments = ()
     for k in gl.static_range(8 if two_tiles else 4):
         fragment: gl.tensor = packed[k]
@@ -501,7 +501,7 @@ def pv_tiles(
     offset_type: gl.constexpr = gl.int64 if use_64bit_context_offsets else gl.uint32
     start_0 = gl.convert_layout(tile_0, gl.SliceLayout(1, VECTOR_LAYOUT)).to(offset_type) * 64
     start_1 = gl.convert_layout(tile_1, gl.SliceLayout(1, VECTOR_LAYOUT)).to(offset_type) * 64
-    numerators = four_fragments(numerator) if head_dim == 64 else eight_fragments(numerator)
+    numerators = four_fragments(numerator) if head_dim == 64 else _eight_fragments(numerator)
     results = ()
     for group in gl.static_range(head_dim // 32):
         for column_tile in gl.static_range(group * 2, group * 2 + 2):

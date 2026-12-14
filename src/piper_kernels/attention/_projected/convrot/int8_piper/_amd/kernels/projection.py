@@ -171,7 +171,7 @@ def _store_value_half(
 
 
 @gluon.jit(do_not_specialize=fragments.DO_NOT_SPECIALIZE_QUERY)
-def dense_project_query_amd_kernel(
+def int8_piper_project_query_amd_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -263,7 +263,7 @@ def dense_project_query_amd_kernel(
 
 
 @gluon.jit(do_not_specialize=fragments.DO_NOT_SPECIALIZE)
-def dense_project_key_amd_kernel(
+def int8_piper_project_key_amd_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -343,7 +343,7 @@ def dense_project_key_amd_kernel(
 
 
 @gluon.jit(do_not_specialize=_DO_NOT_SPECIALIZE_VALUE)
-def dense_project_value_amd_kernel(
+def int8_piper_project_value_amd_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,

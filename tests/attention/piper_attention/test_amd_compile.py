@@ -96,7 +96,7 @@ def _compile_dense_kernel(
         constants["lse_ptr"] = None
     if not has_sink:
         constants["sinks_ptr"] = None
-    kernel = amd_kernels.dense_piper_attention_amd_kernel
+    kernel = amd_kernels.piper_attention_amd_kernel
     signature = {name: "i32" for name in kernel.arg_names if name not in constants}
     signature["lse_ptr"] = "*fp32" if store_lse else "constexpr"
     signature["sinks_ptr"] = "*fp32" if has_sink else "constexpr"
@@ -377,7 +377,7 @@ def _compile_trellis_m0_amd(  # noqa: PLR0913 - test helper parameters
     frozen = _trellis_amd_tuning.match_rule(arch.frozen.rules, head_dim=head_dim, m=8)
     return triton.compile(
         GluonASTSource(
-            _trellis_amd_kernels.trellis_decode_m0_amd_kernel,
+            _trellis_amd_kernels.trellis_kv_decode_m0_amd_kernel,
             DECODE_SIG,
             constexprs=decode_constexprs(
                 head_dim=head_dim,
@@ -500,7 +500,7 @@ def _compile_reduce_amd(
 ):
     return triton.compile(
         ASTSource(
-            _trellis_triton.split_kv_reduce_unrotate_kernel,
+            _trellis_triton.trellis_kv_split_reduce_unrotate_kernel,
             CONVROT_REDUCE_AMD_SIG if convrot else REDUCE_AMD_SIG,
             constexprs=reduce_constexprs(
                 backend="hip",
@@ -577,7 +577,7 @@ def test_trellis_kv_amd_live_tail_zero_spills(
     tail = _trellis_amd_tuning.match_rule(arch.tail.rules, head_dim=head_dim, m=m_real)
     compiled = triton.compile(
         ASTSource(
-            _trellis_triton.live_tail_attn_kernel,
+            _trellis_triton.trellis_kv_live_tail_attn_kernel,
             LIVE_TAIL_SIG,
             constexprs={
                 "GQA": 8,
@@ -622,7 +622,7 @@ def test_trellis_kv_amd_prep_query_zero_spills(
 ) -> None:
     compiled_pq = triton.compile(
         ASTSource(
-            _trellis_triton.prep_query_int8_kernel,
+            _trellis_triton.trellis_kv_prep_query_int8_kernel,
             PREP_Q_SIG,
             constexprs={
                 "GQA": 8,
@@ -651,7 +651,7 @@ def test_trellis_kv_amd_prep_query_zero_spills(
 def test_trellis_kv_amd_sparse_union_hash_zero_spills() -> None:
     compiled_uh = triton.compile(
         GluonASTSource(
-            _trellis_amd_kernels.build_sparse_union_hash_amd_kernel,
+            _trellis_amd_kernels.trellis_kv_sparse_union_hash_amd_kernel,
             UNION_SIG,
             constexprs={
                 "G_Q": 16,
@@ -680,7 +680,7 @@ def test_trellis_kv_amd_sparse_union_hash_zero_spills() -> None:
 def test_trellis_kv_amd_prefill_m1_union_zero_spills() -> None:
     compiled_m1 = triton.compile(
         GluonASTSource(
-            _trellis_amd_kernels.trellis_prefill_m1_amd_kernel,
+            _trellis_amd_kernels.trellis_kv_prefill_m1_amd_kernel,
             DECODE_SIG,
             constexprs=decode_constexprs(
                 head_dim=128,
@@ -707,7 +707,7 @@ def test_trellis_kv_amd_prefill_m1_union_zero_spills() -> None:
 def test_trellis_kv_amd_split_kv_stage1_zero_spills(head_dim: int) -> None:
     compiled_s1 = triton.compile(
         ASTSource(
-            _trellis_triton.split_kv_reduce_stage1_kernel,
+            _trellis_triton.trellis_kv_split_reduce_stage1_kernel,
             STAGE1_SIG,
             constexprs={
                 "GQA": 8,
@@ -876,7 +876,7 @@ def test_trellis_kv_amd_convrot_reduce_zero_spills(
 def test_trellis_kv_amd_quantize_convrot_groups_zero_spills(head_dim: int, heads_pad: int) -> None:
     compiled_qg = triton.compile(
         ASTSource(
-            _trellis_triton.quantize_convrot_groups_kernel,
+            _trellis_triton.trellis_kv_quantize_convrot_groups_kernel,
             QUANT_GROUPS_SIG,
             constexprs={
                 "NUM_HEADS_PAD": heads_pad,
@@ -908,7 +908,7 @@ def test_trellis_kv_amd_quantize_convrot_stride64_zero_spills(
 ) -> None:
     compiled_s64 = triton.compile(
         ASTSource(
-            _trellis_triton.quantize_convrot_stride64_kernel,
+            _trellis_triton.trellis_kv_quantize_convrot_stride64_kernel,
             QUANT_STRIDE64_SIG,
             constexprs={
                 "NUM_GROUPS_PAD": groups_pad,
@@ -1004,7 +1004,7 @@ def _compile_trellis_encoder_amd(
     )
     return triton.compile(
         GluonASTSource(
-            _trellis_amd_kernels.v1_viterbi_encode_paged_amd_kernel,
+            _trellis_amd_kernels.trellis_kv_viterbi_encode_paged_amd_kernel,
             sig,
             constexprs={
                 "PAGE_TOK": page_tokens,

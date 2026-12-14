@@ -12,7 +12,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
 from piper_kernels.attention._sparse_piper._nvidia import tuning as nv_tuning
 from piper_kernels.attention._sparse_piper._nvidia.kernels import (
-    nvidia_sparse_piper_attention_kernel,
+    sparse_piper_attention_nvidia_kernel,
 )
 from piper_kernels.attention._sparse_piper._tuning import (
     MinmaxScoreConfig,
@@ -20,8 +20,8 @@ from piper_kernels.attention._sparse_piper._tuning import (
     MinmaxScoreTuning,
 )
 from piper_kernels.attention._sparse_piper.kernels import (
-    minmax_scores_kernel,
-    quantize_query_with_summary_kernel,
+    sparse_piper_minmax_scores_kernel,
+    sparse_piper_quantize_query_with_summary_kernel,
 )
 
 from ..engine import (
@@ -225,7 +225,7 @@ def _prepare_nv_minmax(
     return build_minmax_score_harness(
         dev,
         target,
-        kernel=minmax_scores_kernel,
+        kernel=sparse_piper_minmax_scores_kernel,
         make_be=make_be,
         seed_base=110,
     )
@@ -273,7 +273,7 @@ def _prepare_nv_attention(
         target,
         base_backend=nv_backend.BACKEND,
         workloads_for_shape=_attention_workloads,
-        kernel=nvidia_sparse_piper_attention_kernel,
+        kernel=sparse_piper_attention_nvidia_kernel,
         make_be=make_be,
         seed_base=210,
     )
@@ -298,7 +298,7 @@ def _prepare_nv_prep(
         for spec in _NV_PREP_ATTENTION_PROBES:
             fix = get_fixture(spec)
             attn_probes.append(lambda _fix=fix, _be=be: run_attention_fixture(_fix, _be))
-        worst = triton_spills(nvidia_sparse_piper_attention_kernel, attn_probes)
+        worst = triton_spills(sparse_piper_attention_nvidia_kernel, attn_probes)
         fused_probes: list[Callable[[], object]] = []
         for spec in _NV_PREP_SPARSE_PROBES:
             if nv_tuning.match_use_fused_prep(
@@ -309,7 +309,9 @@ def _prepare_nv_prep(
                 fix = get_fixture(spec)
                 fused_probes.append(lambda _fix=fix, _be=be: run_attention_fixture(_fix, _be))
         if fused_probes:
-            worst = max(worst, triton_spills(quantize_query_with_summary_kernel, fused_probes))
+            worst = max(
+                worst, triton_spills(sparse_piper_quantize_query_with_summary_kernel, fused_probes)
+            )
         return worst
 
     return build_prep_harness(

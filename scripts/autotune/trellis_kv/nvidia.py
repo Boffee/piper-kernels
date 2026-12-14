@@ -79,10 +79,10 @@ def _encoder_smem_cap(target: AcceleratorTarget) -> int:
 
 def _frozen_kernel(cfg: nv_tuning.NvidiaFrozenConfig) -> object:
     if isinstance(cfg, nv_tuning.NvidiaDecodeM0Config):
-        return nv_kernels.trellis_decode_m0_nvidia_kernel
+        return nv_kernels.trellis_kv_decode_m0_nvidia_kernel
     if isinstance(cfg, nv_tuning.NvidiaPrefillM1WSConfig):
-        return nv_kernels.trellis_prefill_m1_ws_nvidia_kernel
-    return nv_kernels.trellis_prefill_m1_nvidia_kernel
+        return nv_kernels.trellis_kv_prefill_m1_ws_nvidia_kernel
+    return nv_kernels.trellis_kv_prefill_m1_nvidia_kernel
 
 
 def _prepare_frozen(
@@ -453,7 +453,9 @@ def _prepare_encoder(
 
     def spills(shape: tuple[str, int, int], cfg: nv_tuning.NvidiaEncoderConfig) -> int:
         run = _spill_runner(shape[2], shape[1])
-        return triton_spills(nv_kernels.v1_viterbi_encode_paged_nvidia_kernel, lambda: run(cfg))
+        return triton_spills(
+            nv_kernels.trellis_kv_viterbi_encode_paged_nvidia_kernel, lambda: run(cfg)
+        )
 
     return StageHarness(
         runners=runners,
@@ -615,7 +617,7 @@ def _prepare_pdl_epilogue(dev: torch.device, target: AcceleratorTarget) -> Stage
             )
             for gs in (128, 256)
         ]
-        return triton_spills(trellis_kernels.split_kv_reduce_unrotate_kernel, probes)
+        return triton_spills(trellis_kernels.trellis_kv_split_reduce_unrotate_kernel, probes)
 
     return StageHarness(runners=runners, spills=spills)
 
@@ -686,7 +688,7 @@ def _prepare_pdl_max_prep_grid_x(
             return 0
         be = make_be(cap)
         return triton_spills(
-            trellis_kernels.prep_query_int8_kernel,
+            trellis_kernels.trellis_kv_prep_query_int8_kernel,
             lambda: run_attn(q_probe, backend=be, pool=pool, pages=(None, np_by_batch[1], 64)),
         )
 
@@ -761,7 +763,7 @@ def _prepare_pdl_max_epilogue_tokens(
             return 0
         be = make_be(cap)
         return triton_spills(
-            trellis_kernels.split_kv_reduce_unrotate_kernel,
+            trellis_kernels.trellis_kv_split_reduce_unrotate_kernel,
             lambda: run_attn(
                 q_probe,
                 backend=be,

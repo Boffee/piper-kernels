@@ -22,11 +22,11 @@ from .contracts import (
     DenseValueOperands,
 )
 from .kernels import (
-    chunk_dequantized_input_mean_kernel,
-    dense_project_key_triton_kernel,
-    dense_project_query_triton_kernel,
-    dense_project_value_triton_kernel,
-    project_prepared_chunk_means_kernel,
+    int8_piper_chunk_dequantized_input_mean_kernel,
+    int8_piper_project_key_kernel,
+    int8_piper_project_prepared_chunk_means_kernel,
+    int8_piper_project_query_kernel,
+    int8_piper_project_value_kernel,
 )
 
 _MEAN_BLOCK_K = 128
@@ -55,7 +55,7 @@ def project_value_chunk_means(
         dtype=torch.float32,
     )
     with device_context(input_qdata.device):
-        chunk_dequantized_input_mean_kernel[
+        int8_piper_chunk_dequantized_input_mean_kernel[
             (chunk_count, triton.cdiv(input_features, _MEAN_BLOCK_K), batch)
         ](
             input_qdata,
@@ -67,7 +67,7 @@ def project_value_chunk_means(
             block_k=_MEAN_BLOCK_K,
             num_warps=4,
         )
-        project_prepared_chunk_means_kernel[
+        int8_piper_project_prepared_chunk_means_kernel[
             (triton.cdiv(output_features, block_n), chunk_count, batch)
         ](
             chunk_input_means,
@@ -108,7 +108,7 @@ def launch_triton_query(
         ) in execution_plan.iter_row_block_launches(
             batch, chunk_rows, operands.input_qdata.shape[2], heads, block_m=64
         ):
-            dense_project_query_triton_kernel[grid](
+            int8_piper_project_query_kernel[grid](
                 operands.input_qdata,
                 operands.input_scale,
                 operands.weight_qdata,
@@ -165,7 +165,7 @@ def launch_triton_key(
             aligned_rows,
             aligned_projection,
         ) in execution_plan.iter_row_block_launches(batch, sequence_length, input_features, heads):
-            dense_project_key_triton_kernel[grid](
+            int8_piper_project_key_kernel[grid](
                 operands.input_qdata,
                 operands.input_scale,
                 operands.weight_qdata,
@@ -233,7 +233,7 @@ def launch_triton_value(
         ) in execution_plan.iter_row_block_launches(
             batch, sequence, operands.input_qdata.shape[2], heads, block_m=64
         ):
-            dense_project_value_triton_kernel[grid](
+            int8_piper_project_value_kernel[grid](
                 operands.input_qdata,
                 operands.input_scale,
                 operands.weight_qdata,

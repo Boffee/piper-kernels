@@ -213,10 +213,10 @@ def test_dynamic_lengths_and_equivalent_gqa_shapes_reuse_kernel_specializations(
     import triton  # noqa: PLC0415 - GPU-only hook keeps CPU collection Triton-free
 
     launches: dict[str, list[Any]] = {
-        "dense_piper_attention_amd_kernel": [],
-        "_prepare_query_kernel": [],
-        "_prepare_key_k1024_kernel": [],
-        "_prepare_value_k1024_kernel": [],
+        "piper_attention_amd_kernel": [],
+        "piper_prepare_query_amd_kernel": [],
+        "piper_prepare_key_k1024_amd_kernel": [],
+        "piper_prepare_value_k1024_amd_kernel": [],
     }
 
     def record_launch(metadata: Any) -> None:
@@ -242,15 +242,15 @@ def test_dynamic_lengths_and_equivalent_gqa_shapes_reuse_kernel_specializations(
     finally:
         triton.knobs.runtime.launch_enter_hook.remove(record_launch)
 
-    assert len(launches["dense_piper_attention_amd_kernel"]) == 5
-    assert len(set(launches["dense_piper_attention_amd_kernel"])) == 1
+    assert len(launches["piper_attention_amd_kernel"]) == 5
+    assert len(set(launches["piper_attention_amd_kernel"])) == 1
     # Even heads (6 / 2) and odd heads (3 / 1) compile once per head-mask parity for D64.
-    assert len(launches["_prepare_query_kernel"]) == 5
-    assert 1 <= len(set(launches["_prepare_query_kernel"])) <= 2
-    assert len(launches["_prepare_key_k1024_kernel"]) == 5
-    assert 1 <= len(set(launches["_prepare_key_k1024_kernel"])) <= 2
-    assert len(launches["_prepare_value_k1024_kernel"]) == 5
-    assert 1 <= len(set(launches["_prepare_value_k1024_kernel"])) <= 2
+    assert len(launches["piper_prepare_query_amd_kernel"]) == 5
+    assert 1 <= len(set(launches["piper_prepare_query_amd_kernel"])) <= 2
+    assert len(launches["piper_prepare_key_k1024_amd_kernel"]) == 5
+    assert 1 <= len(set(launches["piper_prepare_key_k1024_amd_kernel"])) <= 2
+    assert len(launches["piper_prepare_value_k1024_amd_kernel"]) == 5
+    assert 1 <= len(set(launches["piper_prepare_value_k1024_amd_kernel"])) <= 2
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])

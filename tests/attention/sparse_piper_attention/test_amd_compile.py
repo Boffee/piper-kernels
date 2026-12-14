@@ -15,10 +15,10 @@ from piper_kernels._triton.amd_compiler_workarounds import (
 )
 from piper_kernels.attention._kernels.piper._amd import quantization as amd_quantization
 from piper_kernels.attention._sparse_piper._amd.kernels import (
-    amd_prepare_key_kernel,
-    amd_prepare_parameters_kernel,
-    amd_prepare_value_kernel,
-    amd_sparse_piper_attention_kernel,
+    sparse_piper_attention_amd_kernel,
+    sparse_piper_prepare_key_amd_kernel,
+    sparse_piper_prepare_parameters_amd_kernel,
+    sparse_piper_prepare_value_amd_kernel,
 )
 
 _ATTENTION_LLVM_FN_ATTRS: tuple[tuple[str, str], ...] = (
@@ -43,7 +43,7 @@ def _compile_attention(  # noqa: PLR0913, PLR0917
     per_query_routes=False,
     route_head_group_size=1,
 ):
-    kernel = amd_sparse_piper_attention_kernel
+    kernel = sparse_piper_attention_amd_kernel
     constants = {
         "head_dim": head_dim,
         "query_heads_per_kv_head": query_heads_per_kv_head,
@@ -251,7 +251,7 @@ def test_gqa_amd_compilation(query_heads_per_kv_head):
 
 def test_prepare_parameters_compiles_with_runtime_count():
     """Keep count non-constexpr so parameter folding does not recompile per shape."""
-    kernel = amd_prepare_parameters_kernel
+    kernel = sparse_piper_prepare_parameters_amd_kernel
     assert "count" in kernel.do_not_specialize
     signature = {
         "key_scale_ptr": "*fp32",
@@ -280,9 +280,9 @@ def _compile_preparation(
     aligned_16b=True,
 ):
     kernels = {
-        "query": amd_quantization._prepare_query_kernel,
-        "key": amd_prepare_key_kernel,
-        "value": amd_prepare_value_kernel,
+        "query": amd_quantization.piper_prepare_query_amd_kernel,
+        "key": sparse_piper_prepare_key_amd_kernel,
+        "value": sparse_piper_prepare_value_amd_kernel,
     }
     kernel = kernels[kind]
     constants = {

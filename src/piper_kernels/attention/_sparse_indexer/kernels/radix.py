@@ -11,7 +11,7 @@ import triton.language as tl
 
 from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
 
-from ._common import _as_i64, _load_row_bounds, _row_open_tail
+from ._bounds import _as_i64, _load_row_bounds, _row_open_tail
 
 _SORTABLE_ZERO_U32 = tl.constexpr(0x80000000)
 

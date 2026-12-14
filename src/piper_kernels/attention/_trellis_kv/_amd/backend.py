@@ -21,9 +21,9 @@ from ..contracts import (
     HashUnionPlan,
 )
 from .kernels import (
-    build_sparse_union_hash_amd_kernel,
-    trellis_decode_m0_amd_kernel,
-    trellis_prefill_m1_amd_kernel,
+    trellis_kv_decode_m0_amd_kernel,
+    trellis_kv_prefill_m1_amd_kernel,
+    trellis_kv_sparse_union_hash_amd_kernel,
 )
 from .launch import AmdEncoderLaunch, launch_viterbi_encode
 from .tuning import (
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 _AMD_WGP_LDS_BYTES = 65_536
 _LDS_FENCE_OPTS: Mapping[str, object] = MappingProxyType(lds_only_fence_options(True))
 _HASH_UNION_PLAN = HashUnionPlan(
-    kernel=build_sparse_union_hash_amd_kernel,
+    kernel=trellis_kv_sparse_union_hash_amd_kernel,
     kwargs=MappingProxyType(
         {
             "HASH_CAP": AMD_SPARSE_UNION_HASH_CAP,
@@ -62,9 +62,9 @@ _HASH_UNION_PLAN = HashUnionPlan(
 def _frozen_pass(cfg: AmdFrozenConfig) -> FrozenPassPlan:
     match cfg:
         case AmdDecodeM0Config():
-            kernel = trellis_decode_m0_amd_kernel
+            kernel = trellis_kv_decode_m0_amd_kernel
         case AmdPrefillM1Config():
-            kernel = trellis_prefill_m1_amd_kernel
+            kernel = trellis_kv_prefill_m1_amd_kernel
     return FrozenPassPlan(
         kernel=kernel,
         block_m=cfg.bm,

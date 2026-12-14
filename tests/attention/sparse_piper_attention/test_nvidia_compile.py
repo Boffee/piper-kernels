@@ -18,7 +18,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS
 from piper_kernels.attention._sparse_piper._nvidia import backend as nv_backend
 from piper_kernels.attention._sparse_piper._nvidia.kernels import (
-    nvidia_sparse_piper_attention_kernel,
+    sparse_piper_attention_nvidia_kernel,
 )
 from piper_kernels.attention._sparse_piper.contracts import AttentionInputs
 
@@ -130,7 +130,7 @@ def test_sm120_d128_recurrence_keeps_two_cta_smem_and_low_spills(
     query_heads_per_kv_head,
     max_spill_bytes,
 ):
-    kernel = nvidia_sparse_piper_attention_kernel
+    kernel = sparse_piper_attention_nvidia_kernel
     constants = {
         "query_heads_per_kv_head": query_heads_per_kv_head,
         "head_dim": 128,
@@ -182,7 +182,7 @@ def test_sm120_d128_recurrence_keeps_two_cta_smem_and_low_spills(
 def test_sm120_d64_schedules_compile_within_budgets(
     monkeypatch, block_m, mma_warps, skip_dense_routing
 ):
-    kernel = nvidia_sparse_piper_attention_kernel
+    kernel = sparse_piper_attention_nvidia_kernel
     constants = {
         "query_heads_per_kv_head": 1,
         "head_dim": 64,
@@ -230,7 +230,7 @@ def test_sm120_d64_schedules_compile_within_budgets(
 @pytest.mark.parametrize("architecture", [80, 89])
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_sm8x_async_copy_kernels_compile_within_stack_budget(monkeypatch, architecture, head_dim):
-    kernel = nvidia_sparse_piper_attention_kernel
+    kernel = sparse_piper_attention_nvidia_kernel
     constants = {
         "query_heads_per_kv_head": 3,
         "head_dim": head_dim,
@@ -280,7 +280,7 @@ def test_sm8x_async_copy_kernels_compile_within_stack_budget(monkeypatch, archit
     [(89, 128, False), (120, 64, True), (120, 128, True)],
 )
 def test_nvidia_sparse_sinks_compile_within_budgets(monkeypatch, architecture, head_dim, use_tma):
-    kernel = nvidia_sparse_piper_attention_kernel
+    kernel = sparse_piper_attention_nvidia_kernel
     constants = {
         "query_heads_per_kv_head": 1,
         "head_dim": head_dim,
@@ -348,7 +348,7 @@ def test_nvidia_sparse_sinks_compile_within_budgets(monkeypatch, architecture, h
 def test_nvidia_sparse_per_query_routes_compile_within_budgets(
     monkeypatch, architecture, head_dim, use_tma, route_head_group_size
 ):
-    kernel = nvidia_sparse_piper_attention_kernel
+    kernel = sparse_piper_attention_nvidia_kernel
     constants = {
         "query_heads_per_kv_head": route_head_group_size,
         "head_dim": head_dim,

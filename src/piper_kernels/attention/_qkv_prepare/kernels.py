@@ -221,7 +221,7 @@ def _run_qk_head_tokens(
         "stride_slots",
     ]
 )
-def prepare_attention_qkv_kernel(
+def qkv_prepare_kernel(
     q_ptr,
     k_ptr,
     v_ptr,
@@ -426,4 +426,4 @@ def prepare_attention_qkv_kernel(
                     )
 
 
-__all__ = ["prepare_attention_qkv_kernel"]
+__all__ = ["qkv_prepare_kernel"]

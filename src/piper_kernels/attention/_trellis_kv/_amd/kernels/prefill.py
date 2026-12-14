@@ -12,7 +12,7 @@ from triton.experimental.gluon import language as gl
 
 from piper_kernels.attention._kernels.piper._amd._wmma import int8_wmma, uint8_int8_wmma
 
-from .attention_helpers import (
+from ._attention_helpers import (
     _ID_SHARED,
     _barrier_signal,
     _barrier_wait,
@@ -320,7 +320,7 @@ def _store_acc8_tuple_out(
 
 
 @gluon.jit
-def trellis_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill kernel
+def trellis_kv_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill kernel
     q_int8_ptr,  # [B, H_eff, M_pad, D] int8
     q_scale_ptr,  # [B, H_eff, M_pad] fp32 (pre-scaled by sm_scale * LOG2E)
     k_bs_ptr,  # [num_pool_pages, Hkv, PAGE_TOK, K_WPB] uint32
@@ -924,4 +924,4 @@ def trellis_prefill_m1_amd_kernel(  # noqa: C901 - multi-mode Gluon prefill kern
     gl.store(lse_ptr + lse_split_base, lse_val, mask=half == 0)
 
 
-__all__ = ["trellis_prefill_m1_amd_kernel"]
+__all__ = ["trellis_kv_prefill_m1_amd_kernel"]

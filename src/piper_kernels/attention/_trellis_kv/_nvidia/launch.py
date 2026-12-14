@@ -17,8 +17,8 @@ from ..contracts import (
     TRELLIS_KV_STATE_BITS,
     EncoderOperands,
 )
-from ..kernels import split_kv_reduce_stage1_kernel
-from .kernels import v1_viterbi_encode_paged_nvidia_kernel
+from ..kernels import trellis_kv_split_reduce_stage1_kernel
+from .kernels import trellis_kv_viterbi_encode_paged_nvidia_kernel
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +61,7 @@ def launch_viterbi_encode(
         x_rot_arg = operands.x_rot_t
 
     with device_context(dev):
-        v1_viterbi_encode_paged_nvidia_kernel[(spec.grid_ctas,)](
+        trellis_kv_viterbi_encode_paged_nvidia_kernel[(spec.grid_ctas,)](
             w_arg,
             operands.q0_h2,
             bp_u32,
@@ -141,7 +141,7 @@ def launch_split_kv_reduce_stage1(
     )
     mid_lse = torch.empty((spec.total_rows, num_chunks), dtype=torch.float32, device=dev)
     with device_context(dev):
-        split_kv_reduce_stage1_kernel[(spec.total_rows, num_chunks)](
+        trellis_kv_split_reduce_stage1_kernel[(spec.total_rows, num_chunks)](
             out_rot,
             lse,
             mid_out,

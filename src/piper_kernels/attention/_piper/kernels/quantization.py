@@ -136,7 +136,7 @@ def _quantize_key_k1024_body(
         "scale_groups",
     ]
 )
-def quantize_key_k1024_kernel(
+def piper_quantize_key_k1024_kernel(
     key_ptr,
     output_ptr,
     scale_ptr,
@@ -248,7 +248,7 @@ def _quantize_value_k1024_body(
         "stride_od",
     ]
 )
-def quantize_value_k1024_kernel(
+def piper_quantize_value_k1024_kernel(
     value_ptr,
     output_ptr,
     scale_multiplier_ptr,
@@ -295,7 +295,7 @@ __all__ = [
     "CENTER_CHUNK",
     "TILES_PER_CHUNK",
     "VALUE_MEAN_SCALE_FLOOR",
-    "quantize_key_k1024_kernel",
-    "quantize_value_k1024_kernel",
+    "piper_quantize_key_k1024_kernel",
+    "piper_quantize_value_k1024_kernel",
     "quantize_value_rows",
 ]

@@ -36,7 +36,7 @@ from ..validation import (
     validate_attention_launch,
     validate_query_offset,
 )
-from .kernels import dense_piper_attention_amd_kernel
+from .kernels import piper_attention_amd_kernel
 
 # Launch attributes shared by every dense RDNA4 kernel compile in WGP mode.
 LLVM_FN_ATTRS: tuple[tuple[str, str], ...] = (
@@ -250,7 +250,7 @@ def _launch_window_into(
         )
         wgp_mode = context.wgp_mode
     with device_context(query.data.device):
-        dense_piper_attention_amd_kernel[(triton.cdiv(rows, BLOCK_N), heads, batch)](
+        piper_attention_amd_kernel[(triton.cdiv(rows, BLOCK_N), heads, batch)](
             query.data,
             context.key,
             context.value,
@@ -392,7 +392,7 @@ def compile_dense_quantize_kernels(
     triton_dtype = validate_compile_args(dtype, head_dim)
     compiler = triton.compile if compile_fn is None else compile_fn
     key_source = build_kernel_source(
-        amd_quantization._prepare_key_k1024_kernel,
+        amd_quantization.piper_prepare_key_k1024_amd_kernel,
         constants={
             "head_dim": head_dim,
             "mask_heads": mask_heads,
@@ -408,7 +408,7 @@ def compile_dense_quantize_kernels(
         div16_names=_KEY_DIV16_STRIDES,
     )
     value_source = build_kernel_source(
-        amd_quantization._prepare_value_k1024_kernel,
+        amd_quantization.piper_prepare_value_k1024_amd_kernel,
         constants={
             "head_dim": head_dim,
             "mask_heads": mask_heads,

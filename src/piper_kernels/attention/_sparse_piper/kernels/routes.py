@@ -25,7 +25,7 @@ RADIX_DO_NOT_SPECIALIZE: tuple[str, ...] = (
 
 
 @triton.jit(do_not_specialize=["capacity", "mask_words", "query_blocks"])
-def scatter_force_block_bits_kernel(
+def sparse_piper_scatter_force_block_bits_kernel(
     ids_ptr,
     counts_ptr,
     mask_ptr,
@@ -78,7 +78,7 @@ def _route_priority_bits(
 
 
 @triton.jit
-def fill_full_keep_routes_kernel(
+def sparse_piper_fill_full_keep_routes_kernel(
     routes_ptr,
     count,
     sparse_key_blocks: tl.constexpr,
@@ -186,7 +186,7 @@ def _in_register_radix_select_pass(
 
 
 @triton.jit(do_not_specialize=RADIX_DO_NOT_SPECIALIZE)
-def tiled_radix_select_packed_routes_kernel(
+def sparse_piper_tiled_radix_select_packed_routes_kernel(
     scores_ptr,
     routes_ptr,
     head_keep_blocks_ptr,
@@ -297,7 +297,7 @@ def tiled_radix_select_packed_routes_kernel(
 
 
 @triton.jit(do_not_specialize=RADIX_DO_NOT_SPECIALIZE)
-def single_load_radix_select_packed_routes_kernel(
+def sparse_piper_single_load_radix_select_packed_routes_kernel(
     scores_ptr,
     routes_ptr,
     head_keep_blocks_ptr,

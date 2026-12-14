@@ -343,7 +343,7 @@ def test_gluon_ragged_lengths_reuse_one_specialization() -> None:
 
     def record_launch(metadata: Any) -> None:
         info = metadata.get()
-        if info.get("name") == "dense_piper_attention_nvidia_kernel":
+        if info.get("name") == "piper_attention_nvidia_kernel":
             launched.append(info["function"])
 
     triton.knobs.runtime.launch_enter_hook.add(record_launch)
@@ -366,7 +366,7 @@ def test_sequence_lengths_reuse_one_specialization() -> None:
 
     def record_launch(metadata: Any) -> None:
         info = metadata.get()
-        if info.get("name") == "dense_piper_attention_nvidia_kernel":
+        if info.get("name") == "piper_attention_nvidia_kernel":
             launched.append(info["function"])
 
     triton.knobs.runtime.launch_enter_hook.add(record_launch)
@@ -680,7 +680,7 @@ def test_one_launch_covers_all_query_rows(query_length, head_dim, is_causal) -> 
 
     def _record_launch(metadata) -> None:
         data = metadata.get()
-        if isinstance(data, dict) and data.get("name") == "dense_piper_attention_nvidia_kernel":
+        if isinstance(data, dict) and data.get("name") == "piper_attention_nvidia_kernel":
             launches.append(str(data["name"]))
 
     triton.knobs.runtime.launch_enter_hook.add(_record_launch)
@@ -1254,7 +1254,7 @@ def test_sm120_bhsd_and_bshd_outputs_share_vectorized_kernel(
 
     def record_attention_kernel(metadata: Any) -> None:
         info = metadata.get()
-        if info["name"] == "dense_piper_attention_nvidia_kernel":
+        if info["name"] == "piper_attention_nvidia_kernel":
             launched_functions.append(info["function"])
 
     with torch.no_grad():
@@ -1266,7 +1266,7 @@ def test_sm120_bhsd_and_bshd_outputs_share_vectorized_kernel(
             _backend.launch_attention_into(ctx, pq, out_bshd.transpose(1, 2))
         finally:
             triton.knobs.runtime.launch_enter_hook.remove(record_attention_kernel)
-        kernel_cache = _nvidia_attention_kernels.dense_piper_attention_nvidia_kernel.device_caches[
+        kernel_cache = _nvidia_attention_kernels.piper_attention_nvidia_kernel.device_caches[
             torch.cuda.current_device()
         ][0]
         ptx_by_function = {

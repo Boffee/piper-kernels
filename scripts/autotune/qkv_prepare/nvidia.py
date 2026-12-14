@@ -18,7 +18,7 @@ from piper_kernels.attention._qkv_prepare._tuning import (
 )
 from piper_kernels.attention._qkv_prepare.contracts import QKVPreparePlan
 from piper_kernels.attention._qkv_prepare.dispatch import launch_prepare_attention_qkv
-from piper_kernels.attention._qkv_prepare.kernels import prepare_attention_qkv_kernel
+from piper_kernels.attention._qkv_prepare.kernels import qkv_prepare_kernel
 
 from ..engine import (
     FixedCandidate,
@@ -87,7 +87,7 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
                 )
                 fix = _spill_fixture(tokens, qh, kvh, head_dim, rope_dim)
                 probes.append(lambda f=fix, p=plan: launch_prepare_attention_qkv(f.operands, p))
-        return triton_spills(prepare_attention_qkv_kernel, probes)
+        return triton_spills(qkv_prepare_kernel, probes)
 
     def runners(tokens: int) -> list[Callable[[bool], torch.Tensor]]:
         out: list[Callable[[bool], torch.Tensor]] = []

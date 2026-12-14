@@ -264,8 +264,8 @@ def test_graph_replay_reads_mutated_forced_ids_and_counts():
         )
 
     launched: dict[str, list[Any]] = {
-        "scatter_force_block_bits_kernel": [],
-        "single_load_radix_select_packed_routes_kernel": [],
+        "sparse_piper_scatter_force_block_bits_kernel": [],
+        "sparse_piper_single_load_radix_select_packed_routes_kernel": [],
     }
 
     def record_launch(metadata: Any) -> None:

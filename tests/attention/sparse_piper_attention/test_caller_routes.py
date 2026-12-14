@@ -394,14 +394,14 @@ def test_gpu_magi2_refiner_layout_block_lengths_empty_rows_and_no_scoring_launch
 
     # Zero summary, score, radix-select, or force-bitmask kernels should launch.
     forbidden = (
-        "_block_summary_kernel",
-        "_minmax_scores_kernel",
-        "_scatter_force_block_bits",
-        "_single_load_radix_select_packed_routes_kernel",
-        "_tiled_radix_select_packed_routes_kernel",
+        "sparse_piper_block_summary_kernel",
+        "sparse_piper_minmax_scores_kernel",
+        "sparse_piper_scatter_force_block_bits_kernel",
+        "sparse_piper_single_load_radix_select_packed_routes_kernel",
+        "sparse_piper_tiled_radix_select_packed_routes_kernel",
     )
     assert not any(any(bad in name for bad in forbidden) for name in launched), launched
-    assert any("_sparse_piper_attention_kernel" in name for name in launched), launched
+    assert any("sparse_piper_attention_" in name for name in launched), launched
 
     for blk, valid_len in enumerate(block_lengths.tolist()):
         sl = slice(blk * 64, blk * 64 + valid_len)
@@ -648,7 +648,7 @@ def test_gpu_fused_convrot_int8_projected_attention_zero_keep_routes(  # noqa: P
             triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
         assert fast_out is res_fast
-        assert any("_sparse_piper_attention_kernel" in name for name in launched), launched
+        assert any("sparse_piper_attention_" in name for name in launched), launched
         assert not any(
             "radix_select" in name or "_scatter_force_block_bits" in name for name in launched
         )
@@ -831,7 +831,7 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_with_coarse_residual() -> None:
         finally:
             triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
-        assert any("_sparse_piper_attention_kernel" in name for name in launched), launched
+        assert any("sparse_piper_attention_" in name for name in launched), launched
         assert not any(
             "radix_select" in name or "_scatter_force_block_bits" in name for name in launched
         )

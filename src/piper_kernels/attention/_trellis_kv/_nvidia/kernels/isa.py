@@ -129,7 +129,7 @@ def acc4_update_inplace(a0, a1, a2, a3, pv0, pv1, pv2, pv3, old_w0, old_w1, pv_s
 
 
 @gluon.jit
-def shf_r_clamp(lo, hi, shift):
+def _shf_r_clamp(lo, hi, shift):
     """Return ``((hi << 32) | lo) >> (shift & 31)`` via ``shf.r.clamp.b32``."""
     return gl.inline_asm_elementwise(
         asm="shf.r.clamp.b32 $0, $1, $2, $3;",
@@ -168,7 +168,7 @@ def shfl_idx_imm_u32(val, src_imm: gl.constexpr, c_imm: gl.constexpr = 31):
 
 
 @gluon.jit
-def shfl_bfly_f32(val, mask_imm: gl.constexpr):
+def _shfl_bfly_f32(val, mask_imm: gl.constexpr):
     """Warp butterfly float32 shuffle across ``mask_imm``."""
     return gl.inline_asm_elementwise(
         asm=f"shfl.sync.bfly.b32 $0, $1, {mask_imm}, 31, 0xffffffff;",
@@ -196,25 +196,25 @@ def shfl_bfly_u32(val, mask_imm: gl.constexpr):
 @gluon.jit
 def quad_max_f32(v):
     """Reduce max across the 4 lanes ``tid4 = 0..3`` sharing one query row."""
-    v = gl.maximum(v, shfl_bfly_f32(v, 1))
-    v = gl.maximum(v, shfl_bfly_f32(v, 2))
+    v = gl.maximum(v, _shfl_bfly_f32(v, 1))
+    v = gl.maximum(v, _shfl_bfly_f32(v, 2))
     return v
 
 
 @gluon.jit
 def quad_sum_f32(v):
     """Reduce sum across the 4 lanes ``tid4 = 0..3`` sharing one query row."""
-    v = v + shfl_bfly_f32(v, 1)
-    v = v + shfl_bfly_f32(v, 2)
+    v = v + _shfl_bfly_f32(v, 1)
+    v = v + _shfl_bfly_f32(v, 2)
     return v
 
 
 @gluon.jit
 def gid8_max_f32(v):
     """Reduce max across all 8 ``gid = 0..7`` token groups within a warp (lanes 0,4,8,...,28)."""
-    v = gl.maximum(v, shfl_bfly_f32(v, 4))
-    v = gl.maximum(v, shfl_bfly_f32(v, 8))
-    v = gl.maximum(v, shfl_bfly_f32(v, 16))
+    v = gl.maximum(v, _shfl_bfly_f32(v, 4))
+    v = gl.maximum(v, _shfl_bfly_f32(v, 8))
+    v = gl.maximum(v, _shfl_bfly_f32(v, 16))
     return v
 
 
@@ -481,7 +481,7 @@ def stg_v4_u32(ptr, v0, v1, v2, v3):
 
 
 @gluon.jit
-def decode_v1_4w_from_win(win, K: gl.constexpr):
+def _decode_v1_4w_from_win(win, K: gl.constexpr):
     """Decode 4 consecutive V=1 L=11 Fix8+Rnd int8 weights starting at bit 0 into 1 ``u32``."""
     return gl.inline_asm_elementwise(
         asm=(
@@ -526,7 +526,7 @@ def ldg_ca_u32(ptr, offset: gl.constexpr = 0):
 
 
 @gluon.jit
-def ldg_u32(ptr, offset: gl.constexpr = 0):
+def _ldg_u32(ptr, offset: gl.constexpr = 0):
     """Cache-streaming (evict-first) 32-bit global load (``LDG.E.EF``)."""
     return gl.inline_asm_elementwise(
         asm=f"ld.global.cs.u32 $0, [$1+{offset}];",
@@ -539,7 +539,7 @@ def ldg_u32(ptr, offset: gl.constexpr = 0):
 
 
 @gluon.jit
-def ldg_u32_pm_offset(ptr, is_neg, abs_off: gl.constexpr):
+def _ldg_u32_pm_offset(ptr, is_neg, abs_off: gl.constexpr):
     """Stream-load uint32 at ``ptr - abs_off`` if ``is_neg`` else ``ptr + abs_off``."""
     return gl.inline_asm_elementwise(
         asm=(
@@ -559,7 +559,7 @@ def ldg_u32_pm_offset(ptr, is_neg, abs_off: gl.constexpr):
 
 
 @gluon.jit
-def ldg_v2_u32(ptr, offset: gl.constexpr = 0):
+def _ldg_v2_u32(ptr, offset: gl.constexpr = 0):
     """Cache-streaming (evict-first) 64-bit global load (``LDG.E.EF.64``)."""
     return gl.inline_asm_elementwise(
         asm=f"ld.global.cs.v2.u32 {{$0, $1}}, [$2+{offset}];",
@@ -572,7 +572,7 @@ def ldg_v2_u32(ptr, offset: gl.constexpr = 0):
 
 
 @gluon.jit
-def ldg_v4_u32(ptr):
+def _ldg_v4_u32(ptr):
     """Cache-streaming (evict-first) 128-bit global load (``LDG.E.EF.128``)."""
     return gl.inline_asm_elementwise(
         asm="ld.global.cs.v4.u32 {$0, $1, $2, $3}, [$4];",
@@ -600,25 +600,25 @@ def load_128d_quad_burst(
     """
     tid4_64 = tid4.to(gl.int64)
     if K == 2:
-        w0, w1 = ldg_v2_u32(tok_bs_half_ptr + tid4_64 * 2, 0)
+        w0, w1 = _ldg_v2_u32(tok_bs_half_ptr + tid4_64 * 2, 0)
         w2, w3, w4, w5 = w0, w0, w0, w0
     elif K == 3:
-        w0, w1 = ldg_v2_u32(tok_bs_half_ptr + tid4_64 * 2, 0)
-        w2 = ldg_u32(tok_bs_half_ptr + tid4_64, 32)
+        w0, w1 = _ldg_v2_u32(tok_bs_half_ptr + tid4_64 * 2, 0)
+        w2 = _ldg_u32(tok_bs_half_ptr + tid4_64, 32)
         w3, w4, w5 = w0, w0, w0
     elif K == 4:
-        w0, w1, w2, w3 = ldg_v4_u32(tok_bs_half_ptr + tid4_64 * 4)
+        w0, w1, w2, w3 = _ldg_v4_u32(tok_bs_half_ptr + tid4_64 * 4)
         w4, w5 = w0, w0
     elif K == 5:
-        w0, w1, w2, w3 = ldg_v4_u32(tok_bs_half_ptr + tid4_64 * 4)
-        w4 = ldg_u32(tok_bs_half_ptr + tid4_64, 64)
+        w0, w1, w2, w3 = _ldg_v4_u32(tok_bs_half_ptr + tid4_64 * 4)
+        w4 = _ldg_u32(tok_bs_half_ptr + tid4_64, 64)
         w5 = w0
     else:
         p6 = tok_bs_half_ptr + tid4_64 * 2
-        w0, w1 = ldg_v2_u32(p6, 0)
-        w2, w3 = ldg_v2_u32(p6, 32)
-        w4, w5 = ldg_v2_u32(p6, 64)
-    w_end = ldg_u32_pm_offset(tok_bs_half_ptr, is_last_d, 16 * K) if SPLIT_D else w0
+        w0, w1 = _ldg_v2_u32(p6, 0)
+        w2, w3 = _ldg_v2_u32(p6, 32)
+        w4, w5 = _ldg_v2_u32(p6, 64)
+    w_end = _ldg_u32_pm_offset(tok_bs_half_ptr, is_last_d, 16 * K) if SPLIT_D else w0
     return w0, w1, w2, w3, w4, w5, w_end
 
 
@@ -664,31 +664,31 @@ def load_128d_local_burst(
     """
     tid4_64 = tid4.to(gl.int64)
     if K == 2:
-        w0, w1 = ldg_v2_u32(tok_bs_half_ptr + tid4_64 * 2, 0)
+        w0, w1 = _ldg_v2_u32(tok_bs_half_ptr + tid4_64 * 2, 0)
         w2, w3, w4, w5 = w0, w0, w0, w0
     elif K == 3:
         p3 = tok_bs_half_ptr + tid4_64 * 3
-        w0 = ldg_u32(p3, 0)
-        w1 = ldg_u32(p3, 4)
-        w2 = ldg_u32(p3, 8)
+        w0 = _ldg_u32(p3, 0)
+        w1 = _ldg_u32(p3, 4)
+        w2 = _ldg_u32(p3, 8)
         w3, w4, w5 = w0, w0, w0
     elif K == 4:
-        w0, w1, w2, w3 = ldg_v4_u32(tok_bs_half_ptr + tid4_64 * 4)
+        w0, w1, w2, w3 = _ldg_v4_u32(tok_bs_half_ptr + tid4_64 * 4)
         w4, w5 = w0, w0
     elif K == 5:
         p5 = tok_bs_half_ptr + tid4_64 * 5
-        w0 = ldg_u32(p5, 0)
-        w1 = ldg_u32(p5, 4)
-        w2 = ldg_u32(p5, 8)
-        w3 = ldg_u32(p5, 12)
-        w4 = ldg_u32(p5, 16)
+        w0 = _ldg_u32(p5, 0)
+        w1 = _ldg_u32(p5, 4)
+        w2 = _ldg_u32(p5, 8)
+        w3 = _ldg_u32(p5, 12)
+        w4 = _ldg_u32(p5, 16)
         w5 = w0
     else:
         p6 = tok_bs_half_ptr + tid4_64 * 6
-        w0, w1 = ldg_v2_u32(p6, 0)
-        w2, w3 = ldg_v2_u32(p6, 8)
-        w4, w5 = ldg_v2_u32(p6, 16)
-    w_end = ldg_u32_pm_offset(tok_bs_half_ptr, is_last_d, 16 * K) if SPLIT_D else w0
+        w0, w1 = _ldg_v2_u32(p6, 0)
+        w2, w3 = _ldg_v2_u32(p6, 8)
+        w4, w5 = _ldg_v2_u32(p6, 16)
+    w_end = _ldg_u32_pm_offset(tok_bs_half_ptr, is_last_d, 16 * K) if SPLIT_D else w0
     return w0, w1, w2, w3, w4, w5, w_end
 
 
@@ -755,8 +755,8 @@ def decode_local_pair(burst, w_ov, pair_idx: gl.constexpr, K: gl.constexpr):
     b0: gl.constexpr = (pair_idx * 2) * (4 * K)
     b1: gl.constexpr = (pair_idx * 2 + 1) * (4 * K)
     return (
-        decode_v1_4w_from_win(_extract_local_win(burst, w_ov, b0, K), K),
-        decode_v1_4w_from_win(_extract_local_win(burst, w_ov, b1, K), K),
+        _decode_v1_4w_from_win(_extract_local_win(burst, w_ov, b0, K), K),
+        _decode_v1_4w_from_win(_extract_local_win(burst, w_ov, b1, K), K),
     )
 
 
@@ -781,8 +781,8 @@ def decode_kpair_from_128d(
         u2 = _burst_word(burst, base + 2, 2, SPLIT_D)
         rel = (tid4 << 3).to(gl.uint32)
         return (
-            decode_v1_4w_from_win(shf_r_clamp(u0, u1, rel), 2),
-            decode_v1_4w_from_win(shf_r_clamp(u1, u2, rel), 2),
+            _decode_v1_4w_from_win(_shf_r_clamp(u0, u1, rel), 2),
+            _decode_v1_4w_from_win(_shf_r_clamp(u1, u2, rel), 2),
         )
     if K == 3:
         c0 = _burst_word(burst, base + 0, 3, SPLIT_D)
@@ -796,8 +796,8 @@ def decode_kpair_from_128d(
         lo1 = gl.where(tid4 < 2, c1, c2)
         hi1 = gl.where(tid4 < 2, c2, c3)
         return (
-            decode_v1_4w_from_win(shf_r_clamp(lo0, hi0, bit0 & 31), 3),
-            decode_v1_4w_from_win(shf_r_clamp(lo1, hi1, bit1 & 31), 3),
+            _decode_v1_4w_from_win(_shf_r_clamp(lo0, hi0, bit0 & 31), 3),
+            _decode_v1_4w_from_win(_shf_r_clamp(lo1, hi1, bit1 & 31), 3),
         )
     if K == 4:
         u1 = shfl_idx_imm_u32(w1, kp, _SHFL_QUAD_C)
@@ -815,8 +815,8 @@ def decode_kpair_from_128d(
         hi1 = gl.where(tid4 < 2, u3, u04)
         rel = ((tid4 & 1) << 4).to(gl.uint32)
         return (
-            decode_v1_4w_from_win(shf_r_clamp(lo0, hi0, rel), 4),
-            decode_v1_4w_from_win(shf_r_clamp(lo1, hi1, rel), 4),
+            _decode_v1_4w_from_win(_shf_r_clamp(lo0, hi0, rel), 4),
+            _decode_v1_4w_from_win(_shf_r_clamp(lo1, hi1, rel), 4),
         )
     if K == 5:
         bit0 = tid4 * 20
@@ -826,13 +826,13 @@ def decode_kpair_from_128d(
         c2 = _burst_word(burst, base + 2, 5, SPLIT_D)
         lo0 = gl.where(tid4 < 2, c0, c1)
         hi0 = gl.where(tid4 < 2, c1, c2)
-        b0 = decode_v1_4w_from_win(shf_r_clamp(lo0, hi0, bit0 & 31), 5)
+        b0 = _decode_v1_4w_from_win(_shf_r_clamp(lo0, hi0, bit0 & 31), 5)
         c3 = _burst_word(burst, base + 3, 5, SPLIT_D)
         c4 = _burst_word(burst, base + 4, 5, SPLIT_D)
         c5 = _burst_word(burst, base + 5, 5, SPLIT_D)
         lo1 = gl.where(tid4 == 0, c2, gl.where(tid4 == 3, c4, c3))
         hi1 = gl.where(tid4 == 0, c3, gl.where(tid4 == 3, c5, c4))
-        b1 = decode_v1_4w_from_win(shf_r_clamp(lo1, hi1, bit1 & 31), 5)
+        b1 = _decode_v1_4w_from_win(_shf_r_clamp(lo1, hi1, bit1 & 31), 5)
         return b0, b1
     # 6-bpw bitstream layout (24 uint32 words per 128 dims).
     rel = ((tid4 * 24) & 31).to(gl.uint32)
@@ -842,13 +842,13 @@ def decode_kpair_from_128d(
     c3 = _burst_word(burst, base + 3, 6, SPLIT_D)
     lo0 = gl.where(tid4 < 2, c0, gl.where(tid4 == 2, c1, c2))
     hi0 = gl.where(tid4 < 2, c1, gl.where(tid4 == 2, c2, c3))
-    b0 = decode_v1_4w_from_win(shf_r_clamp(lo0, hi0, rel), 6)
+    b0 = _decode_v1_4w_from_win(_shf_r_clamp(lo0, hi0, rel), 6)
     c4 = _burst_word(burst, base + 4, 6, SPLIT_D)
     c5 = _burst_word(burst, base + 5, 6, SPLIT_D)
     c6 = _burst_word(burst, base + 6, 6, SPLIT_D)
     lo1 = gl.where(tid4 < 2, c3, gl.where(tid4 == 2, c4, c5))
     hi1 = gl.where(tid4 < 2, c4, gl.where(tid4 == 2, c5, c6))
-    b1 = decode_v1_4w_from_win(shf_r_clamp(lo1, hi1, rel), 6)
+    b1 = _decode_v1_4w_from_win(_shf_r_clamp(lo1, hi1, rel), 6)
     return b0, b1
 
 

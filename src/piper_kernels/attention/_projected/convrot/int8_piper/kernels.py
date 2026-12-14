@@ -19,7 +19,7 @@ _MEAN_TILE_ROWS = tl.constexpr(64)
 
 
 @triton.jit(do_not_specialize=["sequence_length", "chunk_count"])
-def chunk_dequantized_input_mean_kernel(
+def int8_piper_chunk_dequantized_input_mean_kernel(
     input_ptr,
     input_scale_ptr,
     chunk_mean_ptr,
@@ -64,7 +64,7 @@ def chunk_dequantized_input_mean_kernel(
 
 
 @triton.jit(do_not_specialize=["chunk_count"])
-def project_prepared_chunk_means_kernel(
+def int8_piper_project_prepared_chunk_means_kernel(
     chunk_mean_ptr,
     weight_ptr,
     weight_scale_ptr,
@@ -126,7 +126,7 @@ def project_prepared_chunk_means_kernel(
 
 
 @triton.jit
-def dense_project_query_triton_kernel(
+def int8_piper_project_query_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -249,7 +249,7 @@ def dense_project_query_triton_kernel(
 
 
 @triton.jit
-def dense_project_key_triton_kernel(
+def int8_piper_project_key_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -326,7 +326,7 @@ def dense_project_key_triton_kernel(
 
 
 @triton.jit(do_not_specialize=["sequence_length", "storage_length", "chunk_count"])
-def dense_project_value_triton_kernel(
+def int8_piper_project_value_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -411,9 +411,9 @@ def dense_project_value_triton_kernel(
 
 
 __all__ = [
-    "chunk_dequantized_input_mean_kernel",
-    "dense_project_key_triton_kernel",
-    "dense_project_query_triton_kernel",
-    "dense_project_value_triton_kernel",
-    "project_prepared_chunk_means_kernel",
+    "int8_piper_chunk_dequantized_input_mean_kernel",
+    "int8_piper_project_key_kernel",
+    "int8_piper_project_prepared_chunk_means_kernel",
+    "int8_piper_project_query_kernel",
+    "int8_piper_project_value_kernel",
 ]

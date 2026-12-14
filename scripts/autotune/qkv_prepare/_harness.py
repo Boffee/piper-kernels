@@ -18,7 +18,7 @@ from piper_kernels.attention._qkv_prepare._tuning import (
 )
 from piper_kernels.attention._qkv_prepare.contracts import QKVPrepareOperands, QKVPreparePlan
 from piper_kernels.attention._qkv_prepare.dispatch import launch_prepare_attention_qkv
-from piper_kernels.attention._qkv_prepare.kernels import prepare_attention_qkv_kernel
+from piper_kernels.attention._qkv_prepare.kernels import qkv_prepare_kernel
 
 from ..engine import (
     CandidateFamily,
@@ -190,9 +190,7 @@ def build_prepare_harness(
         for qh, kvh, rope_dim in qkv_workloads(head_dim):
             fix = _spill_fixture(probe_tokens, qh, kvh, head_dim, rope_dim)
             probes.append(lambda f=fix, p=plan: launch_prepare_attention_qkv(f.operands, p))
-        return triton_spills(
-            prepare_attention_qkv_kernel, probes, include_amd_sgpr=target.is_amd_hip
-        )
+        return triton_spills(qkv_prepare_kernel, probes, include_amd_sgpr=target.is_amd_hip)
 
     def runners(
         shape: tuple[int, int],

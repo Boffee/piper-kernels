@@ -455,7 +455,7 @@ def store_summary_vec(
 
 
 @gluon.jit(do_not_specialize=PREP_COMMON_DO_NOT_SPECIALIZE)
-def _prepare_query_kernel(
+def piper_prepare_query_amd_kernel(
     query_ptr,
     query_int8_ptr,
     query_scale_ptr,
@@ -615,7 +615,7 @@ def prepare_query(
 
     grid, heads_inner = select_block_grid(query, storage_tiles, heads_per_program=128 // head_dim)
     with device_context(query.device):
-        _prepare_query_kernel[grid](
+        piper_prepare_query_amd_kernel[grid](
             query,
             query_int8,
             query_scale,
@@ -1027,7 +1027,7 @@ def _resolve_chunk_bounds(chunk, key_length):
 
 
 @gluon.jit(do_not_specialize=_K1024_DO_NOT_SPECIALIZE)
-def _prepare_key_k1024_kernel(
+def piper_prepare_key_k1024_amd_kernel(
     key_ptr,
     output_ptr,
     scale_ptr,
@@ -1153,7 +1153,7 @@ def _prepare_key_k1024_kernel(
 
 
 @gluon.jit(do_not_specialize=_V1024_DO_NOT_SPECIALIZE)
-def _prepare_value_k1024_kernel(
+def piper_prepare_value_k1024_amd_kernel(
     value_ptr,
     output_ptr,
     scale_multiplier_ptr,
@@ -1297,7 +1297,7 @@ def launch_prepare_key_k1024(
         key_strides[5],
     )
     with device_context(key.device):
-        _prepare_key_k1024_kernel[grid](
+        piper_prepare_key_k1024_amd_kernel[grid](
             key,
             key_int8,
             key_scale,
@@ -1339,7 +1339,7 @@ def launch_prepare_value_k1024(
         value_strides[4],
     )
     with device_context(value.device):
-        _prepare_value_k1024_kernel[grid](
+        piper_prepare_value_k1024_amd_kernel[grid](
             value,
             value_int8,
             value_scale_multiplier,

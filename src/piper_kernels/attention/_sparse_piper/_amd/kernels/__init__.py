@@ -4,15 +4,15 @@ from __future__ import annotations
 
 from .attention import (
     AMD_PARAMETER_COUNT,
-    amd_prepare_parameters_kernel,
-    amd_sparse_piper_attention_kernel,
+    sparse_piper_attention_amd_kernel,
+    sparse_piper_prepare_parameters_amd_kernel,
 )
-from .preparation import amd_prepare_key_kernel, amd_prepare_value_kernel
+from .preparation import sparse_piper_prepare_key_amd_kernel, sparse_piper_prepare_value_amd_kernel
 
 __all__ = [
     "AMD_PARAMETER_COUNT",
-    "amd_prepare_key_kernel",
-    "amd_prepare_parameters_kernel",
-    "amd_prepare_value_kernel",
-    "amd_sparse_piper_attention_kernel",
+    "sparse_piper_attention_amd_kernel",
+    "sparse_piper_prepare_key_amd_kernel",
+    "sparse_piper_prepare_parameters_amd_kernel",
+    "sparse_piper_prepare_value_amd_kernel",
 ]

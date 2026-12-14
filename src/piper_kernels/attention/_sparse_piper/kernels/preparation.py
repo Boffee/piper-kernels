@@ -71,7 +71,7 @@ def _load_row_tile(
         "heads_inner",
     )
 )
-def quantize_value_per_tile_kernel(
+def sparse_piper_quantize_value_per_tile_kernel(
     value_ptr,
     value_mean_ptr,
     value_scale_ptr,
@@ -144,7 +144,7 @@ def quantize_value_per_tile_kernel(
 
 
 @triton.jit(do_not_specialize=FUSED_PREP_DO_NOT_SPECIALIZE)
-def quantize_query_with_summary_kernel(
+def sparse_piper_quantize_query_with_summary_kernel(
     query_ptr,
     query_int8_ptr,
     query_scale_ptr,

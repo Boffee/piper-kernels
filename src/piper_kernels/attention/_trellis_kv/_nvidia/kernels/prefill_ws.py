@@ -25,7 +25,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.hopper import mbarrier
 
-from .attention_helpers import (
+from ._attention_helpers import (
     _ID_SHARED,
     _compute_sparse_window_bounds,
     _compute_tile_window_bounds,
@@ -33,8 +33,7 @@ from .attention_helpers import (
     _resolve_eff_max_pages,
     _store_direct_epilogue,
 )
-from .isa import shared_address
-from .prefill_helpers import (
+from ._prefill_helpers import (
     _M1_SUB_BYTES,
     _M1_TILE_BLKS4,
     _M1_TILE_TOK,
@@ -55,6 +54,7 @@ from .prefill_helpers import (
     _m1_store_stage_meta,
     _m1_union_row_bits,
 )
+from .isa import shared_address
 
 
 @gluon.jit
@@ -515,7 +515,7 @@ def _m1_ws_consumer(
 
 
 @gluon.jit(do_not_specialize=["split_k"])
-def trellis_prefill_m1_ws_nvidia_kernel(
+def trellis_kv_prefill_m1_ws_nvidia_kernel(
     q_int8_ptr,
     q_scale_ptr,
     k_bs_ptr,
@@ -703,4 +703,4 @@ def trellis_prefill_m1_ws_nvidia_kernel(
         mbarrier.invalidate(empty_bar.index(s))
 
 
-__all__ = ["trellis_prefill_m1_ws_nvidia_kernel"]
+__all__ = ["trellis_kv_prefill_m1_ws_nvidia_kernel"]

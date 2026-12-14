@@ -21,7 +21,7 @@ def next_power_of_2(n: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class QKVPreparePlan:
-    """Resolved launch plan for ``prepare_attention_qkv_kernel``."""
+    """Resolved launch plan for ``qkv_prepare_kernel``."""
 
     num_warps: int
     tokens_per_cta: int = 1
@@ -42,7 +42,7 @@ class QKVPreparePlan:
 
 @dataclass(frozen=True, slots=True)
 class QKVPrepareOperands:
-    """Validated runtime tensor and scalar operands for ``prepare_attention_qkv_kernel``."""
+    """Validated runtime tensor and scalar operands for ``qkv_prepare_kernel``."""
 
     query: torch.Tensor | None
     key: torch.Tensor | None

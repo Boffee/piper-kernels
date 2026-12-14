@@ -2179,7 +2179,7 @@ def test_trellis_kv_vendor_stage_spill_probes_and_guards(
     amd_probe_groups: list[int] = []
 
     def _fake_amd_spills(kernel: object, probes: Any, *, include_amd_sgpr: bool = False) -> int:
-        assert kernel is amd_stages.trellis_kernels.split_kv_reduce_unrotate_kernel
+        assert kernel is amd_stages.trellis_kernels.trellis_kv_split_reduce_unrotate_kernel
         assert include_amd_sgpr is True
         for probe in probes:
             probe()
@@ -2204,7 +2204,7 @@ def test_trellis_kv_vendor_stage_spill_probes_and_guards(
     nv_probe_groups: list[int] = []
 
     def _fake_nv_spills(kernel: object, probes: Any, **_kwargs: Any) -> int:
-        assert kernel is nv_stages.trellis_kernels.split_kv_reduce_unrotate_kernel
+        assert kernel is nv_stages.trellis_kernels.trellis_kv_split_reduce_unrotate_kernel
         for probe in probes:
             probe()
         return 0

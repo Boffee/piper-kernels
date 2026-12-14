@@ -170,7 +170,7 @@ def quantize_query_per_thread_tile(
 
 
 @triton.jit
-def encode_residual_int8_tile(values):
+def _encode_residual_int8_tile(values):
     """Encode an FP32 [heads, tiles, D] tile as two residual INT8 terms + scales."""
     max_0 = tl.max(tl.abs(values), axis=2)
     scale_0 = max_0 / 127.0 + _SCALE_EPSILON  # pyright: ignore[reportOperatorIssue]
@@ -183,7 +183,7 @@ def encode_residual_int8_tile(values):
 
 
 @triton.jit
-def store_key_center_tile(
+def _store_key_center_tile(
     key_center_ptr,
     key_center_scale_ptr,
     tile_offset,
@@ -256,7 +256,7 @@ def quantize_tile_centered_key_tile(
     maximum = tl.max(tl.max(tl.abs(centered), axis=3), axis=2)
     key_scale = maximum / 127.0 + _SCALE_EPSILON  # pyright: ignore[reportOperatorIssue]
     quantized = round_to_int8(centered / key_scale[:, :, None, None])
-    center_0, center_1, center_scale_0, center_scale_1 = encode_residual_int8_tile(rotated_center)
+    center_0, center_1, center_scale_0, center_scale_1 = _encode_residual_int8_tile(rotated_center)
     return (
         tl.reshape(quantized, (heads_per_program, block_m, head_dim)),
         key_scale,
@@ -270,7 +270,7 @@ def quantize_tile_centered_key_tile(
 # Per-row scale strides follow the sequence length; specializing on their
 # divisibility would compile a new variant per length class for no benefit.
 @triton.jit(do_not_specialize=["query_length", "stride_sb", "stride_sh"])
-def quantize_query_per_thread_kernel(
+def sage_quantize_query_per_thread_kernel(
     query_ptr,
     output_ptr,
     scale_ptr,
@@ -327,7 +327,7 @@ def quantize_query_per_thread_kernel(
 
 
 @triton.jit(do_not_specialize=["query_length", "heads_inner"])
-def quantize_query_per_warp_kernel(
+def sage_quantize_query_per_warp_kernel(
     query_ptr,
     output_ptr,
     scale_ptr,
@@ -400,7 +400,7 @@ def quantize_query_per_warp_kernel(
         "sparse_key_blocks",
     ]
 )
-def quantize_key_tile_centered_per_block_kernel(
+def sage_quantize_key_tile_centered_per_block_kernel(
     key_ptr,
     output_ptr,
     scale_ptr,
@@ -484,7 +484,7 @@ def quantize_key_tile_centered_per_block_kernel(
         scale_ptr + batch * stride_sb + head * stride_sh + scale_group,
         tl.reshape(key_scale, ()),
     )
-    store_key_center_tile(
+    _store_key_center_tile(
         key_center_ptr,
         key_center_scale_ptr,
         head_block * tile_count + scale_group,
@@ -527,7 +527,7 @@ def prepare_tile_centered_key(
     lengths_or_placeholder = block_lengths if block_lengths is not None else key_scale
     grid, heads_inner = select_block_grid(key, tile_count)
     with device_context(key.device):
-        quantize_key_tile_centered_per_block_kernel[grid](
+        sage_quantize_key_tile_centered_per_block_kernel[grid](
             key,
             key_int8,
             key_scale,
@@ -591,7 +591,7 @@ def prepare_query(
             if storage_scale_groups != logical_scale_groups:
                 query_scale[:, :, logical_scale_groups:].zero_()
             grid, heads_inner = select_block_grid(query, logical_scale_groups)
-            quantize_query_per_warp_kernel[grid](
+            sage_quantize_query_per_warp_kernel[grid](
                 query,
                 query_int8,
                 query_scale,
@@ -617,7 +617,7 @@ def prepare_query(
             )
             if storage_length != query_length:
                 query_scale[:, :, query_length:].zero_()
-            quantize_query_per_thread_kernel[
+            sage_quantize_query_per_thread_kernel[
                 (triton.cdiv(query_length, _QUERY_BLOCK) * 8, heads, batch)
             ](
                 query,

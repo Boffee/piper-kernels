@@ -121,7 +121,7 @@ DO_NOT_SPECIALIZE_QUERY = (*DO_NOT_SPECIALIZE, "chunk_start", "query_sequence_en
 
 
 @gluon.jit
-def resolve_tile_ids(
+def _resolve_tile_ids(
     group_m: gl.constexpr, num_row_blocks, heads: gl.constexpr, head_dim: gl.constexpr
 ):
     """Map linear program IDs to ``(row_block, column_block)`` with optional L2 swizzle."""
@@ -146,7 +146,7 @@ def _swap_feature_bit_4_6(column_index):
 
 
 @gluon.jit
-def exchange_lanes_x16(values):
+def _exchange_lanes_x16(values):
     """Swap 16-lane halves inside wave32 via RDNA ``v_permlanex16_b32``."""
     return gl.inline_asm_elementwise(
         asm="v_permlanex16_b32 $0, $1, $2, $3",
@@ -159,7 +159,7 @@ def exchange_lanes_x16(values):
 
 
 @gluon.jit
-def project_int8_tile(
+def _project_int8_tile(
     input_base_ptr,
     weight_base_ptr,
     first_sequence_row,
@@ -221,7 +221,7 @@ def project_int8_tile(
 
 
 @gluon.jit
-def split_top_bot_logical(accumulator_wmma):
+def _split_top_bot_logical(accumulator_wmma):
     """Reinterpret WMMA [128, 128] (col4<->col6 swapped) into two [64, 128] halves."""
     physical = gl.convert_layout(accumulator_wmma, _WMMA_PHYSICAL_LAYOUT)
     reshaped = gl.reshape(physical, [2, 64, 2, 2, 2, 16])
@@ -252,7 +252,7 @@ def _join_quarters_16(quarter_0, quarter_1, quarter_2, quarter_3):
 
 
 @gluon.jit
-def rotate_half(values, head_dim: gl.constexpr, rotary_dim: gl.constexpr):
+def _rotate_half(values, head_dim: gl.constexpr, rotary_dim: gl.constexpr):
     """Return split-half RoPE partners ``(-second_half, first_half)`` in ``TILE_HALF_LAYOUT``."""
     if rotary_dim == 64:
         # Both D64 (within each head) and D128 (N-warp 0) hold both 32-col halves in registers.
@@ -264,9 +264,9 @@ def rotate_half(values, head_dim: gl.constexpr, rotary_dim: gl.constexpr):
         return _join_quarters_16(-quarter_1, quarter_0, quarter_2, quarter_3)
     if head_dim == 64 and rotary_dim == 48:
         quarter_0, quarter_1, quarter_2, quarter_3 = _split_quarters_16(values)
-        peer_0 = exchange_lanes_x16(quarter_0)
-        peer_1 = exchange_lanes_x16(quarter_1)
-        peer_2 = exchange_lanes_x16(quarter_2)
+        peer_0 = _exchange_lanes_x16(quarter_0)
+        peer_1 = _exchange_lanes_x16(quarter_1)
+        peer_2 = _exchange_lanes_x16(quarter_2)
         in_high_eight = (
             gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(1, quarter_0.type.layout))) & 8
         ) != 0
@@ -322,7 +322,7 @@ def apply_hadamard_64(values):
     values = gl.reshape(gl.permute(gl.join(low + high, low - high), [0, 1, 2, 4, 3]), [64, 2, 64])
     low, high = gl.split(gl.permute(gl.reshape(values, [64, 2, 8, 2, 4]), [0, 1, 2, 4, 3]))
     values = gl.reshape(gl.permute(gl.join(low + high, low - high), [0, 1, 2, 4, 3]), [64, 2, 64])
-    peer = exchange_lanes_x16(values)
+    peer = _exchange_lanes_x16(values)
     high_lane = (
         gl.arange(0, 64, gl.SliceLayout(0, gl.SliceLayout(1, values.type.layout))) & 8
     ) != 0
@@ -350,7 +350,7 @@ def apply_hadamard_stage64(values_64x2x64):
 
 
 @gluon.jit
-def apply_rmsnorm(values, head_dim: gl.constexpr, norm_epsilon: gl.constexpr):
+def _apply_rmsnorm(values, head_dim: gl.constexpr, norm_epsilon: gl.constexpr):
     if head_dim == 64:
         grouped = gl.reshape(values, [64, 2, 64])
         inv_rms = gl.rsqrt(gl.sum(grouped * grouped, axis=2) * (1.0 / 64.0) + norm_epsilon)
@@ -360,7 +360,7 @@ def apply_rmsnorm(values, head_dim: gl.constexpr, norm_epsilon: gl.constexpr):
 
 
 @gluon.jit
-def dequantize_halves(
+def _dequantize_halves(
     acc_top,
     acc_bot,
     input_scale_base_ptr,
@@ -395,8 +395,8 @@ def dequantize_halves(
         half_bot = half_bot + bias[None, :]
 
     if apply_rmsnorm_flag:
-        half_top = apply_rmsnorm(half_top, head_dim, norm_epsilon)
-        half_bot = apply_rmsnorm(half_bot, head_dim, norm_epsilon)
+        half_top = _apply_rmsnorm(half_top, head_dim, norm_epsilon)
+        half_bot = _apply_rmsnorm(half_bot, head_dim, norm_epsilon)
         if norm_weight_ptr is not None:
             norm_weight = cdna3.buffer_load(norm_weight_ptr, column_offsets % head_dim).to(
                 gl.float32
@@ -429,7 +429,7 @@ def project_dequantized_halves(
     use_accumulator_seed: gl.constexpr = True,
 ):
     """Run the 128x128 GEMM, split top/bot K64 halves, and return dequantized FP32 tiles."""
-    local_row_block, column_block = resolve_tile_ids(group_m, num_row_blocks, heads, head_dim)
+    local_row_block, column_block = _resolve_tile_ids(group_m, num_row_blocks, heads, head_dim)
     row_block = row_block_offset + local_row_block
     batch = gl.program_id(1)
 
@@ -446,7 +446,7 @@ def project_dequantized_halves(
     bias_base_ptr = bias_ptr + first_col.to(gl.int64) if bias_ptr is not None else None
     batch_head_stride = batch_head_index.to(gl.int64) * storage_tiles.to(gl.int64)
 
-    accumulator = project_int8_tile(
+    accumulator = _project_int8_tile(
         input_base_ptr,
         weight_base_ptr,
         seq_first_row,
@@ -455,8 +455,8 @@ def project_dequantized_halves(
         mask_rows,
         use_accumulator_seed=use_accumulator_seed,
     )
-    acc_top, acc_bot = split_top_bot_logical(accumulator)
-    half_top, half_bot = dequantize_halves(
+    acc_top, acc_bot = _split_top_bot_logical(accumulator)
+    half_top, half_bot = _dequantize_halves(
         acc_top,
         acc_bot,
         input_scale_base_ptr,
@@ -497,7 +497,7 @@ def rope_and_mask_half(
             gl.minimum(sequence_rows, logical_sequence_length - 1) if mask_rows else sequence_rows
         )
         rotary_mask = feature_offsets < rotary_dim
-        rotated = rotate_half(values, head_dim, rotary_dim)
+        rotated = _rotate_half(values, head_dim, rotary_dim)
         rope_offsets = rows_clamped[:, None] * rotary_dim + feature_offsets[None, :]
         cos_values = cdna3.buffer_load(
             cos_ptr, rope_offsets, mask=rotary_mask[None, :], other=1.0

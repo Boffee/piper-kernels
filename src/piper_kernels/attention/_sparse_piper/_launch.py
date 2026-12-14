@@ -26,14 +26,14 @@ from .contracts import MEAN_ROUTING, MinmaxScorePlan, PreparedAttentionOperands
 from .kernels import (
     SELECTOR_TILE,
     SINGLE_LOAD_BLOCK_SIZES,
-    block_summary_kernel,
-    fill_full_keep_routes_kernel,
-    minmax_scores_kernel,
-    quantize_query_with_summary_kernel,
-    quantize_value_per_tile_kernel,
-    scatter_force_block_bits_kernel,
-    single_load_radix_select_packed_routes_kernel,
-    tiled_radix_select_packed_routes_kernel,
+    sparse_piper_block_summary_kernel,
+    sparse_piper_fill_full_keep_routes_kernel,
+    sparse_piper_minmax_scores_kernel,
+    sparse_piper_quantize_query_with_summary_kernel,
+    sparse_piper_quantize_value_per_tile_kernel,
+    sparse_piper_scatter_force_block_bits_kernel,
+    sparse_piper_single_load_radix_select_packed_routes_kernel,
+    sparse_piper_tiled_radix_select_packed_routes_kernel,
 )
 from .validation import normalize_shared_force_blocks, valid_block_rows
 
@@ -68,7 +68,7 @@ def build_force_block_bitmask(
             device=ids.device,
         )
         if ids.numel():
-            scatter_force_block_bits_kernel[(triton.cdiv(ids.numel(), 256),)](
+            sparse_piper_scatter_force_block_bits_kernel[(triton.cdiv(ids.numel(), 256),)](
                 ids,
                 counts,
                 mask,
@@ -83,7 +83,7 @@ def build_force_block_bitmask(
 def fill_full_keep_routes(routes: torch.Tensor, sparse_key_blocks: int) -> None:
     """Write canonical routes directly, without summaries or top-k selection."""
     with device_context(routes.device):
-        fill_full_keep_routes_kernel[(triton.cdiv(routes.numel(), 1024),)](
+        sparse_piper_fill_full_keep_routes_kernel[(triton.cdiv(routes.numel(), 1024),)](
             routes,
             routes.numel(),
             sparse_key_blocks,  # pyright: ignore[reportArgumentType]
@@ -156,7 +156,9 @@ def tiled_radix_select_packed_routes(
     single_load_block_k = select_single_load_block_k(sparse_key_blocks)
     with device_context(scores.device):
         if single_load_block_k is not None:
-            single_load_radix_select_packed_routes_kernel[(query_blocks, heads, batch)](
+            sparse_piper_single_load_radix_select_packed_routes_kernel[
+                (query_blocks, heads, batch)
+            ](
                 *common_args,
                 block_k=single_load_block_k,
                 has_force=has_force,
@@ -164,7 +166,7 @@ def tiled_radix_select_packed_routes(
                 num_stages=1,
             )
         else:
-            tiled_radix_select_packed_routes_kernel[(query_blocks, heads, batch)](
+            sparse_piper_tiled_radix_select_packed_routes_kernel[(query_blocks, heads, batch)](
                 *common_args,
                 selector_tile=SELECTOR_TILE,
                 has_force=has_force,
@@ -186,7 +188,7 @@ def minmax_scores(
     key_blocks = key_primary.shape[2]
     output = query_summary.new_empty((batch, heads, query_blocks, key_blocks))
     with device_context(query_summary.device):
-        minmax_scores_kernel[
+        sparse_piper_minmax_scores_kernel[
             (
                 triton.cdiv(query_blocks, plan.block_m),
                 triton.cdiv(key_blocks, plan.block_n),
@@ -256,7 +258,7 @@ def sequence_block_summaries(
             logical_rows = sequence.shape[2]
             logical_blocks = (logical_rows + TILE_ROWS - 1) // TILE_ROWS
             grid, heads_inner = select_block_grid(sequence, logical_blocks)
-            block_summary_kernel[grid](
+            sparse_piper_block_summary_kernel[grid](
                 sequence,
                 primary,
                 aux,
@@ -305,7 +307,7 @@ def _launch_triton_fused_qk(
     query_grid, query_heads_inner = select_block_grid(query, blocks)
     key_grid, key_heads_inner = select_block_grid(key, blocks)
     with device_context(query.device):
-        quantize_query_with_summary_kernel[query_grid](
+        sparse_piper_quantize_query_with_summary_kernel[query_grid](
             query,
             operands.query,
             operands.query_scale,
@@ -325,7 +327,7 @@ def _launch_triton_fused_qk(
             scale_rows=QUERY_SCALE_ROWS,
             num_warps=_FUSED_QK_WARPS[head_dim],
         )
-        qk_quantization.quantize_key_tile_centered_per_block_kernel[key_grid](
+        qk_quantization.sage_quantize_key_tile_centered_per_block_kernel[key_grid](
             key,
             operands.key,
             operands.key_scale,
@@ -367,7 +369,7 @@ def _launch_triton_value(
     block_lengths = operands.block_lengths
     value_grid, value_heads_inner = select_block_grid(combined_value, tile_count)
     with device_context(combined_value.device):
-        quantize_value_per_tile_kernel[value_grid](
+        sparse_piper_quantize_value_per_tile_kernel[value_grid](
             combined_value,
             operands.value_mean,
             operands.value_scale_multiplier,

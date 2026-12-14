@@ -22,9 +22,9 @@ from ..contracts import (
     SparseValueOperands,
 )
 from .kernels import (
-    sparse_project_key_amd_kernel,
-    sparse_project_query_amd_kernel,
-    sparse_project_value_amd_kernel,
+    int8_sparse_piper_project_key_amd_kernel,
+    int8_sparse_piper_project_query_amd_kernel,
+    int8_sparse_piper_project_value_amd_kernel,
 )
 
 
@@ -119,7 +119,7 @@ def launch_query(
         for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
             operands.chunk_rows, heads, head_dim, mask_full_tiles=mask_block_lengths
         ):
-            sparse_project_query_amd_kernel[(grid_x, batch)](
+            int8_sparse_piper_project_query_amd_kernel[(grid_x, batch)](
                 operands.input_qdata,
                 operands.input_scale,
                 operands.weight_qdata,
@@ -185,7 +185,7 @@ def launch_key(
                 waves_per_eu=launch.waves_per_eu,
                 lds_only_fences=launch.lds_only_fences,
             )
-            sparse_project_key_amd_kernel[(grid_x, batch)](
+            int8_sparse_piper_project_key_amd_kernel[(grid_x, batch)](
                 operands.input_qdata,
                 operands.input_scale,
                 operands.weight_qdata,
@@ -246,7 +246,7 @@ def launch_value(
             start_row_block=operands.start_row_block,
             num_row_blocks=operands.num_row_blocks,
         ):
-            sparse_project_value_amd_kernel[(grid_x, batch)](
+            int8_sparse_piper_project_value_amd_kernel[(grid_x, batch)](
                 operands.input_qdata,
                 operands.input_scale,
                 operands.weight_qdata,

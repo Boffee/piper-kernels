@@ -627,7 +627,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
     )
     compress_grid = (1, batch) if use_small_commit else (max_new_blocks, batch)
     with device_context(device):
-        kernels.compress_keys_kernel[compress_grid](
+        kernels.sparse_indexer_compress_keys_kernel[compress_grid](
             raw_keys,
             tk_buf,
             pooled_keys,
@@ -671,7 +671,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
             num_warps=4,
         )
         if commit and not use_small_commit:
-            kernels.finalize_tail_and_counts_kernel[(batch,)](
+            kernels.sparse_indexer_finalize_tail_and_counts_kernel[(batch,)](
                 raw_keys,
                 tk_buf,
                 c_buf,

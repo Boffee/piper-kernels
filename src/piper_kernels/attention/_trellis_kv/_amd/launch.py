@@ -18,7 +18,7 @@ from ..contracts import (
     TRELLIS_KV_STATE_BITS,
     EncoderOperands,
 )
-from .kernels import v1_viterbi_encode_paged_amd_kernel
+from .kernels import trellis_kv_viterbi_encode_paged_amd_kernel
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,7 +49,7 @@ def launch_viterbi_encode(
         (spec.grid_ctas, operands.head_dim, spec.bp_step_stride), dtype=bp_dtype, device=dev
     )
     with device_context(dev):
-        v1_viterbi_encode_paged_amd_kernel[(spec.grid_ctas,)](
+        trellis_kv_viterbi_encode_paged_amd_kernel[(spec.grid_ctas,)](
             operands.w_pairs_u64,
             operands.q0_h2,
             bp,
