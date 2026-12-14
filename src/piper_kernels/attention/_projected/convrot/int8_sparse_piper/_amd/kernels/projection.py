@@ -6,7 +6,6 @@ masking.
 """
 
 # Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
-# ruff: noqa: PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 

@@ -1,7 +1,6 @@
 """Shared NVIDIA SM80+ Gluon SMEM W8A8 ``mma_v2`` tile matmul engine for Trellis v4."""
 
 # Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false
 # pyright: reportIndexIssue=false, reportOperatorIssue=false

@@ -1,7 +1,6 @@
 """Pure Triton JIT kernels for fused recurrent Gated DeltaNet and softplus decay gates."""
 
 # Triton JIT kernels do not use Python runtime type annotations or narrow signatures.
-# ruff: noqa: PLR0912, PLR0915
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 
 from __future__ import annotations

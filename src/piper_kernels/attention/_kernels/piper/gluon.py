@@ -1,7 +1,6 @@
 """Shared vendor-neutral Gluon primitives for dense and sparse Piper Attention."""
 
 # Gluon device parameters and layouts are not Python runtime values.
-# ruff: noqa: ANN001, ANN202
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportIndexIssue=false
 

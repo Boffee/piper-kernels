@@ -1,7 +1,7 @@
 """NVIDIA SM80+ Gluon fused V=1 L=11 (2-6 bpw) Viterbi + paged traceback KV encoder."""
 
 # Gluon/Triton JIT kernels use uppercase constexpr conventions and wide pointer signatures.
-# ruff: noqa: N803, N806, PLR0912, PLR0915
+# ruff: noqa: N803, N806
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations

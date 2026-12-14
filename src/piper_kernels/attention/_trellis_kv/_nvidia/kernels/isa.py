@@ -1,7 +1,7 @@
 """NVIDIA SM80+ PTX ISA primitives for Trellis V=1 L=11 KV encoding and paged decode."""
 
 # Gluon device helpers use inline PTX signatures and uppercase constexpr conventions.
-# ruff: noqa: N803, PLR0915
+# ruff: noqa: N803
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 
 from __future__ import annotations

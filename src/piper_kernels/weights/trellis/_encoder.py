@@ -22,7 +22,6 @@ against the format's exact fixed-point INT8 decode ``q = (n * m_b + 128) >> 8``
 # Triton's JIT launcher and constexpr arguments are not fully represented by its
 # Python typing surface.
 # pyright: reportCallIssue=false, reportIndexIssue=false, reportArgumentType=false
-# ruff: noqa: ANN001
 
 from __future__ import annotations
 
@@ -182,7 +181,7 @@ def trellis_encode_score_multipliers_kernel(
 
 
 @triton.jit
-def trellis_encode_refit_scale_kernel(  # noqa: PLR0913, PLR0917
+def trellis_encode_refit_scale_kernel(
     w_ptr,
     states_ptr,
     p2_ptr,

@@ -1,7 +1,6 @@
 """AMD RDNA4 inline-GCN Trellis v4 decode, INT8 dot4, and wave32 bpermute primitives."""
 
 # Triton/Gluon inline assembly helpers are typed dynamically by Triton's JIT compiler.
-# ruff: noqa: ANN001, ANN202
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false, reportAttributeAccessIssue=false, reportGeneralTypeIssues=false, reportOperatorIssue=false, reportReturnType=false
 
 from __future__ import annotations

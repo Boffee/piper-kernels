@@ -1,7 +1,6 @@
 """Pure Triton JIT EWMA directory kernels for fetch and rebalance planning."""
 
-# Triton JIT kernels use uppercase constexpr names and untyped pointer parameters.
-# ruff: noqa: N803, PLR0912, PLR0915
+# Triton JIT kernels use untyped pointer and constexpr signatures not modeled by static type stubs.
 # pyright: reportArgumentType=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportOperatorIssue=false
 
 from __future__ import annotations
@@ -25,11 +24,11 @@ def _write_out_slots(
     out_slots_ptr,
     num_ids,
     num_items,
-    BLOCK: tl.constexpr,
-    CM: tl.constexpr = "",
+    block: tl.constexpr,
+    cm: tl.constexpr = "",
 ):
     """Map ``ids_ptr[0..num_ids)`` to ``item_to_slot`` (64-bit bounds check, ``-1`` if invalid)."""
-    offs = tl.arange(0, BLOCK)
+    offs = tl.arange(0, block)
     q_base = 0
     while q_base < num_ids:
         q_idx = q_base + offs
@@ -37,9 +36,9 @@ def _write_out_slots(
         raw_e = tl.load(ids_ptr + q_idx, mask=in_q, other=-1).to(tl.int64)
         valid = in_q & (raw_e >= 0) & (raw_e < num_items)
         e_i32 = tl.where(valid, raw_e, 0).to(tl.int32)
-        slot = tl.load(item_to_slot_ptr + e_i32, mask=valid, other=-1, cache_modifier=CM)
+        slot = tl.load(item_to_slot_ptr + e_i32, mask=valid, other=-1, cache_modifier=cm)
         tl.store(out_slots_ptr + q_idx, tl.where(valid, slot, -1), mask=in_q)
-        q_base += BLOCK
+        q_base += block
 
 
 @triton.jit
@@ -94,26 +93,26 @@ def _find_min_unpinned_linear(
     pin_val,
     lo,
     hi,
-    BLOCK: tl.constexpr,
-    CM: tl.constexpr,
+    block: tl.constexpr,
+    cm: tl.constexpr,
 ):
     """Exact linear min over unpinned slots in ``[lo, hi)`` (``pin[s] != pin_val``)."""
     sentinel = (tl.cast(0x7FFFFFFF, tl.int64) << 32) | tl.cast(0x7FFFFFFF, tl.int64)
-    offs = tl.arange(0, BLOCK)
+    offs = tl.arange(0, block)
     best_k = sentinel
     s_base = lo
     while s_base < hi:
         s_idx = s_base + offs
         in_s = s_idx < hi
-        ps = tl.load(pin_ptr + s_idx, mask=in_s, other=pin_val, cache_modifier=CM)
+        ps = tl.load(pin_ptr + s_idx, mask=in_s, other=pin_val, cache_modifier=cm)
         avail = in_s & (ps != pin_val)
-        occ = tl.load(slot_to_item_ptr + s_idx, mask=avail, other=-1, cache_modifier=CM)
+        occ = tl.load(slot_to_item_ptr + s_idx, mask=avail, other=-1, cache_modifier=cm)
         occ_valid = avail & (occ >= 0)
         ew = tl.load(
-            ewma_ptr + tl.where(occ_valid, occ, 0), mask=occ_valid, other=0.0, cache_modifier=CM
+            ewma_ptr + tl.where(occ_valid, occ, 0), mask=occ_valid, other=0.0, cache_modifier=cm
         )
         best_k = tl.minimum(best_k, tl.min(_pack_min_slot_key(ew, occ, s_idx, avail), axis=0))
-        s_base += BLOCK
+        s_base += block
     if best_k >= sentinel:
         return -1, float("inf")
     return (best_k & 0xFFFFFFFF).to(tl.int32), _unpack_min_key_score(best_k)
@@ -130,8 +129,8 @@ def _find_victim_sampled(
     empty_cursor,
     cand_ord,
     tier_id,
-    BLOCK_SCAN: tl.constexpr,
-    CM: tl.constexpr,
+    block_scan: tl.constexpr,
+    cm: tl.constexpr,
 ):
     """Select an unpinned resident victim in ``[res_lo, res_hi)`` in O(1) steady-state time.
 
@@ -146,12 +145,12 @@ def _find_victim_sampled(
 
     # 1. Warmup empty-slot check (skipped in 1 compare once empty_cursor >= res_hi).
     if empty_cursor < res_hi:
-        scan_offs = tl.arange(0, BLOCK_SCAN)
+        scan_offs = tl.arange(0, block_scan)
         s_base = tl.maximum(res_lo, empty_cursor)
         while (s_base < res_hi) & (best_v < 0):
             s_idx = s_base + scan_offs
             in_s = s_idx < res_hi
-            occ = tl.load(slot_to_item_ptr + s_idx, mask=in_s, other=0, cache_modifier=CM)
+            occ = tl.load(slot_to_item_ptr + s_idx, mask=in_s, other=0, cache_modifier=cm)
             is_empty = in_s & (occ < 0)
             first_e = tl.min(tl.where(is_empty, s_idx, res_hi), axis=0)
             if first_e < res_hi:
@@ -159,7 +158,7 @@ def _find_victim_sampled(
                 best_v_score = float("-inf")
                 if res_lo <= empty_cursor:
                     empty_cursor = first_e + 1
-            s_base += BLOCK_SCAN
+            s_base += block_scan
         if (best_v < 0) & (res_lo <= empty_cursor):
             empty_cursor = res_hi
         if best_v >= 0:
@@ -190,12 +189,12 @@ def _find_victim_sampled(
         s_idx = res_lo + off
         in_s = lanes < _SAMPLE_K
 
-    ps = tl.load(pin_stamp_ptr + s_idx, mask=in_s, other=cur_step, cache_modifier=CM)
+    ps = tl.load(pin_stamp_ptr + s_idx, mask=in_s, other=cur_step, cache_modifier=cm)
     avail = in_s & (ps != cur_step)
-    occ = tl.load(slot_to_item_ptr + s_idx, mask=avail, other=-1, cache_modifier=CM)
+    occ = tl.load(slot_to_item_ptr + s_idx, mask=avail, other=-1, cache_modifier=cm)
     occ_valid = avail & (occ >= 0)
     ew = tl.load(
-        ewma_ptr + tl.where(occ_valid, occ, 0), mask=occ_valid, other=0.0, cache_modifier=CM
+        ewma_ptr + tl.where(occ_valid, occ, 0), mask=occ_valid, other=0.0, cache_modifier=cm
     )
     sentinel = (tl.cast(0x7FFFFFFF, tl.int64) << 32) | tl.cast(0x7FFFFFFF, tl.int64)
     best_k = tl.min(_pack_min_slot_key(ew, occ, s_idx, avail), axis=0)
@@ -205,7 +204,7 @@ def _find_victim_sampled(
     # 3. Rare fallback when all 32 sampled slots were pinned in this step.
     if tier_len > _SAMPLE_K:
         fb_v, fb_sc = _find_min_unpinned_linear(
-            slot_to_item_ptr, ewma_ptr, pin_stamp_ptr, cur_step, res_lo, res_hi, BLOCK_SCAN, CM
+            slot_to_item_ptr, ewma_ptr, pin_stamp_ptr, cur_step, res_lo, res_hi, block_scan, cm
         )
         return fb_v, fb_sc, empty_cursor
     return -1, float("inf"), empty_cursor
@@ -227,26 +226,26 @@ def _commit_promote_slot(
     copy_host_ids_ptr,
     copy_dev_slots_ptr,
     copy_is_swap_ptr,
-    IS_EXCLUSIVE: tl.constexpr,
-    CM: tl.constexpr,
+    is_exclusive: tl.constexpr,
+    cm: tl.constexpr,
 ):
     """Update directory tables for promoting ``best_e`` into ``best_v`` and record copy op."""
-    tl.store(pin_slots_ptr + best_v, pin_val, cache_modifier=CM)
+    tl.store(pin_slots_ptr + best_v, pin_val, cache_modifier=cm)
     is_swap = 0
     if occ_v < 0:
-        if IS_EXCLUSIVE:
+        if is_exclusive:
             tl.store(item_to_host_ptr + best_e, -1)
     else:
-        tl.store(item_to_slot_ptr + occ_v, -1, cache_modifier=CM)
-        if IS_EXCLUSIVE:
+        tl.store(item_to_slot_ptr + occ_v, -1, cache_modifier=cm)
+        if is_exclusive:
             is_swap = 1
             tl.store(item_to_host_ptr + occ_v, h_idx)
             tl.store(item_to_host_ptr + best_e, -1)
-    tl.store(slot_to_item_ptr + best_v, best_e, cache_modifier=CM)
-    tl.store(item_to_slot_ptr + best_e, slot_base + best_v, cache_modifier=CM)
+    tl.store(slot_to_item_ptr + best_v, best_e, cache_modifier=cm)
+    tl.store(item_to_slot_ptr + best_e, slot_base + best_v, cache_modifier=cm)
     tl.store(copy_host_ids_ptr + total_copies, h_idx)
     tl.store(copy_dev_slots_ptr + total_copies, best_v)
-    if IS_EXCLUSIVE:
+    if is_exclusive:
         tl.store(copy_is_swap_ptr + total_copies, is_swap)
 
 
@@ -262,37 +261,37 @@ def _advance_ewma_inv_scale(
     ewma_ptr,
     num_items,
     decay,
-    DO_DECAY: tl.constexpr,
-    BLOCK_SCAN: tl.constexpr,
-    CM: tl.constexpr,
+    do_decay: tl.constexpr,
+    block_scan: tl.constexpr,
+    cm: tl.constexpr,
 ):
     """Advance ``step`` and O(1) inverse-scale in ``ewma_state[0]``; return ``(step, inv_f32)``."""
     cur_step = tl.load(step_ptr) + 1
     tl.store(step_ptr, cur_step)
-    raw_inv = tl.load(ewma_state_ptr, cache_modifier=CM).to(tl.float64, bitcast=True)
+    raw_inv = tl.load(ewma_state_ptr, cache_modifier=cm).to(tl.float64, bitcast=True)
     inv_prev = tl.where(raw_inv == 0.0, tl.cast(1.0, tl.float64), raw_inv)
-    if DO_DECAY:
+    if do_decay:
         if inv_prev > _RENORM_THRESH * decay:
             scale_down = (decay / inv_prev).to(tl.float32)
-            r_offs = tl.arange(0, BLOCK_SCAN)
+            r_offs = tl.arange(0, block_scan)
             base = 0
             while base < num_items:
                 idx = base + r_offs
                 m = idx < num_items
                 tl.store(
                     ewma_ptr + idx,
-                    tl.load(ewma_ptr + idx, mask=m, other=0.0, cache_modifier=CM) * scale_down,
+                    tl.load(ewma_ptr + idx, mask=m, other=0.0, cache_modifier=cm) * scale_down,
                     mask=m,
-                    cache_modifier=CM,
+                    cache_modifier=cm,
                 )
-                base += BLOCK_SCAN
+                base += block_scan
             inv_sc = tl.cast(1.0, tl.float64)
             tl.debug_barrier()
         else:
             inv_sc = inv_prev * (tl.cast(1.0, tl.float64) / decay)
     else:
         inv_sc = inv_prev
-    tl.store(ewma_state_ptr, inv_sc.to(tl.int64, bitcast=True), cache_modifier=CM)
+    tl.store(ewma_state_ptr, inv_sc.to(tl.int64, bitcast=True), cache_modifier=cm)
     return cur_step, inv_sc.to(tl.float32)
 
 
@@ -304,28 +303,28 @@ def _score_owned_tile(
     hit_count_ptr,
     ewma_ptr,
     inv_sc_f32,
-    BLOCK_Q: tl.constexpr,
-    CM: tl.constexpr,
+    block_q: tl.constexpr,
+    cm: tl.constexpr,
 ):
     """Update ``hit_count`` and scaled ``ewma`` for ``owned`` items in registers without races."""
     sent_e = tl.cast(0x7FFFFFFF, tl.int32)
     s_e = tl.sort(tl.where(owned, e, sent_e))
     prev_e = tl.gather(s_e, tl.maximum(q_offs - 1, 0), axis=0)
-    next_e = tl.gather(s_e, tl.minimum(q_offs + 1, BLOCK_Q - 1), axis=0)
+    next_e = tl.gather(s_e, tl.minimum(q_offs + 1, block_q - 1), axis=0)
     valid_s = s_e < sent_e
     is_start = valid_s & ((q_offs == 0) | (s_e != prev_e))
-    is_end = valid_s & ((q_offs == (BLOCK_Q - 1)) | (s_e != next_e))
+    is_end = valid_s & ((q_offs == (block_q - 1)) | (s_e != next_e))
     run_start = tl.associative_scan(tl.where(is_start, q_offs, -1), axis=0, combine_fn=_max_i32)
     run_cnt = q_offs - run_start + 1
     safe_e = tl.where(is_end, s_e, 0)
-    old_hc = tl.load(hit_count_ptr + safe_e, mask=is_end, other=0, cache_modifier=CM)
-    tl.store(hit_count_ptr + safe_e, old_hc + run_cnt.to(tl.int64), mask=is_end, cache_modifier=CM)
-    old_ew = tl.load(ewma_ptr + safe_e, mask=is_end, other=0.0, cache_modifier=CM)
+    old_hc = tl.load(hit_count_ptr + safe_e, mask=is_end, other=0, cache_modifier=cm)
+    tl.store(hit_count_ptr + safe_e, old_hc + run_cnt.to(tl.int64), mask=is_end, cache_modifier=cm)
+    old_ew = tl.load(ewma_ptr + safe_e, mask=is_end, other=0.0, cache_modifier=cm)
     tl.store(
         ewma_ptr + safe_e,
         old_ew + run_cnt.to(tl.float32) * inv_sc_f32,
         mask=is_end,
-        cache_modifier=CM,
+        cache_modifier=cm,
     )
     return s_e, is_end
 
@@ -357,36 +356,36 @@ def slot_cache_ewma_fetch_kernel(  # noqa: C901 - fused EWMA slot-cache Triton k
     hysteresis,
     num_tiers,
     mc_stride,
-    DO_DECAY: tl.constexpr,
-    PROMOTE: tl.constexpr,
-    IS_EXCLUSIVE: tl.constexpr,
-    MULTI_TIER: tl.constexpr,
-    MULTI_TILE: tl.constexpr,
-    USE_PDL: tl.constexpr,
-    BLOCK_Q: tl.constexpr,
-    BLOCK_SCAN: tl.constexpr,
-    CM: tl.constexpr,
+    do_decay: tl.constexpr,
+    promote: tl.constexpr,
+    is_exclusive: tl.constexpr,
+    multi_tier: tl.constexpr,
+    multi_tile: tl.constexpr,
+    use_pdl: tl.constexpr,
+    block_q: tl.constexpr,
+    block_scan: tl.constexpr,
+    cm: tl.constexpr,
 ):
     """Fused O(K) EWMA fetch planner with global inverse-scale decay and power-of-32 sampling."""
     num_copies_ptr = ws_ptr
     copy_host_ids_ptr = ws_ptr + 16
     copy_dev_slots_ptr = copy_host_ids_ptr + mc_stride
     copy_tier_ids_ptr = copy_dev_slots_ptr + mc_stride
-    miss_buf_ptr = copy_tier_ids_ptr + (mc_stride if MULTI_TIER else 0)
+    miss_buf_ptr = copy_tier_ids_ptr + (mc_stride if multi_tier else 0)
     pin_stamp_ptr = ewma_state_ptr + _META_LEN
 
     # 1. Advance step and update O(1) global inverse-scale (rarely renormalizing when > 2^24).
     cur_step, inv_sc_f32 = _advance_ewma_inv_scale(
-        step_ptr, ewma_state_ptr, ewma_ptr, num_items, decay, DO_DECAY, BLOCK_SCAN, CM
+        step_ptr, ewma_state_ptr, ewma_ptr, num_items, decay, do_decay, block_scan, cm
     )
 
-    can_promote = 1 if (PROMOTE and (num_resident > 0) and (max_promote > 0)) else 0
+    can_promote = 1 if (promote and (num_resident > 0) and (max_promote > 0)) else 0
     can_scratch = 1 if num_scratch > 0 else 0
     slot_base_i64 = tl.cast(slot_base, tl.int64)
     res_end_i64 = slot_base_i64 + num_resident
     scr_end_i64 = res_end_i64 + num_scratch
     sentinel_k = (tl.cast(0x7FFFFFFF, tl.int64) << 32) | tl.cast(0x7FFFFFFF, tl.int64)
-    q_offs = tl.arange(0, BLOCK_Q)
+    q_offs = tl.arange(0, block_q)
 
     # 2. Vectorized scoring, speculative out_slots, active pinning, and unique candidate compaction.
     num_misses = 0
@@ -397,43 +396,43 @@ def slot_cache_ewma_fetch_kernel(  # noqa: C901 - fused EWMA slot-cache Triton k
         raw_e = tl.load(requested_ids_ptr + q_idx, mask=in_q, other=-1).to(tl.int64)
         valid = in_q & (raw_e >= 0) & (raw_e < num_items)
         e = tl.where(valid, raw_e, 0).to(tl.int32)
-        cur_s = tl.load(item_to_slot_ptr + e, mask=valid, other=-1, cache_modifier=CM).to(tl.int64)
+        cur_s = tl.load(item_to_slot_ptr + e, mask=valid, other=-1, cache_modifier=cm).to(tl.int64)
         tl.store(out_slots_ptr + q_idx, tl.where(valid, cur_s.to(tl.int32), -1), mask=in_q)
 
         is_res = valid & (cur_s >= slot_base_i64) & (cur_s < res_end_i64)
         is_scr = valid & (cur_s >= res_end_i64) & (cur_s < scr_end_i64)
         is_dev = is_res | is_scr
 
-        need_h = valid & ((~is_dev) | (is_scr & PROMOTE))
-        h_idx = tl.full((BLOCK_Q,), -1, dtype=tl.int32)
+        need_h = valid & ((~is_dev) | (is_scr & promote))
+        h_idx = tl.full((block_q,), -1, dtype=tl.int32)
         if tl.max(need_h.to(tl.int32), axis=0) != 0:
             h_idx = tl.load(item_to_host_ptr + e, mask=need_h, other=-1)
         h_valid = need_h & (h_idx >= 0) & (h_idx < num_host_slots)
         owned = is_dev | h_valid
 
-        _score_owned_tile(e, owned, q_offs, hit_count_ptr, ewma_ptr, inv_sc_f32, BLOCK_Q, CM)
+        _score_owned_tile(e, owned, q_offs, hit_count_ptr, ewma_ptr, inv_sc_f32, block_q, cm)
 
         need_cand = h_valid & (
             ((~is_dev) & ((can_promote != 0) | (can_scratch != 0))) | (is_scr & (can_promote != 0))
         )
         local_dev = tl.where(is_dev, (cur_s - slot_base_i64).to(tl.int32), 0)
 
-        if not MULTI_TILE:
+        if not multi_tile:
             if tl.max(need_cand.to(tl.int32), axis=0) != 0:
                 tl.debug_barrier()
-                tl.store(pin_stamp_ptr + local_dev, cur_step, mask=is_dev, cache_modifier=CM)
-                ew_c = tl.load(ewma_ptr + e, mask=need_cand, other=0.0, cache_modifier=CM)
+                tl.store(pin_stamp_ptr + local_dev, cur_step, mask=is_dev, cache_modifier=cm)
+                ew_c = tl.load(ewma_ptr + e, mask=need_cand, other=0.0, cache_modifier=cm)
                 s_ck = tl.sort(_pack_max_item_key(ew_c, e, need_cand))
                 sc_e = (s_ck & 0xFFFFFFFF).to(tl.int32)
                 prev_ce = tl.gather(sc_e, tl.maximum(q_offs - 1, 0), axis=0)
                 uniq_c = (s_ck < sentinel_k) & ((q_offs == 0) | (sc_e != prev_ce))
                 u_rk = tl.cumsum(uniq_c.to(tl.int32), axis=0) - 1
                 num_misses = tl.sum(uniq_c.to(tl.int32), axis=0)
-                tl.store(miss_buf_ptr + u_rk, sc_e, mask=uniq_c, cache_modifier=CM)
+                tl.store(miss_buf_ptr + u_rk, sc_e, mask=uniq_c, cache_modifier=cm)
                 tl.debug_barrier()
             q_base = num_requested
         else:
-            tl.store(pin_stamp_ptr + local_dev, cur_step, mask=is_dev, cache_modifier=CM)
+            tl.store(pin_stamp_ptr + local_dev, cur_step, mask=is_dev, cache_modifier=cm)
             if tl.max(need_cand.to(tl.int32), axis=0) != 0:
                 sent_e = tl.cast(0x7FFFFFFF, tl.int32)
                 s_ce = tl.sort(tl.where(need_cand, e, sent_e))
@@ -441,45 +440,45 @@ def slot_cache_ewma_fetch_kernel(  # noqa: C901 - fused EWMA slot-cache Triton k
                 uniq_c = (s_ce < sent_e) & ((q_offs == 0) | (s_ce != prev_ce))
                 if q_base > 0:
                     uniq_c = uniq_c & (
-                        tl.load(seen_miss_ptr + s_ce, mask=uniq_c, other=1, cache_modifier=CM) == 0
+                        tl.load(seen_miss_ptr + s_ce, mask=uniq_c, other=1, cache_modifier=cm) == 0
                     )
                 n_tc = tl.sum(uniq_c.to(tl.int32), axis=0)
                 if n_tc > 0:
                     tl.store(
-                        seen_miss_ptr + s_ce, tl.cast(1, tl.uint8), mask=uniq_c, cache_modifier=CM
+                        seen_miss_ptr + s_ce, tl.cast(1, tl.uint8), mask=uniq_c, cache_modifier=cm
                     )
                     u_rk = tl.cumsum(uniq_c.to(tl.int32), axis=0) - 1
-                    tl.store(miss_buf_ptr + num_misses + u_rk, s_ce, mask=uniq_c, cache_modifier=CM)
+                    tl.store(miss_buf_ptr + num_misses + u_rk, s_ce, mask=uniq_c, cache_modifier=cm)
                     num_misses += n_tc
             tl.debug_barrier()
-            q_base += BLOCK_Q
+            q_base += block_q
 
     # Fast zero-miss exit: speculative out_slots is already final!
     if num_misses == 0:
         tl.store(num_copies_ptr, 0)
-        gdc_launch_dependents(USE_PDL)
+        gdc_launch_dependents(use_pdl)
         return
 
-    if MULTI_TILE and (num_misses <= BLOCK_Q):
+    if multi_tile and (num_misses <= block_q):
         in_m = q_offs < num_misses
-        m_e = tl.load(miss_buf_ptr + q_offs, mask=in_m, other=0, cache_modifier=CM)
-        ew_m = tl.load(ewma_ptr + m_e, mask=in_m, other=0.0, cache_modifier=CM)
+        m_e = tl.load(miss_buf_ptr + q_offs, mask=in_m, other=0, cache_modifier=cm)
+        ew_m = tl.load(ewma_ptr + m_e, mask=in_m, other=0.0, cache_modifier=cm)
         s_mk = tl.sort(_pack_max_item_key(ew_m, m_e, in_m))
         tl.store(
-            miss_buf_ptr + q_offs, (s_mk & 0xFFFFFFFF).to(tl.int32), mask=in_m, cache_modifier=CM
+            miss_buf_ptr + q_offs, (s_mk & 0xFFFFFFFF).to(tl.int32), mask=in_m, cache_modifier=cm
         )
         tl.debug_barrier()
 
     # 3. Promote highest-EWMA candidates via O(1) sampled victims or spill into persistent scratch.
-    pre_sorted = (not MULTI_TILE) or (num_misses <= BLOCK_Q)
-    empty_cursor_init = tl.load(ewma_state_ptr + 1, cache_modifier=CM).to(tl.int32)
+    pre_sorted = (not multi_tile) or (num_misses <= block_q)
+    empty_cursor_init = tl.load(ewma_state_ptr + 1, cache_modifier=cm).to(tl.int32)
     empty_cursor = empty_cursor_init
     total_copies = 0
     promotes_done = 0
     m_i = 0
     while (m_i < num_misses) & ((can_promote != 0) | (can_scratch != 0)):
         if pre_sorted:
-            best_e = tl.load(miss_buf_ptr + m_i, cache_modifier=CM)
+            best_e = tl.load(miss_buf_ptr + m_i, cache_modifier=cm)
         else:
             # Rare huge batch with >512 unique misses: chunked vectorized argmax over miss_buf.
             best_ck = sentinel_k
@@ -488,31 +487,31 @@ def slot_cache_ewma_fetch_kernel(  # noqa: C901 - fused EWMA slot-cache Triton k
             while m_base < num_misses:
                 m_idx = m_base + q_offs
                 in_m = m_idx < num_misses
-                ce = tl.load(miss_buf_ptr + m_idx, mask=in_m, other=-1, cache_modifier=CM)
+                ce = tl.load(miss_buf_ptr + m_idx, mask=in_m, other=-1, cache_modifier=cm)
                 ce_ok = in_m & (ce >= 0)
                 ew_ce = tl.load(
-                    ewma_ptr + tl.where(ce_ok, ce, 0), mask=ce_ok, other=0.0, cache_modifier=CM
+                    ewma_ptr + tl.where(ce_ok, ce, 0), mask=ce_ok, other=0.0, cache_modifier=cm
                 )
                 ck = _pack_max_item_key(ew_ce, ce, ce_ok)
                 c_min = tl.min(ck, axis=0)
                 if c_min < best_ck:
                     best_ck = c_min
-                    best_pos = m_base + tl.min(tl.where(ck == c_min, q_offs, BLOCK_Q), axis=0)
-                m_base += BLOCK_Q
+                    best_pos = m_base + tl.min(tl.where(ck == c_min, q_offs, block_q), axis=0)
+                m_base += block_q
             if best_pos >= 0:
                 best_e = (best_ck & 0xFFFFFFFF).to(tl.int32)
-                tl.store(miss_buf_ptr + best_pos, -1, cache_modifier=CM)
+                tl.store(miss_buf_ptr + best_pos, -1, cache_modifier=cm)
             else:
                 best_e = -1
 
         if best_e < 0:
             m_i = num_misses
         else:
-            best_e_score = tl.load(ewma_ptr + best_e, cache_modifier=CM)
+            best_e_score = tl.load(ewma_ptr + best_e, cache_modifier=cm)
             best_h = tl.load(item_to_host_ptr + best_e)
-            cur_e_slot_i64 = tl.load(item_to_slot_ptr + best_e, cache_modifier=CM).to(tl.int64)
+            cur_e_slot_i64 = tl.load(item_to_slot_ptr + best_e, cache_modifier=cm).to(tl.int64)
             in_scratch = (cur_e_slot_i64 >= res_end_i64) & (cur_e_slot_i64 < scr_end_i64)
-            if MULTI_TIER:
+            if multi_tier:
                 t_id, res_lo, res_hi = _lookup_tier_for_host(best_h, tier_table_ptr, num_tiers)
             else:
                 t_id = 0
@@ -531,16 +530,16 @@ def slot_cache_ewma_fetch_kernel(  # noqa: C901 - fused EWMA slot-cache Triton k
                     empty_cursor,
                     m_i,
                     t_id,
-                    BLOCK_SCAN,
-                    CM,
+                    block_scan,
+                    cm,
                 )
                 if best_v >= 0:
-                    occ_v = tl.load(slot_to_item_ptr + best_v, cache_modifier=CM)
+                    occ_v = tl.load(slot_to_item_ptr + best_v, cache_modifier=cm)
                     if (occ_v < 0) | (best_e_score > (best_v_score * hysteresis)):
                         if in_scratch:
                             old_scr_j = (cur_e_slot_i64 - res_end_i64).to(tl.int32)
-                            tl.store(scratch_items_ptr + old_scr_j, -1, cache_modifier=CM)
-                            tl.store(pin_stamp_ptr + num_resident + old_scr_j, 0, cache_modifier=CM)
+                            tl.store(scratch_items_ptr + old_scr_j, -1, cache_modifier=cm)
+                            tl.store(pin_stamp_ptr + num_resident + old_scr_j, 0, cache_modifier=cm)
                         _commit_promote_slot(
                             best_e,
                             best_h,
@@ -556,19 +555,19 @@ def slot_cache_ewma_fetch_kernel(  # noqa: C901 - fused EWMA slot-cache Triton k
                             copy_host_ids_ptr,
                             copy_dev_slots_ptr,
                             copy_is_swap_ptr,
-                            IS_EXCLUSIVE,
-                            CM,
+                            is_exclusive,
+                            cm,
                         )
-                        if MULTI_TIER:
+                        if multi_tier:
                             tl.store(copy_tier_ids_ptr + total_copies, t_id)
                         total_copies += 1
                         promotes_done += 1
                         if promotes_done >= max_promote:
                             can_promote = 0
                         promoted = 1
-                    elif not MULTI_TIER:
+                    elif not multi_tier:
                         can_promote = 0
-                elif not MULTI_TIER:
+                elif not multi_tier:
                     can_promote = 0
 
             if (promoted == 0) & (~in_scratch) & (can_scratch != 0):
@@ -579,29 +578,29 @@ def slot_cache_ewma_fetch_kernel(  # noqa: C901 - fused EWMA slot-cache Triton k
                     cur_step,
                     0,
                     num_scratch,
-                    BLOCK_SCAN,
-                    CM,
+                    block_scan,
+                    cm,
                 )
                 if best_scr >= 0:
-                    occ_scr = tl.load(scratch_items_ptr + best_scr, cache_modifier=CM)
+                    occ_scr = tl.load(scratch_items_ptr + best_scr, cache_modifier=cm)
                     occ_valid = (occ_scr >= 0) & (occ_scr < num_items)
                     occ_cur = tl.load(
                         item_to_slot_ptr + tl.where(occ_valid, occ_scr, 0),
                         mask=occ_valid,
                         other=-1,
-                        cache_modifier=CM,
+                        cache_modifier=cm,
                     )
                     if occ_valid & (occ_cur.to(tl.int64) == (res_end_i64 + best_scr)):
-                        tl.store(item_to_slot_ptr + occ_scr, -1, cache_modifier=CM)
+                        tl.store(item_to_slot_ptr + occ_scr, -1, cache_modifier=cm)
                     local_s = num_resident + best_scr
-                    tl.store(pin_stamp_ptr + local_s, cur_step, cache_modifier=CM)
-                    tl.store(scratch_items_ptr + best_scr, best_e, cache_modifier=CM)
-                    tl.store(item_to_slot_ptr + best_e, slot_base + local_s, cache_modifier=CM)
+                    tl.store(pin_stamp_ptr + local_s, cur_step, cache_modifier=cm)
+                    tl.store(scratch_items_ptr + best_scr, best_e, cache_modifier=cm)
+                    tl.store(item_to_slot_ptr + best_e, slot_base + local_s, cache_modifier=cm)
                     tl.store(copy_host_ids_ptr + total_copies, best_h)
                     tl.store(copy_dev_slots_ptr + total_copies, local_s)
-                    if IS_EXCLUSIVE:
+                    if is_exclusive:
                         tl.store(copy_is_swap_ptr + total_copies, tl.cast(0, tl.uint8))
-                    if MULTI_TIER:
+                    if multi_tier:
                         tl.store(copy_tier_ids_ptr + total_copies, t_id)
                     total_copies += 1
                 else:
@@ -611,14 +610,14 @@ def slot_cache_ewma_fetch_kernel(  # noqa: C901 - fused EWMA slot-cache Triton k
         tl.debug_barrier()
 
     if empty_cursor != empty_cursor_init:
-        tl.store(ewma_state_ptr + 1, empty_cursor.to(tl.int64), cache_modifier=CM)
+        tl.store(ewma_state_ptr + 1, empty_cursor.to(tl.int64), cache_modifier=cm)
     tl.store(num_copies_ptr, total_copies)
-    gdc_launch_dependents(USE_PDL)
+    gdc_launch_dependents(use_pdl)
     tl.debug_barrier()
 
     # 4. Write final resolved output slots.
     _write_out_slots(
-        requested_ids_ptr, item_to_slot_ptr, out_slots_ptr, num_requested, num_items, BLOCK_Q, CM
+        requested_ids_ptr, item_to_slot_ptr, out_slots_ptr, num_requested, num_items, block_q, cm
     )
 
 
@@ -633,33 +632,33 @@ def _find_max_offloaded_in_range(
     res_end_i64,
     h_lo,
     h_hi,
-    BLOCK: tl.constexpr,
-    CM: tl.constexpr,
+    block: tl.constexpr,
+    cm: tl.constexpr,
 ):
     """Return ``(best_item, best_score)`` across untouched offloaded items in ``[h_lo, h_hi)``."""
     neg_inf = float("-inf")
-    offs = tl.arange(0, BLOCK)
+    offs = tl.arange(0, block)
     best_e = -1
     best_e_score = neg_inf
     n_base = 0
     while n_base < num_items:
         n_idx = n_base + offs
         in_n = n_idx < num_items
-        touched = tl.load(touched_items_ptr + n_idx, mask=in_n, other=1, cache_modifier=CM)
-        cur_s_i64 = tl.load(item_to_slot_ptr + n_idx, mask=in_n, other=-1, cache_modifier=CM).to(
+        touched = tl.load(touched_items_ptr + n_idx, mask=in_n, other=1, cache_modifier=cm)
+        cur_s_i64 = tl.load(item_to_slot_ptr + n_idx, mask=in_n, other=-1, cache_modifier=cm).to(
             tl.int64
         )
         is_res = (cur_s_i64 >= slot_base_i64) & (cur_s_i64 < res_end_i64)
         h_idx = tl.load(item_to_host_ptr + n_idx, mask=in_n, other=-1)
         elig = in_n & (touched == 0) & (~is_res) & (h_idx >= h_lo) & (h_idx < h_hi)
-        ew = tl.load(ewma_ptr + n_idx, mask=elig, other=neg_inf, cache_modifier=CM)
+        ew = tl.load(ewma_ptr + n_idx, mask=elig, other=neg_inf, cache_modifier=cm)
         cand_sc = tl.where(elig, ew, neg_inf)
         chunk_max = tl.max(cand_sc, axis=0)
         chunk_arg = tl.argmax(cand_sc, axis=0, tie_break_left=True)
         if chunk_max > best_e_score:
             best_e_score = chunk_max
             best_e = n_base + chunk_arg
-        n_base += BLOCK
+        n_base += block
     return best_e, best_e_score
 
 
@@ -683,11 +682,11 @@ def slot_cache_ewma_rebalance_kernel(
     hysteresis,
     num_tiers,
     mc_stride,
-    IS_EXCLUSIVE: tl.constexpr,
-    MULTI_TIER: tl.constexpr,
-    USE_PDL: tl.constexpr,
-    BLOCK: tl.constexpr,
-    CM: tl.constexpr,
+    is_exclusive: tl.constexpr,
+    multi_tier: tl.constexpr,
+    use_pdl: tl.constexpr,
+    block: tl.constexpr,
+    cm: tl.constexpr,
 ):
     """Fused multi-warp EWMA rebalance: pair top offloaded vs. coldest victims per tier."""
     num_copies_ptr = ws_ptr
@@ -697,14 +696,14 @@ def slot_cache_ewma_rebalance_kernel(
     touched_items_ptr = touched_u8_ptr
     touched_slots_ptr = touched_u8_ptr + num_items
 
-    offs = tl.arange(0, BLOCK)
-    zeros_u8 = tl.zeros((BLOCK,), dtype=tl.uint8)
+    offs = tl.arange(0, block)
+    zeros_u8 = tl.zeros((block,), dtype=tl.uint8)
     total_touched = num_items + num_resident
     base = 0
     while base < total_touched:
         idx = base + offs
-        tl.store(touched_u8_ptr + idx, zeros_u8, mask=idx < total_touched, cache_modifier=CM)
-        base += BLOCK
+        tl.store(touched_u8_ptr + idx, zeros_u8, mask=idx < total_touched, cache_modifier=cm)
+        base += block
     tl.debug_barrier()
 
     slot_base_i64 = tl.cast(slot_base, tl.int64)
@@ -722,12 +721,12 @@ def slot_cache_ewma_rebalance_kernel(
         best_t = 0
 
         t = 0
-        t_limit = num_tiers if MULTI_TIER else 1
+        t_limit = num_tiers if multi_tier else 1
         while t < t_limit:
-            h_lo = tl.load(tier_table_ptr + t) if MULTI_TIER else 0
-            h_hi = tl.load(tier_table_ptr + num_tiers + t) if MULTI_TIER else num_host_slots
-            r_lo = tl.load(tier_table_ptr + 2 * num_tiers + t) if MULTI_TIER else 0
-            r_hi = tl.load(tier_table_ptr + 3 * num_tiers + t) if MULTI_TIER else num_resident
+            h_lo = tl.load(tier_table_ptr + t) if multi_tier else 0
+            h_hi = tl.load(tier_table_ptr + num_tiers + t) if multi_tier else num_host_slots
+            r_lo = tl.load(tier_table_ptr + 2 * num_tiers + t) if multi_tier else 0
+            r_hi = tl.load(tier_table_ptr + 3 * num_tiers + t) if multi_tier else num_resident
             if (h_lo < h_hi) & (r_lo < r_hi):
                 t_v, t_v_score = _find_min_unpinned_linear(
                     slot_to_item_ptr,
@@ -736,8 +735,8 @@ def slot_cache_ewma_rebalance_kernel(
                     tl.cast(1, tl.uint8),
                     r_lo,
                     r_hi,
-                    BLOCK,
-                    CM,
+                    block,
+                    cm,
                 )
                 if t_v >= 0:
                     t_e, t_e_score = _find_max_offloaded_in_range(
@@ -750,11 +749,11 @@ def slot_cache_ewma_rebalance_kernel(
                         res_end_i64,
                         h_lo,
                         h_hi,
-                        BLOCK,
-                        CM,
+                        block,
+                        cm,
                     )
                     if t_e >= 0:
-                        occ_tv = tl.load(slot_to_item_ptr + t_v, cache_modifier=CM)
+                        occ_tv = tl.load(slot_to_item_ptr + t_v, cache_modifier=cm)
                         passes = (occ_tv < 0) | (t_e_score > (t_v_score * hysteresis))
                         better = (t_e_score > best_e_score) | (
                             (t_e_score == best_e_score) & ((best_e < 0) | (t_e < best_e))
@@ -769,18 +768,18 @@ def slot_cache_ewma_rebalance_kernel(
         if best_e < 0:
             done = 1
         else:
-            occ_v = tl.load(slot_to_item_ptr + best_v, cache_modifier=CM)
+            occ_v = tl.load(slot_to_item_ptr + best_v, cache_modifier=cm)
             h_idx = tl.load(item_to_host_ptr + best_e)
-            cur_e_slot_i64 = tl.load(item_to_slot_ptr + best_e, cache_modifier=CM).to(tl.int64)
+            cur_e_slot_i64 = tl.load(item_to_slot_ptr + best_e, cache_modifier=cm).to(tl.int64)
             if (cur_e_slot_i64 >= res_end_i64) & (cur_e_slot_i64 < scr_end_i64):
                 tl.store(
                     scratch_items_ptr + (cur_e_slot_i64 - res_end_i64).to(tl.int32),
                     -1,
-                    cache_modifier=CM,
+                    cache_modifier=cm,
                 )
-            tl.store(touched_items_ptr + best_e, tl.cast(1, tl.uint8), cache_modifier=CM)
+            tl.store(touched_items_ptr + best_e, tl.cast(1, tl.uint8), cache_modifier=cm)
             if occ_v >= 0:
-                tl.store(touched_items_ptr + occ_v, tl.cast(1, tl.uint8), cache_modifier=CM)
+                tl.store(touched_items_ptr + occ_v, tl.cast(1, tl.uint8), cache_modifier=cm)
             _commit_promote_slot(
                 best_e,
                 h_idx,
@@ -796,14 +795,14 @@ def slot_cache_ewma_rebalance_kernel(
                 copy_host_ids_ptr,
                 copy_dev_slots_ptr,
                 copy_is_swap_ptr,
-                IS_EXCLUSIVE,
-                CM,
+                is_exclusive,
+                cm,
             )
-            if MULTI_TIER:
+            if multi_tier:
                 tl.store(copy_tier_ids_ptr + total_copies, best_t)
             total_copies += 1
             k += 1
         tl.debug_barrier()
 
     tl.store(num_copies_ptr, total_copies)
-    gdc_launch_dependents(USE_PDL)
+    gdc_launch_dependents(use_pdl)

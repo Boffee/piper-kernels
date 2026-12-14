@@ -324,7 +324,7 @@ def _finalize_safe_output(numerator, denominator, running_max, running_bias):
         "window_right",
     ]
 )
-def piper_attention_amd_kernel(  # noqa: PLR0912, PLR0915
+def piper_attention_amd_kernel(
     query_ptr,
     key_ptr,
     value_ptr,

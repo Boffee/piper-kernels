@@ -1,7 +1,6 @@
 """Reusable Gluon primitives for fused SwiGLU epilogues and logical-dtype rounding."""
 
 # Gluon JIT helpers use layout/constexpr patterns not modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 # pyright: reportReturnType=false

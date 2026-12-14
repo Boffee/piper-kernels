@@ -1,7 +1,6 @@
 """Pure AMD RDNA4 wave32 Gluon ``v_dot4_i32_i8`` Trellis MoE GEMV kernels."""
 
 # Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
-# ruff: noqa: PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false
 # pyright: reportIndexIssue=false, reportOperatorIssue=false

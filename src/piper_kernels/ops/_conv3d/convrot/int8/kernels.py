@@ -252,7 +252,7 @@ def _store_conv3d_epilogue(
 
 
 @triton.jit
-def conv3d_int8_kernel(  # noqa: PLR0915
+def conv3d_int8_kernel(
     input_ptr,
     weight_ptr,
     weight_scale_ptr,
