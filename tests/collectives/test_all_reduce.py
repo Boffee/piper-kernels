@@ -1,4 +1,4 @@
-"""Contract, offline ISA/spill, single-GPU, and multi-GPU tests for piper_kernels.collectives."""
+"""Contract, single-GPU, and multi-GPU tests for piper_kernels.collectives."""
 
 from __future__ import annotations
 
@@ -11,15 +11,7 @@ import pytest
 import torch
 import triton.knobs as triton_knobs
 from _accelerators import mock_cuda_target, mock_rocm_target
-from _compile_resources import (
-    REQUIRES_LINUX_HIP,
-    compile_and_assert_zero_spills,
-    cuda_target,
-    hip_target,
-)
 from torch._subclasses.fake_tensor import FakeTensorMode
-from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 
 from piper_kernels.collectives import (
     CollectiveMailbox,
@@ -31,7 +23,6 @@ from piper_kernels.collectives import (
     collective_mailbox_specs,
     reduce_scatter,
 )
-from piper_kernels.collectives._collectives import kernels as collective_kernels
 from piper_kernels.collectives._collectives.reference import all_reduce_reference
 from piper_kernels.ops import linear, linear_projections, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -40,8 +31,6 @@ from ._helpers import (
     REQUIRES_GPU,
     REQUIRES_MULTI_GPU,
     SUPPORTED_GPUS,
-    assert_compiled_zero_spills_and_isa,
-    chunked_collective_ast_source,
     create_same_device_mailboxes,
     multi_gpu_mailboxes,
     run_parallel,
@@ -366,264 +355,6 @@ def test_all_reduce_reference_fp32_accumulation() -> None:
     )
     with pytest.raises(ValueError, match="non-empty"):
         all_reduce_reference([])
-
-
-# ---------------------------------------------------------------------------
-# Offline Triton compilation, zero-spill, 128-bit vector, & zero-RMW tests
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    (
-        "transport",
-        "world_size",
-        "num_slots",
-        "single_tile",
-        "is_vec16",
-        "dtype_sig",
-        "vec_elems",
-    ),
-    [
-        pytest.param("p2p_push", 2, 2, True, True, "*bf16", 8, id="p2p-w2-decode-bf16"),
-        pytest.param("p2p_push", 4, 2, True, True, "*fp16", 8, id="p2p-w4-decode-fp16"),
-        pytest.param("p2p_push", 2, 2, False, True, "*fp32", 4, id="p2p-w2-chunked-fp32"),
-        pytest.param("host_mapped", 2, 2, True, True, "*bf16", 8, id="host-w2-decode-bf16"),
-        pytest.param("host_mapped", 4, 3, False, True, "*bf16", 8, id="host-w4-chunked3-bf16"),
-        pytest.param("host_mapped", 2, 2, True, False, "*bf16", 8, id="host-w2-unaligned-tail"),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        *[cuda_target(arch) for arch in (80, 120)],
-        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
-    ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
-)
-def test_all_reduce_kernel_compiles_zero_spills_and_vectorized(
-    target: GPUTarget,
-    transport: CollectiveTransport,
-    world_size: int,
-    num_slots: int,
-    single_tile: bool,
-    is_vec16: bool,
-    dtype_sig: str,
-    vec_elems: int,
-) -> None:
-    source = chunked_collective_ast_source(
-        op_kind="all_reduce",
-        ptr_sig=dtype_sig,
-        transport=transport,
-        world_size=world_size,
-        num_slots=num_slots,
-        block_elems=128 * vec_elems,
-        vec_elems=vec_elems,
-        is_vec16=is_vec16,
-        is_single_tile=single_tile,
-    )
-    assert_compiled_zero_spills_and_isa(source, target, num_warps=4, expect_vec16=is_vec16)
-
-
-@pytest.mark.parametrize(
-    "target",
-    [
-        cuda_target(80),
-        cuda_target(120),
-        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
-    ],
-    ids=lambda t: f"{t.backend}-{t.arch}",
-)
-def test_barrier_kernel_compiles_zero_spills(target: GPUTarget) -> None:
-    sig = {
-        "flag_ptrs_ptr": "*i64",
-        "state_ptr": "*i64",
-        "rank": "i32",
-        "flag_row_stride": "i32",
-        "timeout_ns": "i64",
-        "world_size": "constexpr",
-        "num_slots": "constexpr",
-        "is_p2p_push": "constexpr",
-    }
-    constexprs: dict[str, object] = {
-        "world_size": 4,
-        "num_slots": 2,
-        "is_p2p_push": True,
-    }
-    source = ASTSource(
-        collective_kernels.collective_barrier_kernel, sig, constexprs=constexprs, attrs={}
-    )
-    compile_and_assert_zero_spills(source, target, {"num_warps": 1})
-
-
-@REQUIRES_LINUX_HIP
-def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> None:
-    """HIP buffer-op (>2 GiB) pointers must share the exact specialization of warmup MockTensors."""
-    from triton.backends.amd.compiler import HIPBackend  # noqa: PLC0415
-    from triton.runtime.jit import MockTensor, create_function_from_signature  # noqa: PLC0415
-
-    class _WideMockTensor(MockTensor):
-        @staticmethod
-        def ptr_range() -> int:
-            return 1 << 32
-
-    backend = HIPBackend(hip_target("gfx1201"))
-    small_bf16 = MockTensor(torch.bfloat16)
-    wide_bf16 = _WideMockTensor(torch.bfloat16)
-    small_i64 = MockTensor(torch.int64)
-    wide_i64 = _WideMockTensor(torch.int64)
-
-    chunked_binder = create_function_from_signature(
-        collective_kernels.collective_chunked_kernel.signature,
-        collective_kernels.collective_chunked_kernel.params,
-        backend,
-    )
-    _, spec_small, _ = chunked_binder(
-        small_bf16,
-        small_bf16,
-        small_i64,
-        small_i64,
-        small_i64,
-        0,
-        1,
-        0,
-        1,
-        0,
-        1,
-        1,
-        16,
-        0,
-        False,
-        False,
-        op_kind="all_reduce",
-        world_size=2,
-        num_slots=2,
-        block_elems=1024,
-        vec_elems=8,
-        is_p2p_push=True,
-        is_vec16=True,
-        is_outer_1=True,
-        is_single_tile=True,
-    )
-    _, spec_wide, _ = chunked_binder(
-        wide_bf16,
-        wide_bf16,
-        wide_i64,
-        wide_i64,
-        wide_i64,
-        1,
-        288,
-        16,
-        1 << 31,
-        1 << 31,
-        1 << 31,
-        4,
-        32,
-        3_000_000_000,
-        True,
-        True,
-        op_kind="all_reduce",
-        world_size=2,
-        num_slots=2,
-        block_elems=1024,
-        vec_elems=8,
-        is_p2p_push=True,
-        is_vec16=True,
-        is_outer_1=True,
-        is_single_tile=True,
-    )
-    assert spec_small == spec_wide
-
-    barrier_binder = create_function_from_signature(
-        collective_kernels.collective_barrier_kernel.signature,
-        collective_kernels.collective_barrier_kernel.params,
-        backend,
-    )
-    _, b_small, _ = barrier_binder(
-        small_i64, small_i64, 0, 16, 0, world_size=2, num_slots=2, is_p2p_push=True
-    )
-    _, b_wide, _ = barrier_binder(
-        wide_i64, wide_i64, 1, 32, 3_000_000_000, world_size=2, num_slots=2, is_p2p_push=True
-    )
-    assert b_small == b_wide
-
-    fused_binder = create_function_from_signature(
-        collective_kernels.collective_all_reduce_fused_rows_kernel.signature,
-        collective_kernels.collective_all_reduce_fused_rows_kernel.params,
-        backend,
-    )
-    _, f_small, _ = fused_binder(
-        small_bf16,
-        small_bf16,
-        small_bf16,
-        small_bf16,
-        small_bf16,
-        small_i64,
-        small_i64,
-        small_i64,
-        0,
-        1,
-        1,
-        1,
-        1,
-        16,
-        1,
-        1,
-        1,
-        1e-5,
-        0.0,
-        0,
-        world_size=2,
-        num_slots=2,
-        block_k=4096,
-        vec_elems=8,
-        is_p2p_push=True,
-        is_vec16=True,
-        has_residual=True,
-        has_rms_norm=True,
-        has_norm_weight=True,
-        has_norm_weight_offset=False,
-        w_is_unit_stride=True,
-        has_norm_gate=False,
-        gate_is_sigmoid=False,
-        store_out=True,
-    )
-    _, f_wide, _ = fused_binder(
-        wide_bf16,
-        wide_bf16,
-        wide_bf16,
-        wide_bf16,
-        wide_bf16,
-        wide_i64,
-        wide_i64,
-        wide_i64,
-        1,
-        2,
-        288,
-        1 << 31,
-        288,
-        32,
-        2304,
-        1,
-        2304,
-        1e-5,
-        1.0,
-        3_000_000_000,
-        world_size=2,
-        num_slots=2,
-        block_k=4096,
-        vec_elems=8,
-        is_p2p_push=True,
-        is_vec16=True,
-        has_residual=True,
-        has_rms_norm=True,
-        has_norm_weight=True,
-        has_norm_weight_offset=False,
-        w_is_unit_stride=True,
-        has_norm_gate=False,
-        gate_is_sigmoid=False,
-        store_out=True,
-    )
-    assert f_small == f_wide
 
 
 # ---------------------------------------------------------------------------

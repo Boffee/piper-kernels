@@ -1,0 +1,455 @@
+"""Offline compilation checks for sparse ConvRot INT8 Piper projection kernels."""
+
+import sys
+
+import pytest
+import torch
+import triton
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    assert_amdgcn_clean,
+    assert_lds_only_fences,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
+from _nvidia_resources import PROJECTION_SPILL_STORE_BUDGET_BYTES
+from triton.compiler import ASTSource
+from triton.experimental.gluon import language as gl
+from triton.experimental.gluon._runtime import GluonASTSource
+
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import contracts
+from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+    backend as amd_backend,
+)
+from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+    kernels as amd_kernels,
+)
+from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+    launch as amd_launch,
+)
+from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
+    tuning as amd_tuning,
+)
+from piper_kernels.attention._projected.convrot.int8_sparse_piper._nvidia import (
+    kernels as nv_kernels,
+)
+
+from .test_backend import _capture_projection
+
+# Register allocation depends on the specialized input width, and small widths can
+# hide spills that production widths show, so kernels compile at H3's 5376 features.
+_INPUT_FEATURES = 5376
+
+_GLUON_POINTER_TYPES = {
+    "input_ptr": "*i8",
+    "weight_ptr": "*i8",
+    "query_ptr": "*i8",
+    "key_ptr": "*i8",
+    "key_center_ptr": "*i8",
+    "value_ptr": "*i8",
+    "value_mean_ptr": "*bf16",
+    "block_lengths_ptr": "*i32",
+    "norm_weight_ptr": "*bf16",
+    "bias_ptr": "*bf16",
+}
+
+# Covering compile matrix instead of the 5x2x3x2 (60-case) Cartesian product:
+# - Every target family (SM120, SM89, RDNA4) compiles all three operands (Q, K, V) and
+#   checks its target-specific codegen/shared-memory/precision contracts (including both
+#   full-tile and ragged-tail Q/K launches via sequence=193 and TRANSPOSED vs AMD_WMMA V).
+# - SM120 covers both head_dims (64, 128), affine/weightless RMSNorm, and bias/no-bias
+#   across Q, K, and V; SM89 compiles worst-case D128 shared memory (<= 99 KiB) with both
+#   affine and bias variants; RDNA4 compiles worst-case D128 across Q/K/V plus D64 V
+#   (its unique two-head-per-program Triton schedule).
+_PRODUCTION_COMPILE_CASES = [
+    (cuda_target(120), "query", 128, True, False),
+    (cuda_target(120), "query", 64, False, True),
+    (cuda_target(120), "key", 128, True, True),
+    (cuda_target(120), "key", 64, False, False),
+    (cuda_target(120), "value", 128, True, False),
+    (cuda_target(120), "value", 64, True, True),
+    (cuda_target(89), "query", 128, True, True),
+    (cuda_target(89), "key", 128, False, False),
+    (cuda_target(89), "value", 128, True, False),
+    (hip_target("gfx1201"), "query", 128, False, False),
+    (hip_target("gfx1201"), "key", 128, True, True),
+    (hip_target("gfx1201"), "value", 128, True, False),
+    (hip_target("gfx1201"), "value", 64, True, True),
+]
+
+_AMD_QK_COMPILE_VARIANTS = [
+    ("full_tiles_mean_routing", True, False, True, False, False, False),
+    ("ragged_tail", True, False, False, True, False, False),
+    ("block_lengths", True, False, True, True, True, False),
+    ("bias_without_norm", False, True, False, True, False, False),
+    ("full_rotary", True, True, False, False, False, True),
+]
+_AMD_V_COMPILE_VARIANTS = [
+    ("ragged_tail", False, True, False),
+    ("bias_block_lengths", True, True, True),
+]
+
+_QK_COMPILE_VARIANTS = (
+    "full_tiles",
+    "full_tiles_mean_routing",
+    "masked_tail",
+    "mean_routing",
+    "block_lengths",
+    "bias_without_norm",
+)
+# _value_kernel has no mean_pool_summary or norm_weight_ptr, so routing-summary variants
+# would compile identical ASTSources to full_tiles / masked_tail.
+_VALUE_COMPILE_VARIANTS = (
+    "full_tiles",
+    "masked_tail",
+    "block_lengths",
+    "bias_without_norm",
+)
+_OPERATION_VARIANTS = [
+    *(("query", variant) for variant in _QK_COMPILE_VARIANTS),
+    *(("key", variant) for variant in _QK_COMPILE_VARIANTS),
+    *(("value", variant) for variant in _VALUE_COMPILE_VARIANTS),
+]
+_SM120_TMA_COMPILE_CASES = [
+    *(
+        pytest.param(
+            _INPUT_FEATURES, operation, variant, id=f"k{_INPUT_FEATURES}-{operation}-{variant}"
+        )
+        for operation, variant in _OPERATION_VARIANTS
+    ),
+    # Non-multiple-of-3-stage K-loop smoke coverage at 4096 without doubling all 16 variants.
+    pytest.param(4096, "query", "block_lengths", id="k4096-query-block_lengths-smoke"),
+    pytest.param(4096, "key", "mean_routing", id="k4096-key-mean_routing-smoke"),
+    pytest.param(4096, "value", "bias_without_norm", id="k4096-value-bias_without_norm-smoke"),
+]
+_TMA_DESCRIPTOR_SIGNATURE = (
+    f"tensordesc<i8[128,64],{gl.NVMMASharedLayout.get_default_for([128, 64], gl.int8)!r}>"
+)
+
+
+def _compile_projection_call(function, call, target, *, operation, affine=True):
+    arguments = dict(zip(function.arg_names, call.args, strict=False))
+    arguments.update(
+        {name: item for name, item in call.kwargs.items() if name in function.arg_names}
+    )
+    arguments.setdefault("round_rsqrt_to_nearest", False)
+    arguments.setdefault("group_m", 0)
+    if not affine and operation != "value":
+        arguments["norm_weight_ptr"] = None
+    constants, signature = {}, {}
+    types = {
+        torch.int8: "*i8",
+        torch.int32: "*i32",
+        torch.float32: "*fp32",
+        torch.bfloat16: "*bf16",
+    }
+    for parameter in function.params:
+        argument = arguments[parameter.name]
+        if parameter.is_constexpr:
+            constants[parameter.name] = argument
+        elif argument is None:
+            constants[parameter.name] = None
+            signature[parameter.name] = "constexpr"
+        else:
+            signature[parameter.name] = (
+                types[argument.dtype] if isinstance(argument, torch.Tensor) else "i32"
+            )
+    return triton.compile(
+        ASTSource(function, signature, constexprs=constants),
+        target=target,
+        options={
+            name: call.kwargs[name]
+            for name in ("num_warps", "num_stages", "llvm_fn_attrs")
+            if name in call.kwargs
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "operation", "head_dim", "affine", "with_bias"),
+    _PRODUCTION_COMPILE_CASES,
+)
+def test_production_launches_compile_with_expected_storage_precision(
+    monkeypatch, operation, target, head_dim, affine, with_bias
+):
+    if sys.platform != "linux":
+        pytest.skip("offline compiler coverage on Linux")
+    function, kernel = _capture_projection(
+        monkeypatch,
+        operation,
+        None,
+        head_dim,
+        with_bias=with_bias,
+        target_spec=(
+            (target.backend, (target.arch // 10, target.arch % 10))
+            if target.backend == "cuda"
+            else (target.backend, str(target.arch))
+        ),
+    )
+    for call in kernel.__getitem__.return_value.call_args_list:
+        compiled = _compile_projection_call(
+            function, call, target, operation=operation, affine=affine
+        )
+        if target.backend == "cuda":
+            assert compiled.asm["cubin"]
+            if target.arch == 89:
+                # SM89 caps one block's dynamic shared memory at 99 KiB.
+                assert compiled.metadata.shared <= 99 * 1024
+        else:
+            assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
+            assert compiled.metadata.shared <= 65536
+            assert_lds_only_fences(compiled.asm["amdgcn"])
+        truncations = [
+            line for line in compiled.asm["ttgir"].splitlines() if "arith.truncf" in line
+        ]
+        assert bool(truncations) is (operation == "value")
+        assert all("f32" in line and "bf16" in line for line in truncations)
+
+
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_amd_aligned_value_projection_compiles_without_vgpr_spills(monkeypatch, head_dim):
+    rdna4 = AcceleratorTarget("hip", "gfx1201")
+    plan = amd_backend.BACKEND.plan_projection(
+        rdna4,
+        contracts.SparseProjectionInputs(
+            operation="value",
+            head_dim=head_dim,
+            input_features=256,
+            heads=4,
+            operands_aligned=False,
+            value_format=ValueFormat.AMD_WMMA,
+        ),
+    )
+    function, kernel = _capture_projection(
+        monkeypatch,
+        "value",
+        amd_backend.BACKEND,
+        head_dim,
+        target_spec=("hip", "gfx1201"),
+        sequence=256,
+        heads=4,
+        input_features=256,
+        execution_plan=plan,
+    )
+    target = hip_target("gfx1201")
+    calls = kernel.__getitem__.return_value.call_args_list
+    assert len(calls) == 1
+    assert calls[0].kwargs["aligned_projection"] is True
+    compiled = _compile_projection_call(function, calls[0], target, operation="value")
+    assert_amdgcn_clean(compiled)
+
+
+def _compile_amd_gluon_kernel(
+    architecture: str,
+    operation: str,
+    *,
+    head_dim: int,
+    rotary_dim: int,
+    affine: bool,
+    with_bias: bool,
+    mean_pool_summary: bool,
+    mask_rows: bool,
+    mask_block_lengths: bool,
+    input_features: int = 5376,
+):
+    function = getattr(amd_kernels, f"int8_sparse_piper_project_{operation}_amd_kernel")
+    gluon_cfg = amd_tuning.match_projection_rule(
+        getattr(amd_tuning.ARCH_TUNINGS[architecture], operation),
+        head_dim=head_dim,
+        gluon_eligible=True,
+    )
+    heads = 56 if head_dim == 128 else 32
+    constants = {
+        "input_features": input_features,
+        "heads": heads,
+        "head_dim": head_dim,
+        "rotary_dim": rotary_dim,
+        "norm_epsilon": 1e-5,
+        "softmax_scale": head_dim**-0.5,
+        "mean_pool_summary": mean_pool_summary,
+        "mask_block_lengths": mask_block_lengths,
+        "mask_rows": mask_rows,
+        "group_m": gluon_cfg.group_m,
+    }
+    constants = {name: item for name, item in constants.items() if name in function.arg_names}
+    signature, attributes = {}, {}
+    for index, name in enumerate(function.arg_names):
+        if name in constants:
+            continue
+        if (name == "bias_ptr" and not with_bias) or (name == "norm_weight_ptr" and not affine):
+            constants[name], signature[name] = None, "constexpr"
+        elif name.endswith("_ptr"):
+            signature[name] = _GLUON_POINTER_TYPES.get(name, "*fp32")
+            attributes[(index,)] = [["tt.divisibility", 16]]
+        else:
+            signature[name] = "i32"
+    extra = (
+        amd_launch.build_key_kernel_options(
+            head_dim,
+            rotary_dim,
+            mask_rows=mask_rows,
+            mask_block_lengths=mask_block_lengths,
+            mean_pool_summary=mean_pool_summary,
+            waves_per_eu=gluon_cfg.waves_per_eu,
+            lds_only_fences=gluon_cfg.lds_only_fences,
+        )
+        if operation == "key"
+        else amd_launch.build_kernel_options(
+            waves_per_eu=gluon_cfg.waves_per_eu,
+            lds_only_fences=gluon_cfg.lds_only_fences,
+        )
+    )
+    compiled = triton.compile(
+        GluonASTSource(function, signature, constexprs=constants, attrs=attributes),
+        target=hip_target(architecture),
+        options={"num_warps": gluon_cfg.num_warps, **extra},
+    )
+    amdgcn = assert_amdgcn_clean(compiled, check_lds_only_fences=True)
+    assert "v_wmma_i32_16x16x16_iu8" in amdgcn
+    if operation != "value":
+        assert "v_permlanex16_b32" in amdgcn
+    assert "buffer_load_b64" in amdgcn
+    assert "buffer_store_b64" in amdgcn
+    assert compiled.metadata.shared <= 16384
+    truncations = [line for line in compiled.asm["ttgir"].splitlines() if "arith.truncf" in line]
+    assert bool(truncations) is (operation == "value")
+    assert all("f32" in line and "bf16" in line for line in truncations)
+    return compiled
+
+
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("operation", ["query", "key", "value"])
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_amd_gluon_kernels_compile_offline_for_rdna4(operation, head_dim):
+    rotary_dim = 0 if operation == "value" else (48 if head_dim == 64 else 96)
+    _compile_amd_gluon_kernel(
+        "gfx1201",
+        operation,
+        head_dim=head_dim,
+        rotary_dim=rotary_dim,
+        affine=True,
+        with_bias=False,
+        mean_pool_summary=False,
+        mask_rows=False,
+        mask_block_lengths=False,
+    )
+
+
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("operation", ["query", "key"])
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize(
+    ("variant", "affine", "with_bias", "mean_pool_summary", "mask_rows", "mask_bl", "full_rotary"),
+    _AMD_QK_COMPILE_VARIANTS,
+)
+def test_amd_gluon_qk_compile_variants_keep_zero_spills(
+    operation,
+    head_dim,
+    variant,
+    affine,
+    with_bias,
+    mean_pool_summary,
+    mask_rows,
+    mask_bl,
+    full_rotary,
+):
+    rotary_dim = head_dim if full_rotary else (48 if head_dim == 64 else 96)
+    _compile_amd_gluon_kernel(
+        "gfx1201",
+        operation,
+        head_dim=head_dim,
+        rotary_dim=rotary_dim,
+        affine=affine,
+        with_bias=with_bias,
+        mean_pool_summary=mean_pool_summary,
+        mask_rows=mask_rows,
+        mask_block_lengths=mask_bl,
+    )
+
+
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize(("variant", "with_bias", "mask_rows", "mask_bl"), _AMD_V_COMPILE_VARIANTS)
+def test_amd_gluon_value_compile_variants_keep_zero_spills(
+    head_dim,
+    variant,
+    with_bias,
+    mask_rows,
+    mask_bl,
+):
+    _compile_amd_gluon_kernel(
+        "gfx1201",
+        "value",
+        head_dim=head_dim,
+        rotary_dim=0,
+        affine=True,
+        with_bias=with_bias,
+        mean_pool_summary=False,
+        mask_rows=mask_rows,
+        mask_block_lengths=mask_bl,
+    )
+
+
+def _compile_sparse_kernel(architecture, operation, variant, *, input_features, use_tma):
+    function = getattr(nv_kernels, f"int8_sparse_piper_project_{operation}_nvidia_kernel")
+    constants = {
+        "input_features": input_features,
+        "heads": 3,
+        "rotary_dim": 96,
+        "norm_epsilon": 1e-5,
+        "softmax_scale": 128**-0.5,
+        "mean_pool_summary": variant in ("full_tiles_mean_routing", "mean_routing"),
+        "mask_block_lengths": variant == "block_lengths",
+        "mask_rows": variant not in ("full_tiles", "full_tiles_mean_routing"),
+    }
+    constants = {name: value for name, value in constants.items() if name in function.arg_names}
+    signature, attributes = {}, {}
+    for index, name in enumerate(function.arg_names):
+        if name in constants:
+            continue
+        omitted_bias = name == "bias_ptr" and variant != "bias_without_norm"
+        omitted_norm = name == "norm_weight_ptr" and variant == "bias_without_norm"
+        if omitted_bias or omitted_norm:
+            constants[name], signature[name] = None, "constexpr"
+        elif use_tma and name in ("input_ptr", "weight_ptr"):
+            signature[name] = _TMA_DESCRIPTOR_SIGNATURE
+        elif name.endswith("_ptr"):
+            signature[name] = _GLUON_POINTER_TYPES.get(name, "*fp32")
+            # Launches specialize PyTorch's 16-byte-aligned allocations; cp.async relies on it.
+            attributes[(index,)] = [["tt.divisibility", 16]]
+        else:
+            signature[name] = "i32"
+    compiled = compile_and_assert_zero_spills(
+        GluonASTSource(function, signature, constexprs=constants, attrs=attributes),
+        cuda_target(architecture),
+        {"num_warps": 4},
+        max_cuda_spill_bytes=PROJECTION_SPILL_STORE_BUDGET_BYTES,
+    )
+    assert compiled.asm["cubin"]
+    # Two programs share each SM's 99 KiB of shared memory.
+    assert compiled.metadata.shared <= 99 * 1024 // 2
+    truncations = [line for line in compiled.asm["ttgir"].splitlines() if "arith.truncf" in line]
+    # Only V rounds its per-tile means to BF16.
+    assert bool(truncations) is (operation == "value")
+    assert all("f32" in line and "bf16" in line for line in truncations)
+
+
+# SM86 and SM87 build the same PTX as SM89; SM80's differs in instruction order.
+# SM120 always dispatches TMA (gluon_tma) in production and is covered below.
+@pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
+@pytest.mark.parametrize("architecture", [80, 89])
+@pytest.mark.parametrize(("operation", "variant"), _OPERATION_VARIANTS)
+def test_gluon_kernels_compile_for_two_programs_per_sm(architecture, operation, variant):
+    _compile_sparse_kernel(
+        architecture, operation, variant, input_features=_INPUT_FEATURES, use_tma=False
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
+@pytest.mark.parametrize(("input_features", "operation", "variant"), _SM120_TMA_COMPILE_CASES)
+def test_sm120_tma_kernels_compile_for_two_programs_per_sm(input_features, operation, variant):
+    _compile_sparse_kernel(120, operation, variant, input_features=input_features, use_tma=True)

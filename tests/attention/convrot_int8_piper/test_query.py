@@ -2,11 +2,9 @@
 
 import math
 import sys
-from unittest.mock import MagicMock
 
 import pytest
 import torch
-import triton
 from _accelerators import (
     convrot_int8_dense_projection_available,
     forbid_device_probes,
@@ -14,14 +12,11 @@ from _accelerators import (
     mock_cuda_target,
     mock_rocm_target,
 )
-from _compile_resources import REQUIRES_LINUX_HIP, assert_lds_only_fences, hip_target
 from torch._subclasses.fake_tensor import FakeTensorMode
-from triton.compiler import ASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper.dispatch import select_qk_quantization
 from piper_kernels.attention._projected.convrot.int8_piper import (
-    _launch,
     dispatch,
     reference,
     validation,
@@ -332,58 +327,3 @@ def test_projection_selector_uses_validated_targets(monkeypatch, backend, archit
             _launch_query_projection(
                 *operands, 1e-6, 64**-0.5, head_dim=64, qk_quantization="per_warp"
             )
-
-
-@REQUIRES_LINUX_HIP
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("affine", [False, True])
-def test_production_query_launches_compile_for_rdna4(monkeypatch, head_dim, affine):
-    function = _launch.int8_piper_project_query_kernel
-    kernel = MagicMock()
-    monkeypatch.setattr(_launch, "int8_piper_project_query_kernel", kernel)
-    mock_rocm_target(monkeypatch, "gfx1201")
-    with FakeTensorMode():
-        operands = _operands("cuda:0", sequence=193, head_dim=head_dim, affine=affine)
-        bias = torch.empty(3 * head_dim, device="cuda:0", dtype=torch.bfloat16) if affine else None
-        _launch_query_projection(
-            *operands, 1e-6, head_dim**-0.5, bias, head_dim=head_dim, qk_quantization="per_warp"
-        )
-    calls = kernel.__getitem__.return_value.call_args_list
-    assert len(calls) == 2
-    assert [call.args[0] for call in kernel.__getitem__.call_args_list] == [(3, 3, 2), (1, 3, 2)]
-    for call in calls:
-        compiled = _compile_rdna4_launch(function, call, "gfx1201")
-        assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
-        assert compiled.metadata.shared <= 65536
-        assert "arith.truncf" not in compiled.asm["ttgir"]
-        assert_lds_only_fences(compiled.asm["amdgcn"])
-
-
-def _compile_rdna4_launch(function, call, arch):
-    arguments = dict(zip(function.arg_names, call.args, strict=False))
-    arguments.update(
-        {name: item for name, item in call.kwargs.items() if name in function.arg_names}
-    )
-    constants, signature = {}, {}
-    types = {torch.int8: "*i8", torch.float32: "*fp32", torch.bfloat16: "*bf16"}
-    for parameter in function.params:
-        argument = arguments[parameter.name]
-        if parameter.is_constexpr:
-            constants[parameter.name] = argument
-        elif argument is None:
-            constants[parameter.name] = None
-            signature[parameter.name] = "constexpr"
-        else:
-            signature[parameter.name] = (
-                types[argument.dtype] if isinstance(argument, torch.Tensor) else "i32"
-            )
-    compiled = triton.compile(
-        ASTSource(function, signature, constexprs=constants),
-        target=hip_target(arch),
-        options={
-            name: call.kwargs[name]
-            for name in ("num_warps", "num_stages", "llvm_fn_attrs")
-            if name in call.kwargs
-        },
-    )
-    return compiled

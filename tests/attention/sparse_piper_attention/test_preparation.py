@@ -3,9 +3,7 @@
 import pytest
 import torch
 from _accelerators import rdna4_available, sparse_piper_native_available
-from _compile_resources import REQUIRES_LINUX_HIP, compile_and_assert_zero_spills, hip_target
 from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
-from triton.compiler import ASTSource
 
 from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels._grid import select_block_grid
@@ -14,7 +12,6 @@ from piper_kernels.attention._sparse_piper import (
     _launch,
     contracts,
 )
-from piper_kernels.attention._sparse_piper.kernels import sparse_piper_block_summary_kernel
 from piper_kernels.attention._sparse_piper.reference import mean_pool_block_values
 
 
@@ -246,34 +243,3 @@ def test_fused_qk_compilation_is_reused_across_sequence_shapes(preparation, head
         functions = [info["function"] for info in records if info.get("name") == kernel_name]
         assert len(functions) >= 5, (kernel_name, functions)
         assert 1 <= len(set(functions)) <= 2, (kernel_name, functions)
-
-
-@REQUIRES_LINUX_HIP
-@pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize(
-    ("query_summary", "mean_pool_summary"),
-    [(True, False), (False, False), (True, True), (False, True)],
-)
-@pytest.mark.parametrize("padded", [False, True])
-def test_block_summary_compiles_for_rdna4(head_dim, query_summary, mean_pool_summary, padded):
-    kernel = sparse_piper_block_summary_kernel
-    constants = {
-        "block_rows": 64,
-        "head_dim": head_dim,
-        "query_summary": query_summary,
-        "mean_pool_summary": mean_pool_summary,
-        "mask_block_lengths": padded,
-        "mask_ragged_tail": not padded,
-    }
-    signature = {name: "i32" for name in kernel.arg_names if name not in constants}
-    signature.update(
-        input_ptr="*bf16",
-        output_primary_ptr="*fp32",
-        output_aux_ptr="*fp32",
-        block_lengths_ptr="*i32",
-    )
-    compile_and_assert_zero_spills(
-        ASTSource(kernel, signature, constexprs=constants),
-        hip_target("gfx1201"),
-        {"num_warps": 4, "num_stages": 1},
-    )

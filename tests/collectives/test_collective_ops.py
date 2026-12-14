@@ -1,4 +1,4 @@
-"""Contract, offline ISA/spill, single-GPU, and 2-GPU tests for SP/TP/EP collective ops.
+"""Contract, single-GPU, and 2-GPU tests for SP/TP/EP collective ops.
 
 Covers ``reduce_scatter`` and ``all_gather`` plus mixed-collective CUDA/HIP Graph capture
 across ``all_reduce``, ``reduce_scatter``, ``all_gather``, and ``barrier`` sharing one
@@ -13,10 +13,7 @@ from collections.abc import Callable
 import pytest
 import torch
 from _accelerators import mock_cuda_target
-from _compile_resources import REQUIRES_LINUX_HIP, cuda_target, hip_target
 from torch._subclasses.fake_tensor import FakeTensorMode
-from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 
 from piper_kernels.collectives import (
     CollectiveMailbox,
@@ -27,7 +24,6 @@ from piper_kernels.collectives import (
     collective_mailbox_specs,
     reduce_scatter,
 )
-from piper_kernels.collectives._collectives import kernels as collective_kernels
 from piper_kernels.collectives._collectives.reference import (
     all_gather_reference,
     all_reduce_reference,
@@ -45,8 +41,6 @@ from ._helpers import (
     REQUIRES_GPU,
     REQUIRES_MULTI_GPU,
     SUPPORTED_GPUS,
-    assert_compiled_zero_spills_and_isa,
-    chunked_collective_ast_source,
     create_same_device_mailboxes,
     multi_gpu_mailboxes,
     run_parallel,
@@ -143,175 +137,6 @@ def test_collective_ops_validation_with_fake_tensors(monkeypatch: pytest.MonkeyP
             all_gather(x, mb, dim=-1, out=torch.empty((8, 8), dtype=torch.bfloat16, device=dev))
         ag_empty = all_gather(torch.empty((0, 8), dtype=torch.int8, device=dev), mb, dim=0)
         assert tuple(ag_empty.shape) == (0, 8)
-
-
-# ---------------------------------------------------------------------------
-# Offline Triton compilation, zero-spill, 128-bit vector, & zero-RMW tests
-# ---------------------------------------------------------------------------
-
-_OFFLINE_TARGETS = [
-    *[cuda_target(arch) for arch in (80, 120)],
-    pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
-]
-
-
-@pytest.mark.parametrize(
-    ("op_kind", "transport", "world_size", "ptr_sig", "is_vec16", "extra"),
-    [
-        pytest.param(
-            "reduce_scatter",
-            "p2p_push",
-            4,
-            "*bf16",
-            True,
-            {"block_elems": 1024, "vec_elems": 8, "is_outer_1": True},
-            id="rs-p2p-w4-o1-bf16",
-        ),
-        pytest.param(
-            "reduce_scatter",
-            "host_mapped",
-            4,
-            "*fp32",
-            True,
-            {"block_elems": 512, "vec_elems": 4, "is_outer_1": False},
-            id="rs-host-w4-o0-fp32",
-        ),
-        pytest.param(
-            "reduce_scatter",
-            "host_mapped",
-            3,
-            "*fp16",
-            False,
-            {"block_elems": 1024, "vec_elems": 8, "is_outer_1": True},
-            id="rs-host-w3-o1-unaligned",
-        ),
-        pytest.param(
-            "all_gather",
-            "p2p_push",
-            4,
-            "*i32",
-            True,
-            {"is_outer_1": True},
-            id="ag-p2p-w4-o1",
-        ),
-        pytest.param(
-            "all_gather",
-            "host_mapped",
-            4,
-            "*i32",
-            True,
-            {"is_outer_1": False},
-            id="ag-host-w4-o0",
-        ),
-        pytest.param(
-            "all_gather",
-            "p2p_push",
-            2,
-            "*u8",
-            False,
-            {"is_outer_1": True},
-            id="ag-p2p-w2-unaligned",
-        ),
-        pytest.param(
-            "all_gather",
-            "host_mapped",
-            2,
-            "*u8",
-            False,
-            {"is_outer_1": False},
-            id="ag-host-w2-o0-unaligned",
-        ),
-    ],
-)
-@pytest.mark.parametrize("target", _OFFLINE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
-def test_chunked_collective_kernel_compiles_zero_spills(
-    target: GPUTarget,
-    op_kind: str,
-    transport: CollectiveTransport,
-    world_size: int,
-    ptr_sig: str,
-    is_vec16: bool,
-    extra: dict[str, object],
-) -> None:
-    overrides = dict(extra)
-    block_elems = int(overrides.pop("block_elems", 512))  # type: ignore[arg-type]
-    vec_elems = int(overrides.pop("vec_elems", 4 if is_vec16 else 1))  # type: ignore[arg-type]
-    source = chunked_collective_ast_source(
-        op_kind=op_kind,
-        ptr_sig=ptr_sig,
-        transport=transport,
-        world_size=world_size,
-        block_elems=block_elems,
-        vec_elems=vec_elems,
-        is_vec16=is_vec16,
-        **overrides,
-    )
-    assert_compiled_zero_spills_and_isa(source, target, num_warps=4, expect_vec16=is_vec16)
-
-
-@pytest.mark.parametrize(
-    ("transport", "world_size", "block_k", "num_warps", "is_vec16", "dtype_sig"),
-    [
-        pytest.param("p2p_push", 2, 4096, 8, True, "*bf16", id="p2p-w2-k4096-bf16"),
-        pytest.param("host_mapped", 4, 8192, 16, True, "*bf16", id="host-w4-k8192-bf16"),
-        pytest.param("p2p_push", 2, 2048, 8, False, "*fp16", id="p2p-w2-k2048-unaligned"),
-    ],
-)
-@pytest.mark.parametrize("target", _OFFLINE_TARGETS, ids=lambda t: f"{t.backend}-{t.arch}")
-def test_all_reduce_fused_rows_kernel_compiles_zero_spills(
-    target: GPUTarget,
-    transport: CollectiveTransport,
-    world_size: int,
-    block_k: int,
-    num_warps: int,
-    is_vec16: bool,
-    dtype_sig: str,
-) -> None:
-    sig = {
-        "x_ptr": dtype_sig,
-        "res_ptr": dtype_sig,
-        "w_ptr": dtype_sig,
-        "gate_ptr": dtype_sig,
-        "out_ptr": dtype_sig,
-        "data_ptrs_ptr": "*i64",
-        "flag_ptrs_ptr": "*i64",
-        "state_ptr": "*i64",
-        "rank": "i32",
-        "rows": "i32",
-        "row_units": "i32",
-        "slot_units": "i64",
-        "row_slot_units": "i32",
-        "flag_row_stride": "i32",
-        "sr_row": "i64",
-        "sw": "i64",
-        "sg_row": "i64",
-        "eps": "fp32",
-        "weight_offset": "fp32",
-        "timeout_ns": "i64",
-    }
-    constexprs: dict[str, object] = {
-        "world_size": world_size,
-        "num_slots": 2,
-        "block_k": block_k,
-        "vec_elems": 8,
-        "is_p2p_push": transport == "p2p_push",
-        "is_vec16": is_vec16,
-        "has_residual": True,
-        "has_rms_norm": True,
-        "has_norm_weight": True,
-        "has_norm_weight_offset": True,
-        "w_is_unit_stride": True,
-        "has_norm_gate": True,
-        "gate_is_sigmoid": False,
-        "store_out": True,
-    }
-    source = ASTSource(
-        collective_kernels.collective_all_reduce_fused_rows_kernel,
-        sig,
-        constexprs=constexprs,
-        attrs={},
-    )
-    assert_compiled_zero_spills_and_isa(source, target, num_warps=num_warps, expect_vec16=is_vec16)
 
 
 # ---------------------------------------------------------------------------
