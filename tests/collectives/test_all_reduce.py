@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import subprocess
 import sys
 import threading
@@ -10,10 +9,14 @@ import time
 
 import pytest
 import torch
-import triton
 import triton.knobs as triton_knobs
 from _accelerators import mock_cuda_target, mock_rocm_target
-from _nvidia_resources import compile_with_spill_stores
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
 from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
@@ -34,7 +37,6 @@ from piper_kernels.ops import linear, linear_projections, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
 from ._helpers import (
-    HIP_ONLY,
     REQUIRES_GPU,
     REQUIRES_MULTI_GPU,
     SUPPORTED_GPUS,
@@ -393,8 +395,8 @@ def test_all_reduce_reference_fp32_accumulation() -> None:
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
-        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=HIP_ONLY),
+        *[cuda_target(arch) for arch in (80, 120)],
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
@@ -425,9 +427,9 @@ def test_all_reduce_kernel_compiles_zero_spills_and_vectorized(
 @pytest.mark.parametrize(
     "target",
     [
-        GPUTarget("cuda", 80, 32),
-        GPUTarget("cuda", 120, 32),
-        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=HIP_ONLY),
+        cuda_target(80),
+        cuda_target(120),
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
@@ -450,18 +452,10 @@ def test_barrier_kernel_compiles_zero_spills(target: GPUTarget) -> None:
     source = ASTSource(
         collective_kernels.collective_barrier_kernel, sig, constexprs=constexprs, attrs={}
     )
-    if target.backend == "hip":
-        compiled = triton.compile(source, target=target, options={"num_warps": 1})
-        amdgcn = compiled.asm["amdgcn"]
-        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-        assert vgpr_spills is not None
-        assert int(vgpr_spills.group(1)) == 0
-        return
-    _, spills = compile_with_spill_stores(source, target=target, options={"num_warps": 1})
-    assert spills == 0
+    compile_and_assert_zero_spills(source, target, {"num_warps": 1})
 
 
-@HIP_ONLY
+@REQUIRES_LINUX_HIP
 def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> None:
     """HIP buffer-op (>2 GiB) pointers must share the exact specialization of warmup MockTensors."""
     from triton.backends.amd.compiler import HIPBackend  # noqa: PLC0415
@@ -472,7 +466,7 @@ def test_hip_wide_storage_shares_specialization_with_small_mock_tensors() -> Non
         def ptr_range() -> int:
             return 1 << 32
 
-    backend = HIPBackend(GPUTarget("hip", "gfx1201", 32))
+    backend = HIPBackend(hip_target("gfx1201"))
     small_bf16 = MockTensor(torch.bfloat16)
     wide_bf16 = _WideMockTensor(torch.bfloat16)
     small_i64 = MockTensor(torch.int64)

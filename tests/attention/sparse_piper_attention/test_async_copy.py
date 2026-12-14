@@ -2,12 +2,11 @@
 
 import math
 from dataclasses import replace
-from typing import Any
 
 import pytest
 import torch
-import triton
 from _accelerators import sm8x_available
+from _triton_inspection import capture_triton_launch_metadata
 
 from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
@@ -362,7 +361,6 @@ def test_sm8x_sequence_lengths_share_specialization(head_dim, ratios, sequences)
     """Varying sequence lengths within the same alignment regime share one SM8x kernel."""
     attention = SparsePiperAttention(ratios)
     generator = torch.Generator(device="cuda").manual_seed(head_dim + sequences[0])
-    launched: list[Any] = []
 
     def make_inputs(length: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         shape = (1, length, len(ratios), head_dim)
@@ -372,20 +370,16 @@ def test_sm8x_sequence_lengths_share_specialization(head_dim, ratios, sequences)
             torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator),
         )
 
-    def record_launch(metadata: Any) -> None:
-        info = metadata.get()
-        if info.get("name") == "sparse_piper_attention_nvidia_kernel":
-            launched.append(info["function"])
+    with capture_triton_launch_metadata() as records, torch.no_grad():
+        attention(*make_inputs(sequences[0]), sparse_key_blocks=sequences[0] // 64)
+        attention(*make_inputs(sequences[1]), sparse_key_blocks=sequences[1] // 64)
+        torch.cuda.synchronize()
 
-    triton.knobs.runtime.launch_enter_hook.add(record_launch)
-    try:
-        with torch.no_grad():
-            attention(*make_inputs(sequences[0]), sparse_key_blocks=sequences[0] // 64)
-            attention(*make_inputs(sequences[1]), sparse_key_blocks=sequences[1] // 64)
-            torch.cuda.synchronize()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
-
+    launched = [
+        info["function"]
+        for info in records
+        if info.get("name") == "sparse_piper_attention_nvidia_kernel"
+    ]
     assert len(launched) >= 2
     assert len(set(launched)) == 1
 

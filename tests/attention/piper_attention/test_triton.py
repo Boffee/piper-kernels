@@ -2,14 +2,17 @@
 
 import math
 from dataclasses import replace
-from typing import Any
 
 import pytest
 import torch
 import triton
 import triton.language as tl
 from _accelerators import exact_sm120_available
-from _triton_inspection import compiled_artifact
+from _triton_inspection import (
+    capture_triton_launch_metadata,
+    capture_triton_launches,
+    compiled_artifact,
+)
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
@@ -339,46 +342,30 @@ def test_gluon_fused_and_prequantized_query_paths_match(
 
 
 def test_gluon_ragged_lengths_reuse_one_specialization() -> None:
-    launched: list[Any] = []
+    with capture_triton_launch_metadata() as records, torch.no_grad():
+        for query_length, key_length in ((1, 1), (63, 63), (64, 64), (193, 193), (320, 320)):
+            query = torch.randn(1, query_length, 2, 64, device="cuda", dtype=torch.bfloat16)
+            key = torch.randn(1, key_length, 2, 64, device="cuda", dtype=torch.bfloat16)
+            piper_attention(query, key, key, is_causal=True)
+        torch.cuda.synchronize()
 
-    def record_launch(metadata: Any) -> None:
-        info = metadata.get()
-        if info.get("name") == "piper_attention_nvidia_kernel":
-            launched.append(info["function"])
-
-    triton.knobs.runtime.launch_enter_hook.add(record_launch)
-    try:
-        with torch.no_grad():
-            for query_length, key_length in ((1, 1), (63, 63), (64, 64), (193, 193), (320, 320)):
-                query = torch.randn(1, query_length, 2, 64, device="cuda", dtype=torch.bfloat16)
-                key = torch.randn(1, key_length, 2, 64, device="cuda", dtype=torch.bfloat16)
-                piper_attention(query, key, key, is_causal=True)
-            torch.cuda.synchronize()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
-
+    launched = [
+        info["function"] for info in records if info.get("name") == "piper_attention_nvidia_kernel"
+    ]
     assert len(launched) == 5
     assert len(set(launched)) == 1
 
 
 def test_sequence_lengths_reuse_one_specialization() -> None:
-    launched: list[Any] = []
+    with capture_triton_launch_metadata() as records, torch.no_grad():
+        for sequence in (65, 193, 257):
+            query = torch.randn(1, sequence, 2, 128, device="cuda", dtype=torch.bfloat16)
+            piper_attention(query, query, query)
+        torch.cuda.synchronize()
 
-    def record_launch(metadata: Any) -> None:
-        info = metadata.get()
-        if info.get("name") == "piper_attention_nvidia_kernel":
-            launched.append(info["function"])
-
-    triton.knobs.runtime.launch_enter_hook.add(record_launch)
-    try:
-        with torch.no_grad():
-            for sequence in (65, 193, 257):
-                query = torch.randn(1, sequence, 2, 128, device="cuda", dtype=torch.bfloat16)
-                piper_attention(query, query, query)
-            torch.cuda.synchronize()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
-
+    launched = [
+        info["function"] for info in records if info.get("name") == "piper_attention_nvidia_kernel"
+    ]
     assert len(launched) == 3
     assert len(set(launched)) == 1
 
@@ -676,27 +663,17 @@ def test_one_launch_covers_all_query_rows(query_length, head_dim, is_causal) -> 
     output = guarded[16:-16].view(query.shape)
     output.fill_(float("nan"))
     prepared = replace(prepared, output=output)
-    launches: list[str] = []
-
-    def _record_launch(metadata) -> None:
-        data = metadata.get()
-        if isinstance(data, dict) and data.get("name") == "piper_attention_nvidia_kernel":
-            launches.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-    try:
-        with torch.no_grad():
-            actual = _launch_piper_attention(prepared)
-            expected = reference_piper_attention(
-                query.transpose(1, 2),
-                key.transpose(1, 2),
-                value.transpose(1, 2),
-                head_dim**-0.5,
-                is_causal,
-                qk_quantization="per_thread",
-            ).transpose(1, 2)
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
+    with capture_triton_launches() as all_launches, torch.no_grad():
+        actual = _launch_piper_attention(prepared)
+        expected = reference_piper_attention(
+            query.transpose(1, 2),
+            key.transpose(1, 2),
+            value.transpose(1, 2),
+            head_dim**-0.5,
+            is_causal,
+            qk_quantization="per_thread",
+        ).transpose(1, 2)
+    launches = [name for name in all_launches if name == "piper_attention_nvidia_kernel"]
     assert len(launches) == 1
     assert torch.isfinite(actual).all()
     assert torch.all(guarded[:16] == 7.0)
@@ -728,15 +705,7 @@ def test_context_reused_with_new_queries_and_caller_outputs(head_dim, dtype, is_
             for query in queries
         ]
         context = _backend.prepare_context(key, value, is_causal=is_causal, execution_plan=plan)
-        launched: list[str] = []
-
-        def _record_launch(metadata) -> None:
-            data = metadata.get()
-            if isinstance(data, dict) and "name" in data:
-                launched.append(str(data["name"]))
-
-        triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-        try:
+        with capture_triton_launches() as launched:
             for query, reference in zip(queries, expected, strict=True):
                 prepared_query = _backend.prepare_query(query, scale, execution_plan=plan)
                 guarded = torch.full((query.numel() + 32,), 7.0, device=query.device, dtype=dtype)
@@ -746,8 +715,6 @@ def test_context_reused_with_new_queries_and_caller_outputs(head_dim, dtype, is_
                 torch.testing.assert_close(actual, reference, atol=0, rtol=0)
                 assert torch.all(guarded[:16] == 7.0)
                 assert torch.all(guarded[-16:] == 7.0)
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
 
         assert launched
         assert all("key" not in name and "value" not in name for name in launched), (
@@ -1250,22 +1217,12 @@ def test_sm120_bhsd_and_bshd_outputs_share_vectorized_kernel(
     plan = default_execution_plan(query, is_causal)
     out_bhsd = torch.empty((1, heads, query_rows, head_dim), device="cuda", dtype=torch.bfloat16)
     out_bshd = torch.empty((1, query_rows, heads, head_dim), device="cuda", dtype=torch.bfloat16)
-    launched_functions: list[int] = []
-
-    def record_attention_kernel(metadata: Any) -> None:
-        info = metadata.get()
-        if info["name"] == "piper_attention_nvidia_kernel":
-            launched_functions.append(info["function"])
-
     with torch.no_grad():
         ctx = _backend.prepare_context(key, value, is_causal=is_causal, execution_plan=plan)
         pq = _backend.prepare_query(query, head_dim**-0.5, execution_plan=plan)
-        triton.knobs.runtime.launch_enter_hook.add(record_attention_kernel)
-        try:
+        with capture_triton_launch_metadata() as records:
             _backend.launch_attention_into(ctx, pq, out_bhsd)
             _backend.launch_attention_into(ctx, pq, out_bshd.transpose(1, 2))
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(record_attention_kernel)
         kernel_cache = _nvidia_attention_kernels.piper_attention_nvidia_kernel.device_caches[
             torch.cuda.current_device()
         ][0]
@@ -1273,6 +1230,9 @@ def test_sm120_bhsd_and_bshd_outputs_share_vectorized_kernel(
             compiled.function: compiled.asm["ptx"] for compiled in kernel_cache.values()
         }
 
+    launched_functions = [
+        info["function"] for info in records if info.get("name") == "piper_attention_nvidia_kernel"
+    ]
     assert len(launched_functions) == 2
     assert launched_functions[0] == launched_functions[1]
     ptx = ptx_by_function[launched_functions[0]]

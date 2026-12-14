@@ -16,6 +16,8 @@ from _accelerators import (
     rocm_fences_only_lds,
     sm80_plus_available,
 )
+from _oracles import InputCastCounter, make_rope, standard_dtype_tolerance
+from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 
 
 @pytest.mark.parametrize("hip", [None, "test"])
@@ -51,19 +53,21 @@ def test_sm80_plus_gate_checks_capability(monkeypatch, capability, expected):
 
 
 def test_target_mocks_accept_zero_or_one_device_args_and_stub_device_guard(monkeypatch):
-    mock_cuda_target(monkeypatch, (8, 9))
+    cuda_probe = mock_cuda_target(monkeypatch, (8, 9))
     assert torch.version.hip is None
     assert torch.cuda.get_device_capability() == (8, 9)
     assert torch.cuda.get_device_capability(torch.device("cuda:0")) == (8, 9)
+    assert cuda_probe.call_count == 2
     with torch.cuda.device(torch.device("cuda:0")):
         pass
 
-    mock_rocm_target(monkeypatch, "gfx1201")
+    rocm_probe = mock_rocm_target(monkeypatch, "gfx1201")
     assert torch.version.hip == "7.0"
     props = torch.cuda.get_device_properties()
     assert props.gcnArchName == "gfx1201"
     assert (props.major, props.minor) == (12, 0)
     assert torch.cuda.get_device_properties(torch.device("cuda:0")).gcnArchName == "gfx1201"
+    assert rocm_probe.call_count == 2
     mock_rocm_target(monkeypatch, "gfx1036")
     props_1036 = torch.cuda.get_device_properties()
     assert (props_1036.major, props_1036.minor) == (10, 3)
@@ -97,3 +101,42 @@ def test_forbid_device_probes_and_triton_driver_mock(monkeypatch):
     assert (target.backend, target.arch) == ("cuda", 120)
     with torch.cuda.device(torch.device("cuda:1")):
         pass
+
+
+def test_capture_triton_launches_chains_nests_and_cleans_up_on_error() -> None:
+    hook_chain = triton.knobs.runtime.launch_enter_hook
+    baseline = len(hook_chain.calls)
+
+    def _emit(name: str, fn: str) -> None:
+        hook_chain(SimpleNamespace(get=lambda: {"name": name, "function": fn}))
+
+    with capture_triton_launches() as outer_names:
+        _emit("k1", "f1")
+        with capture_triton_launch_metadata() as inner_meta:
+            _emit("k2", "f2")
+        _emit("k3", "f3")
+
+    assert outer_names == ["k1", "k2", "k3"]
+    assert inner_meta == [{"name": "k2", "function": "f2"}]
+    assert len(hook_chain.calls) == baseline
+
+    with pytest.raises(RuntimeError, match="boom"), capture_triton_launches():
+        raise RuntimeError("boom")
+    assert len(hook_chain.calls) == baseline
+
+
+def test_shared_oracle_utilities() -> None:
+    cos, sin = make_rope(8, 16, device="cpu", dtype=torch.float32)
+    assert cos.shape == (8, 16)
+    assert sin.shape == (8, 16)
+    torch.testing.assert_close(cos.pow(2) + sin.pow(2), torch.ones_like(cos))
+
+    assert standard_dtype_tolerance(torch.bfloat16) == (1e-2, 1e-2)
+    assert standard_dtype_tolerance(torch.float16) == (2e-3, 2e-3)
+    assert standard_dtype_tolerance(torch.float32) == (1e-5, 1e-5)
+
+    x = torch.randn(4, 4, dtype=torch.bfloat16)
+    with InputCastCounter(x) as counter:
+        _ = x.float()
+        _ = (x + 1.0).float()
+    assert counter.count == 1

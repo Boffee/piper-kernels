@@ -1,15 +1,18 @@
 """Compile the actual K/V producer launch configurations for RDNA4."""
 
-import re
-import sys
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 import triton
-from _accelerators import mock_rocm_target, rocm_fences_only_lds
+from _accelerators import mock_rocm_target
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    assert_amdgcn_clean,
+    assert_lds_only_fences,
+    hip_target,
+)
 from torch._subclasses.fake_tensor import FakeTensorMode
-from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
@@ -32,7 +35,7 @@ from .test_query import _compile_rdna4_launch, _operands
 _GFX1201_TARGET = AcceleratorTarget("hip", "gfx1201")
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="offline ROCm compilation requires Linux")
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("operation", ["key", "value"])
 def test_context_launches_compile_for_rdna4(monkeypatch, head_dim, operation):
@@ -108,8 +111,7 @@ def test_context_launches_compile_for_rdna4(monkeypatch, head_dim, operation):
         assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
         assert compiled.metadata.shared <= 65536
         assert ("arith.truncf" in compiled.asm["ttgir"]) is (operation == "key")
-        if rocm_fences_only_lds():
-            assert "global_inv" not in compiled.asm["amdgcn"]
+        assert_lds_only_fences(compiled.asm["amdgcn"])
 
 
 def _amd_plan_for(
@@ -298,10 +300,10 @@ def _compile_amd_gluon_dense_kernel(
     extra = {"llvm_fn_attrs": attrs} if attrs else {}
     compiled = triton.compile(
         GluonASTSource(function, signature, constexprs=constants, attrs=attributes),
-        target=GPUTarget("hip", architecture, 32),
+        target=hip_target(architecture),
         options={"num_warps": plan.num_warps, **extra},
     )
-    amdgcn = compiled.asm["amdgcn"]
+    amdgcn = assert_amdgcn_clean(compiled, check_lds_only_fences=True)
     assert "v_wmma_i32_16x16x16_iu8" in amdgcn
     if operation == "query" or (operation == "key" and head_dim == 64 and rotary_dim == 48):
         assert "v_permlanex16_b32" in amdgcn
@@ -309,17 +311,13 @@ def _compile_amd_gluon_dense_kernel(
     expected_store = "buffer_store_b128" if operation == "key" else "buffer_store_b64"
     assert expected_store in amdgcn
     assert compiled.metadata.shared <= 16384
-    spill_match = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-    assert spill_match is not None
-    assert int(spill_match.group(1)) == 0
-    if rocm_fences_only_lds():
-        assert "global_inv" not in amdgcn
     truncations = [line for line in compiled.asm["ttgir"].splitlines() if "arith.truncf" in line]
     assert bool(truncations) is (operation == "key")
     assert all("f32" in line and "bf16" in line for line in truncations)
     return compiled
 
 
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(
     ("operation", "variant", "affine", "with_bias", "mask_rows", "full_rotary"),
@@ -335,8 +333,6 @@ def test_amd_gluon_dense_kernels_compile_offline_without_spills(
     full_rotary,
 ):
     del variant
-    if sys.platform != "linux":
-        pytest.skip("ROCm support is Linux-only")
     fallback_rotary = 48 if head_dim == 64 else 96
     rotary_dim = 0 if operation == "value" else (head_dim if full_rotary else fallback_rotary)
     _compile_amd_gluon_dense_kernel(

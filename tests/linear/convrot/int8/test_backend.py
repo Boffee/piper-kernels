@@ -7,13 +7,13 @@ from unittest.mock import MagicMock, Mock, call
 
 import pytest
 import torch
-import triton
 from _accelerators import (
     convrot_int8_w8a8_available,
     forbid_device_probes,
     mock_cuda_target,
     mock_triton_driver,
 )
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -825,13 +825,7 @@ def test_validated_operations_launch_gpu_kernels(operation):
     weight = ConvRotInt8Tensor.from_hp(
         torch.randn(32, 64, device="cuda", dtype=torch.bfloat16), group_size=16
     )
-    launched: list[str] = []
-
-    def record(metadata) -> None:
-        launched.append(metadata.get()["name"])
-
-    triton.knobs.runtime.launch_enter_hook.add(record)
-    try:
+    with capture_triton_launches() as launched:
         if operation == "linear":
             activation = torch.randn(3, 128, device="cuda", dtype=torch.bfloat16)
             bias = torch.randn(32, device="cuda", dtype=torch.bfloat16)
@@ -848,8 +842,6 @@ def test_validated_operations_launch_gpu_kernels(operation):
             result = weight.addmm_(mat1, mat2, beta=3, alpha=2, rounding_seed=2**64 - 1)
             assert result is weight
         torch.cuda.synchronize()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(record)
     assert launched
 
 

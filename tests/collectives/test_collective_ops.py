@@ -13,6 +13,7 @@ from collections.abc import Callable
 import pytest
 import torch
 from _accelerators import mock_cuda_target
+from _compile_resources import REQUIRES_LINUX_HIP, cuda_target, hip_target
 from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
@@ -41,7 +42,6 @@ from piper_kernels.ops import (
 from piper_kernels.weights import ConvRotInt8Tensor
 
 from ._helpers import (
-    HIP_ONLY,
     REQUIRES_GPU,
     REQUIRES_MULTI_GPU,
     SUPPORTED_GPUS,
@@ -150,8 +150,8 @@ def test_collective_ops_validation_with_fake_tensors(monkeypatch: pytest.MonkeyP
 # ---------------------------------------------------------------------------
 
 _OFFLINE_TARGETS = [
-    *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
-    pytest.param(GPUTarget("hip", "gfx1201", 32), marks=HIP_ONLY),
+    *[cuda_target(arch) for arch in (80, 120)],
+    pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
 ]
 
 

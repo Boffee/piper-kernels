@@ -14,19 +14,25 @@ import pytest
 import torch
 import triton
 from _accelerators import (
+    convrot_int8_w8a8_available,
     exact_sm120_available,
     forbid_triton_driver,
     mock_cuda_target,
-    rocm_fences_only_lds,
     sm80_plus_available,
-    trellis_moe_available,
+)
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    assert_amdgcn_clean,
+    assert_lds_only_fences,
+    cuda_target,
+    hip_target,
 )
 from _nvidia_resources import capture_cuda_spill_stores, register_count
+from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounter, CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 from triton.backends.compiler import GPUTarget
-from triton.compiler.compiler import LazyDict
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import (
@@ -357,7 +363,7 @@ def _to_fake_weight(
     return fake_mode.from_tensor(weight).to(device)
 
 
-_TRELLIS_MOE_GPU_AVAILABLE = trellis_moe_available()
+_TRELLIS_MOE_GPU_AVAILABLE = convrot_int8_w8a8_available()
 _INT8_MOE_GPU_AVAILABLE = _TRELLIS_MOE_GPU_AVAILABLE
 
 
@@ -373,12 +379,12 @@ _SM120_SHARED_MEMORY_LIMIT = 99 * 1024
 # ISAs (sm86 == sm89 PTX, sm121 == sm120 ISA, gfx1200 == gfx1201 ISA) are covered
 # by dedicated smoke canaries below.
 _NVIDIA_TARGETS = [
-    GPUTarget("cuda", 80, 32),
-    GPUTarget("cuda", 89, 32),
-    GPUTarget("cuda", 120, 32),
+    cuda_target(80),
+    cuda_target(89),
+    cuda_target(120),
 ]
 _AMD_TARGETS = [
-    ("gfx1201", 32),
+    hip_target("gfx1201"),
 ]
 
 
@@ -859,18 +865,8 @@ def _assert_matches_reference(
 
 
 def _record_triton_launches(fn: Callable[[], torch.Tensor]) -> tuple[torch.Tensor, list[str]]:
-    launched: list[str] = []
-
-    def _record_launch(metadata: LazyDict) -> None:
-        data = metadata.get()
-        if isinstance(data, dict) and "name" in data:
-            launched.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-    try:
+    with capture_triton_launches() as launched:
         output = fn()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
     return output, launched
 
 
@@ -882,19 +878,15 @@ def _assert_clean_amd_compile(
     max_vgpr_spills: int = 0,
     max_private_scratch_bytes: int = 0,
     check_lds_fences: bool = False,
-) -> None:
-    assert compiled.asm.get("hsaco")
-    assert compiled.metadata.global_scratch_size == 0
-    amdgcn = compiled.asm.get("amdgcn", "")
-    if check_vgpr_spills:
-        vgpr_spills = re.search(r"vgpr_spill[^:]*:\s*(\d+)", amdgcn)
-        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-        if vgpr_spills is not None:
-            assert int(vgpr_spills.group(1)) <= max_vgpr_spills
-        if priv_size is not None:
-            assert int(priv_size.group(1)) <= max_private_scratch_bytes
-    if check_lds_fences and arch == "gfx1201" and rocm_fences_only_lds():
-        assert "global_inv" not in amdgcn
+) -> str:
+    return assert_amdgcn_clean(
+        compiled,
+        max_vgpr_spills=max_vgpr_spills if check_vgpr_spills else None,
+        max_private_scratch_bytes=max_private_scratch_bytes if check_vgpr_spills else None,
+        check_global_scratch=True,
+        check_lds_only_fences=check_lds_fences and arch == "gfx1201",
+        context=arch,
+    )
 
 
 def test_from_hp_and_from_quantized_zero_copy_slab() -> None:
@@ -2413,16 +2405,16 @@ def test_offline_nvidia_compile_zero_spills(
 
 
 def test_offline_compile_validation_and_sm120_routing() -> None:
-    sm75 = GPUTarget("cuda", 75, 32)
-    sm80 = GPUTarget("cuda", 80, 32)
-    sm120 = GPUTarget("cuda", 120, 32)
-    sm121 = GPUTarget("cuda", 121, 32)
+    sm75 = cuda_target(75)
+    sm80 = cuda_target(80)
+    sm120 = cuda_target(120)
+    sm121 = cuda_target(121)
 
     bad_targets = [
         sm75,
         GPUTarget("hip", "gfx942", 64),
-        GPUTarget("hip", "gfx1100", 32),
-        GPUTarget("hip", "gfx1151", 32),
+        hip_target("gfx1100"),
+        hip_target("gfx1151"),
     ]
     for bad_target in bad_targets:
         for bad_fmt in ("unquantized", "convrot_int8", "convrot_trellis"):
@@ -2498,7 +2490,7 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
         assert smoke
 
     if sys.platform == "linux":
-        gfx1201 = GPUTarget("hip", "gfx1201", 32)
+        gfx1201 = hip_target("gfx1201")
         # Rows > 4 on RDNA4 route to grouped prefill whose seed tracks expected_bucket_tiles.
         grouped_few_slots = compile_moe_kernels(
             gfx1201,
@@ -2527,16 +2519,15 @@ def test_offline_compile_validation_and_sm120_routing() -> None:
         )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
-@pytest.mark.parametrize(("arch", "warp_size"), _AMD_TARGETS)
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("target", _AMD_TARGETS)
 @pytest.mark.parametrize(("split_k", "accumulate"), [(1, False), (2, True)])
 def test_offline_amd_compile_matrix_and_fences(
-    arch: str,
-    warp_size: int,
+    target: GPUTarget,
     split_k: int,
     accumulate: bool,
 ) -> None:
-    target = GPUTarget("hip", arch, warp_size)
+    arch = str(target.arch)
     compiled = compile_moe_kernels(
         target,
         weight_format="convrot_int8",
@@ -3150,8 +3141,7 @@ def test_gpu_sm75_rejects_without_mutating_out(
 
     # Initialize Triton driver before stubbing torch.version.hip so isolated ROCm runs keep HIP.
     assert triton.runtime.driver.active is not None
-    monkeypatch.setattr(torch.version, "hip", None)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 5))
+    mock_cuda_target(monkeypatch, (7, 5))
 
     def _call() -> None:
         with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
@@ -3286,17 +3276,16 @@ def test_offline_nvidia_small_batch_compile_zero_spills(
     assert ".v4.b32" in compiled["int8_gemv_down"].asm["ptx"]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
-@pytest.mark.parametrize(("arch", "warp_size"), _AMD_TARGETS)
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("target", _AMD_TARGETS)
 @pytest.mark.parametrize(("rows", "split_k", "accumulate"), [(4, 1, False), (8, 2, True)])
 def test_offline_amd_small_batch_compile_matrix_and_fences(
-    arch: str,
-    warp_size: int,
+    target: GPUTarget,
     rows: int,
     split_k: int,
     accumulate: bool,
 ) -> None:
-    target = GPUTarget("hip", arch, warp_size)
+    arch = str(target.arch)
     compiled = compile_moe_kernels(
         target,
         weight_format="convrot_int8",
@@ -3354,7 +3343,7 @@ def test_offline_amd_small_batch_compile_matrix_and_fences(
             )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize(
     ("rows", "top_k", "num_slots", "expect_bucket", "expect_fused_down"),
     [
@@ -3371,7 +3360,7 @@ def test_offline_rdna4_int8_sparse_decode_policy(
     expect_bucket: bool,
     expect_fused_down: bool,
 ) -> None:
-    target = GPUTarget("hip", "gfx1201", 32)
+    target = hip_target("gfx1201")
     compiled = compile_moe_kernels(
         target,
         weight_format="convrot_int8",
@@ -4014,16 +4003,15 @@ def test_offline_nvidia_prefill_compile_zero_spills(
             assert {"int8_grouped_up", "int8_grouped_down"}.issubset(extra)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
-@pytest.mark.parametrize(("arch", "warp_size"), _AMD_TARGETS)
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("target", _AMD_TARGETS)
 @pytest.mark.parametrize(("rows", "accumulate"), [(128, False), (1024, False), (2048, True)])
 def test_offline_amd_prefill_compile_matrix_and_fences(
-    arch: str,
-    warp_size: int,
+    target: GPUTarget,
     rows: int,
     accumulate: bool,
 ) -> None:
-    target = GPUTarget("hip", arch, warp_size)
+    arch = str(target.arch)
     compiled = compile_moe_kernels(
         target,
         weight_format="convrot_int8",
@@ -4709,24 +4697,22 @@ def _assert_amd_trellis_compiled_kernels(
         kname = kernel.metadata.name
         expected_shared = _RDNA4_TRELLIS_GEMV_EXPECTED_SHARED.get(kname, (0,))
         is_gemv_lds = name.startswith("trellis_int8_gemv") and kernel.metadata.shared > 0
-        is_lds_kernel = name.startswith(("int8_grouped", "trellis_gluon_w8a8")) or is_gemv_lds
-        _assert_clean_amd_compile(
-            kernel,
-            arch,
-            check_vgpr_spills=True,
-            check_lds_fences=is_lds_kernel,
+        is_gluon = name.startswith("trellis_gluon_w8a8")
+        is_lds_kernel = (
+            (name.startswith("int8_grouped") and arch == "gfx1201") or is_gluon or is_gemv_lds
         )
-        amdgcn = kernel.asm["amdgcn"]
+        amdgcn = assert_amdgcn_clean(
+            kernel,
+            max_vgpr_spills=0,
+            max_sgpr_spills=0 if is_gluon else None,
+            max_private_scratch_bytes=0,
+            check_global_scratch=True,
+            check_lds_only_fences=is_lds_kernel,
+            context=f"{arch} {name}",
+        )
         if name.startswith("int8_grouped"):
             assert "v_wmma_i32" in amdgcn
-        elif name.startswith("trellis_gluon_w8a8"):
-            sgpr_spill = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
-            assert sgpr_spill is not None, f"missing .sgpr_spill_count in {arch} {name}"
-            assert int(sgpr_spill.group(1)) == 0, (
-                f"{arch} {name} spilled {sgpr_spill.group(1)} SGPRs"
-            )
-            if rocm_fences_only_lds():
-                assert "global_inv" not in amdgcn
+        elif is_gluon:
             for instr in (
                 "v_wmma_i32",
                 "v_dot4_i32_i8",
@@ -4739,8 +4725,6 @@ def _assert_amd_trellis_compiled_kernels(
             assert "v_rndne_f32" not in amdgcn
         elif name.startswith("trellis_int8_gemv"):
             assert kernel.metadata.shared in expected_shared
-            if is_gemv_lds and rocm_fences_only_lds():
-                assert "global_inv" not in amdgcn
             for instr in (
                 "v_dot4_i32_i8",
                 "ds_bpermute_b32",
@@ -4755,19 +4739,18 @@ def _assert_amd_trellis_compiled_kernels(
             assert "v_mul_u32_u24" in amdgcn
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
-@pytest.mark.parametrize(("arch", "warp_size"), _AMD_TARGETS)
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("target", _AMD_TARGETS)
 @pytest.mark.parametrize("layout_spec", _TRELLIS_COMPILE_LAYOUTS)
 @pytest.mark.parametrize("regime_spec", _TRELLIS_COMPILE_REGIMES)
 def test_offline_amd_trellis_compile_matrix_and_fences(
-    arch: str,
-    warp_size: int,
+    target: GPUTarget,
     layout_spec: tuple[int, int, int],
     regime_spec: tuple[str, int, int, int, bool],
 ) -> None:
     block_size, hidden_size, inter_size = layout_spec
     regime, rows, top_k, split_k, accumulate = regime_spec
-    target = GPUTarget("hip", arch, warp_size)
+    arch = str(target.arch)
     compiled = compile_moe_kernels(
         target,
         weight_format="convrot_trellis",
@@ -4814,13 +4797,13 @@ def test_offline_amd_trellis_compile_matrix_and_fences(
     _assert_amd_trellis_compiled_kernels(compiled, arch)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("layout_spec", _TRELLIS_COMPILE_LAYOUTS)
 def test_offline_rdna4_trellis_dense_batched_compiles_zero_spills(
     layout_spec: tuple[int, int, int],
 ) -> None:
     block_size, hidden_size, inter_size = layout_spec
-    target = GPUTarget("hip", "gfx1201", 32)
+    target = hip_target("gfx1201")
     compiled = compile_moe_kernels(
         target,
         weight_format="convrot_trellis",
@@ -4907,11 +4890,11 @@ def _assert_trellis_gluon_prefill_excluded(
         assert gluon is None or (gluon.up_plan is None and gluon.down_plan is None)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("block_size", [64, 128, 256])
 def test_offline_rdna4_trellis_moe_gluon_tiers_zero_spills(block_size: int) -> None:
     """Verify RDNA4 Gluon W8A8 compiles zero-spill across all 3 adaptive M-tiers and block sizes."""
-    gfx1201 = GPUTarget("hip", "gfx1201", 32)
+    gfx1201 = hip_target("gfx1201")
     for rows, top_k, num_slots in (
         (32, 2, 8),  # low avg_m tier
         (384, 2, 8),  # mid avg_m tier
@@ -4940,9 +4923,9 @@ def test_offline_rdna4_trellis_moe_gluon_tiers_zero_spills(block_size: int) -> N
         )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
+@REQUIRES_LINUX_HIP
 def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
-    gfx1201 = GPUTarget("hip", "gfx1201", 32)
+    gfx1201 = hip_target("gfx1201")
 
     # 1. INT8 v_dot4 GEMV across fp16, fp32, and all power-of-two block sizes (16..256),
     #    covering unbatched M=1 fused-down and batched M=2/4/8 across 1w/short/general paths.
@@ -4995,7 +4978,7 @@ def test_offline_rdna4_trellis_moe_fast_paths_and_exclusions() -> None:
     assert {"trellis_decode", "int8_grouped_up", "int8_grouped_down"}.issubset(compiled_ex)
 
     # 3. Minimal gfx1200 canary (avoid multiplying variant options across identical-ISA targets).
-    gfx1200 = GPUTarget("hip", "gfx1200", 32)
+    gfx1200 = hip_target("gfx1200")
     for rows, expect_keys in (
         (
             1,
@@ -5055,7 +5038,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_decode_fast_paths(
     dtype: torch.dtype,
 ) -> None:
     compiled = _compile_nvidia_and_assert_clean(
-        GPUTarget("cuda", arch, 32),
+        cuda_target(arch),
         weight_format="convrot_trellis",
         logical_dtype=dtype,
         rows=rows,
@@ -5105,7 +5088,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_prefill_fast_paths(
     dtype: torch.dtype,
 ) -> None:
     compiled = _compile_nvidia_and_assert_clean(
-        GPUTarget("cuda", arch, 32),
+        cuda_target(arch),
         check_int8_mma=True,
         weight_format="convrot_trellis",
         logical_dtype=dtype,
@@ -5126,7 +5109,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_prefill_fast_paths(
 
 def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
     """Verify SM12x exclusions (avg_m > 512 prefill and block_size < 64) route to scratch."""
-    sm120 = GPUTarget("cuda", 120, 32)
+    sm120 = cuda_target(120)
     _assert_trellis_gluon_prefill_excluded(
         sm120, ((2080, 64), (2080, 256), (4, 32), (32, 32), (1, 16))
     )
@@ -5148,7 +5131,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_fast_paths_and_exclusions() -> None:
 
 
 def test_offline_trellis_compile_validation_errors() -> None:
-    sm80 = GPUTarget("cuda", 80, 32)
+    sm80 = cuda_target(80)
     with pytest.raises(ValueError, match="block_size"):
         compile_moe_kernels(
             sm80,
@@ -5170,8 +5153,8 @@ def test_offline_trellis_compile_validation_errors() -> None:
 
 
 def test_offline_trellis_small_block_size_scratch_compiles() -> None:
-    sm80 = GPUTarget("cuda", 80, 32)
-    sm120 = GPUTarget("cuda", 120, 32)
+    sm80 = cuda_target(80)
+    sm120 = cuda_target(120)
     decode_sm80 = _compile_nvidia_and_assert_clean(
         sm80,
         check_int8_mma=True,
@@ -6943,7 +6926,7 @@ def test_offline_optional_null_pointers_compile_zero_spills(
             split_k=split_k,
         )
     if sys.platform == "linux":
-        amd_target = GPUTarget("hip", "gfx1201", 32)
+        amd_target = hip_target("gfx1201")
         compiled = compile_moe_kernels(
             amd_target,
             weight_format=weight_format,
@@ -7145,8 +7128,7 @@ def test_gpu_sm70_trellis_gelu_tanh_rejects_without_mutating_out(
 
     # Initialize Triton driver before stubbing torch.version.hip so isolated ROCm runs keep HIP.
     assert triton.runtime.driver.active is not None
-    monkeypatch.setattr(torch.version, "hip", None)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 0))
+    mock_cuda_target(monkeypatch, (7, 0))
 
     def _call() -> None:
         with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
@@ -7235,7 +7217,7 @@ def test_swiglu_clamped_validation_bounds_out_version_and_linear_isolation() -> 
             )
         with pytest.raises(ValueError, match="does not accept"):
             compile_moe_kernels(
-                GPUTarget("cuda", 120, 32),
+                cuda_target(120),
                 activation_fn="gelu_tanh",
                 gate_bound=bad_pair[0],
                 up_bound=bad_pair[1],
@@ -7595,7 +7577,7 @@ def test_swiglu_clamped_symfloat_dynamic_compile() -> None:
 
 def test_swiglu_clamped_compile_hashes() -> None:
     # Kernel hash invariance across (gate_bound, up_bound) values vs swiglu specialization.
-    sm120 = GPUTarget("cuda", 120, 32)
+    sm120 = cuda_target(120)
     for target, fmt, gs, rows, key in (
         (sm120, "unquantized", 0, 1, "activate"),
         (sm120, "convrot_trellis", 64, 1, "trellis_w8a8_gemv_up_swiglu"),
@@ -7638,10 +7620,10 @@ def test_swiglu_clamped_compile_hashes() -> None:
 @pytest.mark.parametrize(
     ("target", "up_first"),
     [
-        (GPUTarget("cuda", 80, 32), False),
-        (GPUTarget("cuda", 89, 32), True),
-        (GPUTarget("cuda", 120, 32), False),
-        (GPUTarget("cuda", 120, 32), True),
+        (cuda_target(80), False),
+        (cuda_target(89), True),
+        (cuda_target(120), False),
+        (cuda_target(120), True),
     ],
     ids=["sm80-gate-first", "sm89-up-first", "sm120-gate-first", "sm120-up-first"],
 )
@@ -7698,15 +7680,14 @@ def test_offline_nvidia_swiglu_clamped_and_wide_int8_zero_spills(
         assert ("int8_activate_quant_split" in compiled) == (rows == 1)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
-@pytest.mark.parametrize(("arch", "warp_size"), _AMD_TARGETS)
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("target", _AMD_TARGETS)
 @pytest.mark.parametrize("up_first", [False, True])
 def test_offline_amd_swiglu_clamped_and_wide_int8_compile(
-    arch: str,
-    warp_size: int,
+    target: GPUTarget,
     up_first: bool,
 ) -> None:
-    target = GPUTarget("hip", arch, warp_size)
+    arch = str(target.arch)
     for weight_format, rows in (
         ("convrot_int8", 1),
         ("convrot_int8", 8),
@@ -8864,13 +8845,13 @@ def test_offline_nvidia_unquantized_moe_compile_zero_spills(
             )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
-@pytest.mark.parametrize(("arch", "warp_size"), _AMD_TARGETS)
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("target", _AMD_TARGETS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_offline_amd_unquantized_moe_compile_zero_spills(
-    arch: str, warp_size: int, dtype: torch.dtype
+    target: GPUTarget, dtype: torch.dtype
 ) -> None:
-    target = GPUTarget("hip", arch, warp_size)
+    arch = str(target.arch)
     with forbid_triton_driver():
         for rows, hidden, inter in (
             (1, 256, 256),
@@ -9115,7 +9096,7 @@ def test_weighted_reduce_vec_k_schedule_and_offline_zero_spills() -> None:
     for top_k, vec_k in expected.items():
         assert select_vec_k(top_k) == vec_k
 
-    sm120 = GPUTarget("cuda", 120, 32)
+    sm120 = cuda_target(120)
     for top_k in (1, 8, 16, 17):
         for split_k in (1, 2):
             compiled = _compile_nvidia_and_assert_clean(
@@ -9218,9 +9199,9 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_policy() -> None:
     resolve_gluon = nv_backend.BACKEND.resolve_trellis_gluon_launch
     from_compiler = AcceleratorTarget.from_compiler_target
 
-    assert nv_tuning.resolve_arch_tuning(from_compiler(GPUTarget("cuda", 90, 32))) is None
+    assert nv_tuning.resolve_arch_tuning(from_compiler(cuda_target(90))) is None
     for arch in (80, 86, 89, 120, 121):
-        gt = GPUTarget("cuda", arch, 32)
+        gt = cuda_target(arch)
         target = from_compiler(gt)
         for block_size in (64, 128, 256):
             m1_sched = select_sched(
@@ -9297,7 +9278,7 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_policy() -> None:
 def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills(
     arch: int, block_size: int
 ) -> None:
-    gt = GPUTarget("cuda", arch, 32)
+    gt = cuda_target(arch)
     expect_pdl = arch >= 100
     for rows in (2, 4):
         compiled = _compile_nvidia_and_assert_clean(
@@ -9334,7 +9315,7 @@ def test_nvidia_batched_sparse_variable_trellis_schedule_and_offline_zero_spills
 @pytest.mark.parametrize("arch", [80, 89, 120])
 def test_nvidia_bs256_bm4_down_split_load_occupancy_and_splitk_v2(arch: int) -> None:
     """Verify bs=256 dynamic bm=4 down_proj uses u32.cs (<=128r) and short-K bpr<=2 uses v2.u32."""
-    gt = GPUTarget("cuda", arch, 32)
+    gt = cuda_target(arch)
     # Dynamic-loop bpr=4: non-Split-K bm=4 down_proj splits pair loads into u32.cs (<=128r),
     # while up_proj, bm=2, and Split-K stay on full 64-bit v2.u32.
     for rows in (2, 4):
@@ -9439,7 +9420,7 @@ def test_nvidia_m1_fused_down_tail_coop_schedule_policy() -> None:
     from_compiler = AcceleratorTarget.from_compiler_target
 
     for arch in (80, 86, 89, 120, 121):
-        target = from_compiler(GPUTarget("cuda", arch, 32))
+        target = from_compiler(cuda_target(arch))
         for bs in (64, 128, 256):
             for tk in (2, 3, 6, 8, 9):
                 sched = select_sched(
@@ -9466,7 +9447,7 @@ def test_nvidia_m1_fused_down_tail_coop_schedule_and_offline_zero_spills(
     arch: int, bs: int
 ) -> None:
     """Verify M=1 fused-down cooperative-tail zero-spill offline builds on primary NVIDIA ISAs."""
-    gt = GPUTarget("cuda", arch, 32)
+    gt = cuda_target(arch)
     cases = (
         ((2, False, False), (6, False, False), (6, True, True), (9, True, True))
         if arch == 120
@@ -9630,7 +9611,7 @@ def test_nvidia_trellis_midbatch_avgm_dispatch_and_offline_zero_spills(arch: int
 
     gemv_keys = {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down", "bucket"}
     gluon_keys = {"trellis_gluon_w8a8_up", "trellis_gluon_w8a8_down"}
-    gt = GPUTarget("cuda", arch, 32)
+    gt = cuda_target(arch)
     for rows, num_slots in ((24, 256), (16, 64)):
         compiled = _compile_nvidia_and_assert_clean(
             gt,
@@ -10261,7 +10242,7 @@ def test_parameterized_swiglu_moe_validation_reference_and_faketensor() -> None:
 def test_parameterized_swiglu_moe_compile_hashes_and_offline_targets() -> None:
     # Distinct compile hashes for plain / clamped / clamped+affine, and identical hash reuse
     # across distinct runtime (gate_bound, up_bound, gate_alpha, up_bias) values.
-    target_nv = GPUTarget("cuda", 120, 32)
+    target_nv = cuda_target(120)
     for fmt, gs, rows, key in (
         ("unquantized", 0, 64, "activate"),
         ("convrot_int8", 64, 1, "int8_activate_quant"),
@@ -10338,7 +10319,7 @@ def test_parameterized_swiglu_moe_compile_hashes_and_offline_targets() -> None:
         )
 
     for arch, formats in (("gfx1201", magi2_cases), ("gfx1200", (("convrot_int8", 64, 64),))):
-        target = GPUTarget("hip", arch, 32)
+        target = hip_target(arch)
         for fmt, gs, rows in formats:
             compiled = compile_moe_kernels(
                 target,
@@ -10582,8 +10563,8 @@ def test_gpu_parameterized_swiglu_moe_magi2_shape_compile_opcheck_and_graph() ->
 def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
     sched = moe_contracts
     amd_be = amd_backend.BACKEND
-    gfx1201 = AcceleratorTarget.from_compiler_target(GPUTarget("hip", "gfx1201", 32))
-    sm120 = AcceleratorTarget.from_compiler_target(GPUTarget("cuda", 120, 32))
+    gfx1201 = AcceleratorTarget.from_compiler_target(hip_target("gfx1201"))
+    sm120 = AcceleratorTarget.from_compiler_target(cuda_target(120))
 
     # Balanced multi-chunk sizing keeps chunk count identical while eliminating tiny tail chunks,
     # driven purely by PREFILL_WORKSPACE_BYTES (no 65,535 pair ceiling).
@@ -11367,13 +11348,13 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_down_variable_row_tail_coop() -> No
         )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize(("inter_size", "max_vgprs"), [(256, 64), (512, 64), (768, 84)])
 def test_offline_rdna4_trellis_down_fused_coop_dispatch_and_zero_spills(
     inter_size: int, max_vgprs: int
 ) -> None:
     """Verify RDNA4 cooperative down_fused compile dispatch, 0 spills, and <=64 VGPRs."""
-    gfx1201 = GPUTarget("hip", "gfx1201", 32)
+    gfx1201 = hip_target("gfx1201")
     if inter_size == 256:
         # 1. Pure-Python policy audit across all 12 eligibility boundaries + non-coop compile.
         amd_be = amd_backend.BACKEND
@@ -11425,7 +11406,7 @@ def test_offline_rdna4_trellis_down_fused_coop_dispatch_and_zero_spills(
             (gfx1201, 3, 256, 512, "moe_trellis_int8_dot4_down_fused_amd_kernel"),
             (gfx1201, 9, 256, 1024, "moe_trellis_int8_dot4_down_fused_amd_kernel"),
             (
-                GPUTarget("hip", "gfx1200", 32),
+                hip_target("gfx1200"),
                 9,
                 256,
                 512,
@@ -11473,16 +11454,12 @@ def test_offline_rdna4_trellis_down_fused_coop_dispatch_and_zero_spills(
         )
         down_k = compiled["trellis_int8_gemv_down_fused"]
         assert down_k.metadata.name == "moe_trellis_int8_dot4_down_fused_coop_amd_kernel"
-        amdgcn = down_k.asm["amdgcn"]
-        spill_match = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-        vgpr_match = re.search(r"\.vgpr_count:\s*(\d+)", amdgcn)
-        assert spill_match is not None
-        assert int(spill_match.group(1)) == 0, f"gfx1201 I={inter_size} spilled"
+        _assert_amd_trellis_compiled_kernels({"trellis_int8_gemv_down_fused": down_k}, "gfx1201")
+        vgpr_match = re.search(r"\.vgpr_count:\s*(\d+)", down_k.asm["amdgcn"])
         assert vgpr_match is not None
         assert int(vgpr_match.group(1)) <= max_vgprs, (
             f"gfx1201 I={inter_size} vgpr={vgpr_match.group(1)} > {max_vgprs}"
         )
-        _assert_amd_trellis_compiled_kernels({"trellis_int8_gemv_down_fused": down_k}, "gfx1201")
 
 
 @pytest.mark.gpu
@@ -11764,7 +11741,7 @@ def test_nvidia_m1_fused_up_swiglu_schedule_policy() -> None:
     from_compiler = AcceleratorTarget.from_compiler_target
 
     for arch in (80, 86, 89, 120, 121):
-        target = from_compiler(GPUTarget("cuda", arch, 32))
+        target = from_compiler(cuda_target(arch))
         for bs in (64, 128, 256):
             for act_fn in ("swiglu", "gelu_tanh"):
                 for rows in (1, 2):
@@ -11813,7 +11790,7 @@ def test_nvidia_m1_fused_up_swiglu_schedule_policy() -> None:
 @pytest.mark.parametrize("bs", [64, 128, 256])
 def test_nvidia_m1_fused_up_swiglu_schedule_and_offline_zero_spills(arch: int, bs: int) -> None:
     """Verify M=1 fused SwiGLU up_proj 0-spill / 0-SMEM builds on primary NVIDIA ISAs."""
-    gt = GPUTarget("cuda", arch, 32)
+    gt = cuda_target(arch)
     expect_pdl = arch >= 100
     variant_cases = (
         (
@@ -12563,7 +12540,7 @@ def test_gpu_sm80_plus_trellis_w8a8_batched_pdl_and_router_graph() -> None:
             assert torch.equal(out_r, _call_moe(static_xr, w_g_i8, exp_ids, exp_wts))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
+@REQUIRES_LINUX_HIP
 def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> None:
     """Verify RDNA4 fused up_proj+SwiGLU gating, cliff dodger, 0-spill builds, & wave32 act_q."""
     amd_be = amd_backend.BACKEND
@@ -12571,7 +12548,7 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
 
     # 1. Policy gating across hidden_size, block_size, activation, and sparse vs batched rows.
     for arch in ("gfx1200", "gfx1201"):
-        target = from_compiler(GPUTarget("hip", arch, 32))
+        target = from_compiler(hip_target(arch))
         for rows, num_slots, bs, hidden, act_fn, expect_fused in (
             (1, 16, 256, 1024, "swiglu", True),
             (1, 16, 256, 2048, "swiglu", True),
@@ -12607,7 +12584,7 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
             assert plan.decode_plan.use_fused_up_swiglu is expect_fused
 
     # 2. Wave-cliff dodger keeps neither total waves nor row waves in gfx1201 [2033..2048] mod 2048.
-    gfx1201_target = from_compiler(GPUTarget("hip", "gfx1201", 32))
+    gfx1201_target = from_compiler(hip_target("gfx1201"))
     fused_up_warps = 4
     for inter_size, num_pairs in ((512, 6), (512, 8), (512, 9), (256, 8), (2048, 1)):
         grid_n = amd_be.resolve_trellis_up_swiglu_grid_n(gfx1201_target, inter_size, num_pairs)
@@ -12632,7 +12609,7 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
         ("gfx1200", 2048, 512, 64, torch.bfloat16, False, False, False, 9),
     ):
         compiled = compile_moe_kernels(
-            GPUTarget("hip", arch, 32),
+            hip_target(arch),
             weight_format="convrot_trellis",
             logical_dtype=dtype,
             rows=1,
@@ -12664,13 +12641,12 @@ def test_offline_rdna4_trellis_fused_up_swiglu_and_wave32_activate_quant() -> No
         act_asm = act_k.asm["amdgcn"]
         assert "ds_bpermute_b32" in act_asm
         assert act_k.metadata.shared <= 64
-        if rocm_fences_only_lds():
-            assert "global_inv" not in act_asm
+        assert_lds_only_fences(act_asm, context=f"{arch} int8_activate_quant")
 
     # Exclusions: gelu_tanh and split_k>1 stay on unfused trellis_int8_gemv_up.
     for act_fn, split_k in (("gelu_tanh", 1), ("swiglu", 2)):
         compiled_ex = compile_moe_kernels(
-            GPUTarget("hip", "gfx1201", 32),
+            hip_target("gfx1201"),
             weight_format="convrot_trellis",
             logical_dtype=torch.bfloat16,
             rows=1,
@@ -13025,7 +13001,7 @@ def test_gpu_rdna4_trellis_fused_up_swiglu_variable_row() -> None:
     _assert_rdna4_up_swiglu_compile_and_graph(device)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP compiler is Linux-only")
+@REQUIRES_LINUX_HIP
 def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
     """Verify RDNA4 batched multi-warp policy, cliff dodger, and 0-spill gfx1200/gfx1201 builds."""
     amd_be = amd_backend.BACKEND
@@ -13033,7 +13009,7 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
 
     # 1. Policy routing across block_m=(2, 4), short/lds/general/1w kinds, and M=2..8 batching.
     for arch in ("gfx1200", "gfx1201"):
-        target = from_compiler(GPUTarget("hip", arch, 32))
+        target = from_compiler(hip_target(arch))
         for rows, hidden, inter, bs, exp_bm, exp_up_kind, exp_dn_kind in (
             (2, 2048, 256, 256, 2, "batched_lds", "batched_short"),
             (3, 2048, 512, 256, 4, "batched_lds", "batched_short"),
@@ -13079,7 +13055,7 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
             assert dn_spec.kind == exp_dn_kind
 
     # 2. 2-D wave-cliff dodger keeps neither total waves nor row waves in [2033..2048] mod 2048.
-    gfx1201_target = from_compiler(GPUTarget("hip", "gfx1201", 32))
+    gfx1201_target = from_compiler(hip_target("gfx1201"))
     for out_f, block_n, grid_tiles, nw in (
         (1024, 8, 18, 8),
         (1024, 8, 27, 8),
@@ -13127,7 +13103,7 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
         max_dn_v,
     ) in compile_cases:
         compiled = compile_moe_kernels(
-            GPUTarget("hip", arch, 32),
+            hip_target(arch),
             weight_format="convrot_trellis",
             logical_dtype=dtype,
             rows=rows,
@@ -13146,26 +13122,28 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills() -> None:
         assert up_k.metadata.shared == exp_up_sh
         assert dn_k.metadata.shared == exp_dn_sh
         for k_obj, vgpr_cap in ((up_k, max_up_v), (dn_k, max_dn_v)):
-            amdgcn = k_obj.asm["amdgcn"]
+            amdgcn = assert_amdgcn_clean(
+                k_obj,
+                max_sgpr_spills=0,
+                check_global_scratch=True,
+                context=f"{arch} {k_obj.metadata.name}",
+            )
             vgpr_m = re.search(r"\.vgpr_count:\s*(\d+)", amdgcn)
-            sgpr_spill_m = re.search(r"\.sgpr_spill_count:\s*(\d+)", amdgcn)
             assert vgpr_m is not None
             assert int(vgpr_m.group(1)) <= vgpr_cap, (
                 f"{arch} {k_obj.metadata.name} vgpr={vgpr_m.group(1)} > {vgpr_cap}"
             )
-            assert sgpr_spill_m is not None
-            assert int(sgpr_spill_m.group(1)) == 0
         _assert_amd_trellis_compiled_kernels(compiled, arch)
 
 
 @pytest.mark.parametrize(
     "target",
     [
-        GPUTarget("cuda", 86, 32),
-        GPUTarget("cuda", 121, 32),
+        cuda_target(86),
+        cuda_target(121),
         pytest.param(
-            GPUTarget("hip", "gfx1200", 32),
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="ROCm HIP is Linux-only"),
+            hip_target("gfx1200"),
+            marks=REQUIRES_LINUX_HIP,
         ),
     ],
     ids=["sm86", "sm121", "gfx1200"],

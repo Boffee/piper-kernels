@@ -6,6 +6,7 @@ from typing import Literal
 
 import pytest
 import torch
+from _oracles import standard_dtype_tolerance
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch.nn import functional as F  # noqa: N812
 
@@ -18,14 +19,6 @@ _multi_gpu = pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 
 _DEVICES = [
     pytest.param("cuda", marks=[pytest.mark.gpu, _gpu]),
 ]
-
-
-def _tolerance(dtype: torch.dtype) -> tuple[float, float]:
-    if dtype is torch.bfloat16:
-        return 1e-2, 1e-2
-    if dtype is torch.float16:
-        return 2e-3, 2e-3
-    return 1e-5, 1e-5
 
 
 def _torch_conv1d_ground_truth(
@@ -89,7 +82,7 @@ def test_causal_conv1d_matches_torch_conv1d_and_reference(
         ref = causal_conv1d_reference(x, w_arg, bias, dilation=dilation, activation=activation)
     expected = _torch_conv1d_ground_truth(x, w, bias, dilation=dilation, activation=activation)
 
-    rtol, atol = _tolerance(dtype)
+    rtol, atol = standard_dtype_tolerance(dtype)
     torch.testing.assert_close(actual, ref, rtol=rtol, atol=atol)
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
 
@@ -415,7 +408,7 @@ def test_causal_conv1d_prefill_large_batch(device: str) -> None:
     ref_y = causal_conv1d_reference(x, w, conv_state=ref_state, activation="silu", commit=True)
     got_y = causal_conv1d(x, w, conv_state=state, activation="silu", commit=True)
 
-    atol, rtol = _tolerance(torch.bfloat16)
+    atol, rtol = standard_dtype_tolerance(torch.bfloat16)
     torch.testing.assert_close(got_y, ref_y, atol=atol, rtol=rtol)
     torch.testing.assert_close(state, ref_state, atol=atol, rtol=rtol)
 

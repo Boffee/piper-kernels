@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 import torch
 from _accelerators import trellis_encoder_available
+from _trellis_fixtures import make_trellis_2d, make_trellis_3d
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
@@ -61,40 +62,11 @@ def _make_int8_conv3d(*, device: str = "cpu") -> ConvRotInt8Tensor:
 
 
 def _make_trellis_uniform_widths() -> ConvRotTrellisTensor:
-    rows, blocks, block_size = 8, 4, 16
-    row_offsets = torch.arange(rows + 1, dtype=torch.int32) * 8
-    bitstreams = torch.randint(0, 256, (rows * blocks * 8,), dtype=torch.uint8)
-    block_scales = torch.full((rows, blocks), 0x80, dtype=torch.uint8)
-    scale = torch.full((rows, 1), 0.25, dtype=torch.float32)
-    return ConvRotTrellisTensor.from_quantized(
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        block_size=block_size,
-        group_size=16,
-        logical_dtype=torch.bfloat16,
-    )
+    return make_trellis_2d(8, 64, block_size=16, group_size=16, bytes_per_block=8, seed=101)
 
 
 def _make_trellis_variable_row() -> ConvRotTrellisTensor:
-    rows, blocks, block_size = 8, 4, 16
-    widths = torch.tensor([4, 8, 12, 8, 4, 8, 12, 8], dtype=torch.int32)
-    row_offsets = torch.zeros(rows + 1, dtype=torch.int32)
-    row_offsets[1:] = widths.cumsum(0)
-    total_bytes = int(row_offsets[-1].item()) * blocks
-    bitstreams = torch.randint(0, 256, (total_bytes,), dtype=torch.uint8)
-    block_scales = torch.full((rows, blocks), 0x80, dtype=torch.uint8)
-    scale = torch.full((rows, 1), 0.25, dtype=torch.float32)
-    return ConvRotTrellisTensor.from_quantized(
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        block_size=block_size,
-        group_size=16,
-        logical_dtype=torch.bfloat16,
-    )
+    return make_trellis_2d(8, 64, block_size=16, group_size=16, widths=(4, 8, 12, 8), seed=102)
 
 
 def _assert_zero_copy_storage_round_trip(weight: QuantizedWeight) -> QuantizedWeight:
@@ -963,31 +935,17 @@ def _build_cuda_trellis(
     widths: tuple[int, ...],
     with_act_scale: bool,
 ) -> ConvRotTrellisTensor:
-    gen = torch.Generator().manual_seed(seed)
-    rows, blocks, block_size, group_size = 16, 4, 16, 16
-    block_scales = torch.randint(0x68, 0x98, (rows, blocks), dtype=torch.uint8, generator=gen)
-    scale = torch.rand((rows, 1), generator=gen) * 0.05 + 0.01
     act_scale = torch.tensor(act_val, dtype=torch.float32) if with_act_scale else None
-    widths_t = torch.tensor([widths[i % len(widths)] for i in range(rows)], dtype=torch.int32)
-    row_offsets = torch.zeros((rows + 1,), dtype=torch.int32)
-    row_offsets[1:] = widths_t.cumsum(dim=0)
-    bitstreams = torch.randint(
-        0,
-        256,
-        (int(row_offsets[-1].item()) * blocks,),
-        dtype=torch.uint8,
-        generator=gen,
-    )
-    return ConvRotTrellisTensor.from_quantized(
-        bitstreams,
-        block_scales,
-        scale,
-        row_offsets,
-        block_size=block_size,
-        group_size=group_size,
-        logical_dtype=torch.bfloat16,
+    return make_trellis_2d(
+        16,
+        64,
+        block_size=16,
+        group_size=16,
+        widths=widths,
+        device="cuda",
         act_per_tensor_scale=act_scale,
-    ).to("cuda")
+        seed=seed,
+    )
 
 
 def _assert_trellis_transcode_rejections(
@@ -1111,59 +1069,15 @@ def _make_trellis_3d(
     dtype: torch.dtype = torch.bfloat16,
     device: str = "cpu",
 ) -> ConvRotTrellisTensor:
-    gen = torch.Generator().manual_seed(409)
-    bs_chunks: list[torch.Tensor] = []
-    block_scales_list: list[torch.Tensor] = []
-    scale_list: list[torch.Tensor] = []
-    row_offsets_list: list[torch.Tensor] = []
-    slot_offsets_list: list[int] = []
-    cursor = 0
-    for slot in range(num_slots):
-        widths_pattern = widths_per_slot[slot % len(widths_per_slot)]
-        widths = torch.tensor(
-            [widths_pattern[row % len(widths_pattern)] for row in range(out_features)],
-            dtype=torch.int32,
-        )
-        row_offsets = torch.zeros((out_features + 1,), dtype=torch.int32)
-        row_offsets[1:] = widths.cumsum(dim=0)
-        slot_bytes = int(row_offsets[-1].item()) * blocks
-        bits = torch.randint(0, 256, (slot_bytes,), dtype=torch.uint8, generator=gen)
-        bscales = torch.randint(
-            0x68, 0x98, (out_features, blocks), dtype=torch.uint8, generator=gen
-        )
-        sc = torch.rand((out_features, 1), generator=gen, dtype=torch.float32) * 0.05 + 0.01
-        slot_offsets_list.append(cursor)
-        cursor += slot_bytes
-        bs_chunks.append(bits)
-        block_scales_list.append(bscales)
-        scale_list.append(sc)
-        row_offsets_list.append(row_offsets)
-    bitstreams = torch.cat(bs_chunks) if bs_chunks else torch.empty((0,), dtype=torch.uint8)
-    block_scales = (
-        torch.stack(block_scales_list)
-        if block_scales_list
-        else torch.empty((0, out_features, blocks), dtype=torch.uint8)
-    )
-    scale = (
-        torch.stack(scale_list)
-        if scale_list
-        else torch.empty((0, out_features, 1), dtype=torch.float32)
-    )
-    row_offsets = (
-        torch.stack(row_offsets_list)
-        if row_offsets_list
-        else torch.empty((0, out_features + 1), dtype=torch.int32)
-    )
-    slot_offsets = torch.tensor(slot_offsets_list, dtype=torch.int64)
-    return ConvRotTrellisTensor.from_quantized(
-        bitstreams.to(device),
-        block_scales.to(device),
-        scale.to(device),
-        row_offsets.to(device),
+    return make_trellis_3d(
+        num_slots,
+        out_features,
+        blocks * block_size,
         block_size=block_size,
         group_size=group_size,
-        logical_dtype=dtype,
-        slot_offsets=slot_offsets.to(device),
+        widths_per_slot=widths_per_slot,
+        dtype=dtype,
+        device=device,
     )
 
 
@@ -2426,20 +2340,17 @@ def _make_uniform_trellis_3d(
     device: str = "cpu",
     seed: int = 501,
 ) -> ConvRotTrellisTensor:
-    gen = torch.Generator().manual_seed(seed)
-    row_bytes = blocks_per_row * bytes_per_block
-    bs = torch.randint(0, 256, (num_slots, rows, row_bytes), dtype=torch.uint8, generator=gen).to(
-        device
-    )
-    bscales = torch.randint(
-        1, 64, (num_slots, rows, blocks_per_row), dtype=torch.uint8, generator=gen
-    ).to(device)
-    scale = (torch.rand((num_slots, rows, 1), dtype=torch.float32, generator=gen) * 0.05 + 0.01).to(
-        device
-    )
-    return ConvRotTrellisTensor.from_storage(
-        {"bitstreams": bs, "block_scales": bscales, "scale": scale},
-        {"block_size": block_size, "group_size": group_size, "dtype": dtype},
+    return make_trellis_3d(
+        num_slots,
+        rows,
+        blocks_per_row * block_size,
+        block_size=block_size,
+        group_size=group_size,
+        bytes_per_block=bytes_per_block,
+        uniform_3d=True,
+        dtype=dtype,
+        device=device,
+        seed=seed,
     )
 
 

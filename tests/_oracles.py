@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
+from typing import TypeVar
 
 import torch
 from torch.nn import functional as F  # noqa: N812
+from torch.profiler import ProfilerActivity, profile
+from torch.utils._python_dispatch import TorchDispatchMode
+
+_T = TypeVar("_T")
 
 
 def _rotate_groups_butterfly(value: torch.Tensor, group_size: int) -> torch.Tensor:
@@ -69,3 +75,71 @@ def dynamic_quantize_rows(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     scale = (value.float().abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
     qdata = (value.float() / scale).round().clamp(-128, 127).to(torch.int8)
     return qdata, scale
+
+
+def make_rope(
+    seq_len: int,
+    rotary_dim: int,
+    *,
+    device: torch.device | str = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build contiguous ``(cos, sin)`` RoPE tables of shape ``(seq_len, rotary_dim)``."""
+    pos = torch.arange(seq_len, device=device, dtype=torch.float32)[:, None]
+    inv = torch.linspace(0.01, 0.25, rotary_dim // 2, device=device, dtype=torch.float32)[None, :]
+    angles = pos * inv
+    cos = torch.cat((angles.cos(), angles.cos()), dim=-1).to(dtype).contiguous()
+    sin = torch.cat((angles.sin(), angles.sin()), dim=-1).to(dtype).contiguous()
+    return cos, sin
+
+
+def standard_dtype_tolerance(dtype: torch.dtype) -> tuple[float, float]:
+    """Return ``(rtol, atol)`` tolerances for standard BF16/FP16/FP32 kernel parity tests."""
+    if dtype is torch.bfloat16:
+        return 1e-2, 1e-2
+    if dtype is torch.float16:
+        return 2e-3, 2e-3
+    return 1e-5, 1e-5
+
+
+class InputCastCounter(TorchDispatchMode):
+    """Count floating-point dtype conversions of a tracked dense input tensor."""
+
+    def __init__(self, target: torch.Tensor) -> None:
+        super().__init__()
+        self._target_id = id(target)
+        self.count = 0
+
+    def __torch_dispatch__(
+        self,
+        func: Callable[..., _T],
+        types: tuple[type, ...],
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> _T:
+        if (
+            func in (torch.ops.aten._to_copy.default, torch.ops.aten.to.dtype)
+            and args
+            and id(args[0]) == self._target_id
+        ):
+            self.count += 1
+        return func(*args, **(kwargs or {}))
+
+
+def profile_allocations(fn: Callable[[], torch.Tensor]) -> tuple[torch.Tensor, int, int]:
+    """Return ``(result, max_single_alloc_bytes, total_alloc_bytes)`` across CPU and device."""
+    with (
+        torch.inference_mode(),
+        profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof,
+    ):
+        result = fn()
+    events = prof.events()
+    max_alloc = max(
+        (max(event.self_cpu_memory_usage, event.self_device_memory_usage) for event in events),
+        default=0,
+    )
+    total_alloc = sum(
+        max(0, event.self_cpu_memory_usage) + max(0, event.self_device_memory_usage)
+        for event in events
+    )
+    return result, int(max_alloc), int(total_alloc)

@@ -1,7 +1,5 @@
 """Offline AMD matrix-instruction coverage; runtime tests live in test_amd."""
 
-import re
-import sys
 from dataclasses import replace
 from functools import partial
 
@@ -10,7 +8,13 @@ import torch
 import triton
 from _accelerators import rocm_fences_only_lds
 from _compile_matrix import arch_covering_params
-from triton.backends.compiler import GPUTarget
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    assert_amdgcn_clean,
+    assert_lds_only_fences,
+    compile_and_assert_zero_spills,
+    hip_target,
+)
 from triton.compiler import ASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
@@ -24,7 +28,7 @@ from piper_kernels.weights._convrot.int8 import triton as kernels_weights
 
 amd_backend = amd_backend_mod.BACKEND
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
+pytestmark = REQUIRES_LINUX_HIP
 
 
 @pytest.mark.parametrize(
@@ -70,7 +74,7 @@ def test_amd_paired_projection_compiles_to_matrix_instructions(architecture, ali
     )
     compiled = triton.compile(
         source,
-        target=GPUTarget("hip", architecture, 32),
+        target=hip_target(architecture),
         options={
             "num_warps": plan.gemm_num_warps,
             "num_stages": plan.gemm_num_stages,
@@ -117,7 +121,7 @@ def _compile_rdna4_projection(architecture, plan, *, aligned_nk, group_m, option
     )
     return triton.compile(
         source,
-        target=GPUTarget("hip", architecture, 32),
+        target=hip_target(architecture),
         options={
             "num_warps": plan.gemm_num_warps,
             "num_stages": plan.gemm_num_stages,
@@ -242,20 +246,18 @@ def test_gfx1201_production_gemm_rules_compile_without_spills(
         },
         attrs=ptr_attrs,
     )
-    compiled = triton.compile(
+    compiled = compile_and_assert_zero_spills(
         source,
-        target=GPUTarget("hip", "gfx1201", 32),
-        options={
+        hip_target(),
+        {
             "num_warps": cfg.num_warps,
             "num_stages": cfg.num_stages,
             **amd.gemm_compiler_options(),
         },
+        max_sgpr_spills=0,
+        context=(cfg, aligned_nk),
     )
-    amdgcn = compiled.asm["amdgcn"]
-    assert "v_wmma_i32" in amdgcn
-    assert ".vgpr_spill_count: 0" in amdgcn, (cfg, aligned_nk)
-    assert ".sgpr_spill_count: 0" in amdgcn, (cfg, aligned_nk)
-    assert ".private_segment_fixed_size: 0" in amdgcn, (cfg, aligned_nk)
+    assert "v_wmma_i32" in compiled.asm["amdgcn"]
 
 
 def test_amd_activated_preparation_policy_matches_across_rdna4():
@@ -336,15 +338,14 @@ def test_amd_activated_preparation_compiles(architecture, width, dtype, activati
         constexprs=constants,
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
     )
-    compiled = triton.compile(
+    compiled = compile_and_assert_zero_spills(
         source,
-        target=GPUTarget("hip", architecture, 32),
-        options={
+        hip_target(architecture),
+        {
             "num_warps": plan.fused_num_warps,
             **amd_compiler_workarounds.lds_only_fence_options(True),
         },
     )
-    assert compiled.asm["hsaco"]
     assert "ds_bpermute_b32" in compiled.asm["amdgcn"]
     assert compiled.metadata.shared <= 64
     # BF16 inputs are widened on load; rotated/activated values stay FP32
@@ -353,8 +354,6 @@ def test_amd_activated_preparation_compiles(architecture, width, dtype, activati
     if activation == "gelu_tanh":
         assert "ocml_tanh" not in compiled.asm["llir"]
         assert "v_exp_f32" in compiled.asm["amdgcn"]
-    assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
-    assert ".private_segment_fixed_size: 0" in compiled.asm["amdgcn"]
 
     if static:
         assert "tt.reduce" not in compiled.asm["ttir"]
@@ -419,19 +418,16 @@ def _assert_amd_split_k_compiles_without_spills(
         "has_affine": has_affine,
         "use_warp32": True,
     }
-    compiled = triton.compile(
+    compiled = compile_and_assert_zero_spills(
         ASTSource(
             kernels_weights.convrot_int8_rotate_quantize_split_k_kernel,
             signature,
             constexprs=constexprs,
         ),
-        target=GPUTarget("hip", architecture, 32),
-        options={"num_warps": 4},
+        hip_target(architecture),
+        {"num_warps": 4},
     )
-    assert compiled.asm["hsaco"]
     assert "arith.truncf" not in compiled.asm["ttir"]
-    assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
-    assert ".private_segment_fixed_size: 0" in compiled.asm["amdgcn"]
     if activation == "gelu_tanh":
         assert "ocml_tanh" not in compiled.asm["llir"]
     if static:
@@ -440,7 +436,7 @@ def _assert_amd_split_k_compiles_without_spills(
 
 @pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
 def test_amd_split_k_quantize_rows_compiles_without_spills(architecture):
-    compiled = triton.compile(
+    compile_and_assert_zero_spills(
         ASTSource(
             kernels_weights.convrot_int8_quantize_split_k_rows_kernel,
             {
@@ -458,12 +454,9 @@ def test_amd_split_k_quantize_rows_compiles_without_spills(architecture):
                 "accelerator_backend": "hip",
             },
         ),
-        target=GPUTarget("hip", architecture, 32),
-        options={"num_warps": 4},
+        hip_target(architecture),
+        {"num_warps": 4},
     )
-    assert compiled.asm["hsaco"]
-    assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
-    assert ".private_segment_fixed_size: 0" in compiled.asm["amdgcn"]
 
 
 @pytest.mark.parametrize(
@@ -489,7 +482,7 @@ def _assert_amd_streaming_rows_compiles_without_spills(
     is_clamped: bool = False,
     has_affine: bool = False,
 ) -> None:
-    compiled = triton.compile(
+    compiled = compile_and_assert_zero_spills(
         ASTSource(
             kernels_weights.convrot_int8_rotate_quantize_streaming_rows_kernel,
             {
@@ -514,13 +507,10 @@ def _assert_amd_streaming_rows_compiles_without_spills(
                 "use_warp32": True,
             },
         ),
-        target=GPUTarget("hip", architecture, 32),
-        options={"num_warps": 8},
+        hip_target(architecture),
+        {"num_warps": 8},
     )
-    assert compiled.asm["hsaco"]
     assert "arith.truncf" not in compiled.asm["ttir"]
-    assert ".vgpr_spill_count: 0" in compiled.asm["amdgcn"]
-    assert ".private_segment_fixed_size: 0" in compiled.asm["amdgcn"]
     if activation == "gelu_tanh":
         assert "ocml_tanh" not in compiled.asm["llir"]
 
@@ -610,21 +600,18 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
             (10,): [["tt.divisibility", 16]],
         },
     )
-    compiled = triton.compile(
+    compiled = compile_and_assert_zero_spills(
         source,
-        target=GPUTarget("hip", "gfx1201", 32),
-        options={
+        hip_target(),
+        {
             "num_warps": 8,
             "num_stages": 2,
             **amd.gemm_compiler_options(),
         },
+        check_lds_only_fences=True,
     )
     asm = compiled.asm["amdgcn"]
     assert "v_wmma_i32" in asm
-    assert ".vgpr_spill_count: 0" in asm
-    assert ".private_segment_fixed_size: 0" in asm
-    if rocm_fences_only_lds():
-        assert "global_inv" not in asm
     if fuse_swiglu:
         assert "v_exp_f32" in asm
         assert "v_rcp_f32" in asm
@@ -677,21 +664,21 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
     )
     compiled = triton.compile(
         source,
-        target=GPUTarget("hip", "gfx1201", 32),
+        target=hip_target(),
         options={
             "num_warps": 8,
             "num_stages": 2,
             **amd.gemm_compiler_options(),
         },
     )
-    asm = compiled.asm["amdgcn"]
-    assert "v_wmma_i32" in asm
+    assert "v_wmma_i32" in compiled.asm["amdgcn"]
     if rocm_fences_only_lds():
-        assert "global_inv" not in asm
-        match = re.search(r"\.vgpr_spill_count:\s*(\d+)", asm)
-        assert match is not None
-        spills = int(match.group(1))
-        assert spills == 0 if (block_n == 128 or not reusable) else spills <= 16
+        assert_amdgcn_clean(
+            compiled,
+            max_vgpr_spills=0 if (block_n == 128 or not reusable) else 16,
+            max_private_scratch_bytes=None,
+            check_lds_only_fences=True,
+        )
 
 
 def _compile_amd_splitk_kernels(
@@ -736,7 +723,8 @@ def _compile_amd_splitk_kernels(
         paired=paired,
         split_k=split_k,
     )
-    hip_target = GPUTarget("hip", architecture, warp_size)
+    assert warp_size == 32
+    gpu_target = hip_target(architecture)
     matmul_compiled = triton.compile(
         ASTSource(
             kernels.int8_gemm_splitk_kernel,
@@ -761,7 +749,7 @@ def _compile_amd_splitk_kernels(
                 "accumulator_seed": accumulator_seed,
             },
         ),
-        target=hip_target,
+        target=gpu_target,
         options={
             "num_warps": plan.gemm_num_warps,
             "num_stages": plan.gemm_num_stages,
@@ -793,35 +781,10 @@ def _compile_amd_splitk_kernels(
                 "explicit_bias_fma": False,
             },
         ),
-        target=hip_target,
+        target=gpu_target,
         options={"num_warps": 4},
     )
     return {"splitk_matmul": matmul_compiled, "splitk_reduce": reduce_compiled}
-
-
-def _assert_amd_splitk_zero_spills(
-    architecture: str,
-    compiled: dict[str, triton.compiler.CompiledKernel],
-) -> None:
-    # gfx1201 splitk_matmul inherits pre-existing 647-909 VGPR spills from the
-    # shared (16, 64, 256) WMMA schedule, which is tracked outside Phase 1 cleanup.
-    checked = (
-        ("splitk_reduce",) if architecture == "gfx1201" else ("splitk_matmul", "splitk_reduce")
-    )
-    for name in checked:
-        amdgcn = compiled[name].asm["amdgcn"]
-        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-        assert vgpr_spills is not None, f"missing .vgpr_spill_count in {architecture} {name}"
-        assert int(vgpr_spills.group(1)) == 0, (
-            f"{architecture} {name} spilled {vgpr_spills.group(1)} VGPRs"
-        )
-        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-        assert priv_size is not None, (
-            f"missing .private_segment_fixed_size in {architecture} {name}"
-        )
-        assert int(priv_size.group(1)) == 0, (
-            f"{architecture} {name} reserved private_segment {priv_size.group(1)}"
-        )
 
 
 @pytest.mark.parametrize(
@@ -860,9 +823,14 @@ def test_amd_splitk_kernels_compile_to_matrix_instructions(
     assert set(compiled) == {"splitk_matmul", "splitk_reduce"}
     amdgcn = compiled["splitk_matmul"].asm["amdgcn"]
     assert "v_wmma_i32" in amdgcn
-    _assert_amd_splitk_zero_spills(architecture, compiled)
-    if rocm_fences_only_lds():
-        assert "global_inv" not in amdgcn
+    assert_lds_only_fences(amdgcn, context=f"{architecture} splitk_matmul")
+    # gfx1201 splitk_matmul inherits pre-existing 647-909 VGPR spills from the
+    # shared (16, 64, 256) WMMA schedule, which is tracked outside Phase 1 cleanup.
+    checked = (
+        ("splitk_reduce",) if architecture == "gfx1201" else ("splitk_matmul", "splitk_reduce")
+    )
+    for name in checked:
+        assert_amdgcn_clean(compiled[name], context=f"{architecture} {name}")
 
 
 def test_gfx1201_seeded_splitk_kernel_compiles() -> None:
@@ -876,7 +844,7 @@ def test_gfx1201_seeded_splitk_kernel_compiles() -> None:
     )
     assert set(compiled) == {"splitk_matmul", "splitk_reduce"}
     assert "v_wmma_i32" in compiled["splitk_matmul"].asm["amdgcn"]
-    _assert_amd_splitk_zero_spills("gfx1201", compiled)
+    assert_amdgcn_clean(compiled["splitk_reduce"], context="gfx1201 splitk_reduce")
 
 
 @pytest.mark.parametrize(
@@ -936,24 +904,16 @@ def test_amd_multi_projection_compiles_without_spills(
     aligned_nk: bool,
 ) -> None:
     compiled = _compile.compile_int8_multi_kernel(
-        GPUTarget("hip", architecture, 32),
+        hip_target(architecture),
         rows=rows,
         num_projs=num_projs,
         input_dtype=torch.bfloat16,
         bias_dtype=bias_dtype,
         aligned_nk=aligned_nk,
     )
-    amdgcn = compiled.asm["amdgcn"]
-    vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-    assert vgpr_spills is not None
-    assert int(vgpr_spills.group(1)) == 0
-    priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-    assert priv_size is not None
-    assert int(priv_size.group(1)) == 0
+    amdgcn = assert_amdgcn_clean(compiled, check_lds_only_fences=True)
     if rows > 2:
         assert "v_wmma_i32" in amdgcn
-    if rocm_fences_only_lds():
-        assert "global_inv" not in amdgcn
 
 
 _AMD_WAVE32_ROTATE_QUANTIZE_CASES = (
@@ -1013,23 +973,18 @@ def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
         },
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
     )
-    compiled = triton.compile(
+    compiled = compile_and_assert_zero_spills(
         source,
-        target=GPUTarget("hip", architecture, 32),
-        options={
+        hip_target(architecture),
+        {
             "num_warps": chunk_size // 256,
             **amd_compiler_workarounds.lds_only_fence_options(True),
         },
+        check_lds_only_fences=True,
     )
-    amdgcn = compiled.asm["amdgcn"]
-    assert compiled.asm["hsaco"]
-    assert "ds_bpermute_b32" in amdgcn
+    assert "ds_bpermute_b32" in compiled.asm["amdgcn"]
     assert "sizePerThread = [1], threadsPerWarp = [32]" in compiled.asm["ttgir"]
     assert compiled.metadata.shared <= 64
-    assert ".vgpr_spill_count: 0" in amdgcn
-    assert ".private_segment_fixed_size: 0" in amdgcn
-    if rocm_fences_only_lds():
-        assert "global_inv" not in amdgcn
 
 
 _AMD_WAVE32_FUSED_NORM_CASES = (
@@ -1169,20 +1124,15 @@ def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
         attrs={(i,): [["tt.divisibility", 16]] for i in range(8)},
     )
     tile_elems = block_g * block_k
-    compiled = triton.compile(
+    compiled = compile_and_assert_zero_spills(
         source,
-        target=GPUTarget("hip", architecture, 32),
-        options={
+        hip_target(architecture),
+        {
             "num_warps": tile_elems // 256,
             **amd_compiler_workarounds.lds_only_fence_options(True),
         },
+        check_lds_only_fences=True,
     )
-    amdgcn = compiled.asm["amdgcn"]
-    assert compiled.asm["hsaco"]
-    assert "ds_bpermute_b32" in amdgcn
+    assert "ds_bpermute_b32" in compiled.asm["amdgcn"]
     assert "sizePerThread = [1], threadsPerWarp = [32]" in compiled.asm["ttgir"]
     assert compiled.metadata.shared <= 64
-    assert ".vgpr_spill_count: 0" in amdgcn
-    assert ".private_segment_fixed_size: 0" in amdgcn
-    if rocm_fences_only_lds():
-        assert "global_inv" not in amdgcn

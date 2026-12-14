@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from typing import Any, cast
+from typing import Any
 
 import pytest
 import torch
+from _trellis_fixtures import make_trellis_3d
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
-from triton import knobs as triton_knobs
 
 from piper_kernels.ops import (
     MoERouterScoring,
@@ -27,27 +26,6 @@ from piper_kernels.ops._moe_router.reference import (
     moe_router_topk_reference,
 )
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
-
-
-@contextmanager
-def _capture_triton_launches() -> Iterator[list[str]]:
-    launched: list[str] = []
-    runtime_knobs = cast(Any, triton_knobs.runtime)
-    prev_hook = runtime_knobs.launch_enter_hook
-
-    def _hook(meta: object) -> None:
-        get_fn = getattr(meta, "get", None)
-        if callable(get_fn):
-            data = get_fn()
-            if isinstance(data, dict) and "name" in data:
-                launched.append(str(data["name"]))
-
-    runtime_knobs.launch_enter_hook = _hook
-    try:
-        yield launched
-    finally:
-        runtime_knobs.launch_enter_hook = prev_hook
-
 
 # ---------------------------------------------------------------------------
 # Portable CPU / meta / FakeTensor reference and contract tests
@@ -1101,7 +1079,7 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
     def _run_and_capture(fn: Any) -> tuple[tuple[torch.Tensor, torch.Tensor], list[str]]:
         fn()
         torch.cuda.synchronize()
-        with _capture_triton_launches() as launched:
+        with capture_triton_launches() as launched:
             out = fn()
             torch.cuda.synchronize()
         return out, launched
@@ -1508,7 +1486,7 @@ def test_gpu_m1_wide_k_and_paired_shared_gate_regimes(
     # Warm up compilation, then verify 2-stage Split-K SIMT + Stage-2 launch and reference parity.
     moe_router(x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw)
     torch.cuda.synchronize()
-    with _capture_triton_launches() as launched:
+    with capture_triton_launches() as launched:
         ids, wts = moe_router(
             x, w, top_k=top_k, scoring=scoring, correction_bias=corr, shared_gate_weight=sw
         )
@@ -1685,7 +1663,7 @@ def test_gpu_prepare_for_parity_and_launches(m: int, hidden_size: int, group_siz
     # Warm up compilation, then capture launches for quantized prepare_for.
     _ = moe_router(x, w, top_k=top_k, shared_gate_weight=sw, prepare_for=q_gate_up)
     torch.cuda.synchronize()
-    with _capture_triton_launches() as launched:
+    with capture_triton_launches() as launched:
         ids, wts, prep = moe_router(x, w, top_k=top_k, shared_gate_weight=sw, prepare_for=q_gate_up)
         torch.cuda.synchronize()
 
@@ -1878,29 +1856,16 @@ def test_gpu_prepare_for_composes_with_moe_ffn_and_linear() -> None:
     )
 
     def _make_synthetic_trellis_3d(out_features: int, in_features: int) -> ConvRotTrellisTensor:
-        num_slots = num_experts + 1
-        blocks = in_features // 256
-        bpb = 128  # 4 bits/weight * 256 / 8
-        row_offsets = (
-            torch.arange(out_features + 1, dtype=torch.int32, device=device)
-            .mul(bpb)
-            .unsqueeze(0)
-            .expand(num_slots, out_features + 1)
-            .contiguous()
-        )
-        slot_bytes = out_features * bpb * blocks
-        slot_offsets = torch.arange(num_slots, dtype=torch.int64, device=device) * slot_bytes
-        return ConvRotTrellisTensor.from_quantized(
-            torch.randint(0, 256, (num_slots * slot_bytes,), dtype=torch.uint8, device=device),
-            torch.randint(
-                1, 120, (num_slots, out_features, blocks), dtype=torch.uint8, device=device
-            ),
-            torch.full((num_slots, out_features, 1), 0.005, dtype=torch.float32, device=device),
-            row_offsets,
-            slot_offsets=slot_offsets,
+        return make_trellis_3d(
+            num_experts + 1,
+            out_features,
+            in_features,
             block_size=256,
             group_size=256,
-            logical_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
+            device=device,
+            block_scale_range=(1, 120),
+            seed=2001 + out_features,
         )
 
     for gu_q, dn_q in (

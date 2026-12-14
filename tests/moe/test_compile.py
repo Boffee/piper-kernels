@@ -5,12 +5,12 @@ from __future__ import annotations
 import pytest
 import torch
 import triton
-from _accelerators import trellis_moe_available
+from _accelerators import convrot_int8_w8a8_available
 
 from piper_kernels.ops._moe.contracts import max_bucket_tiles, select_bucket_num_warps
 from piper_kernels.ops._moe.kernels import moe_bucket_tokens_kernel
 
-_TRELLIS_MOE_GPU_AVAILABLE = trellis_moe_available()
+_TRELLIS_MOE_GPU_AVAILABLE = convrot_int8_w8a8_available()
 
 
 @pytest.mark.gpu

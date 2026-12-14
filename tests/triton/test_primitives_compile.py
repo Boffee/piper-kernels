@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import sys
-
 import pytest
 import triton
 import triton.language as tl
-from triton.backends.compiler import GPUTarget
+from _compile_resources import REQUIRES_LINUX_HIP, cuda_target, hip_target
 from triton.compiler import ASTSource
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -20,8 +18,6 @@ from piper_kernels._triton.primitives import (
     gdc_wait,
     round_to_int8,
 )
-
-_HIP = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 
 
 @triton.jit
@@ -57,7 +53,7 @@ def test_arrive_last_cta_nvidia_ptx_lowers_cg_barrier_and_acq_rel_atomic(
                 "reset_on_last": reset_on_last,
             },
         ),
-        target=GPUTarget("cuda", arch, 32),
+        target=cuda_target(arch),
         options={"num_warps": 4},
     )
     ptx = compiled.asm["ptx"]
@@ -75,7 +71,7 @@ def test_arrive_last_cta_nvidia_ptx_lowers_cg_barrier_and_acq_rel_atomic(
         assert "exch.b32" not in ptx
 
 
-@_HIP
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize("reset_on_last", [False, True])
 def test_arrive_last_cta_amd_amdgcn_drains_global_stores_before_barrier_and_atomic(
@@ -91,7 +87,7 @@ def test_arrive_last_cta_amd_amdgcn_drains_global_stores_before_barrier_and_atom
                 "reset_on_last": reset_on_last,
             },
         ),
-        target=GPUTarget("hip", arch, 32),
+        target=hip_target(arch),
         options={"num_warps": 4, **lds_only_fence_options(True)},
     )
     amdgcn = compiled.asm["amdgcn"]
@@ -145,15 +141,13 @@ def test_round_to_int8_nvidia_ptx_uses_hardware_rne(
             constexprs={"symmetric": symmetric},
         )
     )
-    ptx = triton.compile(src, target=GPUTarget("cuda", arch, 32), options={"num_warps": 4}).asm[
-        "ptx"
-    ]
+    ptx = triton.compile(src, target=cuda_target(arch), options={"num_warps": 4}).asm["ptx"]
     assert "0f4b400000" in ptx.lower()
     assert "setp.ge.f32" not in ptx
     assert "selp.f32" not in ptx
 
 
-@_HIP
+@REQUIRES_LINUX_HIP
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize("symmetric", [False, True])
 @pytest.mark.parametrize("dialect", ["triton", "gluon"])
@@ -173,9 +167,7 @@ def test_round_to_int8_amd_amdgcn_uses_hardware_rne(
             constexprs={"symmetric": symmetric},
         )
     )
-    amdgcn = triton.compile(src, target=GPUTarget("hip", arch, 32), options={"num_warps": 4}).asm[
-        "amdgcn"
-    ]
+    amdgcn = triton.compile(src, target=hip_target(arch), options={"num_warps": 4}).asm["amdgcn"]
     assert "0x4b400000" in amdgcn.lower()
     assert "v_med3_num_f32" in amdgcn
     assert "v_cndmask" not in amdgcn
@@ -194,7 +186,7 @@ def _gluon_gdc_probe_kernel(ptr, enabled: gl.constexpr):
 def test_gluon_gdc_primitives_nvidia_ptx_lowering() -> None:
     enabled_ptx = triton.compile(
         GluonASTSource(_gluon_gdc_probe_kernel, {"ptr": "*fp32"}, constexprs={"enabled": True}),
-        target=GPUTarget("cuda", 120, 32),
+        target=cuda_target(120),
         options={"num_warps": 4},
     ).asm["ptx"]
     assert "griddepcontrol.wait" in enabled_ptx
@@ -202,7 +194,7 @@ def test_gluon_gdc_primitives_nvidia_ptx_lowering() -> None:
 
     disabled_ptx = triton.compile(
         GluonASTSource(_gluon_gdc_probe_kernel, {"ptr": "*fp32"}, constexprs={"enabled": False}),
-        target=GPUTarget("cuda", 89, 32),
+        target=cuda_target(89),
         options={"num_warps": 4},
     ).asm["ptx"]
     assert "griddepcontrol" not in disabled_ptx

@@ -6,12 +6,13 @@ import math
 
 import pytest
 import torch
-import triton
 from _accelerators import (
     convrot_int8_dense_projection_available,
     convrot_int8_sparse_output_available,
     piper_attention_native_available,
 )
+from _oracles import make_rope
+from _triton_inspection import capture_triton_launches
 
 from piper_kernels.attention import SparsePiperAttention, projected_attention
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -27,28 +28,6 @@ _REQUIRES_CONVROT_SPARSE = pytest.mark.skipif(
     not convrot_int8_sparse_output_available(128),
     reason="fused ConvRot INT8 sparse Piper GPU required",
 )
-
-
-def _make_rope(
-    seq: int, head_dim: int, *, device: torch.device, dtype: torch.dtype
-) -> tuple[torch.Tensor, torch.Tensor]:
-    pos = torch.arange(seq, device=device, dtype=torch.float32)[:, None]
-    inv = torch.linspace(0.01, 0.25, head_dim // 2, device=device, dtype=torch.float32)[None, :]
-    angles = pos * inv
-    cos = torch.cat((angles.cos(), angles.cos()), dim=-1).to(dtype).contiguous()
-    sin = torch.cat((angles.sin(), angles.sin()), dim=-1).to(dtype).contiguous()
-    return cos, sin
-
-
-def _record_triton_launches() -> tuple[list[str], object]:
-    launches: list[str] = []
-
-    def _hook(metadata: object) -> None:
-        data = metadata.get() if hasattr(metadata, "get") else metadata  # type: ignore[union-attr]
-        if isinstance(data, dict) and "name" in data:
-            launches.append(str(data["name"]))
-
-    return launches, _hook
 
 
 def test_attn_gate_validation_meta_autograd_and_aliasing() -> None:
@@ -340,7 +319,7 @@ def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
     wo = ConvRotInt8Tensor.from_hp(wo_hp, group_size=64)
     q_norm = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     k_norm = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
-    cos, sin = _make_rope(seq, head_dim, device=x.device, dtype=x.dtype)
+    cos, sin = make_rope(seq, head_dim, device=x.device, dtype=x.dtype)
     sinks = torch.tensor([1.5, 18.0, -math.inf, 2.0], device="cuda", dtype=torch.float32)
     attn_gate = (
         torch.randn(batch, hq, seq, gate_last_dim, device="cuda", dtype=torch.bfloat16) * 2.5
@@ -348,10 +327,8 @@ def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
     attn_gate[:, :32, 0] = -1000.0
     attn_gate[:, :32, 3] = 1000.0
 
-    launches, hook = _record_triton_launches()
     with torch.inference_mode():
-        triton.knobs.runtime.launch_enter_hook.add(hook)
-        try:
+        with capture_triton_launches() as launches:
             fast_out = projected_attention(
                 x,
                 wq,
@@ -369,8 +346,6 @@ def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
                 attn_gate=attn_gate,
             )
             torch.cuda.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(hook)
         assert any("convrot_int8_rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
         assert any("piper" in name for name in launches)
 
@@ -480,7 +455,7 @@ def test_gpu_convrot_int8_dense_attn_gate_dtypes_broadcast_extremes_and_aliasing
     wo = ConvRotInt8Tensor.from_hp(wo_hp, group_size=64)
     qn = torch.ones(head_dim, device="cuda", dtype=dtype)
     kn = torch.ones(head_dim, device="cuda", dtype=dtype)
-    cos, sin = _make_rope(seq, head_dim, device=x.device, dtype=dtype)
+    cos, sin = make_rope(seq, head_dim, device=x.device, dtype=dtype)
 
     # Broadcast expand view (stride(3) == 0) + extreme values (-inf, +inf, -1000, +1000, 0).
     base_g = torch.randn(batch, seq, hq, 1, device="cuda", dtype=gate_dtype) * 2.0
@@ -602,7 +577,7 @@ def test_gpu_convrot_int8_dense_attn_gate_two_pass_wide_row(gate_last_dim: int) 
     wo = ConvRotInt8Tensor.from_hp(wo_hp, group_size=64)
     qn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     kn = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
-    cos, sin = _make_rope(seq, head_dim, device=x.device, dtype=x.dtype)
+    cos, sin = make_rope(seq, head_dim, device=x.device, dtype=x.dtype)
     gate = torch.randn(batch, seq, hq, gate_last_dim, device="cuda", dtype=torch.bfloat16) * 2.0
 
     with torch.inference_mode():
@@ -661,7 +636,7 @@ def test_gpu_projected_attention_convrot_int8_sparse_attn_gate(
     wo = ConvRotInt8Tensor.from_hp(wo_hp, group_size=64)
     q_norm = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
     k_norm = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16)
-    cos, sin = _make_rope(seq, head_dim, device=x.device, dtype=x.dtype)
+    cos, sin = make_rope(seq, head_dim, device=x.device, dtype=x.dtype)
     sp = SparsePiperAttention((0.5, 0.5, 1.0, 1.0), routing="minmax")
     sinks = torch.tensor([1.0, 15.0, -math.inf, 0.5], device="cuda", dtype=torch.float32)
     attn_gate = (
@@ -673,10 +648,8 @@ def test_gpu_projected_attention_convrot_int8_sparse_attn_gate(
     )
     cg_w = ConvRotInt8Tensor.from_hp(cg_hp, group_size=64) if cg_hp is not None else None
 
-    launches, hook = _record_triton_launches()
     with torch.inference_mode():
-        triton.knobs.runtime.launch_enter_hook.add(hook)
-        try:
+        with capture_triton_launches() as launches:
             fast_out = projected_attention(
                 x,
                 wq,
@@ -698,8 +671,6 @@ def test_gpu_projected_attention_convrot_int8_sparse_attn_gate(
                 attn_gate=attn_gate,
             )
             torch.cuda.synchronize()
-        finally:
-            triton.knobs.runtime.launch_enter_hook.remove(hook)
         assert any("convrot_int8_rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
         assert any("sparse_piper_attention_" in name for name in launches)
 

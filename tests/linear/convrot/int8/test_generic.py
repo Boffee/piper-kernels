@@ -4,7 +4,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import triton
 from _accelerators import (
     ensure_convrot_int8_linear_ops,
     forbid_device_probes,
@@ -13,6 +12,7 @@ from _accelerators import (
     mock_rocm_target,
 )
 from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
+from _triton_inspection import capture_triton_launches
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.int8 import (
@@ -51,25 +51,22 @@ def test_rocm_unvalidated_arch_rejects_preparation_and_keeps_weight_updates(
 ):
     ensure_convrot_int8_linear_ops()
     mock_rocm_target(monkeypatch, "gfx1036")
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
 
     value = torch.randn(3, 256, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="optimized linear is unavailable"):
+    with (
+        capture_triton_launches() as launched,
+        pytest.raises(ValueError, match="optimized linear is unavailable"),
+    ):
         torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
     assert launched == []
 
     weight = ConvRotInt8Tensor.from_hp(value, group_size=256)
-    launched.clear()
-    weight.add_(value)
+    with capture_triton_launches() as launched:
+        weight.add_(value)
     assert "convrot_int8_requantize_update_rows_kernel" in launched
 
-    launched.clear()
-    weight.addmm_(torch.eye(3, device="cuda", dtype=value.dtype), value)
+    with capture_triton_launches() as launched:
+        weight.addmm_(torch.eye(3, device="cuda", dtype=value.dtype), value)
     assert any(
         name
         in ("convrot_int8_merge_lora_tiles_kernel", "convrot_int8_requantize_update_rows_kernel")
@@ -149,16 +146,11 @@ def test_preparation_custom_op_rejects_unvalidated_target_and_compiles_on_suppor
     torch.version.hip is not None or not torch.cuda.is_available(),
     reason="requires NVIDIA CUDA GPU",
 )
-def test_wide_nvidia_preparation_uses_split_triton_fallback(monkeypatch):
+def test_wide_nvidia_preparation_uses_split_triton_fallback():
     ensure_convrot_int8_linear_ops()
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
     value = torch.randn(2, 65536, device="cuda", dtype=torch.bfloat16)
-    actual = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
+    with capture_triton_launches() as launched:
+        actual = torch.ops.piper_kernels.convrot_int8_prepare_input(value, 256)
     expected = reference.prepare_input(value, 256)
     assert "convrot_int8_rotate_quantize_rows_kernel" not in launched
     assert "convrot_int8_rotate_quantize_split_k_kernel" in launched
@@ -171,18 +163,13 @@ def test_wide_nvidia_preparation_uses_split_triton_fallback(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 @pytest.mark.parametrize("shape", [(0, 256), (2, 0)])
 @pytest.mark.parametrize("static", [False, True])
-def test_empty_preparation_does_not_launch(monkeypatch, shape, static):
-    launched: list[str] = []
-    monkeypatch.setattr(
-        triton.knobs.runtime,
-        "launch_enter_hook",
-        lambda metadata: launched.append(metadata.get()["name"]),
-    )
+def test_empty_preparation_does_not_launch(shape, static):
     input_scale = torch.tensor(0.02, device="cuda") if static else None
     empty = torch.empty(shape, device="cuda")
-    qdata, scale = dispatch.require_linear_backend(empty).prepare_input(
-        empty, 256, input_scale=input_scale
-    )
+    with capture_triton_launches() as launched:
+        qdata, scale = dispatch.require_linear_backend(empty).prepare_input(
+            empty, 256, input_scale=input_scale
+        )
     assert launched == []
     assert qdata.shape == shape
     assert scale.shape == shape[:-1]

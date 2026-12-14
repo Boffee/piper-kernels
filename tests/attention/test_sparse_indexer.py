@@ -6,7 +6,7 @@ import math
 
 import pytest
 import torch
-import triton
+from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -2322,23 +2322,6 @@ def test_sparse_indexer_topk_mtp_m4_pdl_parity() -> None:
     )
 
 
-def _record_triton_launches(fn):
-    launched: list[str] = []
-
-    def _on_launch(metadata: object) -> None:
-        get_fn = getattr(metadata, "get", None)
-        data = get_fn() if callable(get_fn) else None
-        if isinstance(data, dict) and "name" in data:
-            launched.append(str(data["name"]))
-
-    triton.knobs.runtime.launch_enter_hook.add(_on_launch)
-    try:
-        result = fn()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_on_launch)
-    return result, launched
-
-
 def _clone_sparse_cache(cache: SparseIndexerKeyCache) -> SparseIndexerKeyCache:
     return SparseIndexerKeyCache.from_tensors(
         cache.pooled_keys.clone(),
@@ -2441,11 +2424,10 @@ def test_update_sparse_indexer_keys_launch_counts() -> None:
                 update_sparse_indexer_keys_(
                     raw, cache_warm, cos=cos, sin=sin, norm_weight=nw, commit=commit
                 )
-                _, launched = _record_triton_launches(
-                    lambda r=raw, c=cache, co=cos, si=sin, w=nw, cm=commit: (
-                        update_sparse_indexer_keys_(r, c, cos=co, sin=si, norm_weight=w, commit=cm)
+                with capture_triton_launches() as launched:
+                    update_sparse_indexer_keys_(
+                        raw, cache, cos=cos, sin=sin, norm_weight=nw, commit=commit
                     )
-                )
             assert launched == expected_kernels, (
                 f"k_group={k_group} S={seq_len} commit={commit}: got {launched}"
             )
@@ -2636,9 +2618,8 @@ def test_update_sparse_indexer_keys_dynamic_compile_commit_and_verify() -> None:
                 torch._dynamo.mark_dynamic(c, 1)
                 torch._dynamo.mark_dynamic(s, 1)
 
-                nb_c, launched = _record_triton_launches(
-                    lambda r=rk, co=c, si=s, f=fn: f(r, co, si)
-                )
+                with capture_triton_launches() as launched:
+                    nb_c = fn(rk, c, s)
                 if frames_after_first is None:
                     frames_after_first = counter.frame_count
                 nb_ref = update_sparse_indexer_keys_reference_(
@@ -2869,16 +2850,15 @@ def test_sparse_indexer_packed_aos_slab_and_slice_gpu_parity(cache_dtype: torch.
             sin = torch.randn(
                 (1, seq_len, rope_dim), device=dev, dtype=torch.bfloat16, generator=gen
             )
-            nb_gpu, launched = _record_triton_launches(
-                lambda r=rk, c=cos, s=sin, sl=slot: update_sparse_indexer_keys_(
-                    r,
-                    cache.slice(sl, sl + 1),
-                    cos=c,
-                    sin=s,
+            with capture_triton_launches() as launched:
+                nb_gpu = update_sparse_indexer_keys_(
+                    rk,
+                    cache.slice(slot, slot + 1),
+                    cos=cos,
+                    sin=sin,
                     norm_weight=nw,
                     norm_weight_offset=1.0,
                 )
-            )
             assert launched == [
                 "sparse_indexer_compress_keys_kernel",
                 "sparse_indexer_finalize_tail_and_counts_kernel",
@@ -2918,11 +2898,10 @@ def test_sparse_indexer_packed_aos_slab_and_slice_gpu_parity(cache_dtype: torch.
             sub_gpu = cache.slice(0, 3)
             sub_ref = ref_cache.slice(0, 3)
             assert sub_gpu.num_tokens.stride(0) > 1
-            nb_gpu, launched = _record_triton_launches(
-                lambda r=rk, c=cos, s=sin, sg=sub_gpu: update_sparse_indexer_keys_(
-                    r, sg, cos=c, sin=s, norm_weight=nw, norm_weight_offset=1.0
+            with capture_triton_launches() as launched:
+                nb_gpu = update_sparse_indexer_keys_(
+                    rk, sub_gpu, cos=cos, sin=sin, norm_weight=nw, norm_weight_offset=1.0
                 )
-            )
             assert launched == expect_kernels
             nb_ref = update_sparse_indexer_keys_reference_(
                 rk, sub_ref, cos=cos, sin=sin, norm_weight=nw, norm_weight_offset=1.0

@@ -1,20 +1,20 @@
 """Compile coverage for Trellis v4 decode and encode kernels across target families."""
 
-import re
-import sys
 from types import ModuleType
 
 import pytest
-import triton
 from _compile_matrix import arch_covering_params
-from _nvidia_resources import compile_with_spill_stores
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels.weights.trellis._triton import trellis_decode_int8_kernel
-
-_HIP = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 
 
 def _assert_decode_compiles_zero_spills(
@@ -49,13 +49,9 @@ def _assert_decode_compiles_zero_spills(
         signature["row_indices"] = "*i64"
     else:
         constexprs["row_indices"] = None
+    source = ASTSource(trellis_decode_int8_kernel, signature, constexprs=constexprs)
+    compiled = compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
     if target.backend == "hip":
-        compiled = triton.compile(
-            ASTSource(trellis_decode_int8_kernel, signature, constexprs=constexprs),
-            target=target,
-            options={"num_warps": num_warps},
-        )
-        assert compiled.asm["hsaco"]
         amdgcn = compiled.asm["amdgcn"]
         assert ("v_dot4_i32_i8" in amdgcn) is use_rdna4_dot4
         assert "v_mul_u32_u24" in amdgcn
@@ -64,26 +60,13 @@ def _assert_decode_compiles_zero_spills(
             assert "v_bfe_u32" in amdgcn
             assert "v_perm_b32" in amdgcn
             assert "v_mad_i32_i24" not in amdgcn
-        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-        assert vgpr_spills is not None
-        assert int(vgpr_spills.group(1)) == 0
-        assert priv_size is not None
-        assert int(priv_size.group(1)) == 0
         return
-    compiled, spills = compile_with_spill_stores(
-        ASTSource(trellis_decode_int8_kernel, signature, constexprs=constexprs),
-        target=target,
-        options={"num_warps": num_warps},
-    )
     ptx = compiled.asm["ptx"]
-    assert ptx
     assert "dp4a.s32.s32" in ptx
     assert "dp4a.s32.u32" not in ptx
     assert "prmt.b32" in ptx
     assert "shf.r.clamp.b32" in ptx
     assert "bfe.u32" in ptx
-    assert spills == 0
 
 
 @pytest.mark.parametrize(
@@ -96,8 +79,8 @@ def _assert_decode_compiles_zero_spills(
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", architecture, 32) for architecture in (80, 120)],
-        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
+        *[cuda_target(architecture) for architecture in (80, 120)],
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
     ],
     ids=lambda target: f"{target.backend}-{target.arch}",
 )
@@ -116,16 +99,20 @@ def test_decode_kernel_compiles(
 @pytest.mark.parametrize(
     ("target", "tile_steps", "q_u32_aligned"),
     [
-        pytest.param(GPUTarget("cuda", 120, 32), 16, True, id="sm120-t16-aligned"),
-        pytest.param(GPUTarget("cuda", 120, 32), 64, True, id="sm120-t64-aligned"),
-        pytest.param(GPUTarget("cuda", 120, 32), 64, False, id="sm120-t64-q-unaligned"),
-        pytest.param(GPUTarget("cuda", 120, 32), 128, True, id="sm120-t128-aligned"),
-        pytest.param(GPUTarget("cuda", 120, 32), 256, False, id="sm120-t256-q-unaligned"),
+        pytest.param(cuda_target(120), 16, True, id="sm120-t16-aligned"),
+        pytest.param(cuda_target(120), 64, True, id="sm120-t64-aligned"),
+        pytest.param(cuda_target(120), 64, False, id="sm120-t64-q-unaligned"),
+        pytest.param(cuda_target(120), 128, True, id="sm120-t128-aligned"),
+        pytest.param(cuda_target(120), 256, False, id="sm120-t256-q-unaligned"),
         pytest.param(
-            GPUTarget("hip", "gfx1201", 32), 256, True, marks=_HIP, id="gfx1201-t256-aligned"
+            hip_target("gfx1201"), 256, True, marks=REQUIRES_LINUX_HIP, id="gfx1201-t256-aligned"
         ),
         pytest.param(
-            GPUTarget("hip", "gfx1201", 32), 256, False, marks=_HIP, id="gfx1201-t256-q-unaligned"
+            hip_target("gfx1201"),
+            256,
+            False,
+            marks=REQUIRES_LINUX_HIP,
+            id="gfx1201-t256-q-unaligned",
         ),
     ],
 )
@@ -141,8 +128,8 @@ def test_decode_kernel_variant_paths_compile(
     )
 
 
-_NVIDIA_PRIMARY_TARGETS = [GPUTarget("cuda", architecture, 32) for architecture in (80, 89, 120)]
-_NVIDIA_SM86_CANARY = GPUTarget("cuda", 86, 32)
+_NVIDIA_PRIMARY_TARGETS = [cuda_target(architecture) for architecture in (80, 89, 120)]
+_NVIDIA_SM86_CANARY = cuda_target(86)
 
 
 def _gluon_forward() -> ModuleType:
@@ -341,9 +328,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
 )
 def test_encoder_triton_kernels_compile(target: GPUTarget) -> None:
     for source, options in _encoder_triton_sources():
-        compiled, spills = compile_with_spill_stores(source, target=target, options=options)
-        assert compiled.asm["ptx"]
-        assert spills == 0
+        compile_and_assert_zero_spills(source, target, options)
 
 
 def test_encoder_triton_kernels_sm86_smoke_compile() -> None:
@@ -356,11 +341,7 @@ def test_encoder_triton_kernels_sm86_smoke_compile() -> None:
     ]
     assert {source.name for source, _ in smoke} == smoke_names
     for source, options in smoke:
-        compiled, spills = compile_with_spill_stores(
-            source, target=_NVIDIA_SM86_CANARY, options=options
-        )
-        assert compiled.asm["ptx"]
-        assert spills == 0
+        compile_and_assert_zero_spills(source, _NVIDIA_SM86_CANARY, options)
 
 
 def _viterbi_covering_cases(step_bits_values: tuple[int, ...], canary_k: int) -> list[object]:
@@ -372,8 +353,8 @@ def _viterbi_covering_cases(step_bits_values: tuple[int, ...], canary_k: int) ->
     ]
     return arch_covering_params(
         cases,
-        primary=GPUTarget("cuda", 120, 32),
-        split=(GPUTarget("cuda", 89, 32), GPUTarget("cuda", 80, 32)),
+        primary=cuda_target(120),
+        split=(cuda_target(89), cuda_target(80)),
         canaries=[(_NVIDIA_SM86_CANARY, (canary_k, True))],
         id_fn=lambda t, c: f"cuda-{t.arch}-k{c[0]}-{'warmup' if c[1] else 'direct'}",
     )
@@ -409,7 +390,10 @@ def test_viterbi_butterfly_kernel_compiles_zero_spills(
         "constrained": "i32",
         "write_bp_from": "i32",
     }
-    options = {"num_warps": threads // 32, "maxnreg": min(255, 65536 // threads)}
+    options: dict[str, object] = {
+        "num_warps": threads // 32,
+        "maxnreg": min(255, 65536 // threads),
+    }
     source = GluonASTSource(
         viterbi_forward.trellis_viterbi_forward_butterfly_nvidia_kernel,
         signature,
@@ -423,10 +407,8 @@ def test_viterbi_butterfly_kernel_compiles_zero_spills(
             "has_warmup": has_warmup,
         },
     )
-    compiled, spills = compile_with_spill_stores(source, target=target, options=options)
-    assert compiled.asm["ptx"]
+    compiled = compile_and_assert_zero_spills(source, target, options)
     assert compiled.metadata.shared <= viterbi_forward.SHARED_NEED
-    assert spills == 0
 
 
 _VITERBI_SMEM_CASES = _viterbi_covering_cases((8, 9, 10, 11, 12), canary_k=10)
@@ -455,7 +437,7 @@ def test_viterbi_smem_kernel_compiles_zero_spills(
         "constrained": "i32",
         "write_bp_from": "i32",
     }
-    options = {"num_warps": threads // 32}
+    options: dict[str, object] = {"num_warps": threads // 32}
     source = GluonASTSource(
         viterbi_forward.trellis_viterbi_forward_smem_nvidia_kernel,
         signature,
@@ -468,7 +450,5 @@ def test_viterbi_smem_kernel_compiles_zero_spills(
             "has_warmup": has_warmup,
         },
     )
-    compiled, spills = compile_with_spill_stores(source, target=target, options=options)
-    assert compiled.asm["ptx"]
+    compiled = compile_and_assert_zero_spills(source, target, options)
     assert compiled.metadata.shared <= viterbi_forward.SHARED_NEED
-    assert spills == 0

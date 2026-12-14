@@ -1,11 +1,10 @@
 """RDNA4 dense attention semantics, preparation, and compiler integration."""
 
-from typing import Any
-
 import pytest
 import torch
 from _accelerators import rdna4_available
 from _compile_capture import TargetCapturePass
+from _triton_inspection import capture_triton_launch_metadata
 
 from piper_kernels.attention import piper_attention
 from piper_kernels.attention._piper._amd import launch as amd_gluon
@@ -210,37 +209,28 @@ def test_dynamic_fullgraph_and_live_graph_capture(head_dim, causal):
 
 
 def test_dynamic_lengths_and_equivalent_gqa_shapes_reuse_kernel_specializations():
-    import triton  # noqa: PLC0415 - GPU-only hook keeps CPU collection Triton-free
+    with capture_triton_launch_metadata() as records, torch.inference_mode():
+        for query_length, key_length, heads, kv_heads in (
+            (65, 77, 6, 2),
+            (193, 205, 6, 2),
+            (257, 269, 6, 2),
+            (193, 205, 3, 1),
+            (1, 1, 3, 1),
+        ):
+            query = torch.randn(1, query_length, heads, 64, device="cuda", dtype=torch.bfloat16)
+            key = torch.randn(1, key_length, kv_heads, 64, device="cuda", dtype=query.dtype)
+            piper_attention(query, key, torch.randn_like(key))
+        torch.cuda.synchronize()
 
-    launches: dict[str, list[Any]] = {
-        "piper_attention_amd_kernel": [],
-        "piper_prepare_query_amd_kernel": [],
-        "piper_prepare_key_k1024_amd_kernel": [],
-        "piper_prepare_value_k1024_amd_kernel": [],
+    tracked = (
+        "piper_attention_amd_kernel",
+        "piper_prepare_query_amd_kernel",
+        "piper_prepare_key_k1024_amd_kernel",
+        "piper_prepare_value_k1024_amd_kernel",
+    )
+    launches = {
+        name: [info["function"] for info in records if info.get("name") == name] for name in tracked
     }
-
-    def record_launch(metadata: Any) -> None:
-        info = metadata.get()
-        name = info.get("name")
-        if name in launches:
-            launches[name].append(info["function"])
-
-    triton.knobs.runtime.launch_enter_hook.add(record_launch)
-    try:
-        with torch.inference_mode():
-            for query_length, key_length, heads, kv_heads in (
-                (65, 77, 6, 2),
-                (193, 205, 6, 2),
-                (257, 269, 6, 2),
-                (193, 205, 3, 1),
-                (1, 1, 3, 1),
-            ):
-                query = torch.randn(1, query_length, heads, 64, device="cuda", dtype=torch.bfloat16)
-                key = torch.randn(1, key_length, kv_heads, 64, device="cuda", dtype=query.dtype)
-                piper_attention(query, key, torch.randn_like(key))
-            torch.cuda.synchronize()
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
 
     assert len(launches["piper_attention_amd_kernel"]) == 5
     assert len(set(launches["piper_attention_amd_kernel"])) == 1

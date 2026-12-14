@@ -1,12 +1,10 @@
 """Compile the complete fused RDNA4 kernel without requiring an AMD GPU."""
 
 import re
-import sys
 
 import pytest
 import triton
-from _accelerators import rocm_fences_only_lds
-from triton.backends.compiler import GPUTarget
+from _compile_resources import REQUIRES_LINUX_HIP, assert_amdgcn_clean, hip_target
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import (
@@ -27,7 +25,7 @@ _ATTENTION_LLVM_FN_ATTRS: tuple[tuple[str, str], ...] = (
     *LDS_ONLY_FENCE_ATTRS,
 )
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="ROCm support is Linux-only")
+pytestmark = REQUIRES_LINUX_HIP
 
 
 def _compile_attention(  # noqa: PLR0913, PLR0917
@@ -89,7 +87,7 @@ def _compile_attention(  # noqa: PLR0913, PLR0917
         signature.update(stride_s="i64")
     return triton.compile(
         GluonASTSource(kernel, signature, constexprs=constants),
-        target=GPUTarget("hip", architecture, 32),
+        target=hip_target(architecture),
         options={
             "num_warps": 4,
             "num_stages": 1,
@@ -127,11 +125,9 @@ def test_fused_amd_compilation(
         apply_coarse_residual,
         head_dim=head_dim,
     )
-    assert compiled.asm["hsaco"]
+    amdgcn = assert_amdgcn_clean(compiled, check_lds_only_fences=True)
     matrix_instructions = [
-        line.replace(" ", "")
-        for line in compiled.asm["amdgcn"].splitlines()
-        if "v_wmma_i32_16x16x16_iu8" in line
+        line.replace(" ", "") for line in amdgcn.splitlines() if "v_wmma_i32_16x16x16_iu8" in line
     ]
     assert any("neg_lo:[1,1,0]" in line for line in matrix_instructions)  # signed QK
     assert any(",0neg_lo:[1,0,0]" in line for line in matrix_instructions)  # zero-init K128 PV
@@ -140,10 +136,7 @@ def test_fused_amd_compilation(
     # Keep rotated QK, online softmax, and the optional coarse epilogue in FP32.
     assert "tt.fp_to_fp" not in compiled.asm["ttgir"]
     assert compiled.asm["ttgir"].count("arith.truncf") == 1  # final BF16 store only
-    if rocm_fences_only_lds():
-        assert "global_inv" not in compiled.asm["amdgcn"]
-    assert "ds_bpermute" not in compiled.asm["amdgcn"]
-    assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", compiled.asm["amdgcn"])
+    assert "ds_bpermute" not in amdgcn
     assert compiled.metadata.shared <= 6208
 
 
@@ -170,8 +163,7 @@ def test_sparse_amd_per_query_routes_compile_zero_spills(head_dim, route_head_gr
         per_query_routes=True,
         route_head_group_size=route_head_group_size,
     )
-    assert compiled.asm["hsaco"]
-    assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", compiled.asm["amdgcn"])
+    assert_amdgcn_clean(compiled)
     assert compiled.metadata.shared <= 6208
 
 
@@ -192,9 +184,7 @@ def test_sparse_amd_sinks_compile_zero_spills(head_dim, apply_coarse_residual):
         head_dim=head_dim,
         has_sink=True,
     )
-    assert compiled.asm["hsaco"]
-    assert compiled.metadata.global_scratch_size == 0
-    assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", compiled.asm["amdgcn"])
+    assert_amdgcn_clean(compiled, check_global_scratch=True)
 
 
 # Orthogonal covering matrix instead of the 2x2x2 (8-case) Cartesian product: covers
@@ -217,11 +207,10 @@ def test_output_dtype_amd_compilation(dtype, head_dim, apply_coarse_residual):
         head_dim=head_dim,
         output_dtype=dtype,
     )
-    assert compiled.asm["hsaco"]
+    assert_amdgcn_clean(compiled)
     assert f'!tt.ptr<{dtype.replace("fp", "f")}> loc("output_ptr"' in compiled.asm["ttgir"]
     assert "tt.fp_to_fp" not in compiled.asm["ttgir"]
     assert compiled.asm["ttgir"].count("arith.truncf") == (1 if dtype == "fp16" else 0)
-    assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", compiled.asm["amdgcn"])
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -261,7 +250,7 @@ def test_prepare_parameters_compiles_with_runtime_count():
     }
     compiled = triton.compile(
         GluonASTSource(kernel, signature, constexprs={}),
-        target=GPUTarget("hip", "gfx1201", 32),
+        target=hip_target("gfx1201"),
         options={"num_warps": 4},
     )
     assert compiled.asm["hsaco"]
@@ -327,7 +316,7 @@ def _compile_preparation(
     }
     return kernel, triton.compile(
         GluonASTSource(kernel, signature, constexprs=constants, attrs=attrs),
-        target=GPUTarget("hip", architecture, 32),
+        target=hip_target(architecture),
         options={
             "num_warps": 8,
             "num_stages": 1,
@@ -372,15 +361,11 @@ def test_vectorized_preparation_compiles_for_rdna4(
         mask_heads=False,
         aligned_16b=True,
     )
-    assert compiled.asm["hsaco"]
-    assert compiled.metadata.global_scratch_size == 0
-    assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", compiled.asm["amdgcn"])
-    assert "global_load_b128" in compiled.asm["amdgcn"]
-    if rocm_fences_only_lds():
-        assert "global_inv" not in compiled.asm["amdgcn"]
+    amdgcn = assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)
+    assert "global_load_b128" in amdgcn
     if kind in ("query", "key"):
-        assert "ds_swizzle_b32" in compiled.asm["amdgcn"]
-        assert "s_wait_dscnt" in compiled.asm["amdgcn"]
+        assert "ds_swizzle_b32" in amdgcn
+        assert "s_wait_dscnt" in amdgcn
     expected_runtime_args = (
         "logical_sequence_length",
         "storage_tiles",
@@ -420,8 +405,4 @@ def test_vectorized_preparation_odd_heads_unaligned_and_fp32_smoke(kind, archite
         mask_heads=True,
         aligned_16b=False,
     )
-    assert compiled.asm["hsaco"]
-    assert compiled.metadata.global_scratch_size == 0
-    assert re.search(r"amdhsa_private_segment_fixed_size\s+0\b", compiled.asm["amdgcn"])
-    if rocm_fences_only_lds():
-        assert "global_inv" not in compiled.asm["amdgcn"]
+    assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)

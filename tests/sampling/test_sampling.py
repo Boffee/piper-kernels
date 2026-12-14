@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from typing import Any, cast
-
 import pytest
 import torch
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
-from triton import knobs as triton_knobs
 
 from piper_kernels.ops import speculative_verify, top_k_top_p_sample
 from piper_kernels.ops._sampling.reference import (
@@ -22,26 +18,6 @@ from piper_kernels.ops._sampling.reference import (
 
 def _gpu_available() -> bool:
     return torch.cuda.is_available()
-
-
-@contextmanager
-def _capture_triton_launches() -> Iterator[list[str]]:
-    launched: list[str] = []
-    runtime_knobs = cast(Any, triton_knobs.runtime)
-    prev_hook = runtime_knobs.launch_enter_hook
-
-    def _hook(meta: object) -> None:
-        get_fn = getattr(meta, "get", None)
-        if callable(get_fn):
-            data = get_fn()
-            if isinstance(data, dict) and "name" in data:
-                launched.append(str(data["name"]))
-
-    runtime_knobs.launch_enter_hook = _hook
-    try:
-        yield launched
-    finally:
-        runtime_knobs.launch_enter_hook = prev_hook
 
 
 def _pack_bool_mask(mask: torch.Tensor) -> torch.Tensor:
@@ -202,7 +178,7 @@ def test_gpu_sample_fast_path_parity_and_launches(dtype: torch.dtype, vocab_size
     logits_orig = logits.clone()
 
     # Greedy (T = 0): verifies argmax + raw T=1 softmax prob + 2-launch path (no Stage 3).
-    with _capture_triton_launches() as launches_g:
+    with capture_triton_launches() as launches_g:
         tok_g, prob_g = top_k_top_p_sample(
             logits, temperature=0.0, seed=7, pos=3, return_probs=True
         )
@@ -217,7 +193,7 @@ def test_gpu_sample_fast_path_parity_and_launches(dtype: torch.dtype, vocab_size
     assert "sampling_stage5_fallback_kernel" not in launches_g
 
     # Bounded top_k = 20 + top_p = 0.8 + min_p = 0.05: 2 launches only, bit-exact token parity.
-    with _capture_triton_launches() as launches_s:
+    with capture_triton_launches() as launches_s:
         tok_s, prob_s = top_k_top_p_sample(
             logits,
             temperature=0.7,
@@ -250,7 +226,7 @@ def test_gpu_sample_stage3_unbounded_ties_and_all_neginf() -> None:
     torch.manual_seed(202)
     # 1. Flat logits with top_k=None, top_p=0.95 -> forces Stage 3 exact binary search.
     flat = torch.randn(6, 4096, device="cuda", dtype=torch.float32) * 0.05
-    with _capture_triton_launches() as launches:
+    with capture_triton_launches() as launches:
         tok, prob = top_k_top_p_sample(
             flat, temperature=1.0, top_k=None, top_p=0.95, seed=123, pos=4, return_probs=True
         )

@@ -1,6 +1,5 @@
 """Offline smoke coverage after separating NVIDIA dense Piper execution."""
 
-import re
 import sys
 from collections.abc import Callable
 from dataclasses import replace
@@ -10,6 +9,7 @@ import pytest
 import torch
 import triton
 from _compile_matrix import arch_covering_params, dedupe_by_key, select_covering_cases
+from _compile_resources import assert_amdgcn_clean, cuda_target, hip_target
 from _nvidia_resources import (
     ATTENTION_STACK_BUDGET_BYTES,
     compile_with_spill_stores,
@@ -142,7 +142,7 @@ def _compile_nvidia_gluon_dense(
     )
     compiled = triton.compile(
         GluonASTSource(piper_attention_nvidia_kernel, signature, constexprs=constants, attrs=attrs),
-        target=GPUTarget("cuda", architecture, 32),
+        target=cuda_target(architecture),
         options=options,
     )
     assert compiled.asm["cubin"]
@@ -293,7 +293,7 @@ def test_nvidia_value_preparation_accepts_runtime_head_count(architecture, head_
     )
     compiled = triton.compile(
         ASTSource(kernel, signature, constexprs=constants),
-        target=GPUTarget("cuda", architecture, 32),
+        target=cuda_target(architecture),
         options={"num_warps": 4},
     )
     assert compiled.asm["cubin"]
@@ -320,19 +320,19 @@ _MERGE_CORE_MODES = (
 _MERGE_COMPILE_CASES = [
     *arch_covering_params(
         _MERGE_CORE_MODES,
-        primary=GPUTarget("cuda", 120, 32),
-        split=(GPUTarget("cuda", 89, 32), GPUTarget("cuda", 80, 32)),
+        primary=cuda_target(120),
+        split=(cuda_target(89), cuda_target(80)),
         both=(-1,),
         canaries=(
-            (GPUTarget("cuda", 86, 32), (8, False, True)),
-            (GPUTarget("cuda", 121, 32), (8, False, True)),
+            (cuda_target(86), (8, False, True)),
+            (cuda_target(121), (8, False, True)),
         ),
         id_fn=_merge_case_id,
     ),
     *arch_covering_params(
         _MERGE_CORE_MODES,
-        primary=GPUTarget("hip", "gfx1201", 32),
-        canaries=((GPUTarget("hip", "gfx1201", 32), (8, False, False)),),
+        primary=hip_target("gfx1201"),
+        canaries=((hip_target("gfx1201"), (8, False, False)),),
         id_fn=_merge_case_id,
     ),
 ]
@@ -363,21 +363,11 @@ def _assert_zero_spill_kernels(
     compiled_kernels = compile_call(None)
     assert len(compiled_kernels) == expected_count
     for compiled in compiled_kernels:
-        assert compiled.asm.get("hsaco")  # type: ignore[attr-defined]
-        assert compiled.metadata.global_scratch_size == 0  # type: ignore[attr-defined]
-        amdgcn = compiled.asm.get("amdgcn", "")  # type: ignore[attr-defined]
-        assert amdgcn
-        vgpr_spills = re.search(r"vgpr_spill[^:]*:\s*(\d+)", amdgcn)
-        sgpr_spills = re.search(r"sgpr_spill[^:]*:\s*(\d+)", amdgcn)
-        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-        assert vgpr_spills is not None or priv_size is not None
-        if vgpr_spills is not None:
-            assert int(vgpr_spills.group(1)) == 0
-        if check_sgpr_spills:
-            assert sgpr_spills is not None
-            assert int(sgpr_spills.group(1)) == 0
-        if priv_size is not None:
-            assert int(priv_size.group(1)) == 0
+        assert_amdgcn_clean(
+            compiled,  # type: ignore[arg-type]
+            max_sgpr_spills=0 if check_sgpr_spills else None,
+            check_global_scratch=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -420,7 +410,7 @@ def _assert_nvidia_zero_spills(
 ):
     compiled, spills = compile_with_spill_stores(
         source,
-        target=GPUTarget("cuda", architecture, 32),
+        target=cuda_target(architecture),
         options=options,
     )
     assert compiled.asm["cubin"]

@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 from _accelerators import rdna4_available, sm80_plus_available
+from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
-from triton import knobs as triton_knobs
 
 from piper_kernels.attention import (
     TrellisKVPagePool,
@@ -611,14 +611,9 @@ def test_gpu_s3_fifo_opcheck_compile_and_kernel_launches() -> None:
         test_utils=opcheck_tests,
     )
 
-    launched: list[str] = []
-    prev_hook = triton_knobs.runtime.launch_enter_hook
-    triton_knobs.runtime.launch_enter_hook = lambda md: launched.append(md.get()["name"])
-    try:
+    with capture_triton_launches() as launched:
         cache_put_(put_ids, gpu_c, (src,))
         cache_fetch_(torch.tensor([0, 4, 7], dtype=torch.int64, device=dev), gpu_c)
-    finally:
-        triton_knobs.runtime.launch_enter_hook = prev_hook
     assert any("slot_cache_s3_fifo_put_kernel" in n for n in launched), launched
     assert any("slot_cache_uva_put_u32_kernel" in n for n in launched), launched
     assert any("slot_cache_s3_fifo_fetch_kernel" in n for n in launched), launched

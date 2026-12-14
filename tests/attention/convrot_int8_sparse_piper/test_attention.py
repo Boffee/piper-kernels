@@ -6,12 +6,8 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-from _accelerators import (
-    convrot_int8_sparse_projection_available as projection_available,
-)
-from _accelerators import (
-    ensure_convrot_int8_linear_ops,
-)
+from _accelerators import ensure_convrot_int8_linear_ops
+from _accelerators import sparse_piper_native_available as projection_available
 from lib.sparse_piper import reference_value_storage
 from torch.nn import functional as F  # noqa: N812
 

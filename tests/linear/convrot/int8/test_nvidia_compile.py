@@ -4,8 +4,7 @@ import pytest
 import torch
 import triton
 from _compile_matrix import arch_covering_params, select_covering_cases
-from _nvidia_resources import compile_with_spill_stores
-from triton.backends.compiler import GPUTarget
+from _compile_resources import compile_and_assert_zero_spills, cuda_target
 from triton.compiler import ASTSource
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
@@ -59,16 +58,15 @@ def test_nvidia_preparation_compiles_without_a_device(architecture, static):
         },
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
     )
-    compiled, spills = compile_with_spill_stores(
+    compiled = compile_and_assert_zero_spills(
         source,
-        GPUTarget("cuda", architecture, 32),
+        cuda_target(architecture),
         {"num_warps": plan.fused_num_warps},
     )
     assert compiled.asm["cubin"]
     assert "shfl.sync.bfly.b32" in compiled.asm["ptx"]
     assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (architecture >= 100)
     assert compiled.metadata.shared <= 64
-    assert spills == 0
 
     if static:
         assert "tt.reduce" not in compiled.asm["ttir"]
@@ -114,17 +112,16 @@ def _assert_nvidia_split_k_compiles_without_spills(
         "has_affine": has_affine,
         "use_warp32": True,
     }
-    compiled, spill_stores = compile_with_spill_stores(
+    compiled = compile_and_assert_zero_spills(
         ASTSource(
             kernels_weights.convrot_int8_rotate_quantize_split_k_kernel,
             signature,
             constexprs=constexprs,
         ),
-        GPUTarget("cuda", architecture, 32),
+        cuda_target(architecture),
         {"num_warps": 4},
     )
     assert compiled.asm["cubin"]
-    assert spill_stores == 0
     if static:
         assert "tt.reduce" not in compiled.asm["ttir"]
 
@@ -155,7 +152,7 @@ def test_nvidia_split_k_preparation_compiles_without_spills(
 
 @pytest.mark.parametrize("architecture", [80, 89, 120])
 def test_nvidia_split_k_quantize_rows_compiles_without_spills(architecture):
-    compiled, spill_stores = compile_with_spill_stores(
+    compiled = compile_and_assert_zero_spills(
         ASTSource(
             kernels_weights.convrot_int8_quantize_split_k_rows_kernel,
             {
@@ -173,11 +170,10 @@ def test_nvidia_split_k_quantize_rows_compiles_without_spills(architecture):
                 "accelerator_backend": "cuda",
             },
         ),
-        GPUTarget("cuda", architecture, 32),
+        cuda_target(architecture),
         {"num_warps": 4},
     )
     assert compiled.asm["cubin"]
-    assert spill_stores == 0
 
 
 def _assert_nvidia_streaming_rows_compiles_without_spills(
@@ -188,7 +184,7 @@ def _assert_nvidia_streaming_rows_compiles_without_spills(
     is_clamped: bool = False,
     has_affine: bool = False,
 ) -> None:
-    compiled, spill_stores = compile_with_spill_stores(
+    compiled = compile_and_assert_zero_spills(
         ASTSource(
             kernels_weights.convrot_int8_rotate_quantize_streaming_rows_kernel,
             {
@@ -213,11 +209,10 @@ def _assert_nvidia_streaming_rows_compiles_without_spills(
                 "use_warp32": True,
             },
         ),
-        GPUTarget("cuda", architecture, 32),
+        cuda_target(architecture),
         {"num_warps": 8},
     )
     assert compiled.asm["cubin"]
-    assert spill_stores == 0
 
 
 @pytest.mark.parametrize(
@@ -414,16 +409,15 @@ def _tma_matmul_source(
 
 
 def _assert_sm120_tma_zero_spills(source: GluonASTSource) -> None:
-    compiled, spill_stores = compile_with_spill_stores(
+    compiled = compile_and_assert_zero_spills(
         source,
-        GPUTarget("cuda", 120, 32),
+        cuda_target(120),
         {"num_warps": 8},
     )
     assert compiled.asm["cubin"]
     assert "cp.async.bulk.tensor" in compiled.asm["ptx"]
     assert "mma.sync" in compiled.asm["ptx"]
     assert compiled.metadata.shared <= _SM120_SHARED_MEMORY_LIMIT
-    assert spill_stores == 0
 
 
 # Cover fp16/bf16 orthogonally across every (paired, stages, tail_refills) schedule
@@ -510,7 +504,7 @@ def test_autotuned_nvidia_production_gemm_rules_compile_without_spills(
     aligned_nk: bool,
 ) -> None:
     """Verify every autotuned sm89/sm120 production GEMM rule compiles with zero spill stores."""
-    target = GPUTarget("cuda", architecture, 32)
+    target = cuda_target(architecture)
     signature = {
         "input_ptr": "*i8",
         "weight_ptr": "*i8",
@@ -583,11 +577,12 @@ def test_autotuned_nvidia_production_gemm_rules_compile_without_spills(
             },
         )
         options = {"num_warps": cfg.num_warps, "num_stages": cfg.num_stages}
-    compiled, spills = compile_with_spill_stores(source, target, options)
+    compiled = compile_and_assert_zero_spills(
+        source, target, options, context=(arch_key, cfg, aligned_nk)
+    )
     assert compiled.asm["cubin"]
     assert "mma.sync" in compiled.asm["ptx"]
     assert compiled.metadata.shared <= _SM8X_SHARED_MEMORY_LIMIT
-    assert spills == 0, (arch_key, cfg, aligned_nk)
 
 
 def _tma_residual_source(
@@ -881,15 +876,14 @@ def _async_copy_swiglu_source(  # noqa: PLR0913 - mirrors kernel constexpr test 
 
 
 def _assert_async_copy_swiglu_zero_spills(architecture: int, source: GluonASTSource) -> None:
-    compiled, spill_stores = compile_with_spill_stores(
+    compiled = compile_and_assert_zero_spills(
         source,
-        GPUTarget("cuda", architecture, 32),
+        cuda_target(architecture),
         {"num_warps": gluon.ASYNC_COPY_SWIGLU_NUM_WARPS},
     )
     assert compiled.asm["cubin"]
     assert "mma.sync" in compiled.asm["ptx"]
     assert compiled.metadata.shared <= _SM8X_SHARED_MEMORY_LIMIT
-    assert spill_stores == 0
 
 
 # Primary [80, 89, 120] cover every (block_m, stages) schedule with orthogonal fp16/bf16
@@ -1040,7 +1034,7 @@ def _compile_int8_matmul(
         "output_row_stride": "i32",
     }
     flags = {"has_bias": True, "paired": paired, "second_has_bias": paired}
-    target = GPUTarget("cuda", architecture, 32)
+    target = cuda_target(architecture)
     if plan.gemm_kernel == "gluon_tma":
         source = _tma_matmul_source(
             output=output,
@@ -1129,8 +1123,8 @@ def _compile_nvidia_splitk_kernels(
     paired: bool = False,
     second_bias_ty: str | None = None,
     num_sms: int = 128,
-) -> dict[str, tuple[triton.compiler.CompiledKernel, int]]:
-    target = GPUTarget("cuda", architecture, 32)
+) -> dict[str, triton.compiler.CompiledKernel]:
+    target = cuda_target(architecture)
     accel_target = AcceleratorTarget.from_compiler_target(target)
     plan = nvidia_backend.BACKEND.select_execution_plan(
         accel_target, in_features=in_features, rows=rows, out_features=out_features
@@ -1151,7 +1145,7 @@ def _compile_nvidia_splitk_kernels(
     if split_k <= 1:
         return {}
     matmul_attrs, reduce_attrs = _splitk_attrs(out_features, in_features, paired=paired)
-    matmul_compiled = compile_with_spill_stores(
+    matmul_compiled = compile_and_assert_zero_spills(
         ASTSource(
             kernels.int8_gemm_splitk_kernel,
             {
@@ -1184,7 +1178,7 @@ def _compile_nvidia_splitk_kernels(
     second_bias_ptr = (
         second_bias_ty if second_has_bias and second_bias_ty is not None else output_ty
     )
-    reduce_compiled = compile_with_spill_stores(
+    reduce_compiled = compile_and_assert_zero_spills(
         ASTSource(
             kernels.int8_splitk_reduce_kernel,
             {
@@ -1252,15 +1246,12 @@ def test_nvidia_splitk_kernels_compile_within_resources(
         num_sms=128,
     )
     assert set(compiled) == {"splitk_matmul", "splitk_reduce"}
-    matmul_kernel, matmul_spills = compiled["splitk_matmul"]
-    _reduce_kernel, reduce_spills = compiled["splitk_reduce"]
+    matmul_kernel = compiled["splitk_matmul"]
     matmul_ptx = matmul_kernel.asm["ptx"]
     assert "mma.sync" in matmul_ptx
     if out_features % 16 == 0 and in_features % 16 == 0:
         assert "cp.async" in matmul_ptx
     assert matmul_kernel.metadata.shared <= 99 * 1024
-    assert matmul_spills == 0
-    assert reduce_spills == 0
 
 
 def test_sm120_square_decode_compiles_splitk() -> None:
@@ -1272,13 +1263,9 @@ def test_sm120_square_decode_compiles_splitk() -> None:
         num_sms=170,
     )
     assert set(compiled) == {"splitk_matmul", "splitk_reduce"}
-    matmul_kernel, matmul_spills = compiled["splitk_matmul"]
-    _reduce_kernel, reduce_spills = compiled["splitk_reduce"]
-    matmul_ptx = matmul_kernel.asm["ptx"]
+    matmul_ptx = compiled["splitk_matmul"].asm["ptx"]
     assert "mma.sync" in matmul_ptx
     assert "cp.async" in matmul_ptx
-    assert matmul_spills == 0
-    assert reduce_spills == 0
 
 
 @pytest.mark.parametrize(
@@ -1355,26 +1342,17 @@ def test_nvidia_multi_projection_compiles_without_spills(
     bias_dtype: torch.dtype | None,
     aligned_nk: bool,
 ) -> None:
-    spills_holder: list[int] = []
-
-    def _compile(src, tgt, opts):
-        compiled, spills = compile_with_spill_stores(src, target=tgt, options=opts)
-        spills_holder.append(spills)
-        return compiled
-
     compiled = int8_compile.compile_int8_multi_kernel(
-        GPUTarget("cuda", architecture, 32),
+        cuda_target(architecture),
         rows=rows,
         num_projs=num_projs,
         input_dtype=torch.bfloat16,
         bias_dtype=bias_dtype,
         aligned_nk=aligned_nk,
-        compile_fn=_compile,
+        compile_fn=compile_and_assert_zero_spills,
     )
-    assert spills_holder == [0]
-    ptx = compiled.asm["ptx"]
     if rows > 2:
-        assert "mma.sync" in ptx
+        assert "mma.sync" in compiled.asm["ptx"]
 
 
 @pytest.mark.parametrize(("architecture", "output"), _ASYNC_COPY_ARCH_OUTPUT_CASES)
@@ -1445,7 +1423,7 @@ def test_async_copy_residual_compiles_without_spills(
         "residual_reusable_gate_rows": "i32",
     }
     aligned = ("input_ptr", "weight_ptr", "k")
-    compiled, spills = compile_with_spill_stores(
+    compiled = compile_and_assert_zero_spills(
         GluonASTSource(
             kernel,
             signature,
@@ -1466,13 +1444,12 @@ def test_async_copy_residual_compiles_without_spills(
                 "residual_python_indexing": True,
             },
         ),
-        GPUTarget("cuda", architecture, 32),
+        cuda_target(architecture),
         {"num_warps": warps_m * warps_n},
     )
     assert compiled.asm["cubin"]
     assert "mma.sync" in compiled.asm["ptx"]
     assert compiled.metadata.shared <= _SM8X_SHARED_MEMORY_LIMIT
-    assert spills == 0
 
 
 @pytest.mark.parametrize(
@@ -1485,7 +1462,7 @@ def test_async_copy_residual_compiles_without_spills(
     ),
 )
 def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_masked):
-    target = GPUTarget("cuda", architecture, 32)
+    target = cuda_target(architecture)
     kernel = gemv.int8_dp4a_gemv_nvidia_kernel
     sig = {
         "x_u32_ptr": "*u32",
@@ -1506,7 +1483,7 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
         (kernel.arg_names.index(name),): [["tt.divisibility", 16]]
         for name in ("x_u32_ptr", "w_u32_ptr", "second_w_u32_ptr")
     }
-    compiled, spills = compile_with_spill_stores(
+    compiled = compile_and_assert_zero_spills(
         GluonASTSource(
             kernel,
             sig,
@@ -1525,7 +1502,6 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
     assert compiled.asm["cubin"]
     assert "dp4a.s32.s32" in compiled.asm["ptx"]
     assert compiled.metadata.shared == 0
-    assert spills == 0
 
     if not paired:
         m_kern = gemv.int8_dp4a_multi_gemv_nvidia_kernel
@@ -1559,7 +1535,7 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
             (m_kern.arg_names.index(name),): [["tt.divisibility", 16]]
             for name in ("x_u32_ptr", "w0_ptr", "w1_ptr", "w2_ptr", "w3_ptr")
         }
-        m_compiled, m_spills = compile_with_spill_stores(
+        m_compiled = compile_and_assert_zero_spills(
             GluonASTSource(
                 m_kern,
                 m_sig,
@@ -1572,7 +1548,6 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(architecture, paired, k_m
         assert m_compiled.asm["cubin"]
         assert "dp4a.s32.s32" in m_compiled.asm["ptx"]
         assert m_compiled.metadata.shared == 0
-        assert m_spills == 0
 
 
 _WARP32_ROTATE_QUANTIZE_CONFIGS = (
@@ -1641,9 +1616,9 @@ def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
         },
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
     )
-    compiled, spills = compile_with_spill_stores(
+    compiled = compile_and_assert_zero_spills(
         source,
-        GPUTarget("cuda", architecture, 32),
+        cuda_target(architecture),
         {"num_warps": chunk_size // 256},
     )
     assert compiled.asm["cubin"]
@@ -1651,7 +1626,6 @@ def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
     assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (architecture >= 100)
     assert "sizePerThread = [1], threadsPerWarp = [32]" in compiled.asm["ttgir"]
     assert compiled.metadata.shared <= 64
-    assert spills == 0
 
 
 _WARP32_FUSED_NORM_CASES = (
@@ -1796,9 +1770,9 @@ def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_sm
         attrs={(i,): [["tt.divisibility", 16]] for i in range(8)},
     )
     tile_elems = block_g * block_k
-    compiled, spills = compile_with_spill_stores(
+    compiled = compile_and_assert_zero_spills(
         source,
-        GPUTarget("cuda", architecture, 32),
+        cuda_target(architecture),
         {"num_warps": tile_elems // 256},
     )
     assert compiled.asm["cubin"]
@@ -1806,4 +1780,3 @@ def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_sm
     assert ("griddepcontrol.launch_dependents" in compiled.asm["ptx"]) is (architecture >= 100)
     assert "sizePerThread = [1], threadsPerWarp = [32]" in compiled.asm["ttgir"]
     assert compiled.metadata.shared <= 64
-    assert spills == 0

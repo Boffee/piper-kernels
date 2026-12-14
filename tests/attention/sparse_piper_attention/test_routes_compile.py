@@ -1,11 +1,12 @@
 """Compile tiled radix route selection offline across NVIDIA and AMD targets."""
 
-import re
-import sys
-
 import pytest
-import triton
-from _nvidia_resources import stack_frame_bytes
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -16,7 +17,11 @@ from piper_kernels.attention._sparse_piper.kernels import (
     sparse_piper_tiled_radix_select_packed_routes_kernel,
 )
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux compiler tooling")
+_TARGETS = [
+    cuda_target(120),
+    cuda_target(89),
+    pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
+]
 
 
 def _compile_route_kernel(kernel, target: GPUTarget, constants: dict[str, object]) -> None:
@@ -28,32 +33,17 @@ def _compile_route_kernel(kernel, target: GPUTarget, constants: dict[str, object
         route_head_offsets_ptr="*i32",
         force_mask_ptr="*i32",
     )
-    compiled = triton.compile(
+    compiled = compile_and_assert_zero_spills(
         ASTSource(kernel, signature, constexprs=constants),
-        target=target,
-        options={"num_warps": 4, "num_stages": 1},
+        target,
+        {"num_warps": 4, "num_stages": 1},
     )
     if target.backend == "cuda":
         assert compiled.asm["cubin"]
-        assert stack_frame_bytes(compiled) == 0
-    else:
-        assert compiled.asm["hsaco"]
-        scratch = re.search(
-            r"\.amdhsa_private_segment_fixed_size\s+(\d+)\b", compiled.asm["amdgcn"]
-        )
-        assert scratch is not None
-        assert int(scratch.group(1)) == 0
 
 
 @pytest.mark.parametrize("has_force", [False, True])
-@pytest.mark.parametrize(
-    "target",
-    [
-        GPUTarget("cuda", 120, 32),
-        GPUTarget("cuda", 89, 32),
-        GPUTarget("hip", "gfx1201", 32),
-    ],
-)
+@pytest.mark.parametrize("target", _TARGETS)
 def test_radix_route_selection_compiles_for_supported_targets(target, has_force):
     _compile_route_kernel(
         sparse_piper_tiled_radix_select_packed_routes_kernel,
@@ -64,14 +54,7 @@ def test_radix_route_selection_compiles_for_supported_targets(target, has_force)
 
 @pytest.mark.parametrize("block_k", SINGLE_LOAD_BLOCK_SIZES)
 @pytest.mark.parametrize("has_force", [False, True])
-@pytest.mark.parametrize(
-    "target",
-    [
-        GPUTarget("cuda", 120, 32),
-        GPUTarget("cuda", 89, 32),
-        GPUTarget("hip", "gfx1201", 32),
-    ],
-)
+@pytest.mark.parametrize("target", _TARGETS)
 def test_single_load_radix_route_selection_compiles_for_supported_targets(
     target, block_k, has_force
 ):

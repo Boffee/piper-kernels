@@ -3,6 +3,7 @@
 import pytest
 import torch
 from _accelerators import forbid_triton_driver, sparse_piper_native_available
+from _triton_inspection import capture_triton_launches
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels.attention import SparsePiperAttention, sparse_piper_coarse_residual
@@ -164,8 +165,6 @@ def test_full_keep_keeps_input_validation():
 def test_full_keep_attention_matches_score_selected_routes_and_skips_routing_kernels(
     routing, sequence, head_dim, ratio
 ):
-    import triton  # noqa: PLC0415 - GPU-only launch hook keeps CPU collection Triton-free
-
     torch.manual_seed(703)
     operands = [
         torch.randn(1, sequence, 2, head_dim, device="cuda", dtype=torch.bfloat16) for _ in range(3)
@@ -175,23 +174,15 @@ def test_full_keep_attention_matches_score_selected_routes_and_skips_routing_ker
         *operands, sparse_key_blocks=sparse_key_blocks
     )
 
-    launched: list[str] = []
-
-    def _record_launch(metadata) -> None:
-        data = metadata.get()
-        if isinstance(data, dict) and "name" in data:
-            launched.append(str(data["name"]))
-
     full_keep = SparsePiperAttention((ratio, ratio), routing=routing)
-    triton.knobs.runtime.launch_enter_hook.add(_record_launch)
-    try:
-        with _ForbidRoutingOps(
+    with (
+        capture_triton_launches() as launched,
+        _ForbidRoutingOps(
             _SCORE_AND_SUMMARY_OPS,
             forbidden_fp32_4d_dims=(head_dim, sparse_key_blocks),
-        ):
-            actual = full_keep(*operands, sparse_key_blocks=sparse_key_blocks)
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(_record_launch)
+        ),
+    ):
+        actual = full_keep(*operands, sparse_key_blocks=sparse_key_blocks)
 
     assert launched
     torch.testing.assert_close(actual[:, :, :1], expected[:, :, :1], atol=0, rtol=0)

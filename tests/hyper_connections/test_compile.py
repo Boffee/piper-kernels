@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-import re
-import sys
 from typing import Any
 
 import pytest
 import triton
-from _accelerators import rocm_fences_only_lds, rocm_lds_only_fence_options
+from _accelerators import rocm_lds_only_fence_options
 from _compile_matrix import arch_covering_params
-from _nvidia_resources import compile_with_spill_stores
+from _compile_resources import (
+    REQUIRES_LINUX_HIP,
+    compile_and_assert_zero_spills,
+    cuda_target,
+    hip_target,
+)
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -47,15 +50,14 @@ from piper_kernels.ops._hyper_connections.kernels import (
     mhc_sinkhorn_kernel,
 )
 
-_HIP = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 _PRIMARY_COMPILE_TARGETS = [
-    *[GPUTarget("cuda", arch, 32) for arch in (80, 89, 120)],
-    pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
+    *[cuda_target(arch) for arch in (80, 89, 120)],
+    pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
 ]
 _SECONDARY_COMPILE_TARGETS = [
-    GPUTarget("cuda", 86, 32),
-    GPUTarget("cuda", 121, 32),
-    pytest.param(GPUTarget("hip", "gfx1200", 32), marks=_HIP),
+    cuda_target(86),
+    cuda_target(121),
+    pytest.param(hip_target("gfx1200"), marks=REQUIRES_LINUX_HIP),
 ]
 _HC_INT8_TC_SHAPES = ((16, 2048), (16, 2560), (16, 4096), (32, 2048), (32, 2560))
 
@@ -70,40 +72,6 @@ def _reference_sm_count(accel: AcceleratorTarget) -> int:
     return 170 if accel.supports_tma else 80
 
 
-def _assert_zero_spills(
-    source: ASTSource,
-    target: GPUTarget,
-    *,
-    num_warps: int,
-    num_stages: int | None = None,
-    extra_options: dict[str, object] | None = None,
-    forbid_global_inv: bool = False,
-) -> str:
-    opts: dict[str, object] = {"num_warps": num_warps}
-    if num_stages is not None:
-        opts["num_stages"] = num_stages
-    if extra_options:
-        opts.update(extra_options)
-    if target.backend == "hip":
-        compiled = triton.compile(source, target=target, options=opts)
-        assert compiled.asm["hsaco"]
-        amdgcn = compiled.asm["amdgcn"]
-        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-        assert vgpr_spills is not None
-        assert int(vgpr_spills.group(1)) == 0
-        assert priv_size is not None
-        assert int(priv_size.group(1)) == 0
-        if forbid_global_inv:
-            assert "global_inv" not in amdgcn
-        return amdgcn
-    compiled, spills = compile_with_spill_stores(source, target=target, options=opts)
-    ptx = compiled.asm["ptx"]
-    assert ptx
-    assert spills == 0
-    return ptx
-
-
 @pytest.mark.parametrize(
     ("static_groups", "block_h", "num_warps"),
     [
@@ -115,8 +83,8 @@ def _assert_zero_spills(
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
-        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
+        *[cuda_target(arch) for arch in (80, 120)],
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
@@ -145,7 +113,7 @@ def test_hc_gate_mix_kernel_compiles_zero_spills(
         sig,
         constexprs={"static_groups": static_groups, "block_h": block_h},
     )
-    _assert_zero_spills(source, target, num_warps=num_warps)
+    compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
 
 
 @pytest.mark.parametrize(
@@ -164,8 +132,8 @@ def test_hc_gate_mix_kernel_compiles_zero_spills(
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
-        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
+        *[cuda_target(arch) for arch in (80, 120)],
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
@@ -205,7 +173,9 @@ def test_mhc_rms_proj_kernel_compiles_zero_spills(
         "block_k": plan.block_k,
     }
     source = ASTSource(mhc_rms_proj_kernel, sig, constexprs=constexprs)
-    _assert_zero_spills(source, target, num_warps=plan.num_warps, num_stages=plan.num_stages)
+    compile_and_assert_zero_spills(
+        source, target, {"num_warps": plan.num_warps, "num_stages": plan.num_stages}
+    )
 
 
 @pytest.mark.parametrize(
@@ -219,8 +189,8 @@ def test_mhc_rms_proj_kernel_compiles_zero_spills(
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
-        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
+        *[cuda_target(arch) for arch in (80, 120)],
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
@@ -251,7 +221,7 @@ def test_mhc_sinkhorn_kernel_compiles_zero_spills(
     else:
         constexprs["bias_ptr"] = None
     source = ASTSource(mhc_sinkhorn_kernel, sig, constexprs=constexprs)
-    _assert_zero_spills(source, target, num_warps=4)
+    compile_and_assert_zero_spills(source, target, {"num_warps": 4})
 
 
 @pytest.mark.parametrize(
@@ -266,8 +236,8 @@ def test_mhc_sinkhorn_kernel_compiles_zero_spills(
 @pytest.mark.parametrize(
     "target",
     [
-        *[GPUTarget("cuda", arch, 32) for arch in (80, 120)],
-        pytest.param(GPUTarget("hip", "gfx1201", 32), marks=_HIP),
+        *[cuda_target(arch) for arch in (80, 120)],
+        pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP),
     ],
     ids=lambda t: f"{t.backend}-{t.arch}",
 )
@@ -286,14 +256,14 @@ def test_mhc_gather_and_combine_kernels_compile_zero_spills(
         "sx_row": "i64",
         "sx_stream": "i64",
     }
-    _assert_zero_spills(
+    compile_and_assert_zero_spills(
         ASTSource(
             mhc_gather_kernel,
             gather_sig,
             constexprs={"num_streams": min(block_g, 6), "block_h": block_h},
         ),
         target,
-        num_warps=num_warps,
+        {"num_warps": num_warps},
     )
 
     combine_sig = {
@@ -314,14 +284,14 @@ def test_mhc_gather_and_combine_kernels_compile_zero_spills(
         "so_row": "i64",
         "so_stream": "i64",
     }
-    _assert_zero_spills(
+    compile_and_assert_zero_spills(
         ASTSource(
             mhc_combine_kernel,
             combine_sig,
             constexprs={"block_g": block_g, "block_h": block_h},
         ),
         target,
-        num_warps=num_warps,
+        {"num_warps": num_warps},
     )
 
 
@@ -373,11 +343,10 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
             "block_k": m1_plan.down_block_k,
         },
     )
-    _assert_zero_spills(
+    compile_and_assert_zero_spills(
         src_dn_m1,
         target,
-        num_warps=m1_plan.down_num_warps,
-        num_stages=m1_plan.down_num_stages,
+        {"num_warps": m1_plan.down_num_warps, "num_stages": m1_plan.down_num_stages},
     )
 
     # 2. hc_up_mix_m1_kernel
@@ -412,11 +381,10 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
             "block_r": m1_plan.up_block_r,
         },
     )
-    _assert_zero_spills(
+    compile_and_assert_zero_spills(
         src_up_m1,
         target,
-        num_warps=m1_plan.up_num_warps,
-        num_stages=m1_plan.up_num_stages,
+        {"num_warps": m1_plan.up_num_warps, "num_stages": m1_plan.up_num_stages},
     )
 
     # 3. hc_down_tc_kernel
@@ -445,11 +413,10 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
                 "block_k": tc_plan.down_block_k,
             },
         )
-        _assert_zero_spills(
+        compile_and_assert_zero_spills(
             src_dn_tc,
             target,
-            num_warps=tc_plan.down_num_warps,
-            num_stages=tc_plan.down_num_stages,
+            {"num_warps": tc_plan.down_num_warps, "num_stages": tc_plan.down_num_stages},
         )
 
     # 4. hc_reduce_act_kernel & 5. hc_up_mix_packed_tc_kernel (both BF16 and scaled FP16)
@@ -482,7 +449,7 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
                 "block_n": tc_plan.reduce_block_n,
             },
         )
-        _assert_zero_spills(src_red, target, num_warps=tc_plan.reduce_num_warps)
+        compile_and_assert_zero_spills(src_red, target, {"num_warps": tc_plan.reduce_num_warps})
 
         for bm_tc in tc_block_ms:
             src_up_tc = ASTSource(
@@ -511,11 +478,10 @@ def _assert_hc_prepare_kernels_compile_zero_spills(
                     "block_r": br_tc,
                 },
             )
-            _assert_zero_spills(
+            compile_and_assert_zero_spills(
                 src_up_tc,
                 target,
-                num_warps=up_tc_warps,
-                num_stages=tc_plan.up_num_stages,
+                {"num_warps": up_tc_warps, "num_stages": tc_plan.up_num_stages},
             )
 
 
@@ -547,12 +513,12 @@ def test_hc_prepare_kernels_secondary_targets_smoke_compile_zero_spills(target: 
     ("target", "hidden_dim", "rank", "inject_mode"),
     arch_covering_params(
         [(2048, 256, 1), (2560, 256, 2), (2048, 512, 0)],
-        primary=GPUTarget("cuda", 120, 32),
-        split=(GPUTarget("cuda", 89, 32), GPUTarget("cuda", 80, 32)),
+        primary=cuda_target(120),
+        split=(cuda_target(89), cuda_target(80)),
         both=(0, 1, 2),
         canaries=[
-            (GPUTarget("cuda", 86, 32), (2560, 256, 2)),
-            (GPUTarget("cuda", 121, 32), (2560, 256, 2)),
+            (cuda_target(86), (2560, 256, 2)),
+            (cuda_target(121), (2560, 256, 2)),
         ],
         id_fn=lambda t, c: f"cuda-{t.arch}-h{c[0]}-r{c[1]}-inj{c[2]}",
     ),
@@ -605,7 +571,9 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             "one_shot": spec.down_one_shot,
         },
     )
-    ptx_down = _assert_zero_spills(src_down, target, num_warps=spec.down_num_warps, num_stages=2)
+    ptx_down = compile_and_assert_zero_spills(
+        src_down, target, {"num_warps": spec.down_num_warps, "num_stages": 2}
+    ).asm["ptx"]
     assert "0f4b400000" in ptx_down.lower()
     assert "prmt.b32" in ptx_down
     assert "cvt.rni" not in ptx_down
@@ -642,10 +610,9 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             "use_pdl": spec.use_pdl,
         },
     )
-    comp_red, red_spills = compile_with_spill_stores(
-        src_red, target=target, options={"num_warps": spec.reduce_num_warps, "num_stages": 2}
+    comp_red = compile_and_assert_zero_spills(
+        src_red, target, {"num_warps": spec.reduce_num_warps, "num_stages": 2}
     )
-    assert red_spills == 0
     assert ("griddepcontrol" in comp_red.asm["ptx"]) is expect_pdl
 
     src_up = ASTSource(
@@ -671,10 +638,9 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             "block_r_u32": spec.up_block_r_u32,
         },
     )
-    comp_up, up_spills = compile_with_spill_stores(
-        src_up, target=target, options={"num_warps": spec.up_num_warps, "num_stages": 2}
+    comp_up = compile_and_assert_zero_spills(
+        src_up, target, {"num_warps": spec.up_num_warps, "num_stages": 2}
     )
-    assert up_spills == 0
     assert ("griddepcontrol" in comp_up.asm["ptx"]) is expect_pdl
 
 
@@ -688,9 +654,9 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             (8, 2048, 256, 1, 64),
             (8, 300, 1024, 0, 16),
         ],
-        primary=GPUTarget("hip", "gfx1201", 32),
-        canaries=[(GPUTarget("hip", "gfx1200", 32), (4, 2560, 256, 2, 64))],
-        marks_fn=lambda _t, _c: _HIP,
+        primary=hip_target("gfx1201"),
+        canaries=[(hip_target("gfx1200"), (4, 2560, 256, 2, 64))],
+        marks_fn=lambda _t, _c: REQUIRES_LINUX_HIP,
         id_fn=lambda t, c: f"hip-{t.arch}-g{c[0]}-h{c[1]}-r{c[2]}-inj{c[3]}-gs{c[4]}",
     ),
 )
@@ -716,7 +682,6 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
     spec: Any = plan.spec
     assert spec is not None
     hip_opts = rocm_lds_only_fence_options()
-    check_no_global_inv = rocm_fences_only_lds()
     block_g = 1 << (num_streams - 1).bit_length() if num_streams > 1 else 1
     inv_sqrt_g = group_size**-0.5
 
@@ -752,14 +717,12 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
             "block_k": spec.down_block_k,
         },
     )
-    asm_down = _assert_zero_spills(
+    asm_down = compile_and_assert_zero_spills(
         src_down,
         target,
-        num_warps=spec.down_num_warps,
-        num_stages=1,
-        extra_options=hip_opts,
-        forbid_global_inv=check_no_global_inv,
-    )
+        {"num_warps": spec.down_num_warps, "num_stages": 1, **hip_opts},
+        check_lds_only_fences=True,
+    ).asm["amdgcn"]
     assert "v_dot4_i32_i8" in asm_down
     assert "global_load_b64" in asm_down
     assert "0x4b400000" in asm_down.lower()
@@ -790,14 +753,12 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
             "block_h": spec.up_block_h,
         },
     )
-    asm_up = _assert_zero_spills(
+    asm_up = compile_and_assert_zero_spills(
         src_up,
         target,
-        num_warps=spec.up_num_warps,
-        num_stages=1,
-        extra_options=hip_opts,
-        forbid_global_inv=check_no_global_inv,
-    )
+        {"num_warps": spec.up_num_warps, "num_stages": 1, **hip_opts},
+        check_lds_only_fences=True,
+    ).asm["amdgcn"]
     assert "v_dot4_i32_i8" in asm_up
     assert "global_load_b64" in asm_up
 
@@ -822,7 +783,6 @@ def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
     )
 
     hip_opts = rocm_lds_only_fence_options() if accel.is_amd_hip else {}
-    check_no_global_inv = accel.is_amd_hip and rocm_fences_only_lds()
     streams_block_h = 2048 if (total_rows == 16 and hidden_dim <= 2048) else 4096
     streams_warps = 8 if streams_block_h <= 2048 else 16
     src_streams = ASTSource(
@@ -871,12 +831,11 @@ def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "use_pdl": plan.use_pdl,
         },
     )
-    _assert_zero_spills(
+    compile_and_assert_zero_spills(
         src_streams,
         target,
-        num_warps=streams_warps,
-        extra_options=hip_opts,
-        forbid_global_inv=check_no_global_inv,
+        {"num_warps": streams_warps, **hip_opts},
+        check_lds_only_fences=accel.is_amd_hip,
     )
 
     flat_dim = 4 * hidden_dim
@@ -919,13 +878,11 @@ def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "one_shot": down_one_shot,
         },
     )
-    _assert_zero_spills(
+    compile_and_assert_zero_spills(
         src_down,
         target,
-        num_warps=plan.down_num_warps,
-        num_stages=plan.down_num_stages,
-        extra_options=hip_opts,
-        forbid_global_inv=check_no_global_inv,
+        {"num_warps": plan.down_num_warps, "num_stages": plan.down_num_stages, **hip_opts},
+        check_lds_only_fences=accel.is_amd_hip,
     )
 
     src_red = ASTSource(
@@ -960,13 +917,11 @@ def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "use_pdl": plan.use_pdl,
         },
     )
-    _assert_zero_spills(
+    compile_and_assert_zero_spills(
         src_red,
         target,
-        num_warps=plan.reduce_num_warps,
-        num_stages=plan.reduce_num_stages,
-        extra_options=hip_opts,
-        forbid_global_inv=check_no_global_inv,
+        {"num_warps": plan.reduce_num_warps, "num_stages": plan.reduce_num_stages, **hip_opts},
+        check_lds_only_fences=accel.is_amd_hip,
     )
 
     src_up = ASTSource(
@@ -995,13 +950,11 @@ def _assert_hc_prepare_int8_tc_kernels_compile_zero_spills(
             "use_pdl": plan.use_pdl,
         },
     )
-    _assert_zero_spills(
+    compile_and_assert_zero_spills(
         src_up,
         target,
-        num_warps=plan.up_num_warps,
-        num_stages=plan.up_num_stages,
-        extra_options=hip_opts,
-        forbid_global_inv=check_no_global_inv,
+        {"num_warps": plan.up_num_warps, "num_stages": plan.up_num_stages, **hip_opts},
+        check_lds_only_fences=accel.is_amd_hip,
     )
 
 

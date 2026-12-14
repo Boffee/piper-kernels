@@ -1,10 +1,9 @@
 """Fixed-budget forced selection, dynamic tensor inputs, and graph reuse."""
 
-from typing import Any
-
 import pytest
 import torch
 from _accelerators import sparse_piper_native_available
+from _triton_inspection import capture_triton_launch_metadata
 
 from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._sparse_piper import dispatch
@@ -226,8 +225,6 @@ def test_forced_metadata_is_validated(mistake):
 @pytest.mark.gpu
 @pytest.mark.skipif(not sparse_piper_native_available(), reason="requires native sparse attention")
 def test_graph_replay_reads_mutated_forced_ids_and_counts():
-    import triton  # noqa: PLC0415 - GPU-only listener keeps CPU collection Triton-free
-
     device = torch.device("cuda", 0)
     num_key_blocks = 65
     total_blocks = num_key_blocks + 1
@@ -262,21 +259,9 @@ def test_graph_replay_reads_mutated_forced_ids_and_counts():
             force_block_counts=counts,
         )
 
-    launched: dict[str, list[Any]] = {
-        "sparse_piper_scatter_force_block_bits_kernel": [],
-        "sparse_piper_single_load_radix_select_packed_routes_kernel": [],
-    }
-
-    def record_launch(metadata: Any) -> None:
-        info = metadata.get()
-        name = info.get("name")
-        if name in launched:
-            launched[name].append(info["function"])
-
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    triton.knobs.runtime.launch_enter_hook.add(record_launch)
-    try:
+    with capture_triton_launch_metadata() as records:
         with torch.cuda.stream(stream):
             run()
         torch.cuda.current_stream().wait_stream(stream)
@@ -289,8 +274,10 @@ def test_graph_replay_reads_mutated_forced_ids_and_counts():
             graph.replay()
             expected = run()
             torch.testing.assert_close(output, expected, atol=0, rtol=0)
-    finally:
-        triton.knobs.runtime.launch_enter_hook.remove(record_launch)
-    for name, functions in launched.items():
+    for name in (
+        "sparse_piper_scatter_force_block_bits_kernel",
+        "sparse_piper_single_load_radix_select_packed_routes_kernel",
+    ):
+        functions = [info["function"] for info in records if info.get("name") == name]
         assert len(functions) >= 4, (name, functions)
         assert len(set(functions)) == 1, (name, functions)

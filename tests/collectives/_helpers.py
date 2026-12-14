@@ -5,15 +5,13 @@ from __future__ import annotations
 import ctypes
 import pathlib
 import re
-import sys
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 import pytest
 import torch
-import triton
-from _nvidia_resources import compile_with_spill_stores
+from _compile_resources import compile_and_assert_zero_spills
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -24,8 +22,6 @@ from piper_kernels.collectives import (
     collective_mailbox_specs,
 )
 from piper_kernels.collectives._collectives.kernels import collective_chunked_kernel
-
-HIP_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="HIP compiler is Linux-only")
 
 
 def _supported_gpu_indices() -> list[int]:
@@ -143,16 +139,9 @@ def assert_compiled_zero_spills_and_isa(
     expect_vec16: bool = True,
 ) -> None:
     """Compile a collective kernel offline and assert zero spills, ISA fences, and vectorization."""
+    compiled = compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
     if target.backend == "hip":
-        compiled = triton.compile(source, target=target, options={"num_warps": num_warps})
-        assert compiled.asm["hsaco"]
         amdgcn = compiled.asm["amdgcn"]
-        vgpr_spills = re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-        priv_size = re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-        assert vgpr_spills is not None
-        assert int(vgpr_spills.group(1)) == 0
-        assert priv_size is not None
-        assert int(priv_size.group(1)) == 0
         assert not re.search(r"atomic_[^\n]*(SCOPE_SYS|sc0 sc1)", amdgcn)
         if target.arch == "gfx1201":
             assert "global_wb scope:SCOPE_SYS" in amdgcn
@@ -167,12 +156,7 @@ def assert_compiled_zero_spills_and_isa(
                 assert "dwordx4" in amdgcn
         return
 
-    compiled, spills = compile_with_spill_stores(
-        source, target=target, options={"num_warps": num_warps}
-    )
     ptx = compiled.asm["ptx"]
-    assert ptx
-    assert spills == 0
     assert re.search(r"\bfence\.(release|acquire|acq_rel)\.sys\b", ptx)
     assert "st.relaxed.sys.global.b64" in ptx
     assert "ld.relaxed.sys.global.b64" in ptx
