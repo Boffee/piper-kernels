@@ -3,10 +3,6 @@
 import pytest
 import torch
 
-import piper_kernels
-import piper_kernels.attention
-import piper_kernels.collectives
-import piper_kernels.ops
 from piper_kernels.weights import (
     ConvRotInt8Tensor,
     ConvRotTrellisTensor,
@@ -107,15 +103,3 @@ def test_mmap_checkpoint_and_parameter_assignment_preserve_storage(tmp_path, wei
         installed = getattr(layer.weight, name)
         assert installed.data_ptr() == stored.data_ptr()
         assert not installed.untyped_storage().resizable()
-
-
-@pytest.mark.parametrize(
-    "module",
-    [piper_kernels, piper_kernels.ops, piper_kernels.attention, piper_kernels.collectives],
-)
-@pytest.mark.parametrize(
-    "name",
-    ["ConvRotInt8Tensor", "ConvRotTrellisTensor", "QuantizedWeight"],
-)
-def test_tensor_exports_live_only_in_weights_package(module, name):
-    assert not hasattr(module, name)

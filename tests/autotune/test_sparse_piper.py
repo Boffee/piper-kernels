@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -10,11 +9,7 @@ import pytest
 import torch
 from _accelerators import rdna4_available, sparse_piper_native_available
 
-from piper_kernels._triton.targets import (
-    SUPPORTED_AMD_ARCHITECTURES,
-    SUPPORTED_NVIDIA_ARCHITECTURES,
-    AcceleratorTarget,
-)
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._sparse_piper import contracts
 from piper_kernels.attention._sparse_piper._nvidia import tuning as nv_tuning
 from scripts.autotune import engine
@@ -22,96 +17,7 @@ from scripts.autotune.sparse_piper import _harness as sp_harness
 from scripts.autotune.sparse_piper import amd as amd_stages
 from scripts.autotune.sparse_piper import nvidia as nv_stages
 
-
-def _all_stage_candidates(
-    defn: engine.StageDefinition[Any, Any],
-    target: AcceleratorTarget,
-    shape: Any,
-) -> list[Any]:
-    validator = engine.make_candidate_validator(defn, target)
-    coarse, _ = engine.expand_coarse_space(defn.space, target, shape, validator=validator)
-    refined = engine.expand_refine_space(defn.space, target, shape, coarse, validator=validator)
-    return list(dict.fromkeys([*coarse, *refined]))
-
-
-def test_sparse_piper_stage_selection_coverage_and_describe() -> None:
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    sm89 = AcceleratorTarget("cuda", "sm89")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-
-    assert [s.stage_id for s in engine.select_stages(["sparse_piper"], target=sm120)] == [
-        "sparse_piper.minmax_score",
-        "sparse_piper.attention",
-        "sparse_piper.prep",
-    ]
-    assert [s.stage_id for s in engine.select_stages(["sparse_piper"], target=gfx1201)] == [
-        "sparse_piper.minmax_score",
-        "sparse_piper.attention",
-    ]
-
-    cov = [row for row in engine.stage_coverage_summary() if "/_sparse_piper/" in row[0]]
-    assert cov == [
-        ("attention/_sparse_piper/_amd", "minmax_score", "writable"),
-        ("attention/_sparse_piper/_amd", "attention", "writable"),
-        ("attention/_sparse_piper/_nvidia", "minmax_score", "writable"),
-        ("attention/_sparse_piper/_nvidia", "attention", "writable"),
-        ("attention/_sparse_piper/_nvidia", "prep", "writable"),
-    ]
-
-    for stage_defn, tgt, cov_token in (
-        (nv_stages.MINMAX_SCORE, sm120, "4/4"),
-        (nv_stages.MINMAX_SCORE, sm89, "4/4"),
-        (nv_stages.ATTENTION, sm120, "7/7"),
-        (nv_stages.ATTENTION, sm89, "2/2"),
-        (nv_stages.PREP, sm120, "1/1"),
-        (nv_stages.PREP, sm89, "1/1"),
-        (amd_stages.MINMAX_SCORE, gfx1201, "5/5"),
-        (amd_stages.ATTENTION, gfx1201, "2/2"),
-    ):
-        desc = engine.describe_stage_space(stage_defn, tgt)
-        assert f"Production coverage: {cov_token}" in desc
-
-
-def test_sparse_piper_stages_write_roundtrip_to_temp_json(tmp_path: Path) -> None:
-    for stage_defn, backend_name, archs in (
-        (nv_stages.MINMAX_SCORE, "cuda", SUPPORTED_NVIDIA_ARCHITECTURES),
-        (nv_stages.ATTENTION, "cuda", SUPPORTED_NVIDIA_ARCHITECTURES),
-        (nv_stages.PREP, "cuda", SUPPORTED_NVIDIA_ARCHITECTURES),
-        (amd_stages.MINMAX_SCORE, "hip", SUPPORTED_AMD_ARCHITECTURES),
-        (amd_stages.ATTENTION, "hip", SUPPORTED_AMD_ARCHITECTURES),
-    ):
-        assert stage_defn.tuning is not None
-        assert stage_defn.prod_cfg is not None
-        src_json: Path = stage_defn.tuning.TUNING_DATA_PATH
-        for arch_name in archs:
-            target = AcceleratorTarget(backend_name, arch_name)
-            base_table = stage_defn.tuning.ARCH_TUNINGS[arch_name]
-            shapes = stage_defn.resolve_shapes(target)
-            results = tuple(
-                engine.ShapeResult(
-                    s,
-                    stage_defn.prod_cfg(base_table, s),
-                    1.0,
-                    0,
-                    stage_defn.prod_cfg(base_table, s),
-                    1.0,
-                    1,
-                )
-                for s in shapes
-            )
-            patch = engine.build_stage_patch(
-                stage_defn, engine.StageReport(stage_defn.stage_id, results, 0.0, 0.0, 0.0)
-            )
-            dest = tmp_path / f"{backend_name}_{arch_name}_{stage_defn.stage_name}.json"
-            dest.write_text(src_json.read_text(encoding="utf-8"), encoding="utf-8")
-            written_path, _changed = engine.write_stage_patch(
-                stage_defn,
-                target,
-                patch,
-                provenance={"source": "test"},
-                dest_override=dest,
-            )
-            assert written_path == dest
+from ._helpers import all_stage_candidates, assert_stage_distinguishes_all_candidates
 
 
 def test_sparse_piper_autotune_stages_distinguish_all_candidates(
@@ -151,16 +57,9 @@ def test_sparse_piper_autotune_stages_distinguish_all_candidates(
             return torch.empty((1, 1, 1, 1), dtype=torch.float32)
 
         monkeypatch.setattr(sp_harness, "routing_scores", _capture_score)
-        shape = stage_defn.resolve_shapes(target)[0]
-        cands = _all_stage_candidates(stage_defn, target, shape)
-        runner = stage_defn.prepare(cpu, target).runners(shape)
-        assert callable(runner)
-        sigs: dict[Any, Any] = {}
-        for cand in cands:
-            captured.clear()
-            runner(cand)
-            sigs[cand] = tuple(captured)
-        assert len(set(sigs.values())) == len(cands), (target.architecture, stage_defn.stage_id)
+        assert_stage_distinguishes_all_candidates(
+            stage_defn, target, captured, shapes=(stage_defn.resolve_shapes(target)[0],), device=cpu
+        )
 
     def _fake_prepared_fixture(
         dev: torch.device,
@@ -198,21 +97,7 @@ def test_sparse_piper_autotune_stages_distinguish_all_candidates(
             return fix.output_bshd
 
         monkeypatch.setattr(sp_harness, "launch_prepared_attention_fixture", _capture_prepared)
-        for shape in stage_defn.resolve_shapes(target):
-            cands = _all_stage_candidates(stage_defn, target, shape)
-            runners = stage_defn.prepare(cpu, target).runners(shape)
-            assert not callable(runners)
-            sigs = {}
-            for cand in cands:
-                captured_attn.clear()
-                for runner in runners:
-                    runner(cand)
-                sigs[cand] = tuple(captured_attn)
-            assert len(set(sigs.values())) == len(cands), (
-                target.architecture,
-                stage_defn.stage_id,
-                shape,
-            )
+        assert_stage_distinguishes_all_candidates(stage_defn, target, captured_attn, device=cpu)
 
 
 def test_nvidia_prep_stage_distinguishes_all_candidates_without_timed_validation(
@@ -249,17 +134,7 @@ def test_nvidia_prep_stage_distinguishes_all_candidates_without_timed_validation
         return torch.empty_like(query)
 
     monkeypatch.setattr(sp_harness, "run_sparse_piper_attention", _capture_prep)
-    prep_shape = nv_stages.PREP.resolve_shapes(sm120)[0]
-    prep_cands = _all_stage_candidates(nv_stages.PREP, sm120, prep_shape)
-    prep_runners = nv_stages.PREP.prepare(cpu, sm120).runners(prep_shape)
-    assert not callable(prep_runners)
-    prep_sigs: dict[Any, Any] = {}
-    for cand in prep_cands:
-        captured_prep.clear()
-        for runner in prep_runners:
-            runner(cand)
-        prep_sigs[cand] = tuple(captured_prep)
-    assert len(set(prep_sigs.values())) == len(prep_cands)
+    assert_stage_distinguishes_all_candidates(nv_stages.PREP, sm120, captured_prep, device=cpu)
 
 
 def test_nvidia_attention_shapes_preserve_distinct_regimes_and_coarse_residual() -> None:
@@ -330,7 +205,7 @@ def test_nvidia_prep_spill_probes_only_probe_fused_kernel_when_enabled(
     harness = nv_stages.PREP.prepare(cpu, sm120)
     assert harness.spills is not None
 
-    for cand in _all_stage_candidates(nv_stages.PREP, sm120, "prep"):
+    for cand in all_stage_candidates(nv_stages.PREP, sm120, "prep"):
         probed.clear()
         assert harness.spills("prep", cand) == 0
         kernel_names = [name for name, _ in probed]

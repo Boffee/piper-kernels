@@ -36,8 +36,6 @@ from scripts.autotune.convrot_int8_conv3d import amd as amd_conv3d_stages
 from scripts.autotune.convrot_int8_conv3d import nvidia as nv_conv3d_stages
 from scripts.autotune.convrot_int8_linear import amd as amd_int8_stages
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_stages
-from scripts.autotune.convrot_int8_piper import amd as amd_dense_stages
-from scripts.autotune.convrot_int8_piper import nvidia as nv_dense_stages
 from scripts.autotune.convrot_int8_sparse_piper import _harness as sparse_proj_harness
 from scripts.autotune.convrot_int8_sparse_piper import amd as amd_sparse_proj_stages
 from scripts.autotune.convrot_int8_sparse_piper import nvidia as nv_sparse_proj_stages
@@ -54,6 +52,7 @@ from scripts.autotune.trellis_kv import amd as amd_stages
 from scripts.autotune.trellis_kv import nvidia as nv_stages
 from scripts.autotune.trellis_linear import amd as amd_linear_stages
 from scripts.autotune.trellis_linear import nvidia as nv_linear_stages
+from tests.autotune._helpers import assert_stage_distinguishes_all_candidates
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _NVIDIA_TUNING_JSON = (
@@ -821,34 +820,18 @@ def test_declarative_search_space_schema_refine_legality_and_describe() -> None:
 def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
     """Exhaustively validate every registered stage's search space on every GPU arch (CPU-only)."""
     all_stages = engine.discover_plugins()
-    hip_stages = engine.select_stages(["trellis_kv"], target=AcceleratorTarget("hip", "gfx1201"))
-    cuda_stages = engine.select_stages(["trellis_kv"], target=AcceleratorTarget("cuda", "sm120"))
-
-    assert [s.stage_id for s in hip_stages] == [
-        "trellis_kv.frozen",
-        "trellis_kv.tail",
-        "trellis_kv.reduce",
-        "trellis_kv.sparse_union",
-        "trellis_kv.encoder",
-        "trellis_kv.quant",
-    ]
-    assert [s.stage_id for s in cuda_stages] == [
-        "trellis_kv.frozen",
-        "trellis_kv.tail",
-        "trellis_kv.reduce",
-        "trellis_kv.sparse_union",
-        "trellis_kv.encoder",
-        "trellis_kv.pdl_epilogue",
-        "trellis_kv.pdl_max_prep_grid_x",
-        "trellis_kv.pdl_max_epilogue_tokens",
-    ]
+    assert all_stages
 
     # Every candidate across every arch in ARCH_TUNINGS must satisfy validate_tuning(),
-    # every active family must produce >=1 candidate, and every registered stage must be writable
-    # with 100% production coverage and lossless round-tripping.
+    # every active family must produce >=1 candidate, every registered stage must be writable
+    # with 100% production coverage and lossless round-tripping, and --describe must succeed.
+    by_op_backend: dict[tuple[str, str], list[str]] = {}
     for defn in all_stages:
         assert defn.is_writable, f"Registered autotune stage {defn.stage_id!r} must be writable"
         engine.validate_stage_space(defn)
+        op = defn.stage_id.split(".", 1)[0]
+        for backend in defn.backends:
+            by_op_backend.setdefault((op, backend), []).append(defn.stage_id)
         if defn.tuning is not None:
             feature_pkg = defn.tuning.__name__.rsplit(".", 2)[0]
             contracts_mod = importlib.import_module(f"{feature_pkg}.contracts")
@@ -860,71 +843,38 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
                 f"Autotune stage {defn.stage_id!r} ({stage_key!r}) not in declared stages "
                 f"{sorted(allowed_stages)} for {defn.tuning.__name__}"
             )
+            archs = tuple(defn.tuning.ARCH_TUNINGS)
+            probe_archs = (archs[0],) if len(archs) == 1 else (archs[0], archs[-1])
+            for arch in probe_archs:
+                tgt = AcceleratorTarget(defn.backends[0], arch)
+                desc = engine.describe_stage_space(defn, tgt)
+                assert f"=== {defn.stage_id} " in desc
+                shapes = defn.resolve_shapes(tgt)
+                assert (
+                    f"Production coverage: {len(shapes)}/{len(shapes)} shapes inside declared space"
+                    in desc
+                )
 
-    hip_linear = engine.select_stages(
-        ["trellis_linear"], target=AcceleratorTarget("hip", "gfx1201")
-    )
-    cuda_linear = engine.select_stages(
-        ["trellis_linear"], target=AcceleratorTarget("cuda", "sm120")
-    )
-    assert [s.stage_id for s in hip_linear] == [
-        "trellis_linear.gemm",
-        "trellis_linear.gemv",
-        "trellis_linear.gemv_fused",
-        "trellis_linear.scratch",
-    ]
-    assert [s.stage_id for s in cuda_linear] == [
-        "trellis_linear.gemm",
-        "trellis_linear.gemv",
-        "trellis_linear.use_pdl",
-        "trellis_linear.gemm_l2_crossover",
-        "trellis_linear.scratch",
-    ]
-
-    # --describe formatting succeeds on CPU for both trellis_kv and trellis_linear stages,
-    # including partial-shape subsets (must not drop candidates on missing catch-all dims).
     sm120 = AcceleratorTarget("cuda", "sm120")
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    for stage_defn, tgt, token, cov in (
-        (cuda_stages[0], sm120, "NvidiaPrefillM1WSConfig", "16/16"),
-        (hip_stages[1], gfx1201, "TailConfig", "14/14"),
-        (cuda_linear[0], sm120, "NvidiaGemmRegimeConfig", "5/5"),
-        (cuda_linear[1], sm120, "NvidiaGemvConfig", "48/48"),
-        (cuda_linear[2], sm120, "PDL", "1/1"),
-        (cuda_linear[3], sm120, "fused SMEM W8A8 GEMM", "5/5"),
-        (cuda_linear[4], sm120, "NvidiaScratchTuning", "1/1"),
-        (hip_linear[0], gfx1201, "AmdGemmTileConfig", "14/14"),
-        (hip_linear[1], gfx1201, "AmdGemvSplitkConfig", "13/13"),
-        (hip_linear[2], gfx1201, "AmdGemvFusedConfig", "20/20"),
-        (hip_linear[3], gfx1201, "AmdScratchTuning", "1/1"),
-    ):
-        desc = engine.describe_stage_space(stage_defn, tgt)
-        assert token in desc
-        assert f"Production coverage: {cov}" in desc
-    partial_frozen = engine.replace(cuda_stages[0], shapes=((128, 16),))
+    for (op, backend), expected_ids in sorted(by_op_backend.items()):
+        probe_target = sm120 if backend == "cuda" else gfx1201
+        assert [s.stage_id for s in engine.select_stages([op], target=probe_target)] == expected_ids
+
+    # Partial-shape subsets must not drop candidates on missing catch-all dims.
+    partial_frozen = engine.replace(nv_stages.FROZEN, shapes=((128, 16),))
     assert "28 coarse / 84 total candidates" in engine.describe_stage_space(partial_frozen, sm120)
 
-    # Every .rules table across all modern tuning.json files is writable (0 manual/report-only).
+    # Every field across all 32 vendor ArchTuning tables is writable (0 manual/report-only).
     coverage = engine.stage_coverage_summary()
     assert coverage
     assert all(status == "writable" for _, _, status in coverage), (
         f"Non-writable tuning.json stages: {coverage}"
     )
-    linear_cov = [row for row in coverage if "convrot/trellis" in row[0]]
-    assert linear_cov == [
-        ("ops/_linear/convrot/trellis/_amd", "gemv", "writable"),
-        ("ops/_linear/convrot/trellis/_amd", "gemv_fused", "writable"),
-        ("ops/_linear/convrot/trellis/_amd", "gemm", "writable"),
-        ("ops/_linear/convrot/trellis/_amd", "scratch", "writable"),
-        ("ops/_linear/convrot/trellis/_nvidia", "use_pdl", "writable"),
-        ("ops/_linear/convrot/trellis/_nvidia", "gemm", "writable"),
-        ("ops/_linear/convrot/trellis/_nvidia", "gemv", "writable"),
-        ("ops/_linear/convrot/trellis/_nvidia", "scratch", "writable"),
-    ]
 
     # Duplicate registrations and invalid stage attributes fail loudly.
     with pytest.raises(ValueError, match="Duplicate"):
-        engine.register_stage(cuda_stages[0])
+        engine.register_stage(nv_stages.FROZEN)
     with pytest.raises(ValueError, match="no attribute"):
         engine.register_stage(
             engine.StageDefinition(
@@ -939,7 +889,7 @@ def test_all_registered_autotune_search_spaces_are_valid_on_cpu() -> None:
             )
         )
     with pytest.raises(ValueError, match="Unknown selector"):
-        engine.select_stages(["nonexistent_op"], target=AcceleratorTarget("hip", "gfx1201"))
+        engine.select_stages(["nonexistent_op"], target=gfx1201)
 
 
 def test_harness_prod_cfg_override_and_nv_gemv_sm_baseline(
@@ -1165,55 +1115,7 @@ def test_precompile_capture_intercepts_triton_compile_ast_source(tmp_path: Path)
 
 
 def test_convrot_int8_linear_rule_compression() -> None:
-    """Verify ConvRot INT8 autotune describe, coverage, and 2-D/AMD rule compression."""
-    nv_int8_desc = engine.describe_stage_space(
-        nv_int8_stages.GEMM, AcceleratorTarget("cuda", "sm120")
-    )
-    assert "NvidiaGemmConfig[gluon_tma]" in nv_int8_desc
-    assert "Production coverage: 40/40" in nv_int8_desc
-    for nv_arch in ("sm80", "sm89", "sm120"):
-        nv_target = AcceleratorTarget("cuda", nv_arch)
-        nv_validator = engine.make_candidate_validator(nv_int8_stages.GEMM, nv_target)
-        for shape in nv_int8_stages.GEMM.shapes:
-            core, _ = engine.expand_coarse_space(
-                nv_int8_stages.GEMM.space, nv_target, shape, validator=nv_validator
-            )
-            assert core, (nv_arch, shape)
-    amd_int8_desc = engine.describe_stage_space(
-        amd_int8_stages.GEMM, AcceleratorTarget("hip", "gfx1201")
-    )
-    assert "AmdGemmConfig" in amd_int8_desc
-    assert "Production coverage: 8/8" in amd_int8_desc
-    for amd_arch in ("gfx1201", "gfx1200"):
-        amd_target = AcceleratorTarget("hip", amd_arch)
-        validator = engine.make_candidate_validator(amd_int8_stages.GEMM, amd_target)
-        for shape in amd_int8_stages.GEMM.shapes:
-            core, _ = engine.expand_coarse_space(
-                amd_int8_stages.GEMM.space, amd_target, shape, validator=validator
-            )
-            assert core, (amd_arch, shape)
-    for stage_defn, tgt, token in (
-        (nv_int8_stages.GEMV, AcceleratorTarget("cuda", "sm89"), "NvidiaGemvTuning"),
-        (nv_int8_stages.GEMV, AcceleratorTarget("cuda", "sm120"), "dp4a GEMV disabled"),
-        (nv_int8_stages.MULTI_GEMM, AcceleratorTarget("cuda", "sm120"), "NvidiaMultiGemmTuning"),
-        (amd_int8_stages.MULTI_GEMM, AcceleratorTarget("hip", "gfx1201"), "AmdMultiGemmTuning"),
-    ):
-        desc = engine.describe_stage_space(stage_defn, tgt)
-        assert token in desc
-        assert "Production coverage: 1/1" in desc
-    int8_cov = [row for row in engine.stage_coverage_summary() if "convrot/int8/" in row[0]]
-    assert int8_cov == [
-        ("ops/_conv3d/convrot/int8/_amd", "preparation", "writable"),
-        ("ops/_conv3d/convrot/int8/_amd", "convolution", "writable"),
-        ("ops/_conv3d/convrot/int8/_nvidia", "preparation", "writable"),
-        ("ops/_conv3d/convrot/int8/_nvidia", "convolution", "writable"),
-        ("ops/_linear/convrot/int8/_amd", "gemm", "writable"),
-        ("ops/_linear/convrot/int8/_amd", "multi_gemm", "writable"),
-        ("ops/_linear/convrot/int8/_nvidia", "gemm", "writable"),
-        ("ops/_linear/convrot/int8/_nvidia", "gemv", "writable"),
-        ("ops/_linear/convrot/int8/_nvidia", "multi_gemm", "writable"),
-    ]
-
+    """Verify ConvRot INT8 autotune 2-D NVIDIA smoothing and AMD rule compression."""
     nv_small = nv_int8_stages.nv_tuning.NvidiaGemmConfig(
         "triton", 32, 64, 128, 8, 4, 0, True, False
     )
@@ -1384,24 +1286,8 @@ def test_amd_gemv_and_fused_rule_builders_preserve_all_winners_without_shadowing
     _assert_stage_roundtrip(amd_linear_stages.GEMV_FUSED, gfx1201, _pick_fused)
 
 
-def test_convrot_int8_conv3d_rule_compression() -> None:
-    """Verify ConvRot INT8 Conv3D autotune describe, 100% coverage, and INT8 parity helper."""
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    sm89 = AcceleratorTarget("cuda", "sm89")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-
-    for stage_defn, tgt, token, cov in (
-        (nv_conv3d_stages.PREPARATION, sm120, "NvidiaPreparationConfig", "16/16"),
-        (nv_conv3d_stages.CONVOLUTION, sm120, "NvidiaConvolutionConfig", "24/24"),
-        (nv_conv3d_stages.CONVOLUTION, sm89, "NvidiaConvolutionConfig", "24/24"),
-        (amd_conv3d_stages.PREPARATION, gfx1201, "AmdPreparationConfig", "6/6"),
-        (amd_conv3d_stages.CONVOLUTION, gfx1201, "AmdConvolutionConfig", "25/25"),
-    ):
-        desc = engine.describe_stage_space(stage_defn, tgt)
-        assert token in desc
-        assert f"Production coverage: {cov}" in desc
-
-    # INT8 preparation parity permits rare <=1-LSB FP32 tie-crossings and rejects real drift.
+def test_default_int8_parity() -> None:
+    """INT8 preparation parity permits rare <=1-LSB FP32 tie-crossings and rejects real drift."""
     ref_q = torch.zeros(4096, dtype=torch.int8)
     assert engine.default_int8_parity(ref_q, ref_q.clone())
     one_lsb = ref_q.clone()
@@ -1462,40 +1348,12 @@ def test_convrot_int8_conv3d_amd_boundaries_and_zero_spill() -> None:
                 )
 
 
-def test_qkv_prepare_autotune_describe_and_rule_compression() -> None:
-    """Verify qkv_prepare stage discovery, coverage, 2-D compression, and zero-spill probes."""
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    sm89 = AcceleratorTarget("cuda", "sm89")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    gfx1200 = AcceleratorTarget("hip", "gfx1200")
-    assert [s.stage_id for s in engine.select_stages(["qkv_prepare"], target=sm120)] == [
-        "qkv_prepare.prepare",
-        "qkv_prepare.prepare_pdl",
-    ]
-    assert [s.stage_id for s in engine.select_stages(["qkv_prepare"], target=gfx1201)] == [
-        "qkv_prepare.prepare"
-    ]
-    for stage, tgt in (
-        (nv_qkv_stages.PREPARE, sm120),
-        (nv_qkv_stages.PREPARE, sm89),
-        (amd_qkv_stages.PREPARE, gfx1201),
-        (amd_qkv_stages.PREPARE, gfx1200),
-    ):
-        desc = engine.describe_stage_space(stage, tgt)
-        assert "PrepareConfig" in desc
-        assert "Production coverage: 30/30" in desc
-
-    pdl_sm120 = engine.describe_stage_space(nv_qkv_stages.PREPARE_PDL, sm120)
-    assert "-> prepare" in pdl_sm120
-    assert "Production coverage: 6/6" in pdl_sm120
-    pdl_sm89 = engine.describe_stage_space(nv_qkv_stages.PREPARE_PDL, sm89)
+def test_qkv_prepare_autotune_rule_compression() -> None:
+    """Verify qkv_prepare PDL hardware skip reason, 2-D compression, and zero-spill probes."""
+    pdl_sm89 = engine.describe_stage_space(
+        nv_qkv_stages.PREPARE_PDL, AcceleratorTarget("cuda", "sm89")
+    )
     assert "requires hardware PDL support" in pdl_sm89
-
-    qkv_cov = [row for row in engine.stage_coverage_summary() if "_qkv_prepare" in row[0]]
-    assert qkv_cov == [
-        ("attention/_qkv_prepare/_amd", "prepare", "writable"),
-        ("attention/_qkv_prepare/_nvidia", "prepare", "writable"),
-    ]
 
     # Non-identical d tiers keep their sealing catch-all so smaller d never leaks into wider d's
     # max_tokens rules, while identical trailing tiers and 1-point interior ties collapse cleanly.
@@ -1790,13 +1648,6 @@ def test_writable_trellis_kv_sparse_union_and_encoder_roundtrip() -> None:
     with pytest.raises(KeyError, match="Unsupported tuning target"):
         engine.resolve_tuning_arch(nv_stages.nv_tuning, AcceleratorTarget("cuda", "sm90"))
 
-    for arch in ("gfx1200", "gfx1201"):
-        _assert_stage_roundtrip(amd_stages.SPARSE_UNION, AcceleratorTarget("hip", arch))
-    for arch in ("sm80", "sm89", "sm120"):
-        _assert_stage_roundtrip(nv_stages.SPARSE_UNION, AcceleratorTarget("cuda", arch))
-    for arch in ("sm80", "sm89", "sm120", "sm121"):
-        _assert_stage_roundtrip(nv_stages.ENCODER, AcceleratorTarget("cuda", arch))
-
     # Regression: mid-tier Hash winner followed by None/Bitonic must not extrapolate max_ucap // 2
     # past blk_tiers[idx + 1], and d=256 merged tail runs must not pop against split d=128 runs.
     nv_t = nv_stages.nv_tuning
@@ -1950,7 +1801,6 @@ def test_scalar_and_regime_crossover_patch_stages_end_to_end(tmp_path: Path) -> 
 
     # 1. Sub-dataclass regime-crossover stage patching prepare.pdl_max_tokens while keeping rules.
     pdl_tokens_stage = nv_qkv_stages.PREPARE_PDL
-    engine.validate_stage_space(pdl_tokens_stage)
     assert "-> prepare" in engine.describe_stage_space(
         pdl_tokens_stage, AcceleratorTarget("cuda", "sm120")
     )
@@ -1983,7 +1833,6 @@ def test_scalar_and_regime_crossover_patch_stages_end_to_end(tmp_path: Path) -> 
 
     # 2. Top-level scalar stage patching use_pdl directly (validate_tuning filters SM8x True).
     use_pdl_stage = nv_linear_stages.USE_PDL
-    engine.validate_stage_space(use_pdl_stage)
     nv_dest = tmp_path / "nv_linear_tuning.json"
     shutil.copy(nv_linear_stages.nv_tuning.TUNING_DATA_PATH, nv_dest)
     _, changed_nv = engine.write_stage_patch(
@@ -2452,81 +2301,6 @@ def test_trellis_kv_amd_vendor_stages_distinguish_all_candidates(
         assert len(set(enc_sigs.values())) == len(enc_cands)
 
 
-def _all_stage_candidates(
-    defn: engine.StageDefinition[Any, Any],
-    target: AcceleratorTarget,
-    shape: Any,
-) -> list[Any]:
-    validator = engine.make_candidate_validator(defn, target)
-    coarse, _ = engine.expand_coarse_space(defn.space, target, shape, validator=validator)
-    refined = engine.expand_refine_space(defn.space, target, shape, coarse, validator=validator)
-    return list(dict.fromkeys([*coarse, *refined]))
-
-
-def test_sampling_and_moe_router_stage_selection_and_describe() -> None:
-    """Verify sampling and moe_router stage registration, selection, coverage, and --describe."""
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    sm89 = AcceleratorTarget("cuda", "sm89")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-
-    assert [s.stage_id for s in engine.select_stages(["sampling"], target=sm120)] == [
-        "sampling.pipeline",
-        "sampling.fallback",
-    ]
-    assert [s.stage_id for s in engine.select_stages(["sampling"], target=gfx1201)] == [
-        "sampling.pipeline",
-        "sampling.fallback",
-    ]
-    assert [s.stage_id for s in engine.select_stages(["moe_router"], target=sm120)] == [
-        "moe_router.tc",
-        "moe_router.simt",
-        "moe_router.topk",
-        "moe_router.use_pdl",
-    ]
-    assert [s.stage_id for s in engine.select_stages(["moe_router"], target=gfx1201)] == [
-        "moe_router.tc",
-        "moe_router.simt",
-        "moe_router.topk",
-    ]
-
-    for stage_defn, tgt, token in (
-        (nv_sampling_stages.PIPELINE, sm120, "PipelineConfig"),
-        (nv_sampling_stages.FALLBACK, sm120, "FallbackConfig"),
-        (amd_sampling_stages.PIPELINE, gfx1201, "PipelineConfig"),
-        (amd_sampling_stages.FALLBACK, gfx1201, "FallbackConfig"),
-        (nv_router_stages.TC, sm120, "NvidiaTcConfig"),
-        (nv_router_stages.SIMT, sm120, "NvidiaSimtConfig[tma_tc_multi_row]"),
-        (nv_router_stages.SIMT, sm89, "NvidiaSimtConfig[multi_row_16bit_simt]"),
-        (nv_router_stages.TOPK, sm120, "TopKConfig"),
-        (nv_router_stages.USE_PDL, sm120, "PDL"),
-        (amd_router_stages.TC, gfx1201, "AmdTcConfig"),
-        (amd_router_stages.SIMT, gfx1201, "AmdSimtConfig"),
-        (amd_router_stages.TOPK, gfx1201, "TopKConfig"),
-    ):
-        desc = engine.describe_stage_space(stage_defn, tgt)
-        assert token in desc
-        assert "Production coverage: 1/1" in desc
-
-    cov = engine.stage_coverage_summary()
-    sampling_cov = [row for row in cov if "ops/_sampling/" in row[0]]
-    assert sampling_cov == [
-        ("ops/_sampling/_amd", "pipeline", "writable"),
-        ("ops/_sampling/_amd", "fallback", "writable"),
-        ("ops/_sampling/_nvidia", "pipeline", "writable"),
-        ("ops/_sampling/_nvidia", "fallback", "writable"),
-    ]
-    router_cov = [row for row in cov if "ops/_moe_router/" in row[0]]
-    assert router_cov == [
-        ("ops/_moe_router/_amd", "tc", "writable"),
-        ("ops/_moe_router/_amd", "simt", "writable"),
-        ("ops/_moe_router/_amd", "topk", "writable"),
-        ("ops/_moe_router/_nvidia", "use_pdl", "writable"),
-        ("ops/_moe_router/_nvidia", "tc", "writable"),
-        ("ops/_moe_router/_nvidia", "simt", "writable"),
-        ("ops/_moe_router/_nvidia", "topk", "writable"),
-    ]
-
-
 def test_sampling_autotune_stages_distinguish_all_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2591,16 +2365,14 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
         monkeypatch.setattr(sampling_harness, "launch_top_k_top_p_sample", _capture_sample)
         monkeypatch.setattr(sampling_harness, "launch_speculative_verify", _capture_verify)
 
-        pipe_cands = _all_stage_candidates(mod.PIPELINE, target, "pipeline")
-        assert len(pipe_cands) == 72
-        pipe_runners = mod.PIPELINE.prepare(cpu, target).runners("pipeline")
-        assert not callable(pipe_runners)
-        pipe_sigs: dict[Any, tuple[Any, ...]] = {}
-        for cfg in pipe_cands:
-            captured.clear()
-            for runner in pipe_runners:
-                runner(cfg)
-            pipe_sigs[cfg] = tuple(
+        assert_stage_distinguishes_all_candidates(
+            mod.PIPELINE,
+            target,
+            captured,
+            shapes=("pipeline",),
+            device=cpu,
+            expected_count=72,
+            transform=lambda rows: tuple(
                 (
                     kind,
                     plan.block_v,
@@ -2609,25 +2381,26 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
                     plan.compact_warps,
                     plan.reduce_warps,
                 )
-                for kind, plan, _is_zero, _tk in captured
-            )
-        assert len(set(pipe_sigs.values())) == len(pipe_cands), (target.architecture, "pipeline")
+                for kind, plan, _is_zero, _tk in rows
+            ),
+        )
 
-        fb_cands = _all_stage_candidates(mod.FALLBACK, target, "fallback")
-        assert len(fb_cands) == 6
-        fb_runners = mod.FALLBACK.prepare(cpu, target).runners("fallback")
-        assert not callable(fb_runners)
-        fb_sigs: dict[Any, tuple[Any, ...]] = {}
-        for cfg in fb_cands:
-            captured.clear()
-            for runner in fb_runners:
-                runner(cfg)
-            assert all(is_zero and tk == 0 for _, _, is_zero, tk in captured)
-            fb_sigs[cfg] = tuple(
+        def _fallback_sig(rows: list[Any]) -> tuple[Any, ...]:
+            assert all(is_zero and tk == 0 for _, _, is_zero, tk in rows)
+            return tuple(
                 (kind, plan.fallback_block_v, plan.fallback_warps)
-                for kind, plan, _is_zero, _tk in captured
+                for kind, plan, _is_zero, _tk in rows
             )
-        assert len(set(fb_sigs.values())) == len(fb_cands), (target.architecture, "fallback")
+
+        assert_stage_distinguishes_all_candidates(
+            mod.FALLBACK,
+            target,
+            captured,
+            shapes=("fallback",),
+            device=cpu,
+            expected_count=6,
+            transform=_fallback_sig,
+        )
 
 
 def test_moe_router_autotune_stages_distinguish_all_candidates(
@@ -2697,109 +2470,27 @@ def test_moe_router_autotune_stages_distinguish_all_candidates(
         monkeypatch.setattr(router_harness, "moe_router_dispatch", _capture_router)
 
         for stage_defn in stages:
-            shape = stage_defn.shapes[0]
-            all_cands = _all_stage_candidates(stage_defn, target, shape)
-            assert all_cands, (target.architecture, stage_defn.stage_id)
-            runners = stage_defn.prepare(cpu, target).runners(shape)
-            assert not callable(runners)
-            sigs: dict[Any, tuple[Any, ...]] = {}
-            for cand in all_cands:
-                captured.clear()
-                for runner in runners:
-                    runner(cand)
-                sigs[cand] = tuple(captured)
-            assert len(set(sigs.values())) == len(all_cands), (
-                target.architecture,
-                stage_defn.stage_id,
-                len(set(sigs.values())),
-                len(all_cands),
+            assert_stage_distinguishes_all_candidates(
+                stage_defn, target, captured, shapes=(stage_defn.shapes[0],), device=cpu
             )
-
-
-def test_convrot_int8_piper_stage_describe_and_coverage() -> None:
-    """Dense ConvRot INT8 Piper autotune stages cover all 6 vendor rules and describe cleanly."""
-    dense_cov = [row for row in engine.stage_coverage_summary() if "convrot/int8_piper/" in row[0]]
-    assert dense_cov == [
-        ("attention/_projected/convrot/int8_piper/_amd", "query", "writable"),
-        ("attention/_projected/convrot/int8_piper/_amd", "key", "writable"),
-        ("attention/_projected/convrot/int8_piper/_amd", "value", "writable"),
-        ("attention/_projected/convrot/int8_piper/_nvidia", "query", "writable"),
-        ("attention/_projected/convrot/int8_piper/_nvidia", "key", "writable"),
-        ("attention/_projected/convrot/int8_piper/_nvidia", "value", "writable"),
-    ]
-
-    for stage_defn in (nv_dense_stages.QUERY, nv_dense_stages.KEY, nv_dense_stages.VALUE):
-        for arch in ("sm89", "sm120", "sm121"):
-            desc = engine.describe_stage_space(stage_defn, AcceleratorTarget("cuda", arch))
-            assert "NvidiaProjectionConfig" in desc
-            assert "Production coverage: 3/3" in desc
-            if arch == "sm89":
-                assert "gluon_tma requires TMA hardware" in desc
-
-    for stage_defn in (amd_dense_stages.QUERY, amd_dense_stages.KEY, amd_dense_stages.VALUE):
-        for arch in ("gfx1201", "gfx1200"):
-            desc = engine.describe_stage_space(stage_defn, AcceleratorTarget("hip", arch))
-            assert "AmdProjectionConfig" in desc
-            assert "Production coverage: 4/4" in desc
 
 
 def test_convrot_int8_sparse_piper_autotune_stages_and_distinct_plans(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify sparse ConvRot projection autotune registration, describe, and distinct plans."""
+    """Verify every active sparse ConvRot projection candidate produces a distinct plan on CPU."""
     cpu = torch.device("cpu")
-    sm89 = AcceleratorTarget("cuda", "sm89")
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-
-    expected_ids = [
-        "convrot_int8_sparse_piper.query",
-        "convrot_int8_sparse_piper.key",
-        "convrot_int8_sparse_piper.value",
-    ]
-    assert [
-        s.stage_id for s in engine.select_stages(["convrot_int8_sparse_piper"], target=sm120)
-    ] == expected_ids
-    assert [
-        s.stage_id for s in engine.select_stages(["convrot_int8_sparse_piper"], target=gfx1201)
-    ] == expected_ids
-
-    for stage_defn, tgt in (
-        (nv_sparse_proj_stages.QUERY, sm120),
-        (nv_sparse_proj_stages.KEY, sm120),
-        (nv_sparse_proj_stages.VALUE, sm120),
-        (nv_sparse_proj_stages.QUERY, sm89),
-        (amd_sparse_proj_stages.QUERY, gfx1201),
-        (amd_sparse_proj_stages.KEY, gfx1201),
-        (amd_sparse_proj_stages.VALUE, gfx1201),
-    ):
-        desc = engine.describe_stage_space(stage_defn, tgt)
-        assert f"Production coverage: {len(stage_defn.shapes)}/{len(stage_defn.shapes)}" in desc
-
-    sparse_cov = [
-        row for row in engine.stage_coverage_summary() if "convrot/int8_sparse_piper/" in row[0]
-    ]
-    assert sparse_cov == [
-        ("attention/_projected/convrot/int8_sparse_piper/_amd", "query", "writable"),
-        ("attention/_projected/convrot/int8_sparse_piper/_amd", "key", "writable"),
-        ("attention/_projected/convrot/int8_sparse_piper/_amd", "value", "writable"),
-        ("attention/_projected/convrot/int8_sparse_piper/_nvidia", "query", "writable"),
-        ("attention/_projected/convrot/int8_sparse_piper/_nvidia", "key", "writable"),
-        ("attention/_projected/convrot/int8_sparse_piper/_nvidia", "value", "writable"),
-    ]
-
-    # Verify every active candidate produces a distinct SparseProjectionPlan on CPU.
     targets = (
         (
-            sm89,
+            AcceleratorTarget("cuda", "sm89"),
             (nv_sparse_proj_stages.QUERY, nv_sparse_proj_stages.KEY, nv_sparse_proj_stages.VALUE),
         ),
         (
-            sm120,
+            AcceleratorTarget("cuda", "sm120"),
             (nv_sparse_proj_stages.QUERY, nv_sparse_proj_stages.KEY, nv_sparse_proj_stages.VALUE),
         ),
         (
-            gfx1201,
+            AcceleratorTarget("hip", "gfx1201"),
             (
                 amd_sparse_proj_stages.QUERY,
                 amd_sparse_proj_stages.KEY,
@@ -2834,22 +2525,4 @@ def test_convrot_int8_sparse_piper_autotune_stages_and_distinct_plans(
         monkeypatch.setattr(sparse_proj_harness, "run_projection_fixture", _capture_run)
 
         for stage_defn in stages:
-            harness = stage_defn.prepare(cpu, target)
-            for shape in stage_defn.shapes:
-                all_cands = _all_stage_candidates(stage_defn, target, shape)
-                assert all_cands, (target.architecture, stage_defn.stage_id, shape)
-                runners = harness.runners(shape)
-                assert not callable(runners)
-                sigs: dict[Any, tuple[Any, ...]] = {}
-                for cand in all_cands:
-                    captured.clear()
-                    for runner in runners:
-                        runner(cand)
-                    sigs[cand] = tuple(captured)
-                assert len(set(sigs.values())) == len(all_cands), (
-                    target.architecture,
-                    stage_defn.stage_id,
-                    shape,
-                    len(set(sigs.values())),
-                    len(all_cands),
-                )
+            assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)

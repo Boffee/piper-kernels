@@ -1,12 +1,9 @@
 """Contract tests for identical workloads, measurement scope, and explicit outcomes."""
 
-import argparse
-
 import benchmark
 import pytest
 import torch
 from lib import suite
-from lib.case_cli import apply_case
 from lib.cases import CATALOG_VERSION, diagnostic_cases, named_case, select_cases, standard_cases
 from lib.providers import Implementation, Operation
 from lib.quality import QualityCheck, measure_quality
@@ -200,16 +197,6 @@ def test_finiteness_validation_bounds_temporary_memory_for_strided_output(monkey
     suite._check_finite(output)
     assert max(sizes) <= 1 << 22
     assert sum(sizes) == output.numel()
-
-
-def test_tuning_case_selection_cannot_silently_override_workload():
-    args = argparse.Namespace(case="attention-image-low")
-    result = apply_case(args, ["--case", args.case], attention=True)
-    assert (result.heads, result.kv_heads, result.sequence) == (48, 12, 2816)
-    with pytest.raises(SystemExit, match="overrides"):
-        apply_case(args, ["--case", args.case, "--heads=16"], attention=True)
-    with pytest.raises(SystemExit, match="overrides"):
-        apply_case(argparse.Namespace(case="linear-small"), ["--case", "linear-small", "--no-bias"])
 
 
 def test_case_list_does_not_import_native_implementations(monkeypatch, capsys):

@@ -1,6 +1,5 @@
 """Tests for stock-Triton mixed-sign integer-dot lowering."""
 
-import inspect
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -13,7 +12,6 @@ from _accelerators import uint8_int8_mma_available
 from _triton_inspection import compiled_artifact
 
 from piper_kernels._triton import mixed_int8
-from piper_kernels._triton._nvidia.mixed_int8 import uint8_int8_dot
 from piper_kernels._triton.mixed_int8 import (
     MixedInt8DotCompatibilityError,
     install_uint8_int8_dot_hook,
@@ -29,13 +27,28 @@ _MMA_PREFIX = (
 
 
 @triton.jit
+def _uint8_int8_dot(lhs, rhs):
+    tl.static_assert(lhs.dtype == tl.uint8, "_uint8_int8_dot requires a UINT8 lhs")
+    tl.static_assert(rhs.dtype == tl.int8, "_uint8_int8_dot requires an INT8 rhs")
+    result = tl.dot(lhs.to(tl.int8), rhs, out_dtype=tl.int32)
+    return tl.inline_asm_elementwise(
+        asm="piper_attention_u8s8_dot_marker $0, $1;",
+        constraints="=r,r",
+        args=[result],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
 def _uint8_int8_dot_kernel(lhs_ptr, rhs_ptr, output_ptr):
     offsets_m = tl.arange(0, 64)
     offsets_n = tl.arange(0, 64)
     offsets_k = tl.arange(0, 64)
     lhs = tl.load(lhs_ptr + offsets_m[:, None] * 64 + offsets_k[None, :])
     rhs = tl.load(rhs_ptr + offsets_k[:, None] * 64 + offsets_n[None, :])
-    output = uint8_int8_dot(lhs, rhs)
+    output = _uint8_int8_dot(lhs, rhs)
     tl.store(output_ptr + offsets_m[:, None] * 64 + offsets_n[None, :], output)
 
 
@@ -53,7 +66,7 @@ def _mixed_and_signed_dot_kernel(
     unsigned_lhs = tl.load(unsigned_lhs_ptr + offsets_m[:, None] * 64 + offsets_k[None, :])
     signed_lhs = tl.load(signed_lhs_ptr + offsets_m[:, None] * 64 + offsets_k[None, :])
     rhs = tl.load(rhs_ptr + offsets_k[:, None] * 64 + offsets_n[None, :])
-    mixed_output = uint8_int8_dot(unsigned_lhs, rhs)
+    mixed_output = _uint8_int8_dot(unsigned_lhs, rhs)
     signed_output = tl.dot(signed_lhs, rhs, out_dtype=tl.int32)
     output_offsets = offsets_m[:, None] * 64 + offsets_n[None, :]
     tl.store(mixed_output_ptr + output_offsets, mixed_output)
@@ -76,12 +89,6 @@ def test_rewrite_leaves_unmarked_llvm_unchanged() -> None:
     llvm_ir = "define void @unmarked() {\n  ret void\n}\n"
 
     assert rewrite_uint8_int8_dot_llvm(llvm_ir) is llvm_ir
-
-
-def test_mixed_dot_api_excludes_external_accumulators() -> None:
-    parameters = inspect.signature(uint8_int8_dot.fn).parameters
-
-    assert tuple(parameters) == ("lhs", "rhs")
 
 
 def test_rewrite_marks_only_the_dot_accumulator_chain() -> None:

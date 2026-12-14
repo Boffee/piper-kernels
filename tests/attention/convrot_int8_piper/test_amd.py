@@ -7,11 +7,17 @@ import torch
 from _accelerators import rdna4_available
 
 from piper_kernels.attention import piper_attention
+from piper_kernels.attention._projected.convrot.int8_piper.reference import (
+    reference_project_key,
+    reference_project_query,
+    reference_project_value,
+    reference_qk_transform,
+    unpack_amd_value_codes,
+)
 from piper_kernels.weights import ConvRotInt8Tensor
 
 from .test_query import _launch_query_projection
 
-_SIGNED_HADAMARD_MASK = (0xF62B39F3, 0x802576E6, 0x910D4CFD, 0x4F877B5A)
 _PROJECT_QUERY_OP = _launch_query_projection
 _PROJECT_KEY_OP = torch.ops.piper_kernels.convrot_int8_piper_project_key.default
 _PROJECT_VALUE_OP = torch.ops.piper_kernels.convrot_int8_piper_project_value.default
@@ -44,92 +50,6 @@ def _operands(
     return x, xs, w, ws, norm, angles.cos(), angles.sin(), bias
 
 
-def _hadamard_matrix(head_dim: int, device: torch.device) -> torch.Tensor:
-    indices = torch.arange(head_dim, device=device)
-    masks = torch.tensor(_SIGNED_HADAMARD_MASK, device=device, dtype=torch.int64)
-    signs = 2 * ((masks[indices // 32] >> (indices % 32)) & 1) - 1
-    bit_products = indices[:, None] & indices[None, :]
-    parity = torch.zeros_like(bit_products)
-    for bit in range(head_dim.bit_length() - 1):
-        parity ^= (bit_products >> bit) & 1
-    return ((1 - 2 * parity).double() * signs[:, None]) / math.sqrt(head_dim)
-
-
-def _reference_qk_transform(
-    x: torch.Tensor,
-    xs: torch.Tensor,
-    w: torch.Tensor,
-    ws: torch.Tensor,
-    norm: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    bias: torch.Tensor | None,
-    head_dim: int,
-    norm_epsilon: float = 1e-6,
-) -> torch.Tensor:
-    batch, sequence, _ = x.shape
-    heads = w.shape[0] // head_dim
-    projected = (x.double() @ w.double().T) * xs.double()[..., None] * ws.double()[:, 0]
-    if bias is not None:
-        projected += bias.double()
-    projected = projected.reshape(batch, sequence, heads, head_dim)
-    normalized = projected * torch.rsqrt(projected.square().mean(-1, keepdim=True) + norm_epsilon)
-    if norm is not None:
-        normalized *= norm.double()
-    rotary_dim = cos.shape[1]
-    first, second = normalized[..., :rotary_dim].chunk(2, -1)
-    rotated = torch.cat((-second, first), -1)
-    rotary = (
-        normalized[..., :rotary_dim] * cos.double()[None, :, None]
-        + rotated * sin.double()[None, :, None]
-    )
-    return torch.cat((rotary, normalized[..., rotary_dim:]), -1).transpose(1, 2)
-
-
-def _quantize_qk_groups(
-    rotated: torch.Tensor,
-    sequence: int,
-    head_dim: int,
-    granularity: str,
-    group_rows: int,
-    scale_factor: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    batch, heads = rotated.shape[:2]
-    storage = (sequence + 63) // 64 * 64
-    padded = rotated.new_zeros((batch, heads, storage, head_dim))
-    padded[:, :, :sequence] = rotated
-    if granularity == "per_thread":
-        if group_rows == 32:
-            groups = padded.reshape(batch, heads, storage // 32, 4, 8, head_dim)
-            scale = groups.abs().amax((-1, -3), keepdim=True) / 127 + 1e-7
-            codes = (groups / scale).round().clamp(-127, 127)
-            row_scale = scale.expand(-1, -1, -1, 4, -1, 1).reshape(batch, heads, storage).clone()
-            row_scale[:, :, sequence:] = 0
-        else:
-            groups = padded.reshape(batch, heads, storage // 64, 8, 4, 2, head_dim)
-            scale = groups.abs().amax((-1, -2, -4), keepdim=True) / 127 + 1e-7
-            codes = (groups / scale).round().clamp(-127, 127)
-            row_scale = scale.expand(-1, -1, -1, 8, -1, 2, 1).reshape(batch, heads, storage).clone()
-        return codes.to(torch.int8).reshape_as(padded), (row_scale * scale_factor).float()
-    groups = padded.reshape(batch, heads, storage // group_rows, group_rows, head_dim)
-    scale = groups.abs().amax((-1, -2)) / 127 + 1e-7
-    normalized = groups / scale[..., None, None]
-    codes = normalized.round().clamp(-127, 127).to(torch.int8)
-    valid_groups = (sequence + group_rows - 1) // group_rows
-    if group_rows == 32:
-        scale[:, :, valid_groups:] = 0
-    return codes.reshape_as(padded), (scale * scale_factor).float()
-
-
-def _unpack_amd_value(codes: torch.Tensor, heads: int, head_dim: int) -> torch.Tensor:
-    batch = codes.shape[0]
-    storage = codes.shape[3]
-    packed = codes.view(batch, heads, storage // 64, head_dim, 64)
-    token = torch.arange(64, device=codes.device)
-    permutation = (token & ~24) | ((token & 8) << 1) | ((token & 16) >> 1)
-    return packed[..., permutation].permute(0, 1, 2, 4, 3).reshape(batch, heads, storage, head_dim)
-
-
 def _assert_query_matches_reference(
     actual: tuple[torch.Tensor, torch.Tensor],
     operands,
@@ -138,10 +58,19 @@ def _assert_query_matches_reference(
 ) -> None:
     x, xs, w, ws, norm, cos, sin, bias = operands
     sequence = x.shape[1]
-    transformed = _reference_qk_transform(x, xs, w, ws, norm, cos, sin, bias, head_dim)
-    rotated = transformed @ _hadamard_matrix(head_dim, x.device)
-    expected_codes, expected_scales = _quantize_qk_groups(
-        rotated, sequence, head_dim, granularity, 32, head_dim**-0.5 * math.log2(math.e)
+    expected_codes, expected_scales = reference_project_query(
+        x,
+        xs,
+        w,
+        ws,
+        norm,
+        cos,
+        sin,
+        1e-6,
+        head_dim**-0.5,
+        head_dim=head_dim,
+        qk_quantization=granularity,
+        bias=bias,
     )
     codes, scales = actual
     assert (codes.short() - expected_codes.short()).abs().max() <= 1
@@ -160,23 +89,19 @@ def _assert_key_matches_reference(
 ) -> None:
     x, xs, w, ws, norm, cos, sin, bias = operands
     sequence = x.shape[1]
-    # K stores BF16 intermediate rows before K1024 chunk centering and signed Hadamard.
-    transformed = _reference_qk_transform(x, xs, w, ws, norm, cos, sin, bias, head_dim)
-    stored_bf16 = transformed.bfloat16().double()
-    hadamard = _hadamard_matrix(head_dim, x.device)
-    chunk_count = (sequence + 1023) // 1024
-    expected_centers = []
-    centered = torch.zeros_like(stored_bf16)
-    for chunk in range(chunk_count):
-        start, end = chunk * 1024, min((chunk + 1) * 1024, sequence)
-        mean = stored_bf16[:, :, start:end].mean(dim=2)
-        expected_centers.append(mean @ hadamard)
-        centered[:, :, start:end] = stored_bf16[:, :, start:end] - mean[:, :, None, :]
-    rotated = centered @ hadamard
-    expected_codes, expected_scales = _quantize_qk_groups(
-        rotated, sequence, head_dim, granularity, 64, 1.0
+    expected_codes, expected_scales, expected_center = reference_project_key(
+        x,
+        xs,
+        w,
+        ws,
+        norm,
+        cos,
+        sin,
+        1e-6,
+        head_dim=head_dim,
+        qk_quantization=granularity,
+        bias=bias,
     )
-    expected_center = torch.stack(expected_centers, dim=2).float()
     codes, scales, centers = actual
     assert (codes.short() - expected_codes.short()).abs().max() <= 1
     assert float((codes != expected_codes).float().mean()) < 2e-4
@@ -191,30 +116,27 @@ def _assert_value_matches_reference(
     head_dim: int,
 ) -> None:
     x, xs, w, ws, _norm, _cos, _sin, bias = operands
-    batch, sequence, _ = x.shape
+    sequence = x.shape[1]
     heads = w.shape[0] // head_dim
-    projected = (x.double() @ w.double().T) * xs.double()[..., None] * ws.double()[:, 0]
-    if bias is not None:
-        projected += bias.double()
-    reference = projected.reshape(batch, sequence, heads, head_dim).transpose(1, 2)
+    expected_codes_bhds, expected_multipliers, expected_means = reference_project_value(
+        x, xs, w, ws, head_dim=head_dim, bias=bias, packed_amd=False
+    )
+    expected_codes = expected_codes_bhds.transpose(2, 3)[:, :, :sequence]
     codes, multipliers, means = actual
-    chunk_count = (sequence + 1023) // 1024
-    for chunk in range(chunk_count):
-        start, end = chunk * 1024, min((chunk + 1) * 1024, sequence)
-        expected_mean = reference[:, :, start:end].mean(2).float()
-        torch.testing.assert_close(means[:, :, chunk], expected_mean, rtol=3e-5, atol=3e-5)
-        reference[:, :, start:end] -= expected_mean.double()[:, :, None]
-    scales = reference.abs().amax(-1) / 127 + 1e-7
-    normalized = reference / scales[..., None]
-    expected_codes = normalized.round().clamp(-127, 127).to(torch.int8)
-    unpacked_all = _unpack_amd_value(codes, heads, head_dim)
+    torch.testing.assert_close(means, expected_means, rtol=3e-5, atol=3e-5)
+    unpacked_all = unpack_amd_value_codes(codes, heads, head_dim)
     unpacked = unpacked_all[:, :, :sequence]
-    decoded = unpacked.double() * (multipliers[:, :, :sequence].double() / 255.0)[..., None]
-    assert ((decoded - reference).abs() <= scales[..., None] * 0.51 + 2e-5).all()
+    scales = expected_multipliers[:, :, :sequence].double() / 255.0
+    decoded_actual = unpacked.double() * (multipliers[:, :, :sequence].double() / 255.0)[..., None]
+    decoded_expected = expected_codes.double() * scales[..., None]
+    assert ((decoded_actual - decoded_expected).abs() <= scales[..., None] * 1.02 + 2e-5).all()
     if sequence > 1 and sequence % 1024 != 1:
         assert (unpacked.short() - expected_codes.short()).abs().max() <= 1
     torch.testing.assert_close(
-        multipliers[:, :, :sequence].double(), scales * 255.0, rtol=3e-5, atol=2e-5
+        multipliers[:, :, :sequence],
+        expected_multipliers[:, :, :sequence],
+        rtol=3e-5,
+        atol=2e-5,
     )
     assert torch.count_nonzero(unpacked_all[:, :, sequence:]) == 0
 
@@ -448,8 +370,8 @@ def test_rdna4_gluon_windowed_attention_output_gqa_matches_piper_attention(
         query_chunk_rows=128,
     )
 
-    q_ref = _reference_qk_transform(*q_ops, head_dim).bfloat16()
-    k_ref = _reference_qk_transform(*k_ops, head_dim).bfloat16()
+    q_ref = reference_qk_transform(*q_ops[:7], 1e-6, head_dim=head_dim, bias=q_ops[7]).bfloat16()
+    k_ref = reference_qk_transform(*k_ops[:7], 1e-6, head_dim=head_dim, bias=k_ops[7]).bfloat16()
     v_proj = (kv_x.double() @ vw.double().T) * kv_xs.double()[..., None] * vws.double()[:, 0]
     v_proj += vbias.double()
     v_ref = v_proj.reshape(1, sequence, kv_heads, head_dim).bfloat16()

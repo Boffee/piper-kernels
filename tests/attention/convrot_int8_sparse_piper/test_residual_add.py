@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import pytest
 import torch
+from _accelerators import convrot_int8_sparse_output_available as output_available
 
 from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as output_fusion
 
-from ._helpers import output_available
 from .test_attention import _HEAD_DIM, _HEADS, _operands, _prepare
 from .test_output import _OUTPUT_FEATURES, _projection
 

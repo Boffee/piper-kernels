@@ -14,80 +14,11 @@ from piper_kernels._triton.targets import (
 )
 from piper_kernels.cache._slot_cache._nvidia import backend as nv_backend
 from piper_kernels.cache._slot_cache.contracts import SlotCacheInputs
-from scripts.autotune import engine
 from scripts.autotune.slot_cache import _harness as cache_harness
 from scripts.autotune.slot_cache import amd as amd_cache_stages
 from scripts.autotune.slot_cache import nvidia as nv_cache_stages
 
-
-def _all_stage_candidates(
-    defn: engine.StageDefinition[Any, Any],
-    target: AcceleratorTarget,
-    shape: Any,
-) -> list[Any]:
-    validator = engine.make_candidate_validator(defn, target)
-    coarse, _ = engine.expand_coarse_space(defn.space, target, shape, validator=validator)
-    refined = engine.expand_refine_space(defn.space, target, shape, coarse, validator=validator)
-    return list(dict.fromkeys([*coarse, *refined]))
-
-
-def test_slot_cache_stage_selection_describe_and_coverage() -> None:
-    """Verify slot_cache stage registration, selection, --describe output, and 9/9 coverage."""
-    expected_nv_ids = [
-        "slot_cache.ewma",
-        "slot_cache.s3_fifo",
-        "slot_cache.transfer",
-        "slot_cache.waves",
-        "slot_cache.use_pdl",
-    ]
-    expected_amd_ids = [
-        "slot_cache.ewma",
-        "slot_cache.s3_fifo",
-        "slot_cache.transfer",
-        "slot_cache.waves",
-    ]
-    for arch in SUPPORTED_NVIDIA_ARCHITECTURES:
-        target = AcceleratorTarget("cuda", arch)
-        assert [s.stage_id for s in engine.select_stages(["slot_cache"], target=target)] == (
-            expected_nv_ids
-        )
-    for arch in SUPPORTED_AMD_ARCHITECTURES:
-        target = AcceleratorTarget("hip", arch)
-        assert [s.stage_id for s in engine.select_stages(["slot_cache"], target=target)] == (
-            expected_amd_ids
-        )
-
-    sm80 = AcceleratorTarget("cuda", "sm80")
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    for stage_defn, tgt, token in (
-        (nv_cache_stages.EWMA, sm120, "EwmaConfig"),
-        (nv_cache_stages.S3_FIFO, sm120, "S3FifoConfig"),
-        (nv_cache_stages.TRANSFER, sm120, "TransferConfig"),
-        (nv_cache_stages.WAVES, sm120, "WavesConfig"),
-        (nv_cache_stages.USE_PDL, sm120, "PDL"),
-        (nv_cache_stages.USE_PDL, sm80, "PDL"),
-        (amd_cache_stages.EWMA, gfx1201, "EwmaConfig"),
-        (amd_cache_stages.S3_FIFO, gfx1201, "S3FifoConfig"),
-        (amd_cache_stages.TRANSFER, gfx1201, "TransferConfig"),
-        (amd_cache_stages.WAVES, gfx1201, "WavesConfig"),
-    ):
-        desc = engine.describe_stage_space(stage_defn, tgt)
-        assert token in desc
-        assert "Production coverage: 1/1 shapes inside declared space" in desc
-
-    cov = [row for row in engine.stage_coverage_summary() if "cache/_slot_cache/" in row[0]]
-    assert cov == [
-        ("cache/_slot_cache/_amd", "ewma", "writable"),
-        ("cache/_slot_cache/_amd", "s3_fifo", "writable"),
-        ("cache/_slot_cache/_amd", "transfer", "writable"),
-        ("cache/_slot_cache/_amd", "waves", "writable"),
-        ("cache/_slot_cache/_nvidia", "use_pdl", "writable"),
-        ("cache/_slot_cache/_nvidia", "ewma", "writable"),
-        ("cache/_slot_cache/_nvidia", "s3_fifo", "writable"),
-        ("cache/_slot_cache/_nvidia", "transfer", "writable"),
-        ("cache/_slot_cache/_nvidia", "waves", "writable"),
-    ]
+from ._helpers import assert_stage_distinguishes_all_candidates, make_fake_triton_spills
 
 
 def _install_plan_capture(
@@ -344,26 +275,7 @@ def test_slot_cache_autotune_stages_distinguish_all_candidates(
     captured = _install_plan_capture(monkeypatch)
     for target, stages in targets:
         for stage_defn in stages:
-            harness = stage_defn.prepare(cpu, target)
-            shapes = stage_defn.shapes(target) if callable(stage_defn.shapes) else stage_defn.shapes
-            for shape in shapes:
-                all_cands = _all_stage_candidates(stage_defn, target, shape)
-                assert all_cands, (target.architecture, stage_defn.stage_id, shape)
-                runners = harness.runners(shape)
-                assert not callable(runners)
-                sigs: dict[Any, tuple[Any, ...]] = {}
-                for cand in all_cands:
-                    captured.clear()
-                    for runner in runners:
-                        runner(cand)
-                    sigs[cand] = tuple(captured)
-                assert len(set(sigs.values())) == len(all_cands), (
-                    target.architecture,
-                    stage_defn.stage_id,
-                    shape,
-                    len(set(sigs.values())),
-                    len(all_cands),
-                )
+            assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)
 
 
 def test_slot_cache_spill_probes_invoke_expected_kernels(
@@ -384,25 +296,14 @@ def test_slot_cache_spill_probes_invoke_expected_kernels(
         (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.TRANSFER, 2),
         (AcceleratorTarget("hip", "gfx1201"), amd_cache_stages.WAVES, 1),
     ):
-        probed_kernels: list[object] = []
-
-        def _fake_triton_spills(
-            kernel: object,
-            probes: Any,
-            *,
-            include_amd_sgpr: bool = False,
-            _is_amd: bool = target.is_amd_hip,
-            _log: list[object] = probed_kernels,
-        ) -> int:
-            assert include_amd_sgpr is _is_amd
-            probe_list = [probes] if callable(probes) else list(probes)
-            assert probe_list
-            for probe in probe_list:
-                probe()
-            _log.append(kernel)
-            return 0
-
-        monkeypatch.setattr(cache_harness, "triton_spills", _fake_triton_spills)
+        probed_kernels: list[tuple[str, bool, int]] = []
+        monkeypatch.setattr(
+            cache_harness,
+            "triton_spills",
+            make_fake_triton_spills(
+                expected_include_amd_sgpr=target.is_amd_hip, log=probed_kernels
+            ),
+        )
         harness = stage_defn.prepare(cpu, target)
         assert harness.spills is not None
         assert stage_defn.tuning is not None

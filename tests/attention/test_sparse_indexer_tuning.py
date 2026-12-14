@@ -6,18 +6,13 @@ from dataclasses import replace
 
 import pytest
 
-from piper_kernels._triton.targets import (
-    SUPPORTED_AMD_ARCHITECTURES,
-    SUPPORTED_NVIDIA_ARCHITECTURES,
-    AcceleratorTarget,
-)
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._sparse_indexer._amd import backend as amd_backend
 from piper_kernels.attention._sparse_indexer._amd import tuning as amd_tuning
 from piper_kernels.attention._sparse_indexer._nvidia import backend as nv_backend
 from piper_kernels.attention._sparse_indexer._nvidia import tuning as nv_tuning
 from piper_kernels.attention._sparse_indexer.contracts import (
     PARALLEL_HIST_MAX_TOP_K,
-    SHARED_STAGES,
     SINGLE_TILE_MAX_K,
     SparseIndexerRadixInputs,
     SparseIndexerRadixPlan,
@@ -39,17 +34,12 @@ _AMD_ARCH_WGPS: tuple[tuple[str, int], ...] = (
 )
 
 
-def test_contracts_constants_and_stage_vocabulary() -> None:
-    """Verify shared stage vocabulary, ABI constants, and histogram stride helper."""
-    assert set(SHARED_STAGES) == {"score", "radix"}
-    assert set(nv_tuning.VENDOR_STAGES) == {"use_pdl"}
-    assert not amd_tuning.VENDOR_STAGES
+def test_contracts_constants_and_histogram_stride() -> None:
+    """Verify ABI constants and histogram stride helper."""
     assert PARALLEL_HIST_MAX_TOP_K == 2048
     assert SINGLE_TILE_MAX_K == 4096
     assert hist_workspace_stride(10) == 1026
     assert hist_workspace_stride(11) == 2050
-    assert set(nv_tuning.ARCH_TUNINGS) == set(SUPPORTED_NVIDIA_ARCHITECTURES)
-    assert set(amd_tuning.ARCH_TUNINGS) == set(SUPPORTED_AMD_ARCHITECTURES)
 
 
 def test_nvidia_production_score_plans_across_canonical_gpus() -> None:
@@ -416,8 +406,6 @@ def test_validate_tuning_and_unsupported_target_rejection() -> None:
         amd_tuning.validate_tuning(amd_base, arch="gfx1100")
 
     unsupported = AcceleratorTarget("cuda", "sm90")
-    assert nv_tuning.resolve_arch_tuning(unsupported) is None
-    assert amd_tuning.resolve_arch_tuning(unsupported) is None
     with pytest.raises(ValueError, match="no NVIDIA tuning"):
         nv_backend.BACKEND.plan_score(
             unsupported, SparseIndexerScoreInputs(q_chunk=1, k_blocks=64, h_idx=4, d_idx=64)

@@ -12,9 +12,14 @@ from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS as _BLOCK_ROWS
 from piper_kernels.attention._validation import fold_attention_sink
 
-from ._budget import _normalize_ratio_profile, _resolve_route_layout
+from . import dispatch as _dispatch
+from ._budget import (
+    _normalize_head_keep_ratios,
+    _normalize_ratio_profile,
+    _resolve_route_layout,
+)
 from ._routing import PackedRoutes, packed_routes_from_sequences
-from .contracts import routing_mode_from_name
+from .contracts import PreparedBoundOperands, routing_mode_from_name
 from .validation import (
     build_portable_force_block_bitmask,
     normalize_per_query_routes,
@@ -545,7 +550,113 @@ def reference_exact_sparse_attention(  # noqa: PLR0913
     return output
 
 
+def prepare_reference_sparse_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    head_keep_ratios: float | Sequence[float],
+    sparse_key_blocks: int,
+    scale: float,
+    routing: str = "minmax",
+) -> tuple[PreparedBoundOperands, PackedRoutes]:
+    """Prepare native quantized operands and routes for bounded-memory reference checks."""
+    backend = _dispatch.require_attention_backend(query)
+    layout = _resolve_route_layout(
+        _normalize_head_keep_ratios(head_keep_ratios),
+        sparse_key_blocks,
+        query.device,
+    )
+    routes = packed_routes_from_sequences(
+        query,
+        key[:, :, : sparse_key_blocks * _BLOCK_ROWS],
+        layout,
+        routing_mode_from_name(routing),
+        skip_dense_routing=_dispatch.skip_dense_routing_for(query, backend=backend),
+    )
+    prepared = backend.prepare(
+        query,
+        scale,
+        sparse_key_blocks=sparse_key_blocks,
+        combined_key=key,
+        combined_value=value,
+    ).with_routes(
+        routes.indices,
+        routes.head_keep_blocks,
+        routes.route_head_offsets,
+        bind=backend.bind_context,
+    )
+    return prepared, routes
+
+
+def mean_pool_block_values(
+    value: torch.Tensor,
+    block_lengths: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Reference K64 block mean pooling on ``[B, H, S, D]`` returning ``[B, H, blocks, D]`` FP32."""
+    sequence_length = value.shape[2]
+    if block_lengths is not None:
+        block_count = block_lengths.numel()
+        blocks = value.unflatten(2, (block_count, _BLOCK_ROWS))
+        valid = (
+            torch.arange(_BLOCK_ROWS, device=block_lengths.device)[None, :]
+            < (block_lengths[:, None])
+        )
+        masked = torch.where(valid.reshape(1, 1, block_count, _BLOCK_ROWS, 1), blocks, 0)
+        pooled = masked.sum(dim=3, dtype=torch.float32) / block_lengths.reshape(
+            1, 1, block_count, 1
+        )
+        return pooled.contiguous()
+    full_rows = (sequence_length // _BLOCK_ROWS) * _BLOCK_ROWS
+    parts: list[torch.Tensor] = []
+    if full_rows:
+        parts.append(
+            value[:, :, :full_rows]
+            .unflatten(2, (full_rows // _BLOCK_ROWS, _BLOCK_ROWS))
+            .sum(dim=3, dtype=torch.float32)
+            / _BLOCK_ROWS
+        )
+    if full_rows != sequence_length:
+        parts.append(value[:, :, full_rows:].mean(dim=2, keepdim=True, dtype=torch.float32))
+    pooled = parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
+    return pooled.contiguous()
+
+
+def coarse_attention(block_scores: torch.Tensor, pooled_value: torch.Tensor) -> torch.Tensor:
+    """Reference dense FP32 attention over coarse block scores and pooled values."""
+    value = pooled_value
+    if block_scores.shape[1] != value.shape[1]:
+        value = value.repeat_interleave(block_scores.shape[1] // value.shape[1], dim=1)
+    return torch.matmul(torch.softmax(block_scores, dim=-1), value)
+
+
+def apply_coarse_attention_residual(
+    coarse_output: torch.Tensor,
+    coarse_gate: torch.Tensor,
+) -> torch.Tensor:
+    """Expand Q64 coarse block outputs to tokens and apply the head-major gate."""
+    expanded = coarse_output.repeat_interleave(_BLOCK_ROWS, dim=2)[:, :, : coarse_gate.shape[2]]
+    return (coarse_gate.float() * expanded).to(coarse_gate.dtype).contiguous()
+
+
+def coarse_attention_residual(
+    block_scores: torch.Tensor,
+    pooled_value: torch.Tensor,
+    coarse_gate: torch.Tensor,
+) -> torch.Tensor:
+    """Reference gated coarse-attention residual."""
+    return apply_coarse_attention_residual(
+        coarse_attention(block_scores, pooled_value),
+        coarse_gate,
+    )
+
+
 __all__ = [
+    "apply_coarse_attention_residual",
+    "coarse_attention",
+    "coarse_attention_residual",
+    "mean_pool_block_values",
+    "prepare_reference_sparse_attention",
     "reference_exact_sparse_attention",
     "reference_sparse_piper_attention",
 ]

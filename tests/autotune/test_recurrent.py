@@ -21,10 +21,11 @@ from piper_kernels.ops._recurrent.contracts import (
     GdnDtypeKey,
     GdnRecurrentInputs,
 )
-from scripts.autotune import engine
 from scripts.autotune.recurrent import _harness as recurrent_harness
 from scripts.autotune.recurrent import amd as amd_recurrent_stages
 from scripts.autotune.recurrent import nvidia as nv_recurrent_stages
+
+from ._helpers import assert_stage_distinguishes_all_candidates
 
 
 def _next_pow2(n: int) -> int:
@@ -39,64 +40,6 @@ def _dtype_key(dtype: torch.dtype) -> GdnDtypeKey:
     if dtype is torch.float32:
         return "float32"
     raise AssertionError(f"Unexpected dtype {dtype}")
-
-
-def _all_stage_candidates(
-    defn: engine.StageDefinition[Any, Any],
-    target: AcceleratorTarget,
-    shape: Any,
-) -> list[Any]:
-    validator = engine.make_candidate_validator(defn, target)
-    coarse, _ = engine.expand_coarse_space(defn.space, target, shape, validator=validator)
-    refined = engine.expand_refine_space(defn.space, target, shape, coarse, validator=validator)
-    return list(dict.fromkeys([*coarse, *refined]))
-
-
-def test_recurrent_stage_selection_describe_and_coverage() -> None:
-    """Verify recurrent stage registration, selection, --describe output, and 6/6 coverage."""
-    expected_ids = ["recurrent.conv1d", "recurrent.gdn_recurrent", "recurrent.gdn_chunk"]
-    for arch in SUPPORTED_NVIDIA_ARCHITECTURES:
-        target = AcceleratorTarget("cuda", arch)
-        assert [s.stage_id for s in engine.select_stages(["recurrent"], target=target)] == (
-            expected_ids
-        )
-    for arch in SUPPORTED_AMD_ARCHITECTURES:
-        target = AcceleratorTarget("hip", arch)
-        assert [s.stage_id for s in engine.select_stages(["recurrent"], target=target)] == (
-            expected_ids
-        )
-
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    sm89 = AcceleratorTarget("cuda", "sm89")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    for stage_defn, target, token in (
-        (nv_recurrent_stages.CONV1D, sm120, "Conv1dConfig"),
-        (nv_recurrent_stages.GDN_RECURRENT, sm120, "NvidiaGdnRecurrentConfig[bk128_narrow]"),
-        (nv_recurrent_stages.GDN_RECURRENT, sm89, "NvidiaGdnRecurrentConfig[bk128_wide]"),
-        (nv_recurrent_stages.GDN_CHUNK, sm120, "GdnChunkConfig[16bit]"),
-        (amd_recurrent_stages.CONV1D, gfx1201, "Conv1dConfig"),
-        (amd_recurrent_stages.GDN_RECURRENT, gfx1201, "AmdGdnRecurrentConfig[bk128]"),
-        (amd_recurrent_stages.GDN_CHUNK, gfx1201, "GdnChunkConfig[rdna4_16bit]"),
-    ):
-        shapes = stage_defn.shapes(target) if callable(stage_defn.shapes) else stage_defn.shapes
-        desc = engine.describe_stage_space(stage_defn, target)
-        assert token in desc
-        assert f"Production coverage: {len(shapes)}/{len(shapes)} shapes inside declared space" in (
-            desc
-        )
-
-    cov = engine.stage_coverage_summary()
-    recurrent_cov = [row for row in cov if "ops/_recurrent/" in row[0]]
-    assert len(recurrent_cov) == 6
-    assert all(status == "writable" for _mod, _stage, status in recurrent_cov)
-    assert set(recurrent_cov) == {
-        ("ops/_recurrent/_amd", "conv1d", "writable"),
-        ("ops/_recurrent/_amd", "gdn_recurrent", "writable"),
-        ("ops/_recurrent/_amd", "gdn_chunk", "writable"),
-        ("ops/_recurrent/_nvidia", "conv1d", "writable"),
-        ("ops/_recurrent/_nvidia", "gdn_recurrent", "writable"),
-        ("ops/_recurrent/_nvidia", "gdn_chunk", "writable"),
-    }
 
 
 def test_recurrent_autotune_stages_distinguish_all_candidates(
@@ -198,24 +141,4 @@ def test_recurrent_autotune_stages_distinguish_all_candidates(
         monkeypatch.setattr(recurrent_harness, "launch_gated_delta_net", _capture_gdn)
 
         for stage_defn in (mod.CONV1D, mod.GDN_RECURRENT, mod.GDN_CHUNK):
-            harness = stage_defn.prepare(cpu, target)
-            shapes = stage_defn.shapes(target) if callable(stage_defn.shapes) else stage_defn.shapes
-            assert shapes, (target.architecture, stage_defn.stage_id)
-            for shape in shapes:
-                all_cands = _all_stage_candidates(stage_defn, target, shape)
-                assert all_cands, (target.architecture, stage_defn.stage_id, shape)
-                runners = harness.runners(shape)
-                assert not callable(runners)
-                sigs: dict[Any, tuple[Any, ...]] = {}
-                for cand in all_cands:
-                    captured.clear()
-                    for runner in runners:
-                        runner(cand)
-                    sigs[cand] = tuple(captured)
-                assert len(set(sigs.values())) == len(all_cands), (
-                    target.architecture,
-                    stage_defn.stage_id,
-                    shape,
-                    len(set(sigs.values())),
-                    len(all_cands),
-                )
+            assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)

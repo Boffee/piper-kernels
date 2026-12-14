@@ -17,6 +17,8 @@ from scripts.autotune.sparse_indexer import _harness as indexer_harness
 from scripts.autotune.sparse_indexer import amd as amd_stages
 from scripts.autotune.sparse_indexer import nvidia as nv_stages
 
+from ._helpers import assert_stage_distinguishes_all_candidates, make_fake_triton_spills
+
 _MAX_SCORE_WORKSPACE_BYTES = 64 * 1024 * 1024
 
 _NV_ARCH_SMS: tuple[tuple[str, int], ...] = (
@@ -30,72 +32,6 @@ _AMD_ARCH_WGPS: tuple[tuple[str, int], ...] = (
     ("gfx1200", 28),
     ("gfx1201", 32),
 )
-
-
-def _all_stage_candidates(
-    defn: engine.StageDefinition[Any, Any],
-    target: AcceleratorTarget,
-    shape: Any,
-) -> list[Any]:
-    validator = engine.make_candidate_validator(defn, target)
-    coarse, _ = engine.expand_coarse_space(defn.space, target, shape, validator=validator)
-    refined = engine.expand_refine_space(defn.space, target, shape, coarse, validator=validator)
-    return list(dict.fromkeys([*coarse, *refined]))
-
-
-def test_sparse_indexer_stage_selection_describe_and_coverage() -> None:
-    """Verify sparse_indexer stage selection, --describe output, and 5/5 writable coverage."""
-    for arch, _ in _NV_ARCH_SMS:
-        target = AcceleratorTarget("cuda", arch)
-        assert [s.stage_id for s in engine.select_stages(["sparse_indexer"], target=target)] == [
-            "sparse_indexer.score",
-            "sparse_indexer.radix",
-            "sparse_indexer.use_pdl",
-        ]
-
-    for arch, _ in _AMD_ARCH_WGPS:
-        target = AcceleratorTarget("hip", arch)
-        assert [s.stage_id for s in engine.select_stages(["sparse_indexer"], target=target)] == [
-            "sparse_indexer.score",
-            "sparse_indexer.radix",
-        ]
-
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    sm89 = AcceleratorTarget("cuda", "sm89")
-    gfx1200 = AcceleratorTarget("hip", "gfx1200")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-
-    for stage_defn, tgt, token in (
-        (nv_stages.SCORE, sm120, "NvidiaScoreConfig"),
-        (nv_stages.RADIX, sm120, "NvidiaRadixConfig"),
-        (nv_stages.USE_PDL, sm120, "2 coarse / 2 total"),
-        (nv_stages.USE_PDL, sm89, "1 coarse / 1 total"),
-        (amd_stages.SCORE, gfx1200, "AmdScoreConfig"),
-        (amd_stages.SCORE, gfx1201, "AmdScoreConfig"),
-        (amd_stages.RADIX, gfx1200, "AmdRadixConfig"),
-        (amd_stages.RADIX, gfx1201, "AmdRadixConfig"),
-    ):
-        desc = engine.describe_stage_space(stage_defn, tgt)
-        assert token in desc
-        assert "Production coverage: 1/1" in desc
-
-    for stage_defn in (
-        nv_stages.SCORE,
-        nv_stages.RADIX,
-        nv_stages.USE_PDL,
-        amd_stages.SCORE,
-        amd_stages.RADIX,
-    ):
-        engine.validate_stage_space(stage_defn)
-
-    cov = [row for row in engine.stage_coverage_summary() if "attention/_sparse_indexer/" in row[0]]
-    assert cov == [
-        ("attention/_sparse_indexer/_amd", "score", "writable"),
-        ("attention/_sparse_indexer/_amd", "radix", "writable"),
-        ("attention/_sparse_indexer/_nvidia", "use_pdl", "writable"),
-        ("attention/_sparse_indexer/_nvidia", "score", "writable"),
-        ("attention/_sparse_indexer/_nvidia", "radix", "writable"),
-    ]
 
 
 def test_sparse_indexer_autotune_stages_distinguish_all_candidates(
@@ -162,33 +98,20 @@ def test_sparse_indexer_autotune_stages_distinguish_all_candidates(
 
         monkeypatch.setattr(indexer_harness, "sparse_indexer_topk_dispatch", _capture_dispatch)
 
+        expected_counts = {
+            id(nv_stages.SCORE): 96,
+            id(nv_stages.RADIX): 576,
+            id(nv_stages.USE_PDL): 2 if target.supports_pdl else 1,
+            id(amd_stages.SCORE): 64,
+            id(amd_stages.RADIX): 320,
+        }
         for stage_defn in stages:
-            shape = stage_defn.shapes[0]
-            all_cands = _all_stage_candidates(stage_defn, target, shape)
-            if stage_defn is nv_stages.SCORE:
-                assert len(all_cands) == 96
-            elif stage_defn is nv_stages.RADIX:
-                assert len(all_cands) == 576
-            elif stage_defn is nv_stages.USE_PDL:
-                assert len(all_cands) == (2 if target.supports_pdl else 1)
-            elif stage_defn is amd_stages.SCORE:
-                assert len(all_cands) == 64
-            elif stage_defn is amd_stages.RADIX:
-                assert len(all_cands) == 320
-
-            runners = stage_defn.prepare(cpu, target).runners(shape)
-            assert not callable(runners)
-            sigs: dict[Any, tuple[Any, ...]] = {}
-            for cand in all_cands:
-                captured.clear()
-                for runner in runners:
-                    runner(cand)
-                sigs[cand] = tuple(captured)
-            assert len(set(sigs.values())) == len(all_cands), (
-                target.architecture,
-                stage_defn.stage_id,
-                len(set(sigs.values())),
-                len(all_cands),
+            assert_stage_distinguishes_all_candidates(
+                stage_defn,
+                target,
+                captured,
+                device=cpu,
+                expected_count=expected_counts[id(stage_defn)],
             )
 
 
@@ -206,15 +129,8 @@ def test_sparse_indexer_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> N
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         return empty_i32, empty_i32, empty_i32, empty_i32
 
-    def _capture_spills(kernel: object, probes: Any, *, include_amd_sgpr: bool = False) -> int:
-        probe_list = list(probes)
-        for probe in probe_list:
-            probe()
-        probed.append((getattr(kernel, "__name__", str(kernel)), include_amd_sgpr, len(probe_list)))
-        return 0
-
     monkeypatch.setattr(indexer_harness, "sparse_indexer_topk_dispatch", _noop_dispatch)
-    monkeypatch.setattr(indexer_harness, "triton_spills", _capture_spills)
+    monkeypatch.setattr(indexer_harness, "triton_spills", make_fake_triton_spills(log=probed))
 
     pdl_harness = nv_stages.USE_PDL.prepare(cpu, sm120)
     assert pdl_harness.spills is not None

@@ -16,7 +16,6 @@ from piper_kernels.ops._recurrent._amd import tuning as amd_tuning
 from piper_kernels.ops._recurrent._nvidia import backend as nv_backend
 from piper_kernels.ops._recurrent._nvidia import tuning as nv_tuning
 from piper_kernels.ops._recurrent.contracts import (
-    SHARED_STAGES,
     CausalConv1dInputs,
     CausalConv1dPlan,
     GdnChunkInputs,
@@ -25,19 +24,6 @@ from piper_kernels.ops._recurrent.contracts import (
     GdnRecurrentInputs,
     GdnRecurrentPlan,
 )
-
-
-def test_recurrent_tuning_tables_cover_canonical_targets() -> None:
-    """Verify exact canonical GPU keys, stage sets, and passing invariants."""
-    assert set(SHARED_STAGES) == {"conv1d", "gdn_recurrent", "gdn_chunk"}
-    assert not nv_tuning.VENDOR_STAGES
-    assert not amd_tuning.VENDOR_STAGES
-    assert set(nv_tuning.ARCH_TUNINGS) == set(SUPPORTED_NVIDIA_ARCHITECTURES)
-    assert set(amd_tuning.ARCH_TUNINGS) == set(SUPPORTED_AMD_ARCHITECTURES)
-    for arch, tbl in nv_tuning.ARCH_TUNINGS.items():
-        nv_tuning.validate_tuning(tbl, arch=arch)
-    for arch, tbl in amd_tuning.ARCH_TUNINGS.items():
-        amd_tuning.validate_tuning(tbl, arch=arch)
 
 
 @pytest.mark.parametrize(
@@ -345,7 +331,6 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
 def test_unsupported_targets_and_invalid_tunings_raise() -> None:
     """Verify unsupported targets and malformed tuning tables fail fast with ValueError."""
     cdna = AcceleratorTarget("hip", "gfx942")
-    assert amd_tuning.resolve_arch_tuning(cdna) is None
     with pytest.raises(ValueError, match="no AMD tuning"):
         amd_backend.BACKEND.plan_conv1d(cdna, CausalConv1dInputs(channels=256, seq_len=4))
     with pytest.raises(ValueError, match="no AMD tuning"):
@@ -356,7 +341,6 @@ def test_unsupported_targets_and_invalid_tunings_raise() -> None:
         )
 
     old_nv = AcceleratorTarget("cuda", "sm75")
-    assert nv_tuning.resolve_arch_tuning(old_nv) is None
     with pytest.raises(ValueError, match="no NVIDIA tuning"):
         nv_backend.BACKEND.plan_gdn_recurrent(old_nv, GdnRecurrentInputs(block_k=128))
 

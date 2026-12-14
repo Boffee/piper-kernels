@@ -8,28 +8,13 @@ import pytest
 
 from piper_kernels._triton.targets import (
     SUPPORTED_AMD_ARCHITECTURES,
-    SUPPORTED_NVIDIA_ARCHITECTURES,
     AcceleratorTarget,
 )
 from piper_kernels.cache._slot_cache._amd import backend as amd_backend
 from piper_kernels.cache._slot_cache._amd import tuning as amd_tuning
 from piper_kernels.cache._slot_cache._nvidia import backend as nv_backend
 from piper_kernels.cache._slot_cache._nvidia import tuning as nv_tuning
-from piper_kernels.cache._slot_cache.contracts import SHARED_STAGES, SlotCacheInputs
-
-
-def test_canonical_tuning_tables_cover_all_seven_gpus_and_validate() -> None:
-    """Every canonical NVIDIA and AMD GPU has a valid tuning table and stage vocabulary."""
-    assert set(nv_tuning.ARCH_TUNINGS) == set(SUPPORTED_NVIDIA_ARCHITECTURES)
-    assert set(amd_tuning.ARCH_TUNINGS) == set(SUPPORTED_AMD_ARCHITECTURES)
-    assert set(SHARED_STAGES) == {"ewma", "s3_fifo", "transfer", "waves"}
-    assert set(nv_tuning.VENDOR_STAGES) == {"use_pdl"}
-    assert not amd_tuning.VENDOR_STAGES
-
-    for arch, table in nv_tuning.ARCH_TUNINGS.items():
-        nv_tuning.validate_tuning(table, arch=arch)
-    for arch, table in amd_tuning.ARCH_TUNINGS.items():
-        amd_tuning.validate_tuning(table, arch=arch)
+from piper_kernels.cache._slot_cache.contracts import SlotCacheInputs
 
 
 def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:

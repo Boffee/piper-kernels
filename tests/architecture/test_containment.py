@@ -136,12 +136,6 @@ _BLESSED_TEST_ROLE_SEAMS: frozenset[str] = frozenset(
     {"contracts", "dispatch", "ops", "_reference", "reference", "validation"}
 )
 
-# Remaining private piper_kernels imports in benchmarks/ (exempting targets, layout,
-# *.reference quality oracles, and Triton-free vendor tuning resolvers).
-_BENCHMARK_PRIVATE_IMPORT_MAX: dict[str, int] = {
-    "benchmarks/lib/suite_attention.py": 5,
-}
-
 # Remaining whitebox private-plumbing imports in tests/ (exempting canonical role seams,
 # Layer 0 / layout facades, vendor tuning/backend, and compile seams in test_*compile*.py).
 _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
@@ -149,7 +143,6 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/attention/convrot_int8_piper/test_context_compile.py": 2,
     "tests/attention/convrot_int8_piper/test_gluon.py": 3,
     "tests/attention/convrot_int8_piper/test_query.py": 1,
-    "tests/attention/convrot_int8_sparse_piper/_reference.py": 1,
     "tests/attention/convrot_int8_sparse_piper/test_amd.py": 3,
     "tests/attention/convrot_int8_sparse_piper/test_backend.py": 3,
     "tests/attention/convrot_int8_sparse_piper/test_gluon.py": 2,
@@ -185,7 +178,6 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/collectives/_helpers.py": 1,
     "tests/collectives/test_all_reduce.py": 1,
     "tests/collectives/test_collective_ops.py": 1,
-    "tests/linear/convrot/int8/_legacy_matmul.py": 1,
     "tests/linear/convrot/int8/test_amd.py": 2,
     "tests/linear/convrot/int8/test_amd_compile.py": 3,
     "tests/linear/convrot/int8/test_backend.py": 2,
@@ -197,14 +189,12 @@ _TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/linear/convrot/int8/test_triton.py": 2,
     "tests/linear/convrot/int8/test_tuning.py": 1,
     "tests/linear/convrot/trellis/test_trellis_linear.py": 1,
-    "tests/linear/test_device_launches.py": 3,
     "tests/linear/test_linear_prepared.py": 1,
     "tests/moe/test_moe.py": 1,
     "tests/trellis_format/test_compile.py": 3,
     "tests/trellis_format/test_decode.py": 1,
     "tests/trellis_format/test_encode.py": 1,
     "tests/trellis_format/test_viterbi.py": 1,
-    "tests/triton/test_mixed_int8.py": 1,
     "tests/weights/convrot/int8/test_update.py": 5,
     "tests/weights/convrot/test_rotation.py": 1,
     "tests/weights/convrot/test_triton.py": 2,
@@ -621,11 +611,6 @@ def test_strict_public_package_surface() -> None:
 
 def test_registered_custom_ops_and_no_fx_passes() -> None:
     """Keep custom_ops explicitly listed and block Inductor FX compiler passes."""
-    fusions_dir = SRC_ROOT / "fusions"
-    if fusions_dir.exists():
-        fusion_pkgs = [e.name for e in fusions_dir.iterdir() if e.is_dir() and iter_python_files(e)]
-        assert not fusion_pkgs, f"Legacy fusions/ subpackages are disallowed: {fusion_pkgs}"
-
     actual_ops: set[str] = set()
     compiler_passes = 0
     pattern_passes = 0
@@ -948,20 +933,15 @@ def test_no_always_compile_in_tests() -> None:
 
 
 def test_benchmark_private_import_ratchet() -> None:
-    """Keep benchmarks decoupled from private piper_kernels internals."""
+    """Keep benchmarks strictly decoupled from private piper_kernels internals."""
     actual = {
         path.relative_to(REPO_ROOT).as_posix(): count
         for path in iter_python_files(BENCHMARKS_ROOT)
         if (count := _count_private_piper_imports(path, exempt_benchmark_seams=True)) > 0
     }
-    assert_per_file_ratchet(
-        actual,
-        _BENCHMARK_PRIVATE_IMPORT_MAX,
-        label="_BENCHMARK_PRIVATE_IMPORT_MAX",
-        guidance=(
-            "benchmarks must use public APIs, _triton.targets, sparse_piper.layout, "
-            "*.reference, or Triton-free vendor tuning resolvers"
-        ),
+    assert not actual, (
+        "Benchmarks must use public APIs, _triton.targets, sparse_piper.layout, "
+        f"*.reference, or Triton-free vendor tuning resolvers: {actual}"
     )
 
 

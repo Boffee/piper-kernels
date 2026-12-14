@@ -23,12 +23,14 @@ from piper_kernels.attention import (
     trellis_kv_storage_specs,
     update_sparse_indexer_keys_,
 )
-from piper_kernels.attention._trellis_kv.reference import trellis_kv_attention_reference
+from piper_kernels.attention._trellis_kv.reference import (
+    decode_trellis_kv_pool,
+    trellis_kv_attention_reference,
+)
 from piper_kernels.ops import PreparedActivation, linear, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 _SPARSE_BLOCK_TOKENS = 4
-_STATE_BITS = 11
 _SIGNED_HADAMARD_MASK_256 = (
     0xF62B39F3,
     0x802576E6,
@@ -51,78 +53,6 @@ _REQUIRE_TRELLIS_KV_GPU = pytest.mark.skipif(
     not _TRELLIS_KV_GPU_AVAILABLE,
     reason="TrellisKVPagePool compute kernels require a supported CUDA or ROCm GPU",
 )
-
-
-def _signed_hadamard_inverse(values: torch.Tensor) -> torch.Tensor:
-    head_dim = values.shape[-1]
-    offsets = torch.arange(head_dim, device=values.device)
-    word_index = offsets // 32
-    selected = torch.full_like(word_index, _SIGNED_HADAMARD_MASK_256[0], dtype=torch.int64)
-    for idx in range(1, head_dim // 32):
-        selected = torch.where(word_index == idx, _SIGNED_HADAMARD_MASK_256[idx], selected)
-    signs = (2 * ((selected >> (offsets % 32)) & 1) - 1).to(torch.float32)
-
-    out = values.to(torch.float32)
-    step = 1
-    while step < head_dim:
-        grouped = out.reshape(*out.shape[:-1], -1, 2, step)
-        low, high = grouped.unbind(dim=-2)
-        out = torch.stack((low + high, low - high), dim=-2).flatten(-3)
-        step *= 2
-    return (out * (1.0 / math.sqrt(head_dim))) * signs
-
-
-def _decode_trellis_side(
-    bitstreams: torch.Tensor,
-    scales: torch.Tensor,
-    *,
-    bpw: int,
-    head_dim: int,
-) -> torch.Tensor:
-    num_pages, kv_heads, page_tokens, wpb = bitstreams.shape
-    total_tokens = num_pages * kv_heads * page_tokens
-    if total_tokens == 0:
-        return torch.empty(
-            (num_pages, kv_heads, page_tokens, head_dim),
-            dtype=torch.float32,
-            device=bitstreams.device,
-        )
-    bs_row = bitstreams.reshape(total_tokens, wpb).to(torch.int64) & 0xFFFFFFFF
-    elem = torch.arange(head_dim, device=bitstreams.device, dtype=torch.int64)
-    bit_off = elem * bpw
-    wi = bit_off >> 5
-    rel = bit_off & 31
-    w0 = bs_row[:, wi]
-    w1 = bs_row[:, (wi + 1) % wpb]
-    win = torch.where(
-        rel[None, :] == 0,
-        w0,
-        (w0 >> rel[None, :]) | (w1 << (32 - rel[None, :])),
-    )
-    states = win & ((1 << _STATE_BITS) - 1)
-    h0 = (states * 0x009E3779) & 0xFFFFFFFF
-    n0 = (h0 & 255) + ((h0 >> 8) & 255) + ((h0 >> 16) & 255) + (h0 >> 24) - 510
-    q_int = ((n0 * 63 + 128) >> 8).to(torch.float32)
-    scales_row = scales.reshape(total_tokens, 1).to(torch.float32)
-    q_rot = (q_int * scales_row).view(num_pages, kv_heads, page_tokens, head_dim)
-    return _signed_hadamard_inverse(q_rot)
-
-
-def _decode_trellis_pool_ref(pool: TrellisKVPagePool) -> tuple[torch.Tensor, torch.Tensor]:
-    head_dim = int(pool.head_dim)
-    k = _decode_trellis_side(
-        pool.key_bitstreams,
-        pool.key_scale,
-        bpw=int(pool.key_bpw),
-        head_dim=head_dim,
-    )
-    v = _decode_trellis_side(
-        pool.value_bitstreams,
-        pool.value_scale,
-        bpw=int(pool.value_bpw),
-        head_dim=head_dim,
-    )
-    return k, v
 
 
 def _sqnr_db(approx: torch.Tensor, ref: torch.Tensor) -> float:
@@ -584,7 +514,7 @@ def test_trellis_freeze_and_decode_accuracy_all_rates(
     freeze_trellis_kv_pages_(raw_k, raw_v, pool, page_ids)
 
     # Check decoded storage quality vs original raw K/V (monotonically improves with bpw)
-    k_dec, v_dec = _decode_trellis_pool_ref(pool)
+    k_dec, v_dec = decode_trellis_kv_pool(pool)
     k_sqnr = _sqnr_db(k_dec[page_ids.long()].transpose(1, 2), raw_k)
     v_sqnr = _sqnr_db(v_dec[page_ids.long()].transpose(1, 2), raw_v)
     min_k_sqnr = {2: 11.0, 3: 16.5, 4: 22.0, 5: 27.5, 6: 33.0}[key_bpw]
@@ -3513,7 +3443,7 @@ def test_trellis_circular_seam_flatness(head_dim: int) -> None:
             16, kv_heads, head_dim, page_tokens=page_tokens, key_bpw=bpw, value_bpw=bpw, device=dev
         )
         freeze_trellis_kv_pages_(raw_k, raw_v, pool_bpw, pids_all)
-        k_dec, _ = _decode_trellis_pool_ref(pool_bpw)
+        k_dec, _ = decode_trellis_kv_pool(pool_bpw)
         k_dec_rot = _signed_hadamard_forward(k_dec.transpose(1, 2))
         err_sq = (k_dec_rot - raw_k_rot).square()
         seam_mse = err_sq[..., seam_idx].mean().item()
@@ -4340,7 +4270,7 @@ def _flat_textbook_qsa_oracle(
     frozen_tokens = active_pages * int(pool.page_tokens)
     total_tokens = frozen_tokens + active_tail
 
-    k_pool_f, v_pool_f = _decode_trellis_pool_ref(pool)
+    k_pool_f, v_pool_f = decode_trellis_kv_pool(pool)
     k_frz = k_pool_f[:active_pages].permute(1, 0, 2, 3).reshape(kv_heads, frozen_tokens, head_dim)
     v_frz = v_pool_f[:active_pages].permute(1, 0, 2, 3).reshape(kv_heads, frozen_tokens, head_dim)
     k_flat = torch.cat((k_frz, tk[0, :active_tail].transpose(0, 1).to(torch.float32)), dim=1)

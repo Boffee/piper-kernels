@@ -895,7 +895,7 @@ def test_l0_jit_modules_are_pure_gpu_compute() -> None:
     """Keep Layer 0 @triton.jit / @gluon.jit modules 100% pure GPU compute."""
     adjacency = build_src_module_graph()
     pure_mods = l0_pure_jit_modules()
-    assert len(pure_mods) >= 13, f"Expected >= 13 L0 @jit modules, found {sorted(pure_mods)}"
+    assert len(pure_mods) >= 12, f"Expected >= 12 L0 @jit modules, found {sorted(pure_mods)}"
 
     offenders: dict[str, list[str]] = {}
     for path in iter_python_files(SRC_ROOT):

@@ -209,7 +209,7 @@ def _validate_target(target: object | None) -> None:
 
 
 def install_uint8_int8_dot_hook() -> None:
-    """Install the idempotent compiler-stage hook used by :func:`uint8_int8_dot`.
+    """Install the idempotent compiler-stage hook for marked UINT8-by-INT8 dots.
 
     Call this inside the operand's device context before launching a mixed dot.
     CUDA builds register the hook at import, before any Piper kernels compile;

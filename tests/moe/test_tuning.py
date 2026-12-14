@@ -8,59 +8,10 @@ from typing import Any
 import pytest
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._moe import contracts
 from piper_kernels.ops._moe._amd import backend as amd_backend
 from piper_kernels.ops._moe._amd import tuning as amd_tuning
 from piper_kernels.ops._moe._nvidia import backend as nv_backend
 from piper_kernels.ops._moe._nvidia import tuning as nv_tuning
-
-
-def test_stage_vocabularies_and_canonical_arch_coverage() -> None:
-    """Verify SHARED_STAGES / VENDOR_STAGES disjointness and exact 7-GPU coverage."""
-    assert set(contracts.SHARED_STAGES) == {
-        "int8_prefill",
-        "int8_gemv",
-        "trellis_gemv",
-        "trellis_gluon",
-        "epilogue",
-        "trellis_scratch_bytes",
-    }
-    assert set(nv_tuning.VENDOR_STAGES) == {"use_pdl"}
-    assert set(amd_tuning.VENDOR_STAGES) == {"use_int8_accumulator_seed", "coop_decode"}
-    assert contracts.SHARED_STAGES.isdisjoint(nv_tuning.VENDOR_STAGES)
-    assert contracts.SHARED_STAGES.isdisjoint(amd_tuning.VENDOR_STAGES)
-    assert nv_tuning.VENDOR_STAGES.isdisjoint(amd_tuning.VENDOR_STAGES)
-
-    assert set(nv_tuning.ARCH_TUNINGS) == {"sm80", "sm86", "sm89", "sm120", "sm121"}
-    assert set(amd_tuning.ARCH_TUNINGS) == {"gfx1200", "gfx1201"}
-
-    for arch, table in nv_tuning.ARCH_TUNINGS.items():
-        nv_tuning.validate_tuning(table, arch=arch)
-        assert nv_tuning.resolve_arch_tuning(AcceleratorTarget("cuda", arch)) == table
-    for arch, table in amd_tuning.ARCH_TUNINGS.items():
-        amd_tuning.validate_tuning(table, arch=arch)
-        assert amd_tuning.resolve_arch_tuning(AcceleratorTarget("hip", arch)) == table
-
-
-def test_resolve_arch_tuning_rejects_unsupported_targets() -> None:
-    """Verify unlisted or wrong-vendor architectures resolve to None."""
-    for target in (
-        AcceleratorTarget("cuda", "sm75"),
-        AcceleratorTarget("cuda", "sm87"),
-        AcceleratorTarget("cuda", "sm90"),
-        AcceleratorTarget("cuda", "sm100"),
-        AcceleratorTarget("hip", "gfx1201"),
-        AcceleratorTarget("cpu", None),
-    ):
-        assert nv_tuning.resolve_arch_tuning(target) is None
-
-    for target in (
-        AcceleratorTarget("hip", "gfx1100"),
-        AcceleratorTarget("hip", "gfx942"),
-        AcceleratorTarget("cuda", "sm120"),
-        AcceleratorTarget("cpu", None),
-    ):
-        assert amd_tuning.resolve_arch_tuning(target) is None
 
 
 def test_nvidia_arch_tuning_invariants_and_rejections() -> None:

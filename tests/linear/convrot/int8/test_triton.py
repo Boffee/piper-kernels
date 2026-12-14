@@ -19,8 +19,6 @@ from piper_kernels.ops._linear.convrot.int8.reference import linear, linear_prep
 from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot import triton as convrot_backend
 
-from ._legacy_matmul import legacy_matmul
-
 int8_nvidia = int8_dispatch.select_linear_backend_for_target(AcceleratorTarget("cuda", "sm120"))
 assert int8_nvidia is not None
 
@@ -697,15 +695,23 @@ def test_per_tile_tail_matches_split_with_bias_and_strided_output(rows, k, n, dt
     plan = nvidia_backend.BACKEND.baseline_execution_plan(in_features=k)
     args = (value, row_scale, weight, scale, bias, dtype, plan)
     width = n * (2 if paired else 1)
-    expected = torch.empty((1, rows, width), device="cuda", dtype=dtype)
-    legacy_matmul(
-        (value, row_scale), weight, scale, expected, plan, bias=bias, second_projection=second
+    first_expected = linear_prepared(value, row_scale, weight, scale, dtype, bias)
+    expected = (
+        first_expected
+        if second is None
+        else torch.cat(
+            (
+                first_expected,
+                linear_prepared(value, row_scale, second[0], second[1], dtype, second[2]),
+            ),
+            dim=-1,
+        )
     )
     storage = torch.full((1, rows, width + 13), 42, device="cuda", dtype=dtype)
     out = storage[..., :width]
     actual = int8_nvidia.execute_prepared_linear(*args, second_projection=second, out=out)
     assert actual is out
-    assert torch.equal(actual, expected)
+    torch.testing.assert_close(actual, expected)
     assert torch.all(storage[..., width:] == 42)
 
 

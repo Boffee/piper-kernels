@@ -15,19 +15,13 @@ from piper_kernels.attention._piper._amd.tuning import (
 from piper_kernels.attention._piper._nvidia.tuning import (
     resolve_arch_tuning as resolve_nvidia_piper_tuning,
 )
-from piper_kernels.attention._sparse_piper import dispatch as sparse_dispatch
 from piper_kernels.attention._sparse_piper._amd.tuning import (
     resolve_arch_tuning as resolve_amd_sparse_tuning,
-)
-from piper_kernels.attention._sparse_piper._budget import (
-    _normalize_head_keep_ratios,
-    _resolve_route_layout,
 )
 from piper_kernels.attention._sparse_piper._nvidia.tuning import (
     resolve_arch_tuning as resolve_nvidia_sparse_tuning,
 )
-from piper_kernels.attention._sparse_piper._routing import packed_routes_from_sequences
-from piper_kernels.attention._sparse_piper.contracts import routing_mode_from_name
+from piper_kernels.attention._sparse_piper.reference import prepare_reference_sparse_attention
 
 from .attention import (
     AttentionConfig,
@@ -186,26 +180,14 @@ def _sparse_operation(case: AttentionCase, device: torch.device) -> Operation:
     def check(output: torch.Tensor) -> QualityCheck:
         validate_output_metadata(output, query_bshd.shape, query.dtype)
         output_bhsd = output.transpose(1, 2)
-        backend = sparse_dispatch.require_attention_backend(query)
-        layout = _resolve_route_layout(_normalize_head_keep_ratios(ratios), blocks, device)
-        routes = packed_routes_from_sequences(
+        prepared, routes = prepare_reference_sparse_attention(
             query,
-            key[:, :, : blocks * 64],
-            layout,
-            routing_mode_from_name("minmax"),
-            skip_dense_routing=sparse_dispatch.skip_dense_routing_for(query, backend=backend),
-        )
-        prepared = backend.prepare(
-            query,
-            case.head_dim**-0.5,
+            key,
+            value,
+            head_keep_ratios=ratios,
             sparse_key_blocks=blocks,
-            combined_key=key,
-            combined_value=value,
-        ).with_routes(
-            routes.indices,
-            routes.head_keep_blocks,
-            routes.route_head_offsets,
-            bind=backend.bind_context,
+            scale=case.head_dim**-0.5,
+            routing="minmax",
         )
         actual_samples, quantized_samples, floating_samples = [], [], []
         for b in range(case.batch):

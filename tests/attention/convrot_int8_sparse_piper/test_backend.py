@@ -985,50 +985,9 @@ def test_amd_policy_and_gluon_eligibility_contracts():
         )
 
 
-def test_vendor_planners_distinguish_tuning_candidates_and_validate_invariants():
+def test_vendor_tuning_rejects_illegal_configs_and_selects_sm89_async_copy():
     sm89 = AcceleratorTarget("cuda", "sm89")
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    rdna4 = AcceleratorTarget("hip", "gfx1201")
-
-    # NVIDIA: distinct candidate configs produce distinct SparseProjectionPlans.
     base_nv = nvidia_tuning.ARCH_TUNINGS["sm120"]
-    nv_cands = (
-        nvidia_tuning.NvidiaProjectionConfig("gluon_tma", 128, 64, 1, 4, 3, 0, True),
-        nvidia_tuning.NvidiaProjectionConfig("gluon_async_copy", 128, 64, 1, 4, 3, 0, True),
-        nvidia_tuning.NvidiaProjectionConfig("triton", 64, 128, 2, 8, 3, 0, True),
-        nvidia_tuning.NvidiaProjectionConfig("triton", 64, 64, 1, 4, 2, 8, True),
-    )
-    nv_plans = set()
-    for cfg in nv_cands:
-        stage = nvidia_tuning.NvidiaProjectionTuning(
-            rules=(
-                nvidia_tuning.NvidiaProjectionRule(head_dim=128, gluon_eligible=True, cfg=cfg),
-                nvidia_tuning.NvidiaProjectionRule(
-                    head_dim=128,
-                    gluon_eligible=False,
-                    cfg=nvidia_tuning.NvidiaProjectionConfig("triton", 64, 128, 2, 8, 3, 0, True),
-                ),
-                nvidia_tuning.NvidiaProjectionRule(
-                    head_dim=64,
-                    cfg=nvidia_tuning.NvidiaProjectionConfig("triton", 64, 128, 2, 8, 3, 0, True),
-                ),
-            )
-        )
-        arch = nvidia_tuning.NvidiaArchTuning(query=stage, key=base_nv.key, value=base_nv.value)
-        nvidia_tuning.validate_tuning(arch, arch="sm120")
-        plan = nvidia_backend.make_backend(arch).plan_projection(
-            sm120,
-            contracts.SparseProjectionInputs(
-                operation="query",
-                head_dim=128,
-                input_features=256,
-                heads=4,
-                rotary_dim=96,
-                operands_aligned=True,
-            ),
-        )
-        nv_plans.add(plan)
-    assert len(nv_plans) == len(nv_cands)
 
     # NVIDIA validation rejects TMA on SM89 and Gluon on D64 or gluon_eligible=False.
     with pytest.raises(ValueError, match="gluon_tma requires TMA"):
@@ -1064,39 +1023,7 @@ def test_vendor_planners_distinguish_tuning_candidates_and_validate_invariants()
         == "gluon_async_copy"
     )
 
-    # AMD: distinct candidate configs produce distinct SparseProjectionPlans.
     base_amd = amd_tuning.ARCH_TUNINGS["gfx1201"]
-    amd_cands = (
-        amd_tuning.AmdProjectionConfig("gluon", 128, 64, 1, 8, 2, 8, True, "6,8"),
-        amd_tuning.AmdProjectionConfig("gluon", 128, 64, 1, 8, 2, 8, True, "4,8"),
-        amd_tuning.AmdProjectionConfig("gluon", 128, 64, 1, 8, 2, 8, True, None),
-        amd_tuning.AmdProjectionConfig("triton", 64, 64, 1, 4, 2, 8, True, None),
-        amd_tuning.AmdProjectionConfig("triton", 128, 64, 1, 8, 2, 8, True, None),
-    )
-    amd_plans = set()
-    for cfg in amd_cands:
-        stage = amd_tuning.AmdProjectionTuning(
-            rules=(
-                amd_tuning.AmdProjectionRule(head_dim=128, gluon_eligible=True, cfg=cfg),
-                *base_amd.key.rules[1:],
-            )
-        )
-        arch = amd_tuning.AmdArchTuning(query=base_amd.query, key=stage, value=base_amd.value)
-        amd_tuning.validate_tuning(arch, arch="gfx1201")
-        plan = amd_backend.make_backend(arch).plan_projection(
-            rdna4,
-            contracts.SparseProjectionInputs(
-                operation="key",
-                head_dim=128,
-                input_features=256,
-                heads=4,
-                rotary_dim=96,
-                operands_aligned=True,
-            ),
-        )
-        amd_plans.add(plan)
-    assert len(amd_plans) == len(amd_cands)
-
     bad_amd_triton_waves = amd_tuning.AmdArchTuning(
         query=base_amd.query,
         key=amd_tuning.AmdProjectionTuning(

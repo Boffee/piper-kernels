@@ -1,5 +1,6 @@
 """RDNA4 fused projections against independent FP64 math at H3 dimensions."""
 
+import math
 import sys
 from dataclasses import replace
 
@@ -31,19 +32,111 @@ from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
 from piper_kernels.attention._projected.convrot.int8_sparse_piper._amd import (
     launch as amd_launch,
 )
-
-from ._reference import (
-    assert_int8_codes_close,
-    check_qk_sample_fp64,
-    check_value_sample_fp64,
+from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
     reconstruct_key_center,
 )
+
 from .test_attention import _run_sparse_piper_attention_from_quantized
 
 _ = ops
 _RDNA4_TARGET = AcceleratorTarget("hip", "gfx1201")
 _MINMAX_ROUTING = 0
 _MEAN_ROUTING = 1
+_SIGNED_HADAMARD_MASK = (0xF62B39F3, 0x802576E6, 0x910D4CFD, 0x4F877B5A)
+
+
+def assert_int8_codes_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Allow at most one INT8 code of rounding difference."""
+    assert int((actual.short() - expected.short()).abs().max()) <= 1
+
+
+def _rotate_fp64(values: torch.Tensor) -> torch.Tensor:
+    head_dim = values.shape[-1]
+    offsets = torch.arange(head_dim, device=values.device)
+    words = torch.tensor(_SIGNED_HADAMARD_MASK, device=values.device, dtype=torch.int64)
+    result = values * (2 * ((words[offsets // 32] >> (offsets % 32)) & 1) - 1)
+    for level in range(head_dim.bit_length() - 1):
+        distance = 1 << level
+        low, high = result.reshape(*result.shape[:-1], -1, 2, distance).unbind(-2)
+        result = torch.stack((low + high, low - high), dim=-2).flatten(-3)
+    return result / math.sqrt(head_dim)
+
+
+def _encode_fp64(values: torch.Tensor, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+    grouped = values.reshape(-1, rows, values.shape[-1])
+    scale = grouped.abs().amax((-1, -2)) / 127 + 1e-7
+    codes = (grouped / scale[:, None, None]).round().clamp(-127, 127).to(torch.int8)
+    return codes.reshape_as(values), scale
+
+
+def check_qk_sample_fp64(projected, output, head, start, rows, norm, cos, sin, *, is_query):
+    """Check raw summaries and Q32 or tile-centered K64 encoding against independent FP64 math."""
+    head_dim = projected.shape[-1]
+    rotary = cos.shape[1]
+    projected = projected * torch.rsqrt(projected.square().mean(-1, keepdim=True) + 1e-5)
+    if norm is not None:
+        projected *= norm.double()
+    first, second = projected[:, :rotary].chunk(2, dim=-1)
+    rotated_rope = torch.cat((-second, first), -1)
+    projected[:, :rotary] = (
+        projected[:, :rotary] * cos[start : start + rows].double()
+        + rotated_rope * sin[start : start + rows].double()
+    )
+    maximum, minimum = projected.amax(0), projected.amin(0)
+    summary = maximum + minimum if is_query else maximum
+    summary_index = 2 if is_query else 4
+    torch.testing.assert_close(
+        output[summary_index][0, head, start // TILE_ROWS].double(), summary, rtol=3e-5, atol=3e-5
+    )
+    if not is_query:
+        torch.testing.assert_close(
+            output[5][0, head, start // TILE_ROWS].double(), minimum, rtol=3e-5, atol=3e-5
+        )
+    rotated = _rotate_fp64(projected)
+    if not is_query:
+        rotated_center = 0.5 * (rotated.amax(0) + rotated.amin(0))
+        tile = start // TILE_ROWS
+        reconstructed_center = reconstruct_key_center(
+            output[2][0, head, tile], output[3][0, head, tile], dtype=torch.float64
+        )
+        torch.testing.assert_close(reconstructed_center, rotated_center, rtol=2e-4, atol=2e-4)
+        rotated = rotated - rotated_center
+    padded = rotated.new_zeros((TILE_ROWS, head_dim), dtype=torch.float64)
+    padded[:rows] = rotated
+    scale_rows = QUERY_SCALE_ROWS if is_query else TILE_ROWS
+    codes, expected_scale = _encode_fp64(padded, scale_rows)
+    assert_int8_codes_close(output[0][0, head, start : start + TILE_ROWS], codes)
+    if is_query:
+        expected_scale *= head_dim**-0.5 * math.log2(math.e)
+        if rows <= scale_rows:
+            expected_scale[1] = 0
+    offset = start // scale_rows
+    torch.testing.assert_close(
+        output[1][0, head, offset : offset + expected_scale.numel()].double(),
+        expected_scale,
+        rtol=3e-5,
+        atol=1e-7,
+    )
+
+
+def check_value_sample_fp64(projected, output, head, start, rows):
+    """Check a tile-centered V64 block, scale multiplier, and BF16 tile mean."""
+    value_mean = projected.mean(0).bfloat16().double()
+    torch.testing.assert_close(
+        output[2][0, head, start // TILE_ROWS].double(), value_mean, rtol=1.6e-2, atol=2e-4
+    )
+    centered = projected.new_zeros((TILE_ROWS, projected.shape[-1]), dtype=torch.float64)
+    centered[:rows] = projected - value_mean
+    codes, expected_scale = _encode_fp64(centered, TILE_ROWS)
+    stored = output[0][0, head, start // TILE_ROWS]
+    actual = stored.reshape(-1, 2, 2, 2, 8).transpose(-3, -2).reshape(-1, 64).T
+    assert_int8_codes_close(actual, codes)
+    torch.testing.assert_close(
+        output[1][0, head, start // TILE_ROWS, 0].double(),
+        expected_scale[0] * 255,
+        rtol=3e-5,
+        atol=1e-5,
+    )
 
 
 def _amd_plan(

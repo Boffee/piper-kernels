@@ -449,7 +449,7 @@ def test_amd_compiled_shared_preparation(monkeypatch):
         "launch_enter_hook",
         lambda metadata: launched.append(metadata.get()["name"]),
     )
-    call = torch.compile(project, fullgraph=True, options=capture.wrap_options({}))
+    call = torch.compile(project, fullgraph=True, options={"post_grad_custom_pre_pass": capture})
     call(value)
     launched.clear()
     actual = call(value)

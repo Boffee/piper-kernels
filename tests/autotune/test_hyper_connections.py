@@ -10,86 +10,11 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._hyper_connections.contracts import HcPrepareInputs, MhcRmsProjInputs
-from scripts.autotune import engine
 from scripts.autotune.hyper_connections import _harness as hc_harness
 from scripts.autotune.hyper_connections import amd as amd_hc_stages
 from scripts.autotune.hyper_connections import nvidia as nv_hc_stages
 
-
-def _all_stage_candidates(
-    defn: engine.StageDefinition[Any, Any],
-    target: AcceleratorTarget,
-    shape: Any,
-) -> list[Any]:
-    validator = engine.make_candidate_validator(defn, target)
-    coarse, _ = engine.expand_coarse_space(defn.space, target, shape, validator=validator)
-    refined = engine.expand_refine_space(defn.space, target, shape, coarse, validator=validator)
-    return list(dict.fromkeys([*coarse, *refined]))
-
-
-def test_hyper_connections_stage_selection_describe_and_coverage() -> None:
-    """Verify hyper_connections stage registration, selection, --describe, and 11/11 coverage."""
-    sm80 = AcceleratorTarget("cuda", "sm80")
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-
-    expected_nv_ids = [
-        "hyper_connections.dense_m1",
-        "hyper_connections.dense_tc",
-        "hyper_connections.int8_m1",
-        "hyper_connections.int8_tc",
-        "hyper_connections.mhc_proj",
-        "hyper_connections.use_pdl",
-    ]
-    expected_amd_ids = [
-        "hyper_connections.dense_m1",
-        "hyper_connections.dense_tc",
-        "hyper_connections.int8_m1",
-        "hyper_connections.int8_tc",
-        "hyper_connections.mhc_proj",
-    ]
-    assert [s.stage_id for s in engine.select_stages(["hyper_connections"], target=sm80)] == (
-        expected_nv_ids
-    )
-    assert [s.stage_id for s in engine.select_stages(["hyper_connections"], target=sm120)] == (
-        expected_nv_ids
-    )
-    assert [s.stage_id for s in engine.select_stages(["hyper_connections"], target=gfx1201)] == (
-        expected_amd_ids
-    )
-
-    for stage_defn, tgt, token, expected_cov in (
-        (nv_hc_stages.DENSE_M1, sm120, "NvidiaDenseM1Config", "Production coverage: 1/1"),
-        (nv_hc_stages.DENSE_TC, sm120, "NvidiaDenseTcConfig", "Production coverage: 1/1"),
-        (nv_hc_stages.INT8_M1, sm120, "NvidiaInt8M1Config", "Production coverage: 3/3"),
-        (nv_hc_stages.INT8_TC, sm120, "NvidiaInt8TcConfig", "Production coverage: 1/1"),
-        (nv_hc_stages.MHC_PROJ, sm120, "MhcProjConfig", "Production coverage: 6/6"),
-        (nv_hc_stages.USE_PDL, sm120, "PDL", "Production coverage: 1/1"),
-        (nv_hc_stages.USE_PDL, sm80, "PDL", "Production coverage: 1/1"),
-        (amd_hc_stages.DENSE_M1, gfx1201, "AmdDenseM1Config", "Production coverage: 1/1"),
-        (amd_hc_stages.DENSE_TC, gfx1201, "AmdDenseTcConfig", "Production coverage: 1/1"),
-        (amd_hc_stages.INT8_M1, gfx1201, "AmdInt8M1Config", "Production coverage: 1/1"),
-        (amd_hc_stages.INT8_TC, gfx1201, "AmdInt8TcConfig", "Production coverage: 1/1"),
-        (amd_hc_stages.MHC_PROJ, gfx1201, "MhcProjConfig", "Production coverage: 6/6"),
-    ):
-        desc = engine.describe_stage_space(stage_defn, tgt)
-        assert token in desc
-        assert expected_cov in desc
-
-    cov = [row for row in engine.stage_coverage_summary() if "ops/_hyper_connections/" in row[0]]
-    assert cov == [
-        ("ops/_hyper_connections/_amd", "dense_m1", "writable"),
-        ("ops/_hyper_connections/_amd", "dense_tc", "writable"),
-        ("ops/_hyper_connections/_amd", "int8_m1", "writable"),
-        ("ops/_hyper_connections/_amd", "int8_tc", "writable"),
-        ("ops/_hyper_connections/_amd", "mhc_proj", "writable"),
-        ("ops/_hyper_connections/_nvidia", "use_pdl", "writable"),
-        ("ops/_hyper_connections/_nvidia", "dense_m1", "writable"),
-        ("ops/_hyper_connections/_nvidia", "dense_tc", "writable"),
-        ("ops/_hyper_connections/_nvidia", "int8_m1", "writable"),
-        ("ops/_hyper_connections/_nvidia", "int8_tc", "writable"),
-        ("ops/_hyper_connections/_nvidia", "mhc_proj", "writable"),
-    ]
+from ._helpers import assert_stage_distinguishes_all_candidates
 
 
 def _install_hc_plan_capture(
@@ -225,26 +150,7 @@ def test_hyper_connections_autotune_stages_distinguish_all_candidates(
     for target, num_sms, stages in targets:
         captured = _install_hc_plan_capture(monkeypatch, target, num_sms)
         for stage_defn in stages:
-            harness = stage_defn.prepare(cpu, target)
-            shapes = stage_defn.shapes(target) if callable(stage_defn.shapes) else stage_defn.shapes
-            for shape in shapes:
-                all_cands = _all_stage_candidates(stage_defn, target, shape)
-                assert all_cands, (target.architecture, stage_defn.stage_id, shape)
-                runners = harness.runners(shape)
-                assert not callable(runners)
-                sigs: dict[Any, tuple[Any, ...]] = {}
-                for cand in all_cands:
-                    captured.clear()
-                    for runner in runners:
-                        runner(cand)
-                    sigs[cand] = tuple(captured)
-                assert len(set(sigs.values())) == len(all_cands), (
-                    target.architecture,
-                    stage_defn.stage_id,
-                    shape,
-                    len(set(sigs.values())),
-                    len(all_cands),
-                )
+            assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)
 
 
 def test_dense_tc_spill_probes_respect_max_fused_rows_cutoff(

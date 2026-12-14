@@ -6,17 +6,21 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-from _accelerators import ensure_convrot_int8_linear_ops
-from lib.sparse_piper import reference_value_storage
+from _accelerators import (
+    convrot_int8_sparse_projection_available as projection_available,
+)
+from _accelerators import (
+    ensure_convrot_int8_linear_ops,
+)
 
 from piper_kernels.attention._kernels.sparse_piper.layout import (
     ValueFormat,
     padded_sequence_length,
 )
 from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as value_fusion
-
-from ._helpers import projection_available
-from ._reference import composed_value_projection
+from piper_kernels.attention._projected.convrot.int8_sparse_piper.reference import (
+    reference_project_value,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,9 +119,10 @@ def test_fused_value_projection_matches_the_fp32_composed_contract(
         bias=bias,
         value_format=int(value_format),
     )
-    expected = composed_value_projection(
+    expected_value, expected_scale_multiplier, expected_mean = reference_project_value(
         *operands.as_tuple(),
         head_dim=head_dim,
+        value_format=value_format,
         bias=bias,
     )
     storage_length = padded_sequence_length(sequence_length)
@@ -128,23 +133,14 @@ def test_fused_value_projection_matches_the_fp32_composed_contract(
     assert actual_scale.dtype is torch.float32
     assert actual_mean.shape == (1, 2, storage_length // 64, head_dim)
     assert actual_mean.dtype is torch.bfloat16
-    assert (
-        int(
-            (actual_value.to(torch.int16) - reference_value_storage(expected.value, value_format))
-            .abs()
-            .max()
-        )
-        <= 1
-    )
+    assert int((actual_value.to(torch.int16) - expected_value).abs().max()) <= 1
     torch.testing.assert_close(
         actual_scale,
-        expected.value_scale_multiplier,
+        expected_scale_multiplier,
         atol=2e-4,
         rtol=2e-5,
     )
-    torch.testing.assert_close(
-        actual_mean.float(), expected.value_mean.float(), atol=2e-4, rtol=1.6e-2
-    )
+    torch.testing.assert_close(actual_mean.float(), expected_mean.float(), atol=2e-4, rtol=1.6e-2)
 
 
 @pytest.mark.gpu
@@ -156,14 +152,14 @@ def test_fused_value_projection_emits_valid_prefix_tile_means(
     operands = _random_operands(sequence_length=sequence_length)
 
     actual = value_fusion.project_value_op(*operands.as_tuple())
-    expected = composed_value_projection(*operands.as_tuple())
-
-    assert int((actual[0].to(torch.int16) - expected.value).abs().max()) <= 1
-    torch.testing.assert_close(actual[1], expected.value_scale_multiplier, atol=2e-4, rtol=2e-5)
-    assert actual[2].shape == expected.value_mean.shape
-    torch.testing.assert_close(
-        actual[2].float(), expected.value_mean.float(), atol=2e-4, rtol=1.6e-2
+    expected_value, expected_scale_multiplier, expected_mean = reference_project_value(
+        *operands.as_tuple(), head_dim=128
     )
+
+    assert int((actual[0].to(torch.int16) - expected_value).abs().max()) <= 1
+    torch.testing.assert_close(actual[1], expected_scale_multiplier, atol=2e-4, rtol=2e-5)
+    assert actual[2].shape == expected_mean.shape
+    torch.testing.assert_close(actual[2].float(), expected_mean.float(), atol=2e-4, rtol=1.6e-2)
 
 
 @pytest.mark.gpu

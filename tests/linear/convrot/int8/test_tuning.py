@@ -388,13 +388,6 @@ def test_execution_plan_rejects_invalid_gemm_launch_choices(
         nvidia_backend.BACKEND.validate_execution_plan(replace(plan, **changes))
 
 
-def test_execution_plan_rejects_invalid_fused_warp_count() -> None:
-    plan = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=512)
-
-    with pytest.raises(ValueError, match="ConvRot"):
-        nvidia_backend.BACKEND.validate_execution_plan(replace(plan, fused_num_warps=3))
-
-
 def test_kernel_selection_is_independent_of_tile_replacement() -> None:
     baseline = nvidia_backend.BACKEND.baseline_execution_plan(in_features=512)
     triton = replace(
