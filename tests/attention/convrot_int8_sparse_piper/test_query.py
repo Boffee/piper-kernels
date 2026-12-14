@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from piper_kernels.attention._kernels.sparse_piper.layout import padded_sequence_length
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import query as query_fusion
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import dispatch as query_fusion
 
 from ._helpers import projection_available
 from ._reference import composed_mean_pool_summary, composed_query_projection
@@ -137,7 +137,7 @@ def test_fused_query_projection_matches_the_fp32_composed_contract(
         "softmax_scale": head_dim**-0.5,
     }
 
-    actual_query, actual_scale, actual_summary = query_fusion._launch_query_projection_range(
+    actual_query, actual_scale, actual_summary = query_fusion.launch_query_projection_range(
         *operands.as_tuple()[:4],
         operands.norm_weight if affine else None,
         *operands.as_tuple()[5:],
@@ -179,7 +179,7 @@ def test_mean_pool_query_projection_emits_exact_valid_prefix_means(
 ) -> None:
     operands = _random_operands(sequence_length=sequence_length)
 
-    actual_query, actual_scale, actual_mean = query_fusion._launch_query_projection_range(
+    actual_query, actual_scale, actual_mean = query_fusion.launch_query_projection_range(
         *operands.as_tuple(),
         1e-6,
         128**-0.5,
@@ -200,7 +200,7 @@ def test_mean_pool_query_projection_emits_exact_valid_prefix_means(
 def test_fused_query_projection_supports_multiple_q64_blocks() -> None:
     operands = _random_operands(sequence_length=128, input_features=256, heads=3)
 
-    query, query_scale, query_summary = query_fusion._launch_query_projection_range(
+    query, query_scale, query_summary = query_fusion.launch_query_projection_range(
         *operands.as_tuple(),
         1e-6,
         128**-0.5,
@@ -220,7 +220,7 @@ def test_query_projection_range_uses_local_storage_and_global_rope_positions(
 ) -> None:
     operands = _random_operands(sequence_length=193)
     start, rows = 64, 65
-    actual = query_fusion._launch_query_projection_range(
+    actual = query_fusion.launch_query_projection_range(
         *operands.as_tuple(),
         1e-6,
         128**-0.5,
@@ -228,7 +228,7 @@ def test_query_projection_range_uses_local_storage_and_global_rope_positions(
         chunk_start=start,
         chunk_rows=rows,
     )
-    expected = query_fusion._launch_query_projection_range(
+    expected = query_fusion.launch_query_projection_range(
         operands.input_qdata[:, start : start + rows],
         operands.input_scale[:, start : start + rows],
         operands.weight_qdata,
@@ -261,12 +261,12 @@ def test_fused_query_projection_ignores_internal_padding(
     corrupted_scale[:, ~valid_rows] = 100
     arguments = (*operands.as_tuple()[2:], 1e-6, 128**-0.5, routing_mode, block_lengths)
 
-    expected = query_fusion._launch_query_projection_range(
+    expected = query_fusion.launch_query_projection_range(
         operands.input_qdata,
         operands.input_scale,
         *arguments,
     )
-    actual = query_fusion._launch_query_projection_range(
+    actual = query_fusion.launch_query_projection_range(
         corrupted_qdata,
         corrupted_scale,
         *arguments,
@@ -285,7 +285,7 @@ def test_query_window_intersects_block_lengths(routing_mode, head_dim, rows, len
     operands = _random_operands(sequence_length=192, head_dim=head_dim)
     block_lengths = torch.tensor(lengths, device="cuda", dtype=torch.int32)
     start = 64
-    actual = query_fusion._launch_query_projection_range(
+    actual = query_fusion.launch_query_projection_range(
         *operands.as_tuple(),
         1e-6,
         head_dim**-0.5,
@@ -299,7 +299,7 @@ def test_query_window_intersects_block_lengths(routing_mode, head_dim, rows, len
     if rows % 64:
         final_block = (start + rows) // 64
         effective_lengths[final_block] = min(effective_lengths[final_block], rows % 64)
-    expected = query_fusion._launch_query_projection_range(
+    expected = query_fusion.launch_query_projection_range(
         *operands.as_tuple(),
         1e-6,
         head_dim**-0.5,

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 
 import torch
 
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 
-from .._launch import ProjectionExecutionPlan, ProjectionOperation, resolve_row_block_launches
-from ._isa import GLUON_BLOCK_M, TILE_ROWS
+from .._launch import resolve_row_block_launches
+from ._isa import GLUON_BLOCK_M
 
 _BUFFER_OFFSET_LIMIT = 1 << 31
 
@@ -50,87 +50,6 @@ def operands_aligned(
     )
 
 
-def select_execution_plan[PlanT: ProjectionExecutionPlan](
-    select_plan: Callable[..., PlanT],
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    *,
-    operation: ProjectionOperation,
-    head_dim: int,
-    rotary_dim: int = 0,
-    storage_sequence_length: int | None = None,
-    allow_gluon: bool = True,
-    output_element_bytes: int = 1,
-    **policy_kwargs: object,
-) -> PlanT:
-    """Resolve operand metadata and select an RDNA4 Gluon or Triton plan."""
-    sequence_length = input_qdata.shape[1]
-    resolved_storage_sequence = (
-        (sequence_length + TILE_ROWS - 1) // TILE_ROWS * TILE_ROWS
-        if storage_sequence_length is None
-        else storage_sequence_length
-    )
-    heads = (
-        weight_qdata.shape[0] // head_dim
-        if head_dim > 0 and weight_qdata.shape[0] % head_dim == 0
-        else 0
-    )
-    return select_plan(
-        operation,
-        head_dim=head_dim,
-        input_features=input_qdata.shape[2],
-        heads=heads,
-        rotary_dim=rotary_dim,
-        operands_aligned=(
-            allow_gluon
-            and operands_aligned(
-                input_qdata,
-                weight_qdata,
-                storage_sequence_length=resolved_storage_sequence,
-                rotary_dim=rotary_dim,
-                head_dim=head_dim,
-                output_element_bytes=output_element_bytes,
-            )
-        ),
-        **policy_kwargs,
-    )
-
-
-def resolve_execution_plan[PlanT: ProjectionExecutionPlan](
-    select_plan: Callable[..., PlanT],
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    *,
-    operation: ProjectionOperation,
-    head_dim: int,
-    rotary_dim: int = 0,
-    storage_sequence_length: int | None = None,
-    execution_plan: ProjectionExecutionPlan | None = None,
-    allow_gluon: bool = True,
-    output_element_bytes: int = 1,
-    **policy_kwargs: object,
-) -> tuple[ProjectionExecutionPlan, ProjectionExecutionPlan | None]:
-    """Return ``(plan, gluon_plan)`` where ``gluon_plan`` is set iff RDNA4 Gluon applies."""
-    plan: ProjectionExecutionPlan = (
-        select_execution_plan(
-            select_plan,
-            input_qdata,
-            weight_qdata,
-            operation=operation,
-            head_dim=head_dim,
-            rotary_dim=rotary_dim,
-            storage_sequence_length=storage_sequence_length,
-            allow_gluon=allow_gluon,
-            output_element_bytes=output_element_bytes,
-            **policy_kwargs,
-        )
-        if execution_plan is None
-        else execution_plan
-    )
-    gluon_plan = plan if allow_gluon and plan.uses_gluon else None
-    return plan, gluon_plan
-
-
 def iter_row_block_launches(
     sequence_rows: int,
     heads: int,
@@ -160,6 +79,4 @@ __all__ = [
     "build_kernel_options",
     "iter_row_block_launches",
     "operands_aligned",
-    "resolve_execution_plan",
-    "select_execution_plan",
 ]

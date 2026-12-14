@@ -1,4 +1,4 @@
-"""SM8x and SM120 Gluon kernels and NVIDIA dispatch for sparse-Piper Q/K/V projections.
+"""Pure SM8x and SM120 Gluon GPU kernels for sparse-Piper Q/K/V projections.
 
 Each program projects 128 rows onto one D128 head with the shared projection
 fragments, using ``cp.async`` copies on SM8x and TMA loads on SM120. Q emits
@@ -7,40 +7,23 @@ Q32 INT8 rows with routing summaries, and K emits K64-centered INT8 rows, scales
 the 255-register limit. V projects its tiles through the shared value-tile fragment,
 centers each K64 tile around its BF16 mean, and emits scaled transposed INT8 values
 and means in a single pass.
-
-The policy module selects shared Triton launchers for other shapes or unaligned operands.
 """
 
 # Gluon exposes low-level signatures that are not fully modeled by type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0917
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false
 
 from __future__ import annotations
 
-from typing import Literal
-
-import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._kernels.sparse_piper.layout import (
     QUERY_SCALE_ROWS,
     TILE_ROWS,
-    ValueFormat,
 )
-from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
 
-from ..._nvidia import _fragments as fragments
-from ..._nvidia import _gluon_host as gluon_host
-from .. import triton as projection
-from .._interfaces import KeyOutput, QueryOutput, ValueOutput
-from . import policy
-from .policy import NvidiaExecutionPlan, ProjectionOperation
-
-linear_gluon = fragments.linear_gluon
+from ...._nvidia import _fragments as fragments
 
 _HEAD_DIM = fragments.HEAD_DIM
 
@@ -169,7 +152,7 @@ def _summarize_blocks(
 
 
 @gluon.jit(do_not_specialize=_DO_NOT_SPECIALIZE_QUERY)
-def _query_kernel(
+def sparse_project_query_nvidia_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -361,7 +344,7 @@ def _store_key_centers(
 
 
 @gluon.jit(do_not_specialize=_DO_NOT_SPECIALIZE)
-def _key_kernel(
+def sparse_project_key_nvidia_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -492,7 +475,7 @@ def _key_kernel(
 
 
 @gluon.jit(do_not_specialize=_DO_NOT_SPECIALIZE)
-def _value_kernel(
+def sparse_project_value_nvidia_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -582,372 +565,8 @@ def _value_kernel(
     )
 
 
-def default_execution_plan(
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    *,
-    operation: ProjectionOperation,
-    head_dim: int,
-    rotary_dim: int = 0,
-    target: AcceleratorTarget | None = None,
-) -> NvidiaExecutionPlan:
-    """Resolve operand metadata, accepting an explicit target for offline tuning."""
-    return gluon_host.resolve_execution_plan(
-        policy.select_execution_plan,
-        input_qdata,
-        weight_qdata,
-        operation=operation,
-        head_dim=head_dim,
-        rotary_dim=rotary_dim,
-        target=target,
-    )
-
-
-def _project_query_gluon(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    norm_epsilon: float,
-    softmax_scale: float,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None,
-    *,
-    chunk_start: int,
-    chunk_rows: int,
-    out: QueryOutput,
-    bias: torch.Tensor | None = None,
-    execution_plan: NvidiaExecutionPlan,
-) -> None:
-    """Fill Q32 INT8 queries, scales, and Q64 summaries for a supported query window."""
-    query, query_scale, query_summary = out
-    batch, heads, storage_sequence_length, _head_dim = query.shape
-    if batch == 0:
-        return
-    mask_block_lengths = block_lengths is not None
-
-    with device_context(input_qdata.device):
-        input_operand, weight_operand = gluon_host.resolve_operands(
-            input_qdata, weight_qdata, execution_plan.kernel
-        )
-
-        def launch(row_blocks: int, row_block_offset: int, *, mask_rows: bool) -> None:
-            _query_kernel[(heads, row_blocks, batch)](
-                input_operand,
-                input_scale,
-                weight_operand,
-                weight_scale,
-                bias,
-                norm_weight,
-                cos,
-                sin,
-                query,
-                query_scale,
-                query_summary,
-                block_lengths if mask_block_lengths else query_scale,
-                input_qdata.shape[1],
-                row_block_offset,
-                chunk_start,
-                chunk_start + chunk_rows,
-                storage_sequence_length // TILE_ROWS,
-                input_features=input_qdata.shape[2],
-                heads=heads,
-                rotary_dim=cos.shape[1],
-                norm_epsilon=norm_epsilon,
-                softmax_scale=softmax_scale,
-                mean_pool_summary=routing_mode == _MEAN_ROUTING,
-                mask_block_lengths=mask_block_lengths,
-                mask_rows=mask_rows,
-                num_warps=execution_plan.num_warps,
-            )
-
-        gluon_host.launch_row_blocks(chunk_rows, launch, mask_full_tiles=mask_block_lengths)
-
-
-def _project_key_gluon(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    norm_epsilon: float,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None,
-    *,
-    out: KeyOutput,
-    bias: torch.Tensor | None = None,
-    execution_plan: NvidiaExecutionPlan,
-    start_row_block: int = 0,
-    num_row_blocks: int | None = None,
-) -> None:
-    """Fill K64-centered INT8 keys, scales, centers, and routing summaries."""
-    key, key_scale, key_center, key_center_scale, key_summary, key_aux = out
-    batch, heads, storage_sequence_length, _head_dim = key.shape
-    sequence_length = input_qdata.shape[1]
-    if batch == 0:
-        return
-    mask_block_lengths = block_lengths is not None
-
-    with device_context(input_qdata.device):
-        input_operand, weight_operand = gluon_host.resolve_operands(
-            input_qdata, weight_qdata, execution_plan.kernel
-        )
-
-        def launch(row_blocks: int, row_block_offset: int, *, mask_rows: bool) -> None:
-            _key_kernel[(heads, row_blocks, batch)](
-                input_operand,
-                input_scale,
-                weight_operand,
-                weight_scale,
-                bias,
-                norm_weight,
-                cos,
-                sin,
-                key,
-                key_scale,
-                key_center,
-                key_center_scale,
-                key_summary,
-                key_aux,
-                block_lengths if mask_block_lengths else key_scale,
-                sequence_length,
-                row_block_offset,
-                storage_sequence_length // TILE_ROWS,
-                input_features=input_qdata.shape[2],
-                heads=heads,
-                rotary_dim=cos.shape[1],
-                norm_epsilon=norm_epsilon,
-                mean_pool_summary=routing_mode == _MEAN_ROUTING,
-                mask_block_lengths=mask_block_lengths,
-                mask_rows=mask_rows,
-                num_warps=execution_plan.num_warps,
-            )
-
-        gluon_host.launch_row_blocks(
-            sequence_length,
-            launch,
-            mask_full_tiles=mask_block_lengths,
-            start_row_block=start_row_block,
-            num_row_blocks=num_row_blocks,
-        )
-
-
-def _project_value_gluon(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    block_lengths: torch.Tensor | None,
-    *,
-    value_format: ValueFormat,
-    out: ValueOutput,
-    bias: torch.Tensor | None = None,
-    execution_plan: NvidiaExecutionPlan,
-    start_row_block: int = 0,
-    num_row_blocks: int | None = None,
-) -> None:
-    """Fill K64 tile-centered INT8 values, multipliers, and BF16 per-tile means."""
-    if value_format is not ValueFormat.TRANSPOSED:
-        raise ValueError("NVIDIA Gluon V projection requires transposed storage")
-    value, value_scale_multiplier, value_mean = out
-    batch, heads, _head_dim, storage_sequence_length = value.shape
-    if batch == 0:
-        return
-    mask_block_lengths = block_lengths is not None
-
-    with device_context(input_qdata.device):
-        input_operand, weight_operand = gluon_host.resolve_operands(
-            input_qdata, weight_qdata, execution_plan.kernel
-        )
-
-        def launch(row_blocks: int, row_block_offset: int, *, mask_rows: bool) -> None:
-            _value_kernel[(heads, row_blocks, batch)](
-                input_operand,
-                input_scale,
-                weight_operand,
-                weight_scale,
-                bias,
-                value,
-                value_scale_multiplier,
-                value_mean,
-                block_lengths if mask_block_lengths else value_scale_multiplier,
-                input_qdata.shape[1],
-                row_block_offset,
-                storage_sequence_length // TILE_ROWS,
-                input_features=input_qdata.shape[2],
-                heads=heads,
-                mask_block_lengths=mask_block_lengths,
-                mask_rows=mask_rows,
-                num_warps=execution_plan.num_warps,
-            )
-
-        gluon_host.launch_row_blocks(
-            input_qdata.shape[1],
-            launch,
-            mask_full_tiles=mask_block_lengths,
-            start_row_block=start_row_block,
-            num_row_blocks=num_row_blocks,
-        )
-
-
-def project_query(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    norm_epsilon: float,
-    softmax_scale: float,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None,
-    *,
-    chunk_start: int,
-    chunk_rows: int,
-    out: QueryOutput,
-    bias: torch.Tensor | None = None,
-    execution_plan: NvidiaExecutionPlan | None = None,
-) -> None:
-    """Project a query window, with the Gluon kernel when it covers the operands."""
-    plan = gluon_host.resolve_execution_plan(
-        policy.select_execution_plan,
-        input_qdata,
-        weight_qdata,
-        operation="query",
-        head_dim=out[0].shape[3],
-        rotary_dim=cos.shape[1],
-        execution_plan=execution_plan,
-    )
-    launch = _project_query_gluon if plan.uses_gluon else projection.project_query
-    launch(
-        input_qdata,
-        input_scale,
-        weight_qdata,
-        weight_scale,
-        norm_weight,
-        cos,
-        sin,
-        norm_epsilon,
-        softmax_scale,
-        routing_mode,
-        block_lengths,
-        chunk_start=chunk_start,
-        chunk_rows=chunk_rows,
-        out=out,
-        bias=bias,
-        execution_plan=plan,
-    )
-
-
-def partial_row_block_size(
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    *,
-    operation: Literal["key", "value"],
-    head_dim: int,
-    rotary_dim: int = 0,
-    value_format: ValueFormat = ValueFormat.TRANSPOSED,
-) -> int:
-    """Return NVIDIA's row block height for partial K/V launches."""
-    del value_format
-    return default_execution_plan(
-        input_qdata,
-        weight_qdata,
-        operation=operation,
-        head_dim=head_dim,
-        rotary_dim=rotary_dim,
-    ).block_m
-
-
-def project_key(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    norm_epsilon: float,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None,
-    *,
-    out: KeyOutput,
-    bias: torch.Tensor | None = None,
-    execution_plan: NvidiaExecutionPlan | None = None,
-    start_row_block: int = 0,
-    num_row_blocks: int | None = None,
-) -> None:
-    """Project keys, with the Gluon kernel when it covers the operands."""
-    plan = gluon_host.resolve_execution_plan(
-        policy.select_execution_plan,
-        input_qdata,
-        weight_qdata,
-        operation="key",
-        head_dim=out[0].shape[3],
-        rotary_dim=cos.shape[1],
-        execution_plan=execution_plan,
-    )
-    launch = _project_key_gluon if plan.uses_gluon else projection.project_key
-    launch(
-        input_qdata,
-        input_scale,
-        weight_qdata,
-        weight_scale,
-        norm_weight,
-        cos,
-        sin,
-        norm_epsilon,
-        routing_mode,
-        block_lengths,
-        out=out,
-        bias=bias,
-        execution_plan=plan,
-        start_row_block=start_row_block,
-        num_row_blocks=num_row_blocks,
-    )
-
-
-def project_value(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    block_lengths: torch.Tensor | None,
-    *,
-    value_format: ValueFormat,
-    out: ValueOutput,
-    bias: torch.Tensor | None = None,
-    execution_plan: NvidiaExecutionPlan | None = None,
-    start_row_block: int = 0,
-    num_row_blocks: int | None = None,
-) -> None:
-    """Project values, with the Gluon kernel when it covers the operands."""
-    plan = gluon_host.resolve_execution_plan(
-        policy.select_execution_plan,
-        input_qdata,
-        weight_qdata,
-        operation="value",
-        head_dim=out[2].shape[-1],
-        execution_plan=execution_plan,
-    )
-    use_gluon = plan.uses_gluon and value_format is ValueFormat.TRANSPOSED
-    launch = _project_value_gluon if use_gluon else projection.project_value
-    launch(
-        input_qdata,
-        input_scale,
-        weight_qdata,
-        weight_scale,
-        block_lengths,
-        value_format=value_format,
-        out=out,
-        bias=bias,
-        execution_plan=plan,
-        start_row_block=start_row_block,
-        num_row_blocks=num_row_blocks,
-    )
+__all__ = [
+    "sparse_project_key_nvidia_kernel",
+    "sparse_project_query_nvidia_kernel",
+    "sparse_project_value_nvidia_kernel",
+]

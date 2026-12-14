@@ -216,7 +216,7 @@ def _unsupported_reason(case: PipelineCase, device: torch.device) -> str | None:
         return "sparse pipeline requires 1 through 65536 complete K64 prefix blocks"
     from piper_kernels.attention._projected.convrot.int8_piper import dispatch as dense_backend
     from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
-        _backend as sparse_backend,
+        dispatch as sparse_backend,
     )
     from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 

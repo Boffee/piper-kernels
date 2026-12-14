@@ -49,7 +49,7 @@ def test_sparse_piper_stage_selection_coverage_and_describe() -> None:
         "sparse_piper.attention",
     ]
 
-    cov = [row for row in engine.stage_coverage_summary() if "_sparse_piper/" in row[0]]
+    cov = [row for row in engine.stage_coverage_summary() if "/_sparse_piper/" in row[0]]
     assert cov == [
         ("attention/_sparse_piper/_amd", "minmax_score", "writable"),
         ("attention/_sparse_piper/_amd", "attention", "writable"),

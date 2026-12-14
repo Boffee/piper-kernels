@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from piper_kernels.attention._kernels.sparse_piper.layout import padded_sequence_length
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import key as key_fusion
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as key_fusion
 
 from ._helpers import projection_available
 from ._reference import (
@@ -148,7 +148,7 @@ def test_fused_key_projection_matches_the_tile_centered_contract(
         actual_center_scale,
         actual_max,
         actual_min,
-    ) = key_fusion._project_key_op(
+    ) = key_fusion.project_key_op(
         *operands.as_tuple()[:4],
         operands.norm_weight if affine else None,
         *operands.as_tuple()[5:],
@@ -200,7 +200,7 @@ def test_mean_pool_key_projection_emits_exact_valid_prefix_means(
     operands = _random_operands(sequence_length=sequence_length)
 
     actual_key, actual_scale, actual_center, actual_center_scale, actual_mean, actual_aux = (
-        key_fusion._project_key_op(
+        key_fusion.project_key_op(
             *operands.as_tuple(),
             1e-5,
             _MEAN_ROUTING,
@@ -231,7 +231,7 @@ def test_fused_key_projection_supports_k64_tail_batches_and_odd_heads() -> None:
         heads=3,
     )
 
-    key, key_scale, key_center, key_center_scale, key_max, key_min = key_fusion._project_key_op(
+    key, key_scale, key_center, key_center_scale, key_max, key_min = key_fusion.project_key_op(
         *operands.as_tuple(),
         1e-5,
         _MINMAX_ROUTING,
@@ -262,12 +262,12 @@ def test_fused_key_projection_ignores_internal_padding(
     corrupted_scale[:, ~valid_rows] = 100
     arguments = (*operands.as_tuple()[2:], 1e-5, routing_mode, block_lengths)
 
-    expected = key_fusion._project_key_op(
+    expected = key_fusion.project_key_op(
         operands.input_qdata,
         operands.input_scale,
         *arguments,
     )
-    actual = key_fusion._project_key_op(
+    actual = key_fusion.project_key_op(
         corrupted_qdata,
         corrupted_scale,
         *arguments,
@@ -295,7 +295,7 @@ def test_constant_transformed_keys_are_centered_to_fp32_roundoff(routing_mode, s
     operands.input_scale[:, 1:] = operands.input_scale[:, :1].clone()
     operands.cos.fill_(1)
     operands.sin.zero_()
-    key, scale, _center, _center_scale, summary, _ = key_fusion._project_key_op(
+    key, scale, _center, _center_scale, summary, _ = key_fusion.project_key_op(
         *operands.as_tuple(), 1e-5, routing_mode
     )
     # Reconstructing the tile center across Hadamard stages can leave FP32 roundoff.
@@ -320,7 +320,7 @@ def test_sparse_keys_are_token_shard_invariant_and_cuda_graph_compatible(head_di
     )
     bias = torch.randn(3 * head_dim, device="cuda")
     arguments = operands.as_tuple()
-    sparse = key_fusion._project_key_op(
+    sparse = key_fusion.project_key_op(
         *arguments, 1e-5, _MINMAX_ROUTING, bias=bias, head_dim=head_dim
     )
     # Leading K64-aligned token shards must produce identical outputs without global reductions.
@@ -334,7 +334,7 @@ def test_sparse_keys_are_token_shard_invariant_and_cuda_graph_compatible(head_di
         operands.cos[:prefix_rows].contiguous(),
         operands.sin[:prefix_rows].contiguous(),
     )
-    sharded = key_fusion._project_key_op(
+    sharded = key_fusion.project_key_op(
         *prefix_operands, 1e-5, _MINMAX_ROUTING, bias=bias, head_dim=head_dim
     )
     prefix_tiles = prefix_rows // 64
@@ -345,7 +345,7 @@ def test_sparse_keys_are_token_shard_invariant_and_cuda_graph_compatible(head_di
     graph = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):
-        replayed = key_fusion._project_key_op(
+        replayed = key_fusion.project_key_op(
             *arguments, 1e-5, _MINMAX_ROUTING, bias=bias, head_dim=head_dim
         )
     graph.replay()
@@ -360,7 +360,7 @@ def test_key_projection_custom_op_passes_opcheck(with_bias: bool) -> None:
     operands = _random_operands()
     bias = torch.randn(256, device="cuda") if with_bias else None
     result = torch.library.opcheck(
-        key_fusion._project_key_op,
+        key_fusion.project_key_op,
         (*operands.as_tuple(), 1e-5, _MINMAX_ROUTING),
         kwargs={"bias": bias},
     )
@@ -368,7 +368,7 @@ def test_key_projection_custom_op_passes_opcheck(with_bias: bool) -> None:
     assert set(result.values()) == {"SUCCESS"}
 
     mean_result = torch.library.opcheck(
-        key_fusion._project_key_op,
+        key_fusion.project_key_op,
         (*operands.as_tuple(), 1e-5, _MEAN_ROUTING),
         kwargs={"bias": bias},
     )
@@ -381,7 +381,7 @@ def test_key_projection_runs_under_fullgraph_compile() -> None:
     operands = _random_operands()
 
     def prepare(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return key_fusion._project_key_op(*args, 1e-5, _MINMAX_ROUTING)
+        return key_fusion.project_key_op(*args, 1e-5, _MINMAX_ROUTING)
 
     expected = prepare(*operands.as_tuple())
     compiled = torch.compile(prepare, backend="eager", fullgraph=True)
@@ -391,7 +391,7 @@ def test_key_projection_runs_under_fullgraph_compile() -> None:
 
 
 def test_key_projection_fake_kernels_propagate_shapes() -> None:
-    key, key_scale, key_center, key_center_scale, key_max, key_min = key_fusion._project_key_op(
+    key, key_scale, key_center, key_center_scale, key_max, key_min = key_fusion.project_key_op(
         torch.empty((2, 128, 272), device="meta", dtype=torch.int8),
         torch.empty((2, 128), device="meta", dtype=torch.float32),
         torch.empty((3 * 128, 272), device="meta", dtype=torch.int8),

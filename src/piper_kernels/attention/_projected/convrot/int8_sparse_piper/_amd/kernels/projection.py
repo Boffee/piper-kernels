@@ -1,34 +1,22 @@
-"""RDNA4 Gluon kernels and AMD dispatch for sparse-Piper Q/K/V projections.
+"""Pure RDNA4 Gluon GPU kernels for sparse-Piper Q/K/V projections.
 
 Uses the shared 4x2 wave32 (128x128x64, 16 KB LDS) projection fragments and adds
 sparse-only K64 routing summaries, two-term K64 centers, and optional ``block_lengths``
-masking. Falls back to shared Triton launchers when shapes or value formats differ.
+masking.
 """
 
 # Gluon exposes low-level signatures and layouts that are not modeled by static type checkers.
-# ruff: noqa: ANN001, ANN202, PLR0913, PLR0915, PLR0917
+# ruff: noqa: PLR0915
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
 # pyright: reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false
 
 from __future__ import annotations
 
-from typing import Literal
-
-import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd import cdna3
 
-from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS, ValueFormat
-from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
-
-from ..._amd import _fragments as fragments
-from ..._amd import _gluon_host as gluon_host
-from ..._launch import ProjectionExecutionPlan
-from .. import triton as projection
-from .._interfaces import KeyOutput, QueryOutput, ValueOutput
-from . import policy
+from ...._amd import _fragments as fragments
 
 # One-barrier cross-M-warp column reduction layouts (distributes 128 columns across warps/lanes).
 _MINMAX_REDUCE_LAYOUT = gl.constexpr(
@@ -49,24 +37,6 @@ _MEAN_REDUCE_LAYOUT = gl.constexpr(
         shape=[4, 128],
     )
 )
-
-_build_kernel_options = gluon_host.build_kernel_options
-operands_aligned = gluon_host.operands_aligned
-
-
-def _build_key_kernel_options(
-    head_dim: int,
-    rotary_dim: int,
-    *,
-    mask_rows: bool,
-    mask_block_lengths: bool,
-    mean_pool_summary: bool,
-) -> dict[str, object]:
-    """Keep 6-8 waves/EU on D64 and D128 R<=96 fast paths; relax ragged minmax tails and R128."""
-    use_occupancy_hint = head_dim == 64 or (
-        rotary_dim < 128 and (not mask_rows or mask_block_lengths or mean_pool_summary)
-    )
-    return _build_kernel_options(waves_per_eu="6,8" if use_occupancy_hint else None)
 
 
 @gluon.jit
@@ -412,7 +382,7 @@ def _store_value_half(
 
 
 @gluon.jit(do_not_specialize=fragments.DO_NOT_SPECIALIZE_QUERY)
-def _query_kernel(
+def sparse_project_query_amd_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -519,7 +489,7 @@ def _query_kernel(
 
 
 @gluon.jit(do_not_specialize=fragments.DO_NOT_SPECIALIZE)
-def _key_kernel(
+def sparse_project_key_amd_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -626,7 +596,7 @@ def _key_kernel(
 
 
 @gluon.jit(do_not_specialize=fragments.DO_NOT_SPECIALIZE)
-def _value_kernel(
+def sparse_project_value_amd_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -708,329 +678,8 @@ def _value_kernel(
         )
 
 
-def default_execution_plan(
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    *,
-    operation: policy.ProjectionOperation,
-    head_dim: int,
-    rotary_dim: int = 0,
-    storage_sequence_length: int | None = None,
-    value_format: ValueFormat = ValueFormat.AMD_WMMA,
-) -> policy.AmdExecutionPlan:
-    """Resolve operand metadata and select RDNA4 Gluon or Triton execution."""
-    return gluon_host.select_execution_plan(
-        policy.select_execution_plan,
-        input_qdata,
-        weight_qdata,
-        operation=operation,
-        head_dim=head_dim,
-        rotary_dim=rotary_dim,
-        storage_sequence_length=storage_sequence_length,
-        value_format=value_format,
-    )
-
-
-def partial_row_block_size(
-    input_qdata: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    *,
-    operation: Literal["key", "value"],
-    head_dim: int,
-    rotary_dim: int = 0,
-    value_format: ValueFormat = ValueFormat.TRANSPOSED,
-) -> int:
-    """Return RDNA4's row block height for partial K/V launches."""
-    return default_execution_plan(
-        input_qdata,
-        weight_qdata,
-        operation=operation,
-        head_dim=head_dim,
-        rotary_dim=rotary_dim,
-        value_format=value_format,
-    ).block_m
-
-
-def project_query(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    norm_epsilon: float,
-    softmax_scale: float,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None,
-    *,
-    chunk_start: int,
-    chunk_rows: int,
-    out: QueryOutput,
-    bias: torch.Tensor | None = None,
-    execution_plan: ProjectionExecutionPlan | None = None,
-) -> None:
-    """Fill Q32 INT8 queries, scales, and Q64 summaries via RDNA4 Gluon or Triton fallback."""
-    query, query_scale, query_summary = out
-    batch, heads, storage_sequence_length, head_dim = query.shape
-    plan, gluon_plan = gluon_host.resolve_execution_plan(
-        policy.select_execution_plan,
-        input_qdata,
-        weight_qdata,
-        operation="query",
-        head_dim=head_dim,
-        rotary_dim=cos.shape[1],
-        storage_sequence_length=storage_sequence_length,
-        execution_plan=execution_plan,
-    )
-    if gluon_plan is None:
-        projection.project_query(
-            input_qdata,
-            input_scale,
-            weight_qdata,
-            weight_scale,
-            norm_weight,
-            cos,
-            sin,
-            norm_epsilon,
-            softmax_scale,
-            routing_mode,
-            block_lengths,
-            execution_plan=plan,
-            chunk_start=chunk_start,
-            chunk_rows=chunk_rows,
-            out=out,
-            bias=bias,
-        )
-        return
-    if batch == 0 or chunk_rows == 0:
-        return
-    mask_block_lengths = block_lengths is not None
-    options = _build_kernel_options()
-
-    with device_context(input_qdata.device):
-        for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
-            chunk_rows, heads, head_dim, mask_full_tiles=mask_block_lengths
-        ):
-            _query_kernel[(grid_x, batch)](
-                input_qdata,
-                input_scale,
-                weight_qdata,
-                weight_scale,
-                bias,
-                norm_weight,
-                cos,
-                sin,
-                query,
-                query_scale,
-                query_summary,
-                block_lengths if mask_block_lengths else query_scale,
-                input_qdata.shape[1],
-                row_block_offset,
-                chunk_start,
-                chunk_start + chunk_rows,
-                storage_sequence_length // TILE_ROWS,
-                row_blocks,
-                input_features=input_qdata.shape[2],
-                heads=heads,
-                head_dim=head_dim,
-                rotary_dim=cos.shape[1],
-                norm_epsilon=norm_epsilon,
-                softmax_scale=softmax_scale,
-                mean_pool_summary=routing_mode == _MEAN_ROUTING,
-                mask_block_lengths=mask_block_lengths,
-                mask_rows=mask_rows,
-                group_m=gluon_plan.group_m,
-                num_warps=gluon_plan.num_warps,
-                **options,
-            )
-
-
-def project_key(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    norm_epsilon: float,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None,
-    *,
-    out: KeyOutput,
-    bias: torch.Tensor | None = None,
-    execution_plan: ProjectionExecutionPlan | None = None,
-    start_row_block: int = 0,
-    num_row_blocks: int | None = None,
-) -> None:
-    """Fill K64-centered INT8 keys, scales, centers, and summaries via RDNA4 Gluon or Triton."""
-    key, key_scale, key_center, key_center_scale, key_summary, key_aux = out
-    batch, heads, storage_sequence_length, head_dim = key.shape
-    plan, gluon_plan = gluon_host.resolve_execution_plan(
-        policy.select_execution_plan,
-        input_qdata,
-        weight_qdata,
-        operation="key",
-        head_dim=head_dim,
-        rotary_dim=cos.shape[1],
-        storage_sequence_length=storage_sequence_length,
-        execution_plan=execution_plan,
-    )
-    if gluon_plan is None:
-        projection.project_key(
-            input_qdata,
-            input_scale,
-            weight_qdata,
-            weight_scale,
-            norm_weight,
-            cos,
-            sin,
-            norm_epsilon,
-            routing_mode,
-            block_lengths,
-            execution_plan=plan,
-            out=out,
-            bias=bias,
-            start_row_block=start_row_block,
-            num_row_blocks=num_row_blocks,
-        )
-        return
-    sequence_length = input_qdata.shape[1]
-    if batch == 0 or sequence_length == 0:
-        return
-    mask_block_lengths = block_lengths is not None
-    rotary_dim = cos.shape[1]
-    mean_pool_summary = routing_mode == _MEAN_ROUTING
-
-    with device_context(input_qdata.device):
-        for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
-            sequence_length,
-            heads,
-            head_dim,
-            mask_full_tiles=mask_block_lengths,
-            start_row_block=start_row_block,
-            num_row_blocks=num_row_blocks,
-        ):
-            options = _build_key_kernel_options(
-                head_dim,
-                rotary_dim,
-                mask_rows=mask_rows,
-                mask_block_lengths=mask_block_lengths,
-                mean_pool_summary=mean_pool_summary,
-            )
-            _key_kernel[(grid_x, batch)](
-                input_qdata,
-                input_scale,
-                weight_qdata,
-                weight_scale,
-                bias,
-                norm_weight,
-                cos,
-                sin,
-                key,
-                key_scale,
-                key_center,
-                key_center_scale,
-                key_summary,
-                key_aux,
-                block_lengths if mask_block_lengths else key_scale,
-                sequence_length,
-                row_block_offset,
-                storage_sequence_length // TILE_ROWS,
-                row_blocks,
-                input_features=input_qdata.shape[2],
-                heads=heads,
-                head_dim=head_dim,
-                rotary_dim=rotary_dim,
-                norm_epsilon=norm_epsilon,
-                mean_pool_summary=mean_pool_summary,
-                mask_block_lengths=mask_block_lengths,
-                mask_rows=mask_rows,
-                group_m=gluon_plan.group_m,
-                num_warps=gluon_plan.num_warps,
-                **options,
-            )
-
-
-def project_value(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    block_lengths: torch.Tensor | None,
-    *,
-    value_format: ValueFormat,
-    out: ValueOutput,
-    bias: torch.Tensor | None = None,
-    execution_plan: ProjectionExecutionPlan | None = None,
-    start_row_block: int = 0,
-    num_row_blocks: int | None = None,
-) -> None:
-    """Fill K64 tile-centered INT8 values, multipliers, and BF16 means via RDNA4 Gluon or Triton."""
-    value, value_scale_multiplier, value_mean = out
-    batch, heads, storage_tiles, head_dim = value_mean.shape
-    plan, gluon_plan = gluon_host.resolve_execution_plan(
-        policy.select_execution_plan,
-        input_qdata,
-        weight_qdata,
-        operation="value",
-        head_dim=head_dim,
-        storage_sequence_length=storage_tiles * TILE_ROWS,
-        execution_plan=execution_plan,
-        allow_gluon=value_format is ValueFormat.AMD_WMMA,
-        value_format=value_format,
-    )
-    if gluon_plan is None:
-        projection.project_value(
-            input_qdata,
-            input_scale,
-            weight_qdata,
-            weight_scale,
-            block_lengths,
-            execution_plan=plan,
-            value_format=value_format,
-            out=out,
-            bias=bias,
-            start_row_block=start_row_block,
-            num_row_blocks=num_row_blocks,
-        )
-        return
-    sequence_length = input_qdata.shape[1]
-    if batch == 0 or sequence_length == 0:
-        return
-    mask_block_lengths = block_lengths is not None
-    options = _build_kernel_options()
-
-    with device_context(input_qdata.device):
-        for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
-            sequence_length,
-            heads,
-            head_dim,
-            mask_full_tiles=mask_block_lengths,
-            start_row_block=start_row_block,
-            num_row_blocks=num_row_blocks,
-        ):
-            _value_kernel[(grid_x, batch)](
-                input_qdata,
-                input_scale,
-                weight_qdata,
-                weight_scale,
-                bias,
-                value,
-                value_scale_multiplier,
-                value_mean,
-                block_lengths if mask_block_lengths else value_scale_multiplier,
-                sequence_length,
-                row_block_offset,
-                storage_tiles,
-                row_blocks,
-                input_features=input_qdata.shape[2],
-                heads=heads,
-                head_dim=head_dim,
-                mask_block_lengths=mask_block_lengths,
-                mask_rows=mask_rows,
-                group_m=gluon_plan.group_m,
-                num_warps=gluon_plan.num_warps,
-                **options,
-            )
+__all__ = [
+    "sparse_project_key_amd_kernel",
+    "sparse_project_query_amd_kernel",
+    "sparse_project_value_amd_kernel",
+]

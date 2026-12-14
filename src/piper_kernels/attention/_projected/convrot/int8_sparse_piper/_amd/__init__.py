@@ -1,1 +1,1 @@
-"""AMD fused ConvRot INT8 sparse projection execution."""
+"""AMD RDNA4 sparse Piper ConvRot INT8 projection backend."""

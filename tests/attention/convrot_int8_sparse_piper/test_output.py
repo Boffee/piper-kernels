@@ -8,7 +8,7 @@ from _accelerators import ensure_convrot_int8_linear_ops
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels.attention import SparsePiperAttention
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import output as output_fusion
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import ops as output_fusion
 
 from ._accuracy import assert_fusion_output_close
 from ._helpers import output_available
@@ -195,7 +195,7 @@ def test_projected_query_attention_output_matches_materialized_boundary(
     )
 
     with torch.no_grad():
-        actual = output_fusion._projected_query_attention_output_op(
+        actual = output_fusion.projected_query_attention_output_op(
             *arguments, query_chunk_rows, output_input_scale=input_scale
         )
 
@@ -218,7 +218,7 @@ def test_projected_query_attention_output_supports_mixed_precision_bias(
     )
 
     with torch.no_grad():
-        actual = output_fusion._projected_query_attention_output_op(*arguments, 64)
+        actual = output_fusion.projected_query_attention_output_op(*arguments, 64)
 
     assert actual.dtype is torch.bfloat16
     assert_fusion_output_close(actual, expected)
@@ -278,7 +278,7 @@ def test_projected_query_attention_output_matches_multiple_materialized_q_window
             bias,
             _HEADS * _HEAD_DIM,
         )
-        actual = output_fusion._projected_query_attention_output_op(
+        actual = output_fusion.projected_query_attention_output_op(
             operands.input_qdata,
             operands.input_scale,
             operands.query_weight,
@@ -302,12 +302,12 @@ def test_projected_query_attention_output_obeys_a_nondefault_current_stream() ->
         batch=1, sequence_length=193, bias=False
     )
     with torch.no_grad():
-        expected = output_fusion._projected_query_attention_output_op(*arguments, 128)
+        expected = output_fusion.projected_query_attention_output_op(*arguments, 128)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
 
     with torch.no_grad(), torch.cuda.stream(stream):
-        actual = output_fusion._projected_query_attention_output_op(*arguments, 128)
+        actual = output_fusion.projected_query_attention_output_op(*arguments, 128)
     stream.synchronize()
 
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
@@ -327,7 +327,7 @@ def test_projected_query_attention_output_supports_bounded_attention_features(
     )
 
     with torch.no_grad():
-        actual = output_fusion._projected_query_attention_output_op(*arguments)
+        actual = output_fusion.projected_query_attention_output_op(*arguments)
 
     assert actual.shape == expected.shape == (1, 192, _OUTPUT_FEATURES)
     assert_fusion_output_close(actual, expected)
@@ -402,7 +402,7 @@ def test_projected_query_attention_output_projects_a_bounded_coarse_gate(
     stream = torch.cuda.Stream() if nondefault_stream else torch.cuda.current_stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        actual = output_fusion._projected_query_attention_output_op(
+        actual = output_fusion.projected_query_attention_output_op(
             *op_arguments,
             64,
             None,
@@ -429,7 +429,7 @@ def test_projected_query_attention_output_custom_op_passes_opcheck(static: bool)
 
     with torch.no_grad():
         result = torch.library.opcheck(
-            output_fusion._projected_query_attention_output_op,
+            output_fusion.projected_query_attention_output_op,
             (*arguments, 64),
             {"output_input_scale": torch.tensor(0.04, device="cuda") if static else None},
         )
@@ -447,7 +447,7 @@ def test_sparse_output_custom_ops_pass_opcheck_with_attn_gate(gate_last_dim: int
 
     with torch.no_grad():
         out_res = torch.library.opcheck(
-            output_fusion._projected_query_attention_output_op,
+            output_fusion.projected_query_attention_output_op,
             (*arguments, 64),
             {"attn_gate": attn_gate},
         )
@@ -457,7 +457,7 @@ def test_sparse_output_custom_ops_pass_opcheck_with_attn_gate(gate_last_dim: int
         gate = torch.full((2, _OUTPUT_FEATURES), 0.5, device="cuda", dtype=torch.bfloat16)
         gate_indices = torch.zeros(128, device="cuda", dtype=torch.int64)
         res_res = torch.library.opcheck(
-            output_fusion._projected_query_attention_residual_add_op,
+            output_fusion.projected_query_attention_residual_add_op,
             (base, gate, gate_indices, False, *arguments, 64),
             {"attn_gate": attn_gate},
         )
@@ -510,7 +510,7 @@ def _meta_projected_query_arguments(
 def test_projected_query_attention_output_fake_kernel_propagates_shape(
     dtype: torch.dtype,
 ) -> None:
-    output = output_fusion._projected_query_attention_output_op(
+    output = output_fusion.projected_query_attention_output_op(
         *_meta_projected_query_arguments(),
         output_dtype=dtype,
         force_block_indices=torch.empty((3, 1), device="meta", dtype=torch.int32),
@@ -522,7 +522,7 @@ def test_projected_query_attention_output_fake_kernel_propagates_shape(
 
 
 def test_projected_query_attention_output_fake_kernel_uses_padded_storage_length() -> None:
-    output = output_fusion._projected_query_attention_output_op(
+    output = output_fusion.projected_query_attention_output_op(
         *_meta_projected_query_arguments(
             logical_sequence_length=132,
             block_lengths=torch.empty(3, device="meta", dtype=torch.int32),
@@ -576,7 +576,7 @@ def test_projected_query_attention_output_rejects_invalid_query_chunk_rows(
     )
 
     with pytest.raises(ValueError, match="positive multiple of 64"):
-        output_fusion._projected_query_attention_output_op(*arguments, query_chunk_rows)
+        output_fusion.projected_query_attention_output_op(*arguments, query_chunk_rows)
 
 
 @pytest.mark.gpu
@@ -680,12 +680,12 @@ def test_projected_query_attention_output_gqa_parity_and_opcheck(
     )
 
     with torch.no_grad():
-        actual = output_fusion._projected_query_attention_output_op(
+        actual = output_fusion.projected_query_attention_output_op(
             *op_args, sinks=sinks, attn_gate=attn_gate
         )
         # Reference: materialize quantized attention with coarse residual (no sinks on helper),
         # so verify exact parity without sinks first, plus opcheck with sinks + attn_gate.
-        actual_no_sinks = output_fusion._projected_query_attention_output_op(*op_args)
+        actual_no_sinks = output_fusion.projected_query_attention_output_op(*op_args)
         materialized = _run_sparse_piper_attention_from_quantized(
             prepared_query,
             prepared_key,
@@ -705,7 +705,7 @@ def test_projected_query_attention_output_gqa_parity_and_opcheck(
         assert torch.isfinite(actual).all()
 
         out_check = torch.library.opcheck(
-            output_fusion._projected_query_attention_output_op,
+            output_fusion.projected_query_attention_output_op,
             op_args,
             {"sinks": sinks, "attn_gate": attn_gate},
         )
@@ -717,7 +717,7 @@ def test_projected_query_attention_output_gqa_parity_and_opcheck(
         res_gate = torch.full((2, _OUTPUT_FEATURES), 0.5, device="cuda", dtype=torch.bfloat16)
         res_gate_indices = torch.zeros(sequence_length, device="cuda", dtype=torch.int64)
         res_check = torch.library.opcheck(
-            output_fusion._projected_query_attention_residual_add_op,
+            output_fusion.projected_query_attention_residual_add_op,
             (base, res_gate, res_gate_indices, False, *op_args),
             {"sinks": sinks, "attn_gate": attn_gate},
         )
@@ -754,7 +754,7 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
     # 1) Non-divisible Q heads (3) vs KV heads (2)
     bad_q_rows = 3 * _HEAD_DIM
     with pytest.raises(ValueError, match="divisible by sparse attention key heads"):
-        output_fusion._projected_query_attention_output_op(
+        output_fusion.projected_query_attention_output_op(
             gqa_ops.input_qdata,
             gqa_ops.input_scale,
             gqa_ops.query_weight[:bad_q_rows].contiguous(),
@@ -779,7 +779,7 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
 
     # 2) Mismatched ratio profile head count (2 vs Q=4) fails before mutating base
     with pytest.raises(ValueError, match="ratio profile must cover"):
-        output_fusion._projected_query_attention_output_op(
+        output_fusion.projected_query_attention_output_op(
             gqa_ops.input_qdata,
             gqa_ops.input_scale,
             gqa_ops.query_weight,
@@ -808,7 +808,7 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
     res_gate = torch.ones((2, _OUTPUT_FEATURES), device="cuda", dtype=torch.bfloat16)
     res_gate_indices = torch.zeros(sequence_length, device="cuda", dtype=torch.int64)
     with pytest.raises(ValueError, match="ratio profile must cover"):
-        output_fusion._projected_query_attention_residual_add_op(
+        output_fusion.projected_query_attention_residual_add_op(
             base,
             res_gate,
             res_gate_indices,
@@ -842,7 +842,7 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
     )
     bad_gate_s = torch.ones((kv_rows, 1), device="cuda", dtype=torch.float32)
     with pytest.raises(ValueError, match="one D64/D128 vector per head"):
-        output_fusion._projected_query_attention_output_op(
+        output_fusion.projected_query_attention_output_op(
             gqa_ops.input_qdata,
             gqa_ops.input_scale,
             gqa_ops.query_weight,

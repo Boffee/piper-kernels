@@ -12,16 +12,12 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
-from piper_kernels.attention._projected.convrot.int8_sparse_piper import (
-    key,
-    query,
-    value,
-)
+from piper_kernels.attention._projected.convrot.int8_sparse_piper import dispatch, ops
 from piper_kernels.attention._sparse_piper import dispatch as sparse_dispatch
 
 from ._helpers import projection_available
 
-_ = (key, query, value)
+_ = ops
 _MINMAX_ROUTING = 0
 
 _BATCH = 1
@@ -124,7 +120,7 @@ def _prepare(
     *,
     block_lengths: torch.Tensor | None = None,
 ) -> tuple[_QuantizedQueryOperands, _QuantizedKeyOperands, _QuantizedValueOperands]:
-    prepared_query = query._launch_query_projection_range(
+    prepared_query = dispatch.launch_query_projection_range(
         operands.input_qdata,
         operands.input_scale,
         operands.query_weight,

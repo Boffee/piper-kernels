@@ -1,23 +1,17 @@
-"""Shared fused Q/K/V Triton kernels and launchers; backends supply compute configurations."""
+"""Pure shared Triton GPU kernels for fused sparse-Piper ConvRot INT8 Q/K/V projections."""
 
-# Triton parameters, launch options, and constexpr args are not ordinary Python parameters.
+# Triton parameters and constexpr args are not ordinary Python parameters.
 # pyright: reportCallIssue=false, reportArgumentType=false, reportGeneralTypeIssues=false
 
-import torch
 import triton
 import triton.language as tl
 
-from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels.sparse_piper import triton as sparse_piper_kernels
 from piper_kernels.attention._kernels.sparse_piper.layout import (
     QUERY_SCALE_ROWS,
     TILE_ROWS,
-    ValueFormat,
 )
-from piper_kernels.attention._sparse_piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
 
-from .._launch import ProjectionExecutionPlan
 from .._tiles import (
     project_rmsnorm_rope_tile,
     project_tile,
@@ -25,7 +19,6 @@ from .._tiles import (
 from .._tiles import (
     projection_tile_ids as _projection_tile_ids,
 )
-from ._interfaces import KeyOutput, QueryOutput, ValueOutput
 
 _JIT_QUERY_SCALE_ROWS = tl.constexpr(QUERY_SCALE_ROWS)
 _JIT_VALUE_TILE_ROWS = tl.constexpr(TILE_ROWS)
@@ -48,7 +41,7 @@ def _assert_sparse_tile_contract(
 
 
 @triton.jit
-def _convrot_project_rmsnorm_rope_quantize_query_kernel(
+def sparse_project_query_triton_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -154,7 +147,7 @@ def _convrot_project_rmsnorm_rope_quantize_query_kernel(
 
 
 @triton.jit
-def _convrot_project_rmsnorm_rope_quantize_sparse_key_kernel(
+def sparse_project_key_triton_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -255,7 +248,7 @@ def _convrot_project_rmsnorm_rope_quantize_sparse_key_kernel(
 
 
 @triton.jit
-def _convrot_project_quantize_sparse_value_kernel(
+def sparse_project_value_triton_kernel(
     input_ptr,
     input_scale_ptr,
     weight_ptr,
@@ -332,225 +325,8 @@ def _convrot_project_quantize_sparse_value_kernel(
     )
 
 
-def project_query(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    norm_epsilon: float,
-    softmax_scale: float,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None,
-    *,
-    execution_plan: ProjectionExecutionPlan,
-    chunk_start: int,
-    chunk_rows: int,
-    out: QueryOutput,
-    bias: torch.Tensor | None = None,
-) -> None:
-    """Launch Q32 quantization and Q64 summaries for a validated query window."""
-    query, query_scale, query_summary = out
-    batch, heads, storage_sequence_length, head_dim = query.shape
-    sequence_length = input_qdata.shape[1]
-    rotary_dim = cos.shape[1]
-    has_block_lengths = block_lengths is not None
-    block_lengths_ptr = block_lengths if has_block_lengths else query_scale
-    with device_context(input_qdata.device):
-        for (
-            grid,
-            _row_block_offset,
-            aligned_rows,
-            aligned_projection,
-        ) in execution_plan.iter_row_block_launches(batch, chunk_rows, input_qdata.shape[2], heads):
-            _convrot_project_rmsnorm_rope_quantize_query_kernel[grid](
-                input_qdata,
-                input_scale,
-                weight_qdata,
-                weight_scale,
-                norm_weight,
-                cos,
-                sin,
-                query,
-                query_scale,
-                query_summary,
-                block_lengths_ptr,
-                batch * sequence_length,
-                chunk_start,
-                chunk_rows,
-                sequence_length,
-                chunk_start + chunk_rows,
-                storage_sequence_length,
-                input_features=input_qdata.shape[2],
-                bias_ptr=bias,
-                heads=heads,
-                heads_per_program=execution_plan.heads_per_program,
-                head_dim=head_dim,
-                rotary_dim=rotary_dim,
-                round_rsqrt_to_nearest=execution_plan.round_rsqrt_to_nearest,
-                norm_epsilon=norm_epsilon,
-                softmax_scale=softmax_scale,
-                mean_pool_summary=routing_mode == _MEAN_ROUTING,
-                mask_block_lengths=has_block_lengths,
-                mask_ragged_tail=not aligned_rows,
-                aligned_projection=aligned_projection,
-                block_m=execution_plan.block_m,
-                block_n=head_dim * execution_plan.heads_per_program,
-                block_k=execution_plan.block_k,
-                group_m=execution_plan.group_m,
-                num_warps=execution_plan.num_warps,
-                num_stages=execution_plan.num_stages,
-                **lds_only_fence_options(execution_plan.lds_only_fences),
-            )
-
-
-def project_key(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    norm_epsilon: float,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None,
-    *,
-    execution_plan: ProjectionExecutionPlan,
-    out: KeyOutput,
-    bias: torch.Tensor | None = None,
-    start_row_block: int = 0,
-    num_row_blocks: int | None = None,
-) -> None:
-    """Prepare K64-centered INT8 keys, scales, centers, and FP32 routing summaries."""
-    key, key_scale, key_center, key_center_scale, key_summary, key_aux = out
-    batch, heads, storage_sequence_length, head_dim = key.shape
-    sequence_length = input_qdata.shape[1]
-    rotary_dim = cos.shape[1]
-    has_block_lengths = block_lengths is not None
-    block_lengths_ptr = block_lengths if has_block_lengths else key_scale
-    block_n = head_dim * execution_plan.heads_per_program
-
-    with device_context(input_qdata.device):
-        for (
-            grid,
-            row_block_offset,
-            aligned_rows,
-            aligned_projection,
-        ) in execution_plan.iter_row_block_launches(
-            batch,
-            sequence_length,
-            input_qdata.shape[2],
-            heads,
-            start_row_block=start_row_block,
-            num_row_blocks=num_row_blocks,
-        ):
-            _convrot_project_rmsnorm_rope_quantize_sparse_key_kernel[grid](
-                input_qdata,
-                input_scale,
-                weight_qdata,
-                weight_scale,
-                norm_weight,
-                cos,
-                sin,
-                key,
-                key_scale,
-                key_center,
-                key_center_scale,
-                key_summary,
-                key_aux,
-                block_lengths_ptr,
-                batch * sequence_length,
-                sequence_length,
-                storage_sequence_length,
-                row_block_offset,
-                input_features=input_qdata.shape[2],
-                heads=heads,
-                heads_per_program=execution_plan.heads_per_program,
-                head_dim=head_dim,
-                rotary_dim=rotary_dim,
-                norm_epsilon=norm_epsilon,
-                mean_pool_summary=routing_mode == _MEAN_ROUTING,
-                mask_block_lengths=has_block_lengths,
-                mask_ragged_tail=not aligned_rows,
-                aligned_projection=aligned_projection,
-                block_m=execution_plan.block_m,
-                block_n=block_n,
-                block_k=execution_plan.block_k,
-                round_rsqrt_to_nearest=execution_plan.round_rsqrt_to_nearest,
-                group_m=execution_plan.group_m,
-                bias_ptr=bias,
-                num_warps=execution_plan.num_warps,
-                num_stages=execution_plan.num_stages,
-                **lds_only_fence_options(execution_plan.lds_only_fences),
-            )
-
-
-def project_value(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    block_lengths: torch.Tensor | None,
-    *,
-    execution_plan: ProjectionExecutionPlan,
-    value_format: ValueFormat,
-    out: ValueOutput,
-    bias: torch.Tensor | None = None,
-    start_row_block: int = 0,
-    num_row_blocks: int | None = None,
-) -> None:
-    """Launch K64 tile-centered INT8 values, multipliers, and BF16 per-tile means."""
-    value, value_scale_multiplier, value_mean = out
-    batch, heads, storage_tiles, head_dim = value_mean.shape
-    storage_sequence_length = storage_tiles * TILE_ROWS
-    block_n = head_dim * execution_plan.heads_per_program
-    sequence_length = input_qdata.shape[1]
-    has_block_lengths = block_lengths is not None
-    block_lengths_ptr = block_lengths if has_block_lengths else value_scale_multiplier
-
-    with device_context(input_qdata.device):
-        for (
-            grid,
-            row_block_offset,
-            _aligned_rows,
-            aligned_projection,
-        ) in execution_plan.iter_row_block_launches(
-            batch,
-            sequence_length,
-            input_qdata.shape[2],
-            heads,
-            start_row_block=start_row_block,
-            num_row_blocks=num_row_blocks,
-        ):
-            _convrot_project_quantize_sparse_value_kernel[grid](
-                input_qdata,
-                input_scale,
-                weight_qdata,
-                weight_scale,
-                value,
-                value_scale_multiplier,
-                value_mean,
-                block_lengths_ptr,
-                batch * sequence_length,
-                sequence_length,
-                storage_sequence_length,
-                row_block_offset,
-                input_features=input_qdata.shape[2],
-                bias_ptr=bias,
-                heads=heads,
-                heads_per_program=execution_plan.heads_per_program,
-                head_dim=head_dim,
-                aligned_projection=aligned_projection,
-                mask_block_lengths=has_block_lengths,
-                value_format=int(value_format),
-                block_m=execution_plan.block_m,
-                block_n=block_n,
-                block_k=execution_plan.block_k,
-                group_m=execution_plan.group_m,
-                num_warps=execution_plan.num_warps,
-                num_stages=execution_plan.num_stages,
-                **lds_only_fence_options(execution_plan.lds_only_fences),
-            )
+__all__ = [
+    "sparse_project_key_triton_kernel",
+    "sparse_project_query_triton_kernel",
+    "sparse_project_value_triton_kernel",
+]

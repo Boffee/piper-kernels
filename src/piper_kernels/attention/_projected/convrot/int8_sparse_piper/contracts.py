@@ -1,0 +1,275 @@
+"""Pure-CPU contracts, operand dataclasses, plans, and protocols for sparse ConvRot projections."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, Protocol
+
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.attention._kernels.sparse_piper.layout import ValueFormat
+from piper_kernels.attention._sparse_piper._budget import _SparsePiperRatioProfile
+
+from .._launch import ProjectionExecutionPlan, ProjectionOperation
+
+if TYPE_CHECKING:
+    import torch
+
+SHARED_STAGES: frozenset[str] = frozenset({"query", "key", "value"})
+HEAD_DIM_VALUES: tuple[int, ...] = (64, 128)
+
+type QueryOutput = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+type KeyOutput = tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]
+type ValueOutput = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+@dataclass(frozen=True, slots=True)
+class SparseProjectionInputs:
+    """Pure-CPU shape and alignment inputs for sparse Q/K/V projection planning."""
+
+    operation: ProjectionOperation
+    head_dim: int
+    input_features: int
+    heads: int
+    rotary_dim: int = 0
+    operands_aligned: bool = False
+    value_format: ValueFormat = ValueFormat.TRANSPOSED
+
+
+@dataclass(frozen=True, slots=True)
+class SparseQueryOperands:
+    """Validated runtime tensor operands for one sparse query-window projection."""
+
+    input_qdata: torch.Tensor
+    input_scale: torch.Tensor
+    weight_qdata: torch.Tensor
+    weight_scale: torch.Tensor
+    norm_weight: torch.Tensor | None
+    cos: torch.Tensor
+    sin: torch.Tensor
+    norm_epsilon: float
+    softmax_scale: float
+    routing_mode: int
+    block_lengths: torch.Tensor | None
+    chunk_start: int
+    chunk_rows: int
+    out: QueryOutput
+    bias: torch.Tensor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SparseKeyOperands:
+    """Validated runtime tensor operands for one sparse key projection."""
+
+    input_qdata: torch.Tensor
+    input_scale: torch.Tensor
+    weight_qdata: torch.Tensor
+    weight_scale: torch.Tensor
+    norm_weight: torch.Tensor | None
+    cos: torch.Tensor
+    sin: torch.Tensor
+    norm_epsilon: float
+    routing_mode: int
+    block_lengths: torch.Tensor | None
+    out: KeyOutput
+    bias: torch.Tensor | None = None
+    start_row_block: int = 0
+    num_row_blocks: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SparseValueOperands:
+    """Validated runtime tensor operands for one sparse value projection."""
+
+    input_qdata: torch.Tensor
+    input_scale: torch.Tensor
+    weight_qdata: torch.Tensor
+    weight_scale: torch.Tensor
+    block_lengths: torch.Tensor | None
+    value_format: ValueFormat
+    out: ValueOutput
+    bias: torch.Tensor | None = None
+    start_row_block: int = 0
+    num_row_blocks: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SparseGateOperands:
+    """Prepared INT8 ConvRot coarse-gate projection tensors."""
+
+    input_data: torch.Tensor
+    input_scale: torch.Tensor
+    weight_qdata: torch.Tensor
+    weight_scale: torch.Tensor
+    bias: torch.Tensor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SparseOutputOperands:
+    """Shared operands for bounded sparse projected-query attention-output ops."""
+
+    query_input: torch.Tensor
+    query_input_scale: torch.Tensor
+    query_weight_qdata: torch.Tensor
+    query_weight_scale: torch.Tensor
+    query_norm_weight: torch.Tensor | None
+    cos: torch.Tensor
+    sin: torch.Tensor
+    query_norm_epsilon: float
+    softmax_scale: float
+    key: torch.Tensor
+    key_scale: torch.Tensor
+    key_center: torch.Tensor
+    key_center_scale: torch.Tensor
+    key_summary: torch.Tensor
+    key_aux: torch.Tensor
+    value: torch.Tensor
+    value_scale_multiplier: torch.Tensor
+    value_mean: torch.Tensor
+    ratio_profile: _SparsePiperRatioProfile
+    sparse_key_blocks: int
+    logical_sequence_length: int
+    routing_mode: int
+    weight_qdata: torch.Tensor
+    weight_scale: torch.Tensor
+    bias: torch.Tensor | None
+    group_size: int
+    output_dtype: torch.dtype
+    query_chunk_rows: int | None = None
+    block_lengths: torch.Tensor | None = None
+    coarse_gate: torch.Tensor | None = None
+    coarse_scale: float | None = None
+    coarse_key_blocks: int | None = None
+    sparse_query_blocks: int | None = None
+    gate_input: torch.Tensor | None = None
+    gate_input_scale: torch.Tensor | None = None
+    gate_weight_qdata: torch.Tensor | None = None
+    gate_weight_scale: torch.Tensor | None = None
+    gate_bias: torch.Tensor | None = None
+    query_bias: torch.Tensor | None = None
+    output_input_scale: torch.Tensor | None = None
+    force_block_indices: torch.Tensor | None = None
+    force_block_counts: torch.Tensor | None = None
+    sinks: torch.Tensor | None = None
+    attn_gate: torch.Tensor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SparseProjectionPlan:
+    """Resolved vendor kernel choice and launch geometry for one sparse projection."""
+
+    accel_backend: Literal["cuda", "hip"]
+    kernel: str
+    block_m: int
+    block_k: int
+    heads_per_program: int
+    num_warps: int
+    num_stages: int
+    group_m: int = 0
+    round_rsqrt_to_nearest: bool = False
+    lds_only_fences: bool = False
+    waves_per_eu: str | None = None
+
+    @property
+    def uses_gluon(self) -> bool:
+        """Return whether this plan dispatches to a vendor Gluon kernel."""
+        return self.kernel != "triton"
+
+    def to_execution_plan(self) -> ProjectionExecutionPlan:
+        """Convert this plan into shared Triton ``ProjectionExecutionPlan`` geometry."""
+        return ProjectionExecutionPlan(
+            block_m=self.block_m,
+            block_k=self.block_k,
+            heads_per_program=self.heads_per_program,
+            num_warps=self.num_warps,
+            num_stages=self.num_stages,
+            group_m=self.group_m,
+            round_rsqrt_to_nearest=self.round_rsqrt_to_nearest,
+            lds_only_fences=self.lds_only_fences,
+        )
+
+
+class SparseProjectionBackend(Protocol):
+    """Consume validated prepared inputs and fill caller-owned sparse Q/K/V storage.
+
+    INT8 projection accumulates in INT32. Intermediate precision, compute tiles,
+    fusion boundaries, launch counts, and device primitives belong to the
+    implementation, not query-chunk orchestration. They do not change Q32/K64/V64
+    scale groups or 64-row routing summaries.
+    """
+
+    def plan_projection(
+        self,
+        target: AcceleratorTarget,
+        inputs: SparseProjectionInputs,
+    ) -> SparseProjectionPlan:
+        """Resolve ``inputs`` into a complete vendor ``SparseProjectionPlan``."""
+        ...
+
+    def partial_row_block_size(
+        self,
+        input_qdata: torch.Tensor,
+        weight_qdata: torch.Tensor,
+        *,
+        operation: Literal["key", "value"],
+        head_dim: int,
+        rotary_dim: int = 0,
+        value_format: ValueFormat = ValueFormat.TRANSPOSED,
+        target: AcceleratorTarget | None = None,
+    ) -> int | None:
+        """Return the aligned row block height for partial K/V launches, or ``None``."""
+        ...
+
+    def project_query(
+        self,
+        operands: SparseQueryOperands,
+        *,
+        plan: SparseProjectionPlan | None = None,
+        target: AcceleratorTarget | None = None,
+    ) -> None:
+        """Fill ``(Q[B,H,S,D], scales[B,H,S/32], summaries[B,H,S/64,D])``, D=64 or 128."""
+        ...
+
+    def project_key(
+        self,
+        operands: SparseKeyOperands,
+        *,
+        plan: SparseProjectionPlan | None = None,
+        target: AcceleratorTarget | None = None,
+    ) -> None:
+        """Fill ``(K, scales, center, center_scales, summaries, auxiliary)``, D=64 or 128."""
+        ...
+
+    def project_value(
+        self,
+        operands: SparseValueOperands,
+        *,
+        plan: SparseProjectionPlan | None = None,
+        target: AcceleratorTarget | None = None,
+    ) -> None:
+        """Fill ``(V, multipliers[B,H,S/64,1], value_mean[B,H,S/64,D])``, D=64 or 128."""
+        ...
+
+
+__all__ = [
+    "HEAD_DIM_VALUES",
+    "SHARED_STAGES",
+    "KeyOutput",
+    "ProjectionOperation",
+    "QueryOutput",
+    "SparseGateOperands",
+    "SparseKeyOperands",
+    "SparseOutputOperands",
+    "SparseProjectionBackend",
+    "SparseProjectionInputs",
+    "SparseProjectionPlan",
+    "SparseQueryOperands",
+    "SparseValueOperands",
+    "ValueOutput",
+]
