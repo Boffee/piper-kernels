@@ -14,7 +14,7 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels.weights.trellis._triton import trellis_decode_int8_kernel
+from piper_kernels.weights.trellis._decode.kernels import trellis_decode_int8_kernel
 
 
 def _assert_decode_compiles_zero_spills(
@@ -139,14 +139,14 @@ def _gluon_forward() -> ModuleType:
 
 
 def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
-    from piper_kernels.weights.trellis import _encoder  # noqa: PLC0415
+    from piper_kernels.weights.trellis._encoder import kernels  # noqa: PLC0415
 
     viterbi_forward = _gluon_forward()
 
     return [
         (
             ASTSource(
-                _encoder.trellis_encode_estimate_scales_kernel,
+                kernels.trellis_encode_estimate_scales_kernel,
                 {
                     "w_ptr": "*fp32",
                     "out_scale_ptr": "*fp32",
@@ -161,7 +161,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
         ),
         (
             ASTSource(
-                _encoder.trellis_encode_score_multipliers_kernel,
+                kernels.trellis_encode_score_multipliers_kernel,
                 {
                     "w_ptr": "*fp32",
                     "sc_ptr": "*fp32",
@@ -177,7 +177,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
         ),
         (
             ASTSource(
-                _encoder.trellis_encode_refit_scale_kernel,
+                kernels.trellis_encode_refit_scale_kernel,
                 {
                     "w_ptr": "*fp32",
                     "states_ptr": "*i64",
@@ -195,7 +195,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
         ),
         (
             ASTSource(
-                _encoder.trellis_encode_pack_states_kernel,
+                kernels.trellis_encode_pack_states_kernel,
                 {
                     "states_ptr": "*i64",
                     "dst_ptr": "*u8",
@@ -215,7 +215,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
         ),
         (
             ASTSource(
-                _encoder.trellis_encode_pack_states_kernel,
+                kernels.trellis_encode_pack_states_kernel,
                 {
                     "states_ptr": "*i64",
                     "dst_ptr": "*u8",

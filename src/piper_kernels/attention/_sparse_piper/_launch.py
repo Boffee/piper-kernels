@@ -14,7 +14,10 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.attention._kernels._grid import select_block_grid
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
-    triton as qk_quantization,
+    dispatch as qk_quantization,
+)
+from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
+    kernels as qk_quantization_kernels,
 )
 from piper_kernels.attention._kernels.sparse_piper.layout import (
     QUERY_SCALE_ROWS,
@@ -327,7 +330,7 @@ def _launch_triton_fused_qk(
             scale_rows=QUERY_SCALE_ROWS,
             num_warps=_FUSED_QK_WARPS[head_dim],
         )
-        qk_quantization.sage_quantize_key_tile_centered_per_block_kernel[key_grid](
+        qk_quantization_kernels.sage_quantize_key_tile_centered_per_block_kernel[key_grid](
             key,
             operands.key,
             operands.key_scale,

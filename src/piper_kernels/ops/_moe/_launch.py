@@ -21,9 +21,9 @@ from piper_kernels._triton.compiler import (
     TritonCompileFn,
     default_triton_compile,
 )
+from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights._convrot import triton as convrot_backend
 
 from .contracts import (
     ACTIVATE_BLOCK_SIZE,
@@ -200,9 +200,7 @@ def resolve_int8_activate_plan(
     )
     split_i = use_int8_activate_split(num_pairs, intermediate_size)
     use_warp32, num_warps, grid_x, warp32_opts = (
-        convrot_backend.warp32_launch_config(
-            target, num_pairs, block_k, group_size, default_num_warps=num_warps
-        )
+        warp32_launch_config(target, num_pairs, block_k, group_size, default_num_warps=num_warps)
         if group_size > 0
         else (False, num_warps, num_pairs, {})
     )

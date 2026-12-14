@@ -19,8 +19,8 @@ from triton.experimental.gluon import language as gl
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import piper_attention
 from piper_kernels.attention._kernels.piper._nvidia.fragments import packed_float32_to_uint8
-from piper_kernels.attention._kernels.piper.gluon import conservative_value_log_scale_bound
-from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as qk_quantization
+from piper_kernels.attention._kernels.piper.kernels import conservative_value_log_scale_bound
+from piper_kernels.attention._kernels.qk_quantization.int8.sage import dispatch as qk_quantization
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
 from piper_kernels.attention._piper import validation as _validation
 from piper_kernels.attention._piper._nvidia import launch as _backend

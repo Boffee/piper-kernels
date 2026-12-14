@@ -7,7 +7,7 @@ from _triton_inspection import capture_triton_launch_metadata, capture_triton_la
 
 from piper_kernels.attention import SparsePiperAttention
 from piper_kernels.attention._kernels._grid import select_block_grid
-from piper_kernels.attention._kernels.qk_quantization.int8.sage import triton as qk_quantization
+from piper_kernels.attention._kernels.qk_quantization.int8.sage import dispatch as qk_quantization
 from piper_kernels.attention._sparse_piper import (
     _launch,
     contracts,

@@ -18,7 +18,7 @@ from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_bac
 from piper_kernels.ops._linear.convrot.int8.kernels import gemm as int8_kernels
 from piper_kernels.ops._linear.convrot.int8.reference import linear, linear_prepared
 from piper_kernels.weights import ConvRotInt8Tensor
-from piper_kernels.weights._convrot import triton as convrot_backend
+from piper_kernels.weights._convrot import dispatch as convrot_backend
 
 int8_nvidia = int8_dispatch.select_linear_backend_for_target(AcceleratorTarget("cuda", "sm120"))
 assert int8_nvidia is not None

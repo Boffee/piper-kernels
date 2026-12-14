@@ -20,6 +20,7 @@ from piper_kernels.attention._kernels.piper._amd.fragments import (
     requires_64bit_context_offsets,
     requires_64bit_query_offsets,
 )
+from piper_kernels.attention._kernels.piper._amd.launch import is_aligned_16b
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS
 
 from .._prepared import _ContextLauncher
@@ -116,7 +117,7 @@ def launch_operand_preparation(
                 mask_block_lengths,
                 mask_rows,
                 head_dim == 64 and (query_heads % 2 != 0),
-                amd_quantization.is_aligned_16b(query),
+                is_aligned_16b(query),
                 num_warps=8,
                 num_stages=1,
                 llvm_fn_attrs=amd_quantization.PREP_LLVM_FN_ATTRS,
@@ -148,7 +149,7 @@ def launch_operand_preparation(
                 mask_block_lengths,
                 mask_rows,
                 mask_kv_heads,
-                amd_quantization.is_aligned_16b(combined_key),
+                is_aligned_16b(combined_key),
                 num_warps=8,
                 num_stages=1,
                 llvm_fn_attrs=amd_quantization.PREP_LLVM_FN_ATTRS,
@@ -173,7 +174,7 @@ def launch_operand_preparation(
                 mask_block_lengths,
                 mask_rows,
                 mask_kv_heads,
-                amd_quantization.is_aligned_16b(combined_value),
+                is_aligned_16b(combined_value),
                 num_warps=8,
                 num_stages=1,
                 llvm_fn_attrs=amd_quantization.PREP_LLVM_FN_ATTRS,

@@ -22,11 +22,11 @@ from piper_kernels.attention._kernels.piper._nvidia.fragments import (
     rescale_packed,
     uint8_int8_mma,
 )
-from piper_kernels.attention._kernels.piper.gluon import (
+from piper_kernels.attention._kernels.piper.kernels import (
     conservative_value_log_scale_bound,
     fold_attention_sink_log2,
 )
-from piper_kernels.attention._kernels.sparse_piper.gluon import tile_offset
+from piper_kernels.attention._kernels.sparse_piper.kernels import tile_offset
 from piper_kernels.attention._kernels.sparse_piper.layout import TILE_ROWS
 
 _GL_BLOCK_N = gl.constexpr(TILE_ROWS)

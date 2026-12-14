@@ -15,7 +15,7 @@ from piper_kernels._triton.primitives import (
     swizzle_grouped_pid,
 )
 from piper_kernels.ops._linear.convrot.int8.kernels.gemm import _accumulate_int8_tile
-from piper_kernels.weights._convrot.int8.triton import _quantize_int8
+from piper_kernels.weights._convrot.int8.kernels import quantize_int8
 
 from .routing import _load_activate_rotate_tile, _resolve_slot
 
@@ -156,7 +156,7 @@ def moe_int8_activate_quant_kernel(
             1e-30,
         )
         tl.store(scale_out_ptr + pair, row_scale)
-        quantized = _quantize_int8(vals, row_scale)
+        quantized = quantize_int8(vals, row_scale)
         tl.store(q_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), quantized, mask=k_valid)
     else:
         row_amax = tl.full((), 0.0, dtype=tl.float32)
@@ -211,7 +211,7 @@ def moe_int8_activate_quant_kernel(
                 has_affine=has_affine,
                 use_warp32=use_warp32,
             )
-            quantized = _quantize_int8(vals, row_scale)
+            quantized = quantize_int8(vals, row_scale)
             tl.store(q_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), quantized, mask=k_valid)
 
 
@@ -253,7 +253,7 @@ def moe_int8_quantize_split_kernel(
     k_offs = tile * block_k + tl.arange(0, block_k)
     k_valid = k_offs < intermediate_size
     vals = tl.load(rot_ptr + pair * inter_i64 + k_offs.to(tl.int64), mask=k_valid, other=0.0)
-    quantized = _quantize_int8(vals, row_scale)
+    quantized = quantize_int8(vals, row_scale)
     tl.store(q_out_ptr + pair * inter_i64 + k_offs.to(tl.int64), quantized, mask=k_valid)
 
 

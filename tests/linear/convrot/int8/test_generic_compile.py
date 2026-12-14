@@ -9,8 +9,9 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights._convrot.int8 import triton as kernels_weights
-from piper_kernels.weights._convrot.triton import convrot_rotate_groups_kernel
+from piper_kernels.weights._convrot.int8 import dispatch as int8_dispatch
+from piper_kernels.weights._convrot.int8 import kernels as kernels_weights
+from piper_kernels.weights._convrot.kernels import convrot_rotate_groups_kernel
 
 _DTYPES = ("fp16", "bf16", "fp32")
 _CUDA_TARGETS = (
@@ -63,7 +64,7 @@ _FUSED_LORA_MERGE_CASES = arch_covering_params(
 def test_fused_lora_merge_compiles(
     target, dtype, group_size, width, rank, write_maxima, stochastic
 ):
-    assert kernels_weights._supports_fused_addmm(AcceleratorTarget.from_compiler_target(target))
+    assert int8_dispatch._supports_fused_addmm(AcceleratorTarget.from_compiler_target(target))
     block_n = max(128, group_size)
     compiled = triton.compile(
         ASTSource(
@@ -96,15 +97,15 @@ def test_fused_lora_merge_compiles(
                 "write_maxima": write_maxima,
                 "single_tile": width <= block_n,
                 "accelerator_backend": target.backend,
-                "block_m": kernels_weights._ADDMM_BLOCK_M,
+                "block_m": int8_dispatch._ADDMM_BLOCK_M,
                 "block_n": block_n,
-                "block_k": kernels_weights._ADDMM_BLOCK_K,
+                "block_k": int8_dispatch._ADDMM_BLOCK_K,
             },
         ),
         target=target,
         options={
-            "num_warps": kernels_weights._ADDMM_NUM_WARPS,
-            "num_stages": kernels_weights._ADDMM_NUM_STAGES,
+            "num_warps": int8_dispatch._ADDMM_NUM_WARPS,
+            "num_stages": int8_dispatch._ADDMM_NUM_STAGES,
         },
     )
     assert compiled.asm["hsaco" if target.backend == "hip" else "ptx"]

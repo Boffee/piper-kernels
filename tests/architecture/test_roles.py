@@ -180,10 +180,10 @@ _OPS_VAL_EXT = frozenset(
 _KERNEL_WEIGHT_EXT = frozenset(
     {
         "piper_kernels.weights._convrot",
-        "piper_kernels.weights._convrot.triton",
+        "piper_kernels.weights._convrot.kernels",
         "piper_kernels.weights._convrot.int8",
-        "piper_kernels.weights._convrot.int8.triton",
-        "piper_kernels.weights.trellis._triton",
+        "piper_kernels.weights._convrot.int8.kernels",
+        "piper_kernels.weights.trellis._decode.kernels",
     }
 )
 
@@ -895,7 +895,7 @@ def test_l0_jit_modules_are_pure_gpu_compute() -> None:
     """Keep Layer 0 @triton.jit / @gluon.jit modules 100% pure GPU compute."""
     adjacency = build_src_module_graph()
     pure_mods = l0_pure_jit_modules()
-    assert len(pure_mods) >= 12, f"Expected >= 12 L0 @jit modules, found {sorted(pure_mods)}"
+    assert len(pure_mods) >= 11, f"Expected >= 11 L0 @jit modules, found {sorted(pure_mods)}"
 
     offenders: dict[str, list[str]] = {}
     for path in iter_python_files(SRC_ROOT):

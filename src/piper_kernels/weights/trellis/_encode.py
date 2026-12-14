@@ -9,7 +9,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot._quantization import validate_hp_weight
 from piper_kernels.weights._convrot._rotation import rotate_groups
 
-from ._encoder import encode_matrix, encode_variable_matrix, max_encode_chunk_rows
+from ._encoder.dispatch import encode_matrix, encode_variable_matrix, max_encode_chunk_rows
 from ._hessian import TrellisHessian, factorize_rotated_hessian, validate_hessian_argument
 from ._layout import (
     TrellisLayout,

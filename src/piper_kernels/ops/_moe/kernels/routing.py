@@ -8,9 +8,9 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._input_activations.triton import gelu_tanh, swiglu
+from piper_kernels._input_activations.kernels import gelu_tanh, swiglu
 from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
-from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
+from piper_kernels.weights._convrot.kernels import rotate_hadamard_groups
 
 
 @triton.jit

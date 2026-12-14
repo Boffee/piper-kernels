@@ -7,7 +7,7 @@ unbiased. A `seed` makes the draw reproducible without consuming the
 process-global RNG, and every caller applying one update must pass the same
 seed to reproduce that update.
 
-Import `piper_kernels._stochastic_quantization.triton` for the Triton
+Import `piper_kernels._stochastic_quantization.kernels` for the Triton
 primitives that express the same rounding inside a kernel.
 """
 

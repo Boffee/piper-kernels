@@ -17,7 +17,9 @@ def _decode_variable_rows_out(
     block_size: int,
     out: torch.Tensor,
 ) -> None:
-    from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out  # noqa: PLC0415
+    from piper_kernels.weights.trellis._decode.dispatch import (  # noqa: PLC0415
+        decode_variable_rows_int8_out,
+    )
 
     decode_variable_rows_int8_out(bitstreams, block_scales, row_offsets, block_size, out)
 

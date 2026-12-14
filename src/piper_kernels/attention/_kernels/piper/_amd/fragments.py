@@ -11,7 +11,7 @@ from triton.experimental.gluon.language.amd.rdna4 import wmma
 
 from piper_kernels._triton import amd_compiler_workarounds
 
-from ..gluon import split_bf16_pair
+from ..kernels import split_bf16_pair
 from ._wmma import int8_wmma, uint8_int8_wmma
 
 MMA_LAYOUT: gl.constexpr = AMDWMMALayout(

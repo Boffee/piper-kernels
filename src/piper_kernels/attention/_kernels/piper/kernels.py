@@ -1,11 +1,12 @@
-"""Shared vendor-neutral Gluon primitives for dense and sparse Piper Attention."""
+"""Shared vendor-neutral Triton and Gluon primitives for dense and sparse Piper Attention."""
 
-# Gluon device parameters and layouts are not Python runtime values.
+# Triton and Gluon device parameters and layouts are not Python runtime values.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
-# pyright: reportIndexIssue=false
+# pyright: reportIndexIssue=false, reportOperatorIssue=false
 
 import math
 
+import triton
 import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -17,6 +18,18 @@ _GL_VALUE_LOG_BOUND_CORRECTION = gl.constexpr(VALUE_LOG_BOUND_CORRECTION)
 _GL_LN2 = gl.constexpr(math.log(2.0))
 _GL_LOG2_E = gl.constexpr(1.4426950408889634)
 TILE_COLUMN_LAYOUT = gl.constexpr(gl.BlockedLayout([1, 1], [16, 2], [4, 1], [0, 1]))
+
+
+@triton.jit
+def pack_amd_wmma_token(token):
+    """Exchange token bits 3 and 4 within a K64 tile for RDNA4 WMMA reduction order."""
+    return (token & ~24) | ((token & 8) << 1) | ((token & 16) >> 1)
+
+
+@triton.jit
+def piper_int8_scale(maximum):
+    """Map a group's absolute maximum onto symmetric INT8 with ``1e-7`` epsilon."""
+    return maximum / 127.0 + 1e-7
 
 
 @gluon.jit
@@ -143,3 +156,18 @@ def store_tile_column(shared, values, column_index):
         gl.full([64, 1], column_index, gl.int32, TILE_COLUMN_LAYOUT),
         1,
     )
+
+
+__all__ = [
+    "TILE_COLUMN_LAYOUT",
+    "advance_tile_max",
+    "advance_tile_max_safe",
+    "conservative_value_log_scale_bound",
+    "fold_attention_sink_log2",
+    "load_tile_column",
+    "max_propagate_nan",
+    "pack_amd_wmma_token",
+    "piper_int8_scale",
+    "split_bf16_pair",
+    "store_tile_column",
+]

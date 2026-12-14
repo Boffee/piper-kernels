@@ -28,9 +28,9 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import round_to_int8
-from piper_kernels.attention._kernels.piper.triton import piper_int8_scale
+from piper_kernels.attention._kernels.piper.kernels import piper_int8_scale
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
-    triton as qk_quantization,
+    kernels as qk_quantization,
 )
 
 CENTER_CHUNK = 1024

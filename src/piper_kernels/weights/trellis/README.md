@@ -115,7 +115,7 @@ unrounded FP32 weight path).
 
 ## Backend status & implementations
 
-- **Shared Triton (`_triton.py`, `ops/_linear/convrot/trellis/dispatch.py`):**
+- **Shared Triton (`_decode/kernels.py`, `_decode/dispatch.py`, `ops/_linear/convrot/trellis/dispatch.py`):**
   Single circular 2-word V=2 L=18 Fix8+Rnd decode kernels (`trellis_decode_int8_kernel`,
   `trellis_decode_slots_int8_kernel`).
   Uses `packed32_u24_dot4_2states_4w_int8` on AMD RDNA4,
@@ -212,7 +212,7 @@ When `code_bits` varies across rows, rows are packed into memory-bounded rate-gr
 encoded concurrently across per-rate CUDA streams (with lockstep per-column GEMMs under
 Block-LDLQ), and bit-packed directly into the 1-D `bitstreams` buffer on GPU.
 
-The [encoder](_encoder.py) reverses V=2 step order into the persistent Viterbi solver,
+The encoder ([`_encoder/dispatch.py`](_encoder/dispatch.py), [`_encoder/kernels.py`](_encoder/kernels.py)) reverses V=2 step order into the persistent Viterbi solver,
 packs guard-free circular little-endian 18-bit bitstreams, and minimizes squared error
 against exact Fix8+Rnd INT8 weights in the rotated basis:
 1. Stage 1 analytically estimates per-block scales from a Bennett 4-byte-sum + tail-clipping

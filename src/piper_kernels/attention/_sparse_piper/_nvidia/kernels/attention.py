@@ -27,13 +27,13 @@ from piper_kernels.attention._kernels.piper._nvidia.fragments import (
     rescale_packed,
     uint8_int8_mma,
 )
-from piper_kernels.attention._kernels.piper.gluon import (
+from piper_kernels.attention._kernels.piper.kernels import (
     fold_attention_sink_log2,
     load_tile_column,
     split_bf16_pair,
     store_tile_column,
 )
-from piper_kernels.attention._kernels.sparse_piper.gluon import pair_tile_offsets
+from piper_kernels.attention._kernels.sparse_piper.kernels import pair_tile_offsets
 from piper_kernels.attention._kernels.sparse_piper.layout import QUERY_SCALE_ROWS, TILE_ROWS
 
 from ...kernels import ATTENTION_DO_NOT_SPECIALIZE

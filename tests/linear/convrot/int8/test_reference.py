@@ -34,7 +34,7 @@ def test_int8_normalization_avoids_bfloat16_double_rounding(device) -> None:
     actual, scale = dynamic_quantize_rows(values)
     assert torch.equal(actual, expected)
     if device == "cuda":
-        from piper_kernels.weights._convrot.int8.triton import (  # noqa: PLC0415
+        from piper_kernels.weights._convrot.int8.kernels import (  # noqa: PLC0415
             convrot_int8_quantize_rows_kernel,
         )
 

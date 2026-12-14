@@ -14,7 +14,7 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.grid import rdna4_wave32_grid_x, warp32_row_chunks
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
-from piper_kernels.weights._convrot.int8.triton import rotate_quantize_input
+from piper_kernels.weights._convrot.int8.dispatch import rotate_quantize_input
 
 from . import kernels
 from ._amd.backend import BACKEND as _AMD_VENDOR

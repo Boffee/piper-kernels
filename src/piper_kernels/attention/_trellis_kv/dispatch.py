@@ -14,7 +14,7 @@ import triton
 
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights._convrot.int8.triton import rotate_quantize_input
+from piper_kernels.weights._convrot.int8.dispatch import rotate_quantize_input
 
 from ._amd.tuning import resolve_arch_tuning as _resolve_amd_tuning
 from ._nvidia.tuning import resolve_arch_tuning as _resolve_nvidia_tuning

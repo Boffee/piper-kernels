@@ -8,7 +8,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels.attention._kernels.sparse_piper import triton as sparse_piper_kernels
+from piper_kernels.attention._kernels.sparse_piper import kernels as sparse_piper_kernels
 
 
 @triton.jit(

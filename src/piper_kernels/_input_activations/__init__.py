@@ -10,7 +10,7 @@ import torch
 
 from piper_kernels._validation import validate_finite_float, validate_positive_finite_float
 
-from .triton import GELU_TANH_CUBIC_COEFFICIENT, GELU_TANH_SCALE_COEFFICIENT
+from .kernels import GELU_TANH_CUBIC_COEFFICIENT, GELU_TANH_SCALE_COEFFICIENT
 
 type InputActivation = Literal["gelu_tanh", "swiglu"]
 type PreparedActivationFormat = Literal["dense", "convrot_int8"]

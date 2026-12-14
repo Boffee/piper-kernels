@@ -21,7 +21,7 @@ from piper_kernels.ops._linear.validation import (
     empty_linear_output,
     group_multi_projection_chunks,
 )
-from piper_kernels.weights.trellis._triton import decode_variable_rows_int8_out
+from piper_kernels.weights.trellis._decode.dispatch import decode_variable_rows_int8_out
 
 from .contracts import (
     MAX_MULTI_GEMV_PROJS,

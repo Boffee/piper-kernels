@@ -19,7 +19,7 @@ from piper_kernels._triton.primitives import (
     int8_scale_from_max,
     round_to_int8,
 )
-from piper_kernels.weights._convrot.triton import rotate_hadamard_groups
+from piper_kernels.weights._convrot.kernels import rotate_hadamard_groups
 
 
 @triton.jit(do_not_specialize=["total_rows"])

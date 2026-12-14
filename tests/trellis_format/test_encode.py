@@ -21,9 +21,9 @@ from trellis_format._encoding_vectors import ENCODER_VECTORS, EncoderVector, bui
 
 
 def _encoder_mod() -> ModuleType:
-    from piper_kernels.weights.trellis import _encoder  # noqa: PLC0415
+    from piper_kernels.weights.trellis._encoder import dispatch  # noqa: PLC0415
 
-    return _encoder
+    return dispatch
 
 
 _nvidia = pytest.mark.skipif(

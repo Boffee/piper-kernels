@@ -16,10 +16,16 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 
-def _load_int8_triton():
-    from piper_kernels.weights._convrot.int8 import triton as int8_triton  # noqa: PLC0415
+def _load_int8_kernels():
+    from piper_kernels.weights._convrot.int8 import kernels as int8_kernels  # noqa: PLC0415
 
-    return int8_triton
+    return int8_kernels
+
+
+def _load_int8_dispatch():
+    from piper_kernels.weights._convrot.int8 import dispatch as int8_dispatch  # noqa: PLC0415
+
+    return int8_dispatch
 
 
 @pytest.mark.parametrize(
@@ -82,7 +88,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
     gate_is_sigmoid: bool,
     gate_broadcast_width: int,
 ) -> None:
-    int8_triton = _load_int8_triton()
+    int8_kernels = _load_int8_kernels()
     sig = {
         "x_ptr": "*bf16",
         "res_ptr": "*bf16",
@@ -128,7 +134,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "pdl_launch_dependents": target.backend == "cuda" and int(target.arch) >= 100,
     }
     source = ASTSource(
-        int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs
+        int8_kernels.convrot_int8_rms_norm_rotate_quantize_rows_kernel, sig, constexprs=constexprs
     )
     compiled = compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
     if target.backend == "cuda":
@@ -150,7 +156,7 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
     single_pass: bool,
 ) -> None:
     """Unspecialized dynamic ``row_width``/strides emit identical vectorized ISA to eager."""
-    int8_triton = _load_int8_triton()
+    int8_kernels = _load_int8_kernels()
     sig = {
         "x_ptr": "*bf16",
         "res_ptr": "*bf16",
@@ -201,13 +207,13 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
         (i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 16, 17)
     }
     dynamic_source = ASTSource(
-        int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
+        int8_kernels.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
         sig,
         constexprs=constexprs,
         attrs=dynamic_attrs,
     )
     eager_source = ASTSource(
-        int8_triton.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
+        int8_kernels.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
         sig,
         constexprs=constexprs,
         attrs=eager_attrs,
@@ -242,7 +248,7 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
     num_warps: int,
     is_vec16: bool,
 ) -> None:
-    int8_triton = _load_int8_triton()
+    int8_kernels = _load_int8_kernels()
     sig = {
         "x_ptr": "*bf16",
         "res_ptr": "*bf16",
@@ -289,7 +295,7 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
         "reciprocal_scale": target.backend == "hip",
     }
     source = ASTSource(
-        int8_triton.convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel,
+        int8_kernels.convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel,
         sig,
         constexprs=constexprs,
         attrs={},
@@ -302,7 +308,7 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
 
 
 def test_can_fuse_grouped_in_row_sub_group_size_contracts() -> None:
-    int8_triton = _load_int8_triton()
+    int8_dispatch = _load_int8_dispatch()
     # Supported sub-group-size shapes: group_size % group_dim == 0, row aligned, <= 4096 tile.
     for g, h, gs in (
         (32, 128, 256),
@@ -314,7 +320,7 @@ def test_can_fuse_grouped_in_row_sub_group_size_contracts() -> None:
         (16, 16, 256),
         (4, 2048, 256),
     ):
-        assert int8_triton.can_fuse_grouped_in_row(g, h, gs), (g, h, gs)
+        assert int8_dispatch.can_fuse_grouped_in_row(g, h, gs), (g, h, gs)
     # Rejected: exceeds 4096 sub-group spill bound, straddles Hadamard group, or non-divisor.
     for g, h, gs in (
         (48, 128, 256),
@@ -325,4 +331,4 @@ def test_can_fuse_grouped_in_row_sub_group_size_contracts() -> None:
         (32, 0, 256),
         (32, 128, 0),
     ):
-        assert not int8_triton.can_fuse_grouped_in_row(g, h, gs), (g, h, gs)
+        assert not int8_dispatch.can_fuse_grouped_in_row(g, h, gs), (g, h, gs)

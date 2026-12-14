@@ -152,6 +152,11 @@ def _check_kernel_file_rules(
             issues.append(
                 f"public stage kernel module {filename!r} defines zero *_kernel functions"
             )
+    if parts[-1] in ("triton.py", "_triton.py", "gluon.py"):
+        issues.append(
+            f"compiler-dialect filename {parts[-1]!r} is disallowed "
+            "(use kernels.py / kernels/ and dispatch.py)"
+        )
     if parts[-1] == "kernels.py":
         if len(kernel_names) > _FLAT_KERNELS_MAX_COUNT:
             issues.append(
@@ -283,6 +288,12 @@ def test_kernel_naming_detectors_catch_regressions() -> None:
     )
     assert _check_kernel_file_rules(
         "attention/_trellis_kv/_nvidia/kernels/decode.py",
+        line_count=50,
+        kernel_names=[],
+        jit_helpers=["_helper"],
+    )
+    assert _check_kernel_file_rules(
+        "weights/_convrot/triton.py",
         line_count=50,
         kernel_names=[],
         jit_helpers=["_helper"],

@@ -8,7 +8,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels.attention._kernels.sparse_piper.gluon import tile_offset
+from piper_kernels.attention._kernels.sparse_piper.kernels import tile_offset
 
 
 @gluon.jit

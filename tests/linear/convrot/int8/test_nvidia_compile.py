@@ -16,7 +16,7 @@ from piper_kernels.ops._linear.convrot.int8 import kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import kernels as nv_kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nvidia_tuning
-from piper_kernels.weights._convrot.int8 import triton as kernels_weights
+from piper_kernels.weights._convrot.int8 import kernels as kernels_weights
 
 gemv = nv_kernels
 gluon = nv_kernels

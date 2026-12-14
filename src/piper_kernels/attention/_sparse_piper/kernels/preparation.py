@@ -9,10 +9,10 @@ import triton
 import triton.language as tl
 
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
-    triton as qk_quantization,
+    kernels as qk_quantization,
 )
 from piper_kernels.attention._kernels.sparse_piper import (
-    triton as sparse_piper_kernels,
+    kernels as sparse_piper_kernels,
 )
 
 FUSED_PREP_DO_NOT_SPECIALIZE: tuple[str, ...] = (
